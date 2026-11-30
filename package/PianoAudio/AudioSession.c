@@ -2,6 +2,8 @@
 /* Levels 4-7 as one state machine: see AudioSession.h. */
 #include "AudioSession.h"
 #include "PianoGpr.h"
+#include "AudioSha256.h"
+#include "PianoFwSets.h"
 
 #define LOG(s, ...) do {if ((s)->ops.log) (s)->ops.log((s)->ops.ctx, __VA_ARGS__);} while (0)
 
@@ -234,10 +236,19 @@ static void level5(AudioSession *s)
     }
     if (!s->ops.preset) LOG(s, "preset: none: %s", s->ops.preset_why ? s->ops.preset_why : "not read");
     const int r = audio_amps_configure(&s->amps, s->ops.preset, s->ops.preset_bytes, s->cfg.preset_any);
-    if (s->ops.preset)
+    if (s->ops.preset && s->amps.preset == AudioPresetNotStock)
+        LOG(s, "preset: %u bytes, NOT the stock file; container %s; %s; not in set %s", s->ops.preset_bytes,
+            fsm_error(s->amps.preset_fsm), audio_preset_error(s->amps.preset), piano_fwset_active()->id);
+    else if (s->ops.preset)
         LOG(s, "preset: %u bytes, %s; container %s; %s", s->ops.preset_bytes,
             s->amps.stock ? "the stock fs19xx.fsm (OS3.0.303.0, SHA-256 as Ubuntu publishes it)" : "NOT the stock file",
             fsm_error(s->amps.preset_fsm), audio_preset_error(s->amps.preset));
+    if (audio_preset_known_set()) {
+        uint8_t digest[32];
+        audio_sha256(s->ops.preset, s->ops.preset_bytes, digest);
+        LOG(s, "preset: fs19xx.fsm %u B sha256 %02x%02x%02x%02x...: the %s known set", s->ops.preset_bytes, digest[0],
+            digest[1], digest[2], digest[3], piano_fwset_active()->id);
+    }
     for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
         const Fs19xx *a = &s->amps.amp[i];
         if (s->amps.config[i] == 1) continue;   /* not tried */

@@ -8,9 +8,14 @@ source "$D/scripts/ci/host-test-jobs.sh"
 P=$D/package/PianoPower
 T=$(mktemp -d "${TMPDIR:-/tmp}/piano-charge-host.XXXXXXXX")
 trap 'rm -rf -- "$T"' EXIT
+# PianoMca.c maps its property ids through the firmware known-set tables (piano-fwset, firmware/known-sets/README.md): the
+# generated PianoFwSets.h/.c beside the objects, and PianoFwSets.o linked wherever PianoMca.o is.
+G=$T/gen
+python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$G"
 for f in PianoMca ChargePolicy; do
-  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/$f.c" -o "$T/$f.o"
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$G" -c "$P/$f.c" -o "$T/$f.o"
 done
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$G" -c "$G/PianoFwSets.c" -o "$T/PianoFwSets.o"
 
 san=(-g '-fsanitize=address,undefined' -fno-sanitize-recover=all)
 
@@ -24,10 +29,10 @@ compile_and_run() {
 run_charge_test() {
   case $1 in
     contract_link_host|pdo_firmware_host|fastcharge_host|log_quiet_host)
-      compile_and_run "$1" -I "$D/package/include" "$T/ChargePolicy.o" "$T/PianoMca.o"
+      compile_and_run "$1" -I "$D/package/include" "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o"
       ;;
     power_buck_health_stress_host)
-      (cd "$P/tests" && compile_and_run "$1" -I "$D/package/include" "$T/ChargePolicy.o" "$T/PianoMca.o")
+      (cd "$P/tests" && compile_and_run "$1" -I "$D/package/include" "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o")
       ;;
     policy_host)
       compile_and_run "$1" "$T/ChargePolicy.o"
@@ -35,9 +40,10 @@ run_charge_test() {
     power_host_san)
       local f
       for f in PianoMca ChargePolicy QcomQrtr; do
-        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "${san[@]}" -c "$P/$f.c" -o "$T/${f}_power.o"
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "${san[@]}" -I "$G" -c "$P/$f.c" -o "$T/${f}_power.o"
       done
-      compile_and_run "$1" "${san[@]}" -I "$D/package/include" "$T/PianoMca_power.o" "$T/ChargePolicy_power.o" "$T/QcomQrtr_power.o"
+      "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "${san[@]}" -I "$G" -c "$G/PianoFwSets.c" -o "$T/PianoFwSets_power.o"
+      compile_and_run "$1" "${san[@]}" -I "$D/package/include" "$T/PianoMca_power.o" "$T/PianoFwSets_power.o" "$T/ChargePolicy_power.o" "$T/QcomQrtr_power.o"
       ;;
     cp_driver_host_san)
       compile_and_run "$1" "${san[@]}"
@@ -57,7 +63,7 @@ run_charge_test() {
     loan_settle_host)
       # G3 (P7): the pump session's clean stand-down for a reverse-VBUS source loan.
       "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/ChargePumpSession.c" -o "$T/ChargePumpSession_loan.o"
-      compile_and_run "$1" -I "$D/package/include" "$T/ChargePumpSession_loan.o" "$T/ChargePolicy.o" "$T/PianoMca.o"
+      compile_and_run "$1" -I "$D/package/include" "$T/ChargePumpSession_loan.o" "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o"
       ;;
     *)
       compile_and_run "$1"
@@ -70,16 +76,17 @@ run_charge_sim() {
   # The full qualification runs `cp_sim_host 10000`. This suite runs both fuzz loops at 1000, with ASan/UBSan.
   local f
   for f in ChargePumpSession ChargeMipps ChargePolicy PianoMca; do
-    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "${san[@]}" -I "$P" -I "$D/package/include" -c "$P/$f.c" -o "$T/${f}_cpsim.o" || return
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "${san[@]}" -I "$P" -I "$D/package/include" -I "$G" -c "$P/$f.c" -o "$T/${f}_cpsim.o" || return
   done
+  "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "${san[@]}" -I "$G" -c "$G/PianoFwSets.c" -o "$T/PianoFwSets_cpsim.o" || return
   compile_and_run mipps_host_san "${san[@]}" "$T/ChargeMipps_cpsim.o" || return
-  compile_and_run mipps_mca_host_san "${san[@]}" "$T/ChargeMipps_cpsim.o" "$T/PianoMca_cpsim.o" || return
+  compile_and_run mipps_mca_host_san "${san[@]}" "$T/ChargeMipps_cpsim.o" "$T/PianoMca_cpsim.o" "$T/PianoFwSets_cpsim.o" || return
   compile_and_run ubuntu_charge_host_san "${san[@]}" -I "$D/package/include" \
-    "$T/ChargePumpSession_cpsim.o" "$T/ChargePolicy_cpsim.o" "$T/PianoMca_cpsim.o" || return
+    "$T/ChargePumpSession_cpsim.o" "$T/ChargePolicy_cpsim.o" "$T/PianoMca_cpsim.o" "$T/PianoFwSets_cpsim.o" || return
   compile_and_run cp_mca_host_san "${san[@]}" -I "$D/package/include" \
-    "$T/ChargePumpSession_cpsim.o" "$T/ChargeMipps_cpsim.o" "$T/ChargePolicy_cpsim.o" "$T/PianoMca_cpsim.o" || return
+    "$T/ChargePumpSession_cpsim.o" "$T/ChargeMipps_cpsim.o" "$T/ChargePolicy_cpsim.o" "$T/PianoMca_cpsim.o" "$T/PianoFwSets_cpsim.o" || return
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 "${san[@]}" -I "$P" -I "$D/package/include" "$P/tests/cp_sim_host.cpp" \
-    "$T/ChargePumpSession_cpsim.o" "$T/ChargeMipps_cpsim.o" "$T/ChargePolicy_cpsim.o" "$T/PianoMca_cpsim.o" -o "$T/cp_sim_host" || return
+    "$T/ChargePumpSession_cpsim.o" "$T/ChargeMipps_cpsim.o" "$T/ChargePolicy_cpsim.o" "$T/PianoMca_cpsim.o" "$T/PianoFwSets_cpsim.o" -o "$T/cp_sim_host" || return
   CPSIM_REAL_FUZZ=1000 "$T/cp_sim_host" 1000
 }
 

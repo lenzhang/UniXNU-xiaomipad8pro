@@ -1,0 +1,929 @@
+{
+  "schema": 1,
+  "id": "os4.0.5",
+  "short_name": "os4",
+  "kind": "Piano firmware known set: stock HyperOS OS4.0.5.0.XPYCNXM identities (hashes and sizes only; no firmware blob is in this repository)",
+  "os_build": "OS4.0.5.0.XPYCNXM",
+  "android": "17",
+  "build": "CP2A.260605.016",
+  "fingerprint": "Xiaomi/piano/piano:17/CP2A.260605.016/OS4.0.5.0.XPYCNXM:user/release-keys",
+  "device": "xiaomi,piano",
+  "collected": "2026-11-30",
+  "provenance": "Extracted in place from pad2's NAS backup (backup-20261130-OS4.0.5.0: modem_a/bluetooth_a FAT via mtools, super.img odm_a/vendor_a via tooling/firmware/lpunpack-min.py + fsck.erofs --extract, both EROFS), hashed in a temp copy and deleted; partition hashes from the backup's own SHA256SUMS.txt verbatim. Only hashes and sizes are committed.",
+  "partitions": {
+    "modem_a": {
+      "bytes": 211812352,
+      "sha256": "9b79a75416c3cc9f9ae67df73476fee1e6711a9ad5a5dc51570b29461148f1cb"
+    },
+    "bluetooth_a": {
+      "bytes": 8388608,
+      "sha256": "44038ffe301aa944ca7ae5061617b1463a54ee495ada8939e8d2af0f76bdab90"
+    },
+    "super": {
+      "bytes": 13958643712,
+      "sha256": "1721b61d359456ab51aa474a91a8ad5941cdbe3f02e7c98d638a6abd63ab345f"
+    },
+    "dsp_a": {
+      "bytes": 67108864,
+      "sha256": "5f95316951e96ae07ed4e0e8db3d6a577805ab030e8dca4fd3090763d6c41fb3"
+    },
+    "uefi_a": {
+      "bytes": 5242880,
+      "sha256": "bd7a59ac034f86441f54e0a6bf86d9cfc1e2467139194e04ceae18b1f3418d7f"
+    }
+  },
+  "mca": {
+    "note": "The OS4.0.5.0 charger property ids, derived from pad2's own OS4 ADSP images (pad2 NAS backup, modem_a FAT image/adsp.*) against the pinned OS3 images: the property registry records in adsp.b10 (64-byte descriptors, id at +0x10, class mask 0x21000 at +0x14) match record-for-record with IDENTICAL ids after the segments' +8 byte layout shift - OS4 0x34fd0/0x35090/0x350d0/0x37628 -> OS4 0x34fd8/0x35098/0x350d8/0x37630 all carry the same ids (0x21020, 0x2100c, 0x21010, 0x21018). The full unaligned u32 scan over all 56 OS4 adsp.bNN segments finds no id that OS3 lacks and none missing that OS3 has. The +1 shift the PianoMca.h comment expected (\"HyperOS 4 inserts one at 0x2100b\") does NOT exist in this build: OS4.0.5.0's ids are byte-for-byte the OS3 ids.",
+    "mipps": "ok",
+    "same_as_os3": true,
+    "ids": {
+      "status": "0x2001",
+      "usb_type": "0x20001",
+      "bus_voltage": "0x20002",
+      "bus_current": "0x20004",
+      "fcc": "0x2005",
+      "term_current": "0x2006",
+      "term_volt": "0x2007",
+      "icl": "0x2008",
+      "lpd_status": "0x2000a",
+      "real_type": "0x2000c",
+      "otg_boost": "0x200d",
+      "otg_gate": "0x200e",
+      "pen_boost": "0x200f",
+      "aicl_enable": "0x2012",
+      "rerun_aicl": "0x2013",
+      "restart_aicl": "0x2014",
+      "input_suspend": "0x2019",
+      "otg_cfg": "0x201a",
+      "cid_cfg": "0x201b",
+      "cp_state": "0x201c",
+      "qc_pulse": "0x201d",
+      "qc_volt": "0x2011",
+      "aicl_status": "0x2029",
+      "pack_voltage": "0x2026",
+      "pack_current": "0x2027",
+      "tbat": "0x202a",
+      "charge_enable": "0x2003",
+      "verify": "0x21002",
+      "mipps_version": "0x21003",
+      "mipps_vdm_base": "0x21003",
+      "mipps_auth": "0x21007",
+      "data_role": "0x2100c",
+      "pd_state": "0x2100d",
+      "mipps_adapter_id": "0x2100e",
+      "pd_verified": "0x21010",
+      "pdos": "0x21011",
+      "mipps_uvdm_state": "0x21012",
+      "typec_mode": "0x21015",
+      "pps": "0x21017",
+      "pd_fixed": "0x21018",
+      "otg_plugin": "0x21020",
+      "cc_toggle": "0x21021",
+      "snk_src": "0x21022"
+    }
+  },
+  "files": [
+    {
+      "pin": "audio-preset",
+      "name": "fs19xx.fsm",
+      "path": "odm_a:/odm/firmware/fs19xx.fsm",
+      "bytes": 4348,
+      "sha256": "ab060b8476065bd789f327f7f8e724a2e17d94e93a85e2e8aa4b4954ce88b90e",
+      "same_as_os3": true
+    },
+    {
+      "pin": "gpu-gmu",
+      "name": "gen80000_gmu.bin",
+      "path": "vendor_a:/vendor/firmware/gen80000_gmu.bin",
+      "bytes": 88896,
+      "sha256": "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5",
+      "same_as_os3": true
+    },
+    {
+      "pin": "gpu-sqe",
+      "name": "gen80000_sqe.fw",
+      "path": "vendor_a:/vendor/firmware/gen80000_sqe.fw",
+      "bytes": 111892,
+      "sha256": "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5",
+      "same_as_os3": false,
+      "note": "OS4 ships the larger 13T-sized SQE (111892 B, the pin NativeAdrenoFirmware.cpp already carries): the OS3 piano pin (111476 B) is gone"
+    },
+    {
+      "pin": "gpu-aqe",
+      "name": "gen80000_aqe.fw",
+      "path": "vendor_a:/vendor/firmware/gen80000_aqe.fw",
+      "bytes": 25340,
+      "sha256": "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20",
+      "same_as_os3": false,
+      "note": "OS4 ships the larger 13T-sized AQE (25340 B): the OS3 piano pin (25044 B) is gone"
+    },
+    {
+      "pin": "gpu-zap",
+      "name": "gen80000_zap.mbn",
+      "path": "odm_a:/odm/firmware/gen80000_zap.mbn",
+      "bytes": 12088,
+      "sha256": "a18d1db6879a73303ce2764bbce2b757d2b529a6d689261729d1e249b7d75a60",
+      "informational": true,
+      "note": "unit-signed: pad2's own zap at OS4.0.5.0 (TZ PAS authenticates it at boot; expect a different digest per unit)"
+    },
+    {
+      "pin": "wifi-amss",
+      "name": "amss20.bin",
+      "path": "modem_a:image/peach/amss20.bin",
+      "bytes": 6930496,
+      "sha256": "90e365a5371c7fb698943e45a0b26e60edbba17d4e9f1e5bf9fdc673538a97fc",
+      "same_as_os3": false,
+      "note": "byte-identical to the OS4.0.6.0 OTA amss.bin pinned by xiaomipad-8pro-mainline firmware/piano-wlan.json",
+      "prefix_bytes": 524288,
+      "prefix_sha256": "fd913b3ef49e52894c05861173a268c997db25e81ebcae4d98f3b39a388c24fe"
+    },
+    {
+      "pin": "wifi-phy",
+      "name": "phy_ucode20.elf",
+      "path": "modem_a:image/peach/phy_ucode20.elf",
+      "bytes": 290816,
+      "sha256": "4bf06f45dd95b86b0ae9c9f281d6315b9d6bc846995dbee888ea9a2a00ad9327",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "the name-based selection survives OS4 (also phy_ucode.elf, regdb.bin, amss.bin, aux_ucode.elf, bd_p81gl.elf, qdss_trace_config_v1.cfg appear beside the pinned names)"
+    },
+    {
+      "pin": "wifi-aux",
+      "name": "aux_ucode20.elf",
+      "path": "modem_a:image/peach/aux_ucode20.elf",
+      "bytes": 61440,
+      "sha256": "28c4bd3137e223e9d9af67c84fc83e67f4c664fc9936bebe1eb9b3083b6eff5e",
+      "informational": true,
+      "same_as_os3": false
+    },
+    {
+      "pin": "wifi-regdb",
+      "name": "regdb_xiaomi.bin",
+      "path": "modem_a:image/peach/regdb_xiaomi.bin",
+      "bytes": 24278,
+      "sha256": "6d6e4dbfa1e657ec26062a9ad594a1e549606451463c120d8c2404b257777bec",
+      "informational": true,
+      "same_as_os3": false
+    },
+    {
+      "pin": "wifi-board",
+      "name": "bd_p81.elf",
+      "path": "modem_a:image/peach/bd_p81.elf",
+      "bytes": 125272,
+      "sha256": "450fc0013f47e940f8231985f02958b0ab4b899b09c05d5944b804619ba47e14",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "the China-region API 1 board file (xiaomipad-8pro-mainline piano-wlan.json board.bin)"
+    },
+    {
+      "pin": "wifi-qdss",
+      "name": "qdss_trace_config_v2.cfg",
+      "path": "modem_a:image/peach/qdss_trace_config_v2.cfg",
+      "bytes": 6241,
+      "sha256": "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889",
+      "informational": true,
+      "same_as_os3": false
+    },
+    {
+      "pin": "bt-rampatch-10",
+      "name": "brhbtfw10.tlv",
+      "path": "bluetooth_a:image/brhbtfw10.tlv",
+      "bytes": 225100,
+      "sha256": "f423aab030914674f329d43a7046f6c9df5f0572ed0e6ef0f5b03a5a2308e3cb",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "OS4 ships the brhbt* family beside gngbt*: a ROM 0x10 TLV rampatch AND a ROM 0x20 one (brhbtfw20.mbn, 237216 B) - the kext gate pins ROM 0x20 by name gngbtfw20.mbn, which OS4 no longer carries"
+    },
+    {
+      "pin": "bt-rampatch-20",
+      "name": "brhbtfw20.mbn",
+      "path": "bluetooth_a:image/brhbtfw20.mbn",
+      "bytes": 237216,
+      "sha256": "210c58b2040c46354beb1174afd66cd254280c17d93b69c9a82df5720c1b8be6",
+      "informational": true,
+      "same_as_os3": false
+    },
+    {
+      "pin": "bt-rampatch-20tlv",
+      "name": "brhbtfw20.tlv",
+      "path": "bluetooth_a:image/brhbtfw20.tlv",
+      "bytes": 224076,
+      "sha256": "4041936435ed5a5de37c0fa497d57d811c91f2ea9ea6dac25b77d16d685389ac",
+      "informational": true,
+      "same_as_os3": false
+    },
+    {
+      "pin": "bt-nvm",
+      "name": "brhbtnv10.bin",
+      "path": "bluetooth_a:image/brhbtnv10.bin",
+      "bytes": 11569,
+      "sha256": "119d519b5b1006a06f1d3bd72a7623c93cddac80e0e8fac65fd4b6db2eacbd27",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "34 brhbtnv10.bXX NVMs (11569/11673 B) and brhbtnv20.b2e/b34/b35 (13291/13399 B) sit beside it; distinct hashes listed in the rows below"
+    },
+    {
+      "pin": "bt-nvm-b04",
+      "name": "brhbtnv10.b04",
+      "path": "bluetooth_a:image/brhbtnv10.b04",
+      "bytes": 11673,
+      "sha256": "19c1bbc22d2c9924fe3b3f154e39817734d81a4631d12f5d52b3991dbe1ada93",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "distinct-hash representative of the brhbtnv NVM set"
+    },
+    {
+      "pin": "bt-nvm-b1a",
+      "name": "brhbtnv10.b1a",
+      "path": "bluetooth_a:image/brhbtnv10.b1a",
+      "bytes": 11673,
+      "sha256": "b98a40a17f710fdca75f9c470fbc9bf2f85602c344b85e884a2cede2a558bdbc",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "distinct-hash representative of the brhbtnv NVM set"
+    },
+    {
+      "pin": "bt-nvm-b2e",
+      "name": "brhbtnv20.b2e",
+      "path": "bluetooth_a:image/brhbtnv20.b2e",
+      "bytes": 13291,
+      "sha256": "2dd5c72dc5d8c221de79075ce083f43e72bb90c3d521695b815c56064bf28b7e",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "distinct-hash representative of the brhbtnv NVM set"
+    },
+    {
+      "pin": "bt-nvm-b34",
+      "name": "brhbtnv20.b34",
+      "path": "bluetooth_a:image/brhbtnv20.b34",
+      "bytes": 13399,
+      "sha256": "279da37c8cb2f666281b0a4fb7a03a77a469eb94af827ca9d3484d5941a35dda",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "distinct-hash representative of the brhbtnv NVM set"
+    },
+    {
+      "pin": "video",
+      "name": "vpu35_4v.mbn",
+      "path": "odm_a:/odm/firmware/vpu35_4v.mbn",
+      "bytes": 2413256,
+      "sha256": "e70e9e88dee9c6c76d9f19c33ba09560e11ce194cf772a41d951e5f739d4b5ee",
+      "same_as_os3": false,
+      "note": "larger than the OS3 pin (2409160 B): VideoFirmware.h would refuse it"
+    },
+    {
+      "pin": "video-unsigned",
+      "name": "vpu35_4v_unsigned.mbn",
+      "path": "odm_a:/odm/firmware/vpu35_4v_unsigned.mbn",
+      "bytes": 2406776,
+      "sha256": "5e13d104c7d07cde79463364de1fc56ff957458483a8afd98e0facbfac4faf3d",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "new on OS4 (an unsigned sibling of the stock image)"
+    },
+    {
+      "pin": "touch-boe",
+      "name": "novatek_nt36532_piano_fw_boe.bin",
+      "path": "odm_a:/odm/firmware/novatek_nt36532_piano_fw_boe.bin",
+      "bytes": 245760,
+      "sha256": "b7999389d49decb14019e24ce68c6fbb0a388e26391b9b0ab913e285c5e44c6b",
+      "same_as_os3": true
+    },
+    {
+      "pin": "touch-csot",
+      "name": "novatek_nt36532_piano_fw_csot.bin",
+      "path": "odm_a:/odm/firmware/novatek_nt36532_piano_fw_csot.bin",
+      "bytes": 245760,
+      "sha256": "14b30bb7799d273f6c5d967376694c2cbd3056f3939135ceda70ebec64abfa7a",
+      "same_as_os3": true
+    },
+    {
+      "pin": "touch-mp-boe",
+      "name": "novatek_nt36532_piano_mp_boe.bin",
+      "path": "odm_a:/odm/firmware/novatek_nt36532_piano_mp_boe.bin",
+      "bytes": 245760,
+      "sha256": "607ba2fd0f1abf37d4b96138100bf841b4d173b98ece734af396395f0680cf31",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "new on OS4: an \"mp\" (production?) pair for both panels"
+    },
+    {
+      "pin": "touch-mp-csot",
+      "name": "novatek_nt36532_piano_mp_csot.bin",
+      "path": "odm_a:/odm/firmware/novatek_nt36532_piano_mp_csot.bin",
+      "bytes": 245760,
+      "sha256": "c6cfd1b93fb3e77031bf105d036908f821199346b7541aff76b4dc497d8bcbac",
+      "informational": true,
+      "same_as_os3": false
+    },
+    {
+      "pin": "keyboard",
+      "name": "MCU_Upgrade.bin",
+      "path": "odm_a:/odm/firmware/MCU_Upgrade.bin",
+      "bytes": 83436,
+      "sha256": "c03d6b650cb85a983359c6686d831875df10ee1206fd31afc1403baefeb7e407",
+      "same_as_os3": true
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b00",
+      "path": "modem_a:image/adsp.b00",
+      "bytes": 1876,
+      "sha256": "8dd272a85d1615ac685d68b2856e3cb399be9538baa5e22283b00ff886d6b05f",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b01",
+      "path": "modem_a:image/adsp.b01",
+      "bytes": 20896,
+      "sha256": "ee7924d4e54c1e76dff49fe658f0a4b8badb07894bdba2e715ac362ff2dc8f6f",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b02",
+      "path": "modem_a:image/adsp.b02",
+      "bytes": 38924,
+      "sha256": "6c236410edd5b985cb4e67c925cf71192354160ef2e485dcc635929fa8a6a12c",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b03",
+      "path": "modem_a:image/adsp.b03",
+      "bytes": 110723,
+      "sha256": "6b60acee23c56396486d043d8fe283b3c5001abec470d68da7efc9c89fd33e54",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b04",
+      "path": "modem_a:image/adsp.b04",
+      "bytes": 32756,
+      "sha256": "75fb5b59d51113770ea95d01659589e7826df48cb2dea0dd46d55b3a3a5f90a0",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b05",
+      "path": "modem_a:image/adsp.b05",
+      "bytes": 84180,
+      "sha256": "0d4eabda3f29ba18f11648c63e6fb8c5c9572ae07fc50b4f27e5b5dab450a981",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b06",
+      "path": "modem_a:image/adsp.b06",
+      "bytes": 196608,
+      "sha256": "e405293c4bd20aa14c44d4c47d9acf6aed89690c369ac87c425cd20240ce9b56",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b07",
+      "path": "modem_a:image/adsp.b07",
+      "bytes": 368,
+      "sha256": "dbda715417757e46417a7f87eee40a79ac2449cba5a5f3a4e19cd3434aa79fd7",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b08",
+      "path": "modem_a:image/adsp.b08",
+      "bytes": 9236,
+      "sha256": "d2d1b6d6f4a46281f2f5e3846ee559c38420f43e79ea529ff2c65ec1025530a8",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b09",
+      "path": "modem_a:image/adsp.b09",
+      "bytes": 3107732,
+      "sha256": "b19a30c6cde4b340d554bb60fe499af07ab88d84f5c98d704c3d9aaea45cea40",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b10",
+      "path": "modem_a:image/adsp.b10",
+      "bytes": 265164,
+      "sha256": "1f3dc24994bcfdf2e1f6d18ff1a628abf2714ab717126ef087a2bdbe0a0731d8",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b11",
+      "path": "modem_a:image/adsp.b11",
+      "bytes": 2584,
+      "sha256": "048cb22769ae424fee74b87367433363a589c96514eca2f6f9c97602302c6b22",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b12",
+      "path": "modem_a:image/adsp.b12",
+      "bytes": 62348,
+      "sha256": "2056162208c82ac45d62d91fcc67246c33c30aa20191e5a77de6a00f51de26f5",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b13",
+      "path": "modem_a:image/adsp.b13",
+      "bytes": 7112,
+      "sha256": "1fb37eb8f3cd0a2c381c45ca98012d8450cce0a80425ff60e1dab68993334d4d",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b14",
+      "path": "modem_a:image/adsp.b14",
+      "bytes": 254952,
+      "sha256": "2cb6120f42eb9217640580cbdcb5ebc4ac95ad2e45126abdcd77ede97a1dea82",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b15",
+      "path": "modem_a:image/adsp.b15",
+      "bytes": 12764,
+      "sha256": "c0ab8bf0e4886ad92a9acd876938d8f2fb9a82bc27c3bd47a8074b2ad228c0fe",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b16",
+      "path": "modem_a:image/adsp.b16",
+      "bytes": 1176,
+      "sha256": "02794d65115c935f219cd2fd5627ab2d859b25ed150560be683557d0076f7f9c",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b17",
+      "path": "modem_a:image/adsp.b17",
+      "bytes": 147968,
+      "sha256": "5761aba4e2f432a37addee463802d34f625f7b5f18256b4cb5b32d43721ca615",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b18",
+      "path": "modem_a:image/adsp.b18",
+      "bytes": 466944,
+      "sha256": "3d3c61fe326cd76688eb18890ae5911ba7d8e115d1e54687452b69b1d27ecdf3",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b19",
+      "path": "modem_a:image/adsp.b19",
+      "bytes": 1882340,
+      "sha256": "02b0daf1e635ca2ed6a419d602e85e0ef0dab95fdb7bd63e5f37443e9b8a87d0",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b20",
+      "path": "modem_a:image/adsp.b20",
+      "bytes": 22856,
+      "sha256": "c6d715d11a32a82f1d5b84187419fc4ebd78ae636a28482686adb2aecf521b26",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b21",
+      "path": "modem_a:image/adsp.b21",
+      "bytes": 272,
+      "sha256": "878d3e00aab1001993ea9a70233e90abae65f396caec4bc977a63e57a5ed6f8c",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b22",
+      "path": "modem_a:image/adsp.b22",
+      "bytes": 223388,
+      "sha256": "3de66e1abfd3a62e760aec2bbaeb4d8b97ff0158409c258842002f7c48ff3a42",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b23",
+      "path": "modem_a:image/adsp.b23",
+      "bytes": 82,
+      "sha256": "6e5b282091aa13e4e5b45032c4447a566ace6eba91d8240236a615be7932c78f",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b24",
+      "path": "modem_a:image/adsp.b24",
+      "bytes": 24576,
+      "sha256": "de676bae28a480011d3d012db14bef539324e62a841a9627863c689bea168af3",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b25",
+      "path": "modem_a:image/adsp.b25",
+      "bytes": 2636328,
+      "sha256": "a418d7f2ece27c9a87f2ffb6ca5b9fa26ed6cd94681a00e97c054627e038fed9",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b26",
+      "path": "modem_a:image/adsp.b26",
+      "bytes": 3551236,
+      "sha256": "f53617db6e1afdb46c52d59578d8636b7ee16cdac7d446432a35c756adcb62cf",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b28",
+      "path": "modem_a:image/adsp.b28",
+      "bytes": 592,
+      "sha256": "436cdafe2ba672d46d7661c1376a7cffc99b0e85c69ed2e7ad857c1ab3a7d283",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b29",
+      "path": "modem_a:image/adsp.b29",
+      "bytes": 19568,
+      "sha256": "11d25aa949640f252efcf7ba82ac4016348433e3ed84519842bc25eca653b870",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b30",
+      "path": "modem_a:image/adsp.b30",
+      "bytes": 39595,
+      "sha256": "8ccdf2af4f21478de1f1a90eb9609fcbe88f599d1cb92cbd2eb6b26bbca707a3",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b31",
+      "path": "modem_a:image/adsp.b31",
+      "bytes": 490300,
+      "sha256": "fe8781ffd8f56b529625861f2a663bd9176abc65d808269cdf104044a927081c",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b32",
+      "path": "modem_a:image/adsp.b32",
+      "bytes": 211996,
+      "sha256": "45c31e60e2d663fb259ebc591d90a5679630fbbbe58516340a74d331667b1f37",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b33",
+      "path": "modem_a:image/adsp.b33",
+      "bytes": 170892,
+      "sha256": "d69d50483fb6be636b6354bbfa8e81819626a7abd9dc0dbba74ac83a906fe2bb",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b34",
+      "path": "modem_a:image/adsp.b34",
+      "bytes": 288940,
+      "sha256": "0769f2fa16a27493587d913feed21a8d1ea1afeaea61bf8a1a62ab7921c06560",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b35",
+      "path": "modem_a:image/adsp.b35",
+      "bytes": 17968,
+      "sha256": "a9dcc850409e2f63013794fc6d1282b083875546e23303ac967b8beef2fb9aae",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b36",
+      "path": "modem_a:image/adsp.b36",
+      "bytes": 12248,
+      "sha256": "1b2cfae9ee9bb5fbd1edc2073ea76e8e34e715d284d7363ddf5b78ad002203a4",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b37",
+      "path": "modem_a:image/adsp.b37",
+      "bytes": 21056,
+      "sha256": "3c735bdf534640ea6cc8bb5056e4c895a44abb63ed5927019a0393a514bb1fea",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b38",
+      "path": "modem_a:image/adsp.b38",
+      "bytes": 55784,
+      "sha256": "ce199b8b78199e96539ba2fd5251d4081c2e54e5d44fb66b13c6244d4620f1d2",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b39",
+      "path": "modem_a:image/adsp.b39",
+      "bytes": 106080,
+      "sha256": "4ae0998dba9913203e9b3ad4b5d3865c59070d4c940815d450a0ca49bbc78f0f",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b40",
+      "path": "modem_a:image/adsp.b40",
+      "bytes": 495616,
+      "sha256": "62db4516ef28236563f9b242ee86613a06bd65fe5a9cba658fed3f030ca3f8df",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b41",
+      "path": "modem_a:image/adsp.b41",
+      "bytes": 12482072,
+      "sha256": "b4bc995042562a832a468e1a29eacd25008e99c0998914613c2b708d63fd2746",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b42",
+      "path": "modem_a:image/adsp.b42",
+      "bytes": 1597448,
+      "sha256": "71771ad804dee908e851ff4002e33e806209c1b8a677ef3fddbd86651ee48388",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b43",
+      "path": "modem_a:image/adsp.b43",
+      "bytes": 1304,
+      "sha256": "f3a5d79a4d66dec4e2144c1032dfa8d2719d15cd12f1f7e6dfb0ccf263cc552e",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b44",
+      "path": "modem_a:image/adsp.b44",
+      "bytes": 193636,
+      "sha256": "29333e841c37e14e151397d064b7b06c1df797dd932f6cf11338d81b72d5845d",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b45",
+      "path": "modem_a:image/adsp.b45",
+      "bytes": 3676,
+      "sha256": "d208657ca40d796997af71061a8e6a774c7b6a34068179ab21ccaaaf1d634db1",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b46",
+      "path": "modem_a:image/adsp.b46",
+      "bytes": 33707,
+      "sha256": "d39971f9cc73011cc07533221813ec7b8790d0fc9ebd880e987787dfb2087d9d",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b47",
+      "path": "modem_a:image/adsp.b47",
+      "bytes": 481580,
+      "sha256": "642569df525c4c1ec9d1c811163a4c0c75627fc40165d5678b6243c1aa19db28",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b48",
+      "path": "modem_a:image/adsp.b48",
+      "bytes": 11224,
+      "sha256": "5ba696ae8dfe6572683e460f45ce56c123bfd44b14de1a314e1de279cac08142",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b49",
+      "path": "modem_a:image/adsp.b49",
+      "bytes": 96016,
+      "sha256": "f3a08fb87a4fdc1c81da3f5e7db5651eb66bb24614cc814f230f4b7b9d5df9a5",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b50",
+      "path": "modem_a:image/adsp.b50",
+      "bytes": 974848,
+      "sha256": "2725bac2be20b35b296c88a461746fa147a450b4ef1615e78562a809ae5f52b6",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b51",
+      "path": "modem_a:image/adsp.b51",
+      "bytes": 84099,
+      "sha256": "6a285fbbc5b527ae374e8ce418955af843ebdfa497d3f6ad154232dd6ba04106",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b52",
+      "path": "modem_a:image/adsp.b52",
+      "bytes": 962560,
+      "sha256": "71c24aa1ff7b22a50184539248a2b680beba9a236d540d4541cfe9c9132ba792",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b53",
+      "path": "modem_a:image/adsp.b53",
+      "bytes": 53248,
+      "sha256": "e7efcce601dc71a80fc90af4b13b37e07b8fd2933d9a2b34eed77cc218fe20e0",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b54",
+      "path": "modem_a:image/adsp.b54",
+      "bytes": 2954648,
+      "sha256": "0f6bbd9ecef0ccf919b82a7d154286a01557c7f71097f8ea1c58ca14af70abc6",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.b56",
+      "path": "modem_a:image/adsp.b56",
+      "bytes": 6488,
+      "sha256": "750bd91aa1c96df49b59dc62f79a1855ff0eca9b10e1f4fd341131b971d0b1a4",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp-dtb",
+      "name": "adsp_dtb.b00",
+      "path": "modem_a:image/adsp_dtb.b00",
+      "bytes": 148,
+      "sha256": "9dfdc1f505b24d691c9488e4b3ec45ad92227186a718ea113c4567c4eb9cc0ca",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp-dtb",
+      "name": "adsp_dtb.b01",
+      "path": "modem_a:image/adsp_dtb.b01",
+      "bytes": 159164,
+      "sha256": "e182164595e63e62cb8b5e79079ae134306b7258be09402767ef69d73cd771dc",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp-dtb",
+      "name": "adsp_dtb.b02",
+      "path": "modem_a:image/adsp_dtb.b02",
+      "bytes": 3896,
+      "sha256": "d9d524d704c49a5aaff3fc9e1aea0f140b42cf996fe9e209cbd048b874afffce",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp",
+      "name": "adsp.mdt",
+      "path": "modem_a:image/adsp.mdt",
+      "bytes": 8364,
+      "sha256": "1d3cc2dbdfc72921031409109d06c4a9fe570d556af1b7c4ec5f64790b4797e6",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    },
+    {
+      "pin": "adsp-dtb",
+      "name": "adsp_dtb.mdt",
+      "path": "modem_a:image/adsp_dtb.mdt",
+      "bytes": 4044,
+      "sha256": "defde4bd7a0aa3be8a2c3de5aa1e84fdd23730b2e3dde690c8b96f162b4bbf1c",
+      "informational": true,
+      "same_as_os3": false,
+      "note": "PAS/TZ authenticates: no kext hash pin; OS4.0.5.0 rebuilt the ADSP (37 of 56 segments differ from OS3) but the MCA property registry is identical - see mca.evidence"
+    }
+  ],
+  "unit": "pad2"
+}

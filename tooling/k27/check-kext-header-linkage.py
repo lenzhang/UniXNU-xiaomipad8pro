@@ -216,6 +216,17 @@ VIDEO_PINS_STUB = '''#pragma once
 PIANO_FW_PIN(piano_fw_pianovideo_vpu35_4v_pin, "PianoVideo/vpu35_4v.mbn", 1, 0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0);
 extern "C" { extern const uint8_t piano_fw_pianovideo_vpu35_4v[]; extern const uint64_t piano_fw_pianovideo_vpu35_4v_size; }
 '''
+# PianoVideo.cpp also includes the generated firmware known-set tables (firmware/known-sets/README.md, piano-fwset) and calls
+# piano_fwset_use at readArgs: the declaration alone is enough here (linkage only, no link step).
+FWSETS_STUB = '''#pragma once
+#ifdef __cplusplus
+extern "C" {
+#endif
+void piano_fwset_use(const char *value);
+#ifdef __cplusplus
+}
+#endif
+'''
 
 
 def mangled(namespace, name):
@@ -254,6 +265,7 @@ def objects(require):
         stubs = work / 'stubs'
         stubs.mkdir()
         (stubs / 'PianoVideoFirmwarePins.h').write_text(VIDEO_PINS_STUB)   # linkage only: the pin's contents do not matter here
+        (stubs / 'PianoFwSets.h').write_text(FWSETS_STUB)   # linkage only: the known-set tables' one prototype PianoVideo.cpp calls
         for stem, kext, source, includes, namespace, role in CASES:
             out = work / stem
             command = [sys.executable, str(ROOT / 'tooling/k27/build-native-kext.py'), kext, str(ROOT / source), '--out', str(out)]

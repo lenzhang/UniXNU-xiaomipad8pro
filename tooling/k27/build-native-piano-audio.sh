@@ -126,11 +126,14 @@ fi
 python3 "$D/tooling/persist/firmware.py" stage --kext PianoAudio --header "$O/gen/PianoAudioFirmwarePins.h" \
   --source "$O/gen/PianoAudioFirmware.c" "${PRESET:-$O/preset/fs19xx.fsm}=4348:$PRESET_SHA" ${SPK[@]+"${SPK[@]}"}
 rm -rf "$O/preset" "$O/spk"
+# The known-set tables (firmware/known-sets/README.md): hashes and sizes only, no blob; level 5 consults the set selected
+# with piano-fwset when the preset pin misses (AudioAmps.c). Generated into $O/gen beside the pins' header.
+python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
 python3 "$D/tooling/k27/build-native-kext.py" PianoAudio "$P/PianoAudio.cpp" "$P/AudioDsp.cpp" "$P/AudioBoard.cpp" "$P/PianoAudioDevice.cpp" "$P/PianoAudioTap.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" "$P/PianoGpr.c" "$P/PianoAudioReach.c" "$P/AudioSequence.c" "$P/Fs19xx.c" "$P/AudioSha256.c" \
   "$P/AudioSafety.c" "$P/AudioDspLink.c" "$P/AudioPcm.c" "$P/AudioAmps.c" "$P/AudioSession.c" "$P/AudioPreset.c" "$P/FatVolume.c" \
   "$P/AudioLive.c" "$P/AudioSpkProt.c" "$P/AudioMicNs.c" "$P/AudioVa.c" "$P/AudioTxMacro.c" "$D/package/common/PianoFirmware.cpp" "$D/package/common/PianoFirmwareCore.c" "$D/package/common/PianoFirmwareZlib.c" \
-  "$O/gen/PianoAudioFirmware.c" -I "$P" -I "$D/package/common" -I "$O/gen" \
+  "$O/gen/PianoAudioFirmware.c" "$O/gen/PianoFwSets.c" -I "$P" -I "$D/package/common" -I "$O/gen" \
   --obj "${K27_OBJ:-k27-native-obj}"
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # PianoPower's client functions and NativeUfs's partition reader come from those kexts (listed before PianoAudio, named as libraries

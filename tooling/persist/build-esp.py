@@ -60,7 +60,8 @@ unit's pack.
 The amplifiers (docs/drivers/audio.md section 10.3): --audio-preset FSM puts the owner's own copy of the stock amplifier preset
 (foursemi/piano/fs19xx.fsm of the tablet's odm_a, 4348 bytes) at EFI/UniXNU/piano-fs19xx.fsm, where PianoAudio level 5 reads it. It is
 checked as the kernel checks it (the container's size field and CRC16) and must be the stock file (size and SHA-256 as Ubuntu publishes
-them for OS3.0.303.0.WPYCNXM) unless --audio-preset-any; only its sha256 goes into the record. It is vendor data: never commit it, and
+them for OS3.0.303.0.WPYCNXM) unless --audio-preset-any, or the known set PIANO_FWSET names carries it (firmware/known-sets/README.md,
+default os3); only its sha256 goes into the record. It is vendor data: never commit it, and
 keep the image local. Since PianoAudio pins the stock file (PianoAudio/fs19xx.fsm, below), the ESP carries it through the firmware
 directory anyway; --audio-preset is the older path, still read second, and the only one for a non-stock preset.
 The firmware (docs/kc-space.md, package/include/PianoFirmware.h): every file the collection's kexts pin (tooling/persist/firmware.py
@@ -89,6 +90,8 @@ import firmware  # noqa: E402
 import boot_args  # noqa: E402   # with_clock_floor: the ADT's RTC-invalid floor (args governance 2026-12-01)
 # the daily profile's Category A flags (the 2026-12-02 hidden-features audit's Fix-image gate), by path like build-ram-images.py
 daily_cat_a = common.by_path('daily_cat_a', Path(__file__).resolve().parents[1] / 'k273/daily-cat-a-args.py')  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'firmware'))
+import fwsets  # noqa: E402
 
 EPOCH = 1262304000
 LABEL, SERIAL = 'PIANOESP', '50494e4f'
@@ -559,8 +562,19 @@ def check_audio_preset(path, any_preset):
         raise SystemExit(f'--audio-preset: {path} has {len(data)} bytes: not an fs19xx.fsm container')
     if int.from_bytes(data[22:24], 'little') != len(data) or int.from_bytes(data[24:26], 'little') != fsm_crc16(data[26:]):
         raise SystemExit(f'--audio-preset: {path} is not a valid fs19xx.fsm container (size field or CRC16)')
-    stock = len(data) == AUDIO_PRESET_BYTES and common.sha(path) == AUDIO_PRESET_SHA256
+    sha = common.sha(path)
+    stock = len(data) == AUDIO_PRESET_BYTES and sha == AUDIO_PRESET_SHA256
     if not stock and not any_preset:
+        # The known set PIANO_FWSET names (default os3, whose fs19xx.fsm row is the stock identity above, so a non-stock
+        # file matches nothing there) may carry this preset: an exact (bytes, sha256) match of its row is taken without
+        # --audio-preset-any and recorded as non-stock, exactly like that flag's accept.
+        known_set = None
+        with contextlib.suppress(fwsets.FwSetError):   # a set name that is not in firmware/known-sets refuses as today
+            known_set = fwsets.active_set()
+        row = fwsets.find(known_set, 'fs19xx.fsm') if known_set else None
+        if fwsets.matches(row, len(data), sha):
+            print(f'audio preset: {row["name"]} is the {known_set["id"]} known set (sha256 {row["sha256"]})')
+            return path, False
         raise SystemExit(f'--audio-preset: {path} is not the stock fs19xx.fsm (OS3.0.303.0.WPYCNXM: {AUDIO_PRESET_BYTES} bytes, sha256 '
                          f'{AUDIO_PRESET_SHA256[:16]}...); --audio-preset-any takes it (and the kernel then needs piano-audio-preset-any=1)')
     return path, stock

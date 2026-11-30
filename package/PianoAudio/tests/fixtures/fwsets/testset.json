@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "id": "test",
+  "short_name": "test",
+  "kind": "Piano firmware known set: host-test fixture (the synthetic container of package/PianoAudio/tests/synthetic_fsm.h; no firmware blob is committed here)",
+  "os_build": "test",
+  "files": [
+    {
+      "pin": "audio-preset",
+      "name": "fs19xx.fsm",
+      "path": "test",
+      "bytes": 364,
+      "sha256": "ffbb25105522a87decda3ba7d25bafcc858c7d578427634ce827837c375f5d71",
+      "note": "the host-test synthetic preset, hashed exactly as sfsm_build(fsm, 4096, 0) makes it (tests/preset_host.c)"
+    }
+  ]
+}

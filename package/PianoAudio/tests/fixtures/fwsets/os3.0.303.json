@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "id": "os3.0.303",
+  "short_name": "os3",
+  "kind": "Piano firmware known set: host-test fixture standing in for the committed OS3.0.303 set (the default; the preset pin as AudioSha256.c holds it)",
+  "os_build": "OS3.0.303.0.WPYCNXM",
+  "files": [
+    {
+      "pin": "audio-preset",
+      "name": "fs19xx.fsm",
+      "path": "odm_a:/odm/firmware/fs19xx.fsm",
+      "bytes": 4348,
+      "sha256": "ab060b8476065bd789f327f7f8e724a2e17d94e93a85e2e8aa4b4954ce88b90e",
+      "note": "the repository's own OS3 preset pin (package/PianoAudio/AudioSha256.c); the row that makes the fixture's default the os3 default"
+    }
+  ]
+}

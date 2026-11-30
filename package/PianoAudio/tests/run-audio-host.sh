@@ -12,6 +12,11 @@ trap 'rm -r -- "$temp_dir"' EXIT
 build_dir=${2:-$temp_dir}
 mkdir -p "$build_dir"
 
+# The known-set tables the amp verdict (AudioAmps.c) and the preset test consult, from the test fixtures
+# (tests/fixtures/fwsets: a "test" set pinning the synthetic preset and the os3 default as AudioSha256.c pins it).
+mkdir -p "$build_dir/gen"
+python3 "$P/../../tooling/firmware/make-fwset-header.py" --sets "$P/tests/fixtures/fwsets" --out-dir "$build_dir/gen"
+
 checks=(-O1 -g -Wall -Wextra -Werror '-fsanitize=address,undefined' -fno-sanitize-recover=all)
 export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}halt_on_error=1"
 export UBSAN_OPTIONS="${UBSAN_OPTIONS:+$UBSAN_OPTIONS:}halt_on_error=1"
@@ -26,7 +31,7 @@ else
   echo "SKIP level_dictionary_host (requires macOS CoreFoundation)"
 fi
 
-C=("${CC:-cc}" -std=c11 "${checks[@]}" -I "$P")
+C=("${CC:-cc}" -std=c11 "${checks[@]}" -I "$P" -I "$build_dir/gen")
 run_test() {
   local test=$1
   shift
@@ -37,7 +42,8 @@ run_test() {
 reach=("$P/PianoAudioReach.c" "$P/PianoGpr.c")
 sequence=("$P/AudioSequence.c" "${reach[@]}")
 amp_drivers=("$P/Fs19xx.c" "$P/AudioSha256.c")
-amps=("$P/AudioAmps.c" "${amp_drivers[@]}")
+fwsets=("$build_dir/gen/PianoFwSets.c")   # the fixture tables AudioAmps.c consults for a non-stock preset
+amps=("$P/AudioAmps.c" "${amp_drivers[@]}" "${fwsets[@]}")
 session=("$P/AudioSession.c" "${amps[@]}" "${sequence[@]}" "$P/AudioSafety.c" "$P/AudioDspLink.c")
 live=("$P/AudioSpkProt.c" "$P/AudioMicNs.c" "${session[@]}")
 micns=("$P/AudioMicNs.c" "$P/AudioSpkProt.c" "${sequence[@]}")

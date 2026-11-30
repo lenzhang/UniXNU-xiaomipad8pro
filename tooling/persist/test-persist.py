@@ -13,10 +13,12 @@
   test-persist.py [--keep DIR]
 """
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 import plistlib
@@ -827,6 +829,89 @@ def test_maint_attach(tmp):
           'attach can fetch, verify, and publish the optional maint-fast-io helper')
 
 
+def test_audio_preset(tmp):
+    """build-esp.py's check_audio_preset against the firmware known set (PIANO_FWSET, default os3, tooling/firmware/fwsets.py):
+    the os3 default and the PIANO_FWSET=os4 refusal are byte-for-byte the existing messages (a synthetic valid container whose
+    sha is in no set); the stock path stays stock and prints no set line (the real blob is not committed, so the stock identity
+    is simulated with the module's pinned constants); the set-accept path is asserted with a fixture set injected through
+    fwsets.active_set, because fwsets.load() only reads firmware/known-sets and a synthetic hash cannot live there."""
+    print('== build-esp.py: check_audio_preset and the known set')
+    spec = importlib.util.spec_from_file_location('build_esp', HERE / 'build-esp.py')
+    esp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(esp)
+
+    def container(n):
+        data = bytearray(os.urandom(n))
+        data[22:24] = n.to_bytes(2, 'little')
+        data[24:26] = esp.fsm_crc16(bytes(data[26:])).to_bytes(2, 'little')
+        return bytes(data)
+
+    def refusal(path):   # the existing text, byte for byte
+        return (f'--audio-preset: {path} is not the stock fs19xx.fsm (OS3.0.303.0.WPYCNXM: {esp.AUDIO_PRESET_BYTES} bytes, sha256 '
+                f'{esp.AUDIO_PRESET_SHA256[:16]}...); --audio-preset-any takes it (and the kernel then needs piano-audio-preset-any=1)')
+
+    def call_or_exit(path, any_preset=False):
+        """('ok', (path, stock)) or ('exit', the SystemExit text), capturing stdout."""
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                return 'ok', esp.check_audio_preset(path, any_preset), out
+            except SystemExit as e:
+                return 'exit', str(e), out
+
+    saved = os.environ.pop('PIANO_FWSET', None)
+    try:
+        # (a) os3 default: a valid container that is not the stock file refuses with the existing text
+        f = tmp / 'preset-default.fsm'
+        f.write_bytes(container(100))
+        rc, msg, out = call_or_exit(f.resolve())
+        check(rc == 'exit' and msg == refusal(f.resolve()) and out.getvalue() == '',
+              'os3 default (PIANO_FWSET unset): a non-stock preset refuses with the existing text, no new line')
+
+        os.environ['PIANO_FWSET'] = 'os4'
+        # (b) PIANO_FWSET=os4: the stock file still takes the stock path, no set line (identity simulated)
+        f2 = tmp / 'preset-stock.fsm'
+        data2 = container(esp.AUDIO_PRESET_BYTES)
+        f2.write_bytes(data2)
+        with patch.object(esp, 'AUDIO_PRESET_SHA256', hashlib.sha256(data2).hexdigest()):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                r = esp.check_audio_preset(f2.resolve(), False)
+        check(r == (f2.resolve(), True) and out.getvalue() == '',
+              'PIANO_FWSET=os4: the stock file takes the stock path (stock=True) and prints no set line')
+        # (b) PIANO_FWSET=os4: a valid container whose sha is not the os4 row (its fs19xx.fsm row is the OS3 identity) refuses
+        f3 = tmp / 'preset-not-os4.fsm'
+        f3.write_bytes(container(100))
+        rc, msg, out = call_or_exit(f3.resolve())
+        check(rc == 'exit' and msg == refusal(f3.resolve()) and out.getvalue() == '',
+              'PIANO_FWSET=os4: a non-stock preset not in the os4 set refuses with the existing text')
+        del os.environ['PIANO_FWSET']
+
+        # (c) set-accept through a fixture set (fwsets.load reads firmware/known-sets only, so the active_set is injected):
+        # a row matching the staged file's (bytes, sha256) is taken without --audio-preset-any and recorded non-stock
+        f4 = tmp / 'preset-setrow.fsm'
+        data4 = container(1000)
+        f4.write_bytes(data4)
+        sha4 = hashlib.sha256(data4).hexdigest()
+        fixture = {'id': 'fixture-set', 'short_name': 'fixture',
+                   'files': [{'name': 'fs19xx.fsm', 'bytes': len(data4), 'sha256': sha4}]}
+        with patch.object(esp.fwsets, 'active_set', return_value=fixture):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                r = esp.check_audio_preset(f4.resolve(), False)
+        check(r == (f4.resolve(), False),
+              'known-set match: taken without --audio-preset-any, returned as non-stock like that flag\'s accept')
+        check(out.getvalue() == f'audio preset: fs19xx.fsm is the fixture-set known set (sha256 {sha4})\n',
+              'known-set match: exactly one loud line naming the file and the set')
+        # an unknown set name fails safe: refuses exactly as the os3 default does
+        with patch.object(esp.fwsets, 'active_set', side_effect=esp.fwsets.FwSetError('no known set "os9"')):
+            rc, msg, out = call_or_exit(f4.resolve())
+        check(rc == 'exit' and msg == refusal(f4.resolve()) and out.getvalue() == '',
+              'PIANO_FWSET naming a set that is not in firmware/known-sets: refuses with the existing text')
+    finally:
+        if saved is None:
+            os.environ.pop('PIANO_FWSET', None)
+        else:
+            os.environ['PIANO_FWSET'] = saved
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--fake-shell', nargs=2)
@@ -839,6 +924,7 @@ def main():
     tmp.mkdir(parents=True, exist_ok=True)
     try:
         test_maint_attach(tmp)
+        test_audio_preset(tmp)
         test_tablet_sh(tmp)
         fixtures = tmp / 'fixtures'
         pins = make_install_fixtures(fixtures)

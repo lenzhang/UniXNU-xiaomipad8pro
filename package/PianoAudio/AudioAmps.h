@@ -60,6 +60,10 @@ uint8_t audio_amp_address(unsigned slot);
 /* The preset as read: AudioPresetOk, or why it is refused. any: a valid container that is not the stock file is taken. */
 int audio_preset_check(const uint8_t *data, uint32_t size, int any, int *fsm_error, int *stock);
 const char *audio_preset_error(int error);
+/* 1 when the preset checked last was taken because the active known set pins it (piano-fwset, firmware/known-sets/
+ * README.md) rather than because it is the stock file this build pins; the caller names the file and the set once.
+ * 0 for the stock file, for piano-audio-preset-any=1 and for every refusal. */
+int audio_preset_known_set(void);
 const char *audio_amps_error(int error);
 
 /* The reset lines held low 10 ms, then released; 5 ms later each amplifier probed (DEVID polled for up to 100 ms). Returns the slots

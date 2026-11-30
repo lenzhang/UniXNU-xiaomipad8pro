@@ -4,7 +4,7 @@
 // zero-padded, a long one cut at 32 with its real length), nothing delivered and only the count moved without a client, and the
 // charger codec's side of the hook: PianoMca.c returns McaPanNotified for a 32-byte DisplayPort notification and queues its
 // acknowledgement whether or not anyone watches.
-//   c++ -std=c++20 -I.. -I../../include port_events_host.cpp ../PortEvents.c ../PianoMca.c -DPIANO_PORT_EVENTS_TEST
+//   c++ -std=c++20 -I.. -I../../include -I<gen> port_events_host.cpp ../PortEvents.c ../PianoMca.c <gen>/PianoFwSets.c -DPIANO_PORT_EVENTS_TEST   # <gen>: out/native-kexts/PianoPower/gen
 #include <cstdio>
 #include <cstring>
 #include <vector>

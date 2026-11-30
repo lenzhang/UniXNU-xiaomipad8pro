@@ -2,6 +2,7 @@
 /* The four amplifiers as a group: see AudioAmps.h. */
 #include "AudioAmps.h"
 #include "AudioSha256.h"
+#include "PianoFwSets.h"
 
 static const uint8_t kAddress[AUDIO_AMPS] = AUDIO_AMP_ADDRESSES;
 static const char *const kName[AUDIO_AMPS] = {"Top Left", "Top Right", "Bottom Left", "Bottom Right"};
@@ -36,17 +37,33 @@ void audio_amps_init(AudioAmps *g, const AudioAmpsIo *io)
     }
 }
 
+/* The preset last checked was taken because a known set pins it, not because it is the stock file this build pins
+ * (piano-fwset, firmware/known-sets/README.md): the caller says so once, loudly, naming the file and the set. Every
+ * audio_preset_check starts by clearing it; the stock file, a file taken with piano-audio-preset-any=1 (the owner asked
+ * for it, so nothing needs saying) and every refusal leave it 0. */
+static int gPresetKnownSet;
+
+int audio_preset_known_set(void) {return gPresetKnownSet;}
+
 int audio_preset_check(const uint8_t *data, uint32_t size, int any, int *fsm_error, int *stock)
 {
     int st = 0, fe = FsmOk;
     int r = AudioPresetOk;
+    gPresetKnownSet = 0;
     if (!data || !size) r = AudioPresetMissing;
     else if (size > AUDIO_PRESET_MAX_BYTES) r = AudioPresetTooBig;
     else {
         st = audio_preset_is_stock(data, size);
         fe = fsm_check(data, size, 0);
         if (fe != FsmOk) r = AudioPresetBadContainer;
-        else if (!st && !any) r = AudioPresetNotStock;
+        else if (!st && !any) {
+            /* Not the file this build pins and the owner said nothing: the active known set's own row for it decides,
+             * the way every driver consults the set when its pin misses. A digest no set carries stays refused. */
+            uint8_t digest[32];
+            audio_sha256(data, size, digest);
+            if (piano_fwset_match(piano_fwset_active(), "fs19xx.fsm", size, digest)) gPresetKnownSet = 1;
+            else r = AudioPresetNotStock;
+        }
     }
     if (fsm_error) *fsm_error = fe;
     if (stock) *stock = st;

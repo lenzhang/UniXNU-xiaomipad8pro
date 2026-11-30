@@ -12,13 +12,19 @@ checks=(-O1 -g -Wall -Wextra -Werror '-fsanitize=address,undefined' -fno-sanitiz
 export ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1}"
 export UBSAN_OPTIONS="halt_on_error=1${UBSAN_OPTIONS:+:$UBSAN_OPTIONS}"
 
+# VideoFirmware.h consults the known-set tables on a pin miss (firmware/known-sets/README.md): generate them and link the
+# table into every test, so bringup_host, enc_host and video_vt_cancel_e1_handoff_host resolve piano_fwset_* (default os3).
+mkdir -p "$build_dir/gen"
+python3 tooling/firmware/make-fwset-header.py --out-dir "$build_dir/gen"
+"${CC:-cc}" -std=c11 "${checks[@]}" -I "$build_dir/gen" -c "$build_dir/gen/PianoFwSets.c" -o "$build_dir/PianoFwSets.o"
+
 run_video_test() {
   local test=$1
   case $test in
     bringup_host)
       "${CC:-cc}" -std=c11 "${checks[@]}" -c package/PianoVideo/QcomMdt.c -o "$build_dir/QcomMdt.o"
-      "${CXX:-c++}" -std=c++20 "${checks[@]}" -I package/PianoVideo -I package/include \
-        package/PianoVideo/tests/bringup_host.cpp "$build_dir/QcomMdt.o" -o "$build_dir/bringup_host"
+      "${CXX:-c++}" -std=c++20 "${checks[@]}" -I package/PianoVideo -I package/include -I "$build_dir/gen" \
+        package/PianoVideo/tests/bringup_host.cpp "$build_dir/QcomMdt.o" "$build_dir/PianoFwSets.o" -o "$build_dir/bringup_host"
       # The model uses a synthetic image. The native build can also check the optional vpu35_4v.mbn.
       VIDEO_HOST_FW='' "$build_dir/bringup_host"
       ;;
@@ -44,8 +50,8 @@ run_video_test() {
       "$build_dir/vt_serializer_host"
       ;;
     *)
-      "${CXX:-c++}" -std=c++20 "${checks[@]}" -I package/PianoVideo -I package/PianoVideo/vt -I package/include \
-        "package/PianoVideo/tests/$test.cpp" -o "$build_dir/$test"
+      "${CXX:-c++}" -std=c++20 "${checks[@]}" -I package/PianoVideo -I package/PianoVideo/vt -I package/include -I "$build_dir/gen" \
+        "package/PianoVideo/tests/$test.cpp" "$build_dir/PianoFwSets.o" -o "$build_dir/$test"
       "$build_dir/$test"
       case $test in
         vt_cancel_host)

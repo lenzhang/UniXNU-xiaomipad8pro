@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: clang++ -std=c++20 -Wall -Wextra -Werror -Wno-c99-designator -g -fsanitize=address,undefined -fno-sanitize-recover=all -D_Static_assert=static_assert -I.. -I../../include -x c++ pps_buck_hv2_audit_host.cpp ../ChargePolicy.c ../PianoMca.c -o /tmp/pps_buck_hv2_audit_host && /tmp/pps_buck_hv2_audit_host
+// Build: clang++ -std=c++20 -Wall -Wextra -Werror -Wno-c99-designator -g -fsanitize=address,undefined -fno-sanitize-recover=all -D_Static_assert=static_assert -I.. -I../../include -x c++ pps_buck_hv2_audit_host.cpp ../ChargePolicy.c ../PianoMca.c <gen>/PianoFwSets.c -o /tmp/pps_buck_hv2_audit_host   # <gen>: out/native-kexts/PianoPower/gen, -I there && /tmp/pps_buck_hv2_audit_host
 //
 // Synthetic MCA samples and source responses. Exercise the real buck policy,
 // transport queue, ACK parser, UCSI revocation and thermal snapshot exporter.

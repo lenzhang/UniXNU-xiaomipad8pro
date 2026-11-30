@@ -57,6 +57,7 @@
 #include "AudioPower.h"
 #include "AudioSpkProt.h"
 #include "AudioLive.h"
+#include "PianoFwSets.h"
 #include <PianoPowerContract.h>
 
 using namespace pianoaudio;
@@ -84,6 +85,12 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 
 void readArgs()
 {
+  // piano-fwset (firmware/known-sets/README.md): which known set's rows this kext may take when its own pin misses
+  // ("os3"/"os4" or a set id; absent, empty or unknown: the os3 default, today's behaviour). Selected once here,
+  // before any preset check; level 5 (AudioSession.c) consults it when the preset is not the stock file.
+  char fwset[16] = {};
+  PE_parse_boot_argn("piano-fwset", fwset, sizeof fwset - 1);
+  piano_fwset_use(fwset);
   gArgs.sleep = bootArg("piano-audio-sleep", 1);   // governed default: absent = 1, the sleep contract; =0 keeps Audio out of it
   gArgs.level = bootArg("piano-audio", pianoboot::kDefaultAudioLevel);
   gArgs.smmu = bootArg("piano-audio-smmu", 1);

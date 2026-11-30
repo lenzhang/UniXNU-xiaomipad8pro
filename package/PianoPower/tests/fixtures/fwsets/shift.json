@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "id": "shift",
+  "short_name": "shift",
+  "kind": "Host-test fixture: the +1 PD-class shift the PianoMca.h comment used to expect from HyperOS 4 (every id at or above 0x2100b moved up one; the charger class unchanged). Not a real firmware set.",
+  "os_build": "shift-fixture",
+  "mca": {
+    "mipps": "ok",
+    "ids": {
+      "status": "0x2001", "usb_type": "0x20001", "bus_voltage": "0x20002", "bus_current": "0x20004", "fcc": "0x2005",
+      "term_current": "0x2006", "term_volt": "0x2007", "icl": "0x2008", "lpd_status": "0x2000a", "real_type": "0x2000c",
+      "otg_boost": "0x200d", "otg_gate": "0x200e", "pen_boost": "0x200f", "aicl_enable": "0x2012", "rerun_aicl": "0x2013",
+      "restart_aicl": "0x2014", "input_suspend": "0x2019", "otg_cfg": "0x201a", "cid_cfg": "0x201b", "cp_state": "0x201c",
+      "qc_pulse": "0x201d", "qc_volt": "0x2011", "aicl_status": "0x2029", "pack_voltage": "0x2026", "pack_current": "0x2027",
+      "tbat": "0x202a", "charge_enable": "0x2003", "verify": "0x21002", "mipps_version": "0x21003", "mipps_vdm_base": "0x21003",
+      "mipps_auth": "0x21007", "data_role": "0x2100d", "pd_state": "0x2100e", "mipps_adapter_id": "0x2100f",
+      "pd_verified": "0x21011", "pdos": "0x21012", "mipps_uvdm_state": "0x21013", "typec_mode": "0x21016",
+      "pps": "0x21018", "pd_fixed": "0x21019", "otg_plugin": "0x21021", "cc_toggle": "0x21022", "snk_src": "0x21023"
+    }
+  },
+  "files": []
+}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Build: clang++ -std=c++20 -Wall -Wextra -Werror -Wno-c99-designator -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -D_Static_assert=static_assert -I.. -I../../include -x c++ power_buck_health_stress_host.cpp ../ChargePolicy.c ../PianoMca.c -o /tmp/power_buck_health_stress_host && /tmp/power_buck_health_stress_host
+// Build: clang++ -std=c++20 -Wall -Wextra -Werror -Wno-c99-designator -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -D_Static_assert=static_assert -I.. -I../../include -x c++ power_buck_health_stress_host.cpp ../ChargePolicy.c ../PianoMca.c <gen>/PianoFwSets.c -o /tmp/power_buck_health_stress_host   # <gen>: out/native-kexts/PianoPower/gen, -I there && /tmp/power_buck_health_stress_host
 //
 // Simulated time and synthetic firmware. Exercise the host policy, MCA wire
 // codec and gauge I2C reads with the pump off. UCSI enters at the publication

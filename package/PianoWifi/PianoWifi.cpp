@@ -122,6 +122,7 @@
 #include "WifiSurvey.h"
 #include "WifiWlfw.h"
 #include "WifiAspm.h"
+#include "PianoFwSets.h"
 #include "WifiDeafJoin.h"
 #include "WifiReg11d.h"
 #define PIANO_WCN_RAILS_KERNEL
@@ -199,6 +200,11 @@ uint32_t gRpmhIrqOnly = 1;
 
 void readArgs()
 {
+  // piano-fwset (firmware/known-sets/README.md): which known set's rows the level 4 image hash may name when this build's
+  // amss pin misses ("os3"/"os4" or a set id; absent, empty or unknown: the os3 default, today's behaviour). Selected once here.
+  char fwset[16] = {};
+  PE_parse_boot_argn("piano-fwset", fwset, sizeof fwset - 1);
+  piano_fwset_use(fwset);
   gArgs.level = bootArg("piano-wifi", pianoboot::kDefaultWifiLevel);
   gArgs.spmi = bootArg("piano-wifi-spmi", 0);
   gArgs.smmu = bootArg("piano-wifi-smmu", 1);
@@ -2251,11 +2257,19 @@ void imageHash(const char *when, bool whole)
   uint8_t sbl[32], file[32];
   hashSpans(gImage.spans, 1, bounce, kBounceBytes, copy, sbl);
   const bool sblStock = sha256Same(sbl, kAmssStockSblSha256);
+  // What the known set selected with piano-fwset says about a digest this build's pin missed (firmware/known-sets/README.md):
+  // the boot loader is the amss row's pinned prefix, the file as the window holds it is the whole row. Only the non-stock
+  // lines carry the clause, so the stock lines (pad1's) stay byte for byte what they are today.
+  const PianoFwSet *set = piano_fwset_active();
+  const PianoFwPin *amss = piano_fwset_pin(set, kAmssName);
+  const bool sblSet = amss && amss->prefix_sha && amss->prefix_bytes == gImage.spans[0].bytes && sha256Same(sbl, amss->prefix_sha);
+  char sblClause[64] = "";
+  if (!sblStock) fwsetClause(sblClause, sizeof sblClause, sblSet, set->id);
   if (!whole) {
     IOFreeData(bounce, kBounceBytes);
-    note("firmware: %s: the boot loader in the window %s (sha256 %02x%02x%02x%02x...)", when,
+    note("firmware: %s: the boot loader in the window %s (sha256 %02x%02x%02x%02x...)%s", when,
          sblStock ? "is still the stock file's first 512 KiB" : "is NOT the stock file's first 512 KiB", sbl[0], sbl[1], sbl[2],
-         sbl[3]);
+         sbl[3], sblClause);
     return;
   }
   // The whole file: the boot loader's buffer is its first 512 KiB, the segments the rest (peach's split; WCN7850's layout would
@@ -2263,10 +2277,13 @@ void imageHash(const char *when, bool whole)
   hashSpans(gImage.spans + gImage.fileFrom, gImage.count - gImage.fileFrom, bounce, kBounceBytes, copy, file);
   IOFreeData(bounce, kBounceBytes);
   const bool fileStock = gImage.bytes == kAmssStockBytes && sha256Same(file, kAmssStockSha256);
-  note("firmware: %s: boot loader sha256 %02x%02x%02x%02x... (%s), the file as the window holds it, %u bytes, sha256 "
-       "%02x%02x%02x%02x... (%s)",
-       when, sbl[0], sbl[1], sbl[2], sbl[3], sblStock ? "the stock file's first 512 KiB" : "NOT the stock boot loader", gImage.bytes,
-       file[0], file[1], file[2], file[3], fileStock ? "the stock amss20.bin Ubuntu runs" : "NOT the stock amss20.bin");
+  const bool fileSet = piano_fwset_match(set, kAmssName, gImage.bytes, file);
+  char fileClause[64] = "";
+  if (!fileStock) fwsetClause(fileClause, sizeof fileClause, fileSet, set->id);
+  note("firmware: %s: boot loader sha256 %02x%02x%02x%02x... (%s)%s, the file as the window holds it, %u bytes, sha256 "
+       "%02x%02x%02x%02x... (%s)%s",
+       when, sbl[0], sbl[1], sbl[2], sbl[3], sblStock ? "the stock file's first 512 KiB" : "NOT the stock boot loader", sblClause, gImage.bytes,
+       file[0], file[1], file[2], file[3], fileStock ? "the stock amss20.bin Ubuntu runs" : "NOT the stock amss20.bin", fileClause);
 }
 
 // After a failed level 4: where the chip's DMA went. The PCI status and AER words of both ends (a request the root complex

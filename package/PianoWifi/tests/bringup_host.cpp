@@ -1523,6 +1523,12 @@ static void testSha256()
   // the pins are the manifest's (xiaomipad-8pro-mainline firmware/piano-wlan.json) and the boot loader's
   CHECK(hex(kAmssStockSha256) == "02bbc028f73229c96ccede7474b230d39d2186dc5d9db7737f69381b8dd33cac");
   CHECK(hex(kAmssStockSblSha256) == "c0e4bb917b2979f57790922860aa01a52ca7772db62e0f9597e0bd56ff79d708");
+  // the known set's clause on the non-stock lines (WifiPbl.h fwsetClause, piano-fwset): naming the set the bytes belong to,
+  // or the set they are not in; the stock lines carry nothing and a set without an id gives the empty clause
+  char clause[64];
+  CHECK(!std::strcmp(fwsetClause(clause, sizeof clause, true, "os4.0.5"), "; the os4.0.5 known set"));
+  CHECK(!std::strcmp(fwsetClause(clause, sizeof clause, false, "os3.0.303"), "; not in set os3.0.303"));
+  CHECK(fwsetClause(clause, sizeof clause, false, nullptr)[0] == '\0');
 }
 
 // The chip's registers as chipPowerOnReset reaches them: an LTSSM word that takes a few writes, a reset cause that clears on read.

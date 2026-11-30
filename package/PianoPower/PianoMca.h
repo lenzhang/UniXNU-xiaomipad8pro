@@ -48,8 +48,12 @@ extern "C" {
 #define PIANO_MCA_UCSI_NOTIFY 0x13u
 #define PIANO_MCA_UCSI_REQUEST_BYTES 12u
 
-/* Properties; bits 31:16 are the class (0 charger and battery, 2 USB and PD). The PD ids are the OS3 firmware's (HyperOS 4 firmware
- * inserts one at 0x2100b and moves the later ones up by one). */
+/* Properties; bits 31:16 are the class (0 charger and battery, 2 USB and PD). The ids here are the OS3 firmware's and the canonical
+ * ones of the codec: every request maps them through the active firmware set (piano_fwset_active, the boot arg piano-fwset, default
+ * os3) at send, and every answer back. pad2's OS4.0.5.0 charger firmware carries the SAME ids (the property registry in its adsp.b10
+ * matches OS3's record for record; the +1 shift this comment expected does not exist in that build), so os4 behaves like os3 here; a
+ * set whose table lacks a key has the codec skip the read or refuse the write, and piano_fwset_mipps false refuses MiPPS (plain PD
+ * only). */
 #define PIANO_MCA_STATUS 0x2001u
 /* The input path, read only here (§5c): the charger firmware can suspend the USB input independently of the input current limit and
  * the charger's enable bit, and its automatic input-current limiting (AICL) walks the limit down when the source sags. Ids from the

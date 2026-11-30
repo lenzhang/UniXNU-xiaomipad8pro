@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "PianoMca.h"
+#include "PianoFwSets.h"   /* the active firmware set's property ids (piano-fwset, default os3) */
 #include "ChargePolicy.h"  /* strict PD buck current ceiling */
 
 #define NO_CYCLE 0xffu
@@ -47,6 +48,87 @@ static const struct {uint32_t property; uint8_t pd;} kFields[McaFields] = {
 
 _Static_assert(McaFields <= 32, "PianoMca.valid has one bit per field");
 
+/* The codec speaks the OS3 property ids internally (the constants of PianoMca.h, this file's case labels and the policy's); what goes
+ * on the wire is the active firmware set's id for the same key (PianoFwSets.h, piano-fwset, default os3), and what comes back is
+ * mapped before any decision. os3 maps every id to itself: today's bytes on the wire, today's decisions. A set that lacks a key
+ * resolves to 0: the cycle skips the read, a queued write or auxiliary request of it is refused, MiPPS is refused outright
+ * (piano_fwset_mipps). pad2's OS4.0.5.0 set resolves to the same values as os3 (the evidence is in its known-set JSON). */
+static const struct {uint32_t property; const char *key;} kAllProps[] = {
+    {PIANO_MCA_STATUS, "status"},
+    {PIANO_MCA_USB_TYPE, "usb_type"},
+    {PIANO_MCA_BUS_VOLTAGE, "bus_voltage"},
+    {PIANO_MCA_BUS_CURRENT, "bus_current"},
+    {PIANO_MCA_REAL_TYPE, "real_type"},
+    {PIANO_MCA_ICL, "icl"},
+    {PIANO_MCA_FCC, "fcc"},
+    {PIANO_MCA_TERM_CURRENT, "term_current"},
+    {PIANO_MCA_TERM_VOLT, "term_volt"},
+    {PIANO_MCA_LPD_STATUS, "lpd_status"},
+    {PIANO_MCA_OTG_BOOST, "otg_boost"},
+    {PIANO_MCA_OTG_GATE, "otg_gate"},
+    {PIANO_MCA_PEN_BOOST, "pen_boost"},
+    {PIANO_MCA_QC_VOLT, "qc_volt"},
+    {PIANO_MCA_AICL_ENABLE, "aicl_enable"},
+    {PIANO_MCA_RERUN_AICL, "rerun_aicl"},
+    {PIANO_MCA_RESTART_AICL, "restart_aicl"},
+    {PIANO_MCA_INPUT_SUSPEND, "input_suspend"},
+    {PIANO_MCA_OTG_CFG, "otg_cfg"},
+    {PIANO_MCA_CID_CFG, "cid_cfg"},
+    {PIANO_MCA_CP_STATE, "cp_state"},
+    {PIANO_MCA_QC_PULSE, "qc_pulse"},
+    {PIANO_MCA_AICL_STATUS, "aicl_status"},
+    {PIANO_MCA_PACK_VOLTAGE, "pack_voltage"},
+    {PIANO_MCA_PACK_CURRENT, "pack_current"},
+    {PIANO_MCA_TBAT, "tbat"},
+    {PIANO_MCA_CHARGE_ENABLE, "charge_enable"},
+    {PIANO_MCA_VERIFY, "verify"},
+    {0x21003u, "mipps_version"},   /* the VDM command channel: command n at 0x21003 + n - 1, so one id */
+    {0x21007u, "mipps_auth"},
+    {PIANO_MCA_DATA_ROLE, "data_role"},
+    {PIANO_MCA_PD_STATE, "pd_state"},
+    {0x2100eu, "mipps_adapter_id"},
+    {PIANO_MCA_PD_VERIFIED, "pd_verified"},
+    {PIANO_MCA_PDOS, "pdos"},
+    {0x21012u, "mipps_uvdm_state"},
+    {PIANO_MCA_TYPEC_MODE, "typec_mode"},
+    {PIANO_MCA_PPS, "pps"},
+    {PIANO_MCA_PD_FIXED, "pd_fixed"},
+    {PIANO_MCA_OTG_PLUGIN, "otg_plugin"},
+    {PIANO_MCA_CC_TOGGLE, "cc_toggle"},
+    {PIANO_MCA_SNK_SRC, "snk_src"},
+};
+#define KALL_PROPS (sizeof kAllProps / sizeof kAllProps[0])
+static uint32_t sPropWire[KALL_PROPS];   /* canonical -> the set's wire id (0: unknown in this set) */
+
+static unsigned prop_at(uint32_t property)
+{
+    for (unsigned i = 0; i < KALL_PROPS; ++i)
+        if (kAllProps[i].property == property) return i;
+    return KALL_PROPS;
+}
+
+/* The active set's ids for every key; os3 gives the constants back (byte-identical). */
+static void fwset_resolve(void)
+{
+    const PianoFwSet *s = piano_fwset_active();
+    for (unsigned i = 0; i < KALL_PROPS; ++i) sPropWire[i] = piano_fwset_mca_id(s, kAllProps[i].key);
+}
+
+/* canonical -> the id on the wire; 0 refuses. An id outside the table (there is none today) passes as itself. */
+static uint32_t mca_wire(uint32_t property)
+{
+    const unsigned i = prop_at(property);
+    return i == KALL_PROPS ? property : sPropWire[i];
+}
+
+/* the id on the wire -> canonical; an unknown id stays itself (the answer then matches nothing, as a foreign id never did). */
+static uint32_t mca_canon(uint32_t wire)
+{
+    for (unsigned i = 0; i < KALL_PROPS; ++i)
+        if (sPropWire[i] == wire) return kAllProps[i].property;
+    return wire;
+}
+
 /* piano's OTG configuration (PIANO_MCA_OTG_CFG): the charger boost, the PMIC GPIO controller, no external GPIOs. */
 static const uint32_t kOtgConfig[4] = {0, 1, 0xffffffffu, 0xffffffffu};
 
@@ -68,6 +150,7 @@ void piano_mca_init(PianoMca *m, unsigned policy, int hv_allowed)
     m->cursor = NO_CYCLE;
     m->policy = policy ? 1 : 0;
     m->hv_allowed = policy && hv_allowed;
+    fwset_resolve();   /* the active firmware set's ids (piano-fwset; os3 resolves to the constants) */
 }
 
 static void reset_attach(PianoMca *m)
@@ -104,6 +187,7 @@ void piano_mca_link(PianoMca *m, int up)
 
 static int wanted(const PianoMca *m, unsigned field)
 {
+    if (!mca_wire(kFields[field].property)) return 0;   /* the set does not know this property: no read */
     if (field == McaPenBoost) return m->source_reads;
     if (field == McaPdVerified)
         return (m->cp_mca || m->pd_mipps) && piano_mca_has(m, McaPdState) && m->value[McaPdState] == 2;
@@ -248,9 +332,15 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
     if (m->in_flight) return 0;
     if (m->aux && m->aux->wanted) {
         PianoMcaAux *a = m->aux;
+        const uint32_t wire = mca_wire(a->property);
+        if (!wire) {   /* the set does not know this property (a set without MiPPS ids): never on the wire */
+            a->refused++;
+            a->wanted = 0;
+            return 0;
+        }
         zero(out, PIANO_MCA_REQUEST_BYTES);
         header(out, PIANO_MCA_OWNER, a->write ? PIANO_MCA_OP_WRITE : PIANO_MCA_OP_READ);
-        put32(out + 12, a->property);
+        put32(out + 12, wire);
         put32(out + 16, ++m->seq);
         if (a->write) for (unsigned i = 0; i < a->len; i++) out[20 + i] = a->data[i];
         m->sent_property = a->property;
@@ -265,10 +355,11 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
     while (m->queued && m->cursor == NO_CYCLE && !m->source_blocks_writes) {
         const uint32_t property = m->queue[0].property, value = m->queue[0].value;
         const uint8_t bytes = m->queue[0].bytes;
-        if (m->policy && piano_mca_write_allowed_for(m, property, value, bytes)) {
+        const uint32_t wire = mca_wire(property);
+        if (m->policy && wire && piano_mca_write_allowed_for(m, property, value, bytes)) {
             zero(out, PIANO_MCA_REQUEST_BYTES);
             header(out, PIANO_MCA_OWNER, PIANO_MCA_OP_WRITE);
-            put32(out + 12, property);
+            put32(out + 12, wire);
             put32(out + 16, ++m->seq);
             if (bytes == 1) out[20] = (uint8_t)value;
             else if (bytes == 16) for (unsigned w = 0; w < 4; ++w) put32(out + 20 + 4 * w, kOtgConfig[w]);
@@ -287,7 +378,7 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
     if (m->cursor == NO_CYCLE || m->cursor >= McaFields) return 0;
     zero(out, PIANO_MCA_REQUEST_BYTES);
     header(out, PIANO_MCA_OWNER, PIANO_MCA_OP_READ);
-    put32(out + 12, kFields[m->cursor].property);
+    put32(out + 12, mca_wire(kFields[m->cursor].property));
     put32(out + 16, ++m->seq);
     m->sent_property = kFields[m->cursor].property;
     m->sent_opcode = PIANO_MCA_OP_READ;
@@ -689,7 +780,9 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         return McaNotified;
     }
     if (type != PIANO_MCA_TYPE_REQUEST || length != PIANO_MCA_RESPONSE_BYTES) {m->ignored++; return McaIgnored;}
-    const uint32_t property = le32(data + 12), retcode = le32(data + 16), seq = le32(data + 20);
+    /* The answer echoes the wire id; everything below (late-write and auxiliary matching, taken(), the ignored_* diagnostics)
+     * sees the canonical property, as it always has with os3 on the wire. */
+    const uint32_t property = mca_canon(le32(data + 12)), retcode = le32(data + 16), seq = le32(data + 20);
     /* the answer to a write the owner's timer gave up on: taken now (the request in flight, if any, has a later sequence) */
     if (m->late_pending && opcode == PIANO_MCA_OP_WRITE && seq == m->late_seq && property == m->late_property &&
         !(m->in_flight && seq == m->seq)) {

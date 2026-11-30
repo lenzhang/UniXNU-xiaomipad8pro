@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "id": "noid",
+  "short_name": "noid",
+  "kind": "Host-test fixture: a set whose MCA table is UNKNOWN (only the two reading-only charger rows it declares) - the codec must skip the unknown reads, refuse the unknown writes and refuse MiPPS. Not a real firmware set.",
+  "os_build": "noid-fixture",
+  "mca": {
+    "mipps": "refuse",
+    "ids": {
+      "status": "0x2001",
+      "bus_voltage": "0x20002"
+    }
+  },
+  "files": []
+}

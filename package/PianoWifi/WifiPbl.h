@@ -238,4 +238,21 @@ inline void hashSpans(const Span *spans, unsigned count, uint8_t *bounce, uint32
   sha256Final(s, digest);
 }
 
+// The known set's clause on the image hash's non-stock lines (piano-fwset, firmware/known-sets/README.md): naming the set
+// the chip's bytes belong to ("; the os4.0.5 known set"), or the set they are not in ("; not in set os3.0.303"). Only the
+// non-stock lines carry a clause, so the stock lines — pad1's, byte for byte — stay exactly what they are today. id is the
+// active set's id; a null id (no set at all) gives the empty clause. No formatting library here (kernel): the clause is
+// two literals around the id, truncated at the buffer's end. Host test: tests/bringup_host.cpp.
+inline const char *fwsetClause(char *to, size_t size, bool inSet, const char *id)
+{
+  size_t at = 0;
+  if (size) to[0] = '\0';
+  if (!id) return to;
+  for (const char *s = inSet ? "; the " : "; not in set "; *s && at + 1 < size; ++s) to[at++] = *s;
+  for (const char *s = id; *s && at + 1 < size; ++s) to[at++] = *s;
+  for (const char *s = inSet ? " known set" : ""; *s && at + 1 < size; ++s) to[at++] = *s;
+  to[at] = '\0';
+  return to;
+}
+
 }  // namespace pianowifi

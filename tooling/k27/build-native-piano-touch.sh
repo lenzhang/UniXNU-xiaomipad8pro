@@ -11,7 +11,8 @@
 #   environment: PIANO_K27_TREE (the k27 tree, read only: compile recipes, out/x12377/inc-hid), K27_OBJ (default k27-native-obj),
 #                CC/CXX (host compilers for the tests), PIANO_TOUCH_FW_DIR (the directory with novatek_nt36532_piano_fw_{boe,csot}.bin;
 #                default ../xiaomipad-8pro-mainline's firmware/novatek/piano), PIANO_TOUCH_NO_FIRMWARE=1 (build without them: step 5
-#                then stops with "no usable image"), PIANO_TOUCH_CALIBRATION (this unit's Ubuntu touchscreen calibration, from the
+#                then stops with "no usable image"), PIANO_FWSET (a known set name, default os3: on a pin miss the set's row for the
+#                panel image is checked and a match is staged and embedded with one loud line naming the file and the set), PIANO_TOUCH_CALIBRATION (this unit's Ubuntu touchscreen calibration, from the
 #                environment or ~/.config/piano/env; PIANO_TOUCH_CALIBRATION= in the environment does not read the file),
 #                PIANO_TOUCH_INVERT_Y (this unit's Y orientation, environment or ~/.config/piano/env: 1 reversed, 0 not; the
 #                default of piano-touch-flip=auto, before the calibration's invert_y and the panel; docs/drivers/touch.md §5),
@@ -39,8 +40,31 @@ for PANEL in boe:b7999389d49decb14019e24ce68c6fbb0a388e26391b9b0ab913e285c5e44c6
   NAME=${PANEL%%:*} SHA=${PANEL#*:} BYTES=245760
   SRC=$FW_DIR/novatek_nt36532_piano_fw_$NAME.bin DST=$O/firmware/novatek_nt36532_piano_fw_$NAME.bin
   if [ "${PIANO_TOUCH_NO_FIRMWARE:-0}" != 1 ] && [ -f "$SRC" ]; then
-    [ "$(wc -c < "$SRC" | tr -d ' ')" = "$BYTES" ] && [ "$(shasum -a 256 "$SRC" | cut -d' ' -f1)" = "$SHA" ] \
-      || { echo "Error: $SRC is not the pinned image ($BYTES bytes, sha256 $SHA)" >&2; exit 1; }
+    if [ "$(wc -c < "$SRC" | tr -d ' ')" != "$BYTES" ] || [ "$(shasum -a 256 "$SRC" | cut -d' ' -f1)" != "$SHA" ]; then
+      # Not the pinned image: the known set PIANO_FWSET names (default os3, whose row is the pin itself, so it is never
+      # consulted there) may carry this panel file; a match is staged and embedded as the file is (the runtime logs the
+      # embedded image's size and the sha string below), anything else refuses exactly as the pin does.
+      SETID=""
+      if [ -n "${PIANO_FWSET:-}" ] && [ "${PIANO_FWSET:-os3}" != "os3" ]; then
+        SETID=$(python3 - "$SRC" "novatek_nt36532_piano_fw_$NAME.bin" "$D" 2> /dev/null <<'PY' || true
+import hashlib, pathlib, sys
+sys.path.insert(0, sys.argv[3] + '/tooling/firmware')
+import fwsets
+s = fwsets.active_set()
+row = fwsets.find(s, sys.argv[2])
+data = pathlib.Path(sys.argv[1]).read_bytes()
+if row and fwsets.matches(row, len(data), hashlib.sha256(data).hexdigest()):
+    print(s['id'])
+PY
+)
+      fi
+      if [ -n "$SETID" ]; then
+        BYTES=$(wc -c < "$SRC" | tr -d ' ') SHA=$(shasum -a 256 "$SRC" | cut -d' ' -f1)
+        echo "PianoTouch: $(basename "$SRC") is the $SETID known set (sha256 $SHA)"
+      else
+        echo "Error: $SRC is not the pinned image ($BYTES bytes, sha256 $SHA)" >&2; exit 1
+      fi
+    fi
     cmp -s "$SRC" "$DST" || cp "$SRC" "$DST"
     STAGED+=("$DST")
     printf '%s\n' "__asm__(\".section __DATA,__const\\n.p2align 3\\n.globl _piano_touch_firmware_$NAME\\n_piano_touch_firmware_$NAME:\\n.incbin \\\"$DST\\\"\\n.p2align 3\\n.globl _piano_touch_firmware_${NAME}_size\\n_piano_touch_firmware_${NAME}_size:\\n.quad $BYTES\\n\");" \

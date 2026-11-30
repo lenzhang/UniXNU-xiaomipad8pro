@@ -93,6 +93,7 @@ extern "C" {
 #include "PianoAdsp.h"
 #include "AdspHealth.h"
 #include "PianoMca.h"
+#include "PianoFwSets.h"   // the firmware known sets (piano-fwset; the MCA ids and the MiPPS gate)
 #include "PortEvents.h"
 }
 #include "UsbcObservation.h"
@@ -185,6 +186,8 @@ uint32_t bootArg(const char *name, uint32_t fallback)
   if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
   return v;
 }
+
+void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 void readArgs()
 {
@@ -314,6 +317,21 @@ void readArgs()
   gArgs.hasRtcOffset = PE_parse_boot_argn("piano-rtc-offset", &gArgs.rtcOffset, sizeof gArgs.rtcOffset);
   // the SDAM offset cell follows the clock (keepRtcCell, docs/drivers/rtc.md §10): 1 (default) on, 0 never written
   gArgs.rtcStore = bootArg("piano-rtc-store", 1) != 0;
+  // The firmware known set this boot runs against (firmware/known-sets/, boot arg piano-fwset=os3|os4, default os3): the MCA
+  // property ids and the MiPPS gate come from it (PianoMca.c maps through piano_fwset_active at every send and answer).
+  char fwset[12] = {};
+  PE_parse_boot_argn("piano-fwset", fwset, sizeof fwset - 1);
+  piano_fwset_use(fwset);
+  const PianoFwSet *fw = piano_fwset_active();
+  if (strncmp(fw->short_name, "os3", 4) != 0) {
+    note("piano-power: firmware set %s (%s): MCA ids %s", fw->short_name, fw->os_build,
+         piano_fwset_mipps(fw) ? "from the set" : "unknown to the set: MiPPS refused, plain PD only");
+    if (gArgs.mipps && !piano_fwset_mipps(fw)) {
+      gArgs.mipps = false;
+      snprintf(gMippsText, sizeof gMippsText, "refused (set %s carries no MiPPS ids; plain PD only)", fw->id);
+      note("MiPPS: %s", gMippsText);
+    }
+  }
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

@@ -28,7 +28,12 @@ T=$D/out/native-kexts/PianoPower/host-tests; mkdir -p "$T"
 "$T/pon_history_host" > "$T/pon-history-fixture.txt"
 tail -1 "$T/pon-history-fixture.txt"
 "$D/package/include/tests/run.sh"   # PianoScmLock.h: the secure-call lock around every SCM request and PAS sequence (docs/scm-lock.md)
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/PianoMca.c" -o "$T/PianoMca.o"
+G=$D/out/native-kexts/PianoPower/gen; mkdir -p "$G"
+# The firmware known sets (firmware/known-sets/, boot arg piano-fwset): the C tables the codec and PianoPower map through,
+# plus the shift/noid host-test fixtures beside the real sets.
+python3 "$D/tooling/firmware/make-fwset-header.py" --sets "$D/firmware/known-sets" --sets "$P/tests/fixtures/fwsets" --out-dir "$G"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$G" -c "$P/PianoMca.c" -o "$T/PianoMca.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$G" -c "$G/PianoFwSets.c" -o "$T/PianoFwSets.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/ChargePolicy.c" -o "$T/ChargePolicy.o"   # the charging policy (charging-policy.md)
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/policy_host.cpp" "$T/ChargePolicy.o" -o "$T/policy_host"
 # MiPPS (ChargeMipps.h): the engine against a firmware + adapter model with TEST keys (RFC 4231, every command's timeout, the
@@ -37,17 +42,21 @@ tail -1 "$T/pon-history-fixture.txt"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/mipps_host.cpp" "$T/ChargeMipps.o" -o "$T/mipps_host"
 "$T/mipps_host" | tail -1 || { echo "Error: PianoPower MiPPS host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/mipps_mca_host.cpp" "$T/ChargeMipps.o" \
-  "$T/PianoMca.o" -o "$T/mipps_mca_host"
+  "$T/PianoMca.o" "$T/PianoFwSets.o" -o "$T/mipps_mca_host"
 "$T/mipps_mca_host" | tail -1 || { echo "Error: PianoPower MiPPS transport host tests failed" >&2; exit 1; }
+# The firmware-set selection of the codec (fwset_mca_host.cpp): os3 byte-identical, os4 = os3 by the pad2 registry
+# evidence, the shift fixture moves the wire only, the noid fixture skips/refuses what it does not know.
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$G" "$P/tests/fwset_mca_host.cpp" "$T/PianoMca.o" "$T/PianoFwSets.o" -o "$T/fwset_mca_host"
+"$T/fwset_mca_host" || { echo "Error: PianoPower firmware-set host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/contract_host.cpp" -o "$T/contract_host"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/contract_link_host.cpp" \
-  "$T/ChargePolicy.o" "$T/PianoMca.o" -o "$T/contract_link_host"
+  "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o" -o "$T/contract_link_host"
 "$T/contract_link_host"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/pdo_firmware_host.cpp" \
-  "$T/ChargePolicy.o" "$T/PianoMca.o" -o "$T/pdo_firmware_host"   # piano-power-pdo-mca: the firmware's source list
+  "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o" -o "$T/pdo_firmware_host"   # piano-power-pdo-mca: the firmware's source list
 "$T/pdo_firmware_host" || { echo "Error: PianoPower firmware PDO list host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/fastcharge_host.cpp" \
-  "$T/ChargePolicy.o" "$T/PianoMca.o" -o "$T/fastcharge_host"   # charge/pd1: the buck fast-charge set
+  "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o" -o "$T/fastcharge_host"   # charge/pd1: the buck fast-charge set
 "$T/fastcharge_host" || { echo "Error: PianoPower fast-charge host tests failed" >&2; exit 1; }
 "$T/contract_host" || { echo "Error: PianoPower contract host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/contract_init_host.cpp" -o "$T/contract_init_host"
@@ -59,7 +68,7 @@ tail -1 "$T/pon-history-fixture.txt"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$P/tests/glink_return_host.c" "$T/QcomGlink.o" -o "$T/glink_return_host"
 "$T/glink_return_host" || { echo "Error: GLINK receive-return host tests failed" >&2; exit 1; }
 RTC_SANITIZERS=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror "${RTC_SANITIZERS[@]}" -I "$P" -I "$D/package/include" "$P/tests/power_host.cpp" "$T/PianoMca.o" "$T/ChargePolicy.o" \
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror "${RTC_SANITIZERS[@]}" -I "$P" -I "$D/package/include" "$P/tests/power_host.cpp" "$T/PianoMca.o" "$T/PianoFwSets.o" "$T/ChargePolicy.o" \
   "$T/QcomQrtr.o" -o "$T/power_host"
 "$T/power_host" || { echo "Error: PianoPower host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/cp_driver_host.cpp" -o "$T/cp_driver_host"   # the SC8541 driver (ChargePump.h)
@@ -79,7 +88,7 @@ RTC_SANITIZERS=(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit
 # restart refused while the loan is live, charging re-armed on its own afterwards, the 80% hold intact).
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/ChargePumpSession.c" -o "$T/ChargePumpSession_loan.o"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/loan_settle_host.cpp" \
-  "$T/ChargePumpSession_loan.o" "$T/ChargePolicy.o" "$T/PianoMca.o" -o "$T/loan_settle_host"
+  "$T/ChargePumpSession_loan.o" "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o" -o "$T/loan_settle_host"
 "$T/loan_settle_host"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/battery_host.cpp" -o "$T/battery_host"   # BatteryMap.h (piano-power-ps)
 # The orderly shutdown at critical battery (CriticalBattery.h, piano-power-crit): limits, confirmation, band, never on external power
@@ -91,18 +100,18 @@ bash "$P/tests/run-battery-health-host.sh"
 # The DSP client contract (package/include/PianoAdspContract.h): the QRTR port table against the router codec, the health pieces and
 # the quiet flag (QrtrPorts.c, AdspHealth.h), the charger codec's "configured", GLINK's late registration (QcomGlink.c).
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/ports_host.cpp" "$T/QrtrPorts.o" "$T/QcomQrtr.o" \
-  "$T/PianoMca.o" "$T/QcomGlink.o" -o "$T/ports_host"
+  "$T/PianoMca.o" "$T/PianoFwSets.o" "$T/QcomGlink.o" -o "$T/ports_host"
 "$T/ports_host" || { echo "Error: PianoPower client-contract host tests failed" >&2; exit 1; }
 # The USB-C port events' read-only fan-out (PortEvents.c, the contract's "USB-C port events"; PianoDp's D2): registration, delivery,
 # and the charger codec's side of the hook.
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -DPIANO_PORT_EVENTS_TEST -I "$D/package/include" -c "$P/PortEvents.c" -o "$T/PortEvents.o"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/port_events_host.cpp" "$T/PortEvents.o" \
-  "$T/PianoMca.o" -o "$T/port_events_host"
+  "$T/PianoMca.o" "$T/PianoFwSets.o" -o "$T/port_events_host"
 "$T/port_events_host" || { echo "Error: PianoPower port-event host tests failed" >&2; exit 1; }
 # The USB-C relay (package/include/PianoUsbcContract.h, UsbcRelay.c): the requests a client may send, the queue, the ready transitions,
 # whose a received message is, and PianoPower's order of the relay and the charger codec.
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$D/package/include" -c "$P/UsbcRelay.c" -o "$T/UsbcRelay.o"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/usbc_host.cpp" "$T/UsbcRelay.o" "$T/PianoMca.o" \
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/usbc_host.cpp" "$T/UsbcRelay.o" "$T/PianoMca.o" "$T/PianoFwSets.o" \
   -o "$T/usbc_host"
 "$T/usbc_host" || { echo "Error: PianoPower USB-C relay host tests failed" >&2; exit 1; }
 # The connector arbiter (package/include/PianoUsbcArbiter.h): epochs, PAN ownership, admission, the live switch store and its dead-man
@@ -164,8 +173,8 @@ esac
 python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/PianoMca.c" "$P/ChargePolicy.c" "$P/ChargePumpSession.c" "$P/PianoQrtr.c" "$P/PianoAdspFirmware.c" "$P/QcomSmem.c" "$P/QcomSmp2p.c" "$P/QcomGlink.c" "$P/QcomQmp.c" \
   "$P/QcomRpmh.c" "$P/QcomMdt.c" "$P/QcomQrtr.c" "$P/QrtrPorts.c" "$P/PortEvents.c" "$P/FatVolume.c" "$P/Sm8750Scm.c" "$P/UsbcRelay.c" \
-  "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \
-  ${image_flags[@]+"${image_flags[@]}"} -I "$P" -I "$D/package/common" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
+  "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" "$G/PianoFwSets.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \
+  ${image_flags[@]+"${image_flags[@]}"} -I "$P" -I "$D/package/common" -I "$O/gen" -I "$G" --obj "${K27_OBJ:-k27-native-obj}"
 # The imports the KC resolves from the libraries PianoPower.json names: NativeUfs's partition reads, PianoA830's DRV-2 and secure-call
 # lock words (package/include/PianoScmLock.h, docs/scm-lock.md) and its optional LLCC audit gate.
 # The kernel must define the remaining imports.
