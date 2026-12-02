@@ -76,6 +76,19 @@ class ImageBuildTests(unittest.TestCase):
                     self.assertEqual(json.loads((output / 'PianoPower.json').read_text())['objects'],
                                      str(repo / 'out/native-kexts/objects.json'))
 
+            shutil.copyfile(HERE / 'kext/PianoFairPlayStack.json', kexts / 'PianoFairPlayStack.json')
+            for flag in ('0', '1'):
+                with self.subTest(fairplay_stack=flag):
+                    result = subprocess.run(cmd, cwd=temp, env=dict(env, PIANO_FAIRPLAY_STACK=flag), capture_output=True,
+                                            text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    output = repo / 'out/k27/kext'
+                    expected = [str(output / f'{name}.json') for name in names]
+                    if flag == '1':
+                        expected.append(str(output / 'PianoFairPlayStack.json'))
+                    got = json.loads((repo / 'descriptors').read_text())
+                    self.assertEqual(got, expected)
+
 
 if __name__ == '__main__':
     unittest.main()

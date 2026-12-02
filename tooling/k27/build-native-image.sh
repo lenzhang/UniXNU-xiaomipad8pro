@@ -36,6 +36,12 @@ case ${PIANO_KEXT_PROFILE:-} in
   usbhost-a2) PIANO_USBHOST_A2=1; PIANO_USBHOST_STACK_DROP=; echo "PIANO_KEXT_PROFILE=usbhost-a2: the A2 USB host stack on the whole list" >&2 ;;
   *) echo "PIANO_KEXT_PROFILE=$PIANO_KEXT_PROFILE: unknown (usbhost-a2, or unset)" >&2; exit 1 ;;
 esac
+# PIANO_FAIRPLAY_STACK=1 (default 0): also link the codeless PianoFairPlayStack descriptor so 27.3's FairPlayIOKit
+# stays in the collection alongside SoftwareAES 0x899. Kept opt-in so daily images stay unchanged.
+if [ "${PIANO_FAIRPLAY_STACK:-0}" = 1 ]; then
+  LIST="$LIST PianoFairPlayStack"
+  echo "PIANO_FAIRPLAY_STACK=1: including codeless PianoFairPlayStack (FairPlayIOKit)" >&2
+fi
 # PIANO_KC_ONLY=1: stop after the collection and its checks (out/k27/kc-k27-native.bin, build-kc.log); no seed staging, no image. For
 # host checks of a kext list (e.g. a profile) without a boot image.
 KC_ONLY=${PIANO_KC_ONLY:-0}
@@ -58,7 +64,7 @@ fi
 BT_STACK_CHECK=0
 for k in $LIST; do   # the kexts' objects: tooling/k27/build-native-<name>.sh
   [ "$k" != PianoBluetooth ] || BT_STACK_CHECK=1
-  case $k in PianoUsbHostStack|PianoUsbHostStackA2) continue ;; esac   # codeless (a plist entry only): nothing to build
+  case $k in PianoUsbHostStack|PianoUsbHostStackA2|PianoFairPlayStack) continue ;; esac   # codeless (a plist entry only): nothing to build
   case $k in ARMPlatformStandIn) b=standin ;; NativeUfs) b=ufs ;; NativeRamBlock) b=ram-block ;; NativeGopDisplay) b=gop-display ;; PianoDwc3) b=piano-dwc3 ;; PianoInput) b=piano-input ;; PianoNullEthernet) b=null-ethernet ;; PianoPower) b=piano-power ;; NativeSoftGpu) b=soft-gpu ;; PianoA830) b=piano-a830 ;; PianoBacklight) b=piano-backlight ;; PianoKeyboard) b=piano-keyboard ;; PianoWifi) b=piano-wifi ;; PianoWifiEthernet) b=piano-wifi-ethernet ;; PianoAudio) b=piano-audio ;; PianoTouch) b=piano-touch ;; PianoThermal) b=piano-thermal ;; PianoUsbHost) b=piano-usbhost ;; PianoDpu) b=piano-dpu ;; PianoDp) b=piano-dp ;; PianoVideo) b=piano-video ;; PianoTorch) b=piano-torch ;; PianoIR) b=piano-ir ;; PianoCamera) b=piano-camera ;; PianoSensors) b=piano-sensors ;; PianoBluetooth) b=piano-bluetooth ;; PianoPolicy) b=piano-policy ;; PianoUsbHostStandIn) b=usbhost-standin ;; PianoXhciHost) b=piano-xhcihost ;; SoftwareAES) b=software-aes ;; *) b= ;; esac
   [ -n "$b" ] || { echo "no build script for $k" >&2; exit 1; }
   tooling/k27/build-native-$b.sh > "out/k27/build-native-$b.log" 2>&1 || { tail -20 "out/k27/build-native-$b.log" >&2; exit 1; }
