@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Wed, 2 Dec 2026 22:00:00 +0800
+Subject: [PATCH] k27: support comma-separated NativeSandboxGrantProcess lists
+
+Allow NativeSandboxGrantProcess on a native IOService to name either a
+single process (existing behavior, exact match) or a comma-separated list
+of process names. Tokens of 16 characters or more match the 16-character
+truncated name returned by proc_selfname(name, sizeof(name)).
+
+---
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 6898497..b2a4f01 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4375,19 +4375,20 @@ is_io_service_set_authorization_id(
+ 
+ /* Routine io_service_open_ndr */
+ /*
+- * The native GPU driver names, by the property NativeSandboxGrantProcess on its accelerator service, the one process (the render server) to which it
+- * grants its own user client in place of the sandbox's verdict: the original profiles name no class of that driver. Nothing else is affected.
++ * Native drivers name, by the property NativeSandboxGrantProcess on their service, one process or a comma-separated list of processes to which they
++ * grant their own user client in place of the sandbox's verdict: the original profiles name no class of those drivers. Nothing else is affected.
+  */
++#include "native_sandbox_grant_policy.h"
+ extern "C" void proc_selfname(char * buf, int size);
+ static bool
+ native_sandbox_grant(IOService * service)
+ {
+ 	OSString * process = OSDynamicCast(OSString, service->getProperty("NativeSandboxGrantProcess"));
+ 	char name[17] = {};
+ 	if (!process) {
+ 		return false;
+ 	}
+ 	proc_selfname(name, sizeof(name));
+-	return 0 == strncmp(name, process->getCStringNoCopy(), sizeof(name) - 1);
++	return native_sandbox_grant_match(process->getCStringNoCopy(), name);
+ }
+ 
+ kern_return_t
+diff --git a/iokit/Kernel/native_sandbox_grant_policy.h b/iokit/Kernel/native_sandbox_grant_policy.h
+new file mode 100644
+index 0000000..4f3a81e
+--- /dev/null
++++ b/iokit/Kernel/native_sandbox_grant_policy.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#ifndef IOKIT_NATIVE_SANDBOX_GRANT_POLICY_H
++#define IOKIT_NATIVE_SANDBOX_GRANT_POLICY_H
++
++#ifndef __cplusplus
++#include <stdbool.h>
++#endif
++#include <stddef.h>
++
++#define NATIVE_SANDBOX_GRANT_PROC_NAME_MAX 16U
++
++/*
++ * Match the 16-character proc_selfname() string against NativeSandboxGrantProcess,
++ * which may name a single process or a comma-separated list of processes.
++ * Tokens shorter than 16 bytes match the whole process name; tokens >= 16 bytes
++ * match the 16-byte truncated name returned by proc_selfname(name, 17).
++ */
++static inline bool
++native_sandbox_grant_match(const char *grant_list, const char *proc_name)
++{
++	if (!grant_list || !proc_name || !proc_name[0]) {
++		return false;
++	}
++
++	size_t proc_len = 0;
++	while (proc_name[proc_len] != '\0') {
++		if (proc_len >= NATIVE_SANDBOX_GRANT_PROC_NAME_MAX) {
++			return false;
++		}
++		++proc_len;
++	}
++
++	const char *cursor = grant_list;
++	while (*cursor != '\0') {
++		while (*cursor == ',') {
++			++cursor;
++		}
++		if (*cursor == '\0') {
++			break;
++		}
++		const char *token = cursor;
++		while (*cursor != '\0' && *cursor != ',') {
++			++cursor;
++		}
++		size_t tok_len = (size_t)(cursor - token);
++		size_t compare_len = tok_len > NATIVE_SANDBOX_GRANT_PROC_NAME_MAX
++		    ? NATIVE_SANDBOX_GRANT_PROC_NAME_MAX
++		    : tok_len;
++		if (proc_len == compare_len) {
++			bool equal = true;
++			for (size_t i = 0; i < compare_len; ++i) {
++				if (token[i] != proc_name[i]) {
++					equal = false;
++					break;
++				}
++			}
++			if (equal) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
++#endif

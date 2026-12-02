@@ -584,9 +584,19 @@ enum : uint32_t {
   kShengInterfaceUc = 0x80,     // interface-side IOUserClientClass / open path
   kShengAssocState = 0x100,      // supplicant association state, request answers and transition kevs
   kShengInterfaceName = 0x200,   // publish the BSD name/unit and registry identity before InterfaceNamer waits for IOKit quiet
+  kShengGrantMulti = 0x400,      // opt-in comma-separated NativeSandboxGrantProcess list (requires k27 0078); excluded from kShengAll
 };
 constexpr uint32_t kShengAll = kShengMedium | kShengEvents | kShengCaps46 | kShengUcKernel | kShengGrant | kShengMediaFilter |
                                 kShengInterfaceBinding | kShengInterfaceUc | kShengAssocState | kShengInterfaceName;
+constexpr uint32_t kShengSupported = kShengAll | kShengGrantMulti;
+
+inline constexpr char kGrantSingleProcess[] = "airportd";
+inline constexpr char kGrantMultiProcess[] =
+    "airportd,sharingd,wifip2pd,wifivelocityd,ControlCenter,SystemUIServer,WiFiAgent,"
+    "System Settings,configd,symptomsd,nesessionmanager,UserEventAgent";
+constexpr const char *grantProcessProperty(uint32_t sheng) {
+  return (sheng & kShengGrantMulti) ? kGrantMultiProcess : kGrantSingleProcess;
+}
 
 // piano-wifi-ifnet2-old=1 selects the pre-D.1 synchronous/preassigned path for one A/B boot.
 // The default (0, including an omitted argument) is D.1's asynchronous registration path.

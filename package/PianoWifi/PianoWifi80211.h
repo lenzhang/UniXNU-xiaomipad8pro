@@ -402,7 +402,7 @@ bool PianoWifi80211::start(IOService *provider)
   // does that ours does not, each its own A/B on this one front end. The medium bit was already applied where the dictionary
   // is published (PianoWifiEthernet::start read the same argument); the grant is installed during interface configuration.
   uint32_t sheng = 0;
-  if (PE_parse_boot_argn("piano-wifi-sheng", &sheng, sizeof sheng)) fState->sheng = sheng & pianowifi::a80211::kShengAll;
+  if (PE_parse_boot_argn("piano-wifi-sheng", &sheng, sizeof sheng)) fState->sheng = sheng & pianowifi::a80211::kShengSupported;
   // The production form of ADOPTION.md P0, confirmed on the tablet (wm3b, 2026-11-14: with the override airportd created its
   // CWFApple80211 and its SystemConfiguration objects for en2; without it, "Did NOT find matching WiFi interface"): the override
   // on the controller by default, set in configureInterface before the interface registers. piano-wifi-apple80211-uc=0 is the
@@ -441,7 +441,8 @@ bool PianoWifi80211::start(IOService *provider)
   note80211("gap switches %#x (machdep.piano_wifi_a80211_gaps changes it at run time: bit 0 CHANNELS_INFO, bit 1 COUNTRY_CODE)",
             unsigned(fState->gaps));
   note80211("sheng mode %#x (machdep.piano_wifi_sheng changes it at run time: 0x1 medium, 0x2 SSID/BSSID events, 0x4 caps 46, "
-            "0x8 kernel-buffer user-client copies, 0x10 grant, 0x20 filter media, 0x40 interface binding/user-client A/B)",
+            "0x8 kernel-buffer user-client copies, 0x10 grant, 0x20 filter media, 0x40 interface binding/user-client A/B, "
+            "0x400 multi-process grant list (requires k27 0078))",
             unsigned(fState->sheng));
   arm(fAttachCall, kAttachTickMs);
   arm(fAssociationCall, kAssociationTickMs);
@@ -1008,16 +1009,17 @@ void PianoWifi80211::applyInterfaceBinding(bool on)
     setProperty(kIOBuiltin, true);
     if (fUcMode & pianowifi::a80211::kUcOffer)
       setProperty("IOUserClientClass", "PianoWifi80211Uc");
+    const char *grant = pianowifi::a80211::grantProcessProperty(shengMode());
     setProperty("IO80211InterfaceRole", "Infrastructure");
     if (fIfName[0]) setProperty("IOInterfaceName", fIfName);
     setProperty("IOInterfaceNamePrefix", "en");
-    setProperty("NativeSandboxGrantProcess", "airportd");
+    setProperty("NativeSandboxGrantProcess", grant);
     if (fNetif) {
       fNetif->setProperty(kIOPrimaryInterface, true);
       fNetif->setProperty("IO80211InterfaceRole", "Infrastructure");
       fNetif->setProperty("IOInterfaceNamePrefix", "en");
       fNetif->setProperty("IOClassNameOverride", "IO80211Interface");
-      fNetif->setProperty("NativeSandboxGrantProcess", "airportd");
+      fNetif->setProperty("NativeSandboxGrantProcess", grant);
       if (fUcMode & pianowifi::a80211::kUcOffer)
         fNetif->setProperty("IOUserClientClass", "PianoWifi80211Uc");
     }
@@ -1145,22 +1147,22 @@ void PianoWifi80211::applyMedium()
             on11 ? "IEEE 802.11 auto" : "Ethernet auto full duplex");
 }
 
-// sheng bit 0x10: their NativeSandboxGrantProcess on the interface (ShengEthernet.cpp:283), the kernel-side grant that stands
-// in for the sandbox's verdict when the named process opens the service's user client. Ours is exactly "airportd": our kernel's
-// native_sandbox_grant (the k27 IOUserClient patch) compares the whole property with one process name, so their
-// "airportd,sharingd,wifivelocityd" would never match here. The controller carries it too — it is the service our user client is
-// offered on, and what a lookup by IOInterfaceName (user-client mode 0x2) finds.
+// sheng bit 0x10 (plus opt-in bit 0x400 with k27 0078): their NativeSandboxGrantProcess on the interface (ShengEthernet.cpp:283),
+// the kernel-side grant that stands in for the sandbox's verdict when a named process opens the service's user client.
+// By default this stays exact "airportd" so kernels without k27 0078 match cleanly; adding 0x400 expands it to the
+// comma-separated Wi-Fi/Continuity daemon list.
 void PianoWifi80211::applyGrant(bool on)
 {
+  const char *grant = pianowifi::a80211::grantProcessProperty(shengMode());
   if (on) {
-    setProperty("NativeSandboxGrantProcess", "airportd");
-    if (fNetif) fNetif->setProperty("NativeSandboxGrantProcess", "airportd");
+    setProperty("NativeSandboxGrantProcess", grant);
+    if (fNetif) fNetif->setProperty("NativeSandboxGrantProcess", grant);
   } else {
     removeProperty("NativeSandboxGrantProcess");
     if (fNetif) fNetif->removeProperty("NativeSandboxGrantProcess");
   }
-  note80211("%s: NativeSandboxGrantProcess %s (the kernel's native_sandbox_grant stands in for the sandbox verdict at the open)",
-            fIfName, on ? "= airportd" : "removed");
+  note80211("%s: NativeSandboxGrantProcess %s%s (the kernel's native_sandbox_grant stands in for the sandbox verdict at the open)",
+            fIfName, on ? "= " : "removed", on ? grant : "");
 }
 
 void PianoWifi80211::setUcMode(uint32_t mode, const char *why)
@@ -1612,14 +1614,14 @@ uint32_t PianoWifi80211::shengMode()
 void PianoWifi80211::setShengMode(uint32_t mode, const char *why)
 {
   using namespace pianowifi::a80211;
-  const uint32_t masked = mode & kShengAll;
+  const uint32_t masked = mode & kShengSupported;
   IOLockLock(fLock);
   const uint32_t was = fState->sheng;
   fState->sheng = masked;
   fSeen->clear();
   IOLockUnlock(fLock);
   if (((masked ^ was) & kShengMedium) && fMedium11) applyMedium();
-  if ((masked ^ was) & kShengGrant) applyGrant((masked & kShengGrant) != 0);
+  if ((masked ^ was) & (kShengGrant | kShengGrantMulti)) applyGrant((masked & kShengGrant) != 0);
   if ((masked ^ was) & (kShengInterfaceBinding | kShengInterfaceUc)) {
     const bool on = (masked & kShengInterfaceBinding) != 0;
     applyInterfaceBinding(on);
@@ -1628,8 +1630,8 @@ void PianoWifi80211::setShengMode(uint32_t mode, const char *why)
   }
   note80211("%s: sheng mode %#x (was %#x, %s): 0x1 the 802.11 medium selected, 0x2 SSID/BSSID events beside link ones, 0x4 card "
             "caps bit 46, 0x8 kernel-buffer copies for user-client requests, 0x10 NativeSandboxGrantProcess, 0x20 SIOCGIFMEDIA "
-            "in the filter, 0x40 interface identity, 0x80 interface user client, 0x100 association state; every request kind is "
-            "logged again from here",
+            "in the filter, 0x40 interface identity, 0x80 interface user client, 0x100 association state, 0x400 multi-process "
+            "grant list (requires k27 0078); every request kind is logged again from here",
             fIfName, unsigned(masked), unsigned(was), why);
 }
 

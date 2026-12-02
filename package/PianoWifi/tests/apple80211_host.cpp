@@ -1037,6 +1037,18 @@ int main()
     CHECK(!shengKernelBuffer(0, 0, nullptr, 0, offset));                                  // null is never a kernel buffer
   }
 
+  // ---- opt-in multi-process grant list (sheng bit 0x400, excluded from kShengAll default)
+  {
+    CHECK(kShengGrantMulti == 0x400u);
+    CHECK((kShengAll & kShengGrantMulti) == 0u);
+    CHECK((kShengSupported & kShengGrantMulti) == kShengGrantMulti);
+    CHECK(std::strcmp(grantProcessProperty(kShengAll), "airportd") == 0);
+    const char *multi = grantProcessProperty(kShengGrant | kShengGrantMulti);
+    CHECK(std::strcmp(multi, kGrantMultiProcess) == 0);
+    CHECK(std::strstr(multi, "sharingd") != nullptr);
+    CHECK(std::strstr(multi, "nesessionmanager") != nullptr);
+  }
+
   if (failures) {
     std::printf("apple80211_host: %d failure(s)\n", failures);
     return 1;
