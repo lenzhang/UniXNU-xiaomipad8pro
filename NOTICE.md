@@ -8,7 +8,11 @@ file says otherwise (see `LICENSE`). This notice lists every vendored or
 derived part with its upstream repository, pinned commit and licence, and
 every exception that keeps a permissive licence. Per-directory details
 (what was taken, what was changed) live in each directory's `UPSTREAM`
-file; upstream licence texts are carried beside the code they cover.
+file; upstream licence texts are carried beside the code they cover. The
+standard texts for the licences named here are kept in `LICENSES/`
+(`GPL-2.0-or-later.txt`, `GPL-2.0-only.txt`, `APSL-2.0.txt`, `MIT.txt`,
+`BSD-2-Clause-Patent.txt`, `BSD-2-Clause.txt`, `BSD-3-Clause.txt`,
+`CC0-1.0.txt`).
 
 Owner decisions (2026-12-01): Droid-VM/macOS-DroidVM is the owner's own
 project (Copyright (c) 2026 Leo Zhang), so every part derived from it —
@@ -144,6 +148,12 @@ decision of 2026-11-12); they keep their GPL-2.0-only terms
 
 ## Other attributions
 
+- Cross-pollinated design references: `yzddmr6/onepluspad-2pro-macos`
+  (BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors) — its
+  repository hygiene (root `NOTICE`, the `LICENSES/` texts, the bilingual
+  `CHANGELOG.md`/`CHANGELOG.en.md` pair) and documentation conventions
+  informed ours; facts were read as reference only and no source text was
+  copied.
 - `scripts/fetch-pins.py` was first written by SorasakiHinaHusband (pull request #2); it carries this repository's licence (GPL-2.0-or-later).
 - `tooling/camera/extension/` is our code based on UniXNU-piano `87bc68f2` (BSD-2-Clause-Patent); it carries this repository's GPL-2.0-or-later.
 - Boot-picker sprites and icons are generated from neutral self-drawn art committed in this repository; the picker's font masks are derived from rasterizations of the Apple system font.
