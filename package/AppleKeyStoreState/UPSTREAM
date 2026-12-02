@@ -1,0 +1,11 @@
+NativeKeyStoreEvents.cpp, LICENSE: UniXNU's AppleKeyStoreState component (github.com/UniXNU/AppleKeyStoreState
+58e5461ed3b751e4c91426b72d8686419abe9550, BSD-2-Clause-Patent, already pinned in unixnu.lock): software AppleKeyStore
+state, lock-state, bag-UUID, and identity-keyed key-wrapping user client for systems without Secure Enclave hardware.
+
+Changed here (marked "UniXNU-piano"):
+- AppleKeyStore::start checks native_aks_publish_enabled() first so the driver stays completely inert without piano-aks=1;
+- PianoKeyStorePolicy.h and PianoKeyStoreBridge.cpp supply the piano-aks=1 / piano-aks-sls=<0..7> gates, read
+  /chosen/unique-chip-id via native_aks_device_id(), and export runtime sysctl machdep.piano_aks_diag via
+  sysctl_register_oid() (no static SYSCTL_* node macros).
+
+Note: pairing AppleKeyStoreState with acm_fastsim=1 lets AppleCredentialManager use its software dispatcher on macOS 27.3.
