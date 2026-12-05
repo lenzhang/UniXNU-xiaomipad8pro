@@ -94,9 +94,32 @@ out=$($SH "$PB" --dry-run --mock-byte 161 once-ubuntu)
 ok $([ "$out" = "flag 0xe3: default macOS, next boot once: Ubuntu" ] && cmp -s "$T/sdam" "$T/sdam.pt"; echo $?) "--dry-run passes through without touching nvmem: $out"
 $SH "$PB" bogus-request > /dev/null 2>&1
 ok $([ $? = 3 ] && cmp -s "$T/sdam" "$T/sdam.pt"; echo $?) "unknown request passes through refused (rc 3)"
+# friendly names after the dry-run options (pad1 2026-12-05: "--dry-run ubuntu" reached bootflag.sh unmapped and was refused)
+out=$($SH "$PB" --dry-run ubuntu)
+ok $([ "$out" = "flag 0xe3: default macOS, next boot once: Ubuntu" ] && cmp -s "$T/sdam" "$T/sdam.pt"; echo $?) "--dry-run ubuntu maps to once-ubuntu: $out"
+out=$($SH "$PB" --dry-run --mock-byte 232 ubuntu)
+ok $([ "$out" = "flag 0xeb: default Ubuntu, next boot once: Ubuntu" ]; echo $?) "--dry-run --mock-byte 232 ubuntu maps too: $out"
+out=$($SH "$PB" --dry-run android); ok $([ "$out" = "flag 0xe1: default macOS, next boot once: Android" ]; echo $?) "--dry-run android: $out"
+out=$($SH "$PB" --dry-run); ok $([ "$out" = "flag 0x00: default macOS, next boot once: none" ]; echo $?) "--dry-run alone shows the synthetic baseline"
+$SH "$PB" --dry-run --mock-byte > /dev/null 2>&1; ok $([ $? = 2 ]; echo $?) "--dry-run --mock-byte without a byte: bootflag.sh's rc 2"
+# the stock-kernel fallback through the su re-exec: size-0 nvmem, regmap debugfs read, write refused (rc 4)
+F=$T/sys; P=$F/devices/platform/soc/c42d000.qcom,spmi/spmi-0/0-00/c42d000.qcom,spmi:qcom,pmk8550@0:sdam@7100/spmi_sdam1
+N=$F/firmware/devicetree/base/soc/qcom,spmi@c42d000/qcom,pmk8550@0/sdam@7100
+mkdir -p "$P" "$N" "$F/bus/nvmem/devices" "$F/kernel/debug/regmap/0-00"; ln -s "$N" "$P/of_node"; : > "$P/nvmem"
+ln -s "$P" "$F/bus/nvmem/devices/spmi_sdam1"; echo 1 > "$F/kernel/debug/regmap/0-00/count"; echo '7149: 00' > "$F/kernel/debug/regmap/0-00/data"
+out=$(env -u PIANO_BOOTFLAG_NVMEM PIANO_BOOTFLAG_SYS="$F" PATH=$T/bin_su:$PATH $SH "$PB" status)
+ok $([ "$out" = "flag 0x00: default macOS, next boot once: none" ]; echo $?) "stock kernel via su: status reads 0x49 through the regmap: $out"
+env -u PIANO_BOOTFLAG_NVMEM PIANO_BOOTFLAG_SYS="$F" PATH=$T/bin_su:$PATH $SH "$PB" ubuntu > /dev/null 2>&1; rc=$?
+ok $([ $rc = 4 ] && [ "$(cat "$F/kernel/debug/regmap/0-00/data")" = '7149: 00' ] && [ ! -s "$P/nvmem" ]; echo $?) "stock kernel via su: ubuntu fails closed (rc $rc)"
 python3 -c "import sys;b=bytearray(open(sys.argv[1],'rb').read());b[0x49]=0xb1;open(sys.argv[1],'wb').write(b)" "$T/sdam"
 $SH "$PB" ubuntu > /dev/null 2>&1
 ok $([ $? = 3 ] && [ "$(byte)" = 177 ]; echo $?) "a foreign byte 0xb1 is refused (rc 3) and never written"
 
+# the Magisk module: both scripts in system/bin with mode 0755, byte-identical to the sources, plus module.prop and the installer
+bash "$H/build-magisk-module.sh" "$T/m.zip" > /dev/null && mkdir -p "$T/mz" && (cd "$T/mz" && unzip -q "$T/m.zip")
+ok $([ -f "$T/mz/module.prop" ] && grep -q '^id=piano-boot$' "$T/mz/module.prop" && cmp -s "$T/mz/system/bin/piano-boot" "$PB" &&
+     cmp -s "$T/mz/system/bin/bootflag.sh" "$R/tooling/switch/bootflag.sh" && [ -x "$T/mz/system/bin/piano-boot" ] &&
+     [ -x "$T/mz/system/bin/bootflag.sh" ] && grep -q install_module "$T/mz/META-INF/com/google/android/update-binary" &&
+     grep -q 'set_perm .*piano-boot" 0 2000 0755' "$T/mz/customize.sh"; echo $?) "Magisk module zip: system/bin scripts, module.prop, installer"
 echo "$([ $fails = 0 ] && echo PASS || echo FAIL): android piano-boot tests, $n checks, $fails failures"
 [ $fails = 0 ]

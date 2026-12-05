@@ -58,6 +58,8 @@ treats a hand-written Windows DEFAULT code as macOS (fail-safe).
   (default off, [PianoBootFlagSdam.h](../package/include/PianoBootFlagSdam.h)).
 - Android and Ubuntu: `piano-boot` / `bootflag.sh` through the kernel's qcom-sdam nvmem node (`CONFIG_NVMEM_QCOM_SDAM`;
   no raw `/dev/spmi` fallback — the kernel's SPMI framework owns the arbiter, raw writes would race it, [spmi-lock](spmi-lock.md)).
+  Stock HyperOS 3 (GKI 6.6.77) exposes those nodes with size 0: there `bootflag.sh` only READS (SPMI regmap debugfs) and
+  refuses every write with exit 4 — Android cannot set the flag on the stock kernel (pad1, 2026-12-05).
 - The pre-UEFI [selector](../firmware/selector/selector.c) itself, only when consuming a one-shot.
 
 A writer only writes over `0x00` or one of our values, then reads the byte back; a byte that is not ours is never

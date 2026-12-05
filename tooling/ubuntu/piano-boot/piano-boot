@@ -36,6 +36,17 @@ if [ "$(id -u)" != 0 ]; then
   echo "piano-boot: the SDAM nvmem node is root-owned; run 'sudo piano-boot ...' or 'pkexec piano-boot ...'" >&2
 fi
 
+if [ "${1:-}" = --dry-run ]; then            # the friendly name after the dry-run options maps too (--dry-run ubuntu)
+  shift
+  if [ "${1:-}" = --mock-byte ] && [ "$#" -ge 2 ]; then
+    mb=$2; shift 2
+    req=$(map "${1:-show}"); [ "$#" -gt 0 ] && shift
+    exec "${TEST_SH:-sh}" "$S" --dry-run --mock-byte "$mb" "$req" "$@"
+  fi
+  [ "${1:-}" = --mock-byte ] && exec "${TEST_SH:-sh}" "$S" --dry-run "$@"   # bootflag.sh reports the missing byte
+  req=$(map "${1:-show}"); [ "$#" -gt 0 ] && shift
+  exec "${TEST_SH:-sh}" "$S" --dry-run "$req" "$@"
+fi
 req=$(map "${1:-show}")
 [ "$#" -gt 0 ] && shift
 exec "${TEST_SH:-sh}" "$S" "$req" "$@"

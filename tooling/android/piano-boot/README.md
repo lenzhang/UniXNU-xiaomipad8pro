@@ -30,8 +30,9 @@ truth and the repo's Makefile/tests keep testing the original (`test-piano-boot.
 
 ## Install as a Magisk module
 
-Zip `module.prop` plus `system/bin/piano-boot` and `system/bin/bootflag.sh` (mode 755); Magisk bind-mounts
-`system/bin`, so the wrapper finds `bootflag.sh` next to itself. `module.prop`:
+`build-magisk-module.sh OUT.zip` builds it (`system/bin/piano-boot` + `system/bin/bootflag.sh`, mode 755, module.prop,
+customize.sh, Magisk's standard installer); install with `su -c 'magisk --install-module /data/local/tmp/OUT.zip'`. It is
+active from the next Android boot. Magisk bind-mounts `system/bin`, so the wrapper finds `bootflag.sh` next to itself. `module.prop`:
 
     id=piano-boot
     name=Piano boot flag
@@ -46,6 +47,12 @@ No APK ships here (the host has no guaranteed Android SDK). Any tile app that sh
 MacroDroid tile running `su -c piano-boot <os>` then `su -c reboot`, or a launcher/widget app with a root shell.
 
 ## Failure modes
+
+- **Stock HyperOS 3 kernel (GKI 6.6.77, OS3.0.303; measured on pad1 2026-12-05)** → the vendor `nvmem_qcom_spmi_sdam`
+  registers every `spmi_sdam*` nvmem device with size 0, so the sysfs file reads EOF and refuses writes. `show` then reads
+  byte 0x49 through the SPMI regmap's debugfs (`regmap/0-00` address/count/data; debugfs is mounted privately and unmounted
+  again). That kernel has no write path (regmap debugfs `data` is read-only, raw SPMI is out), so every request that would
+  change the byte exits 4 with "this kernel has no SDAM write path" before anything is written.
 
 - **No `sdam@7100` nvmem node** → the script errors "no sdam@7100 nvmem device". The kernel needs
   `CONFIG_NVMEM_QCOM_SDAM` (HyperOS 3 ships it). The fallback is a kernel with qcom-sdam, **not** raw `/dev/spmi`:

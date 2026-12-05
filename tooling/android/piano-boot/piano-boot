@@ -43,12 +43,24 @@ if [ "$(id -u)" != 0 ]; then
     envs=""
     [ -n "${PIANO_BOOTFLAG_NVMEM:-}" ]     && envs="$envs PIANO_BOOTFLAG_NVMEM=$(q "$PIANO_BOOTFLAG_NVMEM")"
     [ -n "${PIANO_BOOTFLAG_BACKEND:-}" ]   && envs="$envs PIANO_BOOTFLAG_BACKEND=$(q "$PIANO_BOOTFLAG_BACKEND")"
+    [ -n "${PIANO_BOOTFLAG_SYS:-}" ]       && envs="$envs PIANO_BOOTFLAG_SYS=$(q "$PIANO_BOOTFLAG_SYS")"
     exec su -c "$envs $cmd"
   fi
   echo "piano-boot: the SDAM nvmem node is root-only and no su was found; run 'su -c piano-boot ...' (Magisk root) or install the Magisk module" >&2
   exit 1
 fi
 
+if [ "${1:-}" = --dry-run ]; then            # the friendly name after the dry-run options maps too (--dry-run ubuntu)
+  shift
+  if [ "${1:-}" = --mock-byte ] && [ "$#" -ge 2 ]; then
+    mb=$2; shift 2
+    req=$(map "${1:-show}"); [ "$#" -gt 0 ] && shift
+    exec "${TEST_SH:-sh}" "$S" --dry-run --mock-byte "$mb" "$req" "$@"
+  fi
+  [ "${1:-}" = --mock-byte ] && exec "${TEST_SH:-sh}" "$S" --dry-run "$@"   # bootflag.sh reports the missing byte
+  req=$(map "${1:-show}"); [ "$#" -gt 0 ] && shift
+  exec "${TEST_SH:-sh}" "$S" --dry-run "$req" "$@"
+fi
 req=$(map "${1:-show}")
 [ "$#" -gt 0 ] && shift
 exec "${TEST_SH:-sh}" "$S" "$req" "$@"

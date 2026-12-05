@@ -11,6 +11,12 @@
 # PIANO_BOOTFLAG_BACKEND=sysctl (macOS, root): `sysctl machdep.piano_bootflag` reads the byte, writing a request number (1..8; 9/10
 # pass the kext's range gate and piano_bootflag_apply refuses them: package/include/PianoBootFlagSdam.h) needs the boot argument
 # piano-bootflag-write=1.
+# PIANO_BOOTFLAG_BACKEND=regmap (read-only): the SPMI regmap's debugfs address/count/data files (debugfs mounted privately and
+# unmounted again when it is not mounted). The nvmem backend falls back to it automatically when the auto-detected sdam@7100
+# nvmem file reads nothing: stock HyperOS 3 (GKI 6.6.77, vendor nvmem_qcom_spmi_sdam) registers every SDAM nvmem device with
+# size 0, so its sysfs file reads EOF and refuses writes, while the PMIC's SDAM_SIZE says 128 bytes. That kernel has no write
+# path (regmap debugfs data is 0400, raw SPMI is out: docs/spmi-lock.md), so a write request there fails closed (exit 4)
+# before anything is written. PIANO_BOOTFLAG_SYS=DIR replaces /sys (host fixtures).
 # Offset 0x49 (73). A byte that is not ours is never written (exit 3). Writers store the 0xE0 family (or 0x00); the frozen legacy
 # 0xA0 family is still honoured as input and decoded through the v2 fields.
 OFF=73
@@ -88,23 +94,70 @@ describe() {
   echo "flag $(printf '0x%02x' "$v"): default $d, next boot once: $o"
 }
 
+SYS=${PIANO_BOOTFLAG_SYS:-/sys}
+
+nvmem_dev() {  # the auto-detected sdam@7100 nvmem device directory
+  for d in "$SYS"/bus/nvmem/devices/*; do
+    case "$(readlink -f "$d/of_node" 2>/dev/null)" in *sdam@7100) echo "$d"; return ;; esac
+  done
+  return 1
+}
+
 nvmem() {
-  if [ -n "$PIANO_BOOTFLAG_NVMEM" ]; then echo "$PIANO_BOOTFLAG_NVMEM"; return; fi
-  for d in /sys/bus/nvmem/devices/*; do
+  if [ -n "${PIANO_BOOTFLAG_NVMEM:-}" ]; then echo "$PIANO_BOOTFLAG_NVMEM"; return; fi
+  for d in "$SYS"/bus/nvmem/devices/*; do
     case "$(readlink -f "$d/of_node" 2>/dev/null)" in *sdam@7100) echo "$d/nvmem"; return ;; esac
   done
   return 1
 }
 
-rd() {
-  if [ "$PIANO_BOOTFLAG_BACKEND" = sysctl ]; then
-    x=$(sysctl -n machdep.piano_bootflag) || return 1
-  else
-    f=$(nvmem) || { echo "no sdam@7100 nvmem device" >&2; return 1; }
-    [ -f "$f" ] || return 1
-    # The error marker makes a failed dd invalid even if it emitted a byte.
-    x=$({ dd if="$f" bs=1 skip=$OFF count=1 2>/dev/null || printf 'XX'; } | od -An -tu1 | tr -d ' \n')
+rd_nvmem() {
+  f=$(nvmem) || { echo "no sdam@7100 nvmem device" >&2; return 1; }
+  [ -f "$f" ] || return 1
+  # The error marker makes a failed dd invalid even if it emitted a byte.
+  x=$({ dd if="$f" bs=1 skip=$OFF count=1 2>/dev/null || printf 'XX'; } | od -An -tu1 | tr -d ' \n')
+  is_byte "$x" || return 1
+  echo "$x"
+}
+
+rd_regmap() {  # read-only: SDAM base (from the of_node name sdam@BASE) + 0x49 through the parent SPMI device's debugfs regmap
+  d=$(nvmem_dev) || { echo "no sdam@7100 nvmem device" >&2; return 1; }
+  base=$(readlink -f "$d/of_node" 2>/dev/null); base=${base##*@}
+  case "$base" in 7100) ;; *) return 1 ;; esac
+  spmi=$(readlink -f "$d" 2>/dev/null) || return 1
+  spmi=${spmi%/*}; spmi=${spmi%/*}; spmi=${spmi##*/}        # .../spmi-0/0-00/<sdam platform device>/spmi_sdam1 -> 0-00
+  case "$spmi" in [0-9]*-[0-9a-f][0-9a-f]) ;; *) return 1 ;; esac
+  dbg=$SYS/kernel/debug; mnt=""
+  if [ ! -d "$dbg/regmap" ]; then
+    [ -n "${PIANO_BOOTFLAG_SYS:-}" ] && return 1               # fixtures never mount
+    t=${TMPDIR:-/tmp}; [ -d "$t" ] && [ -w "$t" ] || t=/data/local/tmp
+    mnt=$(mktemp -d "$t/piano-bootflag.XXXXXX") || return 1
+    mount -t debugfs none "$mnt" 2>/dev/null || { rmdir "$mnt"; echo "bootflag: cannot mount debugfs" >&2; return 1; }
+    dbg=$mnt
   fi
+  r=$dbg/regmap/$spmi; x=""
+  addr=$(printf '%x' $((0x7100 + OFF)))
+  if [ -f "$r/data" ] && printf '0x%s\n' "$addr" > "$r/address" && echo 1 > "$r/count"; then
+    line=$(head -n 1 "$r/data" 2>/dev/null)
+    case "$line" in "$addr: "[0-9a-f][0-9a-f]) x=$((0x${line#"$addr: "})) ;; esac
+  fi
+  [ -n "$mnt" ] && { umount "$mnt" 2>/dev/null; rmdir "$mnt" 2>/dev/null; }
+  is_byte "$x" || return 1
+  echo "$x"
+}
+
+backend() {  # sysctl | regmap | nvmem: the nvmem backend falls back to the read-only regmap one when its file reads nothing
+  case "${PIANO_BOOTFLAG_BACKEND:-}" in sysctl|regmap) echo "$PIANO_BOOTFLAG_BACKEND"; return ;; esac
+  if [ -z "${PIANO_BOOTFLAG_NVMEM:-}" ] && ! rd_nvmem > /dev/null 2>&1 && rd_regmap > /dev/null 2>&1; then echo regmap; return; fi
+  echo nvmem
+}
+
+rd() {
+  case "${PIANO_BOOTFLAG_BACKEND:-}" in
+    sysctl) x=$(sysctl -n machdep.piano_bootflag) || return 1 ;;
+    regmap) x=$(rd_regmap) || return 1 ;;
+    *) x=$(rd_nvmem) || return 1 ;;
+  esac
   is_byte "$x" || return 1
   echo "$x"
 }
@@ -162,6 +215,7 @@ main() {
     return 3
   fi
   req=${1:-show}
+  PIANO_BOOTFLAG_BACKEND=$(backend)
   old=$(rd) || { echo "bootflag: cannot read the flag" >&2; return 2; }
   if [ "$req" = show ]; then describe "$old"; return 0; fi
   if ! new=$(apply "$old" "$req"); then
@@ -178,6 +232,10 @@ main() {
     now=$(rd)
     [ "$now" = "$new" ] || { echo "bootflag: read back $now, want $new" >&2; return 5; }
     describe "$now"; return 0
+  fi
+  if [ "$PIANO_BOOTFLAG_BACKEND" = regmap ] && [ "$new" -ne "$old" ]; then
+    echo "bootflag: this kernel has no SDAM write path (the sdam@7100 nvmem file has size 0, the regmap debugfs is read-only); nothing written" >&2
+    return 4
   fi
   if [ "$new" -ne "$old" ]; then
     wrt "$new" || { echo "bootflag: write failed" >&2; return 4; }

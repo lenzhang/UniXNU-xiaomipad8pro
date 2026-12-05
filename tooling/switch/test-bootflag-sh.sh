@@ -103,6 +103,51 @@ PIANO_BOOTFLAG_NVMEM=$T/truncated $SH "$S" reset > /dev/null 2>&1
 ok $([ $? = 2 ] && [ "$(wc -c < "$T/truncated")" -eq 73 ]; echo $?) "truncated nvmem refused without extending the file"
 unset PIANO_BOOTFLAG_NVMEM
 
+# pad1's stock HyperOS 3 kernel (2026-12-05): every spmi_sdam* nvmem file has size 0 and reads EOF, so the auto-detected nvmem
+# backend falls back to the read-only SPMI regmap debugfs (address/count/data); writes there fail closed (exit 4).
+mkfix() {  # $1 root, $2 regmap data line, $3 nvmem content source (empty = size 0)
+  rm -rf "$1"; P=$1/devices/platform/soc/c42d000.qcom,spmi/spmi-0/0-00
+  for b in 7000 7100; do
+    nd=$1/firmware/devicetree/base/soc/qcom,spmi@c42d000/qcom,pmk8550@0/sdam@$b; mkdir -p "$nd"
+    i=0; [ $b = 7100 ] && i=1
+    dv=$P/c42d000.qcom,spmi:qcom,pmk8550@0:sdam@$b/spmi_sdam$i; mkdir -p "$dv" "$1/bus/nvmem/devices"
+    ln -s "$nd" "$dv/of_node"; : > "$dv/nvmem"; ln -s "$dv" "$1/bus/nvmem/devices/spmi_sdam$i"
+  done
+  [ -n "${3:-}" ] && cp "$3" "$P/c42d000.qcom,spmi:qcom,pmk8550@0:sdam@7100/spmi_sdam1/nvmem"
+  mkdir -p "$1/kernel/debug/regmap/0-00"; R0=$1/kernel/debug/regmap/0-00
+  echo 0x00000000 > "$R0/address"; echo 1 > "$R0/count"; printf '%s\n' "$2" > "$R0/data"
+}
+mkfix "$T/sys" "7149: e3"
+out=$(PIANO_BOOTFLAG_SYS=$T/sys $SH "$S" show)
+ok $([ "$out" = "flag 0xe3: default macOS, next boot once: Ubuntu" ] && [ "$(cat "$R0/address")" = 0x7149 ] &&
+     [ "$(cat "$R0/count")" = 1 ]; echo $?) "size-0 nvmem: show falls back to the regmap debugfs at 0x7149: $out"
+err=$(PIANO_BOOTFLAG_SYS=$T/sys $SH "$S" once-android 2>&1 >/dev/null); rc=$?
+ok $([ $rc = 4 ] && echo "$err" | grep -q "no SDAM write path" && [ "$(cat "$R0/data")" = "7149: e3" ] &&
+     [ ! -s "$P/c42d000.qcom,spmi:qcom,pmk8550@0:sdam@7100/spmi_sdam1/nvmem" ]; echo $?) "size-0 nvmem: a write request fails closed (rc $rc), nothing written"
+PIANO_BOOTFLAG_SYS=$T/sys $SH "$S" once-ubuntu > /dev/null 2>&1
+ok $([ $? = 0 ]; echo $?) "size-0 nvmem: a request that changes nothing (once-ubuntu over 0xe3) needs no write and succeeds"
+mkfix "$T/sys" "7149: b1"
+PIANO_BOOTFLAG_SYS=$T/sys $SH "$S" reset > /dev/null 2>&1
+ok $([ $? = 3 ]; echo $?) "size-0 nvmem: a foreign byte read through regmap is still refused with rc 3"
+mkfix "$T/sys" "7148: 00"
+PIANO_BOOTFLAG_SYS=$T/sys $SH "$S" show > /dev/null 2>&1
+ok $([ $? = 2 ]; echo $?) "regmap data for another address (0x48) is rejected: cannot read, rc 2"
+mkfix "$T/sys" "7149: zz"
+PIANO_BOOTFLAG_SYS=$T/sys $SH "$S" show > /dev/null 2>&1
+ok $([ $? = 2 ]; echo $?) "malformed regmap data is rejected: rc 2"
+mkfix "$T/sys" "7149: 00"; rm -rf "$T/sys/kernel/debug/regmap"
+PIANO_BOOTFLAG_SYS=$T/sys $SH "$S" show > /dev/null 2>&1
+ok $([ $? = 2 ]; echo $?) "no debugfs regmap in a fixture: rc 2 and no mount attempted"
+mkfix "$T/sys" "7149: e3"
+out=$(PIANO_BOOTFLAG_SYS=$T/sys PIANO_BOOTFLAG_BACKEND=regmap $SH "$S" show)
+ok $([ "$out" = "flag 0xe3: default macOS, next boot once: Ubuntu" ]; echo $?) "explicit regmap backend reads: $out"
+python3 -c "import sys;b=bytearray(range(128));b[0x49]=0;open(sys.argv[1],'wb').write(b)" "$T/sdam128"
+mkfix "$T/sys" "7149: e3" "$T/sdam128"; F1=$P/c42d000.qcom,spmi:qcom,pmk8550@0:sdam@7100/spmi_sdam1/nvmem
+out=$(PIANO_BOOTFLAG_SYS=$T/sys $SH "$S" show)
+ok $([ "$out" = "flag 0x00: default macOS, next boot once: none" ]; echo $?) "a readable auto-detected nvmem (mainline kernel) wins over regmap: $out"
+PIANO_BOOTFLAG_SYS=$T/sys $SH "$S" once-ubuntu > /dev/null
+ok $([ "$(od -An -tu1 -j73 -N1 "$F1" | tr -d ' ')" = 227 ] && [ "$(cat "$R0/data")" = "7149: e3" ]; echo $?) "readable nvmem: once-ubuntu written through nvmem (0xe3)"
+
 # describe() over every family: baseline, v2 one-shots and defaults, the reserved Windows default, the legacy family, foreign
 dshow() { $SH "$S" --dry-run --mock-byte "$1" show; }
 ok $([ "$(dshow 0)" = "flag 0x00: default macOS, next boot once: none" ]; echo $?) "describe baseline"
