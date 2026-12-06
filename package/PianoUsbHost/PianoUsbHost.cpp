@@ -2784,6 +2784,14 @@ void portManager(IOService *self)
         else gLoan.returned(safe, safe, reclaimed);
         rs.done(a, reclaimed || (park && safe));
         rs.failedThisConnection = !detached;
+        // A loan that ended because the port's power/data role changed under the same cable (B3 pad1 21:33:37: a charger into the PD
+        // pass-through adapter while the hub stayed on it: VBUS source -> sink, no detach in between) may begin again once the new
+        // role says host; the per-cable latch otherwise waits for an unplug that never comes. Failures still wait for the unplug.
+        if (reclaimed && (ending == LoanEnd::role || ending == LoanEnd::relay)) {
+          rs.failedThisConnection = false;
+          gLoan.retryAdmission();
+          note("usb-a2b loan may begin again on this cable: it ended on a %s change, not a failure", loanEndName(ending));
+        }
         note("usb-a2b loan RETURN %s", reclaimed ? "device" : park && safe ? "parked for sleep" : "FAILED held for boot guard");
       }
     }
