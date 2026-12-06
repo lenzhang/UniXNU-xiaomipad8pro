@@ -328,6 +328,103 @@ static void awakeHold()
     }
 }
 
+static void usbFiveVoltFloat()
+{   // 2026-12-07 (pad2 stopped at 94 % / 4371 mV on a 15 W USB source, path "USB 5 V", fallback NO_CONTRACT): the stock 4480 mV
+    // float on a USB 5 V session in the strict buck profile (strict, hv, hv-caps), as at PD 9 V (xiaomi_mca.c: 4480 on every
+    // 5 V source class); the warm and cold rows as before; the firmware's 4400 without hv-caps, with a stale gauge reading or
+    // no temperature, under a board hold, and on a PD source without a contract or a QC session. No ITERM is ever written.
+    const auto strict = [](Rig &r, int type) {
+        r.cfg.strict_contract = r.cfg.hv = r.cfg.hv_caps = r.cfg.stock_table = 1;
+        r.cfg.rp = r.cfg.ramp = 1;
+        r.cfg.rp_cap_ma = 3000;
+        r.in.type = type;
+        r.st.type = type;
+        r.fv_raw = piano_charge_fv_raw(4400);
+    };
+    for (const int type : {PIANO_CHG_T_TYPEC, PIANO_CHG_T_DCP, PIANO_CHG_T_SDP, PIANO_CHG_T_CDP, PIANO_CHG_T_FLOAT}) {
+        Rig r;
+        strict(r, type);
+        r.settle(4);
+        CHECK(r.written_fv == 4480, "type %d: the stock float on a USB 5 V session, got %u", type, r.written_fv);
+        CHECK(r.p.fv_mv == 4480 && r.p.charge && r.p.fallback == PIANO_CHG_FALLBACK_NO_CONTRACT,
+              "type %d: fv_mv %u charge %d fallback %u", type, r.p.fv_mv, int(r.p.charge), r.p.fallback);
+        CHECK(piano_charge_path(&r.st, &r.p, &r.in) == PIANO_CHG_PATH_USB_5V, "type %d", type);
+        CHECK(r.written_enable != 0 && r.st.iterm_set == 0, "type %d: charging, no ITERM", type);
+    }
+    {   // the warm row from 48 C: 4060, and 4480 again below 46 (not the firmware's 4400); the cold row 4500 at 16 C, 4480 from 18
+        Rig r;
+        strict(r, PIANO_CHG_T_TYPEC);
+        r.settle(4);
+        CHECK(r.written_fv == 4480);
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = r.in.t_ntc_dc = 485;
+        r.settle(2);
+        CHECK(r.written_fv == 4060 && r.st.term_hot, "the warm float, got %u", r.written_fv);
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = r.in.t_ntc_dc = 455;
+        r.settle(2);
+        CHECK(r.written_fv == 4480 && !r.st.term_hot, "below 46 C: the full float again, got %u", r.written_fv);
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = r.in.t_ntc_dc = 160;
+        r.in.t_conn1_dc = r.in.t_conn2_dc = r.in.t_chgr_dc = 160;
+        r.settle(2);
+        CHECK(r.written_fv == 4500, "the cold float, got %u", r.written_fv);
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = r.in.t_ntc_dc = 180;
+        r.settle(2);
+        CHECK(r.written_fv == 4480, "left at 18 C: the full float, got %u", r.written_fv);
+        // a stale gauge reading: the firmware's 4400 at once, the full float when the gauges read again; no temperature: the same
+        r.in.valid &= ~PIANO_CHG_IN_GAUGES;
+        r.settle(2);
+        CHECK(r.written_fv == 4400 && r.fv_raw == uint32_t(piano_charge_fv_raw(4400)), "stale gauges: the firmware's float, got %u", r.written_fv);
+        r.in.valid |= PIANO_CHG_IN_GAUGES;
+        r.settle(6);
+        CHECK(r.written_fv == 4480 && r.p.charge, "gauges back: the full float, got %u", r.written_fv);
+        r.in.valid &= ~(PIANO_CHG_IN_TBAT | PIANO_CHG_IN_GAUGES | PIANO_CHG_IN_NTC);
+        r.settle(2);
+        CHECK(r.written_fv == 4400 && !r.p.charge, "no temperature: the firmware's float, got %u", r.written_fv);
+        r.in.valid |= PIANO_CHG_IN_TBAT | PIANO_CHG_IN_GAUGES | PIANO_CHG_IN_NTC;
+        r.settle(6);
+        CHECK(r.written_fv == 4480 && r.p.charge, "temperature back: the full float, got %u", r.written_fv);
+        // a connector at 60 C holds the input at 100 mA and, as at 9 V, restores the firmware's float; 4480 again below 50 C
+        r.in.t_conn1_dc = 600;
+        r.settle(2);
+        CHECK(r.written_fv == 4400 && r.p.icl_why == PIANO_CHG_ICL_CONN, "a board hold: the firmware's float, got %u", r.written_fv);
+        r.in.t_conn1_dc = 300;
+        r.settle(6);
+        CHECK(r.written_fv == 4480, "the hold released: the full float, got %u", r.written_fv);
+        CHECK(r.st.iterm_set == 0, "no ITERM written");
+    }
+    {   // a session that starts without a gauge reading or a temperature writes no float at all (the firmware's 4400)
+        Rig r;
+        strict(r, PIANO_CHG_T_TYPEC);
+        r.in.valid &= ~(PIANO_CHG_IN_GAUGES | PIANO_CHG_IN_TBAT | PIANO_CHG_IN_NTC);
+        r.settle(6);
+        CHECK(r.written_fv == 0 && r.p.fv_mv == 0, "nothing written, got %u", r.written_fv);
+    }
+    {   // without hv-caps the float is never written at 5 V: the allowlist admits no 4480 there
+        Rig r;
+        strict(r, PIANO_CHG_T_TYPEC);
+        r.cfg.hv_caps = 0;
+        r.settle(6);
+        CHECK(r.written_fv == 0 && r.p.fv_mv == 0 && !piano_charge_write_allowed(&r.cfg, PIANO_CHG_FV, 4480, 4),
+              "no float without hv-caps, got %u", r.written_fv);
+    }
+    {   // a PD source without a contract (its 9 V request is gated on the firmware's 4400, hv_float_matches) and a QC session
+        // (its own rows) keep the firmware's float at 5 V
+        const uint32_t pdos[2][3] = {{5000, 5000, 3000}, {9000, 9000, 3000}};
+        Rig p;
+        strict(p, PIANO_CHG_T_PD);
+        p.in.pdos = 2;
+        memcpy(p.in.pdo, pdos, sizeof pdos);
+        p.in.valid |= PIANO_CHG_IN_PDOS | PIANO_CHG_IN_VERIFY;
+        p.settle(6);
+        CHECK(p.written_fv == 0 && p.p.fv_mv == 0 && p.p.charge && piano_charge_path(&p.st, &p.p, &p.in) == PIANO_CHG_PATH_PD_5V,
+              "PD without a contract: no float write, got %u", p.written_fv);
+        Rig q;
+        strict(q, PIANO_CHG_T_HVDCP3);
+        q.cfg.qc = 1;
+        q.settle(6);
+        CHECK(q.written_fv == 0 && q.p.fv_mv == 0 && q.st.hv == PIANO_CHG_HV_OFF, "a QC session: no float write, got %u", q.written_fv);
+    }
+}
+
 static void pumpParity()
 {   // the session gates: entry TBAT 8..55, start vbat 4550, the APDO floor 1500, the taper end 3000 mA x 3 polls
     {   // a cool cell at 9 degC enters with the parity, not without
@@ -969,6 +1066,7 @@ int main(int argc, char **argv)
     hvParity();
     pauseResume();
     awakeHold();
+    usbFiveVoltFloat();
     pumpParity();
     pumpCapture();
     pumpThermalReplay();

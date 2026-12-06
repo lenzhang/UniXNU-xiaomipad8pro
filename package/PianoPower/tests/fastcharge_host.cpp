@@ -93,7 +93,7 @@ struct Bench {
   Options opt;
   uint64_t now = 1000, control = 0;
   uint32_t rdo = fixedRdo(1, 3000), bus = 5000, icl = 100, fcc = 500, enable = 1, fv = 4400;
-  bool connected = true, fwReady = true, ignoreFixed5 = false, cpOff = true;
+  bool connected = true, fwReady = true, ignoreFixed5 = false, cpOff = true, packsFresh = true;
   int measuredIbusMa = 0;
   unsigned overridePpsMa = 0, overridePpsMv = 0;
   unsigned raises = 0, barrierFails = 0;
@@ -132,7 +132,7 @@ struct Bench {
     }
     LinkView v; v.nowMs = now; v.chargerPdUp = true; v.chargerPdUpMs = 1;
     v.contract = &contract; v.safetyFresh = true; v.cpOff = cpOff; v.dtptValid = alerts.complete(); v.dtpt = alerts.active();
-    v.packs = packs; v.packsFresh = true; v.packsMs = now; v.board = &board; v.skin = &skin;
+    v.packs = packs; v.packsFresh = packsFresh; v.packsMs = now; v.board = &board; v.skin = &skin;
     if (opt.installed) v.port = &port;
     return v;
   }
@@ -185,7 +185,10 @@ struct Bench {
     else if (!opt.caps) CHECK(icl <= 1600 && fcc <= 1500);
     else if (!ch.pd) CHECK(icl <= 1600 && fcc <= (link.st.hv_qc ? 3600u : std::max(2 * icl, 500u)));
     else CHECK(icl <= 2500 && fcc <= 4000);   // 20261130 parity: the stock PD 9 V row min(2 * ICL, 4000)
-    CHECK(fv == 4400 || ((opt.fvHot || opt.caps) && fv == 4060) || (opt.caps && ch.pd && fv == 4480));
+    // the float: the firmware's 4400; 4060 from 48 C with fv-hot or the caps; the stock 4480 with the caps, at PD 9 V and since
+    // 2026-12-07 on a USB 5 V session (no PD) alike
+    CHECK(fv == 4400 || ((opt.fvHot || opt.caps) && fv == 4060) || (opt.caps && fv == 4480));
+    if (opt.caps && fv == 4480) CHECK(ch.pd || (bus < 6000 && path() == PIANO_CHG_PATH_USB_5V));
   }
   int wire() {
     uint8_t request[PIANO_CONTRACT_REQUEST_MAX];
@@ -769,6 +772,53 @@ static void warmFloat() {
   CHECK(w.bus == 5000 && w.fv == 4060 && w.fcc <= 1500);
 }
 
+// 2026-12-07 (pad2 stopped at 94 % on a 15 W USB source: path "USB 5 V", fallback NO_CONTRACT): the stock 4480 mV float on a
+// USB 5 V session (no PD) with the caps, through the codec's allowlist and the charger model, as at PD 9 V; 4060 from 48 C and
+// 4480 again below 46; the firmware's 4400 without the caps or in mode 0, with a stale gauge reading, and for a QC session.
+static void usbFiveVoltFloat() {
+  Charger typec; typec.pd = false; typec.type = PIANO_CHG_T_TYPEC;   // a Type-C 3 A source without PD: the Mac mini's port
+  {
+    Options o; o.caps = true;
+    Bench b(typec, o);
+    b.ticks(1);
+    CHECK(b.path() == PIANO_CHG_PATH_USB_5V && b.link.plan.fallback == PIANO_CHG_FALLBACK_NO_CONTRACT);
+    CHECK(b.count(PIANO_CHG_FV) == 1 && b.fv == 4480 && b.link.plan.fv_mv == 4480 && b.bus == 5000 && b.enable && !b.raises);
+    b.ticks(6);
+    CHECK(b.count(PIANO_CHG_FV) == 1 && b.fv == 4480);   // in force: not sent again
+    for (auto &g : b.packs) g.tempDeciC = 485;
+    b.ticks(2);
+    CHECK(b.fv == 4060 && b.link.st.term_hot && b.count(PIANO_CHG_FV) == 2);
+    for (auto &g : b.packs) g.tempDeciC = 455;
+    b.ticks(2);
+    CHECK(b.fv == 4480 && !b.link.st.term_hot);
+    // a stale gauge reading: the firmware's 4400 at once, the stale stop next; the full float when the gauges read again
+    const auto before = b.writes.size();
+    b.packsFresh = false; b.tick();
+    CHECK(b.fv == 4400 && b.wrote(PIANO_CHG_FV, 4400, before));
+    b.tick();
+    CHECK(!b.enable && b.fv == 4400);
+    b.packsFresh = true; b.ticks(6);
+    CHECK(b.fv == 4480 && b.enable && b.count(PIANO_CHG_FV) == 5);
+  }
+  {   // without the caps, or in mode 0: the float is never written at 5 V
+    Options o;
+    Bench b(typec, o);
+    b.ticks(10);
+    CHECK(!b.count(PIANO_CHG_FV) && b.fv == 4400 && b.path() == PIANO_CHG_PATH_USB_5V);
+    Options zero; zero.hv = 0; zero.caps = true;
+    Bench z(typec, zero);
+    z.ticks(10);
+    CHECK(!z.count(PIANO_CHG_FV) && z.fv == 4400);
+  }
+  {   // a QC session (piano-power-qc with the caps): 4400 at 5 V and through its 9 V request, as before
+    Options o; o.qc = true; o.caps = true;
+    Bench b(qc(PIANO_CHG_T_HVDCP3), o);
+    b.ticks(1);
+    CHECK(b.fv == 4400 && !b.count(PIANO_CHG_FV));
+    CHECK(b.untilOn() && b.fv == 4400 && !b.count(PIANO_CHG_FV) && b.path() == PIANO_CHG_PATH_QC_9V);
+  }
+}
+
 // The codec side: the fast rows and the warm float only with their options.
 static void codec() {
   PianoMca m{};
@@ -943,6 +993,7 @@ int main() {
   qcPath();
   pdFallbacks();
   warmFloat();
+  usbFiveVoltFloat();
   codec();
   firmwareListOrder();
   stockTable5v();

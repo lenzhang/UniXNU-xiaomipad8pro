@@ -1950,6 +1950,136 @@ static void usb_fallback_rp()
   }
 }
 
+// 2026-12-07 (pad2 stopped at 94 % / 4371 mV on the Mac mini's 15 W USB port: path "USB 5 V", fallback NO_CONTRACT): the stock
+// 4480 mV float on a USB 5 V session in the strict buck profile (strict, hv, hv-caps), as at 9 V. The firmware's 4400 stays
+// without the caps, for a PD source (the 9 V request is gated on it) and for a QC session, and comes back with a stale gauge
+// reading, no temperature, or a board hold; the restart re-arms under the new float.
+static void usb_fallback_float()
+{
+  const uint32_t conns = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2;
+  auto count = [](const Sim &x, uint32_t property) {unsigned n = 0; for (const auto &w : x.all) n += w.property == property; return n;};
+  auto usb = [&](StrictSim &s, int type = PIANO_CHG_T_TYPEC) {
+    s.cfg.hv_caps = s.cfg.stock_table = 1;
+    s.cfg.rp = s.cfg.ramp = 1;
+    s.cfg.rp_cap_ma = 3000;
+    s.boardValid = conns;
+    s.type = type;
+    s.contractValid = s.sourceValid = false;   // no PD: the Mac mini's port
+    s.busMv = 5000;
+    s.vbat = 4371;   // pad2's rest voltage at 94 %
+  };
+  {   // a Type-C 3 A source without PD: 4480 mV on the first decision, the last write; nothing more while it reads back
+    StrictSim s;
+    usb(s);
+    s.busMv = 5230;    // the Mac mini's cable: the steps need the bus and a current that uses the input up
+    s.ohms = 0.21;
+    s.charger = 1200;
+    s.loadBase = 2100;
+    s.step();
+    CHECK(s.plan.icl_why == PIANO_CHG_ICL_RP && s.plan.charge && s.plan.fallback == PIANO_CHG_FALLBACK_NO_CONTRACT);
+    CHECK(piano_charge_path(&s.st, &s.plan, &s.in) == PIANO_CHG_PATH_USB_5V);
+    CHECK(s.wrote(PIANO_CHG_FV, 4480) && s.index(PIANO_CHG_FV) == int(s.plan.writes) - 1 && s.plan.fv_mv == 4480);
+    s.run(10);
+    CHECK(s.fv == 4480 && !s.wrote(PIANO_CHG_FV) && s.icl >= 2000 && s.plan.icl_why == PIANO_CHG_ICL_RP && s.enable == 1);
+    // the warm row: 4060 from 48 C, 4480 again below 46 (not the firmware's 4400)
+    s.temp(48); s.step();
+    CHECK(s.wrote(PIANO_CHG_FV, 4060) && s.plan.fv_mv == 4060 && s.st.term_hot);
+    s.temp(47); s.step(); CHECK(!s.wrote(PIANO_CHG_FV));
+    s.temp(45); s.step(); CHECK(s.wrote(PIANO_CHG_FV, 4480) && !s.st.term_hot);
+    // the cold row (stock tables, unchanged): 4500 while every sensor reads <= 16 C, 4480 again from 18
+    s.temp(16); s.step(); CHECK(s.wrote(PIANO_CHG_FV, 4500));
+    s.temp(18); s.step(); CHECK(s.wrote(PIANO_CHG_FV, 4480));
+    // a stale gauge reading: the firmware's 4400 at once, the stale stop next; the full float when the gauges read again
+    s.bothGauges = false; s.step();
+    CHECK(s.wrote(PIANO_CHG_FV, 4400) && s.plan.fv_mv == 4400);
+    s.step(); CHECK(!s.wrote(PIANO_CHG_FV) && s.fv == 4400 && !s.plan.charge);
+    s.bothGauges = true; s.run(12);
+    CHECK(s.fv == 4480 && s.plan.charge && s.enable == 1);
+    // a connector at 60 C holds the input at 100 mA and, as at 9 V, restores the firmware's float; 4480 once it reads below 50
+    s.conn1Dc = 600; s.step();
+    CHECK(s.plan.icl_why == PIANO_CHG_ICL_CONN && s.wrote(PIANO_CHG_FV, 4400));
+    s.conn1Dc = 450; s.run(4);
+    CHECK(s.fv == 4480 && s.plan.icl_why == PIANO_CHG_ICL_RP);
+  }
+  {   // no temperature at all (no pack reading, an implausible 0x202a, no board thermistor): the firmware's 4400, nothing more;
+      // a session that never had a temperature writes no float at all
+    StrictSim s;
+    usb(s);
+    s.run(4);
+    CHECK(s.fv == 4480);
+    s.bothGauges = false; s.tbatC = 200; s.boardValid = 0; s.step();
+    CHECK(s.wrote(PIANO_CHG_FV, 4400) && s.plan.fv_mv == 4400);
+    s.run(6);
+    CHECK(!s.wrote(PIANO_CHG_FV) && s.fv == 4400);
+    StrictSim f;
+    usb(f);
+    f.bothGauges = false; f.tbatC = 200; f.boardValid = 0;
+    f.run(20);
+    CHECK(!count(f, PIANO_CHG_FV) && f.fv == 4400);
+  }
+  {   // a class row (a DCP without an Rp reading): the same; a PD source without a contract keeps the firmware's 4400 at 5 V
+    StrictSim d;
+    usb(d, PIANO_CHG_T_DCP);
+    d.typecSource = false;
+    d.step();
+    CHECK(d.plan.icl_why == PIANO_CHG_ICL_ROW && d.wrote(PIANO_CHG_FV, 4480) && d.fv == 4480);
+    StrictSim p;
+    usb(p, PIANO_CHG_T_PD);
+    p.cfg.stock_table = 0;   // its 5 V row within the stage-A cap
+    p.run(6);
+    CHECK(p.plan.icl_why == PIANO_CHG_ICL_ROW && !count(p, PIANO_CHG_FV) && p.fv == 4400);
+    CHECK(piano_charge_path(&p.st, &p.plan, &p.in) == PIANO_CHG_PATH_PD_5V);
+  }
+  {   // a QC session (piano-power-qc): 4400 at 5 V, through its 9 V request, as before
+    for (bool nonpd : {false, true}) {
+      StrictSim q;
+      usb(q, PIANO_CHG_T_HVDCP3);
+      q.cfg.qc = 1;
+      q.nonpd = nonpd;
+      q.run(8);
+      CHECK(q.st.hv == (nonpd ? PIANO_CHG_HV_ON : PIANO_CHG_HV_OFF) && q.st.hv_qc == nonpd);
+      CHECK(!count(q, PIANO_CHG_FV) && q.fv == 4400);
+    }
+  }
+  {   // without hv-caps the float is never written at 5 V (the allowlist admits no 4480 there); with it, at once
+    StrictSim s;
+    usb(s);
+    s.cfg.hv_caps = 0;
+    s.run(6);
+    CHECK(!count(s, PIANO_CHG_FV) && s.fv == 4400 && !piano_charge_write_allowed(&s.cfg, PIANO_CHG_FV, 4480, 4));
+    s.cfg.hv_caps = 1;
+    s.step();
+    CHECK(s.wrote(PIANO_CHG_FV, 4480) && piano_charge_write_allowed(&s.cfg, PIANO_CHG_FV, 4480, 4));
+  }
+  {   // the restart re-arms under the new float: 4371 mV is 29 mV below 4400 (the 30 mV margin never met) and 109 below 4480
+    auto pad2 = [&](StrictSim &s) {
+      usb(s, PIANO_CHG_T_CDP);   // a 900 mA row with the default Rp: the input has current to spare
+      s.rpMa = 500;
+      s.cfg.limit = 0;           // the installed profile: no 80/75 hold at 94 %
+      s.soc = 94;
+      s.temp(31);
+      s.charger = 1200;          // what the battery would take at most; the charger reads stuck at 0 mA until the restart
+      s.stuck = true;
+      s.loadBase = 700;          // the system
+      s.busMv = 5230;
+      s.ohms = 0.21;
+    };
+    StrictSim s;
+    pad2(s);
+    unsigned starts = 0;
+    for (int i = 0; i < 12; ++i) {
+      s.step();
+      if (s.plan.kick_events & PIANO_CHG_KICK_EV_START) {++starts; CHECK(s.fv == 4480 && s.wrote(PIANO_CHG_ENABLE, 0));}
+    }
+    CHECK(starts == 1 && s.fv == 4480 && s.plan.kick_count == 1);
+    StrictSim c;
+    pad2(c);
+    c.cfg.hv_caps = 0;   // the firmware's 4400: 4371 + 30 > 4400, never re-armed
+    c.run(40);
+    CHECK(c.st.kick_count == 0 && c.fv == 4400 && c.ibat == 0 && c.plan.icl_why == PIANO_CHG_ICL_ROW);
+  }
+}
+
 static void testDailyFiveVoltBudget()
 {
   // Installed snapshot: SDP, no PD/RDO/PDOs, Rp3A, hv0, healthy26%, FCC1500, ICL/AICL500, 4848mV/497mA.
@@ -3013,6 +3143,7 @@ int main()
   pd_stale_reads_keep_rp();
   pd_stale_reads_relink_wedge();
   usb_fallback_rp();
+  usb_fallback_float();
   stale_session_rows();
   testOwnBus();
   testT14FiveVoltMax();
