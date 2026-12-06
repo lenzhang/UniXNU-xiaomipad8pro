@@ -119,6 +119,17 @@ struct PortState {
 // port's default is 900 mA, which Rp does not tell): 0 none, else mA.
 inline unsigned rpMilliamps(uint8_t rpBits) { return rpBits & 0x2 ? 3000 : rpBits & 0x4 ? 1500 : rpBits & 0x8 ? 500 : 0; }
 
+// What the Type-C bytes (+0x06..+0x0b) say: attached, orientation, the Rp a source presents, a sink's Rd (we source).
+inline void decodeTypec(PortState &s)
+{
+  const uint8_t snk = s.typec[0], src = s.typec[2], misc = s.typec[5];
+  s.attached = (misc & 1) != 0;
+  s.cc = s.attached ? ((misc & 2) ? 2 : 1) : 0;
+  s.rpBits = snk & 0x0e;
+  s.sourceSeen = s.attached && s.rpBits != 0;                          // a charger or a computer's port: we are the sink
+  s.sinkSeen = s.attached && (src & 0x0c) != 0 && (snk & 0x0f) == 0;  // a USB device: we are the source
+}
+
 inline PortState readPort(const Io &io, const ChargerLayout &l)
 {
   PortState s;
@@ -136,12 +147,7 @@ inline PortState readPort(const Io &io, const ChargerLayout &l)
   }
   if (l.charger.apid >= 0) s.chargerOk = spmiRead(io, l.charger.apid, 0x06, s.charger, 8) == ReadResult::ok;
   if (!s.ok) return s;
-  const uint8_t snk = s.typec[0], src = s.typec[2], misc = s.typec[5];
-  s.attached = (misc & 1) != 0;
-  s.cc = s.attached ? ((misc & 2) ? 2 : 1) : 0;
-  s.rpBits = snk & 0x0e;
-  s.sourceSeen = s.attached && s.rpBits != 0;                          // a charger or a computer's port: we are the sink
-  s.sinkSeen = s.attached && (src & 0x0c) != 0 && (snk & 0x0f) == 0;  // a USB device: we are the source
+  decodeTypec(s);
   return s;
 }
 

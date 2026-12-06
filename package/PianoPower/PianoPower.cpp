@@ -78,6 +78,7 @@
 #include "Gauge.h"
 #include "ChargePumpImpl.h"
 #include "ReverseVbus.h"
+#include "FirmwareSource.h"
 #include "ChargePumpMca.h"
 #include <sys/random.h>     // read_random: the MiPPS challenge and key index   // the pump session (charge/cp-sess): gates, PPS ramp, CC/CV, the exits   // the SC8541 charge pump driver (ChargePump.h), on pack A's bus
 #include <sys/sysctl.h>
@@ -136,6 +137,8 @@ struct Args {
   bool wakeOnPlug;                      // piano-power-wake-on-plug (2026-12-01 owner UX): default 1, live machdep.piano_power_wake_on_plug
   uint32_t cp;                           // piano-power-cp=1: the SC8541 driver probes and may be armed (ChargePump.h)
   bool cpMca, reverseVbus;
+  bool sourceLease;                      // the USB host source lease from the firmware's VBUS (FirmwareSource.h): policy, writes,
+                                         // board, UCSI and the own-bus guard on; no switch. reverseVbus = our own SC8541 writes.
   bool cpAuto;                           // piano-power-cp-auto=1: arm the verified MCA pump automatically at boot
   bool cpFull;                           // piano-power-cp-full=1: full-charge CV (4473 mV) when health limit is off
   bool cpFullGiven;                      // the token came from the boot line (else the governed compiled default answered)
@@ -665,13 +668,17 @@ void chargeRegister()
   sysctl_register_oid(&gChargeOid);
 }
 struct SourcePower {
-  ReverseVbus gate;
+  ReverseVbus gate;                      // our own SC8541 writes (piano-power-reverse-vbus only)
+  FirmwareSource fw;                     // the permit: the firmware's VBUS witnesses (FirmwareSource.h)
   uint32_t link = 0, dropped = 0, retired = 0, permit = 0, ticket = 0, generation = 0;
   uint64_t notifyAt = 0, boostChangeAt = 0, expires = 0, confirmBy = 0;
   uint64_t boostAt = 0, gateAt = 0, pluginAt = 0, penAt = 0, dryAt = 0;
+  uint64_t busAt = 0, ibusAt = 0, modeAt = 0, snkSrcAt = 0;   // the firmware witness readings' answers
   uint32_t notifySeq = 0;
   uint8_t notifyCc = 0;
-  bool on = false, revoked = false;
+  FwSourceWhy lastWhy = FwSourceWhy::noRequest;
+  uint32_t loggedTicket = 0;
+  bool on = false, revoked = false, wet = false, outstanding = false;
 
   void invalidate(uint32_t newLink)
   {
@@ -679,6 +686,7 @@ struct SourcePower {
     on = false;
     revoked |= ticket != 0;
     boostAt = gateAt = pluginAt = penAt = dryAt = boostChangeAt = 0;
+    busAt = ibusAt = modeAt = snkSrcAt = 0;
   }
 };
 SourcePower gSourcePower;
@@ -820,6 +828,7 @@ class PianoPower : public IOService {
   uint64_t fRequestDue = 0, fPanDue = 0, fUcsiDue = 0, fCycleDue = 0, fReadyWarnDue = 0;
   uint32_t fUcsiNotesLogged = 0;
   uint32_t fIgnoredSeen = 0, fIgnoredLogged = 0;   // the charger answers that matched no request: the first 8 are logged
+  uint32_t fNotifyLogged = 0;                       // charger notifications logged (the OTG ones always; others the first 256)
   uint64_t fStartMs = 0;
 
   bool probeSpmi();
@@ -867,6 +876,7 @@ class PianoPower : public IOService {
   static constexpr uint32_t kQuietCapMs = 60000;
   void pumpMca(uint64_t now);
   void logMcaEvents();
+  void logMcaNotification(const uint8_t *data, uint32_t length);
   void offerFirmwarePdos(bool cycleComplete);
   void logFirmwareContract();
   void mcaLine(char *line, size_t size);
@@ -966,7 +976,8 @@ bool PianoPower::start(IOService *provider)
                                                       "(piano-power-wdog) and the charging enable command's (piano-power-chgen)"
                                                     : "level 1: read only (no PMIC register written, the DSP is not started)");
   fPolicyOn = gArgs.level >= 2 && gArgs.policy != 0;
-  gArgs.reverseVbus = gArgs.reverseVbus && fPolicyOn && gArgs.write && gArgs.board && gArgs.ucsi && gArgs.ownBus;
+  gArgs.sourceLease = fPolicyOn && gArgs.write && gArgs.board && gArgs.ucsi && gArgs.ownBus;
+  gArgs.reverseVbus = gArgs.reverseVbus && gArgs.sourceLease;
   if (gArgs.level >= 2 && !fPolicyOn)
     note("level 2 policy: %s%s", gArgs.write ? "input limit by charger type (<= 1.5 A at 5 V), charge current 1.0 A in 15-48 C"
                                              : "no charger writes (piano-power-write=0): the DSP keeps its own 100 mA input limit",
@@ -1465,7 +1476,7 @@ IOReturn PianoPower::setPowerState(unsigned long state, IOService *)
 {
   if (!fPolicyOn) return kIOPMAckImplied;
   const bool off = state == pianopower::kOff;
-  if (off && gArgs.reverseVbus) {
+  if (off && gArgs.sourceLease) {
     PianoUsbcObservation observed = {};
     piano_usbc_observation(&observed);
     if (piano_usbc_source_valid(&observed, observed.source_ticket, nowMs()) &&
@@ -3160,7 +3171,9 @@ void PianoPower::startCharger()
   piano_mca_allow_unsuspend(&fMca, gArgs.unsuspend != 0);
   piano_mca_allow_board(&fMca, gArgs.board != 0);
   fMca.source_reads = gArgs.reverseVbus;
-  if (gArgs.reverseVbus) note("SC8541 reverse VBUS: waiting for a strict USB2 source lease");
+  if (gArgs.sourceLease)
+    note("source lease: the USB host permit follows the firmware's VBUS (plug-in, source, 4.75-5.5 V, <= 1500 mA, dry, connector "
+         "< 60 C); SC8541 reverse gate %s [PianoFwSourceV1]", gArgs.reverseVbus ? "on (piano-power-reverse-vbus=1)" : "off");
   piano_contract_init(&fContract);
   piano_contract_allow_firmware_pdos(&fContract, fPolicyOn && gArgs.ucsi && gArgs.pdoMca);
   gPdoCanonAllowed = fPolicyOn && gArgs.ucsi && gArgs.pdoMca;
@@ -3256,6 +3269,20 @@ void PianoPower::startCharger()
   piano_adsp_start();
   fReadyWarnDue = nowMs() + 180000 + uint64_t(bootArg("piano-power-delay", 0)) * 1000;   // 3 minutes after the bring-up began
   stage(4, "DSP start requested, PMIC_RTR_ADSP_APPS registered");
+}
+
+// One line per charger notification (owner 0x800a, type 2): its ID and first data word, as Linux logs "MCA notification %u data
+// %#x". Answers whether the firmware sends notification 10 (OTG CP config) on an OTG attach (docs/drivers/usb-host.md, the 12-06 gap audit). IDs 3 (boost
+// changed), 4 (LPD) and 10 are always logged; the rest the first 256 of the boot.
+void PianoPower::logMcaNotification(const uint8_t *data, uint32_t length)
+{
+  uint32_t id = 0, value = 0;
+  if (!piano_mca_notify_fields(data, length, &id, &value)) return;
+  const bool otg = id == 3 || id == 4 || id == 10;
+  if (!otg && fNotifyLogged >= 256) return;
+  if (!otg && ++fNotifyLogged == 256) note("mca: notification log cap reached: further non-OTG notifications are not logged");
+  note("mca: notification id %u data %#x (%u bytes, %u so far)%s", id, value, length, fMca.notifications,
+       id == 10 ? (value ? ": OTG CP config ON" : ": OTG CP config OFF") : id == 4 ? ": LPD" : id == 3 ? ": OTG boost changed" : "");
 }
 
 void PianoPower::logMcaEvents()
@@ -3516,7 +3543,7 @@ void PianoPower::serviceMca(uint64_t now)
     fPdUpsLinked = ups;
     if (gArgs.dpLive) publishDpUsbc();
   }
-  const bool newSourceLink = gArgs.reverseVbus && (channelChanged || gSourcePower.link != fMca.links);
+  const bool newSourceLink = gArgs.sourceLease && (channelChanged || gSourcePower.link != fMca.links);
   if (newSourceLink) gSourcePower.invalidate(fMca.links);
   // The only receiver is this worker. Keep the frame off its nested policy stack.
   static uint8_t data[PIANO_ADSP_MAX_MESSAGE];
@@ -3551,16 +3578,22 @@ void PianoPower::serviceMca(uint64_t now)
     piano_usbc_arbiter_pan(data, length);                  // a PAN updates the connector plan; it still goes on to PianoMca
     if (piano_usbc_relay_receive(data, length)) continue;   // the UCSI client's traffic (UsbcRelay.h): not PianoMca's
     const int r = piano_mca_receive(&fMca, data, length);
-    if (gArgs.reverseVbus && fWasUp && !newSourceLink) {
+    if (r == McaNotified) logMcaNotification(data, length);
+    if (gArgs.sourceLease && fWasUp && !newSourceLink) {
       auto &source = gSourcePower;
       if (r == McaNotified) {
+        uint32_t id = 0, value = 0;
+        // the firmware's own dry report (LPD notification 4, data 0) ends a wet one, as Linux's xiaomi_mca_set_moisture
+        if (piano_mca_notify_fields(data, length, &id, &value) && id == 4 && !value) source.wet = false;
         switch (piano_mca_otg_notify(data, length)) {
         case McaOtgOn: {
           const PortState port = fSpmi && fCharger.found ? readPort(gIo, fCharger) : PortState{};
           if (!source.on && port.ok && port.sinkSeen && !port.sourceSeen) {
             source.notifyAt = now;
             source.notifySeq = fMca.seq;
-            source.boostAt = source.gateAt = source.pluginAt = source.penAt = source.dryAt = 0;
+            // the gate's own readings start over (its sampled() also needs them newer than the notification); the plug-in
+            // and LPD answers stay for the firmware permit, which must not lapse mid-loan on a late notification 10
+            source.boostAt = source.gateAt = source.penAt = 0;
             source.notifyCc = port.cc;
             source.on = true;
           }
@@ -3568,13 +3601,15 @@ void PianoPower::serviceMca(uint64_t now)
         }
         case McaOtgOff:
           source.on = false;
-          source.revoked |= source.ticket != 0 && source.ticket != source.retired;
+          // only a lease our own SC8541 gate carries ends with it; the firmware permit follows the measured VBUS
+          source.revoked |= source.ticket != 0 && source.ticket != source.retired && source.gate.ownsHardware();
           break;
         case McaOtgBoostChanged:
           source.boostChangeAt = now;
           break;
         case McaOtgWet:
           source.on = false;
+          source.wet = true;          // until the physical detach (serviceSource)
           source.revoked |= source.ticket != 0;
           break;
         }
@@ -3585,6 +3620,10 @@ void PianoPower::serviceMca(uint64_t now)
         case PIANO_MCA_OTG_PLUGIN: source.pluginAt = now; break;
         case PIANO_MCA_PEN_BOOST: source.penAt = now; break;
         case PIANO_MCA_LPD_STATUS: source.dryAt = now; break;
+        case PIANO_MCA_BUS_VOLTAGE: source.busAt = now; break;
+        case PIANO_MCA_BUS_CURRENT: source.ibusAt = now; break;
+        case PIANO_MCA_TYPEC_MODE: source.modeAt = now; break;
+        case PIANO_MCA_SNK_SRC: source.snkSrcAt = now; break;
         }
       }
     }
@@ -3728,9 +3767,25 @@ bool PianoPower::chargingSettled() const
   return settled && !forward;
 }
 
+namespace {
+// A board temperature for the log: whole degrees, "-" when it does not count.
+const char *tempText(char *buf, size_t size, const piano_board_temps &t, unsigned index)
+{
+  if (!(t.valid & (1u << index))) return "-";
+  snprintf(buf, size, "%d", t.milli_c[index] / 1000);
+  return buf;
+}
+}  // namespace
+
+// The USB host source lease (PianoUsbHost's ticket -> the permit it may hold for 600 ms at a time). The permit follows the
+// firmware-sourced VBUS (FirmwareSource.h): piano's firmware sources a UFP partner itself and never reports the OTG boost/gate
+// status our SC8541 gate waits for (docs/drivers/usb-host.md, 2026-12-06). The SC8541 reverse gate (ReverseVbus.h) steps only with
+// piano-power-reverse-vbus=1 (our own manual-gate writes); the permit never needs it, and an ordinary OTG plug never arms it
+// (it arms only on the firmware's OTG boost status). A charger, a host or the Mac (Rp from the partner, UCSI sink) never gets a
+// ticket from PianoUsbHost and never passes the witness set.
 void PianoPower::serviceSource(uint64_t now)
 {
-  if (!gArgs.reverseVbus) return;
+  if (!gArgs.sourceLease) return;
   auto &s = gSourcePower;
   const auto req = piano_usbc_relay_source();
   IOSimpleLockLock(fRingLock);
@@ -3740,12 +3795,15 @@ void PianoPower::serviceSource(uint64_t now)
   if (s.link != fMca.links || !fWasUp || lostNotification) s.invalidate(fMca.links);
   if (req.ticket != s.ticket) {
     s.gate.newRequest();
+    s.fw.reset();
     s.ticket = req.ticket;
     s.generation = req.generation;
     s.revoked = lostNotification;
     s.confirmBy = 0;
+    s.lastWhy = FwSourceWhy::noRequest;
   }
   s.permit = 0;
+  s.outstanding = false;
   const bool requested = req.ticket && req.ticket != s.retired && now < req.expires_ms &&
                          req.generation == fContract.generation && fWasUp;
   const bool sleeping = (fHandover.snapshot() & 1u) != 0;
@@ -3756,17 +3814,19 @@ void PianoPower::serviceSource(uint64_t now)
   if (!outstanding && !s.gate.ownsHardware() && !s.on) return;
   const PortState port = fSpmi && fCharger.found ? readPort(gIo, fCharger) : PortState{};
   const bool connected = port.ok && port.attached && port.sinkSeen && !port.sourceSeen;
+  if (port.ok && !port.attached) s.wet = false;   // a wet notification holds until the physical detach
   if (s.on && (!connected || port.cc != s.notifyCc)) {
     s.on = false;
     s.revoked |= outstanding;
   }
-  if (!outstanding && !s.gate.ownsHardware()) return;
-
-  GaugeBus &pins = gBuses[0];
-  if (!pins.sda.page.va || !pins.scl.page.va) {
-    if (!s.gate.ownsHardware()) s.retired = req.ticket;
+  if (!outstanding && !s.gate.ownsHardware()) {
+    s.fw.reset();
     return;
   }
+  s.outstanding = outstanding;
+
+  GaugeBus &pins = gBuses[0];
+  const bool sc8541 = gArgs.reverseVbus && pins.sda.page.va && pins.scl.page.va;
 
   const uint64_t notified = s.notifyAt;
   const auto sampled = [now, notified, this](int field, uint64_t at) {
@@ -3775,12 +3835,12 @@ void PianoPower::serviceSource(uint64_t now)
   const bool fresh = piano_contract_status_fresh(&fContract, now);
   // Command completions also notify. While CCI is pending, only an existing
   // claim may use the last status, with the live PMIC witness and bounded grace.
-  const bool pending = s.gate.ownsHardware() && fContract.notify_pending &&
+  const bool pending = (s.gate.ownsHardware() || s.fw.granted()) && fContract.notify_pending &&
       now >= fContract.notify_ms && now - fContract.notify_ms <= PIANO_USBC_NOTIFY_GRACE_MS &&
       fContract.status_valid && now >= fContract.updated_ms && now - fContract.updated_ms <= PIANO_CONTRACT_FRESH_MS;
-  const bool route = connected && fLink.cfg.own_bus && fMca.board_done == 7 && !fQuiet.raised &&
-                     !fContract.connector_event && !fContract.quarantined && (fresh || pending) &&
-                     fContract.connected && !fContract.sink;
+  const bool contract = !fContract.connector_event && !fContract.quarantined && (fresh || pending) &&
+                        fContract.connected && !fContract.sink;
+  const bool route = connected && fLink.cfg.own_bus && fMca.board_done == 7 && !fQuiet.raised && contract;
   const bool detach = port.ok && !port.attached;
   // PMIC Type-C SM status (+0x0a): the two vSafe indications are exclusive.
   const uint8_t vbus = port.typec[4] & 0x60;
@@ -3796,45 +3856,113 @@ void PianoPower::serviceSource(uint64_t now)
   bool active = requested && !sleeping && !shutdown && stillRequested(nowMs());
   bool settled = false, forward = false;
   sourceSettleView(settled, forward);
-  const bool penOff = sampled(McaPenBoost, s.penAt) &&
-                      (fMca.value[McaPenBoost] == 0 || fMca.value[McaPenBoost] == 0x20100);
-  const bool boost = plugin && sampled(McaOtgBoost, s.boostAt) && fMca.value[McaOtgBoost] == 1;
-  const bool gate = vbus == 0x20 && sampled(McaOtgGate, s.gateAt) && fMca.value[McaOtgGate] == 1;
-  const bool dry = sampled(McaLpd, s.dryAt) && !fMca.value[McaLpd];
   const bool gaugesFresh = fSafetyMs && now >= fSafetyMs && now - fSafetyMs <= 6500 && fAlerts.complete();
-  const bool on = s.on && (s.gate.ownsHardware() || (now >= s.notifyAt && now - s.notifyAt <= 10000));
   if (detach || boostDetach) {
     s.on = false;
     s.revoked = true;
   }
 
-  const auto before = s.gate.state();
-  takePin(pins.scl); takePin(pins.sda); IODelay(20);
-  const I2cIo io = {&pins, busSda, busScl, busReadSda, busReadScl, busDelay};
-  I2cBus bus(io);
-  // Type-C misc (+0x0b) reports moisture and VBUS error independently of MCA.
-  const bool unsafe = (port.typec[5] & 0x90) || !dry || !gaugesFresh || fAlerts.active() || lostNotification ||
-                      (s.confirmBy && now >= s.confirmBy && !gate);
-  s.gate.step(bus, {active, route, on && !s.revoked, settled, forward, penOff, boost, gate,
-                    unsafe, discharged});
-  if (s.gate.state() == ReverseVbus::State::enabled && !stillRequested(nowMs())) {
-    active = false;
-    s.gate.step(bus, {});
+  // The permit: the firmware's VBUS witnesses (FirmwareSource.h). No SC8541 access here.
+  FwSourceSample fs;
+  fs.wanted = active && !s.revoked;
+  fs.portOk = port.ok;
+  fs.attached = port.attached;
+  fs.sinkSeen = port.sinkSeen;
+  fs.sourceSeen = port.sourceSeen;
+  fs.typecMisc = port.typec[5];
+  fs.contract = contract && !fQuiet.raised;
+  fs.ownBus = fLink.cfg.own_bus;
+  fs.boardAcked = fMca.board_done == 7;
+  fs.settled = settled;
+  fs.forward = forward;
+  fs.gaugesFresh = gaugesFresh;
+  fs.alert = fAlerts.active();
+  fs.lostNotification = lostNotification;
+  fs.wetNotified = s.wet;
+  const auto reading = [now, this](int field, uint64_t at) {
+    FwReading r;
+    r.has = piano_mca_has(&fMca, field);
+    r.ageMs = !at || now < at ? 0xffffffffu : now - at >= 0xffffffffu ? 0xfffffffeu : uint32_t(now - at);
+    r.value = fMca.value[field];
+    return r;
+  };
+  fs.plugin = reading(McaOtgPlugin, s.pluginAt);
+  fs.snkSrc = reading(McaSnkSrc, s.snkSrcAt);
+  fs.typecMode = reading(McaTypecMode, s.modeAt);
+  fs.busUv = reading(McaBusVoltage, s.busAt);
+  fs.ibusUa = reading(McaBusCurrent, s.ibusAt);
+  fs.lpd = reading(McaLpd, s.dryAt);
+  piano_board_temps board{};
+  if (boardTemps(board, now) && board.version == PIANO_BOARD_TEMPS_VERSION) {
+    for (unsigned i = 0; i < 2; ++i) {
+      const unsigned index = i ? PIANO_BOARD_TEMP_CONNECTOR2 : PIANO_BOARD_TEMP_CONNECTOR;
+      if (!(board.valid & (1u << index))) continue;
+      fs.connValid |= 1u << i;
+      fs.connMilliC[i] = board.milli_c[index];
+    }
   }
-  givePin(pins.sda); givePin(pins.scl);
-  if (s.gate.state() != before)
-    note("SC8541 reverse VBUS: ticket %u generation %u state %u", req.ticket, req.generation, unsigned(s.gate.state()));
+  const bool wasGranted = s.fw.granted();
+  const FwSourceWhy why = s.fw.step(fs);
+  const bool fwPermit = why == FwSourceWhy::ok;
 
-  if (s.gate.permits()) {
-    s.confirmBy = 0;
+  // Our own SC8541 reverse gate (piano-power-reverse-vbus=1 only): unchanged; it arms only on the firmware's OTG boost status.
+  const auto before = s.gate.state();
+  if (sc8541) {
+    const bool penOff = sampled(McaPenBoost, s.penAt) &&
+                        (fMca.value[McaPenBoost] == 0 || fMca.value[McaPenBoost] == 0x20100);
+    const bool boost = plugin && sampled(McaOtgBoost, s.boostAt) && fMca.value[McaOtgBoost] == 1;
+    const bool gate = vbus == 0x20 && sampled(McaOtgGate, s.gateAt) && fMca.value[McaOtgGate] == 1;
+    const bool dry = sampled(McaLpd, s.dryAt) && !fMca.value[McaLpd];
+    const bool on = s.on && (s.gate.ownsHardware() || (now >= s.notifyAt && now - s.notifyAt <= 10000));
+    takePin(pins.scl); takePin(pins.sda); IODelay(20);
+    const I2cIo io = {&pins, busSda, busScl, busReadSda, busReadScl, busDelay};
+    I2cBus bus(io);
+    // Type-C misc (+0x0b) reports moisture and VBUS error independently of MCA.
+    const bool unsafe = (port.typec[5] & 0x90) || !dry || !gaugesFresh || fAlerts.active() || lostNotification ||
+                        (s.confirmBy && now >= s.confirmBy && !gate);
+    s.gate.step(bus, {active, route, on && !s.revoked, settled, forward, penOff, boost, gate,
+                      unsafe, discharged});
+    if (s.gate.state() == ReverseVbus::State::enabled && !stillRequested(nowMs())) {
+      active = false;
+      s.gate.step(bus, {});
+    }
+    givePin(pins.sda); givePin(pins.scl);
+    if (s.gate.state() != before)
+      note("SC8541 reverse VBUS: ticket %u generation %u state %u", req.ticket, req.generation, unsigned(s.gate.state()));
+    if (s.gate.state() == ReverseVbus::State::enabled && before != ReverseVbus::State::enabled && !s.gate.permits()) {
+      s.confirmBy = now + 2000;
+      piano_mca_refresh(&fMca);
+    } else if (s.gate.permits()) {
+      s.confirmBy = 0;
+    } else if (s.gate.state() == ReverseVbus::State::held || s.gate.state() == ReverseVbus::State::isolated) {
+      s.revoked = true;   // our own gate faulted or isolated: the lease ends with it
+    }
+  }
+
+  if (fwPermit && active && !s.revoked && stillRequested(nowMs())) {
     s.permit = req.ticket;
     s.expires = now + 600 < req.expires_ms ? now + 600 : req.expires_ms;
-  } else if (s.gate.state() == ReverseVbus::State::enabled && before != ReverseVbus::State::enabled) {
-    s.confirmBy = now + 2000;
-    piano_mca_refresh(&fMca);
-  } else if (s.gate.state() == ReverseVbus::State::held || s.gate.state() == ReverseVbus::State::isolated) {
-    s.revoked = true;
   }
+  if (s.permit && (!wasGranted || s.loggedTicket != req.ticket)) {
+    s.loggedTicket = req.ticket;
+    char t1[12], t2[12];
+    note("source lease: firmware VBUS permit, ticket %u generation %u: VBUS %d mV, IBUS %d mA, plug-in %d, sink/source %d, "
+         "Type-C mode %d, LPD %d, misc %#x, CC%u, connector %s/%s C%s [PianoFwSourceV1]", req.ticket, req.generation,
+         fs.busUv.value / 1000, fs.ibusUa.value / 1000, fs.plugin.value & 0xff, fs.snkSrc.value, fs.typecMode.value, fs.lpd.value,
+         unsigned(port.typec[5]), unsigned(port.cc), tempText(t1, sizeof t1, board, PIANO_BOARD_TEMP_CONNECTOR),
+         tempText(t2, sizeof t2, board, PIANO_BOARD_TEMP_CONNECTOR2), sc8541 ? "; SC8541 gate not needed" : "");
+    s.lastWhy = FwSourceWhy::ok;
+  } else if (!s.permit && why != s.lastWhy && outstanding) {
+    note("source lease: ticket %u %s: %s (VBUS %d mV, IBUS %d mA, plug-in %d, sink/source %d, Type-C mode %d, LPD %d, misc %#x) "
+         "[PianoFwSourceV1]", req.ticket, wasGranted ? "permit DROPPED" : "waits", fwSourceWhyName(why),
+         fs.busUv.has ? fs.busUv.value / 1000 : -1, fs.ibusUa.has ? fs.ibusUa.value / 1000 : -1,
+         fs.plugin.has ? fs.plugin.value & 0xff : -1, fs.snkSrc.has ? fs.snkSrc.value : -1,
+         fs.typecMode.has ? fs.typecMode.value : -1, fs.lpd.has ? fs.lpd.value : -1, unsigned(port.typec[5]));
+    s.lastWhy = why;
+  }
+  // A granted permit that a measured witness ends (not a stale reading inside the hold window, which FirmwareSource tolerates)
+  // ends the lease: PianoUsbHost's loan sees the permit gone at its next pass and returns the controller.
+  if (wasGranted && !fwPermit && why != FwSourceWhy::noRequest) s.revoked = true;
   if (s.gate.safeForSleep() && (!active || s.revoked)) {
     s.on = false;
     s.retired = req.ticket;
@@ -3845,8 +3973,8 @@ void PianoPower::serviceSource(uint64_t now)
     if (block) {
       piano_mca_refresh(&fMca);
       fCycleDue = now + 1000;
-      // G3: the daily charging stack stands down for the loan (the pump exits LOAN, MiPPS starts are held); the reverse
-      // gate itself confirms the settled state again before it arms the boost.
+      // G3: the daily charging stack stands down for the loan (the pump exits LOAN, MiPPS starts are held); the source
+      // permit confirms the settled state before it is granted.
       note("source loan: charging stand-down (cp %s, mipps %s, settled %u)", gArgs.cp ? "on" : "off", gArgs.mipps ? "on" : "off",
            unsigned(chargingSettled()));
     } else {
@@ -3872,13 +4000,6 @@ void PianoPower::stepQuiet(uint64_t now)
 
 // ------------------------------------------------------------------------------------- piano-power-policy=1 (ChargeLink.h)
 namespace {
-// A board temperature for the log: whole degrees, "-" when it does not count.
-const char *tempText(char *buf, size_t size, const piano_board_temps &t, unsigned index)
-{
-  if (!(t.valid & (1u << index))) return "-";
-  snprintf(buf, size, "%d", t.milli_c[index] / 1000);
-  return buf;
-}
 int whole(int32_t dc) { return dc >= 0 ? dc / 10 : -((-dc + 9) / 10); }
 }  // namespace
 
@@ -4478,9 +4599,9 @@ void PianoPower::run()
         gArgs.ucsi && fWasUp && !fQuiet.raised, now);
     if (observed.ready && fLink.cfg.own_bus) observed.host_flags |= PIANO_USBC_HOST_OWN_BUS_GUARD;
     if (observed.ready && fMca.board_done == 7) observed.host_flags |= PIANO_USBC_HOST_BOARD_ACKED;
-    if (gArgs.reverseVbus) {
-      if (observed.ready && gBuses[0].sda.page.va && gBuses[0].scl.page.va && fSpmi && fCharger.found)
-        observed.host_flags |= PIANO_USBC_HOST_SOURCE_LEASE;
+    if (gArgs.sourceLease) {
+      // The permit needs the PMIC's Type-C block (FirmwareSource.h); the SC8541 bus only for our own reverse gate.
+      if (observed.ready && fSpmi && fCharger.found) observed.host_flags |= PIANO_USBC_HOST_SOURCE_LEASE;
       // G3 (P7): the cross-driver settle acknowledgement. PianoUsbHost holds a source lease ticket only while this flag
       // is fresh — the same settled-and-not-forward condition the reverse gate requires before it arms the boost.
       if (observed.ready && chargingSettled()) observed.host_flags |= PIANO_USBC_HOST_POWER_SETTLED;
@@ -4542,6 +4663,8 @@ void PianoPower::run()
     if (watchDue && watchDue < next) next = watchDue;
     if (const uint64_t cpDue = gCpHook && !gSourcePower.gate.ownsHardware() ? gCpHook->nextDeadline() : 0) if (cpDue < next) next = cpDue;
     if (gArgs.reverseVbus && gSourcePower.gate.ownsHardware() && !fHandover.acked() && now + 200 < next) next = now + 200;
+    // a ticket outstanding: the permit's 600 ms expiry needs a pass at least every 200 ms (also while the display is dark)
+    if (gArgs.sourceLease && gSourcePower.outstanding && !fHandover.acked() && now + 200 < next) next = now + 200;
     if (gCpSess && fPolicyOn && !gSourcePower.gate.ownsHardware() && gCpSess->nextMs && gCpSess->nextMs < next) next = gCpSess->nextMs;
     if (gMippsActive) {const uint64_t w = gMippsWakeMs > now ? gMippsWakeMs : now + 10; if (w < next) next = w;}
     if (fHandover.active() && !fHandover.acked() && fHandover.deadline() < next) next = fHandover.deadline();

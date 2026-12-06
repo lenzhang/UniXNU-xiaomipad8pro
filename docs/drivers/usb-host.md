@@ -10,6 +10,25 @@ qualification. The native live loan currently uses USB 2. [Fix-image gate](#fix-
 default and was active on the November 27 disk check. The same day's `v131y12t-qual1` RAM check passed 66/66 exact transfers
 with zero driver drops. [Installed boot](../results-2026-11-27.md#installed-boot) · [RAM qualification](../results-2026-11-27.md#ram-qualification)
 
+## The source lease follows the firmware's VBUS (2026-12-06; host-tested)
+
+A UFP partner we power (an OTG adapter, a bus-powered hub) needs a source lease from PianoPower before PianoUsbHost releases
+the gadget. On 12-06 (pad2, w49-r5u7b) the lease never came: it waited for the SC8541 reverse gate, which arms only on the
+firmware's OTG boost status (0x200d) and verifies on its OTG gate status (0x200e), and piano's firmware reports neither for
+ordinary OTG while it sources the bus itself (5.08 V, 137 mA). The 10 s admission budget expired and the hand-off was not
+tried again until an unplug.
+
+Now PianoPower grants the permit from the firmware-sourced VBUS (`package/PianoPower/FirmwareSource.h`): the PMIC Type-C block
+attached with the partner's Rd and no Rp, no VBUS error; firmware plug-in 1, sink/source 2, a UFP Type-C mode (5 Rd, 0 Rd + Ra),
+the bus 4.75-5.5 V and at most 1500 mA, LPD dry and no wet notification; the hotter connector thermistor below 60 C (55 C
+release); fresh gauges, no alert, charging settled, own-bus guard, board ACK and a fresh connected-source UCSI contract.
+Readings must be 2.5 s fresh to admit and 6 s fresh to hold; a measured loss (out of range, wet, hot, detach) drops the permit
+at once and the loan returns to device mode. The SC8541 is not written on this path; `piano-power-reverse-vbus=1` keeps only
+our own SC8541 gate (unchanged; it never arms without the boost status). There is no switch: the permit is on whenever the
+charging policy, writes, board configuration, UCSI and the own-bus guard are (`machdep.piano_usbc.source=0` still refuses
+source hosts at run time). A failed admission is retried after 5 s, twice per connection (`PortRole.h`). PianoPower logs
+each charger notification (`mca: notification id N data X`), so a boot shows whether notification 10 arrives.
+
 ## Dock concurrency: the connector arbiter and live switches (stage C0, 2026-11-29; host-tested only)
 
 A USB-C dock should give USB 2 host, DisplayPort and charging at once, switched at run time on one image. PianoPower (the sole UCSI
@@ -33,7 +52,7 @@ Live root sysctls (`machdep.piano_usbc.<name>`; -1 = the boot value, i.e. today'
 | `strict` | 0/1 (forced 1 while `source` can be used) | `piano-usbhost-strict-gate` |
 | `sinkhost` | 0/1 | `piano-usbhost-sinkhost` |
 | `repeater` | 0/1, latched per loan | `piano-usbhost-repeater` |
-| `source` | 0/1 (needs `piano-power-reverse-vbus=1` at boot) | `piano-power-reverse-vbus` |
+| `source` | 0/1 (needs the strict probed A2 profile at boot) | 1 |
 | `drswap` | 0/1 (stored; the DR-swap broker is stage C1) | `piano-usbhost-uor` |
 | `dp` | 0 off, 1 AUX+DPCD+EDID, 2 + training, 3 + stream | 2, or 3 with `piano-dp-stream` |
 | `lanes` | 0 any, 4 C/E only, 2 D/F only (an admission policy) | 0 |

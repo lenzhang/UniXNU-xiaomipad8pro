@@ -49,7 +49,7 @@ enum {
     PIANO_USBC_SW_STRICT,          /* 0/1: the strict USB2 host gate (piano-usbhost-strict-gate) */
     PIANO_USBC_SW_SINKHOST,        /* 0/1: host also while the partner powers the bus (piano-usbhost-sinkhost) */
     PIANO_USBC_SW_REPEATER,        /* 0/1: eUSB2 repeater host clock force at loan entry (piano-usbhost-repeater) */
-    PIANO_USBC_SW_SOURCE,          /* 0/1: reverse VBUS permit requests (needs piano-power-reverse-vbus=1 at boot) */
+    PIANO_USBC_SW_SOURCE,          /* 0/1: source lease requests (the firmware-VBUS permit; strict probed A2) */
     PIANO_USBC_SW_DRSWAP,          /* 0/1: ask the PPM for the DFP data role when a powered dock reads DFP (broker: C1) */
     PIANO_USBC_SW_DP,              /* 0 off, 1 AUX+DPCD+EDID, 2 + link training, 3 + stream/scan-out */
     PIANO_USBC_SW_LANES,           /* 0 any pin, 4 C/E only, 2 D/F only (an admission policy: the PPM picks the pin) */

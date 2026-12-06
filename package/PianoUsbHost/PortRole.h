@@ -10,7 +10,8 @@
 //   switch     piano-usbhost-handoff=0: the decision is published and logged as "would switch", nothing is written).
 //              On: host once the decision has read host for the debounce (1 s: a dock's data-role swap settles first), device at
 //              once when it reads anything else (an unplug gives the port back to the debug cable without delay); a failed host
-//              attempt is not repeated until the partner goes away.
+//              admission is tried again after kHostRetryMs, at most kHostRetries times per connection, then not until the partner
+//              goes away (12-06 pad2: one missed permit left the keyboard dead until a replug).
 #pragma once
 #include "UsbHostSurvey.h"
 #include "Ucsi.h"
@@ -233,12 +234,15 @@ inline const char *actionName(SwitchAction a)
 }
 
 struct RoleSwitch {
+  static constexpr uint32_t kHostRetries = 2;      // a failed host admission is tried again this often per connection
+  static constexpr uint64_t kHostRetryMs = 5000;   // after this backoff (the source permit's settle, a slow firmware reading)
   bool enabled = false;
   uint32_t debounceMs = 1000;
   Role current = Role::device;       // the controller's role as we left it (device: PianoDwc3's or the firmware's)
   Role wanted = Role::device;
   uint64_t wantedSince = 0;
-  bool failedThisConnection = false; // a host attempt failed: not again until the partner goes away
+  bool failedThisConnection = false; // host attempts failed past the retries: not again until the partner goes away
+  uint32_t connectionFailures = 0;   // failed host attempts on this connection
   bool deferred = false;             // the device side asked us to wait (PianoDwc3 still starting): retry at deferUntil
   uint64_t deferUntil = 0;
   uint32_t toHost = 0, toDevice = 0, failures = 0, wouldSwitch = 0;
@@ -253,24 +257,34 @@ struct RoleSwitch {
       deferred = false;
       if (want == Role::host && current == Role::device && !enabled) wouldSwitch++;
     }
-    if (!connected) failedThisConnection = false;
+    if (!connected) {
+      failedThisConnection = false;
+      connectionFailures = 0;
+    }
     if (current == Role::host && wanted != Role::host) return SwitchAction::toDevice;
     if (current == Role::device && wanted == Role::host && enabled && !failedThisConnection && now - wantedSince >= debounceMs &&
         (!deferred || now >= deferUntil))
       return SwitchAction::toHost;
     return SwitchAction::none;
   }
-  // The action's outcome. A host attempt that failed leaves the controller in device mode (the kext returned it).
-  void done(SwitchAction a, bool ok)
+  // The action's outcome. A host attempt that failed leaves the controller in device mode (the kext returned it); it is tried
+  // again at now + kHostRetryMs while retries are left on this connection.
+  void done(SwitchAction a, bool ok, uint64_t now = 0)
   {
     deferred = false;
     if (a == SwitchAction::toHost) {
       if (ok) {
         current = Role::host;
         toHost++;
+        connectionFailures = 0;
       } else {
-        failedThisConnection = true;
         failures++;
+        if (++connectionFailures > kHostRetries) {
+          failedThisConnection = true;
+        } else {
+          deferred = true;
+          deferUntil = now + kHostRetryMs;
+        }
       }
     } else if (a == SwitchAction::toDevice) {
       current = Role::device;

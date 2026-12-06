@@ -5,6 +5,7 @@
 // take, the SC8541's own watchdog).
 #include "ChargePumpImpl.h"
 #include "ReverseVbus.h"
+#include "FirmwareSource.h"
 #include "Gauge.h"
 #include <cstdio>
 #include <cstring>
@@ -717,6 +718,51 @@ static void testSourceLoanSettle()
   }
 }
 
+// 20261206-usb-host: the source lease follows the firmware-sourced VBUS (FirmwareSource.h). The live OTG plug of 12-06 (pad2:
+// OTG boost/gate status 0, VBUS 5.08 V, 137 mA, notification 10 unknown) gets its permit for a whole 10 s loan window, and the
+// SC8541 sees zero writes: with piano-power-reverse-vbus=0 PianoPower never steps the gate (zero access); with it =1 the gate is
+// stepped with the live inputs (no boost status) and only reads. A detach drops the permit; the gate still writes nothing.
+static void testFirmwareSourceNoSc8541()
+{
+  FwSourceSample live;
+  live.wanted = true;
+  live.portOk = live.attached = live.sinkSeen = true;
+  live.typecMisc = 0xcb;
+  live.contract = live.ownBus = live.boardAcked = live.settled = live.gaugesFresh = true;
+  auto at = [](int32_t v) { FwReading r; r.has = true; r.ageMs = 400; r.value = v; return r; };
+  live.plugin = at(1); live.snkSrc = at(2); live.typecMode = at(5);
+  live.busUv = at(5080000); live.ibusUa = at(137000); live.lpd = at(0);
+  live.connValid = 3; live.connMilliC[0] = live.connMilliC[1] = 31000;
+  for (int reverseVbus = 0; reverseVbus < 2; ++reverseVbus) {
+    for (int notification10 = 0; notification10 < 2; ++notification10) {
+      Rig r;
+      ReverseVbus gate;
+      FirmwareSource fw;
+      gate.newRequest();
+      unsigned permits = 0;
+      for (unsigned pass = 0; pass < 100; ++pass) {   // 10 s of 100 ms passes
+        if (fw.step(live) == FwSourceWhy::ok) ++permits;
+        if (reverseVbus) {
+          // the kext's gate inputs for this plug: route yes, settled, pen off, OTG boost (0x200d) 0, OTG gate (0x200e) 0
+          ReverseVbus::Inputs in{true, true, notification10 != 0, true, false, true, false, false, false, false};
+          gate.step(r.i2c, in);
+        }
+        r.advanceMs(100);
+      }
+      CHECK(permits == 100 && fw.granted(), "reverse-vbus %d, notification 10 %d: the firmware permit holds every pass",
+            reverseVbus, notification10);
+      CHECK(!r.cp.writes && !gate.ownsHardware() && !gate.permits(),
+            "reverse-vbus %d, notification 10 %d: zero SC8541 writes on the firmware path", reverseVbus, notification10);
+      CHECK(reverseVbus || !r.cp.reads, "reverse-vbus 0: not even an SC8541 read");
+      FwSourceSample gone = live;
+      gone.attached = gone.sinkSeen = false;
+      CHECK(fw.step(gone) == FwSourceWhy::detached && !fw.granted(), "the detach drops the permit");
+      if (reverseVbus) gate.step(r.i2c, {true, false, false, true, false, true, false, false, false, true});
+      CHECK(!r.cp.writes, "the detach writes nothing to the SC8541 either (the gate never armed)");
+    }
+  }
+}
+
 int main()
 {
   testAllowlist();
@@ -735,6 +781,7 @@ int main()
   testReverseGate();
   testReverseFaults();
   testSourceLoanSettle();
+  testFirmwareSourceNoSc8541();
   std::printf("cp_driver_host: %d passed, %d failed\n", gPass, gFail);
   return gFail ? 1 : 0;
 }

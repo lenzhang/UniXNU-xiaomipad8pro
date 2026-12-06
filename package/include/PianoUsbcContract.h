@@ -78,8 +78,8 @@ void piano_usbc_status(PianoUsbcStatus *out);
 #define PIANO_USBC_HOST_BOARD_ACKED 2u
 #define PIANO_USBC_HOST_SOURCE_LEASE 4u
 /* G3 (P7): PianoPower's charging stack is settled for a source loan: no pump session holds the source, no MiPPS
- * authentication or cleanup is pending and no codec write is in flight — the same condition the reverse gate
- * requires before it arms the SC8541 boost. Published only while piano-power-reverse-vbus=1. */
+ * authentication or cleanup is pending and no codec write is in flight — the same condition PianoPower
+ * requires before it grants a source lease (PianoPower/FirmwareSource.h). Published while the source lease is on. */
 #define PIANO_USBC_HOST_POWER_SETTLED 8u
 typedef struct {
     uint32_t version, owned, ready, valid, generation, seq;

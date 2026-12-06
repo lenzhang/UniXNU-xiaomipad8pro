@@ -2400,6 +2400,7 @@ void portManager(IOService *self)
   bool ready = false, uorSent = false;
   int lastGateWhy = 0;
   bool lastSettleWait = false;
+  uint32_t loggedFailures = 0;
   uint32_t generation = 0, moves = 0, panLogged = 0;
   uint8_t lastPan[3] = {0xff, 0xff, 0xff};
   char line[400], lastLine[400] = "";
@@ -2595,7 +2596,7 @@ void portManager(IOService *self)
       else if (gateWhy == 3) note("usb-host2: host gate closed: partner UFP, power direction unknown: device mode kept [PianoUsbHost2V1]");
       else if (gateWhy == 4) note("usb-host2: strict host gate closed: PAN, orientation or USB data witness rejected");
       else if (gateWhy == 5) note("usb-host2: host gate closed: shared OTG board ACK or own-bus guard missing");
-      else if (gateWhy == 6) note("usb-host2: source host requires piano-power-reverse-vbus=1 and machdep.piano_usbc.source=1");
+      else if (gateWhy == 6) note("usb-host2: source host requires the strict probed A2 profile and machdep.piano_usbc.source=1");
       lastGateWhy = gateWhy;
     }
     // G3 (P7): one line per settle wait and its release (the attended observation for the charging coexistence).
@@ -2611,7 +2612,7 @@ void portManager(IOService *self)
     if (source.ticket && gLoan.canBegin() && (sleeping || !hostWitness || !needsSource ||
                                                now >= source.until || previous.source_retired == source.ticket)) {
       if (!source.retire()) gLoan.parked(false);
-      if (!sleeping) rs.done(SwitchAction::toHost, false);
+      if (!sleeping) rs.done(SwitchAction::toHost, false, nowMs());
       a = SwitchAction::none;
     }
     if (sleeping && !gLive.active) a = SwitchAction::none;
@@ -2674,7 +2675,7 @@ void portManager(IOService *self)
       } else if (needsSource && !source.valid(previous, nowMs())) {
         if (!hostSleeping() && (source.ticket ? source.renew(nowMs()) : source.begin(route.generation, nowMs())))
           rs.defer(nowMs() + 100);
-        else if (!hostSleeping()) rs.done(a, false);
+        else if (!hostSleeping()) rs.done(a, false, nowMs());
       } else if (gArgs.qmpInit && route.orientation && !lease.usb3 &&
                  !lease.claimUsb3(piano_usbc_combo_lease, route.orientation == 2)) {
         // The SuperSpeed loan's route (piano-usbhost-qmp-init=1): the USB3 claim refuses while DP4 holds the PHY or another USB3
@@ -2755,7 +2756,7 @@ void portManager(IOService *self)
           }
           note("usb-a2b loan FAILED return %s step=%s", gLoan.phase == LoanPhase::device ? "device" : "HELD for boot guard", gLoanFailure);
         }
-        rs.done(a, ok);
+        rs.done(a, ok, nowMs());
       }
     } else if (a == SwitchAction::toDevice && gLoan.returning()) {
       const bool voluntary = ending == LoanEnd::timeout || ending == LoanEnd::release || ending == LoanEnd::suspend;
@@ -2798,6 +2799,11 @@ void portManager(IOService *self)
         reportedEpoch = planEpoch;
         piano_usbc_plan_report(PIANO_USBC_FN_USB2HOST, planEpoch, state, gSw.host);
       }
+    }
+    if (rs.failures != loggedFailures) {
+      loggedFailures = rs.failures;
+      note("usb-host2: a hand-off failed (host attempts failed on this connection %u, failures in all %u): %s [PianoUsbHost2V1]", rs.connectionFailures,
+           rs.failures, rs.failedThisConnection ? "no further try until the partner is unplugged" : "tried again in 5 s");
     }
     __atomic_store_n(&gSleepWork, gLive.active || source.ticket || gLoan.phase == LoanPhase::held, __ATOMIC_SEQ_CST);
     if (hostSleeping()) {
@@ -2933,14 +2939,17 @@ bool PianoUsbHost::start(IOService *provider)
     }
   }
   if (gArgs.level == 4 && gArgs.handoff == 6 && !gArgs.testLoan) {
-    gArgs.sourcePermit = bootArg("piano-power-reverse-vbus", 0) == 1;
     const bool sleepCancel = !bootArg("piano-sleep", 0) || bootArg("piano-sleep-cancel", 0) == 1;
     if (sleepCancel)
       gSleepInterest = registerPrioritySleepWakeInterest(hostSleepInterest, this);
     const bool sleepWatching = gSleepInterest && pianopower::join(this) == kIOReturnSuccess;
     const bool sourceProfile = gArgs.strictGate && gArgs.a2 && gArgs.probe && gArgs.attach == 1;
-    if (!sleepWatching || (gArgs.sourcePermit && !sourceProfile)) {
-      note("real USB host loan refused: requires sleep coordination and strict probed A2 with reverse VBUS");
+    // A source host (we power the partner: an OTG adapter, a bus-powered hub) needs the strict probed A2 profile. Its VBUS permit
+    // is PianoPower's, from the firmware-sourced VBUS (PianoPower/FirmwareSource.h); piano-power-reverse-vbus no longer gates it
+    // (it gates only PianoPower's own SC8541 writes).
+    gArgs.sourcePermit = sourceProfile;
+    if (!sleepWatching) {
+      note("real USB host loan refused: requires sleep coordination");
       gArgs.handoff = 0;
     }
   }

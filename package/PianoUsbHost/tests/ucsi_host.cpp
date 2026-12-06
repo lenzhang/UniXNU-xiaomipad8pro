@@ -621,7 +621,7 @@ static void testStorm()
   CHECK(r.c.count.changes == 11);
 }
 
-// The role switch: off by default ("would switch"), the debounce, device at once, no second try after a failure, the deferral.
+// The role switch: off by default ("would switch"), the debounce, device at once, bounded retries after a failure, the deferral.
 static void testRoleSwitch()
 {
   RoleSwitch off;
@@ -649,19 +649,45 @@ static void testRoleSwitch()
   CHECK(d.step(Role::device, true, 800) == SwitchAction::none);   // flapping back: the debounce restarts
   CHECK(d.step(Role::host, true, 900) == SwitchAction::none && d.deadline() == 1900);
   CHECK(d.step(Role::host, true, 1900) == SwitchAction::toHost);
-  // A failed host attempt: not again until the partner goes away.
-  d.done(SwitchAction::toHost, false);
-  CHECK(d.current == Role::device && d.failedThisConnection && d.deadline() == 0);
-  CHECK(d.step(Role::host, true, 10000) == SwitchAction::none);
-  d.step(Role::device, false, 11000);
-  CHECK(!d.failedThisConnection);
-  d.step(Role::host, true, 12000);
-  CHECK(d.step(Role::host, true, 13000) == SwitchAction::toHost);
+  // A failed host attempt (12-06 pad2: the source permit never came within the 10 s budget): tried again after 5 s, twice per
+  // connection; then not again until the partner goes away.
+  d.done(SwitchAction::toHost, false, 2000);
+  CHECK(d.current == Role::device && !d.failedThisConnection && d.connectionFailures == 1 && d.deadline() == 7000);
+  CHECK(d.step(Role::host, true, 6999) == SwitchAction::none);
+  CHECK(d.step(Role::host, true, 7000) == SwitchAction::toHost);   // the first retry, no unplug needed
+  d.done(SwitchAction::toHost, false, 7100);
+  CHECK(!d.failedThisConnection && d.connectionFailures == 2 && d.deadline() == 12100);
+  CHECK(d.step(Role::host, true, 12100) == SwitchAction::toHost);  // the second retry
+  d.done(SwitchAction::toHost, false, 12200);
+  CHECK(d.failedThisConnection && d.connectionFailures == 3 && d.failures == 3 && d.deadline() == 0);
+  CHECK(d.step(Role::host, true, 30000) == SwitchAction::none);    // retries spent: not again on this connection
+  d.step(Role::device, false, 31000);
+  CHECK(!d.failedThisConnection && d.connectionFailures == 0);
+  d.step(Role::host, true, 32000);
+  CHECK(d.step(Role::host, true, 33000) == SwitchAction::toHost);
+  // A retry that succeeds resets the connection's count; a later loan end on the same cable is still final (the kext's rule).
+  RoleSwitch g;
+  g.enabled = true;
+  g.step(Role::host, true, 0);
+  CHECK(g.step(Role::host, true, 1000) == SwitchAction::toHost);
+  g.done(SwitchAction::toHost, false, 1000);
+  CHECK(g.step(Role::host, true, 6000) == SwitchAction::toHost);
+  g.done(SwitchAction::toHost, true, 6000);
+  CHECK(g.current == Role::host && g.connectionFailures == 0 && g.failures == 1 && g.toHost == 1);
+  // The witness dropping during the backoff: a new host decision runs the plain debounce (still counted on this connection).
+  RoleSwitch f;
+  f.enabled = true;
+  f.step(Role::host, true, 0);
+  f.step(Role::host, true, 1000);
+  f.done(SwitchAction::toHost, false, 1000);
+  CHECK(f.step(Role::device, true, 2000) == SwitchAction::none && f.deadline() == 0);
+  CHECK(f.step(Role::host, true, 2500) == SwitchAction::none && f.deadline() == 3500);
+  CHECK(f.step(Role::host, true, 3500) == SwitchAction::toHost && f.connectionFailures == 1);
   // Deferred (PianoDwc3 still starting): asked again at the deferral's end.
-  d.defer(15000);
-  CHECK(d.deadline() == 15000);
-  CHECK(d.step(Role::host, true, 14000) == SwitchAction::none);
-  CHECK(d.step(Role::host, true, 15000) == SwitchAction::toHost);
+  d.defer(40000);
+  CHECK(d.deadline() == 40000);
+  CHECK(d.step(Role::host, true, 39000) == SwitchAction::none);
+  CHECK(d.step(Role::host, true, 40000) == SwitchAction::toHost);
 }
 
 // The end to end path the kext runs: an OTG adapter plugged, the decision host after the debounce; unplugged, device at once.

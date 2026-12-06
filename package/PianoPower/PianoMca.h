@@ -223,6 +223,18 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length);
 /* Exact stock notify framing: the notification ID is in the body. */
 enum {McaOtgNone, McaOtgOn, McaOtgOff, McaOtgBoostChanged, McaOtgWet};
 int piano_mca_otg_notify(const uint8_t *data, uint32_t length);
+/* Any charger notification's ID and first data word, for the log (Linux logs each as "MCA notification %u data %#x"): 1 when the
+ * frame is a charger notification that carries the ID (data 0 when the frame ends before it), 0 otherwise. */
+static inline int piano_mca_notify_fields(const uint8_t *data, uint32_t length, uint32_t *id, uint32_t *value)
+{
+    if (!data || length < 16 || !id || !value) return 0;
+    const uint32_t owner = (uint32_t)data[0] | (uint32_t)data[1] << 8 | (uint32_t)data[2] << 16 | (uint32_t)data[3] << 24;
+    const uint32_t type = (uint32_t)data[4] | (uint32_t)data[5] << 8 | (uint32_t)data[6] << 16 | (uint32_t)data[7] << 24;
+    if (owner != PIANO_MCA_OWNER || type != PIANO_MCA_TYPE_NOTIFY) return 0;
+    *id = (uint32_t)data[12] | (uint32_t)data[13] << 8 | (uint32_t)data[14] << 16 | (uint32_t)data[15] << 24;
+    *value = length >= 20 ? ((uint32_t)data[16] | (uint32_t)data[17] << 8 | (uint32_t)data[18] << 16 | (uint32_t)data[19] << 24) : 0;
+    return 1;
+}
 /* The owner's timer gave up on the request (or the port request) in flight. */
 void piano_mca_timeout(PianoMca *m);
 void piano_mca_pan_timeout(PianoMca *m);
