@@ -1777,8 +1777,14 @@ void portEvent(void *, const PianoPortEvent *e)
   rxPush(1, e->data, kept);
 }
 
+// The lease-word bits this worker holds (PianoUsbComboLease.h: USB3 normal 1, reverse 2, USB2HOST 8).
+uint32_t ownLeaseBits(const QmpLoanLease &l)
+{
+  return (l.usb3 ? (l.flipped == 2 ? 2u : 1u) : 0u) | (l.usb2 ? 8u : 0u);
+}
+
 bool liveStrictGate(bool fresh, PortWitnesses w, bool sinkHost, uint32_t generation, uint64_t panAfter,
-                    HostRoute *route = nullptr, bool loanActive = false, bool *noPanAdmit = nullptr)
+                    HostRoute *route = nullptr, bool loanActive = false, bool *noPanAdmit = nullptr, uint32_t ownLease = 0)
 {
   // Sample GPIO and the latest PAN again after release, including frames received
   // while this thread waited for the gadget or while the log queue was full.
@@ -1792,6 +1798,7 @@ bool liveStrictGate(bool fresh, PortWitnesses w, bool sinkHost, uint32_t generat
   // this generation the same plan can admit the host directly (the strict gate's no-PAN branch, machdep.piano_usbc.nopan).
   PianoUsbcPlan plan{};
   piano_usbc_plan(&plan);
+  plan = planWithoutOwnLease(plan, ownLease);
   const bool committed = planCommitsPan(plan, pan, generation);
   return strictHostGate(fresh, w, sinkHost, pan, generation, nowMs(), panAfter, route, loanActive, committed,
                         plan.version == PIANO_USBC_PLAN_VERSION ? plan.epoch : 0, gSw.nopan, &plan, noPanAdmit);
@@ -2579,7 +2586,7 @@ void portManager(IOService *self)
     bool noPanAdmit = false;
     const bool hostWitness = legacyWitness && (!needsSource || gSw.source) &&
         powerReady && (!gSw.strict || liveStrictGate(ucsiFresh, w, sinkHost, portGeneration, panAfter, &route, gLive.active,
-                                                     &noPanAdmit));
+                                                     &noPanAdmit, ownLeaseBits(lease)));
     const bool detached = ucsiFresh && !w.ucsi.connected; // only a confirmed detach rearms a loan
     // A UFP partner the gate keeps in device mode (we sink without piano-usbhost-sinkhost=1, or an unknown direction): once per change.
     const int gateWhy = gArgs.handoff != 6 || !ready || !v.connected || v.role.role != Role::host ? 0 :
@@ -2727,7 +2734,8 @@ void portManager(IOService *self)
             piano_usbc_plan(&latestPlan);
             HostRoute latestRoute{latest.generation, latestView.vbus, 0, 0,
                                   latestPlan.version == PIANO_USBC_PLAN_VERSION ? latestPlan.epoch : 0};
-            stillEligible = gSw.strict ? liveStrictGate(true, witness, sinkHost, latest.generation, panAfter, &latestRoute) &&
+            stillEligible = gSw.strict ? liveStrictGate(true, witness, sinkHost, latest.generation, panAfter, &latestRoute, false,
+                                                        nullptr, ownLeaseBits(lease)) &&
                                                 loanRoute.matches(latestRoute) :
                             diagnostic || (hostGate(true, latestView, sinkHost) && loanRoute.matches(latestRoute));
           }
@@ -2735,7 +2743,8 @@ void portManager(IOService *self)
           stillEligible = m == __atomic_load_n(&gRx.stateMoves, __ATOMIC_ACQUIRE);
           if (gSw.strict) {
             HostRoute latestRoute;
-            stillEligible = stillEligible && liveStrictGate(ucsiFresh, w, sinkHost, portGeneration, panAfter, &latestRoute) &&
+            stillEligible = stillEligible && liveStrictGate(ucsiFresh, w, sinkHost, portGeneration, panAfter, &latestRoute, false,
+                                                            nullptr, ownLeaseBits(lease)) &&
                             loanRoute.matches(latestRoute) &&
                             ucsiActivity == __atomic_load_n(&gRx.ucsiActivity, __ATOMIC_ACQUIRE);
           }
@@ -2757,6 +2766,7 @@ void portManager(IOService *self)
           note("usb-a2b loan FAILED return %s step=%s", gLoan.phase == LoanPhase::device ? "device" : "HELD for boot guard", gLoanFailure);
         }
         rs.done(a, ok, nowMs());
+        if (!ok && !rs.failedThisConnection) gLoan.retryAdmission();   // the RoleSwitch retry may begin a new loan on this cable
       }
     } else if (a == SwitchAction::toDevice && gLoan.returning()) {
       const bool voluntary = ending == LoanEnd::timeout || ending == LoanEnd::release || ending == LoanEnd::suspend;

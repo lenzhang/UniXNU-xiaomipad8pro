@@ -169,6 +169,20 @@ inline bool hostMuxAllowed(uint8_t mux)
   return mux == kMuxUsb3 || mux == kMuxDp4 || mux == kMuxUsb3Dp;
 }
 
+// This loan's own claim on the lease word is not a competitor. The arbiter withholds USB2HOST while a USB3 route holds the PIPE
+// (PianoUsbcArbiter.h admit); with piano-usbhost-qmp-init=1 that route is this loan's own SuperSpeed claim, taken just before the
+// gadget release. Without this the no-PAN re-check after the release refused its own loan (12-06 20:xx, pad2 image A: "usb-a2d loan
+// FAIL step=role-witness-changed" 1 ms after "hand-off: release: released", lease 0x1). OWN: the bits this worker holds; a word that
+// lacks any of them (not ours any more) changes nothing. Only the USB2HOST admission is recomputed; DP and the held marks stay.
+inline PianoUsbcPlan planWithoutOwnLease(PianoUsbcPlan plan, uint32_t own)
+{
+  if (!own || (plan.lease & own) != own) return plan;
+  PianoUsbcPlan mine = plan;
+  mine.lease &= ~own;
+  plan.admitted = uint8_t(plan.admitted | (pianousbc::admit(mine, 0) & PIANO_USBC_FN_USB2HOST));
+  return plan;
+}
+
 // The strict host gate. With a full PAN of this generation: exactly the old path (the mux from the PAN, the USB partner flag, the
 // PAN's orientation plus one independent witness). Without any PAN (nopan, the USBHOST-GATE fix): this firmware sends PANs only on
 // altmode events (USBHOST-GATE.md §2/§3), so a plain non-PD OTG UFP gets none — admit it on the arbiter's committed plan instead,

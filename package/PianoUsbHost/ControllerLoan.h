@@ -66,6 +66,9 @@ struct ControllerLoan {
     phase = safe ? LoanPhase::parked : LoanPhase::held;
     deadline = 0;
   }
+  // A failed admission that came back to device mode safely may be tried again on the same cable (RoleSwitch's bounded retry);
+  // a completed loan, a held or a parked controller still waits for the unplug.
+  void retryAdmission() { if (phase == LoanPhase::device) latched = false; }
   void disconnected() {if (phase != LoanPhase::held && phase != LoanPhase::parked) latched = false;}
 };
 inline const char *loanEndName(LoanEnd e) {

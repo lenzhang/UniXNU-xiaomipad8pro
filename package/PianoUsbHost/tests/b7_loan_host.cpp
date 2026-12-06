@@ -538,6 +538,73 @@ static void testSourceSettleAndDfp()
   assert(!sourcePowerSettled(mac, 20));                            // PianoPower never publishes it here (reverseVbus=0)
 }
 
+// 12-06 20:xx, pad2 image A (piano-usbhost-qmp-init=1): the no-PAN loan claimed its own USB3 route (lease 0x1) before the gadget
+// release; the arbiter then withheld USB2HOST ("not while a USB3 route holds the PIPE") and the re-check after the release refused
+// the loan it had just begun (role-witness-changed). Our own bits do not count against us; anyone else's still do. And a failed
+// admission that came back to device mode may begin again on the same cable (the RoleSwitch retry), a completed loan may not.
+static void testOwnLeaseAndRetry()
+{
+  using pianousbc::admit;
+  PianoUsbcPlan plan{};
+  plan.version = PIANO_USBC_PLAN_VERSION;
+  plan.valid = plan.connected = 1;
+  plan.generation = 5;
+  plan.epoch = 6;
+  plan.partner = kPartnerUfp;
+  plan.power = 1;
+  plan.lease = 0;
+  plan.admitted = admit(plan, 0);
+  assert(plan.admitted & PIANO_USBC_FN_USB2HOST);
+  plan.lease = 1;                              // our USB3 claim, normal orientation (the live "lease 0x1")
+  plan.admitted = admit(plan, 0);
+  assert(!(plan.admitted & PIANO_USBC_FN_USB2HOST));   // the arbiter's view: the 20:xx failure
+  assert(planWithoutOwnLease(plan, 1).admitted & PIANO_USBC_FN_USB2HOST);   // our own claim does not count
+  assert(!(planWithoutOwnLease(plan, 0).admitted & PIANO_USBC_FN_USB2HOST)); // we hold nothing: unchanged
+  assert(!(planWithoutOwnLease(plan, 2).admitted & PIANO_USBC_FN_USB2HOST)); // a reverse claim of ours, the word says normal: not ours
+  plan.lease = 1 | 4;                          // ours + someone's DP lease: DP4 never beside USB3, USB2HOST is still ours to keep
+  plan.admitted = admit(plan, 0);
+  assert(planWithoutOwnLease(plan, 1).admitted & PIANO_USBC_FN_USB2HOST);
+  plan.lease = 8;                              // our USB2HOST claim (qmp-init=0): the arbiter never withheld for it
+  plan.admitted = admit(plan, 0);
+  assert(plan.admitted & PIANO_USBC_FN_USB2HOST && planWithoutOwnLease(plan, 8).admitted == plan.admitted);
+  plan.lease = 1;
+  plan.held = PIANO_USBC_FN_USB2HOST;          // a held controller (boot guard) stays withheld
+  plan.admitted = admit(plan, 0);
+  assert(!(planWithoutOwnLease(plan, 1).admitted & PIANO_USBC_FN_USB2HOST));
+  plan.held = 0;
+  plan.partner = kPartnerDfp;                  // the Mac: never admitted, with or without our bits
+  plan.admitted = admit(plan, 0);
+  assert(!(planWithoutOwnLease(plan, 1).admitted & PIANO_USBC_FN_USB2HOST));
+  // the strict gate's no-PAN branch on the live 20:xx state passes with our bits removed
+  plan.partner = kPartnerUfp;
+  plan.admitted = admit(plan, 0);
+  PortWitnesses w;
+  w.ucsiReady = true;
+  w.ucsiVersion = kV1_2;
+  w.ucsi.valid = w.ucsi.connected = w.ucsi.provider = true;
+  w.ucsi.partnerType = kPartnerUfp;
+  w.ucsi.orientation = -1;
+  w.gpioRead = true;
+  HostRoute r1, r2;
+  assert(!strictHostGate(true, w, false, {}, 5, 20, 0, &r1, false, false, 6, true, &plan));
+  const PianoUsbcPlan mine = planWithoutOwnLease(plan, 1);
+  assert(strictHostGate(true, w, false, {}, 5, 20, 0, &r1, false, false, 6, true, &mine));
+  assert(strictHostGate(true, w, false, {}, 5, 21, 0, &r2, true, false, 6, true, &mine) && r1.matches(r2));
+
+  // the retry latch
+  ControllerLoan loan;
+  assert(loan.begin(100, 3600000, false));
+  loan.returning();
+  loan.returned(true, true, true);             // the failed admission came back to device mode
+  assert(loan.phase == LoanPhase::device && !loan.begin(200, 3600000, false));   // latched: the old rule
+  loan.retryAdmission();
+  assert(loan.begin(5200, 3600000, false));    // the RoleSwitch retry may begin
+  loan.returning();
+  loan.returned(false, false, false);          // held for the boot guard
+  loan.retryAdmission();
+  assert(loan.phase == LoanPhase::held && !loan.begin(10000, 3600000, false));   // a held controller never retries
+}
+
 int main()
 {
   testActiveEndpoints();
@@ -546,5 +613,6 @@ int main()
   testFaultReturn();
   testRepeater();
   testSourceSettleAndDfp();
+  testOwnLeaseAndRetry();
   std::puts("b7_loan_host: PASS");
 }
