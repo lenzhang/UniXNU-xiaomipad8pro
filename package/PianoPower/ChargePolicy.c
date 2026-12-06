@@ -1751,12 +1751,23 @@ static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, Pian
             target = PIANO_CHG_FV_DEFAULT;
     }
     /* In the PD buck profile the PMIC regulates CV at the safe normal float.
-     * Keep the existing optional software CV/termination profile when enabled. */
-    if (!normal_full(c) && piano_charge_pd_buck(c) && p->charge && p->icl_why == PIANO_CHG_ICL_9V &&
+     * Keep the existing optional software CV/termination profile when enabled.
+     * 2026-12-07 (pad2 stopped at 94 % on a 15 W USB source): the same stock float on a USB 5 V session, the one on its
+     * class row or the Type-C current (path "USB 5 V", fallback NO_CONTRACT). xiaomi_mca.c's target is 4480 mV on every 5 V
+     * source class; with the firmware's 4400 the gauges stay short of Full (4371 mV rest) and the restart's 30 mV margin is
+     * never met (4371 + 30 > 4400). Not for a PD source (its firmware type or a contract: at 5 V it keeps the 4400 its 9 V
+     * request is gated on, hv_float_matches) nor a QC session (its own rows); as at 9 V, a board hold or a lost gauge
+     * reading restores the firmware's float below. */
+    const int usb_5v = p->cls >= PIANO_CHG_C_SDP && p->cls <= PIANO_CHG_C_TYPEC && !strict_contract(in) && !qc_session(c, s) &&
+                       !is_pd(piano_charge_class((in->valid & PIANO_CHG_IN_TYPE) ? in->type : s->type)) &&
+                       (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= ONLINE_MV && in->bus_mv < HV_5V_MAX_MV &&
+                       (p->icl_why == PIANO_CHG_ICL_ROW || p->icl_why == PIANO_CHG_ICL_RP);
+    if (!normal_full(c) && piano_charge_pd_buck(c) && p->charge &&
+        ((p->icl_why == PIANO_CHG_ICL_9V &&
+          (strict_contract(in) || (in->contract_notify_pending && (in->valid & PIANO_CHG_IN_FV) &&
+                                   in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_FULL)))) || usb_5v) &&
         !s->contract_transition && !s->hv_qc && !cp_buck_owns(in) && !s->sleeping &&
-        gauge_fresh(in, now) && t->valid && !s->term_hot && !s->pps_skin_hot &&
-        (strict_contract(in) || (in->contract_notify_pending && (in->valid & PIANO_CHG_IN_FV) &&
-                                 in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_FULL))))
+        gauge_fresh(in, now) && t->valid && !s->term_hot && !s->pps_skin_hot)
         target = PIANO_CHG_FV_FULL;
     if (c->full_charge && !c->strict_contract) target = piano_charge_fv_target(&s->term_hot, t->valid, t->warm);
     else if (warm_float(c) && s->term_hot) target = PIANO_CHG_FV_HOT;   /* protection() keeps term_hot */
