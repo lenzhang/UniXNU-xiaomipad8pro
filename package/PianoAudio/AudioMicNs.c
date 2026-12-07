@@ -287,6 +287,7 @@ int ar_mic_ns_plan_init(MicNsPlan *p, uint8_t *area, uint32_t area_bytes, const 
     uint64_t address;
     if (!p->ns || !p->ns->have) return fail(why, "the private file is not valid");
     if (!area || area_bytes < AUDIO_DMA_MIC_NS_PARAM_BYTES) return fail(why, "no parameter area");
+    /* Kept: a DSP addressing fact (32-bit addresses through the bypassed stream), not the XNU window. */
     if (p->mic.buffer_phys % 4096u || p->dma_phys % 4096u ||
         (uint64_t)p->dma_phys + AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES > 0x100000000ull ||
         ar_dsp_address(p->dma_phys, p->mic.stream_id, &address)) return fail(why, "the slice is not DSP-addressable");

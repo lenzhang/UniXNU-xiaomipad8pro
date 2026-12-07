@@ -38,15 +38,16 @@
 #include "AudioVa.h"
 #include "BitI2c.h"
 #include "SmmuStream.h"
+#include <PianoRam.h>
 
 extern "C" {
 // NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only.
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
-extern unsigned long gPhysBase, gPhysSize;
 }
 
 static_assert(AUDIO_DMA_BYTES <= PIANO_DSP_MEMORY_AUDIO_BYTES, "the buffers fit PianoAudio's slice");
+// The bypassed DSP stream takes 32-bit physical addresses.
 static_assert(PIANO_DSP_MEMORY_AUDIO % 4096 == 0 && PIANO_DSP_MEMORY_AUDIO + AUDIO_DMA_BYTES <= 0x100000000ull, "DSP-addressable");
 
 namespace pianoaudio {
@@ -308,9 +309,11 @@ void publish(void *) { dsb(); }
 bool dmaSetup(AudioSessionOps &ops)
 {
   const uint64_t pa = PIANO_DSP_MEMORY_AUDIO, bytes = AUDIO_DMA_BYTES;
-  if (pa < uint64_t(gPhysBase) + gPhysSize && pa + bytes > uint64_t(gPhysBase)) {
-    strlcpy(gDmaText, "refused: inside XNU's memory", sizeof gDmaText);
-    piano_audio_log("DMA: %#llx + %#llx lies in XNU's memory: refused", (unsigned long long)pa, (unsigned long long)bytes);
+  // The PCM buffers belong to the fixed Audio slice of the CDSP reservation.
+  const char *why = nullptr;
+  if (!pianoram::firmwareReserved(pa, bytes, pianoram::managedPageNumber, nullptr, &why)) {
+    snprintf(gDmaText, sizeof gDmaText, "refused: %s", why);
+    piano_audio_log("DMA: %#llx + %#llx refused: %s", (unsigned long long)pa, (unsigned long long)bytes, why);
     return false;
   }
   if (!mapRegion(gDma, pa, bytes, kIOMapWriteCombineCache)) {

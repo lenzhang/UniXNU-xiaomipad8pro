@@ -108,7 +108,8 @@ typedef struct {
     uint32_t preset_bytes;
     const char *preset_why;
     /* Level 6: the i2s1 function on the TDM pins (1), or the pins back as found (0); the DSP's PCM streams through bypass (0 or an
-     * error); the mapped part of the audio slice (DSP-addressable: below 4 GiB, 4 KiB aligned, AUDIO_DMA_BYTES); a barrier that makes
+     * error); the mapped part of the audio slice (DSP-addressable: below 4 GiB, a DSP addressing fact through the bypassed stream and
+     * not the XNU window, 4 KiB aligned, AUDIO_DMA_BYTES); a barrier that makes
      * a period's stores visible to the DSP before its WRITE goes out. */
     int (*tdm_pins)(void *ctx, int on);
     int (*smmu)(void *ctx);

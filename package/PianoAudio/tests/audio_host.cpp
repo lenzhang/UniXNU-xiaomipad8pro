@@ -12,6 +12,8 @@
 #include "AudioAmps.h"
 #include "AudioLog.h"
 #include "SmmuStream.h"
+#include "../../include/PianoDspMemory.h"
+#include "../../include/tests/PianoRamFixture.h"
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -301,6 +303,14 @@ static void checkIoClientLifetime()
 
 int main()
 {
+  using namespace piano_ram_fixture;
+  CHECK(pianoram::firmwareReserved(PIANO_DSP_MEMORY_AUDIO, PIANO_DSP_MEMORY_AUDIO_BYTES, managedPage));
+  for (uint64_t pa : managed) {
+    CHECK(pianoram::pageManaged(pa, managedPage));
+    CHECK(!pianoram::firmwareReserved(pa, pianoram::kPage, managedPage));
+  }
+  CHECK(!pianoram::firmwareReserved(PIANO_DSP_MEMORY_AUDIO, PIANO_DSP_MEMORY_AUDIO_BYTES,
+                                    [](uint64_t page) { return page == pianoram::pageOf(PIANO_DSP_MEMORY_AUDIO + 4096); }));
     checkIoClientLifetime();
   testSpeakerProbeOptIn();
   testTables();

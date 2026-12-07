@@ -441,6 +441,7 @@ static int speaker_prepare(AudioSession *s)
 {
     LOG(s, "level 6: the TDM pins, the DSP's PCM streams, the buffers in the audio slice, then the speaker plan with the amplifiers "
         "left down and a silent stream");
+    /* Kept: a DSP addressing fact (32-bit addresses through the bypassed stream), not the XNU window. */
     if (!s->ops.dma || s->ops.dma_bytes < AUDIO_DMA_BYTES || (s->ops.dma_phys & 0xfffu) || s->ops.dma_phys + AUDIO_DMA_BYTES > 0x100000000ull) {
         result(s, 6, AudioLevelFailed, "no DSP-addressable buffer (the audio slice is not mapped)");
         return 0;

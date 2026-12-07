@@ -155,8 +155,8 @@ uint32_t ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token
 uint32_t ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes);
 
 /* The DSP takes a buffer as its 32-bit physical address with the SMMU stream's index in bits 32 and up (Linux q6apm-dai: the low four
- * bits of the stream id, 1 for 0x1001). Returns 0 and the address, or -1 when phys does not fit in 32 bits (piano's XNU memory is all
- * above 4 GiB: such a buffer is not DSP-addressable without a translating bank). */
+ * bits of the stream id, 1 for 0x1001). Returns 0 and the address, or -1 when phys does not fit in the bypassed stream's 32-bit
+ * physical address field. */
 int ar_dsp_address(uint64_t phys, uint32_t stream_id, uint64_t *out);
 
 /* The DSP's power and resource manager (PRM, module 2): an LPASS clock at hz (0 releases it; attribute 1 "couple no", root 0), and a

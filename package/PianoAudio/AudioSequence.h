@@ -86,7 +86,8 @@ typedef struct {
     ArTdm tdm;
     ArFormat stream;         /* what the kernel writes: 48000, 16, 4 (FL FR LS RS) */
     ArFormat slots;          /* the TDM slots: 48000, 32, 4 */
-    uint64_t buffer_phys;    /* the period buffer: physical address (below 4 GiB, 4 KiB aligned) and size; mapped for the DSP as */
+    uint64_t buffer_phys;    /* the period buffer: physical address (below 4 GiB — a DSP addressing fact, 32-bit addresses through
+                             * the bypassed stream, not the XNU window — and 4 KiB aligned) and size; mapped for the DSP as */
     uint32_t buffer_bytes;   /* ar_dsp_address(buffer_phys, stream_id) */
     uint32_t stream_id;      /* the DSP's SMMU stream for PCM buffers: 0x1001 */
     void *owner;
@@ -119,7 +120,8 @@ typedef struct {
     ArFormat stream;         /* what the kernel reads: 48000, 16, 2 (quad: 4) */
     uint32_t channel_mask;   /* the codec DMA channels: 0x3 (DEC0, DEC1); quad: 0xf */
     uint32_t lpaif_type;     /* the mic device's codec DMA interface: AR_LPAIF_VA (3, the default), AR_LPAIF_RXTX (1, quad) */
-    uint64_t buffer_phys;    /* the capture buffer: below 4 GiB, 4 KiB aligned */
+    uint64_t buffer_phys;    /* the capture buffer: below 4 GiB (a DSP addressing fact, 32-bit addresses through the bypassed
+                             * stream — not the XNU window), 4 KiB aligned */
     uint32_t buffer_bytes;
     uint32_t stream_id;      /* 0x1001 */
     /* Level 10 (ar_mic_live_steps): the VA macro's DMIC path (the decimators, the DMIC clocks, the LPI DMIC pins) set up while the

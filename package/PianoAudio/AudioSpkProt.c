@@ -694,6 +694,7 @@ int spk_plan_init(SpkPlan *p, const SpkProt *prot, uint8_t *area, uint32_t area_
     uint64_t address;
     if (!prot || !prot->have_params || !prot->have_re25) return fail(why, "the private files are not both valid");
     if (!area || area_bytes < AUDIO_DMA_PARAM_BYTES) return fail(why, "no parameter area");
+    /* Kept: a DSP addressing fact (32-bit addresses through the bypassed stream), not the XNU window. */
     if (p->base.buffer_bytes > p->param_offset || p->base.buffer_phys % 4096u || ar_dsp_address(p->base.buffer_phys, p->base.stream_id, &address) ||
         (uint64_t)(uint32_t)address + p->region_bytes > 0x100000000ull)
         return fail(why, "the region is not DSP-addressable");

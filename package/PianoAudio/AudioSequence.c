@@ -393,6 +393,7 @@ int ar_pump_init(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint3
 {
     for (unsigned i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
     if (slots < 2 || slots > AR_PUMP_MAX_SLOTS || !depth || depth > slots || !period_bytes || !handle || !late_ms) return -1;
+    /* Kept: a DSP addressing fact (32-bit addresses through the bypassed stream), not the XNU window. */
     if ((uint64_t)(uint32_t)base + (uint64_t)slots * period_bytes > 0x100000000ull) return -1;
     p->base = base; p->handle = handle; p->port = port; p->slots = slots; p->period_bytes = period_bytes; p->depth = depth;
     p->late_ms = late_ms; p->token_base = 0x4000u;
