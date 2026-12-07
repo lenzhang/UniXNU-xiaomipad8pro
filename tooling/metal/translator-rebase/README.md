@@ -75,6 +75,37 @@ includes both slices of `libgminject.dylib` and the sealed GL fixtures under
 `gl-fixtures/`. Extract the bundle and probe archives and place the three
 bundle executables together under the probe kit's `nam/` directory.
 
+## Part 5 metallib census
+
+The Part 5 patches let AIR metadata describe the whole array used to store a
+packed vector and lower the scalar and vector bfloat-to-bool conversions.
+The authored fixtures are in the engine inventory and golden tables for all
+15 profiles.
+
+The [host sweep tools](sweep/) measure per-function translation with the
+A830 host peer and the R4a ICD. The worker compiles under the NAM
+runtime's profile and links each stage alone. It uses default function
+constants and requires `spirv-val` for both target environments. The
+inventory preserves each discovered path, the selected version and the
+SHA-256 of each input. The worker's output records typed first outcomes
+and elapsed compilation and validation time.
+
+```sh
+sweep=tooling/metal/translator-rebase/sweep
+"$sweep/build-worker.sh" "$NAM2_SOURCE/translator" "$SWEEP_BUILD"
+python3 "$sweep/corpus.py" "$CORPUS" --system "$READONLY_273_ROOT" \
+    --cache273 "$DECODED_273_CACHE" --scratch-list "$CAPTURE_PATHS"
+python3 "$sweep/run.py" "$CORPUS" "$OUTPUT" \
+    --worker "$SWEEP_BUILD/target/release/nam-metallib-sweep" --icd "$ICD" --shim "$HOST_SHIM"
+python3 "$sweep/summarize.py" "$CORPUS" "$BASELINE" "$RESULTS" --after "$OUTPUT"
+```
+
+Mount each system or cryptex image read-only and pass its root with
+`--system` in overlay order. Use the same corpus file for both sweeps.
+Keep the OS libraries, captures and sweep results in local build storage.
+The Part 5 delivery retains the signed bundle and probe kit layout,
+including both injector slices and the fixture checksums.
+
 The [legacy migration audit](legacy-bridge-audit.tsv) tracks source
 coverage against the 116 byte-pinned patches and records outstanding
 comparisons. The candidate uses the translator pin in `pins.txt`. Use the
