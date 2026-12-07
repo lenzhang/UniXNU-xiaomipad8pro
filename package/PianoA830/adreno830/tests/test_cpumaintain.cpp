@@ -27,6 +27,7 @@ static const RamRange kAdopted[]={{0x89e00000ull,0x9b000000ull},{0x9ee00000ull,0
 /* The three fixture pages of the WP3 host-test row, and the firmware pages that must never be touched. */
 static const uint64_t kFixtureRegion0=0x9ee00000ull,kFixtureRegion1=0x880000000ull,kFixtureTop=0xdff000000ull;
 static const uint64_t kWindowHoleFree=0x8c0000000ull;   /* above region1's three holes: a long hole-free stretch of the window */
+static uint64_t missing_aperture_page=0;
 static const uint64_t kFirmware[] ={0xfc800000ull,0x9d200000ull,0x9c300000ull,0x8af700000ull,0x8b8000000ull,0x8bffffff000ull,0x100000000ull,0x400000000ull};
 static bool inRanges(uint64_t pa,const RamRange *ranges,size_t count)
 {
@@ -42,7 +43,8 @@ extern "C" bool piano_ram_page_managed(ppnum_t pn)
     if(pa>=kWindow.base && pa<kWindow.end)return !inRanges(pa,kHoles,3);
     return inRanges(pa,kAdopted,3);
 }
-extern "C" int arm_aperture_contains_pa(unsigned long long pa) {return piano_ram_page_managed(ppnum_t(pa>>12));}
+extern "C" int arm_aperture_contains_pa(unsigned long long pa)
+{return pa!=missing_aperture_page && pianoram::pageManaged(pa);}
 extern "C" int arm_is_dram_address(uint64_t pa) {return pa>=gDramBase && pa<gDramBase+gDramSize;}
 
 /* The kernel's physical-to-virtual alias, doubled: every linear page maps into this host buffer, where the maintenance runs
@@ -191,6 +193,7 @@ int main()
     std::memset(alias,0xa5,kAliasBytes);
     /* The kernel's answers on this model: the three fixture pages are managed and linear; no firmware page is. */
     CHECK(pianoram::pageManaged(kFixtureRegion0) && pianoram::pageManaged(kFixtureRegion1) && pianoram::pageManaged(kFixtureTop));
+    CHECK(!pianoram::pageManaged((1ull<<44)+kFixtureRegion0));
     for(uint64_t pa:kFirmware)CHECK(!pianoram::pageManaged(pa) && !pianoram::linearMapped(pa));
     CHECK(pianoram::linearMapped(kFixtureRegion0) && pianoram::linearMapped(kFixtureTop));
 
@@ -249,6 +252,10 @@ int main()
     }
 
     crossSpanBatches();
+    missing_aperture_page=kFixtureRegion0;
+    CHECK(maintain(kFixtureRegion0,4096,NativeAdrenoClean,kIOReturnUnsupported)==0);
+    CHECK(NativeAdrenoMaintainPhysicalSpans(low,1,0,4096,NativeAdrenoClean)==kIOReturnUnsupported);
+    CHECK(pianoram::refusals().managed==2);
     std::free(alias);
     std::printf("PASS: physical maintenance on the probed PA domain: pages at 0x9ee00000 (adopted), 0x880000000 (region1 below "
                 "the old base) and 0xdff000000 (the 24 GB top) maintained through phystokv; 8 firmware addresses skipped as device "

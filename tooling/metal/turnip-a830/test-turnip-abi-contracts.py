@@ -431,10 +431,8 @@ int main() {{
                          r"tu_bo_init_new\([^;]+bo_size,\s*flags,\s*\"scratch\"\)")
         self.assertIn("dw_call(NativeAdrenoMethodBoAlloc, &alloc, sizeof(alloc), &reply, sizeof(reply))", darwin)
         self.assertRegex(self.client, r"const bool gpuPrivate\s*=\s*request->contiguous==NativeAdrenoBoAllocGpuPrivate;")
-        self.assertRegex(self.client, r"const bool tryTier\s*=\s*gpuPrivate && native_adreno_wc_enabled && "
-                         r"NativeAdrenoMemory::tierEligible\(request->bytes\);")
-        self.assertRegex(self.client, r"if\s*\(native_adreno_wc_enabled && NativeAdrenoMemory::tierEligible"
-                         r"\(a830tier::kSlab\)\)\s*params->flags\s*\|=\s*NativeAdrenoParamsGpuPrivate;")
+        self.assertRegex(self.client, r"\(request->contiguous>1 && !gpuPrivate\)")
+        self.assertNotIn("NativeAdrenoParamsGpuPrivate", self.client)
         self.compile_and_run(f"""
 #include <cassert>
 #include <initializer_list>
@@ -475,44 +473,21 @@ int main() {{
 }}
 """)
 
-    def test_default_tier_and_cpu_views(self):
-        board = read(A830.parent / "board/PianoA830.cpp")
-        # The board installs the published extra-RAM records before the tier gate, so the no-tier
-        # early return now releases the chosen entry on its way out.
-        self.assertRegex(board, r"const unsigned mode\s*=\s*a830tier::bootArgMode\(PE_boot_args\(\)\);"
-                         r"\s*if\s*\(!mode\)\s*\{if\(chosen\)chosen->release\(\);return;\}")
-        memory = read(A830 / "NativeAdrenoMemory.cpp")
-        self.assertRegex(memory, r"unsigned mode\s*=\s*0,\s*active\s*=\s*0,")
+    def test_cpu_views_and_surface_residency(self):
         cpu_map = self.capture(r"(IOReturn NativeAdrenoUserClient::cpuMap\([\s\S]+?^\})", self.client)
-        self.assertRegex(cpu_map, r"if\s*\(entry->memory\.tier\(\)\)\s*\{[^}]*return kIOReturnUnsupported;\s*\}")
-        self.assertLess(cpu_map.index("entry->memory.tier()"), cpu_map.index("++entry->mapping_leases"))
+        self.assertLess(cpu_map.index("entry->memory.imported()"), cpu_map.index("++entry->mapping_leases"))
         token_lookup = self.capture(r"(NativeAdrenoMemory \*NativeAdrenoUserClient::memoryForToken\([\s\S]+?^\})", self.client)
-        self.assertRegex(token_lookup, r"entry\.mapping_leases\s*&&\s*!entry\.memory\.tier\(\)\s*\?\s*&entry\.memory\s*:\s*nullptr")
+        self.assertRegex(token_lookup, r"entry\.mapping_leases\s*\?\s*&entry\.memory\s*:\s*nullptr")
         publish = read(A830 / "NativeAdrenoPublish.cpp")
         memory_for_type = self.capture(r"(IOReturn AGXDeviceUserClient::clientMemoryForType\([\s\S]+?^\})", publish)
         guard = self.capture(r"(if\s*\(!live_\s*\|\|\s*closing\(\)\)\s*\{\s*IOLockUnlock\(lock_\);"
                              r"\s*return kIOReturnNotReady;\s*\})", memory_for_type)
         self.assertLess(memory_for_type.index(guard), memory_for_type.index("box_->core.memoryForToken(type)"))
         self.assertRegex(memory_for_type, r"NativeAdrenoMemory \*backing\s*=\s*box_->core\.memoryForToken\(type\);")
-        self.assertRegex(publish, r"class NativeAdrenoTierView final\s*:\s*public IOGeneralMemoryDescriptor")
-        self.assertRegex(memory_for_type, r"view->pin\(\*backing\)")
         self.compile_and_run("""
 #include <cassert>
-#include "A830GpuTier.h"
 #include "frontend/SurfaceResidency.h"
 int main() {
-    using a830tier::bootArgMode;
-    assert(bootArgMode(nullptr) == 0 && bootArgMode("") == 0);
-    assert(bootArgMode("piano-gpu=2 piano-gpu-mem=paged") == 0);
-    assert(bootArgMode("piano-gpu-tier=0") == 0 && bootArgMode("piano-gpu-tier=01") == 0);
-    assert(bootArgMode("xpiano-gpu-tier=1 piano-gpu-tier=1x") == 0);
-    assert(bootArgMode("piano-gpu-tier=1\\tpiano-gpu-tier=0") == 0);
-    assert(bootArgMode("piano-gpu-tier=0\\tpiano-gpu-tier=1") == 1);
-    assert(bootArgMode("piano-gpu-tier=2") == 2 && bootArgMode("piano-gpu-tier=3") == 0);
-    static_assert(a830tier::kPage == 4096 && a830tier::kSlab == 2 * 1024 * 1024);
-    assert(!a830tier::eligible(0, UINT64_MAX));
-    assert(!a830tier::eligible(1, a830tier::kSlab - 1) && a830tier::eligible(1, a830tier::kSlab));
-    assert(a830tier::eligible(2, a830tier::kPage));
     assert(!SurfaceResidencyEnabled("") && !SurfaceResidencyEnabled("piano-surface-residency=0"));
     assert(SurfaceResidencyEnabled("piano-surface-residency=1"));
 }

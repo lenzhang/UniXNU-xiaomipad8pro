@@ -59,7 +59,7 @@ enum { NativeAdrenoBoAllocGpuPrivate = 4 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
     uint32_t align_log2;          /* 12..24 */
-    uint32_t contiguous;          /* 0 ordinary, 1 contiguous, or NativeAdrenoBoAllocGpuPrivate (no CPU access, import or sharing) */
+    uint32_t contiguous;          /* 0 ordinary, 1 contiguous, or the legacy GPU-private tag (treated as ordinary) */
 };
 struct NativeAdrenoAbiBoAllocReply {
     uint64_t handle;              /* opaque to userspace, nonzero */

@@ -56,6 +56,7 @@
 #include "NativeAdrenoMemory.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include "NativeAdrenoPoolBypass.h"   // GPU-PAGED P0b: machdep.piano_gpu_pool_bypass, machdep.piano_gpu_paged
+#include <PianoRam.h>
 #include "NativeAdrenoGpuContext.h"   // GPU-PAGED P1: NativeAdrenoGpuContextVm
 #include "NativeAdrenoPagedLine.h"    // GPU-PAGED P1: machdep.piano_gpu_pt
 #include <IOKit/IODeviceMemory.h>
@@ -83,7 +84,6 @@
 #include "../../include/PianoGpuQualificationDisplay.h"
 
 extern "C" int adreno830_qual607_control(int);
-extern "C" uint64_t gPhysBase,gPhysSize,gDramBase;
 using QualLog=pianogpu::QualificationLog<>;
 static QualLog *gQualLog;
 static IOSimpleLock *gQualLogLock;
@@ -1938,6 +1938,13 @@ int sysctlGpuPaged(struct sysctl_oid *,void *,int,struct sysctl_req *req)
     const int error=SYSCTL_OUT(req,line,bytes+1);
     if(error)return error;
   }
+  const auto &pa=pianoram::refusals();
+  char line[96];
+  const int length=snprintf(line,sizeof line,"pa-refusals managed=%llu unmanaged=%llu\n",
+      (unsigned long long)__atomic_load_n(&pa.managed,__ATOMIC_RELAXED),
+      (unsigned long long)__atomic_load_n(&pa.unmanaged,__ATOMIC_RELAXED));
+  const int error=SYSCTL_OUT(req,line,size_t(length));
+  if(error)return error;
   return SYSCTL_OUT(req,"",1);
 }
 // ---- GPU-PAGED P1 (adreno830/NativeAdrenoVm.h paged mode; private P1-GATE.md) ----------------------------------------------------

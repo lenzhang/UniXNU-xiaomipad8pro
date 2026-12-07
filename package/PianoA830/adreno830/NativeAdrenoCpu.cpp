@@ -125,7 +125,13 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
              * (int-080: illegal PA 0xb8000000). An adopted page of the DRAM outside the window has a mapping (k27 0131), so it is
              * maintained like a window page: the question is the kernel's (isphysmem, PianoRam.h), never a window constant. */
             const uint64_t page=physical+offset;
-            if(!pianoram::linearMapped(page))continue;
+            if(!pianoram::linearMapped(page)) {
+                if(!pianoram::pageManaged(page))continue;
+                pianoram::noteRefused(true);
+                __asm__ volatile("dsb sy":::"memory");
+                enable_preemption();
+                return kIOReturnUnsupported;
+            }
             const vm_offset_t alias=phystokv(page);
             if(!alias) {__asm__ volatile("dsb sy":::"memory");enable_preemption();return kIOReturnUnsupported;}
             for(uintptr_t address=alias,end=alias+4096;address<end;address+=line) {
@@ -188,7 +194,12 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans
             span.physical>UINT64_MAX-span.bytes || span.offset>offset)return kIOReturnBadArgument;
         for(uint64_t within=offset-span.offset;within<span.bytes && offset<end;within+=kPageBytes,offset+=kPageBytes) {
             const uint64_t page=span.physical+within;
-            if(!pianoram::linearMapped(page))continue;   /* Device memory: the mapping is uncached. */
+            if(!pianoram::linearMapped(page)) {
+                if(!pianoram::pageManaged(page))continue;   /* Device memory: the mapping is uncached. */
+                pianoram::noteRefused(true);
+                if(used)(void)maintainPhysicalBatch(ranges,used,op);
+                return kIOReturnUnsupported;
+            }
             const uintptr_t alias=phystokv(page);
             if(!alias || (alias&(kPageBytes-1)) || alias>UINTPTR_MAX-kPageBytes) {
                 if(used)(void)maintainPhysicalBatch(ranges,used,op);
@@ -226,8 +237,7 @@ IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,siz
     uint64_t pages=0;
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoPhysicalSpan &span=spans[i];
-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            !pianoram::rangeManaged(span.physical,span.bytes))
+        if(!pianoram::rangeManaged(span.physical,span.bytes))
             {pianoram::noteRefused(false);return kIOReturnBadArgument;}
         pages+=span.bytes/4096;
     }
@@ -244,9 +254,11 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans
     const uint64_t began=mach_absolute_time();
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoPhysicalSpan &span=spans[i];
-        if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            !pianoram::rangeManaged(span.physical,span.bytes))
+        if(!pianoram::rangeManaged(span.physical,span.bytes))
             {pianoram::noteRefused(false);return kIOReturnBadArgument;}
+    }
+    for(size_t i=0;i<count;++i) {
+        const NativeAdrenoPhysicalSpan &span=spans[i];
         for(uint64_t offset=0;offset<span.bytes;offset+=4096) {
             const ppnum_t pn=(ppnum_t)((span.physical+offset)>>12);
             /* From the default attribute the pmap also cleans and invalidates the page (pmap_sync_wimg), so lines a cacheable view
