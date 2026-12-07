@@ -79,7 +79,7 @@ volatile int32_t piano_sensors_stage = 0;
 }
 #include "SmmuStream.h"
 #include "PersistExt4Pack.h"
-#include <PianoRam.h>
+#include "SensorsRpcArena.h"
 
 namespace {
 

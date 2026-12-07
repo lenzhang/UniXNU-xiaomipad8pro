@@ -169,7 +169,9 @@ static unsigned maintain(uint64_t pa,size_t bytes,NativeAdrenoCacheOperation op,
     CHECK(NativeAdrenoMaintainPhysicalPages(pa,bytes,op)==expected);
     CHECK(host_preemption_pins==0);
     const uint64_t passes=__atomic_load_n(&native_adreno_cache_stats[3],__ATOMIC_RELAXED);
-    CHECK(passes==passes_before+1 && __atomic_load_n(&native_adreno_cache_stats[1],__ATOMIC_RELAXED)==bytes_before+bytes);
+    const bool success=expected==kIOReturnSuccess;
+    CHECK(passes==passes_before+success);
+    CHECK(__atomic_load_n(&native_adreno_cache_stats[1],__ATOMIC_RELAXED)==bytes_before+(success?bytes:0));
     return phystokv_calls;
 }
 

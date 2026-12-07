@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include "../SensorsPolicy.h"
+#include "../SensorsRpcArena.h"
 #include "../../include/tests/PianoRamFixture.h"
 #include <cassert>
 #include <cstdio>
