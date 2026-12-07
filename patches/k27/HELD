@@ -11,5 +11,3 @@
 # 0073-k27-panic-text-on-linear-scanout.patch
 #   Boot-gated panic text on the retained linear scanout; requires 0069's panic hold and 0071. On main since
 #   2026-11-19, likewise absent from every daily kernel (no piano_panic_text_* symbol, no piano-panic-text).
-0071-k27-independent-retained-reset-reason.patch
-0073-k27-panic-text-on-linear-scanout.patch
