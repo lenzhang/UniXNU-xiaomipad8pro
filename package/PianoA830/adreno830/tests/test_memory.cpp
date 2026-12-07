@@ -3,7 +3,9 @@
  * Production CPU/cache assembly is separately cross-built, never run here. */
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoMemory.h"
+#include "NativeAdrenoPoolBypass.h"
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
@@ -327,6 +329,14 @@ static void pageableLifecycle()
     CHECK(memory.retireAfterQuiescence()==kIOReturnSuccess);
     CHECK(memory.park()==kIOReturnSuccess && memory.parked() && !memory.spanCount());
     CHECK(fixture.completed==1 && !fixture.released && !memory.retainVmCpuDescriptor());
+    {   /* machdep.piano_gpu_paged's first row (the RAM-boot checklist's Q9) names the three counters in this order, from the same totals. */
+        const auto t=NativeAdrenoMemory::backingTotals();
+        char row[NativeAdrenoP0bLineBytes],want[NativeAdrenoP0bLineBytes];
+        std::snprintf(want,sizeof want,"owned-parked=%llu owned-volatile=%llu purged=%llu",(unsigned long long)t.parked,
+            (unsigned long long)t.volatile_bytes,(unsigned long long)t.purged);
+        CHECK(t.parked==before.parked+bytes && NativeAdrenoBackingLine(0,row,sizeof row)>0 &&
+              !std::strncmp(row,want,std::strlen(want)) && std::strstr(row," owned-unmapped=") && std::strstr(row," owned-mapped="));
+    }
     descriptor->physical_base+=0x100000;
     CHECK(memory.resume(36)==kIOReturnSuccess && fixture.prepared==2 && fixture.completed==1);
     CHECK(memory.spans()[0].physical==descriptor->physical_base);
@@ -367,7 +377,8 @@ static void pageableLifecycle()
     CHECK(failedPurge.resume(36)==kIOReturnNotReady && failedPurge.release()==kIOReturnBusy);
     CHECK(fixture.prepared==1 && fixture.completed==1 && fixture.released==0);
     discardFixtureAfterQuarantine();
-    std::puts("PASS: pageable BO park, relocated resume, display and device holds, volatile discard, complete and purge quarantine");
+    std::puts("PASS: pageable BO park, relocated resume, display and device holds, volatile discard, complete and purge quarantine, the "
+        "piano_gpu_paged counters row");
 }
 
 int main()
