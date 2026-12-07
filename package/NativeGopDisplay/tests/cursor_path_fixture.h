@@ -13,6 +13,14 @@
 
 #define OSSafeReleaseNULL(p) ((p) = nullptr)
 using gopcompose::Rect;
+// The driver's file-scope table (NativeGopDisplay.cpp, beside gCursorPlane): the route refusals by their named check.
+constexpr unsigned kPlaneRouteRefusals = 8;
+struct RouteRefusalCount {
+  uint32_t reason = 0;
+  uint32_t spare = 0;
+  uint64_t count = 0;
+};
+RouteRefusalCount gPlaneRouteRefusals[kPlaneRouteRefusals];
 struct IOMemoryDescriptor {
   void retain() {}
 };
@@ -48,6 +56,7 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
   int32_t x = 0, y = 0;
   bool visible = false;
   bool refuseNext = false;   // one DPU route refusal: NativeGopDisplay must compose the cursor into the desktop
+  uint32_t refuseReason = 0; // that refusal's named check (PianoDpu's cursorRoute), as the request carries it
 };
 
 struct NativeGopDisplay {
@@ -57,7 +66,7 @@ struct NativeGopDisplay {
   uint64_t fScaledPixels = 0, fRelbufInfoLatch = 0, fLosslessFlips = 0;
   uint64_t fPlaneSwaps = 0, fPlaneMoves = 0, fPlaneSurfaceChanges = 0, fPlaneSeedChanges = 0;
   uint32_t fPlaneCacheMode = 0;
-  unsigned refusals[unsigned(PianoDpuCursorResult::count)] = {};
+  uint64_t fPlaneRefusals[unsigned(PianoDpuCursorResult::count)] = {};   // the driver's totals per result
   gopcompose::PanelState fPanel;
   DpuModel dpu;
   IOMemoryDescriptor frameMemory;
@@ -77,6 +86,7 @@ struct NativeGopDisplay {
     if (dpu.refuseNext) {
       dpu.refuseNext = false;
       c.result = PianoDpuCursorResult::route;
+      c.routeReason = dpu.refuseReason;
       return false;
     }
     c.result = PianoDpuCursorResult::shown;
@@ -94,7 +104,8 @@ struct NativeGopDisplay {
     }
     return true;
   }
-  void cursorRefusal(PianoDpuCursorResult r) { ++refusals[unsigned(r)]; }
+  // The driver's own cursorRefusal (extracted by test_gop_cursor_path.py): the total per result, the route's checks by name.
+  void cursorRefusal(PianoDpuCursorResult r, uint32_t routeReason = 0);
   bool runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o, const Rect &onPanel,
                     bool covered, bool &flipped);
 };

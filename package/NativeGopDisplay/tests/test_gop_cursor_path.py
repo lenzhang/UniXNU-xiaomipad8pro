@@ -11,6 +11,9 @@ driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 method = 'bool NativeGopDisplay::runCursorJob('
 start = driver.index(method)
 body = driver[start:driver.index('\n}', start) + 2]
+# The refusal accounting the method calls (the total per result, and the route's checks by their name).
+refusal_start = driver.index('void NativeGopDisplay::cursorRefusal(')
+refusal = driver[refusal_start:driver.index('\n}', refusal_start) + 2]
 main = r'''
 using namespace gopcompose;
 // One swap through the role mapping and the pipeline, then the copy thread's cursor step for it.
@@ -81,7 +84,7 @@ int main()
   const auto swaps = d.fPlaneSwaps;
   assert(!swap({.mask = 0x2, .surface = {nullptr, &arrow}, .x1 = 3, .y1 = 1, .dirty = {}}));
   assert(d.fPlaneSwaps == swaps);
-  for (unsigned r = 0; r < unsigned(PianoDpuCursorResult::count); ++r) assert(!d.refusals[r]);
+  for (unsigned r = 0; r < unsigned(PianoDpuCursorResult::count); ++r) assert(!d.fPlaneRefusals[r]);
   gEnabled = true;
 
   // A real DMA4 route refusal takes the same automatic fallback: no plane counter advances, the current job becomes a full
@@ -91,8 +94,23 @@ int main()
   kindsOf(refusedSwap, refusedKinds);
   Job refusedJob;
   d.dpu.refuseNext = true;
+  d.dpu.refuseReason = pianoDpuRouteReason(PianoDpuRouteCheck::pipeQseed, 1);   // what PianoDpu's cursorRoute names
   assert(!present(d, roles, pipe, refusedSwap, refusedKinds, &refusedJob));
-  assert(d.refusals[unsigned(PianoDpuCursorResult::route)] == 1 && d.fPlaneSwaps == swaps);
+  assert(d.fPlaneRefusals[unsigned(PianoDpuCursorResult::route)] == 1 && d.fPlaneSwaps == swaps);
+  // The refusal's check is kept by its name for the flip-mode line ("route=N,route.pipe1-qseed=N"): the total still counts it
+  // as one route, a second refusal of the check counts, another check takes the next slot, and a refusal without a named
+  // check, or of another result, takes none.
+  assert(gPlaneRouteRefusals[0].reason == d.dpu.refuseReason && gPlaneRouteRefusals[0].count == 1);
+  char reason[32];
+  assert(pianoDpuRouteReasonName(gPlaneRouteRefusals[0].reason, reason, sizeof reason) == 11 && !std::strcmp(reason, "pipe1-qseed"));
+  d.cursorRefusal(PianoDpuCursorResult::route, d.dpu.refuseReason);
+  d.cursorRefusal(PianoDpuCursorResult::route, pianoDpuRouteReason(PianoDpuRouteCheck::ctlFlush, 0));
+  d.cursorRefusal(PianoDpuCursorResult::route, 0);
+  d.cursorRefusal(PianoDpuCursorResult::paused, 99);
+  assert(d.fPlaneRefusals[unsigned(PianoDpuCursorResult::route)] == 4 && d.fPlaneRefusals[unsigned(PianoDpuCursorResult::paused)] == 1);
+  assert(gPlaneRouteRefusals[0].count == 2 && gPlaneRouteRefusals[1].reason == pianoDpuRouteReason(PianoDpuRouteCheck::ctlFlush, 0) &&
+         gPlaneRouteRefusals[1].count == 1 && !gPlaneRouteRefusals[2].reason);
+  assert(pianoDpuRouteReasonName(gPlaneRouteRefusals[1].reason, reason, sizeof reason) == 10 && !std::strcmp(reason, "ctl0-flush"));
   const Rect refusedCursor{4, 1, 128, 128};
   const auto fallback = planJob(d.fPanel, refusedJob, refusedCursor, Rect{0, 0, 3200, 2136});
   assert(fallback.full && fallback.cursorForced && fallback.bootBack && !fallback.tryFlip);
@@ -213,12 +231,12 @@ int main()
     assert(driver.find("composedJob = composed;   // retain pending/high-slot references") < driver.find("composed.mask &= 3u;") &&
            "production must retain pending surfaces before stripping the direct view's high mask bits");
   }
-  std::puts("NativeGopDisplay cursor path: 120 cursor-only moves -> 120 plane_moves, glyph/seed changes, DMA4-refusal composition fallback, swap-1952 desktop on slot 1, slot-1 video not a cursor, role scanout view passed");
+  std::puts("NativeGopDisplay cursor path: 120 cursor-only moves -> 120 plane_moves, glyph/seed changes, DMA4-refusal composition fallback (its check named and counted), swap-1952 desktop on slot 1, slot-1 video not a cursor, role scanout view passed");
 }
 '''
 with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / 'cursor_path.cpp'
-    source.write_text('#include "cursor_path_fixture.h"\n#include <string>\n#define DRIVER_SOURCE R"DRV(' + driver[driver.index('void NativeGopDisplay::program_hardware_gated()'):driver.index('void NativeGopDisplay::program_hardware_gated()') + 20000] + ')DRV"\n' + body + main)
+    source.write_text('#include "cursor_path_fixture.h"\n#include <string>\n#define DRIVER_SOURCE R"DRV(' + driver[driver.index('void NativeGopDisplay::program_hardware_gated()'):driver.index('void NativeGopDisplay::program_hardware_gated()') + 20000] + ')DRV"\n' + body + refusal + main)
     binary = source.with_suffix('')
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', tests,

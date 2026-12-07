@@ -761,7 +761,7 @@ private:
     IOMemoryDescriptor *fillFlip(IOSurface *, PianoDpuFlipRequest &, bool &normalized);
     bool callCursor(PianoDpuCursorRequest &);
     bool clearCursorPlane();
-    void cursorRefusal(PianoDpuCursorResult);
+    void cursorRefusal(PianoDpuCursorResult, uint32_t routeReason = 0);
     bool runCursorJob(const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool, bool &);
     bool findFlipService();
     bool fDirectEnabled = false;
@@ -931,6 +931,16 @@ namespace {
 uint32_t gCursorPlane;
 IOLock *gCursorPlaneLock;
 struct sysctl_oid gCursorPlaneOid;
+// The cursor plane's route refusals by the check PianoDpu named (PianoDpuFlipClient.h pianoDpuRouteReason): the first eight
+// distinct ones, each counted; the flip-mode line prints them after the total ("route=N,route.pipe1-qseed=N"). File scope, the
+// built-in display's: the class is at the 16 KiB kalloc_type limit.
+constexpr unsigned kPlaneRouteRefusals = 8;
+struct RouteRefusalCount {
+    uint32_t reason;   // 0: free (atomic)
+    uint32_t spare;
+    uint64_t count;    // atomic
+};
+RouteRefusalCount gPlaneRouteRefusals[kPlaneRouteRefusals] = {};
 
 bool cursorPlaneEnabled()
 {
@@ -2875,6 +2885,16 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                 used += size_t(snprintf(refusals + used, sizeof refusals - used, "%s%s=%llu", used ? "," : "",
                                         kPianoDpuCursorResults[i], static_cast<unsigned long long>(refused[i])));
             }
+            // The route refusals by their check: "route.pipe1-qseed=N" after the total "route=N" (PianoDpu's cursorRoute names it).
+            for (const RouteRefusalCount &slot : gPlaneRouteRefusals) {
+                if (used >= sizeof refusals) break;
+                const uint32_t reason = __atomic_load_n(&slot.reason, __ATOMIC_ACQUIRE);
+                if (!reason) continue;
+                char name[32];
+                pianoDpuRouteReasonName(reason, name, sizeof name);
+                used += size_t(snprintf(refusals + used, sizeof refusals - used, "%sroute.%s=%llu", used ? "," : "", name,
+                                        static_cast<unsigned long long>(__atomic_load_n(&slot.count, __ATOMIC_RELAXED))));
+            }
             GOPLOG("flip mode: %llu swaps flipped (no copy, no refresh copies; %llu '&BGA' plane 0), %llu copied (PianoDpu refused "
                   "them, is not serving, or a cursor was on the panel: %llu); surface maps: %llu prepared read-only, %llu failed; "
                   "cursor_plane=%s plane_swaps=%llu plane_moves=%llu plane_surface_changes=%llu plane_seed_changes=%llu "
@@ -3763,11 +3783,23 @@ bool NativeGopDisplay::clearCursorPlane()
     return true;
 }
 
-void NativeGopDisplay::cursorRefusal(PianoDpuCursorResult result)
+// A refusal of the cursor plane. A route refusal names its check in routeReason (PianoDpu's cursorRoute): the total still
+// counts it as one route, and the check gets its own slot, the first free of the eight, claimed once and counted from then on
+// (the copy thread and the swap threads both refuse, under no common lock).
+void NativeGopDisplay::cursorRefusal(PianoDpuCursorResult result, uint32_t routeReason)
 {
     const auto index = unsigned(result);
     if (index && index < unsigned(PianoDpuCursorResult::count))
         __atomic_add_fetch(&fPlaneRefusals[index], 1u, __ATOMIC_RELAXED);
+    if (result != PianoDpuCursorResult::route || !routeReason) return;
+    for (RouteRefusalCount &slot : gPlaneRouteRefusals) {
+        uint32_t seen = __atomic_load_n(&slot.reason, __ATOMIC_ACQUIRE);
+        // The check's own slot counts; a free one is claimed for it (another thread's claim loses the compare).
+        if (seen != routeReason && (seen || !__atomic_compare_exchange_n(&slot.reason, &seen, routeReason, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)))
+            continue;
+        __atomic_add_fetch(&slot.count, 1u, __ATOMIC_RELAXED);
+        return;
+    }
 }
 
 uint32_t NativeGopDisplay::callDirect(PianoDpuDirectRequest &request)
@@ -4318,7 +4350,7 @@ bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *
     OSSafeReleaseNULL(frameMemory);
     OSSafeReleaseNULL(glyphMemory);
     if (!shown) {
-        if (enabled) cursorRefusal(cursor.result);
+        if (enabled) cursorRefusal(cursor.result, cursor.routeReason);
         if (cursor.usingBoot && fPanel.flipped)
             fPanel = {}; // a hardware revert can expose an older splash even on a cursor-only hide
         return false;
