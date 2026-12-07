@@ -67,6 +67,11 @@ KNOWN = {
     'test_p1vm': (SUBMIT + ['NativeAdrenoSmmuContext.cpp', 'NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'], None, 'GPU-PAGED P1'),
     # UniXNU-piano (2026-11-23, GPU-PAGED P1b): split user BOs wired in parallel, and the allocation path's micro-benchmark
     'test_p1wire': (['NativeAdrenoMemory.cpp'], [], None, 'GPU-PAGED P1b'),
+    # UniXNU-piano (2026-12-08, unified memory WP5): the reclaim order the publish shell applies (NativeAdrenoReclaim.h)
+    'test_reclaim': (['NativeAdrenoReclaim.h'], [],
+        'PASS: reclaim order (unified memory WP5): 18 checks: quiet before 10 s / 1 s / 0 s by level and 0 on a shortage; Volatile BOs '
+        'first from the warning level or a shortage; the quietest connection first, equal activities stable, the render server after every '
+        'other connection; 20000 random orders equal a stable sort', 'unified memory WP5'),
     'test_timer': (['NativeAdrenoTimer.cpp'], [],
         'PASS: GMU AO counter at gmu +0x47100/+0x47104 and CP 0x8E7/0x8E8, 19 high-low-high reads (rollovers included), 12 '
         'refusals over a software counter peer', 'M6'),

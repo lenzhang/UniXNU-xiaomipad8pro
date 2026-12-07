@@ -488,7 +488,8 @@ struct NativeAdrenoSubmitRefusal {};
 #include "A830Smmu.h"
 #ifdef ADRENO830_MACOS
 #include "PianoGpuIdle.h"   /* UniXNU-piano: the mailbox server's pace (board/PianoGpuIdle.h) */
-#include "PianoRam.h"
+#include "PianoRam.h"   /* UniXNU-piano: the WP1 pressure KPI */
+#include "NativeAdrenoReclaim.h"   /* UniXNU-piano (WP5): the reclaim order, host-tested */
 #endif
 
 extern "C" void proc_selfname(char *, int);
@@ -927,16 +928,21 @@ bool AGXDeviceUserClient::tryReclaim(unsigned slot,unsigned id,uint64_t quiet_be
 
 namespace {
 #ifdef ADRENO830_MACOS
+static_assert(nativereclaim::LevelWarning==PIANO_VM_PRESSURE_WARNING && nativereclaim::LevelCritical==PIANO_VM_PRESSURE_CRITICAL,
+    "the reclaim order reads the WP1 KPI's levels");
+static_assert(+nativereclaim::MaxClients==+NativeAdrenoMaxClients,"the reclaim order's client table is the shell's");
 uint32_t pressureLevel,shortagePending,reclaimRunning;
 
-void reclaimGpu(uint32_t level,bool shortage,bool may_wake)
+/* One reclaim pass in the order of NativeAdrenoReclaim.h. Returns kIOReturnSuccess when the pass ran (whatever it found),
+ * kIOReturnNotReady with no published GPU or during a recovery or after a loss, kIOReturnBusy while another pass runs or another
+ * thread holds the registry. The order of the clients is decided by the header and is what test_reclaim.cpp checks. */
+IOReturn reclaimGpu(uint32_t level,bool shortage,bool may_wake)
 {
-    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || recovering() || lost())return;
-    if(__atomic_exchange_n(&reclaimRunning,1u,__ATOMIC_ACQUIRE))return;
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || recovering() || lost())return kIOReturnNotReady;
+    if(__atomic_exchange_n(&reclaimRunning,1u,__ATOMIC_ACQUIRE))return kIOReturnBusy;
     struct ClearRunning {~ClearRunning() {__atomic_store_n(&reclaimRunning,0u,__ATOMIC_RELEASE);}} clear;
-    if(!IOLockTryLock(g.lock))return;
-    struct Candidate {unsigned slot,id;uint64_t last;bool render;};
-    Candidate clients[NativeAdrenoMaxClients];
+    if(!IOLockTryLock(g.lock))return kIOReturnBusy;
+    nativereclaim::Client clients[NativeAdrenoMaxClients];
     unsigned count=0;
     for(unsigned slot=0;slot<NativeAdrenoMaxClients;++slot) {
         if(auto *client=g.slots[slot].connection) {
@@ -944,22 +950,9 @@ void reclaimGpu(uint32_t level,bool shortage,bool may_wake)
         }
     }
     IOLockUnlock(g.lock);
-    const uint64_t now=nowUs();
-    const uint64_t decay=shortage || level>=PIANO_VM_PRESSURE_CRITICAL?0:
-        level>=PIANO_VM_PRESSURE_WARNING?1000000:10000000;
-    const uint64_t quiet_before=now>decay?now-decay:0;
-    for(unsigned i=1;i<count;++i) {
-        const Candidate candidate=clients[i];
-        unsigned at=i;
-        while(at) {
-            const Candidate &before=clients[at-1];
-            if(before.render==candidate.render?before.last<=candidate.last:!before.render)break;
-            clients[at]=before;
-            --at;
-        }
-        clients[at]=candidate;
-    }
-    if(shortage || level>=PIANO_VM_PRESSURE_WARNING) {
+    const uint64_t quiet_before=nativereclaim::quietBefore(nowUs(),shortage,level);
+    nativereclaim::order(clients,count);
+    if(nativereclaim::volatileFirst(shortage,level)) {
         for(unsigned i=0;i<count;++i)AGXDeviceUserClient::tryReclaim(clients[i].slot,clients[i].id,quiet_before,true);
     }
     // The VM-pressure callback must run without waiting for a wiring thread.
@@ -967,7 +960,7 @@ void reclaimGpu(uint32_t level,bool shortage,bool may_wake)
     A830PowerState *wake=nullptr;
     if(may_wake) {
         for(unsigned i=0;i<count;++i) {
-            if(clients[i].last<=quiet_before &&
+            if(nativereclaim::parks(clients[i],quiet_before) &&
                 AGXDeviceUserClient::tryReclaim(clients[i].slot,clients[i].id,quiet_before,false,true)) {
                 wake=wakeVmIfSlumber();
                 break;
@@ -975,10 +968,11 @@ void reclaimGpu(uint32_t level,bool shortage,bool may_wake)
         }
     }
     for(unsigned i=0;i<count;++i) {
-        if(clients[i].last<=quiet_before)
+        if(nativereclaim::parks(clients[i],quiet_before))
             AGXDeviceUserClient::tryReclaim(clients[i].slot,clients[i].id,quiet_before,false);
     }
     if(wake)wake->release();
+    return kIOReturnSuccess;
 }
 
 void gpuMemoryPressure(void *,uint32_t reasons,uint32_t level)
@@ -986,7 +980,7 @@ void gpuMemoryPressure(void *,uint32_t reasons,uint32_t level)
     __atomic_store_n(&pressureLevel,level,__ATOMIC_RELAXED);
     const bool shortage=(reasons&PIANO_VM_PRESSURE_WIRED_SHORTAGE)!=0;
     if(shortage)__atomic_store_n(&shortagePending,1u,__ATOMIC_RELAXED);
-    if(shortage || level>=PIANO_VM_PRESSURE_WARNING)reclaimGpu(level,shortage,false);
+    if(shortage || level>=PIANO_VM_PRESSURE_WARNING)(void)reclaimGpu(level,shortage,false);
 }
 #endif
 
@@ -1672,7 +1666,8 @@ IOReturn AGXDeviceUserClient::locked(uint32_t method,const void *input,size_t in
     if(method==NativeAdrenoMethodBoAlloc && lock_ && live_ && !closing() &&
         (status==kIOReturnNoMemory || status==KERN_RESOURCE_SHORTAGE)) {
         IOLockUnlock(lock_);
-        reclaimGpu(PIANO_VM_PRESSURE_CRITICAL,true,true);
+        /* Admission (DESIGN 1.4): before refusing, one reclaim pass as a shortage, then one retry. */
+        (void)reclaimGpu(PIANO_VM_PRESSURE_CRITICAL,true,true);
         lockMetered(lock_,Adreno830WaitConnection);
         status=dispatchLocked(method,input,input_size,output,output_size);
     }
@@ -2565,6 +2560,16 @@ extern "C" void native_adreno_retire_completed(void)
 {
     if(g.published && g.submit)(void)g.submit->retireCompleted();
 }
+#ifdef ADRENO830_MACOS
+/* UniXNU-piano (WP5): another driver's synchronous reclaim before it retries a refused allocation (PianoVideo's session arena
+ * through the board's "piano-gpu-reclaim-memory"; DESIGN 1.4 "Failure at open: one reclaim pass (GPU park, decayed arenas) and one
+ * retry"). The pass runs as a shortage: Volatile BOs first, then every quiet connection's parked-eligible BOs, the render server
+ * last, waking a slumbering GPU for the PTEs it removes. Never waits for a lock a wiring thread holds (try-locks only). */
+extern "C" IOReturn native_adreno_reclaim_memory(void)
+{
+    return reclaimGpu(PIANO_VM_PRESSURE_CRITICAL,true,true);
+}
+#endif
 /* Once a second (Adreno830Start's memory row on the DCVS thread). First the orphans: a closed connection whose jobs had not completed
  * within its 2 s teardown (or whose objects refused) is released as soon as that is possible, not only when a later open finds every
  * slot taken; only while the GPU is awake (the unmaps touch the SMMU), never during a recovery (its end reaps) or after a loss. Then
@@ -2574,7 +2579,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
 {
     if(!out || !__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.lock)return 0;
 #ifdef ADRENO830_MACOS
-    reclaimGpu(__atomic_load_n(&pressureLevel,__ATOMIC_RELAXED),
+    (void)reclaimGpu(__atomic_load_n(&pressureLevel,__ATOMIC_RELAXED),
         __atomic_exchange_n(&shortagePending,0u,__ATOMIC_RELAXED)!=0,true);
 #endif
     *out={};
