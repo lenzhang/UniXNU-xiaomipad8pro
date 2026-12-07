@@ -53,5 +53,5 @@ pixels on hardware.
 
 The [legacy migration audit](legacy-bridge-audit.tsv) tracks source
 coverage against the 116 byte-pinned patches and records outstanding
-comparisons. The candidate uses the translator pin in `pins.txt` and the
-original release remains available for side-by-side qualification.
+comparisons. The candidate uses the translator pin in `pins.txt`. Use the
+original release for side-by-side qualification.
