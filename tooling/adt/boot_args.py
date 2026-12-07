@@ -44,6 +44,14 @@ MERGED_MAX = 4095      # PIANO_BOOT_ARGS_SIZE - 1
 PROP = 'piano-boot-args'
 # ArmCpu 16040839 renamed sheng-smp to smp. Emit both until every older KC is retired.
 SMP_ARGS = ('sheng-smp=1', 'smp=1')
+# The complete sheng- prefix removals at the current platform pins. A KC carrying the new C string must not
+# receive only the legacy spelling. Optional diagnostic arguments stay optional unless the profile used one.
+RENAMED_PLATFORM_ARGS = (
+    ('ArmCpu', '16040839', 'sheng-smp', 'smp'),
+    ('ArmCpu', '16040839', 'sheng-smp-gic', 'smp-gic'),
+    ('ArmDTPlatform', '9e24261', 'sheng-platform-stage', 'platform-stage'),
+    ('ArmDTPlatform', '9e24261', 'sheng-platform-panic', 'platform-panic'),
+)
 LONG_ARG = 'piano-long-boot-args'
 SET_MAX = 15           # PIANO_BOOT_ARGS_SET_MAX
 KC_MARKER = b'piano-boot-args: /chosen/%s (%u bytes): %u bytes appended'
@@ -361,6 +369,42 @@ def merged(line, adt):
     if len(line_bytes) + bool(line_bytes) + len(text) > MERGED_MAX:
         return line, 'too-long'
     return (f'{line} {text}' if line_bytes else text), 'appended'
+
+
+def check_renamed_args(kc, entries, adt):
+    """Refuse a profile that gives a renamed platform argument only its legacy spelling.
+
+    KC is the collection path, ENTRIES maps entry names to loader lines, and ADT is the payload ADT bytes.
+    smp=1 is mandatory with the renamed ArmCpu (except the intentional cpus=1 control entry). The other
+    renamed arguments keep their compiled defaults unless the profile carries the legacy token; then the
+    new token must carry the same value. Exact NUL-delimited C strings avoid matching suffixes of old names.
+    """
+    data = Path(kc).read_bytes()
+    renamed = [row for row in RENAMED_PLATFORM_ARGS
+               if b'\0' + row[3].encode() + b'\0' in data]
+    if not renamed:
+        return
+    failures = []
+    for entry, line in entries.items():
+        full, status = merged(line, adt)
+        if status not in ('appended', 'none', 'off'):
+            raise SystemExit(f'{entry}: kernel rejects the ADT boot-argument tail ({status})')
+        words = full.split()
+        values = {name_of(word): word.split('=', 1)[1] for word in words if '=' in word}
+        if values.get('cpus') == '1':
+            continue
+        for component, pin, legacy, current in renamed:
+            mandatory = current == 'smp'
+            if not mandatory and legacy not in values:
+                continue
+            expected = '1' if mandatory else values[legacy]
+            if values.get(current) == expected:
+                continue
+            got = f'{current}={values[current]}' if current in values else f'no {current}'
+            failures.append(f'{entry}: KC {component} {pin} parses "{current}" (renamed from "{legacy}"), '
+                            f'but the profile has {got}; require {current}={expected}')
+    if failures:
+        raise SystemExit('renamed platform boot-argument check failed:\n  ' + '\n  '.join(failures))
 
 
 def kc_has_boot_args(kc):

@@ -806,10 +806,12 @@ def main():
     readers = {'live': True, 'layer': a.layer, 'seed': None if data_store['same_seed'] else inputs['seed']}
     adt = boot_args.with_clock_floor(inputs['adt'].read_bytes(), a.utc)
     lines, adt = fit_entry_args(lines, adt, inputs['kc'])
+    boot_args.check_renamed_args(inputs['kc'], lines, adt)
     ba.check_userland({k: lines[k] for k in ('macos', 'macos-diag')}, adt, inputs['kc'], **readers)
     if prev:
         previous_line = args_of(a, profile, a.utc, legacy=True)['macos']
         prev_lines, prev_adt = fit_entry_args({'macos-prev': previous_line}, prev['adt'].read_bytes(), prev['kc'])
+        boot_args.check_renamed_args(prev['kc'], prev_lines, prev_adt)
         ba.check_userland(prev_lines, prev_adt, prev['kc'], **readers)
         lines.update(prev_lines)
     config = config_text(a, lines, prev, guard)

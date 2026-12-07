@@ -197,6 +197,47 @@ class BootArgs(unittest.TestCase):
             self.assertEqual(quiet.getvalue(), '')
 
 
+class RenamedPlatformArgGuards(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.kc = Path(self.tmp.name) / 'kc'
+        self.adt = ba.tiny_adt()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def check(self, markers, line):
+        self.kc.write_bytes(markers)
+        ba.check_renamed_args(self.kc, {'macos': line}, self.adt)
+
+    def test_old_kc_old_args_and_new_kc_new_args_pass(self):
+        self.check(b'\0sheng-smp\0\0sheng-smp-gic\0', 'debug=0x14e sheng-smp=1')
+        self.check(b'\0smp\0\0smp-gic\0', 'debug=0x14e sheng-smp=1 smp=1')
+
+    def test_new_kc_old_args_fails(self):
+        with self.assertRaisesRegex(SystemExit, 'ArmCpu 16040839.*require smp=1'):
+            self.check(b'\0smp\0', 'debug=0x14e sheng-smp=1')
+        with self.assertRaisesRegex(SystemExit, 'require smp=1'):
+            self.check(b'\0smp\0', 'debug=0x14e')
+
+    def test_every_prefix_removal_is_guarded(self):
+        markers = b'\0smp\0\0smp-gic\0\0platform-stage\0\0platform-panic\0'
+        legacy = 'sheng-smp=1 sheng-smp-gic=1 sheng-platform-stage=2 sheng-platform-panic=3'
+        with self.assertRaisesRegex(SystemExit, 'smp-gic=1') as caught:
+            self.check(markers, legacy)
+        message = str(caught.exception)
+        self.assertIn('platform-stage=2', message)
+        self.assertIn('platform-panic=3', message)
+        paired = legacy + ' smp=1 smp-gic=1 platform-stage=2 platform-panic=3'
+        self.check(markers, paired)
+        # The optional diagnostics stay at their compiled defaults when their legacy token was never used.
+        self.check(markers, 'sheng-smp=1 smp=1')
+
+    def test_exact_markers_and_one_cpu_control(self):
+        self.check(b'not-smp\0smp-gic-extra\0', 'sheng-smp=1')
+        self.check(b'\0smp\0', 'cpus=1')
+
+
 class AdtPacking(unittest.TestCase):
     def test_boot_tail_next_to_extra_ram_and_memory_map(self):
         firmware = ram.firmware_module()

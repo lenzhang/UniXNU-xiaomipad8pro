@@ -773,6 +773,10 @@ def build(a, base_json, base, base_img, image):
             args = e['args']
             if len(args.encode()) > boot_args.line_max(args.split()) or any(c in args for c in ('"', '\\', '\0')):
                 raise SystemExit(f'{e["id"]}: invalid kernel command line ({len(args.encode())} bytes)')
+        xnu_lines = {e['id']: e['args'] for e in entries if e['type'] == 'xnu' and e['id'] != 'macos-rollback'}
+        boot_args.check_renamed_args(kc, xnu_lines, adt.read_bytes())
+        if rb_entry is not None:
+            boot_args.check_renamed_args(rb_kc, {rb_entry['id']: rb_entry['args']}, rb_adt.read_bytes())
         boot_args.check_userland({e['id']: e['args'] for e in entries if e['type'] == 'xnu' and e['id'] not in ('fastboot', 'macos-rollback')},
                                  adt.read_bytes(), kc, seed=a.seed, live=True)
         timeout = config['boot']['timeout'] if a.timeout is None else a.timeout
