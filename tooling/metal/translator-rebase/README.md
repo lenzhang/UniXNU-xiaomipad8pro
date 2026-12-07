@@ -106,6 +106,21 @@ Keep the OS libraries, captures and sweep results in local build storage.
 The Part 5 delivery retains the signed bundle and probe kit layout,
 including both injector slices and the fixture checksums.
 
+## Part 6 archive loading and shader census
+
+NAM uses the translator's selected metallib range for regular function
+lookup and the frontend's Core Image stitching path. The loader reads an AIR
+slice's named Mach-O section and can also load a portable executable metallib
+whose AIR and linkage agree across every GPU slice. Specialized archive
+aliases keep their public names and select the original AIR entry. The
+native GPU binaries and index-only archives still require portable shader
+input to translate.
+
+Rerun the Part 5 manifest against both workers and compare each existing
+stage by its library hash and function index. The comparison also records
+exports made visible by the newly loadable libraries. The corpus hashes,
+signed bundle, probe archives and logs stay under local build storage.
+
 The [legacy migration audit](legacy-bridge-audit.tsv) tracks source
 coverage against the 116 byte-pinned patches and records outstanding
 comparisons. The candidate uses the translator pin in `pins.txt`. Use the
