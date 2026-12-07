@@ -817,12 +817,32 @@ static void test_ddr_floor_waits_for_off_pins()
     m.regs[key(kWinTlmm, io)] = 1;   // output latch is low, sampled pad is still high
     m.stuckTlmmOutput = io;
     bool owned = true;
+    unsigned fences = 0, releases = 0;
+    uint32_t debug1 = kPortDebug1LinkUp;
+    bool smmuSynced = false;
     auto put = [&] { owned = false; };
-    CHECK(!floor.powerOff(hw, power, opt, vote, put));
-    CHECK(owned && floor.heldKbps == wlanFloor && !clears);
+    auto fence = [&] {
+      ++fences;
+      CHECK(wifiOffPins(hw));
+      return wifiDmaLinkDown(debug1) && smmuSynced;
+    };
+    auto stop = [&] {
+      if (floor.powerOff(hw, power, opt, vote, put, fence)) ++releases;
+    };
+    stop();
+    CHECK(owned && floor.heldKbps == wlanFloor && !clears && !fences && !releases);
     m.stuckTlmmOutput = ~0u;
-    CHECK(floor.powerOff(hw, power, opt, vote, put));
-    CHECK(!owned && !floor.cleanupNeeded(false) && clears == 1);
+    stop();
+    CHECK(fences == 1 && owned && !clears && !releases);  // link still up
+    debug1 = UINT32_MAX;
+    stop();
+    CHECK(fences == 2 && owned && !clears && !releases);  // unavailable MMIO
+    debug1 = 0;
+    stop();
+    CHECK(fences == 3 && owned && !clears && !releases);  // SMMU synchronization failed
+    smmuSynced = true;
+    stop();
+    CHECK(fences == 4 && !owned && !floor.cleanupNeeded(false) && clears == 1 && releases == 1);
   }
   std::printf("test_ddr_floor_waits_for_off_pins: passed\n");
 }

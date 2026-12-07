@@ -2172,6 +2172,33 @@ static void testWindow()
   iova::Plan stuckPlan = iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, rdStuck);
   CHECK(!stuckPlan.error);
   CHECK(iova::apply(stuckPlan, kStreamEndpoint, tablePa, rdStuck, wrStuck, [] { return true; }) != nullptr);
+
+  // Global sync can fail after apply() has already handed the stream to the bank.
+  SmmuModel partial;
+  bool syncStuck = true;
+  auto read = [&](uint32_t off) { return off == iova::kTlbGStatus && syncStuck ? 1u : partial.rd(off); };
+  auto write = [&](uint32_t off, uint32_t value) { partial.wr(off, value); };
+  const iova::Plan attached = iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, read);
+  auto expired = [] { return true; };
+  CHECK(iova::apply(attached, kStreamEndpoint, tablePa, read, write, expired) != nullptr);
+  CHECK(partial.rd(iova::s2crOffset(attached.slot)) == attached.bank);
+  CHECK(iova::detach(attached, kStreamEndpoint, read, write, expired) != nullptr);
+  CHECK(partial.rd(iova::s2crOffset(attached.slot)) == attached.bank);
+  syncStuck = false;
+  auto dropFault = [&](uint32_t off, uint32_t value) {
+    if (off != iova::s2crOffset(attached.slot)) write(off, value);
+  };
+  CHECK(iova::detach(attached, kStreamEndpoint, read, dropFault, expired) != nullptr);
+  CHECK(iova::detach(attached, kStreamEndpoint, read, write, expired) == nullptr);
+  CHECK(partial.rd(iova::s2crOffset(attached.slot)) == (2u << 16));
+  CHECK(!partial.rd(attached.cb + iova::kCbTtbr0Lo) && !partial.rd(attached.cb + iova::kCbTtbr0Hi));
+  const iova::Plan reopened = iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, read);
+  CHECK(!reopened.error && reopened.reuse && reopened.slot == attached.slot);
+  CHECK(iova::apply(reopened, kStreamEndpoint, tablePa + 0x4000, read, write, expired) == nullptr);
+  CHECK(partial.rd(reopened.cb + iova::kCbTtbr0Lo) == uint32_t(tablePa + 0x4000));
+  partial.occupy(reopened.slot == 0 ? 1 : 0, 0x1420, reopened.bank);
+  CHECK(iova::detach(reopened, kStreamEndpoint, read, write, expired) != nullptr);
+  CHECK(partial.rd(reopened.cb + iova::kCbSctlr) & iova::kSctlrM);
 }
 
 // =========================================================================================== MHI after mission mode

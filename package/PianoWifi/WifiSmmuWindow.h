@@ -232,13 +232,14 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, uint64_t dramTop, Read r
 }
 
 // The bank programmed completely, then the one store that points the stream at it (and, for a new group, the match that makes the
-// entry live). Returns nullptr on success, else what failed; nothing is left half-programmed with the stream pointing at it.
+// entry live). On failure the caller must still detach before returning the backing.
 template <class Read, class Write, class Expired>
 inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read rd, Write wr, Expired expired)
 {
   if (p.error) return p.error;
   if (!tablePa || (tablePa & 0xfffu)) return "the table is not page aligned";
-  if ((tablePa + kTableBytes - 1) >> kPaBits[p.pasize]) return "the table lies outside the SMMU's output size";
+  if (p.pasize >= sizeof kPaBits / sizeof kPaBits[0] || !pianoram::PaGate::fits(tablePa, kTableBytes, kPaBits[p.pasize]))
+    return "the table lies outside the SMMU's output size";
   const uint32_t cb = p.cb;
   wr(cb + kCbSctlr, 0);                      // translation off while the bank is programmed
   wr(cba2rOffset(p.bank), 1);                // 64-bit descriptors
@@ -271,6 +272,39 @@ inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read 
   wr(kTlbGSync, 0xffffffffu);
   while (rd(kTlbGStatus) & 1u)
     if (expired()) return "TLB sync timeout";
+  return nullptr;
+}
+
+// Called after the endpoint is held in reset and before dropping the DMA memory or the NoC vote.
+// Keep this stream faulting until a new attach installs its new table.
+template <class Read, class Write, class Expired>
+inline const char *detach(const Plan &p, uint16_t stream, Read rd, Write wr, Expired expired)
+{
+  if (p.error) return p.error;
+  const uint32_t smr = rd(smrOffset(p.slot));
+  if ((smr & 0x80000000u) && smr != (0x80000000u | stream)) return "stream match changed";
+  constexpr uint32_t fault = 2u << 16;
+  const uint32_t s2cr = s2crOffset(p.slot), cb = p.cb;
+  for (unsigned i = 0; i < p.groups; ++i) {
+    if (i != p.slot && (rd(smrOffset(i)) & 0x80000000u) && (rd(s2crOffset(i)) & 0x300ffu) == p.bank)
+      return "context bank now shared";
+  }
+  wr(cb + kCbSctlr, 0);
+  if (rd(cb + kCbSctlr) & kSctlrM) return "context disable readback";
+  wr(cb + kCbTtbr0Lo, 0);
+  wr(cb + kCbTtbr0Hi, 0);
+  if (rd(cb + kCbTtbr0Lo) || rd(cb + kCbTtbr0Hi)) return "TTBR0 clear readback";
+  wr(cb + kCbTlbiAll, 0xffffffffu);
+  wr(cb + kCbTlbSync, 0xffffffffu);
+  while (rd(cb + kCbTlbStatus) & 1u)
+    if (expired()) return "context TLB sync timeout";
+  wr(kTlbiAllNsNh, 0xffffffffu);
+  wr(kTlbGSync, 0xffffffffu);
+  while (rd(kTlbGStatus) & 1u)
+    if (expired()) return "global TLB sync timeout";
+  // Keep the bank claimed by its stream until the invalidate has completed.
+  wr(s2cr, fault);
+  if (rd(s2cr) != fault) return "stream fault readback";
   return nullptr;
 }
 

@@ -1649,8 +1649,7 @@ void cleanToPoc(const void *start, size_t length)
 
 bool dmaWindow(uint32_t bytes)
 {
-  if (gArena.va) return true;
-  if (!bytes) return false;
+  if (gDmaBuffer || !bytes) return false;
   IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
       kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes,
       0x0000000fffe00000ull);   // 36-bit firmware addresses and 2 MiB SMMU blocks
@@ -1705,8 +1704,8 @@ bool dmaWindow(uint32_t bytes)
 // translation tables must not be among them. The table is cacheable and cleaned to the point of coherency once, as the SMMU's
 // walker is not coherent with the CPU's caches (the bank walks non-cacheable).
 IOBufferMemoryDescriptor *gIovaTable;
-iova::Window gIovaWindow;
 iova::Plan gIovaPlan;
+bool gIovaFenced;
 
 bool iovaWindow()
 {
@@ -1764,7 +1763,7 @@ bool iovaWindow()
   }
   cleanToPoc(words, size_t(iova::kTableBytes));
   gIovaTable = table;
-  gIovaWindow = window;
+  gIovaFenced = false;
   const uint64_t deadline = nowMs() + 100;
   const char *failure = iova::apply(gIovaPlan, kStreamEndpoint, tablePa, [](uint32_t off) { return smmuRead(off); },
                                     [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
@@ -1779,8 +1778,8 @@ bool iovaWindow()
          smmuRead(iova::cbarOffset(gIovaPlan.bank)), iova::kCbarStage1, smmuRead(cb + iova::kCbTtbr0Hi),
          smmuRead(cb + iova::kCbTtbr0Lo), iova::ttbr0Hi(tablePa, gIovaPlan.bank), uint32_t(tablePa), smmuRead(cb + iova::kCbTcr), iova::kTcrWindow,
          smmuRead(cb + iova::kCbTcr2), smmuRead(cb + iova::kCbFsr));
-    wr32(gSmmuVa + cb + iova::kCbSctlr, 0);   // the bank off again: the stream never pointed at it
-    dsb();
+    // apply() may have published the route before a readback or synchronization failed.
+    // The power-down path still has to fence it.
     return false;
   }
   note("iova: stream %#x translates through bank %u (smr %08x s2cr %08x sctlr %08x)", kStreamEndpoint, gIovaPlan.bank,
@@ -1788,6 +1787,8 @@ bool iovaWindow()
        smmuRead(gIovaPlan.cb + iova::kCbSctlr));
   return true;
 }
+
+bool fenceDmaWindow();
 
 IOMemoryMap *gBarMap;
 uintptr_t gBarVa;
@@ -2046,12 +2047,12 @@ IOReturn pcieDdrFloor(uint32_t kbps)
   return rc;
 }
 
-bool chipCleanupNeeded() { return gDdrFloor.cleanupNeeded(gChipHeld); }
+bool chipCleanupNeeded() { return gDmaBuffer || gDdrFloor.cleanupNeeded(gChipHeld); }
 
 bool chipPowerOff(PowerState &power, const Options &opt, bool releaseForSleep = false)
 {
   if (!gWin[kWinTlmm].va) return !chipCleanupNeeded();
-  return gDdrFloor.powerOff(gHw, power, opt, pcieDdrFloor, [&] { dropChipOwners(releaseForSleep); });
+  return gDdrFloor.powerOff(gHw, power, opt, pcieDdrFloor, [&] { dropChipOwners(releaseForSleep); }, fenceDmaWindow);
 }
 
 // Level 4, where the sink page used to be the only MSI destination: the endpoint's capability gets the receiver's address,
@@ -2256,7 +2257,7 @@ void dmaReport(const LinkState &link)
   note("dma: SMMU sCR0 %08x, global fault sGFSR %08x sGFSYNR0 %08x sGFSYNR1 %08x (stream %#x) sGFSYNR2 %08x sGFAR %08x:%08x",
        smmuRead(0x000), smmuRead(0x048), smmuRead(0x050), smmuRead(0x054), smmuRead(0x054) & 0xffffu, smmuRead(0x058),
        smmuRead(0x044), smmuRead(0x040));
-  const bool window = gArgs.iova && !gIovaPlan.error && gIovaPlan.cb;
+  const bool window = gIovaTable && !gIovaFenced;
   const unsigned bank = window ? gIovaPlan.bank : gEndpointBank;
   if (bank == ~0u) return;
   const uint32_t cb = window ? gIovaPlan.cb : (gSmmuPages + bank) * 4096u;
@@ -2479,37 +2480,7 @@ struct FirmwarePlan {
   int rc = 0;
 };
 
-// Read the firmware layout before attaching the DMA window so the segment and microcode sizes enter its budget.
-bool inspectFirmware(FirmwarePlan &plan)
-{
-  plan.rc = piano_wifi_firmware_open(&plan.partition);
-  if (plan.rc) {
-    note("firmware: no partition (%d: %s)", plan.rc,
-         plan.rc == PianoWifiFwNotReady ? "NativeUfs has not published it yet" : "not mounted");
-    return false;
-  }
-  plan.rc = piano_wifi_firmware_stat(kAmssName, &plan.bytes, &plan.directory);
-  if (plan.rc) {
-    note("firmware: %s not found on %s (%d)", kAmssName, plan.partition, plan.rc);
-    return false;
-  }
-  uint8_t magic[kElfMagicBytes] = {};
-  const bool haveMagic = plan.bytes > kMhiSblBytes &&
-                         !piano_wifi_firmware_read(kAmssName, kMhiSblBytes, magic, sizeof magic);
-  if (!firmwareLayoutFromMagic(haveMagic ? magic : nullptr, plan.bytes, kMhiSblBytes, plan.layout)) {
-    note("firmware: %s (%u bytes) has no usable layout", kAmssName, plan.bytes);
-    return false;
-  }
-  note("firmware: %s/%s on %s, %u bytes: boot loader %u bytes, %s image %u bytes at %u", plan.directory, kAmssName,
-       plan.partition, plan.bytes, plan.layout.sblBytes, plan.layout.split ? "a second ELF" : "the whole file",
-       plan.layout.imageBytes, plan.layout.imageOffset);
-  plan.segments = uint32_t((uint64_t(plan.layout.imageBytes) + kMhiSegBytes - 1) / kMhiSegBytes);
-  if (plan.segments > kMhiMaxSegments) {
-    note("firmware: %u segments of 512 KiB is more than the %u this driver plans for", plan.segments, kMhiMaxSegments);
-    return false;
-  }
-  return true;
-}
+bool inspectFirmware(FirmwarePlan &plan);
 
 // Read directly into the already-sized DMA window.
 bool loadFirmware(FirmwarePlan &plan)
@@ -2607,7 +2578,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
     (void)piano_wifi_firmware_stat(kAuxUcName, &dma.auxBytes, nullptr);
   }
   const uint32_t bytes = gArgs.dmaMib ? gArgs.dmaMib << 20 : dmaWindowBytes(dma);
-  if (!dmaWindow(bytes) || (gArgs.iova && !gIovaTable && !iovaWindow())) {
+  if (!dmaWindow(bytes) || (gArgs.iova && !iovaWindow())) {
     note("level 4: no usable DMA window (%u MiB); no buffer addresses were given to the endpoint", bytes >> 20);
     piano_wifi_firmware_close();
     return -12;
@@ -2841,15 +2812,20 @@ uint64_t wlfwMemory(void *, uint32_t bytes, uint8_t **va)
   return bus;
 }
 // piano-wifi-cal (WifiCal.h): the calibration's state across the boot's passes, and the calibration database's region, carved
-// from the window's top once and given back at the same address on every pass (kept once a calibration is in it).
+// from each pass's window. Keep the completed calibration in CPU-only pageable memory across power-down.
 WifiCalState gCal;
 WifiCalDb gCalDb;
+IOBufferMemoryDescriptor *gCalCopy;
+
 uint64_t wlfwRegion(void *, uint32_t type, uint32_t bytes, uint8_t **va)
 {
   if (type != kMemCaldb || !gCal.arg) return wlfwMemory(nullptr, bytes, va);
   const bool keep = gClient.cal == kCalPassCalibrated;
   const unsigned carves = gCalDb.carves;
   const uint64_t bus = wifiCalDbRegion(gCalDb, gArena, bytes, keep, va);
+  if (bus && keep && gCalDb.carves != carves && gCalCopy &&
+      wifiCalRestore(gCalDb, gCalCopy->getBytesNoCopy(), uint32_t(gCalCopy->getLength())))
+    note("wifi-cal: restored the saved calibration into the new DMA window");
   if (!bus) {
     note("wifi-cal: the calibration database's %u KiB could not be %s: given from the window's start (zeroed, nothing kept)",
          bytes >> 10, gCalDb.va ? "answered from the region carved before (it is smaller)" : "carved from the window's top");
@@ -3297,10 +3273,7 @@ int level5(PowerState &power, const Options &opt)
                                                          : gClient.calOffAnswered ? (gClient.calOffRefused ? "refused" : "accepted")
                                                                                   : "unanswered",
          wifiCalOutcomeName(gCal.outcome));
-    if (gCalDb.va)
-      note("wifi-cal: the calibration database stays at %#llx (%u KiB) for the restart", (unsigned long long)gCalDb.bus,
-           gCalDb.bytes >> 10);
-    else
+    if (!gCalDb.va)
       note("wifi-cal: the firmware asked for no calibration database region on this pass");
     ipcrReport("at the calibration pass's end");
     return calRestart ? 1 : -7;
@@ -8056,6 +8029,8 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
   }
 }
 
+void releaseDmaWindow();
+
 // The radio powered down between two passes (level 8's restart): WLAN_EN low and PERST# asserted, the PCIe NoC's vote and the
 // rails' owner bit given back while this driver holds them, and the link's state renewed (stopRadio's teardown looks at it:
 // nothing may reach the endpoint's registers any more).
@@ -8065,6 +8040,7 @@ bool chipDown(IOService *owner, PowerState &power, const Options &opt, bool rele
   __atomic_store_n(&gRadioUsable, 0u, __ATOMIC_SEQ_CST);
   const bool held = gChipHeld;
   if (!chipPowerOff(power, opt, releaseForSleep)) return false;
+  releaseDmaWindow();
   gSoftParked = false;
   invalidateRegulatory();
   invalidateScanCache(owner);
@@ -8128,9 +8104,14 @@ void softOff(unsigned how)
 
 void finishRadioStop(IOService *owner)
 {
-  if (!chipCleanupNeeded()) return;
-  if (gChipHeld && gLink.ce && !gChipDead) linkTeardown();
-  if (!retryChipDown(owner, gPowerStorage, options())) note("stop: radio power-down or DDR floor release remains pending");
+  if (chipCleanupNeeded()) {
+    if (gChipHeld && gLink.ce && !gChipDead && gWin[kWinTlmm].va && !wifiOffPins(gHw)) linkTeardown();
+    if (!retryChipDown(owner, gPowerStorage, options())) note("stop: radio power-down or DDR floor release remains pending");
+  }
+  if (gCalCopy) {
+    gCalCopy->release();
+    gCalCopy = nullptr;
+  }
 }
 
 void stopRadio(IOService *owner, const char *why)
@@ -8163,15 +8144,11 @@ void stopRadio(IOService *owner, const char *why)
   }
 }
 
-// Every level's state as at the boot, before a restart's pass (the chip is powered down: nothing of the window is in use any
-// more, so its allocations start again from its beginning). The DMA window, its translation, the SMMU's stream, the windows'
-// mappings, BAR0's, the join profile, the 802.1X port and en0's attachment are kept.
+// Every level's state as at the boot, before a restart's pass. Level 4 allocates and maps a new DMA window.
+// The MMIO mappings, join profile, 802.1X port and en0's attachment survive the restart.
 __attribute__((noinline)) void ladderReset()
 {
   invalidateRegulatory();
-  gArena.used = 0;
-  gArena.allocations = 0;
-  gArena.failures = 0;
   piano_wifi_firmware_close();
   renew(gImage);
   renew(gContexts);
@@ -9052,6 +9029,108 @@ IOService *PianoWifi::probe(IOService *provider, SInt32 *score)
   return IOService::probe(provider, score);
 }
 
+namespace {
+
+bool fenceDmaWindow()
+{
+  if (!gDmaBuffer) return true;
+  const uint64_t linkDeadline = nowMs() + 100;
+  while (!gWin[kWinDbi].va || !wifiDmaLinkDown(rd32(gWin[kWinDbi].va + kPortDebug1))) {
+    if (nowMs() >= linkDeadline) {
+      note("dma: the window stays wired (PCIe link-down was not confirmed)");
+      return false;
+    }
+    IOSleep(1);
+  }
+  if (!gIovaTable || gIovaFenced) return true;
+  const uint64_t deadline = nowMs() + 100;
+  const char *failure = iova::detach(gIovaPlan, kStreamEndpoint, smmuRead,
+                                     [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
+                                     [deadline] { return nowMs() >= deadline; });
+  if (failure) note("dma: the window stays wired (%s)", failure);
+  gIovaFenced = failure == nullptr;
+  return gIovaFenced;
+}
+
+// Read the firmware layout before attaching the DMA window so the segment and microcode sizes enter its budget.
+bool inspectFirmware(FirmwarePlan &plan)
+{
+  plan.rc = piano_wifi_firmware_open(&plan.partition);
+  if (plan.rc) {
+    note("firmware: no partition (%d: %s)", plan.rc,
+         plan.rc == PianoWifiFwNotReady ? "NativeUfs has not published it yet" : "not mounted");
+    return false;
+  }
+  plan.rc = piano_wifi_firmware_stat(kAmssName, &plan.bytes, &plan.directory);
+  if (plan.rc) {
+    note("firmware: %s not found on %s (%d)", kAmssName, plan.partition, plan.rc);
+    return false;
+  }
+  uint8_t magic[kElfMagicBytes] = {};
+  const bool haveMagic = plan.bytes > kMhiSblBytes &&
+                         !piano_wifi_firmware_read(kAmssName, kMhiSblBytes, magic, sizeof magic);
+  if (!firmwareLayoutFromMagic(haveMagic ? magic : nullptr, plan.bytes, kMhiSblBytes, plan.layout)) {
+    note("firmware: %s (%u bytes) has no usable layout", kAmssName, plan.bytes);
+    return false;
+  }
+  note("firmware: %s/%s on %s, %u bytes: boot loader %u bytes, %s image %u bytes at %u", plan.directory, kAmssName,
+       plan.partition, plan.bytes, plan.layout.sblBytes, plan.layout.split ? "a second ELF" : "the whole file",
+       plan.layout.imageBytes, plan.layout.imageOffset);
+  plan.segments = uint32_t((uint64_t(plan.layout.imageBytes) + kMhiSegBytes - 1) / kMhiSegBytes);
+  if (plan.segments > kMhiMaxSegments) {
+    note("firmware: %u segments of 512 KiB is more than the %u this driver plans for", plan.segments, kMhiMaxSegments);
+    return false;
+  }
+  return true;
+}
+
+void saveCalibration()
+{
+  if (gCal.outcome != kCalDone || !gCalDb.va) return;
+  if (gCalCopy && gCalCopy->getLength() != gCalDb.bytes) {
+    gCalCopy->release();
+    gCalCopy = nullptr;
+  }
+  if (!gCalCopy) {
+    gCalCopy = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPageable) | IOOptionBits(kIOMemoryMapperNone),
+        gCalDb.bytes, PAGE_SIZE);
+  }
+  void *cpu = gCalCopy ? gCalCopy->getBytesNoCopy() : nullptr;
+  if (cpu) {
+    memcpy(cpu, gCalDb.va, gCalDb.bytes);
+  } else {
+    if (gCalCopy) gCalCopy->release();
+    gCalCopy = nullptr;
+    wifiCalInit(gCal, 0);
+    note("wifi-cal: no memory for the saved calibration; the next pass starts without it");
+  }
+}
+
+// The ladder or terminal stop owns these references. The power path has confirmed both pins and fenced any SMMU route.
+void releaseDmaWindow()
+{
+  if (!gDmaBuffer) return;
+  if (!__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) saveCalibration();
+  gCalDb = {};
+  gArena = {};
+  gDmaPa = 0;
+  if (gIovaTable) {
+    gIovaTable->complete();
+    gIovaTable->release();
+    gIovaTable = nullptr;
+    gIovaPlan = {};
+  }
+  gDmaMap->release();
+  gDmaMap = nullptr;
+  gDmaBuffer->complete();
+  gDmaBuffer->release();
+  gDmaBuffer = nullptr;
+  note("dma: released the radio's DMA window and table");
+}
+
+}  // namespace
+
 bool PianoWifi::startLadder()
 {
   const bool transport = gArgs.level >= 6;
@@ -9569,11 +9648,9 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   }
   note("level 3: done (L0 at Gen%u x%u, the endpoint answers 17cb:110e, BAR0 %llu KiB at %#llx)", (link.linkStatus >> 16) & 0xfu,
        (link.linkStatus >> 20) & 0x3fu, (unsigned long long)(link.barBytes / 1024), (unsigned long long)link.barAddress);
-  // The endpoint's SMMU stream is set up once: the controller's reset in a restart's level 3 leaves the SMMU as it was (and its
-  // translation, iovaWindow below, in place).
-  if (pass > 1) {
-    note("level 3: the SMMU's stream for the endpoint is kept from pass 1");
-  } else if (gArgs.smmu) {
+  // Level 3 installs bypass once. After the first translating attach, the endpoint faults between windows.
+  static bool bypassInstalled;
+  if (!bypassInstalled && gArgs.smmu) {
     stage(kStepBar + 1, "the SMMU: the endpoint's stream through a bypass context bank");
     if (!smmuStream(kStreamEndpoint)) {
       stage(-(kStepBar + 1), "level 3: the endpoint's SMMU stream was not set up; no DMA is started");
@@ -9582,7 +9659,8 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
       return kPassUnmap;
     }
     if (gArgs.smmu >= 2) (void)smmuStream(kStreamRoot);
-  } else {
+    bypassInstalled = true;
+  } else if (!gArgs.smmu) {
     note("level 3: piano-wifi-smmu=0: the SMMU is untouched (level 4 then needs stream 0x1401 to bypass already)");
   }
   if (stopAsked()) return kPassEnd;
@@ -9748,7 +9826,7 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
 
 // piano-wifi-cal (WifiCal.h): the calibration pass is over. As the chip's own driver on this tablet, the firmware is powered down
 // and up again: here the whole chip (WLAN_EN low, PERST# asserted, as a restart's), every level's state reset, the calibration
-// database's region kept at the top of the window; the next pass's host capability says cal_done 1 when the calibration came. A
+// database saved across the restart; the next pass's host capability says cal_done 1 when the calibration came. A
 // stop asked for meanwhile (a sleep, a shutdown, the user's radio off) leaves it to the restart machinery (false).
 bool PianoWifi::calRestart(uint32_t pass, PowerState &power, const Options &opt)
 {
@@ -9769,8 +9847,7 @@ bool PianoWifi::calRestart(uint32_t pass, PowerState &power, const Options &opt)
   note("wifi-cal: restart into mission mode: pass %u follows %llu ms after pass %u, host capability cal_done %u, the calibration "
        "database %s",
        pass + 1, (unsigned long long)(gRestartBegan - ended), pass, wifiCalPassMode(gCal) == kCalPassCalibrated ? 1u : 0u,
-       !gCalDb.va ? "not asked for"
-       : wifiCalPassMode(gCal) == kCalPassCalibrated ? "kept at the window's top" : "at the window's top, to be zeroed");
+       gCalCopy ? "saved for the new window" : "has no saved copy");
   deferPhase();
   return true;
 }
@@ -9847,7 +9924,7 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
       gUserControl.stopped(idleUser);  // level7/its station have ended
     if (!(systemParkRequested && sleepRailReleaseEnabled()) && gUserControl.radioStop() &&
         (!userParked || (idleUser & WifiUserControl::kCycle))) {
-      const bool hadChip = gChipHeld;
+      const bool hadChip = gChipHeld && gWin[kWinTlmm].va && !wifiOffPins(gHw);
       // piano-wifi-softoff (WifiCal.h): the chip stays powered, the station gone, the firmware OFF (1) or idle (2).
       const unsigned soft = wifiSoftOffAction(gArgs.softoff, hadChip, gChipDead,
                                               __atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST) != 0 ||
@@ -9999,9 +10076,8 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
            gRestarts, gRestartsWake, gRestartsCrash, gRestartsFail, gRestartWhy);
   setProperty("piano-wifi-restarts", line);
   ladderReset();
-  note("restart %u begins (%s), %llu ms after pass %u ended: every level's state as at the boot, the window's %u MiB free "
-       "again; levels 2 to 8 follow, %s",
-       gRestarts, gRestartWhy, (unsigned long long)(gRestartBegan - ended), pass, gArena.bytes >> 20,
+  note("restart %u begins (%s), %llu ms after pass %u ended: a fresh DMA window will be allocated; levels 2 to 8 follow, %s",
+       gRestarts, gRestartWhy, (unsigned long long)(gRestartBegan - ended), pass,
        gFastNext ? "fast (no scan: the last network directly)" : "with the scans");
   deferPhase();
   return true;

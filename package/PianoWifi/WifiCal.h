@@ -6,9 +6,8 @@
 // mode), read for its order and its message identifiers only.
 //
 // The calibration's result lives in the host's memory: the region of type 4 (the calibration database) the firmware asks for at
-// every start. The ladder's restart frees the whole DMA window and allocates it again from its start (zeroed), so that region is
-// carved once from the window's top instead, where no restart's allocations reach, and given back at the same address on every
-// later pass: zeroed while no calibration is in it, untouched once one is.
+// every start. The region is carved from the DMA window's tail. After a confirmed power-down the owner saves completed calibration
+// in pageable CPU memory and restores it into the next window's region.
 //
 // Defaults: piano-wifi-cal absent or 0 is today's exchange exactly (cal_done 0, mode 0, the region from the window's start like
 // every other); piano-wifi-softoff absent or 0 is today's radio off exactly (WLAN_EN low, PERST# asserted).
@@ -28,6 +27,14 @@ struct WifiCalDb {
   unsigned carves = 0, reuses = 0, zeroed = 0, kept = 0, refused = 0;
   bool lastKept = false;             // the last answer kept the contents (a calibrated pass)
 };
+
+inline bool wifiCalRestore(WifiCalDb &db, const void *saved, uint32_t bytes)
+{
+  if (!db.va || !db.bytes || !saved || bytes < db.bytes) return false;
+  const auto *src = static_cast<const uint8_t *>(saved);
+  for (uint32_t i = 0; i < db.bytes; ++i) db.va[i] = src[i];
+  return true;
+}
 
 // The top of the window, `bytes` long, aligned as arenaAlloc aligns, taken out of the arena for good (its `bytes` shrinks), zeroed.
 // Null when it would reach what is already allocated.

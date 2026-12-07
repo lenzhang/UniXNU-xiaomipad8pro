@@ -414,6 +414,11 @@ inline bool wifiOffPins(const Hw &hw)
   return true;
 }
 
+inline bool wifiDmaLinkDown(uint32_t debug1)
+{
+  return debug1 != UINT32_MAX && !(debug1 & kPortDebug1LinkUp);
+}
+
 // An attempted raise can change the provider's floor even when the transport reports failure.
 struct WifiDdrFloor {
   uint32_t heldKbps = 0;
@@ -431,13 +436,15 @@ struct WifiDdrFloor {
     return rc;
   }
 
-  template <class Release, class Put>
-  bool powerOff(const Hw &hw, PowerState &power, const Options &opt, Release release, Put put)
+  template <class Release, class Put, class Fence = bool (*)()>
+  bool powerOff(const Hw &hw, PowerState &power, const Options &opt, Release release, Put put,
+                Fence fence = [] { return true; })
   {
     if (!wifiOffPins(hw)) {
       safeOff(hw, power, opt);
       if (!wifiOffPins(hw)) return false;
     }
+    if (!fence()) return false;
     const bool released = !pending || !release(0);
     put();
     return released;
