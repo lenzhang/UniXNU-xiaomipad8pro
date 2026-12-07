@@ -77,7 +77,7 @@ struct Peer {
   bool lastWithPicture=false;
   uint64_t finalToken=0;
   bool pictureBeforeEbd=false;
-  Peer():uc(kUcBytes/4),arena(kArenaBytes) {mem.uc=uc.data();dma.arena=arena.data();hfi::initQueues(mem);plan.bank=3;plan.pages=128;}
+  Peer():uc(kUcBytes/4),arena(178u * 1024 * 1024) {mem.uc=uc.data();dma.arena=arena.data();hfi::initQueues(mem);plan.bank=3;plan.pages=128;}
   static Words packet(uint32_t type,uint32_t flags,uint32_t port,uint32_t payload,const Words &data={}) {
     Words p={uint32_t(32+4*data.size()),type,flags,payload,port,0x1234,0,0};p.insert(p.end(),data.begin(),data.end());return p;
   }
@@ -200,6 +200,8 @@ struct Fixture {
 static void stageGeometry(Fixture &f, unsigned width, unsigned height)
 {
   CHECK(f.layout.init(width, height));
+  f.peer.arena.resize(f.layout.arenaBytes());
+  f.peer.dma.arena = f.peer.arena.data();
   f.tx.activeWidth = width;
   f.tx.activeHeight = height;
   f.peer.pscResolution = f.tx.psc.resolution = (width << 16) | height;
@@ -905,6 +907,8 @@ static void aerialCorruptReturn() {
     CHECK(lease.acquire(&aerialSid)==0 && lease.start(aerialSid));
     f.sid=aerialSid;
     CHECK(f.layout.initHevc(3840,2176,10));
+    f.peer.arena.resize(f.layout.arenaBytes());
+    f.peer.dma.arena=f.peer.arena.data();
     f.tx.activeWidth=3840; f.tx.activeHeight=2160;
     f.tx.expectedDepth=10; f.tx.expectedLevel=11; f.tx.expectedTier=1;
     f.tx.directOutput=true;

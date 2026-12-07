@@ -549,10 +549,10 @@ class Bringup {
   }
   bool mapArena()
   {
-    if (!dma.arena || !session::buildArena(tables, layout, dma.arenaPages, dma.arenaBytes)) return false;
-    const uint32_t span = layout.arenaBytes();
     unsigned mapped = 0;
-    for (unsigned i = 0; i < span / 4096; ++i) mapped += layout.mapped(i);
+    if (!dma.arena || dma.arenaBytes != layout.arenaBytes() ||
+        !session::buildArena(tables, layout, dma.arenaPages, &mapped)) return false;
+    const uint32_t span = layout.arenaBytes();
     hw.note("V4 mapping arena [%08x,%08x) layout %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
             layout.base, layout.base + span, layout.bytes, mapped, span / 4096 - mapped, tables.pageCount);
     for (unsigned i = 0; i < layout.used; ++i) {

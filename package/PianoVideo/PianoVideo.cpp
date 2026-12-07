@@ -89,14 +89,14 @@ extern volatile uint32_t piano_video_codecs_mask;  // VT offers VP9 on bit 0 and
 extern volatile uint32_t piano_video_vp9_native;
 // AV1 native switch (vt/PianoVideoVTHost.cpp): machdep.piano_video_av1_native / boot piano-video-av1-native=1.
 // 0 is exactly today's behaviour: bit1's av01 stays the refused stub. 1 routes bit1's av01 through the native
-// bounded AV1 session (Main 8-bit NV12, active 96..1920x96..1080; the wide reservation extends to 4K while the
+// bounded AV1 session (Main 8-bit NV12, active 96..1920x96..1080; the wide envelope extends to 4K while the
 // computed layout fits the arena) the same way avc1/hvc1/vp09 run.
 extern volatile uint32_t piano_video_av1_native;
 extern volatile uint32_t droidvm_vthost_error_stage;   // vt/PianoVideoVTHost.cpp: the worker stage of the last surfaced error
 extern uint64_t piano_video_direct_lock_refusals;
 extern volatile uint64_t piano_video_lease_recovered;  // vt/PianoVideoVTHost.cpp: errored closes that released the lease (machdep.piano_video_vt_state)
 void piano_video_direct_report(char *text, unsigned long size);
-// AVC above 1080p on the wide reservation (AVC-4K.md): piano-video-avc-wide (default 1), live machdep.piano_video_avc_wide.
+// AVC above 1080p (AVC-4K.md): piano-video-avc-wide (default 1), live machdep.piano_video_avc_wide.
 // It gates new admissions only (VT inventory/dcap/dsta/dcan); a running session keeps its layout either way.
 volatile uint32_t piano_video_avc_wide = 1;
 extern volatile uint32_t piano_video_au_4m;   // vt/PianoVideoVTHost.cpp; boot piano-video-au-4m (governed default: absent = 1, the

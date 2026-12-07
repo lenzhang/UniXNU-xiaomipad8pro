@@ -8,7 +8,7 @@
 namespace pianovideo { namespace session {
 constexpr uint32_t kWideHevcWidth = 3840, kWideHevcHeight = 2160, kWideHevcCodedHeight = 2176, kWideHevcLevel = 153;
 constexpr uint32_t kWideHevcLevelMax = 183;
-// AVC above the 1920x1088 layout (AVC-4K.md): only with the wide boot reservation. Coded up to 4096x2176, active 4096x2160,
+// AVC above the 1920x1088 layout (AVC-4K.md): coded up to 4096x2176, active 4096x2160,
 // levels 5.0-5.2, at most kWideAvcMaxN DPB/RAW pairs (a conforming 4K stream needs MaxDpbFrames 5, the firmware asks 5 + 2).
 constexpr uint32_t kAvcWidth = 1920, kAvcHeight = 1080, kAvcCodedHeight = 1088, kAvcLevel = 42;
 constexpr uint32_t kWideAvcWidth = 4096, kWideAvcHeight = 2160, kWideAvcCodedHeight = 2176, kWideAvcLevel = 52;
@@ -20,7 +20,7 @@ struct AvcGeometry {
   uint32_t bin = 0, comvPerPicture = 0, nonComv = 0, line = 0;
   static constexpr uint64_t align(uint64_t x, uint64_t n) { return (x + n - 1) / n * n; }
   static constexpr uint64_t ceil(uint64_t x, uint64_t n) { return (x + n - 1) / n; }
-  // Above 1920x1088 the layout needs the wide reservation and holds kWideAvcMaxN pictures instead of 16.
+  // Above 1920x1088 the layout holds kWideAvcMaxN pictures.
   static constexpr bool wide(uint32_t w, uint32_t h) { return w > 1920 || h > kAvcCodedHeight; }
   bool configure(uint32_t w, uint32_t h) {
     *this = AvcGeometry{};
@@ -292,7 +292,7 @@ struct Av1Geometry {
   // The span Layout::populate would reserve for a session at these reserved coded dims: two input
   // slots, PERSIST, two scratch generations of MaxN and MaxN DPB/RAW pairs, each buffer 16 KiB
   // aligned with its 16 KiB invalid guard, the whole 2 MiB aligned (Layout::arenaBytes). The wide
-  // AV1 admission refuses before any allocation when this does not fit kArenaBytes.
+  // AV1 admission checks this span against the firmware's IOVA aperture.
   static uint64_t arenaBytes(uint32_t w, uint32_t h, unsigned n) {
     Av1Geometry g;
     if (!g.configure(w, h, 8) || !n || n > MaxN) return 0;

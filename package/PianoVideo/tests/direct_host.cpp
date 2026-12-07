@@ -91,17 +91,20 @@ static void retargetTests()
 {
   Layout layout;
   CHECK(layout.initHevc(3840, 2176, 10));
+  const Buffer &slot = *layout.find(Raw, 3), &dpb = *layout.find(Dpb, 4), &next = *layout.find(Raw, 4);
+  constexpr uint32_t l1Boundary = 0xc0000000;
+  const uint32_t base = ((l1Boundary - slot.off) & ~(kArenaGranule - 1)) - kArenaGranule;
+  CHECK(layout.place(base) && slot.iova() < l1Boundary && slot.iova() + slot.capacity > l1Boundary);
   const uint32_t arenaBytes = layout.arenaBytes();
-  const unsigned tablePages = vsmmu::sessionTablePages(arenaBytes);
+  const unsigned tablePages = vsmmu::sessionTablePages(arenaBytes, base);
   CHECK(tablePages);
   std::vector<uint64_t> words(tablePages * 512), pages(arenaBytes / 4096), uc(vsmmu::kUcPages);
   for (unsigned i = 0; i < pages.size(); ++i) pages[i] = 0x900000000ull + 4096ull * i;
   for (unsigned i = 0; i < uc.size(); ++i) uc[i] = 0x8d0000000ull + 4096ull * i;
   vsmmu::Tables tables{words.data(), 0x8e0000000ull, tablePages};
   CHECK(vsmmu::build(tables, uc.data(), unsigned(uc.size()), 0x8e1000000ull));
-  CHECK(buildArena(tables, layout, pages.data(), arenaBytes));
+  CHECK(buildArena(tables, layout, pages.data()));
   const std::vector<uint64_t> pristine = words;
-  const Buffer &slot = *layout.find(Raw, 3), &dpb = *layout.find(Dpb, 4), &next = *layout.find(Raw, 4);
   const unsigned slotPages = (slot.capacity + 4095) / 4096;
   CHECK(slotPages == 6120);
   // A destination: scattered XNU frames (a surface is not contiguous), shorter than the slot by two frames.

@@ -26,14 +26,17 @@ static void layoutTests()
 {
   Layout l;
   CHECK(l.init());
-  CHECK(l.used == 141 && l.bytes == 56623104 && l.bytes < kArenaBytes);
+  CHECK(l.used == 141 && l.bytes == 56623104 && l.arenaBytes() == 54u * 1024 * 1024);
+  ArenaIova iova;
+  CHECK(l.place(iova.take(l.arenaBytes())));
   CHECK(scratchBytes(1, 4) == 172544 && scratchBytes(1, 64) == 2753024);
-  std::vector<uint64_t> words(vsmmu::kSessionTablePages * 512), pages(kArenaPages), uc(vsmmu::kUcPages);
+  const auto tableCount = vsmmu::sessionTablePages(l.arenaBytes());
+  std::vector<uint64_t> words(tableCount * 512), pages(l.arenaBytes() / 4096), uc(vsmmu::kUcPages);
   for (unsigned i = 0; i < pages.size(); ++i)
-    pages[i] = 0x900000000ull + uint64_t((i * 7907) % kArenaPages) * 4096;
+    pages[i] = 0x900000000ull + uint64_t((i * 7907) % pages.size()) * 4096;
   for (unsigned i = 0; i < uc.size(); ++i)
     uc[i] = 0x8d0000000ull + uint64_t(i) * 4096;
-  vsmmu::Tables t{words.data(), 0x8e0000000ull, vsmmu::kSessionTablePages};
+  vsmmu::Tables t{words.data(), 0x8e0000000ull, tableCount};
   CHECK(vsmmu::build(t, uc.data(), unsigned(uc.size()), 0x8e1000000ull));
   CHECK(buildArena(t, l, pages.data()));
   for (unsigned i = 0; i < l.used; ++i) {
@@ -42,11 +45,17 @@ static void layoutTests()
     CHECK(vsmmu::walk(t, b.iova() + ((b.capacity + 16383) & ~16383u)) == 0);
   }
   CHECK(vsmmu::walk(t, kArenaBase - 1) == 0x8e1000fffull);
-  CHECK(vsmmu::walk(t, kArenaBase + kArenaBytes) == 0);
+  CHECK(vsmmu::walk(t, kArenaBase + l.arenaBytes()) == 0);
   auto original = pages[0];
   pages[0] = 1;
   CHECK(!buildArena(t, l, pages.data()));
   pages[0] = original;
+  CHECK(unmapArena(t, l.base, l.arenaBytes()) && iova.release(l.base, l.arenaBytes()));
+  for (unsigned i = 0; i < pages.size(); ++i)
+    CHECK(!vsmmu::walk(t, l.base + 4096 * i));
+  CHECK(vsmmu::walk(t, kIovaBase) == uc[0]);
+  CHECK(l.place(iova.take(l.arenaBytes())) && l.base == kArenaBase && buildArena(t, l, pages.data()));
+  CHECK(vsmmu::walk(t, l.base) == original);
   // Capacity, geometry and count boundaries fail before any DMA use.
   Psc p;
   CHECK(p.supported());
@@ -274,17 +283,18 @@ static void generalGeometryTests() {
   CHECK(tx.pscSupported() && tx.adoptPscGeometry());
   CHECK(layout.geometry.stride==1920 && layout.geometry.scanlines==1088 && layout.rawBytes()==3133440);
   CHECK(layout.find(Raw,15)->size==3133440 && layout.find(Dpb,15)->size==3153920);
-  std::vector<uint64_t> words(vsmmu::kSessionTablePages*512),pages(kArenaPages),uc(vsmmu::kUcPages);
+  const auto tableCount = vsmmu::sessionTablePages(layout.arenaBytes());
+  std::vector<uint64_t> words(tableCount * 512), pages(layout.arenaBytes() / 4096), uc(vsmmu::kUcPages);
   for(unsigned i=0;i<pages.size();++i)pages[i]=0x900000000ull+4096ull*i;
   for(unsigned i=0;i<uc.size();++i)uc[i]=0x8d0000000ull+4096ull*i;
-  vsmmu::Tables tables{words.data(),0x8e0000000ull,vsmmu::kSessionTablePages};
+  vsmmu::Tables tables{words.data(),0x8e0000000ull,tableCount};
   CHECK(vsmmu::build(tables,uc.data(),unsigned(uc.size()),0x8e1000000ull));
   CHECK(buildArena(tables,layout,pages.data()));
   // Exercise the newly added L3 tables beyond the old 64 MiB aperture.
   const auto *last=layout.find(Raw,15);CHECK(last && last->off>64*1024*1024);
   CHECK(vsmmu::walk(tables,last->iova()+last->capacity-1)==pages[(last->off+last->capacity-1)/4096]+((last->capacity-1)&4095));
   CHECK(!vsmmu::walk(tables,last->iova()+((last->capacity+16383)&~16383u)));
-  CHECK(!vsmmu::walk(tables,kArenaBase+kArenaBytes));
+  CHECK(!vsmmu::walk(tables,kArenaBase+layout.arenaBytes()));
 }
 static void hevcProtocolTests() {
   // The independent peer returns HEVC-only PSC fields and firmware N, then an
@@ -757,7 +767,7 @@ static void av1GeometryTests() {
 }
 static void arenaDecayTests()
 {
-  struct Backing { uint32_t bytes; } closed{58u << 20}, live{684u << 20};
+  struct Backing {} closed;
   ArenaCache<Backing> cache;
   CHECK(kArenaDecayMs == 5000);
   CHECK(cache.park(&closed, 10 + kArenaDecayMs));
@@ -771,7 +781,6 @@ static void arenaDecayTests()
   CHECK(cache.park(&closed, 15010));
   CHECK(cache.pressure(PIANO_VM_PRESSURE_LEVEL_CHANGE, PIANO_VM_PRESSURE_WARNING) == &closed);
   CHECK(!cache.park(&closed, 15010) && !cache.detach());
-  CHECK(live.bytes == 684u << 20); // active ownership resides outside the cache
   CHECK(!cache.pressure(PIANO_VM_PRESSURE_LEVEL_CHANGE, PIANO_VM_PRESSURE_NORMAL));
   CHECK(cache.park(&closed, 15010) && cache.detach() == &closed);
 }

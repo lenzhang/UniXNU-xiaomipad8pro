@@ -29,7 +29,7 @@ struct Frame {
 extern "C" {
 bool piano_video_native_ready(void);
 bool piano_video_native_wide_hevc(void);
-// The wide reservation and machdep.piano_video_avc_wide: AVC to 4096x2160 level 5.2 (AVC-4K.md).
+// Native codec support and machdep.piano_video_avc_wide: AVC to 4096x2160 level 5.2 (AVC-4K.md).
 bool piano_video_native_wide_avc(void);
 // Reserve the exclusive core without powering it. Native session IDs are fresh.
 int piano_video_native_open(uint32_t *session);

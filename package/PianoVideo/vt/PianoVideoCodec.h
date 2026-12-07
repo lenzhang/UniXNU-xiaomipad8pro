@@ -9,13 +9,12 @@
 #include "../VideoGeometry.h"
 #include "../VideoBuffers.h"
 namespace pianovideo { namespace codec {
-// The wider experimental envelopes (HEVC 3840x2160, AVC 4096x2160) require the wide boot reservation.
+// Wider codec envelopes are enabled by the native endpoint and its codec policy.
 constexpr uint32_t kHevcMaxLevel = 120, kHevcMaxWidth = 1920, kHevcMaxHeight = 1080, kHevcMaxCodedHeight = 1088;
 // The 1080p envelope retains profile 2. The wider envelope is profile 0 only.
 constexpr uint32_t kVp9MinSize = 96, kVp9MaxWidth = 1920, kVp9MaxHeight = 1080, kVp9MaxCodedHeight = 1088;
 constexpr uint32_t kVp9WideWidth = 4096, kVp9WideHeight = 2160, kVp9WideCodedHeight = 2176;
-// The AV1 experimental envelope: the same 1080p bounds first; the wide reservation's 3840x2160 (coded 2176)
-// only when the computed AV1 layout span fits the arena, exactly as the reservation's own check would.
+// AV1 wide admission allows 3840x2160 (coded 2176) when the layout fits the IOVA aperture.
 constexpr uint32_t kAv1MinSize = 96, kAv1MaxWidth = 1920, kAv1MaxHeight = 1080, kAv1MaxCodedHeight = 1088;
 constexpr uint32_t kAv1WideWidth = 3840, kAv1WideHeight = 2160, kAv1WideCodedHeight = 2176;
 inline bool hevcNarrow(const avc::Sps &s) {
@@ -50,8 +49,8 @@ inline uint32_t avcMaxLevel(bool wide) { return wide ? session::kWideAvcLevel : 
 // H.264 Table A-1 for the wide levels: MaxFS (macroblocks a frame) and MaxDpbMbs.
 inline uint32_t avcMaxFs(uint32_t level) { return level == 50 ? 22080 : level == 51 || level == 52 ? 36864 : 0; }
 inline uint32_t avcMaxDpbMbs(uint32_t level) { return level == 50 ? 110400 : level == 51 || level == 52 ? 184320 : 0; }
-// The AVC envelope (AVC-4K.md). Narrow: what V8 qualified (1920x1080, coded 1088, level 4.2, four references), with or
-// without the wide reservation, so a 1080p session keeps its layout. Wide: only a stream the narrow envelope does not hold,
+// The AVC envelope (AVC-4K.md). Narrow: what V8 qualified (1920x1080, coded 1088, level 4.2, four references).
+// Wide: only a stream the narrow envelope does not hold,
 // level 5.0-5.2 with its frame size inside MaxFS, and a DPB the reserved pictures hold whatever the firmware derives it from:
 // the level's MaxDpbFrames (min(MaxDpbMbs / frame, 16)) plus the two pictures the firmware adds (1080p High 4.0: DPB 4, PSC
 // N 6) must fit kWideAvcMaxN, and the stream's own references and max_dec_frame_buffering must fit that DPB.
@@ -202,22 +201,20 @@ inline Admission vp9Admission(const vp9::Config &v, bool wide, Rate &rate) {
   const auto budget = vp9RateBudget(rate,w*h,limit.perSecond);
   if (!allowed(budget)) return budget;
   const uint64_t bytes = session::Vp9Geometry::arenaBytes(w,h,session::Vp9Geometry::MaxN);
-  static_assert(session::kWideReservationBytes <= session::kArenaBytes);
-  return bytes && bytes <= session::kWideReservationBytes ? Admission::Wide : Admission::Envelope;
+  return session::roundedArenaBytes(bytes) ? Admission::Wide : Admission::Envelope;
 }
 inline bool nativeAdmitted(const Config &c, bool wide = false) {
   if (!c.valid()) return false;
   if (c.isAv1()) {
-    // The conservative experimental gate: active 96..1920x96..1080 (coded 1088); the wide
-    // reservation extends it to 3840x2160 (coded 2176) only while the whole reserved AV1
-    // layout — two scratch generations and MaxN DPB/RAW pairs — fits the arena, computed.
+    // Test the full AV1 layout, including both scratch generations and MaxN
+    // DPB/RAW pairs, against the firmware aperture for wide pictures.
     if (c.av1.width < kAv1MinSize || c.av1.height < kAv1MinSize || ((c.av1.width | c.av1.height) & 1)) return false;
     if (c.av1.width <= kAv1MaxWidth && c.av1.height <= kAv1MaxHeight) return true;
     if (!wide || c.av1.width > kAv1WideWidth || c.av1.height > kAv1WideHeight) return false;
     const uint32_t w = (c.av1.width + 31) & ~31u, h = (c.av1.height + 31) & ~31u;
     if (w > kAv1WideWidth || h > kAv1WideCodedHeight) return false;
     const uint64_t span = session::Av1Geometry::arenaBytes(w, h, session::Av1Geometry::MaxN);
-    return span && span <= session::kArenaBytes;
+    return session::roundedArenaBytes(span) != 0;
   }
   Rate rate;
   if (c.isVp9()) return allowed(vp9Admission(c.vp9,wide,rate));

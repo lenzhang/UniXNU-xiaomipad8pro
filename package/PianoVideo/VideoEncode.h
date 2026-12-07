@@ -231,7 +231,7 @@ constexpr uint32_t vpssSize(uint32_t stride, uint32_t scanlines, uint32_t codedW
 constexpr uint32_t kMaxHardwareDimension = 8192, kSessionMaxMbpf = 139264;
 constexpr uint32_t kAvcMinDimension = 128, kHevcMinDimension = 96;
 constexpr uint32_t kStage1MaxWidth = 4096, kStage1MaxHeight = 2160;
-constexpr uint32_t kNarrowWidth = 1920, kNarrowHeight = 1080;   // fits the 256 MiB arena backing
+constexpr uint32_t kNarrowWidth = 1920, kNarrowHeight = 1080;
 constexpr uint64_t kMaxPixelCount = uint64_t(kSessionMaxMbpf) * 256;
 constexpr uint32_t kMinFps = 1, kMaxFps = 60, kMaxGop = 300, kMinBitrate = 100000, kMaxQuality = 100;
 constexpr unsigned kMaxFrames = 120;
@@ -421,7 +421,8 @@ constexpr unsigned kRaws = 4, kBitstreams = 4;
 inline bool buildLayout(session::Layout &l, const Geometry &g)
 {
   l.used = l.bytes = 0;
-  l.general = l.hevc = false;
+  l.base = session::kArenaBase;
+  l.general = l.hevc = l.vp9 = l.av1 = l.avcWide = false;
   if (!g.width) return false;
   for (unsigned i = 0; i < kRaws; ++i)
     if (!l.add(BufRaw, i, g.rawBytes, PortRaw)) return false;

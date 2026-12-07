@@ -22,6 +22,7 @@
 #include "PianoVideoVTEncodeWire.h"
 #include "../VideoStreamState.h"
 #include "../VideoDecodeControls.h"
+#include "../VideoOps.h"
 using pianovideo::frameLogging;
 #include "../VideoDirectAttributes.h"
 using namespace vtwire;
@@ -45,7 +46,7 @@ volatile uint32_t piano_video_vt_pipeline = 1; // latched at decoder start
 volatile uint32_t piano_video_vt_retire_wait_ms = 250;
 volatile uint32_t piano_video_au_4m = 0;   // piano-video-au-4m (PianoVideo.cpp's readArgs): 0 the 1 MiB AU path, 1 4 MiB
 // piano-video-codecs offers VP9 on bit 0 and AV1 on bit 1. The default
-// publishes native VP9 profile 0 and AV1 Main 8. Wide formats need the wide reservation.
+// publishes native VP9 profile 0 and AV1 Main 8. Wide formats also require the wide codec policy.
 volatile uint32_t piano_video_codecs_mask = pianovideo::kDefaultVideoCodecsMask;
 // Root can select the VP9 diagnostic stub via piano-video-vp9-native=0 or the matching sysctl.
 volatile uint32_t piano_video_vp9_native = pianovideo::kDefaultVp9Native;
@@ -1575,8 +1576,20 @@ int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
   if(timingLock){
     IOLockLock(timingLock);timingSession=s;lastTimingId=s->leased;IOLockUnlock(timingLock);
   }
-  if(piano_video_native_prepare(s->native,&s->config,s->client->identity.webKitFamily)){
+  if(const int prepareRc=piano_video_native_prepare(s->native,&s->config,s->client->identity.webKitFamily)){
     ++gVt.prepareFailed;s->closeError=piano_video_native_close(s->native);s->native=0;clearNativeHolder(s);
+    if(prepareRc==pianovideo::kErrNoMemory&&!s->closeError&&aerialsClient(s->client)){
+      // Keep the hardware decoder selected, as in the busy handoff. The
+      // next picture can try the native lease again when memory is available.
+      if(!s->leasePending){s->leasePending=true;++gVt.leasePending;countAdmission(s);}
+      if(!answer)return kDecodeError;
+      const bool replied=status(s->client,h,0);
+      __atomic_fetch_add(replied?&s->client->stats().admitted:&s->client->stats().declined,1,__ATOMIC_RELAXED);
+      IOLog("PianoVideoVT row66 share: dsta pid %d admitted lease-pending after arena refusal; status 0, software-decode 0\n",
+        s->client->pid);
+      if(!replied)fenceAbandoned(s);
+      return replied?0:kDecodeError;
+    }
     return answer?startError(s,h,kDecodeError):kDecodeError;
   }
   countAdmission(s);
@@ -1868,7 +1881,7 @@ void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
   if(stub){IOLog("vid-vp9: dcap codec %08x version6 stub-offered piano-video-codecs=%u native-owner-unchanged 1 (pid %d)\n",
     fourcc,__atomic_load_n(&piano_video_codecs_mask,__ATOMIC_ACQUIRE),c->pid);return;}
   if(wide&&!hevc)IOLog("PianoVideoVT AVC-4K: dcap codec %08x AVC-admission-level52 geometry4096x2160 runtime-unqualified 1 (pid %d)\n",uint32_t(codec),c->pid);
-  else if(wide)IOLog("PianoVideoVT RAM16G: dcap codec %08x HEVC-admission-level%u geometry3840x2160 runtime-unqualified 1\n",uint32_t(codec),pianovideo::codec::hevcMaxLevel(wide,hevcL61));
+  else if(wide)IOLog("PianoVideoVT wide: dcap codec %08x HEVC-admission-level%u geometry3840x2160 runtime-unqualified 1\n",uint32_t(codec),pianovideo::codec::hevcMaxLevel(wide,hevcL61));
   else IOLog("PianoVideoVT V9d: dcap codec %08x version6 metadata-only native-owner-unchanged 1 HEVC-admission-level120 geometry1920x1080 runtime-unqualified 1\n",uint32_t(codec));
 }
 void properties(Client *c,const Header &h,bool value) {

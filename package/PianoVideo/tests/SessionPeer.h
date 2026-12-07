@@ -113,7 +113,7 @@ struct Peer {
   std::vector<std::vector<uint32_t>> raws, pendingReleases;
   std::vector<std::vector<std::vector<uint32_t>>> deferredMessages;   // held FBD messages (deferFbd)
   std::vector<uint32_t> traceTypes, comvSizes, comvCounts, headers, packets;
-  Peer() : uc(kUcBytes / 4), arena(kAvcArenaBytes, 0)
+  Peer() : uc(kUcBytes / 4), arena(188u * 1024 * 1024, 0)
   {
     mem.uc = uc.data();
     dma.arena = arena.data();
@@ -204,7 +204,7 @@ struct Peer {
       std::vector<uint32_t> b(p + 8, p + 24);
       const uint32_t bt = b[0];
       CHECK((b[10] & 0x200) != 0 && b[3] == 0 && b[4] == 0 && b[6] == 0);
-      CHECK(b[2] >= kArenaBase && uint64_t(b[2]) + b[5] <= kArenaBase + (hevc || vp9 || av1 ? kArenaBytes : 64*1024*1024));
+      CHECK(b[2] >= kArenaBase && uint64_t(b[2]) + b[5] <= uint64_t(kArenaBase) + arena.size());
       if (av1 && (bt == Comv || bt == Partial))
         CHECK(port == 1);
       if (b[10] & 1) {

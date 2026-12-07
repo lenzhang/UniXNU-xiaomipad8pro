@@ -163,7 +163,7 @@ static void geometryTests()
 
     session::Layout l;
     CHECK(buildLayout(l, g));
-    CHECK(l.used == 14u + (c.vpssBytes ? 1u : 0u) && l.bytes == c.guardedBytes && l.arenaBytes() == 256u * 1024 * 1024);
+    CHECK(l.used == 14u + (c.vpssBytes ? 1u : 0u) && l.bytes == c.guardedBytes && l.arenaBytes() == ((c.guardedBytes + session::kArenaGranule - 1) & ~(session::kArenaGranule - 1)));
     for (unsigned i = 0; i < 4; ++i) {
       const auto *raw = l.find(BufRaw, i), *bits = l.find(BufBitstream, i);
       CHECK(raw && raw->capacity == c.rawBytes && raw->port == PortRaw);
@@ -229,7 +229,7 @@ static void geometryTests()
   CHECK(maxHfiBitrate(CodecEncodeAvc, AvcHigh) == 160000000 && maxHfiBitrate(CodecEncodeAvc, AvcBaseline) == 220000000);
   CHECK(maxHfiBitrate(CodecEncodeHevc, HevcMain) == 160000000);
   CHECK(stageFor(RcCbrCfr) == Stage1 && stageFor(RcVbrCfr) == Stage2 && stageFor(RcCq) == Stage2);
-  for (uint32_t capacity : {0u, 256u * 1024 * 1024, UINT32_MAX}) {
+  for (uint32_t capacity : {0u, session::kArenaIovaBytes, UINT32_MAX}) {
     CHECK(g.configure(640, 480));
     g.rawBytes = capacity;
     CHECK(!buildLayout(rejected, g) && !rejected.used && !rejected.bytes);
@@ -254,10 +254,10 @@ static void residentArenaTests()
   Bringup<TestHw> core(hw);
   core.avcWidth = 1920;
   core.avcHeight = 1088;
-  std::vector<uint64_t> words(vsmmu::kSessionTablePages * 512), uc(vsmmu::kUcPages);
-  std::vector<uint64_t> pages(session::kAvcArenaBytes / 4096);
+  std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), uc(vsmmu::kUcPages);
+  std::vector<uint64_t> pages(188u * 1024 * 1024 / 4096);
   for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + i * 4096ull;
-  vsmmu::Tables tables{words.data(), kXnuDramBase + 0x2000000, vsmmu::kSessionTablePages};
+  vsmmu::Tables tables{words.data(), kXnuDramBase + 0x2000000, vsmmu::kMaxSessionTablePages};
   // The arena from the window (scattered), and as the unified plan hands it out: adopted region0 pages first (the 402 MiB run
   // holds 100 MiB of them), then window pages.
   for (unsigned kind = 0; kind < 2; ++kind) {
@@ -271,14 +271,16 @@ static void residentArenaTests()
     core.encoder = bootEnabled("piano-video=6 piano-video-enc=0");
     CHECK(core.prepareLayout() && !core.layout.hevc && core.layout.used > 10);
     CHECK(!core.layout.find(9, 0) && hw.log.find("E1") == std::string::npos);
-    CHECK(session::buildArena(tables, core.layout, pages.data(), session::kAvcArenaBytes));
+    CHECK(session::buildArena(tables, core.layout, pages.data()));
     const auto avcLeaves = words;
+    const uint32_t avcBytes = core.layout.arenaBytes();
+    CHECK(session::unmapArena(tables, core.layout.base, avcBytes));
 
     for (const auto &size : kE1Sizes) {
       core.encoder = bootEnabled("piano-video=6 piano-video-enc=1");
       CHECK(core.encGeometry.configure(size.width, size.height));
       CHECK(core.prepareLayout() && core.layout.used == (size.vpssBytes ? 15u : 14u));
-      CHECK(session::buildArena(tables, core.layout, pages.data(), session::kAvcArenaBytes));
+      CHECK(session::buildArena(tables, core.layout, pages.data()));
       const auto *arp = core.layout.find(9, 0);
       if (arp) {
         for (unsigned i = 0; i < 50; ++i)
@@ -290,17 +292,20 @@ static void residentArenaTests()
       }
       CHECK(vsmmu::walk(tables, kIovaBase) == uc[0]);
       CHECK(words != avcLeaves);
+      CHECK(session::unmapArena(tables, core.layout.base, core.layout.arenaBytes()));
 
       core.encoder = false;
       core.hevc = true;
       core.bitdepth = 10;
       CHECK(core.prepareLayout() && core.layout.hevc && core.layout.arenaBytes() == 188 * 1024 * 1024);
-      CHECK(session::buildArena(tables, core.layout, pages.data(), session::kAvcArenaBytes));
+      CHECK(session::buildArena(tables, core.layout, pages.data()));
+      CHECK(session::unmapArena(tables, core.layout.base, core.layout.arenaBytes()));
       core.hevc = false;
       core.bitdepth = 8;
       CHECK(core.prepareLayout() && !core.layout.find(9, 0));
-      CHECK(session::buildArena(tables, core.layout, pages.data(), session::kAvcArenaBytes));
+      CHECK(session::buildArena(tables, core.layout, pages.data()));
       CHECK(words == avcLeaves);
+      CHECK(session::unmapArena(tables, core.layout.base, avcBytes));
     }
   }
 }

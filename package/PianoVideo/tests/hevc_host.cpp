@@ -269,4 +269,17 @@ static void corpus(const char *configPath, const char *samplesPath) {
     << " tier=" << cfg.hfiTier() << " RPS=" << cfg.hevc.s.numRps << " WPP=" << cfg.hevc.p.wpp << " dpb=" << cfg.s.maxDpb << " reorder=" << cfg.s.maxReorder
     << " hvcc_arrays=" << unsigned(hvcc[22]) << " byte_identical_control_samples=" << (control.valid() ? count : 0) << "\n";
 }
-int main(int argc, char **argv) { unit(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }
+static void main10Arena()
+{
+  const Fixture fixture(10, true, 3840, 2160, 153);
+  c::Config cfg;
+  assert(c::parseHevc(fixture.hvcc.data(), fixture.hvcc.size(), cfg));
+  assert(c::nativeAdmitted(cfg, true));
+  pianovideo::session::Layout layout;
+  assert(layout.initHevc((cfg.s.codedWidth + 31) & ~31u, (cfg.s.codedHeight + 31) & ~31u, cfg.depth));
+  assert(cfg.s.maxDpb < layout.maxN() && layout.maxN() == 10);
+  assert(layout.bytes == 716914688 && layout.arenaBytes() == 717225984);
+  std::cout << "HEVC_MAIN10_ARENA_PASS guarded=716914688 rounded=717225984 ncap=10\n";
+}
+
+int main(int argc, char **argv) { unit(); main10Arena(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }

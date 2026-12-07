@@ -243,7 +243,7 @@ struct StreamPeer {
   unsigned n=4,etbs=0,ftbs=0,dpbs=0,opens=0,closes=0,stops=0,drains=0;
   unsigned decodeOrderProperties=0;
   bool autoEbd=true;
-  StreamPeer():uc(kUcBytes/4),arena(kArenaBytes) {mem.uc=uc.data();dma.arena=arena.data();hfi::initQueues(mem);plan.bank=3;plan.pages=128;}
+  StreamPeer():uc(kUcBytes/4),arena(54u * 1024 * 1024) {mem.uc=uc.data();dma.arena=arena.data();hfi::initQueues(mem);plan.bank=3;plan.pages=128;}
   static StreamWords packet(uint32_t type,uint32_t flags,uint32_t port,uint32_t payload,const StreamWords &data={}) {
     StreamWords p={uint32_t(32+4*data.size()),type,flags,payload,port,0x1234,0,0};p.insert(p.end(),data.begin(),data.end());return p;
   }

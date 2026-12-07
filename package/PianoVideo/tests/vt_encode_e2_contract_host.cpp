@@ -26,7 +26,6 @@ namespace {
 using namespace pianovideo;
 using namespace e2host;
 constexpr uint32_t kAvc = cc("avc1"), kHevc = cc("hvc1"), kNv12 = enc::k420v;
-constexpr uint32_t kArenaBytes = 256 * 1024 * 1024;
 constexpr uint32_t kTask = 7;
 constexpr size_t kFrameCredits = 8;
 
@@ -357,7 +356,7 @@ struct Encoder {
   bool prepare() {
     if (phase != Phase::Configured || core.gNativeState.acquire(&sid)) return false;
     assert(enc::buildLayout(core.layout, geometry));
-    assert(core.layout.arenaBytes() == kArenaBytes && core.layout.bytes <= kArenaBytes);
+    assert(session::arenaRange(session::kArenaBase, core.layout.arenaBytes()));
     core.arena.resize(core.layout.bytes);
     for (auto &b : std::span(core.layout.buf, core.layout.used))
       b.queued = b.type != enc::BufRaw;
@@ -942,7 +941,7 @@ void allocationCases() {
       assert(!e.prepare() && !e.configure(c.width, c.height));
       assert(e.geometry.codedHeight == c.codedHeight && e.geometry.codedCrop() == c.codedHeight - c.height);
       auto &layout = core.layout;
-      assert(layout.used == (c.internals[1] ? 15u : 14u) && layout.bytes == c.guarded && layout.arenaBytes() == kArenaBytes);
+      assert(layout.used == (c.internals[1] ? 15u : 14u) && layout.bytes == c.guarded && layout.arenaBytes() == session::roundedArenaBytes(c.guarded));
       for (unsigned slot = 0; slot < 4; ++slot) {
         const auto *raw = layout.find(enc::BufRaw, slot), *bits = layout.find(enc::BufBitstream, slot);
         assert(raw && raw->port == 2 && raw->capacity == c.raw && !raw->queued);

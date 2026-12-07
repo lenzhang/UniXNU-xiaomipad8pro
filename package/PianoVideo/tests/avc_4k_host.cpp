@@ -6,7 +6,7 @@
 #include "AvcFixture.h"
 #include "PianoVideoVTSurface.h"
 #include "VideoDirect.h"
-#include "VideoMixedArena.h"
+#include "VideoArena.h"
 #include "RamModel.h"
 #include <algorithm>
 #include <cassert>
@@ -210,8 +210,7 @@ void layoutAndCopy(uint32_t width, uint32_t codedHeight) {
   CHECK(verdict(s, cfg).wide);
   session::Layout arena;
   CHECK(arena.init(cfg.s.codedWidth, cfg.s.codedHeight) && arena.avcWide && arena.maxN() == session::kWideAvcMaxN);
-  session::Layout reservation;
-  CHECK(arena.arenaBytes() <= session::mixedArenaLayout(reservation));
+  CHECK(session::arenaRange(session::kArenaBase, arena.arenaBytes()));
   const auto &g = arena.geometry;
   CHECK(g.stride == width && g.scanlines == 2176 && g.uvOffset == width * 2176 && g.raw == width * 2176 * 3 / 2);
   native::Layout l;
@@ -262,30 +261,11 @@ void layoutAndCopy(uint32_t width, uint32_t codedHeight) {
               width, g.width, g.height, g.stride, g.scanlines, g.raw, g.dpb, arena.bytes, arena.arenaBytes(), arena.maxN(),
               g.raw / 4096);
 }
-// The AVC envelope follows the 684 MiB reservation (VideoMixedArena.h wideReservationHeld): piano-video-4k=1, the arena all VM
-// pages; never the 256 MiB arena, also not a request that fell back to it.
-void reservationSources() {
-  constexpr uint32_t MiB = 1024 * 1024;
-  session::Layout probe;
-  const uint32_t reserved = session::mixedArenaLayout(probe);
-  CHECK(reserved == session::kWideReservationBytes && reserved == 684 * MiB);
-  struct Source { const char *name; uint32_t arena; bool wide; };
-  const Source sources[] = {
-    {"piano-video-4k (VM pages, 684)", reserved, true},
-    {"legacy 256 MiB, VM pages", session::kAvcArenaBytes, false},
-    {"wide request fell back to 256 MiB", session::kAvcArenaBytes, false},
-    {"one 2 MiB unit short", reserved - 2 * MiB, false},
-    {"nothing held", 0, false},
-  };
-  for (const auto &src : sources) {
-    CHECK(session::wideReservationHeld(src.arena) == src.wide);
-    std::printf("AVC4K_RESERVATION %s backing %u wide %u\n", src.name, src.arena, unsigned(src.wide));
-  }
-  // The widest AVC layout on the reservation's pages as the VM hands them out on the unified plan: adopted region0 pages first
-  // (the 402 MiB run), window pages after.
+// The widest AVC layout backed by adopted region0 pages and scattered window pages.
+void wideArenaPages() {
   session::Layout layout;
-  CHECK(layout.init(4096, 2176) && layout.arenaBytes() <= reserved);
-  const unsigned count = reserved / 4096, tables = vsmmu::sessionTablePages(reserved);
+  CHECK(layout.init(4096, 2176) && layout.arenaBytes() == 503316480);
+  const unsigned count = layout.arenaBytes() / 4096, tables = vsmmu::sessionTablePages(layout.arenaBytes());
   std::vector<uint64_t> words(uint64_t(tables) * 512), pages(count), uc(vsmmu::kUcPages);
   constexpr uint32_t low = uint32_t(testram::kAdopted[2].end - testram::kRegion0Page);
   for (unsigned i = 0; i < count; ++i) {
@@ -295,7 +275,7 @@ void reservationSources() {
   for (unsigned i = 0; i < uc.size(); ++i) uc[i] = testram::kWindowStretch + i * 4096ull;
   vsmmu::Tables t{words.data(), testram::kWindowStretch + 0x2000000, tables};
   CHECK(vsmmu::build(t, uc.data(), uc.size(), testram::kWindowStretch + 0x3000000));
-  CHECK(session::buildArena(t, layout, pages.data(), reserved));
+  CHECK(session::buildArena(t, layout, pages.data()));
   for (unsigned i = 0; i < layout.used; ++i) {
     const auto &b = layout.buf[i];
     CHECK(vsmmu::walk(t, b.iova()) == pages[b.off / 4096]);
@@ -305,20 +285,20 @@ void reservationSources() {
   CHECK(!vsmmu::walk(t, session::kArenaBase + layout.arenaBytes()));
   // Mapping the same layout on window pages only.
   for (unsigned i = 0; i < count; ++i) pages[i] = testram::kWindowStretch + 0x10000000 + 4096ull * i;
-  CHECK(session::buildArena(t, layout, pages.data(), reserved));
+  CHECK(session::buildArena(t, layout, pages.data()));
   // A firmware page is refused.
   pages[0] = 0x9c300000ull;
-  CHECK(!session::buildArena(t, layout, pages.data(), reserved));
+  CHECK(!session::buildArena(t, layout, pages.data()));
 }
 } // namespace
 
 int main() {
   testram::bind();
-  reservationSources();
+  wideArenaPages();
   admission();
   samples();
   layoutAndCopy(3840, 0);
   layoutAndCopy(4096, 0);
   layoutAndCopy(4096, 2176);
-  std::printf("AVC 4K host PASS: admission matrix, 4K samples and AU bound, wide layouts, 420v copy, direct plan, reservation from XNU / mixed / region0 (%u checks)\n", checks);
+  std::printf("AVC 4K host PASS: admission matrix, 4K samples and AU bound, wide layouts, 420v copy, direct plan, managed backing across region0 and the window (%u checks)\n", checks);
 }

@@ -162,7 +162,6 @@ constexpr unsigned sessionTablePages(uint32_t bytes, uint32_t base = session::kA
   return session::arenaRange(base, bytes) ?
     kArenaTableStart + (base - session::kArenaBase + bytes) / session::kArenaGranule : 0;
 }
-constexpr unsigned kSessionTablePages = sessionTablePages(session::kAvcArenaBytes);
 constexpr unsigned kMaxSessionTablePages = sessionTablePages(session::kArenaIovaBytes);
 constexpr unsigned arenaLeaf(uint32_t iova) { return kArenaTableStart * 512 + (iova - session::kArenaBase) / 4096; }
 constexpr unsigned arenaL2(uint32_t iova) { return (iova >> 30) == (kIovaBase >> 30) ? 1 : kTablePages; }

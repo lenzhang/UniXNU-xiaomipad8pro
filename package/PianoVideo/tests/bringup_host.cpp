@@ -1639,7 +1639,7 @@ static void testV4Lifetime()
     x.b->opt=x.o; x.b->res=rpmh::resources(db,bytes);
     CHECK(x.b->prepareSession() && x.b->smmuSetup()==0 && x.b->on()==0 && x.b->smmuApply()==0 && x.b->firmware.load()==0 && x.b->bootCore()==0);
     CHECK(x.b->tables.pageCount == vsmmu::kMaxSessionTablePages && x.b->dma.arena);
-    for (unsigned i=0;i<session::kArenaPages;++i) if (x.b->layout.mapped(i)) {
+    for (unsigned i=0;i<x.b->dma.arenaBytes/4096;++i) if (x.b->layout.mapped(i)) {
       uint64_t pa=0;
       CHECK(x.m->translate(kStreamFirst,session::kArenaBase+4096*i,&pa) && pa==x.b->dma.arenaPages[i]);
       CHECK(x.m->translate(kStreamSecond,session::kArenaBase+4096*i,&pa) && pa==x.b->dma.arenaPages[i]);
@@ -1718,7 +1718,7 @@ static void testNativeQuarantine()
     CHECK(x.b->teardown()==want && x.b->ops.reads==reads+(kind==3?1u:0u) && x.b->log.writes==writes);
     CHECK(x.m->logged("no-cleanup-MMIO 1 reboot-required 1"));
     if (kind == 2) {
-      CHECK(x.b->dma.arena && x.b->dma.arenaPages && x.b->dma.tables && x.b->dma.arenaBytes == session::kAvcArenaBytes);
+      CHECK(x.b->dma.arena && x.b->dma.arenaPages && x.b->dma.tables && x.b->dma.arenaBytes == x.b->layout.arenaBytes());
       CHECK(x.m->logged("session arena quarantined:"));
     }
     quiet(*x.m,"native failure quarantine");
@@ -1775,7 +1775,6 @@ static void testSessionArenaPressure()
     for (uint32_t off = 0; off < span; off += 4096)
       CHECK(vsmmu::walk(x.b->tables, first + off) == 0);
     CHECK(x.m->translate(kStreamFirst, kIovaBase, &pa) && pa == x.b->dma.pages[0]);
-    CHECK(!x.m->translate(kStreamSecond, first, &pa));
     CHECK(lease.acquire(&sid) == 0 && x.b->prepareResidentSession() == kOk && x.b->layout.base == first);
     x.m->R(kSmmu + x.b->plan.cb() + vsmmu::kTlbStatus) = 1;
     x.m->f.tlbStuck = true;

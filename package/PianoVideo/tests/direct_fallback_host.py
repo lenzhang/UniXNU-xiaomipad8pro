@@ -115,7 +115,7 @@ static void run(bool oldMapping, bool restoreTimeout)
   core.tables={words.data(),0x8e0000000ull,count};
   core.dma.arenaPages=arena.data();
   assert(vsmmu::build(core.tables,uc.data(),unsigned(uc.size()),0x8e1000000ull));
-  assert(buildArena(core.tables,core.layout,arena.data(),arenaBytes));
+  assert(buildArena(core.tables,core.layout,arena.data()));
   const auto pristine=words;
   const Buffer &slot0=*core.layout.find(Raw,0),&slot1=*core.layout.find(Raw,1);
   NativeOwner owner;

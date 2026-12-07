@@ -630,9 +630,8 @@ inline int setProperty(unsigned index, const PropertyList &value, unsigned id, e
   return 0;
 }
 
-// esta: the requested dimensions against the session envelope and the arena in force.
-// Narrow (the 256 MiB backing): active at most 1920x1080. Anything wider needs the
-// RAM16G wide reservation, and the codecs stop at their framer's syntax bound
+// esta: check the session envelope. Narrow admits active 1920x1080.
+// With wide codec support, the codecs stop at their framer's syntax bound
 // (AVC 4096x2160, HEVC 3840x2160 - the hevc::sps parser's own coded bound).
 inline int admitDimensions(uint32_t codec, uint32_t w, uint32_t h, bool wide, enc::Geometry &out)
 {

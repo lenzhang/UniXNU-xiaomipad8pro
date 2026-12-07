@@ -37,7 +37,7 @@ struct NativeScript {
   std::function<void(Frame &)> fillRaw;
   std::function<void()> beforeClose;
   bool dmaStopped=true;
-  int closeStatus=0;
+  int closeStatus=0, prepareStatus=0;
   std::deque<uint64_t> copyTokens;
   unsigned submitLimit=0;
   // Direct output (directCases): the model arms one picture and returns it on the next poll.
@@ -46,7 +46,7 @@ struct NativeScript {
   std::atomic<int> plan{1};
   std::atomic<unsigned> arms{0},armsDirect{0},plans{0};
   std::atomic<uint64_t> armedToken{0},lastSubmit{0};
-  void reset(){copyFbdBudget=UINT32_MAX;fillRaw={};beforeClose={};dmaStopped=true;closeStatus=0;loans=0;releases=0;closes=0;submits=0;opens=0;prepares=0;polls=0;failPoll=0;cancelled=false;submitLimit=0;copyNoShow=copyImages=false;copyTokens.clear();
+  void reset(){copyFbdBudget=UINT32_MAX;fillRaw={};beforeClose={};dmaStopped=true;closeStatus=prepareStatus=0;loans=0;releases=0;closes=0;submits=0;opens=0;prepares=0;polls=0;failPoll=0;cancelled=false;submitLimit=0;copyNoShow=copyImages=false;copyTokens.clear();
     direct=false;noShow=false;armed=false;armedDirect=false;dbufAnswered=false;hold=false;drop=false;plan=1;arms=0;armsDirect=0;plans=0;armedToken=0;lastSubmit=0;}
 } native;
 static bool wideHeld = false;
@@ -56,7 +56,7 @@ bool piano_video_native_ready(){return true;}
 bool piano_video_native_wide_hevc(){return wideHeld;}
 bool piano_video_native_wide_avc(){return wideHeld;}
 int piano_video_native_open(uint32_t *s){++native.opens;*s=0x56360021;return 0;}
-int piano_video_native_prepare(uint32_t,const pianovideo::codec::Config *,bool){++native.prepares;return 0;}
+int piano_video_native_prepare(uint32_t,const pianovideo::codec::Config *,bool){++native.prepares;return native.prepareStatus;}
 int piano_video_native_submit(uint32_t,const uint8_t *au,uint32_t bytes,uint64_t token,const pianovideo::codec::Config *cfg,pianovideo::timing::Submission){
   if(++native.submits>native.submitLimit)return 1;
   assert(token&&pianovideo::codec::normalized(au,bytes,*cfg,nullptr,contract::auCapBytes()));   // G16: the cap in force
@@ -122,7 +122,7 @@ int piano_video_native_output_arm(uint32_t,uint64_t token,IOMemoryDescriptor *me
 }
 void piano_video_native_cancel(uint32_t){native.cancelled=true;}
 int piano_video_native_close(uint32_t,bool *dmaStopped){
-  assert(native.cancelled&&!native.loans);
+  assert((native.cancelled||native.prepareStatus)&&!native.loans);
   if(native.beforeClose)native.beforeClose();
   if(dmaStopped)*dmaStopped=native.dmaStopped;
   ++native.closes;return native.closeStatus;
@@ -3083,6 +3083,33 @@ static void quietWorkerCase()
   std::puts("quiet worker PASS: 5 ordered images per mode, ingress/worker logging, latency accounting, last-close read and next-open reset");
 }
 
+static void arenaPressureCase()
+{
+  for (bool aerials : {true, false}) {
+    Harness h(false);
+    native.reset();
+    if (aerials) std::strcpy(h.client->name, kAerialsName);
+    const hevcfixture::Fixture main10(10, true, 3840, 2160, 150);
+    assert(!h.createDecoder(cc("hvc1")) && replyStatus(h)==0);
+    native.prepareStatus = pianovideo::kErrNoMemory;
+    wideHeld = true;
+    std::vector<std::string> log;
+    ioLogCapture = &log;
+    assert(!h.startAvc(3840, 2160, main10.hvcc.data(), unsigned(main10.hvcc.size()), true));
+    assert(replyStatus(h) == (aerials ? 0 : kDecodeError));
+    auto *s = h.session();
+    assert(s && s->leasePending == aerials && !s->workerRunning && !s->native && !nativeHolder());
+    assert(native.opens==1 && native.prepares==1 && native.closes==1 && !native.submits);
+    const bool parked = std::any_of(log.begin(), log.end(), [](const auto &line) {
+      return line.find("admitted lease-pending after arena refusal; status 0, software-decode 0") != std::string::npos;
+    });
+    assert(parked == aerials);
+    ioLogCapture = nullptr;
+    wideHeld = false;
+  }
+  std::puts("VT arena refusal PASS: aerial keeps native decoder pending, player receives a decode error");
+}
+
 int main(int argc,char **argv){
   if(argc==2&&!std::strcmp(argv[1],"serial-direct-close")){
     serialDirectCloseCase();serialDirectCloseCase(true,true);serialDirectCloseCase(false);serialDirectCloseCase(true,true,true);return 0;
@@ -3090,6 +3117,7 @@ int main(int argc,char **argv){
   if(argc==2&&!std::strcmp(argv[1],"pool-pressure")){retainedPoolCase(false);retainedPoolCase(true);return 0;}
   if(argc==2&&!std::strcmp(argv[1],"borrow3")){borrow3CopyCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"quiet")){quietWorkerCase();return 0;}
+  if(argc==2&&!std::strcmp(argv[1],"arena-pressure")){arenaPressureCase();return 0;}
   if(argc==4 && (!std::strcmp(argv[1],"golden") || !std::strcmp(argv[1],"golden-verbose"))){
     assert(!frameLogging());
     if(!std::strcmp(argv[1],"golden-verbose")) pianovideo::decodeQuiet=0;
@@ -3185,4 +3213,5 @@ int main(int argc,char **argv){
   aerialCadence();
   hevcOverBudget(true);
   hevcOverBudget(false);
+  arenaPressureCase();
 }

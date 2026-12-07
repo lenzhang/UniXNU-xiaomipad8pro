@@ -83,9 +83,9 @@ struct Resident {
   unsigned submits = 0, closes = 0, pictures = 0, loans = 0;
   bool cancelled = false;
 
-  Resident() : words(vsmmu::kSessionTablePages * 512), pages(session::kAvcArenaBytes / 4096), queues(kUcBytes / 4) {
-    // Host bytes are needed only for E1. All 256 MiB of the resident aperture
-    // have modeled physical page metadata, including pages that must fault.
+  Resident() : words(vsmmu::kMaxSessionTablePages * 512), pages(188u * 1024 * 1024 / 4096), queues(kUcBytes / 4) {
+    // Host bytes are needed only for E1. The widest fixture layout has
+    // modeled PA metadata, including pages that must fault.
     session::Layout encLayout;
     enc::Geometry geometry;
     assert(geometry.configure(640, 480) && enc::buildLayout(encLayout, geometry));
@@ -102,7 +102,7 @@ struct Resident {
     for (unsigned i = 0; i < vsmmu::kUcPages; ++i)
       core.dma.pages[i] = kXnuDramBase + i * 4096;
     core.dma.scratch = kXnuDramBase + 0x3000000;
-    core.tables = {words.data(), kXnuDramBase + 0x2000000, vsmmu::kSessionTablePages};
+    core.tables = {words.data(), kXnuDramBase + 0x2000000, vsmmu::kMaxSessionTablePages};
     assert(vsmmu::build(core.tables, core.dma.pages, vsmmu::kUcPages, core.dma.scratch));
     core.mem.uc = queues.data();
     hfi::initQueues(core.mem);

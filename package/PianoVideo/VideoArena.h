@@ -78,7 +78,10 @@ struct ArenaCache {
 inline bool arenaTables(const vsmmu::Tables &t, uint32_t base, uint32_t bytes)
 {
   const unsigned needed = vsmmu::sessionTablePages(bytes, base);
-  return needed && t.pageCount >= needed && vsmmu::validTableStorage(t);
+  const unsigned firstL1 = kIovaBase >> 30;
+  return needed && t.pageCount >= needed && vsmmu::validTableStorage(t) &&
+         t.cpu[firstL1] == vsmmu::tableDesc(t.pa + 4096) &&
+         t.cpu[firstL1 + 1] == vsmmu::tableDesc(t.pa + vsmmu::kTablePages * 4096);
 }
 
 inline uint64_t &arenaLink(vsmmu::Tables &t, uint32_t iova)
@@ -86,27 +89,38 @@ inline uint64_t &arenaLink(vsmmu::Tables &t, uint32_t iova)
   return t.cpu[vsmmu::arenaL2(iova) * 512 + ((iova >> 21) & 511u)];
 }
 
-inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *pages, uint32_t backingBytes = 0)
+inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *pages, unsigned *mappedPages = nullptr)
 {
   const uint32_t arenaBytes = layout.arenaBytes();
-  if (!backingBytes) backingBytes = arenaBytes;
   const uint32_t base = layout.base;
-  if (!arenaTables(t, base, backingBytes) || !pages ||
-      !arenaBytes || layout.bytes > arenaBytes || arenaBytes > backingBytes)
+  if (!arenaTables(t, base, arenaBytes) || !pages || !layout.used || layout.used > kSlots)
     return false;
-  const unsigned arenaPages = backingBytes / 4096;
-  for (unsigned i = 0; i < arenaPages; ++i)
-    if (layout.mapped(i) && !arenaPagePa(pages[i]))   // a page the kernel manages, wherever the probe put it (VideoHw.h)
-      return false;
-  const unsigned first = vsmmu::arenaLeaf(base);
-  for (unsigned i = 0; i < arenaPages; ++i) {
-    t.cpu[first + i] = layout.mapped(i) ? vsmmu::pageDesc(pages[i]) : 0;
+  const unsigned arenaPages = arenaBytes / 4096;
+  unsigned mapped = 0;
+  uint64_t guardEnd = 0;
+  for (unsigned n = 0; n < layout.used; ++n) {
+    const auto &b = layout.buf[n];
+    if (!b.capacity || b.base != base || (b.off & 16383) || b.off < guardEnd) return false;
+    guardEnd = b.off + ((uint64_t(b.capacity) + 16383) & ~16383ull) + 16384;
+    if (guardEnd > layout.bytes) return false;
+    const unsigned count = (b.capacity + 4095) / 4096;
+    for (unsigned i = 0; i < count; ++i)
+      if (!arenaPagePa(pages[b.off / 4096 + i])) return false;
+    mapped += count;
   }
-  for (uint32_t off = 0; off < backingBytes; off += kArenaGranule)
+  const unsigned first = vsmmu::arenaLeaf(base);
+  for (unsigned i = 0; i < arenaPages; ++i) t.cpu[first + i] = 0;
+  for (unsigned n = 0; n < layout.used; ++n) {
+    const auto &b = layout.buf[n];
+    const unsigned start = b.off / 4096, count = (b.capacity + 4095) / 4096;
+    for (unsigned i = start; i < start + count; ++i) t.cpu[first + i] = vsmmu::pageDesc(pages[i]);
+  }
+  for (uint32_t off = 0; off < arenaBytes; off += kArenaGranule)
     arenaLink(t, base + off) = vsmmu::tableDesc(t.pa + uint64_t(vsmmu::arenaLeaf(base + off)) * 8);
   for (unsigned i = 0; i < arenaPages; ++i)
-    if (vsmmu::walk(t, base + 4096 * i) != (layout.mapped(i) ? pages[i] : 0))
+    if (vsmmu::walk(t, base + 4096 * i) != (t.cpu[first + i] ? pages[i] : 0))
       return false;
+  if (mappedPages) *mappedPages = mapped;
   return true;
 }
 

@@ -417,7 +417,7 @@ inline bool imageExtensions(const uint8_t *p, uint32_t n, uint32_t &atomBytes, b
   atomBytes = n;
   return true;
 }
-// wide: the HEVC envelope's switch; wideAvc: the AVC one (AVC-4K.md). Each is the wide boot reservation and the caller's policy.
+// wide: the HEVC envelope's switch; wideAvc: the AVC one (AVC-4K.md). Each reflects native support and caller policy.
 inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report, codec::Config &parsed,
                          bool wide, bool wideAvc, bool hevcL61) {
   using namespace vtwire;

@@ -21,8 +21,7 @@ uint32_t decodeHevcL61 = 0;
 // Direct output (VideoDirect.h): machdep.piano_video_direct (root writes 0 copy, 1 direct with a cache sync at every arm, 2 direct
 // with the sync at a destination's first use only; a session latches the value at its start) and the read-only counters
 // machdep.piano_video_direct_state. The state lives in PianoVideo.cpp.
-// AVC above 1080p (AVC-4K.md): machdep.piano_video_avc_wide (root writes 0 the 1080p envelope, 1 to 4096x2160 level 5.2 when
-// the wide reservation is held). New admissions only; a running session is not touched.
+// AVC above 1080p (AVC-4K.md): machdep.piano_video_avc_wide controls the envelope for new admissions.
 extern "C" {
 extern volatile uint32_t piano_video_direct_mode;
 extern volatile uint32_t piano_video_avc_wide;
@@ -244,7 +243,7 @@ void pianoVideoDirectSysctl()
   directOid(gVtStateOid, "piano_video_vt_state", CTLTYPE_STRING | CTLFLAG_RD, "A",
             "PianoVideo VT: outcome counters of decoder requests (read only)", vtStateHandler);
   directOid(gAvcWideOid, "piano_video_avc_wide", CTLTYPE_INT | CTLFLAG_RW, "I",
-            "PianoVideo: AVC to 4096x2160 level 5.2 on the wide reservation (0 the 1080p envelope, 1 wide)", avcWideHandler);
+            "PianoVideo: AVC admission (0 the 1080p envelope, 1 up to 4096x2160 level 5.2)", avcWideHandler);
   directOid(gEncTenBitOid, "piano_video_enc_10bit", CTLTYPE_INT | CTLFLAG_RW, "I",
             "PianoVideo: HEVC Main10 10-bit encode lane (0 refused as today, 1 P010/Main10 admitted)", encTenBitHandler);
   directOid(gVp9OfferOid, "piano_video_vp9_offer", CTLTYPE_INT | CTLFLAG_RW, "I",

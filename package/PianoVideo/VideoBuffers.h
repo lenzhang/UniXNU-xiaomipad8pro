@@ -15,14 +15,16 @@ namespace session
 constexpr uint32_t kArenaBase = kIovaBase + kUcRegionBytes;
 constexpr uint32_t kArenaGranule = 2 * 1024 * 1024;
 constexpr uint32_t kArenaIovaBytes = kIovaLimit - kArenaBase;
+constexpr uint32_t roundedArenaBytes(uint64_t bytes)
+{
+  return bytes <= kArenaIovaBytes ? uint32_t((bytes + kArenaGranule - 1) & ~(uint64_t(kArenaGranule) - 1)) : 0;
+}
 constexpr bool arenaRange(uint32_t base, uint32_t bytes)
 {
   return bytes && (bytes % kArenaGranule == 0) && (base % kArenaGranule == 0) &&
          base >= kArenaBase && base < kIovaLimit && bytes <= kIovaLimit - base;
 }
-constexpr uint32_t kAvcArenaBytes = 256 * 1024 * 1024, kArenaBytes = 768 * 1024 * 1024;
-constexpr uint32_t kWideReservationBytes = 684u * 1024 * 1024;
-constexpr unsigned kArenaPages = kArenaBytes / 4096, kMaxN = 64, kSlots = 141;
+constexpr unsigned kMaxN = 64, kSlots = 141;
 // Size of each native DMA input slot. The VT host separately caps one AU,
 // including the normalized parameter prefix, at auCapBytes() (1 MiB, 4 MiB with
 // piano-video-au-4m); the wide cap must always fit this slot (VideoSession.h).
@@ -58,15 +60,9 @@ struct Layout {
   HevcGeometry hevcGeometry;
   Vp9Geometry vp9Geometry;
   Av1Geometry av1Geometry;
-  uint32_t arenaLimit() const { return hevc || avcWide || vp9 || av1 ? kArenaBytes : kAvcArenaBytes; }
-  uint32_t arenaBytes() const {
-    if (!hevc && !avcWide && !vp9 && !av1) return kAvcArenaBytes;
-    // Back the complete capacity layout, including both scratch generations,
-    // Ncap DPB/RAW pairs and their guards. The 4K ceiling is not a minimum
-    // allocation for an admitted 1080p session. L3 coverage needs 2 MiB units.
-    const uint64_t span = (uint64_t(bytes) + 0x1fffff) & ~0x1fffffull;
-    return bytes && span <= kArenaBytes ? uint32_t(span) : 0;
-  }
+  // Back the full capacity layout, including both scratch generations,
+  // Ncap DPB/RAW pairs and guards, rounded to one L3 table's coverage.
+  uint32_t arenaBytes() const { return roundedArenaBytes(bytes); }
   bool place(uint32_t start) {
     if (!arenaRange(start, arenaBytes())) return false;
     base = start;
@@ -94,7 +90,7 @@ struct Layout {
   {
     const uint64_t off = (uint64_t(bytes) + 16383) & ~16383ull;
     const uint64_t end = off + ((uint64_t(capacity) + 16383) & ~16383ull) + 16384; // invalid guard, including XNU page boundary
-    if (!capacity || used >= kSlots || end > arenaLimit())
+    if (!capacity || used >= kSlots || end > kArenaIovaBytes)
       return false;
     Buffer &b = buf[used++];
     b = Buffer{};
@@ -165,6 +161,7 @@ struct Layout {
   bool populate()
   {
     used = bytes = 0;
+    base = kArenaBase;
     const uint32_t input = vp9 ? kInputBytesVp9 : kInputBytes;
     if (!add(Bitstream, 0, input, 1) || !add(Bitstream, 1, input, 1) || !add(Persist, 0, persistBytes(), 0))
       return false;
