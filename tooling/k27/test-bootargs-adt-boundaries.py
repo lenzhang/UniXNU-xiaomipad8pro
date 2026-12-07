@@ -427,13 +427,14 @@ class KextChecks(unittest.TestCase):
             'NativeUfs/NativeUfs.cpp': ('data-persist', 'native-ufs-root-part'),
             'NativeRamBlock/NativeRamBlock.cpp': ('data-store-replace', 'data-store-flatten'),
             'PianoPower/PianoPower.cpp': ('piano-power-b4pd',),
-            'PianoA830/adreno830/A830GpuTier.h': ('piano-gpu-tier',),
+            # PianoA830 is checked as a linked family below; its piano-gpu-tier reader (A830GpuTier.h) is deleted (IMPL-WP3).
             'PianoDwc3/PianoDwc3.cpp': (*ba.MERGED_READERS['pianousb-shell'],
                                        *ba.MERGED_READERS['piano-usbnet-address']),
             'PianoSensors/PianoSensors.cpp': ('piano-rotate', 'piano-rotate-test'),
             'PianoBacklight/PianoBacklight.cpp': ba.MERGED_READERS['piano-brightness-sync'],
             'NativeGopDisplay/NativeGopDisplay.cpp': sorted(ba.ADT_DISPLAY_KEYS),
         }
+        self.assertIn('PianoA830', names)
         for path, keys in sources.items():
             self.assertIn(path.split('/')[0], names)
             source = (ROOT / 'package' / path).read_text(encoding='utf-8')
