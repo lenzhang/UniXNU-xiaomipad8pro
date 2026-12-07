@@ -375,7 +375,6 @@ constexpr uint8_t kAmssStockSha256[32] = {
 constexpr uint8_t kAmssStockSblSha256[32] = {
   0xc0, 0xe4, 0xbb, 0x91, 0x7b, 0x29, 0x79, 0xf5, 0x77, 0x90, 0x92, 0x28, 0x60, 0xaa, 0x01, 0xa5,
   0x2c, 0xa7, 0x77, 0x2d, 0xb6, 0x2e, 0x0f, 0x95, 0x97, 0xe0, 0xbd, 0x56, 0xff, 0x79, 0xd7, 0x08};
-constexpr uint32_t kDmaWindowBytes = 24u << 20;   // the boot loader, the segments, the vector table and the MHI contexts
 
 // ======================================================== level 5: the MHI channels, QRTR, and the WLAN firmware's QMI service
 // The MHI register block's remaining offsets (the MHI specification's names, as both the mainline host and the vendor host use
@@ -520,8 +519,7 @@ constexpr uint32_t kWbmIdleLinkHp = 0x30b8, kWbmSwReleaseHp = 0x3010, kWbm0Relea
 constexpr uint32_t kCeDstRingHp = 0x400, kCeDstStatusRingHp = 0x408;
 
 // Level 5's own sizes: the IPC router's buffers, the firmware's memory regions and the QMI message buffer all come out of the same
-// arena as level 4's image, so the window is larger when level 5 runs (piano-wifi-dma, default 24 MiB at level 4, 64 at level 5).
-constexpr uint32_t kDmaWindowBytesL5 = 64u << 20;
+// arena as level 4's image. WifiDmaLayout.h sizes the window for the enabled rings and firmware staging.
 // The 32-bit question (wifi.md section 10.11): the chip's own driver gives it 36-bit addresses for the firmware's regions but
 // 32-bit ones for the data rings. Since the arena can come from any managed bank, piano-wifi-iova=1 gives
 // stream 0x1401 a translating context bank whose window starts

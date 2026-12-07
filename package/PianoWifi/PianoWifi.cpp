@@ -39,7 +39,7 @@
 // CLK_OFF as running), piano-wifi-smmu=0 / piano-wifi-cmddb=0 (skip those reads), piano-wifi-gen=N (the target link speed, default
 // 2), piano-wifi-physeq=0 (only the PHY sequence's frame writes), piano-wifi-rcg=0 (leave the aux/rchng sources alone),
 // piano-wifi-blind=1 (vote a rail whose PMIC state could not be read), piano-wifi-release=1 (on a failure withdraw the enable of
-// the rails this driver enabled), piano-wifi-stop=N (return after step N), piano-wifi-dma=M (the DMA window in MiB, default 24),
+// the rails this driver enabled), piano-wifi-stop=N (return after step N), piano-wifi-dma=M (override the computed DMA window in MiB),
 // piano-wifi-fwtimeout=MS (the deadline of each MHI phase, default 20000), piano-wifi-qmitimeout=MS (the deadline of each level 5
 // step, default 10000), piano-wifi-iova=1 (give the endpoint's stream a translating context bank whose 32-bit window maps the DMA
 // window so the firmware's data rings always get 32-bit addresses), piano-wifi-mode=1 (level 5 also sends the firmware's options,
@@ -102,6 +102,7 @@
 #include "WifiChannels.h"
 #include "WifiConnMonitor.h"
 #include "WifiDp.h"
+#include "WifiDmaLayout.h"
 #include "WifiFirmware.h"
 #include "WifiLink.h"
 #include "WifiLinkQuality.h"
@@ -216,10 +217,8 @@ void readArgs()
   gArgs.release = bootArg("piano-wifi-release", 0);
   gArgs.stop = bootArg("piano-wifi-stop", 0);
   gRpmhIrqOnly = bootArg(PIANO_RPMH_IRQ_ONLY_ARG, 1);
-  // Level 5 needs the firmware's regions, the two microcodes and the router's buffers in the same window as level 4's image.
-  const uint32_t dmaDefault = (gArgs.level >= 5 ? kDmaWindowBytesL5 : kDmaWindowBytes) >> 20;
-  gArgs.dmaMib = bootArg("piano-wifi-dma", dmaDefault);
-  if (gArgs.dmaMib < 12 || gArgs.dmaMib > 96) gArgs.dmaMib = dmaDefault;
+  gArgs.dmaMib = bootArg("piano-wifi-dma", 0);
+  if (gArgs.dmaMib < 12 || gArgs.dmaMib > 96) gArgs.dmaMib = 0;
   gArgs.dmaMib &= ~1u;   // whole 2 MiB blocks: the window's own mapping (piano-wifi-iova) maps it in blocks of that size
   gArgs.fwTimeoutMs = bootArg("piano-wifi-fwtimeout", 20000);
   if (gArgs.fwTimeoutMs < 1000 || gArgs.fwTimeoutMs > 60000) gArgs.fwTimeoutMs = 20000;
@@ -1648,15 +1647,15 @@ void cleanToPoc(const void *start, size_t length)
   dsb();
 }
 
-bool dmaWindow()
+bool dmaWindow(uint32_t bytes)
 {
   if (gArena.va) return true;
-  const uint64_t bytes = uint64_t(gArgs.dmaMib) << 20;
+  if (!bytes) return false;
   IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
       kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes,
       0x0000000fffe00000ull);   // 36-bit firmware addresses and 2 MiB SMMU blocks
   if (!buffer) {
-    note("dma: no %llu MiB contiguous below 2^36", (unsigned long long)gArgs.dmaMib);
+    note("dma: no %u MiB contiguous below 2^36", bytes >> 20);
     return false;
   }
   if (buffer->prepare() != kIOReturnSuccess) {
@@ -1672,7 +1671,7 @@ bool dmaWindow()
   });
   const uint64_t pa = run.base;
   uint8_t *cached = static_cast<uint8_t *>(buffer->getBytesNoCopy());
-  if (!cached || !run.covers(bytes, 1ull << 36) || !pianoram::rangeManaged(pa, bytes)) {
+  if (!cached || (pa & (kIovaBlockBytes - 1)) || !run.covers(bytes, 1ull << 36) || !pianoram::rangeManaged(pa, bytes)) {
     buffer->complete();
     buffer->release();
     note("dma: the window is not usable (pa %#llx contiguous %llu)", (unsigned long long)pa, (unsigned long long)run.bytes);
@@ -1680,21 +1679,23 @@ bool dmaWindow()
   }
   bzero(cached, size_t(bytes));
   cleanToPoc(cached, size_t(bytes));
-  gDmaMap = buffer->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-  uint8_t *va = gDmaMap ? reinterpret_cast<uint8_t *>(gDmaMap->getVirtualAddress()) : nullptr;
+  IOMemoryMap *map = buffer->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+  uint8_t *va = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
   if (!va) {
+    if (map) map->release();
     buffer->complete();
     buffer->release();
     note("dma: no write-combined mapping of the window");
     return false;
   }
+  gDmaMap = map;
   gDmaBuffer = buffer;
   gDmaPa = pa;
   // piano-wifi-iova=1: the chip's addresses are the 32-bit window's, which the SMMU translates to this range (iovaWindow()
   // below, called once stream 0x1401 has its bank); otherwise they are physical, which only works while the stream bypasses.
   arenaInit(gArena, va, gArgs.iova ? uint64_t(kIovaWindowBase) : pa, uint32_t(bytes));
-  note("dma: %llu MiB at %#llx (write-combined mapping %p), the endpoint's addresses are %s",
-       (unsigned long long)gArgs.dmaMib, (unsigned long long)pa, va,
+  note("dma: %u MiB at %#llx (write-combined mapping %p), the endpoint's addresses are %s",
+       bytes >> 20, (unsigned long long)pa, va,
        gArgs.iova ? "this window's 32-bit addresses (stream 0x1401 translates)" : "physical (stream 0x1401 bypasses)");
   return true;
 }
@@ -1716,7 +1717,7 @@ bool iovaWindow()
     return false;
   }
   const unsigned outputBits = iova::kPaBits[gIovaPlan.pasize];
-  const uint32_t bytes = gArgs.dmaMib << 20;
+  const uint32_t bytes = gArena.bytes;
   if (!pianoram::PaGate::fits(gDmaPa, bytes, outputBits)) {
     note("iova: the DMA window exceeds the bank's %u-bit output", outputBits);
     return false;
@@ -1743,7 +1744,7 @@ bool iovaWindow()
   if (!iova::buildWindow(window, words, words + 512, tablePa, gDmaPa, bytes, kIovaWindowBase)) {
     table->complete();
     table->release();
-    note("iova: the window (%#x + %u MiB over %#llx) does not fit the rule", kIovaWindowBase, gArgs.dmaMib,
+    note("iova: the window (%#x + %u MiB over %#llx) does not fit the rule", kIovaWindowBase, bytes >> 20,
          (unsigned long long)gDmaPa);
     return false;
   }
@@ -2478,9 +2479,8 @@ struct FirmwarePlan {
   int rc = 0;
 };
 
-// The image straight from the tablet's own modem_a into the DMA window: the boot loader into its buffer, each 512 KiB segment into
-// its own, then the BHIe vector table. The file is never held whole in the heap and nothing of it is logged.
-bool loadFirmware(FirmwarePlan &plan)
+// Read the firmware layout before attaching the DMA window so the segment and microcode sizes enter its budget.
+bool inspectFirmware(FirmwarePlan &plan)
 {
   plan.rc = piano_wifi_firmware_open(&plan.partition);
   if (plan.rc) {
@@ -2503,11 +2503,17 @@ bool loadFirmware(FirmwarePlan &plan)
   note("firmware: %s/%s on %s, %u bytes: boot loader %u bytes, %s image %u bytes at %u", plan.directory, kAmssName,
        plan.partition, plan.bytes, plan.layout.sblBytes, plan.layout.split ? "a second ELF" : "the whole file",
        plan.layout.imageBytes, plan.layout.imageOffset);
-  plan.segments = (plan.layout.imageBytes + kMhiSegBytes - 1) / kMhiSegBytes;
+  plan.segments = uint32_t((uint64_t(plan.layout.imageBytes) + kMhiSegBytes - 1) / kMhiSegBytes);
   if (plan.segments > kMhiMaxSegments) {
     note("firmware: %u segments of 512 KiB is more than the %u this driver plans for", plan.segments, kMhiMaxSegments);
     return false;
   }
+  return true;
+}
+
+// Read directly into the already-sized DMA window.
+bool loadFirmware(FirmwarePlan &plan)
+{
   uint8_t *sbl = arenaAlloc(gArena, kMhiSblBytes, &plan.sblBus);
   if (!sbl) return note("firmware: the DMA window has no room for the boot loader"), false;
   if (piano_wifi_firmware_read(kAmssName, plan.layout.sblOffset, sbl, plan.layout.sblBytes))
@@ -2582,6 +2588,30 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   noteIdentity("at the start", boot);
   if (gCompletion.expired) return kErrCompletionTimeout;
   FirmwarePlan plan;
+  if (!inspectFirmware(plan)) {
+    piano_wifi_firmware_close();
+    safeOff(gHw, power, opt);
+    return -2;
+  }
+  DmaConfig dma;
+  dma.level = gArgs.level;
+  dma.imageSegments = plan.segments;
+  dma.crashDump = gArgs.rddm;
+  dma.msiSink = gArgs.msi;
+  dma.mode = gArgs.mode;
+  dma.rx = gArgs.l6pre & kPreRxRings;
+  dma.dp = gArgs.l8 & kL8Rings;
+  dma.reoPool = gArgs.reoPool;
+  if (dma.level >= 5) {
+    (void)piano_wifi_firmware_stat(kM3Name, &dma.phyBytes, nullptr);
+    (void)piano_wifi_firmware_stat(kAuxUcName, &dma.auxBytes, nullptr);
+  }
+  const uint32_t bytes = gArgs.dmaMib ? gArgs.dmaMib << 20 : dmaWindowBytes(dma);
+  if (!dmaWindow(bytes) || (gArgs.iova && !gIovaTable && !iovaWindow())) {
+    note("level 4: no usable DMA window (%u MiB); no buffer addresses were given to the endpoint", bytes >> 20);
+    piano_wifi_firmware_close();
+    return -12;
+  }
   if (!loadFirmware(plan)) {
     piano_wifi_firmware_close();
     safeOff(gHw, power, opt);
@@ -9104,7 +9134,7 @@ bool PianoWifi::start(IOService *provider)
        gArgs.level, gArgs.spmi, gArgs.smmu, gArgs.cmddb, gArgs.hwcg, gArgs.delay, gArgs.repeat, gArgs.samples, kEndpointVendor,
        kEndpointDevice, (unsigned long long)kParf);
   if (gArgs.level >= 2)
-    note("levels: 1 survey, 2 power, 3 link%s%s%s (gen %u, physeq %u, rcg %u, blind %u, release %u, stop %u, dma %u MiB, "
+    note("levels: 1 survey, 2 power, 3 link%s%s%s (gen %u, physeq %u, rcg %u, blind %u, release %u, stop %u, dma override %u MiB, "
          "phase timeout %u ms, qmi timeout %u ms, iova %u, mode %u, shadow %u, wmi timeout %u ms, scan wait %u ms, band %u, "
          "bssid %u)",
          gArgs.level >= 4 ? ", 4 MHI firmware" : "", gArgs.level >= 5 ? ", 5 QMI" : "",
@@ -9577,22 +9607,6 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
     note("level 4: PERST# retrained to L0 in %u ms, Gen%u x%u; endpoint %08x, BAR0 %08x",
          link.linkMs, (link.linkStatus >> 16) & 0xfu, (link.linkStatus >> 20) & 0x3fu, link.endpointId, link.barValue);
     if (stopAsked()) return kPassEnd;
-  }
-  if (!dmaWindow()) {
-    stage(-400, "level 4: no DMA window; nothing was given to the endpoint");
-    chipPowerOff(power, opt);
-    e.failed = true;
-    return kPassUnmap;
-  }
-  static bool iovaReady;   // the window's translation, once (a restart keeps it)
-  if (gArgs.iova && !iovaReady) {
-    if (!iovaWindow()) {
-      stage(-400, "level 4: the window's 32-bit addresses were not set up; nothing was given to the endpoint");
-      chipPowerOff(power, opt);
-      e.failed = true;
-      return kPassUnmap;
-    }
-    iovaReady = true;
   }
   levelBegin(4, gArgs.deadlineMs);
   rc = level4(link, power, opt);
