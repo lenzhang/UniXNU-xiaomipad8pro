@@ -1031,9 +1031,45 @@ int main()
           a.associationProfileData.psk_len == 13 && std::memcmp(a.associationProfileData.ssid, "test", 4) == 0);
     CHECK(a.associationHeaderValid && a.associationHeader0 == 1 && a.associationHeader8 == 1 &&
           a.associationHeaderC == 0x08 && a.associationCredentialLength == 13 && a.associationCredentialCipher == 10);
-    for (uint32_t f : {0x02u, 0x08u, 0x10u, 0x40u}) { r.wpaFlags = f; CHECK(r.associate().error == 0); }
+    for (uint32_t f : {0x02u, 0x08u, 0x10u}) {   // the other keyed encodings, the PSK-SHA256 variant included, stay WPA2-PSK
+      r.wpaFlags = f;
+      a = r.associate();
+      CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.security == PianoWifiSecWpa2Psk);
+    }
+    // The menu's WPA3 request (ledger 18): the 656-byte record's header words read back as version 1, mode 2, selector 1
+    // and the upper-auth SAE variant 0x40 (the decoded 27.3 bit field), its credential a cipher-10 passphrase. It becomes
+    // the wpa3-sae profile: the passphrase's bytes as given, valid at the level-7 boundary, which gates it on piano-wifi-sae.
+    const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    r.wpaFlags = 0x40;
+    a = r.associate(sizeof(AssociateRequest27), 10, 13);
+    CHECK(a.error == 0 && a.associationProfile && a.associationLayout == 656 && a.associationProblem == kAssociateProblemNone);
+    CHECK(a.associationHeaderValid && a.associationHeader0 == 1 && a.associationHeader4 == 2 && a.associationHeader8 == 1 &&
+          a.associationHeaderC == 0x40 && a.associationCredentialLength == 13 && a.associationCredentialCipher == 10);
+    CHECK(a.associationProfileData.magic == PIANO_WIFI_PROFILE_MAGIC &&
+          a.associationProfileData.version == PIANO_WIFI_PROFILE_VERSION && a.associationProfileData.security == PianoWifiSecSae &&
+          a.associationProfileData.ssid_len == 4 && std::memcmp(a.associationProfileData.ssid, "test", 4) == 0 &&
+          a.associationProfileData.psk_len == 13 && std::memcmp(a.associationProfileData.psk, "abcdefghijklm", 13) == 0);
+    CHECK(a.associationProfileData.flags == PianoWifiProfileBssid &&
+          std::memcmp(a.associationProfileData.bssid, bssid, sizeof bssid) == 0);
+    CHECK(piano_wifi_profile_problem(&a.associationProfileData, sizeof a.associationProfileData) == nullptr &&
+          std::strcmp(piano_wifi_security_name(a.associationProfileData.security), "WPA3-SAE") == 0);
+    // the SAE variant with a derived PMK (cipher 6): refused by the profile's rule, a raw PSK being the WPA2 credential
+    // (which form the 27.3 menu hands for a WPA3 network is the tablet capture's to settle; the refusal names the words)
+    a = r.associate(sizeof(AssociateRequest27), 6, 32);
+    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemProfile &&
+          a.associationHeaderC == 0x40 && a.associationCredentialCipher == 6);
+    a = r.associate(sizeof(AssociateRequest27), 10, 0);   // the SAE bit without a credential: an open request with a flag
+    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemAuth);
+    r.wpaFlags = 0x48;   // WPA2_PSK and SAE together is none of the known encodings: refused as before, not guessed at
+    a = r.associate();
+    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemAuth &&
+          a.associationHeaderC == 0x48);
     r.wpaFlags = 0x00; CHECK(r.associate().error != 0);   // a keyed request without an upper-auth bit is refused
     r.wpaFlags = 0x08;
+    (void)r.associate(sizeof(AssociateRequestLegacy), 10, 13);   // the legacy record's word is another encoding:
+    r.put16(8, 0x40);                                            // its 0x40 stays a WPA2-PSK request
+    a = r.ask(true, kAssociate, sizeof(AssociateRequestLegacy));
+    CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.security == PianoWifiSecWpa2Psk);
     a = r.associate(sizeof(AssociateRequestLegacy), 10, 8);
     CHECK(a.error == 0 && a.associationProfile && a.associationLayout == 592 && a.associationProfileData.psk_len == 8);
     a = r.associate(sizeof(AssociateRequest27), 6, 32);

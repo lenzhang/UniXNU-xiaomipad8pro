@@ -292,6 +292,12 @@ static_assert(sizeof(AssociateRequestLegacy) == 592 && offsetof(AssociateRequest
 static_assert(sizeof(AssociateRequest27) == 656 && offsetof(AssociateRequest27, network) == 0x10,
               "modern association layout");
 
+// The upper authentication word of a keyed 27.3 request (the decoded bit field, 20261116-wifi-re/JOIN.md:118): WPA 0x1,
+// WPA_PSK 0x2, WPA2 0x4, WPA2_PSK 0x8, then the SHA256/SAE variants 0x10 and 0x40.  Only 0x40, the SAE variant, is a
+// WPA3-SAE join: it becomes the wpa3-sae profile, which takes the passphrase (cipher 10); the profile rule refuses a raw
+// PSK in it.  0x10, the PSK-SHA256 variant, stays a WPA2-PSK profile: its lane stays behind piano-wifi-sae.
+constexpr uint32_t kAuthUpperSae = 0x40;
+
 enum : uint32_t {
   kAssociateProblemNone = 0,
   kAssociateProblemLayout,
@@ -1036,7 +1042,10 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   // request without one of them and an open request with any.
   const uint32_t selector = layout == sizeof(AssociateRequest27) ? a.associationHeader8 : uint32_t(wire.legacy.auth_lower);
   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
-  const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40;
+  const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == kAuthUpperSae;
+  // The SAE variant names a WPA3-SAE join in the 27.3 record alone: the legacy record's word is another encoding (its
+  // WPA2-Personal is 0x10), so the same value there stays what it was, a WPA2-PSK request.
+  const bool sae = layout == sizeof(AssociateRequest27) && flags == kAuthUpperSae;
   if (selector != 1 || (network->key_length ? !wpa2Flags : flags != 0)) {
     associateProblem(a, kAssociateProblemAuth, layout);
     zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
@@ -1061,7 +1070,9 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   piano_wifi_profile &p = a.associationProfileData;
   p.magic = PIANO_WIFI_PROFILE_MAGIC;
   p.version = PIANO_WIFI_PROFILE_VERSION;
-  p.security = network->key_length ? PianoWifiSecWpa2Psk : PianoWifiSecOpen;
+  // The menu's SAE request becomes the WPA3-SAE profile, the lane piano-wifi-sae gates at the level-7 boundary; the profile
+  // rule below refuses a derived PMK in it (a raw PSK is the WPA2 credential). Every other keyed request stays WPA2-PSK.
+  p.security = !network->key_length ? PianoWifiSecOpen : sae ? PianoWifiSecSae : PianoWifiSecWpa2Psk;
   p.ssid_len = uint8_t(network->ssid_length);
   for (uint32_t i = 0; i < network->ssid_length; ++i) p.ssid[i] = network->ssid[i];
   bool bssid = false;
