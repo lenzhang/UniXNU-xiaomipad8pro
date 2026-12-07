@@ -100,8 +100,8 @@ class Layout:
 
     def text_room(self, kld, start, reserved):
         """The reference kernel only estimates the series of the day. Pages the kept kexts leave below
-        the estimate go to the kernel's __TEXT_EXEC, which ends at __KLD either way, so a series that
-        outgrew reference + GROWTH still links (2026-12-08: 0xad0000 against 0xabc000 + 0x10000)."""
+        the estimate go to the kernel's __TEXT_EXEC: its window ends at __KLD either way, so a series
+        that outgrew reference + GROWTH still links (2026-12-08: 0xad0000 against 0xabc000 + 0x10000)."""
         lowest = max([self.top['__TEXT_EXEC'][0],
                       *(round_page(high) for low, high, kext in self.retained if low < kld)])
         if start > lowest:
