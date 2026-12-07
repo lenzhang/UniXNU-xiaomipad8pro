@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoMemory.h"
-#include "A830GpuTier.h"
 #include "NativeAdrenoMeter.h"
 /* Where a call that never returns is stuck: the free/unmap/release path stores a stage number here, the board page shows it. */
 extern "C" {volatile uint32_t native_adreno_trace_stage;}
@@ -580,215 +579,6 @@ IOReturn NativeAdrenoMemory::reservePoolBestEffort(unsigned bits,uint32_t mib,ui
     if(write_combined && !pool.write_combined)native_adreno_pool_wc=(uint32_t)writeCombinePool()|1u<<31;
     return kIOReturnSuccess;
 }
-/* The BO and each published CPU descriptor own a reference. The tier lock
- * protects the count and makes the last drop and slab giveback one operation. */
-struct NativeAdrenoTierBacking {
-    NativeAdrenoPhysicalSpan *spans;
-    unsigned count;
-    unsigned references;
-};
-namespace {
-constexpr unsigned TierMaxSpans=64;
-struct GpuTier {
-    a830tier::Tier slabs;
-    a830tier::Run runs[a830tier::kMaxRuns];
-    unsigned mode=0,active=0,count=0,stage=1;
-    /* machdep.piano_gpu_tier_pool2=3: allocateTier reads this per allocation (atomic; the sysctl writes it under the tier lock)
-     * and hands it to slabs.alloc as pool2First. */
-    unsigned pool2First=0;
-    a830tier::LoadInfo info;
-    uint64_t refusals=0,allocations=0;
-    uint64_t requests[NativeAdrenoTierRequestCount]={};
-    const char *state="off";
-};
-GpuTier gpuTier;
-#ifdef ADRENO830_HOST_TEST
-std::mutex tierLock;
-using TierLocked=std::lock_guard<std::mutex>;
-#else
-IOLock *tierLock;
-struct TierLocked {
-    IOLock *lock;
-    explicit TierLocked(IOLock *l):lock(l) {IOLockLock(lock);}
-    ~TierLocked() {IOLockUnlock(lock);}
-};
-#endif
-bool tierOwnsPhysical(uint64_t physical)
-{
-    // The qualified runs are immutable after publication, including when all slabs are allocated (both pools).
-    return a830tier::poolOf(physical) &&
-        __atomic_load_n(&gpuTier.active,__ATOMIC_ACQUIRE) && gpuTier.slabs.owns(physical);
-}
-}
-
-a830tier::Parse NativeAdrenoMemory::configureTier(unsigned mode,const uint8_t *property,size_t length,
-    uint64_t xnuBase,uint64_t xnuSize,unsigned stage)
-{
-    using namespace a830tier;
-    if (mode != 1 && mode != 2) return Parse::absent;
-#ifndef ADRENO830_HOST_TEST
-    IOLock *lock=IOLockAlloc();
-    if (!lock) return Parse::absent;
-    __atomic_store_n(&tierLock,lock,__ATOMIC_RELEASE);
-#endif
-    TierLocked locked(tierLock);
-    __atomic_store_n(&gpuTier.active,0u,__ATOMIC_RELEASE);
-    gpuTier.mode=mode;
-    __atomic_store_n(&gpuTier.pool2First,0u,__ATOMIC_RELEASE);
-    gpuTier.slabs=Tier();
-    gpuTier.refusals=gpuTier.allocations=0;
-    for(auto &count:gpuTier.requests)__atomic_store_n(&count,0ull,__ATOMIC_RELAXED);
-    gpuTier.stage=stage;
-    const Parse result=loadRuns(property,length,xnuBase,xnuSize,gpuTier.runs,gpuTier.count,stage,&gpuTier.info);
-    gpuTier.state=result!=Parse::ok?parseName(result):gpuTier.count?"pending":"empty";
-    return result;
-}
-
-void NativeAdrenoMemory::qualifyTier(unsigned bits,bool wc,bool cached_coherent,
-    a830tier::Tier::ProbeFn probe,void *ctx,a830tier::Tier::LineFn line,const a830tier::SlabHooks *hooks)
-{
-#ifndef ADRENO830_HOST_TEST
-    if (!__atomic_load_n(&tierLock,__ATOMIC_ACQUIRE)) return;
-#endif
-    if (!gpuTier.count) return;
-    if (!wc || cached_coherent || !outputWidth(bits)) {
-        TierLocked locked(tierLock);
-        gpuTier.state=cached_coherent?"cached-coherent":!wc?"write-combine-disabled":"output-width";
-        return;
-    }
-    // Keep the tier closed throughout the probe, which can sleep waiting for the CP.
-    a830tier::Tier checked;
-    checked.init(gpuTier.runs,gpuTier.count,UINT64_C(1)<<bits,probe,ctx,line,hooks);
-    TierLocked locked(tierLock);
-    gpuTier.slabs=checked;
-    gpuTier.state=checked.totalBytes()?"ready":"closed";
-    __atomic_store_n(&gpuTier.active,checked.totalBytes()?gpuTier.mode:0u,__ATOMIC_RELEASE);
-}
-
-NativeAdrenoTierStats NativeAdrenoMemory::tierStats()
-{
-#ifndef ADRENO830_HOST_TEST
-    if (!__atomic_load_n(&tierLock,__ATOMIC_ACQUIRE)) return {"off",0,0,0,0,0,0,0,0,0,{},1,0,0,0,0,0,nullptr,0,0,0,0,0,0,0};
-#endif
-    TierLocked locked(tierLock);
-    unsigned passed=0,pass_mask=0;
-    for (unsigned i=0;i<gpuTier.slabs.runs();++i) {
-        if (gpuTier.slabs.runPassed(i)) {
-            ++passed;
-            pass_mask|=1u<<i;
-        }
-    }
-    const uint64_t free=gpuTier.slabs.freeBytes();
-    const auto &t=gpuTier.slabs;
-    NativeAdrenoTierStats stats={gpuTier.state,gpuTier.mode,gpuTier.count,t.runs(),passed,pass_mask,free,
-        t.totalBytes()-free,gpuTier.refusals,gpuTier.allocations,{},
-        gpuTier.stage,t.pool2Runs(),t.pool2Open(),gpuTier.info.pool2Records,gpuTier.info.pool2StageSkipped,
-        gpuTier.info.pool2Refused,gpuTier.info.pool2Why,t.pool2TotalBytes(),t.pool2FreeBytes(),t.badSlabs(),t.canaryHits(),
-        t.virginSlabs(),t.scans(),__atomic_load_n(&gpuTier.pool2First,__ATOMIC_RELAXED)};
-    for(unsigned i=0;i<NativeAdrenoTierRequestCount;++i)
-        stats.requests[i]=__atomic_load_n(&gpuTier.requests[i],__ATOMIC_RELAXED);
-    return stats;
-}
-
-int NativeAdrenoMemory::tierPool2(int op)
-{
-#ifndef ADRENO830_HOST_TEST
-    if (!__atomic_load_n(&tierLock,__ATOMIC_ACQUIRE)) return -1;
-#endif
-    TierLocked locked(tierLock);
-    if (!__atomic_load_n(&gpuTier.active,__ATOMIC_ACQUIRE) || !gpuTier.slabs.pool2Runs()) return -1;
-    switch (op) {
-    case 0: return gpuTier.slabs.setPool2Open(false)?0:-1;
-    case 1:
-        if (!gpuTier.slabs.setPool2Open(true)) return -1;
-        __atomic_store_n(&gpuTier.pool2First,0u,__ATOMIC_RELEASE);   /* 1 is today's order: region1 first */
-        return 0;
-    case 2: return int(gpuTier.slabs.scanCanaries());
-    case 3:
-        /* Pool 2 first: a closed pool 2 is opened (refused after a canary hit); the order alone changes nothing else. */
-        if (!gpuTier.slabs.pool2Open() && !gpuTier.slabs.setPool2Open(true)) return -1;
-        __atomic_store_n(&gpuTier.pool2First,1u,__ATOMIC_RELEASE);
-        return 0;
-    default: return -1;
-    }
-}
-
-void NativeAdrenoMemory::noteTierRequest(NativeAdrenoTierRequest request)
-{
-    if(__atomic_load_n(&gpuTier.active,__ATOMIC_RELAXED))
-        __atomic_fetch_add(&gpuTier.requests[request],1ull,__ATOMIC_RELAXED);
-}
-
-bool NativeAdrenoMemory::tierEligible(size_t bytes)
-{
-    return a830tier::eligible(__atomic_load_n(&gpuTier.active,__ATOMIC_ACQUIRE),bytes);
-}
-
-IOReturn NativeAdrenoMemory::allocateTier(size_t bytes,unsigned bits)
-{
-    using namespace a830tier;
-    if (!tierEligible(bytes)) return kIOReturnNoResources;
-    if (backed() || spans_ || quarantined_) return kIOReturnBusy;
-    if (!bytes || (bytes & (kPage-1)) || bytes>NativeAdrenoMemoryMaxBytes || !outputWidth(bits))
-        return kIOReturnBadArgument;
-    a830tier::Span pieces[TierMaxSpans];
-    TierLocked locked(tierLock);
-    const unsigned count=gpuTier.slabs.alloc(bytes,pieces,TierMaxSpans,UINT64_C(1)<<bits,
-        __atomic_load_n(&gpuTier.pool2First,__ATOMIC_ACQUIRE)!=0);
-    if (count) {
-        auto *backing=NativeAdrenoNewMeta(NativeAdrenoTierBacking,1);
-        if (backing) {
-            spans_=NativeAdrenoNewMeta(NativeAdrenoPhysicalSpan,count);
-            if (spans_) {
-                span_count_=span_capacity_=count;
-                asPieces(pieces,count,spans_);
-                // The last slab belongs wholly to this BO. Expose only the requested bytes to both VMs.
-                spans_[count-1].bytes=bytes-spans_[count-1].offset;
-                *backing={spans_,count,1};
-                tier_backing_=backing;
-                bytes_=bytes;
-                tier_=prepared_=unzeroed_=write_combined_=true;
-                ++gpuTier.allocations;
-                return kIOReturnSuccess;
-            }
-            NativeAdrenoDeleteMeta(backing,NativeAdrenoTierBacking,1);
-        }
-        gpuTier.slabs.release(pieces,count);
-    }
-    ++gpuTier.refusals;
-    return kIOReturnNoResources;
-}
-
-NativeAdrenoTierBacking *NativeAdrenoMemory::retainTierBacking() const
-{
-    if (!tier_backing_) return nullptr;
-    TierLocked locked(tierLock);
-    if (tier_backing_->references==UINT32_MAX) return nullptr;
-    ++tier_backing_->references;
-    return tier_backing_;
-}
-
-bool NativeAdrenoMemory::releaseTierBacking(NativeAdrenoTierBacking *backing)
-{
-    if (!backing) return false;
-    {
-        TierLocked locked(tierLock);
-        if (backing->references>1) {
-            --backing->references;
-            return true;
-        }
-        a830tier::Span pieces[TierMaxSpans];
-        for (unsigned i=0;i<backing->count;++i) {
-            const auto &span=backing->spans[i];
-            pieces[i]={span.physical,a830tier::slabBytes(span.bytes)};
-        }
-        if (!gpuTier.slabs.release(pieces,backing->count)) return false;
-    }
-    NativeAdrenoDeleteMeta(backing->spans,NativeAdrenoPhysicalSpan,backing->count);
-    NativeAdrenoDeleteMeta(backing,NativeAdrenoTierBacking,1);
-    return true;
-}
-
 /* A BO from the pool: kIOReturnNoResources when the pool cannot take it (none, too small, no room: counted as fell back when the pool
  * could have held it), else what the pooled allocation returned. The pool's free list and figures: under the Memory lock. */
 IOReturn NativeAdrenoMemory::takePooled(size_t bytes,uint64_t limit,bool contiguous)
@@ -830,22 +620,6 @@ IOReturn NativeAdrenoMemory::takePooled(size_t bytes,uint64_t limit,bool contigu
 IOReturn NativeAdrenoMemory::finishPooled()
 {
     if(!unzeroed_)return kIOReturnSuccess;
-    if (tier_) {
-        for (size_t i=0;i<span_count_;++i) {
-            const auto &span=spans_[i];
-            const size_t bytes=a830tier::slabBytes(span.bytes);
-#ifdef ADRENO830_HOST_TEST
-            if (fixture.zero_physical) fixture.zero_physical(span.physical,bytes);
-#else
-            bzero_phys(span.physical,bytes);
-#endif
-        }
-#if defined(__aarch64__)
-        __asm__ volatile("dsb sy":::"memory");
-#endif
-        unzeroed_=false;
-        return kIOReturnSuccess;
-    }
 #ifdef ADRENO830_MACOS
     if(!mapping_) {   /* UniXNU-piano: cut from several extents (poolTakeMany, a write-combined pool only): each through the pool's mapping */
         for(size_t i=0;i<span_count_;++i)bzero(pool.virt+(spans_[i].physical-pool.physical),(size_t)spans_[i].bytes);
@@ -1051,9 +825,7 @@ IOReturn NativeAdrenoMemory::importTask(void *task,uint64_t address,size_t bytes
     for(size_t offset=0;offset<bytes;offset+=4096) {
         IOByteCount length=0;
         addr64_t physical=imported_->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-        const bool tierAlias=tierOwnsPhysical(physical);
-        if(tierAlias)noteTierRequest(NativeAdrenoTierImportDenied);
-        if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical || tierAlias)
+        if(!physical || (physical&4095) || length<4096 || physical>=limit || 4096>limit-physical)
             {native_adreno_import_stage=18;native_adreno_import_fail_pa=physical;native_adreno_import_fail_offset=offset;
              status=kIOReturnUnsupported;goto failed;}
         if(span_count_ && physical==spans_[span_count_-1].physical+spans_[span_count_-1].bytes)
@@ -1078,9 +850,7 @@ IOReturn NativeAdrenoMemory::importDevice(IOMemoryDescriptor *scanout,uint64_t o
     for(size_t at=0;at<bytes;at+=4096) {
         IOByteCount length=0;
         const addr64_t physical=scanout->getPhysicalSegment(offset+at,&length,kIOMemoryMapperNone);
-        const bool tierAlias=tierOwnsPhysical(physical);
-        if(tierAlias)noteTierRequest(NativeAdrenoTierImportDenied);
-        if(!physical || (physical&4095) || length<4096 || physical>UINT64_MAX-4096 || tierAlias) {
+        if(!physical || (physical&4095) || length<4096 || physical>UINT64_MAX-4096) {
             NativeAdrenoDeleteMeta(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
             spans_=nullptr;span_count_=span_capacity_=0;
             return kIOReturnUnsupported;
@@ -1117,8 +887,6 @@ bool NativeAdrenoMemory::matchesDisplayBacking(IOMemoryDescriptor *memory) const
 IOReturn NativeAdrenoMemory::makeWriteCombined()
 {
     if(display_lease_.held())return kIOReturnBusy;
-    if (tier_) return prepared_ && !unzeroed_ && !quarantined_ && !device_references_?
-        kIOReturnSuccess:kIOReturnNotReady;
     /* A VM object owns its cache attribute, including its user mappings. It was chosen before prepare(). */
     if(unmapped_)return prepared_ && !quarantined_ && write_combined_?kIOReturnSuccess:kIOReturnNotReady;
     /* A write-combined pool's BO only takes the flag (a BO cut from several of its extents has no kernel mapping). */
@@ -1137,7 +905,7 @@ IOReturn NativeAdrenoMemory::release()
     native_adreno_trace_stage=30;
     if(device_references_ || quarantined_ || display_lease_.held())return kIOReturnBusy;
     if(write_combined_ && pooled_ && pool.write_combined)write_combined_=false;   /* the pool's pages keep the attribute */
-    if(write_combined_ && !unmapped_ && !tier_) {
+    if(write_combined_ && !unmapped_) {
         /* The pages go back to the VM cacheable, as they came. */
         const IOReturn status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,false);
         if(status) {quarantined_=true;return status;}
@@ -1182,15 +950,6 @@ IOReturn NativeAdrenoMemory::release()
         for(size_t i=0;i<span_count_;++i)poolGive(size_t(spans_[i].physical-pool.physical),size_t(spans_[i].bytes));
         pooled_=false;prepared_=false;pool_offset_=0;unzeroed_=false;
     }
-    if (tier_) {
-        if (!releaseTierBacking(tier_backing_)) {
-            quarantined_=true;
-            return kIOReturnIOError;
-        }
-        tier_backing_=nullptr;
-        spans_=nullptr;   /* the shared tier backing owns this array */
-        tier_=prepared_=unzeroed_=false;
-    }
     if(accounted_) {
         __atomic_fetch_sub(unmapped_?&ownedUnmapped:&ownedMapped,bytes_,__ATOMIC_RELAXED);
         __atomic_fetch_add(&backingFrees,1ull,__ATOMIC_RELAXED);accounted_=false;
@@ -1216,7 +975,7 @@ IOReturn NativeAdrenoMemory::publishForDevice(size_t offset,size_t bytes,bool wr
 {
     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
-    if(device_ || tier_)return kIOReturnSuccess;   /* Device views are uncached, and tier BOs have no CPU view. */
+    if(device_)return kIOReturnSuccess;   /* Device views are uncached. */
     if(imported_ || (unmapped_ && !write_combined_))return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
     if(write_combined_)   /* no CPU mapping should cache these pages; if one does, reach its lines through the physical pages */
         return include_write_combined?maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean):kIOReturnSuccess;

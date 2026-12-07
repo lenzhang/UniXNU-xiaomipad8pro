@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoUserClient.h"
-#include "A830GpuTier.h"
 #include "NativeAdrenoMeter.h"
 #include "NativeAdrenoPoolBypass.h"   /* UniXNU-piano: GPU-PAGED P0b */
 #include <IOKit/IOLib.h>
@@ -382,8 +381,7 @@ NativeAdrenoMemory *NativeAdrenoUserClient::memoryForToken(uint32_t token)
 {
     if(!open_ || !token || token>entry_count_)return nullptr;
     Entry &entry=entries_[token-1];
-    return entry.used && !entry.unreleasable && entry.token==token && entry.mapping_leases && !entry.memory.tier()?
-        &entry.memory:nullptr;
+    return entry.used && !entry.unreleasable && entry.token==token && entry.mapping_leases?&entry.memory:nullptr;
 }
 uint32_t NativeAdrenoUserClient::mappingLeases(uint32_t token) const
 {
@@ -405,8 +403,6 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     params->abi_version=NativeAdrenoAbiVersion;
     params->input_bits=input_bits_;params->output_bits=output_bits_;
     params->flags=NativeAdrenoParamsHostImport;
-    if(native_adreno_wc_enabled && NativeAdrenoMemory::tierEligible(a830tier::kSlab))
-        params->flags|=NativeAdrenoParamsGpuPrivate;
     if(abi_extensions_)params->flags|=NativeAdrenoParamsSubmitManifest|NativeAdrenoParamsSubmitManifestSeed;
     params->max_bo_bytes=maxObjectBytes();   /* UniXNU-piano: the window's in macOS builds */
     return kIOReturnSuccess;
@@ -460,8 +456,6 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
         (request->contiguous>1 && !gpuPrivate))
         return ALLOC_REFUSE(Request,BoAlloc,kIOReturnBadArgument,request->bytes,request->align_log2,request->contiguous);
     if(request->bytes>limit)return ALLOC_REFUSE(Limit,BoAlloc,kIOReturnBadArgument,request->bytes,limit,window_bytes_);
-    NativeAdrenoMemory::noteTierRequest(gpuPrivate?NativeAdrenoTierPrivate:contiguous?NativeAdrenoTierContiguous:
-        request->bytes>=a830tier::kSlab?NativeAdrenoTierLegacyLarge:NativeAdrenoTierLegacySmall);
     Entry *entry=free();
     if(!entry)return ALLOC_REFUSE(Objects,BoAlloc,kIOReturnNoResources,live_,entry_count_,0);
     IOReturn status=kIOReturnNoResources;
@@ -472,14 +466,8 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     const bool bypass=NativeAdrenoPoolBypassed();
     const uint64_t p0b_began=NativeAdrenoP0bNow();
     unsigned p0b_path=NativeAdrenoPathPool;
-    const bool tryTier=gpuPrivate && native_adreno_wc_enabled && NativeAdrenoMemory::tierEligible(request->bytes);
-    if (tryTier) {
-        NativeAdrenoSubmitGuard memory(submit_,NativeAdrenoSubmitLockMemory);
-        status=entry->memory.allocateTier(size_t(request->bytes),output_bits_);
-    }
-    // A refused tier allocation goes straight to pageable XNU memory, leaving the shared BO pool available.
-    if(status==kIOReturnNoResources && bypass)NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[NativeAdrenoPathPool][4],1);
-    else if(status==kIOReturnNoResources && !tryTier) {
+    if(bypass)NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[NativeAdrenoPathPool][4],1);
+    else {
         /* The BO pool is shared by every connection: a pooled allocation runs under the Memory lock. A client with a pool reserve
          * (setReserve: every one but the render server) leaves keep_pool_ bytes of the pool free (read under the same lock, which every
          * pool allocation and release holds). */
@@ -498,7 +486,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
         /* Every BO that comes here: most never make a contiguous attempt, and what they cost in spans shows nowhere else. */
         __atomic_fetch_add(&native_adreno_meter_contig[2],1u,__ATOMIC_RELAXED);
         status=kIOReturnUnsupported;
-        const bool pageable=tryTier || NativeAdrenoMemory::unmappedUser();
+        const bool pageable=NativeAdrenoMemory::unmappedUser();
         if(!pageable && !contiguous && contiguousAllowed(request->bytes,clock)) {
             __atomic_fetch_add(&native_adreno_meter_contig[0],1u,__ATOMIC_RELAXED);
             p0b_path=NativeAdrenoPathContiguous;
@@ -519,7 +507,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     }
     /* A pooled BO's zero fill: its pages are nobody else's, so the zeros of a large BO hold up no other process's BoAlloc, BoImport or
      * BoFree (pagani-gpu-kopt bit 0; a failure releases it below, under the Memory lock). The BO is published only after this. */
-    else if(!status && (zero_outside || entry->memory.tier()))status=zeroPooled(*entry,clock);
+    else if(!status && zero_outside)status=zeroPooled(*entry,clock);
     /* User BOs are write-combined for the CPU, as the GPU maps them non-cacheable: no per-submission cache maintenance
      * (ARCHITECTURE 4.14.1). Turnip maps every BO asking kIOMapWriteCombineCache (kIOMapDefaultCache only with CachedCoherent).
      * The object's own pages (a write-combined pool's BO only takes the flag): no Memory lock either. */
@@ -561,12 +549,10 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     entry->mapped=0;entry->iova=0;entry->mapped_state=false;
     reply->handle=entry->handle;
     /* GPU-PAGED P0b: the path that backed it (a pooled BO says so itself; the attempt before it may have been another path's). */
-    if (!entry->memory.tier()) {
-        if(entry->memory.pooled())p0b_path=NativeAdrenoPathPool;
-        NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][0],1);
-        NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][1],request->bytes);
-        if(p0b_began)NativeAdrenoP0bTime(native_adreno_p0b_alloc_us[p0b_path],NativeAdrenoP0bNow()-p0b_began);
-    }
+    if(entry->memory.pooled())p0b_path=NativeAdrenoPathPool;
+    NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][0],1);
+    NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][1],request->bytes);
+    if(p0b_began)NativeAdrenoP0bTime(native_adreno_p0b_alloc_us[p0b_path],NativeAdrenoP0bNow()-p0b_began);
     return kIOReturnSuccess;
 }
 void NativeAdrenoUserClient::setScanout(const NativeAdrenoScanoutMapping *mapping)
@@ -603,7 +589,6 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
      * physical range (ARCHITECTURE 5.3.2). */
     uint64_t offset=0;
     const bool scanout=isScanoutAddress(task,request->address,request->bytes,&offset);
-    NativeAdrenoMemory::noteTierRequest(scanout?NativeAdrenoTierScanoutImport:NativeAdrenoTierHostImport);
     Entry *entry=free();
     if(!entry) {
         noteImport(kIOReturnNoResources,2,request->bytes,request->address);
@@ -1108,13 +1093,8 @@ IOReturn NativeAdrenoUserClient::cpuMap(const NativeAdrenoAbiBoCpuMap *request,
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
     /* An imported BO (and the scanout) is the caller's own memory, already mapped where it came from. */
     if(entry->memory.imported() || entry->imported)return kIOReturnUnsupported;
-    if(entry->memory.tier()) {
-        NativeAdrenoMemory::noteTierRequest(NativeAdrenoTierCpuMapDenied);
-        return kIOReturnUnsupported;
-    }
     if(entry->mapping_leases==UINT32_MAX)return kIOReturnNoResources;
     ++entry->mapping_leases;
-    NativeAdrenoMemory::noteTierRequest(NativeAdrenoTierCpuMap);
     reply->token=entry->token;reply->bytes=entry->memory.bytes();
     return kIOReturnSuccess;
 }

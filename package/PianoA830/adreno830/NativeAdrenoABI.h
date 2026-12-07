@@ -51,7 +51,7 @@ struct NativeAdrenoAbiParams {
 };
 enum {
     NativeAdrenoParamsHostImport = 1, /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
-    NativeAdrenoParamsGpuPrivate = 4, /* a qualified R1 tier accepts GPU-private BoAlloc requests */
+    NativeAdrenoParamsGpuPrivate = 4, /* retired (IMPL-WP3: no GPU tier): never advertised; a GPU-private BoAlloc request is served like an ordinary BO */
     NativeAdrenoParamsSubmitManifest = 8,      /* fixed Method 19 */
     NativeAdrenoParamsSubmitManifestSeed = 16  /* tagged Method 19 entries and Method 20 */
 };

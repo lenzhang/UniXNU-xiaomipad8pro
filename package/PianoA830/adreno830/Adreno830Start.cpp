@@ -24,7 +24,6 @@
 #include "A830Dcvs.h"
 #include "A830QualificationExitTest.h"
 #include "A830QualificationTop.h"
-#include "A830GpuTier.h"
 #include "A830Bind.h"
 #include "../../include/PianoGpuQualificationDisplay.h"
 #include "../../include/PianoGpuBattery.h"
@@ -2347,144 +2346,6 @@ IOReturn selfTestPolled(Adreno830Device *d,A830SelfTest &test,const A830SelfTest
     a830_selftest_last=report;
     return r;
 }
-#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-struct TierProbe {
-    Adreno830Device *device;
-    bool blocked=false;
-};
-// Persistent storage in case a poisoned VM retains the probe's mapping reference.
-NativeAdrenoMemory tierProbePage;
-IOMemoryDescriptor *tierProbeDescriptor;
-
-bool tierProbe(uint64_t pa,unsigned run,void *cookie)
-{
-    auto &probe=*static_cast<TierProbe *>(cookie);
-    if(probe.blocked)return false;
-    auto &d=*probe.device;
-    auto *vm=d.gpu_context.vm();
-    if(!vm)return false;
-
-    constexpr uint64_t iova=ProbeIova+0x10000;
-    constexpr uint64_t pageBytes=NativeAdrenoGmuPageBytes;
-    IOAddressRange range={pa,pageBytes};
-    IOMemoryDescriptor *descriptor=IOMemoryDescriptor::withAddressRanges(&range,1,
-        static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryTypePhysical64)|kIOMemoryMapperNone,
-        nullptr);
-    if(!descriptor)return false;
-    IOMemoryMap *view=descriptor->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapWriteCombineCache);
-    if(!view) {
-        descriptor->release();
-        return false;
-    }
-
-    // Give the two endpoints different words, including for a run consisting of a single slab.
-    const uint32_t value=0xa8300000u | (run<<12) | uint32_t((pa>>12)&0x1ff);
-    auto *word=reinterpret_cast<volatile uint32_t *>(view->getAddress());
-    *word=~value;
-    __asm__ volatile("dsb sy":::"memory");
-    (void)probeFaults(nullptr,nullptr);
-
-    uint64_t handle=0;
-    IOReturn result=tierProbePage.importDevice(descriptor,0,pageBytes);
-    const char *stage="backing";
-    if(!result) {
-        stage="map";
-        result=vm->map(&tierProbePage,0,iova,ArmSmmu4KRead|ArmSmmu4KWrite,0,2,&handle);
-    }
-    bool quiesced=true;
-    uint32_t fault=0,viewWord=0;
-    if(!result) {
-        uint32_t words[4], fence=0;
-        const size_t count=A830SelfTest::memWriteWords(iova,value,words,4);
-        stage="submit";
-        result=d.ring.submit(words,count,&fence);
-        if(!result) {
-            stage="fence";
-            result=d.fence.waitNs(fence,250000000);
-        }
-        fault=probeFaults(nullptr,nullptr);
-        if(result && (fence || d.ring.poisoned()))
-            quiesced=d.recovery.recover(A830FaultSelfTest,pa)==kIOReturnSuccess;
-        if(!result) {
-            __asm__ volatile("dsb sy":::"memory");
-            viewWord=*word;
-        }
-    }
-
-    view->release();
-    uint32_t seen=0;
-    if(!result) {
-        stage="readback";
-        seen=ml_phys_read_word_64(pa);
-        if(fault || seen!=value || viewWord!=value)result=kIOReturnIOError;
-    }
-    const IOReturn unmap=handle && quiesced?vm->unmap(handle):kIOReturnSuccess;
-    if(!quiesced || unmap || tierProbePage.release()!=kIOReturnSuccess) {
-        tierProbeDescriptor=descriptor;  // keep the descriptor alive while the VM might still reference the page
-        probe.blocked=true;
-    } else descriptor->release();
-    if(result || probe.blocked)
-        IOLog("PianoA830: gpu tier: run %u page %#llx %s result=%#x seen=%#x view=%#x expected=%#x fsr=%#x cleanup=%#x blocked=%u\n",
-            run,(unsigned long long)pa,stage,result,seen,viewWord,value,fault,unmap,probe.blocked);
-    return !result && !probe.blocked;
-}
-void tierProbeLine(const char *line,void *)
-{
-    IOLog("PianoA830: %s\n",line);
-}
-/* Pool 2 (region0, stage 3): every slab through a write-combined view (Normal WC with k27 0089, as region1 with 0077): the
- * PianoExtraRam.h address pattern in three words of every 4 KiB page, read back, then the slab zeroed and read zero. An alias,
- * a stuck bit or a foreign writer during the test fails the slab, which stays out for the boot. */
-bool tierSlabTest(uint64_t pa,void *)
-{
-    IOAddressRange range={pa,a830tier::kSlab};
-    IOMemoryDescriptor *descriptor=IOMemoryDescriptor::withAddressRanges(&range,1,
-        static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryTypePhysical64)|kIOMemoryMapperNone,
-        nullptr);
-    if(!descriptor)return false;
-    IOMemoryMap *view=descriptor->createMappingInTask(kernel_task,0,kIOMapAnywhere|kIOMapWriteCombineCache);
-    if(!view) {
-        descriptor->release();
-        return false;
-    }
-    auto *v=reinterpret_cast<volatile uint64_t *>(view->getAddress());
-    constexpr unsigned words=unsigned(a830tier::kSlab/8),pageWords=512;
-    constexpr unsigned probes[3]={0,255,511};
-    for(unsigned w=0;w<words;w+=pageWords)
-        for(unsigned p:probes)v[w+p]=pianoxram::patternAt(pa+8ull*(w+p));
-    __asm__ volatile("dsb sy":::"memory");
-    unsigned bad=0;
-    for(unsigned w=0;w<words;w+=pageWords)
-        for(unsigned p:probes)bad+=v[w+p]!=pianoxram::patternAt(pa+8ull*(w+p));
-    for(unsigned w=0;w<words;++w)v[w]=0;
-    __asm__ volatile("dsb sy":::"memory");
-    for(unsigned w=0;w<words;w+=pageWords)
-        for(unsigned p:probes)bad+=v[w+p]!=0;
-    view->release();
-    descriptor->release();
-    if(bad)IOLog("PianoA830: gpu tier: region0 slab %#llx self-test FAIL bad=%u\n",(unsigned long long)pa,bad);
-    return !bad;
-}
-/* The canary: three words per never-allocated slab, written and read through the physical copy window (no mapping, no sleep:
- * the tier lock may be held). */
-void tierCanaryArm(uint64_t pa,void *)
-{
-    for(uint64_t off:a830tier::kCanaryOffsets)ml_phys_write_double_64(pa+off,a830tier::canaryAt(pa+off));
-}
-bool tierCanaryCheck(uint64_t pa,void *)
-{
-    for(uint64_t off:a830tier::kCanaryOffsets) {
-        const uint64_t seen=ml_phys_read_double_64(pa+off);
-        if(seen!=a830tier::canaryAt(pa+off)) {
-            IOLog("PianoA830: gpu tier: region0 slab %#llx canary HIT at +%#llx seen=%#llx\n",(unsigned long long)pa,
-                  (unsigned long long)off,(unsigned long long)seen);
-            return false;
-        }
-    }
-    return true;
-}
-#endif
-
 void bindPower(Adreno830Device *d);
 IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
 {
@@ -2544,15 +2405,6 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     r=adreno830_annibale()?selfTestPolled(d,test,env,&failure):test.run(b->irq_gpu,&d->selftest,&failure);
     if(r!=kIOReturnSuccess)
         return refuse(f,failure.step,failure.reason?failure.reason:A830ReasonIrqWiring,failure.reg,failure.value,failure.expect,r);
-#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-    TierProbe tier{d};
-    a830tier::SlabHooks slabHooks;
-    slabHooks.test=tierSlabTest;slabHooks.arm=tierCanaryArm;slabHooks.check=tierCanaryCheck;
-    NativeAdrenoMemory::qualifyTier(d->gpu_context.outputBits(),native_adreno_wc_enabled,
-        b->knobs.coherent==2 || d->selftest.coherence.level>=A830CoherenceFull,tierProbe,&tier,tierProbeLine,&slabHooks);
-    if(tier.blocked)
-        return refuse(f,A830S8StepStart,A830ReasonSmmuFault,ProbeIova,0,0,kIOReturnIOError);
-#endif
     /* 112 (GPU_CC frequency-limit events), optional, only with the host lines (cx_host_irq above: otherwise refused,
      * irq_off bit 5, the GIC routes nothing). */
     adreno830_status_step(A830S8StepCxHost);

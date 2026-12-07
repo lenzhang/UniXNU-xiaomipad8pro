@@ -11,7 +11,6 @@ named like <name>; a test may instead list its sources in a comment line "host-t
 Paths starting with kits/ in that line are relative to --unixnu.
 With a UniXNU build tree (--tree, or found under --unixnu), every kernel object is also compiled with the tree's real
 XNU compile records and the archive symbols are checked (scripts/build-adreno830.py into build/host-tests/kernel).
-The two GPU tier tests use -O1 -g -fno-sanitize-recover=all, including their linked host objects.
 """
 import argparse
 import json
@@ -23,8 +22,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / 'tests'
 FLAGS = ['-O2', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined']
-TIER_FLAGS = ['-O1', '-g', *FLAGS[1:], '-fno-sanitize-recover=all']
-TIER_TESTS = {'test_a830gputier', 'test_tier_boalloc'}
 # ArmSmmu4K (the static builder) and ArmSmmu4KPaged (the on-demand tables, GPU-PAGED P0a): test_pagedvm compares them.
 SMMU_HOST = ['ArmSmmu4KContext', 'ArmSmmu4KProgram', 'ArmSmmu4KLive', 'ArmSmmu4KStreams', 'ArmSmmu4K', 'ArmSmmu4KPaged']
 CORE = ['NativeAdrenoMemory.cpp', 'NativeAdrenoSmmuMemory.cpp']
@@ -73,8 +70,6 @@ KNOWN = {
     'test_p1wire': (['NativeAdrenoMemory.cpp'], [], None, 'GPU-PAGED P1b'),
     # UniXNU-piano (2026-11-22, GPU-PAGED P0b): the pool bypass through the user client (test_userclient's fixture and doubles)
     'test_poolbypass': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'], None, 'GPU-PAGED P0b'),
-    'test_a830gputier': ([], [], None, 'RAM16G R1'),
-    'test_tier_boalloc': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'], None, 'RAM16G R1'),
     'test_timer': (['NativeAdrenoTimer.cpp'], [],
         'PASS: GMU AO counter at gmu +0x47100/+0x47104 and CP 0x8E7/0x8E8, 19 high-low-high reads (rollovers included), 12 '
         'refusals over a software counter peer', 'M6'),
@@ -156,7 +151,7 @@ class Runner:
 
     def host_objects(self, kinds, flags):
         result = []
-        suffix = '-tier-host.o' if flags == TIER_FLAGS else '-host.o'
+        suffix = '-host.o'
         for kind in kinds:
             key = (kind, tuple(flags))
             if key not in self.objects:
@@ -185,7 +180,7 @@ class Runner:
 
     def build(self, name, test, sources, kinds):
         binary = self.out / name
-        flags = TIER_FLAGS if name in TIER_TESTS else FLAGS
+        flags = FLAGS
         c_sources = [s for s in sources if s.suffix == '.c']
         cpp_sources = [s for s in sources if s.suffix == '.cpp']
         objects = self.host_objects(kinds, flags)

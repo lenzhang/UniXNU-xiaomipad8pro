@@ -54,7 +54,6 @@
 #include "Adreno830Device.h"
 #include "NativeAdrenoPublish.h"
 #include "NativeAdrenoMemory.h"
-#include "A830GpuTier.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include "NativeAdrenoPoolBypass.h"   // GPU-PAGED P0b: machdep.piano_gpu_pool_bypass, machdep.piano_gpu_paged
 #include "NativeAdrenoGpuContext.h"   // GPU-PAGED P1: NativeAdrenoGpuContextVm
@@ -2054,93 +2053,6 @@ void registerGpuPt()
   audit.oid_descr="GPU-PAGED P1: write 1 to audit the paged GPU page tables against the mappings now (EIO on a finding)";
   audit.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&audit);
 }
-int sysctlGpuTier(struct sysctl_oid *,void *,int,struct sysctl_req *req)
-{
-  if(req->newptr)return EPERM;
-  const auto tier=NativeAdrenoMemory::tierStats();
-  char line[896];
-  /* The pool-2 fields come last (piano-tier-workload's tier_stats.c reads keys, so the older fields keep their meaning). */
-  const int n=snprintf(line,sizeof line,
-      "mode=%u state=%s runs=%u checked=%u pass=%u fail=%u pass-mask=%#x free-mib=%llu used-mib=%llu refusals=%llu allocs=%llu "
-      "legacy-small=%llu legacy-large=%llu contiguous=%llu private-req=%llu host-import=%llu scanout-import=%llu "
-      "cpu-maps=%llu tier-import-denied=%llu tier-cpu-map-denied=%llu "
-      "stage=%u pool2-records=%u pool2-stage-skipped=%u pool2-refused=%u%s%s pool2-runs=%u pool2-open=%u pool2-mib=%llu "
-      "pool2-free-mib=%llu bad-slabs=%u canary-slabs=%u canary-hits=%u canary-scans=%u order=%s pool2-used-mib=%llu",
-      tier.mode,tier.state,tier.runs,tier.tested,tier.passed,tier.tested-tier.passed,tier.pass_mask,
-      (unsigned long long)(tier.free_bytes>>20),(unsigned long long)(tier.used_bytes>>20),
-      (unsigned long long)tier.refusals,(unsigned long long)tier.allocations,
-      (unsigned long long)tier.requests[NativeAdrenoTierLegacySmall],(unsigned long long)tier.requests[NativeAdrenoTierLegacyLarge],
-      (unsigned long long)tier.requests[NativeAdrenoTierContiguous],(unsigned long long)tier.requests[NativeAdrenoTierPrivate],
-      (unsigned long long)tier.requests[NativeAdrenoTierHostImport],(unsigned long long)tier.requests[NativeAdrenoTierScanoutImport],
-      (unsigned long long)tier.requests[NativeAdrenoTierCpuMap],(unsigned long long)tier.requests[NativeAdrenoTierImportDenied],
-      (unsigned long long)tier.requests[NativeAdrenoTierCpuMapDenied],
-      tier.stage,tier.pool2_records,tier.pool2_stage_skipped,tier.pool2_refused,tier.pool2_why?" pool2-why=":"",
-      tier.pool2_why?tier.pool2_why:"",tier.pool2_runs,tier.pool2_open,(unsigned long long)(tier.pool2_total_bytes>>20),
-      (unsigned long long)(tier.pool2_free_bytes>>20),tier.bad_slabs,tier.virgin_slabs,tier.canary_hits,tier.scans,
-      tier.pool2_first?"p2":"r1",
-      (unsigned long long)((tier.pool2_total_bytes-tier.pool2_free_bytes)>>20));
-  if(n<0 || size_t(n)>=sizeof line)return EIO;
-  return SYSCTL_OUT(req,line,size_t(n)+1);
-}
-/* machdep.piano_gpu_tier_pool2: read 1 open / 0 closed / 3 open with the pool-2-first order / -1 none; write 0 close, 1 open
- * (refused after a canary hit) and the region1-first order, 2 scan the canaries of never-allocated slabs now (EIO on a hit: the
- * slab is quarantined and pool 2 closed), 3 the pool-2-first order (new tier allocations try pool 2 before region1; opens pool 2,
- * refused after a canary hit). */
-int sysctlGpuTierPool2(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
-{
-  const auto tier=NativeAdrenoMemory::tierStats();
-  int value=tier.pool2_runs?(tier.pool2_first?(tier.pool2_open?3:0):int(tier.pool2_open)):-1;
-  const int error=sysctl_handle_int(oidp,&value,0,req);
-  if(error || !req->newptr)return error;
-  if(value<0 || value>3)return EINVAL;
-  const int r=NativeAdrenoMemory::tierPool2(value);
-  if(r<0)return EPERM;
-  if(value==1 || value==3)
-    piano_a830_note("gpu tier: allocation order %s (machdep.piano_gpu_tier_pool2=%d)",value==3?"pool2-first":"region1-first",value);
-  if(value==2 && r>0) {
-    piano_a830_note("gpu tier: region0 canary scan: %d hits, pool 2 closed",r);
-    return EIO;
-  }
-  return 0;
-}
-void registerGpuTier()
-{
-  static struct sysctl_oid pool2;
-  pool2.oid_parent=&sysctl__machdep_children;pool2.oid_number=OID_AUTO;
-  pool2.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  pool2.oid_name="piano_gpu_tier_pool2";pool2.oid_handler=sysctlGpuTierPool2;pool2.oid_fmt="I";
-  pool2.oid_descr="RAM16G S3: the region0 GPU pool: 1 open, 0 closed, -1 none; write 0/1 to close/open, 2 to scan its canaries, 3 pool 2 first";
-  pool2.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&pool2);
-  static struct sysctl_oid tier;
-  tier.oid_parent=&sysctl__machdep_children;tier.oid_number=OID_AUTO;
-  tier.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  tier.oid_name="piano_gpu_tier";tier.oid_handler=sysctlGpuTier;tier.oid_fmt="A";
-  tier.oid_descr="RAM16G R1: region1 GPU tier state, per-run qualification mask, capacity and allocation counters";
-  tier.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&tier);
-}
-void configureGpuTier()
-{
-  /* GH7: the CPU maintenance path tells published extra-RAM pages from device memory using every published record,
-     whatever use tag serves it — installed here whether or not the tier runs, since the video and DSP records are DRAM too. */
-  IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
-  OSData *property=chosen?OSDynamicCast(OSData,chosen->getProperty("piano-extra-ram")):nullptr;
-  NativeAdrenoInstallPublishedExtraRam(property?static_cast<const uint8_t *>(property->getBytesNoCopy()):nullptr,
-                                       property?property->getLength():0);
-  const unsigned mode=a830tier::bootArgMode(PE_boot_args());
-  if(!mode) {if(chosen)chosen->release();return;}
-  const uint64_t windowBase=gPhysBase<gDramBase?gPhysBase:gDramBase;
-  /* The shared extra-RAM stage (PianoExtraRamKernel.h reads it the same way): pool 2's region0 spans are stage 3. */
-  unsigned stage=1;
-  PE_parse_boot_argn("piano-extra-ram-stage",&stage,sizeof stage);
-  NativeAdrenoMemory::configureTier(mode,property?static_cast<const uint8_t *>(property->getBytesNoCopy()):nullptr,
-                                 property?property->getLength():0,windowBase,gPhysSize,stage);
-  if(chosen)chosen->release();
-  const auto tier=NativeAdrenoMemory::tierStats();
-  piano_a830_note("gpu tier: mode=%u state=%s runs=%u stage=%u region0 records=%u stage-skipped=%u refused=%u%s%s",mode,
-                  tier.mode?tier.state:"no-lock",tier.runs,stage,tier.pool2_records,tier.pool2_stage_skipped,tier.pool2_refused,
-                  tier.pool2_why?" why=":"",tier.pool2_why?tier.pool2_why:"");
-}
-
 void registerGpuPaged()
 {
   static struct sysctl_oid bypass,paged;
@@ -3095,8 +3007,6 @@ bool PianoA830::start(IOService *provider)
   __atomic_store_n(&native_adreno_pool_bypass, bootArg("piano-gpu-pool-bypass", 0) == 1 ? 1u : 0u, __ATOMIC_RELEASE);
   registerGpuPaged();
   registerGpuPt();   // GPU-PAGED P1
-  configureGpuTier();
-  registerGpuTier();
   // args governance: absent piano-gpu-boost is the installed 1 (machdep.piano_gpu_boost publishes the effective value); an
   // explicit 0 still keeps the boost off.
   gBoostArg = bootArg("piano-gpu-boost", 1) == 1 ? 1u : 0u;

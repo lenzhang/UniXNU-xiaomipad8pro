@@ -87,7 +87,6 @@ tooling/persist/test-switch-pair.py                    # INPUT: reads the mainta
 tooling/persist/test-window-capture.py                 # INPUT: the replay reads local partition-table and boot partition fixtures
 tooling/k27/run-a830-host-tests.py                     # SUITE: scripts/ci/adreno830-host.py runs the shared suite; macOS, board, timing and stock firmware checks run locally
 tooling/k27/test-arm64-nojop-unwind.py                 # INPUT: takes a local read-only XNU tree with 0045 applied, before 0078
-package/PianoA830/adreno830/tests/test_tier_boalloc.cpp # SUITE: package/PianoA830/adreno830/tests/run-host-tests.py
 tooling/metal/turnip-a830/test-cache-fallback-host.sh   # ARGS: needs a built NativeAdrenoMetal.bundle argument (run by hand after tooling/metal/build-turnip-a830.sh)
 tooling/metal/turnip-a830/test-family-host.sh           # ARGS: needs a built NativeAdrenoMetal.bundle argument (run by hand after tooling/metal/build-turnip-a830.sh)
 # The nam-ssbo-range source tree (tooling/metal/nam-ssbo-range) carries its turnip-a830 snapshot verbatim; its copies of the

@@ -1,15 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoMemory.h"
 #include "NativeAdrenoKopt.h"
-#include "../../include/PianoExtraRam.h"   /* the shared validator: the piano-extra-ram records the boot published */
 #include <IOKit/IOLib.h>   /* IOLog for the refusal line */
 #include <kern/cpu_data.h>
 #include <vm/vm_map.h>
 #include <mach/vm_param.h>
 #include <kern/clock.h>
 #include <vm/memory_types.h>
+#ifdef ADRENO830_HOST_TEST
+#define PIANO_RAM_KERNEL_HALF 1   /* the host suite supplies the four kernel answers (tests/test_cpumaintain.cpp) */
+#endif
+#include "../../include/PianoRam.h"   /* the PA domain: isphysmem, piano_ram_page_managed (IMPL-WP3); after the mach headers (ppnum_t) */
 extern "C" vm_offset_t phystokv(uint64_t pa);
-extern "C" uint64_t gPhysBase,gPhysSize;   /* the physical range phystokv covers (the kernel's own DRAM); anything else panics in phystokv */
 extern "C" void pmap_set_cache_attributes(ppnum_t pn,unsigned int cacheattr);
 extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 /* Time and bytes of every CPU cache maintenance pass (the board page shows them per submission), and the pages user BOs made
@@ -17,41 +19,6 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 extern "C" {volatile uint64_t native_adreno_cache_stats[5];}
 /* Time spent checking and re-asserting write-combined page attributes (NativeAdrenoReassertWriteCombined), for the board page. */
 extern "C" {volatile uint64_t native_adreno_reassert_ticks;}
-/* Refusals of physical maintenance against a published extra-RAM page (below), for the rate rule and the board page. */
-extern "C" {volatile uint64_t native_adreno_extra_ram_refusals;}
-namespace {
-/* The piano-extra-ram records the boot published, whatever use tag each one serves, parsed once at start by the board
- * (PianoA830.cpp's configureGpuTier reads /chosen and calls NativeAdrenoInstallPublishedExtraRam). A page inside one is
- * DRAM the drivers own that the kernel does not manage: phystokv has no view of it, yet a silent skip would drop
- * maintenance a future caller could expect (GH7: such a page is refused loudly instead). */
-pianoxram::Run gPublishedRuns[pianoxram::kMaxRuns];
-volatile unsigned gPublishedRunCount;
-/* A physical page the CPU may expect a DRAM view of: inside the kernel's own window (what phystokv covers), or inside
- * a published extra-RAM record. Anything else is device memory (the boot firmware's framebuffer the display hand-off
- * imports): CPU-mapped uncached, no cache line of it exists to maintain and phystokv would panic on it. */
-bool dramPageValid(uint64_t page)
-{
-    if(page>=gPhysBase && page-gPhysBase<gPhysSize)return true;
-    const unsigned n=__atomic_load_n(&gPublishedRunCount,__ATOMIC_ACQUIRE);
-    for(unsigned i=0;i<n;++i)
-        if(page>=gPublishedRuns[i].base && page<gPublishedRuns[i].base+gPublishedRuns[i].size)return true;
-    return false;
-}
-/* The refusal line's rate: the first, then every 10th, 100th, ... refusal — the decade rule NativeAdrenoPublish.h's
- * NativeAdrenoEventNote uses for the session's events (that one is the macOS shell's; this is the same rule), so a
- * storm stays visible at the cost of one line per decade. */
-bool refusalLineDue(uint64_t count)
-{
-    uint64_t mark=1;
-    while(mark<count)mark*=10;
-    return count && mark==count;
-}
-}
-void NativeAdrenoInstallPublishedExtraRam(const uint8_t *property,size_t bytes)
-{
-    const unsigned n=pianoxram::loadAcceptedRuns(property,bytes,gPhysBase,gPhysSize,gPublishedRuns,pianoxram::kMaxRuns);
-    __atomic_store_n(&gPublishedRunCount,n,__ATOMIC_RELEASE);
-}
 static void noteMaintenance(uint64_t began,size_t bytes)
 {
     const uint64_t ticks=mach_absolute_time()-began;
@@ -153,26 +120,12 @@ IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,Native
 #endif
         __asm__ volatile("dsb sy":::"memory");
         for(unsigned run=0;run<64 && offset<bytes;++run,offset+=4096) {
-            /* A page outside the kernel's DRAM is device memory (the firmware framebuffer the display hand-off imports): the CPU maps it
-             * uncached (kIOMapInhibitCache), no cache line of it exists to maintain, and phystokv would panic on it (int-080: illegal PA
-             * 0xb8000000). A published extra-RAM page is not that: it is DRAM the boot published for the drivers (GH7), so the silent
-             * skip would drop maintenance a future caller could rely on — refuse it loudly instead. */
+            /* A page without a kernel linear mapping is device memory (the firmware framebuffer the display hand-off imports):
+             * the CPU maps it uncached (kIOMapInhibitCache), no cache line of it exists to maintain, and phystokv would panic on it
+             * (int-080: illegal PA 0xb8000000). An adopted page of the DRAM outside the window has a mapping (k27 0131), so it is
+             * maintained like a window page: the question is the kernel's (isphysmem, PianoRam.h), never a window constant. */
             const uint64_t page=physical+offset;
-            if(page<gPhysBase || page-gPhysBase>=gPhysSize) {
-                if(dramPageValid(page)) {
-                    const uint64_t count=__atomic_add_fetch(&native_adreno_extra_ram_refusals,1,__ATOMIC_RELAXED);
-                    __asm__ volatile("dsb sy":::"memory");
-                    enable_preemption();
-                    #ifndef ADRENO830_HOST_TEST
-                    if(refusalLineDue(count))IOLog("PianoA830: adreno-cpu: maintenance refused for published extra-RAM page %#llx (no CPU view expected)%s\n",
-                        (unsigned long long)page,count>1?", %llu times":"");
-                    #else
-                    (void)count;(void)refusalLineDue;   /* the line is the tablet's IOLog; the host test checks the counter */
-                    #endif
-                    return kIOReturnUnsupported;
-                }
-                continue;
-            }
+            if(!pianoram::linearMapped(page))continue;
             const vm_offset_t alias=phystokv(page);
             if(!alias) {__asm__ volatile("dsb sy":::"memory");enable_preemption();return kIOReturnUnsupported;}
             for(uintptr_t address=alias,end=alias+4096;address<end;address+=line) {
@@ -235,15 +188,7 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans
             span.physical>UINT64_MAX-span.bytes || span.offset>offset)return kIOReturnBadArgument;
         for(uint64_t within=offset-span.offset;within<span.bytes && offset<end;within+=kPageBytes,offset+=kPageBytes) {
             const uint64_t page=span.physical+within;
-            if(page<gPhysBase || page-gPhysBase>=gPhysSize) {
-                if(!dramPageValid(page))continue;   /* The device mapping is uncached. */
-                if(used) {
-                    const IOReturn status=maintainPhysicalBatch(ranges,used,op);
-                    if(status)return status;
-                }
-                /* Keep the existing published extra-RAM refusal and its diagnostic. */
-                return NativeAdrenoMaintainPhysicalPages(page,kPageBytes,op);
-            }
+            if(!pianoram::linearMapped(page))continue;   /* Device memory: the mapping is uncached. */
             const uintptr_t alias=phystokv(page);
             if(!alias || (alias&(kPageBytes-1)) || alias>UINTPTR_MAX-kPageBytes) {
                 if(used)(void)maintainPhysicalBatch(ranges,used,op);
@@ -273,7 +218,8 @@ IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *spans
  * cache line), but they do take the page's own attribute. That is the Linux msm model for its WC BOs: CPU writes reach DRAM, the GPU's
  * non-cacheable reads see them and CPU reads see GPU writes without per-submission maintenance. The physical aperture keeps its cacheable
  * block mapping on this kernel (no __ARM_PTE_PHYSMAP__); nothing writes through it, and the caller cleans and invalidates the pages first.
- * Before the pages go back to the VM they get the default attribute again. */
+ * Before the pages go back to the VM they get the default attribute again. A span is accepted when the kernel manages every page of it
+ * (piano_ram_page_managed: the window's pages and the adopted ones; the pmap can re-attribute exactly those): never a window constant. */
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool write_combined)
 {
     if(!spans || !count)return kIOReturnBadArgument;
@@ -281,7 +227,8 @@ IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,siz
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoPhysicalSpan &span=spans[i];
         if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            span.physical<gPhysBase || span.physical+span.bytes-gPhysBase>gPhysSize)return kIOReturnBadArgument;
+            !pianoram::rangeManaged(span.physical,span.bytes,[](uint64_t pn) { return piano_ram_page_managed(ppnum_t(pn)); }))
+            {pianoram::noteRefused(false);return kIOReturnBadArgument;}
         pages+=span.bytes/4096;
     }
     for(size_t i=0;i<count;++i)
@@ -298,7 +245,8 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoPhysicalSpan &span=spans[i];
         if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            span.physical<gPhysBase || span.physical+span.bytes-gPhysBase>gPhysSize)return kIOReturnBadArgument;
+            !pianoram::rangeManaged(span.physical,span.bytes,[](uint64_t pn) { return piano_ram_page_managed(ppnum_t(pn)); }))
+            {pianoram::noteRefused(false);return kIOReturnBadArgument;}
         for(uint64_t offset=0;offset<span.bytes;offset+=4096) {
             const ppnum_t pn=(ppnum_t)((span.physical+offset)>>12);
             /* From the default attribute the pmap also cleans and invalidates the page (pmap_sync_wimg), so lines a cacheable view

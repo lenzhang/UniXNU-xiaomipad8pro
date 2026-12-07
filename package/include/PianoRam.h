@@ -25,7 +25,8 @@
 //
 // The pure half (no IOKit; host tests: tests/piano_ram_host.cpp) is parameterised by the predicate, so a host test models any
 // unit: pages at 0x9ee00000 (region0, adopted), 0x880000000 (region1 below the old 0x8c0000000 window) and 0xdff000000 (the 24 GB
-// top) are managed, a firmware carve-out is not. The kernel half (KERNEL) binds the predicate to the KPI.
+// top) are managed, a firmware carve-out is not. The kernel half (KERNEL) binds the predicate to the KPI; a driver's host test
+// compiles the same half with PIANO_RAM_KERNEL_HALF over doubles of the kernel's four answers.
 #ifndef PIANO_RAM_H
 #define PIANO_RAM_H
 
@@ -251,24 +252,41 @@ inline const char *gateWhy(const PaGate &g, unsigned bits)
 #endif
 
 /* =======================================================================================================================
- * The kernel half: the KPI bound. Only the kexts compile this (IOKit's ppnum_t comes from the kernel headers the kext recipe
- * provides; a driver includes <pexpert/pexpert.h> or <arm/pmap.h> as it already does for pmap_valid_page).
+ * The kernel half: the KPI bound. A kext compiles this (KERNEL) with the kernel's own mach headers, which carry isphysmem and
+ * is_dram_addr since k27 0134 (osfmk/mach/arm/vm_param.h: arm_aperture_contains_pa, arm_is_dram_address) and gDramBase/gDramSize.
+ * A host test compiles the same half with PIANO_RAM_KERNEL_HALF and its own extern "C" doubles of the four kernel answers below.
  * ======================================================================================================================= */
-#if defined(KERNEL) && defined(__cplusplus)
+#if (defined(KERNEL) || defined(PIANO_RAM_KERNEL_HALF)) && defined(__cplusplus)
+#if defined(KERNEL)
 #include <mach/kern_return.h>
 #include <mach/mach_types.h>   /* ppnum_t */
-#include <arm/pmap.h>          /* isphysmem, is_dram_addr (arm_aperture_contains_pa, arm_is_dram_address: k27 0134) */
+#include <mach/vm_param.h>     /* isphysmem, is_dram_addr, gDramBase, gDramSize */
 #include <libkern/OSAtomic.h>
+#else
+/* The host half: the test's kernel-header doubles have provided kern_return_t and ppnum_t before this header (the A830 suite's
+ * XnuMemoryFixture.h); the four kernel answers are the test's own extern "C" doubles. */
+extern "C" {
+extern uint64_t gDramBase, gDramSize;                       /* /chosen dram-base, dram-size (arm_init): the probed DRAM */
+extern int arm_aperture_contains_pa(unsigned long long addr);
+extern int arm_is_dram_address(uint64_t addr);
+}
+#ifndef isphysmem
+#define isphysmem(a) arm_aperture_contains_pa((unsigned long long)(a))
+#endif
+#ifndef is_dram_addr
+#define is_dram_addr(addr) arm_is_dram_address((uint64_t)(addr))
+#endif
+#endif
 
-/* ---- the KPI, as the kernel exports it (k27 0136, osfmk/arm64/piano_vm_kpi.h). A kext links these three symbols;
+/* ---- the KPI, as the kernel exports it (k27 0136, osfmk/arm64/piano_vm_kpi.h). A kext links these symbols;
  * check-kext-imports.py proves it. ---- */
 extern "C" {
 bool piano_ram_page_managed(ppnum_t pn);
+#if defined(KERNEL)
 typedef void (*piano_vm_pressure_fn)(void *ref, uint32_t reasons, uint32_t level);
 kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);
 kern_return_t piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref);
-
-extern uint64_t gDramBase, gDramSize;   /* /chosen dram-base, dram-size (arm_init): the probed DRAM */
+#endif
 }
 
 namespace pianoram {
@@ -289,11 +307,11 @@ inline PaGate gate() { return PaGate{gDramBase + gDramSize}; }
 
 /* The refusals of the PA domain (DESIGN §3.3: a debug counter for refused managed pages). One pair per translation unit that
  * names them, so each kext prints its own in its status line:
- *   refusedUnmanaged  a page the kernel does not manage was refused where a managed page was required (firmware memory offered
- *                     as a scanout page: expected to stay 0 in a boot, a non-zero value names a caller's bug);
- *   refusedManaged    a page the kernel manages was refused by a gate other than the predicate (an output size, an alignment, a
- *                     table bound): non-zero under a 32-bit SMMU on a 24 GB unit, for instance.
- * A driver calls noteRefused(pa, managed) at the refusal it would have printed anyway. */
+ *   unmanaged  a page the kernel does not manage was refused where managed pages are required (firmware memory offered as a
+ *              BO's pages: a caller's bug, expected to stay 0 in a boot);
+ *   managed    a page the kernel manages was refused by a gate other than the predicate (an output size, an alignment, a
+ *              table bound): non-zero under a 32-bit SMMU on a 24 GB unit, for instance.
+ * The designed skips (device memory a maintenance pass steps over) are not refusals and are not counted. */
 struct Refusals {
   volatile uint64_t unmanaged, managed;
 };
@@ -304,7 +322,12 @@ inline Refusals &refusals()
 }
 inline void noteRefused(bool managed)
 {
+#if defined(KERNEL)
   os_atomic_inc(managed ? &refusals().managed : &refusals().unmanaged, relaxed);
+#else
+  volatile uint64_t &counter = managed ? refusals().managed : refusals().unmanaged;
+  __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED);
+#endif
 }
 
 }  // namespace pianoram

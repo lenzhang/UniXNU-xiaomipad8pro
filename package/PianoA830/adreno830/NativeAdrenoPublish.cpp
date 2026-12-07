@@ -819,46 +819,6 @@ public:
 };
 OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished,IOService)
 
-/* A Physical64 descriptor does not own the pages it describes. Give each tier
- * view a slab reference that also covers IOKit between lookup and registration. */
-class NativeAdrenoTierView final : public IOGeneralMemoryDescriptor {
-    OSDeclareDefaultStructors(NativeAdrenoTierView)
-    NativeAdrenoTierBacking *backing_=nullptr;
-    bool closed_=false;
-public:
-    bool pin(const NativeAdrenoMemory &memory)
-    {
-        backing_=memory.retainTierBacking();
-        return backing_!=nullptr;
-    }
-    void close() {__atomic_store_n(&closed_,true,__ATOMIC_RELEASE);}
-protected:
-    IOMemoryMap *makeMapping(IOMemoryDescriptor *owner,task_t task,IOVirtualAddress address,
-        IOOptionBits options,IOByteCount offset,IOByteCount length) override
-    {
-        /* Reject lookups that cross the close, including IOKit's compatible-map
-         * fast path. Unique maps would substitute an unpinned physical descriptor. */
-        if(__atomic_load_n(&closed_,__ATOMIC_ACQUIRE) || (options&(kIOMapUnique|kIOMapStatic|kIOMapOverwrite))) {
-            reinterpret_cast<IOMemoryMap *>(address)->release();
-            return nullptr;
-        }
-        return IOGeneralMemoryDescriptor::makeMapping(owner,task,address,options,offset,length);
-    }
-    IOReturn doMap(vm_map_t map,IOVirtualAddress *address,IOOptionBits options,IOByteCount offset,IOByteCount length) override
-    {
-        const auto cache=options&kIOMapCacheMask;
-        if(cache!=kIOMapDefaultCache && cache!=kIOMapWriteCombineCache)return kIOReturnUnsupported;
-        return IOGeneralMemoryDescriptor::doMap(map,address,(options&~kIOMapCacheMask)|kIOMapWriteCombineCache,offset,length);
-    }
-    void free() override
-    {
-        auto *backing=backing_;
-        IOGeneralMemoryDescriptor::free();
-        if(backing)NativeAdrenoMemory::releaseTierBacking(backing);
-    }
-};
-OSDefineMetaClassAndStructors(NativeAdrenoTierView,IOGeneralMemoryDescriptor)
-
 class AGXDeviceUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AGXDeviceUserClient)
     bool live_=false;
@@ -1313,13 +1273,11 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
     if(lock)IOLockFree(lock);
     return status;
 }
-/* Detach under lock_, then do IOKit work after dropping it. An IOKit caller
- * that already holds the descriptor keeps the tier pin until it is finished. */
+/* Detach under lock_, then do IOKit work after dropping it. */
 IOMemoryDescriptor *AGXDeviceUserClient::detachView(View &slot)
 {
     IOMemoryDescriptor *view=slot.descriptor;
     slot.descriptor=nullptr;
-    if(auto *tier=OSDynamicCast(NativeAdrenoTierView,view))tier->close();
     return view;
 }
 void AGXDeviceUserClient::dropView(IOMemoryDescriptor *view)
@@ -1542,14 +1500,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
             else {
                 for(size_t i=0;i<count;++i)ranges[i]={backing->spans()[i].physical,backing->spans()[i].bytes};
                 const IOOptionBits physical=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryTypePhysical64);
-                IOMemoryDescriptor *descriptor=nullptr;
-                if(backing->tier()) {
-                    auto *view=new NativeAdrenoTierView;
-                    if(view && view->initWithOptions(ranges,(UInt32)count,0,nullptr,physical|kIOMemoryMapperNone,nullptr) &&
-                        view->pin(*backing))
-                        descriptor=view;
-                    else if(view)view->release();
-                } else descriptor=IOMemoryDescriptor::withAddressRanges(ranges,(UInt32)count,physical,nullptr);
+                IOMemoryDescriptor *descriptor=IOMemoryDescriptor::withAddressRanges(ranges,(UInt32)count,physical,nullptr);
                 IODeleteData(ranges,IOAddressRange,count);
                 if(!descriptor)status=kIOReturnNoMemory;
                 else if(!v || v->descriptor) {
@@ -1559,7 +1510,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
                 } else {
                     v->descriptor=descriptor;descriptor->retain();
                     *memory=descriptor;
-                    *options=kIOMapAnywhere|(backing->tier()?kIOMapWriteCombineCache:cache);
+                    *options=kIOMapAnywhere|cache;
                     native_adreno_view_diag[1]=native_adreno_view_diag[1]+1;
                     status=kIOReturnSuccess;
                 }
