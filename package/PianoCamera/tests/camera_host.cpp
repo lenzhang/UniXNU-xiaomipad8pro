@@ -3754,6 +3754,19 @@ static void testStartUnwind()
     CHECK(result.failure == StreamFailure::memory && result.cleanOff && result.bufferFreed);
     CHECK(missing.b.allocs == 1 && missing.b.frees == 1 && !missing.b.smmuStores && missing.b.violations.empty());
   }
+  {
+    L3Rig changed;
+    changed.ops.stepHook = [&](int step) {
+      if (step != kStepL3Memory) return;
+      for (unsigned slot : {changed.plan.slot, changed.plan.slot + 1}) {
+        changed.b.r[kSmmu + iova::smrOffset(slot)] = 0x80000000u | kCamStream;
+        changed.b.r[kSmmu + iova::s2crOffset(slot)] = kS2crFault;
+      }
+    };
+    const auto result = changed.run(Sensor::front);
+    CHECK(result.failure == StreamFailure::refused && result.cleanOff && result.bufferFreed);
+    CHECK(changed.b.allocs == 1 && changed.b.frees == 1 && !changed.b.smmuStores);
+  }
   L3Rig r;
   r.ops.reserveDma();
   StreamOptions live;

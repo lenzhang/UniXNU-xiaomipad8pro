@@ -9648,7 +9648,7 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   }
   note("level 3: done (L0 at Gen%u x%u, the endpoint answers 17cb:110e, BAR0 %llu KiB at %#llx)", (link.linkStatus >> 16) & 0xfu,
        (link.linkStatus >> 20) & 0x3fu, (unsigned long long)(link.barBytes / 1024), (unsigned long long)link.barAddress);
-  // Level 3 installs bypass once. After the first translating attach, the endpoint faults between windows.
+  // Level 3 installs bypass once. A powered-down endpoint keeps its disabled bank between windows.
   static bool bypassInstalled;
   if (!bypassInstalled && gArgs.smmu) {
     stage(kStepBar + 1, "the SMMU: the endpoint's stream through a bypass context bank");

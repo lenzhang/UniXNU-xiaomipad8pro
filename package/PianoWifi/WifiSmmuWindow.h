@@ -218,11 +218,17 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, uint64_t dramTop, Read r
   } else {
     p.slot = freeSlot;
   }
-  // The stream's own bank (a bypass bank level 3 gave it) counts as free; any other bank with translation on belongs to someone.
+  // Prefer the endpoint's own disabled bank (the bypass setup or the previous window).
   const unsigned own = p.reuse && ((p.s2cr >> 16) & 3u) == 0 ? (p.s2cr & 255u) : ~0u;
+  if (own < p.banks && !((used[own / 64] >> (own % 64)) & 1u)) {
+    p.cb = (p.pages + own) * 4096;
+    if (!(rd(p.cb + kCbSctlr) & kSctlrM)) {
+      p.bank = own;
+      return p;
+    }
+  }
   for (unsigned b = p.banks - 1; b-- > 0;) {
-    if ((used[b / 64] >> (b % 64)) & 1u) continue;
-    if ((rd((p.pages + b) * 4096 + kCbSctlr) & kSctlrM) && b != own) continue;
+    if ((used[b / 64] >> (b % 64)) & 1u || (rd((p.pages + b) * 4096 + kCbSctlr) & kSctlrM)) continue;
     p.bank = b;
     p.cb = (p.pages + b) * 4096;
     return p;
@@ -276,14 +282,14 @@ inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read 
 }
 
 // Called after the endpoint is held in reset and before dropping the DMA memory or the NoC vote.
-// Keep this stream faulting until a new attach installs its new table.
+// Keep the endpoint's match and disabled bank claimed across restarts. The next attach can reuse that bank
+// without competing with a camera open for a free one.
 template <class Read, class Write, class Expired>
 inline const char *detach(const Plan &p, uint16_t stream, Read rd, Write wr, Expired expired)
 {
   if (p.error) return p.error;
   const uint32_t smr = rd(smrOffset(p.slot));
   if ((smr & 0x80000000u) && smr != (0x80000000u | stream)) return "stream match changed";
-  constexpr uint32_t fault = 2u << 16;
   const uint32_t s2cr = s2crOffset(p.slot), cb = p.cb;
   for (unsigned i = 0; i < p.groups; ++i) {
     if (i != p.slot && (rd(smrOffset(i)) & 0x80000000u) && (rd(s2crOffset(i)) & 0x300ffu) == p.bank)
@@ -302,9 +308,10 @@ inline const char *detach(const Plan &p, uint16_t stream, Read rd, Write wr, Exp
   wr(kTlbGSync, 0xffffffffu);
   while (rd(kTlbGStatus) & 1u)
     if (expired()) return "global TLB sync timeout";
-  // Keep the bank claimed by its stream until the invalidate has completed.
-  wr(s2cr, fault);
-  if (rd(s2cr) != fault) return "stream fault readback";
+  wr(s2cr, p.bank);
+  if ((rd(s2cr) & 0x300ffu) != p.bank) return "disabled stream context readback";
+  if (!(smr & 0x80000000u)) wr(smrOffset(p.slot), 0x80000000u | stream);
+  if (rd(smrOffset(p.slot)) != (0x80000000u | stream)) return "stream match readback";
   return nullptr;
 }
 

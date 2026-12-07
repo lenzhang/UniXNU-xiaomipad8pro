@@ -1041,6 +1041,10 @@ class Stream {
       memset(d_.cpu + r_.frameBytes, 0xa5, size_t(r_.bytes - r_.frameBytes));
       ops.cacheClean(d_.cpu, r_.bytes);
       ops.cacheClean(d_.tables, iova::tableBytes(uint32_t(r_.bytes)));
+      // Wiring a new backing can sleep. Refresh the route after allocating and filling it.
+      plan_ = planRoute(kSmmuBytes, opt.dramTop, [this](uint32_t off) { return ops.rd(kSmmu + off); });
+      if (plan_.route != Route::window || (1ull << iova::kPaBits[plan_.window.pasize]) != paLimit)
+        return fail(kStepL3Memory, StreamFailure::refused, "SMMU route changed while acquiring backing");
       u_.route = true;
       unsigned spins = 0;
       const char *e = iova::apply(plan_.window, kCamStream, d_.tablePa, [this](uint32_t off) { return ops.rd(kSmmu + off); },

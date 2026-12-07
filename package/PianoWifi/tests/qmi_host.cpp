@@ -2185,15 +2185,17 @@ static void testWindow()
   CHECK(iova::detach(attached, kStreamEndpoint, read, write, expired) != nullptr);
   CHECK(partial.rd(iova::s2crOffset(attached.slot)) == attached.bank);
   syncStuck = false;
-  auto dropFault = [&](uint32_t off, uint32_t value) {
-    if (off != iova::s2crOffset(attached.slot)) write(off, value);
+  auto dropClear = [&](uint32_t off, uint32_t value) {
+    if (off != attached.cb + iova::kCbTtbr0Lo) write(off, value);
   };
-  CHECK(iova::detach(attached, kStreamEndpoint, read, dropFault, expired) != nullptr);
+  write(attached.cb + iova::kCbTtbr0Lo, uint32_t(tablePa));
+  CHECK(iova::detach(attached, kStreamEndpoint, read, dropClear, expired) != nullptr);
   CHECK(iova::detach(attached, kStreamEndpoint, read, write, expired) == nullptr);
-  CHECK(partial.rd(iova::s2crOffset(attached.slot)) == (2u << 16));
+  CHECK(partial.rd(iova::s2crOffset(attached.slot)) == attached.bank);
+  CHECK(!(partial.rd(attached.cb + iova::kCbSctlr) & iova::kSctlrM));
   CHECK(!partial.rd(attached.cb + iova::kCbTtbr0Lo) && !partial.rd(attached.cb + iova::kCbTtbr0Hi));
   const iova::Plan reopened = iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, read);
-  CHECK(!reopened.error && reopened.reuse && reopened.slot == attached.slot);
+  CHECK(!reopened.error && reopened.reuse && reopened.slot == attached.slot && reopened.bank == attached.bank);
   CHECK(iova::apply(reopened, kStreamEndpoint, tablePa + 0x4000, read, write, expired) == nullptr);
   CHECK(partial.rd(reopened.cb + iova::kCbTtbr0Lo) == uint32_t(tablePa + 0x4000));
   partial.occupy(reopened.slot == 0 ? 1 : 0, 0x1420, reopened.bank);
