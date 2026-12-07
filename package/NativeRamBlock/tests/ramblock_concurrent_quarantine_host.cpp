@@ -404,6 +404,12 @@ struct Disk {
       await(env.changed, held, [&] { return !admission.fenced; });
       --admission.waiting;
     }
+    // A record returns to its direction's pool only after the completion thread has run its
+    // callback and reclaimed it (DirectAsync.h). The fence end does not imply the drained batch
+    // is back: on a loaded runner (CI run 47838661020) the completion thread lagged the fence, so
+    // the later probe found the read pool empty and the bounded enqueue assert fired. Wait for
+    // the whole batch to come back before reserving; the queue itself stays sized to kRecords.
+    await(env.changed, held, [&] { return completed == retired; });
     assert(enqueue(op));
   }
 
