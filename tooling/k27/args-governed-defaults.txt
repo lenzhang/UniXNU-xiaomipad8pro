@@ -178,7 +178,7 @@ piano-rsc-irq|E|1|package/PianoPower/PianoAdsp.cpp:675|uint32_t gRscIrqArg = (1)
 # every join's commands, frames and Apple80211 answers byte-identical to the image before it; machdep.piano_wifi_he
 # flips it at run time (a rejoin).
 piano-wifi-he|A|1|package/PianoWifi/PianoWifi.cpp:446|gArgs\.wifiHe = bootArg\("piano-wifi-he", (1)\)
-piano-wifi-sae|A|0|package/PianoWifi/PianoWifi.cpp:454|gArgs\.wifiSae = bootArg\("piano-wifi-sae", (0)\)
+piano-wifi-sae|A|1|package/PianoWifi/PianoWifi.cpp:454|gArgs\.wifiSae = bootArg\("piano-wifi-sae", (1)\)|ledger 18 (2026-12-08): WPA3-SAE Personal joins on by default (the menu's SAE request, upper-auth 0x40, maps to the wpa3-sae profile; d4c182fe1 had it off after the Round-2 gate); sae_host's switch-on WPA2 drive identity is the host re-qualification (a WPA2-PSK profile's drive byte for byte the switch off's on every network the switch off joins). piano-wifi-sae=0 stays on a line as the explicit rollback; one live WPA3-SAE join and the 30-min one-pad soak are the tablet gate
 
 # --- Installed driver levels (2026-12-03). Each shared reader must agree. ---
 piano-gpu|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:83|uint32_t enabled=0, gpuLevel=pianoboot::(kDefaultGpuLevel);|driver level

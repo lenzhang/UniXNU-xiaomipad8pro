@@ -170,8 +170,8 @@ Args gArgs;
 // wifi6-he (opt-in piano-wifi-he / machdep.piano_wifi_he): the HE wish (default 0) and its "join again" ask, read at every
 // join and channel-list build.
 volatile uint32_t gWifiHeWanted, gWifiHeRejoinAsked;
-// wifi-sae (opt-in piano-wifi-sae / machdep.piano_wifi_sae): the SAE wish (default 0) and its "join again" ask, read at
-// every join; with the wish off an SAE network or profile fails the join's security check exactly as before it.
+// wifi-sae (piano-wifi-sae / machdep.piano_wifi_sae, on by default since ledger 18): the SAE wish and its "join again" ask,
+// read at every join; with the wish off an SAE network or profile fails the join's security check exactly as before it.
 volatile uint32_t gWifiSaeWanted, gWifiSaeRejoinAsked;
 uint32_t gConnMonitorControl;   // requested state and toggle generation, written under gProfileLock
 // The SAE lane's telemetry (machdep.piano_wifi_sae_state): the relay's counters as the ladder's joins left them, the
@@ -446,12 +446,12 @@ void readArgs()
   gArgs.wifiHe = bootArg("piano-wifi-he", 1) ? 1 : 0;
   // piano-wifi-sae=0/1 (wifi-sae, 20261203): WPA3-SAE Personal joins (AKM 00-0F-AC:8 with PMF: the SAE commit/confirm relay
   // WifiSae.h runs over the join's authentication step, the RSN element advertises MFPC|MFPR and the exchange's PMKID, the
-  // started device and the peer carry the PMF bits, the IGTK installs with BIP-CMAC-128), 0 by default — with the argument
-  // absent or 0 a WPA2-PSK profile's join is byte for byte today's, and an SAE network or profile is refused by the
-  // security check exactly as before. 1 joins only a security=wpa3-sae profile (or, from the menu, the SAE security): a
-  // transition access point still joins by the WPA2 lane for a WPA2 profile. The root-only sysctl machdep.piano_wifi_sae
+  // started device and the peer carry the PMF bits, the IGTK installs with BIP-CMAC-128), 1 by default since ledger 18
+  // (d4c182fe1 turned it off after the Round-2 gate; sae_host's switch-on WPA2 drive identity re-qualifies it: a WPA2
+  // profile's drive is byte for byte the switch off's on every network it joined before). 1 joins only a security=wpa3-sae
+  // profile (the menu's SAE request too); 0 refuses an SAE network or profile as before. The sysctl machdep.piano_wifi_sae
   // changes it at run time (the station joins again with it); machdep.piano_wifi_sae_state reads the lane's telemetry.
-  gArgs.wifiSae = bootArg("piano-wifi-sae", 0) ? 1 : 0;
+  gArgs.wifiSae = bootArg("piano-wifi-sae", 1) ? 1 : 0;
   // piano-wifi-kickout-ends=1: treat the firmware's other kickout reasons as fatal too. Inactivity always ends the link.
   gArgs.kickoutEnds = bootArg("piano-wifi-kickout-ends", 0) ? 1 : 0;
   gConnMonitorControl = bootArg("piano-wifi-conn-monitor", kConnMonitorDefault) == 1;
@@ -4548,9 +4548,9 @@ int sysctlWifiHe(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 struct sysctl_oid gOidWifiHe;
 
-// machdep.piano_wifi_sae (wifi-sae, 20261203): WPA3-SAE Personal joins behind the opt-in switch (WifiSta.h kStaFlagSae),
-// 0 off by default — today's WPA2 lane byte for byte — 1 joins a security=wpa3-sae profile with the SAE exchange relayed
-// over the 802.1X port. A change makes the associated station leave and join again with it.
+// machdep.piano_wifi_sae (wifi-sae, 20261203): WPA3-SAE Personal joins behind the switch (WifiSta.h kStaFlagSae), 1 by
+// default since ledger 18 — 0 is today's WPA2 lane byte for byte — 1 joins a security=wpa3-sae profile with the SAE exchange
+// relayed over the 802.1X port. A change makes the associated station leave and join again with it.
 int sysctlWifiSae(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   int value = int(__atomic_load_n(&gWifiSaeWanted, __ATOMIC_ACQUIRE));

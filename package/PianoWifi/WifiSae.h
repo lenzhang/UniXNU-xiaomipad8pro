@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi level 7, the WPA3-SAE lane's own pieces (wifi-sae, opt-in piano-wifi-sae): the 802.11 authentication frame of
+// PianoWifi level 7, the WPA3-SAE lane's own pieces (wifi-sae, the piano-wifi-sae switch): the 802.11 authentication frame of
 // algorithm 3 (SAE Personal, AKM 00-0F-AC:8) built and read, and the frame-level relay that carries the exchange between the
 // access point's air and the 802.1X port's client (piano-wifi-supplicant holds the passphrase and the dragonfly crypto; the
 // kext never sees either — it drives the frames and relays their variable parts, exactly as PianoWifiNet.h's

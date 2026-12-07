@@ -69,12 +69,12 @@ constexpr uint32_t kStaFlag160Mhz = 1u << 11;
 // argument absent or 0 the flag is clear and every command and frame of a join is today's, byte for byte). Needs the chip's
 // own HE words (StaEnv he) too; without them the flag alone joins as before.
 constexpr uint32_t kStaFlagHe = 1u << 12;
-// wifi-sae (20261203): WPA3-SAE Personal joins (AKM 00-0F-AC:8 with management frame protection required), strictly opt-in
-// from piano-wifi-sae / machdep.piano_wifi_sae (default 0 — with the argument absent or 0 the flag is clear, a WPA2 profile
-// joins as always byte for byte, and an SAE network or profile fails the security check as always). With it on and a
-// security=wpa3-sae profile, the SAE commit/confirm exchange is relayed between the air and the 802.1X port's client
-// (WifiSae.h), the frames advertise MFPC|MFPR (and the exchange's PMKID when the client gave one), the started device and
-// the peer's association carry the PMF bits, and the IGTK (BIP-CMAC-128, key id 4 or 5) installs with its cipher.
+// wifi-sae (20261203): WPA3-SAE Personal joins (AKM 00-0F-AC:8 with management frame protection required), behind the
+// switch of piano-wifi-sae / machdep.piano_wifi_sae, on by default since ledger 18 (2026-12-08): with it 0 the flag is
+// clear, a WPA2 profile joins as always byte for byte and an SAE network or profile fails the security check as always;
+// with it on and a security=wpa3-sae profile, the SAE commit/confirm exchange is relayed between the air and the 802.1X
+// port's client (WifiSae.h), the frames advertise MFPC|MFPR (and the exchange's PMKID when the client gave one), the
+// started device and the peer's association carry the PMF bits, the IGTK (BIP-CMAC-128, key id 4 or 5) installs with its cipher.
 constexpr uint32_t kStaFlagSae = 1u << 13;
 constexpr uint32_t kStaFlagsDefault = kStaFlagParams | kStaFlagPeerData | kStaFlagPeerMap | kStaFlagPrefer5 |
                                       kStaFlagRadarOk | kStaFlagDeauth | kStaFlagTxPower | kStaFlagDirected | kStaFlagNextAp;
