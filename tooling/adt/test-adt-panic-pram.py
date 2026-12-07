@@ -186,13 +186,15 @@ class PanicPramGenerated(unittest.TestCase):
         return adt_path
 
     def test_k273_identity(self):
+        """--ram 16g: the 27.3 line's identity table; the default ADT carries the universal old-FD fallback instead."""
         adt = Path(self.tmp.name) / 'k273.adt'
-        build_adt(adt, ('--identity', 'configs/k273-adt.toml'))
+        build_adt(adt, ('--identity', 'configs/k273-adt.toml', '--ram', '16g'))
         self.assert_panic_region(adt, 'k273-adt.toml')
 
-    def test_default_identity_and_builder_window_check(self):
+    def test_16g_identity_and_builder_window_check(self):
+        """--ram 16g (the DTS's own geometry; the default ADT carries the universal old-FD fallback instead, the test below)."""
         adt = Path(self.tmp.name) / 'k27.adt'
-        build_adt(adt)
+        build_adt(adt, ('--ram', '16g'))
         self.assert_panic_region(adt, 'k27-adt.toml')
         # check-ram-window.py: the recipe's ADT verify against a minimal collection at block offset 0 and an FD with
         # the 0001 DarwinBoot bound (the <fd>.ram-window stamp, tooling/firmware/build-fd.sh).
@@ -209,6 +211,23 @@ class PanicPramGenerated(unittest.TestCase):
                                  '--kc', str(kc), '--fd', str(fd)], capture_output=True, text=True, cwd=DEVICE)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f'window {RUN[0]:#x}..', result.stdout, 'the printed window line names the run base')
+
+    def test_the_universal_adt_s_fallback_keeps_the_panic_region(self):
+        """The default ADT (ram_profiles.OldFdFallback, review P1-4): /pram 2 MiB below the smallest class's run top, above the
+        window an old FD takes on every capacity; the identity's embedded-panic-log-size still fits it."""
+        profiles = load('ram_profiles', TOOLS / 'ram_profiles.py')
+        for identity in ('k27-adt.toml', 'k273-adt.toml'):
+            with self.subTest(identity=identity):
+                adt = Path(self.tmp.name) / f'{identity}.adt'
+                build_adt(adt, ('--identity', 'configs/k273-adt.toml') if identity != 'k27-adt.toml' else ())
+                tree = adt_dump().parse_tree(adt.read_bytes())
+                base, size = self.pram_of(tree)
+                fallback = profiles.OLD_FD_FALLBACK
+                self.assertEqual((base, size), (fallback.pram_base, profiles.PRAM_SIZE))
+                self.assertEqual((base, size), (0x9ffe00000, 0x100000))
+                self.assertLess(profiles.RUN_BASE + 0x1fffff + fallback.owned, base, 'the window ends below /pram at any block offset')
+                panic_size, _ = identity_values(identity)[1:]
+                self.assertLessEqual(panic_size, size)
 
     def test_other_sku_adts_keep_the_panic_region_their_own(self):
         """--ram 12g / --ram 8g (tooling/adt/ram_profiles.py; neither verified on a real unit), both identity tables: /pram at

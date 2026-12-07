@@ -10,9 +10,10 @@ RAM window).
                     [--ram 8g|12g|16g] [--bt-address-file FILE | --no-bt-address] [--hw-serial HEX]
                     [--wifi-address-file FILE | --no-wifi-address]
 
---ram selects only the legacy static ADT geometry (fixture compatibility; default 16g, else env PIANO_RAM_PROFILE). It does not
-select the memory a 0006 FD uses: the live FDT/UEFI probe replaces the static run, window request and /pram on every unit. The
-16g static values also remain the old-FD L2 fallback. --ram-window still wins for that static request.
+--ram selects only the legacy static ADT geometry of that SKU (fixture compatibility; else env PIANO_RAM_PROFILE). It does not
+select the memory a 0006 FD uses: the live FDT/UEFI probe replaces the static run, window request and /pram on every unit.
+Without --ram the static values are the old-FD fallback (ram_profiles.OldFdFallback: the smallest class's run, its request one
+block lower), the one geometry an FD before 0006 serves on 8, 12, 16 and 24 GB alike. --ram-window still wins for the request.
 
 --data / --trust: the payload carries a Data seed / trust cache (their /chosen/memory-map slots).
 --addon: the payload carries Payloads/kernel.macho.gpuaddon (the /chosen/memory-map GpuAddon slot DarwinBoot fills): a RAM test image
@@ -21,8 +22,9 @@ select the memory a 0006 FD uses: the live FDT/UEFI probe replaces the static ru
 --psci-method: override /psci method (default: the DTS's, "smc"; "hvc" only for a test inside the VM).
 The [arm-io.*] nodes of configs/k27-gop-display.toml go under /arm-io: /arm-io/gop-display, the display nub of NativeGopDisplay on
   the boot framebuffer (docs/drivers/native-gop-display.md). --no-gop-display leaves them out (the ADT without a display).
-Every generated ADT carries the universal DarwinBoot memory-plan placeholders. Their static DRAM/window//pram values remain the
-legacy 16g identity for old-FD compatibility; firmware/patches/darwinboot/0006 probes and replaces them on a new FD.
+Every generated ADT carries the universal DarwinBoot memory-plan placeholders. The static DRAM/window//pram values are the
+old-FD fallback (ram_profiles.OldFdFallback: 0x8c0000000 + 5 GiB, 5114 MiB, /pram 0x9ffe00000); firmware/patches/darwinboot/0006
+probes and replaces them on a new FD, so only a new ADT on an old FD uses them, on every capacity.
 --wifi-address-file FILE: the unit's own Wi-Fi address (one line, six hex pairs separated by colons), private: by default
   private/wifi-address when that file exists (never committed), --no-wifi-address the identity table's value. It replaces
   /chosen mac-address-wifi0, which en0 takes (PianoUnitMac.h: PianoNullEthernet and the Wi-Fi station). Without it the table's
@@ -182,7 +184,8 @@ def main():
     # The RAM SKU of the unit (tooling/adt/ram_profiles.py): its run in the dtb's /memory reg, payload.dram_size, the window
     # request and /pram. Default 16g (dts/piano.dts's own geometry: the bytes do not change), else env PIANO_RAM_PROFILE.
     p.add_argument('--ram', choices=ram_profiles.names(), default=os.environ.get('PIANO_RAM_PROFILE') or None,
-                   help='the unit\'s RAM SKU (default 16g; env PIANO_RAM_PROFILE); 12g and 8g are not verified on a real unit')
+                   help='that SKU\'s static geometry instead of the universal ADT\'s old-FD fallback (env PIANO_RAM_PROFILE); '
+                        '12g and 8g are not verified on a real unit')
     p.add_argument('--extra-ram', action='store_true',
                    help='add the 384-byte /chosen/piano-extra-ram placeholder for DarwinBoot GPU and region0 pools')
     p.add_argument('--bt-address-file', type=Path, help='the unit Bluetooth address (default: private/bluetooth-address if present)')
@@ -208,7 +211,7 @@ def main():
     p.add_argument('--hw-serial', default=os.environ.get('PIANO_HW_SERIAL'),
                    help="the unit's 8-hex ABL fastboot serial (env PIANO_HW_SERIAL; empty: no property)")
     a = p.parse_args()
-    profile = ram_profiles.get(a.ram) if a.ram is not None else ram_profiles.get(ram_profiles.DEFAULT)
+    profile = ram_profiles.get(a.ram) if a.ram is not None else ram_profiles.old_fd_fallback()
     if profile is None:
         # argparse checks choices on the command line only: an env default is checked here.
         p.error(f'--ram {a.ram}: unknown RAM profile (known: {", ".join(ram_profiles.names())}; the unit\'s DDR top decides, '
@@ -289,11 +292,13 @@ def main():
           f'{f", with /chosen piano-hw-serial {a.hw_serial}" if a.hw_serial else ""}'
           f'{f", with the RTC-invalid clock floor {a.clock_floor}" if a.clock_floor is not None else ""}')
     if profile.run != DTS_RUN:
-        # 16g is the DTS's own geometry: its line stays as it always was; another SKU names what was rewritten.
+        # 16g is the DTS's own geometry: its line stays as it always was; another SKU (or the universal ADT's old-FD fallback)
+        # names what was rewritten.
         window_mib = a.ram_window >> 20 if a.ram_window is not None else profile.window_mib
+        what = ' (the universal ADT\'s old-FD fallback)' if profile is ram_profiles.OLD_FD_FALLBACK else ''
         print(f'ram {profile.name}: DDR run 0x8c0000000..{profile.run_top:#x} in {dtb.name}, window request {window_mib} MiB'
               f'{"" if a.ram_window is None else " (--ram-window, not the table\'s)"} of {profile.window_mib}, /pram '
-              f'{profile.pram_base:#x}; {ram_profiles.status(profile)}', file=sys.stderr)   # builders send stdout away
+              f'{profile.pram_base:#x}{what}; {ram_profiles.status(profile)}', file=sys.stderr)   # builders send stdout away
 
 
 if __name__ == '__main__':

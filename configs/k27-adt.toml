@@ -13,9 +13,10 @@
 "persistent_data" = true
 # Static legacy-L2 XNU RAM request (/chosen darwinboot-memory-size). With firmware/patches/darwinboot/0006 and the universal
 # placeholders added by make-piano-adt.py, DarwinBoot probes ABL's FDT and the UEFI map and replaces this value, dram-base/size
-# and /pram at boot; it is not a per-SKU runtime row. An old FD ignores the placeholders and uses this 16g-compatible request:
-# 13 GiB less 4 MiB in the hole-free static run 0x8c0000000..0xc00000000, with the kernel collection's 2 MiB block offset and
-# /pram at 0xbffe00000. The 13 GiB value is only the old parser/allocation bound, not the new probe's maximum.
+# and /pram at boot; it is not a per-SKU runtime row. The universal ADT does not carry this request: make-piano-adt.py replaces
+# it with the old-FD fallback (tooling/adt/ram_profiles.py OldFdFallback: the smallest class's run 0x8c0000000..0xa00000000,
+# 5114 MiB, /pram 0x9ffe00000), the one static geometry an FD before 0006 serves on 8, 12, 16 and 24 GB alike. Only `--ram 16g`
+# writes this row (13 GiB less 4 MiB, /pram 0xbffe00000). The 13 GiB run is the DTS's own and the old parser/allocation bound.
 "owned_memory_size" = "0x33fc00000"
 # The OS volume of the VM's os.img (macOS 27.0.1); natively nothing provides it before the UFS work (M3), so the kernel waits
 # for root there. Kept so the same ADT works the moment a block device with this volume appears.

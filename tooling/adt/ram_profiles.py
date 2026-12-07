@@ -140,8 +140,36 @@ LARGEST = max(PROFILES, key=lambda p: p.run)
 TABLE_JSON = 'ram_profile'
 
 
+class OldFdFallback(Profile):
+    """The static geometry of the ONE universal ADT (tooling/adt/make-piano-adt.py's default) for an FD before
+    firmware/patches/darwinboot/0006: that DarwinBoot's DarwinWindowFit takes a request at or below its 8 GiB floor only whole,
+    never shrunk, and /pram is the ADT's. One geometry is safe on 8, 12, 16 and 24 GB alike only as the smallest class's: its run
+    exists on every unit seen, its /pram (run top less 2 MiB) is inside every unit's DRAM, and its request fits whole on all of
+    them. The request is one 2 MiB block below that row's, so it is no row's window: the tools that read a SKU from an ADT (its
+    piano-gpu-mem-cap-mib, the "never verified on a unit" gate, the ram_profile key of a record) read none from a universal ADT.
+    A 0006 FD overwrites all of it from the live probe (L0/L1); only this compatibility path uses the common floor."""
+    name = 'old-fd'
+
+    def __init__(self):
+        row = min(PROFILES, key=lambda p: p.run)
+        super().__init__(self.name, row.gib, row.run, row.measured,
+                         'the universal ADT\'s static geometry for an FD before 0006: the smallest class\'s run')
+
+    @property
+    def owned(self):
+        return self.run - HEADROOM - BLOCK
+
+
+OLD_FD_FALLBACK = OldFdFallback()
+
+
 def names():
     return tuple(p.name for p in PROFILES)
+
+
+def old_fd_fallback():
+    """The row the universal ADT carries for an FD before 0006 (OldFdFallback): not a SKU of the table, never a --ram value."""
+    return OLD_FD_FALLBACK
 
 
 def get(name):

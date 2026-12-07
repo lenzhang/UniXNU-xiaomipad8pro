@@ -11,8 +11,9 @@
     compatible = "xiaomi,piano", "qcom,sm8750";
 
     // Static legacy ADT identity only, not the runtime memory source. A 0006 DarwinBoot probes ABL's live /memory,
-    // /reserved-memory and /ddr-regions on every unit and replaces this row, /pram and the window request. An old FD uses
-    // this 16g-compatible 13 GiB hole-free run (0x8c0000000..0xc00000000) and its 13308 MiB request as the L2 fallback.
+    // /reserved-memory and /ddr-regions on every unit and replaces this row, /pram and the window request. make-piano-adt.py
+    // rewrites the compiled reg to the universal ADT's old-FD fallback (the smallest class's run, tooling/adt/ram_profiles.py
+    // OldFdFallback) or, with --ram, to that SKU's: this 13 GiB hole-free run is the 16g row.
     // The measured 16g region1 holes below 0x8c0000000 are documented in docs/hyp-evidence/memory-map-running-dt.txt;
     // they are inputs to the live probe's excluded list, not constants in this DTS.
     memory@8c0000000 {

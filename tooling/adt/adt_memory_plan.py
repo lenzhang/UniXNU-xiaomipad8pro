@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Add DarwinBoot's universal, zeroed memory-plan placeholders to /chosen.
 
-The static dram-base/dram-size/darwinboot-memory-size and root /pram values deliberately stay the 16g legacy identity: an old FD
-therefore boots a new ADT through the old path. A new FD requires the complete zeroed set below and replaces it from the live FDT/EFI
-map (L0/L1). Without the complete set, a new FD selects L2.
+The static dram-base/dram-size/darwinboot-memory-size and root /pram values are the old-FD fallback (tooling/adt/ram_profiles.py
+OldFdFallback: the smallest class's run, its request one block lower): an FD before 0006 boots the universal ADT on 8, 12, 16 and
+24 GB alike through the old path, with that window. A new FD requires the complete zeroed set below and replaces it from the live
+FDT/EFI map (L0/L1). Without the complete set, a new FD selects L2.
 
 The placeholders are zero for their readers too, not only for DarwinBoot: an FD without the probe leaves them as they are, and
 the kernel reads an all-zero darwinboot-dram-banks as no list (patches/k27/0138), so dram-base/dram-size decide what is DRAM there.

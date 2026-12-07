@@ -393,30 +393,38 @@ class Adts(unittest.TestCase):
         return script
 
     def test_16g_bytes_do_not_change(self):
-        """The default ADT, --ram 16g, PIANO_RAM_PROFILE=16g and main's script build the same bytes (pad1's k27 line and the
-        27.3 line's k273 identity, with the per-unit options both reference units get)."""
+        """--ram 16g, PIANO_RAM_PROFILE=16g and main's script build the same bytes (pad1's k27 line and the 27.3 line's k273
+        identity, with the per-unit options both reference units get). The default ADT is that no longer: without --ram it carries
+        the universal old-FD fallback (ram_profiles.OldFdFallback), the one static geometry an FD before 0006 serves on every
+        capacity (review P1-4)."""
         script = self.mains_script()
         for identity, extra in IDENTITIES.items():
             with self.subTest(identity=identity):
-                plain, result = self.build(f'{identity}-16g-default', *extra)
+                plain, result = self.build(f'{identity}-16g-flag', '--ram', '16g', *extra)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn('ram ', result.stderr, 'the 16g line stays as it was')
                 reference = plain.read_bytes()
-                for tag, more, env in ((f'{identity}-16g-flag', ('--ram', '16g'), None),
-                                       (f'{identity}-16g-env', (), {**self.env, 'PIANO_RAM_PROFILE': '16g'})):
-                    out, result = self.build(tag, *extra, *more, env=env)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(out.read_bytes(), reference, tag)
+                out, result = self.build(f'{identity}-16g-env', *extra, env={**self.env, 'PIANO_RAM_PROFILE': '16g'})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(out.read_bytes(), reference, 'the env names the same SKU')
                 if script is not None:
-                    out, result = self.build(f'{identity}-16g-main', *extra, script=script)
+                    out, result = self.build(f'{identity}-16g-main', '--ram', '16g', *extra, script=script)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(reference, memory_adt.add_memory_plan_placeholders(out.read_bytes()),
                                      "main's static bytes plus exactly the universal placeholders")
+                default, result = self.build(f'{identity}-default', *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('ram old-fd: DDR run 0x8c0000000..0xa00000000 in ', result.stderr)
+                self.assertIn('/pram 0x9ffe00000 (the universal ADT\'s old-FD fallback); NOT verified on a real unit', result.stderr)
+                facts = ram.adt_facts(default.read_bytes())
+                self.assertEqual((facts['dram_base'], facts['dram_size'], facts['window'], facts['pram_base']),
+                                 (ram.RUN_BASE, 0x140000000, ram.OLD_FD_FALLBACK.owned, 0x9ffe00000))
+                self.assertEqual(ram.OLD_FD_FALLBACK.owned, 0x13fa00000)
 
     def test_sku_adts_carry_their_row_and_nothing_else(self):
         dump = adt_dump()
         for identity, extra in IDENTITIES.items():
-            plain, _ = self.build(f'{identity}-16g-plain', *extra)
+            plain, _ = self.build(f'{identity}-16g-plain', '--ram', '16g', *extra)
             before = flatten(dump.parse_tree(plain.read_bytes()))
             for name in ('12g', '8g'):
                 row = ram.get(name)
@@ -509,6 +517,36 @@ class Adts(unittest.TestCase):
         problem(sixteen, 0xa80000000, 'no RAM profile has that top')
         # An 8g ADT on a unit whose top no row describes is sound (its DRAM is below it): the tool checks the image, not the unit.
         self.assertEqual(check(eight, '--unit-run-top', '0xa80000000').returncode, 0)
+
+    def test_the_universal_adt_boots_on_every_capacity_with_an_old_fd(self):
+        """Review P1-4: the ONE universal ADT on an FD before 0006 (its DarwinWindowFit: a request at or below 8 GiB is never
+        shrunk and must fit the run whole; /pram is the ADT's). Its static values are the smallest class's geometry, the
+        request one block below that row's: on 8, 12, 16 and 24 GB the window is taken whole and /pram lies inside the DRAM.
+        With the 16g values of before, an 8 GB unit drew NO WINDOW and a 12 GB unit got /pram above its DRAM."""
+        kc, fd = self.tmp / 'universal.kc', self.tmp / 'old.fd'
+        kc.write_bytes(struct.pack('<8I', 0xfeedfacf, 0x0100000c, 0, 12, 1, 72, 0, 0) +
+                       struct.pack('<II16sQQQQiiii', 0x19, 72, b'__TEXT', 0x100004000, 0x4000, 0, 0, 5, 5, 0, 0))
+        fd.write_bytes(b'old')
+        adt, built = self.build('k27-universal')                        # the default ADT: no --ram
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertTrue(memory_adt.has_memory_plan(adt.read_bytes()))
+        facts = ram.adt_facts(adt.read_bytes())
+        for bound in (0x200000000, 0x340000000):                         # an FD without 0001 (8 GiB bound) and one with it
+            Path(str(fd) + '.ram-window').write_text(f'{hashlib.sha256(b"old").hexdigest()} {bound:#x}\n')
+            for name, top in (('8g', 0xa00000000), ('12g', 0xb00000000), ('16g', 0xc00000000), ('24g', 0xe00000000)):
+                with self.subTest(fd_bound=hex(bound), unit=name):
+                    result = subprocess.run([sys.executable, str(TOOLS / 'check-ram-window.py'), '--adt', str(adt), '--kc', str(kc),
+                                             '--fd', str(fd), '--unit-run-top', hex(top)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn('window with the run whole: 0x8c0004000..0x9ffa04000 (5114 MiB)', result.stdout)
+                    self.assertIn('static simulation only: the universal ADT selects this L2 path only with an old FD', result.stdout)
+        self.assertEqual((facts['dram_base'], facts['dram_size'], facts['window'], facts['pram_base']),
+                         (ram.RUN_BASE, 0x140000000, 0x13fa00000, 0x9ffe00000))
+        # The static values name no SKU: no tool takes the universal ADT for the 8g row (its GPU cap, its unverified gate).
+        self.assertIsNone(common.ram_profile_of_window(facts['window']))
+        self.assertEqual(common.ram_record(facts['window']), {})
+        self.assertIsNone(load('build_esp', DEVICE / 'tooling/persist/build-esp.py').ram_profile_of(adt))
+        self.assertIsNone(ram.window_profile(facts['window'], adt.read_bytes()))
 
     def test_readers_and_the_esp_argument_line(self):
         build_esp = load('build_esp', DEVICE / 'tooling/persist/build-esp.py')

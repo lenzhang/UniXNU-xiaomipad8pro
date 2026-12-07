@@ -93,7 +93,9 @@ class RoundTrip(unittest.TestCase):
 
 
 class GeneratedAdt(unittest.TestCase):
-    def test_default_adt_is_universal_with_legacy_static_values(self):
+    def test_default_adt_is_universal_with_the_old_fd_fallback(self):
+        """The default ADT carries the placeholders and the one static geometry an FD before 0006 serves on every capacity
+        (ram_profiles.OldFdFallback: review P1-4; the 16g values of before drew NO WINDOW on an 8 GB unit with an old FD)."""
         research = Path(os.environ.get('UNIXNU_RESEARCH', Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research'))
         if not (shutil.which('dtc') and (research / 'UniXNU/scripts/unixnu/config.py').exists()
                 and (research / 'UniXNU-sm8750-common/dts').exists()):
@@ -109,12 +111,12 @@ class GeneratedAdt(unittest.TestCase):
             self.assertTrue(x.has_memory_plan(tree))
             parsed = load('adt_dump', TOOLS / 'adt-dump.py').parse_tree(tree)
             chosen = next(dict(props) for props, _ in parsed[1] if dict(props).get('name') == b'chosen\0')
-            # New ESP + old FD: these are exactly the old 16g L2 inputs.
-            self.assertEqual(struct.unpack('<Q', chosen['darwinboot-memory-size'])[0], 0x33fc00000)
+            # New ESP + old FD: the smallest class's run, the request one block below its row's, /pram 2 MiB below its top.
+            self.assertEqual(struct.unpack('<Q', chosen['darwinboot-memory-size'])[0], 0x13fa00000)
             self.assertEqual(struct.unpack('<QQ', chosen['dram-base'] + chosen['dram-size']),
-                             (0x8c0000000, 0x340000000))
+                             (0x8c0000000, 0x140000000))
             pram = next(dict(props) for props, _ in parsed[1] if dict(props).get('name') == b'pram\0')
-            self.assertEqual(struct.unpack('<QQ', pram['reg']), (0xbffe00000, 0x100000))
+            self.assertEqual(struct.unpack('<QQ', pram['reg']), (0x9ffe00000, 0x100000))
 
 
 if __name__ == '__main__':
