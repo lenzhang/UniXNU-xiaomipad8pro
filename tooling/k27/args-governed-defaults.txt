@@ -95,12 +95,12 @@ piano-keyboard-hall-active-low|E|1|package/PianoKeyboard/PianoKeyboard.cpp:204|b
 piano-policy-lid|A|1|package/PianoPolicy/PianoPolicy.cpp:135|gArgs\.lid = bootArg\("piano-policy-lid", (1)\)
 piano-policy-profile|A|2|package/PianoPolicy/PianoPolicy.cpp:136|gArgs\.profile = bootArg\("piano-policy-profile", (2)\)
 piano-policy-lid-arm|E|1|package/PianoPolicy/PianoPolicy.cpp:435|bootArg\("piano-policy-lid-arm",\s?(1)\)
-native-gop-display-builtin|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1459|uint32_t builtin = (1);
-native-gop-display-night-shift|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1610|unsigned nightShift = (1);
-native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1787|unsigned shot = (1);
-native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1673|unsigned lossless = (1);
-piano-gop-swapinfo-hold|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1560|uint32_t swapInfoHold = (1);|ABI 1 and 2 panel power edges hold and flush swap info. Explicit 0 is the rollback.
-piano-dark-idle|A|15|package/NativeGopDisplay/NativeGopDisplay.cpp:1569|uint32_t darkIdle = (15);|Pad1 live 2026-12-03: dark scan-out 10 Hz, 2.7 to 2.0 W, 38 ms wake to 120 Hz, zero timeouts. Boot and live overrides remain available.
+native-gop-display-builtin|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1474|uint32_t builtin = (1);
+native-gop-display-night-shift|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1625|unsigned nightShift = (1);
+native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1802|unsigned shot = (1);
+native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1688|unsigned lossless = (1);
+piano-gop-swapinfo-hold|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1575|uint32_t swapInfoHold = (1);|ABI 1 and 2 panel power edges hold and flush swap info. Explicit 0 is the rollback.
+piano-dark-idle|A|15|package/NativeGopDisplay/NativeGopDisplay.cpp:1584|uint32_t darkIdle = (15);|Pad1 live 2026-12-03: dark scan-out 10 Hz, 2.7 to 2.0 W, 38 ms wake to 120 Hz, zero timeouts. Boot and live overrides remain available.
 piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1427|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
 piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1449|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
 piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1460|bootArg\("piano-dpu-flip-ring", (1)\)
@@ -171,7 +171,7 @@ native-ufs-shared-part|V|-|package/NativeUfs/NativeUfs.cpp:4683|(gWantShared = g
 # The release kernel predates the ADT clock-floor reader. Keep the legacy settime.sh fallback.
 droidvm-utc|C|1794497308|-|-|legacy userspace RTC-invalid clock fallback
 droidvm-tz|V|-|-|-|no repo reader: the seed settime.sh's tz repoint (kern.bootargs reader) never fires; /etc/localtime is the OS image's own setting
-native-gop-display-vblank-irq|E|1|package/NativeGopDisplay/NativeGopDisplay.cpp:2119|uint32_t vblankArg = (1);|the DPU's vsync as the display tick (K11 #6); 0 keeps the software timers (the leash/miss fallbacks unchanged)
+native-gop-display-vblank-irq|E|1|package/NativeGopDisplay/NativeGopDisplay.cpp:2134|uint32_t vblankArg = (1);|the DPU's vsync as the display tick (K11 #6); 0 keeps the software timers (the leash/miss fallbacks unchanged)
 piano-adsp-icc|A|1|package/PianoPower/PianoAdsp.cpp:851|uint32_t enabled = (1);|apply ADSP DDR interconnect proxy votes before Q6 reset release
 piano-rsc-irq|E|1|package/PianoPower/PianoAdsp.cpp:675|uint32_t gRscIrqArg = (1);|the RSC TCS-done wake between the polls (K11 #7, PianoRscIrq.h; PianoKeyboard/PianoCamera/PianoVideo read the same default); 0 keeps the 1 ms sleeps, and the no-sleep readers (Wifi/Bt/A830) stay polled either way
 # wifi6-he (20261202): HE (802.11ax) joins, default-on since the Round-2 enable (2026-12-06) — piano-wifi-he=0 keeps
@@ -181,20 +181,20 @@ piano-wifi-he|A|1|package/PianoWifi/PianoWifi.cpp:446|gArgs\.wifiHe = bootArg\("
 piano-wifi-sae|A|1|package/PianoWifi/PianoWifi.cpp:454|gArgs\.wifiSae = bootArg\("piano-wifi-sae", (1)\)|ledger 18 (2026-12-08): WPA3-SAE Personal joins on by default (the menu's SAE request, upper-auth 0x40, maps to the wpa3-sae profile; d4c182fe1 had it off after the Round-2 gate); sae_host's switch-on WPA2 drive identity is the host re-qualification (a WPA2-PSK profile's drive byte for byte the switch off's on every network the switch off joins). piano-wifi-sae=0 stays on a line as the explicit rollback; one live WPA3-SAE join and the 30-min one-pad soak are the tablet gate
 
 # --- Installed driver levels (2026-12-03). Each shared reader must agree. ---
-piano-gpu|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:83|uint32_t enabled=0, gpuLevel=pianoboot::(kDefaultGpuLevel);|driver level
+piano-gpu|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:90|uint32_t enabled=0, gpuLevel=pianoboot::(kDefaultGpuLevel);|driver level
 piano-gpu|A|2|package/PianoA830/board/PianoA830.cpp:2932|bootArg\("piano-gpu", pianoboot::(kDefaultGpuLevel)|driver level
 piano-gpu|A|2|package/PianoA830/board/PianoA830Board.cpp:148|uint32_t level = pianoboot::(kDefaultGpuLevel);|driver level
 piano-gpu|A|2|package/PianoPolicy/PianoPolicy.cpp:151|bootArg\("piano-gpu", pianoboot::(kDefaultGpuLevel)|driver level
 piano-usb|A|2|package/PianoDwc3/PianoDwc3.cpp:164|bootArg\("piano-usb", pianoboot::(kDefaultUsbLevel)|driver level
 piano-usb|A|2|package/PianoUsbHost/PianoUsbHost.cpp:2868|bootArg\("piano-usb", pianoboot::(kDefaultUsbLevel)|driver level
 piano-keyboard|A|2|package/PianoKeyboard/PianoKeyboard.cpp:185|bootArg\("piano-keyboard", pianoboot::(kDefaultKeyboardLevel)|driver level
-piano-backlight|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1598|unsigned backlight = pianoboot::(kDefaultBacklightLevel);|driver level
+piano-backlight|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1613|unsigned backlight = pianoboot::(kDefaultBacklightLevel);|driver level
 piano-backlight|A|2|package/PianoBacklight/PianoBacklight.cpp:115|bootArg\("piano-backlight", pianoboot::(kDefaultBacklightLevel)|driver level
 piano-backlight|A|2|package/PianoSensors/PianoSensors.cpp:143|bootArg\("piano-backlight", pianoboot::(kDefaultBacklightLevel)|driver level
-piano-touch|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1624|unsigned touch = pianoboot::(kDefaultTouchLevel);|driver level
+piano-touch|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1639|unsigned touch = pianoboot::(kDefaultTouchLevel);|driver level
 piano-touch|A|2|package/PianoTouch/PianoTouch.cpp:191|bootArg\("piano-touch", pianoboot::(kDefaultTouchLevel)|driver level
 piano-cpufreq|A|3|package/PianoThermal/PianoThermal.cpp:175|bootArg\("piano-cpufreq", pianoboot::(kDefaultCpuFreqLevel)|driver level
-piano-dpu|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1653|unsigned dpuLevel = pianoboot::(kDefaultDpuLevel), dpuFlip = 4;|driver level
+piano-dpu|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1668|unsigned dpuLevel = pianoboot::(kDefaultDpuLevel), dpuFlip = 4;|driver level
 piano-dpu|A|2|package/PianoDpu/DpuSliceArgs.h:60|argNumber\("piano-dpu", pianoboot::(kDefaultDpuLevel)|driver level
 piano-dpu|A|2|package/PianoDpu/PianoDpu.cpp:79|bootArg\("piano-dpu", pianoboot::(kDefaultDpuLevel)|driver level
 piano-dpu|A|2|package/include/PianoDpDisplay.h:35|arg\("piano-dpu", pianoboot::(kDefaultDpuLevel)|driver level
@@ -229,15 +229,15 @@ piano-usbhost|A|4|package/PianoA830/board/PianoA830.cpp:2484|uint32_t usbHost = 
 piano-usbhost|A|4|package/PianoDwc3/PianoDwc3.cpp:1859|bootArg\("piano-usbhost", pianoboot::(kDefaultUsbHostLevel)|driver level
 piano-usbhost|A|4|package/PianoPower/PianoPower.cpp:290|bootArg\("piano-usbhost", pianoboot::(kDefaultUsbHostLevel)|driver level
 piano-usbhost|A|4|package/PianoUsbHost/PianoUsbHost.cpp:141|bootArg\("piano-usbhost", pianoboot::(kDefaultUsbHostLevel)|driver level
-piano-dp|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1127|a\.dp = pianoboot::(kDefaultDpLevel);|driver level
+piano-dp|A|2|package/NativeGopDisplay/NativeGopDisplay.cpp:1142|a\.dp = pianoboot::(kDefaultDpLevel);|driver level
 piano-dp|A|2|package/PianoDp/PianoDp.cpp:69|bootArg\("piano-dp", pianoboot::(kDefaultDpLevel)|driver level
 piano-dp|A|2|package/PianoPower/PianoPower.cpp:201|bootArg\("piano-dp", pianoboot::(kDefaultDpLevel)|driver level
 piano-dp|A|2|package/include/PianoDpDisplay.h:36|arg\("piano-dp", pianoboot::(kDefaultDpLevel)|driver level
 
 # --- Installed feature values verified on hardware (2026-12-03) ---
 piano-dpu-panel|A|0|package/PianoDpu/DpuSliceArgs.h:88|argNumber\("piano-dpu-panel", (0), 0, UINT32_MAX\)|diagnostic default=1
-piano-dpu-panel|A|0|package/NativeGopDisplay/NativeGopDisplay.cpp:1620|unsigned dpuPanel = (0);
-piano-dpu-flip|A|4|package/NativeGopDisplay/NativeGopDisplay.cpp:1653|dpuFlip = (4);
+piano-dpu-panel|A|0|package/NativeGopDisplay/NativeGopDisplay.cpp:1635|unsigned dpuPanel = (0);
+piano-dpu-flip|A|4|package/NativeGopDisplay/NativeGopDisplay.cpp:1668|dpuFlip = (4);
 piano-dpu-flip|A|4|package/include/PianoDpDisplay.h:35|arg\("piano-dpu-flip", (4)\)
 piano-ir|A|2|package/PianoIR/PianoIR.cpp:85|if \(!PE_parse_boot_argn\("piano-ir", &level, sizeof level\)\) level = (2);|driver level
 piano-sleep-usb|A|0|package/PianoDwc3/PianoDwc3.cpp:184|bootArg\("piano-sleep-usb", (0)\)|diagnostic default=1
