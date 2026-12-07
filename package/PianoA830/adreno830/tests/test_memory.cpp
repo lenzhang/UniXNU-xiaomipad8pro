@@ -7,7 +7,6 @@
 #include <mutex>
 #include <thread>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
-extern "C" volatile uint32_t native_adreno_pool_shape[6],native_adreno_pool_stats[8];
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
 {CHECK(out);*out={};return fixture.cpu_status;}
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)

@@ -54,7 +54,8 @@ enum {
     NativeAdrenoParamsHostImport = 1, /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsGpuPrivate = 4, /* retired (IMPL-WP3: no GPU tier): never advertised; a GPU-private BoAlloc request is served like an ordinary BO */
     NativeAdrenoParamsSubmitManifest = 8,      /* fixed Method 19 */
-    NativeAdrenoParamsSubmitManifestSeed = 16  /* tagged Method 19 entries and Method 20 */
+    NativeAdrenoParamsSubmitManifestSeed = 16, /* tagged Method 19 entries and Method 20 */
+    NativeAdrenoParamsPurgeable = 32          /* pageable owned BOs and Method 21 */
 };
 enum { NativeAdrenoBoAllocGpuPrivate = 4 };
 struct NativeAdrenoAbiBoAlloc {

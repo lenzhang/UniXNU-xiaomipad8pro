@@ -399,6 +399,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     params->input_bits=input_bits_;params->output_bits=output_bits_;
     params->flags=NativeAdrenoParamsHostImport;
     if(abi_extensions_)params->flags|=NativeAdrenoParamsSubmitManifest|NativeAdrenoParamsSubmitManifestSeed;
+    if(vm_->paged() && window_bytes_)params->flags|=NativeAdrenoParamsPurgeable;
     params->max_bo_bytes=maxObjectBytes();   /* UniXNU-piano: the window's in macOS builds */
     return kIOReturnSuccess;
 }

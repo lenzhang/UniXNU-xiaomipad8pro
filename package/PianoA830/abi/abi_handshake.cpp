@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The NativeAdreno ABI v2 handshake as Turnip's darwin KMD makes it (tu_knl_darwin.cc dw_open_connection and device creation), over
+/* The NativeAdreno ABI v3 handshake as Turnip's darwin KMD makes it (tu_knl_darwin.cc dw_open_connection and device creation), over
  * IOKit: on the host against Adreno830's host simulator (tests/hostsim: host_gpu_service + host_iokit_shim, HOSTSIM_GPU=a830), built
  * and run by tooling/k27/check-a830-abi-host.py. Open the accelerator with type 0x4147, find an admitted selector with the tunnel
- * probe, then through the tunnel: Query (abi_version 2), GetDeviceInfo (the A830's facts), CreateQueue, BoAlloc/BoMap at va_start,
+ * probe, then through the tunnel: Query, GetDeviceInfo (the A830's facts), CreateQueue, BoAlloc/BoMap at va_start,
  * BoCpuMap + IOConnectMapMemory64, sustained Submit and WaitFence, GetTimestamp, GetStatus, unmap/free/close. Then the v1 records
  * a Turnip built against the VM's ABI would send (a 416-byte Submit) must be refused. Prints one PASS line or the first failure. */
 #include <IOKit/IOKitLib.h>
@@ -46,7 +46,8 @@ int main(void)
 
   struct NativeAdrenoAbiParams params = {};
   REQUIRE(call(NativeAdrenoMethodQuery, NULL, 0, &params, sizeof params) == KERN_SUCCESS, "Query");
-  REQUIRE(params.abi_version == NativeAdrenoAbiVersion && params.abi_version == 2, "abi_version %u, want 2", params.abi_version);
+  REQUIRE(params.abi_version == NativeAdrenoAbiVersion, "abi_version %u, want %u", params.abi_version, unsigned(NativeAdrenoAbiVersion));
+  REQUIRE(params.flags & NativeAdrenoParamsPurgeable, "paged A830 client must advertise purgeability");
   REQUIRE(!(params.flags & NativeAdrenoParamsOwnedCoherent), "OwnedCoherent reported (PianoA830 never sets it)");
   struct NativeAdrenoAbiDeviceInfo info = {};
   REQUIRE(call(NativeAdrenoMethodGetDeviceInfo, NULL, 0, &info, sizeof info) == KERN_SUCCESS, "GetDeviceInfo");
@@ -105,7 +106,7 @@ int main(void)
   REQUIRE((kr == KERN_SUCCESS && !status.faults) || kr == kIOReturnUnsupported, "GetStatus = %#x (faults %llu, suspends %llu)", kr, (unsigned long long)status.faults,
           (unsigned long long)status.suspends);
 
-  /* What a v1 Turnip sends: a 416-byte Submit (16 buffers) must be refused, never read as v2. */
+  /* A v1 Turnip sends a 416-byte Submit with 16 buffers. The tunnel must reject it. */
   REQUIRE(call(NativeAdrenoMethodSubmit, &submit, 32 + 24 * 16, &fence, sizeof fence) != KERN_SUCCESS, "a v1 (416-byte) Submit was accepted");
 
   const char *extensions = getenv("HOSTSIM_GPU_ABI_EXT");
@@ -132,19 +133,33 @@ int main(void)
     REQUIRE(call(NativeAdrenoMethodWaitFence, &wait, sizeof wait, NULL, 0) == KERN_SUCCESS, "manifest fence retirement");
   } else REQUIRE(manifest_reply.fence == UINT64_MAX, "disabled manifest changed output bytes");
 
+  NativeAdrenoAbiBoSetPurgeable purge{bo.handle, NativeAdrenoPurgeableVolatile, 0};
+  NativeAdrenoAbiBoSetPurgeableReply previous{};
+  REQUIRE(call(NativeAdrenoMethodBoSetPurgeable, &purge, sizeof purge, &previous, sizeof previous) == kIOReturnBusy,
+          "BoSetPurgeable must refuse a CPU lease");
   REQUIRE(IOConnectUnmapMemory64(conn, lease.token, mach_task_self(), address) == KERN_SUCCESS, "unmap CPU view");
   struct NativeAdrenoAbiBoCpuUnmap unmap = {bo.handle, lease.token, 0};
   REQUIRE(call(NativeAdrenoMethodBoCpuUnmap, &unmap, sizeof unmap, NULL, 0) == KERN_SUCCESS, "BoCpuUnmap");
+  REQUIRE(call(NativeAdrenoMethodBoSetPurgeable, &purge, sizeof purge - 1, &previous, sizeof previous) != KERN_SUCCESS,
+          "BoSetPurgeable must refuse a short request");
+  REQUIRE(call(NativeAdrenoMethodBoSetPurgeable, &purge, sizeof purge, &previous, sizeof previous) == KERN_SUCCESS &&
+          previous.previous_state == NativeAdrenoPurgeableNonVolatile && !previous.reserved, "BoSetPurgeable Volatile");
+  purge.state = NativeAdrenoPurgeableEmpty;
+  REQUIRE(call(NativeAdrenoMethodBoSetPurgeable, &purge, sizeof purge, &previous, sizeof previous) == KERN_SUCCESS &&
+          previous.previous_state == NativeAdrenoPurgeableVolatile, "BoSetPurgeable Empty");
+  purge.state = NativeAdrenoPurgeableNonVolatile;
+  REQUIRE(call(NativeAdrenoMethodBoSetPurgeable, &purge, sizeof purge, &previous, sizeof previous) == KERN_SUCCESS &&
+          previous.previous_state == NativeAdrenoPurgeableEmpty, "BoSetPurgeable NonVolatile returns Empty");
   struct NativeAdrenoAbiBoFree freeing = {bo.handle};
   REQUIRE(call(NativeAdrenoMethodBoFree, &freeing, sizeof freeing, NULL, 0) == KERN_SUCCESS, "BoFree");
   REQUIRE(call(NativeAdrenoMethodCloseQueue, &queue, sizeof queue, NULL, 0) == KERN_SUCCESS, "CloseQueue");
   REQUIRE(IOServiceClose(conn) == KERN_SUCCESS, "IOServiceClose");
-  printf("PASS: NativeAdreno ABI v2 handshake over IOKit (%s, open 0x4147, tunnel selector %u): Query v%u (in %u / out %u bits, max BO %llu MiB), "
+  printf("PASS: NativeAdreno ABI v3 handshake over IOKit (%s, open 0x4147, tunnel selector %u): Query v%u (in %u / out %u bits, max BO %llu MiB), "
          "DeviceInfo chip %#x GMEM %u KiB VA %#llx+%#llx HBB %u UBWC %u flags %#x, queue, 64 KiB BO at %#llx, CPU lease, %u submits of %zu bytes -> "
          "fence %llu retired, timestamp, status; a v1 416-byte Submit refused\n",
          name, admitted, params.abi_version, params.input_bits, params.output_bits, (unsigned long long)(params.max_bo_bytes >> 20), info.chip_id,
          info.gmem_bytes >> 10, (unsigned long long)info.va_start, (unsigned long long)info.va_size, info.highest_bank_bit, info.ubwc_version,
          info.flags, (unsigned long long)mapped.iova, frames, sizeof submit, (unsigned long long)fence.fence);
-  printf("PASS: plug-in selectors 17–20 over the ABI v2 tunnel with extensions %s\n", enabled ? "enabled" : "disabled");
+  printf("PASS: selectors 17–20 with extensions %s, selector 21 Volatile/Empty with CPU-lease refusal\n", enabled ? "enabled" : "disabled");
   return 0;
 }

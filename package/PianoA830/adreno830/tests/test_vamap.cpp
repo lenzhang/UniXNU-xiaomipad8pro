@@ -26,7 +26,7 @@ static void failureSnapshots()
         {NativeAdrenoVmWhySpans,UINT64_MAX,UINT64_MAX,UINT64_MAX,nullptr,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX},true};
     s.usage={UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX};
     s.objects=s.capacity=s.pool=s.other=s.imports=UINT64_MAX;
-    s.backing={UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX};
+    s.backing={UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX,UINT64_MAX};
     char line[NativeAdrenoMapLineBytes];
     for(uint32_t method:{uint32_t(NativeAdrenoMethodBoAlloc),uint32_t(NativeAdrenoMethodBoImport),uint32_t(NativeAdrenoMethodBoMap)})
         for(unsigned row=0;row<NativeAdrenoFailureLines;++row) {

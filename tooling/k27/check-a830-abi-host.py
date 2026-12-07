@@ -82,7 +82,7 @@ def main():
     (out / 'abi_handshake.log').write_text(result.stdout + result.stderr)
     print((result.stdout + result.stderr).strip())
     if result.returncode or 'PASS' not in result.stdout:
-        sys.exit('check-a830-abi-host: the v2 handshake failed')
+        sys.exit('check-a830-abi-host: the v3 handshake failed')
     if not args.turnip:
         return 0
     archs = subprocess.run(['lipo', '-archs', str(args.turnip)], capture_output=True, text=True).stdout.split()

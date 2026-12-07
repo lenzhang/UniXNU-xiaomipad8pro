@@ -288,7 +288,7 @@ static void takeOverCases(uint32_t aperture_gib)
     /* CB0: slot 0, SID 0, ASID 1, LPAC slot 3. */
     NativeAdrenoGpuContext gpu;
     NativeAdrenoGmuContextReport gpuReport;
-    NativeAdrenoGpuContextConfig gpuConfig{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,aperture_gib,true};
+    NativeAdrenoGpuContextConfig gpuConfig{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,aperture_gib,false};
     const unsigned wcBefore=wcPages;
     CHECK(gpu.bringUp(gpuConfig,nullptr,&gpuReport)==kIOReturnSuccess && gpu.ready());
     CHECK(gpuReport.streams==2 && gpuReport.table_pages==(aperture_gib==64?32833u:aperture_gib==16?8209u:aperture_gib==4?2053u:1027u));
@@ -452,7 +452,7 @@ static void vmSyncBudget()
     CHECK(smmu.resetBank(2)==0 && smmu.resetBank(0)==0);
     NativeAdrenoGpuContext gpu;
     NativeAdrenoGmuContextReport report;
-    NativeAdrenoGpuContextConfig config{smmu.programmer(),0,1,0,3,0,1,0,2,true};
+    NativeAdrenoGpuContextConfig config{smmu.programmer(),0,1,0,3,0,1,0,2,false};
     CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess);
     NativeAdrenoVm *vm=gpu.vm();
     NativeAdrenoMemory a,b;
@@ -495,7 +495,7 @@ static void vmMapSyncCases()
     CHECK(gmu.bringUp(gmuConfig,nullptr,&gmuReport)==kIOReturnSuccess);
     NativeAdrenoGpuContext gpu;
     NativeAdrenoGmuContextReport gpuReport;
-    NativeAdrenoGpuContextConfig gpuConfig{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,2,true};
+    NativeAdrenoGpuContextConfig gpuConfig{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,2,false};
     CHECK(gpu.bringUp(gpuConfig,nullptr,&gpuReport)==kIOReturnSuccess);
     struct Map {NativeAdrenoVm *vm;uint64_t iova;unsigned permissions;uint32_t asid;} maps[2]={
         {gpu.vm(),0x20000000,ArmSmmu4KRead|ArmSmmu4KWrite,1},
@@ -794,7 +794,7 @@ static void wideFallbackCases()
         CHECK(programmer && programmer->id2==c.idr2);
         NativeAdrenoGpuContext gpu;
         NativeAdrenoGmuContextReport report;
-        NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,16,true};
+        NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,16,false};
         CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready());
         CHECK(report.table_pages==c.pages && gpu.apertureBytes()==c.aperture && gpu.inputBits()==c.input_bits);
         CHECK(model.at(A830SmmuModel::cb(0)+0x30)==(c.input_bits==34?tcrOf0(16):tcrOf(0)) && model.aborts==0 && model.violations==0);
@@ -819,7 +819,7 @@ static void wideFallbackCases()
         const NativeAdrenoSmmuProgrammer *programmer=smmu.programmer();
         NativeAdrenoGpuContext gpu;
         NativeAdrenoGmuContextReport report;
-        NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,64,true};
+        NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,64,false};
         fixture.contiguous_limit=c.limit;
         CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready());
         fixture.contiguous_limit=0;
@@ -848,8 +848,7 @@ static void wideFallbackCases()
         const NativeAdrenoSmmuProgrammer *programmer=smmu.programmer();
         NativeAdrenoGpuContext gpu;
         NativeAdrenoGmuContextReport report;
-        NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,c.gib,true};
-        config.paged=c.paged;
+        NativeAdrenoGpuContextConfig config{programmer,0,1,smmu.gpuStream().slot,smmu.lpacStream().slot,0,1,0,c.gib,c.paged};
         CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready() && gpu.paged()==c.paged);
         CHECK(gpu.apertureBytes()==c.aperture && gpu.inputBits()==c.input_bits &&
               (c.paged?report.table_pages>0 && report.table_pages<16:report.table_pages==32833u));
