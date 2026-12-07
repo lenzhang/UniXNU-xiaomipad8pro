@@ -373,11 +373,11 @@ void readArgs()
   // piano-wifi-en0 (default 1 at level 8 since boot 10o-en0, 0 below): the station takes PianoNullEthernet's address and
   // PianoWifiEthernet its en0 (the null stands down); 0 keeps Wi-Fi a second interface of its own address (en2).
   gArgs.en0 = bootArg("piano-wifi-en0", gArgs.level >= 8 ? 1 : 0);
-  // Power save is opt-in. It starts once the station port opens; firmware dozes between beacons.
-  // The root-only sysctl machdep.piano_wifi_ps
-  // turns it on (1) or off (0) at run time, each change logged. piano-wifi-l8stats=0: no firmware device counters with the
-  // status lines (by default they are asked for at each one, and the rates over its interval are printed with them).
-  gArgs.ps = bootArg("piano-wifi-ps", 0) ? 1 : 0;
+  // Power save is on by default (ledger 18, 2026-12-08: the Ubuntu port and stock Android doze at idle too); piano-wifi-ps=0
+  // is the explicit rollback. It starts once the station port opens; firmware dozes between beacons. The root-only sysctl
+  // machdep.piano_wifi_ps turns it on (1) or off (0) at run time, each change logged. piano-wifi-l8stats=0: no firmware device
+  // counters with the status lines (by default they are asked for at each one, the rates over the interval printed with them).
+  gArgs.ps = bootArg("piano-wifi-ps", 1) ? 1 : 0;
   gArgs.psIdleMs = bootArg("piano-wifi-psidle", 0);
   if (gArgs.psIdleMs > 10000) gArgs.psIdleMs = 0;
   // piano-wifi-aspm=1 (2026-11-29, WifiAspm.h): ASPM L1 on PCIe0 once level 8 runs, on both ends (L0s and the L1 substates

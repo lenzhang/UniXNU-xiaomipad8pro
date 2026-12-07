@@ -70,7 +70,7 @@ piano-wifi-native-boot|A|1|package/PianoWifi/PianoWifi.cpp:302|gArgs\.nativeBoot
 piano-wifi-reg-snap|A|1|package/PianoWifi/PianoWifi.cpp:305|gArgs\.regSnap = bootArg\("piano-wifi-reg-snap", (1)\)
 piano-wifi-reg-set|A|1|package/PianoWifi/PianoWifi.cpp:306|countrySetEnabled\(gArgs\.regSnap, bootArg\("piano-wifi-reg-set", (1)\)\)
 piano-wifi-l8status|A|60000|package/PianoWifi/PianoWifi.cpp:318|gArgs\.l8status = bootArg\("piano-wifi-l8status", (60000)\)
-piano-wifi-ps|A|0|package/PianoWifi/PianoWifi.cpp:372|gArgs\.ps = bootArg\("piano-wifi-ps", (0)\)|Station power save is opt-in after idle packet loss was reproduced with it enabled.
+piano-wifi-ps|A|1|package/PianoWifi/PianoWifi.cpp:380|gArgs\.ps = bootArg\("piano-wifi-ps", (1)\)|ledger 18 (2026-12-08): station power save is on by default, as the Ubuntu port's and stock Android's (boot 10q: doze ran, 0 % ping loss, -0.26 W idle); the 30-min one-pad soak is its qualification. piano-wifi-ps=0 stays on a line as the explicit rollback (the opt-in policy's reason, idle packet loss, is not reproduced by the 10q log)
 piano-wifi-deaf-restart|A|1|package/PianoWifi/PianoWifi.cpp:392|gArgs\.deafRestart = bootArg\("piano-wifi-deaf-restart", (1)\)
 piano-wifi-reg-11d|A|2|package/PianoWifi/PianoWifi.cpp:406|gArgs\.reg11d = bootArg\("piano-wifi-reg-11d", (2)\)
 piano-wifi-phy|A|2|package/PianoWifi/PianoWifi.cpp:420|gArgs\.phy = bootArg\("piano-wifi-phy", (2)\)
