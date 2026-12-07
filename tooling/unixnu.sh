@@ -38,7 +38,9 @@ PY
   [ "$head" = "$pin" ] || echo "tooling/unixnu.sh: $R/DarwinBoot is at $head, unixnu.lock pins $pin" >&2
   rm -rf "$db.new"; mkdir -p "$db.new"
   (cd "$R/DarwinBoot" && tar --exclude .git -cf - .) | tar -xf - -C "$db.new"
-  patches=("$D"/firmware/patches/darwinboot/*.patch)
+  # The numbered series only (0001..): pianoPkg-memory-map-boot-services.patch lives in the same directory but is
+  # applied by tooling/firmware/build-fd.sh to the separate piano-uefi checkout, never to DarwinBoot.
+  patches=("$D"/firmware/patches/darwinboot/[0-9][0-9][0-9][0-9]-*.patch)
   if [ "${PIANO_EFI_MAP_AUDIT_FD:-0}" = 1 ]; then
     patches+=("$D"/firmware/patches/darwinboot-audit/0003-DarwinBoot-audit-the-successful-EFI-map.patch)
   fi
