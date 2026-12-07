@@ -145,7 +145,7 @@ def main():
             candidates.append(("cache273", name, path))
 
     cryptex = Path("/System/Volumes/Preboot/Cryptexes")
-    for root in (cryptex / "OS", cryptex / "App"):
+    for root in (cryptex / "OS", cryptex / "App", cryptex / "Rosetta", cryptex / "ExclaveOS"):
         for path in paths(root, errors):
             candidates.append(("host_system", "/" + str(path.relative_to(root)), path))
     for root in map(Path, ("/System/Library", "/System/Applications", "/Library", "/Applications",
@@ -155,6 +155,8 @@ def main():
             if str(path).startswith("/Applications/Xcode.app/Contents/Developer/"):
                 source = "host_xcode_platforms"
             candidates.append((source, str(path), path))
+    for path in paths(Path.home() / "Library", errors):
+        candidates.append(("host_user", str(path), path))
     for root in args.app_root:
         for path in paths(root, errors):
             candidates.append(("host_apps", str(path), path))
