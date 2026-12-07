@@ -1710,6 +1710,17 @@ iova::Plan gIovaPlan;
 bool iovaWindow()
 {
   if (!mapSmmu()) return false;
+  gIovaPlan = iova::plan(kStreamEndpoint, kSmmuBytes, pianoram::gate().top, [](uint32_t off) { return smmuRead(off); });
+  if (gIovaPlan.error) {
+    note("iova: no context bank for stream %#x: %s", kStreamEndpoint, gIovaPlan.error);
+    return false;
+  }
+  const unsigned outputBits = iova::kPaBits[gIovaPlan.pasize];
+  const uint32_t bytes = gArgs.dmaMib << 20;
+  if (!pianoram::PaGate::fits(gDmaPa, bytes, outputBits)) {
+    note("iova: the DMA window exceeds the bank's %u-bit output", outputBits);
+    return false;
+  }
   IOBufferMemoryDescriptor *table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
       kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), iova::kTableBytes,
       0x0000000ffffff000ull);   // 36 bits, 4 KiB aligned
@@ -1721,39 +1732,38 @@ bool iovaWindow()
   IOByteCount contiguous = 0;
   const uint64_t tablePa = table->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
   uint64_t *words = static_cast<uint64_t *>(table->getBytesNoCopy());
-  if (!tablePa || !words || contiguous < iova::kTableBytes || !pianoram::rangeManaged(tablePa, iova::kTableBytes)) {
+  if (!tablePa || !words || contiguous < iova::kTableBytes || !pianoram::rangeManaged(tablePa, iova::kTableBytes) ||
+      !pianoram::PaGate::fits(tablePa, iova::kTableBytes, outputBits)) {
     table->complete();
     table->release();
     note("iova: the page table is not usable (pa %#llx)", (unsigned long long)tablePa);
     return false;
   }
-  if (!iova::buildWindow(gIovaWindow, words, words + 512, tablePa, gDmaPa, uint32_t(uint64_t(gArgs.dmaMib) << 20),
-                         kIovaWindowBase)) {
+  iova::Window window;
+  if (!iova::buildWindow(window, words, words + 512, tablePa, gDmaPa, bytes, kIovaWindowBase)) {
     table->complete();
     table->release();
     note("iova: the window (%#x + %u MiB over %#llx) does not fit the rule", kIovaWindowBase, gArgs.dmaMib,
          (unsigned long long)gDmaPa);
     return false;
   }
-  cleanToPoc(words, size_t(iova::kTableBytes));
-  gIovaTable = table;
-  gIovaPlan = iova::plan(kStreamEndpoint, kSmmuBytes, pianoram::gate().top, [](uint32_t off) { return smmuRead(off); });
   note("iova: window %#x + %u MiB -> %#llx in %u blocks of 2 MiB, table at %#llx; SMMU groups %u banks %u pages %u: %s slot %u "
        "bank %u (output %u bits)",
-       gIovaWindow.base, gIovaWindow.bytes >> 20, (unsigned long long)gDmaPa, gIovaWindow.blocks,
+       window.base, window.bytes >> 20, (unsigned long long)gDmaPa, window.blocks,
        (unsigned long long)tablePa, gIovaPlan.groups, gIovaPlan.banks, gIovaPlan.pages,
-       gIovaPlan.reuse ? "the stream's own" : "free", gIovaPlan.slot, gIovaPlan.bank, iova::kPaBits[gIovaPlan.pasize]);
-  if (gIovaPlan.error) {
-    note("iova: no context bank for stream %#x: %s", kStreamEndpoint, gIovaPlan.error);
-    return false;
-  }
+       gIovaPlan.reuse ? "the stream's own" : "free", gIovaPlan.slot, gIovaPlan.bank, outputBits);
   // The self-check before the chip is given any of these addresses: every block translates to where the window really is.
-  for (uint32_t block = 0; block < gIovaWindow.blocks; ++block) {
-    const uint64_t at = uint64_t(gIovaWindow.base) + uint64_t(block) * kIovaBlockBytes;
-    if (iova::translate(gIovaWindow, at) == gDmaPa + uint64_t(block) * kIovaBlockBytes) continue;
+  for (uint32_t block = 0; block < window.blocks; ++block) {
+    const uint64_t at = uint64_t(window.base) + uint64_t(block) * kIovaBlockBytes;
+    if (iova::translate(window, at) == gDmaPa + uint64_t(block) * kIovaBlockBytes) continue;
     note("iova: the table does not translate %#llx: the window is not usable", (unsigned long long)at);
+    table->complete();
+    table->release();
     return false;
   }
+  cleanToPoc(words, size_t(iova::kTableBytes));
+  gIovaTable = table;
+  gIovaWindow = window;
   const uint64_t deadline = nowMs() + 100;
   const char *failure = iova::apply(gIovaPlan, kStreamEndpoint, tablePa, [](uint32_t off) { return smmuRead(off); },
                                     [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
