@@ -1590,7 +1590,9 @@ void completeLeaseHandoff(Session *s){
   if(!s->retireWanted)return;
   s->parked=true;++gVt.parked;
   Session *next=s->successor;if(!next)return;
-  const int handoffError=s->closeError||s->firstError;
+  // A picture error stops the old session, but native_close has already recovered the lease.
+  // Only a failed CLOSE poisons the core and refuses the waiting decoder.
+  const int handoffError=s->closeError;
   if(next->client==s->client){
     if(handoffError){
       Header h;h.type=cc("+dec");h.request=next->handoffRequest;memcpy(h.uuid,next->uuid,16);

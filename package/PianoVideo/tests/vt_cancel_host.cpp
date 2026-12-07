@@ -2244,6 +2244,63 @@ static void aerialsBusyPlusDecCase(){
   std::puts("Row 66 busy +dec PASS: no refusal, current Main10 picture ACKs before CLOSE, deferred status 0, successor published");
 }
 
+static void recoveredCloseHandoffCase(){
+  // A picture error makes the old session non-resumable, but a successful native close recovers the core.
+  // Neither an aerials +dec nor a player dsta may inherit that picture error as a creation refusal.
+  const hevcfixture::Vui rate{.scale=240,.ticks=1};
+  const hevcfixture::Fixture aerial(10,true,3840,2160,183,0,4,&rate,nullptr,0,false,6);
+  const auto nameClient=[](Harness &h,const char *name){std::strcpy(h.client->name,name);};
+  for(bool playerHandoff:{false,true}){
+    native.reset();native.submitLimit=1000;
+    piano_video_vt_park_ms=0;piano_video_vt_retire_wait_ms=0;wideHeld=true;pianovideo::decodeHevcL61=1;
+    Harness wallpaper(false);nameClient(wallpaper,"WallpaperAerials");
+    assert(!wallpaper.createDecoder(cc("hvc1"))&&replyStatus(wallpaper)==0);
+    Session *holder=wallpaper.session();
+    assert(!wallpaper.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true)&&replyStatus(wallpaper)==0);
+    assert(holder->config.s.maxDpb==6&&holder->config.s.maxReorder==4&&holder->config.depth==10);
+    native.beforeClose=[holder]{
+      // Model a late Demt/sync failure followed by PianoVideo.cpp's successful lease-recovering CLOSE.
+      assert(!holder->firstError);holder->firstError=-19;
+    };
+    if(playerHandoff){
+      Harness player(false);nameClient(player,"QuickTime");
+      assert(!player.createDecoder(cc("avc1"))&&replyStatus(player)==0);
+      Session *waiting=player.session();
+      player.messages.clear();
+      assert(!player.startDecoder());
+      const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+      while(player.messages.empty()){assert(std::chrono::steady_clock::now()<end);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+      wallpaper.workerThread.join();native.beforeClose={};
+      assert(holder->closeError==0&&holder->firstError==-19&&replyStatus(player)==0);
+      assert(waiting->started&&!waiting->yieldWanted&&nativeHolder()==waiting);
+      {std::lock_guard<std::mutex> l(player.queueMutex);
+       player.messages.erase(std::remove_if(player.messages.begin(),player.messages.end(),[](const auto &m){
+         Header header;return vtwire::header(m.data(),uint32_t(m.size()),header)&&header.type==cc("Dpba");
+       }),player.messages.end());}
+      player.invalidating=true;player.requestType(cc("dinv"),160);
+      while(!player.dinvReplies)player.pump();
+      {const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+       for(;;){IOLockLock(waiting->lock);const bool running=waiting->workerRunning;IOLockUnlock(waiting->lock);
+        if(!running)break;assert(std::chrono::steady_clock::now()<end);std::this_thread::sleep_for(std::chrono::milliseconds(1));}}
+      player.requestType(cc("-dec"),161);
+    }else{
+      wallpaper.messages.clear();++wallpaper.epoch;
+      assert(!wallpaper.createDecoder(cc("hvc1")));
+      const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+      while(wallpaper.messages.empty()){assert(std::chrono::steady_clock::now()<end);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+      wallpaper.workerThread.join();native.beforeClose={};
+      assert(holder->closeError==0&&holder->firstError==-19&&replyStatus(wallpaper)==0);
+      wallpaper.codecQuery(cc("hvc1"));
+      Session *next=wallpaper.session();assert(next&&next!=holder&&!next->started);
+      wallpaper.requestType(cc("-dec"),150);
+    }
+    uint8_t b[128];Writer w(b,sizeof b);w.header(cc("-dec"),FlagRequest,holder->uuid,151);
+    assert(!wallpaper.ingress(w,b)&&!wallpaper.client->parked[0]);
+  }
+  wideHeld=false;pianovideo::decodeHevcL61=0;native.reset();
+  std::puts("Row 66 recovered close PASS: picture firstError never poisons aerials +dec or player dsta handoff");
+}
+
 static void yieldAndReturnCase(){
   // Real Golden Gate aerial geometry and SPS limits (IRIS-LARGE-IDR-AND-AERIAL-REA.md): Main10 L6.1,
   // 3840x2160, WPP, DPB 6 / reorder 4. Do not substitute the older synthetic reorder-2 fixture here.
@@ -2920,6 +2977,7 @@ int main(int argc,char **argv){
     pipelineGolden(argv[2],argv[3]);
     return 0;
   }
+  if(argc==2&&!std::strcmp(argv[1],"row66-recovered-close")){recoveredCloseHandoffCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"serial")){serialSwitchCase();return 0;}
   if(argc==2){pipelineCase(argv[1]);return 0;}
 
@@ -2981,6 +3039,7 @@ int main(int argc,char **argv){
   }
   aerialsSynchronousCase();
   aerialsBusyPlusDecCase();
+  recoveredCloseHandoffCase();
   yieldAndReturnCase();
   quietWorkerCase();
   for(const auto *scenario:pipelineScenarios)pipelineCase(scenario);
