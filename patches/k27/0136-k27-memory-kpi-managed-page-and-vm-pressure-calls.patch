@@ -1,0 +1,462 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Tue, 8 Dec 2026 00:50:00 +0800
+Subject: [PATCH 2/3] k27: the memory KPI for the drivers: a managed-page
+ answer and VM pressure calls
+
+With the window probed at each boot (k27 0130-0134) the memory XNU manages
+is not one fixed run any more, so a driver asks the kernel instead of
+comparing an address with a constant, and gives memory back when the VM is
+short.
+
+piano_ram_page_managed(ppnum) answers with pmap_valid_page(): a page of
+the window that is not an excluded range, or an adopted page of the DRAM
+outside it. Firmware memory, carve-outs and refused pages answer false.
+
+piano_vm_pressure_register(fn, ref) takes at most 8 handlers.
+piano_vm_pressure_unregister() waits for a call in flight. The kernel
+notes a level change in vm_pressure_response() and a wiring fault about
+to wait for pages in vm_fault() and vm_fault_wire(); both notes are an
+atomic update and one wakeup, as the wakeups beside them. One thread of
+its own calls the handlers in registration order with no VM lock held
+(PIANO_VM_PRESSURE_LEVEL_CHANGE, PIANO_VM_PRESSURE_WIRED_SHORTAGE and the
+level now), so a handler may unwire memory and sleep.
+
+machdep.piano_vm_pressure_{level,handlers,changes,shortages,passes,calls}
+and machdep.piano_ram_{excluded_pages,outside_pages,outside_refused} show
+the state without the console.
+---
+ bsd/dev/arm64/sysctl.c     |  29 ++++++
+ osfmk/arm64/piano_vm_kpi.c | 207 +++++++++++++++++++++++++++++++++++++
+ osfmk/arm64/piano_vm_kpi.h | 100 ++++++++++++++++++
+ osfmk/conf/files.arm64     |   1 +
+ osfmk/vm/vm_fault.c        |   7 ++
+ osfmk/vm/vm_pageout.c      |   3 +
+ 6 files changed, 347 insertions(+)
+ create mode 100644 osfmk/arm64/piano_vm_kpi.c
+ create mode 100644 osfmk/arm64/piano_vm_kpi.h
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index fa65f6c..9616a23 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -188,6 +188,35 @@ SYSCTL_QUAD(_machdep, OID_AUTO, piano_prime_idle_picks, CTLFLAG_RD | CTLFLAG_LOC
+     &piano_prime_idle_picks, "Times edge-prime-cpu selected an eligible idle Prime core");
+ #endif
+ 
++/* piano (k27 0136): the memory KPI (osfmk/arm64/piano_vm_kpi.c) and what k27 0130/0131 told the VM, readable without
++ * the console: the pressure level, the handlers and their calls; the pages of the window the loader excluded and the
++ * pages of the DRAM outside the window the VM adopted and refused (UniXNU-piano patches/k27/README.md, 0130-0137). */
++extern int piano_vm_pressure_level;
++extern unsigned int piano_vm_pressure_handlers;
++extern uint64_t piano_vm_pressure_changes, piano_vm_pressure_shortages;
++extern uint64_t piano_vm_pressure_passes, piano_vm_pressure_calls;
++extern unsigned int vm_page_excluded_pages;
++extern unsigned int ml_outside_memory_pages, ml_outside_memory_refused;
++
++SYSCTL_INT(_machdep, OID_AUTO, piano_vm_pressure_level, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_pressure_level, 0, "VM pressure level: 0 normal, 1 warning, 2 urgent, 3 critical");
++SYSCTL_UINT(_machdep, OID_AUTO, piano_vm_pressure_handlers, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_pressure_handlers, 0, "Drivers registered for the VM pressure calls");
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_vm_pressure_changes, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_pressure_changes, "Pressure level changes since boot");
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_vm_pressure_shortages, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_pressure_shortages, "Threads wiring memory that had to wait for pages");
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_vm_pressure_passes, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_pressure_passes, "Passes over the registered handlers");
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_vm_pressure_calls, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_pressure_calls, "Handler calls");
++SYSCTL_UINT(_machdep, OID_AUTO, piano_ram_excluded_pages, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &vm_page_excluded_pages, 0, "Pages inside the window that are not memory (k27 0130)");
++SYSCTL_UINT(_machdep, OID_AUTO, piano_ram_outside_pages, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &ml_outside_memory_pages, 0, "Pages of the DRAM outside the window the VM adopted (k27 0131)");
++SYSCTL_UINT(_machdep, OID_AUTO, piano_ram_outside_refused, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &ml_outside_memory_refused, 0, "Pages of the DRAM outside the window a refused read left alone");
++
+ /* piano (k27 0062): suspend-to-idle, its count, last duration and wake reasons */
+ extern size_t piano_sleep_format(char *buf, size_t len);
+ 
+diff --git a/osfmk/arm64/piano_vm_kpi.c b/osfmk/arm64/piano_vm_kpi.c
+new file mode 100644
+index 0000000..f9ca7b1
+--- /dev/null
++++ b/osfmk/arm64/piano_vm_kpi.c
+@@ -0,0 +1,207 @@
++/*
++ * piano (k27 0136): the kernel's memory KPI for the drivers; the contract is in piano_vm_kpi.h.
++ *
++ * The notes are taken where the VM decides: vm_pressure_response() when the pressure level changes (vm_pageout.c) and
++ * the wiring faults before they wait for pages (vm_fault.c). Both may run with the page queues locked and preemption
++ * off, as the wakeups next to them do, so a note is an atomic update and at most one thread_wakeup(). The handlers
++ * run on one thread of their own, one at a time: a handler unwires memory and may sleep.
++ */
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/simple_lock.h>
++#include <kern/misc_protos.h>
++#include <arm/pmap.h>
++#include <machine/atomic.h>
++#include <libkern/OSAtomic.h>
++#include <arm64/piano_vm_kpi.h>
++
++static struct piano_vm_pressure_slot piano_vm_pressure_slots[PIANO_VM_PRESSURE_SLOTS];
++static SIMPLE_LOCK_DECLARE(piano_vm_pressure_lock, 0);
++
++/* Without the lock. `pending` is set by the notes and taken by the delivery thread. */
++static uint32_t piano_vm_pressure_pending;
++static thread_t piano_vm_pressure_thread = THREAD_NULL;   /* the delivery thread, once it runs */
++
++/* Read by the sysctls (bsd/dev/arm64/sysctl.c); samples, no decision reads them. */
++int piano_vm_pressure_level = PIANO_VM_PRESSURE_NORMAL;
++unsigned int piano_vm_pressure_handlers;
++uint64_t piano_vm_pressure_changes;
++uint64_t piano_vm_pressure_shortages;
++uint64_t piano_vm_pressure_passes;
++uint64_t piano_vm_pressure_calls;
++
++bool
++piano_ram_page_managed(ppnum_t pn)
++{
++	return pmap_valid_page(pn);
++}
++
++kern_return_t
++piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref)
++{
++	kern_return_t kr = KERN_NO_SPACE;
++	int index;
++
++	if (fn == NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++	if (piano_vm_kpi_slot_find(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS, fn, ref) >= 0) {
++		kr = KERN_ALREADY_IN_SET;
++	} else if ((index = piano_vm_kpi_slot_free(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS)) >= 0) {
++		piano_vm_pressure_slots[index].fn = fn;
++		piano_vm_pressure_slots[index].ref = ref;
++		os_atomic_inc(&piano_vm_pressure_handlers, relaxed);
++		kr = KERN_SUCCESS;
++	}
++	simple_unlock(&piano_vm_pressure_lock);
++	return kr;
++}
++
++kern_return_t
++piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref)
++{
++	struct piano_vm_pressure_slot *slot;
++	int index;
++
++	if (fn == NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	/* A handler cannot unregister: its own slot, and every slot of this pass, is being called. */
++	if (current_thread() == os_atomic_load(&piano_vm_pressure_thread, relaxed)) {
++		return KERN_FAILURE;
++	}
++	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++	index = piano_vm_kpi_slot_find(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS, fn, ref);
++	if (index >= 0) {
++		/* ref stays: a pass that took this slot reads the pair. */
++		piano_vm_pressure_slots[index].fn = NULL;
++		os_atomic_dec(&piano_vm_pressure_handlers, relaxed);
++	}
++	simple_unlock(&piano_vm_pressure_lock);
++	if (index < 0) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	slot = &piano_vm_pressure_slots[index];
++	for (;;) {
++		bool busy;
++
++		assert_wait((event_t)slot, THREAD_UNINT);
++		simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++		busy = slot->busy;
++		simple_unlock(&piano_vm_pressure_lock);
++		if (!busy) {
++			/* Every pass that holds this slot's function has ended: no later one can take it. */
++			clear_wait(current_thread(), THREAD_AWAKENED);
++			return KERN_SUCCESS;
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++static void
++piano_vm_pressure_wake(void)
++{
++	thread_t thread = os_atomic_load(&piano_vm_pressure_thread, relaxed);
++
++	if (thread != THREAD_NULL) {
++		thread_wakeup((event_t)&piano_vm_pressure_pending);
++	}
++}
++
++void
++piano_vm_pressure_note_level(uint32_t level)
++{
++	os_atomic_store(&piano_vm_pressure_level, (int)level, relaxed);
++	os_atomic_inc(&piano_vm_pressure_changes, relaxed);
++	if (os_atomic_load(&piano_vm_pressure_handlers, relaxed) != 0) {
++		os_atomic_or(&piano_vm_pressure_pending, PIANO_VM_PRESSURE_LEVEL_CHANGE, relaxed);
++		piano_vm_pressure_wake();
++	}
++}
++
++void
++piano_vm_pressure_note_shortage(void)
++{
++	os_atomic_inc(&piano_vm_pressure_shortages, relaxed);
++	if (os_atomic_load(&piano_vm_pressure_handlers, relaxed) != 0) {
++		os_atomic_or(&piano_vm_pressure_pending, PIANO_VM_PRESSURE_WIRED_SHORTAGE, relaxed);
++		piano_vm_pressure_wake();
++	}
++}
++
++/* One pass: every handler registered when the pass began, in the order of registration. */
++static void
++piano_vm_pressure_deliver(uint32_t reasons, uint32_t level)
++{
++	struct piano_vm_pressure_slot *taken[PIANO_VM_PRESSURE_SLOTS];
++	struct piano_vm_pressure_slot *slot;
++	unsigned int count = 0, i;
++	piano_vm_pressure_fn fn;
++	void *ref;
++
++	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++	for (i = 0; i < PIANO_VM_PRESSURE_SLOTS; i++) {
++		slot = &piano_vm_pressure_slots[i];
++		if (slot->fn != NULL) {
++			slot->busy = true;
++			taken[count++] = slot;
++		}
++	}
++	simple_unlock(&piano_vm_pressure_lock);
++
++	for (i = 0; i < count; i++) {
++		slot = taken[i];
++		simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++		fn = slot->fn;
++		ref = slot->ref;
++		simple_unlock(&piano_vm_pressure_lock);
++		if (fn != NULL) {
++			fn(ref, reasons, level);
++			os_atomic_inc(&piano_vm_pressure_calls, relaxed);
++		}
++		simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++		slot->busy = false;
++		simple_unlock(&piano_vm_pressure_lock);
++		thread_wakeup((event_t)slot);   /* an unregister waiting for the end of this call */
++	}
++	os_atomic_inc(&piano_vm_pressure_passes, relaxed);
++}
++
++static void
++piano_vm_pressure_delivery_thread(void *arg __unused, wait_result_t result __unused)
++{
++	thread_t self = current_thread();
++	uint32_t reasons;
++
++	thread_set_thread_name(self, "piano_vm_pressure");
++	os_atomic_store(&piano_vm_pressure_thread, self, release);
++	for (;;) {
++		assert_wait((event_t)&piano_vm_pressure_pending, THREAD_UNINT);
++		if (os_atomic_load(&piano_vm_pressure_pending, relaxed) != 0) {
++			clear_wait(self, THREAD_AWAKENED);
++		} else {
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++		reasons = os_atomic_xchg(&piano_vm_pressure_pending, 0, relaxed);
++		if (reasons != 0) {
++			piano_vm_pressure_deliver(reasons, (uint32_t)os_atomic_load(&piano_vm_pressure_level, relaxed));
++		}
++	}
++}
++
++static void
++piano_vm_pressure_start(void)
++{
++	thread_t thread;
++
++	if (kernel_thread_start_priority(piano_vm_pressure_delivery_thread, NULL,
++	    BASEPRI_DEFAULT, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("piano_vm_pressure: no delivery thread; no handler will be called\n");
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_vm_pressure_start);
+diff --git a/osfmk/arm64/piano_vm_kpi.h b/osfmk/arm64/piano_vm_kpi.h
+new file mode 100644
+index 0000000..7ae55b4
+--- /dev/null
++++ b/osfmk/arm64/piano_vm_kpi.h
+@@ -0,0 +1,100 @@
++/*
++ * piano (k27 0136): the kernel's memory KPI for the drivers. With the window probed at each boot (k27 0130-0134) the
++ * memory XNU manages is no longer one fixed run: region1 is inside the window with firmware holes excluded, the free
++ * DRAM below the window is adopted page by page, and a unit never seen before brings another size. So a driver asks
++ * the kernel whether a page is memory the VM manages, instead of comparing the address with a constant, and it hands
++ * back what it holds when the VM is short: GPU objects park, a closed video session's arena goes. The drivers' copy
++ * of this ABI is UniXNU-piano package/include/PianoRam.h (the names and values must agree).
++ */
++#ifndef PIANO_VM_KPI_H
++#define PIANO_VM_KPI_H
++
++#include <mach/kern_return.h>
++#include <mach/vm_types.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*
++ * Whether a page is memory the VM manages: inside the probed window and not a range the loader excluded, or a page
++ * of the DRAM outside the window that was adopted. Firmware memory, carve-outs, a run the loader listed and a probe
++ * refused, and anything outside both answer false. A page may be managed and still be wired by its owner: the answer
++ * is about the memory, not about its availability.
++ */
++extern bool piano_ram_page_managed(ppnum_t pn);
++
++/* The VM pressure levels, with the values of XNU's vm_pressure_level_t. */
++#define PIANO_VM_PRESSURE_NORMAL    0u
++#define PIANO_VM_PRESSURE_WARNING   1u
++#define PIANO_VM_PRESSURE_URGENT    2u
++#define PIANO_VM_PRESSURE_CRITICAL  3u
++
++/* Why the handlers are called; both can be pending at once. */
++#define PIANO_VM_PRESSURE_LEVEL_CHANGE  0x1u   /* the pressure level changed since the last call */
++#define PIANO_VM_PRESSURE_WIRED_SHORTAGE 0x2u  /* a thread wiring memory is waiting for pages */
++
++/*
++ * Called by one kernel thread, one handler at a time, in the order of registration, with no VM lock held. `level` is
++ * the level when the call is made (read it again on PIANO_VM_PRESSURE_LEVEL_CHANGE; the handlers have no state to
++ * keep for it). A handler may sleep and may unwire memory; it must not call the register functions, and it must not
++ * wait for a lock a thread wiring memory may hold: PIANO_VM_PRESSURE_WIRED_SHORTAGE is taken while such a thread
++ * waits, uninterruptibly, for pages. Calls noted before a handler registered are not replayed to it.
++ */
++typedef void (*piano_vm_pressure_fn)(void *ref, uint32_t reasons, uint32_t level);
++
++/* At most 8 handlers. KERN_ALREADY_IN_SET for the same fn and ref again, KERN_NO_SPACE when the table is full. */
++extern kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);
++
++/* No call of the handler after this returns; it waits for a call in flight (KERN_FAILURE from inside a handler). */
++extern kern_return_t piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref);
++
++/* The kernel's own notes (vm_pageout.c, vm_fault.c); the drivers do not call these. */
++extern void piano_vm_pressure_note_level(uint32_t level);
++extern void piano_vm_pressure_note_shortage(void);
++
++/*
++ * The table of handlers, as plain C over a caller-locked array, so that its rules are the same in the kernel and in
++ * the host test (UniXNU-piano tooling/k27/test-k27-memory-kernel.py).
++ */
++#define PIANO_VM_PRESSURE_SLOTS 8
++
++struct piano_vm_pressure_slot {
++	piano_vm_pressure_fn fn;
++	void *ref;
++	bool busy;        /* the delivery thread is calling this slot, or was when it was cleared */
++};
++
++/* The slot holding fn and ref, -1 when none does. */
++static inline int
++piano_vm_kpi_slot_find(const struct piano_vm_pressure_slot *slots, unsigned int count,
++    piano_vm_pressure_fn fn, void *ref)
++{
++	for (unsigned int i = 0; i < count; i++) {
++		if (slots[i].fn == fn && slots[i].ref == ref && fn != NULL) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++/* The first slot a new handler may take: empty and not still being called. */
++static inline int
++piano_vm_kpi_slot_free(const struct piano_vm_pressure_slot *slots, unsigned int count)
++{
++	for (unsigned int i = 0; i < count; i++) {
++		if (slots[i].fn == NULL && !slots[i].busy) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* PIANO_VM_KPI_H */
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index defcc37..0a8f828 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -70,6 +70,7 @@ osfmk/arm/machine_routines_common.c		standard
+ osfmk/arm64/lock_ticket_pv.c		optional config_pv_ticket
+ osfmk/arm64/machine_routines.c		standard
+ osfmk/arm64/piano_pm.c		standard
++osfmk/arm64/piano_vm_kpi.c		standard
+ osfmk/arm64/machine_routines_asm.s	optional nos_arm_asm
+ osfmk/arm64/machine_task.c		standard
+ osfmk/arm/machine_routines_apple.c	optional nos_arm_asm
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 79f983b..8ce0d84 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -124,6 +124,7 @@
+ 
+ #include <san/kasan.h>
+ #include <libkern/coreanalytics/coreanalytics.h>
++#include <arm64/piano_vm_kpi.h>
+ 
+ #define VM_FAULT_CLASSIFY       0
+ 
+@@ -6644,6 +6645,10 @@ handle_copy_delay:
+ 			/* These aren't possible but needed to make the switch exhaustive */
+ 			break;
+ 		case VM_FAULT_MEMORY_SHORTAGE:
++			if (fault_info->fi_change_wiring) {
++				/* piano (k27 0136): a thread wiring memory is about to wait for pages. */
++				piano_vm_pressure_note_shortage();
++			}
+ 			if (vm_page_wait((fault_info->fi_change_wiring) ?
+ 			    THREAD_UNINT :
+ 			    THREAD_ABORTSAFE)) {
+@@ -7461,6 +7466,8 @@ vm_fault_wire_object_pages(
+ 		case VM_FAULT_RETRY:
+ 			continue;
+ 		case VM_FAULT_MEMORY_SHORTAGE:
++			/* piano (k27 0136): a thread wiring memory is about to wait for pages. */
++			piano_vm_pressure_note_shortage();
+ 			if (vm_page_wait(interruptible)) {
+ 				continue;
+ 			}
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index a1383fa..1981c6c 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -120,6 +120,7 @@
+ #include <san/kasan.h>
+ #include <sys/kdebug_triage.h>
+ #include <sys/kern_memorystatus_xnu.h>
++#include <arm64/piano_vm_kpi.h>
+ #include <sys/kdebug.h>
+ 
+ #if CONFIG_PHANTOM_CACHE
+@@ -5406,6 +5407,8 @@ vm_pressure_response()
+ 
+ 			if (old_level != memorystatus_vm_pressure_level) {
+ 				thread_wakeup(&vm_pageout_state.vm_pressure_changed);
++				/* piano (k27 0136): the drivers' memory handlers are told of the new level. */
++				piano_vm_pressure_note_level((uint32_t) new_level);
+ 			}
+ 			vm_pressure_last_level_transition_abs = curr_ts; /* renew the window of observation for a stuck pressure level */
+ 		}
