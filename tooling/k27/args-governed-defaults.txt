@@ -105,7 +105,7 @@ piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1427|cfg\.level = bootArg\("pian
 piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1449|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
 piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1460|bootArg\("piano-dpu-flip-ring", (1)\)
 piano-dpu-clean-skip|A|1|package/PianoDpu/DpuClean.h:12|bootArg\("piano-dpu-clean-skip", (1)\)
-piano-dpu-modes|A|120|package/PianoDpu/DpuSliceArgs.h:67|argNumber\("piano-dpu-modes", (120), 0, UINT32_MAX\)
+piano-dpu-modes|A|120|package/PianoDpu/DpuSliceArgs.h:76|argNumber\("piano-dpu-modes", (120), 0, UINT32_MAX\)
 piano-power-hv|A|1|package/PianoPower/ChargeImageDefaults.h:17|constexpr Defaults defaults = \{(1), 1, 0, 0, 1\}; // standard
 piano-power-policy|A|1|package/PianoPower/PianoPower.cpp:190|gArgs\.policy = bootArg\("piano-power-policy", (1)\)
 piano-power-pdo-mca|A|1|package/PianoPower/PianoPower.cpp:201|gArgs\.pdoMca = bootArg\("piano-power-pdo-mca", (1)\)
@@ -235,7 +235,7 @@ piano-dp|A|2|package/PianoPower/PianoPower.cpp:201|bootArg\("piano-dp", pianoboo
 piano-dp|A|2|package/include/PianoDpDisplay.h:36|arg\("piano-dp", pianoboot::(kDefaultDpLevel)|driver level
 
 # --- Installed feature values verified on hardware (2026-12-03) ---
-piano-dpu-panel|A|0|package/PianoDpu/DpuSliceArgs.h:88|argNumber\("piano-dpu-panel", (0), 0, UINT32_MAX\)|diagnostic default=1
+piano-dpu-panel|A|0|package/PianoDpu/DpuSliceArgs.h:97|argNumber\("piano-dpu-panel", (0), 0, UINT32_MAX\)|diagnostic default=1
 piano-dpu-panel|A|0|package/NativeGopDisplay/NativeGopDisplay.cpp:1635|unsigned dpuPanel = (0);
 piano-dpu-flip|A|4|package/NativeGopDisplay/NativeGopDisplay.cpp:1668|dpuFlip = (4);
 piano-dpu-flip|A|4|package/include/PianoDpDisplay.h:35|arg\("piano-dpu-flip", (4)\)
