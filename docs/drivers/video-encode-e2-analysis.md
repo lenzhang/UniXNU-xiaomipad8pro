@@ -204,9 +204,8 @@ it does not sum unrounded capacities and call that an arena requirement.
 | 1280×720, either fps | 1,413,120 each | 708,608 each | ARP + VPSS + five output internals, 15 entries total | **27,557,888** | **240,877,568** | `ours-OK` |
 | 1920×1080, either fps | 3,133,440 each | 1,568,768 each | ARP + five output internals, 14 entries total | **56,180,736** | **212,254,720** | `ours-OK` |
 
-**`ours-OK`**: no region0/extra-RAM capacity is needed. Explicitly request
-`piano-extra-ram=0 piano-video-extra-ram=0` and verify XNU backing in the run
-receipt. The arena is shared exclusively with decode, not allocated in addition
+**`ours-OK`** means the layout fits in the existing XNU arena. Verify XNU backing in the run receipt.
+On the unified-memory line the arena always uses VM pages. The arena is shared exclusively with decode, not allocated in addition
 to a concurrent decoder arena. Firmware/queue regions and page tables are
 separate from this buffer-layout total. Runtime success of the XNU reservation
 on a particular boot remains **`unknown`** until its ready/backing receipt.

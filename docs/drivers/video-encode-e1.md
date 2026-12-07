@@ -48,6 +48,8 @@ reconstruction capacities are the same as in the original capture.
 
 ## RAM batch E qualification
 
+This historical matrix applies to the retired RAM16G pool. On the unified-memory line the video arena uses VM pages.
+
 This matrix covers the RAM16G backing. The `v131y12u-e1fix1` PASS used the
 standard 256 MiB XNU backing. [Fix-image result](#fix-image-gate)
 

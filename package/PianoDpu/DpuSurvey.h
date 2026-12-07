@@ -774,7 +774,7 @@ inline const char *routeVerdict(Route r)
   case Route::unread: return "SMMU route not read";
   case Route::none: return "no stream-match entry for 0x800: the SMMU's unmatched-stream policy applies (no translation to use)";
   case Route::bypass:
-    return "0x800 bypasses: fetch addresses are physical, and no IOSurface (all above 4 GiB) is reachable by a 32-bit address; "
+    return "0x800 bypasses: fetch addresses are physical and managed pages can exceed the 32-bit fetch range; "
            "zero-copy needs a translating bank, which moves the live stream (reset risk)";
   case Route::fault: return "0x800 faults: the DPU cannot fetch at all (the panel is not fed by the DPU?)";
   case Route::bankOff:
