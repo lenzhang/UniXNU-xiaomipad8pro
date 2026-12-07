@@ -1,32 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// package/PianoWifi/WifiSmmuWindow.h of this repository (sha256 78d5d9ffb36000443929da698a4881cb72d5e84ce4ea2f2fb76addf41e3bedba,
-// the WP3 form with the PaGate OAS gate),
-// with the namespace changed to pianocamera, WifiHw.h replaced by CameraHw.h (and the window's two constants it took from there,
-// below), and these lines added. WP3 changed the OAS gate in WifiSmmuWindow.h (the PaGate over the probed DRAM top) and the copy
-// carries the same change: neither package is otherwise modified. PianoCamera level 3 maps its frame buffer with it for stream
-// 0x1c00 when the boot chain left the stream no route (CameraSmmu.h decides). The original's comment follows; "level 4/5", "the chip"
-// and "the firmware's regions" are PianoWifi's.
-// PianoWifi level 5, the 32-bit question (docs/drivers/wifi.md section 10.11): a translating context bank for the endpoint's
-// stream (0x1401) whose window is a 32-bit address space mapping level 4's DMA window in 2 MiB blocks, so that every address the
-// chip is given fits 32 bits. Levels 3 and 4 give the stream a *bypass* bank, where a bus address is a physical address — and
-// the arena can come from any managed DRAM bank. The chip's own driver gives it 36-bit addresses for the firmware's
-// regions and 32-bit ones for the data rings, which is why this exists before
-// level 6 needs it, and why level 5 can measure it early (piano-wifi-iova=1).
-//
-// Reused by copying, with attribution (UPSTREAM has the sha256 of each; neither package is modified):
-//   package/PianoDpu/DpuSmmu.h — the context bank register offsets and their fields, the VMSAv8-64 descriptor helpers (block,
-//     table, leaf attributes for stage 1 and stage 2), the "non-cacheable walks, attribute 0 Normal non-cacheable" choice (our
-//     window is reached write-combined, as level 4's is, so nothing keeps caches and the device coherent), the TLBIALL/TLBSYNC/
-//     TLBSTATUS sequence with non-zero written values (Qualcomm's trapped SMMU MMIO) and bounded waits.
-//   package/PianoUsbHost/SmmuIdentity.h — the plan/apply split for a stream that has no translating bank of its own: a free
-//     stream-match group (or the stream's own exact entry, redirected in place), a free context bank found from one below the top,
-//     the whole bank programmed before the one store that switches the stream to it.
-// Ours: the 32-bit input space (T0SZ 32, the walk starts at level 1, 4 entries of 1 GiB), the two-page table, the window's 2 MiB
-// blocks over one contiguous physical range, and the read-write leaf attributes the firmware's regions need.
-//
-// Portable: Read(offset from the SMMU base), Write(offset, value), Expired() bounds every wait; the owner cleans the table out of
-// the caches before the SMMU may walk it. Host tests: tests/qmi_host.cpp (the plan's choices, the table's descriptors, the walk of
-// every window address, the apply order and its read-backs).
+// The context-bank programming originated in PianoWifi/WifiSmmuWindow.h (see UPSTREAM).
+// The camera's IOVA window uses 4 KiB leaves so a contiguous CPU frame buffer can be backed by separate VM pages.
+// The owner cleans the tables before installing the window and releases the route before returning the backing.
 #pragma once
 #include <stdint.h>
 #include "../include/PianoRam.h"   // the PA domain: the probed top as a PaGate (IMPL-WP3)
@@ -71,73 +46,70 @@ constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
 
 // ---- the descriptors ----
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
-constexpr uint64_t kDescTable = 3, kDescBlock = 1;
+constexpr uint64_t kDescTable = 3, kDescPage = 3;
 constexpr uint64_t kAf = 1ull << 10, kXn = 1ull << 54, kPxn = 1ull << 53;
 // Stage 1, attribute index 0, read-write at any privilege level, accessed, never executable.
 constexpr uint64_t kLeafRw = kAf | 1ull << 6 | kXn | kPxn;
-constexpr uint64_t blockDesc(uint64_t pa) { return (pa & kOutMask) | kLeafRw | kDescBlock; }
+constexpr uint64_t pageDesc(uint64_t pa) { return (pa & kOutMask) | kLeafRw | kDescPage; }
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
 
-// ---- the table: one level-1 page (4 entries of 1 GiB for a 32-bit input space) and one level-2 page (512 blocks of 2 MiB) ----
-constexpr unsigned kTablePages = 2, kL1Entries = 4, kL2Entries = 512;
-constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096;
-constexpr uint32_t kWindowEnd = kL2Entries * kIovaBlockBytes;
+// One L1 and L2 page, followed by one L3 page for each 2 MiB of IOVA.
+constexpr uint32_t kPageBytes = 4096, kTableEntries = 512;
+constexpr uint32_t kWindowEnd = kTableEntries * kIovaBlockBytes;
 constexpr uint64_t kDescriptorPaLimit = 1ull << 48;
+constexpr uint64_t tableBytes(uint32_t bytes)
+{
+  return uint64_t(2 + (bytes + uint64_t(kIovaBlockBytes) - 1) / kIovaBlockBytes) * kPageBytes;
+}
 
 inline bool fitsPhysical(uint64_t pa, uint64_t bytes, uint64_t limit)
 {
-  return pa < limit && bytes <= limit - pa;
+  return pa && pa < limit && bytes <= limit - pa;
 }
 
 struct Window {
-  uint64_t tablePa = 0;        // the level-1 page (the level-2 page follows it)
-  uint64_t *l1 = nullptr, *l2 = nullptr;
-  uint32_t base = kIovaWindowBase, bytes = 0, blocks = 0;
-  uint64_t arenaPa = 0;
+  const uint64_t *tables = nullptr;
+  uint64_t tablePa = 0;
+  uint32_t base = 0, bytes = 0;
 };
 
-// The window's blocks over one contiguous physical range. False when the range or the window does not fit the rule: both 2 MiB
-// aligned, the window inside the first gigabyte of the input space, and the whole range inside one level-2 page.
-inline bool buildWindow(Window &w, uint64_t *l1, uint64_t *l2, uint64_t tablePa, uint64_t arenaPa, uint32_t arenaBytes,
-                        uint32_t base)
+// pageAt returns the physical backing of each 4 KiB arena offset, or zero if it is unusable.
+template <class PageAt>
+inline bool buildWindow(Window &w, uint64_t *tables, uint64_t tablePa, uint32_t bytes, uint32_t base,
+                        uint64_t outputLimit, PageAt pageAt)
 {
-  if (!l1 || !l2 || l1 == l2 || !tablePa || (tablePa & 0xfffu) || (arenaPa & (kIovaBlockBytes - 1)) ||
-      (base & (kIovaBlockBytes - 1)) || !arenaBytes || arenaBytes % kIovaBlockBytes || base >= kWindowEnd ||
-      arenaBytes > kWindowEnd - base || !fitsPhysical(tablePa, kTableBytes, kDescriptorPaLimit) ||
-      !fitsPhysical(arenaPa, arenaBytes, kDescriptorPaLimit))
+  w = {};
+  if (outputLimit > kDescriptorPaLimit || !tables || !pianoram::pageAligned(tablePa) ||
+      (base & (kIovaBlockBytes - 1)) || base >= kWindowEnd || !bytes || bytes > kWindowEnd - base ||
+      !pianoram::pageAligned(bytes) || !fitsPhysical(tablePa, tableBytes(bytes), outputLimit))
     return false;
-  const uint32_t blocks = arenaBytes / kIovaBlockBytes;
-  const uint32_t first = base >> 21;
-  for (unsigned i = 0; i < kL1Entries; ++i) l1[i] = 0;
-  for (unsigned i = 0; i < kL2Entries; ++i) l2[i] = 0;
-  l1[0] = tableDesc(tablePa + 4096);
-  for (uint32_t i = 0; i < blocks; ++i) l2[first + i] = blockDesc(arenaPa + uint64_t(i) * kIovaBlockBytes);
-  w.tablePa = tablePa;
-  w.l1 = l1;
-  w.l2 = l2;
-  w.base = base;
-  w.bytes = blocks * kIovaBlockBytes;
-  w.blocks = blocks;
-  w.arenaPa = arenaPa;
+
+  const uint64_t words = tableBytes(bytes) / sizeof(*tables);
+  for (uint64_t i = 0; i < words; ++i) tables[i] = 0;
+  const uint32_t first = base / kIovaBlockBytes;
+  uint64_t *const leaves = tables + 2 * kTableEntries;
+  for (uint32_t off = 0; off < bytes; off += kPageBytes) {
+    const uint64_t pa = pageAt(off);
+    if (!pianoram::pageAligned(pa) || !fitsPhysical(pa, kPageBytes, outputLimit)) return false;
+    leaves[off / kPageBytes] = pageDesc(pa);
+  }
+  for (uint32_t i = 0; i * kIovaBlockBytes < bytes; ++i)
+    tables[kTableEntries + first + i] = tableDesc(tablePa + uint64_t(2 + i) * kPageBytes);
+  tables[0] = tableDesc(tablePa + kPageBytes);
+  w = {tables, tablePa, base, bytes};
   return true;
 }
 
-// What the table translates an address of the window to (0 when it is not mapped): the self-check before the chip is given any
-// address of it.
 inline uint64_t translate(const Window &w, uint64_t iova)
 {
-  if (!w.l1 || !w.l2 || (iova >> 32)) return 0;
-  const uint64_t l1 = w.l1[(iova >> 30) & 3];
-  if ((l1 & 3) != kDescTable) return 0;
-  const uint64_t l2 = w.l2[(iova >> 21) & 511];
-  if ((l2 & 3) != kDescBlock) return 0;
-  return (l2 & kOutMask & ~(uint64_t(kIovaBlockBytes) - 1)) | (iova & (kIovaBlockBytes - 1));
-}
-
-// The chip's address for an offset in the window (0 when it is outside what was mapped).
-inline uint64_t busOf(const Window &w, uint64_t offset)
-{
-  return offset < w.bytes ? uint64_t(w.base) + offset : 0;
+  if (!w.tables || iova >= kWindowEnd || w.tables[0] != tableDesc(w.tablePa + kPageBytes)) return 0;
+  const uint32_t slot = uint32_t(iova / kIovaBlockBytes);
+  const uint32_t first = w.base / kIovaBlockBytes;
+  if (slot < first || (slot - first) * kIovaBlockBytes >= w.bytes) return 0;
+  const uint32_t page = 2 + slot - first;
+  if (w.tables[kTableEntries + slot] != tableDesc(w.tablePa + uint64_t(page) * kPageBytes)) return 0;
+  const uint64_t leaf = w.tables[page * kTableEntries + ((iova >> 12) & (kTableEntries - 1))];
+  return (leaf & 3) == kDescPage ? (leaf & kOutMask) | (iova & (kPageBytes - 1)) : 0;
 }
 
 // ---- the plan: a stream-match group and a context bank for the stream ----
@@ -230,7 +202,7 @@ inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read 
 {
   if (p.error) return p.error;
   if (!tablePa || (tablePa & 0xfffu)) return "the table is not page aligned";
-  if (p.pasize >= sizeof kPaBits / sizeof kPaBits[0] || !fitsPhysical(tablePa, kTableBytes, 1ull << kPaBits[p.pasize]))
+  if (p.pasize >= sizeof kPaBits / sizeof kPaBits[0] || !fitsPhysical(tablePa, kPageBytes, 1ull << kPaBits[p.pasize]))
     return "the table lies outside the SMMU's output size";
   const uint32_t cb = p.cb;
   wr(cb + kCbSctlr, 0);                      // translation off while the bank is programmed

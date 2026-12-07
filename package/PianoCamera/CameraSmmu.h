@@ -6,7 +6,7 @@
 //              addresses (40-bit reach: address >> 8 in 32 bits); nothing is written to the SMMU.
 //   window     no group covers it, or its own exact group faults (type 2) or translates through a bank with translation off but
 //              32-bit addressing: a translating bank of ours (CameraSmmuWindow.h, PianoWifi's IOVA window) maps the frame buffer
-//              (one contiguous, 2 MiB-aligned range) at 0x20000000; anything the write master puts outside it faults instead of
+//              (4 KiB leaves over VM pages) at 0x20000000; anything the write master puts outside it faults instead of
 //              reaching memory. Released afterwards: every SMMU word it changed back as found.
 //   refused    several groups, a masked group that does not bypass, a bank with translation on (someone's tables), an SMMU without
 //              stage-1 4 KiB tables, no free group or bank: level 3 stops before any stream (nothing written).

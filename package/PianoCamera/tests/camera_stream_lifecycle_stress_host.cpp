@@ -119,8 +119,8 @@ class DmaPath {
     assert(reserve_.take(arena, true, lease_));
     route_ = planRoute(sizeof regs_, kDramTop, read());
     assert(route_.route == Route::window && !route_.matches);
-    assert(iova::buildWindow(window_, lease_.tables, lease_.tables + 512, lease_.tablePa,
-                             lease_.pa, arena, kIovaWindowBase));
+    assert(iova::buildWindow(window_, lease_.tables, lease_.tablePa, arena, kIovaWindowBase, 1ull << 40,
+                             [this](uint32_t off) { return lease_.pa + off; }));
     assert(!iova::apply(route_.window, kCamStream, lease_.tablePa, read(), write(), [] { return true; }));
     assert(iova::translate(window_, kIovaWindowBase) == kTargetPa);
     assert(iova::translate(window_, kIovaWindowBase + arena - 1) == kTargetPa + arena - 1);
@@ -161,9 +161,9 @@ class DmaPath {
  private:
   static constexpr uint64_t kTargetPa = 4ull << 30, kTablePa = 0x1000;
   std::array<uint32_t, 4096> regs_{};
-  std::array<uint64_t, 1024> tables_{};
+  std::array<uint64_t, iova::tableBytes(kPianoCameraSlotBytes) / sizeof(uint64_t)> tables_{};
   std::unique_ptr<uint8_t[]> backing_{new uint8_t[kPianoCameraSlotBytes]};
-  DmaReserve reserve_;
+  DmaLease reserve_;
   Dma lease_;
   RoutePlan route_;
   iova::Window window_;
@@ -478,7 +478,7 @@ void testStallRecovery(Sensor sensor)
 void testGeometry()
 {
   std::array<uint64_t, 1024> tables{};
-  DmaReserve reserve;
+  DmaLease reserve;
   reserve.install({0, kPianoCameraSlotBytes, nullptr, 0, tables.data(), &reserve});
   const struct Mode {
     uint32_t width, height, stride, payload, arenaMiB;

@@ -58,7 +58,7 @@
 #include "SpmiObserver.h"
 
 // The Spectra pixel path (piano-camera-pix=1: Stream replays CameraPix.h's plan). Its contract, checked in every kext build: 1080p
-// NV12 from both daily sensor modes, and five frame slots inside the 16 MiB DMA reserve.
+// NV12 from both daily sensor modes, and five frame slots inside the DMA window.
 namespace {
 constexpr bool pixPlanHolds()
 {
@@ -940,104 +940,83 @@ class Ops {
     va_end(ap);
     IOLog("PianoCamera: %s\n", line);
   }
-  // Level 5 must reserve before the desktop fragments wired memory. This costs
-  // 16 MiB + 16 KiB for the service's lifetime, not one allocation per app start.
-  // No MMIO, power or SMMU route is changed here. Failed hardware teardown keeps
-  // the lease; the existing unsafe-state gate then refuses another start.
-  bool reserveDma()
+  // The sequence owns the buffer until it confirms that the writer and SMMU are stopped.
+  static uint64_t dmaPage(const Dma &d, uint32_t off)
   {
-    Dma d;
-    if (!dmaAlloc(kRawCap, true, d)) return false;
-    dmaReserve.install(d);
-    ::note("dma reserve ready bytes=%llu pa=%#llx tables=%#llx alignment=2097152 policy=early-dma-v1",
-           (unsigned long long)d.bytes, (unsigned long long)d.pa, (unsigned long long)d.tablePa);
-    return true;
+    IOByteCount length = 0;
+    auto *buf = static_cast<IOBufferMemoryDescriptor *>(d.cookie);
+    const uint64_t pa = buf->getPhysicalSegment(off, &length, kIOMemoryMapperNone);
+    return length >= iova::kPageBytes && pianoram::pageManaged(pa) ? pa : 0;
   }
-  // Level 3: the frame buffer (one physically contiguous range, 2 MiB aligned, below 1 TiB: the write master's reach), a cacheable
-  // kernel view; the window's two 4 KiB table pages in a 16 KiB contiguous allocation.
+  static void releaseDma(Dma d)
+  {
+    void *cookies[] = {d.tableCookie, d.cookie};
+    for (void *cookie : cookies) {
+      auto *buffer = static_cast<IOBufferMemoryDescriptor *>(cookie);
+      if (!buffer) continue;
+      const IOReturn rc = buffer->complete();
+      if (rc == kIOReturnSuccess) buffer->release();
+      else ::note("dma: backing kept after complete failed (%#x)", rc);
+    }
+  }
+  void reapDma(uint64_t now)
+  {
+    Dma expired = dmaLease.expire(now);
+    if (expired.cookie) {
+      releaseDma(expired);
+      ::note("dma: dropped idle frame backing (%llu bytes)", (unsigned long long)expired.bytes);
+    }
+  }
   bool dmaAlloc(uint64_t bytes, bool tables, Dma &d)
   {
-    renew(d);
-    if (dmaReserve.ready()) {
-      const bool ok = dmaReserve.take(bytes, tables, d);
-      ::note("dma reserve lease bytes=%llu tables=%u busy=%u result=%u pa=%#llx", (unsigned long long)bytes,
-             tables, dmaReserve.busy(), ok, (unsigned long long)d.pa);
-      return ok;
-    }
+    if (dmaLease.busy() || !tables) return false;
+    reapDma(mach_absolute_time());
+    if (dmaLease.take(bytes, tables, d)) return true;
+    // A larger mode needs new backing. The worker has sole ownership of the idle lease.
+    reapDma(UINT64_MAX);
+
     stackCheck("the frame buffer's allocation");
-    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes, 0x000000ffffe00000ull);
-    if (!buf) {
-      ::note("dma: failed step=frame-alloc bytes=%llu alignment=2097152 result=%#x", (unsigned long long)bytes, kIOReturnNoMemory);
-      return false;
-    }
-    const IOReturn prepared = buf->prepare();
-    if (prepared != kIOReturnSuccess) {
-      ::note("dma: failed step=frame-prepare bytes=%llu result=%#x", (unsigned long long)bytes, prepared);
+    const IOOptionBits options = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone);
+    auto *buf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, bytes, PAGE_SIZE);
+    if (!buf) return false;
+    if (buf->prepare() != kIOReturnSuccess) {
       buf->release();
       return false;
     }
-    IOByteCount length = 0;
-    d.pa = buf->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
-    d.bytes = bytes;
-    d.cpu = static_cast<uint8_t *>(buf->getBytesNoCopy());
-    d.cookie = buf;
-    if (!d.pa || length < bytes || !d.cpu || (d.pa & (kIovaBlockBytes - 1)) || d.pa >= kWmAddressLimit ||
-        bytes > kWmAddressLimit - d.pa || !pianoram::rangeManaged(d.pa, bytes)) {
-      ::note("dma: failed step=frame-layout pa=%#llx segment=%llu bytes=%llu cpu=%u result=%#x", (unsigned long long)d.pa,
-             (unsigned long long)length, (unsigned long long)bytes, d.cpu != nullptr, kIOReturnBadArgument);
-      dmaFree(d);
+    Dma backing;
+    backing.bytes = bytes;
+    backing.cpu = static_cast<uint8_t *>(buf->getBytesNoCopy());
+    backing.cookie = buf;
+    backing.pa = dmaPage(backing, 0);
+
+    const uint64_t tableBytes = (iova::tableBytes(uint32_t(bytes)) + PAGE_SIZE - 1) & ~uint64_t(PAGE_SIZE - 1);
+    auto *table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, options | IOOptionBits(kIOMemoryPhysicallyContiguous), tableBytes, 0x0000fffffffff000ull);
+    if (!table || table->prepare() != kIOReturnSuccess) {
+      if (table) table->release();
+      releaseDma(backing);
       return false;
     }
-    if (tables) {
-      tableMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-          kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), 0x4000, 0x000000fffffff000ull);
-      if (!tableMem) {
-        ::note("dma: failed step=table-alloc bytes=16384 result=%#x", kIOReturnNoMemory);
-        dmaFree(d);
-        return false;
-      }
-      const IOReturn tablePrepared = tableMem->prepare();
-      if (tablePrepared != kIOReturnSuccess) {
-        ::note("dma: failed step=table-prepare result=%#x", tablePrepared);
-        tableMem->release();
-        tableMem = nullptr;
-        dmaFree(d);
-        return false;
-      }
-      IOByteCount tableLength = 0;
-      d.tablePa = tableMem->getPhysicalSegment(0, &tableLength, kIOMemoryMapperNone);
-      d.tables = static_cast<uint64_t *>(tableMem->getBytesNoCopy());
-      if (!d.tablePa || tableLength < 0x4000 || !d.tables || !pianoram::rangeManaged(d.tablePa, 0x4000)) {
-        ::note("dma: failed step=table-layout pa=%#llx segment=%llu cpu=%u result=%#x", (unsigned long long)d.tablePa,
-               (unsigned long long)tableLength, d.tables != nullptr, kIOReturnBadArgument);
-        dmaFree(d);
-        return false;
-      }
+    backing.tableCookie = table;
+    IOByteCount length = 0;
+    backing.tablePa = table->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+    backing.tables = static_cast<uint64_t *>(table->getBytesNoCopy());
+    if (!backing.cpu || !backing.pa || !backing.tables || !backing.tablePa || length < tableBytes ||
+        !pianoram::rangeManaged(backing.tablePa, tableBytes)) {
+      ::note("dma: unusable frame backing or table layout");
+      releaseDma(backing);
+      return false;
     }
-    ::note("dma: frame buffer %llu bytes at %#llx (cpu %p)%s", (unsigned long long)bytes, (unsigned long long)d.pa, (void *)d.cpu,
-           tables ? "; the window's tables follow" : "");
-    if (tables) ::note("dma: the window's tables at %#llx", (unsigned long long)d.tablePa);
-    return true;
+    dmaLease.install(backing);
+    ::note("dma: leased %llu bytes on demand, first page %#llx, tables %#llx", (unsigned long long)bytes,
+           (unsigned long long)backing.pa, (unsigned long long)backing.tablePa);
+    return dmaLease.take(bytes, tables, d);
   }
   void dmaFree(Dma &d)
   {
-    if (dmaReserve.ready()) {
-      const uint64_t pa = d.pa;
-      const bool ok = dmaReserve.giveBack(d);
-      ::note("dma reserve return pa=%#llx result=%u busy=%u", (unsigned long long)pa, ok, dmaReserve.busy());
-      return;   // keep both prepared descriptors; never free a live DMA target
-    }
-    if (IOBufferMemoryDescriptor *buf = static_cast<IOBufferMemoryDescriptor *>(d.cookie)) {
-      buf->complete();
-      buf->release();
-    }
-    if (tableMem) {
-      tableMem->complete();
-      tableMem->release();
-      tableMem = nullptr;
-    }
-    d = Dma();
+    uint64_t deadline = mach_absolute_time();
+    if (keepIdleDma) clock_interval_to_deadline(30000, kMillisecondScale, &deadline);
+    if (dmaLease.giveBack(d, deadline) && !keepIdleDma) reapDma(deadline);
   }
   static void cacheLines(const void *p, uint64_t n)
   {
@@ -1184,8 +1163,8 @@ class Ops {
     }
     IOLockUnlock(gServeLock);
   }
-  IOBufferMemoryDescriptor *tableMem = nullptr;
-  DmaReserve dmaReserve;
+  DmaLease dmaLease;
+  bool keepIdleDma = false;
   const Survey *survey = nullptr;
   bool gccHeld = false;
 };
@@ -1447,10 +1426,6 @@ void PianoCamera::thread(void *self, wait_result_t)
 // Everything of size in gWork (the camera thread's stack is 16 KiB; c3rp of 2026-11-13 overflowed it).
 void PianoCamera::run()
 {
-  if (gArgs.level >= 5 && !gWork.ops.reserveDma()) {
-    stage(-7, "level 5: early DMA reserve failed; no hardware started, no capture service");
-    return;
-  }
   if (gArgs.delay) {
     note("waiting %u s", gArgs.delay);
     IOSleep(gArgs.delay * 1000);
@@ -1798,9 +1773,20 @@ void PianoCamera::serve()
   gServing = true;
   IOLockUnlock(gServeLock);
   stage(7, "level 5: ready for captures (PianoCameraUserClient)");
+  Ops &ops = gWork.ops;
+  ops.keepIdleDma = true;
   for (;;) {
     IOLockLock(gServeLock);
-    while ((!gRequestPending || gRequestDone) && !gLiveRing.active) IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
+    while ((!gRequestPending || gRequestDone) && !gLiveRing.active) {
+      const uint64_t deadline = ops.dmaLease.deadline();
+      if (!deadline) {
+        IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
+      } else if (IOLockSleepDeadline(gServeLock, &gRequestPending, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+        IOLockUnlock(gServeLock);
+        ops.reapDma(mach_absolute_time());
+        IOLockLock(gServeLock);
+      }
+    }
     if (gLiveRing.active) {
       const uint32_t sensor = gLiveSensor;
       IOLockUnlock(gServeLock);

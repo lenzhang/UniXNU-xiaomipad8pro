@@ -70,8 +70,8 @@ class DmaPath {
     assert(!target_);
     route_ = planRoute(sizeof regs_, kDramTop, read());
     assert(route_.route == Route::window && !route_.matches);
-    assert(iova::buildWindow(window_, tables_.data(), tables_.data() + 512, kTablePa,
-                             kTargetPa, 2u << 20, kIovaWindowBase));
+    assert(iova::buildWindow(window_, tables_.data(), kTablePa, 2u << 20, kIovaWindowBase, 1ull << 40,
+                             [](uint32_t off) { return kTargetPa + off; }));
     assert(!iova::apply(route_.window, kCamStream, kTablePa, read(), write(), [] { return true; }));
     target_ = std::make_unique<uint8_t>();
   }
@@ -100,7 +100,7 @@ class DmaPath {
  private:
   static constexpr uint64_t kTargetPa = 4ull << 30, kTablePa = 0x1000;
   std::array<uint32_t, 4096> regs_{};
-  std::array<uint64_t, 1024> tables_{};
+  std::array<uint64_t, iova::tableBytes(2u << 20) / sizeof(uint64_t)> tables_{};
   RoutePlan route_;
   iova::Window window_;
   std::unique_ptr<uint8_t> target_;

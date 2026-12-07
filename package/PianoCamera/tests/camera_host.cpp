@@ -1030,8 +1030,11 @@ struct Board {
       const uint64_t l2pa = l1 & 0x0000fffffffff000ull;
       if (l2pa < tablePa || l2pa + 4096 > tablePa + tableMem.size() * 8) return 0;
       const uint64_t l2 = tableMem[(l2pa - tablePa) / 8 + ((bus >> 21) & 511)];
-      if ((l2 & 3) != 1) return 0;
-      return (l2 & 0x0000fffffffff000ull & ~0x1fffffull) | (bus & 0x1fffffull);
+      if ((l2 & 3) != 3) return 0;
+      const uint64_t l3pa = l2 & iova::kOutMask;
+      if (l3pa < tablePa || l3pa + 4096 > tablePa + tableMem.size() * 8) return 0;
+      const uint64_t leaf = tableMem[(l3pa - tablePa) / 8 + ((bus >> 12) & 511)];
+      return (leaf & 3) == 3 ? (leaf & iova::kOutMask) | (bus & 0xfff) : 0;
     }
     return 0;   // unmatched: USFCFG faults it
   }
@@ -1384,13 +1387,15 @@ struct TestOps {
     d.cpu = b.mem.data();
     d.cookie = &b;
     if (tables) {
-      b.tableMem.assign(1024, 0x1234567812345678ull);   // two pages, not zeroed: the window builder must clear them
+      b.tableMem.assign(iova::tableBytes(uint32_t(bytes)) / 8, 0x1234567812345678ull);
       d.tablePa = b.tablePa;
       d.tables = b.tableMem.data();
     }
     ++b.allocs;
     return true;
   }
+  uint32_t invalidDmaOffset = UINT32_MAX;
+  uint64_t dmaPage(const Dma &d, uint32_t off) const { return off == invalidDmaOffset ? 0 : d.pa + off; }
   void dmaFree(Dma &d)
   {
     if (dmaReserve.ready()) {
@@ -1400,7 +1405,7 @@ struct TestOps {
     ++b.frees;
     d = Dma();
   }
-  DmaReserve dmaReserve;
+  DmaLease dmaReserve;
   void reserveDma()
   {
     Dma d;
@@ -2291,10 +2296,11 @@ static void testL3Rear()
   CHECK(asFound(before, res, r.plan, r.b));
   CHECK(!r.b.mm1On && !r.b.mxcVoted && r.ops.mmBusCalls.size() == 2 && r.ops.mmCalls.size() == 2);
   CHECK(r.b.allocs == 1 && r.b.frees == 1 && r.b.invalidates == 1 && r.b.cleans == 2);
-  // The window's table: the buffer's eight 2 MiB blocks at 0x20000000, nothing else.
-  unsigned blocks = 0;
-  for (unsigned i = 0; i < 512; ++i) blocks += (r.b.tableMem[512 + i] & 3) == 1;
-  CHECK(blocks == 8 && (r.b.tableMem[0] & 3) == 3);
+  // Only the eight L3 tables of the 16 MiB frame buffer are linked.
+  unsigned linked = 0;
+  for (unsigned i = 0; i < 512; ++i) linked += (r.b.tableMem[512 + i] & 3) == 3;
+  CHECK(linked == 8 && (r.b.tableMem[0] & 3) == 3);
+  CHECK(r.b.tableMem[1024] == iova::pageDesc(r.b.memPa));
   // The CSIPHY's version needs no store besides SHOW_REV_ID; the PLL0 configuration stays (standby, RESET_N).
   CHECK((r.b.v(kCamCc + kCcPll0) & kPllResetN) && !(r.b.v(kCamCc + kCcPll0) & kPllOutctrl) && r.b.v(kCamCc + kCcPll0 + kPllOpmode) == 0);
 }
@@ -2470,15 +2476,29 @@ static void testSmmuOasGate()
     CHECK(widerDram.route == Route::refused);
 
     using namespace piano_ram_fixture;
-    uint64_t l1[512]{}, l2[512]{};
+    constexpr uint32_t bytes = kIovaBlockBytes + 2 * iova::kPageBytes;
+    uint64_t tables[iova::tableBytes(bytes) / sizeof(uint64_t)]{};
+    const auto scatter = [&](uint32_t offset) {
+      return managed[(offset / iova::kPageBytes) % 3] + offset % blockBytes;
+    };
     iova::Window window;
-    for (uint64_t pa : managed) {
-      CHECK(pianoram::rangeManaged(pa, blockBytes, managedPage));
-      CHECK(iova::buildWindow(window, l1, l2, managed[0], pa, blockBytes, kIovaWindowBase));
-      CHECK(iova::translate(window, kIovaWindowBase + 4096) == pa + 4096);
+    CHECK(iova::buildWindow(window, tables, managed[0] + (1u << 20), bytes, kIovaWindowBase, 1ull << 36,
+                            [&](uint32_t off) {
+                              const uint64_t pa = scatter(off);
+                              return pianoram::pageManaged(pa, managedPage) ? pa : 0;
+                            }));
+    for (uint32_t off = 0; off < bytes; off += iova::kPageBytes)
+      CHECK(iova::translate(window, kIovaWindowBase + off + 4095) == scatter(off) + 4095);
+    CHECK(iova::translate(window, kIovaWindowBase - 1) == 0);
+    CHECK(iova::translate(window, kIovaWindowBase + bytes) == 0);
+    for (uint64_t bad : firmware) {
+      CHECK(!iova::buildWindow(window, tables, managed[0], bytes, kIovaWindowBase, 1ull << 36,
+                               [&](uint32_t off) {
+                                 const uint64_t pa = off == kIovaBlockBytes ? bad : scatter(off);
+                                 return pianoram::pageManaged(pa, managedPage) ? pa : 0;
+                               }));
+      CHECK(iova::translate(window, kIovaWindowBase) == 0);
     }
-    for (uint64_t pa : firmware)
-      CHECK(!pianoram::rangeManaged(pa, blockBytes, managedPage));
   }
   {
     Board b;
@@ -3448,7 +3468,16 @@ static void testReservedLiveDma()
   CHECK(r.ops.dmaReserve.take(8u << 20, true, d));
   CHECK(!r.ops.dmaReserve.take(8u << 20, true, other));
   CHECK(!r.ops.dmaReserve.giveBack(other) && r.ops.dmaReserve.busy());
-  CHECK(r.ops.dmaReserve.giveBack(d));
+  CHECK(!r.ops.dmaReserve.expire(UINT64_MAX).cookie);
+  CHECK(r.ops.dmaReserve.giveBack(d, 30000));
+  CHECK(r.ops.dmaReserve.deadline() == 30000 && !r.ops.dmaReserve.expire(29999).cookie);
+  CHECK(r.ops.dmaReserve.take(8u << 20, true, d));
+  CHECK(!r.ops.dmaReserve.deadline() && !r.ops.dmaReserve.expire(30000).cookie);
+  CHECK(r.ops.dmaReserve.giveBack(d, 59000));
+  CHECK(!r.ops.dmaReserve.expire(58999).cookie && r.ops.dmaReserve.expire(59000).cookie);
+  CHECK(!r.ops.dmaReserve.ready() && !r.ops.dmaReserve.take(8u << 20, true, d));
+  r.ops.reserveDma();
+  CHECK(r.ops.dmaReserve.take(8u << 20, true, d) && r.ops.dmaReserve.giveBack(d));
 
   L3Rig unsafe;
   unsafe.ops.reserveDma();
@@ -3457,7 +3486,7 @@ static void testReservedLiveDma()
   const auto result = unsafe.run(Sensor::front, opt);
   CHECK(!result.ok && !result.cleanOff && !result.wmStopped && !result.bufferFreed);
   CHECK(unsafe.ops.dmaReserve.busy() && !unsafe.ops.dmaReserve.take(8u << 20, true, d));
-  CHECK(unsafe.b.allocs == 1 && unsafe.b.frees == 0);
+  CHECK(unsafe.b.allocs == 1 && unsafe.b.frees == 0 && !unsafe.ops.dmaReserve.expire(UINT64_MAX).cookie);
 }
 
 static void testLiveReleaseTimeout()
@@ -3524,8 +3553,7 @@ static void testLiveDmaFence()
     CHECK(r.ops.logIndex("dma fence") < r.ops.logIndex("stream failed"));
     // The exact lease, not the reserved rear-sized arena, is mapped.
     iova::Window w;
-    CHECK(iova::buildWindow(w, r.b.tableMem.data(), r.b.tableMem.data() + 512, r.b.tablePa, r.b.memPa,
-                           uint32_t(result.bytes), kIovaWindowBase));
+    w = {r.b.tableMem.data(), r.b.tablePa, kIovaWindowBase, uint32_t(result.bytes)};
     CHECK(iova::translate(w, kIovaWindowBase - 1) == 0);
     CHECK(iova::translate(w, kIovaWindowBase + result.bytes - 1) == r.b.memPa + result.bytes - 1);
     CHECK(iova::translate(w, kIovaWindowBase + result.bytes) == 0);
@@ -3620,17 +3648,18 @@ static void testUnsafeDiagnosticStop()
 
 static void testInvalidWindow()
 {
-  uint64_t pages[1024] = {};
+  uint64_t pages[iova::tableBytes(kIovaBlockBytes) / 8] = {};
   iova::Window window;
-  CHECK(!iova::buildWindow(window, pages, pages + 512, UINT64_MAX - 4095, 0, kIovaBlockBytes, kIovaWindowBase));
-  CHECK(!iova::buildWindow(window, pages, pages + 512, 0x1000, (1ull << 48) - kIovaBlockBytes,
-                           2 * kIovaBlockBytes, kIovaWindowBase));
-  CHECK(iova::buildWindow(window, pages, pages + 512, 0x1000, (1ull << 48) - kIovaBlockBytes,
-                          kIovaBlockBytes, iova::kWindowEnd - kIovaBlockBytes));
+  const auto top = [](uint32_t off) { return (1ull << 48) - kIovaBlockBytes + off; };
+  CHECK(!iova::buildWindow(window, pages, UINT64_MAX - 4095, kIovaBlockBytes, kIovaWindowBase, 1ull << 48, top));
+  CHECK(!iova::buildWindow(window, pages, 0x1000, kIovaBlockBytes, kIovaWindowBase, 1ull << 36, top));
+  CHECK(!iova::buildWindow(window, pages, (1ull << 36) - 4096, kIovaBlockBytes, kIovaWindowBase, 1ull << 36,
+                           [](uint32_t off) { return 0x880000000ull + off; }));
+  CHECK(iova::buildWindow(window, pages, 0x1000, kIovaBlockBytes, iova::kWindowEnd - kIovaBlockBytes, 1ull << 48, top));
   CHECK(iova::translate(window, iova::kWindowEnd - 1) == (1ull << 48) - 1);
-  CHECK(!iova::buildWindow(window, pages, pages + 512, 0x1000, kIovaBlockBytes,
-                           2 * kIovaBlockBytes, iova::kWindowEnd - kIovaBlockBytes));
-  CHECK(iova::translate(window, iova::kWindowEnd) == 0 && iova::busOf(window, window.bytes) == 0);
+  CHECK(iova::translate(window, iova::kWindowEnd) == 0);
+  CHECK(!iova::buildWindow(window, pages, 0x1000, 2 * kIovaBlockBytes, iova::kWindowEnd - kIovaBlockBytes, 1ull << 48, top));
+  CHECK(!iova::buildWindow(window, pages, 0x1000, 4096, kIovaWindowBase, 1ull << 48, [](uint32_t) { return 0x880000001ull; }));
   iova::Plan plan;
   auto read = [](uint32_t) { return 0u; };
   auto write = [](uint32_t, uint32_t) { CHECK(false); };
@@ -3651,14 +3680,14 @@ static void testModeLayouts()
     {"ov32d40", 3264, 2448, 4080, 9987840, 10, false},
   };
   CHECK(sizeof modes / sizeof modes[0] == sizeof kCameraTableModes / sizeof kCameraTableModes[0]);
-  uint64_t pages[1024] = {};
+  std::vector<uint64_t> pages(iova::tableBytes(62u << 20) / sizeof(uint64_t));
   iova::Window window;
   constexpr uint64_t pa = 4ull << 30;
-  DmaReserve reserve;
+  DmaLease reserve;
   Dma backing;
   backing.bytes = kPianoCameraSlotBytes;
   backing.cookie = &reserve;
-  backing.tables = pages;
+  backing.tables = pages.data();
   reserve.install(backing);
   for (const Mode &mode : modes) {
     const auto *table = tableMode(mode.sensor, mode.width, mode.height);
@@ -3669,7 +3698,8 @@ static void testModeLayouts()
     CHECK(frameLayout(mode.width, mode.height, layout));
     CHECK(layout.stride == mode.stride && layout.payload == mode.payload && layout.arena == (mode.arenaMiB << 20));
     CHECK(!(layout.stride & 15u) && layout.arena - layout.payload >= (256u << 10));
-    CHECK(iova::buildWindow(window, pages, pages + 512, 0x1000, pa, layout.arena, kIovaWindowBase));
+    CHECK(iova::buildWindow(window, pages.data(), 0x1000, layout.arena, kIovaWindowBase, 1ull << 36,
+                            [](uint32_t off) { return pa + off; }));
     CHECK(iova::translate(window, kIovaWindowBase - 1) == 0);
     CHECK(iova::translate(window, kIovaWindowBase) == pa);
     CHECK(iova::translate(window, kIovaWindowBase + layout.arena - 1) == pa + layout.arena - 1);
@@ -3714,6 +3744,13 @@ static void testStartUnwind()
     const auto result = r.run(Sensor::front);
     CHECK(result.failure == StreamFailure::memory && result.cleanOff && result.bufferFreed);
     CHECK(r.b.allocs == 1 && r.b.frees == 1 && !r.b.smmuStores && r.b.violations.empty());
+  }
+  {
+    L3Rig missing;
+    missing.ops.invalidDmaOffset = kIovaBlockBytes + iova::kPageBytes;
+    const auto result = missing.run(Sensor::front);
+    CHECK(result.failure == StreamFailure::memory && result.cleanOff && result.bufferFreed);
+    CHECK(missing.b.allocs == 1 && missing.b.frees == 1 && !missing.b.smmuStores && missing.b.violations.empty());
   }
   L3Rig r;
   r.ops.reserveDma();

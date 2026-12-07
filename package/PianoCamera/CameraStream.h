@@ -267,42 +267,54 @@ inline const char *streamFailureName(StreamFailure f)
   return "?";
 }
 
-// The owner's buffer: contiguous, 2 MiB aligned, a cacheable kernel view; with `tables`, two more 4 KiB pages (contiguous) for the
-// window's level-1 and level-2 tables.
+// The owner's scatter-backed frame buffer has a contiguous cacheable CPU view. The SMMU tables are separate.
 struct Dma {
   uint64_t pa = 0, bytes = 0;
   uint8_t *cpu = nullptr;
   uint64_t tablePa = 0;
   uint64_t *tables = nullptr;
   void *cookie = nullptr;
+  void *tableCookie = nullptr;
 };
 
-// Non-owning lease of an early allocation. Only the sequence's safe dmaFree()
-// point may return it: a failed stop/window release must keep it pinned/busy.
+// The camera worker owns the lease. Only its safe teardown path can set an idle deadline.
 // A smaller sensor maps only its requested extent, never the spare capacity.
-class DmaReserve {
+class DmaLease {
  public:
   void install(const Dma &d) { backing_ = d; }
   bool ready() const { return backing_.cookie != nullptr; }
   bool busy() const { return busy_; }
+  uint64_t deadline() const { return deadline_; }
   bool take(uint64_t bytes, bool tables, Dma &d)
   {
     if (!ready() || busy_ || !bytes || bytes > backing_.bytes || (tables && !backing_.tables)) return false;
     d = backing_;
     d.bytes = bytes;
     busy_ = true;
+    deadline_ = 0;
     return true;
   }
-  bool giveBack(Dma &d)
+  bool giveBack(Dma &d, uint64_t deadline = 0)
   {
     if (!busy_ || d.cookie != backing_.cookie || d.cpu != backing_.cpu || d.pa != backing_.pa) return false;
     busy_ = false;
+    deadline_ = deadline;
     d = Dma();
     return true;
   }
 
+  Dma expire(uint64_t now)
+  {
+    if (busy_ || !deadline_ || now < deadline_) return {};
+    Dma expired = backing_;
+    backing_ = {};
+    deadline_ = 0;
+    return expired;
+  }
+
  private:
   Dma backing_;
+  uint64_t deadline_ = 0;
   bool busy_ = false;
 };
 
@@ -1007,7 +1019,7 @@ class Stream {
                   plan_.route == Route::bypass ? "RAW DMA requires a bounded translating window" : plan_.why);
     if (stopHere(kStepL3Smmu)) return false;
 
-    ops.step(kStepL3Memory, "the frame buffer (stride x height + a guard, 2 MiB aligned), filled, cleaned to the PoC; the window applied");
+    ops.step(kStepL3Memory, "the frame buffer (stride x height + a guard), filled, cleaned to the PoC; the window applied");
     FrameLayout layout;
     if (pixOn() ? !pixLayout(layout) : !frameLayout(r_.width, r_.height, layout))
       return fail(kStepL3Memory, StreamFailure::memory, pixOn() ? "the NV12 slots do not fit the guarded window"
@@ -1016,25 +1028,19 @@ class Stream {
     r_.bytes = layout.arena;
     if (!ops.dmaAlloc(r_.bytes, true, d_)) return fail(kStepL3Memory, StreamFailure::memory);
     u_.dma = true;
-    // The write master and the SMMU walker each have a hardware address limit.
-    if (!d_.cpu || !d_.pa || (d_.pa & (kIovaBlockBytes - 1)) || d_.bytes < r_.bytes ||
-        !iova::fitsPhysical(d_.pa, d_.bytes, kWmAddressLimit) ||
-        !d_.tables || !d_.tablePa || (d_.tablePa & 0xfffu))
+    if (!d_.cpu || d_.bytes < r_.bytes || !d_.tables)
       return fail(kStepL3Memory, StreamFailure::memory, "invalid DMA allocation");
     const uint64_t paLimit = 1ull << iova::kPaBits[plan_.window.pasize];
-    if (!iova::fitsPhysical(d_.pa, r_.bytes, paLimit) || !iova::fitsPhysical(d_.tablePa, iova::kTableBytes, paLimit))
-      return fail(kStepL3Memory, StreamFailure::memory, "DMA allocation outside the SMMU output size");
-    r_.pa = d_.pa;
-    memset(d_.cpu, 0, r_.frameBytes);
-    memset(d_.cpu + r_.frameBytes, 0xa5, size_t(r_.bytes - r_.frameBytes));
-    ops.cacheClean(d_.cpu, r_.bytes);
     {
       iova::Window w;
-      if (!iova::buildWindow(w, d_.tables, d_.tables + 512, d_.tablePa, d_.pa, uint32_t(r_.bytes), kIovaWindowBase) ||
-          iova::translate(w, kIovaWindowBase) != d_.pa || iova::translate(w, kIovaWindowBase + r_.bytes - 1) != d_.pa + r_.bytes - 1 ||
-          iova::translate(w, kIovaWindowBase + r_.bytes) != 0)
-        return fail(kStepL3Memory, StreamFailure::smmu, "the window's table does not translate the buffer");
-      ops.cacheClean(d_.tables, iova::kTableBytes);
+      if (!iova::buildWindow(w, d_.tables, d_.tablePa, uint32_t(r_.bytes), kIovaWindowBase, paLimit,
+                             [this](uint32_t off) { return ops.dmaPage(d_, off); }))
+        return fail(kStepL3Memory, StreamFailure::memory, "invalid DMA or table page for the SMMU output size");
+      r_.pa = iova::translate(w, kIovaWindowBase);
+      memset(d_.cpu, 0, r_.frameBytes);
+      memset(d_.cpu + r_.frameBytes, 0xa5, size_t(r_.bytes - r_.frameBytes));
+      ops.cacheClean(d_.cpu, r_.bytes);
+      ops.cacheClean(d_.tables, iova::tableBytes(uint32_t(r_.bytes)));
       u_.route = true;
       unsigned spins = 0;
       const char *e = iova::apply(plan_.window, kCamStream, d_.tablePa, [this](uint32_t off) { return ops.rd(kSmmu + off); },
