@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (c) 2026 Leo Zhang.
+// The driver's physical-address domain (DESIGN-unified-memory.md §1.4, IMPL-WP3.md). The memory XNU manages is probed at every boot
+// (DarwinBoot 0006, k27 0130-0138): region1 is one window with the firmware's holes excluded, the free DRAM below it (region0) is
+// adopted page by page, and a unit never seen before brings another size. So no driver compares an address with a window constant
+// any more; it asks the kernel. This header is the one place that asks.
+//
+// The kernel side is the KPI of k27 0136 (osfmk/arm64/piano_vm_kpi.h; the names and values must agree):
+//   piano_ram_page_managed(ppnum_t)   the page is memory the VM manages: inside the probed window and not an excluded range, or
+//                                      an adopted page of the DRAM outside the window. Firmware memory, carve-outs, a run the loader
+//                                      listed and the probe refused, and the address-space gap answer false.
+//   piano_vm_pressure_register/unregister(fn, ref)   the VM's pressure calls (at most 8 handlers; PIANO_VM_PRESSURE_* below).
+// plus what 0134 added for the kernel's own users:
+//   isphysmem(pa)        the PA has a kernel linear (aperture) mapping: the window's pages and the adopted ones, never device memory.
+//                        This is what makes phystokv() and ml_phys_* safe; `managed` alone does not (an adopted page is managed and is
+//                        mapped, but a managed page's aperture mapping is a different question from its ownership).
+//   is_dram_addr(pa)     the PA is inside a DDR bank the loader probed (gDramBase/gDramSize, darwinboot-dram-banks).
+//   gDramBase, gDramSize  the probed DRAM: its top is what an SMMU output-size gate must reach.
+//
+// Three questions, three answers:
+//   managed      may this page be given to hardware (scanout, a DMA arena, an SMMU leaf)?   pageManaged()
+//   fw-reserved  may this fixed range be mapped as a device carve-out (the cdsp slice, the splash)?  no page of it managed, and it
+//                lies in the firmware's own list below (a name for the refusal)                       firmwareReserved()
+//   probed top   does the SMMU's output size reach every managed page?                               PaGate over gDramBase + gDramSize
+//
+// The pure half (no IOKit; host tests: tests/piano_ram_host.cpp) is parameterised by the predicate, so a host test models any
+// unit: pages at 0x9ee00000 (region0, adopted), 0x880000000 (region1 below the old 0x8c0000000 window) and 0xdff000000 (the 24 GB
+// top) are managed, a firmware carve-out is not. The kernel half (KERNEL) binds the predicate to the KPI.
+#ifndef PIANO_RAM_H
+#define PIANO_RAM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The levels and the reasons of a pressure call (the values of XNU's vm_pressure_level_t; the reasons are ours). */
+#define PIANO_VM_PRESSURE_NORMAL    0u
+#define PIANO_VM_PRESSURE_WARNING   1u
+#define PIANO_VM_PRESSURE_URGENT    2u
+#define PIANO_VM_PRESSURE_CRITICAL  3u
+#define PIANO_VM_PRESSURE_LEVEL_CHANGE   0x1u   /* the level changed since the last call */
+#define PIANO_VM_PRESSURE_WIRED_SHORTAGE 0x2u   /* a thread wiring memory is waiting for pages */
+
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+namespace pianoram {
+
+constexpr uint64_t kPage = 4096;
+
+/* A physical range [base, base + bytes). */
+struct Range {
+  uint64_t base, bytes;
+  uint64_t end() const { return base + bytes; }
+};
+
+/* Whole 4 KiB pages, no wrap. */
+inline bool pageAligned(uint64_t pa) { return !(pa & (kPage - 1)); }
+inline bool rangeOk(uint64_t pa, uint64_t bytes) { return bytes && pageAligned(pa) && pageAligned(bytes) && bytes <= UINT64_MAX - pa; }
+inline bool overlaps(uint64_t a, uint64_t ae, uint64_t b, uint64_t be) { return a < be && b < ae; }
+
+/* The page number of a page-aligned PA. */
+inline uint64_t pageOf(uint64_t pa) { return pa >> 12; }
+
+/* =====================================================================================================================
+ * The firmware's own memory, by name. Every row is a reserved-memory region or a firmware hole of the measured running DT
+ * (docs/hyp-evidence/memory-map-running-dt.txt, 2026-11-10) that a driver names in a refusal, a boot line or a deliberate mapping.
+ * None of these pages is ever managed: the loader excludes them from the window or never adopts them, so pageManaged() is false on
+ * every row by construction (tests/piano_ram_host.cpp pins the model to it). The table is for the driver that maps a carve-out on
+ * purpose and must say what it touched, and for the cross-check a refusal prints. It is NOT the source of truth and must not grow
+ * into one: a new unit's map is the probe's business (DarwinBoot 0006), not a row here.
+ *   kind: 1 a subsystem load area the PAS/TZ image loader fixes (video, camera, cvp, adsp; never started or stopped by us),
+ *         2 the DSP's own carve-out (PianoDspMemory.h splits it),
+ *         3 firmware that must survive a reset (ramoops, the boot log, the panel's calibration),
+ *         4 the boot framebuffer ABL scans out until our first flip (NativeGopDisplay, PianoDpu),
+ *         5 anything else the hypervisor, TZ, AOP or another VM owns.
+ * ===================================================================================================================== */
+struct FirmwareRange {
+  uint64_t base, end;
+  uint8_t kind;
+  const char *name;
+};
+enum FirmwareKind : uint8_t { FwLoader = 1, FwDsp = 2, FwPersist = 3, FwSplash = 4, FwOther = 5 };
+
+inline constexpr FirmwareRange kFirmwareRanges[] = {
+    // ---- region0, the 2 GiB bank at 0x80000000 (SoC/board firmware: the same on every SKU) ----
+    {0x80000000ull, 0x81200000ull, FwOther, "gunyah-hyp"},
+    {0x81200000ull, 0x81400000ull, FwOther, "cpucp"},
+    {0x81400000ull, 0x81960000ull, FwOther, "a firmware hole"},
+    {0x81a00000ull, 0x81a40000ull, FwOther, "xbl-dtlog"},
+    {0x81c00000ull, 0x81c60000ull, FwOther, "aop-image"},
+    {0x81c60000ull, 0x81c80000ull, FwOther, "aop-cmd-db"},
+    {0x81c80000ull, 0x81cf4000ull, FwOther, "aop-tme-uefi-merged"},
+    {0x81cf4000ull, 0x81cf5000ull, FwOther, "display-dump (2 KiB; the page it shares with RAM is held, as the loader rounds it)"},
+    {0x81d00000ull, 0x81f00000ull, FwOther, "smem"},
+    {0x81f00000ull, 0x82000000ull, FwOther, "pdp-ns-shared"},
+    {0x82000000ull, 0x82380000ull, FwOther, "cpucp-scandump"},
+    {0x82380000ull, 0x823a0000ull, FwOther, "adsp-mhi"},
+    {0x823a0000ull, 0x823e0000ull, FwOther, "soccp-sdi"},
+    {0x823e0000ull, 0x82460000ull, FwOther, "pmic-minii-dump"},
+    {0x824a0000ull, 0x825a0000ull, FwOther, "pvmfw"},
+    {0x825a0000ull, 0x82600000ull, FwOther, "a firmware hole"},
+    {0x82600000ull, 0x82700000ull, FwOther, "global-sync"},
+    {0x82700000ull, 0x82800000ull, FwOther, "tz-stat"},
+    {0x82800000ull, 0x84800000ull, FwOther, "qdss"},
+    {0x84a00000ull, 0x89300000ull, FwOther, "dsm-partition-1"},
+    {0x89300000ull, 0x89d80000ull, FwOther, "dsm-partition-2"},
+    {0x8ba00000ull, 0x9b000000ull, FwOther, "mpss (disabled)"},
+    {0x9b000000ull, 0x9b080000ull, FwOther, "q6-mpss-dtb"},
+    {0x9b080000ull, 0x9b090000ull, FwOther, "ipa-fw"},
+    {0x9b090000ull, 0x9b09a000ull, FwOther, "ipa-gsi"},
+    {0x9b09a000ull, 0x9b09c000ull, FwOther, "gpu-micro-code (the GPU's ZAP)"},
+    {0x9b09c000ull, 0x9b0a0000ull, FwOther, "reserved@9b09c000"},
+    {0x9b0a0000ull, 0x9b280000ull, FwOther, "spss"},
+    {0x9b280000ull, 0x9b2c0000ull, FwOther, "spu-tz-shared"},
+    {0x9b2c0000ull, 0x9b300000ull, FwOther, "spu-modem-shared"},
+    {0x9b300000ull, 0x9bb00000ull, FwLoader, "camera"},
+    {0x9bb00000ull, 0x9c300000ull, FwLoader, "camera-2"},
+    {0x9c300000ull, 0x9cb00000ull, FwLoader, "video (PianoVideo's firmware)"},
+    {0x9cb00000ull, 0x9d200000ull, FwLoader, "cvp (the native console mailbox)"},
+    {0x9d200000ull, 0x9eb00000ull, FwDsp, "cdsp (the DSP carve-out, PianoDspMemory.h)"},
+    {0x9eb00000ull, 0x9eb80000ull, FwOther, "q6-cdsp-dtb"},
+    {0x9eb80000ull, 0x9ec00000ull, FwOther, "reserved@9eb80000"},
+    {0x9ec00000ull, 0x9ed80000ull, FwOther, "soccp"},
+    {0x9ed80000ull, 0x9ee00000ull, FwOther, "q6-adsp-dtb"},
+    {0xa3500000ull, 0xa3900000ull, FwPersist, "ramoops"},
+    {0xb8000000ull, 0xb8200000ull, FwOther, "xbl-ramdump"},
+    {0xb8200000ull, 0xbd980000ull, FwLoader, "adspslpi (the ADSP's image)"},
+    {0xd4e23000ull, 0xd5100000ull, FwOther, "hwfence-shbuf"},
+    {0xd8000000ull, 0xd8600000ull, FwOther, "tz-merged"},
+    {0xd8600000ull, 0xe3720000ull, FwOther, "a firmware hole"},
+    {0xf3800000ull, 0xf8800000ull, FwOther, "trust-ui-vm"},
+    {0xf8800000ull, 0xfc000000ull, FwOther, "oem-vm"},
+    {0xfc000000ull, 0xfc400000ull, FwOther, "vm-shared"},
+    {0xfc800000ull, 0xff300000ull, FwSplash, "splash_region (the boot framebuffer)"},
+    {0xff800000ull, 0x100000000ull, FwOther, "llcc-lpi"},
+    // ---- region1's holes (the hypervisor's, between the HLOS runs) ----
+    {0x8af6fd000ull, 0x8b0000000ull, FwOther, "region1 hole 9 MiB"},
+    {0x8b5500000ull, 0x8b5700000ull, FwOther, "region1 hole 2 MiB"},
+    {0x8b7500000ull, 0x8c0000000ull, FwOther, "region1 hole 139 MiB"},
+};
+constexpr unsigned kFirmwareRangeCount = sizeof kFirmwareRanges / sizeof kFirmwareRanges[0];
+
+/* The firmware range pa lies in, nullptr when none does. */
+inline const FirmwareRange *firmwareRange(uint64_t pa)
+{
+  for (const FirmwareRange &r : kFirmwareRanges)
+    if (pa >= r.base && pa < r.end) return &r;
+  return nullptr;
+}
+
+/* The first firmware range [pa, pa + bytes) touches, nullptr when none: a carve-out mapping must name none. */
+inline const FirmwareRange *firmwareRangeOf(uint64_t pa, uint64_t bytes)
+{
+  if (bytes > UINT64_MAX - pa) return firmwareRange(pa);
+  for (const FirmwareRange &r : kFirmwareRanges)
+    if (overlaps(pa, pa + bytes, r.base, r.end)) return &r;
+  return nullptr;
+}
+
+/* =====================================================================================================================
+ * The predicate as the pure half takes it: anything callable as bool(uint64_t page). The host tests model a unit with it; the
+ * kernel half binds it to piano_ram_page_managed.
+ * ===================================================================================================================== */
+template <class Managed>
+inline bool pageManaged(uint64_t pa, Managed managed)
+{
+  return pageAligned(pa) && managed(pageOf(pa));
+}
+
+/* Every page of [pa, pa + bytes) is managed (a whole-page range). False for an empty, unaligned or wrapping range. */
+template <class Managed>
+inline bool rangeManaged(uint64_t pa, uint64_t bytes, Managed managed)
+{
+  if (!rangeOk(pa, bytes)) return false;
+  for (uint64_t p = pa; p < pa + bytes; p += kPage)
+    if (!managed(pageOf(p))) return false;
+  return true;
+}
+
+/* No page of [pa, pa + bytes) is managed: the range is the firmware's or nobody's, so a driver may map it as a carve-out. */
+template <class Managed>
+inline bool rangeUnmanaged(uint64_t pa, uint64_t bytes, Managed managed)
+{
+  if (!rangeOk(pa, bytes)) return false;
+  for (uint64_t p = pa; p < pa + bytes; p += kPage)
+    if (managed(pageOf(p))) return false;
+  return true;
+}
+
+/* The fw-reserved answer for a deliberate carve-out mapping: whole pages, no page managed, and the range lies in the firmware's
+ * own list (its name comes back through `which`). `why` names the refusal. */
+template <class Managed>
+inline bool firmwareReserved(uint64_t pa, uint64_t bytes, Managed managed, const char **which = nullptr, const char **why = nullptr)
+{
+  const char *w = nullptr;
+  if (!rangeOk(pa, bytes)) w = "not whole 4 KiB pages";
+  else {
+    uint64_t p = pa;
+    for (; p < pa + bytes; p += kPage)
+      if (managed(pageOf(p))) break;
+    if (p < pa + bytes) w = "XNU manages a page of it";
+    else if (!firmwareRangeOf(pa, bytes)) w = "not a firmware range of the probed map";
+  }
+  if (why) *why = w;
+  if (!w && which) *which = firmwareRangeOf(pa, bytes)->name;
+  return !w;
+}
+
+/* =====================================================================================================================
+ * The probed top. An SMMU's output size (IDR2.OAS, or the bank's TCR2 PASize / TCR PS) must reach every page a driver may hand
+ * it: the probed DRAM top, dram-base + dram-size, and never a constant. PaGate is the arithmetic over (pasize bits), the encoding
+ * the SMMU drivers already use (kPaBits[pasize]); a 0 top (a kernel without the probe) is refused rather than guessed.
+ * ===================================================================================================================== */
+struct PaGate {
+  uint64_t top;   /* exclusive: the first address past the DRAM */
+
+  /* The last PA the output size reaches: 2^bits - 1 for bits > 0, nothing (0) for a 32-bit output. */
+  static constexpr uint64_t reachOf(unsigned bits) { return bits >= 64 ? UINT64_MAX : (uint64_t(1) << bits) - 1; }
+
+  /* Whether an output of `bits` address bits reaches the whole probed DRAM (bits 0: a 32-bit output, reaches nothing). */
+  constexpr bool covers(unsigned bits) const { return top && bits && !(top - 1 & ~reachOf(bits)); }
+
+  /* The PA limit a leaf must stay under for this output size: 2^bits, or 0 for a 32-bit output (nothing fits). */
+  static constexpr uint64_t paLimit(unsigned bits) { return !bits ? 0 : bits >= 64 ? UINT64_MAX : uint64_t(1) << bits; }
+
+  /* Whether [pa, pa + bytes) lies under an output of `bits` bits (whole bytes; no wrap). */
+  static constexpr bool fits(uint64_t pa, uint64_t bytes, unsigned bits) { return bytes <= UINT64_MAX - pa && pa + bytes <= paLimit(bits); }
+};
+
+/* Under the probed top: what an output that covers the top reaches. (The DDR banks themselves, the gap between the regions
+ * included, are the kernel's is_dram_addr: dram() in the kernel half.) */
+inline bool belowTop(const PaGate &g, uint64_t pa) { return g.top && pa < g.top; }
+
+/* The refusal a gate prints when the output size is short. */
+inline const char *gateWhy(const PaGate &g, unsigned bits)
+{
+  if (!g.top) return "the DRAM top was not probed";
+  return !PaGate::reachOf(bits) ? "the SMMU's output size is 32 bits: it cannot reach the probed DRAM top"
+         : !g.covers(bits)       ? "the SMMU's output size does not reach the probed DRAM top"
+                                 : nullptr;
+}
+
+}  // namespace pianoram
+#endif
+
+/* =======================================================================================================================
+ * The kernel half: the KPI bound. Only the kexts compile this (IOKit's ppnum_t comes from the kernel headers the kext recipe
+ * provides; a driver includes <pexpert/pexpert.h> or <arm/pmap.h> as it already does for pmap_valid_page).
+ * ======================================================================================================================= */
+#if defined(KERNEL) && defined(__cplusplus)
+#include <mach/kern_return.h>
+#include <mach/mach_types.h>   /* ppnum_t */
+#include <arm/pmap.h>          /* isphysmem, is_dram_addr (arm_aperture_contains_pa, arm_is_dram_address: k27 0134) */
+#include <libkern/OSAtomic.h>
+
+/* ---- the KPI, as the kernel exports it (k27 0136, osfmk/arm64/piano_vm_kpi.h). A kext links these three symbols;
+ * check-kext-imports.py proves it. ---- */
+extern "C" {
+bool piano_ram_page_managed(ppnum_t pn);
+typedef void (*piano_vm_pressure_fn)(void *ref, uint32_t reasons, uint32_t level);
+kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);
+kern_return_t piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref);
+
+extern uint64_t gDramBase, gDramSize;   /* /chosen dram-base, dram-size (arm_init): the probed DRAM */
+}
+
+namespace pianoram {
+
+/* The page is memory the VM manages (the KPI). */
+inline bool pageManaged(uint64_t pa) { return pageAligned(pa) && piano_ram_page_managed(ppnum_t(pageOf(pa))); }
+
+/* The page has a kernel linear mapping: safe for phystokv() and ml_phys_*. Device memory (the firmware framebuffer a hand-off
+ * imports) is not: it is mapped uncached and no cache line of it exists to maintain. */
+inline bool linearMapped(uint64_t pa) { return pageAligned(pa) && isphysmem(pa); }
+
+/* The PA is inside a DDR bank the loader probed. */
+inline bool dram(uint64_t pa) { return is_dram_addr(pa); }
+
+/* The probed top, as the OAS gates take it. Until the probe publishes dram-base/dram-size the kernel panics on their absence
+ * (arm_init), so the top is never 0 on a booted kernel; the host model still tests that refusal. */
+inline PaGate gate() { return PaGate{gDramBase + gDramSize}; }
+
+/* The refusals of the PA domain (DESIGN §3.3: a debug counter for refused managed pages). One pair per translation unit that
+ * names them, so each kext prints its own in its status line:
+ *   refusedUnmanaged  a page the kernel does not manage was refused where a managed page was required (firmware memory offered
+ *                     as a scanout page: expected to stay 0 in a boot, a non-zero value names a caller's bug);
+ *   refusedManaged    a page the kernel manages was refused by a gate other than the predicate (an output size, an alignment, a
+ *                     table bound): non-zero under a 32-bit SMMU on a 24 GB unit, for instance.
+ * A driver calls noteRefused(pa, managed) at the refusal it would have printed anyway. */
+struct Refusals {
+  volatile uint64_t unmanaged, managed;
+};
+inline Refusals &refusals()
+{
+  static Refusals r;
+  return r;
+}
+inline void noteRefused(bool managed)
+{
+  os_atomic_inc(managed ? &refusals().managed : &refusals().unmanaged, relaxed);
+}
+
+}  // namespace pianoram
+#endif
+
+#endif /* PIANO_RAM_H */

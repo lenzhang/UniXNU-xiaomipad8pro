@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Host tests of PianoRam.h (the driver's physical-address domain, IMPL-WP3.md): the managed predicate over a modelled unit, the
+// firmware-reserved answer for a deliberate carve-out mapping, the probed-top gate arithmetic, and the firmware table against the
+// measured running DT.
+//   c++ -std=c++20 -Wall -Wextra -Werror -I.. piano_ram_host.cpp -o /tmp/piano_ram_host && /tmp/piano_ram_host
+#include "PianoRam.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <string_view>
+#include <vector>
+
+using namespace pianoram;
+using namespace std::literals;
+
+static int failures = 0;
+#define CHECK(c)                                                                 \
+  do {                                                                           \
+    if (!(c)) {                                                                  \
+      std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #c); \
+      ++failures;                                                                \
+    }                                                                            \
+  } while (0)
+
+// ------------------------------------------------------------------------------------------------------ a modelled unit
+// What the loader hands the kernel on the unified plan: the window (base, size) with its excluded ranges and the adopted runs
+// of the DRAM outside it (k27 0130/0131: a page is managed inside the window unless excluded, or inside an adopted run).
+struct Unit {
+  uint64_t windowBase = 0, windowSize = 0, dramBase = 0, dramSize = 0;
+  std::vector<Range> excluded, adopted;
+  bool managedPage(uint64_t pn) const
+  {
+    const uint64_t pa = pn << 12;
+    if (pa >= windowBase && pa - windowBase < windowSize) {
+      for (const Range &r : excluded)
+        if (pa >= r.base && pa < r.end()) return false;
+      return true;
+    }
+    for (const Range &r : adopted)
+      if (pa >= r.base && pa < r.end()) return true;
+    return false;
+  }
+};
+
+// The EFI runtime slabs of the measured boot (docs/extra-ram.md: 3 today, 6 MiB): RAM the DT grants, which the final EFI map
+// keeps for runtime services, so the post-EBS phase does not list them and the kernel never adopts them: nobody's.
+static const Range kRuntimeSlabs[] = {{0xa7600000ull, 0x200000ull}, {0xd3c00000ull, 0x200000ull}, {0xd3e00000ull, 0x200000ull}};
+
+// The reserved-memory rows the DT lists INSIDE its own RAM rows (disabled subsystems whose load area ABL keeps): page-rounded
+// outward, as the loader holds them, so the page they share with RAM is not free either.
+static std::vector<Range> kHeldInsideRam()
+{
+  std::vector<Range> v;
+  for (const FirmwareRange &r : kFirmwareRanges)
+    if (r.base < 0x100000000ull) v.push_back({r.base & ~uint64_t(4095), ((r.end + 4095) & ~uint64_t(4095)) - (r.base & ~uint64_t(4095))});
+  return v;
+}
+
+// runs minus the held ranges: the adopted runs of region0 as the loader lists them (free = granted - held, page-rounded inward).
+static std::vector<Range> cut(std::vector<Range> runs, std::vector<Range> held)
+{
+  std::sort(held.begin(), held.end(), [](const Range &a, const Range &b) { return a.base < b.base; });
+  std::vector<Range> out;
+  for (const Range &r : runs) {
+    uint64_t at = r.base;
+    for (const Range &k : held) {
+      if (k.end() <= at) continue;          // before this run's remainder
+      if (k.base >= r.end()) break;         // sorted: the rest is past the run
+      if (k.base > at) out.push_back({at, k.base - at});
+      at = k.end() > at ? k.end() : at;
+    }
+    if (at < r.end()) out.push_back({at, r.end() - at});
+  }
+  return out;
+}
+
+// pad1, the measured 16 GB map (docs/hyp-evidence/memory-map-running-dt.txt): region1 from 0x880000000, three holes excluded,
+// /memory 15.19 GiB. The RAM rows of region0 the final EFI map calls conventional are adopted, less every reserved row inside them.
+static Unit pad1()
+{
+  Unit u;
+  u.dramBase = 0x80000000ull;
+  // /chosen dram-base, dram-size: the whole probed span, the gap between the regions included (gDramBase + gDramSize is the top).
+  u.dramSize = 0xb80000000ull;   // .. 0xc00000000: the banks 2 + 6 + 8 GiB
+  u.windowBase = 0x880000000ull;
+  u.windowSize = 0x380000000ull;
+  u.excluded = {{0x8af6fd000ull, 0x903000ull}, {0x8b5500000ull, 0x200000ull}, {0x8b7500000ull, 0x8b00000ull}};
+  // {base, bytes} of every "RAM memory" row of region0 below 4 GiB (the DT lists two overlapping rows around 0xa3900000: the
+  // union is what is granted).
+  std::vector<Range> held(kRuntimeSlabs, kRuntimeSlabs + 3);
+  const std::vector<Range> inside = kHeldInsideRam();
+  held.insert(held.end(), inside.begin(), inside.end());
+  u.adopted = cut({{0x81960000ull, 0xa0000ull},   {0x81a40000ull, 0x1c0000ull}, {0x81cf4800ull, 0xb800ull},   {0x82460000ull, 0x40000ull},
+                   {0x84800000ull, 0x200000ull},  {0x89d80000ull, 0x11280000ull}, {0x9ee00000ull, 0x19200000ull}, {0xa3900000ull, 0x14700000ull},
+                   {0xbd980000ull, 0x174a3000ull}, {0xd5100000ull, 0x2f00000ull}, {0xe3720000ull, 0x100e0000ull}, {0xfc400000ull, 0x400000ull},
+                   {0xff300000ull, 0x500000ull}}, held);
+  return u;
+}
+
+// pad2, a 24 GB unit: the same low bank, region1 to 0xe00000000 (PR #15's top).
+static Unit pad2()
+{
+  Unit u = pad1();
+  u.dramSize = 0xd80000000ull;   // .. 0xe00000000
+  u.windowSize = 0x580000000ull;
+  return u;
+}
+
+// Today's boot (the L2 ladder: an old ESP + the new FD, or today's ESP): one window at 0x8c0004000, nothing adopted.
+static Unit today()
+{
+  Unit u;
+  u.dramBase = 0x8c0000000ull;
+  u.dramSize = 0x340000000ull;
+  u.windowBase = 0x8c0004000ull;
+  u.windowSize = 0x33fe00000ull;
+  return u;
+}
+
+// unified: the three fixture addresses of the WP3 host-test row are pages the kernel manages (region0 adopted, region1 below
+// the old window base, the 24 GB top); the firmware's are never managed.
+static void testManaged(const char *name, const Unit &u, bool unified)
+{
+  auto managed = [&](uint64_t pn) { return u.managedPage(pn); };
+  if (unified) {
+    CHECK(pageManaged(0x9ee00000ull, managed));
+    CHECK(pageManaged(0x880000000ull, managed));
+    CHECK(pageManaged(0x9ee00000ull + 4096 * 12345, managed));
+    CHECK(pageManaged(0x8b0000000ull, managed));
+    CHECK(pageManaged(0xbff00000ull, managed));
+    if (u.windowSize > 0x380000000ull) CHECK(pageManaged(0xdff000000ull, managed));
+    // The RAM rows of the low bank between the carve-outs: adopted, each of them.
+    CHECK(pageManaged(0x89d80000ull, managed) && pageManaged(0xbd980000ull, managed) && pageManaged(0xe3720000ull, managed) &&
+          pageManaged(0x81960000ull, managed) && pageManaged(0xfc400000ull, managed) && pageManaged(0xff300000ull, managed));
+    // Firmware memory is never managed: the three region1 holes, the splash, the cdsp carve-out, the video load area, a hole of
+    // the low bank, the reserved rows inside RAM rows, the EFI runtime slabs, and the address-space gap between the two regions.
+    for (uint64_t pa : {0x8af700000ull, 0x8b5500000ull, 0x8b8000000ull, 0x8bffffff000ull, 0xfc800000ull, 0x9d200000ull, 0x9c300000ull,
+                       0x80000000ull, 0x82800000ull, 0xd8600000ull, 0x8ba00000ull, 0xa3500000ull, 0xd4e23000ull, 0xa7600000ull,
+                       0xd3c00000ull, 0x81cf4000ull, 0x100000000ull, 0x400000000ull, 0x0ull, 0xffffffffffffffffull})
+      CHECK(!pageManaged(pa, managed));
+  } else {
+    // Today's boot (the L2 ladder): the window is 0x8c0004000..0xbffe04000; nothing below it and nothing at the 24 GB top.
+    CHECK(pageManaged(0x8c0004000ull, managed) && pageManaged(0xbffdf4000ull, managed));
+    for (uint64_t pa : {0x9ee00000ull, 0x880000000ull, 0x8b0000000ull, 0xdff000000ull, 0xfc800000ull, 0x9d200000ull, 0x8c0000000ull, 0xbffe04000ull})
+      CHECK(!pageManaged(pa, managed));
+  }
+  // An unaligned address is never a page, managed or not.
+  CHECK(!pageManaged(0x9ee00001ull, managed));
+  CHECK(!pageManaged(0x9ee00800ull, managed));
+  // A range is managed when every page is.
+  CHECK(rangeManaged(0x9ee00000ull, 2 * kPage, managed) == unified);
+  CHECK(!rangeManaged(0x9ee00000ull, 2 * kPage + 1, managed));   // not whole pages
+  CHECK(!rangeManaged(0x9ee00000ull, 0, managed));
+  CHECK(!rangeManaged(UINT64_MAX - 4095, 8192, managed));        // wraps
+  CHECK(!rangeManaged(0x8b54ff000ull, 2 * kPage, managed));      // the first page of a region1 hole
+  // The range that ends exactly at a hole's first page is whole.
+  CHECK(rangeManaged(0x8b54ff000ull, kPage, managed) == unified);
+  // rangeUnmanaged is the ownership question ("does no page of this belong to the VM?"): the cdsp slice yes; a range with one
+  // page in the window, or one page of the window's first page next to a hole, no (on today's boot both pages are below the
+  // window: yes); an empty or unaligned range no.
+  CHECK(rangeUnmanaged(0x9d200000ull, 0x800000ull, managed));
+  CHECK(rangeUnmanaged(0x8b54ff000ull, 2 * kPage, managed) == !unified);
+  CHECK(!rangeUnmanaged(0x9d200000ull, 0, managed) && !rangeUnmanaged(0x9d200000ull, 4097, managed));
+  std::printf("managed %-6s top %#llx: %s\n", name, (unsigned long long)(u.dramBase + u.dramSize),
+              unified ? "fixture pages accepted, firmware refused" : "the window only, nothing below, nothing above");
+}
+
+static void testFirmwareReserved(const char *name, const Unit &u)
+{
+  auto managed = [&](uint64_t pn) { return u.managedPage(pn); };
+  const char *which = nullptr, *why = nullptr;
+  // The cdsp carve-out's slices (PianoDspMemory.h): the sensors' arena and the audio DMA slice are deliberate mappings.
+  CHECK(firmwareReserved(0x9d200000ull, 0x800000ull, managed, &which, &why) && which && std::string_view(which) == "cdsp (the DSP carve-out, PianoDspMemory.h)"sv);
+  CHECK(firmwareReserved(0x9da00000ull, 0x1000000ull, managed, &which));
+  // The splash framebuffer NativeGopDisplay maps.
+  CHECK(firmwareReserved(0xfc800000ull, 0x2b00000ull, managed, &which, &why));
+  // The cdsp carve-out with the DSP's dtb rows after it, up to the adopted run at 0x9ee00000: still the firmware's. One page
+  // more reaches that run: refused, and the reason says whose.
+  CHECK(firmwareReserved(0x9d200000ull, 0x1c00000ull, managed, &which, &why) && why == nullptr);
+  CHECK(!firmwareReserved(0x9d200000ull, 0x1c01000ull, managed, &which, &why) && why && std::string_view(why) == "XNU manages a page of it"sv);
+  // An adopted run is not the firmware's: a driver may not claim it as a carve-out.
+  CHECK(!firmwareReserved(0x9ee00000ull, 0x100000ull, managed, &which, &why) && why && std::string_view(why) == "XNU manages a page of it"sv);
+  // The RAM of the low bank the EFI map keeps (not adopted, not a reserved-memory row): nobody's, so not a firmware range.
+  CHECK(!firmwareReserved(0xa7600000ull, 0x100000ull, managed, &which, &why) && why && std::string_view(why) == "not a firmware range of the probed map"sv);
+  // Not whole pages, or wrapping.
+  CHECK(!firmwareReserved(0x9d200000ull, 4097, managed, nullptr, &why) && why && std::string_view(why) == "not whole 4 KiB pages"sv);
+  CHECK(!firmwareReserved(0x9d200000ull, 0, managed));
+  CHECK(!firmwareReserved(UINT64_MAX - 4095, 8192, managed));
+  // On today's boot the carve-outs answer the same: none of them is in the window.
+  const Unit t = today();
+  auto tm = [&](uint64_t pn) { return t.managedPage(pn); };
+  CHECK(firmwareReserved(0x9d200000ull, 0x800000ull, tm));
+  CHECK(firmwareReserved(0xfc800000ull, 0x2b00000ull, tm));
+  CHECK(!firmwareReserved(0x8c0004000ull, kPage, tm));
+  std::printf("fw-reserved %-6s: carve-outs named, a managed page refused\n", name);
+}
+
+static void testGate()
+{
+  // The probed tops of the four sizes, in address bits: 8 GB 0xa00000000 (35 bits + 1 = 36), 12 GB 0xb00000000, 16 GB 0xc00000000
+  // (bit 35 set: 48 GiB), 24 GB 0xe00000000 (56 GiB). reach(bits) = 2^bits - 1: the top is covered when top - 1 <= reach. Every
+  // SKU's whole DRAM lies under 2^36 (the 24 GB unit ends at 56 GiB), so a 36-bit output (OAS 1) reaches all four; only the
+  // 32-bit output reaches none. The old constants never said this: they refused an OAS below 1 by a window constant.
+  PaGate g16{0xc00000000ull}, g24{0xe00000000ull}, g8{0xa00000000ull}, g12{0xb00000000ull};
+  for (PaGate g : {g8, g12, g16, g24}) CHECK(g.covers(36) && g.covers(40) && g.covers(42) && g.covers(44) && g.covers(48) && g.covers(64));
+  for (PaGate g : {g8, g12, g16, g24}) CHECK(!g.covers(35) && !g.covers(32) && !g.covers(0));
+  CHECK(!g8.covers(35) && g8.covers(36));   // 0x9ffffffff has bit 35 set: 36 bits
+  CHECK(!g12.covers(35) && g12.covers(36));
+  CHECK(!g16.covers(35) && g16.covers(36));
+  CHECK(!g24.covers(35) && g24.covers(36));
+  CHECK(g24.covers(36) && (uint64_t(0xe00000000ull - 1) >> 36) == 0);
+  // A 32-bit output reaches nothing: the 32-bit refusal is a special case of the same gate.
+  CHECK(PaGate::reachOf(0) == 0 && PaGate::paLimit(0) == 0 && PaGate::reachOf(32) == 0xffffffffull && PaGate::paLimit(32) == 0x100000000ull);
+  CHECK(PaGate::reachOf(64) == UINT64_MAX && PaGate::paLimit(64) == UINT64_MAX && PaGate::reachOf(63) == 0x7fffffffffffffffull);
+  CHECK(!PaGate{0xc00000000ull}.covers(31) && !PaGate{0}.covers(48));
+  // The encoding the SMMU drivers use: OAS 0 = 32 bits, 1 = 36, 2 = 40, 3 = 42, 4 = 44, 5 = 48 (kPaBits). Every SKU is reached
+  // from OAS 1 on.
+  constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
+  for (unsigned oas = 0; oas < 6; ++oas) {
+    CHECK(g16.covers(kPaBits[oas]) == (oas >= 1));
+    CHECK(g8.covers(kPaBits[oas]) == (oas >= 1));
+    CHECK(g24.covers(kPaBits[oas]) == (oas >= 1));
+  }
+  // fits: a leaf under the output size. 40 bits reach 1 TiB: every probed page fits, and only a range that runs past
+  // 0x10000000000 does not. 36 bits reach 64 GiB: the 24 GB top's last page fits, two pages from 0xffffff000 do not.
+  CHECK(PaGate::fits(0x880000000ull, 0x400000ull, 40) && PaGate::fits(0xdff000000ull, kPage, 40) && PaGate::fits(0xdffff000ull, 8192, 40));
+  CHECK(PaGate::fits(0xfffffff000ull, kPage, 40) && !PaGate::fits(0xfffffff000ull, 8192, 40) && !PaGate::fits(0x10000000000ull, kPage, 40));
+  CHECK(PaGate::fits(0xdffff000ull, 8192, 36) && PaGate::fits(0xffffff000ull, kPage, 36) && !PaGate::fits(0xffffff000ull, 8192, 36) &&
+        !PaGate::fits(0x1000000000ull, kPage, 36));
+  CHECK(PaGate::fits(0x880000000ull, kPage, 36) && !PaGate::fits(0x1000000000ull, kPage, 36));
+  CHECK(!PaGate::fits(0x100000000ull, kPage, 32) && PaGate::fits(0xfffff000ull, kPage, 32) && !PaGate::fits(0xfffff000ull, 8192, 32));
+  CHECK(!PaGate::fits(0x0ull, kPage, 0));
+  CHECK(!PaGate::fits(UINT64_MAX - 4095, 8192, 64));
+  // belowTop: under the probed top (what a 36-bit output reaches); the DDR banks themselves are the kernel's is_dram_addr,
+  // which knows the gap between the regions. A top of 0 is the refusal.
+  CHECK(belowTop(g16, 0x9ee00000ull) && belowTop(g16, 0xbff00000ull) && !belowTop(g16, 0xc00000000ull));
+  CHECK(!belowTop(PaGate{0}, 0x8c0000000ull));
+  // gateWhy names the refusal.
+  CHECK(!gateWhy(g16, 36) && gateWhy(g16, 35) && gateWhy(g16, 0) && gateWhy(PaGate{0}, 48));
+  std::printf("gate: the probed top, 8/12/16/24 GB, every OAS encoding\n");
+}
+
+// The firmware table against the measured map: every RSV/HOLE row of region0 and region1 is a row (the UEFI rows the DT does not
+// name are the loader's business, in DarwinBoot's plan, not here), rows are sorted and disjoint, and the DT's RAM rows are not in it.
+static void testTableShape()
+{
+  for (unsigned i = 0; i < kFirmwareRangeCount; ++i) {
+    const auto &r = kFirmwareRanges[i];
+    CHECK(r.base < r.end && !(r.base & 0xfff) && !(r.end & 0xfff));
+    CHECK(r.kind >= FwLoader && r.kind <= FwOther && r.name);
+    if (i) CHECK(kFirmwareRanges[i - 1].end <= r.base);   // sorted, disjoint
+  }
+  // Named rows of the measured DT the drivers rely on.
+  CHECK(firmwareRange(0x9c300000ull) && firmwareRange(0x9c300000ull)->kind == FwLoader);   // video
+  CHECK(firmwareRange(0x9cb00000ull) && firmwareRange(0x9cb00000ull)->kind == FwLoader);   // cvp
+  CHECK(firmwareRange(0xb8200000ull) && firmwareRange(0xb8200000ull)->kind == FwLoader);   // adsp
+  CHECK(firmwareRange(0x9d200000ull) && firmwareRange(0x9d200000ull)->kind == FwDsp);      // cdsp
+  CHECK(firmwareRange(0xa3500000ull) && firmwareRange(0xa3500000ull)->kind == FwPersist);  // ramoops
+  CHECK(firmwareRange(0xfc800000ull) && firmwareRange(0xfc800000ull)->kind == FwSplash);   // splash
+  CHECK(firmwareRange(0x8af6fd000ull) && firmwareRange(0x8bffffffull));                    // region1's holes
+  // RAM rows are not firmware rows.
+  CHECK(!firmwareRange(0x9ee00000ull) && !firmwareRange(0x89d80000ull) && !firmwareRange(0x8b0000000ull) && !firmwareRange(0x8c0000000ull));
+  // The RAM rows of region0 the map grants: none is in the table (an adopted page must never be refused as firmware).
+  const Unit u = pad1();
+  for (const Range &r : u.adopted)
+    for (uint64_t pa = r.base; pa < r.end(); pa += 2 << 20) {
+      const FirmwareRange *f = firmwareRange(pa);
+      if (f) std::fprintf(stderr, "adopted %#llx is a firmware row: %s\n", (unsigned long long)pa, f->name);
+      CHECK(!f);
+    }
+  // Every firmware row of the low bank and of region1's holes is unmanaged on the model: the loader excludes them.
+  for (const FirmwareRange &r : kFirmwareRanges)
+    if (r.end <= 0x100000000ull || r.base >= 0x880000000ull) {
+      for (uint64_t pa = r.base; pa < r.end; pa += kPage) {
+        if (u.managedPage(pageOf(pa))) std::fprintf(stderr, "firmware row %s has a managed page at %#llx\n", r.name, (unsigned long long)pa);
+        CHECK(!u.managedPage(pageOf(pa)));
+      }
+    }
+  // firmwareRangeOf: the first range a mapping touches (one that straddles two rows names the lower one).
+  CHECK(firmwareRangeOf(0x9d1ff000ull, 8192) == firmwareRange(0x9cb00000ull));
+  CHECK(firmwareRangeOf(0x9d200000ull, 8192) == firmwareRange(0x9d200000ull));
+  CHECK(firmwareRangeOf(0x9d2ff000ull, 8192) == firmwareRange(0x9d200000ull));
+  CHECK(firmwareRangeOf(0x9eaff000ull, 8192) == firmwareRange(0x9d200000ull));   // cdsp's last page and the dtb row's first
+  CHECK(firmwareRangeOf(0x9ebff000ull, 8192) == firmwareRange(0x9eb80000ull));
+  CHECK(firmwareRangeOf(0x9edff000ull, 8192) == firmwareRange(0x9ed80000ull));
+  CHECK(firmwareRangeOf(0x9ee00000ull, 0x100000ull) == nullptr);
+  std::printf("table: %d firmware rows, sorted, disjoint, unmanaged on the model\n", kFirmwareRangeCount);
+}
+
+int main()
+{
+  testManaged("pad1", pad1(), true);
+  testManaged("pad2", pad2(), true);
+  testManaged("today", today(), false);
+  testFirmwareReserved("pad1", pad1());
+  testGate();
+  testTableShape();
+  if (failures) {
+    std::fprintf(stderr, "piano_ram_host: %d failures\n", failures);
+    return 1;
+  }
+  std::printf("piano_ram_host: ok\n");
+  return 0;
+}
