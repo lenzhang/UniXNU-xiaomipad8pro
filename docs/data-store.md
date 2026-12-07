@@ -346,7 +346,8 @@ showed `disk2s1: memory allocation error.` (3393 times) and `cluster_push() fail
 
 Now:
 - **On-demand growth.** The refill thread starts when the disk is set up and allocates pages as Data is written.
-  An explicit `data-volatile-reserve-mib` prefill is capped by the budget. A write under the prefill never waits for the system.
+  The first write that needs more pages enables the adaptive refill reserve. An explicit `data-volatile-reserve-mib` prefill is
+  capped by the budget. A write under the prefill never waits for the system.
   Once it is complete: `NativeRamBlock: volatile: N MiB reserved at start in T ms (...)`. Its pages are wired RAM for the whole boot
   (desk-dev, 17:27-17:40, with 8 GiB: 5.8 GiB wired, 40 MB free, Data about 1.4 GiB, then WindowServer died on a GPU out-of-memory).
   Past the reservation the pool grows as Data is written. The allocators below protect those writes: the address range that ran out

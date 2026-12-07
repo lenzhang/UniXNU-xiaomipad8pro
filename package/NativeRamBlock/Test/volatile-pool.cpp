@@ -438,6 +438,17 @@ static void partU(const Seed &seed) {
 
 int main() {
   Seed seed;
+  {
+    Fixture f(seed);
+    setupPool(f.p, 32768, 0);
+    f.p.reservePages = 0;
+    f.rs.r[0].room = 32768;
+    f.rs.r[0].largest = VolatilePool::kChunkPages;
+    refillNow(f.p, f.rs);
+    CHECK(!f.p.ownedPages && !f.rs.attempts && f.read(0, 4096));
+    CHECK(f.write(0, 4096, 1) == VolatileAdmit::Ok && f.read(0, 4096));
+    CHECK(f.p.reservePages == VolatilePool::kInitialReservePages && f.p.inUse > 0 && f.consistent());
+  }
   partR(seed);
   partF(seed);
   partU(seed);

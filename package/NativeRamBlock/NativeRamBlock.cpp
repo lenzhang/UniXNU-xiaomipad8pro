@@ -620,6 +620,7 @@ public:
       vol.bytes = big.bytes;
       pool.budgetPages = volatileBudgetPages();
       pool.prefillPages = volatileReservePages(pool.budgetPages);
+      pool.reservePages = 0;  // The first write that needs pages enables the refill reserve.
       pool.chunkCapacity = VolatilePool::capacityFor(pool.budgetPages);
       pool.chunks = static_cast<VolatileChunk *>(IOMallocZero(pool.chunkCapacity * sizeof(VolatileChunk)));
       refillStartedAt = mach_absolute_time();

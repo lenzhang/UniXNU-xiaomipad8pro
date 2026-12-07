@@ -43,10 +43,11 @@ struct VolatilePool {
   static constexpr uint32_t kChunkPages = 512;                    // 2 MiB chunks when they can be had
   static constexpr uint64_t kChunkBytes = kChunkPages * 4096ULL;
   static constexpr uint32_t kLevels = 5;                          // the fallback sizes: 2 MiB, 512 KiB, 128 KiB, 32 KiB, a page
+  static constexpr uint64_t kInitialReservePages = 16384;         // 64 MiB
   static uint32_t levelPages(uint32_t level) { static const uint32_t pages[kLevels] = {512, 128, 32, 8, 1}; return pages[level]; }
   uint64_t budgetPages = 0;          // the most pages handed out at once (data pages and leaves)
   uint64_t prefillPages = 0;         // taken at once when the disk starts (the boot reservation), at most the budget
-  uint64_t reservePages = 16384;     // kept ready ahead of the writers (64 MiB) ...
+  uint64_t reservePages = kInitialReservePages;  // kept ready ahead of writers once refill is enabled
   uint64_t reserveMaxPages = 65536;  // ... doubled after every wait, up to this (256 MiB)
   VolatileChunk *chunks = nullptr;   // chunkCapacity records, owned by the caller (the refill thread grows them): every chunk taken
   uint64_t chunkCapacity = 0, chunkCount = 0;
@@ -135,7 +136,10 @@ template <class Env> VolatileAdmit volatileAdmit(VolatilePool &p, Env &env)
   uint64_t need = env.need();
   if (!need || p.available() >= need) return VolatileAdmit::Ok;
   ++p.waits;
-  if (p.reservePages < p.reserveMaxPages) p.reservePages = p.reservePages * 2 > p.reserveMaxPages ? p.reserveMaxPages : p.reservePages * 2;
+  if (need <= p.budgetPages - p.inUse && p.reservePages < p.reserveMaxPages) {
+    const uint64_t next = p.reservePages ? p.reservePages * 2 : VolatilePool::kInitialReservePages;
+    p.reservePages = next > p.reserveMaxPages ? p.reserveMaxPages : next;
+  }
   for (bool more = true;;) {
     // inUse + need <= budget can always be owned: the refill thread takes chunks up to the budget.
     if (p.inUse + need > p.budgetPages) { ++p.refusedNoSpace; return VolatileAdmit::NoSpace; }
