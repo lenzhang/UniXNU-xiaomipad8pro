@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of PianoWifi's WPA3-SAE lane (wifi-sae, opt-in piano-wifi-sae=1): the SAE authentication frame built and read
+// Host test of PianoWifi's WPA3-SAE lane (wifi-sae, the piano-wifi-sae switch): the SAE authentication frame built and read
 // (algorithm 3, the commit's scalar and element, the confirm's send-confirm and confirm), the relay that carries the exchange
 // between the access point and the 802.1X port's client (its every malformed shape refused, its retransmits, its timeouts,
 // its refusal statuses, the state reset between joins), the RSN element of a WPA3 association (AKM 00-0F-AC:8, management
 // frame protection capable and required, the exchange's PMKID), the keys (the IGTK as BIP-CMAC-128, key id 4 or 5, its IPN
 // as the RSC, and its refusal outside a PMF association), and — with the switch off — that every piece of a WPA2 join is
 // byte for byte what it was: the same refusal of an SAE network, the same RSN element, the same commands without the PMF
-// bits, the whole join machine driven against a model of the firmware and an access point, both ways.
+// bits, the whole join machine driven against a model of the firmware and an access point, both ways. And with the switch on
+// (the default since ledger 18) that a WPA2-PSK profile's whole drive is byte for byte the switch off's, on every network
+// the switch off joins, with the shapes whose drive differs counted.
 // The port's messages are read back exactly as piano-wifi-supplicant (tooling/native/piano-wifi-supplicant) sends and reads
 // them: the same structs of PianoWifiNet.h, the same layouts its --self-test pins on its side.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. sae_host.cpp -o /tmp/sae_host && /tmp/sae_host
@@ -872,18 +874,21 @@ struct Model {
   };
   std::vector<Pending> pending;
   std::vector<uint32_t> commands;
+  std::vector<std::vector<uint8_t>> sent;   // every command as it went out, its bytes in order (the drives compared whole)
   std::vector<uint8_t> authFrame, assocFrame, txCommand;
   std::vector<std::pair<uint32_t, uint32_t>> vdevParams;
   uint32_t startStatus = 0, startInfo = 0, startFreq = 0, peerAssocFlags = 0, peerAssocAid = 0;
   uint32_t relayDrained = 0;
   std::vector<std::tuple<uint8_t, std::vector<uint8_t>, uint16_t>> relayedUp;   // transaction, payload, status
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> reports;                // what, a, b: each a line of the kext's log
 
   static void note(void *, int, const char *) {}
   // The ladder's own mirror of staReport's drain rule (the review's fifth P1): a fresh exchange's relay counter restarts
   // from zero and an ended one keeps no frame, so the marker forgets — a marker left set would swallow the next
   // exchange's first relayed frame for good.
-  void report(void *, uint32_t what, uint32_t a, uint32_t)
+  void report(void *, uint32_t what, uint32_t a, uint32_t b)
   {
+    reports.emplace_back(what, a, b);
     if (what == kStaRepSaeState && (a == kSaeWaitCommit || a == kSaeOff)) relayDrained = 0;
   }
   void begin(StaOptions o, uint8_t security, uint32_t flags)
@@ -952,7 +957,7 @@ struct Model {
     chanListBuild(chanList, reg, true);
   }
   static std::vector<uint8_t> beacon(const uint8_t *bssid, uint32_t nameLength, bool rsn, uint16_t capability,
-                                     const uint8_t *rsnBody)
+                                     const uint8_t *rsnBody, uint32_t rsnBytes = 20)
   {
     std::vector<uint8_t> f(kDot11HeaderBytes + kDot11BeaconFixedBytes, 0);
     f[0] = kDot11SubtypeBeacon;
@@ -974,8 +979,50 @@ struct Model {
     element(kDot11ElementRates, rates, sizeof rates);
     const uint8_t tim[] = {0, 2, 0, 0};
     element(kDot11ElementTim, tim, sizeof tim);
-    if (rsn && rsnBody) element(kDot11ElementRsn, rsnBody, 20);
+    if (rsn && rsnBody) element(kDot11ElementRsn, rsnBody, rsnBytes);
     return f;
+  }
+  // A protected network of channel 36 whose RSN element is the given body, the regulatory facts around it (wpa2Networks'
+  // shape for an element of another length).
+  void rsnNetworks(const uint8_t *body, uint32_t bytes)
+  {
+    addToList(list, beacon(kAp5, sizeof kName, true, kDot11CapEss | kDot11CapPrivacy, body, bytes), 5180, -50);
+    reg.seen = true;
+    reg.ruleCount = 2;
+    reg.rule[0] = RegRule{2402, 2482, 40, 20, 0};
+    reg.rule[1] = RegRule{5170, 5250, 80, 23, 0};
+    chanListBuild(chanList, reg, true);
+  }
+  // A WPA2/WPA3 transition access point: the PSK and the SAE key management both offered (the count 2), management frame
+  // protection capable and optional (capabilities 0x0080). A WPA2-PSK profile joins it by the PSK lane, the switch off or on.
+  void transitionNetworks()
+  {
+    static const uint8_t body[] = {1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 2, 0,
+                                   0x00, 0x0f, 0xac, 2, 0x00, 0x0f, 0xac, 8, 0x80, 0x00};
+    rsnNetworks(body, sizeof body);
+  }
+  // The same with management frame protection required (0x00c0): the PSK lane refuses a required protection as it always
+  // did, so a WPA2-PSK profile fails the security check, the switch off or on (a WPA3-SAE profile joins it with the switch on).
+  void transitionRequiredNetworks()
+  {
+    static const uint8_t body[] = {1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 2, 0,
+                                   0x00, 0x0f, 0xac, 2, 0x00, 0x0f, 0xac, 8, 0xc0, 0x00};
+    rsnNetworks(body, sizeof body);
+  }
+  // An access point offering PSK and PSK-SHA256 (the count 2), management frame protection capable and optional: the PSK
+  // lane is taken, whichever is asked for and whatever the switch says.
+  void pskSha256Networks()
+  {
+    static const uint8_t body[] = {1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 2, 0,
+                                   0x00, 0x0f, 0xac, 2, 0x00, 0x0f, 0xac, 6, 0x80, 0x00};
+    rsnNetworks(body, sizeof body);
+  }
+  // An access point of the PSK-SHA256 suite alone, management frame protection capable and required: without the switch
+  // a WPA2-PSK profile fails the security check; with it the profile joins by AKM 6 inside PMF (the lane's own drive).
+  void sha256OnlyNetworks()
+  {
+    static const uint8_t body[] = {1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 6, 0xc0, 0x00};
+    rsnNetworks(body, sizeof body);
   }
   // The scan list as level 6 would have it, through the event's own parse.
   static void addToList(ScanList &list, const std::vector<uint8_t> &frame, uint32_t freq, int32_t rssi)
@@ -1036,6 +1083,7 @@ struct Model {
     const uint8_t *tlvs = m + 4;
     const uint32_t left = length - 4;
     commands.push_back(id);
+    sent.emplace_back(m, m + length);
     uint32_t size = 0;
     switch (id) {
     case kWmiCmdVdevSetParam: {
@@ -1537,6 +1585,149 @@ static void testDefaultOffJoin()
   }
 }
 
+// ===================================================================================== the re-arm's qualification (ledger 18)
+// The switch on by default (piano-wifi-sae=1) must not move a WPA2 join by a byte. For every network a WPA2-PSK profile
+// joins with the switch off, the whole drive with the switch on is the same: every command as it went out, in order, the
+// authentication and association frames, the station's parameters, the peer's flags and association identifier, the
+// station's security state and every report (each a line of the kext's log). The drives that differ are the lane's own — an
+// access point whose PSK-SHA256 suite inside management frame protection the switch off refuses at the security check, and
+// the switch on joins by AKM 6 — and they are counted over every network shape below, so that a new one cannot arrive
+// unmarked (the Round-2 gate's WPA2 PSK-SHA256 association, d4c182fe1, is what this pins).
+struct Drive {
+  std::vector<std::vector<uint8_t>> sent;
+  std::vector<uint8_t> authFrame, assocFrame;
+  std::vector<std::pair<uint32_t, uint32_t>> vdevParams;
+  std::vector<std::tuple<uint8_t, std::vector<uint8_t>, uint16_t>> relayedUp;
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> reports;
+  uint32_t peerAssocFlags = 0, peerAssocAid = 0, startFreq = 0, startInfo = 0;
+  uint32_t rsn = 0, akm = 0, pairwise = 0, groupCipher = 0, saeActive = 0, saeState = 0, aid = 0, staCommands = 0;
+  int step = 0, error = 0;
+};
+
+// A WPA2-PSK profile joined against the given networks, to its association (then 150 turns of the watch) or to its end.
+static Drive drive(void (Model::*networks)(), uint32_t flags)
+{
+  StaOptions o;
+  o.profileWaitMs = 2000;
+  o.holdMs = 3000;
+  o.stepMs = 500;
+  o.scanWaitMs = 1000;
+  Model m;
+  (m.*networks)();
+  m.begin(o, PianoWifiSecWpa2Psk, flags);
+  for (unsigned t = 0; t < 800 && m.sta.step != kStaAssociated && !staFinished(m.sta); ++t) m.turn();
+  for (unsigned t = 0; t < 150; ++t) m.turn();
+  Drive d;
+  d.sent = m.sent;
+  d.authFrame = m.authFrame;
+  d.assocFrame = m.assocFrame;
+  d.vdevParams = m.vdevParams;
+  d.relayedUp = m.relayedUp;
+  d.reports = m.reports;
+  d.peerAssocFlags = m.peerAssocFlags;
+  d.peerAssocAid = m.peerAssocAid;
+  d.startFreq = m.startFreq;
+  d.startInfo = m.startInfo;
+  d.rsn = m.sta.rsn;
+  d.akm = m.sta.akm;
+  d.pairwise = m.sta.pairwise;
+  d.groupCipher = m.sta.groupCipher;
+  d.saeActive = m.sta.saeActive;
+  d.saeState = m.sta.sae.state;
+  d.aid = m.sta.aid;
+  d.staCommands = m.sta.commands;
+  d.step = m.sta.step;
+  d.error = m.sta.error;
+  return d;
+}
+
+static size_t driveBytes(const Drive &d)
+{
+  size_t n = d.authFrame.size() + d.assocFrame.size() + d.vdevParams.size() * 8 + d.reports.size() * 12;
+  for (const std::vector<uint8_t> &c : d.sent) n += c.size();
+  return n;
+}
+
+static bool sameDrive(const Drive &a, const Drive &b)
+{
+  return a.sent == b.sent && a.authFrame == b.authFrame && a.assocFrame == b.assocFrame && a.vdevParams == b.vdevParams &&
+         a.relayedUp == b.relayedUp && a.reports == b.reports && a.peerAssocFlags == b.peerAssocFlags &&
+         a.peerAssocAid == b.peerAssocAid && a.startFreq == b.startFreq && a.startInfo == b.startInfo &&
+         a.rsn == b.rsn && a.akm == b.akm && a.pairwise == b.pairwise && a.groupCipher == b.groupCipher &&
+         a.saeActive == b.saeActive && a.saeState == b.saeState && a.aid == b.aid && a.staCommands == b.staCommands &&
+         a.step == b.step && a.error == b.error;
+}
+
+static bool ended(const Drive &d) { return d.step == kStaDone || d.step == kStaStopped; }
+
+static void testSwitchOnWpa2Identity()
+{
+  struct Networks { const char *name; void (Model::*networks)(); };
+  for (Networks n : {Networks{"a WPA2-PSK access point", &Model::wpa2Networks},
+                     Networks{"a WPA2/WPA3 transition access point", &Model::transitionNetworks},
+                     Networks{"an access point offering PSK and PSK-SHA256", &Model::pskSha256Networks}}) {
+    const Drive off = drive(n.networks, 0), on = drive(n.networks, kStaFlagSae);
+    if (!sameDrive(off, on)) std::printf("  the drives differ at: %s\n", n.name);
+    CHECK(off.step == kStaAssociated && off.error == kStaErrNone && on.step == kStaAssociated && on.error == kStaErrNone);
+    CHECK(off.rsn && off.akm == kRsnAkmPsk && !off.saeActive && on.rsn && on.akm == kRsnAkmPsk && !on.saeActive);
+    CHECK(off.sent.size() > 10 && driveBytes(off) > 1000 && off.reports.size() > 5);   // whole drives, not empty ones
+    CHECK(sameDrive(off, on));
+  }
+  // a transition access point with the protection required: the WPA2-PSK profile's refusal is the same both ways
+  {
+    const Drive off = drive(&Model::transitionRequiredNetworks, 0), on = drive(&Model::transitionRequiredNetworks, kStaFlagSae);
+    CHECK(ended(off) && off.error == kStaErrSecurity && !off.rsn && off.sent.empty());
+    CHECK(sameDrive(off, on));
+  }
+  // the lane's own drive: refused without the switch (the security check, as always), joined by AKM 6 with it
+  {
+    const Drive off = drive(&Model::sha256OnlyNetworks, 0), on = drive(&Model::sha256OnlyNetworks, kStaFlagSae);
+    CHECK(ended(off) && off.error == kStaErrSecurity && !off.rsn && off.sent.empty());
+    CHECK(on.step == kStaAssociated && on.error == kStaErrNone && on.rsn && on.akm == kRsnAkmPskSha256 && !on.saeActive);
+    CHECK(!sameDrive(off, on));
+  }
+  // every network shape the decision can meet (the key management sets, the protection bits, the group cipher, the
+  // management cipher, the pairwise suites): the switch off's WPA2-PSK decision stands unchanged with it on, and the only
+  // shapes it newly joins are the PSK-SHA256 ones inside BIP-CMAC-128 protection
+  {
+    uint32_t same = 0, lane = 0;
+    for (uint32_t akm : {1u << kRsnAkmPsk, 1u << kRsnAkmSae, 1u << kRsnAkmPskSha256,
+                         (1u << kRsnAkmPsk) | (1u << kRsnAkmSae), (1u << kRsnAkmPsk) | (1u << kRsnAkmPskSha256),
+                         (1u << kRsnAkmSae) | (1u << kRsnAkmPskSha256),
+                         (1u << kRsnAkmPsk) | (1u << kRsnAkmSae) | (1u << kRsnAkmPskSha256)})
+      for (uint32_t caps : {0u, uint32_t(kRsnCapMfpCapable), uint32_t(kRsnCapMfpRequired),
+                            uint32_t(kRsnCapMfpCapable | kRsnCapMfpRequired)})
+        for (uint32_t group : {uint32_t(kRsnCipherCcmp), uint32_t(kRsnCipherTkip)})
+          for (uint32_t mgmt : {uint32_t(kRsnMgmtCipherBipCmac128), uint32_t(kRsnMgmtCipherBipCmac128 + 1)})
+            for (uint32_t pairwise : {1u << kRsnCipherCcmp, (1u << kRsnCipherCcmp) | (1u << kRsnCipherTkip)}) {
+              ScanEntry net = {};
+              net.capability = kDot11CapEss | kDot11CapPrivacy;
+              net.security.rsn = true;
+              net.security.akm = akm;
+              net.security.rsnCaps = uint16_t(caps);
+              net.security.groupCipher = uint8_t(group);
+              net.security.pairwise = pairwise;
+              net.security.mgmtCipher = uint8_t(mgmt);
+              Sta a, b;
+              a.choice.net = b.choice.net = net;
+              a.security = b.security = PianoWifiSecWpa2Psk;
+              a.options.flags = kStaFlagsDefault;
+              b.options.flags = kStaFlagsDefault | kStaFlagSae;
+              const bool fitsOff = stadetail::securityFits(a), fitsOn = stadetail::securityFits(b);
+              if (fitsOff) {
+                CHECK(fitsOn && b.akm == a.akm && a.akm == kRsnAkmPsk && b.pairwise == a.pairwise &&
+                      b.groupCipher == a.groupCipher && !b.saeActive && !a.saeActive);
+                ++same;
+              } else if (fitsOn) {
+                CHECK(b.akm == kRsnAkmPskSha256 && !b.saeActive && (akm & (1u << kRsnAkmPskSha256)) &&
+                      (caps & kRsnCapMfpCapable) && mgmt == kRsnMgmtCipherBipCmac128 && group == kRsnCipherCcmp);
+                ++lane;
+              }
+            }
+    CHECK(same == 64 && lane == 12);   // 224 shapes: 64 joined both ways, 12 the lane's own, 148 refused both ways
+  }
+}
+
 // ================================================================================================= the generation kept
 // The generation an association goes live with (the review's first P1): the exchange armed one for a WPA3 join and that
 // one is kept; a WPA2 join (default off included) and a stale arm take a fresh one — a generation left at zero is read by
@@ -1840,6 +2031,7 @@ int main()
   testSaeExchangeRestartDrain();
   testWireCompatB1();
   testDefaultOffJoin();
+  testSwitchOnWpa2Identity();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
   return failures ? 1 : 0;
 }
