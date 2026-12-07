@@ -115,6 +115,11 @@ static void verifyArena(const Layout &l) {
   t.pageCount = savedCount;
   const unsigned last = (l.buf[l.used - 1].off + l.buf[l.used - 1].capacity - 1) / 4096;
   const uint64_t saved = pages[last];
+  for (uint64_t good : {0xc00000000ull, 0xe00000000ull - 4096}) {
+    pages[last] = good;
+    CHECK(buildArena(t, l, pages.data()));
+    CHECK(vsmmu::walk(t, kArenaBase + last * 4096) == good);
+  }
   for (uint64_t bad : {saved + 1, kXnuDramBase - 4096, kXnuDramEnd, kExtraArenaBase - 4096, kExtraArenaEnd, kExtraArenaBase + 1,
                        0x9c300000ull /* the video carve-out */, 0x9d200000ull /* cdsp */}) {
     pages[last] = bad;

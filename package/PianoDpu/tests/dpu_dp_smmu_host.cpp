@@ -133,12 +133,14 @@ void boundaries(smmu::Stage stage)
     CHECK(!f.arena.map(0, pages.data(), kMaxPages, f.bank, asid, f));
   }
   CHECK(!f.arena.owns(0) && !f.cleans && !f.writes && !f.syncs);
-  pages.back() = framePa + 0x1000;
+  pages[1] = 0xc00000000ull;
+  pages.back() = 0xe00000000ull - kDmaPage;
   f.expect(0, kMaxPages);
   CHECK(f.arena.map(0, pages.data(), unsigned(pages.size()), f.bank, asid, f));
   CHECK(!f.arena.map(0, pages.data(), 1, f.bank, asid, f));
   CHECK(!f.lookup(slotIova(0) - 1).ok);
   CHECK(f.lookup(slotIova(0)).pa == framePa);
+  CHECK(f.lookup(slotIova(0) + kDmaPage).pa == pages[1]);
   CHECK(f.lookup(slotIova(0) + (kMaxPages - 1) * kDmaPage).pa == pages.back());
   CHECK(!f.lookup(slotIova(0) + kMaxPages * kDmaPage).ok);
   CHECK(!f.lookup(slotIova(1) - 1).ok);

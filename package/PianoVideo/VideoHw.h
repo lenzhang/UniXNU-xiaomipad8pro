@@ -19,7 +19,7 @@ constexpr uint32_t kVideoCcBytes = 0x10000;   // domains are MMCX and MXC (DT po
 constexpr uint64_t kGcc = 0x00100000;         // GCC (DpuHw.h, the same SoC block)
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;   // apps SMMU (qcom,sm8750-smmu-500, dma-coherent in the DT)
 // The firmware carveout: DT reserved-memory video@9c300000, 8 MiB, no-map; the node's memory-region. Outside XNU's DRAM window
-// (0x8c0000000..0xc00000000, dts/piano.dts): XNU never allocates it.
+// (0x8c0000000..0xe00000000 on the 24 GB SKU): XNU never allocates it.
 constexpr uint64_t kCarveout = 0x9c300000, kCarveoutBytes = 0x800000;
 // This range is the DT's video@9c300000 reservation.  Keep the owner and extent
 // explicit: it is adjacent to camera-2 below and cvp above, and neither belongs
@@ -239,7 +239,7 @@ constexpr uint32_t kRemoteStateSuspend = 0, kRemoteStateResume = 1; // iris_set_
 // The streams' own stage-1 bank: IOVAs from 0x80000000 (above the content-protection range MP_VIDEO_VAR declares, below the core's
 // 0xe0000000 limit); the UC region (queue table + three queues + the SFR) at its start, 1 MiB aligned, declared 4 MiB
 // (ALIGN(SFR + queues, 1 MiB) as iris_vpu_setup_ucregion_memory_map computes it).
-constexpr uint64_t kXnuDramBase = 0x8c0000000ull, kXnuDramEnd = 0xc00000000ull;   // dts/piano.dts memory@8c0000000 (DpuHw.h)
+constexpr uint64_t kXnuDramBase = 0x8c0000000ull, kXnuDramEnd = 0xe00000000ull;   // up to 21 GiB on the 24 GB SKU (DpuHw.h)
 // RAM16G R3 (docs/extra-ram.md): the region0 run the arena may also come from, the disabled modem's memory (package/include/
 // PianoExtraRam.h kAllowed "modem", firmware/patches/darwinboot/region0-allow.json; PianoVideo.cpp asserts they agree). Only the
 // session arena: the UC region, scratch and tables stay XNU pages. The stream's bank translates (VideoSmmu.h), so any PA below the

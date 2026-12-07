@@ -1886,6 +1886,9 @@ static void testSmmuPieces()
   m.R(kSmmu + vsmmu::kScr0) = 0;
   m.R(kSmmu + vsmmu::kIdr2) = 1u << 12;   // 32-bit output
   CHECK(vsmmu::plan(rd).error);
+  m.R(kSmmu + vsmmu::kIdr2) = 1u << 12 | 1u << 4;   // 36-bit output
+  const auto oas36 = vsmmu::plan(rd);
+  CHECK(!oas36.error && oas36.pasize == 1);
   m.R(kSmmu + vsmmu::kIdr2) = 1u << 12 | 2u << 4;
   m.R(kSmmu + vsmmu::kIdr0) = 100;        // no stage 1
   CHECK(vsmmu::plan(rd).error);
@@ -1899,15 +1902,23 @@ static void testSmmuPieces()
   std::vector<uint64_t> mem(vsmmu::kTablePages * 512);
   vsmmu::Tables t;
   t.cpu = mem.data();
-  t.pa = 0x8e1000000ull;
+  t.pa = 0xc00000000ull;
   std::vector<uint64_t> pages(vsmmu::kUcPages);
-  for (unsigned i = 0; i < vsmmu::kUcPages; ++i) pages[i] = 0x900000000ull + 0x2000ull * i;
-  CHECK(vsmmu::build(t, pages.data(), vsmmu::kUcPages, 0x8e0000000ull));
+  for (unsigned i = 0; i < vsmmu::kUcPages; ++i) pages[i] = 0xc01000000ull + 0x2000ull * i;
+  pages.back() = 0xe00000000ull - 4096;
+  constexpr uint64_t scratch = 0xe00000000ull - 8192;
+  CHECK(vsmmu::build(t, pages.data(), vsmmu::kUcPages, scratch));
   CHECK(vsmmu::walk(t, kIovaBase + 0x123) == pages[0] + 0x123 && vsmmu::walk(t, kIovaBase + kUcBytes - 4) == pages.back() + 0xffc);
-  CHECK(vsmmu::walk(t, kIovaBase + kUcBytes) == 0x8e0000000ull && vsmmu::walk(t, kIovaBase + kUcRegionBytes) == 0);
+  CHECK(vsmmu::walk(t, kIovaBase + kUcBytes) == scratch && vsmmu::walk(t, kIovaBase + kUcRegionBytes) == 0);
   CHECK(vsmmu::walk(t, kIovaBase - 4) == 0 && vsmmu::walk(t, 0x10000000) == 0);
-  pages[3] = 0x80000000ull;
-  CHECK(!vsmmu::build(t, pages.data(), vsmmu::kUcPages, 0x8e0000000ull));
+  const uint64_t saved = pages[3];
+  for (uint64_t bad : {kXnuDramBase - 4096, kXnuDramEnd}) {
+    CHECK(!vsmmu::build(t, pages.data(), vsmmu::kUcPages, bad));
+    pages[3] = bad;
+    CHECK(!vsmmu::build(t, pages.data(), vsmmu::kUcPages, scratch));
+    pages[3] = saved;
+    CHECK(!vsmmu::validTableStorage({mem.data(), bad}));
+  }
 }
 
 static void testPoweredVerdict()
