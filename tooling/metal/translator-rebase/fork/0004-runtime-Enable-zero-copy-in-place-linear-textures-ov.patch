@@ -218,7 +218,7 @@ index cd3cc9c3bc889586907c358778081c28fa5a3070..bdb521b7cb7d75b72cedbee40ddbc53e
 --- a/crates/metal2vulkan-runtime/src/tests/import.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/import.rs
 @@ -725,12 +725,12 @@ pub(crate) mod on_device {
- 
+
      /// A texture over a buffer in an imported block of host memory, read and written by shaders: a
      /// blit's read of it into a Shared buffer finds the host's rows, and a blit's write to it
 -    /// reaches the host's memory. In place on an integrated or CPU device where its external image
@@ -247,7 +247,7 @@ index cd3cc9c3bc889586907c358778081c28fa5a3070..bdb521b7cb7d75b72cedbee40ddbc53e
 +                ),
                  false => assert!(copied_in > before, "{name}: the bytes copied in, counted"),
              }
- 
+
 @@ -877,12 +880,11 @@ pub(crate) mod on_device {
              assert_eq!(imported, counted, "{name}: imported copies");
              let all_bytes = end.over_copy_bytes - start.over_copy_bytes;
@@ -330,7 +330,7 @@ index 7bc7589702faa53de50de531dfed26bad1ab8bd3..15492ad2e46b2f3b05551a5889c80b83
 @@ -333,6 +333,122 @@ fn a_views_swizzle_reads_its_parents_swizzled_channels() {
      );
  }
- 
+
 +#[test]
 +fn host_memory_in_place_selection_prefers_explicit_modifier_and_falls_back_cleanly() {
 +    use crate::counters::OverCause;
@@ -482,7 +482,7 @@ index 6480253b32982a64221c68d20db18113327bae8e..bfde91f64cf7c0a2a74146d632859b97
              false => transfer,
          }
      }
- 
+
 +    /// Whether the image lies in place over a buffer ([`Buffer::new_texture`]), which stays in
 +    /// the general layout through every copy so it and its buffer alias linearly.
 +    pub(crate) fn over_buffer(&self) -> bool {
@@ -494,7 +494,7 @@ index 6480253b32982a64221c68d20db18113327bae8e..bfde91f64cf7c0a2a74146d632859b97
      pub(crate) fn surface(&self) -> bool {
 @@ -2150,7 +2159,8 @@ impl Device {
      }
- 
+
      /// A texture of `descriptor`, reached as `reach` says, its image made as `source` says; over
 -    /// host memory's import in place, with `fence` around its restore ([`RestoreFence`]).
 +    /// host memory's import in place, with `fence` around its restore ([`RestoreFence`]) where
@@ -768,7 +768,7 @@ index 6480253b32982a64221c68d20db18113327bae8e..bfde91f64cf7c0a2a74146d632859b97
 @@ -3269,13 +3377,154 @@ fn check_over(
      })
  }
- 
+
 +/// `DRM_FORMAT_MOD_LINEAR`.
 +const MOD_LINEAR: u64 = 0;
 +
@@ -924,7 +924,7 @@ index 6480253b32982a64221c68d20db18113327bae8e..bfde91f64cf7c0a2a74146d632859b97
              ImportHandle::DmaBuf => OverCause::DmaBuf,
 @@ -3291,8 +3540,8 @@ fn memory_cause(own: Own) -> OverCause {
  }
- 
+
  /// The memory a texture over a buffer in place lies in ([`check_over`]).
 -#[derive(Clone, Copy)]
 -enum Laid {
@@ -950,7 +950,7 @@ index 6480253b32982a64221c68d20db18113327bae8e..bfde91f64cf7c0a2a74146d632859b97
 +        explicit_modifier: bool,
 +    },
  }
- 
+
  impl Laid {
 @@ -3315,6 +3568,18 @@ impl Laid {
              Laid::HostMemory { .. } => Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
@@ -969,7 +969,7 @@ index 6480253b32982a64221c68d20db18113327bae8e..bfde91f64cf7c0a2a74146d632859b97
 +        )
 +    }
  }
- 
+
  /// The bytes of a texel of a texture over a buffer that the runtime makes: 2D of one level,
 @@ -3401,12 +3666,14 @@ pub(crate) fn plane_within(
  /// device makes one; made for memory of the import `handle`, where the device makes one that such
@@ -1097,7 +1097,7 @@ index 6480253b32982a64221c68d20db18113327bae8e..bfde91f64cf7c0a2a74146d632859b97
 +        },
      }
  }
- 
+
 @@ -4511,7 +4836,8 @@ fn linear_info<'a>(
  ///
  /// # Safety

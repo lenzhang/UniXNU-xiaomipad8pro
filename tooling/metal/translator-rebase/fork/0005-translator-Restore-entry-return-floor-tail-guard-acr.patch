@@ -23,7 +23,7 @@ index 6ed5c1707324fdaf14e8559a4a0ea736ad158d26..e1d26cfff3226d01ab30bed3cf102da5
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 2425;
 +pub const SEMANTICS_VERSION: u32 = 2426;
- 
+
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
@@ -91,7 +91,7 @@ index 1b61a624f74f5fd07c00a49dd5ef46dae21b7950..b29e65007004a904ac14f280564939df
 -        Ok(())
 +        self.emit_tail_guard(fb)
      }
- 
+
      /// Where the plan's placement ends with a tail (`lower::push::tail`): read it from the push
      /// block, test whether it holds the value the consumer never pushes there
 -    /// ([`crate::lower::push::tail_never_pushed`]), and make each other field read from its push
@@ -147,7 +147,7 @@ index 1b61a624f74f5fd07c00a49dd5ef46dae21b7950..b29e65007004a904ac14f280564939df
          }
 -        Ok(())
      }
- 
+
      /// Checked slot `slot`'s bounds (`PushField::SlotBounds`), split: its buffer's bytes before
 @@ -1677,7 +1636,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
              let r = em
@@ -165,7 +165,7 @@ index a83610d0a590144b461d29d138d106f3fc9c70e7..2cbb588a2abd5e9e91cdcd973e9cb1ab
 @@ -475,10 +475,27 @@ pub(crate) fn tail_never_pushed(
      Ok(Some(set))
  }
- 
+
 +/// A stage's tail test `never` ([`tail_never_pushed`]): return from the function where it holds.
 +/// The branch is never taken; the return keeps the read from any optimizer, as everything the
 +/// function does after it depends on it.
@@ -276,7 +276,7 @@ index b2bec9ae98b48c29da589a61d4bd8caf6bbf41f4..d92d009f36bae605f66dab4e9bcc1dd9
 @@ -2989,77 +3010,93 @@ fn the_window_pushes_a_kernel_s_slot_addresses_below_its_tail_word() {
      }
  }
- 
+
 -/// On `PROFILES` and in `runtime-floor`'s window, [`many_of`]`(3)` pushes its 4 slot addresses
 -/// below its tail word, and its straight-line module returns once: the tail's test, a compare of
 -/// the word's load, is the condition of one select per other pushed field and of no branch
@@ -435,7 +435,7 @@ index b2bec9ae98b48c29da589a61d4bd8caf6bbf41f4..d92d009f36bae605f66dab4e9bcc1dd9
 +        }
      }
  }
- 
+
 diff --git a/crates/metal2vulkan/src/tests/engine_sampler.rs b/crates/metal2vulkan/src/tests/engine_sampler.rs
 index e1bc371de28a82d2e1e2541abb0dc4e747523392..f6e2fd27d926c0dbd39b17c2b63d6a301dec02ec 100644
 --- a/crates/metal2vulkan/src/tests/engine_sampler.rs

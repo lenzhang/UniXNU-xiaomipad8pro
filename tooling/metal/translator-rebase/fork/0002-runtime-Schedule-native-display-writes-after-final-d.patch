@@ -30,7 +30,7 @@ index 9628dde41e280654e62b126edb676fc195871fc5..521d7d39b5bea779c4268851047cbd46
 +        self.native_presentation || self.presents()
 +    }
  }
- 
+
  /// One submission's part of a command buffer: its waits, its commands and its signals.
 @@ -535,6 +540,7 @@ impl CommandBuffer {
                          last_draw_push: None,
@@ -43,7 +43,7 @@ index 9628dde41e280654e62b126edb676fc195871fc5..521d7d39b5bea779c4268851047cbd46
 @@ -587,6 +593,16 @@ impl CommandBuffer {
          lock(&self.inner.state)
      }
- 
+
 +    /// Delay scheduling until the final native display write has reached the driver.
 +    /// The consumer presents outside Vulkan and captures the driver's submitted fence
 +    /// from its scheduled handler or after `wait_until_scheduled` returns.

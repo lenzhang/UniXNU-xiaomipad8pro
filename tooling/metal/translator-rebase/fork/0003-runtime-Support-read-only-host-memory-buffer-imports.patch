@@ -109,7 +109,7 @@ index fd1bb8bf617744c66bd5062e6ac8f8d7f0605b55..f54e31a27ba02bd39e9cf86eef598194
 @@ -593,6 +602,11 @@ impl Buffer {
          BufferObject::contents(self)
      }
- 
+
 +    /// Whether the buffer lies in a read-only imported host-memory block.
 +    pub fn is_read_only(&self) -> bool {
 +        BufferObject::is_read_only(self)
@@ -131,7 +131,7 @@ index fd1bb8bf617744c66bd5062e6ac8f8d7f0605b55..f54e31a27ba02bd39e9cf86eef598194
 @@ -687,6 +704,11 @@ pub(crate) trait BufferObject {
          crate::coherence::Range::of_block(&inner.block.memory, inner.offset + offset, len, atom)
      }
- 
+
 +    /// Whether the buffer lies in a read-only imported host-memory block.
 +    fn is_read_only(&self) -> bool {
 +        self.object().block.memory.read_only
@@ -411,7 +411,7 @@ index da950e1a66ad69ebda4e1f1f63fb3149dc1e30d9..6480253b32982a64221c68d20db18113
 @@ -5855,6 +5855,10 @@ impl Texture {
          self.view(pixel_format, texture_type, levels, slices, None, index)
      }
- 
+
 +    pub(crate) fn is_over_read_only_buffer(&self) -> bool {
 +        self.inner.over().is_some_and(|b| b.is_read_only())
 +    }
@@ -455,7 +455,7 @@ index f70a3ed9a8fb56ff4425adab1ccc4850065e1d36..a869356d4e2a6b506fb4a8e0e1dec1b5
 +| The runtime's `Refusal` | 100 | 100 | 0 | 0 | 0 | 0 | 0 |
  | The runtime's `Limit` | 23 | 23 | 0 | 0 | 0 | 0 | 0 |
  | The runtime's `Gap` | 32 | 32 | 0 | 0 | 0 | 0 | 0 |
- 
+
 @@ -44,7 +44,7 @@ Columns:
  | Rate maps the compile layer does not compile | 0 | 0 | 0 | 0 | 5 | 0 | 0 | 0 |
  | The translation deadline | 0 | 0 | 0 | 0 | 1 | 0 | 0 | 0 |
@@ -464,9 +464,9 @@ index f70a3ed9a8fb56ff4425adab1ccc4850065e1d36..a869356d4e2a6b506fb4a8e0e1dec1b5
 +| The runtime's `Refusal` | 32 | 28 | 0 | 0 | 40 | 0 | 0 | 0 |
  | The runtime's `Limit` | 0 | 0 | 0 | 16 | 7 | 0 | 0 | 0 |
  | The runtime's `Gap` | 0 | 0 | 0 | 2 | 30 | 0 | 0 | 0 |
- 
+
 @@ -204,13 +204,13 @@ Columns:
- 
+
  | Variant | What it blocks | Where | Basis | Sites | Reach |
  |---|---|---|---|---|---|
 -| `Version` | The device's Vulkan version (`apiVersion`) is below 1.3 | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide)` | `-` |
@@ -483,7 +483,7 @@ index f70a3ed9a8fb56ff4425adab1ccc4850065e1d36..a869356d4e2a6b506fb4a8e0e1dec1b5
 -| `TimeDomain` | A time domain of [`TIME_DOMAINS`] the device does not calibrate (`vkGetPhysicalDeviceCalibrateableTimeDomainsEXT`), as Vulkan names it | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide)` | `-` |
 +| `TimeDomain` | A time domain of [`TIME_DOMAINS`] the device does not calibrate (`vkGetPhysicalDeviceCalibrateableTimeDomainsEXT`), as Vulkan names it | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/floor.rs (decide_for)` | `-` |
  | `SetLayout` | The layout of one of the runtime's descriptor sets, `set` 0 (empty) or 1 (the texture and sampler arrays), which `vkGetDescriptorSetLayoutSupport`... | devices below the floor, at device creation | `device` | 1: `crates/metal2vulkan-runtime/src/arrays.rs (supported)` | `-` |
- 
+
  ## 6. The runtime's `Refusal` (`Error::Refused(Refusal)`)
 @@ -218,6 +218,7 @@ Columns:
  | Variant | What it blocks | Where | Basis | Sites | Reach |
