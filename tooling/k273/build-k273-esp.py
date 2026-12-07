@@ -782,7 +782,7 @@ def build(a, base_json, base, base_img, image):
         timeout = config['boot']['timeout'] if a.timeout is None else a.timeout
         new_text = config_text(base['image'], timeout, entries, store, seed, android_entry=a.android_entry or ubuntu is not None)
         parsed = common.toml_loads(new_text)
-        if parsed['boot']['default'] != a.entry or parsed['entry'][0] != (k_entry if (overrides or edits or a.drop_arg or split) else entry):
+        if parsed['boot']['default'] != a.entry or parsed['entry'][0] != k_entry:
             raise SystemExit('the 27.3 entry changed in the new unixnu.toml: refused')
         rootfs = {e['id']: why for e in parsed['entry'] if (why := common.entry_uses_rootfs(e))}
         if root_part == common.LEGACY_ROOT_PART and named.get('native-ufs-root-part') == root_part:
