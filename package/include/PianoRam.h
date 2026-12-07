@@ -319,15 +319,13 @@ inline bool dram(uint64_t pa) { return is_dram_addr(pa); }
 
 /* The probed top, as the OAS gates take it. Until the probe publishes dram-base/dram-size the kernel panics on their absence
  * (arm_init), so the top is never 0 on a booted kernel; the host model still tests that refusal. */
-inline PaGate gate() { return PaGate{gDramBase + gDramSize}; }
+inline PaGate gate()
+{
+  if (!gDramSize || gDramSize > UINT64_MAX - gDramBase) return PaGate{0};
+  return PaGate{gDramBase + gDramSize};
+}
 
-/* The refusals of the PA domain (DESIGN §3.3: a debug counter for refused managed pages). One pair per translation unit that
- * names them, so each kext prints its own in its status line:
- *   unmanaged  a page the kernel does not manage was refused where managed pages are required (firmware memory offered as a
- *              BO's pages: a caller's bug, expected to stay 0 in a boot);
- *   managed    a page the kernel manages was refused by a gate other than the predicate (an output size, an alignment, a
- *              table bound): non-zero under a 32-bit SMMU on a 24 GB unit, for instance.
- * The designed skips (device memory a maintenance pass steps over) are not refusals and are not counted. */
+/* Optional diagnostics for drivers that report physical address refusals. Storage is local to each kext. */
 struct Refusals {
   volatile uint64_t unmanaged, managed;
 };
