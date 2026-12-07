@@ -1573,7 +1573,7 @@ int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
     const bool resumed=s->leasePending;s->leasePending=false;if(resumed)++gVt.leaseResumed;
     if(s->config.isAv1())IOLog("PianoVideoVT AV1: dsta native session %u bounded-format %ux%u codec av01 profile 0 level %u depth 8\n",
       s->native,s->config.s.width,s->config.s.height,s->config.s.level);
-    else if(s->config.isVp9())IOLog("PianoVideoVT VP9: dsta native session %u bounded-format %ux%u codec vp09 profile %u level %u depth 8\n",s->native,s->config.s.width,s->config.s.height,s->config.s.profile,s->config.s.level,s->config.depth);
+    else if(s->config.isVp9())IOLog("PianoVideoVT VP9: dsta native session %u bounded-format %ux%u codec vp09 profile %u level %u depth %u\n",s->native,s->config.s.width,s->config.s.height,s->config.s.profile,s->config.s.level,s->config.depth);
     else if(!s->config.isHevc())IOLog("PianoVideoVT V8: dsta native session %u bounded-format %ux%u profile %u level %u progressive8bit420\n",s->native,s->config.s.width,s->config.s.height,s->config.s.profile,s->config.s.level);
     else IOLog("PianoVideoVT V9: dsta native session %u bounded-format %ux%u codec %08x profile %u level %u depth %u\n",s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.s.level,s->config.depth);
     if(s->syncCompletion&&!s->client->aerialsSyncLogged){
