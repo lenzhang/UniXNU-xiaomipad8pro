@@ -467,6 +467,13 @@ FRAMES_STALLED = "Login window DPU frames did not advance"
 # Rechecks of a stalled login window, each with pointer nudges during the probe.
 FRAME_RETRIES = 2
 NUDGE_INTERVAL = 1.5
+# The readiness helper's two unavailable-AX outcomes, as its own proof lines come back in order and alone:
+# an Accessibility denial, or a front app its AX query cannot complete (installed builds print that line
+# alone, the current source after ax_trusted=yes; AX error codes are five digits). Neither proves the
+# account or the field, so each selects only the live login-window fallback of login_focus. Every other
+# helper outcome is a refusal.
+AX_UNAVAILABLE = re.compile(r"ax_trusted=no\nfocus_probe=ax-not-trusted|"
+                            r"(?:ax_trusted=yes\n)?focus_probe=front-app-unavailable ax=-[0-9]{5}")
 
 AQUA_ROW = re.compile(r"^PIANO_AQUA\t(READY|PENDING|LOGINWINDOW)\t(\?|[\w.-]+)\t(-|[\w.-]+:[1-9]\d*)\t(\d+)$",
                       re.MULTILINE | re.ASCII)
@@ -812,10 +819,20 @@ current=$(login_pid) || { echo 'focus_probe=loginwindow-process-unavailable'; ex
 case "$current" in ''|0*|*[!0-9]*) echo 'focus_probe=loginwindow-process-ambiguous'; exit 1;; esac
 [ -z "$3" ] || [ "$current" = "$3" ] || { echo 'focus_probe=loginwindow-process-changed'; exit 1; }
 status=0
-/usr/local/libexec/piano-login-readiness "$2" 501 "$current" || status=$?
-# AX denial has a separate status. A wrong account, a non-secure field or any
-# other failed proof still fails closed rather than selecting the fallback.
-[ "$status" -eq 0 ] || [ "$status" -eq 3 ] || exit "$status"
+proof=$(/usr/local/libexec/piano-login-readiness "$2" 501 "$current") || status=$?
+printf '%s\n' "$proof"
+# AX denial has a separate status; a front app its AX query cannot complete is
+# reported by that one line alone (the installed builds) or after ax_trusted=yes
+# (the current one), and nothing else. Both leave the account and the field
+# unproven, so only the live login-window fallback checked below may select
+# them. A wrong account, a non-secure field or any other failed proof still
+# fails closed.
+case "$status.$proof" in
+    0.*|3.*) ;;
+    1.'focus_probe=front-app-unavailable ax=-'[0-9][0-9][0-9][0-9][0-9]|1.'ax_trusted=yes
+focus_probe=front-app-unavailable ax=-'[0-9][0-9][0-9][0-9][0-9]) ;;
+    *) exit "$status";;
+esac
 logged_out "$1" && [ "$(login_pid)" = "$current" ] || { echo 'focus_probe=loginwindow-session-changed'; exit 1; }
 login_snapshot "$1" || exit $?
 printf 'PIANO_LOGIN_FOCUS_PID\t%s\n' "$current"
@@ -831,8 +848,9 @@ printf 'PIANO_LOGIN_FOCUS_PID\t%s\n' "$current"
     if all(lines.count(marker) == 1 for marker in proof):
         return pids[0]
     snapshot = parse_login_snapshot(lines)
-    ax_unavailable = lines.count("ax_trusted=no") == 1 and lines.count("focus_probe=ax-not-trusted") == 1
-    if (ax_unavailable and baseline and snapshot and pids[0] == baseline[0] and
+    # The shell exits nonzero on each of its own refusals, so every focus_probe= line here is the helper's.
+    marks = "\n".join(line for line in lines if line.startswith(("ax_trusted=", "focus_probe=")))
+    if (AX_UNAVAILABLE.fullmatch(marks) and baseline and snapshot and pids[0] == baseline[0] and
             snapshot[:2] == baseline[:2] and int(snapshot[2]) > int(baseline[2])):
         return pids[0]
     return None
