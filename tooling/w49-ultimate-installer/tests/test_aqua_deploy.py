@@ -14,8 +14,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pad_userland import (
-    BINDFS_SOURCES, AquaSession, STAGE, check_deployed_agents, checksum_text, deploy, finder_ready, keyboard_login,
-    parse_checksums, qualify_jobs, sum_file,
+    BINDFS_SOURCES, AX_UNAVAILABLE, AquaSession, STAGE, check_deployed_agents, checksum_text, deploy, finder_ready,
+    keyboard_login, login_focus, login_window_snapshot, parse_checksums, qualify_jobs, sum_file,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -420,6 +420,170 @@ exit 3
             self.assertFalse(keyboard_login(self, BOOT.session, self.run / "agents.log"))
         self.assertEqual([call.args[0][-2:] for call in send.call_args_list], [["key", "shift"]])
         self.assertTrue(all(call.kwargs["input"] is None for call in send.call_args_list))
+
+    # The 12-08 pad1 window (run 20261208-031345): loginwindow 173, WindowServer 170, frames 996 after Shift, and
+    # the installed readiness helper's whole answer to the front-app query, "focus_probe=front-app-unavailable
+    # ax=-25204" with exit 1. The current helper source prints ax_trusted=yes before that line.
+    FRONT_APP_UNAVAILABLE = "echo 'focus_probe=front-app-unavailable ax=-25204'; exit 1"
+    CURRENT_FRONT_APP_UNAVAILABLE = "echo ax_trusted=yes; " + FRONT_APP_UNAVAILABLE
+
+    def login_window(self, helper, *, frames=None):
+        """The recorded window with a stand-in for the helper; its baseline snapshot before Shift.
+
+        The fixture's remote() also writes the raw stdout to self.log, and log_login_proof the safe lines again:
+        every proof line is in the log twice."""
+        self.env.update(AT_WINDOW="1", LOGIN_PID="173", WINDOWSERVER_PID="170")
+        self.env.pop("STATIC_FRAMES", None)
+        if frames is not None:
+            self.env["STATIC_FRAMES"] = str(frames)
+        self.tool("piano-login-readiness", f"#!/bin/sh\n{helper}\n")
+        (self.tablet / "time").write_text("996\n")
+        self.log = self.run / "agents.log"
+        return login_window_snapshot(self, BOOT.session, self.log)
+
+    def shift_advanced(self, seconds=6):
+        (self.tablet / "time").write_text(f"{int((self.tablet / 'time').read_text()) + seconds}\n")
+
+    def test_front_app_unavailable_uses_the_login_window_frame_fallback(self):
+        for helper in (self.FRONT_APP_UNAVAILABLE, self.CURRENT_FRONT_APP_UNAVAILABLE):
+            with self.subTest(helper=helper):
+                baseline = self.login_window(helper)
+                self.assertEqual(baseline, ("173", "170", "996"))
+                self.shift_advanced()
+                self.assertEqual(login_focus(self, BOOT.session, self.log, "prepare", baseline=baseline), "173")
+                self.shift_advanced(1)
+                self.assertEqual(login_focus(self, BOOT.session, self.log, "ready", "173", baseline=baseline), "173")
+        proof = self.log.read_text()
+        self.assertEqual(proof.count("focus_probe=front-app-unavailable ax=-25204"), 8)
+        self.assertEqual(proof.count("PIANO_LOGIN_FOCUS_PID\t173"), 8)
+        self.assertEqual(proof.count("PIANO_LOGIN_SNAPSHOT\t173\t170\t1002"), 4)
+        self.assertNotIn("selected_login_account=yes", proof)
+        self.assertNotIn("focused_password_field=yes", proof)
+
+    def test_keyboard_front_app_unavailable_types_the_password_once(self):
+        self.env["AT_WINDOW"] = "1"
+        self.args.input_device = "/fixture/input"
+        self.args.login_secret = self.tablet / "password"
+        self.args.login_secret.write_bytes(b"fixture-password\n")
+        self.tool("piano-login-readiness", f"#!/bin/sh\n{self.FRONT_APP_UNAVAILABLE}\n")
+        send = Mock()
+
+        def advance(seconds):
+            (self.tablet / "time").write_text(f"{int((self.tablet / 'time').read_text()) + seconds}\n")
+
+        with patch("pad_userland.time.sleep", side_effect=advance), \
+                patch("pad_userland.subprocess", SimpleNamespace(run=send, DEVNULL=subprocess.DEVNULL)):
+            self.assertTrue(keyboard_login(self, BOOT.session, self.run / "agents.log"))
+        self.assertEqual([call.args[0][-2:] for call in send.call_args_list],
+                         [["key", "shift"], ["key", "cmd+a"], ["key", "delete"], ["--stdin", "--enter"]])
+        self.assertTrue(all(call.kwargs["input"] is None for call in send.call_args_list[:3]))
+        self.assertEqual(send.call_args_list[-1].kwargs["input"], b"fixture-password\n")
+        proof_log = (self.run / "agents.log").read_text()
+        self.assertEqual(proof_log.count("focus_probe=front-app-unavailable ax=-25204"), 4)
+        self.assertNotIn("ax_trusted=", proof_log)      # the installed build prints no trusted marker
+        self.assertNotIn("fixture-password", proof_log)
+
+    def test_front_app_unavailable_withholds_secret_when_frames_do_not_advance(self):
+        baseline = self.login_window(self.FRONT_APP_UNAVAILABLE, frames=9)
+        self.shift_advanced()
+        self.assertIsNone(login_focus(self, BOOT.session, self.log, "prepare", baseline=baseline))
+        self.assertIn("PIANO_LOGIN_SNAPSHOT\t173\t170\t9", self.log.read_text())   # taken, compared, refused
+        send = Mock()
+        self.args.input_device = "/fixture/input"
+        self.args.login_secret = self.tablet / "password"
+        self.args.login_secret.write_bytes(b"fixture-password\n")
+        with patch("pad_userland.time.sleep"), \
+                patch("pad_userland.subprocess", SimpleNamespace(run=send, DEVNULL=subprocess.DEVNULL)):
+            self.assertFalse(keyboard_login(self, BOOT.session, self.run / "agents.log"))
+        self.assertEqual([call.args[0][-2:] for call in send.call_args_list], [["key", "shift"]])
+        self.assertTrue(all(call.kwargs["input"] is None for call in send.call_args_list))
+
+    def test_front_app_unavailable_withholds_secret_when_login_processes_change(self):
+        # loginwindow restarted after Shift; the fallback never adopts its new pid.
+        baseline = self.login_window(self.FRONT_APP_UNAVAILABLE)
+        self.env["LOGIN_PID"] = "174"
+        self.shift_advanced()
+        self.assertIsNone(login_focus(self, BOOT.session, self.log, "prepare", baseline=baseline))
+        # WindowServer restarted: the snapshot ids differ from the baseline.
+        baseline = self.login_window(self.FRONT_APP_UNAVAILABLE)
+        self.env["WINDOWSERVER_PID"] = "171"
+        self.shift_advanced()
+        self.assertIsNone(login_focus(self, BOOT.session, self.log, "prepare", baseline=baseline))
+        # The ready call is pinned to the prepare pid.
+        baseline = self.login_window(self.FRONT_APP_UNAVAILABLE)
+        self.env["LOGIN_PID"] = "174"
+        self.shift_advanced()
+        self.assertIsNone(login_focus(self, BOOT.session, self.log, "ready", "173", baseline=baseline))
+        self.assertIn("focus_probe=loginwindow-process-changed", self.log.read_text())
+        # loginwindow restarts between the helper and the snapshot: the shell itself stops.
+        (self.tablet / "loginwindow-pid").write_text("173\n")
+        self.tool("pgrep", '''#!/bin/sh
+if [ "$*" = '-x -u 0 loginwindow' ]; then
+    n=$(cat "$TABLET/loginwindow-pid"); echo "$n"; echo $((n + 1)) > "$TABLET/loginwindow-pid"; exit 0
+fi
+[ "$1" = -x ] && [ "$2" = WindowServer ] && { echo 170; exit 0; }
+exit 1
+''')
+        (self.tablet / "time").write_text("996\n")
+        baseline = login_window_snapshot(self, BOOT.session, self.log)
+        self.assertEqual(baseline, ("173", "170", "996"))
+        self.shift_advanced()
+        logged = len(self.log.read_text())
+        self.assertIsNone(login_focus(self, BOOT.session, self.log, "prepare", baseline=baseline))
+        tail = self.log.read_text()[logged:]
+        self.assertIn("focus_probe=loginwindow-session-changed", tail)
+        self.assertNotIn("PIANO_LOGIN_FOCUS_PID", tail)
+
+    def test_front_app_unavailable_does_not_cover_a_named_ax_refusal(self):
+        refusals = (
+            "echo 'focus_probe=front-not-login-ui'; exit 1",
+            "echo 'focus_probe=front-process-unavailable'; exit 1",
+            "echo ax_trusted=yes; echo focus_probe=front-loginwindow; echo focus_probe=focus-text; "
+            "echo focus_probe=secure-focus-unconfirmed; exit 1",
+            "echo ax_trusted=yes; echo focus_probe=front-loginwindow; echo focus_probe=focus-secure; "
+            "echo focus_probe=account-or-field-unconfirmed; exit 1",
+            "echo ax_trusted=yes; echo focus_probe=front-loginwindow; echo focus_probe=focus-secure; "
+            "echo focus_probe=focus-changed; exit 1",
+            # The front-app line with anything else is not the helper's unavailable outcome.
+            "echo ax_trusted=yes; echo 'focus_probe=front-app-unavailable ax=-25204'; echo focus_probe=focus-text; "
+            "exit 1",
+            "echo ax_trusted=no; echo 'focus_probe=front-app-unavailable ax=-25204'; exit 1",
+        )
+        for helper in refusals:
+            with self.subTest(helper=helper):
+                baseline = self.login_window(helper)
+                self.shift_advanced()
+                self.assertIsNone(login_focus(self, BOOT.session, self.log, "prepare", baseline=baseline))
+        proof = self.log.read_text()
+        self.assertNotIn("PIANO_LOGIN_FOCUS_PID", proof)
+        for line in ("focus_probe=focus-text", "focus_probe=secure-focus-unconfirmed",
+                     "focus_probe=account-or-field-unconfirmed", "focus_probe=focus-changed",
+                     "focus_probe=front-not-login-ui"):
+            self.assertIn(line, proof)
+        # Python's own gate admits exactly the helper's two unavailable outcomes, alone and in order.
+        for marks, accepted in (
+                ("ax_trusted=no\nfocus_probe=ax-not-trusted", True),
+                ("focus_probe=front-app-unavailable ax=-25204", True),
+                ("ax_trusted=yes\nfocus_probe=front-app-unavailable ax=-25204", True),
+                ("ax_trusted=yes\nfocus_probe=front-app-unavailable ax=-25204\nfocus_probe=focus-text", False),
+                ("ax_trusted=no\nfocus_probe=front-app-unavailable ax=-25204", False),
+                ("focus_probe=front-app-unavailable ax=-25204\nax_trusted=yes", False),
+                ("focus_probe=front-app-unavailable ax=25204", False),
+                ("focus_probe=ax-not-trusted", False), ("", False)):
+            with self.subTest(marks=marks):
+                self.assertEqual(bool(AX_UNAVAILABLE.fullmatch(marks)), accepted)
+
+    def test_the_full_ax_proof_needs_no_frames_and_no_baseline(self):
+        full = ("echo ax_trusted=yes; echo focus_probe=secure-focus-confirmed; "
+                "echo selected_login_account=yes; echo focused_password_field=yes")
+        self.login_window(full, frames=9)
+        self.assertEqual(login_focus(self, BOOT.session, self.log, "prepare"), "173")
+        self.assertEqual(login_focus(self, BOOT.session, self.log, "ready", "173"), "173")
+        proof = self.log.read_text()
+        self.assertEqual(proof.count("selected_login_account=yes"), 4)
+        self.assertEqual(proof.count("focused_password_field=yes"), 4)
+        self.assertEqual(proof.count("PIANO_LOGIN_FOCUS_PID\t173"), 4)
+        self.assertNotIn("front-app-unavailable", proof)
 
     def test_login_ready_requires_same_boot_uid_501_and_its_finder(self):
         self.tool("pgrep", '#!/bin/sh\n[ "$*" = "-x -u 501 Finder" ] && [ "$FINDER" = 1 ]\n')
