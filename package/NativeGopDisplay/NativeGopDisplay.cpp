@@ -6294,10 +6294,11 @@ bool NativeGopDisplay::createDisplayAttributes()
         // branch a real device takes) into the byte its dedicated_cursor_plane slot returns (display+0x7870, read at 0x18e20c588).
         // With the byte set begin_cursor_update (0x18e1e4eac) takes its hardware branch and the cursor mode becomes 5 (the dedicated
         // cursor plane) instead of 2; SkyLight then stops compositing the pointer into the desktop, which cost a whole-desktop swap
-        // per pointer move (pad2 on r5u9j: mask 0x1 swaps only, plane_moves 0, WindowServer 109 % CPU). The pointer rides layer 1 of
-        // the swap record (+984 bit 1, +2952, +97/+101) to program_hardware_gated and runCursorJob as with two layers. Published
-        // exactly with the two layers, before registration: a single composed plane keeps CA's software cursor, and the start that
-        // loses flip mode takes the key back (publishLayerLimit). Needs live confirmation: the mode word is WindowServer's own.
+        // per pointer move (pad2 on r5u9j: mask 0x1 swaps only, plane_moves 0, WindowServer 109 % CPU). The pointer then rides layer 1
+        // of the swap record (+984 bit 1, +2952, +97/+101), which program_hardware_gated reads and runCursorJob shows on the DMA4
+        // plane. Published exactly with the two layers, before registration: a single composed plane keeps CA's software cursor,
+        // and the start that loses flip mode takes the key back (publishLayerLimit). Needs live confirmation: the mode word is
+        // WindowServer's own.
         if (fMaxLayers > 1 && !setProperty("IOMFBSupportsGPLite", true))
             break;
         // QuartzCore 27.3 update_display_limits reads these exact booleans: YUVSupport controls capability bit 3 and the two
