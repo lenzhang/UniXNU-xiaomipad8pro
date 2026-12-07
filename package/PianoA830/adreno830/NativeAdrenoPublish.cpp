@@ -2751,7 +2751,6 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
     uint32_t overflows=0;
     for(unsigned s=0;s<NativeAdrenoSubmitRanges;++s)overflows+=native_adreno_window_overflow[s][0];
     out->window_overflows=overflows;
-    out->reserve_objects=native_adreno_vm_reserve_refused[0];out->reserve_spans=native_adreno_vm_reserve_refused[1];
     out->faults_alike=native_adreno_fault_attribution[NativeAdrenoFaultAlike];
     out->faults_apart=native_adreno_fault_attribution[NativeAdrenoFaultApart];
     out->faults_undecided=native_adreno_fault_attribution[NativeAdrenoFaultUndecided];

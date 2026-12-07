@@ -403,16 +403,18 @@ static void capFreeAdmission()
     Paged p;
     CHECK(!up(p,config()));
     constexpr uint64_t GiB=UINT64_C(1)<<30;
-    NativeAdrenoMemory bos[8];
-    uint64_t handles[8]{};
+    constexpr uint64_t unit=NativeAdrenoMemoryMaxBytes<GiB?NativeAdrenoMemoryMaxBytes:GiB;
+    constexpr size_t count=8*GiB/unit;
+    NativeAdrenoMemory bos[count];
+    uint64_t handles[count]{};
     fixture.sparse_pageable=true;
-    for(size_t i=0;i<8;++i) {
-        CHECK(!bos[i].allocateUser(GiB,36,GiB,true));
-        CHECK(!clientMap(p.vm,&bos[i],(i+1)*GiB,3,&handles[i],false));
+    for(size_t i=0;i<count;++i) {
+        CHECK(!bos[i].allocateUser(unit,36,unit,true));
+        CHECK(!clientMap(p.vm,&bos[i],GiB+i*unit,3,&handles[i],false));
     }
     fixture.sparse_pageable=false;
     OK(stats(p.vm).mapped==8*GiB && !p.vm.poisoned());
-    for(size_t i=0;i<8;++i)CHECK(!p.vm.unmap(handles[i]) && !bos[i].release());
+    for(size_t i=0;i<count;++i)CHECK(!p.vm.unmap(handles[i]) && !bos[i].release());
     CHECK(!p.vm.trimTables());
     down(p);
 }
@@ -511,6 +513,26 @@ static void connectionResidency()
     CHECK(!client.releaseAll(&clock,0) && !submit.detach());
     down(p);
 }
+/* A failed parking invalidation faults the streams and keeps the BO wired. */
+static void parkSyncFailure()
+{
+    Paged p;
+    CHECK(!up(p,config()));
+    NativeAdrenoMemory bo;
+    CHECK(!bo.allocateUser(4096,36,4096,true));
+    uint64_t handle=0;
+    CHECK(!clientMap(p.vm,&bo,0x20000000,3,&handle,false));
+    const unsigned completed=fixture.completed;
+    prog.tlb_limit=prog.tlb_reads=1;
+    const auto one=[](void *cookie,size_t &index) -> uint64_t {
+        return index++?0:*static_cast<uint64_t *>(cookie);
+    };
+    OK(p.vm.unmapForPark(&handle,one)==kIOReturnIOError && p.vm.poisoned() && prog.faults==1);
+    OK(bo.quarantined() && bo.deviceReferences()==1 && fixture.completed==completed);
+    OK(bo.park()==kIOReturnBusy && bo.release()==kIOReturnBusy && fixture.completed==completed);
+    scrap();
+}
+
 /* The tick's trim releases only after its TLBSYNC: a sync that fails poisons the VM and keeps every unlinked page; the streams fault. */
 static void trimOrder()
 {
@@ -741,6 +763,7 @@ int main(int argc,char **argv)
     reserveCommit();
     capFreeAdmission();
     connectionResidency();
+    parkSyncFailure();
     trimBudget();
     trimOrder();
     publishFailure();

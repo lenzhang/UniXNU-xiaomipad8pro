@@ -98,7 +98,6 @@ extern "C" {uint64_t (*native_adreno_vm_now_us)(void)=nullptr;volatile uint64_t 
 /* {count, us, spans} per kind: 0 map of driver memory, 1 import map without the alias pass, 2 import map with it, 3 unmap dropping its
  * pages from the TLB one by one, 4 unmap invalidating the ASID. */
 extern "C" {volatile uint64_t native_adreno_vm_kind_us[NativeAdrenoVmKinds][3];}
-extern "C" {volatile uint32_t native_adreno_vm_reserve_refused[2];}
 namespace {
 struct PhaseClock {
     uint64_t last=native_adreno_vm_now_us?native_adreno_vm_now_us():0,began=last;
