@@ -18,7 +18,7 @@ index 963e266..c768752 100644
 +#include "MemoryPlan.h"
 +
 +extern EFI_GUID gSiliciumEntryArgHobGuid;
- 
+
  #define WINDOW_SIZE  SIZE_256MB
  #define BLOCK_SIZE   SIZE_2MB
 @@ -46,8 +49,8 @@ typedef struct {
@@ -31,11 +31,11 @@ index 963e266..c768752 100644
 +// /chosen/darwinboot-memory-outside), done by PA after the MMU and data cache are off (Entry.S).
  VOID EFIAPI DarwinEnterExtra (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes,
                                UINT64 Records, UINT64 Count);
- 
+
 @@ -275,76 +278,107 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
    return Found ? EFI_SUCCESS : EFI_LOAD_ERROR;
  }
- 
+
 +typedef struct {
 +  UINTN Window, DramBase, DramSize, Banks, Excluded, Outside, Kept, Summary, Pram;
 +  BOOLEAN Present;
@@ -75,7 +75,7 @@ index 963e266..c768752 100644
    CONST UINT8 *Name;
 -  UINTN  NameLength;
 +  UINTN NameLength;
- 
+
 -  Name = NULL;
 -  NameLength = 0;
 -  Candidate = MAX_UINTN;
@@ -235,7 +235,7 @@ index 963e266..c768752 100644
  #define EXTRA_DWC3_PAGE       0x0a60c000ULL     // DWC3 global registers 0xc100.. and device registers 0xc700..
  #define EXTRA_UFS_HC          0x01d84000ULL
 +#define MEMORY_PLAN_MAX_DMA   8u
- 
+
  STATIC
  BOOLEAN
 @@ -485,7 +545,7 @@ ExtraRamDmaAdd (UINT64 *Dma, INTN Count, UINT64 Base, UINT64 Bytes)
@@ -250,7 +250,7 @@ index 963e266..c768752 100644
 @@ -532,55 +592,6 @@ ExtraRamInheritedDma (UINT64 *Dma, INTN Count, BOOLEAN MayMap, BOOLEAN Final)
    return Count;
  }
- 
+
 -// piano-extra-ram-stage=N (last one wins): absent = stage 1 (today's records), 0 (any all-zero spelling) = no region0 record, a
 -// positive N = MIN (N, DARWIN_EXTRA_RAM_STAGE_CAP). XNU parses the same decimal or 0x-hex number.
 -STATIC
@@ -304,7 +304,7 @@ index 963e266..c768752 100644
  // adjacent free ranges as separate descriptors, so extend over every descriptor that continues the run.
  STATIC
 @@ -657,7 +668,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
- 
+
  STATIC
  EFI_STATUS
 -AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *Address)
@@ -315,7 +315,7 @@ index 963e266..c768752 100644
 @@ -744,6 +755,144 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
    return Status;
  }
- 
+
 +STATIC
 +UINTN
 +MemoryPlanMap (CONST EFI_MEMORY_DESCRIPTOR *Map, UINTN Size, UINTN Stride, MEMORY_PLAN_EFI_RANGE *Out)
@@ -742,12 +742,12 @@ index 98a35aa..d89567b 100644
    DiagFont.h
    Entry.S
 +  MemoryPlan.h
- 
+
  [Packages]
    MdePkg/MdePkg.dec
 +  SiliciumPkg/SiliciumPkg.dec
    UniXNUPkg/UniXNUPkg.dec
- 
+
  [LibraryClasses]
 @@ -24,6 +26,7 @@
    BaseMemoryLib
@@ -758,7 +758,7 @@ index 98a35aa..d89567b 100644
    PrintLib
    UefiBootServicesTableLib
 @@ -38,3 +41,4 @@
- 
+
  [Guids]
    gEfiFileInfoGuid
 +  gSiliciumEntryArgHobGuid
@@ -769,7 +769,7 @@ index 5db93e8..9d06a8c 100644
 @@ -50,11 +50,10 @@ ASM_FUNC(DarwinEnter)
    isb
    br x1
- 
+
 -// DarwinEnter with the published extra-RAM runs cleaned and invalidated to PoC (firmware/patches/darwinboot/0005).
 -// x0..x5 as DarwinEnter; x6 = the /chosen/piano-extra-ram records in the window (24 bytes each: u64 base, u64 size, u32 bank,
 -// u32 use; 4-byte aligned), x7 = their count. UEFI used these pages cacheable (and ABL loaded the boot image into the Kernel
@@ -2129,7 +2129,7 @@ index bb21e23..d98c348 100644
 --- a/Test/test-kernel-parser.py
 +++ b/Test/test-kernel-parser.py
 @@ -9,7 +9,7 @@ import tempfile
- 
+
  source = (Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver/DarwinBoot.c').read_text()
  types = source[source.index('typedef struct {'):source.index('STATIC EFI_HANDLE')]
 -parser = source[source.index('STATIC\nEFI_STATUS\nParseKernelHeader'):source.index('STATIC\nBOOLEAN\nAdtNode')]
@@ -2262,8 +2262,8 @@ index 7608f5d..8030cf9 100644
  import subprocess
 +import sys
  import tempfile
- 
+
 +sys.path.insert(0, str(Path(__file__).resolve().parent))
  from packed_ramdisk import inspect, pack, regions
- 
+
  header = Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver/PackedRamdisk.h'
