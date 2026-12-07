@@ -69,7 +69,7 @@ static constexpr HevcVector hevcVectors[] = {
   {3840,2176,8,3840,2176,8355840,12533760,12591104,50135040,8355840,1766144,5960192},
   {3840,2176,10,7680,2176,16711680,25067520,16818176,50135040,8355840,1766144,5960192},
 };
-static unsigned extraArenas = 0;
+static unsigned adoptedArenas = 0;
 // The tests' window pages start here: a hole-free stretch of the window (region1 above its three holes).
 static constexpr uint64_t kWin = testram::kWindowStretch;
 static constexpr uint64_t kXnuDramBase = kWin;   // the old constant's name, kept for the test's page arithmetic
@@ -146,7 +146,7 @@ static void verifyArena(const Layout &l) {
     CHECK(buildArena(t, l, pages.data()));
     for (unsigned i = 0; i < pageCount; ++i)
       CHECK(vsmmu::walk(t, kArenaBase + i * 4096 + 8) == (l.mapped(i) ? pages[i] + 8 : 0));
-    ++extraArenas;
+    ++adoptedArenas;
   }
   CHECK(buildArena(t, l, pages.data()));
   // Rebuilding with fewer allocated slots must not leave an old valid PTE.
@@ -577,7 +577,7 @@ int main() {
   invalidTableRangeTest();
   wideReservationTest();
   mixedPageTableTest();
-  CHECK(extraArenas > 0);   // the RAM16G region0 backing was exercised
-  std::printf("geometry: %s (%u failures, %u arenas also on region0 slabs)\n", failures ? "FAIL" : "PASS", failures, extraArenas);
+  CHECK(adoptedArenas > 0);   // the adopted low bank backed at least one arena
+  std::printf("geometry: %s (%u failures, %u arenas also covered adopted region0 pages)\n", failures ? "FAIL" : "PASS", failures, adoptedArenas);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
