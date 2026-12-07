@@ -24,6 +24,8 @@ RAM window).
 --psci-method: override /psci method (default: the DTS's, "smc"; "hvc" only for a test inside the VM).
 The [arm-io.*] nodes of configs/k27-gop-display.toml go under /arm-io: /arm-io/gop-display, the display nub of NativeGopDisplay on
   the boot framebuffer (docs/drivers/native-gop-display.md). --no-gop-display leaves them out (the ADT without a display).
+Every generated ADT carries the universal DarwinBoot memory-plan placeholders. Their static DRAM/window//pram values remain the
+legacy 16g identity for old-FD compatibility; firmware/patches/darwinboot/0006 probes and replaces them on a new FD.
 --wifi-address-file FILE: the unit's own Wi-Fi address (one line, six hex pairs separated by colons), private: by default
   private/wifi-address when that file exists (never committed), --no-wifi-address the identity table's value. It replaces
   /chosen mac-address-wifi0, which en0 takes (PianoUnitMac.h: PianoNullEthernet and the Wi-Fi station). Without it the table's
@@ -66,7 +68,8 @@ from unixnu.devicetree import generate  # noqa: E402
 from unixnu.profiles import merge  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ram_profiles  # noqa: E402  the RAM SKU table (the same directory)
+import ram_profiles  # noqa: E402  the RAM SKU table (legacy static ADT generation and fixtures)
+from adt_memory_plan import add_memory_plan_placeholders  # noqa: E402
 
 # The panic region (XNU's check_for_panic_log, pexpert/arm/pe_init.c, reads it as /pram reg beside /chosen
 # embedded-panic-log-size): the top 1 MiB of the DTS's 13 GiB DRAM run, 0xbffe00000..0xbff100000. reg is exactly
@@ -272,6 +275,8 @@ def main():
                                               ('transport-speed', struct.pack('<I', 3200000))]))
     with adt_deltas(extra, oryon_topology=a.psci_method != 'hvc', pram_base=profile.pram_base):
         tree = generate(dtb, config, unique_chip_id=a.unique_chip_id, data=a.data, trust=a.trust, addon=a.addon)
+    # One universal ADT: a new FD probes the live unit; an old FD ignores these properties and keeps the static 16g L2 path.
+    tree = add_memory_plan_placeholders(tree)
     if a.extra_ram:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from adt_extra_ram import add_extra_ram
@@ -282,6 +287,7 @@ def main():
           f'{", with the GpuAddon slot" if a.addon else ""}'
           f'{", with /arm-io/piano-bt (a private Bluetooth address)" if address else ""}'
           f'{", with the unit Wi-Fi address in /chosen mac-address-wifi0" if wifi else ""}'
+          f'{", with universal memory-plan placeholders"}'
           f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}'
           f'{f", with /chosen piano-hw-serial {a.hw_serial}" if a.hw_serial else ""}'
           f'{f", with the RTC-invalid clock floor {a.clock_floor}" if a.clock_floor is not None else ""}')

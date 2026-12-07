@@ -1,0 +1,2258 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 963e266..c768752 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -9,6 +9,7 @@
+ #include <Library/DxeServicesTableLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/UefiLib.h>
++#include <Library/HobLib.h>
+ #include <Protocol/UniXNULoader.h>
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/GraphicsOutput.h>
+@@ -18,7 +19,9 @@
+ #include "BootVideo.h"
+ #include "PackedRamdisk.h"
+ #include "WindowSize.h"
+-#include "ExtraRam.h"
++#include "MemoryPlan.h"
++
++extern EFI_GUID gSiliciumEntryArgHobGuid;
+ 
+ #define WINDOW_SIZE  SIZE_256MB
+ #define BLOCK_SIZE   SIZE_2MB
+@@ -46,8 +49,8 @@ typedef struct {
+ STATIC EFI_HANDLE  mImage;
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
+-// DarwinEnter, plus a clean + invalidate to PoC of every published extra-RAM run (Records: Count 24-byte /chosen records in the
+-// window), done by PA after the MMU and the data cache are off, so no cacheable access follows it (Entry.S).
++// DarwinEnter, plus a clean + invalidate to PoC of every adopted outside run (Records: Count 16-byte base/size pairs in
++// /chosen/darwinboot-memory-outside), done by PA after the MMU and data cache are off (Entry.S).
+ VOID EFIAPI DarwinEnterExtra (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes,
+                               UINT64 Records, UINT64 Count);
+ 
+@@ -275,76 +278,107 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+   return Found ? EFI_SUCCESS : EFI_LOAD_ERROR;
+ }
+ 
++typedef struct {
++  UINTN Window, DramBase, DramSize, Banks, Excluded, Outside, Kept, Summary, Pram;
++  BOOLEAN Present;
++} MEMORY_ADT_OFFSETS;
++
++STATIC
++VOID
++MemoryAdtOffsetsInit (MEMORY_ADT_OFFSETS *M)
++{
++  M->Window = M->DramBase = M->DramSize = M->Banks = M->Excluded = M->Outside = M->Kept = M->Summary = M->Pram = MAX_UINTN;
++  M->Present = FALSE;
++}
++
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *ExtraOffset)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset,
++         UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked,
++         MEMORY_ADT_OFFSETS *Memory)
+ {
+-  UINT32 Properties;
+-  UINT32 Children;
+-  UINT32 Length;
+-  UINTN  Index;
+-  UINTN  Path;
+-  UINTN  Candidate;
+-  UINTN  TrustCandidate;
+-  UINTN  AddonCandidate;
+-  UINTN  PolicyCandidate;
+-  UINTN  MemoryCandidate;
+-  UINTN  ExtraCandidate;
++  UINT32 Properties, Children, Length;
++  UINTN Index, Path, Candidate, TrustCandidate, AddonCandidate, PolicyCandidate, MemoryCandidate;
++  UINTN DramBaseCandidate, DramSizeCandidate, BanksCandidate, ExcludedCandidate, OutsideCandidate, KeptCandidate;
++  UINTN SummaryCandidate, PramCandidate;
++  UINT32 PramLength;
+   CONST UINT8 *Name;
+-  UINTN  NameLength;
++  UINTN NameLength;
+ 
+-  Name = NULL;
+-  NameLength = 0;
+-  Candidate = MAX_UINTN;
+-  TrustCandidate = MAX_UINTN;
+-  AddonCandidate = MAX_UINTN;
+-  PolicyCandidate = MAX_UINTN;
+-  MemoryCandidate = MAX_UINTN;
+-  ExtraCandidate = MAX_UINTN;
++  Name = NULL; NameLength = 0;
++  Candidate = TrustCandidate = AddonCandidate = PolicyCandidate = MemoryCandidate = MAX_UINTN;
++  DramBaseCandidate = DramSizeCandidate = BanksCandidate = ExcludedCandidate = OutsideCandidate = KeptCandidate = MAX_UINTN;
++  SummaryCandidate = PramCandidate = MAX_UINTN;
++  PramLength = 0;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+-  Properties = U32 (Data + *Offset);
+-  Children = U32 (Data + *Offset + 4);
+-  *Offset += 8;
++  Properties = U32 (Data + *Offset); Children = U32 (Data + *Offset + 4); *Offset += 8;
+   if (Properties > (Size - *Offset) / 36) { return FALSE; }
+   for (Index = 0; Index < Properties; Index++) {
++    CONST CHAR8 *Key;
+     if (Size - *Offset < 36) { return FALSE; }
+     if (ScanMem8 (Data + *Offset, 32, 0) == NULL) { return FALSE; }
+-    Length = U32 (Data + *Offset + 32);
+-    *Offset += 36;
++    Key = (CONST CHAR8 *)(Data + *Offset);
++    Length = U32 (Data + *Offset + 32); *Offset += 36;
+     if (Length > Size - *Offset) { return FALSE; }
+-    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "name") == 0) {
++    if (AsciiStrCmp (Key, "name") == 0) {
+       if (Name != NULL) { return FALSE; }
+-      Name = Data + *Offset;
+-      NameLength = Length;
++      Name = Data + *Offset; NameLength = Length;
+     }
+-    if ((AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "RAMDisk") == 0) ||
+-        (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "PackedRAMDisk") == 0)) {
+-      if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "PackedRAMDisk") == 0) {
++    if ((AsciiStrCmp (Key, "RAMDisk") == 0) || (AsciiStrCmp (Key, "PackedRAMDisk") == 0)) {
++      if (AsciiStrCmp (Key, "PackedRAMDisk") == 0) {
+         if (*KeepPacked) { return FALSE; }
+         *KeepPacked = TRUE;
+       }
+       if ((Candidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
+       Candidate = *Offset;
+     }
+-    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "TrustCache") == 0) {
++    if (AsciiStrCmp (Key, "TrustCache") == 0) {
+       if ((TrustCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
+       TrustCandidate = *Offset;
+     }
+-    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "GpuAddon") == 0) {
++    if (AsciiStrCmp (Key, "GpuAddon") == 0) {
+       if ((AddonCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
+       AddonCandidate = *Offset;
+     }
+-    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "RootPolicies") == 0) {
++    if (AsciiStrCmp (Key, "RootPolicies") == 0) {
+       if ((PolicyCandidate != MAX_UINTN) || (Length != 16)) { return FALSE; }
+       PolicyCandidate = *Offset;
+     }
+-    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "darwinboot-memory-size") == 0) {
++    if (AsciiStrCmp (Key, "darwinboot-memory-size") == 0) {
+       if ((MemoryCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
+       MemoryCandidate = *Offset;
+     }
+-    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "piano-extra-ram") == 0) {
+-      if ((ExtraCandidate != MAX_UINTN) || (Length != DARWIN_EXTRA_RAM_PROP_BYTES)) { return FALSE; }
+-      ExtraCandidate = *Offset;
++    if (AsciiStrCmp (Key, "dram-base") == 0) {
++      if ((DramBaseCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
++      DramBaseCandidate = *Offset;
++    }
++    if (AsciiStrCmp (Key, "dram-size") == 0) {
++      if ((DramSizeCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
++      DramSizeCandidate = *Offset;
++    }
++    if (AsciiStrCmp (Key, "darwinboot-dram-banks") == 0) {
++      if ((BanksCandidate != MAX_UINTN) || (Length != MEMORY_PLAN_MAX_BANKS * 16)) { return FALSE; }
++      BanksCandidate = *Offset;
++    }
++    if (AsciiStrCmp (Key, "darwinboot-memory-excluded") == 0) {
++      if ((ExcludedCandidate != MAX_UINTN) || (Length != MEMORY_PLAN_MAX_EXCLUDED * 16)) { return FALSE; }
++      ExcludedCandidate = *Offset;
++    }
++    if (AsciiStrCmp (Key, "darwinboot-memory-outside") == 0) {
++      if ((OutsideCandidate != MAX_UINTN) || (Length != MEMORY_PLAN_MAX_OUTSIDE * 16)) { return FALSE; }
++      OutsideCandidate = *Offset;
++    }
++    if (AsciiStrCmp (Key, "darwinboot-memory-outside-kept") == 0) {
++      if ((KeptCandidate != MAX_UINTN) || (Length != MEMORY_PLAN_MAX_KEPT * 16)) { return FALSE; }
++      KeptCandidate = *Offset;
++    }
++    if (AsciiStrCmp (Key, "piano-memory-plan") == 0) {
++      if ((SummaryCandidate != MAX_UINTN) || (Length != MEMORY_PLAN_SUMMARY_BYTES)) { return FALSE; }
++      SummaryCandidate = *Offset;
++    }
++    if (AsciiStrCmp (Key, "reg") == 0) {
++      if (PramCandidate != MAX_UINTN) { return FALSE; }
++      PramCandidate = *Offset; PramLength = Length;
+     }
+     *Offset += Length;
+     if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
+@@ -354,6 +388,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   if (Depth == 0) { Path = 0; }
+   if ((Depth == 1) && (ParentPath == 0) && (NameLength == 7) && (CompareMem (Name, "chosen", 7) == 0)) { Path = 1; }
+   if ((Depth == 2) && (ParentPath == 1) && (NameLength == 11) && (CompareMem (Name, "memory-map", 11) == 0)) { Path = 2; }
++  if ((Depth == 1) && (ParentPath == 0) && (NameLength == 5) && (CompareMem (Name, "pram", 5) == 0)) { Path = 4; }
+   if ((Path == 2) && (Candidate != MAX_UINTN)) {
+     if (*RamdiskOffset != MAX_UINTN) { return FALSE; }
+     *RamdiskOffset = Candidate;
+@@ -374,14 +409,38 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+     if ((Path != 1) || (*WindowSize != 0)) { return FALSE; }
+     *WindowSize = U64 (Data + MemoryCandidate);
+     if (!DarwinWindowSizeValid (*WindowSize)) { return FALSE; }
++    Memory->Window = MemoryCandidate;
++  }
++  if (DramBaseCandidate != MAX_UINTN) {
++    if ((Path != 1) || (Memory->DramBase != MAX_UINTN)) { return FALSE; }
++    Memory->DramBase = DramBaseCandidate;
+   }
+-  if (ExtraCandidate != MAX_UINTN) {
+-    if ((Path != 1) || (*ExtraOffset != MAX_UINTN)) { return FALSE; }
+-    *ExtraOffset = ExtraCandidate;
++  if (DramSizeCandidate != MAX_UINTN) {
++    if ((Path != 1) || (Memory->DramSize != MAX_UINTN)) { return FALSE; }
++    Memory->DramSize = DramSizeCandidate;
++  }
++#define MEMORY_PLACEHOLDER(Candidate, Field) \
++  if (Candidate != MAX_UINTN) { \
++    if ((Path != 1) || (Memory->Field != MAX_UINTN)) { return FALSE; } \
++    Memory->Field = Candidate; Memory->Present = TRUE; \
++  }
++  MEMORY_PLACEHOLDER (BanksCandidate, Banks)
++  MEMORY_PLACEHOLDER (ExcludedCandidate, Excluded)
++  MEMORY_PLACEHOLDER (OutsideCandidate, Outside)
++  MEMORY_PLACEHOLDER (KeptCandidate, Kept)
++  MEMORY_PLACEHOLDER (SummaryCandidate, Summary)
++#undef MEMORY_PLACEHOLDER
++  if (PramCandidate != MAX_UINTN) {
++    // "reg" is special only on the root /pram node; every other node's reg remains an ordinary property.
++    if (Path == 4) {
++      if ((PramLength != 16) || (Memory->Pram != MAX_UINTN)) { return FALSE; }
++      Memory->Pram = PramCandidate;
++    }
+   }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset, WindowSize, KeepPacked, ExtraOffset)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, AddonOffset, PolicyOffset,
++                  WindowSize, KeepPacked, Memory)) { return FALSE; }
+   }
+   return TRUE;
+ }
+@@ -445,6 +504,7 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
+ #define EXTRA_GCC_UFS_PAGE    (EXTRA_GCC + 0x77000)
+ #define EXTRA_DWC3_PAGE       0x0a60c000ULL     // DWC3 global registers 0xc100.. and device registers 0xc700..
+ #define EXTRA_UFS_HC          0x01d84000ULL
++#define MEMORY_PLAN_MAX_DMA   8u
+ 
+ STATIC
+ BOOLEAN
+@@ -485,7 +545,7 @@ ExtraRamDmaAdd (UINT64 *Dma, INTN Count, UINT64 Base, UINT64 Bytes)
+   for (Index = 0; Index < Count; Index++) {
+     if ((Dma[2 * Index] == Base) && (Dma[2 * Index + 1] == Bytes)) { return Count; }
+   }
+-  if (Count >= (INTN)DARWIN_EXTRA_RAM_MAX_DMA) { return -1; }
++  if (Count >= (INTN)MEMORY_PLAN_MAX_DMA) { return -1; }
+   Dma[2 * Count] = Base;
+   Dma[2 * Count + 1] = Bytes;
+   return Count + 1;
+@@ -532,55 +592,6 @@ ExtraRamInheritedDma (UINT64 *Dma, INTN Count, BOOLEAN MayMap, BOOLEAN Final)
+   return Count;
+ }
+ 
+-// piano-extra-ram-stage=N (last one wins): absent = stage 1 (today's records), 0 (any all-zero spelling) = no region0 record, a
+-// positive N = MIN (N, DARWIN_EXTRA_RAM_STAGE_CAP). XNU parses the same decimal or 0x-hex number.
+-STATIC
+-UINTN
+-ExtraRamStage (CONST CHAR8 *CommandLine)
+-{
+-  STATIC CONST CHAR8 Key[] = "piano-extra-ram-stage=";
+-  UINTN Stage = DARWIN_EXTRA_RAM_REGION0_STAGE;
+-  for (CONST CHAR8 *Arg = CommandLine; *Arg != '\0'; ) {
+-    CONST CHAR8 *End = Arg;
+-    while (*End != '\0' && *End != ' ' && *End != '\t') { End++; }
+-    if ((UINTN)(End - Arg) > sizeof (Key) - 1 && AsciiStrnCmp (Arg, Key, sizeof (Key) - 1) == 0) {
+-      CONST CHAR8 *Value = Arg + sizeof (Key) - 1;
+-      UINTN Base = 10;
+-      UINTN Number = 0;
+-      if (End - Value > 2 && Value[0] == '0' && (Value[1] == 'x' || Value[1] == 'X')) { Value += 2; Base = 16; }
+-      for (; Value < End; Value++) {
+-        UINTN Digit;
+-        if (*Value >= '0' && *Value <= '9') { Digit = (UINTN)(*Value - '0'); }
+-        else if (Base == 16 && *Value >= 'a' && *Value <= 'f') { Digit = (UINTN)(*Value - 'a' + 10); }
+-        else if (Base == 16 && *Value >= 'A' && *Value <= 'F') { Digit = (UINTN)(*Value - 'A' + 10); }
+-        else { break; }
+-        Number = Number * Base + Digit;
+-        if (Number > DARWIN_EXTRA_RAM_STAGE_CAP) { Number = DARWIN_EXTRA_RAM_STAGE_CAP; }
+-      }
+-      Stage = Number;
+-    }
+-    Arg = (*End == '\0') ? End : End + 1;
+-  }
+-  return Stage;
+-}
+-
+-STATIC
+-DARWIN_EXTRA_DECISION
+-ExtraRamRegion0Decision (CONST DARWIN_EXTRA_ALLOWED *Allowed, EFI_MEMORY_DESCRIPTOR *Map, UINTN Size, UINTN Stride)
+-{
+-  DARWIN_EXTRA_MAP_CHECK Check = {0};
+-  for (UINTN Index = 0; Index + Stride <= Size; Index += Stride) {
+-    EFI_MEMORY_DESCRIPTOR *Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Index);
+-    UINT64 End = Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages);
+-    if (DarwinExtraRamCheckDescriptor (&Check, &Allowed->run, Descriptor->PhysicalStart, End,
+-                                      Descriptor->Type == EfiConventionalMemory, Descriptor->Type == EfiReservedMemoryType)) {
+-      Print (L"DARWINBOOT: extra-ram %a map 0x%lx..0x%lx type=%u\n",
+-             Allowed->name, Descriptor->PhysicalStart, End, Descriptor->Type);
+-    }
+-  }
+-  return DarwinExtraRamDecision (&Check, &Allowed->run);
+-}
+-
+ // End of the run of EfiConventionalMemory that begins at Start: the UEFI map often lists physically
+ // adjacent free ranges as separate descriptors, so extend over every descriptor that continues the run.
+ STATIC
+@@ -657,7 +668,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+ 
+ STATIC
+ EFI_STATUS
+-AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *Address)
++AllocateWindowLegacy (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *Address)
+ {
+   EFI_MEMORY_DESCRIPTOR *Map;
+   EFI_MEMORY_DESCRIPTOR *Descriptor;
+@@ -744,6 +755,144 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
+   return Status;
+ }
+ 
++STATIC
++UINTN
++MemoryPlanMap (CONST EFI_MEMORY_DESCRIPTOR *Map, UINTN Size, UINTN Stride, MEMORY_PLAN_EFI_RANGE *Out)
++{
++  UINTN Count;
++  if ((Map == NULL) || (Stride < sizeof (*Map)) || (Size == 0) || (Size % Stride)) { return 0; }
++  Count = Size / Stride;
++  if (Count > MEMORY_PLAN_MAX_EFI) { return 0; }
++  for (UINTN Index = 0; Index < Count; Index++) {
++    CONST EFI_MEMORY_DESCRIPTOR *D = (CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Index * Stride);
++    if ((D->NumberOfPages == 0) || (D->NumberOfPages > (MAX_UINT64 - D->PhysicalStart) / EFI_PAGE_SIZE)) { return 0; }
++    Out[Index].base = D->PhysicalStart; Out[Index].size = EFI_PAGES_TO_SIZE (D->NumberOfPages);
++    Out[Index].attribute = D->Attribute; Out[Index].type = D->Type; Out[Index].pad = 0;
++  }
++  return (UINTN)Count;
++}
++
++STATIC
++CONST UINT8 *
++MemoryPlanFdt (UINT64 *Address, UINT64 *Bytes)
++{
++  VOID *Hob = GetFirstGuidHob (&gSiliciumEntryArgHobGuid);
++  CONST UINT8 *Fdt;
++  if ((Hob == NULL) || (GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (UINT64))) { return NULL; }
++  *Address = *(CONST UINT64 *)GET_GUID_HOB_DATA (Hob);
++  if ((*Address == 0) || (*Address & 7)) { return NULL; }
++  Fdt = (CONST UINT8 *)(UINTN)*Address;
++  if (mp_be32 (Fdt) != 0xd00dfeedU) { return NULL; }
++  *Bytes = mp_be32 (Fdt + 4);
++  if ((*Bytes < 40) || (*Bytes > MEMORY_PLAN_MAX_FDT) || (*Address > MAX_UINT64 - *Bytes)) { return NULL; }
++  return Fdt;
++}
++
++STATIC
++UINT64
++MemoryPlanUsed (CONST KERNEL *Kernel, UINT64 VirtualBase, UINTN TreeSize, UINTN RamdiskBytes, UINTN TrustCacheSize,
++                UINTN AddonSize, UINTN PolicySize)
++{
++  UINT64 Args = ALIGN_VALUE (Kernel->End - VirtualBase, SIZE_16KB);
++  UINT64 Tree = Args + EFI_PAGE_SIZE;
++  UINT64 Ramdisk = ALIGN_VALUE (Tree + TreeSize, EFI_PAGE_SIZE);
++  UINT64 Trust = Ramdisk + RamdiskBytes;
++  UINT64 Addon = ALIGN_VALUE (Trust + TrustCacheSize, SIZE_16KB);
++  UINT64 Policy = ALIGN_VALUE (Addon + AddonSize, SIZE_16KB);
++  return ALIGN_VALUE (Policy + PolicySize, SIZE_16KB);
++}
++
++STATIC
++EFI_STATUS
++MemoryPlanAllocate (CONST MEMORY_PLAN *Plan, EFI_PHYSICAL_ADDRESS *Address, UINTN *Allocated)
++{
++  EFI_STATUS Status = EFI_SUCCESS;
++  *Allocated = 0; *Address = 0;
++  for (UINTN Index = 0; Index < Plan->high_count; Index++) {
++    EFI_PHYSICAL_ADDRESS Base = Plan->high[Index].base;
++    Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (Plan->high[Index].size), &Base);
++    if (EFI_ERROR (Status)) { break; }
++    (*Allocated)++;
++    Print (L"DARWINBOOT: memory-plan run 0x%lx..0x%lx allocated\n", Base, Base + Plan->high[Index].size);
++  }
++  if (EFI_ERROR (Status)) {
++    for (UINTN Index = 0; Index < *Allocated; Index++) {
++      gBS->FreePages (Plan->high[Index].base, EFI_SIZE_TO_PAGES (Plan->high[Index].size));
++    }
++    *Allocated = 0;
++    return Status;
++  }
++  *Address = Plan->window_base;
++  if (Plan->level == MEMORY_PLAN_LEVEL_L0) {
++    for (UINTN Index = 0; Index < Plan->low_count; Index++) {
++      Print (L"DARWINBOOT: memory-plan outside candidate 0x%lx..0x%lx\n",
++             Plan->low[Index].base, Plan->low[Index].base + Plan->low[Index].size);
++    }
++  }
++  if (Plan->stranded_bytes) { Print (L"DARWINBOOT: memory-plan stranded %lu MiB\n", Plan->stranded_bytes >> 20); }
++  Print (L"DARWINBOOT: memory-plan L%u base 0x%lx window 0x%lx usable 0x%lx excluded %u outside-candidate %lu MiB\n",
++         Plan->level, Plan->window_base, Plan->window_size, Plan->usable, Plan->excluded_count, Plan->outside_bytes >> 20);
++  return EFI_SUCCESS;
++}
++
++STATIC
++BOOLEAN
++MemoryPlanPlaceholderZero (CONST UINT8 *Tree, UINTN Offset, UINTN Bytes)
++{
++  for (UINTN Index = 0; Index < Bytes; Index++) { if (Tree[Offset + Index] != 0) { return FALSE; } }
++  return TRUE;
++}
++
++STATIC
++BOOLEAN
++MemoryPlanAdtValidate (CONST UINT8 *Tree, CONST MEMORY_ADT_OFFSETS *M)
++{
++  if (!M->Present) { return TRUE; }  // L2: old ADT, including one with a legacy piano-extra-ram property.
++  if ((M->Window == MAX_UINTN) || (M->DramBase == MAX_UINTN) || (M->DramSize == MAX_UINTN) ||
++      (M->Banks == MAX_UINTN) || (M->Excluded == MAX_UINTN) || (M->Outside == MAX_UINTN) ||
++      (M->Kept == MAX_UINTN) || (M->Summary == MAX_UINTN) || (M->Pram == MAX_UINTN) ||
++      !MemoryPlanPlaceholderZero (Tree, M->Banks, MEMORY_PLAN_MAX_BANKS * 16) ||
++      !MemoryPlanPlaceholderZero (Tree, M->Excluded, MEMORY_PLAN_MAX_EXCLUDED * 16) ||
++      !MemoryPlanPlaceholderZero (Tree, M->Outside, MEMORY_PLAN_MAX_OUTSIDE * 16) ||
++      !MemoryPlanPlaceholderZero (Tree, M->Kept, MEMORY_PLAN_MAX_KEPT * 16) ||
++      !MemoryPlanPlaceholderZero (Tree, M->Summary, MEMORY_PLAN_SUMMARY_BYTES)) { return FALSE; }
++  return TRUE;
++}
++
++STATIC
++VOID
++MemoryPlanAdtSummary (UINT8 *Tree, CONST MEMORY_ADT_OFFSETS *M, CONST MEMORY_PLAN *Plan)
++{
++  UINT8 Summary[MEMORY_PLAN_SUMMARY_BYTES];
++  MemoryPlanEncodeSummary (Plan, Summary);
++  CopyMem (Tree + M->Summary, Summary, sizeof (Summary));
++}
++
++STATIC
++VOID
++MemoryPlanAdtWrite (UINT8 *Tree, CONST MEMORY_ADT_OFFSETS *M, CONST MEMORY_PLAN *Plan)
++{
++  WriteUnaligned64 ((UINT64 *)(Tree + M->Window), Plan->window_size);
++  WriteUnaligned64 ((UINT64 *)(Tree + M->DramBase), Plan->dram_base);
++  WriteUnaligned64 ((UINT64 *)(Tree + M->DramSize), Plan->dram_size);
++  WriteUnaligned64 ((UINT64 *)(Tree + M->Pram), Plan->pram_base);
++  WriteUnaligned64 ((UINT64 *)(Tree + M->Pram + 8), MEMORY_PLAN_PRAM_SIZE);
++  MemoryPlanEncodeRanges (Plan->banks, Plan->bank_count, MEMORY_PLAN_MAX_BANKS, Tree + M->Banks);
++  MemoryPlanEncodeRanges (Plan->excluded, Plan->excluded_count, MEMORY_PLAN_MAX_EXCLUDED, Tree + M->Excluded);
++  MemoryPlanEncodeRanges (NULL, 0, MEMORY_PLAN_MAX_OUTSIDE, Tree + M->Outside);
++  MemoryPlanEncodeRanges (NULL, 0, MEMORY_PLAN_MAX_KEPT, Tree + M->Kept);
++  MemoryPlanAdtSummary (Tree, M, Plan);
++}
++
++STATIC
++VOID
++MemoryPlanAdtFinalize (UINT8 *Tree, CONST MEMORY_ADT_OFFSETS *M, CONST MEMORY_PLAN *Plan)
++{
++  MemoryPlanEncodeRanges (Plan->outside, Plan->outside_count, MEMORY_PLAN_MAX_OUTSIDE, Tree + M->Outside);
++  MemoryPlanEncodeRanges (Plan->kept, Plan->kept_count, MEMORY_PLAN_MAX_KEPT, Tree + M->Kept);
++  MemoryPlanAdtSummary (Tree, M, Plan);
++}
++
+ STATIC
+ EFI_STATUS
+ EFIAPI
+@@ -786,14 +935,16 @@ Boot (
+   VOID                            *Policies;
+   UINTN                           PolicySize;
+   UINTN                           PolicyOffset;
+-  UINTN                           ExtraOffset;
+-  DARWIN_EXTRA_RUN                ExtraRuns[DARWIN_EXTRA_RAM_MAX_RUNS];
+-  BOOLEAN                         ExtraAllocated[DARWIN_EXTRA_RAM_MAX_RUNS];
+-  UINTN                           ExtraCount;
+-  UINTN                           ExtraIndex;
+-  UINT8                           ExtraProp[DARWIN_EXTRA_RAM_PROP_BYTES];
+-  UINTN                           ExtraStage;
+-  UINT64                          ExtraDma[2 * DARWIN_EXTRA_RAM_MAX_DMA];
++  MEMORY_ADT_OFFSETS              Memory;
++  MEMORY_PLAN                     Plan;
++  MEMORY_PLAN_EFI_RANGE           Uefi[MEMORY_PLAN_MAX_EFI];
++  UINTN                           UefiCount;
++  UINTN                           PlanAllocated;
++  UINT64                          FdtAddress;
++  UINT64                          FdtBytes;
++  CONST UINT8                     *Fdt;
++  UINT64                          VirtualBase;
++  UINT64                          ExtraDma[2 * MEMORY_PLAN_MAX_DMA];
+   INTN                            ExtraDmaCount;
+   UINT64                          PolicyAddress;
+   DARWIN_BOOT_ARGS                *Args;
+@@ -838,9 +989,10 @@ Boot (
+   PolicySize = 0;
+   TreePath = NULL;
+   Map = NULL;
+-  ExtraCount = 0;
+-  ExtraStage = 0;
++  PlanAllocated = 0;
+   ExtraDmaCount = 0;
++  Fdt = NULL;
++  FdtAddress = FdtBytes = 0;
+   Address = 0;
+   Capacity = 0;
+   Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+@@ -873,16 +1025,12 @@ Boot (
+   TrustCacheOffset = MAX_UINTN;
+   AddonOffset = MAX_UINTN;
+   PolicyOffset = MAX_UINTN;
+-  ExtraOffset = MAX_UINTN;
++  MemoryAdtOffsetsInit (&Memory);
+   WindowSize = 0;
+   KeepPacked = FALSE;
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExtraOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+-  // the placeholder must be all zero bytes (DarwinBoot fills it)
+-  if (ExtraOffset != MAX_UINTN) {
+-    for (ExtraIndex = 0; ExtraIndex < DARWIN_EXTRA_RAM_PROP_BYTES; ExtraIndex++) {
+-      if (((UINT8 *)Tree)[ExtraOffset + ExtraIndex] != 0) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+-    }
+-  }
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset,
++                  &WindowSize, &KeepPacked, &Memory) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (!MemoryPlanAdtValidate (Tree, &Memory)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -946,78 +1094,35 @@ Boot (
+   }
+   Status = ReadBootVideo (Video);
+   if (EFI_ERROR (Status)) { goto Fail; }
+-  Status = AllocateWindow (&Kernel, &WindowSize, &Address);
+-  if (EFI_ERROR (Status)) { goto Fail; }
+-  // With a placeholder, reserve whole region1 slabs for GPU and qualify the region0 allow-list.
+-  if (ExtraOffset != MAX_UINTN) {
+-    unsigned Dropped = 0;
+-    UINTN Stage = ExtraRamStage (CommandLine);
+-    ExtraStage = Stage;
++  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
++  VirtualBase = Kernel.Base;
++  if (Memory.Present) {
++    Used = MemoryPlanUsed (&Kernel, Kernel.Base - (Kernel.Base & (BLOCK_SIZE - 1)), TreeSize, RamdiskBytes,
++                           TrustCacheSize, AddonSize, PolicySize);
+     Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+     if (EFI_ERROR (Status)) { goto Fail; }
+-    for (Index = 0; Index + Stride <= MapSize; Index += Stride) {
+-      EFI_MEMORY_DESCRIPTOR *Run = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Index);
+-      if ((Run->Type != EfiConventionalMemory) || (Run->NumberOfPages == 0)) { continue; }
+-      for (UINTN Range = 0; Range < ARRAY_SIZE (DarwinExtraRamRegion1); Range++) {
+-        ExtraCount = DarwinExtraRamAdd (ExtraRuns, (unsigned)ExtraCount, DARWIN_EXTRA_RAM_MAX_GPU_RUNS, Run->PhysicalStart,
+-                                        Run->PhysicalStart + EFI_PAGES_TO_SIZE (Run->NumberOfPages),
+-                                        DarwinExtraRamRegion1[Range][0], MIN (Address, DarwinExtraRamRegion1[Range][1]), &Dropped);
+-      }
+-    }
+-    if (Dropped) { Print (L"DARWINBOOT: extra-ram region1: %u candidates refused at capacity\n", Dropped); }
+-    for (ExtraIndex = 0; ExtraIndex < ExtraCount; ) {
+-      EFI_PHYSICAL_ADDRESS RunBase = ExtraRuns[ExtraIndex].base;
+-      Status = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, EFI_SIZE_TO_PAGES (ExtraRuns[ExtraIndex].size), &RunBase);
+-      if (EFI_ERROR (Status)) {
+-        Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx refused: %r\n", ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size, Status);
+-        CopyMem (&ExtraRuns[ExtraIndex], &ExtraRuns[ExtraIndex + 1], (ExtraCount - ExtraIndex - 1) * sizeof (ExtraRuns[0]));
+-        ExtraCount--;
+-        continue;
+-      }
+-      Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx published: conventional memory reserved\n",
+-             ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size);
+-      ExtraAllocated[ExtraIndex++] = TRUE;
+-    }
+-    for (ExtraIndex = 0; ExtraIndex < ARRAY_SIZE (DarwinExtraRamRegion0); ExtraIndex++) {
+-      CONST DARWIN_EXTRA_ALLOWED *Allowed = &DarwinExtraRamRegion0[ExtraIndex];
+-      EFI_PHYSICAL_ADDRESS RunBase = Allowed->run.base;
+-      if (Allowed->stage == DARWIN_EXTRA_RAM_POST_STAGE) { continue; }   // published from the final map after ExitBootServices
+-      if (Allowed->stage > Stage) {
+-        Print (L"DARWINBOOT: extra-ram %a skipped: stage %u exceeds %u\n", Allowed->name, Allowed->stage, (UINT32)Stage);
+-        continue;
+-      }
+-      Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+-      if (EFI_ERROR (Status)) {
+-        Print (L"DARWINBOOT: extra-ram %a refused: GetMemoryMap %r\n", Allowed->name, Status);
+-        continue;
+-      }
+-      DARWIN_EXTRA_DECISION Decision = ExtraRamRegion0Decision (Allowed, Map, MapSize, Stride);
+-      if (Decision == DarwinExtraRamRefuse) {
+-        Print (L"DARWINBOOT: extra-ram %a refused: incompatible or incomplete UEFI coverage\n", Allowed->name);
+-        continue;
+-      }
+-      if (Decision == DarwinExtraRamReserve) {
+-        Status = gBS->AllocatePages (AllocateAddress, EfiLoaderData, EFI_SIZE_TO_PAGES (Allowed->run.size), &RunBase);
+-        if (EFI_ERROR (Status)) {
+-          Print (L"DARWINBOOT: extra-ram %a refused: AllocatePages %r\n", Allowed->name, Status);
+-          continue;
+-        }
+-      }
+-      Print (L"DARWINBOOT: extra-ram %a bank=%u use=%u 0x%lx+0x%lx published: %a\n", Allowed->name,
+-             Allowed->run.bank, Allowed->run.use, Allowed->run.base, Allowed->run.size,
+-             Decision == DarwinExtraRamReserve ? "conventional memory reserved" : "EfiReservedMemoryType");
+-      ExtraRuns[ExtraCount] = Allowed->run;
+-      ExtraAllocated[ExtraCount++] = (Decision == DarwinExtraRamReserve);
++    UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
++    if (UefiCount == 0) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++    Fdt = MemoryPlanFdt (&FdtAddress, &FdtBytes);
++    MemoryPlanBuild (&Plan, Fdt, Fdt ? FdtBytes : 0, FdtAddress, Uefi, (unsigned int)UefiCount, Used,
++                     Kernel.Base & (BLOCK_SIZE - 1));
++    if (Plan.level == MEMORY_PLAN_LEVEL_REFUSE) {
++      DiagDraw (L"NO WINDOW: no conventional run holds a 3 GiB window", 0);
++      Status = EFI_OUT_OF_RESOURCES; goto Fail;
+     }
+-    Status = EFI_SUCCESS;
+-    Print (L"DARWINBOOT: extra-ram %u runs, %lu MiB outside the window 0x%lx\n", (UINT32)ExtraCount,
+-           DarwinExtraRamTotal (ExtraRuns, (unsigned)ExtraCount) >> 20, Address);
+-    DarwinExtraRamEncode (ExtraRuns, (unsigned)ExtraCount, ExtraProp);
++    Status = MemoryPlanAllocate (&Plan, &Address, &PlanAllocated);
++    if (EFI_ERROR (Status)) { goto Fail; }
++    WindowSize = Plan.window_size;
++    if (Plan.level == MEMORY_PLAN_LEVEL_L0) { VirtualBase = Kernel.Base - (Kernel.Base & (BLOCK_SIZE - 1)); }
++    MemoryPlanAdtWrite (Tree, &Memory, &Plan);
++  } else {
++    // L2: an old ADT + a new FD is exactly the pre-probe request/DarwinWindowFit path. No pool is published.
++    Status = AllocateWindowLegacy (&Kernel, &WindowSize, &Address);
++    if (EFI_ERROR (Status)) { goto Fail; }
+   }
+-  ArgsAddress = ALIGN_VALUE (Address + Kernel.End - Kernel.Base, SIZE_16KB);
++  ArgsAddress = ALIGN_VALUE (Address + Kernel.End - VirtualBase, SIZE_16KB);
+   TreeAddress = ArgsAddress + EFI_PAGE_SIZE;
+   RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, EFI_PAGE_SIZE);
+-  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
+   TrustCacheAddress = RamdiskAddress + RamdiskBytes;
+   AddonAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
+   PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
+@@ -1029,23 +1134,22 @@ Boot (
+   }
+   ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
+   for (Index = 0; Index < Kernel.Count; Index++) {
+-    CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - Kernel.Base),
++    CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - VirtualBase),
+              (UINT8 *)Image + Kernel.Segments[Index].FileOffset, (UINTN)Kernel.Segments[Index].FileSize);
+   }
+   Args = (DARWIN_BOOT_ARGS *)(UINTN)ArgsAddress;
+   Args->Revision = 2;
+   Args->Version = 2;
+-  Args->VirtualBase = Kernel.Base;
++  Args->VirtualBase = VirtualBase;
+   Args->PhysicalBase = Address;
+   Args->MemorySize = WindowSize;
+-  Args->MemorySizeActual = WindowSize;
++  Args->MemorySizeActual = Memory.Present ? Plan.usable : WindowSize;
+   Args->TopOfKernelData = Address + Used;
+   CopyMem (Args->Video, Video, sizeof (Video));
+-  Args->DeviceTree = Kernel.Base + TreeAddress - Address;
++  Args->DeviceTree = VirtualBase + TreeAddress - Address;
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
+-  if (ExtraOffset != MAX_UINTN) { CopyMem ((VOID *)(UINTN)(TreeAddress + ExtraOffset), ExtraProp, sizeof (ExtraProp)); }
+   if (Request->Ramdisk != NULL) {
+     if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
+     else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
+@@ -1074,15 +1178,15 @@ Boot (
+   FreePool (Tree); Tree = NULL;
+   FreePool (TreePath); TreePath = NULL;
+   Root->Close (Root); Root = NULL;
+-  // Stage 3: the inherited DMA as the firmware drivers left it, read (and its pages mapped if needed) before the final map is taken.
+-  if ((ExtraOffset != MAX_UINTN) && (ExtraStage >= DARWIN_EXTRA_RAM_POST_STAGE)) {
++  // The final outside list keeps 0005's inherited-DMA exclusions, read before the final map is taken.
++  if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0)) {
+     ExtraDmaCount = ExtraRamInheritedDma (ExtraDma, 0, TRUE, FALSE);
+-    Print (L"DARWINBOOT: extra-ram stage 3: inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount);
++    Print (L"DARWINBOOT: memory-plan inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount);
+   }
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   DEBUG ((DEBUG_INFO, "DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
+-          Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize));
++          VirtualBase, Address, ArgsAddress, Address + Kernel.Entry - VirtualBase, (UINT64)WindowSize));
+   DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
+           Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));
+   DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\n", CommandLine));
+@@ -1095,14 +1199,14 @@ Boot (
+   //
+   DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
+   DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
+-  DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", Address + Kernel.Entry - Kernel.Base));
++  DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", Address + Kernel.Entry - VirtualBase));
+   DEBUG ((DEBUG_ERROR, "args     pa 0x%lx  window 0x%lx bytes\n", ArgsAddress, (UINT64)WindowSize));
+   DEBUG ((DEBUG_ERROR, "video    base 0x%lx  %lux%lu  row %lu bytes  %lu bpp\n", Video[0], Video[3], Video[4], Video[2], Video[5]));
+   DEBUG ((DEBUG_ERROR, "entry words %08x %08x %08x %08x\n",
+-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base)),
+-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 4)),
+-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 8)),
+-          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - Kernel.Base + 12))));
++          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - VirtualBase)),
++          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - VirtualBase + 4)),
++          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - VirtualBase + 8)),
++          ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Address + Kernel.Entry - VirtualBase + 12))));
+   DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
+   DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
+           READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
+@@ -1117,19 +1221,19 @@ Boot (
+     }
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
+-      // Stage 3 from the map this successful call took: no boot service, no output, ordinary stores into the ADT copy in the window.
+-      if ((ExtraOffset != MAX_UINTN) && (ExtraStage >= DARWIN_EXTRA_RAM_POST_STAGE)) {
++      // No boot service or output below: filter the map this successful call took, publish outside/kept, then enter XNU.
++      if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0)) {
+         ExtraDmaCount = ExtraRamInheritedDma (ExtraDma, ExtraDmaCount, FALSE, TRUE);
+-        ExtraCount = DarwinExtraRamPostEbs ((CONST UINT8 *)Map, MapSize, Stride, DarwinExtraRamRegion0, ARRAY_SIZE (DarwinExtraRamRegion0),
+-                                            ExtraDma, (int)ExtraDmaCount, Address, Address + WindowSize, ExtraRuns, (unsigned)ExtraCount,
+-                                            DARWIN_EXTRA_RAM_MAX_RUNS, NULL);
+-        DarwinExtraRamEncode (ExtraRuns, (unsigned)ExtraCount, (UINT8 *)(UINTN)(TreeAddress + ExtraOffset));
++        UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
++        (VOID)MemoryPlanFinalize (&Plan, Uefi, (unsigned int)UefiCount, (CONST MEMORY_PLAN_RANGE *)ExtraDma,
++                                  (int)ExtraDmaCount);
++        MemoryPlanAdtFinalize ((UINT8 *)(UINTN)TreeAddress, &Memory, &Plan);
+       }
+-      if ((ExtraOffset != MAX_UINTN) && (ExtraStage >= 2) && (ExtraCount != 0)) {
+-        DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4],
+-                          TreeAddress + ExtraOffset, ExtraCount);
++      if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0) && (Plan.outside_count != 0)) {
++        DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, WindowSize, Video[0], Video[2] * Video[4],
++                          TreeAddress + Memory.Outside, Plan.outside_count);
+       }
+-      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
++      DarwinEnter (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, WindowSize, Video[0], Video[2] * Video[4]);
+       CpuDeadLoop ();
+     }
+     if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
+@@ -1145,10 +1249,13 @@ Fail:
+   if (Policies != NULL) { FreePool (Policies); }
+   if (TreePath != NULL) { FreePool (TreePath); }
+   if (Map != NULL) { FreePool (Map); }
+-  if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (WindowSize)); }
+-  for (ExtraIndex = 0; ExtraIndex < ExtraCount; ExtraIndex++) {
+-    if (ExtraAllocated[ExtraIndex]) { gBS->FreePages (ExtraRuns[ExtraIndex].base, EFI_SIZE_TO_PAGES (ExtraRuns[ExtraIndex].size)); }
++  if (PlanAllocated != 0) {
++    for (UINTN Index = 0; Index < PlanAllocated; Index++) {
++      gBS->FreePages (Plan.high[Index].base, EFI_SIZE_TO_PAGES (Plan.high[Index].size));
++    }
++    Address = 0;
+   }
++  if (Address != 0) { gBS->FreePages (Address, EFI_SIZE_TO_PAGES (WindowSize)); }
+   Print (L"DARWINBOOT: boot refused: %r; firmware retained\n", Status);
+   return Status;
+ }
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+index 98a35aa..d89567b 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -14,9 +14,11 @@
+   BootVideo.h
+   DiagFont.h
+   Entry.S
++  MemoryPlan.h
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
++  SiliciumPkg/SiliciumPkg.dec
+   UniXNUPkg/UniXNUPkg.dec
+ 
+ [LibraryClasses]
+@@ -24,6 +26,7 @@
+   BaseMemoryLib
+   DebugLib
+   DxeServicesTableLib
++  HobLib
+   MemoryAllocationLib
+   PrintLib
+   UefiBootServicesTableLib
+@@ -38,3 +41,4 @@
+ 
+ [Guids]
+   gEfiFileInfoGuid
++  gSiliciumEntryArgHobGuid
+diff --git a/DarwinBootPkg/Driver/Entry.S b/DarwinBootPkg/Driver/Entry.S
+index 5db93e8..9d06a8c 100644
+--- a/DarwinBootPkg/Driver/Entry.S
++++ b/DarwinBootPkg/Driver/Entry.S
+@@ -50,11 +50,10 @@ ASM_FUNC(DarwinEnter)
+   isb
+   br x1
+ 
+-// DarwinEnter with the published extra-RAM runs cleaned and invalidated to PoC (firmware/patches/darwinboot/0005).
+-// x0..x5 as DarwinEnter; x6 = the /chosen/piano-extra-ram records in the window (24 bytes each: u64 base, u64 size, u32 bank,
+-// u32 use; 4-byte aligned), x7 = their count. UEFI used these pages cacheable (and ABL loaded the boot image into the Kernel
+-// area); XNU's consumers map them non-cacheable, so a dirty line evicted later would overwrite device data. The runs are done
+-// by PA after the MMU and the data cache are off: no translation is needed, and no cacheable access (stack, data) follows.
++// DarwinEnter with every adopted outside run cleaned and invalidated to PoC (firmware/patches/darwinboot/0006).
++// x0..x5 as DarwinEnter; x6 = /chosen/darwinboot-memory-outside (16-byte u64 base/size pairs), x7 = their count.
++// UEFI used these pages cacheable (and ABL loaded the boot image into the Kernel area); XNU adopts them as ordinary VM
++// pages, so no dirty firmware line may be evicted later. The runs are done by PA after the MMU and data cache are off.
+ // The records are read with 32-bit Device loads (the window was cleaned first). The instruction cache stays on for the loop.
+ ASM_FUNC(DarwinEnterExtra)
+   msr daifset, #15
+@@ -96,7 +95,7 @@ ASM_FUNC(DarwinEnterExtra)
+   ldr w9, [x6, #8]
+   ldr w10, [x6, #12]
+   orr x9, x9, x10, lsl #32
+-  add x6, x6, #24
++  add x6, x6, #16
+   sub x7, x7, #1
+   adds x9, x8, x9
+   b.cs 4b
+diff --git a/DarwinBootPkg/Driver/ExtraRam.h b/DarwinBootPkg/Driver/ExtraRam.h
+deleted file mode 100644
+index f2ee531..0000000
+--- a/DarwinBootPkg/Driver/ExtraRam.h
++++ /dev/null
+@@ -1,284 +0,0 @@
+-// SPDX-License-Identifier: BSD-2-Clause-Patent
+-#ifndef DARWINBOOT_EXTRA_RAM_H
+-#define DARWINBOOT_EXTRA_RAM_H
+-
+-// /chosen/piano-extra-ram: 16 little-endian records, each {u64 base, u64 size, u32 bank, u32 use}.
+-// Unused records are zero. An unpatched FD leaves the entire placeholder zero.
+-#define DARWIN_EXTRA_RAM_MAX_RUNS     16u
+-#define DARWIN_EXTRA_RAM_MAX_GPU_RUNS 8u
+-#define DARWIN_EXTRA_RAM_RECORD_BYTES 24u
+-#define DARWIN_EXTRA_RAM_PROP_BYTES   (DARWIN_EXTRA_RAM_MAX_RUNS * DARWIN_EXTRA_RAM_RECORD_BYTES)
+-#define DARWIN_EXTRA_RAM_SLAB         0x200000ULL
+-#define DARWIN_EXTRA_RAM_REGION0_STAGE 1u
+-// The highest stage this firmware publishes (piano-extra-ram-stage=N is clamped to it; no argument = stage 1 as before).
+-// Stage 2: the CMA block (pre-ExitBootServices, conventional memory reserved). Stage 3: the post-ExitBootServices class below.
+-#define DARWIN_EXTRA_RAM_STAGE_CAP    3u
+-// Stage 3: whole slabs of the stage-3 rows taken from the FINAL EFI map of the boot (after a successful ExitBootServices).
+-#define DARWIN_EXTRA_RAM_POST_STAGE   3u
+-#define DARWIN_EXTRA_RAM_MAX_DMA      8u          // inherited DMA ranges read from the controllers (pairs base, bytes)
+-#define DARWIN_EXTRA_RAM_MAX_POST     64u         // stage-3 run candidates before the record budget
+-#define DARWIN_EXTRA_RAM_DESC_BYTES   40u         // EFI_MEMORY_DESCRIPTOR (Type u32, pad, Physical, Virtual, Pages, Attribute)
+-#define DARWIN_EXTRA_RAM_RUNTIME      0x8000000000000000ULL   // EFI_MEMORY_RUNTIME
+-// pianoPkg MemoryMapLib "Kernel": EfiReservedMemoryType for the whole boot (ABL's load area); a type-0 descriptor qualifies only here.
+-#define DARWIN_EXTRA_RAM_KERNEL_BASE  0xa8000000ULL
+-#define DARWIN_EXTRA_RAM_KERNEL_END   0xb8000000ULL
+-// pianoPkg MemoryMapLib "DXE_Heap" + "Piano_Log": the only memory of the stage-3 rows UEFI's allocator hands out, so the only place
+-// a live DMA buffer of a firmware driver can be. Without a readable inherited-DMA list no slab here is published.
+-#define DARWIN_EXTRA_RAM_HEAP_BASE    0xbd930000ULL
+-#define DARWIN_EXTRA_RAM_HEAP_END     0xd8000000ULL
+-
+-typedef struct {
+-  unsigned long long base, size;
+-  unsigned bank, use;
+-} DARWIN_EXTRA_RUN;
+-
+-typedef struct {
+-  DARWIN_EXTRA_RUN run;
+-  unsigned stage;
+-  const char *name;
+-} DARWIN_EXTRA_ALLOWED;
+-
+-// The region0 rows mirror region0-allow.json. The region1 bounds mirror PianoExtraRam.h.
+-static const DARWIN_EXTRA_ALLOWED DarwinExtraRamRegion0[] = {
+-  {{0x89e00000ULL, 0x11200000ULL, 0, 3}, 1, "modem"},
+-  {{0x9ee00000ULL, 0x4600000ULL, 0, 2}, 1, "pil-tail"},
+-  {{0xe3800000ULL, 0x10000000ULL, 0, 0}, 2, "cma-block"},
+-  // Stage 3 (post-ExitBootServices): the UEFI FD + Kernel load area and the DXE heap; "dxe-video" is video's share (modem 274 +
+-  // CMA 256 + 154 = 684 MiB), the rest is the second GPU pool. Not reserved before ExitBootServices: published from the final map.
+-  {{0xa7000000ULL, 0x11000000ULL, 0, 1}, 3, "fd-kernel"},
+-  {{0xbda00000ULL, 0x9a00000ULL, 0, 3}, 3, "dxe-video"},
+-  {{0xc7400000ULL, 0xda00000ULL, 0, 1}, 3, "dxe-gpu"},
+-  {{0xd5200000ULL, 0x2c00000ULL, 0, 1}, 3, "dxe-tail"},
+-};
+-
+-static const unsigned long long DarwinExtraRamRegion1[][2] = {
+-  {0x880000000ULL, 0x8af6fd000ULL},
+-  {0x8b0000000ULL, 0x8b5500000ULL},
+-  {0x8b5700000ULL, 0x8b7500000ULL},
+-};
+-
+-// Add a conventional range clipped to one region1 span and shrunk to whole slabs.
+-// UEFI may split a run into adjacent descriptors. Merge touching runs, keeping the list sorted.
+-static inline unsigned DarwinExtraRamAdd(DARWIN_EXTRA_RUN *runs, unsigned count, unsigned max, unsigned long long start,
+-                                         unsigned long long end, unsigned long long floor, unsigned long long limit,
+-                                         unsigned *dropped) {
+-  unsigned i, j;
+-  if (start < floor) { start = floor; }
+-  if (end > limit) { end = limit; }
+-  if (end <= start) { return count; }
+-  start = (start + DARWIN_EXTRA_RAM_SLAB - 1) & ~(DARWIN_EXTRA_RAM_SLAB - 1);
+-  end &= ~(DARWIN_EXTRA_RAM_SLAB - 1);
+-  if (end <= start) { return count; }
+-  for (i = 0; i < count; ) {
+-    unsigned long long b = runs[i].base, e = runs[i].base + runs[i].size;
+-    if (start <= e && b <= end) {
+-      if (b < start) { start = b; }
+-      if (e > end) { end = e; }
+-      for (j = i + 1; j < count; j++) { runs[j - 1] = runs[j]; }
+-      count--;
+-      continue;
+-    }
+-    i++;
+-  }
+-  if (count >= max) { ++*dropped; return count; }
+-  for (i = count; i > 0 && runs[i - 1].base > start; i--) { runs[i] = runs[i - 1]; }
+-  runs[i] = (DARWIN_EXTRA_RUN){start, end - start, 1, 1};
+-  return count + 1;
+-}
+-
+-typedef enum {
+-  DarwinExtraRamRefuse, DarwinExtraRamReserve, DarwinExtraRamReserved
+-} DARWIN_EXTRA_DECISION;
+-
+-typedef struct {
+-  unsigned long long conventional;
+-  unsigned wholeReserved, incompatible;
+-} DARWIN_EXTRA_MAP_CHECK;
+-
+-// UEFI descriptors are disjoint. Only one wholly covering reserved descriptor or complete conventional
+-// coverage qualifies. In particular, a hole or a mix of reserved and conventional memory fails.
+-static inline int DarwinExtraRamCheckDescriptor(DARWIN_EXTRA_MAP_CHECK *check, const DARWIN_EXTRA_RUN *run,
+-                                                 unsigned long long base, unsigned long long end,
+-                                                 unsigned conventional, unsigned reserved) {
+-  unsigned long long limit = run->base + run->size;
+-  if (base >= end || base >= limit || end <= run->base) { return 0; }
+-  if (conventional) {
+-    check->conventional += (end < limit ? end : limit) - (base > run->base ? base : run->base);
+-  } else if (reserved && base <= run->base && end >= limit) {
+-    check->wholeReserved = 1;
+-  } else {
+-    check->incompatible = 1;
+-  }
+-  return 1;
+-}
+-
+-static inline DARWIN_EXTRA_DECISION DarwinExtraRamDecision(const DARWIN_EXTRA_MAP_CHECK *check,
+-                                                           const DARWIN_EXTRA_RUN *run) {
+-  if (!check->incompatible) {
+-    if (check->wholeReserved && !check->conventional) { return DarwinExtraRamReserved; }
+-    if (!check->wholeReserved && check->conventional == run->size) { return DarwinExtraRamReserve; }
+-  }
+-  return DarwinExtraRamRefuse;
+-}
+-
+-static inline unsigned long long DarwinExtraRamTotal(const DARWIN_EXTRA_RUN *runs, unsigned count) {
+-  unsigned long long t = 0; unsigned i;
+-  for (i = 0; i < count; i++) { t += runs[i].size; }
+-  return t;
+-}
+-
+-static inline void DarwinExtraRamPut(unsigned char *p, unsigned long long v, unsigned bytes) {
+-  unsigned i;
+-  for (i = 0; i < bytes; i++) { p[i] = (unsigned char)(v >> (8 * i)); }
+-}
+-
+-static inline void DarwinExtraRamEncode(const DARWIN_EXTRA_RUN *runs, unsigned count, unsigned char *out) {
+-  unsigned i;
+-  for (i = 0; i < DARWIN_EXTRA_RAM_PROP_BYTES; i++) { out[i] = 0; }
+-  for (i = 0; i < count && i < DARWIN_EXTRA_RAM_MAX_RUNS; i++) {
+-    unsigned char *record = out + DARWIN_EXTRA_RAM_RECORD_BYTES * i;
+-    DarwinExtraRamPut(record, runs[i].base, 8);
+-    DarwinExtraRamPut(record + 8, runs[i].size, 8);
+-    DarwinExtraRamPut(record + 16, runs[i].bank, 4);
+-    DarwinExtraRamPut(record + 20, runs[i].use, 4);
+-  }
+-}
+-
+-// ------------------------------------------------------------------------------------------------ stage 3 (post-ExitBootServices)
+-// Pure: no allocation, no boot service, no output. It runs after a successful ExitBootServices on the map that call took.
+-
+-typedef struct {
+-  unsigned slabs, published, runs, dropped;               // slabs looked at / qualifying, records added, records over the budget
+-  unsigned window, dma, heapUnknown, gap, runtime, type;  // slabs left out, by the first reason
+-  unsigned malformed;                                     // 1: the map was refused whole (no stage-3 record)
+-} DARWIN_EXTRA_POST_STATS;
+-
+-static inline unsigned long long DarwinExtraRamGet(const unsigned char *p, unsigned bytes) {
+-  unsigned long long v = 0; unsigned i;
+-  for (i = 0; i < bytes; i++) { v |= (unsigned long long)p[i] << (8 * i); }
+-  return v;
+-}
+-
+-// One descriptor as [start, end), type, attribute; 0 when it is unusable (unaligned, empty, or wrapping).
+-static inline int DarwinExtraRamDesc(const unsigned char *d, unsigned long long *start, unsigned long long *end, unsigned *type,
+-                                     unsigned long long *attr) {
+-  unsigned long long pages = DarwinExtraRamGet(d + 24, 8);
+-  *type = (unsigned)DarwinExtraRamGet(d, 4);
+-  *start = DarwinExtraRamGet(d + 8, 8);
+-  *attr = DarwinExtraRamGet(d + 32, 8);
+-  if ((*start & 0xfffULL) || pages == 0 || pages > (1ULL << 40)) { return 0; }
+-  *end = *start + (pages << 12);
+-  return *end > *start;
+-}
+-
+-// The whole map: a stride that holds a descriptor, a size that is a whole number of strides, every descriptor usable and no two
+-// overlapping. Anything else refuses stage 3 for the boot (fail closed).
+-static inline int DarwinExtraRamMapValid(const unsigned char *map, unsigned long long size, unsigned long long stride) {
+-  unsigned long long i, j, s1, e1, s2, e2, a;
+-  unsigned t;
+-  if (!map || stride < DARWIN_EXTRA_RAM_DESC_BYTES || (stride & 7) || size == 0 || size % stride || size / stride > 4096) { return 0; }
+-  for (i = 0; i < size; i += stride) {
+-    if (!DarwinExtraRamDesc(map + i, &s1, &e1, &t, &a)) { return 0; }
+-    for (j = i + stride; j < size; j += stride) {
+-      if (!DarwinExtraRamDesc(map + j, &s2, &e2, &t, &a)) { return 0; }
+-      if (s1 < e2 && s2 < e1) { return 0; }
+-    }
+-  }
+-  return 1;
+-}
+-
+-static inline int DarwinExtraRamOverlaps(unsigned long long b1, unsigned long long e1, unsigned long long b2, unsigned long long e2) {
+-  return b1 < e2 && b2 < e1;
+-}
+-
+-// 0 = the slab qualifies, otherwise the reason (1 window, 2 dma, 3 heap without a DMA list, 4 gap, 5 runtime, 6 type).
+-// A slab qualifies when descriptors of types 1/2/3/4/7 without EFI_MEMORY_RUNTIME cover all of it, or one type-0 descriptor does
+-// inside the Kernel load area; it lies outside the XNU window and holds no inherited-DMA byte.
+-static inline unsigned DarwinExtraRamSlab(const unsigned char *map, unsigned long long size, unsigned long long stride,
+-                                          unsigned long long base, const unsigned long long *dma, int dmaCount,
+-                                          unsigned long long winBase, unsigned long long winEnd) {
+-  const unsigned long long end = base + DARWIN_EXTRA_RAM_SLAB;
+-  unsigned long long i, covered = 0, s, e, a;
+-  unsigned t, cover = 0, reserved = 0;
+-  int k;
+-  if (DarwinExtraRamOverlaps(base, end, winBase, winEnd)) { return 1; }
+-  if (dmaCount < 0) {
+-    if (DarwinExtraRamOverlaps(base, end, DARWIN_EXTRA_RAM_HEAP_BASE, DARWIN_EXTRA_RAM_HEAP_END)) { return 3; }
+-  } else {
+-    for (k = 0; k < dmaCount; k++) {
+-      unsigned long long db = dma[2 * k], de = dma[2 * k] + (dma[2 * k + 1] ? dma[2 * k + 1] : 1);
+-      if (de < db) { de = ~0ULL; }
+-      if (DarwinExtraRamOverlaps(base, end, db, de)) { return 2; }
+-    }
+-  }
+-  for (i = 0; i < size; i += stride) {
+-    if (!DarwinExtraRamDesc(map + i, &s, &e, &t, &a) || !DarwinExtraRamOverlaps(base, end, s, e)) { continue; }
+-    covered += (e < end ? e : end) - (s > base ? s : base);
+-    cover++;
+-    if (a & DARWIN_EXTRA_RAM_RUNTIME) { return 5; }
+-    if (t == 0) { reserved = 1; }
+-    else if (t != 1 && t != 2 && t != 3 && t != 4 && t != 7) { return 6; }
+-  }
+-  if (covered != DARWIN_EXTRA_RAM_SLAB) { return 4; }
+-  if (reserved && (cover != 1 || base < DARWIN_EXTRA_RAM_KERNEL_BASE || end > DARWIN_EXTRA_RAM_KERNEL_END)) { return 6; }
+-  return 0;
+-}
+-
+-// Append the stage-3 records to runs[0..count) (the pre-ExitBootServices records, already packed) and return the new count.
+-// Rows of stage 3 in table order; one record per maximal run of qualifying slabs within a row, with the row's use, bank 0.
+-// dma: dmaCount pairs {base, bytes} of inherited DMA (DWC3 event buffer, UFS lists); dmaCount < 0 = unknown, then no slab of the
+-// DXE heap is published. Over the budget (max) the smallest GPU (use 1) records go first; a video record is never dropped for
+-// a GPU one (only when nothing else is left, from the end).
+-static inline unsigned DarwinExtraRamPostEbs(const unsigned char *map, unsigned long long size, unsigned long long stride,
+-                                             const DARWIN_EXTRA_ALLOWED *rows, unsigned nRows, const unsigned long long *dma,
+-                                             int dmaCount, unsigned long long winBase, unsigned long long winEnd,
+-                                             DARWIN_EXTRA_RUN *runs, unsigned count, unsigned max, DARWIN_EXTRA_POST_STATS *stats) {
+-  DARWIN_EXTRA_RUN post[DARWIN_EXTRA_RAM_MAX_POST];
+-  DARWIN_EXTRA_POST_STATS local;
+-  unsigned n = 0, r, i;
+-  if (!stats) { stats = &local; }
+-  { unsigned char *z = (unsigned char *)stats; for (i = 0; i < sizeof *stats; i++) { z[i] = 0; } }
+-  if (max > DARWIN_EXTRA_RAM_MAX_RUNS) { max = DARWIN_EXTRA_RAM_MAX_RUNS; }
+-  if (count >= max) { return count; }
+-  if (dmaCount > (int)DARWIN_EXTRA_RAM_MAX_DMA) { dmaCount = -1; }
+-  if (!DarwinExtraRamMapValid(map, size, stride)) { stats->malformed = 1; return count; }
+-  for (r = 0; r < nRows; r++) {
+-    const DARWIN_EXTRA_RUN *row = &rows[r].run;
+-    unsigned long long pa, open = 0, len = 0;
+-    if (rows[r].stage != DARWIN_EXTRA_RAM_POST_STAGE || row->bank != 0 || (row->base | row->size) % DARWIN_EXTRA_RAM_SLAB) { continue; }
+-    for (pa = row->base; pa < row->base + row->size; pa += DARWIN_EXTRA_RAM_SLAB) {
+-      unsigned why = DarwinExtraRamSlab(map, size, stride, pa, dma, dmaCount, winBase, winEnd);
+-      stats->slabs++;
+-      if (why == 0) {
+-        stats->published++;
+-        if (!len) { open = pa; }
+-        len += DARWIN_EXTRA_RAM_SLAB;
+-        if (pa + DARWIN_EXTRA_RAM_SLAB < row->base + row->size) { continue; }
+-      } else if (why == 1) { stats->window++; }
+-      else if (why == 2) { stats->dma++; }
+-      else if (why == 3) { stats->heapUnknown++; }
+-      else if (why == 4) { stats->gap++; }
+-      else if (why == 5) { stats->runtime++; }
+-      else { stats->type++; }
+-      if (len) {
+-        if (n < DARWIN_EXTRA_RAM_MAX_POST) { post[n++] = (DARWIN_EXTRA_RUN){open, len, 0, row->use}; }
+-        else { stats->dropped++; }
+-        len = 0;
+-      }
+-    }
+-  }
+-  while (count + n > max) {
+-    unsigned victim = n;
+-    for (i = 0; i < n; i++) {
+-      if (post[i].use == 1 && (victim == n || post[i].size < post[victim].size)) { victim = i; }
+-    }
+-    if (victim == n) { victim = n - 1; }
+-    for (i = victim + 1; i < n; i++) { post[i - 1] = post[i]; }
+-    n--;
+-    stats->dropped++;
+-  }
+-  for (i = 0; i < n; i++) { runs[count++] = post[i]; }
+-  stats->runs = n;
+-  return count;
+-}
+-#endif
+diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
+new file mode 100644
+index 0000000..5445380
+--- /dev/null
++++ b/DarwinBootPkg/Driver/MemoryPlan.h
+@@ -0,0 +1,641 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef DARWINBOOT_MEMORY_PLAN_H
++#define DARWINBOOT_MEMORY_PLAN_H
++
++// A boot-time, per-unit memory plan. This header deliberately has no EDK2 or libc dependency: the production FDT parser,
++// range arithmetic and final-map filter are also the host test implementation. Ranges are [base, base + size).
++
++#define MEMORY_PLAN_VERSION             1u
++#define MEMORY_PLAN_LEVEL_L0            0u
++#define MEMORY_PLAN_LEVEL_L1            1u
++#define MEMORY_PLAN_LEVEL_REFUSE        255u
++#define MEMORY_PLAN_PAGE                0x1000ULL
++#define MEMORY_PLAN_BLOCK               0x200000ULL
++#define MEMORY_PLAN_4G                  0x100000000ULL
++#define MEMORY_PLAN_SAFE_BASE           0x8c0000000ULL
++#define MEMORY_PLAN_MIN_WINDOW          0xc0000000ULL       // 3 GiB
++#define MEMORY_PLAN_PRAM_SIZE           0x100000ULL
++#define MEMORY_PLAN_TOP_HEADROOM        0x400000ULL         // /pram plus the old block-offset guard
++#define MEMORY_PLAN_EXCLUDED_RESERVE(S) (((S) / 64ULL) > 0x2000000ULL ? ((S) / 64ULL) : 0x2000000ULL)
++#define MEMORY_PLAN_MAX_BANKS           16u
++#define MEMORY_PLAN_MAX_HIGH            17u                 // at most 16 excluded holes
++#define MEMORY_PLAN_MAX_EXCLUDED        16u
++#define MEMORY_PLAN_MAX_OUTSIDE         128u
++#define MEMORY_PLAN_MAX_KEPT            16u
++#define MEMORY_PLAN_MAX_EFI             512u
++#define MEMORY_PLAN_MAX_FDT_RANGES      192u
++#define MEMORY_PLAN_MAX_FDT             0x1000000ULL
++#define MEMORY_PLAN_SUMMARY_BYTES       80u
++#define MEMORY_PLAN_EFI_RUNTIME         0x8000000000000000ULL
++
++// Reason for an L1 fallback (zero is L0, or an L1 caused only by a missing FDT).
++#define MEMORY_PLAN_REASON_NONE         0u
++#define MEMORY_PLAN_REASON_NO_FDT       1u
++#define MEMORY_PLAN_REASON_BAD_FDT      2u
++#define MEMORY_PLAN_REASON_FDT_OUTSIDE  3u
++#define MEMORY_PLAN_REASON_BANKS        4u
++#define MEMORY_PLAN_REASON_GRANT_BANK   5u
++#define MEMORY_PLAN_REASON_GRANT_EFI    6u
++#define MEMORY_PLAN_REASON_CAPACITY     7u
++#define MEMORY_PLAN_REASON_PLACEMENT    8u
++#define MEMORY_PLAN_REASON_ALIGNMENT    9u
++#define MEMORY_PLAN_REASON_MAP          10u
++
++typedef unsigned long long MEMORY_PLAN_U64;
++
++typedef struct {
++  MEMORY_PLAN_U64 base;
++  MEMORY_PLAN_U64 size;
++} MEMORY_PLAN_RANGE;
++
++typedef struct {
++  MEMORY_PLAN_U64 base;
++  MEMORY_PLAN_U64 size;
++  MEMORY_PLAN_U64 attribute;
++  unsigned int type;
++  unsigned int pad;
++} MEMORY_PLAN_EFI_RANGE;
++
++typedef struct {
++  MEMORY_PLAN_U64 window_base;
++  MEMORY_PLAN_U64 window_size;       // boot_args MemorySize; MAIN less 4 MiB
++  MEMORY_PLAN_U64 main_end;          // the first byte above MAIN (before the 4 MiB headroom)
++  MEMORY_PLAN_U64 pram_base;
++  MEMORY_PLAN_U64 dram_base;
++  MEMORY_PLAN_U64 dram_size;         // sum of DDR banks, not the address-space span
++  MEMORY_PLAN_U64 usable;            // boot_args MemorySizeActual: window_size less excluded bytes
++  MEMORY_PLAN_U64 granted_bytes;
++  MEMORY_PLAN_U64 held_bytes;
++  MEMORY_PLAN_U64 outside_bytes;     // candidate before EBS; adopted bytes after a successful finalization
++  MEMORY_PLAN_U64 stranded_bytes;    // lower high runs left out by the kernel-placement rule
++  MEMORY_PLAN_U64 fdt_bytes;
++  unsigned int level;
++  unsigned int reason;
++  unsigned int bank_count;
++  unsigned int excluded_count;
++  unsigned int low_count;
++  unsigned int outside_count;
++  unsigned int kept_count;
++  unsigned int high_count;
++  MEMORY_PLAN_RANGE banks[MEMORY_PLAN_MAX_BANKS];
++  MEMORY_PLAN_RANGE excluded[MEMORY_PLAN_MAX_EXCLUDED];
++  MEMORY_PLAN_RANGE low[MEMORY_PLAN_MAX_OUTSIDE];       // phase-A candidates, kept for phase B
++  MEMORY_PLAN_RANGE outside[MEMORY_PLAN_MAX_OUTSIDE];   // phase-B final-map and inherited-DMA result
++  MEMORY_PLAN_RANGE kept[MEMORY_PLAN_MAX_KEPT];         // inherited DMA inside a candidate run
++  MEMORY_PLAN_RANGE high[MEMORY_PLAN_MAX_HIGH];         // allocatable runs inside the window
++} MEMORY_PLAN;
++
++typedef struct {
++  MEMORY_PLAN_RANGE banks[MEMORY_PLAN_MAX_BANKS];
++  MEMORY_PLAN_RANGE granted[MEMORY_PLAN_MAX_FDT_RANGES];
++  MEMORY_PLAN_RANGE held[MEMORY_PLAN_MAX_FDT_RANGES];
++  MEMORY_PLAN_RANGE free[MEMORY_PLAN_MAX_FDT_RANGES];
++  MEMORY_PLAN_RANGE high[64];
++  MEMORY_PLAN_RANGE conventional[MEMORY_PLAN_MAX_EFI];
++  unsigned int bank_count, granted_count, held_count, free_count, high_count, conventional_count;
++} MEMORY_PLAN_WORK;
++
++static inline unsigned long long mp_min(unsigned long long a, unsigned long long b) { return a < b ? a : b; }
++static inline unsigned long long mp_max(unsigned long long a, unsigned long long b) { return a > b ? a : b; }
++static inline int mp_overlap(MEMORY_PLAN_RANGE a, MEMORY_PLAN_RANGE b) {
++  return a.base < b.base + b.size && b.base < a.base + a.size;
++}
++static inline int mp_range(MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size, MEMORY_PLAN_RANGE *out) {
++  if (!size || base > ~0ULL - size) { return 0; }
++  out->base = base; out->size = size;
++  return 1;
++}
++static inline int mp_add(MEMORY_PLAN_RANGE *rows, unsigned int *count, unsigned int cap,
++                         MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size) {
++  MEMORY_PLAN_RANGE r;
++  if (!size) { return 1; }
++  if (!mp_range(base, size, &r) || *count >= cap) { return 0; }
++  rows[(*count)++] = r;
++  return 1;
++}
++static inline void mp_zero(void *ptr, unsigned long long bytes) {
++  unsigned char *p = (unsigned char *)ptr;
++  for (unsigned long long i = 0; i < bytes; ++i) { p[i] = 0; }
++}
++static inline void mp_copy(void *dst, const void *src, unsigned long long bytes) {
++  unsigned char *d = (unsigned char *)dst; const unsigned char *s = (const unsigned char *)src;
++  for (unsigned long long i = 0; i < bytes; ++i) { d[i] = s[i]; }
++}
++static inline MEMORY_PLAN_U64 mp_sum(const MEMORY_PLAN_RANGE *rows, unsigned int count) {
++  MEMORY_PLAN_U64 total = 0;
++  for (unsigned int i = 0; i < count; ++i) { total += rows[i].size; }
++  return total;
++}
++
++// Sort and merge overlapping or touching ranges. Every input must be nonempty and nonwrapping.
++static inline int mp_normalize(MEMORY_PLAN_RANGE *rows, unsigned int *count) {
++  unsigned int n = *count;
++  for (unsigned int i = 0; i < n; ++i) {
++    if (!rows[i].size || rows[i].base > ~0ULL - rows[i].size) { return 0; }
++    for (unsigned int j = i; j > 0 && rows[j - 1].base > rows[j].base; --j) {
++      MEMORY_PLAN_RANGE t = rows[j]; rows[j] = rows[j - 1]; rows[j - 1] = t;
++    }
++  }
++  unsigned int out = 0;
++  for (unsigned int i = 0; i < n; ++i) {
++    if (out && rows[i].base <= rows[out - 1].base + rows[out - 1].size) {
++      MEMORY_PLAN_U64 end = mp_max(rows[out - 1].base + rows[out - 1].size, rows[i].base + rows[i].size);
++      rows[out - 1].size = end - rows[out - 1].base;
++    } else {
++      rows[out++] = rows[i];
++    }
++  }
++  *count = out;
++  return 1;
++}
++
++static inline int mp_sort_banks(MEMORY_PLAN_RANGE *rows, unsigned int count) {
++  if (!count) { return 0; }
++  for (unsigned int i = 0; i < count; ++i) {
++    if (!rows[i].size || rows[i].base > ~0ULL - rows[i].size) { return 0; }
++    for (unsigned int j = i; j > 0 && rows[j - 1].base > rows[j].base; --j) {
++      MEMORY_PLAN_RANGE t = rows[j]; rows[j] = rows[j - 1]; rows[j - 1] = t;
++    }
++    if (i && rows[i - 1].base + rows[i - 1].size > rows[i].base) { return 0; }
++  }
++  return 1;
++}
++
++static inline int mp_append(MEMORY_PLAN_RANGE *out, unsigned int *count, unsigned int cap,
++                            MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 end) {
++  return end <= base || mp_add(out, count, cap, base, end - base);
++}
++
++// out = left - right. Both inputs are sorted and merged; output capacity failure is never truncated.
++static inline int mp_subtract(MEMORY_PLAN_RANGE *out, unsigned int *out_count, unsigned int cap,
++                              const MEMORY_PLAN_RANGE *left, unsigned int left_count,
++                              const MEMORY_PLAN_RANGE *right, unsigned int right_count) {
++  *out_count = 0;
++  for (unsigned int i = 0; i < left_count; ++i) {
++    MEMORY_PLAN_U64 cursor = left[i].base, end = left[i].base + left[i].size;
++    for (unsigned int j = 0; j < right_count && right[j].base < end; ++j) {
++      MEMORY_PLAN_U64 rb = right[j].base, re = right[j].base + right[j].size;
++      if (re <= cursor) { continue; }
++      if (rb > cursor && !mp_append(out, out_count, cap, cursor, mp_min(rb, end))) { return 0; }
++      if (re > cursor) { cursor = re; }
++      if (cursor >= end) { break; }
++    }
++    if (cursor < end && !mp_append(out, out_count, cap, cursor, end)) { return 0; }
++  }
++  return 1;
++}
++
++static inline int mp_intersect(MEMORY_PLAN_RANGE *out, unsigned int *out_count, unsigned int cap,
++                               const MEMORY_PLAN_RANGE *left, unsigned int left_count,
++                               const MEMORY_PLAN_RANGE *right, unsigned int right_count) {
++  *out_count = 0;
++  for (unsigned int i = 0; i < left_count; ++i) {
++    MEMORY_PLAN_U64 le = left[i].base + left[i].size;
++    for (unsigned int j = 0; j < right_count; ++j) {
++      MEMORY_PLAN_U64 re = right[j].base + right[j].size;
++      MEMORY_PLAN_U64 b = mp_max(left[i].base, right[j].base), e = mp_min(le, re);
++      if (b < e && !mp_add(out, out_count, cap, b, e - b)) { return 0; }
++    }
++  }
++  return mp_normalize(out, out_count);
++}
++
++// UEFI memory types which describe DRAM (not MMIO, port space or unusable memory).
++static inline int mp_efi_ram(unsigned int type) {
++  return type <= 7u || type == 9u || type == 10u || type == 14u || type == 15u;
++}
++static inline int mp_efi_reclaimable(const MEMORY_PLAN_EFI_RANGE *d) {
++  return !(d->attribute & MEMORY_PLAN_EFI_RUNTIME) &&
++         (d->type == 1u || d->type == 2u || d->type == 3u || d->type == 4u || d->type == 7u);
++}
++static inline int mp_map_valid(const MEMORY_PLAN_EFI_RANGE *map, unsigned int count) {
++  if (!map || !count || count > MEMORY_PLAN_MAX_EFI) { return 0; }
++  for (unsigned int i = 0; i < count; ++i) {
++    if (!map[i].size || (map[i].base & (MEMORY_PLAN_PAGE - 1)) || (map[i].size & (MEMORY_PLAN_PAGE - 1)) ||
++        map[i].base > ~0ULL - map[i].size) { return 0; }
++    for (unsigned int j = i + 1; j < count; ++j) {
++      MEMORY_PLAN_RANGE a = {map[i].base, map[i].size}, b = {map[j].base, map[j].size};
++      if (mp_overlap(a, b)) { return 0; }
++    }
++  }
++  return 1;
++}
++
++// Prove [base,end) is covered by descriptors accepted by predicate, without assuming descriptor order.
++static inline int mp_covered_by(MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size,
++                                const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, int conventional_only) {
++  MEMORY_PLAN_U64 cursor = base, end = base + size;
++  while (cursor < end) {
++    MEMORY_PLAN_U64 next = cursor;
++    for (unsigned int i = 0; i < count; ++i) {
++      MEMORY_PLAN_U64 de = map[i].base + map[i].size;
++      int accepted = conventional_only ? (map[i].type == 7u && !(map[i].attribute & MEMORY_PLAN_EFI_RUNTIME))
++                                       : mp_efi_ram(map[i].type);
++      if (accepted && map[i].base <= cursor && de > cursor) { next = mp_max(next, de); }
++    }
++    if (next == cursor) { return 0; }
++    cursor = next;
++  }
++  return 1;
++}
++
++static inline int mp_inside_banks(MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size,
++                                  const MEMORY_PLAN_RANGE *banks, unsigned int count) {
++  MEMORY_PLAN_U64 cursor = base, end = base + size;
++  while (cursor < end) {
++    MEMORY_PLAN_U64 next = cursor;
++    for (unsigned int i = 0; i < count; ++i) {
++      MEMORY_PLAN_U64 be = banks[i].base + banks[i].size;
++      if (banks[i].base <= cursor && be > cursor) { next = mp_max(next, be); }
++    }
++    if (next == cursor) { return 0; }
++    cursor = next;
++  }
++  return 1;
++}
++
++static inline unsigned int mp_be32(const unsigned char *p) {
++  return ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) | ((unsigned int)p[2] << 8) | p[3];
++}
++static inline MEMORY_PLAN_U64 mp_be64(const unsigned char *p) {
++  return ((MEMORY_PLAN_U64)mp_be32(p) << 32) | mp_be32(p + 4);
++}
++static inline int mp_string(const unsigned char *p, const char *s) {
++  unsigned int i = 0;
++  for (; s[i]; ++i) { if (p[i] != (unsigned char)s[i]) { return 0; } }
++  return p[i] == 0;
++}
++static inline int mp_memory_name(const unsigned char *p) {
++  return mp_string(p, "memory") || (p[0] == 'm' && p[1] == 'e' && p[2] == 'm' && p[3] == 'o' &&
++                                    p[4] == 'r' && p[5] == 'y' && p[6] == '@');
++}
++static inline int mp_region_name(const unsigned char *p) {
++  if (p[0] != 'r' || p[1] != 'e' || p[2] != 'g' || p[3] != 'i' || p[4] != 'o' || p[5] != 'n' || p[6] < '0' || p[6] > '9') {
++    return 0;
++  }
++  unsigned int i = 7;
++  while (p[i] >= '0' && p[i] <= '9') { ++i; }
++  return p[i] == 0;
++}
++
++typedef struct {
++  const unsigned char *name;
++  const unsigned char *reg;
++  unsigned int reg_len;
++  unsigned int address_cells, size_cells;
++  unsigned int have_address, have_size, memory, disabled;
++} MP_FDT_NODE;
++
++static inline int mp_fdt_reg(MEMORY_PLAN_RANGE *rows, unsigned int *count, unsigned int cap,
++                             const unsigned char *reg, unsigned int bytes) {
++  if (!reg || (bytes & 15u)) { return 0; }
++  for (unsigned int off = 0; off < bytes; off += 16) {
++    MEMORY_PLAN_U64 base = mp_be64(reg + off), size = mp_be64(reg + off + 8);
++    if (size && !mp_add(rows, count, cap, base, size)) { return 0; }
++  }
++  return 1;
++}
++
++// Parse ABL's live FDT into DDR banks, HLOS grants and retained ranges. No pointer is followed outside the blob.
++static inline int mp_fdt_extract(const unsigned char *fdt, MEMORY_PLAN_U64 bytes, MEMORY_PLAN_WORK *w) {
++  if (!fdt || bytes < 40 || bytes > MEMORY_PLAN_MAX_FDT || mp_be32(fdt) != 0xd00dfeedU ||
++      mp_be32(fdt + 4) != bytes) { return 0; }
++  unsigned int off_struct = mp_be32(fdt + 8), off_strings = mp_be32(fdt + 12), off_rsv = mp_be32(fdt + 16);
++  unsigned int version = mp_be32(fdt + 20), last = mp_be32(fdt + 24);
++  unsigned int size_strings = mp_be32(fdt + 32), size_struct = mp_be32(fdt + 36);
++  (void)off_rsv; // checked below from the header again; this keeps all header fields explicitly bounded
++  if (version < 16 || last > 17 || off_struct > bytes || size_struct > bytes - off_struct ||
++      off_strings > bytes || size_strings > bytes - off_strings) { return 0; }
++  unsigned int rsv = mp_be32(fdt + 16), struct_end = off_struct + size_struct, strings_end = off_strings + size_strings;
++  if ((rsv & 7) || rsv > bytes - 16) { return 0; }
++  for (;;) {
++    MEMORY_PLAN_U64 base = mp_be64(fdt + rsv), size = mp_be64(fdt + rsv + 8);
++    rsv += 16;
++    if (!base && !size) { break; }
++    if (rsv > bytes - 16 || !mp_add(w->held, &w->held_count, MEMORY_PLAN_MAX_FDT_RANGES, base, size)) { return 0; }
++  }
++
++  MP_FDT_NODE stack[65];
++  unsigned int depth = 0, off = off_struct;
++  mp_zero(stack, sizeof(stack));
++  int begun = 0, ended = 0;
++  while (off <= struct_end - 4) {
++    unsigned int token = mp_be32(fdt + off); off += 4;
++    if (token == 1) { // FDT_BEGIN_NODE
++      if (depth >= 64 || off >= struct_end) { return 0; }
++      unsigned int end = off;
++      while (end < struct_end && fdt[end]) { ++end; }
++      if (end == struct_end) { return 0; }
++      if (!begun) { if (depth != 0 || end != off) { return 0; } begun = 1; }
++      MP_FDT_NODE *n = &stack[depth];
++      mp_zero(n, sizeof(*n)); n->name = fdt + off;
++      ++depth;
++      off = (end + 4) & ~3u;
++    } else if (token == 2) { // FDT_END_NODE
++      if (!depth) { return 0; }
++      MP_FDT_NODE *n = &stack[depth - 1];
++      if (depth == 1) {
++        if (!n->have_address || !n->have_size || n->address_cells != 2 || n->size_cells != 2) { return 0; }
++      } else if (depth == 2 && mp_string(n->name, "reserved-memory")) {
++        if (!n->have_address || !n->have_size || n->address_cells != 2 || n->size_cells != 2) { return 0; }
++      } else if (depth == 2 && mp_memory_name(n->name) && n->memory && !n->disabled) {
++        if (!mp_fdt_reg(w->granted, &w->granted_count, MEMORY_PLAN_MAX_FDT_RANGES, n->reg, n->reg_len)) { return 0; }
++      } else if (depth == 3 && mp_string(stack[depth - 2].name, "reserved-memory") && n->reg) {
++        if (!mp_fdt_reg(w->held, &w->held_count, MEMORY_PLAN_MAX_FDT_RANGES, n->reg, n->reg_len)) { return 0; }
++      }
++      --depth;
++    } else if (token == 3) { // FDT_PROP
++      if (!depth || off > struct_end - 8) { return 0; }
++      unsigned int len = mp_be32(fdt + off), nameoff = mp_be32(fdt + off + 4); off += 8;
++      if (len > struct_end - off || nameoff >= size_strings) { return 0; }
++      const unsigned char *name = fdt + off_strings + nameoff;
++      unsigned int ns = off_strings + nameoff;
++      while (ns < strings_end && fdt[ns]) { ++ns; }
++      if (ns == strings_end) { return 0; }
++      const unsigned char *value = fdt + off;
++      MP_FDT_NODE *n = &stack[depth - 1];
++      if (mp_string(name, "reg")) { n->reg = value; n->reg_len = len; }
++      else if (mp_string(name, "device_type")) { n->memory = mp_string(value, "memory"); }
++      else if (mp_string(name, "status")) { n->disabled = !(mp_string(value, "okay") || mp_string(value, "ok")); }
++      else if (mp_string(name, "#address-cells")) { if (len != 4) { return 0; } n->address_cells = mp_be32(value); n->have_address = 1; }
++      else if (mp_string(name, "#size-cells")) { if (len != 4) { return 0; } n->size_cells = mp_be32(value); n->have_size = 1; }
++      if (depth == 2 && mp_string(n->name, "ddr-regions") && mp_region_name(name)) {
++        if (len < 16 || !mp_add(w->banks, &w->bank_count, MEMORY_PLAN_MAX_BANKS,
++                                mp_be64(value), mp_be64(value + 8))) { return 0; }
++      }
++      off = (off + len + 3) & ~3u;
++    } else if (token == 4) { // FDT_NOP
++    } else if (token == 9) { // FDT_END
++      if (depth != 0 || off != struct_end) { return 0; }
++      ended = 1;
++      break;
++    } else { return 0; }
++  }
++  if (!begun || !ended || !w->granted_count) { return 0; }
++  return 1;
++}
++
++static inline int mp_collect_conventional(MEMORY_PLAN_WORK *w, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
++                                          int high_only) {
++  w->conventional_count = 0;
++  for (unsigned int i = 0; i < count; ++i) {
++    if (map[i].type != 7u || (map[i].attribute & MEMORY_PLAN_EFI_RUNTIME)) { continue; }
++    MEMORY_PLAN_U64 base = map[i].base, end = base + map[i].size;
++    if (high_only) { base = mp_max(base, MEMORY_PLAN_SAFE_BASE); }
++    if (end > base && !mp_add(w->conventional, &w->conventional_count, MEMORY_PLAN_MAX_EFI, base, end - base)) { return 0; }
++  }
++  return mp_normalize(w->conventional, &w->conventional_count);
++}
++
++static inline void mp_l1(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
++                         MEMORY_PLAN_U64 kernel_offset, unsigned int reason) {
++  MEMORY_PLAN_RANGE runs[MEMORY_PLAN_MAX_EFI];
++  unsigned int n = 0;
++  mp_zero(plan, sizeof(*plan)); plan->level = MEMORY_PLAN_LEVEL_L1; plan->reason = reason;
++  for (unsigned int i = 0; i < count; ++i) {
++    if (map[i].type != 7u || (map[i].attribute & MEMORY_PLAN_EFI_RUNTIME)) { continue; }
++    MEMORY_PLAN_U64 base = mp_max(map[i].base, MEMORY_PLAN_SAFE_BASE), end = map[i].base + map[i].size;
++    if (end > base && !mp_add(runs, &n, MEMORY_PLAN_MAX_EFI, base, end - base)) { plan->level = MEMORY_PLAN_LEVEL_REFUSE; return; }
++  }
++  if (!mp_normalize(runs, &n)) { plan->level = MEMORY_PLAN_LEVEL_REFUSE; return; }
++  MEMORY_PLAN_U64 best = 0;
++  for (unsigned int i = 0; i < n; ++i) {
++    MEMORY_PLAN_U64 base = (runs[i].base + MEMORY_PLAN_BLOCK - 1) & ~(MEMORY_PLAN_BLOCK - 1);
++    base += kernel_offset & (MEMORY_PLAN_BLOCK - 1);
++    MEMORY_PLAN_U64 end = runs[i].base + runs[i].size;
++    if (base < runs[i].base || base >= end) { continue; }
++    MEMORY_PLAN_U64 bytes = runs[i].size >= MEMORY_PLAN_TOP_HEADROOM ? runs[i].size - MEMORY_PLAN_TOP_HEADROOM : 0;
++    bytes &= ~(MEMORY_PLAN_BLOCK - 1);
++    if (bytes > end - base) { bytes = (end - base) & ~(MEMORY_PLAN_BLOCK - 1); }
++    if (bytes >= MEMORY_PLAN_MIN_WINDOW && bytes > best) {
++      best = bytes; plan->window_base = base; plan->window_size = bytes; plan->main_end = end;
++    }
++  }
++  if (!best) { plan->level = MEMORY_PLAN_LEVEL_REFUSE; plan->window_base = plan->window_size = 0; return; }
++  plan->pram_base = (plan->main_end & ~(MEMORY_PLAN_BLOCK - 1)) - MEMORY_PLAN_TOP_HEADROOM / 2;
++  if (plan->pram_base < plan->window_base + plan->window_size) {
++    plan->level = MEMORY_PLAN_LEVEL_REFUSE; plan->window_size = 0; return;
++  }
++  plan->dram_base = plan->window_base; plan->dram_size = plan->main_end - plan->window_base;
++  plan->usable = plan->window_size; plan->bank_count = 1; plan->high_count = 1;
++  plan->banks[0].base = plan->dram_base; plan->banks[0].size = plan->dram_size;
++  plan->high[0].base = plan->window_base; plan->high[0].size = plan->window_size;
++}
++
++// Build L0 from ABL's FDT and the phase-A UEFI map, or L1 from the largest safe conventional run.
++// used = all DarwinBoot payload bytes from the window base through topOfKernelData.
++static inline void MemoryPlanBuild(MEMORY_PLAN *plan, const unsigned char *fdt, MEMORY_PLAN_U64 fdt_bytes,
++                                   MEMORY_PLAN_U64 fdt_address, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
++                                   MEMORY_PLAN_U64 used, MEMORY_PLAN_U64 kernel_offset) {
++  MEMORY_PLAN_WORK w;
++  mp_zero(&w, sizeof(w)); mp_zero(plan, sizeof(*plan));
++  unsigned int reason = MEMORY_PLAN_REASON_NONE;
++  if (!fdt || !fdt_bytes) { reason = MEMORY_PLAN_REASON_NO_FDT; goto fallback; }
++  if (!mp_map_valid(map, map_count)) { reason = MEMORY_PLAN_REASON_MAP; goto fallback; }
++  if (!mp_fdt_extract(fdt, fdt_bytes, &w)) { reason = MEMORY_PLAN_REASON_BAD_FDT; goto fallback; }
++  plan->fdt_bytes = fdt_bytes;
++
++  // /ddr-regions is authoritative. Without it, round the grants out to the UEFI RAM descriptors which contain them.
++  if (!w.bank_count) {
++    for (unsigned int i = 0; i < map_count; ++i) {
++      if (!mp_efi_ram(map[i].type)) { continue; }
++      int touches = 0;
++      for (unsigned int j = 0; j < w.granted_count; ++j) {
++        MEMORY_PLAN_RANGE d = {map[i].base, map[i].size};
++        if (mp_overlap(d, w.granted[j])) { touches = 1; break; }
++      }
++      if (touches && !mp_add(w.banks, &w.bank_count, MEMORY_PLAN_MAX_BANKS, map[i].base, map[i].size)) {
++        reason = MEMORY_PLAN_REASON_BANKS; goto fallback;
++      }
++    }
++  }
++  if (!w.bank_count || !mp_sort_banks(w.banks, w.bank_count)) { reason = MEMORY_PLAN_REASON_BANKS; goto fallback; }
++  if (!mp_normalize(w.granted, &w.granted_count)) { reason = MEMORY_PLAN_REASON_BANKS; goto fallback; }
++  if (fdt_address > ~0ULL - fdt_bytes ||
++      !mp_inside_banks(fdt_address, fdt_bytes, w.banks, w.bank_count) ||
++      !mp_covered_by(fdt_address, fdt_bytes, map, map_count, 0)) { reason = MEMORY_PLAN_REASON_FDT_OUTSIDE; goto fallback; }
++  for (unsigned int i = 0; i < w.granted_count; ++i) {
++    if (!mp_inside_banks(w.granted[i].base, w.granted[i].size, w.banks, w.bank_count)) {
++      reason = MEMORY_PLAN_REASON_GRANT_BANK; goto fallback;
++    }
++    if (!mp_covered_by(w.granted[i].base, w.granted[i].size, map, map_count, 0)) {
++      reason = MEMORY_PLAN_REASON_GRANT_EFI; goto fallback;
++    }
++  }
++
++  // Board firmware rows not reliably present in ABL's reserved-memory list. All are below 4 GiB and SKU-independent.
++  {
++    static const MEMORY_PLAN_RANGE board[] = {
++      {0xa3400000ULL, 0x3c00000ULL},   // ramoops + Display_Demura, through the FD row's lower bound
++      {0xb8000000ULL, 0x5980000ULL},   // XBL ramdump + ADSP firmware
++      {0xd4e00000ULL, 0x400000ULL},    // hwfence and the unaligned descriptor edge
++      {0xd7e00000ULL, 0x200000ULL},    // Piano_Log and the slab below it
++      {0xfc400000ULL, 0x3c00000ULL},   // boot framebuffer, CDSP EVA and LLCC LPI
++    };
++    for (unsigned int i = 0; i < sizeof(board) / sizeof(board[0]); ++i) {
++      if (!mp_add(w.held, &w.held_count, MEMORY_PLAN_MAX_FDT_RANGES, board[i].base, board[i].size)) {
++        reason = MEMORY_PLAN_REASON_CAPACITY; goto fallback;
++      }
++    }
++  }
++  for (unsigned int i = 0; i < w.held_count; ++i) {
++    MEMORY_PLAN_U64 base = w.held[i].base & ~(MEMORY_PLAN_PAGE - 1);
++    MEMORY_PLAN_U64 end = w.held[i].base + w.held[i].size;
++    if (end > ~0ULL - (MEMORY_PLAN_PAGE - 1)) { reason = MEMORY_PLAN_REASON_CAPACITY; goto fallback; }
++    end = (end + MEMORY_PLAN_PAGE - 1) & ~(MEMORY_PLAN_PAGE - 1);
++    w.held[i].base = base; w.held[i].size = end - base;
++  }
++  if (!mp_normalize(w.held, &w.held_count) ||
++      !mp_subtract(w.free, &w.free_count, MEMORY_PLAN_MAX_FDT_RANGES,
++                   w.granted, w.granted_count, w.held, w.held_count)) { reason = MEMORY_PLAN_REASON_CAPACITY; goto fallback; }
++  for (unsigned int i = 0; i < w.free_count; ++i) {
++    MEMORY_PLAN_U64 base = (w.free[i].base + MEMORY_PLAN_PAGE - 1) & ~(MEMORY_PLAN_PAGE - 1);
++    MEMORY_PLAN_U64 end = (w.free[i].base + w.free[i].size) & ~(MEMORY_PLAN_PAGE - 1);
++    w.free[i].base = base; w.free[i].size = end > base ? end - base : 0;
++  }
++  if (!mp_normalize(w.free, &w.free_count)) { reason = MEMORY_PLAN_REASON_CAPACITY; goto fallback; }
++
++  plan->granted_bytes = mp_sum(w.granted, w.granted_count);
++  plan->held_bytes = plan->granted_bytes - mp_sum(w.free, w.free_count);
++  for (unsigned int i = 0; i < w.free_count; ++i) {
++    MEMORY_PLAN_U64 base = w.free[i].base, end = base + w.free[i].size;
++    if (base < MEMORY_PLAN_4G) {
++      MEMORY_PLAN_U64 low_end = mp_min(end, MEMORY_PLAN_4G);
++      if (!mp_add(plan->low, &plan->low_count, MEMORY_PLAN_MAX_OUTSIDE, base, low_end - base)) {
++        reason = MEMORY_PLAN_REASON_CAPACITY; goto fallback;
++      }
++    }
++    if (end > MEMORY_PLAN_4G) {
++      MEMORY_PLAN_U64 high_base = mp_max(base, MEMORY_PLAN_4G);
++      if (!mp_add(w.high, &w.high_count, 64, high_base, end - high_base)) {
++        reason = MEMORY_PLAN_REASON_CAPACITY; goto fallback;
++      }
++    }
++  }
++  if (!mp_normalize(plan->low, &plan->low_count) || !w.high_count || w.high_count > MEMORY_PLAN_MAX_HIGH) {
++    reason = MEMORY_PLAN_REASON_CAPACITY; goto fallback;
++  }
++  // The low runs are finalized after EBS. High runs must be allocatable now; UEFI-owned pieces become excluded holes.
++  if (!mp_collect_conventional(&w, map, map_count, 0)) { reason = MEMORY_PLAN_REASON_MAP; goto fallback; }
++  {
++    MEMORY_PLAN_RANGE alloc[64]; unsigned int alloc_count = 0;
++    if (!mp_intersect(alloc, &alloc_count, 64, w.high, w.high_count, w.conventional, w.conventional_count) ||
++        !alloc_count || alloc_count > MEMORY_PLAN_MAX_HIGH) { reason = MEMORY_PLAN_REASON_CAPACITY; goto fallback; }
++    mp_copy(w.high, alloc, alloc_count * sizeof(alloc[0])); w.high_count = alloc_count;
++  }
++
++  unsigned int first = 0;
++  MEMORY_PLAN_U64 span = 0;
++  for (; first < w.high_count; ++first) {
++    span = w.high[w.high_count - 1].base + w.high[w.high_count - 1].size - w.high[first].base;
++    MEMORY_PLAN_U64 reserve = MEMORY_PLAN_EXCLUDED_RESERVE(span);
++    if (used <= ~0ULL - reserve && w.high[first].size >= used + reserve) { break; }
++    plan->stranded_bytes += w.high[first].size;
++  }
++  if (first == w.high_count || (w.high[first].base & (MEMORY_PLAN_BLOCK - 1)) ||
++      (span & (MEMORY_PLAN_BLOCK - 1)) || span < MEMORY_PLAN_MIN_WINDOW + MEMORY_PLAN_TOP_HEADROOM) {
++    reason = first == w.high_count ? MEMORY_PLAN_REASON_PLACEMENT : MEMORY_PLAN_REASON_ALIGNMENT; goto fallback;
++  }
++  plan->level = MEMORY_PLAN_LEVEL_L0; plan->reason = MEMORY_PLAN_REASON_NONE;
++  plan->window_base = w.high[first].base; plan->window_size = span - MEMORY_PLAN_TOP_HEADROOM;
++  plan->main_end = w.high[w.high_count - 1].base + w.high[w.high_count - 1].size;
++  plan->pram_base = plan->main_end - MEMORY_PLAN_TOP_HEADROOM / 2;
++  plan->high_count = w.high_count - first;
++  for (unsigned int i = 0; i < plan->high_count; ++i) { plan->high[i] = w.high[first + i]; }
++  MEMORY_PLAN_U64 window_end = plan->window_base + plan->window_size;
++  for (unsigned int i = 0; i < plan->high_count; ++i) {
++    MEMORY_PLAN_U64 end = plan->high[i].base + plan->high[i].size;
++    if (end > window_end) {
++      if (plan->high[i].base >= window_end) { plan->high_count = i; break; }
++      plan->high[i].size = window_end - plan->high[i].base;
++    }
++  }
++  {
++    MEMORY_PLAN_RANGE window = {plan->window_base, plan->window_size};
++    if (!mp_subtract(plan->excluded, &plan->excluded_count, MEMORY_PLAN_MAX_EXCLUDED,
++                     &window, 1, plan->high, plan->high_count)) { reason = MEMORY_PLAN_REASON_CAPACITY; goto fallback; }
++  }
++  plan->usable = plan->window_size - mp_sum(plan->excluded, plan->excluded_count);
++  plan->outside_bytes = mp_sum(plan->low, plan->low_count);
++  plan->bank_count = w.bank_count;
++  mp_copy(plan->banks, w.banks, w.bank_count * sizeof(w.banks[0]));
++  plan->dram_base = w.banks[0].base; plan->dram_size = mp_sum(w.banks, w.bank_count);
++  if (plan->usable < MEMORY_PLAN_MIN_WINDOW) { reason = MEMORY_PLAN_REASON_PLACEMENT; goto fallback; }
++  return;
++
++fallback:
++  mp_l1(plan, map, map_count, kernel_offset, reason);
++}
++
++// Phase B: only final-map non-runtime Conventional/BootServices/Loader pages, never inherited DMA.
++// A malformed map, an unknown DMA list in the DXE heap, or more than 128/16 output runs fails closed (outside empty).
++static inline int MemoryPlanFinalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
++                                     const MEMORY_PLAN_RANGE *dma, int dma_count) {
++  plan->outside_count = plan->kept_count = 0; plan->outside_bytes = 0;
++  if (plan->level != MEMORY_PLAN_LEVEL_L0 || !mp_map_valid(map, map_count) || dma_count > (int)MEMORY_PLAN_MAX_KEPT) { return 0; }
++  if (dma_count < 0) { dma_count = -1; }
++  MEMORY_PLAN_RANGE eligible[256], holes[MEMORY_PLAN_MAX_KEPT + 1];
++  unsigned int eligible_count = 0, hole_count = 0;
++  for (unsigned int i = 0; i < plan->low_count; ++i) {
++    for (unsigned int j = 0; j < map_count; ++j) {
++      if (!mp_efi_reclaimable(&map[j])) { continue; }
++      MEMORY_PLAN_U64 b = mp_max(plan->low[i].base, map[j].base);
++      MEMORY_PLAN_U64 e = mp_min(plan->low[i].base + plan->low[i].size, map[j].base + map[j].size);
++      if (b < e && !mp_add(eligible, &eligible_count, 256, b, e - b)) { goto fail; }
++    }
++  }
++  if (!mp_normalize(eligible, &eligible_count)) { goto fail; }
++  if (dma_count < 0) {
++    // 0005's fail-closed heap rule: without readable controller state no DXE-heap page is published.
++    if (!mp_add(holes, &hole_count, MEMORY_PLAN_MAX_KEPT + 1, 0xbd930000ULL, 0x1a6d0000ULL)) { goto fail; }
++  } else {
++    for (int i = 0; i < dma_count; ++i) {
++      if (!dma[i].size) { continue; }
++      MEMORY_PLAN_U64 end = dma[i].base + dma[i].size;
++      if (end < dma[i].base || end > ~0ULL - (MEMORY_PLAN_PAGE - 1)) { goto fail; }
++      MEMORY_PLAN_U64 base = dma[i].base & ~(MEMORY_PLAN_PAGE - 1);
++      end = (end + MEMORY_PLAN_PAGE - 1) & ~(MEMORY_PLAN_PAGE - 1);
++      if (!mp_add(holes, &hole_count, MEMORY_PLAN_MAX_KEPT + 1, base, end - base)) { goto fail; }
++    }
++  }
++  if (!mp_normalize(holes, &hole_count)) { goto fail; }
++  if (dma_count >= 0) {
++    MEMORY_PLAN_RANGE kept[MEMORY_PLAN_MAX_KEPT]; unsigned int kept_count = 0;
++    if (!mp_intersect(kept, &kept_count, MEMORY_PLAN_MAX_KEPT,
++                      plan->low, plan->low_count, holes, hole_count)) { goto fail; }
++    mp_copy(plan->kept, kept, kept_count * sizeof(kept[0])); plan->kept_count = kept_count;
++  }
++  if (!mp_subtract(plan->outside, &plan->outside_count, MEMORY_PLAN_MAX_OUTSIDE,
++                   eligible, eligible_count, holes, hole_count)) { goto fail; }
++  plan->outside_bytes = mp_sum(plan->outside, plan->outside_count);
++  return 1;
++fail:
++  plan->outside_count = plan->kept_count = 0; plan->outside_bytes = 0;
++  mp_zero(plan->outside, sizeof(plan->outside)); mp_zero(plan->kept, sizeof(plan->kept));
++  return 0;
++}
++
++static inline void mp_put32(unsigned char *p, unsigned int v) {
++  for (unsigned int i = 0; i < 4; ++i) { p[i] = (unsigned char)(v >> (8 * i)); }
++}
++static inline void mp_put64(unsigned char *p, MEMORY_PLAN_U64 v) {
++  for (unsigned int i = 0; i < 8; ++i) { p[i] = (unsigned char)(v >> (8 * i)); }
++}
++static inline void MemoryPlanEncodeRanges(const MEMORY_PLAN_RANGE *rows, unsigned int count,
++                                          unsigned int capacity, unsigned char *out) {
++  mp_zero(out, capacity * 16ULL);
++  for (unsigned int i = 0; i < count && i < capacity; ++i) {
++    mp_put64(out + 16 * i, rows[i].base); mp_put64(out + 16 * i + 8, rows[i].size);
++  }
++}
++static inline void MemoryPlanEncodeSummary(const MEMORY_PLAN *plan, unsigned char out[MEMORY_PLAN_SUMMARY_BYTES]) {
++  mp_zero(out, MEMORY_PLAN_SUMMARY_BYTES);
++  mp_put32(out, MEMORY_PLAN_VERSION); mp_put32(out + 4, plan->level);
++  mp_put32(out + 8, plan->bank_count); mp_put32(out + 12, plan->excluded_count);
++  mp_put32(out + 16, plan->outside_count); mp_put32(out + 20, plan->kept_count);
++  mp_put64(out + 24, plan->window_base); mp_put64(out + 32, plan->window_size);
++  mp_put64(out + 40, plan->main_end); mp_put64(out + 48, plan->usable);
++  mp_put64(out + 56, plan->outside_bytes); mp_put64(out + 64, plan->granted_bytes); mp_put64(out + 72, plan->held_bytes);
++}
++
++#endif
+diff --git a/Test/extra-ram.c b/Test/extra-ram.c
+deleted file mode 100644
+index e67f623..0000000
+--- a/Test/extra-ram.c
++++ /dev/null
+@@ -1,215 +0,0 @@
+-// SPDX-License-Identifier: BSD-2-Clause-Patent
+-#include <assert.h>
+-#include <stdio.h>
+-#include <string.h>
+-#include "../DarwinBootPkg/Driver/ExtraRam.h"
+-
+-#define MiB 0x100000ULL
+-
+-static unsigned collect(DARWIN_EXTRA_RUN *runs, unsigned count, unsigned max, unsigned long long base,
+-                        unsigned long long end, unsigned long long window, unsigned *dropped) {
+-  for (unsigned i = 0; i < sizeof DarwinExtraRamRegion1 / sizeof DarwinExtraRamRegion1[0]; ++i) {
+-    const unsigned long long *span = DarwinExtraRamRegion1[i];
+-    count = DarwinExtraRamAdd(runs, count, max, base, end, span[0], window < span[1] ? window : span[1], dropped);
+-  }
+-  return count;
+-}
+-
+-static void testRegion0(void) {
+-  const DARWIN_EXTRA_RUN *run = &DarwinExtraRamRegion0[0].run;
+-  const unsigned long long base = run->base, end = base + run->size, mid = base + MiB;
+-  DARWIN_EXTRA_MAP_CHECK check = {0};
+-  assert(!DarwinExtraRamCheckDescriptor(&check, run, base - MiB, base, 0, 0));
+-  assert(DarwinExtraRamDecision(&check, run) == DarwinExtraRamRefuse);  // no descriptor
+-  assert(DarwinExtraRamCheckDescriptor(&check, run, base - MiB, end + MiB, 0, 1));
+-  assert(DarwinExtraRamDecision(&check, run) == DarwinExtraRamReserved);
+-  check = (DARWIN_EXTRA_MAP_CHECK){0};
+-  assert(DarwinExtraRamCheckDescriptor(&check, run, mid, end + MiB, 1, 0));
+-  assert(DarwinExtraRamDecision(&check, run) == DarwinExtraRamRefuse);  // incomplete coverage
+-  assert(DarwinExtraRamCheckDescriptor(&check, run, base - MiB, mid, 1, 0));
+-  assert(DarwinExtraRamDecision(&check, run) == DarwinExtraRamReserve);
+-  check = (DARWIN_EXTRA_MAP_CHECK){0};
+-  assert(DarwinExtraRamCheckDescriptor(&check, run, base, mid, 0, 1));
+-  assert(DarwinExtraRamCheckDescriptor(&check, run, mid, end, 1, 0));
+-  assert(DarwinExtraRamDecision(&check, run) == DarwinExtraRamRefuse);  // mixed types
+-  check = (DARWIN_EXTRA_MAP_CHECK){0};
+-  assert(DarwinExtraRamCheckDescriptor(&check, run, base, mid, 0, 1));
+-  assert(DarwinExtraRamCheckDescriptor(&check, run, mid, end, 0, 1));
+-  assert(DarwinExtraRamDecision(&check, run) == DarwinExtraRamRefuse);  // no single reserved covering descriptor
+-  check = (DARWIN_EXTRA_MAP_CHECK){0};
+-  assert(DarwinExtraRamCheckDescriptor(&check, run, base, mid, 1, 0));
+-  assert(DarwinExtraRamCheckDescriptor(&check, run, mid, end, 0, 0));
+-  assert(DarwinExtraRamDecision(&check, run) == DarwinExtraRamRefuse);  // foreign type
+-  assert(DarwinExtraRamRegion0[1].stage <= DARWIN_EXTRA_RAM_REGION0_STAGE);
+-  assert(DarwinExtraRamRegion0[2].stage > DARWIN_EXTRA_RAM_REGION0_STAGE);
+-}
+-
+-
+-// ---- stage 3 (post-ExitBootServices) on synthetic final maps
+-#define STRIDE 48u
+-static unsigned char gMap[STRIDE * 64];
+-static unsigned gDescs;
+-static void put64(unsigned char *p, unsigned long long v) { for (unsigned i = 0; i < 8; i++) { p[i] = (unsigned char)(v >> (8 * i)); } }
+-static void desc(unsigned type, unsigned long long base, unsigned long long end, unsigned long long attr) {
+-  unsigned char *d = gMap + STRIDE * gDescs++;
+-  memset(d, 0, STRIDE);
+-  d[0] = (unsigned char)type;
+-  put64(d + 8, base);
+-  put64(d + 24, (end - base) >> 12);
+-  put64(d + 32, attr);
+-}
+-#define RT 0x800000000000000fULL
+-static void layout(void) {
+-  gDescs = 0;
+-  desc(4, 0xa7000000ULL, 0xa7600000ULL, 0xf);
+-  desc(6, 0xa7600000ULL, 0xa7601000ULL, RT);                   // a runtime page: slab 0xa7600000 stays out
+-  desc(4, 0xa7601000ULL, 0xa8000000ULL, 0xf);
+-  desc(0, 0xa8000000ULL, 0xb8000000ULL, 0x100f);               // the Kernel load area: one EfiReserved descriptor
+-  desc(7, 0xbd930000ULL, 0xd3000000ULL, 0xf);
+-  desc(4, 0xd3000000ULL, 0xd3c00000ULL, 0xf);
+-  desc(5, 0xd3c00000ULL, 0xd3c10000ULL, RT);                   // runtime code: slab 0xd3c00000 stays out
+-  desc(4, 0xd3c10000ULL, 0xd4e23000ULL, 0xf);
+-  desc(4, 0xd5100000ULL, 0xd7f00000ULL, 0xf);
+-  desc(0, 0xd7f00000ULL, 0xd8000000ULL, 0xf);                  // Piano_Log
+-  desc(7, 0xe3800000ULL, 0xf3800000ULL, 0xf);
+-}
+-static const unsigned long long kWin0 = 0x8c0004000ULL, kWin1 = 0xbffe04000ULL;
+-static unsigned pre(DARWIN_EXTRA_RUN *runs, unsigned n) {
+-  static const DARWIN_EXTRA_RUN r[] = {
+-    {0x880000000ULL, 758 * MiB, 1, 1}, {0x8b0000000ULL, 84 * MiB, 1, 1}, {0x8b5800000ULL, 28 * MiB, 1, 1},
+-    {0x89e00000ULL, 274 * MiB, 0, 3}, {0x9ee00000ULL, 70 * MiB, 0, 2}, {0xe3800000ULL, 256 * MiB, 0, 0},
+-  };
+-  for (unsigned i = 0; i < n; i++) { runs[i] = r[i % 6]; }
+-  return n;
+-}
+-static unsigned post(DARWIN_EXTRA_RUN *runs, unsigned count, const unsigned long long *dma, int ndma, unsigned max,
+-                     DARWIN_EXTRA_POST_STATS *st) {
+-  return DarwinExtraRamPostEbs(gMap, (unsigned long long)gDescs * STRIDE, STRIDE, DarwinExtraRamRegion0,
+-                               sizeof DarwinExtraRamRegion0 / sizeof DarwinExtraRamRegion0[0], dma, ndma, kWin0, kWin1, runs, count,
+-                               max, st);
+-}
+-static unsigned long long mib(const DARWIN_EXTRA_RUN *runs, unsigned from, unsigned to, unsigned use) {
+-  unsigned long long t = 0;
+-  for (unsigned i = from; i < to; i++) { if (runs[i].use == use && runs[i].bank == 0) { t += runs[i].size; } }
+-  return t / MiB;
+-}
+-static void testPostEbs(void) {
+-  DARWIN_EXTRA_RUN runs[DARWIN_EXTRA_RAM_MAX_RUNS];
+-  DARWIN_EXTRA_POST_STATS st;
+-  const unsigned long long dma[] = {0xd32dd000ULL, 0x1000ULL};
+-  layout();
+-  unsigned n = post(runs, pre(runs, 6), dma, 1, 16, &st);
+-  assert(n == 13 && st.runs == 7 && !st.malformed && st.dropped == 0);
+-  assert(runs[6].base == 0xa7000000ULL && runs[6].size == 6 * MiB && runs[6].use == 1);
+-  assert(runs[7].base == 0xa7800000ULL && runs[7].size == 264 * MiB && runs[7].use == 1);
+-  assert(runs[8].base == 0xbda00000ULL && runs[8].size == 154 * MiB && runs[8].use == 3);
+-  assert(runs[9].base == 0xc7400000ULL && runs[9].size == 190 * MiB);            // up to the DWC3 event slab 0xd3200000
+-  assert(runs[10].base == 0xd3400000ULL && runs[10].size == 8 * MiB);             // up to the runtime slab 0xd3c00000
+-  assert(runs[11].base == 0xd3e00000ULL && runs[11].size == 16 * MiB);
+-  assert(runs[12].base == 0xd5200000ULL && runs[12].size == 44 * MiB);
+-  assert(mib(runs, 6, n, 1) == 270 + 190 + 8 + 16 + 44 && mib(runs, 6, n, 3) == 154);
+-  assert(st.runtime == 2 && st.dma == 1 && st.gap == 0 && st.type == 0 && st.window == 0);
+-  // the inherited-DMA list unknown: nothing of the DXE heap, the FD + Kernel area still
+-  n = post(runs, pre(runs, 6), NULL, -1, 16, &st);
+-  assert(n == 8 && st.heapUnknown == 77 + 109 + 22 && mib(runs, 6, n, 1) == 270 && mib(runs, 6, n, 3) == 0);
+-  // more DMA ranges than the list holds: unknown as well
+-  n = post(runs, pre(runs, 6), dma, (int)DARWIN_EXTRA_RAM_MAX_DMA + 1, 16, &st);
+-  assert(n == 8);
+-  // a DMA range across a slab boundary takes both slabs; a zero-length entry still takes its slab
+-  {
+-    const unsigned long long two[] = {0xc75ff000ULL, 0x2000ULL, 0xd6000000ULL, 0};
+-    n = post(runs, pre(runs, 6), two, 2, 16, &st);
+-    assert(st.dma == 3 && runs[9].base == 0xc7800000ULL && runs[9].size == 196 * MiB);   // no DWC3 slab here: 0xd3200000 joins
+-  }
+-  // an EfiReserved descriptor outside the Kernel area, a gap, a foreign type, a runtime attribute on a conventional run
+-  layout();
+-  desc(0, 0xd5200000ULL, 0xd5201000ULL, 0xf);   // overlaps descriptor 8: the whole map is refused
+-  n = post(runs, pre(runs, 6), dma, 1, 16, &st);
+-  assert(n == 6 && st.malformed == 1);
+-  gDescs = 0;
+-  desc(4, 0xa7000000ULL, 0xa8000000ULL, 0xf);
+-  desc(0, 0xa8000000ULL, 0xb0000000ULL, 0x100f);
+-  desc(7, 0xb0000000ULL, 0xb8000000ULL, 0xf);                   // the Kernel area split: still whole slabs of allowed types
+-  desc(7, 0xbd930000ULL, 0xc0000000ULL, 0xf);
+-  desc(0, 0xc0000000ULL, 0xc0200000ULL, 0xf);                   // EfiReserved in the heap: type
+-  desc(7, 0xc0200000ULL, 0xc0300000ULL, 0xf);                   // then half a slab: gap
+-  desc(11, 0xc0400000ULL, 0xc0600000ULL, 0x1);                  // MMIO: type
+-  desc(7, 0xc0600000ULL, 0xc0800000ULL, RT);                    // conventional with the runtime attribute
+-  desc(7, 0xc0800000ULL, 0xd4e00000ULL, 0xf);
+-  n = post(runs, pre(runs, 6), dma, 1, 16, &st);
+-  assert(st.type == 2 && st.gap == 1 + 22 && st.runtime == 1 && st.dma == 1);           // + the 22 tail slabs without descriptors
+-  assert(runs[6].base == 0xa7000000ULL && runs[6].size == 272 * MiB);
+-  // the Kernel area as two type-0 descriptors: a slab across both is refused (one wholly covering descriptor only)
+-  gDescs = 0;
+-  desc(0, 0xa8000000ULL, 0xa8100000ULL, 0x100f);
+-  desc(0, 0xa8100000ULL, 0xb8000000ULL, 0x100f);
+-  n = post(runs, pre(runs, 6), dma, 0, 16, &st);
+-  assert(n == 7 && runs[6].base == 0xa8200000ULL && runs[6].size == 254 * MiB && st.type == 1);
+-  // the XNU window is never published (a window placed over the Kernel area)
+-  layout();
+-  n = DarwinExtraRamPostEbs(gMap, (unsigned long long)gDescs * STRIDE, STRIDE, DarwinExtraRamRegion0, 7, dma, 1, 0xb0000000ULL,
+-                            0xb1000000ULL, runs, pre(runs, 6), 16, &st);
+-  assert(st.window == 8);
+-  // the budget: 14 records before, so two stage-3 records remain: the video one and the largest GPU one
+-  layout();
+-  n = post(runs, pre(runs, 14), dma, 1, 16, &st);
+-  assert(n == 16 && st.runs == 2 && st.dropped == 5);
+-  assert(runs[14].base == 0xa7800000ULL && runs[14].use == 1 && runs[15].base == 0xbda00000ULL && runs[15].use == 3);
+-  // exactly 16: nothing dropped
+-  n = post(runs, pre(runs, 9), dma, 1, 16, &st);
+-  assert(n == 16 && st.dropped == 0);
+-  // full before: unchanged; a malformed stride: unchanged
+-  assert(post(runs, pre(runs, 16), dma, 1, 16, &st) == 16);
+-  assert(DarwinExtraRamPostEbs(gMap, (unsigned long long)gDescs * STRIDE, 36, DarwinExtraRamRegion0, 7, dma, 1, kWin0, kWin1, runs,
+-                               6, 16, &st) == 6 && st.malformed);
+-  assert(DarwinExtraRamPostEbs(gMap, (unsigned long long)gDescs * STRIDE - 8, STRIDE, DarwinExtraRamRegion0, 7, dma, 1, kWin0, kWin1,
+-                               runs, 6, 16, &st) == 6 && st.malformed);
+-  // only stage-3 rows count: the stage 1/2 rows of the table are not published again
+-  assert(DarwinExtraRamRegion0[3].stage == DARWIN_EXTRA_RAM_POST_STAGE && DarwinExtraRamRegion0[2].stage == 2);
+-  // the encoded property stays packed
+-  layout();
+-  n = post(runs, pre(runs, 6), dma, 1, 16, &st);
+-  unsigned char p[DARWIN_EXTRA_RAM_PROP_BYTES];
+-  DarwinExtraRamEncode(runs, n, p);
+-  for (unsigned i = 0; i < n; i++) { assert(DarwinExtraRamGet(p + 24 * i + 8, 8) != 0); }
+-  for (unsigned i = 24 * n; i < sizeof p; i++) { assert(p[i] == 0); }
+-}
+-
+-int main(void) {
+-  DARWIN_EXTRA_RUN runs[DARWIN_EXTRA_RAM_MAX_RUNS];
+-  unsigned n = 0, dropped = 0;
+-  const unsigned long long window = 0x8c0004000ULL;
+-  // Out-of-order descriptors and a merged pair, with the R1 holes enforced even if the map spans them.
+-  n = collect(runs, n, 8, 0x8b0000000ULL, window, window, &dropped);
+-  n = collect(runs, n, 8, 0x8a0000000ULL, 0x8b0000000ULL, window, &dropped);
+-  n = collect(runs, n, 8, 0x87f000000ULL, 0x8a0000000ULL, window, &dropped);
+-  n = collect(runs, n, 8, window, 0xc00000000ULL, window, &dropped);
+-  n = collect(runs, n, 8, 0x80000000ULL, 0x100000000ULL, window, &dropped);
+-  assert(n == 3 && dropped == 0);
+-  assert(runs[0].base == 0x880000000ULL && runs[0].size == 758 * MiB);
+-  assert(runs[1].base == 0x8b0000000ULL && runs[1].size == 84 * MiB);
+-  assert(runs[2].base == 0x8b5800000ULL && runs[2].size == 28 * MiB);
+-  assert(DarwinExtraRamTotal(runs, n) == 870 * MiB);
+-  assert(collect(runs, 0, 1, 0x880000000ULL, window, 0x880300000ULL, &dropped) == 1);
+-  assert(runs[0].size == 2 * MiB && dropped == 0);
+-  assert(collect(runs, 1, 1, 0x890000000ULL, window, window, &dropped) == 1 && dropped == 3);
+-
+-  testRegion0();
+-  runs[1] = DarwinExtraRamRegion0[0].run;
+-  runs[2] = DarwinExtraRamRegion0[1].run;
+-  unsigned char p[DARWIN_EXTRA_RAM_PROP_BYTES];
+-  const unsigned char expected[] = {
+-    0, 0, 0, 0x80, 8, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+-    0, 0, 0xe0, 0x89, 0, 0, 0, 0, 0, 0, 0x20, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0,
+-    0, 0, 0xe0, 0x9e, 0, 0, 0, 0, 0, 0, 0x60, 4, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+-  };
+-  assert(sizeof(p) == 384);
+-  DarwinExtraRamEncode(runs, 3, p);
+-  assert(!memcmp(p, expected, sizeof(expected)));
+-  for (unsigned i = sizeof(expected); i < sizeof(p); i++) { assert(p[i] == 0); }
+-  DarwinExtraRamEncode(runs, 0, p);
+-  for (unsigned i = 0; i < sizeof(p); i++) { assert(p[i] == 0); }
+-  testPostEbs();
+-  puts("PASS: extra-ram region1 clipping, region0 map decisions, stage-3 post-ExitBootServices records and mixed-bank ADT records");
+-  return 0;
+-}
+diff --git a/Test/memory-plan.c b/Test/memory-plan.c
+new file mode 100644
+index 0000000..f430597
+--- /dev/null
++++ b/Test/memory-plan.c
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "../DarwinBootPkg/Driver/MemoryPlan.h"
++
++#define MiB 0x100000ULL
++#define GiB 0x40000000ULL
++
++static void test_l1_legacy_geometry(void) {
++  MEMORY_PLAN_EFI_RANGE map[] = {{0x8c0000000ULL, 13 * GiB, 0, 7, 0}};
++  MEMORY_PLAN p;
++  MemoryPlanBuild(&p, NULL, 0, 0, map, 1, 120 * MiB, 0x4000);
++  assert(p.level == MEMORY_PLAN_LEVEL_L1 && p.reason == MEMORY_PLAN_REASON_NO_FDT);
++  assert(p.window_base == 0x8c0004000ULL && p.window_size == 13 * GiB - 4 * MiB);
++  assert(p.pram_base == 0xbffe00000ULL && p.outside_count == 0);
++}
++
++static void test_ranges(void) {
++  MEMORY_PLAN_RANGE left[] = {{0x1003, 0x4000}}, holes[] = {{0x2001, 0x1000}}, out[4];
++  unsigned int n = 0;
++  assert(mp_subtract(out, &n, 4, left, 1, holes, 1) && n == 2);
++  assert(out[0].base == 0x1003 && out[0].size == 0x2001 - 0x1003);
++  assert(out[1].base == 0x3001 && out[1].size == 0x5003 - 0x3001);
++  assert(mp_normalize(out, &n) && n == 2);
++}
++
++static void test_final_map_and_encoding(void) {
++  MEMORY_PLAN p;
++  mp_zero(&p, sizeof(p)); p.level = MEMORY_PLAN_LEVEL_L0; p.low_count = 1;
++  p.low[0].base = 0xa7000000ULL; p.low[0].size = 0x11000000ULL;
++  MEMORY_PLAN_EFI_RANGE map[] = {
++    {0xa7000000ULL, 0x600000, 0, 4, 0},
++    {0xa7600000ULL, 0x1000, MEMORY_PLAN_EFI_RUNTIME, 6, 0},
++    {0xa7601000ULL, 0x109ff000, 0, 4, 0},
++  };
++  MEMORY_PLAN_RANGE dma[] = {{0xa760d000ULL, 0x1000}};
++  assert(MemoryPlanFinalize(&p, map, 3, dma, 1));
++  assert(p.kept_count == 1 && p.kept[0].base == dma[0].base);
++  assert(p.outside_count == 3); // before runtime, between runtime and DMA, after DMA
++  assert(p.outside_bytes == p.low[0].size - 2 * MEMORY_PLAN_PAGE);
++  for (unsigned int i = 0; i < p.outside_count; ++i) {
++    assert(p.outside[i].base + p.outside[i].size <= 0xa7600000ULL || p.outside[i].base >= 0xa7601000ULL);
++    assert(p.outside[i].base + p.outside[i].size <= dma[0].base || p.outside[i].base >= dma[0].base + dma[0].size);
++  }
++  unsigned char summary[MEMORY_PLAN_SUMMARY_BYTES];
++  p.window_base = 0x880000000ULL; p.window_size = 14 * GiB - 4 * MiB; p.usable = 13 * GiB;
++  MemoryPlanEncodeSummary(&p, summary);
++  assert(summary[0] == 1 && summary[4] == 0 && summary[16] == p.outside_count && summary[20] == 1);
++  unsigned char encoded[MEMORY_PLAN_MAX_OUTSIDE * 16 + 1];
++  memset(encoded, 0xff, sizeof(encoded));
++  MemoryPlanEncodeRanges(p.outside, p.outside_count, MEMORY_PLAN_MAX_OUTSIDE, encoded);
++  assert(encoded[MEMORY_PLAN_MAX_OUTSIDE * 16] == 0xff);
++}
++
++static void test_final_capacity_fails_closed(void) {
++  MEMORY_PLAN p;
++  mp_zero(&p, sizeof(p)); p.level = MEMORY_PLAN_LEVEL_L0; p.low_count = 1;
++  p.low[0].base = 0x89e00000ULL; p.low[0].size = 129 * 2 * MEMORY_PLAN_PAGE;
++  MEMORY_PLAN_EFI_RANGE map[129];
++  for (unsigned int i = 0; i < 129; ++i) {
++    map[i].base = p.low[0].base + i * 2 * MEMORY_PLAN_PAGE; map[i].size = MEMORY_PLAN_PAGE;
++    map[i].attribute = 0; map[i].type = 7; map[i].pad = 0;
++  }
++  assert(!MemoryPlanFinalize(&p, map, 129, NULL, 0));
++  assert(p.outside_count == 0 && p.kept_count == 0 && p.outside_bytes == 0);
++}
++
++int main(void) {
++  test_l1_legacy_geometry();
++  test_ranges();
++  test_final_map_and_encoding();
++  test_final_capacity_fails_closed();
++  puts("PASS: MemoryPlan L1 legacy geometry, range subtraction, post-EBS DMA/runtime filtering and encoding bounds");
++  return 0;
++}
+diff --git a/Test/test-extra-ram-adt.py b/Test/test-extra-ram-adt.py
+deleted file mode 100644
+index ce6b346..0000000
+--- a/Test/test-extra-ram-adt.py
++++ /dev/null
+@@ -1,76 +0,0 @@
+-#!/usr/bin/env python3
+-# SPDX-License-Identifier: BSD-2-Clause-Patent
+-"""Compile the production AdtNode and check /chosen piano-extra-ram (RAM16G R1 + R3): found once in /chosen with its exact length,
+-refused elsewhere, twice or with another length; absent leaves ExtraOffset unset (the old trees parse as before). Also check the boot argument cap on region0 publication."""
+-import ctypes, struct, subprocess, tempfile
+-from pathlib import Path
+-root = Path(__file__).resolve().parents[1]
+-src = (root / 'DarwinBootPkg/Driver/DarwinBoot.c').read_text()
+-fn = src[src.index('STATIC\nBOOLEAN\nAdtNode'):src.index('STATIC\nBOOLEAN\nValidTrustCaches')]
+-stage_fn = src[src.index('STATIC\nUINTN\nExtraRamStage'):src.index('STATIC\nDARWIN_EXTRA_DECISION\nExtraRamRegion0Decision')]
+-pre = '''
+-#include <stdint.h>
+-#include <stddef.h>
+-#include <string.h>
+-typedef uint8_t UINT8; typedef uint32_t UINT32; typedef uint64_t UINT64; typedef size_t UINTN; typedef int BOOLEAN;
+-typedef unsigned short CHAR16; typedef char CHAR8;
+-#define STATIC static
+-#define CONST const
+-#define TRUE 1
+-#define FALSE 0
+-#define MAX_UINTN SIZE_MAX
+-#define ALIGN_VALUE(v,a) (((v)+((a)-1)) & ~((UINTN)(a)-1))
+-#define CompareMem(a,b,n) memcmp(a,b,n)
+-#define AsciiStrCmp(a,b) strcmp(a,b)
+-#define AsciiStrnCmp(a,b,n) strncmp(a,b,n)
+-static const void *ScanMem8(const void *p, UINTN n, UINT8 v) { return memchr(p, v, n); }
+-static UINT32 U32(const void *p) { UINT32 v; memcpy(&v,p,4); return v; }
+-static UINT64 U64(const void *p) { UINT64 v; memcpy(&v,p,8); return v; }
+-#include "WindowSize.h"
+-#include "ExtraRam.h"
+-'''
+-glue = '''
+-unsigned stage(const CHAR8 *args) { return (unsigned)ExtraRamStage(args); }
+-long long check(const UINT8 *p, UINTN n) {
+-  UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN, x = MAX_UINTN; UINT64 w = 0; BOOLEAN kp = 0;
+-  if (!AdtNode(p, n, &off, 0, 3, &r, &t, &a, &pol, &w, &kp, &x) || off != n) { return -2; }
+-  return x == MAX_UINTN ? -1 : (long long)x;
+-}
+-'''
+-def prop(name, data):
+-    b = name.encode().ljust(32, b'\0') + struct.pack('<I', len(data)) + data
+-    return b + b'\0' * ((-len(b)) % 4)
+-def node(props, children=()):
+-    return struct.pack('<II', len(props), len(children)) + b''.join(props) + b''.join(children)
+-N = 24 * 16
+-with tempfile.TemporaryDirectory() as tmp:
+-    w = Path(tmp); (w / 'adt.c').write_text(pre + fn + stage_fn + glue)
+-    subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-shared', '-fPIC', '-I', str(root / 'DarwinBootPkg/Driver'),
+-                    str(w / 'adt.c'), '-o', str(w / 'adt.dylib')], check=True)
+-    lib = ctypes.CDLL(str(w / 'adt.dylib')); lib.check.restype = ctypes.c_longlong
+-    def check(blob): return lib.check(ctypes.create_string_buffer(blob), len(blob))
+-    chosen = lambda extra: node([prop('name', b'chosen\0')] + extra)
+-    tree = lambda c: node([prop('name', b'device-tree\0')], [c, node([prop('name', b'cpus\0')])])
+-    t = tree(chosen([prop('piano-extra-ram', bytes(N))]))
+-    off = check(t); assert off > 0 and t[off:off + N] == bytes(N), off
+-    assert check(tree(chosen([]))) == -1                                    # absent: unset, the tree still parses
+-    assert check(tree(chosen([prop('piano-extra-ram', bytes(136))]))) == -2     # legacy R1 length
+-    assert check(tree(chosen([prop('piano-extra-ram', bytes(N))] * 2))) == -2   # twice
+-    other = node([prop('name', b'device-tree\0')], [chosen([]), node([prop('name', b'cpus\0'), prop('piano-extra-ram', bytes(N))])])
+-    assert check(other) == -2                                               # not in /chosen
+-    print('PASS: /chosen piano-extra-ram placeholder: found with its length, absent unset, wrong length / twice / outside /chosen refused')
+-    lib.stage.argtypes = (ctypes.c_char_p,)
+-    lib.stage.restype = ctypes.c_uint
+-    assert lib.stage(b'') == 1                                              # absent: today's records (stage 1)
+-    assert lib.stage(b'piano-extra-ram-stage=2') == 2
+-    assert lib.stage(b'piano-extra-ram-stage=3') == 3
+-    assert lib.stage(b'piano-extra-ram-stage=9') == 3                       # clamped to the firmware cap
+-    assert lib.stage(b'piano-extra-ram-stage=12') == 3
+-    assert lib.stage(b'piano-extra-ram-stage=0x3') == 3
+-    assert lib.stage(b'piano-gpu-tier=1 piano-extra-ram-stage=0 piano-video=6') == 0
+-    assert lib.stage(b'piano-extra-ram-stage=0x0') == 0
+-    assert lib.stage(b'piano-extra-ram-stage=000') == 0
+-    assert lib.stage(b'xpiano-extra-ram-stage=0 piano-extra-ram-stage=01') == 1
+-    assert lib.stage(b'piano-extra-ram-stage=0\tpiano-extra-ram-stage=1') == 1
+-    assert lib.stage(b'piano-extra-ram-stage=3 piano-extra-ram-stage=2') == 2    # the last one wins
+-print('PASS: region0 defaults to stage 1, stage 0 disables publication, stages 2 and 3 are honoured, larger ones clamp to 3')
+diff --git a/Test/test-kernel-parser.py b/Test/test-kernel-parser.py
+index bb21e23..d98c348 100644
+--- a/Test/test-kernel-parser.py
++++ b/Test/test-kernel-parser.py
+@@ -9,7 +9,7 @@ import tempfile
+ 
+ source = (Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver/DarwinBoot.c').read_text()
+ types = source[source.index('typedef struct {'):source.index('STATIC EFI_HANDLE')]
+-parser = source[source.index('STATIC\nEFI_STATUS\nParseKernelHeader'):source.index('STATIC\nBOOLEAN\nAdtNode')]
++parser = source[source.index('STATIC\nEFI_STATUS\nParseKernelHeader'):source.index('typedef struct {\n  UINTN Window, DramBase')]
+ preamble = '''
+ #include <stdint.h>
+ #include <stddef.h>
+diff --git a/Test/test-memory-plan-adt.py b/Test/test-memory-plan-adt.py
+new file mode 100644
+index 0000000..d00bc0b
+--- /dev/null
++++ b/Test/test-memory-plan-adt.py
+@@ -0,0 +1,109 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Compile production AdtNode + MemoryPlanAdtValidate and test universal/old ADT classification."""
++import ctypes
++import struct
++import subprocess
++import tempfile
++from pathlib import Path
++
++root = Path(__file__).resolve().parents[1]
++src = (root / 'DarwinBootPkg/Driver/DarwinBoot.c').read_text()
++fn = src[src.index('typedef struct {\n  UINTN Window, DramBase'):src.index('STATIC\nBOOLEAN\nValidTrustCaches')]
++validate = src[src.index('STATIC\nBOOLEAN\nMemoryPlanPlaceholderZero'):src.index('STATIC\nVOID\nMemoryPlanAdtSummary')]
++pre = r'''
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++typedef uint8_t UINT8; typedef uint32_t UINT32; typedef uint64_t UINT64; typedef size_t UINTN; typedef int BOOLEAN;
++typedef void VOID;
++typedef unsigned short CHAR16; typedef char CHAR8;
++#define STATIC static
++#define CONST const
++#define TRUE 1
++#define FALSE 0
++#define MAX_UINTN SIZE_MAX
++#define ALIGN_VALUE(v,a) (((v)+((a)-1)) & ~((UINTN)(a)-1))
++#define CompareMem(a,b,n) memcmp(a,b,n)
++#define AsciiStrCmp(a,b) strcmp(a,b)
++static const void *ScanMem8(const void *p, UINTN n, UINT8 v) { return memchr(p, v, n); }
++static UINT32 U32(const void *p) { UINT32 v; memcpy(&v,p,4); return v; }
++static UINT64 U64(const void *p) { UINT64 v; memcpy(&v,p,8); return v; }
++#include "WindowSize.h"
++#include "MemoryPlan.h"
++'''
++glue = r'''
++int check(const UINT8 *p, UINTN n) {
++  UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN;
++  UINT64 w = 0; BOOLEAN kp = 0; MEMORY_ADT_OFFSETS m;
++  MemoryAdtOffsetsInit(&m);
++  if (!AdtNode(p, n, &off, 0, 3, &r, &t, &a, &pol, &w, &kp, &m) || off != n) { return -2; }
++  if (!m.Present) { return -1; }
++  return MemoryPlanAdtValidate(p, &m) ? 1 : 0;
++}
++'''
++
++
++def prop(name, data):
++    b = name.encode().ljust(32, b'\0') + struct.pack('<I', len(data)) + data
++    return b + b'\0' * ((-len(b)) % 4)
++
++
++def node(props, children=()):
++    return struct.pack('<II', len(props), len(children)) + b''.join(props) + b''.join(children)
++
++
++def chosen(extra=(), base=True):
++    props = [prop('name', b'chosen\0')]
++    if base:
++        props += [prop('darwinboot-memory-size', struct.pack('<Q', 0x33fc00000)),
++                  prop('dram-base', struct.pack('<Q', 0x8c0000000)), prop('dram-size', struct.pack('<Q', 0x340000000))]
++    return node([*props, *extra])
++
++
++def tree(c, pram=True):
++    children = [c, node([prop('name', b'cpus\0')])]
++    if pram:
++        children.append(node([prop('name', b'pram\0'), prop('reg', struct.pack('<QQ', 0xbffe00000, 0x100000))]))
++    return node([prop('name', b'device-tree\0')], children)
++
++
++PLACEHOLDERS = [prop('darwinboot-dram-banks', bytes(16 * 16)),
++                prop('darwinboot-memory-excluded', bytes(16 * 16)),
++                prop('darwinboot-memory-outside', bytes(128 * 16)),
++                prop('darwinboot-memory-outside-kept', bytes(16 * 16)),
++                prop('piano-memory-plan', bytes(80))]
++
++with tempfile.TemporaryDirectory() as tmp:
++    w = Path(tmp)
++    (w / 'adt.c').write_text(pre + fn + validate + glue)
++    subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-shared', '-fPIC', '-I',
++                    str(root / 'DarwinBootPkg/Driver'), str(w / 'adt.c'), '-o', str(w / 'adt.dylib')], check=True)
++    lib = ctypes.CDLL(str(w / 'adt.dylib'))
++    lib.check.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
++    lib.check.restype = ctypes.c_int
++
++    def check(blob):
++        return lib.check(ctypes.create_string_buffer(bytes(blob)), len(blob))
++
++    universal = tree(chosen(PLACEHOLDERS))
++    assert check(universal) == 1
++    assert check(tree(chosen([]))) == -1                         # old ADT: L2
++    assert check(tree(chosen([prop('piano-extra-ram', bytes(384))]))) == -1  # legacy pool is ignored, never published
++    for i in range(1, len(PLACEHOLDERS)):
++        assert check(tree(chosen(PLACEHOLDERS[:i]))) == 0         # partial universal set: malformed, not L2
++    assert check(tree(chosen(PLACEHOLDERS), pram=False)) == 0
++    nonzero = bytearray(universal)
++    at = nonzero.index(b'darwinboot-memory-outside\0') + 36
++    nonzero[at] = 1
++    assert check(nonzero) == 0
++    assert check(tree(chosen([prop('darwinboot-dram-banks', bytes(255))]))) == -2
++    assert check(tree(chosen(PLACEHOLDERS * 2))) == -2
++    assert check(node([prop('name', b'device-tree\0')], [chosen([]), node([prop('name', b'cpus\0'), PLACEHOLDERS[0]])])) == -2
++    bad_pram = node([prop('name', b'device-tree\0')],
++                    [chosen(PLACEHOLDERS), node([prop('name', b'pram\0'), prop('reg', bytes(8))])])
++    assert check(bad_pram) == -2
++    for cut in (0, 7, len(universal) - 1):
++        assert check(universal[:cut]) == -2
++    assert check(universal + b'\0') == -2
++print('PASS: universal ADT placeholders validate; old ADT selects L2; partial/nonzero/misplaced/malformed sets refuse')
+diff --git a/Test/test-packed-ramdisk.py b/Test/test-packed-ramdisk.py
+index 7608f5d..8030cf9 100644
+--- a/Test/test-packed-ramdisk.py
++++ b/Test/test-packed-ramdisk.py
+@@ -4,8 +4,10 @@ import ctypes
+ from pathlib import Path
+ import struct
+ import subprocess
++import sys
+ import tempfile
+ 
++sys.path.insert(0, str(Path(__file__).resolve().parent))
+ from packed_ramdisk import inspect, pack, regions
+ 
+ header = Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver/PackedRamdisk.h'

@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Universal memory-plan ADT round-trip, malformed-input and old/new-FD static compatibility tests."""
+import importlib.util
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+DEVICE = TOOLS.parents[1]
+sys.path.insert(0, str(TOOLS))
+import adt_memory_plan as x
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def prop(name, data):
+    b = name.encode().ljust(32, b'\0') + struct.pack('<I', len(data)) + data
+    return b + b'\0' * ((-len(b)) % 4)
+
+
+def node(props, children=()):
+    return struct.pack('<II', len(props), len(children)) + b''.join(props) + b''.join(children)
+
+
+def old_tree():
+    chosen = node([prop('name', b'chosen\0'), prop('darwinboot-memory-size', struct.pack('<Q', 0x33fc00000)),
+                   prop('dram-base', struct.pack('<Q', 0x8c0000000)), prop('dram-size', struct.pack('<Q', 0x340000000))],
+                  [node([prop('name', b'memory-map\0'), prop('RAMDisk', bytes(16))])])
+    return node([prop('name', b'device-tree\0')],
+                [node([prop('name', b'cpus\0')]), chosen,
+                 node([prop('name', b'pram\0'), prop('reg', struct.pack('<QQ', 0xbffe00000, 0x100000))])])
+
+
+class RoundTrip(unittest.TestCase):
+    def test_insert_parse_and_refusals(self):
+        tree = old_tree()
+        out = x.add_memory_plan_placeholders(tree)
+        self.assertTrue(x.has_memory_plan(out))
+        self.assertFalse(x.has_memory_plan(tree))
+        self.assertEqual(len(out), len(tree) + sum(36 + size for _, size in x.PLACEHOLDERS))
+        values = x.memory_plan_properties(out)
+        for name, size in x.PLACEHOLDERS:
+            self.assertEqual(values[name], bytes(size))
+        parsed, end = load('adt_dump', TOOLS / 'adt-dump.py').parse(out)
+        self.assertEqual(end, len(out))
+        chosen = next(props for props, _ in parsed[1] if dict(props).get('name') == b'chosen\0')
+        self.assertEqual(struct.unpack('<Q', dict(chosen)['darwinboot-memory-size'])[0], 0x33fc00000)
+        self.assertEqual(x.ensure_memory_plan_placeholders(out), out)
+        self.assertEqual(x.ensure_memory_plan_placeholders(tree), out)
+        with self.assertRaisesRegex(ValueError, 'already'):
+            x.add_memory_plan_placeholders(out)
+        bad = bytearray(out)
+        at = bad.index(b'darwinboot-memory-outside\0') + 36
+        bad[at] = 1
+        with self.assertRaisesRegex(ValueError, 'zeroed placeholder'):
+            x.ensure_memory_plan_placeholders(bad)
+
+    def test_malformed_inputs(self):
+        tree = old_tree()
+        with self.assertRaises(ValueError):
+            x.memory_plan_properties(tree + b'\0')
+        with self.assertRaises(ValueError):
+            x.memory_plan_properties(tree[:-1])
+        outside = node([prop('name', b'device-tree\0')],
+                       [node([prop('name', b'chosen\0')]), node([prop('name', b'cpus\0'),
+                                                                  prop('piano-memory-plan', bytes(80))])])
+        with self.assertRaisesRegex(ValueError, 'outside /chosen'):
+            x.memory_plan_properties(outside)
+        duplicate = node([prop('name', b'device-tree\0')],
+                         [node([prop('name', b'chosen\0'), prop('piano-memory-plan', bytes(80)),
+                                prop('piano-memory-plan', bytes(80))])])
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            x.memory_plan_properties(duplicate)
+        partial = bytearray(tree)
+        payload = prop('piano-memory-plan', bytes(80))
+        # A partial set is not silently accepted as universal.
+        off, end = x.find_chosen(partial)
+        partial[end:end] = payload
+        struct.pack_into('<I', partial, off, struct.unpack_from('<I', partial, off)[0] + 1)
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            x.ensure_memory_plan_placeholders(partial)
+
+
+class GeneratedAdt(unittest.TestCase):
+    def test_default_adt_is_universal_with_legacy_static_values(self):
+        research = Path(os.environ.get('UNIXNU_RESEARCH', Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research'))
+        if not (shutil.which('dtc') and (research / 'UniXNU/scripts/unixnu/config.py').exists()
+                and (research / 'UniXNU-sm8750-common/dts').exists()):
+            self.skipTest(f'no dtc or research tree at {research}')
+        with tempfile.TemporaryDirectory(prefix='adt-memory-plan-') as tmp:
+            out = Path(tmp) / 'piano.adt'
+            env = {**os.environ, 'UNIXNU_RESEARCH': str(research)}
+            result = subprocess.run([sys.executable, str(TOOLS / 'make-piano-adt.py'), str(out),
+                                     '--unique-chip-id', '47554e5941480001', '--data', '--trust'],
+                                    capture_output=True, text=True, env=env, cwd=DEVICE)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            tree = out.read_bytes()
+            self.assertTrue(x.has_memory_plan(tree))
+            parsed = load('adt_dump', TOOLS / 'adt-dump.py').parse_tree(tree)
+            chosen = next(dict(props) for props, _ in parsed[1] if dict(props).get('name') == b'chosen\0')
+            # New ESP + old FD: these are exactly the old 16g L2 inputs.
+            self.assertEqual(struct.unpack('<Q', chosen['darwinboot-memory-size'])[0], 0x33fc00000)
+            self.assertEqual(struct.unpack('<QQ', chosen['dram-base'] + chosen['dram-size']),
+                             (0x8c0000000, 0x340000000))
+            pram = next(dict(props) for props, _ in parsed[1] if dict(props).get('name') == b'pram\0')
+            self.assertEqual(struct.unpack('<QQ', pram['reg']), (0xbffe00000, 0x100000))
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
