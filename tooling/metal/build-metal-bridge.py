@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Build a path-remapped arm64e static bridge from a trusted input manifest."""
 import argparse
+from contextlib import ExitStack
 import hashlib
 import importlib
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,7 @@ inputs = kernel.inputs
 LEGACY_TRANSLATOR = '720ef1ce9ae2a2068999a8675717418b9416283e'
 RELEASE_TRANSLATOR = '624bab3918de5b978e1101517abca2b4fa426565'
 TARGET = 'arm64e-apple-darwin'
+PIANO_PURGEABLE = Path(__file__).resolve().parent / 'turnip-a830/frontend/runtime/0001-piano-native-bo-purgeability.patch'
 
 
 def verified_inputs(manifest):
@@ -57,7 +60,7 @@ def tool(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def build(paths, toolchain, runtime_id, translator_commit, output):
+def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeable=False):
     adapter = paths['native_metal']
     source = paths['translator']
     sdk = tool('xcrun', '--sdk', 'macosx', '--show-sdk-path')
@@ -68,8 +71,15 @@ def build(paths, toolchain, runtime_id, translator_commit, output):
     if any(output.is_relative_to(path) for path in (source, adapter)):
         raise ValueError('the bridge output must be outside the verified source directories')
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.bridge-', dir=output.parent) as temp:
-        work = Path(temp)
+    with ExitStack() as cleanup:
+        work = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='.bridge-', dir=output.parent)))
+        if piano_purgeable:
+            staged = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='.bridge-translator-', dir=output.parent)))
+            shutil.copytree(source, staged, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
+            subprocess.run(['/usr/bin/patch', '-f', '-F', '0', '-V', 'never', '-p1',
+                            '-i', PIANO_PURGEABLE], cwd=staged, check=True)
+            source = staged
+            runtime_id = hashlib.sha256(runtime_id.encode() + PIANO_PURGEABLE.read_bytes()).hexdigest()[:32]
         fixtures = source / 'crates/metal2vulkan-validation/fixtures/public'
         air_inputs = {
             'NMB_FIXTURE_AIR': fixtures / 'examples/runtime_examples.ll',
@@ -133,15 +143,19 @@ def main():
     parser.add_argument('manifest', type=Path)
     parser.add_argument('output', type=Path, nargs='?')
     parser.add_argument('--check-inputs', action='store_true', help='verify the manifest files without compiling')
+    parser.add_argument('--piano-purgeable', action='store_true',
+                        help='apply the native ABI v3 Metal runtime patch to a staged c179 translator')
     args = parser.parse_args()
     if args.check_inputs == bool(args.output):
         parser.error('specify either --check-inputs or an output archive path')
     try:
         paths, toolchain, runtime_id, translator_commit = verified_inputs(args.manifest.resolve(strict=True))
+        if args.piano_purgeable and (translator_commit != RELEASE_TRANSLATOR or args.check_inputs):
+            parser.error('--piano-purgeable requires a release translator and an output archive')
         if args.check_inputs:
             print(f'Metal bridge inputs verified. Runtime ID {runtime_id}')
         else:
-            build(paths, toolchain, runtime_id, translator_commit, args.output.resolve())
+            build(paths, toolchain, runtime_id, translator_commit, args.output.resolve(), args.piano_purgeable)
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'Metal bridge: {error}\n')
 

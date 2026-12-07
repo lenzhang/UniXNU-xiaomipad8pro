@@ -1,0 +1,256 @@
+metal2vulkan runtime: forward exclusive Metal storage purgeability to native Turnip
+
+Use the existing upstream Metal attribute eligibility rules. Keep the
+Vulkan/Metal fallback for pooled, imported and CPU-addressable placements.
+Native private resources use exclusive blocks and return them to Turnip
+instead of recycling native purgeable state between unrelated resources.
+
+SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1091,8 +1091,15 @@
+     }
+ }
+ 
++#[used]
++#[unsafe(no_mangle)]
++pub static nmb_piano_purgeable_abi_3: u8 = 3;
++
++pub(super) type PianoPurge = unsafe extern "system" fn(vk::Device, vk::DeviceMemory, u32) -> u32;
++
+ /// The device's memory: one [`Pool`] per memory type for buffers, and one for images.
+ pub(super) struct Memory {
++    piano_purge: Option<PianoPurge>,
+     types: Vec<vk::MemoryType>,
+     /// The buffers' pools by memory type, then the images' ([`Memory::pool`]).
+     pools: Vec<Pool<Block>>,
+@@ -1197,6 +1204,7 @@
+         let count = properties.memory_type_count as usize;
+         let types = properties.memory_types[..count.min(vk::MAX_MEMORY_TYPES)].to_vec();
+         Memory {
++            piano_purge: None,
+             pools: (types.iter().chain(&types))
+                 .map(|_| Pool::default())
+                 .collect(),
+@@ -1232,6 +1240,24 @@
+             0 => u64::MAX,
+             bytes => bytes / 16,
+         };
++    }
++
++    pub(super) fn enable_piano_purge(&mut self, purge: Option<PianoPurge>) {
++        self.piano_purge = purge;
++    }
++
++    /// One exclusive native BO which no CPU address or peer placement can still use.
++    pub(super) fn piano_purge_for(&self, placement: &Placement) -> Option<PianoPurge> {
++        let purge = self.piano_purge?;
++        let pool = self.pool_ref(placement.holds, placement.type_index);
++        let index = placement.block?;
++        let block = pool.payload(index)?;
++        if pool.pooled(index) || block.imported || placement.mapped.is_some()
++            || placement.offset != 0 || placement.size != block.size
++        {
++            return None;
++        }
++        Some(purge)
+     }
+ 
+     /// Log each `VkDeviceMemory` allocated, imported or freed from now on to `log`
+@@ -1584,7 +1610,8 @@
+         }
+         self.age_spare(device, now);
+         match freed {
+-            Some((block, true)) if holds == Holds::Images && block.plain() && !self.held_back => {
++            Some((block, true)) if holds == Holds::Images && block.plain() && !self.held_back
++                && !(self.piano_purge.is_some() && block.mapped.is_none()) => {
+                 self.say_block("kept a dedicated block of an image spare", &block);
+                 self.spare.push(Spare {
+                     pool: (holds, type_index),
+@@ -2345,18 +2372,22 @@
+ ) -> Result<Placement, Error> {
+     let size = requirements.size.max(1);
+     let align = requirements.alignment.max(1);
+-    let (candidates, maker) = {
++    let (candidates, maker, piano) = {
+         let memory = lock(memory);
+         let bits = requirements.memory_type_bits;
+         (
+             candidates(&memory.types, bits, class, memory.unified),
+             memory.maker(),
++            memory.piano_purge.is_some(),
+         )
+     };
+     if candidates.is_empty() {
+         return Err(Error::OutOfMemory(MemoryKind::Device));
+     }
+-    let dedicated = fit == Fit::Apart || size > maker.block_bytes / 2;
++    // Isolate Metal-private storage where Metal gives a resource its own purgeable state.
++    let piano_private = piano && class == MemoryClass::Private
++        && size >= super::attributes::PURGEABLE_ALLOCATION;
++    let dedicated = piano_private || fit == Fit::Apart || size > maker.block_bytes / 2;
+     let mut failure = Error::OutOfMemory(MemoryKind::Device);
+     for type_index in candidates {
+         let pool = (holds, type_index);
+@@ -2364,7 +2395,7 @@
+             true => size,
+             false => lock(memory).next_block_bytes(pool, size),
+         };
+-        if fit == Fit::Pooled {
++        if !piano_private && fit == Fit::Pooled {
+             if let Some(placement) =
+                 lock(memory).place_pooled(device, pool, (size, align), addressed, class)?
+             {
+@@ -2373,7 +2404,7 @@
+         }
+         // A dedicated image takes a spare block of its pool where one fits ([`SPARE_FOR`]); one
+         // placed apart takes memory no submission has used ([`Fit`]).
+-        if dedicated && fit == Fit::Pooled && holds == Holds::Images && addressed.is_none() {
++        if !piano_private && dedicated && fit == Fit::Pooled && holds == Holds::Images && addressed.is_none() {
+             let mut memory = lock(memory);
+             if let Some(block) = memory.take_spare(device, pool, size) {
+                 let bytes = block.size;
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -1016,6 +1016,26 @@
+         &self.0
+     }
+ 
++    pub(super) fn piano_purgeable(
++        &self,
++        placement: &super::memory::Placement,
++        state: super::attributes::PurgeableState,
++    ) -> Result<Option<super::attributes::PurgeableState>, Error> {
++        let shared = self.shared();
++        let purge = { lock(&shared.memory).piano_purge_for(placement) };
++        let Some(purge) = purge else { return Ok(None) };
++        // The allocation lock is free before invoking the driver, which may wait for a fence.
++        // SAFETY: the caller holds the exclusive placement and the device and its loader live.
++        let previous = unsafe { purge(shared.vk().handle(), placement.memory, state.raw() as u32) };
++        if previous == 0 {
++            return Ok(None);
++        }
++        super::attributes::PurgeableState::from_raw(previous.into())
++            .map(Some)
++            .map_err(|_| super::error::internal("native BO purgeable transition refused"))
++    }
++
++
+     /// Keep room in the memory pools the runtime's encodings and commits place their own
+     /// resources in (`memory::keep_room`): called by the creation calls that may wait (a queue's,
+     /// a pipeline state's, a buffer's, a texture's, a heap's), so that no encoding or commit makes
+@@ -1604,6 +1624,18 @@
+             parking.clone(),
+             properties.description.driver_id,
+         );
++        // SAFETY: the instance still owns this loader. This private proc is served by
++        // the directly loaded native Darwin Turnip, only after a v3 kernel handshake.
++        let purge = unsafe {
++            instance.entry.get_instance_proc_addr(
++                instance.raw.handle(),
++                c"vkPianoSetMemoryPurgeable".as_ptr(),
++            )
++        };
++        // SAFETY: that proc has the PianoPurge signature, and the instance keeps it live.
++        memory.enable_piano_purge(purge.map(|f| unsafe {
++            std::mem::transmute::<unsafe extern "system" fn(), super::memory::PianoPurge>(f)
++        }));
+         memory.log_to(MemoryLog::new(instance.sink()));
+         // SAFETY: as above.
+         let physical_properties = unsafe { instance.raw.get_physical_device_properties(physical) };
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -21,7 +21,7 @@
+ //! ([`Bytes::Heap`]), so it has no `VkBuffer`, memory or address range of its own.
+ 
+ use super::address::{AddressPlacement, GpuAddress, Held, KeptToken, Place, RangeToken};
+-use super::attributes::ResourceAttributes;
++use super::attributes::{PurgeableState, ResourceAttributes};
+ use super::buffer_texture::TexelViews;
+ use super::churn_counts::Recycled;
+ use super::degradation::Degradation;
+@@ -587,7 +587,8 @@
+         // No pending command buffer uses the pages: one whose commands used the buffer holds it,
+         // and one whose resident set lists them holds them, until it completed.
+         let placement = &self.pages.memory.placement;
+-        let parked = match self.owned {
++        let piano = lock(&shared.memory).piano_purge_for(placement).is_some();
++        let parked = match self.owned && !piano {
+             true => (lock(&shared.recycled_buffers))
+                 .park(self.pages.raw, placement.handed_over(), Instant::now())
+                 .ok(),
+@@ -3091,6 +3092,17 @@
+         WeakBuffer(Arc::downgrade(&self.0))
+     }
+ 
++
++    pub(super) fn piano_purgeable(&self, state: PurgeableState) -> Result<Option<PurgeableState>, Error> {
++        let Bytes::Own(OwnBytes { lie: Lie::Fixed(fixed), .. }) = &self.0.bytes else {
++            return Ok(None);
++        };
++        if !fixed.owned || self.storage_mode() != StorageMode::Private {
++            return Ok(None);
++        }
++        self.device().piano_purgeable(&fixed.pages.memory.placement, state)
++    }
++
+     /// The buffer's label and purgeable state.
+     pub(super) fn attributes(&self) -> &ResourceAttributes {
+         &self.0.attributes
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1254,9 +1254,10 @@
+         let own = raw.filter(|_| image);
+         let parked = match (own, memory) {
+             (Some(raw), Some(placement)) => {
++                let piano = lock(&shared.memory).piano_purge_for(placement).is_some();
+                 let mut recycled = lock(&shared.textures.recycled);
+                 match recycled.holds(raw) {
+-                    true if !detached && !shareable && self.form.placement().is_none() => {
++                    true if !piano && !detached && !shareable && self.form.placement().is_none() => {
+                         let now = Instant::now();
+                         recycled.park(raw, placement.handed_over(), now).ok()
+                     }
+--- a/crates/metal2vulkan-runtime/src/attributes.rs
++++ b/crates/metal2vulkan-runtime/src/attributes.rs
+@@ -193,6 +193,9 @@
+         if self.caller_memory().is_some() || self.length() < PURGEABLE_ALLOCATION {
+             return Ok(PurgeableState::NonVolatile);
+         }
++        if let Some(previous) = self.piano_purgeable(state)? {
++            return Ok(previous);
++        }
+         let answer = self.attributes().set_purgeable_state(state);
+         if state == PurgeableState::Empty && self.storage_mode() != StorageMode::Private {
+             self.clear()?;
+--- a/crates/metal2vulkan-runtime/src/texture/attributes.rs
++++ b/crates/metal2vulkan-runtime/src/texture/attributes.rs
+@@ -72,6 +72,13 @@
+         }
+         Ok(match self.kept() {
+             Some(Kept::Image(cell)) => {
++                if let Storage::Image(image) = &self.0.storage {
++                    if let Owner::Runtime { placement, .. } = &image.owner {
++                        if let Some(previous) = self.device().piano_purgeable(placement, state)? {
++                            return Ok(previous);
++                        }
++                    }
++                }
+                 let mut current = lock(cell);
+                 let (answer, next) = set_purgeable(*current, state);
+                 *current = next;
+--- a/crates/metal2vulkan-runtime/src/heap.rs
++++ b/crates/metal2vulkan-runtime/src/heap.rs
+@@ -918,6 +918,11 @@
+         {
+             return Ok(PurgeableState::NonVolatile);
+         }
++        if let Some(bytes) = self.bytes() {
++            if let Some(previous) = bytes.piano_purgeable(state)? {
++                return Ok(previous);
++            }
++        }
+         let answer = self.attributes().set_purgeable_state(state);
+         if let (PurgeableState::Empty, Some(bytes)) = (state, self.bytes()) {
+             if self.storage_mode() == StorageMode::Shared && !self.0.used.load(Ordering::Relaxed) {

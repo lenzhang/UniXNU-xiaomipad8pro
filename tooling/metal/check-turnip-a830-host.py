@@ -2,7 +2,7 @@
 """Offline ABI handshake of the native GPU path's Turnip (docs/drivers/gpu-userspace.md §4), on the build Mac, no tablet.
 
 The very libvulkan_freedreno.dylib of out/turnip-a830/NativeAdrenoMetal.bundle (arm64e, built against Adreno830's NativeAdrenoABI.h
-v2 by tooling/metal/build-turnip-a830.sh) drives a real Vulkan instance against the host copy of Adreno830's kernel stack:
+v3 by tooling/metal/build-turnip-a830.sh) drives a real Vulkan instance against the host copy of Adreno830's kernel stack:
 Adreno830's tests/hostsim/host_gpu_service.cpp with HOSTSIM_GPU=a830 (its real GPU-context bring-up, VM, ring, submit and user-client
 code over software SMMU and CP peers, the A830's device facts and the render server's slot-0 window), behind its IOKit shim
 (tests/hostsim/host_iokit_shim.cpp, inserted with DYLD_INSERT_LIBRARIES). The shim answers as the tablet's kernel must: the service
@@ -36,7 +36,7 @@ Runs, each must pass:
      per-object limit is the connection's window, the VM's 524288 table ranges) with the 16 GiB aperture (HOSTSIM_VA=16: the render
      server's 3.5 GiB window): plugin_host-macos (the 16384x16384 textures made: a 1 GiB BO and a 1 GiB import), -macos-scatter
      (HOSTSIM_SCATTER=1: every BO one page per span, as outside the BO pool on the tablet: the 1 GiB BO is 262144 table ranges),
-     -macos-pool (HOSTSIM_POOL_MIB=1536: a BO pool as S3 reserves it, the 1 GiB BO one span of it) and -macos-slot4 (a small client's
+     -macos-slot4 (a small client's
      320 MiB window: maxBufferLength 320 MiB, the 16384x16384 textures refused before the kernel).
   5. abort_reporter (tooling/metal/turnip-a830/reporter_host.mm): the plugin's abort reporter on abort(), an uncaught exception and a
      bad access: the process dies with the same signal and says why on stderr first.
@@ -191,19 +191,6 @@ def main():
     macos_flags = kernel_flags + ['-DADRENO830_MACOS']
     macos_objects = kits + [compile_one(A830 / f'{n}.cpp', macos_out / f'{n}.o', macos_flags, headers) for n in CORE]
     macos_objects.append(compile_one(SIM / 'host_gpu_service.cpp', macos_out / 'host_gpu_service.o', macos_flags, headers))
-    # NativeAdrenoSubmit's admission switch and in-flight peak (machdep.piano_gpu_ext_inflight, gpu-gap B) are defined in
-    # Adreno830Status.cpp, the board's status rows, which this core does not link: the host's copies, at the kernel's defaults (0: one
-    # job per external range), only for a tree whose submit path reads them and whose core does not define them.
-    submit_source = (A830 / 'NativeAdrenoSubmit.cpp').read_text()
-    status_globals = [n for n in ('adreno830_ext_inflight', 'adreno830_gap_jobs_peak') if n in submit_source]
-    if status_globals:
-        stub = out / 'host_status_globals.cpp'
-        stub_text = '#include <cstdint>\n' + ''.join(f'volatile uint32_t {n} = 0;\n' for n in status_globals)
-        if not stub.exists() or stub.read_text() != stub_text:
-            stub.write_text(stub_text)
-        stub_object = compile_one(stub, out / 'host_status_globals.o', [], [])
-        objects.append(stub_object)
-        macos_objects.append(stub_object)
     # The shim, answering the macOS plugin's service name as the iOS one: a generated copy, the source stays as it is.
     shim_source = out / 'host_iokit_shim.cpp'
     text = (SIM / 'host_iokit_shim.cpp').read_text()
@@ -229,7 +216,7 @@ def main():
         run(['xcrun', 'clang', *ARCH, '-std=c11', '-O1', '-I', vulkan, SIM / 'vulkan_smoke.c', '-o', smoke])
     deferred = out / ('deferred_bo_sanitized' if a.bridge_regressions else 'deferred_bo')
     sanitizers = ['-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'] if a.bridge_regressions else []
-    if stale(deferred, SIM / 'deferred_bo.cpp', abi / 'NativeAdrenoABI.v2.h'):
+    if stale(deferred, SIM / 'deferred_bo.cpp', abi / 'NativeAdrenoABI.v3.h'):
         run(['xcrun', 'clang++', *ARCH, '-std=c++23', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
              *sanitizers, '-I', vulkan, '-I', abi, SIM / 'deferred_bo.cpp', '-o', deferred])
 
@@ -366,7 +353,8 @@ def main():
             check('plugin_host-drawable-completion', [host, executable, library, cache],
                   dict(macos, PIANO_TEST_DRAWABLE_COMPLETION='1'), plugin_host_verdict)
         for label, extra in [('plugin_host-macos', {}), ('plugin_host-macos-scatter', {'HOSTSIM_SCATTER': '1'}),
-                             ('plugin_host-macos-pool', {'HOSTSIM_POOL_MIB': '1536'}), ('plugin_host-macos-slot4', {'HOSTSIM_SLOT': '4'})]:
+                             ('plugin_host-macos-purgeable', {'PIANO_TEST_PURGEABLE': '1', 'TU_DARWIN_BO_CACHE': '0'}),
+                             ('plugin_host-macos-slot4', {'HOSTSIM_SLOT': '4'})]:
             check(label, [host, executable, library, cache], dict(macos, **extra), plugin_host_verdict)
 
         # 5. The plugin's abort reporter (tooling/metal/turnip-a830/abort_reporter.mm): a process with it dies as it would have (the same
@@ -395,7 +383,7 @@ def main():
         print('\n' + failure, file=sys.stderr)
     if failures:
         raise SystemExit(f'{len(failures)} check(s) failed')
-    print(f'PASS: Turnip ({library.name}, arm64e) on Adreno830 ABI v2 over the host kernel stack: AGXAccelerator, open type 0x4147, '
+    print(f'PASS: Turnip ({library.name}, arm64e) on Adreno830 ABI v3 over the host kernel stack: AGXAccelerator, open type 0x4147, '
           'NTNL tunnel; no GPU')
 
 

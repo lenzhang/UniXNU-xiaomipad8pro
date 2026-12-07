@@ -161,7 +161,7 @@ bool build() {
     config.programmer=&programmer;
     config.bank=0;config.asid=1;config.slot=0;config.lpac_slot=3;config.sid=0;config.lpac_sid=1;
     config.output_bits=0;config.aperture_gib=va16()?16:a830()?4:2;
-
+    config.paged=a830();
     NativeAdrenoGmuContextReport report;
     const IOReturn up=context->bringUp(config,nullptr,&report);
     if(up!=kIOReturnSuccess) {std::fprintf(stderr,"host gpu: context bring-up failed %d at step %u\n",up,report.step);return false;}
@@ -284,10 +284,19 @@ int host_gpu_map(uint32_t token,void **address,uint64_t *bytes) {
     std::lock_guard<std::recursive_mutex> guard(serviceLock);
     NativeAdrenoMemory *memory=opened?client.memoryForToken(token):nullptr;
     if(!memory)return kIOReturnBadArgument;
-    *address=memory->mapping();*bytes=memory->bytes();return kIOReturnSuccess;
+    *address=memory->mapping();
+    if(memory->unmapped()) {
+        // The host substitute vends the single named object's storage as the task view.
+        auto *descriptor=memory->retainVmCpuDescriptor();
+        if(!descriptor)return kIOReturnUnsupported;
+        *address=descriptor->raw;
+        descriptor->release();
+    }
+    *bytes=memory->bytes();return kIOReturnSuccess;
 }
 unsigned host_gpu_submissions() {std::lock_guard<std::recursive_mutex> guard(serviceLock);return submissions;}
 unsigned host_gpu_live_objects() {std::lock_guard<std::recursive_mutex> guard(serviceLock);return unsigned(client.liveObjects());}
+unsigned host_gpu_live_imports() {uint32_t imports=0;NativeAdrenoMemory::usage(nullptr,nullptr,&imports);return imports;}
 unsigned host_gpu_calls(uint32_t method) {std::lock_guard<std::recursive_mutex> guard(serviceLock);return method<32?calls[method]:0;}
 unsigned host_gpu_successes(uint32_t method) {std::lock_guard<std::recursive_mutex> guard(serviceLock);return method<32?successes[method]:0;}
 uint64_t host_gpu_last_map_iova() {std::lock_guard<std::recursive_mutex> guard(serviceLock);return lastMapIova;}
@@ -299,11 +308,9 @@ uint64_t host_gpu_alloc_bytes() {std::lock_guard<std::recursive_mutex> guard(ser
 uint64_t host_gpu_alloc_largest() {std::lock_guard<std::recursive_mutex> guard(serviceLock);return allocLargest;}
 uint64_t host_gpu_import_largest() {std::lock_guard<std::recursive_mutex> guard(serviceLock);return importLargest;}
 size_t host_gpu_vm_spans() {std::lock_guard<std::recursive_mutex> guard(serviceLock);return context?context->vm()->spanCount():0;}
-/* The BO pool's MiB in use (HOSTSIM_POOL_MIB; 0 without a pool). */
-uint64_t host_gpu_pool_used_mib() {
+void host_gpu_discard_volatile() {
     std::lock_guard<std::recursive_mutex> guard(serviceLock);
-    uint32_t pool=0,used=0,imports=0;NativeAdrenoMemory::usage(&pool,&used,&imports);
-    return used;
+    if(opened)client.reclaim(true);
 }
 // Only the atomic peer-release flag changes off-thread. The next service call, idle wait or ring read/acquire publishes the
 // software peer's completion under the service lock, like the existing CP model.

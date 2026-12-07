@@ -112,7 +112,8 @@ int main(int argc, char **argv)
         auto lastError = (const char *(*)(void))dlsym(plugin, "nmb_last_error");
         auto submissions = (Counter)dlsym(RTLD_DEFAULT, "host_gpu_submissions");
         auto successes = (MethodCounter)dlsym(RTLD_DEFAULT, "host_gpu_successes");
-        if (!open || !libraryWithAir || !fixture || !submissions || !successes) {
+        auto liveImports = (Counter)dlsym(RTLD_DEFAULT, "host_gpu_live_imports");
+        if (!open || !libraryWithAir || !fixture || !submissions || !successes || !liveImports) {
             printf("FAIL: entry points (the plugin's or the host kernel's)\n");
             return 1;
         }
@@ -131,6 +132,37 @@ int main(int argc, char **argv)
         }
         printf("device: %s\n", device.name.UTF8String);
         const unsigned submittedBefore = submissions(), importsBefore = successes(16 /* NativeAdrenoMethodBoImport */);
+        if (getenv("PIANO_TEST_PURGEABLE")) {
+            constexpr unsigned selector = 21;
+            const unsigned before = successes(selector);
+            id<MTLBuffer> buffer = [device newBufferWithLength:65536 options:MTLResourceStorageModePrivate];
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                         width:256 height:256 mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> texture = [device newTextureWithDescriptor:td];
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.size = 1 << 20;
+            hd.storageMode = MTLStorageModePrivate;
+            id<MTLHeap> heap = [device newHeapWithDescriptor:hd];
+            CHECK(buffer && texture && heap, "private purgeable Metal resources");
+            if (!buffer || !texture || !heap)
+                return 1;
+            for (id resource in @[buffer, texture, heap]) {
+                CHECK([resource setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile, "enter Volatile");
+                CHECK([resource setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile, "query Volatile");
+                CHECK([resource setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateVolatile, "discard volatile backing");
+                CHECK([resource setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty, "recover Empty");
+                CHECK([resource setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile, "query NonVolatile");
+            }
+            CHECK(successes(selector) == before + 15, "buffer, texture and heap reached the purgeable kernel method");
+            id<MTLBuffer> shared = [device newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+            CHECK(shared.contents, "shared resource keeps its CPU lease");
+            [shared setPurgeableState:MTLPurgeableStateVolatile];
+            CHECK(successes(selector) == before + 15, "the kernel kept the shared buffer wired");
+            CHECK(device.recommendedMaxWorkingSetSize > 0 &&
+                  device.recommendedMaxWorkingSetSize <= NSProcessInfo.processInfo.physicalMemory, "VM-based working set");
+            printf("purgeable: %u native buffer, texture and heap transitions\n", successes(selector) - before);
+        }
 
         size_t bytes = 0;
         const void *air = fixture(&bytes);
@@ -327,8 +359,7 @@ int main(int argc, char **argv)
                 printf("note: the shared event reads %llu after its command buffer completed (the software CP executes nothing)\n",
                        (unsigned long long)event.signaledValue);
         }
-        auto liveObjects = (Counter)dlsym(RTLD_DEFAULT, "host_gpu_live_objects");
-        const unsigned importsBeforeChurn = successes(16), liveBeforeChurn = liveObjects ? liveObjects() : 0;
+        const unsigned importsBeforeChurn = successes(16), liveBeforeChurn = liveImports();
         const unsigned churn = 24;
         unsigned churned = 0;
         for (unsigned i = 0; i < churn; ++i) {
@@ -356,10 +387,10 @@ int main(int argc, char **argv)
                     CFRelease(frame);
             }
         }
-        const unsigned churnImports = successes(16) - importsBeforeChurn, liveAfterChurn = liveObjects ? liveObjects() : 0;
+        const unsigned churnImports = successes(16) - importsBeforeChurn, liveAfterChurn = liveImports();
         CHECK(churned == churn, "%u of %u panel-sized IOSurfaces rendered into", churned, churn);
         CHECK(churnImports >= churn, "the kernel saw %u imports for %u surfaces", churnImports, churn);
-        CHECK(!liveObjects || liveAfterChurn <= liveBeforeChurn + 2, "kernel objects live %u before the churn, %u after it: imports leak",
+        CHECK(liveAfterChurn <= liveBeforeChurn + 2, "kernel imports live %u before the churn, %u after it",
               liveBeforeChurn, liveAfterChurn);
         // A large texture in the render server's window: 8192x4096 RGBA8 (128 MiB). Larger ones and the per-object limit: sections 5 and 6.
         if (renderServer) {
@@ -370,7 +401,7 @@ int main(int argc, char **argv)
             id<MTLTexture> largeTexture = [device newTextureWithDescriptor:large];
             CHECK(largeTexture, "an 8192x4096 texture (128 MiB) in the render server's window");
         }
-        printf("desktop: heap, 4x MSAA, a memoryless composite target, concurrent compute, shared event, %u panel-sized IOSurface imports (live objects %u -> %u)%s\n",
+        printf("desktop: heap, 4x MSAA, a memoryless composite target, concurrent compute, shared event, %u panel-sized IOSurface imports (live imports %u -> %u)%s\n",
                churnImports, liveBeforeChurn, liveAfterChurn, renderServer ? ", an 8192x4096 texture" : "");
 
         // 5. The per-allocation limit: a kernel BO holds at most Query's max_bo_bytes (Adreno830 upstream: 256 MiB; piano's macOS kernel,
@@ -435,16 +466,11 @@ int main(int argc, char **argv)
             giant.storageMode = MTLStorageModePrivate;
             uint64_t textureBo = 0, surfaceImport = 0;
             auto vmSpans = (size_t (*)(void))dlsym(RTLD_DEFAULT, "host_gpu_vm_spans");
-            auto poolUsed = (Bytes)dlsym(RTLD_DEFAULT, "host_gpu_pool_used_mib");
             size_t spansBefore = vmSpans ? vmSpans() : 0, spansWith = spansBefore;
-            const uint64_t poolBefore = poolUsed ? poolUsed() : 0;
-            uint64_t poolWith = poolBefore;
             @autoreleasepool {
                 id<MTLTexture> texture = [device newTextureWithDescriptor:giant];
                 if (vmSpans)
                     spansWith = vmSpans();
-                if (poolUsed)
-                    poolWith = poolUsed();
                 CHECK(fits ? texture != nil : texture == nil, "a 16384x16384 BGRA8 texture %s", fits ? "was refused" : "past the limit was made");
                 if (texture) {
                     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -488,9 +514,9 @@ int main(int argc, char **argv)
             CHECK(calls(2) - successes(2) == refusedBefore && calls(16) - successes(16) == importRefusedBefore,
                   "the kernel refused a BoAlloc or BoImport: a limit was not taken before the kernel");
             if (fits)
-                printf("large: a 16384x16384 BGRA8 texture (a BO of %llu MiB, %zu table ranges of the VM, %llu MiB more of the BO pool) and a "
+                printf("large: a 16384x16384 BGRA8 texture (a BO of %llu MiB, %zu table ranges of the VM) and a "
                        "texture over a 16384x16384 BGRA IOSurface (an import of %llu MiB), each rendered into\n", (unsigned long long)(textureBo >> 20),
-                       spansWith - spansBefore, (unsigned long long)(poolWith - poolBefore), (unsigned long long)(surfaceImport >> 20));
+                       spansWith - spansBefore, (unsigned long long)(surfaceImport >> 20));
             else
                 printf("large: a 16384x16384 BGRA8 texture and one over a 16384x16384 IOSurface refused before the kernel (per-object limit "
                        "%llu MiB)\n", (unsigned long long)(perObject >> 20));
@@ -598,7 +624,7 @@ int main(int argc, char **argv)
             unsigned waited = 0;
             if (surfaceVCP) {
                 const CFIndex baseRetain = CFGetRetainCount(surfaceVCP);
-                const unsigned liveBefore = liveObjects ? liveObjects() : 0, importBefore = successes(16);
+                const unsigned liveBefore = liveImports(), importBefore = successes(16);
                 @autoreleasepool {
                     id<MTLBuffer> buffer = [surfaceDevice newBufferWithIOSurface:surfaceVCP];
                     CHECK(buffer, "newBufferWithIOSurface: on a 4 MiB BGRA surface");
@@ -656,28 +682,26 @@ int main(int argc, char **argv)
                 // import on release, so there the balance must return.
                 const char *inserted = getenv("DYLD_INSERT_LIBRARIES");
                 const bool kernelHoldsImport = inserted && strstr(inserted, "/macos/") != nullptr;
-                while (waited < 100 && (CFGetRetainCount(surfaceVCP) != baseRetain || (liveObjects && liveObjects() > liveBefore))) {
+                while (waited < 100 && (CFGetRetainCount(surfaceVCP) != baseRetain || liveImports() > liveBefore)) {
                     usleep(10000);
                     ++waited;
                 }
                 if (CFGetRetainCount(surfaceVCP) == baseRetain) {   // the import was freed (upstream mode; the kernel may reclaim early)
-                    CHECK(!liveObjects || liveObjects() <= liveBefore,
-                          "kernel objects live %u after the surface buffer, %u before it: the import leaked",
-                          liveObjects ? liveObjects() : 0, liveBefore);
+                    CHECK(liveImports() <= liveBefore, "kernel imports live %u after the surface buffer, %u before it",
+                          liveImports(), liveBefore);
                 } else if (kernelHoldsImport) {                     // the kernel holds the import: the retain and the object are bounded to one
                     CHECK(CFGetRetainCount(surfaceVCP) == baseRetain + 1,
                           "the kernel-held import holds %ld retains of the surface, not one",
                           (long)CFGetRetainCount(surfaceVCP) - (long)baseRetain);
-                    CHECK(!liveObjects || liveObjects() <= liveBefore + 1,
-                          "kernel objects live %u after the surface buffer, %u before it: more than the import itself",
-                          liveObjects ? liveObjects() : 0, liveBefore);
+                    CHECK(liveImports() <= liveBefore + 1, "kernel imports live %u after the surface buffer, %u before it",
+                          liveImports(), liveBefore);
                 } else {
                     CHECK(false, "the import's CFRetain of the surface outlived its release (count %ld)",
                           (long)CFGetRetainCount(surfaceVCP));
                 }
                 printf("surface buffer: the 4 MiB BGRA surface's import answered (device, %lu-byte length, the surface's pages, "
-                       "CFRetain %ld -> %ld in %u ms, live objects %u -> %u%s)\n", (unsigned long)IOSurfaceGetAllocSize(surfaceVCP),
-                       (long)baseRetain, (long)CFGetRetainCount(surfaceVCP), waited * 10, liveBefore, liveObjects ? liveObjects() : 0,
+                       "CFRetain %ld -> %ld in %u ms, live imports %u -> %u%s)\n", (unsigned long)IOSurfaceGetAllocSize(surfaceVCP),
+                       (long)baseRetain, (long)CFGetRetainCount(surfaceVCP), waited * 10, liveBefore, liveImports(),
                        CFGetRetainCount(surfaceVCP) == baseRetain ? ", freed" : ", held until reclaim");
                 CFRelease(surfaceVCP);
             }
@@ -690,7 +714,7 @@ int main(int argc, char **argv)
             printf("FAILED %u checks\n", gFailures);
             return 1;
         }
-        printf("PASS: the plugin's frontend and bridge on Turnip (ABI v2): AIR compute and render pipelines, compute, render into an "
+        printf("PASS: the plugin's frontend and bridge on Turnip (ABI v3): AIR compute and render pipelines, compute, render into an "
                "IOSurface, blit; heap, 4x MSAA, concurrent compute, shared event, %u panel-sized IOSurfaces churned; %u kernel submissions, "
                "%u IOSurface import(s) before the desktop part; per-object limit %llu MiB; %u 4096x2160 video frame(s) sampled; nothing "
                "executed (software CP)\n", churnImports, submitted, imported, (unsigned long long)(perObject >> 20), framesDrawn);

@@ -5,6 +5,9 @@ AdrenoMetal frontend, TURNIP_BIND_HELPER to the weak-bind script and
 PIANO_METAL_BRIDGE to the arm64e archive. TURNIP_TREE remains shorthand for
 the first three paths in an independent UniXNU-turnip checkout.
 build-turnip-a830.sh --check-inputs verifies the inputs without producing a bundle.
+ABI v3 uses the c179 bridge inputs reconstructed by c179/prepare-bridge.sh.
+Build its archive with build-metal-bridge.py --piano-purgeable and pass the
+archive and its reported SHA-256 as PIANO_METAL_BRIDGE and PIANO_METAL_BRIDGE_SHA256.
 
 Expected digests for the historical source snapshots are in build-turnip-a830.sh.
 For alternate trusted snapshots set TURNIP_MESA_DIR_SHA256,
@@ -78,6 +81,8 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   and the tree with this patch has SHA-256 9f00cd5450f05528ee5b1c911c411419e2f8fd1047c51ff1b8f87178987ea2a7.
   The externally built ICD is pinned, not imported: SHA-256 8a49a71d514ef88d8c118b482e5ac092a39489e592858fee63cb31e614ceccd8,
   CDHash de15736cefb76879f858627b2bcaefe77336ba85.
+  0024-turnip-darwin-purgeable-bo.patch (MIT): native ABI v3 caches fence-retired BOs as volatile, and exposes exclusive
+  VkDeviceMemory purgeability to the Metal runtime. The native GPU VA and kernel VM determine admission.
   Mesa's MIT license template is preserved in turnip-a830/mesa/MIT-LICENSE.
   Build options: UniXNU-turnip build-turnip-macos-piano.py's, with -Dtu-darwin-abi-dir pointing at the ABI below.
 Kernel ABI (MIT): https://github.com/Shad0w23333/Adreno830 1a1321056ffc5428ae925f4680093718b46ca7c2, NativeAdrenoABI.h
@@ -156,6 +161,10 @@ Frontend (MIT): UniXNU-turnip drivers/AdrenoMetal (NativeMetal fb063de per the V
   0022-frontend-ml-apple5.patch (2026-12-02, MIT as the file): MTLGPUFamilyApple4/Apple5 for the machine-learning
   clients' images alone (MPS, MPSGraph, CoreML/Espresso, MetalFX, Vision, matched by framework directory), with the
   six SPI answers in family_host (test-family-host.sh).
+  0023-frontend-unified-memory-working-set.patch (MIT): recommends the device-open hw.memsize less the current wired pages.
+  frontend/runtime/0001-piano-native-bo-purgeability.patch (GPL-2.0-or-later OR LGPL-3.0-or-later): applies to the c179
+  metal2vulkan runtime at 624bab3918de plus the recorded c179 patches. Existing Metal resource eligibility precedes an
+  optional Turnip callback for exclusive private storage; the normal upstream state path serves shared and imported storage.
 Abort reporter (ours, BSD-2-Clause-Patent): tooling/metal/turnip-a830/abort_reporter.mm, linked into the plugin as a third object; it is
   this repository's package/NativeSoftMetal/NativeSoftMetalPlugin.mm reporter (2026-11-11) with chaining to the process's own handlers.
 Bridge (GPL-2.0-or-later OR LGPL-3.0-or-later): external

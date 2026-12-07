@@ -49,10 +49,11 @@ int main(int argc,char **argv) {
     auto live=(unsigned(*)())dlsym(RTLD_DEFAULT,"host_gpu_live_objects");
     auto submissions=(unsigned(*)())dlsym(RTLD_DEFAULT,"host_gpu_submissions");
     auto successes=(unsigned(*)(uint32_t))dlsym(RTLD_DEFAULT,"host_gpu_successes");
+    auto discard=(void(*)())dlsym(RTLD_DEFAULT,"host_gpu_discard_volatile");
     auto lastIova=(uint64_t(*)())dlsym(RTLD_DEFAULT,"host_gpu_last_map_iova");
     auto hold=(void(*)(int))dlsym(RTLD_DEFAULT,"host_gpu_hold_completion");
     auto inject=(void(*)(uint32_t,int,uint32_t))dlsym(RTLD_DEFAULT,"host_gpu_inject_failure");
-    REQUIRE(live&&submissions&&successes&&lastIova&&hold&&inject);
+    REQUIRE(live&&submissions&&successes&&discard&&lastIova&&hold&&inject);
     VkInstance instance=VK_NULL_HANDLE;
     LOAD(vkCreateInstance);
     VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.pApplicationName="deferred BO control",.apiVersion=VK_API_VERSION_1_1};
@@ -136,12 +137,24 @@ int main(int argc,char **argv) {
             vkFreeMemory(device,first,nullptr);
         } else {
             const unsigned frees=successes(NativeAdrenoMethodBoFree),before=live();
+            const unsigned purges=successes(NativeAdrenoMethodBoSetPurgeable);
+            const unsigned allocations=successes(NativeAdrenoMethodBoAlloc);
             VkDeviceMemory cached=VK_NULL_HANDLE;OK(vkAllocateMemory(device,&mi,nullptr,&cached));
             REQUIRE(live()==before+1);
             vkFreeMemory(device,cached,nullptr);   // no work in flight: reaped at once, into the cache
             REQUIRE(live()==before+1 && successes(NativeAdrenoMethodBoFree)==frees);
+            REQUIRE(successes(NativeAdrenoMethodBoSetPurgeable)==purges+1);
+            OK(vkAllocateMemory(device,&mi,nullptr,&cached));
+            REQUIRE(successes(NativeAdrenoMethodBoAlloc)==allocations+1 &&
+                    successes(NativeAdrenoMethodBoSetPurgeable)==purges+2);
+            vkFreeMemory(device,cached,nullptr);
+            discard();
+            OK(vkAllocateMemory(device,&mi,nullptr,&cached));
+            REQUIRE(successes(NativeAdrenoMethodBoAlloc)==allocations+2 &&
+                    successes(NativeAdrenoMethodBoFree)==frees+1);
+            vkFreeMemory(device,cached,nullptr);
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));   // the age 200 ms, the timer's leeway 100 ms
-            REQUIRE(successes(NativeAdrenoMethodBoFree)==frees+1 && live()==before);
+            REQUIRE(successes(NativeAdrenoMethodBoFree)==frees+2 && live()==before);
         }
         vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
         REQUIRE(live()==0);

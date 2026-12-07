@@ -20,7 +20,7 @@ HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?")
 # (frontend 0016's comment names it); any other ngpu subpath is still a private path.
 PRIVATE_PATH = re.compile(r"/(?:Users|home)/[^\s/]+|\bprivate/(?!var/(?:ngpu/debug/|tmp/|ngpu/?(?![\w-])))")
 
-# Fixed little-endian ABI v2 records. Field offsets are derived from these fixed-width types
+# Fixed little-endian ABI v3 records. Field offsets are derived from these fixed-width types
 # using ARM64 natural alignment, then checked against the compiler's layout of the real header.
 RECORDS = {
     "Params": "u32 abi_version; u32 input_bits; u32 output_bits; u32 flags; u64 max_bo_bytes",
@@ -30,6 +30,8 @@ RECORDS = {
     "BoMap": "u64 handle; u64 iova; u32 permissions; u32 writeback; u32 shareability; u32 reserved",
     "BoMapReply": "u64 iova",
     "BoFree": "u64 handle",
+    "BoSetPurgeable": "u64 handle; u32 state; u32 reserved",
+    "BoSetPurgeableReply": "u32 previous_state; u32 reserved",
     "SubmitBuffer": "u64 handle; u64 iova; u64 bytes",
     "Submit": "u32 buffer_count; u32 reserved; u64 queue; u64 wait_fence; u64 wait_timeout_ns; buffer buffers[128]",
     "SubmitReply": "u64 fence",
@@ -72,6 +74,7 @@ EXTENSION_METHODS = (
     ("Note", "Note", None),
     ("SubmitManifest", "SubmitManifest", "SubmitReply"),
     ("GetSurfaceGen", "SurfaceGenQuery", "SurfaceGenReply"),
+    ("BoSetPurgeable", "BoSetPurgeable", "BoSetPurgeableReply"),
 )
 
 LIBRARIES = ("libANGLE-shared.dylib", "libGLESv2.dylib", "libwebgpu_dawn.dylib")
@@ -190,7 +193,8 @@ def layout_checks():
 class TurnipContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.series = {name: sorted((HERE / name).glob("*.patch")) for name in ("mesa", "frontend", "plugin")}
+        cls.series = {name: sorted((HERE / name).glob("*.patch"))
+                      for name in ("mesa", "frontend", "plugin", "frontend/runtime")}
         cls.builder = read(BUILD)
         cls.client = read(A830 / "NativeAdrenoUserClient.cpp")
 
@@ -218,17 +222,21 @@ class TurnipContracts(unittest.TestCase):
     def test_patch_series(self):
         provenance = read(HERE.parent / "UPSTREAM")
         names = re.findall(r"\b\d{4}-[\w-]+\.patch\b", provenance)
-        # Staged series: Mesa is 0001-0019 plus 0021-0023 -- the builder keeps 0020 (the CB
-        # continuation) out of the lineage and counts 22 patches before applying. The frontend
-        # series runs 0001-0022; the plugin keeps its single qualified 0012.
+        # Staged series: Mesa is 0001-0019 plus 0021-0024 -- the builder keeps 0020 (the CB
+        # continuation) out of the lineage and counts 23 patches before applying. The frontend
+        # series runs 0001-0023; the plugin keeps its single qualified 0012.
         for series, expected in (
-            ("mesa", list(range(1, 20)) + [21, 22, 23]),
-            ("frontend", list(range(1, 23))),
+            ("mesa", list(range(1, 20)) + [21, 22, 23, 24]),
+            ("frontend", list(range(1, 24))),
             ("plugin", [12]),
+            ("frontend/runtime", [1]),
         ):
             patches = self.series[series]
             with self.subTest(series=series):
-                self.assertRegex(self.builder, rf'"\$P"/{series}/\*\.patch')
+                if series == "frontend/runtime":
+                    self.assertIn(patches[0].name, read(HERE.parent / "build-metal-bridge.py"))
+                else:
+                    self.assertRegex(self.builder, rf'"\$P"/{series}/\*\.patch')
                 actual = [path.name for path in patches]
                 self.assertEqual([name for name in names if name in actual], actual)
                 self.assertEqual([int(name[:4]) for name in actual], expected)
@@ -341,12 +349,12 @@ int main() {{
     def test_wire_abi(self):
         header = "package/PianoA830/adreno830/NativeAdrenoABI.h"
         self.assertIn(f'ABI=$D/{header}', self.builder)
-        self.assertIn('put "$ABI" "$O/abi/NativeAdrenoABI.v2.h"', self.builder)
-        self.assertIn('#include "NativeAdrenoABI.v2.h"', self.builder)
+        self.assertIn('put "$ABI" "$O/abi/NativeAdrenoABI.v3.h"', self.builder)
+        self.assertIn('#include "NativeAdrenoABI.v3.h"', self.builder)
         self.assertIn('#include "../adreno830/NativeAdrenoABI.h"', read(A830.parent / "abi/NativeAdrenoABI.h"))
         fallback = self.capture(r"""grep -q NativeAdrenoParamsGpuPrivate "\$ABI" \|\| echo '([^']+)'""", self.builder)
         constants = {
-            "AbiVersion": 2, "AbiMaxBuffers": 128, "AbiMaxBoBytesShift": 28,
+            "AbiVersion": 3, "AbiMaxBuffers": 128, "AbiMaxBoBytesShift": 28,
             "AbiMetadataBytes": 64, "AbiMaxQueues": 8, "ParamsHostImport": 1, "ParamsGpuPrivate": 4,
             "BoAllocGpuPrivate": 4, "DeviceClientIova": 1, "DeviceCachedCoherent": 2,
         }
@@ -392,7 +400,7 @@ struct NativeAdrenoUserClient {{
 int main() {{
     NativeAdrenoUserClient client;
     {" ".join(size_checks)}
-    assert(client.inputSize(0) == SIZE_MAX && client.outputSize(21) == SIZE_MAX);
+    assert(client.inputSize(0) == SIZE_MAX && client.outputSize(22) == SIZE_MAX);
 }}
 """)
 
