@@ -148,6 +148,33 @@ class MemoryPlanFixtures(unittest.TestCase):
         self.assertGreaterEqual(p.window_size, 13 * GiB - 8 * MiB)
         self.assertEqual(p.outside_count, 0)
 
+    def test_l1_aligns_inside_an_unaligned_run(self):
+        """Review P1-3: a legal conventional run [0x8c0001000, 0xbffe01000) at the normal KC block offset 0x4000. L1 sized the
+        window from the run's length while aligning its base up and /pram down, crossed /pram by 16 KiB and refused the whole
+        plan (NO WINDOW); the window is the whole blocks between the aligned base and /pram."""
+        run = [(0x8c0001000, 0xbffe01000 - 0x8c0001000, 7)]
+        p = self.mp.build(None, 0, run, 120 * MiB, kernel_offset=0x4000)
+        self.assertEqual((p.level, p.reason), (1, 1))
+        self.assertEqual(p.window_base, 0x8c0204000)
+        self.assertEqual(p.window_size, 0x33f800000)                   # 13304 MiB: one block less than the run less 4 MiB
+        self.assertEqual((p.main_end, p.pram_base), (0xbffe01000, 0xbffc00000))
+        self.assertLessEqual(p.window_base + p.window_size, p.pram_base)
+        self.assertEqual((p.dram_base, p.dram_size), (0x8c0204000, 0xbffe01000 - 0x8c0204000))
+
+    def test_l1_picks_the_run_by_its_aligned_window(self):
+        """Several candidates: each is measured between its aligned base and its /pram before one is chosen. A (4 GiB + 4 KiB, off
+        its block) gives 4090 MiB: more than a run 4 MiB shorter (B), less than B at 4 GiB, which is 4 KiB shorter than A. By the
+        runs' raw lengths A won both times, with a window that crossed its own /pram: refused."""
+        a = (0x8c0001000, 0x100001000, 7)                                # [0x8c0001000, 0x9c0002000)
+        b = 0x9c2000000                                                 # B starts on a block, 512 MiB above A
+        for b_size, base, size in ((0xffc00000, 0x8c0204000, 0xffa00000), (0x100000000, 0x9c2004000, 0xffc00000)):
+            with self.subTest(b_size=hex(b_size)):
+                p = self.mp.build(None, 0, [a, (b, b_size, 7)], 120 * MiB, kernel_offset=0x4000)
+                self.assertEqual((p.level, p.reason), (1, 1))
+                self.assertEqual((p.window_base, p.window_size), (base, size))
+                self.assertLessEqual(p.window_base + p.window_size, p.pram_base)
+                self.assertLess(p.pram_base, p.main_end)
+
     def test_malformed_fdt_is_l1(self):
         banks, _ = sku('16g')
         p = self.mp.build(b'not an fdt', FDT_PA, conventional(banks), 120 * MiB)

@@ -1326,10 +1326,10 @@ index 0000000..55f4d4d
 +#endif
 diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
 new file mode 100644
-index 0000000..b590cb8
+index 0000000..8ca9f2e
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/MemoryPlan.h
-@@ -0,0 +1,652 @@
+@@ -0,0 +1,651 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_MEMORY_PLAN_H
 +#define DARWINBOOT_MEMORY_PLAN_H
@@ -1741,24 +1741,23 @@ index 0000000..b590cb8
 +    if (end > base && !mp_add(runs, &n, MEMORY_PLAN_MAX_EFI, base, end - base)) { plan->level = MEMORY_PLAN_LEVEL_REFUSE; return; }
 +  }
 +  if (!mp_normalize(runs, &n)) { plan->level = MEMORY_PLAN_LEVEL_REFUSE; return; }
++  // Each run is measured between its two aligned ends before one is chosen: the base is the run's start rounded up to a
++  // block plus the kernel's offset in its block, and /pram sits 2 MiB below the run's end rounded down to a block, so the
++  // window (the 4 MiB top headroom kept) is the whole blocks between them. A run that does not start or end on a block
++  // gives what lies between; it is not refused for crossing the /pram its own length pointed at.
 +  MEMORY_PLAN_U64 best = 0;
 +  for (unsigned int i = 0; i < n; ++i) {
 +    MEMORY_PLAN_U64 base = (runs[i].base + MEMORY_PLAN_BLOCK - 1) & ~(MEMORY_PLAN_BLOCK - 1);
 +    base += kernel_offset & (MEMORY_PLAN_BLOCK - 1);
 +    MEMORY_PLAN_U64 end = runs[i].base + runs[i].size;
 +    if (base < runs[i].base || base >= end) { continue; }
-+    MEMORY_PLAN_U64 bytes = runs[i].size >= MEMORY_PLAN_TOP_HEADROOM ? runs[i].size - MEMORY_PLAN_TOP_HEADROOM : 0;
-+    bytes &= ~(MEMORY_PLAN_BLOCK - 1);
-+    if (bytes > end - base) { bytes = (end - base) & ~(MEMORY_PLAN_BLOCK - 1); }
++    MEMORY_PLAN_U64 pram = (end & ~(MEMORY_PLAN_BLOCK - 1)) - MEMORY_PLAN_TOP_HEADROOM / 2;
++    MEMORY_PLAN_U64 bytes = pram > base ? (pram - base) & ~(MEMORY_PLAN_BLOCK - 1) : 0;
 +    if (bytes >= MEMORY_PLAN_MIN_WINDOW && bytes > best) {
-+      best = bytes; plan->window_base = base; plan->window_size = bytes; plan->main_end = end;
++      best = bytes; plan->window_base = base; plan->window_size = bytes; plan->main_end = end; plan->pram_base = pram;
 +    }
 +  }
 +  if (!best) { plan->level = MEMORY_PLAN_LEVEL_REFUSE; plan->window_base = plan->window_size = 0; return; }
-+  plan->pram_base = (plan->main_end & ~(MEMORY_PLAN_BLOCK - 1)) - MEMORY_PLAN_TOP_HEADROOM / 2;
-+  if (plan->pram_base < plan->window_base + plan->window_size) {
-+    plan->level = MEMORY_PLAN_LEVEL_REFUSE; plan->window_size = 0; return;
-+  }
 +  plan->dram_base = plan->window_base; plan->dram_size = plan->main_end - plan->window_base;
 +  plan->usable = plan->window_size; plan->bank_count = 1; plan->high_count = 1;
 +  plan->banks[0].base = plan->dram_base; plan->banks[0].size = plan->dram_size;
@@ -2443,10 +2442,10 @@ index 0000000..8350750
 +}
 diff --git a/Test/memory-plan.c b/Test/memory-plan.c
 new file mode 100644
-index 0000000..f430597
+index 0000000..4280534
 --- /dev/null
 +++ b/Test/memory-plan.c
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,89 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include <assert.h>
 +#include <stdio.h>
@@ -2463,6 +2462,18 @@ index 0000000..f430597
 +  assert(p.level == MEMORY_PLAN_LEVEL_L1 && p.reason == MEMORY_PLAN_REASON_NO_FDT);
 +  assert(p.window_base == 0x8c0004000ULL && p.window_size == 13 * GiB - 4 * MiB);
 +  assert(p.pram_base == 0xbffe00000ULL && p.outside_count == 0);
++}
++
++// The review of 0006 (2026-12-08): a legal conventional run that starts and ends 4 KiB into a block. L1 used to size the
++// window from the run's length, cross the /pram it computed by 16 KiB and refuse the plan.
++static void test_l1_unaligned_run(void) {
++  MEMORY_PLAN_EFI_RANGE map[] = {{0x8c0001000ULL, 0xbffe01000ULL - 0x8c0001000ULL, 0, 7, 0}};
++  MEMORY_PLAN p;
++  MemoryPlanBuild(&p, NULL, 0, 0, map, 1, 120 * MiB, 0x4000);
++  assert(p.level == MEMORY_PLAN_LEVEL_L1 && p.reason == MEMORY_PLAN_REASON_NO_FDT);
++  assert(p.window_base == 0x8c0204000ULL && p.window_size == 0x33f800000ULL);
++  assert(p.pram_base == 0xbffc00000ULL && p.main_end == 0xbffe01000ULL);
++  assert(p.window_base + p.window_size <= p.pram_base && p.pram_base + MEMORY_PLAN_PRAM_SIZE <= p.main_end);
 +}
 +
 +static void test_ranges(void) {
@@ -2517,10 +2528,11 @@ index 0000000..f430597
 +
 +int main(void) {
 +  test_l1_legacy_geometry();
++  test_l1_unaligned_run();
 +  test_ranges();
 +  test_final_map_and_encoding();
 +  test_final_capacity_fails_closed();
-+  puts("PASS: MemoryPlan L1 legacy geometry, range subtraction, post-EBS DMA/runtime filtering and encoding bounds");
++  puts("PASS: MemoryPlan L1 legacy geometry and its unaligned run, range subtraction, post-EBS DMA/runtime filtering and encoding bounds");
 +  return 0;
 +}
 diff --git a/Test/test-extra-ram-adt.py b/Test/test-extra-ram-adt.py
