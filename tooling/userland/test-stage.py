@@ -117,7 +117,7 @@ def manifest_tests(tmp):
     plan = stage.load_manifest(D / 'configs/userland.toml')
     names = {u['name']: u for u in plan['units']}
     check(set(names) >= {'pianousb-shell', 'piano-policy-agent', 'piano-rotated', 'piano-torch', 'piano-ir', 'piano-pmset-defaults',
-                         'piano-still-wallpaper', 'piano-wifi', 'piano-boot-quiet', 'piano-keepawake'}, 'configs/userland.toml: the expected units')
+                         'piano-still-wallpaper', 'piano-wifi', 'piano-boot-quiet', 'piano-keepawake', 'piano-swap-vm'}, 'configs/userland.toml: the expected units')
     scoped = dict(plan, units=[names['piano-spotlight-scope']])
     tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
     staged = 'files/piano-spotlight-scope/'
@@ -1586,7 +1586,8 @@ def live_tests(tmp):
                 'system/com.unixnu.piano-brightness-sync', 'system/com.unixnu.piano-keyboard-type', 'system/com.unixnu.piano-osk-first-boot',
                 'system/com.unixnu.piano-lw-quiet', 'system/com.unixnu.piano-wifi-controls', 'system/com.unixnu.piano-boot-quiet',
                 'system/com.unixnu.piano-keepawake', 'system/com.unixnu.piano-power-settings',
-                'system/com.unixnu.piano-spotlight-index', 'system/com.unixnu.piano-spotlight-scope', 'system/com.unixnu.piano-desktop-ux'}
+                'system/com.unixnu.piano-spotlight-index', 'system/com.unixnu.piano-spotlight-scope', 'system/com.unixnu.piano-desktop-ux',
+                'system/com.unixnu.piano-swap-vm'}
         check(code == 0 and rig.loaded() == want and rig.root('/usr/local/bin/piano-torch').is_file() and
               rig.root('/usr/local/bin/piano-ir').is_file() and
               rig.root('/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet').is_file() and

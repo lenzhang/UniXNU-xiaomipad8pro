@@ -1,0 +1,328 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# piano-swap-vm (configs/userland.toml; docs/swap.md): swap for the compressor. The kernel makes its swap files itself at
+# vm.swapfileprefix (/System/Volumes/VM/swapfile by default; opened O_CREAT|O_TRUNC|O_NOFOLLOW_ANY, so a real path on a mounted,
+# writable volume) and tries again every 15 s while it cannot (vm_swapfile_should_create): the tablet has no swap only because
+# nothing is mounted there. Once per boot this unit gives the kernel that place:
+#   --install    the installer's step (install.sh): the APFS VM volume (role V) is added to the macOS pool, the Data volume's
+#                container (space shared, no partition touched), once; a second run adds nothing. One attempt, no waiting
+#                (PIANO_SWAPVM_WAIT): its job has the time an installer must not take
+#   (no option)  the job's pass: the same step when the volume is missing (an install that found no diskutil yet), then the
+#                volume mounted at /System/Volumes/VM with Apple's options (noexec, noatime, nobrowse); with no usable volume
+#                the fallback for this boot: vm.swapfileprefix=/private/var/vm/swapfile (on Data)
+#   --check      change nothing: the record of this boot against the live mount and prefix (0 as recorded; 1 a difference or
+#                a run that set nothing; 3 nothing recorded for this boot yet)
+#   --rollback   the fallback prefix of this boot undone while no swap file exists; the volume stays (docs/swap.md)
+# Never on a volatile Data volume (the RAM disk of a test image: a swap file there would be RAM), nor on a store that refuses
+# writes (state 5): nothing added, mounted or set. vm.swapfileprefix is written only while no swap file exists (vm.swapusage
+# total 0) and never by --check.
+# One "piano-swap-vm: ..." line with the result on stdout, in the system log and in the status file (its first line: the
+# boot session UUID). Test seams: PIANO_SWAPVM_ROOT (a directory standing for /), PIANO_SWAPVM_PATH (stub commands first),
+# PIANO_SWAPVM_WAIT, PIANO_SWAPVM_PERIOD, PIANO_SWAPVM_STATE, PIANO_SWAPVM_STATUS, PIANO_SWAPVM_DATA (the Data mount point, for
+# a test on a real APFS image), PIANO_SWAPVM_ASROOT (1: the root check is skipped, as install.sh's host tests need).
+set -u
+PATH=${PIANO_SWAPVM_PATH:-/usr/bin:/bin:/usr/sbin:/sbin}
+R=${PIANO_SWAPVM_ROOT:-}
+STATE=$R${PIANO_SWAPVM_STATE:-/private/var/db/piano-swap-vm}
+STATUS=$R${PIANO_SWAPVM_STATUS:-/private/var/run/piano-swap-vm.status}
+MNT=/System/Volumes/VM
+DATA=${PIANO_SWAPVM_DATA:-/System/Volumes/Data}   # a test on a real APFS image names its own mount point
+NAME=VM
+DEFAULT_PREFIX=$MNT/swapfile
+FALLBACK_PREFIX=/private/var/vm/swapfile
+FALLBACK_DIR=/private/var/vm
+MOUNT_OPTIONS=noexec,noatime,nobrowse
+TAB=$(printf '\t')
+NL='
+'
+MODE=${1:-}
+case "$MODE" in
+  '') def_wait=120 ;;
+  --install|--check|--rollback) def_wait=0 ;;
+  *) printf 'usage: piano-swap-vm [--install|--check|--rollback]\n' >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { printf 'usage: piano-swap-vm [--install|--check|--rollback]\n' >&2; exit 2; }
+wait_s=${PIANO_SWAPVM_WAIT:-$def_wait} period=${PIANO_SWAPVM_PERIOD:-2}
+case "${wait_s}${period}" in *[!0-9]*) wait_s=$def_wait period=2 ;; esac
+note= boot= cont= ceiling= pool_rows= vm_dev= vm_uuid= vm_roles= vm_change= vm_mounted= quota= w=0 st= p=
+
+# say TEXT: the result line of a run: stdout, the system log and, except from --check, the status file (the boot's identity
+# first, so a record of another boot is never taken for this one's)
+say() {
+  printf 'piano-swap-vm: %s\n' "$1"
+  logger -t piano-swap-vm "$1" 2> /dev/null || :
+  [ "$MODE" != --check ] || return 0
+  temp=$(mktemp "$STATUS.XXXXXX") || return 0
+  if printf '%s\n%s\n' "$(boot_now)" "$1" > "$temp" && chmod 644 "$temp" && [ ! -d "$STATUS" ] && mv -f "$temp" "$STATUS"; then :
+  else rm -f "$temp"; fi
+}
+
+# plist KEY TYPE: one value of the plist on stdin (a string, an integer, or an array's count); nothing when absent
+plist() {
+  plutil -extract "$1" raw -expect "$2" -o - - 2> /dev/null
+}
+
+boot_now() { sysctl -n kern.bootsessionuuid 2> /dev/null; }
+prefix_now() { sysctl -n vm.swapfileprefix 2> /dev/null; }
+
+# store_state: NativeRamBlock's live Data store state (machdep.piano_data_io, its last field); empty when it cannot be read
+store_state() {
+  sysctl -n machdep.piano_data_io 2> /dev/null | tr ' ' '\n' | sed -n 's/^store_state=\([0-9][0-9]*\)$/\1/p' | tail -1
+}
+
+# swap_unused: no swap file exists this boot (vm.swapusage total 0), so the prefix may change without harm
+swap_unused() {
+  total=$(sysctl -n vm.swapusage 2> /dev/null | sed -n 's/^total = \([0-9][0-9.]*\).*/\1/p')
+  case "$total" in ''|*[!0.]*) return 1 ;; *[1-9]*) return 1 ;; esac
+  return 0
+}
+
+# set_prefix PREFIX: written and read back; 1 (note says why) when a swap file exists or the kernel did not take it
+set_prefix() {
+  if ! swap_unused; then note="a swap file exists under $(prefix_now): the prefix left alone"; return 1; fi
+  sysctl -w "vm.swapfileprefix=$1" > /dev/null 2>&1 || { note="sysctl vm.swapfileprefix=$1 failed"; return 1; }
+  [ "$(prefix_now)" = "$1" ] || { note="vm.swapfileprefix reads $(prefix_now), not $1"; return 1; }
+}
+
+# mounted_at PATH / mounted_on DEV: what the mount table shows there (device, or mount point); nothing when not mounted
+mounted_at() { mount 2> /dev/null | awk -v p="$1" '$3 == p { print $1; exit }'; }
+mounted_on() { mount 2> /dev/null | awk -v d="$1" '$1 == d { print $3; exit }'; }
+
+# data_ready: Data is mounted where the system keeps it, on the persistent store (state 2 resumed or 3 fresh: writes reach the
+# store), not the RAM disk of a volatile boot; st names what was found
+data_ready() {
+  st=$(store_state)
+  [ -n "$(mounted_at "$DATA")" ] || return 1
+  [ "$st" = 2 ] || [ "$st" = 3 ]
+}
+
+# pool_ready: diskutil answers for the Data volume and names its APFS container (cont)
+pool_ready() {
+  info=$(diskutil info -plist "$DATA" 2> /dev/null) || return 1
+  [ -n "$info" ] || return 1
+  cont=$(printf '%s' "$info" | plist APFSContainerReference string) || return 1
+  case "${cont#disk}" in ''|*[!0-9]*) return 1 ;; esac
+}
+
+# list_pool: the container's volumes in pool_rows, one "dev<TAB>uuid<TAB>roles<TAB>name" a line (roles "-" when role-less),
+# and its size in ceiling; 1 when diskutil does not answer as expected
+list_pool() {
+  apfs=$(diskutil apfs list -plist "$cont" 2> /dev/null) || return 1
+  [ "$(printf '%s' "$apfs" | plist Containers array)" = 1 ] || return 1
+  [ "$(printf '%s' "$apfs" | plist Containers.0.ContainerReference string)" = "$cont" ] || return 1
+  ceiling=$(printf '%s' "$apfs" | plist Containers.0.CapacityCeiling integer) || return 1
+  count=$(printf '%s' "$apfs" | plist Containers.0.Volumes array) || return 1
+  case "$count" in ''|*[!0-9]*) return 1 ;; esac
+  pool_rows= i=0
+  while [ "$i" -lt "$count" ]; do
+    key=Containers.0.Volumes.$i
+    vd=$(printf '%s' "$apfs" | plist "$key.DeviceIdentifier" string) || return 1
+    vu=$(printf '%s' "$apfs" | plist "$key.APFSVolumeUUID" string) || return 1
+    vn=$(printf '%s' "$apfs" | plist "$key.Name" string) || return 1
+    n=$(printf '%s' "$apfs" | plist "$key.Roles" array) || return 1
+    case "$vd" in disk[0-9]*s[0-9]*) ;; *) return 1 ;; esac
+    case "$vu$vn" in *"$TAB"*|*'
+'*) return 1 ;; esac
+    roles= j=0
+    while [ "$j" -lt "$n" ]; do
+      roles=$roles,$(printf '%s' "$apfs" | plist "$key.Roles.$j" string) || return 1
+      j=$((j + 1))
+    done
+    roles=${roles#,}
+    [ -n "$roles" ] || roles=-
+    pool_rows=$pool_rows$vd$TAB$vu$TAB$roles$TAB$vn$NL
+    i=$((i + 1))
+  done
+}
+
+# find_vm: the pool's volume named VM that has the VM role: 0 (vm_dev, vm_uuid, vm_roles are set), 1 there is none,
+# 2 not usable (a volume of that name without the role, or two of that name: not this tool's)
+find_vm() {
+  hits=$(printf '%s\n' "$pool_rows" | awk -F '\t' -v n="$NAME" '$4 == n')
+  [ -n "$hits" ] || return 1
+  [ "$(printf '%s\n' "$hits" | awk 'END { print NR }')" = 1 ] || return 2
+  IFS=$TAB read -r vm_dev vm_uuid vm_roles vm_name <<EOF
+$hits
+EOF
+  case ",$vm_roles," in *,VM,*) return 0 ;; esac
+  return 2
+}
+
+# quota_mib: the new volume's quota in whole MiB: min(1.5 x hw.memsize, a tenth of the pool), at least 1 (docs/swap.md)
+quota_mib() {
+  mem=$(sysctl -n hw.memsize 2> /dev/null) || return 1
+  case "$mem" in ''|*[!0-9]*|0) return 1 ;; esac
+  case "$ceiling" in ''|*[!0-9]*|0) return 1 ;; esac
+  mem=$((mem + mem / 2))
+  tenth=$((ceiling / 10))
+  [ "$mem" -le "$tenth" ] || mem=$tenth
+  mem=$((mem / 1048576))
+  [ "$mem" -ge 1 ] || mem=1
+  printf '%s\n' "$mem"
+}
+
+# record_volume: STATE/volume holds "dev uuid" of the pool's VM volume (through a new file)
+record_volume() {
+  [ "$(cat "$STATE/volume" 2> /dev/null)" = "$vm_dev $vm_uuid" ] && return 0
+  printf '%s\n' "$vm_dev $vm_uuid" > "$STATE/volume.new" && mv -f "$STATE/volume.new" "$STATE/volume" ||
+    { note="cannot record the volume in $STATE"; return 1; }
+}
+
+# ensure_volume: the pool's VM volume: there (vm_change recorded, or adopted: no record of it, or another one in its place) or
+# added once (vm_change added); 1 refused or failed, note says why
+ensure_volume() {
+  list_pool || { note="cannot list the pool $cont with diskutil"; return 1; }
+  rec_dev= rec_uuid=
+  [ ! -f "$STATE/volume" ] || read -r rec_dev rec_uuid < "$STATE/volume"
+  find_vm; found=$?
+  if [ "$found" = 2 ]; then note="a volume named $NAME without the VM role is in the pool $cont: not this tool's, refused"; return 1; fi
+  if [ "$found" = 0 ]; then
+    if [ "$rec_uuid" = "$vm_uuid" ]; then vm_change=recorded
+    elif [ -n "$rec_uuid" ]; then vm_change="adopted (the recorded $rec_uuid is gone)"
+    else vm_change='adopted (no record of it)'; fi
+    record_volume
+    return $?
+  fi
+  quota=$(quota_mib) || { note="cannot size the quota (hw.memsize, the pool's size)"; return 1; }
+  # the quota in bytes: diskutil's "m" is a decimal megabyte ("102m" was 102000000 on a host image), "mib" the binary one
+  out=$(diskutil apfs addVolume "$cont" APFS "$NAME" -role V -quota "$((quota * 1048576))" -nomount 2>&1) ||
+    { note="addVolume: $(printf '%s\n' "$out" | head -2 | tr '\n' ' ' | sed 's/ *$//')"; return 1; }
+  new=$(printf '%s\n' "$out" | sed -n 's/^Created new APFS Volume \(disk[0-9]*s[0-9]*\).*/\1/p' | tail -1)
+  [ -n "$new" ] || { note="addVolume named no new volume: $(printf '%s\n' "$out" | head -2 | tr '\n' ' ' | sed 's/ *$//')"; return 1; }
+  list_pool || { note="cannot list the pool $cont after addVolume"; return 1; }
+  find_vm || { note="the new $new is not a $NAME volume with the VM role in $cont"; return 1; }
+  [ "$vm_dev" = "$new" ] || { note="the pool's $NAME volume is $vm_dev, addVolume made $new"; return 1; }
+  vm_change=added
+  record_volume
+}
+# mount_vm: the VM volume at /System/Volumes/VM (already there, or mounted now with Apple's options after a mount of it
+# elsewhere is undone) and writable; 1 otherwise, note says why
+mount_vm() {
+  { [ -d "$R$MNT" ] && [ ! -L "$R$MNT" ]; } || mkdir -p "$R$MNT" 2> /dev/null || { note="cannot make $MNT"; return 1; }
+  { [ -d "$R$MNT" ] && [ ! -L "$R$MNT" ]; } || { note="$MNT is not a directory"; return 1; }
+  here=$(mounted_at "$MNT")
+  if [ -n "$here" ]; then
+    [ "$here" = "/dev/$vm_dev" ] || { note="another file system ($here) is mounted at $MNT: left alone"; return 1; }
+    vm_mounted=already
+  else
+    elsewhere=$(mounted_on "/dev/$vm_dev")
+    if [ -n "$elsewhere" ]; then
+      umount "$R$elsewhere" 2> /dev/null || { note="the volume is mounted at $elsewhere and would not unmount"; return 1; }
+    fi
+    mount -t apfs -o "$MOUNT_OPTIONS" "/dev/$vm_dev" "$R$MNT" 2> /dev/null ||
+      { note="mount /dev/$vm_dev at $MNT failed"; return 1; }
+    [ "$(mounted_at "$MNT")" = "/dev/$vm_dev" ] || { note="mount of /dev/$vm_dev at $MNT is not in the mount table"; return 1; }
+    vm_mounted=now
+  fi
+  probe=$R$MNT/.piano-swap-vm-probe
+  if ( : > "$probe" ) 2> /dev/null; then rm -f "$probe"; else note="$MNT is not writable"; return 1; fi
+}
+
+# fallback WHY: no usable VM volume this boot: the prefix to the Data volume, once, while no swap file exists
+fallback() {
+  if ! mkdir -p "$R$FALLBACK_DIR" 2> /dev/null || [ ! -d "$R$FALLBACK_DIR" ] || [ -L "$R$FALLBACK_DIR" ]; then
+    say "none: no VM volume ($1) and $FALLBACK_DIR is not a directory: nothing set after ${w} s"
+  elif [ "$(prefix_now)" = "$FALLBACK_PREFIX" ]; then
+    say "fallback: no VM volume ($1): vm.swapfileprefix is already $FALLBACK_PREFIX after ${w} s"
+  elif set_prefix "$FALLBACK_PREFIX"; then
+    printf '%s\n' "$(boot_now)" > "$STATE/fallback.boot.new" && mv -f "$STATE/fallback.boot.new" "$STATE/fallback.boot"
+    say "fallback: no VM volume ($1): vm.swapfileprefix=$FALLBACK_PREFIX (on Data) after ${w} s; the kernel default again at the next boot"
+  else
+    say "none: no VM volume ($1) and vm.swapfileprefix stays $(prefix_now): $note"
+  fi
+  return 0
+}
+
+# pass: the job, once a boot: a persistent Data volume, the pool's VM volume, its mount; or the fallback
+pass() {
+  until data_ready; do
+    if [ -n "$(mounted_at "$DATA")" ]; then
+      if [ -z "$st" ]; then say "none unknown: machdep.piano_data_io is absent, so Data may be a RAM disk: no swap volume, no fallback"
+      elif [ "$st" = 5 ]; then say "none degraded: the Data store refused a write (store state 5): no swap volume, no fallback"
+      else say "none volatile: Data is the RAM disk of this boot (store state $st): no swap volume, no fallback"; fi
+      return 0
+    fi
+    [ "$w" -lt "$wait_s" ] || { say "none: $DATA is not mounted after ${w} s: nothing set"; return 0; }
+    sleep "$period"; w=$((w + period))
+  done
+  until pool_ready; do
+    [ "$w" -lt "$wait_s" ] || { fallback "diskutil does not answer for $DATA"; return 0; }
+    sleep "$period"; w=$((w + period))
+  done
+  if ensure_volume && mount_vm; then
+    p=$(prefix_now)
+    if [ "$p" = "$DEFAULT_PREFIX" ]; then p='the kernel default'
+    elif set_prefix "$DEFAULT_PREFIX"; then rm -f "$STATE/fallback.boot"; p="set back to the default (it was $p)"
+    else p="left at $p: $note"; fi
+    say "vm-volume: /dev/$vm_dev ($vm_uuid; $vm_change) mounted at $MNT ($vm_mounted) after ${w} s; vm.swapfileprefix $p"
+  else
+    fallback "$note"
+  fi
+  return 0
+}
+
+# install_step: the installer's, one attempt: 0 the volume is there; 3 not now (nothing is wrong: its job adds it); 1 refused
+install_step() {
+  if ! data_ready; then
+    if [ -z "$(mounted_at "$DATA")" ]; then say "deferred: $DATA is not mounted yet; the job adds the VM volume"
+    elif [ -z "$st" ]; then say "nothing: machdep.piano_data_io is absent, so Data may be a RAM disk: no VM volume, no fallback"
+    else say "nothing: Data is volatile or degraded this boot (store state $st): no VM volume, no fallback"; fi
+    exit 3
+  fi
+  pool_ready || { say "deferred: diskutil does not answer for $DATA; the job adds the VM volume"; exit 3; }
+  ensure_volume || { say "refused: $note"; exit 1; }
+  say "volume: /dev/$vm_dev ($vm_uuid; $vm_change) in the pool $cont${quota:+, quota $quota MiB}; the job mounts it at $MNT"
+  exit 0
+}
+
+# check_step: the record of this boot against the mount table and the prefix; nothing is changed or written
+check_step() {
+  [ -f "$STATUS" ] || { printf 'piano-swap-vm: pending: no result recorded for this boot (the job has not finished or did not run)\n'; exit 3; }
+  { read -r rec_boot; read -r line; } < "$STATUS"
+  [ -n "${rec_boot:-}" ] && [ -n "${line:-}" ] || { printf 'piano-swap-vm: unreadable record %s\n' "$STATUS"; exit 1; }
+  [ "$rec_boot" = "$(boot_now)" ] || { printf 'piano-swap-vm: pending: the record is of another boot (%s): nothing recorded for this boot\n' "$rec_boot"; exit 3; }
+  case "$line" in
+    'vm-volume: /dev/'*)
+      dev=${line#vm-volume: /dev/}; dev=${dev%% *}
+      live=$(mounted_at "$MNT"); p=$(prefix_now)
+      if [ "$live" = "/dev/$dev" ] && [ "$p" = "$DEFAULT_PREFIX" ]; then printf 'piano-swap-vm: %s\n' "$line"; exit 0; fi
+      printf 'piano-swap-vm: %s; now %s at %s and vm.swapfileprefix %s\n' "$line" "${live:-nothing}" "$MNT" "$p"; exit 1 ;;
+    'fallback: '*)
+      p=$(prefix_now)
+      [ "$p" = "$FALLBACK_PREFIX" ] && { printf 'piano-swap-vm: %s\n' "$line"; exit 0; }
+      printf 'piano-swap-vm: %s; now vm.swapfileprefix %s\n' "$line" "$p"; exit 1 ;;
+    'none volatile:'*|'none degraded:'*|'none unknown:'*)
+      printf 'piano-swap-vm: %s\n' "$line"; exit 0 ;;
+    *)
+      printf 'piano-swap-vm: %s\n' "$line"; exit 1 ;;
+  esac
+}
+
+# rollback_step: the unit's fallback of this boot undone; the VM volume stays (an empty, space-sharing volume: docs/swap.md
+# has its removal by hand). Never a failure for the installer: the prefix is the kernel default again at the next boot.
+rollback_step() {
+  [ -f "$STATE/fallback.boot" ] || { printf 'piano-swap-vm: no fallback to roll back (none recorded): the VM volume, if any, stays\n'; exit 0; }
+  rec=$(cat "$STATE/fallback.boot" 2> /dev/null)
+  if [ "$rec" != "$(boot_now)" ]; then why='the fallback was of another boot'
+  elif [ "$(prefix_now)" != "$FALLBACK_PREFIX" ]; then why="vm.swapfileprefix is $(prefix_now), not $FALLBACK_PREFIX"
+  elif set_prefix "$DEFAULT_PREFIX"; then
+    rm -f "$STATE/fallback.boot"
+    printf 'piano-swap-vm: rolled back: vm.swapfileprefix=%s; the VM volume, if any, stays\n' "$DEFAULT_PREFIX"
+    exit 0
+  else why=$note; fi
+  case "$why" in 'a swap file exists'*) ;; *) rm -f "$STATE/fallback.boot" ;; esac
+  printf 'piano-swap-vm: not rolled back: %s; the kernel default is back at the next boot\n' "$why"
+  exit 0
+}
+
+case "$MODE" in
+  --check) check_step ;;
+  *)
+    [ "${PIANO_SWAPVM_ASROOT:-0}" = 1 ] || [ "$(id -u)" = 0 ] || { say 'none: not root'; exit 1; }
+    mkdir -p "$STATE" 2> /dev/null && [ -d "$STATE" ] && [ ! -L "$STATE" ] || { printf 'piano-swap-vm: cannot make %s\n' "$STATE" >&2; exit 1; }
+    chmod 700 "$STATE" 2> /dev/null
+    exec 9>> "$STATE/lock" || exit 1
+    lockf -s -t 60 9 || { say "none: another run holds $STATE/lock"; exit 1; }
+    case "$MODE" in --install) install_step ;; --rollback) rollback_step ;; '') pass ;; esac
+    ;;
+esac

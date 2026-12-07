@@ -35,6 +35,10 @@
 #     own file) is copied to $STATE/prev/<its path> before it is taken over (replaced, or adopted with the same bytes), once; when the
 #     manifest no longer lists it, that copy is put back instead of the file being removed (docs/data-store.md section 9). A file
 #     whose copy cannot be made is not taken over.
+#   - piano-swap-vm (docs/swap.md) changes more than files: after the file receipt its step adds the APFS VM volume to the macOS
+#     pool once (one attempt: Data not mounted, diskutil not answering or a volatile Data volume leaves it to the job, which
+#     has the time); --check compares its record of this boot with the mount and vm.swapfileprefix; dropped from the manifest,
+#     its fallback prefix of this boot is undone before its files go, and the volume stays.
 # SIGHUP is ignored: run through the USB root shell, a restart of pianousb-shell ends that shell but not this script.
 # Lines go to stdout (the boot job's: the kernel log with stderr-log=1), the system log (logger -t piano-userland) and
 # /private/var/db/piano-userland/last.txt.
@@ -66,6 +70,19 @@ BOOT_QUIET_KEEP=0
 BOOT_QUIET_LABEL=com.unixnu.piano-boot-quiet
 BOOT_QUIET=/usr/local/libexec/piano-boot-quiet.sh
 BOOT_QUIET_DAEMON=/Library/LaunchDaemons/$BOOT_QUIET_LABEL.plist
+SWAP_VM=/usr/local/libexec/piano-swap-vm
+SWAP_VM_LABEL=com.unixnu.piano-swap-vm
+SWAP_VM_DAEMON=/Library/LaunchDaemons/$SWAP_VM_LABEL.plist
+
+# piano-swap-vm's step in the installer's root. A host test (NOCHOWN 1: a scratch root, a user who is not root) also
+# hands it the test's commands; on the tablet the step takes its own. It prints the step's line and returns its status.
+swap_vm() {
+  if [ "$NOCHOWN" = 1 ]; then
+    PIANO_SWAPVM_ROOT=$R PIANO_SWAPVM_PATH=$PATH PIANO_SWAPVM_ASROOT=1 PIANO_SWAPVM_WAIT=0 sh "$R$SWAP_VM" "$1"
+  else
+    PIANO_SWAPVM_ROOT=$R PIANO_SWAPVM_WAIT=0 sh "$R$SWAP_VM" "$1"
+  fi
+}
 
 # The passd policy changes persistent launchd state as well as files. Revert it
 # BEFORE removing either of its files. A failed revert retains the whole unit
@@ -317,6 +334,8 @@ passd_on=$(policy_unit_on piano-passd-policy "$PASSD" "$PASSD_AGENT" "$passd_kin
   { say 'passd policy: incomplete or invalid unit; hook refused'; exit 1; }
 boot_quiet_on=$(policy_unit_on piano-boot-quiet "$BOOT_QUIET" "$BOOT_QUIET_DAEMON" daemon) ||
   { say 'boot quiet: incomplete or invalid unit; hook refused'; exit 1; }
+swap_vm_on=$(policy_unit_on piano-swap-vm "$SWAP_VM" "$SWAP_VM_DAEMON" daemon) ||
+  { say 'swap vm: incomplete or invalid unit; hook refused'; exit 1; }
 if [ "$MODE" != --check ]; then
   safe_parents /private/var/db/piano-userland && [ ! -L "$STATE" ] || { say 'installer state has a symbolic link in its path'; exit 1; }
   mkdir -p "$STATE" || exit 1
@@ -486,6 +505,11 @@ if [ -z "$boot_quiet_on" ] && [ "$MODE" != --check ] && ours "$BOOT_QUIET"; then
   boot_quiet_want=$(awk -F '\t' -v p="$BOOT_QUIET" '$9 == p {print $7}' "$STATE/receipt.tsv")
   boot_quiet_revert "$boot_quiet_want" || { FAILED=1; BOOT_QUIET_KEEP=1; }
 fi
+# The swap unit's fallback is a sysctl of this boot, undone while its helper is still in place; it is never a failed install
+# (the kernel's default prefix is back at the next boot). Its volume stays: docs/swap.md.
+if [ -z "$swap_vm_on" ] && [ "$MODE" != --check ] && ours "$SWAP_VM"; then
+  swap_vm --rollback
+fi
 
 # 2. Verify installed bytes, keeping earlier receipt rows for failed updates or restores.
 if [ "$MODE" != --check ]; then
@@ -567,6 +591,31 @@ if [ -n "$passd_on" ]; then
     # parent root-only even when the policy directory itself is owned by 501.
     if chmod a+x "$STATE"; then sh "$R$PASSD" --install || FAILED=1
     else say 'passd policy: state parent is not searchable; hook refused'; FAILED=1; fi
+  fi
+fi
+
+# piano-swap-vm adds a volume to the macOS pool, more than files, so its step runs after the file receipt (docs/swap.md).
+# The step makes one attempt: Data not mounted, diskutil not answering, a volatile Data volume (exit 3) is left to its job,
+# which has the time. Anything else it refuses, or a --check whose record differs from the mount and the prefix, is a failure.
+if [ -n "$swap_vm_on" ]; then
+  swap_vm_valid=1
+  while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
+    [ "$unit" = piano-swap-vm ] || continue
+    placed "$kind" "$R$dest" "$want" || swap_vm_valid=0
+  done < "$S/manifest.tsv"
+  if [ "$swap_vm_valid" != 1 ]; then say 'swap vm: incomplete unit; step refused'; FAILED=1
+  elif [ "$MODE" != --check ] && ! ours "$SWAP_VM"; then say 'swap vm: file receipt missing; step refused'; FAILED=1
+  else
+    if [ "$MODE" = --check ]; then swap_vm_step=--check; else swap_vm_step=--install; fi
+    swap_vm_line=$(swap_vm "$swap_vm_step")
+    swap_vm_rc=$?
+    [ -z "$swap_vm_line" ] || printf '%s\n' "$swap_vm_line"
+    case "$swap_vm_rc:$swap_vm_step" in
+      0:*) ;;
+      3:--check) say 'swap vm: PENDING no result of this boot yet (its job runs once a boot)' ;;
+      3:*) ;;
+      *) say "swap vm: ${swap_vm_step} exit ${swap_vm_rc}: ${swap_vm_line#piano-swap-vm: }"; FAILED=1 ;;
+    esac
   fi
 fi
 
