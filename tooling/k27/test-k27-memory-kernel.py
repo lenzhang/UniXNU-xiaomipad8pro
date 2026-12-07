@@ -6,12 +6,12 @@ Without arguments, from the patches alone: the bootstrap table's bound for the 8
 the handler table of the memory KPI (0136) and where the kernel notes the pressure, and that the GPU-tier WC runs
 (0077, 0089) select nothing once the window starts at 0x880000000 (the unified memory plan).
 
-    test-k27-memory-kernel.py [--xnu TREE] [--recipes OBJ] [--sanitize]
+    test-k27-memory-kernel.py [XNU] [--recipes OBJ --tree STAGED] [--kernel MACHO] [--sanitize]
 
---xnu: a read-only XNU source tree through k27 0129: the eight patches are applied there, in order, with the
-options the kernel build uses (tooling/kernel/k27-source.py), on a scratch clone. --recipes: the obj directory of a
-finished standalone build (DEVELOPMENT_ARM64_BCM2837); with --xnu, osfmk/arm64/piano_vm_kpi.c is compiled with the
-kernel's own recipe.
+XNU: a read-only XNU source tree through k27 0129: the eight patches are applied there, in order, with the options
+the kernel build uses (tooling/kernel/k27-source.py), on a scratch clone. --recipes with --tree: the obj directory of
+a finished standalone build (DEVELOPMENT_ARM64_BCM2837) and the staged tree it compiled; the files the patches touch
+are compiled again with the kernel's own flags. --kernel: that build's linked kernel; its KPI symbols and imports.
 """
 
 import argparse
@@ -369,24 +369,23 @@ class SeriesTests(unittest.TestCase):
 
 
 class RecipeTests(unittest.TestCase):
-    """With --xnu and --recipes: the files of 0136 and 0137 compile with the kernel's own flags (a finished build's)."""
+    """With --recipes (a finished standalone build's obj) and --tree (its staged XNU tree, read-only): the files of
+    0130-0137 compile again with the kernel's own flags. The build's exported headers decide what a file may include,
+    so the tree must be the one the build compiled, held patches withheld."""
     tree = None
     recipes = None
 
     def setUp(self):
-        if not (self.tree and self.recipes):
-            self.skipTest('needs --xnu and --recipes')
+        if not (self.recipes and self.tree):
+            self.skipTest('needs --recipes and --tree')
         self.out = tempfile.TemporaryDirectory(prefix='k27-memory-recipe-')
         self.addCleanup(self.out.cleanup)
 
     def compile(self, source, recipe_of):
         recipe = self.recipes / recipe_of
-        if not recipe.is_file():
-            self.skipTest(f'{recipe_of} is not among the recipes')
         data, _ = json.JSONDecoder().raw_decode(recipe.read_text())
-        rel = Path(recipe_of.replace('/DEVELOPMENT/', '/')).with_suffix('').with_suffix('.c')
-        root = data['file'][:-len(str(rel))]                       # the build's xnu tree
-        assert data['file'].endswith(str(rel)), data['file']
+        root = data['file'][:-len(str(source))]                       # the build's xnu tree
+        assert data['file'].endswith(str(source)), data['file']
         output = Path(self.out.name) / (source.name + '.o')
         arguments, it = [], iter(data['arguments'])
         for argument in it:
@@ -394,8 +393,7 @@ class RecipeTests(unittest.TestCase):
                 next(it)
                 arguments += ['-o', str(output)]
             elif argument.startswith(root):
-                path = self.tree / argument[len(root):]
-                arguments.append(str(self.tree / source) if path == self.tree / rel else str(path))
+                arguments.append(str(self.tree / argument[len(root):]))   # this tree's file, same place
             else:
                 arguments.append(argument)
         result = subprocess.run(arguments, cwd=data['directory'] if Path(data['directory']).is_dir() else self.tree,
@@ -404,10 +402,13 @@ class RecipeTests(unittest.TestCase):
         self.assertTrue(output.is_file() and output.stat().st_size > 0)
 
     def test_the_hook_files_compile_with_the_kernel_s_flags(self):
-        for source, recipe in ((KPI_HEADER.with_suffix('.c'), 'osfmk/arm64/DEVELOPMENT/piano_pm.o.json'),
-                               (Path('osfmk/vm/vm_pageout.c'), 'osfmk/vm/DEVELOPMENT/vm_pageout.o.json'),
-                               (Path('osfmk/vm/vm_fault.c'), 'osfmk/vm/DEVELOPMENT/vm_fault.o.json'),
-                               (Path('osfmk/vm/vm_compressor.c'), 'osfmk/vm/DEVELOPMENT/vm_compressor.o.json'),
+        for source, recipe in ((KPI_HEADER.with_suffix('.c'), 'osfmk/DEVELOPMENT/piano_vm_kpi.o.json'),
+                               (Path('osfmk/vm/vm_pageout.c'), 'osfmk/DEVELOPMENT/vm_pageout.o.json'),
+                               (Path('osfmk/vm/vm_fault.c'), 'osfmk/DEVELOPMENT/vm_fault.o.json'),
+                               (Path('osfmk/vm/vm_compressor.c'), 'osfmk/DEVELOPMENT/vm_compressor.o.json'),
+                               (Path('osfmk/arm/pmap/pmap.c'), 'osfmk/DEVELOPMENT/pmap.o.json'),
+                               (Path('osfmk/arm64/machine_routines.c'), 'osfmk/DEVELOPMENT/machine_routines.o.json'),
+                               (Path('osfmk/arm64/arm_vm_init.c'), 'osfmk/DEVELOPMENT/arm_vm_init.o.json'),
                                (Path('bsd/dev/arm64/sysctl.c'), 'bsd/DEVELOPMENT/sysctl.o.json')):
             with self.subTest(source=str(source)):
                 self.compile(source, recipe)
@@ -438,6 +439,8 @@ KPI_SYMBOLS = ('_piano_ram_page_managed', '_piano_vm_pressure_register', '_piano
 
 class KernelImportTests(unittest.TestCase):
     """With --kernel (a linked k27 kernel through 0137): the KPI is in the kernel and a driver's imports resolve."""
+    kernel = None
+    stubs = None
 
     def setUp(self):
         if not self.kernel:
@@ -473,9 +476,6 @@ class KernelImportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('unresolved _piano_ram_page_unmanaged', result.stdout)      # the check still sees a missing KPI
 
-    kernel = None
-    stubs = None
-
 
 def apply_series(xnu, destination):
     """A scratch clone of the XNU tree with k27 0130-0137 applied in order as the kernel build applies them."""
@@ -495,6 +495,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('xnu', type=Path, nargs='?', help='read-only XNU source through k27 0129')
     parser.add_argument('--recipes', type=Path, help='obj/DEVELOPMENT_ARM64_BCM2837 of a finished standalone build')
+    parser.add_argument('--tree', type=Path, help='that build\'s staged XNU tree (read-only), for --recipes')
     parser.add_argument('--kernel', type=Path, help='a linked k27 kernel (through 0137): its KPI symbols and imports')
     parser.add_argument('--sanitize', action='store_true', help='build the host harnesses with ASan and UBSan')
     args = parser.parse_args()
@@ -506,14 +507,16 @@ def main():
             tree = workspace / 'xnu'
             log = apply_series(args.xnu.resolve(strict=True), tree)
             print(log.strip())
-            assert [line.split()[1:3] for line in log.strip().splitlines()[:5]] == [
-                ['k27', n] for n in NUMBERS[:5]]
+            subjects = log.strip().splitlines()[::-1]         # git log: newest first
+            assert len(subjects) == 8, subjects
+            assert all(f' k27 {number}:' in line for number, line in zip(NUMBERS[:5], subjects[:5])), subjects
             files = {name: (tree / name).read_text() for name in files}
-            RecipeTests.tree = tree
+            RecipeTests.tree = args.tree.resolve(strict=True) if args.tree else None
             RecipeTests.recipes = args.recipes.resolve(strict=True) if args.recipes else None
         KernelImportTests.kernel = args.kernel.resolve(strict=True) if args.kernel else None
-        BootstrapTableTests.pages = int(re.search(r'#define BOOTSTRAP_TABLE_SIZE \(ARM_PGBYTES \* (\d+)\)',
-                                                  files[Path('osfmk/arm/pmap/pmap.h')]).group(1))
+        native = re.search(r'#elif !defined\(APPLE_ARM64_ARCH_FAMILY\) && !__ARM_16K_PG__\n(?:/\*.*?\*/\n)?'
+                           r'#define BOOTSTRAP_TABLE_SIZE \(ARM_PGBYTES \* (\d+)\)', files[Path('osfmk/arm/pmap/pmap.h')], re.S)
+        BootstrapTableTests.pages = int(native.group(1))        # the native 4 KiB branch, not the large-memory one
         include = workspace / 'include'
         for name, text in MACH_STUBS.items():
             (include / name).parent.mkdir(parents=True, exist_ok=True)
