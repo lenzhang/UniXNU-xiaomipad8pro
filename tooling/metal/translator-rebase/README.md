@@ -67,6 +67,14 @@ before printing the syntax diagnostic. Older probes print `refusal:` with
 the compiler diagnostic. The current probe also prints
 `PASS: MTLLibraryErrorDomain / MTLLibraryErrorCompileFailure`.
 
+Part 4 ports the bounded local texture-table lowering from NAM2 R3b. The
+regression fixture exercises an indexed texture field beside a sampler and
+scalar data and checks that an overlapping load still refuses. Its successful
+translation is recorded across all 15 committed profiles. The probe archive
+includes both slices of `libgminject.dylib` and the sealed GL fixtures under
+`gl-fixtures/`. Extract the bundle and probe archives and place the three
+bundle executables together under the probe kit's `nam/` directory.
+
 The [legacy migration audit](legacy-bridge-audit.tsv) tracks source
 coverage against the 116 byte-pinned patches and records outstanding
 comparisons. The candidate uses the translator pin in `pins.txt`. Use the
