@@ -54,9 +54,8 @@ struct Dma {
   uint64_t tablesPa = 0;
   void *owner = nullptr;   // the Hw's bookkeeping
   bool session = false;
-  bool mixedArena = false;
+  bool mixedArena = false;   // the arena as VM pages behind a copyback CPU alias (cache-maintained: VideoSession.h)
   uint32_t arenaBytes = session::kAvcArenaBytes;
-  uint32_t extraArenaBytes = 0;
   volatile uint8_t *arena = nullptr;
   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
 };
@@ -441,8 +440,7 @@ class Bringup {
               teardownRc,unsigned(watchdogSeen != 0),rep.fsr,unsigned(dmaHeld),unsigned(pst.on));
       phase("native-quarantine",teardownRc);
       if (dma.mixedArena)
-        hw.note("RAM16G HEVC mixed quarantine: region0 %u MiB XNU %u MiB CPU-view-and-tables-held %u",
-                dma.extraArenaBytes >> 20, (dma.arenaBytes - dma.extraArenaBytes) >> 20, unsigned(dmaHeld));
+        hw.note("HEVC wide quarantine: %u MiB of VM pages, CPU view and tables held %u", dma.arenaBytes >> 20, unsigned(dmaHeld));
       return teardownRc;
     }
     phase("release-begin", kOk);
@@ -556,9 +554,6 @@ class Bringup {
               b.type,b.index,b.port,b.capacity,b.iova(),b.iova()+b.capacity,
               (unsigned long long)dma.arenaPages[b.off/4096],
               (unsigned long long)dma.arenaPages[(b.off+b.capacity-1)/4096]);
-      if (dma.mixedArena && session::crossesArenaBoundary(b, dma.extraArenaBytes))
-        hw.note("RAM16G HEVC mixed boundary: type %u index %u IOVA %08x bytes %u seam %08x",
-                b.type, b.index, b.iova(), b.size, session::kArenaBase + dma.extraArenaBytes);
     }
     return true;
   }

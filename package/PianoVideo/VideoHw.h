@@ -18,8 +18,8 @@ constexpr uint64_t kVideoCc = 0x0aaf0000;     // DT clock-controller@aaf0000 (qc
 constexpr uint32_t kVideoCcBytes = 0x10000;   // domains are MMCX and MXC (DT power-domains, required-opps low_svs)
 constexpr uint64_t kGcc = 0x00100000;         // GCC (DpuHw.h, the same SoC block)
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;   // apps SMMU (qcom,sm8750-smmu-500, dma-coherent in the DT)
-// The firmware carveout: DT reserved-memory video@9c300000, 8 MiB, no-map; the node's memory-region. Outside XNU's DRAM window
-// (0x8c0000000..0xe00000000 on the 24 GB SKU): XNU never allocates it.
+// The firmware carveout: DT reserved-memory video@9c300000, 8 MiB, no-map; the node's memory-region. Firmware memory the loader never
+// hands XNU (DESIGN-unified-memory.md §1.3: a PAS load area): piano_ram_page_managed answers false for it.
 constexpr uint64_t kCarveout = 0x9c300000, kCarveoutBytes = 0x800000;
 // This range is the DT's video@9c300000 reservation.  Keep the owner and extent
 // explicit: it is adjacent to camera-2 below and cvp above, and neither belongs
@@ -239,26 +239,19 @@ constexpr uint32_t kRemoteStateSuspend = 0, kRemoteStateResume = 1; // iris_set_
 // The streams' own stage-1 bank: IOVAs from 0x80000000 (above the content-protection range MP_VIDEO_VAR declares, below the core's
 // 0xe0000000 limit); the UC region (queue table + three queues + the SFR) at its start, 1 MiB aligned, declared 4 MiB
 // (ALIGN(SFR + queues, 1 MiB) as iris_vpu_setup_ucregion_memory_map computes it).
-constexpr uint64_t kXnuDramBase = 0x8c0000000ull, kXnuDramEnd = 0xe00000000ull;   // up to 21 GiB on the 24 GB SKU (DpuHw.h)
-// RAM16G R3 (docs/extra-ram.md): the region0 run the arena may also come from, the disabled modem's memory (package/include/
-// PianoExtraRam.h kAllowed "modem", firmware/patches/darwinboot/region0-allow.json; PianoVideo.cpp asserts they agree). Only the
-// session arena: the UC region, scratch and tables stay XNU pages. The stream's bank translates (VideoSmmu.h), so any PA below the
-// bank's output size works; the CPU view is the same write-combined one the XNU-backed arena has.
-constexpr uint64_t kExtraArenaBase = 0x89e00000ull, kExtraArenaEnd = 0x9b000000ull;
-// S3 (firmware/patches/darwinboot/0005, piano-extra-ram-stage=3): video's other region0 runs, so the whole 684 MiB arena can lie
-// outside the XNU window: the CMA block (use 0, served to video by piano-extra-ram-any=3) and the lowest 154 MiB of the DXE heap
-// ("dxe-video", stage 3). PianoVideo.cpp asserts they are PianoExtraRam.h's rows.
-constexpr uint64_t kExtraDxeBase = 0xbda00000ull, kExtraDxeEnd = 0xc7400000ull;
-constexpr uint64_t kExtraCmaBase = 0xe3800000ull, kExtraCmaEnd = 0xf3800000ull;
-constexpr bool extraArenaPa(uint64_t pa)
-{
-  return (pa >= kExtraArenaBase && pa < kExtraArenaEnd) || (pa >= kExtraDxeBase && pa < kExtraDxeEnd) ||
-         (pa >= kExtraCmaBase && pa < kExtraCmaEnd);
-}
-constexpr bool arenaPagePa(uint64_t pa)
-{
-  return !(pa & 4095) && ((pa >= kXnuDramBase && pa < kXnuDramEnd) || extraArenaPa(pa));
-}
+// The arena's pages: memory the VM manages, asked of the kernel (package/include/PianoRam.h over the k27 0136 KPI), never compared
+// with a window constant. The memory XNU manages is probed at each boot: region1 with the firmware's holes excluded, the DRAM
+// below the window adopted, the top whatever the unit has; so an arena page may lie at 0x880000000 (below the old base) or at
+// 0x9ee00000 (an adopted page of region0), and a page of video@9c300000 may not. The stream's bank translates (VideoSmmu.h), so
+// any PA below the bank's output size works; the CPU view is the same one the arena has always had.
+// The kext binds pianoram::pageManaged once at start (PianoVideo.cpp); a host test binds a model of a unit.
+using PageManaged = bool (*)(uint64_t pa);
+inline PageManaged pageManagedHook = nullptr;
+inline bool arenaPagePa(uint64_t pa) { return !(pa & 4095) && pageManagedHook && pageManagedHook(pa); }
+// The probed DRAM top (gDramBase + gDramSize), for the SMMU output-size gates; bound the same way (0 until then: every gate refuses).
+using DramTop = uint64_t (*)();
+inline DramTop dramTopHook = nullptr;
+inline uint64_t dramTop() { return dramTopHook ? dramTopHook() : 0; }
 constexpr uint32_t kIovaBase = 0x80000000u;
 constexpr uint32_t kQueueTableBytes = 456;                          // 288 + 3 x 56
 constexpr uint32_t kQueueAreaBytes = (kQueueTableBytes + 3 * kHfiQueueBytes + 4095) & ~4095u;   // 0x301000

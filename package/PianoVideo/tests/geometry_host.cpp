@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <vector>
 #include "VideoMixedArena.h"
+#include "RamModel.h"
 using namespace pianovideo;
 using namespace pianovideo::session;
 static unsigned failures;
@@ -69,6 +70,10 @@ static constexpr HevcVector hevcVectors[] = {
   {3840,2176,10,7680,2176,16711680,25067520,16818176,50135040,8355840,1766144,5960192},
 };
 static unsigned extraArenas = 0;
+// The tests' window pages start here: a hole-free stretch of the window (region1 above its three holes).
+static constexpr uint64_t kWin = testram::kWindowStretch;
+static constexpr uint64_t kXnuDramBase = kWin;   // the old constant's name, kept for the test's page arithmetic
+static constexpr uint64_t kXnuDramEnd = testram::kWindowEnd;
 static void invalidTableRangeTest() {
   Layout layout;
   CHECK(layout.init());
@@ -115,76 +120,33 @@ static void verifyArena(const Layout &l) {
   t.pageCount = savedCount;
   const unsigned last = (l.buf[l.used - 1].off + l.buf[l.used - 1].capacity - 1) / 4096;
   const uint64_t saved = pages[last];
-  for (uint64_t good : {0xc00000000ull, 0xe00000000ull - 4096}) {
+  // The probed PA domain (IMPL-WP3): the WP3 fixture pages are arena pages wherever they lie: an adopted region0 page, a
+  // region1 page below the old window base, the 24 GB top's last page.
+  for (uint64_t good : {testram::kRegion0Page, testram::kRegion0Page + 4096, testram::kRegion1Page, testram::kTopPage, 0xdfffff000ull}) {
     pages[last] = good;
     CHECK(buildArena(t, l, pages.data()));
     CHECK(vsmmu::walk(t, kArenaBase + last * 4096) == good);
   }
-  for (uint64_t bad : {saved + 1, kXnuDramBase - 4096, kXnuDramEnd, kExtraArenaBase - 4096, kExtraArenaEnd, kExtraArenaBase + 1,
-                       0x9c300000ull /* the video carve-out */, 0x9d200000ull /* cdsp */}) {
-    pages[last] = bad;
-    CHECK(!buildArena(t, l, pages.data()));
-  }
-  // S3 (DarwinBoot 0005, stage 3): pages of the CMA block and of video's DXE run are arena pages too; their edges are not.
-  for (uint64_t good : {kExtraDxeBase, kExtraDxeEnd - 4096, kExtraCmaBase, kExtraCmaEnd - 4096}) {
-    pages[last] = good;
-    CHECK(buildArena(t, l, pages.data()));
-  }
-  for (uint64_t bad : {kExtraDxeBase - 4096, kExtraDxeEnd, kExtraCmaBase - 4096, kExtraCmaEnd, 0xd3400000ull /* dxe-gpu */,
-                       0xa8000000ull /* the Kernel area (GPU) */}) {
+  // Firmware memory is refused wherever a gate looks: the video carve-out, cdsp, the splash, region1's holes, the DDR gap,
+  // the top, an unaligned address.
+  for (uint64_t bad : {saved + 1, testram::kRegion0Page + 1, 0x9c300000ull /* the video carve-out */, 0x9d200000ull /* cdsp */,
+                       0xfc800000ull /* the splash */, 0x8af700000ull, 0x8b8000000ull /* region1 holes */, 0x100000000ull /* the DDR gap */,
+                       kXnuDramEnd, 0xa7600000ull /* an EFI runtime slab: held, not adopted */}) {
     pages[last] = bad;
     CHECK(!buildArena(t, l, pages.data()));
   }
   pages[last] = saved;
   CHECK(buildArena(t, l, pages.data()));
-  // RAM16G: the same arena backed by the region0 run (2 MiB slabs, here in reverse slab order), and mixed with XNU pages; only
-  // arenas the run holds (the AVC 256 MiB one; HEVC's larger ones stay XNU-backed).
-  if (uint64_t(pageCount) * 4096 <= kExtraArenaEnd - kExtraArenaBase) {
-    using namespace pianoxram;
-    const uint8_t property[kMaxRuns * kRecordBytes] = {
-        0, 0, 0, 0x80, 8, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, // GPU
-        0, 0, 0xe0, 0x89, 0, 0, 0, 0, 0, 0, 0x20, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, // modem
-        0, 0, 0xe0, 0x9e, 0, 0, 0, 0, 0, 0, 0x60, 4, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, // pil-tail
-    };
-    {
-      // S3: modem (stage 1), the CMA block (use 0, stage 2, served to video by piano-extra-ram-any=3) and dxe-video (stage 3):
-      // 684 MiB at stage 3, the modem run alone at stage 1 (the 0002 FD's records, or no stage argument).
-      const uint8_t s3[kMaxRuns * kRecordBytes] = {
-          0, 0, 0xe0, 0x89, 0, 0, 0, 0, 0, 0, 0x20, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, // modem
-          0, 0, 0x80, 0xe3, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,    // cma-block
-          0, 0, 0xa0, 0xbd, 0, 0, 0, 0, 0, 0, 0xa0, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, // dxe-video
-      };
-      Config c{UseVideo};
-      c.anyOwner = UseVideo;
-      c.stage = 3;
-      Pool p3;
-      CHECK(p3.load(s3, sizeof s3, c) == 3 && p3.count == 3);
-      CHECK(p3.runs[0].slabs + p3.runs[1].slabs + p3.runs[2].slabs == 342);
-      for (unsigned i = 0; i < 3; ++i)
-        for (uint64_t pa = p3.runs[i].first; pa < p3.runs[i].first + uint64_t(p3.runs[i].slabs) * kSlab; pa += kSlab)
-          CHECK(arenaPagePa(pa) && arenaPagePa(pa + kSlab - 4096));
-      c.stage = 1;
-      CHECK(p3.load(s3, sizeof s3, c) == 1 && p3.runs[0].state == StateOurs && p3.runs[1].state == StateRefused &&
-            p3.runs[2].state == StateRefused);
-      c.stage = 3;
-      c.stageLimit = 1;   // the consumer's cap wins over the argument
-      CHECK(p3.load(s3, sizeof s3, c) == 1);
-    }
-    Pool pool;
-    CHECK(pool.load(property, sizeof property, Config{UseVideo}) == 1 && pool.count == 3);
-    CHECK(pool.runs[0].state == StateOtherUse && pool.runs[2].state == StateOtherUse);
-    const auto &modem = pool.runs[1];
-    CHECK(modem.state == StateOurs && modem.first == kExtraArenaBase && modem.slabs == 137);
+  // The whole arena from adopted region0 pages and window pages together (what the VM hands out on the unified plan): the
+  // first half from the 402 MiB run, the rest from the window.
+  if (uint64_t(pageCount) * 4096 <= 0xa3500000ull - testram::kRegion0Page) {
+    const unsigned low = pageCount / 2;
+    for (unsigned i = 0; i < pageCount; ++i)
+      pages[i] = i < low ? testram::kRegion0Page + i * 4096ull : kWin + 0x10000000ull + (i - low) * 8192ull;
+    CHECK(buildArena(t, l, pages.data()));
+    for (unsigned i = 0; i < pageCount; ++i)
+      CHECK(vsmmu::walk(t, kArenaBase + i * 4096 + 8) == (l.mapped(i) ? pages[i] + 8 : 0));
     ++extraArenas;
-    std::vector<uint64_t> extra(pageCount);
-    const unsigned slabs = (pageCount + 511) / 512;
-    CHECK(slabs <= modem.slabs);
-    for (unsigned i = 0; i < pageCount; ++i) extra[i] = modem.slab(slabs - 1 - i / 512) + (i % 512) * 4096ull;
-    CHECK(extra.back() < kExtraArenaEnd);
-    CHECK(buildArena(t, l, extra.data()));
-    for (unsigned i = 0; i < pageCount; ++i) CHECK(vsmmu::walk(t, kArenaBase + i * 4096 + 8) == (l.mapped(i) ? extra[i] + 8 : 0));
-    extra[0] = pages[0];
-    CHECK(buildArena(t, l, extra.data()));
   }
   CHECK(buildArena(t, l, pages.data()));
   // Rebuilding with fewer allocated slots must not leave an old valid PTE.
@@ -218,121 +180,54 @@ static void residentArenaTest() {
   CHECK(layout.init(1920,1088));
   CHECK(buildArena(t,layout,pages.data(),kAvcArenaBytes));
 }
-static void mixedAllocationTest() {
-  using namespace pianoxram;
-  for (unsigned args = 0; args < 8; ++args)
-    CHECK(mixedArenaRequested(args & 1, (args >> 1) & 1, (args >> 2) & 1) == (args == 7));
-  CHECK(!mixedArenaRequested(2,1,1) && !mixedArenaRequested(1,2,1) && !mixedArenaRequested(1,1,2));
-
-  for (unsigned free : {0u, 1u, 3u, 4u}) {
-    // Two disjoint modem records with a slab-sized gap. The production pool
-    // supplies the slabs in record order and accounts for the allocation.
-    const uint8_t prop[] = {
-      0,0,0xe0,0x89,0,0,0,0, 0,0,0x40,0,0,0,0,0, 0,0,0,0, 3,0,0,0,
-      0,0,0x40,0x8a,0,0,0,0, 0,0,0x40,0,0,0,0,0, 0,0,0,0, 3,0,0,0,
-    };
-    for (bool exhaust : {false, true}) {
-      Pool pool;
-      CHECK(pool.load(prop, sizeof prop, Config{UseVideo}) == 2);
-      pool.runs[0].tested = pool.runs[1].tested = 1;
-      uint64_t held[4]{}, reserved[4]{};
-      if (free != 4) CHECK(pool.take(4 - free, false, held));
-      unsigned slabs = 0, attempts = 0;
-      uint32_t managed = 0;
-      const auto take = [&](unsigned n) { return pool.take(n, false, reserved); };
-      const auto allocate = [&](uint32_t bytes) { ++attempts; managed = bytes; return !exhaust; };
-      const bool ok = allocateMixedArena(3 * kSlab, pool.freeSlabs(), slabs, take, allocate);
-      const unsigned expected = std::min(free, 3u);
-      CHECK(ok == (!exhaust || expected == 3));
-      CHECK(slabs == expected && pool.usedSlabs() == 4 - free + expected);
-      CHECK(attempts == (expected < 3) && managed == (3 - expected) * kSlab);
-      if (free == 4) CHECK(reserved[0] == kExtraArenaBase && reserved[2] == kExtraArenaBase + 3 * kSlab);
-      for (unsigned i = 0; i < slabs; ++i) CHECK(pool.give(reserved[i]));
-      CHECK(pool.freeSlabs() == free);
-    }
-  }
-  for (unsigned free : {0u, 64u, 137u, 342u, 400u}) {
-    const unsigned expected = std::min(free, 137u);
-    for (bool haveXnu : {false, true}) {
-      unsigned staged = 0, taken = 0;
-      uint32_t managed = 0;
-      const bool ok = allocateMixedArena(kWideReservationBytes, free, staged,
-        [&](unsigned n) { taken = n; return true; },
-        [&](uint32_t n) { managed = n; return haveXnu; });
-      CHECK(ok == haveXnu && staged == expected && taken == expected);
-      CHECK(managed == (684u - 2 * expected) << 20);
-      if (free >= 137) CHECK(13308 - 10240 - (managed >> 20) == 2658);
-    }
-  }
-  unsigned slabs = 0;
-  CHECK(!allocateMixedArena(4096, 1, slabs, [](unsigned) { return true; }, [](uint32_t) { return true; }));
-  CHECK(!allocateMixedArena(kSlab, 1, slabs, [](unsigned) { return false; }, [](uint32_t) { return true; }));
-  CHECK(slabs == 0);
+static void wideReservationTest() {
+  Layout layout;
+  const uint32_t bytes = mixedArenaLayout(layout);
+  CHECK(bytes == 684 * 1024 * 1024 && bytes == layout.arenaBytes() && bytes == kWideReservationBytes);
+  CHECK(wideReservationHeld(bytes) && wideReservationHeld(bytes + (2u << 20)) && !wideReservationHeld(kAvcArenaBytes) && !wideReservationHeld(0));
 }
-
 static void mixedPageTableTest() {
   Layout layout;
   const uint32_t bytes = mixedArenaLayout(layout);
   CHECK(bytes == 684 * 1024 * 1024 && bytes == layout.arenaBytes() && bytes == kWideReservationBytes);
-  CHECK(wideReservationHeld(bytes, 274u << 20) && wideReservationHeld(bytes, 0) && !wideReservationHeld(kAvcArenaBytes, 0));
   const unsigned count = bytes / 4096;
   const unsigned tables = vsmmu::sessionTablePages(bytes);
   std::vector<uint64_t> words(tables * 512), pages(count), uc(vsmmu::kUcPages);
-  // Exercise the end of the modem span with a gap in the region0 prefix.
-  constexpr uint32_t seam = kExtraArenaEnd - kExtraArenaBase - pianoxram::kSlab;
-  for (unsigned i = 0; i < count; ++i) {
-    const uint32_t offset = i * 4096;
-    pages[i] = offset < seam ? kExtraArenaBase + offset + (offset < pianoxram::kSlab ? 0 : pianoxram::kSlab) :
-                              kXnuDramBase + 0x10000000 + 8192ull * (i - seam / 4096);
-  }
-  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + i * 4096ull;
-  vsmmu::Tables t{words.data(), kXnuDramBase + 0x2000000, tables};
-  CHECK(vsmmu::build(t, uc.data(), uc.size(), kXnuDramBase + 0x3000000));
-  // Both daily boot captures offered all 342 slabs. Replay a full three-run
-  // reservation through the same guarded page-table build as the boot check.
-  std::vector<uint64_t> stage3;
-  const uint64_t runs[][2] = {{kExtraArenaBase, kExtraArenaEnd}, {kExtraCmaBase, kExtraCmaEnd}, {kExtraDxeBase, kExtraDxeEnd}};
-  for (const auto &run : runs)
-    for (uint64_t pa = run[0]; pa < run[1]; pa += 4096) stage3.push_back(pa);
-  CHECK(stage3.size() == count && buildArena(t, layout, stage3.data(), bytes));
-  CHECK(buildArena(t, layout, pages.data(), bytes));
-  unsigned crossings = 0;
+  // The reservation's pages as the VM hands them out on the unified plan: adopted region0 pages (the 402 MiB run holds 100 MiB
+  // at most), then window pages two at a time (scattered). One whole reservation built through the same guarded page-table
+  // build as the boot check.
+  constexpr unsigned lowPages = unsigned((0xa3500000ull - testram::kRegion0Page) / 4096);
+  for (unsigned i = 0; i < count; ++i)
+    pages[i] = i < lowPages ? testram::kRegion0Page + i * 4096ull : kWin + 0x10000000ull + 8192ull * (i - lowPages);
+  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kWin + i * 4096ull;
+  vsmmu::Tables t{words.data(), kWin + 0x2000000, tables};
+  CHECK(vsmmu::build(t, uc.data(), uc.size(), kWin + 0x3000000));
+  std::vector<uint64_t> golden(pages);
+  CHECK(buildArena(t, layout, golden.data(), bytes));
   for (unsigned i = 0; i < layout.used; ++i) {
     const Buffer &b = layout.buf[i];
-    if (!crossesArenaBoundary(b, seam)) continue;
-    ++crossings;
     CHECK(vsmmu::walk(t, b.iova()) == pages[b.off / 4096]);
-    const uint32_t loanSeam = seam - b.off;
-    CHECK(vsmmu::walk(t, b.iova() + loanSeam - 1) == kExtraArenaEnd - 1);
-    CHECK(vsmmu::walk(t, b.iova() + loanSeam) == kXnuDramBase + 0x10000000);
     CHECK(vsmmu::walk(t, b.iova() + b.size - 1) == pages[(b.off + b.size - 1) / 4096] + (b.size - 1) % 4096);
   }
-  CHECK(crossings == 1);
   for (unsigned i = 0; i < count; ++i)
     CHECK(words[vsmmu::kTablePages * 512 + i] == (layout.mapped(i) ? vsmmu::pageDesc(pages[i]) : 0));
   CHECK(!vsmmu::walk(t, kArenaBase + bytes));
-  const unsigned seamPage = seam / 4096;
-  const uint64_t saved = pages[seamPage];
-  pages[seamPage]++;
-  CHECK(!buildArena(t, layout, pages.data(), bytes));
-  pages[seamPage] = saved;
-  const uint64_t across[] = {pages[seamPage - 1], pages[seamPage]};
-  // A shorter video run can put the region0/XNU seam inside a RAW loan.
-  Layout rawLayout;
-  CHECK(rawLayout.initHevc(1920,1088,10));
-  const Buffer &raw = *rawLayout.find(Raw,0);
-  const uint32_t rawSeam = (raw.off + pianoxram::kSlab) & ~(pianoxram::kSlab - 1);
-  CHECK(crossesArenaBoundary(raw, rawSeam) && rawSeam < seam);
-  for (unsigned i = rawSeam / 4096; i < count; ++i)
-    pages[i] = kXnuDramBase + 0x10000000 + 8192ull * (i - rawSeam / 4096);
-  CHECK(buildArena(t, rawLayout, pages.data(), bytes));
-  const uint32_t loanOffset = rawSeam - raw.off;
-  CHECK(vsmmu::walk(t, raw.iova() + loanOffset - 1) == pages[rawSeam / 4096 - 1] + 4095);
-  CHECK(vsmmu::walk(t, raw.iova() + loanOffset) == kXnuDramBase + 0x10000000);
-  t.pa++;
-  CHECK(!buildArena(t, layout, pages.data(), bytes));
-  t.pa = kXnuDramEnd - 4096;
-  CHECK(!buildArena(t, layout, pages.data(), bytes));
+  // One firmware page anywhere in the reservation refuses the whole build.
+  const unsigned at = lowPages + 1000;
+  const uint64_t saved = pages[at];
+  for (uint64_t bad : {0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, pages[at] + 1})
+    { pages[at] = bad; CHECK(!buildArena(t, layout, pages.data(), bytes)); }
+  pages[at] = saved;
+  CHECK(buildArena(t, layout, pages.data(), bytes));
+  const uint64_t across[] = {pages[at - 1], pages[at]};   // an adopted page and a window page
+  // The table storage: the adopted run's pages and the window's top both hold it; firmware memory and the top do not.
+  const uint64_t tablePa = t.pa;
+  for (uint64_t good : {testram::kRegion0Page, kWin + 0x40000000ull, 0xe00000000ull - uint64_t(tables) * 4096})
+    { t.pa = good; CHECK(vsmmu::validTableStorage(t)); }
+  for (uint64_t bad : {0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, 0xe00000000ull - 4096, tablePa + 1})
+    { t.pa = bad; CHECK(!buildArena(t, layout, pages.data(), bytes) && !vsmmu::validTableStorage(t)); }
+  t.pa = tablePa;
+  CHECK(vsmmu::validTableStorage(t));
 
   uint64_t alias[1024] = {};
   const auto physical = [&](const volatile uint64_t *address) { return across[(address - alias) / 512]; };
@@ -343,19 +238,15 @@ static void mixedPageTableTest() {
   const char *translation = mixedAliasFailure(alias, across, 2, [&](const volatile uint64_t *) { return across[0]; }, [] {}, failedPage, resolved);
   CHECK(translation && !strcmp(translation, "alias-translation") && failedPage == 1 && resolved == across[0]);
   CHECK(alias[0] == 0); // failed translation check did not touch the alias
-  // Replay every golden page through an independent mixed-descriptor VA model.
-  std::vector<uint64_t> view(bytes / sizeof(uint64_t)), golden(stage3);
-  constexpr unsigned modemPages = (274u << 20) / 4096;
-  for (unsigned i = modemPages; i < count; ++i)
-    golden[i] = kXnuDramBase + uint64_t(i - modemPages) * 8192;
+  // Replay every golden page through an independent copyback-alias VA model: the reservation spans the adopted run and the window.
+  std::vector<uint64_t> view(bytes / sizeof(uint64_t));
   const auto mapped = [&](const volatile uint64_t *va) {
-    const unsigned i = unsigned((va - view.data()) / 512);
-    return i < modemPages ? kExtraArenaBase + uint64_t(i) * 4096 : kXnuDramBase + uint64_t(i - modemPages) * 8192;
+    return pages[unsigned((va - view.data()) / 512)];
   };
   CHECK(!mixedAliasFailure(view.data(), golden.data(), count, mapped, [] {}, failedPage, resolved));
   CHECK(failedPage == -1 && resolved == 0);
-  const auto partial = [&](const volatile uint64_t *va) { return va == view.data() ? stage3[0] : uint64_t(0); };
-  translation = mixedAliasFailure(view.data(), stage3.data(), count, partial, [] { CHECK(false); }, failedPage, resolved);
+  const auto partial = [&](const volatile uint64_t *va) { return va == view.data() ? golden[0] : uint64_t(0); };
+  translation = mixedAliasFailure(view.data(), golden.data(), count, partial, [] { CHECK(false); }, failedPage, resolved);
   CHECK(translation && !strcmp(translation, "alias-translation") && failedPage == 1 && resolved == 0);
   unsigned syncs = 0;
   const char *pattern = mixedAliasFailure(alias, across, 2, physical, [&] { if (++syncs == 1) alias[512] ^= 1; }, failedPage, resolved);
@@ -610,17 +501,12 @@ static void av1Tests() {
 }
 
 int main() {
-  CHECK(fastRpcOverlapsExtraArena(2, kExtraArenaBase));
-  CHECK(fastRpcOverlapsExtraArena(4, kExtraArenaBase - PIANO_DSP_MEMORY_SENSORS_BYTES + 4096));
-  CHECK(!fastRpcOverlapsExtraArena(2, kExtraArenaBase - PIANO_DSP_MEMORY_SENSORS_BYTES));
-  CHECK(!fastRpcOverlapsExtraArena(2, kExtraArenaEnd));
-  CHECK(!fastRpcOverlapsExtraArena(2, PIANO_DSP_MEMORY_SENSORS));
-  CHECK(!fastRpcOverlapsExtraArena(1, kExtraArenaBase));
-  CHECK(!fastRpcOverlapsExtraArena(2, 0));
-  CHECK(!fastRpcOverlapsExtraArena(2, UINT64_MAX));
-  uint64_t arena[] = {1, 2, 3, 4};
-  zeroDeviceArena(reinterpret_cast<volatile uint8_t *>(arena + 1), 2 * sizeof(uint64_t));
-  CHECK(arena[0] == 1 && arena[1] == 0 && arena[2] == 0 && arena[3] == 4);
+  testram::bind();
+  // The PA domain as VideoHw.h sees it: the three fixture pages accepted, every firmware address refused, unaligned refused.
+  CHECK(arenaPagePa(testram::kRegion0Page) && arenaPagePa(testram::kRegion1Page) && arenaPagePa(testram::kTopPage));
+  for (uint64_t pa : testram::kFirmwarePages) CHECK(!arenaPagePa(pa));
+  CHECK(!arenaPagePa(testram::kRegion0Page + 1) && !arenaPagePa(testram::kRegion0Page + 4095));
+  CHECK(dramTop() == 0xe00000000ull);
   for (const auto &v : vectors) {
     Layout l;
     CHECK(l.init(v.w, v.h));
@@ -689,7 +575,7 @@ int main() {
   av1Tests();
   residentArenaTest();
   invalidTableRangeTest();
-  mixedAllocationTest();
+  wideReservationTest();
   mixedPageTableTest();
   CHECK(extraArenas > 0);   // the RAM16G region0 backing was exercised
   std::printf("geometry: %s (%u failures, %u arenas also on region0 slabs)\n", failures ? "FAIL" : "PASS", failures, extraArenas);

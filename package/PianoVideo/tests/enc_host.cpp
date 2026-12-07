@@ -28,6 +28,9 @@ static unsigned failures = 0;
   } while (0)
 
 #include "VideoEncodePeer.h"
+#include "RamModel.h"
+// The old window constants' names, for this test's page arithmetic: the model's hole-free window stretch and its end.
+static constexpr uint64_t kXnuDramBase = testram::kWindowStretch;
 using namespace encfixture;
 
 static std::vector<uint32_t> types(const Peer &p)
@@ -255,9 +258,13 @@ static void residentArenaTests()
   std::vector<uint64_t> pages(session::kAvcArenaBytes / 4096);
   for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + i * 4096ull;
   vsmmu::Tables tables{words.data(), kXnuDramBase + 0x2000000, vsmmu::kSessionTablePages};
-  for (uint64_t base : {kXnuDramBase + 0x10000000, kExtraArenaBase}) {
+  // The arena from the window (scattered), and as the unified plan hands it out: adopted region0 pages first (the 402 MiB run
+  // holds 100 MiB of them), then window pages.
+  for (unsigned kind = 0; kind < 2; ++kind) {
+    constexpr unsigned lowPages = unsigned((0xa3500000ull - testram::kRegion0Page) / 4096);
     for (unsigned i = 0; i < pages.size(); ++i)
-      pages[i] = base + (base == kExtraArenaBase ? i : (i * 7907u) % pages.size()) * 4096ull;
+      pages[i] = !kind ? kXnuDramBase + 0x10000000 + ((i * 7907u) % pages.size()) * 4096ull
+               : i < lowPages ? testram::kRegion0Page + i * 4096ull : kXnuDramBase + 0x10000000 + (i - lowPages) * 4096ull;
     CHECK(vsmmu::build(tables, uc.data(), unsigned(uc.size()), kXnuDramBase + 0x3000000));
     core.hevc = false;
     core.bitdepth = 8;
@@ -810,6 +817,7 @@ static int writePattern(const char *file, uint32_t w, uint32_t h, unsigned n)
 
 int main(int argc, char **argv)
 {
+  testram::bind();
   if (argc == 6 && !std::strcmp(argv[1], "--pattern")) {
     uint32_t args[3];
     for (unsigned i = 0; i < 3; ++i) {

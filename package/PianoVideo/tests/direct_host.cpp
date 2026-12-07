@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 #include "VideoDirect.h"
+#include "RamModel.h"
 #include "VideoDecodeControls.h"
 using namespace pianovideo;
 using namespace pianovideo::session;
@@ -121,13 +122,13 @@ static void retargetTests()
   // Restore: the table is the session's own again, bit for bit.
   CHECK(retargetRaw(tables, layout, slot, pages.data(), nullptr, 0));
   CHECK(words == pristine);
-  // Refusals change nothing: a frame outside XNU's RAM, an unaligned one, too many, not a RAW slot, no list.
+  // Refusals change nothing: a firmware page (the video carve-out), an unaligned one, too many, not a RAW slot, no list.
   std::vector<uint64_t> bad = foreign;
-  bad[100] = kXnuDramBase - 4096;
+  bad[100] = 0x9c300000ull;
   CHECK(!retargetRaw(tables, layout, slot, pages.data(), bad.data(), unsigned(bad.size())) && words == pristine);
   bad = foreign; bad[5] |= 0x800;
   CHECK(!retargetRaw(tables, layout, slot, pages.data(), bad.data(), unsigned(bad.size())) && words == pristine);
-  bad = foreign; bad[0] = kXnuDramEnd;
+  bad = foreign; bad[0] = 0x9d200000ull;   // cdsp
   CHECK(!retargetRaw(tables, layout, slot, pages.data(), bad.data(), unsigned(bad.size())) && words == pristine);
   std::vector<uint64_t> many(slotPages + 1, 0xa00000000ull);
   CHECK(!retargetRaw(tables, layout, slot, pages.data(), many.data(), unsigned(many.size())) && words == pristine);
@@ -208,6 +209,7 @@ static void syncTraceTests()
 }
 int main()
 {
+  testram::bind();
   syncTraceTests();
   attributeTests();
   planTests();

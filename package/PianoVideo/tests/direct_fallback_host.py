@@ -20,6 +20,7 @@ unit.write_text('''
 #include "VideoDecodeControls.h"
 #include "VideoDirect.h"
 #include "VideoStreamState.h"
+#include "RamModel.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -153,6 +154,7 @@ static void run(bool oldMapping, bool restoreTimeout)
 
 int main()
 {
+  testram::bind();
   for(bool oldMapping:{false,true})for(bool restoreTimeout:{false,true})run(oldMapping,restoreTimeout);
   std::puts("direct retarget failure PASS: four install/eviction and restore-timeout combinations");
 }
@@ -160,5 +162,5 @@ int main()
 binary = build / 'direct_fallback_host'
 subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                '-I', str(video), '-I', str(video.parent / 'include'), str(unit), '-o', str(binary)], check=True)
+                '-I', str(video), '-I', str(video / 'tests'), '-I', str(video.parent / 'include'), str(unit), '-o', str(binary)], check=True)
 subprocess.run([str(binary)], check=True)

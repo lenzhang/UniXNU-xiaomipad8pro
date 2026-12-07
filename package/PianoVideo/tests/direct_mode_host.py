@@ -9,7 +9,7 @@ video = Path(__file__).resolve().parents[1]
 build = Path(sys.argv[1])
 tree = Path(sys.argv[2]) if len(sys.argv) > 2 else video
 native = (tree / 'PianoVideo.cpp').read_text()
-extra = (tree / 'PianoVideoExtraRam.cpp').read_text()
+extra = (tree / 'PianoVideoSysctl.cpp').read_text()
 
 
 def section(source, first, end):

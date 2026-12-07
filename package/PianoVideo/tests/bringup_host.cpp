@@ -26,6 +26,7 @@
 #include <vector>
 #include <CommonCrypto/CommonDigest.h>
 #include "VideoBringup.h"
+#include "RamModel.h"
 
 using namespace pianovideo;
 static int failures;
@@ -679,9 +680,9 @@ struct Model {
       d.arenaPages = sessionPa.data();
       sessionArena.assign(session::kArenaBytes,0);
       d.arena = sessionArena.data();
-      if (d.mixedArena) d.extraArenaBytes = 2 * 1024 * 1024;
       for (unsigned i=0; i<session::kArenaPages; ++i) {
-        d.arenaPages[i] = i * 4096 < d.extraArenaBytes ? kExtraArenaBase + i * 4096 :
+        // The copyback arena's pages come from anywhere the probe put them: the first two are adopted region0 pages.
+        d.arenaPages[i] = i < 2 ? testram::kRegion0Page + i * 4096 :
                           0x900000000ull + uint64_t((i * 7907) % session::kArenaPages) * 4096;
         phys[d.arenaPages[i]]=sessionArena.data()+4096*i;
       }
@@ -1680,10 +1681,11 @@ static void testNativeQuarantine()
     }
     if(kind==1)x.b->watchdogSeen=8;
     if(kind==2) {
-      const uint32_t seam = session::kArenaBase + x.b->dma.extraArenaBytes;
+      // Adopted region0 pages under the video bank: the first two arena pages are below 4 GiB, the third in the window.
       uint64_t pa = 0;
-      CHECK(x.m->translate(kStreamFirst, seam - 1, &pa) && pa == kExtraArenaBase + x.b->dma.extraArenaBytes - 1);
-      CHECK(x.m->translate(kStreamSecond, seam, &pa) && pa == x.b->dma.arenaPages[x.b->dma.extraArenaBytes / 4096]);
+      CHECK(x.m->translate(kStreamFirst, session::kArenaBase, &pa) && pa == testram::kRegion0Page);
+      CHECK(x.m->translate(kStreamSecond, session::kArenaBase + 4096, &pa) && pa == testram::kRegion0Page + 4096);
+      CHECK(x.m->translate(kStreamFirst, session::kArenaBase + 8192, &pa) && pa == x.b->dma.arenaPages[2] && pa > 0x880000000ull);
       const auto &buf = *x.b->layout.find(session::Bitstream, 0);
       CHECK(!x.m->translate(kStreamFirst, buf.iova() + buf.capacity, &pa));
       CHECK(x.b->checkFault() == kErrFault);
@@ -1700,8 +1702,8 @@ static void testNativeQuarantine()
     CHECK(x.b->teardown()==want && x.b->ops.reads==reads+(kind==3?1u:0u) && x.b->log.writes==writes);
     CHECK(x.m->logged("no-cleanup-MMIO 1 reboot-required 1"));
     if (kind == 2) {
-      CHECK(x.b->dma.arena && x.b->dma.arenaPages && x.b->dma.tables && x.b->dma.extraArenaBytes == 2 * 1024 * 1024);
-      CHECK(x.m->logged("RAM16G HEVC mixed quarantine: region0 2 MiB XNU 254 MiB CPU-view-and-tables-held 1"));
+      CHECK(x.b->dma.arena && x.b->dma.arenaPages && x.b->dma.tables && x.b->dma.arenaBytes == session::kAvcArenaBytes);
+      CHECK(x.m->logged("HEVC wide quarantine: 256 MiB of VM pages, CPU view and tables held 1"));
     }
     quiet(*x.m,"native failure quarantine");
   }
@@ -1898,27 +1900,41 @@ static void testSmmuPieces()
   m.R(kSmmu + vsmmu::kIdr0) = 1u << 30 | 100;
   m.R(kSmmu + vsmmu::smrOffset(7)) = 0x800f1940;   // a masked group covering 0x1940..0x194f
   CHECK(vsmmu::plan(rd).error && std::strstr(vsmmu::plan(rd).error, "already has"));
-  // The table: mapped pages, scratch for the rest, faults outside; a page outside XNU's RAM is refused.
+  // The table: mapped pages, scratch for the rest, faults outside. A page is one the kernel manages, wherever the probe put it
+  // (0x9ee00000 adopted, 0x880000000 below the old window base, 0xdfffff000 the top); a firmware address is refused.
   std::vector<uint64_t> mem(vsmmu::kTablePages * 512);
   vsmmu::Tables t;
   t.cpu = mem.data();
   t.pa = 0xc00000000ull;
   std::vector<uint64_t> pages(vsmmu::kUcPages);
   for (unsigned i = 0; i < vsmmu::kUcPages; ++i) pages[i] = 0xc01000000ull + 0x2000ull * i;
-  pages.back() = 0xe00000000ull - 4096;
-  constexpr uint64_t scratch = 0xe00000000ull - 8192;
+  pages[0] = testram::kRegion0Page;
+  pages[1] = testram::kRegion1Page;
+  pages[2] = testram::kTopPage;
+  pages.back() = 0xdfffff000ull;
+  constexpr uint64_t scratch = 0xdffffe000ull;
   CHECK(vsmmu::build(t, pages.data(), vsmmu::kUcPages, scratch));
   CHECK(vsmmu::walk(t, kIovaBase + 0x123) == pages[0] + 0x123 && vsmmu::walk(t, kIovaBase + kUcBytes - 4) == pages.back() + 0xffc);
   CHECK(vsmmu::walk(t, kIovaBase + kUcBytes) == scratch && vsmmu::walk(t, kIovaBase + kUcRegionBytes) == 0);
   CHECK(vsmmu::walk(t, kIovaBase - 4) == 0 && vsmmu::walk(t, 0x10000000) == 0);
+  // The fixture pages as the scratch, and as the table's storage (a contiguous adopted run, the window's top).
+  pages[0] = 0xc01000000ull;
+  for (uint64_t good : {testram::kRegion0Page, testram::kRegion1Page, testram::kTopPage}) {
+    CHECK(vsmmu::build(t, pages.data(), vsmmu::kUcPages, good));
+    CHECK(vsmmu::validTableStorage({mem.data(), good}));
+  }
   const uint64_t saved = pages[3];
-  for (uint64_t bad : {kXnuDramBase - 4096, kXnuDramEnd}) {
+  for (uint64_t bad : testram::kFirmwarePages) {
     CHECK(!vsmmu::build(t, pages.data(), vsmmu::kUcPages, bad));
     pages[3] = bad;
     CHECK(!vsmmu::build(t, pages.data(), vsmmu::kUcPages, scratch));
     pages[3] = saved;
     CHECK(!vsmmu::validTableStorage({mem.data(), bad}));
   }
+  // Unbound (before the kext's start): nothing is accepted.
+  pageManagedHook = nullptr;
+  CHECK(!vsmmu::build(t, pages.data(), vsmmu::kUcPages, scratch) && !arenaPagePa(testram::kRegion1Page));
+  testram::bind();
 }
 
 static void testPoweredVerdict()
@@ -1995,6 +2011,7 @@ static void testRealFirmware()
 
 int main()
 {
+  testram::bind();
   testInert();
   testV1Cycles();
   testV1AhbOff();

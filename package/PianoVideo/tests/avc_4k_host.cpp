@@ -7,6 +7,7 @@
 #include "PianoVideoVTSurface.h"
 #include "VideoDirect.h"
 #include "VideoMixedArena.h"
+#include "RamModel.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -261,65 +262,58 @@ void layoutAndCopy(uint32_t width, uint32_t codedHeight) {
               width, g.width, g.height, g.stride, g.scanlines, g.raw, g.dpb, arena.bytes, arena.arenaBytes(), arena.maxN(),
               g.raw / 4096);
 }
-// The AVC envelope follows the 684 MiB reservation from any source (VideoMixedArena.h wideReservationHeld): piano-video-4k=1 (XNU
-// only), the RAM16G mixed arena (combined12/13: region0 274 MiB + XNU 410 MiB), or region0 alone; never the 256 MiB arena, also not
-// a mixed request that fell back to it. The widest AVC layout maps across the mixed arena's region0/XNU seam.
+// The AVC envelope follows the 684 MiB reservation (VideoMixedArena.h wideReservationHeld): piano-video-4k=1, the arena all VM
+// pages; never the 256 MiB arena, also not a request that fell back to it.
 void reservationSources() {
-  constexpr uint32_t MiB = 1024 * 1024, region0 = uint32_t(kExtraArenaEnd - kExtraArenaBase);
+  constexpr uint32_t MiB = 1024 * 1024;
   session::Layout probe;
   const uint32_t reserved = session::mixedArenaLayout(probe);
-  CHECK(reserved == session::kWideReservationBytes && reserved == 684 * MiB && region0 == 274 * MiB);
-  struct Source { const char *name; uint32_t arena, extra; bool wide; };
+  CHECK(reserved == session::kWideReservationBytes && reserved == 684 * MiB);
+  struct Source { const char *name; uint32_t arena; bool wide; };
   const Source sources[] = {
-    {"piano-video-4k (XNU 684)", reserved, 0, true},
-    {"mixed arena (region0 274 + XNU 410)", reserved, region0, true},
-    {"region0 only (S3)", reserved, reserved, true},
-    {"legacy 256 MiB, XNU", session::kAvcArenaBytes, 0, false},
-    {"legacy 256 MiB, region0 (piano-video-extra-ram=1 alone)", session::kAvcArenaBytes, session::kAvcArenaBytes, false},
-    {"mixed request fell back to 256 MiB", session::kAvcArenaBytes, 0, false},
-    {"one 2 MiB unit short", reserved - 2 * MiB, 0, false},
-    {"inconsistent extra > whole", reserved, reserved + 4096, false},
+    {"piano-video-4k (VM pages, 684)", reserved, true},
+    {"legacy 256 MiB, VM pages", session::kAvcArenaBytes, false},
+    {"wide request fell back to 256 MiB", session::kAvcArenaBytes, false},
+    {"one 2 MiB unit short", reserved - 2 * MiB, false},
+    {"nothing held", 0, false},
   };
   for (const auto &src : sources) {
-    CHECK(session::wideReservationHeld(src.arena, src.extra) == src.wide);
-    std::printf("AVC4K_RESERVATION %s backing %u extra %u wide %u\n", src.name, src.arena, src.extra, unsigned(src.wide));
+    CHECK(session::wideReservationHeld(src.arena) == src.wide);
+    std::printf("AVC4K_RESERVATION %s backing %u wide %u\n", src.name, src.arena, unsigned(src.wide));
   }
-  // The widest AVC layout on the mixed arena's pages: region0 first, XNU after the seam (the order PianoVideo.cpp allocates).
+  // The widest AVC layout on the reservation's pages as the VM hands them out on the unified plan: adopted region0 pages first
+  // (the 402 MiB run), window pages after.
   session::Layout layout;
   CHECK(layout.init(4096, 2176) && layout.arenaBytes() <= reserved);
   const unsigned count = reserved / 4096, tables = vsmmu::sessionTablePages(reserved);
   std::vector<uint64_t> words(uint64_t(tables) * 512), pages(count), uc(vsmmu::kUcPages);
+  constexpr uint32_t low = uint32_t(testram::kAdopted[2].end - testram::kRegion0Page);
   for (unsigned i = 0; i < count; ++i) {
     const uint64_t offset = uint64_t(i) * 4096;
-    pages[i] = offset < region0 ? kExtraArenaBase + offset : kXnuDramBase + 0x10000000 + 8192ull * (i - region0 / 4096);
+    pages[i] = offset < low ? testram::kRegion0Page + offset : testram::kWindowStretch + 0x10000000 + 8192ull * (i - low / 4096);
   }
-  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + i * 4096ull;
-  vsmmu::Tables t{words.data(), kXnuDramBase + 0x2000000, tables};
-  CHECK(vsmmu::build(t, uc.data(), uc.size(), kXnuDramBase + 0x3000000));
+  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = testram::kWindowStretch + i * 4096ull;
+  vsmmu::Tables t{words.data(), testram::kWindowStretch + 0x2000000, tables};
+  CHECK(vsmmu::build(t, uc.data(), uc.size(), testram::kWindowStretch + 0x3000000));
   CHECK(session::buildArena(t, layout, pages.data(), reserved));
-  unsigned crossings = 0;
   for (unsigned i = 0; i < layout.used; ++i) {
     const auto &b = layout.buf[i];
     CHECK(vsmmu::walk(t, b.iova()) == pages[b.off / 4096]);
     CHECK(vsmmu::walk(t, b.iova() + b.size - 1) == pages[(b.off + b.size - 1) / 4096] + (b.size - 1) % 4096);
-    if (!session::crossesArenaBoundary(b, region0)) continue;
-    ++crossings;
-    CHECK(vsmmu::walk(t, b.iova() + (region0 - b.off) - 1) == kExtraArenaEnd - 1);
-    CHECK(vsmmu::walk(t, b.iova() + (region0 - b.off)) == kXnuDramBase + 0x10000000);
   }
-  CHECK(crossings <= 1);
-  std::printf("AVC4K_MIXED_MAP 4096x2176 layout %u on region0 %u + XNU: buffers across the seam %u\n", layout.bytes, region0, crossings);
+  std::printf("AVC4K_WIDE_MAP 4096x2176 layout %u on adopted region0 pages + window pages\n", layout.bytes);
   CHECK(!vsmmu::walk(t, session::kArenaBase + layout.arenaBytes()));
-  // Mapping the same layout on XNU pages only (piano-video-4k=1).
-  for (unsigned i = 0; i < count; ++i) pages[i] = kXnuDramBase + 0x10000000 + 4096ull * i;
+  // Mapping the same layout on window pages only.
+  for (unsigned i = 0; i < count; ++i) pages[i] = testram::kWindowStretch + 0x10000000 + 4096ull * i;
   CHECK(session::buildArena(t, layout, pages.data(), reserved));
-  // A page outside both runs is refused.
-  pages[0] = kExtraArenaEnd;
+  // A firmware page is refused.
+  pages[0] = 0x9c300000ull;
   CHECK(!session::buildArena(t, layout, pages.data(), reserved));
 }
 } // namespace
 
 int main() {
+  testram::bind();
   reservationSources();
   admission();
   samples();

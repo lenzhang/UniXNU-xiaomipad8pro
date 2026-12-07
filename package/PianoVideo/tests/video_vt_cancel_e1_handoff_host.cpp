@@ -12,6 +12,9 @@
 
 #define CHECK(x) assert(x)
 #include "VideoEncodePeer.h"
+#include "RamModel.h"
+// The old window constants' names, for this test's page arithmetic: the model's hole-free window stretch and its end.
+static constexpr uint64_t kXnuDramBase = ::pianovideo::testram::kWindowStretch;
 #undef CHECK
 
 #define PIANO_VIDEO_VT_HOST_TEST
@@ -618,6 +621,7 @@ void quarantine() {
 }
 
 int main() {
+  ::pianovideo::testram::bind();
   handoffs();
   quarantine();
   std::puts("PianoVideo VT cancel/E1 handoff: 25 epochs, bounded Demt timeout, Main10/AVC remaps and ARP quarantine passed");

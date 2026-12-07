@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// RAM16G R3 (docs/extra-ram.md): PianoVideo's extra-RAM pool (use 3, video) and its report machdep.piano_extra_ram_video. Apart from
-// PianoVideo.cpp because <sys/sysctl.h> declares `struct session`, which collides with pianovideo::session there.
-#include <PianoExtraRamSysctl.h>
+// PianoVideo's machdep sysctls, apart from PianoVideo.cpp because <sys/sysctl.h> declares `struct session`, which collides with
+// pianovideo::session there: the direct-output switch and counters (VideoDirect.h) and the decode controls (VideoDecodeControls.h).
+// (The file was PianoVideoExtraRam.cpp while it also registered the RAM16G pool's report; the pool is gone, IMPL-WP3.)
 #include "VideoDirectMode.h"
 #include "VideoDecodeControls.h"
 
@@ -12,22 +12,6 @@ uint32_t decodeQuiet = 1;
 uint32_t decodeStageLinuxFlags = 0;
 uint32_t decodeWide = 1;
 uint32_t decodeHevcL61 = 0;
-}
-
-// constinit: no static constructor needed (a kext C++ initializer must not be relied on for the defaults, e.g. testArg = 1).
-constinit pianoxram::KernelPool gPianoVideoExtra;
-
-namespace {
-struct sysctl_oid gOid;
-int handler(struct sysctl_oid *, void *, int, struct sysctl_req *req) { return pianoxram::sysctlRead(gPianoVideoExtra, req); }
-bool gRegistered = false;
-} // namespace
-
-void pianoVideoExtraRamSysctl()
-{
-  if (gRegistered) return;
-  gRegistered = true;
-  pianoxram::registerSysctl(gOid, "piano_extra_ram_video", handler);
 }
 
 // Direct output (VideoDirect.h): machdep.piano_video_direct (root writes 0 copy, 1 direct with a cache sync at every arm, 2 direct

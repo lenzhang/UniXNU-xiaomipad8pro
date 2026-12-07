@@ -7,7 +7,7 @@ import sys
 
 video = Path(__file__).resolve().parents[1]
 build = Path(sys.argv[1])
-source = (video / 'PianoVideoExtraRam.cpp').read_text()
+source = (video / 'PianoVideoSysctl.cpp').read_text()
 
 
 def section(first, end):
@@ -44,7 +44,7 @@ void directOid(sysctl_oid &oid,const char *name,int flags,const char *fmt,const 
   else assert(flags==(CTLTYPE_INT|CTLFLAG_RW) && !std::strcmp(fmt,"I"));
   oid={name,handler};
 }
-''' + section('namespace pianovideo {', '// constinit')
+''' + section('namespace pianovideo {', '// Direct output')
     + section('struct sysctl_oid gDecodeStageOid', 'int avcWideHandler')
     + section('int latencyHandler(', 'int vtStateHandler(')
     + '\nint main(){\n' + section('  directOid(gDecodeStageOid', '  directOid(gVtPipelineOid')

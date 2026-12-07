@@ -68,7 +68,7 @@ inline bool retargetRaw(vsmmu::Tables &t, const Layout &layout, const Buffer &b,
   if (count > pages || (count && !foreign) || uint64_t(vsmmu::kTablePages) * 512 + first + pages > uint64_t(t.pageCount) * 512)
     return false;
   for (unsigned i = 0; i < count; ++i)
-    if ((foreign[i] & 4095) || foreign[i] < kXnuDramBase || foreign[i] >= kXnuDramEnd) return false;
+    if (!arenaPagePa(foreign[i])) return false;
   for (unsigned i = count; i < pages; ++i)
     if (!arenaPagePa(arenaPages[first + i])) return false;
   for (unsigned i = 0; i < pages; ++i) {

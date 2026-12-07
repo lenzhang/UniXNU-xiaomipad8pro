@@ -24,6 +24,7 @@
 #pragma once
 #include <stdint.h>
 #include "VideoHw.h"
+#include "../include/PianoRam.h"
 
 namespace pianovideo {
 namespace vsmmu {
@@ -98,8 +99,9 @@ Plan plan(Read rd)
   }
   const unsigned oas = (p.idr2 >> 4) & 0xfu;
   p.pasize = oas > 5 ? 5 : oas;
-  if ((kXnuDramEnd - 1) >> kPaBits[p.pasize]) {
-    p.error = "the SMMU's output size does not reach XNU's RAM";
+  // The output size must reach every page the arena may come from: the probed DRAM top (PianoRam.h PaGate), never a constant.
+  if (const char *why = pianoram::gateWhy(pianoram::PaGate{dramTop()}, kPaBits[p.pasize])) {
+    p.error = why;
     return p;
   }
   uint32_t used[4] = {};
@@ -173,9 +175,11 @@ struct Tables {
 };
 inline bool validTableStorage(const Tables &t)
 {
-  return t.cpu && t.pageCount >= kTablePages && t.pageCount <= kMaxSessionTablePages &&
-         !(t.pa & 0xfff) && t.pa >= kXnuDramBase && t.pa < kXnuDramEnd &&
-         uint64_t(t.pageCount) * 4096 <= kXnuDramEnd - t.pa;
+  // One physically contiguous segment of managed pages: its first and last page are the kernel's to give (the predicate), and
+  // the span stays under the probed top.
+  return t.cpu && t.pageCount >= kTablePages && t.pageCount <= kMaxSessionTablePages && !(t.pa & 0xfff) && dramTop() &&
+         arenaPagePa(t.pa) && arenaPagePa(t.pa + uint64_t(t.pageCount - 1) * 4096) && t.pa <= dramTop() &&
+         uint64_t(t.pageCount) * 4096 <= dramTop() - t.pa;
 }
 // pages: the UC region's kUcPages physical 4 KiB pages; scratch: a zeroed 4 KiB page for the rest of the window. False when a page
 // is not a 4 KiB-aligned page of XNU's RAM.
@@ -183,8 +187,8 @@ inline bool build(Tables &t, const uint64_t *pages, unsigned count, uint64_t scr
 {
   if (!validTableStorage(t) || !pages || count != kUcPages) return false;
   for (unsigned i = 0; i < count; ++i)
-    if ((pages[i] & 0xfff) || pages[i] < kXnuDramBase || pages[i] >= kXnuDramEnd) return false;
-  if ((scratch & 0xfff) || scratch < kXnuDramBase || scratch >= kXnuDramEnd) return false;
+    if (!arenaPagePa(pages[i])) return false;
+  if (!arenaPagePa(scratch)) return false;
   for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
   uint64_t *l1 = t.cpu, *l2 = t.cpu + 512, *l3 = t.cpu + 1024;
   l1[kIovaBase >> 30] = tableDesc(t.pa + 4096);
@@ -307,7 +311,7 @@ template <class O>
 const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
 {
   if (p.error) return p.error;
-  if (!tablePa || (tablePa & 0xfff) || (tablePa + kTablePages * 4096 - 1) >> kPaBits[p.pasize])
+  if (!tablePa || (tablePa & 0xfff) || !pianoram::PaGate::fits(tablePa, kTablePages * 4096, kPaBits[p.pasize]))
     return "the table is not aligned or exceeds the output size";
   const char *conflict = available(p, ops);
   uint64_t before = 0, after = 0;

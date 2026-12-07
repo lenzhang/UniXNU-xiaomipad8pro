@@ -18,6 +18,7 @@
   } while (0)
 static unsigned failures = 0;
 #include "SessionPeer.h"
+#include "RamModel.h"
 
 extern "C" volatile uint32_t piano_video_au_4m = 0;   // Host stand-in for the native streamSubmit cap.
 static void layoutTests()
@@ -755,6 +756,7 @@ static void av1GeometryTests() {
 }
 int main()
 {
+  testram::bind();
   vp9ProtocolTests();
   vp9ProtocolTests(3840,2176);
   vp9ProtocolTests(4096,2176,true);
