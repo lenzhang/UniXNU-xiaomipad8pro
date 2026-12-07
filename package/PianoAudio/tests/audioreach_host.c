@@ -185,7 +185,9 @@ int main(void)
     /* ---- the memory map, buffers and the DSP address: a 32-bit physical address with the stream index above it. */
     uint64_t a = 0;
     CHECK(ar_dsp_address(0x9f000000ull, 0x1001, &a) == 0 && a == 0x19f000000ull);
-    CHECK(ar_dsp_address(0x8c0000000ull, 0x1001, &a) == -1);   /* XNU's memory on piano: refused */
+    CHECK(ar_dsp_address(0x9ee00000ull, 0x1001, &a) == 0 && a == 0x19ee00000ull);
+    CHECK(ar_dsp_address(0x880000000ull, 0x1001, &a) == -1);
+    CHECK(ar_dsp_address(0xdff000000ull, 0x1001, &a) == -1);
     CHECK(ar_dsp_address(0xfffff000ull, 0x1041, &a) == 0 && a == 0x1fffff000ull);
     n = ar_map(b, sizeof b, AR_PORT_APM, 13, 0x19f000000ull, 5000);
     CHECK(n == 24 + 20 + 16 && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_MEM_MAP);

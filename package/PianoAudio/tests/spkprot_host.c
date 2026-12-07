@@ -620,7 +620,7 @@ static void testPacking(void)
     hp.have_re25 = 0;
     CHECK(spk_plan_init(&small, &hp, g_area, sizeof g_area, &why) == -1);
     // a buffer that is not DSP-addressable
-    small.base.buffer_phys = 0x8c0000000ull;
+    small.base.buffer_phys = 0xdff000000ull;
     CHECK(spk_plan_init(&small, &g_prot, g_area, sizeof g_area, &why) == -1 && strstr(why, "DSP-addressable"));
 }
 

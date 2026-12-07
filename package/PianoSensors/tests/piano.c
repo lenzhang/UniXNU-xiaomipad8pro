@@ -900,7 +900,8 @@ static void health_arena(void)
     CHECK(ps_arena_check(0xa0000800ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "not whole 4 KiB pages"));
     CHECK(ps_arena_check(0x40000000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "below DRAM"));
     CHECK(ps_arena_check(0xfff00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "4 GiB"));
-    CHECK(ps_arena_check(0x8c0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "4 GiB"));
+    CHECK(ps_arena_check(0x880000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "4 GiB"));
+    CHECK(ps_arena_check(0xdff000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "4 GiB"));
     CHECK(ps_arena_check(0x80800000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "gunyah-hyp"));
     CHECK(ps_arena_check(0xfc000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "vm"));
     CHECK(ps_arena_check(0xfd000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "splash"));
@@ -908,7 +909,7 @@ static void health_arena(void)
     CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "Kernel area"));
     CHECK(ps_arena_check(0x9b300000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "camera"));
     CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "firmware hole"));
-    CHECK(ps_arena_check(0xa0000000ull, SSR_ARENA_BYTES, &why) == 0);   // RAM in the DT and no known user: the owner's risk
+    CHECK(ps_arena_check(0x9ee00000ull, SSR_ARENA_BYTES, &why) == 0);   // Geometry passes. The CDSP ownership check refuses this range.
     for (unsigned i = 0; i < ps_reserved_count; ++i) {          // each entry refuses its own first page, and none touches the default
         CHECK(ps_arena_check(ps_reserved[i].base & ~0xfffull, 0x1000, &why) && why);
         CHECK(ps_reserved[i].base + ps_reserved[i].bytes <= PS_ARENA_DEFAULT || ps_reserved[i].base >= PS_ARENA_DEFAULT + SSR_ARENA_BYTES);

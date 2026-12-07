@@ -107,6 +107,9 @@ static void retargetTests()
   // A destination: scattered XNU frames (a surface is not contiguous), shorter than the slot by two frames.
   std::vector<uint64_t> foreign(slotPages - 2);
   for (unsigned i = 0; i < foreign.size(); ++i) foreign[i] = 0xc00000000ull + 4096ull * ((i * 7919u) % 100003u);
+  foreign[0] = testram::kRegion0Page;
+  foreign[1] = testram::kRegion1Page;
+  foreign[2] = testram::kTopPage;
   foreign.back() = 0xe00000000ull - 4096;
   unsigned first = 0, leaves = 0;
   CHECK(retargetRaw(tables, layout, slot, pages.data(), foreign.data(), unsigned(foreign.size()), &first, &leaves));

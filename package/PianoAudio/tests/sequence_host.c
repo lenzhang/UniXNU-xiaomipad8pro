@@ -307,9 +307,9 @@ static void testMapProblems(void)
     drive(&s, &d);
     CHECK(s.state == ArSeqFailed && s.error == ArSeqErrTimeout && s.failed_step == 9 && s.handle == 0 && s.mapping_uncertain);
     expect_unwind(10, 9, 1);
-    // a buffer the DSP cannot address (XNU's memory, above 4 GiB) is never mapped: the build fails at that step
+    // A buffer beyond the DSP's 32-bit reach fails before MEM_MAP.
     setup(&s);
-    plan.buffer_phys = 0x8c0000000ull;
+    plan.buffer_phys = 0x880000000ull;
     d = healthy();
     drive(&s, &d);
     CHECK(s.state == ArSeqFailed && s.error == ArSeqErrBuild && s.failed_step == 9 && lines == 9 + 3);
