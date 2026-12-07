@@ -188,7 +188,6 @@ constexpr uint32_t pianoDpuRouteReason(PianoDpuRouteCheck check, unsigned side =
 {
   return uint32_t(check) | uint32_t(side) << 8 | uint32_t(stage) << 12;
 }
-inline PianoDpuRouteCheck pianoDpuRouteCheck(uint32_t reason) { return PianoDpuRouteCheck(reason & 0xffu); }
 inline unsigned pianoDpuRouteSide(uint32_t reason) { return (reason >> 8) & 0xfu; }
 inline unsigned pianoDpuRouteStage(uint32_t reason) { return (reason >> 12) & 0xfu; }
 
@@ -236,6 +235,7 @@ inline size_t pianoDpuRouteReasonName(uint32_t reason, char *out, size_t size)
   if (size) out[n < size ? n : size - 1] = 0;
   return n;
 }
+
 // A null glyph surface hides it. The frame field starts with the shared ABI
 // header; its result reports the legacy flip outcome when flipFrame is true.
 struct PianoDpuCursorRequest {
