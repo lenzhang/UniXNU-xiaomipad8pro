@@ -47,9 +47,12 @@ compiler path uses MTLCompilerService over XPC and accepts
 The runtime uses the upstream plain, indexed and patch record prefix.
 The extended header carries the refusal count. Inherited indexed buffers use
 five masked topology streams, executed per command in order. The render
-encoder supplies their bindings. `scripts/build-desktop-probes.sh` builds
-`icb-check`, which verifies ordered submissions on hostsim and the selected
-pixels on hardware.
+encoder supplies their bindings. A GPU-held range selects records into
+scratch and supplies a reset record at each excluded index. Each topology
+call executes one sequence. `scripts/build-desktop-probes.sh` builds the
+`icb-check` pixel probe. With the A830 host peer built, run
+`scripts/test-icb-hostsim.sh "$NAM" "$ICD"` to check the submitted record
+order, scratch stream and sequence counts.
 
 Run `bash "$KIT/run-glcoreir.sh" fixtures` with the NAM, Turnip, and
 `nam-gl-compiler` together under `$KIT/nam` and the captures under
