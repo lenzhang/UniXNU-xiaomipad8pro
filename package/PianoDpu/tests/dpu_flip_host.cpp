@@ -2755,7 +2755,7 @@ static void testCursorRouteReasons()
   }
   CHECK(r.f.cursorRoute());
   // A request refused for the route carries its reason; PianoDpu notes a check once, with the words, and counts every refusal.
-  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
+  FakeSurface glyph(testram::kRegion1Page, 65536);   // region1 below the old base: managed (WP3's PA domain; kXnuDramBase is gone)
   r.dpu.regs[vig1 + scaler::kStepX] = 0x00100000;
   auto show = cursorReq(&glyph);
   const auto notes = r.hw.notes.size();
