@@ -2242,8 +2242,23 @@ static uint64_t cursorStagePa(unsigned side)
   return kMdp + kLmBase + side * kLmStride + lmStage(overlay::kCursorStage);
 }
 
-static bool readyCursor(Rig &r)
+// The firmware's words for the route as the pads' boot surveys recorded them (private ROOT-CAUSE-cursor.md: `op 80000000`, a QSEED3
+// scaler no survey ever read, an unused mixer stage whose selector is not exactly 0xc0c0): the VIG pipes in pixel-extension
+// override, their scaler on at 1:1 (one size in and out, unit steps), and LM1's stage 2 written over its idle word.
+static void firmwareRouteWords(Rig &r)
 {
+  for (unsigned side = 0; side < 2; ++side) {
+    const uint64_t b = kMdp + kPipes[side].base;
+    r.dpu.regs[b + kOpMode] = 0x80000000;
+    r.dpu.regs[b + scaler::kMode] = scaler::kRgbBilinear8;
+    r.dpu.regs[b + scaler::kStepX] = r.dpu.regs[b + scaler::kStepY] = scaler::kUnityStep;
+  }
+  r.dpu.regs[kMdp + kLmBase + kLmStride + lmStage(2) + kLmFgSrcSel] = 0x00c0c0c0;
+}
+
+static bool readyCursor(Rig &r, bool firmware = false)
+{
+  if (firmware) firmwareRouteWords(r);
   r.dpu.regs[kMdp + kPipes[1].base + kOutXy] = 1600;
   for (unsigned side = 0; side < 2; ++side) {
     const uint64_t lm = kMdp + kLmBase + side * kLmStride;
@@ -2447,6 +2462,198 @@ static void testCursorRefusals()
   std::puts("PianoDpu DMA4: 14 refusals leave no cursor staged");
 }
 
+// The cursor plane's route names its first failing check (private ROOT-CAUSE-cursor.md: both pads refused every cursor request
+// and the check inside the route was never named): the firmware's own words are taken, every other word is refused with the
+// check, the side and the stage and the two words, and a refused request carries the reason for NativeGopDisplay's line.
+static void testCursorRouteReasons()
+{
+  using C = PianoDpuRouteCheck;
+  using R = PianoDpuCursorResult;
+  Rig r;
+  CHECK(readyCursor(r, true));
+  overlay::RouteRefusal why;
+  CHECK(r.f.cursorRoute(&why) && why.check == C::none && !why.reason());
+  // The names as PianoDpu and NativeGopDisplay print them.
+  const auto named = [&](uint32_t reason) {
+    char n[40];
+    const size_t len = pianoDpuRouteReasonName(reason, n, sizeof n);
+    CHECK(len == std::strlen(n));
+    return std::string(n);
+  };
+  CHECK(named(0).empty());
+  CHECK(named(pianoDpuRouteReason(C::base)) == "base" && named(pianoDpuRouteReason(C::counter)) == "counter");
+  CHECK(named(pianoDpuRouteReason(C::bond)) == "bond" && named(pianoDpuRouteReason(C::smmuTtbr0)) == "smmu-ttbr0");
+  CHECK(named(pianoDpuRouteReason(C::smmuS2cr)) == "smmu-s2cr" && named(pianoDpuRouteReason(C::smmuMair0)) == "smmu-mair0");
+  CHECK(named(pianoDpuRouteReason(C::pipeQseed, 1)) == "pipe1-qseed" && named(pianoDpuRouteReason(C::pipeOpMode, 0)) == "pipe0-opmode");
+  CHECK(named(pianoDpuRouteReason(C::pipeSrcXy, 0)) == "pipe0-srcxy" && named(pianoDpuRouteReason(C::pipeMultirect, 1)) == "pipe1-multirect");
+  CHECK(named(pianoDpuRouteReason(C::ctlFlush, 0)) == "ctl0-flush" && named(pianoDpuRouteReason(C::ctlIntf, 5)) == "ctl5-intf");
+  CHECK(named(pianoDpuRouteReason(C::lmOpMode, 1)) == "lm1-opmode" && named(pianoDpuRouteReason(C::lmBg, 0)) == "lm0-bg");
+  CHECK(named(pianoDpuRouteReason(C::lmStageSource, 1, 5)) == "lm1-stage5");
+  CHECK(named(pianoDpuRouteReason(C::lmStageBlend, 1, 10)) == "lm1-stage10-blend");
+  CHECK(named(pianoDpuRouteReason(C::lmStageAlpha, 0, 3)) == "lm0-stage3-alpha");
+  char small[5];
+  CHECK(pianoDpuRouteReasonName(pianoDpuRouteReason(C::pipeQseed, 1), small, sizeof small) == 11 && !std::strcmp(small, "pipe"));
+  // The whole-route facts: the counter, and no cursor base plan (piano-dpu-flush replaces the mask, so setup makes none).
+  r.f.directCounterVerified = false;
+  CHECK(!r.f.cursorRoute(&why) && why.check == C::counter && why.reason() == pianoDpuRouteReason(C::counter));
+  r.f.directCounterVerified = true;
+  {
+    Rig b;
+    b.f.cfg.flush = 1;
+    CHECK(b.ready() && !b.f.cursorRoute(&why) && why.check == C::base && why.side == 0 && why.read == 2 && why.expected == 2);
+  }
+  // One register broken at a time: the first failing check, with what was read and what it wanted.
+  const uint64_t vig0 = kMdp + kPipes[0].base, vig1 = kMdp + kPipes[1].base;
+  const uint64_t ctl0 = kMdp + kCtlBase, ctl1 = ctl0 + kCtlStride, ctl2 = ctl0 + 2 * kCtlStride;
+  const uint64_t lm0 = kMdp + kLmBase, lm1 = lm0 + kLmStride;
+  const uint32_t cb = r.smmu.cb();
+  const uint32_t ttbr = r.smmu.rd(cb + sm::kTtbr0Lo), asid = r.smmu.rd(cb + sm::kTtbr0Hi);
+  const uint32_t tcr = r.smmu.rd(cb + sm::kTcr), tcr2 = r.smmu.rd(cb + sm::kTcr2), mair = r.smmu.rd(cb + sm::kMair0) & 0xffu;
+  using Get = std::function<uint32_t(Rig &)>;
+  using Set = std::function<void(Rig &, uint32_t)>;
+  const auto dpuReg = [](uint64_t pa) {
+    return std::pair<Get, Set>{[pa](Rig &g) { return g.dpu.rd(pa); }, [pa](Rig &g, uint32_t v) { g.dpu.regs[pa] = v; }};
+  };
+  const auto smmuReg = [](uint32_t off) {   // an absolute offset from kSmmu (the bank page's or the global registers')
+    return std::pair<Get, Set>{[off](Rig &g) { return g.smmu.rd(off); }, [off](Rig &g, uint32_t v) { g.smmu.regs[off] = v; }};
+  };
+  const std::pair<Get, Set> flushReg{[](Rig &g) { return g.dpu.pendingFlush; }, [](Rig &g, uint32_t v) { g.dpu.pendingFlush = v; }};
+  const std::pair<Get, Set> bothSizes{[](Rig &g) { return g.dpu.rd(vig1 + kSrcSize); },
+                                      [](Rig &g, uint32_t v) { g.dpu.regs[vig1 + kSrcSize] = g.dpu.regs[vig1 + kOutSize] = v; }};
+  struct Case {
+    C check;
+    unsigned side, stage;
+    uint32_t bad, read, expected;
+    std::pair<Get, Set> reg;
+  };
+  const Case cases[] = {
+      {C::pipeQseed, 1, 0, 0x00100000, 0x00100000, 0x00200000, dpuReg(vig1 + scaler::kStepX)},   // the scaler at 2:1, not 1:1
+      {C::pipeQseed, 1, 0, 0x00100000, 0x00100000, 0x00200000, dpuReg(vig1 + scaler::kStepY)},
+      {C::pipeQseed, 1, 0, 2136u << 16 | 800, 2136u << 16 | 1600, 2136u << 16 | 800, dpuReg(vig1 + kOutSize)},
+      {C::pipeAddr, 1, 0, uint32_t(kSplash) + kSplashStride, uint32_t(kSplash) + kSplashStride, uint32_t(kSplash), dpuReg(vig1 + kSrc0Addr)},
+      {C::pipeStride, 0, 0, 12864, 12864, kSplashStride, dpuReg(vig0 + kYStride0)},
+      {C::pipeUnpack, 1, 0, 0x03020000, 0x03020000, 0x03020001, dpuReg(vig1 + kUnpack)},
+      {C::pipeOpMode, 0, 0, 0, 0, 0x80000000, dpuReg(vig0 + kOpMode)},   // the firmware's override cleared
+      {C::pipeFormat, 0, 0, 0x000236ff, 0x000236ff, 0x000237ff, dpuReg(vig0 + kSrcFormat)},
+      {C::smmuSctlr, 0, 0, 0x60, 0x60, 0x61, smmuReg(cb + sm::kSctlr)},
+      {C::smmuTtbr0, 0, 0, ttbr ^ 0x1000, ttbr ^ 0x1000, ttbr, smmuReg(cb + sm::kTtbr0Lo)},
+      {C::smmuTtbr0, 0, 0, asid ^ 0x10000, asid ^ 0x10000, asid, smmuReg(cb + sm::kTtbr0Hi)},
+      {C::smmuTcr, 0, 0, tcr ^ 1, tcr ^ 1, tcr, smmuReg(cb + sm::kTcr)},
+      {C::smmuTcr2, 0, 0, tcr2 ^ 1, tcr2 ^ 1, tcr2, smmuReg(cb + sm::kTcr2)},
+      {C::smmuMair0, 0, 0, mair ^ 0x10, mair ^ 0x10, mair, smmuReg(cb + sm::kMair0)},   // the low byte
+      {C::smmuS2cr, 0, 0, 3, 3, 2, smmuReg(0xc00 + 4 * 5)},                       // group 5 now to bank 3
+      {C::smmuSmr, 0, 0, 0x80020000, 0x80020000, kStreamDpu, smmuReg(0x800 + 4 * 5)},   // the mask misses the DPU's stream
+      {C::ctlFlush, 0, 0, 0x2000, 0x2000, 0, flushReg},
+      {C::ctlWb, 0, 0, 1, 1, 0, dpuReg(ctl0 + kCtlWbActive)},
+      {C::ctlCwb, 0, 0, 0x10, 0x10, 0, dpuReg(ctl0 + kCtlCwbActive)},
+      {C::ctlTop, 0, 0, 0xf0000000u | (1u << 17), 1u << 17, 0, dpuReg(ctl0 + kCtlTop)},   // command mode
+      {C::ctlFetch, 0, 0, 0x30000 | overlay::kCursorFetch, 0x30010, 0x30000, dpuReg(ctl0 + kCtlFetchActive)},
+      {C::ctlPipe, 0, 0, 0x20000, 0x20000, 0x30000, dpuReg(ctl0 + kCtlPipeActive)},
+      {C::ctlLayer, 0, 0, 0x7, 0x7, 0x3, dpuReg(ctl0 + kCtlLayerActive)},
+      {C::ctlFetch, 1, 0, overlay::kCursorFetch, 0x10, 0, dpuReg(ctl1 + kCtlFetchActive)},   // another CTL owns DMA4
+      {C::ctlLayer, 1, 0, 0x3, 0x3, 0, dpuReg(ctl1 + kCtlLayerActive)},
+      {C::ctlIntf, 2, 0, 0x4, 0x4, 0, dpuReg(ctl2 + kCtlIntfActive)},
+      {C::lmOpMode, 1, 0, 0, 0, overlay::kMixerSideMask, dpuReg(lm1 + kLmOpMode)},
+      {C::lmOutSize, 0, 0, 2136u << 16 | 1598, 2136u << 16 | 1598, 2136u << 16 | 1600, dpuReg(lm0 + kLmOutSize)},
+      {C::lmBg, 1, 0, 0x00c0c0c0, 0x00c0c0c0, overlay::kNoSource, dpuReg(lm1 + kLmBgSrcSel)},   // the background stays exact
+      {C::lmStageBlend, 1, 5, 0x600, 0x600, 0x400, dpuReg(lm1 + lmStage(5) + kLmBlendOp)},
+      {C::lmStageAlpha, 0, 5, 0x00ff0000, 0x00ff0000, 0xffff0000, dpuReg(lm0 + lmStage(5) + kLmConstAlpha)},
+      {C::pipeSrcSize, 1, 0, 2136u << 16 | 1598, 2136u << 16 | 1598, 2136u << 16 | 1600, bothSizes},
+      {C::pipeSrcXy, 1, 0, 0, 0, 1600, dpuReg(vig1 + kSrcXy)},
+      {C::pipeOutXy, 0, 0, 1600, 1600, 0, dpuReg(vig0 + kOutXy)},
+      {C::pipeMultirect, 1, 0, 1, 1, 0, dpuReg(vig1 + kMultirect)},
+      {C::bond, 0, 0, 0, 0, 2, dpuReg(ctl0 + kCtlIntfMaster)},
+      {C::bond, 0, 0, 100, 100, 0, dpuReg(kMdp + kIntfBase + 2 * kIntfStride + kIntfLineCount)},   // the slave 100 lines apart
+  };
+  unsigned reasons = 0;
+  for (const auto &c : cases) {
+    const uint32_t saved = c.reg.first(r);
+    c.reg.second(r, c.bad);
+    const bool ok = r.f.cursorRoute(&why);
+    c.reg.second(r, saved);
+    char name[40] = {};
+    pianoDpuRouteReasonName(why.reason(), name, sizeof name);
+    if (ok || why.check != c.check || why.side != c.side || why.stage != c.stage || why.read != c.read || why.expected != c.expected)
+      std::printf("route case %s: %s check %u side %u stage %u read %08x expected %08x\n", name, ok ? "accepted" : "refused",
+                  unsigned(why.check), why.side, why.stage, why.read, why.expected);
+    CHECK(!ok && why.check == c.check && why.side == c.side && why.stage == c.stage && why.read == c.read && why.expected == c.expected);
+    CHECK(why.reason() == pianoDpuRouteReason(c.check, c.side, c.stage) && r.f.cursorRoute());
+    ++reasons;
+  }
+  // Without its scaler on, a pipe's output size is the plan's to compare (the 1:1 check reads it first otherwise).
+  {
+    Rig s;
+    CHECK(readyCursor(s));
+    const uint32_t saved = s.dpu.regs[vig1 + kOutSize];
+    s.dpu.regs[vig1 + kOutSize] = 2136u << 16 | 1598;
+    CHECK(!s.f.cursorRoute(&why) && why.check == C::pipeOutSize && why.side == 1 && why.read == (2136u << 16 | 1598) && why.expected == (2136u << 16 | 1600));
+    s.dpu.regs[vig1 + kOutSize] = saved;
+    CHECK(s.f.cursorRoute());
+  }
+  // A pipe staged in any other stage, in either byte, on either mixer, is refused with that stage named; other idle words for an
+  // unused stage (every byte selects nothing) are taken like the firmware's.
+  for (unsigned side = 0; side < 2; ++side) {
+    const uint64_t lm = side ? lm1 : lm0;
+    for (unsigned stage = 0; stage < kLmStages; ++stage) {
+      const uint64_t sel = lm + lmStage(stage) + kLmFgSrcSel;
+      const uint32_t idle = r.dpu.regs[sel];
+      if (stage == 5) {   // the plan's own stage: an idle word there loses the desktop
+        r.dpu.regs[sel] = 0xc0c0c0c0u;
+        CHECK(!r.f.cursorRoute(&why) && why.check == C::lmStageSource && why.side == side && why.stage == 5 && why.read == 0xc0c0c0c0u &&
+              why.expected == 0x4140);
+        ++reasons;
+      } else
+        for (const uint32_t idleWord : {0xc0c0c0c0u, 0x0000c0c0u, 0x00c0c0c0u, 0x8080c0c0u, 0x0000c006u}) {
+          why = {};
+          r.dpu.regs[sel] = idleWord;
+          CHECK(r.f.cursorRoute(&why) && why.check == C::none);
+        }
+      if (stage != 5)
+        for (const uint32_t staged : {0x40u, 0x43u, 0x50u, 0x00u, 0x04u, 0x05u})   // VIG0, VIG3, VIG0 rect 1, DMA0, DMA4, DMA5
+          for (const unsigned which : {0u, 1u}) {
+            const uint32_t bad = (idle & ~(0xffu << (8 * which))) | (staged << (8 * which));
+            r.dpu.regs[sel] = bad;
+            const bool ok = r.f.cursorRoute(&why);
+            if (ok || why.check != C::lmStageSource || why.side != side || why.stage != stage || why.read != bad || why.expected != overlay::kNoSource)
+              std::printf("stage case lm%u stage %u sel %08x: %s check %u side %u stage %u read %08x expected %08x\n", side, stage, bad,
+                          ok ? "accepted" : "refused", unsigned(why.check), why.side, why.stage, why.read, why.expected);
+            CHECK(!ok && why.check == C::lmStageSource && why.side == side && why.stage == stage && why.read == bad && why.expected == overlay::kNoSource);
+            ++reasons;
+          }
+      r.dpu.regs[sel] = idle;
+    }
+  }
+  CHECK(r.f.cursorRoute());
+  // A request refused for the route carries its reason; PianoDpu notes a check once, with the words, and counts every refusal.
+  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
+  r.dpu.regs[vig1 + scaler::kStepX] = 0x00100000;
+  auto show = cursorReq(&glyph);
+  const auto notes = r.hw.notes.size();
+  CHECK(r.f.requestCursor(show) == R::route && show.routeReason == pianoDpuRouteReason(C::pipeQseed, 1));
+  CHECK(r.f.requestCursor(show) == R::route && r.f.routeRefused[unsigned(C::pipeQseed)].count == 2);
+  CHECK(r.hw.notes.size() == notes + 1 && r.hw.notes.back() == "DMA4 cursor route refused: pipe1-qseed: read 00100000 expected 00200000");
+  checkCursorStage(r, false);
+  r.dpu.regs[vig1 + scaler::kStepX] = scaler::kUnityStep;
+  r.dpu.regs[ctl1 + kCtlFetchActive] = overlay::kCursorFetch;
+  CHECK(r.f.requestCursor(show) == R::route && show.routeReason == pianoDpuRouteReason(C::ctlFetch, 1));
+  CHECK(r.hw.said("DMA4 cursor route refused: ctl1-fetch: read 00000010 expected 00000000"));
+  CHECK(r.f.routeRefused[unsigned(C::pipeQseed)].count == 2 && r.f.routeRefused[unsigned(C::ctlFetch)].count == 1);
+  r.dpu.regs[ctl1 + kCtlFetchActive] = 0;
+  // The step 5 probe names its refusal too.
+  r.dpu.regs[ctl0 + kCtlWbActive] = 1;
+  CHECK(!r.f.cursorProbe() && r.hw.said("DMA4 cursor route refused: ctl0-wb: read 00000001 expected 00000000") &&
+        r.hw.said("B1b step 5: DMA4 cursor route refused"));
+  r.dpu.regs[ctl0 + kCtlWbActive] = 0;
+  // Restored, the firmware's words included: the plane shows, moves and routes again while shown.
+  CHECK(r.f.requestCursor(show) == R::shown && !show.routeReason);
+  auto move = cursorReq(&glyph, 1701);
+  CHECK(r.f.requestCursor(move) == R::shown && move.moved && r.f.cursorRoute());
+  CHECK(r.f.clearCursor());
+  r.f.revert("model done");
+  CHECK(!glyph.refs && !r.hw.liveCookies);
+  std::printf("PianoDpu DMA4: the route names its first failing check (%u cases), takes the firmware's 1:1 scaler and idle stages\n", reasons);
+}
+
 // A DP lease that routes the cursor plane's pipe is the plane's other owner: the cursor request is refused like one beside a direct
 // scanout (the cursor is composed), and the plane comes back as soon as the lease no longer holds the pipe.
 static void testCursorDpLease()
@@ -2590,6 +2797,7 @@ int main(int argc, char **argv)
   testCursorGeometry();
   testCursorFrameOrder();
   testCursorRefusals();
+  testCursorRouteReasons();
   testCursorDpLease();
   testCursorLifecycle();
   testCursorUnconfirmedRetirement();

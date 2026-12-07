@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "DpuHw.h"
+#include "DpuSurvey.h"   // stagedPipe: an LM stage's selector bytes
+#include "PianoDpuFlipClient.h"
 
 namespace pianodpu::overlay {
 
@@ -232,39 +234,93 @@ constexpr bool singleBaseSwap(uint32_t active, uint32_t changed)
   return active == 1 && (changed & 1u) && !(changed >> 4);
 }
 
-// Match the inherited single-plane crossbar without staging any LM writes.
+// The first failing sub-check of a crossbar comparison (cursorRoute, DpuFlip.h): which check, the pipe or mixer side (the CTL's
+// index for the ctl* checks), the mixer's stage, and the words: what was read and what the plan needs (a masked check reports
+// the masked word). check none: every check passed. The reason word is what the refusals line names (PianoDpuFlipClient.h).
+struct RouteRefusal {
+  PianoDpuRouteCheck check = PianoDpuRouteCheck::none;
+  unsigned side = 0, stage = 0;
+  uint32_t read = 0, expected = 0;
+  uint32_t reason() const { return pianoDpuRouteReason(check, side, stage); }
+};
+
+// Match the inherited single-plane crossbar without staging any LM writes. why (optional) receives the first failing check.
+// unusedStagesFree, the cursor plane's own route: a stage the plan leaves unused is accepted when its selector names no pipe in
+// either byte (stagedPipe < 0, DpuSurvey.h), not only when it is exactly 0xc0c0: the firmware's words for a stage it wrote partly
+// select nothing, and a stage that selects nothing blends nothing whatever its other words. A used stage and every other check
+// compare exactly.
 template<class Read>
-bool matchesSingleBase(const Plan &base, unsigned ctl, Read rd, uint32_t allowedPending = 0, uint32_t reservedFetch = 0)
+bool matchesSingleBase(const Plan &base, unsigned ctl, Read rd, uint32_t allowedPending = 0, uint32_t reservedFetch = 0,
+                       RouteRefusal *why = nullptr, bool unusedStagesFree = false)
 {
-  if (!base.ok || ctl >= kCtlCount) return false;
+  using C = PianoDpuRouteCheck;
+  const auto fail = [&](C check, unsigned side, unsigned stage, uint32_t read, uint32_t expected) {
+    if (why) *why = {check, side, stage, read, expected};
+    return false;
+  };
+  if (!base.ok || ctl >= kCtlCount) return fail(C::base, ctl < kCtlCount ? 0 : ctl, 0, base.ok ? 1u : 0u, 1u);
   for (unsigned i = 0; i < kCtlCount; ++i) {
     const uint64_t b = kMdp + kCtlBase + i * kCtlStride;
     if (i == ctl) {
-      if (rd(b + kCtlIntfActive) != 6 || (rd(b + kCtlTop) & (1u << 17)) ||
-          rd(b + kCtlFetchActive) != base.fetchActive || rd(b + kCtlPipeActive) != base.pipeActive ||
-          rd(b + kCtlLayerActive) != base.layerActive || rd(b + kCtlWbActive) || rd(b + kCtlCwbActive) ||
-          (rd(b + kCtlFlush) & ~allowedPending)) return false;
-    } else if ((rd(b + kCtlIntfActive) & 6u) || (rd(b + kCtlLayerActive) & base.layerActive) ||
-               ((rd(b + kCtlFetchActive) | rd(b + kCtlPipeActive)) & (base.fetchActive | reservedFetch))) {
-      return false;
+      const uint32_t intf = rd(b + kCtlIntfActive);
+      if (intf != 6) return fail(C::ctlIntf, i, 0, intf, 6);
+      const uint32_t top = rd(b + kCtlTop) & (1u << 17);
+      if (top) return fail(C::ctlTop, i, 0, top, 0);
+      const uint32_t fetch = rd(b + kCtlFetchActive);
+      if (fetch != base.fetchActive) return fail(C::ctlFetch, i, 0, fetch, base.fetchActive);
+      const uint32_t pipe = rd(b + kCtlPipeActive);
+      if (pipe != base.pipeActive) return fail(C::ctlPipe, i, 0, pipe, base.pipeActive);
+      const uint32_t layer = rd(b + kCtlLayerActive);
+      if (layer != base.layerActive) return fail(C::ctlLayer, i, 0, layer, base.layerActive);
+      const uint32_t wb = rd(b + kCtlWbActive);
+      if (wb) return fail(C::ctlWb, i, 0, wb, 0);
+      const uint32_t cwb = rd(b + kCtlCwbActive);
+      if (cwb) return fail(C::ctlCwb, i, 0, cwb, 0);
+      const uint32_t flush = rd(b + kCtlFlush) & ~allowedPending;
+      if (flush) return fail(C::ctlFlush, i, 0, flush, 0);
+    } else {
+      const uint32_t intf = rd(b + kCtlIntfActive) & 6u;
+      if (intf) return fail(C::ctlIntf, i, 0, intf, 0);
+      const uint32_t layer = rd(b + kCtlLayerActive) & base.layerActive;
+      if (layer) return fail(C::ctlLayer, i, 0, layer, 0);
+      const uint32_t busy = (rd(b + kCtlFetchActive) | rd(b + kCtlPipeActive)) & (base.fetchActive | reservedFetch);
+      if (busy) return fail(C::ctlFetch, i, 0, busy, 0);
     }
   }
   for (unsigned side = 0; side < 2; ++side) {
     const uint64_t lm = kMdp + kLmBase + side * kLmStride;
     const Mixer &m = base.lm[side];
-    if ((rd(lm + kLmOpMode) & kMixerSideMask) != m.opMode ||
-        rd(lm + kLmOutSize) != base.base[side].outSize() || rd(lm + kLmBgSrcSel) != m.bgSource) return false;
+    const uint32_t opMode = rd(lm + kLmOpMode) & kMixerSideMask;
+    if (opMode != m.opMode) return fail(C::lmOpMode, side, 0, opMode, m.opMode);
+    const uint32_t outSize = rd(lm + kLmOutSize);
+    if (outSize != base.base[side].outSize()) return fail(C::lmOutSize, side, 0, outSize, base.base[side].outSize());
+    const uint32_t bg = rd(lm + kLmBgSrcSel);
+    if (bg != m.bgSource) return fail(C::lmBg, side, 0, bg, m.bgSource);
     for (unsigned i = 0; i < kLmStages; ++i) {
       const uint64_t stage = lm + lmStage(i);
       const BlendStage &fg = m.fg[i];
-      if (rd(stage + kLmFgSrcSel) != fg.source ||
-          (fg.source != kNoSource && (rd(stage + kLmBlendOp) != fg.op || rd(stage + kLmConstAlpha) != fg.constAlpha)))
-        return false;
+      const uint32_t source = rd(stage + kLmFgSrcSel);
+      if (source != fg.source && !(unusedStagesFree && fg.source == kNoSource &&
+                                   stagedPipe(source, 0, nullptr) < 0 && stagedPipe(source, 1, nullptr) < 0))
+        return fail(C::lmStageSource, side, i, source, fg.source);
+      if (fg.source == kNoSource) continue;
+      const uint32_t op = rd(stage + kLmBlendOp);
+      if (op != fg.op) return fail(C::lmStageBlend, side, i, op, fg.op);
+      const uint32_t alpha = rd(stage + kLmConstAlpha);
+      if (alpha != fg.constAlpha) return fail(C::lmStageAlpha, side, i, alpha, fg.constAlpha);
     }
     const auto &rect = base.base[side];
     const uint64_t pipe = kMdp + kPipes[side].base;
-    if (rd(pipe + kMultirect) || rd(pipe + kSrcSize) != rect.srcSize() || rd(pipe + kSrcXy) != rect.srcXY() ||
-        rd(pipe + kOutSize) != rect.outSize() || rd(pipe + kOutXy) != rect.outXY()) return false;
+    const uint32_t multirect = rd(pipe + kMultirect);
+    if (multirect) return fail(C::pipeMultirect, side, 0, multirect, 0);
+    const uint32_t srcSize = rd(pipe + kSrcSize);
+    if (srcSize != rect.srcSize()) return fail(C::pipeSrcSize, side, 0, srcSize, rect.srcSize());
+    const uint32_t srcXy = rd(pipe + kSrcXy);
+    if (srcXy != rect.srcXY()) return fail(C::pipeSrcXy, side, 0, srcXy, rect.srcXY());
+    const uint32_t size = rd(pipe + kOutSize);
+    if (size != rect.outSize()) return fail(C::pipeOutSize, side, 0, size, rect.outSize());
+    const uint32_t outXy = rd(pipe + kOutXy);
+    if (outXy != rect.outXY()) return fail(C::pipeOutXy, side, 0, outXy, rect.outXY());
   }
   return true;
 }

@@ -11,6 +11,7 @@ constexpr uint32_t kPreload = kBlock + 0x20;
 constexpr uint32_t kEnabled = 1u, kPixelExtensionOverride = 1u << 31;
 constexpr uint32_t kRgbBilinear8 = (1u << 31) | (3u << 16) | (1u << 14) | kEnabled;
 constexpr unsigned kPhaseBits = 21;
+constexpr uint32_t kUnityStep = 1u << kPhaseBits;   // phaseStep(1, 1): the scaler left on at 1:1 passes pixels unchanged
 constexpr uint32_t phaseStep(uint32_t src, uint32_t dst)
 {
   return uint32_t((uint64_t(src) << kPhaseBits) / dst);

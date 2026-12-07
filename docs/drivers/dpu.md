@@ -149,6 +149,20 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    panel sleep or mode change removes the selectors and the active bits before proceeding. If a recovery latch cannot be
    verified, the flipper quarantines the output and holds the mappings.
 
+   The route is checked before every cursor request (`cursorRoute`, `DpuFlip.h`): the boot path's crossbar exactly as the plan
+   has it, so that a quarantining flush puts back what was there. A refusal names its first failing check: PianoDpu notes each
+   new check once with the read word and the word it wanted (`DMA4 cursor route refused: pipe1-qseed: read 00100000 expected
+   00200000`) and counts every refusal of it; the request carries the check (`routeReason`) and NativeGopDisplay's flip-mode
+   line prints the counts after the total (`refusals=route=4318,route.pipe1-qseed=4318`). The names: `base`, `counter`, `bond`
+   (the bonded DSI pair), `smmu-<reg>`, `pipe<side>-<field>` (`index`, `offset`, `multirect`, `qseed`, `addr`, `stride`,
+   `unpack`, `opmode`, `format`, `srcsize`, `srcxy`, `outsize`, `outxy`), `ctl<n>-<reg>` (`intf`, `top`, `fetch`, `pipe`,
+   `layer`, `wb`, `cwb`, `flush`) and `lm<side>-<field>` (`opmode`, `outsize`, `bg`, `stage<k>`, `stage<k>-blend`,
+   `stage<k>-alpha`). Two checks compare what the cursor plane needs rather than the boot's exact words (2026-12-08, after both
+   pads refused every cursor request and no log said which check): a VIG QSEED3 scaler left on at 1:1 (source and output one
+   size, unity phase steps) is taken, since it passes the VIG pixels unchanged and DMA4 is blended after it, and a mixer stage
+   the plan leaves unused is taken when its selector names no pipe in either byte, not only when it is exactly `0xc0c0`. A
+   scaler at any other ratio, a pipe staged in any other stage and every other word still refuse, each by name.
+
    The default `native-gop-display-cursor-plane=1` keeps the cursor out of CPU composition while DMA4 can present it.
    `native-gop-display-cursor-plane=0` or root's live `machdep.native-gop-display-cursor-plane=0` selects the existing
    software cursor and pauses flips while it is visible. A live disable clears DMA4 immediately. The next swap uses

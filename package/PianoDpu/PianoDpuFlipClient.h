@@ -17,6 +17,7 @@
 // NativeGopDisplay calls it from its copy thread, after the GPU's fence wait (native-gop-display-flip=1).
 #ifndef PIANO_DPU_FLIP_CLIENT_H
 #define PIANO_DPU_FLIP_CLIENT_H
+#include <stddef.h>
 #include <stdint.h>
 #include "../include/PianoDisplayProducer.h"
 
@@ -165,7 +166,76 @@ constexpr const char *kPianoDpuCursorResults[] = {
 };
 static_assert(sizeof kPianoDpuCursorResults / sizeof *kPianoDpuCursorResults == unsigned(PianoDpuCursorResult::count));
 
-// The optional frame and the cursor are latched under one CTL transaction.
+// A route refusal's first failing sub-check (PianoDpu's cursorRoute, DpuFlip.h): the boot path's crossbar, the SMMU bank, the two
+// VIG pipes, the CTLs and the two mixers are compared with what the cursor plane needs before DMA4 is staged. PianoDpu counts every
+// route refusal per check and notes each new one once; a request refused with route carries the word in routeReason, and
+// NativeGopDisplay's flip-mode line prints it ("route.pipe1-qseed=N"). side: the pipe or mixer (0/1) for the pipe* and lm* checks,
+// the CTL's index for ctl*; stage: the mixer's foreground stage (0..10) for the lm* stage checks. 0: none.
+enum class PianoDpuRouteCheck : uint8_t {
+  none = 0,
+  base,      // no cursor base plan: the boot path is not CTL0 with exactly two pipes, or piano-dpu-flush replaces the mask
+  counter,   // INTF1's frame counter did not run at setup
+  bond,      // bondedDirect(): CTL0 drives INTF1+INTF2 with master 2 and the two links' timing and line phase agree
+  smmuSctlr, smmuTtbr0, smmuTcr, smmuTcr2, smmuMair0, smmuS2cr, smmuSmr,   // the bank is no longer as this driver installed it
+  pipeIndex, pipeOffset, pipeMultirect, pipeQseed, pipeAddr, pipeStride, pipeUnpack, pipeOpMode, pipeFormat,   // the VIG fetch
+  ctlIntf, ctlTop, ctlFetch, ctlPipe, ctlLayer, ctlWb, ctlCwb, ctlFlush,   // CTL<n>: its path, its active masks, a pending flush
+  lmOpMode, lmOutSize, lmBg, lmStageSource, lmStageBlend, lmStageAlpha,   // the mixers' side, size, background and blend stages
+  pipeSrcSize, pipeSrcXy, pipeOutSize, pipeOutXy,   // the VIG<side> geometry the mixer loop reads
+  count
+};
+constexpr unsigned kPianoDpuRouteChecks = unsigned(PianoDpuRouteCheck::count);
+constexpr uint32_t pianoDpuRouteReason(PianoDpuRouteCheck check, unsigned side = 0, unsigned stage = 0)
+{
+  return uint32_t(check) | uint32_t(side) << 8 | uint32_t(stage) << 12;
+}
+inline PianoDpuRouteCheck pianoDpuRouteCheck(uint32_t reason) { return PianoDpuRouteCheck(reason & 0xffu); }
+inline unsigned pianoDpuRouteSide(uint32_t reason) { return (reason >> 8) & 0xfu; }
+inline unsigned pianoDpuRouteStage(uint32_t reason) { return (reason >> 12) & 0xfu; }
+
+// The name as the logs print it: "bond", "smmu-ttbr0", "pipe1-qseed", "ctl0-flush", "lm1-stage5", "lm1-stage5-blend". Writes at
+// most size - 1 characters and the terminator; returns the length, as snprintf.
+inline size_t pianoDpuRouteReasonName(uint32_t reason, char *out, size_t size)
+{
+  using C = PianoDpuRouteCheck;
+  static const char *const kChecks[] = {
+    "", "base", "counter", "bond", "sctlr", "ttbr0", "tcr", "tcr2", "mair0", "s2cr", "smr",
+    "index", "offset", "multirect", "qseed", "addr", "stride", "unpack", "opmode", "format",
+    "intf", "top", "fetch", "pipe", "layer", "wb", "cwb", "flush",
+    "opmode", "outsize", "bg", "", "", "", "srcsize", "srcxy", "outsize", "outxy",
+  };
+  static_assert(sizeof kChecks / sizeof *kChecks == unsigned(C::count));
+  const unsigned check = reason & 0xffu;
+  if (size) out[0] = 0;
+  if (!check || check >= unsigned(C::count)) return 0;
+  const unsigned side = pianoDpuRouteSide(reason), stage = pianoDpuRouteStage(reason);
+  // What the side names: the VIG pipe (pipe*), the CTL (ctl*) or the mixer (lm*); nothing for the whole-route checks.
+  const bool pipe = (check >= unsigned(C::pipeIndex) && check <= unsigned(C::pipeFormat)) || check >= unsigned(C::pipeSrcSize);
+  const bool ctl = check >= unsigned(C::ctlIntf) && check <= unsigned(C::ctlFlush);
+  const bool lm = check >= unsigned(C::lmOpMode) && check <= unsigned(C::lmStageAlpha);
+  const bool smmu = check >= unsigned(C::smmuSctlr) && check <= unsigned(C::smmuSmr);
+  const bool stageCheck = check >= unsigned(C::lmStageSource) && check <= unsigned(C::lmStageAlpha);
+  size_t n = 0;
+  const auto put = [&](char c) { if (n + 1 < size) out[n] = c; ++n; };
+  const auto text = [&](const char *s) { while (*s) put(*s++); };
+  const auto number = [&](unsigned v) {
+    if (v >= 10) put(char('0' + v / 10));
+    put(char('0' + v % 10));
+  };
+  if (smmu) text("smmu-");
+  if (pipe) { text("pipe"); number(side); put('-'); }
+  if (ctl) { text("ctl"); number(side); put('-'); }
+  if (lm) { text("lm"); number(side); put('-'); }
+  if (stageCheck) {
+    text("stage");
+    number(stage);
+    if (check == unsigned(C::lmStageBlend)) text("-blend");
+    if (check == unsigned(C::lmStageAlpha)) text("-alpha");
+  } else {
+    text(kChecks[check]);
+  }
+  if (size) out[n < size ? n : size - 1] = 0;
+  return n;
+}
 // A null glyph surface hides it. The frame field starts with the shared ABI
 // header; its result reports the legacy flip outcome when flipFrame is true.
 struct PianoDpuCursorRequest {
@@ -180,6 +250,7 @@ struct PianoDpuCursorRequest {
   bool usingBoot = false; // the base has returned to the splash, including after a watchdog revert
   bool newSurface = false, newSeed = false;
   uint32_t cacheMode = 0; // IOSurface's reported mode, 0 when unavailable
+  uint32_t routeReason = 0; // out: a route refusal's first failing check (pianoDpuRouteReason); 0 otherwise
 };
 
 inline const char *pianoDpuFlipResultName(uint32_t r)

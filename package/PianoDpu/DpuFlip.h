@@ -354,6 +354,13 @@ class Flipper {
   scaler::Registers inheritedScaler[2];
   bool scalerSaved = false, scalerStaged = false, scalerRefusalLogged = false;
   uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (64 KiB: not in the kext's __DATA, which the KC has little room for)
+  // The cursor plane's route refusals by their first failing check (overlay::RouteRefusal): a check's first reason is noted once
+  // with its words (noteRoute) and every refusal of that check is counted; the side or stage seen first names it.
+  struct RouteCount {
+    uint32_t reason = 0;   // 0: not refused by this check yet
+    uint64_t count = 0;
+  };
+  RouteCount routeRefused[kPianoDpuRouteChecks] = {};
 
   bool quarantined() const { return __atomic_load_n(&presentationQuarantined, __ATOMIC_ACQUIRE); }
   bool needsNativeCopy() const { return __atomic_load_n(&nativeCopyPending, __ATOMIC_ACQUIRE); }
@@ -417,18 +424,32 @@ class Flipper {
   }
   uint32_t frames() { return intf(1, kIntfFrameCount); }
 
-  bool bondedDirect()
+  // The bonded DSI pair as the direct paths need it (the cursor plane, the direct lease, the RGB scaler): the boot path's CTL drives
+  // INTF1 and INTF2 with INTF2 following INTF1, both links carry the same timing and their line counters are within 12 lines. why
+  // (optional) receives the first failing word with the word the check wanted.
+  bool bondedDirect(overlay::RouteRefusal *why = nullptr)
   {
+    const auto fail = [&](uint32_t read, uint32_t expected) {
+      if (why) *why = {PianoDpuRouteCheck::bond, 0, 0, read, expected};
+      return false;
+    };
     const uint64_t ctl = kMdp + kCtlBase + unsigned(path.ctl) * kCtlStride;
-    if (hw.rd(ctl + kCtlIntfActive) != 6 || hw.rd(ctl + kCtlIntfMaster) != 2) return false;
-    const unsigned h = intf(1, kIntfHsyncCtl) >> 16;
-    const unsigned period = intf(1, kIntfVsyncPeriod);
-    if (!h || h != intf(2, kIntfHsyncCtl) >> 16 || period != intf(2, kIntfVsyncPeriod) ||
-        period % h || !(intf(1, kIntfEn) & intf(2, kIntfEn) & 1u)) return false;
+    const uint32_t active = hw.rd(ctl + kCtlIntfActive), master = hw.rd(ctl + kCtlIntfMaster);
+    if (active != 6) return fail(active, 6);
+    if (master != 2) return fail(master, 2);
+    const unsigned h = intf(1, kIntfHsyncCtl) >> 16, h2 = intf(2, kIntfHsyncCtl) >> 16;
+    const unsigned period = intf(1, kIntfVsyncPeriod), period2 = intf(2, kIntfVsyncPeriod);
+    const uint32_t en = intf(1, kIntfEn) & intf(2, kIntfEn);
+    if (!h || h != h2) return fail(h2, h);
+    if (period != period2) return fail(period2, period);
+    if (period % h) return fail(period, h);
+    if (!(en & 1u)) return fail(en, 1);
     const unsigned total = period / h;
     const unsigned a = intf(1, kIntfLineCount), b = intf(2, kIntfLineCount);
+    if (!(total > kPanelHeight && a < total && b < total)) return fail(a, total);
     const unsigned phase = a >= b ? a - b : b - a;
-    return total > kPanelHeight && a < total && b < total && (phase <= 12 || total - phase <= 12);
+    if (phase <= 12 || total - phase <= 12) return true;
+    return fail(b, a);
   }
 
   // ------------------------------------------------------------------------------------------------- program and latch
@@ -1154,19 +1175,41 @@ class Flipper {
 
   using CursorResult = PianoDpuCursorResult;
 
-  bool cursorRoute()
+  // The route the cursor plane needs (docs/drivers/dpu.md section 4.2.6): the boot path's crossbar exactly as the plan has it, so
+  // that a quarantining flush puts back what was there. Two checks compare what DMA4 needs rather than the boot's words: a VIG
+  // QSEED3 scaler left on at 1:1 (source and output one size, unity phase steps) passes the VIG pixels unchanged and DMA4 is
+  // blended after it, and a mixer stage the plan leaves unused may select nothing in other words than 0xc0c0
+  // (overlay::matchesSingleBase). why (optional) receives the first failing check with the read word and the word it wanted:
+  // the pads refused every cursor request and the check was never named (private ROOT-CAUSE-cursor.md).
+  bool cursorRoute(overlay::RouteRefusal *why = nullptr)
   {
-    if (!cursorBase.ok || !directCounterVerified || !bondedDirect()) return false;
+    using C = PianoDpuRouteCheck;
+    const auto fail = [&](C check, unsigned side, uint32_t read, uint32_t expected) {
+      if (why) *why = {check, side, 0, read, expected};
+      return false;
+    };
+    if (!cursorBase.ok) return fail(C::base, path.ctl < 0 ? 0 : unsigned(path.ctl), path.count, 2);
+    if (!directCounterVerified) return fail(C::counter, 0, 0, 1);
+    if (!bondedDirect(why)) return false;
     SmmuIo io{hw};
     const auto installed = smmu::wantRegs(plan, found, tables.pa);
-    if (!(io.rd(plan.cb + smmu::kSctlr) & smmu::kSctlrM) ||
-        io.rd(plan.cb + smmu::kTtbr0Lo) != installed.ttbr0lo || io.rd(plan.cb + smmu::kTtbr0Hi) != installed.ttbr0hi ||
-        io.rd(plan.cb + smmu::kTcr) != installed.tcr ||
-        (plan.stage == smmu::Stage::s1 && (io.rd(plan.cb + smmu::kTcr2) != installed.tcr2 ||
-                                         (io.rd(plan.cb + smmu::kMair0) & 0xffu) != installed.mair0)) ||
-        (io.rd(smmu::s2crOffset(plan.group)) & 0x300ffu) != plan.bank ||
-        !smrCovers(io.rd(smmu::smrOffset(plan.group)), kStreamDpu))
-      return false;
+    const uint32_t sctlr = io.rd(plan.cb + smmu::kSctlr);
+    if (!(sctlr & smmu::kSctlrM)) return fail(C::smmuSctlr, 0, sctlr, installed.sctlr);
+    const uint32_t ttbr0lo = io.rd(plan.cb + smmu::kTtbr0Lo), ttbr0hi = io.rd(plan.cb + smmu::kTtbr0Hi);
+    if (ttbr0lo != installed.ttbr0lo) return fail(C::smmuTtbr0, 0, ttbr0lo, installed.ttbr0lo);
+    if (ttbr0hi != installed.ttbr0hi) return fail(C::smmuTtbr0, 0, ttbr0hi, installed.ttbr0hi);
+    const uint32_t tcr = io.rd(plan.cb + smmu::kTcr);
+    if (tcr != installed.tcr) return fail(C::smmuTcr, 0, tcr, installed.tcr);
+    if (plan.stage == smmu::Stage::s1) {
+      const uint32_t tcr2 = io.rd(plan.cb + smmu::kTcr2);
+      if (tcr2 != installed.tcr2) return fail(C::smmuTcr2, 0, tcr2, installed.tcr2);
+      const uint32_t mair0 = io.rd(plan.cb + smmu::kMair0) & 0xffu;
+      if (mair0 != installed.mair0) return fail(C::smmuMair0, 0, mair0, installed.mair0);
+    }
+    const uint32_t s2cr = io.rd(smmu::s2crOffset(plan.group)) & 0x300ffu;
+    if (s2cr != plan.bank) return fail(C::smmuS2cr, 0, s2cr, plan.bank);
+    const uint32_t smr = io.rd(smmu::smrOffset(plan.group));
+    if (!smrCovers(smr, kStreamDpu)) return fail(C::smmuSmr, 0, smr, kStreamDpu);
     auto base = cursorBase;
     if (cursorShown.visible()) {
       base.fetchActive |= overlay::kCursorFetch;
@@ -1177,12 +1220,42 @@ class Flipper {
     for (unsigned side = 0; side < 2; ++side) {
       const auto &p = path.pipe[side];
       const uint64_t b = kMdp + kPipes[side].base;
-      if (p.pipe != side || p.offset[0] || p.multirect || (hw.rd(b + scaler::kMode) & scaler::kEnabled) ||
-          hw.rd(b + kSrc0Addr) != current.base || (hw.rd(b + kYStride0) & 0xffffu) != current.stride ||
-          hw.rd(b + kUnpack) != p.unpack || hw.rd(b + kOpMode) != p.opMode ||
-          hw.rd(b + kSrcFormat) != (p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0u))) return false;
+      if (p.pipe != side) return fail(C::pipeIndex, side, unsigned(p.pipe), side);
+      if (p.offset[0]) return fail(C::pipeOffset, side, p.offset[0], 0);
+      if (p.multirect) return fail(C::pipeMultirect, side, 1, 0);
+      if (hw.rd(b + scaler::kMode) & scaler::kEnabled) {
+        // The firmware's scaler at 1:1: the size it takes is the size it gives, in unit steps.
+        const uint32_t src = hw.rd(b + kSrcSize), out = hw.rd(b + kOutSize);
+        if (src != out) return fail(C::pipeQseed, side, src, out);
+        const uint32_t stepX = hw.rd(b + scaler::kStepX), stepY = hw.rd(b + scaler::kStepY);
+        if (stepX != scaler::kUnityStep) return fail(C::pipeQseed, side, stepX, scaler::kUnityStep);
+        if (stepY != scaler::kUnityStep) return fail(C::pipeQseed, side, stepY, scaler::kUnityStep);
+      }
+      const uint32_t addr = hw.rd(b + kSrc0Addr);
+      if (addr != current.base) return fail(C::pipeAddr, side, addr, current.base);
+      const uint32_t stride = hw.rd(b + kYStride0) & 0xffffu;
+      if (stride != current.stride) return fail(C::pipeStride, side, stride, current.stride);
+      const uint32_t unpack = hw.rd(b + kUnpack);
+      if (unpack != p.unpack) return fail(C::pipeUnpack, side, unpack, p.unpack);
+      const uint32_t opMode = hw.rd(b + kOpMode);
+      if (opMode != p.opMode) return fail(C::pipeOpMode, side, opMode, p.opMode);
+      const uint32_t format = hw.rd(b + kSrcFormat), wanted = p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0u);
+      if (format != wanted) return fail(C::pipeFormat, side, format, wanted);
     }
-    return overlay::matchesSingleBase(base, unsigned(path.ctl), [&](uint64_t pa) { return hw.rd(pa); }, 0, overlay::kCursorFetch);
+    return overlay::matchesSingleBase(base, unsigned(path.ctl), [&](uint64_t pa) { return hw.rd(pa); }, 0, overlay::kCursorFetch,
+                                      why, true);
+  }
+
+  // A route refusal: counted under its check, the first one of a check noted with its words.
+  void noteRoute(const overlay::RouteRefusal &why)
+  {
+    RouteCount &slot = routeRefused[unsigned(why.check)];
+    ++slot.count;
+    if (slot.reason) return;
+    slot.reason = why.reason();
+    char name[32];
+    pianoDpuRouteReasonName(slot.reason, name, sizeof name);
+    hw.note("DMA4 cursor route refused: %s: read %08x expected %08x", name, why.read, why.expected);
   }
 
   CursorResult mapCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next)
@@ -1264,6 +1337,7 @@ class Flipper {
     r.flushed = r.moved = false;
     r.newSurface = r.newSeed = false;
     r.cacheMode = 0;
+    r.routeReason = 0;
     if (r.op != PianoDpuCursorOp::update) {
       const bool ok = r.op == PianoDpuCursorOp::clear ? clearCursor() : cursorDisplay(r.op == PianoDpuCursorOp::displayOn);
       return r.result = ok ? R::shown : R::readback;
@@ -1274,7 +1348,12 @@ class Flipper {
     if (state != State::ready || !smmuOn) return refuseCursor(R::off);
     if (cursorShown.visible() && !overlay::cursorStageReads(hw, path.flushPa() - kCtlFlush, true))
       return refuseCursor(R::readback);
-    if (!cursorRoute()) return refuseCursor(R::route);
+    overlay::RouteRefusal route;
+    if (!cursorRoute(&route)) {
+      noteRoute(route);
+      r.routeReason = route.reason();
+      return refuseCursor(R::route);
+    }
     overlay::CursorTarget next;
     if (r.glyph.surface) {
       const R result = mapCursor(r, next);
@@ -1314,7 +1393,9 @@ class Flipper {
   // written and cleaned by the same boot-pattern allocator as step 3.
   bool cursorProbe()
   {
-    if (!cursorRoute()) {
+    overlay::RouteRefusal route;
+    if (!cursorRoute(&route)) {
+      noteRoute(route);
       hw.note("B1b step 5: DMA4 cursor route refused");
       return false;
     }
