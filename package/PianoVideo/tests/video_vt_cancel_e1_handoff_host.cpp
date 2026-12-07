@@ -33,6 +33,8 @@ struct ResidentHw {
   std::vector<uint64_t> cleanTable, deviceTable;
   uint64_t bank = 0;
   unsigned bankSyncs = 0, globalSyncs = 0;
+  uint8_t *arena = nullptr;
+  uint64_t *pages = nullptr;
 
   uint32_t rd(uint64_t pa) {
     const auto it = registers.find(pa);
@@ -52,6 +54,17 @@ struct ResidentHw {
     }
   }
   void cleanToPoc(const uint64_t *p, size_t bytes) { cleanTable.assign(p, p + bytes / sizeof(*p)); }
+  bool dmaAlloc(Dma &) { std::abort(); }  // UC and tables stay resident in this fixture
+  void dmaFree(Dma &) { std::abort(); }
+  void reclaimArenaMemory() { std::abort(); }
+  bool arenaAlloc(Dma &d, uint32_t bytes) {
+    assert(!d.arena && !d.arenaPages && !d.arenaBytes);
+    d.arena = arena;
+    d.arenaPages = pages;
+    d.arenaBytes = bytes;
+    return true;
+  }
+  void arenaFree(Dma &d, bool) { d.arena = nullptr; d.arenaPages = nullptr; d.arenaBytes = 0; }
   void delayUs(uint32_t) {}
   void note(const char *, ...) {}
 };
@@ -77,8 +90,8 @@ struct Resident {
     enc::Geometry geometry;
     assert(geometry.configure(640, 480) && enc::buildLayout(encLayout, geometry));
     arena.resize(encLayout.bytes);
-    core.dma.arena = arena.data();
-    core.dma.arenaPages = pages.data();
+    hw.arena = arena.data();
+    hw.pages = pages.data();
     core.dmaHeld = core.firstHfi = core.fst.loaded = true;
     core.opt.level = 6;
     auto &p = core.pst;
@@ -206,6 +219,7 @@ struct Resident {
 
     core.encoder = false;
     assert(!owner.closing(sid, false));
+    if (!rc) assert(!core.retireArena());
     owner.closed(rc && core.dmaHeld, rc);
     if (dropClose) {
       assert(rc == kErrHfiTimeout && !tx.r.closed && arp->queued && !peer.arp.empty());
@@ -276,6 +290,7 @@ int piano_video_native_close(uint32_t sid, bool *dmaStopped) {
   std::lock_guard lock(r.mutex);
   assert(r.cancelled && !r.loans && !r.pictures && !r.owner.closing(sid, false));
   r.pendingDecode.clear();
+  assert(!r.core.retireArena());
   r.owner.closed(false);
   ++r.closes;
   r.cv.notify_one();

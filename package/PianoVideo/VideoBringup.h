@@ -27,7 +27,6 @@
 #include "VideoPower.h"
 #include "VideoSmmu.h"
 #include "VideoArena.h"
-#include "VideoMixedArena.h"
 #include "VideoSession.h"
 #include "VideoEncode.h"
 
@@ -45,17 +44,18 @@ struct Options {
 };
 
 // V3's memory, the owner's: the UC region (kUcBytes) as 4 KiB physical pages and a write-combined CPU view; one zeroed scratch page;
-// the table's four contiguous 4 KiB pages and their cacheable CPU view.
+// contiguous SMMU tables and their cacheable CPU view. The arena belongs to
+// the active session and can be retired while the UC region stays resident.
 struct Dma {
   volatile uint32_t *uc = nullptr;
   uint64_t pages[vsmmu::kUcPages] = {};
   uint64_t scratch = 0;
   uint64_t *tables = nullptr;
   uint64_t tablesPa = 0;
-  void *owner = nullptr;   // the Hw's bookkeeping
+  void *arenaOwner = nullptr;
   bool session = false;
   bool mixedArena = false;   // the arena as VM pages behind a copyback CPU alias (cache-maintained: VideoSession.h)
-  uint32_t arenaBytes = session::kAvcArenaBytes;
+  uint32_t arenaBytes = 0;
   volatile uint8_t *arena = nullptr;
   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
 };
@@ -120,6 +120,8 @@ class Bringup {
   int quarantineReason = kOk; // native safety latch; dependencies live until boot reset
   bool firstHfi = false;
   session::Layout layout;
+  session::ArenaIova arenaIova;
+  bool sessionRefused = false; // allocation/layout refused before any session hardware side effects
   session::Result v4;
   unsigned lifecycleEvent = 0;
   void phase(const char *name, int rc) { hw.note("V3 lifecycle %u %s result %d", ++lifecycleEvent, name, rc); }
@@ -220,6 +222,7 @@ class Bringup {
   {
     opt = o;
     rep = Report{};
+    sessionRefused = false;
     rep.level = int(o.level);
     if (o.level < 2 || o.level > 6) return kErrArgument;   // inert below piano-video=2: nothing is read or written
     power.stopAt = o.stop;
@@ -439,8 +442,8 @@ class Bringup {
       hw.note("V9c quarantine reason %d watchdog %u fault %08x dma-held %u power-held %u no-cleanup-MMIO 1 reboot-required 1",
               teardownRc,unsigned(watchdogSeen != 0),rep.fsr,unsigned(dmaHeld),unsigned(pst.on));
       phase("native-quarantine",teardownRc);
-      if (dma.mixedArena)
-        hw.note("HEVC wide quarantine: %u MiB of VM pages, CPU view and tables held %u", dma.arenaBytes >> 20, unsigned(dmaHeld));
+      if (dma.arena)
+        hw.note("session arena quarantined: %u MiB of VM pages, CPU view and tables held", dma.arenaBytes >> 20);
       return teardownRc;
     }
     phase("release-begin", kOk);
@@ -487,6 +490,10 @@ class Bringup {
       hw.note("V3 teardown power result %d warnings %u rails %u bus %u controller %u codec %u", offRc, pst.offWarnings,
               unsigned(pst.railsUp), unsigned(pst.busOn), unsigned(pst.ctrlGdsc), unsigned(pst.codecGdsc));
       if (!offRc && dmaHeld) {
+        if (dma.arena) {
+          arenaIova.release(layout.base, dma.arenaBytes);
+          hw.arenaFree(dma, false);
+        }
         hw.dmaFree(dma);
         dmaHeld = false;
         mem.uc = nullptr;
@@ -546,8 +553,8 @@ class Bringup {
     const uint32_t span = layout.arenaBytes();
     unsigned mapped = 0;
     for (unsigned i = 0; i < span / 4096; ++i) mapped += layout.mapped(i);
-    hw.note("V4 mapping arena [%08x,%08x) reserved %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
-            session::kArenaBase, session::kArenaBase + span, layout.bytes, mapped, span / 4096 - mapped, tables.pageCount);
+    hw.note("V4 mapping arena [%08x,%08x) layout %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
+            layout.base, layout.base + span, layout.bytes, mapped, span / 4096 - mapped, tables.pageCount);
     for (unsigned i = 0; i < layout.used; ++i) {
       const session::Buffer &b = layout.buf[i];
       hw.note("V4 mapping type %u index %u port %u capacity %u IOVA [%08x,%08x) PA-first %llx PA-last %llx",
@@ -557,14 +564,60 @@ class Bringup {
     }
     return true;
   }
+  bool prepareSession()
+  {
+    sessionRefused = true;
+    if (!prepareLayout()) return false;
+    const uint32_t bytes = layout.arenaBytes();
+    const uint32_t base = arenaIova.take(bytes);
+    if (!base) return false;
+    if (!layout.place(base)) {
+      arenaIova.release(base, bytes);
+      return false;
+    }
+    dma.session = true;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+      const bool newCore = !dmaHeld;
+      if (newCore) dmaHeld = hw.dmaAlloc(dma);
+      if (dmaHeld && hw.arenaAlloc(dma, bytes)) {
+        sessionRefused = false;
+        return true;
+      }
+      if (newCore && dmaHeld) {
+        hw.dmaFree(dma);
+        dmaHeld = false;
+      }
+      if (!attempt) hw.reclaimArenaMemory();
+    }
+    arenaIova.release(base, bytes);
+    return false;
+  }
+  // Call only after CLOSE has fenced firmware DMA and all RAW loans are
+  // returned. Keep the backing if translations could still reach it.
+  int retireArena()
+  {
+    if (!dma.arena) return kOk;
+    if (quarantineReason || watchdogSeen || rep.fsr || !routed.bank || !domainPowerReady())
+      return kErrSmmu;
+    if (!session::unmapArena(tables, layout.base, dma.arenaBytes))
+      return kErrSmmu;
+    hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
+    if (!vsmmu::tlbSync(ops, plan.cb()) || !vsmmu::globalSync(ops)) return kErrSmmu;
+    if (const int rc = checkFault()) return rc;
+    if (!arenaIova.release(layout.base, dma.arenaBytes)) return kErrSmmu;
+    hw.arenaFree(dma, true);
+    return kOk;
+  }
   int prepareResidentSession()
   {
+    sessionRefused = false;
     if (opt.level != 6 || !firstHfi || !fst.loaded || !dmaHeld || !domainPowerReady()) return kErrHfi;
+    if (dma.arena) return kErrSmmu;
+    if (!prepareSession()) return kErrNoMemory;
     watchdogSeen |= ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
     ++watchdogSamples;
     if (watchdogSeen) return kErrWatchdog;
     if (const int rc = checkFault()) return rc;
-    if (!prepareLayout() || !layout.arenaBytes() || layout.arenaBytes() > dma.arenaBytes) return kErrNoMemory;
     // The previous CLOSE ack fences arena DMA. Keep the live UC/queues
     // intact and synchronize changed arena leaves before the next OPEN.
     if (!mapArena()) return kErrSmmu;
@@ -582,16 +635,13 @@ class Bringup {
     if (plan.error) return smmuFail(kStepSmmuPlan, kErrSmmu);
     bankTrace("planned");
     hw.stage(kStepSmmuTables, "the UC region's memory and our table");
-    dma.session = opt.level >= 5;
-    if (dma.session && !prepareLayout()) return smmuFail(kStepSmmuTables, kErrNoMemory);
     if (!dmaHeld) {
-      dma.arenaBytes = layout.arenaBytes();
       if (!hw.dmaAlloc(dma)) return smmuFail(kStepSmmuTables, kErrNoMemory);
       dmaHeld = true;
     }
     tables.cpu = dma.tables;
     tables.pa = dma.tablesPa;
-    tables.pageCount = dma.session ? vsmmu::sessionTablePages(dma.arenaBytes) : vsmmu::kTablePages;
+    tables.pageCount = dma.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages;
     if (!vsmmu::build(tables, dma.pages, vsmmu::kUcPages, dma.scratch)) {
       hw.note("smmu: a page of the UC region or the table is not a 4 KiB page of XNU's RAM");
       return smmuFail(kStepSmmuTables, kErrSmmu);
@@ -881,6 +931,10 @@ class Bringup {
 
   int v3()
   {
+    if (opt.level >= 5 && !prepareSession()) {
+      rep.failedStep = kStepSmmuTables;
+      return kErrNoMemory;
+    }
     if (opt.level == 5) hw.note("V4 image contract vid-v4a: same-bank one-AU bounded kernel self-test");
     hw.note("V3: prepare UC, power on, SMMU bank/routes, PAS 9, HFI boot and handshake; collapse after %u ms idle; %u resume(s)%s", opt.idleMs,
             opt.resumes, opt.unload ? "; then unload" : "");

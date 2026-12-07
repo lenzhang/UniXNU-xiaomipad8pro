@@ -19,6 +19,7 @@
 static unsigned failures = 0;
 #include "SessionPeer.h"
 #include "RamModel.h"
+#include "VideoArena.h"
 
 extern "C" volatile uint32_t piano_video_au_4m = 0;   // Host stand-in for the native streamSubmit cap.
 static void layoutTests()
@@ -754,9 +755,31 @@ static void av1GeometryTests() {
   CHECK(tx.pscSupported() && tx.adoptPscGeometry());
   CHECK(layout.scratchSize(3, 11) == 1433600 && layout.arenaBytes() == span && layout.find(Partial, 1)->iova() == iova);
 }
+static void arenaDecayTests()
+{
+  struct Backing { uint32_t bytes; } closed{58u << 20}, live{684u << 20};
+  ArenaCache<Backing> cache;
+  CHECK(kArenaDecayMs == 5000);
+  CHECK(cache.park(&closed, 10 + kArenaDecayMs));
+  CHECK(!cache.expire(5009) && cache.idle == &closed);
+  CHECK(cache.detach() == &closed && !cache.idle);
+  CHECK(cache.park(&closed, 5010 + kArenaDecayMs));
+  CHECK(!cache.expire(5010)); // a stale timer cannot evict the reopened lease's cache entry
+  CHECK(cache.expire(10010) == &closed && !cache.idle);
+  CHECK(cache.park(&closed, 15010));
+  CHECK(cache.pressure(PIANO_VM_PRESSURE_WIRED_SHORTAGE, PIANO_VM_PRESSURE_NORMAL) == &closed);
+  CHECK(cache.park(&closed, 15010));
+  CHECK(cache.pressure(PIANO_VM_PRESSURE_LEVEL_CHANGE, PIANO_VM_PRESSURE_WARNING) == &closed);
+  CHECK(!cache.park(&closed, 15010) && !cache.detach());
+  CHECK(live.bytes == 684u << 20); // active ownership resides outside the cache
+  CHECK(!cache.pressure(PIANO_VM_PRESSURE_LEVEL_CHANGE, PIANO_VM_PRESSURE_NORMAL));
+  CHECK(cache.park(&closed, 15010) && cache.detach() == &closed);
+}
+
 int main()
 {
   testram::bind();
+  arenaDecayTests();
   vp9ProtocolTests();
   vp9ProtocolTests(3840,2176);
   vp9ProtocolTests(4096,2176,true);

@@ -42,6 +42,39 @@ struct ArenaIova {
   }
 };
 
+// Callers serialize these pointer transfers. Wiring, unwiring and hardware
+// operations take place outside the cache lock.
+constexpr unsigned kArenaDecayMs = 5000;
+template <class Backing>
+struct ArenaCache {
+  Backing *idle = nullptr;
+  uint64_t deadline = 0;
+  bool pressured = false;
+  Backing *detach()
+  {
+    auto *backing = idle;
+    idle = nullptr;
+    deadline = 0;
+    return backing;
+  }
+  Backing *expire(uint64_t now)
+  {
+    return idle && now >= deadline ? detach() : nullptr;
+  }
+  Backing *pressure(uint32_t reasons, uint32_t level)
+  {
+    pressured = level != PIANO_VM_PRESSURE_NORMAL;
+    return pressured || (reasons & PIANO_VM_PRESSURE_WIRED_SHORTAGE) ? detach() : nullptr;
+  }
+  bool park(Backing *backing, uint64_t until)
+  {
+    if (idle || pressured) return false;
+    idle = backing;
+    deadline = until;
+    return true;
+  }
+};
+
 inline bool arenaTables(const vsmmu::Tables &t, uint32_t base, uint32_t bytes)
 {
   const unsigned needed = vsmmu::sessionTablePages(bytes, base);

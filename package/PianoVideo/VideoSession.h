@@ -943,6 +943,8 @@ public:
       return;
     }
     o.hw.barrier();
+    if (o.dma.mixedArena)
+      o.hw.invalidateFromPoc(const_cast<const uint8_t *>(o.dma.arena + b->off), v[7]);
     char hash[65];
     o.hw.hashActive(o.dma.arena + b->off, hash);
     o.hw.note("V4 active SHA256 %s", hash);
@@ -1215,6 +1217,8 @@ public:
       if (streaming && layout.general) { o.hw.barrier(); if (buffer(b)) return r.error; continue; }
       for (unsigned j = 0; j < layout.rawBytes(); ++j)
         o.dma.arena[b.off + j] = 0xa5;
+      if (o.dma.mixedArena)
+        o.hw.cleanToPoc(const_cast<const uint8_t *>(o.dma.arena + b.off), layout.rawBytes());
       char hash[65];
       if(layout.general){o.hw.barrier();if(buffer(b))return r.error;continue;}
       o.hw.hashActive(o.dma.arena + b.off, hash);

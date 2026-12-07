@@ -45,6 +45,7 @@ struct TestHw : IrqModel<TestHw> {
   uint64_t nowUs() { return clock; }
   void barrier() {}
   void cleanToPoc(const void *, uint64_t) { ++cacheTransfers; }
+  void invalidateFromPoc(const void *, uint64_t) {}
   void stage(int, const char *) {}
   void note(const char *fmt, ...)
   {

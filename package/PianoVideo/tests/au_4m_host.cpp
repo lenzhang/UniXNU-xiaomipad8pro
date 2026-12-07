@@ -206,6 +206,7 @@ struct StreamHardware {
   std::string log;
   void barrier() {}
   void cleanToPoc(const void *, uint64_t) {}
+  void invalidateFromPoc(const void *, uint64_t) {}
   void stage(int,const char *) {}
   void sleepMs(unsigned n) {clock+=uint64_t(n)*1000;}
   uint64_t nowUs() const {return clock;}
