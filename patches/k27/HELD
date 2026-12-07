@@ -1,6 +1,8 @@
 # Tracked k27 patches the daily kernel series does not take. One file name per line; '#' starts a comment.
-# The standalone driver (tooling/repro/k27-inputs.py local_series) and the legacy 27.3 relink
-# (tooling/k273/prepare-k27-tree.sh) skip these unless PIANO_K27_HELD_PATCHES=1 opts them in.
+# The standalone driver (tooling/kernel/k27-source.py) and the legacy 27.3 relink (tooling/k273/prepare-k27-tree.sh)
+# apply them with the series, because the later patches' hunks were regenerated with their lines as context, and take
+# them out again last: only their own added lines go (they add and never remove), a later patch's lines next to or
+# inside them stay. The plan lists them under "held". PIANO_K27_HELD_PATCHES=1 keeps them in the kernel.
 #
 # 0071-k27-independent-retained-reset-reason.patch
 #   Retained CVP reset reason before panic and reset (boot-argument gated). On main since 2026-11-18, but no

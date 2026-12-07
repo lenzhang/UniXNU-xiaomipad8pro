@@ -263,7 +263,8 @@ def main():
         pins = inputs.source_pins()
         plan = {'xnu': source.source_pin(pins), 'baseline_commit': inputs.baseline_pin()['upstream_commit'],
                 'line': args.line, 'variant': variant, 'base_series_top': top,
-                'patches': source.patch_plan(baseline, args.line, variant, top)}
+                'patches': source.patch_plan(baseline, args.line, variant, top),
+                'held': source.held_patches()}
         if args.dry_run:
             print(json.dumps({'root': str(root), **plan}, indent=2))
             return

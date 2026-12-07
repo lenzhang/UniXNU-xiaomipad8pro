@@ -8,8 +8,10 @@ import hashlib
 import importlib
 import json
 import os
+from collections import Counter
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -92,6 +94,92 @@ def patch_plan(baseline, line, variant, top):
     ]
 
 
+def held_patches():
+    """Plan paths of the held k27 patches (patches/k27/HELD); PIANO_K27_HELD_PATCHES=1 keeps them in the kernel."""
+    if os.environ.get('PIANO_K27_HELD_PATCHES') == '1':
+        return []
+    tracked = {path.name for path in (REPO / 'patches/k27').glob('*.patch')}
+    unknown = [name for name in inputs.held_patches() if name not in tracked]
+    if unknown:
+        raise ValueError(f'patches/k27/HELD names patches that are not tracked: {", ".join(unknown)}')
+    return [f'k27/{name}' for name in inputs.held_patches()]
+
+
+def added_lines(data):
+    """{path: [added lines]} of a patch that adds and never removes; any removed line is an error."""
+    added, path, hunk = {}, None, False
+    for line in data.split(b'\n'):
+        if line.startswith(b'diff --git '):
+            path, hunk = line.split(b' b/', 1)[1].decode(), False
+        elif line.startswith(b'+++ b/'):
+            path, hunk = line[6:].decode(), False
+        if path is not None and path not in added:
+            added[path] = []
+        if line.startswith(b'@@'):
+            hunk = True
+        elif hunk and line[:1] == b'+':
+            added[path].append(line[1:])
+        elif hunk and line[:1] == b'-':
+            raise ValueError(f'{path}: a held patch removes a line, it cannot be withheld')
+    return added
+
+
+def withhold(checkout, before, after, data):
+    """Take a held patch out of the checkout again after the rest of the series applied on top of it.
+
+    Later patches' hunks carry the held patch's lines as their context, so the series applies with it in place.
+    Each file is merged three ways (base: with the patch, ours: now, theirs: without it). A conflict keeps our
+    lines minus the patch's added ones, so a later patch's lines next to or inside the held block stay where
+    they are. The result must be exactly our file without the patch's added lines.
+    """
+    added = added_lines(data)
+    with TemporaryDirectory(dir=checkout) as temp:
+        temp = Path(temp)
+        for index, (path, lines) in enumerate(added.items()):
+            ours = checkout / path
+            if not lines or not ours.is_file():
+                continue  # nothing added, or a later patch removed the file altogether
+            names = [temp / f'{index}-{name}' for name in ('ours', 'base', 'theirs', 'merged')]
+            shutil.copyfile(ours, names[0])
+            names[1].write_bytes(git(checkout, 'show', f'{after}:{path}', capture=True))
+            if git(checkout, 'ls-tree', '--name-only', before, path, capture=True):
+                names[2].write_bytes(git(checkout, 'show', f'{before}:{path}', capture=True))
+            else:
+                names[2].write_bytes(b'')
+            result = subprocess.run(['git', 'merge-file', '-p', '-L', 'daily', '-L', 'held', '-L', 'without', *map(str, names[:3])],
+                                    stdout=subprocess.PIPE)
+            if result.returncode < 0 or (result.stdout and not result.stdout.endswith(b'\n')):
+                raise ValueError(f'{path}: merge-file failed')
+            remaining, output, state, block = Counter(lines), [], None, []
+            for line in result.stdout.split(b'\n')[:-1]:
+                if line.startswith(b'<<<<<<< '):
+                    state = 'ours'
+                elif state == 'ours' and line == b'=======':
+                    state = 'theirs'
+                elif state == 'theirs' and line.startswith(b'>>>>>>> '):
+                    # Ours: the later patches' lines; the held patch's added ones go.
+                    for kept in block:
+                        if remaining[kept]:
+                            remaining[kept] -= 1
+                        else:
+                            output.append(kept)
+                    state, block = None, []
+                elif state == 'ours':
+                    block.append(line)
+                elif state is None:
+                    output.append(line)
+            if state is not None:
+                raise ValueError(f'{path}: unresolved conflict markers')
+            if Counter(ours.read_bytes().split(b'\n')[:-1]) - Counter(output) != Counter(lines):
+                raise ValueError(f'{path}: a later patch changed a line of the held patch; it cannot be withheld')
+            if output:
+                ours.write_bytes(b''.join(line + b'\n' for line in output))
+            else:
+                ours.unlink()
+    git(checkout, 'add', '-A')
+    git(checkout, 'commit', '-qm', f'Withhold {len(added)} files of a held patch')
+
+
 def verified_patch(entry, baseline, url):
     group, name = entry['path'].split('/')
     if group == 'baseline' and baseline is None:
@@ -160,9 +248,17 @@ def stage(destination, metadata, source, baseline):
         if revision(checkout, 'FETCH_HEAD') != pin['commit'] or tree_sha256(checkout, pin['commit']) != pin['sha256']:
             raise ValueError('XNU source commit or tree SHA-256 differs from its pin')
         git(checkout, 'checkout', '-q', '--detach', pin['commit'])
+        applied = {}
         for entry in metadata['patches']:
             if not entry['path'].startswith(('armdtplatform/', 'armcpu/')):
+                before = revision(checkout, 'HEAD')
                 apply_patch(checkout, entry, verified_patch(entry, baseline, url))
+                applied[entry['path']] = (before, revision(checkout, 'HEAD'))
+        # The held patches stay in the series so the later hunks' context holds, and come out last.
+        for path in reversed(metadata.get('held', ())):
+            before, after = applied[path]
+            entry = next(entry for entry in metadata['patches'] if entry['path'] == path)
+            withhold(checkout, before, after, verified_patch(entry, baseline, url))
         state = {'plan': metadata, 'head': revision(checkout, 'HEAD'),
                  'tree': revision(checkout, 'HEAD^{tree}')}
         (checkout / state_file).write_text(json.dumps(state, indent=2) + '\n')
@@ -172,20 +268,38 @@ def stage(destination, metadata, source, baseline):
         return state
 
 
+def withhold_legacy(checkout):
+    """The legacy 27.3 relink: take the held patches out of a clone whose loop committed them as "k27 NAME"."""
+    for name in reversed(inputs.held_patches()):
+        subject = f'k27 {name[:-len(".patch")]}'
+        commits = git(checkout, 'log', '--format=%H', '--fixed-strings', f'--grep={subject}', 'HEAD').split()
+        if len(commits) != 1:
+            raise ValueError(f'{checkout}: expected the one "{subject}" commit to withhold, found {len(commits)}')
+        withhold(checkout, commits[0] + '^', commits[0], (REPO / 'patches/k27' / name).read_bytes())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--line', choices=inputs.LINES, required=True)
-    parser.add_argument('--variant', choices=inputs.VARIANTS, required=True)
-    parser.add_argument('--top', type=int, required=True)
+    parser.add_argument('--line', choices=inputs.LINES)
+    parser.add_argument('--variant', choices=inputs.VARIANTS)
+    parser.add_argument('--top', type=int)
     parser.add_argument('--baseline', type=Path, help='pinned upstream 0001–0049 directory')
     parser.add_argument('--xnu-repo', type=Path, help='local Git mirror of the pinned Apple source')
     parser.add_argument('--stage', type=Path, help='publish an isolated checkout at this path')
+    parser.add_argument('--withhold-held', type=Path, metavar='CLONE',
+                        help='legacy clone: take the held k27 patches out of its out/k27/xnu')
     args = parser.parse_args()
     try:
+        if args.withhold_held:
+            withhold_legacy(args.withhold_held.resolve(strict=True) / 'out/k27/xnu')
+            return
+        if not (args.line and args.variant and args.top):
+            parser.error('--line, --variant and --top are required')
         sources = inputs.source_pins()
         metadata = {'xnu': source_pin(sources), 'baseline_commit': inputs.baseline_pin()['upstream_commit'],
                     'line': args.line, 'variant': args.variant, 'base_series_top': args.top,
-                    'patches': patch_plan(args.baseline, args.line, args.variant, args.top)}
+                    'patches': patch_plan(args.baseline, args.line, args.variant, args.top),
+                    'held': held_patches()}
         if args.stage:
             source = str(args.xnu_repo.resolve(strict=True)) if args.xnu_repo else None
             metadata = stage(args.stage.absolute(), metadata, source, args.baseline)

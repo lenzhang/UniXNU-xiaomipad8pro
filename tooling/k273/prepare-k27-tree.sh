@@ -146,8 +146,6 @@ for p in "$D"/patches/k27/0*.patch; do
   [ -e "$p" ] || continue
   n=$(basename "$p" .patch); num=${n%%-*}
   if [ "$num" = 0077 ] && [ "$WC" != 1 ]; then continue; fi
-  # patches/k27/HELD: tracked patches no daily kernel was built from (PIANO_K27_HELD_PATCHES=1 opts them in).
-  if [ "${PIANO_K27_HELD_PATCHES:-0}" != 1 ] && grep -Eq "^[[:space:]]*$(basename "$p")([[:space:]]*(#.*)?)?$" "$D/patches/k27/HELD"; then continue; fi
   [ "$((10#$num))" -gt "$((10#$TOP))" ] || continue
   if [ -d "$XNU/.git" ] && git -C "$XNU" log --format=%s | grep -xF "k27 $n" > /dev/null; then
     echo "$num: applied already"
@@ -160,6 +158,11 @@ for p in "$D"/patches/k27/0*.patch; do
     git -C "$XNU" add -A && git -C "$XNU" commit -q -m "k27 $n" && echo "applied $num"; fi
   KTAG=$num
 done
+# patches/k27/HELD: the held patches applied with the rest so the later hunks' context holds; the daily kernel takes
+# them out of the clone again (PIANO_K27_HELD_PATCHES=1 keeps them).
+if [ "${PIANO_K27_HELD_PATCHES:-0}" != 1 ] && [ -d "$XNU/.git" ] && [ -n "$(grep -Ev '^[[:space:]]*(#|$)' "$D/patches/k27/HELD")" ]; then
+  python3 "$D/tooling/kernel/k27-source.py" --withhold-held "$T"
+fi
 if [ "$WC" = 1 ]; then
   if [ ! -f "$T/$WC_HEADER" ]; then
     echo "k27 0077 is missing from the WC tree. Check K27_TREE_TOP against the input tree." >&2

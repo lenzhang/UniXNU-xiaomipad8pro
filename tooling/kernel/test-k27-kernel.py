@@ -58,7 +58,7 @@ class KernelTests(unittest.TestCase):
                             self.assertTrue(paths[relink + 3].startswith('k27/0067-'))
                         self.assertFalse(root.exists())
 
-    def test_held_patches_are_left_out_unless_opted_in(self):
+    def test_the_held_patches_are_part_of_both_plans_and_come_out_unless_opted_in(self):
         root = self.root / 'unused'
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(('PIANO_', 'K27_', 'K273_'))}
@@ -67,23 +67,61 @@ class KernelTests(unittest.TestCase):
         held = source.inputs.held_patches()
         self.assertEqual([name[:4] for name in held], ['0071', '0073'])
         self.assertTrue(all((REPO / 'patches/k27' / name).is_file() for name in held))
-        plans = {}
-        for opt_in in ('0', '1'):
-            plans[opt_in] = json.loads(subprocess.check_output(
-                ['bash', REPO / 'tooling/ci/k27-kernel.sh', '--dry-run'], text=True,
-                env=dict(env, PIANO_K27_HELD_PATCHES=opt_in)))
-        names = {opt_in: [Path(patch['path']).name for patch in plan['patches']] for opt_in, plan in plans.items()}
-        self.assertFalse(set(held) & set(names['0']))
-        self.assertTrue(set(held) <= set(names['1']))
-        self.assertEqual(names['1'][:names['1'].index(held[0])], names['0'][:names['0'].index('0074-k27-gpu-addon-app-cryptex-view.patch')])
-        self.assertEqual(len(names['1']), len(names['0']) + len(held))
+        plans = {opt_in: json.loads(subprocess.check_output(
+            ['bash', REPO / 'tooling/ci/k27-kernel.sh', '--dry-run'], text=True,
+            env=dict(env, PIANO_K27_HELD_PATCHES=opt_in))) for opt_in in ('0', '1')}
+        self.assertEqual(plans['0']['held'], [f'k27/{name}' for name in held])
+        self.assertEqual(plans['1']['held'], [])
+        names = [[Path(patch['path']).name for patch in plan['patches']] for plan in plans.values()]
+        self.assertEqual(names[0], names[1])  # the later hunks' context needs the held patches in place
+        self.assertTrue(set(held) <= set(names[0]))
         original, source.inputs.held_patches = source.inputs.held_patches, lambda: ['0999-missing.patch']
         try:
             with self.assertRaisesRegex(ValueError, 'not tracked'):
-                source.inputs.local_series('k273', 'native', 66)
+                source.held_patches()
         finally:
             source.inputs.held_patches = original
         self.assertFalse(root.exists())
+
+    def test_staging_takes_a_held_patch_out_from_under_the_later_patches(self):
+        upstream = self.root / 'upstream'
+        upstream.mkdir()
+        source.git(upstream, 'init', '-q')
+        (upstream / 'code.c').write_text('int top(void) {\n\treturn 1;\n}\n')
+        source.git(upstream, 'add', '-A')
+        source.git(upstream, 'commit', '-qm', 'original')
+        commit = source.revision(upstream, 'HEAD')
+        baseline = self.root / 'baseline'
+        baseline.mkdir()
+        held = (b'--- a/code.c\n+++ b/code.c\n@@ -1,3 +1,6 @@\n int top(void) {\n'
+                b'+\tint held = 2;\n+\theld += 3;\n \treturn 1;\n+\treturn held;\n }\n')
+        later = (b'--- a/code.c\n+++ b/code.c\n@@ -1,6 +1,8 @@\n int top(void) {\n+\tint later = 0;\n'
+                 b' \tint held = 2;\n+\tlater++;\n \theld += 3;\n \treturn 1;\n \treturn held;\n }\n')
+        edits = (b'--- a/code.c\n+++ b/code.c\n@@ -1,6 +1,6 @@\n int top(void) {\n \tint held = 2;\n'
+                 b'-\theld += 3;\n+\theld += 4;\n \treturn 1;\n \treturn held;\n }\n')
+        for name, data in (('held.patch', held), ('later.patch', later), ('edit.patch', edits)):
+            (baseline / name).write_bytes(data)
+        pin = {'commit': commit, 'sha256': source.tree_sha256(upstream, commit)}
+        plan = {'xnu': pin, 'baseline_commit': commit,
+                'patches': [entry('baseline/held.patch', held), entry('baseline/later.patch', later)],
+                'held': ['baseline/held.patch']}
+        first, second, third = (self.root / name for name in ('first', 'second', 'third'))
+        state = source.stage(first, plan, str(upstream), baseline)
+        self.assertEqual((first / 'code.c').read_text(), 'int top(void) {\n\tint later = 0;\n\tlater++;\n\treturn 1;\n}\n')
+        self.assertEqual(state['head'], source.revision(first, 'HEAD'))
+        self.assertEqual(state, source.stage(second, plan, str(upstream), baseline))  # a retry sees the finished source
+        source.stage(third, dict(plan, held=[]), str(upstream), baseline)
+        self.assertEqual((third / 'code.c').read_text(),
+                         'int top(void) {\n\tint later = 0;\n\tint held = 2;\n\tlater++;\n\theld += 3;\n'
+                         '\treturn 1;\n\treturn held;\n}\n')
+        # A later patch that changes a line of the held patch leaves a source that cannot be built.
+        with self.assertRaisesRegex(ValueError, 'cannot be withheld'):
+            source.stage(self.root / 'fourth', dict(plan, patches=[plan['patches'][0], entry('baseline/edit.patch', edits)]),
+                         str(upstream), baseline)
+        self.assertFalse((self.root / 'fourth').exists())
+        with self.assertRaisesRegex(ValueError, 'removes a line'):
+            source.added_lines(b'diff --git a/code.c b/code.c\n--- a/code.c\n+++ b/code.c\n@@ -1,3 +1,3 @@\n'
+                               b' int top(void) {\n-\treturn 1;\n+\treturn 2;\n }\n')
 
     def test_kernel_wrapper_limits_legacy_writes_to_an_explicit_k27_dir(self):
         wrapper = REPO / 'tooling/ci/k27-kernel.sh'
