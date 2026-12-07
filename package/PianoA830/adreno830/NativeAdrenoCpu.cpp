@@ -227,7 +227,7 @@ IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,siz
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoPhysicalSpan &span=spans[i];
         if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            !pianoram::rangeManaged(span.physical,span.bytes,[](uint64_t pn) { return piano_ram_page_managed(ppnum_t(pn)); }))
+            !pianoram::rangeManaged(span.physical,span.bytes))
             {pianoram::noteRefused(false);return kIOReturnBadArgument;}
         pages+=span.bytes/4096;
     }
@@ -245,7 +245,7 @@ IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoPhysicalSpan &span=spans[i];
         if(!span.bytes || ((span.physical|span.bytes)&4095) || span.physical>UINT64_MAX-span.bytes ||
-            !pianoram::rangeManaged(span.physical,span.bytes,[](uint64_t pn) { return piano_ram_page_managed(ppnum_t(pn)); }))
+            !pianoram::rangeManaged(span.physical,span.bytes))
             {pianoram::noteRefused(false);return kIOReturnBadArgument;}
         for(uint64_t offset=0;offset<span.bytes;offset+=4096) {
             const ppnum_t pn=(ppnum_t)((span.physical+offset)>>12);

@@ -152,6 +152,9 @@ static void testManaged(const char *name, const Unit &u, bool unified)
   CHECK(!rangeManaged(0x9ee00000ull, 2 * kPage + 1, managed));   // not whole pages
   CHECK(!rangeManaged(0x9ee00000ull, 0, managed));
   CHECK(!rangeManaged(UINT64_MAX - 4095, 8192, managed));        // wraps
+  CHECK(bytesManaged(0x9ee00000ull + 17, 4096, managed) == unified);
+  CHECK(!bytesManaged(0x9edfffffull, 2, managed));
+  CHECK(!bytesManaged(UINT64_MAX - 5, 7, managed));
   CHECK(!rangeManaged(0x8b54ff000ull, 2 * kPage, managed));      // the first page of a region1 hole
   // The range that ends exactly at a hole's first page is whole.
   CHECK(rangeManaged(0x8b54ff000ull, kPage, managed) == unified);
@@ -174,14 +177,14 @@ static void testFirmwareReserved(const char *name, const Unit &u)
   CHECK(firmwareReserved(0x9da00000ull, 0x1000000ull, managed, &which));
   // The splash framebuffer NativeGopDisplay maps.
   CHECK(firmwareReserved(0xfc800000ull, 0x2b00000ull, managed, &which, &why));
-  // The cdsp carve-out with the DSP's dtb rows after it, up to the adopted run at 0x9ee00000: still the firmware's. One page
-  // more reaches that run: refused, and the reason says whose.
-  CHECK(firmwareReserved(0x9d200000ull, 0x1c00000ull, managed, &which, &why) && why == nullptr);
+  // A request crossing from CDSP into adjacent firmware belongs to more than one owner.
+  CHECK(!firmwareReserved(0x9d200000ull, 0x1c00000ull, managed, &which, &why) && !which);
+  CHECK(!firmwareReserved(0x9eaff000ull, 8192, managed));
   CHECK(!firmwareReserved(0x9d200000ull, 0x1c01000ull, managed, &which, &why) && why && std::string_view(why) == "XNU manages a page of it"sv);
   // An adopted run is not the firmware's: a driver may not claim it as a carve-out.
   CHECK(!firmwareReserved(0x9ee00000ull, 0x100000ull, managed, &which, &why) && why && std::string_view(why) == "XNU manages a page of it"sv);
   // The RAM of the low bank the EFI map keeps (not adopted, not a reserved-memory row): nobody's, so not a firmware range.
-  CHECK(!firmwareReserved(0xa7600000ull, 0x100000ull, managed, &which, &why) && why && std::string_view(why) == "not a firmware range of the probed map"sv);
+  CHECK(!firmwareReserved(0xa7600000ull, 0x100000ull, managed, &which, &why) && why && std::string_view(why) == "not contained in a board firmware reservation"sv);
   // Not whole pages, or wrapping.
   CHECK(!firmwareReserved(0x9d200000ull, 4097, managed, nullptr, &why) && why && std::string_view(why) == "not whole 4 KiB pages"sv);
   CHECK(!firmwareReserved(0x9d200000ull, 0, managed));

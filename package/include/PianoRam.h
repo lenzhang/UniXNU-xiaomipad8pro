@@ -156,10 +156,10 @@ inline const FirmwareRange *firmwareRange(uint64_t pa)
   return nullptr;
 }
 
-/* The first firmware range [pa, pa + bytes) touches, nullptr when none: a carve-out mapping must name none. */
+/* The first firmware range [pa, pa + bytes) touches, for diagnostics. */
 inline const FirmwareRange *firmwareRangeOf(uint64_t pa, uint64_t bytes)
 {
-  if (bytes > UINT64_MAX - pa) return firmwareRange(pa);
+  if (!bytes || bytes > UINT64_MAX - pa) return nullptr;
   for (const FirmwareRange &r : kFirmwareRanges)
     if (overlaps(pa, pa + bytes, r.base, r.end)) return &r;
   return nullptr;
@@ -185,7 +185,18 @@ inline bool rangeManaged(uint64_t pa, uint64_t bytes, Managed managed)
   return true;
 }
 
-/* No page of [pa, pa + bytes) is managed: the range is the firmware's or nobody's, so a driver may map it as a carve-out. */
+/* Check all backing pages of a boot payload, including any partially occupied first or last page. */
+template <class Managed>
+inline bool bytesManaged(uint64_t pa, uint64_t bytes, Managed managed)
+{
+  if (!bytes || bytes - 1 > UINT64_MAX - pa) return false;
+  const uint64_t last = pageOf(pa + (bytes - 1));
+  for (uint64_t page = pageOf(pa); page <= last; ++page)
+    if (!managed(page)) return false;
+  return true;
+}
+
+/* Verify the VM has no ownership of a range already identified as a device carve-out. */
 template <class Managed>
 inline bool rangeUnmanaged(uint64_t pa, uint64_t bytes, Managed managed)
 {
@@ -195,22 +206,21 @@ inline bool rangeUnmanaged(uint64_t pa, uint64_t bytes, Managed managed)
   return true;
 }
 
-/* The fw-reserved answer for a deliberate carve-out mapping: whole pages, no page managed, and the range lies in the firmware's
- * own list (its name comes back through `which`). `why` names the refusal. */
+/* A deliberate carve-out mapping must fit within one named reservation. The loader's FDT and never-list prevent adoption,
+ * and the kernel verifies that the reservation is still outside the VM's ownership. */
 template <class Managed>
 inline bool firmwareReserved(uint64_t pa, uint64_t bytes, Managed managed, const char **which = nullptr, const char **why = nullptr)
 {
+  const FirmwareRange *r = nullptr;
   const char *w = nullptr;
   if (!rangeOk(pa, bytes)) w = "not whole 4 KiB pages";
+  else if (!rangeUnmanaged(pa, bytes, managed)) w = "XNU manages a page of it";
   else {
-    uint64_t p = pa;
-    for (; p < pa + bytes; p += kPage)
-      if (managed(pageOf(p))) break;
-    if (p < pa + bytes) w = "XNU manages a page of it";
-    else if (!firmwareRangeOf(pa, bytes)) w = "not a firmware range of the probed map";
+    r = firmwareRange(pa);
+    if (!r || bytes > r->end - pa) w = "not contained in a board firmware reservation";
   }
   if (why) *why = w;
-  if (!w && which) *which = firmwareRangeOf(pa, bytes)->name;
+  if (which) *which = w ? nullptr : r->name;
   return !w;
 }
 
@@ -222,13 +232,13 @@ inline bool firmwareReserved(uint64_t pa, uint64_t bytes, Managed managed, const
 struct PaGate {
   uint64_t top;   /* exclusive: the first address past the DRAM */
 
-  /* The last PA the output size reaches: 2^bits - 1 for bits > 0, nothing (0) for a 32-bit output. */
+  /* The last PA the output size reaches. Zero bits indicates an invalid size. */
   static constexpr uint64_t reachOf(unsigned bits) { return bits >= 64 ? UINT64_MAX : (uint64_t(1) << bits) - 1; }
 
-  /* Whether an output of `bits` address bits reaches the whole probed DRAM (bits 0: a 32-bit output, reaches nothing). */
-  constexpr bool covers(unsigned bits) const { return top && bits && !(top - 1 & ~reachOf(bits)); }
+  /* Whether the output reaches all of the probed DRAM. */
+  constexpr bool covers(unsigned bits) const { return top && bits && top - 1 <= reachOf(bits); }
 
-  /* The PA limit a leaf must stay under for this output size: 2^bits, or 0 for a 32-bit output (nothing fits). */
+  /* The exclusive PA limit for the output size. */
   static constexpr uint64_t paLimit(unsigned bits) { return !bits ? 0 : bits >= 64 ? UINT64_MAX : uint64_t(1) << bits; }
 
   /* Whether [pa, pa + bytes) lies under an output of `bits` bits (whole bytes; no wrap). */
@@ -243,7 +253,7 @@ inline bool belowTop(const PaGate &g, uint64_t pa) { return g.top && pa < g.top;
 inline const char *gateWhy(const PaGate &g, unsigned bits)
 {
   if (!g.top) return "the DRAM top was not probed";
-  return !PaGate::reachOf(bits) ? "the SMMU's output size is 32 bits: it cannot reach the probed DRAM top"
+  return !bits                  ? "the SMMU's output size is invalid"
          : !g.covers(bits)       ? "the SMMU's output size does not reach the probed DRAM top"
                                  : nullptr;
 }
@@ -290,8 +300,15 @@ kern_return_t piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref);
 
 namespace pianoram {
 
+inline bool managedPageNumber(uint64_t page)
+{
+  return uint64_t(ppnum_t(page)) == page && piano_ram_page_managed(ppnum_t(page));
+}
+
 /* The page is memory the VM manages (the KPI). */
-inline bool pageManaged(uint64_t pa) { return pageAligned(pa) && piano_ram_page_managed(ppnum_t(pageOf(pa))); }
+inline bool pageManaged(uint64_t pa) { return pageManaged(pa, managedPageNumber); }
+inline bool rangeManaged(uint64_t pa, uint64_t bytes) { return rangeManaged(pa, bytes, managedPageNumber); }
+inline bool bytesManaged(uint64_t pa, uint64_t bytes) { return bytesManaged(pa, bytes, managedPageNumber); }
 
 /* The page has a kernel linear mapping: safe for phystokv() and ml_phys_*. Device memory (the firmware framebuffer a hand-off
  * imports) is not: it is mapped uncached and no cache line of it exists to maintain. */
