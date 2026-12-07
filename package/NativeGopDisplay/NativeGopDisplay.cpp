@@ -52,6 +52,7 @@
 #include <sys/sysctl.h>
 #include "../PianoDpu/PianoDpuFlipClient.h"   // the zero-copy flip's request (native-gop-display-flip=1)
 #include "../PianoDpu/DpuModes.h"
+#include <PianoRam.h>
 #include "../PianoDp/DpFake.h"                 // D6: the second, RAM-backed test display (piano-dp-fake)
 #include "GopCompose.h"                        // the composition and the swap pipeline (portable, tests/gop_host.cpp)
 #include "GopDirectScanout.h"
@@ -1745,10 +1746,12 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         if (!readFramebuffer())
             return false;
         uint64_t base = 0, size = 0;
+        // The scaler reuses the ABL boot framebuffer. GOP and the ADT must agree on its reserved range.
         fScalerEnabled = fScalerEnabled && fVideoPhys == pianodpu::kSplash && fVideo.v_width == pianodpu::kPanelWidth &&
                           fVideo.v_height == pianodpu::kPanelHeight && fVideo.v_rowBytes == pianodpu::kSplashStride &&
                           adtNumber(node, "framebuffer-base", &base) && base == fVideoPhys &&
-                          adtNumber(node, "framebuffer-size", &size) && size == pianodpu::kSplashBytes;
+                          adtNumber(node, "framebuffer-size", &size) && size == pianodpu::kSplashBytes &&
+                          pianoram::firmwareReserved(base, size, pianoram::managedPageNumber);
         const uint64_t visible = fVideo.v_rowBytes * fVideo.v_height;
         const uint64_t padded = (visible + PAGE_MASK) & ~uint64_t(PAGE_MASK);
         // Metal imports whole pages. Extend the mapping only within the ADT's

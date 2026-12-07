@@ -45,6 +45,8 @@
 #include "GopSubmitDiagnostics.h"
 #include "../PianoDpu/PianoDpuFlipClient.h"           // pianoPrepareSurface: how the copy's kept maps prepare a surface
 #include "../../PianoDpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
+#include "../../PianoDpu/DpuHw.h"
+#include "../../include/tests/PianoRamFixture.h"
 
 using namespace gopcompose;
 static int failures, checks;
@@ -2362,6 +2364,13 @@ static void testHardwareCursorFallback()
 
 int main()
 {
+    using namespace piano_ram_fixture;
+    CHECK(pianoram::firmwareReserved(pianodpu::kSplash, pianodpu::kSplashBytes, managedPage));
+    for (uint64_t pa : managed) {
+        CHECK(pianoram::pageManaged(pa, managedPage));
+        CHECK(!pianoram::firmwareReserved(pa, pianodpu::kSplashBytes, managedPage));
+    }
+    CHECK(!pianoram::firmwareReserved(pianodpu::kSplash, pianodpu::kSplashBytes + pianoram::kPage, managedPage));
     testShotBusyDiagnostics();
     testSubmitDiagnosticAndLayout();
     testRefreshContract();
