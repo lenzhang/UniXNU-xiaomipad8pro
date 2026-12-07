@@ -22,12 +22,13 @@ def paths(root, errors):
                 yield Path(directory) / name
 
 
-def mtlb_directory(data, base=0):
+def mtlb_directory(data, base=0, slice_size=None):
     """Read NAME/TYPE tags independently of AIR, even when translation rejects the container."""
-    if data[base:base + 4] != b"MTLB" or len(data) - base < 88:
+    available = len(data) - base if slice_size is None else slice_size
+    if available < 88 or data[base:base + 4] != b"MTLB":
         return None
     size, offset, length = struct.unpack_from("<QQQ", data, base + 16)
-    if not (88 <= offset <= size <= len(data) - base and offset + 4 + length <= size):
+    if not (88 <= offset <= size <= available and offset + 4 + length <= size):
         return None
     end = base + offset + 4 + length
     count, = struct.unpack_from("<I", data, base + offset)
@@ -44,10 +45,12 @@ def mtlb_directory(data, base=0):
             return None
         at += 4
         name = stage = None
+        terminated = False
         while at + 4 <= limit:
             tag = data[at:at + 4]
             at += 4
             if tag == b"ENDT":
+                terminated = True
                 break
             if at + 2 > limit:
                 return None
@@ -60,12 +63,31 @@ def mtlb_directory(data, base=0):
             if tag == b"TYPE" and tag_size == 1:
                 stage = data[at]
             at += tag_size
-        if at != limit or name is None or stage is None:
+        if not terminated or at != limit or name is None or stage is None:
             return None
         entries.append([name, stage])
     if at != end:
         return None
     return size, entries
+
+
+def export_directory(data):
+    magic = data[:4]
+    if magic == b"MTLB":
+        return mtlb_directory(data)
+    if magic not in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\xcb\xfe\xba\xbe"):
+        return None
+    if len(data) < 8:
+        return None
+    record = struct.Struct(">IIQQII" if magic == b"\xca\xfe\xba\xbf" else ">IIIII")
+    count, = struct.unpack_from(">I", data, 4)
+    if count > (len(data) - 8) // record.size:
+        return None
+    for i in range(count):
+        cpu, _, offset, size, *_ = record.unpack_from(data, 8 + i * record.size)
+        if cpu == 0x01000017 and offset + size <= len(data):
+            return mtlb_directory(data, offset, size)
+    return None
 
 
 def embedded(cache, destination):
@@ -105,6 +127,8 @@ def main():
     parser.add_argument("--system", type=Path, action="append", default=[],
                         help="27.3 image roots, highest priority first")
     parser.add_argument("--cache273", type=Path)
+    parser.add_argument("--app-root", type=Path, action="append", default=[],
+                        help="extra locally staged or read-only mounted Mac app roots")
     parser.add_argument("--scratch-list", type=Path, required=True,
                         help="newline-separated local .metallib paths from scratch")
     args = parser.parse_args()
@@ -131,6 +155,9 @@ def main():
             if str(path).startswith("/Applications/Xcode.app/Contents/Developer/"):
                 source = "host_xcode_platforms"
             candidates.append((source, str(path), path))
+    for root in args.app_root:
+        for path in paths(root, errors):
+            candidates.append(("host_apps", str(path), path))
     for line in sorted(set(args.scratch_list.read_text().splitlines())):
         path = Path(line)
         candidates.append(("scratch", str(path), path))
@@ -155,7 +182,7 @@ def main():
             continue
         row = dict(alias, size=len(data), magic=data[:4].hex())
         libraries[sha] = row
-        parsed = mtlb_directory(data)
+        parsed = export_directory(data)
         if parsed is not None:
             for index, (name, stage) in enumerate(parsed[1]):
                 directory.append(dict(sha=sha, index=index, name=name, type=stage))

@@ -79,6 +79,10 @@ def run_library(library, command, env, directory, output, watchdog):
                     continue
                 rows.append(dict(phase="library", result=result))
             break
+    if rows and "exports" in rows[0]:
+        count = sum(row["phase"] in ("finish", "excluded") for row in rows[1:])
+        if count != rows[0]["exports"]:
+            raise ValueError(f"{source}: got {count} of {rows[0]['exports']} exports; see {stderr.name}")
     # Retain declared stage rows if the product's parser refused the whole library.
     if rows and rows[0]["phase"] == "library" and "result" in rows[0]:
         stages = {0: "Vertex", 1: "Fragment", 2: "Kernel"}
@@ -108,14 +112,21 @@ def main():
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--watchdog", type=int, default=45)
     args = parser.parse_args()
+    if not args.validator:
+        parser.error("spirv-val is required")
     args.output.mkdir(exist_ok=True)
     env = os.environ.copy()
+    scratch = args.output.resolve() / "tmp"
+    scratch.mkdir(exist_ok=True)
+    env["TMPDIR"] = str(scratch)
     env.update(DYLD_INSERT_LIBRARIES=str(args.shim.resolve()), HOSTSIM_GPU="a830",
                HOSTSIM_VA="16", HOSTSIM_PAGE_SIZE="16384", TU_DARWIN_SERVICE="AGXAccelerator",
                RUST_BACKTRACE="1")
     command = [str(args.worker.resolve()), str(args.icd.resolve()), args.validator]
     profile = subprocess.check_output([*command, "--profile"], env=env)
-    assert json.loads(profile)["device_id"] == 0x43050a01 or "830" in json.loads(profile)["device"], profile
+    identity = json.loads(profile)
+    if identity["vendor_id"] != 0x5143 or identity["device_id"] != 0x44050001:
+        raise ValueError(f"Expected the A830 host peer, received {identity}")
     profile_path = args.output / "profile.json"
     if profile_path.exists() and profile_path.read_bytes() != profile:
         raise ValueError("A830 profile changed between runs")
