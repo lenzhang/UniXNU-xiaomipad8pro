@@ -37,10 +37,9 @@
 #include <PianoPowerContract.h>   // UniXNU-piano: the Data disk's part of a system sleep (native-ufs-suspend=1, PowerHold.h)
 #include <IOKit/IOMessage.h>
 #include <PianoDiskIdentity.h>    // UniXNU-piano: the Data disk as an internal disk to diskutil (piano-disk-identity)
+#include <PianoRam.h>
 
 extern "C" {
-extern unsigned long gPhysBase, gPhysSize;
-extern uint64_t gDramBase, gDramSize;   // the ADT's /chosen dram-base, dram-size (arm_init)
 int native_ram_block_volume_device(const char *, dev_t *, char *, size_t);
 volatile uint32_t native_ram_block_ready = 0;
 volatile uint64_t native_ram_block_bytes = 0;
@@ -184,22 +183,16 @@ class NativeRamBlock : public IOBlockStorageDevice {
   static uint64_t volatileBudgetPages() {
     uint32_t mib = 0;
     if (PE_parse_boot_argn("data-volatile-mib", &mib, sizeof mib) && mib >= 64 && mib <= 65536) return mib * 256ULL;
-    uint64_t pages = gPhysSize / 4 / 4096;          // a quarter of the memory this kernel manages
+    uint64_t pages = max_mem / 4 / pianoram::kPage;
     // At most 2 GiB until k27 0065 is in the kernel: with the 13 GiB window kmem's private data range is 2611 MiB, and a budget
     // past it sends chunks into the shared range, where a failed contiguous allocation leaks gobbled pages (0065, bringup-debugging.md §6).
     return pages < 65536 ? 65536 : pages > 524288 ? 524288 : pages;   // 256 MiB .. 2 GiB
   }
-  // The boot reservation, taken by the refill thread as soon as the disk is set up, before the GPU and the desktop take memory and
-  // the kernel's address ranges (2026-11-12: at 1080 MiB held no 2 MiB was left in the range IOMallocAligned uses). Default a sixth of
-  // the memory this kernel manages, at most 2 GiB and the budget: 2 GiB with the 13 GiB window, 1365 MiB with 8 GiB; the two desktop
-  // sessions of 2026-11-12 peaked at 1080 and 1552 MiB held. Its pages are wired for the whole boot. Past it the pool grows as Data
-  // is written, from kmem's private data range first (not the GPU's) and smaller chunks when 2 MiB fail.
-  // data-volatile-reserve-mib=N: N MiB (up to the budget; 0: none, the pool grows from the start).
+  // Grow on writes by default. An explicit boot argument still requests a prefill for testing.
   static uint64_t volatileReservePages(uint64_t budget) {
-    uint64_t pages = gPhysSize / 6 / 4096;
-    if (pages > 524288) pages = 524288;
     uint32_t mib = 0;
-    if (PE_parse_boot_argn("data-volatile-reserve-mib", &mib, sizeof mib) && mib <= 65536) pages = mib * 256ULL;
+    if (!PE_parse_boot_argn("data-volatile-reserve-mib", &mib, sizeof mib) || mib > 65536) return 0;
+    const uint64_t pages = mib * 256ULL;
     return pages < budget ? pages : budget;
   }
   // The refill thread's allocators, in the order it tries them at each chunk size (VolatilePool.h kinds): 0 IOMallocData, kmem's
@@ -755,10 +748,10 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
 bool NativeRamBlock::start(IOService *provider)
 {
   if (!IOBlockStorageDevice::start(provider)) return false;
-  // UniXNU-piano: the RAM window XNU got (DarwinBoot's boot_args PhysicalBase/MemorySize, configs/k27-adt.toml owned_memory_size)
-  // in the ADT's DRAM range, once a boot: "grep 'RAM window'" in any console log says which window a run had.
-  IOLog("NativeRamBlock: RAM window 0x%lx..0x%lx (%lu MiB) in DRAM 0x%llx..0x%llx; max_mem %llu MiB\n", gPhysBase,
-        gPhysBase + gPhysSize, gPhysSize >> 20, gDramBase, gDramBase + gDramSize, (unsigned long long)(max_mem >> 20));
+  // UniXNU-piano: the probed memory domain, once a boot (IMPL-WP3): the DRAM the loader probed (DarwinBoot 0006's DDR banks,
+  // gDramBase/gDramSize) and max_mem. "grep 'NativeRamBlock: DRAM'" in any console log says what a run probed.
+  IOLog("NativeRamBlock: DRAM %#llx..%#llx; max_mem %llu MiB\n", gDramBase, pianoram::gate().top,
+        (unsigned long long)(max_mem >> 20));
   // UniXNU-piano: DarwinBoot's 16 KiB walk-probe verdict rides /chosen as
   // piano-16k-walk-probe-result (probe boots only: piano-16k-walk-probe=1/2):
   // one ASCII line (verdict word, raw TCR before/after, TTBR0 before/after, PAR,
@@ -799,9 +792,9 @@ bool NativeRamBlock::start(IOService *provider)
     memcpy(&bytes, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
   }
   map->release();
-  // Boot memory belongs to the loader/kernel; never allocate or free it here.
+  // The loader owns the seed. Check every backing page, including the final partial page of a packed seed.
   if (!bytes || bytes > 0x80000000 || (physical & 4095) || (!packedInput && (bytes & 4095)) ||
-      physical < gPhysBase || bytes > gPhysSize || physical - gPhysBase > gPhysSize - bytes) return false;
+      !pianoram::bytesManaged(physical, bytes)) return false;
   memory = reinterpret_cast<uint8_t *>(ml_static_ptovirt(physical));
   if (!memory || !(gate = IOLockAlloc())) return false;
   uint64_t logical=bytes;

@@ -6,6 +6,7 @@
 #include <map>
 #include <vector>
 #include "../DirectDisk.h"
+#include "../../include/tests/PianoRamFixture.h"
 using namespace persist;
 struct Medium {                                         // a store of any size: only written blocks exist
   std::map<uint64_t, std::vector<uint8_t>> blocks;
@@ -34,6 +35,11 @@ struct Ops { uint8_t *allocate() { return (uint8_t *) calloc(1, 4096); } };
 struct Sha { static void init(CC_SHA256_CTX &c) { CC_SHA256_Init(&c); } static void update(CC_SHA256_CTX &c, const void *p, size_t n) { CC_SHA256_Update(&c, p, (CC_LONG) n); } static void fin(CC_SHA256_CTX &c, uint8_t *o) { CC_SHA256_Final(o, &c); } };
 
 int main() {
+  for (uint64_t pa : piano_ram_fixture::managed)
+    assert(pianoram::bytesManaged(pa, 4097, piano_ram_fixture::managedPage));
+  for (uint64_t pa : piano_ram_fixture::firmware)
+    assert(!pianoram::bytesManaged(pa, 4097, piano_ram_fixture::managedPage));
+  assert(!pianoram::bytesManaged(0x9edfffffull, 2, piano_ram_fixture::managedPage));
   const uint64_t logical = 64ULL << 30, pages = logical / 4096;           // 64 GiB, 16.7M pages
   std::map<uint64_t, uint8_t> seedPages = {{0, 0x11}, {1, 0x12}, {1000, 0x13}, {pages / 2, 0x14}, {pages - 1, 0x15}};
   auto blob = packed(logical, seedPages);

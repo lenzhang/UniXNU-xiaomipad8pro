@@ -345,12 +345,8 @@ showed `disk2s1: memory allocation error.` (3393 times) and `cluster_push() fail
   from the idle path).
 
 Now:
-- **The boot reservation.** The refill thread starts when the disk is set up, before the GPU and the desktop. It first takes
-  `data-volatile-reserve-mib` while memory and the kernel's ranges are unfragmented. The default is a sixth of the RAM XNU manages,
-  at most 2 GiB and the budget:
-  - 2048 MiB with DarwinBoot's 13 GiB window;
-  - 1365 MiB with today's 8 GiB (DarwinBoot caps the window; the tablet has 16 GB).
-  The two desktop sessions of 2026-11-12 peaked at 1080 and 1552 MiB held. A write under the reservation never waits for the system.
+- **On-demand growth.** The refill thread starts when the disk is set up and allocates pages as Data is written.
+  An explicit `data-volatile-reserve-mib` prefill is capped by the budget. A write under the prefill never waits for the system.
   Once it is complete: `NativeRamBlock: volatile: N MiB reserved at start in T ms (...)`. Its pages are wired RAM for the whole boot
   (desk-dev, 17:27-17:40, with 8 GiB: 5.8 GiB wired, 40 MB free, Data about 1.4 GiB, then WindowServer died on a GPU out-of-memory).
   Past the reservation the pool grows as Data is written. The allocators below protect those writes: the address range that ran out
@@ -380,8 +376,8 @@ Now:
 
 | Boot argument | Default | Meaning |
 |---|---|---|
-| `data-volatile-mib=N` | a quarter of the RAM XNU manages, within 256 MiB to 4 GiB: 2048 MiB with 8 GiB, about 3.3 GiB with the 13 GiB window | the budget (64 to 65536) |
-| `data-volatile-reserve-mib=N` | a sixth of the RAM XNU manages, at most 2 GiB and the budget | taken at start (0: none, the pool grows as Data is written, as before 2026-11-12) |
+| `data-volatile-mib=N` | a quarter of XNU's `max_mem`, within 256 MiB to 2 GiB | the budget (64 to 65536) |
+| `data-volatile-reserve-mib=N` | 0 | optional boot prefill, capped by the budget |
 | `data-volatile-unmap=0` | 1 | do not advertise unmap |
 
 **The budget and the sessions.** All of Data's written pages are wired RAM. A smaller budget does not make Data need less: it
