@@ -320,7 +320,9 @@ elif name == "ssh":
         assert session == boot_session() and (mode, pid) in (("prepare", ""), ("ready", "166"))
         if not state.get("login_window"):
             sys.exit(1)
-        if state.get("login_ax_trusted", True):
+        if state.get("login_ax_front_unavailable"):
+            print("ax_trusted=yes\nfocus_probe=front-app-unavailable ax=-25204")
+        elif state.get("login_ax_trusted", True):
             print("ax_trusted=yes")
             print("focus_probe=secure-focus-confirmed\nselected_login_account=yes\nfocused_password_field=yes")
         else:
