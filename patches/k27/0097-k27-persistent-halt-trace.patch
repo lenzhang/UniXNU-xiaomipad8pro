@@ -173,6 +173,19 @@ diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.c
  	if (gIOPlatform) {
  		// note that this will not necessarily halt or restart the system...
  		// Implementors of this function will check the type and take action accordingly
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -61,7 +61,8 @@ EXPORT_MD_LIST = \
+ 	mte.h \
+ 	mte_xnu.h \
+ 	x86_64_compat.h \
+-	sop.h
++	sop.h \
++	piano_halt_trace.h \
+ 
+ # These headers will be available with #include <arm64/header_file.h>
+ EXPORT_MD_DIR = arm64
 diff --git a/osfmk/arm64/halt_site.h b/osfmk/arm64/halt_site.h
 new file mode 100644
 --- /dev/null
