@@ -169,6 +169,9 @@ static void runTransportFailure(id<MTLDevice> device, bool inproc) {
 // path Foundation resolves regardless of a HOME override). Recorded before the first compile, checked after it: a new .reply
 // is this compile's own.
 static NSString *cacheDir() {
+    if (const char *path = getenv("NATIVE_METAL_SHARED_CACHE_DIR")) {
+        if (*path) return [@(path) stringByAppendingPathComponent:@"native-metal-shaders"];
+    }
     return [[@"/Users/" stringByAppendingString:NSUserName()] stringByAppendingPathComponent:@"Library/Caches/native-metal-shaders"];
 }
 static NSMutableSet *gCacheBefore;
