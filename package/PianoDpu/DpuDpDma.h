@@ -29,8 +29,11 @@ class DmaArena {
   template <class Clean>
   bool reserve(const smmu::Tables &primary, uint64_t *cpu, uint64_t pa, Clean clean)
   {
+    // The leaf storage: one physically contiguous run of managed pages (the predicate asks the kernel, PianoRam.h), its
+    // first and last page checked like VideoSmmu's validTableStorage, and the whole span under the probed DRAM top.
     if (ready() || !primary.cpu || !cpu || (pa & (kDmaPage - 1)) ||
-        pa < kXnuDramBase || pa > kXnuDramEnd - kDmaTableBytes ||
+        !pageManaged(pa) || !pageManaged(pa + kDmaTableBytes - kDmaPage) ||
+        !dramTop() || pa + kDmaTableBytes > dramTop() ||
         (pa < primary.pa + smmu::kTableBytes && primary.pa < pa + kDmaTableBytes))
       return false;
     auto *root = primary.page(smmu::kL2Page) + (kSlotBase >> 21);
@@ -49,7 +52,7 @@ class DmaArena {
   {
     if (!ready() || slot >= kSlotCount || owns(slot) || !pages || !count || count > kMaxPages) return false;
     for (unsigned i = 0; i < count; ++i)
-      if ((pages[i] & (kDmaPage - 1)) || pages[i] < kXnuDramBase || pages[i] > kXnuDramEnd - kDmaPage)
+      if ((pages[i] & (kDmaPage - 1)) || !pageManaged(pages[i]))
         return false;
     // The first and last PTE in every reservation are permanently invalid.
     auto *pte = first(slot);

@@ -6,6 +6,7 @@
 #include "DpuIdle.h"
 #include "DpuModeSwitch.h"
 #include "DpuFlip.h"
+#include "RamModel.h"   // the probed PA domain (IMPL-WP3): the model bound to DpuHw.h's hooks in main()
 #include "dpu_model.h"
 
 #include <cstdio>
@@ -856,6 +857,7 @@ static void displayActivityBurst()
 
 int main()
 {
+  pianodpu::testram::bind();   // the probed PA domain, before any page is offered to a window
   family();
   unarmedAndOff();
   idleLowBurstHigh();

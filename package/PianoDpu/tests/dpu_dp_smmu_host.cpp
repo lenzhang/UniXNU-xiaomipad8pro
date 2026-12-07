@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "DpuDpDma.h"
+#include "RamModel.h"   // the probed PA domain (IMPL-WP3): the model bound to DpuHw.h's hooks in main()
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -7,10 +8,10 @@
 namespace {
 using namespace pianodpu;
 using namespace pianodpu::dp;
-constexpr uint64_t rootPa = kXnuDramBase + 0x100000;
-constexpr uint64_t leavesPa = kXnuDramBase + 0x200000;
-constexpr uint64_t guardPa = kXnuDramBase + 0x300000;
-constexpr uint64_t framePa = kXnuDramBase + 0x400000;
+constexpr uint64_t rootPa = testram::kWindowStretch + 0x100000;
+constexpr uint64_t leavesPa = testram::kWindowStretch + 0x200000;
+constexpr uint64_t guardPa = testram::kWindowStretch + 0x300000;
+constexpr uint64_t framePa = testram::kWindowStretch + 0x400000;
 constexpr uint32_t cb = 0x23000;
 constexpr uint16_t asid = 0xa420;
 unsigned checks;
@@ -43,7 +44,7 @@ struct Fixture {
     const auto old = root;
     CHECK(!arena.reserve(primary, leaves.data(), rootPa, clean));
     CHECK(!arena.reserve(primary, leaves.data(), leavesPa + 1, clean));
-    CHECK(!arena.reserve(primary, leaves.data(), kXnuDramEnd - 4096, clean));
+    CHECK(!arena.reserve(primary, leaves.data(), testram::kWindowEnd - 4096, clean));
     auto &l2 = primary.page(smmu::kL2Page)[kSlotBase >> 21];
     l2 = 1;
     CHECK(!arena.reserve(primary, leaves.data(), leavesPa, clean) && l2 == 1);
@@ -128,18 +129,25 @@ void boundaries(smmu::Stage stage)
   CHECK(!f.arena.map(0, nullptr, 1, f.bank, asid, f));
   CHECK(!f.arena.map(0, pages.data(), 0, f.bank, asid, f));
   CHECK(!f.arena.map(0, pages.data(), kMaxPages + 1, f.bank, asid, f));
-  for (const uint64_t bad : {framePa + 1, uint64_t(kXnuDramBase - 4096), uint64_t(kXnuDramEnd)}) {
+  // Unaligned, below the window (a region1 hole) and at the probed top are refused; so is every firmware address.
+  for (const uint64_t bad : {framePa + 1, uint64_t(testram::kWindowStretch - 4096), uint64_t(testram::kWindowEnd)}) {
     pages.back() = bad;
     CHECK(!f.arena.map(0, pages.data(), kMaxPages, f.bank, asid, f));
   }
+  for (const uint64_t fw : testram::kFirmwarePages) {
+    pages.back() = fw;
+    CHECK(!f.arena.map(0, pages.data(), kMaxPages, f.bank, asid, f));
+  }
+  // The fixture pages of the WP3 row: adopted region0, region1 below the old window base, and the 24 GB top are accepted.
+  pages[0] = testram::kRegion0Page;
+  pages[1] = testram::kRegion1Page;
+  pages.back() = testram::kTopPage;
   CHECK(!f.arena.owns(0) && !f.cleans && !f.writes && !f.syncs);
-  pages[1] = 0xc00000000ull;
-  pages.back() = 0xe00000000ull - kDmaPage;
   f.expect(0, kMaxPages);
   CHECK(f.arena.map(0, pages.data(), unsigned(pages.size()), f.bank, asid, f));
   CHECK(!f.arena.map(0, pages.data(), 1, f.bank, asid, f));
   CHECK(!f.lookup(slotIova(0) - 1).ok);
-  CHECK(f.lookup(slotIova(0)).pa == framePa);
+  CHECK(f.lookup(slotIova(0)).pa == pages[0]);
   CHECK(f.lookup(slotIova(0) + kDmaPage).pa == pages[1]);
   CHECK(f.lookup(slotIova(0) + (kMaxPages - 1) * kDmaPage).pa == pages.back());
   CHECK(!f.lookup(slotIova(0) + kMaxPages * kDmaPage).ok);
@@ -165,7 +173,7 @@ void boundaries(smmu::Stage stage)
   f.expect(1, 1);
   f.timeout = true;
   CHECK(!f.arena.map(1, pages.data(), 1, f.bank, asid, f) && f.arena.owns(1));
-  CHECK(f.lookup(slotIova(1)).pa == framePa);
+  CHECK(f.lookup(slotIova(1)).pa == pages[0]);
   CHECK(!smmu::descWritable(stage, f.leaves[kSlotPages + 1]));
   CHECK(!f.lookup(slotIova(1) + kDmaPage).ok);
   f.timeout = false;
@@ -176,6 +184,7 @@ void boundaries(smmu::Stage stage)
 
 int main()
 {
+  testram::bind();   // the probed PA domain, before any page is offered to the arena
   boundaries(smmu::Stage::s1);
   boundaries(smmu::Stage::s2);
   std::printf("PianoDpu shared MDSS SMMU: %u checks, 0 failures\n", checks);

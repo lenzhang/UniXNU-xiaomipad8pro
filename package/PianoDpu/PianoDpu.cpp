@@ -41,6 +41,7 @@
 #include "DpuDpKernel.h"
 #include "PianoDpuFlipClient.h"
 #include "../include/PianoDpDisplay.h"
+#include <PianoRam.h>   // the PA domain: piano_ram_page_managed, gDramBase/gDramSize (IMPL-WP3)
 
 using namespace pianodpu;
 
@@ -60,7 +61,13 @@ volatile int32_t piano_dpu_stage = 0;
 extern volatile uint32_t sm8750_gcc_vote_owner;
 }
 
+// The probed DRAM (PianoRam.h): its top is what the SMMU output-size gates must reach (gDramBase + gDramSize, arm_init).
+extern "C" uint64_t gDramBase, gDramSize;
+
 namespace {
+
+// The probed DRAM top for DpuHw.h's gate hook, bound in start() below.
+uint64_t dpuDramTop() { return gDramBase + gDramSize; }
 
 struct Args {
   uint32_t level, smmu, measure, delay, repeat, samples, ahbVote;
@@ -585,6 +592,11 @@ IOService *PianoDpu::probe(IOService *provider, SInt32 *score)
 bool PianoDpu::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  // The PA domain (PianoRam.h): the kernel's answers bound to DpuHw.h once, before the survey's thread, the DP arena or any flip.
+  pianodpu::pageManagedHook = pianoram::pageManaged;
+  pianodpu::dramTopHook = dpuDramTop;
+  note("dpu: memory domain: managed pages by piano_ram_page_managed, DRAM top %#llx (probed)",
+       (unsigned long long)pianodpu::dramTop());
   note("start: piano-dpu=%u smmu=%u measure=%u ms delay=%u repeat=%u samples=%u (MDSS %#llx, DPU %#llx, DSI %#llx/%#llx)", gArgs.level,
        gArgs.smmu, gArgs.measure, gArgs.delay, gArgs.repeat, gArgs.samples, (unsigned long long)kMdss, (unsigned long long)kMdp,
        (unsigned long long)kDsi[0], (unsigned long long)kDsi[1]);

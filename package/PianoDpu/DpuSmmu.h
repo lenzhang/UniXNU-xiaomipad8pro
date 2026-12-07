@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "DpuSurvey.h"
+#include "../include/PianoRam.h"   // the PA domain: the probed top for the output-size gate (IMPL-WP3)
 
 namespace pianodpu {
 namespace smmu {
@@ -130,8 +131,9 @@ void buildTables(Tables &t, Clean clean)
   clean(t.cpu, size_t(kTableBytes));
 }
 
-// A slot's pages: count 4 KiB physical pages (each 4 KiB aligned, inside XNU's RAM), then the guard pages, read-only; the rest of
-// the slot invalid. False (the slot left invalid) when they do not fit or a page is unfit.
+// A slot's pages: count 4 KiB physical pages (each 4 KiB aligned, a page the kernel manages: pageManaged, PianoRam.h over
+// the k27 0136 KPI), then the guard pages, read-only; the rest of the slot invalid. False (the slot left invalid) when
+// they do not fit or a page is unfit.
 template <class Clean>
 bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, Clean clean, const char **why)
 {
@@ -140,11 +142,11 @@ bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, ui
     return false;
   }
   for (unsigned i = 0; i < count; ++i)
-    if ((pages[i] & 0xfffu) || pages[i] < kXnuDramBase || pages[i] >= kXnuDramEnd) {
-      *why = "a page outside XNU's RAM or not 4 KiB aligned";
+    if ((pages[i] & 0xfffu) || !pageManaged(pages[i])) {
+      *why = "a page the kernel does not manage or not 4 KiB aligned";
       return false;
     }
-  if ((guardPa & 0x3fffu) || guardPa < kXnuDramBase || guardPa >= kXnuDramEnd) {
+  if ((guardPa & 0x3fffu) || !pageManaged(guardPa)) {
     *why = "the guard page";
     return false;
   }
@@ -249,13 +251,11 @@ inline BankPlan planBank(const SmmuSurvey &s, uint32_t idr0, uint32_t idr2, bool
     return p;
   }
   const unsigned oas = idr2Oas(idr2);
-  if (oas < 1) {
-    p.why = "the SMMU's output size is 32 bits: XNU's RAM (and the tables) lie above 4 GiB";
-    return p;
-  }
   p.pasize = oas > 5 ? 5 : oas;
-  if ((kXnuDramEnd - 1) >> kPaBits[p.pasize]) {
-    p.why = "the output size does not cover XNU's RAM";
+  // One gate (PianoRam.h PaGate): the output size must reach every page we may hand it, the probed DRAM top
+  // (gDramBase + gDramSize bound by the kext at start), never a window constant; a 32-bit output is refused by it too.
+  if (const char *why = pianoram::gateWhy(pianoram::PaGate{dramTop()}, kPaBits[p.pasize])) {
+    p.why = why;
     return p;
   }
   if ((e->bank.sctlr & kSctlrM) && !identityVerified) {

@@ -48,6 +48,7 @@
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include <vm/memory_types.h>
+#include "../include/PianoRam.h"   // the PA domain: piano_ram_page_managed (IMPL-WP3); after the mach headers (ppnum_t)
 #include "DpuFlip.h"
 #include "DpuFlipKernel.h"
 #include "DpuDpKernel.h"
@@ -55,9 +56,7 @@
 
 extern "C" task_t kernel_task;
 extern "C" volatile int32_t piano_dpu_stage;
-extern "C" uint64_t gPhysBase, gPhysSize;
 extern "C" vm_offset_t phystokv_range(uint64_t pa, vm_size_t *length);
-extern "C" boolean_t pmap_valid_page(ppnum_t pn);
 extern "C" unsigned pmap_cache_attributes(ppnum_t pn);
 
 class IOSurface;
@@ -281,11 +280,11 @@ struct Cookie {
   unsigned references = 1;   // window, plus any in-flight readouts
 };
 
+// A page the kernel manages (piano_ram_page_managed, PianoRam.h), never compared with the fixed window or gPhysBase/gPhysSize:
+// the probed domain is region1 with the firmware's holes excluded plus the adopted pages of region0 (IMPL-WP3).
 bool aperturePage(uint64_t pa)
 {
-  return page_size == 4096 && !(pa & 4095) && pa >= gPhysBase &&
-         gPhysSize >= 4096 && pa - gPhysBase <= gPhysSize - 4096 &&
-         pmap_valid_page(ppnum_t(pa >> 12));
+  return page_size == 4096 && !(pa & 4095) && pageManaged(pa);
 }
 
 // The 4 KiB pages of md (at most max); false with why when a segment is not 4 KiB aligned or there are too many.

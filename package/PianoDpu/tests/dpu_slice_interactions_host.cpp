@@ -5,6 +5,7 @@
 #include "DpuFlip.h"
 #include "DpuModeSwitch.h"
 #include "DpuNightShift.h"
+#include "RamModel.h"   // the probed PA domain (IMPL-WP3): the model bound to DpuHw.h's hooks in main()
 #include "DpuPanel.h"
 #include "DpuSliceArgs.h"
 #include "DpuSnapshot.h"
@@ -804,6 +805,7 @@ void testDailyCombo(unsigned hz, bool switchFrom60, bool failReadback)
 
 int main()
 {
+  pianodpu::testram::bind();   // the probed PA domain, before any page is offered to a window
   testStartup();
   testFixedPanel();
   testDynamicStartup();

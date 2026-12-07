@@ -5,6 +5,7 @@
 #include "DpuBandwidth.h"
 #include "DpuFlip.h"
 #include "DpuNightShift.h"
+#include "RamModel.h"   // the probed PA domain (IMPL-WP3): the model bound to DpuHw.h's hooks in main()
 #include "dpu_model.h"
 
 #include <cstdlib>
@@ -746,6 +747,7 @@ void runtimePccProof()
 
 int main()
 {
+  pianodpu::testram::bind();   // the probed PA domain, before any page is offered to a window
   allPairs();
   repeatedSwitches();
   refusals();

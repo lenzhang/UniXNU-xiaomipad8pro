@@ -30,12 +30,23 @@ constexpr uint32_t kTlmmStride = 0x1000;
 constexpr unsigned kPanelIdGpio = 100;        // DT panel id-gpios: low = p81 42-02-0a, high = p81 35-02-0b (panel nt36532_variants)
 
 // The GOP / splash framebuffer the boot loader left scanning out (DT splash_region@fc800000 no-map, chosen/framebuffer
-// x8r8g8b8 3200x2136 stride 0x3200; NativeGopDisplay's PE_state.video).
+// x8r8g8b8 3200x2136 stride 0x3200; NativeGopDisplay's PE_state.video). This stays a fixed address because it is the
+// firmware's own carve-out, never XNU's memory: pianoram::firmwareRange() names it (splash_region, FwSplash).
 constexpr uint64_t kSplash = 0xfc800000, kSplashBytes = 0x2b00000;
 constexpr uint32_t kPanelWidth = 3200, kPanelHeight = 2136, kSplashStride = 12800;
-// XNU's DRAM window (up to 21 GiB on the 24 GB SKU): every IOSurface lives above 4 GiB, so a 32-bit DPU fetch
-// address (below) can reach a surface only through an SMMU translation.
-constexpr uint64_t kXnuDramBase = 0x8c0000000ull, kXnuDramEnd = 0xe00000000ull;
+// The memory XNU manages is probed at every boot (DarwinBoot 0006, k27 0130-0138; package/include/PianoRam.h, IMPL-WP3):
+// region1 is one window from 0x880000000 with the firmware's holes excluded, the free DRAM of region0 below 4 GiB is adopted
+// page by page, and a unit never seen before brings another size. Every IOSurface is managed memory, so a 32-bit DPU fetch
+// address can reach a surface only through an SMMU translation; whether a page may be handed to hardware is the kernel's
+// question (piano_ram_page_managed), never a window compare.
+// The kext binds these hooks once at start (PianoDpu.cpp: pianoram::pageManaged, gDramBase + gDramSize); a host test binds
+// a model of a unit (tests/RamModel.h). Unbound: every page is refused and the DRAM top is 0, so every gate refuses too.
+using PageManaged = bool (*)(uint64_t pa);
+inline PageManaged pageManagedHook = nullptr;
+inline bool pageManaged(uint64_t pa) { return !(pa & 4095) && pageManagedHook && pageManagedHook(pa); }
+using DramTop = uint64_t (*)();
+inline DramTop dramTopHook = nullptr;
+inline uint64_t dramTop() { return dramTopHook ? dramTopHook() : 0; }
 
 // The DPU's SMMU streams: DT iommus = <&apps_smmu 0x800 0x2> (so 0x800 and 0x802); the stock overlay adds 0x801 (secure bank).
 constexpr uint16_t kStreamDpu = 0x800, kStreamDpuMask = 0x2, kStreamDpuSecure = 0x801;

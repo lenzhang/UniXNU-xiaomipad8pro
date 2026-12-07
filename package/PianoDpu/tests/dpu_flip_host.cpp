@@ -28,6 +28,7 @@
 #include <vector>
 #include "DpuFlip.h"
 #include "DpuSliceArgs.h"
+#include "RamModel.h"   // the probed PA domain (IMPL-WP3): the model bound to DpuHw.h's hooks in main()
 #include "../../NativeGopDisplay/GopDirectScanout.h"
 #include "prepare_model.h"
 
@@ -441,8 +442,8 @@ struct HostHw {
   uint32_t gen = 0, armed = 0, sticky = 0;
   std::vector<std::string> notes;
   bool verbose = false, allocFails = false;
-  FakeSurface testBuf{0x900000000ull, 2136ull * 12800};
-  FakeSurface testGlyph{kXnuDramBase + 0x8000000, 65536};
+  FakeSurface testBuf{0x900000000ull, 2136ull * 12800};   // region1 below the old window base: managed
+  FakeSurface testGlyph{testram::kTopPage, 65536};        // the 24 GB top fixture page: managed
   int liveCookies = 0;
   unsigned readOnlyPrepares = 0;
   pianodisplay::Fence producer{2, (1ull << 63) | (1ull << 32), 0, 42, 42};
@@ -745,10 +746,12 @@ static void testTables()
     sm::unmapSlot(t, 1, [&](const void *p, size_t n) { ram.clean(p, n); });
     sm::unmapSlot(t, 2, [&](const void *p, size_t n) { ram.clean(p, n); });
     CHECK(ram.coherent() && !sm::lookup(t, sm::slotIova(1)).ok);
-    // Refusals: outside XNU's RAM, unaligned, too many, a bad guard.
-    uint64_t upper[] = {0xc00000000ull, 0xe00000000ull - 4096};
-    for (uint64_t bad : {kXnuDramBase - 4096, kXnuDramEnd, uint64_t(0x8d0000800ull)})
+    // Refusals: a page the kernel does not manage, unaligned, too many, a bad guard.
+    uint64_t upper[] = {0xc00000000ull, testram::kTopPage};   // window pages, up to the 24 GB fixture page: accepted
+    for (uint64_t bad : {uint64_t(testram::kWindowStretch - 4096), uint64_t(testram::kWindowEnd), uint64_t(0x8d0000800ull)})
       CHECK(!sm::mapSlot(t, 0, &bad, 1, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+    for (uint64_t fw : testram::kFirmwarePages)   // the video/cdsp/splash carve-outs, the holes, the gap, the top
+      CHECK(!sm::mapSlot(t, 0, &fw, 1, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
     CHECK(sm::mapSlot(t, 0, upper, 2, 0x8c2000000ull, [&](const void *p, size_t n) { ram.clean(p, n); }, &why));
     CHECK(sm::lookup(t, sm::slotIova(0)).pa == upper[0]);
     CHECK(sm::lookup(t, sm::slotIova(0) + 4096).pa == upper[1]);
@@ -2338,7 +2341,7 @@ static void testCursorGeometry()
   Rig r;
   CHECK(readyCursor(r));
   r.f.sharedContext = r.hw.sharedSmmu = true;
-  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536), alt(kXnuDramBase + 0x7000000, 65536);
+  FakeSurface glyph(testram::kRegion1Page, 65536), alt(testram::kWindowStretch + 0x7000000, 65536);   // region1 below the old base: managed
   struct Case {
     int32_t x, y;
     overlay::Rect src, dst;
@@ -2419,9 +2422,9 @@ static void testCursorFrameOrder()
   using R = PianoDpuCursorResult;
   Rig r;
   CHECK(readyCursor(r));
-  FakeSurface a(kXnuDramBase + 0x2000000, kPanelHeight * kSplashStride);
-  FakeSurface b(kXnuDramBase + 0x4000000, kPanelHeight * kSplashStride);
-  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
+  FakeSurface a(testram::kRegion1Page, kPanelHeight * kSplashStride);   // region1 below the old base: managed
+  FakeSurface b(testram::kRegion0Page, kPanelHeight * kSplashStride);   // adopted region0 page: managed
+  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
   auto show = cursorReq(&glyph, 1560);
   auto hide = cursorReq(nullptr);
   show.frame = req(&a);
@@ -2457,7 +2460,7 @@ static void testCursorRefusals()
   for (auto reason : reasons) {
     Rig r;
     CHECK(readyCursor(r));
-    FakeSurface glyph(kXnuDramBase + 0x6000000, 65536), alt(kXnuDramBase + 0x7000000, 65536);
+    FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536), alt(testram::kWindowStretch + 0x7000000, 65536);
     auto show = cursorReq(&glyph), next = cursorReq(&alt, 1701);
     CHECK(r.f.requestCursor(show) == R::shown);
     const auto flushes = r.dpu.flushWrites;
@@ -2788,7 +2791,7 @@ static void testCursorDpLease()
   using R = PianoDpuCursorResult;
   Rig r;
   CHECK(readyCursor(r));
-  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536), alt(kXnuDramBase + 0x7000000, 65536);
+  FakeSurface glyph(testram::kRegion0Page, 65536), alt(testram::kRegion1Page, 65536);   // adopted region0 and region1 pages: managed
   auto show = cursorReq(&glyph), next = cursorReq(&alt, 1701);
   CHECK(r.f.requestCursor(show) == R::shown);
   static bool held = true;
@@ -2827,7 +2830,7 @@ static void testCursorLifecycle()
         r.hw.said("step 5: DMA4 x=3136 latched fsr=00000000 underrun=00000000"));
   checkCursorStage(r, false);
   CHECK(!r.hw.testGlyph.refs && !r.hw.liveCookies);
-  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
+  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
   auto show = cursorReq(&glyph);
   // The panel and mode workers use clearCursor under the timing lock.
   for (unsigned transition = 0; transition < 2; ++transition) {
@@ -2856,7 +2859,7 @@ static void testCursorUnconfirmedRetirement()
   using R = PianoDpuCursorResult;
   Rig r;
   CHECK(readyCursor(r));
-  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
+  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
   auto show = cursorReq(&glyph);
   // One mixer rejects the initial selector. The other may have accepted it.
   r.dpu.ignoredWrite = cursorStagePa(1) + kLmFgSrcSel;
@@ -2877,6 +2880,7 @@ static void testCursorUnconfirmedRetirement()
 
 int main(int argc, char **argv)
 {
+  testram::bind();   // the probed PA domain, before any page is offered to a window
   if (argc > 1) {   // dpu_flip_host N: step N against the model, its log lines as the kernel prints them (docs/drivers/dpu.md §8)
     Rig r;
     r.hw.verbose = true;
