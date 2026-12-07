@@ -194,6 +194,9 @@ struct Session {
   // an aerials decoder created behind a player is admitted without a worker until its first dfrm.
   contract::FormatReport admittedFormat;
   Session *successor=nullptr;
+  // Aerials +dec arriving while successor is a cross-client player (or an earlier aerials
+  // successor) waits here. It is answered after CLOSE and published by the next selector.
+  Session *plusDecNext=nullptr;
   uint64_t handoffRequest=0;
   bool admissionCounted=false, retireWanted=false, leasePending=false, yieldWanted=false;
   // Parking (piano_video_vt_park_ms): the last accepted picture, and whether the session gave its native lease up while
@@ -1244,6 +1247,7 @@ void destroy(Session *s){
   if(!s)return;
   Session *successor=s->successor&&s->successor->client==s->client?s->successor:nullptr;
   if(successor)s->successor=nullptr;
+  Session *plusDecNext=s->plusDecNext;s->plusDecNext=nullptr;
   teardown(s);
   if(IOLock *registry=holderRegistryLock()){
     IOLockLock(registry);clearNativeHolder(s);IOLockUnlock(registry);
@@ -1255,6 +1259,7 @@ void destroy(Session *s){
   }
   IOLockFree(s->lock);delete s;
   if(successor)destroy(successor);
+  if(plusDecNext)destroy(plusDecNext);
 }
 // The transport serializes selectors and client close. Keep a retired decoder
 // attached until its worker releases the IOSurface and exclusive native lease.
@@ -1263,8 +1268,12 @@ void reapAbandonedDecoder(Client *c){
   IOLockLock(s->lock);
   const bool retired=s->parked&&!s->workerRunning;
   const bool done=!s->workerRunning&&!s->yieldWanted&&(retired||s->abandoning);
-  Session *next=done&&s->successor&&s->successor->client==c?s->successor:nullptr;
-  if(next)s->successor=nullptr;
+  Session *next=nullptr,*superseded=nullptr;
+  if(done&&s->plusDecNext&&s->plusDecNext->client==c){
+    // The newest already-admitted +dec supersedes an unpublished same-client successor.
+    next=s->plusDecNext;s->plusDecNext=nullptr;
+    if(s->successor&&s->successor->client==c){superseded=s->successor;s->successor=nullptr;}
+  }else if(done&&s->successor&&s->successor->client==c){next=s->successor;s->successor=nullptr;}
   IOLockUnlock(s->lock);
   if(!done)return;
   c->session=nullptr;
@@ -1272,6 +1281,7 @@ void reapAbandonedDecoder(Client *c){
     unsigned slot=0;while(slot<Client::Parked&&c->parked[slot])++slot;
     if(slot<Client::Parked)c->parked[slot]=s;else destroy(s);
   }else destroy(s);
+  if(superseded)destroy(superseded);
   if(next){
     IOLockLock(next->lock);const bool abandoned=next->abandoning;IOLockUnlock(next->lock);
     if(abandoned)destroy(next);else c->session=next;
@@ -1604,22 +1614,27 @@ int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
   return replied?0:kDecodeError;
 }
 // Called by the retiring holder's worker with its session lock held, after CLOSE released the core.
+void answerAerialsPlusDec(Session *next,int handoffError){
+  if(handoffError){
+    Header h;h.type=cc("+dec");h.request=next->handoffRequest;memcpy(h.uuid,next->uuid,16);
+    next->client->recordDecline();status(next->client,h,kUnsupported);fenceAbandoned(next);
+  }else decoderAccept(next,next->handoffRequest);
+}
 void completeLeaseHandoff(Session *s){
   if(!s->retireWanted)return;
   s->parked=true;++gVt.parked;
-  Session *next=s->successor;if(!next)return;
+  Session *next=s->successor,*plus=s->plusDecNext;if(!next&&!plus)return;
   // A picture error stops the old session, but native_close has already recovered the lease.
   // Only a failed CLOSE poisons the core and refuses the waiting decoder.
   const int handoffError=s->closeError;
-  if(next->client==s->client){
-    if(handoffError){
-      Header h;h.type=cc("+dec");h.request=next->handoffRequest;memcpy(h.uuid,next->uuid,16);
-      next->client->recordDecline();status(next->client,h,kUnsupported);fenceAbandoned(next);
-    }else decoderAccept(next,next->handoffRequest);
-    IOLog("PianoVideoVT row66 share: aerials +dec handoff closed session %u status %d; successor admitted %u\n",
-      s->leased,handoffError,unsigned(!handoffError&&!next->abandoning));
+  if(next&&next->client==s->client){
+    answerAerialsPlusDec(next,handoffError);
+    if(plus)answerAerialsPlusDec(plus,handoffError);
+    IOLog("PianoVideoVT row66 share: aerials +dec handoff closed session %u status %d; successor admitted %u queued-plus %u\n",
+      s->leased,handoffError,unsigned(!handoffError&&!next->abandoning),unsigned(plus!=nullptr));
     return;
   }
+  if(!next){if(plus)answerAerialsPlusDec(plus,handoffError);return;}
   s->successor=nullptr;
   Header h;h.type=cc("dsta");h.request=next->handoffRequest;memcpy(h.uuid,next->uuid,16);
   IOLockLock(next->lock);const bool abandoned=next->abandoning;IOLockUnlock(next->lock);
@@ -1628,6 +1643,7 @@ void completeLeaseHandoff(Session *s){
     else startNative(next,h,false,true);
   }else clearNativeHolder(next);
   IOLockLock(next->lock);next->yieldWanted=false;IOLockWakeup(next->lock,&next->yieldWanted,false);IOLockUnlock(next->lock);
+  if(plus)answerAerialsPlusDec(plus,handoffError);
   IOLog("PianoVideoVT row66 share: player dsta completed after aerials close session %u status %d\n",s->leased,handoffError);
 }
 int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
@@ -2092,20 +2108,36 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     }
     // A new decoder may reuse a parked predecessor's UUID: that one is gone for the client.
     {unsigned slot=0;if(Session *old=parkedSession(c,h.uuid,&slot)){c->parked[slot]=nullptr;destroy(old);}}
-    const bool free=retireForNewDecoder(c);
+    bool free=retireForNewDecoder(c);
     const bool validNew=haveCodec&&codecAdmitted(uint32_t(codec))&&
       !(c->encoderSession&&!memcmp(c->encoderSession->uuid,h.uuid,16));
+    if(!free&&c->session&&aerialsClient(c)&&validNew){
+      // retireForNewDecoder may have blocked while the worker published a handoff.
+      // Reap again, then replace any admitted session that never acquired a core or worker.
+      reapAbandonedDecoder(c);free=!c->session;
+      if(!free){
+        Session *pending=c->session;
+        IOLockLock(pending->lock);
+        const bool coreLess=!pending->started&&!pending->workerRunning&&!pending->yieldWanted&&!pending->native;
+        IOLockUnlock(pending->lock);
+        if(coreLess){c->session=nullptr;destroy(pending);free=true;}
+      }
+    }
     if(!free&&c->session&&aerialsClient(c)&&validNew){
       Session *predecessor=c->session;
       IOLockLock(predecessor->lock);
       const bool healthy=predecessor->started&&predecessor->workerRunning&&!predecessor->stopping&&
-        !predecessor->invalidating&&!predecessor->firstError&&!predecessor->successor;
-      if(healthy){
+        !predecessor->invalidating&&!predecessor->firstError&&!predecessor->successor&&!predecessor->plusDecNext;
+      const bool retiring=predecessor->retireWanted&&predecessor->workerRunning&&!predecessor->plusDecNext;
+      if(healthy||retiring){
         Session *next=newDecoderSession(c,uint32_t(codec),h.uuid);
         if(next){
-          next->handoffRequest=h.request;predecessor->successor=next;predecessor->retireWanted=true;++gVt.handoffs;
-          IOLog("PianoVideoVT row66 share: +dec pid %d deferred behind aerials session %u; current picture settles, software-decode 0\n",
-            c->pid,predecessor->native);
+          next->handoffRequest=h.request;
+          if(healthy){predecessor->successor=next;predecessor->retireWanted=true;}
+          else predecessor->plusDecNext=next;   // successor already names the player or an earlier aerials +dec
+          ++gVt.handoffs;
+          IOLog("PianoVideoVT row66 share: +dec pid %d deferred behind aerials session %u; current picture settles, retire-queued %u, software-decode 0\n",
+            c->pid,predecessor->native,unsigned(retiring));
           IOLockUnlock(predecessor->lock);IOLockUnlock(c->lock);piano_video_native_wake();return 0;
         }
       }

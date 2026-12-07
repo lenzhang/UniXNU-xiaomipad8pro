@@ -1995,6 +1995,12 @@ static int replyStatus(const Harness &h) {
   assert(paramS32(reply.data(),uint32_t(reply.size()),cc(",err"),error));
   return error;
 }
+static void dropWireType(Harness &h,uint32_t type){
+  std::lock_guard<std::mutex> l(h.queueMutex);
+  h.messages.erase(std::remove_if(h.messages.begin(),h.messages.end(),[&](const auto &m){
+    Header header;return vtwire::header(m.data(),uint32_t(m.size()),header)&&header.type==type;
+  }),h.messages.end());
+}
 
 // Row 66 (REA-row66-keep-hwdecode): WallpaperAerialsExtension releases its VTDecompressionSession without an
 // Invalidate while asynchronous frames are tracked; Apple's paravirtualized decoder then re-enters its storage lock
@@ -2244,6 +2250,82 @@ static void aerialsBusyPlusDecCase(){
   std::puts("Row 66 busy +dec PASS: no refusal, current Main10 picture ACKs before CLOSE, deferred status 0, successor published");
 }
 
+static void aerialsPendingPlusDecCase(){
+  const hevcfixture::Vui rate{.scale=240,.ticks=1};
+  const hevcfixture::Fixture aerial(10,true,3840,2160,183,0,4,&rate,nullptr,0,false,6);
+  native.reset();piano_video_vt_park_ms=0;piano_video_vt_retire_wait_ms=0;wideHeld=true;pianovideo::decodeHevcL61=1;
+  Harness player(false);std::strcpy(player.client->name,"QuickTime");
+  assert(!player.createDecoder(cc("avc1"))&&replyStatus(player)==0&&!player.startDecoder()&&replyStatus(player)==0);
+  Session *playerSession=player.session();
+  Harness wallpaper(false);std::strcpy(wallpaper.client->name,"WallpaperAerials");
+  assert(!wallpaper.createDecoder(cc("hvc1"))&&replyStatus(wallpaper)==0);
+  Session *waiting=wallpaper.session();
+  assert(!wallpaper.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true)&&replyStatus(wallpaper)==0);
+  assert(waiting->leasePending&&!waiting->started&&!waiting->workerRunning&&nativeHolder()==playerSession&&
+    waiting->config.s.maxDpb==6&&waiting->config.s.maxReorder==4&&waiting->config.depth==10);
+  ++wallpaper.epoch;
+  assert(!wallpaper.createDecoder(cc("hvc1"))&&replyStatus(wallpaper)==0);
+  Session *replacement=wallpaper.session();
+  assert(replacement&&replacement!=waiting&&!replacement->started&&!replacement->workerRunning);
+  assert(!wallpaper.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true)&&replyStatus(wallpaper)==0);
+  assert(replacement->leasePending&&nativeHolder()==playerSession&&replacement->config.s.maxDpb==6&&replacement->config.s.maxReorder==4);
+  dropWireType(player,cc("Dpba"));player.invalidating=true;player.requestType(cc("dinv"),150);
+  while(!player.dinvReplies)player.pump();player.workerThread.join();player.requestType(cc("-dec"),151);
+  wallpaper.requestType(cc("-dec"),152);assert(!wallpaper.client->session);
+  wideHeld=false;pianovideo::decodeHevcL61=0;native.reset();
+  std::puts("Row 66 pending +dec PASS: replacement retires the core-less waiter and remains native lease-pending");
+}
+
+static void aerialsMidRetirePlusDecCase(){
+  const hevcfixture::Vui rate{.scale=240,.ticks=1};
+  const hevcfixture::Fixture aerial(10,true,3840,2160,183,0,4,&rate,nullptr,0,false,6);
+  const auto au=avcfixture::lengthPrefixed({aerial.slice()});
+  const auto hasReply=[](Harness &h,uint32_t type){
+    std::lock_guard<std::mutex> l(h.queueMutex);
+    for(const auto &m:h.messages){Header header;if(vtwire::header(m.data(),uint32_t(m.size()),header)&&
+      header.type==type&&(header.flags&FlagReply))return true;}
+    return false;
+  };
+  const auto until=[](auto ready){const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    while(!ready()){assert(std::chrono::steady_clock::now()<end);std::this_thread::sleep_for(std::chrono::milliseconds(1));}};
+  native.reset();native.submitLimit=1000;native.copyNoShow=true;
+  piano_video_vt_park_ms=0;piano_video_vt_retire_wait_ms=0;wideHeld=true;pianovideo::decodeHevcL61=1;
+  Harness wallpaper(false);std::strcpy(wallpaper.client->name,"WallpaperAerials");
+  assert(!wallpaper.createDecoder(cc("hvc1"))&&replyStatus(wallpaper)==0);
+  Session *holder=wallpaper.session();
+  assert(!wallpaper.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true)&&replyStatus(wallpaper)==0);
+  assert(holder->config.s.maxDpb==6&&holder->config.s.maxReorder==4&&holder->config.depth==10);
+  wallpaper.messages.clear();assert(!wallpaper.submitLargeFrame(holder->uuid,wallpaper.token(1),1,au,9));
+  std::vector<uint8_t> wire;
+  {std::unique_lock<std::mutex> l(wallpaper.queueMutex);
+   assert(wallpaper.cv.wait_for(l,std::chrono::seconds(3),[&]{return !wallpaper.messages.empty();}));
+   wire=std::move(wallpaper.messages.front());wallpaper.messages.pop_front();}
+  Header held;assert(vtwire::header(wire.data(),uint32_t(wire.size()),held)&&held.type==cc("Demt"));
+  assert(wallpaper.pending==1&&wallpaper.completions[wallpaper.token(1)]++==0);--wallpaper.pending;++wallpaper.empties;
+  Harness player(false);std::strcpy(player.client->name,"QuickTime");
+  assert(!player.createDecoder(cc("avc1"))&&replyStatus(player)==0);player.messages.clear();
+  Session *playerSession=player.session();assert(!player.startDecoder()&&!hasReply(player,cc("dsta")));
+  assert(holder->retireWanted&&holder->successor==playerSession&&holder->workerRunning);
+  ++wallpaper.epoch;assert(!wallpaper.createDecoder(cc("hvc1")));
+  {std::lock_guard<std::mutex> l(wallpaper.queueMutex);assert(wallpaper.messages.empty());}   // deferred, never -12910
+  assert(!wallpaper.acknowledge(held));wallpaper.workerThread.join();
+  until([&]{return hasReply(wallpaper,cc("+dec"))&&hasReply(player,cc("dsta"));});
+  assert(replyStatus(wallpaper)==0&&replyStatus(player)==0&&holder->closeError==0);
+  wallpaper.codecQuery(cc("hvc1"));   // publish the aerial waiter queued beside the cross-client player successor
+  Session *waiting=wallpaper.session();
+  assert(waiting&&waiting!=holder&&waiting!=playerSession&&!waiting->started&&wallpaper.client->parked[0]==holder);
+  assert(!wallpaper.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true)&&replyStatus(wallpaper)==0);
+  assert(waiting->leasePending&&nativeHolder()==playerSession&&waiting->config.s.maxDpb==6&&waiting->config.s.maxReorder==4);
+  dropWireType(player,cc("Dpba"));player.invalidating=true;player.requestType(cc("dinv"),160);
+  while(!player.dinvReplies)player.pump();
+  until([&]{IOLockLock(playerSession->lock);const bool running=playerSession->workerRunning;IOLockUnlock(playerSession->lock);return !running;});
+  player.requestType(cc("-dec"),161);wallpaper.requestType(cc("-dec"),162);
+  uint8_t b[128];Writer w(b,sizeof b);w.header(cc("-dec"),FlagRequest,holder->uuid,163);
+  assert(!wallpaper.ingress(w,b)&&!wallpaper.client->parked[0]);
+  wideHeld=false;pianovideo::decodeHevcL61=0;native.copyNoShow=false;native.reset();
+  std::puts("Row 66 mid-retire +dec PASS: aerial queues beside player handoff, admits 0, then waits lease-pending");
+}
+
 static void holderLifetimeCase(){
   // Stop a player selector after it has loaded the aerials holder but before it locks that holder.
   // Closing the aerial must not free the session until the selector's holder section is over.
@@ -2418,7 +2500,7 @@ static void yieldAndReturnCase(){
 
   // Closing the player frees the core. The waiting aerial's first real Main10 AU opens native and is submitted;
   // its parked predecessor stays out of the way.
-  player.invalidating=true;player.requestType(cc("dinv"),160);
+  dropWireType(player,cc("Dpba"));player.invalidating=true;player.requestType(cc("dinv"),160);
   while(!player.dinvReplies)player.pump();
   until([&]{IOLockLock(playerSession->lock);const bool running=playerSession->workerRunning;IOLockUnlock(playerSession->lock);return !running;});
   assert(player.dinvStatus==0&&!nativeHolder());
@@ -3015,6 +3097,8 @@ int main(int argc,char **argv){
     pipelineGolden(argv[2],argv[3]);
     return 0;
   }
+  if(argc==2&&!std::strcmp(argv[1],"row66-pending-plus-dec")){aerialsPendingPlusDecCase();return 0;}
+  if(argc==2&&!std::strcmp(argv[1],"row66-retire-plus-dec")){aerialsMidRetirePlusDecCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"row66-holder-lifetime")){holderLifetimeCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"row66-recovered-close")){recoveredCloseHandoffCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"serial")){serialSwitchCase();return 0;}
@@ -3078,6 +3162,8 @@ int main(int argc,char **argv){
   }
   aerialsSynchronousCase();
   aerialsBusyPlusDecCase();
+  aerialsPendingPlusDecCase();
+  aerialsMidRetirePlusDecCase();
   holderLifetimeCase();
   recoveredCloseHandoffCase();
   yieldAndReturnCase();
