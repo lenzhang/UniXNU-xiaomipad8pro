@@ -22,7 +22,8 @@ PATCHES = ROOT / 'patches/k27'
 OPT_IN = 'piano-long-boot-args=1'
 USB_SHELL = 'piano-usb-shell=1'
 SELECTOR = 'piano-boot-args=ram'
-SMP = 'sheng-smp=1'
+SMP = ('sheng-smp=1', 'smp=1')
+SMP_TEXT = ' '.join(SMP)
 PREFIX = (OPT_IN, 'data-persist=0', 'native-ufs-root=1', 'probe=' + 'x' * 850)
 
 
@@ -47,7 +48,7 @@ def sized_tail(size):
     tail = ['piano-power-b4pd=0', 'piano-gpu-tier=0']
     if size > 1024:
         tail += [f'piano-probe-{i:02d}=' + 'x' * 50 for i in range(44)]
-    base_size = len(' '.join([*PREFIX, SELECTOR, SMP, *tail, 'piano-pad=', USB_SHELL]))
+    base_size = len(' '.join([*PREFIX, SELECTOR, SMP_TEXT, *tail, 'piano-pad=', USB_SHELL]))
     return [*tail, 'piano-pad=' + 'x' * (size - base_size), USB_SHELL]
 
 
@@ -60,7 +61,7 @@ class BootArgs(unittest.TestCase):
                 one, smp, tail = ram.boot_entry_args(ba, [*PREFIX, *expected_tail], force=size <= 1024)
                 self.assertEqual(tail, expected_tail)
                 tree = ba.with_set(ba.tiny_adt(), 'ram', tail)
-                for line, expected_size in ((smp, size), (one, size - 5)):
+                for line, expected_size in ((smp, size), (one, size - 11)):
                     self.assertLessEqual(len(line.encode('ascii')), 1008)
                     self.assertIn(OPT_IN, line.split())
                     full, status = ba.merged(line, tree)

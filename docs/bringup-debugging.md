@@ -35,7 +35,7 @@ Both: DarwinBoot.efi → native k27 XNU at EL1 (Gunyah at EL2)
 | UEFI → UniXNU RAM payload | SEC preserves the ABL device tree argument in the entry-argument HOB. The RAM payload takes precedence over the ESP. [SEC patch](../firmware/patches/mu-silicium/0001-sec-entry-arg-hob.patch) · [RAM precedence patch](../firmware/patches/unixnu/0001-UniXNULib-config-prefer-the-RAM-payload.patch) | `UNIXNURAMDISK: no entry argument HOB` if entry argument x0 was lost. An FD without the precedence patch can select the ESP configuration. |
 | DarwinBoot → XNU | The linear BGRA GOP comes from SimpleFbDxe. [Linear GOP patch](../firmware/patches/0002-pianoPkg-linear-gop-for-darwinboot.patch) | With the old Blt-only GOP, the menu redraws after `DARWINBOOT: boot refused: Unsupported`. |
 | DarwinBoot RAM window | The 27.3 ADT requests `0x33fe00000` bytes. The FD builder stamps the FD that supports it. Check the console's `NativeRamBlock: RAM window` line for 13310 MiB. [27.3 ADT](../configs/k273-adt.toml) · [DarwinBoot window patch](../firmware/patches/darwinboot/0001-DarwinBoot-window-up-to-13-GiB-shrink-to-the-largest-run.patch) | Older FD builds refuse requests above 8 GiB. A short allocation produces `taken (largest run)`, and a missing run produces `NO WINDOW`. |
-| XNU CPUs | Boot with all eight ADT CPUs using `sheng-smp=1`. [RAM image builder](../tooling/bootimg/build-ram-images.py) | The early `cpus=1` test aborted in `recount_switch_thread+0x84`. |
+| XNU CPUs | Boot with all eight ADT CPUs using `sheng-smp=1 smp=1` (the old and renamed ArmCpu selectors). [RAM image builder](../tooling/bootimg/build-ram-images.py) | The early `cpus=1` test aborted in `recount_switch_thread+0x84`. |
 | XNU root and Data | NativeUfs publishes both SHNGROOT windows. Check `native-ufs-root-part`, `data-store-part` and the store state against the intended profile. [UFS driver](drivers/ufs.md) · [Data store](data-store.md) | Repeated `Waiting on <dict> IOMedia` points to root matching. The store-state line distinguishes a resumed store from volatile Data. |
 | UFS controller | The driver redirects SID 0x60 to the bypass bank and exits Hibern8 for UFS link bring-up. [UFS driver](drivers/ufs.md) | The early failures were `conflicting UFS stream mapping` and `FAILED at NOP OUT`. |
 
@@ -162,7 +162,7 @@ These are the bring-up and diagnostic switches relevant to the daily profile and
 
 | Argument | Scope | Effect |
 |---|---|---|
-| `sheng-smp=1` | Native boot | Starts all eight ADT CPUs. |
+| `sheng-smp=1 smp=1` | Native boot | Starts all eight ADT CPUs on both legacy ArmCpu and ArmCpu 16040839 or newer. |
 | `native-ufs-root=1 native-ufs-root-part=linux_rootfs` | Installed root and reference-layout RAM tests | Publishes the OS and SystemOS windows on `linux_rootfs`. |
 | `data-persist=2 data-store-part=linux_data data-store-lba=71859642` | Installed Data | Resumes the direct store at its bound LBA. `data-persist=0` keeps changes volatile, the 27.3 RAM builder's default. [Store guard](data-store.md#3-the-store-guard) |
 | `data-store-concurrent=2` | Installed daily | Starts the store serial and arms post-mount promotion. The startup job switches a healthy resumed store to concurrent mode. [Data startup job](data-store.md#concurrent-mode-at-boot-piano-data-concurrent-2026-11-26) |
@@ -178,7 +178,7 @@ These are the bring-up and diagnostic switches relevant to the daily profile and
 
 DarwinBoot passes at most 1023 text bytes. By default, the builders keep its line under 1000 bytes and can move eligible
 `piano-*` arguments to the ADT. `piano-reset-after`, `piano-reset-to`, `piano-boot-guard*` and the selector
-stay on the line, as do `native-ufs-*`, `data-*`, `pstore-*`, `droidvm-*` and `sheng-smp`. The early
+stay on the line, as do `native-ufs-*`, `data-*`, `pstore-*`, `droidvm-*`, `sheng-smp` and `smp`. The early
 `static_if_init()` keys (`validation_disables`, `serverperfmode`, `lcks`, `wdt`) also belong on the line.
 
 - [The RAM builder](../tooling/bootimg/build-ram-images.py) uses the `ram` set and accepts `PIANO_BOOT_ARGS_SPLIT=1`.

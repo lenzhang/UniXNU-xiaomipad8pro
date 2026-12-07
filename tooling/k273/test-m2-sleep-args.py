@@ -7,7 +7,7 @@ L2-SLEEP-LID-POWERKEY-REA.md). Checked here, on the generated profile only - no 
 - the budgets: the merged boot-args (the loader line + one space + the k27 0066 ADT tail, the kernel's
   own arithmetic) is < 4095 bytes (the kernel's PIANO_BOOT_ARGS_SIZE - 1) and meets this profile's
   <= 3900 target; the loader line is <= 999 bytes and fits its budget; the pinned base is
-  still the 3732-byte c17 line minus the ledger-19 fix's frozen piano-rtc-offset (a drift refuses
+  still the 3738-byte c17 line minus the ledger-19 fix's frozen piano-rtc-offset plus smp=1 (a drift refuses
   here, not silently);
 - the stage-2 set: all nine tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1
   piano-gpu-suspend=1 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0
@@ -85,7 +85,7 @@ class M2SleepArgs(unittest.TestCase):
         self.drop = set(m2.pruned_names())
 
     def test_budgets(self):
-        self.assertEqual(len(' '.join(self.base).encode()), 3732, 'the pinned c17 base drifted')
+        self.assertEqual(len(' '.join(self.base).encode()), 3738, 'the pinned c17 base drifted')
         merged = len(self.loader.encode()) + 1 + len(self.tail.encode())
         self.assertEqual(merged, self.record['merged_bytes'])
         self.assertLess(merged, boot_args.MERGED_MAX, f'merged {merged} must be < {boot_args.MERGED_MAX}')

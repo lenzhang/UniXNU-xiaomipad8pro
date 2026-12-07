@@ -79,8 +79,8 @@ DEFAULT_MAINT_CMDLINE = 'rdinit=/init console=ttyMSM0,115200n8 log_buf_len=2M pa
 # The fastboot entry: the line without the root, the store, the console mirror and every piano-* driver, then a reset after 1 s.
 FASTBOOT_DROP = ('native-ufs-root', 'native-ufs-root-part', 'native-ufs-probe', 'native-ufs-diagnostics', 'pstore-console', 'pstore-console-size',
                  'native-ufs-pool-only', 'native-ufs-shared-part', 'data-persist', 'data-store-part', 'data-store-lba', 'data-store-replace',
-                 'data-store-flatten', 'sheng-smp')
-FASTBOOT_TAIL = ['data-persist=0', 'piano-reset-after=1', 'piano-reset-to=bootloader', 'sheng-smp=1']
+                 'data-store-flatten', 'sheng-smp', 'smp')
+FASTBOOT_TAIL = ['data-persist=0', 'piano-reset-after=1', 'piano-reset-to=bootloader', *boot_args.SMP_ARGS]
 ACTIONS = ('[[entry]]\nid = "reset"\ntitle = "Restart"\ntype = "action"\naction = "reset"\n'
            '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n'
            '[[entry]]\nid = "tools"\ntitle = "Tools"\ntype = "action"\naction = "tools"\n')
@@ -180,8 +180,8 @@ def fastboot_line(line):
 
 
 def diag_line(line, secs):
-    args = [x for x in line.split() if name_of(x) not in ('piano-reset-after', 'piano-reset-to', 'sheng-smp')]
-    return ' '.join(args + [f'piano-reset-after={secs}', 'piano-reset-to=bootloader', 'sheng-smp=1'])
+    args = [x for x in line.split() if name_of(x) not in ('piano-reset-after', 'piano-reset-to', 'sheng-smp', 'smp')]
+    return ' '.join(args + [f'piano-reset-after={secs}', 'piano-reset-to=bootloader', *boot_args.SMP_ARGS])
 
 
 def diag_budget(line, tail_bytes):
@@ -466,6 +466,8 @@ def build(a, base_json, base, base_img, image):
         if edits or a.drop_arg:
             names = {name_of(x) for x in edits} | set(a.drop_arg)
             line = ' '.join([x for x in line.split() if name_of(x) not in names] + edits)
+        # A carried profile must enable both the legacy and the renamed ArmCpu selector.
+        line = ' '.join(boot_args.with_smp_compatibility(line.split()))
         args = line.split()
         named = dict(x.split('=', 1) for x in args if '=' in x)
         # Carry the base values for build-time storage and clock validation when

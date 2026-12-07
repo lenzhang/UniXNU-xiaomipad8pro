@@ -130,7 +130,7 @@ def main():
             regressions.append(f'{name}={value} was {base_values[name]}')
     check(not regressions, f'every pre-promotion token keeps its value ({regressions})')
     for keep in ('piano-power-policy=1', 'piano-power-rp=1', 'piano-thermal=1', 'piano-thermal-adc=1',
-                 'piano-usb-hid=1', 'piano-boot-guard=180', 'data-persist=2', 'sheng-smp=1',
+                 'piano-usb-hid=1', 'piano-boot-guard=180', 'data-persist=2', 'sheng-smp=1', 'smp=1',
                  'piano-wifi-native-boot=1'):
         check(keep in promoted, f'DEFAULTS-0545 keeps {keep}')
     # the governed defaults stay OFF the line: governance removed them (their compiled defaults pin the

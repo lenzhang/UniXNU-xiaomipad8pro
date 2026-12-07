@@ -12,7 +12,7 @@ hashed against its input) and by mtools (minfo, mcopy back).
 
 Configuration (selectable, see PROFILES): the k27 arguments of build-ram-images.py K27_ARGS without piano-reset-after/-to plus the
 profile's and --arg's additions. Entries:
-  macos        the arguments + sheng-smp=1
+  macos        the arguments + sheng-smp=1 smp=1 (old and new ArmCpu)
   macos-diag   the same + piano-reset-after=DIAG piano-reset-to=bootloader (a run of DIAG s, then ABL fastboot, as the loop)
   macos-prev   only with --prev-kc (Payloads/previous/)
   fastboot     the seed, no UFS root, data-persist=0, no pstore console (the last run's log stays): reset into ABL fastboot after 1 s
@@ -434,8 +434,8 @@ def args_of(a, profile, utc, *, legacy=False):
     store = store_args(a)
     # The timed-reset entry retains the old opt-in levels. The installed daily
     # entry gets the compiled levels unless a profile or caller overrides them.
-    macos = cat_a_args(a, profile, base) + store + ['sheng-smp=1']
-    diag = base + store + [f'piano-reset-after={a.diag_reset_after}', 'piano-reset-to=bootloader', 'sheng-smp=1']
+    macos = cat_a_args(a, profile, base) + store + list(boot_args.SMP_ARGS)
+    diag = base + store + [f'piano-reset-after={a.diag_reset_after}', 'piano-reset-to=bootloader', *boot_args.SMP_ARGS]
     diag += boot_args.diagnostic_driver_args(diag, feature_controls=True)
     daily = profile is PROFILES['daily']
     if daily and not legacy:
@@ -450,7 +450,7 @@ def args_of(a, profile, utc, *, legacy=False):
     quiet = ('native-ufs-root', 'native-ufs-root-part', 'native-ufs-probe', 'native-ufs-pool-only', 'native-ufs-shared-part', 'native-ufs-diagnostics',
              'data-store-part', 'data-store-lba', 'pstore-console', 'pstore-console-size', 'data-persist')
     fastboot = [x for x in base if boot_args.name_of(x) not in quiet and not x.startswith('piano-')] + [
-        'data-persist=0', 'piano-reset-after=1', 'piano-reset-to=bootloader', 'sheng-smp=1']
+        'data-persist=0', 'piano-reset-after=1', 'piano-reset-to=bootloader', *boot_args.SMP_ARGS]
     fastboot += boot_args.diagnostic_driver_args(fastboot)
     lines = {'macos': ' '.join(macos), 'macos-diag': ' '.join(diag), 'fastboot': ' '.join(fastboot)}
     for name, line in lines.items():

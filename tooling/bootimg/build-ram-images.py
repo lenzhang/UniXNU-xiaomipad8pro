@@ -288,9 +288,9 @@ EXTRA_TAIL_KEYS = ('native-gop-display-night-shift', 'data-store-write-back', 'n
 
 def boot_entry_args(ba, base, *, force=False):
     """Two loader lines sharing one ADT tail. Reserve the longer CPU suffix when sizing the prefix."""
-    base, tail = ba.fit(base, BOOT_ARGS_SET, reserve=len(' sheng-smp=1'), force=force, extra_tail_keys=EXTRA_TAIL_KEYS)
+    base, tail = ba.fit(base, BOOT_ARGS_SET, reserve=len(' ' + ' '.join(ba.SMP_ARGS)), force=force, extra_tail_keys=EXTRA_TAIL_KEYS)
     one = ' '.join(base + ['cpus=1'])
-    smp = ' '.join(base + ['sheng-smp=1'])
+    smp = ' '.join(base + list(ba.SMP_ARGS))
     limit = ba.line_max(base)
     for line in (one, smp):
         size = len(line.encode())
@@ -523,7 +523,7 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
                          'PIANO_DATA_STORE_FLATTEN (checked against the installed seed, docs/data-store.md)')
     # PIANO_EXACT_ARGS: an installed entry's arguments verbatim (tooling/k273/build-dual-esp.py's record "k273.cmdline"), for the RAM
     # test of that entry: its data-persist (and data-store-lba) checked as PIANO_DATA_PERSIST's would be, PIANO_EXTRA_ARGS after it
-    # (e.g. piano-reset-after=N piano-reset-to=bootloader), the 1-CPU entry with cpus=1 for sheng-smp=1.
+    # (e.g. piano-reset-after=N piano-reset-to=bootloader), the 1-CPU entry with cpus=1 instead of the SMP pair.
     exact = os.environ.get('PIANO_EXACT_ARGS', '').split()
     ba = boot_args_module()
     if any(x.split('=', 1)[0] == ba.PROP for x in exact + extra):
@@ -546,7 +546,7 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
     if exact:
         mode = exact_store_mode(exact)
         names = {'data-persist'} | {x.split('=', 1)[0] for x in extra}
-        base = [x for x in exact if x != 'sheng-smp=1' and x.split('=', 1)[0] not in names] + extra
+        base = [x for x in exact if ba.name_of(x) not in {'sheng-smp', 'smp'} and ba.name_of(x) not in names] + extra
         persist, store_record = data_store_args(seed, kc, base, exact_mode=mode)
         base += persist
     else:

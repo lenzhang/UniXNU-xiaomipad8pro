@@ -140,7 +140,7 @@ def line_273(store=f'native-ufs-root-part=linux_data data-store-lba={STORE_LBA} 
     line, pad = '', 0
     while not line or (long and len(line) < 960):
         extra = ''.join(f'p{i}=0 ' for i in range(pad))
-        line = f'{GENERIC} {DRIVERS if long else "piano-usb=2"} {extra}{store}data-persist=2 droidvm-utc=1700000000 sheng-smp=1'
+        line = f'{GENERIC} {DRIVERS if long else "piano-usb=2"} {extra}{store}data-persist=2 droidvm-utc=1700000000 sheng-smp=1 smp=1'
         pad += 1
     assert len(line) < 1000, len(line)
     return line
@@ -169,12 +169,12 @@ def make_dual(out, name, line, inputs=None):
             'kc': make_kc([b'com.unixnu.driver.NativeUfs', b'data-store-replace'],
                           [pin('PianoAudio/fs19xx.fsm', fsm), pin('Old/old.bin', old_fw)]),
             'adt': make_adt(WINDOW13), 'trust': os.urandom(2000), 'seed': make_seed(12 << 30, 2)}
-    old_line = f'{GENERIC} piano-usb=2 data-persist=2 droidvm-utc=1700000000 sheng-smp=1'
+    old_line = f'{GENERIC} piano-usb=2 data-persist=2 droidvm-utc=1700000000 sheng-smp=1 smp=1'
     toml = ('# made-up dual ESP (test-k273-only.py)\nversion = 1\n[boot]\ntimeout = 3\ndefault = "macos-27.3"\n[kits]\nautoload = false\n' +
             entry('macos', 'macOS (native)', 'Payloads/kernel.macho', 'Payloads/scratch-data.img', old_line) +
             entry('macos-27.3', 'macOS 27.3 (Mac17,11)', 'Payloads/k273/kernel.macho', 'Payloads/k273/scratch-data.img', line) +
             entry('fastboot', 'Reset into fastboot (ABL)', 'Payloads/kernel.macho', 'Payloads/scratch-data.img',
-                  f'{GENERIC.replace(" native-ufs-root=1", "")} data-persist=0 piano-reset-after=1 piano-reset-to=bootloader sheng-smp=1') +
+                  f'{GENERIC.replace(" native-ufs-root=1", "")} data-persist=0 piano-reset-after=1 piano-reset-to=bootloader sheng-smp=1 smp=1') +
             ACTIONS)
     files = {'EFI/UniXNU/unixnu.toml': toml.encode(),
              'EFI/UniXNU/Payloads/kernel.macho': inputs['kc'], 'EFI/UniXNU/Payloads/kernel.macho.adt': inputs['adt'],

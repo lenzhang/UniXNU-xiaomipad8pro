@@ -17,7 +17,7 @@ Library (tooling/bootimg/build-ram-images.py):
 
 What moves: every piano-* argument but the ones the boot's safety rests on even under a kernel without 0066 (piano-reset-after,
 piano-reset-to, piano-boot-guard*, piano-extra-ram-stage, piano-efi-map-audit, and the selector itself); everything else (the k27 arguments, native-ufs-*, data-*, pstore-*,
-droidvm-*, cpus, sheng-smp) stays on the line. static-if keys (validation_disables, serverperfmode, lcks, wdt) must stay on the
+droidvm-*, cpus, sheng-smp, smp) stays on the line. static-if keys (validation_disables, serverperfmode, lcks, wdt) must stay on the
 line: static_if_init() reads it before the device tree is up. Order is kept within each part, and the kernel appends the tail after
 the line, so for one name the last value still wins as before.
 
@@ -42,6 +42,8 @@ LONG_LINE_MAX = 1008   # inclusive, including the ADT selector and the entry suf
 LEGACY_MAX = 1023     # BOOT_LINE_LENGTH - 1, k27 0066's kern.bootargs clip
 MERGED_MAX = 4095      # PIANO_BOOT_ARGS_SIZE - 1
 PROP = 'piano-boot-args'
+# ArmCpu 16040839 renamed sheng-smp to smp. Emit both until every older KC is retired.
+SMP_ARGS = ('sheng-smp=1', 'smp=1')
 LONG_ARG = 'piano-long-boot-args'
 SET_MAX = 15           # PIANO_BOOT_ARGS_SET_MAX
 KC_MARKER = b'piano-boot-args: /chosen/%s (%u bytes): %u bytes appended'
@@ -78,6 +80,17 @@ ADT_DISPLAY_KEYS = {'native-gop-display-builtin', 'native-gop-display-flip-lossl
 
 def name_of(arg):
     return arg.split('=', 1)[0]
+
+
+def with_smp_compatibility(args):
+    """Pair an explicitly enabled old or new ArmCpu SMP argument for cross-KC profiles."""
+    args = list(args)
+    old, new = SMP_ARGS
+    if old in args and new not in args:
+        args.insert(args.index(old) + 1, new)
+    elif new in args and old not in args:
+        args.insert(args.index(new), old)
+    return args
 
 
 def diagnostic_driver_args(args, *, feature_controls=False):

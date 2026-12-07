@@ -12,7 +12,7 @@ The installed base is the c17 daily ESP record's line and its k27 0066 ADT tail
 INSTALL17.md), pinned below as BASE_LINE / BASE_TAIL with the ledger-19 clock fix applied: the frozen
 piano-rtc-offset=1794397906 (the counter's 2026-11-11 zero point, stale after the 2026-11-23 full-drain
 re-zero) is dropped and piano-rtc=1 kept, so k27 0060 dates the boot from the PMIC's SDAM offset cell
-(merged 3732 B, 178 tokens). The stage-2 set is the
+(merged 3738 B, 179 tokens after adding the renamed ArmCpu selector). The stage-2 set is the
 REA's nine tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0 piano-dark-idle=15 piano-sleep-sched=1,
 +169 B over the base). Without a prune the merged line would be 3901 B: under the kernel's 4095 B
@@ -90,7 +90,7 @@ BASE_LINE = (
     'arm64_maxoffset=0x7FFFFE000000 native-gop-display-shot=1 data-store-concurrent=2 '
     'native-ufs-pool-only=1 native-ufs-shared-part=shared_data data-store-part=macos_data '
     'data-store-lba=90734586 piano-boot-args=macos piano-reset-after=240 piano-reset-to=bootloader '
-    'sheng-smp=1')
+    'sheng-smp=1 smp=1')
 BASE_TAIL = (
     'piano-gpu=2 piano-usb=2 piano-gpu-hang-ms=10000 piano-keyboard=2 piano-keyboard-gestures=1 '
     'piano-backlight=2 piano-touch=2 piano-usb-net=1 piano-usb-shell=1 piano-wifi-iova=1 '
@@ -223,9 +223,9 @@ def build():
     if len(set(names)) != len(names):
         raise SystemExit(f'the pinned base line carries a duplicate name: {sorted(n for n in names if names.count(n) > 1)}')
     base_merged = ' '.join(base)
-    if len(base_merged.encode()) != 3732:
-        raise SystemExit(f'the pinned base is {len(base_merged.encode())} bytes, not the 3732 '
-                         f'(the installed c17 line minus the ledger-19 piano-rtc-offset)')
+    if len(base_merged.encode()) != 3738:
+        raise SystemExit(f'the pinned base is {len(base_merged.encode())} bytes, not the 3738 '
+                         f'(the installed c17 line minus the ledger-19 piano-rtc-offset, plus smp=1)')
 
     drop = pruned_names()
     stage2_names = [name_of(x) for x in STAGE2]

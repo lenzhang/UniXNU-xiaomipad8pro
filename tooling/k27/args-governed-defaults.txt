@@ -271,7 +271,8 @@ exec-env|C|-|-|-|kernel exec environment for WebContent
 rootauth|C|0|-|-|kernel root authentication policy
 vm_compression_limit|C|1572864|-|-|kernel VM compressor limit
 panic_on_crash_disabled|C|1|-|-|kernel watchdog/panic policy
-sheng-smp|C|1|-|-|kernel-tree ArmCpu SMP selector
+sheng-smp|C|1|-|-|kernel-tree ArmCpu SMP selector before ArmCpu 16040839
+smp|C|1|-|-|kernel-tree ArmCpu SMP selector since ArmCpu 16040839
 cs-native4k-skip|C|1|-|-|k27 0067/0070 kernel policy
 sheng-gpu-addon|C|1|-|-|k27 0074 GPU-addon mount
 arm64_maxoffset|C|0x7FFFFE000000|-|-|k27 0075 user VA limit

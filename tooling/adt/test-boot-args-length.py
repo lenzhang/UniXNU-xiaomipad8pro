@@ -26,7 +26,8 @@ ram = load('ram', 'tooling/bootimg/build-ram-images.py')
 esp = load('esp', 'tooling/k273/build-k273-esp.py')
 ba = esp.boot_args
 OPT_IN = 'piano-long-boot-args=1'
-SMP = 'sheng-smp=1'
+SMP = ('sheng-smp=1', 'smp=1')
+SMP_TEXT = ' '.join(SMP)
 
 
 def refused(message, build, *args, **kwargs):
@@ -61,26 +62,26 @@ def check_layout(loader, tail, set_name, words):
 
 
 def test_boundaries():
-    reserve = len(' ' + SMP)
+    reserve = len(' ' + SMP_TEXT)
     keep = [OPT_IN, 'wdt=-1', 'piano-extra-ram-stage=0', 'piano-boot-guard-ping=0', 'piano-reset-after=600',
             'droidvm-utc=1794497308', 'piano-camera-grab=1', 'piano-lw-quiet=1', 'piano-tu-debug=none',
             'piano-metal-report=0', 'piano-surface-residency=1', 'soft-metal-fb8=0']
     tail = ['piano-usb-shell=0', 'native-gop-display-night-shift=1', 'piano-usb-shell=1']
-    size = 1008 - len(' '.join([*keep, '', 'piano-boot-args=ram', SMP]))
+    size = 1008 - len(' '.join([*keep, '', 'piano-boot-args=ram', SMP_TEXT]))
     prefix = [*keep, 'f' * size]
     one, smp, got = ram.boot_entry_args(ba, [*tail, *prefix])
-    assert (len(one), len(smp), got) == (1003, 1008, tail)
-    check_layout(smp, got, 'ram', [*prefix, SMP, *tail])
+    assert (len(one), len(smp), got) == (997, 1008, tail)
+    check_layout(smp, got, 'ram', [*prefix, *SMP, *tail])
     refused('are 1009 bytes', ram.boot_entry_args, ba, [*tail, *keep, 'f' * (size + 1)])
 
     exact = [OPT_IN, 'f' * (1008 - reserve - len(OPT_IN) - 1)]
     _, smp, got = ram.boot_entry_args(ba, exact)
-    assert smp == ' '.join([*exact, SMP]) and not got
+    assert smp == ' '.join([*exact, *SMP]) and not got
     refused('is 1009 bytes', ram.boot_entry_args, ba, [exact[0], exact[1] + 'f'])
     refused('needs printable ASCII', ram.boot_entry_args, ba, [OPT_IN, 'piano-test=é'])
     assert ba.line_max(['other=1', OPT_IN, 'piano-long-boot-args=0']) == 999
     plain = 'f' * (999 - reserve)
-    assert ram.boot_entry_args(ba, [plain])[1:] == (plain + ' ' + SMP, [])
+    assert ram.boot_entry_args(ba, [plain])[1:] == (plain + ' ' + SMP_TEXT, [])
     refused('the builder allows 999', ram.boot_entry_args, ba, [plain + 'f'])
     refused('the builder allows 999', ba.fit, ['é' * 500], 'ram')
     refused('embedded NUL', ba.fit, ['piano-test=a\0b'], 'ram')
@@ -91,17 +92,21 @@ def test_boundaries():
     assert got == ['piano-test=1']
 
     # 0066's limit includes the selector, space and reserved CPU suffix.
-    tail_word = 'piano-test=' + 'z' * (4095 - len(' '.join([OPT_IN, 'piano-boot-args=ram', SMP, 'piano-test='])))
+    tail_word = 'piano-test=' + 'z' * (4095 - len(' '.join([OPT_IN, 'piano-boot-args=ram', SMP_TEXT, 'piano-test='])))
     _, smp, got = ram.boot_entry_args(ba, [OPT_IN, tail_word])
-    assert check_layout(smp, got, 'ram', [OPT_IN, tail_word, SMP])[0] == 4095
+    assert check_layout(smp, got, 'ram', [OPT_IN, tail_word, *SMP])[0] == 4095
     refused('would be 4096 bytes', ram.boot_entry_args, ba, [OPT_IN, tail_word + 'z'])
-    daily, got = esp.split_line(' '.join([OPT_IN, SMP, tail_word[:-2]]))  # macos selector is two bytes longer than ram
-    assert check_layout(daily, got, 'macos', [OPT_IN, SMP, tail_word[:-2]])[0] == 4095
+    daily, got = esp.split_line(' '.join([OPT_IN, *SMP, tail_word[:-2]]))  # macos selector is two bytes longer than ram
+    assert check_layout(daily, got, 'macos', [OPT_IN, *SMP, tail_word[:-2]])[0] == 4095
     assert not esp.diag_budget(esp.diag_line(daily, 240), len(' '.join(got)))['included']
     print('PASS limits, opt-out, required readers, duplicate ordering and ADT round trip')
 
 
 def test_merge_loader_bytes():
+    assert ba.with_smp_compatibility(['debug=0x14e', 'sheng-smp=1']) == ['debug=0x14e', *SMP]
+    assert ba.with_smp_compatibility(['smp=1', 'debug=0x14e']) == ['sheng-smp=1', 'smp=1', 'debug=0x14e']
+    assert ba.with_smp_compatibility(list(SMP)) == list(SMP)
+    assert ba.with_smp_compatibility(['sheng-smp=0']) == ['sheng-smp=0']
     default = ba.with_set(ba.tiny_adt(), None, 'piano-test=1')
     assert ba.merged('plain=1\0 piano-boot-args=0', default) == ('plain=1 piano-test=1', 'appended')
 
@@ -149,12 +154,12 @@ def test_identity_overlay():
 def test_qual(record):
     images = json.loads(record.read_text())['images']
     image, = (v for v in images.values() if 'cmdline_8cpu' in v)
-    base = [w for w in image['cmdline_8cpu'].split() if w != SMP and ba.name_of(w) != ba.PROP]
+    base = [w for w in image['cmdline_8cpu'].split() if w not in SMP and ba.name_of(w) != ba.PROP]
     tail = image['boot_args']['tail'].split()
     words = [*base, *tail]
     assert ram.boot_entry_args(ba, words) == (image['cmdline_1cpu'], image['cmdline_8cpu'], tail)
     one, smp, got = ram.boot_entry_args(ba, [*words, OPT_IN])
-    size, clipped, clip = check_layout(smp, got, 'ram', [*words, OPT_IN, SMP])
+    size, clipped, clip = check_layout(smp, got, 'ram', [*words, OPT_IN, *SMP])
     check_layout(one, got, 'ram', [*words, OPT_IN, 'cpus=1'])
     assert 'piano-usb-shell=1' in got and 'piano-usb-shell=1' not in clip.split()
     print(f'PASS {record.parent.name} legacy replay, opt-in {len(one)}/{len(smp)} loader, {size} merged, {clipped} clipped')
@@ -165,7 +170,7 @@ def test_qual(record):
     extended = [*words, key + filler]
     refused('command line is 1013 bytes', ram.boot_entry_args, ba, extended)
     one, smp, got = ram.boot_entry_args(ba, [*extended, OPT_IN])
-    size, clipped, clip = check_layout(smp, got, 'ram', [*extended, OPT_IN, SMP])
+    size, clipped, clip = check_layout(smp, got, 'ram', [*extended, OPT_IN, *SMP])
     assert 'piano-usb-shell=1' not in clip.split()
     print(f'PASS 1013-byte refusal replay, opt-in {len(one)}/{len(smp)} loader, {size} merged, {clipped} clipped')
 
@@ -198,9 +203,9 @@ def test_daily(record):
 def test_daily_combo():
     # Recreate the installed prefix size and USB argument positions without
     # needing an installed image or a staged userland manifest.
-    base = ['test-prefix=' + 'x' * 770, 'sheng-smp=1', 'piano-test-pad=' + 'y' * 107, 'piano-usb-net=1', 'piano-usb-shell=1']
+    base = ['test-prefix=' + 'x' * 770, *SMP, 'piano-test-pad=' + 'y' * 101, 'piano-usb-net=1', 'piano-usb-shell=1']
     baseline, _ = esp.split_line(' '.join(base), force=True)
-    assert len(baseline) == 816
+    assert len(baseline) == 822
     with tempfile.TemporaryDirectory() as tmp:
         kc = Path(tmp) / 'kc'
         kc.write_bytes(ba.KC_MARKER + ba.MERGED_SYSCTL_MARKER)
