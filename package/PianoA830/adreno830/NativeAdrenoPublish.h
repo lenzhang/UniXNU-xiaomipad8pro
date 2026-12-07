@@ -516,17 +516,12 @@ static inline size_t NativeAdrenoClientObjectsFor(bool render_server,bool large)
 {
     return render_server?16384u:large?8192u:4096u;
 }
-/* What mount() gives a connection besides its slot: objects, the objects it can hold (NativeAdrenoClientObjectsFor); reserve, whether it
- * leaves the render server its reserve of the shared VM tables and the BO pool (NativeAdrenoUserClient::setReserve); mailbox, whether it
- * serves the mailbox page. The render server's share goes with the process, whatever slot it got: a backboardd restarted while its
- * dead predecessor's orphan still held slot 0 lands in a large slot and must not get a large client's 8192 objects and the reserves
- * meant for the others (its own BoMap could be refused). The mailbox stays with the render server's slot 0. The kernel's own client
- * (a board self-test) holds 16384 objects and keeps no reserve. */
-struct NativeAdrenoClientTerms {size_t objects;bool reserve,mailbox;};
+/* Connection record capacity follows the role. The render server's slot zero serves the mailbox. */
+struct NativeAdrenoClientTerms {size_t objects;bool mailbox;};
 static inline NativeAdrenoClientTerms NativeAdrenoClientTermsFor(bool kernel,bool render_server,bool large,unsigned slot)
 {
     const bool own=kernel || render_server;
-    return {NativeAdrenoClientObjectsFor(own,large),!own,!kernel && render_server && slot==0};
+    return {NativeAdrenoClientObjectsFor(own,large),!kernel && render_server && slot==0};
 }
 /* Called under the registry lock. With zero recoveries this is the kext12 mount order:
  * wait out an active close/reset, check admission, then sweep once and refuse a pinned slot 0.
@@ -551,10 +546,6 @@ static inline IOReturn NativeAdrenoPrepareMount(Blocked blocked,Refusal refusal,
         expired=!sleep();
     }
 }
-/* The share of the BO pool the render server keeps (pagani-gpu-pool / NativeAdrenoPoolRenderShare): every other client allocates from
- * the pool only while that much of it stays free, else from contiguous or scattered pages as when the pool is full
- * (NativeAdrenoUserClient::setReserve). */
-enum : size_t {NativeAdrenoPoolRenderShare=4};
 /* GPU hangs a process name may cause before its opens are refused for the rest of the boot (the culprit is the client range whose job
  * the CP stood in when the hang was detected, NativeAdrenoSubmit::halt). A830Recovery marks the GPU lost at the third recovery
  * within 60 s, and an app that hangs it every launch would take every process's GPU with it. The render server is never refused. */

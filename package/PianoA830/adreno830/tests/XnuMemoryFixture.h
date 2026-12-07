@@ -21,6 +21,8 @@ constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
 using IODirection=unsigned;
 constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000;
 constexpr unsigned kIOMemoryPageable=0x100000,kIOMapWriteCombineCache=0x200000;
+constexpr unsigned kIOMemoryPurgeable=0x40,kIOMemoryPurgeableKeepCurrent=1,
+ kIOMemoryPurgeableNonVolatile=2,kIOMemoryPurgeableVolatile=3,kIOMemoryPurgeableEmpty=4;
 inline void *kernel_task=reinterpret_cast<void *>(1);
 using task_t=void *;
 /* ScatterUnlessContiguous: what the tablet does, one physical page per span unless the caller asked for contiguous memory. */
@@ -29,6 +31,7 @@ class IOBufferMemoryDescriptor;
 struct MemoryFixture {
     unsigned created=0,prepared=0,completed=0,released=0,cache_calls=0,segment_calls=0;
     unsigned allocation_fail_count=0;
+    bool sparse_pageable=false;  // Capacity tests walk PAs without touching stored contents.
     bool allocation_fail=false,prepare_fail=false,complete_fail=false,metadata_fail=false;
     bool write_protected_imports=false;   /* user ranges that can only be pinned for reading: prepare() of a writable one reports KERN_PROTECTION_FAILURE */
     bool null_mapping=false,unaligned_mapping=false,wrong_length=false;
@@ -76,6 +79,7 @@ public:
     uint64_t mask=0;
     uint64_t physical_base=0;
     bool contiguous=false,vm_object=false,write_combined=false;
+    unsigned purgeable=0;
     unsigned references=1;
     void retain() {std::lock_guard<std::recursive_mutex> guard(fixtureLock());++references;}
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *task,unsigned options,size_t bytes,uint64_t mask) {
@@ -88,14 +92,24 @@ public:
         auto *d=new IOBufferMemoryDescriptor;
         d->bytes=bytes;d->mask=mask;d->physical_base=fixture.next_physical;d->contiguous=options&kIOMemoryPhysicallyContiguous;
         fixture.next_physical+=2*bytes+0x10000;
-        if(posix_memalign(&d->raw,4096,bytes+4096))std::abort();
-        std::memset(d->raw,0xa5,bytes+4096);++fixture.created;fixture.live.push_back(d);return d;
+        const size_t stored=fixture.sparse_pageable && (options&kIOMemoryPageable)?4096:bytes+4096;
+        if(posix_memalign(&d->raw,4096,stored))std::abort();
+        std::memset(d->raw,0xa5,stored);++fixture.created;fixture.live.push_back(d);return d;
     }
     static IOBufferMemoryDescriptor *inTaskWithOptions(void *task,unsigned options,size_t bytes,size_t alignment) {
         if(task || !(options&kIOMemoryPageable) || alignment!=4096)std::abort();
         auto *d=inTaskWithPhysicalMask(kernel_task,options,bytes,UINT64_C(0xFFFFFFFFFFFFF000));
-        if(d) {d->vm_object=true;d->write_combined=options&kIOMapWriteCombineCache;std::memset(d->raw,0,bytes);}
+        if(d) {d->vm_object=true;d->write_combined=options&kIOMapWriteCombineCache;
+            if(options&kIOMemoryPurgeable)d->purgeable=kIOMemoryPurgeableNonVolatile;
+            std::memset(d->raw,0,fixture.sparse_pageable?4096:bytes);}
         return d;
+    }
+    IOReturn setPurgeable(unsigned state,unsigned *previous) {
+        if(!purgeable)return kIOReturnUnsupported;
+        *previous=purgeable;
+        if(state!=kIOMemoryPurgeableKeepCurrent)purgeable=state;
+        if(state==kIOMemoryPurgeableEmpty)std::memset(raw,0,bytes);
+        return kIOReturnSuccess;
     }
     static std::recursive_mutex &lock() {return fixtureLock();}
     IOReturn prepare() {

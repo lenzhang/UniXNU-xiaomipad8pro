@@ -543,10 +543,10 @@ IOReturn A830GmuFirmware::load(const A830GmuBlocks &,A830GmuIo &,NativeAdrenoGmu
 }
 
 /* NativeAdrenoMemory and the GMU memory: host buffers. */
-IOReturn NativeAdrenoMemory::allocate(size_t bytes,unsigned,bool,size_t,bool)
+IOReturn NativeAdrenoMemory::allocate(size_t bytes,unsigned,bool,size_t)
 {
     if(IOReturn r=hit("NativeAdrenoMemory::allocate"))return r;
-    mapping_=std::calloc(1,bytes);bytes_=bytes;pooled_=true;
+    mapping_=std::calloc(1,bytes);bytes_=bytes;prepared_=true;
     static NativeAdrenoPhysicalSpan span{0,0x9a0000000ull,0x1000};
     spans_=&span;span_count_=1;
     return kIOReturnSuccess;
@@ -554,7 +554,7 @@ IOReturn NativeAdrenoMemory::allocate(size_t bytes,unsigned,bool,size_t,bool)
 IOReturn NativeAdrenoMemory::release()
 {
     hit("NativeAdrenoMemory::release");
-    std::free(mapping_);mapping_=nullptr;bytes_=0;pooled_=false;spans_=nullptr;span_count_=0;
+    std::free(mapping_);mapping_=nullptr;bytes_=0;prepared_=false;spans_=nullptr;span_count_=0;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation) {return kIOReturnSuccess;}
@@ -566,12 +566,6 @@ void NativeAdrenoMemory::usage(uint32_t *pool_mib,uint32_t *used_mib,uint32_t *i
     if(pool_mib)*pool_mib=0;
     if(used_mib)*used_mib=0;
     if(imports)*imports=0;
-}
-IOReturn NativeAdrenoMemory::reservePoolBestEffort(unsigned bits,uint32_t mib,uint32_t min_mib,bool write_combined,uint32_t *reserved)
-{
-    CHECK(bits==36 && mib==512 && min_mib==64 && write_combined);
-    *reserved=mib;
-    return hit("NativeAdrenoMemory::reservePoolBestEffort");
 }
 IOReturn NativeAdrenoGmuMemory::allocate(const NativeAdrenoGmuPlan &plan,unsigned bits)
 {
@@ -698,7 +692,7 @@ static uint8_t buffers[GpuBufferCount][0x1c000];
  * 256 GiB aperture (0x20000000 + 0x3FE0000000, a 38-bit input) with piano-gpu-mem=paged. */
 static bool wideFallback;
 #ifdef ADRENO830_MACOS
-static constexpr uint32_t kDefaultVa=256;static constexpr uint64_t kDefaultVaSize=0xFE0000000ull;static constexpr uint32_t kDefaultInputBits=36;
+static constexpr uint32_t kDefaultVa=256;static constexpr uint64_t kDefaultVaSize=0x3FE0000000ull;static constexpr uint32_t kDefaultInputBits=38;
 #else
 static constexpr uint32_t kDefaultVa=16;static constexpr uint64_t kDefaultVaSize=0x3E0000000ull;static constexpr uint32_t kDefaultInputBits=34;
 #endif
@@ -707,12 +701,12 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
 {
     CHECK(config.bank==0 && config.asid==1 && config.slot==0 && config.lpac_slot==3 && config.sid==0 && config.lpac_sid==1);
     CHECK((config.aperture_gib==4 || config.aperture_gib==2 || config.aperture_gib==16 || config.aperture_gib==64 ||
-           config.aperture_gib==256) && config.pool_mib==(config.paged?0u:512u) && config.write_combined_pool);
+           config.aperture_gib==256));
     if(ioScript.smmu)ioScript.smmu(smmuIoSeen,"context",config.bank);
     *report={};report->step=Ready;
     uint16_t step=0,reason=0;
     if(IOReturn r=hit("NativeAdrenoGpuContext::bringUp",&step,&reason)) {report->step=step;return r;}
-    ready_=true;used_=true;output_bits_=36;pool_mib_=config.pool_mib;
+    ready_=true;used_=true;output_bits_=36;
     const uint32_t gib=config.aperture_gib==256 && !config.paged?64u:config.aperture_gib;   /* gpu/slots2: 256 GiB only paged */
     aperture_=uint64_t(gib>=16 && wideFallback?4:gib)<<30;
     report->table_pages=config.paged?1u:aperture_>GpuApertureBytes16G?uint32_t(TablePages64G):aperture_>GpuApertureBytes?uint32_t(TablePages16G):
@@ -1263,7 +1257,7 @@ static Adreno830Board board13t(uint32_t profile=A830ProfileDesign)
     for(unsigned i=0;i<4;++i)b.irq_smmu_cb[i]=710+i;
     b.irq_scm_waitq=994;
     b.sid_gpu=0;b.sid_lpac=1;b.sid_gmu=5;b.slot_gpu=0;b.slot_lpac=3;b.slot_gmu=1;b.cb_gpu=0;b.cb_gmu=2;
-    b.smmu_actlr=0x303;b.pool_mib=512;b.qfprom_speedbin_offset=0x138;b.speedbin_bits=9;
+    b.smmu_actlr=0x303;b.qfprom_speedbin_offset=0x138;b.speedbin_bits=9;
     for(unsigned i=0;i<6;++i) {b.levels[i]=common;b.level_count[i]=11;b.initial_level[i]=9;}
     b.bin_speed[0]=0xbe;b.common_level_count=11;
     b.ddr_kbps=ddr;b.ddr_levels=12;b.cnoc_levels[1]=100;b.gmu_khz[0]=500000;b.gmu_khz[1]=650000;b.gmu_vlvl[0]=0x40;b.gmu_vlvl[1]=0x80;
@@ -1522,7 +1516,6 @@ static const Point points[]={
     {"A830Smmu::survey",A830SSmmu,A830SmmuStepSlots,A830ReasonSmmuRoute},
     {"A830Smmu::resetBank(2)",A830SSmmu,A830SmmuStepReset|A830SmmuStepGmu,A830ReasonReadback},
     {"A830Smmu::resetBank(0)",A830SSmmu,A830SmmuStepReset|A830SmmuStepGpu,A830ReasonReadback},
-    {"NativeAdrenoMemory::reservePoolBestEffort",A830SSmmu,A830S3StepPool,A830ReasonNoMemory},
     {"A830GmuFirmware::plan",A830SSmmu,A830S3StepContext+A830S3Cb2,A830ReasonFirmware},
     {"NativeAdrenoGmuMemory::allocate",A830SSmmu,A830S3StepContext+A830S3Cb2,A830ReasonNoMemory},
     {"NativeAdrenoGmuContext::bringUp",A830SSmmu,A830S3StepContext+A830S3Cb2,A830ReasonSmmuRoute},
@@ -1578,7 +1571,7 @@ int main()
     const char *order[]={"Sm8750CmdDbCopy","Sm8750SocInfoRead","Sm8750SpeedBinRead","Sm8750GpuLevelsSelect","A830Votes::build",
         "A830GmuFirmware::parse","Sm8750RpmhHostRails","Sm8750GpuPowerOn","Sm8750ScmInit","Sm8750ScmGpuInitRegs",
         "Sm8750RpmhHostCn0","Sm8750RpmhHostDdr","A830Smmu::survey","A830Smmu::releaseCacheLock","A830Smmu::clearGlobalFault",
-        "A830Smmu::resetBank(2)","A830Smmu::resetBank(0)","A830Smmu::attachIrqs","NativeAdrenoMemory::reservePoolBestEffort",
+        "A830Smmu::resetBank(2)","A830Smmu::resetBank(0)","A830Smmu::attachIrqs",
         "NativeAdrenoGmuMemory::allocate",
         "NativeAdrenoGmuContext::bringUp","NativeAdrenoGpuContext::bringUp","A830Smmu::grantAperture","a830CxTimerSeed",
         "A830GmuFirmware::load","A830Cp::stageMicrocode","NativeAdrenoRing::attach","A830Gmu::bind","A830Hfi::init",
@@ -2051,20 +2044,16 @@ int main()
     CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==0x3E0000000ull && publishedInputBits==34);
     b=board13t();b.knobs.va=64;   /* and 64 for the 64 GiB one */
     CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==0xFE0000000ull && publishedInputBits==36);
-    /* gpu/slots2: 256 asks for the 256 GiB one only in paged mode (else the 64 GiB request); paged with 64 keeps the 64 GiB one (the
-     * A/B switch); the wide fallback takes the paged request down to 4 GiB as well. */
+    /* Native uses paged 256 GiB; the static kit can fall back to 64 GiB. */
     b=board13t();b.knobs.va=256;
+#ifdef ADRENO830_MACOS
+    CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==0x3FE0000000ull && publishedInputBits==38);
+#else
     CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==0xFE0000000ull && publishedInputBits==36);
-    native_adreno_gpu_mem_paged=1;
-    b=board13t();b.knobs.va=256;
-    CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_start==0x20000000 && publishedInfo.va_size==0x3FE0000000ull &&
-          publishedInputBits==38);
-    b=board13t();b.knobs.va=64;
-    CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==0xFE0000000ull && publishedInputBits==36);
+#endif
     b=board13t();b.knobs.va=256;wideFallback=true;
     CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==0xE0000000ull && publishedInputBits==32);
     wideFallback=false;
-    native_adreno_gpu_mem_paged=0;
     b=board13t();b.knobs.va=128;   /* not an aperture: S0 refuses it */
     CHECK(run(&b)!=kIOReturnSuccess);
     b=board13t();wideFallback=true;
@@ -2134,7 +2123,6 @@ int main()
     b=board13t();b.initial_level[1]=11;expectFault(&b,A830S0StepLevels,A830ReasonArgument,kIOReturnBadArgument);
     b=board13t();b.common_level_count=12;expectFault(&b,A830S0StepLevels,A830ReasonArgument,kIOReturnBadArgument);
     b=board13t();b.ddr_kbps=nullptr;expectFault(&b,A830S0StepLevels,A830ReasonArgument,kIOReturnBadArgument);
-    b=board13t();b.pool_mib=32;expectFault(&b,A830S0StepPool,A830ReasonArgument,kIOReturnBadArgument);
     const struct {uint32_t Adreno830Board::Adreno830Knobs::*field;uint32_t bad;} knobs[]={
         {&Adreno830Board::Adreno830Knobs::status,4},{&Adreno830Board::Adreno830Knobs::async,2},
         {&Adreno830Board::Adreno830Knobs::rails,2},{&Adreno830Board::Adreno830Knobs::coherent,3},
@@ -2188,11 +2176,11 @@ int main()
     b=board13t();b.flags=~0u;
     std::map<std::string,uint32_t> none;
     Adreno830ParseKnobs(&b,getter,&none);
-    CHECK(b.flags==(~0u&~((1u<<Adreno830KnobCount)-1u|Adreno830BoardFlagPool)) && b.knobs.stop==Adreno830StopNever &&
+    CHECK(b.flags==(~0u&~((1u<<Adreno830KnobCount)-1u)) && b.knobs.stop==Adreno830StopNever &&
           b.knobs.status==1 && b.knobs.rails==1 && b.knobs.ddr_boot==11 && b.knobs.ddr_floor==11 && b.knobs.actlr==0x303 &&
           b.knobs.dcvs==1 && b.knobs.dcvs_min_mhz==160 && b.knobs.dcvs_max_mhz==734 && b.knobs.perf==2 && b.knobs.va==kDefaultVa &&
           b.knobs.async==0 && b.knobs.coherent==0 && b.knobs.qmp==0 && b.knobs.cohtest==0 && b.knobs.llcc==0 &&
-          b.knobs.speedbin==0 && b.knobs.acd==0 && b.knobs.hfi==0 && b.knobs.diag==0 && b.pool_mib==512 &&
+          b.knobs.speedbin==0 && b.knobs.acd==0 && b.knobs.hfi==0 && b.knobs.diag==0 &&
           b.knobs.profile==A830ProfileAnnibale && b.knobs.hwsched==0 && b.knobs.trace==1);
     ++knobCases;
     b=board13t();b.flags=0;b.smmu_actlr=0x32b;
@@ -2200,9 +2188,9 @@ int main()
         {"pagani-gpu-ddr",11},{"pagani-gpu-coherent",0},{"pagani-gpu-pool",256},{"pagani-gpu-diag",1},{"pagani-gpu",1}};
     Adreno830ParseKnobs(&b,getter,&given);
     CHECK(b.knobs.stop==0 && b.knobs.status==2 && b.knobs.rails==1 && b.knobs.ddr_boot==11 && b.knobs.coherent==0 &&
-          b.knobs.diag==1 && b.knobs.actlr==0x32b && b.pool_mib==256 && b.knobs.ddr_floor==11);
+          b.knobs.diag==1 && b.knobs.actlr==0x32b && b.knobs.ddr_floor==11);
     CHECK(b.flags==((1u<<Adreno830KnobStop)|(1u<<Adreno830KnobStatus)|(1u<<Adreno830KnobRails)|(1u<<Adreno830KnobDdrBoot)|
-                    (1u<<Adreno830KnobCoherent)|(1u<<Adreno830KnobDiag)|Adreno830BoardFlagPool));
+                    (1u<<Adreno830KnobCoherent)|(1u<<Adreno830KnobDiag)));
     ++knobCases;
     {   /* the DDR floor follows an explicit boot level unless it is given itself */
         Adreno830Board d=board13t();
@@ -2232,7 +2220,7 @@ int main()
               p.flags==((1u<<Adreno830KnobProfile)|(1u<<Adreno830KnobHwsched)));
         CHECK(Adreno830KnobProfile==23 && Adreno830KnobHwsched==24 && Adreno830KnobTrace==25 && Adreno830KnobMaxLevel==26 &&
               Adreno830KnobIrq==27 && Adreno830KnobTtarget==28 && Adreno830KnobScreenOff==29 && Adreno830KnobKopt==30 &&
-              Adreno830KnobCount==31 && Adreno830BoardFlagPool==1u<<31 &&
+              Adreno830KnobCount==31 &&
               !std::strcmp(Adreno830KnobTable[Adreno830KnobScreenOff].name,"pagani-screenoff") &&
               !std::strcmp(Adreno830KnobTable[Adreno830KnobKopt].name,"pagani-gpu-kopt") &&
               !std::strcmp(Adreno830KnobTable[Adreno830KnobProfile].name,"pagani-gpu-profile") &&

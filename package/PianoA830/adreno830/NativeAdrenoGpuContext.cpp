@@ -59,12 +59,7 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
     aperture_=config.aperture_gib==2?uint64_t(GpuApertureBytes2G):widest?uint64_t(GpuApertureBytes256G):wider?uint64_t(GpuApertureBytes64G):
         wide?uint64_t(GpuApertureBytes16G):uint64_t(GpuApertureBytes);
     size_t pages=config.aperture_gib==2?TablePages2G:wider?TablePages64G:wide?TablePages16G:TablePages;
-    /* The BO pool first, while the VM still has long contiguous runs (normally the orchestrator reserved it before CB2; then this
-     * only reports it). Not fatal: without it each BO is scattered and changes its own pages' attribute. */
-    /* UniXNU-piano (GPU-PAGED P1): paged mode reserves neither the BO pool nor the table pool (the VM builds its tables on demand). */
     paged_=config.paged;
-    if(!status && config.pool_mib && !paged_)
-        status=NativeAdrenoMemory::reservePoolBestEffort(bits,config.pool_mib,16,config.write_combined_pool,&pool_mib_);
     if(!status && paged_)pages=0;
     if(!status && !paged_) {
         status=tables_.allocate(pages*0x1000,bits,true,pages*0x1000);
@@ -90,9 +85,6 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
         if(paged_) {
             NativeAdrenoVmPagedConfig pc;
             pc.input_bits=inputBits();pc.output_bits=bits;pc.aperture=aperture_;
-            if(config.cap_bytes)pc.cap_bytes=config.cap_bytes;
-            if(config.reserve_bytes)pc.reserve_bytes=config.reserve_bytes;
-            if(pc.reserve_bytes>=pc.cap_bytes)pc.reserve_bytes=pc.cap_bytes/4;
             pc.alias_scratch=alias_scratch_;pc.alias_scratch_entries=AliasScratchEntries;
             uint64_t root=0;
             status=vm_.preparePaged(pc,&root);

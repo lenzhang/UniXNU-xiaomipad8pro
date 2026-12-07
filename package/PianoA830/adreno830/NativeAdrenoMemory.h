@@ -2,6 +2,7 @@
 #ifndef NATIVE_ADRENO_MEMORY_H
 #define NATIVE_ADRENO_MEMORY_H
 #include "NativeAdrenoDisplayLease.h"
+#include "NativeAdrenoABI.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,7 +27,7 @@ extern "C" volatile uint32_t native_adreno_wire_priority;
 extern "C" volatile uint64_t native_adreno_wire_stats[6];
 /* A factory returning null does not export its inner kern_return_t. Never invent one. */
 struct NativeAdrenoMemoryFailure {const char *stage="none";IOReturn status=0;};
-struct NativeAdrenoBackingTotals {uint64_t mapped,unmapped,imports,mapped_peak,allocs,frees;};
+struct NativeAdrenoBackingTotals {uint64_t mapped,unmapped,imports,mapped_peak,allocs,frees,parked,volatile_bytes,purged;};
 struct NativeAdrenoPhysicalSpan {uint64_t offset,physical,bytes;};
 /* UniXNU-piano (2026-11-22, gpu/daily3c, GPU-DAILY.md "gpu-daily3b result"): the GPU's metadata arrays (every BO's span list, the VM's
  * range table and mapping records) come from kmem's shared data range (KHEAP_DATA_SHARED, IONewDataShareable), where the GPU's other
@@ -86,7 +87,7 @@ static inline IOReturn NativeAdrenoMaintainRuns(uintptr_t address,size_t bytes,s
     }
     return kIOReturnSuccess;
 }
-/* The largest backing object allocate(), allocatePooled(), importTask() and importDevice() take (their byte budget's bound). */
+/* The largest backing object allocate(), importTask() and importDevice() take (their byte budget's bound). */
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (2026-11-12): 4 GiB less a page, the largest allocation Turnip's buffer size fields can describe (its
  * maxMemoryAllocationSize is at most 0xFFFFFFFF), instead of upstream's 256 MiB: Metal's 16384x16384 textures are 1 GiB at 4 bytes a
@@ -94,8 +95,6 @@ static inline IOReturn NativeAdrenoMaintainRuns(uintptr_t address,size_t bytes,s
  * maxObjectBytes: a BO the window cannot hold could never be mapped), the BO pool or the pages XNU gives, and the VM's table ranges,
  * each refused with its reason on the console. */
 enum : uint64_t {NativeAdrenoMemoryMaxBytes=UINT64_C(0xFFFFF000)};
-/* UniXNU-piano (2026-11-12): the most free extents of the BO pool one BO is cut from when none holds it whole (allocatePooled). */
-enum : size_t {NativeAdrenoPoolMaxPieces=64};
 /* UniXNU-piano (2026-11-12, the 13 GiB boot's vm_resident.c:6226 "!mem->vmp_gobbled" panic): the largest physically contiguous block
  * reservePool and allocate ask XNU for. k27's kernel map refuses a single mapping above vm_map_kernel_max_simple_mappable_size() (2 GiB
  * less a page; vm_map_kernel_alloc_limit_mode REJECT), and kmem_alloc_contig() finds that out only after cpm_allocate() has taken the
@@ -126,21 +125,22 @@ class NativeAdrenoMemory final {
     bool read_only_=false,device_=false,live_import_=false;
     bool unmapped_=false,accounted_=false;
     NativeAdrenoMemoryFailure failure_{};
-    IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,bool,const uint32_t *cancel=nullptr);
+    IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,const uint32_t *cancel=nullptr);
     void *mapping_=nullptr;
     NativeAdrenoPhysicalSpan *spans_=nullptr;
     size_t bytes_=0,span_count_=0,span_capacity_=0;
     uint32_t device_references_=0;
-    bool prepared_=false,quarantined_=false,write_combined_=false,pooled_=false;
-    bool unzeroed_=false;   /* pool pages must be zeroed before publication */
-    size_t pool_offset_=0;
+    bool prepared_=false,quarantined_=false,write_combined_=false;
     adrenodisplay::BackingLease display_lease_;
     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
-    IOReturn takePooled(size_t bytes,uint64_t limit,bool contiguous);
     /* UniXNU-piano (GPU-PAGED P1b): the parts of a split user BO (null: one descriptor_ or none) and their CPU view. */
     IOBufferMemoryDescriptor **parts_=nullptr;
     uint32_t part_count_=0;
     IOMultiMemoryDescriptor *multi_=nullptr;
+    bool volatile_=false;
+    bool park_accounted_=false,empty_reported_=false;
+    IOReturn walkUserSpans(uint64_t limit);
+    IOReturn completeUser();
     IOReturn allocateParts(size_t bytes,uint64_t limit,unsigned parts,bool wc,const uint32_t *cancel);
     void releaseParts();
 public:
@@ -154,65 +154,25 @@ public:
      * CPU native4K state and kernel page ABI are checked before allocation.
      * prepare(), raw unmapped physical segments, span/PA bounds and optional
      * physical contiguity are verified before zeroing/PoC publication. */
-    /* `pooled`: take the bytes from the BO pool when one is reserved and has room. Only user BOs do: the pool is write-combined for
-     * the CPU (writeCombinePool), and the kernel's own objects (SMMU tables, ring, fence and firmware pages) are walked or read by the
-     * CPU through their cacheable mapping (int-153: page tables from the write-combined pool made each map's table update 2.6x slower). */
-    IOReturn allocate(size_t bytes,unsigned output_bits,bool contiguous,size_t byte_budget,bool pooled=false);
+    IOReturn allocate(size_t bytes,unsigned output_bits,bool contiguous,size_t byte_budget);
     /* Only the user BO fallback opts in; kernel objects and explicit contiguous requests keep allocate().
      * Named VM object, no lifetime KVA, explicitly prepared until fences and CPU leases retire. */
     IOReturn allocateUser(size_t bytes,unsigned bits,size_t budget,bool write_combined,const uint32_t *cancel=nullptr)
-    {return allocateBacking(bytes,bits,false,budget,false,true,write_combined,cancel);}
+    {return allocateBacking(bytes,bits,false,budget,true,write_combined,cancel);}
     static void setUnmappedUser(bool enabled);
     static bool unmappedUser();
     static NativeAdrenoBackingTotals backingTotals();
     NativeAdrenoMemoryFailure lastFailure() const {return failure_;}
     bool unmapped() const {return unmapped_;}
+    bool parkable() const {return unmapped_ && prepared_ && !quarantined_ && !display_lease_.held();}
+    bool parked() const {return unmapped_ && !prepared_ && !quarantined_ && !volatileBacking();}
+    bool volatileBacking() const {return volatile_;}
+    IOReturn park();
+    IOReturn resume(unsigned output_bits,const uint32_t *cancel=nullptr);
+    IOReturn setPurgeable(uint32_t state,uint32_t *previous);
     IOBufferMemoryDescriptor *retainVmCpuDescriptor();
-    /* allocate()'s pool step alone: the bytes from the BO pool, or kIOReturnNoResources without a pool or room in it (nothing else
-     * is tried). The pool's free list and figures are shared: the caller holds the Memory lock (NativeAdrenoSubmitLockMemory). A BO
-     * outside the pool (allocate with pooled false: the contiguous attempt, the scattered pages, makeWriteCombined, release) touches
-     * nothing shared but atomic figures, so the user-client cores allocate and release it without that lock (int-152: 3 ms a BO,
-     * 90-130 ms a surface-sized one, of page attribute changes). The BO is not zeroed yet: finishPooled does that.
-     * UniXNU-piano (2026-11-12): with a write-combined pool, a BO no single free extent holds is cut from several (at most
-     * NativeAdrenoPoolMaxPieces, one span each, mapping() null) unless `contiguous` (the caller asked for one span). */
-    IOReturn allocatePooled(size_t bytes,unsigned output_bits,bool contiguous=false);
-    /* allocatePooled's zero fill (allocate(..., pooled=true) calls it itself): the pages are this object's alone, so it needs no lock
-     * and the caller drops the Memory lock first (pagani-gpu-kopt bit 0): every process's BoAlloc, BoImport and BoFree waited for the
-     * write-combined zeros of the largest BO anyone asked for. Until it succeeded holdForDevice refuses, so a BO whose fill was forgotten
-     * or failed cannot reach the GPU. That gate is the device's alone: a client's CPU view does not look at it, a client is kept out
-     * by the user client publishing the BO only after this succeeded. On a failure the caller releases the object (under the Memory
-     * lock, as ever for a pooled BO). Nothing to do for any other object, or twice. */
-    IOReturn finishPooled();
-    bool sharedBacking() const {return pooled_;}
-    /* One physically contiguous block taken from the VM early (while memory is not yet fragmented) and cut into BOs afterwards: a BO from it is
-     * one span of the GPU's table instead of one per scattered page (int-137: 59474 spans for 332 MiB, the 65536 span capacity ran out,
-     * BoMap failed, the translator answered out of device memory and the compositor fell back to the CPU; each map also walked every span, 167 ms).
-     * allocate(..., pooled=true) uses the pool when one is reserved and has room, else the scattered path. Only the board calls this.
-     * Best fit over free extents kept sorted and merged; the extent table never overflows (a BO comes from the pool only while fewer
-     * than 16383 pooled BOs are alive, and those leave at most one gap more than their number), so every release returns its pages:
-     * native_adreno_pool_shape counts the extents, the pooled BOs alive and the allocations the bound sent elsewhere. */
-    static IOReturn reservePool(unsigned output_bits,size_t bytes);
-    /* ARCHITECTURE 3.4 S3: the pool of pagani-gpu-pool (512 MiB) while memory is still unfragmented, halved until a reservation
-     * succeeds, never below min_mib; *reserved_mib is what was reserved (0: none, not an error). With write_combined the pool's
-     * pages become write-combined once (writeCombinePool). A pool already reserved is kept and reported. */
-    static IOReturn reservePoolBestEffort(unsigned output_bits,uint32_t mib,uint32_t min_mib,bool write_combined,
-        uint32_t *reserved_mib);
-    static size_t poolBytes();
-    /* Pool bytes not handed out (0 without a pool). Read under the Memory lock by an allocation that must leave part of the pool to the
-     * render server (NativeAdrenoUserClient::setReserve). */
-    static size_t poolFreeBytes();
-#ifdef ADRENO830_MACOS
-    /* UniXNU-piano (2026-11-12): the pool's largest free extent in bytes (0 without a pool) and, with extents, how many free extents
-     * there are: what a BoAlloc that found no room in the pool says. Read under the Memory lock. */
-    static size_t poolLargestFree(uint32_t *extents=nullptr);
-#endif
-    /* The pool's first physical byte (0 without a pool): its pages belong to pooled BOs alone. */
-    static uint64_t poolPhysical();
-    /* The status page's MEM row (ARCHITECTURE 8.4): pool MiB, pool MiB in use, live imports (task and device). */
+    /* Legacy status record keeps its two reserved pool fields. */
     static void usage(uint32_t *pool_mib,uint32_t *used_mib,uint32_t *imports);
-    /* The whole pool write-combined once, for good: a pooled BO then takes no page-attribute change on allocation or release.
-     * Board only, after reservePool, when user BOs are write-combined. */
-    static IOReturn writeCombinePool();
     /* pagani-gpu-kopt (NativeAdrenoKopt.h): S0 stores the accepted bits, before anything reads them. */
     static void setKopt(uint32_t bits);
     static void setPhysicalSpanMaintenance(NativeAdrenoPhysicalSpanMaintenance);
@@ -228,7 +188,6 @@ public:
     IOReturn importDevice(IOMemoryDescriptor *scanout,uint64_t offset,size_t bytes);
     bool imported() const {return imported_!=nullptr;}
     bool scanout() const {return device_;}
-    bool pooled() const {return pooled_;}
     /* An import of memory the owner maps read-only (the kernel could pin it for reading only): the GPU may read it, never write it. */
     bool readOnly() const {return read_only_;}
     /* After allocate(), before any device or client mapping: cleans and invalidates the pages and makes every CPU mapping of them
@@ -237,13 +196,11 @@ public:
     bool writeCombined() const {return write_combined_;}
     bool matchesDisplayBacking(IOMemoryDescriptor *memory) const;
     adrenodisplay::BackingLease &displayLease() {return display_lease_;}
-    /* NativeAdrenoReassertWriteCombined over this object's pages; nothing for an object that is not write-combined, nor for one from the
-     * BO pool: XNU set scattered BOs' pages back to the default attribute (int-160: 123847 pages), never a pool page (int-161: none in
-     * 1280 submissions, while walking the pool's pages took 0.65 ms of each). The submissions' line audit still covers every object. */
+    /* Restore the write-combine attribute if creating a user view changed it. */
     IOReturn reassertWriteCombined(uint32_t *reset) const
-    {return write_combined_ && span_count_ && !sharedBacking() && !display_lease_.held()?
+    {return write_combined_ && span_count_ && !display_lease_.held()?
         NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
-    bool backed() const {return descriptor_ || parts_ || imported_ || sharedBacking() || device_;}
+    bool backed() const {return descriptor_ || parts_ || imported_ || device_;}
     /* UniXNU-piano (GPU-PAGED P1b): named entries the BO is made of (1 for one descriptor, 0 for other backings). */
     size_t partCount() const {return parts_?part_count_:descriptor_?1:0;}
     const IOMultiMemoryDescriptor *partsView() const {return multi_;}

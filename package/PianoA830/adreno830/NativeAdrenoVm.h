@@ -36,7 +36,6 @@ enum : size_t {NativeAdrenoVmMaxObjects=32768,NativeAdrenoVmMaxWindows=4};
 /* What a mapping of any client but the render server must leave free in the shared tables (mapClient's keep arguments, 2026-10-30):
  * a refusal there costs one app a VK_ERROR_OUT_OF_DEVICE_MEMORY, the render server's own refusal the whole interface (int-237).
  * backboardd held about 4000 objects for minutes (i567); all clients together held 52609 table ranges once (i568). */
-enum : size_t {NativeAdrenoVmRenderReserveObjects=8192,NativeAdrenoVmRenderReserveSpans=32768};
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (2026-11-12): the table's range capacity, twice upstream's 262144: 2 GiB of BOs even when every page is its own span. The
  * first macOS desktop (run attend4: 24 Metal clients, 701 MiB of own BOs past a 1024 MiB pool, the render server's surfaces imported)
@@ -89,9 +88,6 @@ extern "C" volatile uint32_t native_adreno_vm_reserve_refused[2];
  * boot (piano-gpu-mem=paged; the board sets these before S3): no BO pool, page tables built on demand from kernel chunks
  * (ArmSmmu4KPaged), one record per mapping instead of one table range per physical span, a mapped-bytes cap with the render server's
  * reserve, emptied tables trimmed on the publish tick after one TLBIASID. Off (0), the VM is exactly the live-kit VM. */
-extern "C" volatile uint32_t native_adreno_gpu_mem_paged;          /* 1: paged */
-extern "C" volatile uint32_t native_adreno_gpu_mem_cap_mib;        /* the mapped-bytes cap (0: the default 7168) */
-extern "C" volatile uint32_t native_adreno_gpu_mem_reserve_mib;    /* the render server's reserve of it (0: the default 1536) */
 extern "C" volatile uint32_t native_adreno_gpu_pt_audit_s;         /* the tick audits the tables every N s (0: only on request) */
 enum : size_t {
     NativeAdrenoVmPagedMaxChunks=256,     /* table chunks: 2 MiB (else 512 KiB, else 128 KiB) each */
@@ -101,14 +97,13 @@ enum : size_t {
     NativeAdrenoVmPagedTrimBatch=256,     /* tables one trim unlinks at most (the rest at the next tick) */
     NativeAdrenoVmPagedTableCap=32833,    /* table pages at most: today's preallocated 64 GiB table (REPLAY.md worst case) */
 };
-enum : uint64_t {NativeAdrenoVmPagedCapDefault=UINT64_C(7168)<<20,NativeAdrenoVmPagedReserveDefault=UINT64_C(1536)<<20,
+enum : uint64_t {
     /* UniXNU-piano (GPU-PAGED P1b): one tick's trim work under the VM lock, and the bytes of one step (64 level-3 tables) */
     NativeAdrenoVmPagedTrimBudgetUs=500,NativeAdrenoVmPagedTrimSlice=UINT64_C(128)<<20};
 struct NativeAdrenoVmPagedConfig {
     unsigned input_bits=36,output_bits=40;   /* the context's: 36 bits = the 64 GiB aperture */
     uint64_t aperture=0;                     /* the space is [0, aperture) */
     size_t table_cap_pages=NativeAdrenoVmPagedTableCap;
-    uint64_t cap_bytes=NativeAdrenoVmPagedCapDefault,reserve_bytes=NativeAdrenoVmPagedReserveDefault;
     uint32_t *alias_scratch=nullptr;size_t alias_scratch_entries=0;   /* the cross-class alias index of imports */
 };
 /* machdep.piano_gpu_pt and the `gpu pt:` line (a copy under the VM lock). */
@@ -141,6 +136,7 @@ class NativeAdrenoVm final {
         unsigned permissions=0,writeback=0,shareability=0,jobs=0;
         uint32_t prev=UINT32_MAX,next=UINT32_MAX;   /* the maintained list (GPU-read-only imports mapped non-cacheable) */
         bool maintained=false;
+        bool park_pending=false;
     };
     Mapping *mappings_=nullptr;
     NativeAdrenoHandleIndex<NativeAdrenoVmMaxObjects> index_;   /* live handle -> its mappings_ slot */
@@ -241,10 +237,11 @@ class NativeAdrenoVm final {
     bool onTables(uint64_t physical,uint64_t bytes) const;
     IOReturn addChunk(size_t bytes);
     IOReturn preflightPaged(const NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned) const;
-    IOReturn mapPagedLocked(NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned,uint64_t *,bool client,bool keep_reserve);
-    IOReturn mapPaged(NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned,uint64_t *,bool client,size_t keep_objects,bool keep_reserve,
+    IOReturn mapPagedLocked(NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned,uint64_t *);
+    IOReturn mapPaged(NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned,uint64_t *,
         NativeAdrenoVmRefusal *refusal);
-    IOReturn unmapPagedTables(const Mapping &,size_t at);
+    IOReturn unmapPagedTables(const Mapping &,size_t at,bool sync=true);
+    IOReturn finishUnmap(Mapping &,size_t spans);
     void noteTrim(uint64_t iova,uint64_t bytes);
 public:
     NativeAdrenoVm()=default;
@@ -275,7 +272,7 @@ public:
      * (0 for the render server) are mapping records and table ranges this mapping must leave free, checked under the VM's lock: else
      * kIOReturnNoResources and native_adreno_vm_reserve_refused counts it. */
     IOReturn mapClient(NativeAdrenoMemory *,uint64_t iova,unsigned permissions,unsigned writeback,unsigned shareability,
-        uint64_t *handle,size_t keep_objects=0,size_t keep_spans=0
+        uint64_t *handle
 #ifdef ADRENO830_MACOS
         ,NativeAdrenoVmRefusal *refusal=nullptr
 #endif
@@ -293,6 +290,9 @@ public:
     static unsigned coherence();
     /* Refused (kIOReturnBusy) while a job holds the mapping or the fence of its last use has not completed. */
     IOReturn unmap(uint64_t handle);
+    /* Walk the connection's eligible mapping handles twice under the VM lock.
+     * A single ASID sync retires the entire batch before any backing can complete. */
+    IOReturn unmapForPark(void *cursor,uint64_t (*next)(void *,size_t &));
     IOReturn holdJob(uint64_t handle);
     /* Ring issue must remain locked from the drained fence sample through
      * acquisition. A live mapping pins the BO while its display lease exists. */

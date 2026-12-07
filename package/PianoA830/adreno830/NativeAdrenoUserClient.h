@@ -107,6 +107,7 @@ class NativeAdrenoUserClient final {
         uint32_t metadata_bytes=0;
         uint32_t token=0;
         uint32_t mapping_leases=0;
+        unsigned permissions=0,writeback=0,shareability=0;
         char metadata[NativeAdrenoAbiMetadataBytes]{};
     };
     /* Allocated at open(), all-zero is the free state. */
@@ -175,10 +176,15 @@ class NativeAdrenoUserClient final {
     uint32_t retry_fence_=0;   /* after a submit answered NativeAdrenoSubmitRetry: the fence to sleep on */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     uint64_t object_limit_=0;   /* UniXNU-piano (gpu/slots2): setObjectLimit's per-object cap below the window (0: none) */
-    /* setReserve(): what this client's mappings leave of the VM's tables, and BO pool bytes its allocations leave (0: none kept). */
-    size_t keep_objects_=0,keep_spans_=0,keep_pool_=0;
     uint64_t next_handle_=1;
     bool open_=false;
+    size_t suspended_maps_=0,resume_maps_=0;
+    bool residency_failed_=false;
+    void suspendMapping(Entry &);
+    IOReturn resumeEntry(Entry &);
+    IOReturn resumeConnection();
+    IOReturn parkEntries(Entry *only);
+    IOReturn boSetPurgeable(const NativeAdrenoAbiBoSetPurgeable &,NativeAdrenoAbiBoSetPurgeableReply &);
     Entry *find(uint64_t);
     const Entry *find(uint64_t) const;
     Entry *free();
@@ -188,7 +194,6 @@ class NativeAdrenoUserClient final {
     bool (*vm_access_begin_)()=nullptr;
     void (*vm_access_end_)()=nullptr;
     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *);
-    IOReturn zeroPooled(Entry &,const NativeAdrenoRingClock *);   /* a pooled BO's zero fill, timed for the call meter */
     void releaseEntry(Entry &);   /* a failed allocation/import: release what it left, quarantine the slot if that fails */
 public:
     NativeAdrenoUserClient()=default;
@@ -202,10 +207,6 @@ public:
         NativeAdrenoRing *,uint32_t input_bits,uint32_t output_bits,size_t objects=NativeAdrenoClientMaxObjects);
     /* The objects this connection can hold (0 while closed). */
     size_t capacity() const {return entry_count_;}
-    /* For every client but the render server (2026-10-30, every app a Metal client): its BoMaps leave keep_objects mapping records and
-     * keep_spans table ranges of the shared VM free (NativeAdrenoVm::mapClient), its BoAllocs take from the BO pool only while
-     * keep_pool bytes stay free in it (else contiguous or scattered pages, as when the pool is full). Only while open. */
-    IOReturn setReserve(size_t keep_objects,size_t keep_spans,size_t keep_pool);
     /* One client of several on the same VM, submit object and ring: its queue range (queue_base a multiple of NativeAdrenoAbiMaxQueues) and
      * GPU address window (4 KiB aligned, inside the input range; bytes 0 = unrestricted). Only while open with no live object or job. */
     IOReturn setScope(uint32_t queue_base,uint64_t window_start,uint64_t window_bytes);
@@ -281,6 +282,8 @@ public:
     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *clock=nullptr);
     void setAllocationCancel(const uint32_t *cancel) {allocation_cancel_=cancel;}
     void setVmAccess(bool (*begin)(),void (*end)()) {vm_access_begin_=begin;vm_access_end_=end;}
+    void reclaim(bool discard_volatile);
+    bool hasParkable() const;
     IOReturn mapBo(const NativeAdrenoAbiBoMap *,NativeAdrenoAbiBoMapReply *);
     /* BoImport: pins the caller's pages. Only the IOKit wrapper can call it, with the calling task; dispatch() refuses the method
      * because it has no task (the kernel mailbox path cannot import). An address range inside the task's scanout mapping (setScanout)

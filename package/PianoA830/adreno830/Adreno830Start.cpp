@@ -226,9 +226,7 @@ struct Adreno830Device {
 extern "C" {__attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;}
 namespace {
 Adreno830Device g830;
-/* UniXNU-piano (2026-11-23, GPU-PAGED P1, NativeAdrenoVm.h): the GPU VM's mode and limits, set by the board before S3. */
-extern "C" {volatile uint32_t native_adreno_gpu_mem_paged,native_adreno_gpu_mem_cap_mib,native_adreno_gpu_mem_reserve_mib,
-    native_adreno_gpu_pt_audit_s;}
+extern "C" {volatile uint32_t native_adreno_gpu_pt_audit_s;}
 A830Qualification gQualification;
 bool gQualificationEnabled=false;
 uint64_t gQualificationInjectAt=0;
@@ -1283,9 +1281,6 @@ IOReturn validateBoard(const Adreno830Board *board,Adreno830Failure *failure)
         return refuse(failure,A830S0StepLevels,A830ReasonArgument,0xff,board->common_level_count,shortest);
     if(!board->ddr_kbps || !board->ddr_levels || board->ddr_levels>A830VotesMaxDdr)
         return refuse(failure,A830S0StepLevels,A830ReasonArgument,0xfe,board->ddr_levels,A830VotesMaxDdr);
-    /* The write-combined BO pool is DRAM reserved in S3 (halved until a reservation succeeds, NativeAdrenoGpuContext):
-     * 64 MiB at least, never more than 2 GiB of the 6 GiB this phone has. */
-    if(board->pool_mib<64 || board->pool_mib>2048)return refuse(failure,A830S0StepPool,A830ReasonArgument,0,board->pool_mib);
     const Adreno830Board::Adreno830Knobs &knobs=board->knobs;
     const uint32_t ddrTop=board->ddr_levels-1u;   /* highest DDR level of the bus table */
     const struct {Adreno830Knob knob;uint32_t value,limit;} knobLimits[]={
@@ -1707,16 +1702,7 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
     adreno830_status_step(A830S3StepIrqs);
     d->smmu.attachIrqs();   /* 710/712, optional: failures are in irq_off and the banks are polled (annibale: never attached) */
     d->smmu_claimed=true;
-    /* The write-combined BO pool (pagani-gpu-pool, 512 MiB) while memory is still unfragmented, before the context tables:
-     * halved until a reservation succeeds, 64 MiB at least; none at all only costs scattered BOs (the GPU context keeps it). */
-    adreno830_status_step(A830S3StepPool);
     const unsigned oas=survey.output_bits>40?40:survey.output_bits;
-    uint32_t reserved=0;
-    /* UniXNU-piano (2026-11-23, GPU-PAGED P1, private P1-GATE.md): piano-gpu-mem=paged reserves no pool (every user BO is its own
-     * pageable named entry; the VM's tables come on demand). */
-    const bool paged=__atomic_load_n(&native_adreno_gpu_mem_paged,__ATOMIC_ACQUIRE)!=0;
-    if(!paged && (r=NativeAdrenoMemory::reservePoolBestEffort(oas?oas:40,b->pool_mib,64,true,&reserved))!=kIOReturnSuccess)
-        return refuse(f,A830S3StepPool,A830ReasonNoMemory,0,b->pool_mib,reserved,r);
     /* The GMU context (CB2, slot 1, SID 5, ASID 3) with every region of the firmware's PREALLOC plan mapped: the GMU fetches
      * its code from DDR through it (4.7.1-4.7.2). */
     adreno830_status_step(A830S3StepContext+A830S3Cb2);
@@ -1729,16 +1715,16 @@ IOReturn stageSmmu(Adreno830Device *d,Adreno830Failure *f)
                                             gmuMap,nullptr};
     if((r=d->gmu_context.bringUp(gmu,nullptr,&d->gmu_report))!=kIOReturnSuccess)
         return contextFailure(f,d->gmu_report,A830S3Cb2,r,NativeAdrenoGmuContext::Program,NativeAdrenoGmuContext::Attach);
-    /* The GPU context (CB0, slot 0, SID 0, ASID 1) with the BO pool reserved first, the TTBR1 guard, the LPAC stream (SID 1
+    /* The GPU context (CB0, slot 0, SID 0, ASID 1) with the TTBR1 guard, the LPAC stream (SID 1
      * on slot 3, before CP_SQE_CNTL = 1, 4.5.5) and the kernel buffers of 4.6.2. */
     adreno830_status_step(A830S3StepContext+A830S3Cb0);
     NativeAdrenoGpuContextConfig gpu={};
     gpu.programmer=d->smmu.programmer();gpu.bank=b->cb_gpu;gpu.asid=unsigned(b->cb_gpu)+1u;
     gpu.slot=survey.slot_gpu;gpu.lpac_slot=survey.slot_lpac;gpu.sid=b->sid_gpu;gpu.lpac_sid=b->sid_lpac;gpu.output_bits=0;
-    gpu.aperture_gib=b->knobs.va;gpu.pool_mib=paged?0:b->pool_mib;gpu.write_combined_pool=true;
-    gpu.paged=paged;
-    gpu.cap_bytes=uint64_t(__atomic_load_n(&native_adreno_gpu_mem_cap_mib,__ATOMIC_ACQUIRE))<<20;
-    gpu.reserve_bytes=uint64_t(__atomic_load_n(&native_adreno_gpu_mem_reserve_mib,__ATOMIC_ACQUIRE))<<20;
+    gpu.aperture_gib=b->knobs.va;
+#ifdef ADRENO830_MACOS
+    gpu.paged=true;
+#endif
     if((r=d->gpu_context.bringUp(gpu,nullptr,&d->gpu_report))!=kIOReturnSuccess) {
         const uint16_t bank=d->gpu_report.step==NativeAdrenoGpuContext::Lpac?A830S3Lpac:A830S3Cb0;
         return contextFailure(f,d->gpu_report,bank,r,NativeAdrenoGpuContext::Program,NativeAdrenoGpuContext::Lpac);
@@ -3274,12 +3260,8 @@ void dcvsPollFaults(void *)
 }
 void dcvsMemoryRow(void *,uint32_t *pool,uint32_t *used,uint32_t *imports,uint32_t *coherent)
 {
-    *pool=g830.gpu_context.poolMib();
     NativeAdrenoVm *vm=g830.gpu_context.vm();
-    /* used: the BO pool's MiB in use (it was always 0 here, which hid how much the clients hold); the VM's bytes go to the row's vm. */
-    uint32_t pool_mib=0,used_mib=0;
-    NativeAdrenoMemory::usage(&pool_mib,&used_mib,nullptr);
-    *used=used_mib;*imports=vm?uint32_t(vm->objectCount()):0;
+    *pool=0;*used=0;*imports=vm?uint32_t(vm->objectCount()):0;
     adreno830_status_vm(vm?vm->mappedBytes():0);
     *coherent=native_adreno_coherent_imports();
     /* The publish shell's second: orphaned cores retried, then who holds the GPU memory (the MEM row's tail, ARCHITECTURE 8.4). */

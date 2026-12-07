@@ -68,13 +68,12 @@ enum Adreno830Knob : uint32_t {
      * collapse instead. Other bits are not the GPU's: S0 checks no range. */
     Adreno830KnobScreenOff,
     /* pagani-gpu-kopt=<bits> (default NativeAdrenoKoptAll): the kernel-side latency changes of 2026-10-31, a bit each (NativeAdrenoKopt.h);
-     * S0 refuses any other bit. The last knob this board word has room for: the pool flag takes bit 31. */
+     * S0 refuses any other bit. The knob presence bits occupy a 32-bit word. */
     Adreno830KnobKopt,Adreno830KnobCount
 };
-static_assert(uint32_t(Adreno830KnobCount)<=31,"Adreno830Board::flags: a bit per knob, then Adreno830BoardFlagPool");
+static_assert(uint32_t(Adreno830KnobCount)<=31,"Adreno830Board::flags: a bit per knob");
 enum : uint32_t {
     Adreno830StopNever=0xffffffff,   /* knobs.stop when pagani-gpu-stop is absent */
-    Adreno830BoardFlagPool=1u<<Adreno830KnobCount,   /* pagani-gpu-pool was given (pool_mib) */
 };
 
 struct Adreno830Board {
@@ -90,7 +89,6 @@ struct Adreno830Board {
     uint8_t slot_gpu,slot_lpac,slot_gmu;             /* preferred 0, 3, 1 */
     uint8_t cb_gpu,cb_gmu;                           /* 0, 2 */
     uint32_t smmu_actlr;                             /* 0x303 */
-    uint32_t pool_mib;                               /* 512 */
     uint32_t qfprom_speedbin_offset,speedbin_bits;   /* 0x138, 9 */
     const Adreno830Level *levels[Adreno830BinCount];uint8_t level_count[Adreno830BinCount];uint8_t initial_level[Adreno830BinCount];
     uint32_t bin_speed[Adreno830BinCount],bin_sku_count[Adreno830BinCount],bin_sku[Adreno830BinCount][Adreno830BinSkus];
@@ -158,7 +156,6 @@ inline constexpr struct {const char *name;Adreno830KnobField field;} Adreno830Kn
     {"pagani-gpu-ttarget",&Adreno830Board::Adreno830Knobs::ttarget},
     {"pagani-screenoff",&Adreno830Board::Adreno830Knobs::screenoff},
     {"pagani-gpu-kopt",&Adreno830Board::Adreno830Knobs::kopt}};
-inline constexpr const char *Adreno830PoolKnobName="pagani-gpu-pool";
 /* The system's diagnostic switch (BootProgress's stall probe, PaganiDiag): here it turns on the run-time lines of ARCHITECTURE 8.8 and 6.2
  * (adreno830_status_diag). The test images carry it; a default boot, and the loop images that have only the 32 KiB events ring, do not. */
 inline constexpr const char *Adreno830SystemDiagName="pagani-diag";
@@ -184,21 +181,17 @@ static inline void Adreno830KnobDefaults(Adreno830Board::Adreno830Knobs *knobs)
     knobs->profile=A830ProfileAnnibale;knobs->hwsched=0;knobs->trace=1;knobs->ttarget=95;knobs->kopt=NativeAdrenoKoptSupported;
 }
 
-/* Fill board->knobs, board->flags and board->pool_mib from a boot-argument getter (PE_parse_boot_argn on the device, a table in
- * the host tests). get returns true and the value when the argument is present. The board's own pool_mib and smmu_actlr are
- * the defaults of pagani-gpu-pool and pagani-gpu-actlr. Values are taken as given; adreno830_start validates them. */
+/* Fill board->knobs and board->flags from boot arguments. The board's smmu_actlr supplies its default. */
 static inline void Adreno830ParseKnobs(Adreno830Board *board,bool (*get)(void *cookie,const char *name,uint32_t *value),void *cookie)
 {
     if(!board || !get)return;
     Adreno830KnobDefaults(&board->knobs);
     if(board->smmu_actlr)board->knobs.actlr=board->smmu_actlr;
-    board->flags&=~((1u<<Adreno830KnobCount)-1u|Adreno830BoardFlagPool);
+    board->flags&=~((1u<<Adreno830KnobCount)-1u);
     for(unsigned i=0;i<Adreno830KnobCount;++i) {
         uint32_t value=0;
         if(get(cookie,Adreno830KnobTable[i].name,&value)) {board->knobs.*Adreno830KnobTable[i].field=value;board->flags|=1u<<i;}
     }
-    uint32_t pool=0;
-    if(get(cookie,Adreno830PoolKnobName,&pool)) {board->pool_mib=pool;board->flags|=Adreno830BoardFlagPool;}
     board->qualification_r3b=0;
     (void)get(cookie,"pagani-gpu-r3b",&board->qualification_r3b);
     board->qualification_exit_test=0;

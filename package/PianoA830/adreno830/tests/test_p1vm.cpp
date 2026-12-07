@@ -3,7 +3,7 @@
  * (piano-gpu-mem=paged) over the IOKit doubles and the A830 SMMU model (its TLB I/O: single 64-bit TLBIVAL, 32-bit TLBIASID and
  * TLBSYNC). What it shows: the paged root encodes the same context image as the live table pool but for TTBR0; maps write exactly the
  * kit's leaves from each BO's spans, read no SMMU register and keep one record per mapping; reserve-then-commit refusals (table
- * pages, the mapped-bytes cap, the render server's reserve) write nothing and never poison; unmaps never unlink a table and invalidate
+ * pages) write nothing and never poison; unmaps never unlink a table and invalidate
  * by page up to 512 pages, else by ASID; the tick's trim unlinks emptied tables, issues one TLBIASID + TLBSYNC and frees the pages only
  * after a successful sync; findAddress, largestClientHole, handleAt and locate over the records; the table audit; poisoning keeps every
  * page. Then the replay of the gpu-paged0c H-on peak (console.out:48282: 54 clients, 7625 objects, 4003 MiB by client, all scattered
@@ -13,6 +13,7 @@
 #include "XnuMemoryFixture.h"
 #include "A830SmmuModel.h"
 #include "NativeAdrenoVm.h"
+#include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoKopt.h"
 #include "NativeAdrenoPoolBypass.h"
 #include "NativeAdrenoSmmuContext.h"
@@ -87,13 +88,11 @@ struct Paged {
     uint64_t root=0;
     std::vector<uint32_t> scratch=std::vector<uint32_t>(size_t(1)<<16);
 };
-static NativeAdrenoVmPagedConfig config(uint64_t aperture=UINT64_C(64)<<30,uint64_t cap=0,uint64_t reserve=0,size_t table_cap=0,
+static NativeAdrenoVmPagedConfig config(uint64_t aperture=UINT64_C(64)<<30,size_t table_cap=0,
     Paged *p=nullptr)
 {
     NativeAdrenoVmPagedConfig c;
     c.input_bits=36;c.output_bits=36;   /* SM8750: IDR2 0x5511, OAS 36 */c.aperture=aperture;
-    if(cap)c.cap_bytes=cap;
-    if(reserve)c.reserve_bytes=reserve;
     if(table_cap)c.table_cap_pages=table_cap;
     if(p) {c.alias_scratch=p->scratch.data();c.alias_scratch_entries=p->scratch.size();}
     return c;
@@ -117,18 +116,17 @@ static void down(Paged &p)
     CHECK(p.vm.objectCount()==0 && !p.vm.detach() && !p.vm.releasePaged());
     CHECK(fixture.live.empty() && fixture.metadata.empty());
 }
-static IOReturn clientMap(NativeAdrenoVm &vm,NativeAdrenoMemory *m,uint64_t iova,unsigned perms,uint64_t *handle,bool render,
+static IOReturn clientMap(NativeAdrenoVm &vm,NativeAdrenoMemory *m,uint64_t iova,unsigned perms,uint64_t *handle,bool,
     uint8_t *why=nullptr)
 {
 #ifdef ADRENO830_MACOS
     NativeAdrenoVmRefusal r{};
-    const IOReturn status=vm.mapClient(m,iova,perms,0,2,handle,render?0:NativeAdrenoVmRenderReserveObjects,
-        render?0:NativeAdrenoVmRenderReserveSpans,&r);
+    const IOReturn status=vm.mapClient(m,iova,perms,0,2,handle,&r);
     if(why)*why=r.why;
     return status;
 #else
     if(why)*why=0;
-    return vm.mapClient(m,iova,perms,0,2,handle,render?0:NativeAdrenoVmRenderReserveObjects,render?0:NativeAdrenoVmRenderReserveSpans);
+    return vm.mapClient(m,iova,perms,0,2,handle);
 #endif
 }
 static NativeAdrenoVmPagedStats stats(const NativeAdrenoVm &vm) {NativeAdrenoVmPagedStats s;vm.pagedStats(&s);return s;}
@@ -167,7 +165,7 @@ static void importPreflight()
         CHECK(native_adreno_import_preflight.fallback==before.fallback+(oom?4:enabled?2:0));
         char line[NativeAdrenoP0bLineBytes];
         constexpr unsigned preflightRow=NativeAdrenoPaths+5+NativeAdrenoP0bMapKinds;
-        CHECK((NativeAdrenoPoolBypassLine(preflightRow,line,sizeof line)>0)==enabled);
+        CHECK((NativeAdrenoBackingLine(preflightRow,line,sizeof line)>0)==enabled);
         if(enabled)CHECK(strstr(line,"import preflight indexed=")==line && strstr(line," degraded="));
         ArmSmmu4KPagedAuditResult audit{};
         CHECK(!p.vm.poisoned() && !p.vm.auditTables(&audit) && audit.leaves==3);
@@ -194,7 +192,7 @@ static void windowServerVa()
     constexpr uint64_t gib=UINT64_C(1)<<30, page=4096;
     const auto &window=NativeAdrenoClientWindows256G[0];
     Paged p;
-    auto cfg=config(256*gib,10*gib,1536ull<<20);
+    auto cfg=config(256*gib);
     cfg.input_bits=38;
     OK(!up(p,cfg));
     ArmSmmu4KContextConfig context=*p.smmu.configuration();
@@ -253,7 +251,7 @@ static void transactions()
 {
     Paged p;
     fixture.mode=ScatterUnlessContiguous;
-    CHECK(up(p,config(UINT64_C(64)<<30,0,0,0,&p))==kIOReturnSuccess);
+    CHECK(up(p,config(UINT64_C(64)<<30,0,&p))==kIOReturnSuccess);
     /* a kernel buffer as the GPU context maps them: privileged read/write at 0x300000, contiguous */
     NativeAdrenoMemory memptrs;
     CHECK(!memptrs.allocate(4096,40,true,4096));
@@ -355,7 +353,7 @@ static void reserveCommit()
 {
     {
         Paged p;
-        CHECK(up(p,config(UINT64_C(64)<<30,0,0,4))==kIOReturnSuccess);   /* 4 table pages: the root + 3 */
+        CHECK(up(p,config(UINT64_C(64)<<30,4))==kIOReturnSuccess);   /* 4 table pages: the root + 3 */
         NativeAdrenoMemory a,b;
         CHECK(!a.allocateUser(4096,40,4096,true) && !b.allocateUser(4096,40,4096,true));
         uint64_t ha=0,hb=0;uint8_t why=0;
@@ -399,23 +397,118 @@ static void reserveCommit()
         down(p);
     }
 }
-/* Bytes, not ranges: every client under the cap, every one but the render server leaves the reserve. */
-static void capReserve()
+/* The same client admits mappings beyond the retired 7168 MiB cap. Sparse host storage models VM pages. */
+static void capFreeAdmission()
 {
     Paged p;
-    CHECK(up(p,config(UINT64_C(64)<<30,UINT64_C(64)<<20,UINT64_C(16)<<20))==kIOReturnSuccess);
-    std::vector<NativeAdrenoMemory> bos(10);
-    std::vector<uint64_t> h(10,0);
-    for(auto &b:bos)CHECK(!b.allocateUser(UINT64_C(8)<<20,40,UINT64_C(8)<<20,true));
-    uint8_t why=0;
-    size_t i=0;
-    for(;i<10;++i)if(clientMap(p.vm,&bos[i],UINT64_C(0x100000000)+i*(UINT64_C(16)<<20),3,&h[i],false,&why))break;
-    OK(i==6 && WHY(why,ReserveBytes) && !bos[6].deviceReferences() && stats(p.vm).refused_reserve==1);   /* 48 MiB mapped + 8 > 64 - 16 */
-    for(;i<10;++i)if(clientMap(p.vm,&bos[i],UINT64_C(0x100000000)+i*(UINT64_C(16)<<20),3,&h[i],true,&why))break;
-    OK(i==8 && WHY(why,Cap) && stats(p.vm).refused_cap==1 && stats(p.vm).mapped==UINT64_C(64)<<20 && !p.vm.poisoned());
-    for(size_t k=0;k<8;++k)CHECK(!p.vm.unmap(h[k]));
-    for(auto &b:bos)CHECK(!b.release());
+    CHECK(!up(p,config()));
+    constexpr uint64_t GiB=UINT64_C(1)<<30;
+    NativeAdrenoMemory bos[8];
+    uint64_t handles[8]{};
+    fixture.sparse_pageable=true;
+    for(size_t i=0;i<8;++i) {
+        CHECK(!bos[i].allocateUser(GiB,36,GiB,true));
+        CHECK(!clientMap(p.vm,&bos[i],(i+1)*GiB,3,&handles[i],false));
+    }
+    fixture.sparse_pageable=false;
+    OK(stats(p.vm).mapped==8*GiB && !p.vm.poisoned());
+    for(size_t i=0;i<8;++i)CHECK(!p.vm.unmap(handles[i]) && !bos[i].release());
     CHECK(!p.vm.trimTables());
+    down(p);
+}
+
+static void connectionResidency()
+{
+    Paged p;
+    CHECK(!up(p,config()));
+    NativeAdrenoUserClient client;
+    NativeAdrenoRing ring;
+    NativeAdrenoSubmit submit;
+    uint32_t regs[0x1000]{},ringmem[8192]{},fences[1024]{};
+    const NativeAdrenoRingIo io{regs,
+        [](void *cookie,uint32_t reg,uint32_t value) {static_cast<uint32_t *>(cookie)[reg]=value;return 0;},
+        [](void *cookie,uint32_t reg,uint32_t *value) {*value=static_cast<uint32_t *>(cookie)[reg];return 0;},
+        [](void *) {return 0;},nullptr,nullptr,nullptr};
+    const NativeAdrenoRingCache cache{nullptr,[](void *,const volatile uint32_t *,size_t) {return 0;},
+        [](void *,volatile uint32_t *,size_t) {return 0;}};
+    const NativeAdrenoRingClock clock{nullptr,[](void *) {return uint64_t(0);},[](void *) {return 0;}};
+    CHECK(!ring.attach(&io,&cache,ringmem,sizeof ringmem,0x100000,fences,sizeof fences,0x108000));
+    p.vm.setFenceSource(&fences[1]);
+    CHECK(!submit.attach(&p.vm,&ring));
+    CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,36,36,NativeAdrenoClientMinObjects));
+    constexpr uint64_t base=0x20000000,page=4096;
+    CHECK(!client.setScope(0,base,16*page));
+    auto make=[&](uint64_t iova) {
+        NativeAdrenoAbiBoAlloc request{page,12,0};
+        NativeAdrenoAbiBoAllocReply reply{};
+        CHECK(!client.allocBo(&request,&reply,&clock));
+        NativeAdrenoAbiBoMap map{reply.handle,iova,3,0,2,0};
+        NativeAdrenoAbiBoMapReply result{};
+        CHECK(!client.mapBo(&map,&result) && result.iova==iova);
+        return reply.handle;
+    };
+    const uint64_t gpu=make(base),cpu=make(base+page),display=make(base+2*page),idle=make(base+3*page);
+    auto *gpuMemory=client.memoryOf(gpu);
+    auto *gpuDescriptor=gpuMemory->retainVmCpuDescriptor();
+    CHECK(gpuDescriptor);
+    gpuDescriptor->release();
+    static_cast<uint8_t *>(gpuDescriptor->raw)[32]=0x93;
+    NativeAdrenoAbiBoCpuMap cpuMap{cpu};
+    NativeAdrenoAbiBoCpuMapReply cpuView{};
+    CHECK(!client.cpuMap(&cpuMap,&cpuView));
+    CHECK(client.memoryOf(display)->displayLease().begin());
+    NativeAdrenoAbiSubmit job{};
+    job.buffer_count=1;
+    job.buffers[0]={gpu,base,16}; // idle is an unlisted BO of the same connection.
+    NativeAdrenoAbiSubmitReply jr{};
+    CHECK(!client.submit(&job,&jr,&clock));
+    const unsigned before=fixture.completed,syncs=model.tlbsync,asids=model.tlbiasid;
+    client.reclaim(false);
+    OK(fixture.completed==before && p.vm.pagedLeaf(base+3*page) && model.tlbsync==syncs);
+    fences[1]=jr.fence;
+    fences[0]=ring.writeIndex();
+    client.reclaim(false);
+    OK(fixture.completed==before+2 && model.tlbsync==syncs+1 && model.tlbiasid==asids+1);
+    OK(!p.vm.pagedLeaf(base) && !p.vm.pagedLeaf(base+3*page));
+    OK(p.vm.pagedLeaf(base+page) && p.vm.pagedLeaf(base+2*page));
+    OK(!p.vm.auditTables());
+
+    gpuDescriptor->physical_base+=0x100000;
+    const auto prepared=fixture.prepared;
+    fixture.prepare_fail=true;
+    OK(client.submit(&job,&jr,&clock)==kIOReturnIOError && !jr.fence && !p.vm.pagedLeaf(base));
+    fixture.prepare_fail=false;
+    OK(!client.submit(&job,&jr,&clock) && fixture.prepared==prepared+3);
+    OK((p.vm.pagedLeaf(base)&UINT64_C(0x0000fffffffff000))==gpuDescriptor->physical_base &&
+        static_cast<uint8_t *>(gpuDescriptor->raw)[32]==0x93 && p.vm.pagedLeaf(base+3*page));
+    fences[1]=jr.fence;
+    fences[0]=ring.writeIndex();
+
+    auto setPurge=[&](uint64_t handle,uint32_t state,NativeAdrenoAbiBoSetPurgeableReply &result) {
+        NativeAdrenoAbiBoSetPurgeable change{handle,state,0};
+        return client.dispatch(NativeAdrenoMethodBoSetPurgeable,&change,sizeof change,&result,sizeof result,&clock);
+    };
+    NativeAdrenoAbiBoSetPurgeableReply state{};
+    OK(setPurge(cpu,NativeAdrenoPurgeableVolatile,state)==kIOReturnBusy && !state.previous_state);
+    OK(setPurge(display,NativeAdrenoPurgeableEmpty,state)==kIOReturnBusy);
+    OK(!setPurge(idle,NativeAdrenoPurgeableVolatile,state) && state.previous_state==NativeAdrenoPurgeableNonVolatile);
+    NativeAdrenoAbiBoCpuMap volatileMap{idle};
+    NativeAdrenoAbiBoCpuMapReply volatileView{};
+    OK(client.cpuMap(&volatileMap,&volatileView)==kIOReturnNotReady);
+    NativeAdrenoAbiBoAlloc request{page,12,0};
+    NativeAdrenoAbiBoAllocReply spare{};
+    CHECK(!client.allocBo(&request,&spare,&clock));
+    NativeAdrenoAbiBoMap overlap{spare.handle,base+3*page,3,0,2,0};
+    NativeAdrenoAbiBoMapReply mapped{};
+    OK(client.mapBo(&overlap,&mapped)==kIOReturnBusy && !mapped.iova);
+    client.reclaim(true);
+    OK(!setPurge(idle,NativeAdrenoPurgeableNonVolatile,state) && state.previous_state==NativeAdrenoPurgeableEmpty);
+    overlap.iova=base+4*page;
+    OK(!client.mapBo(&overlap,&mapped) && p.vm.pagedLeaf(base+3*page));
+    NativeAdrenoAbiBoCpuUnmap cpuUnmap{cpu,cpuView.token,0};
+    CHECK(!client.cpuUnmap(&cpuUnmap));
+    client.memoryOf(display)->displayLease().end();
+    CHECK(!client.releaseAll(&clock,0) && !submit.detach());
     down(p);
 }
 /* The tick's trim releases only after its TLBSYNC: a sync that fails poisons the VM and keeps every unlinked page; the streams fault. */
@@ -549,7 +642,7 @@ static unsigned replay(bool full)
     }
     Paged p;
     fixture.mode=ScatterUnlessContiguous;
-    CHECK(up(p,config(UINT64_C(64)<<30,0,0,0,&p),true)==kIOReturnSuccess);   /* the annibale programmer: sync_after_map */
+    CHECK(up(p,config(UINT64_C(64)<<30,0,&p),true)==kIOReturnSuccess);   /* the annibale programmer: sync_after_map */
     /* the six kernel buffers (contiguous) */
     static const uint64_t kIova[6]={0x100000,0x180000,0x200000,0x300000,0x301000,0x302000};
     static const size_t kBytes[6]={0x1C000,0x7000,0x8000,0x1000,0x1000,0x1000};
@@ -597,20 +690,6 @@ static unsigned replay(bool full)
     const uint64_t a0=nowUs();
     const IOReturn audited=p.vm.auditTables(&audit);
     const uint64_t auditUs=nowUs()-a0;
-    /* past the peak: other clients' 64 MiB BOs until the render server's reserve refuses, then the render server's into it */
-    size_t extra=0,reserveRefused=0;
-    uint64_t atRefusal=0;
-    uint8_t why=0;
-    if(full) {
-        for(unsigned s=1;s<=47 && !reserveRefused;) {
-            if(next[s]+(UINT64_C(64)<<20)>base(s)+(UINT64_C(1)<<30)) {++s;continue;}
-            const IOReturn status=mapOne(s,UINT64_C(64)<<20,false,&why);
-            if(status==kIOReturnNoResources) {++reserveRefused;atRefusal=stats(p.vm).mapped;}
-            else {CHECK(!status);++extra;}
-        }
-        CHECK(!mapOne(0,UINT64_C(64)<<20,false,&why));   /* the render server, inside its reserve */
-    }
-    const NativeAdrenoVmPagedStats past=stats(p.vm);
     /* everything unmapped (the TLB plans), then the tick's trims */
     model.tlbival.clear();
     const unsigned asid0=model.tlbiasid;
@@ -635,21 +714,14 @@ static unsigned replay(bool full)
         (unsigned long long)top.chunks,top.chunk_pages*4096.0/1048576.0,(unsigned long long)top.free_pages,(unsigned long long)top.leaves,
         pages?double(mapUs)/double(pages):0.0,size_t(t1-t0),used?double(mapUs)/double(used):0.0,micRefused,audited?"FAILED":"ok",
         size_t(audit.tables),size_t(audit.leaves),(unsigned long long)auditUs);
-    if(full)std::printf("REPLAY past the peak: %zu more 64 MiB BOs of other clients until the reserve refused (%zu refusal at %.0f MiB mapped, "
-        "the limit %u MiB), then the render server's 64 MiB inside the reserve: mapped; refusals tables %llu cap %llu reserve %llu\n",
-        extra,reserveRefused,double(atRefusal)/1048576.0,unsigned((NativeAdrenoVmPagedCapDefault-NativeAdrenoVmPagedReserveDefault)>>20),
-        (unsigned long long)past.refused_tables,(unsigned long long)past.refused_cap,(unsigned long long)past.refused_reserve);
     std::printf("REPLAY unmap all: %zu unmaps in %llu us; TLB plans: TLBIVAL %llu (%llu pages), TLBIASID %llu (+%u with the trims); "
         "%llu tables left empty, %zu trims retired %zu pages in %llu us; table pages %llu -> %llu\n",used,(unsigned long long)unmapUs,
         (unsigned long long)(unmapped.unmap_val-top.unmap_val),(unsigned long long)(unmapped.unmap_val_pages-top.unmap_val_pages),
         (unsigned long long)(unmapped.unmap_asid-top.unmap_asid),trimAsids,
         (unsigned long long)unmapped.kept_empty,trims,retired,(unsigned long long)trimUs,(unsigned long long)unmapped.table_pages,
         (unsigned long long)end.table_pages);
-    CHECK(!refusals && !micRefused && !audited && peakRecords==7631 && !top.refused_tables && !top.refused_cap && !top.refused_reserve);
+    CHECK(!refusals && !micRefused && !audited && peakRecords==7631 && !top.refused_tables);
     CHECK(!p.vm.poisoned() && end.table_pages<=8 && model.violations==0 && model.aborts==0);
-    if(full)CHECK(reserveRefused==1 && past.refused_reserve==1 && !past.refused_cap &&
-                  atRefusal<=NativeAdrenoVmPagedCapDefault-NativeAdrenoVmPagedReserveDefault &&
-                  atRefusal+(UINT64_C(64)<<20)>NativeAdrenoVmPagedCapDefault-NativeAdrenoVmPagedReserveDefault);
     down(p);
     fixture.mode=Contiguous;
     return unsigned(order.size()+2);
@@ -667,7 +739,8 @@ int main(int argc,char **argv)
     transactions();
     syncAfterMap();
     reserveCommit();
-    capReserve();
+    capFreeAdmission();
+    connectionResidency();
     trimBudget();
     trimOrder();
     publishFailure();
@@ -675,7 +748,7 @@ int main(int argc,char **argv)
     std::printf("PASS: paged GPU VM (GPU-PAGED P1): %u checks: the paged root encodes the live pool's image but TTBR0; leaves from each BO's "
         "spans, no SMMU register per map, one record per mapping (findAddress, handleAt, locate, holes); unmaps never unlink a table "
         "(TLBIVAL <= 512 pages, else TLBIASID); the tick's trim: one TLBIASID + TLBSYNC, pages freed only after it; reserve-then-"
-        "commit refusals (table cap, a list that cannot grow), the cap and the render server's reserve in bytes, none poisons; a failed "
+        "commit refusals (table cap, a list that cannot grow), 8 GiB of cap-free admission; a failed "
         "sync or publish poisons and keeps every page; replay of the gpu-paged0c H-on peak at 1/16 bytes: %u objects, 0 refused\n",
         checks,replayed);
     return 0;

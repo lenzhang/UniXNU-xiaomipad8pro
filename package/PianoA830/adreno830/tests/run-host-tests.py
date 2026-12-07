@@ -53,10 +53,9 @@ KNOWN = {
         'CPU wait), per-connection faults with FAR attribution, 32 slots with 4 GiB (1+3 large+8 small)/16 GiB (1+3 large+28 '
         'small)/2 GiB windows, slot classes (apps leave 3/4 small slots to the listed processes, which may borrow a large one; an '
         'app never takes a large one), terms per process (the render server\'s in any slot), per-name rows (an idle row without '
-        'hangs given up), the grant and large-client lists and the open policy with the hang refusal, capacity 256..16384 and the '
-        'render server\'s reserve (mapping records, table ranges, BO pool), imports with direction-split maintenance, M9 scanout '
-        'import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no Memory lock outside the '
-        'pool), dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous '
+        'hangs given up), the grant and large-client lists and the open policy with the hang refusal, capacity 256..16384, '
+        'imports with direction-split maintenance, M9 scanout '
+        'import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no Memory lock on owned BO allocation or release), dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous '
         'fallback, poisoned commit, CPU leases, queues, connection bytes by kind, teardown past a refused object, the external '
         'range\'s second in-flight job (machdep.piano_gpu_ext_inflight=2) with the third waiting and an in-order retire', 'M7/M9/M10'),
     'test_pagedvm': ([], ['smmu'],
@@ -65,11 +64,9 @@ KNOWN = {
         '2 churn runs (8000 operations, every table page back); gpu-daily3 peak replay 5328 objects 3068 MiB: 1565 table pages '
         'global, 1582 per process (18 spaces), worst case 32834', 'GPU-PAGED P0a'),
     # UniXNU-piano (2026-11-23, GPU-PAGED P1): the GPU VM's paged mode (piano-gpu-mem=paged) and the gpu-paged0c peak replay at 1/16
-    'test_p1vm': (CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoSmmuContext.cpp'], ['smmu'], None, 'GPU-PAGED P1'),
+    'test_p1vm': (SUBMIT + ['NativeAdrenoSmmuContext.cpp', 'NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'], None, 'GPU-PAGED P1'),
     # UniXNU-piano (2026-11-23, GPU-PAGED P1b): split user BOs wired in parallel, and the allocation path's micro-benchmark
     'test_p1wire': (['NativeAdrenoMemory.cpp'], [], None, 'GPU-PAGED P1b'),
-    # UniXNU-piano (2026-11-22, GPU-PAGED P0b): the pool bypass through the user client (test_userclient's fixture and doubles)
-    'test_poolbypass': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'], None, 'GPU-PAGED P0b'),
     'test_timer': (['NativeAdrenoTimer.cpp'], [],
         'PASS: GMU AO counter at gmu +0x47100/+0x47104 and CP 0x8E7/0x8E8, 19 high-low-high reads (rollovers included), 12 '
         'refusals over a software counter peer', 'M6'),
@@ -104,8 +101,8 @@ KNOWN = {
         'PASS: 29 exact row layouts, 20384 bounded rows (worst cases on every page and random blocks, 80524 rows checked), '
         '11 publish transitions and 10 run-time writers; seq, the overlay and the registry move only on changed text', 'M0'),
     'test_start': (['Adreno830Status.cpp', 'Adreno830Start.cpp', 'NativeAdrenoFirmware.cpp', 'NativeAdrenoSha256.cpp'], [],
-        'PASS: 17 full runs, 12 pagani-gpu-stop runs, 54 injected stage failures (each failing once with the module\'s step '
-        'and reason, S5 cold boot at most 3 attempts), 120 S0 board faults, 12 power/recovery hooks and 26 boot-argument '
+        'PASS: 17 full runs, 12 pagani-gpu-stop runs, 53 injected stage failures (each failing once with the module\'s step '
+        'and reason, S5 cold boot at most 3 attempts), 119 S0 board faults, 12 power/recovery hooks and 26 boot-argument '
         'cases over host doubles', 'M0'),
     'test_sm8750_power': (['platform/sm8750/Sm8750GpuPower.c'], [],
         'PASS: SM8750 GPU power-up follows the Linux clock semantics observed on PKX110', ''),

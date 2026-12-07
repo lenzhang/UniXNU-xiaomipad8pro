@@ -44,7 +44,7 @@ static int abiExtensionsTests()
     CHECK(!p.client.attachDeviceInfo(&device));
     NativeAdrenoAbiDeviceInfo expected_device=device,device_reply{};
     expected_device.va_size=ArenaBytes/2;
-    const NativeAdrenoAbiParams expected_params{2,32,36,1,p.client.maxObjectBytes()};
+    const NativeAdrenoAbiParams expected_params{NativeAdrenoAbiVersion,32,36,1,p.client.maxObjectBytes()};
     NativeAdrenoAbiParams params{};
     CHECK(!abiCall(p.client,1,nullptr,0,&params,sizeof(params)) && !memcmp(&params,&expected_params,sizeof(params)));
     CHECK(!abiCall(p.client,15,nullptr,0,&device_reply,sizeof(device_reply)) &&
@@ -170,7 +170,7 @@ static int abiExtensionsTests()
 
     /* A legacy job hangs first. The innocent manifest job retains its IB and original fence through recovery. */
     NativeAdrenoUserClient culprit;
-    CHECK(!culprit.open(2,&p.vm,&p.execbuf,&p.ring,32,36));
+    CHECK(!culprit.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36));
     CHECK(!culprit.setScope(2*NativeAdrenoAbiMaxQueues,Base+ArenaBytes/2,ArenaBytes/2));
     const auto culprit_ib=allocMapped(culprit,4096,Base+ArenaBytes/2);
     std::vector<uint32_t> replay_store(NativeAdrenoSubmitReplayStoreWords);

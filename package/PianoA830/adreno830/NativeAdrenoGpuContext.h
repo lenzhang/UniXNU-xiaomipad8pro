@@ -17,9 +17,7 @@
  *   pwrup    0x301000  0x1000   the power-up register list; privileged read/write
  *   scratch  0x302000  0x1000   the first submissions' scratch; privileged read/write
  * Every buffer is GPU non-cacheable outer shareable and CPU write-combined (ARCHITECTURE 4.14.1: barriers only, no cache
- * maintenance; the CPU view `cpu` is the kernel's mapping after its pages became write-combined). The write-combined BO pool
- * of the clients is reserved first (pool_mib, halved until a reservation succeeds, ARCHITECTURE 3.4 S3). Bank, ASID, slots and
- * stream IDs are board inputs. Nothing is torn down. */
+ * maintenance; the CPU view `cpu` is the kernel's mapping after its pages became write-combined). Bank, ASID, slots and stream IDs are board inputs. */
 enum : uint64_t {
     GpuSqeIova=0x100000, GpuAqeIova=0x180000, GpuRingIova=0x200000, GpuMemptrsIova=0x300000, GpuPwrupIova=0x301000,
     GpuScratchIova=0x302000, GpuNullGuardBytes=0x100000, GpuGmemIova=0x4000000, GpuGmemBytes=0xC00000,
@@ -42,12 +40,8 @@ struct NativeAdrenoGpuContextConfig {
                                      * 64 (32833 table pages, 128 MiB, a 36-bit input; else 16, else 4); gpu/slots2: 256 (the macOS
                                      * default: a 38-bit input in paged mode, tables on demand; else 64, 16, 4. Without paged mode 256
                                      * asks for 64: the preallocated 256 GiB table would be 512 MiB) */
-    uint32_t pool_mib;              /* pagani-gpu-pool (512); 0: no pool, every BO scattered */
-    bool write_combined_pool;       /* the pool's pages write-combined once (user BOs are write-combined) */
-    /* UniXNU-piano (2026-11-23, GPU-PAGED P1, private P1-GATE.md): piano-gpu-mem=paged: no BO pool, no table pool, the VM's paged
-     * mode (tables on demand at TTBR0, one record per mapping); cap_bytes/reserve_bytes 0 = the defaults (7168/1536 MiB). */
+    /* On-demand TTBR0 tables with one record per mapping. */
     bool paged=false;
-    uint64_t cap_bytes=0,reserve_bytes=0;
 };
 class NativeAdrenoGpuContext final {
     NativeAdrenoMemory tables_,guard_,buffers_[GpuBufferCount];
@@ -59,7 +53,6 @@ class NativeAdrenoGpuContext final {
     uint32_t *alias_scratch_=nullptr;
     uint64_t aperture_=0;
     unsigned output_bits_=0;
-    uint32_t pool_mib_=0;
     bool ready_=false,used_=false,paged_=false;
 public:
     enum Step : uint32_t {Allocate=1,Prepare,Program,Attach,Lpac,VmAttach,Map,Ready};
@@ -85,7 +78,6 @@ public:
     {return aperture_>GpuApertureBytes64G?38u:aperture_>GpuApertureBytes16G?36u:aperture_>GpuApertureBytes?34u:32u;}
     uint64_t guardTable() const {return guard_.spanCount()?guard_.spans()[0].physical:0;}
     unsigned outputBits() const {return output_bits_;}
-    uint32_t poolMib() const {return pool_mib_;}   /* the pool reserved (0: none) */
     bool paged() const {return paged_;}             /* UniXNU-piano: GPU-PAGED P1 */
     /* The client window of the aperture: [GpuClientBase, aperture end) (ARCHITECTURE 6.2). */
     uint64_t clientEnd() const {return aperture_;}

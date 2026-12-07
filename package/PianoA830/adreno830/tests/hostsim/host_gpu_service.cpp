@@ -160,10 +160,8 @@ bool build() {
     NativeAdrenoGpuContextConfig config{};
     config.programmer=&programmer;
     config.bank=0;config.asid=1;config.slot=0;config.lpac_slot=3;config.sid=0;config.lpac_sid=1;
-    config.output_bits=0;config.aperture_gib=va16()?16:a830()?4:2;config.pool_mib=0;config.write_combined_pool=false;
-    /* UniXNU-piano (2026-11-12): HOSTSIM_POOL_MIB=<MiB>: a BO pool of that size, as S3 reserves on the device (pagani-gpu-pool; none by
-     * default here), so a BO the pool can hold is one span of it (a 16384x16384 texture's 1 GiB among them). */
-    if(const char *pool=std::getenv("HOSTSIM_POOL_MIB"))config.pool_mib=uint32_t(std::strtoul(pool,nullptr,0));
+    config.output_bits=0;config.aperture_gib=va16()?16:a830()?4:2;
+
     NativeAdrenoGmuContextReport report;
     const IOReturn up=context->bringUp(config,nullptr,&report);
     if(up!=kIOReturnSuccess) {std::fprintf(stderr,"host gpu: context bring-up failed %d at step %u\n",up,report.step);return false;}
@@ -217,9 +215,7 @@ int host_gpu_open() {
         if(slot>=NativeAdrenoMaxClients || !windows[slot].bytes) {
             std::fprintf(stderr,"host gpu: slot %u has no window\n",slot);client.releaseAll(&clock_,0);return kIOReturnNotReady;
         }
-        if(terms.reserve)
-            (void)client.setReserve(NativeAdrenoVmRenderReserveObjects,NativeAdrenoVmRenderReserveSpans,
-                NativeAdrenoMemory::poolBytes()/NativeAdrenoPoolRenderShare);
+
         if(slot)std::fprintf(stderr,"host gpu: slot %u window 0x%llx + 0x%llx, %zu objects\n",slot,
             (unsigned long long)windows[slot].start,(unsigned long long)windows[slot].bytes,terms.objects);
         st=client.setScope(slot*NativeAdrenoAbiMaxQueues,windows[slot].start,windows[slot].bytes);

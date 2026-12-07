@@ -308,7 +308,7 @@ static void testRenderServerBootOrder()
         const unsigned slot=NativeAdrenoClientSlotFor(true,false,true,NativeAdrenoClientWindows4G,taken);
         CHECK(slot==0);
         const auto terms=NativeAdrenoClientTermsFor(false,true,false,slot);
-        CHECK(terms.mailbox && !terms.reserve);
+        CHECK(terms.mailbox);
         CHECK(!p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36,terms.objects));
         CHECK(!p.client.setScope(slot*NativeAdrenoAbiMaxQueues,Base,4096));
         taken[slot]=true;live={opener,++opens};
@@ -951,12 +951,12 @@ int main(int argc,char **argv)
          * only in slot 0; the kernel client 16384 and no reserve; a large client 8192 and the reserve; everyone else 4096 and it. */
         for(unsigned slot:{0u,1u,5u}) {
             const NativeAdrenoClientTerms render=NativeAdrenoClientTermsFor(false,true,false,slot);
-            CHECK(render.objects==16384 && !render.reserve && render.mailbox==(slot==0));
+            CHECK(render.objects==16384 && render.mailbox==(slot==0));
         }
         const NativeAdrenoClientTerms kernelTerms=NativeAdrenoClientTermsFor(true,false,false,0),
             largeTerms=NativeAdrenoClientTermsFor(false,false,true,1),smallTerms=NativeAdrenoClientTermsFor(false,false,false,7);
-        CHECK(kernelTerms.objects==16384 && !kernelTerms.reserve && !kernelTerms.mailbox && largeTerms.objects==8192 &&
-              largeTerms.reserve && !largeTerms.mailbox && smallTerms.objects==4096 && smallTerms.reserve && !smallTerms.mailbox);
+        CHECK(kernelTerms.objects==16384 && !kernelTerms.mailbox && largeTerms.objects==8192 &&
+              !largeTerms.mailbox && smallTerms.objects==4096 && !smallTerms.mailbox);
         /* The per-name rows (64 in the shell): a name finds its own row, a new one the first unused row; with every row used, the
          * row of a name with no live connection and no hang (the fewest opens first) is cleared for it. Rows charged with hangs and
          * rows of live names are never given up, so a name refused for its hangs stays refused however many apps opened since.
@@ -1302,10 +1302,7 @@ int main(int argc,char **argv)
         __atomic_store_n(&adreno830_ext_inflight,0u,__ATOMIC_RELAXED);
         ++blocks;
     }
-    /* M10 locks: a BO from the BO pool (and back to it) under the submit object's Memory lock, the submission under its Ring lock, never
-     * both. A BO outside the pool touches nothing the cores share: its allocation (the contiguous attempt, the scattered fallback), its
-     * write-combining and its release run without the Memory lock, so another client's surface-sized allocation (int-152: 90-130 ms of
-     * page attribute changes) never holds up the render server's BoAlloc/BoImport/BoFree; an import still takes it. No pool here. */
+    /* M10 locks: submissions use the ring lock. Owned BOs allocate and release without the shared memory lock. Imports use it. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         static int depth[2],taken[2],deepest;
@@ -1318,25 +1315,25 @@ int main(int argc,char **argv)
         fixture.allocation_hook=[](unsigned,size_t) {++(depth[1]?allocUnder:allocOutside);};
         gMemoryDepth=&depth[1];gPagesUnder=gPagesOutside=0;
         const uint64_t handle=allocMapped(p.client,4096,Base);
-        CHECK(taken[1]==1 && allocOutside==1 && !allocUnder && gPagesOutside==1 && !gPagesUnder);   /* the pool step alone locked */
+        CHECK(taken[1]==0 && allocOutside==1 && !allocUnder && gPagesOutside==1 && !gPagesUnder);
         NativeAdrenoAbiSubmit submit{};submit.buffer_count=1;submit.buffers[0]={handle,Base,256};
         NativeAdrenoAbiSubmitReply reply{};
         const int ring_before=taken[0];
         CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess && taken[0]>ring_before);
         complete(reply.fence);
         NativeAdrenoAbiBoFree f{handle};
-        CHECK(p.client.freeBo(&f)==kIOReturnSuccess && taken[1]==1 && gPagesOutside==2 && !gPagesUnder && deepest==1 && !depth[0] &&
+        CHECK(p.client.freeBo(&f)==kIOReturnSuccess && taken[1]==0 && gPagesOutside==2 && !gPagesUnder && deepest==1 && !depth[0] &&
               !depth[1]);
         /* 128 KiB: the contiguous attempt outside the lock; then that attempt refused and the scattered fallback, both outside it. */
         NativeAdrenoAbiBoAlloc big{128u<<10,12,0};NativeAdrenoAbiBoAllocReply first{},second{};
-        CHECK(p.client.allocBo(&big,&first)==kIOReturnSuccess && taken[1]==2 && allocOutside==2 && gPagesOutside==3);
+        CHECK(p.client.allocBo(&big,&first)==kIOReturnSuccess && taken[1]==0 && allocOutside==2 && gPagesOutside==3);
         fixture.allocation_fail_count=1;
-        CHECK(p.client.allocBo(&big,&second)==kIOReturnSuccess && !fixture.allocation_fail_count && taken[1]==3 && allocOutside==4 &&
+        CHECK(p.client.allocBo(&big,&second)==kIOReturnSuccess && !fixture.allocation_fail_count && taken[1]==0 && allocOutside==4 &&
               gPagesOutside==4 && !allocUnder && !gPagesUnder);
         void *task=reinterpret_cast<void *>(0x77);
         NativeAdrenoAbiBoImport ir{0x30000000,2*4096};NativeAdrenoAbiBoAllocReply im{};
-        CHECK(p.client.importBo(&ir,task,&im)==kIOReturnSuccess && taken[1]==4);   /* an import: under the lock */
-        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess && taken[1]==5 && gPagesOutside==6 && !gPagesUnder &&
+        CHECK(p.client.importBo(&ir,task,&im)==kIOReturnSuccess && taken[1]==1);   /* an import: under the lock */
+        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess && taken[1]==2 && gPagesOutside==6 && !gPagesUnder &&
               !depth[0] && !depth[1] && deepest==1);
         fixture.allocation_hook=nullptr;gMemoryDepth=nullptr;
         CHECK(p.execbuf.attachLocks(nullptr)==kIOReturnSuccess);
@@ -1825,7 +1822,7 @@ int main(int argc,char **argv)
         uint64_t pool=9,other=9,imported=9;
         p.client.usage(&pool,&other,&imported);CHECK(!pool && !other && !imported);
         NativeAdrenoAbiBoAlloc alloc{8192,12,0};
-        NativeAdrenoAbiBoAllocReply first{},second{},pooled{};
+        NativeAdrenoAbiBoAllocReply first{},second{},third{};
         CHECK(p.client.allocBo(&alloc,&first)==kIOReturnSuccess && p.client.allocBo(&alloc,&second)==kIOReturnSuccess);
         p.client.usage(&pool,&other,&imported);CHECK(!pool && other==16384 && !imported);   /* no pool: own BOs outside it */
         const uint32_t token=p.client.tokenOf(first.handle);
@@ -1838,12 +1835,9 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoImport ir{0x30000000,3*4096};NativeAdrenoAbiBoAllocReply im{};
         CHECK(p.client.importBo(&ir,task,&im)==kIOReturnSuccess);
         p.client.usage(&pool,&other,&imported);CHECK(!pool && other==16384 && imported==3*4096);
-        uint32_t mib=0;
-        /* Cacheable for now: the block after this one needs the clean of the zero fill, then write-combines the pool. */
-        CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,16,16,false,&mib)==kIOReturnSuccess && mib==16);
         NativeAdrenoAbiBoAlloc big{65536,12,0};
-        CHECK(p.client.allocBo(&big,&pooled)==kIOReturnSuccess && p.client.memoryOf(pooled.handle)->pooled());
-        p.client.usage(&pool,&other,&imported);CHECK(pool==65536 && other==16384 && imported==3*4096);
+        CHECK(p.client.allocBo(&big,&third)==kIOReturnSuccess);
+        p.client.usage(&pool,&other,&imported);CHECK(!pool && other==16384+65536 && imported==3*4096);
 #ifdef ADRENO830_MACOS
         {   /* UniXNU-piano: the same objects by size class (three own BOs below 1 MiB, one import) */
             NativeAdrenoSizeUsage sizes{};p.client.sizeUsage(&sizes);
@@ -1859,7 +1853,7 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoFree refused{second.handle};
         CHECK(p.client.freeBo(&refused)!=kIOReturnSuccess);
         fixture.complete_fail=false;
-        p.client.usage(&pool,&other,&imported);CHECK(pool==65536 && other==16384 && imported==3*4096);
+        p.client.usage(&pool,&other,&imported);CHECK(!pool && other==16384+65536 && imported==3*4096);
         /* Teardown: the first BO (before it), the import and the pooled BO (after it) go; it stays and answers Busy. */
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnBusy && p.client.liveObjects()==1);
         p.client.usage(&pool,&other,&imported);CHECK(!pool && other==8192 && !imported);
@@ -1871,65 +1865,6 @@ int main(int argc,char **argv)
 #endif
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnBusy && p.client.liveObjects()==1);   /* an orphan's retry: the same */
         ++blocks;
-    }
-    /* pagani-gpu-kopt bit 0: a pooled BO's zero fill comes after the Memory lock (what the last owner left is still there when it is
-     * dropped), with the bit off under it, and in both cases a BO whose fill failed gives its pages back under that lock, its slot
-     * free again and nothing published. The pool is still cacheable here; this block write-combines it. */
-    {
-        Path p;CHECK(exposed(p)==kIOReturnSuccess);
-        static int depth,takes,atUnlock;
-        static const unsigned char *watched;
-        depth=takes=0;watched=nullptr;atUnlock=-1;
-        const NativeAdrenoSubmitLocks locks={nullptr,
-            [](void *,NativeAdrenoSubmitLock w) {if(w==NativeAdrenoSubmitLockMemory) {CHECK(!depth);++depth;++takes;}},
-            [](void *,NativeAdrenoSubmitLock w) {if(w==NativeAdrenoSubmitLockMemory) {CHECK(depth==1);--depth;if(watched)atUnlock=*watched;}}};
-        CHECK(p.execbuf.attachLocks(&locks)==kIOReturnSuccess);
-        NativeAdrenoAbiBoAlloc alloc{16384,12,0};NativeAdrenoAbiBoAllocReply reply{};
-        CHECK(p.client.allocBo(&alloc,&reply)==kIOReturnSuccess && p.client.memoryOf(reply.handle)->pooled());
-        unsigned char *pages=static_cast<unsigned char *>(p.client.memoryOf(reply.handle)->mapping());
-        auto dirtied=[&] {
-            std::memset(pages,0x5a,16384);
-            NativeAdrenoAbiBoFree f{reply.handle};
-            CHECK(p.client.freeBo(&f)==kIOReturnSuccess);
-        };
-        dirtied();
-        watched=pages;atUnlock=-1;
-        CHECK(p.client.allocBo(&alloc,&reply)==kIOReturnSuccess && p.client.memoryOf(reply.handle)->mapping()==pages);
-        CHECK(atUnlock==0x5a && !pages[0] && !pages[16383]);   /* the zeros came after the lock */
-        watched=nullptr;dirtied();++koptBlocks;
-        native_adreno_kopt=NativeAdrenoKoptAll&~NativeAdrenoKoptPoolZero;
-        watched=pages;atUnlock=-1;
-        CHECK(p.client.allocBo(&alloc,&reply)==kIOReturnSuccess && p.client.memoryOf(reply.handle)->mapping()==pages);
-        CHECK(atUnlock==0 && !pages[16383]);                   /* under it */
-        watched=nullptr;dirtied();++koptBlocks;
-        /* The fill's clean fails, with the bit on (then off): an error for the caller, the pool whole, the slot back, no live object. */
-        const size_t free0=NativeAdrenoMemory::poolFreeBytes();
-        const uint32_t refusals=native_adreno_client_stats[NativeAdrenoSubmitRanges][2];
-        for(const uint32_t kopt:{uint32_t(NativeAdrenoKoptAll),uint32_t(NativeAdrenoKoptAll&~NativeAdrenoKoptPoolZero)}) {
-            native_adreno_kopt=kopt;
-            fixture.cache_fail_call=fixture.cache_calls+1;
-            const int before=takes;
-            NativeAdrenoAbiBoAllocReply failed{};
-            CHECK(p.client.allocBo(&alloc,&failed)==kIOReturnIOError && !failed.handle && !p.client.liveObjects() && !depth);
-            CHECK(NativeAdrenoMemory::poolFreeBytes()==free0 && takes==before+2);   /* taken from the pool, then given back, each under the lock */
-            fixture.cache_fail_call=0;
-            CHECK(p.client.allocBo(&alloc,&reply)==kIOReturnSuccess && p.client.liveObjects()==1 && NativeAdrenoMemory::poolFreeBytes()==free0-16384);
-            NativeAdrenoAbiBoFree f{reply.handle};
-            CHECK(p.client.freeBo(&f)==kIOReturnSuccess && NativeAdrenoMemory::poolFreeBytes()==free0);
-            ++koptBlocks;
-        }
-        CHECK(native_adreno_client_stats[NativeAdrenoSubmitRanges][2]==refusals+2);
-        native_adreno_kopt=NativeAdrenoKoptAll;
-        /* Write-combined from here on, as on the device: a barrier and no clean (nothing left that can fail). */
-        uint32_t mib=0;
-        CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,16,16,true,&mib)==kIOReturnSuccess && mib==16);
-        const unsigned calls=fixture.cache_calls;
-        fixture.cache_fail_call=calls+1;
-        CHECK(p.client.allocBo(&alloc,&reply)==kIOReturnSuccess && fixture.cache_calls==calls);
-        fixture.cache_fail_call=0;
-        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
-        CHECK(p.execbuf.attachLocks(nullptr)==kIOReturnSuccess);
-        ++koptBlocks;
     }
     /* What the core gives the call meter (pagani-gpu-kopt bit 4, ARCHITECTURE 8.8; tickclock: a read moves 100 us; the calls themselves are
      * timed by the publish shell, the timer in tests/test_meter.cpp): a pooled BO's zero fill between its two reads, the VM's kinds as
@@ -1946,7 +1881,7 @@ int main(int argc,char **argv)
         NativeAdrenoAbiBoMap imap{im.handle,Base+0x4000,3,0,2,0};NativeAdrenoAbiBoMapReply mapped{};
         CHECK(p.client.dispatch(NativeAdrenoMethodBoMap,&imap,sizeof(imap),&mapped,sizeof(mapped),&tickclock)==kIOReturnSuccess);
         NativeAdrenoMeterTake(&calls,seen);
-        CHECK(calls.zero_kib==8 && calls.zero_us==100 && calls.import_maps==1 && !calls.shared_maps && !calls.contig_tries);
+        CHECK(!calls.zero_kib && !calls.zero_us && calls.import_maps==1 && !calls.shared_maps && !calls.contig_tries);
         CHECK(!calls.map_us && !calls.unmap_us && !calls.shared_us);   /* the VM's clock is not set here */
         ++koptBlocks;
         NativeAdrenoMeterTake(&calls,seen);
@@ -1961,16 +1896,12 @@ int main(int argc,char **argv)
         CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
         ++koptBlocks;
     }
-    /* Capacity and the render server's reserve (2026-10-30, every app a Metal client): open() takes a power of two from 256 to 16384
-     * objects and the 257th allocation of a 256-object connection is refused; with setReserve a client's BoMap leaves the shared VM's
-     * mapping records and table ranges the render server keeps (NoResources, counted in native_adreno_vm_reserve_refused), and its
-     * BoAlloc takes from the BO pool only while the kept share stays free (else outside it, as when the pool is full). */
+    /* Per-connection record capacity is still bounded. */
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         CHECK(p.client.capacity()==NativeAdrenoClientMaxObjects && p.client.close()==kIOReturnSuccess && p.client.capacity()==0);
         for(size_t bad:{size_t(0),size_t(128),size_t(3000),size_t(32768)})
             CHECK(p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36,bad)==kIOReturnBadArgument && p.client.capacity()==0);
-        CHECK(p.client.setReserve(1,1,1)==kIOReturnNotReady);
         CHECK(p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36,NativeAdrenoClientMinObjects)==kIOReturnSuccess &&
               p.client.capacity()==NativeAdrenoClientMinObjects);
         NativeAdrenoAbiBoAlloc page{4096,12,0};
@@ -1984,47 +1915,7 @@ int main(int argc,char **argv)
         CHECK(p.client.allocBo(&page,&over)==kIOReturnNoResources && !over.handle && p.client.liveObjects()==NativeAdrenoClientMinObjects);
         for(uint64_t handle:handles) {NativeAdrenoAbiBoFree f{handle};CHECK(p.client.freeBo(&f)==kIOReturnSuccess);}
         CHECK(p.client.liveObjects()==0 && p.vm.freeObjects()==NativeAdrenoVmMaxObjects);
-        /* Mapping records: leaving all but two, two BOs map and the third is refused; without a reserve (the render server) it maps. */
-        const uint32_t refused0=native_adreno_vm_reserve_refused[0],refused1=native_adreno_vm_reserve_refused[1];
-        CHECK(p.client.setReserve(NativeAdrenoVmMaxObjects-2,0,0)==kIOReturnSuccess);
-        allocMapped(p.client,4096,Base);allocMapped(p.client,4096,Base+0x1000);
-        NativeAdrenoAbiBoAllocReply c{};CHECK(p.client.allocBo(&page,&c)==kIOReturnSuccess);
-        NativeAdrenoAbiBoMap mc{c.handle,Base+0x2000,3,0,2,0};NativeAdrenoAbiBoMapReply mr{};
-        CHECK(p.client.mapBo(&mc,&mr)==kIOReturnNoResources && !mr.iova && native_adreno_vm_reserve_refused[0]==refused0+1 &&
-              !p.client.mapped(c.handle));
-        CHECK(p.client.setReserve(0,0,0)==kIOReturnSuccess && p.client.mapBo(&mc,&mr)==kIOReturnSuccess && mr.iova==Base+0x2000);
-        CHECK(p.vm.freeObjects()==NativeAdrenoVmMaxObjects-3);
-        /* Table ranges: leaving all free ranges but one, a one-page BO maps and the next is refused. */
-        CHECK(p.client.setReserve(0,p.vm.freeSpans()-1,0)==kIOReturnSuccess);
-        allocMapped(p.client,4096,Base+0x3000);
-        NativeAdrenoAbiBoAllocReply e{};CHECK(p.client.allocBo(&page,&e)==kIOReturnSuccess);
-        NativeAdrenoAbiBoMap me{e.handle,Base+0x4000,3,0,2,0};
-        CHECK(p.client.mapBo(&me,&mr)==kIOReturnNoResources && native_adreno_vm_reserve_refused[1]==refused1+1 &&
-              native_adreno_vm_reserve_refused[0]==refused0+1);
-        /* The BO pool (16 MiB, reserved by the block before; the five pages above came from it): leaving all but 1 MiB of what is free,
-         * 2 MiB come from outside the pool, allocated with the Memory lock free; leaving all but 8 MiB, from it, under the lock and
-         * with nothing allocated anew. */
-        static int depth,taken;
-        static unsigned allocUnder,allocOutside;
-        depth=taken=0;allocUnder=allocOutside=0;
-        const NativeAdrenoSubmitLocks locks={nullptr,
-            [](void *,NativeAdrenoSubmitLock w) {if(w==NativeAdrenoSubmitLockMemory) {CHECK(!depth);++depth;++taken;}},
-            [](void *,NativeAdrenoSubmitLock w) {if(w==NativeAdrenoSubmitLockMemory) {CHECK(depth==1);--depth;}}};
-        CHECK(p.execbuf.attachLocks(&locks)==kIOReturnSuccess);
-        fixture.allocation_hook=[](unsigned,size_t) {++(depth?allocUnder:allocOutside);};
-        const size_t free0=NativeAdrenoMemory::poolFreeBytes();
-        CHECK(NativeAdrenoMemory::poolBytes()==(16u<<20) && free0==(16u<<20)-5*4096);
-        NativeAdrenoAbiBoAlloc two{2u<<20,12,0};NativeAdrenoAbiBoAllocReply outside{},inside{};
-        CHECK(p.client.setReserve(0,0,free0-(1u<<20))==kIOReturnSuccess && p.client.allocBo(&two,&outside)==kIOReturnSuccess &&
-              !p.client.memoryOf(outside.handle)->pooled() && NativeAdrenoMemory::poolFreeBytes()==free0);
-        CHECK(taken==1 && allocOutside==1 && !allocUnder);
-        CHECK(p.client.setReserve(0,0,free0-(8u<<20))==kIOReturnSuccess && p.client.allocBo(&two,&inside)==kIOReturnSuccess &&
-              p.client.memoryOf(inside.handle)->pooled() && NativeAdrenoMemory::poolFreeBytes()==free0-(2u<<20));
-        CHECK(taken==2 && allocOutside==1 && !allocUnder);
-        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess && NativeAdrenoMemory::poolFreeBytes()==(16u<<20) &&
-              p.vm.freeObjects()==NativeAdrenoVmMaxObjects && !p.client.capacity() && !depth);
-        fixture.allocation_hook=nullptr;
-        CHECK(p.execbuf.attachLocks(nullptr)==kIOReturnSuccess);
+        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
         ++blocks;
     }
     /* M14 P0 (ARCHITECTURE 4.12.3, 4.13.5): the publish shell names the render server's connections, whose jobs then reach the ring's
@@ -2104,8 +1995,7 @@ int main(int argc,char **argv)
         ++attribution;
     }
     std::printf("PASS: %u pagani-gpu-kopt blocks: the contiguous attempt from 64 to 128 KiB with its 5 s backoff by the clock (any connection's, "
-        "a smaller size still asks, a demand always does), a pooled BO's zero fill after the Memory lock and its failure given back under "
-        "it, with each bit off the behaviour before them; the core's figures for the call meter\n",koptBlocks);
+        "a smaller size still asks, a demand always does) and the core's figures for the call meter\n",koptBlocks);
     std::printf("PASS: %u attribution blocks: render-server connections stamp their jobs as the render server's (only while open), "
         "the page fault charged to its FAR window's connection whatever was in flight (nobody for the kernel range), the jobs in flight "
         "only counted against it (alike, apart, undecided, polled)\n",attribution);
@@ -2118,10 +2008,9 @@ int main(int argc,char **argv)
         "wait), per-connection faults with FAR attribution, 32 slots with 4 GiB (1+3 large+8 small)/16 GiB (1+3 large+28 small)/2 GiB "
         "windows, slot classes (apps leave 3/4 small slots to the listed processes, which may borrow a large one; an app never takes a "
         "large one), terms per process (the render server's in any slot), per-name rows (an idle row without hangs given up), the "
-        "grant and large-client lists and the open policy with the hang refusal, capacity 256..16384 and the render server's reserve "
-        "(mapping records, table ranges, BO pool), imports with direction-split "
+        "grant and large-client lists and the open policy with the hang refusal, capacity 256..16384, imports with direction-split "
         "maintenance, M9 scanout import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no "
-        "Memory lock outside the pool), "
+        "Memory lock on owned BO allocation or release), "
         "dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous fallback, poisoned commit, "
         "CPU leases, queues, connection bytes by kind, teardown past a refused object, the external range's second in-flight "
         "job (machdep.piano_gpu_ext_inflight=2) with the third waiting and an in-order retire\n",blocks);

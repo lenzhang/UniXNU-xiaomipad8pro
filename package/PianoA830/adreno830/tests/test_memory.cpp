@@ -175,149 +175,6 @@ static unsigned scanoutImports()
     CHECK(!fixture.imports_live);
     return controls;
 }
-/* ARCHITECTURE 3.4 S3: the BO pool of pagani-gpu-pool, halved until a reservation succeeds, write-combined once. Runs last: the
- * pool lives for the rest of the process, as it lives for the boot. */
-static unsigned bestEffortPool()
-{
-    reset();unsigned controls=0;
-    uint32_t reserved=7;
-    CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,512,16,true,nullptr)==kIOReturnBadArgument);
-    CHECK(NativeAdrenoMemory::reservePoolBestEffort(33,512,16,true,&reserved)==kIOReturnBadArgument && !reserved);controls+=2;
-    CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,0,16,true,&reserved)==kIOReturnSuccess && !reserved);++controls;
-#ifdef ADRENO830_MACOS
-    /* UniXNU-piano (2026-11-12): XNU is never asked for a contiguous block of 2 GiB or more (NativeAdrenoContiguousMaxBytes: the kernel
-     * map refuses it after cpm_allocate took the pages, which go back gobbled). The board's 2048 MiB pool is not requested, the halving
-     * asks 1024 first; 2 GiB less a page is the largest request there is; a contiguous BO above it is refused unasked. Nothing is
-     * allocated here (every request the fixture sees fails), so the host never maps the sizes. */
-    {
-        static size_t first_bytes,largest_bytes;static unsigned asked,scattered;
-        first_bytes=largest_bytes=0;asked=scattered=0;
-        fixture.allocation_hook=[](unsigned options,size_t bytes) {
-            if(!(options&kIOMemoryPhysicallyContiguous)) {++scattered;return;}
-            if(!asked++)first_bytes=bytes;
-            if(bytes>largest_bytes)largest_bytes=bytes;
-        };
-        fixture.allocation_fail=true;
-        CHECK(NativeAdrenoMemory::reservePoolBestEffort(40,2048,64,true,&reserved)==kIOReturnSuccess && !reserved);
-        CHECK(asked==5 && first_bytes==(size_t(1024)<<20) && largest_bytes==(size_t(1024)<<20));++controls;   /* 1024..64 */
-        asked=0;largest_bytes=0;
-        CHECK(NativeAdrenoMemory::reservePool(40,size_t(2)<<30)==kIOReturnBadArgument && !asked);
-        CHECK(NativeAdrenoMemory::reservePool(40,size_t(NativeAdrenoContiguousMaxBytes))==kIOReturnNoMemory &&
-              asked==1 && largest_bytes==size_t(NativeAdrenoContiguousMaxBytes));++controls;
-        asked=0;
-        NativeAdrenoMemory big;
-        CHECK(big.allocate((size_t(2)<<30),40,true,(size_t(2)<<30))==kIOReturnNoMemory && !asked && !big.backed());
-        CHECK(big.allocate(size_t(NativeAdrenoContiguousMaxBytes),40,true,size_t(NativeAdrenoContiguousMaxBytes))==kIOReturnNoMemory &&
-              asked==1);++controls;
-        /* Scattered (non-contiguous) BOs keep their own bound, NativeAdrenoMemoryMaxBytes: the kernel allocates those without cpm. */
-        asked=0;
-        CHECK(big.allocate((size_t(2)<<30),40,false,(size_t(2)<<30))==kIOReturnNoMemory && !asked && scattered==1);++controls;
-        fixture.allocation_fail=false;fixture.allocation_hook=nullptr;
-        CHECK(fixture.live.empty());
-    }
-#endif
-    fixture.contiguous_limit=64u<<20;   /* a fragmented boot: 512, 256 and 128 MiB fail */
-    CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,512,256,true,&reserved)==kIOReturnSuccess && !reserved);++controls;
-    /* Not write-combined yet: the zero fill's failure below needs the clean a cacheable pool takes. */
-    CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,512,16,false,&reserved)==kIOReturnSuccess && reserved==64);++controls;
-    CHECK(NativeAdrenoMemory::poolBytes()==(64u<<20) && NativeAdrenoMemory::poolPhysical());
-    uint32_t pool=0,used=9,imports=9;
-    NativeAdrenoMemory::usage(&pool,&used,&imports);CHECK(pool==64 && !used && !imports);
-    NativeAdrenoMemory bo;
-    CHECK(bo.allocate(2u<<20,36,true,2u<<20,true)==kIOReturnSuccess && bo.pooled() && bo.makeWriteCombined()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(pool==64 && used==2);++controls;
-    /* allocatePooled leaves the zero fill to finishPooled (outside the Memory lock): the pages still hold what the last BO left, no
-     * device reference until it is done, then one fill, once. */
-    {
-        NativeAdrenoMemory first,second;
-        CHECK(first.allocatePooled(8192,36)==kIOReturnSuccess && first.pooled());
-        unsigned char *pages=static_cast<unsigned char *>(first.mapping());
-        std::memset(pages,0x5a,8192);
-        CHECK(first.finishPooled()==kIOReturnSuccess && first.holdForDevice()==kIOReturnSuccess && first.retireAfterQuiescence()==kIOReturnSuccess);
-        std::memset(pages,0x5a,8192);
-        CHECK(first.release()==kIOReturnSuccess);
-        const unsigned calls=fixture.cache_calls;
-        CHECK(second.allocatePooled(8192,36)==kIOReturnSuccess && second.mapping()==pages && pages[0]==0x5a && pages[8191]==0x5a);
-        CHECK(fixture.cache_calls==calls && second.holdForDevice()==kIOReturnNotReady && !second.deviceReferences());
-        CHECK(second.finishPooled()==kIOReturnSuccess && fixture.cache_calls==calls+1 && fixture.cache_operations.back()==NativeAdrenoClean);
-        for(size_t i=0;i<8192;++i)CHECK(!pages[i]);
-        pages[0]=1;
-        CHECK(second.finishPooled()==kIOReturnSuccess && fixture.cache_calls==calls+1 && pages[0]==1);   /* once */
-        CHECK(second.holdForDevice()==kIOReturnSuccess && second.retireAfterQuiescence()==kIOReturnSuccess && second.release()==kIOReturnSuccess);
-        controls+=2;
-        /* A BO outside the pool has nothing to finish. */
-        NativeAdrenoMemory own;
-        CHECK(own.allocate(4096,36,false,4096)==kIOReturnSuccess && own.finishPooled()==kIOReturnSuccess && own.release()==kIOReturnSuccess);
-        ++controls;
-    }
-    /* The fill's failure. allocate(pooled): the object gives its pages back and answers the failure (the pool's own figures show nothing
-     * lost, nothing quarantined, the object usable again); allocatePooled's caller releases: until then no device reference. */
-    {
-        NativeAdrenoMemory failing;
-        const uint32_t extents=native_adreno_pool_shape[0],alive=native_adreno_pool_shape[2];
-        fixture.cache_fail_call=fixture.cache_calls+1;
-        CHECK(failing.allocate(1u<<20,36,false,1u<<20,true)==kIOReturnIOError);
-        CHECK(!failing.pooled() && !failing.backed() && !failing.bytes() && !failing.spans() && !failing.mapping() && !failing.quarantined());
-        NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(used==2 && native_adreno_pool_shape[0]==extents && native_adreno_pool_shape[2]==alive);
-        fixture.cache_fail_call=0;++controls;
-        CHECK(failing.allocate(1u<<20,36,false,1u<<20,true)==kIOReturnSuccess && failing.pooled() && failing.release()==kIOReturnSuccess);++controls;
-        fixture.cache_fail_call=fixture.cache_calls+1;
-        CHECK(failing.allocatePooled(1u<<20,36)==kIOReturnSuccess && failing.finishPooled()==kIOReturnIOError);
-        CHECK(failing.holdForDevice()==kIOReturnNotReady && failing.release()==kIOReturnSuccess);
-        NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(used==2 && native_adreno_pool_shape[2]==alive);
-        fixture.cache_fail_call=0;++controls;
-        /* And a later failure does not leave the flag behind: the slot's next object is a fresh start. */
-        CHECK(failing.allocatePooled(4096,36)==kIOReturnSuccess && failing.release()==kIOReturnSuccess);
-        CHECK(failing.allocate(4096,36,false,4096)==kIOReturnSuccess && failing.holdForDevice()==kIOReturnSuccess &&
-              failing.retireAfterQuiescence()==kIOReturnSuccess && failing.release()==kIOReturnSuccess);++controls;
-    }
-    CHECK(NativeAdrenoMemory::reservePoolBestEffort(36,512,16,true,&reserved)==kIOReturnSuccess && reserved==64);++controls;
-    CHECK(bo.release()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(!used);
-    /* Write-combined from here on: the zeros go to DRAM through the pool's own mapping, a barrier and no clean. */
-    {
-        const unsigned calls=fixture.cache_calls;
-        NativeAdrenoMemory combined;
-        CHECK(combined.allocatePooled(4096,36)==kIOReturnSuccess && combined.finishPooled()==kIOReturnSuccess && fixture.cache_calls==calls);
-        CHECK(combined.release()==kIOReturnSuccess);++controls;
-    }
-    return controls;
-}
-/* The zero fill outside the Memory lock, as the user-client cores run it: threads take and give back pooled BOs under one lock (the
- * Memory lock) and fill and check them outside it. A fill that reached another thread's pages would show in that thread's pattern. */
-static unsigned poolThreads()
-{
-    std::mutex memoryLock;
-    enum : unsigned {Threads=4,Rounds=4000};
-    const auto work=[&](unsigned id) {
-        for(unsigned round=0;round<Rounds;++round) {
-            const size_t bytes=size_t(1+(round*7+id)%16)*4096;
-            NativeAdrenoMemory bo;
-            {
-                std::lock_guard<std::mutex> memory(memoryLock);
-                CHECK(bo.allocatePooled(bytes,36)==kIOReturnSuccess);
-            }
-            CHECK(bo.finishPooled()==kIOReturnSuccess);
-            unsigned char *pages=static_cast<unsigned char *>(bo.mapping());
-            for(size_t i=0;i<bytes;i+=64)CHECK(!pages[i]);
-            const unsigned char mark=static_cast<unsigned char>(id*16+1+round%15);
-            std::memset(pages,mark,bytes);
-            std::this_thread::yield();
-            for(size_t i=0;i<bytes;i+=64)CHECK(pages[i]==mark);
-            std::lock_guard<std::mutex> memory(memoryLock);
-            CHECK(bo.release()==kIOReturnSuccess);
-        }
-    };
-    std::vector<std::thread> threads;
-    for(unsigned id=0;id<Threads;++id)threads.emplace_back(work,id);
-    for(auto &thread:threads)thread.join();
-    uint32_t pool=0,used=9;
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);
-    CHECK(pool==64 && !used && native_adreno_pool_shape[0]==1 && !native_adreno_pool_shape[2]);   /* the pool whole again */
-    return Threads*Rounds;
-}
-/* NativeAdrenoMaintainOwnedPages' loop (the cache instructions themselves are never run here): each run pins the CPU, reads the line size,
- * holds one barrier on either side and covers its lines once, in order; the pass covers the range exactly. */
 struct RunModel {
     size_t line=64;
     unsigned pins=0,unpins=0,barriers=0,runBarriers=0,lines=0,longest=0,inRun=0;
@@ -352,116 +209,6 @@ static unsigned maintenanceRuns()
     CHECK(refused.pins==1 && refused.unpins==1 && !refused.barriers && !refused.lines);++controls;
     return controls;
 }
-static uint32_t fellBack() {return native_adreno_pool_stats[2];}   /* pooled allocations served elsewhere */
-/* The pool's free extents (after bestEffortPool: 64 MiB, empty). 1500 isolated gaps are three times the 512 slots of the old table,
- * which dropped every release that needed a slot, a merge included: the pool must come back whole (one extent, a 64 MiB BO from
- * it), nothing lost. Then the bound that keeps the table from overflowing: at most 16383 pooled BOs at a time, the next one goes
- * elsewhere although a page is free. */
-static unsigned poolExtents()
-{
-    unsigned controls=0;
-    CHECK(NativeAdrenoMemory::poolBytes()==(64u<<20));
-    uint32_t pool=0,used=9;
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(pool==64 && !used && native_adreno_pool_shape[0]==1);
-    enum : unsigned {Small=3000,Pages=16384};
-    NativeAdrenoMemory *bos=new NativeAdrenoMemory[Pages];
-    for(unsigned i=0;i<Small;++i)CHECK(bos[i].allocate(4096,36,false,4096,true)==kIOReturnSuccess && bos[i].pooled());
-    CHECK(native_adreno_pool_shape[0]==1 && native_adreno_pool_shape[2]==Small);
-    for(unsigned i=0;i<Small;i+=2)CHECK(bos[i].release()==kIOReturnSuccess);
-    CHECK(native_adreno_pool_shape[0]==Small/2+1 && native_adreno_pool_shape[1]>=Small/2+1 && native_adreno_pool_shape[2]==Small/2);
-    ++controls;   /* 1501 gaps held */
-    for(unsigned i=1;i<Small;i+=2)CHECK(bos[i].release()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);
-    CHECK(!used && native_adreno_pool_shape[0]==1 && !native_adreno_pool_shape[2] && !native_adreno_pool_shape[4] &&
-          !native_adreno_pool_shape[5]);++controls;   /* merged back into one extent, nothing lost */
-    NativeAdrenoMemory whole;
-    CHECK(whole.allocate(64u<<20,36,true,64u<<20,true)==kIOReturnSuccess && whole.pooled());
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(used==64 && !native_adreno_pool_shape[0]);
-    CHECK(whole.release()==kIOReturnSuccess);++controls;   /* the whole pool in one BO again */
-    /* Mixed sizes freed out of order merge back too. */
-    for(unsigned i=0;i<512;++i)CHECK(bos[i].allocate(4096u*(1+i%7),36,false,4096u*(1+i%7),true)==kIOReturnSuccess && bos[i].pooled());
-    for(unsigned i=0;i<512;i+=3)CHECK(bos[i].release()==kIOReturnSuccess);
-    for(unsigned i=1;i<512;i+=3)CHECK(bos[i].release()==kIOReturnSuccess);
-    for(unsigned i=2;i<512;i+=3)CHECK(bos[i].release()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(!used && native_adreno_pool_shape[0]==1 && !native_adreno_pool_shape[2]);
-    ++controls;
-    const uint32_t refused=native_adreno_pool_shape[3],fell=fellBack();
-    for(unsigned i=0;i<Pages-1;++i)CHECK(bos[i].allocate(4096,36,false,4096,true)==kIOReturnSuccess && bos[i].pooled());
-    CHECK(native_adreno_pool_shape[2]==Pages-1 && native_adreno_pool_shape[3]==refused);
-    CHECK(bos[Pages-1].allocate(4096,36,false,4096,true)==kIOReturnSuccess && !bos[Pages-1].pooled());
-    CHECK(native_adreno_pool_shape[3]==refused+1 && fellBack()==fell+1);++controls;   /* the bound */
-    for(unsigned i=0;i<Pages;++i)CHECK(bos[i].release()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);
-    CHECK(!used && native_adreno_pool_shape[0]==1 && !native_adreno_pool_shape[2] && !native_adreno_pool_shape[4]);++controls;
-    delete[] bos;
-    return controls;
-}
-#ifdef ADRENO830_MACOS
-/* UniXNU-piano (2026-11-12): a BO no single free extent of the (write-combined) pool holds is cut from several (desk-dev: 168 MiB free
- * in extents of at most 19 MiB, a 49 MiB BoAlloc sent to XNU, which had no pages). Runs after poolExtents: the pool is 64 MiB, empty,
- * write-combined. */
-extern "C" volatile uint32_t native_adreno_pool_split[3];
-static unsigned poolPieces()
-{
-    unsigned controls=0;
-    uint32_t pool=0,used=9;
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(pool==64 && !used && native_adreno_pool_shape[0]==1);
-    enum : size_t {Mib=size_t(1)<<20,Blocks=16};
-    NativeAdrenoMemory blocks[Blocks];
-    unsigned char *where[Blocks];
-    for(size_t i=0;i<Blocks;++i) {
-        CHECK(blocks[i].allocate(4*Mib,36,false,4*Mib,true)==kIOReturnSuccess && blocks[i].pooled() && blocks[i].spanCount()==1);
-        where[i]=static_cast<unsigned char *>(blocks[i].mapping());
-        std::memset(where[i],0x5a,4*Mib);
-    }
-    for(size_t i=0;i<Blocks;i+=2)CHECK(blocks[i].release()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(used==32 && native_adreno_pool_shape[0]==8 && NativeAdrenoMemory::poolLargestFree()==4*Mib);
-    /* 12 MiB from three 4 MiB gaps: three spans in BO order, no kernel mapping, zeroed by span, write-combined by flag alone. */
-    const uint32_t cut=native_adreno_pool_split[0],pieces=native_adreno_pool_split[1];
-    NativeAdrenoMemory split;
-    CHECK(split.allocatePooled(12*Mib,36)==kIOReturnSuccess && split.pooled() && split.spanCount()==3 && !split.mapping());
-    CHECK(native_adreno_pool_split[0]==cut+1 && native_adreno_pool_split[1]==pieces+3);
-    for(size_t i=0;i<3;++i)CHECK(split.spans()[i].offset==i*4*Mib && split.spans()[i].bytes==4*Mib);
-    CHECK(split.holdForDevice()==kIOReturnNotReady && split.finishPooled()==kIOReturnSuccess);
-    for(size_t i=0;i<Blocks;i+=2) {   /* the three gaps it took are zero, the other gap still holds the pattern */
-        bool taken=false;
-        for(size_t j=0;j<3;++j)taken|=split.spans()[j].physical==blocks[1].spans()[0].physical+(uint64_t)(where[i]-where[1]);
-        if(taken)for(size_t k=0;k<4*Mib;k+=4096)CHECK(!where[i][k] && !where[i][k+4095]);
-    }
-    CHECK(split.makeWriteCombined()==kIOReturnSuccess && split.writeCombined() && split.holdForDevice()==kIOReturnSuccess &&
-          split.retireAfterQuiescence()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(used==44 && native_adreno_pool_shape[0]==5);++controls;
-    /* One span asked: not cut (the pool gives none, the caller goes elsewhere). More than is free: refused whole, nothing taken. */
-    NativeAdrenoMemory whole,large;
-    CHECK(whole.allocatePooled(8*Mib,36,true)==kIOReturnNoResources && !whole.backed());++controls;
-    CHECK(large.allocatePooled(24*Mib,36)==kIOReturnNoResources && !large.backed());
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(used==44 && native_adreno_pool_shape[0]==5);++controls;
-    /* Released: every extent goes back, merged with its neighbours. */
-    CHECK(split.release()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(used==32 && native_adreno_pool_shape[0]==8);++controls;
-    for(size_t i=1;i<Blocks;i+=2)CHECK(blocks[i].release()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(!used && native_adreno_pool_shape[0]==1 && !native_adreno_pool_shape[2]);++controls;
-    /* More gaps than NativeAdrenoPoolMaxPieces would need: 200 single free pages between pooled pages, 100 pages asked (65 pieces
-     * would be needed): refused, every piece taken given back. */
-    NativeAdrenoMemory *pages=new NativeAdrenoMemory[400];
-    for(size_t i=0;i<400;++i)CHECK(pages[i].allocate(4096,36,false,4096,true)==kIOReturnSuccess);
-    NativeAdrenoMemory rest;
-    CHECK(rest.allocate(64*Mib-400*4096,36,true,64*Mib-400*4096,true)==kIOReturnSuccess && rest.pooled());
-    for(size_t i=0;i<400;i+=2)CHECK(pages[i].release()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);
-    const uint32_t extents=native_adreno_pool_shape[0],alive=native_adreno_pool_shape[2],missed=native_adreno_pool_split[2];
-    NativeAdrenoMemory scattered;
-    CHECK(scattered.allocatePooled(100*4096,36)==kIOReturnNoResources && native_adreno_pool_split[2]==missed+1);
-    CHECK(native_adreno_pool_shape[0]==extents && native_adreno_pool_shape[2]==alive);
-    CHECK(scattered.allocatePooled(64*4096,36)==kIOReturnSuccess && scattered.spanCount()==64 && scattered.release()==kIOReturnSuccess);
-    CHECK(native_adreno_pool_shape[0]==extents && native_adreno_pool_shape[2]==alive);++controls;
-    for(size_t i=1;i<400;i+=2)CHECK(pages[i].release()==kIOReturnSuccess);
-    CHECK(rest.release()==kIOReturnSuccess);
-    NativeAdrenoMemory::usage(&pool,&used,nullptr);CHECK(!used && native_adreno_pool_shape[0]==1 && !native_adreno_pool_shape[2]);++controls;
-    delete[] pages;
-    return controls;
-}
-#endif
 /* VM zero-fill and VM-owned cache are simulated; real cache/DMA is a tablet gate. */
 static void unmappedBacking()
 {
@@ -562,22 +309,67 @@ static void physicalBatchDispatch()
     std::puts("PASS: scattered import uses legacy physical calls at default and after rollback, and propagates a batch failure when enabled");
 }
 
+static void pageableLifecycle()
+{
+    reset();
+    const auto before=NativeAdrenoMemory::backingTotals();
+    constexpr size_t bytes=8192;
+    NativeAdrenoMemory memory;
+    CHECK(memory.allocateUser(bytes,36,bytes,true)==kIOReturnSuccess);
+    auto *descriptor=memory.retainVmCpuDescriptor();
+    CHECK(descriptor && fixture.prepared==1 && !fixture.completed);
+    static_cast<uint8_t *>(descriptor->raw)[4096]=0x51;
+    descriptor->release();
+    CHECK(memory.displayLease().begin());
+    CHECK(memory.park()==kIOReturnBusy && !fixture.completed);
+    memory.displayLease().end();
+    CHECK(memory.holdForDevice()==kIOReturnSuccess);
+    CHECK(memory.park()==kIOReturnBusy && !fixture.completed);
+    CHECK(memory.retireAfterQuiescence()==kIOReturnSuccess);
+    CHECK(memory.park()==kIOReturnSuccess && memory.parked() && !memory.spanCount());
+    CHECK(fixture.completed==1 && !fixture.released && !memory.retainVmCpuDescriptor());
+    descriptor->physical_base+=0x100000;
+    CHECK(memory.resume(36)==kIOReturnSuccess && fixture.prepared==2 && fixture.completed==1);
+    CHECK(memory.spans()[0].physical==descriptor->physical_base);
+    CHECK(static_cast<uint8_t *>(descriptor->raw)[4096]==0x51);
+
+    CHECK(memory.park()==kIOReturnSuccess);
+    uint32_t previous=0;
+    CHECK(memory.setPurgeable(NativeAdrenoPurgeableVolatile,&previous)==kIOReturnSuccess &&
+          previous==NativeAdrenoPurgeableNonVolatile);
+    CHECK(memory.resume(36)==kIOReturnNotReady && fixture.prepared==2);
+    CHECK(memory.setPurgeable(NativeAdrenoPurgeableNonVolatile,&previous)==kIOReturnSuccess &&
+          previous==NativeAdrenoPurgeableVolatile);
+    CHECK(memory.setPurgeable(NativeAdrenoPurgeableVolatile,&previous)==kIOReturnSuccess);
+    unsigned prior=0;
+    CHECK(descriptor->setPurgeable(kIOMemoryPurgeableEmpty,&prior)==kIOReturnSuccess); // VM pressure
+    CHECK(memory.setPurgeable(NativeAdrenoPurgeableKeepCurrent,&previous)==kIOReturnSuccess &&
+          previous==NativeAdrenoPurgeableEmpty);
+    CHECK(memory.setPurgeable(NativeAdrenoPurgeableNonVolatile,&previous)==kIOReturnSuccess &&
+          previous==NativeAdrenoPurgeableEmpty);
+    CHECK(memory.resume(36)==kIOReturnSuccess && fixture.prepared==3 && fixture.completed==2);
+    CHECK(static_cast<uint8_t *>(descriptor->raw)[4096]==0);
+    CHECK(memory.release()==kIOReturnSuccess && fixture.completed==3 && fixture.released==1);
+    const auto after=NativeAdrenoMemory::backingTotals();
+    CHECK(after.parked==before.parked && after.volatile_bytes==before.volatile_bytes && after.purged==before.purged+bytes);
+
+    NativeAdrenoMemory failed;
+    CHECK(failed.allocateUser(bytes,36,bytes,true)==kIOReturnSuccess);
+    fixture.complete_fail=true;
+    CHECK(failed.park()==kIOReturnIOError && failed.quarantined());
+    CHECK(failed.resume(36)==kIOReturnNotReady && failed.release()==kIOReturnBusy);
+    CHECK(fixture.completed==4 && fixture.released==1);
+    fixture.complete_fail=false;
+    discardFixtureAfterQuarantine();
+    std::puts("PASS: pageable BO park, relocated resume, display and device holds, volatile discard, and complete quarantine");
+}
+
 int main()
 {
-    unmappedBacking();importFailureStages();physicalBatchDispatch();
+    pageableLifecycle();unmappedBacking();importFailureStages();physicalBatchDispatch();
     auto profiles=successes(),failure_controls=failures(),argument_controls=arguments();reset();
-    const unsigned scanout=scanoutImports(),pool=bestEffortPool(),threaded=poolThreads(),extents=poolExtents(),runs=maintenanceRuns();
-#ifdef ADRENO830_MACOS
-    const unsigned cut=poolPieces();
-    std::printf("PASS: %u pool piece controls (a BO cut from several free extents, zeroed by span, given back whole; one span asked; "
-                "more pieces than allowed)\n",cut);
-#endif
-    std::printf("PASS: %u cache maintenance run controls (64 pages at a time, each with its pin and barriers, the whole range once)\n",runs);
-    std::printf("PASS: %u pooled BOs zeroed outside the lock by four threads, none reaching another's pages\n",threaded);
-    std::printf("PASS: %u scanout/device-import controls and %u best-effort pool controls (the zero fill after the Memory lock, its failure "
-                "given back whole)\n",scanout,pool);
-    std::printf("PASS: %u pool extent controls (1501 gaps, mixed sizes merged back whole, at most 16383 pooled BOs, nothing lost)\n",
-                extents);
+    const unsigned scanout=scanoutImports(),runs=maintenanceRuns();
+    std::printf("PASS: %u scanout/device-import controls and %u cache maintenance run controls\n",scanout,runs);
     std::printf("PASS: %u allocation profiles, %u allocation/cache/lifetime failure controls, %u argument/CPU refusal controls\n",profiles,failure_controls,argument_controls);
     std::puts("Host IOKit doubles only; no real kernel allocation, physical provenance, cache/DMA, SMMU, GPU or fence qualification");
 }

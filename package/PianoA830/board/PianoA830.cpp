@@ -1905,25 +1905,7 @@ void registerGpuRecovery()
   stats.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&stats);
 }
 // ---- GPU-PAGED P0b (adreno830/NativeAdrenoPoolBypass.h; private analysis DESIGN.md section 4 and its gate) -------------------------
-// machdep.piano_gpu_pool_bypass (root, 0/1; piano-gpu-pool-bypass=1 at start): 1 sends every NEW BoAlloc past the BO pool to the path
-// outside it (with piano-gpu-user-vm=1 the pageable named entry, 4 KiB pages wired by prepare()); BOs already allocated keep their
-// backing. 0, the default, is today's behaviour. One boot can then run the same workload pooled and scattered.
-int sysctlGpuPoolBypass(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req)
-{
-  int value=int(__atomic_load_n(&native_adreno_pool_bypass,__ATOMIC_ACQUIRE));
-  const int err=sysctl_handle_int(oidp,&value,0,req);
-  if(err || !req->newptr)return err;
-  if(value!=0 && value!=1)return EINVAL;
-  const uint32_t before=__atomic_exchange_n(&native_adreno_pool_bypass,uint32_t(value),__ATOMIC_ACQ_REL);
-  if(before!=uint32_t(value))__atomic_fetch_add(&native_adreno_pool_bypass_flips,1u,__ATOMIC_RELAXED);
-  uint32_t poolMib=0,usedMib=0;
-  NativeAdrenoMemory::usage(&poolMib,&usedMib,nullptr);
-  gpuLine("pool bypass %s (machdep.piano_gpu_pool_bypass, GPU-PAGED P0b): new BOs %s; pool %u/%u MiB in use, flip #%u",
-          value?"on":"off",value?"skip the BO pool":"use the BO pool as before",usedMib,poolMib,
-          unsigned(__atomic_load_n(&native_adreno_pool_bypass_flips,__ATOMIC_RELAXED)));
-  return 0;
-}
-// machdep.piano_gpu_paged (read-only): the P0b figures, one row per line (NativeAdrenoPoolBypassLine): BoAllocs by path with bytes,
+// machdep.piano_gpu_paged (read-only): the P0b figures, one row per line (NativeAdrenoBackingLine): BoAllocs by path with bytes,
 // failures and a latency histogram, the wiring and physical lookups of allocateBacking, GPU map time by backing, TLB invalidations,
 // the per-submission maintenance walk. Cumulative since boot: an A/B diffs two reads.
 int sysctlGpuPaged(struct sysctl_oid *,void *,int,struct sysctl_req *req)
@@ -1931,7 +1913,7 @@ int sysctlGpuPaged(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   if(req->newptr)return EPERM;
   for(unsigned row=0;;++row) {
     char line[NativeAdrenoP0bLineBytes];
-    const int count=NativeAdrenoPoolBypassLine(row,line,sizeof(line)-1);
+    const int count=NativeAdrenoBackingLine(row,line,sizeof(line)-1);
     if(count<=0)break;
     const size_t bytes=size_t(count)<sizeof(line)-1?size_t(count):sizeof(line)-2;
     line[bytes]='\n';
@@ -1947,20 +1929,7 @@ int sysctlGpuPaged(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   if(error)return error;
   return SYSCTL_OUT(req,"",1);
 }
-// ---- GPU-PAGED P1 (adreno830/NativeAdrenoVm.h paged mode; private P1-GATE.md) ----------------------------------------------------
-// piano-gpu-mem=paged (read at probe, before S3; absent defaults to paged, the installed value): no BO pool, tables on demand, one
-// record per mapping; piano-gpu-mem-cap-mib and
-// piano-gpu-mem-ws-reserve-mib (0: 7168 / 1536); piano-gpu-pt-audit=N (the tick audits every N s; 0: only on request).
-// machdep.piano_gpu_pt (read-only): the mode, then the paged VM's figures (NativeAdrenoPagedLine rows 1-3).
-// machdep.piano_gpu_pt_audit (root, write 1): the whole table tree audited now against the records (EIO when it finds a fault).
-// args governance: absent piano-gpu-mem is the installed "paged" (the compiled default); any value that is not "paged" (an explicit
-// "pool", or anything else) still selects the pool mode, as before.
-bool gpuMemPagedArg()
-{
-  char value[16] = {};
-  if (!PE_parse_boot_argn("piano-gpu-mem", value, sizeof value - 1)) return true;   // absent: paged, the installed value
-  return !strncmp(value, "paged", sizeof value);
-}
+// The on-demand GPU page tables and their audit.
 int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
@@ -2052,7 +2021,7 @@ void registerGpuPt()
   pt.oid_parent=&sysctl__machdep_children;pt.oid_number=OID_AUTO;
   pt.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
   pt.oid_name="piano_gpu_pt";pt.oid_handler=sysctlGpuPt;pt.oid_fmt="A";
-  pt.oid_descr="GPU-PAGED P1: the GPU VM's mode and, paged, its on-demand page tables, records, cap, trims and refusals";
+  pt.oid_descr="GPU-PAGED P1: the GPU VM's mode and, paged, its on-demand page tables, records, trims and refusals";
   pt.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&pt);
   audit.oid_parent=&sysctl__machdep_children;audit.oid_number=OID_AUTO;
   audit.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
@@ -2062,12 +2031,7 @@ void registerGpuPt()
 }
 void registerGpuPaged()
 {
-  static struct sysctl_oid bypass,paged;
-  bypass.oid_parent=&sysctl__machdep_children;bypass.oid_number=OID_AUTO;
-  bypass.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
-  bypass.oid_name="piano_gpu_pool_bypass";bypass.oid_handler=sysctlGpuPoolBypass;bypass.oid_fmt="I";
-  bypass.oid_descr="GPU-PAGED P0b: 1 = new GPU BOs skip the BO pool (the scattered per-page path), 0 = the pool as before";
-  bypass.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&bypass);
+  static struct sysctl_oid paged;
   paged.oid_parent=&sysctl__machdep_children;paged.oid_number=OID_AUTO;
   paged.oid_kind=int(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
   paged.oid_name="piano_gpu_paged";paged.oid_handler=sysctlGpuPaged;paged.oid_fmt="A";
@@ -2851,12 +2815,6 @@ IOService *PianoA830::probe(IOService *provider, SInt32 *score)
 {
   registerLogVerbose();
   gLevel = bootArg("piano-gpu", pianoboot::kDefaultGpuLevel);
-  // args governance: absent piano-gpu-user-vm is the installed 1 (unmapped-user VM); an explicit 0 still selects mapped-control.
-  NativeAdrenoMemory::setUnmappedUser(bootArg("piano-gpu-user-vm", 1) == 1);
-  // GPU-PAGED P1: the VM's mode and its limits, before the bring-up thread reaches S3
-  __atomic_store_n(&native_adreno_gpu_mem_paged, gpuMemPagedArg() ? 1u : 0u, __ATOMIC_RELEASE);
-  __atomic_store_n(&native_adreno_gpu_mem_cap_mib, bootArg("piano-gpu-mem-cap-mib", 0), __ATOMIC_RELEASE);
-  __atomic_store_n(&native_adreno_gpu_mem_reserve_mib, bootArg("piano-gpu-mem-ws-reserve-mib", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_pt_audit_s, bootArg("piano-gpu-pt-audit", 0), __ATOMIC_RELEASE);
   {  // GPU-PAGED P1b: the parallel wiring of large user BOs
     // args governance: absent piano-gpu-wire-workers is the installed 3 (the clamp to NativeAdrenoWireMaxWorkers stays, an explicit
@@ -3010,8 +2968,6 @@ bool PianoA830::start(IOService *provider)
   __atomic_store_n(&adreno830_fence_event, bootArg("piano-gpu-fence-event", 1) == 1, __ATOMIC_RELEASE);
   registerGpuGap();
   registerGpuCacheBatch();
-  // GPU-PAGED P0b: the pool bypass switch, off unless piano-gpu-pool-bypass=1 (machdep.piano_gpu_pool_bypass switches it at run time)
-  __atomic_store_n(&native_adreno_pool_bypass, bootArg("piano-gpu-pool-bypass", 0) == 1 ? 1u : 0u, __ATOMIC_RELEASE);
   registerGpuPaged();
   registerGpuPt();   // GPU-PAGED P1
   // args governance: absent piano-gpu-boost is the installed 1 (machdep.piano_gpu_boost publishes the effective value); an
@@ -3061,18 +3017,7 @@ bool PianoA830::start(IOService *provider)
     setProperty("IOPlatformWakeAction", kActionPriority, 32);
   }
   // The async line ring is not allocated yet: use the direct startup IOLog channel.
-  piano_a830_note("gpu bo backing: user fallback=%s; kernel objects=mapped; pool=unchanged; gpuoom-vm1",
-          NativeAdrenoMemory::unmappedUser() ? "unmapped-vm" : "mapped-control");
-  piano_a830_note("pool bypass: piano-gpu-pool-bypass=%u at start (GPU-PAGED P0b; machdep.piano_gpu_pool_bypass switches it, "
-          "machdep.piano_gpu_paged has the per-path figures)", unsigned(__atomic_load_n(&native_adreno_pool_bypass, __ATOMIC_ACQUIRE)));
-  piano_a830_note("gpu mem: piano-gpu-mem=%s (GPU-PAGED P1): %s; cap %u MiB, render-server reserve %u MiB, audit every %u s "
-          "(machdep.piano_gpu_pt, machdep.piano_gpu_pt_audit)",
-          __atomic_load_n(&native_adreno_gpu_mem_paged, __ATOMIC_ACQUIRE) ? "paged" : "pool",
-          __atomic_load_n(&native_adreno_gpu_mem_paged, __ATOMIC_ACQUIRE) ?
-            "no BO pool, page tables on demand, one record per mapping" : "the BO pool and the preallocated tables as before",
-          unsigned(native_adreno_gpu_mem_cap_mib ? native_adreno_gpu_mem_cap_mib : uint32_t(NativeAdrenoVmPagedCapDefault >> 20)),
-          unsigned(native_adreno_gpu_mem_reserve_mib ? native_adreno_gpu_mem_reserve_mib : uint32_t(NativeAdrenoVmPagedReserveDefault >> 20)),
-          unsigned(native_adreno_gpu_pt_audit_s));
+  piano_a830_note("GPU uses pageable BOs and on-demand page tables (machdep.piano_gpu_paged, machdep.piano_gpu_pt)");
   piano_a830_note("wire workers: piano-gpu-wire-workers=%u (GPU-PAGED P1b): user BOs of >= 1 MiB %s (machdep.piano_gpu_wire_workers, "
           "machdep.piano_gpu_wire)", unsigned(__atomic_load_n(&native_adreno_wire_workers, __ATOMIC_ACQUIRE)),
           __atomic_load_n(&native_adreno_wire_workers, __ATOMIC_ACQUIRE) ? "are wired as parts at the same time" : "are wired whole, as before");
