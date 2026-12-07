@@ -3,6 +3,10 @@
 k27 = the k27 tree: xnu-12377.121.6 + the baseline series 0001-0052 (XNU 27.0.1, first brought up under a hypervisor). These
 patches on top support booting the same kernel natively on piano at EL1. The table lists each patch's activation policy.
 
+Two tracked patches are not in the daily kernel series: [HELD](HELD) names them with the reason (no daily kernel was ever
+built from 0071 or 0073). The standalone driver and the legacy 27.3 relink leave them out; `PIANO_K27_HELD_PATCHES=1`
+opts them in.
+
 | Patch | What |
 | --- | --- |
 | 0053 | One kernel for the VM and the HLOS: the PSCI conduit comes from the ADT's `/psci` method; `XNU_VM_GUEST=0` (K27_VARIANT=native) only changes the fallback to SMC |

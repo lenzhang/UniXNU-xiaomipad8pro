@@ -129,6 +129,12 @@ def baseline_patches(directory, *, overlay):
             for row in expected]
 
 
+def held_patches():
+    """Tracked k27 patches the daily kernel series leaves out (patches/k27/HELD), as file names."""
+    lines = (REPO / 'patches/k27/HELD').read_text().splitlines()
+    return [name for line in lines if (name := line.split('#', 1)[0].strip())]
+
+
 def local_series(line, variant, top, first=53, *, standalone=False):
     local = sorted((REPO / 'patches/k27').glob('*.patch'))
     if type(top) is not int or not 54 <= top <= int(local[-1].name[:4]):
@@ -136,14 +142,20 @@ def local_series(line, variant, top, first=53, *, standalone=False):
     wc = '-wc' in variant
     if top >= 77 and not wc:
         raise ValueError('patch 0077 requires the native-wc variant')
-    base = [p for p in local if first <= int(p.name[:4]) <= top]
+    # The held patches were never in a daily kernel; PIANO_K27_HELD_PATCHES=1 opts them in.
+    held = set() if os.environ.get('PIANO_K27_HELD_PATCHES') == '1' else set(held_patches())
+    unknown = held - {p.name for p in local}
+    if unknown:
+        raise ValueError(f'patches/k27/HELD names patches that are not tracked: {", ".join(sorted(unknown))}')
+    base = [p for p in local if first <= int(p.name[:4]) <= top and p.name not in held]
     if line == 'k27':
         if wc and top < 77:
             raise ValueError('native-wc requires patch 0077')
         groups = base
     else:
         relink = sorted((REPO / 'patches/k273').glob('*.patch'))
-        tail = [p for p in local if top < int(p.name[:4]) and (wc or not p.name.startswith('0077-'))]
+        tail = [p for p in local if top < int(p.name[:4]) and (wc or not p.name.startswith('0077-'))
+                and p.name not in held]
         groups = base + relink + tail
     if standalone:
         groups += sorted((REPO / 'patches/armcpu').glob('*.patch'))

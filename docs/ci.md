@@ -245,6 +245,12 @@ path on stdout and writes `kernel.build-record.json` with the source tree, order
 archive digests, layout and recipe hashes. Compile recipes embed absolute paths. Build again in a new root after
 moving the build or changing its inputs. [XNU content pin](../tooling/kernel/xnu.json) · [Attribution](../tooling/kernel/UPSTREAM)
 
+`tooling/kernel/daily-kernel.sh` is the daily kernel's one command: the same driver with `--line k273` and both the WC and
+the options variants, so the plan is the tracked series of `patches/k27`, `patches/k273` and `patches/armcpu` as it is
+that day. [compare-kernel.py](../tooling/kernel/compare-kernel.py) `REFERENCE KERNEL` compares two linked kernels by
+defined symbol names, sysctl paths and section sizes, none of which depend on the link layout, the build time or the
+object root.
+
 | Input | Standalone contract |
 | --- | --- |
 | XNU | Apple `xnu-12377.121.6` at the `unixnu.lock` commit. The source verifier hashes the Git paths, modes and blob bytes before applying patches. `K27_SOURCE_REPO` can point to a read-only Git mirror. |
@@ -252,7 +258,7 @@ moving the build or changing its inputs. [XNU content pin](../tooling/kernel/xnu
 | KDK and linker | Set `K27_KDK_HEADERS` and `K27_KDK_HEADERS_SHA256` for the prepared header subset with Tightbeam excluded. Set `LD_CLASSIC` and `LD_CLASSIC_SHA256` for the executable. Use `DEVELOPER_DIR` to select Xcode, `K27_GNU_SED_BIN` for GNU sed if needed and `JOBS` to limit parallelism. |
 | Fakeroot | The driver builds headers and firehose from `unixnu.lock` sources in its scratch root. `K27_FAKEROOT` and `K27_FAKEROOT_SHA256` can select a verified prebuilt fakeroot. |
 | Apple bases and layout | Set `K27_KC` for vma2 and `K273_KC` for mac17j. For 27.3 or WC, set `K27_REFERENCE_KERNEL` and `K27_REFERENCE_KERNEL_SHA256` for the reference used to size the layout. |
-| Variants | `K27_TREE_TOP` sets the k27 base patch level. `PIANO_K27_GPU_TIER_WC=1` adds 0077 and makes it the default 27.0.1 patch level. `PIANO_K27_ARMDT_OPTIONS=1` adds the BH-2 patch to the pinned ArmDTPlatform source. |
+| Variants | `K27_TREE_TOP` sets the k27 base patch level. `PIANO_K27_GPU_TIER_WC=1` adds 0077 and makes it the default 27.0.1 patch level. `PIANO_K27_ARMDT_OPTIONS=1` adds the BH-2 patch to the pinned ArmDTPlatform source. [patches/k27/HELD](../patches/k27/HELD) lists tracked patches the series leaves out because no daily kernel was built from them (0071, 0073); `PIANO_K27_HELD_PATCHES=1` opts them in. |
 | Native kext headers | Set `K27_KEXT_HEADERS` and `K27_KEXT_HEADERS_SHA256` for `inc-hid`, `inc-net-piano`, `inc-gfx` and `storage-abi/include`. Stage these as self-contained directories. The storage wrappers use the build's patched XNU `osfmk` by default. Set `K27_XNU_PRIVATE_HEADERS` and `K27_XNU_PRIVATE_HEADERS_SHA256` for an alternate compatible header set. |
 
 `--hash-tree` and `--hash-kext-headers` on [the build driver](../tooling/kernel/build-kernel.py) compute content digests

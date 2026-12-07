@@ -58,6 +58,33 @@ class KernelTests(unittest.TestCase):
                             self.assertTrue(paths[relink + 3].startswith('k27/0067-'))
                         self.assertFalse(root.exists())
 
+    def test_held_patches_are_left_out_unless_opted_in(self):
+        root = self.root / 'unused'
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(('PIANO_', 'K27_', 'K273_'))}
+        env.update(K27_BUILD_ROOT=str(root), PIANO_K27_TREE=str(root / 'missing'), HOME=str(self.root),
+                   PIANO_K27_GPU_TIER_WC='1')
+        held = source.inputs.held_patches()
+        self.assertEqual([name[:4] for name in held], ['0071', '0073'])
+        self.assertTrue(all((REPO / 'patches/k27' / name).is_file() for name in held))
+        plans = {}
+        for opt_in in ('0', '1'):
+            plans[opt_in] = json.loads(subprocess.check_output(
+                ['bash', REPO / 'tooling/ci/k27-kernel.sh', '--dry-run'], text=True,
+                env=dict(env, PIANO_K27_HELD_PATCHES=opt_in)))
+        names = {opt_in: [Path(patch['path']).name for patch in plan['patches']] for opt_in, plan in plans.items()}
+        self.assertFalse(set(held) & set(names['0']))
+        self.assertTrue(set(held) <= set(names['1']))
+        self.assertEqual(names['1'][:names['1'].index(held[0])], names['0'][:names['0'].index('0074-k27-gpu-addon-app-cryptex-view.patch')])
+        self.assertEqual(len(names['1']), len(names['0']) + len(held))
+        original, source.inputs.held_patches = source.inputs.held_patches, lambda: ['0999-missing.patch']
+        try:
+            with self.assertRaisesRegex(ValueError, 'not tracked'):
+                source.inputs.local_series('k273', 'native', 66)
+        finally:
+            source.inputs.held_patches = original
+        self.assertFalse(root.exists())
+
     def test_kernel_wrapper_limits_legacy_writes_to_an_explicit_k27_dir(self):
         wrapper = REPO / 'tooling/ci/k27-kernel.sh'
         env = {key: value for key, value in os.environ.items() if not key.startswith(('PIANO_', 'K27_'))}

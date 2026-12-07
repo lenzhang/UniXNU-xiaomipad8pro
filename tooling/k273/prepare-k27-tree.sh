@@ -146,6 +146,8 @@ for p in "$D"/patches/k27/0*.patch; do
   [ -e "$p" ] || continue
   n=$(basename "$p" .patch); num=${n%%-*}
   if [ "$num" = 0077 ] && [ "$WC" != 1 ]; then continue; fi
+  # patches/k27/HELD: tracked patches no daily kernel was built from (PIANO_K27_HELD_PATCHES=1 opts them in).
+  if [ "${PIANO_K27_HELD_PATCHES:-0}" != 1 ] && grep -Eq "^[[:space:]]*$(basename "$p")([[:space:]]*(#.*)?)?$" "$D/patches/k27/HELD"; then continue; fi
   [ "$((10#$num))" -gt "$((10#$TOP))" ] || continue
   if [ -d "$XNU/.git" ] && git -C "$XNU" log --format=%s | grep -xF "k27 $n" > /dev/null; then
     echo "$num: applied already"

@@ -1,0 +1,13 @@
+# Tracked k27 patches the daily kernel series does not take. One file name per line; '#' starts a comment.
+# The standalone driver (tooling/repro/k27-inputs.py local_series) and the legacy 27.3 relink
+# (tooling/k273/prepare-k27-tree.sh) skip these unless PIANO_K27_HELD_PATCHES=1 opts them in.
+#
+# 0071-k27-independent-retained-reset-reason.patch
+#   Retained CVP reset reason before panic and reset (boot-argument gated). On main since 2026-11-18, but no
+#   daily kernel was ever built from it: the installed daily kernel of 2026-12-06 (r5u9g 63e7dcc5) and its
+#   source tree have no piano_reset_reason_* symbol and no piano-reset-reason string.
+# 0073-k27-panic-text-on-linear-scanout.patch
+#   Boot-gated panic text on the retained linear scanout; requires 0069's panic hold and 0071. On main since
+#   2026-11-19, likewise absent from every daily kernel (no piano_panic_text_* symbol, no piano-panic-text).
+0071-k27-independent-retained-reset-reason.patch
+0073-k27-panic-text-on-linear-scanout.patch
