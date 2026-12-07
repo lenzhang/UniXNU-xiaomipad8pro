@@ -16,12 +16,12 @@
 #include <stdarg.h>
 #include <PianoFirmware.h>
 #include "PianoFirmwareCore.h"
+#include <PianoRam.h>
 
 extern "C" {
 // NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only.
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
-extern unsigned long gPhysBase, gPhysSize;
 }
 
 namespace {
@@ -88,7 +88,7 @@ bool bootAddon(const uint8_t **data, uint64_t *bytes)
     memcpy(&length, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
   }
   map->release();
-  if (!length || length > PIANO_FW_ADDON_MAX_BYTES || physical < gPhysBase || length > gPhysSize || physical - gPhysBase > gPhysSize - length)
+  if (length > PIANO_FW_ADDON_MAX_BYTES || !pianoram::bytesManaged(physical, length))
     return false;
   *data = reinterpret_cast<const uint8_t *>(ml_static_ptovirt(physical));
   *bytes = length;

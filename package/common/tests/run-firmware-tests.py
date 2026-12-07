@@ -230,6 +230,9 @@ def main():
                        'static_assert(offsetof(PianoFirmwarePin, size) == 96 && offsetof(PianoFirmwarePin, sha256) == 104);\n'
                        'const PianoFirmwarePin *use() {return &piano_fw_pianotest_good_pin;}\n')
         run(os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', '-I', INCLUDE, '-I', t, '-c', cpp, '-o', t / 'pins.o')
+        run(os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', HERE / 'addon_pages_host.cpp',
+            '-o', t / 'addon_pages')
+        run(t / 'addon_pages')
         for source in (COMMON / 'PianoFirmwareCore.c', FAT / 'FatVolume.c'):
             run(os.environ.get('CC', 'cc'), '-std=c11', '-target', 'arm64-apple-macos13', '-ffreestanding', '-fno-builtin',
                 '-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror', '-I', INCLUDE, '-I', COMMON, '-I', FAT, '-c', source,
