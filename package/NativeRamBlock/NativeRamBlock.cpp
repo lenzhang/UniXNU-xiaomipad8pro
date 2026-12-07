@@ -13,7 +13,7 @@
 #include <libkern/crypto/sha2.h>
 #include <mach/machine.h>
 #include <machine/machine_routines.h>
-#include <mach/vm_param.h>   // max_mem: the RAM window line in start()
+#include <mach/vm_param.h>   // max_mem: managed memory for the volatile Data budget
 #include <vm/vm_kern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -180,21 +180,6 @@ class NativeRamBlock : public IOBlockStorageDevice {
   uint64_t statusShown = ~0ULL, refusalsShown = 0, statusAt = 0, refillStartedAt = 0;
   bool reserveShown = false;
   static constexpr uint32_t kAdmitMs = 10000;      // the longest a write waits for pages before it is refused (an I/O error)
-  static uint64_t volatileBudgetPages() {
-    uint32_t mib = 0;
-    if (PE_parse_boot_argn("data-volatile-mib", &mib, sizeof mib) && mib >= 64 && mib <= 65536) return mib * 256ULL;
-    uint64_t pages = max_mem / 4 / pianoram::kPage;
-    // At most 2 GiB until k27 0065 is in the kernel: with the 13 GiB window kmem's private data range is 2611 MiB, and a budget
-    // past it sends chunks into the shared range, where a failed contiguous allocation leaks gobbled pages (0065, bringup-debugging.md §6).
-    return pages < 65536 ? 65536 : pages > 524288 ? 524288 : pages;   // 256 MiB .. 2 GiB
-  }
-  // Grow on writes by default. An explicit boot argument still requests a prefill for testing.
-  static uint64_t volatileReservePages(uint64_t budget) {
-    uint32_t mib = 0;
-    if (!PE_parse_boot_argn("data-volatile-reserve-mib", &mib, sizeof mib) || mib > 65536) return 0;
-    const uint64_t pages = mib * 256ULL;
-    return pages < budget ? pages : budget;
-  }
   // The refill thread's allocators, in the order it tries them at each chunk size (VolatilePool.h kinds): 0 IOMallocData, kmem's
   // private data range (kalloc_large: KMA_DATA); 1 IOMallocAligned, the shared data range (KMA_DATA_SHARED, where the GPU's kernel
   // buffers are); 2 IOMalloc, the default heap (kmem's pointer ranges; a zone for a single page). All wired, none from the I/O path.
@@ -618,9 +603,10 @@ public:
       // UniXNU-piano: a large seed without the store open read-write runs volatile (VolatileDisk.h) instead of refusing writes, its
       // pages from a budgeted pool that a refill thread fills (VolatilePool.h): the I/O path never allocates.
       vol.bytes = big.bytes;
-      pool.budgetPages = volatileBudgetPages();
-      pool.prefillPages = volatileReservePages(pool.budgetPages);
-      pool.reservePages = 0;  // The first write that needs pages enables the refill reserve.
+      uint32_t budgetMiB = 0, prefillMiB = 0;
+      if (!PE_parse_boot_argn("data-volatile-mib", &budgetMiB, sizeof budgetMiB)) budgetMiB = 0;
+      if (!PE_parse_boot_argn("data-volatile-reserve-mib", &prefillMiB, sizeof prefillMiB)) prefillMiB = 0;
+      pool.configureBudget(max_mem, budgetMiB, prefillMiB);
       pool.chunkCapacity = VolatilePool::capacityFor(pool.budgetPages);
       pool.chunks = static_cast<VolatileChunk *>(IOMallocZero(pool.chunkCapacity * sizeof(VolatileChunk)));
       refillStartedAt = mach_absolute_time();

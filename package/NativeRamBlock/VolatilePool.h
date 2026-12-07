@@ -66,6 +66,18 @@ struct VolatilePool {
   uint64_t exhaustedRounds = 0;      // rounds in which every size of every kind failed
   uint64_t recordGrowths = 0;
 
+  void configureBudget(uint64_t managedBytes, uint32_t budgetMiB, uint32_t prefillMiB) {
+    constexpr uint64_t pagesPerMiB = (1u << 20) / 4096;
+    constexpr uint64_t minPages = 256 * pagesPerMiB, maxPages = 2048 * pagesPerMiB;
+    const uint64_t quarter = managedBytes / 4 / 4096;
+    // Keep the default bounded by the kernel's private data VA range. Explicit overrides are for diagnostics.
+    budgetPages = quarter < minPages ? minPages : quarter > maxPages ? maxPages : quarter;
+    if (budgetMiB >= 64 && budgetMiB <= 65536) budgetPages = budgetMiB * pagesPerMiB;
+    prefillPages = prefillMiB <= 65536 ? prefillMiB * pagesPerMiB : 0;
+    if (prefillPages > budgetPages) prefillPages = budgetPages;
+    reservePages = 0;
+  }
+
   // The records a budget starts with: every chunk it needs at 2 MiB, and room for some fallbacks (the refill thread grows them).
   static uint64_t capacityFor(uint64_t budget) { return (budget + kChunkPages - 1) / kChunkPages + 64; }
   uint64_t currentLeft() const { return nextChunk ? chunks[nextChunk - 1].pages - carved : 0; }

@@ -438,10 +438,23 @@ static void partU(const Seed &seed) {
 
 int main() {
   Seed seed;
+  // Managed MiB in the four FULL fixtures. Physical window length includes holes and is not an input.
+  for (uint32_t managedMiB : {6160u, 10256u, 15462u, 23654u}) {
+    VolatilePool pool;
+    pool.configureBudget(uint64_t(managedMiB) << 20, 0, 0);
+    CHECK(pool.budgetPages == uint64_t(std::min(managedMiB / 4, 2048u)) * 256);
+    CHECK(!pool.prefillPages && !pool.wantsRefill());
+  }
+  VolatilePool bounded;
+  bounded.configureBudget(128u << 20, 63, 65537);
+  CHECK(bounded.budgetPages == 256u * 256 && !bounded.wantsRefill());
+  bounded.configureBudget(16ull << 30, 128, 512);
+  CHECK(bounded.budgetPages == 128u * 256 && bounded.prefillPages == bounded.budgetPages && bounded.wantsRefill());
   {
     Fixture f(seed);
-    setupPool(f.p, 32768, 0);
-    f.p.reservePages = 0;
+    f.p.configureBudget(16ull << 30, 128, 0);
+    f.p.chunkCapacity = VolatilePool::capacityFor(f.p.budgetPages);
+    f.p.chunks = static_cast<VolatileChunk *>(calloc(f.p.chunkCapacity, sizeof(VolatileChunk)));
     f.rs.r[0].room = 32768;
     f.rs.r[0].largest = VolatilePool::kChunkPages;
     refillNow(f.p, f.rs);
