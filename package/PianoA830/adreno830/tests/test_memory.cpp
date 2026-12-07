@@ -360,7 +360,14 @@ static void pageableLifecycle()
     CHECK(fixture.completed==4 && fixture.released==1);
     fixture.complete_fail=false;
     discardFixtureAfterQuarantine();
-    std::puts("PASS: pageable BO park, relocated resume, display and device holds, volatile discard, and complete quarantine");
+    NativeAdrenoMemory failedPurge;
+    CHECK(failedPurge.allocateUser(bytes,36,bytes,true)==kIOReturnSuccess && !failedPurge.park());
+    fixture.purgeable_fail=true;
+    CHECK(failedPurge.setPurgeable(NativeAdrenoPurgeableVolatile,&previous)==kIOReturnIOError && failedPurge.quarantined());
+    CHECK(failedPurge.resume(36)==kIOReturnNotReady && failedPurge.release()==kIOReturnBusy);
+    CHECK(fixture.prepared==1 && fixture.completed==1 && fixture.released==0);
+    discardFixtureAfterQuarantine();
+    std::puts("PASS: pageable BO park, relocated resume, display and device holds, volatile discard, complete and purge quarantine");
 }
 
 int main()

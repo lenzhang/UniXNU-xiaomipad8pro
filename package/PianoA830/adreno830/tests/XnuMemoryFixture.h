@@ -32,7 +32,7 @@ struct MemoryFixture {
     unsigned created=0,prepared=0,completed=0,released=0,cache_calls=0,segment_calls=0;
     unsigned allocation_fail_count=0;
     bool sparse_pageable=false;  // Capacity tests walk PAs without touching stored contents.
-    bool allocation_fail=false,prepare_fail=false,complete_fail=false,metadata_fail=false;
+    bool allocation_fail=false,prepare_fail=false,complete_fail=false,metadata_fail=false,purgeable_fail=false;
     bool write_protected_imports=false;   /* user ranges that can only be pinned for reading: prepare() of a writable one reports KERN_PROTECTION_FAILURE */
     bool null_mapping=false,unaligned_mapping=false,wrong_length=false;
     unsigned cache_fail_call=0;
@@ -109,7 +109,7 @@ public:
         *previous=purgeable;
         if(state!=kIOMemoryPurgeableKeepCurrent)purgeable=state;
         if(state==kIOMemoryPurgeableEmpty)std::memset(raw,0,bytes);
-        return kIOReturnSuccess;
+        return fixture.purgeable_fail?kIOReturnIOError:kIOReturnSuccess;
     }
     static std::recursive_mutex &lock() {return fixtureLock();}
     IOReturn prepare() {

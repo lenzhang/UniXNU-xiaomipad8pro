@@ -688,7 +688,9 @@ IOReturn NativeAdrenoMemory::setPurgeable(uint32_t state,uint32_t *previous)
         IOOptionBits old=0;
         const IOReturn status=descriptor->setPurgeable(request,&old);
         if(status) {
-            if(i && request!=NativeAdrenoPurgeableKeepCurrent)quarantine();
+            // A descriptor can contain multiple XNU memory entries. A failed
+            // update may already have changed some entries in this part.
+            if(request!=NativeAdrenoPurgeableKeepCurrent)quarantine();
             return status;
         }
         oldState=old;
