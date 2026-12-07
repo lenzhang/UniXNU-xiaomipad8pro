@@ -6290,6 +6290,16 @@ bool NativeGopDisplay::createDisplayAttributes()
         fMaxLayers = NATIVE_GOP_IOMFB_ABI == 2 && !fExternal && fFlipMode && fCursorMode && cursorPlaneEnabled() ? 2 : 1;
         if (!appendNumber(numLayers, "MaxNumLayers", fMaxLayers, 32) || !setProperty("IOMFBNumLayers", numLayers))
             break;
+        // QuartzCore 27.3's AppleDisplay constructor reads this boolean (the AppleDisplay::sub_18def4f68 query at 0x18def5bf0, the
+        // branch a real device takes) into the byte its dedicated_cursor_plane slot returns (display+0x7870, read at 0x18e20c588).
+        // With the byte set begin_cursor_update (0x18e1e4eac) takes its hardware branch and the cursor mode becomes 5 (the dedicated
+        // cursor plane) instead of 2; SkyLight then stops compositing the pointer into the desktop, which cost a whole-desktop swap
+        // per pointer move (pad2 on r5u9j: mask 0x1 swaps only, plane_moves 0, WindowServer 109 % CPU). The pointer rides layer 1 of
+        // the swap record (+984 bit 1, +2952, +97/+101) to program_hardware_gated and runCursorJob as with two layers. Published
+        // exactly with the two layers, before registration: a single composed plane keeps CA's software cursor, and the start that
+        // loses flip mode takes the key back (publishLayerLimit). Needs live confirmation: the mode word is WindowServer's own.
+        if (fMaxLayers > 1 && !setProperty("IOMFBSupportsGPLite", true))
+            break;
         // QuartzCore 27.3 update_display_limits reads these exact booleans: YUVSupport controls capability bit 3 and the two
         // UnSupported keys control bits 4/5 inverted; detachable_layer_impl rejects a format whose capability is absent. Our
         // compositor and DPU cursor path present RGB only, so keep 420v/packed video in CA's single composed base instead of
@@ -6334,8 +6344,9 @@ bool NativeGopDisplay::createDisplayAttributes()
         GOPLOG("createDisplayAttributes failed (%s)\n", done ? "set_digital_out_mode" : "an element or a property");
         return false;
     }
-    GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); %s; gpuoom-plane1\n", fMaxLayers,
-           fMaxLayers > 1 ? "desktop layer 0, cursor layer 1 (slots role-mapped)" : "single composed plane");
+    GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); %s; IOMFBSupportsGPLite=%s; gpuoom-plane1\n", fMaxLayers,
+           fMaxLayers > 1 ? "desktop layer 0, cursor layer 1 (slots role-mapped)" : "single composed plane",
+           fMaxLayers > 1 ? "Yes (the dedicated cursor plane)" : "not published");
     return true;
 }
 
@@ -6349,6 +6360,8 @@ bool NativeGopDisplay::publishLayerLimit(unsigned count)
         GOPLOG("layer policy: could not publish MaxNumLayers=%u\n", count);
         return false;
     }
+    if (count < 2 && fMaxLayers > 1)   // the dedicated cursor plane goes with the two layers its pointer rides: CA's software cursor again
+        removeProperty("IOMFBSupportsGPLite");
     fMaxLayers = uint8_t(count);
     GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); single composed plane (no flip path)\n", count);
     return true;

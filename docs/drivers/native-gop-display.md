@@ -614,6 +614,17 @@ The built-in panel on 27.3 with flip mode, a cursor mode and the DMA4 cursor pla
 the service. Every other display publishes 1, as does a start that loses flip mode after the attributes. A publication failure
 fails hardware start. Startup IOLog prints the count, and `gpuoom-plane1` stays in the same line.
 
+The same start also publishes `IOMFBSupportsGPLite=true`, right beside the layer count and on no other condition. QuartzCore
+27.3's `AppleDisplay` constructor reads the key into the byte its `dedicated_cursor_plane` slot returns; with the byte set,
+`begin_cursor_update` takes its hardware branch and the cursor mode becomes 5 (the dedicated cursor plane) instead of 2, so
+SkyLight stops compositing the pointer into the desktop and sends it as layer 1 of the swap record. Without it the mode stays
+2 on every chip: a Mac's hardware cursor never consults the SCL chip gate, which only `0x8140`/`0x8160` chips pass. The key and
+the layer count are one contract: a single composed plane never has it, and a start that falls back to one
+layer removes it before registration. The kernel side is unchanged: the cursor arrives through `swap_submit` and
+`program_hardware_gated` like any layer. `tests/test_gop_cursor_gplite.py` covers the publication. The cursor mode is
+WindowServer's own state and is not readable from another process: the tablet check is `swap layers 0x2 first seen`, then
+`plane_moves` rising while the pointer moves.
+
 With detaching on, CA picks the slots. Swap 1952 of 20261117-flash2242 cleared slot 0, put the fullscreen `&BGA` desktop on
 slot 1 and `420v` video on slot 2. `GopLayerRoles.h` maps every swap back to roles before the pipeline sees it:
 

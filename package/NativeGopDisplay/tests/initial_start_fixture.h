@@ -61,6 +61,7 @@ void PE_parse_boot_argn(const char *key, void *result, size_t size)
 #define NATIVE_GOP_IOMFB_ABI 2
 bool cursorPlaneAvailable = true;
 bool cursorPlaneEnabled() { return cursorPlaneAvailable; }
+std::vector<std::string> policyKeys;   // the layer/cursor policy keys in the order the driver publishes them
 struct {
   unsigned verified, fallback, firmware, retries, failed;
 } gInitialMode;
@@ -236,6 +237,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   {
     if (!strcmp(key, "IOMFBNumLayers")) {
       assert(!connected && !registered);
+      policyKeys.push_back(key);
       if (!acceptLayerProperty) return false;
       maxLayers = dictionary->maxLayers;
       maxLayersBits = dictionary->maxLayersBits;
@@ -249,10 +251,12 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       assert(!connected && !registered && fMaxLayers == 2 && maxLayers == 2 && value);
       if (!acceptCursorProperty) return false;
       sclCursor = value;
+      policyKeys.push_back(key);
     } else if (!strcmp(key, "IOMFBYUVSupportKey")) {
       assert(!connected && !registered);
       yuvSupport = value;
       ++yuvSupportPublications;
+      policyKeys.push_back(key);
     } else if (!strcmp(key, "IOMFBYUV420UnSupported")) {
       assert(!connected && !registered);
       yuv420Unsupported = value;
@@ -261,6 +265,22 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       assert(!connected && !registered);
       yuvPackedUnsupported = value;
       ++yuvPackedPublications;
+    } else if (!strcmp(key, "IOMFBSupportsGPLite")) {
+      // the dedicated cursor plane is advertised exactly with the two-layer policy, before registration
+      assert(!connected && !registered && fMaxLayers == 2 && maxLayers == 2 && value);
+      if (!acceptGpliteProperty) return false;
+      gplite = value;
+      ++gplitePublications;
+      policyKeys.push_back(key);
+    }
+    return true;
+  }
+  bool removeProperty(const char *key)
+  {
+    if (!strcmp(key, "IOMFBSupportsGPLite")) {
+      assert(!connected && !registered && gplite && fMaxLayers == 2 && maxLayers == 1);
+      gplite = false;
+      ++gpliteRemovals;
     }
     return true;
   }
@@ -334,6 +354,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool registered = false, connected = false;
   bool relbufProperty = false, acceptRelbufProperty = true;
   bool acceptLayerProperty = true, acceptCursorProperty = true, sclCursor = false;
+  bool acceptGpliteProperty = true, gplite = false;
+  unsigned gplitePublications = 0, gpliteRemovals = 0;
   bool yuvSupport = true, yuv420Unsupported = false, yuvPackedUnsupported = false;
   unsigned yuvSupportPublications = 0, yuv420Publications = 0, yuvPackedPublications = 0;
   uint64_t maxLayers = 0;
@@ -434,6 +456,8 @@ void testCursorLayerPolicy()
   // supports-detaching bit the cursor swap layer needs), a 32-bit number, once, before registration, then the SCL boolean.
   assert(panel.maxLayers == 2 && panel.maxLayersBits == 32 && panel.fMaxLayers == 2 && panel.layerPublications == 1);
   assert(panel.sclCursor && "the built-in flip path advertises the SCL cursor before registration");
+  // ... and the dedicated cursor plane (IOMFBSupportsGPLite, what puts QuartzCore's cursor mode on the hardware branch).
+  assert(panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
   // Detaching is limited to the formats the role compositor can present. QuartzCore 27.3 reads these booleans in
   // update_display_limits: YUV support off and both unsupported flags on keep 420v/packed video in CA's composed base.
   assert(!panel.yuvSupport && panel.yuv420Unsupported && panel.yuvPackedUnsupported);
@@ -559,14 +583,92 @@ void testCursorLayerPolicy()
       assert(!d.sclCursor && d.maxLayers == 1 && d.fMaxLayers == 1 && d.maxLayersBits == 32);
       assert(d.layerPublications == (i == 4 ? 2u : 1u));
     }
+    // The dedicated cursor plane is published exactly with the two layers chosen in createDisplayAttributes (i == 4 and 5),
+    // and i == 4 (no work-loop source: flip mode lost in start_hardware) took it back with the one layer, both before
+    // registration; i == 5 keeps both. A refused SCL boolean does not touch it.
+    assert(d.gplite == (i == 5));
+    assert(d.gplitePublications == (i >= 4 ? 1u : 0u));
+    assert(d.gpliteRemovals == (i == 4 ? 1u : 0u));
   }
   rejectJobDone = false;
   cursorPlaneAvailable = true;
   NativeGopDisplay refusedCount;
   refusedCount.acceptLayerProperty = false;
   assert(!refusedCount.start(&nub) && !refusedCount.registered && !refusedCount.sclCursor);
+  assert(refusedCount.gplitePublications == 0 && !refusedCount.gplite);
 }
 
+// IOMFBSupportsGPLite (QuartzCore 27.3's AppleDisplay constructor stores it into the byte its dedicated_cursor_plane slot
+// returns; with it begin_cursor_update puts the cursor on the hardware branch, mode 5): published exactly with the two-layer
+// policy, once, before registration, never on a single composed plane, and taken back by the start that falls back to one.
+void testGpliteFollowsLayers()
+{
+  IOService nub;
+  NativeGopDisplay panel;
+  panel.status = kIOReturnSuccess;
+  panel.reportedHz = 120;
+  assert(panel.start(&nub) && panel.registered && panel.connected);
+  assert(panel.fMaxLayers == 2 && panel.maxLayers == 2 && panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
+  // Every display that keeps one composed plane registers without the key: external, physical DP, the cursor off, no DMA4 cursor
+  // plane, flip mode off, the firmware framebuffer, and the built-in panel on the 27.0.1 family layout.
+  const char *why[] = {"external", "physical DP", "cursor off", "no cursor plane", "flip mode off", "firmware framebuffer"};
+  for (unsigned i = 0; i < 6; ++i) {
+    NativeGopDisplay d;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    d.fExternal = i < 2;
+    d.fPhysical = i == 1;
+    d.fCursorMode = i == 2 ? 0 : 1;
+    cursorPlaneAvailable = i != 3;
+    d.fFlipMode = i != 4;
+    d.notReady = i == 5 ? 80 : 0;
+    assert(d.start(&nub) && d.registered && why[i]);
+    assert(d.fMaxLayers == 1 && d.maxLayers == 1 && d.fFirmwareMode == (i == 5));
+    assert(!d.gplite && d.gplitePublications == 0 && d.gpliteRemovals == 0 && why[i]);
+  }
+  cursorPlaneAvailable = true;
+  // No work-loop source for the deferred completions: flip mode is lost after the attributes, so the one composed plane is
+  // republished and the key taken back, both before registration.
+  rejectJobDone = true;
+  {
+    NativeGopDisplay d;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    assert(d.start(&nub) && d.registered && d.connected);
+    assert(d.fMaxLayers == 1 && d.maxLayers == 1 && d.layerPublications == 2 && !d.fFlipMode);
+    assert(d.gplitePublications == 1 && d.gpliteRemovals == 1 && !d.gplite && "the fallback has no dedicated cursor plane");
+  }
+  rejectJobDone = false;
+  // A refused key fails hardware start like a refused layer count: the two are one contract (two layers with the plane, or neither).
+  {
+    NativeGopDisplay d;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    d.acceptGpliteProperty = false;
+    assert(!d.start(&nub) && !d.registered && !d.gplite && d.gplitePublications == 0 && d.maxLayers == 2);
+  }
+  {
+    NativeGopDisplay d;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    d.acceptLayerProperty = false;
+    assert(!d.start(&nub) && !d.registered && d.gplitePublications == 0 && !d.gplite);
+  }
+  // The order of the four policy keys on the built-in flip path: the layer count, then the dedicated cursor plane right beside it
+  // in createDisplayAttributes (the YUV booleans follow there), then the SCL boolean later in start_hardware; all before any
+  // client is attached (the doubles assert it).
+  policyKeys.clear();
+  {
+    NativeGopDisplay d;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    assert(d.start(&nub) && d.registered && d.connected);
+  }
+  assert((policyKeys == std::vector<std::string>{"IOMFBNumLayers", "IOMFBSupportsGPLite", "IOMFBYUVSupportKey",
+                                                 "IOMFBRGBSupportsCursorOnSCLregionKey"}));
+}
+
+#ifndef GOP_FIXTURE_NO_MAIN
 int main()
 {
   for (unsigned i = 0; i < 6; ++i) {
@@ -673,5 +775,7 @@ int main()
     }
   }
   testCursorLayerPolicy();
+  testGpliteFollowsLayers();
   std::puts("NativeGopDisplay: 21 startup paths, release-buffer/selector 74 retirement, four display closes and cursor layer policy passed");
 }
+#endif
