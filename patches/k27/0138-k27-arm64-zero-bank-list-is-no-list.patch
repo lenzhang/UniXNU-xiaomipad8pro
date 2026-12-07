@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Tue, 8 Dec 2026 02:55:42 +0800
+Subject: [PATCH 1/1] k27 0138: arm64: an all-zero DDR bank list is no list
+
+0134 takes /chosen/darwinboot-dram-banks as it is: a boot loader without
+the memory plan (before firmware/patches/darwinboot/0006) leaves the
+property DarwinBoot's universal ADT carries as its placeholder, 256 zero
+bytes, and the kernel counted sixteen banks of size none. No address was
+DRAM then, so wimg_to_pte turned the write-combined mappings of ordinary
+memory into Device-GRE and a GPU client's unaligned access could fault.
+
+The list is compacted where it is read: zero-size entries are padding, a
+list with no bank left is no list (dram-base/dram-size decide, as before
+the list existed), and a bank that wraps around or overlaps the one before
+it drops the list instead of being guessed at. Host test:
+tooling/k27/test-k27-memory-kernel.py feeds the universal ADT's placeholder
+to this code.
+---
+ osfmk/arm/arm_init.c | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 08d3d89..88b6c16 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -188,6 +188,34 @@ SECURITY_READ_ONLY_LATE(uint64_t) gDramSize;
+ static SECURITY_READ_ONLY_LATE(uint64_t) boot_dram_banks[16][2];
+ static SECURITY_READ_ONLY_LATE(unsigned int) boot_dram_bank_count;
+ 
++/*
++ * The /chosen/darwinboot-dram-banks list as the kernel keeps it. DarwinBoot writes a fixed table of sixteen banks and
++ * leaves the unused ones zero: they are padding and are compacted away. A list with no bank left is no list: a boot
++ * loader without the memory plan leaves the whole property zero, and dram-base/dram-size (gDramBase/gDramSize) then
++ * decide what is DRAM, as before the list existed. Taken as sixteen empty banks, no address was DRAM any more and the
++ * write-combined mappings of ordinary memory became Device-GRE (piano, 2026-12-08). A bank that wraps around, or starts
++ * before the bank before it ends, is not a list the loader's plan wrote: it is dropped the same way, not guessed at.
++ */
++static unsigned int
++arm_dram_banks_compact(uint64_t banks[][2], unsigned int count)
++{
++	unsigned int used = 0;
++
++	for (unsigned int i = 0; i < count; ++i) {
++		if (!banks[i][1]) {
++			continue;
++		}
++		if (banks[i][0] + banks[i][1] < banks[i][0] ||
++		    (used && banks[used - 1][0] + banks[used - 1][1] > banks[i][0])) {
++			return 0;
++		}
++		banks[used][0] = banks[i][0];
++		banks[used][1] = banks[i][1];
++		++used;
++	}
++	return used;
++}
++
+ int
+ arm_is_dram_address(uint64_t addr)
+ {
+@@ -611,7 +639,8 @@ arm_init(
+ 			panic("invalid DDR bank list");
+ 		}
+ 		memcpy(boot_dram_banks, banks, dt_entry_size);
+-		boot_dram_bank_count = dt_entry_size / sizeof(boot_dram_banks[0]);
++		boot_dram_bank_count = arm_dram_banks_compact(boot_dram_banks,
++		    dt_entry_size / sizeof(boot_dram_banks[0]));
+ 	}
+ 	gDramBase = *dram_base;
+ 	gDramSize = *dram_size;

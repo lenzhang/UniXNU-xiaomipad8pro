@@ -92,7 +92,7 @@ Kernel levels: `tooling/k27/build-native-image.sh` and the kexts' import checks 
 `K27_KERNEL` names another, so the default build kernel stops at 0059; 0060-0065 are opt-in by kernel (`K27_KERNEL=<kernel-k27-00NN-native.macho>`)
 and then each by its own boot argument (`docs/power.md` §6).
 
-## The probed window (0130-0137)
+## The probed window (0130-0138)
 
 One kernel for 8, 12, 16 and 24 GB: nothing below is a fact of a unit's size, and without the loader's new properties every path is the course before.
 
@@ -100,7 +100,7 @@ One kernel for 8, 12, 16 and 24 GB: nothing below is a fact of a unit's size, an
 | --- | --- |
 | `/chosen/darwinboot-memory-excluded` (pairs) | 0130: ranges inside the window that are not memory; `vm.pages_excluded`, `machdep.piano_ram_excluded_pages` |
 | `/chosen/darwinboot-memory-outside` and `-kept` (pairs) | 0131: free DRAM below the window to adopt, and what a driver keeps in it; `memory-outside=0` leaves it alone; `machdep.piano_ram_outside_pages`, `..._refused` |
-| `/chosen/darwinboot-dram-banks` (pairs) | 0134: `is_dram_addr()` per bank |
+| `/chosen/darwinboot-dram-banks` (pairs) | 0134: `is_dram_addr()` per bank. 0138: zero-size slots are padding; a list with no bank left (an FD before 0006 leaves the universal ADT's 256-byte placeholder all zero) or one no plan wrote (a bank that wraps or overlaps) is no list, and `dram-base`/`dram-size` decide as before the list existed. Taken as sixteen empty banks no address was DRAM and the WC mappings of ordinary memory became Device-GRE ([host test](../../tooling/k27/test-k27-memory-kernel.py), the reader over the real placeholder) |
 | The KPI | 0136: `piano_ram_page_managed(ppnum)`, `piano_vm_pressure_register(fn, ref)`, `piano_vm_pressure_unregister(fn, ref)` |
 | The budgets | 0137: `piano-vm-budget=1`, shares of `max_mem` |
 | Console | `pmap: excluded memory 0x...`..0x... (N KB)` per range; `pmap_startup() N page entries, E of them excluded memory, U unused`; `outside [0x...,0x...): N adopted, M refused` per run; `memory outside the span: N pages adopted, M refused` |

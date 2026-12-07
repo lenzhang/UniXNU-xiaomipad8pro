@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Test the k27 memory series as the host can: k27 0130-0137 (the probed window, the memory KPI, the budgets' table).
+"""Test the k27 memory series as the host can: k27 0130-0138 (the probed window, the memory KPI, the budgets' table, the DDR
+bank list).
 
 Without arguments, from the patches alone: the bootstrap table's bound for the 8, 12, 16 and 24 GB windows (0135),
 the handler table of the memory KPI (0136) and where the kernel notes the pressure, and that the GPU-tier WC runs
-(0077, 0089) select nothing once the window starts at 0x880000000 (the unified memory plan).
+(0077, 0089) select nothing once the window starts at 0x880000000 (the unified memory plan), and the kernel's reader of
+/chosen/darwinboot-dram-banks (0134, 0138) over the universal ADT's placeholder and a plan's list.
 
     test-k27-memory-kernel.py [XNU] [--recipes OBJ --tree STAGED] [--kernel MACHO] [--sanitize]
 
-XNU: a read-only XNU source tree through k27 0129: the eight patches are applied there, in order, with the options
+XNU: a read-only XNU source tree through k27 0129: the nine patches are applied there, in order, with the options
 the kernel build uses (tooling/kernel/k27-source.py), on a scratch clone. --recipes with --tree: the obj directory of
 a finished standalone build (DEVELOPMENT_ARM64_BCM2837) and the staged tree it compiled; the files the patches touch
 are compiled again with the kernel's own flags. --kernel: that build's linked kernel; its KPI symbols and imports.
@@ -146,7 +148,7 @@ def worst_pages(window_bytes):
     return 3 + 2 * l2_pages((1 << 30) - (1 << 21), (window_bytes >> 21) - 1)
 
 
-NUMBERS = ('0130', '0131', '0132', '0133', '0134', '0135', '0136', '0137')
+NUMBERS = ('0130', '0131', '0132', '0133', '0134', '0135', '0136', '0137', '0138')
 
 
 def patch(number):
@@ -198,6 +200,199 @@ def wc_header(scratch):
         subprocess.run(['patch', '-s', '-p1', '-d', str(scratch / 'tree')],
                        input=text89[start:end + 1 if end >= 0 else None].encode(), check=True)
     return tree / WC_HEADER
+
+
+ARM_INIT = Path('osfmk/arm/arm_init.c')
+BANKS_HARNESS = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <setjmp.h>
+/* The kernel's own reader of /chosen/darwinboot-dram-banks: k27 0134's declarations and predicate, 0138's compaction and
+   the statement of arm_init as the patches leave it. SECURITY_READ_ONLY_LATE is nothing on the host; the property comes
+   from the fixture in place of the device tree; panic is the length gate's answer. */
+#define SECURITY_READ_ONLY_LATE(x) x
+#define kSuccess 0
+uint64_t gDramBase, gDramSize;
+%(decls)s%(compact)s%(predicate)sstatic jmp_buf g_panic;
+static const void *g_property;
+static unsigned int g_property_size, g_present;
+static int SecureDTGetProperty(void *chosen, const char *name, const void **value, unsigned int *size)
+{
+    (void)chosen;
+    if (!g_present || strcmp(name, "darwinboot-dram-banks")) { return -1; }
+    *value = g_property; *size = g_property_size;
+    return kSuccess;
+}
+static void panic(const char *fmt, ...) { (void)fmt; longjmp(g_panic, 1); }
+static void bank_list(void *chosen, unsigned int dt_entry_size)
+{
+%(statement)s}
+int main(int argc, char **argv)
+{
+    /* banks DRAM_BASE DRAM_SIZE absent | zero:BYTES | hex:HEX [PA ...]: the list the kernel keeps, then each PA's answer */
+    static uint8_t property[4096];
+    unsigned int length = 0;
+    if (argc < 4) { return 2; }
+    gDramBase = strtoull(argv[1], NULL, 0); gDramSize = strtoull(argv[2], NULL, 0);
+    if (!strncmp(argv[3], "zero:", 5)) {
+        length = (unsigned int)atoi(argv[3] + 5);
+    } else if (!strncmp(argv[3], "hex:", 4)) {
+        for (const char *h = argv[3] + 4; h[0] && h[1] && length < sizeof(property); h += 2) {
+            unsigned int byte; sscanf(h, "%%2x", &byte); property[length++] = (uint8_t)byte;
+        }
+    }
+    boot_dram_bank_count = 0;
+    memset(boot_dram_banks, 0, sizeof(boot_dram_banks));
+    g_property = property; g_property_size = length; g_present = length != 0;
+    if (setjmp(g_panic)) { puts("panic"); return 0; }
+    bank_list(NULL, 0);
+    printf("count %%u\n", boot_dram_bank_count);
+    for (int i = 4; i < argc; ++i) {
+        uint64_t pa = strtoull(argv[i], NULL, 0);
+        printf("%%#llx %%d\n", (unsigned long long)pa, arm_is_dram_address(pa));
+    }
+    return 0;
+}
+'''
+
+
+def arm_init_text(scratch, files):
+    """osfmk/arm/arm_init.c as the series leaves the parts of it the patches show: 0134's post-image, then the hunks of every
+    later patch for the file applied to that (patch(1) finds them by their context). A hunk's post-image alone is not the
+    file: 0138 changes a statement 0134 added, three lines below where its context begins."""
+    tree = scratch / 'tree'
+    path = tree / ARM_INIT
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(files[ARM_INIT])
+    for number in NUMBERS[NUMBERS.index('0134') + 1:]:
+        for section in re.split(r'(?m)^diff --git ', patch(number).read_text())[1:]:
+            if section.startswith(f'a/{ARM_INIT} '):
+                subprocess.run(['patch', '-s', '-p1', '-d', str(tree)], input=('diff --git ' + section).encode(), check=True,
+                               capture_output=True)
+    return path.read_text()
+
+
+def banks_harness(init):
+    """BANKS_HARNESS with the series' own lines: the declarations and arm_is_dram_address (0134), arm_dram_banks_compact when a
+    patch adds it (0138; absent, the harness is the reader before that patch), and arm_init's bank-list statement."""
+    decls = re.search(r'static SECURITY_READ_ONLY_LATE\(uint64_t\) boot_dram_banks\[16\]\[2\];\n'
+                      r'static SECURITY_READ_ONLY_LATE\(unsigned int\) boot_dram_bank_count;\n', init)
+    predicate = re.search(r'int\narm_is_dram_address\(uint64_t addr\)\n\{.*?\n\}\n', init, re.S)
+    statement = re.search(r'\n(\tconst void \*banks;\n\tif \(SecureDTGetProperty\(chosen, "darwinboot-dram-banks".*?\n\t\}\n)',
+                          init, re.S)
+    compact = re.search(r'static unsigned int\narm_dram_banks_compact\(.*?\n\}\n', init, re.S)
+    assert decls and predicate and statement, "0134's reader is not in osfmk/arm/arm_init.c"
+    return BANKS_HARNESS % {'decls': decls.group(0), 'predicate': predicate.group(0),
+                            'compact': (compact.group(0) + '\n') if compact else '', 'statement': statement.group(1)}
+
+
+def banks_run(executable, dram, spec, *pas):
+    """(bank count, or None when the length gate panicked; {PA: is DRAM}) of the kernel's reader over the property SPEC."""
+    out = subprocess.check_output([str(executable), hex(dram[0]), hex(dram[1]), spec, *map(hex, pas)], text=True)
+    lines = out.splitlines()
+    count = None if lines[0] == 'panic' else int(lines[0].split()[1])
+    return count, {int(pa, 16): int(answer) for pa, answer in (line.split() for line in lines[1:])}
+
+
+def pairs(*banks):
+    """A /chosen/darwinboot-dram-banks property: 16-byte base/size pairs, zero padded as DarwinBoot writes its table."""
+    return 'hex:' + b''.join(struct.pack('<QQ', *bank) for bank in banks).ljust(16 * 16, b'\0').hex()
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def universal_adt():
+    """(the property DarwinBoot's universal ADT carries, that ADT's static (dram-base, dram-size)): the real producer's
+    (tooling/adt/adt_memory_plan.py) on the smallest ADT with a /chosen. An FD before 0006 leaves the property as it is."""
+    memory = load_module('adt_memory_plan', REPO / 'tooling/adt/adt_memory_plan.py')
+    tree = memory.add_memory_plan_placeholders(load_module('adt_fixtures', REPO / 'tooling/adt/test-adt-memory-plan.py').old_tree())
+    facts = load_module('ram_profiles', REPO / 'tooling/adt/ram_profiles.py').adt_facts(tree)
+    return memory.memory_plan_properties(tree)['darwinboot-dram-banks'], (facts['dram_base'], facts['dram_size'])
+
+
+def plan_banks(name):
+    """MemoryPlan's L0 banks of a SKU fixture, as DarwinBoot writes them into the ADT: (dram base, dram size, [(base, size)])."""
+    binding = load_module('memory_plan', REPO / 'tooling/adt/memory_plan.py')
+    fixtures = load_module('memory_fixtures', REPO / 'tooling/adt/test-memory-plan.py')
+    banks, grants = fixtures.sku(name)
+    plan = binding.MemoryPlan().build(fixtures.Fdt().build(banks, grants, fixtures.HELD), fixtures.FDT_PA,
+                                      fixtures.conventional(banks), 120 * MIB)
+    return plan.dram_base, plan.dram_size, binding.ranges(plan, 'banks')
+
+
+class DramBankListTests(unittest.TestCase):
+    """/chosen/darwinboot-dram-banks through the kernel's own reader. A boot loader without the memory plan (an FD before
+    firmware/patches/darwinboot/0006) leaves the universal ADT's placeholder as it is, 256 zero bytes: that is no list, and
+    dram-base/dram-size decide what is DRAM (the review of 2026-12-08: sixteen empty banks made every WC mapping Device-GRE)."""
+    executable = None
+    files = {}
+
+    def test_an_old_fd_s_placeholder_is_no_list(self):
+        prop, dram = universal_adt()
+        self.assertEqual((len(prop), prop.count(0)), (256, 256))
+        count, answer = banks_run(self.executable, dram, 'hex:' + prop.hex(), 0x8dc7ed000, 0x8c0004000,
+                                  dram[0] + dram[1], 0x8c0000000 - 0x1000)
+        self.assertEqual(count, 0, 'an all-zero list is no list')
+        # wimg_to_pte's VM_WIMG_WCOMB case gives Normal WC when is_dram_addr(pa) says DRAM (0077), and that is this
+        # predicate (0134): an ordinary DMA address of the window is DRAM again, as with no list at all.
+        self.assertEqual(answer, {0x8dc7ed000: 1, 0x8c0004000: 1, dram[0] + dram[1]: 0, 0x8c0000000 - 0x1000: 0})
+
+    def test_no_property_is_the_scalar(self):
+        count, answer = banks_run(self.executable, (0x8c0000000, 0x140000000), 'absent', 0x8c0004000, 0x9ffffff000)
+        self.assertEqual((count, answer), (0, {0x8c0004000: 1, 0x9ffffff000: 0}))
+
+    def test_a_plan_s_list_decides(self):
+        base, size, banks = plan_banks('16g')
+        self.assertEqual(banks, [(0x80000000, 2 << 30), (0x880000000, 6 << 30), (0xa00000000, 8 << 30)])
+        first = [b + 0x1000 for b, _ in banks]                 # the second page of each bank
+        last = [b + n - 0x1000 for b, n in banks]              # each bank's last page
+        hole = banks[0][0] + banks[0][1] + 0x1000              # between the low bank and region 1
+        top = banks[-1][0] + banks[-1][1]
+        count, answer = banks_run(self.executable, (base, size), pairs(*banks), *first, *last, hole, top)
+        self.assertEqual(count, 3)
+        # The list knows the hole below region 1, which the scalar (dram-base + dram-size) covers, and the banks above it,
+        # which the scalar (the banks' sum, not their span) does not reach.
+        self.assertEqual(answer, {**{pa: 1 for pa in first + last}, hole: 0, top: 0})
+
+    def test_padding_entries_are_skipped(self):
+        top = 0x880000000 + (6 << 30)
+        count, answer = banks_run(self.executable, (0x8c0000000, 0x140000000), pairs((0, 0), (0x880000000, 6 << 30), (0, 0)),
+                                  0x880000000, top - 0x1000, top, 0)
+        self.assertEqual((count, answer), (1, {0x880000000: 1, top - 0x1000: 1, top: 0, 0: 0}))
+
+    def test_a_list_no_plan_wrote_is_no_list(self):
+        dram = (0x8c0000000, 0x140000000)
+        for name, table in (('a bank that wraps', ((0x880000000, 1 << 30), (0xfffffffffff00000, 0x200000))),
+                            ('overlap', ((0x880000000, 2 << 30), (0x8ff000000, 2 << 30))),
+                            ('not ascending', ((0xa00000000, 1 << 30), (0x880000000, 1 << 30)))):
+            with self.subTest(table=name):
+                # 0x890000000 is in the first bank and not in the scalar: the list was dropped, the scalar decides.
+                self.assertEqual(banks_run(self.executable, dram, pairs(*table), 0x8c0004000, 0x890000000),
+                                 (0, {0x8c0004000: 1, 0x890000000: 0}))
+
+    def test_the_length_gate_is_kept(self):
+        dram = (0x8c0000000, 0x140000000)
+        for spec in ('hex:' + bytes(8).hex(), 'hex:' + bytes(272).hex()):
+            with self.subTest(spec=spec[:12]):
+                self.assertEqual(banks_run(self.executable, dram, spec), (None, {}))
+        self.assertEqual(banks_run(self.executable, dram, pairs((0x8c0000000, 0x140000000)))[0], 1)
+        self.assertEqual(banks_run(self.executable, dram, 'zero:16')[0], 0, 'one empty bank is no list either')
+
+    def test_write_combining_follows_the_predicate(self):
+        """0077 keeps is_dram_addr(pa) the first test of the VM_WIMG_WCOMB case, and 0134 makes it arm_is_dram_address."""
+        text = WC77.read_text()
+        self.assertIn('-\t\tif (is_dram_addr(pa)) {\n+\t\tif (is_dram_addr(pa) ||\n', text)
+        self.assertIn(' \t\t\tpte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);\n', text)
+        header = self.files[Path('osfmk/mach/arm/vm_param.h')]
+        self.assertIn('extern int arm_is_dram_address(uint64_t addr);\n#define is_dram_addr(addr) arm_is_dram_address((uint64_t)(addr))\n', header)
+        self.assertIn('#define is_dram_addr(addr)      (((uint64_t)(addr) - gDramBase) < gDramSize)\n', header)
 
 
 class BootstrapTableTests(unittest.TestCase):
@@ -478,7 +673,7 @@ class KernelImportTests(unittest.TestCase):
 
 
 def apply_series(xnu, destination):
-    """A scratch clone of the XNU tree with k27 0130-0137 applied in order as the kernel build applies them."""
+    """A scratch clone of the XNU tree with k27 0130-0138 applied in order as the kernel build applies them."""
     subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', str(xnu), str(destination)],
                    check=True, env=GIT_ENV, capture_output=True, text=True)
     subprocess.run([*GIT, '-C', str(destination), 'checkout', '-q', '--detach', 'HEAD'], check=True,
@@ -488,7 +683,8 @@ def apply_series(xnu, destination):
                                  '--whitespace=nowarn', str(patch(number))], env=GIT_ENV, capture_output=True, text=True)
         if result.returncode:
             raise AssertionError(f'k27 {number} does not apply: {result.stderr.strip()}')
-    return subprocess.check_output([*GIT, '-C', str(destination), 'log', '--format=%an %s', '-8'], env=GIT_ENV, text=True)
+    return subprocess.check_output([*GIT, '-C', str(destination), 'log', '--format=%an %s', f'-{len(NUMBERS)}'],
+                                    env=GIT_ENV, text=True)
 
 
 def main():
@@ -496,7 +692,7 @@ def main():
     parser.add_argument('xnu', type=Path, nargs='?', help='read-only XNU source through k27 0129')
     parser.add_argument('--recipes', type=Path, help='obj/DEVELOPMENT_ARM64_BCM2837 of a finished standalone build')
     parser.add_argument('--tree', type=Path, help='that build\'s staged XNU tree (read-only), for --recipes')
-    parser.add_argument('--kernel', type=Path, help='a linked k27 kernel (through 0137): its KPI symbols and imports')
+    parser.add_argument('--kernel', type=Path, help='a linked k27 kernel (through 0138): its KPI symbols and imports')
     parser.add_argument('--sanitize', action='store_true', help='build the host harnesses with ASan and UBSan')
     args = parser.parse_args()
     sanitizers = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'] if args.sanitize else []
@@ -508,7 +704,7 @@ def main():
             log = apply_series(args.xnu.resolve(strict=True), tree)
             print(log.strip())
             subjects = log.strip().splitlines()[::-1]         # git log: newest first
-            assert len(subjects) == 8, subjects
+            assert len(subjects) == len(NUMBERS), subjects
             assert all(f' k27 {number}:' in line for number, line in zip(NUMBERS[:5], subjects[:5])), subjects
             files = {name: (tree / name).read_text() for name in files}
             RecipeTests.tree = args.tree.resolve(strict=True) if args.tree else None
@@ -526,12 +722,17 @@ def main():
         (workspace / 'slots.c').write_text(SLOTS_HARNESS)
         KpiTests.files = files
         KpiTests.executable = compile(workspace / 'slots.c', '-I', str(include), sanitizers=sanitizers)
+        (workspace / 'banks').mkdir()                    # its own directory: compile() names the executable 'test'
+        init = files[ARM_INIT] if args.xnu else arm_init_text(workspace, files)
+        (workspace / 'banks' / 'banks.c').write_text(banks_harness(init))
+        DramBankListTests.files = files
+        DramBankListTests.executable = compile(workspace / 'banks' / 'banks.c', sanitizers=sanitizers)
         (workspace / 'cxx.cpp').write_text('#include "piano_vm_kpi.h"\n' + SLOTS_HARNESS.replace('main(void)', 'main()'))
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', '-fsyntax-only',
                         '-I', str(include), str(workspace / 'cxx.cpp')], check=True)
         suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in
-                                   (BootstrapTableTests, KpiTests, GpuTierWcRetiredTests, SeriesTests, RecipeTests,
-                                    KernelImportTests))
+                                   (BootstrapTableTests, KpiTests, GpuTierWcRetiredTests, DramBankListTests, SeriesTests,
+                                    RecipeTests, KernelImportTests))
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         sys.exit(0 if result.wasSuccessful() else 1)
 
