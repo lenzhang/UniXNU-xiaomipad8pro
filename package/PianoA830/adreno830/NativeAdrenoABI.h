@@ -14,7 +14,7 @@
  * disagrees with the storage. Unknown versions, methods and flags are refused
  * rather than ignored. */
 enum {
-    NativeAdrenoAbiVersion = 2,
+    NativeAdrenoAbiVersion = 3,
     NativeAdrenoAbiMaxBuffers = 128,   /* a frame's IBs in one submission (Turnip splits a larger one) */
     NativeAdrenoAbiMaxBoBytesShift = 28, /* 256MiB per object */
     NativeAdrenoMethodQuery = 1,
@@ -37,6 +37,7 @@ enum {
     NativeAdrenoMethodNote = 18,
     NativeAdrenoMethodSubmitManifest = 19,
     NativeAdrenoMethodGetSurfaceGen = 20,
+    NativeAdrenoMethodBoSetPurgeable = 21,
     NativeAdrenoAbiMaxManifestAccesses = 40,
     NativeAdrenoAbiMaxManifestLegacyAccesses = 60,
     NativeAdrenoAbiMetadataBytes = 64,
@@ -85,6 +86,30 @@ struct NativeAdrenoAbiBoMapReply {
 struct NativeAdrenoAbiBoFree {
     uint64_t handle;
 };
+enum {
+    NativeAdrenoPurgeableKeepCurrent = 1,
+    NativeAdrenoPurgeableNonVolatile = 2,
+    NativeAdrenoPurgeableVolatile = 3,
+    NativeAdrenoPurgeableEmpty = 4
+};
+struct NativeAdrenoAbiBoSetPurgeable {
+    uint64_t handle;
+    uint32_t state;
+    uint32_t reserved;
+};
+struct NativeAdrenoAbiBoSetPurgeableReply {
+    uint32_t previous_state;
+    uint32_t reserved;
+};
+#ifdef __cplusplus
+static_assert(sizeof(NativeAdrenoAbiBoSetPurgeable) == 16 &&
+              __builtin_offsetof(NativeAdrenoAbiBoSetPurgeable, state) == 8 &&
+              sizeof(NativeAdrenoAbiBoSetPurgeableReply) == 8, "ABI purgeable layout");
+#else
+_Static_assert(sizeof(struct NativeAdrenoAbiBoSetPurgeable) == 16 &&
+               __builtin_offsetof(struct NativeAdrenoAbiBoSetPurgeable, state) == 8 &&
+               sizeof(struct NativeAdrenoAbiBoSetPurgeableReply) == 8, "ABI purgeable layout");
+#endif
 struct NativeAdrenoAbiSubmitBuffer {
     uint64_t handle;
     uint64_t iova;

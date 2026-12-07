@@ -13,8 +13,8 @@
 #include "../adreno830/NativeAdrenoABI.h"
 enum {NativeAdrenoParamsOwnedCoherent = 2};   /* v1 compatibility: never reported by PianoA830 */
 #ifdef __cplusplus
-static_assert(NativeAdrenoAbiVersion == 2 && NativeAdrenoAbiMaxBuffers == 128, "PianoA830 speaks NativeAdreno ABI v2");
+static_assert(NativeAdrenoAbiVersion == 3 && NativeAdrenoAbiMaxBuffers == 128, "PianoA830 speaks NativeAdreno ABI v3");
 #else
-_Static_assert(NativeAdrenoAbiVersion == 2 && NativeAdrenoAbiMaxBuffers == 128, "PianoA830 speaks NativeAdreno ABI v2");
+_Static_assert(NativeAdrenoAbiVersion == 3 && NativeAdrenoAbiMaxBuffers == 128, "PianoA830 speaks NativeAdreno ABI v3");
 #endif
 #endif
