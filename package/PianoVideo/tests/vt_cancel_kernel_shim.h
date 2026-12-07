@@ -29,8 +29,10 @@ constexpr int kIOMapReadOnly=1,kIODirectionOut=2;
 inline task_t kernel_task=nullptr;
 struct IOLock {std::mutex mutex;std::condition_variable cv;};
 inline IOLock *IOLockAlloc(){return new IOLock;}
-inline void IOLockFree(IOLock *p){delete p;}
-inline void IOLockLock(IOLock *p){p->mutex.lock();}
+inline void IOLockFree(IOLock *p);
+inline thread_local std::function<void(IOLock *)> beforeLock,beforeLockFree;
+inline void IOLockFree(IOLock *p){if(beforeLockFree)beforeLockFree(p);delete p;}
+inline void IOLockLock(IOLock *p){if(beforeLock)beforeLock(p);p->mutex.lock();}
 inline void IOLockUnlock(IOLock *p){p->mutex.unlock();}
 inline void IOLockWakeup(IOLock *p,void *,bool){p->cv.notify_all();}
 inline void IOLockSleep(IOLock *p,void *,int){std::unique_lock<std::mutex> l(p->mutex,std::adopt_lock);p->cv.wait(l);l.release();}

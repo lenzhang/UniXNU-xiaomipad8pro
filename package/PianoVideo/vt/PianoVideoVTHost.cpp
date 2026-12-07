@@ -246,6 +246,15 @@ bool webKitFallback(const Session *s) {
 constexpr char kAerialsName[] = "WallpaperAerials";
 bool aerialsClient(const Client *c) { return !strcmp(c->name, kAerialsName); }
 Session *nativeHolder() { return __atomic_load_n(&gVt.nativeHolder,__ATOMIC_ACQUIRE); }
+// nativeHolder is an unreferenced pointer. Serialize its use in busyStart with the final
+// compare-and-clear in destroy, so the session and its lock stay alive for the whole H/Ps section.
+IOLock *gHolderLock=nullptr;
+IOLock *holderRegistryLock(){
+  IOLock *lock=__atomic_load_n(&gHolderLock,__ATOMIC_ACQUIRE);if(lock)return lock;
+  IOLock *fresh=IOLockAlloc(),*expected=nullptr;
+  if(__atomic_compare_exchange_n(&gHolderLock,&expected,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return fresh;
+  if(fresh)IOLockFree(fresh);return expected;
+}
 void clearNativeHolder(Session *s) {
   Session *expected=s;
   __atomic_compare_exchange_n(&gVt.nativeHolder,&expected,nullptr,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
@@ -1236,6 +1245,9 @@ void destroy(Session *s){
   Session *successor=s->successor&&s->successor->client==s->client?s->successor:nullptr;
   if(successor)s->successor=nullptr;
   teardown(s);
+  if(IOLock *registry=holderRegistryLock()){
+    IOLockLock(registry);clearNativeHolder(s);IOLockUnlock(registry);
+  }else clearNativeHolder(s);
   if(timingLock){
     IOLockLock(timingLock);
     if(timingSession==s){s->latency.snapshot(lastLatency);timingSession=nullptr;}
@@ -1497,7 +1509,10 @@ bool decoderAccept(Session *s,uint64_t request){
 // A busy native open has exactly two admitted exceptions to the old software-fallback reply:
 // a player waits behind the retiring aerials holder; an aerials session waits behind a player.
 int busyStart(Session *s,const Header &h,bool &handled){
-  Session *holder=nativeHolder();handled=true;
+  handled=true;
+  IOLock *registry=holderRegistryLock();if(!registry){handled=false;return 0;}
+  IOLockLock(registry);   // lock order: holder registry -> H -> waiting player session
+  Session *holder=nativeHolder();
   if(holder&&aerialsClient(s->client)&&!aerialsClient(holder->client)){
     s->leasePending=true;++gVt.leasePending;countAdmission(s);
     const bool replied=status(s->client,h,0);
@@ -1505,6 +1520,7 @@ int busyStart(Session *s,const Header &h,bool &handled){
     IOLog("PianoVideoVT row66 share: dsta pid %d admitted lease-pending behind player pid %d; status 0, software-decode 0\n",
       s->client->pid,holder->client->pid);
     if(!replied)fenceAbandoned(s);
+    IOLockUnlock(registry);
     return replied?0:kDecodeError;
   }
   if(holder&&!aerialsClient(s->client)&&aerialsClient(holder->client)){
@@ -1522,9 +1538,11 @@ int busyStart(Session *s,const Header &h,bool &handled){
       ++gVt.handoffs;
       IOLog("PianoVideoVT row66 share: player pid %d takes the lease; aerials session %u retires after its current picture, dsta deferred\n",
         s->client->pid,holder->native);
+      IOLockUnlock(registry);
       return 0;
     }
   }
+  IOLockUnlock(registry);
   handled=false;return 0;
 }
 int startNative(Session *s,const Header &h,bool arbitrate,bool answer){

@@ -2244,6 +2244,44 @@ static void aerialsBusyPlusDecCase(){
   std::puts("Row 66 busy +dec PASS: no refusal, current Main10 picture ACKs before CLOSE, deferred status 0, successor published");
 }
 
+static void holderLifetimeCase(){
+  // Stop a player selector after it has loaded the aerials holder but before it locks that holder.
+  // Closing the aerial must not free the session until the selector's holder section is over.
+  const hevcfixture::Vui rate{.scale=240,.ticks=1};
+  const hevcfixture::Fixture aerial(10,true,3840,2160,183,0,4,&rate,nullptr,0,false,6);
+  native.reset();piano_video_vt_park_ms=0;piano_video_vt_retire_wait_ms=0;wideHeld=true;pianovideo::decodeHevcL61=1;
+  Harness wallpaper(false);std::strcpy(wallpaper.client->name,"WallpaperAerials");
+  assert(!wallpaper.createDecoder(cc("hvc1"))&&replyStatus(wallpaper)==0);
+  Session *holder=wallpaper.session();IOLock * const holderLock=holder->lock;
+  assert(!wallpaper.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true)&&replyStatus(wallpaper)==0);
+  assert(holder->config.s.maxDpb==6&&holder->config.s.maxReorder==4&&holder->config.depth==10);
+  wallpaper.messages.clear();
+  Harness player(false);std::strcpy(player.client->name,"QuickTime");
+  assert(!player.createDecoder(cc("avc1"))&&replyStatus(player)==0);player.messages.clear();
+  WorkerSleepGate gate;std::atomic<int> playerResult{999};
+  std::thread selector([&]{
+    beforeLock=[&](IOLock *p){if(p==holderLock){beforeLock=nullptr;gate.pause();}};
+    playerResult=player.startDecoder();beforeLock=nullptr;
+  });
+  gate.wait();
+  wallpaper.invalidating=true;wallpaper.requestType(cc("dinv"),140);
+  while(!wallpaper.dinvReplies)wallpaper.pump();
+  wallpaper.workerThread.join();assert(!nativeHolder());
+  std::atomic<bool> holderFreed{false};
+  std::thread closer([&]{
+    beforeLockFree=[&](IOLock *p){if(p==holderLock)holderFreed=true;};
+    wallpaper.requestType(cc("-dec"),141);beforeLockFree=nullptr;
+  });
+  const auto freeDeadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
+  while(!holderFreed&&std::chrono::steady_clock::now()<freeDeadline)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  assert(!holderFreed);   // unpatched: destroy frees H here; the paused selector then locks freed memory
+  gate.resume();selector.join();closer.join();
+  assert(holderFreed&&playerResult==0&&replyStatus(player)==kDecodeError);   // the close won; a controlled busy refusal is safe
+  player.requestType(cc("-dec"),150);
+  wideHeld=false;pianovideo::decodeHevcL61=0;native.reset();
+  std::puts("Row 66 holder lifetime PASS: destroy waits for busyStart's holder lock section");
+}
+
 static void recoveredCloseHandoffCase(){
   // A picture error makes the old session non-resumable, but a successful native close recovers the core.
   // Neither an aerials +dec nor a player dsta may inherit that picture error as a creation refusal.
@@ -2977,6 +3015,7 @@ int main(int argc,char **argv){
     pipelineGolden(argv[2],argv[3]);
     return 0;
   }
+  if(argc==2&&!std::strcmp(argv[1],"row66-holder-lifetime")){holderLifetimeCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"row66-recovered-close")){recoveredCloseHandoffCase();return 0;}
   if(argc==2&&!std::strcmp(argv[1],"serial")){serialSwitchCase();return 0;}
   if(argc==2){pipelineCase(argv[1]);return 0;}
@@ -3039,6 +3078,7 @@ int main(int argc,char **argv){
   }
   aerialsSynchronousCase();
   aerialsBusyPlusDecCase();
+  holderLifetimeCase();
   recoveredCloseHandoffCase();
   yieldAndReturnCase();
   quietWorkerCase();
