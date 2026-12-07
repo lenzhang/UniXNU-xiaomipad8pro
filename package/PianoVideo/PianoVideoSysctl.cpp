@@ -2,7 +2,11 @@
 // Copyright (c) 2026 Leo Zhang.
 // PianoVideo's machdep sysctls, apart from PianoVideo.cpp because <sys/sysctl.h> declares `struct session`, which collides with
 // pianovideo::session there: the direct-output switch and counters (VideoDirect.h) and the decode controls (VideoDecodeControls.h).
-// (The file was PianoVideoExtraRam.cpp while it also registered the RAM16G pool's report; the pool is gone, IMPL-WP3.)
+// (The file was PianoVideoExtraRam.cpp while it also registered the RAM16G pool's report; the pool is gone, IMPL-WP3, and with
+// it the PianoExtraRamSysctl.h include that brought <sys/sysctl.h>: the three headers are included here now.)
+#include <sys/sysctl.h>
+#include <sys/kauth.h>
+#include <sys/errno.h>
 #include "VideoDirectMode.h"
 #include "VideoDecodeControls.h"
 

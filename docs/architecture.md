@@ -49,10 +49,11 @@ stack entries. [Native kext manifest](../configs/k27-native-kexts.txt) · [Nativ
   PCC coefficients. The reference daily build uses 60 Hz flips with refresh switching, Night Shift routing and native panel
   sleep off. Fixed 120/144 Hz scanout and the unlocked Night Shift sweep have RAM qualification.
   [M2 cache policy](drivers/dpu-m2-analysis.md) · [M3 refresh modes](drivers/dpu-m3.md) · [M4 colour](drivers/dpu-m4-pcc-colour.md) · [Support status](STATUS.md)
-- **PianoA830.** `A830GpuTier` can admit eligible buffer objects to write-combined Region1 slabs after reservation handoff
-  and checks. The tier is **off by default** (`piano-gpu-tier=0`). Mode 1 tries the tier for buffers of at least 2 MiB
-  and mode 2 extends eligibility to smaller non-contiguous buffers. Private-tier RAM qualification is recorded separately
-  from installed GPU status. [GPU arguments](drivers/gpu.md) · [Region1 design and qualification](drivers/ram-extra.md)
+- **PianoA830.** Every buffer object is backed by VM pages: the paged path (the installed default) or the BO pool cut from
+  one contiguous block. The region1/region0 GPU tier (`A830GpuTier`, `piano-gpu-tier`) is deleted on the unified memory line
+  (IMPL-WP3): region1 is inside the probed window and the low DRAM is adopted, so no page is left for a tier pool to own, and
+  the driver asks the kernel which pages are memory (`package/include/PianoRam.h`) instead of comparing with a window.
+  [GPU arguments](drivers/gpu.md) · [RAM16G R1, retired](drivers/ram-extra.md)
 - **PianoAudio.** MIPLAY adds the optional Dolby/MiSound post-processing subgraph inside speaker protection. If that subgraph
   fails, the protection graph can run without it. The opt-in `piano-audio-spk-probe=1` runs a silent protection probe with
   live per-amplifier V/I feedback. The November 27 RAM run exercised the probe and MIPLAY together.

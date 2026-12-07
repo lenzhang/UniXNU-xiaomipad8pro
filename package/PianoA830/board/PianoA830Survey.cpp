@@ -326,10 +326,11 @@ void survey_zap()
 }  // namespace
 
 // After the bring-up (the GPU on, its SMMU clocked): where each GPU-side stream goes. The only way the GPU or the GMU could write
-// memory XNU does not own (everything below 0x8c0000000 on piano: firmware carve-outs, the console mailbox cvp@9cb00000) is a
-// stream that reaches memory untranslated, IOVA = PA: an S2CR bypass entry, a translating entry whose bank has SCTLR.M = 0, or no
-// entry at all while sCR0.USFCFG = 0 (unmatched streams bypass). Every GPU client window (0x20000000 .. 0x3ffffe000) lies below
-// XNU's DRAM, so such a stream would write there. Read only; one line per stream ID 0..15 and a verdict.
+// memory it must not (everything below 4 GiB on piano: the firmware carve-outs and the console mailbox cvp@9cb00000, and the low
+// DRAM the VM adopts on the unified plan, IMPL-WP3) is a stream that reaches memory untranslated, IOVA = PA: an S2CR bypass
+// entry, a translating entry whose bank has SCTLR.M = 0, or no entry at all while sCR0.USFCFG = 0 (unmatched streams bypass).
+// Every GPU client window (0x20000000 .. 0x3ffffe000) lies below 4 GiB, so such a stream would write there. Read only; one line
+// per stream ID 0..15 and a verdict.
 extern "C" unsigned piano_a830_smmu_routes(const char *when)
 {
   Win w;
@@ -390,7 +391,7 @@ extern "C" unsigned piano_a830_smmu_routes(const char *when)
   }
   piano_a830_note("SMMU routes (%s): %s", when,
                   danger ? "a GPU-side stream reaches memory UNTRANSLATED: its writes at a client IOVA land at that physical address "
-                           "(below 0x8c0000000: firmware memory, the console mailbox)"
+                           "(below 4 GiB: firmware memory, the console mailbox, the adopted low DRAM)"
                          : "every GPU-side stream that has an entry is translated or faults; nothing reaches memory as IOVA = PA");
   unmapWin(w);
   return danger;

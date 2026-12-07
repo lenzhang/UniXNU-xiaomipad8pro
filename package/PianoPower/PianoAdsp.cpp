@@ -12,7 +12,8 @@
 //
 // Devicetree facts (piano's live DT, out/inputs/piano-boot.dtb): remoteproc@6800000 (qcom,sm8750-adsp-pas), firmware
 // qcom/sm8750/piano/adsp.mdt and adsp_dtb.mdt (from modem_a image/, split into .bNN), carveouts adspslpi 0xb8200000 + 0x5780000 and
-// q6-adsp-dtb 0x9ed80000 + 0x80000 (both outside XNU's RAM window at 0x8c0000000); proxy power domains lcx and lmx and the AOSS
+// q6-adsp-dtb 0x9ed80000 + 0x80000 (both firmware reservations of the low bank: never the VM's, whatever the probed window);
+// proxy power domains lcx and lmx and the AOSS
 // load_state "adsp"; SMEM 0x81d00000 + 0x200000 with TCSR mutex 3 (hwlock@1f40000, stride 0x1000); smp2p-adsp items 443 (in) and 429
 // (out), remote pid 2, entries "master-kernel" (bit 0 stop) and "slave-kernel" (fatal 0, ready 1, handover 2, stop ack 3); IPCC
 // mailbox@406000: LPASS client 3 with signal 0 GLINK and 2 SMP2P, AOP client 0 signal 0; GLINK items 478 (descriptor), 479 (our FIFO),

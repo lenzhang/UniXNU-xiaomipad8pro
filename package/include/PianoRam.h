@@ -260,22 +260,21 @@ inline const char *gateWhy(const PaGate &g, unsigned bits)
 #if defined(KERNEL)
 #include <mach/kern_return.h>
 #include <mach/mach_types.h>   /* ppnum_t */
-#include <mach/vm_param.h>     /* isphysmem, is_dram_addr, gDramBase, gDramSize */
-#include <libkern/OSAtomic.h>
-#else
-/* The host half: the test's kernel-header doubles have provided kern_return_t and ppnum_t before this header (the A830 suite's
- * XnuMemoryFixture.h); the four kernel answers are the test's own extern "C" doubles. */
+#endif
+/* The kernel's own answers of k27 0134 (osfmk/mach/arm/vm_param.h declares them there, but a kext compiles against the k27
+ * tree's headers, which predate the series: the declarations are made here, over the symbols the linked WP1 kernel exports).
+ * A host test (PIANO_RAM_KERNEL_HALF) supplies doubles of the same four names; kern_return_t and ppnum_t come from its
+ * kernel-header fixture. */
 extern "C" {
 extern uint64_t gDramBase, gDramSize;                       /* /chosen dram-base, dram-size (arm_init): the probed DRAM */
-extern int arm_aperture_contains_pa(unsigned long long addr);
-extern int arm_is_dram_address(uint64_t addr);
+extern int arm_aperture_contains_pa(unsigned long long addr); /* the PA has a kernel linear (aperture) mapping */
+extern int arm_is_dram_address(uint64_t addr);               /* the PA is inside a probed DDR bank */
 }
 #ifndef isphysmem
 #define isphysmem(a) arm_aperture_contains_pa((unsigned long long)(a))
 #endif
 #ifndef is_dram_addr
 #define is_dram_addr(addr) arm_is_dram_address((uint64_t)(addr))
-#endif
 #endif
 
 /* ---- the KPI, as the kernel exports it (k27 0136, osfmk/arm64/piano_vm_kpi.h). A kext links these symbols;
@@ -322,12 +321,8 @@ inline Refusals &refusals()
 }
 inline void noteRefused(bool managed)
 {
-#if defined(KERNEL)
-  os_atomic_inc(managed ? &refusals().managed : &refusals().unmanaged, relaxed);
-#else
   volatile uint64_t &counter = managed ? refusals().managed : refusals().unmanaged;
   __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED);
-#endif
 }
 
 }  // namespace pianoram

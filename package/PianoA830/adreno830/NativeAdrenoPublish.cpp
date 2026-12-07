@@ -1467,7 +1467,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     if(v && v->descriptor) {
         v->descriptor->retain();*memory=v->descriptor;*options=kIOMapAnywhere|cache;
         if(NativeAdrenoMemory *b=box_->core.memoryForToken(type))
-            if(b->unmapped() || b->tier())*options=kIOMapAnywhere|(b->writeCombined()?kIOMapWriteCombineCache:kIOMapDefaultCache);
+            if(b->unmapped())*options=kIOMapAnywhere|(b->writeCombined()?kIOMapWriteCombineCache:kIOMapDefaultCache);
         native_adreno_view_diag[2]=native_adreno_view_diag[2]+1;
         IOLockUnlock(lock_);
         return kIOReturnSuccess;

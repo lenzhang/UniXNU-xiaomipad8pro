@@ -1001,15 +1001,16 @@ failed. Its wallpaper capture showed no resolved motion across26.45seconds; the 
 V9e removes the unnecessary maximum-size reservation while preserving every buffer capacity, both scratch generations,
 Ncap10, invalid guards and quarantine. This allocation correction is host-checked;1080p HEVC remains tablet-unqualified.
 
-#### RAM16G: the AVC arena from region0 (R3, docs/extra-ram.md)
+#### The arena's pages on the unified memory line (IMPL-WP3; the RAM16G region0 pool is retired)
 
-With `piano-extra-ram=1 piano-video-extra-ram=1` (both default 0), level 6 backs the 256 MiB AVC boot reservation with 128 slabs of
-the region0 modem run (0x89e00000 + 274 MiB, published by DarwinBoot in `/chosen/piano-extra-ram`, use 3), self-tested by the shared
-pool (`package/include/PianoExtraRam*.h`) before the reservation. That frees 256 MiB of XNU's window for the whole boot. The bank
-translates every page as before (`VideoHw.h arenaPagePa`). The CPU view is one write-combined map, zeroed through itself, because no
-cached alias exists. Loans are subranges of the same physical descriptor. Any shortfall falls back to the XNU allocation unchanged and
-is logged as `RAM16G arena from XNU: ...`. The pool's report is `machdep.piano_extra_ram_video` (root). HEVC arenas larger than the
-run stay XNU-backed.
+The RAM16G pool that backed the AVC arena with slabs of the region0 modem run (`piano-extra-ram=1 piano-video-extra-ram=1`,
+`/chosen/piano-extra-ram`, `machdep.piano_extra_ram_video`) is gone with the driver pools: the free DRAM below the window is the
+VM's now (adopted page by page, k27 0131), so there is no run for a pool to own. An arena page is whatever the kernel manages,
+wherever the probe put it: `VideoHw.h arenaPagePa` asks `piano_ram_page_managed` through a hook the kext binds at start
+(`package/include/PianoRam.h`), so a page at 0x880000000 (region1 below the old base) or 0x9ee00000 (adopted region0) is an arena
+page and a page of video@9c300000 is not. The bank's output size is checked against the probed DRAM top (`dram-base + dram-size`),
+not a constant. The 684 MiB 4K reservation (`piano-video-4k=1`) is all VM pages behind one copyback CPU alias; WP4 makes the arena
+per session.
 
 ### 18. E1 bounded native H.264 encode self-test
 

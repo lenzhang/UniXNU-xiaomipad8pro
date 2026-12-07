@@ -1,5 +1,11 @@
 # RAM16G extra RAM for GPU and video
 
+> **Retired on the unified memory line (IMPL-WP3, 2026-12-08).** The driver pools this page describes (`/chosen/piano-extra-ram`,
+> `PianoExtraRam*.h`, the `piano-extra-ram*` arguments, `machdep.piano_extra_ram_*`, the region1/region0 GPU tier and
+> `firmware/patches/darwinboot/region0-allow.json`) are deleted from the tree: with the window probed from the DDR base and the free
+> low DRAM adopted into the VM (DESIGN-unified-memory.md §1.2-1.3), no run is left for a driver pool to own. Drivers ask the kernel
+> which pages are memory (`package/include/PianoRam.h`). What follows is the record of that work, kept as history.
+
 ## Status as of 2026-11-27
 
 - **Installed memory is partial.** The **v13.1y12u** daily line uses the 13 GiB XNU window, measured as 13310 MiB on installed
