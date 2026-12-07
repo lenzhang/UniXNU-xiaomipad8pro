@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "DpSession.h"
 #include "DpuDpScanout.h"
+#include "../../PianoDpu/tests/RamModel.h"
 #include "../../NativeGopDisplay/GopDpHead.h"
 #include "DpAuxEngine.h"
 #include "DpConnector.h"
@@ -1402,14 +1403,14 @@ struct StreamFixture {
     using namespace pianodpu;
     bank.stage = flip ? smmu::Stage::s2 : smmu::Stage::s1;
     bank.cb = cb;
-    smmu::Tables primary{primaryPtes.data(), kXnuDramBase + 0x100000, bank.stage};
+    smmu::Tables primary{primaryPtes.data(), testram::kWindowStretch + 0x100000, bank.stage};
     const auto noClean = [](const void *, size_t) {};
     smmu::buildTables(primary, noClean);
-    const uint64_t pages[] = {kXnuDramBase + 0x300000};
+    const uint64_t pages[] = {testram::kRegion1Page};
     const char *why = nullptr;
     for (unsigned slot = 0; slot < smmu::kSlots; ++slot)
-      CHECK(smmu::mapSlot(primary, slot, pages, 1, kXnuDramBase + 0x400000, noClean, &why));
-    CHECK(arena.reserve(primary, dpPtes.data(), kXnuDramBase + 0x200000, noClean));
+      CHECK(smmu::mapSlot(primary, slot, pages, 1, testram::kRegion0Page, noClean, &why));
+    CHECK(arena.reserve(primary, dpPtes.data(), testram::kTopPage, noClean));
     primarySnapshot = primaryPtes;
     regs = {
       {kCtlBase + kCtlIntfActive, 6}, {kCtlBase + kCtlIntfMaster, 2},
@@ -1515,7 +1516,7 @@ struct StreamFixture {
         std::vector<uint64_t> pages(framePages);
         for (unsigned slot = 0; slot < kSlotCount; ++slot) {
           for (unsigned i = 0; i < framePages; ++i)
-            pages[i] = kXnuDramBase + (generation * 2 + slot) * 0x800000 + i * 4096;
+            pages[i] = testram::kWindowStretch + (generation * 2 + slot) * 0x800000 + i * 4096;
           CHECK(f.arena.map(slot, pages.data(), framePages, f.bank, asid, f));
         }
         return true;
@@ -1731,6 +1732,7 @@ void testStreamLifecycle()
 
 int main()
 {
+  pianodpu::testram::bind();
   testRoutes();
   testAux();
   testEdid();
