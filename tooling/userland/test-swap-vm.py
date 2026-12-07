@@ -387,9 +387,11 @@ def install_tests(tmp):
     (rig.state).mkdir(parents=True)
     (rig.state / "fallback.boot").write_text(rig.db["boot"] + "\n")
     rc, out = rig.run()
+    full = rig.status.read_text().splitlines()[1]
     check(rc == 0 and not writes(rig) and (rig.state / "fallback.boot").exists() and
-          line(out).endswith("vm.swapfileprefix left at /private/var/vm/swapfile: a swap file exists under /private/var/vm/swapfile: "
-                             "the prefix left alone"), f"the volume back with swap in use under the fallback: the prefix stays ({line(out)})")
+          full.endswith("vm.swapfileprefix left at /private/var/vm/swapfile: a swap file exists under /private/var/vm/swapfile: "
+                        "the prefix left alone") and line(out) == "piano-swap-vm: " + full[:230],
+          f"the volume back with swap in use under the fallback: the prefix stays ({line(out)[-60:]}); the console's copy is bounded")
     rig = Rig(tmp / "restored")
     rig.reset(prefix=FALLBACK)
     rig.volume()
