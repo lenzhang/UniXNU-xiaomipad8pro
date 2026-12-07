@@ -72,6 +72,8 @@ int ps_arena_check(uint64_t pa, uint64_t bytes, const char **why)
     const char *reason = 0;
     if (!bytes || (pa & 0xfff) || (bytes & 0xfff)) reason = "not whole 4 KiB pages";
     else if (pa < 0x80000000ull) reason = "below DRAM";
+    /* Kept for a hardware reason: the DSP addresses 32 bits through a bypassed SMMU stream, so its buffers must be below
+     * 4 GiB whatever the VM manages (PianoDspMemory.h, DESIGN §1.3). A DSP addressing fact, not the XNU window. */
     else if (pa + bytes > 0x100000000ull || pa + bytes < pa) reason = "not below 4 GiB (the DSP takes 32-bit addresses)";
     for (unsigned i = 0; !reason && i < ps_reserved_count; ++i)
         if (pa < ps_reserved[i].base + ps_reserved[i].bytes && ps_reserved[i].base < pa + bytes) reason = ps_reserved[i].owner;

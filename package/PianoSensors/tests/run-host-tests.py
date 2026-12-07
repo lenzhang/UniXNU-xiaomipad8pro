@@ -315,6 +315,16 @@ def main():
                                                            'SensorsSsc.c', 'SensorsPb.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c',
                                                            'SensorsClient.c'),
                                      POWER / 'QcomQrtr.c'], ['-lm', '-I', str(INCLUDE)]))
+            policy_objects = []
+            for name in ('SensorsPolicy', 'SensorsFixed', 'SensorsOrient'):
+                obj = out / f'{name}.o'
+                subprocess.run([os.environ.get('CC', 'cc'), *CFLAGS, '-I', str(INCLUDE), '-c',
+                                str(PKG / f'{name}.c'), '-o', str(obj)], check=True)
+                policy_objects.append(str(obj))
+            ram_host = out / 'ram_pages'
+            subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', *CFLAGS[1:], '-I', str(INCLUDE),
+                            str(HERE / 'ram_pages_host.cpp'), *policy_objects, '-o', str(ram_host)], check=True)
+            run(ram_host)
         if 'streams' in want:
             run(build(out, 'streams', [HERE / 'streams.c', *src('SensorsStream.c', 'SensorsSsc.c', 'SensorsPb.c', 'SensorsPolicy.c',
                                                                'SensorsFixed.c', 'SensorsOrient.c', 'SensorsGuard.c', 'SensorsClient.c',

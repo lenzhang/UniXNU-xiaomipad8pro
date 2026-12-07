@@ -171,13 +171,9 @@ The split has one owner, `package/include/PianoDspMemory.h`; a driver uses its o
 | audio | 0x9da00000 + 16 MiB | PianoAudio's DMA buffers when it needs them (`audio.md` §10.4), unused until then |
 | spare | 0x9ea00000 + 1 MiB | unassigned |
 
-Another address (`piano-sensors-rpc-pa=ADDR`) is taken only when `ps_arena_check` finds it in none of: every reserved-memory region of
-the live DT below 4 GiB but the CDSP carveout (among them the console mailbox `cvp@9cb00000` + 7 MiB, the GPU's ZAP `gpu-micro-code@9b09a000`,
-PianoVideo's `video@9c300000`, the ADSP's `adspslpi`, `q6-adsp-dtb` and `adsp-mhi`), the firmware's holes, the UEFI regions natively still
-in use (the firmware volume with its stacks and heaps, the boot image's "Kernel" area, the DXE heap, `Piano_Log`, `Display_Demura`), the
-CDSP carveout's other slices, and XNU's own memory; the host tests check every region of the evidence file is in that table. The
-alternative stays a translating context bank with our own page tables (UniXNU's ArmSmmu4K): on piano the HLOS programs the compute-cb
-banks (Linux does). The arena is mapped write-combined and published with a barrier before each send.
+The bypassed 32-bit DSP stream uses the reserved CDSP sensors slice. The driver verifies that the whole arena fits that slice
+and XNU manages none of its pages. `piano-sensors-rpc-pa=0` disables the arena. The driver maps the arena write-combined and
+publishes it with a barrier before each send.
 
 **Properties** of the `PianoSensors` service (class `PianoSensors` on IOPlatformExpertDevice; match it by class name). They are the
 interface for the consumers (the auto-brightness and rotation work) and stay as named here; values are set with `setProperty` (no
@@ -650,7 +646,7 @@ and the stream is turned off for the rest of the boot ("burst logged"), never re
 | Argument | Default | Values |
 |---|---|---|
 | `piano-sensors=N` | 0 | 0 nothing (probe declines); 1 read-only survey; 2 + the FastRPC file service; 3 + the SNS sensor list; 4 + the streams (§5c); all built |
-| `piano-sensors-rpc-pa=ADDR` | 0x9d200000 | the arena's physical address (8 MiB; default the CDSP carveout's sensors slice, `PianoDspMemory.h`; another address only outside every known user, `ps_arena_check`; 0: no file service); level 2 runs no file service without one |
+| `piano-sensors-rpc-pa=ADDR` | 0x9d200000 | use the 8 MiB CDSP sensors slice in `PianoDspMemory.h`, or set 0 to disable the arena and file service |
 | `piano-sensors-bank=N` | 3 | the context bank (3..8); its streams 0x1000+N, +0x80, +0x40, +0x60 |
 | `piano-sensors-smmu=0` | 1 | leave the SMMU alone at level 2 (the streams must bypass already) |
 | `piano-sensors-settle=S` | 20 | seconds of the charger's newest generation before the first request |

@@ -74,12 +74,12 @@ extern "C" {
 // NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only.
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
-extern unsigned long gPhysBase, gPhysSize;
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t piano_sensors_stage = 0;
 }
 #include "SmmuStream.h"
 #include "PersistExt4Pack.h"
+#include <PianoRam.h>
 
 namespace {
 
@@ -456,7 +456,7 @@ int loadPackFromAddon()
   }
   OSSafeReleaseNULL(map);
   if (!bytes) return -1;
-  if (bytes > SA_MAX_BYTES || pa < gPhysBase || pa - gPhysBase > gPhysSize || bytes > gPhysSize - (pa - gPhysBase)) {
+  if (bytes > SA_MAX_BYTES || !pianoram::bytesManaged(pa, bytes)) {
     snprintf(gPackText, sizeof gPackText, "the RAM image's addon (%#llx + %#llx) is outside the kernel's memory", (unsigned long long)pa,
              (unsigned long long)bytes);
     return SL_INVALID;
@@ -695,20 +695,18 @@ int opTellable(void *)
 const SsrOps kRpcOps = {nullptr, opNow, opSend, opWait, opTrace, opPublish, opPrepare, opPackSize, opPackRead, opAlloc, opAdmit,
                         opTellable};
 
-// The arena: checked against the known owners of low DRAM and XNU's window, mapped write-combined, zeroed with 8-byte stores. The mapping
-// takes an alignment fault for an unaligned access on the tablet (s1b, 2026-11-14), as device memory does: SensorsRpc.c touches it only
-// through SensorsArena.h's aligned or byte accesses and serves the DSP's calls in normal memory (gShadow).
+// The arena: checked against the known owners of low DRAM and against the memory the VM manages, mapped write-combined, zeroed with
+// 8-byte stores. The mapping takes an alignment fault for an unaligned access on the tablet (s1b, 2026-11-14), as device memory does:
+// SensorsRpc.c touches it only through SensorsArena.h's aligned or byte accesses and serves the DSP's calls in normal memory (gShadow).
 bool mapArena()
 {
   const uint64_t pa = gArgs.rpcPa, bytes = SSR_ARENA_BYTES;
-  const char *why = nullptr;
   if (!pa) return false;
-  if (ps_arena_check(pa, bytes, &why) == 0 && pa < uint64_t(gPhysBase) + gPhysSize && pa + bytes > uint64_t(gPhysBase)) why = "XNU's memory";
-  if (why) {
+  if (const char *why = ps_rpc_arena_problem(pa, bytes, pianoram::managedPageNumber)) {
     snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx refused: %s", (unsigned long long)pa, (unsigned long long)bytes, why);
     return false;
   }
-  const char *which = pa == PS_ARENA_DEFAULT ? "the default, the CDSP carveout's sensors slice" : "named by piano-sensors-rpc-pa";
+  const char *which = "the CDSP carveout's sensors slice";
   if (gArgs.level < 2) {
     snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx (%s) acceptable, not mapped at level 1", (unsigned long long)pa,
              (unsigned long long)bytes, which);

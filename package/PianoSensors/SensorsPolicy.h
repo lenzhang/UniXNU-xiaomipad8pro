@@ -34,12 +34,9 @@ extern "C" {
  * cover-docked position (SSC +x up) is the normal one. Inferred: Ubuntu never ran the four-edge test either (piano-sensors-axes). */
 #define PS_ACCEL_AXES "a+y+x+z"
 
-/* ---- the DSP-addressable arena (sensors.md section 5): physical, page aligned, below 4 GiB (the DSP's 32-bit addresses through a
- * bypassed stream), in DRAM and outside every range known to be someone else's. XNU's own memory is above 4 GiB. The default is
- * the sensors' slice of the CDSP carveout (PianoDspMemory.h: no-map, its loader disabled on piano, UEFI's PIL_Reserved); another
- * address (piano-sensors-rpc-pa) is taken only when it overlaps none of the users below: every reserved-memory region of the live DT
- * (the console mailbox in cvp, the GPU's ZAP, PianoVideo's carveout, the ADSP's carveouts, ...), the firmware's holes, the UEFI
- * regions still in use, and the CDSP carveout's other slices. ---- */
+/* The 32-bit DSP addresses whole pages below 4 GiB through a bypassed stream.
+ * This policy diagnoses overlaps with the device tree's reserved regions, firmware holes and UEFI
+ * regions still in use, and the CDSP carveout's other slices. */
 #include <PianoDspMemory.h>
 #define PS_ARENA_DEFAULT PIANO_DSP_MEMORY_SENSORS
 typedef struct {
@@ -48,7 +45,7 @@ typedef struct {
 } PsRange;
 extern const PsRange ps_reserved[];
 extern const unsigned ps_reserved_count;
-/* 0 when [pa, pa + bytes) may be the arena; else -1 and *why. */
+/* 0 when the range passes the DSP address and overlap checks; else -1 and *why. */
 int ps_arena_check(uint64_t pa, uint64_t bytes, const char **why);
 
 /* ---- ambient light -> backlight (the curve, smoothing and hysteresis; PianoBacklight adds the user's offset and its ramps) ---- */
@@ -109,6 +106,19 @@ void ps_rotation_init(PsRotation *r);
 int ps_rotation_step(PsRotation *r, const PsRotationConfig *c, int edge, int attached, int locked, uint64_t now_ms);
 
 #ifdef __cplusplus
+}
+
+#include <PianoRam.h>
+
+template <class Managed>
+inline const char *ps_rpc_arena_problem(uint64_t pa, uint64_t bytes, Managed managed)
+{
+    const char *why = nullptr;
+    if (ps_arena_check(pa, bytes, &why)) return why;
+    if (pa < PIANO_DSP_MEMORY_SENSORS || pa + bytes > PIANO_DSP_MEMORY_SENSORS + PIANO_DSP_MEMORY_SENSORS_BYTES)
+        return "outside the sensors CDSP slice";
+    pianoram::firmwareReserved(pa, bytes, managed, nullptr, &why);
+    return why;
 }
 #endif
 #endif
