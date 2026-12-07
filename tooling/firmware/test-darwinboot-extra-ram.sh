@@ -42,10 +42,15 @@ if [ "$have_checkout" = 1 ]; then
   echo "PASS: window-size (the L2 fallback parser and fit)"
 else
   cd "$W"
-  git apply --include=DarwinBootPkg/Driver/MemoryPlan.h --include=Test/memory-plan.c "$D"/firmware/patches/darwinboot/0006-*.patch
+  git apply --include=DarwinBootPkg/Driver/MemoryPlan.h --include=DarwinBootPkg/Driver/InheritedDma.h \
+    --include=Test/memory-plan.c --include=Test/inherited-dma.c "$D"/firmware/patches/darwinboot/0006-*.patch
 fi
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/memory-plan.c -o memory-plan
 ./memory-plan
+# The inherited-DMA reader (InheritedDma.h) over the states of the 2026-12-08 review: HWCG idle, a stop only requested.
+cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/inherited-dma.c -o inherited-dma
+./inherited-dma
+echo "PASS: inherited DMA (a page enters the VM only after its owner is proven stopped)"
 python3 -I "$D/tooling/adt/test-memory-plan.py"
 if [ "$have_checkout" = 0 ]; then
   echo "RESULT PASS (checkout-independent MemoryPlan tests)"

@@ -1,5 +1,5 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 963e266..c768752 100644
+index 963e266..e517ff4 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -9,6 +9,7 @@
@@ -230,27 +230,85 @@ index 963e266..c768752 100644
    }
    return TRUE;
  }
-@@ -445,6 +504,7 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
- #define EXTRA_GCC_UFS_PAGE    (EXTRA_GCC + 0x77000)
- #define EXTRA_DWC3_PAGE       0x0a60c000ULL     // DWC3 global registers 0xc100.. and device registers 0xc700..
- #define EXTRA_UFS_HC          0x01d84000ULL
-+#define MEMORY_PLAN_MAX_DMA   8u
-
- STATIC
- BOOLEAN
-@@ -485,7 +545,7 @@ ExtraRamDmaAdd (UINT64 *Dma, INTN Count, UINT64 Base, UINT64 Bytes)
-   for (Index = 0; Index < Count; Index++) {
-     if ((Dma[2 * Index] == Base) && (Dma[2 * Index + 1] == Bytes)) { return Count; }
-   }
--  if (Count >= (INTN)DARWIN_EXTRA_RAM_MAX_DMA) { return -1; }
-+  if (Count >= (INTN)MEMORY_PLAN_MAX_DMA) { return -1; }
-   Dma[2 * Count] = Base;
-   Dma[2 * Count + 1] = Bytes;
-   return Count + 1;
-@@ -532,55 +592,6 @@ ExtraRamInheritedDma (UINT64 *Dma, INTN Count, BOOLEAN MayMap, BOOLEAN Final)
-   return Count;
+@@ -437,15 +496,9 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
  }
 
+ // ---------------------------------------------------------------------------------------------- stage 3: inherited DMA
+-// The blocks whose firmware drivers leave a DMA address programmed at the handoff (S4-AUDIT / S2-S3-GPU B4.3): the DWC3 event
+-// buffer (GEVNTADR) and the UFS transfer / task-management lists (UTRLBA / UTMRLBA). Each block is read only when the GCC says its
+-// GDSC is powered and its bus clocks run (the gates PianoDwc3 and NativeUfs use), and only through a page the MMU maps as Device.
+-#define EXTRA_GCC             0x00100000ULL
+-#define EXTRA_GCC_USB_PAGE    (EXTRA_GCC + 0x39000)
+-#define EXTRA_GCC_UFS_PAGE    (EXTRA_GCC + 0x77000)
+-#define EXTRA_DWC3_PAGE       0x0a60c000ULL     // DWC3 global registers 0xc100.. and device registers 0xc700..
+-#define EXTRA_UFS_HC          0x01d84000ULL
+-
++// The blocks whose firmware drivers leave a DMA address programmed at the handoff (S4-AUDIT / S2-S3-GPU B4.3) are read by
++// InheritedDma.h, the host-testable reader: what is read, and when the answer is unknown. Its two platform operations are the
++// Device-mapped page and the 32-bit read here; a block is read only through a page the MMU maps as Device.
+ STATIC
+ BOOLEAN
+ ExtraRamDeviceMapped (UINT64 Page)
+@@ -476,110 +529,7 @@ ExtraRamDevicePage (UINT64 Page, BOOLEAN MayMap)
+
+ STATIC UINT32 ExtraRamMmio (UINT64 Address) { return *(volatile UINT32 *)(UINTN)Address; }
+
+-STATIC
+-INTN
+-ExtraRamDmaAdd (UINT64 *Dma, INTN Count, UINT64 Base, UINT64 Bytes)
+-{
+-  INTN Index;
+-  if (Count < 0 || Base == 0) { return Count; }
+-  for (Index = 0; Index < Count; Index++) {
+-    if ((Dma[2 * Index] == Base) && (Dma[2 * Index + 1] == Bytes)) { return Count; }
+-  }
+-  if (Count >= (INTN)DARWIN_EXTRA_RAM_MAX_DMA) { return -1; }
+-  Dma[2 * Count] = Base;
+-  Dma[2 * Count + 1] = Bytes;
+-  return Count + 1;
+-}
+-
+-// Add the inherited DMA ranges to Dma (pairs base, bytes; Count so far). -1 = unknown: a gate or a block could not be read, or
+-// (Final, after ExitBootServices) a controller still runs or has commands in flight. Then no slab of the DXE heap is published.
+-STATIC
+-INTN
+-ExtraRamInheritedDma (UINT64 *Dma, INTN Count, BOOLEAN MayMap, BOOLEAN Final)
+-{
+-  STATIC CONST UINT32 UsbBranches[] = { 0x3908c, 0x39090, 0x39018, 0x39028, 0x3902c };   // cfg_noc, aggre, master, sleep, mock_utmi
+-  UINTN  Branch;
+-  UINT32 Cap;
+-  if (Count < 0) { return Count; }
+-  if (!ExtraRamDevicePage (EXTRA_GCC_USB_PAGE, MayMap) || !ExtraRamDevicePage (EXTRA_GCC_UFS_PAGE, MayMap)) { return -1; }
+-  // DWC3: the USB30 GDSC on and the five branches running, else the core does no DMA.
+-  if (ExtraRamMmio (EXTRA_GCC + 0x39004) & BIT31) {
+-    BOOLEAN Clocked = TRUE;
+-    for (Branch = 0; Branch < ARRAY_SIZE (UsbBranches); Branch++) {
+-      if (ExtraRamMmio (EXTRA_GCC + UsbBranches[Branch]) & BIT31) { Clocked = FALSE; }
+-    }
+-    if (Clocked) {
+-      if (!ExtraRamDevicePage (EXTRA_DWC3_PAGE, MayMap)) { return -1; }
+-      if (Final && (ExtraRamMmio (EXTRA_DWC3_PAGE + 0x704) & BIT31)) { return -1; }            // DCTL.RS: still running
+-      Count = ExtraRamDmaAdd (Dma, Count, ((UINT64)ExtraRamMmio (EXTRA_DWC3_PAGE + 0x404) << 32) | ExtraRamMmio (EXTRA_DWC3_PAGE + 0x400),
+-                              MAX (ExtraRamMmio (EXTRA_DWC3_PAGE + 0x408) & 0xfffc, EFI_PAGE_SIZE));
+-    }
+-  }
+-  // UFS: the PHY GDSC on, AXI running and enabled, AHB enabled (NativeUfs inspect's rule), else the host does no DMA.
+-  {
+-    UINT32 Gdsc = ExtraRamMmio (EXTRA_GCC + 0x77004), Axi = ExtraRamMmio (EXTRA_GCC + 0x77018), Ahb = ExtraRamMmio (EXTRA_GCC + 0x77024);
+-    if ((Gdsc & BIT31) && !(Axi & BIT31) && (Axi & 1) && (Ahb & 1)) {
+-      if (!ExtraRamDevicePage (EXTRA_UFS_HC, MayMap)) { return -1; }
+-      Cap = ExtraRamMmio (EXTRA_UFS_HC + 0x00);
+-      if ((Cap & BIT30) && (ExtraRamMmio (EXTRA_UFS_HC + 0x300) & 1)) { return -1; }               // MCQ: queues elsewhere
+-      if (Final && (ExtraRamMmio (EXTRA_UFS_HC + 0x58) || ExtraRamMmio (EXTRA_UFS_HC + 0x78))) { return -1; }   // doorbells
+-      Count = ExtraRamDmaAdd (Dma, Count, ((UINT64)ExtraRamMmio (EXTRA_UFS_HC + 0x54) << 32) | ExtraRamMmio (EXTRA_UFS_HC + 0x50),
+-                              ((Cap & 0x1f) + 1) * 32);
+-      Count = ExtraRamDmaAdd (Dma, Count, ((UINT64)ExtraRamMmio (EXTRA_UFS_HC + 0x74) << 32) | ExtraRamMmio (EXTRA_UFS_HC + 0x70),
+-                              (((Cap >> 16) & 7) + 1) * 80);
+-    }
+-  }
+-  return Count;
+-}
+-
 -// piano-extra-ram-stage=N (last one wins): absent = stage 1 (today's records), 0 (any all-zero spelling) = no region0 record, a
 -// positive N = MIN (N, DARWIN_EXTRA_RAM_STAGE_CAP). XNU parses the same decimal or 0x-hex number.
 -STATIC
@@ -299,11 +357,11 @@ index 963e266..c768752 100644
 -  }
 -  return DarwinExtraRamDecision (&Check, &Allowed->run);
 -}
--
++#include "InheritedDma.h"
+
  // End of the run of EfiConventionalMemory that begins at Start: the UEFI map often lists physically
  // adjacent free ranges as separate descriptors, so extend over every descriptor that continues the run.
- STATIC
-@@ -657,7 +668,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+@@ -657,7 +607,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
 
  STATIC
  EFI_STATUS
@@ -312,7 +370,7 @@ index 963e266..c768752 100644
  {
    EFI_MEMORY_DESCRIPTOR *Map;
    EFI_MEMORY_DESCRIPTOR *Descriptor;
-@@ -744,6 +755,144 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
+@@ -744,6 +694,144 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
    return Status;
  }
 
@@ -457,7 +515,7 @@ index 963e266..c768752 100644
  STATIC
  EFI_STATUS
  EFIAPI
-@@ -786,14 +935,16 @@ Boot (
+@@ -786,14 +874,16 @@ Boot (
    VOID                            *Policies;
    UINTN                           PolicySize;
    UINTN                           PolicyOffset;
@@ -478,11 +536,11 @@ index 963e266..c768752 100644
 +  UINT64                          FdtBytes;
 +  CONST UINT8                     *Fdt;
 +  UINT64                          VirtualBase;
-+  UINT64                          ExtraDma[2 * MEMORY_PLAN_MAX_DMA];
++  MEMORY_PLAN_U64                ExtraDma[2 * MEMORY_PLAN_MAX_DMA];
    INTN                            ExtraDmaCount;
    UINT64                          PolicyAddress;
    DARWIN_BOOT_ARGS                *Args;
-@@ -838,9 +989,10 @@ Boot (
+@@ -838,9 +928,10 @@ Boot (
    PolicySize = 0;
    TreePath = NULL;
    Map = NULL;
@@ -495,7 +553,7 @@ index 963e266..c768752 100644
    Address = 0;
    Capacity = 0;
    Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-@@ -873,16 +1025,12 @@ Boot (
+@@ -873,16 +964,12 @@ Boot (
    TrustCacheOffset = MAX_UINTN;
    AddonOffset = MAX_UINTN;
    PolicyOffset = MAX_UINTN;
@@ -516,7 +574,7 @@ index 963e266..c768752 100644
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
-@@ -946,78 +1094,35 @@ Boot (
+@@ -946,78 +1033,35 @@ Boot (
    }
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
@@ -556,7 +614,15 @@ index 963e266..c768752 100644
 -      Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx published: conventional memory reserved\n",
 -             ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size);
 -      ExtraAllocated[ExtraIndex++] = TRUE;
--    }
++    UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
++    if (UefiCount == 0) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++    Fdt = MemoryPlanFdt (&FdtAddress, &FdtBytes);
++    MemoryPlanBuild (&Plan, Fdt, Fdt ? FdtBytes : 0, FdtAddress, Uefi, (unsigned int)UefiCount, Used,
++                     Kernel.Base & (BLOCK_SIZE - 1));
++    if (Plan.level == MEMORY_PLAN_LEVEL_REFUSE) {
++      DiagDraw (L"NO WINDOW: no conventional run holds a 3 GiB window", 0);
++      Status = EFI_OUT_OF_RESOURCES; goto Fail;
+     }
 -    for (ExtraIndex = 0; ExtraIndex < ARRAY_SIZE (DarwinExtraRamRegion0); ExtraIndex++) {
 -      CONST DARWIN_EXTRA_ALLOWED *Allowed = &DarwinExtraRamRegion0[ExtraIndex];
 -      EFI_PHYSICAL_ADDRESS RunBase = Allowed->run.base;
@@ -587,15 +653,7 @@ index 963e266..c768752 100644
 -             Decision == DarwinExtraRamReserve ? "conventional memory reserved" : "EfiReservedMemoryType");
 -      ExtraRuns[ExtraCount] = Allowed->run;
 -      ExtraAllocated[ExtraCount++] = (Decision == DarwinExtraRamReserve);
-+    UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
-+    if (UefiCount == 0) { Status = EFI_COMPROMISED_DATA; goto Fail; }
-+    Fdt = MemoryPlanFdt (&FdtAddress, &FdtBytes);
-+    MemoryPlanBuild (&Plan, Fdt, Fdt ? FdtBytes : 0, FdtAddress, Uefi, (unsigned int)UefiCount, Used,
-+                     Kernel.Base & (BLOCK_SIZE - 1));
-+    if (Plan.level == MEMORY_PLAN_LEVEL_REFUSE) {
-+      DiagDraw (L"NO WINDOW: no conventional run holds a 3 GiB window", 0);
-+      Status = EFI_OUT_OF_RESOURCES; goto Fail;
-     }
+-    }
 -    Status = EFI_SUCCESS;
 -    Print (L"DARWINBOOT: extra-ram %u runs, %lu MiB outside the window 0x%lx\n", (UINT32)ExtraCount,
 -           DarwinExtraRamTotal (ExtraRuns, (unsigned)ExtraCount) >> 20, Address);
@@ -618,7 +676,7 @@ index 963e266..c768752 100644
    TrustCacheAddress = RamdiskAddress + RamdiskBytes;
    AddonAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
    PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
-@@ -1029,23 +1134,22 @@ Boot (
+@@ -1029,23 +1073,22 @@ Boot (
    }
    ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
    for (Index = 0; Index < Kernel.Count; Index++) {
@@ -646,7 +704,7 @@ index 963e266..c768752 100644
    if (Request->Ramdisk != NULL) {
      if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
      else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
-@@ -1074,15 +1178,15 @@ Boot (
+@@ -1074,15 +1117,15 @@ Boot (
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
    Root->Close (Root); Root = NULL;
@@ -666,7 +724,7 @@ index 963e266..c768752 100644
    DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
            Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));
    DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\n", CommandLine));
-@@ -1095,14 +1199,14 @@ Boot (
+@@ -1095,14 +1138,14 @@ Boot (
    //
    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
    DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
@@ -686,7 +744,7 @@ index 963e266..c768752 100644
    DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
    DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
-@@ -1117,19 +1221,19 @@ Boot (
+@@ -1117,19 +1160,19 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
@@ -716,7 +774,7 @@ index 963e266..c768752 100644
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-@@ -1145,10 +1249,13 @@ Fail:
+@@ -1145,10 +1188,13 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
@@ -734,14 +792,15 @@ index 963e266..c768752 100644
    return Status;
  }
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
-index 98a35aa..d89567b 100644
+index 98a35aa..d31fee9 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.inf
 +++ b/DarwinBootPkg/Driver/DarwinBoot.inf
-@@ -14,9 +14,11 @@
+@@ -14,9 +14,12 @@
    BootVideo.h
    DiagFont.h
    Entry.S
 +  MemoryPlan.h
++  InheritedDma.h
 
  [Packages]
    MdePkg/MdePkg.dec
@@ -749,7 +808,7 @@ index 98a35aa..d89567b 100644
    UniXNUPkg/UniXNUPkg.dec
 
  [LibraryClasses]
-@@ -24,6 +26,7 @@
+@@ -24,6 +27,7 @@
    BaseMemoryLib
    DebugLib
    DxeServicesTableLib
@@ -757,7 +816,7 @@ index 98a35aa..d89567b 100644
    MemoryAllocationLib
    PrintLib
    UefiBootServicesTableLib
-@@ -38,3 +41,4 @@
+@@ -38,3 +42,4 @@
 
  [Guids]
    gEfiFileInfoGuid
@@ -1081,6 +1140,190 @@ index f2ee531..0000000
 -  return count;
 -}
 -#endif
+diff --git a/DarwinBootPkg/Driver/InheritedDma.h b/DarwinBootPkg/Driver/InheritedDma.h
+new file mode 100644
+index 0000000..55f4d4d
+--- /dev/null
++++ b/DarwinBootPkg/Driver/InheritedDma.h
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef DARWINBOOT_INHERITED_DMA_H
++#define DARWINBOOT_INHERITED_DMA_H
++
++// The inherited DMA of the firmware's USB and UFS controllers: the blocks whose firmware drivers leave a DMA address
++// programmed at the handoff (S4-AUDIT / S2-S3-GPU B4.3), the DWC3 event buffer (GEVNTADR) and the UFS transfer and task
++// management lists (UTRLBA / UTMRLBA). 0005 read them to keep those slabs out of its published runs; 0006 keeps the reader
++// for the final outside list. A page enters the VM only after its owner is proven stopped: a controller that is still
++// powered and cannot be read safely, or that does not show a stop, makes the list unknown (-1), and MemoryPlanFinalize
++// then publishes no page of the DXE heap. A clock that happens to read off is never that proof.
++//
++// Like MemoryPlan.h this header has no EDK2 or libc dependency, so the host test runs the production reader. The
++// platform supplies two operations before including it (DarwinBoot.c: a Device-mapped page and a 32-bit read):
++//   INHERITED_DMA_READABLE (Page, MayMap)   nonzero when the 4 KiB Page may be read
++//   INHERITED_DMA_READ (Address)            a 32-bit read inside a readable page
++#include "MemoryPlan.h"
++
++#ifndef INHERITED_DMA_READABLE
++#define INHERITED_DMA_READABLE(Page, MayMap)  ExtraRamDevicePage ((Page), (MayMap))
++#endif
++#ifndef INHERITED_DMA_READ
++#define INHERITED_DMA_READ(Address)  ExtraRamMmio (Address)
++#endif
++
++#define MEMORY_PLAN_MAX_DMA   8u                // pairs (base, bytes) the caller's table holds
++
++#define EXTRA_GCC             0x00100000ULL
++#define EXTRA_GCC_USB_PAGE    (EXTRA_GCC + 0x39000)
++#define EXTRA_GCC_UFS_PAGE    (EXTRA_GCC + 0x77000)
++#define EXTRA_DWC3_PAGE       0x0a60c000ULL     // DWC3 global registers 0xc100.. and device registers 0xc700.. (core 0x0a600000)
++#define EXTRA_XHCI_PAGE       0x0a600000ULL     // the same core's xHCI: CAPLENGTH at 0, its operational registers at CAPLENGTH
++#define EXTRA_UFS_HC          0x01d84000ULL
++#define EXTRA_PAGE            0x1000ULL
++
++// What a controller's power and clocks leave. STOPPED is a proof (unpowered, every clock disabled, or halted as the
++// controller itself reports); RUNNING means it answers, so what it has programmed is read and kept; UNKNOWN is powered
++// and not proven stopped.
++#define EXTRA_STOPPED         0u
++#define EXTRA_RUNNING         1u
++#define EXTRA_UNKNOWN         2u
++
++// GCC register bits: a GDSC's bit 31 is PWR_ON. A branch register's bit 0 is ENABLE, bit 1 HWCG (hardware clock gating)
++// and bit 31 CLK_OFF. Linux's clk-branch.c returns before its halt check when HWCG is on (gcc-sm8750.c: cfg_noc, aggre
++// and the UFS AXI and AHB branches have it), and NativeUfs saw the UFS AXI enabled with CLK_OFF set (2026-10-17): such a
++// clock is idle-gated and returns with the next access. So CLK_OFF is never read as a stop: a branch is off only when
++// it is disabled.
++#define EXTRA_BIT31           0x80000000u
++
++static const unsigned int ExtraRamUsbBranches[5] = { 0x3908c, 0x39090, 0x39018, 0x39028, 0x3902c };   // cfg_noc, aggre, master, sleep, mock_utmi
++
++// The USB30 GDSC and its five branches: STOPPED when the GDSC is collapsed or every branch is disabled (no clock at all);
++// RUNNING when every branch is enabled, so the core answers and its own halt must be shown; UNKNOWN in between: a core
++// with some clock off is neither safely readable nor proven stopped.
++static inline unsigned int ExtraRamUsbPower(unsigned int Gdsc, const unsigned int *Branches) {
++  unsigned int Enabled = 0;
++  for (unsigned int Index = 0; Index < 5; ++Index) { Enabled |= (Branches[Index] & 1u) << Index; }
++  if (!(Gdsc & EXTRA_BIT31) || !Enabled) { return EXTRA_STOPPED; }
++  return Enabled == 0x1fu ? EXTRA_RUNNING : EXTRA_UNKNOWN;
++}
++
++// The DWC3 role, as PianoDwc3 reads it (Dwc3Regs.h): GCTL.PRTCAPDIR (bits 12..13: 1 host, 2 device, 3 OTG) with
++// GSTS.CURMOD (bits 0..1: 0 device, 1 host) naming the side that runs. The device registers answer only in the device
++// role and the xHCI's only in the host role; a role that is neither, or a CURMOD that is not its role's side, proves nothing.
++#define EXTRA_USB_NO_ROLE      0u
++#define EXTRA_USB_HOST         1u
++#define EXTRA_USB_DEVICE       2u
++
++static inline unsigned int ExtraRamUsbRole(unsigned int Gctl, unsigned int Gsts) {
++  unsigned int Role = (Gctl >> 12) & 3u, Curmod = Gsts & 3u;
++  if (Role == 2u && Curmod == 0u) { return EXTRA_USB_DEVICE; }
++  if (Role == 1u && Curmod == 1u) { return EXTRA_USB_HOST; }
++  return EXTRA_USB_NO_ROLE;
++}
++
++// The device controller's halt, the gate of Dwc3Gadget.h halt() and UsbCold.h c2: DCTL.RUN_STOP (bit 31) clear, no soft
++// reset pending (CSFTRST, bit 30), and DSTS.DEVCTRLHLT (bit 22) set. A stop only requested (RUN_STOP clear, DEVCTRLHLT
++// not yet) is not a halt: the controller can be waiting for software to acknowledge events, and touches its buffers until
++// then; the endpoint TRBs and the data buffers behind them are not in this list.
++static inline int ExtraRamUsbDeviceHalted(unsigned int Dctl, unsigned int Dsts) {
++  return !(Dctl & (EXTRA_BIT31 | 0x40000000u)) && ((Dsts & (1u << 22)) != 0);
++}
++
++// The host role's xHCI: CAPLENGTH sane (at least 0x20, a multiple of 4: the operational registers exist) and the xHCI
++// halted, USBCMD.RS (bit 0) clear and USBSTS.HCHalted (bit 0) set: the gate of UsbCold.h xhciStop.
++static inline int ExtraRamUsbXhciHalted(unsigned int Caplength, unsigned int Usbcmd, unsigned int Usbsts) {
++  return Caplength >= 0x20u && !(Caplength & 3u) && !(Usbcmd & 1u) && ((Usbsts & 1u) != 0);
++}
++
++// The UFS PHY GDSC and its AXI (the DMA path) and AHB (the registers) branches: STOPPED when the GDSC is collapsed or the
++// AXI branch is disabled; UNKNOWN when the DMA path is enabled and the registers cannot be read; RUNNING otherwise.
++static inline unsigned int ExtraRamUfsPower(unsigned int Gdsc, unsigned int Axi, unsigned int Ahb) {
++  if (!(Gdsc & EXTRA_BIT31) || !(Axi & 1u)) { return EXTRA_STOPPED; }
++  return (Ahb & 1u) ? EXTRA_RUNNING : EXTRA_UNKNOWN;
++}
++
++// Add (Base, Bytes) to Dma (Count pairs so far). -1 = the table is full: unknown, never a truncated list.
++static inline int ExtraRamDmaAdd(MEMORY_PLAN_U64 *Dma, int Count, MEMORY_PLAN_U64 Base, MEMORY_PLAN_U64 Bytes) {
++  if (Count < 0 || Base == 0) { return Count; }
++  for (int Index = 0; Index < Count; ++Index) {
++    if (Dma[2 * Index] == Base && Dma[2 * Index + 1] == Bytes) { return Count; }
++  }
++  if (Count >= (int)MEMORY_PLAN_MAX_DMA) { return -1; }
++  Dma[2 * Count] = Base; Dma[2 * Count + 1] = Bytes;
++  return Count + 1;
++}
++
++// Add the inherited DMA ranges to Dma (pairs base, bytes; Count so far). -1 = unknown: a gate or a block could not be
++// read, a controller is powered with no readable state (some clock off, no role), or, in Final (the list published after
++// ExitBootServices), a controller that shows no halt or a UFS host with commands in flight. Then no slab of the DXE heap
++// is published. Each block is read only when the GCC says its GDSC is powered and its clocks are enabled, and only through
++// a page the MMU maps as Device.
++static inline int ExtraRamInheritedDma(MEMORY_PLAN_U64 *Dma, int Count, int MayMap, int Final) {
++  unsigned int Branches[5], Gdsc, Cap, Caplength, Usbcmd, Usbsts;
++  MEMORY_PLAN_U64 Bytes;
++  if (Count < 0) { return Count; }
++  if (!INHERITED_DMA_READABLE(EXTRA_GCC_USB_PAGE, MayMap) || !INHERITED_DMA_READABLE(EXTRA_GCC_UFS_PAGE, MayMap)) { return -1; }
++
++  // DWC3: the USB30 GDSC and its five branches decide whether the core answers at all.
++  Gdsc = INHERITED_DMA_READ(EXTRA_GCC + 0x39004);
++  for (unsigned int Index = 0; Index < 5; ++Index) { Branches[Index] = INHERITED_DMA_READ(EXTRA_GCC + ExtraRamUsbBranches[Index]); }
++  switch (ExtraRamUsbPower(Gdsc, Branches)) {
++  case EXTRA_STOPPED:
++    break;
++  case EXTRA_RUNNING:
++    // The global registers answer in every role (GCTL 0xc110, GSTS 0xc10c); the device and the xHCI registers only in theirs.
++    if (!INHERITED_DMA_READABLE(EXTRA_DWC3_PAGE, MayMap)) { return -1; }
++    switch (ExtraRamUsbRole(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x110), INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x10c))) {
++    case EXTRA_USB_DEVICE:
++      // DCTL 0xc704, DSTS 0xc70c. Final decides the published list; before ExitBootServices the event buffer is only
++      // recorded (a firmware ExitBootServices callback may still stop the controller).
++      if (Final && !ExtraRamUsbDeviceHalted(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x704), INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x70c))) {
++        return -1;
++      }
++      break;
++    case EXTRA_USB_HOST:
++      if (!INHERITED_DMA_READABLE(EXTRA_XHCI_PAGE, MayMap)) { return -1; }
++      Caplength = INHERITED_DMA_READ(EXTRA_XHCI_PAGE) & 0xffu;
++      if (Caplength < 0x20u || (Caplength & 3u)) { return -1; }   // the xHCI's registers do not answer
++      Usbcmd = INHERITED_DMA_READ(EXTRA_XHCI_PAGE + Caplength);
++      Usbsts = INHERITED_DMA_READ(EXTRA_XHCI_PAGE + Caplength + 4);
++      if (Final && !ExtraRamUsbXhciHalted(Caplength, Usbcmd, Usbsts)) { return -1; }
++      break;
++    default:
++      return -1;                    // no role, OTG, or CURMOD not the role's side
++    }
++    // The event buffer (GEVNTADR 0xc400), at least the page GEVNTSIZ (0xc408) counts: kept out of the VM.
++    Bytes = mp_max((MEMORY_PLAN_U64)(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x408) & 0xfffcu), (MEMORY_PLAN_U64)EXTRA_PAGE);
++    Count = ExtraRamDmaAdd(Dma, Count, ((MEMORY_PLAN_U64)INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x404) << 32) |
++                           INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x400), Bytes);
++    break;
++  default:                          // powered with some clock off
++    return -1;
++  }
++
++  // UFS: the PHY GDSC and its AXI and AHB branches.
++  switch (ExtraRamUfsPower(INHERITED_DMA_READ(EXTRA_GCC + 0x77004), INHERITED_DMA_READ(EXTRA_GCC + 0x77018),
++                           INHERITED_DMA_READ(EXTRA_GCC + 0x77024))) {
++  case EXTRA_STOPPED:
++    break;
++  case EXTRA_RUNNING:
++    if (!INHERITED_DMA_READABLE(EXTRA_UFS_HC, MayMap)) { return -1; }
++    Cap = INHERITED_DMA_READ(EXTRA_UFS_HC + 0x00);
++    if ((Cap & 0x40000000u) && (INHERITED_DMA_READ(EXTRA_UFS_HC + 0x300) & 1u)) { return -1; }   // MCQ: the queues are not these lists
++    if (Final && (INHERITED_DMA_READ(EXTRA_UFS_HC + 0x58) || INHERITED_DMA_READ(EXTRA_UFS_HC + 0x78))) {
++      return -1;                    // doorbells: commands in flight
++    }
++    Count = ExtraRamDmaAdd(Dma, Count, ((MEMORY_PLAN_U64)INHERITED_DMA_READ(EXTRA_UFS_HC + 0x54) << 32) | INHERITED_DMA_READ(EXTRA_UFS_HC + 0x50),
++                           ((Cap & 0x1fu) + 1u) * 32u);
++    Count = ExtraRamDmaAdd(Dma, Count, ((MEMORY_PLAN_U64)INHERITED_DMA_READ(EXTRA_UFS_HC + 0x74) << 32) | INHERITED_DMA_READ(EXTRA_UFS_HC + 0x70),
++                           (((Cap >> 16) & 7u) + 1u) * 80u);
++    break;
++  default:                          // the DMA path enabled, the registers not readable
++    return -1;
++  }
++  return Count;
++}
++
++#endif
 diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
 new file mode 100644
 index 0000000..b590cb8
@@ -1960,6 +2203,244 @@ index e67f623..0000000
 -  puts("PASS: extra-ram region1 clipping, region0 map decisions, stage-3 post-ExitBootServices records and mixed-bank ADT records");
 -  return 0;
 -}
+diff --git a/Test/inherited-dma.c b/Test/inherited-dma.c
+new file mode 100644
+index 0000000..8350750
+--- /dev/null
++++ b/Test/inherited-dma.c
+@@ -0,0 +1,232 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The inherited-DMA reader (InheritedDma.h) over the register states a unit can hand DarwinBoot. The review of 0006
++// (2026-12-08) found it letting a page into the VM on a clock that merely read off (HWCG idle) and on a stop only requested:
++// those states are the scenarios below. A register nobody wrote is never read (the fixture aborts: a wrong address is a
++// failure). With a scenario name only that one runs. The same file compiled against the old reader (before the fix, with
++// INHERITED_DMA_BEFORE) runs the same table and fails on each of those scenarios.
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define MAX_REG 64
++static struct { unsigned long long address; unsigned int value; } g_reg[MAX_REG];
++static unsigned g_reg_count, g_reads;
++static unsigned long long g_unreadable;   // one page the MMU does not map
++
++static void put(unsigned long long address, unsigned int value) {
++  for (unsigned int i = 0; i < g_reg_count; ++i) {
++    if (g_reg[i].address == address) { g_reg[i].value = value; return; }
++  }
++  assert(g_reg_count < MAX_REG);
++  g_reg[g_reg_count].address = address; g_reg[g_reg_count].value = value; ++g_reg_count;
++}
++
++static unsigned int fixture_read(unsigned long long address) {
++  ++g_reads;
++  for (unsigned int i = 0; i < g_reg_count; ++i) {
++    if (g_reg[i].address == address) { return g_reg[i].value; }
++  }
++  fprintf(stderr, "read of an unwritten register %#llx\n", address);
++  abort();
++}
++
++static int fixture_readable(unsigned long long page, int may_map) { (void)may_map; return page != g_unreadable; }
++
++#define INHERITED_DMA_READABLE(Page, MayMap)  fixture_readable ((Page), (MayMap))
++#define INHERITED_DMA_READ(Address)  fixture_read (Address)
++#include "../DarwinBootPkg/Driver/InheritedDma.h"
++
++static const unsigned int kBranch[5] = { 0x3908c, 0x39090, 0x39018, 0x39028, 0x3902c };   // cfg_noc, aggre, master, sleep, mock_utmi
++#define GDSC_USB  (EXTRA_GCC + 0x39004)
++#define GDSC_UFS  (EXTRA_GCC + 0x77004)
++#define AXI_UFS   (EXTRA_GCC + 0x77018)
++#define AHB_UFS   (EXTRA_GCC + 0x77024)
++#define GCTL      (EXTRA_DWC3_PAGE + 0x110)
++#define GSTS      (EXTRA_DWC3_PAGE + 0x10c)
++#define DCTL      (EXTRA_DWC3_PAGE + 0x704)
++#define DSTS      (EXTRA_DWC3_PAGE + 0x70c)
++#define GEVNTADR  (EXTRA_DWC3_PAGE + 0x400)
++#define GEVNTSIZ  (EXTRA_DWC3_PAGE + 0x408)
++#define ON        0x08000001u   // a branch enabled, its clock on
++#define OFF       0x80000000u   // a branch disabled, its clock off
++#define IDLE      0x80000003u   // enabled, HWCG on, clock gated while idle (Linux clk-branch.c skips the halt check)
++// DCTL, then DSTS: HALTED (the unit) is RUN_STOP clear with DEVCTRLHLT (bit 22) set; the others clear bit 22 only.
++#define HALTED    0x10f00000u, 0x00d34554u
++#define RUNNING   0x90f00000u, 0x00934554u   // RUN_STOP set; not halted
++#define REQUESTED 0x10f00000u, 0x00934554u   // RUN_STOP cleared, the halt not yet reported
++
++static unsigned long long g_dma[2 * MEMORY_PLAN_MAX_DMA];
++
++static void reset(void) { g_reg_count = g_reads = 0; g_unreadable = 0; memset(g_dma, 0, sizeof(g_dma)); }
++
++static void dev(unsigned int dctl, unsigned int dsts) { put(DCTL, dctl); put(DSTS, dsts); }   // DCTL, then DSTS
++
++// The state PianoDwc3 read on the unit (docs/drivers/usb-device-debug.md, "cold: inherited"): the USB30 GDSC on, the five
++// branches enabled and running, the core in the device role, the device controller halted, the event buffer at 0xd359f000
++// of one page. UFS is on (the ESP was just read) with two lists and no command in flight; its registers are in form only.
++static void unit_state(void) {
++  reset();
++  put(GDSC_USB, 0xfa22f800u);
++  for (unsigned int i = 0; i < 5; ++i) { put(EXTRA_GCC + kBranch[i], ON); }
++  put(GCTL, 0x00102005u); put(GSTS, 0x00000000u);
++  dev(HALTED);
++  put(GEVNTADR, 0xd359f000u); put(GEVNTADR + 4, 0); put(GEVNTSIZ, 0x1000u);
++  put(GDSC_UFS, 0x82000010u); put(AXI_UFS, ON); put(AHB_UFS, ON);
++  put(EXTRA_UFS_HC + 0x00, 0x0007000fu); put(EXTRA_UFS_HC + 0x300, 0);
++  put(EXTRA_UFS_HC + 0x58, 0); put(EXTRA_UFS_HC + 0x78, 0);
++  put(EXTRA_UFS_HC + 0x50, 0xd3000000u); put(EXTRA_UFS_HC + 0x54, 0);
++  put(EXTRA_UFS_HC + 0x70, 0xd3100000u); put(EXTRA_UFS_HC + 0x74, 0);
++}
++
++static int read_dma(int may_map, int final) {   // the ranges stay in g_dma for has()
++  memset(g_dma, 0, sizeof(g_dma));
++  return ExtraRamInheritedDma(g_dma, 0, may_map, final);
++}
++
++static int has(unsigned long long base, unsigned long long bytes) {
++  for (unsigned int i = 0; i < MEMORY_PLAN_MAX_DMA; ++i) {
++    if (g_dma[2 * i] == base && g_dma[2 * i + 1] == bytes) { return 1; }
++  }
++  return 0;
++}
++
++static void known_lists(int count) {   // the unit state: the event buffer and both UFS lists
++  assert(count == 3);
++  assert(has(0xd359f000u, 0x1000u) && has(0xd3000000u, 16u * 32u) && has(0xd3100000u, 8u * 80u));
++}
++
++static void halted_unit_state(void) { unit_state(); known_lists(read_dma(1, 0)); known_lists(read_dma(0, 1)); }
++
++// Final decides the published list; before ExitBootServices the reader records the event buffer (and maps the pages), as a
++// controller a firmware ExitBootServices callback stops is a known list afterwards.
++#define BEFORE_EBS  1, 0
++#define PUBLISHED   0, 1
++
++// The review: cfg_noc (or aggre) at 0x80000003 while the device controller still runs. A clock gated while idle returns with
++// the next access; the controller is not stopped, and only its event buffer was kept.
++static void hwcg_idle_running_device(void) {
++  unit_state(); put(EXTRA_GCC + kBranch[0], IDLE); dev(RUNNING);
++  known_lists(read_dma(BEFORE_EBS)); assert(read_dma(PUBLISHED) == -1);
++}
++
++static void hwcg_idle_halted_device(void) {   // idle-gated, but halted as it reports: the buffer is read and kept
++  unit_state(); put(EXTRA_GCC + kBranch[0], IDLE); put(EXTRA_GCC + kBranch[1], IDLE);
++  known_lists(read_dma(1, 0)); known_lists(read_dma(0, 1));
++}
++
++// The review: RUN_STOP cleared, DEVCTRLHLT not set. The controller may be waiting for software to acknowledge events and
++// touches its transfer buffers until then; they are not in this list.
++static void stop_requested_not_halted(void) {
++  unit_state(); dev(REQUESTED);
++  known_lists(read_dma(BEFORE_EBS)); assert(read_dma(PUBLISHED) == -1);
++}
++
++// The state NativeUfs saw (2026-10-17): the AXI branch enabled with CLK_OFF set. The lists are read, and after
++// ExitBootServices a rung doorbell (a command in flight) is unknown.
++static void ufs_hwcg_idle_doorbell(void) {
++  unit_state(); put(AXI_UFS, IDLE);
++  known_lists(read_dma(BEFORE_EBS)); known_lists(read_dma(PUBLISHED));
++  put(EXTRA_UFS_HC + 0x58, 1u);
++  known_lists(read_dma(BEFORE_EBS)); assert(read_dma(PUBLISHED) == -1);
++}
++
++static void usb_gdsc_collapsed(void) { unit_state(); put(GDSC_USB, 0x0222f800u); assert(read_dma(1, 0) == 2 && !has(0xd359f000u, 0x1000u)); }
++static void usb_no_clock(void) { unit_state(); for (unsigned int i = 0; i < 5; ++i) { put(EXTRA_GCC + kBranch[i], OFF); } assert(read_dma(1, 0) == 2); }
++
++// Powered with some clock off: not readable, and not a proof of a stop either.
++static void usb_partly_clocked(void) {
++  unit_state(); put(EXTRA_GCC + kBranch[0], OFF); assert(read_dma(1, 0) == -1);
++  unit_state(); for (unsigned int i = 1; i < 5; ++i) { put(EXTRA_GCC + kBranch[i], OFF); } assert(read_dma(0, 1) == -1);
++}
++
++static void host_state(unsigned int usbcmd, unsigned int usbsts, unsigned int caplength) {
++  unit_state(); put(GCTL, 0x00101004u); put(GSTS, 1u); put(DCTL, 0); put(GEVNTADR, 0);
++  put(EXTRA_XHCI_PAGE, caplength); put(EXTRA_XHCI_PAGE + 0x40, usbcmd); put(EXTRA_XHCI_PAGE + 0x44, usbsts);
++}
++
++// The host role: only a halted xHCI (RS clear, HCHalted set) is a stop.
++static void host_role_xhci(void) {
++  host_state(0, 1, 0x40u); assert(read_dma(BEFORE_EBS) == 2 && read_dma(PUBLISHED) == 2);
++  host_state(1, 0, 0x40u); assert(read_dma(BEFORE_EBS) == 2 && read_dma(PUBLISHED) == -1);   // running
++  host_state(0, 0, 0x40u); assert(read_dma(BEFORE_EBS) == 2 && read_dma(PUBLISHED) == -1);   // a stop not yet done
++  host_state(0, 1, 0x13u); assert(read_dma(1, 0) == -1);                 // its registers do not answer
++  host_state(0, 1, 0x40u); g_unreadable = EXTRA_XHCI_PAGE; assert(read_dma(1, 0) == -1);
++}
++
++// OTG, no role, or a CURMOD that is not the role's side: nothing is proven.
++static void otg_or_no_role(void) {
++  const unsigned int pairs[][2] = { {0x00103005u, 0}, {0x00100005u, 0}, {0x00102005u, 1}, {0x00101004u, 0} };
++  for (unsigned int i = 0; i < 4; ++i) {
++    unit_state(); put(GCTL, pairs[i][0]); put(GSTS, pairs[i][1]);
++    assert(read_dma(1, 0) == -1 && read_dma(0, 1) == -1);
++  }
++}
++
++static void soft_reset_pending(void) {   // CSFTRST set: halt() touches nothing, and no halt is shown
++  unit_state(); put(DCTL, 0x50f00000u); put(DSTS, 0x00934554u);
++  known_lists(read_dma(BEFORE_EBS)); assert(read_dma(PUBLISHED) == -1);
++}
++
++static void unreadable_page(void) {
++  const unsigned long long pages[] = { EXTRA_GCC_USB_PAGE, EXTRA_GCC_UFS_PAGE, EXTRA_DWC3_PAGE, EXTRA_UFS_HC };
++  for (unsigned int i = 0; i < 4; ++i) { unit_state(); g_unreadable = pages[i]; assert(read_dma(1, 0) == -1); }
++  unit_state(); g_unreadable = EXTRA_DWC3_PAGE; assert(read_dma(0, 1) == -1);
++}
++
++static void ufs_power(void) {
++  unit_state(); put(GDSC_UFS, 0x02000010u); assert(read_dma(1, 0) == 1 && has(0xd359f000u, 0x1000u));
++  unit_state(); put(AXI_UFS, OFF); assert(read_dma(1, 0) == 1);
++  unit_state(); put(AHB_UFS, OFF); assert(read_dma(1, 0) == -1);        // the DMA path on, the registers not readable
++}
++
++static void ufs_mcq(void) {
++  unit_state(); put(EXTRA_UFS_HC + 0x00, 0x4007000fu); assert(read_dma(1, 0) == 3);   // MCQ capable, single queue mode
++  put(EXTRA_UFS_HC + 0x300, 1u); assert(read_dma(1, 0) == -1);                      // the queues are not these lists
++}
++
++static void unknown_is_sticky(void) { unit_state(); assert(ExtraRamInheritedDma(g_dma, -1, 1, 1) == -1 && g_reads == 0); }
++
++static void event_buffer_size(void) {
++  unit_state(); put(GEVNTSIZ, 0x10u); read_dma(1, 0); assert(has(0xd359f000u, 0x1000u));
++  put(GEVNTSIZ, 0x4000u); read_dma(1, 0); assert(has(0xd359f000u, 0x4000u));
++  put(GEVNTADR + 4, 1u); read_dma(1, 0); assert(has(0x1d359f000u, 0x4000u));
++}
++
++#ifndef INHERITED_DMA_BEFORE
++static void classifications(void) {
++  const unsigned int on[5] = { ON, ON, ON, ON, ON }, off[5] = { OFF, OFF, OFF, OFF, OFF }, mixed[5] = { IDLE, ON, ON, ON, OFF };
++  assert(ExtraRamUsbPower(0x80000000u, on) == EXTRA_RUNNING && ExtraRamUsbPower(0x80000000u, mixed) == EXTRA_UNKNOWN);
++  assert(ExtraRamUsbPower(0x80000000u, off) == EXTRA_STOPPED && ExtraRamUsbPower(0u, on) == EXTRA_STOPPED);
++  assert(ExtraRamUsbRole(0x00102005u, 0) == EXTRA_USB_DEVICE && ExtraRamUsbRole(0x00101004u, 1) == EXTRA_USB_HOST);
++  assert(ExtraRamUsbRole(0x00103005u, 0) == EXTRA_USB_NO_ROLE && ExtraRamUsbRole(0x00102005u, 1) == EXTRA_USB_NO_ROLE);
++  assert(ExtraRamUsbDeviceHalted(HALTED) && !ExtraRamUsbDeviceHalted(RUNNING) && !ExtraRamUsbDeviceHalted(REQUESTED));
++  assert(ExtraRamUsbXhciHalted(0x40u, 0, 1) && !ExtraRamUsbXhciHalted(0x40u, 1, 1) && !ExtraRamUsbXhciHalted(0x40u, 0, 0));
++  assert(!ExtraRamUsbXhciHalted(0x13u, 0, 1) && !ExtraRamUsbXhciHalted(0x1cu, 0, 1));
++  assert(ExtraRamUfsPower(0x80000000u, IDLE, ON) == EXTRA_RUNNING && ExtraRamUfsPower(0x80000000u, IDLE, OFF) == EXTRA_UNKNOWN);
++  assert(ExtraRamUfsPower(0u, ON, ON) == EXTRA_STOPPED && ExtraRamUfsPower(0x80000000u, OFF, ON) == EXTRA_STOPPED);
++}
++#endif
++
++#define SCENARIO(name) { #name, name }
++static const struct { const char *name; void (*run)(void); } kScenarios[] = {
++  SCENARIO(halted_unit_state), SCENARIO(hwcg_idle_running_device), SCENARIO(hwcg_idle_halted_device),
++  SCENARIO(stop_requested_not_halted), SCENARIO(ufs_hwcg_idle_doorbell), SCENARIO(usb_gdsc_collapsed), SCENARIO(usb_no_clock),
++  SCENARIO(usb_partly_clocked), SCENARIO(host_role_xhci), SCENARIO(otg_or_no_role), SCENARIO(soft_reset_pending),
++  SCENARIO(unreadable_page), SCENARIO(ufs_power), SCENARIO(ufs_mcq), SCENARIO(unknown_is_sticky), SCENARIO(event_buffer_size),
++#ifndef INHERITED_DMA_BEFORE
++  SCENARIO(classifications),
++#endif
++};
++
++int main(int argc, char **argv) {
++  unsigned int run = 0;
++  for (unsigned int i = 0; i < sizeof(kScenarios) / sizeof(kScenarios[0]); ++i) {
++    if (argc > 1 && strcmp(argv[1], kScenarios[i].name) != 0) { continue; }
++    kScenarios[i].run();
++    printf("PASS: %s\n", kScenarios[i].name);
++    ++run;
++  }
++  if (argc > 1 && !run) { fprintf(stderr, "no scenario %s\n", argv[1]); return 2; }
++  return 0;
++}
 diff --git a/Test/memory-plan.c b/Test/memory-plan.c
 new file mode 100644
 index 0000000..f430597
