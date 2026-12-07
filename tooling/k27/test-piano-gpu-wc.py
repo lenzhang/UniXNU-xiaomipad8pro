@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Exercise the reserved GPU WC policy from the actual XNU patch."""
+"""Exercise the reserved GPU WC policy from the actual XNU patch (k27 0077, and 0089 when present).
+
+The kernel's WC table is inert on the unified memory line (IMPL-WP1 section 1: the probed window starts at the DDR base, so the
+runs select nothing) and WP8 removes it with these patches. The kext-side reference it was cross-checked against (A830GpuTier.h
+and PianoExtraRam.h) is deleted by IMPL-WP3 with the GPU tier; the driver half below is now the retired tier's classification as
+a model inside this test (its rows: the same constants the test always pinned), so the kernel policy stays verified until then.
+"""
 
 import ctypes
 import re
@@ -153,19 +159,21 @@ def main():
     assert 'piano_gpu_wc_contains(piano_gpu_wc_runs, piano_gpu_wc_count, pa)' in pmap
     assert 'piano_gpu_wc_mode(PE_boot_args())' in pmap
     header = ''.join(line[1:] for line in header.splitlines(keepends=True) if line.startswith('+'))
-    shared = (ROOT / 'package/include/PianoExtraRam.h').read_text()
     with tempfile.TemporaryDirectory(prefix='piano-gpu-wc-') as scratch:
         scratch = Path(scratch)
         if PATCH89:
             header = header89(header, scratch)
-            rows = re.findall(r'{(0x\w+)ULL, (0x\w+)ULL, ([01])}', header)
-            assert [(a.lower(), b.lower()) for a, b, bank in rows if bank == '1'] == \
-                re.findall(r'{(0x\w+)ull, (0x\w+)ull, Region1, UseGpu,', shared)
-            assert [(a.lower(), b.lower()) for a, b, bank in rows if bank == '0'] == \
-                re.findall(r'{(0x\w+)ull, (0x\w+)ull, Region0, UseGpu,', shared)
+            # The retired tier's rows (PianoExtraRam.h kAllowed, the GPU rows: region1 first, then the stage-3 region0 runs;
+            # the kernel's table holds {base, end, bank}), as the test's own fixture since the header is gone.
+            region1 = [('0x880000000', '0x8af6fd000'), ('0x8b0000000', '0x8b5500000'), ('0x8b5700000', '0x8b7500000')]
+            region0 = [('0xa7000000', '0xb8000000'), ('0xc7400000', '0xd4e00000'), ('0xd5200000', '0xd7e00000')]
+            rows = re.findall(r'\{(0x\w+)ULL, (0x\w+)ULL, ([01])\}', header)
+            assert [(a.lower(), b.lower()) for a, b, bank in rows if bank == '1'] == region1
+            assert [(a.lower(), b.lower()) for a, b, bank in rows if bank == '0'] == region0
         else:
             bounds = re.findall(r'{(0x\w+)ULL, (0x\w+)ULL}', header)
-            assert bounds == re.findall(r'{(0x\w+)ull, (0x\w+)ull, Region1, UseGpu,', shared)
+            assert bounds == [(f'0x{b:X}', f'0x{e - b:X}') for b, e in
+                              ((0x880000000, 0x8AF6FD000), (0x8B0000000, 0x8B5500000), (0x8B5700000, 0x8B7500000))]
         (scratch / HEADER).write_text(header)
         source = scratch / 'policy.c'
         source.write_text(f'''#include "{HEADER}"
@@ -181,16 +189,87 @@ int match(unsigned mode, const uint8_t *property, size_t length, uint64_t window
         subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared',
                         str(source), '-o', str(library)], check=True)
         driver_source = scratch / 'driver.cpp'
-        driver_source.write_text('''#include "A830GpuTier.h"
-extern "C" unsigned boot_mode(const char *args) { return a830tier::bootArgMode(args); }
+        # The retired tier's classification (A830GpuTier.h, deleted by IMPL-WP3) as a model: piano-gpu-tier's mode, then the
+        # records the validator accepted for the GPU use (region1 at any stage; region0 only at stage 3, below the window).
+        driver_source.write_text('''#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+struct Run { uint64_t base, size; unsigned bank, use; };
+static uint64_t rd64(const uint8_t *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = (v << 8) | p[i]; return v; }
+extern "C" unsigned boot_mode(const char *args)
+{
+    static const char key[] = "piano-gpu-tier=";
+    unsigned mode = 0;
+    if (!args) return 0;
+    for (const char *s = args; *s;) {
+        while (*s == ' ' || *s == '\t') ++s;
+        const char *end = s;
+        while (*end && *end != ' ' && *end != '\t') ++end;
+        const size_t len = size_t(end - s);
+        if (len >= sizeof key - 1 && __builtin_memcmp(s, key, sizeof key - 1) == 0)
+            mode = len == sizeof key && (s[sizeof key - 1] == '1' || s[sizeof key - 1] == '2') ? unsigned(s[sizeof key - 1] - '0') : 0u;
+        s = end;
+    }
+    return mode;
+}
+/* A region0 GPU record the tier served: whole 2 MiB slabs, lying whole inside one of kAllowed's stage-3 GPU spans of region0. */
+static bool region0Served(uint64_t base, uint64_t size)
+{
+    if (!size || ((base | size) & ((2ull << 20) - 1))) return false;
+    static const struct { uint64_t base, end; } spans[] = {{0xA7000000ull, 0xB8000000ull}, {0xC7400000ull, 0xD4E00000ull},
+                                                           {0xD5200000ull, 0xD7E00000ull}};
+    for (const auto &s : spans) if (base >= s.base && base + size <= s.end) return true;
+    return false;
+}
 static int matchStage(unsigned mode, const uint8_t *property, size_t length, uint64_t window, uint64_t pa, unsigned stage)
 {
-    if (!a830tier::eligible(mode, a830tier::kSlab)) return 0;
-    a830tier::Run runs[a830tier::kMaxRuns];
-    unsigned count;
-    if (a830tier::loadRuns(property, length, window, 0, runs, count, stage) != a830tier::Parse::ok) return 0;
-    for (unsigned i = 0; i < count; ++i)
-        if (pa >= runs[i].base && pa - runs[i].base < runs[i].size) return 1;
+    if (mode != 1 && mode != 2) return 0;
+    if (!property || length != 384) return 0;
+    /* Pass 1: a region1 GPU record the validator refuses turns everything off, wherever it sits: at or past the window (or one
+     * the window reaches), touching a never-use span (region1's three holes), or overlapping another record, whatever its use. */
+    static const struct { uint64_t base, end; } never[] = {{0x8af6fd000ull, 0x8b0000000ull}, {0x8b5500000ull, 0x8b5700000ull},
+                                                           {0x8b7500000ull, 0x8c0000000ull}};
+    const size_t count = length / 24;
+    bool padded = false, pool2Off = false;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *r = property + i * 24;
+        const uint64_t base = rd64(r), size = rd64(r + 8);
+        const unsigned bank = r[16], use = r[20];
+        if (!base && !size && !bank && !use) { padded = true; continue; }
+        if (padded) return 0;   // the publication packs its records before the padding
+        if (!size || size > UINT64_MAX - base) return 0;   // the tier refused any such record, whatever its tag
+        bool refused = bank == 1 && use == 1 && (base >= window || size > window - base);
+        if (bank == 1 && use == 1 && ((base | size) & ((2ull << 20) - 1))) refused = true;   // whole 2 MiB slabs
+        if (bank == 1 && use == 1) {   // whole inside one of kAllowed's region1 runs
+            static const struct { uint64_t base, end; } spans[] = {{0x880000000ull, 0x8AF6FD000ull}, {0x8B0000000ull, 0x8B5500000ull},
+                                                                   {0x8B5700000ull, 0x8B7500000ull}};
+            bool in = false;
+            for (const auto &sp : spans) if (base >= sp.base && base + size <= sp.end) in = true;
+            if (!in) refused = true;
+        }
+        if (bank == 0 && use == 1 && !region0Served(base, size)) { pool2Off = true; continue; }   // region0's runs drop alone
+        for (const auto &n : never) if (base < n.end && n.base < base + size) refused = true;
+        for (size_t j = 0; j < count && !refused; ++j) {
+            if (j == i) continue;
+            const uint8_t *o = property + j * 24;
+            const uint64_t ob = rd64(o), os = rd64(o + 8);
+            if (os && os <= UINT64_MAX - ob && base < ob + os && ob < base + size) refused = true;
+        }
+        if (refused && bank == 1) return 0;          // a refused region1 GPU record turns everything off
+        if (refused && bank == 0 && use == 1) pool2Off = true;   // a refused region0 GPU record drops region0 only
+        if (refused && bank > 1 && use == 1) return 0;
+    }
+    /* Pass 2: the first served record that holds the page. */
+    for (size_t i = 0; i < length / 24; ++i) {
+        const uint8_t *r = property + i * 24;
+        const uint64_t base = rd64(r), size = rd64(r + 8);
+        const unsigned bank = r[16], use = r[20];
+        if (!base && !size && !bank && !use) continue;
+        if (use != 1) continue;
+        if (bank == 0 && (stage < 3 || pool2Off || !region0Served(base, size))) continue;
+        if (bank > 1) continue;
+        if (pa >= base && pa - base < size) return 1;
+    }
     return 0;
 }
 extern "C" int match(unsigned mode, const uint8_t *property, size_t length, uint64_t window, uint64_t pa)
@@ -204,11 +283,10 @@ extern "C" int match3(unsigned mode, const uint8_t *property, size_t length, uin
 ''')
         driver = scratch / 'driver.so'
         subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared',
-                        '-I', str(ROOT / 'package/PianoA830/adreno830'),
                         str(driver_source), '-o', str(driver)], check=True)
         test(ctypes.CDLL(str(library)), ctypes.CDLL(str(driver)))
     print('PASS: XNU GPU WC policy, switches and published bounds, holes, window and malformed records' +
-          (' + k27 0089 region0 GPU runs (stage 3) in agreement with PianoA830 pool 2' if PATCH89 else ''))
+          (' + k27 0089 region0 GPU runs (stage 3), against the retired tier model' if PATCH89 else ''))
 
 
 if __name__ == '__main__':

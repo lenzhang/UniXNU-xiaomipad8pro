@@ -76,7 +76,6 @@ package/PianoVideo/tests/vt_encode_host.cpp            # SUITE: package/PianoVid
 package/common/tests/firmware_host.c                   # SUITE: package/common/tests/run-firmware-tests.py generates the pins and volume
 package/common/tests/irq_host.cpp                      # SUITE: package/common/tests/run.sh
 package/common/tests/shared_addon_host.c               # SUITE: package/common/tests/run-firmware-tests.py generates the shared addon
-package/include/tests/extra_ram_host.cpp               # SUITE: package/include/tests/run.sh
 package/include/tests/gpu_preset_host.cpp              # SUITE: package/include/tests/run.sh
 package/include/tests/mm_votes_host.cpp                # SUITE: package/include/tests/run.sh
 package/include/tests/scm_lock_host.cpp                # SUITE: package/include/tests/run.sh
