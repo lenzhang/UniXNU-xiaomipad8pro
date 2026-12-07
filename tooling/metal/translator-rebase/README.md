@@ -29,11 +29,29 @@ respectively.
 The final patches carry zero-control-point patch reflection, the iOS command
 handler QoS, and the compact descriptor floor's profile and golden hashes.
 
-## NAM2 R4a source replay
+## NAM2 R4a candidate
 
-Apply the `nam2-r4a` patches on the R1-side checkpoint `4f7d10dbf5`. They
-carry the generic reflected argument-encoder port followed by the original
-R4a 0001–0022 series. This checkpoint can compile
-the Rust bridge and run the typed GL AIR tests. The Objective-C++ frontend
-requires the R3 inherited-buffer ICB entry points, including the feature
-answer `nmb_device_supports_icb`, for a linked R4a bundle.
+Apply `nam2-r4a/*.patch` in filename order on the R1-side checkpoint
+`4f7d10dbf5`. Patches 0001–0023 carry the reflected argument encoder and the
+R4a frontend. Patches 0024 onward carry the R3 inherited indexed ICB port,
+the bounded caller-image cache, the compiler routes, and the compact tables.
+
+From the candidate checkout, set `NAM2_GL_COMPILER_SOURCE` to the absolute
+path to `tooling/metal/nam-ssbo-range/host/glcoreir/nam-gl-compiler.mm` in
+Piano. Run `./build-nam2.sh --turnip` to build the arm64e frontend and Turnip
+with the arm64 GL compiler companion in the same bundle. Use
+`--with-system-turnip PATH` to link with the checked R4a ICD. The macOS
+compiler path uses MTLCompilerService over XPC and accepts
+`NATIVE_METAL_INPROC_COMPILER=1` for the explicit comparison.
+
+The runtime uses the upstream plain, indexed and patch record prefix.
+The extended header carries the refusal count. Inherited indexed buffers use
+five masked topology streams, executed per command in order. The render
+encoder supplies their bindings. `scripts/build-desktop-probes.sh` builds
+`icb-check`, which verifies ordered submissions on hostsim and the selected
+pixels on hardware.
+
+The [legacy migration audit](legacy-bridge-audit.tsv) tracks source
+coverage against the 116 byte-pinned patches and records outstanding
+comparisons. The candidate uses the translator pin in `pins.txt` and the
+original release remains available for side-by-side qualification.
