@@ -24,14 +24,15 @@ refuses (c3rp, c3r: the release now keeps such words, runs first, and the report
   for the MCLK even at the XO.
 - `piano-camera=3`: RAW10 frames from one sensor (`CameraStream.h`): level 2's power-up (TITAN_TOP for either bus, the rear's MCLK
   at 24 MHz), MM1 (shared votes), GCC's camera HF AXI, CAMCC PLL0 at 1200 MHz and the stream's clocks (400/200 MHz), the SMMU route of
-  stream 0x1c00 (the boot chain's bypass, else a translating window of ours mapping only the buffer: `CameraSmmu.h`,
-  `CameraSmmuWindow.h`), a physically contiguous buffer with a canary guard, CSID-lite0 reset, TFE-lite0's write master 0 in frame
+  stream 0x1c00 through a translating window (`CameraSmmu.h`, `CameraSmmuWindow.h`), a guarded buffer backed by managed VM pages
+  and mapped with 4 KiB leaves, CSID-lite0 reset, TFE-lite0's write master 0 in frame
   mode, CSID-lite0's RX and RDI0 (RAW10, payload only), the CSIPHY with its lane table from `data/camera/csiphy-v2.4.tbl`, the
   sensor's tables (and the rear's colour bars), a bounded number of frames polled (BUF_DONE, SOF/EOF; per-frame times, stale
   BUF_DONEs apart, the CSID/CSIPHY status), stop, one frame's statistics (with the first rows' bytes), the whole report logged, then
   everything down with the SMMU window first (while the camera NoC is voted and clocked; a found word this SMMU refuses is not
   written back). Rear 4080x3072 (S5KJN1), front 3264x1836 (OV32D40).
-- Levels 4-5 (a software ISP to NV12, a macOS camera device for apps) are designed in `docs/drivers/camera.md` §4, not built.
+- Level 5 allocates DMA backing when capture starts and can reuse it for 30 seconds after clean teardown. Failed teardown keeps
+  the DMA lease wired. The software ISP and system camera integration are described in `docs/drivers/camera.md` §4.
 
 | File | What |
 |---|---|
@@ -42,7 +43,7 @@ refuses (c3rp, c3r: the release now keeps such words, runs first, and the report
 | `CciMaster.h` | portable: CCI0 master 1 (reset, timing, queued writes and register reads, NACK/timeout recovery), polled |
 | `CameraStream.h` | portable: level 3 (its allowlist, the undo record, PLL0 and the clocks, the route, the buffer, CSID/TFE/CSIPHY, the sensor's tables, the stream, the statistics, the power-down) |
 | `CameraSmmu.h` | portable: stream 0x1c00's route (bypass, our window, refused) and the window's release |
-| `CameraSmmuWindow.h` | portable: the translating window (PianoWifi's `WifiSmmuWindow.h`, copied) |
+| `CameraSmmuWindow.h` | portable: the translating window with 4 KiB leaves and its context-bank programming |
 | `CameraRpmh.h` | portable: one RPMh transaction on apps DRV-2 (PianoBluetooth's `BtRpmh.h`; commands with full addresses for the shared votes) |
 | `BitI2c.h` | portable: the software I2C master (PianoKeyboard's) |
 | `CameraPlan.h` | portable: `piano-camera-plan`, several test images' sequences on one boot (their arguments, the parser, the rule to go on) |

@@ -21,7 +21,8 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   TCSR reference gate, the two block resets, the PARF set-up, the 128-write QMP v7 PHY sequence, the endpoint's BDF-to-SID entry,
   the root port, PERST# released at least 100 ms after it went low, the LTSSM, L0, the configuration window and `17cb:110e`, the
   memory window, BAR0's size and address, and stream 0x1401 through an SMMU bypass context bank.
-- `piano-wifi=4`: a 24 MiB DMA window, BAR0's MHI block, `image/peach/amss20.bin` read at run time from the tablet's own `modem_a`
+- `piano-wifi=4`: a DMA window sized from firmware staging and enabled rings (`WifiDmaLayout.h`), BAR0's MHI block,
+  `image/peach/amss20.bin` read at run time from the tablet's own `modem_a`
   (never from this repository) and checked in the window against the stock file's SHA-256, then what the chip's own host does
   before the doorbell (`WifiPbl.h`): ath12k's whole power-on reset of the chip (`piano-wifi-socreset=0` skips it), the BHIe
   receive vector block cleared, MSI on with one vector into a sink page of the window (`piano-wifi-msi=0`); BHI for the boot
@@ -38,13 +39,15 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   (`piano-wifi-wake=0`); the MHI rings sit at multiples of their own length and the context arrays on pages of their own, as the
   MHI host allocates them.
 - `piano-wifi=5`: the chip's two IPC router channels (20 out, 21 in) over MHI with their rings and 8 KiB buffers in the same
-  window (64 MiB by default at this level), the IPC router itself (hello, the firmware's service announcement), and the WLAN
+  window, the IPC router itself (hello, the firmware's service announcement), and the WLAN
   firmware's QMI service: the radio's capability, the indication registration, the host capability, the firmware's memory regions
   answered out of the window, the chip's capability, the regulatory database and the China-region board file in 6 KiB segments,
   the PHY and auxiliary microcodes by address, the trace configuration, and the firmware's ready indication — the level's gate.
   Every file is read at run time from the tablet's own `modem_a`. `piano-wifi-mode=1` also sends the firmware's options, the host's
   copy-engine configuration (with the shadow register list under `piano-wifi-shadow=1`) and the mode, which is level 6's doorway;
   `piano-wifi-iova=1` gives the endpoint a translating context bank so its data rings get 32-bit addresses from any managed bank.
+  Hard radio off returns the window after both reset pins, PCIe link-down and any SMMU detach are confirmed. Diagnostic soft off
+  keeps the firmware transport live and retains the backing it can still reach.
 - `piano-wifi=6`: the copy engine's four pipes in the same window (a source, a destination and a destination-status ring each,
   programmed through BAR0's window register, polled through the chip's own pointers in host memory), the host transport's
   handshake (its ready message, the firmware's message interface connected, set-up complete, the credit accounting), that
