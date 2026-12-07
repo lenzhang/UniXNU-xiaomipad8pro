@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Test the k27 memory series as the host can: k27 0130-0137 (the probed window, the memory KPI, the budgets' table).
+
+Without arguments, from the patches alone: the bootstrap table's bound for the 8, 12, 16 and 24 GB windows (0135),
+the handler table of the memory KPI (0136) and where the kernel notes the pressure, and that the GPU-tier WC runs
+(0077, 0089) select nothing once the window starts at 0x880000000 (the unified memory plan).
+
+    test-k27-memory-kernel.py [--xnu TREE] [--recipes OBJ] [--sanitize]
+
+--xnu: a read-only XNU source tree through k27 0129: the eight patches are applied there, in order, with the
+options the kernel build uses (tooling/kernel/k27-source.py), on a scratch clone. --recipes: the obj directory of a
+finished standalone build (DEVELOPMENT_ARM64_BCM2837); with --xnu, osfmk/arm64/piano_vm_kpi.c is compiled with the
+kernel's own recipe.
+"""
+
+import argparse
+import ctypes
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[2]
+SERIES = REPO / 'patches/k27'
+MIB = 1 << 20
+GIT = ['git', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'am.threeWay=false',
+       '-c', 'core.autocrlf=false', '-c', 'user.name=UniXNU-piano', '-c', 'user.email=build@piano.invalid']
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+GIT_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_NO_REPLACE_OBJECTS='1')
+
+# The probed window (the span from 0x880000000 to the DDR top, less 4 MiB) of each unit class, and what the kernel
+# links at today (the collection's __TEXT, 0xfffffff007004000): start.s maps from the mach header to the window's end.
+WINDOWS = {8: 0x180000000, 12: 0x280000000, 16: 0x380000000, 24: 0x580000000}
+KERNEL_VA = 0xfffffff007004000
+
+WC77 = SERIES / '0077-k27-gpu-tier-normal-write-combining.patch'
+WC89 = next(iter(sorted(SERIES.glob('0089-*.patch'))))
+WC_HEADER = 'pmap_piano_gpu_wc.h'
+# The records of the installed 16g line: three region1 GPU runs and the stage-3 region0 pools (test-piano-gpu-wc.py).
+WC_RECORDS = (
+    (0x880000000, 758 << 20, 1, 1), (0x8B0000000, 84 << 20, 1, 1), (0x8B5800000, 28 << 20, 1, 1),
+    (0x89E00000, 274 << 20, 0, 3), (0x9EE00000, 70 << 20, 0, 2),
+    (0xA7000000, 6 << 20, 0, 1), (0xA7800000, 264 << 20, 0, 1), (0xC7400000, 192 << 20, 0, 1), (0xD5200000, 16 << 20, 0, 1),
+    (0xBDA00000, 154 << 20, 0, 3),
+)
+
+KPI_HEADER = Path('osfmk/arm64/piano_vm_kpi.h')
+MACH_STUBS = {
+    'mach/kern_return.h': '#pragma once\ntypedef int kern_return_t;\n'
+                          '#define KERN_SUCCESS 0\n#define KERN_INVALID_ARGUMENT 4\n#define KERN_FAILURE 5\n'
+                          '#define KERN_NO_SPACE 3\n#define KERN_ALREADY_IN_SET 13\n',
+    'mach/vm_types.h': '#pragma once\ntypedef unsigned int ppnum_t;\n',
+}
+SLOTS_HARNESS = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "piano_vm_kpi.h"
+
+static void first(void *ref, uint32_t reasons, uint32_t level) { (void)ref; (void)reasons; (void)level; }
+static void second(void *ref, uint32_t reasons, uint32_t level) { (void)ref; (void)reasons; (void)level; }
+
+int main(void)
+{
+    struct piano_vm_pressure_slot slots[PIANO_VM_PRESSURE_SLOTS];
+    unsigned int n = PIANO_VM_PRESSURE_SLOTS;
+    memset(slots, 0, sizeof(slots));
+    static_assert(PIANO_VM_PRESSURE_NORMAL == 0 && PIANO_VM_PRESSURE_WARNING == 1, "levels are XNU's");
+    static_assert(PIANO_VM_PRESSURE_URGENT == 2 && PIANO_VM_PRESSURE_CRITICAL == 3, "levels are XNU's");
+    static_assert(PIANO_VM_PRESSURE_LEVEL_CHANGE == 1 && PIANO_VM_PRESSURE_WIRED_SHORTAGE == 2, "reasons are flags");
+
+    assert(piano_vm_kpi_slot_find(slots, n, first, NULL) == -1);     /* an empty table holds nothing */
+    assert(piano_vm_kpi_slot_free(slots, n) == 0);
+    slots[0].fn = first;
+    assert(piano_vm_kpi_slot_find(slots, n, first, NULL) == 0);
+    assert(piano_vm_kpi_slot_find(slots, n, second, NULL) == -1);    /* another function is another handler */
+    assert(piano_vm_kpi_slot_free(slots, n) == 1);
+    slots[0].busy = true;                                            /* its call is in flight while it is cleared */
+    slots[0].fn = NULL;
+    assert(piano_vm_kpi_slot_find(slots, n, first, NULL) == -1);
+    assert(piano_vm_kpi_slot_free(slots, n) == 1);                   /* not handed out again before the call ends */
+    slots[0].busy = false;
+    assert(piano_vm_kpi_slot_free(slots, n) == 0);
+    slots[1].fn = second;
+    slots[1].ref = (void *)2;
+    slots[2].fn = second;
+    slots[2].ref = (void *)4;                                        /* one function, two references: two handlers */
+    assert(piano_vm_kpi_slot_find(slots, n, second, (void *)4) == 2);
+    assert(piano_vm_kpi_slot_find(slots, n, second, (void *)8) == -1);
+    for (unsigned int i = 0; i < n; i++) {
+        slots[i].fn = i & 1 ? second : first;
+        slots[i].ref = (void *)(unsigned long)i;
+    }
+    assert(piano_vm_kpi_slot_free(slots, n) == -1);                  /* full */
+    assert(piano_vm_kpi_slot_find(slots, n, NULL, NULL) == -1);      /* no handler is the empty slot */
+    assert(piano_vm_kpi_slot_find(slots, n, second, (void *)5) == 5);
+    puts("slots ok");
+    return 0;
+}
+'''
+
+WC_HARNESS = r'''
+#include <stdint.h>
+#include <stddef.h>
+#include "pmap_piano_gpu_wc.h"
+int match(unsigned mode, const uint8_t *property, size_t length, uint64_t window, uint64_t pa)
+{
+    struct piano_gpu_wc_run runs[PIANO_GPU_WC_RUNS];
+    unsigned count = piano_gpu_wc_load(mode, property, length, window, runs);
+    return piano_gpu_wc_contains(runs, count, pa);
+}
+unsigned load(unsigned mode, const uint8_t *property, size_t length, uint64_t window)
+{
+    struct piano_gpu_wc_run runs[PIANO_GPU_WC_RUNS];
+    return piano_gpu_wc_load(mode, property, length, window, runs);
+}
+'''
+
+
+def l2_pages(vbase, entries):
+    """start.s's create_bootstrap_mapping: one L2 page per 512 entries, the first short by the base's offset."""
+    left = 512 - ((vbase >> 21) & 511)
+    pages = 0
+    while entries > 0:
+        pages += 1
+        entries -= min(entries, left)
+        left = 512
+    return pages
+
+
+def bootstrap_pages(window_bytes, header_offset, kernel_va=KERNEL_VA):
+    """Pages of the pool start.s needs for a window: two L1 roots, the L2 pages of both mappings, the level-0 table."""
+    entries = (window_bytes - header_offset) >> 21
+    return 3 + l2_pages(header_offset, entries) + l2_pages(kernel_va + header_offset, entries)
+
+
+def worst_pages(window_bytes):
+    """The most any offset of the kernel inside the window can take: the base straddling a 1 GiB region."""
+    return 3 + 2 * l2_pages((1 << 30) - (1 << 21), (window_bytes >> 21) - 1)
+
+
+NUMBERS = ('0130', '0131', '0132', '0133', '0134', '0135', '0136', '0137')
+
+
+def patch(number):
+    return next(iter(sorted(SERIES.glob(number + '-*.patch'))))
+
+
+def sections(path):
+    """[(name, text)] of a patch's files, each as its hunks' context and added lines stitched (its post-image)."""
+    out = []
+    for section in re.split(r'(?m)^diff --git ', path.read_text())[1:]:
+        name = Path(section.split('\n', 1)[0].split(' b/', 1)[1])
+        lines, hunk = [], False
+        for line in section.splitlines(keepends=True):
+            if line.startswith('@@'):
+                hunk = True
+            elif hunk and line[:1] in (' ', '+'):
+                lines.append(line[1:])
+        out.append((name, ''.join(lines)))
+    return out
+
+
+def stitched(numbers):
+    """{path: text} of the files the patches touch, as their hunks show them (what a host without the XNU source has)."""
+    files = {}
+    for number in numbers:
+        for name, text in sections(patch(number)):
+            files[name] = files.get(name, '') + ('\n' if name in files else '') + text
+    return files
+
+
+def compile(source, *flags, sanitizers=()):
+    executable = source.parent / 'test'
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', *sanitizers,
+                    *flags, str(source), '-o', str(executable)], check=True)
+    return executable
+
+
+def wc_header(scratch):
+    """0077's header with 0089's hunks for it applied, as test-piano-gpu-wc.py does."""
+    text77, text89 = WC77.read_text(), WC89.read_text() if WC89.exists() else ''
+    header = text77.split(f'+++ b/osfmk/arm/pmap/{WC_HEADER}\n', 1)[1]
+    header = ''.join(line[1:] for line in header.splitlines(keepends=True) if line.startswith('+'))
+    tree = scratch / 'tree/osfmk/arm/pmap'
+    tree.mkdir(parents=True)
+    (tree / WC_HEADER).write_text(header)
+    if text89:
+        start = text89.index(f'diff --git a/osfmk/arm/pmap/{WC_HEADER} ')
+        end = text89.find('\ndiff --git ', start + 1)
+        subprocess.run(['patch', '-s', '-p1', '-d', str(scratch / 'tree')],
+                       input=text89[start:end + 1 if end >= 0 else None].encode(), check=True)
+    return tree / WC_HEADER
+
+
+class BootstrapTableTests(unittest.TestCase):
+    pages = 64
+
+    def test_the_pool_holds_every_window_whatever_the_kernel_s_offset(self):
+        for gb, span in WINDOWS.items():
+            window = span - 4 * MIB
+            with self.subTest(gb=gb):
+                self.assertLessEqual(worst_pages(window), self.pages)
+                for offset in (0, 0x1000, 0x4000, (1 << 21) - 0x1000, (1 << 30) - 0x1000, (1 << 30) + 0x4000):
+                    for kva in (KERNEL_VA, 0xfffffff004004000, 0xfffffe800000001 + 0x4000):
+                        self.assertLessEqual(bootstrap_pages(window, offset, kva), self.pages)
+
+    def test_the_bound_is_29_gib_and_was_21(self):
+        gib = 1 << 30
+        self.assertLessEqual(worst_pages(29 * gib), self.pages)
+        self.assertGreater(worst_pages(30 * gib), self.pages)
+        self.assertLessEqual(worst_pages(21 * gib), 48)        # k27-baseline 0051's bound
+        self.assertEqual(worst_pages(22 * gib), 49)            # the 24 GB unit: one page more than 48 gave
+
+    def test_the_patch_raises_the_pool_to_64_pages(self):
+        text = patch('0135').read_text()
+        self.assertIn('-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 48)', text)
+        self.assertIn('+#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 64)', text)
+        self.assertIn('3 + 2 * (GiB + 1)', text)
+        self.assertIn('29 GiB whatever', text)
+
+
+class KpiTests(unittest.TestCase):
+    files = {}
+    executable = None
+
+    def test_the_handler_table_rules(self):
+        self.assertEqual(subprocess.check_output([self.executable], text=True), 'slots ok\n')
+
+    def test_a_managed_page_is_what_pmap_validates(self):
+        source = self.files[KPI_HEADER.with_suffix('.c')]
+        self.assertIn('piano_ram_page_managed(ppnum_t pn)\n{\n\treturn pmap_valid_page(pn);\n}\n', source)
+        header = self.files[KPI_HEADER]
+        self.assertIn('#define PIANO_VM_PRESSURE_NORMAL    0u\n', header)
+        self.assertIn('#define PIANO_VM_PRESSURE_CRITICAL  3u\n', header)
+        self.assertIn('#define PIANO_VM_PRESSURE_LEVEL_CHANGE  0x1u', header)
+        self.assertIn('#define PIANO_VM_PRESSURE_WIRED_SHORTAGE 0x2u', header)
+        self.assertIn('typedef void (*piano_vm_pressure_fn)(void *ref, uint32_t reasons, uint32_t level);', header)
+        self.assertIn('extern kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);', header)
+        self.assertIn('extern kern_return_t piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref);', header)
+        self.assertIn('wait for a lock a thread wiring memory may hold', header)
+
+    def test_the_kpi_is_what_the_drivers_see(self):
+        self.assertIn('package/include/PianoRam.h', self.files[KPI_HEADER])   # the drivers' copy of the ABI
+        self.assertIn('piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref)', self.files[KPI_HEADER.with_suffix('.c')])
+    def test_the_kernel_notes_at_the_two_decisions_only(self):
+        pageout = self.files[Path('osfmk/vm/vm_pageout.c')]
+        self.assertEqual(pageout.count('piano_vm_pressure_note_level('), 1)
+        self.assertIn('\t\t\tif (old_level != memorystatus_vm_pressure_level) {\n'
+                      '\t\t\t\tthread_wakeup(&vm_pageout_state.vm_pressure_changed);\n'
+                      '\t\t\t\t/* piano (k27 0136): the drivers\' memory handlers are told of the new level. */\n'
+                      '\t\t\t\tpiano_vm_pressure_note_level((uint32_t) new_level);\n'
+                      '\t\t\t}\n', pageout)
+        fault = self.files[Path('osfmk/vm/vm_fault.c')]
+        self.assertEqual(fault.count('piano_vm_pressure_note_shortage();'), 2)
+        self.assertIn('\t\tcase VM_FAULT_MEMORY_SHORTAGE:\n\t\t\tif (fault_info->fi_change_wiring) {\n'
+                      '\t\t\t\t/* piano (k27 0136): a thread wiring memory is about to wait for pages. */\n'
+                      '\t\t\t\tpiano_vm_pressure_note_shortage();\n\t\t\t}\n', fault)
+        self.assertIn('\t\tcase VM_FAULT_MEMORY_SHORTAGE:\n\t\t\t/* piano (k27 0136): a thread wiring memory is about'
+                      ' to wait for pages. */\n\t\t\tpiano_vm_pressure_note_shortage();\n\t\t\tif (vm_page_wait(interruptible))',
+                      fault)
+
+    def test_the_notes_take_no_lock_and_the_pass_calls_on_its_own_thread(self):
+        source = self.files[KPI_HEADER.with_suffix('.c')]
+        self.assertIn('kernel_thread_start_priority(piano_vm_pressure_delivery_thread, NULL,', source)
+        self.assertIn('STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_vm_pressure_start);', source)
+        for name in ('piano_vm_pressure_note_level', 'piano_vm_pressure_note_shortage'):
+            body = source[source.index(f'\n{name}('):]
+            body = body[:body.index('\n}\n')]
+            self.assertNotIn('simple_lock', body)
+            self.assertNotIn('thread_block', body)
+        self.assertIn('os_atomic_xchg(&piano_vm_pressure_pending, 0, relaxed)', source)
+        self.assertIn('piano_vm_kpi_slot_find(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS, fn, ref)', source)
+        self.assertIn('piano_vm_kpi_slot_free(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS)', source)
+        self.assertIn('slot->busy = false;', source)
+        self.assertIn('thread_wakeup((event_t)slot);', source)      # an unregister waiting for the call in flight
+        self.assertIn('#include <arm64/piano_vm_kpi.h>', self.files[Path('osfmk/vm/vm_pageout.c')])
+        self.assertIn('osfmk/arm64/piano_vm_kpi.c\t\tstandard', self.files[Path('osfmk/conf/files.arm64')])
+        sysctl = self.files[Path('bsd/dev/arm64/sysctl.c')]
+        for name in ('piano_vm_pressure_level', 'piano_vm_pressure_handlers', 'piano_vm_pressure_changes',
+                     'piano_vm_pressure_shortages', 'piano_vm_pressure_passes', 'piano_vm_pressure_calls',
+                     'piano_ram_excluded_pages', 'piano_ram_outside_pages', 'piano_ram_outside_refused'):
+            self.assertEqual(sysctl.count(f'OID_AUTO, {name},'), 1, name)
+
+def match(lib, mode, payload, window, pa):
+    return lib.match(mode, payload, len(payload), window, pa)
+
+
+def load(lib, mode, payload, window):
+    return lib.load(mode, payload, len(payload), window)
+
+
+class GpuTierWcRetiredTests(unittest.TestCase):
+    """0077/0089 stay in the series but select nothing under the unified memory plan: a run counts only below the window."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = tempfile.TemporaryDirectory(prefix='piano-wc-retired-')
+        cls.addClassCleanup(cls.scratch.cleanup)
+        scratch = Path(cls.scratch.name)
+        (scratch / 'tree').mkdir()
+        wc_header(scratch)
+        (scratch / 'test.c').write_text(WC_HARNESS)
+        library = scratch / 'policy.dylib'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared',
+                        '-I', str(scratch / 'tree/osfmk/arm/pmap'), str(scratch / 'test.c'), '-o', str(library)], check=True)
+        cls.lib = ctypes.CDLL(str(library))
+        cls.lib.match.argtypes = (ctypes.c_uint, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64, ctypes.c_uint64)
+        cls.lib.load.argtypes = (ctypes.c_uint, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64)
+        cls.lib.match.restype = cls.lib.load.restype = ctypes.c_int
+
+    @staticmethod
+    def records(*runs):
+        return b''.join(struct.pack('<QQII', *run) for run in runs).ljust(384, b'\0')
+
+    def test_under_the_probed_window_no_run_is_outside_xnu_s_memory(self):
+        payload = self.records(*WC_RECORDS)
+        # The window of every unit class starts at 0x880000000 = the DRAM base: each record lies inside it or below it.
+        for window in (0x880000000, 0x880004000):
+            for mode in (0, 1, 2):
+                self.assertEqual(load(self.lib, mode, payload, window), 0)
+                for base, size, _, _ in WC_RECORDS:
+                    self.assertEqual(match(self.lib, mode, payload, window, base + size // 2), 0)
+
+    def test_on_an_old_boot_loader_image_the_runs_are_todays(self):
+        payload = self.records(*WC_RECORDS)
+        window = 0x8C0000000                        # today's fixed window: region1 and the region0 pools are outside it
+        self.assertEqual(load(self.lib, 2, payload, window), 7)
+        self.assertEqual(match(self.lib, 2, payload, window, WC_RECORDS[0][0]), 1)
+        self.assertEqual(match(self.lib, 2, payload, window, WC_RECORDS[6][0]), 1)
+        self.assertEqual(match(self.lib, 0, payload, window, WC_RECORDS[0][0]), 0)
+        self.assertEqual(match(self.lib, 2, payload, window, 0x8C0000000), 0)
+
+
+class SeriesTests(unittest.TestCase):
+    def test_the_imported_patches_apply_as_mail_theirs_unchanged(self):
+        for number in NUMBERS:
+            text = patch(number).read_text()
+            self.assertRegex(text.split('\n\n', 1)[0], r'(?m)^From: .*<[^ <>]+@[^ <>]+>'), number   # git am
+            self.assertTrue(text.startswith('From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n'), number)
+        self.assertIn('+#define ARM_VM_OUTSIDE_RANGES 128', patch('0132').read_text())
+        self.assertIn('+\t\t\t\trefused++;\n+\t\t\t\tcontinue;', patch('0133').read_text())
+        self.assertIn('window-memory-excluded-ranges.patch', patch('0130').read_text())
+        self.assertIn('0a78e874bd41308621b15c78d1adb6ba9c0213bd', patch('0132').read_text())
+        self.assertIn('0282fdd9322527e8ceb39e68151504b3a59a8e47', patch('0133').read_text())
+        notice = (SERIES / 'NOTICE.md').read_text()
+        for number in NUMBERS[:5]:
+            self.assertRegex(notice, rf'(?m)^- {number} .')
+        self.assertIn('08246480dbe0814dc4caf16e157fcc8b06a7b502', notice)
+
+    def test_the_window_is_inert_without_the_loader_s_properties(self):
+        """An old boot loader image gives none of the new /chosen properties: every path the patches add returns early."""
+        init = stitched(NUMBERS[:5])[Path('osfmk/arm64/arm_vm_init.c')]
+        self.assertIn('SecureDTGetProperty(chosen, "darwinboot-memory-excluded", (void const **)&pairs, &pairs_size) != kSuccess ||\n'
+                      '\t    pairs_size < 2 * sizeof(uint64_t)) {\n\t\treturn;', init)
+        self.assertIn('if (!wanted || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||', init)
+        self.assertIn('PE_parse_boot_argn("memory-outside", &wanted, sizeof(wanted));', init)
+        self.assertIn('high - low > ((pmap_paddr_t)4 << 30)', init)
+        self.assertIn('sane_size = mem_size - (avail_start - gPhysBase) - arm_vm_excluded_size;', init)
+        self.assertIn('max_mem = mem_size - arm_vm_excluded_size;', init)
+
+
+
+class RecipeTests(unittest.TestCase):
+    """With --xnu and --recipes: the files of 0136 and 0137 compile with the kernel's own flags (a finished build's)."""
+    tree = None
+    recipes = None
+
+    def setUp(self):
+        if not (self.tree and self.recipes):
+            self.skipTest('needs --xnu and --recipes')
+        self.out = tempfile.TemporaryDirectory(prefix='k27-memory-recipe-')
+        self.addCleanup(self.out.cleanup)
+
+    def compile(self, source, recipe_of):
+        recipe = self.recipes / recipe_of
+        if not recipe.is_file():
+            self.skipTest(f'{recipe_of} is not among the recipes')
+        data, _ = json.JSONDecoder().raw_decode(recipe.read_text())
+        rel = Path(recipe_of.replace('/DEVELOPMENT/', '/')).with_suffix('').with_suffix('.c')
+        root = data['file'][:-len(str(rel))]                       # the build's xnu tree
+        assert data['file'].endswith(str(rel)), data['file']
+        output = Path(self.out.name) / (source.name + '.o')
+        arguments, it = [], iter(data['arguments'])
+        for argument in it:
+            if argument == '-o':
+                next(it)
+                arguments += ['-o', str(output)]
+            elif argument.startswith(root):
+                path = self.tree / argument[len(root):]
+                arguments.append(str(self.tree / source) if path == self.tree / rel else str(path))
+            else:
+                arguments.append(argument)
+        result = subprocess.run(arguments, cwd=data['directory'] if Path(data['directory']).is_dir() else self.tree,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr[-4000:])
+        self.assertTrue(output.is_file() and output.stat().st_size > 0)
+
+    def test_the_hook_files_compile_with_the_kernel_s_flags(self):
+        for source, recipe in ((KPI_HEADER.with_suffix('.c'), 'osfmk/arm64/DEVELOPMENT/piano_pm.o.json'),
+                               (Path('osfmk/vm/vm_pageout.c'), 'osfmk/vm/DEVELOPMENT/vm_pageout.o.json'),
+                               (Path('osfmk/vm/vm_fault.c'), 'osfmk/vm/DEVELOPMENT/vm_fault.o.json'),
+                               (Path('osfmk/vm/vm_compressor.c'), 'osfmk/vm/DEVELOPMENT/vm_compressor.o.json'),
+                               (Path('bsd/dev/arm64/sysctl.c'), 'bsd/DEVELOPMENT/sysctl.o.json')):
+            with self.subTest(source=str(source)):
+                self.compile(source, recipe)
+
+
+IMPORTER = r"""
+#include <mach/kern_return.h>
+#include <mach/vm_types.h>
+#include <stdbool.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+bool piano_ram_page_managed(ppnum_t pn);
+kern_return_t piano_vm_pressure_register(void (*fn)(void *, uint32_t, uint32_t), void *ref);
+kern_return_t piano_vm_pressure_unregister(void (*fn)(void *, uint32_t, uint32_t), void *ref);
+#ifdef __cplusplus
+}
+#endif
+/* What a driver's source does: nothing but name the KPI, so the object imports exactly those symbols. */
+static void handler(void *ref, uint32_t reasons, uint32_t level) { (void)ref; (void)reasons; (void)level; }
+bool driver_page_ok(ppnum_t pn) { return piano_ram_page_managed(pn); }
+int driver_start(void) { return (int)piano_vm_pressure_register(handler, 0); }
+int driver_stop(void) { return (int)piano_vm_pressure_unregister(handler, 0); }
+"""
+KPI_SYMBOLS = ('_piano_ram_page_managed', '_piano_vm_pressure_register', '_piano_vm_pressure_unregister')
+
+
+class KernelImportTests(unittest.TestCase):
+    """With --kernel (a linked k27 kernel through 0137): the KPI is in the kernel and a driver's imports resolve."""
+
+    def setUp(self):
+        if not self.kernel:
+            self.skipTest('needs --kernel')
+        self.out = tempfile.TemporaryDirectory(prefix='k27-memory-imports-')
+        self.addCleanup(self.out.cleanup)
+
+    def importer(self, name, source):
+        objects = Path(self.out.name)
+        (objects / f'{name}.cpp').write_text(source)
+        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', '-c',
+                        str(objects / f'{name}.cpp'), '-I', str(self.stubs), '-o', str(objects / f'{name}.o')], check=True)
+        (objects / f'{name}.json').write_text(json.dumps([str(objects / f'{name}.o')]))
+        return objects / f'{name}.json'
+
+    def check(self, listing):
+        return subprocess.run([sys.executable, REPO / 'tooling/k27/check-kext-imports.py', str(listing), self.kernel],
+                              capture_output=True, text=True)
+
+    def test_the_kpi_is_defined_and_a_driver_s_imports_resolve(self):
+        spec = importlib.util.spec_from_file_location('check_kext_imports', REPO / 'tooling/k27/check-kext-imports.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        defined = {name for name, kind, _ in module.symbols(self.kernel.read_bytes())
+                   if not kind & module.N_STAB and kind & module.N_TYPE == module.N_SECT}
+        for symbol in KPI_SYMBOLS:
+            self.assertIn(symbol, defined)
+        result = self.check(self.importer('driver', IMPORTER))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r'check-kext-imports: 3 imports from the kernel, 0 from the libraries'
+                                        r' \(none\), 0 unresolved')
+        result = self.check(self.importer('bogus', IMPORTER.replace('piano_ram_page_managed', 'piano_ram_page_unmanaged')))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('unresolved _piano_ram_page_unmanaged', result.stdout)      # the check still sees a missing KPI
+
+    kernel = None
+    stubs = None
+
+
+def apply_series(xnu, destination):
+    """A scratch clone of the XNU tree with k27 0130-0137 applied in order as the kernel build applies them."""
+    subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', str(xnu), str(destination)],
+                   check=True, env=GIT_ENV, capture_output=True, text=True)
+    subprocess.run([*GIT, '-C', str(destination), 'checkout', '-q', '--detach', 'HEAD'], check=True,
+                   env=GIT_ENV, capture_output=True, text=True)
+    for number in NUMBERS:
+        result = subprocess.run([*GIT, '-C', str(destination), 'am', '-q', '--committer-date-is-author-date',
+                                 '--whitespace=nowarn', str(patch(number))], env=GIT_ENV, capture_output=True, text=True)
+        if result.returncode:
+            raise AssertionError(f'k27 {number} does not apply: {result.stderr.strip()}')
+    return subprocess.check_output([*GIT, '-C', str(destination), 'log', '--format=%an %s', '-8'], env=GIT_ENV, text=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('xnu', type=Path, nargs='?', help='read-only XNU source through k27 0129')
+    parser.add_argument('--recipes', type=Path, help='obj/DEVELOPMENT_ARM64_BCM2837 of a finished standalone build')
+    parser.add_argument('--kernel', type=Path, help='a linked k27 kernel (through 0137): its KPI symbols and imports')
+    parser.add_argument('--sanitize', action='store_true', help='build the host harnesses with ASan and UBSan')
+    args = parser.parse_args()
+    sanitizers = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'] if args.sanitize else []
+    with tempfile.TemporaryDirectory(prefix='k27-memory-kernel-') as scratch:
+        workspace = Path(scratch)
+        files = stitched(NUMBERS)
+        if args.xnu:
+            tree = workspace / 'xnu'
+            log = apply_series(args.xnu.resolve(strict=True), tree)
+            print(log.strip())
+            assert [line.split()[1:3] for line in log.strip().splitlines()[:5]] == [
+                ['k27', n] for n in NUMBERS[:5]]
+            files = {name: (tree / name).read_text() for name in files}
+            RecipeTests.tree = tree
+            RecipeTests.recipes = args.recipes.resolve(strict=True) if args.recipes else None
+        KernelImportTests.kernel = args.kernel.resolve(strict=True) if args.kernel else None
+        BootstrapTableTests.pages = int(re.search(r'#define BOOTSTRAP_TABLE_SIZE \(ARM_PGBYTES \* (\d+)\)',
+                                                  files[Path('osfmk/arm/pmap/pmap.h')]).group(1))
+        include = workspace / 'include'
+        for name, text in MACH_STUBS.items():
+            (include / name).parent.mkdir(parents=True, exist_ok=True)
+            (include / name).write_text(text)
+        (include / KPI_HEADER.name).write_text(files[KPI_HEADER])
+        KernelImportTests.stubs = include
+        (workspace / 'slots.c').write_text(SLOTS_HARNESS)
+        KpiTests.files = files
+        KpiTests.executable = compile(workspace / 'slots.c', '-I', str(include), sanitizers=sanitizers)
+        (workspace / 'cxx.cpp').write_text('#include "piano_vm_kpi.h"\n' + SLOTS_HARNESS.replace('main(void)', 'main()'))
+        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', '-fsyntax-only',
+                        '-I', str(include), str(workspace / 'cxx.cpp')], check=True)
+        suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in
+                                   (BootstrapTableTests, KpiTests, GpuTierWcRetiredTests, SeriesTests, RecipeTests,
+                                    KernelImportTests))
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        sys.exit(0 if result.wasSuccessful() else 1)
+
+
+if __name__ == '__main__':
+    main()
