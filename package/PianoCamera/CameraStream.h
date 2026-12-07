@@ -3,7 +3,7 @@
 // into one physically contiguous buffer, a bounded number of them, one frame's statistics logged, everything down again in
 // reverse. No ISP. Portable over level 2's ops class O (CameraPower.h), which adds for this level:
 //   int mmBus(bool on);                          MM1 (the camera NoC) through the shared multimedia votes (PianoMmVotes.h)
-//   bool dmaAlloc(uint64_t bytes, bool tables, Dma &d);  void dmaFree(Dma &d);   the frame buffer (and the window's table pages)
+//   bool dmaAlloc(uint64_t bytes, bool tables, Dma &d);  void dmaFree(Dma &d, bool reusable);   the frame buffer and table pages
 //   void cacheClean(const void *p, uint64_t n);  void cacheInvalidate(const void *p, uint64_t n);   to/from the point of coherency
 //   uint64_t nowUs();
 // Every store goes through put()/putQuiet(), which refuse an address outside level 3's allowlist (writable(): GCC's camera HF AXI
@@ -402,6 +402,11 @@ struct StreamResult {
   uint16_t burstReg = 0;            // the register a failed run started at, or the one that read back otherwise
   uint8_t burstWrote = 0, burstRead = 0;
 };
+
+inline bool pixelModeFailed(const StreamResult &r, bool produced)
+{
+  return r.pix && !r.ok && !produced && r.failure != StreamFailure::memory;
+}
 
 // The pixel path's branches in their enable order: the full CSID's two, the TFE's six (pix::TfeFacts), then the other two TFEs'
 // CAMNOC branches (the reference enables all three; ours are not waited on).
@@ -2063,7 +2068,7 @@ class Stream {
     s.end();   // level 2's power-down: the sensor, its bus, TITAN_TOP collapsed, the MCLK, the rails, GCC, CAMCC's domains
     if (u_.dma) {
       if ((!wmEver_ || r_.wmStopped) && ifeLiteOff && pixOff && !u_.route) {
-        ops.dmaFree(d_);
+        ops.dmaFree(d_, r_.failure != StreamFailure::memory);
         u_.dma = false;
         r_.bufferFreed = true;
       } else {

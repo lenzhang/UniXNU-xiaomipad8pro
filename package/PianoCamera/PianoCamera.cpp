@@ -1012,11 +1012,12 @@ class Ops {
            (unsigned long long)backing.pa, (unsigned long long)backing.tablePa);
     return dmaLease.take(bytes, tables, d);
   }
-  void dmaFree(Dma &d)
+  void dmaFree(Dma &d, bool reusable)
   {
     uint64_t deadline = mach_absolute_time();
-    if (keepIdleDma) clock_interval_to_deadline(30000, kMillisecondScale, &deadline);
-    if (dmaLease.giveBack(d, deadline) && !keepIdleDma) reapDma(deadline);
+    const bool retainIdle = keepIdleDma && reusable;
+    if (retainIdle) clock_interval_to_deadline(30000, kMillisecondScale, &deadline);
+    if (dmaLease.giveBack(d, deadline) && !retainIdle) reapDma(deadline);
   }
   static void cacheLines(const void *p, uint64_t n)
   {
@@ -1713,9 +1714,8 @@ void PianoCamera::serveLive(uint32_t sensor)
   if (!gLiveStatus.cleanOff || gLiveStatus.guardFault || gLiveStatus.smmuFault) gHardwareUnsafe = true;
   const bool fastFell = result && result->burstFallback;
   if (fastFell) __atomic_store_n(&gFastFellBack, 1u, __ATOMIC_RELAXED);
-  // A pixel-path stream that failed without ever producing a frame: this boot goes on with the RAW path (LiveMode answers 0 from
-  // now on; the provider restarts itself to advertise the RAW formats).
-  const bool pixFell = result && result->pix && !result->ok && !gLiveStatus.produced && !gPixFailed;
+  // A pixel-path failure before its first frame switches the boot to RAW. A frame allocation failure can be retried.
+  const bool pixFell = result && !gPixFailed && pixelModeFailed(*result, gLiveStatus.produced != 0);
   if (pixFell) gPixFailed = true;
   note("abi2 live stopped sensor=%u state=%u clean=%u guard=%u smmu=%#x frames=%llu drops=%llu paced=%llu ae=%u failedStep=%d",
        sensor, gLiveStatus.state, gLiveStatus.cleanOff, gLiveStatus.guardFault, gLiveStatus.smmuFault,

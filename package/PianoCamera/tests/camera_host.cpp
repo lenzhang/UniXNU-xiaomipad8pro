@@ -1396,10 +1396,11 @@ struct TestOps {
   }
   uint32_t invalidDmaOffset = UINT32_MAX;
   uint64_t dmaPage(const Dma &d, uint32_t off) const { return off == invalidDmaOffset ? 0 : d.pa + off; }
-  void dmaFree(Dma &d)
+  void dmaFree(Dma &d, bool reusable)
   {
     if (dmaReserve.ready()) {
-      CHECK(dmaReserve.giveBack(d));
+      CHECK(dmaReserve.giveBack(d, reusable ? 0 : 1));
+      if (!reusable && dmaReserve.expire(1).cookie) ++b.frees;
       return;
     }
     ++b.frees;
@@ -3749,16 +3750,26 @@ static void testStartUnwind()
   }
   {
     L3Rig missing;
+    missing.ops.reserveDma();
     missing.ops.invalidDmaOffset = kIovaBlockBytes + iova::kPageBytes;
     const auto result = missing.run(Sensor::front);
     CHECK(result.failure == StreamFailure::memory && result.cleanOff && result.bufferFreed);
-    CHECK(missing.b.allocs == 1 && missing.b.frees == 1 && !missing.b.smmuStores && missing.b.violations.empty());
+    CHECK(missing.b.allocs == 1 && missing.b.frees == 1 && !missing.ops.dmaReserve.ready());
+    CHECK(!missing.b.smmuStores && missing.b.violations.empty());
   }
+  StreamResult early;
+  early.pix = true;
+  early.failure = StreamFailure::memory;
+  CHECK(!pixelModeFailed(early, false));
+  early.failure = StreamFailure::csidReset;
+  CHECK(pixelModeFailed(early, false) && !pixelModeFailed(early, true));
   {
     L3Rig changed;
     changed.ops.stepHook = [&](int step) {
       if (step != kStepL3Memory) return;
-      for (unsigned slot : {changed.plan.slot, changed.plan.slot + 1}) {
+      const RoutePlan old = planRoute(kSmmuBytes, kDramTop, [&](uint32_t off) { return changed.b.v(kSmmu + off); });
+      CHECK(old.route == Route::window);
+      for (unsigned slot : {old.slot, old.slot + 1}) {
         changed.b.r[kSmmu + iova::smrOffset(slot)] = 0x80000000u | kCamStream;
         changed.b.r[kSmmu + iova::s2crOffset(slot)] = kS2crFault;
       }
