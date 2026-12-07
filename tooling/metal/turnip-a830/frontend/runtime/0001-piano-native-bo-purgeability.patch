@@ -12,7 +12,7 @@ SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 @@ -1091,8 +1091,15 @@
      }
  }
- 
+
 +#[used]
 +#[unsafe(no_mangle)]
 +pub static nmb_piano_purgeable_abi_3: u8 = 3;
@@ -56,7 +56,7 @@ SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +        }
 +        Some(purge)
      }
- 
+
      /// Log each `VkDeviceMemory` allocated, imported or freed from now on to `log`
 @@ -1584,7 +1610,8 @@
          }
@@ -116,7 +116,7 @@ SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 @@ -1016,6 +1016,26 @@
          &self.0
      }
- 
+
 +    pub(super) fn piano_purgeable(
 +        &self,
 +        placement: &super::memory::Placement,
@@ -163,7 +163,7 @@ SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +++ b/crates/metal2vulkan-runtime/src/buffer.rs
 @@ -21,7 +21,7 @@
  //! ([`Bytes::Heap`]), so it has no `VkBuffer`, memory or address range of its own.
- 
+
  use super::address::{AddressPlacement, GpuAddress, Held, KeptToken, Place, RangeToken};
 -use super::attributes::ResourceAttributes;
 +use super::attributes::{PurgeableState, ResourceAttributes};
@@ -183,7 +183,7 @@ SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 @@ -3091,6 +3092,17 @@
          WeakBuffer(Arc::downgrade(&self.0))
      }
- 
+
 +
 +    pub(super) fn piano_purgeable(&self, state: PurgeableState) -> Result<Option<PurgeableState>, Error> {
 +        let Bytes::Own(OwnBytes { lie: Lie::Fixed(fixed), .. }) = &self.0.bytes else {

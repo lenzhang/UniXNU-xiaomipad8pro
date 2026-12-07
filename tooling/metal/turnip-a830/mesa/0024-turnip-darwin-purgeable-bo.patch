@@ -13,7 +13,7 @@ SPDX-License-Identifier: MIT
 @@ -1849,6 +1849,11 @@
        device->memory.type_count++;
     }
- 
+
 +#ifdef TU_HAS_DARWIN
 +   /* Private Metal storage avoids a CPU lease on native unified memory. */
 +   if (tu_darwin_purgeable_available())
@@ -50,7 +50,7 @@ SPDX-License-Identifier: MIT
 +++ b/src/freedreno/vulkan/tu_knl.h
 @@ -312,6 +312,9 @@
  tu_drm_device_finish(struct tu_device *dev);
- 
+
  #ifdef TU_HAS_DARWIN
 +bool tu_darwin_purgeable_available();
 +VKAPI_ATTR uint32_t VKAPI_CALL tu_piano_set_memory_purgeable(VkDevice, VkDeviceMemory, uint32_t);
@@ -72,7 +72,7 @@ SPDX-License-Identifier: MIT
 +   return !dw.virtgpu && dw.conn && dw.params.abi_version == NativeAdrenoAbiVersion &&
 +          (dw.params.flags & NativeAdrenoParamsPurgeable);
 +}
- 
+
  /* Preserve the native handle, CPU view and IOVA until the captured ring fence
   * actually completed. An unrelated later submission never extends this lease.
 @@ -207,6 +215,7 @@
@@ -86,7 +86,7 @@ SPDX-License-Identifier: MIT
 @@ -682,25 +691,49 @@
     mtx_unlock(&dev->vma_mutex);
  }
- 
+
 -/* Hands the CPU lease, the kernel allocation and the GPU range of a BO back. VK_NOT_READY: the kernel still holds it (retry later);
 - * anything else is final (an unexpected kernel status loses the device). Called under retire->lock. */
 +static VkResult
@@ -149,7 +149,7 @@ SPDX-License-Identifier: MIT
     kern_return_t kr = dw_call(NativeAdrenoMethodBoFree, &release, sizeof(release), NULL, 0);
     if (kr == kIOReturnBusy)
 @@ -819,7 +852,7 @@
- 
+
  /* Called under retire->lock with a BO whose fence completed. True: the cache took it whole. */
  static bool
 -darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, const struct darwin_retired_bo *bo)
@@ -182,7 +182,7 @@ SPDX-License-Identifier: MIT
     if (retire->cs_count == retire->cs_capacity) {
        const unsigned capacity = retire->cs_capacity ? retire->cs_capacity * 2 : 64;
 @@ -991,7 +1032,7 @@
- 
+
  /* The most recently cached BO of a class (its pages are the warmest). A BO the caller needs zeroed must have a CPU view to zero it by. */
  static bool
 -darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping, struct darwin_cached_bo *out)
@@ -251,7 +251,7 @@ SPDX-License-Identifier: MIT
 @@ -2051,6 +2103,25 @@
     return VK_SUCCESS;
  }
- 
+
 +/* Private entry point used by the Metal runtime for an exclusive, un-CPU-mapped VkDeviceMemory. */
 +VKAPI_ATTR uint32_t VKAPI_CALL
 +tu_piano_set_memory_purgeable(VkDevice device_handle, VkDeviceMemory memory_handle, uint32_t state)
