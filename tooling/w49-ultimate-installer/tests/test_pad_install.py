@@ -245,6 +245,7 @@ sys.stdout.buffer.write(raw[12:12+size])
             argv = ["pad_install.py", "verify-gui", "--pad", self.pad, *map(str, args)]
         out = io.StringIO()
         base = time.monotonic()
+        self.clock_base = base  # Frozen start of the pad_gui_alive virtual clock (base + recorded sleeps).
         self.gui_sleeps = []
         clocks = []
         for module in ("pad_install", "pad_userland"):
@@ -1121,6 +1122,7 @@ finally:
         self.assertFalse(list(self.locks.iterdir()))
 
     def test_gui_uses_grace_when_late_userland_leaves_too_little_time_to_check_stability(self):
+        import pad_gui_alive
         self.setup_image()
 
         def verify_after_userland(*args):
@@ -1128,11 +1130,27 @@ finally:
             self.gui_sleeps.append(175)
             return result
 
-        with patch("pad_install.verify_live", side_effect=verify_after_userland):
+        decisions = []
+        real_log = Install.log
+        def log(self, message):
+            if "GUI verified" in message:
+                decisions.append(pad_gui_alive.monotonic())
+            return real_log(self, message)
+
+        with patch("pad_install.verify_live", side_effect=verify_after_userland), patch.object(Install, "log", log):
             rc, output = self.run_tool("--rollback-on-fail")
         self.assertEqual(rc, 0, output)
         self.assertIn("Boot 1: PASS", output)
-        self.assertEqual(sum(self.gui_sleeps), 235)
+        self.assertIn("GUI verified: WindowServer PID 420 stable for", output)
+        self.assertEqual(self.gui_sleeps[0], 175)
+        # The grace path is decided on the frozen virtual clock, not on summed sleeps. CI run 47838661020
+        # leaked real scheduling into the fake probes: a saturated runner pushed a probe into the backoff
+        # retry, which recorded an extra pause and made the exact 235 s sum jitter (245 != 235).
+        self.assertEqual(len(decisions), 1)
+        # The stability check completes only after the userland's 175 s plus a full 60 s window, i.e. past
+        # the 180 s primary deadline, and still inside the grace window.
+        self.assertGreaterEqual(decisions[0], self.clock_base + 175 + pad_gui_alive.STABLE_SECONDS)
+        self.assertLess(decisions[0], self.clock_base + pad_gui_alive.GUI_TIMEOUT + pad_gui_alive.GUI_GRACE)
 
     def test_gui_unknown_after_observed_pid_is_not_a_disappearance(self):
         self.setup_image()
