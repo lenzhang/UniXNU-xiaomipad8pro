@@ -13,6 +13,13 @@ namespace pianovideo
 namespace session
 {
 constexpr uint32_t kArenaBase = kIovaBase + kUcRegionBytes;
+constexpr uint32_t kArenaGranule = 2 * 1024 * 1024;
+constexpr uint32_t kArenaIovaBytes = kIovaLimit - kArenaBase;
+constexpr bool arenaRange(uint32_t base, uint32_t bytes)
+{
+  return bytes && (bytes % kArenaGranule == 0) && (base % kArenaGranule == 0) &&
+         base >= kArenaBase && base < kIovaLimit && bytes <= kIovaLimit - base;
+}
 constexpr uint32_t kAvcArenaBytes = 256 * 1024 * 1024, kArenaBytes = 768 * 1024 * 1024;
 constexpr uint32_t kWideReservationBytes = 684u * 1024 * 1024;
 constexpr unsigned kArenaPages = kArenaBytes / 4096, kMaxN = 64, kSlots = 141;
@@ -32,12 +39,14 @@ constexpr uint32_t scratchBytes(unsigned i, unsigned n)
 struct Buffer {
   uint32_t type = 0, index = 0, off = 0, capacity = 0, size = 0, port = 0;
   bool queued = false, pendingRelease = false, readonly = false, released = false;
-  uint32_t iova() const { return kArenaBase + off; }
+  uint32_t base = kArenaBase;
+  uint32_t iova() const { return base + off; }
 };
 struct Layout {
   Buffer buf[kSlots] = {};
   unsigned used = 0;
   uint32_t bytes = 0;
+  uint32_t base = kArenaBase;
   bool general = false;
   bool hevc = false;
   bool vp9 = false;
@@ -57,6 +66,12 @@ struct Layout {
     // allocation for an admitted 1080p session. L3 coverage needs 2 MiB units.
     const uint64_t span = (uint64_t(bytes) + 0x1fffff) & ~0x1fffffull;
     return bytes && span <= kArenaBytes ? uint32_t(span) : 0;
+  }
+  bool place(uint32_t start) {
+    if (!arenaRange(start, arenaBytes())) return false;
+    base = start;
+    for (unsigned i = 0; i < used; ++i) buf[i].base = start;
+    return true;
   }
   unsigned scratchCount() const { return vp9 ? Vp9Geometry::ScratchCount : av1 ? Av1Geometry::ScratchCount : hevc ? HevcGeometry::ScratchCount : general ? AvcGeometry::ScratchCount : 5; }
   unsigned maxN() const { return vp9 ? Vp9Geometry::MaxN : av1 ? Av1Geometry::MaxN : hevc ? HevcGeometry::MaxN : avcWide ? kWideAvcMaxN : general ? AvcGeometry::MaxN : kMaxN; }
@@ -89,6 +104,7 @@ struct Layout {
     b.capacity = capacity;
     b.size = capacity;
     b.port = port;
+    b.base = base;
     bytes = uint32_t(end);
     return true;
   }

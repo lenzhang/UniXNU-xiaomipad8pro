@@ -91,7 +91,7 @@ static void invalidTableRangeTest() {
 static void verifyArena(const Layout &l) {
   const unsigned pageCount = l.arenaBytes() / 4096;
   const unsigned tableCount = vsmmu::sessionTablePages(l.arenaBytes());
-  CHECK(tableCount == 4 + (l.hevc || l.avcWide ? (l.bytes + 2097151) / 2097152 : 128));
+  CHECK(tableCount == vsmmu::kArenaTableStart + (l.hevc || l.avcWide ? (l.bytes + 2097151) / 2097152 : 128));
   std::vector<uint64_t> words(tableCount * 512), pages(pageCount), uc(vsmmu::kUcPages);
   for (unsigned i = 0; i < pages.size(); ++i)
     pages[i] = kXnuDramBase + 0x100000000ull + uint64_t((i * 149u) % pageCount) * 4096;
@@ -111,11 +111,11 @@ static void verifyArena(const Layout &l) {
   CHECK(!vsmmu::walk(t, kArenaBase + l.arenaBytes()));
   CHECK(!vsmmu::walk(t, 0xc0000000));
   // Every dynamic L3 page is backed by exactly the expected table page.
-  for (unsigned i = 0; i < tableCount - 4; ++i)
-    CHECK(words[512 + ((kArenaBase >> 21) & 511u) + i] == vsmmu::tableDesc(t.pa + (4 + i) * 4096));
+  for (unsigned i = 0; i < tableCount - vsmmu::kArenaTableStart; ++i)
+    CHECK(words[512 + ((kArenaBase >> 21) & 511u) + i] == vsmmu::tableDesc(t.pa + (vsmmu::kArenaTableStart + i) * 4096));
   CHECK(!buildArena(t, l, nullptr));
   const unsigned savedCount = t.pageCount;
-  t.pageCount = savedCount + 1;
+  t.pageCount = savedCount - 1;
   CHECK(!buildArena(t, l, pages.data()));
   t.pageCount = savedCount;
   const unsigned last = (l.buf[l.used - 1].off + l.buf[l.used - 1].capacity - 1) / 4096;
@@ -210,7 +210,7 @@ static void mixedPageTableTest() {
     CHECK(vsmmu::walk(t, b.iova() + b.size - 1) == pages[(b.off + b.size - 1) / 4096] + (b.size - 1) % 4096);
   }
   for (unsigned i = 0; i < count; ++i)
-    CHECK(words[vsmmu::kTablePages * 512 + i] == (layout.mapped(i) ? vsmmu::pageDesc(pages[i]) : 0));
+    CHECK(words[vsmmu::arenaLeaf(kArenaBase) + i] == (layout.mapped(i) ? vsmmu::pageDesc(pages[i]) : 0));
   CHECK(!vsmmu::walk(t, kArenaBase + bytes));
   // One firmware page anywhere in the reservation refuses the whole build.
   const unsigned at = lowPages + 1000;
@@ -253,12 +253,45 @@ static void mixedPageTableTest() {
   CHECK(pattern && !strcmp(pattern, "alias-pattern") && failedPage == 1);
   CHECK(syncs == 2 && alias[0] == 0 && alias[512] == 0);
 }
+static void wideIovaTest() {
+  Layout first, second;
+  CHECK(first.initHevc(3840, 2176, 10) && second.initHevc(3840, 2176, 10));
+  ArenaIova iova;
+  CHECK(first.place(iova.take(first.arenaBytes())) && first.base == kArenaBase);
+  CHECK(second.place(iova.take(second.arenaBytes())) && second.base == first.base + first.arenaBytes());
+  CHECK(second.base < 0xc0000000 && second.base + second.arenaBytes() > 0xc0000000);
+  CHECK(iova.take(first.arenaBytes()) == 0);
+  CHECK(!iova.release(second.base + kArenaGranule, second.arenaBytes() - kArenaGranule));
+  CHECK(!second.place(uint32_t(kIovaLimit) - kArenaGranule));
+  std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), uc(vsmmu::kUcPages);
+  std::vector<uint64_t> firstPa(first.arenaBytes() / 4096), secondPa(second.arenaBytes() / 4096);
+  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kWin + i * 4096ull;
+  for (unsigned i = 0; i < firstPa.size(); ++i) firstPa[i] = kWin + 0x40000000 + 8192ull * i;
+  for (unsigned i = 0; i < secondPa.size(); ++i) secondPa[i] = kWin + 0x40001000 + 8192ull * i;
+  vsmmu::Tables t{words.data(), kWin + 0x2000000, vsmmu::kMaxSessionTablePages};
+  CHECK(vsmmu::build(t, uc.data(), uc.size(), kWin + 0x3000000));
+  CHECK(buildArena(t, first, firstPa.data()) && buildArena(t, second, secondPa.data()));
+  const auto walk = [&](const Layout &layout, const std::vector<uint64_t> &pa) {
+    for (unsigned i = 0; i < pa.size(); ++i)
+      CHECK(vsmmu::walk(t, layout.base + 4096 * i) == (layout.mapped(i) ? pa[i] : 0));
+  };
+  walk(first, firstPa);
+  walk(second, secondPa);
+  CHECK(!vsmmu::walk(t, second.base + second.arenaBytes()) && !vsmmu::walk(t, kIovaLimit));
+  CHECK(unmapArena(t, first.base, first.arenaBytes()) && iova.release(first.base, first.arenaBytes()));
+  for (unsigned i = 0; i < firstPa.size(); ++i)
+    CHECK(!vsmmu::walk(t, first.base + i * 4096));
+  CHECK(vsmmu::walk(t, kIovaBase) == uc[0]);
+  walk(second, secondPa);
+  CHECK(iova.take(first.arenaBytes()) == first.base);
+}
+
 static void hevcTests() {
   CHECK(kAvcArenaBytes == 256 * 1024 * 1024 && kArenaBytes == 768 * 1024 * 1024);
-  CHECK(kArenaPages == 196608 && vsmmu::kSessionTablePages == 132 && vsmmu::kMaxSessionTablePages == 388);
-  CHECK(vsmmu::sessionTablePages(kAvcArenaBytes) == 132 && vsmmu::sessionTablePages(kArenaBytes) == 388);
+  CHECK(kArenaPages == 196608 && vsmmu::kSessionTablePages == 133 && vsmmu::kMaxSessionTablePages == 771);
+  CHECK(vsmmu::sessionTablePages(kAvcArenaBytes) == 133 && vsmmu::sessionTablePages(kArenaBytes) == 389);
   CHECK(!vsmmu::sessionTablePages(0) && !vsmmu::sessionTablePages(1));
-  CHECK(!vsmmu::sessionTablePages(kArenaBytes + 2 * 1024 * 1024) && !vsmmu::sessionTablePages(UINT32_MAX));
+  CHECK(!vsmmu::sessionTablePages(kArenaIovaBytes + kArenaGranule) && !vsmmu::sessionTablePages(UINT32_MAX));
   CHECK(kArenaBase + kArenaBytes == 0xb0400000);
   for (const auto &v : hevcVectors) {
     Layout l;
@@ -290,7 +323,7 @@ static void hevcTests() {
     CHECK(l.initHevc(1920,1088,depth));
     CHECK(l.bytes == (depth == 8 ? 154255360u : 196034560u));
     CHECK(l.arenaBytes() == (depth == 8 ? 155189248u : 197132288u));
-    CHECK(vsmmu::sessionTablePages(l.arenaBytes()) == (depth == 8 ? 78u : 98u));
+    CHECK(vsmmu::sessionTablePages(l.arenaBytes()) == (depth == 8 ? 79u : 99u));
     const unsigned span = l.arenaBytes();
     // PSC adoption changes geometry/payload sizes, never reserved capacities.
     CHECK(l.hevcGeometry.configure(1920,1080,depth));
@@ -577,6 +610,7 @@ int main() {
   invalidTableRangeTest();
   wideReservationTest();
   mixedPageTableTest();
+  wideIovaTest();
   CHECK(adoptedArenas > 0);   // the adopted low bank backed at least one arena
   std::printf("geometry: %s (%u failures, %u arenas also covered adopted region0 pages)\n", failures ? "FAIL" : "PASS", failures, adoptedArenas);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;

@@ -8,39 +8,84 @@ namespace pianovideo
 {
 namespace session
 {
+// First fit in 2 MiB blocks. A run can use consecutive blocks from both L2s.
+// Only the exact reservation can be released, after its DMA fence.
+struct ArenaIova {
+  uint16_t runs[kArenaIovaBytes / kArenaGranule] = {};
+  uint32_t take(uint32_t bytes)
+  {
+    if (!arenaRange(kArenaBase, bytes)) return 0;
+    const unsigned need = bytes / kArenaGranule;
+    unsigned start = 0, free = 0;
+    for (unsigned i = 0; i < sizeof runs / sizeof *runs;) {
+      if (runs[i]) {
+        i += runs[i];
+        start = i;
+        free = 0;
+      } else {
+        ++i;
+        if (++free == need) {
+          runs[start] = uint16_t(need);
+          return kArenaBase + start * kArenaGranule;
+        }
+      }
+    }
+    return 0;
+  }
+  bool release(uint32_t base, uint32_t bytes)
+  {
+    if (!arenaRange(base, bytes)) return false;
+    auto &run = runs[(base - kArenaBase) / kArenaGranule];
+    if (run != bytes / kArenaGranule) return false;
+    run = 0;
+    return true;
+  }
+};
+
+inline bool arenaTables(const vsmmu::Tables &t, uint32_t base, uint32_t bytes)
+{
+  const unsigned needed = vsmmu::sessionTablePages(bytes, base);
+  return needed && t.pageCount >= needed && vsmmu::validTableStorage(t);
+}
+
+inline uint64_t &arenaLink(vsmmu::Tables &t, uint32_t iova)
+{
+  return t.cpu[vsmmu::arenaL2(iova) * 512 + ((iova >> 21) & 511u)];
+}
+
 inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *pages, uint32_t backingBytes = 0)
 {
   const uint32_t arenaBytes = layout.arenaBytes();
   if (!backingBytes) backingBytes = arenaBytes;
-  const unsigned tablePages = vsmmu::sessionTablePages(backingBytes);
-  if (!vsmmu::validTableStorage(t) || !pages || !tablePages || t.pageCount != tablePages ||
+  const uint32_t base = layout.base;
+  if (!arenaTables(t, base, backingBytes) || !pages ||
       !arenaBytes || layout.bytes > arenaBytes || arenaBytes > backingBytes)
     return false;
-  const unsigned arenaTables = t.pageCount - vsmmu::kTablePages;
-  const unsigned arenaPages = arenaTables * 512;
-  uint64_t *l2 = t.cpu + 512;
-  static_assert(((kArenaBase >> 21) & 511u) + kArenaBytes / (2 * 1024 * 1024) <= 512, "arena fits one L2");
-  static_assert(vsmmu::kSessionTablePages == 4 + kAvcArenaBytes / (2 * 1024 * 1024), "AVC arena L3 table coverage");
-  static_assert(vsmmu::kMaxSessionTablePages == 4 + kArenaBytes / (2 * 1024 * 1024), "HEVC arena L3 table coverage");
+  const unsigned arenaPages = backingBytes / 4096;
   for (unsigned i = 0; i < arenaPages; ++i)
     if (layout.mapped(i) && !arenaPagePa(pages[i]))   // a page the kernel manages, wherever the probe put it (VideoHw.h)
       return false;
-  // A resident core keeps the UC mappings and L2 links. Each changed leaf
-  // either becomes invalid or maps the same reserved PA for that slot.
-  for (unsigned i = 0; i < arenaTables; ++i) {
-    auto &link = l2[((kArenaBase >> 21) & 511u) + i];
-    const uint64_t want = vsmmu::tableDesc(t.pa + (vsmmu::kTablePages + i) * 4096);
-    if (link != want) link = want;
-  }
+  const unsigned first = vsmmu::arenaLeaf(base);
   for (unsigned i = 0; i < arenaPages; ++i) {
-    auto &leaf = t.cpu[vsmmu::kTablePages * 512 + i];
-    const uint64_t want = layout.mapped(i) ? vsmmu::pageDesc(pages[i]) : 0;
-    if (leaf != want) leaf = want;
+    t.cpu[first + i] = layout.mapped(i) ? vsmmu::pageDesc(pages[i]) : 0;
   }
+  for (uint32_t off = 0; off < backingBytes; off += kArenaGranule)
+    arenaLink(t, base + off) = vsmmu::tableDesc(t.pa + uint64_t(vsmmu::arenaLeaf(base + off)) * 8);
   for (unsigned i = 0; i < arenaPages; ++i)
-    if (vsmmu::walk(t, kArenaBase + 4096 * i) != (layout.mapped(i) ? pages[i] : 0))
+    if (vsmmu::walk(t, base + 4096 * i) != (layout.mapped(i) ? pages[i] : 0))
       return false;
-  return vsmmu::walk(t, kArenaBase + 4096 * arenaPages) == 0;
+  return true;
+}
+
+inline bool unmapArena(vsmmu::Tables &t, uint32_t base, uint32_t bytes)
+{
+  if (!arenaTables(t, base, bytes)) return false;
+  for (uint32_t off = 0; off < bytes; off += kArenaGranule)
+    arenaLink(t, base + off) = 0;
+  const unsigned first = vsmmu::arenaLeaf(base);
+  for (unsigned i = 0; i < bytes / 4096; ++i)
+    t.cpu[first + i] = 0;
+  return true;
 }
 } // namespace session
 } // namespace pianovideo

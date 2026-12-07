@@ -61,22 +61,24 @@ inline DirectPlan directPlan(const DirectSurface &s, uint32_t stride, uint32_t s
 inline bool retargetRaw(vsmmu::Tables &t, const Layout &layout, const Buffer &b, const uint64_t *arenaPages,
                         const uint64_t *foreign, unsigned count, unsigned *firstLeaf = nullptr, unsigned *leaves = nullptr)
 {
-  if (!vsmmu::validTableStorage(t) || !arenaPages || b.type != Raw || (b.off & 4095) || !b.capacity ||
+  if (!arenaTables(t, layout.base, layout.arenaBytes()) || !arenaPages || b.base != layout.base ||
+      b.type != Raw || (b.off & 4095) || !b.capacity ||
       b.capacity > layout.arenaBytes() || b.off > layout.arenaBytes() - b.capacity)
     return false;
   const unsigned first = b.off / 4096, pages = unsigned((uint64_t(b.capacity) + 4095) / 4096);
-  if (count > pages || (count && !foreign) || uint64_t(vsmmu::kTablePages) * 512 + first + pages > uint64_t(t.pageCount) * 512)
+  const unsigned leafStart = vsmmu::arenaLeaf(b.iova());
+  if (count > pages || (count && !foreign))
     return false;
   for (unsigned i = 0; i < count; ++i)
     if (!arenaPagePa(foreign[i])) return false;
   for (unsigned i = count; i < pages; ++i)
     if (!arenaPagePa(arenaPages[first + i])) return false;
   for (unsigned i = 0; i < pages; ++i) {
-    auto &leaf = t.cpu[vsmmu::kTablePages * 512 + first + i];
+    auto &leaf = t.cpu[leafStart + i];
     const uint64_t want = vsmmu::pageDesc(i < count ? foreign[i] : arenaPages[first + i]);
     if (leaf != want) leaf = want;
   }
-  if (firstLeaf) *firstLeaf = vsmmu::kTablePages * 512 + first;
+  if (firstLeaf) *firstLeaf = leafStart;
   if (leaves) *leaves = pages;
   for (unsigned i = 0; i < pages; ++i)
     if (vsmmu::walk(t, b.iova() + 4096 * i) != (i < count ? foreign[i] : arenaPages[first + i])) return false;

@@ -23,7 +23,7 @@
 //     keeps the tables and UC memory. Unsupported reset words are never written back (docs/drivers/camera.md section 4.3).
 #pragma once
 #include <stdint.h>
-#include "VideoHw.h"
+#include "VideoBuffers.h"
 #include "../include/PianoRam.h"
 
 namespace pianovideo {
@@ -153,16 +153,19 @@ Plan plan(Read rd)
 // --------------------------------------------------------------------------------------------------------------- the table
 // Four 4 KiB pages, physically contiguous: L1, L2, then two L3 tables covering [kIovaBase, kIovaBase + 4 MiB).
 constexpr unsigned kTablePages = 4, kWindowPages = kUcRegionBytes / 4096, kUcPages = kUcBytes / 4096;
-constexpr unsigned kSessionTablePages = 132;
-constexpr unsigned kMaxSessionTablePages = 388;
-// The session aperture starts after the two UC L3 tables and must stay in
-// their L2. Zero rejects unsupported sizes before any table is allocated.
-constexpr unsigned sessionTablePages(uint32_t arenaBytes)
+// Session storage adds the second L2, then one L3 per 2 MiB IOVA block.
+// The L3 pages stay in IOVA order so one contiguous CPU write can retarget RAW
+// leaves even when a buffer crosses the L1 boundary.
+constexpr unsigned kArenaTableStart = kTablePages + 1;
+constexpr unsigned sessionTablePages(uint32_t bytes, uint32_t base = session::kArenaBase)
 {
-  return !arenaBytes || (arenaBytes & ((2 * 1024 * 1024) - 1)) ||
-    arenaBytes > (kMaxSessionTablePages - kTablePages) * (2 * 1024 * 1024) ? 0 :
-    kTablePages + arenaBytes / (2 * 1024 * 1024);
+  return session::arenaRange(base, bytes) ?
+    kArenaTableStart + (base - session::kArenaBase + bytes) / session::kArenaGranule : 0;
 }
+constexpr unsigned kSessionTablePages = sessionTablePages(session::kAvcArenaBytes);
+constexpr unsigned kMaxSessionTablePages = sessionTablePages(session::kArenaIovaBytes);
+constexpr unsigned arenaLeaf(uint32_t iova) { return kArenaTableStart * 512 + (iova - session::kArenaBase) / 4096; }
+constexpr unsigned arenaL2(uint32_t iova) { return (iova >> 30) == (kIovaBase >> 30) ? 1 : kTablePages; }
 static_assert(kWindowPages == 2 * 512, "two level-3 tables");
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
 constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShOuter = 2ull << 8, kApRw = 1ull << 6;
@@ -194,6 +197,8 @@ inline bool build(Tables &t, const uint64_t *pages, unsigned count, uint64_t scr
   for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
   uint64_t *l1 = t.cpu, *l2 = t.cpu + 512, *l3 = t.cpu + 1024;
   l1[kIovaBase >> 30] = tableDesc(t.pa + 4096);
+  if (t.pageCount > kArenaTableStart)
+    l1[(kIovaBase >> 30) + 1] = tableDesc(t.pa + kTablePages * 4096);
   const unsigned l2i = (kIovaBase >> 21) & 511u;
   l2[l2i] = tableDesc(t.pa + 2 * 4096);
   l2[l2i + 1] = tableDesc(t.pa + 3 * 4096);

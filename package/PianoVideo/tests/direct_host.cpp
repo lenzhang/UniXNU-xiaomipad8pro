@@ -113,7 +113,7 @@ static void retargetTests()
   foreign.back() = 0xe00000000ull - 4096;
   unsigned first = 0, leaves = 0;
   CHECK(retargetRaw(tables, layout, slot, pages.data(), foreign.data(), unsigned(foreign.size()), &first, &leaves));
-  CHECK(leaves == slotPages && first == vsmmu::kTablePages * 512 + slot.off / 4096);
+  CHECK(leaves == slotPages && first == vsmmu::arenaLeaf(slot.iova()));
   for (unsigned i = 0; i < slotPages; ++i)
     CHECK(vsmmu::walk(tables, slot.iova() + 4096 * i) == (i < foreign.size() ? foreign[i] : pages[slot.off / 4096 + i]));
   // Only this slot's leaves changed: its guard is still invalid, the neighbours still name the arena.
