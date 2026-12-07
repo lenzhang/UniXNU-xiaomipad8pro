@@ -131,7 +131,10 @@ python3 tooling/kc/kc_layout.py "$MAC17J" "$REFERENCE_KERNEL" --natives tooling/
 python3 tooling/kc/check-kc-output.py "$OUTPUT" "$DESCRIPTOR"
 ```
 
-The layout command writes matching linker flags and JSON with the SHA-256 of the base and reference kernel. The linker
+The layout command writes matching linker flags and JSON with the SHA-256 of the base and reference kernel. The
+reference sizes each segment with a 64 KiB margin; the kernel's `__TEXT_EXEC` also takes every page the kept kexts
+leave below `__KLD`, so a series that outgrew the reference and its margin still links (27.3: the 0065 reference has
+`__TEXT_EXEC` 0xabc000, main on 2026-12-08 0xad0000). The linker
 takes its top-level data starts from the base and linked kernel. It checks an explicit `KC_SEGADDRS_JSON` for matching starts.
 The standalone relink writes the pair in its build directory and supplies the shell file to the native XNU recipe.
 The 27.3 build record includes the hashes of the owned layout sources and keep list. Records from Phase 1 can still be
@@ -203,7 +206,9 @@ or binary metadata after compaction. [Synthetic linker tests](../tooling/kc/test
 
 The fixture comparator takes Apple bases, linked kernels, native descriptors and a legacy tree as read-only inputs. It stages
 just the legacy scripts and patch deltas, compares the linked collections and native symbol maps, and can compare the
-relink flags and the compacted 27.3 output. The flags and JSON addresses matched on both lines. Native class ABI checks
+relink flags and the compacted 27.3 output. The flags and JSON addresses matched on both lines, `__TEXT_EXEC` excepted
+since the owned planner lowers it to the kept kexts: the comparator requires every other flag and the JSON to match and
+the owned `__TEXT_EXEC` start to be at or below the legacy one. Native class ABI checks
 covered Audio2 on each line, the mac17j xHCI vtable and all three GOP display classes. The framebuffer header generated from
 vma2 had the same C++ declarations, slot numbers, diversities and instance size as the legacy header. Its introductory
 comments identify the new generator. [Fixture comparator](../tooling/kc/tests/compare-kc-fixtures.py)

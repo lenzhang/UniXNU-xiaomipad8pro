@@ -104,9 +104,16 @@ def compare_layout(args, root):
         (descriptors / f'{i}.json').symlink_to(path)
     run(root / 'k27/kc27-layout.py', args.base, args.reference, '--natives', descriptors, '--write', old_shell)
     run(TOOLS / 'kc_layout.py', args.base, args.reference, '--natives', descriptors, '--write', new_shell)
-    expected = subprocess.check_output(['bash', old_shell], text=True).split()
-    owned = subprocess.check_output(['bash', new_shell], text=True).split()
-    if expected != owned:
+    def without_text_start(shell):
+        # The owned planner also gives the kernel's __TEXT_EXEC the pages the kept kexts leave below the
+        # reference's estimate (kc_layout.py text_room); __KLD and every other address are the same.
+        flags = subprocess.check_output(['bash', shell], text=True).split()
+        text = next(flag for flag in flags if flag.startswith('-Wl,-segaddr,__TEXT_EXEC,'))
+        return [flag for flag in flags if not flag.startswith('-Wl,-segaddr,__TEXT_EXEC,')], int(text.rsplit(',', 1)[1], 16)
+
+    expected, legacy_text = without_text_start(old_shell)
+    owned, owned_text = without_text_start(new_shell)
+    if expected != owned or owned_text > legacy_text:
         raise ValueError(f'relink flags differ\nlegacy: {expected}\nowned: {owned}')
     old = json.loads(old_shell.with_suffix('.json').read_text())
     new = json.loads(new_shell.with_suffix('.json').read_text())

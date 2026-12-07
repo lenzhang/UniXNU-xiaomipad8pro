@@ -87,7 +87,8 @@ class Layout:
         starts = {name: self.apple[name][0] for name in ('__DATA_CONST', '__LASTDATA_CONST', '__KLD', '__LAST', '__LINKINFO')}
         starts['__TEXT'] = PAGE
         starts['__PRELINK_TEXT'] = self.top['__PRELINK_INFO'][0]
-        starts['__TEXT_EXEC'] = starts['__KLD'] - reserved['__TEXT_EXEC']
+        starts['__TEXT_EXEC'], reserved['__TEXT_EXEC'] = self.text_room(
+            starts['__KLD'], starts['__KLD'] - reserved['__TEXT_EXEC'], reserved['__TEXT_EXEC'])
         cursor = self.apple['__BOOTDATA'][1]
         for name in reversed(DATA_PARTS):
             cursor -= reserved[name]
@@ -96,6 +97,17 @@ class Layout:
         starts.update((name, marker + i * PAGE) for i, name in enumerate(MARKERS))
         self.check(starts, reserved, sizes)
         return starts
+
+    def text_room(self, kld, start, reserved):
+        """The reference kernel only estimates the series of the day. Pages the kept kexts leave below
+        the estimate go to the kernel's __TEXT_EXEC, which ends at __KLD either way, so a series that
+        outgrew reference + GROWTH still links (2026-12-08: 0xad0000 against 0xabc000 + 0x10000)."""
+        lowest = max([self.top['__TEXT_EXEC'][0],
+                      *(round_page(high) for low, high, kext in self.retained if low < kld)])
+        if start > lowest:
+            reserved += start - lowest
+            start = lowest
+        return start, reserved
 
     def linked(self, segments):
         sizes = {name: seg['size'] for name, seg in segments.items()}

@@ -116,11 +116,11 @@ def collection(two_pages=False, overlap=False):
     return data
 
 
-def replacement_kernel():
+def replacement_kernel(text=(0xe0000, PAGE)):
     data = bytearray(0x40000)
     layout = [
         ('__TEXT', 0x4000, PAGE), ('__DATA_CONST', 0x40000, PAGE), ('__LASTDATA_CONST', 0x54000, PAGE),
-        ('__TEXT_EXEC', 0xe0000, PAGE), ('__KLD', 0xf4000, PAGE), ('__LAST', 0xf8000, PAGE),
+        ('__TEXT_EXEC', *text), ('__KLD', 0xf4000, PAGE), ('__LAST', 0xf8000, PAGE),
         ('__KLDDATA', 0x21c000, PAGE), ('__DATA', 0x220000, PAGE), ('__BOOTDATA', 0x234000, PAGE),
         ('__PRELINK_DATA', 0x248000, 0), ('__LINKINFO', 0x280000, PAGE), ('__LINKEDIT', 0x284000, PAGE),
     ]
@@ -198,6 +198,24 @@ class OwnedKCTests(unittest.TestCase):
         flags = subprocess.check_output(['bash', shell], text=True)
         self.assertIn(f'-Wl,-segaddr,__TEXT,{BASE + PAGE:#x}', flags)
         self.assertIn(f'-Wl,-segaddr,__KLDDATA,{BASE + 0x21c000:#x}', flags)
+
+    def test_kernel_text_takes_the_pages_the_kept_kexts_leave_below_kld(self):
+        self.base.write_bytes(collection())  # AMFI's text ends at 0xb0000; __KLD is at 0xf4000
+        shell = self.root / 'segaddrs.sh'
+        result = self.run_tool('kc_layout.py', self.base, self.kernel, '--write', shell)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        flags = subprocess.check_output(['bash', shell], text=True)
+        # One page of reference text plus the margin plans 0xe0000; the pages below it were left unused.
+        self.assertIn(f'-Wl,-segaddr,__TEXT_EXEC,{BASE + 0xb0000:#x}', flags)
+        self.assertIn(f'-Wl,-segaddr,__KLD,{BASE + 0xf4000:#x}', flags)
+        self.assertEqual(json.loads(shell.with_suffix('.json').read_text())['DATA_START'], 0x21c000)
+        # 0x18000 of text outgrows reference + margin (0x14000): it overlaps __KLD from 0xe0000 and
+        # fits from 0xb0000. Nothing else about the linked kernel changes.
+        for start, fits in ((0xe0000, False), (0xb0000, True)):
+            self.kernel.write_bytes(replacement_kernel(text=(start, 0x18000)))
+            result = self.run_tool('kc_layout.py', self.base, self.kernel, '--check-linked')
+            self.assertEqual(result.returncode == 0, fits, result.stdout + result.stderr)
+            self.assertEqual('overlap __TEXT_EXEC / __KLD' in result.stdout, not fits, result.stdout)
 
     def test_xml_fixups_imports_and_native_placement(self):
         for two_pages in (False, True):
