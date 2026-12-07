@@ -10,15 +10,11 @@
     model = "Xiaomi Pad 8 Pro";
     compatible = "xiaomi,piano", "qcom,sm8750";
 
-    // XNU takes one contiguous DRAM range. DDR region 1 (0x880000000 + 6 GiB) and region 2 (0xa00000000 + 8 GiB) meet at
-    // 0xa00000000; above 0x8c0000000 there is no hole and no reserved-memory node up to 0xc00000000: 13 GiB, the size the
-    // k27 VM kernel already runs with (0051/0052). The lower 0x880000000 window has firmware holes at 0x8af6fd000,
-    // 0x8b5500000 and 0x8b7500000 (docs/hyp-evidence/memory-map-running-dt.txt).
-    // The run top 0xbffe00000 + 1 MiB is the panic region: make-piano-adt.py puts it in /pram and configs/k27-adt.toml's
-    // darwinboot-memory-size (13 GiB less 4 MiB) ends XNU's window below it at every kernel collection block offset. No
-    // reserved-memory node could own it, no DSP reaches above 4 GiB (PianoDspMemory.h's 32-bit DSP addresses), and the
-    // region0 pool runs (firmware/patches/darwinboot/region0-allow.json) are all below 4 GiB. DarwinBoot stages every
-    // payload inside the window (DarwinBoot.c Boot), so nothing firmware-side references the run tail either.
+    // Static legacy ADT identity only, not the runtime memory source. A 0006 DarwinBoot probes ABL's live /memory,
+    // /reserved-memory and /ddr-regions on every unit and replaces this row, /pram and the window request. An old FD uses
+    // this 16g-compatible 13 GiB hole-free run (0x8c0000000..0xc00000000) and its 13308 MiB request as the L2 fallback.
+    // The measured 16g region1 holes below 0x8c0000000 are documented in docs/hyp-evidence/memory-map-running-dt.txt;
+    // they are inputs to the live probe's excluded list, not constants in this DTS.
     memory@8c0000000 {
         device_type = "memory";
         reg = <0x8 0xc0000000 0x3 0x40000000>;

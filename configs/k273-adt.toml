@@ -13,8 +13,8 @@
 "packed_data_ramdisk" = true
 # No /arm-io/data-store natively: configs/k27-adt.toml's note.
 "persistent_data" = true
-# configs/k27-adt.toml's note: 13 GiB less 4 MiB (the /pram panic region 0xbffe00000 + 1 MiB stays above the window at any
-# kernel collection block offset), needs an FD with firmware/patches/darwinboot/0001.
+# Static legacy-L2 request, as configs/k27-adt.toml's expanded note: 13 GiB less 4 MiB, /pram 0xbffe00000. A 0006 FD probes
+# the live unit and overwrites it; an old FD uses this 16g-compatible path. It is not a SKU row or a new-FD maximum.
 "owned_memory_size" = "0x33fc00000"
 # The System volume of 27.3's OS image (141-22233-021.dmg, the profile's [root] os_volume_uuid), the OS window of the 27.3 root
 # image on linux_data (tooling/k273/make-root-image.sh). make-piano-adt.py --root-volume-uuid overrides it.

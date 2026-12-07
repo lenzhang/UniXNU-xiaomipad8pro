@@ -55,4 +55,5 @@ python3 -I Test/test-memory-plan-adt.py
 python3 -I Test/test-kernel-parser.py
 python3 -I Test/test-packed-ramdisk.py
 python3 -I "$D/tooling/adt/test-adt-memory-plan.py"
+python3 -I "$D/tooling/adt/test-check-memory-plan.py"
 echo "RESULT PASS"

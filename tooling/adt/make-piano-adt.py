@@ -10,12 +10,9 @@ RAM window).
                     [--ram 8g|12g|16g] [--bt-address-file FILE | --no-bt-address] [--hw-serial HEX]
                     [--wifi-address-file FILE | --no-wifi-address]
 
---ram: the RAM SKU of the unit (tooling/adt/ram_profiles.py, the table every number comes from; default 16g, else env PIANO_RAM_PROFILE).
-  16g is dts/piano.dts's own geometry (13 GiB run, window 13308 MiB, /pram 0xbffe00000) and the bytes are exactly the ones built
-  without the flag. 12g and 8g (never verified on a real unit) rewrite the compiled dtb's /memory reg to the SKU's run
-  0x8c0000000..DDR top by fdtput (the DTS file stays the 16 GB unit's: audit-ram16g-owners.py's digest of it stays valid), set
-  payload.dram_size to the same run, the window request to the table's (run less 4 MiB) and /pram to the run top less 2 MiB;
-  --ram-window still wins for the request. The DDR top is the unit's own: `ram_profiles.py --dt-reg` on Android without root.
+--ram selects only the legacy static ADT geometry (fixture compatibility; default 16g, else env PIANO_RAM_PROFILE). It does not
+select the memory a 0006 FD uses: the live FDT/UEFI probe replaces the static run, window request and /pram on every unit. The
+16g static values also remain the old-FD L2 fallback. --ram-window still wins for that static request.
 
 --data / --trust: the payload carries a Data seed / trust cache (their /chosen/memory-map slots).
 --addon: the payload carries Payloads/kernel.macho.gpuaddon (the /chosen/memory-map GpuAddon slot DarwinBoot fills): a RAM test image

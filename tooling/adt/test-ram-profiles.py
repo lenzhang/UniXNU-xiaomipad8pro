@@ -6,8 +6,8 @@ Hermetic (always): the rows reproduce today's 16 GB literals and the config file
 installer's window); each row's derived values satisfy the invariants the panic-region audit and DarwinBoot's own window
 functions state (WindowSize.h transcribed); detection maps a unit's DDR run top to a row and refuses what no row describes;
 the command line. With dtc and the research tree (tooling/adt/make-piano-adt.py's needs; skipped otherwise): the ADTs of
-the three SKUs for both identity tables: the default ADT and the --ram 16g ADT are byte-identical (and to main's script's,
-where `main` resolves), a 12g / 8g ADT differs from the 16g one in exactly /chosen dram-size, darwinboot-memory-size and
+the three SKUs for both identity tables: the default ADT and the --ram 16g ADT are byte-identical (and equal main's static bytes
+plus the universal memory-plan placeholders, where `main` resolves), a 12g / 8g ADT differs from the 16g one in exactly
 /pram reg, and check-ram-window.py, common.py and build-esp.py's argument line follow the table.
 """
 import hashlib
@@ -46,6 +46,7 @@ def load(name, path):
 
 ram = load('ram_profiles', TOOLS / 'ram_profiles.py')
 common = load('persist_common', DEVICE / 'tooling/persist/common.py')
+memory_adt = load('adt_memory_plan', TOOLS / 'adt_memory_plan.py')
 CHIP = ('--unique-chip-id', '47554e5941480001', '--data', '--trust', '--hw-serial', '00112233', '--clock-floor', '1765056000')
 IDENTITIES = {'k27': (), 'k273': ('--identity', 'configs/k273-adt.toml', '--serial-number', 'DVMPIANO001')}
 
@@ -386,6 +387,9 @@ class Adts(unittest.TestCase):
         (tree / 'board.toml').symlink_to(DEVICE / 'board.toml')
         script = tree / 'tooling/adt/make-piano-adt.py'
         script.write_bytes(shown.stdout)
+        dependency = subprocess.run(['git', '-C', str(DEVICE), 'show', 'main:tooling/adt/ram_profiles.py'],
+                                    capture_output=True, check=True)
+        (tree / 'tooling/adt/ram_profiles.py').write_bytes(dependency.stdout)
         return script
 
     def test_16g_bytes_do_not_change(self):
@@ -406,7 +410,8 @@ class Adts(unittest.TestCase):
                 if script is not None:
                     out, result = self.build(f'{identity}-16g-main', *extra, script=script)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(out.read_bytes(), reference, "main's script's bytes")
+                    self.assertEqual(reference, memory_adt.add_memory_plan_placeholders(out.read_bytes()),
+                                     "main's static bytes plus exactly the universal placeholders")
 
     def test_sku_adts_carry_their_row_and_nothing_else(self):
         dump = adt_dump()
