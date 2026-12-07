@@ -10,8 +10,9 @@ namespace session
 {
 // First fit in 2 MiB blocks. A run can use consecutive blocks from both L2s.
 // Only the exact reservation can be released, after its DMA fence.
-struct ArenaIova {
+class ArenaIova {
   uint16_t runs[kArenaIovaBytes / kArenaGranule] = {};
+public:
   uint32_t take(uint32_t bytes)
   {
     if (!arenaRange(kArenaBase, bytes)) return 0;

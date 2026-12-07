@@ -240,21 +240,32 @@ static void wideIovaTest() {
   for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kWin + i * 4096ull;
   for (unsigned i = 0; i < firstPa.size(); ++i) firstPa[i] = kWin + 0x40000000 + 8192ull * i;
   for (unsigned i = 0; i < secondPa.size(); ++i) secondPa[i] = kWin + 0x40001000 + 8192ull * i;
+  firstPa[0] = testram::kRegion0Page;
   vsmmu::Tables t{words.data(), kWin + 0x2000000, vsmmu::kMaxSessionTablePages};
-  CHECK(vsmmu::build(t, uc.data(), uc.size(), kWin + 0x3000000));
-  CHECK(buildArena(t, first, firstPa.data()) && buildArena(t, second, secondPa.data()));
   const auto walk = [&](const Layout &layout, const std::vector<uint64_t> &pa) {
     for (unsigned i = 0; i < pa.size(); ++i)
       CHECK(vsmmu::walk(t, layout.base + 4096 * i) == (layout.mapped(i) ? pa[i] : 0));
   };
-  walk(first, firstPa);
-  walk(second, secondPa);
-  CHECK(!vsmmu::walk(t, second.base + second.arenaBytes()) && !vsmmu::walk(t, kIovaLimit));
-  CHECK(unmapArena(t, first.base, first.arenaBytes()) && iova.release(first.base, first.arenaBytes()));
-  for (unsigned i = 0; i < firstPa.size(); ++i)
-    CHECK(!vsmmu::walk(t, first.base + i * 4096));
-  CHECK(vsmmu::walk(t, kIovaBase) == uc[0]);
-  walk(second, secondPa);
+  static uint64_t top;
+  dramTopHook = [] { return top; };
+  pageManagedHook = [](uint64_t pa) { return pa < top && testram::pageManaged(pa); };
+  for (uint64_t unitTop : {0xa00000000ull, 0xb00000000ull, 0xc00000000ull, 0xe00000000ull}) {
+    top = unitTop;
+    secondPa[0] = top - 4096;
+    CHECK(vsmmu::build(t, uc.data(), uc.size(), kWin + 0x3000000));
+    CHECK(buildArena(t, first, firstPa.data()) && buildArena(t, second, secondPa.data()));
+    walk(first, firstPa);
+    walk(second, secondPa);
+    CHECK(!vsmmu::walk(t, second.base + second.arenaBytes()) && !vsmmu::walk(t, kIovaLimit));
+    CHECK(unmapArena(t, first.base, first.arenaBytes()));
+    for (unsigned i = 0; i < firstPa.size(); ++i)
+      CHECK(!vsmmu::walk(t, first.base + i * 4096));
+    CHECK(vsmmu::walk(t, kIovaBase) == uc[0]);
+    walk(second, secondPa);
+  }
+  testram::bind();
+  std::puts("two wide arenas walked across 0xC0000000 at 8/12/16/24 GB");
+  CHECK(iova.release(first.base, first.arenaBytes()));
   CHECK(iova.take(first.arenaBytes()) == first.base);
 }
 

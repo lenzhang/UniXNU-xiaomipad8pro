@@ -16,7 +16,8 @@
 //     entry (level 1 lists it) is refused, never replaced;
 //   - the table maps the UC region's 4 KiB pages (any physical pages of XNU's RAM) read-write, Normal non-cacheable (MAIR0
 //     attribute 0 = 0x44), outer shareable, AF set, executable (as Linux's iommu_map without IOMMU_NOEXEC); the rest of the 4 MiB
-//     the firmware is told about maps one zeroed scratch page; everything else faults (terminated, CFCFG 0);
+//     the firmware is told about maps one zeroed scratch page. Outside the UC region and installed session arenas,
+//     transfers fault (terminated, CFCFG 0);
 //   - SCTLR = M | TRE | AFE | CFRE | ASIDPNE (Linux's stage-1 bits without CFIE: no fault interrupt is attached, FSR is polled);
 //   - WifiSmmuWindow.h's required SCTLR bits and bank-number ASID; CameraSmmu.h's capability-checked restoration. Release
 //     invalidates SMRs before a legal S2CR, disables translation and synchronizes with the video buses still on. A failed release

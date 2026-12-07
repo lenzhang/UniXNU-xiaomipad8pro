@@ -55,6 +55,7 @@ extern "C" {
 // free, else the holder's tag. PianoA830 is listed before PianoVideo in configs/k27-native-kexts.txt and named as a library in
 // PianoVideo.json, so the KC linker resolves it (and sm8750_scm_owner, PianoScmLock.h) to A830's single copy.
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
+int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 // The shared multimedia votes (package/include/PianoMmVotes.h): MXC, MMCX and MM1 reference-counted with PianoCamera; the words are
 // PianoA830's too (board/PianoA830.cpp).
 extern volatile uint32_t piano_mm_votes_owner;
@@ -984,7 +985,13 @@ struct KernelHw {
     d.arena = nullptr;
     d.arenaBytes = 0;
     __atomic_store_n(&activeArenaBytes, 0, __ATOMIC_RELAXED);
-    if (backing && decay && arenaCacheLock) {
+    // The KPI does not replay pressure transitions from before registration.
+    // Sample the current level outside the cache lock before parking pages.
+    int level = 0;
+    size_t levelBytes = sizeof level;
+    if (backing && decay && arenaCacheLock &&
+        kernel_sysctlbyname("machdep.piano_vm_pressure_level", &level, &levelBytes, nullptr, 0) == 0 &&
+        levelBytes == sizeof level && level == PIANO_VM_PRESSURE_NORMAL) {
       IOLockLock(arenaCacheLock);
       uint64_t deadline;
       clock_interval_to_deadline(session::kArenaDecayMs, kMillisecondScale, &deadline);
