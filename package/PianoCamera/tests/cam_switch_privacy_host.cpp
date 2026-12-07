@@ -17,6 +17,10 @@
 namespace {
 using namespace pianocamera;
 
+// The modelled probed DRAM top of the 24 GB unit (IMPL-WP3): what the window's PaGate OAS gate reaches for; the kext
+// passes gDramBase + gDramSize.
+constexpr uint64_t kDramTop = 0xe00000000ull;
+
 constexpr std::array<uint32_t, 2> kDiscoveryOrder{kPianoCameraFront, kPianoCameraRear};
 enum class Format { bgra, video420, unsupported };
 struct Mode {
@@ -64,7 +68,7 @@ class DmaPath {
   void map()
   {
     assert(!target_);
-    route_ = planRoute(sizeof regs_, read());
+    route_ = planRoute(sizeof regs_, kDramTop, read());
     assert(route_.route == Route::window && !route_.matches);
     assert(iova::buildWindow(window_, tables_.data(), tables_.data() + 512, kTablePa,
                              kTargetPa, 2u << 20, kIovaWindowBase));
@@ -85,7 +89,7 @@ class DmaPath {
     assert(target_);
     regs_[iova::kTlbGStatus / 4] = tlbStuck;
     if (releaseRoute(route_, read(), write(), [] { return true; }).error) return false;
-    const auto free = planRoute(sizeof regs_, read());
+    const auto free = planRoute(sizeof regs_, kDramTop, read());
     assert(free.route == Route::window && !free.matches && free.bank == route_.bank);
     target_.reset();
     return true;

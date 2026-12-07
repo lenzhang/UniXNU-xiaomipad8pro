@@ -20,6 +20,10 @@
 namespace {
 using namespace pianocamera;
 
+// The modelled probed DRAM top of the 24 GB unit (IMPL-WP3): what the window's PaGate OAS gate reaches for; the kext
+// passes gDramBase + gDramSize.
+constexpr uint64_t kDramTop = 0xe00000000ull;
+
 constexpr auto kFront = Sensor::front, kRear = Sensor::rear;
 constexpr uint64_t kIntervalNs = (1000000000ull + kPianoNativeFps / 2) / kPianoNativeFps;
 constexpr uint64_t kSourceAgeNs = PIANO_OUTPUT_MAX_SOURCE_AGE_NS;
@@ -113,7 +117,7 @@ class DmaPath {
   {
     expectUnmapped();
     assert(reserve_.take(arena, true, lease_));
-    route_ = planRoute(sizeof regs_, read());
+    route_ = planRoute(sizeof regs_, kDramTop, read());
     assert(route_.route == Route::window && !route_.matches);
     assert(iova::buildWindow(window_, lease_.tables, lease_.tables + 512, lease_.tablePa,
                              lease_.pa, arena, kIovaWindowBase));
@@ -146,7 +150,7 @@ class DmaPath {
   void expectUnmapped() const
   {
     assert(maps_ == unmaps_ && !reserve_.busy() && !lease_.cpu && !lease_.tables);
-    const RoutePlan idle = planRoute(sizeof regs_, read());
+    const RoutePlan idle = planRoute(sizeof regs_, kDramTop, read());
     assert(idle.route == Route::window && !idle.matches);
     assert(regs_.at(iova::s2crOffset(0) / 4) == kS2crFault);
     assert(!(regs_.at(idle.window.cb / 4) & iova::kSctlrM));

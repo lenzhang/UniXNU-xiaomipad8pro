@@ -2,8 +2,8 @@
 // PianoWifi level 5, the 32-bit question (docs/drivers/wifi.md section 10.11): a translating context bank for the endpoint's
 // stream (0x1401) whose window is a 32-bit address space mapping level 4's DMA window in 2 MiB blocks, so that every address the
 // chip is given fits 32 bits. Levels 3 and 4 give the stream a *bypass* bank, where a bus address is a physical address — and
-// piano's XNU memory is all above 4 GiB, so a bypassing stream can never produce a 32-bit address. The chip's own driver gives it
-// 36-bit addresses for the firmware's regions but 32-bit ones for the rings of the data path, which is why this exists before
+// the arena can come from any managed DRAM bank. The chip's own driver gives it 36-bit addresses for the firmware's
+// regions and 32-bit ones for the data rings, which is why this exists before
 // level 6 needs it, and why level 5 can measure it early (piano-wifi-iova=1).
 //
 // Reused by copying, with attribution (UPSTREAM has the sha256 of each; neither package is modified):
@@ -22,6 +22,7 @@
 // every window address, the apply order and its read-backs).
 #pragma once
 #include <stdint.h>
+#include "../include/PianoRam.h"   // the PA domain: the probed top as a PaGate (IMPL-WP3)
 #include "WifiHw.h"
 
 namespace pianowifi {
@@ -155,8 +156,10 @@ struct Plan {
   const char *error = nullptr;
 };
 
+// dramTop: the probed DRAM top (gDramBase + gDramSize, PianoRam.h): the output size must reach every page a driver may hand
+// the bank, never a window constant.
 template <class Read>
-inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
+inline Plan plan(uint16_t stream, uint64_t windowBytes, uint64_t dramTop, Read rd)
 {
   Plan p;
   p.idr0 = rd(kIdr0);
@@ -176,11 +179,11 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
     return p;
   }
   const unsigned oas = idr2Oas(p.idr2);
-  if (oas < 1) {
-    p.error = "the SMMU's output size is 32 bits: XNU's memory lies above 4 GiB";
+  p.pasize = oas > 5 ? 5 : oas;
+  if (const char *why = pianoram::gateWhy(pianoram::PaGate{dramTop}, kPaBits[p.pasize])) {
+    p.error = why;
     return p;
   }
-  p.pasize = oas > 5 ? 5 : oas;
   uint64_t used[2] = {0, 0};
   unsigned freeSlot = ~0u, matches = 0;
   for (unsigned i = 0; i < p.groups; ++i) {

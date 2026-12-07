@@ -29,8 +29,12 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "../../include/tests/PianoRamFixture.h"
 
 using namespace pianocamera;
+// The modelled probed DRAM top of the 24 GB unit (IMPL-WP3): what the SMMU window's PaGate OAS gate reaches for; the kext
+// passes gDramBase + gDramSize, the tests pass this.
+constexpr uint64_t kDramTop = 0xe00000000ull;
 static int failures;
 #define CHECK(c)                                                                 \
   do {                                                                           \
@@ -2206,6 +2210,7 @@ struct L3Rig : Rig {
   }
   StreamResult run(Sensor w, StreamOptions o = StreamOptions(), PowerOptions po = PowerOptions())
   {
+    if (!o.dramTop) o.dramTop = kDramTop;   // the kext passes the probed top (gDramBase + gDramSize); the model supplies it
     po.camss = true;
     po.votes = true;
     po.mclk24 = w == Sensor::rear;
@@ -2451,6 +2456,44 @@ static void testSmmuRules()
   CHECK(b.violations.size() == 3 && b.v(kSmmu + 0xc00 + 4 * 5) == kS2crFault);
   CHECK(!s2crRestorable(0x0300006eu, 83) && s2crRestorable(kS2crFault, 83) && s2crRestorable(1u << 16, 83) && s2crRestorable(82, 83));
   CHECK(!cbarRestorable(0, 0x4c017e7fu) && cbarRestorable(iova::kCbarStage1, 0x4c017e7fu) && cbarRestorable(0, 0x6c017e7fu));
+}
+
+static void testSmmuOasGate()
+{
+  {
+    Board b;
+    tabletC1(b);
+    b.r[kSmmu + iova::kIdr2] = 1u << 4 | iova::kIdr2Ptfs4k;   // 36-bit output (OAS 1)
+    const RoutePlan plan = planRoute(kSmmuBytes, kDramTop, [&](uint32_t off) { return b.v(kSmmu + off); });
+    CHECK(plan.route == Route::window && plan.window.pasize == 1);   // 36 bits reach the 24 GB probed top
+    const RoutePlan widerDram = planRoute(kSmmuBytes, (1ull << 36) + 4096, [&](uint32_t off) { return b.v(kSmmu + off); });
+    CHECK(widerDram.route == Route::refused);
+
+    using namespace piano_ram_fixture;
+    uint64_t l1[512]{}, l2[512]{};
+    iova::Window window;
+    for (uint64_t pa : managed) {
+      CHECK(pianoram::rangeManaged(pa, blockBytes, managedPage));
+      CHECK(iova::buildWindow(window, l1, l2, managed[0], pa, blockBytes, kIovaWindowBase));
+      CHECK(iova::translate(window, kIovaWindowBase + 4096) == pa + 4096);
+    }
+    for (uint64_t pa : firmware)
+      CHECK(!pianoram::rangeManaged(pa, blockBytes, managedPage));
+  }
+  {
+    Board b;
+    tabletC1(b);
+    b.r[kSmmu + iova::kIdr2] = iova::kIdr2Ptfs4k;   // 32-bit output (OAS 0)
+    const RoutePlan plan = planRoute(kSmmuBytes, kDramTop, [&](uint32_t off) { return b.v(kSmmu + off); });
+    CHECK(plan.route == Route::refused);
+    CHECK(std::strcmp(plan.why, "the SMMU's output size does not reach the probed DRAM top") == 0);
+  }
+  {
+    Board b;
+    tabletC1(b);
+    const RoutePlan plan = planRoute(kSmmuBytes, 0, [&](uint32_t off) { return b.v(kSmmu + off); });
+    CHECK(plan.route == Route::refused && std::strcmp(plan.why, "the DRAM top was not probed") == 0);
+  }
 }
 
 // c3rp/c3r's teardown (2026-11-12): the window released while the camera NoC is voted and clocked, before anything it depends on goes;
@@ -3358,7 +3401,7 @@ static void testCameraSmmuFaultModeReadback()
 {
   for (uint32_t stuck : {iova::kSctlrCfcfg, iova::kSctlrCfie, iova::kSctlrHupcf}) {
     L3Rig r;
-    const RoutePlan plan = planRoute(kSmmuBytes, [&](uint32_t off) { return r.b.v(kSmmu + off); });
+    const RoutePlan plan = planRoute(kSmmuBytes, kDramTop, [&](uint32_t off) { return r.b.v(kSmmu + off); });
     CHECK(plan.route == Route::window);
     auto read = [&](uint32_t off) { return r.b.v(kSmmu + off); };
     auto write = [&](uint32_t off, uint32_t value) {
@@ -4340,6 +4383,7 @@ int main()
   testL3Failures();
   testL3Stops();
   testSmmuRules();
+  testSmmuOasGate();
   testL3Teardown();
   testL3Diagnostics();
   testExposureLoop();

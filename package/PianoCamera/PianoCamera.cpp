@@ -983,7 +983,7 @@ class Ops {
     d.cpu = static_cast<uint8_t *>(buf->getBytesNoCopy());
     d.cookie = buf;
     if (!d.pa || length < bytes || !d.cpu || (d.pa & (kIovaBlockBytes - 1)) || d.pa >= kWmAddressLimit ||
-        bytes > kWmAddressLimit - d.pa) {
+        bytes > kWmAddressLimit - d.pa || !pianoram::rangeManaged(d.pa, bytes)) {
       ::note("dma: failed step=frame-layout pa=%#llx segment=%llu bytes=%llu cpu=%u result=%#x", (unsigned long long)d.pa,
              (unsigned long long)length, (unsigned long long)bytes, d.cpu != nullptr, kIOReturnBadArgument);
       dmaFree(d);
@@ -1008,7 +1008,7 @@ class Ops {
       IOByteCount tableLength = 0;
       d.tablePa = tableMem->getPhysicalSegment(0, &tableLength, kIOMemoryMapperNone);
       d.tables = static_cast<uint64_t *>(tableMem->getBytesNoCopy());
-      if (!d.tablePa || (d.tablePa & 0xfff) || tableLength < 0x4000 || !d.tables) {
+      if (!d.tablePa || tableLength < 0x4000 || !d.tables || !pianoram::rangeManaged(d.tablePa, 0x4000)) {
         ::note("dma: failed step=table-layout pa=%#llx segment=%llu cpu=%u result=%#x", (unsigned long long)d.tablePa,
                (unsigned long long)tableLength, d.tables != nullptr, kIOReturnBadArgument);
         dmaFree(d);
@@ -1582,6 +1582,7 @@ bool PianoCamera::sequence(char *verdict, size_t size)
     po.stopAt = gArgs.stop < 300 ? int(gArgs.stop) : 0;
     StreamOptions &o = k.o;
     renew(o);
+    o.dramTop = pianoram::gate().top;
     o.frames = gArgs.frames;
     o.pattern = gArgs.pattern != 0;
     o.timeoutMs = gArgs.timeoutMs;
@@ -1683,6 +1684,7 @@ void PianoCamera::serveLive(uint32_t sensor)
     k.po.blind = gArgs.blind != 0;
     k.po.camss = k.po.votes = true;
     renew(k.o);
+    k.o.dramTop = pianoram::gate().top;
     k.o.live = true;
     k.o.pattern = false;
     k.o.ae = gArgs.ae != 0;

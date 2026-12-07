@@ -42,8 +42,8 @@
 // the rails this driver enabled), piano-wifi-stop=N (return after step N), piano-wifi-dma=M (the DMA window in MiB, default 24),
 // piano-wifi-fwtimeout=MS (the deadline of each MHI phase, default 20000), piano-wifi-qmitimeout=MS (the deadline of each level 5
 // step, default 10000), piano-wifi-iova=1 (give the endpoint's stream a translating context bank whose 32-bit window maps the DMA
-// window, instead of the bypass bank of level 3: the only way to hand this chip a 32-bit address, since piano's XNU memory is all
-// above 4 GiB), piano-wifi-mode=1 (level 5 also sends the firmware's options, the host's copy-engine configuration and the mode,
+// window so the firmware's data rings always get 32-bit addresses), piano-wifi-mode=1 (level 5 also sends the firmware's options,
+// the host's copy-engine configuration and the mode,
 // which is level 6's doorway), piano-wifi-shadow=1 (the shadow register list in that configuration),
 // piano-wifi-wmitimeout=MS (the deadline of each level 6 step, default 10000), piano-wifi-scanwait=MS (how long the scan itself
 // may take, default 12000), piano-wifi-l6pre=N (the radio's set-up between the firmware's ready event and level 6's virtual
@@ -1654,7 +1654,7 @@ bool dmaWindow()
   const uint64_t bytes = uint64_t(gArgs.dmaMib) << 20;
   IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
       kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes,
-      0x0000000fffe00000ull);   // 36 bits, 2 MiB aligned
+      0x0000000fffe00000ull);   // 36-bit firmware addresses and 2 MiB SMMU blocks
   if (!buffer) {
     note("dma: no %llu MiB contiguous below 2^36", (unsigned long long)gArgs.dmaMib);
     return false;
@@ -1672,7 +1672,7 @@ bool dmaWindow()
   });
   const uint64_t pa = run.base;
   uint8_t *cached = static_cast<uint8_t *>(buffer->getBytesNoCopy());
-  if (!cached || !run.covers(bytes, 1ull << 36)) {
+  if (!cached || !run.covers(bytes, 1ull << 36) || !pianoram::rangeManaged(pa, bytes)) {
     buffer->complete();
     buffer->release();
     note("dma: the window is not usable (pa %#llx contiguous %llu)", (unsigned long long)pa, (unsigned long long)run.bytes);
@@ -1721,7 +1721,7 @@ bool iovaWindow()
   IOByteCount contiguous = 0;
   const uint64_t tablePa = table->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
   uint64_t *words = static_cast<uint64_t *>(table->getBytesNoCopy());
-  if (!tablePa || !words || contiguous < iova::kTableBytes) {
+  if (!tablePa || !words || contiguous < iova::kTableBytes || !pianoram::rangeManaged(tablePa, iova::kTableBytes)) {
     table->complete();
     table->release();
     note("iova: the page table is not usable (pa %#llx)", (unsigned long long)tablePa);
@@ -1737,7 +1737,7 @@ bool iovaWindow()
   }
   cleanToPoc(words, size_t(iova::kTableBytes));
   gIovaTable = table;
-  gIovaPlan = iova::plan(kStreamEndpoint, kSmmuBytes, [](uint32_t off) { return smmuRead(off); });
+  gIovaPlan = iova::plan(kStreamEndpoint, kSmmuBytes, pianoram::gate().top, [](uint32_t off) { return smmuRead(off); });
   note("iova: window %#x + %u MiB -> %#llx in %u blocks of 2 MiB, table at %#llx; SMMU groups %u banks %u pages %u: %s slot %u "
        "bank %u (output %u bits)",
        gIovaWindow.base, gIovaWindow.bytes >> 20, (unsigned long long)gDmaPa, gIovaWindow.blocks,

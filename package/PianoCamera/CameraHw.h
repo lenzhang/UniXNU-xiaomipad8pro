@@ -424,7 +424,7 @@ constexpr uint32_t kWmCfg = 0x0, kWmImageAddr = 0x4, kWmFrameIncr = 0x8, kWmImag
                    kWmSubPeriod = 0x30, kWmSubPattern = 0x34, kWmPrefetch = 0x60, kWmPrefetchMax = 0x64;
 constexpr uint32_t kWmLastConsumed = 0x90, kWmLastFrame = 0x94, kWmFifoCount = 0x98, kWmCurrentAddr = 0x9c;
 constexpr uint32_t kWmEnable = 1u << 0, kWmFrameMode = 1u << 16, kWmCgcAll = 0x7ffffff;
-constexpr uint64_t kWmAddressLimit = 1ull << 40;   // address >> 8 in 32 bits
+constexpr uint64_t kWmAddressLimit = 1ull << 40;   // the write master stores address >> 8 in a 32-bit register
 
 // --- the sensors at level 3 (S5K, OV; data/camera's tables): the smallest mode of each, the controls written between the mode and
 // stream-on. Rear: 4080 x 3072 (the only mode with 24 MHz EXTCLK PLL words for 30 fps; the other is 8160 x 6144), its test pattern

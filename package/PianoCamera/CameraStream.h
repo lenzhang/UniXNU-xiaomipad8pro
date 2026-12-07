@@ -81,6 +81,8 @@ struct StreamOptions {
   // piano-camera-faststart=1 (live streams; machdep.piano_camera_faststart): the front's init and mode tables in sequential writes
   // (Stream::writeTables), verified by reading back the mode's longest run, single writes again on any doubt.
   bool faststart = false;
+  // The exclusive top of the probed DRAM. The window's SMMU output must reach it.
+  uint64_t dramTop = 0;
 };
 
 // One exposure-loop sample: rows in pairs (all four Bayer positions) spread over the frame.
@@ -987,7 +989,7 @@ class Stream {
     if (stopHere(kStepL3Versions)) return false;
 
     ops.step(kStepL3Smmu, "the SMMU route of stream 0x1c00 on apps_smmu 0x15000000 (as the boot chain left it, else our window)");
-    plan_ = planRoute(kSmmuBytes, [this](uint32_t off) { return ops.rd(kSmmu + off); });
+    plan_ = planRoute(kSmmuBytes, opt.dramTop, [this](uint32_t off) { return ops.rd(kSmmu + off); });
     r_.route = plan_.route;
     r_.routeWhy = plan_.why;
     if (plan_.route == Route::window) {   // what the release puts back (CameraSmmu.h: only what this SMMU accepts)
@@ -1014,6 +1016,7 @@ class Stream {
     r_.bytes = layout.arena;
     if (!ops.dmaAlloc(r_.bytes, true, d_)) return fail(kStepL3Memory, StreamFailure::memory);
     u_.dma = true;
+    // The write master and the SMMU walker each have a hardware address limit.
     if (!d_.cpu || !d_.pa || (d_.pa & (kIovaBlockBytes - 1)) || d_.bytes < r_.bytes ||
         !iova::fitsPhysical(d_.pa, d_.bytes, kWmAddressLimit) ||
         !d_.tables || !d_.tablePa || (d_.tablePa & 0xfffu))

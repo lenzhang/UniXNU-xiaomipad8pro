@@ -22,9 +22,10 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/include/PianoPowerContract.h: the power-tree join.
   package/include/PianoMmVotes.h: the shared MXC/MMCX/MM1 votes (with PianoVideo), included, not copied (its words are PianoA830's):
     CAMCC's domains at levels 2-3, MM1 at level 3.
-  package/PianoWifi/WifiSmmuWindow.h (sha256 0e48005c9b635b92249d4611e6ec026aaf0227c2035ebb1584f043339aa642e5): copied as
-    CameraSmmuWindow.h with the namespace changed, WifiHw.h replaced by CameraHw.h (and its two window constants), and a provenance
-    header added (the translating bank of our own with a 32-bit window of 2 MiB blocks; its plan and apply).
+  package/PianoWifi/WifiSmmuWindow.h (sha256 78d5d9ffb36000443929da698a4881cb72d5e84ce4ea2f2fb76addf41e3bedba, the WP3 form whose
+    OAS gate is the PaGate over the probed DRAM top): copied as CameraSmmuWindow.h with the namespace changed, WifiHw.h replaced
+    by CameraHw.h (and its two window constants), and a provenance header added (the translating bank of our own with a 32-bit
+    window of 2 MiB blocks; its plan and apply); the WP3 gate change is carried in the copy too.
   package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): the rule that an entry
     the boot chain left bypasses (S2CR bypass, or a bank with translation off and VA64), re-expressed in CameraSmmu.h planRoute.
   package/PianoVideo/PianoVideo.cpp (sha256 034fa12422992b90e29760cc5aca39ceb42a9e7074612317c4b45b4f82670278): the physically contiguous

@@ -44,8 +44,7 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   the PHY and auxiliary microcodes by address, the trace configuration, and the firmware's ready indication — the level's gate.
   Every file is read at run time from the tablet's own `modem_a`. `piano-wifi-mode=1` also sends the firmware's options, the host's
   copy-engine configuration (with the shadow register list under `piano-wifi-shadow=1`) and the mode, which is level 6's doorway;
-  `piano-wifi-iova=1` gives the endpoint's stream a translating context bank whose 32-bit window maps the DMA window, the only way
-  to hand this chip a 32-bit address (piano's XNU memory is all above 4 GiB).
+  `piano-wifi-iova=1` gives the endpoint a translating context bank so its data rings get 32-bit addresses from any managed bank.
 - `piano-wifi=6`: the copy engine's four pipes in the same window (a source, a destination and a destination-status ring each,
   programmed through BAR0's window register, polled through the chip's own pointers in host memory), the host transport's
   handshake (its ready message, the firmware's message interface connected, set-up complete, the credit accounting), that

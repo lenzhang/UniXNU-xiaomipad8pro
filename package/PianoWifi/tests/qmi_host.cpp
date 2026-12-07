@@ -46,6 +46,7 @@
 #include "WifiQmi.h"
 #include "WifiRddm.h"
 #include "WifiSmmuWindow.h"
+#include "../../include/tests/PianoRamFixture.h"
 #include "WifiWlfw.h"
 #include <cstdio>
 #include <cstring>
@@ -2012,6 +2013,10 @@ struct SmmuModel {
   }
 };
 
+// The probed top of the modelled 24 GB unit (the RamModel unit, package/include/tests/piano_ram_host.cpp): what the
+// PaGate OAS gate reaches for (IMPL-WP3). The plan takes it as a parameter; the kext passes gDramBase + gDramSize.
+constexpr uint64_t kDramTop = 0xe00000000ull;
+
 static void testDmaPhysicalRun()
 {
   constexpr uint64_t mib = 1ull << 20, limit = 1ull << 36, length = 96 * mib;
@@ -2070,7 +2075,7 @@ static void testWindow()
   SmmuModel model;
   model.occupy(0, 0x100, 10);     // somebody else's stream and bank
   auto rd = [&](uint32_t off) { return model.rd(off); };
-  iova::Plan plan = iova::plan(kStreamEndpoint, kSmmuBytes, rd);
+  iova::Plan plan = iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, rd);
   CHECK(!plan.error && plan.slot == 1 && plan.bank == model.banks - 2 && !plan.reuse);
   CHECK(plan.pasize == 2 && plan.cb == (model.pages + plan.bank) * 4096);
   // The bypass entry level 3 left for the same stream is redirected in place, and its bank counts as free.
@@ -2078,25 +2083,45 @@ static void testWindow()
   reuse.regs[iova::smrOffset(3)] = 0x80000000u | kStreamEndpoint;
   reuse.regs[iova::s2crOffset(3)] = 1u << 16;   // bypass
   auto rd2 = [&](uint32_t off) { return reuse.rd(off); };
-  iova::Plan second = iova::plan(kStreamEndpoint, kSmmuBytes, rd2);
+  iova::Plan second = iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, rd2);
   CHECK(!second.error && second.reuse && second.slot == 3);
   // Refusals.
   SmmuModel masked;
   masked.regs[iova::smrOffset(2)] = 0x80000000u | 0xf0000u | kStreamEndpoint;   // a masked group covering the stream
   auto rd3 = [&](uint32_t off) { return masked.rd(off); };
-  CHECK(iova::plan(kStreamEndpoint, kSmmuBytes, rd3).error != nullptr);
+  CHECK(iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, rd3).error != nullptr);
   SmmuModel small;
-  small.regs[iova::kIdr2] = iova::kIdr2Ptfs4k;   // a 32-bit output size
+  small.regs[iova::kIdr2] = iova::kIdr2Ptfs4k;   // a 32-bit output size (OAS 0)
   auto rd4 = [&](uint32_t off) { return small.rd(off); };
-  CHECK(iova::plan(kStreamEndpoint, kSmmuBytes, rd4).error != nullptr);
+  iova::Plan smallPlan = iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, rd4);
+  CHECK(smallPlan.error && std::strcmp(smallPlan.error, "the SMMU's output size does not reach the probed DRAM top") == 0);
+  CHECK(!iova::plan(kStreamEndpoint, kSmmuBytes, 1ull << 32, rd4).error);
+  SmmuModel wide;
+  wide.regs[iova::kIdr2] = iova::kIdr2Ptfs4k | (1u << 4);   // 36-bit output
+  auto rd7 = [&](uint32_t off) { return wide.rd(off); };
+  iova::Plan widePlan = iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, rd7);
+  CHECK(!widePlan.error && widePlan.pasize == 1);
+  CHECK(iova::plan(kStreamEndpoint, kSmmuBytes, (1ull << 36) + 4096, rd7).error);
+  {
+    using namespace piano_ram_fixture;
+    uint64_t l1[512]{}, l2[512]{};
+    iova::Window window;
+    for (uint64_t pa : managed) {
+      CHECK(pianoram::rangeManaged(pa, blockBytes, managedPage));
+      CHECK(iova::buildWindow(window, l1, l2, managed[0], pa, blockBytes, kIovaWindowBase));
+      CHECK(iova::translate(window, kIovaWindowBase + 4096) == pa + 4096);
+    }
+    for (uint64_t pa : firmware)
+      CHECK(!pianoram::rangeManaged(pa, blockBytes, managedPage));
+  }
   SmmuModel noStage1;
   noStage1.regs[iova::kIdr0] = 128;
   auto rd5 = [&](uint32_t off) { return noStage1.rd(off); };
-  CHECK(iova::plan(kStreamEndpoint, kSmmuBytes, rd5).error != nullptr);
+  CHECK(iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, rd5).error != nullptr);
   SmmuModel full;
   for (unsigned i = 0; i < full.groups; ++i) full.occupy(i, uint16_t(0x200 + i), i % 80);
   auto rd6 = [&](uint32_t off) { return full.rd(off); };
-  CHECK(iova::plan(kStreamEndpoint, kSmmuBytes, rd6).error != nullptr);
+  CHECK(iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, rd6).error != nullptr);
 
   // The apply: the bank is programmed, then the stream is switched to it, and the stream-match entry is written last.
   std::vector<std::pair<uint32_t, uint32_t>> writes;
@@ -2131,7 +2156,7 @@ static void testWindow()
   for (uint32_t dropped : {iova::kSctlrAsidpne, iova::kSctlrM}) {
     SmmuModel piano;
     auto rdP = [&](uint32_t off) { return piano.rd(off); };
-    iova::Plan p2 = iova::plan(kStreamEndpoint, kSmmuBytes, rdP);
+    iova::Plan p2 = iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, rdP);
     CHECK(!p2.error);
     auto wrP = [&](uint32_t off, uint32_t value) { piano.wr(off, off == p2.cb + iova::kCbSctlr ? value & ~dropped : value); };
     const char *failure = iova::apply(p2, kStreamEndpoint, tablePa, rdP, wrP, never);
@@ -2144,7 +2169,7 @@ static void testWindow()
     return stuck.rd(off);
   };
   auto wrStuck = [&](uint32_t off, uint32_t value) { stuck.wr(off, value); };
-  iova::Plan stuckPlan = iova::plan(kStreamEndpoint, kSmmuBytes, rdStuck);
+  iova::Plan stuckPlan = iova::plan(kStreamEndpoint, kSmmuBytes, kDramTop, rdStuck);
   CHECK(!stuckPlan.error);
   CHECK(iova::apply(stuckPlan, kStreamEndpoint, tablePa, rdStuck, wrStuck, [] { return true; }) != nullptr);
 }

@@ -59,9 +59,9 @@ struct RoutePlan {
 constexpr uint32_t kBankWords[9] = {iova::kCbTcr2, iova::kCbTcr, iova::kCbTtbr0Lo, iova::kCbTtbr0Hi, iova::kCbTtbr1Lo,
                                     iova::kCbTtbr1Lo + 4, iova::kCbContextIdr, iova::kCbMair0, iova::kCbMair1};
 
-// Loads only.
+// Loads only. dramTop: the probed DRAM top (gDramBase + gDramSize): the window's OAS gate reaches for it, never a constant.
 template <class Read>
-inline RoutePlan planRoute(uint64_t smmuBytes, Read rd)
+inline RoutePlan planRoute(uint64_t smmuBytes, uint64_t dramTop, Read rd)
 {
   RoutePlan p;
   p.scr0 = rd(0x0);
@@ -119,7 +119,7 @@ inline RoutePlan planRoute(uint64_t smmuBytes, Read rd)
     }
     // Its own exact group, faulting or on a 32-bit bypass bank: redirected to our window (iova::plan's reuse), restored after.
   }
-  p.window = iova::plan(kCamStream, smmuBytes, rd);
+  p.window = iova::plan(kCamStream, smmuBytes, dramTop, rd);
   if (p.window.error) {
     p.why = p.window.error;
     return p;
