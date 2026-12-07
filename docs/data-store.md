@@ -415,7 +415,8 @@ Not done (options for the RAM, 2026-11-12):
   A pool page the VM has swapped out would fault there. This kernel swaps (`vm_compressor_mode` 4, compressor with swap), and macOS
   keeps its swap files on a volume of the system's container (not checked here: whether that is this disk's container). If it is,
   that is the lock-order deadlock of section 3 again. It would need the copies done outside the lock, with per-page pinning. Data
-  written as downloaded archives would not compress anyway.
+  written as downloaded archives would not compress anyway. (Checked 2026-12-08: the pool is this disk's container, and the
+  `piano-swap-vm` unit adds no swap on a volatile Data volume for this reason: [swap.md](swap.md).)
 - **A UFS scratch region for test images**, so their Data goes to UFS instead of RAM. The store window is the owner's store
   (section 1). The only other room is the 1 GiB reserve after it in `linux_rootfs`, smaller than desk-dev's live Data. It would be
   a new region of `linux_rootfs` for test boots, which this repository does not have yet.
@@ -690,6 +691,12 @@ or a bug.
 - `data-store-replace=1` left in an ESP replaces any store that is not its seed's (a test image's, after a `sheng-data-reset`
   elsewhere). Prefer `--replace-data <8 hex>`, which names the one store meant.
 - A flatten error turns writes off for that boot (state 5, as any store write error). The store stays valid.
+- **Swap (2026-12-08, [swap.md](swap.md)).** The kernel's swap files go through this store: on the pool's VM volume (the
+  shipped form) or, as the fallback, on Data (`vm.swapfileprefix=/private/var/vm/swapfile`). The NativeUfs audit found no
+  allocation in the store I/O path, so a swap-out under pressure asks the VM for nothing. A store command the transport
+  quarantines keeps its pages wired for the boot (a stage for a write, already in the wired budget; the request's own pages for
+  a zero-copy read): count them in the free-RAM budget, as [swap.md §3](swap.md#3-the-store-path-the-wp0-audit-no-nativeufs-change)
+  does. After a quarantine nothing reads swapped-out pages back: the same exposure as any Mac whose swap device fails.
 - **A seed of another logical size** is the one case the guard cannot see. The window's place depends on its size
   (`first = end - reserve - W`), so such a seed reads its "header" from inside the installed store. That block is blank, so the
   first `data-persist=2` boot can initialise a store there, over the owner's pages. The original store was 12 GiB.
