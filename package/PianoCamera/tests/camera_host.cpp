@@ -3476,6 +3476,8 @@ static void testReservedLiveDma()
   CHECK(r.ops.dmaReserve.giveBack(d, 59000));
   CHECK(!r.ops.dmaReserve.expire(58999).cookie && r.ops.dmaReserve.expire(59000).cookie);
   CHECK(!r.ops.dmaReserve.ready() && !r.ops.dmaReserve.take(8u << 20, true, d));
+  CHECK(!r.ops.dmaAlloc(8u << 20, true, d));
+  r.b.dmaFail = false;
   r.ops.reserveDma();
   CHECK(r.ops.dmaReserve.take(8u << 20, true, d) && r.ops.dmaReserve.giveBack(d));
 

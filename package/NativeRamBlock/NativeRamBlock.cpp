@@ -171,8 +171,8 @@ class NativeRamBlock : public IOBlockStorageDevice {
   SeedDisk big = {};
   bool isBig = false;
   // UniXNU-piano: the volatile disk of a large seed (VolatileDisk.h), set up by attachStore whenever the store is not open read-write.
-  // Its pages come from `pool` (VolatilePool.h), which a refill thread fills in chunks (2 MiB, smaller ones when those fail) and which
-  // takes the boot reservation (data-volatile-reserve-mib) at once; the I/O path never allocates.
+  // A refill thread fills `pool` (VolatilePool.h) in chunks when the first write needs pages. Diagnostics can request a prefill.
+  // The I/O path never allocates.
   VolatileDisk vol = {};
   VolatilePool pool;
   bool refillStop = false, unmapOn = false;        // the refill thread's backoff sleeps on &refillStop: only stop() wakes it
@@ -180,6 +180,20 @@ class NativeRamBlock : public IOBlockStorageDevice {
   uint64_t statusShown = ~0ULL, refusalsShown = 0, statusAt = 0, refillStartedAt = 0;
   bool reserveShown = false;
   static constexpr uint32_t kAdmitMs = 10000;      // the longest a write waits for pages before it is refused (an I/O error)
+
+  // Only the boot arguments need parsing here. The host suite exercises the pool policy.
+  void configureVolatilePool() {
+    uint32_t budgetMiB = 0;
+    uint32_t prefillMiB = 0;
+    if (!PE_parse_boot_argn("data-volatile-mib", &budgetMiB, sizeof budgetMiB))
+      budgetMiB = 0;
+    if (!PE_parse_boot_argn("data-volatile-reserve-mib", &prefillMiB, sizeof prefillMiB))
+      prefillMiB = 0;
+    // max_mem includes the adopted pages and excludes the firmware holes.
+    pool.configureBudget(max_mem, budgetMiB, prefillMiB);
+    pool.chunkCapacity = VolatilePool::capacityFor(pool.budgetPages);
+  }
+
   // The refill thread's allocators, in the order it tries them at each chunk size (VolatilePool.h kinds): 0 IOMallocData, kmem's
   // private data range (kalloc_large: KMA_DATA); 1 IOMallocAligned, the shared data range (KMA_DATA_SHARED, where the GPU's kernel
   // buffers are); 2 IOMalloc, the default heap (kmem's pointer ranges; a zone for a single page). All wired, none from the I/O path.
@@ -603,11 +617,7 @@ public:
       // UniXNU-piano: a large seed without the store open read-write runs volatile (VolatileDisk.h) instead of refusing writes, its
       // pages from a budgeted pool that a refill thread fills (VolatilePool.h): the I/O path never allocates.
       vol.bytes = big.bytes;
-      uint32_t budgetMiB = 0, prefillMiB = 0;
-      if (!PE_parse_boot_argn("data-volatile-mib", &budgetMiB, sizeof budgetMiB)) budgetMiB = 0;
-      if (!PE_parse_boot_argn("data-volatile-reserve-mib", &prefillMiB, sizeof prefillMiB)) prefillMiB = 0;
-      pool.configureBudget(max_mem, budgetMiB, prefillMiB);
-      pool.chunkCapacity = VolatilePool::capacityFor(pool.budgetPages);
+      configureVolatilePool();
       pool.chunks = static_cast<VolatileChunk *>(IOMallocZero(pool.chunkCapacity * sizeof(VolatileChunk)));
       refillStartedAt = mach_absolute_time();
       vol.dir = static_cast<uint8_t ***>(IOMallocZero(VolatileDisk::entries(vol.bytes) * sizeof(uint8_t **)));

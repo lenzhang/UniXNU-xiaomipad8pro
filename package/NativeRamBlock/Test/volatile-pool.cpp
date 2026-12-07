@@ -438,7 +438,7 @@ static void partU(const Seed &seed) {
 
 int main() {
   Seed seed;
-  // Managed MiB in the four FULL fixtures. Physical window length includes holes and is not an input.
+  // Representative managed sizes for the four SKUs, with firmware holes already excluded.
   for (uint32_t managedMiB : {6160u, 10256u, 15462u, 23654u}) {
     VolatilePool pool;
     pool.configureBudget(uint64_t(managedMiB) << 20, 0, 0);
