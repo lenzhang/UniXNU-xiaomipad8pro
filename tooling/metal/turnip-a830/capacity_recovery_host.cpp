@@ -83,7 +83,13 @@ static uint64_t darwin_size_class(uint64_t n){return n;}
 static uint64_t darwin_cache_small_budget(){return 0;}
 static uint64_t darwin_cache_budget(){return 0;}
 static bool darwin_past_bo_limit(tu_device *,uint64_t,const char *){return false;}
+#ifdef TEST_NATIVE_PURGEABLE
+static bool purgeable_capable=false;
+static bool tu_darwin_purgeable_available(){return purgeable_capable && !dw.virtgpu;}
+static bool darwin_cache_get(tu_device *,darwin_retire_state *,uint64_t,bool,bool,darwin_cached_bo *){return false;}
+#else
 static bool darwin_cache_get(darwin_retire_state *,uint64_t,bool,bool,darwin_cached_bo *){return false;}
+#endif
 // The recovery peer keeps the optional command-stream reserve disabled.
 [[maybe_unused]] static bool darwin_cs_enabled(){return false;}
 [[maybe_unused]] static bool darwin_cs_get(darwin_retire_state *,uint64_t,darwin_cached_bo *){return false;}
@@ -224,6 +230,14 @@ int main(){
    assert(tu_add_to_heap(&device,bo)==VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(physical.heap.used==0 && native.empty() && vaUsed==0 && waitUs==124000);preserved();
    std::puts("PASS zero heap/cache budget with no idle backing leaves no reservation");
+#ifdef TEST_NATIVE_PURGEABLE
+   reset();physical.heap={4096,4096};purgeable_capable=true;
+   assert(make(false,&bo)==VK_SUCCESS);
+   assert(tu_add_to_heap(&device,bo)==VK_SUCCESS && physical.heap.used==8192 && waitUs==0);
+   assert(native.size()==1 && vaUsed==4096 && stages.empty());
+   tu_bo_finish(&device,bo);purgeable_capable=false;
+   std::puts("PASS native ABI v3 admits kernel-backed BOs past the advisory heap size");
+#endif
    reset();failures[NativeAdrenoMethodBoMap]=1;cleanupFails=true;
    assert(make(true,&bo)==VK_ERROR_DEVICE_LOST && retire.failure==VK_ERROR_DEVICE_LOST);
    assert(notifyCount==0 && waitUs==0 && native.size()==1 && vaUsed==4096);

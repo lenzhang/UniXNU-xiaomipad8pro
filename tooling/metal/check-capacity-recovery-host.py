@@ -60,7 +60,8 @@ def main():
     (output / 'capacity_backend.inc').write_text(generated)
     executable = output / 'capacity_recovery_host'
     test = ROOT / 'tooling/metal/turnip-a830/capacity_recovery_host.cpp'
-    run(['xcrun', 'clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+    flags = ['-DTEST_NATIVE_PURGEABLE'] if '\ntu_darwin_purgeable_available(' in backend else []
+    run(['xcrun', 'clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', *flags,
          '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
          '-Wno-c99-designator', '-I', str(output), str(test), '-o', str(executable)])
     print(run([str(executable)]), end='')
