@@ -358,8 +358,8 @@ inline const char *routeVerdict(const SmmuSurvey &s)
     return "no stream-match entry for 0x1940/0x1947 (the boot stages never ran the video core): level 4 takes a free group per "
            "stream and a free bank of its own, stage 1 with XNU's tables, IOVAs in [0x80000000, 0xe0000000)";
   if ((a && ((a->s2cr >> 16) & 3u) == 1) || (b && ((b->s2cr >> 16) & 3u) == 1))
-    return "a video stream bypasses: device addresses would be physical, and no XNU page (all above 4 GiB) is below the core's "
-           "0xe0000000 limit: level 4 must give the stream a translating bank instead";
+    return "a video stream bypasses: managed pages can lie beyond the core's 0xe0000000 device address limit, "
+           "so level 4 gives the stream a translating bank";
   return "a video stream already has an entry: someone before XNU set it up; level 4 must decide whether to reuse or replace it "
          "(record the bank, its translation and its owner)";
 }

@@ -29,13 +29,13 @@ class DmaArena {
   template <class Clean>
   bool reserve(const smmu::Tables &primary, uint64_t *cpu, uint64_t pa, Clean clean)
   {
-    // The leaf storage: one physically contiguous run of managed pages (the predicate asks the kernel, PianoRam.h), its
-    // first and last page checked like VideoSmmu's validTableStorage, and the whole span under the probed DRAM top.
-    if (ready() || !primary.cpu || !cpu || (pa & (kDmaPage - 1)) ||
-        !pageManaged(pa) || !pageManaged(pa + kDmaTableBytes - kDmaPage) ||
-        !dramTop() || pa + kDmaTableBytes > dramTop() ||
+    // The walker needs a contiguous run of managed pages within the probed DRAM.
+    const uint64_t top = dramTop();
+    if (ready() || !primary.cpu || !cpu || (pa & (kDmaPage - 1)) || pa >= top || kDmaTableBytes > top - pa ||
         (pa < primary.pa + smmu::kTableBytes && primary.pa < pa + kDmaTableBytes))
       return false;
+    for (uint64_t offset = 0; offset < kDmaTableBytes; offset += kDmaPage)
+      if (!pageManaged(pa + offset)) return false;
     auto *root = primary.page(smmu::kL2Page) + (kSlotBase >> 21);
     for (unsigned i = 0; i < kDmaTables; ++i)
       if (root[i]) return false;

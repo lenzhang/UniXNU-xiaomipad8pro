@@ -61,13 +61,10 @@ volatile int32_t piano_dpu_stage = 0;
 extern volatile uint32_t sm8750_gcc_vote_owner;
 }
 
-// The probed DRAM (PianoRam.h): its top is what the SMMU output-size gates must reach (gDramBase + gDramSize, arm_init).
-extern "C" uint64_t gDramBase, gDramSize;
-
 namespace {
 
 // The probed DRAM top for DpuHw.h's gate hook, bound in start() below.
-uint64_t dpuDramTop() { return gDramBase + gDramSize; }
+uint64_t dpuDramTop() { return pianoram::gate().top; }
 
 struct Args {
   uint32_t level, smmu, measure, delay, repeat, samples, ahbVote;

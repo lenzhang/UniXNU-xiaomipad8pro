@@ -45,6 +45,10 @@ struct Fixture {
     CHECK(!arena.reserve(primary, leaves.data(), rootPa, clean));
     CHECK(!arena.reserve(primary, leaves.data(), leavesPa + 1, clean));
     CHECK(!arena.reserve(primary, leaves.data(), testram::kWindowEnd - 4096, clean));
+    const auto managed = pageManagedHook;
+    pageManagedHook = [](uint64_t pa) { return pa != leavesPa + kDmaPage && testram::pageManaged(pa); };
+    CHECK(!arena.reserve(primary, leaves.data(), leavesPa, clean));
+    pageManagedHook = managed;
     auto &l2 = primary.page(smmu::kL2Page)[kSlotBase >> 21];
     l2 = 1;
     CHECK(!arena.reserve(primary, leaves.data(), leavesPa, clean) && l2 == 1);

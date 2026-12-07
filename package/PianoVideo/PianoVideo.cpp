@@ -122,8 +122,7 @@ Args gArgs;
 // The PA domain (PianoRam.h): the kernel answers whether a page is memory the VM manages and where the probed DRAM ends; the kext
 // binds those answers to VideoHw.h's hooks once at start (a host test binds a model). Until then no page is accepted and the top
 // is 0: every gate refuses rather than guessing a window.
-extern "C" uint64_t gDramBase, gDramSize;
-static uint64_t videoDramTop() { return gDramBase + gDramSize; }
+static uint64_t videoDramTop() { return pianoram::gate().top; }
 
 // E1 (piano-video-enc=1): one bounded native H.264 encode self-test at level 6 (VideoEncodeSession.h). Inert without the arg.
 struct EncArgs {

@@ -175,11 +175,13 @@ struct Tables {
 };
 inline bool validTableStorage(const Tables &t)
 {
-  // One physically contiguous segment of managed pages: its first and last page are the kernel's to give (the predicate), and
-  // the span stays under the probed top.
-  return t.cpu && t.pageCount >= kTablePages && t.pageCount <= kMaxSessionTablePages && !(t.pa & 0xfff) && dramTop() &&
-         arenaPagePa(t.pa) && arenaPagePa(t.pa + uint64_t(t.pageCount - 1) * 4096) && t.pa <= dramTop() &&
-         uint64_t(t.pageCount) * 4096 <= dramTop() - t.pa;
+  // The walker needs physically contiguous managed table pages within the probed DRAM.
+  const uint64_t top = dramTop();
+  if (!t.cpu || t.pageCount < kTablePages || t.pageCount > kMaxSessionTablePages || t.pa >= top ||
+      uint64_t(t.pageCount) * 4096 > top - t.pa) return false;
+  for (unsigned i = 0; i < t.pageCount; ++i)
+    if (!arenaPagePa(t.pa + uint64_t(i) * 4096)) return false;
+  return true;
 }
 // pages: the UC region's kUcPages physical 4 KiB pages; scratch: a zeroed 4 KiB page for the rest of the window. False when a page
 // is not a 4 KiB-aligned page of XNU's RAM.

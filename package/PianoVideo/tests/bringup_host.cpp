@@ -1924,6 +1924,9 @@ static void testSmmuPieces()
     CHECK(vsmmu::validTableStorage({mem.data(), good}));
   }
   const uint64_t saved = pages[3];
+  pageManagedHook = [](uint64_t pa) { return pa != testram::kRegion0Page + 4096 && testram::pageManaged(pa); };
+  CHECK(!vsmmu::validTableStorage({mem.data(), testram::kRegion0Page}));
+  testram::bind();
   for (uint64_t bad : testram::kFirmwarePages) {
     CHECK(!vsmmu::build(t, pages.data(), vsmmu::kUcPages, bad));
     pages[3] = bad;
