@@ -2193,6 +2193,165 @@ static void aerialsSynchronousCase(){
               "%u other decoders keep the ,inf 1 admission reply byte-for-byte; decs/dcap byte-identical\n",unchanged);
 }
 
+static void aerialsBusyPlusDecCase(){
+  const hevcfixture::Vui rate{.scale=240,.ticks=1};
+  const hevcfixture::Fixture aerial(10,true,3840,2160,183,0,4,&rate,nullptr,0,false,6);
+  const auto au=avcfixture::lengthPrefixed({aerial.slice()});
+  Harness h(false);std::strcpy(h.client->name,"WallpaperAerials");
+  std::vector<std::string> debugLog,debugWorkerLog;ioLogCapture=&debugLog;workerLogCapture=&debugWorkerLog;
+  native.reset();native.submitLimit=1000;native.copyNoShow=true;
+  piano_video_vt_park_ms=500;piano_video_vt_retire_wait_ms=250;wideHeld=true;pianovideo::decodeHevcL61=1;
+  assert(!h.createDecoder(cc("hvc1"))&&replyStatus(h)==0);
+  Session *first=h.session();
+  assert(!h.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true)&&replyStatus(h)==0);
+  assert(first->config.s.maxDpb==6&&first->config.s.maxReorder==4);
+  h.messages.clear();
+  assert(!h.submitLargeFrame(first->uuid,h.token(1),1,au,9));
+  std::vector<uint8_t> wire;
+  {std::unique_lock<std::mutex> l(h.queueMutex);
+   assert(h.cv.wait_for(l,std::chrono::seconds(3),[&]{return !h.messages.empty();}));
+   wire=std::move(h.messages.front());h.messages.pop_front();}
+  Header held;assert(vtwire::header(wire.data(),uint32_t(wire.size()),held)&&held.type==cc("Demt"));
+  // The empty native picture is emitted but its Demt ACK is deliberately withheld: +dec cannot go QUIET.
+  assert(h.pending==1&&h.completions[h.token(1)]++==0);--h.pending;++h.empties;
+  ++h.epoch;const auto handoffs=gVt.handoffs;
+  assert(!h.createDecoder(cc("hvc1")));
+  {std::lock_guard<std::mutex> l(h.queueMutex);assert(h.messages.empty());}   // no -12910: the successor waits on the host
+  assert(first->retireWanted&&first->successor&&nativeHolder()==first&&gVt.handoffs==handoffs+1);
+  assert(!h.acknowledge(held));   // the current picture and its synchronous original now settle normally
+  const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+  for(;;){
+    bool reply=false;{std::lock_guard<std::mutex> l(h.queueMutex);
+      for(const auto &m:h.messages){Header header;if(vtwire::header(m.data(),uint32_t(m.size()),header)&&
+        header.type==cc("+dec")&&(header.flags&FlagReply)){reply=true;break;}}}
+    if(reply)break;
+    if(std::chrono::steady_clock::now()>=end){
+      std::fprintf(stderr,"busy +dec timeout: stopping %u firstError %d pending %u guest %u current %u running %u close %d\n",
+        unsigned(first->stopping),first->firstError,first->frames.pending,first->guest.type,unsigned(first->current),unsigned(first->workerRunning),first->closeError);
+      for(const auto &line:debugLog)std::fputs(line.c_str(),stderr);for(const auto &line:debugWorkerLog)std::fputs(line.c_str(),stderr);std::abort();
+    }
+    h.pump(false);std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  h.workerThread.join();
+  assert(replyStatus(h)==0&&first->parked&&!first->native&&!first->workerRunning&&!nativeHolder());
+  h.codecQuery(cc("hvc1"));   // the next selector publishes the admitted successor and parks the predecessor
+  Session *second=h.session();assert(second&&second!=first&&h.client->parked[0]==first&&!second->started);
+  h.drain();h.requestType(cc("-dec"),150);assert(!h.client->session);
+  uint8_t b[128];Writer w(b,sizeof b);w.header(cc("-dec"),FlagRequest,first->uuid,151);
+  assert(!h.ingress(w,b)&&!h.client->parked[0]);
+  wideHeld=false;pianovideo::decodeHevcL61=0;native.copyNoShow=false;native.reset();
+  ioLogCapture=nullptr;workerLogCapture=nullptr;
+  std::puts("Row 66 busy +dec PASS: no refusal, current Main10 picture ACKs before CLOSE, deferred status 0, successor published");
+}
+
+static void yieldAndReturnCase(){
+  // Real Golden Gate aerial geometry and SPS limits (IRIS-LARGE-IDR-AND-AERIAL-REA.md): Main10 L6.1,
+  // 3840x2160, WPP, DPB 6 / reorder 4. Do not substitute the older synthetic reorder-2 fixture here.
+  const hevcfixture::Vui rate{.scale=240,.ticks=1};
+  const hevcfixture::Fixture aerial(10,true,3840,2160,183,0,4,&rate,nullptr,0,false,6);
+  const auto au=avcfixture::lengthPrefixed({aerial.slice()});
+  const auto nameClient=[](Harness &h,const char *name){
+    std::memset(h.client->name,0,sizeof h.client->name);std::strcpy(h.client->name,name);
+  };
+  const auto until=[](auto ready){
+    const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+    while(!ready()){assert(std::chrono::steady_clock::now()<end);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+  };
+  const auto hasReply=[](Harness &h,uint32_t type,uint64_t request){
+    std::lock_guard<std::mutex> l(h.queueMutex);
+    for(const auto &m:h.messages){Header header;if(vtwire::header(m.data(),uint32_t(m.size()),header)&&
+      header.type==type&&(header.flags&FlagReply)&&header.request==request)return true;}
+    return false;
+  };
+  const auto dropType=[](Harness &h,uint32_t type){
+    std::lock_guard<std::mutex> l(h.queueMutex);
+    h.messages.erase(std::remove_if(h.messages.begin(),h.messages.end(),[&](const auto &m){
+      Header header;return vtwire::header(m.data(),uint32_t(m.size()),header)&&header.type==type;
+    }),h.messages.end());
+  };
+  const auto sendTo=[](Harness &h,const uint8_t *uuid,uint32_t type,uint64_t id){
+    uint8_t b[128];Writer w(b,sizeof b);w.header(type,FlagRequest,uuid,id);return h.ingress(w,b);
+  };
+  native.reset();native.submitLimit=1000;native.copyNoShow=true;
+  piano_video_vt_park_ms=0;piano_video_vt_retire_wait_ms=0;wideHeld=true;pianovideo::decodeHevcL61=1;
+  const auto handoffs=gVt.handoffs,pendingStarts=gVt.leasePending,resumed=gVt.leaseResumed;
+  Harness wallpaper(false);nameClient(wallpaper,"WallpaperAerials");
+  assert(!wallpaper.createDecoder(cc("hvc1"))&&replyStatus(wallpaper)==0);
+  Session *holder=wallpaper.session();
+  assert(!wallpaper.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true));
+  assert(replyStatus(wallpaper)==0&&nativeHolder()==holder&&holder->started&&holder->syncCompletion);
+  assert(holder->config.s.width==3840&&holder->config.s.height==2160&&holder->config.depth==10&&
+    holder->config.s.maxDpb==6&&holder->config.s.maxReorder==4&&holder->config.hevcHighLevel);
+
+  // A player's dsta gets no immediate creation refusal. The aerials worker closes, parks its holder,
+  // then completes the player's dsta 0 and starts its native worker.
+  Harness player(false);nameClient(player,"QuickTime");
+  assert(!player.createDecoder(cc("avc1"))&&replyStatus(player)==0);
+  Session *playerSession=player.session();
+  assert(!player.startDecoder()&&!hasReply(player,cc("dsta"),2));
+  until([&]{return hasReply(player,cc("dsta"),2)&&nativeHolder()==playerSession;});
+  assert(replyStatus(player)==0&&playerSession->started&&!playerSession->yieldWanted&&nativeHolder()==playerSession);
+  assert(wallpaper.workerThread.joinable());wallpaper.workerThread.join();
+  assert(holder->parked&&!holder->native&&!holder->workerRunning&&gVt.handoffs==handoffs+1);
+
+  // The next aerials +dec publishes the retired holder. Its dsta is also status 0, but lease-pending:
+  // no native worker and no software-selection error while the player owns the core.
+  ++wallpaper.epoch;assert(!wallpaper.createDecoder(cc("hvc1"))&&replyStatus(wallpaper)==0);
+  Session *waiting=wallpaper.session();
+  assert(waiting&&waiting!=holder&&wallpaper.client->parked[0]==holder);
+  assert(!wallpaper.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true));
+  assert(replyStatus(wallpaper)==0&&waiting->leasePending&&!waiting->started&&!waiting->workerRunning&&
+    nativeHolder()==playerSession&&gVt.leasePending==pendingStarts+1);
+  assert(waiting->config.s.maxDpb==6&&waiting->config.s.maxReorder==4);
+  const uint64_t parkedFrames=gVt.parkedFrames;
+  assert(wallpaper.submitLargeFrame(holder->uuid,(holder->client->nextRequest<<32)|90,90,au)==kBadState&&
+    gVt.parkedFrames==parkedFrames+1);   // the parked aerial drops a picture; it never re-selects software
+
+  // The player really uses the native session, not VCPHEVC: this AU goes through native submit/poll/close.
+  player.allowEmpty=true;player.messages.clear();
+  assert(!player.submitFrame(playerSession->uuid,player.token(1),1));
+  while(player.empties<1)player.pump();
+  assert(native.submits==1&&nativeHolder()==playerSession);
+
+  // A second player gets exactly today's busy refusal; it cannot displace the first player.
+  Harness second(false);nameClient(second,"QuickTime");
+  assert(!second.createDecoder(cc("avc1"))&&replyStatus(second)==0);
+  const auto nativeBusy=gVt.nativeBusy;
+  assert(!second.startDecoder()&&replyStatus(second)==kDecodeError&&nativeHolder()==playerSession&&
+    gVt.nativeBusy==nativeBusy+1&&!second.session()->started);
+  second.requestType(cc("-dec"),150);assert(!second.client->session);
+
+  // Closing the player frees the core. The waiting aerial's first real Main10 AU opens native and is submitted;
+  // its parked predecessor stays out of the way.
+  player.invalidating=true;player.requestType(cc("dinv"),160);
+  while(!player.dinvReplies)player.pump();
+  until([&]{IOLockLock(playerSession->lock);const bool running=playerSession->workerRunning;IOLockUnlock(playerSession->lock);return !running;});
+  assert(player.dinvStatus==0&&!nativeHolder());
+  player.requestType(cc("-dec"),161);assert(!player.client->session);
+
+  wallpaper.allowEmpty=true;wallpaper.syncOriginals=true;wallpaper.messages.clear();
+  assert(!kernelThreadJoinTarget);kernelThreadJoinTarget=&wallpaper.workerThread;
+  const int resumedFrame=wallpaper.submitLargeFrame(waiting->uuid,wallpaper.token(1),1,au,9);
+  kernelThreadJoinTarget=nullptr;assert(!resumedFrame);
+  assert(nativeHolder()==waiting&&waiting->started&&!waiting->leasePending&&gVt.leaseResumed==resumed+1);
+  dropType(wallpaper,cc("Dpba"));
+  while(wallpaper.empties<1)wallpaper.pump();
+  while(wallpaper.admissions<1)wallpaper.pump();
+  assert(native.submits==2&&wallpaper.pending==0&&nativeHolder()==waiting);
+
+  wallpaper.invalidating=true;wallpaper.requestType(cc("dinv"),170);
+  while(!wallpaper.dinvReplies)wallpaper.pump();
+  assert(wallpaper.workerThread.joinable());wallpaper.workerThread.join();wallpaper.drain();
+  assert(wallpaper.dinvStatus==0&&!nativeHolder());
+  wallpaper.requestType(cc("-dec"),171);assert(!wallpaper.client->session);
+  assert(!sendTo(wallpaper,holder->uuid,cc("-dec"),172)&&!wallpaper.client->parked[0]);
+  wideHeld=false;pianovideo::decodeHevcL61=0;native.copyNoShow=false;native.reset();
+  char state[1024];piano_video_vt_report(state,sizeof state);
+  assert(std::strstr(state,"share-handoffs")&&std::strstr(state,"lease-pending")&&std::strstr(state,"lease-resumed"));
+  std::puts("Row 66 shared lease PASS: real aerial DPB6/reorder4; player preempts, aerials +dec/dsta status 0, "
+            "parked-frame refusal, second player unchanged, native handback on first dfrm");
+}
+
 static void chromeVp9Default() {
   // The GPU process registers supplemental VP9 before caching its hardware probe.
   // Feed the PV side of that probe using the initial codec settings.
@@ -2821,6 +2980,8 @@ int main(int argc,char **argv){
     assert(stats.admitted && stats.declined && stats.frames>=4 && std::strstr(state,expected));
   }
   aerialsSynchronousCase();
+  aerialsBusyPlusDecCase();
+  yieldAndReturnCase();
   quietWorkerCase();
   for(const auto *scenario:pipelineScenarios)pipelineCase(scenario);
   serialSwitchCase();

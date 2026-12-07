@@ -1202,7 +1202,10 @@ void worker(void *arg,wait_result_t){
         s->native,s->closeError,s->frames.cancelled,s->surfaceOpens,s->surfaceCloses,s->maps,s->frames.highWater);
   if(s->direct)IOLog("PianoVideoVT direct: session %u in-place %u copied %u no-output %u\n",s->native,s->directPictures,s->directCopies,s->directEmpty);
   ++gVt.closed;
-  s->native=0;clearNativeHolder(s);
+  s->native=0;
+  if(s->retireWanted&&s->successor&&s->successor->client!=s->client)
+    __atomic_store_n(&gVt.nativeHolder,s->successor,__ATOMIC_RELEASE);   // reserve the free core for the waiting player
+  else clearNativeHolder(s);
   if(s->invalidateRequest){
     if(!s->abandoning){
       Header h;h.type=cc("dinv");h.request=s->invalidateRequest;memcpy(h.uuid,s->uuid,16);
@@ -1471,7 +1474,7 @@ void countAdmission(Session *s){
 }
 Session *newDecoderSession(Client *c,uint32_t codec,const uint8_t *uuid){
   Session *s=new Session();if(s)s->lock=IOLockAlloc();
-  if(!s||!s->lock){if(s){IOLockFree(s->lock);delete s;}return nullptr;}
+  if(!s||!s->lock){if(s){if(s->lock)IOLockFree(s->lock);delete s;}return nullptr;}
   s->selectedCodec=codec;s->client=c;memcpy(s->uuid,uuid,16);s->syncCompletion=aerialsClient(c);return s;
 }
 // The +dec admit reply is shared by the ordinary path and the worker-owned aerials handoff.
@@ -1527,11 +1530,16 @@ int busyStart(Session *s,const Header &h,bool &handled){
 int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
   IOLockLock(s->lock);const bool abandoned=s->abandoning;IOLockUnlock(s->lock);
   if(abandoned)return kDecodeError;
-  const int rc=piano_video_native_open(&s->native);
+  const int rc=[&]{
+    Session *reserved=nativeHolder();
+    if(reserved&&reserved!=s)return -16;   // a closing holder or its named successor reserves the core through handoff
+    return piano_video_native_open(&s->native);
+  }();
   if(rc){
+    clearNativeHolder(s);   // drops only a self-reservation; never another session's acquired lease
     ++gVt.nativeBusy;gVt.lastNativeBusy=rc;gVt.lastBusyPid=s->client->pid;
     if(arbitrate){bool handled=false;const int result=busyStart(s,h,handled);if(handled)return result;}
-    IOLog("PianoVideoVT state: dsta pid %d native lease refused %d (another session holds the core): this session falls back\n",s->client->pid,rc);
+    if(answer)IOLog("PianoVideoVT state: dsta pid %d native lease refused %d (another session holds the core): this session falls back\n",s->client->pid,rc);
     return answer?startError(s,h,webKitFallback(s)?kDecoderUnavailable:kDecodeError):rc;
   }
   s->leased=s->native;s->closeError=0;
@@ -1596,9 +1604,9 @@ void completeLeaseHandoff(Session *s){
   Header h;h.type=cc("dsta");h.request=next->handoffRequest;memcpy(h.uuid,next->uuid,16);
   IOLockLock(next->lock);const bool abandoned=next->abandoning;IOLockUnlock(next->lock);
   if(!abandoned){
-    if(handoffError)startError(next,h,webKitFallback(next)?kDecoderUnavailable:kDecodeError);
+    if(handoffError){clearNativeHolder(next);startError(next,h,webKitFallback(next)?kDecoderUnavailable:kDecodeError);}
     else startNative(next,h,false,true);
-  }
+  }else clearNativeHolder(next);
   IOLockLock(next->lock);next->yieldWanted=false;IOLockWakeup(next->lock,&next->yieldWanted,false);IOLockUnlock(next->lock);
   IOLog("PianoVideoVT row66 share: player dsta completed after aerials close session %u status %d\n",s->leased,handoffError);
 }
@@ -1948,6 +1956,7 @@ void droidvm_vthost_uuid_removed(void *host,const uint8_t *uuid){
   auto *c=static_cast<Client *>(host);
   if(!c)return;
   IOLockLock(c->lock);
+  reapAbandonedDecoder(c);
   if(c->session&&!memcmp(c->session->uuid,uuid,16))abandonDecoder(c);
   unsigned slot=0;
   if(Session *p=parkedSession(c,uuid,&slot)){c->parked[slot]=nullptr;destroy(p);}
@@ -2130,7 +2139,7 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     case cc("dfrm"):{
       if(s->leasePending){
         if(nativeHolder()){IOLockUnlock(c->lock);return kBadState;}
-        Header startHeader;h.type=cc("dsta");startHeader.request=s->handoffRequest;memcpy(startHeader.uuid,s->uuid,16);
+        Header startHeader{};startHeader.type=cc("dsta");startHeader.request=s->handoffRequest;memcpy(startHeader.uuid,s->uuid,16);
         const int rc=startNative(s,startHeader,false,false);
         if(rc){IOLockUnlock(c->lock);return kBadState;}
       }
