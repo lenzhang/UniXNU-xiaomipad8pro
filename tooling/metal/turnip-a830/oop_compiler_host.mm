@@ -288,12 +288,14 @@ static void runDefaultChecks(id<MTLDevice> device, bool inproc) {
         id<MTLLibrary> bad = compileSource(device, "kernel void broken( { this is not MSL ]]", &error);
         CHECK(bad == nil, "the broken source is refused");
         CHECK(error != nil, "the refusal carries an error");
-        CHECK(error && [error.domain isEqualToString:MTLLibraryErrorDomain] &&
-              error.code == MTLLibraryErrorCompileFailure,
+        const bool compileFailure = error && [error.domain isEqualToString:MTLLibraryErrorDomain] &&
+            error.code == MTLLibraryErrorCompileFailure;
+        CHECK(compileFailure,
               "the refusal is MTLLibraryErrorDomain Code=%ld (CompileFailure=%ld)",
               error ? (long)error.code : -1L, (long)MTLLibraryErrorCompileFailure);
         CHECK(error && error.localizedDescription.length > 0, "the refusal carries the compiler's message");
-        printf("PASS: MTLLibraryErrorDomain / MTLLibraryErrorCompileFailure\n");
+        if (!bad && compileFailure && error.localizedDescription.length > 0)
+            printf("PASS: MTLLibraryErrorDomain / MTLLibraryErrorCompileFailure\n");
         printf("refusal: %s\n", error.localizedDescription.UTF8String ?: "?");
         if (!inproc) CHECK(!compilerMapped(true), "after the refusal, no compiler image is mapped (no fallback, no masking)");
 
