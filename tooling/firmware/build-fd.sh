@@ -3,9 +3,9 @@
 # FD A (out/fd/piano-uefi-A-bundled.fd) with every delta of firmware/patches/: tooling/firmware/setup-mu.sh, then
 # tooling/unixnu.sh build firmware (DarwinBoot from out/deps/DarwinBoot with firmware/patches/darwinboot/), checked and stamped:
 #   <fd>.ram-payload-first   its SHA-256: UniXNU.efi has firmware/patches/unixnu/0001 (a boot image's RAM payload wins over the ESP)
-#   <fd>.ram-window          its SHA-256 and DarwinBoot's window bound: DarwinBoot.efi has firmware/patches/darwinboot/0001 (XNU's
-#                            RAM window up to 13 GiB); tooling/bootimg/build-ram-images.py refuses an ADT asking for more than
-#                            8 GiB with an FD without it (that DarwinBoot rejects the ADT: no boot)
+#   <fd>.ram-window          its SHA-256 and DarwinBoot's legacy L2 parser bound (13 GiB); the boot-probed L0/L1 plan is not
+#                            a per-SKU window request. tooling/bootimg/build-ram-images.py uses this only for old-ADT compatibility.
+#   <fd>.memory-plan         its SHA-256 and plan version 1: DarwinBoot.efi has firmware/patches/darwinboot/0006 (FDT/UEFI probe).
 # The previous FD is kept as <fd>.prev (with its stamps): the rollback when the new one does not boot.
 #   tooling/firmware/build-fd.sh          JOBS (default 10); the log is out/fd/build-A-bundled.log
 #   tooling/firmware/build-fd.sh --icon-dir DIR   Build with local icon masters and save the FD in a separate private directory.
@@ -34,6 +34,12 @@ FD_DIR=out/fd
 FD_FILE=$FD_DIR/piano-uefi-A-bundled.fd
 mkdir -p "$FD_DIR"
 tooling/firmware/setup-mu.sh
+# pianoPkg is a separate checkout from DarwinBoot. Keep this WP2 patch under the allowed darwinboot directory and apply it
+# explicitly; setup-mu.sh's DarwinBoot series must not try to apply a pianoPkg patch. Safe to rerun.
+pkg_patch=firmware/patches/darwinboot/pianoPkg-memory-map-boot-services.patch
+if ! git -C "$R/piano-uefi-UniXNU-piano" apply --reverse --check "$D/$pkg_patch" 2>/dev/null; then
+  git -C "$R/piano-uefi-UniXNU-piano" apply "$D/$pkg_patch"
+fi
 ln -sfn "$R/piano-uefi-UniXNU-piano/uefi/Binaries/piano" "$M/Binaries/piano"
 build_args=(firmware --skip-preflight -j "${JOBS:-10}")
 picker_check=--require-picker
@@ -81,6 +87,10 @@ python3 - "$B/AARCH64/DarwinBoot.efi" <<'EOF' || { echo "DarwinBoot.efi lacks fi
 import sys
 sys.exit(0 if 'taken (largest run)'.encode('utf-16-le') in open(sys.argv[1], 'rb').read() else 1)
 EOF
+python3 - "$B/AARCH64/DarwinBoot.efi" <<'EOF' || { echo "DarwinBoot.efi lacks firmware/patches/darwinboot/0006" >&2; exit 1; }
+import sys
+sys.exit(0 if 'memory-plan L%u'.encode('utf-16-le') in open(sys.argv[1], 'rb').read() else 1)
+EOF
 if [ "${PIANO_EFI_MAP_AUDIT_FD:-0}" = 1 ]; then
   LC_ALL=C grep -aFq 'piano-efi-map-audit' "$B/AARCH64/DarwinBoot.efi" ||
     { echo "DarwinBoot.efi lacks the EFI map recorder" >&2; exit 1; }
@@ -88,7 +98,7 @@ fi
 python3 tooling/switch/check-fd-patch.py --fd "$B/FV/SILICIUM_UEFI.fd" "$picker_check"
 if [ -f "$FD_FILE" ] && ! cmp -s "$FD_FILE" "$B/FV/SILICIUM_UEFI.fd"; then
   cp "$FD_FILE" "$FD_FILE.prev"
-  for s in ram-payload-first ram-window; do
+  for s in ram-payload-first ram-window memory-plan; do
     if [ -f "$FD_FILE.$s" ]; then cp "$FD_FILE.$s" "$FD_FILE.prev.$s"; else rm -f "$FD_FILE.prev.$s"; fi
   done
 fi
@@ -96,4 +106,5 @@ cp "$B/FV/SILICIUM_UEFI.fd" "$FD_FILE"
 SUM=$(shasum -a 256 "$FD_FILE" | cut -c1-64)
 echo "$SUM" > "$FD_FILE.ram-payload-first"
 echo "$SUM 0x340000000" > "$FD_FILE.ram-window"
-echo "$FD_FILE: sha256 $SUM (RAM payload first; RAM window up to 13 GiB)"
+echo "$SUM 1" > "$FD_FILE.memory-plan"
+echo "$FD_FILE: sha256 $SUM (RAM payload first; memory plan v1; legacy L2 window up to 13 GiB)"
