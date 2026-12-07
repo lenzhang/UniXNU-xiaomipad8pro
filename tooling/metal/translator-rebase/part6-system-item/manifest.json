@@ -4,13 +4,13 @@
   "bundle": "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle",
   "extensions_bundle": "/System/Library/Extensions/NativeAdrenoMetal.bundle",
   "cryptex_bundle": "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/NativeAdrenoMetal.bundle",
-  "candidate_tar_sha256": "f61d8e37acf336de1a409c8a09cde43ca87ff2265affcc892c3c20df87c485",
+  "candidate_tar_sha256": "f61d8e37acf336de1a409c8a09cde43ca87ff2265affcc892c3c3c20df87c485",
   "predecessor": {
     "release": "w49-r5u9k pad1 daily",
     "esp_sha256": "82052e44dc01b3bc145c42842cdb71c93b15d1b29929fe569754f6a3a2efe537",
     "esp_record_sha256": "b9559f06dca1c78f8dafa2a9e81f44de798be2ed9d41c52417a1766c7175c973",
     "trust_sha256": "a57163588c60e917bba9a7d205fc13b2293ef1afef0737efd18a87ded5bc63f6",
-    "deployment_sha256": "1be8460932d093f9f06a73a1760b985606546664ab4b1b02391f178fc2fa67",
+    "deployment_sha256": "1be8460932d093f9f06a73a1760b985606546664ab4b1c1b02391f178fc2fa67",
     "stage_manifest_sha256": "4a9b40e1fb3e1e1f0a25d00fc182a0f220631326246d249da761ddcc968fa153"
   },
   "files": {
