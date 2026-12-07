@@ -1083,10 +1083,10 @@ index f2ee531..0000000
 -#endif
 diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
 new file mode 100644
-index 0000000..5445380
+index 0000000..b590cb8
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/MemoryPlan.h
-@@ -0,0 +1,641 @@
+@@ -0,0 +1,652 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_MEMORY_PLAN_H
 +#define DARWINBOOT_MEMORY_PLAN_H
@@ -1354,6 +1354,13 @@ index 0000000..5445380
 +  for (; s[i]; ++i) { if (p[i] != (unsigned char)s[i]) { return 0; } }
 +  return p[i] == 0;
 +}
++static inline int mp_value_string(const unsigned char *p, unsigned int bytes, const char *s) {
++  unsigned int i = 0;
++  for (; s[i]; ++i) {
++    if (i >= bytes || p[i] != (unsigned char)s[i]) { return 0; }
++  }
++  return i + 1 == bytes && p[i] == 0;
++}
 +static inline int mp_memory_name(const unsigned char *p) {
 +  return mp_string(p, "memory") || (p[0] == 'm' && p[1] == 'e' && p[2] == 'm' && p[3] == 'o' &&
 +                                    p[4] == 'r' && p[5] == 'y' && p[6] == '@');
@@ -1393,7 +1400,8 @@ index 0000000..5445380
 +  unsigned int version = mp_be32(fdt + 20), last = mp_be32(fdt + 24);
 +  unsigned int size_strings = mp_be32(fdt + 32), size_struct = mp_be32(fdt + 36);
 +  (void)off_rsv; // checked below from the header again; this keeps all header fields explicitly bounded
-+  if (version < 16 || last > 17 || off_struct > bytes || size_struct > bytes - off_struct ||
++  if (version < 16 || last > 17 || off_struct < 40 || off_strings < 40 || mp_be32(fdt + 16) < 40 ||
++      size_struct < 4 || off_struct > bytes || size_struct > bytes - off_struct ||
 +      off_strings > bytes || size_strings > bytes - off_strings) { return 0; }
 +  unsigned int rsv = mp_be32(fdt + 16), struct_end = off_struct + size_struct, strings_end = off_strings + size_strings;
 +  if ((rsv & 7) || rsv > bytes - 16) { return 0; }
@@ -1415,7 +1423,10 @@ index 0000000..5445380
 +      unsigned int end = off;
 +      while (end < struct_end && fdt[end]) { ++end; }
 +      if (end == struct_end) { return 0; }
-+      if (!begun) { if (depth != 0 || end != off) { return 0; } begun = 1; }
++      if (depth == 0) {
++        if (begun || end != off) { return 0; }
++        begun = 1;
++      } else if (!begun) { return 0; }
 +      MP_FDT_NODE *n = &stack[depth];
 +      mp_zero(n, sizeof(*n)); n->name = fdt + off;
 +      ++depth;
@@ -1444,8 +1455,8 @@ index 0000000..5445380
 +      const unsigned char *value = fdt + off;
 +      MP_FDT_NODE *n = &stack[depth - 1];
 +      if (mp_string(name, "reg")) { n->reg = value; n->reg_len = len; }
-+      else if (mp_string(name, "device_type")) { n->memory = mp_string(value, "memory"); }
-+      else if (mp_string(name, "status")) { n->disabled = !(mp_string(value, "okay") || mp_string(value, "ok")); }
++      else if (mp_string(name, "device_type")) { n->memory = mp_value_string(value, len, "memory"); }
++      else if (mp_string(name, "status")) { n->disabled = !(mp_value_string(value, len, "okay") || mp_value_string(value, len, "ok")); }
 +      else if (mp_string(name, "#address-cells")) { if (len != 4) { return 0; } n->address_cells = mp_be32(value); n->have_address = 1; }
 +      else if (mp_string(name, "#size-cells")) { if (len != 4) { return 0; } n->size_cells = mp_be32(value); n->have_size = 1; }
 +      if (depth == 2 && mp_string(n->name, "ddr-regions") && mp_region_name(name)) {

@@ -92,6 +92,18 @@ class CheckMemoryPlan(unittest.TestCase):
         self.assertIn('window 0x8c0000000..', out)
         self.assertRegex(out, r'stranded [1-9][0-9]* MiB')
 
+    def test_partial_adt_is_not_misclassified_as_l2(self):
+        adt, collection, _, _ = self.case('partial', universal=False)
+        raw = bytearray(adt.read_bytes())
+        off, end = adt_memory_plan.find_chosen(raw)
+        raw[end:end] = adt_fixtures.prop('piano-memory-plan', bytes(80))
+        struct.pack_into('<I', raw, off, struct.unpack_from('<I', raw, off)[0] + 1)
+        adt.write_bytes(raw)
+        result = subprocess.run([sys.executable, str(TOOLS / 'check-ram-window.py'), '--adt', str(adt),
+                                 '--kc', str(collection)], capture_output=True, text=True, cwd=DEVICE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('incomplete memory-plan placeholder set', result.stdout + result.stderr)
+
     def test_old_adt_stays_l2(self):
         adt, collection, _, _ = self.case('legacy', universal=False)
         fd = self.root / 'legacy.fd'

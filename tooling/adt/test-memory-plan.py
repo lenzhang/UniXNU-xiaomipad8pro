@@ -153,6 +153,21 @@ class MemoryPlanFixtures(unittest.TestCase):
         p = self.mp.build(b'not an fdt', FDT_PA, conventional(banks), 120 * MiB)
         self.assertEqual((p.level, p.reason), (1, 2))
 
+    def test_short_structure_and_unterminated_values_are_l1(self):
+        banks, grants = sku('16g')
+        builder = Fdt()
+        fdt = builder.build(banks, grants, HELD)
+        short = bytearray(fdt)
+        struct.pack_into('>I', short, 36, 0)
+        p = self.mp.build(short, FDT_PA, conventional(banks), 120 * MiB)
+        self.assertEqual((p.level, p.reason), (1, 2))
+        bad_value = bytearray(fdt)
+        marker = struct.pack('>III', 3, 7, builder.names['device_type'])
+        at = bad_value.index(marker)
+        struct.pack_into('>I', bad_value, at + 4, 0)
+        p = self.mp.build(bad_value, FDT_PA, conventional(banks), 120 * MiB)
+        self.assertEqual((p.level, p.reason), (1, 2))
+
     def test_fdt_outside_banks_is_l1(self):
         banks, grants = sku('16g')
         fdt = Fdt().build(banks, grants, HELD)

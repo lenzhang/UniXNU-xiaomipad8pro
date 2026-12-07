@@ -59,7 +59,10 @@ def chosen(adt_path):
                 raise ValueError(f'{adt_path}: missing or invalid /chosen DRAM window properties')
             result = {k: struct.unpack('<Q', v)[0] for k, v in values.items()}
             memory = load('adt_memory_plan', DEVICE / 'tooling/adt/adt_memory_plan.py')
-            result['universal'] = memory.has_memory_plan(Path(adt_path).read_bytes())
+            placeholders = memory.memory_plan_properties(Path(adt_path).read_bytes())
+            if placeholders and set(placeholders) != memory.NAMES:
+                raise ValueError(f'{adt_path}: incomplete memory-plan placeholder set (not an old L2 ADT)')
+            result['universal'] = bool(placeholders)
             return result
     raise ValueError(f'{adt_path}: no /chosen')
 

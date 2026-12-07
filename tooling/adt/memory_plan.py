@@ -95,7 +95,7 @@ int mp_finalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned in
     def build(self, fdt, fdt_address, efi, used, kernel_offset=0):
         plan = Plan()
         descriptors = self.efi(efi)
-        data = ctypes.create_string_buffer(fdt) if fdt is not None else None
+        data = ctypes.create_string_buffer(bytes(fdt)) if fdt is not None else None
         self.lib.mp_build(ctypes.byref(plan), data, len(fdt) if fdt is not None else 0, fdt_address,
                           descriptors, len(descriptors), used, kernel_offset)
         return plan
