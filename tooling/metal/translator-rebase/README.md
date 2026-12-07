@@ -51,6 +51,19 @@ encoder supplies their bindings. `scripts/build-desktop-probes.sh` builds
 `icb-check`, which verifies ordered submissions on hostsim and the selected
 pixels on hardware.
 
+Run `bash "$KIT/run-glcoreir.sh" fixtures` with the NAM, Turnip, and
+`nam-gl-compiler` together under `$KIT/nam` and the captures under
+`$KIT/gl-fixtures`. The script opens that NAM with `NAM_TEST_BINARY`,
+`NAM_TEST_ICD`, and a fresh `NAM_TEST_CACHE`. The `legacy` and `core`
+window modes use `libgminject.dylib` and the `GMI_*` variables.
+
+For `oop-compiler-check` without stress or transport options, require exit
+status 0 and the line `PASS: oop compiler host`. The probe checks the
+`MTLLibraryErrorDomain` domain and `MTLLibraryErrorCompileFailure` code
+before printing the syntax diagnostic. Older probes print `refusal:` with
+the compiler diagnostic. The current probe also prints
+`PASS: MTLLibraryErrorDomain / MTLLibraryErrorCompileFailure`.
+
 The [legacy migration audit](legacy-bridge-audit.tsv) tracks source
 coverage against the 116 byte-pinned patches and records outstanding
 comparisons. The candidate uses the translator pin in `pins.txt`. Use the
