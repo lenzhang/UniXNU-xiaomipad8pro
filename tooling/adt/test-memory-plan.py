@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from memory_plan import MemoryPlan, ranges
+from memory_plan import MemoryPlan, ranges, TAKEN_AS_BUILT, TAKEN_AS_L1, TAKEN_NOT, OUT_OF_RESOURCES
 
 MiB = 1 << 20
 GiB = 1 << 30
@@ -293,6 +293,102 @@ class MemoryPlanFixtures(unittest.TestCase):
         final = [(0x89e00000 + i * 2 * PAGE, PAGE, 7) for i in range(129)]
         self.assertFalse(self.mp.finalize(p, final, []))
         self.assertEqual((p.outside_count, p.kept_count, p.outside_bytes), (0, 0, 0))
+
+
+L0_RUNS = [(0x880000000, 0x8af6fd000 - 0x880000000), (0x8b0000000, 0x8b5500000 - 0x8b0000000),
+           (0x8b5700000, 0x8b7500000 - 0x8b5700000), (0x8c0000000, 0xbffc00000 - 0x8c0000000)]
+L1_RUN = (0x8c0004000, 0x33fc00000)                                     # today's window: 13308 MiB at the KC's block offset
+
+
+class MemoryPlanTakeFixtures(unittest.TestCase):
+    """Phase A, the allocation. The first MEM RAM image (2026-12-08 03:41) brought no gadget up and never returned to fastboot;
+    the one path that does exactly that without reaching XNU is an L0 run the firmware refuses at its address (DarwinBoot's
+    `boot refused`). A refused run now completes the boot as L1 from the same map, with the placeholders holding that L1 plan."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mp = MemoryPlan()
+
+    def l0(self, offset=0x4000):
+        banks, grants = sku('16g')
+        return self.mp.build(Fdt().build(banks, grants, HELD), FDT_PA, conventional(banks), 120 * MiB, kernel_offset=offset)
+
+    def test_l0_is_taken_as_built(self):
+        p = self.l0()
+        self.assertEqual((p.level, ranges(p, 'high')), (0, L0_RUNS))
+        before = bytes(p)
+        outcome, held, refused, refused_status, status, calls = self.mp.take(p, conventional(sku('16g')[0]), kernel_offset=0x4000)
+        self.assertEqual((outcome, held, refused, refused_status, status), (TAKEN_AS_BUILT, 4, 0, 0, 0))
+        self.assertEqual(calls, [('take', base, size) for base, size in L0_RUNS])   # at the address, nothing given back
+        self.assertEqual(bytes(p), before, 'the normal L0 path leaves the plan as built')
+
+    def test_refused_run_2_is_l1(self):
+        p = self.l0()
+        outcome, held, refused, refused_status, status, calls = self.mp.take(
+            p, conventional(sku('16g')[0]), refuse={0x8b5700000}, kernel_offset=0x4000)
+        self.assertEqual((outcome, held, refused, refused_status, status), (TAKEN_AS_L1, 1, 2, OUT_OF_RESOURCES, OUT_OF_RESOURCES))
+        self.assertEqual(calls, [('take', *L0_RUNS[0]), ('take', *L0_RUNS[1]), ('take', *L0_RUNS[2]),
+                                 ('give', *L0_RUNS[0]), ('give', *L0_RUNS[1]),
+                                 ('replan', 2, OUT_OF_RESOURCES), ('take', *L1_RUN)])
+        self.assertEqual((p.level, p.reason), (1, 8))                    # L1 for PLACEMENT: the run could not be placed
+        self.assertEqual((p.window_base, p.window_size, p.main_end, p.pram_base, p.usable),
+                         (0x8c0004000, 0x33fc00000, 0xc00000000, 0xbffe00000, 0x33fc00000))
+        self.assertEqual((p.high_count, ranges(p, 'high')), (1, [L1_RUN]))
+        self.assertEqual((p.bank_count, ranges(p, 'banks')), (1, [(0x8c0004000, 0x33fffc000)]))
+        self.assertEqual((p.excluded_count, p.low_count, p.outside_count, p.kept_count, p.outside_bytes), (0, 0, 0, 0, 0))
+        # The fallback L1 is today's geometry: the plan MemoryPlanBuild gives without an FDT, bar the reason.
+        direct = self.mp.build(None, 0, conventional(sku('16g')[0]), 120 * MiB, kernel_offset=0x4000)
+        self.assertEqual((direct.level, direct.reason), (1, 1))
+        for field in ('window_base', 'window_size', 'main_end', 'pram_base', 'dram_base', 'dram_size', 'usable', 'bank_count',
+                      'excluded_count', 'low_count', 'high_count'):
+            self.assertEqual(getattr(p, field), getattr(direct, field), field)
+        for name in ('banks', 'high', 'excluded', 'low', 'outside', 'kept'):
+            self.assertEqual(ranges(p, name), ranges(direct, name), name)
+        # The placeholders hold the L1 plan: one bank, no hole, no outside run, a level-1 summary.
+        banks, excluded, outside, kept, summary = self.mp.encode(p)
+        self.assertEqual((banks[:16], banks[16:]), (struct.pack('<QQ', 0x8c0004000, 0x33fffc000), bytes(16 * 15)))
+        self.assertEqual((excluded, outside, kept), (bytes(16 * 16), bytes(128 * 16), bytes(16 * 16)))
+        self.assertEqual(struct.unpack_from('<4I', summary), (1, 1, 1, 0))
+        self.assertEqual(struct.unpack_from('<Q', summary, 24)[0], 0x8c0004000)
+        self.assertEqual(struct.unpack_from('<Q', summary, 32)[0], 0x33fc00000)
+
+    def test_refused_last_run_is_l1(self):
+        p = self.l0()
+        outcome, held, refused, _, status, calls = self.mp.take(
+            p, conventional(sku('16g')[0]), refuse={0x8c0000000}, kernel_offset=0x4000)
+        self.assertEqual((outcome, held, refused, status), (TAKEN_AS_L1, 1, 3, OUT_OF_RESOURCES))
+        self.assertEqual(calls, [('take', *run) for run in L0_RUNS] + [('give', *run) for run in L0_RUNS[:3]] +
+                         [('replan', 3, OUT_OF_RESOURCES), ('take', *L1_RUN)])
+        self.assertEqual((p.level, ranges(p, 'high')), (1, [L1_RUN]))
+
+    def test_refused_l1_run_holds_nothing(self):
+        p = self.l0()
+        outcome, held, refused, _, status, calls = self.mp.take(
+            p, conventional(sku('16g')[0]), refuse={0x880000000, 0x8c0004000}, kernel_offset=0x4000)
+        self.assertEqual((outcome, held, refused, status), (TAKEN_NOT, 0, 0, OUT_OF_RESOURCES))
+        self.assertEqual(calls, [('take', *L0_RUNS[0]), ('replan', 0, OUT_OF_RESOURCES), ('take', *L1_RUN)])
+        self.assertEqual((p.level, p.reason, p.high_count), (1, 8, 1))  # the plan is L1, but its one run is not held
+
+    def test_l1_plan_refused_is_a_refusal(self):
+        banks, _ = sku('16g')
+        p = self.mp.build(None, 0, conventional(banks), 120 * MiB, kernel_offset=0x4000)
+        self.assertEqual((p.level, p.high_count), (1, 1))
+        outcome, held, refused, refused_status, status, calls = self.mp.take(
+            p, conventional(banks), refuse={L1_RUN[0]}, kernel_offset=0x4000)
+        self.assertEqual((outcome, held, refused, refused_status, status), (TAKEN_NOT, 0, 0, OUT_OF_RESOURCES, OUT_OF_RESOURCES))
+        self.assertEqual(calls, [('take', *L1_RUN)])                      # one run: no fallback to announce
+
+    def test_map_without_an_l1_window_is_a_refusal(self):
+        banks = [LOW_BANK, (0x880000000, 4 * GiB)]
+        grants = [(a, b - a) for a, b in LOW_GRANTS] + [(0x880000000, 4 * GiB)]
+        fdt = Fdt().build(banks, grants, HELD)
+        p = self.mp.build(fdt, FDT_PA, conventional(banks), 120 * MiB, kernel_offset=0x4000)
+        self.assertEqual((p.level, p.window_size), (0, 4 * GiB - 4 * MiB))
+        outcome, held, refused, _, status, calls = self.mp.take(p, conventional(banks), refuse={0x880000000}, kernel_offset=0x4000)
+        # L1 needs 3 GiB at or above 0x8c0000000; the run above it is 0x8c0000000..0x980000000 less its alignment: 3054 MiB.
+        self.assertEqual((outcome, held, refused, status), (TAKEN_NOT, 0, 0, OUT_OF_RESOURCES))
+        self.assertEqual(calls, [('take', 0x880000000, 4 * GiB - 4 * MiB)])           # the run, clipped to its window
+        self.assertEqual((p.level, p.reason, p.high_count, p.window_size), (255, 8, 0, 0))
 
 
 if __name__ == '__main__':

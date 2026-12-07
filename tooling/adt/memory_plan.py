@@ -50,6 +50,17 @@ class Plan(ctypes.Structure):
                 ('kept', Range * 16), ('high', Range * 17)]
 
 
+TAKE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))
+GIVE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64)
+REPLAN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint64, ctypes.c_void_p)
+TAKEN_AS_BUILT, TAKEN_AS_L1, TAKEN_NOT = 0, 1, 2
+OUT_OF_RESOURCES = 0x8000000000000002
+
+
+class Alloc(ctypes.Structure):
+    _fields_ = [('context', ctypes.c_void_p), ('take', TAKE), ('give', GIVE), ('replan', REPLAN)]
+
+
 class MemoryPlan:
     def __init__(self):
         self._tmp = tempfile.TemporaryDirectory(prefix='piano-memory-plan-')
@@ -60,6 +71,7 @@ class MemoryPlan:
 #include "MemoryPlan.h"
 size_t mp_plan_size(void) { return sizeof(MEMORY_PLAN); }
 size_t mp_efi_size(void) { return sizeof(MEMORY_PLAN_EFI_RANGE); }
+size_t mp_alloc_size(void) { return sizeof(MEMORY_PLAN_ALLOC); }
 void mp_build(MEMORY_PLAN *plan, const unsigned char *fdt, MEMORY_PLAN_U64 fdt_bytes, MEMORY_PLAN_U64 fdt_address,
               const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, MEMORY_PLAN_U64 used, MEMORY_PLAN_U64 offset) {
   MemoryPlanBuild(plan, fdt, fdt_bytes, fdt_address, map, count, used, offset);
@@ -68,6 +80,24 @@ int mp_finalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned in
                 const MEMORY_PLAN_RANGE *dma, int dma_count) {
   return MemoryPlanFinalize(plan, map, count, dma, dma_count);
 }
+unsigned int mp_take(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, MEMORY_PLAN_U64 offset,
+                     MEMORY_PLAN_ALLOC *alloc, unsigned int *held, unsigned int *refused,
+                     MEMORY_PLAN_U64 *refused_status, MEMORY_PLAN_U64 *status) {
+  MEMORY_PLAN_TAKE take;
+  unsigned int outcome = MemoryPlanTake(plan, map, count, offset, alloc, &take);
+  *held = take.count; *refused = take.refused; *refused_status = take.refused_status; *status = take.status;
+  return outcome;
+}
+/* The five placeholder properties of /chosen as DarwinBoot's MemoryPlanAdtWrite encodes them (the window, dram and /pram
+   words are plain WriteUnaligned64 calls of plan->window_size, dram_base, dram_size and pram_base). */
+void mp_encode(const MEMORY_PLAN *plan, unsigned char *banks, unsigned char *excluded, unsigned char *outside,
+               unsigned char *kept, unsigned char *summary) {
+  MemoryPlanEncodeRanges(plan->banks, plan->bank_count, MEMORY_PLAN_MAX_BANKS, banks);
+  MemoryPlanEncodeRanges(plan->excluded, plan->excluded_count, MEMORY_PLAN_MAX_EXCLUDED, excluded);
+  MemoryPlanEncodeRanges(plan->outside, plan->outside_count, MEMORY_PLAN_MAX_OUTSIDE, outside);
+  MemoryPlanEncodeRanges(plan->kept, plan->kept_count, MEMORY_PLAN_MAX_KEPT, kept);
+  MemoryPlanEncodeSummary(plan, summary);
+}
 ''')
         library = root / 'binding.dylib'
         subprocess.run(['clang', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC', '-I', str(root),
@@ -75,13 +105,20 @@ int mp_finalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned in
         self.lib = ctypes.CDLL(str(library))
         self.lib.mp_plan_size.restype = ctypes.c_size_t
         self.lib.mp_efi_size.restype = ctypes.c_size_t
+        self.lib.mp_alloc_size.restype = ctypes.c_size_t
         assert self.lib.mp_plan_size() == ctypes.sizeof(Plan), (self.lib.mp_plan_size(), ctypes.sizeof(Plan))
         assert self.lib.mp_efi_size() == ctypes.sizeof(EfiRange)
+        assert self.lib.mp_alloc_size() == ctypes.sizeof(Alloc), (self.lib.mp_alloc_size(), ctypes.sizeof(Alloc))
         self.lib.mp_build.argtypes = [ctypes.POINTER(Plan), ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64,
                                       ctypes.POINTER(EfiRange), ctypes.c_uint, ctypes.c_uint64, ctypes.c_uint64]
         self.lib.mp_finalize.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
                                          ctypes.POINTER(Range), ctypes.c_int]
         self.lib.mp_finalize.restype = ctypes.c_int
+        self.lib.mp_take.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint, ctypes.c_uint64,
+                                     ctypes.POINTER(Alloc), ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+                                     ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
+        self.lib.mp_take.restype = ctypes.c_uint
+        self.lib.mp_encode.argtypes = [ctypes.POINTER(Plan)] + [ctypes.c_void_p] * 5
 
     @staticmethod
     def efi(rows):
@@ -108,6 +145,41 @@ int mp_finalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned in
             records = (Range * len(dma))(*(Range(base, size) for base, size in dma))
             count = len(dma)
         return self.lib.mp_finalize(ctypes.byref(plan), descriptors, len(descriptors), records, count)
+
+    def take(self, plan, efi, refuse=(), kernel_offset=0):
+        """Phase A through a firmware that refuses every run whose base is in `refuse` (EFI_OUT_OF_RESOURCES).
+        Returns (outcome, held, refused, refused_status, status, calls); calls lists ('take', base, size), ('give', base, size)
+        and ('replan', refused, status) in the order the firmware and the panel saw them."""
+        refusals, calls = set(refuse), []
+
+        @TAKE
+        def on_take(_context, base, size, status):
+            calls.append(('take', base, size))
+            if base in refusals:
+                status[0] = OUT_OF_RESOURCES
+                return 0
+            return 1
+
+        @GIVE
+        def on_give(_context, base, size):
+            calls.append(('give', base, size))
+
+        @REPLAN
+        def on_replan(_context, refused, status, _plan):
+            calls.append(('replan', refused, status))
+
+        alloc = Alloc(None, on_take, on_give, on_replan)
+        descriptors = self.efi(efi)
+        held, refused, refused_status, status = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint64(), ctypes.c_uint64()
+        outcome = self.lib.mp_take(ctypes.byref(plan), descriptors, len(descriptors), kernel_offset, ctypes.byref(alloc),
+                                   ctypes.byref(held), ctypes.byref(refused), ctypes.byref(refused_status), ctypes.byref(status))
+        return outcome, held.value, refused.value, refused_status.value, status.value, calls
+
+    def encode(self, plan):
+        """The placeholder properties of /chosen for `plan`: (banks 256 B, excluded 256 B, outside 2048 B, kept 256 B, summary 80 B)."""
+        buffers = [ctypes.create_string_buffer(size) for size in (16 * 16, 16 * 16, 128 * 16, 16 * 16, 80)]
+        self.lib.mp_encode(ctypes.byref(plan), *[ctypes.cast(buffer, ctypes.c_void_p) for buffer in buffers])
+        return [buffer.raw for buffer in buffers]
 
 
 def ranges(plan, name):

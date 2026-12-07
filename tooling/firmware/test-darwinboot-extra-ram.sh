@@ -1,9 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of firmware/patches/darwinboot/0006 (the boot-probed unified memory plan): apply the complete series at unixnu.lock's
-# DarwinBoot pin, then run its L2 window test, the production MemoryPlan C test, the production ADT parser test, the four-SKU and
-# adversarial-map fixtures, and the unchanged kernel/ramdisk parsers. Without a checkout, run the checkout-independent C and fixture
-# tests directly from patch 0006.
+# DarwinBoot pin, then run its L2 window test, the production MemoryPlan C test (the allocation and its L1 fallback included),
+# the production ADT parser test, the production MemoryPlanAllocate test (the panel's lines in order over a firmware that
+# refuses a run), the four-SKU and adversarial-map fixtures, and the unchanged kernel/ramdisk parsers. Without a checkout,
+# run the checkout-independent C and fixture tests directly from patch 0006.
 #   DARWINBOOT=<checkout> tooling/firmware/test-darwinboot-extra-ram.sh   (optional default checkout; explicit checkout must contain the pin)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
@@ -57,6 +58,7 @@ if [ "$have_checkout" = 0 ]; then
   exit 0
 fi
 python3 -I Test/test-memory-plan-adt.py
+python3 -I Test/test-memory-plan-allocate.py
 python3 -I Test/test-kernel-parser.py
 python3 -I Test/test-packed-ramdisk.py
 python3 -I "$D/tooling/adt/test-adt-memory-plan.py"

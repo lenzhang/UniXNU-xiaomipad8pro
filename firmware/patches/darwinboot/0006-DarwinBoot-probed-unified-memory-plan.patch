@@ -1,5 +1,5 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 963e266..e517ff4 100644
+index 963e266..c39805c 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -9,6 +9,7 @@
@@ -192,14 +192,14 @@ index 963e266..e517ff4 100644
      *WindowSize = U64 (Data + MemoryCandidate);
      if (!DarwinWindowSizeValid (*WindowSize)) { return FALSE; }
 +    Memory->Window = MemoryCandidate;
-+  }
-+  if (DramBaseCandidate != MAX_UINTN) {
-+    if ((Path != 1) || (Memory->DramBase != MAX_UINTN)) { return FALSE; }
-+    Memory->DramBase = DramBaseCandidate;
    }
 -  if (ExtraCandidate != MAX_UINTN) {
 -    if ((Path != 1) || (*ExtraOffset != MAX_UINTN)) { return FALSE; }
 -    *ExtraOffset = ExtraCandidate;
++  if (DramBaseCandidate != MAX_UINTN) {
++    if ((Path != 1) || (Memory->DramBase != MAX_UINTN)) { return FALSE; }
++    Memory->DramBase = DramBaseCandidate;
++  }
 +  if (DramSizeCandidate != MAX_UINTN) {
 +    if ((Path != 1) || (Memory->DramSize != MAX_UINTN)) { return FALSE; }
 +    Memory->DramSize = DramSizeCandidate;
@@ -370,7 +370,7 @@ index 963e266..e517ff4 100644
  {
    EFI_MEMORY_DESCRIPTOR *Map;
    EFI_MEMORY_DESCRIPTOR *Descriptor;
-@@ -744,6 +694,144 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
+@@ -744,6 +694,206 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
    return Status;
  }
 
@@ -421,36 +421,98 @@ index 963e266..e517ff4 100644
 +  return ALIGN_VALUE (Policy + PolicySize, SIZE_16KB);
 +}
 +
++// The panel's copy of the plan: the candidates and the holes first, the plan line last, so the line and the runs taken after
++// it are what the screen keeps when a later step stops without a gadget (the panel is the only channel a refusal has).
 +STATIC
-+EFI_STATUS
-+MemoryPlanAllocate (CONST MEMORY_PLAN *Plan, EFI_PHYSICAL_ADDRESS *Address, UINTN *Allocated)
++VOID
++MemoryPlanPrint (CONST MEMORY_PLAN *Plan)
 +{
-+  EFI_STATUS Status = EFI_SUCCESS;
-+  *Allocated = 0; *Address = 0;
-+  for (UINTN Index = 0; Index < Plan->high_count; Index++) {
-+    EFI_PHYSICAL_ADDRESS Base = Plan->high[Index].base;
-+    Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (Plan->high[Index].size), &Base);
-+    if (EFI_ERROR (Status)) { break; }
-+    (*Allocated)++;
-+    Print (L"DARWINBOOT: memory-plan run 0x%lx..0x%lx allocated\n", Base, Base + Plan->high[Index].size);
++  if (Plan->level == MEMORY_PLAN_LEVEL_REFUSE) {
++    Print (L"DARWINBOOT: memory-plan REFUSE reason %u\n", Plan->reason);
++    return;
 +  }
-+  if (EFI_ERROR (Status)) {
-+    for (UINTN Index = 0; Index < *Allocated; Index++) {
-+      gBS->FreePages (Plan->high[Index].base, EFI_SIZE_TO_PAGES (Plan->high[Index].size));
-+    }
-+    *Allocated = 0;
-+    return Status;
-+  }
-+  *Address = Plan->window_base;
 +  if (Plan->level == MEMORY_PLAN_LEVEL_L0) {
 +    for (UINTN Index = 0; Index < Plan->low_count; Index++) {
 +      Print (L"DARWINBOOT: memory-plan outside candidate 0x%lx..0x%lx\n",
 +             Plan->low[Index].base, Plan->low[Index].base + Plan->low[Index].size);
 +    }
 +  }
++  for (UINTN Index = 0; Index < Plan->excluded_count; Index++) {
++    Print (L"DARWINBOOT: memory-plan excluded 0x%lx..0x%lx\n",
++           Plan->excluded[Index].base, Plan->excluded[Index].base + Plan->excluded[Index].size);
++  }
 +  if (Plan->stranded_bytes) { Print (L"DARWINBOOT: memory-plan stranded %lu MiB\n", Plan->stranded_bytes >> 20); }
-+  Print (L"DARWINBOOT: memory-plan L%u base 0x%lx window 0x%lx usable 0x%lx excluded %u outside-candidate %lu MiB\n",
-+         Plan->level, Plan->window_base, Plan->window_size, Plan->usable, Plan->excluded_count, Plan->outside_bytes >> 20);
++  Print (L"DARWINBOOT: memory-plan L%u reason %u base 0x%lx window 0x%lx usable 0x%lx excluded %u outside-candidate %lu MiB\n",
++         Plan->level, Plan->reason, Plan->window_base, Plan->window_size, Plan->usable, Plan->excluded_count, Plan->outside_bytes >> 20);
++}
++
++// MemoryPlanTake's three operations on the firmware's pages, in the header's own types (MEMORY_PLAN_U64 is not an EDK II
++// type). Each prints its line, so the panel shows the events in their order.
++STATIC
++int
++MemoryPlanTakePages (VOID *Context, MEMORY_PLAN_U64 Base, MEMORY_PLAN_U64 Size, MEMORY_PLAN_U64 *Status)
++{
++  EFI_PHYSICAL_ADDRESS Address = Base;
++  EFI_STATUS Result = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES ((UINTN)Size), &Address);
++  *Status = Result;
++  if (EFI_ERROR (Result)) {
++    Print (L"DARWINBOOT: memory-plan run 0x%lx..0x%lx refused: %r\n", Base, Base + Size, Result);
++    return 0;
++  }
++  Print (L"DARWINBOOT: memory-plan run 0x%lx..0x%lx allocated\n", Base, Base + Size);
++  return 1;
++}
++
++STATIC
++VOID
++MemoryPlanGivePages (VOID *Context, MEMORY_PLAN_U64 Base, MEMORY_PLAN_U64 Size)
++{
++  gBS->FreePages ((EFI_PHYSICAL_ADDRESS)Base, EFI_SIZE_TO_PAGES ((UINTN)Size));
++  Print (L"DARWINBOOT: memory-plan run 0x%lx..0x%lx released\n", Base, Base + Size);
++}
++
++// The L0 run Refused (its status) could not be taken: the panel says so, then shows the L1 plan that replaced it.
++STATIC
++VOID
++MemoryPlanFellBack (VOID *Context, unsigned int Refused, MEMORY_PLAN_U64 Status, CONST MEMORY_PLAN *Plan)
++{
++  Print (L"DARWINBOOT: memory-plan fallback L1 after run %u: %r\n", Refused, (EFI_STATUS)Status);
++  MemoryPlanPrint (Plan);
++}
++
++// A step of the plan that refuses the boot names itself and its status before the shared refusal line.
++STATIC
++VOID
++MemoryPlanRefused (CONST CHAR8 *Step, EFI_STATUS Status)
++{
++  Print (L"DARWINBOOT: memory-plan %a refused: %r\n", Step, Status);
++}
++
++// (a) The plan is on the panel before the first AllocatePages, and one line follows per run taken. (b) A run the firmware will
++// not give at its address completes the boot as L1 (today's window, from the same map) instead of refusing it: *Plan becomes
++// that L1 plan, so the placeholders and boot_args describe the window that was taken. No AllocateAnyPages: a window keeps its
++// address. The runs held on return are Plan->high[0..*Allocated); an error holds none.
++STATIC
++EFI_STATUS
++MemoryPlanAllocate (MEMORY_PLAN *Plan, CONST MEMORY_PLAN_EFI_RANGE *Uefi, UINTN UefiCount, UINT64 KernelOffset,
++                    EFI_PHYSICAL_ADDRESS *Address, UINTN *Allocated)
++{
++  MEMORY_PLAN_ALLOC Alloc = { NULL, MemoryPlanTakePages, MemoryPlanGivePages, MemoryPlanFellBack };
++  MEMORY_PLAN_TAKE Take;
++  UINTN Outcome;
++
++  *Allocated = 0; *Address = 0;
++  MemoryPlanPrint (Plan);
++  Outcome = MemoryPlanTake (Plan, Uefi, (unsigned int)UefiCount, KernelOffset, &Alloc, &Take);
++  if (Outcome == MEMORY_PLAN_TAKEN_NOT) {
++    if (Plan->level == MEMORY_PLAN_LEVEL_REFUSE) {
++      Print (L"DARWINBOOT: memory-plan fallback L1 after run %u: %r; no conventional run holds a 3 GiB window\n",
++             Take.refused, (EFI_STATUS)Take.refused_status);
++    }
++    return (EFI_STATUS)Take.status;
++  }
++  *Allocated = Take.count;
++  *Address = Plan->window_base;
 +  return EFI_SUCCESS;
 +}
 +
@@ -515,7 +577,7 @@ index 963e266..e517ff4 100644
  STATIC
  EFI_STATUS
  EFIAPI
-@@ -786,14 +874,16 @@ Boot (
+@@ -786,14 +936,16 @@ Boot (
    VOID                            *Policies;
    UINTN                           PolicySize;
    UINTN                           PolicyOffset;
@@ -540,7 +602,7 @@ index 963e266..e517ff4 100644
    INTN                            ExtraDmaCount;
    UINT64                          PolicyAddress;
    DARWIN_BOOT_ARGS                *Args;
-@@ -838,9 +928,10 @@ Boot (
+@@ -838,9 +990,10 @@ Boot (
    PolicySize = 0;
    TreePath = NULL;
    Map = NULL;
@@ -553,7 +615,7 @@ index 963e266..e517ff4 100644
    Address = 0;
    Capacity = 0;
    Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-@@ -873,16 +964,12 @@ Boot (
+@@ -873,15 +1026,15 @@ Boot (
    TrustCacheOffset = MAX_UINTN;
    AddonOffset = MAX_UINTN;
    PolicyOffset = MAX_UINTN;
@@ -567,14 +629,16 @@ index 963e266..e517ff4 100644
 -    for (ExtraIndex = 0; ExtraIndex < DARWIN_EXTRA_RAM_PROP_BYTES; ExtraIndex++) {
 -      if (((UINT8 *)Tree)[ExtraOffset + ExtraIndex] != 0) { Status = EFI_COMPROMISED_DATA; goto Fail; }
 -    }
--  }
 +  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset,
-+                  &WindowSize, &KeepPacked, &Memory) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
-+  if (!MemoryPlanAdtValidate (Tree, &Memory)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++                  &WindowSize, &KeepPacked, &Memory) || (Offset != TreeSize)) {
++    Status = EFI_COMPROMISED_DATA; MemoryPlanRefused ("adt", Status); goto Fail;
++  }
++  if (!MemoryPlanAdtValidate (Tree, &Memory)) {
++    Status = EFI_COMPROMISED_DATA; MemoryPlanRefused ("placeholders", Status); goto Fail;
+   }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
-   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
-@@ -946,78 +1033,35 @@ Boot (
+@@ -946,78 +1099,40 @@ Boot (
    }
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
@@ -591,7 +655,7 @@ index 963e266..e517ff4 100644
 +    Used = MemoryPlanUsed (&Kernel, Kernel.Base - (Kernel.Base & (BLOCK_SIZE - 1)), TreeSize, RamdiskBytes,
 +                           TrustCacheSize, AddonSize, PolicySize);
      Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
-     if (EFI_ERROR (Status)) { goto Fail; }
+-    if (EFI_ERROR (Status)) { goto Fail; }
 -    for (Index = 0; Index + Stride <= MapSize; Index += Stride) {
 -      EFI_MEMORY_DESCRIPTOR *Run = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Index);
 -      if ((Run->Type != EfiConventionalMemory) || (Run->NumberOfPages == 0)) { continue; }
@@ -614,14 +678,10 @@ index 963e266..e517ff4 100644
 -      Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx published: conventional memory reserved\n",
 -             ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size);
 -      ExtraAllocated[ExtraIndex++] = TRUE;
++    if (EFI_ERROR (Status)) { MemoryPlanRefused ("map", Status); goto Fail; }
 +    UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
-+    if (UefiCount == 0) { Status = EFI_COMPROMISED_DATA; goto Fail; }
-+    Fdt = MemoryPlanFdt (&FdtAddress, &FdtBytes);
-+    MemoryPlanBuild (&Plan, Fdt, Fdt ? FdtBytes : 0, FdtAddress, Uefi, (unsigned int)UefiCount, Used,
-+                     Kernel.Base & (BLOCK_SIZE - 1));
-+    if (Plan.level == MEMORY_PLAN_LEVEL_REFUSE) {
-+      DiagDraw (L"NO WINDOW: no conventional run holds a 3 GiB window", 0);
-+      Status = EFI_OUT_OF_RESOURCES; goto Fail;
++    if (UefiCount == 0) {
++      Status = EFI_COMPROMISED_DATA; MemoryPlanRefused ("map-descriptors", Status); goto Fail;
      }
 -    for (ExtraIndex = 0; ExtraIndex < ARRAY_SIZE (DarwinExtraRamRegion0); ExtraIndex++) {
 -      CONST DARWIN_EXTRA_ALLOWED *Allowed = &DarwinExtraRamRegion0[ExtraIndex];
@@ -653,13 +713,22 @@ index 963e266..e517ff4 100644
 -             Decision == DarwinExtraRamReserve ? "conventional memory reserved" : "EfiReservedMemoryType");
 -      ExtraRuns[ExtraCount] = Allowed->run;
 -      ExtraAllocated[ExtraCount++] = (Decision == DarwinExtraRamReserve);
--    }
++    Fdt = MemoryPlanFdt (&FdtAddress, &FdtBytes);
++    MemoryPlanBuild (&Plan, Fdt, Fdt ? FdtBytes : 0, FdtAddress, Uefi, (unsigned int)UefiCount, Used,
++                     Kernel.Base & (BLOCK_SIZE - 1));
++    if (Plan.level == MEMORY_PLAN_LEVEL_REFUSE) {
++      MemoryPlanPrint (&Plan);
++      DiagDraw (L"NO WINDOW: no conventional run holds a 3 GiB window", 0);
++      Status = EFI_OUT_OF_RESOURCES; MemoryPlanRefused ("plan", Status); goto Fail;
+     }
 -    Status = EFI_SUCCESS;
 -    Print (L"DARWINBOOT: extra-ram %u runs, %lu MiB outside the window 0x%lx\n", (UINT32)ExtraCount,
 -           DarwinExtraRamTotal (ExtraRuns, (unsigned)ExtraCount) >> 20, Address);
 -    DarwinExtraRamEncode (ExtraRuns, (unsigned)ExtraCount, ExtraProp);
-+    Status = MemoryPlanAllocate (&Plan, &Address, &PlanAllocated);
-+    if (EFI_ERROR (Status)) { goto Fail; }
++    // A run the firmware refuses at its address makes this an L1 boot (MemoryPlanAllocate); the placeholders, boot_args and
++    // VirtualBase below follow Plan, whichever it became.
++    Status = MemoryPlanAllocate (&Plan, Uefi, UefiCount, Kernel.Base & (BLOCK_SIZE - 1), &Address, &PlanAllocated);
++    if (EFI_ERROR (Status)) { MemoryPlanRefused ("allocate", Status); goto Fail; }
 +    WindowSize = Plan.window_size;
 +    if (Plan.level == MEMORY_PLAN_LEVEL_L0) { VirtualBase = Kernel.Base - (Kernel.Base & (BLOCK_SIZE - 1)); }
 +    MemoryPlanAdtWrite (Tree, &Memory, &Plan);
@@ -676,7 +745,7 @@ index 963e266..e517ff4 100644
    TrustCacheAddress = RamdiskAddress + RamdiskBytes;
    AddonAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
    PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
-@@ -1029,23 +1073,22 @@ Boot (
+@@ -1029,23 +1144,22 @@ Boot (
    }
    ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
    for (Index = 0; Index < Kernel.Count; Index++) {
@@ -704,7 +773,7 @@ index 963e266..e517ff4 100644
    if (Request->Ramdisk != NULL) {
      if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
      else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
-@@ -1074,15 +1117,15 @@ Boot (
+@@ -1074,15 +1188,15 @@ Boot (
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
    Root->Close (Root); Root = NULL;
@@ -724,7 +793,7 @@ index 963e266..e517ff4 100644
    DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
            Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));
    DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\n", CommandLine));
-@@ -1095,14 +1138,14 @@ Boot (
+@@ -1095,14 +1209,14 @@ Boot (
    //
    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
    DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
@@ -744,7 +813,7 @@ index 963e266..e517ff4 100644
    DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
    DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
-@@ -1117,19 +1160,19 @@ Boot (
+@@ -1117,19 +1231,19 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
@@ -774,7 +843,7 @@ index 963e266..e517ff4 100644
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-@@ -1145,10 +1188,13 @@ Fail:
+@@ -1145,10 +1259,13 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
@@ -1326,10 +1395,10 @@ index 0000000..55f4d4d
 +#endif
 diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
 new file mode 100644
-index 0000000..8ca9f2e
+index 0000000..99fc4ff
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/MemoryPlan.h
-@@ -0,0 +1,651 @@
+@@ -0,0 +1,699 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_MEMORY_PLAN_H
 +#define DARWINBOOT_MEMORY_PLAN_H
@@ -1957,6 +2026,54 @@ index 0000000..8ca9f2e
 +  return 0;
 +}
 +
++// Phase A, the allocation. The plan's high runs are taken at their addresses through three operations of the caller's
++// (DarwinBoot: gBS->AllocatePages (AllocateAddress), gBS->FreePages, and the panel's lines); the host test supplies a map
++// that refuses a run.
++//   take:   1 = [base, base + size) is held at exactly base; 0 = refused, the firmware's status in *status.
++//   give:   returns a run take() returned 1 for.
++//   replan: called once the L0 run `refused` (status) has made *plan an L1 plan, before that plan's run is taken; may be NULL.
++typedef struct {
++  void *context;
++  int (*take)(void *context, MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size, MEMORY_PLAN_U64 *status);
++  void (*give)(void *context, MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size);
++  void (*replan)(void *context, unsigned int refused, MEMORY_PLAN_U64 status, const MEMORY_PLAN *plan);
++} MEMORY_PLAN_ALLOC;
++
++// What MemoryPlanTake left: the runs held are plan->high[0..count).
++#define MEMORY_PLAN_TAKEN_AS_BUILT  0u  // every run of the plan as built
++#define MEMORY_PLAN_TAKEN_AS_L1     1u  // an L0 run refused: the runs taken are given back, *plan is rebuilt as L1 from the
++                                        // same map (reason PLACEMENT) and that single run is held
++#define MEMORY_PLAN_TAKEN_NOT       2u  // nothing is held: an L1 plan's run refused, or the map has no L1 window
++typedef struct {
++  unsigned int count;              // runs held
++  unsigned int refused;            // the run of the plan as built whose take() refused
++  MEMORY_PLAN_U64 refused_status;  // its status
++  MEMORY_PLAN_U64 status;          // the last refusal's status (the L1 run's, once the fallback was tried)
++} MEMORY_PLAN_TAKE;
++
++static inline unsigned int MemoryPlanTake(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
++                                          MEMORY_PLAN_U64 kernel_offset, const MEMORY_PLAN_ALLOC *alloc, MEMORY_PLAN_TAKE *take) {
++  MEMORY_PLAN_U64 status = 0;
++  take->count = take->refused = 0; take->refused_status = take->status = 0;
++  for (unsigned int i = 0; i < plan->high_count; ++i) {
++    if (alloc->take(alloc->context, plan->high[i].base, plan->high[i].size, &status)) { take->count = i + 1; continue; }
++    take->refused = i; take->refused_status = take->status = status;
++    for (unsigned int j = 0; j < take->count; ++j) { alloc->give(alloc->context, plan->high[j].base, plan->high[j].size); }
++    take->count = 0;
++    if (plan->level != MEMORY_PLAN_LEVEL_L0) { return MEMORY_PLAN_TAKEN_NOT; }  // L1's one run: nothing else to try
++    // Today's window from the same map: the window keeps an address (no AllocateAnyPages).
++    mp_l1(plan, map, count, kernel_offset, MEMORY_PLAN_REASON_PLACEMENT);
++    if (plan->level == MEMORY_PLAN_LEVEL_REFUSE) { return MEMORY_PLAN_TAKEN_NOT; }
++    if (alloc->replan) { alloc->replan(alloc->context, take->refused, take->refused_status, plan); }
++    if (alloc->take(alloc->context, plan->high[0].base, plan->high[0].size, &status)) {
++      take->count = 1; return MEMORY_PLAN_TAKEN_AS_L1;
++    }
++    take->status = status;
++    return MEMORY_PLAN_TAKEN_NOT;
++  }
++  return MEMORY_PLAN_TAKEN_AS_BUILT;
++}
++
 +static inline void mp_put32(unsigned char *p, unsigned int v) {
 +  for (unsigned int i = 0; i < 4; ++i) { p[i] = (unsigned char)(v >> (8 * i)); }
 +}
@@ -2442,10 +2559,10 @@ index 0000000..8350750
 +}
 diff --git a/Test/memory-plan.c b/Test/memory-plan.c
 new file mode 100644
-index 0000000..4280534
+index 0000000..5fd282f
 --- /dev/null
 +++ b/Test/memory-plan.c
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,240 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include <assert.h>
 +#include <stdio.h>
@@ -2526,13 +2643,164 @@ index 0000000..4280534
 +  assert(p.outside_count == 0 && p.kept_count == 0 && p.outside_bytes == 0);
 +}
 +
++// MemoryPlanTake: the phase-A allocation through a simulated firmware. The first MEM RAM image (2026-12-08) stopped with no
++// gadget and never returned to fastboot; the one path that produces exactly that without reaching XNU is an L0 run the
++// firmware refuses at its address. It now ends as L1 (today's window, from the same map) or names the run on the panel.
++#define OUT_OF_RESOURCES 0x8000000000000002ULL
++static const MEMORY_PLAN_EFI_RANGE measured_16g[3] = {
++  {0x80000000ULL, 2 * GiB, 0, 7, 0}, {0x880000000ULL, 6 * GiB, 0, 7, 0}, {0xa00000000ULL, 8 * GiB, 0, 7, 0},
++};
++
++typedef struct {
++  MEMORY_PLAN_U64 refuse, refuse2;    // the runs whose bases these are are refused
++  unsigned int takes, gives, replans, replan_refused;
++  MEMORY_PLAN_U64 replan_status;
++  MEMORY_PLAN_RANGE asked[8];         // the runs asked for, in order
++} SIM_FIRMWARE;
++
++static int sim_take(void *context, MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size, MEMORY_PLAN_U64 *status) {
++  SIM_FIRMWARE *s = (SIM_FIRMWARE *)context;
++  s->asked[s->takes].base = base; s->asked[s->takes].size = size; ++s->takes;
++  if (base == s->refuse || base == s->refuse2) { *status = OUT_OF_RESOURCES; return 0; }
++  return 1;
++}
++static void sim_give(void *context, MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size) {
++  (void)base; (void)size; ++((SIM_FIRMWARE *)context)->gives;
++}
++static void sim_replan(void *context, unsigned int refused, MEMORY_PLAN_U64 status, const MEMORY_PLAN *plan) {
++  SIM_FIRMWARE *s = (SIM_FIRMWARE *)context;
++  ++s->replans; s->replan_refused = refused; s->replan_status = status;
++  assert(plan->level == MEMORY_PLAN_LEVEL_L1 && plan->reason == MEMORY_PLAN_REASON_PLACEMENT);
++}
++static unsigned int sim_run(MEMORY_PLAN *p, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, MEMORY_PLAN_U64 refuse,
++                            MEMORY_PLAN_U64 refuse2, MEMORY_PLAN_TAKE *take, SIM_FIRMWARE *sim) {
++  MEMORY_PLAN_ALLOC alloc = { sim, sim_take, sim_give, sim_replan };
++  mp_zero(sim, sizeof(*sim)); sim->refuse = refuse; sim->refuse2 = refuse2;
++  return MemoryPlanTake(p, map, count, 0x4000, &alloc, take);
++}
++static void set_range(MEMORY_PLAN_RANGE *r, MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 end) { r->base = base; r->size = end - base; }
++
++// The 16g fixture's L0 plan as MemoryPlanBuild gives it (tooling/adt/test-memory-plan.py: four high runs, three holes).
++static void l0_fixture(MEMORY_PLAN *p) {
++  mp_zero(p, sizeof(*p));
++  p->level = MEMORY_PLAN_LEVEL_L0; p->window_base = 0x880000000ULL; p->window_size = 14 * GiB - 4 * MiB;
++  p->main_end = 0xc00000000ULL; p->pram_base = 0xbffe00000ULL; p->dram_base = 0x80000000ULL; p->dram_size = 16 * GiB;
++  p->usable = 0x3765fd000ULL; p->bank_count = 3; p->excluded_count = 3; p->low_count = 1; p->high_count = 4;
++  set_range(&p->banks[0], 0x80000000ULL, 0x100000000ULL); set_range(&p->banks[1], 0x880000000ULL, 0xa00000000ULL);
++  set_range(&p->banks[2], 0xa00000000ULL, 0xc00000000ULL);
++  set_range(&p->excluded[0], 0x8af6fd000ULL, 0x8b0000000ULL); set_range(&p->excluded[1], 0x8b5500000ULL, 0x8b5700000ULL);
++  set_range(&p->excluded[2], 0x8b7500000ULL, 0x8c0000000ULL);
++  set_range(&p->low[0], 0x89e00000ULL, 0xa7600000ULL); p->outside_bytes = p->low[0].size;
++  set_range(&p->high[0], 0x880000000ULL, 0x8af6fd000ULL); set_range(&p->high[1], 0x8b0000000ULL, 0x8b5500000ULL);
++  set_range(&p->high[2], 0x8b5700000ULL, 0x8b7500000ULL); set_range(&p->high[3], 0x8c0000000ULL, 0xbffc00000ULL);
++}
++// The placeholders are little-endian (mp_put64), unlike the FDT.
++static MEMORY_PLAN_U64 le64(const unsigned char *p) {
++  MEMORY_PLAN_U64 v = 0;
++  for (unsigned int i = 0; i < 8; ++i) { v |= (MEMORY_PLAN_U64)p[i] << (8 * i); }
++  return v;
++}
++static unsigned int le32(const unsigned char *p) { return (unsigned int)le64(p) & 0xffffffffu; }
++static void assert_l1_placeholders(const MEMORY_PLAN *p) {
++  // What DarwinBoot's MemoryPlanAdtWrite encodes into /chosen: the placeholders hold the L1 plan and nothing of L0.
++  unsigned char banks[MEMORY_PLAN_MAX_BANKS * 16], excluded[MEMORY_PLAN_MAX_EXCLUDED * 16];
++  unsigned char outside[MEMORY_PLAN_MAX_OUTSIDE * 16], kept[MEMORY_PLAN_MAX_KEPT * 16], summary[MEMORY_PLAN_SUMMARY_BYTES];
++  MemoryPlanEncodeRanges(p->banks, p->bank_count, MEMORY_PLAN_MAX_BANKS, banks);
++  MemoryPlanEncodeRanges(p->excluded, p->excluded_count, MEMORY_PLAN_MAX_EXCLUDED, excluded);
++  MemoryPlanEncodeRanges(p->outside, p->outside_count, MEMORY_PLAN_MAX_OUTSIDE, outside);
++  MemoryPlanEncodeRanges(p->kept, p->kept_count, MEMORY_PLAN_MAX_KEPT, kept);
++  MemoryPlanEncodeSummary(p, summary);
++  assert(p->level == MEMORY_PLAN_LEVEL_L1 && p->reason == MEMORY_PLAN_REASON_PLACEMENT);
++  assert(p->window_base == 0x8c0004000ULL && p->window_size == 13 * GiB - 4 * MiB);
++  assert(p->main_end == 0xc00000000ULL && p->pram_base == 0xbffe00000ULL && p->usable == p->window_size);
++  assert(p->bank_count == 1 && p->high_count == 1 && p->excluded_count == 0 && p->low_count == 0);
++  assert(le64(banks) == 0x8c0004000ULL && le64(banks + 8) == 0xc00000000ULL - 0x8c0004000ULL);
++  assert(le64(banks + 16) == 0 && le64(banks + 24) == 0);
++  assert(p->high[0].base == 0x8c0004000ULL && p->high[0].size == p->window_size);
++  for (unsigned int i = 0; i < sizeof(excluded); ++i) { assert(excluded[i] == 0); }
++  for (unsigned int i = 0; i < sizeof(outside); ++i) { assert(outside[i] == 0); }
++  for (unsigned int i = 0; i < sizeof(kept); ++i) { assert(kept[i] == 0); }
++  assert(le32(summary) == MEMORY_PLAN_VERSION && le32(summary + 4) == MEMORY_PLAN_LEVEL_L1);
++  assert(le32(summary + 8) == 1 && le32(summary + 12) == 0 && le32(summary + 16) == 0 && le32(summary + 20) == 0);
++  assert(le64(summary + 24) == 0x8c0004000ULL && le64(summary + 32) == 13 * GiB - 4 * MiB);
++  assert(le64(summary + 40) == 0xc00000000ULL && le64(summary + 48) == 13 * GiB - 4 * MiB);
++  assert(le64(summary + 56) == 0);
++}
++
++static void test_take_l0_unchanged(void) {
++  MEMORY_PLAN p, before;
++  MEMORY_PLAN_TAKE take; SIM_FIRMWARE sim;
++  l0_fixture(&p); before = p;
++  assert(sim_run(&p, measured_16g, 3, 0, 0, &take, &sim) == MEMORY_PLAN_TAKEN_AS_BUILT);
++  assert(memcmp(&p, &before, sizeof(p)) == 0);                       // the L0 path: the plan as built, untouched
++  assert(take.count == 4 && take.refused == 0 && take.status == 0);
++  assert(sim.takes == 4 && sim.gives == 0 && sim.replans == 0);
++  for (unsigned int i = 0; i < 4; ++i) { assert(sim.asked[i].base == before.high[i].base && sim.asked[i].size == before.high[i].size); }
++}
++
++static void test_take_refused_run_2_is_l1(void) {
++  MEMORY_PLAN p;
++  MEMORY_PLAN_TAKE take; SIM_FIRMWARE sim;
++  l0_fixture(&p);
++  assert(sim_run(&p, measured_16g, 3, 0x8b5700000ULL, 0, &take, &sim) == MEMORY_PLAN_TAKEN_AS_L1);
++  assert(take.count == 1 && take.refused == 2 && take.refused_status == OUT_OF_RESOURCES && take.status == OUT_OF_RESOURCES);
++  assert(sim.takes == 4);                                            // runs 0, 1, the refused 2, then the L1 run
++  assert(sim.asked[3].base == 0x8c0004000ULL && sim.asked[3].size == 13 * GiB - 4 * MiB);
++  assert(sim.gives == 2 && sim.replans == 1 && sim.replan_refused == 2 && sim.replan_status == OUT_OF_RESOURCES);
++  assert_l1_placeholders(&p);
++}
++
++static void test_take_refused_last_run_is_l1(void) {
++  MEMORY_PLAN p;
++  MEMORY_PLAN_TAKE take; SIM_FIRMWARE sim;
++  l0_fixture(&p);
++  assert(sim_run(&p, measured_16g, 3, 0x8c0000000ULL, 0, &take, &sim) == MEMORY_PLAN_TAKEN_AS_L1);
++  assert(take.count == 1 && take.refused == 3 && sim.gives == 3 && sim.takes == 5);
++  assert_l1_placeholders(&p);
++}
++
++static void test_take_l1_run_refused_holds_nothing(void) {
++  MEMORY_PLAN p;
++  MEMORY_PLAN_TAKE take; SIM_FIRMWARE sim;
++  // The refused L0 run 0 and the L1 run both refuse: nothing is held and the status is the L1 run's.
++  l0_fixture(&p);
++  assert(sim_run(&p, measured_16g, 3, 0x880000000ULL, 0x8c0004000ULL, &take, &sim) == MEMORY_PLAN_TAKEN_NOT);
++  assert(take.count == 0 && take.refused == 0 && take.status == OUT_OF_RESOURCES);
++  assert(sim.takes == 2 && sim.gives == 0 && sim.replans == 1);
++  // A plan that is L1 from the start has one run: refused, nothing else is tried and no fallback is announced.
++  MemoryPlanBuild(&p, NULL, 0, 0, measured_16g, 3, 120 * MiB, 0x4000);
++  assert(p.level == MEMORY_PLAN_LEVEL_L1 && p.high_count == 1);
++  assert(sim_run(&p, measured_16g, 3, p.high[0].base, 0, &take, &sim) == MEMORY_PLAN_TAKEN_NOT);
++  assert(take.count == 0 && take.refused == 0 && take.status == OUT_OF_RESOURCES && take.refused_status == OUT_OF_RESOURCES);
++  assert(sim.takes == 1 && sim.gives == 0 && sim.replans == 0);
++}
++
++static void test_take_without_an_l1_window_is_refused(void) {
++  // A map whose only high conventional run is 0x880000000..0x980000000: L0 fits 4 GiB there; L1 (at or above 0x8c0000000)
++  // does not reach 3 GiB, so a refusal of run 0 ends as a refusal that holds nothing.
++  MEMORY_PLAN_EFI_RANGE map[] = {{0x80000000ULL, 2 * GiB, 0, 7, 0}, {0x880000000ULL, 4 * GiB, 0, 7, 0}};
++  MEMORY_PLAN p;
++  MEMORY_PLAN_TAKE take; SIM_FIRMWARE sim;
++  mp_zero(&p, sizeof(p)); p.level = MEMORY_PLAN_LEVEL_L0; p.high_count = 1; p.window_base = 0x880000000ULL;
++  set_range(&p.high[0], 0x880000000ULL, 0x980000000ULL);
++  assert(sim_run(&p, map, 2, 0x880000000ULL, 0, &take, &sim) == MEMORY_PLAN_TAKEN_NOT);
++  assert(take.count == 0 && take.refused == 0 && take.status == OUT_OF_RESOURCES && sim.gives == 0 && sim.replans == 0);
++  assert(p.level == MEMORY_PLAN_LEVEL_REFUSE && p.reason == MEMORY_PLAN_REASON_PLACEMENT && p.high_count == 0);
++}
++
 +int main(void) {
 +  test_l1_legacy_geometry();
 +  test_l1_unaligned_run();
 +  test_ranges();
 +  test_final_map_and_encoding();
 +  test_final_capacity_fails_closed();
-+  puts("PASS: MemoryPlan L1 legacy geometry and its unaligned run, range subtraction, post-EBS DMA/runtime filtering and encoding bounds");
++  test_take_l0_unchanged();
++  test_take_refused_run_2_is_l1();
++  test_take_refused_last_run_is_l1();
++  test_take_l1_run_refused_holds_nothing();
++  test_take_without_an_l1_window_is_refused();
++  puts("PASS: MemoryPlan L1 legacy geometry and its unaligned run, range subtraction, post-EBS DMA/runtime filtering and encoding bounds; "
++       "allocation: L0 unchanged, a refused run ends as L1 with the placeholders holding it, nothing held when L1 refuses or has no window");
 +  return 0;
 +}
 diff --git a/Test/test-extra-ram-adt.py b/Test/test-extra-ram-adt.py
@@ -2745,6 +3013,300 @@ index 0000000..d00bc0b
 +        assert check(universal[:cut]) == -2
 +    assert check(universal + b'\0') == -2
 +print('PASS: universal ADT placeholders validate; old ADT selects L2; partial/nonzero/misplaced/malformed sets refuse')
+diff --git a/Test/test-memory-plan-allocate.py b/Test/test-memory-plan-allocate.py
+new file mode 100644
+index 0000000..b71b05c
+--- /dev/null
++++ b/Test/test-memory-plan-allocate.py
+@@ -0,0 +1,288 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Compile production MemoryPlanAllocate + MemoryPlanPrint + MemoryPlanAdtWrite over a firmware that refuses a run.
++
++The panel is the only channel a refused boot has (RE-mem-ram1-hang, 2026-12-08), so this checks the lines and their order,
++not only the result: the plan line before the first AllocatePages, one line per run taken, the L1 fallback after a refused run
++with the placeholders holding the L1 plan, and the step named on every refusal."""
++import ctypes
++import struct
++import subprocess
++import tempfile
++from pathlib import Path
++
++root = Path(__file__).resolve().parents[1]
++src = (root / 'DarwinBootPkg/Driver/DarwinBoot.c').read_text()
++offsets = src[src.index('typedef struct {\n  UINTN Window, DramBase'):src.index('STATIC\nBOOLEAN\nAdtNode')]
++allocate = src[src.index('STATIC\nVOID\nMemoryPlanPrint'):src.index('STATIC\nBOOLEAN\nMemoryPlanPlaceholderZero')]
++write = src[src.index('STATIC\nVOID\nMemoryPlanAdtSummary'):src.index('STATIC\nVOID\nMemoryPlanAdtFinalize')]
++assert 'MemoryPlanAdtWrite' in write and 'MemoryPlanFellBack' in allocate and 'MemoryPlanRefused' in allocate
++pre = r'''
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <wchar.h>
++typedef uint8_t UINT8; typedef uint32_t UINT32; typedef uint64_t UINT64; typedef size_t UINTN; typedef intptr_t INTN;
++typedef uintptr_t EFI_STATUS; typedef UINTN EFI_PHYSICAL_ADDRESS; typedef int BOOLEAN; typedef void VOID;
++typedef char CHAR8; typedef wchar_t CHAR16;
++#define STATIC static
++#define CONST const
++#define TRUE 1
++#define FALSE 0
++#define EFI_SUCCESS 0
++#define EFI_ERROR(s) ((INTN)(s) < 0)
++#define MAX_UINTN SIZE_MAX
++#define AllocateAddress 1
++#define EfiLoaderCode 1
++#define EFI_SIZE_TO_PAGES(s) (((s) >> 12) + (((s) & 0xfff) ? 1 : 0))
++#define WriteUnaligned64(p, v) host_write64((void *)(p), (uint64_t)(v))
++#define CopyMem memcpy
++#include "MemoryPlan.h"
++
++// The event log: the panel's lines and the firmware's page calls, in one order.
++#define EVENTS 64
++#define LINE 192
++char g_event[EVENTS][LINE];
++unsigned int g_events;
++static void event(const char *fmt, ...) {
++  va_list ap; va_start(ap, fmt);
++  vsnprintf(g_event[g_events++], LINE, fmt, ap);
++  va_end(ap);
++}
++static void Print(const CHAR16 *fmt, ...) {
++  char *out = g_event[g_events++];
++  size_t n = 0;
++  va_list ap; va_start(ap, fmt);
++  for (const CHAR16 *p = fmt; *p && n < LINE - 1; ++p) {
++    if (*p != L'%') { if (*p != L'\n') { out[n++] = (char)*p; } continue; }
++    ++p;
++    if (*p == L'u') { unsigned v = va_arg(ap, unsigned int); n += (size_t)snprintf(out + n, LINE - n, "%u", v); }
++    else if (*p == L'r') { unsigned long v = va_arg(ap, unsigned long); n += (size_t)snprintf(out + n, LINE - n, "r%lx", v); }
++    else if (*p == L'a') { const char *s = va_arg(ap, const char *); n += (size_t)snprintf(out + n, LINE - n, "%s", s); }
++    else if (*p == L'l') { unsigned long v = va_arg(ap, unsigned long); ++p;
++      n += (size_t)snprintf(out + n, LINE - n, *p == L'x' ? "%lx" : "%lu", v); }
++    else { n += (size_t)snprintf(out + n, LINE - n, "?%lc", (wint_t)*p); }
++    if (n > LINE - 1) { n = LINE - 1; }
++  }
++  va_end(ap);
++  out[n] = 0;
++}
++static void host_write64(void *p, uint64_t v) { memcpy(p, &v, 8); }
++
++// The firmware: AllocatePages(AllocateAddress) refuses the configured bases with the configured status.
++static EFI_PHYSICAL_ADDRESS g_refuse[4];
++static unsigned int g_refuses;
++static EFI_STATUS g_refuse_status[4];                          // each refused base answers with its own
++static EFI_STATUS host_allocate(int Type, int MemoryType, UINTN Pages, EFI_PHYSICAL_ADDRESS *Memory) {
++  unsigned int i;
++  event("take 0x%llx+0x%llx", (unsigned long long)*Memory, (unsigned long long)(Pages << 12));
++  (void)Type; (void)MemoryType;
++  for (i = 0; i < g_refuses; ++i) { if (*Memory == g_refuse[i]) { return g_refuse_status[i]; } }
++  return EFI_SUCCESS;
++}
++static VOID host_free(EFI_PHYSICAL_ADDRESS Memory, UINTN Pages) {
++  event("give 0x%llx+0x%llx", (unsigned long long)Memory, (unsigned long long)(Pages << 12));
++}
++static struct { EFI_STATUS (*AllocatePages)(int, int, UINTN, EFI_PHYSICAL_ADDRESS *); VOID (*FreePages)(EFI_PHYSICAL_ADDRESS, UINTN); }
++  g_boot_services = { host_allocate, host_free }, *gBS = &g_boot_services;
++
++'''
++assert '#include <assert.h>' not in pre
++pre = '#include <assert.h>\n' + pre
++post = r'''
++// The 16g fixture: MemoryPlanBuild's L0 plan (tooling/adt/test-memory-plan.py) and its conventional map.
++MEMORY_PLAN g_plan;
++MEMORY_PLAN_EFI_RANGE g_map[3];
++MEMORY_ADT_OFFSETS g_m;
++UINT8 g_tree[4096];
++static void range(MEMORY_PLAN_RANGE *r, MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 end) { r->base = base; r->size = end - base; }
++void reset(int plan) {
++  static const MEMORY_PLAN_EFI_RANGE measured[3] = {
++    {0x80000000ULL, 2ULL << 30, 0, 7, 0}, {0x880000000ULL, 6ULL << 30, 0, 7, 0}, {0xa00000000ULL, 8ULL << 30, 0, 7, 0}};
++  mp_zero(&g_plan, sizeof(g_plan)); mp_zero(g_tree, sizeof(g_tree));
++  g_events = g_refuses = 0;
++  memcpy(g_map, measured, sizeof(measured));
++  if (plan == 0) {
++    g_plan.level = 0; g_plan.window_base = 0x880000000ULL; g_plan.window_size = (14ULL << 30) - (4ULL << 20);
++    g_plan.main_end = 0xc00000000ULL; g_plan.pram_base = 0xbffe00000ULL; g_plan.dram_base = 0x80000000ULL; g_plan.dram_size = 16ULL << 30;
++    g_plan.usable = 0x3765fd000ULL; g_plan.bank_count = 3; g_plan.excluded_count = 3; g_plan.low_count = 1; g_plan.high_count = 4;
++    range(&g_plan.banks[0], 0x80000000ULL, 0x100000000ULL); range(&g_plan.banks[1], 0x880000000ULL, 0xa00000000ULL);
++    range(&g_plan.banks[2], 0xa00000000ULL, 0xc00000000ULL);
++    range(&g_plan.excluded[0], 0x8af6fd000ULL, 0x8b0000000ULL); range(&g_plan.excluded[1], 0x8b5500000ULL, 0x8b5700000ULL);
++    range(&g_plan.excluded[2], 0x8b7500000ULL, 0x8c0000000ULL);
++    range(&g_plan.low[0], 0x89e00000ULL, 0xa7600000ULL); g_plan.outside_bytes = g_plan.low[0].size;
++    range(&g_plan.high[0], 0x880000000ULL, 0x8af6fd000ULL); range(&g_plan.high[1], 0x8b0000000ULL, 0x8b5500000ULL);
++    range(&g_plan.high[2], 0x8b5700000ULL, 0x8b7500000ULL); range(&g_plan.high[3], 0x8c0000000ULL, 0xbffc00000ULL);
++  } else if (plan == 1) {
++    // A map whose only high run is 0x880000000..0x980000000 gives L0 nothing and L1 less than 3 GiB.
++    g_map[1].size = 4ULL << 30; g_map[2].size = 0;
++    MemoryPlanBuild(&g_plan, NULL, 0, 0, g_map, 2, 120ULL << 20, 0x4000);
++    assert(g_plan.level == MEMORY_PLAN_LEVEL_REFUSE);
++    g_plan.level = 0; g_plan.high_count = 1; g_plan.window_base = 0x880000000ULL;
++    range(&g_plan.high[0], 0x880000000ULL, 0x980000000ULL);
++  } else {
++    MemoryPlanBuild(&g_plan, NULL, 0, 0, g_map, 3, 120ULL << 20, 0x4000);
++    assert(g_plan.level == MEMORY_PLAN_LEVEL_L1 && g_plan.high_count == 1);
++  }
++  // The placeholders of /chosen at fixed offsets of the pool copy (as AdtNode finds them).
++  g_m.Window = 0; g_m.DramBase = 8; g_m.DramSize = 16; g_m.Pram = 24; g_m.Banks = 40; g_m.Excluded = 296;
++  g_m.Outside = 552; g_m.Kept = 2600; g_m.Summary = 2856; g_m.Present = TRUE;
++}
++void refuse(MEMORY_PLAN_U64 base, EFI_STATUS status) { g_refuse_status[g_refuses] = status; g_refuse[g_refuses++] = base; }
++// Boot()'s plan block after MemoryPlanBuild: allocate, then the placeholders (or L2 when the ADT has none).
++EFI_STATUS boot_block(EFI_PHYSICAL_ADDRESS *Address, UINTN *Allocated) {
++  EFI_STATUS Status = MemoryPlanAllocate(&g_plan, g_map, 3, 0x4000, Address, Allocated);
++  if (EFI_ERROR(Status)) { MemoryPlanRefused("allocate", Status); return Status; }
++  MemoryPlanAdtWrite(g_tree, &g_m, &g_plan);
++  return Status;
++}
++EFI_STATUS refused_step(const char *step, EFI_STATUS status) { MemoryPlanRefused(step, status); return status; }
++'''
++glue = offsets + allocate + write + post
++
++MiB, GiB = 1 << 20, 1 << 30
++OUT_OF_RESOURCES = 0x8000000000000002
++COMPROMISED = 0x8000000000000035
++
++
++class Range(ctypes.Structure):
++    _fields_ = [('base', ctypes.c_uint64), ('size', ctypes.c_uint64)]
++
++
++class Plan(ctypes.Structure):
++    _fields_ = [(name, ctypes.c_uint64) for name in
++                ('window_base', 'window_size', 'main_end', 'pram_base', 'dram_base', 'dram_size', 'usable',
++                 'granted_bytes', 'held_bytes', 'outside_bytes', 'stranded_bytes', 'fdt_bytes')] + \
++               [(name, ctypes.c_uint) for name in
++                ('level', 'reason', 'bank_count', 'excluded_count', 'low_count', 'outside_count', 'kept_count', 'high_count')] + \
++               [('banks', Range * 16), ('excluded', Range * 16), ('low', Range * 128), ('outside', Range * 128),
++                ('kept', Range * 16), ('high', Range * 17)]
++
++
++with tempfile.TemporaryDirectory() as tmp:
++    w = Path(tmp)
++    (w / 'allocate.c').write_text(pre + glue)
++    subprocess.run(['clang', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function', '-shared',
++                    '-fPIC', '-I', str(root / 'DarwinBootPkg/Driver'), str(w / 'allocate.c'), '-o', str(w / 'allocate.dylib')],
++                   check=True)
++    lib = ctypes.CDLL(str(w / 'allocate.dylib'))
++    lib.reset.argtypes = [ctypes.c_int]
++    lib.boot_block.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
++    lib.boot_block.restype = ctypes.c_size_t
++    lib.refuse.argtypes = [ctypes.c_uint64, ctypes.c_size_t]
++    lib.refused_step.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
++    lib.refused_step.restype = ctypes.c_size_t
++    events = ctypes.c_uint.in_dll(lib, 'g_events')
++    log = (ctypes.c_char * 192 * 64).in_dll(lib, 'g_event')
++    plan = ctypes.cast(lib.g_plan, ctypes.POINTER(Plan)).contents
++    tree = ctypes.cast(lib.g_tree, ctypes.POINTER(ctypes.c_ubyte * 4096)).contents
++    U64 = lambda at: struct.unpack_from('<Q', tree, at)[0]
++    U32 = lambda at: struct.unpack_from('<I', tree, at)[0]
++    M = dict(Window=0, DramBase=8, DramSize=16, Pram=24, Banks=40, Excluded=296, Outside=552, Kept=2600, Summary=2856)
++
++    def boot():
++        address, allocated = ctypes.c_size_t(), ctypes.c_size_t()
++        status = lib.boot_block(ctypes.byref(address), ctypes.byref(allocated))
++        lines = [log[i].value.decode() for i in range(events.value)]
++        return status, address.value, allocated.value, lines
++
++    # ---- the normal L0 path: the plan line precedes the first AllocatePages, one line per run, the placeholders hold L0.
++    lib.reset(0)
++    status, address, allocated, lines = boot()
++    assert (status, address, allocated) == (0, 0x880000000, 4), (hex(status), hex(address), allocated)
++    takes = [i for i, line in enumerate(lines) if line.startswith('take ')]
++    assert len(takes) == 4
++    plan_line = [i for i, line in enumerate(lines) if line.startswith('DARWINBOOT: memory-plan L0 reason 0 base 0x880000000 window 0x37fc00000')]
++    assert len(plan_line) == 1 and plan_line[0] < takes[0], lines
++    assert sum(line.startswith('DARWINBOOT: memory-plan outside candidate ') for line in lines) == 1
++    assert [line for line in lines if line.startswith('DARWINBOOT: memory-plan excluded ')] == [
++        'DARWINBOOT: memory-plan excluded 0x8af6fd000..0x8b0000000',
++        'DARWINBOOT: memory-plan excluded 0x8b5500000..0x8b5700000',
++        'DARWINBOOT: memory-plan excluded 0x8b7500000..0x8c0000000'], lines
++    runs = [(0x880000000, 0x8af6fd000), (0x8b0000000, 0x8b5500000), (0x8b5700000, 0x8b7500000), (0x8c0000000, 0xbffc00000)]
++    for index, (base, end) in enumerate(runs):
++        assert lines[takes[index]] == f'take 0x{base:x}+0x{end - base:x}', lines[takes[index]]
++        assert lines[takes[index] + 1] == f'DARWINBOOT: memory-plan run 0x{base:x}..0x{end:x} allocated', lines
++    assert lines[-1] == 'DARWINBOOT: memory-plan run 0x8c0000000..0xbffc00000 allocated'
++    assert not any(word in line for line in lines for word in ('fallback', 'refused', 'released', 'give '))
++    assert (plan.level, plan.reason, plan.high_count, plan.window_base) == (0, 0, 4, 0x880000000)
++    assert U64(M['Window']) == 0x37fc00000 and U64(M['DramBase']) == 0x80000000 and U64(M['DramSize']) == 0x400000000
++    assert (U64(M['Pram']), U64(M['Pram'] + 8)) == (0xbffe00000, 0x100000)
++    assert [(U64(M['Banks'] + 16 * i), U64(M['Banks'] + 16 * i + 8)) for i in range(3)] == [
++        (0x80000000, 2 * GiB), (0x880000000, 6 * GiB), (0xa00000000, 8 * GiB)] and U64(M['Banks'] + 48) == 0
++    assert [(U64(M['Excluded'] + 16 * i), U64(M['Excluded'] + 16 * i + 8)) for i in range(3)] == [
++        (0x8af6fd000, 0x903000), (0x8b5500000, 0x200000), (0x8b7500000, 0x8b00000)]
++    assert U32(M['Summary']) == 1 and U32(M['Summary'] + 4) == 0 and U32(M['Summary'] + 8) == 3 and U32(M['Summary'] + 12) == 3
++
++    # ---- the firmware refuses run 2: the boot completes as L1 and the placeholders hold the L1 plan.
++    lib.reset(0)
++    lib.refuse(0x8b5700000, OUT_OF_RESOURCES)
++    status, address, allocated, lines = boot()
++    assert (status, address, allocated) == (0, 0x8c0004000, 1), (hex(status), hex(address), allocated)
++    first = next(i for i, line in enumerate(lines) if line.startswith('take '))
++    assert lines[first:first + 5] == [
++        'take 0x880000000+0x2f6fd000',
++        'DARWINBOOT: memory-plan run 0x880000000..0x8af6fd000 allocated',
++        'take 0x8b0000000+0x5500000',
++        'DARWINBOOT: memory-plan run 0x8b0000000..0x8b5500000 allocated',
++        'take 0x8b5700000+0x1e00000'], lines[first:first + 5]
++    at = first + 5
++    assert lines[at:at + 9] == [
++        'DARWINBOOT: memory-plan run 0x8b5700000..0x8b7500000 refused: r8000000000000002',
++        'give 0x880000000+0x2f6fd000',
++        'DARWINBOOT: memory-plan run 0x880000000..0x8af6fd000 released',
++        'give 0x8b0000000+0x5500000',
++        'DARWINBOOT: memory-plan run 0x8b0000000..0x8b5500000 released',
++        'DARWINBOOT: memory-plan fallback L1 after run 2: r8000000000000002',
++        'DARWINBOOT: memory-plan L1 reason 8 base 0x8c0004000 window 0x33fc00000 usable 0x33fc00000 excluded 0 outside-candidate 0 MiB',
++        'take 0x8c0004000+0x33fc00000',
++        'DARWINBOOT: memory-plan run 0x8c0004000..0xbffc04000 allocated'], lines[at:at + 9]
++    assert at + 9 == len(lines) and not any('outside candidate' in line or 'excluded 0x' in line for line in lines[at:])
++    assert (plan.level, plan.reason, plan.high_count, plan.bank_count, plan.excluded_count, plan.low_count) == (1, 8, 1, 1, 0, 0)
++    assert (plan.window_base, plan.window_size, plan.usable, plan.main_end, plan.pram_base) == (
++        0x8c0004000, 13 * GiB - 4 * MiB, 13 * GiB - 4 * MiB, 0xc00000000, 0xbffe00000)
++    assert (plan.dram_base, plan.dram_size) == (0x8c0004000, 0x33fffc000)                 # main_end less the window base
++    assert (U64(M['Window']), U64(M['DramBase']), U64(M['DramSize'])) == (0x33fc00000, 0x8c0004000, 0x33fffc000)
++    assert (U64(M['Pram']), U64(M['Pram'] + 8)) == (0xbffe00000, 0x100000)
++    assert (U64(M['Banks']), U64(M['Banks'] + 8)) == (0x8c0004000, 0x33fffc000)
++    assert not any(tree[at] for at in range(M['Banks'] + 16, M['Banks'] + 256)), 'a second bank'
++    assert not any(tree[at] for at in range(M['Excluded'], M['Excluded'] + 256)), 'an excluded hole of L0 survived'
++    assert not any(tree[at] for at in range(M['Outside'], M['Kept'] + 256)), 'an outside or kept run of L0 survived'
++    assert U32(M['Summary']) == 1 and U32(M['Summary'] + 4) == 1 and U32(M['Summary'] + 8) == 1
++    assert U64(M['Summary'] + 24) == 0x8c0004000 and U64(M['Summary'] + 32) == 0x33fc00000
++
++    # ---- run 0 and the L1 run both refuse: nothing is held, the status is the L1 run's, the panel names both.
++    lib.reset(0)
++    lib.refuse(0x880000000, OUT_OF_RESOURCES)
++    lib.refuse(0x8c0004000, COMPROMISED)
++    status, address, allocated, lines = boot()
++    assert (status, address, allocated) == (COMPROMISED, 0, 0)
++    assert 'DARWINBOOT: memory-plan fallback L1 after run 0: r8000000000000002' in lines
++    assert lines[-2:] == ['DARWINBOOT: memory-plan run 0x8c0004000..0xbffc04000 refused: r8000000000000035',
++                          'DARWINBOOT: memory-plan allocate refused: r8000000000000035'], lines[-2:]
++    assert not any(line.startswith('give ') for line in lines)
++    assert U64(M['Window']) == 0, 'the placeholders were written for a boot that does not happen'
++
++    # ---- a plan that is L1 from the start (no FDT): its refused run is a refusal, announced as such, no fallback.
++    lib.reset(2)
++    lib.refuse(0x8c0004000, OUT_OF_RESOURCES)
++    status, address, allocated, lines = boot()
++    assert (status, address, allocated) == (OUT_OF_RESOURCES, 0, 0)
++    assert not any('fallback' in line for line in lines) and len([line for line in lines if line.startswith('take ')]) == 1
++    assert lines[-2] == 'DARWINBOOT: memory-plan run 0x8c0004000..0xbffc04000 refused: r8000000000000002'
++
++    # ---- a map without an L1 window: the refusal names the run and says why there is no fallback.
++    lib.reset(1)
++    lib.refuse(0x880000000, OUT_OF_RESOURCES)
++    status, address, allocated, lines = boot()
++    assert (status, address, allocated) == (OUT_OF_RESOURCES, 0, 0) and plan.level == 255
++    assert lines[-2] == 'DARWINBOOT: memory-plan fallback L1 after run 0: r8000000000000002; no conventional run holds a 3 GiB window'
++
++    # ---- every remaining refusal path of the plan names its step and its status.
++    lib.reset(0)
++    assert lib.refused_step(b'placeholders', COMPROMISED) == COMPROMISED
++    assert log[0].value.decode() == 'DARWINBOOT: memory-plan placeholders refused: r8000000000000035' and events.value == 1
++print('PASS: MemoryPlanAllocate prints the plan before the first AllocatePages, one line per run; a refused run ends as L1 with '
++      'the placeholders holding it; every refusal names its step and status')
 diff --git a/Test/test-packed-ramdisk.py b/Test/test-packed-ramdisk.py
 index 7608f5d..8030cf9 100644
 --- a/Test/test-packed-ramdisk.py
