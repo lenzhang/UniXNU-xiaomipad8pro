@@ -187,7 +187,8 @@ void testLifecycle()
 }
 
 // Connections: two keep it until the last is gone; one that maps inside the idle time and closes before it leaves the deadline
-// alone; an explicit unmap is no event (the connection keeps the buffer until it is gone); a closed connection maps nothing.
+// alone; a second handout to one connection (an unmap calls clientMemoryForType too) adds no keeper; a closed connection maps
+// nothing; with no connection at all the capture's own idle time releases the buffer.
 void testConnections()
 {
   {
