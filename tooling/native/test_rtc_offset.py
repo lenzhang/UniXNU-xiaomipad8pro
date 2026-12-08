@@ -162,6 +162,21 @@ class Main(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
 
 
+class KernelPatch(unittest.TestCase):
+    """k27 0060 (amended 2026-12-09): the kernel reads the SDAM offset cell through piano_rtc_read_offset (two reads agree), not
+    with one observer read; the behaviour itself is tested in package/PianoPower/tests/power_host.cpp."""
+
+    def test_patch_reads_the_cell_stably_and_header_is_pmicrtc(self):
+        root = HERE.parents[1]
+        patch = next((root / 'patches' / 'k27').glob('0060-*.patch')).read_text()
+        self.assertIn('piano_rtc_read_offset(piano_rtc_spmi_read', patch)
+        self.assertIn('piano_rtc_pick(', patch)
+        self.assertNotIn('piano_rtc_spmi_read((void *)(uintptr_t)sdam, PIANO_RTC_SDAM_OFFSET', patch)
+        header = (root / 'package' / 'PianoPower' / 'PmicRtc.h').read_text().splitlines()
+        part = patch.split('+++ b/osfmk/arm64/piano_rtc.h\n', 1)[1].split('\n-- \n', 1)[0].splitlines()[1:]
+        self.assertEqual([l[1:] for l in part], header)
+
+
 class Stamps(unittest.TestCase):
     def test_lines_and_partials(self):
         out = io.StringIO()

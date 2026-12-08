@@ -20,6 +20,16 @@ Status 2026-11-11: built offline and host-tested; the kernel (K27_VARIANT=native
   current kernel too. Those lines plus the Mac's arrival times give N
   (`tooling/native/rtc-offset.py`).
 
+## 0a'. 2026-12-09: the kernel's SDAM read is stable (boot calendar 18-23 h behind until NTP)
+
+The boot clock was 18.25 h (r5u9t/K2) and 22.9 h (r5u9r-b) behind on every boot while PianoPower read the same cell correctly through
+the shared SPMI lock: the kernel's one un-retried observer read of cell 0x72 tore (an "ok" status with a wrong value,
+`SpmiObserver.h`). k27 0060 (amended) reads the 4-byte cell until two consecutive reads agree (`piano_rtc_read_offset`, at most 8
+reads, each with the channel's done status clean, a failed read restarting the agreement); a cell that never agrees, or a sum outside
+[2026-01-01, 2100-01-01), takes the ADT's `piano-clock-floor` (`piano_rtc_pick`), not 1970. New console lines: `the SDAM offset
+cell read N times before two agreed`, `... does not read the same twice (N reads): the calendar takes the ADT's clock floor`.
+Host tests: `power_host.cpp` (torn first read, persistent disagreement, out of range, the normal path). Not run on a tablet yet.
+
 ## 0b. 2026-11-30: the count restarts when the battery drains; the SDAM cell now follows the clock
 
 The battery drained completely on 2026-11-23 18:00 and the RTC count restarted from 0 (994232 on 11-23 00:04, 15907 on 11-23 14:06

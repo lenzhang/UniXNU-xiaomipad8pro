@@ -3427,6 +3427,26 @@ struct TickingRtc {
   }
 };
 
+// The SDAM offset cell as the observer channel shows it: `values` are the 32-bit values of successive 4-byte reads (the last one
+// repeats), `failing` lists the 1-based reads that fail (done status not clean).
+struct OffsetCell {
+  std::vector<uint32_t> values;
+  std::vector<unsigned> failing;
+  unsigned reads = 0;
+  static int rd(void *ctx, uint8_t reg, uint8_t *value, unsigned n)
+  {
+    OffsetCell *c = static_cast<OffsetCell *>(ctx);
+    c->reads++;
+    if (reg != PIANO_RTC_SDAM_OFFSET || n != 4) return -1;
+    for (unsigned f : c->failing) {
+      if (f == c->reads) return -1;
+    }
+    const uint32_t v = c->values[std::min<size_t>(c->reads - 1, c->values.size() - 1)];
+    for (unsigned b = 0; b < 4; ++b) value[b] = uint8_t(v >> (8 * b));
+    return 0;
+  }
+};
+
 static void testRtc()
 {
   // Dates against the host's gmtime_r: the edges, the leap days, 2100 (no leap day), the last second of 2^32, and a sweep.
@@ -3485,6 +3505,60 @@ static void testRtc()
   }
   CHECK(piano_rtc_read_count(nullptr, nullptr, &count) != 0 && count == 0x12345678);
   CHECK(piano_rtc_read_count(TickingRtc::rd, &still, nullptr) != 0 && still.reads == 2);
+
+  // The kernel's SDAM offset read (k27 0060, 2026-12-09 fix): the boot calendar was 18-23 h behind because one un-retried observer
+  // read of the cell tore ("a wrong value with an ok status", SpmiObserver.h). The cell now reads until two consecutive reads agree
+  // (at most PIANO_RTC_OFFSET_TRIES), a failed read restarting the agreement, and the sum outside the plausible window takes the floor.
+  {
+    const uint32_t cell = 1795426637u;   // the r5u9t K2 cell of 2026-12-08 (0x6b04094d), the one PianoPower read correctly
+    const uint32_t torn = 1795360893u;   // what the kernel's single read returned: cell - 65744 s
+    const uint32_t count0 = 1332168u;
+    const uint32_t floorUtc = 1794497308u;
+    OffsetCell good{{cell, cell}, {}};
+    uint32_t off = 0xdeadbeefu;
+    unsigned reads = 0;
+    CHECK(piano_rtc_read_offset(OffsetCell::rd, &good, &off, &reads) == 0 && off == cell && reads == 2 && good.reads == 2);   // the normal path: two reads
+    CHECK(piano_rtc_read_offset(OffsetCell::rd, &good, nullptr, nullptr) != 0);
+    // A torn first read, then good reads: the correct cell, never the torn one.
+    OffsetCell tornFirst{{torn, cell, cell}, {}};
+    off = 0;
+    CHECK(piano_rtc_read_offset(OffsetCell::rd, &tornFirst, &off, &reads) == 0 && off == cell && reads == 3);
+    uint32_t utc = 0;
+    CHECK(piano_rtc_pick(1, count0, off, floorUtc, &utc) == 0 && utc == 1796758805u);                 // count + cell = the real date
+    OffsetCell tornTwice{{torn, 0u, cell, cell}, {}};
+    CHECK(piano_rtc_read_offset(OffsetCell::rd, &tornTwice, &off, &reads) == 0 && off == cell && reads == 4);
+    // The single-read course (before the fix) would have published the torn sum: 18.25 h behind.
+    CHECK(piano_rtc_utc(count0, torn) == 1796693061u && piano_rtc_utc(count0, torn) != piano_rtc_utc(count0, cell));
+    // A failed read (done status error or timeout) restarts the agreement: a value read before it does not pair with one after it.
+    OffsetCell failing{{torn, torn, cell, cell}, {1}};   // read 2 fails: torn (read 1) must not pair with anything later
+    off = 0;
+    CHECK(piano_rtc_read_offset(OffsetCell::rd, &failing, &off, &reads) == 0 && off == cell && reads == 4);
+    OffsetCell stutter{{cell, torn, cell, torn, cell, torn, cell, torn}, {}};   // alternating: never two in a row, 8 tries then give up
+    off = 0x11111111u;
+    CHECK(piano_rtc_read_offset(OffsetCell::rd, &stutter, &off, &reads) != 0 && off == 0x11111111u && reads == PIANO_RTC_OFFSET_TRIES &&
+          stutter.reads == PIANO_RTC_OFFSET_TRIES);
+    // Persistent disagreement: every read different, bounded; then no offset, the calendar takes the floor.
+    OffsetCell chaos{{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u}, {}};
+    CHECK(piano_rtc_read_offset(OffsetCell::rd, &chaos, &off, &reads) != 0 && chaos.reads == PIANO_RTC_OFFSET_TRIES);
+    CHECK(piano_rtc_pick(0, count0, 0, floorUtc, &utc) == 1 && utc == floorUtc);
+    CHECK(piano_rtc_pick(0, count0, cell, floorUtc, &utc) == 1 && utc == floorUtc);                  // not trusted even when plausible
+    OffsetCell dead{{cell}, {1, 2, 3, 4, 5, 6, 7, 8}};
+    CHECK(piano_rtc_read_offset(OffsetCell::rd, &dead, &off, &reads) != 0 && dead.reads == PIANO_RTC_OFFSET_TRIES);
+    // Out of range: below 2026-01-01 or from 2100-01-01 takes the floor (a cleared or erased cell, 0 and 0xffffffff).
+    CHECK(piano_rtc_pick(1, count0, 0u, floorUtc, &utc) == 1 && utc == floorUtc);
+    CHECK(piano_rtc_pick(1, count0, 0xffffffffu, floorUtc, &utc) == 1 && utc == floorUtc);           // count - 1: 1970
+    CHECK(piano_rtc_pick(1, 0, PIANO_RTC_UTC_MIN - 1, floorUtc, &utc) == 1 && utc == floorUtc);
+    CHECK(piano_rtc_pick(1, 0, PIANO_RTC_UTC_MIN, floorUtc, &utc) == 0 && utc == PIANO_RTC_UTC_MIN);
+    CHECK(piano_rtc_pick(1, 0, PIANO_RTC_UTC_MAX - 1, floorUtc, &utc) == 0 && utc == PIANO_RTC_UTC_MAX - 1);
+    CHECK(piano_rtc_pick(1, 0, PIANO_RTC_UTC_MAX, floorUtc, &utc) == 1 && utc == floorUtc);
+    // No floor (absent or implausible, 0): out of range or no offset leaves the answer alone, -1 as before.
+    utc = 77;
+    CHECK(piano_rtc_pick(1, count0, 0u, 0u, &utc) == -1 && utc == 77);
+    CHECK(piano_rtc_pick(0, count0, cell, 0u, &utc) == -1 && utc == 77);
+    CHECK(piano_rtc_pick(1, count0, cell, 0u, &utc) == 0 && utc == 1796758805u);                    // in range: the floor is not needed
+    CHECK(piano_rtc_pick(1, count0, cell, 12345u, &utc) == 0 && utc == 1796758805u);                // in range: never the floor
+    CHECK(piano_rtc_pick(1, count0, cell, floorUtc, nullptr) == -1);
+  }
 
   // The readout over the arbiter model: RTC_RW at SID 0 0x6100 (an APID owned elsewhere first, EE 0's wins), the SDAM at 0x7100.
   Arb a;
