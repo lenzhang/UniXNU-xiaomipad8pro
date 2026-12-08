@@ -322,6 +322,8 @@ struct Harness {
   void create(){
     assert(!createDecoder());
     auto *s=session();assert(s);s->started=true;s->native=0x56360020+uint32_t(epoch-20);
+    // Video multi-session (d): a started session is a live holder, as every startNative leaves one.
+    assert(holdNative(s));
     uint8_t avcc[38];avcConfig(avcc);
     assert(pianovideo::codec::parseAvc(avcc,sizeof avcc,s->config));
   }
