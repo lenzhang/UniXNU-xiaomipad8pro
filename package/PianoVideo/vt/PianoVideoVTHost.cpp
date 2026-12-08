@@ -199,6 +199,9 @@ struct Session {
   // not show (NOSHOW) stays held for the next picture.
   enum class Direct : uint8_t { Idle, Surface, Submit, Decode };
   bool direct=false, directHeld=false, directPlanned=false;
+  // The current picture's AU went into the firmware while its predecessor still awaited the guest's Demt ACK
+  // (directRunAhead): its Submit stage only arms the output.
+  bool directEarly=false;
   Direct directStage=Direct::Idle;
   int directInput=-1;
   uint8_t directUuid[16]={};
@@ -917,6 +920,25 @@ IOMemoryDescriptor *directMemory(Session *s){
   }
   return IOMemoryDescriptor::withAddressRange(v.base+planeOffset,bytes,kIODirectionInOut,s->client->task);
 }
+// Parser run-ahead: the copy worker submits the oldest accepted AU whenever a DMA input is free, independent of the previous
+// picture's Demt ACK. EBD returns the input, never frame credit. Direct mode does the same once the current picture's own AU is
+// in the firmware (its Decode stage, or waiting for the Demt ACK); the next AU's output is armed only when it becomes current,
+// so exactly one RAW slot is ever queued and the firmware cannot return a picture for an AU whose destination is not armed.
+// 1 = submitted, 0 = nothing to do or input back-pressure (nothing changed), <0 = the session failed.
+int directRunAhead(Session *s){
+  using pianovideo::stream::Phase;
+  IOLockLock(s->lock);
+  auto *queued=s->stopping?nullptr:s->frames.nextQueued();const int chosen=queued?int(queued-s->frames.frames):-1;
+  IOLockUnlock(s->lock);
+  if(chosen<0)return 0;
+  auto &in=s->inputs[chosen];auto &record=s->frames.frames[chosen];
+  const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config,{&s->latency,in.acceptedUs});
+  if(rc<0){failure(s,70,rc);return -1;}
+  if(rc)return 0;
+  IOFree(in.bytes,contract::auCapBytes());in={};
+  IOLockLock(s->lock);if(!s->stopping)record.phase=Phase::Submitted;IOLockUnlock(s->lock);
+  return 1;
+}
 // Dbuf (destination) -> submit -> arm one RAW slot -> FBD. The previous picture may still await its Demt ACK. The guest keeps the
 // picture in its pending table from DecodeFrame on, so it can allocate the destination before the hardware decodes.
 // <0 ends the worker; 0 = idle; 1 = a picture is in flight.
@@ -1006,30 +1028,46 @@ int directStep(Session *s){
   }
   if(s->directStage==Stage::Submit){
     auto &in=s->inputs[s->directInput];auto &record=s->frames.frames[s->directInput];
-    const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config,{&s->latency,in.acceptedUs});
-    if(rc<0){failure(s,70,rc);return -1;}
-    if(rc)return 1;   // input back-pressure: nothing changed, try again
-    IOFree(in.bytes,contract::auCapBytes());in={};
-    IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;const uint32_t flags=record.flags;IOLockUnlock(s->lock);
+    if(!s->directEarly){
+      const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config,{&s->latency,in.acceptedUs});
+      if(rc<0){failure(s,70,rc);return -1;}
+      if(rc)return 1;   // input back-pressure: nothing changed, try again
+      IOFree(in.bytes,contract::auCapBytes());in={};
+      IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
+    }
+    IOLockLock(s->lock);const uint32_t flags=record.flags;IOLockUnlock(s->lock);
     IOMemoryDescriptor *memory=s->directHeld&&!(flags&2)?directMemory(s):nullptr;
     const int armed=piano_video_native_output_arm(s->native,record.token,memory,s->directSurface.id);
     OSSafeReleaseNULL(memory);
     if(armed<0){failure(s,87,armed);return -1;}
     // Arena slot: nothing is written through the lock taken for the in-place case; the copy takes its own.
     if(armed&&s->writeSurfaceID&&!unlockSurfaceWrite(s))return -1;
+    s->directEarly=false;
     s->directStage=Stage::Decode;
     return 1;
   }
-  if(s->current||s->directStage!=Stage::Idle)return 1;
+  if(s->current||s->directStage!=Stage::Idle){
+    // The current AU is in the firmware (Decode) or its picture waits for the guest's ACK (Idle): feed the parser.
+    if(s->current&&(s->directStage==Stage::Decode||s->directStage==Stage::Idle)&&directRunAhead(s)<0)return -1;
+    return 1;
+  }
   contract::RejectedFrame rejected;
   IOLockLock(s->lock);const bool reject=s->rejected.pop(rejected);IOLockUnlock(s->lock);
   if(reject){s->current=true;s->currentToken=uint64_t(rejected.token);s->currentAccepted=false;emitFrame(s,rejected.error);return 1;}
   IOLockLock(s->lock);
-  auto *queued=s->stopping?nullptr:s->frames.nextQueued();const int chosen=queued?int(queued-s->frames.frames):-1;
+  // An AU directRunAhead already submitted is the oldest live record; it becomes current before any newer queued one.
+  pianovideo::stream::Record *queued=nullptr;
+  if(!s->stopping){
+    for(auto &f:s->frames.frames)
+      if(f.phase==pianovideo::stream::Phase::Submitted&&(!queued||f.serial<queued->serial))queued=&f;
+    if(!queued)queued=s->frames.nextQueued();
+  }
+  const int chosen=queued?int(queued-s->frames.frames):-1;
   const uint32_t flags=queued?queued->flags:0;const uint64_t token=queued?queued->token:0;
+  const bool early=queued&&queued->phase==pianovideo::stream::Phase::Submitted;
   IOLockUnlock(s->lock);
   if(chosen<0)return 0;
-  s->current=true;s->currentAccepted=true;s->currentToken=token;s->directInput=chosen;s->directError=0;
+  s->current=true;s->currentAccepted=true;s->currentToken=token;s->directInput=chosen;s->directError=0;s->directEarly=early;
   if((flags&2)||s->directHeld){s->directStage=Stage::Submit;return 1;}
   uint8_t b[128];const uint64_t id=s->client->takeRequest();Writer w(b,sizeof b);
   w.header(cc("Dbuf"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(token));
