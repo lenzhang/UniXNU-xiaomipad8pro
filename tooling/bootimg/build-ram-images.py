@@ -546,7 +546,7 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
     if exact:
         mode = exact_store_mode(exact)
         names = {'data-persist'} | {x.split('=', 1)[0] for x in extra}
-        base = [x for x in exact if ba.name_of(x) not in {'sheng-smp', 'smp'} and ba.name_of(x) not in names] + extra
+        base = [x for x in exact if ba.name_of(x) not in {'sheng-smp', 'smp', 'armcpu-self-ipi'} and ba.name_of(x) not in names] + extra
         persist, store_record = data_store_args(seed, kc, base, exact_mode=mode)
         base += persist
     else:

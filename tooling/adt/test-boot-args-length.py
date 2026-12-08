@@ -26,7 +26,7 @@ ram = load('ram', 'tooling/bootimg/build-ram-images.py')
 esp = load('esp', 'tooling/k273/build-k273-esp.py')
 ba = esp.boot_args
 OPT_IN = 'piano-long-boot-args=1'
-SMP = ('sheng-smp=1', 'smp=1')
+SMP = tuple(ba.SMP_ARGS)
 SMP_TEXT = ' '.join(SMP)
 
 
@@ -70,7 +70,7 @@ def test_boundaries():
     size = 1008 - len(' '.join([*keep, '', 'piano-boot-args=ram', SMP_TEXT]))
     prefix = [*keep, 'f' * size]
     one, smp, got = ram.boot_entry_args(ba, [*tail, *prefix])
-    assert (len(one), len(smp), got) == (997, 1008, tail)
+    assert (len(one), len(smp), got) == (979, 1008, tail)
     check_layout(smp, got, 'ram', [*prefix, *SMP, *tail])
     refused('are 1009 bytes', ram.boot_entry_args, ba, [*tail, *keep, 'f' * (size + 1)])
 
@@ -104,9 +104,10 @@ def test_boundaries():
 
 def test_merge_loader_bytes():
     assert ba.with_smp_compatibility(['debug=0x14e', 'sheng-smp=1']) == ['debug=0x14e', *SMP]
-    assert ba.with_smp_compatibility(['smp=1', 'debug=0x14e']) == ['sheng-smp=1', 'smp=1', 'debug=0x14e']
+    assert ba.with_smp_compatibility(['smp=1', 'debug=0x14e']) == [*SMP, 'debug=0x14e']
     assert ba.with_smp_compatibility(list(SMP)) == list(SMP)
     assert ba.with_smp_compatibility(['sheng-smp=0']) == ['sheng-smp=0']
+    assert ba.with_smp_compatibility(['smp=1', 'armcpu-self-ipi=0']) == ['sheng-smp=1', 'smp=1', 'armcpu-self-ipi=0']
     default = ba.with_set(ba.tiny_adt(), None, 'piano-test=1')
     assert ba.merged('plain=1\0 piano-boot-args=0', default) == ('plain=1 piano-test=1', 'appended')
 
@@ -209,7 +210,7 @@ def test_daily(record):
 def test_daily_combo():
     # Recreate the installed prefix size and USB argument positions without
     # needing an installed image or a staged userland manifest.
-    base = ['test-prefix=' + 'x' * 770, *SMP, 'piano-test-pad=' + 'y' * 101, 'piano-usb-net=1', 'piano-usb-shell=1']
+    base = ['test-prefix=' + 'x' * (770 - 18), *SMP, 'piano-test-pad=' + 'y' * 101, 'piano-usb-net=1', 'piano-usb-shell=1']
     baseline, _ = esp.split_line(' '.join(base), force=True)
     assert len(baseline) == 822
     with tempfile.TemporaryDirectory() as tmp:
