@@ -103,7 +103,7 @@ elif name == "codesign":
     assert Path(args[3]).read_bytes() == b"test Cryptex binary"
     print("CDHash=" + "ab" * 20, file=sys.stderr)
 elif name == "log":
-    assert args[:8] == ["show", "--style", "ndjson", "--no-pager", "--info", "--debug", "--start", "@1796325853"]
+    assert args[:8] == ["show", "--style", "ndjson", "--no-pager", "--info", "--debug", "--last", "boot"]
     assert args[8] == "--predicate" and "processIdentifier == 172" in args[9]
     events = json.loads(os.getenv("GUI_TEST_LOG_EVENTS", "[]"))
     for event in events:
@@ -240,9 +240,15 @@ class GuiProbeShellTests(unittest.TestCase):
         self.install.load_ws_report_baseline()
         self.assertEqual(self.install.ws_report_baseline, {old})
 
+    def test_windowserver_started_before_an_ntp_corrected_boottime_still_samples(self):
+        # timed steps the clock ~18 h forward: kern.boottime moves with it, WindowServer's start time does not.
+        stepped = BootIdentity(SESSION, BOOT + 65259)
+        ws, _ = sample_windowserver(self.install, self.log, monotonic() + 5, stepped)
+        self.assertEqual(ws, (172, 1796325853))
+
     def test_r5u9u_k2_metal_check_ignores_another_boots_log_events_with_the_same_pid(self):
         # 20261209-044347-pad1-on8ma2wl boot 2: the early clock started at the same wrong calendar as earlier boots,
-        # so `log show --start` returned WindowServer PID 168's "Metal device initially absent" from boot 68066A3E.
+        # so `log show --start @<WS start>` returned WindowServer PID 168's "Metal device initially absent" from boot 68066A3E.
         ws, _ = sample_windowserver(self.install, self.log, monotonic() + 5, self.boot)
         metal = self.root / "Cryptex binary"
         metal.write_bytes(b"test Cryptex binary")

@@ -181,7 +181,9 @@ final)
     cdhash=$(printf '%s\n' "$detail" | /usr/bin/sed -n 's/^CDHash=//p')
     prefix='process == "WindowServer"'
     absent='eventMessage CONTAINS[c] "No suitable Metal devices" OR eventMessage CONTAINS[c] "Metal device initially absent"'
-    events=$(/usr/bin/log show --style ndjson --no-pager --info --debug --start "@$started" \
+    # --last boot, not --start @WindowServer-start: the pad clock can start hours off, which moves a wall-clock window into
+    # older boots (or out of this one). The host also drops events of any other bootUUID.
+    events=$(/usr/bin/log show --style ndjson --no-pager --info --debug --last boot \
         --predicate "$prefix AND processIdentifier == $pid AND ($absent)") ||
         fail 'cannot query the current WindowServer Metal log'
     check_boot
@@ -405,9 +407,9 @@ def sample_windowserver(run, log, deadline, boot, *, mode="sample"):
         return None, {}
     if not re.fullmatch(r"[1-9][0-9]* [1-9][0-9]*", rows[0]):
         raise GuiUnverified("invalid WindowServer PID or start time")
+    # No start-time vs kern.boottime check: the same probe proved the boot session UUID, so this WindowServer belongs to
+    # this boot, and a clock step moves kern.boottime but not a process start time (the pad starts hours off until NTP).
     ws = tuple(map(int, rows[0].split()))
-    if ws[1] < boot.epoch:
-        raise GuiUnverified("WindowServer start time precedes the current boot")
     return ws, scanout_counters(result)
 
 
