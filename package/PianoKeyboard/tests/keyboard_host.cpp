@@ -1425,6 +1425,50 @@ static void testBrightnessKeys()
   CHECK(w.keyboard(ctrl1.data()) == -1);
 }
 
+// The TLMM raw-status quirk: changing raw/detection on a high line can latch INTR_STATUS without an edge (pinctrl-msm.c:856-870).
+struct TlmmLatch {
+  uint32_t cfg = 0x742;
+  uint32_t status = 0;
+  bool high = true;
+  bool reLatchOnce = false;
+  bool reLatchPending = false;
+  unsigned acks = 0;
+
+  void writeCfg(uint32_t value)
+  {
+    const bool toggle = ((cfg ^ value) & (kIntrRaw | kIntrDetectMask)) != 0;
+    cfg = value;
+    if (toggle && high && (cfg & kIntrRaw) && (cfg & kIntrDetectMask) == kIntrEdge) {
+      status = 1;
+      reLatchPending = reLatchOnce;
+    }
+  }
+  void ack()
+  {
+    ++acks;
+    status = 0;
+    if (reLatchPending) {
+      status = 1;
+      reLatchPending = false;
+    }
+  }
+  void setHigh(bool value)
+  {
+    const bool rising = !high && value;
+    high = value;
+    if (rising && (cfg & kIntrRaw) && (cfg & kIntrDetectMask) == kIntrEdge && (cfg & kIntrPolarityHigh)) status = 1;
+  }
+};
+
+// PianoKeyboard::sleepPark's TLMM write order, with the policy decision reduced to arm.
+static void parkLatch(TlmmLatch &t, bool arm)
+{
+  const uint32_t found = t.cfg;
+  t.writeCfg(latchCfg(found, false));
+  t.ack();
+  if (arm) t.writeCfg(latchCfg(found, true));
+}
+
 // The power policy parts (CoverPower.h): the gate, the latch, the MCU's power.
 static void testCoverPower()
 {
@@ -1449,6 +1493,31 @@ static void testCoverPower()
     const uint32_t off = latchCfg(armed, false);
     CHECK(!(off & kIntrRaw) && !(off & kIntrEnable) && (off & ~(kIntrRaw | kIntrEnable)) == (armed & ~(kIntrRaw | kIntrEnable)));
     CHECK(latchCfg(0, true) == 0x16 && latchCfg(0x1f, false) == 0x0e);
+  }
+  {   // the TLMM quirk: arming a high line latches status; sleepPark's post-arm ack leaves the kernel's first poll clear
+    TlmmLatch quirk;
+    quirk.writeCfg(latchCfg(quirk.cfg, true));
+    CHECK(quirk.status == 1);
+
+    TlmmLatch armed;
+    parkLatch(armed, true);
+    CHECK(armed.cfg == 0x756 && armed.status == 0 && armed.acks == 2);
+    armed.setHigh(false);                    // a later key press still wakes through the armed rising-edge latch
+    armed.setHigh(true);
+    CHECK(armed.status == 1);
+
+    TlmmLatch twice;                         // a single bounded re-ack covers a latch that reappears after the first ack
+    twice.reLatchOnce = true;
+    parkLatch(twice, true);
+    CHECK(twice.status == 0 && twice.acks == 3);
+    twice.setHigh(false);
+    twice.setHigh(true);
+    CHECK(twice.status == 1);
+
+    TlmmLatch off;
+    off.status = 1;
+    parkLatch(off, false);
+    CHECK(off.cfg == 0x742 && off.status == 0 && off.acks == 1);
   }
   {   // the decision: PianoPolicy's when it acts, else the own rule; never without the MCU running
     CHECK(!latchDecision(false, true, true, 1, true).arm);
