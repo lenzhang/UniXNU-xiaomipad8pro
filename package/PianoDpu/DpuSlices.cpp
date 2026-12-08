@@ -342,6 +342,8 @@ bool updateDisplayMmcx(uint32_t needVlvl)
   return voteRc == PianoMmOk;
 }
 
+const char *kernelStepMdpClock(uint64_t mdpHz);   // defined below over MdpClockHal, after gIo
+
 struct KernelIo {
   // A switch while a video is staged keeps the video's bytes per frame in the vote, scaled to the new mode's rate.
   bool voteModeBandwidth(const Mode &mode)
@@ -357,6 +359,9 @@ struct KernelIo {
   // released after the step back to the inherited rate. Failures are logged by updateDisplayMmcx; the floor keeps the rail anyway.
   bool raiseMmcxNeed() { return updateDisplayMmcx(kMmcxNomL1); }
   bool lowerMmcxNeed() { return updateDisplayMmcx(0); }
+  // The MDP core clock through PLL0 (DpuMdpClock.h): nullptr once the RCG decodes mdpHz, else the step's failure line (its L and
+  // ALPHA already written back). The transaction fails closed on it: the current mode stays and nothing was staged.
+  const char *stepMdpClock(uint64_t mdpHz) { return kernelStepMdpClock(mdpHz); }
   uint32_t rd(uint64_t pa)
   {
     const uintptr_t va = pa & 3u ? 0 : pageVa(pa);
@@ -419,10 +424,50 @@ struct KernelIo {
 };
 KernelIo gIo;
 
+// The Hal of DpuMdpClock.h on the kernel's own mappings: reads go through the slices' Io (the page table, the map failure and
+// load counts shared with it); stores are gated by the step's own list (mdpclock::storeAllowed — PLL0 is not a register of the
+// slices, so DpuSlices.h's guard would refuse it) and go through the same wr32; the timing is the kernel's IODelay and the
+// monotonic clock the transactions use.
+struct MdpClockHal {
+  KernelIo &io;
+  uint32_t rd(uint64_t pa) { return io.rd(pa); }
+  bool wr(uint64_t pa, uint32_t v)
+  {
+    if (!mdpclock::storeAllowed(pa, v, io.rd(mdpclock::kMode), io.rd(mdpclock::kL))) {
+      if (++gRefused <= 8) note("REFUSED PLL0 store %#llx = %08x (not on the step's list)", (unsigned long long)pa, v);
+      return false;
+    }
+    const uintptr_t va = pageVa(pa);
+    if (!va) {
+      ++gMapFailures;
+      return false;
+    }
+    ++gStores;
+    wr32(va + uintptr_t(pa & 0xfff), v);
+    return true;
+  }
+  void delayUs(uint32_t us) { IODelay(us); }
+  uint64_t nowUs() { return ::nowUs(); }
+};
+
+const char *kernelStepMdpClock(uint64_t mdpHz)
+{
+  MdpClockHal hal{gIo};
+  const mdpclock::Step s = mdpclock::step(hal, mdpHz);
+  if (s.ok) {
+    if (s.writes)
+      note("mode: MDP clock %llu MHz through PLL0: %u stores, lock %u us, locked read back (L %u ALPHA %u)",
+           (unsigned long long)(mdpHz / 1000000), s.writes, s.lockUs, s.to.l, s.to.alpha);
+    return nullptr;
+  }
+  note("mode: MDP clock step to %llu MHz failed: %s", (unsigned long long)(mdpHz / 1000000), s.why);
+  return s.why;
+}
+
 // Every page the slices load from or store to, mapped once before anything is written.
 bool premap()
 {
-  const uint64_t at[] = {kGcc + kGccDispAhb, kDispCc + kCcMdssGdsc, kDispCc + kCcAhb, kDispCc + kCcNonGdscAhb, kDispCc + kCcMdp,
+  const uint64_t at[] = {kGcc + kGccDispAhb, kDispCc, kDispCc + kCcMdssGdsc, kDispCc + kCcAhb, kDispCc + kCcNonGdscAhb, kDispCc + kCcMdp,
                          kDispCc + kCcPclk0, kDispCc + kCcMdpRcg, kMdp, intfReg(1, 0), intfReg(2, 0), pccReg(0, 0), pccReg(1, 0),
                          pccReg(2, 0), pccReg(3, 0), dsiReg(0, 0), dsiReg(1, 0)};
   for (uint64_t pa : at)
@@ -918,6 +963,10 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair)
   }
   if (runtime && !r.timingTouched) return kIOReturnSuccess;
   gHz = hz;
+  // Leaving 144: the core clock stepped back inside the transaction (DpuModeSwitch.h). 575 MHz on the committed mode is
+  // Linux's own pick for 120/60, so a failed step back only names itself here.
+  if (r.clockWhy)
+    note("mode: %u -> %u Hz: MDP clock did not step back to the inherited 532 MHz: %s", r.from, hz, r.clockWhy);
   if (r.timingTouched) {
     reread("M3");
     ++gSwitches;
