@@ -17,6 +17,19 @@ what a builder, an installer and a user meet. The pages from [History](#history)
   waited for, at most 1 s) and waits for both UFS doorbells to clear (at most 0.5 s, checked twice). A wait that runs out leaves
   the read unknown and the whole heap out, as before. `/chosen/piano-inherited-dma` (one u32) records the Final count: 0xffffffff
   unknown, otherwise the ranges kept out (the event buffer and the two UFS lists are 3).
+- **The modem span and the pil-tail join the VM behind three gates.** The FD's `PIL_Reserved` row (`0x89e00000`, 407 MiB) is
+  EfiReservedMemoryType, which the final-map filter never keeps, so its modem span `0x89e00000..0x9b000000` (the disabled mpss node
+  `0x8ba00000 + 0xf600000` lies inside it) and the pil-tail `0x9ee00000..0xa3400000` stayed out (70144 + 17920 pages = 344 MiB).
+  0006 now adopts the non-runtime type-0 pages of those two spans when ALL of these hold: (a) the HOB FDT's mpss node says
+  `status = "disabled"` (and then it is no longer held at build time; held again at finalize when a gate fails), (b) a bounded
+  read-only read of the audio DSP shows it stopped (the survey's own state: the SMEM APPS/ADSP partition and the DSP's own items,
+  the AOSS mailbox, apps RSC drv-2; the apps' items and the TCSR mutex are never evidence, nothing is written, a read budget stands
+  for the timeout), (c) the inherited-DMA list is known. The ADSP running, unknown or timed out, the mpss node enabled, or the DMA
+  list unknown all give today's result. The node zone `0x9b000000..0x9ee00000` (every DT carve node), the 1 MiB at the row's end,
+  ramoops and Display_Demura are never adopted; the FD row is not edited. The pages have one owner: the VM's on an FD with 0006 (the
+  extra-RAM publisher that listed them as a video / DSP arena is gone), so a driver arena over them is refused by
+  `package/include/PianoRam.h` (`rangeUnmanaged`); an FD without 0006 has no plan to adopt them. The gate outcomes are on the panel
+  before anything is adopted (`memory-plan pil gate (a)/(b)/(c)`).
 - **The kernel manages it all.** Excluded ranges inside the window and the DRAM outside it adopted (k27 0130 to 0134); every
   budget a share of the memory the kernel manages (k27 0137): the compressor pool is `6144/13308` of it, at least 2 GiB, which is
   the 6 GiB the old line pinned on the 16 GB unit's window.
