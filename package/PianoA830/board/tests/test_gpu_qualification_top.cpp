@@ -73,8 +73,9 @@ Boot boot(const Args &a)
     }
     return r;
 }
-/* The GPU words of the three lines' boot arguments (private/host-checks/20261122-gpu-{fullopp,daily3c,daily4}/extra-args.txt), less
-   piano-gpu-user-vm=1: its reader left the kext with the GPU memory cap (IMPL-WP5), and no rule here reads it. */
+/* The GPU words of the three lines' boot arguments (private/host-checks/20261122-gpu-{fullopp,daily3c,daily4}/extra-args.txt). */
+/* Less piano-gpu-user-vm=1, which each line carried: its reader left the kext with the GPU memory cap (IMPL-WP5), and no rule
+   here reads it. */
 const char *const kFullopp="piano-gpu=2 piano-gpu-input-floor=342 piano-gpu-boost=1 data-volatile-reserve-mib=2048 "
     "piano-gpu-r3b=1 piano-gpu-daily=1 piano-gpu-fullopp=1 piano-gpu-governor=2 piano-gpu-profile=1 piano-gpu-speedbin=1 piano-gpu-dcvs=1 "
     "piano-gpu-maxlevel=14 piano-gpu-dcvs-max=1100 piano-gpu-dcvs-min=222 piano-gpu-acd=1 piano-gpu-hfi=0 piano-gpu-rails=1 piano-gpu-ddr=11 "
