@@ -16,12 +16,14 @@
 #   clean    delete the Mesa trees and meson build directories, keep the dylibs, stamps and logs
 # env:   TURNIP_AB_RECIPE  (stage) the nam2-r4a checkout: PINS, inputs/, scripts/build-turnip-r4a.sh, scripts/macho-weak-self-binds.py,
 #                         and a git object store that holds the Mesa pin, as the recipe's `git fetch` fallback is not wanted here
-#        TURNIP_AB_OUT     output root (default <checkout>/out/turnip-pr20-ab); A-control/ and B-pr20/ receive the dylibs
+#        TURNIP_AB_OUT     build root (default <checkout>/out/turnip-pr20-ab): recipe copy, Mesa/meson work directories, logs
+#        TURNIP_AB_ARMS    where A-control/ and B-pr20/ (the dylib and its SHA256SUMS) go (default <checkout>/out)
 #        NAM2_MESON_BIN    the recipe's own override: a bin directory with meson 1.12.1, mako 1.4.3, PyYAML 6.0.3, packaging 26.3
 #        NAM2_MESA_JOBS    compile jobs of one build (the recipe's own override; default hw.ncpu)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../../../.." && pwd -P)
 OUT=${TURNIP_AB_OUT:-$D/out/turnip-pr20-ab}
+ARMS=${TURNIP_AB_ARMS:-$D/out}
 SRC=${TURNIP_AB_RECIPE:-}
 R=$OUT/recipe
 PINS=(A-control:inputs/turnip/R4A.sha256 B-pr20:inputs/turnip/QUALIFIED.sha256)
@@ -89,12 +91,12 @@ build() {
     esac
     [[ -x $R/scripts/$script || -f $R/scripts/$script ]] || { echo "run `stage` first" >&2; exit 2; }
     work=$OUT/work-$variant            # the recipe builds in "$1/turnip"
-    mkdir -p "$OUT/$name" "$OUT/tmp" "$work"
+    mkdir -p "$ARMS/$name" "$OUT/tmp" "$work"
     # The environment build-nam2.sh hands to the recipe; the recipe adds its own PATH, cross file and meson options.
     export TMPDIR="$OUT/tmp/" SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
     export MACOSX_DEPLOYMENT_TARGET=14.0 PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
-    echo "== $(date '+%F %T') build $variant: bash $R/scripts/$script $work $OUT/$name/libvulkan_freedreno.dylib" >"$OUT/build-$variant.log"
-    bash "$R/scripts/$script" "$work" "$OUT/$name/libvulkan_freedreno.dylib" >>"$OUT/build-$variant.log" 2>&1
+    echo "== $(date '+%F %T') build $variant: bash $R/scripts/$script $work $ARMS/$name/libvulkan_freedreno.dylib" >"$OUT/build-$variant.log"
+    bash "$R/scripts/$script" "$work" "$ARMS/$name/libvulkan_freedreno.dylib" >>"$OUT/build-$variant.log" 2>&1
     echo "== $(date '+%F %T') done" >>"$OUT/build-$variant.log"
     grep -v -E '^\[[0-9]+/[0-9]+\] ' "$OUT/build-$variant.log"   # the log without ninja's per-edge lines
     cat "$work/turnip/mesa.stamp"
@@ -119,10 +121,10 @@ inspect() {
     pins=" R4A=$(cat "$R/inputs/turnip/R4A.sha256") QUALIFIED=$(cat "$R/inputs/turnip/QUALIFIED.sha256")"
     : >"$OUT/FACTS.txt"
     for entry in "${PINS[@]}"; do
-        name=${entry%%:*} dylib=$OUT/${entry%%:*}/libvulkan_freedreno.dylib
+        name=${entry%%:*} dylib=$ARMS/${entry%%:*}/libvulkan_freedreno.dylib
         [[ -f $dylib ]] || { echo "$dylib missing" >&2; continue; }
         text=$(shasum -a 256 "$dylib" | awk '{ print $1 }')
-        (cd "$OUT/$name" && shasum -a 256 libvulkan_freedreno.dylib >SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+        (cd "$ARMS/$name" && shasum -a 256 libvulkan_freedreno.dylib >SHA256SUMS && shasum -a 256 -c SHA256SUMS)
         {
             echo "[$name] $dylib"
             echo "sha256 $text"

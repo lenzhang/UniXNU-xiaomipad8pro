@@ -21,14 +21,15 @@ against B's.
 export TURNIP_AB_RECIPE=<nam2-r4a checkout>            # PINS, inputs/, scripts/, and a git object store with the Mesa pin
 export NAM2_MESON_BIN=<bin dir with meson 1.12.1, mako 1.4.3, PyYAML 6.0.3, packaging 26.3>
 tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh stage   # copies the script and inputs to $TURNIP_AB_OUT/recipe
-tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh build A  # -> out/turnip-pr20-ab/A-control/libvulkan_freedreno.dylib
-tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh build B  # -> out/turnip-pr20-ab/B-pr20/libvulkan_freedreno.dylib
+tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh build A  # -> out/A-control/libvulkan_freedreno.dylib
+tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh build B  # -> out/B-pr20/libvulkan_freedreno.dylib
 tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh replay   # per-hunk log of 0024-0026, replay tree == B tree
 tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh inspect  # SHA256SUMS per arm, FACTS.txt: arch, signature, CDHash, size, otool -L
 tooling/metal/turnip-a830/ab-pr20/build-turnip-ab.sh clean    # Mesa trees and meson directories; dylibs, stamps, logs stay
 ```
 
-`TURNIP_AB_OUT` moves the output root (default `out/turnip-pr20-ab`). The source checkout is only read:
+`TURNIP_AB_OUT` moves the build root (default `out/turnip-pr20-ab`: recipe copy, Mesa and meson work
+directories, logs) and `TURNIP_AB_ARMS` the two arm directories (default `out`). The source checkout is only read:
 the recipe's `git fetch` of the pin is not used because `stage` gives the copy an object store that borrows
 the source's (`objects/info/alternates`, shallow boundary copied). `build` hands the recipe the environment
 its own `build-nam2.sh` does (`SDKROOT`, deployment target 14.0, a local `TMPDIR`); cross file and meson
@@ -61,7 +62,7 @@ options are the recipe's. The dylib name, the weak self-binding fix and the ad h
 ## Tablet recipe (out of process, installed NAM, gmi injector)
 
 Six lines for the lead; `$kit` is the staged gmi-kit directory holding `libgminject.dylib`, `$ab` this
-`out/turnip-pr20-ab`. As the logged-in user on the tablet, from a writable directory:
+checkout's `out` (the directory holding `A-control` and `B-pr20`). As the logged-in user on the tablet, from a writable directory:
 
 ```sh
 cd /Applications/GravityMark_1.89.app/Contents/MacOS && run=$(mktemp -d) && mkdir "$run"/{gmi-A,gmi-B,cache-A,cache-B} && ws=$(pgrep -x WindowServer) && ( log stream --style compact --predicate 'eventMessage CONTAINS "NativeAdreno BO report"' >"$run/bo-report.log" & )
