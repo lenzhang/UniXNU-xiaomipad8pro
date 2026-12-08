@@ -271,6 +271,13 @@ struct Cpucp {
   std::vector<uint32_t> headers;
   std::map<uint32_t, uint32_t> writes;   // offset -> count
   int32_t setStatus = 0;
+  uint32_t fastMessageAttrs = scmi::kMsgFastChannel;
+  uint32_t fastAttributes = scmi::kFcDoorbell | (1u << 1);
+  uint32_t fastRateLimitUs = 0;
+  uint64_t fastChanAddr = 0, fastDbAddr = 0, fastDbSet = 0, fastDbPreserve = 0;
+  uint32_t fastChanSize = 4;
+  unsigned fastWords = 11;
+  int32_t fastStatus = 0;
   Cpucp()
   {
     khz[0] = {384000, 556800, 748800, 960000, 1132800, 1324800, 1516800, 1708800, 1900800, 2112000, 2323200, 2534400, 2745600,
@@ -313,6 +320,23 @@ struct Cpucp {
       reply(0, {version});
     } else if (hd.message == scmi::kAttributes) {
       reply(0, {2, 0, 0, 0});
+    } else if (hd.message == scmi::kMessageAttributes) {
+      reply(0, {fastMessageAttrs});
+    } else if (hd.message == scmi::kDescribeFastchannel) {
+      if (fastStatus) {
+        reply(fastStatus, {});
+      } else {
+        const bool set = a1 == scmi::kLevelSet;
+        const unsigned count = std::min(fastWords, set ? 11u : 5u);
+        const uint32_t words[] = {set ? fastAttributes : 0u, fastRateLimitUs,
+            uint32_t(fastChanAddr), uint32_t(fastChanAddr >> 32), fastChanSize,
+            uint32_t(fastDbAddr), uint32_t(fastDbAddr >> 32),
+            uint32_t(fastDbSet), uint32_t(fastDbSet >> 32),
+            uint32_t(fastDbPreserve), uint32_t(fastDbPreserve >> 32)};
+        mem[scmi::kPayload / 4] = 0;
+        for (unsigned i = 0; i < count; ++i) mem[scmi::kPayload / 4 + 1 + i] = words[i];
+        mem[scmi::kLength / 4] = 8 + 4 * count;
+      }
     } else if (hd.message == scmi::kDomainAttributes) {
       if (a0 > 1) reply(-4, {});
       else {
@@ -568,6 +592,124 @@ static void testScmi()
     uint32_t remaining = 0;
     CHECK(scmi::parseLevels(dom, 0x40000, out, 4, remaining) == -1 && !dom.count);
   }
+}
+
+static void testScmiFastChannels()
+{
+  alignas(8) uint32_t channelWord = 0;
+  alignas(8) uint64_t doorbell = 0xa5a5000000000000ull;
+  Cpucp firmware;
+  firmware.fastChanAddr = reinterpret_cast<uintptr_t>(&channelWord);
+  firmware.fastDbAddr = reinterpret_cast<uintptr_t>(&doorbell);
+  firmware.fastRateLimitUs = 100;
+  firmware.fastDbSet = 0x12;
+  firmware.fastDbPreserve = 0xff00;
+  scmi::Channel channel;
+  channel.io = firmware.io();
+  scmi::Domain domain{};
+  domain.attributes = scmi::kDomFastChannel;
+  domain.canSet = true;
+  domain.count = 2;
+  domain.levels[0].key = 0x101;
+  domain.levels[1].key = 0x202;
+
+  scmi::DomainFastChannels described{};
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.setStatus == 0 && described.set.valid && described.set.hasDoorbell);
+  CHECK(described.set.chanAddr == firmware.fastChanAddr && described.set.chanSize == 4);
+  CHECK(described.set.dbAddr == firmware.fastDbAddr && described.set.dbWidth == 2);
+  CHECK(described.set.rateLimitUs == 100 && described.set.dbSet == 0x12 && described.set.dbPreserve == 0xff00);
+  CHECK(described.getStatus == 0 && described.get.valid);
+
+  firmware.fastMessageAttrs = 0;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.setStatus == -1 && !described.set.valid);
+  firmware.fastMessageAttrs = scmi::kMsgFastChannel;
+  firmware.fastChanSize = 8;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.setStatus == -2 && !described.set.valid);
+  firmware.fastChanSize = 4;
+  firmware.fastWords = 10;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.setStatus == scmi::kErrShort && !described.set.valid);
+  firmware.fastWords = 11;
+  firmware.fastChanAddr = 0;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.setStatus == -2 && !described.set.valid);
+  firmware.fastChanAddr = reinterpret_cast<uintptr_t>(&channelWord);
+  firmware.fastDbAddr = 0;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.setStatus == -2 && !described.set.valid);
+  firmware.fastDbAddr = reinterpret_cast<uintptr_t>(&doorbell);
+  firmware.fastChanAddr += 1;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.setStatus == -2 && !described.set.valid);
+  firmware.fastChanAddr -= 1;
+  firmware.fastDbAddr += 1;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.setStatus == -2 && !described.set.valid);
+  firmware.fastDbAddr -= 1;
+  firmware.fastAttributes = scmi::kFcDoorbell | (3u << 1);
+  firmware.fastDbSet = 0x1234567800000012ull;
+  firmware.fastDbPreserve = 0xaabbccdd0000ff00ull;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.set.valid && described.set.dbWidth == 8 &&
+        described.set.dbSet == firmware.fastDbSet && described.set.dbPreserve == firmware.fastDbPreserve);
+  firmware.fastAttributes = 0;
+  firmware.fastWords = 5;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.set.valid && !described.set.hasDoorbell && !described.set.dbWidth);
+  firmware.fastStatus = -3;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.setStatus == -3 && !described.set.valid);
+  const unsigned discoveryRings = firmware.rings;
+  domain.attributes = 0;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(!described.get.valid && !described.set.valid && firmware.rings == discoveryRings);
+  domain.attributes = scmi::kDomFastChannel;
+  firmware.fastStatus = 0;
+
+  volatile uint32_t chan32 = 0;
+  volatile uint32_t db32 = 0xa5a5b600;
+  scmi::FastChannel fc32{&chan32, &db32, 4, 0x12, 0xff00, 100};
+  CHECK(scmi::fastLevelSet(fc32, domain, 1, 1000));
+  CHECK(chan32 == 0x202 && db32 == 0xb612);
+  CHECK(!scmi::fastLevelSet(fc32, domain, 0, 1050));
+  CHECK(!scmi::fastLevelSet(fc32, domain, 2, 1200));
+  CHECK(scmi::fastLevelSet(fc32, domain, 0, 1100) && chan32 == 0x101);
+
+  volatile uint32_t chan64 = 0;
+  volatile uint64_t db64 = 0xa5a5000000000000ull;
+  scmi::FastChannel fc64{&chan64, &db64, 8, 0x12345678, 0xff00000000000000ull, 0};
+  CHECK(scmi::fastLevelSet(fc64, domain, 1, 10));
+  CHECK(chan64 == 0x202 && db64 == 0xa500000012345678ull);
+  scmi::FastChannel unavailable{};
+  CHECK(!scmi::fastLevelSet(unavailable, domain, 0, 20));
+  scmi::Domain readOnly = domain;
+  readOnly.canSet = false;
+  CHECK(!scmi::fastLevelSet(fc64, readOnly, 0, 20));
+
+  firmware.fastMessageAttrs = 0;
+  firmware.fastChanSize = 4;
+  firmware.fastChanAddr = reinterpret_cast<uintptr_t>(&channelWord);
+  firmware.fastWords = 11;
+  domain.levels[0].key = 0;
+  domain.levels[1].key = 1;
+  firmware.now = 0;
+  const auto fallback = scmi::requestLevel(channel, &unavailable, domain, 0, 1, false);
+  CHECK(fallback == 0 && firmware.current[0] == 1);
+  scmi::FastChannel limited{&chan32, &db32, 4, 0x12, 0xff00, 100};
+  limited.wrote = true;
+  limited.lastWriteUs = firmware.now;
+  const unsigned rings = firmware.rings;
+  const auto limitedFallback = scmi::requestLevel(channel, &limited, domain, 0, 0, false);
+  CHECK(limitedFallback == 0 && firmware.rings == rings + 1 && firmware.current[0] == 0);
+  const auto invalidFallback = scmi::requestLevel(channel, nullptr, domain, 0, 2, false);
+  CHECK(invalidFallback == -2);
+  scmi::FastChannel noDoorbell{&chan32};
+  const unsigned before = firmware.rings;
+  CHECK(scmi::requestLevel(channel, &noDoorbell, domain, 0, 1, false) == 0 && chan32 == 1);
+  CHECK(firmware.rings == before && channel.levelSetSpinUs == 0);
 }
 
 // ------------------------------------------------------------------------------------------------------------- governor
@@ -2466,6 +2608,7 @@ int main(int argc, char **argv)
   testPoll();
   testPolicy();
   testScmi();
+  testScmiFastChannels();
   testScmiSleep();
   testActivityCadence();
   testLoadWindow();
