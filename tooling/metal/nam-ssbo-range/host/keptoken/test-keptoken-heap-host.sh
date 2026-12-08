@@ -1,7 +1,8 @@
 #!/bin/bash
 # Host check of source/bridge-inputs/patches/kept-token-mutex-drop-installed.patch (macOS, the tree's pinned toolchain).
 #
-# usage: test-keptoken-heap-host.sh LINEAGE_TREE WORK_DIR [UNIT_FILTER]
+# usage: test-keptoken-heap-host.sh [LINEAGE_TREE [WORK_DIR [UNIT_FILTER]]]
+# Defaults: the build host's documented installed-lineage copy and a fresh temporary work directory.
 #
 # Two copies of the installed lineage's translator tree (read, never written) take the bound-replay patch, as
 # build-installed-lineage.sh applies it, and then: "before" only the patch's last hunk (the test module
@@ -16,16 +17,22 @@
 set -uo pipefail
 
 scope=$(cd "$(dirname "$0")/../.." && pwd)
-tree=$(cd "${1:?usage: test-keptoken-heap-host.sh LINEAGE_TREE WORK_DIR [UNIT_FILTER]}" && pwd)
-mkdir -p "${2:?usage: test-keptoken-heap-host.sh LINEAGE_TREE WORK_DIR [UNIT_FILTER]}"
-work=$(cd "$2" && pwd)
+# self-tests.py uses an empty HOME; the passwd entry still locates this user's rustup toolchain and documented tree.
+user_home=$(python3 -B -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')
+default_tree=${TREE:-$user_home/scratch/gm-lane/final8d-src/artifacts/translator}
+[ -d "$default_tree" ] || default_tree=/private/tmp/shadercache-final8d-artifacts/translator
+tree=$(cd "${1:-$default_tree}" && pwd)
+work_input=${2:-$(mktemp -d "${TMPDIR:-/tmp}/keptoken-heap.XXXXXX")}
+mkdir -p "$work_input"
+work=$(cd "$work_input" && pwd)
 filter=${3:-}
 patches=$scope/source/bridge-inputs/patches
 bound=$patches/render-icb-a830-bound-replay-installed.patch
 fix=$patches/kept-token-mutex-drop-installed.patch
 [ -f "$tree/crates/metal2vulkan-runtime/src/address.rs" ] || { echo "not a translator tree: $tree" >&2; exit 2; }
 
-export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+export PATH="$user_home/.cargo/bin:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:$PATH"
+export CARGO_HOME=${CARGO_HOME:-$user_home/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$user_home/.rustup}
 export LLVM_AS=/opt/homebrew/opt/llvm/bin/llvm-as CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
 
 apply() { LC_ALL=C /usr/bin/patch -f -s -F 0 -V never -r /dev/null -p1 -d "$1" < "$2"; }
