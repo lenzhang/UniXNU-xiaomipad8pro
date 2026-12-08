@@ -112,8 +112,8 @@ def adt_ram_window(path):
 
 
 # The RAM capacities: tooling/adt/fixtures/*.json through tooling/adt/ram_profiles.py. Since the on-demand memory pool
-# (IMPL-WP8) no builder takes a capacity as an input and none names a GPU memory cap: the kext no longer reads
-# piano-gpu-mem-cap-mib (IMPL-WP5 deleted the cap), and no tool names the argument (IMPL-WP8b deleted the shims).
+# (IMPL-WP8) no builder takes a capacity as an input and none adds a GPU memory cap: the kext no longer reads
+# piano-gpu-mem-cap-mib (IMPL-WP5 deleted the cap), and no builder emits it (IMPL-WP8b deleted the shims).
 
 
 def ram_profiles():

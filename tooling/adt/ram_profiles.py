@@ -25,7 +25,7 @@ The old-FD fallback (OldFdFallback) stays what the universal ADT carries by defa
 2 MiB block lower, the one static geometry an FD before 0006 serves on 8, 12, 16 and 24 GB alike (review P1-4).
 
 What is gone with the fixed profiles (IMPL-WP3 to IMPL-WP6): the GPU memory cap (`piano-gpu-mem-cap-mib`: no kext reads it, and no
-tool names it), the extra-RAM pools (`piano-extra-ram*`), the GPU tier (`piano-gpu-tier`), the 4K video reservation
+builder emits it), the extra-RAM pools (`piano-extra-ram*`), the GPU tier (`piano-gpu-tier`), the 4K video reservation
 (`piano-video-4k`) and the compressor pool pin (`vm_compression_limit=1572864`: k27 0137 sizes the pool from the memory the kernel
 manages when the argument is absent).
 
