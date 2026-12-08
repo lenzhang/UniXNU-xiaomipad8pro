@@ -2622,11 +2622,8 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     else cpuApply(d, target[d], now, ceiling[d]);
   }
   if (cpuIccEnabled()) {
-    const bool allowed = !critical && !unresolved && battHeat < perf::BatteryHeat::hot &&
-                         thermal[0].valid && thermal[1].valid && !thermal[0].cut && !thermal[1].cut &&
-                         domainOk_[0] && domainOk_[1] &&
-                         governor_[0].limit() == governor_[0].count() - 1u &&
-                         governor_[1].limit() == governor_[1].count() - 1u;
+    const bool allowed = cpuicc::voteAllowed(critical, unresolved, battHeat >= perf::BatteryHeat::hot, thermal[0].valid,
+                                             thermal[1].valid, thermal[0].cut, thermal[1].cut, domainOk_[0], domainOk_[1]);
     uint32_t total = 0;
     if (loadTick) {
       for (unsigned i = 0; i < gCpuCount; ++i)
