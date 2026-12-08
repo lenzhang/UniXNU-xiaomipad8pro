@@ -802,6 +802,8 @@ private:
     static int directStats(struct sysctl_oid *, void *, int, struct sysctl_req *);
     uint32_t callDirect(PianoDpuDirectRequest &);
     bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
+    bool runVideoJob(const Job &, bool &flipped, bool &settled);   // piano-dpu-yuv: the fullscreen 420v on the base VIG pair
+    static void setVideoSurface(const void *surface, bool ready);
     bool readDirectFence(pianodisplay::Fence &);
     bool directProducerReady(const Job &);
     bool directSourcesCurrent(const Job &);
@@ -1022,6 +1024,11 @@ IOLock *gYuvLock;
 struct sysctl_oid gYuvOid;
 NativeGopDisplay *gYuvDisplay;   // the built-in display that published the keys (stop clears it)
 unsigned gYuvSwapRefusals;       // detached 420v swaps shown as nothing: counted (the fallback also withdraws the capability)
+// The fullscreen video (copy thread, under fCopyLock): the surface of the newest video frame, retained, and the family's ready bit for its
+// slot. The job only says that a video is up (Job::video); gVideoRole is the work loop's view of the role (swap edges).
+OSObject *gVideoSurface;
+bool gVideoReady, gVideoRole;
+unsigned gVideoFlips, gVideoRefusals;
 
 bool yuvEnabled()
 {
@@ -1090,6 +1097,26 @@ void NativeGopDisplay::republishYuvKeys()
     IOLog("NativeGopDisplay%s: yuv keys: IOMFBYUVSupportKey=%u 420Unsupported=%u PackedUnsupported=%u (piano-dpu-yuv=%u)%s\n",
           display->logTag(), keys.support ? 1u : 0u, keys.unsupported420 ? 1u : 0u, keys.unsupportedPacked ? 1u : 0u,
           yuvEnabled() ? 1u : 0u, done ? "" : ": not published");
+}
+
+void NativeGopDisplay::setVideoSurface(const void *surface, bool ready)
+{
+    auto *next = reinterpret_cast<OSObject *>(const_cast<void *>(surface));
+    if (next)
+        next->retain();
+    NativeGopDisplay *display = gYuvDisplay;
+    if (!display) {   // not the built-in display's: nothing to hold
+        if (next)
+            next->release();
+        return;
+    }
+    IOLockLock(display->fCopyLock);
+    OSObject *old = gVideoSurface;
+    gVideoSurface = next;
+    gVideoReady = ready;
+    IOLockUnlock(display->fCopyLock);
+    if (old)
+        old->release();
 }
 
 static void registerFlipLosslessSysctl()
@@ -3705,8 +3732,24 @@ void NativeGopDisplay::program_hardware_gated()
         fenced = selection.fenced;
         fence = selection.fence;
     }
+    // piano-dpu-yuv: the fullscreen video role (GopLayerRoles.h): its slot, whether this swap started or ended it, and the surface the copy
+    // thread presents. With the switch at 0 and no video up nothing here runs and swapJob gets its defaults.
+    unsigned videoSlot = gopcompose::LayerRoles::kNoSlot;
+    bool videoEdge = false;
+    if (roleMapped && (yuvEnabled() || gVideoRole)) {
+        videoSlot = yuvEnabled() ? fRoles.videoSlot() : gopcompose::LayerRoles::kNoSlot;
+        const bool up = videoSlot != gopcompose::LayerRoles::kNoSlot;
+        videoEdge = up != gVideoRole;
+        gVideoRole = up;
+        if (!up)
+            setVideoSurface(nullptr, false);
+        else if (composedJob.mask >> videoSlot & 1)
+            setVideoSurface(composedJob.surface[videoSlot], (uint8_t(fRoles.kind[videoSlot]) & gopcompose::LayerRoles::kReady) != 0);
+        if (videoEdge)
+            GOPLOG("yuv: swap %u: the fullscreen video %s (slot %u)\n", swapID, up ? "starts" : "ends", up ? videoSlot : 0u);
+    }
     gopcompose::LayerChange change;
-    Job job = fPipe.swapJob(composedJob, fenced, fence, fFlipMode, &change);
+    Job job = fPipe.swapJob(composedJob, fenced, fence, fFlipMode, &change, videoSlot, videoEdge);
     if (!fExternal && fenced && job.kind != Job::kNone && fGpu && __atomic_load_n(&gGpuDeadlineSymbol, __ATOMIC_ACQUIRE)) {
         const uint64_t nowAbs = mach_absolute_time();
         uint64_t nowNs = 0;
@@ -4950,6 +4993,90 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     });
 }
 
+// piano-dpu-yuv=1, the copy thread: a job with a fullscreen 420v up (docs/drivers/dpu.md, "YUV base plane, increment 2"). A new video frame goes
+// to PianoDpu's video flip (the base VIG pair fetches NV12 and converts it; the cursor stays on DMA4). True: the job is dealt with (shown,
+// or a refresh the video needs no part of, or kept for a retry while the panel is paused). False: not a video job, or the video could not
+// be presented; the desktop's own path then runs, which also puts the BGRA program back (every PianoDpu exit restores it in the same
+// flip), and the refusal withdraws the capability so CA composes the video itself (GopLayerRoles.h YuvState).
+bool NativeGopDisplay::runVideoJob(const Job &job, bool &flipped, bool &settled)
+{
+    using namespace gopdirect;
+    if (!job.video || job.kind != Job::kFull)
+        return false;
+    if (job.refresh)   // the video holds the base pipes: a desktop refresh would take them back to the boot framebuffer
+        return settled = true;
+    IOLockLock(fCopyLock);
+    OSObject *object = gVideoSurface;
+    const bool ready = gVideoReady;
+    if (object)
+        object->retain();
+    IOLockUnlock(fCopyLock);
+    IOService *dpu = object ? dpuService(false) : nullptr;
+    auto *surface = static_cast<IOSurface *>(object);
+    IOMemoryDescriptor *memory = surface ? ioSurfaceMemory(surface) : nullptr;
+    Reason refusal = Reason::none;
+    uint32_t result = kPianoDpuFlipOff;
+    if (!surface || !memory || !dpu) {
+        refusal = Reason::hardware;
+    } else {
+        VideoSurface v;
+        v.fourcc = ioSurfacePixelFormat(surface);
+        v.planes = ioSurfacePlaneCount(surface);
+        v.width = uint32_t(ioSurfaceWidth(surface));
+        v.height = uint32_t(ioSurfaceHeight(surface));
+        if (v.planes == 2) {
+            v.bytesPerElement = ioSurfacePlaneBytesPerElement(surface, 0);
+            v.offset = ioSurfacePlaneOffset(surface, 0);
+            v.rowBytes = ioSurfacePlaneBytesPerRow(surface, 0);
+            v.offset1 = ioSurfacePlaneOffset(surface, 1);
+            v.rowBytes1 = ioSurfacePlaneBytesPerRow(surface, 1);
+            v.linear = ioSurfaceLinear(surface, 2);
+        }
+        v.allocation = memory->getLength();
+        v.ready = ready;
+        const Layer layer = videoLayer(v, uint64_t(reinterpret_cast<uintptr_t>(surface)), ioSurfaceUnlockSeed(surface));
+        refusal = validatePixels(layer, true, true);
+        if (refusal == Reason::none) {
+            PianoDpuVideoRequest request;
+            fillVideoRequest(request, layer);
+            request.flip.surface = object;
+            request.flip.memory = memory;
+            const IOReturn status = dpu->callPlatformFunction(kPianoDpuFlipFunction, false, &request,
+                                                              reinterpret_cast<void *>(kPianoDpuFlipVideo), nullptr, nullptr);
+            result = status == kIOReturnSuccess || status == kIOReturnOffline ? request.flip.result : kPianoDpuFlipOff;
+            if (result == kPianoDpuFlipVersionMismatch)
+                result = kPianoDpuFlipOff;
+        }
+    }
+    if (object)
+        object->release();
+    if (result == kPianoDpuFlipShown) {
+        fPanel = {};   // the next desktop job composes whole
+        fPanel.flipped = true;
+        ++fFlips;
+        flipped = true;
+        settled = true;
+        if (++gVideoFlips <= 3)
+            GOPLOG("yuv: video flip %u shown (%ux%u 420v)\n", gVideoFlips, unsigned(ioSurfaceWidth(surface)), unsigned(ioSurfaceHeight(surface)));
+        return true;
+    }
+    if (refusal == Reason::none && result == kPianoDpuFlipPaused) {   // the panel is asleep: the job waits for wake
+        settled = false;
+        return true;
+    }
+    if (refusal == Reason::none && result == kPianoDpuFlipIndeterminate)   // PianoDpu quarantined the presentation: the copy path owns it
+        return false;
+    IOLockLock(gYuvLock);
+    const bool withdraw = gYuv.noteUnshowable();
+    IOLockUnlock(gYuvLock);
+    if (++gVideoRefusals <= 4)
+        GOPLOG("yuv: video frame refused (%s %u): %s\n", refusal == Reason::none ? "PianoDpu" : "admission",
+               refusal == Reason::none ? result : unsigned(refusal), withdraw ? "capability withdrawn, CA composites it" : "desktop path");
+    if (withdraw)
+        republishYuvKeys();
+    return false;
+}
+
 // The newest fence the GPU handed out (the swap path only: it also looks PianoA830's service up, once a second until found).
 bool NativeGopDisplay::gpuFence(uint32_t *fence, pianodisplay::Fence *direct)
 {
@@ -5273,6 +5400,8 @@ void NativeGopDisplay::copyLoop()
             fRelbufInfoLatch = 0;
         if (recoverNative) {
             settled = runNativeRecovery(job, retired);
+            shown = settled;
+        } else if (!fPhysical && yuvEnabled() && runVideoJob(job, flipped, settled)) {
             shown = settled;
         } else if (fPhysical)
             flipped = runDpJob(job, job.fenced ? answered && retired : job.scanoutFamilyReady);

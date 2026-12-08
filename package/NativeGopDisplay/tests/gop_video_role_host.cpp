@@ -4,6 +4,8 @@
 // the switch off (the values main always published) and on, the unshowable fallback, and the role-form swap.
 #include "GopLayerRoles.h"
 #include <cstdio>
+#include <initializer_list>
+#include <utility>
 
 using namespace gopcompose;
 
@@ -110,8 +112,62 @@ static void testSwap()
   std::puts("GopLayerRoles video: the swap keeps the desktop on layer 0, the video on its pass-through slot, the cursor on 1");
 }
 
+static void testJobs()
+{
+  // The job and pipeline objects keep their sizes (the display class is at its allocation limit).
+  static_assert(sizeof(Job) == 184 && sizeof(Pipeline) == 80, "Job and Pipeline keep their sizes");
+  int desktop, video, video2, glyph, desktop2;
+  Pipeline pipe;
+  LayerChange change;
+  const auto swap = [](uint32_t mask, std::initializer_list<std::pair<unsigned, const void *>> surfaces) {
+    SwapLayers s;
+    s.mask = mask;
+    for (auto [slot, surface] : surfaces) s.surface[slot] = surface;
+    return s;
+  };
+  // Without the video role (switch 0) a slot-2 surface is pass-through and a swap with nothing else makes no job, as before.
+  Job job = pipe.swapJob(swap(1, {{0, &desktop}}), false, 0, true, &change);
+  CHECK(job.kind == Job::kFull && !job.video);
+  job = pipe.swapJob(swap(4, {{2, &video}}), false, 0, true, &change);
+  CHECK(job.kind == Job::kNone && !job.video && pipe.videoSlot == kLayers);
+  job = pipe.swapJob(swap(4, {}), false, 0, true, &change);
+  CHECK(job.kind == Job::kNone);
+  // The video appears on slot 2 (an edge): its own job, nothing of the desktop to compose; the job names the video.
+  job = pipe.swapJob(swap(4, {{2, &video}}), false, 0, true, &change, 2, true);
+  CHECK(job.kind == Job::kFull && !job.frameAll && job.video && pipe.videoSlot == 2);
+  // A new video frame: a job again; the same frame again changes nothing in it (no job).
+  job = pipe.swapJob(swap(4, {{2, &video2}}), false, 0, true, &change, 2, false);
+  CHECK(job.kind == Job::kFull && !job.frameAll && job.video);
+  job = pipe.swapJob(swap(0, {}), false, 0, true, &change, 2, false);
+  CHECK(job.kind == Job::kNone);
+  // The cursor over the video stays a cursor job (the video flag only says the pipes are the video's); a desktop change is a full job.
+  job = pipe.swapJob(swap(2, {{1, &glyph}}), false, 0, true, &change, 2, false);
+  CHECK(job.kind == Job::kCursor && job.video);
+  job = pipe.swapJob(swap(1, {{0, &desktop2}}), false, 0, true, &change, 2, false);
+  CHECK(job.kind == Job::kFull && job.video);
+  // The refresh countdown's jobs carry the flag too, so the copy thread can leave the video alone.
+  Job refresh;
+  pipe.refreshLeft = 3;
+  CHECK(pipe.forcedRefreshJob(&refresh) && refresh.video && refresh.refresh);
+  // The video ends (an edge): the whole desktop, no video in the job.
+  job = pipe.swapJob(swap(4, {}), false, 0, true, &change, kLayers, true);
+  CHECK(job.kind == Job::kFull && job.frameAll && !job.video && pipe.videoSlot == kLayers);
+  // Ending together with a cursor change, or alone with the cursor job pending: still the whole desktop.
+  Pipeline other;
+  other.swapJob(swap(1, {{0, &desktop}}), false, 0, true, &change);
+  other.swapJob(swap(4, {{2, &video}}), false, 0, true, &change, 2, true);
+  job = other.swapJob(swap(6, {{1, &glyph}}), false, 0, true, &change, kLayers, true);
+  CHECK(job.kind == Job::kFull && job.frameAll && !job.video);
+  // Merging keeps the newer job's video flag.
+  Job older, newer;
+  older.video = true;
+  CHECK(!mergeJobs(older, newer).video && mergeJobs(newer, older).video);
+  std::puts("GopCompose video: a video frame and the video's start and end are jobs, the end composes the whole desktop, switch 0 changes none");
+}
+
 int main()
 {
+  testJobs();
   testKinds();
   testCapability();
   testSwap();

@@ -196,6 +196,58 @@ constexpr Reason validate(const Layer &l, bool base, bool allowYuv = false)
   return l.surface.visibility.ready() ? Reason::none : Reason::visibility;
 }
 
+// The detached fullscreen video (piano-dpu-yuv, docs/drivers/dpu.md "YUV base plane, increment 2"). The display reads the IOSurface's plane
+// facts into a VideoSurface; videoLayer is the layer validatePixels(l, true, true) admits, fillVideoRequest the PianoDpu request for it.
+// The decoder's frames carry no GPU fence: ready (the family's ready bit for the slot) stands for the producer's completion.
+struct VideoSurface {
+  uint32_t fourcc = 0, planes = 0, width = 0, height = 0, bytesPerElement = 0;   // plane 0's extent and element size
+  uint64_t offset = 0, rowBytes = 0, offset1 = 0, rowBytes1 = 0, allocation = 0;
+  bool linear = false, ready = false;
+};
+constexpr Layer videoLayer(const VideoSurface &v, uint64_t id, uint32_t seed)
+{
+  Layer l;
+  l.surface.key = {id, seed};
+  l.surface.fourcc = v.fourcc;
+  l.surface.planes = v.planes;
+  l.surface.bytesPerElement = v.bytesPerElement;
+  l.surface.width = v.width;
+  l.surface.height = v.height;
+  l.surface.offset = v.offset;
+  l.surface.rowBytes = v.rowBytes;
+  l.surface.offset1 = v.offset1;
+  l.surface.rowBytes1 = v.rowBytes1;
+  l.surface.allocation = v.allocation;
+  l.surface.layout = v.linear ? Layout::linear : Layout::unknown;
+  l.surface.fence = v.ready ? Fence::retired : Fence::pending;
+  l.src = {0, 0, int32_t(v.width), int32_t(v.height)};
+  l.dst = {0, 0, int32_t(kPanelWidth), int32_t(kPanelHeight)};
+  l.content = Content::detached;
+  l.blend = Blend::opaque;
+  l.color = Color::matchingSdr;
+  l.identityTransform = true;
+  return l;
+}
+// 0 BT.709 limited, 1 BT.601 limited (scaler::Matrix). IOSurface colour attachments are not read: HD sizes are 709, the rest 601.
+constexpr uint32_t videoMatrix(uint32_t width, uint32_t height) { return width >= 1280 || height >= 720 ? 0 : 1; }
+inline void fillVideoRequest(PianoDpuVideoRequest &r, const Layer &l)
+{
+  r = {};
+  const Surface &s = l.surface;
+  r.flip.size = sizeof r;
+  r.flip.version = kPianoDpuVideoVersion;
+  r.flip.offset = s.offset;
+  r.flip.rowBytes = s.rowBytes;
+  r.flip.width = s.width;
+  r.flip.height = s.height;
+  r.flip.format = s.fourcc;
+  r.flip.planes = s.planes;
+  r.offset1 = s.offset1;
+  r.rowBytes1 = s.rowBytes1;
+  r.matrix = videoMatrix(s.width, s.height);
+  r.producerComplete = s.fence == Fence::retired;
+}
+
 // A zero-plane allocation has no plane compression record. IOSurface
 // still tracks the allocation's tiling flag and tile format independently.
 constexpr bool readableLinear(bool queried, bool tiled, uint32_t tileFormat, uint32_t compression)

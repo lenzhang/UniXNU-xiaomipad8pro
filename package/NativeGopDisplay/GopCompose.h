@@ -462,6 +462,7 @@ struct Job {
   // off, a forced refresh); else only frameDamage (a frame's dirty region, possibly empty; a cursor job's is empty). A refresh of the
   // countdown has neither: the copy thread recomposes what it drew since its last whole composition, or the whole panel (planJob).
   bool frameAll = true;
+  bool video = false;     // piano-dpu-yuv: a fullscreen 420v holds the base pipes (the surface itself is the display's, not the job's)
   Rect frameDamage;
   bool overlayChanged = false;   // layer 1 was shown, moved, given another image or hidden (a damage plan then redraws its rectangles)
   const void *base = nullptr;      // layer 0 (nullptr: black)
@@ -782,6 +783,7 @@ struct Pipeline {
   uint64_t waitSerial = 0;  // ... the job it waits for (admitSwap)
   bool damage = false;      // native-gop-display-damage: a new frame's job takes its swap's dirty region
   bool afterOff = false;    // layer 0 was turned off since the last frame: the panel shows black, not the frame the region is about
+  uint8_t videoSlot = kLayers;   // piano-dpu-yuv: the pass-through slot holding the fullscreen video (kLayers: none)
 
   void snapshot(Job &job) const
   {
@@ -791,14 +793,21 @@ struct Pipeline {
     job.y1 = layers.y1;
     job.scaledWidth = layers.scaledWidth;
     job.scaledHeight = layers.scaledHeight;
+    job.video = videoSlot < kLayers && layers.surface[videoSlot];
   }
   // The job a swap needs (kind kNone: none; it then completes at once) and what it did to the layers. A new frame starts the refresh
   // countdown; layer 0 off ends it. A new frame with a dirty region (and damage on) names what of layer 0 changed; one without, the
   // first after layer 0 was off (the panel is black then, not the frame before), or layer 0 turned off, needs the whole panel; a cursor
   // change alone, nothing of layer 0.
-  Job swapJob(const SwapLayers &swap, bool fenced, uint32_t fence, bool flip, LayerChange *change)
+  // video (piano-dpu-yuv): the slot of the fullscreen video role, kLayers without one. A new video frame is a job of its own (kFull, nothing
+  // of layer 0 to compose), and the swap that starts or ends the video (videoEdge) is one too: the end composes the desktop whole, so the
+  // desktop's own presentation takes the base pipes back (PianoDpu restores the BGRA program in that flip). The defaults change nothing.
+  Job swapJob(const SwapLayers &swap, bool fenced, uint32_t fence, bool flip, LayerChange *change, unsigned video = kLayers,
+              bool videoEdge = false)
   {
     *change = applySwap(layers, swap);
+    videoSlot = uint8_t(video < kLayers ? video : kLayers);
+    const bool videoFrame = video < kLayers && (swap.mask >> video & 1) && layers.surface[video];
     Job job;
     if (change->base || change->baseOff) {
       job.kind = Job::kFull;
@@ -808,6 +817,14 @@ struct Pipeline {
     } else if (change->overlay) {
       job.kind = Job::kCursor;
       job.frameAll = false;
+    }
+    if (job.kind == Job::kNone && (videoFrame || videoEdge)) {
+      job.kind = Job::kFull;
+      job.frameAll = false;
+    }
+    if (videoEdge && video >= kLayers) {   // the video ended: the whole desktop
+      job.kind = Job::kFull;
+      job.frameAll = true;
     }
     if (change->base)
       refreshLeft = kRefreshTicks;

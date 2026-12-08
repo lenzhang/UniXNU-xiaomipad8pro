@@ -558,6 +558,40 @@ static constexpr Layer video(uint32_t w = 1920, uint32_t h = 1080)
   return l;
 }
 
+static void videoRequests()
+{
+  // What NativeGopDisplay reads from a detached NV12 IOSurface becomes the layer the admission takes and the request PianoDpu serves.
+  constexpr VideoSurface hd{kFormat420v, 2, 1920, 1080, 1, 0, 1920, 1920 * 1080, 1920, 0x400000, true, true};
+  constexpr Layer l = videoLayer(hd, 7, 3);
+  static_assert(validatePixels(l, true, true) == Reason::none && validate(l, true, true) == Reason::visibility);
+  static_assert(l.surface.fence == Fence::retired && fullPanel(l.dst) && l.src.w == 1920 && l.src.h == 1080);
+  static_assert(videoLayer(VideoSurface{hd.fourcc, 2, 1920, 1080, 1, 0, 1920, 1920 * 1080, 1920, 0x400000, true, false}, 7, 3).surface.fence ==
+                Fence::pending);
+  // Not linear, one plane, 420f, a window, an odd size: all refused by name (never admitted as a video).
+  VideoSurface bad = hd;
+  bad.linear = false;
+  assert(validatePixels(videoLayer(bad, 7, 3), true, true) == Reason::format);
+  bad = hd; bad.planes = 1;
+  assert(validatePixels(videoLayer(bad, 7, 3), true, true) == Reason::format);
+  bad = hd; bad.fourcc = kFormat420f;
+  assert(validatePixels(videoLayer(bad, 7, 3), true, true) == Reason::format);
+  bad = hd; bad.width = 1918;
+  assert(validatePixels(videoLayer(bad, 7, 3), true, true) == Reason::geometry);
+  bad = hd; bad.ready = false;
+  assert(validatePixels(videoLayer(bad, 7, 3), true, true) == Reason::pendingFence);
+  Layer window = l;
+  window.dst = {100, 100, 1280, 720};
+  assert(validatePixels(window, true, true) == Reason::geometry);
+  // The request: the planes' offsets and pitches as the surface has them, the matrix by size, the producer's completion.
+  PianoDpuVideoRequest r;
+  fillVideoRequest(r, l);
+  assert(r.flip.size == sizeof r && r.flip.version == kPianoDpuVideoVersion && r.flip.format == kFormat420v && r.flip.planes == 2);
+  assert(r.flip.width == 1920 && r.flip.height == 1080 && r.flip.offset == 0 && r.flip.rowBytes == 1920);
+  assert(r.offset1 == 1920 * 1080 && r.rowBytes1 == 1920 && r.matrix == 0 && r.producerComplete && !r.flip.surface && !r.flip.memory);
+  assert(videoMatrix(1280, 720) == 0 && videoMatrix(720, 576) == 1 && videoMatrix(640, 480) == 1 && videoMatrix(3200, 2136) == 0);
+  std::puts("GOP video layer: the surface becomes the admitted layer and PianoDpu's request");
+}
+
 static void yuvSurfaces()
 {
   constexpr Layer v = video();
@@ -650,5 +684,6 @@ int main()
   scaledCopyKeepsSourceEdges();
   idleWatchdogRecovery();
   yuvSurfaces();
+  videoRequests();
   std::puts("GOP direct scanout model OK");
 }
