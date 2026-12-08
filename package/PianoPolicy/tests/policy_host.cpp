@@ -1153,6 +1153,63 @@ static void settingsPowerKey()
   CHECK(n == 2 * 2 * 3 * 2 * 3 * 3 * 2 * 2 * 5);
 }
 
+// A wake key never turns the display off (2026-12-09). pad2 has no cover, so PianoSensors' raise-to-wake lights the display at the
+// first motion: the owner's power-key press on the dark tablet then began with the display on and, with powerkey-action=1, asked
+// for a display sleep: dark again at every wake. A press that begins within kWakeGraceMs of the display lighting (by anything:
+// motion, the cover, a key, the wake job) is a wake key: it only wakes. After that window a press is today's.
+static void settingsPowerKeyWakeKey()
+{
+  unsigned n = 0;
+  for (int action : {-1, 0, 1}) for (int bootAction = 0; bootAction < 2; ++bootAction) for (int cover = 0; cover < 2; ++cover) {
+    Config c = actLid(); c.profile = false; c.powerKeyDisplayOff = bootAction != 0;
+    Inputs in = base();
+    in.attached = cover != 0;
+    in.powerKeyAction = action;
+    const bool displayOff = action < 0 ? bootAction != 0 : action != 0;
+    const Key today = displayOff ? Key::displayOff : Key::sleep;
+    const char *want = displayOff ? "display" : "root:kIOPMSleepNow";
+    Inputs dark = in; dark.screen = Screen::off; dark.displayChanges = 1;
+    Actions a;
+    const char *why = "";
+    Engine e(c);
+    const auto press = [&](uint32_t held, bool startedDark, uint64_t now) {   // one press, its actions alone
+      a = Actions();
+      return e.powerKey(in, held, a, &why, startedDark, now);
+    };
+    run(e, dark, 1000);
+    in.displayChanges = 2;
+    run(e, in, 5000);   // lit at 5000 by itself: the display's message is the worker's step
+    CHECK(press(200, false, 5200) == Key::wakeDisplay && str(a) == "user" && std::strcmp(why, kWakeKeyWhy) == 0);
+    // The window counts from the press's start: a press that begins on its last ms is still a wake key, one ms later it is today's.
+    CHECK(press(200, false, 5000 + kWakeGraceMs + 199) == Key::wakeDisplay && str(a) == "user");
+    CHECK(press(200, false, 5000 + kWakeGraceMs + 200) == today && str(a) == want);
+    CHECK(press(kLongPressMs - 1, false, 5000 + kWakeGraceMs + kLongPressMs - 1 + 200) == today && str(a) == want);
+    // A long press stays macOS's, in the window too.
+    CHECK(press(kLongPressMs, false, 6000) == Key::passThrough && a.n == 0);
+    // A press that began before the display lit is a wake (it began dark), and so is one that started dark, whenever it ends.
+    CHECK(press(200, false, 5100) == Key::wakeDisplay && str(a) == "user");
+    CHECK(press(200, true, 9000) == Key::wakeDisplay && str(a) == "user");
+    // Without a clock (a caller from before the window existed): today's rule.
+    CHECK(press(200, false, 0) == today && str(a) == want);
+    // The window starts again at every lighting: dark at 8000, lit at 9000.
+    dark.displayChanges = 6;
+    run(e, dark, 8000);
+    in.displayChanges = 7;
+    run(e, in, 9000);
+    CHECK(press(200, false, 9000 + kWakeGraceMs - 1 + 200) == Key::wakeDisplay && str(a) == "user");
+    CHECK(press(200, false, 9000 + kWakeGraceMs + 200) == today && str(a) == want);
+    // A quick off-on the worker sees as one change while the display reads on is a lighting too.
+    in.displayChanges = 12;
+    run(e, in, 20000);
+    CHECK(press(200, false, 20100) == Key::wakeDisplay && str(a) == "user");
+    CHECK(press(200, false, 20000 + kWakeGraceMs + 200) == today && str(a) == want);
+    // None of it reached the display-off request: a wake key is never a request.
+    CHECK(e.displayRequests() == 0);
+    ++n;
+  }
+  CHECK(n == 3 * 2 * 2);
+}
+
 // A display-off request: served when the display follows, a system sleep after kDisplayFallbackMs when it does not, once.
 static void settingsDisplayRequest()
 {
@@ -1345,6 +1402,7 @@ int main()
   resolve();
   settingsClose();
   settingsPowerKey();
+  settingsPowerKeyWakeKey();
   settingsDisplayRequest();
   settingsSequences();
   if (failures) {

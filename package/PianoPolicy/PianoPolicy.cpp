@@ -35,7 +35,8 @@
 // Answers (platform functions on this service, any thread):
 //   "piano-policy-power-key-start" param1 = bool *: was the display off when PianoInput debounced the press?
 //   "piano-policy-power-key"     param1 = the press in ms, param2 = non-null if it started dark. Success means consumed;
-//                                kIOReturnUnsupported sends macOS the HID Power usage.
+//                                kIOReturnUnsupported sends macOS the HID Power usage. A press that begins within kWakeGraceMs
+//                                (3 s) of the display lighting by itself is a wake key: it only wakes (2026-12-09, Policy.h).
 //   "piano-policy-keyboard-wake" param1 = bool *: PianoKeyboard may arm its gpio95 latch for a system sleep (0062 bit 16);
 //                                param2 = bool *: gpio95 may wake the display now
 //   "piano-policy-motion-wake"   param1 = const char *reason ("motion"): PianoSensors' AMD reported a moving state while its stream
@@ -1105,7 +1106,9 @@ IOReturn PianoPolicy::callPlatformFunction(const OSSymbol *functionName, bool wa
     Actions out;
     const char *why = "";
     const uint32_t held = uint32_t(uintptr_t(param1));
-    const Key k = fEngine.powerKey(in, held, out, &why, param2 != nullptr);
+    IOLockLock(fLock);   // the wake key's window is the worker's step (under this lock); the actions are sent outside it
+    const Key k = fEngine.powerKey(in, held, out, &why, param2 != nullptr, nowMs());
+    IOLockUnlock(fLock);
     const uint32_t n = __atomic_add_fetch(&fKeys, 1u, __ATOMIC_ACQ_REL);
     if (logged(n))
       note("power key: short press (%u ms), display %s: %s%s", held, screenName(in.screen), why,

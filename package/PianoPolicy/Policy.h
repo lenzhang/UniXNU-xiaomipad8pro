@@ -24,6 +24,9 @@
 //                                       (2026-11-29: with machdep.piano_policy_powerkey_action=1 a press with the display on asks
 //                                       userland for a display sleep instead (Kind::displaySleep), and sleeps the system if the display
 //                                       is still on after kDisplayFallbackMs; a press with the cover closed does nothing)
+//                                       (2026-12-09: a press that begins within kWakeGraceMs of the display lighting by itself, motion
+//                                       with no cover (raise-to-wake), the cover, a key, is a wake key: it only wakes, never a display
+//                                       sleep; after that window a press with the display on is today's)
 //   Low Power Mode or not on AC      -> Power Saver (PianoThermal's battery caps, the GPU ceiling); on AC without it -> Balanced
 //   piano-policy-profile=2 (2026-11-22, the owner: Low Power Mode is the ONE performance switch): Low Power Mode -> Power Saver,
 //                                       without it Balanced on battery too (PianoThermal's profile 2; no GPU ceiling)
@@ -79,6 +82,13 @@ constexpr uint32_t kLongPressMs = 1500;
 // A power-key display-sleep request that the display has not followed within this long becomes a system sleep (a dead
 // piano-power-settings never leaves the key doing nothing).
 constexpr uint32_t kDisplayFallbackMs = 2000;
+// A wake key: the display lit by itself (PianoSensors' raise-to-wake with no cover, gpio95, the cover, the wake job) less than this
+// before the press began. 2026-12-09, pad2 (no cover: the first motion lights the display): the owner's power-key press on what
+// was a dark tablet a moment ago began with the display on and asked for a display sleep, so the tablet went dark again at every
+// wake. Such a press only wakes; after the window a press with the display on is today's (PianoSensors spaces its motion wakes
+// by 3 s as well).
+constexpr uint32_t kWakeGraceMs = 3000;
+constexpr const char *kWakeKeyWhy = "the display lit by itself a moment before the press began (motion, the cover, a key): a wake key only wakes";
 
 struct Config {
   bool act = false;              // piano-policy=2 (1: decisions logged, nothing sent)
@@ -237,6 +247,7 @@ class Engine {
     if (in.lid == Lid::open || in.lidOpens != lidOpens_) seenOpen_ = true;
     if (in.screen != screen_ || in.displayChanges != displayChanges_) {
       if (in.screen == Screen::off) screenOffMs_ = nowMs;
+      else if (in.screen == Screen::on) screenOnMs_ = nowMs;   // lit, or lit again after an off-on this turn sees as one change
       keyboardWoke_ = false;
       screen_ = in.screen;
       displayChanges_ = in.displayChanges;
@@ -323,11 +334,13 @@ class Engine {
     if (r == Result::taken) gpuWritten_ = khz;
   }
 
-  // A short press that starts or ends with the display off requests a display wake. An already visible display takes a sleep
-  // request, or (powerKeyDisplayOff) a display-sleep request to userland that displayCheck turns into a sleep request when the
-  // display stays on. With the cover closed a short press does nothing: a Mac's key under a closed lid is ignored, and a display
-  // wake there would light the panel under the cover. Without system sleep, at level 1, or for a long press, macOS gets the HID usage.
-  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why, bool startedDark = false) const
+  // A short press that starts or ends with the display off requests a display wake. So does a wake key: one that begins within
+  // kWakeGraceMs of the display lighting by itself (nowMs - heldMs is the press's start; nowMs 0: no clock, today's rule). An
+  // already visible display takes a sleep request, or (powerKeyDisplayOff) a display-sleep request to userland that displayCheck
+  // turns into a sleep request when the display stays on. With the cover closed a short press does nothing: a Mac's key under a
+  // closed lid is ignored, and a display wake there would light the panel under the cover. Without system sleep, at level 1, or
+  // for a long press, macOS gets the HID usage.
+  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why, bool startedDark = false, uint64_t nowMs = 0) const
   {
     if (!c_.act) return *why = "piano-policy=1: decisions only", Key::passThrough;
     if (!c_.powerKey) return *why = "piano-policy-powerkey=0", Key::passThrough;
@@ -338,6 +351,10 @@ class Engine {
       out.add(Kind::userActive, 0, "power key");
       return *why = startedDark ? "the press started with the display off: request display wake" : "the display is off: wake it",
              Key::wakeDisplay;
+    }
+    if (wakeKey(heldMs, nowMs)) {
+      out.add(Kind::userActive, 0, "power key");
+      return *why = kWakeKeyWhy, Key::wakeDisplay;
     }
     if (powerKeyDisplayOff(c_, in)) {
       out.add(Kind::displaySleep, 0, "power key");
@@ -443,6 +460,12 @@ class Engine {
   uint32_t tickMs(const Inputs &in) const { return tickWhy(in) == Tick::none ? 0 : kTickMs; }
 
  private:
+  // The press began within kWakeGraceMs of the display lighting (the worker's step that saw it lit): a wake key. A press that
+  // began before the display lit is one too (it began dark).
+  bool wakeKey(uint32_t heldMs, uint64_t nowMs) const
+  {
+    return nowMs && screenOnMs_ && nowMs >= screenOnMs_ && nowMs - screenOnMs_ < uint64_t(kWakeGraceMs) + heldMs;
+  }
   void ownSlotSeen()
   {
     if (ownSlot_) return;
@@ -484,6 +507,7 @@ class Engine {
   Screen screen_ = Screen::unknown;
   uint32_t displayChanges_ = 0;
   uint64_t screenOffMs_ = 0;
+  uint64_t screenOnMs_ = 0;                      // the last step that saw the display lit (a wake key's window); 0: never
   bool keyboardWoke_ = false;
   bool displayPending_ = false;                 // a displaySleep request waits for the display (displayCheck)
   uint64_t displayAtMs_ = 0;

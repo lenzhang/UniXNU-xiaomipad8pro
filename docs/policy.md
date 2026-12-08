@@ -113,6 +113,7 @@ require the password immediately). `piano-backlight-lid=1` (PianoBacklight) cuts
 | gpio97 | – | – | – | – | never a wake source (PianoPolicy does not read it; 0062 never arms it) |
 | power key, short | any | any | on or unknown | on | sleep now (`kIOPMSleepNow`) |
 | power key, short | any | any | off | on | user active: the display wakes |
+| power key, short | any | any | on, lit less than 3 s ago | on | user active: a wake key only wakes (§13, 2026-12-09: the display lit by motion, the cover, a key) |
 | power key | – | – | – | off; level 1; a long press | macOS's own (PianoInput's HID Power usage, as today) |
 | power key (suspended) | – | – | – | bit 1 | 0062 wakes and swallows the press |
 | profile | – | external, LPM off | – | – | **Balanced**: PianoThermal by the power source (0), no GPU ceiling |
@@ -567,6 +568,17 @@ rule asked for a display wake under the cover); a long press and `piano-policy-p
 ends with `choices: ...; closing the cover would: on battery ... on power ...; display-off requests N (served N, fell back N)`:
 the would-be decision per power source can be read without moving the charger (PianoPolicy never falsifies AC). Host tests:
 `tests/policy_host.cpp` `settingsClose`, `settingsPowerKey`, `settingsDisplayRequest`, `settingsSequences`.
+
+**A wake key only wakes (2026-12-09, fix-pmset-display-timers; host-tested, not run on the tablet).** Without a cover every motion
+wakes a dark display (the AMD motion row of §3, `piano-sensors-amd=1`), so the owner's power-key press on the dark tablet began with
+the display already on and, with `PowerKeyShortPress=displayOff`, asked for a display sleep: dark again at every wake (pad2 on
+2026-12-09: 4 darks and 3 lits in 9 minutes while the owner woke it by the key). `Engine::powerKey`: a short press that began
+within `kWakeGraceMs` (3 s) of the display lighting, whatever lit it, is a wake key: `Key::wakeDisplay` with a user-active request,
+never `Kind::displaySleep` or a system sleep. A press that began before the display lit or ended with it off was a wake already;
+after the window a press with the display on is today's (`sleep` or `displayOff`); a long press, level 1, `piano-policy-powerkey=0`
+and the closed cover come first, as before. The window starts at the worker's step that saw the display lit; a caller without a
+clock (`nowMs` 0) gets today's rule. Line: `power key: short press (N ms), display on: the display lit by itself a moment before
+the press began (motion, the cover, a key): a wake key only wakes`. Host test: `settingsPowerKeyWakeKey`.
 
 **Automatic brightness (`AutomaticBrightness`, claude/sensors-b3; host-tested, not run on the tablet).** A fourth choice in the same
 plist, `on` (default) / `off`, the "Brightness" group of the pane. It is not a PianoPolicy sysctl: the daemon compares it with
