@@ -1800,19 +1800,19 @@ static void testIovaRungFallback()
     x.m->f.rungTableRefused = refused;
     CHECK(x.go() == kOk && x.b->dmaHeld && x.b->firstHfi);
     const unsigned tablePages = refused ? vsmmu::kHighOnlyTablePages : vsmmu::kMaxSessionTablePages;
-    CHECK(x.b->dma.tablePages == tablePages && x.b->tables.pageCount == tablePages && x.b->layout.base == session::kArenaBase);
-    CHECK(x.b->retireArena() == kOk && x.b->dmaHeld && x.m->arenaFrees == 1);
+    CHECK(x.b->dma.tablePages == tablePages && x.b->tables.pageCount == tablePages && x.mem.layout.base == session::kArenaBase);
+    CHECK(x.b->retireArena(x.mem) == kOk && x.b->dmaHeld && x.m->arenaFrees == 1);
     CHECK(x.b->tables.cpu[0] == (refused ? 0u : vsmmu::tableDesc(x.b->tables.pa + 4096ull * vsmmu::kL2Page[0])));
     x.b->hevc = true; x.b->avcWidth = 3840; x.b->avcHeight = 2176; x.b->bitdepth = 10;
     // Each session the way the native path runs them, one after the other: its base, its pages under both streams.
     const auto checkSession = [&](unsigned n) {
       uint64_t pa = 0;
-      CHECK(x.b->dma.arenaBytes == bytes && x.b->dma.arena && !x.b->sessionRefused && x.b->layout.base == bases[n]);
+      CHECK(x.mem.arena.arenaBytes == bytes && x.mem.arena.arena && !x.b->sessionRefused && x.mem.layout.base == bases[n]);
       for (unsigned i : {0u, 1u, pages / 2, pages - 2}) {
-        if (!x.b->layout.mapped(i)) { CHECK(!vsmmu::walk(x.b->tables, bases[n] + 4096 * i)); continue; }
-        CHECK(vsmmu::walk(x.b->tables, bases[n] + 4096 * i) == x.b->dma.arenaPages[i]);
-        CHECK(x.m->translate(kStreamFirst, bases[n] + 4096 * i, &pa) && pa == x.b->dma.arenaPages[i]);
-        CHECK(x.m->translate(kStreamSecond, bases[n] + 4096 * i + 0x10, &pa) && pa == x.b->dma.arenaPages[i] + 0x10);
+        if (!x.mem.layout.mapped(i)) { CHECK(!vsmmu::walk(x.b->tables, bases[n] + 4096 * i)); continue; }
+        CHECK(vsmmu::walk(x.b->tables, bases[n] + 4096 * i) == x.mem.arena.arenaPages[i]);
+        CHECK(x.m->translate(kStreamFirst, bases[n] + 4096 * i, &pa) && pa == x.mem.arena.arenaPages[i]);
+        CHECK(x.m->translate(kStreamSecond, bases[n] + 4096 * i + 0x10, &pa) && pa == x.mem.arena.arenaPages[i] + 0x10);
       }
       CHECK(!vsmmu::walk(x.b->tables, bases[n] + bytes));   // the block after the arena: walk only, a DMA read would latch FSR
       // The first session alone in HIGH; the others beside the ranges held for their owners.
@@ -1822,7 +1822,7 @@ static void testIovaRungFallback()
     };
     const auto checkRefused = [&]() {
       const unsigned writes = x.m->writes, reads = x.b->ops.reads, attempts = x.m->arenaAttempts, allocs = x.m->dmaAllocs, reclaims = x.m->reclaims;
-      CHECK(x.b->prepareResidentSession() == kErrNoMemory && x.b->sessionRefused && !x.b->dma.arena && !x.b->quarantineReason);
+      CHECK(x.b->prepareResidentSession(x.mem) == kErrNoMemory && x.b->sessionRefused && !x.mem.arena.arena && !x.b->quarantineReason);
       CHECK(x.m->writes == writes && x.b->ops.reads == reads && x.m->arenaAttempts == attempts && x.m->dmaAllocs == allocs && x.m->reclaims == reclaims);
       CHECK(x.b->dmaHeld && x.m->fw.session == 0);
     };
@@ -1830,9 +1830,9 @@ static void testIovaRungFallback()
     // range, so it lands across 0xC0000000 as today; each retired before the next.
     for (unsigned n : {0u, 1u}) {
       if (n == 1) CHECK(x.b->arenaIova.take(bytes) == bases[0]);
-      CHECK(x.b->prepareResidentSession() == kOk);
+      CHECK(x.b->prepareResidentSession(x.mem) == kOk);
       checkSession(n);
-      CHECK(x.b->retireArena() == kOk && x.b->dmaHeld && !x.b->dma.arena);
+      CHECK(x.b->retireArena(x.mem) == kOk && x.b->dmaHeld && !x.mem.arena.arena);
       if (n == 1) CHECK(x.b->arenaIova.release(bases[0], bytes));
       CHECK(x.b->arenaIova.usedMib(false) == 0 && x.b->arenaIova.usedMib(true) == 0);
     }
@@ -1842,9 +1842,9 @@ static void testIovaRungFallback()
       checkRefused();
       CHECK(!x.b->tables.cpu[0] && !x.b->tables.cpu[1] && !vsmmu::walk(x.b->tables, kIovaLowBase));
     } else {
-      CHECK(x.b->prepareResidentSession() == kOk);
+      CHECK(x.b->prepareResidentSession(x.mem) == kOk);
       checkSession(2);
-      CHECK(x.b->retireArena() == kOk && x.b->dmaHeld);
+      CHECK(x.b->retireArena(x.mem) == kOk && x.b->dmaHeld);
       CHECK(x.b->arenaIova.take(bytes) == bases[2] && x.b->arenaIova.take(bytes) == bases[3]);
       checkRefused();   // all four placed: HIGH and LOW are both short of a fifth
     }
@@ -1852,8 +1852,8 @@ static void testIovaRungFallback()
     CHECK(x.b->arenaIova.usedMib(false) == 0 && x.b->arenaIova.usedMib(true) == 0);
     // The core is intact after a refusal: a 1080p session starts at today's base, and the core tears down cleanly.
     x.b->avcWidth = 1920; x.b->avcHeight = 1088;
-    CHECK(x.b->prepareResidentSession() == kOk && x.b->layout.base == session::kArenaBase && x.b->retireArena() == kOk);
-    CHECK(x.b->teardown() == kOk && x.m->allOff() && !x.m->fw.authed && x.m->dmaFrees == 1);
+    CHECK(x.b->prepareResidentSession(x.mem) == kOk && x.mem.layout.base == session::kArenaBase && x.b->retireArena(x.mem) == kOk);
+    CHECK(x.b->teardown(&x.mem) == kOk && x.m->allOff() && !x.m->fw.authed && x.m->dmaFrees == 1);
     quiet(*x.m, refused ? "IOVA rung: high-only table" : "IOVA rung: whole table");
   }
 }
