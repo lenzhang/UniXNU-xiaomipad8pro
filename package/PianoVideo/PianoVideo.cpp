@@ -74,6 +74,7 @@ volatile int32_t piano_video_stage = 0;
 #include "VideoDecodeControls.h"
 #include <PianoRam.h>
 #include <PianoBoardTemps.h>   // the skin reading PianoThermal's "piano-thermal-skin-temps" fills (struct piano_skin_temps)
+#include <PianoMem.h>   // the memory policy's ledger row (k27 0139: machdep.piano_mem, piano_mem_ledger_register)
 #include "VideoDirect.h"
 #include "VideoDirectMode.h"
 #include "VideoNativeState.h"
@@ -855,6 +856,10 @@ struct KernelHw {
   thread_call_t arenaDecay = nullptr;
   uint32_t activeArenaBytes = 0, idleArenaBytes = 0;
   bool pressureRegistered = false;
+  // The driver's row of machdep.piano_mem (k27 0139; package/include/PianoMem.h), and the counters syncLedger() fills it from.
+  pianomem::Row ledger;
+  uint64_t reclaimedArenaBytes = 0, refusedArenaBytes = 0, refusedIovaBytes = 0, peakArenaBytes = 0;
+  uint32_t heldTableBytes = 0;
 
   static void freeArena(ArenaBacking *backing)
   {
@@ -886,14 +891,37 @@ struct KernelHw {
     IOLockUnlock(hw.arenaCacheLock);
     freeArena(expired);
   }
-  static void pressureArena(void *ref, uint32_t reasons, uint32_t level)
+  /* The row from the counters (plain 64-bit stores: the kernel copies the row whole, and no decision reads one). The decay
+   * arena is backed and wired with nothing reaching it; the session arena and the SMMU tables are contiguous allocations today
+   * (the policy's G1 leaves: the arena is one run by its alignment), so they count under contiguous as well. */
+  void syncLedger()
+  {
+    const uint64_t active = __atomic_load_n(&activeArenaBytes, __ATOMIC_RELAXED);
+    if (active > peakArenaBytes) peakArenaBytes = active;
+    ledger.bytes[size_t(pianomem::State::Active)] = active;
+    ledger.bytes[size_t(pianomem::State::Backed)] = __atomic_load_n(&idleArenaBytes, __ATOMIC_RELAXED);
+    ledger.tables = heldTableBytes;
+    ledger.contiguous = active + ledger.bytes[size_t(pianomem::State::Backed)] + heldTableBytes;
+    ledger.peakActive = peakArenaBytes;
+    ledger.refusedIova = refusedIovaBytes;
+    ledger.refusedMemory = refusedArenaBytes;
+    ledger.reclaimed = __atomic_load_n(&reclaimedArenaBytes, __ATOMIC_RELAXED);
+  }
+  void noteRefusedIova(uint32_t bytes) { refusedIovaBytes += bytes; syncLedger(); }
+  /* k27 0139: the call returns the bytes it released. The pass may run on this driver's own thread (reclaimArenaMemory), which
+   * may hold the cache lock: try-lock only, and 0 when it cannot take it. */
+  static uint64_t pressureArena(void *ref, uint32_t reasons, uint32_t level)
   {
     auto &hw = *static_cast<KernelHw *>(ref);
-    IOLockLock(hw.arenaCacheLock);
+    if (!IOLockTryLock(hw.arenaCacheLock)) return 0;
     auto *backing = hw.arenaCache.pressure(reasons, level);
     if (backing) __atomic_store_n(&hw.idleArenaBytes, 0, __ATOMIC_RELAXED);
     IOLockUnlock(hw.arenaCacheLock);
+    const uint64_t bytes = backing ? backing->bytes : 0;
+    if (backing) __atomic_fetch_add(&hw.reclaimedArenaBytes, bytes, __ATOMIC_RELAXED);
     freeArena(backing);
+    hw.syncLedger();
+    return bytes;   // the backing's pages went with the descriptor
   }
   void startArenaCache()
   {
@@ -902,8 +930,9 @@ struct KernelHw {
     arenaDecay = thread_call_allocate_with_options(decayArena, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!arenaDecay) return;
     // The decayed arena backing is a cache (k27 0136 calls the pressure handlers by arbitration class): the pass
-    // detaches it before anything of a background or live client, and before the render server's connection parks.
-    pressureRegistered = piano_vm_pressure_register_class(pressureArena, this, PIANO_VM_PRESSURE_CLASS_CACHE) == KERN_SUCCESS;
+    // detaches it before anything of a background or live client, and before the render server's connection parks. It says
+    // how much it released (k27 0139), so a synchronous caller knows when to stop.
+    pressureRegistered = piano_vm_pressure_register_bytes(pressureArena, this, PIANO_VM_PRESSURE_CLASS_CACHE) == KERN_SUCCESS;
     if (!pressureRegistered) {
       thread_call_free(arenaDecay);
       arenaDecay = nullptr;
@@ -917,7 +946,7 @@ struct KernelHw {
     arenaDecay = nullptr;
     IOLockUnlock(arenaCacheLock);
     if (pressureRegistered) {
-      piano_vm_pressure_unregister(pressureArena, this);
+      piano_vm_pressure_unregister_bytes(pressureArena, this);
       pressureRegistered = false;
     }
     if (timer) {
@@ -925,19 +954,22 @@ struct KernelHw {
       thread_call_free(timer);
     }
     freeArena(takeIdleArena());
+    syncLedger();
   }
-  void reclaimArenaMemory()
+  /* A session arena allocation of `want` bytes failed: the kernel's synchronous reclaim (k27 0139) runs the classes below this
+   * driver's (the caches', the background clients') once on this thread, this driver's own decay arena included, and the caller
+   * retries once. It replaces the call into PianoA830 ("piano-gpu-reclaim-memory"): who gives first is the kernel's order. No
+   * handler waits for this thread (try-locks only); this thread may sleep. */
+  void reclaimArenaMemory(uint32_t want)
   {
-    freeArena(takeIdleArena());
-    if (gArgs.level != 6) return;
-    OSDictionary *match = IOService::serviceMatching("PianoA830");
-    IOService *gpu = match ? IOService::copyMatchingService(match) : nullptr;
-    OSSafeReleaseNULL(match);
-    if (!gpu) return;
-    // WP5 supplies this synchronous reclaim of eligible GPU backing.
-    const IOReturn result = gpu->callPlatformFunction("piano-gpu-reclaim-memory", false, nullptr, nullptr, nullptr, nullptr);
-    gpu->release();
-    ::note("session arena reclaim: GPU status %#x", unsigned(result));
+    if (auto *idle = takeIdleArena()) {
+      __atomic_fetch_add(&reclaimedArenaBytes, idle->bytes, __ATOMIC_RELAXED);
+      freeArena(idle);
+    }
+    syncLedger();
+    if (gArgs.level != 6 || !want) return;
+    const uint64_t freed = piano_vm_pressure_reclaim(PIANO_VM_PRESSURE_CLASS_FOREGROUND, want);
+    ::note("session arena reclaim: want %u bytes, the classes below gave %llu", want, (unsigned long long)freed);
   }
 
   // Check that every data page is managed and unique across the UC region,
@@ -1009,6 +1041,8 @@ struct KernelHw {
     ucMap = ucMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
     d.uc = ucMap ? reinterpret_cast<volatile uint32_t *>(ucMap->getVirtualAddress()) : nullptr;
     if (!d.uc) { dmaFree(d); return false; }
+    heldTableBytes = uint32_t(tableBytes(d.tablePages));
+    syncLedger();
     ::note("dma: UC region %u bytes, contiguous SMMU tables %llu bytes (%u pages)", kUcBytes,
            (unsigned long long)tableBytes(d.tablePages), d.tablePages);
     return true;
@@ -1065,6 +1099,8 @@ struct KernelHw {
       backing->bytes = bytes;
       if (!wireArena(*backing, core)) {
         delete backing;
+        refusedArenaBytes += bytes;
+        syncLedger();
         ::note("session arena allocation refused bytes %u", bytes);
         return false;
       }
@@ -1079,6 +1115,7 @@ struct KernelHw {
     a.owner = backing;
     a.mixed = true;
     __atomic_store_n(&activeArenaBytes, bytes, __ATOMIC_RELAXED);
+    syncLedger();
     ::note("session arena %s bytes %u pages %u pa-runs %u alloc-us %llu", reused ? "reused" : "allocated", bytes, bytes / 4096,
            session::paRuns(backing->pages, bytes / 4096), (unsigned long long)allocUs);
     return true;
@@ -1111,6 +1148,7 @@ struct KernelHw {
       IOLockUnlock(arenaCacheLock);
     }
     freeArena(backing);
+    syncLedger();
   }
   IOMemoryDescriptor *loanArena(const SessionArena &a, const session::Buffer &b)
   {
@@ -1134,6 +1172,8 @@ struct KernelHw {
     d.uc = nullptr;
     d.tables = nullptr;
     d.tablesPa = 0;
+    heldTableBytes = 0;
+    syncLedger();
   }
 
 };
@@ -2514,6 +2554,10 @@ bool PianoVideo::start(IOService *provider)
     if (!gNativeLock || !gNativeOpLock) return false;
     gVideoService = this;
     gNativeDispatcher.wake = nativeDispatcherWake;   // a routed packet ends its owner's HFI wait
+    // The driver's row of machdep.piano_mem (k27 0139): the counters start at 0 and follow the arenas and the tables.
+    gHw.ledger.client = "video";
+    gHw.syncLedger();
+    if (piano_mem_ledger_register(&gHw.ledger) != KERN_SUCCESS) note("memory ledger: the video row was not registered");
     gHw.startArenaCache();
     videoClockThermalStart();   // the thermal cap's call and its watch on PianoThermal
     note("native session arenas: layout-sized, IOVA limit %#llx, idle decay %u ms",
@@ -2578,6 +2622,7 @@ void PianoVideo::stop(IOService *provider)
     __atomic_store_n(&gNativeEnabled, false, __ATOMIC_RELEASE);
     videoClockThermalStop();
     gHw.stopArenaCache();
+    piano_mem_ledger_unregister(&gHw.ledger);
   }
   IOService::stop(provider);
 }

@@ -703,7 +703,10 @@ struct Model {
     }
     return true;
   }
-  void reclaimArenaMemory() { ++reclaims; }
+  // k27 0139: the session asks the kernel's synchronous reclaim for the bytes it wanted (the double notes them).
+  uint32_t reclaimWant = 0, refusedIova = 0;
+  void reclaimArenaMemory(uint32_t want) { ++reclaims; reclaimWant = want; }
+  void noteRefusedIova(uint32_t bytes) { refusedIova += bytes; }
   void arenaFree(SessionArena &a, bool)
   {
     ++arenaFrees;
@@ -1806,6 +1809,7 @@ static void testSessionArenaPressure()
     CHECK((resident ? x.b->prepareResidentSession(x.mem) : x.go()) == kErrNoMemory);
     CHECK(x.b->sessionRefused && !x.mem.arena.arena && !x.b->quarantineReason && x.b->dmaHeld == resident);
     CHECK(x.m->arenaAttempts == attempts + 2 && x.m->reclaims == 1);
+    CHECK(x.m->reclaimWant == x.b->layout.arenaBytes());   // the kernel's reclaim is asked for the arena's bytes
     CHECK(x.m->writes == writes && x.b->ops.reads == reads && x.m->fw.session == 0);
     CHECK(lease.closing(sid, false) == 0);
     lease.closed(false);
@@ -1813,7 +1817,7 @@ static void testSessionArenaPressure()
     CHECK(lease.acquire(&sid) == 0);
     x.m->arenaFailures = 1;
     CHECK((resident ? x.b->prepareResidentSession(x.mem) : x.go()) == kOk);
-    CHECK(x.m->arenaAttempts == attempts + 4 && x.m->reclaims == 2 && !x.b->sessionRefused);
+    CHECK(x.m->arenaAttempts == attempts + 4 && x.m->reclaims == 2 && !x.b->sessionRefused && x.m->refusedIova == 0);
     const auto span = x.mem.arena.arenaBytes;
     const auto first = x.mem.layout.base;
     uint64_t pa = 0;

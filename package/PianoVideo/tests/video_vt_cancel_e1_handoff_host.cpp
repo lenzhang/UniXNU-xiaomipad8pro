@@ -58,7 +58,8 @@ struct ResidentHw {
   void cleanToPoc(const uint64_t *p, size_t bytes) { cleanTable.assign(p, p + bytes / sizeof(*p)); }
   bool dmaAlloc(Dma &) { std::abort(); }  // UC and tables stay resident in this fixture
   void dmaFree(Dma &) { std::abort(); }
-  void reclaimArenaMemory() { std::abort(); }
+  void reclaimArenaMemory(uint32_t) { std::abort(); }
+  void noteRefusedIova(uint32_t) { std::abort(); }
   // The one session of this fixture (a decoder, or the encoder that follows it) gets its arena here.
   bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes) {
     assert(!a.arena && !a.arenaPages && !a.arenaBytes);
