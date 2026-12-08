@@ -734,8 +734,8 @@ static void testScmiFastChannels()
   CHECK(scmi::requestLevel(channel, &paced, domain, 0, 1, false) == 0);   // still limited: the mailbox carries it
   CHECK(firmware.rings == pacedRings + 1 && firmware.current[0] == 1);
 
-  // The firmware's addresses are mapped only inside the SoC's CPUCP windows (the SCMI SRAM and the CPUCP tx mailbox range).
-  // The fake mapper counts its calls and keeps the live mappings, as the kext's two IOMemoryMap slots do (its virtual
+  // The firmware's addresses are mapped only inside the SoC's CPUCP windows (the SCMI SRAM, the CPUCP tx mailbox range, and the
+  // CPUCP DCVS page further down). The fake mapper counts its calls and keeps the live mappings, as the kext's two IOMemoryMap slots do (its virtual
   // addresses are tokens: nothing is dereferenced through them).
   struct FakeMap {
     unsigned maps = 0, unmaps = 0;
@@ -808,6 +808,61 @@ static void testScmiFastChannels()
   scmi::FastChannelDesc noDesc{};
   mapped = scmi::mapFastChannel(noDesc, mapFn, unmapFn, refused);
   CHECK(!mapped.ready() && fake.maps == 6 && fake.unmaps == fake.maps && !refused && fake.live.empty());
+
+  // The CPUCP DCVS page: the one page the CPUCP firmware itself named (pad1, 2026-12-08: DESCRIBE_FASTCHANNEL gave channel 0x17842040
+  // for domain 0 and 0x17842144 for domain 1; refused then, so both domains stayed on the mailbox). The page is taken whole and
+  // nothing around it is: below it, a range straddling its start or its end, the page above it, the rest of the 0x17840000 block.
+  CHECK(scmi::fastChannelRangeOk(0x17842040, 4) && scmi::fastChannelRangeOk(0x17842144, 4));
+  CHECK(scmi::fastChannelRangeOk(scmi::kCpucpDcvsPage, 4) && scmi::fastChannelRangeOk(scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes - 4, 4));
+  CHECK(!scmi::fastChannelRangeOk(0x17841ffc, 8) && !scmi::fastChannelRangeOk(scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes - 4, 8));
+  CHECK(!scmi::fastChannelRangeOk(0x17841ffc, 4) && !scmi::fastChannelRangeOk(0x17843000, 4) && !scmi::fastChannelRangeOk(0x1783ffff, 4));
+  CHECK(!scmi::fastChannelRangeOk(0x17840000, 4) && !scmi::fastChannelRangeOk(0x17841000, 4) && !scmi::fastChannelRangeOk(0x1784ffff, 8));
+  // the window is that one 4 KiB page and nothing of the block around it: the page the kext maps around either channel
+  CHECK(scmi::kCpucpDcvsPage == 0x17842000 && scmi::kCpucpDcvsBytes == 0x1000);
+  CHECK((0x17842040 & ~(uint64_t)0xfff) == scmi::kCpucpDcvsPage && (0x17842144 & ~(uint64_t)0xfff) == scmi::kCpucpDcvsPage);
+  // mapped: the channel on that page with the mailbox doorbell, and a doorbell on that page beside a channel in the SRAM (the same
+  // windows for both addresses)
+  unsigned maps = fake.maps;
+  desc = described.set;
+  desc.chanAddr = 0x17842040;
+  desc.dbAddr = scmi::kMboxTx + scmi::kDoorbell;
+  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  CHECK(mapped.ready() && !refused && fake.maps == maps + 2 && fake.live.size() == 2 && fake.live.count(desc.chanAddr));
+  CHECK(mapped.chan == reinterpret_cast<volatile uint32_t *>(fake.va[desc.chanAddr]) &&
+        mapped.db == reinterpret_cast<volatile void *>(fake.va[desc.dbAddr]));
+  fake.release();
+  maps = fake.maps;
+  desc.chanAddr = scmi::kSramBase + 0x40;
+  desc.dbAddr = scmi::kCpucpDcvsPage + 0x200;
+  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  CHECK(mapped.ready() && !refused && fake.maps == maps + 2 && fake.live.size() == 2 && fake.live[desc.dbAddr] == desc.dbWidth);
+  fake.release();
+  // around the page: below it, the page above it, the block's base, a doorbell past the page after a channel inside it: nothing mapped
+  maps = fake.maps;
+  for (const uint64_t bad : {scmi::kCpucpDcvsPage - 4, scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes, uint64_t(0x17840000), uint64_t(0x17841000)}) {
+    desc.chanAddr = bad;
+    desc.dbAddr = scmi::kMboxTx + 0x10;
+    mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+    CHECK(!mapped.ready() && fake.maps == maps && refused == bad && fake.live.empty());
+  }
+  desc.chanAddr = 0x17842040;
+  desc.dbAddr = scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes;
+  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  CHECK(!mapped.ready() && fake.maps == maps && refused == desc.dbAddr && fake.live.empty());
+  // end to end, the firmware's answer as pad1 gave it (channel 0x17842040, the mailbox doorbell): described, mapped, ready, and its
+  // level set goes through the channel without a mailbox ring (the fake mapper's addresses are tokens: host words stand in for the page)
+  firmware.fastChanAddr = 0x17842040;
+  firmware.fastDbAddr = scmi::kMboxTx + scmi::kDoorbell;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  mapped = scmi::mapFastChannel(described.set, mapFn, unmapFn, refused);
+  CHECK(described.set.valid && mapped.ready() && !refused && fake.maps == maps + 2 && fake.unmaps == maps && fake.live.size() == 2);
+  mapped.chan = &chan32;
+  mapped.db = &db32;
+  chan32 = 0xffffffffu;
+  const unsigned fastChannelRings = firmware.rings;
+  CHECK(scmi::requestLevel(channel, &mapped, domain, 0, 1, false) == 0 && chan32 == 1 && firmware.rings == fastChannelRings);
+  fake.release();
+  CHECK(fake.unmaps == fake.maps && fake.live.empty());
 }
 
 // ------------------------------------------------------------------------------------------------------------- governor
