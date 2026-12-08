@@ -11,6 +11,17 @@ namespace cpuicc {
 constexpr uint32_t kPeakKBps[] = {0, 10944000, 19046400};
 constexpr uint64_t kDownHoldNs = 960000000ull;
 
+// The hard conditions under which the CPU bus vote is withdrawn. An ordinary
+// thermal step (a governor limit below the top level) is deliberately not an
+// input: thermal acts through the CPU frequency caps, and the measured tier
+// stays voted, as Android's memlat keeps voting DDR from CPU load.
+inline bool voteAllowed(bool critical, bool unresolved, bool batteryHot, bool thermalValid0, bool thermalValid1,
+                        bool cut0, bool cut1, bool domainOk0, bool domainOk1)
+{
+  return !critical && !unresolved && !batteryHot && thermalValid0 && thermalValid1 && !cut0 && !cut1 && domainOk0 &&
+         domainOk1;
+}
+
 class Demand {
  public:
   uint32_t peak() const { return kPeakKBps[tier_]; }
