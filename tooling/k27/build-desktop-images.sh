@@ -37,7 +37,7 @@
 #          wait after the password is), the busiest processes after the login; one run answers what the console cannot
 #
 #   desk-dev desk + the ways in from the Mac (docs/attended-desktop.md section 3): piano-usb-shell=1 with the userland stage's
-#          pianousb-shell in the seed (tooling/userland/stage.py, its pmset defaults off: no display sleep after 2 min while
+#          pianousb-shell in the seed (tooling/userland/stage.py, its pmset defaults off: no display sleep after 5 or 15 min while
 #          debugging), piano-usb-net=1, sshd with a key of this Mac's (out/desk-dev/id_ed25519, made here once; the public half
 #          staged as each account's authorized_keys by tooling/k27/desk-dev.sh, which also sets and prints the USB network's
 #          address: DESK_DEV_NET auto (default: a DHCP lease within 20 s, else the fixed 169.254.80.2), static or dhcp; the Mac's side
