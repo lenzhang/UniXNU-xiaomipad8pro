@@ -1,25 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoVideo levels 2-4 (the ladder's V1-V3, docs/drivers/video.md sections 8 and 12) as one portable sequence over the owner's Hw:
-//   piano-video=2  V1: N power cycles (piano-video-cycles, default 1; the test plan's 20): on (VideoPower.h), the level 1 readout
-//                  with the gate open and its verdict, hold (piano-video-hold-ms), off; every cycle must pass
-//   piano-video=3  V2: N cycles of on, the firmware (VideoFirmware.h: the pinned file, PAS 9, MP_VIDEO_VAR), hold, PAS
-//                  shutdown, off
-//   piano-video=4  V3: the SMMU bank (VideoSmmu.h) and the UC region, on, the firmware, the boot words, MVS0 to hardware mode, the
-//                  handshake (SYS_INIT, IMAGE_VERSION, interframe power collapse; the answers within 1 s; the version string), no
-//                  SMMU fault; then idle: the core collapses piano-video-idle-ms (1.5 s) after its last activity (prepare-PC,
-//                  SET_REMOTE_STATE(0), off; the firmware stays in the carveout); piano-video-resumes=N more resume (on,
-//                  SET_REMOTE_STATE(1), boot words, hardware mode, interframe power collapse, IMAGE_VERSION as a ping) / idle /
-//                  collapse cycles; piano-video-unload=1 ends with Linux's deinit (resume, PAS shutdown, off, the bank released).
-// V3 failures capture evidence, stop PAS, release the domain with power/NoC held, then off/free. An unconfirmed quiesce/detach/TLB
-// completion keeps DMA and available dependencies, and reports the cleanup failure. V1/V2 retain their power/PAS sequence; piano-video-stop=STEP stops the same way after that step (the bisecting aid). Every register write is
-// logged once (VideoOps.h); every wait is bounded.
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+// Power, firmware and HFI startup for native PianoVideo sessions. MMIO waits are bounded.
+// Failed native startup quarantines the core with its DMA and available dependencies. A core that fails after it came up is
+// stopped in one ordered, proven sequence (controlledStop) and may be started once more; VideoLifecycle.h has the states.
 //
 // The Hw (a duck type: the kernel's in PianoVideo.cpp, the model in tests/bringup_host.cpp): VideoOps.h's rd/wr/delayUs/sleepMs/
-// nowUs/note/stage, VideoRpmh.h's drv2Take/drv2Give, VideoFirmware.h's firmware, carveout and secure-call members, and:
+// nowUs/note/stage, VideoRpmh.h's rpmhVote, VideoFirmware.h's firmware, carveout and secure-call members, and:
 //   const uint8_t *cmdDb(uint32_t *bytes)   the AOP command database (a snapshot, kCmdDbBytes; nullptr when not readable)
 //   bool dmaAlloc(Dma &d) / void dmaFree(Dma &d)   V3's memory (below); zeroed, the tables cleaned by cleanToPoc
-//   bool arenaAlloc(SessionArena &a, const Dma &core, uint32_t bytes) / void arenaFree(SessionArena &a, bool decay)
-//                  one session's arena backing (VideoSession.h), allocated and freed per session; core is the live Dma
+//   bool arenaAlloc(SessionArena &a, const Dma &core, uint32_t bytes, const session::Layout &layout) / void arenaFree(SessionArena &a, bool decay)
+//                  one session's arena backing (VideoSession.h), allocated and freed per session; core is the live Dma, layout
+//                  the session's (the kernel's backing takes the CPU views of its buffers, VideoArena.h)
 // The includer declares snprintf (libkern/libkern.h in the kernel, <stdio.h> on the host).
 #pragma once
 #include "VideoDecodeControls.h"
@@ -31,19 +22,9 @@
 #include "VideoArena.h"
 #include "VideoSession.h"
 #include "VideoEncode.h"
+#include "VideoLifecycle.h"
 
 namespace pianovideo {
-
-struct Options {
-  unsigned level = 0;                     // piano-video
-  unsigned cycles = 1;                    // piano-video-cycles (V1, V2)
-  unsigned holdMs = 50;                   // piano-video-hold-ms (V1, V2)
-  unsigned idleMs = kIdleCollapseMs;      // piano-video-idle-ms (V3)
-  unsigned resumes = 0;                   // piano-video-resumes (V3)
-  bool unload = false;                    // piano-video-unload (V3)
-  int stop = 0;                           // piano-video-stop
-  uint32_t mmcxFloor = kMmcxDisplayFloor; // piano-video-mmcx-floor
-};
 
 // V3's memory, the owner's: the UC region (kUcBytes) as 4 KiB physical pages and a write-combined CPU view; one zeroed scratch page;
 // contiguous SMMU tables and their cacheable CPU view. It stays resident between sessions. A session's arena is not here: every
@@ -55,29 +36,22 @@ struct Dma {
   uint64_t scratch = 0;
   uint64_t *tables = nullptr;
   uint64_t tablesPa = 0;
-  bool session = false;   // the tables were sized for session arenas (kMaxSessionTablePages) with the first session: core state
-};
-
-// "Off 1.5 s after the last frame" (docs/drivers/video.md section 4.5): the collapse decision, from the last activity.
-struct IdleClock {
-  uint64_t lastUs = 0;
-  uint32_t delayMs = kIdleCollapseMs;
-  void touch(uint64_t now) { lastUs = now; }
-  uint64_t leftUs(uint64_t now) const
-  {
-    const uint64_t due = lastUs + uint64_t(delayMs) * 1000;
-    return now >= due ? 0 : due - now;
-  }
+  // Pages of the core's table the owner allocated (PianoVideo.cpp dmaAlloc): kTablePages, today's kHighOnlyTablePages after a
+  // refused larger allocation, or all kMaxSessionTablePages. The arena IOVA handed out follows it (VideoArena.h ArenaIova).
+  uint32_t tablePages = vsmmu::kTablePages;
+  bool session = false;   // the tables were sized for session arenas with the first session: core state
+  bool wantPixel = false;
+  vsmmu::Tables pixel;
 };
 
 struct Report {
-  int level = 0, error = kOk, failedStep = 0;
-  unsigned cycles = 0, cyclesOk = 0, resumesOk = 0, collapses = 0;
-  uint64_t onUsMax = 0, offUsMax = 0, handshakeUs = 0;
+  int error = kOk, failedStep = 0;
+  uint64_t handshakeUs = 0;
   uint32_t ctrlStatus = 0, fsr = 0, debugLines = 0;
+  uint32_t primaryFsr = 0, pixelFsr = 0;
   bool version = false;
   char versionText[kHfiVersionChars] = {};
-  char summary[240] = {};
+  unsigned collapses = 0;
 };
 
 template <class Hw>
@@ -95,34 +69,134 @@ class Bringup {
   Firmware<Ops<Hw>> firmware;
   vsmmu::Plan plan;
   vsmmu::Routed routed;
+  vsmmu::Plan pixelPlan;
+  vsmmu::Routed pixelRouted;
   vsmmu::Tables tables;
   Dma dma;
   bool dmaHeld = false;
   hfi::Mem mem;
   hfi::Ids ids;
   uint32_t tx[hfi::kBufferWords] = {}, rx[hfi::kBufferWords] = {};
-  IdleClock idle;
   Report rep;
-  Options opt;
-  uint32_t avcWidth = 0, avcHeight = 0; // selected before DMA preparation; zero preserves the legacy qualification
-  bool hevc = false;
-  bool vp9 = false;
-  bool av1 = false;
-  uint32_t bitdepth = 8;
-  // E1 (piano-video-enc=1): an encoder session's buffers replace the decoder layout while encoder is set; cleared after it.
-  bool encoder = false;
-  enc::Geometry encGeometry;
   unsigned doorbells = 0, txEvents = 0, rxEvents = 0, dbgChecks = 0, dbgErrors = 0, msgDrops = 0, watchdogSamples = 0;
+  // Retain the last debug-queue lines for a failed boot or session, in arrival order.
+  static constexpr unsigned kFwLines = 32, kFwLineBytes = 120;
+  char fwLines[kFwLines][kFwLineBytes] = {};
+  unsigned fwLineCount = 0;
+  template <class Log> void printFwLines(Log &sink) const
+  {
+    const unsigned count = fwLineCount < kFwLines ? fwLineCount : kFwLines;
+    for (unsigned i = 0; i < count; ++i) sink.note("fw: %s", fwLines[(fwLineCount - count + i) % kFwLines]);
+  }
   uint32_t watchdogSeen = 0;
   int teardownRc = kOk;
-  int quarantineReason = kOk; // native safety latch; dependencies live until boot reset
+  int quarantineReason = kOk; // native safety latch; only a proven controlled stop clears it, else dependencies live until boot reset
+  CoreLifecycle life;
+  // Video multi-session: the same failure seen as a fault of the CORE. quarantineReason is the no-reopen latch whatever a failed
+  // session's error was (as before); coreFault is set only when the failure is the core's (fault bits, the watchdog, a firmware
+  // system error, an SMMU/TLB failure, a failed cold bring-up). A healthy session closing beside a sibling that merely had a
+  // session-local error is not charged that error: its close chain and retireArena read coreFault, never the latch alone.
+  int coreFault = kOk;
+  static bool coreGlobal(int rc) { return rc == kErrFault || rc == kErrWatchdog || rc == kErrSysError || rc == kErrSmmu; }
+  // Latch a failed session's error; a core-global one is the core's fault from here on for every live session.
+  void quarantine(int rc)
+  {
+    if (rc && !quarantineReason) __atomic_store_n(&quarantineReason, rc, __ATOMIC_RELEASE);
+    if (rc && coreGlobal(rc) && !coreFault) coreFault = rc;
+  }
   bool firstHfi = false;
+  // The core is off for a system sleep and its firmware stays in the carveout (suspendResident).
+  bool residentCollapsed = false;
   // No session lives in the core: the layout and the arena of the session being served are its caller's (SessionMemory).
   session::ArenaIova arenaIova;
+  // The session arenas mapped through this core's tables (their IOVA ranges): leased by prepareSession, released by
+  // retireArena or a full teardown. A quarantine releases none: every entry stays held, so no sibling's pages go under a
+  // possible DMA; and a fault's FAR is attributed to the entry whose range contains it. Values only: a quarantined owner's
+  // SessionMemory may itself be gone while its pages stay mapped.
+  // A session is one entry whatever its run count (E6): the second run (base2, bytes2) is empty for a one-run layout.
+  struct LiveArena {
+    uint32_t base, bytes, base2, bytes2;
+    bool pixelBank;
+    unsigned encoderSlots;
+    uint32_t encoderId;
+    struct Region {
+      uint32_t start, capacity;
+      uint8_t type, index, port;
+      bool pixel;
+    } encoder[enc::kLayoutSlots];
+  };
+  LiveArena liveArenas[stream::kMaxNativeSessions] = {};
+  void arenaLeased(const SessionMemory &s)
+  {
+    const auto &l = s.layout;
+    for (auto &a : liveArenas)
+      if (!a.base) {
+        a.base = l.runBase(0);
+        a.bytes = l.runBytes(0);
+        a.base2 = l.base2;
+        a.bytes2 = l.split ? l.runBytes(1) : 0u;
+        a.pixelBank = l.pixelBank;
+        if (s.encoding) {
+          a.encoderId = s.encoderId;
+          for (unsigned i = 0; i < l.used && i < enc::kLayoutSlots; ++i) {
+            const auto &b = l.buf[i];
+            a.encoder[a.encoderSlots++] = {b.iova(), b.capacity, uint8_t(b.type), uint8_t(b.index), uint8_t(b.port),
+                                           l.pixelBank && b.runOff != 0};
+          }
+        }
+        return;
+      }
+  }
+  void arenaReleased(uint32_t base)
+  {
+    for (auto &a : liveArenas)
+      if (a.base == base) { a = {}; return; }
+  }
+  unsigned arenasLive() const { unsigned n = 0; for (const auto &a : liveArenas) n += a.base != 0; return n; }
+  const LiveArena *arenaAt(uint64_t far, bool pixel = false) const
+  {
+    for (const auto &a : liveArenas)
+      if (a.base && ((!pixel && far >= a.base && far < uint64_t(a.base) + a.bytes) ||
+                     (pixel == a.pixelBank && a.base2 && far >= a.base2 && far < uint64_t(a.base2) + a.bytes2))) return &a;
+    return nullptr;
+  }
+  // The owner of an SMMU fault's address, for the fault lines: the live session arena whose range contains it, or none.
+  void faultArenaNote(uint64_t far, bool pixel) const
+  {
+    const LiveArena *a = arenaAt(far, pixel);
+    // Numeric IOVAs can overlap across banks. Attribute the fault in its
+    // own bank first. An opposite-bank match is diagnostic only.
+    const LiveArena *other = a ? nullptr : arenaAt(far, !pixel);
+    const LiveArena *match = a ? a : other;
+    if (match && match->encoderSlots) {
+      const bool mappedPixel = a ? pixel : !pixel;
+      const char *bank = pixel ? "pixel" : "primary";
+      const char *where = a ? "same-bank" : "other-bank";
+      for (unsigned i = 0; i < match->encoderSlots; ++i) {
+        const auto &b = match->encoder[i];
+        if (b.pixel != mappedPixel || far < b.start) continue;
+        const uint64_t offset = far - b.start;
+        const uint32_t guard = enc::align(b.capacity, 16384);
+        if (offset >= guard + 16384) continue;
+        const char *region = offset < b.capacity ? "payload" : offset < enc::align(b.capacity, 4096) ? "page-tail" :
+                             offset < guard ? "alignment-gap" : "guard";
+        hw.note("smmu: fault address %08llx bank %s %s encoder %08x %s[%u] port %u %s +%#x buffer [%08x,%08x) (%u live)",
+                (unsigned long long)far, bank, where, match->encoderId, enc::bufferName(b.type), unsigned(b.index),
+                unsigned(b.port), region, unsigned(offset), b.start, b.start + b.capacity, arenasLive());
+        return;
+      }
+      hw.note("smmu: fault address %08llx bank %s %s encoder %08x run padding (%u live)",
+              (unsigned long long)far, bank, where, match->encoderId, arenasLive());
+      return;
+    }
+    if (a && a->base2) hw.note("smmu: fault address %08llx is inside a live two-run session arena [%08x,%08x) + [%08x,%08x) (%u live)", (unsigned long long)far, a->base, a->base + a->bytes, a->base2, a->base2 + a->bytes2, arenasLive());
+    else if (a) hw.note("smmu: fault address %08llx is inside a live session arena [%08x,%08x) (%u live)", (unsigned long long)far, a->base, a->base + a->bytes, arenasLive());
+    else hw.note("smmu: fault address %08llx is outside every live session arena (%u live)", (unsigned long long)far, arenasLive());
+  }
   bool sessionRefused = false; // allocation/layout refused before any session hardware side effects
-  session::Result v4;
+  bool iovaRefused = false;
   unsigned lifecycleEvent = 0;
-  void phase(const char *name, int rc) { hw.note("V3 lifecycle %u %s result %d", ++lifecycleEvent, name, rc); }
+  void phase(const char *name, int rc) { ++lifecycleEvent; if (rc || frameLogging()) hw.note("V3 lifecycle %u %s result %d", lifecycleEvent, name, rc); }
   bool domainPowerReady() const { return pst.on && pst.railsUp && pst.busOn && pst.axi0 && power.codecReadable(); }
   void powerTrace()
   {
@@ -166,7 +240,7 @@ class Bringup {
               mem.ld(h + hfi::kQWrite), mem.ld(h + hfi::kQDrop), mem.ld(h + hfi::kQRxReq), mem.ld(h + hfi::kQTxReq));
     }
   }
-  void coreTrace(const char *when)
+  void coreTrace(const char *when, bool failed = false)
   {
     if (!power.controllerReadable()) {
       hw.note("V3 core %s: MMIO skipped (controller not readable)", when);
@@ -175,11 +249,11 @@ class Bringup {
     const uint32_t irq = ops.rd(kIris + kWrapperIntrStatus);
     watchdogSeen |= irq & (1u << 3);
     ++watchdogSamples;
-    if (opt.level == 6 && watchdogSeen) {
+    if (watchdogSeen) {
       hw.note("V9c core %s watchdog observed irq %08x no-further-trace-MMIO 1",when,irq);
       return;
     }
-    hw.note("V3 core %s us %llu ctrl %08x tz %08x irq %08x mask %08x watchdog %u cpu-noc %08x/%08x video-noc %08x/%08x", when,
+    if (failed || frameLogging()) hw.note("V3 core %s us %llu ctrl %08x tz %08x irq %08x mask %08x watchdog %u cpu-noc %08x/%08x video-noc %08x/%08x", when,
             (unsigned long long)hw.nowUs(), ops.rd(kIris + kCtrlStatus), ops.rd(kIris + kTzCpuStatus), irq,
             ops.rd(kIris + kWrapperIntrMask), unsigned(watchdogSeen != 0), ops.rd(kIris + kCpuNocLpiCtl),
             ops.rd(kIris + kCpuNocLpiStatus), ops.rd(kIris + kAonVideoCtlNocLpiCtl), ops.rd(kIris + kAonVideoCtlNocLpiStatus));
@@ -197,7 +271,7 @@ class Bringup {
   {
     // Native sessions retain binary TX/RX history and parsed error evidence.
     // The ladder's duplicate packet dump must not serialize first-picture work.
-    if (opt.level == 6 && hfi::validFraming(buf, bytes)) return;
+    if (hfi::validFraming(buf, bytes)) return;
     if (bytes < kHfiHeaderBytes) {
       hw.note("V3 %s %u short header bytes %u word0 %08x", direction, seq, bytes, bytes >= 4 ? buf[0] : 0);
       return;
@@ -216,23 +290,16 @@ class Bringup {
   }
 
   // ------------------------------------------------------------------------------------------------------------------- run
-  // Levels 5 and 6 open a session: its layout and arena are the caller's (session), as they are for every native session.
-  int run(const Options &o, SessionMemory *session = nullptr)
+  int run(uint32_t mmcxFloor, SessionMemory &session)
   {
-    opt = o;
     rep = Report{};
+    fwLineCount = 0;
     sessionRefused = false;
-    rep.level = int(o.level);
-    if (o.level < 2 || o.level > 6) return kErrArgument;   // inert below piano-video=2: nothing is read or written
-    if (o.level >= 5 && !session) return kErrArgument;
-    power.stopAt = o.stop;
-    firmware.stopAt = o.stop;
     // The boot framebuffer owns the display rail until a native display voter exists.  Keep
     // the guard in the portable bring-up too, so a caller cannot bypass the boot-arg clamp.
-    votes.floorVlvl = o.mmcxFloor < kMmcxDisplayFloor ? kMmcxDisplayFloor : o.mmcxFloor;
-    if (votes.floorVlvl != o.mmcxFloor)
-      hw.note("rpmh: MMCX floor %#x raised to display floor %#x (boot-display guard)", o.mmcxFloor, votes.floorVlvl);
-    idle.delayMs = o.idleMs;
+    votes.floorVlvl = mmcxFloor < kMmcxDisplayFloor ? kMmcxDisplayFloor : mmcxFloor;
+    if (votes.floorVlvl != mmcxFloor)
+      hw.note("rpmh: MMCX floor %#x raised to display floor %#x (boot-display guard)", mmcxFloor, votes.floorVlvl);
     uint32_t bytes = 0;
     const uint8_t *db = hw.cmdDb(&bytes);
     res = rpmh::resources(db, bytes);
@@ -240,9 +307,9 @@ class Bringup {
       hw.note("rpmh: cmd-db %s: %s (error %d): nothing powered", db ? "read" : "not readable", res.missing ? res.missing : "-", res.error);
       return finish(kStepRails, kErrRpmh);
     }
-    hw.note("rpmh: mxc.lvl %#x (%u levels, top vlvl %#x), mmcx.lvl %#x (%u levels), MM1 %#x; MMCX floor %#x", res.mxc.addr,
+    if (frameLogging()) hw.note("rpmh: mxc.lvl %#x (%u levels, top vlvl %#x), mmcx.lvl %#x (%u levels), MM1 %#x; MMCX floor %#x", res.mxc.addr,
             res.mxc.count, res.mxc.vlvl[res.mxc.count - 1], res.mmcx.addr, res.mmcx.count, res.mm1, votes.floorVlvl);
-    const int rc = o.level == 2 ? v1() : o.level == 3 ? v2() : v3(session);
+    const int rc = bootSession(session);
     return finish(rc ? failedStep() : kStepDone, rc);
   }
 
@@ -256,55 +323,20 @@ class Bringup {
     rep.failedStep = rc ? stepNo : 0;
     if (rc) hw.stage(-stepNo, errorName(rc));
     else hw.stage(kStepDone, "done");
-    summarize();
     return rc;
   }
-  void summarize()
-  {
-    char *s = rep.summary;
-    const unsigned size = sizeof rep.summary;
-    const char *v = rep.level == 2 ? "V1" : rep.level == 3 ? "V2" : rep.level == 4 ? "V3" : "V4";
-    if (rep.error) {
-      snprintf(s, size, "%s FAILED at step %d: %s; cycles %u/%u; writes %u (%u logged)", v, rep.failedStep, errorName(rep.error),
-               rep.cyclesOk, rep.cycles, log.writes, log.logged);
-      return;
-    }
-    if (rep.level == 6)
-      snprintf(s, size, "V5 native core ready: INIT/version %u dma-held %u", unsigned(rep.version), unsigned(dmaHeld));
-    else if (rep.level == 5)
-      snprintf(s, size, "V4 ok: kernel AVC decoded %u checksum PASS close %d teardown %d dma-held %u", v4.decoded, v4.close,
-               teardownRc, unsigned(dmaHeld));
-    else if (rep.level == 4)
-      snprintf(s, size, "V3 ok: firmware %.48s; handshake %llu us; collapse/resume %u/%u; fsr %08x; fw lines %u; writes %u (%u logged)",
-               rep.versionText, (unsigned long long)rep.handshakeUs, rep.resumesOk, opt.resumes, rep.fsr, rep.debugLines, log.writes,
-               log.logged);
-    else
-      snprintf(s, size, "%s ok: %u/%u cycles; on max %llu us, off max %llu us; rpmh requests %u; writes %u (%u logged)", v,
-               rep.cyclesOk, rep.cycles, (unsigned long long)rep.onUsMax, (unsigned long long)rep.offUsMax, votes.requests,
-               log.writes, log.logged);
-  }
-
-  // ------------------------------------------------------------------------------------------------------------ V1 pieces
   int on()
   {
-    hw.note("V9c power-on reason level-%u lifecycle %u already-on %u",opt.level,lifecycleEvent,unsigned(pst.on));
-    const uint64_t t0 = hw.nowUs();
-    const int rc = power.on();
-    const uint64_t us = hw.nowUs() - t0;
-    if (us > rep.onUsMax) rep.onUsMax = us;
-    return rc;
+    if (frameLogging()) hw.note("V9c power-on reason level-6 lifecycle %u already-on %u", lifecycleEvent, unsigned(pst.on));
+    return power.on();
   }
   int off()
   {
-    hw.note("V9c power-off reason level-%u lifecycle %u watchdog %u",opt.level,lifecycleEvent,unsigned(watchdogSeen != 0));
-    const uint64_t t0 = hw.nowUs();
-    const int rc = power.off();
-    const uint64_t us = hw.nowUs() - t0;
-    if (us > rep.offUsMax) rep.offUsMax = us;
-    return rc;
+    if (frameLogging()) hw.note("V9c power-off reason level-6 lifecycle %u watchdog %u", lifecycleEvent, unsigned(watchdogSeen != 0));
+    return power.off();
   }
 
-  // Keep a bounded, safe snapshot beside every V2/V3 failure.  The snapshot is taken before
+  // Keep a bounded, safe snapshot beside SMMU setup failures.  The snapshot is taken before
   // teardown while the domains that are readable are still clocked; early file/SMMU failures
   // explicitly say that no core MMIO was read.
   void failureRaw(int stepNo, int rc)
@@ -339,53 +371,6 @@ class Bringup {
     }
     if (!any && stepNo < kStepSmmuPlan) hw.note("failure raw: no powered core MMIO was read at this stage");
   }
-  // The level 1 survey with the gate open; V1's verdict.
-  const char *readout(bool firmwareExpected)
-  {
-    hw.stage(kStepReadout, "the readout with the gate open");
-    unsigned loads = 0;
-    auto ld = [this](uint64_t pa) { return ops.rd(pa); };
-    const Clocks c = surveyClocks(ld, 1, &loads);
-    const Core r = surveyCore(c, ld, &loads);
-    rep.ctrlStatus = r.ctrlStatus;
-    hw.note("readout: pll0 %s %llu MHz, mvs0 %llu MHz (OPP %d); gdsc mvs0c %08x mvs0 %08x; core version %08x ctrl status %08x power "
-            "status %08x (codec %s) intr mask %08x tz cpu %08x",
-            pllLocked(c.pllMode) ? "locked" : "NOT locked", (unsigned long long)(pllHz(c.pllL, c.pllAlpha) / 1000000),
-            (unsigned long long)(mvs0Hz(c) / 1000000), oppIndex(mvs0Hz(c)), c.mvs0cGdsc, c.mvs0Gdsc, r.hwVersion, r.ctrlStatus,
-            r.powerStatus, (r.powerStatus & kCorePowered) ? "powered" : "collapsed", r.intrMask, r.tzCpuStatus);
-    if (firmwareExpected) return c.codec && r.codecRead ? nullptr : "the codec's gate is closed after the power-on";
-    return poweredVerdict(c, r);
-  }
-
-  int v1()
-  {
-    hw.note("V1: %u power cycle(s) at 240 MHz, %u ms powered each", opt.cycles, opt.holdMs);
-    for (unsigned c = 1; c <= opt.cycles; ++c) {
-      ++rep.cycles;
-      int rc = on();
-      if (rc) {
-        failureRaw(pst.failedStep, rc);
-        return rc;
-      }
-      const char *bad = readout(false);
-      if (opt.stop == kStepReadout) {
-        off();
-        return fail(kStepReadout, kErrStopped);
-      }
-      hw.sleepMs(opt.holdMs);
-      const int offRc = off();
-      if (bad) {
-        hw.note("V1: cycle %u: %s", c, bad);
-        return fail(kStepReadout, kErrReadout);
-      }
-      if (offRc) return fail(kStepOffCheck, offRc);
-      ++rep.cyclesOk;
-      if (c == 1 || c == opt.cycles || c % 5 == 0)
-        hw.note("V1: cycle %u/%u ok (on max %llu us, off max %llu us; %u writes, %u logged)", c, opt.cycles,
-                (unsigned long long)rep.onUsMax, (unsigned long long)rep.offUsMax, log.writes, log.logged);
-    }
-    return kOk;
-  }
   int fail(int stepNo, int rc)
   {
     rep.failedStep = stepNo;
@@ -394,57 +379,40 @@ class Bringup {
     return rc;
   }
 
-  // ----------------------------------------------------------------------------------------------------------------- V2
-  int v2()
-  {
-    hw.note("V2: %u cycle(s): power on, PAS 9 with the pinned file (the boot's addon or the ESP), MP_VIDEO_VAR, %u ms, PAS shutdown, "
-            "power off", opt.cycles, opt.holdMs);
-    for (unsigned c = 1; c <= opt.cycles; ++c) {
-      ++rep.cycles;
-      int rc = on();
-      if (rc) {
-        failureRaw(pst.failedStep, rc);
-        return rc;
-      }
-      rc = firmware.load();
-      if (rc) {
-        failureRaw(firmware.st.failedStep, rc);
-        off();
-        return rc;
-      }
-      const uint32_t status = ops.rd(kIris + kCtrlStatus), tz = ops.rd(kIris + kTzCpuStatus);
-      hw.note("V2: cycle %u: the firmware is authenticated; CTRL_STATUS %08x (no HFI yet), tz cpu status %08x", c, status, tz);
-      hw.sleepMs(opt.holdMs);
-      const int un = firmware.unload();
-      if (un) failureRaw(kStepPasShutdown, un);
-      const int offRc = off();
-      if (un) return fail(kStepPasShutdown, un);
-      if (offRc) {
-        failureRaw(kStepOffCheck, offRc);
-        return fail(kStepOffCheck, offRc);
-      }
-      ++rep.cyclesOk;
-    }
-    return kOk;
-  }
-
-  // ----------------------------------------------------------------------------------------------------------------- V3
   // Domain lifetime: resume a collapsed firmware for PAS shutdown, stop DMA, detach with the c5 dependencies still held,
   // synchronize, then drop power and free memory. A failure retains DMA (and any available dependencies), never reports unloaded.
   // session is the session whose arena is live on this core, when there is one: it is released with the core, or held under quarantine.
+  // This is the release of a healthy core. A failed one is stopped by controlledStop below.
   int teardown(SessionMemory *session = nullptr)
   {
     // A native firmware/session failure is not an ordinary idle transition.
     // Do not touch failed hardware again (including diagnostic MMIO), collapse
     // a NoC with unconfirmed work, or free its DMA on this path.
-    if (opt.level == 6 && (quarantineReason || watchdogSeen || rep.fsr)) {
+    if (quarantineReason || watchdogSeen || rep.fsr) {
       teardownRc = quarantineReason ? quarantineReason : watchdogSeen ? kErrWatchdog : kErrFault;
-      quarantineReason = teardownRc;
+      __atomic_store_n(&quarantineReason, teardownRc, __ATOMIC_RELEASE);
+      if (coreGlobal(teardownRc) && !coreFault) coreFault = teardownRc;
       hw.note("V9c quarantine reason %d watchdog %u fault %08x dma-held %u power-held %u no-cleanup-MMIO 1 reboot-required 1",
               teardownRc,unsigned(watchdogSeen != 0),rep.fsr,unsigned(dmaHeld),unsigned(pst.on));
       phase("native-quarantine",teardownRc);
       if (session && session->arena)
         hw.note("session arena quarantined: %u MiB of VM pages, CPU view and tables held", session->arena.arenaBytes >> 20);
+      // Video multi-session: every other live session's arena is held with it, its pages still mapped: nothing is
+      // unmapped or freed under a possible DMA, and no MMIO is written under a sibling.
+      const unsigned own = session && session->arena ? 1u : 0u;
+      const unsigned others = arenasLive() > own ? arenasLive() - own : 0u;
+      if (others)
+        hw.note("V9c quarantine holds %u more live session arena(s): nothing unmapped, nothing freed, no cleanup MMIO", others);
+      return teardownRc;
+    }
+    // Keep the core and DMA intact when teardown would run under a sibling session.
+    const unsigned held = arenasLive();
+    const unsigned own = session && session->arena ? 1u : 0u;
+    const unsigned legacy = session ? 0u : (held ? 1u : 0u);   // the core's own arena, counted as the caller's
+    if (held > own + legacy) {
+      teardownRc = kErrSmmu;
+      hw.note("V9c teardown deferred: %u live session arena(s); power, routes, DMA and every arena held", held - own - legacy);
+      phase("teardown-deferred",teardownRc);
       return teardownRc;
     }
     phase("release-begin", kOk);
@@ -457,80 +425,157 @@ class Bringup {
       phase("release-resume", un);
     }
     coreTrace("before-teardown");
-    if (opt.level == 6 && watchdogSeen) {
-      quarantineReason = kErrWatchdog;
+    if (watchdogSeen) {
+      quarantine(kErrWatchdog);
       return teardown(session);
     }
-    queueTrace("before-teardown");
-    sfrTrace("before-teardown");
+    if (frameLogging()) queueTrace("before-teardown");
+    if (frameLogging()) sfrTrace("before-teardown");
     if (routed.bank) faultRc = checkFault();
-    if (opt.level == 6 && faultRc) {
-      quarantineReason = faultRc;
+    if (faultRc) {
+      quarantine(faultRc);
       return teardown(session); // the guard above logs without further hardware access
     }
     if (!un && hadPas) {
       if (domainPowerReady()) un = firmware.unload();
       else un = kErrScm;
     }
-    hw.note("V3 teardown PAS %s result %d loaded %u init %u", hadPas ? "performed" : "skipped-never-started", un,
+    if (un || frameLogging()) hw.note("V3 teardown PAS %s result %d loaded %u init %u", hadPas ? "performed" : "skipped-never-started", un,
             unsigned(fst.loaded), unsigned(fst.initDone));
     phase("device-quiesced", un);
-    const bool touched = routed.bank || routed.group[0] || routed.group[1];
+    const bool touched = routed.bank || routed.group[0] || routed.group[1] || pixelRouted.bank || pixelRouted.group[1];
     bool detached = !touched;
     if (!un && touched && domainPowerReady()) {
       hw.stage(kStepSmmuTeardown, "video routes invalid, legal S1 release while power/NoC held");
-      detached = vsmmu::teardown(plan, ops, routed);
-      bankTrace("released");
+      const bool pixelDetached = vsmmu::teardown(pixelPlan, ops, pixelRouted);
+      const bool primaryDetached = vsmmu::teardown(plan, ops, routed);
+      detached = pixelDetached && primaryDetached;
+      if (frameLogging()) bankTrace("released");
     }
     phase("domain-release", detached ? kOk : kErrSmmu);
     // No TLB operation after off(). Do not withdraw the buses after an unconfirmed detach or quiesce.
     if (!un && detached) {
       offRc = off();
-      if (opt.level == 6 && !offRc && pst.offWarnings) offRc = kErrOffCheck;
+      if (!offRc && pst.offWarnings) offRc = kErrOffCheck;
       phase("power-off", offRc);
-      hw.note("V3 teardown power result %d warnings %u rails %u bus %u controller %u codec %u", offRc, pst.offWarnings,
+      if (offRc || frameLogging()) hw.note("V3 teardown power result %d warnings %u rails %u bus %u controller %u codec %u", offRc, pst.offWarnings,
               unsigned(pst.railsUp), unsigned(pst.busOn), unsigned(pst.ctrlGdsc), unsigned(pst.codecGdsc));
       if (!offRc && dmaHeld) {
         if (session && session->arena) {
-          arenaIova.release(session->layout.base, session->arena.arenaBytes);
+          arenaIova.releaseLayout(session->layout);
           hw.arenaFree(session->arena, false);
+          arenaReleased(session->layout.base);
         }
         hw.dmaFree(dma);
         dmaHeld = false;
         mem.uc = nullptr;
+        life.released();
       }
     } else hw.note("V3 teardown dependencies held: PAS %d detached %u power-ready %u", un, unsigned(detached), unsigned(domainPowerReady()));
     phase(dmaHeld ? "DMA-held" : "DMA-freed", dmaHeld ? kErrSmmu : kOk);
     teardownRc = un ? un : !detached ? kErrSmmu : offRc ? offRc : faultRc ? faultRc : watchdogSeen ? kErrWatchdog : kOk;
-    hw.note("V3 teardown result %d PAS %d power %d smmu %u dma-held %u watchdog %u samples %u", teardownRc, un, offRc,
+    if (teardownRc || frameLogging()) hw.note("V3 teardown result %d PAS %d power %d smmu %u dma-held %u watchdog %u samples %u", teardownRc, un, offRc,
             unsigned(detached), unsigned(dmaHeld), unsigned(watchdogSeen != 0), watchdogSamples);
     phase("release-end", teardownRc);
     return teardownRc;
   }
+  // The restart after a failure is adapted from yzddmr6/onepluspad-2pro-macos 0d74c15e (BSD-2-Clause-Patent, Copyright (c) 2026
+  // yzddmr6 and contributors; UPSTREAM lists the changes).
+  // The controlled stop of a core that came up and then failed with `cause`. The caller holds the core-operation lock and
+  // never gives it up in here. The latches stay set from the first line to the proof: they are what keeps opens out and other
+  // sessions fenced meanwhile, and a step that fails simply leaves them. Unlike teardown it takes the failure as given: no
+  // trace MMIO, no fault check, no queue read; the only core registers touched are the power sequence's own, and only while
+  // the power state says they answer.
+  // quiesce(cause) masks and drains the interrupt and fences every session (VideoLifecycle.h fenceOwners); false when the
+  // handler did not leave. Returns kOk only when the stop is proven: then no route reaches the tables, no session's arena is
+  // mapped any more, and each session's memory waits for its own close (releaseStopped).
+  template <class Quiesce> int controlledStop(int cause, Quiesce quiesce)
+  {
+    if (!life.beginStop(cause)) return heldStop(CoreStep::ColdStart, cause);   // never came up, or held already
+    quarantine(cause);
+    if (!coreFault) coreFault = cause;
+    hw.note("V9c controlled stop generation %u cause %d watchdog %u fault %08x live-arenas %u", life.generation, cause,
+            unsigned(watchdogSeen != 0), rep.fsr, arenasLive());
+    if (!quiesce(cause)) return heldStop(CoreStep::Interrupt, kErrHfiTimeout);
+    if (!firstHfi || !fst.loaded || !dmaHeld || !routed.bank) return heldStop(CoreStep::Dependencies, kErrHfi);
+    if (!pst.on) {
+      // Only a domain this driver itself read collapsed may be brought back for the secure shutdown.
+      int rc = pst.offVerified && !pst.railsUp && !pst.busOn ? on() : kErrOffCheck;
+      if (!rc && hw.scmRemoteState(kRemoteStateResume)) rc = kErrScm;
+      if (rc) return heldStop(CoreStep::Resume, rc);
+    }
+    if (!domainPowerReady()) return heldStop(CoreStep::Dependencies, kErrOffCheck);
+    if ((life.pasRc = firmware.unload())) return heldStop(CoreStep::Pas, life.pasRc);
+    // Both routes with power and bus still held. Each is tried, whatever the other gave: a stream that is detached is one less
+    // that could reach memory, and the record names the one that was not.
+    life.pixelRc = vsmmu::teardown(pixelPlan, ops, pixelRouted) ? kOk : kErrSmmu;
+    life.primaryRc = vsmmu::teardown(plan, ops, routed) ? kOk : kErrSmmu;
+    if (life.pixelRc || life.primaryRc) return heldStop(CoreStep::Detach, kErrSmmu);
+    const uint32_t warnings = pst.offWarnings;
+    life.offRc = off();
+    if (!life.offRc && !pst.offVerified) life.offRc = kErrOffCheck;
+    // An idle or low-power handshake that timed out is reported, as on every power-off (a core whose firmware died does not
+    // answer it); the collapsed GDSCs and the dropped votes are the proof.
+    life.offWarnings = pst.offWarnings - warnings;
+    if (life.offRc) return heldStop(CoreStep::PowerOff, life.offRc);
+
+    // Proven: nothing translates or runs. Forget what the failed generation observed and mapped, and only then the latches.
+    for (auto &a : liveArenas) a = {};
+    arenaIova.clear();
+    plan = pixelPlan = vsmmu::Plan{};
+    rep = Report{};
+    firstHfi = residentCollapsed = false;
+    watchdogSeen = 0;
+    life.stopped();
+    hw.note("V9c controlled stop proven generation %u state %s PAS %d pixel %d primary %d off %d warnings %u", life.generation,
+            coreStateName(life.state), life.pasRc, life.pixelRc, life.primaryRc, life.offRc, life.offWarnings);
+    if (!life.mayStart()) {
+      hw.dmaFree(dma);   // no later generation will use the UC region and the tables
+      dmaHeld = false;
+      mem.uc = nullptr;
+      teardownRc = cause;
+      hw.note("V9c quarantine reason %d after a restart without output: memory released, reboot-required 1", cause);
+      return kOk;
+    }
+    teardownRc = coreFault = kOk;
+    __atomic_store_n(&quarantineReason, kOk, __ATOMIC_RELEASE);
+    return kOk;
+  }
+  // A step that is not proven: whatever is still held stays held, for this boot.
+  int heldStop(CoreStep step, int rc)
+  {
+    quarantine(rc);
+    if (life.state != CoreState::Quarantined) {
+      life.hold(step, rc);
+      hw.note("V9c controlled stop held at %s result %d PAS %d pixel %d primary %d", coreStepName(step), rc, life.pasRc,
+              life.pixelRc, life.primaryRc);
+    }
+    if (!teardownRc) teardown();   // the guard: one line and no hardware access
+    return rc;
+  }
+  // A session of a generation that is proven off gives its backing back. Nothing maps it: its table leaves and IOVA runs went
+  // with its generation, and those there now may already be a newer session's, so neither is touched.
+  int releaseStopped(SessionMemory &s)
+  {
+    if (!s.arena) return kOk;
+    if (!life.provenOff(s.generation)) return kErrSmmu;
+    hw.arenaFree(s.arena, true);
+    return kOk;
+  }
   int v3fail(int stepNo, int rc, SessionMemory *session = nullptr)
   {
-    if (opt.level == 6) {
-      quarantineReason = rc;
-      hw.note("V3: %s at step %d: retaining native backing, watchdog %u fault-bits %08x",
-              errorName(rc), stepNo, unsigned(watchdogSeen != 0), rep.fsr);
-    } else {
-      failureRaw(stepNo, rc);
-      coreTrace("failure");
-      queueTrace("failure");
-      bankTrace("failure");
-      sfrTrace("failure");
-      if (routed.bank) checkFault();   // a fault on the video bank says why the firmware did not answer
-      hw.note("V3: %s at step %d: powering everything down", errorName(rc), stepNo);
-    }
+    life.hold(CoreStep::ColdStart, rc);
+    __atomic_store_n(&quarantineReason, rc, __ATOMIC_RELEASE);
+    coreFault = rc;   // a failed cold bring-up: the core never came up for anyone
+    printFwLines(hw);
+    hw.note("V3: %s at step %d: retaining native backing, watchdog %u fault-bits %08x",
+            errorName(rc), stepNo, unsigned(watchdogSeen != 0), rep.fsr);
     hw.note("V3 evidence: first-HFI %s version %u teardown pending; error %d step %d", firstHfi ? "passed" : "not passed",
             unsigned(rep.version), rc, stepNo);
     hw.note("V3 version error %d stage %d received %u (see CTRL/RX/SFR evidence)", rc, stepNo, unsigned(rep.version));
     teardown(session);
     hw.note("V3 outcome first-HFI %s first-error %d stage %d teardown %d dma-held %u", firstHfi ? "PASS" : "FAIL", rc, stepNo,
             teardownRc, unsigned(dmaHeld));
-    if (opt.level == 5)
-      hw.note("V4 outcome first-error %d stage %d decoded 0 checksum FAIL close 0 teardown %d dma-held %u", rc, stepNo,
-              teardownRc, unsigned(dmaHeld));
     return fail(stepNo, rc);
   }
 
@@ -540,25 +585,46 @@ class Bringup {
     failureRaw(stepNo, rc);
     return rc;
   }
+  // Build the layout from this session's codec selection.
   bool prepareLayout(SessionMemory &s)
   {
-    if (encoder) return enc::buildLayout(s.layout, encGeometry);
-    return av1 ? s.layout.initAv1(avcWidth, avcHeight, bitdepth) :
-           vp9 ? s.layout.initVp9(avcWidth, avcHeight, bitdepth) :
-           hevc ? s.layout.initHevc(avcWidth, avcHeight, bitdepth) :
-           avcWidth ? s.layout.init(avcWidth, avcHeight) : s.layout.init();
+    if (s.encoding) return enc::buildLayout(s.layout, *s.encoding);
+    const auto &k = s.selection;
+    s.layout.decoderInputs = k.inputs;
+    s.layout.minDpb = k.minDpb;
+    s.layout.rawSlots = k.rawSlots;
+    return k.av1 ? s.layout.initAv1(k.avcWidth, k.avcHeight, k.bitdepth) :
+           k.vp9 ? s.layout.initVp9(k.avcWidth, k.avcHeight, k.bitdepth) :
+           k.hevc ? s.layout.initHevc(k.avcWidth, k.avcHeight, k.bitdepth) :
+           k.avcWidth ? s.layout.init(k.avcWidth, k.avcHeight) : s.layout.init();
   }
   bool mapArena(const SessionMemory &s)
   {
     const auto &layout = s.layout;
     unsigned mapped = 0;
-    if (!s.arena.arena || s.arena.arenaBytes != layout.arenaBytes() ||
-        !session::buildArena(tables, layout, s.arena.arenaPages, &mapped)) return false;
+    if (!s.arena || s.arena.arenaBytes != layout.backedBytes()) {
+      hw.note("V4 arena map refused: reason %s index %u pa %#llx arena-bytes %u layout-bytes %u", "backing", 0u, 0ull,
+              s.arena ? unsigned(s.arena.arenaBytes) : 0u, unsigned(layout.arenaBytes()));
+      return false;
+    }
+    session::ArenaMapFail why;
+    if (!session::buildArena(tables, layout, s.arena.arenaPages, &mapped, &why, &dma.pixel)) {
+      hw.note("V4 arena map refused: reason %s index %u pa %#llx arena-bytes %u layout-bytes %u", session::ArenaMapFail::name(why.reason),
+              why.index, (unsigned long long)why.pa, unsigned(s.arena.arenaBytes), unsigned(layout.arenaBytes()));
+      if (why.reason == session::ArenaMapFail::Unmanaged)
+        hw.note("managed-check: dram-top %#llx", (unsigned long long)dramTop());
+      return false;
+    }
+    if (!frameLogging()) return true;
     const uint32_t span = layout.arenaBytes();
     hw.note("V4 mapping arena [%08x,%08x) layout %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
-            layout.base, layout.base + span, layout.bytes, mapped, span / 4096 - mapped, tables.pageCount);
+            layout.base, layout.base + layout.runBytes(0), layout.bytes, mapped, span / 4096 - mapped, tables.pageCount);
+    if (layout.split)
+      hw.note("V4 mapping arena run 1 [%08x,%08x): two runs, non-pixel %u MiB then pixel %u MiB (layout offset %u MiB)",
+              layout.base2, layout.base2 + layout.runBytes(1), layout.runBytes(0) >> 20, layout.runBytes(1) >> 20, layout.split >> 20);
     for (unsigned i = 0; i < layout.used; ++i) {
       const session::Buffer &b = layout.buf[i];
+      if (b.surfaceOnly) continue;   // mapped on arm, when the client's pages are wired
       hw.note("V4 mapping type %u index %u port %u capacity %u IOVA [%08x,%08x) PA-first %llx PA-last %llx",
               b.type,b.index,b.port,b.capacity,b.iova(),b.iova()+b.capacity,
               (unsigned long long)s.arena.arenaPages[b.off/4096],
@@ -569,54 +635,87 @@ class Bringup {
   bool prepareSession(SessionMemory &s)
   {
     sessionRefused = true;
+    iovaRefused = false;
     if (!prepareLayout(s)) return false;
+    return leaseLayout(s);
+  }
+  // The cold core allocates its tables before choosing the aperture. Reserve the IOVA
+  // runs before asking for session backing, and keep resident tables on a refusal.
+  bool leaseLayout(SessionMemory &s)
+  {
+    sessionRefused = true;
+    iovaRefused = false;
     auto &layout = s.layout;
-    const uint32_t bytes = layout.arenaBytes();
-    const uint32_t base = arenaIova.take(bytes);
-    if (!base) return false;
-    if (!layout.place(base)) {
-      arenaIova.release(base, bytes);
-      return false;
-    }
+    const bool newCore = !dmaHeld;
     dma.session = true;
-    for (unsigned attempt = 0; attempt < 2; ++attempt) {
-      const bool newCore = !dmaHeld;
-      if (newCore) dmaHeld = hw.dmaAlloc(dma);
-      if (dmaHeld && hw.arenaAlloc(s.arena, dma, bytes)) {
-        sessionRefused = false;
-        return true;
-      }
-      if (newCore && dmaHeld) {
-        hw.dmaFree(dma);
-        dmaHeld = false;
-      }
-      if (!attempt) hw.reclaimArenaMemory();
+    bool reclaimed = false;
+    if (newCore && !(dmaHeld = hw.dmaAlloc(dma))) {
+      hw.reclaimArenaMemory(layout.backedBytes());
+      reclaimed = true;
+      if (!(dmaHeld = hw.dmaAlloc(dma))) return false;
     }
-    arenaIova.release(base, bytes);
+    arenaIova.tables(dma.tablePages);
+    if (!dma.pixel.cpu || layout.splitBanks(!s.arena.copyOut && !s.encoding)) {
+      if (arenaIova.placeLayout(layout)) {
+        const uint32_t bytes = layout.backedBytes();
+        bool allocated = hw.arenaAlloc(s.arena, dma, bytes, layout);
+        if (!allocated && !reclaimed) {
+          hw.reclaimArenaMemory(bytes);
+          allocated = hw.arenaAlloc(s.arena, dma, bytes, layout);
+        }
+        if (allocated) {
+          sessionRefused = false;
+          s.generation = life.generation;
+          arenaLeased(s);
+          return true;
+        }
+        arenaIova.releaseLayout(layout);
+      } else {
+        iovaRefused = true;
+        hw.noteRefusedIova(layout.arenaBytes());
+      }
+    }
+    if (newCore) {
+      hw.dmaFree(dma);
+      dmaHeld = false;
+    }
     return false;
+  }
+  bool syncArena(const session::Layout &layout)
+  {
+    hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
+    if (layout.pixelBank) hw.cleanToPoc(dma.pixel.cpu, dma.pixel.pageCount * 4096);
+    if (!vsmmu::tlbSync(ops, plan.cb())) return false;
+    if (layout.pixelBank && !vsmmu::tlbSync(ops, pixelPlan.cb())) return false;
+    return vsmmu::globalSync(ops);
   }
   // Call only after CLOSE has fenced firmware DMA and all RAW loans are
   // returned. Keep the backing if translations could still reach it.
   int retireArena(SessionMemory &s)
   {
     auto &layout = s.layout;
-    if (!s.arena.arena) return kOk;
-    if (quarantineReason || watchdogSeen || rep.fsr || !routed.bank || !domainPowerReady())
+    if (!s.arena) return kOk;
+    if (s.generation != life.generation) return kErrSmmu;   // its leaves and IOVA runs are not in these tables
+    // The core's own faults hold every arena (fault bits, the watchdog, a core-global failure). A sibling's session-local error
+    // does not: its latch refuses new opens, and this healthy session's pages go exactly as with one session.
+    if (coreFault || watchdogSeen || rep.fsr || !routed.bank || !domainPowerReady())
       return kErrSmmu;
-    if (!session::unmapArena(tables, layout.base, s.arena.arenaBytes))
+    if ((layout.pixelBank && !pixelRouted.bank) || !session::unmapLayout(tables, layout, &dma.pixel))
       return kErrSmmu;
-    hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
-    if (!vsmmu::tlbSync(ops, plan.cb()) || !vsmmu::globalSync(ops)) return kErrSmmu;
+    if (!syncArena(layout)) return kErrSmmu;
     if (const int rc = checkFault()) return rc;
-    if (!arenaIova.release(layout.base, s.arena.arenaBytes)) return kErrSmmu;
+    if (!arenaIova.releaseLayout(layout)) return kErrSmmu;
     hw.arenaFree(s.arena, true);
+    arenaReleased(layout.base);
     return kOk;
   }
   int prepareResidentSession(SessionMemory &s)
   {
     sessionRefused = false;
-    if (opt.level != 6 || !firstHfi || !fst.loaded || !dmaHeld || !domainPowerReady()) return kErrHfi;
-    if (s.arena.arena) return kErrSmmu;
+    if (!firstHfi || !fst.loaded || !dmaHeld) return kErrHfi;
+    if (const int rc = resumeResident()) return rc;
+    if (!domainPowerReady()) return kErrHfi;
+    if (s.arena) return kErrSmmu;
     if (!prepareSession(s)) return kErrNoMemory;
     watchdogSeen |= ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
     ++watchdogSamples;
@@ -625,19 +724,28 @@ class Bringup {
     // The previous CLOSE ack fences arena DMA. Keep the live UC/queues
     // intact and synchronize changed arena leaves before the next OPEN.
     if (!mapArena(s)) return kErrSmmu;
-    hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
-    if (!vsmmu::tlbSync(ops, plan.cb()) || !vsmmu::globalSync(ops)) return kErrSmmu;
+    if (!syncArena(s.layout)) return kErrSmmu;
     return checkFault();
   }
-  int smmuSetup(SessionMemory *session = nullptr)
+  int smmuPlan(bool wantPixel)
   {
-    hw.stage(kStepSmmuPlan, "SMMU: two free groups and a free bank for 0x1940/0x1947");
-    plan = vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); });
-    hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
+    hw.stage(kStepSmmuPlan, "SMMU: two free groups and context banks for 0x1940/0x1947");
+    pixelPlan = vsmmu::Plan{};
+    plan = vsmmu::plan([this](uint32_t off) { return ops.rd(kSmmu + off); },
+                       [this](const char *line) { if (frameLogging()) hw.note("%s", line); }, wantPixel ? &pixelPlan : nullptr);
+    if (plan.error || frameLogging()) hw.note("smmu: idr0 %08x idr1 %08x idr2 %08x scr0 %08x: %u groups (%u free), %u banks; groups %d/%d bank %d PASize %u%s%s", plan.idr0,
             plan.idr1, plan.idr2, plan.scr0, plan.groups, plan.freeGroups, plan.banks, int(plan.group[0]), int(plan.group[1]),
             int(plan.bank), plan.pasize, plan.error ? ": " : "", plan.error ? plan.error : "");
     if (plan.error) return smmuFail(kStepSmmuPlan, kErrSmmu);
-    bankTrace("planned");
+    dma.wantPixel = pixelPlan.bank != ~0u;
+    if (wantPixel && !dma.wantPixel) hw.note("smmu: no spare pixel context bank; both streams share the primary bank");
+    if (frameLogging()) bankTrace("planned");
+    return kOk;
+  }
+  int smmuSetup(SessionMemory *session = nullptr)
+  {
+    if (plan.bank == ~0u)
+      if (const int rc = smmuPlan(false)) return rc;
     hw.stage(kStepSmmuTables, "the UC region's memory and our table");
     if (!dmaHeld) {
       if (!hw.dmaAlloc(dma)) return smmuFail(kStepSmmuTables, kErrNoMemory);
@@ -645,13 +753,21 @@ class Bringup {
     }
     tables.cpu = dma.tables;
     tables.pa = dma.tablesPa;
-    tables.pageCount = dma.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages;
-    if (!vsmmu::build(tables, dma.pages, vsmmu::kUcPages, dma.scratch)) {
-      hw.note("smmu: a page of the UC region or the table is not a 4 KiB page of XNU's RAM");
+    tables.pageCount = dma.tablePages;
+    vsmmu::BuildFail buildWhy;
+    if (!vsmmu::build(tables, dma.pages, vsmmu::kUcPages, dma.scratch, &buildWhy)) {
+      hw.note("smmu: a page of the UC region or the table is not a 4 KiB page of XNU's RAM: reason %s index %u pa %#llx top %#llx",
+              vsmmu::buildFailName(buildWhy.reason), buildWhy.index, (unsigned long long)buildWhy.pa,
+              (unsigned long long)buildWhy.top);
       return smmuFail(kStepSmmuTables, kErrSmmu);
+    }
+    if (dma.pixel.cpu) {
+      if (!vsmmu::build(dma.pixel, nullptr, 0, 0)) return smmuFail(kStepSmmuTables, kErrSmmu);
+      plan.streamMask = 1;
     }
     if (session && !mapArena(*session)) return smmuFail(kStepSmmuTables, kErrSmmu);
     hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
+    if (dma.pixel.cpu) hw.cleanToPoc(dma.pixel.cpu, dma.pixel.pageCount * 4096);
     for (unsigned i = 0; i < vsmmu::kWindowPages; ++i) {   // the self-check: every page of the window as the SMMU will walk it
       const uint64_t want = i < vsmmu::kUcPages ? dma.pages[i] : dma.scratch;
       if (vsmmu::walk(tables, kIovaBase + 4096 * i + 0x10) != want + 0x10) {
@@ -659,19 +775,19 @@ class Bringup {
         return smmuFail(kStepSmmuTables, kErrSmmu);
       }
     }
-    hw.note("smmu: table at %#llx maps IOVA %#x + %#x (%u pages of the UC region, the rest on scratch %#llx)",
+    if (frameLogging()) hw.note("smmu: table at %#llx maps IOVA %#x + %#x (%u pages of the UC region, the rest on scratch %#llx)",
             (unsigned long long)tables.pa, kIovaBase, kUcRegionBytes, vsmmu::kUcPages, (unsigned long long)dma.scratch);
-    hw.note("V3 memory: walk %u/%u ok UC physical first %#llx last %#llx table [%#llx,%#llx) scratch %#llx alias [%#x,%#x)",
+    if (frameLogging()) hw.note("V3 memory: walk %u/%u ok UC physical first %#llx last %#llx table [%#llx,%#llx) scratch %#llx alias [%#x,%#x)",
             vsmmu::kWindowPages, vsmmu::kWindowPages, (unsigned long long)dma.pages[0],
             (unsigned long long)dma.pages[vsmmu::kUcPages - 1], (unsigned long long)tables.pa,
             (unsigned long long)(tables.pa + vsmmu::kTablePages * 4096), (unsigned long long)dma.scratch,
             kIovaBase + kUcBytes, kIovaBase + kUcRegionBytes);
-    if (opt.stop == kStepSmmuTables) return smmuFail(kStepSmmuTables, kErrStopped);
     hw.stage(kStepQueues, "the queue table, three queues and the SFR");
     mem.uc = dma.uc;
     mem.iova = kIovaBase;
     hfi::initQueues(mem);
     hw.barrier();
+    if (!frameLogging()) return kOk;
     hw.note("V3 layout: version %u table %u qhdr0 %u qhdr-size %u queues %u active %u cookie %08x%08x name iris-hfi-queues",
             mem.ld(hfi::kTblVersion), mem.ld(hfi::kTblSize), mem.ld(hfi::kTblQhdr0Offset), mem.ld(hfi::kTblQhdrSize),
             mem.ld(hfi::kTblNumQ), mem.ld(hfi::kTblNumActiveQ), mem.ld(hfi::kTblDeviceAddr + 4), mem.ld(hfi::kTblDeviceAddr));
@@ -692,14 +808,21 @@ class Bringup {
   {
     if (!domainPowerReady()) return smmuFail(kStepSmmuRoute, kErrSmmu);
     hw.stage(kStepSmmuRoute, "SMMU: the bank, then the two streams through it");
-    bankTrace("before-apply");
+    if (frameLogging()) bankTrace("before-apply");
     if (const char *why = vsmmu::apply(plan, tables.pa, ops, routed)) {
       hw.note("smmu: %s", why);
       return smmuFail(kStepSmmuRoute, kErrSmmu);
     }
-    bankTrace("applied");
+    if (dma.pixel.cpu) {
+      if (const char *why = vsmmu::apply(pixelPlan, dma.pixel.pa, ops, pixelRouted)) {
+        hw.note("smmu: pixel context setup failed: %s", why);
+        return smmuFail(kStepSmmuRoute, kErrSmmu);
+      }
+      if (frameLogging()) hw.note("smmu: SID %04x bank %u, SID %04x pixel bank %u", unsigned(kStreamFirst), plan.bank,
+              unsigned(kStreamSecond), pixelPlan.bank);
+    }
+    if (frameLogging()) bankTrace("applied");
     if (checkFault()) return smmuFail(kStepSmmuRoute, kErrFault);
-    if (opt.stop == kStepSmmuRoute) return smmuFail(kStepSmmuRoute, kErrStopped);
     phase("routes-effective", kOk);
     return kOk;
   }
@@ -708,18 +831,16 @@ class Bringup {
   {
     ops.wr(kIris + kCpuIcSoftInt, kSoftIntH2a, "IC_SOFTINT: doorbell");
     ++doorbells;
-    if (opt.level != 6) hw.note("V3 doorbell %u tx %u cmd read %u write %u", doorbells, txEvents,
-            mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead), mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQWrite));
   }
   int send(uint32_t bytes, const char *what)
   {
     const unsigned seq = ++txEvents;
     const uint32_t h = hfi::qhdr(hfi::kCmdq);
-    const bool trace = opt.level != 6 || frameLogging();
+    const bool trace = frameLogging();
     const uint32_t beforeR = trace ? mem.ld(h + hfi::kQRead) : 0, beforeW = trace ? mem.ld(h + hfi::kQWrite) : 0;
     if (trace) packetTrace("TX", seq, tx, bytes);
     const int rc = hfi::write(mem, hfi::kCmdq, tx, bytes, [this] { hw.barrier(); });
-    if (opt.level != 6 || rc) {
+    if (rc) {
       if (!trace) packetTrace("TX", seq, tx, bytes);
       hw.note("hfi: %s: %u bytes, header %u, %u packet(s)%s", what, bytes, tx[2], tx[7], rc ? ": the command queue has no room" : "");
       if (!trace) hw.note("V3 TX %u %s result %d cmd read %u write %u", seq, what, rc, mem.ld(h + hfi::kQRead), mem.ld(h + hfi::kQWrite));
@@ -732,17 +853,19 @@ class Bringup {
   void drainDebug()
   {
     uint32_t bytes = 0;
-    char line[120];
+    char line[kFwLineBytes];
     for (unsigned n = 0; n < 64; ++n) {
       ++dbgChecks;
       const int rc = hfi::read(mem, hfi::kDbgq, rx, sizeof rx, &bytes, [this] { hw.barrier(); });
       if (rc == 1) return;
-      const bool trace = opt.level != 6 || frameLogging() || (bytes >= 8 && (rx[1] & 0x18)); // HFI ERROR/FATAL
-      const bool valid = !rc && hfi::validDebugText(rx, bytes);
+      const bool trace = frameLogging() || (bytes >= 8 && (rx[1] & 0x18)); // HFI ERROR/FATAL
+      const bool valid = !rc && hfi::debugText(rx, bytes, line, sizeof line);
       if (!valid || trace) hw.note("V3 DBG read result %d bytes %u size %u level %08x", rc, bytes, bytes >= 4 ? rx[0] : 0, bytes >= 8 ? rx[1] : 0);
       if (!valid) { ++dbgErrors; continue; }
       ++rep.debugLines;
-      if (trace && (rep.debugLines <= 32 || rep.debugLines % 64 == 0) && hfi::debugText(rx, bytes, line, sizeof line)) hw.note("fw: %s", line);
+      char *kept = fwLines[fwLineCount++ % kFwLines];
+      for (unsigned i = 0; i < kFwLineBytes && (kept[i] = line[i]); ++i) {}
+      if (trace) hw.note("fw: %s", line);
     }
   }
   // Keep partial INIT/version evidence even when the other answer never arrives.
@@ -762,9 +885,10 @@ class Bringup {
         if (rc == 1) break;
         if (!seenReply) {
           seenReply = true;
-          hw.note("V3 RX first elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
+          if (frameLogging()) hw.note("V3 RX first elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
         }
-        hw.note("V3 RX %u result %d bytes %u msg read %u->%u write %u->%u", ++rxEvents, rc, bytes, beforeR,
+        ++rxEvents;
+        if (rc || frameLogging()) hw.note("V3 RX %u result %d bytes %u msg read %u->%u write %u->%u", rxEvents, rc, bytes, beforeR,
                 mem.ld(h + hfi::kQRead), beforeW, mem.ld(h + hfi::kQWrite));
         if (rc == -2) { ++msgDrops; continue; }
         if (!rc) packetTrace("RX", rxEvents, rx, bytes);
@@ -775,11 +899,11 @@ class Bringup {
         }
         if (r.initDone && !seenInit) {
           seenInit = true;
-          hw.note("V3 INIT success elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
+          if (frameLogging()) hw.note("V3 INIT success elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
         }
         if (r.version && !seenVersion) {
           seenVersion = true;
-          hw.note("V3 version received elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
+          if (frameLogging()) hw.note("V3 version received elapsed %llu us", (unsigned long long)(hw.nowUs() - start));
           noteVersion(r);
         }
       }
@@ -800,14 +924,14 @@ class Bringup {
       if (hw.nowUs() - start >= uint64_t(ms) * 1000) break;
       hw.sleepMs(1);
     }
-    hw.note("V3 wait result %d elapsed %llu us checks %u init %u init-failed %u version %u headers %u packets %u session %u malformed %u drops %u",
+    if (result || frameLogging()) hw.note("V3 wait result %d elapsed %llu us checks %u init %u init-failed %u version %u headers %u packets %u session %u malformed %u drops %u",
             result, (unsigned long long)(hw.nowUs() - start), checks, unsigned(r.initDone), unsigned(r.initFailed), unsigned(r.version),
             r.headers, r.packets, r.sessionHeaders, r.malformed, msgDrops);
-    hw.note("V3 DBG summary checks %u lines %u errors %u watchdog %u samples %u", dbgChecks, rep.debugLines, dbgErrors,
+    if (dbgErrors || watchdogSeen || frameLogging()) hw.note("V3 DBG summary checks %u lines %u errors %u watchdog %u samples %u", dbgChecks, rep.debugLines, dbgErrors,
             unsigned(watchdogSeen != 0), watchdogSamples);
-    queueTrace("after-wait");
-    coreTrace("after-wait");
-    sfrTrace("after-wait");
+    if (result || frameLogging()) queueTrace("after-wait");
+    coreTrace("after-wait", result != 0);
+    if (result || frameLogging()) sfrTrace("after-wait");
     return result;
   }
   void noteVersion(const hfi::Reply &r)
@@ -820,44 +944,56 @@ class Bringup {
     while (n && rep.versionText[n - 1] == ' ') --n;
     rep.versionText[n] = 0;
     rep.version = true;
-    hw.note("hfi: firmware version: %s", rep.versionText);
+    if (frameLogging()) hw.note("hfi: firmware version: %s", rep.versionText);
   }
-  int checkFault()
+  void checkBankFault(const vsmmu::Plan &bank, uint32_t &seen, bool pixel, bool verbose, uint32_t sid)
   {
-    const vsmmu::Fault f = vsmmu::fault(plan, ops);
-    rep.fsr |= f.fsr & vsmmu::kFsrFaults;
-    hw.note("V3 fault snapshot bank %u raw %08x fault-bits %08x format %u valid %u far %08x%08x fsynr0 %08x", plan.bank, f.fsr,
+    if (!verbose && !(ops.rd(kSmmu + bank.cb() + vsmmu::kFsr) & vsmmu::kFsrFaults & ~seen)) return;
+    const vsmmu::Fault f = vsmmu::fault(bank, ops);
+    const uint32_t bits = f.fsr & vsmmu::kFsrFaults;
+    seen |= bits;
+    rep.fsr |= bits;
+    if (!bits) return;
+    hw.note("V3 fault snapshot bank %u raw %08x fault-bits %08x format %u valid %u far %08x%08x fsynr0 %08x", bank.bank, f.fsr,
             f.fsr & vsmmu::kFsrFaults, (f.fsr >> 9) & 3, unsigned((f.fsr & vsmmu::kFsrFaults) != 0), f.farHi, f.farLo, f.fsynr0);
     hw.note("V3 fault syndrome %s CBFRSYNRA %08x SID %04x (FSYNR0 is not SID)", (f.fsr & vsmmu::kFsrFaults) ? "valid" : "stale",
             f.cbfrsynra, f.cbfrsynra & 0xffffu);
-    if (!(f.fsr & vsmmu::kFsrFaults)) return kOk;
-    hw.note("smmu: FAULT on the video bank: fsr %08x far %08x%08x fsynr0 %08x", f.fsr, f.farHi, f.farLo, f.fsynr0);
-    return kErrFault;
+    hw.note("smmu: FAULT on video bank %u seen by session %08x: fsr %08x far %08x%08x fsynr0 %08x",
+            bank.bank, sid, f.fsr, f.farHi, f.farLo, f.fsynr0);
+    faultArenaNote((uint64_t(f.farHi) << 32) | f.farLo, pixel);
+  }
+  int checkFault(bool verbose = true, uint32_t sid = 0)
+  {
+    checkBankFault(plan, rep.primaryFsr, false, verbose, sid);
+    if (pixelRouted.bank) checkBankFault(pixelPlan, rep.pixelFsr, true, verbose, sid);
+    return rep.fsr ? kErrFault : kOk;
   }
   // The boot words and hardware mode (iris_core_init / iris_hfi_pm_resume after the power-on).
   int bootCore()
   {
     hw.stage(kStepBoot, "the boot words: UC region, queue table, SFR, SPARE_0, CTRL_INIT");
     coreTrace("before-CTRL_INIT");
-    if (opt.level == 6 && watchdogSeen) return kErrWatchdog;
+    if (watchdogSeen) return kErrWatchdog;
     uint32_t status = 0;
     const int rc = hfi::boot(ops, kIovaBase, &status);
     hw.stage(kStepCtrlStatus, "CTRL_STATUS");
     rep.ctrlStatus = status;
-    hw.note("hfi: CTRL_STATUS %08x: %s", status,
+    if (rc || frameLogging()) hw.note("hfi: CTRL_STATUS %08x: %s", status,
             rc == kOk ? "init done"
             : (status & kCtrlStatusErrorMask) == kCtrlStatusErrorUcRegion ? "error 0x4: the UC region is refused"
             : status ? "nonzero status failed the init/error rule" : "no answer in the bounded 100 ms poll");
-    coreTrace("after-CTRL_STATUS");
-    if (opt.level == 6 && watchdogSeen) return kErrWatchdog;
+    coreTrace("after-CTRL_STATUS", rc != 0);
+    if (watchdogSeen) return kErrWatchdog;
     if (rc) return rc;
     hw.stage(kStepHwMode, "MVS0 GDSC to hardware mode");
     power.hardwareMode();
     const uint32_t gdsc = ops.rd(kVideoCc + kCcMvs0Gdsc);
-    hw.note("V3 hardware-mode result %u mvs0-gdsc %08x", unsigned((gdsc & kGdscHwControl) != 0), gdsc);
+    if (!(gdsc & kGdscHwControl) || frameLogging()) hw.note("V3 hardware-mode result %u mvs0-gdsc %08x", unsigned((gdsc & kGdscHwControl) != 0), gdsc);
     if (!(gdsc & kGdscHwControl)) return kErrGdsc;
     return checkFault();
   }
+  // The system sleep's collapse and resume come from yzddmr6/onepluspad-2pro-macos 0be515d5 (drivers/soc/video/VideoBringup.h,
+  // BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and contributors; UPSTREAM lists the changes).
   // iris_vpu_prepare_pc + SET_REMOTE_STATE(0) + the power-off: the firmware stays.
   int collapse()
   {
@@ -866,7 +1002,6 @@ class Bringup {
     for (unsigned attempt = 0; attempt < 10 && !ready; ++attempt) {
       const uint32_t s = ops.rd(kIris + kCtrlStatus);
       const uint32_t wfi = ops.rd(kIris + kTzCpuStatus) & 1u;
-      hw.note("V3 PC attempt %u ctrl %08x PC_READY %u WFI %u", attempt + 1, s, unsigned((s & kCtrlStatusPcReady) != 0), wfi);
       if (s & kCtrlStatusPcReady) {
         ready = true;
         break;
@@ -882,158 +1017,115 @@ class Bringup {
       const bool pc = ops.poll(kIris + kCtrlStatus, kCtrlStatusPcReady, kCtrlStatusPcReady, kPcPollUs, kPcStepUs, &ctrl);
       const bool asleep = pc && ops.poll(kIris + kTzCpuStatus, 1, 1, kPcPollUs, kPcStepUs, &tz);
       ready = pc && asleep;
-      hw.note("V3 PC poll result %u PC_READY %u WFI %u ctrl %08x tz %08x elapsed %llu us", unsigned(ready), unsigned(pc),
-              unsigned(asleep), ctrl, tz, (unsigned long long)(hw.nowUs() - start));
-      if (!ready) break;
+      if (!ready) {   // the register values are the evidence of kErrPc
+        hw.note("hfi: no power collapse: PC_READY %u WFI %u ctrl %08x tz %08x elapsed %llu us", unsigned(pc), unsigned(asleep),
+                ctrl, tz, (unsigned long long)(hw.nowUs() - start));
+        break;
+      }
     }
     if (!ready) return kErrPc;
-    coreTrace("PC-ready");
-    queueTrace("PC-ready");
+    coreTrace("PC-ready");   // samples the watchdog bit
     if (const int rc = checkFault()) return rc;
     if (watchdogSeen) return kErrWatchdog;
-    if (opt.stop == kStepPcPrep) return kErrStopped;
     hw.stage(kStepRemoteSuspend, "SET_REMOTE_STATE(0, 0)");
     if (hw.scmRemoteState(kRemoteStateSuspend)) return kErrScm;
     hw.stage(kStepCollapsed, "power off (the firmware stays in the carveout)");
-    const int rc = off();
-    if (rc) return rc;
+    if (const int rc = off()) return rc;
     ++rep.collapses;
-    hw.note("V3: collapsed after %u ms idle (collapse %u); the firmware kept", opt.idleMs, rep.collapses);
-    return checkFault();
+    return kOk;
   }
-  // iris_hfi_pm_resume: on, SET_REMOTE_STATE(1), the boot words, hardware mode, interframe power collapse; then a version ping.
-  int resume(bool ping)
+  // iris_hfi_pm_resume: on, SET_REMOTE_STATE(1), the boot words, hardware mode, interframe power collapse.
+  int resume()
   {
-    hw.note("V3 resume begin cycle %u ping %u", rep.resumesOk + 1, unsigned(ping));
-    queueTrace("before-resume");
     hw.stage(kStepResume, "resume: power on");
-    int rc = on();
-    if (rc) return rc;
+    if (const int rc = on()) return rc;
     hw.stage(kStepRemoteResume, "SET_REMOTE_STATE(1, 0)");
     if (hw.scmRemoteState(kRemoteStateResume)) return kErrScm;
     hw.stage(kStepReboot, "the boot words again (no PAS: the firmware stayed)");
-    if ((rc = bootCore())) return rc;
-    if ((rc = send(hfi::interframePowerCollapse(tx, ids), "INTRA_FRAME_POWER_COLLAPSE"))) return rc;
-    if (!ping) return kOk;
-    hw.stage(kStepPing, "IMAGE_VERSION as a ping");
-    if ((rc = send(hfi::imageVersion(tx, ids), "IMAGE_VERSION"))) return rc;
-    hfi::Reply r;
-    if ((rc = waitFor(false, true, r, kHfiResponseMs))) return rc;
-    if ((rc = checkFault())) return rc;
-    hw.note("V3 resume ping PASS cycle %u version %u", rep.resumesOk + 1, unsigned(r.version));
+    if (const int rc = bootCore()) return rc;
+    return send(hfi::interframePowerCollapse(tx, ids), "INTRA_FRAME_POWER_COLLAPSE");
+  }
+  // kErrPc: the firmware is busy and the core was left as it was (Linux -EAGAIN). Any other error is the core's failure, and
+  // the caller stops it (controlledStop).
+  int suspendResident()
+  {
+    if (!firstHfi || !fst.loaded || residentCollapsed || quarantineReason || !life.serves(life.generation)) return kOk;
+    const int rc = collapse();
+    residentCollapsed = rc == kOk;
+    return rc;
+  }
+  int resumeResident()
+  {
+    if (!residentCollapsed) return kOk;
+    int rc = resume();
+    if (!rc) {
+      // No translation of before the collapse survives in either context bank.
+      hw.barrier();
+      if (!vsmmu::tlbSync(ops, plan.cb()) || (pixelRouted.bank && !vsmmu::tlbSync(ops, pixelPlan.cb()))) rc = kErrSmmu;
+    }
+    if (rc) {   // the core's failure, whoever asked for it first
+      quarantine(rc);
+      if (!coreFault) coreFault = rc;
+      return rc;
+    }
+    residentCollapsed = false;
     return kOk;
   }
-  void waitIdle()
+  int bootSession(SessionMemory &session)
   {
-    hw.stage(kStepIdle, "idle: the collapse delay after the last activity");
-    idle.touch(hw.nowUs());
-    for (uint64_t left; (left = idle.leftUs(hw.nowUs())) > 0;) {
-      const uint64_t ms = (left + 999) / 1000;
-      hw.sleepMs(uint32_t(ms > 100 ? 100 : ms));
+    sessionRefused = iovaRefused = false;
+    if (!life.mayStart()) {
+      sessionRefused = true;
+      return quarantineReason ? quarantineReason : kErrHfi;
     }
-  }
-
-  // session is the session being opened on this core: required from level 5 (V4's own transaction, V5's native sessions).
-  int v3(SessionMemory *session)
-  {
-    if (opt.level >= 5 && !prepareSession(*session)) {
+    if (const int rc = smmuPlan(true)) return v3fail(kStepSmmuPlan, rc, &session);
+    // After a stop the UC region and the tables are still here and serve again. Not when they were made for two banks and this
+    // plan found only one: smmuSetup takes the pixel table's presence as the two-bank arrangement.
+    if (dmaHeld && dma.pixel.cpu && !dma.wantPixel) {
+      hw.dmaFree(dma);
+      dmaHeld = false;
+      mem.uc = nullptr;
+    }
+    if (!prepareSession(session)) {
       rep.failedStep = kStepSmmuTables;
       return kErrNoMemory;
     }
-    if (opt.level == 5) hw.note("V4 image contract vid-v4a: same-bank one-AU bounded kernel self-test");
-    hw.note("V3: prepare UC, power on, SMMU bank/routes, PAS 9, HFI boot and handshake; collapse after %u ms idle; %u resume(s)%s", opt.idleMs,
-            opt.resumes, opt.unload ? "; then unload" : "");
-    hw.note("V3 evidence contract vid-v3b: S1 lifecycle; c5 power/PAS and HFI unchanged");
+    if (frameLogging()) hw.note("V3 evidence contract vid-v3b: S1 lifecycle; c5 power/PAS and HFI unchanged");
     power.traceOff = true;
-    ops.traceSmmu = true;
-    ++rep.cycles;
-    int rc = smmuSetup(session);
+    int rc = smmuSetup(&session);
     phase("memory-prepared", rc);
-    if (rc) return v3fail(rep.failedStep, rc, session);
+    if (rc) return v3fail(rep.failedStep, rc, &session);
     rc = on();
     phase("power-on", rc);
-    powerTrace();
-    if (rc) return v3fail(pst.failedStep, rc, session);
+    if (rc || frameLogging()) powerTrace();
+    if (rc) return v3fail(pst.failedStep, rc, &session);
     coreTrace("after-power");
-    if (opt.level == 6 && watchdogSeen) return v3fail(kStepBoot, kErrWatchdog, session);
+    if (watchdogSeen) return v3fail(kStepBoot, kErrWatchdog, &session);
     rc = smmuApply();
     phase("S1-apply", rc);
-    if (rc) return v3fail(rep.failedStep, rc, session);
+    if (rc) return v3fail(rep.failedStep, rc, &session);
     if ((rc = firmware.load())) return v3fail(fst.failedStep, rc);
     coreTrace("after-PAS");
-    if (opt.level == 6 && watchdogSeen) return v3fail(kStepBoot, kErrWatchdog, session);
-    if ((rc = bootCore())) return v3fail(kStepCtrlStatus, rc, session);
-    if (opt.stop == kStepHwMode) return v3fail(kStepHwMode, kErrStopped, session);
+    if (watchdogSeen) return v3fail(kStepBoot, kErrWatchdog, &session);
+    if ((rc = bootCore())) return v3fail(kStepCtrlStatus, rc, &session);
     hw.stage(kStepHfiSend, "SYS_INIT, IMAGE_VERSION, INTRA_FRAME_POWER_COLLAPSE");
     const uint64_t t0 = hw.nowUs();
     if ((rc = send(hfi::sysInit(tx, ids), "SYS_INIT (+7 UBWC properties)")) || (rc = send(hfi::imageVersion(tx, ids), "IMAGE_VERSION")) ||
         (rc = send(hfi::interframePowerCollapse(tx, ids), "INTRA_FRAME_POWER_COLLAPSE")))
-      return v3fail(kStepHfiSend, rc, session);
+      return v3fail(kStepHfiSend, rc, &session);
     hw.stage(kStepHfiWait, "the answers (1 s)");
     hfi::Reply r;
-    if ((rc = waitFor(true, true, r, kHfiResponseMs))) return v3fail(kStepHfiWait, rc, session);
+    if ((rc = waitFor(true, true, r, kHfiResponseMs))) return v3fail(kStepHfiWait, rc, &session);
     rep.handshakeUs = hw.nowUs() - t0;
-    hw.note("hfi: INIT answered with success after %llu us (%u messages, %u packets)", (unsigned long long)rep.handshakeUs, r.headers,
+    if (frameLogging()) hw.note("hfi: INIT answered with success after %llu us (%u messages, %u packets)", (unsigned long long)rep.handshakeUs, r.headers,
             r.packets);
-    if ((rc = checkFault())) return v3fail(kStepHfiWait, rc, session);
-    if (opt.stop == kStepHfiWait) return v3fail(kStepHfiWait, kErrStopped, session);
+    if ((rc = checkFault())) return v3fail(kStepHfiWait, rc, &session);
     firstHfi = true;
-    hw.note("V3 first-HFI PASS: INIT success version received cmd-consumed %u doorbells %u fsr %08x watchdog %u",
+    life.started();
+    if (frameLogging()) hw.note("V3 first-HFI PASS: INIT success version received cmd-consumed %u doorbells %u fsr %08x watchdog %u",
             mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead), doorbells, rep.fsr, unsigned(watchdogSeen != 0));
-    if (opt.level == 6) {
-      hw.note("V5 native core ready INIT/version 1 exclusive 1 no-autonomous-ETB 1");
-      return kOk;
-    }
-    if (opt.level == 5) {
-      // V4's own transaction reads its session's arena (the core has none).
-      session::SelfTest<Bringup<Hw>> test(*this, session->layout);
-      test.backing = &session->arena;
-      rc = test.run();
-      int outerStep = 0;
-      v4 = test.r;
-      if (rc) {
-        failureRaw(60 + int(v4.failedStage), rc);
-        queueTrace("V4-error"); bankTrace("V4-error"); coreTrace("V4-error"); sfrTrace("V4-error");
-      } else {
-        waitIdle();
-        rc = collapse();
-        if (rc) outerStep = kStepPcPrep;
-        else { rc = resume(false); if (rc) outerStep = kStepResume; }
-      }
-      const int un = teardown(session);
-      if (!rc && un) { rc = un; outerStep = kStepUnload; }
-      hw.note("V4 outcome first-error %d stage %u decoded %u checksum %s close %d teardown %d dma-held %u",
-              rc, rc ? (v4.error ? v4.failedStage : unsigned(outerStep)) : 0u, v4.decoded, v4.checksum ? "PASS" : "FAIL", v4.close,
-              teardownRc, unsigned(dmaHeld));
-      hw.note("V4 complete ETB %u EBD %u PSC %u RELEASE_DONE %u drain-ack %u LAST %u STOP %u/%u CLOSE %u watchdog %u fault-bits %08x",
-              v4.etb,v4.ebd,v4.psc,v4.releases,unsigned(v4.drainAck),unsigned(v4.last),unsigned(v4.stopRaw),unsigned(v4.stopInput),
-              unsigned(v4.closed),unsigned(watchdogSeen != 0),rep.fsr);
-      return rc ? fail(v4.error ? 60 + int(v4.failedStage) : outerStep, rc) : kOk;
-    }
-    waitIdle();
-    if ((rc = collapse())) return v3fail(kStepPcPrep, rc, session);
-    for (unsigned i = 1; i <= opt.resumes; ++i) {
-      if ((rc = resume(true))) return v3fail(kStepResume, rc, session);
-      waitIdle();
-      if ((rc = collapse())) return v3fail(kStepPcPrep, rc, session);
-      ++rep.resumesOk;
-      hw.note("V3: collapse/resume %u/%u ok", i, opt.resumes);
-    }
-    if (opt.unload) {   // iris_core_deinit: resumed first, then PAS shutdown, then off
-      hw.stage(kStepUnload, "unload: resume, PAS shutdown, power off, the bank released");
-      if ((rc = resume(false))) return v3fail(kStepUnload, rc, session);
-      if ((rc = teardown(session))) {
-        hw.note("V3 outcome first-HFI PASS first-error %d stage %d teardown %d dma-held %u", rc, kStepUnload, teardownRc, unsigned(dmaHeld));
-        return fail(kStepUnload, rc);
-      }
-      hw.note("V3: unloaded: PAS 9 shut down, the core off, the video streams released");
-    } else {
-      hw.note("V3: steady state: the core collapsed, the firmware in the carveout, the bank and the UC region kept");
-    }
-    hw.note("V3 outcome first-HFI PASS first-error 0 stage 0 teardown %d dma-held %u", teardownRc, unsigned(dmaHeld));
-    hw.note("V3 evidence complete: first-HFI PASS resumes %u/%u collapses %u teardown %d watchdog %u fsr %08x",
-            rep.resumesOk, opt.resumes, rep.collapses, teardownRc, unsigned(watchdogSeen != 0), rep.fsr);
-    return watchdogSeen ? kErrWatchdog : kOk;
+    hw.note("V5 native core ready: firmware %s", rep.versionText);
+    return kOk;
   }
 };
 

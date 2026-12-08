@@ -164,7 +164,7 @@ struct Faults {
        cpuLpiStuck = false, notIdle = false, noCmdDb = false, noFile = false, dmaFail = false, fwNoBoot = false, fwBadUc = false,
        fwNoReply = false, fwInitFail = false, fwSysError = false, fwNoVersion = false, fwNotIdle = false, smmuExisting = false,
        smmuNoBank = false, tlbStuck = false, sepFaults = true, s1BadTcr = false, s1BadSctlr = false,
-       releaseSmrStuck = false, faultIgnored = false;
+       releaseSmrStuck = false, faultIgnored = false, rungTableRefused = false;
   std::string scmFail;   // the secure call to refuse ("init", "memsetup", "auth", "mpvideovar", "shutdown", "remote0", "remote1")
 };
 
@@ -665,7 +665,10 @@ struct Model {
     ++dmaAllocs;
     uc.assign(kUcBytes, 0);
     scratchPage.assign(4096, 0);
-    const unsigned tablePages = d.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages;
+    // As the kernel's owner (PianoVideo.cpp dmaAlloc): the session table in full, or today's pages when the larger contiguous
+    // allocation is refused (the IOVA rung's high-only fallback).
+    d.tablePages = d.session ? (f.rungTableRefused ? vsmmu::kHighOnlyTablePages : vsmmu::kMaxSessionTablePages) : vsmmu::kTablePages;
+    const unsigned tablePages = d.tablePages;
     tableMem.assign(tablePages * 512, 0x5a5a5a5a5a5a5a5aull);
     for (unsigned i = 0; i < vsmmu::kUcPages; ++i) {
       d.pages[i] = 0x8d0000000ull + uint64_t((i * 389u) % 773u) * 0x1000;   // scattered, unique
@@ -1782,6 +1785,79 @@ static void testSessionArenaPressure()
   }
 }
 
+// The real Bringup over the register/DMA model with 4K Main10 sessions (684 MiB arenas). With the whole table a third session
+// takes LOW and a fifth is refused; when the larger contiguous allocation is refused, the core keeps today's 771 pages and HIGH
+// alone: two sessions place exactly as today (the second across 0xC0000000) and the third is refused before any allocation or
+// hardware write, with today's status. Either way nothing below 0x25A00000 or from 0xE0000000 translates.
+static void testIovaRungFallback()
+{
+  session::Layout wide;
+  CHECK(wide.initHevc(3840, 2176, 10));
+  const uint32_t bytes = wide.arenaBytes(), pages = bytes / 4096;
+  const uint32_t bases[4] = {session::kArenaBase, session::kArenaBase + bytes, kIovaLowBase, kIovaLowBase + bytes};
+  for (bool refused : {false, true}) {
+    Run x(6);
+    x.m->f.rungTableRefused = refused;
+    CHECK(x.go() == kOk && x.b->dmaHeld && x.b->firstHfi);
+    const unsigned tablePages = refused ? vsmmu::kHighOnlyTablePages : vsmmu::kMaxSessionTablePages;
+    CHECK(x.b->dma.tablePages == tablePages && x.b->tables.pageCount == tablePages && x.b->layout.base == session::kArenaBase);
+    CHECK(x.b->retireArena() == kOk && x.b->dmaHeld && x.m->arenaFrees == 1);
+    CHECK(x.b->tables.cpu[0] == (refused ? 0u : vsmmu::tableDesc(x.b->tables.pa + 4096ull * vsmmu::kL2Page[0])));
+    x.b->hevc = true; x.b->avcWidth = 3840; x.b->avcHeight = 2176; x.b->bitdepth = 10;
+    // Each session the way the native path runs them, one after the other: its base, its pages under both streams.
+    const auto checkSession = [&](unsigned n) {
+      uint64_t pa = 0;
+      CHECK(x.b->dma.arenaBytes == bytes && x.b->dma.arena && !x.b->sessionRefused && x.b->layout.base == bases[n]);
+      for (unsigned i : {0u, 1u, pages / 2, pages - 2}) {
+        if (!x.b->layout.mapped(i)) { CHECK(!vsmmu::walk(x.b->tables, bases[n] + 4096 * i)); continue; }
+        CHECK(vsmmu::walk(x.b->tables, bases[n] + 4096 * i) == x.b->dma.arenaPages[i]);
+        CHECK(x.m->translate(kStreamFirst, bases[n] + 4096 * i, &pa) && pa == x.b->dma.arenaPages[i]);
+        CHECK(x.m->translate(kStreamSecond, bases[n] + 4096 * i + 0x10, &pa) && pa == x.b->dma.arenaPages[i] + 0x10);
+      }
+      CHECK(!vsmmu::walk(x.b->tables, bases[n] + bytes));   // the block after the arena: walk only, a DMA read would latch FSR
+      // The first session alone in HIGH; the others beside the ranges held for their owners.
+      CHECK(x.b->arenaIova.usedMib(false) == (n == 0 ? 684 : 1368) && x.b->arenaIova.usedMib(true) == (n == 2 ? 684 : 0));
+      CHECK(x.m->translate(kStreamFirst, kIovaBase, &pa) && pa == x.b->dma.pages[0]);
+      CHECK(!vsmmu::walk(x.b->tables, kIovaLowBase - 4096) && !vsmmu::walk(x.b->tables, kIovaLimit));
+    };
+    const auto checkRefused = [&]() {
+      const unsigned writes = x.m->writes, reads = x.b->ops.reads, attempts = x.m->arenaAttempts, allocs = x.m->dmaAllocs, reclaims = x.m->reclaims;
+      CHECK(x.b->prepareResidentSession() == kErrNoMemory && x.b->sessionRefused && !x.b->dma.arena && !x.b->quarantineReason);
+      CHECK(x.m->writes == writes && x.b->ops.reads == reads && x.m->arenaAttempts == attempts && x.m->dmaAllocs == allocs && x.m->reclaims == reclaims);
+      CHECK(x.b->dmaHeld && x.m->fw.session == 0);
+    };
+    // Sessions the way the native path runs them: the first alone at today's base; the second while the first keeps its
+    // range, so it lands across 0xC0000000 as today; each retired before the next.
+    for (unsigned n : {0u, 1u}) {
+      if (n == 1) CHECK(x.b->arenaIova.take(bytes) == bases[0]);
+      CHECK(x.b->prepareResidentSession() == kOk);
+      checkSession(n);
+      CHECK(x.b->retireArena() == kOk && x.b->dmaHeld && !x.b->dma.arena);
+      if (n == 1) CHECK(x.b->arenaIova.release(bases[0], bytes));
+      CHECK(x.b->arenaIova.usedMib(false) == 0 && x.b->arenaIova.usedMib(true) == 0);
+    }
+    // Two sessions keep their ranges (their arenas live on their owners): the window alone admits or refuses the third.
+    CHECK(x.b->arenaIova.take(bytes) == bases[0] && x.b->arenaIova.take(bytes) == bases[1]);
+    if (refused) {
+      checkRefused();
+      CHECK(!x.b->tables.cpu[0] && !x.b->tables.cpu[1] && !vsmmu::walk(x.b->tables, kIovaLowBase));
+    } else {
+      CHECK(x.b->prepareResidentSession() == kOk);
+      checkSession(2);
+      CHECK(x.b->retireArena() == kOk && x.b->dmaHeld);
+      CHECK(x.b->arenaIova.take(bytes) == bases[2] && x.b->arenaIova.take(bytes) == bases[3]);
+      checkRefused();   // all four placed: HIGH and LOW are both short of a fifth
+    }
+    for (unsigned n = 0; n < (refused ? 2u : 4u); ++n) CHECK(x.b->arenaIova.release(bases[n], bytes));
+    CHECK(x.b->arenaIova.usedMib(false) == 0 && x.b->arenaIova.usedMib(true) == 0);
+    // The core is intact after a refusal: a 1080p session starts at today's base, and the core tears down cleanly.
+    x.b->avcWidth = 1920; x.b->avcHeight = 1088;
+    CHECK(x.b->prepareResidentSession() == kOk && x.b->layout.base == session::kArenaBase && x.b->retireArena() == kOk);
+    CHECK(x.b->teardown() == kOk && x.m->allOff() && !x.m->fw.authed && x.m->dmaFrees == 1);
+    quiet(*x.m, refused ? "IOVA rung: high-only table" : "IOVA rung: whole table");
+  }
+}
+
 static void testV3SepFault()
 {
   // With SEP 0 in TCR2 (what a bank left as found could hold), the model's hypervisor family faults every IOVA with bit 31 set: the
@@ -2098,6 +2174,7 @@ int main()
   testV4Lifetime();
   testV5DemandLifetime();
   testSessionArenaPressure();
+  testIovaRungFallback();
   testNativeQuarantine();
   testQueues();
   testPackets();

@@ -871,40 +871,49 @@ struct KernelHw {
     return true;
   }
   static constexpr uint64_t ucBytes = (uint64_t(kUcBytes) + 4096 + 0x3fff) & ~0x3fffull;
-  static uint64_t tableBytes(const Dma &d)
-  {
-    return ((d.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages) * 4096ull + 16383) & ~16383ull;
-  }
+  static uint64_t tableBytes(unsigned pages) { return (pages * 4096ull + 16383) & ~16383ull; }
   static bool rememberCore(const Dma &d, uint64_t *ledger, unsigned slots)
   {
     for (auto pa : d.pages)
       if (!rememberPage(pa, ledger, slots)) return false;
     if (!rememberPage(d.scratch, ledger, slots)) return false;
-    for (unsigned i = 0; i < tableBytes(d) / 4096; ++i)
+    for (unsigned i = 0; i < tableBytes(d.tablePages) / 4096; ++i)
       if (!rememberPage(d.tablesPa + 4096ull * i, ledger, slots)) return false;
     return true;
   }
   bool dmaAlloc(Dma &d)
   {
-    const uint64_t tablesSize = tableBytes(d);
+    // The page count is read without the native lock by the state text (piano_video_direct_report).
+    __atomic_store_n(&d.tablePages, d.session ? vsmmu::kMaxSessionTablePages : vsmmu::kTablePages, __ATOMIC_RELAXED);
+    const uint64_t tablesSize = tableBytes(d.tablePages);
     ucMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), ucBytes,
                                                             0x0000000ffffff000ull);
     tableMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
         IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), tablesSize, 0x0000000fffffc000ull);
     if (ucMem) ucPrepared = ucMem->prepare() == kIOReturnSuccess;
     if (tableMem) tablePrepared = tableMem->prepare() == kIOReturnSuccess;
+    if (!tablePrepared && d.session) {
+      // The IOVA rung's table (about 6 MiB, contiguous) was refused: today's table and HIGH alone are handed out
+      // (VideoArena.h ArenaIova::tables). A resource fallback at boot, never a reason to lose video.
+      ::note("iova window high-only: table allocation %llu refused", (unsigned long long)tablesSize);
+      if (tableMem) { tableMem->release(); tableMem = nullptr; }
+      __atomic_store_n(&d.tablePages, vsmmu::kHighOnlyTablePages, __ATOMIC_RELAXED);
+      tableMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+          IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), tableBytes(d.tablePages), 0x0000000fffffc000ull);
+      if (tableMem) tablePrepared = tableMem->prepare() == kIOReturnSuccess;
+    }
     if (!ucPrepared || !tablePrepared) { dmaFree(d); return false; }
     auto *cached = static_cast<uint8_t *>(ucMem->getBytesNoCopy());
     d.tables = static_cast<uint64_t *>(tableMem->getBytesNoCopy());
     IOByteCount segment = 0;
     d.tablesPa = tableMem->getPhysicalSegment(0, &segment, kIOMemoryMapperNone);
-    if (!cached || !d.tables || !d.tablesPa || segment < tablesSize) { dmaFree(d); return false; }
+    if (!cached || !d.tables || !d.tablesPa || segment < tableBytes(d.tablePages)) { dmaFree(d); return false; }
     for (unsigned i = 0; i < vsmmu::kUcPages; ++i) {
       d.pages[i] = ucMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
       if (segment < 4096) { dmaFree(d); return false; }
     }
     d.scratch = ucMem->getPhysicalSegment(kUcBytes, &segment, kIOMemoryMapperNone);
-    constexpr unsigned slots = 4096;
+    constexpr unsigned slots = 8192;
     static_assert(vsmmu::kUcPages + 1 + vsmmu::kMaxSessionTablePages + 3 < slots / 2);
     auto *ledger = static_cast<uint64_t *>(IOMallocZeroData(slots * sizeof(uint64_t)));
     const bool ok = segment >= 4096 && ledger && rememberCore(d, ledger, slots);
@@ -915,7 +924,8 @@ struct KernelHw {
     ucMap = ucMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
     d.uc = ucMap ? reinterpret_cast<volatile uint32_t *>(ucMap->getVirtualAddress()) : nullptr;
     if (!d.uc) { dmaFree(d); return false; }
-    ::note("dma: UC region %u bytes, contiguous SMMU tables %llu bytes", kUcBytes, (unsigned long long)tablesSize);
+    ::note("dma: UC region %u bytes, contiguous SMMU tables %llu bytes (%u pages)", kUcBytes,
+           (unsigned long long)tableBytes(d.tablePages), d.tablePages);
     return true;
   }
   bool wireArena(ArenaBacking &backing, const Dma &d)
@@ -933,7 +943,7 @@ struct KernelHw {
     backing.pages = static_cast<uint64_t *>(IOMallocData(uint64_t(count) * sizeof(uint64_t)));
     if (!backing.pages) return false;
     unsigned slots = 4096;
-    const unsigned needed = count + vsmmu::kUcPages + 1 + unsigned(tableBytes(d) / 4096);
+    const unsigned needed = count + vsmmu::kUcPages + 1 + unsigned(tableBytes(d.tablePages) / 4096);
     while (slots / 2 < needed) slots *= 2;
     auto *ledger = static_cast<uint64_t *>(IOMallocZeroData(uint64_t(slots) * sizeof(uint64_t)));
     if (!ledger) return false;
@@ -1745,6 +1755,11 @@ int directRelease(NativeOwner &o)
 extern "C" void piano_video_direct_report(char *text, unsigned long size)
 {
   const DirectStats &d = gDirectStats;
+  // The IOVA window the core's table gives: both ranges (2978 MiB), HIGH alone after a refused larger table (1532 MiB), none
+  // before the core's memory exists; then the arena bytes reserved in each range (relaxed snapshots, as the arena byte counters).
+  const unsigned tablePages = __atomic_load_n(&gBringup.dma.tablePages, __ATOMIC_RELAXED);
+  const unsigned windowMib = !gBringup.dmaHeld ? 0 : tablePages >= vsmmu::kMaxSessionTablePages ? session::kIovaWindowBytes >> 20 :
+                           tablePages >= vsmmu::kHighOnlyTablePages ? session::kArenaIovaBytes >> 20 : 0;
   const auto setting = __atomic_load_n(&piano_video_direct_mode, __ATOMIC_ACQUIRE);
   DirectChoice last;
   __atomic_load(&gLastDirectChoice, &last, __ATOMIC_ACQUIRE);
@@ -1753,6 +1768,7 @@ extern "C" void piano_video_direct_report(char *text, unsigned long size)
            "refused-memory %llu sync-us %llu sync-max-us %llu install-max-us %llu restored %llu leaked %llu tlb-failures %llu "
            "last-refusal %s surface size %llu p0 %llu/%llu p1 %llu/%llu want stride %u scanlines %u "
            "arena-active-bytes %u arena-idle-bytes %u refused-lock %llu "
+           "iova-window-mib %u iova-low-used-mib %u iova-high-used-mib %u "
            "retarget-fallbacks %llu mapped-slots %llu source %s latched-mode %u latched-source %s "
            "pool-pressure %llu dbuf-unavailable %llu missing-destination %llu\n",
            directSettingValue(setting), unsigned(piano_video_native_wide_hevc()),
@@ -1765,6 +1781,7 @@ extern "C" void piano_video_direct_report(char *text, unsigned long size)
            (unsigned long long)d.lastStride[1], d.wantStride, d.wantScanlines,
            __atomic_load_n(&gHw.activeArenaBytes, __ATOMIC_RELAXED), __atomic_load_n(&gHw.idleArenaBytes, __ATOMIC_RELAXED),
            (unsigned long long)__atomic_load_n(&piano_video_direct_lock_refusals,__ATOMIC_RELAXED),
+           windowMib, gBringup.arenaIova.usedMib(true), gBringup.arenaIova.usedMib(false),
            (unsigned long long)d.retargetFallbacks, (unsigned long long)d.mappedSlots,
            setting == kDirectAuto ? "default" : "explicit", unsigned(last.mode), last.sourceName(),
            (unsigned long long)__atomic_load_n(&piano_video_direct_pool_pressure,__ATOMIC_RELAXED),
