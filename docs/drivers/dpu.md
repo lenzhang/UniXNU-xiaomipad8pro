@@ -858,6 +858,46 @@ and the SPI 83 handler, which stays attached: ArmCpu has no detach); step 4's fa
     and every porch switch (60 and 90/144 alike) must move INTF_PROG_FETCH_START (+0x170, counted from vsync in INTF clocks) with the
     timing: `DpuModes.h` plans it ((vtotal - lines) x htotal + 1); the snapshot reads the live start (the console cut it off).
 
+## YUV base plane, increment 1
+
+Host-only groundwork for a fullscreen NV12 (`420v`) video on the base VIG pair; **no runtime change on today's images**:
+`IOMFBYUVSupportKey` stays false (`NativeGopDisplay.cpp`), so CA never detaches a `420v`, and nothing calls the new code outside the
+host tests. The analysis (private `host-checks/20261208-hw-gap/REA-overlay-two-plane.md`) found the written two-plane design stale
+(its overlay stage collides with the DMA4 cursor's foreground index 6) and the base VIG hard-wired to BGRA; this increment places the
+video on the desktop's own pair and stage instead, so the cursor keeps DMA4 at stage 6 above it.
+
+| Piece | Where | What |
+|---|---|---|
+| `scaler::yuv(rect, opMode, Nv12Planes, Matrix)` | `DpuScaler.h` | One VIG pipe's program: `SRC_FORMAT` 0x0192923f (4:2:0, pseudo-planar, tight unpack, YUV/CSC input bit 15, 8-bit), unpack 0x0201 (Cb then Cr), `SRC0/SRC1_ADDR`, `YSTRIDE0` = Y pitch \| CbCr pitch << 16, the CSC block, and the QSEED3 words in `rgb()`'s layout with the chroma source (half size), chroma phase steps (`src/2` against the same output) and the YUV + chroma-bilinear mode bits. `rgb()` is unchanged. `writeYuv` writes it (CSC enable last). |
+| `validYuvSize`, `makeVideoPlan` | `DpuOverlayPlan.h` | The `420v` source of a size (width multiple of 4, even height, within the 4x scale limits, 1:1 allowed) on VIG0+VIG1 at the base stage (at most the cursor's), source-split (each pipe takes half of the source, the right one at `x = width / 2`), the desktop not staged. `Plan::yuv` marks it. The overlay ladder takes `Geometry::yuv` and then only a VIG pair (VIG2+VIG3), never a DMA pair. |
+| `validatePixels(l, base, allowYuv=false)` | `GopDirectScanout.h` | With `allowYuv`, a linear two-plane `420v` base is accepted: whole luma plane to the whole panel, 64-byte pitch/offset rules per plane (`Surface::offset1/rowBytes1` for CbCr), plane 1 after plane 0, inside the guarded window. `420f` is refused (`format`): there is no full-range CSC table. A YUV overlay is refused. Every existing call keeps its behaviour (the live handoff never passes the flag). |
+| `Flipper::stageYuvBase`, `clearYuvBase` | `DpuFlip.h` | After the flip writes the video program, `cursorRoute` compares the base pipes' format, unpack, op-mode, CSC enable and scaler mode/steps against the staged program instead of the surveyed BGRA words; the crossbar, stage, CTL, SMMU and bond checks are unchanged, so a foreign pipe in any stage still refuses. |
+
+Register facts (Linux msm, read as data): **SM8750's VIG feature mask is the 10-bit CSC**, not the 8-bit one. Colour conversion is
+therefore enabled in the CSC block's own op-mode word at SSPP + 0x1a00 (EN bit 0, SRC_DATAFMT bit 1), the matrix is S4.9 (the S15.16
+table >> 7) from + 0x1a04, followed by pre clamp, post clamp, pre bias and post bias; the legacy `VIG_OP_CSC_EN` / `VIG_OP_CSC_SRC_DATAFMT`
+(bits 17/18) belong to the scaler block's op-mode on 8-bit-CSC parts and are never written here (the brief's wording pointed at
+`dpu_hw_sspp.c` :349-358, whose `setup_opmode` returns early on this part). The tables are BT.601 limited (msm's own, the matrix
+numbers) and BT.709 limited (the standard coefficients rounded to 1/512: 1.164, 1.793, -0.213, -0.533, 2.112); the 10-bit pre-bias is
+Y - 16 and C - 128, the pre clamp the limited-range window.
+
+Not verified on hardware (live checks for increment 2): the QSEED3 mode word reuses `rgb()`'s bit 14 together with bit 12 (YUV) and the
+chroma filter field 25:24; the chroma init phase is zero (no chroma siting correction); that 8-bit NV12 through the 10-bit CSC with
+msm's 10-bit bias/clamp gives the right levels; the `YSTRIDE0` upper half for a pseudo-planar source in solo mode; whether the MDP core
+clock holds 120 Hz with QSEED3 on both base pipes (`DpuHw.h:187`: PianoDpu does not vote it).
+
+Increment 2 needs: (1) `IOMFBYUVSupportKey` on for the fullscreen case only, and a role for a detached `420v` slot in `GopLayerRoles.h`
+(it classifies `other` today, nothing presents it); (2) the flip path: stage `makeVideoPlan` and call `scaler::writeYuv` per pipe in the
+flip's transaction, `stageYuvBase` after it, restore the BGRA words (and `clearYuvBase`) when the video ends, and make the readback checks
+near `DpuFlip.h:1510` compare the YUV words too; (3) the MM0 average/peak vote adding the overlay fetch (`DpuBandwidth.h`: an NV12 1920x1080
+upscale reads about 3.1 MB a frame, ~373 MB/s at 120 Hz, plus QSEED prefill) and a check of the MDP core clock; (4) the live checks of the
+REA gate: read back each pipe's `SRC_FORMAT`, the CSC op-mode word (+0x1a00), the scaler mode and steps, the movie visible, no INTF underrun
+at 120 Hz, `copied` flat, the cursor on DMA4 (plane moves rise with the pointer, `cursorRoute` refusals flat).
+
+Host tests: `dpu_overlay_plan_host` (program words and steps at 1920x1080 and 3200x2136, the CSC tables against msm's numbers, the
+video plan and its refusals, the ladder), `gop_direct_scanout_host` (`validatePixels` with and without `allowYuv`), `dpu_flip_host`
+(`testYuvCursorRoute`: the cursor shows, moves and clears over a staged video; foreign pipes, BGRA words, CSC and scaler state refuse by name).
+
 ## 11. Licence note
 
 The msm DPU/DSI/SMMU and panel drivers, SunUEFI's Linux patches (GPL-2.0) and the stock panel XML are read as the specification
