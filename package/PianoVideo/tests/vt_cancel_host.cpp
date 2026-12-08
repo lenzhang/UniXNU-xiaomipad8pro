@@ -28,7 +28,7 @@ static_assert(kUnsupported == kVTVideoDecoderUnsupportedDataFormatErr);
 #endif
 
 struct NativeScript {
-  std::atomic<unsigned> loans{0},releases{0},closes{0},submits{0},opens{0},prepares{0},polls{0};
+  std::atomic<unsigned> loans{0},releases{0},closes{0},submits{0},opens{0},openAsks{0},prepares{0},polls{0};
   std::atomic<int> failPoll{0};   // IRIS-LEASE: surface one picture-level HFI error (-19) through the next poll
   std::atomic<bool> cancelled{false};
   std::atomic<unsigned> copyFbdBudget{UINT32_MAX};
@@ -46,16 +46,29 @@ struct NativeScript {
   std::atomic<int> plan{1};
   std::atomic<unsigned> arms{0},armsDirect{0},plans{0};
   std::atomic<uint64_t> armedToken{0},lastSubmit{0};
-  void reset(){copyFbdBudget=UINT32_MAX;fillRaw={};beforeClose={};dmaStopped=true;closeStatus=prepareStatus=0;loans=0;releases=0;closes=0;submits=0;opens=0;prepares=0;polls=0;failPoll=0;cancelled=false;submitLimit=0;copyNoShow=copyImages=false;copyTokens.clear();
+  void reset(){copyFbdBudget=UINT32_MAX;fillRaw={};beforeClose={};dmaStopped=true;closeStatus=prepareStatus=0;loans=0;releases=0;closes=0;submits=0;opens=0;openAsks=0;prepares=0;polls=0;failPoll=0;cancelled=false;submitLimit=0;copyNoShow=copyImages=false;copyTokens.clear();
     direct=false;noShow=false;armed=false;armedDirect=false;dbufAnswered=false;hold=false;drop=false;plan=1;arms=0;armsDirect=0;plans=0;armedToken=0;lastSubmit=0;}
 } native;
 static bool wideHeld = false;
 static thread_local std::function<void()> beforeNativePoll;
+// Video multi-session (d): the single-core shape the row 66 cases were written against. The one session holding or
+// reserved the core, or nullptr when none does. Several live at once is the two-session cases' business (holderAt).
+static Session *nativeHolder(){
+  Session *found=nativeReservation();
+  for(unsigned i=0;i<kVtHolders;++i)if(Session *holder=holderAt(i))found=holder;
+  return found;
+}
 extern "C" {
 bool piano_video_native_ready(){return true;}
 bool piano_video_native_wide_hevc(){return wideHeld;}
 bool piano_video_native_wide_avc(){return wideHeld;}
-int piano_video_native_open(uint32_t *s){++native.opens;*s=0x56360021;return 0;}
+// Video multi-session (c) as the VT host sees it: the native layer answers its free-slot admission itself (-16 when
+// piano_video_native_session_limit() sessions are live); only an admitted open counts as one.
+int piano_video_native_open(uint32_t *s){
+  ++native.openAsks;
+  if(nativeLive()>=nativeSessionLimit.load()){*s=0;return -16;}
+  ++native.opens;*s=0x56360021;return 0;
+}
 int piano_video_native_prepare(uint32_t,const pianovideo::codec::Config *,bool){++native.prepares;return native.prepareStatus;}
 int piano_video_native_submit(uint32_t,const uint8_t *au,uint32_t bytes,uint64_t token,const pianovideo::codec::Config *cfg,pianovideo::timing::Submission){
   if(++native.submits>native.submitLimit)return 1;

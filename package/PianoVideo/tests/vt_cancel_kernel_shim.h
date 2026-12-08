@@ -174,6 +174,10 @@ public:
 #ifndef PIANO_VIDEO_VT_ENCODER_HOST_TEST
 #include "../vt/PianoVideoNative.h"
 extern "C" {
+// Video multi-session (d): the native layer's concurrent-session limit as piano_video_native_session_limit() answers it in
+// the kext. 1 (one lease, one owner) unless a case raises it.
+inline std::atomic<unsigned> nativeSessionLimit{1};
+inline unsigned piano_video_native_session_limit(){return nativeSessionLimit.load();}
 inline bool piano_video_native_encoder_enabled(){return false;}
 inline bool piano_video_native_encoder_hevc_enabled(){return false;}
 inline int piano_video_native_encoder_reserve(uint32_t,uint32_t *){std::abort();}

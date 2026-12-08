@@ -63,15 +63,22 @@ uint64_t piano_video_direct_missing_destination = 0;
 void piano_video_vt_report(char *text, unsigned long size);
 bool piano_video_vt_timing_init();
 void piano_video_vt_timing_report(char *text, unsigned long size);
+// Video multi-session (d): how many decoder sessions the native layer hosts at once (PianoVideo.cpp, the native
+// multi-session work: 0 while it is not ready or quarantined). Declared here until vt/PianoVideoNative.h carries it.
+unsigned piano_video_native_session_limit(void);
 }
 namespace {
 struct Session;
 // Counters only; each is written from one selector or the one worker at a time closely enough for a report.
+// The holder slots and the reservation are the exception: unreferenced pointers, each access atomic (see holdNative).
+constexpr unsigned kVtHolders = 4;   // the native layer's session ceiling
 struct VtStats {
   uint64_t created=0, refusedBusy=0, refusedOther=0, started=0, declined=0, rejected=0, nativeBusy=0, prepareFailed=0, closed=0;
   uint64_t parked=0, parkedFrames=0, retired=0, retired2nd=0, quietTimeouts=0;
   uint64_t handoffs=0, leasePending=0, leaseResumed=0;
-  Session *nativeHolder=nullptr;
+  Session *holders[kVtHolders] = {};   // every session between its native open and its release
+  Session *reservation = nullptr;      // the row 66 share policy's named successor
+  unsigned holderOrders = 0;           // registration stamps: the oldest holder retires first
   uint32_t inFlightMax=0;
   uint64_t repliesAtAccept=0, orderPrevented=0;
   uint64_t largestAu=0, refusedAuCap=0, refusedMessage=0;
@@ -113,6 +120,7 @@ struct Session {
   uint8_t uuid[16] = {};
   uint32_t native = 0, selectedCodec = 0;
   uint32_t leased = 0;   // IRIS-LEASE: the native session this decoder took; kept after the worker gives it up, for the retire log
+  unsigned holderOrder = 0;   // video multi-session (d): its registration stamp among the live holders
   IOLock *lock = nullptr;
   bool wideAvcAtStart=false, wideHevcAtStart=false, guardWide=false;
   const char *admissionDecline=nullptr;
@@ -249,9 +257,34 @@ bool webKitFallback(const Session *s) {
 // The kernel name is p_comm (MAXCOMLEN 16): the tablet consoles show "owner pid N name WallpaperAerials".
 constexpr char kAerialsName[] = "WallpaperAerials";
 bool aerialsClient(const Client *c) { return !strcmp(c->name, kAerialsName); }
-Session *nativeHolder() { return __atomic_load_n(&gVt.nativeHolder,__ATOMIC_ACQUIRE); }
-// nativeHolder is an unreferenced pointer. Serialize its use in busyStart with the final
-// compare-and-clear in destroy, so the session and its lock stay alive for the whole H/Ps section.
+// Video multi-session (d): every session is registered here between its piano_video_native_open and its release, and the
+// native layer decides how many may be open (piano_video_native_session_limit; kVtHolders is its ceiling). Whether the core
+// has room is therefore the native layer's answer (slot, load, IOVA): startNative asks it instead of refusing on a holder.
+// An entry outlives the native session by its worker's teardown. Until the epilogue releases it, a retiring holder still
+// speaks for the core, so a later startNative is refused into busyStart as it was when one holder was all there was.
+Session *holderAt(unsigned i) { return __atomic_load_n(&gVt.holders[i],__ATOMIC_ACQUIRE); }
+unsigned nativeLive() {
+  unsigned n=0;for(unsigned i=0;i<kVtHolders;++i)n+=holderAt(i)!=nullptr;return n;
+}
+// The first free slot. False only if the native layer outgrew kVtHolders; the caller then closes what it opened.
+bool holdNative(Session *s) {
+  for(unsigned i=0;i<kVtHolders;++i){
+    Session *expected=nullptr;
+    if(__atomic_compare_exchange_n(&gVt.holders[i],&expected,s,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)){
+      s->holderOrder=__atomic_add_fetch(&gVt.holderOrders,1,__ATOMIC_RELAXED);
+      Session *self=s;   // the waiting player's own reservation ends with its start
+      __atomic_compare_exchange_n(&gVt.reservation,&self,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+      return true;
+    }
+  }
+  return false;
+}
+// The row 66 share policy's handoff reservation ("the named successor reserves the core"): the player a retiring
+// aerials holder names as its successor reserves the core from the yield decision until completeLeaseHandoff starts it
+// or drops it. Every other open is refused into busyStart meanwhile, so a later request cannot starve the waiting player.
+Session *nativeReservation() { return __atomic_load_n(&gVt.reservation,__ATOMIC_ACQUIRE); }
+// A holder entry is an unreferenced pointer. Serialize its use in busyStart with the final
+// release in destroy, so the session and its lock stay alive for the whole H/Ps section.
 IOLock *gHolderLock=nullptr;
 IOLock *holderRegistryLock(){
   IOLock *lock=__atomic_load_n(&gHolderLock,__ATOMIC_ACQUIRE);if(lock)return lock;
@@ -259,9 +292,14 @@ IOLock *holderRegistryLock(){
   if(__atomic_compare_exchange_n(&gHolderLock,&expected,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return fresh;
   if(fresh)IOLockFree(fresh);return expected;
 }
-void clearNativeHolder(Session *s) {
+// Removes s's own registration, and a reservation naming s. Never another session's.
+void releaseNative(Session *s) {
   Session *expected=s;
-  __atomic_compare_exchange_n(&gVt.nativeHolder,&expected,nullptr,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+  __atomic_compare_exchange_n(&gVt.reservation,&expected,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+  for(unsigned i=0;i<kVtHolders;++i){
+    expected=s;
+    __atomic_compare_exchange_n(&gVt.holders[i],&expected,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+  }
 }
 void failure(Session *s, uint32_t stage, int error) {
   droidvm_vthost_errors = droidvm_vthost_errors + 1;
@@ -1216,9 +1254,8 @@ void worker(void *arg,wait_result_t){
   if(s->direct)IOLog("PianoVideoVT direct: session %u in-place %u copied %u no-output %u\n",s->native,s->directPictures,s->directCopies,s->directEmpty);
   ++gVt.closed;
   s->native=0;
-  if(s->retireWanted&&s->successor&&s->successor->client!=s->client)
-    __atomic_store_n(&gVt.nativeHolder,s->successor,__ATOMIC_RELEASE);   // reserve the free core for the waiting player
-  else clearNativeHolder(s);
+  // Its own entry only. A reservation naming its cross-client successor was made at the yield and outlives this close.
+  releaseNative(s);
   if(s->invalidateRequest){
     if(!s->abandoning){
       Header h;h.type=cc("dinv");h.request=s->invalidateRequest;memcpy(h.uuid,s->uuid,16);
@@ -1233,7 +1270,7 @@ void worker(void *arg,wait_result_t){
 // The session lock protects this fence from worker-side request and reply enqueue.
 void fenceAbandoned(Session *s){s->invalidating=true;s->stopping=true;s->abandoning=true;}
 void closeIdle(Session *s){
-  if(s->native){s->closeError=piano_video_native_close(s->native);s->native=0;clearNativeHolder(s);}
+  if(s->native){s->closeError=piano_video_native_close(s->native);s->native=0;releaseNative(s);}
   closeSurface(s);
   IOLog("PianoVideoVT V5a: invalidate safe worker-joined 1 surfaces-released 1 close-status %d\n",s->closeError);
 }
@@ -1251,8 +1288,8 @@ void destroy(Session *s){
   Session *plusDecNext=s->plusDecNext;s->plusDecNext=nullptr;
   teardown(s);
   if(IOLock *registry=holderRegistryLock()){
-    IOLockLock(registry);clearNativeHolder(s);IOLockUnlock(registry);
-  }else clearNativeHolder(s);
+    IOLockLock(registry);releaseNative(s);IOLockUnlock(registry);
+  }else releaseNative(s);
   if(timingLock){
     IOLockLock(timingLock);
     if(timingSession==s){s->latency.snapshot(lastLatency);timingSession=nullptr;}
@@ -1519,38 +1556,62 @@ bool decoderAccept(Session *s,uint64_t request){
 }
 // A busy native open has exactly two admitted exceptions to the old software-fallback reply:
 // a player waits behind the retiring aerials holder; an aerials session waits behind a player.
+// Video multi-session (d): several sessions may hold the core, so the holder to act on is chosen from the set. An aerials
+// requester goes lease-pending while any live holder, or the handoff reservation, belongs to a player; a player requester
+// retires the oldest healthy aerials holder. Caller holds holderRegistryLock, so every entry it reads stays alive.
+Session *aerialsHolderAfter(unsigned order) {
+  Session *found=nullptr;
+  for(unsigned i=0;i<kVtHolders;++i){
+    Session *holder=holderAt(i);
+    if(holder&&holder->holderOrder>order&&aerialsClient(holder->client)&&(!found||holder->holderOrder<found->holderOrder))found=holder;
+  }
+  return found;
+}
 int busyStart(Session *s,const Header &h,bool &handled){
   handled=true;
   IOLock *registry=holderRegistryLock();if(!registry){handled=false;return 0;}
   IOLockLock(registry);   // lock order: holder registry -> H -> waiting player session
-  Session *holder=nativeHolder();
-  if(holder&&aerialsClient(s->client)&&!aerialsClient(holder->client)){
-    s->leasePending=true;++gVt.leasePending;countAdmission(s);
-    const bool replied=status(s->client,h,0);
-    __atomic_fetch_add(replied?&s->client->stats().admitted:&s->client->stats().declined,1,__ATOMIC_RELAXED);
-    IOLog("PianoVideoVT row66 share: dsta pid %d admitted lease-pending behind player pid %d; status 0, software-decode 0\n",
-      s->client->pid,holder->client->pid);
-    if(!replied)fenceAbandoned(s);
-    IOLockUnlock(registry);
-    return replied?0:kDecodeError;
-  }
-  if(holder&&!aerialsClient(s->client)&&aerialsClient(holder->client)){
-    IOLockLock(holder->lock);
-    bool yield=nativeHolder()==holder&&holder->started&&holder->workerRunning&&!holder->stopping&&
-      !holder->invalidating&&!holder->firstError&&!holder->successor;
-    if(yield){
-      IOLockLock(s->lock);
-      if(s->abandoning)yield=false;
-      else{s->yieldWanted=true;holder->successor=s;holder->retireWanted=true;}
-      IOLockUnlock(s->lock);
+  const bool aerials=aerialsClient(s->client);
+  if(aerials){
+    // The reservation always names a player (the yield below); else the first live holder that is one.
+    Session *behind=nativeReservation();
+    for(unsigned i=0;i<kVtHolders&&!behind;++i){
+      Session *holder=holderAt(i);
+      if(holder&&!aerialsClient(holder->client))behind=holder;
     }
-    IOLockUnlock(holder->lock);
-    if(yield){
-      ++gVt.handoffs;
-      IOLog("PianoVideoVT row66 share: player pid %d takes the lease; aerials session %u retires after its current picture, dsta deferred\n",
-        s->client->pid,holder->native);
+    if(behind){
+      s->leasePending=true;++gVt.leasePending;countAdmission(s);
+      const bool replied=status(s->client,h,0);
+      __atomic_fetch_add(replied?&s->client->stats().admitted:&s->client->stats().declined,1,__ATOMIC_RELAXED);
+      IOLog("PianoVideoVT row66 share: dsta pid %d admitted lease-pending behind player pid %d; status 0, software-decode 0\n",
+        s->client->pid,behind->client->pid);
+      if(!replied)fenceAbandoned(s);
       IOLockUnlock(registry);
-      return 0;
+      return replied?0:kDecodeError;
+    }
+  }else{
+    Session *holder;unsigned after=0;
+    while((holder=aerialsHolderAfter(after))){
+      after=holder->holderOrder;
+      IOLockLock(holder->lock);
+      bool yield=holder->started&&holder->workerRunning&&!holder->stopping&&!holder->invalidating&&!holder->firstError&&!holder->successor;
+      if(yield){
+        IOLockLock(s->lock);
+        if(s->abandoning)yield=false;
+        else{s->yieldWanted=true;holder->successor=s;holder->retireWanted=true;}
+        IOLockUnlock(s->lock);
+      }
+      IOLockUnlock(holder->lock);
+      if(yield){
+        // Reserve the core for the waiting player from here through its start: the entry for the retiring holder goes
+        // when its worker is done, the reservation only when the player's own startNative consumes it.
+        __atomic_store_n(&gVt.reservation,s,__ATOMIC_RELEASE);
+        ++gVt.handoffs;
+        IOLog("PianoVideoVT row66 share: player pid %d takes the lease; aerials session %u retires after its current picture, dsta deferred\n",
+          s->client->pid,holder->native);
+        IOLockUnlock(registry);
+        return 0;
+      }
     }
   }
   IOLockUnlock(registry);
@@ -1559,25 +1620,23 @@ int busyStart(Session *s,const Header &h,bool &handled){
 int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
   IOLockLock(s->lock);const bool abandoned=s->abandoning;IOLockUnlock(s->lock);
   if(abandoned)return kDecodeError;
-  const int rc=[&]{
-    Session *reserved=nativeHolder();
-    if(reserved&&reserved!=s)return -16;   // a closing holder or its named successor reserves the core through handoff
-    return piano_video_native_open(&s->native);
-  }();
+  // Only the handoff reservation refuses here. Whether the core has room (slot, load, backing) is the native layer's answer.
+  Session *reserved=nativeReservation();
+  int rc=reserved&&reserved!=s?-16:piano_video_native_open(&s->native);
+  if(!rc&&!holdNative(s)){s->closeError=piano_video_native_close(s->native);s->native=0;rc=-16;}
   if(rc){
-    clearNativeHolder(s);   // drops only a self-reservation; never another session's acquired lease
+    releaseNative(s);   // drops only a self-reservation; never another session's registration
     ++gVt.nativeBusy;gVt.lastNativeBusy=rc;gVt.lastBusyPid=s->client->pid;
     if(arbitrate){bool handled=false;const int result=busyStart(s,h,handled);if(handled)return result;}
     if(answer)IOLog("PianoVideoVT state: dsta pid %d native lease refused %d (another session holds the core): this session falls back\n",s->client->pid,rc);
     return answer?startError(s,h,webKitFallback(s)?kDecoderUnavailable:kDecodeError):rc;
   }
   s->leased=s->native;s->closeError=0;
-  __atomic_store_n(&gVt.nativeHolder,s,__ATOMIC_RELEASE);
   if(timingLock){
     IOLockLock(timingLock);timingSession=s;lastTimingId=s->leased;IOLockUnlock(timingLock);
   }
   if(const int prepareRc=piano_video_native_prepare(s->native,&s->config,s->client->identity.webKitFamily)){
-    ++gVt.prepareFailed;s->closeError=piano_video_native_close(s->native);s->native=0;clearNativeHolder(s);
+    ++gVt.prepareFailed;s->closeError=piano_video_native_close(s->native);s->native=0;releaseNative(s);
     if(prepareRc==pianovideo::kErrNoMemory&&!s->closeError&&aerialsClient(s->client)){
       // Keep the hardware decoder selected, as in the busy handoff. The
       // next picture can try the native lease again when memory is available.
@@ -1597,7 +1656,7 @@ int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
   IOLockLock(s->lock);
   thread_t t=nullptr;
   if(kernel_thread_start(worker,s,&t)!=KERN_SUCCESS){
-    s->stopping=true;IOLockUnlock(s->lock);s->closeError=piano_video_native_close(s->native);s->native=0;clearNativeHolder(s);
+    s->stopping=true;IOLockUnlock(s->lock);s->closeError=piano_video_native_close(s->native);s->native=0;releaseNative(s);
     return answer?startError(s,h,kNoMemory):kNoMemory;
   }
   s->started=s->workerRunning=true;thread_deallocate(t);
@@ -1652,9 +1711,9 @@ void completeLeaseHandoff(Session *s){
   Header h;h.type=cc("dsta");h.request=next->handoffRequest;memcpy(h.uuid,next->uuid,16);
   IOLockLock(next->lock);const bool abandoned=next->abandoning;IOLockUnlock(next->lock);
   if(!abandoned){
-    if(handoffError){clearNativeHolder(next);startError(next,h,webKitFallback(next)?kDecoderUnavailable:kDecodeError);}
+    if(handoffError){releaseNative(next);startError(next,h,webKitFallback(next)?kDecoderUnavailable:kDecodeError);}
     else startNative(next,h,false,true);
-  }else clearNativeHolder(next);
+  }else releaseNative(next);
   IOLockLock(next->lock);next->yieldWanted=false;IOLockWakeup(next->lock,&next->yieldWanted,false);IOLockUnlock(next->lock);
   if(plus)answerAerialsPlusDec(plus,handoffError);
   IOLog("PianoVideoVT row66 share: player dsta completed after aerials close session %u status %d\n",s->leased,handoffError);
@@ -2203,7 +2262,9 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     case cc("dsts"):case cc("dtil"):status(c,h,kUnsupported);IOLog("PianoVideoVT V5a: tiles rejected before-DMA 1\n");break;
     case cc("dfrm"):{
       if(s->leasePending){
-        if(nativeHolder()){IOLockUnlock(c->lock);return kBadState;}
+        // It stays pending while the core is spoken for or full: asking the native layer per dropped picture would
+        // count a refusal per frame.
+        if(nativeReservation()||nativeLive()>=piano_video_native_session_limit()){IOLockUnlock(c->lock);return kBadState;}
         Header startHeader{};startHeader.type=cc("dsta");startHeader.request=s->handoffRequest;memcpy(startHeader.uuid,s->uuid,16);
         const int rc=startNative(s,startHeader,false,false);
         if(rc){IOLockUnlock(c->lock);return kBadState;}
