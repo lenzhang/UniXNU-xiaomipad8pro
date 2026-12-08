@@ -1,0 +1,24 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -39,7 +39,7 @@ static uint64_t gTimerStatsHz = 0;         // CNTFRQ_EL0 when armcpu-timer-stats
+ static bool gRaiseTimerPriority = false;    // armcpu-timer-priority=1
+ static uint32_t gIdleLatencyNs = 0;        // armcpu-idle-latency-us, set by the boot CPU
+ static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
+-static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
++static bool gSelfIpi = true;                // every core sends itself SGI 0 from initCPU: XNU clears SIGPdisabled only when the core takes its first IPI, and until then cpu_idle() returns at once and the core spins at 100% (armcpu-self-ipi=0 disables)
+ volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
+ // IRQ drains (ArmCpu::interrupt takes interrupts until none is pending) that took more than 128, and the most one took. A burst
+ // of timer pops is normal under a hypervisor: a vCPU held off its core finds the next deadline rtclock_intr set already past
+@@ -497,9 +497,9 @@ bool ArmCpu::start (IOService *provider)
+   unsigned skip = 0;
+   PE_parse_boot_argn ("armcpu-skip-gic", &skip, sizeof (skip));
+   skipGic = skip != 0;
+-  unsigned selfIpi = 0;
++  unsigned selfIpi = 1;
+   PE_parse_boot_argn ("armcpu-self-ipi", &selfIpi, sizeof (selfIpi));
+-  gSelfIpi = selfIpi == 1;
++  gSelfIpi = selfIpi != 0;
+   unsigned spiIpi = 0;
+   PE_parse_boot_argn ("armcpu-spi-ipi", &spiIpi, sizeof (spiIpi));
+   gSpiIpi = spiIpi == 1;

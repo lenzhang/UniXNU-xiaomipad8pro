@@ -172,6 +172,7 @@ These are the bring-up and diagnostic switches relevant to the daily profile and
 | Argument | Scope | Effect |
 |---|---|---|
 | `sheng-smp=1 smp=1` | Native boot | Starts all eight ADT CPUs on both legacy ArmCpu and ArmCpu 16040839 or newer. |
+| `armcpu-self-ipi=0` | Native boot | Turns off the boot self-IPI that every core sends from `initCPU`, on by default since [ArmCpu patch 0008](../patches/armcpu/0008-self-ipi-default-on.patch) as in the June source: XNU clears `SIGPdisabled` on a core's first IPI, so without it CPUs 1–7 take no IPIs and never idle. |
 | `native-ufs-root=1 native-ufs-root-part=linux_rootfs` | Installed root and reference-layout RAM tests | Publishes the OS and SystemOS windows on `linux_rootfs`. |
 | `data-persist=2 data-store-part=linux_data data-store-lba=71859642` | Installed Data | Resumes the direct store at its bound LBA. `data-persist=0` keeps changes volatile, the 27.3 RAM builder's default. [Store guard](data-store.md#3-the-store-guard) |
 | `data-store-concurrent=2` | Installed daily | Starts the store serial and arms post-mount promotion. The startup job switches a healthy resumed store to concurrent mode. [Data startup job](data-store.md#concurrent-mode-at-boot-piano-data-concurrent-2026-11-26) |
