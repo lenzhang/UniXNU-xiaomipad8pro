@@ -381,7 +381,7 @@ def check_renamed_args(kc, entries, adt):
     """Refuse a profile that gives a renamed platform argument only its legacy spelling.
 
     KC is the collection path, ENTRIES maps entry names to loader lines, and ADT is the payload ADT bytes.
-    smp=1 is mandatory with the renamed ArmCpu (except the intentional cpus=1 control entry). The other
+    smp=1 and armcpu-self-ipi=1 are mandatory with the renamed ArmCpu (except the intentional cpus=1 control entry). The other
     renamed arguments keep their compiled defaults unless the profile carries the legacy token; then the
     new token must carry the same value. Exact NUL-delimited C strings avoid matching suffixes of old names.
     """
@@ -399,6 +399,10 @@ def check_renamed_args(kc, entries, adt):
         values = {name_of(word): word.split('=', 1)[1] for word in words if '=' in word}
         if values.get('cpus') == '1':
             continue
+        if any(row[3] == 'smp' for row in renamed) and values.get(name_of(SELF_IPI_ARG)) != '1':
+            got = f'armcpu-self-ipi={values[name_of(SELF_IPI_ARG)]}' if name_of(SELF_IPI_ARG) in values else 'no armcpu-self-ipi'
+            failures.append(f'{entry}: KC ArmCpu 16040839 defaults the boot self-IPI off: require {SELF_IPI_ARG} '
+                            f'(else SIGPdisabled is never cleared: no IPIs, no idle); the profile has {got}')
         for component, pin, legacy, current in renamed:
             mandatory = current == 'smp'
             if not mandatory and legacy not in values:
