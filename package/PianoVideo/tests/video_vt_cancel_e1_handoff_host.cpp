@@ -57,14 +57,15 @@ struct ResidentHw {
   bool dmaAlloc(Dma &) { std::abort(); }  // UC and tables stay resident in this fixture
   void dmaFree(Dma &) { std::abort(); }
   void reclaimArenaMemory() { std::abort(); }
-  bool arenaAlloc(Dma &d, uint32_t bytes) {
-    assert(!d.arena && !d.arenaPages && !d.arenaBytes);
-    d.arena = arena;
-    d.arenaPages = pages;
-    d.arenaBytes = bytes;
+  // The one session of this fixture (a decoder, or the encoder that follows it) gets its arena here.
+  bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes) {
+    assert(!a.arena && !a.arenaPages && !a.arenaBytes);
+    a.arena = arena;
+    a.arenaPages = pages;
+    a.arenaBytes = bytes;
     return true;
   }
-  void arenaFree(Dma &d, bool) { d.arena = nullptr; d.arenaPages = nullptr; d.arenaBytes = 0; }
+  void arenaFree(SessionArena &a, bool) { a = SessionArena{}; }
   void delayUs(uint32_t) {}
   void note(const char *, ...) {}
 };
@@ -72,6 +73,7 @@ struct ResidentHw {
 struct Resident {
   ResidentHw hw;
   Bringup<ResidentHw> core{hw};
+  SessionMemory mem;   // the live session's layout and arena (the decoder's, or the encoder's while it holds the core)
   stream::Owner owner;
   std::vector<uint64_t> words, pages, avcTable;
   std::vector<uint32_t> queues;
@@ -126,7 +128,7 @@ struct Resident {
 
   void remap() {
     const auto bankSyncs = hw.bankSyncs, globalSyncs = hw.globalSyncs;
-    assert(!core.prepareResidentSession());
+    assert(!core.prepareResidentSession(mem));
     assert(hw.bankSyncs == bankSyncs + 1 && hw.globalSyncs == globalSyncs + 1);
     assert(hw.registers == residentRegisters && words == hw.deviceTable);
     vsmmu::Tables device = core.tables;
@@ -136,8 +138,8 @@ struct Resident {
       assert(vsmmu::walk(device, kIovaBase + 4096 * i) == pa);
     }
     std::vector<uint64_t> expected(pages.size());
-    for (unsigned slot = 0; slot < core.layout.used; ++slot) {
-      const auto &b = core.layout.buf[slot];
+    for (unsigned slot = 0; slot < mem.layout.used; ++slot) {
+      const auto &b = mem.layout.buf[slot];
       for (unsigned off = 0; off < b.capacity; off += 4096) {
         const unsigned page = (b.off + off) / 4096;
         assert(!expected.at(page));
@@ -160,7 +162,7 @@ struct Resident {
     core.avcHeight = format.s.codedHeight;
     remap();
     if (format.isHevc()) {
-      assert(core.layout.hevc && core.layout.hevcGeometry.bitDepth == 10 && words != avcTable);
+      assert(mem.layout.hevc && mem.layout.hevcGeometry.bitDepth == 10 && words != avcTable);
     } else if (avcTable.empty()) {
       avcTable = words;
     } else {
@@ -192,17 +194,17 @@ struct Resident {
     assert(core.encGeometry.configure(640, 480));
     remap();
     assert(words != decodeTable);
-    auto *arp = core.layout.find(enc::BufArp, 0);
+    auto *arp = mem.layout.find(enc::BufArp, 0);
     assert(arp && vsmmu::walk(core.tables, arp->iova()) == pages[arp->off / 4096]);
     const auto encodeTable = words;
     const unsigned syncs = hw.globalSyncs;
 
     encfixture::Peer peer;
-    peer.bind(core.encGeometry, core.layout, core.dma.arena, core.mem);
+    peer.bind(core.encGeometry, mem.layout, mem.arena.arena, core.mem);
     peer.rawBatch = 4;
     peer.reorderFirstBatch = peer.zeroRawTimestamps = peer.reportArpOnStop = true;
     peer.dropCloseAck = dropClose;
-    enc::EncodeSelfTest tx(peer, core.layout);
+    enc::EncodeSelfTest tx(peer, mem.layout);
     tx.g = core.encGeometry;
     tx.set.frames = 8;
     tx.sessionId = sid;
@@ -219,7 +221,7 @@ struct Resident {
 
     core.encoder = false;
     assert(!owner.closing(sid, false));
-    if (!rc) assert(!core.retireArena());
+    if (!rc) assert(!core.retireArena(mem));
     owner.closed(rc && core.dmaHeld, rc);
     if (dropClose) {
       assert(rc == kErrHfiTimeout && !tx.r.closed && arp->queued && !peer.arp.empty());
@@ -290,7 +292,7 @@ int piano_video_native_close(uint32_t sid, bool *dmaStopped) {
   std::lock_guard lock(r.mutex);
   assert(r.cancelled && !r.loans && !r.pictures && !r.owner.closing(sid, false));
   r.pendingDecode.clear();
-  assert(!r.core.retireArena());
+  assert(!r.core.retireArena(r.mem));
   r.owner.closed(false);
   ++r.closes;
   r.cv.notify_one();
@@ -631,7 +633,7 @@ void quarantine() {
   vt.reply(cc("dsta"), 2, kDecodeError);
   vt.request(cc("-dec"), 93);
   assert(boot.words == words && boot.hw.deviceTable == words && boot.hw.globalSyncs == syncs);
-  assert(boot.core.layout.find(enc::BufArp, 0)->queued && boot.core.dmaHeld && boot.owner.phase == stream::Owner::Poisoned);
+  assert(boot.core.dmaHeld && boot.owner.phase == stream::Owner::Poisoned && boot.mem.layout.find(enc::BufArp, 0)->queued);
 }
 }
 

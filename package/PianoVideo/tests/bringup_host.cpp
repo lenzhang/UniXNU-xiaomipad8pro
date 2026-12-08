@@ -679,31 +679,30 @@ struct Model {
     d.uc = reinterpret_cast<volatile uint32_t *>(uc.data());
     return true;
   }
-  bool arenaAlloc(Dma &d, uint32_t bytes)
+  // One session's arena: the model's pages and bytes, described by the session's own SessionArena.
+  bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes)
   {
     ++arenaAttempts;
     if (arenaFailures) { --arenaFailures; return false; }
     sessionPa.assign(bytes / 4096, 0);
-    d.arenaPages = sessionPa.data();
+    a.arenaPages = sessionPa.data();
     sessionArena.assign(bytes, 0);
-    d.arena = sessionArena.data();
-    d.arenaBytes = bytes;
+    a.arena = sessionArena.data();
+    a.arenaBytes = bytes;
     for (unsigned i = 0; i < sessionPa.size(); ++i) {
-      d.arenaPages[i] = i < 2 ? testram::kRegion0Page + i * 4096 : 0x900000000ull + i * 8192ull;
-      phys[d.arenaPages[i]] = sessionArena.data() + 4096 * i;
+      a.arenaPages[i] = i < 2 ? testram::kRegion0Page + i * 4096 : 0x900000000ull + i * 8192ull;
+      phys[a.arenaPages[i]] = sessionArena.data() + 4096 * i;
     }
     return true;
   }
   void reclaimArenaMemory() { ++reclaims; }
-  void arenaFree(Dma &d, bool)
+  void arenaFree(SessionArena &a, bool)
   {
     ++arenaFrees;
     for (auto pa : sessionPa) phys.erase(pa);
     sessionPa.clear();
     sessionArena.clear();
-    d.arena = nullptr;
-    d.arenaPages = nullptr;
-    d.arenaBytes = 0;
+    a = SessionArena{};
   }
   void dmaFree(Dma &d)
   {
@@ -718,8 +717,6 @@ struct Model {
     ++dmaFrees;
     phys.clear();
     d.uc = nullptr;
-    d.arena = nullptr;
-    d.arenaPages = nullptr;
     d.tables = nullptr;
   }
   bool dmaRd(uint16_t sid, uint32_t iova, uint32_t *v)
@@ -1060,6 +1057,7 @@ struct Run {
   std::unique_ptr<Bringup<Model>> b;
   Pin pin;
   Options o;
+  SessionMemory mem;   // the session this run opens (levels 5-6): its layout and arena, never the core's
   Run(unsigned level)
   {
     b = std::make_unique<Bringup<Model>>(*m);
@@ -1070,7 +1068,7 @@ struct Run {
     b->firmware.pinBytes = pin.bytes;
     b->firmware.pinSha = pin.sha;
   }
-  int go() { return b->run(o); }
+  int go() { return b->run(o, o.level >= 5 ? &mem : nullptr); }
 };
 
 static void quiet(const Model &m, const char *what)
@@ -1637,19 +1635,20 @@ static void testV4Lifetime()
     uint32_t bytes=0;
     const uint8_t *db=x.m->cmdDb(&bytes);
     x.b->opt=x.o; x.b->res=rpmh::resources(db,bytes);
-    CHECK(x.b->prepareSession() && x.b->smmuSetup()==0 && x.b->on()==0 && x.b->smmuApply()==0 && x.b->firmware.load()==0 && x.b->bootCore()==0);
-    CHECK(x.b->tables.pageCount == vsmmu::kMaxSessionTablePages && x.b->dma.arena);
-    for (unsigned i=0;i<x.b->dma.arenaBytes/4096;++i) if (x.b->layout.mapped(i)) {
+    CHECK(x.b->prepareSession(x.mem) && x.b->smmuSetup(&x.mem)==0 && x.b->on()==0 && x.b->smmuApply()==0 && x.b->firmware.load()==0 && x.b->bootCore()==0);
+    CHECK(x.b->tables.pageCount == vsmmu::kMaxSessionTablePages && x.mem.arena.arena);
+    for (unsigned i=0;i<x.mem.arena.arenaBytes/4096;++i) if (x.mem.layout.mapped(i)) {
       uint64_t pa=0;
-      CHECK(x.m->translate(kStreamFirst,session::kArenaBase+4096*i,&pa) && pa==x.b->dma.arenaPages[i]);
-      CHECK(x.m->translate(kStreamSecond,session::kArenaBase+4096*i,&pa) && pa==x.b->dma.arenaPages[i]);
+      CHECK(x.m->translate(kStreamFirst,session::kArenaBase+4096*i,&pa) && pa==x.mem.arena.arenaPages[i]);
+      CHECK(x.m->translate(kStreamSecond,session::kArenaBase+4096*i,&pa) && pa==x.mem.arena.arenaPages[i]);
     }
-    session::SelfTest<Bringup<Model>> test(*x.b,x.b->layout);
+    session::SelfTest<Bringup<Model>> test(*x.b,x.mem.layout);
+    test.backing = &x.mem.arena;   // the transaction reads its session's arena
     CHECK(test.run()==kErrHfiTimeout && test.r.stage==session::Finished && test.r.close!=0 && !test.r.closed);
     CHECK(x.b->dmaHeld && x.m->dmaFrees==0 && x.m->fw.authed);
     if (kind==1) x.m->f.scmFail="shutdown";
     if (kind==2) x.m->f.tlbStuck=true;
-    const int rc=x.b->teardown();
+    const int rc=x.b->teardown(&x.mem);
     CHECK(rc==(kind==1?kErrScm:kind==2?kErrSmmu:0));
     CHECK(x.b->dmaHeld==(kind!=0) && x.m->dmaFrees==(kind==0?1u:0u));
     if (!kind) CHECK(x.m->allOff() && !x.m->fw.authed && x.m->last("scm shutdown")<x.m->first("smmu route-off"));
@@ -1665,7 +1664,7 @@ static void testV5DemandLifetime()
     CHECK(x.b->dmaHeld && x.b->dma.session && x.b->pst.on && x.m->fw.authed);
     CHECK(x.b->tables.pageCount == vsmmu::kMaxSessionTablePages);
     CHECK(x.m->fw.session == 0 && x.b->v4.etb == 0 && x.b->rep.collapses == 0); // no autonomous session
-    CHECK(!x.b->layout.find(enc::BufArp, 0) && !x.m->logged("E1 "));
+    CHECK(!x.mem.layout.find(enc::BufArp, 0) && !x.m->logged("E1 "));
     if (kind == 1) x.m->f.scmFail = "shutdown";
     if (kind == 2) x.m->f.tlbStuck = true;
     if (kind == 3) x.m->f.releaseSmrStuck = true;
@@ -1683,14 +1682,14 @@ static void testNativeQuarantine()
   // precede every cleanup MMIO, PAS shutdown, domain detach and physical off.
   for (unsigned kind=0;kind<4;++kind) {
     Run x(6);
-    x.b->dma.mixedArena = kind == 2;
+    x.mem.arena.mixed = kind == 2;
     CHECK(x.go()==kOk && x.b->dmaHeld && x.b->pst.on && x.m->fw.authed);
     session::Buffer *arp = nullptr;
     if (kind == 0) {
-      CHECK(x.b->retireArena() == kOk);
+      CHECK(x.b->retireArena(x.mem) == kOk);
       x.b->encoder = true;
-      CHECK(x.b->encGeometry.configure(640, 480) && x.b->prepareResidentSession() == kOk);
-      arp = x.b->layout.find(enc::BufArp, 0);
+      CHECK(x.b->encGeometry.configure(640, 480) && x.b->prepareResidentSession(x.mem) == kOk);
+      arp = x.mem.layout.find(enc::BufArp, 0);
       CHECK(arp);
       if (arp) arp->queued = true;   // emulate an E1 CLOSE timeout with ARP outstanding
       x.b->quarantineReason = kErrHfiTimeout;
@@ -1701,8 +1700,8 @@ static void testNativeQuarantine()
       uint64_t pa = 0;
       CHECK(x.m->translate(kStreamFirst, session::kArenaBase, &pa) && pa == testram::kRegion0Page);
       CHECK(x.m->translate(kStreamSecond, session::kArenaBase + 4096, &pa) && pa == testram::kRegion0Page + 4096);
-      CHECK(x.m->translate(kStreamFirst, session::kArenaBase + 8192, &pa) && pa == x.b->dma.arenaPages[2] && pa > 0x880000000ull);
-      const auto &buf = *x.b->layout.find(session::Bitstream, 0);
+      CHECK(x.m->translate(kStreamFirst, session::kArenaBase + 8192, &pa) && pa == x.mem.arena.arenaPages[2] && pa > 0x880000000ull);
+      const auto &buf = *x.mem.layout.find(session::Bitstream, 0);
       CHECK(!x.m->translate(kStreamFirst, buf.iova() + buf.capacity, &pa));
       CHECK(x.b->checkFault() == kErrFault);
     }
@@ -1710,15 +1709,15 @@ static void testNativeQuarantine()
     const unsigned reads=x.b->ops.reads,writes=x.b->log.writes,frees=x.m->dmaFrees;
     const auto calls=x.m->calls;
     const int want=kind==0?kErrHfiTimeout:(kind==1||kind==3)?kErrWatchdog:kErrFault;
-    CHECK(x.b->teardown()==want && x.b->quarantineReason==want);
+    CHECK(x.b->teardown(&x.mem)==want && x.b->quarantineReason==want);
     CHECK(x.b->ops.reads==reads+(kind==3?1u:0u) && x.b->log.writes==writes && x.m->calls==calls);
     CHECK(x.b->dmaHeld && x.b->pst.on && x.m->fw.authed && x.m->dmaFrees==frees);
     if (arp)
-      CHECK(arp->queued && vsmmu::walk(x.b->tables, arp->iova()) == x.b->dma.arenaPages[arp->off / 4096]);
-    CHECK(x.b->teardown()==want && x.b->ops.reads==reads+(kind==3?1u:0u) && x.b->log.writes==writes);
+      CHECK(arp->queued && vsmmu::walk(x.b->tables, arp->iova()) == x.mem.arena.arenaPages[arp->off / 4096]);
+    CHECK(x.b->teardown(&x.mem)==want && x.b->ops.reads==reads+(kind==3?1u:0u) && x.b->log.writes==writes);
     CHECK(x.m->logged("no-cleanup-MMIO 1 reboot-required 1"));
     if (kind == 2) {
-      CHECK(x.b->dma.arena && x.b->dma.arenaPages && x.b->dma.tables && x.b->dma.arenaBytes == x.b->layout.arenaBytes());
+      CHECK(x.mem.arena.arena && x.mem.arena.arenaPages && x.b->dma.tables && x.mem.arena.arenaBytes == x.mem.layout.arenaBytes());
       CHECK(x.m->logged("session arena quarantined:"));
     }
     quiet(*x.m,"native failure quarantine");
@@ -1730,7 +1729,7 @@ static void testNativeQuarantine()
   CHECK(fault.go()==kOk && fault.b->dmaHeld);
   fault.b->rep.fsr=2;
   const unsigned reads=fault.b->ops.reads,writes=fault.b->log.writes;
-  CHECK(fault.b->v3fail(kStepSmmuRoute,kErrFault)==kErrFault && fault.b->dmaHeld);
+  CHECK(fault.b->v3fail(kStepSmmuRoute,kErrFault,&fault.mem)==kErrFault && fault.b->dmaHeld);
   CHECK(fault.b->ops.reads==reads && fault.b->log.writes==writes && fault.m->dmaFrees==0);
 
   Run watchdog(6);
@@ -1747,14 +1746,14 @@ static void testSessionArenaPressure()
     Owner lease;
     if (resident) {
       CHECK(x.go() == kOk);
-      CHECK(x.b->retireArena() == kOk && x.m->arenaFrees == 1 && x.b->dmaHeld);
+      CHECK(x.b->retireArena(x.mem) == kOk && x.m->arenaFrees == 1 && x.b->dmaHeld);
     }
     uint32_t sid = 0;
     CHECK(lease.acquire(&sid) == 0);
     const unsigned writes = x.m->writes, reads = x.b->ops.reads, attempts = x.m->arenaAttempts;
     x.m->arenaFailures = 2;
-    CHECK((resident ? x.b->prepareResidentSession() : x.go()) == kErrNoMemory);
-    CHECK(x.b->sessionRefused && !x.b->dma.arena && !x.b->quarantineReason && x.b->dmaHeld == resident);
+    CHECK((resident ? x.b->prepareResidentSession(x.mem) : x.go()) == kErrNoMemory);
+    CHECK(x.b->sessionRefused && !x.mem.arena.arena && !x.b->quarantineReason && x.b->dmaHeld == resident);
     CHECK(x.m->arenaAttempts == attempts + 2 && x.m->reclaims == 1);
     CHECK(x.m->writes == writes && x.b->ops.reads == reads && x.m->fw.session == 0);
     CHECK(lease.closing(sid, false) == 0);
@@ -1762,23 +1761,23 @@ static void testSessionArenaPressure()
     CHECK(lease.phase == Owner::Idle);
     CHECK(lease.acquire(&sid) == 0);
     x.m->arenaFailures = 1;
-    CHECK((resident ? x.b->prepareResidentSession() : x.go()) == kOk);
+    CHECK((resident ? x.b->prepareResidentSession(x.mem) : x.go()) == kOk);
     CHECK(x.m->arenaAttempts == attempts + 4 && x.m->reclaims == 2 && !x.b->sessionRefused);
-    const auto span = x.b->dma.arenaBytes;
-    const auto first = x.b->layout.base;
+    const auto span = x.mem.arena.arenaBytes;
+    const auto first = x.mem.layout.base;
     uint64_t pa = 0;
-    CHECK(first == session::kArenaBase && x.m->translate(kStreamFirst, first, &pa) && pa == x.b->dma.arenaPages[0]);
-    CHECK(lease.closing(sid, false) == 0 && x.b->retireArena() == kOk);
+    CHECK(first == session::kArenaBase && x.m->translate(kStreamFirst, first, &pa) && pa == x.mem.arena.arenaPages[0]);
+    CHECK(lease.closing(sid, false) == 0 && x.b->retireArena(x.mem) == kOk);
     lease.closed(false);
     CHECK(lease.phase == Owner::Idle && x.m->arenaFrees == (resident ? 2u : 1u));
-    CHECK(!x.b->dma.arena && !x.b->dma.arenaPages && x.b->dmaHeld && x.b->firstHfi);
+    CHECK(!x.mem.arena.arena && !x.mem.arena.arenaPages && x.b->dmaHeld && x.b->firstHfi);
     for (uint32_t off = 0; off < span; off += 4096)
       CHECK(vsmmu::walk(x.b->tables, first + off) == 0);
     CHECK(x.m->translate(kStreamFirst, kIovaBase, &pa) && pa == x.b->dma.pages[0]);
-    CHECK(lease.acquire(&sid) == 0 && x.b->prepareResidentSession() == kOk && x.b->layout.base == first);
+    CHECK(lease.acquire(&sid) == 0 && x.b->prepareResidentSession(x.mem) == kOk && x.mem.layout.base == first);
     x.m->R(kSmmu + x.b->plan.cb() + vsmmu::kTlbStatus) = 1;
     x.m->f.tlbStuck = true;
-    CHECK(x.b->retireArena() == kErrSmmu && x.b->dma.arena && x.b->dma.arenaPages);
+    CHECK(x.b->retireArena(x.mem) == kErrSmmu && x.mem.arena.arena && x.mem.arena.arenaPages);
     CHECK(x.m->arenaFrees == (resident ? 2u : 1u));
   }
 }

@@ -252,6 +252,7 @@ static void residentArenaTests()
 {
   TestHw hw;
   Bringup<TestHw> core(hw);
+  SessionMemory mem;   // each layout built below is this session's, mapped through the core's tables
   core.avcWidth = 1920;
   core.avcHeight = 1088;
   std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), uc(vsmmu::kUcPages);
@@ -269,19 +270,19 @@ static void residentArenaTests()
     core.hevc = false;
     core.bitdepth = 8;
     core.encoder = bootEnabled("piano-video=6 piano-video-enc=0");
-    CHECK(core.prepareLayout() && !core.layout.hevc && core.layout.used > 10);
-    CHECK(!core.layout.find(9, 0) && hw.log.find("E1") == std::string::npos);
-    CHECK(session::buildArena(tables, core.layout, pages.data()));
+    CHECK(core.prepareLayout(mem) && !mem.layout.hevc && mem.layout.used > 10);
+    CHECK(!mem.layout.find(9, 0) && hw.log.find("E1") == std::string::npos);
+    CHECK(session::buildArena(tables, mem.layout, pages.data()));
     const auto avcLeaves = words;
-    const uint32_t avcBytes = core.layout.arenaBytes();
-    CHECK(session::unmapArena(tables, core.layout.base, avcBytes));
+    const uint32_t avcBytes = mem.layout.arenaBytes();
+    CHECK(session::unmapArena(tables, mem.layout.base, avcBytes));
 
     for (const auto &size : kE1Sizes) {
       core.encoder = bootEnabled("piano-video=6 piano-video-enc=1");
       CHECK(core.encGeometry.configure(size.width, size.height));
-      CHECK(core.prepareLayout() && core.layout.used == (size.vpssBytes ? 15u : 14u));
-      CHECK(session::buildArena(tables, core.layout, pages.data()));
-      const auto *arp = core.layout.find(9, 0);
+      CHECK(core.prepareLayout(mem) && mem.layout.used == (size.vpssBytes ? 15u : 14u));
+      CHECK(session::buildArena(tables, mem.layout, pages.data()));
+      const auto *arp = mem.layout.find(9, 0);
       if (arp) {
         for (unsigned i = 0; i < 50; ++i)
           CHECK(vsmmu::walk(tables, arp->iova() + i * 4096) == pages[arp->off / 4096 + i]);
@@ -292,20 +293,20 @@ static void residentArenaTests()
       }
       CHECK(vsmmu::walk(tables, kIovaBase) == uc[0]);
       CHECK(words != avcLeaves);
-      CHECK(session::unmapArena(tables, core.layout.base, core.layout.arenaBytes()));
+      CHECK(session::unmapArena(tables, mem.layout.base, mem.layout.arenaBytes()));
 
       core.encoder = false;
       core.hevc = true;
       core.bitdepth = 10;
-      CHECK(core.prepareLayout() && core.layout.hevc && core.layout.arenaBytes() == 188 * 1024 * 1024);
-      CHECK(session::buildArena(tables, core.layout, pages.data()));
-      CHECK(session::unmapArena(tables, core.layout.base, core.layout.arenaBytes()));
+      CHECK(core.prepareLayout(mem) && mem.layout.hevc && mem.layout.arenaBytes() == 188 * 1024 * 1024);
+      CHECK(session::buildArena(tables, mem.layout, pages.data()));
+      CHECK(session::unmapArena(tables, mem.layout.base, mem.layout.arenaBytes()));
       core.hevc = false;
       core.bitdepth = 8;
-      CHECK(core.prepareLayout() && !core.layout.find(9, 0));
-      CHECK(session::buildArena(tables, core.layout, pages.data()));
+      CHECK(core.prepareLayout(mem) && !mem.layout.find(9, 0));
+      CHECK(session::buildArena(tables, mem.layout, pages.data()));
       CHECK(words == avcLeaves);
-      CHECK(session::unmapArena(tables, core.layout.base, avcBytes));
+      CHECK(session::unmapArena(tables, mem.layout.base, avcBytes));
     }
   }
 }

@@ -10,9 +10,13 @@ build = Path(sys.argv[1])
 source = (video / 'PianoVideo.cpp').read_text()
 
 
-def section(first, end):
-    start = source.index(first)
-    return source[start:source.index(end, start)]
+def section(text, first, end):
+    start = text.index(first)
+    return text[start:text.index(end, start)]
+
+
+# The real per-session layout + arena types (VideoSession.h), verbatim: NativeOwner owns one.
+session_memory = section((video / 'VideoSession.h').read_text(), "// One session's arena backing", 'namespace session\n')
 
 
 unit = build / 'direct_fallback.cpp'
@@ -75,17 +79,17 @@ template<class Hw> struct Bringup {
   WriteLog writes;
   Ops<Hw> ops{hw,writes};
   struct { uint32_t cb() { return 0x10000; } } plan;
-  struct { uint64_t *arenaPages=nullptr; } dma;
-  Layout layout;
   vsmmu::Tables tables;
 };
 Bringup<KernelHw> gBringup;
 namespace pianovideo {
+''' + session_memory + '''
 namespace codec { struct Config {}; }
 namespace diagnostic { struct History {}; }
 namespace session {
 template<class Core> struct SelfTest {
   bool rawStarted=true;
+  const SessionArena *backing=nullptr;
   struct { int error=0; } r;
   struct { unsigned n=2; } psc;
   struct { bool rawHeld[stream::Raws]={}; } ledger;
@@ -97,33 +101,34 @@ template<class Core> struct SelfTest {
 };
 }
 }
-''' + section('struct DirectTarget {', '} gDirectStats;') + '''} gDirectStats;
+''' + section(source, 'struct DirectTarget {', '} gDirectStats;') + '''} gDirectStats;
 NativeOwner *gNativeOwner;
 stream::Owner gNativeState;
-''' + section('namespace {\nuint64_t directKey', 'extern "C" void piano_video_direct_report')
-    + section('extern "C" int piano_video_native_output_arm', 'extern "C" void piano_video_native_cancel')
+''' + section(source, 'namespace {\nuint64_t directKey', 'extern "C" void piano_video_direct_report')
+    + section(source, 'extern "C" int piano_video_native_output_arm', 'extern "C" void piano_video_native_cancel')
     + '''
 static void run(bool oldMapping, bool restoreTimeout)
 {
   auto &core=gBringup;
-  assert(core.layout.init(320,240));
-  const auto arenaBytes=core.layout.arenaBytes();
+  NativeOwner owner;
+  auto &layout=owner.mem.layout;
+  assert(layout.init(320,240));
+  const auto arenaBytes=layout.arenaBytes();
   const unsigned count=vsmmu::sessionTablePages(arenaBytes);
   std::vector<uint64_t> words(count*512), arena(arenaBytes/4096), uc(vsmmu::kUcPages);
   for(unsigned i=0;i<arena.size();++i)arena[i]=0x900000000ull+4096ull*i;
   for(unsigned i=0;i<uc.size();++i)uc[i]=0x8d0000000ull+4096ull*i;
   core.tables={words.data(),0x8e0000000ull,count};
-  core.dma.arenaPages=arena.data();
+  owner.mem.arena.arenaPages=arena.data();
   assert(vsmmu::build(core.tables,uc.data(),unsigned(uc.size()),0x8e1000000ull));
-  assert(buildArena(core.tables,core.layout,arena.data()));
+  assert(buildArena(core.tables,layout,arena.data()));
   const auto pristine=words;
-  const Buffer &slot0=*core.layout.find(Raw,0),&slot1=*core.layout.find(Raw,1);
-  NativeOwner owner;
+  const Buffer &slot0=*layout.find(Raw,0),&slot1=*layout.find(Raw,1);
   gNativeOwner=&owner;gNativeState={};gDirectStats={};
   uint32_t sid;
   assert(!gNativeState.acquire(&sid));
-  const uint64_t bytes=core.layout.rawBytes();
-  owner.directMode=2;owner.plannedStride=core.layout.picStride();owner.plannedScanlines=core.layout.picScanlines();
+  const uint64_t bytes=layout.rawBytes();
+  owner.directMode=2;owner.plannedStride=layout.picStride();owner.plannedScanlines=layout.picScanlines();
   owner.directPageCap=bytes/4096;owner.directPages=new uint64_t[owner.directPageCap];
   IOMemoryDescriptor old{0xa00000000ull,bytes}, next{0xa10000000ull,bytes}, later{0xa20000000ull,bytes};
   core.hw.timeout=false;

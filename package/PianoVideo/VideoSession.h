@@ -17,6 +17,23 @@
 #include "vt/PianoVideoVTContract.h"   // auCapBytes: the stream submit's one-AU bound moves with piano-video-au-4m
 namespace pianovideo
 {
+// One session's arena backing: the owner that frees it (PianoVideo.cpp's ArenaBacking, or whatever a host model uses), the
+// copyback CPU alias and its page list. VideoBringup.h allocates it per session and maps it through the core's tables
+// (VideoArena.h). It belongs to the session that opened it (PianoVideo.cpp's NativeOwner or encoder transaction), never to
+// the core: the core keeps the UC region, the queues and the tables, and two live sessions have two of these.
+struct SessionArena {
+  void *owner = nullptr;
+  bool mixed = false;   // the arena as VM pages behind a copyback CPU alias (cache-maintained by SelfTest)
+  uint32_t arenaBytes = 0;
+  volatile uint8_t *arena = nullptr;
+  uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
+  explicit operator bool() const { return arena != nullptr; }
+};
+// A session's memory: its IOVA-placed buffer layout and the arena behind it, allocated together and retired together.
+struct SessionMemory {
+  session::Layout layout;
+  SessionArena arena;
+};
 namespace session
 {
 // The stream submit copies a whole AU into one Bitstream slot; both AU caps must always fit the slot size.
@@ -321,6 +338,16 @@ public:
   diagnostic::History *history = nullptr; // storage belongs to the native owner, never the kernel stack
   void (*timeoutObserver)(void *, const SelfTest &) = nullptr;
   void *observerContext = nullptr;
+  // The arena behind this session's layout. A native session binds its own (SessionArena: one per live session, owned
+  // by its NativeOwner); a host peer without one keeps reading its owner's `dma.arena`, the original single view (an owner
+  // that has no such member, the core itself, reads none: every transaction on it binds a session arena).
+  const SessionArena *backing = nullptr;
+  template <class T> static auto peerArena(const T &owner) -> decltype(owner.dma.arena) { return owner.dma.arena; }
+  static volatile uint8_t *peerArena(...) { return nullptr; }
+  template <class T> static auto peerMixed(const T &owner) -> decltype(owner.dma.mixedArena) { return owner.dma.mixedArena; }
+  static bool peerMixed(...) { return false; }
+  volatile uint8_t *sessionArena() const { return backing ? backing->arena : peerArena(o); }
+  bool sessionMixedArena() const { return backing ? backing->mixed : peerMixed(o); }
   explicit SelfTest(Owner &owner, Layout &l) : o(owner), layout(l) {}
   Observation observation() const {
     Observation s; s.r=r;s.psc=psc;s.ledger=ledger;s.sid=sessionId;s.token=token;s.deadline=deadline;s.outputCount=outputCount;
@@ -943,10 +970,10 @@ public:
       return;
     }
     o.hw.barrier();
-    if (o.dma.mixedArena)
-      o.hw.invalidateFromPoc(const_cast<const uint8_t *>(o.dma.arena + b->off), v[7]);
+    if (sessionMixedArena())
+      o.hw.invalidateFromPoc(const_cast<const uint8_t *>(sessionArena() + b->off), v[7]);
     char hash[65];
-    o.hw.hashActive(o.dma.arena + b->off, hash);
+    o.hw.hashActive(sessionArena() + b->off, hash);
     o.hw.note("V4 active SHA256 %s", hash);
     r.checksum = sameText(hash, kGolden);
     o.hw.note("V4 RAW FBD decoded %u active 115200 checksum %s readonly %u", r.decoded, r.checksum ? "PASS" : "FAIL",
@@ -1154,8 +1181,8 @@ public:
     deadline = o.hw.nowUs() + 5000000;
     Buffer &input = *layout.find(Bitstream, 0);
     for (unsigned i = 0; i < accessUnitBytes; ++i)
-      o.dma.arena[input.off + i] = accessUnit[i];
-    if (o.dma.mixedArena) o.hw.cleanToPoc(const_cast<const uint8_t *>(o.dma.arena + input.off), accessUnitBytes);
+      sessionArena()[input.off + i] = accessUnit[i];
+    if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(sessionArena() + input.off), accessUnitBytes);
     else o.hw.barrier();
     if (streaming && (!ledger.accept(token) || !ledger.submit(token,0))) return fail(kErrHfi);
     ++r.etb;
@@ -1216,12 +1243,12 @@ public:
       // the check. Preserve the barrier and the exact descriptor/queue order.
       if (streaming && layout.general) { o.hw.barrier(); if (buffer(b)) return r.error; continue; }
       for (unsigned j = 0; j < layout.rawBytes(); ++j)
-        o.dma.arena[b.off + j] = 0xa5;
-      if (o.dma.mixedArena)
-        o.hw.cleanToPoc(const_cast<const uint8_t *>(o.dma.arena + b.off), layout.rawBytes());
+        sessionArena()[b.off + j] = 0xa5;
+      if (sessionMixedArena())
+        o.hw.cleanToPoc(const_cast<const uint8_t *>(sessionArena() + b.off), layout.rawBytes());
       char hash[65];
       if(layout.general){o.hw.barrier();if(buffer(b))return r.error;continue;}
-      o.hw.hashActive(o.dma.arena + b.off, hash);
+      o.hw.hashActive(sessionArena() + b.off, hash);
       if (sameText(hash, kGolden))
         return fail(kErrHfi);
       o.hw.note("V4 sentinel RAW index %u active SHA256 %s differs-golden 1", i, hash);
@@ -1259,8 +1286,8 @@ public:
     if(!ledger.accept(t)||!ledger.submit(t,unsigned(index)))return fail(kErrHfi);
     Buffer &b=*layout.find(Bitstream,unsigned(index));
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
-    for(unsigned i=0;i<size;++i)o.dma.arena[b.off+i]=bytes[i];
-    if (o.dma.mixedArena) o.hw.cleanToPoc(const_cast<const uint8_t *>(o.dma.arena + b.off), size);
+    for(unsigned i=0;i<size;++i)sessionArena()[b.off+i]=bytes[i];
+    if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(sessionArena() + b.off), size);
     else o.hw.barrier();
     token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
     if (frameLogging())
@@ -1281,7 +1308,7 @@ public:
     if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
     if (frameLogging())
       o.hw.note("V6 RAW recycle session %08x token %llu index %u raw-reuse %u",sessionId,(unsigned long long)t,index,ledger.rawReuse);
-    if (o.dma.mixedArena && (r.error || o.rep.fsr || o.watchdogSeen)) return 0;
+    if (sessionMixedArena() && (r.error || o.rep.fsr || o.watchdogSeen)) return 0;
     if(!directOutput && !cleanup && !r.error && !(r.drainAck&&r.last))return buffer(*b);
     return 0;
   }

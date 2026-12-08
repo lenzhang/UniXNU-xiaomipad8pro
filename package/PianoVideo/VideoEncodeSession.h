@@ -13,6 +13,7 @@
 #include "VideoIrq.h"
 #include "VideoHfi.h"
 #include "VideoSmmu.h"
+#include "VideoSession.h"   // SessionArena: the encoder session's own arena backing
 
 namespace pianovideo
 {
@@ -61,6 +62,14 @@ public:
   uint32_t commandAck = 0, ackPort = 0;
   uint64_t outputOrder = 0;
   StreamOutput outputs[kBitstreams];
+  // The arena behind this session's layout: the encoder session's own (SessionArena), or its owner's `dma.arena` (host peers).
+  const SessionArena *backing = nullptr;
+  template <class T> static auto peerArena(const T &owner) -> decltype(owner.dma.arena) { return owner.dma.arena; }
+  static volatile uint8_t *peerArena(...) { return nullptr; }
+  template <class T> static auto peerMixed(const T &owner) -> decltype(owner.dma.mixedArena) { return owner.dma.mixedArena; }
+  static bool peerMixed(...) { return false; }
+  volatile uint8_t *sessionArena() const { return backing ? backing->arena : peerArena(o); }
+  bool sessionMixedArena() const { return backing ? backing->mixed : peerMixed(o); }
   EncodeSelfTest(Owner &owner, session::Layout &l) : o(owner), layout(l) {}
 
   void stage(Stage s)
@@ -186,9 +195,9 @@ public:
     b->queued = false;
     ++r.fbd;
     FrameRecord &rec = frames[f];
-    const volatile uint8_t *data = o.dma.arena + b->off + v[6];
+    const volatile uint8_t *data = sessionArena() + b->off + v[6];
     // The firmware owned this slot through FBD. No CPU writes are allowed while it is queued.
-    if (o.dma.mixedArena) o.hw.invalidateFromPoc(const_cast<const uint8_t *>(data), v[7]);
+    if (sessionMixedArena()) o.hw.invalidateFromPoc(const_cast<const uint8_t *>(data), v[7]);
     else o.hw.barrier();
     // Copy out first (the buffer goes back to the firmware below), then classify the copy.
     const uint32_t at = r.streamBytes;
@@ -401,7 +410,7 @@ public:
     if (!streaming || !outputStarted || drainSent || size != g.rawBytes || !raw) return kErrArgument;
     auto *slot = freeRaw(0);
     if (!slot) return 1;
-    volatile uint8_t *base = o.dma.arena + slot->off;
+    volatile uint8_t *base = sessionArena() + slot->off;
     // RAW slots are page aligned and NV12 capacity is a multiple of a word.
     // Aligned stores also work on the extra-RAM write-combined mapping.
     using Word = uint64_t __attribute__((may_alias));
@@ -410,7 +419,7 @@ public:
       memcpy(&word, raw + i, sizeof word);
       *reinterpret_cast<volatile Word *>(base + i) = word;
     }
-    if (o.dma.mixedArena) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), size);
+    if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), size);
     else o.hw.barrier();
     // Arm the request only after claiming a RAW slot. Backpressure must not
     // change firmware state or apply this request to another frame.
@@ -431,8 +440,8 @@ public:
     auto *slot = layout.find(BufBitstream, index);
     if (!slot || slot->queued || !out || ready.size > cap ||
         ready.offset > slot->size || ready.size > slot->size - ready.offset) return fail(kErrHfi, Buffers);
-    const volatile uint8_t *data = o.dma.arena + slot->off + ready.offset;
-    if (o.dma.mixedArena) o.hw.invalidateFromPoc(const_cast<const uint8_t *>(data), ready.size);
+    const volatile uint8_t *data = sessionArena() + slot->off + ready.offset;
+    if (sessionMixedArena()) o.hw.invalidateFromPoc(const_cast<const uint8_t *>(data), ready.size);
     else o.hw.barrier();
     using Word = uint64_t __attribute__((may_alias));
     uint32_t i = 0;
@@ -480,10 +489,10 @@ public:
     for (unsigned f = 0; f < set.frames; ++f) {
       session::Buffer *raw = nullptr;
       if (wait([this, f, &raw] { return (raw = freeRaw(f % kRaws)) != nullptr; }, 2000)) return r.error;
-      volatile uint8_t *base = o.dma.arena + raw->off;
+      volatile uint8_t *base = sessionArena() + raw->off;
       pattern(g, f, [base](uint32_t at, uint8_t v) { base[at] = v; });
       // Publish the payload before ETB gives Iris permission to read it.
-      if (o.dma.mixedArena) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), g.rawBytes);
+      if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), g.rawBytes);
       else o.hw.barrier();
       frames[f].etbUs = o.hw.nowUs();
       deadline = o.hw.nowUs() + 5000000;

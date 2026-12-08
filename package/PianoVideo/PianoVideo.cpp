@@ -949,7 +949,9 @@ struct KernelHw {
     IOFreeData(ledger, uint64_t(slots) * sizeof(uint64_t));
     return ok;
   }
-  bool arenaAlloc(Dma &d, uint32_t bytes)
+  // One session's arena (VideoSession.h SessionArena): a fresh backing, or the parked one when the layout matches. core is the
+  // live core memory: its pages join the uniqueness ledger, and its tables are the ones the arena is mapped through.
+  bool arenaAlloc(SessionArena &a, const Dma &core, uint32_t bytes)
   {
     auto *backing = takeIdleArena();
     if (backing && backing->bytes != bytes) {
@@ -961,7 +963,7 @@ struct KernelHw {
       backing = new ArenaBacking;
       if (!backing) return false;
       backing->bytes = bytes;
-      if (!wireArena(*backing, d)) {
+      if (!wireArena(*backing, core)) {
         delete backing;
         ::note("session arena allocation refused bytes %u", bytes);
         return false;
@@ -970,22 +972,24 @@ struct KernelHw {
     auto *base = reinterpret_cast<uint8_t *>(backing->map->getVirtualAddress());
     bzero(base, bytes);
     ::cleanToPoc(base, bytes);
-    d.arena = base;
-    d.arenaPages = backing->pages;
-    d.arenaBytes = bytes;
-    d.arenaOwner = backing;
-    d.mixedArena = true;
+    a.arena = base;
+    a.arenaPages = backing->pages;
+    a.arenaBytes = bytes;
+    a.owner = backing;
+    a.mixed = true;
     __atomic_store_n(&activeArenaBytes, bytes, __ATOMIC_RELAXED);
     ::note("session arena %s bytes %u pages %u", reused ? "reused" : "allocated", bytes, bytes / 4096);
     return true;
   }
-  void arenaFree(Dma &d, bool decay)
+  // The arena object reads empty afterwards; its backing is parked for the next matching layout or freed.
+  void arenaFree(SessionArena &a, bool decay)
   {
-    auto *backing = static_cast<ArenaBacking *>(d.arenaOwner);
-    d.arenaOwner = nullptr;
-    d.arenaPages = nullptr;
-    d.arena = nullptr;
-    d.arenaBytes = 0;
+    auto *backing = static_cast<ArenaBacking *>(a.owner);
+    a.owner = nullptr;
+    a.arenaPages = nullptr;
+    a.arena = nullptr;
+    a.arenaBytes = 0;
+    a.mixed = false;
     __atomic_store_n(&activeArenaBytes, 0, __ATOMIC_RELAXED);
     // The KPI does not replay pressure transitions from before registration.
     // Sample the current level outside the cache lock before parking pages.
@@ -1006,9 +1010,9 @@ struct KernelHw {
     }
     freeArena(backing);
   }
-  IOMemoryDescriptor *loanArena(const Dma &d, const session::Buffer &b)
+  IOMemoryDescriptor *loanArena(const SessionArena &a, const session::Buffer &b)
   {
-    auto *backing = static_cast<ArenaBacking *>(d.arenaOwner);
+    auto *backing = static_cast<ArenaBacking *>(a.owner);
     return backing ? IOSubMemoryDescriptor::withSubRange(backing->memory, b.off, b.size, kIODirectionInOut) : nullptr;
   }
   void hashActive(const volatile uint8_t *base, char text[65])
@@ -1047,6 +1051,8 @@ struct DirectTarget {
 };
 struct NativeOwner {
   Bringup<KernelHw> &core;
+  // This session's own layout and arena (VideoSession.h): built and leased at prepare, retired at close. Never the core's.
+  SessionMemory mem;
   session::SelfTest<Bringup<KernelHw>> tx;
   IOMemoryDescriptor *loans[stream::Raws] = {};
   codec::Config config;
@@ -1065,8 +1071,11 @@ struct NativeOwner {
   uint32_t directPageCap = 0, plannedStride = 0, plannedScanlines = 0;
   int armed = -1;
   bool armedDirect = false;
-  NativeOwner() : core(gBringup), tx(core, core.layout) {}
+  NativeOwner() : core(gBringup), tx(core, mem.layout) { tx.backing = &mem.arena; }
 };
+// The bring-up ladder's own level 5 transaction (piano-video=5: the kernel AVC self-test) is a session too: its layout and
+// arena live here for that run, as a native session's live in its NativeOwner.
+SessionMemory gLadderSession;
 // machdep.piano_video_direct_state. Written by the one session worker; read as text.
 struct DirectStats {
   uint64_t sessions = 0, pictures = 0, copied = 0, noDestination = 0, installs = 0, reuses = 0, refusedLayout = 0, refusedMemory = 0;
@@ -1144,11 +1153,17 @@ void hashBytes(const uint8_t *bytes, uint32_t size, char text[65])
 // the core like a failed decode session (no reopen in this boot); a pass leaves it resident for the next VT session.
 constexpr uint32_t kEncStreamCap = 256 * 1024;
 using EncoderTransaction = enc::EncodeSelfTest<Bringup<KernelHw>>;
+// The E1 self-test's own session memory (layout + arena), for the one run per boot; the VT encoder's is allocated with its transaction.
+SessionMemory gEncSelfTestSession;
+// The VT encoder session's transaction and its own layout and arena: one live encoder, exclusive with every decoder session.
 EncoderTransaction *gVTEncoder;
+SessionMemory *gVTEncoderMemory;
 uint32_t gVTEncoderId, gVTEncoderCodec;
 int gVTEncoderError;
 
-int prepareEncoderCore(Bringup<KernelHw> &core, const enc::Geometry &geometry)
+// core is set to the encoder geometry, then gets firmware and this session's arena: the cold path boots the firmware, the
+// resident path leases a new arena for memory (the layout and arena are the encoder session's own, as a decoder's are).
+int prepareEncoderCore(Bringup<KernelHw> &core, SessionMemory &mem, const enc::Geometry &geometry)
 {
   core.encoder = true;
   core.encGeometry = geometry;
@@ -1156,11 +1171,11 @@ int prepareEncoderCore(Bringup<KernelHw> &core, const enc::Geometry &geometry)
     Options options;
     options.level = 6;
     options.mmcxFloor = gArgs.mmcxFloor;
-    const int rc = core.run(options);
+    const int rc = core.run(options, &mem);
     if (!rc) gHw.attachIrq();   // K11 #32: once per boot, before the encoder's first HFI wait
     return rc;
   }
-  const int rc = core.prepareResidentSession();
+  const int rc = core.prepareResidentSession(mem);
   if (!rc) gHw.attachIrq();
   return rc;
 }
@@ -1190,7 +1205,9 @@ void encodeSelfTest(IOService *service)
     return;
   }
   auto &core = gBringup;
-  auto *t = new enc::EncodeSelfTest<Bringup<KernelHw>>(core, core.layout);
+  // E1 runs at most once per boot on its own thread: its session memory is this one static object (never the 16 KiB stack).
+  SessionMemory &mem = gEncSelfTestSession;
+  auto *t = new enc::EncodeSelfTest<Bringup<KernelHw>>(core, mem.layout);
   uint8_t *stream = static_cast<uint8_t *>(IOMallocZero(kEncStreamCap));
   const uint64_t beginUs = nowUs();
   const bool resident = core.firstHfi;
@@ -1198,21 +1215,22 @@ void encodeSelfTest(IOService *service)
   if (!t || !stream) rc = kErrNoMemory;
   else if (!t->g.configure(w, h)) rc = kErrArgument;
   else {
+    t->backing = &mem.arena;
     t->sessionId = sid;
     t->set.frames = gEnc.frames;
     t->set.bitrate = gEnc.kbps * 1000;
     t->stream = stream;
     t->streamCap = kEncStreamCap;
-    rc = prepareEncoderCore(core, t->g);
+    rc = prepareEncoderCore(core, mem, t->g);
     refused = core.sessionRefused;
     note("E1 encode core ready status %d session %08x resident %u layout %u entries %u backing %u", rc, sid, unsigned(resident),
-         core.layout.bytes, core.layout.used, core.dma.arenaBytes);
+         mem.layout.bytes, mem.layout.used, mem.arena.arenaBytes);
     if (!rc) rc = t->run();
   }
   // The decoder's close discipline: any device-level fault or a failed session poisons the reservation.
   if (!rc) rc = core.rep.error ? core.rep.error : core.watchdogSeen ? kErrWatchdog : core.rep.fsr ? kErrFault : core.quarantineReason;
   if (!rc && !t->r.pass()) rc = kErrHfi;
-  if (!rc) rc = core.retireArena();
+  if (!rc) rc = core.retireArena(mem);
   const bool pass = !rc;
   if (t && stream && t->r.streamBytes) {
     char digest[65];
@@ -1233,7 +1251,7 @@ void encodeSelfTest(IOService *service)
   service->setProperty("piano-video-enc-result", text);
   if (rc && !refused) {
     if (!core.quarantineReason) core.quarantineReason = rc;
-    if (core.dmaHeld && !core.teardownRc) (void)core.teardown();
+    if (core.dmaHeld && !core.teardownRc) (void)core.teardown(&mem);
   }
   core.encoder = false;
   const bool dmaHeld = core.dmaHeld;
@@ -1307,22 +1325,33 @@ extern "C" int piano_video_native_encoder_prepare(uint32_t sid, const enc::Setti
   if (!narrow && !(settings->codec == enc::CodecEncodeHevc ? piano_video_native_wide_hevc() : piano_video_native_wide_avc()))
     return kErrArgument;
   auto &core = gBringup;
-  auto *tx = new EncoderTransaction(core, core.layout);
-  if (!tx) return kErrNoMemory; // no firmware or arena state changed
+  // The encoder session's own layout and arena, allocated and freed with its transaction.
+  auto *mem = new SessionMemory;
+  auto *tx = mem ? new EncoderTransaction(core, mem->layout) : nullptr;
+  if (!tx) {
+    delete mem;
+    return kErrNoMemory; // no firmware or arena state changed
+  }
+  gVTEncoderMemory = mem;
   gVTEncoder = tx;
+  tx->backing = &mem->arena;
   tx->streaming = true;
   if (!tx->g.configure(width, height, settings->codec, settings->rc, settings->tenBit)) {
     delete tx;
+    delete mem;
     gVTEncoder = nullptr;
+    gVTEncoderMemory = nullptr;
     return kErrArgument;
   }
   tx->sessionId = sid;
   tx->set = *settings;
-  gVTEncoderError = prepareEncoderCore(core, tx->g);
+  gVTEncoderError = prepareEncoderCore(core, *mem, tx->g);
   if (core.sessionRefused) {
     const int rc = gVTEncoderError;
     delete tx;
+    delete mem;
     gVTEncoder = nullptr;
+    gVTEncoderMemory = nullptr;
     gVTEncoderError = 0;
     core.encoder = false;
     return rc;
@@ -1372,13 +1401,15 @@ extern "C" int piano_video_native_encoder_close(uint32_t sid)
     if (gVTEncoder->r.closed && !gVTEncoder->deviceError && !close) rc = 0;
     else rc = close ? close : kErrHfi;
   }
-  if (!rc && gVTEncoder) rc = core.retireArena();
+  if (!rc && gVTEncoder) rc = core.retireArena(*gVTEncoderMemory);
   if (rc) {
     if (!core.quarantineReason) core.quarantineReason = rc;
-    if (core.dmaHeld && !core.teardownRc) (void)core.teardown();
+    if (core.dmaHeld && !core.teardownRc) (void)core.teardown(gVTEncoderMemory);
   }
   delete gVTEncoder;
+  delete gVTEncoderMemory;
   gVTEncoder = nullptr;
+  gVTEncoderMemory = nullptr;
   gVTEncoderError = 0;
   core.encoder = false;
   IOLockLock(gNativeLock);
@@ -1432,12 +1463,14 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   owner->core.avcWidth=codedWidth;owner->core.avcHeight=codedHeight;
   owner->core.hevc=format->isHevc();owner->core.vp9=format->isVp9();owner->core.av1=format->isAv1();owner->core.bitdepth=format->depth;
   auto &core=owner->core;
+  // This session's layout and arena: the cold path boots the firmware with them, the resident path leases a fresh arena.
+  auto &mem=owner->mem;
   const bool resident=core.firstHfi;
   if (resident) {
-    rc=core.prepareResidentSession();
+    rc=core.prepareResidentSession(mem);
   } else {
     Options options; options.level=6; options.mmcxFloor=gArgs.mmcxFloor;
-    rc=core.run(options);
+    rc=core.run(options, &mem);
   }
   if (core.sessionRefused) {
     delete owner;
@@ -1450,7 +1483,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   if(!rc)gHw.attachIrq();   // K11 #32: once per boot, before the session's first HFI wait
   if(!rc){
     note("session arena leased session %08x backing %u layout %u resident %u",
-         sid,core.dma.arenaBytes,core.layout.arenaBytes(),unsigned(resident));
+         sid,mem.arena.arenaBytes,mem.layout.arenaBytes(),unsigned(resident));
     owner->tx.expectedPoc=format->s.pocType;
     owner->tx.expectedProfile=format->hfiProfile();
     owner->tx.expectedLevel=format->hfiLevel();
@@ -1468,23 +1501,23 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
     owner->tx.initialPsc=owner->tx.psc;
     if(format->isAv1())note("AV1 native bounded profile 0 level %u depth 8 active %ux%u coded %ux%u backing %u reserved %u Ncap11 inputs2x7077888 persist 1865728 scratch4",
       format->hfiLevel(),format->s.width,format->s.height,codedWidth,codedHeight,
-      owner->core.layout.arenaBytes(),owner->core.layout.bytes);
+      mem.layout.arenaBytes(),mem.layout.bytes);
     else if(format->isVp9())note("VP9 native bounded profile %u level %u depth %u active %ux%u coded %ux%u backing %u reserved %u Ncap9 inputs2x14155776 persist 9268992 scratch2",
       format->hfiProfile(),format->hfiLevel(),format->depth,format->s.width,format->s.height,codedWidth,codedHeight,
-      owner->core.layout.arenaBytes(),owner->core.layout.bytes);
+      mem.layout.arenaBytes(),mem.layout.bytes);
     else if(format->isHevc())note("V9e HEVC bounded Main/Main10 backing %u reserved %u Ncap10 active %ux%u coded %ux%u profile %u level %u tier %u depth %u scratch4",
-      owner->core.layout.arenaBytes(),owner->core.layout.bytes,format->s.width,format->s.height,codedWidth,codedHeight,
+      mem.layout.arenaBytes(),mem.layout.bytes,format->s.width,format->s.height,codedWidth,codedHeight,
       format->hfiProfile(),format->hfiLevel(),format->hfiTier(),format->depth);
-    else if(owner->core.layout.avcWide)note("AVC-4K native bounded AVC %ux%u coded %ux%u profile %u level %u (idc %u) backing %u reserved %u Ncap%u scratch4",
+    else if(mem.layout.avcWide)note("AVC-4K native bounded AVC %ux%u coded %ux%u profile %u level %u (idc %u) backing %u reserved %u Ncap%u scratch4",
       format->s.width,format->s.height,format->s.codedWidth,format->s.codedHeight,format->hfiProfile(),format->hfiLevel(),format->s.level,
-      owner->core.layout.arenaBytes(),owner->core.layout.bytes,owner->core.layout.maxN());
+      mem.layout.arenaBytes(),mem.layout.bytes,mem.layout.maxN());
     else note("V8 native bounded AVC %ux%u coded %ux%u profile %u level %u Ncap16 scratch4",format->s.width,format->s.height,
       format->s.codedWidth,format->s.codedHeight,format->hfiProfile(),format->hfiLevel());
     if(owner->directMode){
       // One frame list for the largest RAW slot; without it the session copies as before.
-      owner->directPageCap=(owner->core.layout.rawBytes()+4095)/4096;
+      owner->directPageCap=(mem.layout.rawBytes()+4095)/4096;
       owner->directPages=static_cast<uint64_t *>(IOMallocData(owner->directPageCap*sizeof(uint64_t)));
-      if(!owner->directPages||!owner->core.layout.general){
+      if(!owner->directPages||!mem.layout.general){
         if(owner->directPages)IOFreeData(owner->directPages,owner->directPageCap*sizeof(uint64_t));
         owner->directPages=nullptr;owner->directMode=0;
       }
@@ -1563,10 +1596,10 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
     note("V6 native no-output session %08x token %llu attributed-drop 1",sid,(unsigned long long)f.token);
     return 0;
   }
-  auto *b=o.core.layout.find(session::Raw,next->index);
+  auto *b=o.mem.layout.find(session::Raw,next->index);
   if(!b||b->queued||b->pendingRelease||b->readonly||!o.tx.ledger.ownsRaw(next->index,next->token)||o.loans[next->index])
     return o.tx.fail(kErrHfi);
-  auto *loan=o.core.hw.loanArena(o.core.dma,*b);
+  auto *loan=o.core.hw.loanArena(o.mem.arena,*b);
   if(!loan)return kErrNoMemory;
   session::SelfTest<Bringup<KernelHw>>::OutputFrame f;
   if(!o.tx.popOutput(f)){loan->release();return o.tx.fail(kErrHfi);}
@@ -1577,16 +1610,16 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
     if(direct)++gDirectStats.pictures;else if(f.bytes)++gDirectStats.copied;
     o.armed=-1;o.armedDirect=false;
   }
-  if (o.core.dma.mixedArena && f.bytes && !direct) {
+  if (o.mem.arena.mixed && f.bytes && !direct) {
     // RAW DMA completed before the loan. The CPU only reads this aligned buffer.
-    ::cleanToPoc(const_cast<const uint8_t *>(o.core.dma.arena + b->off), b->size);
+    ::cleanToPoc(const_cast<const uint8_t *>(o.mem.arena.arena + b->off), b->size);
   }
   o.loans[f.index]=loan;
-  frame->memory=loan;frame->cpu=direct?nullptr:o.core.dma.arena+b->off;frame->length=b->size;
+  frame->memory=loan;frame->cpu=direct?nullptr:o.mem.arena.arena+b->off;frame->length=b->size;
   frame->direct=direct;
   frame->deviceMemory=false;   // the arena is VM pages with a copyback alias: ordinary loads
   frame->fbdUs=f.fbdUs;frame->iova=b->iova();frame->token=f.token;frame->index=f.index;
-  const auto &l=o.core.layout;const auto &psc=o.tx.psc;
+  const auto &l=o.mem.layout;const auto &psc=o.tx.psc;
   const uint32_t width=l.picWidth();
   const uint32_t height=l.picHeight();
   const uint32_t stride=l.picStride();
@@ -1663,9 +1696,9 @@ int directRelease(NativeOwner &o)
   const unsigned mapped = directMappedCount(o);
   for (unsigned i = 0; i < session::DirectSlots::Max; ++i) {
     if (!directMapped(o, i)) continue;
-    session::Buffer *b = o.core.layout.find(session::Raw, i);
+    session::Buffer *b = o.mem.layout.find(session::Raw, i);
     unsigned first = 0, leaves = 0;
-    if (!b || !session::retargetRaw(o.core.tables, o.core.layout, *b, o.core.dma.arenaPages, nullptr, 0, &first, &leaves)) { ok = false; continue; }
+    if (!b || !session::retargetRaw(o.core.tables, o.mem.layout, *b, o.mem.arena.arenaPages, nullptr, 0, &first, &leaves)) { ok = false; continue; }
     o.core.hw.cleanToPoc(o.core.tables.cpu + first, uint64_t(leaves) * sizeof(uint64_t));
   }
   if (mapped && ok && !vsmmu::tlbSync(o.core.ops, o.core.plan.cb())) { ++gDirectStats.tlbFailures; ok = false; }
@@ -1726,7 +1759,7 @@ extern "C" int piano_video_native_direct_plan(uint32_t sid, uint64_t size, const
   if (!gNativeOwner || !gNativeState.owns(sid) || !offset || !stride || !planeOffset || !bytes) return -22;
   NativeOwner &o = *gNativeOwner;
   if (!o.directMode || o.uncertainMemory) return 1;
-  const auto &l = o.core.layout;
+  const auto &l = o.mem.layout;
   const uint32_t want = l.picStride();
   const uint32_t lines = l.picScanlines();
   session::DirectSurface surface;
@@ -1757,7 +1790,7 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
   NativeOwner &o = *gNativeOwner;
   if (!o.directMode || !o.tx.rawStarted || o.armed >= 0) return -22;
   if (o.tx.r.error) return o.tx.r.error;
-  auto &l = o.core.layout;
+  auto &l = o.mem.layout;
   const uint32_t stride = l.picStride();
   const uint32_t lines = l.picScanlines();
   const unsigned slots = o.tx.psc.n < 2 ? 2 : o.tx.psc.n;   // the RAW indexes the copy path queues: nothing new for the firmware
@@ -1808,7 +1841,7 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
         ++gDirectStats.refusedMemory;
         break;
       }
-      const bool retargeted = session::retargetRaw(o.core.tables, l, *b, o.core.dma.arenaPages, o.directPages, pages, &first, &leaves);
+      const bool retargeted = session::retargetRaw(o.core.tables, l, *b, o.mem.arena.arenaPages, o.directPages, pages, &first, &leaves);
       if (!leaves) {
         // Validation failed before touching the table. The old mapping is still valid.
         map->release(); memory->complete(); memory->release();
@@ -1935,7 +1968,7 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
       gDirectStats.leaked += kept;
       note("direct output: %u slot(s) with destinations kept wired after failed CLOSE (no SMMU write under quarantine)", kept);
     }
-    if (!rc) rc = owner->core.retireArena();
+    if (!rc) rc = owner->core.retireArena(owner->mem);
     if (!rc && recoverableError) {
       piano_video_lease_recovered=piano_video_lease_recovered+1;
       note("iris-lease: session %08x error %d at stage %u on a healthy core: closed normally, lease idle",
@@ -1945,7 +1978,7 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
       nativeSnapshot(*owner,false);
       // A failed cold bring-up may already have entered quarantine.
       if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
-      if (!owner->core.teardownRc) (void)owner->core.teardown();
+      if (!owner->core.teardownRc) (void)owner->core.teardown(&owner->mem);
     }
     if (owner->prepared)
       note("V9c cycle end reason %s session %08x status %d",rc?"native-failure":"healthy-session-close",sid,rc);
@@ -2156,7 +2189,8 @@ void PianoVideo::bringup()
   o.mmcxFloor = gArgs.mmcxFloor;
   note("level %u: writes start here; every register write is logged the first time it is written", gArgs.level);
   const uint64_t loads0 = gLoads, stores0 = gStores;
-  const int rc = gBringup.run(o);
+  // Level 5's own V4 transaction is a session of this core like any other: its layout and arena are the ladder's.
+  const int rc = gBringup.run(o, gArgs.level >= 5 ? &gLadderSession : nullptr);
   setProperty("piano-video-bringup", gBringup.rep.summary);
   note("bring-up: %s", gBringup.rep.summary);
   note("bring-up %s: %llu MMIO loads, %llu stores (%u distinct writes logged, %u repeats); %u pages mapped, %u map failures; DRV-2 "
