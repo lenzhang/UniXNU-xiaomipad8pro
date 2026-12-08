@@ -511,7 +511,7 @@ def exact_store_mode(args):
 # data-persist=2 (NativeUfs.cpp:4427; RootLayout.h poolBootArgumentsValid) and NativeRamBlock publishes the Data disk under pool-only
 # only when the store resumed read-write (NativeRamBlock.cpp:499, 617). native-ufs-pool-only=1 with data-persist=0 (the 2026-12-08
 # recipes) gave neither a root window nor a Data disk: XNU waited for the pool root's IOMedia until the reset and launchd never ran
-# (pad1, four consoles). The pool disk has no SHNGROOT root for the line without pool-only, so no data-persist=0 line boots there:
+# (pad1, eight consoles). The pool disk has no SHNGROOT root for the line without pool-only, so no data-persist=0 line boots there:
 # refused here, before the menu and the FAT are written.
 POOL_ONLY = 'native-ufs-pool-only'
 
@@ -538,14 +538,14 @@ def pool_only_preflight(entries):
             bad.append(f'  {entry}: {shown}')
     if bad:
         raise SystemExit('native-ufs-pool-only: NativeUfs takes a pool-only line only as one native-ufs-pool-only=1 with one '
-                         'data-persist=2. Refused, no image is built (the line as the kernel reads it):\n'
+                         'data-persist=2. Refused: no macOS image is built (the line as the kernel reads it):\n'
                          + '\n'.join(bad)
                          + '\nNativeUfs refuses it before it touches the controller (package/NativeUfs/NativeUfs.cpp:4427: "pool-only '
                          'requires native-ufs-root=1, a macos_data or linux_data store and data-persist=2") and NativeRamBlock then '
                          'refuses the Data disk (package/NativeRamBlock/NativeRamBlock.cpp:499: "pool-only requires a read-write store '
                          'without reset, replace or flatten"): no IOMedia carries the root, XNU waits ("Waiting on <dict ... IOMedia '
                          '...") until the boot guard or piano-reset-after resets the tablet, and launchd never runs (pad1 2026-12-08, '
-                         'four consoles).\n'
+                         'eight consoles).\n'
                          'Pool-only boots from the resumed owner\'s store only, so the pool layout has no volatile-Data boot: a '
                          'kernel-only run leaves native-ufs-pool-only out (no root there either: NativeUfs finds no SHNGROOT manifest '
                          'on that disk); a run that needs launchd on that layout boots data-persist=2 with the installed seed '
