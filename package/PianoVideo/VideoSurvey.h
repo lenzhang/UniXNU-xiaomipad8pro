@@ -134,6 +134,69 @@ inline int oppIndex(uint64_t hz)
   }
   return -1;
 }
+// The table entry a PLL0 configuration is (L and the 16-bit alpha exactly as the table has them), or -1: a rate outside the table.
+inline int pllOppIndex(uint32_t l, uint32_t alpha)
+{
+  for (unsigned i = 0; i < kOppCount; ++i)
+    if ((l & 0xffffu) == kPllOppL[i] && (alpha & 0xffffu) == kPllOppAlpha[i]) return int(i);
+  return -1;
+}
+
+// --------------------------------------------------------------------------------------------------------- the load and its OPP
+// The core's clock follows the load (Linux iris_vpu3x_vpu4x_calculate_frequency per instance, summed over the live instances by
+// iris_set_clocks, then devfreq's ceil into the OPP table; anything above the top entry is clipped to it). Pure: no hardware here.
+// A stream as the formula takes it: its kind (no term of the formula depends on the kind: the cycle counts are the platform's; it
+// is carried for the diagnostics), its picture in macroblocks (the SPS picture in 16x16 blocks rounded up: 3840x2160 = 32400, as the
+// load admission counts it) and its rate in frames per second (0 = not known: 30, Linux's DEFAULT_FPS).
+enum class LoadCodec : uint8_t { Avc, Hevc, Vp9, Av1 };
+struct LoadStream {
+  LoadCodec codec = LoadCodec::Avc;
+  uint32_t mbColumns = 0, mbRows = 0, fps = 0;
+};
+constexpr uint32_t kLoadDefaultFps = 30;
+constexpr uint64_t kMbCyclesVpp = 200, kMbCyclesFwVpp = 66234, kMbCyclesFw = 489583;   // the pipes: kVppPipes (VideoHw.h)
+inline const char *loadCodecName(LoadCodec c)
+{
+  switch (c) {
+  case LoadCodec::Avc: return "avc";
+  case LoadCodec::Hevc: return "hevc";
+  case LoadCodec::Vp9: return "vp9";
+  case LoadCodec::Av1: return "av1";
+  }
+  return "?";
+}
+// One stream's vote in Hz: vpp = macroblocks/s x 200 / 4 pipes, + max(vpp / 20, fps x 66234), x 1.059 (four pipes), x 1.05 (STAGE_2);
+// fw = fps x 489583; the larger of the two. Every term in 64-bit integers, truncated as Linux's div_u64 does.
+inline uint64_t loadStreamHz(const LoadStream &s)
+{
+  const uint64_t fps = s.fps ? s.fps : kLoadDefaultFps;
+  uint64_t vpp = uint64_t(s.mbColumns) * s.mbRows * fps * kMbCyclesVpp / kVppPipes;
+  const uint64_t fifth = vpp / 20, fwVpp = fps * kMbCyclesFwVpp;
+  vpp += fifth > fwVpp ? fifth : fwVpp;
+  vpp += vpp * 59 / 1000;
+  vpp += vpp * 5 / 100;
+  const uint64_t fw = fps * kMbCyclesFw;
+  return vpp > fw ? vpp : fw;
+}
+// The OPP a summed load needs: the first table entry at or above it; above the top entry, the top entry.
+inline unsigned oppForLoad(uint64_t hz)
+{
+  for (unsigned i = 0; i < kOppCount; ++i)
+    if (hz <= uint64_t(kOppMHz[i]) * 1000000u) return i;
+  return kOppCount - 1;
+}
+// The video-mem bandwidth a stream votes, in kbps (Linux iris_platform_vpu3x.c bw_tbl_dec, through iris_calc_bw: the last row whose
+// macroblocks/s the stream does not exceed; the vote is made at DEFAULT_FPS whatever the stream's own rate, as iris does).
+constexpr uint32_t kVideoMemRows = 4;
+constexpr uint64_t kVideoMemMbs[kVideoMemRows] = {2073600, 1036800, 486000, 243000};
+constexpr uint32_t kVideoMemKbps[kVideoMemRows] = {1608000, 826000, 567000, 294000};
+inline uint32_t videoMemKbps(const LoadStream &s)
+{
+  const uint64_t mbs = uint64_t(s.mbColumns) * s.mbRows * kLoadDefaultFps;
+  for (unsigned i = 0; i < kVideoMemRows; ++i)
+    if (mbs <= kVideoMemMbs[i]) return kVideoMemKbps[i];
+  return kVideoMemKbps[0];
+}
 inline const char *gdscState(uint32_t gdscr)
 {
   if (gdscOn(gdscr)) return (gdscr >> 1) & 1u ? "on, hardware-controlled" : "on";

@@ -62,6 +62,14 @@ constexpr uint64_t kXoHz = 19200000;          // bi_tcxo (PLL0's and the RCGs' X
 //   240 MHz svs / low_svs_d1, 338 svs / low_svs, 420 svs_l1 / svs, 444 svs_l1 / svs_l1, 533.333 svs_l1 / nom, 570 nom / nom_l1,
 //   630 nom / turbo. 240 MHz = PLL0's 720 MHz through the mvs0 divider of 3 (inferred from the two tables).
 constexpr uint32_t kOppMHz[7] = {240, 338, 420, 444, 533, 570, 630};
+constexpr uint32_t kOppCount = 7;
+// PLL0 per OPP: the core clock's RCG asks its parent for OPP x 3 (its table is exactly that: 720, 1014, 1260, 1332, 1600, 1710,
+// 1890 MHz), so a load-scaled core clock is PLL0 re-locked (VideoPower.h Power::setOpp) while the RCG's configuration and the /3
+// divider stay as they are. L and the 16-bit alpha give each rate from the 19.2 MHz reference (VideoSurvey.h pllHz pins them).
+constexpr uint32_t kPllOppMHz[kOppCount] = {720, 1014, 1260, 1332, 1600, 1710, 1890};
+constexpr uint32_t kPllOppL[kOppCount] = {37, 52, 65, 69, 83, 89, 98};
+constexpr uint32_t kPllOppAlpha[kOppCount] = {0x8000, 0xd000, 0xa000, 0x6000, 0x5555, 0x1000, 0x7000};
+static_assert(kPllOppL[0] == kPllConfigL && kPllOppAlpha[0] == kPllConfigAlpha, "OPP 0 is the 720 MHz configuration above");
 
 // ------------------------------------------------------------------------------------------------------------- the core
 // iris_vpu_register_defines.h / iris_vpu_common.c / iris_vpu3x.c, offsets from kIris. Regions: VCODEC 0x00000 (the codec, MVS0
@@ -157,6 +165,13 @@ constexpr uint32_t kPllCalL = 0x44u << 16;                          // TRION_PLL
 // PLL already runs: "If the bootloader left the PLL enabled it's likely that there are RCGs that will lock up if we disable it").
 constexpr uint32_t kPll0ConfigCtl = 0x19660387, kPll0ConfigCtlU = 0x098060a0, kPll0ConfigCtlU1 = 0xb416cb20, kPll0UserCtlU = 0x2;
 constexpr uint32_t kPllLockUs = 1500;                               // wait_for_pll: 1500 x 1 us for LOCK_DET
+// PLL0 re-locked while it runs (clk-alpha-pll.c __alpha_pll_trion_set_rate as clk_alpha_pll_lucid_5lpe_set_rate calls it, with the
+// 5LPE latch bits): L_VAL's low 16 bits (the calibration value above kept) and ALPHA_VAL are written, PLL_MODE's LATCH_INPUT is set,
+// two reference cycles (1 us) later ACK_LATCH must be set, LATCH_INPUT is cleared, LOCK_DET is waited for as at the enable, and the
+// output takes 100 us to settle.
+constexpr uint32_t kPllLatchInput = 1u << 14, kPllAckLatch = 1u << 13;
+constexpr uint32_t kPllLatchUs = 100;                               // ACK_LATCH: the 1 us first, then at most this long
+constexpr uint32_t kPllSettleUs = 100;
 // RCG2 (clk-rcg2.c): CMD UPDATE 0, ROOT_EN 1, ROOT_OFF 31; CFG source 10:8, half-divider 4:0 (hid_width 5), mode 13:12, HW_CLK_CTRL 20.
 constexpr uint32_t kRcgUpdate = 1u << 0, kRcgRootEn = 1u << 1, kRcgRootOff = 1u << 31;
 constexpr uint32_t kRcgCfgMask = 0x1fu | 7u << 8 | 3u << 12 | 1u << 20;
@@ -220,6 +235,14 @@ constexpr uint32_t kMxcNeed = kVlvlSvs, kMmcxNeed = kVlvlLowSvs;
 // ABL leaves it at; docs/drivers/gpu.md). Nothing natively votes MMCX, and a DRV-2 vote replaces the DRV's earlier one: a vote below
 // NOM_L1 could take the display's rail away. So the MMCX vote is never below this floor and is never lowered under it.
 constexpr uint32_t kMmcxDisplayFloor = kVlvlNomL1;
+// The operating points above 338 MHz need higher corners (DT iris_opp_table required-opps: 240 svs/low_svs_d1, 338 svs/low_svs,
+// 420 svs_l1/svs, 444 svs_l1/svs_l1, 533 svs_l1/nom, 570 nom/nom_l1, 630 nom/turbo): MXC, then MMCX, per OPP. Row 0 is what the
+// power-on has always voted (its MMCX corner one step above the DT's low_svs_d1); the MMCX need is a need like any other: the shared
+// vote never goes below the display floor above, whatever the row says.
+constexpr uint32_t kVlvlSvsL1 = 0xc0, kVlvlNom = 0x100, kVlvlTurbo = 0x180;
+constexpr uint32_t kOppMxcNeed[kOppCount] = {kVlvlSvs, kVlvlSvs, kVlvlSvsL1, kVlvlSvsL1, kVlvlSvsL1, kVlvlNom, kVlvlNom};
+constexpr uint32_t kOppMmcxNeed[kOppCount] = {kMmcxNeed, kVlvlLowSvs, kVlvlSvs, kVlvlSvsL1, kVlvlNom, kVlvlNomL1, kVlvlTurbo};
+static_assert(kOppMxcNeed[0] == kMxcNeed && kOppMmcxNeed[0] == kMmcxNeed, "OPP 0 is the corners the power-on votes");
 // BCM MM1 (qnm_video_mvp, qns_mem_noc_sf; bcm-voter.c bcm_aggregate_mask: x 0, y enable_mask when any of its nodes has bandwidth):
 // on = commit | valid | y 1, off = commit only (valid 0). The display rides MM0; the path's SH1 (qnm_mnoc_sf, also chm_apps: the
 // CPUs' own traffic, so necessarily on), SH0/MC0/ACV (DDR: PianoA830's host vote or the boot's, both above anything V1-V3 move) and
