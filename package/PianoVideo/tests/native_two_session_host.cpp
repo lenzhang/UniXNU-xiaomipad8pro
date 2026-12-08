@@ -296,7 +296,9 @@ struct TwoHw {
   void cleanToPoc(const uint64_t *p, size_t bytes) { cleanTable.assign(p, p + bytes / sizeof(*p)); }
   bool dmaAlloc(Dma &) { std::abort(); }   // UC and tables stay resident in this fixture
   void dmaFree(Dma &) { std::abort(); }
-  void reclaimArenaMemory() { std::abort(); }
+  void reclaimArenaMemory(uint32_t) { std::abort(); }
+  uint32_t refusedIova = 0;   // k27 0139: the address-space refusals prepareSession counts
+  void noteRefusedIova(uint32_t bytes) { refusedIova += bytes; }
   // Each session gets its own page list (window pages of a range of its own, 768 MiB apart) and its own real CPU backing:
   // the arena alias is the bytes the session writes and the scripted firmware reads back through the same address.
   bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes) {

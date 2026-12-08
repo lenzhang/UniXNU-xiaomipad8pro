@@ -1809,7 +1809,7 @@ static void testSessionArenaPressure()
     CHECK((resident ? x.b->prepareResidentSession(x.mem) : x.go()) == kErrNoMemory);
     CHECK(x.b->sessionRefused && !x.mem.arena.arena && !x.b->quarantineReason && x.b->dmaHeld == resident);
     CHECK(x.m->arenaAttempts == attempts + 2 && x.m->reclaims == 1);
-    CHECK(x.m->reclaimWant == x.b->layout.arenaBytes());   // the kernel's reclaim is asked for the arena's bytes
+    CHECK(x.m->reclaimWant == x.mem.layout.arenaBytes());   // the kernel's reclaim is asked for the arena's bytes
     CHECK(x.m->writes == writes && x.b->ops.reads == reads && x.m->fw.session == 0);
     CHECK(lease.closing(sid, false) == 0);
     lease.closed(false);
