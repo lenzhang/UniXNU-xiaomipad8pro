@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // Native V6 endpoint of the approved UniXNU VT frontend (vt/UPSTREAM).
-// One exclusive, bounded AVC/HEVC stream. Selector3 snapshots,
+// Bounded AVC/HEVC sessions. Selector3 snapshots,
 // validates and enqueues. The worker pumps HFI during asynchronous guest waits;
 // output lookups/maps are scoped to one picture. An emitted picture retains its credit until ACK.
 #ifndef PIANO_VIDEO_VT_HOST_TEST
@@ -11,31 +12,38 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <libkern/crypto/sha2.h>
 #endif
+#include "../LogLine.h"
 #include "PianoVideoVTWire.h"
 #include "PianoVideoVTClient.h"
 #include "PianoVideoVTContract.h"
 #include "PianoVideoVTSurface.h"
+#include "PianoVideoVTCallerSurface.h"
 #include "PianoVideoVTEncodeWire.h"
+#include "PianoVideoVTSamplePool.h"
+#include "../VideoEncodeDirect.h"
 #include "../VideoStreamState.h"
 #include "../VideoDecodeControls.h"
 #include "../VideoOps.h"
 using pianovideo::frameLogging;
 #include "../VideoDirectAttributes.h"
 using namespace vtwire;
+using pianovideo::CopyReason;
+using pianovideo::SamplePool;
 using pianovideo::native::Frame;
 namespace vtclient = pianovideo::vtclient;
 namespace timing = pianovideo::timing;
+namespace vtsurface = pianovideo::vtsurface;
 namespace contract = pianovideo::vtcontract;
 extern "C" {
 volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_frames_in, droidvm_vthost_frames_out, droidvm_vthost_errors;
 volatile uint32_t droidvm_vthost_error_stage, droidvm_vthost_replies, droidvm_vthost_unknown, droidvm_vthost_last_unknown;
 volatile int32_t droidvm_vthost_error_value;
 int proc_selfpid(void);
-task_t proc_task(proc_t);
 // machdep.piano_video_vt_park (ms, default 500 = the daily behaviour since combined13, no boot argument needed; 0 = off): a started decoder session of a client that has had nothing pending for this
 // long gives its native lease up when the same client creates another decoder, instead of that decoder being refused.
 volatile uint32_t piano_video_vt_park_ms = 500;
@@ -44,9 +52,8 @@ volatile uint32_t piano_video_vt_pipeline = 1; // latched at decoder start
 // +dec gives its healthy started predecessor up to this many ms to go QUIET (nothing pending, owed or rejected, idle
 // >= the floor below) before the park at piano-video-vt-park runs; on budget expiry the +dec is refused as before.
 volatile uint32_t piano_video_vt_retire_wait_ms = 250;
-volatile uint32_t piano_video_au_4m = 0;   // piano-video-au-4m (PianoVideo.cpp's readArgs): 0 the 1 MiB AU path, 1 4 MiB
 // piano-video-codecs offers VP9 on bit 0 and AV1 on bit 1. The default
-// publishes native VP9 profile 0 and AV1 Main 8. Wide formats also require the wide codec policy.
+// publishes native VP9 profiles 0/2 and AV1 Main. Wide formats also require the wide codec policy.
 volatile uint32_t piano_video_codecs_mask = pianovideo::kDefaultVideoCodecsMask;
 // Root can select the VP9 diagnostic stub via piano-video-vp9-native=0 or the matching sysctl.
 volatile uint32_t piano_video_vp9_native = pianovideo::kDefaultVp9Native;
@@ -55,7 +62,6 @@ volatile uint32_t piano_video_av1_native = pianovideo::kDefaultAv1Native;
 // IRIS-LEASE: errored sessions whose native close released the lease (a picture-level error on a healthy core). Bumped by
 // piano_video_native_close (PianoVideo.cpp); reported as `lease-recovered` in machdep.piano_video_vt_state.
 volatile uint64_t piano_video_lease_recovered = 0;
-uint64_t piano_video_direct_lock_refusals = 0;
 uint64_t piano_video_direct_pool_pressure = 0;
 uint64_t piano_video_direct_dbuf_unavailable = 0;
 uint64_t piano_video_direct_missing_destination = 0;
@@ -64,6 +70,7 @@ void piano_video_vt_report(char *text, unsigned long size);
 bool piano_video_vt_timing_init();
 void piano_video_vt_timing_report(char *text, unsigned long size);
 }
+
 namespace {
 struct Session;
 // Counters only; each is written from one selector or the one worker at a time closely enough for a report.
@@ -71,13 +78,23 @@ struct Session;
 // The native layer's session ceiling (vt/PianoVideoNative.h carries it through VideoStreamState.h): every session the
 // firmware's max_session_count allows can hold here at once.
 constexpr unsigned kVtHolders = pianovideo::stream::kMaxNativeSessions;
+// Count one outcome per guest-acknowledged image. A native session (even
+// a direct session) can deliver both in-place and arena-backed pictures.
+struct OutputCounts {
+  unsigned long long direct=0, copied=0;
+  void add(bool inPlace) { __atomic_fetch_add(inPlace ? &direct : &copied, 1, __ATOMIC_RELAXED); }
+};
 struct VtStats {
+  OutputCounts images, hevcUhd;
+  unsigned long long encoderDirect=0, encoderStaged=0;
   uint64_t created=0, refusedBusy=0, refusedOther=0, started=0, declined=0, rejected=0, nativeBusy=0, prepareFailed=0, closed=0;
   uint64_t parked=0, parkedFrames=0, retired=0, retired2nd=0, quietTimeouts=0;
   uint64_t handoffs=0, leasePending=0, leaseResumed=0;
+  uint64_t releaseGen=0;       // bumped when a holder (or a reservation) is released by anyone but a refused start's own unwind
+  uint64_t arenaRefusalReasks=0;   // arena-refusal-reasks: a lease-pending dfrm asked the native layer again after a release
   // Encode on the daily desktop: aerials holders an encoder reservation parked, and encoder reservations refused Busy.
   uint64_t encoderParkedAerial=0, encoderBusyRefused=0;
-  uint32_t encoderHeld=0;   // the VT encoder's reservation is held (set by reserveEncoderLease, cleared by releaseEncoderLease)
+  uint32_t encoderHeld=0;   // VT encoder reservations, from successful reserve through close
   Session *holders[kVtHolders] = {};   // every session between its native open and its release
   Session *reservation = nullptr;      // the row 66 share policy's named successor
   unsigned holderOrders = 0;           // registration stamps: the oldest holder retires first
@@ -109,7 +126,6 @@ static_assert(unsigned(vtclient::Kind::Other) + 1 == sizeof clientStats / sizeof
 // CoreVideo's kCVReturnWouldExceedAllocationThreshold, when forwarded in a Dbuf reply.
 constexpr int kPoolAllocationThreshold = -6689;
 constexpr int kDecoderUnavailable = -12913; // kVTVideoDecoderNotAvailableNowErr
-constexpr char kMeasuredRateDecline[] = "declined-rate-measured";
 uint64_t nextMeasuredLogUs = 0;
 
 bool shouldLogMeasuredRate(uint64_t nowUs) {
@@ -121,7 +137,25 @@ bool shouldLogMeasuredRate(uint64_t nowUs) {
 
 struct Client;
 namespace encoder { struct EncoderSession; }
+// The surface each accepted tile is placed into, held from its admission. It survives input EBD, cancellation and a
+// caller dropping its own handle. Only a worker with a returned RAW loan takes the write lock.
+struct Canvas {
+  contract::TileRegion region;
+  contract::TileSpan span[2];
+  vtsurface::Caller target;
+  bool acquire(Session *s,uint32_t id);
+};
+struct Grid {
+  Canvas tile[pianovideo::stream::Credits];
+  bool armRaw=false, armed=false;
+  uint64_t armedToken=0;
+  uint64_t accepted=0, terminal=0, images=0;
+};
 struct Session {
+  Grid *grid=nullptr;
+  uint32_t inputType() const {return grid?cc("dtil"):cc("dfrm");}
+  uint32_t emitType() const {return grid?cc("TDem"):cc("Demt");}
+  uint32_t finishType=cc("dfin");
   Client *client = nullptr;
   uint8_t uuid[16] = {};
   uint32_t native = 0, selectedCodec = 0;
@@ -130,10 +164,8 @@ struct Session {
   IOLock *lock = nullptr;
   bool wideAvcAtStart=false, wideHevcAtStart=false, guardWide=false;
   const char *admissionDecline=nullptr;
-  pianovideo::Cadence cadence, vp9WorkCadence;
-  pianovideo::HevcPacer hevcPacer;
+  pianovideo::Cadence cadence;
   uint32_t cadenceMilliFps = 0;
-  unsigned overDuration = 0;
   timing::Histogram latency;
   uint64_t readyUs=0, emitUs=0, ackWaitUs=0;
   // Only one Demt is on the wire. Keep its publication time when the worker
@@ -150,8 +182,19 @@ struct Session {
   pianovideo::codec::Config config;
   // The transport serializes dcan and dfrm. The worker only reads config.
   pianovideo::codec::Config formatScratch;
+  pianovideo::decode::hevc::Entry entry;
+  contract::FragmentAssembler frag;
+  void discardFragments() { frag.reset([](void *p,uint32_t size){IOFree(p,size);}); }
   pianovideo::stream::Ledger frames;
-  struct Input { uint8_t *bytes=nullptr; uint32_t size=0; uint64_t reply=0, deadline=0, acceptedUs=0; } inputs[pianovideo::stream::Credits];
+  struct Input {
+    SamplePool::Lease storage;
+    uint32_t size=0;
+    uint64_t reply=0, deadline=0, acceptedUs=0;
+    uint32_t mediaMbps=0;
+    bool dropNoOutput=false;
+    pianovideo::stream::Visibility visibility=pianovideo::stream::Visibility::Unknown;
+    void release(){*this={};}
+  } inputs[pianovideo::stream::Credits];
   contract::RejectedFrames rejected;
   bool finishWanted=false;
   // IINA.md: FFmpeg/mpv dfrms carry no ssiz/stia; the acceptance note is logged once per
@@ -164,19 +207,16 @@ struct Session {
   bool replyHasSurface=false;
   int replyError=0;
   uint8_t replyUuid[16]={};
-  IOUserClient *surfaces=nullptr;
-  bool surfacesBorrowed=false;
-  OSObject *kernelSurface=nullptr;   // piano-video-vt-borrow=3: the surface object itself (no user-client lookup, no lease)   // piano-video-vt-borrow: the owner task's own IOSurfaceRoot client, never closed by us
+  // The destination of the picture being delivered, held from its Dbuf reply until the picture is in it. Write-locked
+  // while the copy, or the armed RAW slot of a direct picture, may write it.
+  vtsurface::Caller target;
   unsigned surfaceOpens=0,surfaceCloses=0,maps=0;
-  pianovideo::vtsurface::Lease surfaceLease;
-  uint32_t writeSurfaceID=0;
-  unsigned surfaceLookups=0,surfaceInvalidates=0,surfaceReleases=0;
   Frame frame;
   uint64_t currentToken=0;
   bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
   int currentError=0;
   // The emitted picture owns only its ACK and publication credit. The next
-  // picture has exclusive use of frame, Dbuf, and the existing surface lease.
+  // picture has exclusive use of frame, Dbuf, and target.
   bool pipeline=false;
   // Row 66: this client completes every frame before its dfrm reply (legacy synchronous
   // path: async flag cleared at admission, pipeline off). See aerialsClient().
@@ -186,11 +226,11 @@ struct Session {
     uint64_t token=0, sentUs=0, waitUs=0;
     uint32_t surfaceID=0;
     int replyError=0;
-    bool accepted=false, image=false;
+    bool accepted=false, image=false, zeroCopy=false;
     CopyTiming timing{};
   } emitted;
   struct PreparedEmit {
-    bool ready=false, hasUuid=false, missingDestination=false;
+    bool ready=false, hasUuid=false, missingDestination=false, zeroCopy=false;
     int error=0;
     uint8_t uuid[16]={};
   } prepared;
@@ -198,12 +238,14 @@ struct Session {
   // is submitted, armed under a RAW slot, and emitted when the firmware returns that slot. A destination the firmware did
   // not show (NOSHOW) stays held for the next picture.
   enum class Direct : uint8_t { Idle, Surface, Submit, Decode };
-  bool direct=false, directHeld=false, directPlanned=false;
+  bool direct=false, directHeld=false;
   Direct directStage=Direct::Idle;
   int directInput=-1;
   uint8_t directUuid[16]={};
-  contract::Surface directSurface;
+  contract::Surface directSurface;   // the last destination's layout, kept past its release for the emission and the log
   int directError=0;
+  CopyReason copyReason=CopyReason::ExplicitCopy;
+  unsigned copiesByReason[unsigned(CopyReason::Count)]={};
   unsigned directPictures=0, directCopies=0, directEmpty=0;
   // Row 66 shared lease: a player can retire the aerials holder behind its deferred dsta;
   // an aerials decoder created behind a player is admitted without a worker until its first dfrm.
@@ -212,8 +254,14 @@ struct Session {
   // Aerials +dec arriving while successor is a cross-client player (or an earlier aerials
   // successor) waits here. It is answered after CLOSE and published by the next selector.
   Session *plusDecNext=nullptr;
+  // REA ledger 1 (round 2): set at +dec when this decoder is the aerials client's second, admitted beside its healthy live
+  // decoder: that decoder's native session, for the one admission line at this decoder's native start. 0 otherwise.
+  uint32_t besideNative=0;
   uint64_t handoffRequest=0;
   bool admissionCounted=false, retireWanted=false, leasePending=false, yieldWanted=false;
+  // Share policy follows the arena: the last start was refused for backing (kErrNoMemory); a re-ask waits for a release
+  // after refusalGen (gVt.releaseGen read before that attempt).
+  bool arenaRefused=false;uint64_t refusalGen=0;
   // Parking (piano_video_vt_park_ms): the last accepted picture, and whether the session gave its native lease up while
   // idle. A parked session stays addressable by its UUID; it decodes nothing more (a later dfrm fails that picture).
   uint64_t lastFrameMs=0;
@@ -223,10 +271,11 @@ struct Client {
   void *transport = nullptr;
   bool (*send)(void *, const uint8_t *, uint32_t) = nullptr;
   task_t task = nullptr;
+  SamplePool samples;
+  contract::InputReport inputScratch;    // serialized by the client lock
   vtclient::Identity identity;
   ClientStats &stats() const { return clientStats[unsigned(identity.kind)]; }
   void recordDecline() const { __atomic_fetch_add(&stats().declined, 1, __ATOMIC_RELAXED); }
-  uint64_t yieldHevcUntilMs = 0, yieldVp9UntilMs = 0; // next creation attempt during WebKit's flush
   int pid = 0;
   // Row 66: the owning process's kernel name (proc_name: p_comm, 16 characters), read once at open as the
   // transport reads its owner name. Empty when the process cannot be named.
@@ -245,7 +294,11 @@ struct Client {
   uint64_t nextEncoderRequest = 0x10000;
   // A new session may reuse its predecessor's UUID on this transport.
   uint64_t nextRequest = 100;
-  uint64_t takeRequest() { return nextRequest ? nextRequest++ : 0; }
+  uint64_t takeRequest() {
+    uint64_t id=__atomic_load_n(&nextRequest,__ATOMIC_RELAXED);
+    while(id&&!__atomic_compare_exchange_n(&nextRequest,&id,id+1,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)){}
+    return id;
+  }
 };
 // The live decoder owning a UUID. Every decoder message and every guest reply (Dbuf, Demt) carries one.
 Session *findSession(const Client *c,const uint8_t *uuid){
@@ -265,14 +318,19 @@ void detachLive(Client *c,Session *s){
 // The first free live slot; nullptr when the client holds a decoder in every slot.
 Session **freeLiveSlot(Client *c){for(unsigned i=0;i<Client::Live;++i)if(!c->live[i])return &c->live[i];return nullptr;}
 void delivered(Session *s) {
-  droidvm_vthost_frames_out=droidvm_vthost_frames_out+1;
+  // The outstanding Demt owns the FBD classification, including during
+  // serial completion and while a successor waits in prepared.
+  gVt.images.add(s->emitted.zeroCopy);
+  if(s->config.isHevc() && s->config.s.width==3840 && s->config.s.height==2160)
+    gVt.hevcUhd.add(s->emitted.zeroCopy);
+  __atomic_fetch_add(&droidvm_vthost_frames_out,1,__ATOMIC_RELAXED);
   __atomic_fetch_add(&s->client->stats().frames, 1, __ATOMIC_RELAXED);
   if (auto *stats = decodeStats(s->selectedCodec)) __atomic_fetch_add(&stats->frames, 1, __ATOMIC_RELAXED);
 }
-bool webKitFallback(const Session *s) {
-  return (s->selectedCodec == cc("hvc1") || s->selectedCodec == cc("vp09")) &&
-         s->client->identity.kind == vtclient::Kind::WebKitGpu;
+bool webKitFallback(const Client *c, uint32_t codec) {
+  return (codec == cc("hvc1") || codec == cc("vp09")) && c->identity.kind == vtclient::Kind::WebKitGpu;
 }
+bool webKitFallback(const Session *s) { return webKitFallback(s->client,s->selectedCodec); }
 // Row 66 (REA-row66-keep-hwdecode): WallpaperAerialsExtension drops its last VTDecompressionSession reference
 // without VTDecompressionSessionInvalidate while asynchronous frames are still tracked. When a tracked frame then completes,
 // Apple's paravirtualized decoder runs the client callback under its derived-storage os_unfair_lock, the duct's
@@ -285,6 +343,14 @@ bool webKitFallback(const Session *s) {
 // The kernel name is p_comm (MAXCOMLEN 16): the tablet consoles show "owner pid N name WallpaperAerials".
 constexpr char kAerialsName[] = "WallpaperAerials";
 bool aerialsClient(const Client *c) { return !strcmp(c->name, kAerialsName); }
+// REA ledger 1 (round 2): an aerials client's next +dec is admitted beside its live decoders when every one of them is healthy:
+// started on the core with its worker running, not stopping or invalidating, no error, nothing waiting behind it (no successor,
+// no queued +dec) and not already retiring (a player's yield names a successor; retireWanted alone is the encoder's park).
+// Caller holds s->lock.
+bool aerialsHealthyBeside(const Session *s) {
+  return s->started&&s->workerRunning&&!s->stopping&&!s->invalidating&&!s->firstError&&!s->successor&&!s->plusDecNext&&
+    !s->retireWanted;
+}
 // Video multi-session (d): every session is registered here between its piano_video_native_open and its release, and the
 // native layer decides how many may be open (piano_video_native_session_limit; kVtHolders is its ceiling). Whether the core
 // has room is therefore the native layer's answer (slot, load, IOVA): startNative asks it instead of refusing on a holder.
@@ -296,10 +362,10 @@ unsigned nativeLive() {
 }
 // The first free slot. False only if the native layer outgrew kVtHolders; the caller then closes what it opened.
 bool holdNative(Session *s) {
+  s->holderOrder=__atomic_add_fetch(&gVt.holderOrders,1,__ATOMIC_RELAXED);
   for(unsigned i=0;i<kVtHolders;++i){
     Session *expected=nullptr;
     if(__atomic_compare_exchange_n(&gVt.holders[i],&expected,s,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)){
-      s->holderOrder=__atomic_add_fetch(&gVt.holderOrders,1,__ATOMIC_RELAXED);
       Session *self=s;   // the waiting player's own reservation ends with its start
       __atomic_compare_exchange_n(&gVt.reservation,&self,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
       unsigned seen=__atomic_load_n(&gVt.concurrentHighWater,__ATOMIC_RELAXED);   // two selectors may register at once
@@ -316,20 +382,26 @@ Session *nativeReservation() { return __atomic_load_n(&gVt.reservation,__ATOMIC_
 // A holder entry is an unreferenced pointer. Serialize its use in busyStart with the final
 // release in destroy, so the session and its lock stay alive for the whole H/Ps section.
 IOLock *gHolderLock=nullptr;
-IOLock *holderRegistryLock(){
-  IOLock *lock=__atomic_load_n(&gHolderLock,__ATOMIC_ACQUIRE);if(lock)return lock;
+IOLock *gridWriteLock=nullptr;
+IOLock *sharedLock(IOLock *&slot){
+  IOLock *lock=__atomic_load_n(&slot,__ATOMIC_ACQUIRE);if(lock)return lock;
   IOLock *fresh=IOLockAlloc(),*expected=nullptr;
-  if(__atomic_compare_exchange_n(&gHolderLock,&expected,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return fresh;
+  if(__atomic_compare_exchange_n(&slot,&expected,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return fresh;
   if(fresh)IOLockFree(fresh);return expected;
 }
+IOLock *holderRegistryLock(){return sharedLock(gHolderLock);}
 // Removes s's own registration, and a reservation naming s. Never another session's.
-void releaseNative(Session *s) {
+// A release that frees something bumps gVt.releaseGen (the arena-refused pending session's re-ask stamp), except the unwind
+// of a start the native layer itself refused (`refused`): that start never held the core, so it frees nothing for anyone.
+void releaseNative(Session *s,bool refused=false) {
+  bool freed=false;
   Session *expected=s;
-  __atomic_compare_exchange_n(&gVt.reservation,&expected,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+  freed|=__atomic_compare_exchange_n(&gVt.reservation,&expected,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
   for(unsigned i=0;i<kVtHolders;++i){
     expected=s;
-    __atomic_compare_exchange_n(&gVt.holders[i],&expected,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+    freed|=__atomic_compare_exchange_n(&gVt.holders[i],&expected,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
   }
+  if(freed&&!refused)__atomic_add_fetch(&gVt.releaseGen,1,__ATOMIC_ACQ_REL);
 }
 void failure(Session *s, uint32_t stage, int error) {
   droidvm_vthost_errors = droidvm_vthost_errors + 1;
@@ -346,6 +418,7 @@ bool send(Client *c, const Writer &w, const uint8_t *b) {
 }
 bool status(Client *c, const Header &h, int error) {
   uint8_t b[128]; Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),error);
+  if(h.type==cc("dfrm")||h.type==cc("dtil"))w.u32(cc(",inf"),0);
   if (error || frameLogging())
     IOLog("PianoVideoVT V5a: reply %c%c%c%c request %llu status %d\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error);
   return send(c,w,b);
@@ -354,218 +427,36 @@ void hash(const uint8_t *b, uint32_t n, char out[65]) {
   SHA256_CTX ctx;SHA256_Init(&ctx);SHA256_Update(&ctx,b,n);uint8_t digest[32];SHA256_Final(digest,&ctx);
   const char hex[]="0123456789abcdef";for(unsigned i=0;i<32;++i){out[2*i]=hex[digest[i]>>4];out[2*i+1]=hex[digest[i]&15];}out[64]=0;
 }
-IOService *surfaceRoot() {
-  OSDictionary *matching=IOService::nameMatching("IOSurfaceRoot");
-  IOService *root=matching?IOService::waitForMatchingService(matching,1000000000ULL):nullptr;
-  OSSafeReleaseNULL(matching);return root;
+__attribute__((noinline))
+void logAdmittedSample(const Session *s, const contract::InputReport &r, const uint8_t *input, uint32_t normalized) {
+  char digest[65];
+  hash(input,normalized,digest);
+  IOLog("PianoVideoVT V6: accepted session %u token %llu flags %u normalized-bytes %u SHA256 %s pending %u SW-cap 8388608\n",
+        s->native,uint64_t(r.token),r.flags,normalized,digest,s->frames.pending);
 }
-IOReturn surfaceMethod(Session *s,uint32_t selector,uint32_t id,void *output=nullptr,uint32_t *bytes=nullptr) {
-  uint64_t scalar=id;
-  IOExternalMethodArguments a={};a.version=kIOExternalMethodArgumentsCurrentVersion;a.selector=selector;
-  a.scalarInput=&scalar;a.scalarInputCount=1;a.structureOutput=output;a.structureOutputSize=bytes?*bytes:0;
-  IOUserClient2022 *client=OSDynamicCast(IOUserClient2022,s->surfaces);
-  const IOReturn rc=client?client->externalMethod(selector,reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a)):
-    s->surfaces->callExternalMethod(selector,&a);
-  if(bytes)*bytes=uint32_t(a.structureOutputSize);return rc;
-}
-IOReturn surfaceLockMethod(IOUserClient *surfaces,uint32_t selector,uint32_t id,uint32_t options,void *output,uint32_t &bytes){
-  const pianovideo::vtsurface::WriteRequest input={id,options,0};
-  IOExternalMethodArguments a={};a.version=kIOExternalMethodArgumentsCurrentVersion;a.selector=selector;
-  a.structureInput=&input;a.structureInputSize=sizeof input;a.structureOutput=output;a.structureOutputSize=bytes;
-  IOUserClient2022 *client=OSDynamicCast(IOUserClient2022,surfaces);
-  const IOReturn rc=client?client->externalMethod(selector,reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a)):
-    surfaces->callExternalMethod(selector,&a);
-  bytes=uint32_t(a.structureOutputSize);return rc;
-}
-bool unlockSurfaceWrite(Session *s){
-  if(!s->writeSurfaceID)return true;
-  const uint32_t id=s->writeSurfaceID;uint32_t seed=0,bytes=sizeof seed;
-  const IOReturn rc=surfaceLockMethod(s->surfaces,pianovideo::vtsurface::WriteUnlock,id,0,&seed,bytes);
-  // A successful operation released the lock even if its output is malformed.
-  if(!rc)s->writeSurfaceID=0;
-  if (rc || frameLogging())
-    IOLog("PianoVideoVT V9i: write-unlock token %llu id %u status %08x bytes %u seed %u\n",s->frame.token,id,rc,bytes,seed);
-  if(rc||bytes!=sizeof seed){failure(s,82,rc?int(rc):kBadData);return false;}
-  return true;
-}
-// LT-B5 (ANALYSIS.md section 12 of 20261124-browser-gpu): a sandboxed client's surfaces may refuse a lookup by ID through a second
-// IOSurfaceRoot client of the same task (27.3 "disallowing global lookups"; WebKit's GPU process: kIOReturnNotPermitted). With boot-arg
-// piano-video-vt-borrow=1 the lookup is retried once through that task's own existing IOSurfaceRoot client (IOUserClientCreator
-// "pid N, ..."), which already holds the surface. The borrowed client is retained, never closed by us.
-void closeSurface(Session *s);
-// B1 records survive the kernel ring buffer: the last 8 B1 lines as properties piano-video-vt-b1-<n> on the PV driver service (ioreg).
-static void b1Record(const char *line){
-  static unsigned seq=0;OSDictionary *m=IOService::nameMatching("AppleVideoToolboxParavirtualizationDriver");
-  IOService *pv=m?IOService::copyMatchingService(m):nullptr;OSSafeReleaseNULL(m);if(!pv)return;
-  char key[40];snprintf(key,sizeof key,"piano-video-vt-b1-%u",seq++%8);pv->setProperty(key,line);pv->release();
-}
-// default 3 (the kernel-surface copy) since y12i; piano-video-vt-borrow=0 off, 1/2 the diagnostic lookup walks
-static int pianoVtBorrowMode(){static int b=-1;if(b<0){uint32_t v=3;PE_parse_boot_argn("piano-video-vt-borrow",&v,sizeof v);b=int(v);}return b;}
-static bool pianoVtBorrow(){return pianoVtBorrowMode()>=1;}
-// piano-video-vt-borrow=2 (diagnostic, LT-B5): once per boot, try the refused surface ID through EVERY IOSurfaceRoot client and record
-// which creator's client accepts it (find_surface admits the owner task or a client that knows it); each accepted lookup is undone at
-// once on that same client (selector 56 invalidate, 1 release: the lease's own pair). Nothing is copied.
-static IOReturn clientMethod(IOUserClient *u,uint32_t selector,uint32_t id,void *out,uint32_t *bytes){
-  uint64_t scalar=id;IOExternalMethodArguments a={};a.version=kIOExternalMethodArgumentsCurrentVersion;a.selector=selector;
-  a.scalarInput=&scalar;a.scalarInputCount=1;a.structureOutput=out;a.structureOutputSize=bytes?*bytes:0;
-  IOUserClient2022 *c=OSDynamicCast(IOUserClient2022,u);
-  const IOReturn rc=c?c->externalMethod(selector,reinterpret_cast<IOExternalMethodArgumentsOpaque *>(&a)):u->callExternalMethod(selector,&a);
-  if(bytes)*bytes=uint32_t(a.structureOutputSize);return rc;
-}
-static void b1Record(const char *line);
-static void diagRecord(const char *line){   // separate keys: the 8-slot B1 ring overwrote the diagnostic in qualvtg6
-  static unsigned seq=0;if(seq>=24)return;OSDictionary *m=IOService::nameMatching("AppleVideoToolboxParavirtualizationDriver");
-  IOService *pv=m?IOService::copyMatchingService(m):nullptr;OSSafeReleaseNULL(m);if(!pv)return;
-  char key[40];snprintf(key,sizeof key,"piano-video-vt-diag-%02u",seq++);pv->setProperty(key,line);pv->release();
-}
-static void diagOwner(IOUserClient *mine,uint32_t id){
-  static bool done=false;if(done||pianoVtBorrowMode()!=2)return;done=true;
-  IOService *root=surfaceRoot();if(!root)return;constexpr uint32_t bytes=0xc68;uint8_t *buf=static_cast<uint8_t *>(IOMallocZero(bytes));
-  unsigned tried=0,ok=0;OSIterator *it=buf?root->getClientIterator():nullptr;
-  if(it){while(OSObject *o=it->getNextObject()){IOUserClient *u=OSDynamicCast(IOUserClient,o);if(!u||u==mine)continue;++tried;
-      uint32_t n=bytes;const IOReturn rc=clientMethod(u,4,id,buf,&n);
-      if(!rc){++ok;OSObject *c=u->copyProperty("IOUserClientCreator");OSString *cs=OSDynamicCast(OSString,c);
-        clientMethod(u,56,id,nullptr,nullptr);clientMethod(u,1,id,nullptr,nullptr);
-        char line[160];snprintf(line,sizeof line,"diag id %u ACCEPTED by %s",id,cs?cs->getCStringNoCopy():"?");IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);
-        OSSafeReleaseNULL(c);}}
-    it->release();}
-  char line[160];snprintf(line,sizeof line,"diag id %u tried %u clients, %u accepted",id,tried,ok);IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);
-  if(buf)IOFree(buf,bytes);OSSafeReleaseNULL(root);
-}
-// Every IOSurfaceRoot client of the task (a sandboxed process may hold several: CoreVideo's, Metal's), retained, in registry order; the
-// diagnostic line lists how many clients each pid has.
-// pid > 0: that task's clients ("pid N,"); pid == 0: every client whose creator names a WebKit process ("com.apple.WebKit"), other pids
-// included. IOSurface.kext find_surface (27.3) admits a lookup when the surface's owner task (+0x170) is the looking task, or the client
-// already knows the surface, or the surface is global. WebKit re-assigns its decode-pool surfaces to the WebContent task
-// (IOSurfaceSetOwnershipIdentity, s_set_ownership) and the pool reuses them, so the GPU task's own client is refused.
-static unsigned ownerSurfaceClients(IOUserClient *mine,int pid,IOUserClient **out,unsigned max){
-  IOService *root=surfaceRoot();if(!root)return 0;
-  char want[24];snprintf(want,sizeof want,"pid %d,",pid);const size_t n=strlen(want);
-  unsigned count=0,total=0;OSIterator *it=root->getClientIterator();
-  if(it){while(OSObject *o=it->getNextObject()){IOUserClient *u=OSDynamicCast(IOUserClient,o);if(!u||u==mine)continue;++total;
-      OSObject *c=u->copyProperty("IOUserClientCreator");OSString *cs=OSDynamicCast(OSString,c);
-      const bool match=cs&&(pid>0?!strncmp(cs->getCStringNoCopy(),want,n):strnstr(cs->getCStringNoCopy(),", com.apple.WebKit",cs->getLength()+1)!=nullptr);
-      if(match&&pid==0&&frameLogging()){char line[160];snprintf(line,sizeof line,"candidate %s",cs->getCStringNoCopy());IOLog("PianoVideoVT B1: %s\n",line);b1Record(line);}
-      OSSafeReleaseNULL(c);
-      if(match&&count<max){u->retain();out[count++]=u;}}
-    it->release();}
-  if(frameLogging()){char line[160];snprintf(line,sizeof line,"IOSurfaceRoot has %u other clients, %u of pid %d",total,count,pid);
-   IOLog("PianoVideoVT B1: %s\n",line);b1Record(line);}
-  OSSafeReleaseNULL(root);return count;
-}
-// LT-B5 qualvtg7: no IOSurfaceRoot client of any of the 24 accepts the surface (diag), so its owner task (WebKit re-owns decode-pool
-// surfaces to the WebContent process, which has no IOSurfaceRoot client: its sandbox) is reached by opening a client FOR that task
-// (IOSurfaceRoot::newUserClient from the kernel, as for the GPU task): find_surface's rule (1) owner == task then admits it. The
-// candidates are the other com.apple.WebKit processes with pids near the GPU process's (WebKit launches its processes together).
-static IOUserClient *ownerTaskClient(int gpuPid,uint32_t id,int *ownerPid){
-  IOService *root=surfaceRoot();if(!root)return nullptr;constexpr uint32_t bytes=0xc68;uint8_t *buf=static_cast<uint8_t *>(IOMallocZero(bytes));
-  IOUserClient *found=nullptr;unsigned tried=0;
-  // borrow=2 (diagnostic): every process, pid 0..99999 (qualvtg8: no WebKit task owns it); borrow=1: WebKit tasks near the GPU pid
-  const bool all=pianoVtBorrowMode()==2;
-  for(int pid=all?0:gpuPid-400;buf&&!found&&pid<=(all?99999:gpuPid+400);++pid){
-    if((!all&&pid<=1)||pid==gpuPid)continue;char name[32]={};proc_name(pid,name,sizeof name);
-    if(!all&&strncmp(name,"com.apple.WebKit",16))continue;
-    if(all&&(!name[0]||pid==0))continue;
-    proc_t pr=proc_find(pid);if(!pr)continue;task_t t=proc_task(pr);
-    IOUserClient *c=nullptr;const IOReturn orc=t?root->newUserClient(t,t,0,nullptr,&c):kIOReturnNotFound;++tried;
-    IOReturn lrc=kIOReturnNotFound;
-    if(!orc&&c){uint32_t n=bytes;lrc=clientMethod(c,4,id,buf,&n);
-      if(!lrc){clientMethod(c,56,id,nullptr,nullptr);clientMethod(c,1,id,nullptr,nullptr);found=c;*ownerPid=pid;}
-      else{c->clientClose();c->release();}}
-    proc_rele(pr);
-    if(frameLogging()&&(!all||!lrc)){char line[160];snprintf(line,sizeof line,"owner-task try pid %d %s: open %08x lookup %08x",pid,name,orc,lrc);IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);}
+// The surface the client named in a Dbuf reply, as the client's own task may see it.
+bool lookupSurface(Session *s,uint32_t id){
+  auto &t=s->target;
+  if(t.surface){failure(s,45,kBadState);return false;}
+  if(!vtsurface::resolve(s->client->task,id,t)){
+    IOLog("PianoVideoVT: surface %u refused to pid %d session %u\n",id,s->client->pid,s->native);
+    failure(s,42,kBadData);return false;
   }
-  if(frameLogging()){char line[160];snprintf(line,sizeof line,"owner-task scan id %u: %u WebKit tasks tried, %s",id,tried,found?"FOUND":"none");IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);}
-  if(buf)IOFree(buf,bytes);OSSafeReleaseNULL(root);return found;
+  ++s->surfaceOpens;
+  const auto &v=t.layout;
+  const bool ok=contract::surface(v,s->config.s.width,s->config.s.height,s->config.pixelFormat());
+  if(!ok||frameLogging())
+    IOLog("PianoVideoVT V5a: surface lookup token %llu request %llu id %u format %08x planes %u p0 %llux%llu off %llu bpr %llu p1 off %llu bpr %llu size %llu valid %u\n",
+      s->frame.token,s->guest.request,id,v.format,v.planes,v.plane[0].width,v.plane[0].height,v.plane[0].offset,v.plane[0].stride,
+      v.plane[1].offset,v.plane[1].stride,v.size,unsigned(ok));
+  if(!ok)failure(s,42,kBadData);
+  return ok;
 }
-// LT-B5 (owner 11:55: carry the output surface itself instead of a by-ID lookup): piano-video-vt-borrow=3 takes the IOSurface object
-// straight from IOSurfaceRoot's table when every lookup path refuses it (qualvtg4-9: no client of any of 507 tasks is admitted by
-// find_surface). Field offsets of the pinned 27.3 IOSurface.kext (KC kc273-mac17j, ~/scratch/iosurface-re disassembly):
-//   IOSurfaceRoot: +0xd0 IOSurface ** table, +0xd8 uint32 count, +0x140 IOLock * (lookupSurface takes it around find_surface)
-//   IOSurface: +0x10 id, +0x30 IOMemoryDescriptor *, +0x80 pixel format, +0x88 alloc offset, +0x90 alloc size, +0x98 plane count,
-//              +0x180 plane records (56 bytes: +0 width, +8 height, +0x18 offset, +0x20 bytes per row)
-// The copy maps [alloc offset, +alloc size) of the surface's own memory descriptor into the kernel. Guarded: the id read back,
-// 420v/x420 two planes, sizes in bounds; any mismatch refuses (no guess).
-static OSObject *kernelSurfaceFor(uint32_t id,contract::Surface &v){
-  IOService *root=surfaceRoot();if(!root)return nullptr;
-  const uint8_t *r=reinterpret_cast<const uint8_t *>(root);OSObject *found=nullptr;
-  IOLock *lock=*reinterpret_cast<IOLock *const *>(r+0x140);
-  if(lock){IOLockLock(lock);
-    OSObject *const *table=*reinterpret_cast<OSObject *const *const *>(r+0xd0);const uint32_t count=*reinterpret_cast<const uint32_t *>(r+0xd8);
-    if(table&&id<count){OSObject *o=table[id];const uint8_t *b=reinterpret_cast<const uint8_t *>(o);
-      if(o&&*reinterpret_cast<const uint32_t *>(b+0x10)==id){o->retain();found=o;}}
-    IOLockUnlock(lock);}
-  OSSafeReleaseNULL(root);
-  if(!found)return nullptr;
-  const uint8_t *b=reinterpret_cast<const uint8_t *>(found);
-  v=contract::Surface();v.id=id;v.base=1;v.format=*reinterpret_cast<const uint32_t *>(b+0x80);v.size=*reinterpret_cast<const uint64_t *>(b+0x90);
-  v.planes=*reinterpret_cast<const uint32_t *>(b+0x98);
-  const uint8_t *pl=*reinterpret_cast<const uint8_t *const *>(b+0x180);
-  if(pl&&v.planes==2)for(unsigned i=0;i<2;++i){const uint8_t *q=pl+56*i;
-    v.plane[i]={*reinterpret_cast<const uint64_t *>(q),*reinterpret_cast<const uint64_t *>(q+8),*reinterpret_cast<const uint64_t *>(q+0x18),
-                *reinterpret_cast<const uint64_t *>(q+0x20),0};}
-  if(frameLogging()){
-    char line[200];snprintf(line,sizeof line,"kernel surface id %u format %08x planes %u alloc %llu+%llu p0 %llux%llu off %llu bpr %llu p1 off %llu bpr %llu",id,v.format,v.planes,
-    *reinterpret_cast<const uint64_t *>(b+0x88),v.size,v.plane[0].width,v.plane[0].height,v.plane[0].offset,v.plane[0].stride,v.plane[1].offset,v.plane[1].stride);
-    IOLog("PianoVideoVT B3: %s\n",line);diagRecord(line);
-  }
-  return found;
-}
-bool lookupSurface(Session *s,uint32_t id,contract::Surface &v) {
-  constexpr uint32_t bytes=0xc68;
-  if(!id || s->surfaceLease.held()){failure(s,45,kBadState);return false;}
-  if (!s->surfaces) {
-    IOService *root=surfaceRoot();
-    const IOReturn rc=root?root->newUserClient(s->client->task,s->client->task,0,nullptr,&s->surfaces):kIOReturnNotFound;
-    OSSafeReleaseNULL(root);
-    if(s->surfaces)++s->surfaceOpens;
-    IOLog("PianoVideoVT V5a: IOSurfaceRoot type0 pid %d status %08x client %u\n",s->client->pid,rc,unsigned(s->surfaces!=nullptr));
-    if(rc || !s->surfaces){failure(s,40,rc?int(rc):kBadState);return false;}
-  }
-  uint8_t *result=static_cast<uint8_t *>(IOMallocZero(bytes));if(!result){failure(s,41,kNoMemory);return false;}
-  uint32_t resultBytes=bytes;
-  IOReturn rc=surfaceMethod(s,4,id,result,&resultBytes);
-  if(rc==kIOReturnNotPermitted && frameLogging())diagOwner(s->surfaces,id);
-  if(rc==kIOReturnNotPermitted&&pianoVtBorrow()&&pianoVtBorrowMode()<3&&!s->surfacesBorrowed){
-    IOUserClient *owners[8]={};unsigned n=ownerSurfaceClients(s->surfaces,s->client->pid,owners,8);
-    {const unsigned room=8-n;IOUserClient *more[8]={};const unsigned m=ownerSurfaceClients(s->surfaces,0,more,8);
-     for(unsigned j=0;j<m;++j){bool dup=false;for(unsigned k=0;k<n;++k)if(owners[k]==more[j])dup=true;
-       if(!dup&&n<8&&j<room+8){owners[n++]=more[j];}else more[j]->release();}}
-    if(frameLogging()){char line[160];snprintf(line,sizeof line,"lookup id %u refused through our client; %u owner-task client(s) (pid %d)",id,n,s->client->pid);
-     IOLog("PianoVideoVT B1: %s\n",line);b1Record(line);}
-    if(n){closeSurface(s);
-      for(unsigned i=0;i<n;++i){
-        if(s->surfacesBorrowed){owners[i]->release();continue;}
-        s->surfaces=owners[i];s->surfacesBorrowed=true;memset(result,0,bytes);resultBytes=bytes;
-        rc=surfaceMethod(s,4,id,result,&resultBytes);
-        if(frameLogging()){char line[160];snprintf(line,sizeof line,"lookup id %u through owner-task client %u of %u status %08x",id,i+1,n,rc);
-         IOLog("PianoVideoVT B1: %s\n",line);b1Record(line);}
-        if(rc){OSSafeReleaseNULL(s->surfaces);s->surfacesBorrowed=false;}
-      }
-      if(!s->surfaces){rc=kIOReturnNotPermitted;}
-    }
-    if(rc==kIOReturnNotPermitted){   // the owner task itself (WebContent): a client of our own for it
-      int owner=-1;IOUserClient *c=ownerTaskClient(s->client->pid,id,&owner);
-      if(c){if(s->surfaces){closeSurface(s);}s->surfaces=c;s->surfacesBorrowed=false;++s->surfaceOpens;memset(result,0,bytes);resultBytes=bytes;
-        rc=surfaceMethod(s,4,id,result,&resultBytes);
-        if(frameLogging()){char line[160];snprintf(line,sizeof line,"lookup id %u through a client for owner pid %d status %08x",id,owner,rc);IOLog("PianoVideoVT B1: %s\n",line);diagRecord(line);}}
-    }
-  }
-  if(rc==kIOReturnNotPermitted&&pianoVtBorrowMode()==3){
-    OSSafeReleaseNULL(s->kernelSurface);contract::Surface k;s->kernelSurface=kernelSurfaceFor(id,k);
-    const bool kok=s->kernelSurface&&contract::surface(k,s->config.s.width,s->config.s.height,s->config.pixelFormat());
-    if(!kok){OSSafeReleaseNULL(s->kernelSurface);}
-    if(kok){v=k;IOFree(result,bytes);if(frameLogging())IOLog("PianoVideoVT B3: lookup id %u through the kernel surface object (no lease)\n",id);return true;}
-  }
-  // A successful method owns both references, even if layout validation fails.
-  if(!rc){s->surfaceLease.acquire(id);++s->surfaceLookups;}
-  bool ok=!rc && resultBytes==bytes;
-  if(ok)ok=contract::surfaceResult(result,bytes,id,v,s->config.s.width,s->config.s.height,s->config.pixelFormat());
-  if (!ok || frameLogging())
-    IOLog("PianoVideoVT V5a: surface lookup id %u status %08x result-bytes %u format %08x planes %u valid %u\n",id,rc,resultBytes,v.format,v.planes,unsigned(ok));
-  if (!ok || frameLogging())
-    IOLog("PianoVideoVT V6p: lookup token %llu request %llu id %u status %08x held %u\n",s->frame.token,s->guest.request,id,rc,unsigned(s->surfaceLease.held()));
-  IOFree(result,bytes);if(!ok)failure(s,42,rc?int(rc):kBadData);return ok;
+// Drops the write lock, if held, and the surface. The mapping is already gone.
+void releaseSurface(Session *s){
+  if(!s->target.surface)return;
+  vtsurface::release(s->target);
+  ++s->surfaceCloses;
 }
 #ifndef PIANO_VIDEO_VT_HOST_TEST
 struct SurfacePublisher {
@@ -578,52 +469,106 @@ struct SurfacePublisher {
   void finish(){__asm__ volatile("dsb sy":::"memory");}
 };
 #endif
-bool copyFrameKernel(Session *s,const Frame &f,const contract::Surface &v){
-  OSObject *surf=s->kernelSurface;s->kernelSurface=nullptr;if(!surf){failure(s,90,kBadState);return false;}
-  const uint8_t *b=reinterpret_cast<const uint8_t *>(surf);
-  IOMemoryDescriptor *md=*reinterpret_cast<IOMemoryDescriptor *const *>(b+0x30);const uint64_t off=*reinterpret_cast<const uint64_t *>(b+0x88);
-  bool ok=false;
-  if(md&&off<=md->getLength()&&v.size<=md->getLength()-off&&!md->prepare()){
-    IOMemoryMap *map=md->createMappingInTask(kernel_task,0,kIOMapAnywhere,off,v.size);
-    uint8_t *dst=map?reinterpret_cast<uint8_t *>(map->getVirtualAddress()):nullptr;
-    SurfacePublisher publisher;
-    ok=dst&&map->getLength()>=v.size&&pianovideo::vtsurface::copyAndPublish(f.layout,f.length,f.cpu,v,dst,publisher,f.deviceMemory);
-    OSSafeReleaseNULL(map);md->complete();
-  }
-  if(!ok || frameLogging()){char line[120];snprintf(line,sizeof line,"kernel copy token %llu id %u %s",f.token,v.id,ok?"OK":"FAILED");IOLog("PianoVideoVT B3: %s\n",line);static unsigned n=0;if(n++<4)diagRecord(line);}
-  surf->release();
-  if(!ok)failure(s,91,kNoMemory);
-  return ok;
+unsigned long long copiedByReason[unsigned(CopyReason::Count)]={};
+void countCopy(Session *s) {
+  const unsigned reason=unsigned(s->copyReason);
+  ++s->directCopies;
+  ++s->copiesByReason[reason];
+  __atomic_fetch_add(&copiedByReason[reason],1,__ATOMIC_RELAXED);
 }
-bool copyFrame(Session *s,const Frame &f,const contract::Surface &lookup) {
-  if(s->kernelSurface)return copyFrameKernel(s,f,lookup);
-  if(s->writeSurfaceID || !f.memory || f.memory->getLength()<f.length || !f.cpu || !contract::layout(f.layout,f.length) || !contract::surface(lookup,f.layout.width,f.layout.height,f.layout.format)){failure(s,60,kBadData);return false;}
-  constexpr uint32_t resultSize=0xc68;
-  uint8_t *result=static_cast<uint8_t *>(IOMallocZero(resultSize));
-  if(!result){failure(s,80,kNoMemory);return false;}
-  uint32_t bytes=resultSize;
-  const IOReturn locked=surfaceLockMethod(s->surfaces,pianovideo::vtsurface::WriteLock,lookup.id,0,result,bytes);
-  if(!locked)s->writeSurfaceID=lookup.id;
-  contract::Surface v;
-  const bool valid=!locked && bytes==resultSize && contract::surfaceResult(result,bytes,lookup.id,v,f.layout.width,f.layout.height,f.layout.format);
-  if (!valid || frameLogging()) {
-    uint32_t seed=0;if(bytes==resultSize)memcpy(&seed,result+0x68,sizeof seed);
-    IOLog("PianoVideoVT V9i: write-lock token %llu id %u status %08x bytes %u valid %u seed %u\n",f.token,lookup.id,locked,bytes,unsigned(valid),seed);
+uint64_t nowMs();
+bool Canvas::acquire(Session *s,uint32_t id){
+  if(vtsurface::resolve(s->client->task,id,target)&&
+     contract::tileSpans(target.layout,region,s->config.s.width,s->config.s.height,s->config.pixelFormat(),span))return true;
+  vtsurface::release(target);
+  return false;
+}
+
+// The native layout already starts at the PSC crop. Translate only the
+// requested subrectangle. Check both source ranges before touching Y.
+bool placeTile(Session *s,const Canvas &canvas,uint8_t *dst){
+  const Frame &frame=s->frame;
+  const auto &l=frame.layout;
+  const auto &r=canvas.region;
+  const uint32_t unit=l.bitdepth==10?2:1;
+  uint64_t source[2];
+  for(unsigned i=0;i<2;++i){
+    const auto &part=canvas.span[i];
+    source[i]=(i?l.uvOffset:l.yOffset)+uint64_t(r.top>>i)*l.stride+uint64_t(r.left)*unit;
+    if(!contract::extent(source[i],l.stride,part.rows,part.bytes,l.bytes))return false;
   }
-  IOFree(result,resultSize);
-  if(!valid){failure(s,81,locked?int(locked):kBadData);unlockSurfaceWrite(s);return false;}
-  IOMemoryDescriptor *mem=IOMemoryDescriptor::withAddressRange(v.base,v.size,kIODirectionInOut,s->client->task);
-  const IOReturn prepared=mem?mem->prepare():kIOReturnNoMemory;
-  if(prepared){OSSafeReleaseNULL(mem);failure(s,61,int(prepared));unlockSurfaceWrite(s);return false;}
+  // IOSurface locks order access against consumers. Also exclude the other
+  // grid workers that place tiles into the same canvas.
+  IOLockLock(gridWriteLock);
+  IOLockLock(s->lock);
+  const auto *record=s->frames.find(frame.token);
+  const bool live=record&&!s->stopping&&!s->invalidating&&!s->firstError&&!record->completion.expired(nowMs());
+  IOLockUnlock(s->lock);
+  if(live){
+    SurfacePublisher publisher;
+    for(unsigned i=0;i<2;++i){
+      const auto &part=canvas.span[i];
+      for(unsigned row=0;row<part.rows;++row){
+        uint8_t *const out=dst+part.offset+row*canvas.target.layout.plane[i].stride;
+        uint64_t from=source[i]+uint64_t(row)*l.stride;
+        if(frame.pages){
+          // Native poll has validated the page aliases for the loan.
+          for(unsigned left=part.bytes;left;){
+            const unsigned offset=unsigned(from%4096);
+            const unsigned count=left<4096-offset?left:4096-offset;
+            memcpy(out+(part.bytes-left),frame.pageAddress(frame.pages[from/4096])+offset,count);
+            from+=count;left-=count;
+          }
+        }else if(frame.deviceMemory)vtsurface::copyDeviceRow(out,frame.cpu+from,part.bytes);
+        else memcpy(out,const_cast<const uint8_t *>(frame.cpu+from),part.bytes);
+        publisher.clean(out,part.bytes);
+      }
+    }
+    publisher.finish();
+    countCopy(s);
+  }
+  IOLockUnlock(gridWriteLock);
+  return live;
+}
+
+bool writeTile(Session *s,Canvas &canvas){
+  const auto &f=s->frame;
+  if(!f.memory||f.direct||f.memory->getLength()<f.length||!(f.pages?bool(f.pageAddress):bool(f.cpu))||
+     !contract::layout(f.layout,f.length)||f.layout.codec!=s->config.format()||
+     f.layout.width!=s->config.s.width||f.layout.height!=s->config.s.height||
+     f.layout.format!=s->config.pixelFormat())return false;
+  auto &t=canvas.target;
+  if(!t.surface||t.memory->prepare())return false;
   ++s->maps;
-  IOMemoryMap *map=mem->createMappingInTask(kernel_task,0,kIOMapAnywhere);
+  vtsurface::lock(t,vtsurface::kLockWrite);
+  auto *map=t.memory->createMappingInTask(kernel_task,0,kIOMapAnywhere,t.offset,t.layout.size);
+  auto *dst=map?reinterpret_cast<uint8_t *>(map->getVirtualAddress()):nullptr;
+  const bool copied=dst&&map->getLength()>=t.layout.size&&placeTile(s,canvas,dst);
+  OSSafeReleaseNULL(map);
+  vtsurface::unlock(t);
+  const auto rc=t.memory->complete();
+  --s->maps;
+  return copied&&!rc;
+}
+
+// The decoded picture into the client's surface, inside IOSurface's device lock.
+bool copyFrame(Session *s,const Frame &f) {
+  auto &t=s->target;
+  const auto &v=t.layout;
+  if(!t.surface || !f.memory || f.memory->getLength()<f.length || (!f.cpu && !f.pages) || !contract::layout(f.layout,f.length) || !contract::surface(v,f.layout.width,f.layout.height,f.layout.format)){failure(s,60,kBadData);return false;}
+  const IOReturn prepared=t.memory->prepare();
+  if(prepared){failure(s,61,int(prepared));return false;}
+  ++s->maps;
+  vtsurface::lock(t,vtsurface::kLockWrite);
+  IOMemoryMap *map=t.memory->createMappingInTask(kernel_task,0,kIOMapAnywhere,t.offset,v.size);
   uint8_t *dst=map?reinterpret_cast<uint8_t *>(map->getVirtualAddress()):nullptr;
   SurfacePublisher publisher;
-  bool ok=dst && map->getLength()>=v.size && pianovideo::vtsurface::copyAndPublish(f.layout,f.length,f.cpu,v,dst,publisher,f.deviceMemory);
+  bool ok=dst && map->getLength()>=v.size && vtsurface::copyAndPublish(f,v,dst,publisher);
+  if(ok)countCopy(s);
   OSSafeReleaseNULL(map);
-  const IOReturn completed=mem->complete();mem->release();--s->maps;
+  vtsurface::unlock(t);
+  const IOReturn completed=t.memory->complete();--s->maps;
   if(completed){failure(s,83,int(completed));ok=false;}
-  const bool unlocked=unlockSurfaceWrite(s);ok=ok&&unlocked;
   if(!ok) failure(s,62,kNoMemory);
   else if(frameLogging()){
     const auto &l=f.layout;
@@ -654,47 +599,15 @@ void recordCopyTiming(Session::CopyTiming sample) {
   if (historyCount < 256) ++historyCount;
   IOLockUnlock(timingLock);
 }
-// The encoder's reservation (below, with busyStart): parks the aerials holder when it is the only thing holding the core.
-int reserveEncoderLease(uint32_t codec,uint32_t *sid);
-void releaseEncoderLease();
+// Start an encoder and retry native capacity refusals after retiring an aerials holder.
+template <class CanWait>
+int startEncoderHardware(const pianovideo::enc::Settings &settings, uint32_t width, uint32_t height,
+                         uint32_t &sid, CanWait canWait);
+int closeEncoderLease(uint32_t sid);
 #include "PianoVideoVTEncoder.h"
-bool releaseSurface(Session *s){
-  // Keep the lookup alive while an unsuccessful unlock still owns the write.
-  if(s->writeSurfaceID)return false;
-  struct Methods {
-    Session *s;
-    int call(uint32_t selector,uint32_t id){
-      const IOReturn rc=surfaceMethod(s,selector,id);
-      if(!rc){if(selector==pianovideo::vtsurface::Invalidate)++s->surfaceInvalidates;else ++s->surfaceReleases;}
-      if (rc || frameLogging())
-        IOLog("PianoVideoVT V6p: surface dispose token %llu id %u selector %u status %08x maps %u\n",s->frame.token,id,selector,rc,s->maps);
-      if(rc)failure(s,selector==pianovideo::vtsurface::Invalidate?43:44,int(rc));
-      return int(rc);
-    }
-  } methods{s};
-  const bool ok=s->surfaceLease.dispose(methods);
-  if (!ok || frameLogging())
-    IOLog("PianoVideoVT V6p: surface balance lookup %u invalidate %u release %u held %u maps %u\n",
-    s->surfaceLookups,s->surfaceInvalidates,s->surfaceReleases,unsigned(s->surfaceLease.held()),s->maps);
-  return ok;
-}
 // There is one native decoder. A failed DMA fence quarantines its lease and
-// keeps the matching IOSurface client and its write lock for the rest of boot.
-IOUserClient *quarantinedSurfaceClient;
-void closeSurface(Session *s){
-  OSSafeReleaseNULL(s->kernelSurface);
-  if(!s->surfaces)return;
-  if(s->surfacesBorrowed){
-    // The foreign client stays open. Retry only the obligations still held.
-    const bool unlocked=unlockSurfaceWrite(s);
-    const bool released=!s->surfaceLease.held()||releaseSurface(s);
-    if(!unlocked||!released)s->completionError=kDecodeError;
-  }else{
-    s->surfaces->clientClose();++s->surfaceCloses;
-  }
-  OSSafeReleaseNULL(s->surfaces);s->surfacesBorrowed=false;
-  s->surfaceLease.closed();s->writeSurfaceID=0;
-}
+// keeps the matching IOSurface and its write lock for the rest of boot.
+vtsurface::Caller quarantinedSurface;
 bool request(Session *s,Writer &w,const uint8_t *b,uint64_t id,uint32_t type){
   // Queue transport while holding the cancellation fence. The send callback
   // only appends to the receive queue; selector3/guest ACK runs independently.
@@ -708,14 +621,25 @@ bool syncReply(Session *s,pianovideo::stream::Record &f,int error){
   const bool success=!error&&!s->stopping&&!s->invalidating&&!s->firstError;
   const uint64_t id=f.completion.claimReply(success,nowMs());
   if(!id)return false;
-  uint8_t b[128];Writer w(b,sizeof b);w.header(cc("dfrm"),FlagReply,s->uuid,id);
+  uint8_t b[128];Writer w(b,sizeof b);w.header(s->inputType(),FlagReply,s->uuid,id);
   w.s32(cc(",err"),success?0:(error?error:kDecodeError));w.u32(cc(",inf"),0);
   const bool sent=send(s->client,w,b);
   if (!success || !sent || frameLogging())
     IOLog("PianoVideoVT V9: sync reply token %llu request %llu status %d after-Demt-ACK %u sent %u\n",f.token,id,success?0:(error?error:kDecodeError),unsigned(f.completion.acknowledged),unsigned(sent));
   return sent;
 }
-void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr,bool missingDestination=false){
+// A canvas UUID identifies the caller's outstanding operation even if
+// the decode failed or was suppressed. It does not imply a valid picture.
+void completion(Session *s,Writer &w,uint64_t id,uint64_t token,int error,uint32_t info,
+                const pianovideo::stream::Record *record,const uint8_t *uuid){
+  if(s->grid&&record)uuid=s->grid->tile[record-s->frames.frames].region.uuid;
+  w.header(s->emitType(),FlagHostRequest,s->uuid,id);
+  w.s64(cc(s->grid?",til":",frm"),int64_t(token));
+  w.s32(cc(",err"),error);
+  w.u32(cc(",inf"),info);
+  if(uuid)w.uuid(cc(",uui"),uuid);
+}
+void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr,bool missingDestination=false,bool zeroCopy=false){
   IOLockLock(s->lock);
   auto *record=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
   if(s->stopping||s->invalidating||s->firstError||(record&&record->completion.expired(nowMs()))){
@@ -726,6 +650,7 @@ void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr,bool missingDest
     // The copy/unlock and RAW return are complete. Only immutable wire data
     // waits here. The previous Demt must settle before this one is visible.
     auto &p=s->prepared;p.ready=true;p.error=error;p.hasUuid=uuid!=nullptr;p.missingDestination=missingDestination;
+    p.zeroCopy=zeroCopy;
     if(uuid)memcpy(p.uuid,uuid,16);
     s->guest.clear();
     __atomic_fetch_add(&gVt.orderPrevented,1,__ATOMIC_RELAXED);
@@ -734,14 +659,18 @@ void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr,bool missingDest
   if(record&&!record->completion.claimEmit()){IOLockUnlock(s->lock);return;}
   const uint64_t token=s->currentToken;
   uint8_t b[192];const uint64_t id=s->client->takeRequest();Writer w(b,sizeof b);
-  w.header(cc("Demt"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(token));w.s32(cc(",err"),error);
-  w.u32(cc(",inf"),contract::completionInfo(record?record->flags:1,uuid!=nullptr,error));if(uuid)w.uuid(cc(",uui"),uuid);
+  completion(s,w,id,token,error,contract::completionInfo(record?record->flags:1,uuid!=nullptr,error),record,uuid);
   s->currentError=error;s->currentImage=uuid&&!error;
   auto &e=s->emitted;
+  e.zeroCopy=s->currentImage&&zeroCopy;
   auto &guest=s->pipeline?e.ack:s->guest;
   const uint64_t sentUs=nowUs();
-  const bool sent=guest.begin(id,cc("Demt"),nowMs())&&send(s->client,w,b);
+  const bool sent=guest.begin(id,s->emitType(),nowMs())&&send(s->client,w,b);
   s->currentEmitted=sent;
+  if(s->grid){
+    if(!sent)guest.clear();
+    else {++s->grid->terminal;if(s->currentImage)++s->grid->images;}
+  }
   if(sent&&missingDestination)__atomic_fetch_add(&piano_video_direct_missing_destination,1,__ATOMIC_RELAXED);
   if(record && sent){
     s->timedAckRequest=id;
@@ -750,7 +679,7 @@ void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr,bool missingDest
   }
   if(record){
     record->completion.sent(sent);
-    if(sent||record->completion.synchronous)record->phase=pianovideo::stream::Phase::Emitted;
+    if(sent||(!s->grid&&record->completion.synchronous))record->phase=pianovideo::stream::Phase::Emitted;
   }
   if(s->pipeline){
     s->guest.clear(); // a consumed Dbuf reply, if any
@@ -765,7 +694,8 @@ void emitFrame(Session *s,int error,const uint8_t *uuid=nullptr,bool missingDest
   IOLockUnlock(s->lock);
   if(!sent)failure(s,30,kDecodeError);
   if (error || !sent || frameLogging())
-    IOLog("PianoVideoVT V6: Demt session %u token %llu status %d image %u completed-once 1\n",s->native,token,error,unsigned(uuid!=nullptr));
+    IOLog("PianoVideoVT V6: %s session %u token %llu status %d image %u completed-once %u\n",
+          s->grid?"TDem":"Demt",s->native,token,error,unsigned(uuid!=nullptr),unsigned(sent));
 }
 // Worker only. Ingress records the matching ACK under the same session lock.
 // Credit retires at the ACK, including when the next destination is ready.
@@ -789,7 +719,7 @@ bool advanceEmission(Session *s){
   s->prepared={};
   IOLockUnlock(s->lock);
   if(!valid){failure(s,error?31:78,error?error:kDecodeError);return false;}
-  if(prepared.ready)emitFrame(s,prepared.error,prepared.hasUuid?prepared.uuid:nullptr,prepared.missingDestination);
+  if(prepared.ready)emitFrame(s,prepared.error,prepared.hasUuid?prepared.uuid:nullptr,prepared.missingDestination,prepared.zeroCopy);
   return true;
 }
 // Firmware is configured for decode-order output. Refuse an unattributable or
@@ -822,16 +752,12 @@ bool answerAdmission(Session *s,pianovideo::stream::Record &f,uint64_t id,bool d
   // With the legacy synchronous path the original reply still follows Demt.
   // Only its transition to a hardware-eligible phase needs to be deferred.
   const bool synchronous=f.completion.synchronous;
-  uint8_t b[128];Writer w(b,sizeof b);w.header(cc("dfrm"),FlagReply,s->uuid,id);
+  uint8_t b[128];Writer w(b,sizeof b);w.header(s->inputType(),FlagReply,s->uuid,id);
   w.s32(cc(",err"),0);w.u32(cc(",inf"),1);
   const bool sent=synchronous||send(s->client,w,b);
   if(sent){
     if(synchronous)f.phase=pianovideo::stream::Phase::SyncQueued;
     else s->frames.publish(f.token);
-    if(s->config.hevcHighLevel){
-      const auto &in=s->inputs[unsigned(&f-s->frames.frames)];
-      s->hevcPacer.admitted(nowUs(),s->config.s.codedWidth,s->config.s.codedHeight,in.size);
-    }
     if(s->pipeline){
       const unsigned live=s->frames.published();
       // One native decoder owns the core. Readers only sample these counters.
@@ -858,64 +784,59 @@ bool waitForTerminalAck(Session *s){
   // PV's default dinv reply timeout is 11/10 s. Leave the same 200 ms
   // margin as admission replies; a timed-out PV target can ACK without emit.
   const auto expired=[&]{const uint64_t now=nowMs();return s->guest.expired(now)||(s->invalidateRequest&&now>=s->invalidateDeadline);};
-  while(!s->abandoning&&s->guest.type==cc("Demt")&&!s->guest.replied&&!expired()){
+  while(!s->abandoning&&s->guest.type==s->emitType()&&!s->guest.replied&&!expired()){
     IOLockUnlock(s->lock);IOSleep(1);IOLockLock(s->lock);
   }
-  const bool ok=!s->abandoning&&s->guest.type==cc("Demt")&&s->guest.replied&&!s->replyError&&!expired();
+  const bool ok=!s->abandoning&&s->guest.type==s->emitType()&&s->guest.replied&&!s->replyError&&!expired();
   s->guest.clear();
   if(!ok&&!s->abandoning)s->completionError=kDecodeError;
   return ok;
 }
-// Cancellation has its own error-only send path. It never carries a surface
-// UUID, never retries a delivered Demt, and never reopens the success fence.
+// Cancellation never retries a delivered callback or reopens the success fence.
+// A removed tile client can still be queued its terminal status, but cannot ACK.
 bool emitTerminalError(Session *s,uint64_t token,pianovideo::stream::Record *record=nullptr){
-  if(s->abandoning)return false;
+  if(s->abandoning&&!s->grid)return false;
   uint8_t b[160];const uint64_t id=s->client->takeRequest();Writer w(b,sizeof b);
-  w.header(cc("Demt"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(token));
-  w.s32(cc(",err"),kDecodeError);w.u32(cc(",inf"),3);
+  completion(s,w,id,token,kDecodeError,3,record,nullptr);
   s->replyError=kDecodeError;s->replyHasSurface=false;
-  const bool sent=s->guest.begin(id,cc("Demt"),nowMs())&&send(s->client,w,b);
+  const bool sent=s->guest.begin(id,s->emitType(),nowMs())&&send(s->client,w,b);
+  if(sent&&s->grid)++s->grid->terminal;
   if(record){record->completion.sent(sent);if(sent)record->phase=pianovideo::stream::Phase::Emitted;}
-  IOLog("PianoVideoVT V6: terminal Demt token %llu status %d image 0 sent %u\n",token,kDecodeError,unsigned(sent));
+  IOLog("PianoVideoVT V6: terminal %s token %llu status %d image 0 sent %u\n",s->grid?"TDem":"Demt",token,kDecodeError,unsigned(sent));
   if(!sent){s->guest.clear();s->completionError=kDecodeError;return false;}
   const bool ack=waitForTerminalAck(s);
   if(record&&ack)record->completion.ack();
+  if(!ack&&!s->abandoning)
+    IOLog("PianoVideoVT V6: terminal %s session %u token %llu request %llu unacknowledged\n",s->grid?"TDem":"Demt",s->native,token,id);
   return ack;
 }
 // Direct output: the destination's own memory from plane 0 on, when its layout is the VPU's. nullptr = copy at FBD.
-// A client surface is write-locked here (its seed changes for consumers, as for the copy) and unlocked when the picture is in.
+// The surface is write-locked here (its seed changes for consumers, as for the copy) and unlocked when the picture is in.
 IOMemoryDescriptor *directMemory(Session *s){
-  const contract::Surface &v=s->directSurface;
-  // Borrow-3 has a descriptor but no user-client lease through which to lock it.
-  if(!s->surfaces||!s->surfaceLease.held()||(s->writeSurfaceID&&s->writeSurfaceID!=v.id)){
-    __atomic_fetch_add(&piano_video_direct_lock_refusals,1,__ATOMIC_RELAXED);
-    return nullptr;
-  }
+  auto &t=s->target;
+  const contract::Surface &v=t.layout;
   const uint64_t offset[2]={v.plane[0].offset,v.plane[1].offset},stride[2]={v.plane[0].stride,v.plane[1].stride};
   uint64_t planeOffset=0,bytes=0;
-  if(piano_video_native_direct_plan(s->native,v.size,offset,stride,&planeOffset,&bytes))return nullptr;
-  if(!s->writeSurfaceID){   // a destination kept from a picture the firmware did not show is still locked by us
-    constexpr uint32_t resultSize=0xc68;
-    uint8_t *result=static_cast<uint8_t *>(IOMallocZero(resultSize));
-    if(!result){
-      __atomic_fetch_add(&piano_video_direct_lock_refusals,1,__ATOMIC_RELAXED);
-      return nullptr;
-    }
-    uint32_t n=resultSize;
-    const IOReturn locked=surfaceLockMethod(s->surfaces,pianovideo::vtsurface::WriteLock,v.id,0,result,n);
-    if(!locked)s->writeSurfaceID=v.id;
-    contract::Surface now;
-    const bool same=!locked&&n==resultSize&&contract::surfaceResult(result,n,v.id,now,s->config.s.width,s->config.s.height,s->config.pixelFormat())&&
-      now.base==v.base&&now.size==v.size&&now.plane[0].offset==v.plane[0].offset&&now.plane[1].offset==v.plane[1].offset&&
-      now.plane[0].stride==v.plane[0].stride&&now.plane[1].stride==v.plane[1].stride;
-    IOFree(result,resultSize);
-    if(!same){
-      __atomic_fetch_add(&piano_video_direct_lock_refusals,1,__ATOMIC_RELAXED);
-      if(s->writeSurfaceID)unlockSurfaceWrite(s);
-      return nullptr;
-    }
-  }
-  return IOMemoryDescriptor::withAddressRange(v.base+planeOffset,bytes,kIODirectionInOut,s->client->task);
+  s->copyReason=piano_video_native_direct_plan(s->native,v.size,offset,stride,&planeOffset,&bytes);
+  if(s->copyReason!=CopyReason::None)return nullptr;
+  auto *memory=IOSubMemoryDescriptor::withSubRange(t.memory,t.offset+planeOffset,bytes,kIODirectionInOut);
+  if(!memory){s->copyReason=CopyReason::Descriptor;return nullptr;}
+  vtsurface::lock(t,vtsurface::kLockWrite);   // a destination kept from a picture the firmware did not show is still locked
+  return memory;
+}
+// In decode order, a leading RASL after random access owns an ordinary
+// completion but no native input or destination. Called with the session
+// locked. A previous image or ACK must settle before we retire this one.
+bool takeSkipped(Session *s, pianovideo::stream::Record *queued) {
+  using pianovideo::stream::Phase;
+  if (!queued || !s->inputs[queued-s->frames.frames].dropNoOutput || s->current ||
+      s->frame.memory || s->frame.noOutput || s->emitted.ack.type) return false;
+  for (const auto &f : s->frames.frames)
+    if (f.phase != Phase::Free && f.serial < queued->serial) return false;
+  queued->phase = Phase::Delivering;
+  s->current = s->currentAccepted = true;
+  s->currentToken = queued->token;
+  return true;
 }
 // Parser run-ahead: the copy worker submits the oldest accepted AU whenever a DMA input is free, independent of the previous
 // picture's Dbuf, decode and Demt ACK. EBD returns the input, never frame credit. Direct mode does the same: a queued AU goes
@@ -929,19 +850,19 @@ int directRunAhead(Session *s){
   IOLockLock(s->lock);
   auto *queued=s->stopping?nullptr:s->frames.nextQueued();const int chosen=queued?int(queued-s->frames.frames):-1;
   IOLockUnlock(s->lock);
-  if(chosen<0)return 0;
+  if(chosen<0||s->inputs[chosen].dropNoOutput)return 0;
   auto &in=s->inputs[chosen];auto &record=s->frames.frames[chosen];
-  const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config,{&s->latency,in.acceptedUs});
+  const int rc=piano_video_native_submit(s->native,in.storage.data(),in.size,record.token,in.visibility,{&s->latency,in.acceptedUs,in.mediaMbps});
   if(rc<0){failure(s,70,rc);return -1;}
   if(rc)return 0;
-  IOFree(in.bytes,contract::auCapBytes());in={};
+  in.release();
   IOLockLock(s->lock);if(!s->stopping)record.phase=Phase::Submitted;IOLockUnlock(s->lock);
   return 1;
 }
 // Dbuf (destination) -> submit -> arm one RAW slot -> FBD. The previous picture may still await its Demt ACK. The guest keeps the
 // picture in its pending table from DecodeFrame on, so it can allocate the destination before the hardware decodes.
 // <0 ends the worker; 0 = idle; 1 = a picture is in flight.
-int directStep(Session *s){
+int directStep(Session *s,bool &runnable){
   using Stage=Session::Direct;
   IOLockLock(s->lock);
   if(s->stopping){IOLockUnlock(s->lock);return -1;}
@@ -957,12 +878,11 @@ int directStep(Session *s){
       if(s->directStage!=Stage::Surface){failure(s,86,kBadState);return -1;}
       IOLockLock(s->lock);s->guest.clear();const bool cancelled=s->stopping;IOLockUnlock(s->lock);
       if(cancelled)return -1;
-      contract::Surface v;
       if(replyError||!hasSurface){
         // The guest could not allocate: the picture still decodes (it may be a reference) and completes with an error.
         s->directError=kDecodeError;
-      }else if(!lookupSurface(s,surfaceID,v))return -1;
-      else{s->directSurface=v;memcpy(s->directUuid,uuid,16);s->directHeld=true;}
+      }else if(!lookupSurface(s,surfaceID))return -1;
+      else{s->directSurface=s->target.layout;memcpy(s->directUuid,uuid,16);s->directHeld=true;}
       s->directStage=Stage::Submit;
     }else{
       if(replyError || frameLogging()) IOLog("PianoVideoVT V6: Demt ACK token %llu wait-ms %llu\n",s->currentToken,s->ackWaitUs/1000);
@@ -985,16 +905,14 @@ int directStep(Session *s){
     const uint32_t flags=valid?f->flags:0;if(valid)f->phase=pianovideo::stream::Phase::Delivering;IOLockUnlock(s->lock);
     if(!valid){failure(s,75,kBadData);return -1;}
     const bool image=s->frame.memory&&s->directHeld&&!(flags&2)&&!s->frame.noOutput;
+    const bool zeroCopy=image&&s->frame.direct; // frame_release clears the loan
     bool ok=true;
     if(image){
       const bool trace=frameLogging();
       const uint64_t start=trace?nowMs():0;
-      if(s->frame.direct){ok=unlockSurfaceWrite(s);++s->directPictures;}
-      else{
-        // The layout or the memory was refused: the checked copy into the destination already fetched.
-        ok=unlockSurfaceWrite(s)&&copyFrame(s,s->frame,s->directSurface);++s->directCopies;
-      }
-      const bool disposed=releaseSurface(s);ok=ok&&disposed;
+      if(s->frame.direct)++s->directPictures;
+      else ok=copyFrame(s,s->frame);   // the layout or the memory was refused: the checked copy into the destination already fetched
+      releaseSurface(s);
       if(ok){
         s->readyUs=nowUs();
         s->latency.add(s->frame.direct?timing::FbdDirect:timing::FbdCopy,s->frame.fbdUs,s->readyUs);
@@ -1005,11 +923,12 @@ int directStep(Session *s){
         if (trace)
           IOLog("PianoVideoVT direct: in place token %llu IOSurface %u format %08x depth %u active %ux%u unlock-ms %llu before-Demt 1\n",
           s->frame.token,s->directSurface.id,l.format,l.bitdepth,l.width,l.height,nowMs()-start);
-      }else if(trace) IOLog("PianoVideoVT direct: copied token %llu IOSurface %u copy-ms %llu\n",s->frame.token,s->directSurface.id,nowMs()-start);
+      }else if(trace) IOLog("PianoVideoVT direct: copy token %llu IOSurface %u reason %s copy-ms %llu\n",
+                            s->frame.token,s->directSurface.id,copyReasonName(s->copyReason),nowMs()-start);
     }else{
       // A NOSHOW FBD returns the RAW slot. A corrupt completion without FBD
       // keeps its lock until a RAW return or native close.
-      if(s->frame.memory&&!unlockSurfaceWrite(s))return -1;
+      if(s->frame.memory)vtsurface::unlock(s->target);
       ++s->directEmpty;
       if(!s->frame.memory || frameLogging()) IOLog("PianoVideoVT V9: no-output token %llu do-not-output %u firmware-NOSHOW %u corrupt-drop %u codec %08x destination-kept %u\n",s->currentToken,
         unsigned((flags&2)!=0),unsigned(s->frame.noOutput),unsigned(!s->frame.memory),s->config.format(),unsigned(s->directHeld));
@@ -1021,7 +940,7 @@ int directStep(Session *s){
     IOLockLock(s->lock);const bool cancelled=s->stopping;IOLockUnlock(s->lock);
     if(cancelled)return -1;
     s->directStage=Stage::Idle;
-    if(image)emitFrame(s,ok?0:kDecodeError,s->directUuid);
+    if(image)emitFrame(s,ok?0:kDecodeError,s->directUuid,false,zeroCopy);
     else emitFrame(s,s->directError,nullptr,s->directError!=0);
     return 1;
   }
@@ -1029,25 +948,27 @@ int directStep(Session *s){
     auto &in=s->inputs[s->directInput];auto &record=s->frames.frames[s->directInput];
     IOLockLock(s->lock);const bool submitted=record.phase==pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
     if(!submitted){   // else directRunAhead already put it into the firmware: only the output is armed here
-      const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config,{&s->latency,in.acceptedUs});
+      const int rc=piano_video_native_submit(s->native,in.storage.data(),in.size,record.token,in.visibility,{&s->latency,in.acceptedUs,in.mediaMbps});
       if(rc<0){failure(s,70,rc);return -1;}
       if(rc)return 1;   // input back-pressure: nothing changed, try again
-      IOFree(in.bytes,contract::auCapBytes());in={};
+      in.release();
       IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
     }
     IOLockLock(s->lock);const uint32_t flags=record.flags;IOLockUnlock(s->lock);
     IOMemoryDescriptor *memory=s->directHeld&&!(flags&2)?directMemory(s):nullptr;
-    const int armed=piano_video_native_output_arm(s->native,record.token,memory,s->directSurface.id);
+    const int armed=piano_video_native_output_arm(s->native,record.token,memory,s->directSurface.id,&s->copyReason);
     OSSafeReleaseNULL(memory);
     if(armed<0){failure(s,87,armed);return -1;}
     // Arena slot: nothing is written through the lock taken for the in-place case; the copy takes its own.
-    if(armed&&s->writeSurfaceID&&!unlockSurfaceWrite(s))return -1;
+    if(armed)vtsurface::unlock(s->target);
     s->directStage=Stage::Decode;
     return 1;
   }
   if(s->current||s->directStage!=Stage::Idle){
     // A picture is being fetched, decoded or acknowledged: feed the parser with the next queued AU meanwhile.
-    if(directRunAhead(s)<0)return -1;
+    const int submitted=directRunAhead(s);
+    if(submitted<0)return -1;
+    runnable=submitted>0;
     return 1;
   }
   contract::RejectedFrame rejected;
@@ -1062,6 +983,12 @@ int directStep(Session *s){
     if(!queued)queued=s->frames.nextQueued();
   }
   const int chosen=queued?int(queued-s->frames.frames):-1;
+  if(chosen>=0&&s->inputs[chosen].dropNoOutput){
+    const bool ready=takeSkipped(s,queued);
+    IOLockUnlock(s->lock);
+    if(ready)emitFrame(s,0);
+    return 1;
+  }
   const uint32_t flags=queued?queued->flags:0;const uint64_t token=queued?queued->token:0;
   IOLockUnlock(s->lock);
   if(chosen<0)return 0;
@@ -1088,8 +1015,7 @@ void worker(void *arg,wait_result_t){
     IOLockLock(s->lock);
     auto *admission=s->frames.nextAdmission();
     bool expired=false;
-    const uint64_t nowUsAtAdmission=nowUs(), now=nowUsAtAdmission/1000;
-    uint64_t paceUntilUs=0;
+    const uint64_t now=nowMs();
     for(unsigned i=0;i<pianovideo::stream::Credits;++i){
       const auto &f=s->frames.frames[i];
       if(f.phase!=pianovideo::stream::Phase::Free&&
@@ -1098,10 +1024,8 @@ void worker(void *arg,wait_result_t){
     if(admission&&!s->stopping&&!s->invalidating&&!s->firstError){
       auto &in=s->inputs[unsigned(admission-s->frames.frames)];
       const bool synchronous=admission->completion.synchronous;
-      if(!expired&&(synchronous||(in.deadline&&s->frames.replyReady()))){
-        if(nowUsAtAdmission<s->hevcPacer.readyUs)paceUntilUs=s->hevcPacer.readyUs;
-        else if(answerAdmission(s,*admission,in.reply,true))in.reply=in.deadline=0;
-      }
+      if(!expired&&(synchronous||(in.deadline&&s->frames.replyReady()))&&answerAdmission(s,*admission,in.reply,true))
+        in.reply=in.deadline=0;
     }
     const bool admissionStopped=s->stopping||s->invalidating||s->firstError;
     IOLockUnlock(s->lock);
@@ -1119,10 +1043,10 @@ void worker(void *arg,wait_result_t){
     bool runnable=false;
     if(s->direct){
       const auto before=s->directStage;
-      const int step=directStep(s);
+      const int step=directStep(s,runnable);
       if(step<0)break;
       chosen=step?0:-1;
-      runnable=before!=s->directStage&&s->directStage==Session::Direct::Submit;
+      runnable|=before!=s->directStage&&s->directStage==Session::Direct::Submit;
     }else{
     IOLockLock(s->lock);
     if(s->stopping){IOLockUnlock(s->lock);break;}
@@ -1136,14 +1060,12 @@ void worker(void *arg,wait_result_t){
     if(stage&&replied&&!sameSurface){
       if(stage==cc("Dbuf")){
         const uint64_t lookupStart=nowUs();
-        contract::Surface v;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
+        bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID);
         const uint64_t lookupEnd=nowUs();
         IOLockLock(s->lock);const bool cancelled=s->stopping;IOLockUnlock(s->lock);
-        ok=ok&&!cancelled&&copyFrame(s,s->frame,v);
+        ok=ok&&!cancelled&&copyFrame(s,s->frame);
         const uint64_t copyEnd=nowUs();
-        // Unmap first, then drop this lookup's references. Keep the session's
-        // client alive: stop() revokes creator authorization for the whole task.
-        const bool disposed=releaseSurface(s);ok=ok&&disposed;
+        releaseSurface(s);
         s->readyUs=nowUs();
         if(ok) s->latency.add(timing::FbdCopy,s->frame.fbdUs,s->readyUs);
         s->copyTiming = {lookupEnd-lookupStart,copyEnd-lookupEnd,s->readyUs-copyEnd,0};
@@ -1157,8 +1079,10 @@ void worker(void *arg,wait_result_t){
         if(replyError || frameLogging()) IOLog("PianoVideoVT V6: Demt ACK token %llu wait-ms %llu\n",s->currentToken,s->ackWaitUs/1000);
         if(replyError){failure(s,31,replyError);break;}
         if(s->currentAccepted&&s->currentImage){
-          s->copyTiming.ack=s->ackWaitUs;
-          recordCopyTiming(s->copyTiming);
+          if(!s->grid){
+            s->copyTiming.ack=s->ackWaitUs;
+            recordCopyTiming(s->copyTiming);
+          }
           delivered(s);
         }
         IOLockLock(s->lock);auto *completed=s->currentAccepted?s->frames.find(s->currentToken):nullptr;
@@ -1182,7 +1106,21 @@ void worker(void *arg,wait_result_t){
         const uint32_t flags=valid?f->flags:0;if(valid)f->phase=pianovideo::stream::Phase::Delivering;IOLockUnlock(s->lock);
         if(!valid){failure(s,75,kBadData);break;}
         s->current=true;s->currentAccepted=true;s->currentToken=s->frame.token;
-        if((flags&2)||s->frame.noOutput){
+        if(s->grid){
+          auto &grid=*s->grid;
+          if(grid.armRaw&&(!grid.armed||grid.armedToken!=f->token)){failure(s,75,kBadData);break;}
+          grid.armed=false;
+          auto &canvas=grid.tile[f-s->frames.frames];
+          const bool skip=flags&2;
+          const bool placed=!skip&&!s->frame.noOutput&&writeTile(s,canvas);
+          vtsurface::release(canvas.target);
+          if(s->frame.memory){
+            const int rc=piano_video_native_frame_release(s->native,&s->frame);
+            if(rc){failure(s,74,rc);break;}
+          }else s->frame={};
+          s->readyUs=nowUs();
+          emitFrame(s,placed||skip?0:kDecodeError,placed?canvas.region.uuid:nullptr);
+        }else if((flags&2)||s->frame.noOutput){
           if(!s->frame.memory || frameLogging()) IOLog("PianoVideoVT V9: no-output token %llu do-not-output %u firmware-NOSHOW %u corrupt-drop %u codec %08x\n",s->currentToken,unsigned((flags&2)!=0),unsigned(s->frame.noOutput),unsigned(!s->frame.memory),s->config.format());
           if(s->frame.memory){
             const int released=piano_video_native_frame_release(s->native,&s->frame);
@@ -1197,16 +1135,31 @@ void worker(void *arg,wait_result_t){
     }
     // Submit the oldest accepted AU. EBD releases DMA input, never frame credit.
     IOLockLock(s->lock);
-    auto *queued=s->stopping?nullptr:s->frames.nextQueued();chosen=queued?int(queued-s->frames.frames):-1;
+    auto *queued=s->stopping||(s->grid&&s->grid->armed)?nullptr:s->frames.nextQueued();chosen=queued?int(queued-s->frames.frames):-1;
+    const bool skip=takeSkipped(s,queued);
+    if(chosen>=0&&s->inputs[chosen].dropNoOutput)chosen=-1;
     IOLockUnlock(s->lock);
+    if(skip)emitFrame(s,0);
     if(chosen>=0){
       auto &in=s->inputs[chosen];auto &record=s->frames.frames[chosen];
-      const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config,{&s->latency,in.acceptedUs});
+      const int rc=piano_video_native_submit(s->native,in.storage.data(),in.size,record.token,in.visibility,{&s->latency,in.acceptedUs,in.mediaMbps});
       if(rc<0){failure(s,70,rc);break;}
       if(!rc){
-        IOFree(in.bytes,contract::auCapBytes());in={};
+        if(s->grid&&s->grid->armRaw){
+          IOLockLock(s->lock);
+          const bool cancelled=s->stopping||s->invalidating||s->firstError;
+          IOLockUnlock(s->lock);
+          if(cancelled)break;
+          // Direct-mode native sessions need an arm after submit. NULL
+          // selects the private arena slot. Never lend Iris the canvas.
+          const int arm=piano_video_native_output_arm(s->native,record.token,nullptr,0,&s->copyReason);
+          if(arm<0){failure(s,87,arm);break;}
+          s->grid->armed=true;
+          s->grid->armedToken=record.token;
+        }
+        in.release();
         IOLockLock(s->lock);if(!s->stopping)record.phase=pianovideo::stream::Phase::Submitted;
-        runnable=s->pipeline&&s->frames.nextQueued();IOLockUnlock(s->lock);
+        runnable=s->frames.nextQueued()!=nullptr;IOLockUnlock(s->lock);
       }
     }
     }
@@ -1224,7 +1177,7 @@ void worker(void *arg,wait_result_t){
       // not EOS. Even preroll calls it with its ready first picture in flight.
       // A stuck native picture still reaches the existing progress timeout.
       IOLockLock(s->lock);const bool done=s->frames.pending==0;
-      Header h;h.type=cc("dfin");h.request=s->finishRequest;memcpy(h.uuid,s->uuid,16);
+      Header h;h.type=s->finishType;h.request=s->finishRequest;memcpy(h.uuid,s->uuid,16);
       const bool answered=done&&!s->stopping&&!s->invalidating&&!s->firstError;
       if(answered){s->finishWanted=false;status(s->client,h,0);}
       IOLockUnlock(s->lock);
@@ -1234,17 +1187,8 @@ void worker(void *arg,wait_result_t){
     // the loop's own expiry checks run at that cadence); not live, exactly the old one-millisecond poll.
     // A handoff or another queued AU is local work. The wire/IRQ wake for
     // this iteration may already have been consumed before the worker armed.
-    if(s->pipeline&&(runnable||s->emitted.ack.request!=priorEmit))continue;
-    uint32_t waitMs=10;
-    // Wake at the pacing deadline when idle. Pending firmware work keeps its
-    // full IRQ watchdog interval, and all guest replies can still wake us.
-    if(paceUntilUs&&!awaitingHfi){
-      const uint64_t now=nowUs();
-      if(now>=paceUntilUs)continue;
-      const uint64_t delayMs=(paceUntilUs-now+999)/1000;
-      if(delayMs<waitMs)waitMs=uint32_t(delayMs);
-    }
-    piano_video_native_wait(irqSeen,waitMs,awaitingHfi);
+    if(runnable||(s->pipeline&&s->emitted.ack.request!=priorEmit))continue;
+    piano_video_native_wait(irqSeen,10,awaitingHfi);
   }
   // Fence successes, then release all native/surface ownership before sending
   // null-image terminal dispositions. Keep an already delivered Demt's ACK;
@@ -1257,34 +1201,41 @@ void worker(void *arg,wait_result_t){
     // racing reply and its original deadline) to the terminal ACK waiter.
     terminalAckToken=s->emitted.token;terminalAckAccepted=s->emitted.accepted;
     s->guest=s->emitted.ack;s->replyError=s->emitted.replyError;s->emitted={};
-  }else if(s->guest.type!=cc("Demt"))s->guest.clear();
-  const bool finish=s->finishWanted;const uint64_t finishID=s->finishRequest;s->finishWanted=false;
+  }else if(s->guest.type!=s->emitType())s->guest.clear();
+  // The guest may still be waiting inside DecodeFrame for a held admission.
+  // Release those callers before waiting on any frame callbacks or closing
+  // hardware. Only successfully published admissions own a terminal Demt.
+  for(unsigned i=0;i<pianovideo::stream::Credits;++i)if(s->inputs[i].deadline){
+    Header h;h.type=s->inputType();h.request=s->inputs[i].reply;memcpy(h.uuid,s->uuid,16);
+    s->inputs[i].reply=s->inputs[i].deadline=0;
+    if(!s->grid)s->frames.frames[i].phase=pianovideo::stream::Phase::Emitted;
+    if(!s->abandoning&&!status(s->client,h,kDecodeError))s->completionError=kDecodeError;
+  }
   IOLockUnlock(s->lock);
+  if(s->grid)for(auto &canvas:s->grid->tile)vtsurface::release(canvas.target);
   piano_video_native_cancel(s->native);
   if(s->frame.memory)piano_video_native_frame_release(s->native,&s->frame);
   // On either worker path, the current RAW may still be in firmware.
-  const bool lockedDirect=s->direct&&s->writeSurfaceID;
+  const bool lockedDirect=s->direct&&s->target.locked;
   const bool closeBeforeUnlock=lockedDirect||(s->pipeline&&s->directHeld);
   bool dmaStopped=false;
   if(closeBeforeUnlock)s->closeError=piano_video_native_close(s->native,&dmaStopped);
   if(lockedDirect&&!dmaStopped){
+    // Even transport shutdown must leave the write lock held after a failed fence.
     IOLog("PianoVideoVT direct: keeping IOSurface %u write-locked after unconfirmed CLOSE (%d)\n",
-          s->writeSurfaceID,s->closeError);
-    quarantinedSurfaceClient=s->surfaces;
-    s->surfaces=nullptr; // transfer the retained client; no unlock or lookup disposal
-  }else if(s->directHeld){
-    if(s->writeSurfaceID)unlockSurfaceWrite(s);
-    OSSafeReleaseNULL(s->kernelSurface);
-    if(s->surfaces&&s->surfaceLease.held())releaseSurface(s);
-    s->directHeld=false;
+          s->target.layout.id,s->closeError);
+    quarantinedSurface=s->target;
+    s->target={};
   }
-  closeSurface(s);
-  IOLog("PianoVideoVT V6p: surface final lookup %u invalidate %u release %u held %u maps %u open %u close %u\n",
-    s->surfaceLookups,s->surfaceInvalidates,s->surfaceReleases,unsigned(s->surfaceLease.held()),s->maps,s->surfaceOpens,s->surfaceCloses);
-  for(auto &in:s->inputs)if(in.bytes){IOFree(in.bytes,contract::auCapBytes());in.bytes=nullptr;in.size=0;}   // boot-latched, so this matches the allocation
+  s->directHeld=false;
+  releaseSurface(s);
+  if (s->maps || s->surfaceOpens!=s->surfaceCloses || frameLogging()) IOLog("PianoVideoVT V6p: surface final maps %u open %u close %u\n",
+    s->maps,s->surfaceOpens,s->surfaceCloses);
+  for(auto &in:s->inputs)in.release();
+  s->client->samples.trimSamples();
   if(!closeBeforeUnlock)s->closeError=piano_video_native_close(s->native);
   IOLockLock(s->lock);
-  if(s->guest.type==cc("Demt")){
+  if(s->guest.type==s->emitType()){
     const bool ack=waitForTerminalAck(s);
     auto *f=terminalAckAccepted?s->frames.find(terminalAckToken):nullptr;
     if(f&&ack&&!f->completion.acknowledged)f->completion.ack();
@@ -1293,34 +1244,50 @@ void worker(void *arg,wait_result_t){
   // A synchronous original always has one reply owner, including cancel,
   // native timeout, failed Dbuf/Demt send and failed guest ACK. Never emit a
   // second frame after a Demt attempt or authorize a late successful reply.
-  for(auto &f:s->frames.frames)if(!s->abandoning&&f.phase!=pianovideo::stream::Phase::Free&&f.completion.synchronous){
-    syncReply(s,f,kDecodeError);f.phase=pianovideo::stream::Phase::Emitted;
-  }
-  // A held dfrm never became eligible. Its nonzero reply lets the Apple PV
-  // decoder complete that token itself; do not also send a Demt for it.
-  for(unsigned i=0;i<pianovideo::stream::Credits;++i)if(s->inputs[i].deadline){
-    Header h;h.type=cc("dfrm");h.request=s->inputs[i].reply;memcpy(h.uuid,s->uuid,16);
-    s->inputs[i].reply=s->inputs[i].deadline=0;s->frames.frames[i].phase=pianovideo::stream::Phase::Emitted;
-    if(!s->abandoning)status(s->client,h,kDecodeError);
-  }
+  auto releaseOriginals=[&]{
+    for(auto &f:s->frames.frames)if(!s->abandoning&&f.phase!=pianovideo::stream::Phase::Free&&f.completion.synchronous){
+      syncReply(s,f,kDecodeError);f.phase=pianovideo::stream::Phase::Emitted;
+    }
+  };
+  if(!s->grid)releaseOriginals();
   contract::RejectedFrame rejection;
   while(s->rejected.pop(rejection))emitTerminalError(s,uint64_t(rejection.token));
   // Slot reuse can wrap the array mid-window. Terminal callbacks follow
   // acceptance order too, and each enqueue gets at most one terminal attempt.
-  while(!s->abandoning){
+  // Selector success transfers one tile obligation even for a held
+  // admission or a synchronous original. TDem precedes its sync reply.
+  while(s->grid||!s->abandoning){
     pianovideo::stream::Record *next=nullptr;
     for(auto &f:s->frames.frames)
       if(f.phase!=pianovideo::stream::Phase::Free&&f.phase!=pianovideo::stream::Phase::Emitted&&
-         f.completion.needsErrorEmit()&&(!next||f.serial<next->serial))next=&f;
+         (s->grid||f.completion.needsErrorEmit())&&(!next||f.serial<next->serial))next=&f;
     if(!next)break;
     emitTerminalError(s,next->token,next);
     next->phase=pianovideo::stream::Phase::Emitted;
   }
+  if(s->grid){
+    releaseOriginals();
+    const auto &g=*s->grid;
+    if (g.accepted!=g.terminal || frameLogging()) IOLog("PianoVideoVT grid: session %u accepted %llu terminal %llu images %llu copied %u maps %u\n",
+          s->native,g.accepted,g.terminal,g.images,s->directCopies,s->maps);
+    if(g.accepted!=g.terminal)s->completionError=kDecodeError;
+  }
   s->frames.cancel();s->guest.cancel();
-  if(finish&&!s->abandoning){Header h;h.type=cc("dfin");h.request=finishID;memcpy(h.uuid,s->uuid,16);status(s->client,h,kDecodeError);}
-  IOLog("PianoVideoVT V6: worker close session %u status %d pending0 cancelled %u surface-open %u surface-close %u maps %u high-water %u worker-joined-next 1\n",
-        s->native,s->closeError,s->frames.cancelled,s->surfaceOpens,s->surfaceCloses,s->maps,s->frames.highWater);
-  if(s->direct)IOLog("PianoVideoVT direct: session %u in-place %u copied %u no-output %u\n",s->native,s->directPictures,s->directCopies,s->directEmpty);
+  if(s->finishWanted){
+    if(!s->abandoning){
+      Header h;h.type=s->finishType;h.request=s->finishRequest;memcpy(h.uuid,s->uuid,16);
+      status(s->client,h,kDecodeError);
+    }
+    s->finishWanted=false;
+    s->finishRequest=0;
+  }
+  piano_log::logf("PianoVideoVT: ",
+        "closed session %u result %d first-error %d completion %d in-place %u copied %u no-output %u cancelled %u maps %u high-water %u",
+        s->native,s->closeError,s->firstError,s->completionError,s->directPictures,s->directCopies,s->directEmpty,
+        s->frames.cancelled,s->maps,s->frames.highWater);
+  if (frameLogging()) for(unsigned i=0;i<unsigned(CopyReason::Count);++i)
+    if(s->copiesByReason[i])IOLog("PianoVideoVT direct: session %u copy-reason %s count %u\n",
+                                  s->native,copyReasonName(CopyReason(i)),s->copiesByReason[i]);
   ++gVt.closed;
   s->native=0;
   // Its own entry only. A reservation naming its cross-client successor was made at the yield and outlives this close.
@@ -1340,8 +1307,8 @@ void worker(void *arg,wait_result_t){
 void fenceAbandoned(Session *s){s->invalidating=true;s->stopping=true;s->abandoning=true;}
 void closeIdle(Session *s){
   if(s->native){s->closeError=piano_video_native_close(s->native);s->native=0;releaseNative(s);}
-  closeSurface(s);
-  IOLog("PianoVideoVT V5a: invalidate safe worker-joined 1 surfaces-released 1 close-status %d\n",s->closeError);
+  releaseSurface(s);
+  if (s->closeError || frameLogging()) IOLog("PianoVideoVT V5a: invalidate safe worker-joined 1 surfaces-released 1 close-status %d\n",s->closeError);
 }
 void teardown(Session *s) {
   IOLockLock(s->lock);fenceAbandoned(s);
@@ -1356,6 +1323,7 @@ void destroy(Session *s){
   if(successor)s->successor=nullptr;
   Session *plusDecNext=s->plusDecNext;s->plusDecNext=nullptr;
   teardown(s);
+  s->discardFragments();
   if(IOLock *registry=holderRegistryLock()){
     IOLockLock(registry);releaseNative(s);IOLockUnlock(registry);
   }else releaseNative(s);
@@ -1364,12 +1332,13 @@ void destroy(Session *s){
     if(timingSession==s){s->latency.snapshot(lastLatency);timingSession=nullptr;}
     IOLockUnlock(timingLock);
   }
+  delete s->grid;
   IOLockFree(s->lock);delete s;
   if(successor)destroy(successor);
   if(plusDecNext)destroy(plusDecNext);
 }
 // The transport serializes selectors and client close. Keep a retired decoder
-// attached until its worker releases the IOSurface and exclusive native lease.
+// attached until its worker releases the IOSurface and native slot.
 // Video multi-session (d, c): over every live slot. A slot whose worker joined after its fence is emptied; the others are
 // untouched. The snapshot lets the detachLive compaction below run without re-reading the array mid-scan.
 void reapAbandonedDecoder(Client *c){
@@ -1503,7 +1472,7 @@ bool retireForNewDecoder(Client *c,Session *s){
 bool wideDecodeEnabled(){return __atomic_load_n(&pianovideo::decodeWide, __ATOMIC_RELAXED) != 0;}
 bool wideHevcForDecode(){return wideDecodeEnabled() && piano_video_native_wide_hevc();}
 bool hevcL61Enabled(){return __atomic_load_n(&pianovideo::decodeHevcL61, __ATOMIC_RELAXED) != 0;}
-bool wideAvcFor(Client *c){return wideDecodeEnabled() && piano_video_native_wide_avc() && !c->identity.webKitFamily;}
+bool wideAvcForDecode(){return wideDecodeEnabled() && piano_video_native_wide_avc();}
 // piano-video-codecs: the fourccs the stub lane offers on top of the qualified avc1/hvc1 (bit0 vp09, bit1 av01).
 inline bool vp9NativeOn() { return __atomic_load_n(&piano_video_vp9_native, __ATOMIC_ACQUIRE) != 0; }
 inline bool av1NativeOn() { return __atomic_load_n(&piano_video_av1_native, __ATOMIC_ACQUIRE) != 0; }
@@ -1525,10 +1494,16 @@ int stubCapabilities(Plist &p){
   return p.dict(rootKeys,rootValues,2);
 }
 // The VP9/AV1 native capability metadata (machdep.piano_video_vp9_native / machdep.piano_video_av1_native):
-// hardware-accelerated on profile 0 and no VTMaxDecodeLevel/VTMaxPlaybackLevel — the envelope
+// hardware-accelerated with no VTMaxDecodeLevel/VTMaxPlaybackLevel — the envelope
 // (including the wide-arena and workload checks) bounds it instead.
 int vp9Capabilities(Plist &p){
-  return stubCapabilities(p);   // the same shape: profile 0, hardware, no level keys
+  const int ids[]={p.integer(0),p.integer(2)};
+  const int keys[]={p.string("VTIsHardwareAccelerated")},values[]={p.boolean(true)};
+  const int support=p.dict(keys,values,1);
+  const int names[]={p.string("0"),p.string("2")},entries[]={support,support};
+  const int rootKeys[]={p.string("VTSupportedProfiles"),p.string("VTPerProfileSupport")};
+  const int rootValues[]={p.array(ids,2),p.dict(names,entries,2)};
+  return p.dict(rootKeys,rootValues,2);
 }
 int av1Capabilities(Plist &p){
   return stubCapabilities(p);   // the same shape: profile 0 (Main), hardware, no level keys
@@ -1544,7 +1519,7 @@ int stubInventoryEntry(Plist &p,uint32_t fourcc){
   const int type=p.string(vp9?"vp09":"av01");
   const int keys[]={p.string("VTCodecType"),p.string("CMClassImplementationName"),p.string("IsPreferredInternalPlugin"),p.string("VTRating"),p.string("CMClassImplementationID"),p.string("VTDecoderCapabilities")};
   const int values[]={p.array(&type,1),
-    p.string(native?(vp9?"PianoVideo native bounded VP9 profile0":"PianoVideo native bounded AV1 Main8")
+    p.string(native?(vp9?"PianoVideo native bounded VP9 profiles 0/2":"PianoVideo native bounded AV1 Main")
                    :vp9?"PianoVideo native stub VP9":"PianoVideo native stub AV1"),
     p.boolean(false),p.integer(400),
     p.string(vp9?"com.unixnu.pianovideo.decoder.vp9":"com.unixnu.pianovideo.decoder.av1"),
@@ -1552,21 +1527,17 @@ int stubInventoryEntry(Plist &p,uint32_t fourcc){
   return p.dict(keys,values,6);
 }
 bool descriptor(Client *c,bool wideHevc,bool wideAvc,bool hevcL61,const Header &h,const uint8_t *m,uint32_t n,contract::FormatReport &r,pianovideo::codec::Config &config) {
-  bool valid=contract::formatRequest(m,n,r,&config,wideHevc,wideAvc,hevcL61);
+  const bool valid=contract::formatRequest(m,n,r,&config,wideHevc,wideAvc,hevcL61);
   if (r.codec==cc("vp09") && !strcmp(r.decision,"dimensions") && r.width && r.height &&
       !((r.width|r.height)&1) && (r.width>pianovideo::codec::kVp9WideWidth || r.height>pianovideo::codec::kVp9WideHeight))
     r.declinedEnvelope=true;
-  if (r.codec==cc("hvc1") && c->identity.kind==vtclient::Kind::WebKitGpu) {
-    if (valid && !c->identity.offersHevc(wideHevc)) {
-      valid=false; r.declinedEnvelope=true; r.decision="hevc-reservation-unavailable";
-    } else if (!valid && !strcmp(r.decision,"dimensions") && contract::exceedsWideHevcSize(r.width,r.height)) {
-      r.declinedEnvelope=true;
-    }
-  }
-  if(!valid || h.type==cc("dsta") || frameLogging())
-    IOLog("PianoVideoVT V5b: format %c%c%c%c request %llu pid %d fds-type %08x bytes %u declared %u codec %08x size %ux%u extensions %u atoms %u terminal-zero4 %u avcC %u decision %s\n",
+  if (!valid && contract::decoderCodec(r.codec)==cc("hvc1") && c->identity.kind==vtclient::Kind::WebKitGpu &&
+      !strcmp(r.decision,"dimensions") && contract::exceedsWideHevcSize(r.width,r.height))
+    r.declinedEnvelope=true;
+  if(!valid)
+    piano_log::logf("PianoVideoVT V5b: ", "format %c%c%c%c request %llu pid %d fds-type %08x bytes %u declared %u codec %08x size %ux%u extensions %u atoms %u terminal-zero4 %u avcC %u decision %s%s%s\n",
     int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,c->pid,
-    r.parameterType,r.bytes,r.declared,r.codec,r.width,r.height,r.extensionBytes,r.atomBytes,unsigned(r.terminalZero),r.avcBytes,r.decision);
+    r.parameterType,r.bytes,r.declared,r.codec,r.width,r.height,r.extensionBytes,r.atomBytes,unsigned(r.terminalZero),r.avcBytes,r.decision,r.avcReason?" reason ":"",r.avcReason?r.avcReason:"");
   if(!valid&&!strcmp(r.decision,"hevc-native-envelope"))
     IOLog("PianoVideoVT V9d: HEVC decline pid %d request %llu size %ux%u native-reserve 0 before-PAS-HFI 1 status %d\n",c->pid,h.request,r.width,r.height,c->identity.kind==vtclient::Kind::WebKitGpu?kDecoderUnavailable:kUnsupported);
   if(!valid&&!strcmp(r.decision,"vp9-native-envelope"))
@@ -1578,28 +1549,24 @@ bool descriptor(Client *c,bool wideHevc,bool wideAvc,bool hevcL61,const Header &
   if(!valid&&!strcmp(r.decision,"avc-native-envelope"))
     IOLog("PianoVideoVT AVC-4K: AVC decline pid %d request %llu size %ux%u coded %ux%u level %u refs %u dpb %u wide %u native-reserve 0 status %d\n",
       c->pid,h.request,r.width,r.height,config.s.codedWidth,config.s.codedHeight,config.s.level,config.s.refs,config.s.maxDpb,unsigned(wideAvc),kUnsupported);
-  else if(valid&&(h.type==cc("dsta")||frameLogging())&&r.codec==cc("avc1")&&pianovideo::session::AvcGeometry::wide(config.s.codedWidth,config.s.codedHeight))
-    IOLog("PianoVideoVT AVC-4K: AVC accept pid %d request %llu size %ux%u coded %ux%u level %u refs %u dpb %u\n",
-      c->pid,h.request,r.width,r.height,config.s.codedWidth,config.s.codedHeight,config.s.level,config.s.refs,config.s.maxDpb);
   return valid;
+}
+bool gridAttributes(Session *s){
+  auto *tree=new Plist();
+  if(!tree)return false;
+  uint8_t bytes[contract::gridReplyCapacity()];
+  Writer out(bytes,sizeof bytes);
+  const bool ok=contract::gridReply(out,s->uuid,s->config,s->wideHevcAtStart,*tree);
+  delete tree;
+  return ok&&send(s->client,out,bytes);
 }
 bool attributes(Session *s) {
   Plist *p=new Plist();if(!p)return false;
-  uint8_t b[640];const int fmt=p->integer(s->config.pixelFormat());
-  // Direct output asks CoreVideo for the VPU's own linear layout (VideoDirectAttributes.h); the row count below the
-  // picture is extended pixels, so the buffer's size and clean aperture stay the active picture.
-  const auto d=pianovideo::session::directAttributes(s->config.s.height,s->config.depth);
-  const int keys[]={p->string("Width"),p->string("Height"),p->string("PixelFormatType"),p->string("BytesPerRowAlignment"),p->string("PlaneAlignment"),p->string("IOSurfaceProperties"),p->string("ExtendedPixelsBottom")};
-  const int values[]={p->integer(s->config.s.width),p->integer(s->config.s.height),p->array(&fmt,1),p->integer(s->direct?d.bytesPerRowAlignment:64),p->integer(s->direct?d.planeAlignment:256),p->dict(nullptr,nullptr,0),p->integer(d.extendedPixelsBottom)};
-  const int attrs=p->dict(keys,values,s->direct&&d.extendedPixelsBottom?7:6);Writer w(b,sizeof b);w.header(cc("Dpba"),0,s->uuid,0);w.plist(cc(",pba"),*p,attrs);
+  uint8_t b[640];
+  const int attrs=contract::pixelBufferAttributes(*p,s->config,s->direct);
+  Writer w(b,sizeof b);w.header(cc("Dpba"),0,s->uuid,0);w.plist(cc(",pba"),*p,attrs);
   const bool sent=send(s->client,w,b);delete p;
-  if(!sent)return false;
-  if(s->direct)IOLog("PianoVideoVT direct: Dpba row-alignment %u plane-alignment %u extended-bottom %u (the VPU's linear layout)\n",d.bytesPerRowAlignment,d.planeAlignment,d.extendedPixelsBottom);
-  if(s->config.isAv1())IOLog("PianoVideoVT AV1: Dpba active %ux%u format %08x depth %u IOSurface pool\n",s->config.s.width,s->config.s.height,s->config.pixelFormat(),s->config.depth);
-  else if(s->config.isVp9())IOLog("PianoVideoVT VP9: Dpba active %ux%u format %08x depth %u IOSurface pool\n",s->config.s.width,s->config.s.height,s->config.pixelFormat(),s->config.depth);
-  else if(!s->config.isHevc())IOLog("PianoVideoVT V8: Dpba active %ux%u 420v IOSurface pool\n",s->config.s.width,s->config.s.height);
-  else IOLog("PianoVideoVT V9: Dpba active %ux%u format %08x depth %u IOSurface pool\n",s->config.s.width,s->config.s.height,s->config.pixelFormat(),s->config.depth);
-  return true;
+  return sent;
 }
 int startError(Session *s,const Header &h,int error){
   s->client->recordDecline();
@@ -1634,10 +1601,6 @@ bool decoderAccept(Session *s,uint64_t request){
   const bool sent=send(c,w,b);delete p;
   if(!sent){c->recordDecline();fenceAbandoned(s);return false;}
   droidvm_vthost_sessions=droidvm_vthost_sessions+1;++gVt.created;s->lastFrameMs=nowMs();
-  IOLog("PianoVideoVT V9: +dec selected com.unixnu.pianovideo.decoder.%s codec %08x pid %d\n",
-    s->selectedCodec==cc("hvc1")?"hevc":s->selectedCodec==cc("vp09")?"vp9":s->selectedCodec==cc("av01")?"av1":"avc",s->selectedCodec,c->pid);
-  IOLog("PianoVideoVT V6p: session-client per-copy invalidate56 release1 no-address-cache\n");
-  IOLog("PianoVideoVT V7e: reply-window4 credits%u software-finish no-EOS\n",pianovideo::stream::Credits);
   return true;
 }
 // A busy native open has exactly two admitted exceptions to the old software-fallback reply:
@@ -1665,8 +1628,7 @@ int busyStart(Session *s,const Header &h,bool &handled){
       Session *holder=holderAt(i);
       if(holder&&!aerialsClient(holder->client))behind=holder;
     }
-    // The VT encoder holding the core is waited behind like a player (its holder is the encoder session, not a decoder):
-    // the aerial's first dfrm after the encoder closes takes the lease back (the parked-by-encoder aerial resumes).
+    // This start has already hit capacity. A live encoder can release capacity just like a foreground decoder.
     const bool behindEncoder=!behind&&__atomic_load_n(&gVt.encoderHeld,__ATOMIC_ACQUIRE);
     if(behind||behindEncoder){
       s->leasePending=true;++gVt.leasePending;countAdmission(s);
@@ -1708,71 +1670,110 @@ int busyStart(Session *s,const Header &h,bool &handled){
   IOLockUnlock(registry);
   handled=false;return 0;
 }
-// Encode on the daily desktop. The encoder lease is exclusive with every decoder slot, and the aerial wallpaper holds a
-// decoder lease for as long as it plays. When every live holder is the aerials holder (and no player waits behind the core),
-// park it exactly as busyStart parks it for a player: retireWanted with no successor, so its worker drains its current
-// picture, closes and releases the core (completeLeaseHandoff counts it in `parked`). The aerial comes back as it does after
-// a player: its client opens a new decoder once the encoder closes. Any other holder keeps the Busy refusal (VideoToolbox
-// takes its software encoder). 0 = every holder gone, the core is free to take; -16 = not parked, nothing changed for a player.
-constexpr unsigned kEncoderParkWaitMs=3000;
-int parkAerialsForEncoder(){
-  IOLock *registry=holderRegistryLock();if(!registry)return -16;
-  IOLockLock(registry);   // lock order: holder registry -> H
-  bool ok=!nativeReservation();unsigned holders=0;
-  for(unsigned i=0;i<kVtHolders;++i){
-    Session *holder=holderAt(i);
-    if(!holder)continue;
-    ++holders;if(!aerialsClient(holder->client))ok=false;
-  }
-  if(!ok||!holders){IOLockUnlock(registry);return -16;}
-  for(unsigned i=0;i<kVtHolders;++i){
-    Session *holder=holderAt(i);
-    if(!holder)continue;
-    IOLockLock(holder->lock);
-    const bool yield=holder->started&&holder->workerRunning&&!holder->stopping&&!holder->invalidating&&!holder->firstError&&
-                     !holder->successor&&!holder->retireWanted;
-    if(yield){holder->retireWanted=true;__atomic_fetch_add(&gVt.encoderParkedAerial,1,__ATOMIC_RELAXED);}
-    // A holder already going away (retiring, stopping, invalidating, failed) frees the core by itself; anything else
-    // (a successor waiting, not yet started) is not ours to move.
-    else if(!(holder->retireWanted||holder->stopping||holder->invalidating||holder->firstError))ok=false;
-    IOLockUnlock(holder->lock);
+// On a native capacity refusal, ask one aerials worker to retire, then reassess capacity after it closes.
+constexpr unsigned kEncoderParkWaitMs = 3000;
+unsigned parkAerialsForEncoder()
+{
+  IOLock *registry = holderRegistryLock();
+  if (!registry) return 0;
+  IOLockLock(registry);   // holder registry -> decoder session
+  unsigned order = 0;
+  if (!nativeReservation()) {
+    // Wait for an aerial already closing before requesting another retirement.
+    unsigned after = 0;
+    Session *holder;
+    while ((holder = aerialsHolderAfter(after))) {
+      after = holder->holderOrder;
+      IOLockLock(holder->lock);
+      const bool closing = !holder->successor && !holder->plusDecNext &&
+                           (holder->retireWanted || holder->stopping || holder->invalidating || holder->firstError);
+      IOLockUnlock(holder->lock);
+      if (closing) {
+        order = after;
+        break;
+      }
+    }
+    after = 0;
+    while (!order && (holder = aerialsHolderAfter(after))) {
+      after = holder->holderOrder;
+      IOLockLock(holder->lock);
+      if (aerialsHealthyBeside(holder)) {
+        holder->retireWanted = true;
+        order = after;
+        __atomic_fetch_add(&gVt.encoderParkedAerial, 1, __ATOMIC_RELAXED);
+        IOLog("PianoVideoVT row66 share: encoder parks aerials session %u after a capacity refusal\n", holder->leased);
+      }
+      IOLockUnlock(holder->lock);
+    }
   }
   IOLockUnlock(registry);
-  if(!ok)return -16;
-  IOLog("PianoVideoVT row66 share: encoder parks %u aerials holder%s; the aerial reopens when the encoder closes\n",holders,holders==1?"":"s");
-  for(unsigned waited=0;nativeLive();waited+=2){
-    if(waited>=kEncoderParkWaitMs)return -16;
-    IOSleep(2);
-  }
-  return 0;
+  if (order) piano_video_native_wake();
+  return order;
 }
-// piano_video_native_encoder_reserve, with the aerials park between refusals. A late aerial open can slip in between the
-// park and the reservation; a few rounds settle it, and the Busy that remains is counted (encoder-busy-refused).
-int reserveEncoderLease(uint32_t codec,uint32_t *sid){
-  int rc=piano_video_native_encoder_reserve(codec,sid);
-  for(unsigned round=0;rc==-16&&round<4;++round){
-    if(parkAerialsForEncoder())break;
-    rc=piano_video_native_encoder_reserve(codec,sid);
-  }
-  if(!rc)__atomic_store_n(&gVt.encoderHeld,1,__ATOMIC_RELEASE);
-  if(rc==-16){
-    __atomic_fetch_add(&gVt.encoderBusyRefused,1,__ATOMIC_RELAXED);
-    IOLog("PianoVideoVT state: encoder reserve refused busy: a decoder other than the aerials holds the core\n");
-  }
+
+bool encoderParkPending(unsigned order)
+{
+  IOLock *registry = holderRegistryLock();
+  IOLockLock(registry);
+  Session *holder = aerialsHolderAfter(order - 1);
+  const bool pending = holder && holder->holderOrder == order;
+  IOLockUnlock(registry);
+  return pending;
+}
+
+int reserveEncoderLease(uint32_t codec, uint32_t *sid)
+{
+  const int rc = piano_video_native_encoder_reserve(codec, sid);
+  if (!rc) __atomic_fetch_add(&gVt.encoderHeld, 1, __ATOMIC_ACQ_REL);
   return rc;
 }
-void releaseEncoderLease(){__atomic_store_n(&gVt.encoderHeld,0,__ATOMIC_RELEASE);}
+
+int closeEncoderLease(uint32_t sid)
+{
+  const int rc = piano_video_native_encoder_close(sid);
+  __atomic_fetch_sub(&gVt.encoderHeld, 1, __ATOMIC_ACQ_REL);
+  if (!rc) __atomic_add_fetch(&gVt.releaseGen, 1, __ATOMIC_ACQ_REL);
+  return rc;
+}
+
+template <class CanWait>
+int startEncoderHardware(const pianovideo::enc::Settings &settings, uint32_t width, uint32_t height,
+                         uint32_t &sid, CanWait canWait)
+{
+  const uint64_t deadline = nowMs() + kEncoderParkWaitMs;
+  for (unsigned retry = 0; ; ++retry) {
+    int rc = reserveEncoderLease(settings.codec, &sid);
+    if (!rc) {
+      rc = canWait() ? piano_video_native_encoder_prepare(sid, &settings, width, height) : pianovideo::native::AdmissionCapacity;
+      if (!rc) return 0;
+      const int close = closeEncoderLease(sid);
+      sid = 0;
+      if (close) return close;
+    }
+    if (rc != pianovideo::native::AdmissionCapacity) return rc;
+    if (retry == kVtHolders || nowMs() >= deadline || !canWait()) break;
+    const unsigned order = parkAerialsForEncoder();
+    if (!order) break;
+    while (encoderParkPending(order) && nowMs() < deadline && canWait()) IOSleep(2);
+    if (nowMs() >= deadline || !canWait()) break;
+  }
+  __atomic_fetch_add(&gVt.encoderBusyRefused, 1, __ATOMIC_RELAXED);
+  IOLog("PianoVideoVT state: encoder start refused: native capacity exhausted\n");
+  return pianovideo::native::AdmissionCapacity;
+}
 int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
   IOLockLock(s->lock);const bool abandoned=s->abandoning;IOLockUnlock(s->lock);
   if(abandoned)return kDecodeError;
   // Only the handoff reservation refuses here. Whether the core has room (slot, load, backing) is the native layer's answer.
+  const uint64_t gen=__atomic_load_n(&gVt.releaseGen,__ATOMIC_ACQUIRE);   // before the attempt: a release during it still counts
   Session *reserved=nativeReservation();
   int rc=reserved&&reserved!=s?-16:piano_video_native_open(&s->native);
   if(!rc&&!holdNative(s)){s->closeError=piano_video_native_close(s->native);s->native=0;rc=-16;}
   if(rc){
-    releaseNative(s);   // drops only a self-reservation; never another session's registration
+    releaseNative(s,true);   // drops only a self-reservation; never another session's registration
+    s->arenaRefused=false;   // a lease refusal is answered by the holder's release, as before (the encoder closes without one)
     ++gVt.nativeBusy;gVt.lastNativeBusy=rc;gVt.lastBusyPid=s->client->pid;
-    if(arbitrate){bool handled=false;const int result=busyStart(s,h,handled);if(handled)return result;}
+    if(arbitrate&&rc==-16){bool handled=false;const int result=busyStart(s,h,handled);if(handled)return result;}
     if(answer)IOLog("PianoVideoVT state: dsta pid %d native lease refused %d (another session holds the core): this session falls back\n",s->client->pid,rc);
     return answer?startError(s,h,webKitFallback(s)?kDecoderUnavailable:kDecodeError):rc;
   }
@@ -1780,9 +1781,15 @@ int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
   if(timingLock){
     IOLockLock(timingLock);timingSession=s;lastTimingId=s->leased;IOLockUnlock(timingLock);
   }
-  if(const int prepareRc=piano_video_native_prepare(s->native,&s->config,s->client->identity.webKitFamily)){
-    ++gVt.prepareFailed;s->closeError=piano_video_native_close(s->native);s->native=0;releaseNative(s);
-    if(prepareRc==pianovideo::kErrNoMemory&&!s->closeError&&aerialsClient(s->client)){
+  if(const int prepareRc=piano_video_native_prepare(s->native,&s->config)){
+    ++gVt.prepareFailed;s->closeError=piano_video_native_close(s->native);s->native=0;releaseNative(s,true);
+    const bool capacity=(prepareRc==pianovideo::kErrNoMemory||prepareRc==pianovideo::native::AdmissionCapacity)&&!s->closeError;
+    if(capacity){
+      s->arenaRefused=true;s->refusalGen=gen;
+      // Workload and arena refusals can use the same handoff as a full slot table.
+      if(arbitrate){bool handled=false;const int result=busyStart(s,h,handled);if(handled)return result;}
+    }
+    if(capacity&&!s->grid&&aerialsClient(s->client)){
       // Keep the hardware decoder selected, as in the busy handoff. The
       // next picture can try the native lease again when memory is available.
       if(!s->leasePending){s->leasePending=true;++gVt.leasePending;countAdmission(s);}
@@ -1794,7 +1801,7 @@ int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
       if(!replied)fenceAbandoned(s);
       return replied?0:kDecodeError;
     }
-    return answer?startError(s,h,kDecodeError):kDecodeError;
+    return answer?startError(s,h,capacity&&webKitFallback(s)?kDecoderUnavailable:kDecodeError):kDecodeError;
   }
   countAdmission(s);
   ++gVt.started;s->lastFrameMs=nowMs();
@@ -1805,26 +1812,38 @@ int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
     return answer?startError(s,h,kNoMemory):kNoMemory;
   }
   s->started=s->workerRunning=true;thread_deallocate(t);
-  s->direct=piano_video_native_direct(s->native);
-  s->pipeline=(s->selectedCodec==cc("avc1")||s->selectedCodec==cc("hvc1"))&&
+  s->direct=piano_video_native_direct(s->native,&s->copyReason);
+  if(s->grid){
+    s->grid->armRaw=s->direct;
+    s->direct=false;
+    s->copyReason=CopyReason::ExplicitCopy;
+  }
+  s->pipeline=!s->grid&&(s->selectedCodec==cc("avc1")||s->selectedCodec==cc("hvc1"))&&
     __atomic_load_n(&piano_video_vt_pipeline,__ATOMIC_ACQUIRE)&&!s->syncCompletion;
-  const bool haveAttributes=attributes(s);
+  const bool haveAttributes=s->grid?gridAttributes(s):attributes(s);
   const bool replied=answer?status(s->client,h,haveAttributes?0:kDecodeError):haveAttributes;
   auto *stats=decodeStats(s->selectedCodec);const auto &r=s->admittedFormat;
   if(answer&&haveAttributes&&replied&&s->guardWide&&!r.rate.den)__atomic_fetch_add(&stats->admitUnknown,1,__ATOMIC_RELAXED);
   if(answer)__atomic_fetch_add(haveAttributes&&replied?&s->client->stats().admitted:&s->client->stats().declined,1,__ATOMIC_RELAXED);
   if(!haveAttributes||!replied)fenceAbandoned(s);
   else{
-    const bool resumed=s->leasePending;s->leasePending=false;if(resumed)++gVt.leaseResumed;
-    if(s->config.isAv1())IOLog("PianoVideoVT AV1: dsta native session %u bounded-format %ux%u codec av01 profile 0 level %u depth 8\n",
-      s->native,s->config.s.width,s->config.s.height,s->config.s.level);
-    else if(s->config.isVp9())IOLog("PianoVideoVT VP9: dsta native session %u bounded-format %ux%u codec vp09 profile %u level %u depth %u\n",s->native,s->config.s.width,s->config.s.height,s->config.s.profile,s->config.s.level,s->config.depth);
-    else if(!s->config.isHevc())IOLog("PianoVideoVT V8: dsta native session %u bounded-format %ux%u profile %u level %u progressive8bit420\n",s->native,s->config.s.width,s->config.s.height,s->config.s.profile,s->config.s.level);
-    else IOLog("PianoVideoVT V9: dsta native session %u bounded-format %ux%u codec %08x profile %u level %u depth %u\n",s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.s.level,s->config.depth);
+    const bool resumed=s->leasePending;s->leasePending=false;s->arenaRefused=false;if(resumed)++gVt.leaseResumed;
+    piano_log::logf("PianoVideoVT: ", "%s native session %u %ux%u coded %ux%u codec %08x profile %u level %u depth %u direct %u coded-rate %u/%llu source %s\n",
+          s->grid?"dsts tile":"dsta",s->native,s->config.s.width,s->config.s.height,s->config.s.codedWidth,s->config.s.codedHeight,
+          s->config.format(),s->config.s.profile,s->config.s.level,s->config.depth,unsigned(s->direct),
+          r.rate.num,(unsigned long long)r.rate.den,r.rate.source);
     if(s->syncCompletion&&!s->client->aerialsSyncLogged){
       s->client->aerialsSyncLogged=true;
       IOLog("PianoVideoVT row66 sync-completion: dsta pid %d name %s native session %u codec %08x async-flag-cleared 1 pipeline 0 dfrm-reply-after-Demt-ACK 1 hardware-decode 1\n",
         s->client->pid,s->client->name,s->native,s->selectedCodec);
+    }
+    if(s->besideNative){
+      // REA ledger 1 (round 2): the second of an aerials client's two native sessions. A session has no native id before its
+      // native start, so the one line per admission is written here, where it names both sessions: this one's native id and
+      // the healthy decoder's. 198 characters at the widest values.
+      IOLog("PianoVideoVT row66 share: aerials pid %d: session %u beside healthy aerials session %u; second-session-admits %llu, both decode in hardware, each closes alone\n",
+        s->client->pid,s->native,s->besideNative,(unsigned long long)gVt.secondAdmits);
+      s->besideNative=0;
     }
   }
   IOLockUnlock(s->lock);
@@ -1864,7 +1883,12 @@ void completeLeaseHandoff(Session *s){
   IOLog("PianoVideoVT row66 share: player dsta completed after aerials close session %u status %d\n",s->leased,handoffError);
 }
 int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
-  IOLockLock(s->lock);const bool started=s->started||s->stopping;IOLockUnlock(s->lock);if(started)return startError(s,h,kBadState);
+  const bool grid=h.type==cc("dsts");
+  IOLockLock(s->lock);
+  const bool started=s->started||s->stopping||(grid&&(s->yieldWanted||s->leasePending));
+  IOLockUnlock(s->lock);
+  if(started)return startError(s,h,kBadState);
+  if(grid&&s->selectedCodec!=cc("hvc1"))return startError(s,h,kUnsupported);
   // Every vp09/av01 dsta counts before admission, stub or native (machdep.piano_video_vt_state).
   if(s->selectedCodec==cc("vp09"))++gVt.vp09Asked;
   if(s->selectedCodec==cc("av01"))++gVt.av01Asked;
@@ -1872,7 +1896,7 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
     // piano-video-codecs stub lane: no native session exists for this fourcc (the codec's native switch off).
     // Record who asks, then refuse with the same status the code uses for an unsupported format, so VideoToolbox
     // takes its software decoder for this session.
-    contract::FormatReport r;contract::formatRequest(m,n,r);   // the dimensions only; the stub never parses a configuration
+    contract::FormatReport r;vtwire::ImageDescription d;contract::formatDescription(m,n,r,d);
     const uint32_t fourcc=s->selectedCodec;
     IOLog("vid-vp9: dsta request for %c%c%c%c %ux%u from pid %d (stub: refused, piano-video-codecs=%u)\n",
       char(fourcc>>24),char((fourcc>>16)&255),char((fourcc>>8)&255),char(fourcc&255),r.width,r.height,s->client->pid,
@@ -1880,7 +1904,7 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
     return startError(s,h,kUnsupported);
   }
   s->wideHevcAtStart = wideHevcForDecode();
-  s->wideAvcAtStart = s->wideHevcAtStart && piano_video_native_wide_avc() && !s->client->identity.webKitFamily;
+  s->wideAvcAtStart = s->wideHevcAtStart && piano_video_native_wide_avc();
   contract::FormatReport r;
   bool accepted = descriptor(s->client,s->wideHevcAtStart,s->wideAvcAtStart,hevcL61Enabled(),h,m,n,r,s->config);
   if (accepted && s->config.format()!=s->selectedCodec) {
@@ -1895,7 +1919,6 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
       if (r.declinedEnvelope) {
         switch (r.admission) {
           case A::Timing: counter = &stats->unknown; break;
-          case A::RateLimit: counter = &stats->rate; break;
           case A::Level: counter = &stats->level; break;
           case A::Workload: counter = &stats->workload; break;
           default: counter = &stats->envelope; break;
@@ -1903,8 +1926,8 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
       }
       __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
     }
-    IOLog("PianoVideoVT start codec %08x active %ux%u coded %ux%u profile %u level %u coded-rate %u/%llu source %s workload-units-per-sec %llu decision %s\n",
-      s->selectedCodec,r.width,r.height,s->config.s.codedWidth,s->config.s.codedHeight,s->config.s.profile,s->config.s.level,r.rate.num,
+    if (!accepted || frameLogging()) piano_log::logf("PianoVideoVT: ", "start codec %08x active %ux%u coded %ux%u profile %u level %u coded-rate %u/%llu source %s workload-units-per-sec %llu decision %s\n",
+      s->selectedCodec,accepted?s->config.s.width:r.width,accepted?s->config.s.height:r.height,s->config.s.codedWidth,s->config.s.codedHeight,s->config.s.profile,s->config.s.level,r.rate.num,
       (unsigned long long)r.rate.den,r.rate.source,(unsigned long long)r.rate.workload,accepted ? "admit" : r.decision);
   }
   if (!accepted) {
@@ -1918,7 +1941,11 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n) {
     return startError(s,h,webKitFallback(s) && r.declinedEnvelope ? kDecoderUnavailable : kUnsupported);
   }
   s->admittedFormat=r;s->handoffRequest=h.request;
-  return startNative(s,h,true,true);
+  delete s->grid;
+  s->grid=grid?new Grid():nullptr;
+  if(grid&&(!s->grid||!sharedLock(gridWriteLock)))return startError(s,h,kNoMemory);
+  // Only ordinary dsta can be answered by a deferred lease handoff.
+  return startNative(s,h,!grid,true);
 }
 // Called with client and session locks held. A single scalar error retires
 // the current VT frame. The worker still drains earlier frames and their ACKs.
@@ -1926,55 +1953,43 @@ int declineStream(Session *s, const char *reason) {
   if (!s->admissionDecline) {
     s->admissionDecline = reason;
     s->client->recordDecline();
-    if (webKitFallback(s)) {
-      auto &until = s->selectedCodec == cc("vp09") ? s->client->yieldVp9UntilMs : s->client->yieldHevcUntilMs;
-      until = nowMs() + pianovideo::stream::Completion::SyncDeadlineMs;
-    }
   }
   // WebCore 27.3 VideoMediaSampleRenderer requests a flush for
   // kVTInvalidSessionErr. UnsupportedDataFormat on a live sample is fatal.
   return webKitFallback(s) ? kBadState : kUnsupported;
 }
-// The caller holds the client and session locks. On decline the worker
-// drains previously accepted credits before closing its lease.
-int guardWideCadence(Session *s, contract::InputReport &r, uint64_t arrivalUs) {
-  const auto clock = contract::decodeCadenceClock(s->config,r.clock,arrivalUs);
-  uint32_t milliFps;
-  const bool tripped = s->cadence.observe(clock,milliFps,s->config.s.maxReorder);
-  auto *stats = decodeStats(s->selectedCodec);
-  if (milliFps) {
-    s->cadenceMilliFps = milliFps;
+// Called under the client and session locks. Media time can run ahead of
+// playback across a seek or preroll. Feed measured demand to the clock vote.
+// The admission share stays fixed and outstanding credits bound the queue.
+uint32_t meterCadence(Session *s, const contract::InputReport &r) {
+  using namespace pianovideo;
+  const uint32_t shown = codec::shownMacroblocks(s->config), units = shown * r.picture.decodeFrames;
+  uint32_t milliFps, mediaMbps;
+  const bool hot = s->cadence.observe(r.clock,milliFps,s->config.s.maxReorder,units,codec::kCoreMbps,&mediaMbps);
+  if (!milliFps) {
+    // Zero on submit leaves the previous vote in place. When the meter
+    // loses its timeline, restore the admitted vote once until the first
+    // complete window on the new timeline, even across repeated short seeks.
+    if (!s->cadenceMilliFps || s->cadence.samples > 1) return 0;
+    s->cadenceMilliFps = 0;
+    return uint32_t(codec::sessionMbps(s->config));
+  }
+  s->cadenceMilliFps = milliFps;
+  if (auto *stats = decodeStats(s->selectedCodec))
     __atomic_store_n(&stats->measuredMilliFps,milliFps,__ATOMIC_RELAXED);
-  }
-  if (s->config.hevcHighLevel) return 0; // Arrival cadence is diagnostic for paced HEVC.
-  using A = pianovideo::codec::Admission;
-  A durationBudget = A::Wide;
-  bool overWork = false;
-  if (s->config.isVp9()) {
-    const auto &v = s->config.vp9;
-    const uint32_t frame = ((v.width+31)&~31u) * ((v.height+31)&~31u);
-    const uint32_t limit = pianovideo::codec::vp9Limit(v).perSecond;
-    if (r.vp9Duration.den) durationBudget = pianovideo::codec::vp9RateBudget(r.vp9Duration,frame,limit);
-    // A single VFR sample or a 16/17 ms quantized 60 fps clock is legal.
-    // Trust a duration overrun after two full windows of consecutive evidence.
-    s->overDuration = durationBudget == A::Wide ? 0 : s->overDuration + 1;
-    uint32_t ignored;
-    overWork = s->vp9WorkCadence.observe(clock,ignored,0,frame*r.picture.decodeFrames,limit);
-  }
-  const bool overDuration = s->overDuration >= 2*pianovideo::Cadence::intervals;
-  if (!tripped && !overWork && !overDuration) return 0;
-  const bool declaredHigh = !tripped && durationBudget == A::RateLimit && overDuration;
-  __atomic_fetch_add(tripped ? &stats->measuredTrips : declaredHigh ? &stats->rate : &stats->workload,1,__ATOMIC_RELAXED);
-  r.decision = tripped ? kMeasuredRateDecline : declaredHigh ? "declined-rate-high" : "declined-workload";
-  if (!tripped || shouldLogMeasuredRate(arrivalUs))
-    IOLog("PianoVideoVT %s codec %08x millifps %u clock %u pending %u\n",
-          r.decision,s->selectedCodec,s->cadenceMilliFps,unsigned(clock.source),s->frames.pending);
-  return declineStream(s,r.decision);
+  // The diagnostic uses the active picture. The vote includes coded padding
+  // and all decoded pictures in a packed sample.
+  const uint64_t load = uint64_t(mediaMbps) * codec::frameMacroblocks(s->config) / shown;
+  if (frameLogging() && hot && shouldLogMeasuredRate(nowUs()))
+    IOLog("PianoVideoVT measured demand codec %08x millifps %u clock %u pending %u workload-units-per-sec %llu\n",
+          s->selectedCodec,milliFps,unsigned(r.clock.source),s->frames.pending,(unsigned long long)load);
+  return load > UINT32_MAX ? UINT32_MAX : uint32_t(load);
 }
-int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::InputReport &r){
-  const uint32_t cap=contract::auCapBytes();   // boot-latched: the walk, the staging and the free all use this
-  const auto arrivalUs = s->guardWide ? nowUs() : 0;
-  const bool admitted=contract::inputRequest(m,n,r,&s->config,&s->formatScratch,cap);
+// Keep AU parsing separate from the selector's reply frame on the kernel stack.
+__attribute__((noinline))
+int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::InputReport &r,Canvas *canvas=nullptr,uint32_t id=0){
+  const uint32_t cap=contract::auCapBytes();
+  const bool admitted=contract::inputRequest(m,n,r,&s->config,&s->formatScratch,cap,canvas?&canvas->region:nullptr);
   if(r.bytes>gVt.largestAu)gVt.largestAu=r.bytes;   // recorded on both paths, so refused oversize AUs count too
   IOLockLock(s->lock);
   if (s->admissionDecline) {
@@ -1984,72 +1999,143 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
   }
   if (!admitted) {
     int error = kBadData;
-    if (s->started && !s->stopping && webKitFallback(s) &&
+    if (!canvas && s->started && !s->stopping && webKitFallback(s) &&
         (r.overEnvelope || (r.bytes > cap && !strcmp(r.decision, "sample-not-qualified")))) {
       r.decision = "declined-frame-envelope";
       error = declineStream(s, r.decision);
     }
     IOLockUnlock(s->lock); return error;
   }
-  if(!s->started||s->stopping||s->retireWanted||s->leasePending||s->firstError||s->finishWanted||s->frames.find(uint64_t(r.token))){
-    IOLockUnlock(s->lock);r.decision="state-or-credit-or-duplicate";return kBadState;
-  }
+  const auto unavailable=[&]{
+    return !s->started||s->stopping||s->retireWanted||s->leasePending||s->firstError||s->finishWanted||
+      s->frames.pending==pianovideo::stream::Credits||s->frames.find(uint64_t(r.token));
+  };
   const bool first=s->frames.accepted==0;
-  if(s->frames.pending==pianovideo::stream::Credits){
+  if(unavailable()){
     IOLockUnlock(s->lock);r.decision="state-or-credit-or-duplicate";return kBadState;
   }
-  // Reserve under the session lock before allocating. Even a rejected ninth
-  // request cannot transiently allocate a ninth staging buffer of SW AU storage
-  // (a MiB each today, 4 MiB each with piano-video-au-4m=1).
-  uint8_t *input=static_cast<uint8_t *>(IOMalloc(cap));
-  if(!input){IOLockUnlock(s->lock);return kNoMemory;}
-  if(first&&!r.picture.idr){IOLockUnlock(s->lock);IOFree(input,cap);r.decision="first-picture-not-IDR";return kBadData;}
-  const uint32_t normalized=contract::normalize(r.data,r.bytes,input,cap,s->config,first);
-  if(!normalized){IOLockUnlock(s->lock);IOFree(input,cap);return kBadData;}
-  if (s->guardWide) {
-    if (const int error = guardWideCadence(s,r,arrivalUs)) {
-      IOLockUnlock(s->lock); IOFree(input,cap); return error;
+  namespace hevc = pianovideo::decode::hevc;
+  auto entry=s->entry;
+  bool skip=false,restart=false;
+  if(s->config.isHevc()){
+    restart=r.restart&&r.picture.nalType==hevc::Cra;
+    const auto admission=entry.admit(restart?hevc::BlaWithLeading:r.picture.nalType);
+    if(admission==hevc::Admission::Refuse){
+      IOLockUnlock(s->lock);r.decision="first-picture-not-IRAP";return kBadData;
     }
+    skip=admission==hevc::Admission::Skip;
+  }
+  IOLockUnlock(s->lock);
+  SamplePool::Lease storage;
+  uint32_t normalized=0;
+  if(!skip){
+    const uint32_t prefix=first?r.picture.prefixBytes:0;
+    const uint32_t bytes=r.picture.annexBytes;
+    if(!bytes||bytes>cap||prefix>cap-bytes){r.decision="sample-not-qualified";return kBadData;}
+    const uint32_t capacity=bytes+prefix;
+    storage=s->client->samples.sample(capacity);
+    if(!storage.data()){r.decision="sample-storage-unavailable";return kNoMemory;}
+    normalized=pianovideo::codec::normalize(r.data,r.bytes,storage.data(),capacity,s->config,first,restart);
+    if(!normalized){r.decision="normalize-failed";return kBadData;}
+    if(canvas&&!canvas->acquire(s,id)){r.decision="tile-canvas";return kBadData;}
+  }
+  IOLockLock(s->lock);
+  if(s->admissionDecline){
+    r.decision=s->admissionDecline;
+    const int error=webKitFallback(s)?kBadState:kUnsupported;
+    IOLockUnlock(s->lock);return error;
+  }
+  if(unavailable()){
+    IOLockUnlock(s->lock);r.decision="state-or-credit-or-duplicate";return kBadState;
   }
   // A success before Demt transfers completion to the asynchronous callback
   // even for a synchronous caller. Reuse its publication, timeout, ,inf and
   // cancellation contract. A held fifth request cannot enter hardware.
   // Row 66: a sync-completion client's frames are synchronous originals whatever flag the
   // guest set, so its dfrm reply waits for the Demt ACK and no frame is tracked at DecodeFrame's return.
-  const uint32_t flags=s->syncCompletion?(r.flags&~1u):(s->pipeline?(r.flags|1u):r.flags);
+  const uint32_t flags=canvas?r.flags:s->syncCompletion?(r.flags&~1u):(s->pipeline?(r.flags|1u):r.flags);
   auto *record=s->frames.accept(uint64_t(r.token),flags,false);
-  if(!record){IOLockUnlock(s->lock);IOFree(input,cap);r.decision="credit-or-duplicate";return kBadState;}
-  if(s->config.hevcHighLevel&&!(flags&1))record->phase=pianovideo::stream::Phase::Admitting;
+  if(!record){IOLockUnlock(s->lock);r.decision="credit-or-duplicate";return kBadState;}
   record->completion.begin(flags,request,nowMs());s->lastFrameMs=nowMs();
-  const unsigned index=unsigned(record-s->frames.frames);s->inputs[index]={input,normalized};
+  const unsigned index=unsigned(record-s->frames.frames);
+  if(canvas){
+    s->grid->tile[index]=*canvas;
+    *canvas={};
+  }
+  s->entry=entry;
+  s->inputs[index]={static_cast<SamplePool::Lease &&>(storage),normalized};
+  s->inputs[index].dropNoOutput=skip;
+  using pianovideo::stream::Visibility;
+  s->inputs[index].visibility=r.picture.hiddenOnly?Visibility::HiddenOnly:
+                              r.picture.hasHidden?Visibility::Mixed:Visibility::Unknown;
   const uint64_t acceptedUs=nowUs();
   s->inputs[index].acceptedUs=acceptedUs;
+  if(!skip)s->inputs[index].mediaMbps=meterCadence(s,r);
   for (unsigned i=0;i<s->ackCount;++i) s->latency.add(timing::AckAccept,s->pendingAckUs[i],acceptedUs);
   s->ackCount=0;
   // Successful admission returns with the session lock held through reply
   // enqueue/publication. Error paths unlock themselves. This also prevents an
   // unrelated worker failure from settling an unpublished frame too early.
-  if (frameLogging()) {
-    char digest[65];
-    hash(input,normalized,digest);
-    IOLog("PianoVideoVT V6: accepted session %u token %llu flags %u normalized-bytes %u SHA256 %s pending %u SW-cap 8388608\n",s->native,uint64_t(r.token),r.flags,normalized,digest,s->frames.pending);
-  }
+  if (!skip&&frameLogging()) logAdmittedSample(s,r,s->inputs[index].storage.data(),normalized);
   // IINA.md: FFmpeg/mpv (libavcodec videotoolbox) build every sample with 0 size and 0 timing
   // entries, so Apple's serializer sends no ssiz/stia. Note the shape once per session, not per frame.
-  if(r.sampleTableAbsent&&!s->loggedFFmpegSample){s->loggedFFmpegSample=true;
+  if(frameLogging()&&r.sampleTableAbsent&&!s->loggedFFmpegSample){s->loggedFFmpegSample=true;
     IOLog("vt: dfrm without ssiz/stia (FFmpeg-style sample): accepted\n");}
   droidvm_vthost_frames_in=droidvm_vthost_frames_in+1;return 0;
 }
+__attribute__((noinline))
+int admitSample(Session *s,const Header &h,const uint8_t *m,uint32_t n,uint32_t canvasID=0) {
+  auto &r=s->client->inputScratch;
+  Canvas canvas;
+  const int error=queue(s,m,n,h.request,r,s->grid?&canvas:nullptr,canvasID);
+  if(error&&s->grid)vtsurface::release(canvas.target);
+  r.data=nullptr;    // the snapshot is owned only for this selector call
+  // A rejected request belongs to Apple's immediate error completion path.
+  // Returning an error and later sending Demt would complete it twice.
+  // AVC-4K.md: the message and sample sizes of a refused frame say whether the guest sends an AU above the 1 MiB bound
+  // in one message (the next gap for high-rate 4K IDR pictures). Errors only, so not at the picture rate.
+  if(error){
+    if(r.decision&&!strcmp(r.decision,"sample-not-qualified")&&r.bytes>contract::auCapBytes())++gVt.refusedAuCap;
+    piano_log::logf("PianoVideoVT: ", "%s refused request %llu message-bytes %u sample-bytes %u au-cap %u decision %s status %d pid %d token %lld flags %u\n",
+      s->grid?"dtil":"dfrm",h.request,n,r.bytes,contract::auCapBytes(),r.decision?r.decision:"-",error,s->client->pid,(long long)r.token,h.flags);
+  }
+  if(error)return error;
+  auto *f=s->frames.find(uint64_t(r.token));
+  const bool synchronous=f->completion.synchronous;
+  const bool deferred=synchronous||!s->frames.replyReady()||s->frames.nextAdmission()!=f;
+  bool sent=false;
+  if(s->pipeline&&!(r.flags&1)&&frameLogging())
+    IOLog("PianoVideoVT V9: sync admitted token %llu request %llu ordered callback 1 selector-return 1\n",uint64_t(r.token),h.request);
+  if(synchronous){
+    if (frameLogging())
+      IOLog("PianoVideoVT V9: sync admitted token %llu request %llu worker-ready 1 selector-return 1 deadline-ms 8000\n",uint64_t(r.token),h.request);
+  }else if(deferred){
+    const unsigned budget=(r.flags&1)?900:unsigned(pianovideo::stream::Completion::SyncDeadlineMs);
+    auto &in=s->inputs[unsigned(f-s->frames.frames)];in.reply=h.request;in.deadline=nowMs()+budget;
+    if (frameLogging())
+      IOLog("PianoVideoVT V7e: admission held token %llu request %llu live %u pending %u deadline-ms %u selector-return 1\n",
+      uint64_t(r.token),h.request,s->frames.published(),s->frames.pending,budget);
+  }else sent=answerAdmission(s,*f,h.request);
+  const bool published=sent&&!s->stopping;
+  if(s->grid&&(deferred||sent))++s->grid->accepted;
+  IOLockUnlock(s->lock);
+  if ((!sent && !deferred) || frameLogging())
+    IOLog("PianoVideoVT V6: dfrm request %llu token %llu decision %s status %d reply-enqueued %u published %u\n",
+    h.request,uint64_t(r.token),r.decision,error,unsigned(sent),unsigned(published));
+  return deferred||sent?0:kDecodeError;
+}
 void inventory(Client *c,const Header &h) {
-  Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[4096];int entries[4]={};
+  struct ReplyBuf { uint8_t data[4096]; };
+  Plist *p=new Plist();ReplyBuf *buf=p?new ReplyBuf():nullptr;
+  if(!p||!buf){delete p;delete buf;status(c,h,kNoMemory);return;}
+  int entries[4]={};
   const bool ready=piano_video_native_ready();
-  // A narrow HEVC entry makes WebKit reject 2160p at its codec probe.
   const bool wideHevc=wideHevcForDecode();
   const bool offerHevc=c->identity.offersHevc(wideHevc);
   unsigned n=0;
   if(h.type==cc("decs")&&ready){
-    entries[n++]=contract::inventoryEntry(*p,false,wideAvcFor(c));
-    if(offerHevc)entries[n++]=contract::inventoryEntry(*p,true,wideHevc,hevcL61Enabled());
+    entries[n++]=contract::inventoryEntry(*p,false,wideAvcForDecode());
+    if(offerHevc)entries[n++]=contract::inventoryEntry(*p,true,c->identity.advertisesWideHevc(wideHevc),hevcL61Enabled());
   }
   // Chrome registers supplemental VP9 before probing hardware support.
   // The inventory exposes the VP9 candidate to VideoToolbox and dcap describes its profile.
@@ -2057,35 +2143,38 @@ void inventory(Client *c,const Header &h) {
   if(h.type==cc("decs")&&ready&&(mask&1u))entries[n++]=stubInventoryEntry(*p,cc("vp09"));
   if(h.type==cc("decs")&&ready&&(mask&2u))entries[n++]=stubInventoryEntry(*p,cc("av01"));
   const int list=p->array(entries,n);
-  Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,b);delete p;
+  Writer w(buf->data,sizeof buf->data);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,buf->data);delete buf;delete p;
   if(!frameLogging())return;
-  IOLog("PianoVideoVT V9: inventory version6 avc1%s ready %u encoders0 rating400 (pid %d) avc-level %u\n",offerHevc?" hvc1":"",unsigned(ready),c->pid,
-    pianovideo::codec::avcMaxLevel(wideAvcFor(c)));
+  IOLog("PianoVideoVT V9: inventory version6 avc1%s ready %u encoders0 rating400 (pid %d) avc-level %u\n",offerHevc?" hvc1 hev1":"",unsigned(ready),c->pid,
+    pianovideo::codec::avcMaxLevel(wideAvcForDecode()));
   if(mask&&h.type==cc("decs")&&ready)
     IOLog("vid-vp9: decs inventory advertises %s to the browser's hardware probe (pid %d)\n",mask==3u?"vp09 and av01":(mask&1u?"vp09":"av01"),c->pid);
 }
 void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
   int32_t codec=0,version=0;
   const bool wideHevc=wideHevcForDecode();
-  const bool supported=paramS32(m,n,cc(",cod"),codec)&&codecAdmitted(uint32_t(codec))&&
+  const bool haveCodec=paramS32(m,n,cc(",cod"),codec);
+  const uint32_t fourcc=contract::decoderCodec(uint32_t(codec));
+  const bool supported=haveCodec&&codecAdmitted(fourcc)&&
     paramS32(m,n,cc(",ver"),version)&&version==6&&piano_video_native_ready()&&
-    (uint32_t(codec)!=cc("hvc1") || c->identity.offersHevc(wideHevc));
+    (fourcc!=cc("hvc1") || c->identity.offersHevc(wideHevc));
   if(!supported){status(c,h,kUnsupported);return;}
-  Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[2048];
-  const uint32_t fourcc=uint32_t(codec);
+  struct ReplyBuf { uint8_t data[2048]; };
+  Plist *p=new Plist();ReplyBuf *buf=p?new ReplyBuf():nullptr;
+  if(!p||!buf){delete p;delete buf;status(c,h,kNoMemory);return;}
   const bool stub=(fourcc==cc("av01")&&!av1NativeOn())||(fourcc==cc("vp09")&&!vp9NativeOn());   // piano-video-codecs: the stub lane's fourccs
   const bool hevc=fourcc==cc("hvc1");
-  const bool wide=fourcc==cc("avc1")?wideAvcFor(c):wideHevc;
+  const bool wide=fourcc==cc("avc1")?wideAvcForDecode():wideHevc;
   const bool hevcL61=hevcL61Enabled();
-  const int root=stub?stubCapabilities(*p):fourcc==cc("vp09")?vp9Capabilities(*p):fourcc==cc("av01")?av1Capabilities(*p):contract::capabilities(*p,hevc,wide,hevcL61);Writer w(b,sizeof b);
-  w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",dca"),*p,root);send(c,w,b);delete p;
+  const int root=stub?stubCapabilities(*p):fourcc==cc("vp09")?vp9Capabilities(*p):fourcc==cc("av01")?av1Capabilities(*p):contract::capabilities(*p,hevc,hevc?c->identity.advertisesWideHevc(wide):wide,hevcL61);Writer w(buf->data,sizeof buf->data);
+  w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",dca"),*p,root);send(c,w,buf->data);delete buf;delete p;
   if(!frameLogging())return;
-  if(fourcc==cc("vp09")&&!stub){IOLog("vid-vp9: dcap codec vp09 version6 native vp9-native-switch 1 profile0 (pid %d)\n",c->pid);return;}
-  if(fourcc==cc("av01")&&!stub){IOLog("vid-vp9: dcap codec av01 version6 native av1-native-switch 1 profile0 Main8 (pid %d)\n",c->pid);return;}
+  if(fourcc==cc("vp09")&&!stub){IOLog("vid-vp9: dcap codec vp09 version6 native vp9-native-switch 1 profiles 0/2 (pid %d)\n",c->pid);return;}
+  if(fourcc==cc("av01")&&!stub){IOLog("vid-vp9: dcap codec av01 version6 native av1-native-switch 1 profile0 Main (pid %d)\n",c->pid);return;}
   if(stub){IOLog("vid-vp9: dcap codec %08x version6 stub-offered piano-video-codecs=%u native-owner-unchanged 1 (pid %d)\n",
     fourcc,__atomic_load_n(&piano_video_codecs_mask,__ATOMIC_ACQUIRE),c->pid);return;}
-  if(wide&&!hevc)IOLog("PianoVideoVT AVC-4K: dcap codec %08x AVC-admission-level52 geometry4096x2160 runtime-unqualified 1 (pid %d)\n",uint32_t(codec),c->pid);
-  else if(wide)IOLog("PianoVideoVT wide: dcap codec %08x HEVC-admission-level%u geometry3840x2160 runtime-unqualified 1\n",uint32_t(codec),pianovideo::codec::hevcMaxLevel(wide,hevcL61));
+  if(wide&&!hevc)IOLog("PianoVideoVT AVC-4K: dcap codec %08x AVC-admission-level%u geometry8192x4352 runtime-unqualified 1 (pid %d)\n",uint32_t(codec),pianovideo::codec::avcMaxLevel(wide),c->pid);
+  else if(wide)IOLog("PianoVideoVT wide: dcap codec %08x HEVC-admission-level%u geometry8192x4352 runtime-unqualified 1\n",uint32_t(codec),pianovideo::codec::hevcMaxLevel(wide,hevcL61));
   else IOLog("PianoVideoVT V9d: dcap codec %08x version6 metadata-only native-owner-unchanged 1 HEVC-admission-level120 geometry1920x1080 runtime-unqualified 1\n",uint32_t(codec));
 }
 // `owned` is the live decoder a UsingHardwareAcceleratedVideoDecoder query is about (its UUID), when it has one.
@@ -2104,13 +2193,23 @@ void properties(Client *c,const Header &h,bool value,Session *owned=nullptr) {
 }
 }
 extern "C" {
+#ifdef KERNEL
+IOService **piano_video_surface_root_slot(void){static IOService *root=nullptr;return &root;}
+#endif
+void piano_video_vt_release_surface_root(void){vtsurface::releaseSurfaceRoot();}
 bool droidvm_vthost_available(void){return piano_video_native_ready();}
 void *droidvm_vthost_client_open(void *transport,bool (*sendFn)(void *,const uint8_t *,uint32_t),task_t task,int pid,vtclient::Identity identity) {
-  Client *c=new Client();if(!c)return nullptr;c->lock=IOLockAlloc();if(!c->lock){delete c;return nullptr;}
+  Client *c=new Client();if(!c)return nullptr;
+  c->lock=IOLockAlloc();
+  if(!c->lock||!c->samples.ready()){
+    if(c->lock)IOLockFree(c->lock);
+    delete c;return nullptr;
+  }
   c->transport=transport;c->send=sendFn;c->task=task;c->pid=pid;c->identity=identity;
   proc_name(pid,c->name,sizeof c->name);   // row 66: the +dec gate reads it; empty when the process cannot be named
   return c;
 }
+SamplePool *droidvm_vthost_sample_pool(void *host){return &static_cast<Client *>(host)->samples;}
 void droidvm_vthost_client_close(void *host){Client *c=static_cast<Client *>(host);if(!c)return;encoder::destroy(c->encoderSession);
   for(Session *&s:c->live){destroy(s);s=nullptr;}
   for(auto *&p:c->parked){destroy(p);p=nullptr;}
@@ -2175,11 +2274,11 @@ void piano_video_vt_report(char *text,unsigned long size){
     " share-handoffs %llu lease-pending %llu lease-resumed %llu retired-on-second-dec %llu quiet-wait-timeouts %llu in-flight-max %u replies-at-accept %llu out-of-order-prevented %llu"
     " native-live %u concurrent-high-water %u second-session-admits %llu"
     " refused-load %llu refused-iova %llu hfi-stale %llu slot-phases %s"
-    " encoder-parked-aerial %llu encoder-busy-refused %llu\n",
+    " encoder-parked-aerial %llu encoder-busy-refused %llu arena-refusal-reasks %llu encoder-held %u\n",
     __atomic_load_n(&piano_video_vt_park_ms,__ATOMIC_ACQUIRE),(unsigned long long)v.created,(unsigned long long)v.refusedBusy,
     (unsigned long long)v.refusedOther,(unsigned long long)v.started,(unsigned long long)v.declined,(unsigned long long)v.rejected,
     (unsigned long long)v.nativeBusy,(unsigned long long)v.prepareFailed,(unsigned long long)v.closed,(unsigned long long)v.parked,
-    (unsigned long long)v.parkedFrames,(unsigned long long)v.retired,droidvm_vthost_frames_in,droidvm_vthost_frames_out,droidvm_vthost_errors,
+    (unsigned long long)v.parkedFrames,(unsigned long long)v.retired,droidvm_vthost_frames_in,__atomic_load_n(&droidvm_vthost_frames_out,__ATOMIC_RELAXED),droidvm_vthost_errors,
     droidvm_vthost_error_stage,droidvm_vthost_error_value,v.lastRefusedPid,(unsigned long long)v.lastRefusedIdleMs,v.lastRefusedPending,
     v.lastDeclinedWidth,v.lastDeclinedHeight,v.lastBusyPid,v.lastNativeBusy,
     contract::auCapBytes(),(unsigned long long)v.largestAu,(unsigned long long)v.refusedAuCap,(unsigned long long)v.refusedMessage,
@@ -2189,7 +2288,8 @@ void piano_video_vt_report(char *text,unsigned long size){
     (unsigned long long)__atomic_load_n(&v.orderPrevented,__ATOMIC_RELAXED),nativeLive(),
     __atomic_load_n(&v.concurrentHighWater,__ATOMIC_RELAXED),(unsigned long long)v.secondAdmits,
     piano_video_native_refused_load(),piano_video_native_refused_iova(),piano_video_native_hfi_stale(),slotPhases,
-    (unsigned long long)__atomic_load_n(&v.encoderParkedAerial,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&v.encoderBusyRefused,__ATOMIC_RELAXED));
+    (unsigned long long)__atomic_load_n(&v.encoderParkedAerial,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&v.encoderBusyRefused,__ATOMIC_RELAXED),
+    (unsigned long long)v.arenaRefusalReasks,__atomic_load_n(&v.encoderHeld,__ATOMIC_ACQUIRE));
   // piano-video-codecs (non-zero only): who asked for a stub VP9/AV1 session.
   if(__atomic_load_n(&piano_video_codecs_mask,__ATOMIC_ACQUIRE)){
     const unsigned long used=strlen(text);
@@ -2217,6 +2317,24 @@ void piano_video_vt_report(char *text,unsigned long size){
              __atomic_load_n(&stats.admitted,__ATOMIC_RELAXED),__atomic_load_n(&stats.declined,__ATOMIC_RELAXED),
              __atomic_load_n(&stats.frames,__ATOMIC_RELAXED));
   }
+  const auto output=[&](const char *name,const OutputCounts &counts){
+    const unsigned long used=strlen(text);
+    const auto direct=__atomic_load_n(&counts.direct,__ATOMIC_RELAXED);
+    const auto copied=__atomic_load_n(&counts.copied,__ATOMIC_RELAXED);
+    if(used+1<size)snprintf(text+used,size-used,"%s hw_decode_frames %llu zero_copy_frames %llu cpu_copy_frames %llu\n",
+                            name,direct+copied,direct,copied);
+  };
+  output("all",v.images);
+  output("hevc-3840x2160",v.hevcUhd);
+  const unsigned long used=strlen(text);
+  if(used+1<size)snprintf(text+used,size-used,"encoder_direct_inputs %llu encoder_staged_inputs %llu\n",
+      __atomic_load_n(&v.encoderDirect,__ATOMIC_RELAXED),__atomic_load_n(&v.encoderStaged,__ATOMIC_RELAXED));
+  for(unsigned i=0;i<unsigned(CopyReason::Count);++i){
+    const unsigned long used=strlen(text);
+    if(used+1>=size)break;
+    const auto count=__atomic_load_n(&copiedByReason[i],__ATOMIC_RELAXED);
+    if(count)snprintf(text+used,size-used,"cpu-copy-reason %s %llu\n",copyReasonName(CopyReason(i)),count);
+  }
 }
 void droidvm_vthost_uuid_removed(void *host,const uint8_t *uuid){
   auto *c=static_cast<Client *>(host);
@@ -2226,8 +2344,7 @@ void droidvm_vthost_uuid_removed(void *host,const uint8_t *uuid){
   if(Session *live=findSession(c,uuid))abandonDecoder(c,live);
   unsigned slot=0;
   if(Session *p=parkedSession(c,uuid,&slot)){c->parked[slot]=nullptr;destroy(p);}
-  auto *s=c->encoderSession;
-  if(s&&!memcmp(s->uuid,uuid,16)) encoder::abandonSession(c);
+  if(auto *s=encoder::encoderFor(c,uuid)) encoder::abandonSession(c,s);
   IOLockUnlock(c->lock);
 }
 static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,const uint32_t *ids,unsigned surfaces);
@@ -2248,6 +2365,11 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     }
   }
   if(!contract::message(m,n)){
+    if(h.type==cc("dfrm")||h.type==cc("dtil")){
+      IOLockLock(c->lock);
+      if(Session *owner=findSession(c,h.uuid))owner->discardFragments();
+      IOLockUnlock(c->lock);
+    }
     if(h.type==cc("dcan"))IOLog("PianoVideoVT V5b: dcan request %llu pid %d decision message-layout status -1 transport-rejected 1 no-answer 1\n",h.request,c->pid);
     return -1;
   }
@@ -2274,11 +2396,11 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     auto &e=s->emitted;
     const bool emitted=e.ack.matches(h.request,h.type);
     auto &guest=emitted?e.ack:s->guest;
-    if(!guest.matches(h.request,h.type)||guest.expired(nowMs())||s->abandoning||(s->stopping&&h.type!=cc("Demt"))){
+    if(!guest.matches(h.request,h.type)||guest.expired(nowMs())||s->abandoning||(s->stopping&&h.type!=s->emitType())){
       IOLockUnlock(s->lock);return -1;
     }
-    const uint64_t ackUs=h.type==cc("Demt")?nowUs():0;
-    if(h.type==cc("Demt") && h.request==s->timedAckRequest){
+    const uint64_t ackUs=h.type==s->emitType()?nowUs():0;
+    if(h.type==s->emitType() && h.request==s->timedAckRequest){
       if(!error){
         if(s->timedImage) s->latency.add(timing::ReadyAck,s->timedReadyUs,ackUs);
         if(s->ackCount<pianovideo::stream::Credits) s->pendingAckUs[s->ackCount++]=ackUs;
@@ -2289,7 +2411,7 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     else{
       s->replyError=error;s->replyHasSurface=hasSurface;
       if(hasSurface){s->replySurfaceID=ids[0];memcpy(s->replyUuid,uuid.value,16);}
-      if(h.type==cc("Demt"))s->ackWaitUs=ackUs-s->emitUs;
+      if(h.type==s->emitType())s->ackWaitUs=ackUs-s->emitUs;
     }
     guest.reply(h.request,h.type);
     if(h.type==cc("Dbuf")&&!hasSurface){
@@ -2302,11 +2424,11 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
       IOLog("PianoVideoVT V5a: guest reply %c%c%c%c request %llu status %d surface %u\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255),h.request,error,unsigned(hasSurface));
     return 0;
   }
-  if(h.flags!=FlagRequest&&h.flags!=0){
-    if(h.type==cc("dfrm")){
-      IOLog("PianoVideoVT V5a: input rejected malformed-or-unsupported before-DMA 1\n");
-      IOLog("PianoVideoVT V5c: dfrm request %llu flags %u decision unsupported-fragment-or-flags transport-error-emit 1 status %d\n",h.request,h.flags,kBadData);
-    }
+  const bool fragment=h.flags==FlagFragment&&(h.type==cc("dfrm")||h.type==cc("dtil"));
+  if(!fragment&&h.flags!=FlagRequest&&h.flags!=0){
+    IOLockLock(c->lock);
+    if(Session *owner=findSession(c,h.uuid))owner->discardFragments();
+    IOLockUnlock(c->lock);
     return kBadData;
   }
   IOLockLock(c->lock);
@@ -2325,17 +2447,13 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     encoder::reapAbandoned(c);
     int32_t codec=0;
     const bool haveCodec=paramS32(m,n,cc(",cod"),codec);
-    if (haveCodec && (uint32_t(codec)==cc("hvc1") || uint32_t(codec)==cc("vp09"))) {
-      const bool hevc=uint32_t(codec)==cc("hvc1");
-      // Keep the one-shot yield for WebKit flush paths.
-      auto &until=hevc ? c->yieldHevcUntilMs : c->yieldVp9UntilMs;
-      const bool retry=until && nowMs()<=until;
-      until=0;
-      if (retry || (hevc && !c->identity.offersHevc(wideHevcForDecode()))) {
-        c->recordDecline();
-        const bool sent=status(c,h,retry ? kDecoderUnavailable : kUnsupported);
-        IOLockUnlock(c->lock);return sent ? 0 : kDecodeError;
-      }
+    const uint32_t fourcc=contract::decoderCodec(uint32_t(codec));
+    // A withdrawal belongs to its decoder. Recheck the current offer and slots
+    // even during a flush. Native open and prepare arbitrate the new dsta.
+    if (haveCodec && fourcc==cc("hvc1") && !c->identity.offersHevc(wideHevcForDecode())) {
+      c->recordDecline();
+      const bool sent=status(c,h,kUnsupported);
+      IOLockUnlock(c->lock);return sent ? 0 : kDecodeError;
     }
     // A new decoder may reuse a parked predecessor's UUID: that one is gone for the client.
     {unsigned slot=0;if(Session *old=parkedSession(c,h.uuid,&slot)){c->parked[slot]=nullptr;destroy(old);}}
@@ -2353,11 +2471,65 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
       if(!free)break;
       free=retireForNewDecoder(c,old);
     }
-    const bool beside=free&&!reuse&&liveSessions(c)<Client::Live&&capacity>nativeLive();
-    if(!beside&&free&&c->live[0])free=retireForNewDecoder(c,c->live[0]);
-    const bool validNew=haveCodec&&codecAdmitted(uint32_t(codec))&&
-      !(c->encoderSession&&!memcmp(c->encoderSession->uuid,h.uuid,16));
-    if(!beside&&!free&&c->live[0]&&aerialsClient(c)&&validNew){
+    // The share policy follows the arena (each session is one ~684 MiB arena). REA ledger 1 (round 2): an aerials client owns
+    // as many decoders as it has client slots and the native layer has sessions to spare while every live one of them is
+    // healthy, and one otherwise. Its create-next decoder that reuses the live UUID takes the handoff below (retireWanted +
+    // successor), as before.
+    const bool validNew=haveCodec&&codecAdmitted(fourcc)&&
+      !encoder::encoderFor(c,h.uuid);
+    // The 12-10 step-3 race (REA-aerial-churn.md): WallpaperAerialsExtension sends two +dec within 1 ms. The first decoder is
+    // admitted and started but has not produced a frame, so lastFrameMs is still its start time; the second +dec used to run
+    // retireForNewDecoder on it, the quiet test (now - lastFrameMs >= kQuietIdleFloorMs) passed after ~75 ms, the first
+    // session was parked under a client that still held its UUID, every message for it got kBadState (~835/s), and the wallpaper
+    // rebuilt its player about once per second, each time with a new native session and a 0.7 G arena. The live decoder of an
+    // aerials client is therefore never retired, parked or handed off for its client's next +dec. While every live decoder of
+    // the client is healthy (aerialsHealthyBeside), that +dec is admitted BESIDE them (`beside` below: the row 66 v4 path; all
+    // decode in hardware and each closes alone), so the race's two decoders both keep hardware instead of one going software.
+    // The client also opens a third decoder (outgoing, incoming, pre-roll) across a cross-fade: pad1 2026-12-13 22:14 refused
+    // 35 of them under the two-decoder count and the switch-in aerial decoded in software for minutes. A count is no memory
+    // guard, so a third and every further +dec is admitted the same way, inside the client slot and native capacity bounds;
+    // the native layer's MBPF/MBPS admission stays the hardware's guard.
+    // A +dec beside anything else (a decoder that never started, is stopping, failed, retiring, or waiting behind a player; a
+    // core whose native sessions are all taken) keeps the refusal kUnsupported (VideoToolbox decodes that VT session in
+    // software), and the client's next +dec after the decoder is gone (-dec, or reaped as finished/errored by the loop above)
+    // is admitted natively. A +dec that reuses the live decoder's UUID, and a decoder that never got a core (replaced below),
+    // keep their old paths. QuickTime's pre-roll retire is not an aerials path.
+    Session *held=nullptr;
+    bool healthyBeside=false;   // every live decoder of the aerials client is healthy: its next +dec is admitted beside them
+    uint32_t besideNative=0;    // ... and this is the first one's native session
+    if(aerialsClient(c)&&!reuse){
+      for(Session *s2:c->live)if(s2&&!finishedDecoder(s2)){held=s2;break;}
+      if(held&&validNew){
+        IOLockLock(held->lock);
+        const bool coreLess=!held->started&&!held->workerRunning&&!held->yieldWanted&&!held->native;
+        healthyBeside=aerialsHealthyBeside(held);
+        if(healthyBeside)besideNative=held->native;
+        IOLockUnlock(held->lock);
+        // Every other live decoder of the client must be healthy too: read each under its own session lock, one at a time
+        // (never two held at once; the client lock is held outside throughout, the order held and finishedDecoder use).
+        for(Session *s2:c->live){
+          if(!healthyBeside)break;
+          if(!s2||s2==held||finishedDecoder(s2))continue;
+          IOLockLock(s2->lock);
+          if(!aerialsHealthyBeside(s2))healthyBeside=false;
+          IOLockUnlock(s2->lock);
+        }
+        if(coreLess){detachLive(c,held);destroy(held);held=nullptr;}
+      }
+    }
+    const bool beside=free&&!reuse&&liveSessions(c)<Client::Live&&capacity>nativeLive()&&
+      !(aerialsClient(c)&&liveSessions(c)&&!healthyBeside);
+    if(held&&!beside)free=false;
+    else if(!held&&!beside&&free&&!reuse&&c->live[0]){
+      // A reused UUID already supplied its own slot above. For a new UUID
+      // under pressure, let a withdrawn decoder finish its own ACKs before
+      // replacing it. Never park an idle sibling to cover that drain.
+      Session *old=c->live[0];
+      for(Session *candidate:c->live)
+        if(candidate&&candidate->admissionDecline){old=candidate;break;}
+      free=retireForNewDecoder(c,old);
+    }
+    if(!held&&!beside&&!free&&c->live[0]&&aerialsClient(c)&&validNew){
       // retireForNewDecoder may have blocked while the worker published a handoff.
       // Reap again, then replace any admitted session that never acquired a core or worker.
       reapAbandonedDecoder(c);free=!liveSessions(c);
@@ -2369,14 +2541,14 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
         if(coreLess){detachLive(c,pending);destroy(pending);free=true;}
       }
     }
-    if(!beside&&!free&&c->live[0]&&aerialsClient(c)&&validNew){
+    if(!held&&!beside&&!free&&c->live[0]&&aerialsClient(c)&&validNew){
       Session *predecessor=c->live[0];
       IOLockLock(predecessor->lock);
       const bool healthy=predecessor->started&&predecessor->workerRunning&&!predecessor->stopping&&
         !predecessor->invalidating&&!predecessor->firstError&&!predecessor->successor&&!predecessor->plusDecNext;
       const bool retiring=predecessor->retireWanted&&predecessor->workerRunning&&!predecessor->plusDecNext;
       if(healthy||retiring){
-        Session *next=newDecoderSession(c,uint32_t(codec),h.uuid);
+        Session *next=newDecoderSession(c,fourcc,h.uuid);
         if(next){
           next->handoffRequest=h.request;
           if(healthy){predecessor->successor=next;predecessor->retireWanted=true;}
@@ -2390,9 +2562,13 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
       IOLockUnlock(predecessor->lock);
     }
     if(!free||!validNew){
+      const int error=validNew&&webKitFallback(c,fourcc)?kDecoderUnavailable:kUnsupported;
       c->recordDecline();
-      if(liveSessions(c)){
-        // A non-aerials client's second decoder keeps the old refusal. The aerials busy case returned above.
+      if(held){
+        ++gVt.refusedBusy;gVt.lastRefusedPid=c->pid;
+        IOLog("PianoVideoVT row66 share: +dec pid %d refused beside live aerials session %u: status %d, "
+          "VideoToolbox decodes this VT session in software\n",c->pid,held->native,error);
+      }else if(liveSessions(c)){
         ++gVt.refusedBusy;gVt.lastRefusedPid=c->pid;
         IOLog("PianoVideoVT state: +dec pid %d refused: the client's decoder is still open (idle %llu ms, pending %u, park-ms %u)\n",
           c->pid,gVt.lastRefusedIdleMs,gVt.lastRefusedPending,__atomic_load_n(&piano_video_vt_park_ms,__ATOMIC_ACQUIRE));
@@ -2401,15 +2577,16 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
         if(liveSessions(c)>=Client::Live)
           IOLog("PianoVideoVT row66 v4: +dec pid %d refused: the client already holds its %u live decoders; +dec status %d, "
             "VideoToolbox selects software for this VT session: the native layer hosts %u decoder session(s) at a time\n",
-            c->pid,liveSessions(c),kUnsupported,capacity);
+            c->pid,liveSessions(c),error,capacity);
       }else ++gVt.refusedOther;
-      status(c,h,kUnsupported);
+      status(c,h,error);
     }else{
-      s=newDecoderSession(c,uint32_t(codec),h.uuid);
+      s=newDecoderSession(c,fourcc,h.uuid);
       if(!s){c->recordDecline();status(c,h,kNoMemory);}
       else if(!decoderAccept(s,h.request)){destroy(s);IOLockUnlock(c->lock);return kDecodeError;}
       else{
         *freeLiveSlot(c)=s;   // a slot is free: checked above under the client lock, and decoderAccept publishes none
+        s->besideNative=healthyBeside?besideNative:0;   // an aerials decoder beside its healthy ones
         const unsigned live=liveSessions(c);
         if(live>1){
           // Video multi-session (d): this client now holds two live decoders (second-session-admits). Loud on purpose:
@@ -2424,24 +2601,28 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     // A parked decoder owns no native session and no worker. Its teardown messages are answered; a picture fails alone
     // (Apple's transport-error completion), which tells the client to make a new decoder.
     unsigned slot=0;parkedSession(c,h.uuid,&slot);
-    if(h.type==cc("dfrm")){++gVt.parkedFrames;IOLockUnlock(c->lock);return kBadState;}
+    if(h.type==cc("dfrm")||h.type==cc("dtil")){++gVt.parkedFrames;IOLockUnlock(c->lock);return kBadState;}
     if(h.type==cc("-dec")){c->parked[slot]=nullptr;destroy(p);}
     else if(h.type==cc("dinv")){closeIdle(p);status(c,h,(p->closeError||p->completionError)?kDecodeError:0);}
     else if(h.type==cc("dcan")){uint8_t b[128];Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.s32(cc(",can"),0);send(c,w,b);}
     else if(h.flags&FlagRequest)status(c,h,kBadState);
   }else if(!owned){
-    if(h.type==cc("dfrm")){IOLockUnlock(c->lock);return kBadState;} // guest transport-error path retires its frame
+    if(h.type==cc("dfrm")||h.type==cc("dtil")){
+      IOLog("PianoVideoVT: %s rejected pid %d request %llu decision unowned-session status %d\n",
+            h.type==cc("dtil")?"dtil":"dfrm",c->pid,h.request,kBadState);
+      IOLockUnlock(c->lock);return kBadState;
+    }
     const bool sent=(h.flags&FlagRequest)?status(c,h,kBadState):false;
     if(h.type==cc("dcan"))IOLog("PianoVideoVT V5b: dcan request %llu pid %d decision uuid-session status %d can-absent 1 transport %u\n",h.request,c->pid,kBadState,unsigned(sent));
   }
   else switch(h.type){
-    case cc("dsta"):{
+    case cc("dsts"):case cc("dsta"):{
       const int rc=start(s,h,m,n);IOLockUnlock(c->lock);return rc;
     }
     case cc("dcan"):{
       contract::FormatReport r;const bool valid=descriptor(c,s->wideHevcAtStart,s->wideAvcAtStart,s->config.hevcHighLevel,h,m,n,r,s->formatScratch);
       IOLockLock(s->lock);const bool active=s->started&&!s->stopping&&!s->admissionDecline;IOLockUnlock(s->lock);
-      const bool can=active&&valid&&s->config.same(s->formatScratch);uint8_t b[128];Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.s32(cc(",can"),can?1:0);
+      const bool can=active&&valid&&contract::continues(s->config,s->formatScratch);uint8_t b[128];Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.s32(cc(",can"),can?1:0);
       const bool sent=send(c,w,b);
       if(!can || !sent || frameLogging()){
         IOLog("PianoVideoVT V5b: dcan request %llu pid %d active %u decision %s status 0 ,can %u transport %u side-effect-free 1\n",h.request,c->pid,unsigned(active),active?r.decision:"inactive-session",unsigned(can),unsigned(sent));
@@ -2449,54 +2630,51 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
       }
       break;
     }
-    case cc("dsts"):case cc("dtil"):status(c,h,kUnsupported);IOLog("PianoVideoVT V5a: tiles rejected before-DMA 1\n");break;
-    case cc("dfrm"):{
-      if(s->leasePending){
-        // It stays pending while the core is spoken for or full: asking the native layer per dropped picture would
-        // count a refusal per frame.
-        if(nativeReservation()||nativeLive()>=piano_video_native_session_limit()){IOLockUnlock(c->lock);return kBadState;}
-        Header startHeader{};startHeader.type=cc("dsta");startHeader.request=s->handoffRequest;memcpy(startHeader.uuid,s->uuid,16);
-        const int rc=startNative(s,startHeader,false,false);
-        if(rc){IOLockUnlock(c->lock);return kBadState;}
+    case cc("dtil"):case cc("dfrm"):{
+      if(h.type!=s->inputType()){
+        IOLog("PianoVideoVT: input rejected pid %d request %llu decision session-type status %d\n",c->pid,h.request,kBadData);
+        s->discardFragments();IOLockUnlock(c->lock);return kBadData;
       }
-      contract::InputReport r;const int error=queue(s,m,n,h.request,r);
-      // A rejected request belongs to Apple's immediate error completion path.
-      // Returning an error and later sending Demt would complete it twice.
-      // AVC-4K.md: the message and sample sizes of a refused frame say whether the guest sends an AU above the 1 MiB bound
-      // in one message (the next gap for high-rate 4K IDR pictures). Errors only, so not at the picture rate.
-      // The measured-rate transition has its own rate-limited diagnostic.
-      if(error && r.decision!=kMeasuredRateDecline){
-        if(r.decision&&!strcmp(r.decision,"sample-not-qualified")&&r.bytes>contract::auCapBytes())++gVt.refusedAuCap;
-        IOLog("PianoVideoVT AVC-4K: dfrm refused request %llu message-bytes %u sample-bytes %u au-cap %u decision %s status %d\n",
-          h.request,n,r.bytes,contract::auCapBytes(),r.decision?r.decision:"-",error);
+      if(fragment||s->frag.active()){
+        IOLockLock(s->lock);
+        const bool active=s->started&&!s->stopping&&!s->invalidating&&!s->firstError&&!s->finishWanted;
+        IOLockUnlock(s->lock);
+        if(!active){s->discardFragments();IOLockUnlock(c->lock);return kBadState;}
+        const int rc=s->frag.push(m,n,!fragment,[](uint32_t sz){return IOMalloc(sz);},
+                                  [](void *p,uint32_t sz){IOFree(p,sz);});
+        if(rc||fragment){IOLockUnlock(c->lock);return rc;}
+        m=s->frag.buf;n=s->frag.totalBytes();
       }
-      if(error){IOLockUnlock(c->lock);return error;}
-      auto *f=s->frames.find(uint64_t(r.token));
-      const bool synchronous=f->completion.synchronous;
-      const bool pace=s->config.hevcHighLevel&&nowUs()<s->hevcPacer.readyUs;
-      const bool deferred=synchronous||pace||!s->frames.replyReady()||s->frames.nextAdmission()!=f;
-      bool sent=false;
-      if(s->pipeline&&!(r.flags&1)&&frameLogging())
-        IOLog("PianoVideoVT V9: sync admitted token %llu request %llu ordered callback 1 selector-return 1\n",uint64_t(r.token),h.request);
-      if(synchronous){
-        if (frameLogging())
-          IOLog("PianoVideoVT V9: sync admitted token %llu request %llu worker-ready 1 selector-return 1 deadline-ms 8000\n",uint64_t(r.token),h.request);
-      }else if(deferred){
-        const unsigned budget=(r.flags&1)?900:unsigned(pianovideo::stream::Completion::SyncDeadlineMs);
-        auto &in=s->inputs[unsigned(f-s->frames.frames)];in.reply=h.request;in.deadline=nowMs()+budget;
-        if (frameLogging())
-          IOLog("PianoVideoVT V7e: admission held token %llu request %llu live %u pending %u deadline-ms %u selector-return 1\n",
-          uint64_t(r.token),h.request,s->frames.published(),s->frames.pending,budget);
-      }else sent=answerAdmission(s,*f,h.request);
-      const bool published=sent&&!s->stopping;
-      IOLockUnlock(s->lock);
-      if ((!sent && !deferred) || frameLogging())
-        IOLog("PianoVideoVT V6: dfrm request %llu token %llu decision %s status %d reply-enqueued %u published %u\n",
-        h.request,uint64_t(r.token),r.decision,error,unsigned(sent),unsigned(published));
-      if(!deferred&&!sent){IOLockUnlock(c->lock);return kDecodeError;}
-      break;
+      const int rc=[&](){
+        if(s->grid){
+          // A single canvas UUID cannot identify which of two different
+          // destinations may be written. Repeated references are harmless.
+          if(!surfaces||!ids||!ids[0]){return kBadData;}
+          for(unsigned i=1;i<surfaces;++i)if(ids[i]!=ids[0]){
+            return kBadData;
+          }
+        }
+        if(s->leasePending){
+          // It stays pending while the core is spoken for or full: asking the native layer per dropped picture would
+          // count a refusal per frame.
+          if(nativeReservation()||nativeLive()+__atomic_load_n(&gVt.encoderHeld,__ATOMIC_ACQUIRE)>=piano_video_native_session_limit()){return kBadState;}
+          // A backing (arena) refusal is only worth asking again after a holder was released: never per dropped picture.
+          if(s->arenaRefused){
+            if(__atomic_load_n(&gVt.releaseGen,__ATOMIC_ACQUIRE)==s->refusalGen){return kBadState;}
+            ++gVt.arenaRefusalReasks;
+          }
+          Header startHeader{};startHeader.type=cc("dsta");startHeader.request=s->handoffRequest;memcpy(startHeader.uuid,s->uuid,16);
+          const int rc=startNative(s,startHeader,false,false);
+          if(rc){return kBadState;}
+        }
+        return admitSample(s,h,m,n,s->grid?ids[0]:0);
+      }();
+      if(s->frag.active())s->discardFragments();
+      IOLockUnlock(c->lock);return rc;
     }
-    case cc("dfin"):{
+    case cc("dtfi"):case cc("dfin"):{
+      s->discardFragments();
+      if(h.type==cc("dtfi")&&!s->grid){status(c,h,kBadState);break;}
       IOLockLock(s->lock);
       if (s->admissionDecline && !s->frames.pending && !s->emitted.ack.type && !s->invalidating && !s->firstError) {
         IOLockUnlock(s->lock);status(c,h,0);break;
@@ -2504,11 +2682,12 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
       const auto decision=pianovideo::stream::finishDecision(s->started,s->invalidating,s->firstError!=0,
         s->workerRunning,s->stopping,s->finishWanted);
       const bool schedule=decision==pianovideo::stream::FinishDecision::Schedule;
-      if(schedule){s->finishWanted=true;s->finishRequest=h.request;}
+      if(schedule){s->finishWanted=true;s->finishRequest=h.request;s->finishType=h.type;}
       IOLockUnlock(s->lock);
       if(!schedule)status(c,h,decision==pianovideo::stream::FinishDecision::Failed?kDecodeError:kBadState);break;
     }
     case cc("dinv"):{
+      s->discardFragments();
       IOLockLock(s->lock);
       const bool running=s->workerRunning,duplicate=s->invalidateRequest!=0;
       if(!duplicate){s->invalidating=true;s->stopping=true;if(running){s->invalidateRequest=h.request;s->invalidateDeadline=nowMs()+900;}}
@@ -2524,7 +2703,11 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     case cc("dsup"):properties(c,h,false);break;
     case cc("dcop"):{Param p;char key[96]="";if(param(m,n,cc(",key"),p)&&plistString(p.value,p.size,key,sizeof key)&&!strcmp(key,"UsingHardwareAcceleratedVideoDecoder"))properties(c,h,true,s);else status(c,h,-12900);break;}
     case cc("dset"):case cc("dmul"):status(c,h,-12900);break;
-    default:droidvm_vthost_unknown=droidvm_vthost_unknown+1;droidvm_vthost_last_unknown=h.type;if(h.flags&FlagRequest)status(c,h,-12900);break;
+    default:
+      IOLog("PianoVideoVT: request %c%c%c%c not known, refused\n",int(h.type>>24),int((h.type>>16)&255),int((h.type>>8)&255),int(h.type&255));
+      droidvm_vthost_unknown=droidvm_vthost_unknown+1;droidvm_vthost_last_unknown=h.type;
+      if(h.flags&FlagRequest)status(c,h,-12900);
+      break;
   }
   IOLockUnlock(c->lock);return 0;
 }
