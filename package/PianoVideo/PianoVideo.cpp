@@ -1273,6 +1273,87 @@ SessionMemory *gVTEncoderMemory;
 uint32_t gVTEncoderId, gVTEncoderCodec;
 int gVTEncoderError;
 
+// ---------------------------------------------------------------------------------------------------------- the video clock
+// The core's operating point follows the load of the live sessions (ANALYSIS-clock-load.md; Linux iris_set_clocks): every decoder
+// owner's admitted format (the SPS picture in macroblocks and its admitted rate, an unknown one 30) and the live encoder's geometry,
+// each by the Linux vpu3x terms (VideoSurvey.h loadStreamHz), summed and ceil'd into the OPP table; then the rails' corners and
+// PLL0 (VideoPower.h Power::setOpp). Evaluated under the core-op lock, between a session's HFI exchanges: at prepare before its
+// SESSION_OPEN, at a healthy close after its CLOSE_DONE, the same for the encoder. One stream never reaches 240 MHz, so a single
+// session moves nothing at all: no vote, no register access.
+// The video-mem bandwidth the same sessions need (Linux bw_tbl_dec) is summed and reported with the clock; its DRV-2 vote is not
+// made here: the DDR BCMs (SH0, MC0, ACV) are PianoA830's host vote from this DRV, so a vote of ours would replace the GPU's
+// 16.5 GB/s with video's 0.8 GB/s, not add to it (the shared MM votes carry MXC, MMCX and MM1 only).
+struct ClockLoad {
+  uint64_t hz = 0;
+  uint32_t kbps = 0;
+  unsigned sessions = 0;
+};
+uint64_t gVideoMemKbps = 0;
+// The admitted rate as Linux's integer frames per second (the nearest); 0 when the stream has no fixed clock (30 for the load).
+static uint32_t admittedFps(const codec::Config &c)
+{
+  const codec::Rate rate = codec::admittedRate(c);
+  if (!rate.den || !rate.num || rate.num > 1000000u) return rate.num ? codec::kDefaultFps : 0;
+  return uint32_t((2 * uint64_t(rate.num) + rate.den) / (2 * rate.den));
+}
+static LoadStream streamLoad(const codec::Config &c)
+{
+  LoadStream s;
+  s.codec = c.isAv1() ? LoadCodec::Av1 : c.isVp9() ? LoadCodec::Vp9 : c.isHevc() ? LoadCodec::Hevc : LoadCodec::Avc;
+  s.mbColumns = (c.s.width + 15) / 16;
+  s.mbRows = (c.s.height + 15) / 16;
+  s.fps = admittedFps(c);
+  return s;
+}
+// What the live sessions need: the decoder owners of the slots and the encoder's transaction. A closing session is gone from
+// both before this is called for it.
+static ClockLoad coreLoad()
+{
+  ClockLoad l;
+  for (unsigned i = 0; i < stream::kMaxNativeSessions; ++i) {
+    const NativeOwner *o = gNative.owner[i];
+    if (!o) continue;
+    const LoadStream s = streamLoad(o->config);
+    l.hz += loadStreamHz(s);
+    l.kbps += videoMemKbps(s);
+    ++l.sessions;
+  }
+  if (gVTEncoder) {
+    LoadStream s;
+    s.codec = gVTEncoder->set.codec == enc::CodecEncodeHevc ? LoadCodec::Hevc : LoadCodec::Avc;
+    s.mbColumns = (gVTEncoder->g.codedWidth + 15) / 16;
+    s.mbRows = (gVTEncoder->g.codedHeight + 15) / 16;
+    s.fps = gVTEncoder->set.fps;
+    l.hz += loadStreamHz(s);
+    l.kbps += videoMemKbps(s);
+    ++l.sessions;
+  }
+  return l;
+}
+// One evaluation: the core must be up with its firmware and not quarantined (a failed core is not touched). A change that fails
+// (a corner vote, a latch) is counted and noted by setOpp; the sessions run on at the operating point the core keeps.
+static void videoClockEvaluate()
+{
+  auto &core = gBringup;
+  if (!core.firstHfi || core.quarantineReason || !core.domainPowerReady()) return;
+  const ClockLoad l = coreLoad();
+  __atomic_store_n(&gVideoMemKbps, uint64_t(l.kbps), __ATOMIC_RELAXED);
+  (void)core.power.setOpp(oppForLoad(l.hz), l.sessions, l.hz);
+}
+// The last line of machdep.piano_video_vt_state (PianoVideoSysctl.cpp appends it to the VT host's text, so the existing fields
+// keep their places): the operating point the core runs, the changes counted, the last load and the video-mem bandwidth needed.
+extern "C" void piano_video_clock_report(char *text, unsigned long size)
+{
+  const unsigned long used = strnlen(text, size);
+  if (used + 1 >= size) return;
+  const PowerState &p = gBringup.pst;
+  const auto word = [](const uint32_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); };
+  snprintf(text + used, size - used,
+           "clock-opp %d opp-raises %u opp-lowers %u latch-failed %u corner-failed %u load-khz %u video-mem-kbps %llu\n",
+           __atomic_load_n(&p.opp, __ATOMIC_RELAXED), word(p.oppRaises), word(p.oppLowers), word(p.latchFailed), word(p.cornerFailed),
+           word(p.loadKhz), (unsigned long long)__atomic_load_n(&gVideoMemKbps, __ATOMIC_RELAXED));
+}
+
 // core is set to the encoder geometry, then gets firmware and this session's arena: the cold path boots the firmware, the
 // resident path leases a new arena for memory (the layout and arena are the encoder session's own, as a decoder's are).
 int prepareEncoderCore(Bringup<KernelHw> &core, SessionMemory &mem, const enc::Geometry &geometry)
@@ -1491,7 +1572,10 @@ extern "C" int piano_video_native_encoder_prepare(uint32_t sid, const enc::Setti
     core.encoder = false;
     return rc;
   }
-  if (!gVTEncoderError) gVTEncoderError = tx->startSession();
+  if (!gVTEncoderError) {
+    videoClockEvaluate();   // the encoder counts in the load: the operating point before its session opens
+    gVTEncoderError = tx->startSession();
+  }
   return gVTEncoderError;
 }
 
@@ -1569,6 +1653,7 @@ extern "C" int piano_video_native_encoder_close(uint32_t sid)
   gVTEncoderCodec = 0;
   gNative.encoder.closed(rc && core.dmaHeld, rc);
   IOLockUnlock(gNativeLock);
+  if (!rc) videoClockEvaluate();   // CLOSE answered and the encoder gone from the sum: the operating point for what remains
   return rc;
 }
 
@@ -1702,6 +1787,9 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
     }
     // Record the real OPEN/input side effects even if no AU ever arrives.
     owner->attempted=true;
+    // The core's operating point for every live session, this one included, before its SESSION_OPEN goes out (the core-op lock is
+    // held; no command of this session is in flight). A failure leaves the OPP it keeps and is counted, never the session.
+    videoClockEvaluate();
     rc=owner->tx.prepareInput();
     if(!rc){
       choice.mode=uint16_t(owner->directMode);
@@ -2199,8 +2287,13 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
     closed = owner->tx.r.closed;
     // Off the dispatcher either way: a quarantined owner is held with its arena, and nothing may route into it again.
     gNativeDispatcher.detach(owner->tx);
-    if (!rc) { delete owner; gNative.owner[slot] = nullptr; }
-    else note("V9c cycle quarantined session %08x status %d dma-held %u no-reopen 1",sid,rc,unsigned(held));
+    if (!rc) {
+      delete owner;
+      gNative.owner[slot] = nullptr;
+      // CLOSE answered: the core's operating point for the sessions that remain (still under the core-op lock, after this
+      // session's last exchange). A failed core keeps whatever it runs; it is never touched.
+      videoClockEvaluate();
+    } else note("V9c cycle quarantined session %08x status %d dma-held %u no-reopen 1",sid,rc,unsigned(held));
   } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(gBringup.firstHfi));
   IOLockLock(gNativeLock);
   // Allocation refusal left no owner and never reached firmware.

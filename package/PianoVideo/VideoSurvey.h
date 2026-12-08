@@ -185,17 +185,18 @@ inline unsigned oppForLoad(uint64_t hz)
     if (hz <= uint64_t(kOppMHz[i]) * 1000000u) return i;
   return kOppCount - 1;
 }
-// The video-mem bandwidth a stream votes, in kbps (Linux iris_platform_vpu3x.c bw_tbl_dec, through iris_calc_bw: the last row whose
-// macroblocks/s the stream does not exceed; the vote is made at DEFAULT_FPS whatever the stream's own rate, as iris does).
+// The video-mem bandwidth a stream votes, in kbps (Linux iris_platform_vpu3x.c bw_tbl_dec through iris_calc_bw: the table runs from
+// the largest load down, the vote is the last row whose macroblocks/s the stream does not exceed; it is made at DEFAULT_FPS whatever
+// the stream's own rate, as iris does).
 constexpr uint32_t kVideoMemRows = 4;
-constexpr uint64_t kVideoMemMbs[kVideoMemRows] = {2073600, 1036800, 486000, 243000};
+constexpr uint64_t kVideoMemMbs[kVideoMemRows] = {2073600, 1036800, 486000, 243000};   // descending
 constexpr uint32_t kVideoMemKbps[kVideoMemRows] = {1608000, 826000, 567000, 294000};
 inline uint32_t videoMemKbps(const LoadStream &s)
 {
   const uint64_t mbs = uint64_t(s.mbColumns) * s.mbRows * kLoadDefaultFps;
-  for (unsigned i = 0; i < kVideoMemRows; ++i)
-    if (mbs <= kVideoMemMbs[i]) return kVideoMemKbps[i];
-  return kVideoMemKbps[0];
+  uint32_t kbps = kVideoMemKbps[0];   // the first row whatever the load
+  for (unsigned i = 1; i < kVideoMemRows && mbs <= kVideoMemMbs[i]; ++i) kbps = kVideoMemKbps[i];
+  return kbps;
 }
 inline const char *gdscState(uint32_t gdscr)
 {
