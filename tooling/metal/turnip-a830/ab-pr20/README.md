@@ -83,3 +83,18 @@ for a in A B; do grep -hF "own NAM $GMI_NAM (Turnip " "$run/gmi-$a"/gmi-*.log | 
 - Per-arm cold shader caches as the kit does; give each arm one untimed warm-up run first, then run A, B, A
   again for the thermal baseline. Compare FPS, `bo-report.log` (B should show the aged/reclaimed counts move
   without the reserve growing) and `A.png` against `B.png` (the 0024 GMEM autotune visual check).
+
+## Diagnostic variants for the part-8 fault FAR `0x8dd00000000`
+
+`variants/*.patch` are one-hunk-per-file patches that `stage` copies to `inputs/turnip-var/` and the builder
+applies after `0090` (A's 45 recipe patches + 1; the derived script differs from A's in the header comment, the
+patch list and the count guards 22->23, 45->46). `build D` and `build E` write `out/D-ibsize` and `out/E-indexzero`;
+`vdiff` writes the A-tree-against-variant-tree diff to `out/turnip-pr20-ab/variant-diffs.txt`.
+
+| variant | edit (one each, nothing else) | effect |
+|---|---|---|
+| D-ibsize | `MAX_IB_DWORDS 0x0fffff` -> `0x01ffff` in `tu_device_generated_commands.cc` | `sequences_per_ib` for a 462-dword stride: 2269 -> 283 |
+| E-indexzero | `TU_DGC_PATCHPOINT_INDEX_VULKAN` and `_INDEX_DX` arms of `dgc/preprocess.comp` write size 0 when `cmd.address == 0` | mirrors the VBO arm; the SPIR-V header `preprocess.spv.h` changes (D's and A's are byte-identical) |
+
+Built 2026-12-08 on `claude/build-turnip-8dd-diag`: `build A` still hashes `4bfd3ee2...` (the R4a pin); both
+variants have the same size as A (17,731,312 bytes), the same `otool -L`, `Signature=adhoc`, `codesign --verify --strict` valid.
