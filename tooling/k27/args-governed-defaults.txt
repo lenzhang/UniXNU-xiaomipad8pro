@@ -101,9 +101,9 @@ native-gop-display-shot|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1802|u
 native-gop-display-flip-lossless|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1688|unsigned lossless = (1);
 piano-gop-swapinfo-hold|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1575|uint32_t swapInfoHold = (1);|ABI 1 and 2 panel power edges hold and flush swap info. Explicit 0 is the rollback.
 piano-dark-idle|A|15|package/NativeGopDisplay/NativeGopDisplay.cpp:1584|uint32_t darkIdle = (15);|Pad1 live 2026-12-03: dark scan-out 10 Hz, 2.7 to 2.0 W, 38 ms wake to 120 Hz, zero timeouts. Boot and live overrides remain available.
-piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1427|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
-piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1449|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
-piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1460|bootArg\("piano-dpu-flip-ring", (1)\)
+piano-dpu-flip|A|4|package/PianoDpu/DpuFlip.cpp:1425|cfg\.level = bootArg\("piano-dpu-flip", (4)\)
+piano-dpu-clean-threads|A|4|package/PianoDpu/DpuFlip.cpp:1448|cfg\.cleanThreads = bootArg\("piano-dpu-clean-threads", (4)\)
+piano-dpu-flip-ring|A|1|package/PianoDpu/DpuFlip.cpp:1459|bootArg\("piano-dpu-flip-ring", (1)\)
 piano-dpu-clean-skip|A|1|package/PianoDpu/DpuClean.h:12|bootArg\("piano-dpu-clean-skip", (1)\)
 piano-dpu-modes|A|120|package/PianoDpu/DpuSliceArgs.h:76|argNumber\("piano-dpu-modes", (120), 0, UINT32_MAX\)
 piano-power-hv|A|1|package/PianoPower/ChargeImageDefaults.h:17|constexpr Defaults defaults = \{(1), 1, 0, 0, 1\}; // standard
