@@ -10,6 +10,10 @@ from pathlib import Path
 R = Path(__file__).resolve().parents[2]
 ACTIONS = ('android', 'android-default', 'macos-default', 'ubuntu', 'ubuntu-default')
 LZMA_GUID = uuid.UUID('ee4e5898-3914-4259-9d6e-dc7bd79403cf').bytes_le
+# DarwinBoot with firmware/patches/darwinboot/0006 prints the plan it probed (tooling/firmware/build-fd.sh's marker). Before it,
+# DarwinBoot read /chosen/piano-extra-ram and the piano-extra-ram-stage argument; 0006 deletes both ("legacy pool is ignored,
+# never published"), so an FD with it has no `piano-extra-ram` string and one before it has no plan marker.
+MEMORY_PLAN_MARKER = 'memory-plan L%u'.encode('utf-16le')
 
 
 def piano_firmware_volume(fd):
@@ -32,7 +36,9 @@ def piano_firmware_volume(fd):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fd', type=Path)
-    parser.add_argument('--require-efi-map', action='store_true', help='require the extra-RAM and EFI-map audit markers')
+    parser.add_argument('--require-efi-map', action='store_true',
+                        help='require the EFI-map audit marker, and the probed memory plan (a DarwinBoot with darwinboot 0006) or, '
+                             'before 0006, the extra-RAM handoff')
     picker = parser.add_mutually_exclusive_group()
     picker.add_argument('--require-picker', action='store_true', help='require the picker with neutral sprites')
     picker.add_argument('--private-picker', action='store_true', help='require the picker with local sprites')
@@ -169,8 +175,11 @@ def main():
             checks.append((b'fastboot: USB suspend %r\n\0' in volume and b'fastboot: USB resume %r\n\0' in volume,
                            'built FD contains PianoFastboot USB yield protocol'))
         if args.require_efi_map:
-            checks.extend([(b'piano-extra-ram\0' in volume, 'built FD contains the extra-RAM handoff'),
-                           (b'piano-efi-map-audit\0' in volume, 'built FD contains the EFI-map audit handoff')])
+            probed = MEMORY_PLAN_MARKER in volume
+            checks.append((probed or b'piano-extra-ram\0' in volume,
+                           'built FD contains the probed memory plan (darwinboot 0006)' if probed
+                           else 'built FD contains the extra-RAM handoff'))
+            checks.append((b'piano-efi-map-audit\0' in volume, 'built FD contains the EFI-map audit handoff'))
     for ok, message in checks:
         print(('PASS ' if ok else 'FAIL ') + message)
     failures = sum(not ok for ok, _ in checks)

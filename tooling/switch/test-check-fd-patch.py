@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""check-fd-patch.py --fd on synthetic firmware volumes: no built FD is needed.
+
+The --require-efi-map markers of the two classes of DarwinBoot. Before firmware/patches/darwinboot/0006 it publishes the
+extra-RAM handoff (`piano-extra-ram` in the volume); with 0006 that reader is deleted and the FD carries the probed memory
+plan (build-fd.sh's marker) instead. The EFI-map audit marker is required of both, and without --require-efi-map neither
+handoff is asked for.
+"""
+import importlib.util
+import lzma
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parent / 'check-fd-patch.py'
+spec = importlib.util.spec_from_file_location('check_fd_patch', TOOL)
+check_fd_patch = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check_fd_patch)
+
+EXTRA_RAM = b'piano-extra-ram\0'
+AUDIT = b'piano-efi-map-audit\0'
+# what the plain --fd checks ask of every FD: the five menu actions, the RAM payload precedence and the extended window
+PLAIN = b''.join([*(f'action: {action}\0'.encode() for action in check_fd_patch.ACTIONS), b'config: volume %s',
+                  'taken (largest run)'.encode('utf-16le')])
+HANDOFF = 'built FD contains the extra-RAM handoff'
+PLAN = 'built FD contains the probed memory plan (darwinboot 0006)'
+EFI_MAP = 'built FD contains the EFI-map audit handoff'
+
+
+def image(volume):
+    """An FD whose guided LZMA section holds VOLUME, as piano_firmware_volume reads it: the 4 common-section bytes (a 3-byte size
+    and type 0x02), the LZMA GUID, DataOffset 24 and the attributes, then the LZMA_ALONE stream."""
+    stream = lzma.compress(volume, format=lzma.FORMAT_ALONE)
+    size = (24 + len(stream)).to_bytes(3, 'little')
+    return b'\x00' * 64 + size + b'\x02' + check_fd_patch.LZMA_GUID + struct.pack('<HH', 24, 1) + stream + b'\xff' * 16
+
+
+class FdMarkers(unittest.TestCase):
+    def run_tool(self, volume, *options):
+        with tempfile.TemporaryDirectory(prefix='check-fd-patch-') as scratch:
+            fd = Path(scratch) / 'piano.fd'
+            fd.write_bytes(image(volume))
+            result = subprocess.run([sys.executable, '-I', str(TOOL), '--fd', str(fd), *options], capture_output=True,
+                                    text=True, timeout=60)
+        return result.returncode, result.stdout
+
+    def test_the_reader_takes_the_synthetic_volume(self):
+        self.assertEqual(check_fd_patch.piano_firmware_volume(image(PLAIN + EXTRA_RAM)), PLAIN + EXTRA_RAM)
+
+    def test_before_0006_the_extra_ram_handoff_is_required(self):
+        rc, out = self.run_tool(PLAIN + EXTRA_RAM + AUDIT, '--require-efi-map')
+        self.assertEqual((rc, out.count('FAIL ')), (0, 0), out)
+        self.assertIn('PASS ' + HANDOFF, out)
+        self.assertIn('PASS ' + EFI_MAP, out)
+        self.assertNotIn(PLAN, out)
+
+    def test_with_0006_the_probed_plan_replaces_the_handoff(self):
+        rc, out = self.run_tool(PLAIN + check_fd_patch.MEMORY_PLAN_MARKER + AUDIT, '--require-efi-map')
+        self.assertEqual((rc, out.count('FAIL ')), (0, 0), out)
+        self.assertIn('PASS ' + PLAN, out)
+        self.assertIn('PASS ' + EFI_MAP, out)
+        self.assertNotIn(HANDOFF, out)
+
+    def test_no_handoff_of_either_class_fails(self):
+        rc, out = self.run_tool(PLAIN + AUDIT, '--require-efi-map')
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count('FAIL '), 1)
+        self.assertIn('FAIL ' + HANDOFF, out)
+
+    def test_the_audit_marker_is_required_of_both(self):
+        for volume in (PLAIN + EXTRA_RAM, PLAIN + check_fd_patch.MEMORY_PLAN_MARKER):
+            with self.subTest(volume=len(volume)):
+                rc, out = self.run_tool(volume, '--require-efi-map')
+                self.assertEqual(rc, 1)
+                self.assertEqual(out.count('FAIL '), 1, out)
+                self.assertIn('FAIL ' + EFI_MAP, out)
+
+    def test_without_require_efi_map_no_handoff_is_asked_for(self):
+        for volume in (PLAIN, PLAIN + EXTRA_RAM, PLAIN + check_fd_patch.MEMORY_PLAN_MARKER):
+            with self.subTest(volume=len(volume)):
+                rc, out = self.run_tool(volume)
+                self.assertEqual((rc, out.count('FAIL ')), (0, 0), out)
+                for line in (HANDOFF, PLAN, EFI_MAP):
+                    self.assertNotIn(line, out)
+
+
+if __name__ == '__main__':
+    unittest.main()
