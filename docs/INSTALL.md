@@ -24,38 +24,43 @@
 | 型号 | 小米平板 8 Pro，25091RP04C，骁龙 8 至尊版（SM8750）；不是 SM8950 版本 | [SKILL §1.3](../skills/install-piano-macos/SKILL.zh-CN.md) |
 | 存储 | 512 GB（工具的默认布局）；1 TB 布局在工具中存在；256 GB 尚未覆盖 | SKILL「Known gaps」G10 |
 | 系统 | 原厂 HyperOS **OS3.0.303.0**，**A 槽**；更新的版本需先降级 | [quick-start.md](quick-start.md) §0 |
-| 内存 | 16 GB：两台参考设备上验证。8 GB / 12 GB：RAM 配置表已定义，**未在真机上验证**；其他容量被工具拒绝 | 本文「RAM SKU（8 GB / 12 GB / 16 GB）」 |
+| 内存 | 一个镜像服务所有容量（按需内存池）。16 GB 在参考设备上验证；8 / 12 / 24 GB 的内存规划只有推断的 fixture，**未在真机上验证** | 本文「RAM 容量（8 GB / 12 GB / 16 GB / 24 GB）」 |
 | Bootloader | 已通过小米官方流程解锁（需小米账号与等待期）；`fastboot getvar unlocked` 为 `yes` | SKILL §1.3 |
 | 电量与线材 | 电量高于 50 %；USB-C 数据线直连电脑，不经 Hub | SKILL §1.3 |
 
-### RAM SKU（8 GB / 12 GB / 16 GB）
+### RAM 容量（8 GB / 12 GB / 16 GB / 24 GB）：一个镜像，按需内存池
 
-XNU 只管理一段连续的 DRAM：每台设备的无空洞区间都从 `0x8c0000000` 开始，到该 SKU 的 DDR 顶端为止。下表是三个 SKU 的配置，
-数值只来自 `tooling/adt/ram_profiles.py`（2026-12-07 的 RAM 配置分析给出的设计，并按同样的规则扩展到 8 GB）：
+在统一内存线上（2026-12-08，`DESIGN-unified-memory.md`，IMPL-WP2 与 IMPL-WP8）不再有按 SKU 的镜像或启动输入：带
+`firmware/patches/darwinboot/0006` 的 DarwinBoot 每次启动探测这台设备自己的内存（FDT 的 `/memory`、`/reserved-memory`、
+`/ddr-regions`）并画出自己的窗口，内核按它管理的内存来定各项预算（k27 0137），驱动都是内核 VM 的客户。所以每台设备构建和
+安装的都是同一个通用 ADT（`out/adt/piano-k27.adt`：静态值是旧 FD 的回退线，加上内存规划的占位符）。
 
-| SKU | DDR 顶端 | DRAM 区间 | XNU 窗口 | `/pram`（崩溃日志区） | GPU 内存上限 | 状态 |
-|---|---|---|---|---|---|---|
-| 16g | `0xc00000000` | 13 GiB | 13308 MiB | `0xbffe00000` | 10240 MiB | 参考设备的运行设备树实测；两台参考设备安装的都是它 |
-| 12g | `0xb00000000` | 9 GiB | 9212 MiB | `0xaffe00000` | 6144 MiB | **未在真机上验证**：按磁盘上 SM8750 12 GB 机型（2+4+6 GiB）的内存图推断 |
-| 8g | `0xa00000000` | 5 GiB | 5116 MiB | `0x9ffe00000` | 2048 MiB | **未在真机上验证**：只按地址算术推断（DDR 顶端 = `0x800000000` + 标称容量），从未读到过 8 GB 的内存图 |
+各种容量现在是**证据**，不是运行时的来源：`tooling/adt/fixtures/*.json` 每个容量一份，内容是探测读到的输入和规划必须给出的
+结果，MemoryPlan 的主机测试从这些文件构建：
 
-- **窗口** = 区间减 4 MiB（`/pram` 的 1 MiB 加内核集合在其 2 MiB 块中的偏移）；**GPU 内存上限** = 窗口减 3068 MiB（16 GB 发布版留在
-  上限之外的余量），取整到 GiB。8 GB 行里其余内核预算不需要单独的值，理由逐项写在 `ram_profiles.py` 的文件头。
-- **属于哪个 SKU 由平板自己的设备树决定**（XBL 训练 DDR，ABL 据此写入 `/memory`），不看 `hw.memsize`（那是我们自己的窗口），
-  也不猜。Android 下无需 root：
+| fixture | DDR 顶端 | 探测到的 MAIN | `/pram` | 旧 FD 用的静态线 | 证据 |
+|---|---|---|---|---|---|
+| `16g-measured` | `0xc00000000` | 14 GiB | `0xbffe00000` | 13308 MiB | pad1 运行中的设备树实测（2026-11-10） |
+| `24g-inferred` | `0xe00000000` | 22 GiB | `0xdffe00000` | 无：旧 FD 用 16g 线启动 | **未在真机上验证**：pad1 的低位布局加 8 GiB 推断 |
+| `12g-inferred` | `0xb00000000` | 10 GiB | `0xaffe00000` | 9212 MiB | **未在真机上验证**：按磁盘上 SM8750 12 GB 机型的内存图推断 |
+| `8g-inferred` | `0xa00000000` | 6 GiB | `0x9ffe00000` | 5116 MiB | **未在真机上验证**：只按地址算术推断 |
+
+- **构建：** 不需要任何 RAM 输入。`PIANO_RAM_PROFILE` 不再是输入：留在 shell 里会让 `tooling/k27/build-native-image.sh` 报错退出，
+  而不是悄悄选出另一个镜像；`build-esp.py` 没有 `--ram`。`make-piano-adt.py --ram 8g|12g|16g` 只为夹具和旧 FD 生成一条静态线。
+- **设备的容量**由它自己的设备树决定（XBL 训练 DDR，ABL 据此写入 `/memory`），不看 `hw.memsize`，也不猜。Android 下无需 root：
 
   ```sh
   adb shell cat /sys/firmware/devicetree/base/memory/reg > memory-reg.bin
   python3 tooling/adt/ram_profiles.py --dt-reg memory-reg.bin
   ```
 
-  它打印 SKU；表里没有的容量会被拒绝（exit 2）并给出量到的顶端。
-- **构建：** `PIANO_RAM_PROFILE=12g`（或 `8g`）运行 `tooling/k27/build-native-image.sh`，得到 `out/adt/piano-k27-12g.adt`；再
-  `tooling/persist/build-esp.py --profile daily --ram 12g`。显式 `--ram 8g|12g|16g` 是覆盖：给出的 ADT 必须就是该 SKU 的，条目
-  会带上该 SKU 的 `piano-gpu-mem-cap-mib`。`check-ram-window.py --unit-run-top` 用量到的顶端核对一个 ADT。
-- **16 GB 设备的一切产物与之前逐字节相同**（默认与 `--ram 16g` 的 ADT 相同；16 GB 的 ESP 记录不加字段）。
-- **安装器**只在 ESP 的 SKU 放得进这台设备的 DDR 区间时才写入（放不进时两边顶端都会打印）；8 GB / 12 GB 的 ESP 从未在真机上
-  验证，所以还需要显式的 `--unverified-ram`。
+  它打印容量；没有 fixture 描述的顶端会被拒绝（exit 2）并给出量到的顶端。这是一个写进运行日志的事实，不是构建的输入。
+- **安装器**不再按 SKU 设门，也没有 `--unverified-ram`。它仍然拒绝几何混搭的 ADT，并要求 ADT 的静态 `/pram` 落在这台设备的 DDR
+  区间内（旧 FD 会原样使用它）；每次确认启动后，它读取这次启动探测到的规划（`/chosen` 的 `dram-base`、`dram-size`、
+  `piano-memory-plan`），把探测到的 DRAM 顶端和这台设备自己的顶端一起写进运行日志。这是一行日志，不会中止安装。
+- **随固定配置一起退出的启动参数：** `piano-gpu-mem-cap-mib`、`piano-extra-ram*`、`piano-video-4k`、`piano-gpu-tier`（kext 不再读），
+  以及 `vm_compression_limit=1572864`（压缩池的 6 GiB 定值；k27 0137 在没有该参数时按内核管理的内存定池的大小，显式给出时仍然
+  生效）。`data-volatile-mib` / `data-volatile-reserve-mib` 仍由 NativeRamBlock 读取，保留。
 
 ### 电脑与输入
 

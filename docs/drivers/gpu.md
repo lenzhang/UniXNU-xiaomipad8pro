@@ -40,14 +40,14 @@ The release watchdog defaults to 10 s on this board. An explicit `piano-gpu-hang
 
 ## Host audit for OWNER-GOAL-GPU-1650 (2026-11-28)
 
-The daily profile keeps `piano-gpu=2 piano-gpu-daily=1 piano-gpu-user-vm=1 piano-gpu-r3b=1`.
+The daily profile keeps `piano-gpu=2 piano-gpu-daily=1 piano-gpu-r3b=1`. Its `piano-gpu-user-vm=1` is retired (IMPL-WP5, 2026-12-08): the kext no longer reads the argument and prints no `gpu bo backing: user fallback` line.
 The board supplies the hang interval to both watchdogs and bounds it to 1000–60000 ms. The audit exercised 10000 ms and three
 wire workers. The docked thermal table, qualification limits and external ceiling slots retain their existing settings.
 
 | Path | Finding and repair |
 | --- | --- |
 | Command ring and fences | The submit lock serializes client context selection, job references and WPTR publication. The ring reserves a gap and publishes both spans of a wrapped write before ringing the doorbell. On 32-bit rollover the ring now advances from `0xffffffff` to 1. Fence 0 is reserved by ABI v2. Wait validation, retry, fault attribution, replay and retirement accounting handle that transition. The display reads the current hardware completion word, since an old cached observation can compare as newer after half a counter cycle. |
-| Client VM and teardown | PianoA830 uses one GPU SMMU context in CB0 with ASID 1. Each connection gets a VA window, a queue range and a CP context token. `piano-gpu-user-vm=1` selects pageable named-entry backing for user BOs. A job holds its BOs until CP retirement or confirmed reset. Retirement now clears the matching BO fence watermark so a long-idle BO remains releasable. An interrupted close can leave a core and its window with the orphan reaper until the last fence retires. Unmap publishes the removed leaves, invalidates by page or ASID and waits for TLBSYNC before freeing backing. A separate trim invalidates the ASID and syncs before recycling unlinked tables. Runtime map, unmap and trim hold CX access across those transactions. Full CX collapse restores the SMMU contexts and routes before GMU restart. |
+| Client VM and teardown | PianoA830 uses one GPU SMMU context in CB0 with ASID 1. Each connection gets a VA window, a queue range and a CP context token. Pageable named-entry backing for user BOs was selected by `piano-gpu-user-vm=1` (retired, IMPL-WP5: no reader). A job holds its BOs until CP retirement or confirmed reset. Retirement now clears the matching BO fence watermark so a long-idle BO remains releasable. An interrupted close can leave a core and its window with the orphan reaper until the last fence retires. Unmap publishes the removed leaves, invalidates by page or ASID and waits for TLBSYNC before freeing backing. A separate trim invalidates the ASID and syncs before recycling unlinked tables. Runtime map, unmap and trim hold CX access across those transactions. Full CX collapse restores the SMMU contexts and routes before GMU restart. |
 | Wire workers | Close publishes cancellation before taking the connection lock and wakes fence sleepers. An allocation stops claiming new parts on cancellation or the first prepare failure. It joins every prepare already started, completes the successfully wired parts, then releases the descriptors. Failure to prove release keeps the affected backing quarantined. |
 | Watchdog, GMU and DCVS | Recovery closes admission, drains host register and table access, checks force-off and GX-off proof, initializes HFI, and resets the CP ring before replay. A timed-out register or table operation, failed force-off, failed HFI init or failed ring reset leaves the device lost and preserves backing whose safety is uncertain. A successful daily recovery starts at the qualification low vote, carries the acknowledged GMU vote into DCVS, and can replay innocent jobs with their original fences. Existing restart and external thermal ceilings still bound the next vote. |
 
@@ -606,6 +606,9 @@ tables before permit and adjudicates normal/injected phases. Real high-frequency
 recovery remain tablet gates. These operator limits are not OEM skin-safety certification or permission for 734 MHz.
 
 #### User BO fallback without a lifetime kernel mapping (experimental)
+
+> **Retired (IMPL-WP5, 2026-12-08).** The kext no longer reads `piano-gpu-user-vm`; on the on-demand pool no BO keeps a
+> reservation ([extra-ram.md](../extra-ram.md)). This section is the record of the experiment as it ran.
 
 `piano-gpu-user-vm=1` selects a prepared, wired named VM object for non-contiguous user BOs that cannot use the shared pool.
 Without it, the existing mapped fallback remains the control. Kernel ring, fence, firmware and SMMU objects, explicitly contiguous

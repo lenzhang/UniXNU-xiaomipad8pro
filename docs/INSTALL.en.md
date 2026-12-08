@@ -28,42 +28,49 @@ reference units.
 | Model | Xiaomi Pad 8 Pro, 25091RP04C, Snapdragon 8 Elite (SM8750); not the SM8950 model | [SKILL §1.3](../skills/install-piano-macos/SKILL.md) |
 | Storage | 512 GB (the tooling's default layout); a 1 TB layout exists in the tooling; 256 GB is not covered | SKILL "Known gaps" G10 |
 | System | stock HyperOS **OS3.0.303.0** on **slot A**; newer builds must be downgraded first | [quick-start.md](quick-start.md) §0 |
-| RAM | 16 GB: verified on both reference units. 8 GB / 12 GB: defined in the RAM profile table, **not verified on a real unit**; any other size is refused by the tooling | "RAM SKUs (8 GB / 12 GB / 16 GB)" below |
+| RAM | one image for every capacity (the on-demand pool). 16 GB: verified on the reference units. The 8 / 12 / 24 GB plans are inferred fixtures only, **not verified on a real unit** | "RAM capacities (8 GB / 12 GB / 16 GB / 24 GB)" below |
 | Bootloader | unlocked through Xiaomi's official process (Xiaomi account and waiting period); `fastboot getvar unlocked` says `yes` | SKILL §1.3 |
 | Battery and cable | above 50 %; a USB-C data cable straight to the computer, no hub | SKILL §1.3 |
 
-### RAM SKUs (8 GB / 12 GB / 16 GB)
+### RAM capacities (8 GB / 12 GB / 16 GB / 24 GB): one image, an on-demand pool
 
-XNU manages one contiguous DRAM range: on every unit the hole-free run starts at `0x8c0000000` and ends at the SKU's DDR top. The
-table below is the three SKUs; every number comes from `tooling/adt/ram_profiles.py` (the design of the 2026-12-07 RAM
-profile analysis, extended to 8 GB by the same rules):
+On the unified memory line (2026-12-08, `DESIGN-unified-memory.md`, IMPL-WP2 and IMPL-WP8) there is no per-SKU image and no RAM
+boot input: a DarwinBoot with `firmware/patches/darwinboot/0006` probes the unit's own memory at every boot (the FDT's
+`/memory`, `/reserved-memory` and `/ddr-regions`) and draws its own window, the kernel sizes its budgets from the memory it
+manages (k27 0137), and the drivers are clients of the kernel's VM. Every unit is built and installed with the same universal
+ADT (`out/adt/piano-k27.adt`: the old-FD fallback's static values plus the memory-plan placeholders).
 
-| SKU | DDR top | DRAM run | XNU window | `/pram` (panic log region) | GPU memory cap | Status |
-|---|---|---|---|---|---|---|
-| 16g | `0xc00000000` | 13 GiB | 13308 MiB | `0xbffe00000` | 10240 MiB | measured on the reference unit's running device tree; both reference units run it |
-| 12g | `0xb00000000` | 9 GiB | 9212 MiB | `0xaffe00000` | 6144 MiB | **not verified on a real unit**: inferred from the SM8750 12 GB memory maps on disk (2+4+6 GiB) |
-| 8g | `0xa00000000` | 5 GiB | 5116 MiB | `0x9ffe00000` | 2048 MiB | **not verified on a real unit**: inferred by address arithmetic only (DDR top = `0x800000000` + the nominal size); no 8 GB map was ever read |
+The capacities are now **evidence**, not a runtime source: one file per capacity under `tooling/adt/fixtures/`, holding the
+probe's input and the plan it must give; the MemoryPlan host tests build from these files:
 
-- **Window** = run less 4 MiB (`/pram`'s 1 MiB and the kernel collection's offset in its 2 MiB block); **GPU memory cap** = window less
-  3068 MiB (the margin the 16 GB release kept outside the cap), rounded to the GiB. The 8 GB row's other kernel budgets need no
-  value of their own; the reason per item is in the header of `ram_profiles.py`.
-- **The SKU is decided by the tablet's own device tree** (XBL trains the DDR, ABL writes `/memory` from it), never by `hw.memsize`
-  (that is our own window) and never by a guess. On Android, no root needed:
+| fixture | DDR top | probed MAIN | `/pram` | static line an old FD uses | evidence |
+|---|---|---|---|---|---|
+| `16g-measured` | `0xc00000000` | 14 GiB | `0xbffe00000` | 13308 MiB | measured on pad1's running device tree (2026-11-10) |
+| `24g-inferred` | `0xe00000000` | 22 GiB | `0xdffe00000` | none: an old FD boots it with the 16g line | **not verified on a real unit**: pad1's low layout plus 8 GiB, inferred |
+| `12g-inferred` | `0xb00000000` | 10 GiB | `0xaffe00000` | 9212 MiB | **not verified on a real unit**: inferred from the SM8750 12 GB maps on disk |
+| `8g-inferred` | `0xa00000000` | 6 GiB | `0x9ffe00000` | 5116 MiB | **not verified on a real unit**: inferred by address arithmetic only |
+
+- **Build:** no RAM input is needed. `PIANO_RAM_PROFILE` is no longer an input: left in a shell it stops
+  `tooling/k27/build-native-image.sh` with the reason instead of quietly selecting another image, and `build-esp.py` has no `--ram`.
+  `make-piano-adt.py --ram 8g|12g|16g` only makes a static line for fixtures and an FD before 0006.
+- **The capacity is decided by the tablet's own device tree** (XBL trains the DDR, ABL writes `/memory` from it), never by
+  `hw.memsize` and never by a guess. On Android, no root needed:
 
   ```sh
   adb shell cat /sys/firmware/devicetree/base/memory/reg > memory-reg.bin
   python3 tooling/adt/ram_profiles.py --dt-reg memory-reg.bin
   ```
 
-  It prints the SKU; a size no row describes is refused (exit 2) with the measured top.
-- **Build:** `PIANO_RAM_PROFILE=12g` (or `8g`) with `tooling/k27/build-native-image.sh` makes `out/adt/piano-k27-12g.adt`; then
-  `tooling/persist/build-esp.py --profile daily --ram 12g`. An explicit `--ram 8g|12g|16g` is the override: the ADT given must be
-  that SKU's, and the entries get the SKU's `piano-gpu-mem-cap-mib`. `check-ram-window.py --unit-run-top` checks an ADT against a
-  measured top.
-- **Everything built for a 16 GB unit is byte for byte what it was** (the default and the `--ram 16g` ADT are the same bytes; the
-  16 GB ESP record gains no field).
-- **The installer** writes an ESP only when its SKU fits the unit's DDR run (both tops are printed when it does not); the 8 GB and
-  12 GB ESPs were never verified on a real unit, so they also need an explicit `--unverified-ram`.
+  It prints the capacity; a top no fixture describes is refused (exit 2) with the measured top. It is a fact for the run log,
+  not a build input.
+- **The installer** has no SKU gate and no `--unverified-ram`. It still refuses an ADT of mixed geometry and requires the ADT's
+  static `/pram` to lie inside the unit's DDR run (an FD before 0006 uses it as it is); after each boot it confirms, it reads the
+  plan that boot probed (`/chosen` `dram-base`, `dram-size`, `piano-memory-plan`) and logs the probed DRAM top against the unit's
+  own. A log line; it never stops an install.
+- **Boot arguments retired with the fixed profiles:** `piano-gpu-mem-cap-mib`, `piano-extra-ram*`, `piano-video-4k`,
+  `piano-gpu-tier` (no kext reads them), and `vm_compression_limit=1572864` (the compressor pool's 6 GiB pin: k27 0137 sizes the
+  pool from the memory the kernel manages when the argument is absent; given, it still pins it). `data-volatile-mib` /
+  `data-volatile-reserve-mib` are still read by NativeRamBlock and stay.
 
 ### Computers and inputs
 

@@ -1,12 +1,59 @@
-# RAM16G extra RAM for GPU and video
+# Memory on the piano: the on-demand pool (formerly "RAM16G extra RAM for GPU and video")
 
-> **Retired on the unified memory line (IMPL-WP3, 2026-12-08).** The driver pools this page describes (`/chosen/piano-extra-ram`,
-> `PianoExtraRam*.h`, the `piano-extra-ram*` arguments, `machdep.piano_extra_ram_*`, the region1/region0 GPU tier and
-> `firmware/patches/darwinboot/region0-allow.json`) are deleted from the tree: with the window probed from the DDR base and the free
-> low DRAM adopted into the VM (DESIGN-unified-memory.md §1.2-1.3), no run is left for a driver pool to own. Drivers ask the kernel
-> which pages are memory (`package/include/PianoRam.h`). What follows is the record of that work, kept as history.
+On the unified memory line (2026-12-08) there is no extra RAM to hand out, because nothing is reserved for a driver any more.
+`DESIGN-unified-memory.md` is the design and the per-work-package reports (`IMPL-WP1` to `IMPL-WP8`) its record; this page is
+what a builder, an installer and a user meet. The pages from [History](#history) on are the retired pools, kept as written.
 
-## Status as of 2026-11-27
+## One image, the memory probed at every boot
+
+- **The boot probes.** A DarwinBoot with `firmware/patches/darwinboot/0006` reads ABL's device tree (`/memory`,
+  `/reserved-memory`, `/ddr-regions`) and the UEFI map, draws the window from the DDR base (L0; L1 without a usable FDT; L2, the
+  ADT's own static values, only for an ADT without the placeholders) and writes the plan into `/chosen`: `dram-base`, `dram-size`,
+  `darwinboot-memory-size` and `piano-memory-plan`. A unit gets `hw.memsize` from what it really has: about 15.1 GiB on a 16 GB
+  unit and 23.1 GiB on a 24 GB one (the design's targets; the hardware checklist Q1 and Q2 decides).
+- **The kernel manages it all.** Excluded ranges inside the window and the DRAM outside it adopted (k27 0130 to 0134); every
+  budget a share of the memory the kernel manages (k27 0137): the compressor pool is `6144/13308` of it, at least 2 GiB, which is
+  the 6 GiB the old line pinned on the 16 GB unit's window.
+- **The drivers are clients of the VM.** Each asks which pages are memory (`package/include/PianoRam.h` over the k27 0136 KPI)
+  and takes pages only while it needs them: a video arena per session (IMPL-WP4), GPU connections that park and purgeable BOs
+  (IMPL-WP5), a camera lease on demand and a Wi-Fi window sized from its rings (IMPL-WP6), a Data store budget by managed memory.
+
+## What a builder meets
+
+- **No RAM input.** `tooling/k27/build-native-image.sh` builds the universal ADT (`out/adt/piano-k27.adt`) and refuses
+  `PIANO_RAM_PROFILE`; `tooling/persist/build-esp.py` has no `--ram` and no unit profile. `tooling/adt/make-piano-adt.py --ram
+  8g|12g|16g` only writes a static legacy line for a fixture or an FD before 0006.
+- **The capacities are fixtures.** `tooling/adt/fixtures/*.json`: the probe's input and the plan it must give, for 16 GB
+  (measured) and 24, 12 and 8 GB (inferred; no unit gave those maps). MemoryPlan's host tests build from them.
+- **The unit's own top is a fact for the log.** `python3 tooling/adt/ram_profiles.py --dt-reg memory-reg.bin` reads it from
+  Android without root; `unit_probe.py` records `ram_profile` and `ram_run_top` in a unit profile. No tool builds by them.
+
+## What the installer meets
+
+- `pad_install.py` has no SKU gate and no `--unverified-ram`. It still refuses an ADT of mixed geometry (a window over another
+  capacity's DRAM run or `/pram`) and requires the ADT's static `/pram` to lie inside the unit's DDR run, which an FD before 0006
+  would use as it is.
+- After each boot it confirms, it reads the probed plan from the live `/chosen` and writes one line to the run log, for example
+  `Probed memory: DRAM 0x80000000 + 16384 MiB (DDR top 0xc00000000), L0 plan 1: window 0x880000000..0xbffc00000 (14332 MiB), 3
+  bank(s), 3 excluded and 11 outside runs (... MiB adopted); unit DDR top 0xc00000000: matches`. A log line: it never stops an
+  install. `installed_boot_identity.py` prints the same line for a BOOT_PROBE capture.
+
+## Boot arguments
+
+| Argument | State on this line |
+|---|---|
+| `piano-extra-ram`, `-any`, `-stage`, `-test`, `piano-video-extra-ram`, `piano-video-extra-ram-hevc` | Retired with the pools (IMPL-WP3): no kext or firmware reads them |
+| `piano-gpu-tier` | Retired with the GPU tier (IMPL-WP3). The kernel's write-combining runs (k27 0077/0089) are inert under the probed window and are still removed |
+| `piano-video-4k` | Retired with the 4K reservation (IMPL-WP4): the arena is per session |
+| `piano-gpu-mem-cap-mib`, `piano-gpu-user-vm` | Retired with the GPU cap and its fallback (IMPL-WP5) |
+| `vm_compression_limit` | Off every profile (IMPL-WP8): k27 0137 sizes the pool; given, the argument still pins it |
+| `data-volatile-mib`, `data-volatile-reserve-mib` | Kept: NativeRamBlock still reads them (a `max_mem` default, no prefill) |
+
+## History
+
+The sections below are the record of the retired pools, as they were written.
+
+## Status as of 2026-11-27 (history)
 
 - **Installed memory is partial.** The **v13.1y12u** daily line uses the 13 GiB XNU window, measured as 13310 MiB on installed
   v13.1y12l on November 26. Daily keeps `piano-extra-ram=0`, `piano-gpu-tier=0` and `piano-video-extra-ram=0`.
