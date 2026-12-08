@@ -42,6 +42,15 @@ Both: DarwinBoot.efi → native k27 XNU at EL1 (Gunyah at EL2)
 In the RAM image menu, volume keys move and power selects. The RAM builder defaults to `PIANO_MENU_TIMEOUT=0` and
 `PIANO_MENU_DEFAULT=macos-8cpu`. A timeout of `-1` waits for a key. [RAM image builder](../tooling/bootimg/build-ram-images.py)
 
+A RAM image on the installed pool layout has no root without the owner's store. `native-ufs-pool-only=1` publishes root and
+Data only from the resumed store (`data-persist=2`, the installed seed): NativeUfs refuses any other pool line
+(`package/NativeUfs/NativeUfs.cpp:4427`) and NativeRamBlock then refuses the Data disk (`NativeRamBlock.cpp:499`), so XNU
+waits on `Waiting on <dict ... IOMedia` until the reset and launchd never runs. Every RAM image of 2026-12-08 did this. The pool
+disk has no SHNGROOT root for the line without pool-only either, so a volatile image there gives kernel-only evidence: leave
+`native-ufs-pool-only` out and count console lines only. `build-ram-images.py` refuses a pool line without `data-persist=2` and
+`verify-ram-images.py` fails it. A run that needs launchd on that layout boots `data-persist=2` with the installed seed, which
+resumes and writes the owner's store.
+
 ## 2. Seeing what happened without a camera
 
 | Stage or symptom | Evidence and tool |
