@@ -3,11 +3,11 @@ From: UniXNU-piano <noreply@unixnu-piano.invalid>
 Date: Tue, 8 Dec 2026 18:15:25 +0800
 Subject: [PATCH 1/1] k27 0139: the memory ledger and the synchronous reclaim
 
-The drivers' memory policy (UniXNU-piano private/host-checks/20261207-memory/
-POLICY-system-memory.md 2.4 and 2.6, row L1+R1): a pressure handler
-returns the bytes it released, a driver whose allocation failed runs the
-pass itself instead of asking another driver, and every driver reports
-one row of a common ledger.
+The drivers' memory policy (UniXNU-piano POLICY-system-memory.md, the
+system memory policy: sections 2.4 and 2.6 and row L1+R1): a pressure
+handler returns the bytes it released, a driver whose allocation failed
+runs the pass itself instead of asking another driver, and every driver
+reports one row of a common ledger.
 
 A handler registered by piano_vm_pressure_register_bytes returns the
 bytes the call released to the pool. piano_vm_pressure_register and
@@ -431,7 +431,7 @@ index 790e07e..2366649 100644
 +	return piano_mem_rows_emit(pointers, count, emit, ctx);
 +}
 diff --git a/osfmk/arm64/piano_vm_kpi.h b/osfmk/arm64/piano_vm_kpi.h
-index 6047999..d5ddce2 100644
+index 6047999..a15cff0 100644
 --- a/osfmk/arm64/piano_vm_kpi.h
 +++ b/osfmk/arm64/piano_vm_kpi.h
 @@ -1,10 +1,15 @@
@@ -444,7 +444,7 @@ index 6047999..d5ddce2 100644
   * back what it holds when the VM is short: GPU objects park, a closed video session's arena goes. The drivers' copy
   * of this ABI is UniXNU-piano package/include/PianoRam.h (the names and values must agree).
 + *
-+ * k27 0139 (UniXNU-piano private/host-checks/20261207-memory/POLICY-system-memory.md 2.4, 2.6; row L1+R1): a handler
++ * k27 0139 (UniXNU-piano POLICY-system-memory.md, the system memory policy: 2.4, 2.6 and row L1+R1): a handler
 + * returns the bytes it released; a driver whose allocation failed runs the same pass itself (piano_vm_pressure_reclaim);
 + * the table takes 16 handlers; and the ledger (machdep.piano_mem, one row per driver) is kept here. The drivers' copy
 + * of the row is package/include/PianoMem.h (the layout and the columns must agree).
