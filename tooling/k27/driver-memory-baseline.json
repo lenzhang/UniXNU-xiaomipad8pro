@@ -3,7 +3,7 @@
   "contiguous_counts": {
     "package/NativeUfs/NativeUfs.cpp": 6,
     "package/PianoA830/adreno830/NativeAdrenoMemory.cpp": 1,
-    "package/PianoCamera/PianoCamera.cpp": 2,
+    "package/PianoCamera/PianoCamera.cpp": 1,
     "package/PianoDpu/DpuFlip.cpp": 1,
     "package/PianoDwc3/PianoDwc3.cpp": 2,
     "package/PianoIR/PianoIR.cpp": 1,
