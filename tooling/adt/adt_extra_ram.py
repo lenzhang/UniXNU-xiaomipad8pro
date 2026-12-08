@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Add a zero-filled /chosen/piano-extra-ram placeholder to a flattened ADT.
-Patched DarwinBoot fills it with up to 16 little-endian records of 24 bytes
-each (u64 base, u64 size, u32 bank, u32 use). An older FD leaves it zeroed.
+A DarwinBoot of firmware/patches/darwinboot/0002 to 0005 that finds it reserves region1 slabs outside XNU's window for the
+GPU and video pools (the stage is the piano-extra-ram-stage loader argument) and fills it with up to 16 little-endian records
+of 24 bytes each (u64 base, u64 size, u32 bank, u32 use); it refuses the ADT (EFI_COMPROMISED_DATA) unless the property is
+exactly that many zero bytes, once, in /chosen. An FD before 0002 leaves it zeroed; one with 0006 ignores it (that patch
+deletes the reader: "legacy pool is ignored, never published"). Since the on-demand memory pool (IMPL-WP8) no builder passes
+the option and no collection reads the records: a placeholder is for an FD of 0002 to 0005 with the kexts of that time.
 
     adt_extra_ram.py IN OUT      (also make-piano-adt.py --extra-ram)
 """
