@@ -2018,6 +2018,27 @@ static void testSmmuPieces()
   vsmmu::Plan p = vsmmu::plan(rd);
   CHECK(!p.error && p.group[0] == 99 && p.group[1] == 98 && p.bank == 80 && p.freeGroups == 97 && p.pasize == 2);
   CHECK(p.s2crFound[0] == 0x0300006e && p.cbarFound == 0);
+  // The plan's one line (video-multi 4b) lists exactly the banks the search decided free, high to low: every bank below the top
+  // with no group reference and SCTLR.M clear (bank 81 translates, bank 2 is referenced and translating), the chosen bank and
+  // groups, the free group count, and the video sids.
+  std::string planLine;
+  CHECK(!vsmmu::plan(rd, [&](const char *l) { planLine = l; }).error);
+  std::string want = "smmu: video plan bank 80 groups 99/98 free-banks 80 [";
+  for (unsigned b = 81; b-- > 0;)
+    if (b != 2) want += (b == 80 ? "" : " ") + std::to_string(b);
+  want += "] free-groups 97 sid 1940 1947";
+  CHECK(planLine == want);
+  // A bank a valid group starts translating through drops out of the list and its count; the group itself stops being free,
+  // the bank is still taken from the top.
+  m.R(kSmmu + vsmmu::smrOffset(50)) = 0x80000abc;
+  m.R(kSmmu + vsmmu::s2crOffset(50)) = 5;
+  planLine.clear();
+  CHECK(!vsmmu::plan(rd, [&](const char *l) { planLine = l; }).error);
+  want = "smmu: video plan bank 80 groups 99/98 free-banks 79 [";
+  for (unsigned b = 81; b-- > 0;)
+    if (b != 2 && b != 5) want += (b == 80 ? "" : " ") + std::to_string(b);
+  want += "] free-groups 96 sid 1940 1947";
+  CHECK(planLine == want);
   m.R(kSmmu + vsmmu::kScr0) = vsmmu::kScr0ExidEnable;
   CHECK(vsmmu::plan(rd).error);
   m.R(kSmmu + vsmmu::kScr0) = 0;

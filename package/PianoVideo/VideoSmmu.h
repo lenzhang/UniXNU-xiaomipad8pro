@@ -25,6 +25,7 @@
 //     keeps the tables and UC memory. Unsupported reset words are never written back (docs/drivers/camera.md section 4.3).
 #pragma once
 #include <stdint.h>
+#include <stdio.h>   // snprintf for the plan's free-bank line (video-multi 4b)
 #include "VideoBuffers.h"
 #include "../include/PianoRam.h"
 
@@ -75,8 +76,9 @@ inline bool covers(uint32_t smr, uint16_t sid)
   return ((smr ^ sid) & 0x7fffu & ~mask) == 0;
 }
 
-template <class Read>
-Plan plan(Read rd)
+// The optional note receives the one read-only diagnostic line below (video-multi 4b); callers that omit it see no change.
+template <class Read, class Note = void (*)(const char *)>
+Plan plan(Read rd, Note note = [](const char *) {})
 {
   Plan p;
   p.scr0 = rd(kScr0);
@@ -139,6 +141,26 @@ Plan plan(Read rd)
   if (p.bank == ~0u) {
     p.error = "no free context bank";
     return p;
+  }
+  // The one read-only line, logged once when the bank is planned (video-multi 4b): every bank below the top that no valid
+  // group translates through and whose SCTLR.M is clear, exactly as the search above decided "free", in its walk order
+  // (high to low). These reads touch nothing; note defaults to a no-op for callers that pass no sink.
+  {
+    unsigned freeBank[128], freeBankCount = 0;
+    for (unsigned b = p.banks - 1; b-- > 0;)
+      if (!((used[b / 32] >> (b % 32)) & 1u) && !(rd((p.pages + b) * 4096 + kSctlr) & kSctlrM)) freeBank[freeBankCount++] = b;
+    char line[640];
+    int at = snprintf(line, sizeof line, "smmu: video plan bank %u groups %u/%u free-banks %u [",
+                      p.bank, p.group[0], p.group[1], freeBankCount);
+    if (at < 0) at = 0;
+    for (unsigned i = 0; i < freeBankCount && at < int(sizeof line) - 1; ++i) {
+      const int w = snprintf(line + at, sizeof line - size_t(at), i ? " %u" : "%u", freeBank[i]);
+      if (w < 0) break;
+      at += w < int(sizeof line) - at ? w : int(sizeof line) - at - 1;   // clamped, never past the buffer
+    }
+    snprintf(line + at, sizeof line - size_t(at), "] free-groups %u sid %04x %04x", p.freeGroups,
+             unsigned(kStreams[0]), unsigned(kStreams[1]));
+    note(line);
   }
   for (unsigned k = 0; k < 2; ++k) {
     p.smrFound[k] = rd(smrOffset(p.group[k]));
