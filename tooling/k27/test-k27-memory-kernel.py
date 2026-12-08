@@ -108,6 +108,55 @@ int main(void)
 }
 '''
 
+ORDER_HARNESS = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "piano_vm_kpi.h"
+
+static unsigned state=0x9e3779b9u;
+static unsigned next(void) {state^=state<<13;state^=state>>7;state^=state<<17;return state;}
+static void h(void *ref, uint32_t reasons, uint32_t level) { (void)ref; (void)reasons; (void)level; }
+
+int main(void)
+{
+    struct piano_vm_pressure_slot slots[PIANO_VM_PRESSURE_SLOTS];
+    struct piano_vm_pressure_slot *taken[PIANO_VM_PRESSURE_SLOTS];
+    assert(piano_vm_kpi_class_ok(PIANO_VM_PRESSURE_CLASS_CACHE) && piano_vm_kpi_class_ok(PIANO_VM_PRESSURE_CLASS_BACKGROUND) &&
+           piano_vm_kpi_class_ok(PIANO_VM_PRESSURE_CLASS_FOREGROUND) && piano_vm_kpi_class_ok(PIANO_VM_PRESSURE_CLASS_RENDER_SERVER));
+    assert(!piano_vm_kpi_class_ok(PIANO_VM_PRESSURE_CLASS_COUNT) && !piano_vm_kpi_class_ok(7u));   /* an unknown class */
+    assert(PIANO_VM_PRESSURE_CLASS_CACHE==0 && PIANO_VM_PRESSURE_CLASS_FOREGROUND==2 && PIANO_VM_PRESSURE_CLASS_RENDER_SERVER==3);
+
+    /* The fixed table: the slot order is nothing like the class order; the pass calls CACHE, BACKGROUND, FOREGROUND,
+       RENDER_SERVER, and inside a class the registration's serial. */
+    memset(slots,0,sizeof(slots));
+    for (unsigned i=0;i<4;i++) {
+        slots[i].fn=h; slots[i].ref=(void *)(unsigned long)i; slots[i].serial=i; slots[i].cls=(uint8_t)(3-i);
+    }
+    assert(piano_vm_kpi_pass_take(slots,PIANO_VM_PRESSURE_SLOTS,taken)==4);
+    assert(taken[0]==&slots[3] && taken[1]==&slots[2] && taken[2]==&slots[1] && taken[3]==&slots[0]);
+
+    /* Every random table: no entry is after its predecessor (piano_vm_kpi_after is the pass's own comparison), so the
+       call order is by class and, inside a class, by registration - never by the slot. */
+    for (unsigned round=0;round<2000;round++) {
+        memset(slots,0,sizeof(slots));
+        unsigned serial=0;
+        for (unsigned i=0;i<PIANO_VM_PRESSURE_SLOTS;i++) {
+            const int reg = (int)(next()%4u)!=0;
+            slots[i].fn = reg ? h : NULL;
+            slots[i].ref=(void *)(unsigned long)i;
+            slots[i].serial = reg ? serial++ : 0;
+            slots[i].cls=(uint8_t)(next()&3u);
+        }
+        unsigned count=piano_vm_kpi_pass_take(slots,PIANO_VM_PRESSURE_SLOTS,taken);
+        for (unsigned i=1;i<count;i++) assert(!piano_vm_kpi_after(taken[i-1],taken[i]));
+        for (unsigned i=0;i<PIANO_VM_PRESSURE_SLOTS;i++) if (slots[i].fn) assert(slots[i].busy);
+    }
+    puts("order ok");
+    return 0;
+}
+'''
+
 WC_HARNESS = r'''
 #include <stdint.h>
 #include <stddef.h>
@@ -425,6 +474,7 @@ class BootstrapTableTests(unittest.TestCase):
 class KpiTests(unittest.TestCase):
     files = {}
     executable = None
+    orderExecutable = None
 
     def test_the_handler_table_rules(self):
         self.assertEqual(subprocess.check_output([self.executable], text=True), 'slots ok\n')
@@ -445,6 +495,26 @@ class KpiTests(unittest.TestCase):
     def test_the_kpi_is_what_the_drivers_see(self):
         self.assertIn('package/include/PianoRam.h', self.files[KPI_HEADER])   # the drivers' copy of the ABI
         self.assertIn('piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref)', self.files[KPI_HEADER.with_suffix('.c')])
+
+    def test_the_pass_calls_the_classes_and_register_is_the_foreground_class(self):
+        """The ONE change (ADDENDUM-arbitration.md 5): the class per slot and the pass's order, and the old register
+        keeping its ABI by landing in the foreground class."""
+        source = self.files[KPI_HEADER.with_suffix('.c')]
+        self.assertIn('piano_vm_kpi_class_ok(cls)', source)                                   # an unknown class is refused
+        self.assertIn('piano_vm_pressure_slots[index].serial = piano_vm_pressure_serial++;', source)
+        self.assertIn('piano_vm_pressure_slots[index].cls = (uint8_t)cls;', source)          # the class per slot
+        self.assertIn('return piano_vm_pressure_register_class(fn, ref, PIANO_VM_PRESSURE_CLASS_FOREGROUND);', source)
+        self.assertIn('count = piano_vm_kpi_pass_take(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS, taken);', source)
+        header = self.files[KPI_HEADER]
+        self.assertIn('#define PIANO_VM_PRESSURE_CLASS_CACHE         0u', header)
+        self.assertIn('#define PIANO_VM_PRESSURE_CLASS_RENDER_SERVER 3u', header)
+        self.assertIn('piano_vm_kpi_after(const struct piano_vm_pressure_slot *a, const struct piano_vm_pressure_slot *b)', header)
+        self.assertIn('return a->cls != b->cls ? a->cls > b->cls : a->serial > b->serial;', header)
+        self.assertIn('piano_vm_pressure_order(struct piano_vm_pressure_slot **taken, unsigned int count)', header)
+        self.assertIn('piano_vm_kpi_pass_take(struct piano_vm_pressure_slot *slots, unsigned int count,', header)
+
+    def test_the_class_order_is_the_kernel_s_own_code(self):
+        self.assertEqual(subprocess.check_output([self.orderExecutable], text=True), 'order ok\n')
     def test_the_kernel_notes_at_the_two_decisions_only(self):
         pageout = self.files[Path('osfmk/vm/vm_pageout.c')]
         self.assertEqual(pageout.count('piano_vm_pressure_note_level('), 1)
@@ -722,6 +792,9 @@ def main():
         (workspace / 'slots.c').write_text(SLOTS_HARNESS)
         KpiTests.files = files
         KpiTests.executable = compile(workspace / 'slots.c', '-I', str(include), sanitizers=sanitizers)
+        (workspace / 'order').mkdir()                    # its own directory: compile() names the executable 'test'
+        (workspace / 'order' / 'order.c').write_text(ORDER_HARNESS)
+        KpiTests.orderExecutable = compile(workspace / 'order' / 'order.c', '-I', str(include), sanitizers=sanitizers)
         (workspace / 'banks').mkdir()                    # its own directory: compile() names the executable 'test'
         init = files[ARM_INIT] if args.xnu else arm_init_text(workspace, files)
         (workspace / 'banks' / 'banks.c').write_text(banks_harness(init))
