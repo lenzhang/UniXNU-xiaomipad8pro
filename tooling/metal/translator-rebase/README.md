@@ -132,7 +132,7 @@ An inherited indexed buffer over a GPU-held range copies every record, a part a
 command through five topology streams: GravityMark's 559,240 commands recorded
 2,796,200 generated-command calls an execution, seven a frame, and Turnip's
 command streams for them filled the 4 GiB client window (pad1, part 7). Patches
-0075 to 0078 compact the range's records on the GPU: `SelectInheritedDraws`
+0075 to 0080 compact the range's records on the GPU: `SelectInheritedDraws`
 writes them densely, in command order, and their count, and the count kernel
 writes each part's count from it in the same interruption of the rendering. A
 part holds the most commands whose preprocess one stream answers at or under
@@ -150,9 +150,18 @@ thousand, and five GPU-written ranges (the scene's two commands, one across
 parts, one from inside a part, one clamped past the commands, an empty one) read
 their pixels back on lavapipe; `scripts/test-icb-hostsim.sh` counts 133 parts of
 2,269 through five streams a leg on the host peer, 665 calls where a part a
-command's 1.5 million exhausted the command stream. Cross-topology order holds
-through the mask slots as before: one dense stream, every topology stream over
-each part.
+command's 1.5 million exhausted the command stream.
+
+The mask slots keep command order only for a buffer of one topology, as
+GravityMark's is: the five streams run each part's records grouped by stream, so
+a part that mixes topologies draws every triangle before every strip where Metal
+keeps order (lavapipe showed the probe's strip and triangle so). The selection
+kernel counts each pair of adjacent selected records of different topologies
+into the buffer's header and `IndirectCommandBuffer::gpu_mixed_topologies` reads
+it back; the runtime's README records the gap. The probe's four-command scene
+is triangles, two records of one part in command order, with a third leg mixing
+a strip and a triangle for the gap; the lavapipe lane's `icb-inherited` leg runs
+the part-6 probe rebuilt with that pixel.
 
 ## Part 6 archive loading and shader census
 
