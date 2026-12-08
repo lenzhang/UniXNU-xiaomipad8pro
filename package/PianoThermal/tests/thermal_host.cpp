@@ -710,6 +710,104 @@ static void testScmiFastChannels()
   const unsigned before = firmware.rings;
   CHECK(scmi::requestLevel(channel, &noDoorbell, domain, 0, 1, false) == 0 && chan32 == 1);
   CHECK(firmware.rings == before && channel.levelSetSpinUs == 0);
+
+  // rate_limit is the whole 32-bit word (DEN0056 DESCRIBE_FASTCHANNEL): a 2 s limit is honoured, not wrapped to a small one
+  firmware.fastMessageAttrs = scmi::kMsgFastChannel;
+  firmware.fastAttributes = scmi::kFcDoorbell | (1u << 1);
+  firmware.fastChanSize = 4;
+  firmware.fastWords = 11;
+  firmware.fastRateLimitUs = 2000000;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.setStatus == 0 && described.set.valid && described.set.rateLimitUs == 2000000);
+  firmware.fastRateLimitUs = 0xf0000123u;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+  CHECK(described.set.valid && described.set.rateLimitUs == 0xf0000123u);
+  scmi::FastChannel paced{&chan32, &db32, 4, 0x12, 0xff00, 2000000};
+  firmware.now = 10000000;
+  CHECK(scmi::fastLevelSet(paced, domain, 1, firmware.now) && chan32 == 1);
+  firmware.now += 1999999;
+  CHECK(!scmi::fastLevelSet(paced, domain, 0, firmware.now) && chan32 == 1);
+  ++firmware.now;
+  CHECK(firmware.now - 10000000 == 2000000 && scmi::fastLevelSet(paced, domain, 0, firmware.now) && chan32 == 0);
+  paced.lastWriteUs = firmware.now;
+  const unsigned pacedRings = firmware.rings;
+  CHECK(scmi::requestLevel(channel, &paced, domain, 0, 1, false) == 0);   // still limited: the mailbox carries it
+  CHECK(firmware.rings == pacedRings + 1 && firmware.current[0] == 1);
+
+  // The firmware's addresses are mapped only inside the SoC's CPUCP windows (the SCMI SRAM and the CPUCP tx mailbox range).
+  // The fake mapper counts its calls and keeps the live mappings, as the kext's two IOMemoryMap slots do (its virtual
+  // addresses are tokens: nothing is dereferenced through them).
+  struct FakeMap {
+    unsigned maps = 0, unmaps = 0;
+    std::map<uint64_t, uint32_t> live;        // pa -> bytes
+    std::map<uint64_t, uintptr_t> va;         // pa -> the virtual address returned
+    uint64_t failPa = 0;                      // the address whose mapping fails
+    uintptr_t map(uint64_t pa, uint32_t bytes)
+    {
+      ++maps;
+      if (pa == failPa) return 0;
+      live[pa] = bytes;
+      va[pa] = 0x1000 + 0x100 * va.size();
+      return va[pa];
+    }
+    void unmap(uint64_t pa) { ++unmaps; live.erase(pa); }
+    void release() { unmaps += unsigned(live.size()); live.clear(); }   // the kext's free(): both slots
+  } fake;
+  const auto mapFn = [&](uint64_t pa, uint32_t bytes) { return fake.map(pa, bytes); };
+  const auto unmapFn = [&](uint64_t pa) { fake.unmap(pa); };
+  uint64_t refused = 0;
+  scmi::FastChannelDesc desc = described.set;
+  desc.chanAddr = reinterpret_cast<uint64_t>(&channelWord);   // a host pointer: outside every window
+  desc.dbAddr = reinterpret_cast<uint64_t>(&doorbell);
+  scmi::FastChannel mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  CHECK(!mapped.ready() && fake.maps == 0 && fake.unmaps == 0 && refused == desc.chanAddr);
+  // end to end: the refused descriptor's (not ready) channel sends every level set through the mailbox
+  chan32 = 0xffffffffu;
+  CHECK(!scmi::fastLevelSet(mapped, domain, 0, 3000) && chan32 == 0xffffffffu);
+  const unsigned refusedRings = firmware.rings;
+  CHECK(scmi::requestLevel(channel, &mapped, domain, 0, 1, false) == 0 && firmware.rings == refusedRings + 1 && firmware.current[0] == 1);
+  // straddling the end of the SRAM, just past it, below it, past the mailbox range, in DRAM, at zero: all refused, nothing mapped
+  for (const uint64_t bad : {scmi::kSramBase + scmi::kSramBytes - 2, scmi::kSramBase + scmi::kSramBytes, scmi::kSramBase - 0x1000,
+                             scmi::kMboxTx + scmi::kMboxBytes, scmi::kMboxTx - 4, uint64_t(0x80000000), uint64_t(0), UINT64_MAX - 3}) {
+    desc.chanAddr = bad;
+    desc.dbAddr = scmi::kMboxTx + 0x10;
+    mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+    CHECK(!mapped.ready() && fake.maps == 0 && refused == bad);
+  }
+  CHECK(scmi::fastChannelRangeOk(scmi::kSramBase, 4) && scmi::fastChannelRangeOk(scmi::kSramBase + scmi::kSramBytes - 4, 4));
+  CHECK(scmi::fastChannelRangeOk(scmi::kMboxTx, 8) && scmi::fastChannelRangeOk(scmi::kMboxTx + scmi::kDoorbell, 4));
+  CHECK(!scmi::fastChannelRangeOk(scmi::kSramBase + scmi::kSramBytes - 4, 8) && !scmi::fastChannelRangeOk(scmi::kSramBase - 4, 8));
+  CHECK(!scmi::fastChannelRangeOk(scmi::kMboxTx + scmi::kMboxBytes - 4, 8) && !scmi::fastChannelRangeOk(0, 4));
+  // inside the windows: channel in the SRAM, doorbell in the mailbox range: both mapped, ready, and the rate limit is carried
+  desc.chanAddr = scmi::kSramBase + 0x80;
+  desc.dbAddr = scmi::kMboxTx + scmi::kDoorbell;
+  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  CHECK(mapped.ready() && !refused && fake.maps == 2 && fake.unmaps == 0 && fake.live.size() == 2);
+  CHECK(fake.live.count(desc.chanAddr) && fake.live.count(desc.dbAddr) && fake.live[desc.dbAddr] == desc.dbWidth);
+  CHECK(mapped.dbWidth == desc.dbWidth && mapped.rateLimitUs == desc.rateLimitUs && mapped.dbSet == desc.dbSet &&
+        mapped.dbPreserve == desc.dbPreserve);
+  CHECK(mapped.chan == reinterpret_cast<volatile uint32_t *>(fake.va[desc.chanAddr]) &&
+        mapped.db == reinterpret_cast<volatile void *>(fake.va[desc.dbAddr]));
+  fake.release();
+  desc.dbAddr = scmi::kSramBase + 0x84;   // the doorbell may sit in the SRAM too
+  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  CHECK(mapped.ready() && fake.maps == 4 && fake.live.size() == 2 && fake.live.count(desc.dbAddr));
+  fake.release();
+  // a doorbell outside the windows after a valid channel address: nothing at all is mapped
+  desc.dbAddr = uint64_t(0x90000000);
+  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  CHECK(!mapped.ready() && fake.maps == 4 && fake.unmaps == 4 && refused == desc.dbAddr && fake.live.empty());
+  // a doorbell whose mapping fails releases the channel again; an invalid descriptor maps nothing
+  desc.dbAddr = scmi::kMboxTx + 0x10;
+  fake.failPa = desc.dbAddr;
+  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  // the channel mapped (one more map call) and was released again: nothing stays mapped, every map was released once
+  CHECK(!mapped.ready() && fake.maps == 6 && fake.live.empty() && !refused);
+  CHECK(fake.unmaps == fake.maps);
+  fake.failPa = 0;
+  scmi::FastChannelDesc noDesc{};
+  mapped = scmi::mapFastChannel(noDesc, mapFn, unmapFn, refused);
+  CHECK(!mapped.ready() && fake.maps == 6 && fake.unmaps == fake.maps && !refused && fake.live.empty());
 }
 
 // ------------------------------------------------------------------------------------------------------------- governor

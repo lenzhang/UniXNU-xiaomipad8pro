@@ -19,7 +19,11 @@
 //   - the same SoC, same addresses and the same polled use, hardware-verified on the REDMI K90 (SM8750) XNU port
 //     (annibale_cpufreq.c: protocol 4.0, domains "NCC0" 16 levels 384-3532 MHz and "NCC1" 16 levels 1017-4320 MHz, level
 //     indexing): facts only, see UPSTREAM.
-//   - FastChannel discovery and payloads: Arm DEN0056 sections 4.5.2 and 4.5.3.13 (SCMI 3.2).
+//   - FastChannel discovery and payloads: Arm DEN0056 sections 4.5.2 and 4.5.3.13 (SCMI 3.2): DESCRIPTOR_FASTCHANNEL
+//     returns attributes, rate_limit (a 32-bit minimum spacing in microseconds), the channel address/size, and for a doorbell
+//     channel the doorbell address, set and preserve masks; the channel is written, a barrier, the doorbell, a barrier. A fast
+//     channel lives in memory the platform designates; on this SoC the DT names the SCMI shared SRAM and the CPUCP tx mailbox
+//     range, so a descriptor naming anything else is refused (kSramBase/kMboxTx windows).
 // Every mailbox wait is bounded (Channel::freeWaitUs, replyWaitUs).
 #ifndef PIANO_THERMAL_SCMI_H
 #define PIANO_THERMAL_SCMI_H
@@ -33,6 +37,10 @@ constexpr uint64_t kShmemTx = 0x17b4e000;   // scp-sram-section@0 ("tx")
 constexpr uint32_t kShmemBytes = 0x200;
 constexpr uint64_t kMboxTx = 0x17830000;     // mailbox@16430000's second reg
 constexpr uint32_t kDoorbell = 0x100 + 8 * 0 + 4;   // channel 0
+// Where the DT of this SoC puts the memory the CPUCP shares with the agent: sram@17b4e000 ("mmio-sram", reg 0x400: the tx section @0,
+// the rx section @0x200) and mailbox@16430000's second reg (the CPUCP tx range, 0x8000). A fast channel the firmware describes
+// must lie inside one of them, or it is refused before anything is mapped (mapFastChannel).
+constexpr uint64_t kSramBase = 0x17b4e000, kSramBytes = 0x400, kMboxBytes = 0x8000;
 
 constexpr uint32_t kChanStatus = 0x04, kChanFlags = 0x10, kLength = 0x14, kHeader = 0x18, kPayload = 0x1c;
 constexpr uint32_t kStatusFree = 1u << 0, kStatusError = 1u << 1;
@@ -402,7 +410,7 @@ inline int32_t describeFastChannel(Channel &ch, uint32_t domain, uint8_t message
   if (chanSize != validSize || !chanAddr || chanAddr % alignof(uint32_t) || chanAddr > UINT64_MAX - chanSize) return -2;
 
   FastChannelDesc desc{};
-  desc.rateLimitUs = out[1] & 0xfffffu;
+  desc.rateLimitUs = out[1];   // rate_limit: the whole word, in microseconds (a mask here would wrap a limit >= 2^20 us to a small one)
   desc.chanSize = chanSize;
   desc.chanAddr = chanAddr;
   if (attr & kFcDoorbell) {
@@ -458,6 +466,56 @@ struct FastChannel {
            reinterpret_cast<uintptr_t>(db) % dbWidth == 0;
   }
 };
+
+// [pa, pa + bytes) inside [base, base + size), without overflow.
+inline bool inRange(uint64_t pa, uint32_t bytes, uint64_t base, uint64_t size)
+{
+  return pa >= base && bytes <= size && pa - base <= size - bytes;
+}
+
+// The firmware's descriptor may only name memory the DT of this SoC gives to the CPUCP: the SCMI shared SRAM or the CPUCP tx
+// mailbox range. Anything else (a bogus descriptor) would map an unrelated page of MMIO or DRAM and the doorbell would write to it.
+inline bool fastChannelRangeOk(uint64_t pa, uint32_t bytes)
+{
+  return inRange(pa, bytes, kSramBase, kSramBytes) || inRange(pa, bytes, kMboxTx, kMboxBytes);
+}
+
+// Map a descriptor the firmware described: the channel, then its doorbell. map(pa, bytes) is the kext's MMIO mapping (0 when it
+// fails), unmap(pa) releases a mapping map() made. Both addresses are checked against the SoC's windows first and nothing is mapped
+// for an address outside them; when the doorbell is refused or fails after the channel mapped, that map is released again. The
+// result is ready() when both are mapped; refused receives the address that was refused (0 when the map itself failed).
+template <typename Map, typename Unmap>
+inline FastChannel mapFastChannel(const FastChannelDesc &desc, Map map, Unmap unmap, uint64_t &refused)
+{
+  refused = 0;
+  FastChannel fc{};
+  if (!desc.valid) return fc;
+  if (!fastChannelRangeOk(desc.chanAddr, desc.chanSize)) {
+    refused = desc.chanAddr;
+    return fc;
+  }
+  if (desc.hasDoorbell && !fastChannelRangeOk(desc.dbAddr, desc.dbWidth)) {
+    refused = desc.dbAddr;
+    return fc;
+  }
+  const uintptr_t chan = map(desc.chanAddr, desc.chanSize);
+  if (!chan) return fc;
+  uintptr_t db = 0;
+  if (desc.hasDoorbell) {
+    db = map(desc.dbAddr, desc.dbWidth);
+    if (!db) unmap(desc.chanAddr);
+  }
+  fc.chan = reinterpret_cast<volatile uint32_t *>(chan);
+  fc.db = reinterpret_cast<volatile void *>(db);
+  fc.dbWidth = desc.dbWidth;
+  fc.dbSet = desc.dbSet;
+  fc.dbPreserve = desc.dbPreserve;
+  fc.rateLimitUs = desc.rateLimitUs;
+  if (fc.ready()) return fc;
+  if (db) unmap(desc.dbAddr);
+  unmap(desc.chanAddr);
+  return FastChannel{};
+}
 
 inline bool fastLevelSet(FastChannel &fc, const Domain &d, unsigned index, uint64_t nowUs)
 {

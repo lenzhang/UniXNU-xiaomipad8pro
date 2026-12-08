@@ -432,6 +432,8 @@ bool mapWindow(Window &w, uint64_t pa, uint32_t bytes)
   return true;
 }
 
+// Maps the 4 KiB page around a fast-channel register (the caller has checked the address against the SoC's SCMI windows,
+// scmi::mapFastChannel); the map handle is kept in `map` for the owner to release.
 uintptr_t mapFastRegister(uint64_t pa, uint32_t bytes, IOMemoryMap *&map)
 {
   constexpr uint64_t kWindowBytes = 0x1000;
@@ -1837,14 +1839,28 @@ void PianoThermal::cpuStart()
       scmi::describeDomainFastChannels(channel_, dom, d, fcd);
       const scmi::FastChannelDesc &desc = fcd.set;
       if (desc.valid) {
-        const uintptr_t chan = mapFastRegister(desc.chanAddr, desc.chanSize, fcChanMap_[d]);
-        const uintptr_t db = chan && desc.hasDoorbell ? mapFastRegister(desc.dbAddr, desc.dbWidth, fcDbMap_[d]) : 0;
-        const scmi::FastChannel fc{reinterpret_cast<volatile uint32_t *>(chan), reinterpret_cast<volatile void *>(db),
-                                   desc.dbWidth, desc.dbSet, desc.dbPreserve, desc.rateLimitUs};
+        // only memory the DT gives to the CPUCP is mapped: an address outside those windows is refused before any mapping,
+        // and the domain stays on the mailbox LEVEL_SET path
+        uint64_t refused = 0;
+        const scmi::FastChannel fc = scmi::mapFastChannel(
+            desc,
+            [&](uint64_t pa, uint32_t bytes) {
+              return mapFastRegister(pa, bytes, pa == desc.dbAddr ? fcDbMap_[d] : fcChanMap_[d]);
+            },
+            [&](uint64_t pa) {
+              IOMemoryMap *&m = pa == desc.dbAddr ? fcDbMap_[d] : fcChanMap_[d];
+              OSSafeReleaseNULL(m);
+            },
+            refused);
         if (fc.ready()) {
           fcSet_[d] = fc;
           note("cpufreq: domain %u: SCMI fast-channel active (chan %#llx, db %#llx, rate %u us)",
                d, (unsigned long long)desc.chanAddr, (unsigned long long)desc.dbAddr, desc.rateLimitUs);
+        } else if (refused) {
+          note("cpufreq: domain %u: SCMI fast-channel refused: %s %#llx is outside the CPUCP windows (%#llx+%#x, %#llx+%#x); mailbox LEVEL_SET",
+               d, refused == desc.chanAddr ? "channel" : "doorbell", (unsigned long long)refused,
+               (unsigned long long)scmi::kSramBase, unsigned(scmi::kSramBytes), (unsigned long long)scmi::kMboxTx,
+               unsigned(scmi::kMboxBytes));
         } else {
           OSSafeReleaseNULL(fcDbMap_[d]);
           OSSafeReleaseNULL(fcChanMap_[d]);
