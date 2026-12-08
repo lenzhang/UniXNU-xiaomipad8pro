@@ -102,8 +102,12 @@ inline uint64_t pageOf(uint64_t pa) { return pa >> 12; }
 /* =====================================================================================================================
  * The firmware's own memory, by name. Every row is a reserved-memory region or a firmware hole of the measured running DT
  * (docs/hyp-evidence/memory-map-running-dt.txt, 2026-11-10) that a driver names in a refusal, a boot line or a deliberate mapping.
- * None of these pages is ever managed: the loader excludes them from the window or never adopts them, so pageManaged() is false on
- * every row by construction (tests/piano_ram_host.cpp pins the model to it). The table is for the driver that maps a carve-out on
+ * None of these pages is managed on a unit whose loader refuses the PIL adoption: the loader excludes them from the window or never
+ * adopts them, so pageManaged() is false on every row by construction (tests/piano_ram_host.cpp pins the model to it). One row is
+ * conditional, "mpss (disabled)": the modem is disabled on this unit, so DarwinBoot 0006 hands its load area (with the rest of the
+ * modem span and the pil-tail, 88064 pages in all) to the VM when the mpss node says status = "disabled", the ADSP reads stopped and
+ * the inherited-DMA list is known; on every other boot it stays the firmware's. Either way it has ONE owner: a page the VM manages
+ * is refused as a carve-out (firmwareReserved / rangeUnmanaged below), and a page a driver maps as one is not the VM's. The table is for the driver that maps a carve-out on
  * purpose and must say what it touched, and for the cross-check a refusal prints. It is NOT the source of truth and must not grow
  * into one: a new unit's map is the probe's business (DarwinBoot 0006), not a row here.
  *   kind: 1 a subsystem load area the PAS/TZ image loader fixes (video, camera, cvp, adsp; never started or stopped by us),
@@ -142,7 +146,7 @@ inline constexpr FirmwareRange kFirmwareRanges[] = {
     {0x82800000ull, 0x84800000ull, FwOther, "qdss"},
     {0x84a00000ull, 0x89300000ull, FwOther, "dsm-partition-1"},
     {0x89300000ull, 0x89d80000ull, FwOther, "dsm-partition-2"},
-    {0x8ba00000ull, 0x9b000000ull, FwOther, "mpss (disabled)"},
+    {0x8ba00000ull, 0x9b000000ull, FwOther, "mpss (disabled; the VM's when the loader's PIL gates pass)"},
     {0x9b000000ull, 0x9b080000ull, FwOther, "q6-mpss-dtb"},
     {0x9b080000ull, 0x9b090000ull, FwOther, "ipa-fw"},
     {0x9b090000ull, 0x9b09a000ull, FwOther, "ipa-gsi"},

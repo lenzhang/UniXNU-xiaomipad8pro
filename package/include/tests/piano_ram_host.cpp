@@ -88,6 +88,7 @@ static Unit pad1()
   // {base, bytes} of every "RAM memory" row of region0 below 4 GiB (the DT lists two overlapping rows around 0xa3900000: the
   // union is what is granted).
   std::vector<Range> held(kRuntimeSlabs, kRuntimeSlabs + 3);
+  held.push_back({0xa3400000ull, 0x100000ull});   // the FD row's last MiB: the loader's board row holds it with ramoops and Display_Demura
   const std::vector<Range> inside = kHeldInsideRam();
   held.insert(held.end(), inside.begin(), inside.end());
   u.adopted = cut({{0x81960000ull, 0xa0000ull},   {0x81a40000ull, 0x1c0000ull}, {0x81cf4800ull, 0xb800ull},   {0x82460000ull, 0x40000ull},
@@ -290,6 +291,67 @@ static void testTableShape()
   std::printf("table: %d firmware rows, sorted, disjoint, unmanaged on the model\n", kFirmwareRangeCount);
 }
 
+// The PIL adoption (DarwinBoot 0006, REA-mem-pil-344): the modem span 0x89e00000..0x9b000000 (the disabled mpss row inside it) and
+// the pil-tail 0x9ee00000..0xa3400000 are the VM's - 88064 pages - on a boot whose three gates pass, and the firmware's (today's
+// model: pad1()) on every other boot. The node zone, the 1 MiB at the row's end and ramoops stay out either way. One owner per page:
+// the VM's pages are never a carve-out a driver may map, the firmware's never managed.
+static Unit pad1Pil()
+{
+  Unit u = pad1();
+  std::vector<Range> adopted;
+  for (const Range &r : u.adopted) {                           // pad1's model, less what the two spans cover ...
+    if (r.end() <= 0x89e00000ull || r.base >= 0xa3500000ull) { adopted.push_back(r); continue; }
+    for (const Range &piece : cut({r}, {{0x89e00000ull, 0x9b000000ull - 0x89e00000ull}, {0x9ee00000ull, 0xa3500000ull - 0x9ee00000ull}})) adopted.push_back(piece);
+  }
+  adopted.push_back({0x89e00000ull, 0x9b000000ull - 0x89e00000ull});             // ... and the two spans whole, the mpss row inside the first
+  adopted.push_back({0x9ee00000ull, 0xa3400000ull - 0x9ee00000ull});
+  u.adopted = adopted;
+  return u;
+}
+
+static void testPilAdoption()
+{
+  const Unit refused = pad1(), pil = pad1Pil();
+  auto managedRefused = [&](uint64_t pn) { return refused.managedPage(pn); };
+  auto managedPil = [&](uint64_t pn) { return pil.managedPage(pn); };
+  // The mpss row is the DT's node: reg 0x8ba00000 + 0xf600000, one row of the table, inside the modem span.
+  const FirmwareRange *mpss = firmwareRange(0x8ba00000ull);
+  CHECK(mpss && mpss->base == 0x8ba00000ull && mpss->end == 0x8ba00000ull + 0xf600000ull && mpss->kind == FwOther);
+  CHECK(mpss && std::string_view(mpss->name).substr(0, 4) == "mpss"sv);
+  CHECK(firmwareRange(0x8ba00000ull - kPage) == nullptr && firmwareRange(0x9b000000ull) != mpss);
+  // The gates only ever add pages of the two spans: every page below 4 GiB is managed alike, but those of the spans.
+  uint64_t added = 0;
+  for (uint64_t pa = 0x80000000ull; pa < 0x100000000ull; pa += kPage) {
+    const bool inSpan = (pa >= 0x89e00000ull && pa < 0x9b000000ull) || (pa >= 0x9ee00000ull && pa < 0xa3400000ull);
+    const bool r = managedRefused(pageOf(pa)), p = managedPil(pageOf(pa));
+    if (!inSpan) CHECK(r == p);
+    if (inSpan) CHECK(p);                                   // the adopted spans are whole
+    if (p && !r) ++added;
+  }
+  // The mpss row's 245 MiB are new in every case; the type-0 pages of the spans are what today's model already called adopted.
+  CHECK(added >= 0xf600000ull / kPage);
+  // The mpss row: firmware-held when the gates refuse, the VM's when they pass; one owner either way.
+  for (uint64_t pa : {0x8ba00000ull, 0x92000000ull, 0x9afff000ull}) {
+    CHECK(!pageManaged(pa, managedRefused) && pageManaged(pa, managedPil));
+    CHECK(firmwareReserved(pa, kPage, managedRefused) && !firmwareReserved(pa, kPage, managedPil));
+  }
+  const char *why = nullptr;
+  CHECK(!firmwareReserved(0x8ba00000ull, 0xf600000ull, managedPil, nullptr, &why) && why && std::string_view(why) == "XNU manages a page of it"sv);
+  CHECK(firmwareReserved(0x8ba00000ull, 0xf600000ull, managedRefused));
+  // The reverse direction: a driver arena over a span is refused when the VM owns it, and may be taken when the VM does not.
+  CHECK(!rangeUnmanaged(0x89e00000ull, 0x9b000000ull - 0x89e00000ull, managedPil));
+  CHECK(!rangeUnmanaged(0x9ee00000ull, 0xa3400000ull - 0x9ee00000ull, managedPil));
+  CHECK(rangeUnmanaged(0x8ba00000ull, 0xf600000ull, managedRefused));
+  CHECK(rangeManaged(0x8ba00000ull, 0xf600000ull, managedPil) && !rangeManaged(0x8ba00000ull, 0xf600000ull, managedRefused));
+  // Whatever the gates say, the node zone, the remainder at the row's end and ramoops are never managed.
+  for (const Unit *u : {&refused, &pil}) {
+    for (uint64_t pa = 0x9b000000ull; pa < 0x9ee00000ull; pa += kPage) CHECK(!u->managedPage(pageOf(pa)));
+    for (uint64_t pa = 0xa3400000ull; pa < 0xa3900000ull; pa += kPage) CHECK(!u->managedPage(pageOf(pa)));
+  }
+  std::printf("pil: the modem span and the pil-tail are the VM's (mpss row \"%s\") or the firmware's, one owner; node zone, remainder, ramoops never\n",
+              mpss ? mpss->name : "?");
+}
+
 int main()
 {
   testManaged("pad1", pad1(), true);
@@ -298,6 +360,7 @@ int main()
   testFirmwareReserved("pad1", pad1());
   testGate();
   testTableShape();
+  testPilAdoption();
   if (failures) {
     std::fprintf(stderr, "piano_ram_host: %d failures\n", failures);
     return 1;
