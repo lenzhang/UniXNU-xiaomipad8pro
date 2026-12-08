@@ -14,7 +14,8 @@ import re
 from pathlib import Path
 
 
-# The 4K Main10 layout (package/PianoVideo/tests/hevc_host.cpp HEVC_MAIN10_ARENA_PASS): guarded 716914688, the arena rounded to it.
+# The 4K Main10 layout's arena (package/PianoVideo/tests/hevc_host.cpp, HEVC_MAIN10_ARENA_PASS: guarded 716914688, rounded to
+# 717225984): what PianoVideo leases for the session (backing) from that layout.
 ARENA = "backing 717225984 layout 717225984"
 NATIVE_DSTA = r"V9: dsta native session (\d+) bounded-format 3840x2160 codec 68766331 profile 2 level 150 depth 10"
 FRAME = re.compile(
