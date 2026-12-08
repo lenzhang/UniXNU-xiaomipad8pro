@@ -9,7 +9,10 @@
 //   piano_ram_page_managed(ppnum_t)   the page is memory the VM manages: inside the probed window and not an excluded range, or
 //                                      an adopted page of the DRAM outside the window. Firmware memory, carve-outs, a run the loader
 //                                      listed and the probe refused, and the address-space gap answer false.
-//   piano_vm_pressure_register/unregister(fn, ref)   the VM's pressure calls (at most 8 handlers; PIANO_VM_PRESSURE_* below).
+//   piano_vm_pressure_register_class/unregister(fn, ref, cls)   the VM's pressure calls (at most 8 handlers; PIANO_VM_PRESSURE_*
+//                                      below): one pass calls the classes in the order CACHE, BACKGROUND, FOREGROUND,
+//                                      RENDER_SERVER, and inside a class the order of registration. register(fn, ref) is the ABI
+//                                      of before the classes and means FOREGROUND.
 // plus what 0134 added for the kernel's own users:
 //   isphysmem(pa)        the PA has a kernel linear (aperture) mapping: the window's pages and the adopted ones, never device memory.
 //                        This is what makes phystokv() and ml_phys_* safe; `managed` alone does not (an adopted page is managed and is
@@ -45,6 +48,23 @@ extern "C" {
 #define PIANO_VM_PRESSURE_CRITICAL  3u
 #define PIANO_VM_PRESSURE_LEVEL_CHANGE   0x1u   /* the level changed since the last call */
 #define PIANO_VM_PRESSURE_WIRED_SHORTAGE 0x2u   /* a thread wiring memory is waiting for pages */
+
+/* The arbitration classes of a pressure handler (ADDENDUM-arbitration.md 2): when several clients want pages at once, one pass
+ * calls every handler of the cache class, then the background class, then the foreground class, then the render-server class;
+ * inside a class, the order of registration. Who belongs where:
+ *   CACHE         what a client may lose without noticing: a video session's decayed arena backing (PianoVideo), the GPU's
+ *                 Volatile BOs (PianoA830).
+ *   BACKGROUND    what a background client holds while it waits: hidden GPU connections' parked-eligible BOs (PianoA830), the
+ *                 camera's idle frame backing (PianoCamera); the wallpaper decode parks on its still by itself.
+ *   FOREGROUND    a live client's own caches only: nothing a working client is using. The class register(fn, ref) means.
+ *   RENDER_SERVER WindowServer's GPU connection, after every other handler whatever its activity (PianoA830).
+ * A handler runs on the kernel's pressure thread with no VM lock held: it takes its own locks by try-lock only, never waits for a
+ * lock a thread wiring memory may hold, and never frees backing its hardware is writing. */
+#define PIANO_VM_PRESSURE_CLASS_CACHE         0u
+#define PIANO_VM_PRESSURE_CLASS_BACKGROUND    1u
+#define PIANO_VM_PRESSURE_CLASS_FOREGROUND    2u
+#define PIANO_VM_PRESSURE_CLASS_RENDER_SERVER 3u
+#define PIANO_VM_PRESSURE_CLASS_COUNT         4u   /* the first value that is no class */
 
 #ifdef __cplusplus
 }
@@ -293,7 +313,8 @@ extern "C" {
 bool piano_ram_page_managed(ppnum_t pn);
 #if defined(KERNEL)
 typedef void (*piano_vm_pressure_fn)(void *ref, uint32_t reasons, uint32_t level);
-kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);
+kern_return_t piano_vm_pressure_register_class(piano_vm_pressure_fn fn, void *ref, uint32_t cls);   /* cls: PIANO_VM_PRESSURE_CLASS_*; an unknown class is KERN_INVALID_ARGUMENT */
+kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);                     /* the foreground class */
 kern_return_t piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref);
 #endif
 }
