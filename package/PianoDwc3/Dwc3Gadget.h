@@ -1209,10 +1209,10 @@ private:
   {
     const volatile uint8_t *d = h->dma() + Layout::kEp0;
     if (outPort == int(kNetSlot)) {
-      // SET_NTB_INPUT_SIZE: the largest NTB the host takes, within what the spec allows and this side's buffer.
+      // SET_NTB_INPUT_SIZE: zero and undersized values select dwNtbInMaxSize (6.2.7); oversized values are capped there.
       if (outRequest == ncm::SET_NTB_INPUT_SIZE && got >= 4) {
         const uint32_t size = uint32_t(d[0]) | uint32_t(d[1]) << 8 | uint32_t(d[2]) << 16 | uint32_t(d[3]) << 24;
-        netStats.ntbInSize = size < ncm::kNtbMinIn ? ncm::kNtbMinIn : size > ncm::kNtbMax ? ncm::kNtbMax : size;
+        netStats.ntbInSize = size < ncm::kNtbMinIn ? ncm::kNtbMax : size > ncm::kNtbMax ? ncm::kNtbMax : size;
       }
       outPort = -1;   // SET_MAX_DATAGRAM_SIZE, SET_NET_ADDRESS, the multicast filters: taken, not applied
       return;

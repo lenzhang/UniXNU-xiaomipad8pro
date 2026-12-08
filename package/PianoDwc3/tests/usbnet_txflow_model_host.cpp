@@ -5,7 +5,6 @@
 #include "UsbHandoff.h"
 #include "UsbSleep.h"
 
-#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <limits>
@@ -338,12 +337,14 @@ static void framing()
 
   Session s;
   s.enumerate();
-  for (uint32_t requested : {std::numeric_limits<uint32_t>::max(), kNtbMinIn + 1, 0u}) {
+  // Zero selects dwNtbInMaxSize; leave the minimum selected for the three-block check below.
+  for (uint32_t requested : {0u, std::numeric_limits<uint32_t>::max(), kNtbMinIn + 1, kNtbMinIn}) {
     std::string arg(4, '\0');
     wr32(bytes(arg), requested);
     s.control(0x21, SET_NTB_INPUT_SIZE, 0, Session::comm, 4, arg);
     const auto reply = s.control(0xa1, GET_NTB_INPUT_SIZE, 0, Session::comm, 4);
-    CHECK(reply.size() == 4 && rd32(bytes(reply)) == std::clamp(requested, kNtbMinIn, kNtbMax));
+    const uint32_t kept = requested < kNtbMinIn || requested > kNtbMax ? kNtbMax : requested;
+    CHECK(reply.size() == 4 && rd32(bytes(reply)) == kept);
   }
   for (uint16_t requested : {uint16_t(1), std::numeric_limits<uint16_t>::max()}) {
     std::string arg(2, '\0');
