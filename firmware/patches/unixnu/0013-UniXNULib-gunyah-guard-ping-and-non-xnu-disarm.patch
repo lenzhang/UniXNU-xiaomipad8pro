@@ -1,0 +1,44 @@
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -12,6 +12,7 @@
+ **/
+ 
+ #include "Internal.h"
++#include "piano_gh_wdt.h"
+ #include "PianoPicker/piano_tools_logic.h"
+ #include "PianoPicker/pogo_uefi_platform.h"
+ #include "PianoPicker/uefi_picker_disk_detect.h"
+@@ -756,6 +757,10 @@
+       LastShownSecond = Second;
+     }
+ 
++    // The menu tick loop is alive: progress point for the FD's pre-XNU
++    // guard (the tick timer belongs to this loop, not to the guard).
++    PianoGhWdtPing ();
++
+     Status = gBS->WaitForEvent (EventCount, Events, &Signaled);
+     if (EFI_ERROR (Status)) {
+       break;
+--- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -7,6 +7,7 @@
+ 
+ #include <Uefi.h>
+ #include "piano_fw_halt.h"
++#include "piano_gh_wdt.h"
+ #include "Internal.h"
+ 
+ #include <Guid/Fdt.h>
+@@ -268,7 +269,12 @@
+   UniXNULog ("boot: starting %s", Entry->Path);
+   ExitData     = NULL;
+   ExitDataSize = 0;
++  // Leaving the pre-XNU window: Linux, Windows or an EFI app/tool now owns
++  // the machine, so the FD's guard disarms and puts the restart reason back
++  // to normal. It re-arms if the image returns to the picker.
++  PianoGhWdtDisarm ();
+   Status       = gBS->StartImage (Image, &ExitDataSize, &ExitData);
++  PianoGhWdtArm ();
+   UniXNULog ("boot: %s returned %r", Entry->Path, Status);
+   if (ExitData != NULL) {
+     FreePool (ExitData);
