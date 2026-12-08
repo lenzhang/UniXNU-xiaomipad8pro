@@ -773,7 +773,7 @@ index 963e266..c39805c 100644
    if (Request->Ramdisk != NULL) {
      if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
      else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
-@@ -1074,15 +1188,15 @@ Boot (
+@@ -1074,15 +1188,26 @@ Boot (
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
    Root->Close (Root); Root = NULL;
@@ -785,6 +785,17 @@ index 963e266..c39805c 100644
 -    Print (L"DARWINBOOT: extra-ram stage 3: inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount);
 +    Print (L"DARWINBOOT: memory-plan inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount);
    }
++  // The last line before the hand-off (held 3 s for a camera frame): what XNU receives and how it is entered.
++  {
++    BOOLEAN L0 = Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0);
++    UINTN   Low = L0 ? Plan.low_count : 0;
++    Print (L"DARWINBOOT: hand-off L%u va 0x%lx pa 0x%lx window 0x%lx entry 0x%lx outside %u runs %lu MiB first 0x%lx+0x%lx "
++           L"last 0x%lx+0x%lx enter %a\n",
++           Memory.Present ? Plan.level : 2, VirtualBase, Address, (UINT64)WindowSize, Address + Kernel.Entry - VirtualBase,
++           (UINT32)Low, L0 ? (Plan.outside_bytes >> 20) : 0, Low ? Plan.low[0].base : 0, Low ? Plan.low[0].size : 0,
++           Low ? Plan.low[Low - 1].base : 0, Low ? Plan.low[Low - 1].size : 0, Low ? "extra" : "plain");
++    gBS->Stall (3000000);
++  }
    Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
    if (EFI_ERROR (Status)) { goto Fail; }
    DEBUG ((DEBUG_INFO, "DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
@@ -793,7 +804,7 @@ index 963e266..c39805c 100644
    DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
            Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));
    DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\n", CommandLine));
-@@ -1095,14 +1209,14 @@ Boot (
+@@ -1095,14 +1220,14 @@ Boot (
    //
    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
    DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
@@ -813,7 +824,7 @@ index 963e266..c39805c 100644
    DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
    DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
-@@ -1117,19 +1231,19 @@ Boot (
+@@ -1117,19 +1242,19 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
@@ -843,7 +854,7 @@ index 963e266..c39805c 100644
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-@@ -1145,10 +1259,13 @@ Fail:
+@@ -1145,10 +1270,13 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
