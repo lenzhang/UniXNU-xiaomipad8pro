@@ -163,4 +163,12 @@ inline bool WifiBootPower::setPower(WifiUserControl &owner, bool on) const
   owner.setPower(on);
   return true;
 }
+// The VM pressure call's decision (k27 0136, the background class; PianoWifi.cpp pressureWindow): the radio's DMA
+// window goes back early through the ladder's own hard-off path, and only for a radio the user has parked —
+// soft-parked, chip powered, station gone: the link does not need the window. A live link, a stop in progress or
+// a radio the user turned back on does nothing (the ON path powers down by itself, as today).
+inline bool pressureReleaseWanted(const WifiUserControl &user, bool softParked, bool radioStopped)
+{
+  return softParked && !radioStopped && user.radioStop();
+}
 }

@@ -382,6 +382,28 @@ static void budgetAfterManualReconnect()
   CHECK(!idleRearm(17000) && !request.canStart(17000));   // and stops at three, as it must
 }
 
+// The VM pressure call's decision (k27 0136, the background class; PianoWifi.cpp pressureWindow, whose request the
+// ladder's user-parked wait answers with the existing hard-off): the radio's DMA window goes back early only for a
+// parked radio — soft-parked with the user's radio off. A live link, a stop in progress, a hard-off (nothing wired
+// any more) or the user's ON does nothing: the ON path powers the chip down by itself, as today.
+static void pressureRelease()
+{
+  WifiUserControl u;
+  CHECK(!pressureReleaseWanted(u, true, false));   // radio ON: the link needs the window whatever the park state
+  CHECK(!pressureReleaseWanted(u, false, false));
+  const uint32_t off = u.setPower(false);
+  CHECK(pressureReleaseWanted(u, true, false));    // user off, soft-parked, chip powered: the window can go now
+  CHECK(!pressureReleaseWanted(u, true, true));    // a stop in progress: the ladder's teardown owns the window
+  CHECK(!pressureReleaseWanted(u, false, false));  // hard-off already: nothing wired left to release
+  u.radioOff(off);
+  CHECK(pressureReleaseWanted(u, true, false));    // the OFF acknowledged, chip still powered: still releasable
+  u.setPower(true);
+  CHECK(!pressureReleaseWanted(u, true, false));   // the user's ON: the ON path powers down by itself
+  const uint32_t cycle = u.setPower(false);
+  CHECK(cycle != off && pressureReleaseWanted(u, true, false));   // a physical cycle pending: parked, still releasable
+  (void)cycle;
+}
+
 int main()
 {
   radioCycles();
@@ -389,6 +411,7 @@ int main()
   sleepDuringPowerCycle();
   menuRearm();
   budgetAfterManualReconnect();
+  pressureRelease();
   WifiUserControl u;
   CHECK(u.allowed(u.read()));
   // Sleep preparation can disconnect without changing logical radio power.

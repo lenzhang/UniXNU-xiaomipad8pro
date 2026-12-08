@@ -87,6 +87,7 @@
 #include <PianoAdspContract.h>
 #include <PianoPowerContract.h>
 #include <PianoRpmhIrqOnly.h>
+#include <PianoRam.h>   // the memory KPI: piano_vm_pressure_register_class (k27 0136, the pressure calls by arbitration class)
 #include <sys/sysctl.h>
 #include <sys/kauth.h>
 #include <sys/errno.h>
@@ -8035,6 +8036,7 @@ void releaseDmaWindow();
 // rails' owner bit given back while this driver holds them, and the link's state renewed (stopRadio's teardown looks at it:
 // nothing may reach the endpoint's registers any more).
 bool gSoftParked;   // piano-wifi-softoff: the user's radio off left the chip powered (WLAN_EN high); chipDown ends it
+uint32_t gPressureRelease;   // k27 0136 pressure call asking for a parked radio's window; the ladder's wait answers it
 bool chipDown(IOService *owner, PowerState &power, const Options &opt, bool releaseForSleep = false)
 {
   __atomic_store_n(&gRadioUsable, 0u, __ATOMIC_SEQ_CST);
@@ -8100,6 +8102,18 @@ void softOff(unsigned how)
     note("wifi-softoff: the firmware is already OFF");
   }
   gSoftParked = true;
+}
+
+// The VM pressure call (k27 0136, the background class; ADDENDUM-arbitration.md 2): it frees nothing itself — the
+// radio's teardown belongs to the ladder and the power paths, and freeing under a live DMA is never allowed. It
+// only notes the request (gPressureRelease) for the ladder's user-parked wait, which runs the existing hard-off
+// there; a live join needs the window, so the call does nothing (WifiUserControl.h: pressureReleaseWanted).
+void pressureWindow(void *ref, uint32_t reasons, uint32_t level)
+{
+  (void)ref; (void)reasons; (void)level;
+  if (pressureReleaseWanted(gUserControl, __atomic_load_n(&gSoftParked, __ATOMIC_ACQUIRE),
+                            __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)))
+    __atomic_store_n(&gPressureRelease, 1u, __ATOMIC_RELEASE);
 }
 
 void finishRadioStop(IOService *owner)
@@ -9255,6 +9269,11 @@ bool PianoWifi::start(IOService *provider)
   }
   // Registered so that a lookup by class finds it: PianoWifiEthernet copies the scan list and the virtual device's address from
   // this driver's properties (boot 10a: unregistered, it found nothing and kept its own default address).
+  // The VM pressure call (k27 0136, the background class) for the published service's boot lifetime: from level 2 on
+  // something is powered and the window may be held; the call does nothing until the ladder waits with a parked radio.
+  if (gArgs.level >= 2 &&
+      piano_vm_pressure_register_class(pressureWindow, nullptr, PIANO_VM_PRESSURE_CLASS_BACKGROUND) != KERN_SUCCESS)
+    note("the VM pressure call could not be registered; a parked radio's DMA window stays wired until the radio comes back");
   registerService();
   __atomic_store_n(&fLadderReady, true, __ATOMIC_RELEASE);
   return true;
@@ -9975,6 +9994,14 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
         }
         userRestart = true;
         break;
+      }
+      // k27 0136 pressure (the background class): the user's parked radio does not need the DMA window while it
+      // waits — run the same hard-off the ON path would, so a thread wiring memory can have the pages now. A
+      // refused power-down keeps the request for the next poll; the user turning the radio back on answers it anyway.
+      if (__atomic_exchange_n(&gPressureRelease, 0u, __ATOMIC_ACQ_REL) && chipCleanupNeeded() && !chipDown(this, power, opt)) {
+        __atomic_store_n(&gPressureRelease, 1u, __ATOMIC_RELEASE);
+        IOSleep(50);
+        continue;
       }
       gMsixWake.wait(seen, pianodark::backoffMs(20, wifiDark(), pianodark::kWifiRestartMs));
       continue;
