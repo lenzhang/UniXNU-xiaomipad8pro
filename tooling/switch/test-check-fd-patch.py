@@ -88,5 +88,32 @@ class FdMarkers(unittest.TestCase):
                     self.assertNotIn(line, out)
 
 
+class CarveoutRow(unittest.TestCase):
+    """The PIL_Reserved guard: no patch under firmware/patches/ may turn the remote-processor carve-out
+    (ADSP/modem/cdsp, TZ XPU-protected from the AP during UEFI) into SYS_MEM or a cacheable attribute —
+    WP2's rewrite parked both ram FDs in the ABL gray before the picker."""
+
+    def guard(self, body):
+        with tempfile.TemporaryDirectory(prefix='carveout-') as scratch:
+            d = Path(scratch)
+            (d / 'darwinboot').mkdir()
+            (d / 'darwinboot' / 'x.patch').write_text(body)
+            return check_fd_patch.carveout_guard(d)
+
+    def test_a_boot_services_rewrite_is_caught(self):
+        bad = self.guard(
+            '-  {"PIL_Reserved", 0x89E00000, 0x19700000, AddMem, 5, 0x400, 0, UNCACHED_UNBUFFERED_XN},\n'
+            '+  {"PIL_Reserved", 0x89E00000, 0x19700000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},\n')
+        self.assertEqual(bad, ['darwinboot/x.patch: {"PIL_Reserved", 0x89E00000, 0x19700000, '
+                               'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},'])
+
+    def test_the_design_row_is_not_flagged(self):
+        self.assertEqual(self.guard(
+            '+  {"PIL_Reserved", 0x89E00000, 0x19700000, AddMem, 5, 0x400, 0, UNCACHED_UNBUFFERED_XN},\n'), [])
+
+    def test_the_real_patch_set_keeps_the_row(self):
+        self.assertEqual(check_fd_patch.carveout_guard(check_fd_patch.R / 'firmware/patches'), [])
+
+
 if __name__ == '__main__':
     unittest.main()

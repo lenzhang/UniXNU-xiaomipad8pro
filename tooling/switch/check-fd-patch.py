@@ -14,6 +14,22 @@ LZMA_GUID = uuid.UUID('ee4e5898-3914-4259-9d6e-dc7bd79403cf').bytes_le
 # DarwinBoot read /chosen/piano-extra-ram and the piano-extra-ram-stage argument; 0006 deletes both ("legacy pool is ignored,
 # never published"), so an FD with it has no `piano-extra-ram` string and one before it has no plan marker.
 MEMORY_PLAN_MARKER = 'memory-plan L%u'.encode('utf-16le')
+# PIL_Reserved (0x89E00000, 406 MiB) holds the remote-processor carve-outs — ADSP runs charging during UEFI, modem/cdsp
+# images are loaded there by XBL/PIL — and TZ XPU-protects that range from the AP. The design row (rtype 5, attr 0x400,
+# UNCACHED_UNBUFFERED_XN, not system memory) must stay: a cacheable carve-out handed to the DXE allocator faults the bus
+# before the picker draws (WP2's rewrite parked both ram FDs in the ABL gray). No patch may turn it into SYS_MEM or a
+# cacheable attribute; reclaim of PIL holes happens post-EBS per hole, never as an FD row type.
+CARVEOUT_ROW = 'PIL_Reserved'
+
+
+def carveout_guard(patches_dir):
+    """The patches under patches_dir that turn the remote-processor carve-out row into SYS_MEM or a cacheable attribute."""
+    offenders = []
+    for patch in sorted(patches_dir.rglob('*.patch')):
+        for line in patch.read_text(errors='replace').splitlines():
+            if line[:1] == '+' and CARVEOUT_ROW in line and ('SYS_MEM' in line or 'WRITE_BACK' in line):
+                offenders.append('%s: %s' % (patch.relative_to(patches_dir), line[1:].strip()))
+    return offenders
 
 
 def piano_firmware_volume(fd):
@@ -149,6 +165,9 @@ def main():
                  for tok in ('EVT_TIMER', 'SetTimer (')),
          'no periodic timer-event ping: the guard adds no timer of its own'),
     ])
+    offenders = carveout_guard(R / 'firmware/patches')
+    checks.append((not offenders, 'no patch turns the PIL_Reserved remote-processor carve-out into SYS_MEM or cacheable'
+                   + (' (%s)' % '; '.join(offenders) if offenders else '')))
     if args.fd:
         try:
             volume = piano_firmware_volume(args.fd.read_bytes())
