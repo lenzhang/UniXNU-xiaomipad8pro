@@ -61,6 +61,12 @@ volatile int32_t piano_dpu_stage = 0;
 extern volatile uint32_t sm8750_gcc_vote_owner;
 }
 
+// The one definition of DpuHw.h's hooks (extern under KERNEL); bound once at start, read by DpuFlip.cpp's SMMU gate too.
+namespace pianodpu {
+PageManaged pageManagedHook = nullptr;
+DramTop dramTopHook = nullptr;
+}
+
 namespace {
 
 // The probed DRAM top for DpuHw.h's gate hook, bound in start() below.

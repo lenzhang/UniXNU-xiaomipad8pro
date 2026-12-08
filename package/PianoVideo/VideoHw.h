@@ -273,12 +273,20 @@ constexpr uint32_t kRemoteStateSuspend = 0, kRemoteStateResume = 1; // iris_set_
 // 0x9ee00000 (an adopted page of region0), and a page of video@9c300000 may not. The stream's bank translates (VideoSmmu.h), so
 // any PA below the bank's output size works; the CPU view is the same one the arena has always had.
 // The kext binds pianoram::pageManaged once at start (PianoVideo.cpp); a host test binds a model of a unit.
-using PageManaged = bool (*)(uint64_t pa);
-inline PageManaged pageManagedHook = nullptr;
-inline bool arenaPagePa(uint64_t pa) { return !(pa & 4095) && pageManagedHook && pageManagedHook(pa); }
 // The probed DRAM top (gDramBase + gDramSize), for the SMMU output-size gates; bound the same way (0 until then: every gate refuses).
+// Shared between translation units: in the kext (-fapple-kext) an `inline` variable is NOT merged at link time, every TU would keep a
+// private copy, so the kext declares the hooks extern and PianoVideo.cpp defines them once (tooling/k27/check-kext-header-linkage.py);
+// the host models link normally and keep the inline variables.
+using PageManaged = bool (*)(uint64_t pa);
 using DramTop = uint64_t (*)();
+#ifdef KERNEL
+extern PageManaged pageManagedHook;
+extern DramTop dramTopHook;
+#else
+inline PageManaged pageManagedHook = nullptr;
 inline DramTop dramTopHook = nullptr;
+#endif
+inline bool arenaPagePa(uint64_t pa) { return !(pa & 4095) && pageManagedHook && pageManagedHook(pa); }
 inline uint64_t dramTop() { return dramTopHook ? dramTopHook() : 0; }
 constexpr uint32_t kIovaBase = 0x80000000u;
 constexpr uint32_t kQueueTableBytes = 456;                          // 288 + 3 x 56

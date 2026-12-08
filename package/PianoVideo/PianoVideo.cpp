@@ -115,6 +115,12 @@ extern volatile uint32_t piano_video_au_4m;   // vt/PianoVideoVTHost.cpp; boot p
 volatile uint32_t piano_video_enc_10bit = 1;
 }
 
+// The one definition of VideoHw.h's hooks (extern under KERNEL); bound once at start (below), read through VideoHw.h by every TU.
+namespace pianovideo {
+PageManaged pageManagedHook = nullptr;
+DramTop dramTopHook = nullptr;
+}
+
 namespace {
 
 struct Args {
