@@ -58,7 +58,7 @@
  STATIC
  VOID
  DummyNotify (
-@@ -124,13 +133,29 @@
+@@ -124,13 +133,35 @@
  EFI_DEVICE_PATH_PROTOCOL**
  EFIAPI
  DeviceBootManagerAfterConsole ()
@@ -78,8 +78,14 @@
 +         Guarded ? L"armed (bite 32000 ms)" : L"not available");
 +  DEBUG ((DEBUG_ERROR, "piano-guard: %a\n", Guarded ? "armed" : "not available"));
 +#ifdef PIANO_FD_GUARD_TEST_HANG
-+  CpuDeadLoop ();   // test-only build define (never in the shipped patch set):
-+                    // the guard is armed, nothing pings, the bite returns to ABL
++  // Test-only build define (never in the shipped patch set): with the guard
++  // armed, stop here without a ping so the bite must return to ABL fastboot;
++  // if the hypervisor refused the arm, boot on (a dead loop would park).
++  if (Guarded) {
++    Print (L"piano-guard: TEST HANG: dead loop, the bite returns to ABL fastboot\n");
++    CpuDeadLoop ();
++  }
++  Print (L"piano-guard: TEST HANG skipped: not armed, booting on\n");
 +#endif
 +
    // Create SD Card Init Event
