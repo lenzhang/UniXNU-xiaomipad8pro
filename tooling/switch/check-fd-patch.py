@@ -98,7 +98,7 @@ def main():
     # bootloader, pings only at progress points, and disarms on every non-XNU handoff.
     guard_piano_patch = (R / 'firmware/patches/0009-pianoPkg-pre-xnu-gunyah-guard.patch').read_text()
     guard_unixnu_patch = (R / 'firmware/patches/unixnu/0013-UniXNULib-gunyah-guard-ping-and-non-xnu-disarm.patch').read_text()
-    guard_darwinboot_patch = (R / 'firmware/patches/darwinboot/0006-DarwinBoot-gunyah-guard-stage-pings-and-args-gated-disarm.patch').read_text()
+    guard_darwinboot_patch = (R / 'firmware/patches/darwinboot/0007-DarwinBoot-gunyah-guard-stage-pings-and-args-gated-disarm.patch').read_text()
     gh_wdt = (R / 'firmware/bootmenu/piano_gh_wdt.h').read_text()
     glue = (R / 'firmware/bootmenu/uefi_picker_glue.c').read_text()
     sec = guard_darwinboot_patch.split('+++ b/DarwinBootPkg/Driver/piano_gh_wdt.h', 1)[1].split('\n', 1)[1]
