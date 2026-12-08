@@ -33,6 +33,14 @@ struct Registers {
   constexpr bool operator==(const Registers &) const = default;
 };
 
+// One word of a program by its register offset (0 for an offset outside kRegisters).
+constexpr uint32_t value(const Registers &r, uint32_t offset)
+{
+  for (unsigned i = 0; i < kRegisterCount; ++i)
+    if (kRegisters[i] == offset) return r.value[i];
+  return 0;
+}
+
 struct Snapshot {
   bool active = false;
   uint32_t stride = 0;

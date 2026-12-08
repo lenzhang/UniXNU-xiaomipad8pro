@@ -311,7 +311,11 @@ class Flipper {
   uint64_t latchCoarseSleeps = 0, latchFineSleeps = 0, latchCoarseOvershoots = 0;
   bool cursorDisplayOn = true, cursorStaged = false;
   overlay::CursorTarget cursorShown;
-  overlay::Plan cursorBase;
+  overlay::Plan cursorBase, cursorBaseBgra;
+  struct YuvBase {
+    bool on = false;
+    scaler::YuvProgram pipe[2];
+  } yuvBase;
   smmu::Slot cursorSlots[smmu::kCursorSlots];
   struct MixerBlank {
     uint64_t source, border;
@@ -699,6 +703,7 @@ class Flipper {
       return false;
     }
     if (path.ctl == 0 && path.count == 2 && !cfg.flush) {
+      yuvBase = {};
       cursorBase = overlay::makePlan({true, overlay::kCursorStage});
       // Preserve the firmware's opaque boot-plane blend words. The direct
       // scanout model's generated blend words are for a different handoff.
@@ -1183,6 +1188,33 @@ class Flipper {
 
   using CursorResult = PianoDpuCursorResult;
 
+  // The fullscreen-video base (docs/drivers/dpu.md, "YUV base plane, increment 1"): the plan the flip staged (overlay::makeVideoPlan, the
+  // desktop's VIG0+VIG1 at the cursor-compatible stage) and the YUV program written to each base pipe. The route check then compares the
+  // base pipes against these words, the format/unpack/op-mode/CSC/scaler the video needs, not the surveyed BGRA ones, so the DMA4 cursor
+  // keeps working over a video; every other check (crossbar, stages, CTL, SMMU, bond) is unchanged and a foreign pipe in any stage still
+  // refuses. False (nothing changed) when no route plan was surveyed, or the plan is not a video plan at the surveyed base stage.
+  bool stageYuvBase(const overlay::Plan &plan, const scaler::YuvProgram (&program)[2])
+  {
+    if (!cursorBase.ok || yuvBase.on || !plan.ok || !plan.yuv || plan.baseStage != overlay::kCursorStage) return false;
+    cursorBaseBgra = cursorBase;
+    cursorBase = plan;
+    for (unsigned side = 0; side < 2; ++side) {
+      // Keep the firmware's opaque blend words, as setup() does for the BGRA base.
+      auto &stage = cursorBase.lm[side].fg[overlay::kCursorStage - 1];
+      stage.op = cursorBaseBgra.lm[side].fg[overlay::kCursorStage - 1].op;
+      stage.constAlpha = cursorBaseBgra.lm[side].fg[overlay::kCursorStage - 1].constAlpha;
+      yuvBase.pipe[side] = program[side];
+    }
+    yuvBase.on = true;
+    return true;
+  }
+  void clearYuvBase()
+  {
+    if (!yuvBase.on) return;
+    cursorBase = cursorBaseBgra;
+    yuvBase = {};
+  }
+
   // The route the cursor plane needs (docs/drivers/dpu.md section 4.2.6): the boot path's crossbar exactly as the plan has it, so
   // that a quarantining flush puts back what was there. Two checks compare what DMA4 needs rather than the boot's words: a VIG
   // QSEED3 scaler left on at 1:1 (source and output one size, unity phase steps) passes the VIG pixels unchanged and DMA4 is
@@ -1231,7 +1263,14 @@ class Flipper {
       if (p.pipe != side) return fail(C::pipeIndex, side, unsigned(p.pipe), side);
       if (p.offset[0]) return fail(C::pipeOffset, side, p.offset[0], 0);
       if (p.multirect) return fail(C::pipeMultirect, side, 1, 0);
-      if (hw.rd(b + scaler::kMode) & scaler::kEnabled) {
+      const auto &yuv = yuvBase.pipe[side];
+      if (yuvBase.on) {
+        // The video's scaler program, word for word: mode, luma and chroma phase steps.
+        for (const uint32_t reg : {scaler::kMode, scaler::kStepX, scaler::kStepY, scaler::kBlock + 0x18, scaler::kBlock + 0x1c}) {
+          const uint32_t got = hw.rd(b + reg), want = scaler::value(yuv.scaler, reg);
+          if (got != want) return fail(C::pipeQseed, side, got, want);
+        }
+      } else if (hw.rd(b + scaler::kMode) & scaler::kEnabled) {
         // The firmware's scaler at 1:1: the size it takes is the size it gives, in unit steps.
         const uint32_t src = hw.rd(b + kSrcSize), out = hw.rd(b + kOutSize);
         if (src != out) return fail(C::pipeQseed, side, src, out);
@@ -1243,11 +1282,18 @@ class Flipper {
       if (addr != current.base) return fail(C::pipeAddr, side, addr, current.base);
       const uint32_t stride = hw.rd(b + kYStride0) & 0xffffu;
       if (stride != current.stride) return fail(C::pipeStride, side, stride, current.stride);
+      const uint32_t wantUnpack = yuvBase.on ? yuv.unpack : p.unpack;
       const uint32_t unpack = hw.rd(b + kUnpack);
-      if (unpack != p.unpack) return fail(C::pipeUnpack, side, unpack, p.unpack);
+      if (unpack != wantUnpack) return fail(C::pipeUnpack, side, unpack, wantUnpack);
+      const uint32_t wantOp = yuvBase.on ? scaler::value(yuv.scaler, kOpMode) : p.opMode;
       const uint32_t opMode = hw.rd(b + kOpMode);
-      if (opMode != p.opMode) return fail(C::pipeOpMode, side, opMode, p.opMode);
-      const uint32_t format = hw.rd(b + kSrcFormat), wanted = p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0u);
+      if (opMode != wantOp) return fail(C::pipeOpMode, side, opMode, wantOp);
+      if (yuvBase.on) {   // the colour conversion is on, with the matrix the video staged
+        const uint32_t csc = hw.rd(b + scaler::kCscOpMode);
+        if (csc != yuv.csc[0]) return fail(C::pipeOpMode, side, csc, yuv.csc[0]);
+      }
+      const uint32_t format = hw.rd(b + kSrcFormat);
+      const uint32_t wanted = yuvBase.on ? yuv.format : p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0u);
       if (format != wanted) return fail(C::pipeFormat, side, format, wanted);
     }
     return overlay::matchesSingleBase(base, unsigned(path.ctl), [&](uint64_t pa) { return hw.rd(pa); }, 0, overlay::kCursorFetch,
