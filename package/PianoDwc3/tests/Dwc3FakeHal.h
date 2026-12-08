@@ -18,7 +18,7 @@ struct FakeHal {
   std::map<uint32_t, uint32_t> regs;
   std::vector<uint8_t> mem = std::vector<uint8_t>(Layout::kBytes);
   const uint64_t base = 0x8c1230000ull;
-  struct Cmd { unsigned phys; uint32_t command, p0, p1, p2; };
+  struct Cmd { unsigned phys; uint32_t command, p0, p1, p2; uint32_t word; };   // word: DEPCMD as written (command, flags, parameter)
   std::vector<Cmd> cmds;
   struct EpModel { bool active, stalled; uint64_t trb; };
   EpModel eps[32] = {};
@@ -31,6 +31,7 @@ struct FakeHal {
   unsigned rejectEndPhys = 32, rejectNextStartPhys = 32;
   unsigned rejectStartCount = 1, timeoutNextStartPhys = 32;
   bool quiet = true;
+  unsigned notes = 0;   // notes taken, printed or not
 
   FakeHal() { regs[GCTL] = 0x00102004; }   // the core's reset value on piano (C7, after USB30_PRIM_BCR): the device role
   uint32_t rd(uint32_t off)
@@ -66,7 +67,7 @@ struct FakeHal {
   void command(unsigned phys, uint32_t v)
   {
     const uint32_t b = depcmdBase(phys);
-    Cmd c{phys, v & 0xf, regs[b + 8], regs[b + 4], regs[b + 0]};
+    Cmd c{phys, v & 0xf, regs[b + 8], regs[b + 4], regs[b + 0], v};
     cmds.push_back(c);
     if (fsm && (stuck || (c.command == CMD_ENDTRANSFER && !held.empty()))) {   // not taken: CMDACT stays set
       stuck = true;
@@ -178,6 +179,7 @@ struct FakeHal {
   void netLink(bool up, uint32_t bps) { linkUp = up; linkBps = bps; ++linkEvents; }
   void note(const char *fmt, ...)
   {
+    ++notes;
     if (quiet) return;
     va_list ap;
     va_start(ap, fmt);

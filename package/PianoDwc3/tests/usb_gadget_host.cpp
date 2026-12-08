@@ -714,6 +714,7 @@ static void scenario(unsigned P, bool net, bool quiet)
     CHECK(c1.size() == 9 + 66 && uint8_t(c1[4]) == 2 && fnv(c1) == goldenConfig(1, true, 2));
   }
   CHECK(g.stats.cmdErrors == 0 && g.stats.cmdTimeouts == 0 && g.stats.startErrors == 0);
+  CHECK(g.stats.netInTimeouts == 0);   // a host that reads each NTB in time never meets the NTB IN watchdog
   std::printf("%u ports%s: %u events, %u setups, %u stalls, %llu bytes in, %llu out", P, net ? " + network" : "", g.stats.events,
               g.stats.setups, g.stats.stalls, (unsigned long long)g.stats.inBytes, (unsigned long long)g.stats.outBytes);
   if (net)
@@ -1474,6 +1475,168 @@ static void suspendedNotConfigured(unsigned state)
   }
 }
 
+// An NTB IN transfer the host never completes on a live link (pad2, REA-tx-after-busreset.md: after the Mac's port reset and its
+// re-select of alternate 1 its NCM poller stopped reading bulk IN; the armed transfer never completed, netPump returned on its busy
+// flag forever and TX idled, with the frame queue's stall/restart, while RX went on). (a) not before Gadget::kNetInStuckUs after the
+// arm, then END TRANSFER|FORCERM on the NTB IN endpoint and the next NTB armed in the same pass; the host reads again with the
+// sequence uninterrupted, RX (OUT) untouched, no wedge, a completion the core still owes for the ended transfer ignored; (b) the
+// watch begins at each arm; (c) a suspended link (U3, early suspend) never fires: the armed NTB completes at resume as it was, and
+// the watch starts over there; (d) END TRANSFER refused: wedged once, nothing on top of it, the controller recovery; (e) a host that
+// never reads again: a note for each of the first fires, then a rare one.
+static void stuckNtbIn()
+{
+  const uint64_t kStuck = G::kNetInStuckUs;
+  // The USB thread passes every 20 ms on this link, so time goes in steps below G::kNetInPauseUs: a longer pause of the pump (a
+  // sleep, the link suspended) starts the watch over.
+  auto elapse = [&](FakeHal &h, G &g, uint64_t us) {
+    while (us) {
+      const uint64_t d = us > G::kNetInPauseUs / 2 ? G::kNetInPauseUs / 2 : us;
+      us -= d;
+      h.now += d;
+      step(g);
+    }
+  };
+  auto fresh = [&](FakeHal &h, G &g) {
+    g.bind(&h, kPorts, kProduct, 0, true);
+    h.regs[DSTS] = DSTS_DEVCTRLHLT;
+    CHECK(g.init() && g.run(10));
+    attachComposite(h, g);
+    for (unsigned i = 0; i < 2; ++i) {   // the two notifications of the alternate setting, read
+      CHECK(h.eps[kNetNotifyPhys].active);
+      h.complete(kNetNotifyPhys);
+      step(g);
+    }
+    CHECK(!h.eps[kNetNotifyPhys].active && !h.eps[kNetInPhys].active && h.eps[kNetOutPhys].active);
+  };
+  auto readIn = [&](FakeHal &h, G &g, std::vector<std::string> frames, unsigned sequence) {
+    CHECK(h.eps[kNetInPhys].active);
+    std::vector<std::string> got;
+    unsigned seq = 99;
+    bool zlp = true;
+    const std::string block = h.complete(kNetInPhys, std::string(), &zlp);
+    step(g);
+    CHECK(deviceNtb(block, got, &seq) && got == frames && seq == sequence && !zlp);
+  };
+  // (a) the watchdog, and what it leaves.
+  {
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    const unsigned ends = h.count(CMD_ENDTRANSFER, kNetInPhys), starts = h.count(CMD_STARTTRANSFER, kNetInPhys), stale = g.stats.stale;
+    h.netTx.push_back(bytes(484, 60));   // a block ending on a packet boundary: a chained zero-length packet
+    step(g);
+    CHECK(h.eps[kNetInPhys].active && g.netStats.txNtbs == 1);
+    h.netTx.push_back(bytes(80, 61));   // the host stops reading bulk IN; frames keep coming
+    elapse(h, g, kStuck - 1);
+    CHECK(h.eps[kNetInPhys].active && g.stats.netInTimeouts == 0 && h.count(CMD_ENDTRANSFER, kNetInPhys) == ends);
+    elapse(h, g, 1);
+    CHECK(g.stats.netInTimeouts == 1 && h.count(CMD_ENDTRANSFER, kNetInPhys) == ends + 1 && !g.wedged());
+    const FakeHal::Cmd *e = h.last(CMD_ENDTRANSFER, kNetInPhys);   // END TRANSFER with FORCERM, for the transfer's own resource
+    CHECK(e && (e->word & 0xffff0fffu) == (CMD_ENDTRANSFER | DEPCMD_FORCERM | DEPCMD_CMDACT | depcmdParam(kNetInPhys + 1)));
+    CHECK(e && !e->p0 && !e->p1 && !e->p2);
+    CHECK(h.eps[kNetInPhys].active && h.count(CMD_STARTTRANSFER, kNetInPhys) == starts + 2);   // the next NTB, in the same pass
+    // RX untouched: the OUT transfer queued before is still the one in flight, and a block from the host is delivered.
+    CHECK(h.eps[kNetOutPhys].active && h.count(CMD_ENDTRANSFER, kNetOutPhys) == 0);
+    h.complete(kNetOutPhys, hostNtb({bytes(64, 62)}, 0));
+    step(g);
+    CHECK(h.netRx.size() == 1 && h.netRx[0] == bytes(64, 62) && h.eps[kNetOutPhys].active);
+    // A completion the core still owes for the ended transfer changes nothing for the new one.
+    h.epEvent(kNetInPhys, EPT_XFER_COMPLETE);
+    step(g);
+    CHECK(g.stats.stale == stale + 1 && h.eps[kNetInPhys].active);
+    // The host reads again: the frames after the lost NTB, the sequence going on.
+    readIn(h, g, {bytes(80, 61)}, 1);
+    h.netTx.push_back(bytes(70, 63));
+    h.netTx.push_back(bytes(70, 64));
+    step(g);
+    readIn(h, g, {bytes(70, 63), bytes(70, 64)}, 2);
+    CHECK(g.netStats.txNtbs == 3 && g.netStats.txFrames == 4 && g.netStats.txStartDrops == 0);   // the stuck NTB's frame is counted at its arm
+    CHECK(!g.wedged() && g.stats.cmdErrors == 0 && g.stats.cmdTimeouts == 0 && g.stats.startErrors == 0);
+  }
+  // (b) the watch begins at each arm: nothing to arm at the watchdog's fire, and the next NTB gets its own interval.
+  {
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    h.netTx.push_back(bytes(60, 65));
+    step(g);
+    elapse(h, g, kStuck);
+    CHECK(g.stats.netInTimeouts == 1 && !h.eps[kNetInPhys].active);
+    elapse(h, g, 1500000);   // no transfer in flight
+    h.netTx.push_back(bytes(60, 66));
+    step(g);
+    CHECK(h.eps[kNetInPhys].active && g.stats.netInTimeouts == 1);
+    elapse(h, g, kStuck - 1);   // 3.5 s after the first NTB's arm: 2 s belong to this one
+    CHECK(g.stats.netInTimeouts == 1 && h.eps[kNetInPhys].active);
+    elapse(h, g, 1);
+    CHECK(g.stats.netInTimeouts == 2 && !h.eps[kNetInPhys].active);
+  }
+  // (c) the host suspends the bus: it polls nothing, the NTB armed before is the one it reads at resume, and the watch starts
+  // over at each resume.
+  for (uint32_t state : {3u, 5u}) {
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    const auto suspend = [&](uint64_t us) {
+      h.regs[DSTS] = state << 18;
+      h.devEvent(DEVT_LINK_CHANGE, state);
+      elapse(h, g, us);
+      h.regs[DSTS] = SPEED_HS;   // resume, no link event
+      step(g);
+    };
+    h.netTx.push_back(bytes(70, 67));
+    step(g);
+    elapse(h, g, 1500000);   // unread while the link is live
+    suspend(15000000);
+    elapse(h, g, kStuck - 1);   // 18.5 s after its arm by the clock: not 2 s on a live link since the resume
+    CHECK(g.stats.netInTimeouts == 0 && h.eps[kNetInPhys].active && h.count(CMD_ENDTRANSFER, kNetInPhys) == 0);
+    readIn(h, g, {bytes(70, 67)}, 0);   // the host reads the NTB armed before, as it was
+    h.netTx.push_back(bytes(70, 68));
+    step(g);
+    suspend(15000000);   // armed, then the bus suspended at once
+    elapse(h, g, kStuck - 1);
+    CHECK(g.stats.netInTimeouts == 0 && h.eps[kNetInPhys].active);
+    elapse(h, g, 1);   // 17 s after its arm by the clock, 2 s on a live link
+    CHECK(g.stats.netInTimeouts == 1 && !h.eps[kNetInPhys].active);
+  }
+  // (d) END TRANSFER refused: the wedge, no command on top of it, the controller recovery.
+  {
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    h.netTx.push_back(bytes(60, 68));
+    step(g);
+    h.rejectEndPhys = kNetInPhys;
+    const size_t mark = h.cmds.size();
+    elapse(h, g, kStuck);
+    CHECK(g.stats.netInTimeouts == 1 && g.wedged() && g.stats.wedges == 1 && g.stats.cmdErrors == 1 && h.eps[kNetInPhys].active);
+    elapse(h, g, 3 * kStuck);
+    CHECK(h.cmds.size() == mark + 1 && g.stats.netInTimeouts == 1);
+    h.rejectEndPhys = 32;
+    uint32_t waited = 0;
+    CHECK(g.recover(true, &waited) && !g.wedged());
+    attachComposite(h, g);
+    h.netTx.push_back(bytes(60, 69));
+    step(g);
+    readIn(h, g, {bytes(60, 69)}, 0);
+    CHECK(g.stats.netInTimeouts == 1 && g.stats.cmdErrors == 1);
+  }
+  // (e) the notes: each of the first 8, then every 128th.
+  {
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    const unsigned notes = h.notes;
+    for (unsigned i = 1; i <= 129; ++i) {
+      h.netTx.push_back(bytes(60, 70));
+      step(g);
+      elapse(h, g, kStuck);   // one stuck NTB ended every 2 s
+    }
+    CHECK(g.stats.netInTimeouts == 129);
+    CHECK(h.notes - notes == 9);
+  }
+}
+
 int main(int argc, char **argv)
 {
   (void)argv;
@@ -1485,6 +1648,7 @@ int main(int argc, char **argv)
   busSuspend(5);
   suspendedNotConfigured(3);
   suspendedNotConfigured(5);
+  stuckNtbIn();
   eventRingRecovery(0);
   eventRingRecovery(Layout::kEventBytes + 4);
   eventRingRecovery(7);

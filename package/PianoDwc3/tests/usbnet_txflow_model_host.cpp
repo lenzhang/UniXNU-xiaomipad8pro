@@ -32,6 +32,7 @@ struct FlowHal : FakeHal {
   FrameRing toHost{txStorage.data(), kRingBytes}, fromHost{rxStorage.data(), kRingBytes};
   std::deque<std::string> pending;
   TxGate gate;
+  unsigned pulled = 0;
   bool stalled = false;
   unsigned stalls = 0, restarts = 0, flushed = 0;
 
@@ -87,6 +88,7 @@ struct FlowHal : FakeHal {
     const unsigned n = toHost.peek(), wire = std::max(n, kWireMin);
     if (!n || wire > room) return 0;
     CHECK(toHost.get(dst, n) == n);
+    ++pulled;   // frames taken off the ring into an NTB (delivered or not)
     gate.afterDrain(toHost);
     std::fill(dst + n, dst + wire, 0);
     return wire;
@@ -297,6 +299,7 @@ static void sustainedTx()
   }
   CHECK(received == total && offered == total && expected == next && h.pending.empty() && !h.toHost.used());
   CHECK(!h.eps[kNetInPhys].active && h.stalls == h.restarts && h.stalls > 100 && !h.flushed && !h.gate.needsService());
+  CHECK(!s.g.stats.netInTimeouts);   // read as armed: the watchdog never meets a host that polls
   CHECK(s.g.netStats.txNtbs == sequence && s.g.netStats.txFrames == expected && s.g.netStats.txBytes == total);
   std::printf("TX flow: %u exact bytes in %u NTBs, %u stalls and restarts\n", received, unsigned(sequence), h.stalls);
 }
@@ -616,6 +619,127 @@ static void controllerLoan()
   reconnectWithPendingReset(s);
 }
 
+// pad2, 2026-12-09 (REA-tx-after-busreset.md): a TX burst with its stall/restart cycles, the Mac's port reset with an NTB IN in
+// flight, the re-enumeration with alternate 0 -> 1 and NTBs flowing again, then the Mac's NCM poller stops reading bulk IN for good
+// while it keeps sending. The armed NTB never completes: the frame ring fills and the next stall can never restart (a restart needs
+// the ring drained, the drain needs a pump pass past the IN gate). Until the NTB IN watchdog TX was idle from there on. With it the
+// stuck transfer is ended, the next NTB armed, the ring drains, the restart happens, and once the host reads again every frame
+// after the lost NTBs arrives in order.
+static void stuckAfterReset()
+{
+  Session s;
+  s.enumerate();
+  auto &h = s.h;
+  const uint64_t kStuck = Gadget<FlowHal>::kNetInStuckUs;
+  // The USB thread passes every 20 ms on this link: time goes in steps below the watchdog's pause.
+  auto elapse = [&](uint64_t us) {
+    while (us) {
+      const uint64_t d = us > Gadget<FlowHal>::kNetInPauseUs / 2 ? Gadget<FlowHal>::kNetInPauseUs / 2 : us;
+      us -= d;
+      h.now += d;
+      s.step();
+    }
+  };
+  unsigned next = 0, expected = 0;
+  uint16_t sequence = 0;
+  const auto verify = [&](std::string_view frame) { CHECK(frame == packet(frame.size(), expected++)); };
+  const auto fill = [&] {
+    while (h.pending.size() < kPendingPackets / 2) CHECK(h.submit(packet(kMaxFrame, next++)));
+    h.offerPending();
+  };
+  const auto round = [&] {   // one NTB to the Mac: the ring refilled, the NTB read, a pending restart served
+    fill();
+    s.step();
+    CHECK(h.eps[kNetInPhys].active);
+    s.ack(sequence++, verify);
+    h.service();
+  };
+  // The burst before the reset: the ring stalls and restarts, 120 times (the log's 120 restarts).
+  while (h.restarts < 120) round();
+  CHECK(h.stalls >= 120 && !s.g.stats.netInTimeouts && h.pulled + h.toHost.frames + h.pending.size() == next);
+  // An NTB IN in flight (the one the last read's pass armed) when the Mac resets its port.
+  CHECK(h.eps[kNetInPhys].active && h.pulled > expected);
+  const uint32_t ntbsBefore = s.g.netStats.txNtbs;
+  const unsigned restartsBefore = h.restarts, stale = s.g.stats.stale;
+  h.hostReset();
+  postStaleCompletions(h);
+  s.step();
+  CHECK(!s.g.configured() && !h.eps[kNetInPhys].active && h.gate.needsReset() && !h.toHost.used());
+  CHECK(s.g.stats.stale == stale + kNetEndpoints.size());
+  // The Mac enumerates again: SET_INTERFACE alternate 0 -> 1; TX flows again (the log's 11 NTBs).
+  s.enumerate();
+  h.service();   // the reset epoch flushes the family's queue (the log's "queue drops 1")
+  CHECK(s.g.netLinkUp() && !h.gate.needsReset() && !h.stalled && h.pending.empty());
+  expected = next;   // what was offered before the reset was read, or lost with it
+  const unsigned pulledBase = h.pulled - next;   // h.pulled counts from the session's start: these ids start over at the reset
+  const auto pulledId = [&] { return h.pulled - pulledBase; };   // the id of the frame pulled next
+  sequence = 0;
+  for (unsigned i = 0; i < 11; ++i) round();   // the log's 11 NTBs read after the re-select
+  CHECK(s.g.netStats.txNtbs == ntbsBefore + 12 && h.restarts > restartsBefore);   // and the 12th armed
+  // The Mac's poller stops reading bulk IN: that NTB stays armed for good. It keeps sending.
+  h.service();   // a restart the drain of this arm asked for is served, as ever
+  CHECK(h.eps[kNetInPhys].active && !h.gate.needsService() && pulledId() > expected);
+  const uint32_t ends = h.count(CMD_ENDTRANSFER, kNetInPhys);
+  const unsigned restartsAtStuck = h.restarts, staleAtStuck = s.g.stats.stale, rx = s.g.netStats.rxNtbs;
+  s.receive(pack({packet(80, 1000)}, 0));
+  CHECK(s.readFrame() == packet(80, 1000) && s.readFrame().empty() && s.g.netStats.rxNtbs == rx + 1);
+  // Small frames (60 bytes, as the shortest frame goes out) keep coming and fill the ring: a stall with no restart in sight (the
+  // log's #121).
+  while (!h.stalled) {
+    CHECK(h.submit(packet(kWireMin, next++)));
+    h.offerPending();
+  }
+  CHECK(!h.gate.needsService() && h.eps[kNetInPhys].active);
+  const unsigned stallsAtStuck = h.stalls;
+  // Not before 2 s after the arm; then the stuck NTB is ended and the next one armed in the same pass.
+  elapse(kStuck - 1);
+  CHECK(s.g.stats.netInTimeouts == 0 && h.stalled && h.restarts == restartsAtStuck);
+  elapse(1);
+  CHECK(s.g.stats.netInTimeouts == 1 && h.count(CMD_ENDTRANSFER, kNetInPhys) == ends + 1 && h.eps[kNetInPhys].active);
+  const auto *e = h.last(CMD_ENDTRANSFER, kNetInPhys);   // END TRANSFER with FORCERM, for the transfer's own resource
+  CHECK(e && (e->word & 0xffff0fffu) == (CMD_ENDTRANSFER | DEPCMD_FORCERM | DEPCMD_CMDACT | depcmdParam(kNetInPhys + 1)));
+  h.epEvent(kNetInPhys, EPT_XFER_COMPLETE);   // a completion the core still owes for the ended transfer
+  s.step();
+  CHECK(s.g.stats.stale == staleAtStuck + 1 && h.eps[kNetInPhys].active);
+  // Half a minute of a silent poller (the log: TX frozen at 01:09:08, stall #121 at 01:18:43 and never a restart): every 2 s the
+  // armed NTB is ended and the next armed, so the ring keeps draining. RX goes on throughout.
+  elapse(30000000);
+  s.receive(pack({packet(80, 1001)}, 1));
+  CHECK(s.readFrame() == packet(80, 1001) && h.eps[kNetOutPhys].active);
+  CHECK(s.g.stats.netInTimeouts >= 3 && s.g.stats.netInTimeouts <= 20);
+  CHECK(h.count(CMD_ENDTRANSFER, kNetInPhys) == ends + s.g.stats.netInTimeouts);
+  CHECK(h.restarts == restartsAtStuck && h.stalls == stallsAtStuck && h.stalled);
+  // The drain reached half the ring: the restart of the log's #121 is pending, and it is served.
+  CHECK(h.gate.needsService());
+  h.service();
+  CHECK(h.restarts == restartsAtStuck + 1 && !h.stalled);
+  // The Mac reads bulk IN again: the NTBs climb and every frame after the lost ones arrives in order. The NTBs ended while it
+  // was silent took their sequence numbers, as an NTB dropped anywhere would; the one in flight now (if any) is read as it is.
+  const auto armedFrames = [&] {   // the datagrams of the NTB in flight, by its NDP16
+    const uint8_t *b = h.dma() + Layout::kNetIn;
+    unsigned n = 0;
+    for (unsigned e = rd16(b + 10) + 8; rd16(b + e) && rd16(b + e + 2); e += 4) ++n;
+    return n;
+  };
+  expected = pulledId() - (h.eps[kNetInPhys].active ? armedFrames() : 0);
+  sequence = uint16_t(sequence + s.g.stats.netInTimeouts);
+  const uint32_t frozen = s.g.netStats.txNtbs;
+  for (unsigned i = 0; i < 40; ++i) round();
+  CHECK(s.g.netStats.txNtbs > frozen);
+  for (unsigned guard = 0; h.eps[kNetInPhys].active || h.toHost.used() || !h.pending.empty(); ++guard) {   // then the rest, as the restarts come
+    CHECK(guard < 1000);
+    h.offerPending();
+    s.step();
+    if (h.eps[kNetInPhys].active) s.ack(sequence++, verify);
+    h.service();
+  }
+  CHECK(!h.eps[kNetInPhys].active && pulledId() == next && expected == next && h.restarts == h.stalls);
+  CHECK(h.count(CMD_ENDTRANSFER, kNetOutPhys) == 1);   // the reset's: RX was never touched
+  CHECK(!s.g.wedged() && s.g.stats.cmdErrors == 0 && s.g.stats.cmdTimeouts == 0 && s.g.stats.startErrors == 0);
+  std::printf("stuck NTB IN after a port reset: %u stalls and restarts before it, %u watchdog ends, restart %u after them\n",
+              restartsAtStuck, s.g.stats.netInTimeouts, h.restarts - restartsAtStuck);
+}
+
 }  // namespace
 
 int main()
@@ -629,5 +753,6 @@ int main()
   sleepWake(true);
   sleepWake(false);
   controllerLoan();
-  std::puts("NCM framing, unplug and reset, kept and disconnected sleep, and controller loan model: passed");
+  stuckAfterReset();
+  std::puts("NCM framing, unplug and reset, kept and disconnected sleep, controller loan model and the stuck NTB IN: passed");
 }
