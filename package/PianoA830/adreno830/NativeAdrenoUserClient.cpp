@@ -455,8 +455,9 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     if(status && !entry->memory.quarantined()) {
         if(pageable && !contiguous) {
             p0b_path=NativeAdrenoPathUser;
+            /* Memory policy A1: the BO is this connection's client's, and its named entries are charged to that task. */
             status=entry->memory.allocateUser(size_t(request->bytes),output_bits_,size_t(request->bytes),native_adreno_wc_enabled,
-                allocation_cancel_);
+                allocation_cancel_,owner_task_);
         } else {
             p0b_path=NativeAdrenoPathMapped;
             status=entry->memory.allocate(size_t(request->bytes),output_bits_,contiguous,size_t(request->bytes));

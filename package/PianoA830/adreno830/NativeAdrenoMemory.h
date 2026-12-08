@@ -25,6 +25,16 @@ extern "C" volatile uint32_t native_adreno_wire_priority;
 /* [0] BOs split, [1] their parts, [2] BOs over the split size wired whole (no workers), [3] split BOs a part's prepare failed,
  * [4] worker threads started, [5] parts a worker (not the caller) wired. */
 extern "C" volatile uint64_t native_adreno_wire_stats[6];
+/* UniXNU-piano (2026-12-08, memory policy A1): every CLIENT BO's named entries are charged to the client's task at BoAlloc with
+ * IOMemoryDescriptor::setOwnership(task, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL), so their pages count in that task's
+ * graphics ledger, its footprint and jetsam (until then 0.9-3 GiB per GPU app was invisible to all three). The kernel's own objects
+ * (rings, page tables, firmware) and the firmware tier are never charged. XNU takes the call only on a named entry that is fully owned,
+ * which mach_make_memory_entry_named_create makes only for an entry created purgeable or ledger-tagged: this line's BO entries are
+ * kIOMemoryPageable|kIOMemoryPurgeable, so the call charges here (it is refused on a line whose entries are not purgeable, counted and
+ * otherwise harmless). Park, volatile and purge keep the owner (NativeAdrenoMemory.cpp chargeOwnership).
+ * [0] bytes of live client BOs charged, [1] entries charged, [2] calls refused, [3] the last refusal's status; the first row of
+ * machdep.piano_gpu_paged prints [0] and [2], the publish tick logs the first charge and the first refusal. */
+extern "C" volatile uint64_t native_adreno_ownership[4];
 /* A factory returning null does not export its inner kern_return_t. Never invent one. */
 struct NativeAdrenoMemoryFailure {const char *stage="none";IOReturn status=0;};
 struct NativeAdrenoBackingTotals {uint64_t mapped,unmapped,imports,mapped_peak,allocs,frees,parked,volatile_bytes,purged;};
@@ -125,7 +135,7 @@ class NativeAdrenoMemory final {
     bool read_only_=false,device_=false,live_import_=false;
     bool unmapped_=false,accounted_=false;
     NativeAdrenoMemoryFailure failure_{};
-    IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,const uint32_t *cancel=nullptr);
+    IOReturn allocateBacking(size_t,unsigned,bool,size_t,bool,bool,const uint32_t *cancel=nullptr,void *client=nullptr);
     void *mapping_=nullptr;
     NativeAdrenoPhysicalSpan *spans_=nullptr;
     size_t bytes_=0,span_count_=0,span_capacity_=0;
@@ -133,6 +143,11 @@ class NativeAdrenoMemory final {
     bool prepared_=false,quarantined_=false,write_combined_=false;
     adrenodisplay::BackingLease display_lease_;
     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
+    /* UniXNU-piano (2026-12-08, memory policy A1): the client this BO's named entries were charged to (a task reference, taken with the
+     * first charge, given back in release()) and the bytes charged, subtracted from native_adreno_ownership[0] with them. */
+    void *owner_task_=nullptr;
+    size_t charged_bytes_=0;
+    IOReturn chargeOwnership(IOBufferMemoryDescriptor *descriptor,void *client);
     /* UniXNU-piano (GPU-PAGED P1b): the parts of a split user BO (null: one descriptor_ or none) and their CPU view. */
     IOBufferMemoryDescriptor **parts_=nullptr;
     uint32_t part_count_=0;
@@ -141,7 +156,7 @@ class NativeAdrenoMemory final {
     bool park_accounted_=false,empty_reported_=false;
     IOReturn walkUserSpans(uint64_t limit);
     IOReturn completeUser();
-    IOReturn allocateParts(size_t bytes,uint64_t limit,unsigned parts,bool wc,const uint32_t *cancel);
+    IOReturn allocateParts(size_t bytes,uint64_t limit,unsigned parts,bool wc,const uint32_t *cancel,void *client);
     void releaseParts();
 public:
     NativeAdrenoMemory()=default;
@@ -156,9 +171,12 @@ public:
      * physical contiguity are verified before zeroing/PoC publication. */
     IOReturn allocate(size_t bytes,unsigned output_bits,bool contiguous,size_t byte_budget);
     /* Only the user BO fallback opts in; kernel objects and explicit contiguous requests keep allocate().
-     * Named VM object, no lifetime KVA, explicitly prepared until fences and CPU leases retire. */
-    IOReturn allocateUser(size_t bytes,unsigned bits,size_t budget,bool write_combined,const uint32_t *cancel=nullptr)
-    {return allocateBacking(bytes,bits,false,budget,true,write_combined,cancel);}
+     * Named VM object, no lifetime KVA, explicitly prepared until fences and CPU leases retire.
+     * `client` (memory policy A1): the task the BO's named entries are charged to. Only the user client passes one, for a client BO;
+     * the kernel's own objects (allocate(), which makes physical-mask descriptors) never do. */
+    IOReturn allocateUser(size_t bytes,unsigned bits,size_t budget,bool write_combined,const uint32_t *cancel=nullptr,
+        void *client=nullptr)
+    {return allocateBacking(bytes,bits,false,budget,true,write_combined,cancel,client);}
     static void setUnmappedUser(bool enabled);
     static bool unmappedUser();
     static NativeAdrenoBackingTotals backingTotals();

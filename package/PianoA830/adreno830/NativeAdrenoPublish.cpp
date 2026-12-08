@@ -841,6 +841,7 @@ class AGXDeviceUserClient : public IOUserClient {
     uint64_t last_activity_us_=0;
 #endif
     task_t handoffTask_=nullptr;   /* referenced: the task that called the hand-off methods through this connection (first call) */
+    task_t ownerTask_=nullptr;     /* referenced: the task that opened this connection (initWithTask); memory policy A1 charges its client BOs to it */
     /* Calls by class since the boot (relaxed, every call), and what native_adreno_client_tick took of them. In the object, not the box:
      * a call that raced the close may still count here, and a box can go away with its orphan. */
     uint32_t classCalls_[Adreno830CallClasses]{},classSeen_[Adreno830CallClasses]{};
@@ -881,6 +882,8 @@ public:
     static bool tryReclaim(unsigned slot,unsigned id,uint64_t quiet_before,bool discard_volatile,bool inspect_only=false);
 #endif
     void setHandoffOnly() {handoffOnly_=true;}
+    /* memory policy A1: the opening task (referenced by the caller, released in free()); mount() hands it to the core */
+    void setOwnerTask(task_t task) {ownerTask_=task;}
     IOReturn mount(bool kernel,unsigned limit,const char *&why);
     CoreBox *box() const {return box_;}
     /* This second's calls by class into classes, and their sum; the tick's only, under g.lock. */
@@ -1319,6 +1322,8 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
         box->core.setVmAccess(vmAccessBegin,vmAccessEnd);
         /* The queue meter's attribution (ARCHITECTURE 4.13.5): the render server's jobs, in whatever slot it got, against everyone's. */
         box->core.setRenderServer(render_server);
+        /* memory policy A1: this connection's client BOs are charged to the task that opened it (the kernel's own client: to nobody) */
+        box->core.setOwnerTask(kernel?nullptr:ownerTask_);
         status=kernel?box->core.setScope(0,0,0):
             box->core.setScope(slot*NativeAdrenoAbiMaxQueues,g.windows[slot].start,g.windows[slot].bytes);
 #ifdef ADRENO830_MACOS
@@ -1533,6 +1538,8 @@ void AGXDeviceUserClient::free()
     }
     if(box_ && !live_) {delete box_;box_=nullptr;}
     if(lock_) {IOLockFree(lock_);lock_=nullptr;}
+    /* memory policy A1: after closeCore, so every BO gave back its own reference first */
+    if(ownerTask_) {task_deallocate(ownerTask_);ownerTask_=nullptr;}
     IOUserClient::free();
 }
 IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory)
@@ -2175,6 +2182,9 @@ extern "C" IOReturn native_adreno_new_user_client(IOService *provider,task_t own
         native_adreno_metal_diag.bad=native_adreno_metal_diag.bad+1;
         return kIOReturnNoResources;
     }
+    /* memory policy A1: the opening task, referenced until free(); mount() hands it to the core for its client BOs */
+    task_reference(owningTask);
+    connection->setOwnerTask(owningTask);
     /* IOService::newUserClient attaches and starts what it creates (a client without a provider chain is also a reason for the sandbox to
      * refuse). Then the two sandbox gates IOServiceOpen would apply afterwards are run here for every opener and logged with the
      * process name and open type, so the boot page shows which processes the sandbox lets reach this class and with which type. */
@@ -2641,6 +2651,36 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
     if(g.kernel_client && g.kernel_client->box())visit(g.kernel_client->box(),false);
     if(g.kernel_orphan)visit(g.kernel_orphan,true);
 #ifdef ADRENO830_MACOS
+    /* Memory policy A1 (NativeAdrenoMemory.h, native_adreno_ownership; relaxed reads, no lock): the first client BO entry charged and
+     * the first refused setOwnership are each one console event per boot, with the status that tells the refusals apart: 4 is
+     * KERN_INVALID_ARGUMENT, the named entry is not fully owned (not created purgeable or ledger-tagged); kIOReturnUnsupported is
+     * iokit_iomd_setownership_enabled=0 or no memory reference. The figures stay in the first row of machdep.piano_gpu_paged. */
+    {
+        static uint32_t ownershipSeen;
+        const uint32_t charged=__atomic_load_n(&native_adreno_ownership[1],__ATOMIC_RELAXED)?1u:0u;
+        const uint32_t refused=__atomic_load_n(&native_adreno_ownership[2],__ATOMIC_RELAXED)?2u:0u;
+        if((charged|refused)&~ownershipSeen) {
+            char line[NativeAdrenoMapLineBytes];
+            if(charged && !(ownershipSeen&1u)) {
+                snprintf(line,sizeof line,"bo ownership (memory policy A1): client BO entries charged to their tasks, %lluM live",
+                    (unsigned long long)(__atomic_load_n(&native_adreno_ownership[0],__ATOMIC_RELAXED)>>20));
+                boot_progress_gpu_event(line);
+            }
+            if(refused && !(ownershipSeen&2u)) {
+                const uint64_t status=__atomic_load_n(&native_adreno_ownership[3],__ATOMIC_RELAXED);
+                snprintf(line,sizeof line,"bo ownership (memory policy A1): setOwnership refused, status %#llx, %llu calls: a refused BO "
+                    "is not charged and is as before",(unsigned long long)status,
+                    (unsigned long long)__atomic_load_n(&native_adreno_ownership[2],__ATOMIC_RELAXED));
+                boot_progress_gpu_event(line);
+                if(status==4) {
+                    snprintf(line,sizeof line,"bo ownership: status 4 is KERN_INVALID_ARGUMENT, the BO's named entry is not fully owned "
+                        "(not created purgeable or ledger-tagged)");
+                    boot_progress_gpu_event(line);
+                }
+            }
+            ownershipSeen|=charged|refused;
+        }
+    }
     /* UniXNU-piano: the live GPU connections (slot, process, MiB of own BOs and imports) on the console when the set changed, at most
      * every 10 s (this runs once a second): how many Metal clients a session has and who holds the GPU memory. */
     struct ClientEntry {uint32_t slot,mib;char name[15];NativeAdrenoMapUsage map;NativeAdrenoSizeUsage sizes;};

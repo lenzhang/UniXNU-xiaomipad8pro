@@ -191,6 +191,9 @@ class NativeAdrenoUserClient final {
     void clear(Entry &);
     void publish(Entry &);
     const uint32_t *allocation_cancel_=nullptr;
+    /* UniXNU-piano (2026-12-08, memory policy A1): the task that opened this connection, which its client BOs are charged to
+     * (setOwnerTask). Borrowed: the IOKit wrapper holds the reference for the connection's life, and each charged BO takes its own. */
+    void *owner_task_=nullptr;
     bool (*vm_access_begin_)()=nullptr;
     void (*vm_access_end_)()=nullptr;
     IOReturn allocBoInner(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *);
@@ -281,6 +284,10 @@ public:
     /* clock (dispatch's; optional): the contiguous backoff's time and the zero fill's. Without one nothing is remembered or timed. */
     IOReturn allocBo(const NativeAdrenoAbiBoAlloc *,NativeAdrenoAbiBoAllocReply *,const NativeAdrenoRingClock *clock=nullptr);
     void setAllocationCancel(const uint32_t *cancel) {allocation_cancel_=cancel;}
+    /* Memory policy A1: the task this connection's client BOs are charged to (their named entries, kIOMemoryLedgerTagGraphics), set by
+     * the IOKit wrapper at mount from the opening task; null (the kernel's own client): no BO is charged. The kernel's own objects
+     * (page tables, rings, firmware) are never charged, whoever allocates them. */
+    void setOwnerTask(void *task) {owner_task_=task;}
     void setVmAccess(bool (*begin)(),void (*end)()) {vm_access_begin_=begin;vm_access_end_=end;}
     void reclaim(bool discard_volatile);
     bool hasParkable() const;

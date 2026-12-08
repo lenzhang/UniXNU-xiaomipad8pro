@@ -39,6 +39,7 @@ bool NativeAdrenoMemory::physicalSpanMaintenanceEnabled()
 #include <kern/thread.h>
 #include <machine/machine_routines.h>
 #include <mach/thread_policy.h>
+#include <mach/vm_statistics.h>   /* VM_LEDGER_FLAG_FROM_KERNEL (memory policy A1) */
 #endif
 /* UniXNU-piano (2026-11-22, GPU-PAGED P0b): the pool bypass and its figures (NativeAdrenoPoolBypass.h). */
 extern "C" {
@@ -52,6 +53,8 @@ volatile uint64_t native_adreno_p0b_map_pages[NativeAdrenoP0bMapKinds];
 NativeAdrenoImportPreflightStats native_adreno_import_preflight;
 volatile uint64_t native_adreno_p0b_tlbi[4];
 volatile uint64_t native_adreno_p0b_submit[3];
+/* Memory policy A1 (NativeAdrenoMemory.h): the client BOs charged to their tasks and the refused setOwnership calls. */
+volatile uint64_t native_adreno_ownership[4];
 }
 
 /* ---- UniXNU-piano (2026-11-23, GPU-PAGED P1b): the parallel wiring of a split user BO's parts --------------------------------------
@@ -257,6 +260,43 @@ static void accountBacking(size_t bytes,bool unmapped)
 }
 static bool outputWidth(unsigned bits)
 {return bits==32 || bits==36 || bits==40 || bits==42 || bits==44 || bits==48;}
+/* UniXNU-piano (2026-12-08, memory policy A1): charge one named entry of a client BO to the client's task, so its pages count in that
+ * task's graphics ledger, footprint and jetsam. Called once per descriptor of the BO (each part of a split BO) after prepare() succeeded,
+ * which is when the descriptor's memory reference exists (before it setOwnership answers kIOReturnUnsupported). What XNU accepts
+ * (k27 xnu-12377, IOMemoryDescriptor.cpp setOwnership -> memoryReferenceSetOwnership -> vm_memory_entry.c mach_memory_entry_ownership):
+ * an IOGeneralMemoryDescriptor with a memory reference, an IOMultiMemoryDescriptor or an IOSubMemoryDescriptor; each named entry must be
+ * fully owned (is_fully_owned). mach_make_memory_entry_named_create makes an entry fully owned only when it is created MAP_MEM_PURGABLE
+ * or with a ledger tag, and IOKit's pageable factory passes MAP_MEM_PURGABLE only for kIOMemoryPurgeable: this line's BO entries carry
+ * it (allocateBacking, allocateParts), so the call charges. The kernel-wired physical-mask descriptors of allocate() are never offered
+ * (their entries are copies of kernel map ranges, never fully owned, and a kernel object is not a task's). A refusal (an entry that is not
+ * purgeable, setOwnership disabled) is counted and is all: the BO goes on as before and no task reference is kept.
+ *
+ * Park, volatile, purge: the entry keeps its owner. XNU's owner is the VM object's vo_owner (vm_object_ownership_change), set once and
+ * independent of wiring, so complete() in park() and prepare() in resume() do not move it; vm_purgeable.c moves the object's
+ * pages from the owner's nonvolatile ledger lines to its volatile lines on setPurgeable(Volatile) and back on NonVolatile
+ * (vm_purgeable_accounting, owner = vo_owner), and a purged (Empty) object has no pages left, so its bytes leave the footprint
+ * while the owner pointer stays. charged_bytes_ and native_adreno_ownership[0] follow the BO's life (charge .. release), not its
+ * residency: they are the bytes the BO was charged for, not what is resident. The task reference is taken with the first charge of a BO
+ * (task_reference) and goes back in release(). */
+IOReturn NativeAdrenoMemory::chargeOwnership(IOBufferMemoryDescriptor *descriptor,void *client)
+{
+    if(!descriptor || !client)return kIOReturnBadArgument;
+    const IOReturn status=descriptor->setOwnership(static_cast<task_t>(client),kIOMemoryLedgerTagGraphics,VM_LEDGER_FLAG_FROM_KERNEL);
+    if(status!=kIOReturnSuccess) {
+        __atomic_fetch_add(&native_adreno_ownership[2],1ull,__ATOMIC_RELAXED);
+        __atomic_store_n(&native_adreno_ownership[3],uint64_t(uint32_t(status)),__ATOMIC_RELAXED);
+        return status;
+    }
+    if(!owner_task_) {
+        task_reference(static_cast<task_t>(client));   /* one reference per BO, however many parts it has */
+        owner_task_=client;
+    }
+    const size_t bytes=descriptor->getLength();
+    charged_bytes_+=bytes;
+    __atomic_fetch_add(&native_adreno_ownership[0],bytes,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&native_adreno_ownership[1],1ull,__ATOMIC_RELAXED);
+    return kIOReturnSuccess;
+}
 /* Where the last import stopped (10..19, 19 = done), and for a refused page the physical address and offset: the board log shows them. */
 enum : IOReturn {kNativeAdrenoProtectionFailure=2};   /* KERN_PROTECTION_FAILURE, as prepare() reports a range that cannot be wired for writing */
 extern "C" {volatile uint32_t native_adreno_import_stage;volatile uint64_t native_adreno_import_fail_pa,native_adreno_import_fail_offset;}
@@ -295,8 +335,11 @@ int NativeAdrenoBackingLine(unsigned row,char *out,size_t size)
     int n=0;
     if(row==0) {
         const auto totals=NativeAdrenoMemory::backingTotals();
-        n=snprintf(out,size,"owned-parked=%llu owned-volatile=%llu purged=%llu owned-unmapped=%llu owned-mapped=%llu imports=%llu",
-            u(totals.parked),u(totals.volatile_bytes),u(totals.purged),u(totals.unmapped),u(totals.mapped),u(totals.imports));
+        /* memory policy A1: the live client BO bytes charged to their tasks, and the setOwnership calls refused (cumulative) */
+        n=snprintf(out,size,"owned-parked=%llu owned-volatile=%llu purged=%llu owned-unmapped=%llu owned-mapped=%llu imports=%llu "
+            "charged=%lluM ownership-fails=%llu",
+            u(totals.parked),u(totals.volatile_bytes),u(totals.purged),u(totals.unmapped),u(totals.mapped),u(totals.imports),
+            u(p0b(&native_adreno_ownership[0])>>20),u(p0b(&native_adreno_ownership[2])));
     } else if(row<=NativeAdrenoPaths) {
         const unsigned path=row-1;
         char head[96];
@@ -356,7 +399,7 @@ int NativeAdrenoBackingSummary(char *out,size_t size)
 IOReturn NativeAdrenoMemory::allocate(size_t bytes,unsigned bits,bool contiguous,size_t budget)
 {return allocateBacking(bytes,bits,contiguous,budget,false,false);}
 IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool contiguous,size_t budget,bool vm,bool wc,
-    const uint32_t *cancel)
+    const uint32_t *cancel,void *client)
 {
     failure_={"validate",kIOReturnBadArgument};
     if(descriptor_ || parts_ || spans_ || quarantined_)return kIOReturnBusy;
@@ -385,7 +428,7 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
             size_t parts=bytes/NativeAdrenoWirePartMin;
             if(parts>size_t(workers)+1)parts=size_t(workers)+1;
             if(parts>NativeAdrenoWireMaxParts)parts=NativeAdrenoWireMaxParts;
-            if(parts>=2)return allocateParts(bytes,limit,unsigned(parts),wc,cancel);
+            if(parts>=2)return allocateParts(bytes,limit,unsigned(parts),wc,cancel,client);
         } else __atomic_fetch_add(&native_adreno_wire_stats[2],1u,__ATOMIC_RELAXED);
     }
     if(vm) {
@@ -445,6 +488,9 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
         status=NativeAdrenoMaintainOwnedPages(mapping_,bytes,NativeAdrenoClean);
     }
     if(status!=kIOReturnSuccess)goto failed;
+    /* memory policy A1: a client BO's named entry is charged to the client's task before the BO is published; a refusal is counted and
+     * nothing else (chargeOwnership). Only the named-entry (vm) path: the physical-mask descriptor of a kernel object has no such entry. */
+    if(client && vm)(void)chargeOwnership(descriptor_,client);
     failure_={};
     return kIOReturnSuccess;
 failed:
@@ -768,6 +814,12 @@ IOReturn NativeAdrenoMemory::release()
         __atomic_fetch_sub(unmapped_?&ownedUnmapped:&ownedMapped,bytes_,__ATOMIC_RELAXED);
         __atomic_fetch_add(&backingFrees,1ull,__ATOMIC_RELAXED);accounted_=false;
     }
+    if(owner_task_) {
+        /* memory policy A1: the charge went with the descriptor's pages (the task's own reference back with the BO) */
+        __atomic_fetch_sub(&native_adreno_ownership[0],charged_bytes_,__ATOMIC_RELAXED);
+        charged_bytes_=0;
+        task_deallocate(static_cast<task_t>(owner_task_));owner_task_=nullptr;
+    }
     unmapped_=false;write_combined_=false;park_accounted_=false;empty_reported_=false;
     volatile_=false;
     if(spans_)NativeAdrenoDeleteMeta(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
@@ -846,7 +898,7 @@ void NativeAdrenoMemory::releaseParts()
 }
 /* allocateBacking's named-entry path for a large BO: `count` parts on 64 KiB boundaries (the last takes the rest), created here, wired
  * at once (wireParts), walked into spans in order; the CPU view their IOMultiMemoryDescriptor. Any failure gives everything back. */
-IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned count,bool wc,const uint32_t *cancel)
+IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned count,bool wc,const uint32_t *cancel,void *client)
 {
     const uint64_t p0bClock=NativeAdrenoP0bNow();
     failure_={"vm-parts",kIOReturnNoMemory};
@@ -917,6 +969,8 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned 
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
     if(status) {failure_.status=status;(void)release();return status;}
+    /* memory policy A1: each part's named entry is charged to the client's task (one task reference for the BO) */
+    if(client)for(unsigned i=0;i<count;++i)(void)chargeOwnership(parts_[i],client);
     failure_={};
     __atomic_fetch_add(&native_adreno_wire_stats[0],1u,__ATOMIC_RELAXED);
     __atomic_fetch_add(&native_adreno_wire_stats[1],count,__ATOMIC_RELAXED);
