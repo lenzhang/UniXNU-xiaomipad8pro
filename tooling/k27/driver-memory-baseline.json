@@ -14,11 +14,5 @@
     "package/PianoVideo/vt/PianoVideoVTParavirt.cpp": 1,
     "package/PianoWifi/PianoWifi.cpp": 2
   },
-  "accidental_waivers": [
-    {
-      "file": "package/PianoVideo/PianoVideo.cpp",
-      "contains": "backing.bytes",
-      "gap": "G1: the session arena (allocateMixed on main, wireArena on the memory line; the XNU-window part of the daily boot reservation) becomes a scattered lease (video lane); this waiver is removed when that fix lands"
-    }
-  ]
+  "accidental_waivers": []
 }
