@@ -25,8 +25,10 @@ M2V_REPLAY_LARGE=1 gives the large-buffer form on every device, before the two o
 bound form on every device and changes nothing where it is the default; a step that is not the host step's stays bound.
 """
 
+import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import subprocess
 import sys
@@ -150,7 +152,7 @@ def source(found, macos):
         .replace("%BOUND%", (f"const MACOS: bool = {str(macos).lower()};\n" if macos is not None else "") + parts["bound"])
 
 
-def compile(rustc, work, name, found, macos=None, mutation=None):
+def compile(compiler, work, name, found, macos=None, mutation=None):
     parts = {key: value for key, value in found.items()}
     if mutation:
         label, where, old, new = mutation
@@ -159,7 +161,7 @@ def compile(rustc, work, name, found, macos=None, mutation=None):
     path = work / f"{name}.rs"
     path.write_text(source(parts, macos))
     executable = work / name
-    subprocess.run([str(rustc), "--edition", "2021", "-o", str(executable), str(path)], check=True, capture_output=True)
+    subprocess.run([str(compiler), "--edition", "2021", "-o", str(executable), str(path)], check=True, capture_output=True)
     return executable
 
 
@@ -204,13 +206,26 @@ def regions(text):
     return ["".join(region) for region in split]
 
 
+def rustc():
+    """The bridge's own toolchain (the manifest names it), where rustup keeps it: the self-test runner empties HOME, so the
+    directory is taken from RUSTUP_HOME, the passwd entry, or PATH, in that order."""
+    toolchain = json.loads((NAM / "source/bridge-inputs/bridge-manifest.json").read_text())["rust_toolchain"]
+    homes = [os.environ.get("RUSTUP_HOME"), Path.home() / ".rustup", Path(pwd.getpwuid(os.getuid()).pw_dir) / ".rustup"]
+    for home in homes:
+        found = sorted(Path(home).glob(f"toolchains/{toolchain}*/bin/rustc")) if home and Path(home).is_dir() else []
+        if found:
+            return found[0]
+    found = shutil.which("rustc")
+    if not found:
+        raise RuntimeError(f"no rustc: the check compiles the patch's Rust blocks (no rustup toolchain {toolchain}, none on PATH)")
+    return found
+
+
 def main():
     named = os.environ.get("TREE") or (sys.argv[1] if len(sys.argv) > 1 else "")
     tree = Path(named) if named else None
-    rustc = shutil.which("rustc") or next((str(p) for p in (Path.home() / ".cargo/bin/rustc", Path("/opt/homebrew/bin/rustc"))
-                                           if p.exists()), None)
-    if not rustc:
-        raise RuntimeError("no rustc: the check compiles the patch's Rust blocks")
+    compiler = rustc()
+    print(f"rustc: {compiler}")
     with tempfile.TemporaryDirectory(prefix="bound-replay-") as temp:
         work = Path(temp)
         excerpt = work / "excerpt" / REL
@@ -239,9 +254,9 @@ def main():
             print(f"PASS the patch applies to the whole of {tree / REL} and gives the excerpt's blocks")
         print(f"PASS the patch applies to the installed-lineage excerpt with -F 0 and reproduces executions-after-the-patch.rs "
               f"({len(patched.splitlines())} lines)")
-        verbatim = compile(rustc, work, "verbatim", found)
-        macos = compile(rustc, work, "macos", found, macos=True)
-        other = compile(rustc, work, "other-system", found, macos=False)
+        verbatim = compile(compiler, work, "verbatim", found)
+        macos = compile(compiler, work, "macos", found, macos=True)
+        other = compile(compiler, work, "other-system", found, macos=False)
         for executable, name in ((verbatim, "the verbatim blocks on this Mac"), (macos, "the blocks with cfg! replaced by true")):
             if check(executable, True, name):
                 raise RuntimeError(f"{name} disagrees with the rule")
@@ -254,7 +269,7 @@ def main():
         for mutation in MUTATIONS:
             # The system term is seen only where it can be false: that variant is compiled as another system.
             elsewhere = mutation[0].startswith("system term")
-            variant = compile(rustc, work, f"mutant-{MUTATIONS.index(mutation)}", found, macos=elsewhere, mutation=mutation)
+            variant = compile(compiler, work, f"mutant-{MUTATIONS.index(mutation)}", found, macos=elsewhere, mutation=mutation)
             if not check(variant, not elsewhere, f"broken variant{'' if not elsewhere else ' (as another system)'}: {mutation[0]}"):
                 raise RuntimeError(f"the broken variant '{mutation[0]}' answers as the rule on every case: the table cannot see it")
     print("RESULT PASS")
