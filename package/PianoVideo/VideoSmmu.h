@@ -16,8 +16,9 @@
 //     entry (level 1 lists it) is refused, never replaced;
 //   - the table maps the UC region's 4 KiB pages (any physical pages of XNU's RAM) read-write, Normal non-cacheable (MAIR0
 //     attribute 0 = 0x44), outer shareable, AF set, executable (as Linux's iommu_map without IOMMU_NOEXEC); the rest of the 4 MiB
-//     the firmware is told about maps one zeroed scratch page. Outside the UC region and installed session arenas,
-//     transfers fault (terminated, CFCFG 0);
+//     the firmware is told about maps one zeroed scratch page. Outside the UC region and installed session arenas (HIGH
+//     [0x80400000, 0xE0000000) and, when the table covers it, LOW [0x25A00000, 0x80000000); never below kIovaLowBase, never
+//     at or above kIovaLimit), transfers fault (terminated, CFCFG 0);
 //   - SCTLR = M | TRE | AFE | CFRE | ASIDPNE (Linux's stage-1 bits without CFIE: no fault interrupt is attached, FSR is polled);
 //   - WifiSmmuWindow.h's required SCTLR bits and bank-number ASID; CameraSmmu.h's capability-checked restoration. Release
 //     invalidates SMRs before a legal S2CR, disables translation and synchronizes with the video buses still on. A failed release
@@ -209,16 +210,16 @@ inline bool build(Tables &t, const uint64_t *pages, unsigned count, uint64_t scr
   if (!arenaPagePa(scratch)) return false;
   for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
   uint64_t *l1 = t.cpu, *l2 = t.cpu + 512, *l3 = t.cpu + 1024;
-  l1[kIovaBase >> 30] = tableDesc(t.pa + 4096);
-  if (t.pageCount > kArenaTableStart)
-    l1[(kIovaBase >> 30) + 1] = tableDesc(t.pa + kTablePages * 4096);
+  for (unsigned i = 0; i < 4; ++i)   // each L1 entry links its L2 table once that page is allocated (LOW's two come last)
+    if (t.pageCount > kL2Page[i]) l1[i] = tableDesc(t.pa + kL2Page[i] * 4096);
   const unsigned l2i = (kIovaBase >> 21) & 511u;
   l2[l2i] = tableDesc(t.pa + 2 * 4096);
   l2[l2i + 1] = tableDesc(t.pa + 3 * 4096);
   for (unsigned i = 0; i < kWindowPages; ++i) l3[i] = pageDesc(i < count ? pages[i] : scratch);
   return true;
 }
-// The translation our table gives an IOVA (the SMMU's walk over the CPU's view): 0 when it faults.
+// The translation our table gives an IOVA (the SMMU's walk over the CPU's view): 0 when it faults. All four L1 entries
+// (T0SZ 32: the whole 32-bit input) are walked as the hardware does; what a table maps is what build() linked.
 inline uint64_t walk(const Tables &t, uint32_t iova)
 {
   auto at = [&](uint64_t pa) -> uint64_t {

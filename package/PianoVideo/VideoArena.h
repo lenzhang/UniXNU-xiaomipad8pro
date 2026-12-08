@@ -98,13 +98,16 @@ struct ArenaCache {
   }
 };
 
+// The arena's table: its L3 pages are allocated and both L1 entries of its range (HIGH: 2 and 3, LOW: 0 and 1) link their
+// L2 tables, so a session may cross the L1 boundary inside its range. The page count is what decides: today's table
+// (kHighOnlyTablePages) takes HIGH arenas only.
 inline bool arenaTables(const vsmmu::Tables &t, uint32_t base, uint32_t bytes)
 {
   const unsigned needed = vsmmu::sessionTablePages(bytes, base);
-  const unsigned firstL1 = kIovaBase >> 30;
+  const unsigned firstL1 = (base >= kIovaBase ? kIovaBase : kIovaLowBase) >> 30;
   return needed && t.pageCount >= needed && vsmmu::validTableStorage(t) &&
-         t.cpu[firstL1] == vsmmu::tableDesc(t.pa + 4096) &&
-         t.cpu[firstL1 + 1] == vsmmu::tableDesc(t.pa + vsmmu::kTablePages * 4096);
+         t.cpu[firstL1] == vsmmu::tableDesc(t.pa + vsmmu::kL2Page[firstL1] * 4096) &&
+         t.cpu[firstL1 + 1] == vsmmu::tableDesc(t.pa + vsmmu::kL2Page[firstL1 + 1] * 4096);
 }
 
 inline uint64_t &arenaLink(vsmmu::Tables &t, uint32_t iova)

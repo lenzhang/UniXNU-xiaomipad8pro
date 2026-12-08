@@ -361,6 +361,136 @@ static void rungIovaTest() {
   CHECK(l.place(kIovaLimit - bytes) && l.base + l.arenaBytes() == kIovaLimit);
 }
 
+// The rung's table: four L1 entries, four simultaneous 4K Main10 arenas (two HIGH, two LOW), every page walked to its own backing.
+static void fourWideArenasTest() {
+  constexpr unsigned pages = 684u * 1024 * 1024 / 4096, count = vsmmu::kMaxSessionTablePages;
+  const uint32_t bytes = 684u * 1024 * 1024;
+  const uint32_t bases[4] = {0x80400000u, 0xab000000u, kIovaLowBase, kIovaLowBase + bytes};
+  Layout layout[4];
+  ArenaIova iova;
+  for (unsigned n = 0; n < 4; ++n)
+    CHECK(layout[n].initHevc(3840, 2176, 10) && layout[n].place(iova.take(layout[n].arenaBytes())) && layout[n].base == bases[n]);
+  CHECK(layout[1].base < 0xc0000000u && layout[1].base + layout[1].arenaBytes() > 0xc0000000u);   // HIGH crosses 0xC0000000
+  // Arena 0 is backed by the adopted region0 run, then window pages (what the VM hands out on the unified plan); the
+  // others by window pages of their own.
+  constexpr unsigned lowPages = unsigned((0xa3500000ull - testram::kRegion0Page) / 4096);
+  std::vector<uint64_t> words(count * 512), uc(vsmmu::kUcPages);
+  std::vector<std::vector<uint64_t>> pa(4, std::vector<uint64_t>(pages));
+  for (unsigned n = 0; n < 4; ++n)
+    for (unsigned i = 0; i < pages; ++i)
+      pa[n][i] = n != 0 ? kWin + 0x20000000ull + 0x100000000ull * n + 8192ull * i :
+                   i < lowPages ? testram::kRegion0Page + 4096ull * i : kWin + 0x10000000ull + 8192ull * (i - lowPages);
+  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kWin + i * 4096ull;
+  const uint64_t scratch = kWin + 0x3000000;
+  vsmmu::Tables t{words.data(), kWin + 0x2000000, count};
+  // Every page of the arena to its own page (buffers) or to nothing (guards); the last byte of every buffer, none past it.
+  const auto walkArena = [&](const vsmmu::Tables &table, const Layout &l, const std::vector<uint64_t> &backing) {
+    for (unsigned i = 0; i < pages; ++i)
+      CHECK(vsmmu::walk(table, l.base + 4096 * i) == (l.mapped(i) ? backing[i] : 0));
+    for (unsigned i = 0; i < l.used; ++i) {
+      const auto &b = l.buf[i];
+      CHECK(vsmmu::walk(table, b.iova() + b.size - 1) == backing[(b.off + b.size - 1) / 4096] + (b.size - 1) % 4096);
+      CHECK(!vsmmu::walk(table, b.iova() + ((b.capacity + 16383) & ~16383u)));   // the invalid guard after it
+    }
+  };
+  const auto outside = [&](const vsmmu::Tables &table) {
+    for (uint64_t iova = 0; iova < kIovaLowBase; iova += 4096) CHECK(!vsmmu::walk(table, uint32_t(iova)));   // the CP range, the guard
+    for (uint64_t iova = kIovaLimit; iova < 0x100000000ull; iova += 4096) CHECK(!vsmmu::walk(table, uint32_t(iova)));
+  };
+  CHECK(vsmmu::build(t, uc.data(), uc.size(), scratch));
+  for (unsigned n = 0; n < 4; ++n) CHECK(buildArena(t, layout[n], pa[n].data()));
+  const auto four = words;
+  for (unsigned n = 0; n < 4; ++n) walkArena(t, layout[n], pa[n]);
+  // L1 entries 0..3 link their L2 tables; entry 0's links nothing below kIovaLowBase, entry 3's nothing from kIovaLimit.
+  for (unsigned l1 = 0; l1 < 4; ++l1) CHECK(words[l1] == vsmmu::tableDesc(t.pa + 4096ull * vsmmu::kL2Page[l1]));
+  for (unsigned i = 0; i < (kIovaLowBase >> 21); ++i) CHECK(!words[vsmmu::kL2Page[0] * 512 + i]);
+  for (unsigned i = unsigned(kIovaLimit >> 21) & 511u; i < 512; ++i) CHECK(!words[vsmmu::kL2Page[3] * 512 + i]);
+  for (unsigned n = 0; n < 4; ++n)
+    for (uint32_t off = 0; off < layout[n].arenaBytes(); off += kArenaGranule) {
+      const uint32_t iova = layout[n].base + off;
+      CHECK(words[vsmmu::arenaL2(iova) * 512 + ((iova >> 21) & 511u)] == vsmmu::tableDesc(t.pa + 4096ull * (vsmmu::arenaLeaf(iova) / 512)));
+    }
+  // The UC region and its scratch alias are as before; the free LOW blocks behind the last arena fault.
+  for (unsigned i = 0; i < vsmmu::kWindowPages; ++i)
+    CHECK(vsmmu::walk(t, kIovaBase + 4096 * i + 0x10) == (i < vsmmu::kUcPages ? uc[i] : scratch) + 0x10);
+  outside(t);
+  for (uint32_t iova = bases[3] + bytes; iova < kIovaBase; iova += 4096) CHECK(!vsmmu::walk(t, iova));
+  // Unmapping any one arena leaves exactly the table of the other three and the UC region; rebuilding restores all four.
+  std::vector<uint64_t> reference(count * 512);
+  vsmmu::Tables r{reference.data(), t.pa, count};
+  for (unsigned gone : {1u, 2u, 0u, 3u}) {
+    CHECK(vsmmu::build(r, uc.data(), uc.size(), scratch));
+    for (unsigned n = 0; n < 4; ++n)
+      if (n != gone) CHECK(buildArena(r, layout[n], pa[n].data()));
+    CHECK(unmapArena(t, layout[gone].base, layout[gone].arenaBytes()) && words == reference);
+    for (unsigned i = 0; i < pages; ++i) CHECK(!vsmmu::walk(t, layout[gone].base + 4096 * i));
+    for (unsigned n = 0; n < 4; ++n)
+      if (n != gone) walkArena(t, layout[n], pa[n]);
+    CHECK(vsmmu::walk(t, kIovaBase) == uc[0] && vsmmu::walk(t, kIovaBase + kUcBytes) == scratch);
+    CHECK(buildArena(t, layout[gone], pa[gone].data()) && words == four);
+  }
+  outside(t);
+  // A LOW session may cross 0x40000000, or end at the UC hole: every page walks, and the hole is never reached.
+  Layout cross = layout[0], flush = layout[0];
+  CHECK(cross.place(0x3f000000u) && cross.mapped(4096) && cross.buf[cross.used - 1].iova() + cross.buf[cross.used - 1].capacity <= kIovaBase);
+  CHECK(flush.place(kIovaBase - bytes) && !flush.place(kIovaBase - bytes + kArenaGranule - 1));
+  const unsigned lowNeed = vsmmu::sessionTablePages(bytes, kIovaLowBase), flushNeed = vsmmu::sessionTablePages(bytes, flush.base);
+  CHECK(lowNeed == vsmmu::kLowTableStart + 342 && flushNeed == count);
+  CHECK(vsmmu::build(t, uc.data(), uc.size(), scratch) && buildArena(t, cross, pa[2].data()));
+  walkArena(t, cross, pa[2]);
+  CHECK(vsmmu::walk(t, 0x3fffffffu) == pa[2][4095] + 4095 && vsmmu::walk(t, 0x40000000u) == pa[2][4096]);
+  outside(t);
+  // The page count decides what links: LOW's arena needs all of its L3 pages (the two L2 tables come before them).
+  const auto withCross = words;
+  for (unsigned n : {lowNeed - 1, vsmmu::kLowTableStart, vsmmu::kLowTableStart - 1, vsmmu::kHighOnlyTablePages}) {
+    t.pageCount = n;
+    CHECK(!buildArena(t, layout[2], pa[2].data()) && !arenaTables(t, kIovaLowBase, bytes) && words == withCross);
+  }
+  t.pageCount = lowNeed;
+  CHECK(vsmmu::build(t, uc.data(), uc.size(), scratch) && t.cpu[0] && t.cpu[1] && buildArena(t, layout[2], pa[2].data()));
+  walkArena(t, layout[2], pa[2]);
+  CHECK(!buildArena(t, layout[3], pa[3].data()) && !buildArena(t, flush, pa[3].data()));   // their pages lie past this table
+  for (unsigned n : {count - 1, flushNeed - 1}) {
+    t.pageCount = n;
+    CHECK(!buildArena(t, flush, pa[3].data()));
+  }
+  t.pageCount = count;
+  CHECK(buildArena(t, flush, pa[3].data()));
+  walkArena(t, flush, pa[3]);
+  CHECK(vsmmu::walk(t, kIovaBase) == uc[0] && !vsmmu::walk(t, kIovaBase - 4096));
+  outside(t);
+  words = four;
+  // Table storage: any managed pages, whole; firmware memory, the top's last page alone or a misaligned base refuse.
+  const uint64_t tablePa = t.pa;
+  const uint64_t whole = uint64_t(count) * 4096;
+  for (uint64_t good : {testram::kRegion0Page, kWin + 0x40000000ull, testram::kWindowEnd - whole})
+    { t.pa = good; CHECK(vsmmu::validTableStorage(t)); }
+  for (uint64_t bad : {0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, testram::kWindowEnd - 4096,
+                       testram::kWindowEnd - whole + 4096, tablePa + 1})
+    { t.pa = bad; CHECK(!buildArena(t, layout[2], pa[2].data()) && !vsmmu::validTableStorage(t)); }
+  t.pa = tablePa;
+  t.pageCount = count + 1;
+  CHECK(!vsmmu::validTableStorage(t) && !buildArena(t, layout[0], pa[0].data()));
+  t.pageCount = count;
+  CHECK(vsmmu::validTableStorage(t) && words == four);
+  // The high-only table is today's 771 pages: the full one's pages from L1 entry 2's L2 on, bit for bit (a full table links
+  // L1 entries 0 and 1 as soon as their pages exist; here they stay empty, so nothing below 0x80000000 translates and a LOW
+  // arena is refused untouched). HIGH's two arenas walk as they do today.
+  std::vector<uint64_t> high(vsmmu::kHighOnlyTablePages * 512);
+  vsmmu::Tables h{high.data(), t.pa, vsmmu::kHighOnlyTablePages};
+  CHECK(vsmmu::build(h, uc.data(), uc.size(), scratch) && buildArena(h, layout[0], pa[0].data()) && buildArena(h, layout[1], pa[1].data()));
+  CHECK(std::equal(high.begin() + 4, high.end(), four.begin() + 4) && four[0] && four[1]);
+  walkArena(h, layout[0], pa[0]);
+  walkArena(h, layout[1], pa[1]);
+  for (unsigned l1 = 0; l1 < 4; ++l1) CHECK(h.cpu[l1] == (l1 >= 2 ? vsmmu::tableDesc(h.pa + 4096ull * vsmmu::kL2Page[l1]) : 0));
+  for (uint32_t iova = kIovaLowBase; iova < kIovaBase; iova += kArenaGranule) CHECK(!vsmmu::walk(h, iova));
+  outside(h);
+  const auto prefix = high;
+  CHECK(!buildArena(h, layout[2], pa[2].data()) && high == prefix);
+  CHECK(!unmapArena(h, kIovaLowBase, bytes) && high == prefix);
+  std::puts("four 684 MiB arenas walked: two in HIGH (one across 0xC0000000), two in LOW; the 771-page table is today's");
+}
+
 static void hevcTests() {
   CHECK(vsmmu::kMaxSessionTablePages == 1496 && vsmmu::kHighOnlyTablePages == 771 && kArenaBase + kArenaIovaBytes == kIovaLimit);
   CHECK(!vsmmu::sessionTablePages(0) && !vsmmu::sessionTablePages(1));
@@ -675,6 +805,7 @@ int main() {
   main10PageTableTest();
   wideIovaTest();
   rungIovaTest();
+  fourWideArenasTest();
   CHECK(adoptedArenas > 0);   // the adopted low bank backed at least one arena
   std::printf("geometry: %s (%u failures, %u arenas also covered adopted region0 pages)\n", failures ? "FAIL" : "PASS", failures, adoptedArenas);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
