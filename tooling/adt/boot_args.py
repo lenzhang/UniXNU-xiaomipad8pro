@@ -43,7 +43,11 @@ LEGACY_MAX = 1023     # BOOT_LINE_LENGTH - 1, k27 0066's kern.bootargs clip
 MERGED_MAX = 4095      # PIANO_BOOT_ARGS_SIZE - 1
 PROP = 'piano-boot-args'
 # ArmCpu 16040839 renamed sheng-smp to smp. Emit both until every older KC is retired.
-SMP_ARGS = ('sheng-smp=1', 'smp=1')
+# ArmCpu 16040839 and upstream also default the boot-time self-IPI off (gSelfIpi=false); XNU clears SIGPdisabled only when a core takes
+# its first IPI, so without armcpu-self-ipi=1 no core gets IPIs or enters idle. Older ArmCpu parses it as `!= 0` (default on): harmless.
+SELF_IPI_ARG = 'armcpu-self-ipi=1'
+SMP_PAIR = ('sheng-smp=1', 'smp=1')
+SMP_ARGS = (*SMP_PAIR, SELF_IPI_ARG)
 # The complete sheng- prefix removals at the current platform pins. A KC carrying the new C string must not
 # receive only the legacy spelling. Optional diagnostic arguments stay optional unless the profile used one.
 RENAMED_PLATFORM_ARGS = (
@@ -91,13 +95,15 @@ def name_of(arg):
 
 
 def with_smp_compatibility(args):
-    """Pair an explicitly enabled old or new ArmCpu SMP argument for cross-KC profiles."""
+    """Pair an explicitly enabled old or new ArmCpu SMP argument for cross-KC profiles, and add the boot self-IPI."""
     args = list(args)
-    old, new = SMP_ARGS
+    old, new = SMP_PAIR
     if old in args and new not in args:
         args.insert(args.index(old) + 1, new)
     elif new in args and old not in args:
         args.insert(args.index(new), old)
+    if (old in args or new in args) and not any(name_of(arg) == name_of(SELF_IPI_ARG) for arg in args):
+        args.insert(max(args.index(arg) for arg in SMP_PAIR if arg in args) + 1, SELF_IPI_ARG)
     return args
 
 
