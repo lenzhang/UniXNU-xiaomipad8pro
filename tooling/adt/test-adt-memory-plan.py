@@ -65,6 +65,22 @@ class RoundTrip(unittest.TestCase):
         bad[at] = 1
         with self.assertRaisesRegex(ValueError, 'zeroed placeholder'):
             x.ensure_memory_plan_placeholders(bad)
+        # /chosen/piano-inherited-dma: the Final inherited-DMA count, one zeroed u32 the hand-off fills after ExitBootServices.
+        self.assertEqual(values['piano-inherited-dma'], bytes(4))
+        self.assertIn('piano-inherited-dma', x.NAMES)
+        bad = bytearray(out)
+        bad[bad.index(b'piano-inherited-dma\0') + 36] = 1
+        with self.assertRaisesRegex(ValueError, 'zeroed placeholder'):
+            x.ensure_memory_plan_placeholders(bad)
+        # the five-property set of an earlier build is incomplete now, never silently completed
+        five = bytearray(out)
+        at = five.index(b'piano-inherited-dma\0')
+        del five[at:at + 36 + 4]
+        off, _ = x.find_chosen(out)
+        struct.pack_into('<I', five, off, struct.unpack_from('<I', five, off)[0] - 1)
+        self.assertFalse(x.has_memory_plan(bytes(five)))
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            x.ensure_memory_plan_placeholders(bytes(five))
 
     def test_malformed_inputs(self):
         tree = old_tree()

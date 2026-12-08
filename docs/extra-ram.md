@@ -11,6 +11,12 @@ what a builder, an installer and a user meet. The pages from [History](#history)
   ADT's own static values, only for an ADT without the placeholders) and writes the plan into `/chosen`: `dram-base`, `dram-size`,
   `darwinboot-memory-size` and `piano-memory-plan`. A unit gets `hw.memsize` from what it really has: about 15.1 GiB on a 16 GB
   unit and 23.1 GiB on a 24 GB one (the design's targets; the hardware checklist Q1 and Q2 decides).
+- **The hand-off stops the two controllers first.** The DXE heap holds the firmware's USB event buffer and UFS lists, so its pages
+  enter the VM only when both controllers show their stop. A fastboot RAM boot arrives with the USB gadget still running, so
+  after ExitBootServices and before the Final read 0006 halts the DWC3 device (RUN_STOP cleared, the events taken, DSTS.DEVCTRLHLT
+  waited for, at most 1 s) and waits for both UFS doorbells to clear (at most 0.5 s, checked twice). A wait that runs out leaves
+  the read unknown and the whole heap out, as before. `/chosen/piano-inherited-dma` (one u32) records the Final count: 0xffffffff
+  unknown, otherwise the ranges kept out (the event buffer and the two UFS lists are 3).
 - **The kernel manages it all.** Excluded ranges inside the window and the DRAM outside it adopted (k27 0130 to 0134); every
   budget a share of the memory the kernel manages (k27 0137): the compressor pool is `6144/13308` of it, at least 2 GiB, which is
   the 6 GiB the old line pinned on the 16 GB unit's window.

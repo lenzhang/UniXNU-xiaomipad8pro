@@ -9,6 +9,10 @@ FDT/EFI map (L0/L1). Without the complete set, a new FD selects L2.
 
 The placeholders are zero for their readers too, not only for DarwinBoot: an FD without the probe leaves them as they are, and
 the kernel reads an all-zero darwinboot-dram-banks as no list (patches/k27/0138), so dram-base/dram-size decide what is DRAM there.
+
+piano-inherited-dma is one u32 the hand-off writes after ExitBootServices: the Final inherited-DMA count (0xffffffff = unknown, the
+DXE heap stays out; n = the firmware's DMA ranges kept out of the VM). The FD takes it as optional (an ADT without it still boots);
+this tool always adds it, and the memory-plan set is the six names.
 """
 import struct
 from pathlib import Path
@@ -19,6 +23,7 @@ PLACEHOLDERS = (
     ('darwinboot-memory-outside', 128 * 16),
     ('darwinboot-memory-outside-kept', 16 * 16),
     ('piano-memory-plan', 80),
+    ('piano-inherited-dma', 4),
 )
 NAMES = frozenset(name for name, _ in PLACEHOLDERS)
 
