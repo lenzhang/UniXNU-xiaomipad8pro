@@ -150,11 +150,68 @@ struct Owner {
   enum Phase { Idle, Reserved, Running, Closing, Poisoned } phase = Idle;
   uint32_t id=0, serial=0;
   bool owns(uint32_t s) const {return s&&s==id&&(phase==Reserved||phase==Running);}
-  int acquire(uint32_t *s) {if(!s)return -22;if(phase!=Idle||serial==0xffff)return -16;*s=id=0x56360000u|++serial;phase=Reserved;return 0;}
+  // The id is 0x56360000 | serial. A lone Owner counts on its own; the native slots below share ONE serial per boot
+  // (idSerial), so two live sessions never draw the same id.
+  int acquire(uint32_t *s, uint32_t *idSerial = nullptr) {
+    if(!s)return -22;
+    uint32_t &counter=idSerial?*idSerial:serial;
+    if(phase!=Idle||counter==0xffff)return -16;
+    *s=id=0x56360000u|++counter;serial=counter;phase=Reserved;return 0;
+  }
   bool start(uint32_t s) {if(!owns(s)||phase!=Reserved)return false;phase=Running;return true;}
   int closing(uint32_t s,bool loans) {if(!owns(s))return -22;if(loans)return -16;phase=Closing;return 0;}
   // DMA release proves memory safety, not a healthy device. A failed session
   // must never bootstrap a new physical core in this boot.
   void closed(bool held,int error=0) {if(phase!=Closing)return;phase=(held||error)?Poisoned:Idle;id=0;}
+};
+// Native decoder slots (PianoVideo.cpp; tests/native_slots_host.cpp): kMaxNativeSessions leases and one session owner per live
+// lease, every id drawn from ONE serial per boot (0x5636xxxx; the first id of a boot is 0x56360001), so sessions of different
+// slots never share an id. The encoder has its own lease (encoder): exclusive with every slot. A Poisoned lease anywhere is a
+// core quarantine: nothing is granted again and the effective limit reads 0. Not synchronized: the kernel serializes every
+// transition under its lock. SessionOwner is the native owner type; it is opaque here.
+constexpr unsigned kMaxNativeSessions = 4;
+constexpr unsigned kNativeSessionLimit = 1;   // the effective limit of this step: one live decoder session
+template <class SessionOwner> struct NativeSlots {
+  Owner lease[kMaxNativeSessions] = {};
+  SessionOwner *owner[kMaxNativeSessions] = {};
+  Owner encoder;
+  uint32_t serial = 0;                   // the boot's one id serial
+  unsigned limit = kNativeSessionLimit;  // raised only by the host test
+  unsigned live() const { unsigned n=0;for(const auto &s:lease)n+=s.phase!=Owner::Idle;return n; }
+  bool quarantined() const {
+    if(encoder.phase==Owner::Poisoned)return true;
+    for(const auto &s:lease)if(s.phase==Owner::Poisoned)return true;
+    return false;
+  }
+  unsigned sessionLimit() const { return quarantined()?0:limit; }
+  // The slot whose lease owns sid, else -1; and its owner (none before prepare or after a failed close).
+  int find(uint32_t sid) const { for(unsigned i=0;i<kMaxNativeSessions;++i)if(lease[i].owns(sid))return int(i);return -1; }
+  SessionOwner *ownerOf(uint32_t sid) const { const int i=find(sid);return i<0?nullptr:owner[i]; }
+  // Reserve the first free slot under the effective limit: 0 with its new id in *sid. -45 under quarantine; else -16 with
+  // *phase the refuser's (the encoder's, else the first live slot's; Idle when the limit is reached with no live slot or the
+  // serial is spent). A null sid is -22. Nothing is touched on a refusal.
+  int acquire(uint32_t *sid, unsigned *phase) {
+    *phase=0;
+    if(quarantined())return -45;
+    if(!sid)return -22;
+    if(encoder.phase!=Owner::Idle){*phase=unsigned(encoder.phase);return -16;}
+    for(const auto &s:lease)if(s.phase!=Owner::Idle){*phase=unsigned(s.phase);break;}
+    if(live()>=limit||serial==0xffff)return -16;
+    for(unsigned i=0;i<kMaxNativeSessions;++i)
+      if(lease[i].phase==Owner::Idle)return lease[i].acquire(sid,&serial);
+    return -16;
+  }
+  // The encoder's reservation: -45 under quarantine, -16 while a decoder slot is live (it holds the core) or another
+  // encoder holds the lease. A null sid is -22.
+  int acquireEncoder(uint32_t *sid) {
+    if(quarantined())return -45;
+    if(!sid)return -22;
+    if(live())return -16;
+    return encoder.acquire(sid,&serial);
+  }
+  // closing() needs the lease still Reserved or Running (find(sid) succeeds); the slot index is kept for closed().
+  int closing(uint32_t sid, bool loans) { const int i=find(sid);return i<0?-22:lease[i].closing(sid,loans); }
+  void closed(int slot, bool held, int error=0) { if(slot>=0&&slot<kMaxNativeSessions)lease[slot].closed(held,error); }
+  void encoderClosed(bool held, int error=0) { encoder.closed(held,error); }
 };
 } }

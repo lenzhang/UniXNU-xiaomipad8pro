@@ -102,8 +102,8 @@ template<class Core> struct SelfTest {
 }
 }
 ''' + section(source, 'struct DirectTarget {', '} gDirectStats;') + '''} gDirectStats;
-NativeOwner *gNativeOwner;
-stream::Owner gNativeState;
+// The production slot registry (VideoStreamState.h): one lease and one owner per live session.
+stream::NativeSlots<NativeOwner> gNative;
 ''' + section(source, 'namespace {\nuint64_t directKey', 'extern "C" void piano_video_direct_report')
     + section(source, 'extern "C" int piano_video_native_output_arm', 'extern "C" void piano_video_native_cancel')
     + '''
@@ -124,9 +124,11 @@ static void run(bool oldMapping, bool restoreTimeout)
   assert(buildArena(core.tables,layout,arena.data()));
   const auto pristine=words;
   const Buffer &slot0=*layout.find(Raw,0),&slot1=*layout.find(Raw,1);
-  gNativeOwner=&owner;gNativeState={};gDirectStats={};
+  gNative={};gDirectStats={};
   uint32_t sid;
-  assert(!gNativeState.acquire(&sid));
+  unsigned phase=0;
+  assert(!gNative.acquire(&sid,&phase));
+  gNative.owner[gNative.find(sid)]=&owner;
   const uint64_t bytes=layout.rawBytes();
   owner.directMode=2;owner.plannedStride=layout.picStride();owner.plannedScanlines=layout.picScanlines();
   owner.directPageCap=bytes/4096;owner.directPages=new uint64_t[owner.directPageCap];
