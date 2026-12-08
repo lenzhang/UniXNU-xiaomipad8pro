@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Verify synthetic Android v2 containers with an in-memory FAT file listing."""
+"""Verify synthetic Android v2 containers with an in-memory FAT file listing, and the RAM builder's pool-only preflight
+(build-ram-images.py: a pool-only line needs data-persist=2)."""
 import contextlib
 import hashlib
 import importlib.util
@@ -26,6 +27,7 @@ def load(name):
 vr = load('verify-ram-images')
 builder = load('build-ram-images')
 PAGE = 2048
+POOL_SEED = b'DBRDISK1' + struct.pack('<II', 1, 4096) + struct.pack('<QQ', 128 << 30, 0)   # the installed pool's 32-byte seed
 
 
 def digest(data):
@@ -265,6 +267,138 @@ class VerifyRamImages(unittest.TestCase):
         self.check_result(1, 'replacement or flattening requires the recorded guarded mode')
         self.info['data_store']['replace'] = '1'
         self.check_result(0, 'PASS: 0 failure(s)')
+
+
+POOL_REFUSED = [
+    'native-ufs-root=1 native-ufs-pool-only=1 data-persist=0',      # the 2026-12-08 recipes
+    'native-ufs-root=1 native-ufs-pool-only=1 data-persist=1',
+    'native-ufs-root=1 native-ufs-pool-only=1',                      # no data-persist: NativeUfs needs the argument once
+    'native-ufs-root=1 native-ufs-pool-only=1 data-persist=0 data-persist=2',
+    'native-ufs-root=1 native-ufs-pool-only=1 data-persist=2 native-ufs-pool-only=1',
+    'native-ufs-root=1 native-ufs-pool-only=2 data-persist=2',
+    'native-ufs-root=1 native-ufs-pool-only=0 native-ufs-pool-only=0 data-persist=0',
+]
+
+
+class PoolOnlyPreflight(unittest.TestCase):
+    """build-ram-images.py's preflight on the merged kernel arguments of both XNU entries: the refused and the accepted profiles,
+    through macos_payload itself (a tiny ADT, the installed pool's 32-byte seed, a KC carrying the strings the builder looks for, a
+    stub FAT writer)."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        ba = builder.boot_args_module()
+        self.identity = builder.persist_common().seed_info(POOL_SEED)['identity_sha256']
+        self.assertEqual(self.identity[:16], '697eadd161b5031f')   # the installed pool seed (TRIPLE-OS-DISK-ARCHITECTURE.md 5.1)
+        self.fixtures = {'kc': b'fixture KC\0data-store-replace\0(data-store-lba source=%s)\0macos_data\0' + ba.KC_MARKER + b'\0'
+                         + ba.MERGED_SYSCTL_MARKER + b'\0',
+                         'trust': b'fixture trust', 'seed': POOL_SEED, 'adt': ba.tiny_adt()}
+        for patcher in (patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith('PIANO_')}, clear=True),
+                        patch.object(builder, 'K27_ARGS', ['debug=0x14e', 'native-ufs-root=1', 'native-ufs-diagnostics=1',
+                                                           'data-persist=2', 'piano-reset-after=45', 'piano-reset-to=bootloader']),
+                        patch.object(builder, 'payload', self.payload)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.menu = None
+        self.builds = 0
+
+    def payload(self, stage, image, label, size_mib):
+        self.menu = (stage / 'EFI/UniXNU/unixnu.toml').read_text()
+        image.write_bytes(b'fixture FAT')
+
+    def build(self, exact=None, extra=None, persist=None, installed=None, long_line=False, adt=None):
+        """(the macOS image record, the menu text) of macos_payload on the fixtures, in a fresh work directory; SystemExit when
+        the builder refuses. LONG_LINE adds piano-* arguments enough to move part of the line into the ADT tail (k27 0066), as
+        every real image has. ADT replaces the input ADT."""
+        self.menu = None
+        self.builds += 1
+        work = self.root / f'build{self.builds}'
+        work.mkdir()
+        files = {name: work / name for name in ('kc', 'trust', 'seed', 'adt')}
+        for name, path in files.items():
+            path.write_bytes(self.fixtures[name] if name != 'adt' or adt is None else adt)
+        for key, value in (('PIANO_EXACT_ARGS', exact), ('PIANO_EXTRA_ARGS', extra), ('PIANO_DATA_PERSIST', persist),
+                           ('PIANO_INSTALLED_SEED', installed)):
+            os.environ.pop(key, None)                      # every profile starts without the previous one's variables
+            if value is not None:
+                os.environ[key] = value
+        if long_line:
+            with patch.object(builder, 'K27_ARGS', [*builder.K27_ARGS, *[f'piano-test-{n}=1' for n in range(80)]]):
+                return self.pack(work)
+        return self.pack(work)
+
+    def pack(self, work):
+        with contextlib.redirect_stderr(io.StringIO()):
+            image, record = builder.macos_payload(work, work / 'kc', work / 'trust', work / 'seed', work / 'adt', 1781280000)
+        return record, self.menu
+
+    def refused(self, **profile):
+        with self.assertRaises(SystemExit) as caught:
+            self.build(**profile)
+        text = str(caught.exception)
+        self.assertIn('NativeUfs.cpp:4427', text)
+        self.assertIn('pool-only requires native-ufs-root=1, a macos_data or linux_data store and data-persist=2', text)
+        self.assertIn('NativeRamBlock.cpp:499', text)
+        self.assertIn('launchd never runs', text)
+        self.assertIsNone(self.menu, 'refused before the menu is written')
+        return text
+
+    def test_the_rule_is_nativeufs_gate(self):
+        for line in POOL_REFUSED:
+            with self.subTest(line=line):
+                self.assertEqual(builder.pool_only_line(line.split()), 'refused')
+        self.assertEqual(builder.pool_only_line('native-ufs-root=1 native-ufs-pool-only=1 data-persist=2'.split()), 'ok')
+        for line in ('native-ufs-root=1 data-persist=0', 'native-ufs-root=1 native-ufs-pool-only=0 data-persist=0', 'debug=0x14e'):
+            with self.subTest(line=line):
+                self.assertEqual(builder.pool_only_line(line.split()), 'off')
+
+    def test_preflight_names_the_entries(self):
+        lines = {'macos-8cpu': 'native-ufs-root=1 data-persist=0 native-ufs-pool-only=1',
+                 'macos-1cpu': 'native-ufs-root=1 native-ufs-pool-only=1 cpus=1', 'tools': 'reset=1'}
+        with self.assertRaises(SystemExit) as caught:
+            builder.pool_only_preflight(lines)
+        text = str(caught.exception)
+        self.assertIn('  macos-8cpu: data-persist=0 native-ufs-pool-only=1\n  macos-1cpu: native-ufs-pool-only=1\n', text)
+        builder.pool_only_preflight({'macos-8cpu': 'native-ufs-root=1 native-ufs-pool-only=1 data-persist=2 sheng-smp=1 smp=1',
+                                     'macos-1cpu': 'native-ufs-root=1 native-ufs-pool-only=1 data-persist=2 cpus=1'})
+        builder.pool_only_preflight({'macos-8cpu': 'native-ufs-root=1 data-persist=0'})
+
+    def test_volatile_pool_profiles_are_refused(self):
+        """w49-r5u9p scripts/package-ram.sh (PIANO_EXTRA_ARGS with native-ufs-pool-only=1, PIANO_DATA_PERSIST=0, the full default
+        line and its ADT tail) and w49-r5u9q scripts/package-ram-q.sh (PIANO_EXACT_ARGS = the installed line with data-persist=0)."""
+        text = self.refused(extra='native-ufs-pool-only=1 piano-usb=2 piano-usb-net=1', persist='0', long_line=True)
+        self.assertIn('macos-8cpu: data-persist=0 native-ufs-pool-only=1', text)
+        exact = ('native-ufs-root=1 panic_on_crash_disabled=1 piano-boot-guard=180 data-persist=0 sheng-smp=1 smp=1 '
+                 'native-ufs-pool-only=1 piano-usb-shell=1 piano-sleep=1')
+        text = self.refused(exact=exact, persist='0')
+        self.assertEqual(text.splitlines()[1:3], ['  macos-1cpu: native-ufs-pool-only=1 data-persist=0',
+                                                 '  macos-8cpu: native-ufs-pool-only=1 data-persist=0'])
+        self.refused(exact=exact)                 # PIANO_DATA_PERSIST unset: the line's own mode
+        self.refused(extra='native-ufs-pool-only=1', persist='1')
+
+    def test_switch_in_the_adt_tail_is_the_kernel_line(self):
+        """The preflight reads the merged arguments: a short line leaves the input ADT's own /chosen/piano-boot-args (the set k27 0066
+        appends without a selector) alone, and a native-ufs-pool-only there is as refused as one on the loader line."""
+        ba = builder.boot_args_module()
+        self.refused(exact='native-ufs-root=1 data-persist=0 piano-usb-shell=1',
+                     adt=ba.with_set(ba.tiny_adt(), None, ['native-ufs-pool-only=1']))
+
+    def test_bootable_profiles_are_built(self):
+        """Accepted: the pool line with data-persist=2 and the installed seed (the owner's store resumed read-write: the only
+        line that reaches launchd on the pool layout), and volatile lines without pool-only."""
+        record, menu = self.build(exact='native-ufs-root=1 piano-boot-guard=180 native-ufs-pool-only=1 data-persist=2 '
+                                       'piano-usb-shell=1 sheng-smp=1 smp=1', installed=self.identity)
+        self.assertEqual((record['data_store']['data_persist'], record['data_store']['same_seed']), (2, True))
+        self.assertIn(' native-ufs-pool-only=1 piano-usb-shell=1 data-persist=2 sheng-smp=1 smp=1', record['cmdline_8cpu'])
+        self.assertEqual(menu.count('args = "'), 2)
+        record, menu = self.build(extra='piano-test-extra=1', persist='0', long_line=True)   # piano-usb-shell is a merged reader: check_userland's
+        self.assertEqual(record['data_store']['data_persist'], 0)
+        self.assertNotIn('native-ufs-pool-only', record['boot_args']['boot_args_8cpu'])
+        self.assertEqual(menu.count('args = "'), 2)
+        record, menu = self.build(extra='native-ufs-pool-only=0 piano-usb-shell=1', persist='0')
+        self.assertEqual(record['data_store']['data_persist'], 0)
 
 
 if __name__ == '__main__':

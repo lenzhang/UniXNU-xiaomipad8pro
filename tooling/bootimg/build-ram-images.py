@@ -23,6 +23,13 @@ The Data store (docs/data-store.md): a macOS image opens the tablet's store (dat
 (PIANO_INSTALLED_SEED in ~/.config/piano/env, or out/persistent/installed.json), else it runs Data volatile (data-persist=0), with a
 note on stderr either way. PIANO_DATA_PERSIST=0|1|2 overrides that (2 with another seed: the RAM test of the store guard, which keeps
 the store); PIANO_DATA_STORE_REPLACE=1|<8 hex> and PIANO_DATA_STORE_FLATTEN=1 add data-store-replace / data-store-flatten=1.
+Pool-only (native-ufs-pool-only=1, the installed pool layout: the root and the owner's Data are volumes of one APFS container on the
+store disk) boots from the resumed store only: NativeUfs takes the line only with data-persist=2 (package/NativeUfs/NativeUfs.cpp:4427)
+and NativeRamBlock publishes the Data disk only when the store resumed read-write (package/NativeRamBlock/NativeRamBlock.cpp:499).
+Such a line with another data-persist is refused here (pool_only_preflight): on the tablet it has no root and no Data disk, XNU waits
+for the root's IOMedia until the reset, and launchd never runs (2026-12-08). The pool disk has no SHNGROOT root for the line without
+pool-only, so a kernel-only run there leaves native-ufs-pool-only out, and a run that needs launchd boots data-persist=2 with the
+installed seed (the owner's store is resumed and written).
 
 PIANO_SENSOR_PACK=PACK (docs/drivers/sensors.md section 5b): the macOS image (and the dump image) carries this unit's sensor pack as
 Payloads/kernel.macho.gpuaddon (package/PianoSensors/tools/sensor_addon.py), which DarwinBoot hands to the kernel through the ADT's
@@ -499,6 +506,53 @@ def exact_store_mode(args):
     return modes[0] if modes else '0'
 
 
+# Pool-only (package/NativeUfs): the installed pool layout since 2026-11-29, where the root and the owner's Data are volumes of one
+# APFS container on the store disk, so the root exists only inside the RESUMED store. NativeUfs::start takes the line only with
+# data-persist=2 (NativeUfs.cpp:4427; RootLayout.h poolBootArgumentsValid) and NativeRamBlock publishes the Data disk under pool-only
+# only when the store resumed read-write (NativeRamBlock.cpp:499, 617). native-ufs-pool-only=1 with data-persist=0 (the 2026-12-08
+# recipes) gave neither a root window nor a Data disk: XNU waited for the pool root's IOMedia until the reset and launchd never ran
+# (pad1, four consoles). The pool disk has no SHNGROOT root for the line without pool-only, so no data-persist=0 line boots there:
+# refused here, before the menu and the FAT are written.
+POOL_ONLY = 'native-ufs-pool-only'
+
+
+def pool_only_line(words):
+    """'off' for a non-pool line (no native-ufs-pool-only, or exactly one =0), 'ok' for a pool line NativeUfs takes (exactly one
+    native-ufs-pool-only=1 and one data-persist=2), 'refused' for every other line that names the switch: NativeUfs::start's
+    decision for these two arguments (NativeUfs.cpp:4422-4429). WORDS: a kernel argument line with its ADT tail."""
+    pool = [x for x in words if x.split('=', 1)[0] == POOL_ONLY]
+    if not pool or pool == [POOL_ONLY + '=0']:
+        return 'off'
+    persist = [x for x in words if x.split('=', 1)[0] == 'data-persist']
+    return 'ok' if pool == [POOL_ONLY + '=1'] and persist == ['data-persist=2'] else 'refused'
+
+
+def pool_only_preflight(entries):
+    """PREFLIGHT: refuse a macOS RAM image whose kernel arguments NativeUfs refuses for pool-only (pool_only_line 'refused').
+    ENTRIES maps each XNU entry's name to the arguments the kernel gets (its loader line with the ADT's tail)."""
+    bad = []
+    for entry, merged in entries.items():
+        words = merged.split()
+        if pool_only_line(words) == 'refused':
+            shown = ' '.join(x for x in words if x.split('=', 1)[0] in (POOL_ONLY, 'data-persist')) or 'no data-persist'
+            bad.append(f'  {entry}: {shown}')
+    if bad:
+        raise SystemExit('native-ufs-pool-only: NativeUfs takes a pool-only line only as one native-ufs-pool-only=1 with one '
+                         'data-persist=2. Refused, no image is built (the line as the kernel reads it):\n'
+                         + '\n'.join(bad)
+                         + '\nNativeUfs refuses it before it touches the controller (package/NativeUfs/NativeUfs.cpp:4427: "pool-only '
+                         'requires native-ufs-root=1, a macos_data or linux_data store and data-persist=2") and NativeRamBlock then '
+                         'refuses the Data disk (package/NativeRamBlock/NativeRamBlock.cpp:499: "pool-only requires a read-write store '
+                         'without reset, replace or flatten"): no IOMedia carries the root, XNU waits ("Waiting on <dict ... IOMedia '
+                         '...") until the boot guard or piano-reset-after resets the tablet, and launchd never runs (pad1 2026-12-08, '
+                         'four consoles).\n'
+                         'Pool-only boots from the resumed owner\'s store only, so the pool layout has no volatile-Data boot: a '
+                         'kernel-only run leaves native-ufs-pool-only out (no root there either: NativeUfs finds no SHNGROOT manifest '
+                         'on that disk); a run that needs launchd on that layout boots data-persist=2 with the installed seed '
+                         '(PIANO_DATA_PERSIST=2 --seed <the installed pool seed>: the owner\'s store is resumed and written, as the '
+                         'installed system does).')
+
+
 def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
     stage = work / 'macos-stage'
     payloads = stage / 'EFI/UniXNU/Payloads'
@@ -584,6 +638,8 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
                      'adt_sha256': sha(adt_file)}
         print(f'piano-boot-args: {len(tail)} argument(s), {boot_args["tail_bytes"]} bytes in /chosen/{boot_args["property"]}; lines '
               f'{len(one)}/{len(smp)} bytes, boot-args {len(merged)} bytes (8 CPUs)', file=sys.stderr)
+    # The arguments as the kernel reads them (loader line + ADT tail) against NativeUfs's pool-only gate, before the menu is written.
+    pool_only_preflight({entry: ba.merged(line, adt_file.read_bytes())[0] for entry, line in (('macos-1cpu', one), ('macos-8cpu', smp))})
     resumes = store_record['data_persist'] == 2
     seed_reader_source = seed if not resumes or not store_record['same_seed'] else None
     # a scratch store (PIANO_SCRATCH_PLAN) holds only its own seed's userland: no installed layer is ever applied to it, so the
