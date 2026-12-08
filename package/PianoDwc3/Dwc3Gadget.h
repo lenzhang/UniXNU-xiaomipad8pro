@@ -69,6 +69,9 @@ struct GadgetStats {
   // EP0 back to its SETUP phase the controller's way (USB-WEDGE.md): SET STALL for a stage the core still owes; commands not issued
   // while the gadget is wedged; the controller recoveries (RUN_STOP off, DCTL.CSFTRST, device side again) and the wedges behind them.
   uint32_t ep0Resyncs, cmdSkipped, wedges, recoveries;
+  // tick()'s reconnect of a suspended link that never configured (REA-pad2-dwc3-nohost): attempts, those whose soft disconnect/connect
+  // did not go through (the USB thread then recovers the controller), and the attempts after which the host did configure the device.
+  uint32_t suspReconnects, suspReconnectFailed, suspRecovered;
 };
 
 template <class Hal>
@@ -289,14 +292,26 @@ public:
   // core's own control state machine is back in its SETUP phase and the host's next request lands. Arming SETUP alone left the
   // core owing that stage: no SETUP completed any more (energy-e4 after wake 2, USB-WEDGE.md). While a host is attached but has
   // not configured the device: a snapshot every 2 s (at most 30 per bus reset). Nothing while wedged (the USB thread recovers).
-  void tick()
+  //
+  // reconnectOk false: the controller is not the gadget's to touch now (system sleep kept, a hand-off), so the suspended-link
+  // reconnect below does not run. A halted core (RUN_STOP off) never gets one either.
+  void tick(bool reconnectOk = true)
   {
     if (!stats.connects || wedged_ || phase == kIdle) return;
     const uint64_t now = h->nowUs();
+    if (suspOutstanding && configured()) {   // the host enumerated again after one of the reconnects below
+      suspOutstanding = false;
+      suspRetries = 0;
+      ++stats.suspRecovered;
+      h->note("suspended link: the host configured the device after the reconnect (%u attempts, %u recovered)", stats.suspReconnects,
+              stats.suspRecovered);
+    }
     if (busSuspended()) {
       ep0Paused = true;
+      suspendedReconnect(now, reconnectOk);
       return;
     }
+    suspNotConfigured = false;
     if (ep0Paused) {
       ep0Since = lastSetupUs = now;
       ep0Paused = false;
@@ -327,12 +342,52 @@ public:
     }
   }
 
-  // RUN_STOP off, the endpoints and the event buffer set up again, RUN_STOP on (the counters are kept).
-  void reconnect()
+  // RUN_STOP off, the endpoints and the event buffer set up again, RUN_STOP on (the counters are kept). False: it did not go through
+  // (the USB thread takes the soft-reset recovery path).
+  bool reconnect()
   {
-    if (!quiesce()) return;   // the USB thread takes the soft-reset recovery path
+    if (!quiesce()) return false;
     h->udelay(300000);   // long enough for the host to see the detach
-    sleepConnect();
+    return sleepConnect();
+  }
+
+  // A link in U3/L2 (the host suspended the bus or left its port disabled) with the device NOT configured has no way out by itself:
+  // the SETUP-based reconnect in tick() needs a live link, and the pull-up stays asserted for a host that no longer looks (pad2,
+  // REA-pad2-dwc3-nohost.md). After kSuspNotConfiguredUs of it, the same bounded reconnect() runs: a soft disconnect and connect, so the
+  // host's port detects the device afresh. Bounds: never configured (a configured link in U3 is the host's selective suspend, and the
+  // host's resume signalling brings it back); a back-off between attempts (10 s, doubling to 60 s, from the end of the last attempt;
+  // the count starts over when the host configures the device); at most kSuspMaxPerMinute attempts in any 60 s. One note per attempt.
+  static constexpr uint64_t kSuspNotConfiguredUs = 10000000, kSuspBackoffBaseUs = 10000000, kSuspBackoffMaxUs = 60000000,
+                            kSuspWindowUs = 60000000;
+  static constexpr unsigned kSuspMaxPerMinute = 3;
+  void suspendedReconnect(uint64_t now, bool reconnectOk)
+  {
+    using namespace dwc3;
+    if (configured() || !reconnectOk || (h->rd(DSTS) & DSTS_DEVCTRLHLT)) {
+      suspNotConfigured = false;
+      return;
+    }
+    if (!suspNotConfigured) {
+      suspNotConfigured = true;
+      suspNotConfiguredSince = now;
+    }
+    if (now - suspNotConfiguredSince < kSuspNotConfiguredUs || now < suspNextUs) return;
+    // Once N attempts are on record, the oldest of them is the slot the next one replaces.
+    if (suspTimes >= kSuspMaxPerMinute && now - suspTime[suspTimePos] < kSuspWindowUs) return;
+    suspTime[suspTimePos] = now;
+    suspTimePos = (suspTimePos + 1) % kSuspMaxPerMinute;
+    if (suspTimes < kSuspMaxPerMinute) ++suspTimes;
+    ++stats.suspReconnects;
+    h->note("suspended link, not configured for %u s: soft disconnect, connect again (attempt %u, %u recovered, %u failed; next not "
+            "before %u s)", unsigned((now - suspNotConfiguredSince) / 1000000), stats.suspReconnects, stats.suspRecovered,
+            stats.suspReconnectFailed, unsigned(suspBackoffUs() / 1000000));
+    suspOutstanding = true;
+    const bool ok = reconnect();
+    if (!ok) ++stats.suspReconnectFailed;
+    const uint64_t after = h->nowUs();   // reconnect() waits 300 ms
+    suspNextUs = after + suspBackoffUs();
+    if (suspRetries < 8) ++suspRetries;
+    suspNotConfiguredSince = after;   // and suspNotConfigured stays true: the threshold counts from the attempt
   }
 
   // A system sleep without a host kept (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
@@ -454,6 +509,12 @@ private:
   uint64_t ep0Since, lastSnapshot;    // EP0's last progress; the last periodic snapshot
   uint64_t lastSetupUs;               // the last SETUP packet
   uint32_t snapshots, reconnects = 0;
+  bool suspNotConfigured = false;        // the link is suspended with no configuration, since suspNotConfiguredSince (the last attempt, if later)
+  uint64_t suspNotConfiguredSince = 0;
+  uint64_t suspNextUs = 0;               // the back-off: no suspended-link reconnect before this
+  uint64_t suspTime[kSuspMaxPerMinute] = {};   // the last attempts (a ring), for the per-minute bound
+  unsigned suspTimes = 0, suspTimePos = 0, suspRetries = 0;
+  bool suspOutstanding = false;          // an attempt was made and the host has not configured the device since
   bool wedged_ = false;               // markWedged(): no endpoint command until recover()
   const char *wedgeWhy = "";
   uint32_t wedgeInfo = 0;
@@ -493,6 +554,11 @@ private:
   }
 
   volatile uint32_t *trb(unsigned phys) { return reinterpret_cast<volatile uint32_t *>(h->dma() + Layout::kTrbs + 32 * phys); }
+  uint64_t suspBackoffUs() const
+  {
+    const uint64_t b = kSuspBackoffBaseUs << (suspRetries < 3 ? suspRetries : 3);
+    return b < kSuspBackoffMaxUs ? b : kSuspBackoffMaxUs;
+  }
   bool busSuspended() { return dwc3::linkSuspended(dwc3::dstsLinkState(h->rd(dwc3::DSTS))); }
 
   bool quiesce()

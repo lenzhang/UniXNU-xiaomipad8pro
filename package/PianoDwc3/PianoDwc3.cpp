@@ -2131,8 +2131,8 @@ void usbStatus()
           "off");
   cprintf("speed %u address %u configuration %u; events %u (device %u): resets %u connects %u disconnects %u erratic %u overflows %u\n",
           s.speed, s.address, s.configuration, s.events, s.deviceEvents, s.resets, s.connects, s.disconnects, s.erratic, s.overflows);
-  cprintf("setups %u stalls %u EP0 timeouts %u resyncs %u; command errors %u timeouts %u (last %08x) skipped %u start errors %u stale %u; "
-          "notes dropped %llu\n", s.setups, s.stalls, s.ep0Timeouts, s.ep0Resyncs, s.cmdErrors, s.cmdTimeouts, s.lastCmdFailure, s.cmdSkipped,
+  cprintf("suspended-link reconnects %u failed %u recovered %u; setups %u stalls %u EP0 timeouts %u resyncs %u; command errors %u timeouts %u (last %08x) skipped %u start errors %u stale %u; "
+          "notes dropped %llu\n", s.suspReconnects, s.suspReconnectFailed, s.suspRecovered, s.setups, s.stalls, s.ep0Timeouts, s.ep0Resyncs, s.cmdErrors, s.cmdTimeouts, s.lastCmdFailure, s.cmdSkipped,
           s.startErrors, s.stale, gNotes.dropped);
   cprintf("wedge: %s; wedges %u, controller recoveries %u (%u in a row, at most %u; %s); piano-usb-wedge-sim=%u\n",
           gGadget.wedged() ? gGadget.wedgeReason() : "no", s.wedges, s.recoveries, gRecovery.attempts(), UsbRecovery::kTries,
@@ -2593,7 +2593,7 @@ void usbThread(void *, wait_result_t)
     }
     const bool moved = !gGadget.wedged() && logPump();
     gGadget.pump();
-    gGadget.tick();
+    gGadget.tick(!kept && clocked && controllerAwake());   // the suspended-link reconnect never runs in a sleep's kept state
     if (!kept && gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
       gWedgeSimAtMs = 0;
       gGadget.markWedged("simulated: piano-usb-wedge-sim, as a timed-out endpoint command", gArgs.wedgeSim);
@@ -2686,8 +2686,9 @@ void usbThread(void *, wait_result_t)
     pianoirq::WakeStats::Window w;
     if (wakes.due(nowNs() / 1000000, &w)) {
       gHal.note("idle: %u wakeups in %u s, irq %u (kick %u, timer %u; passes busy %u open %u configured %u no-host %u; %s; link state %u, "
-                "configuration %u; SPI 133 count %llu)", w.wakeups, w.seconds, w.irqs, w.kicks, w.timeouts, passes[0], passes[1], passes[2],
-                passes[3], gIrqMode ? "interrupt" : "polled", a.linkState, gGadget.stats.configuration, (unsigned long long)gIrqLine.count());
+                "configuration %u; suspended-link reconnects %u failed %u recovered %u; SPI 133 count %llu)", w.wakeups, w.seconds, w.irqs, w.kicks, w.timeouts, passes[0], passes[1], passes[2],
+                passes[3], gIrqMode ? "interrupt" : "polled", a.linkState, gGadget.stats.configuration, gGadget.stats.suspReconnects,
+                gGadget.stats.suspReconnectFailed, gGadget.stats.suspRecovered, (unsigned long long)gIrqLine.count());
       for (uint32_t &n : passes) n = 0;
     }
   }
