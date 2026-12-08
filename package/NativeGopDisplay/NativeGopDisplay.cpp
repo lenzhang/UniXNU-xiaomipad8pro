@@ -327,6 +327,8 @@ OSObject *ioavColorWithCapabilities(uint32_t standardType, uint32_t depth, uint3
 class NativeGopDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeGopDisplay)
 public:
+    // piano-dpu-yuv: the capability keys again from the switch's state (machdep.piano_dpu_yuv, a withdrawn fullscreen-video capability).
+    static void republishYuvKeys();
     IOService *probe(IOService *, SInt32 *) override;
     bool start(IOService *) override;
     void stop(IOService *) override;
@@ -1009,6 +1011,86 @@ void registerCursorPlaneSysctl()
     sysctl_register_oid(&o);
 }
 } // namespace
+
+// piano-dpu-yuv (docs/drivers/dpu.md, "YUV base plane, increment 2"): the fullscreen-video switch, default 0. With 0 the published
+// IOMFB keys, the slot roles, the flips and the votes are exactly those of the image without it. The boot-arg is read once (here, and
+// by PianoDpu for its own side); machdep.piano_dpu_yuv writes the NativeGopDisplay side live (the roles, and the keys through
+// republishYuvKeys: CA reads them at its next display-limits update).
+namespace {
+gopcompose::YuvState gYuv;
+IOLock *gYuvLock;
+struct sysctl_oid gYuvOid;
+NativeGopDisplay *gYuvDisplay;   // the built-in display that published the keys (stop clears it)
+unsigned gYuvSwapRefusals;       // detached 420v swaps shown as nothing: counted (the fallback also withdraws the capability)
+
+bool yuvEnabled()
+{
+    return gYuvLock && gYuv.live();
+}
+
+void yuvInit()
+{
+    if (gYuvLock)
+        return;
+    gYuvLock = IOLockAlloc();
+    if (!gYuvLock)
+        return;
+    unsigned value = 0;
+    PE_parse_boot_argn(kPianoDpuYuvSwitch, &value, sizeof value);
+    gYuv = gopcompose::YuvState(pianoDpuYuvEnabled(value));
+}
+
+int yuvSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+        return EPERM;
+    int value = yuvEnabled();
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (value != 0 && value != 1)
+        return EINVAL;
+    IOLockLock(gYuvLock);
+    const bool keys = gYuv.set(value == 1);
+    IOLockUnlock(gYuvLock);
+    if (keys)
+        NativeGopDisplay::republishYuvKeys();
+    return 0;
+}
+
+void registerYuvSysctl()
+{
+    yuvInit();
+    if (!gYuvLock || gYuvOid.oid_name)
+        return;
+    auto &o = gYuvOid;
+    o.oid_parent = &sysctl__machdep_children;
+    o.oid_number = OID_AUTO;
+    o.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    o.oid_name = kPianoDpuYuvSysctl;
+    o.oid_handler = yuvSysctl;
+    o.oid_fmt = "I";
+    o.oid_descr = "NativeGopDisplay fullscreen 420v video on the base VIG pair (1) or composed by CA (0)";
+    o.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&o);
+}
+} // namespace
+
+void NativeGopDisplay::republishYuvKeys()
+{
+    NativeGopDisplay *display = gYuvDisplay;
+    if (!display)
+        return;
+    IOLockLock(gYuvLock);
+    const auto keys = gYuv.capability();
+    IOLockUnlock(gYuvLock);
+    const bool done = display->setProperty("IOMFBYUVSupportKey", keys.support) &&
+                      display->setProperty("IOMFBYUV420UnSupported", keys.unsupported420) &&
+                      display->setProperty("IOMFBYUVPackedUnSupported", keys.unsupportedPacked);
+    IOLog("NativeGopDisplay%s: yuv keys: IOMFBYUVSupportKey=%u 420Unsupported=%u PackedUnsupported=%u (piano-dpu-yuv=%u)%s\n",
+          display->logTag(), keys.support ? 1u : 0u, keys.unsupported420 ? 1u : 0u, keys.unsupportedPacked ? 1u : 0u,
+          yuvEnabled() ? 1u : 0u, done ? "" : ": not published");
+}
 
 static void registerFlipLosslessSysctl()
 {
@@ -1705,6 +1787,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
                   "offered as linear 'BGRA'; other layouts are copied\n");
         if (fFlipMode) {
             registerCursorPlaneSysctl();
+            registerYuvSysctl();
             registerFlipLosslessSysctl();
             GOPLOG("flip mode: machdep.native_gop_flip_lossless=%u (root writes 0/1: copied or flipped '&BGA' frames)\n", lossless ? 1u : 0u);
         }
@@ -1987,6 +2070,8 @@ void NativeGopDisplay::releaseStartupOwners()
 void NativeGopDisplay::stop(IOService *provider)
 {
     GOPLOG("stop\n");
+    if (gYuvDisplay == this)
+        gYuvDisplay = nullptr;
     if (fCopyLock) {
         IOLockLock(fCopyLock);
         fCopyStop = true;
@@ -3477,9 +3562,32 @@ void NativeGopDisplay::program_hardware_gated()
             memcpy(&layers.destination[i], reinterpret_cast<const uint8_t *>(swap) + kSwapLayerDestRect + 16 * i,
                    sizeof(layers.destination[i]));
             layers.geometryMask |= 1u << i;
-            if (const auto *surface = static_cast<const IOSurface *>(layers.surface[i]))
-                kinds[i] = gopcompose::slotKind(i, ioSurfacePixelFormat(surface), ioSurfaceWidth(surface), ioSurfaceHeight(surface),
-                                                fVideo.v_width, fVideo.v_height);
+            if (const auto *surface = static_cast<const IOSurface *>(layers.surface[i])) {
+                const uint32_t format = ioSurfacePixelFormat(surface);
+                if (!yuvEnabled()) {   // piano-dpu-yuv=0: the classification of the image without the switch, call for call
+                    kinds[i] = gopcompose::slotKind(i, format, ioSurfaceWidth(surface), ioSurfaceHeight(surface), fVideo.v_width,
+                                                    fVideo.v_height);
+                    continue;
+                }
+                kinds[i] = gopcompose::slotKind(i, format, ioSurfaceWidth(surface), ioSurfaceHeight(surface), fVideo.v_width,
+                                                fVideo.v_height, true, layers.destination[i]);
+                if (gopcompose::videoUnshowable(kinds[i], format)) {
+                    // A detached 420v we cannot show (windowed, 420f, slot 0/1): counted, never silent. The first one withdraws the
+                    // capability (the keys go back to "unsupported") so CA composites it from its next display-limits update; the
+                    // slot stays referenced until then and the desktop keeps its last frame.
+                    IOLockLock(gYuvLock);
+                    const bool withdraw = gYuv.noteUnshowable();
+                    IOLockUnlock(gYuvLock);
+                    if (++gYuvSwapRefusals <= 4)
+                        GOPLOG("yuv: swap %u slot %u: a detached %c%c%c%c %llux%llu is not a fullscreen 420v (dest %d,%d %dx%d): %s\n",
+                               swapID, i, int(format >> 24 & 0xff), int(format >> 16 & 0xff), int(format >> 8 & 0xff),
+                               int(format & 0xff), ioSurfaceWidth(surface), ioSurfaceHeight(surface), layers.destination[i].x,
+                               layers.destination[i].y, layers.destination[i].w, layers.destination[i].h,
+                               withdraw ? "capability withdrawn, CA composites it" : "refused");
+                    if (withdraw)
+                        republishYuvKeys();
+                }
+            }
         }
     bool cursorSwap = layers.surface[1] != nullptr;
     if (roleMapped) {
@@ -6373,9 +6481,16 @@ bool NativeGopDisplay::createDisplayAttributes()
         // UnSupported keys control bits 4/5 inverted; detachable_layer_impl rejects a format whose capability is absent. Our
         // compositor and DPU cursor path present RGB only, so keep 420v/packed video in CA's single composed base instead of
         // accepting a detached swap we would silently drop. This is required with MaxNumLayers=2, not a claim of YUV support.
-        if (!setProperty("IOMFBYUVSupportKey", false) || !setProperty("IOMFBYUV420UnSupported", true) ||
-            !setProperty("IOMFBYUVPackedUnSupported", true))
+        // piano-dpu-yuv=1 (docs/drivers/dpu.md, increment 2) publishes the capability for the fullscreen 420v case only: CA may then
+        // detach a 420v, which GopLayerRoles.h classifies (video: panel-fullscreen; anything else is withdrawn again, YuvState). With
+        // the switch at 0 these are the three literals above, unchanged.
+        yuvInit();
+        const auto yuvKeys = gYuv.capability();
+        if (!setProperty("IOMFBYUVSupportKey", yuvKeys.support) || !setProperty("IOMFBYUV420UnSupported", yuvKeys.unsupported420) ||
+            !setProperty("IOMFBYUVPackedUnSupported", yuvKeys.unsupportedPacked))
             break;
+        if (fMaxLayers > 1)
+            gYuvDisplay = this;
         if (fPhysical) {
             const auto &sink = fDpMode.sink;
             char uuid[37];

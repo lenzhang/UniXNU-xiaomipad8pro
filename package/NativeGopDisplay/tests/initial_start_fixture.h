@@ -362,6 +362,12 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   unsigned maxLayersBits = 0, layerPublications = 0, fMaxLayers = 1;
 };
 
+// piano-dpu-yuv (NativeGopDisplay.cpp's file-scope switch): the boot-arg value the test sets, read by the same yuvInit shape.
+unsigned yuvArg;
+gopcompose::YuvState gYuv;
+NativeGopDisplay *gYuvDisplay;
+void yuvInit() { gYuv = gopcompose::YuvState(yuvArg == 1); }
+
 struct {
   uint64_t held, flushed, dropped, dispatched;
 } gSwapInfoStats;
@@ -462,6 +468,21 @@ void testCursorLayerPolicy()
   // update_display_limits: YUV support off and both unsupported flags on keep 420v/packed video in CA's composed base.
   assert(!panel.yuvSupport && panel.yuv420Unsupported && panel.yuvPackedUnsupported);
   assert(panel.yuvSupportPublications == 1 && panel.yuv420Publications == 1 && panel.yuvPackedPublications == 1);
+  assert(gYuvDisplay == &panel);
+  {
+    // piano-dpu-yuv=1 publishes the fullscreen-video capability (packed video stays unsupported), still once, before registration;
+    // the switch at 0 (above) published main's keys exactly.
+    yuvArg = 1;
+    IOService nub1;
+    NativeGopDisplay on;
+    on.status = kIOReturnSuccess;
+    on.reportedHz = 120;
+    assert(on.start(&nub1) && on.registered);
+    assert(on.yuvSupport && !on.yuv420Unsupported && on.yuvPackedUnsupported);
+    assert(on.yuvSupportPublications == 1 && on.yuv420Publications == 1 && on.yuvPackedPublications == 1);
+    yuvArg = 0;
+    gYuv = gopcompose::YuvState();
+  }
 
   // Swap 1952 of 20261117-flash2242 under the two-layer contract: slot 0 cleared, the fullscreen '&BGA' desktop on slot 1,
   // '420v' video on slot 2. Without role mapping (the old fixed slots) layer 0 is off and the panel black; with it the

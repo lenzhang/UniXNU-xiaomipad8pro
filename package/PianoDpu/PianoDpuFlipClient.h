@@ -58,6 +58,14 @@ constexpr uintptr_t kPianoDpuFlipDirect = 2;
 // composed RGB pixels at the start of the inherited splash region.
 constexpr uintptr_t kPianoDpuScalePrepare = 3, kPianoDpuScalePresent = 4;
 constexpr uintptr_t kPianoDpuFlipCursor = 5;
+// The fullscreen-video flip (docs/drivers/dpu.md, "YUV base plane, increment 2"): a PianoDpuVideoRequest. Inert unless piano-dpu-yuv=1
+// (both kexts read the boot-arg; NativeGopDisplay also mirrors it in machdep.piano_dpu_yuv). PianoDpu answers kPianoDpuFlipOff
+// without it, so a caller that asks anyway changes nothing.
+constexpr uintptr_t kPianoDpuFlipVideo = 6;
+constexpr uint32_t kPianoDpuVideoVersion = 1;
+constexpr char kPianoDpuYuvSwitch[] = "piano-dpu-yuv";
+constexpr char kPianoDpuYuvSysctl[] = "piano_dpu_yuv";
+constexpr bool pianoDpuYuvEnabled(uint32_t arg) { return arg == 1; }
 constexpr uint32_t kPianoDpuCursorVersion = 1;
 constexpr char kPianoDpuCursorSwitch[] = "native-gop-display-cursor-plane";
 constexpr uint32_t kPianoDpuScaleVersion = 3;
@@ -154,6 +162,17 @@ inline bool pianoDpuValidLeaseRequest(const PianoDpuDirectRequest &r)
   return r.flip.version == kPianoDpuDirectVersion && r.flip.size >= sizeof(r) &&
          r.flip.surface && r.flip.memory && r.seed && r.producer.fresh() && !r.lease;
 }
+
+// A detached two-plane '420v' (video range) for the base VIG pair. flip.format is '420v', flip.planes 2, flip.width/height the luma
+// extent, flip.offset/rowBytes plane 0; offset1/rowBytes1 are plane 1 (the interleaved CbCr), its offset from the start of the memory.
+// matrix: 0 BT.709 limited, 1 BT.601 limited (scaler::Matrix).
+struct PianoDpuVideoRequest {
+  PianoDpuFlipRequest flip;
+  uint64_t offset1, rowBytes1;
+  uint32_t matrix;
+  bool producerComplete;
+  uint32_t routeReason;       // out: a refusal's first failing check (pianoDpuRouteReason); 0 otherwise
+};
 
 enum class PianoDpuCursorOp : uint32_t { update, clear, displayOff, displayOn };
 enum class PianoDpuCursorResult : uint32_t {
