@@ -3069,7 +3069,11 @@ IOReturn NativeGopDisplay::swap_wait(IOMobileFramebufferUserClient *client, unsi
     IOReturn result = IOMobileFramebufferLegacy::swap_wait(client, swapID, options, timeout);
     if (!presentationOnline())
         return kIOReturnOffline;
-    if (result == kIOReturnBusy && (options & 0x7fffffffu) == 0 && swapID == at<uint32_t>(this, kLastCompletedSwap) &&
+    const uint32_t waitMode = options & 0x7fffffffu;
+    const uint32_t lastCompleted = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
+    // Retire every completed timeline entry in wrap-safe order. Adapted from yzddmr6/onepluspad-2pro-macos 7790343.
+    const bool retiredSwap = lastCompleted != 0 && static_cast<int32_t>(lastCompleted - swapID) >= 0;
+    if (result == kIOReturnBusy && waitMode != 3u && waitMode != 4u && retiredSwap &&
         !__atomic_load_n(&fDirectMayFetch, __ATOMIC_ACQUIRE)) {
         fWaitReleased++;
         return kIOReturnSuccess;
