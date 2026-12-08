@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Refuse a kernel collection and a Metal userland that speak different A830 user-client ABIs.
+
+The KG-d1 image (2026-12-08) paired the memory line's KC (NativeAdrenoABI.h v3: BoSetPurgeable) with the installed r5u9p NativeAdrenoMetal
+bundle, whose Turnip KMD accepts only v2 (`cmp w8,#2` after Query in dw_open_connection). Every Metal open was granted and closed
+at once, WindowServer found no device and aborted (private/host-checks/20261207-memory/REA-kgd1-ws-metal.md). This check reads both
+sides from the finished binaries and refuses a pair that does not agree, so no image of such a pair can be built again.
+
+What it reads
+  KC       `piano-a830-uc-abi=N` (NativeAdrenoABI.h's NativeAdrenoAbiMarker, carried by PianoA830 since the one-head build).
+           A KC without the marker is a legacy build: N=3 when it carries the v3 purgeable counters row ("owned-parked",
+           NativeAdrenoMemory.cpp), else 2.
+  Turnip   libvulkan_freedreno.dylib: the version(s) its dw_open_connection accepts, read from the code (an arm64 `cmp w8,#N` followed
+           by `ccmp w0,#0,#0,ne`: the Query reply's abi_version test), and the marker when present (the two must agree).
+  bridge   NativeAdrenoMetal (the plugin executable): the exported `_nmb_piano_purgeable_abi_N` symbol of the v3 Metal runtime
+           (build-metal-bridge.py --piano-purgeable). A v3 Turnip needs it; a v2 one has none.
+  header   --header: NativeAdrenoABI.h's NativeAdrenoAbiVersion enum against its marker string (the source of truth of both).
+
+usage: check-gpu-abi-match.py --kc KC.bin --nam NativeAdrenoMetal.bundle [--header NativeAdrenoABI.h] [--quiet]
+       check-gpu-abi-match.py --kc KC.bin --dylib libvulkan_freedreno.dylib [--exe NativeAdrenoMetal]
+       check-gpu-abi-match.py --self-test [--legacy-kc KC --legacy-nam BUNDLE]
+Exit 0 = the pair agrees, 1 = refused (the message names both versions), 2 = a binary could not be read / usage."""
+import argparse
+import os
+import re
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+MARKER = re.compile(rb'piano-a830-uc-abi=(\d+)')
+BRIDGE_SYM = re.compile(rb'_nmb_piano_purgeable_abi_(\d+)')
+LEGACY_V3_EVIDENCE = b'owned-parked'
+CMP_W8 = 0x7100011f          # SUBS WZR, W8, #imm12 (32-bit, no shift): imm12 in bits 10..21
+CMP_W8_MASK = 0xffc003ff
+CCMP_W0_NE = 0x7a401800      # CCMP W0, #0, #0, NE
+
+
+class Refused(Exception):
+    pass
+
+
+class Unreadable(Exception):
+    pass
+
+
+def read(path):
+    try:
+        return Path(path).read_bytes()
+    except OSError as error:
+        raise Unreadable(f'{path}: {error}') from error
+
+
+def markers(data):
+    return sorted({int(m.group(1)) for m in MARKER.finditer(data)})
+
+
+def kc_version(path):
+    """(version, how) of the A830 user-client ABI the kernel collection answers."""
+    data = read(path)
+    found = markers(data)
+    if len(found) > 1:
+        raise Refused(f'{path}: carries more than one A830 ABI marker: {found}')
+    if found:
+        return found[0], 'marker'
+    if LEGACY_V3_EVIDENCE in data:
+        return 3, 'legacy: no marker, carries the v3 purgeable counters row'
+    return 2, 'legacy: no marker, no v3 purgeable counters row'
+
+
+def dylib_accepts(path):
+    """(accepted versions, marker versions): what the Turnip KMD's Query test accepts, read from the code, and its marker."""
+    data = read(path)
+    accepted = set()
+    for off in range(0, len(data) - 8, 4):
+        word, nxt = struct.unpack_from('<II', data, off)
+        if (word & CMP_W8_MASK) == CMP_W8 and nxt == CCMP_W0_NE:
+            accepted.add((word >> 10) & 0xfff)
+    return sorted(accepted), markers(data)
+
+
+def bridge_runtime(path):
+    return sorted({int(m.group(1)) for m in BRIDGE_SYM.finditer(read(path))})
+
+
+def header_versions(path):
+    text = Path(path).read_text()
+    enum = re.search(r'NativeAdrenoAbiVersion\s*=\s*(\d+)\s*,', text)
+    mark = re.search(r'"piano-a830-uc-abi=(\d+)"', text)
+    if not enum or not mark:
+        raise Unreadable(f'{path}: no NativeAdrenoAbiVersion enum or no piano-a830-uc-abi marker')
+    return int(enum.group(1)), int(mark.group(1))
+
+
+def check(kc, dylib, exe=None, header=None, log=None):
+    """Raise Refused when the pair disagrees. Returns the agreed version. log(line) gets the evidence lines."""
+    log = log or (lambda line: None)
+    kc_v, kc_how = kc_version(kc)
+    log(f'KC     {kc}: A830 user-client ABI v{kc_v} ({kc_how})')
+    accepted, d_marks = dylib_accepts(dylib)
+    log(f'Turnip {dylib}: accepts v{",".join(map(str, accepted)) or "?"}' + (f', marker v{",".join(map(str, d_marks))}' if d_marks else ', no marker (legacy build)'))
+    if header:
+        enum, mark = header_versions(header)
+        log(f'header {header}: NativeAdrenoAbiVersion {enum}, marker {mark}')
+        if enum != mark:
+            raise Refused(f'{header}: NativeAdrenoAbiVersion is {enum} but its marker says {mark}')
+    if not accepted:
+        raise Unreadable(f'{dylib}: no Query abi_version test (cmp w8,#N / ccmp w0,#0,#0,ne) found: not a Turnip darwin KMD this check knows')
+    if d_marks and d_marks != accepted:
+        raise Refused(f'{dylib}: its marker says v{",".join(map(str, d_marks))} but its Query test accepts v{",".join(map(str, accepted))}')
+    if kc_v not in accepted:
+        raise Refused(f'A830 ABI MISMATCH: the kernel collection answers user-client ABI v{kc_v} ({kc}) but the Metal userland Turnip KMD '
+                      f'accepts only v{",".join(map(str, accepted))} ({dylib}): every Metal open would be closed at once and WindowServer would abort '
+                      f'(KG-d1, REA-kgd1-ws-metal.md). Rebuild the NativeAdrenoMetal bundle and the KC from one head.')
+    if exe:
+        runtimes = bridge_runtime(exe)
+        log(f'bridge {exe}: exports purgeable runtime {["_nmb_piano_purgeable_abi_%d" % r for r in runtimes] or "none"}')
+        if kc_v >= 3 and kc_v not in runtimes:
+            raise Refused(f'A830 ABI MISMATCH: ABI v{kc_v} needs the bridge runtime _nmb_piano_purgeable_abi_{kc_v} in {exe} '
+                          f'(build-metal-bridge.py --piano-purgeable); it has {runtimes or "none"}')
+        if kc_v < 3 and runtimes:
+            raise Refused(f'A830 ABI MISMATCH: {exe} carries the v{runtimes} bridge runtime but the KC answers v{kc_v}')
+    return kc_v
+
+
+def bundle_files(bundle):
+    macos = Path(bundle) / 'Contents/MacOS'
+    return macos / 'libvulkan_freedreno.dylib', macos / 'NativeAdrenoMetal'
+
+
+def run(kc, bundle=None, dylib=None, exe=None, header=None, quiet=False):
+    if bundle:
+        dylib, exe = bundle_files(bundle)
+    lines = []
+    version = check(kc, dylib, exe, header, lines.append)
+    if not quiet:
+        print('\n'.join(lines))
+    return version, lines
+
+
+def synthetic(directory, kc_marker=None, dylib_imm=3, dylib_marker=None, bridge=None):
+    """Tiny stand-in binaries for the self-test: only the patterns this check reads."""
+    d = Path(directory)
+    kc = d / 'kc.bin'
+    kc.write_bytes(b'\0' * 64 + (b'piano-a830-uc-abi=%d\0' % kc_marker if kc_marker else b'') + b'\0' * 64)
+    code = struct.pack('<IIII', 0xd503201f, CMP_W8 | (dylib_imm << 10), CCMP_W0_NE, 0xd503201f)
+    dylib = d / 'libvulkan_freedreno.dylib'
+    dylib.write_bytes(code + b'\0' * 32 + (b'piano-a830-uc-abi=%d\0' % dylib_marker if dylib_marker else b''))
+    exe = d / 'NativeAdrenoMetal'
+    exe.write_bytes(b'\0' * 16 + (b'_nmb_piano_purgeable_abi_%d\0' % bridge if bridge else b''))
+    return kc, dylib, exe
+
+
+def self_test(legacy_kc=None, legacy_nam=None):
+    failures = 0
+
+    def expect(name, want, fn):
+        nonlocal failures
+        try:
+            fn()
+            got = 'PASS'
+        except Refused:
+            got = 'REFUSE'
+        except Unreadable:
+            got = 'UNREADABLE'
+        ok = got == want
+        failures += not ok
+        print(f'{"ok  " if ok else "FAIL"} {name}: {got} (want {want})')
+    with tempfile.TemporaryDirectory() as tmp:
+        kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, dylib_marker=3, bridge=3)
+        expect('v3 pair, markers both sides, v3 bridge', 'PASS', lambda: check(kc, dylib, exe))
+        kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=2, bridge=None)
+        expect('KC marker v3 vs a v2 Turnip (the KG-d1 shape)', 'REFUSE', lambda: check(kc, dylib, exe))
+        kc, dylib, exe = synthetic(tmp, kc_marker=None, dylib_imm=2)
+        expect('unmarked v2 KC vs a v2 Turnip', 'PASS', lambda: check(kc, dylib, exe))
+        kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, bridge=None)
+        expect('v3 pair without the bridge runtime', 'REFUSE', lambda: check(kc, dylib, exe))
+        kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, dylib_marker=2, bridge=3)
+        expect('Turnip marker disagrees with its code', 'REFUSE', lambda: check(kc, dylib, exe))
+        kc, dylib, exe = synthetic(tmp, kc_marker=2, dylib_imm=3, bridge=3)
+        expect('v2 KC vs a v3 Turnip', 'REFUSE', lambda: check(kc, dylib, exe))
+        (Path(tmp) / 'libvulkan_freedreno.dylib').write_bytes(b'\0' * 64)
+        expect('a dylib with no Query test', 'UNREADABLE', lambda: check(kc, dylib, exe))
+        hdr = Path(tmp) / 'h.h'
+        hdr.write_text('enum { NativeAdrenoAbiVersion = 3, };\nstatic const char m[] = "piano-a830-uc-abi=2";\n')
+        kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, bridge=3)
+        expect('header enum and marker differ', 'REFUSE', lambda: check(kc, dylib, exe, hdr))
+    if legacy_kc and legacy_nam:
+        kc_v, _ = kc_version(legacy_kc)
+        dylib, exe = bundle_files(legacy_nam)
+        want = 'PASS' if kc_v in dylib_accepts(dylib)[0] else 'REFUSE'
+        expect(f'real pair {legacy_kc} (v{kc_v}) vs {legacy_nam}', want,
+               lambda: check(legacy_kc, dylib, exe))
+    print('self-test: %s' % ('FAILED (%d)' % failures if failures else 'passed'))
+    return 1 if failures else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--kc')
+    ap.add_argument('--nam', help='the NativeAdrenoMetal.bundle directory')
+    ap.add_argument('--dylib')
+    ap.add_argument('--exe')
+    ap.add_argument('--header')
+    ap.add_argument('--quiet', action='store_true')
+    ap.add_argument('--self-test', action='store_true')
+    ap.add_argument('--legacy-kc')
+    ap.add_argument('--legacy-nam')
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test(args.legacy_kc, args.legacy_nam)
+    if not args.kc or not (args.nam or args.dylib):
+        ap.error('--kc and one of --nam / --dylib are required')
+    try:
+        version, _ = run(args.kc, args.nam, args.dylib, args.exe, args.header, args.quiet)
+    except Refused as error:
+        print(f'check-gpu-abi-match: REFUSED: {error}', file=sys.stderr)
+        return 1
+    except Unreadable as error:
+        print(f'check-gpu-abi-match: cannot read: {error}', file=sys.stderr)
+        return 2
+    if not args.quiet:
+        print(f'check-gpu-abi-match: PASS, the kernel collection and the Metal userland both speak A830 user-client ABI v{version}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
