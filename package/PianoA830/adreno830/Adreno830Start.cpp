@@ -1084,13 +1084,14 @@ void smmuFences(void *,uint32_t *completed,uint32_t *issued)
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (2026-11-21, 20261121-ws-crash CROSS-WINDOW.txt 4(a) D2): the hardware half of a CB0 fault's detail, taken by the bottom
  * half that found it: the fences now and, while GX is up (accessBegin: never wakes the GPU, never blocks), BR's and BV's IB1/IB2
- * through the hang snapshot's reads (A830Recovery::readIbs) and the BR ring read pointer. The publish shell adds the owners and the
+ * through the hang snapshot's reads (A830Recovery::readIbs), the BR ring read pointer and the UCHE client (A8XX_UCHE_CLIENT_PF). The publish shell adds the owners and the
  * command words (native_adreno_note_fault_detail). */
 void noteFaultDetail(const A830SmmuFault &fault,uint32_t index)
 {
     NativeAdrenoFaultDetail d{};
     d.far=fault.far;d.index=index;d.lines=A830SmmuFaultLines;
     d.completed=g830.fence.completed();d.issued=g830.ring.lastSubmitted();
+    d.mid=uint8_t(fault.fsynr1&0xff);
     A830PowerState *power=adreno830_power_state();
     if(power && power->accessBegin(true)) {
         for(unsigned pipe=0;pipe<2;++pipe) {
@@ -1100,6 +1101,9 @@ void noteFaultDetail(const A830SmmuFault &fault,uint32_t index)
         }
         uint32_t rptr=0;
         if(readDword(A8XX_CP_RB_RPTR,&rptr))d.rptr=rptr;
+        /* The UCHE client behind a mid 3/8 fault (REA F1): same window, a plain read. */
+        uint32_t uche=0;
+        if(readDword(A8XX_UCHE_CLIENT_PF,&uche)) {d.uche_pf=uche;d.uche=true;}
         power->accessEnd(true);
         d.ibs=true;
     }

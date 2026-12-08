@@ -3222,7 +3222,7 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
         }
     const NativeAdrenoClientWindow *windows=g.published?g.windows:nullptr;
     static const char *const kinds[]={"none","own","pool","imp","scan"};
-    enum : unsigned {Lines=5};
+    enum : unsigned {Lines=6};
     char lines[Lines][NativeAdrenoMapLineBytes]={};
     const bool locked=IOLockTryLock(g.lock);
     {
@@ -3285,6 +3285,12 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
         }
     }
     if(locked)IOLockUnlock(g.lock);
+    {
+        /* The UCHE client the fault names (read at the bottom half in the IBs' GX window; "?" when GX was not up). */
+        char client[NativeAdrenoUcheClientBytes];
+        NativeAdrenoUcheClientText(client,*d);
+        snprintf(lines[5],sizeof lines[5],"fault detail %u/%u: %s",d->index,d->lines,client);
+    }
     for(unsigned i=0;i<Lines;++i)if(lines[i][0])boot_progress_gpu_event(lines[i]);
 }
 #endif

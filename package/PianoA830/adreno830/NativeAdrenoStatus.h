@@ -83,8 +83,54 @@ struct NativeAdrenoFaultDetail {
     uint32_t rptr;
     uint64_t ib1[2],ib2[2];
     uint32_t ib1_rem[2],ib2_rem[2];
+    /* The UCHE client of the fault (UniXNU-piano, 20261208-gm-lane REA F1): A8XX_UCHE_CLIENT_PF read in the same GX window as the IBs
+     * (uche: it was read; uche_pf its raw value) and the fault's FSYNR1 low byte (mid: 3 BR/BV, 8 LPAC), which picks the name table. */
+    bool uche;
+    uint8_t mid;
+    uint32_t uche_pf;
 };
 void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *detail);
+/* "uche_client_pf 0x<raw> (<client>)" for the detail's last line (the publish shell prefixes "fault detail <n>/<lines>: "), or
+ * "uche_client_pf ?" when the register was not read (GX not up). The client is the register's bits 6:0 read through the table of
+ * FSYNR1's mid (3: BR_/BV_ VFD SP VSC VPC HLSQ PC LRZ TP, then STCHE; 8: the LPAC SP, HLSQ and TP; the holes and every other index
+ * "idx <n>"). Our own table of register facts. At most NativeAdrenoUcheClientBytes with the NUL. */
+enum : unsigned {NativeAdrenoUcheClientBytes=48};
+static inline void NativeAdrenoUcheClientText(char *out,const NativeAdrenoFaultDetail &d)
+{
+    static const char *const br_bv[17]={
+        "BR_VFD","BR_SP","BR_VSC","BR_VPC","BR_HLSQ","BR_PC","BR_LRZ","BR_TP",
+        "BV_VFD","BV_SP","BV_VSC","BV_VPC","BV_HLSQ","BV_PC","BV_LRZ","BV_TP","STCHE"};
+    static const char *const lpac[8]={nullptr,"SP_LPAC",nullptr,nullptr,"HLSQ_LPAC",nullptr,nullptr,"TP_LPAC"};
+    unsigned at=0;
+    const auto put=[&](char c) {if(at+1<NativeAdrenoUcheClientBytes)out[at++]=c;};
+    const auto text=[&](const char *s) {while(*s)put(*s++);};
+    text("uche_client_pf ");
+    if(!d.uche) {
+        put('?');
+    } else {
+        text("0x");
+        bool started=false;
+        for(int shift=28;shift>=0;shift-=4) {
+            const unsigned nibble=(d.uche_pf>>shift)&15;
+            started=started || nibble || !shift;
+            if(started)put("0123456789abcdef"[nibble]);
+        }
+        const unsigned idx=d.uche_pf&0x7f;
+        const char *name=nullptr;
+        if(d.mid==3 && idx<17)name=br_bv[idx];
+        else if(d.mid==8 && idx<8)name=lpac[idx];
+        text(" (");
+        if(name)text(name);
+        else {
+            text("idx ");
+            if(idx>=100)put(char('0'+idx/100));
+            if(idx>=10)put(char('0'+idx/10%10));
+            put(char('0'+idx%10));
+        }
+        put(')');
+    }
+    out[at]=0;
+}
 #endif
 /* Global device loss, hang class only (RBBM HANG_DETECT, CP_HW_ERROR, the 2 s software watchdog, GMU CM3 fault / watchdog bite,
  * the WPTR fenced write failing 200 times; ARCHITECTURE 4.13.4): every connection's faults += 1, every later submission fails with
