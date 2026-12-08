@@ -128,8 +128,8 @@ int main() {
     const bool dci=w==4096;
     CHECK(g.bin==(dci?53477376u:50135040u) && g.line==(dci?969472u:938240u));
     CHECK(g.dpb==(dci?13426688u:12591104u) && g.raw==(dci?13369344u:12533760u));
-    CHECK(slots.arenaBytes()==(dci?390070272u:367001600u));
-    CHECK(session::Vp9Geometry::arenaBytes(w,2176,9)==slots.arenaBytes());
+    CHECK(slots.arenaBytes()==(dci?442499072u:417333248u));   // eleven DPB/RAW pairs (the firmware's VP9 minimum)
+    CHECK(session::Vp9Geometry::arenaBytes(w,2176,11)==slots.arenaBytes());
     native::Layout out;
     out.codec=cc("vp09"); out.width=out.codedWidth=w; out.height=2160; out.codedHeight=2176;
     out.bytes=g.raw; out.stride=g.stride; out.scanlines=g.scanlines; out.uvOffset=g.uvOffset;
@@ -138,7 +138,7 @@ int main() {
     out.bitdepth=10; out.format=cc("x420");
     CHECK(!vtcontract::layout(out,g.raw));
   }
-  CHECK(!session::Vp9Geometry::arenaBytes(4098,2176,9) && !session::Vp9Geometry::arenaBytes(4096,2176,10));
+  CHECK(!session::Vp9Geometry::arenaBytes(4098,2176,11) && !session::Vp9Geometry::arenaBytes(4096,2176,12));
   std::printf("VP9 admission matrix: %u rows, 2 wide layouts passed through VT output checks\n",matrix);
   // Published key/inter frame prefixes and the one-byte show-existing header.
   const codec::Config cfg = admitted(0, 21, 8, 1280, 720);

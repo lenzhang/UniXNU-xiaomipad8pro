@@ -139,7 +139,9 @@ struct HevcGeometry {
 // fixed resolution-independent PERSIST and the BIN/LINE scratch. COMV and
 // NON_COMV are not provisioned (iris_vpu_dec_comv_size/non_comv_size return 0).
 struct Vp9Geometry {
-  static constexpr unsigned MaxN = 9, ScratchCount = 2;   // PSC's firmware minimum is 9 (iris_buffer.c output_min_count)
+  // The firmware's first PSC asks BUFFER_FW_MIN_OUTPUT_COUNT 11 for VP9 (pad1 Safari 1080p, 2026-12-08); Linux adopts the firmware's
+  // count (its own 9 is only the pre-PSC table value), so the layout holds 11 DPB/RAW pairs, as AV1's.
+  static constexpr unsigned MaxN = 11, ScratchCount = 2;
   // iris_vpu_buffer.c hfi_buffer_persist_vp9d: 36x3840 probability + COMV-in-PERSIST 128x68x1024 + superframe 256 +
   // UDC 512 + 32x512 tile offsets + 32x6144 frame info + 4096 HDR10. Fixed, resolution-independent.
   static constexpr uint32_t PersistBytes = 9268992;

@@ -665,7 +665,7 @@ static void vp9Tests() {
     {3840, 2176, 8, 50135040, 938240},
   };
   CHECK(Vp9Geometry::PersistBytes == 9268992 && Vp9Geometry::InputBytes == 14155776);
-  CHECK(Vp9Geometry::MaxN == 9 && Vp9Geometry::ScratchCount == 2);
+  CHECK(Vp9Geometry::MaxN == 11 && Vp9Geometry::ScratchCount == 2);
   for (const auto &v : vectors) {
     Layout l;
     CHECK(l.initVp9(v.w, v.h, v.depth));
@@ -673,7 +673,7 @@ static void vp9Tests() {
     CHECK(l.general && l.vp9 && !l.hevc && !l.avcWide && !l.geometry.width && !l.hevcGeometry.width);
     CHECK(l.arenaBytes() >= l.bytes && l.arenaBytes() - l.bytes < 2097152 &&
           !(l.arenaBytes() & 2097151));
-    CHECK(l.maxN() == 9 && l.scratchCount() == 2 && l.used == 25);
+    CHECK(l.maxN() == 11 && l.scratchCount() == 2 && l.used == 29);
     CHECK(g.width == v.w && g.height == v.h && g.bitDepth == v.depth);
     CHECK(g.bin == v.bin && g.line == v.line);
     CHECK(l.persistBytes() == 9268992);
@@ -689,7 +689,7 @@ static void vp9Tests() {
       CHECK(a && b && a->capacity == l.scratchSize(i, 9) && b->capacity == a->capacity && a->off != b->off);
     }
     CHECK(!l.find(Comv, 0) && !l.find(NonComv, 0) && !l.find(Partial, 0));
-    CHECK(l.find(Raw, 8) && l.find(Dpb, 8) && !l.find(Raw, 9) && !l.find(Dpb, 9));
+    CHECK(l.find(Raw, 10) && l.find(Dpb, 10) && !l.find(Raw, 11) && !l.find(Dpb, 11));
     // References and the linear output are HEVC's verified formulas, unchanged.
     HevcGeometry h;
     CHECK(h.configure(v.w, v.h, v.depth));
@@ -701,7 +701,7 @@ static void vp9Tests() {
     CHECK(arenaRange(kArenaBase, l.arenaBytes()));
     // A PSC that adopts a smaller coded size keeps the aperture and the capacities of the mapped layout.
     const uint32_t span = l.arenaBytes();
-    CHECK(l.vp9Geometry.configure(v.w, v.h - 16, v.depth) && l.arenaBytes() == span && l.maxN() == 9);
+    CHECK(l.vp9Geometry.configure(v.w, v.h - 16, v.depth) && l.arenaBytes() == span && l.maxN() == 11);
     CHECK(l.init(1920, 1088) && !l.vp9 && l.general && !l.vp9Geometry.width);
     CHECK(l.initVp9(v.w, v.h, v.depth) && l.vp9 && l.general && l.arenaBytes() == span);
     CHECK(l.init() && !l.vp9 && !l.general && l.arenaBytes() == 54u * 1024 * 1024);

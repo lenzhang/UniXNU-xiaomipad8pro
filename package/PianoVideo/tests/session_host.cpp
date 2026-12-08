@@ -456,12 +456,12 @@ static void leaseRecovery()
 }
 // VP9 (VP9-NATIVE-DESIGN.md sections 2-3): the seven input-config properties on codec 5, the PSC field mask
 // (no CODED_FRAMES/POC/color/tier), the PICTURE_TYPE-only output subscription, two scratch generations of BIN+LINE,
-// nine DPB/RAW pairs from the firmware minimum, and the ordinary clean close.
+// eleven DPB/RAW pairs from the firmware minimum (the 11 the firmware asked on the tablet), and the ordinary clean close.
 static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false) {
   Peer p;
   p.vp9 = true;
   p.depth = 8;
-  p.firmwareMinimum = 9;
+  p.firmwareMinimum = 11;
   p.hevcPicture=hidden ? 0x40 : 1;
   p.vp9Level=w>1920 ? 9 : 3;
   CHECK(p.vg.configure(w,h,8));
@@ -489,9 +489,9 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
   else p.expectedInput.assign(key,key+sizeof key);
   CHECK(tx.nativeInput(0x5639abcd,p.expectedInput.data(),uint32_t(p.expectedInput.size()),kTimestamp));
   CHECK(tx.transaction() == 0 && tx.pump() == 0);
-  CHECK(tx.psc.n == 9 && tx.r.psc == 1 && tx.r.decoded == 1);
-  CHECK(p.partial == 0 && p.releaseCount == 2 && p.dpbs == 9 && p.raws.size() == 9);
-  CHECK(p.comvCounts == std::vector<uint32_t>({4, 9}));   // the harmless COMV-count property stays
+  CHECK(tx.psc.n == 11 && tx.r.psc == 1 && tx.r.decoded == 1);
+  CHECK(p.partial == 0 && p.releaseCount == 2 && p.dpbs == 11 && p.raws.size() == 11);
+  CHECK(p.comvCounts == std::vector<uint32_t>({4, 11}));   // the harmless COMV-count property stays
   bool codec5 = false, format8 = false, stride = false, profile = false, level = false, minimum = false, pictureType = false;
   for (const auto &v : p.properties) {
     if (v[0] == 0x03000100) codec5 = v[3] == 5;                                    // HFI_CODEC_DECODE_VP9
@@ -499,7 +499,7 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
     if (v[0] == 0x03000104) stride = v[3] == ((p.vg.stride << 16) | p.vg.scanlines);
     if (v[0] == 0x03000107) profile = v[3] == 0;
     if (v[0] == 0x03000108) level = v[3] == p.vp9Level;
-    if (v[0] == 0x03000124) minimum = v[3] == 9;
+    if (v[0] == 0x03000124) minimum = v[3] == 11;
     CHECK(v[0] != 0x03000120 && v[0] != 0x03000128 && v[0] != 0x03000155 && v[0] != kHevcTier);
   }
   CHECK(codec5 && format8 && stride && profile && level && minimum);
@@ -530,14 +530,15 @@ static void vp9GeometryTests() {
   tx.expectedProfile = 0; tx.expectedLevel = 3; tx.expectedDepth = 8;
   tx.psc.resolution = (1280u << 16) | 736; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16;
   tx.psc.returned = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 7) | (1u << 8);
-  tx.psc.depth = 0x00080008; tx.psc.profile = 0; tx.psc.level = 3; tx.psc.n = 9;
+  tx.psc.depth = 0x00080008; tx.psc.profile = 0; tx.psc.level = 3; tx.psc.n = 11;
   CHECK(tx.pscSupported());
   for (unsigned bit : {1u, 2u, 3u, 5u, 7u, 8u}) {
     tx.psc.returned ^= 1u << bit;
     CHECK(!tx.pscSupported());
     tx.psc.returned ^= 1u << bit;
   }
-  tx.psc.n = 10; CHECK(!tx.pscSupported()); tx.psc.n = 9;
+  tx.psc.n = 9; CHECK(tx.pscSupported());    // fewer than the layout holds: accepted
+  tx.psc.n = 12; CHECK(!tx.pscSupported()); tx.psc.n = 11;   // above the 11 pairs: refused
   tx.psc.depth = 0x000a000a; CHECK(!tx.pscSupported()); tx.psc.depth = 0x00080008;
   tx.psc.profile = 2; CHECK(!tx.pscSupported()); tx.psc.profile = 0;
   tx.psc.level = 4; CHECK(!tx.pscSupported()); tx.psc.level = 3;
