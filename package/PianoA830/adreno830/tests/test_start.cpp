@@ -1167,7 +1167,12 @@ void A830PowerState::start(uint8_t level,uint8_t bus)
 static void (*powerSink)(void *,uint8_t,uint64_t);   /* UniXNU-piano: the orchestrator's fault sink, for the suspend's cases */
 void A830PowerState::setFaultSink(void (*sink)(void *,uint8_t,uint64_t),void *) {CHECK(sink);powerSink=sink;}
 /* The GMU AO counter read (timeRead) holds the GPU awake through the power state, which the S0-S10 doubles never start. */
-extern "C" A830PowerState *adreno830_power_state(void) {return nullptr;}
+/* UniXNU-piano (2026-12-09, UCHE client of a fault): the fault detail's GX window. No power state unless a case asks (fakeGx), and then
+ * accessBegin is granted or refused (gxRefused) as the case says. */
+static bool fakeGx,gxRefused;
+static unsigned gxBegins;
+static A830PowerState fakePowerState;
+extern "C" A830PowerState *adreno830_power_state(void) {return fakeGx?&fakePowerState:nullptr;}
 IOReturn A830PowerState::acquire() {return kIOReturnSuccess;}
 IOReturn A830PowerState::wake(A830WakeReason) {hit("A830PowerState::wake");return kIOReturnSuccess;}   /* piano-dark-idle's lit wake */
 void A830PowerState::release() {}
@@ -1192,7 +1197,7 @@ IOReturn A830PowerState::resume(bool wakeNow,uint32_t *wakeUs)
     return resumeResult;
 }
 #endif
-bool A830PowerState::accessBegin(bool) {return true;}
+bool A830PowerState::accessBegin(bool) {++gxBegins;return !gxRefused;}
 void A830PowerState::accessEnd(bool) {}
 IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &,const A830PowerEnv &,const A830PowerOps &,
                             const A830RecoveryOps &ops,A830PowerState *power)
@@ -1676,16 +1681,73 @@ int main()
               !detailsNoted[1].ibs && !called("A830Recovery::readIbs"));
 #endif
         logOn=1;adreno830_status_mode(2);logLines.clear();
+        A830SmmuFault ucheFault=cb0,ucheFaultPolled=polled;   /* mid 3: UCHE, BR/BV clients */
+        ucheFault.fsynr1=ucheFaultPolled.fsynr1=0x3;
+#ifdef ADRENO830_MACOS
+        /* UniXNU-piano (2026-12-09, 20261208-gm-lane REA F1): the detail names the UCHE client. (a) GX granted: A8XX_UCHE_CLIENT_PF is read
+         * inside the IBs' window (the fake GPU window holds 0x81: BIT(7) | index 1) and a mid 3 fault names BR_SP. */
+        CHECK(adreno830_window(A830WinGpu)->base);
+        volatile uint32_t *const ucheReg=reinterpret_cast<volatile uint32_t *>(
+            const_cast<uint8_t *>(const_cast<const Adreno830Mmio *>(adreno830_window(A830WinGpu))->base)+4u*A8XX_UCHE_CLIENT_PF);
+        fakeGx=true;gxRefused=false;gxBegins=0;*ucheReg=0x81;
+        faultsToDrain={ucheFault};
+#else
         faultsToDrain={cb0};
+#endif
         smmuConfigSeen.platform.fault_notify(smmuConfigSeen.platform.cookie);
         hostEntered->function(hostEntered->argument);
         CHECK(!faultLines());
-        adreno830_status_diag(true);
+#ifdef ADRENO830_MACOS
+        CHECK(detailsNoted.size()==3 && gxBegins==1 && detailsNoted[2].ibs && detailsNoted[2].uche && detailsNoted[2].uche_pf==0x81 &&
+              detailsNoted[2].mid==3);
+        char ucheText[NativeAdrenoUcheClientBytes];
+        NativeAdrenoUcheClientText(ucheText,detailsNoted[2]);
+        CHECK(!strcmp(ucheText,"uche_client_pf 0x81 (BR_SP)"));
+        /* (b) GX refused: no read at all (the register holds a value that would show), the line prints "?". */
+        gxRefused=true;gxBegins=0;*ucheReg=0x85;
+        faultsToDrain={ucheFault,cb2,ucheFaultPolled};
+#else
         faultsToDrain={cb0,cb2,polled};
+#endif
+        adreno830_status_diag(true);
         smmuConfigSeen.platform.fault_notify(smmuConfigSeen.platform.cookie);
         hostEntered->function(hostEntered->argument);
 #ifdef ADRENO830_MACOS
-        CHECK(faultLines()==1 && faultEvents()==5 && detailsNoted.size()==5);
+        CHECK(gxBegins==2 && detailsNoted.size()==5);
+        for(unsigned i=3;i<5;++i)
+            CHECK(!detailsNoted[i].ibs && !detailsNoted[i].uche && detailsNoted[i].uche_pf==0 && detailsNoted[i].mid==3);
+        NativeAdrenoUcheClientText(ucheText,detailsNoted[3]);
+        CHECK(!strcmp(ucheText,"uche_client_pf ?"));
+        fakeGx=false;gxRefused=false;*ucheReg=0;
+        /* (c) The text of every value stays inside its buffer: both mid tables, the holes, an index past a table, a full register. */
+        for(unsigned mid=0;mid<256;++mid)
+            for(unsigned pf=0;pf<0x200;++pf) {
+                NativeAdrenoFaultDetail t{};
+                t.uche=true;t.mid=uint8_t(mid);t.uche_pf=pf?pf:0xffffffffu;
+                char guard[NativeAdrenoUcheClientBytes+8];
+                memset(guard,0x5a,sizeof guard);
+                NativeAdrenoUcheClientText(guard,t);
+                const size_t n=strlen(guard);
+                CHECK(n>16 && n<NativeAdrenoUcheClientBytes && guard[NativeAdrenoUcheClientBytes]==0x5a &&
+                      guard[NativeAdrenoUcheClientBytes+7]==0x5a);
+            }
+        NativeAdrenoFaultDetail names{};
+        names.uche=true;names.mid=3;names.uche_pf=0x80|16;
+        NativeAdrenoUcheClientText(ucheText,names);
+        CHECK(!strcmp(ucheText,"uche_client_pf 0x90 (STCHE)"));
+        names.uche_pf=0x80|17;
+        NativeAdrenoUcheClientText(ucheText,names);
+        CHECK(!strcmp(ucheText,"uche_client_pf 0x91 (idx 17)"));
+        names.mid=8;names.uche_pf=7;
+        NativeAdrenoUcheClientText(ucheText,names);
+        CHECK(!strcmp(ucheText,"uche_client_pf 0x7 (TP_LPAC)"));
+        names.uche_pf=2;
+        NativeAdrenoUcheClientText(ucheText,names);
+        CHECK(!strcmp(ucheText,"uche_client_pf 0x2 (idx 2)"));
+        names.mid=1;names.uche_pf=0;
+        NativeAdrenoUcheClientText(ucheText,names);
+        CHECK(!strcmp(ucheText,"uche_client_pf 0x0 (idx 0)"));
+        CHECK(faultLines()==1 && faultEvents()==5);
 #else
         CHECK(faultLines()==3);
 #endif
