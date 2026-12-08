@@ -78,6 +78,13 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   and the tree with this patch has SHA-256 9f00cd5450f05528ee5b1c911c411419e2f8fd1047c51ff1b8f87178987ea2a7.
   The externally built ICD is pinned, not imported: SHA-256 8a49a71d514ef88d8c118b482e5ac092a39489e592858fee63cb31e614ceccd8,
   CDHash de15736cefb76879f858627b2bcaefe77336ba85.
+  0024-turnip-gmem-lazy-attachment-autotune.patch (MIT, yzddmr6/onepluspad-2pro-macos 0043, 0046, 0047 and PR #115):
+  stable lazy-attachment history, GMEM for Liquid Glass input feedback and unbacked memoryless attachments, and bandwidth
+  autotuning for small clear/blend passes.
+  0025-turnip-darwin-timeline-fence-watcher.patch (MIT, yzddmr6/onepluspad-2pro-macos 0044 and 0045):
+  timeline WAIT_ANY sleeps until a host signal or a QoS-preserving kernel fence watcher wakes it.
+  0026-turnip-darwin-bo-cache-async-reclaim.patch (MIT, yzddmr6/onepluspad-2pro-macos PR #116):
+  timer-driven aging and lock release during cache eviction, bounded warm small BOs, and CPU-view-aware reuse.
   Mesa's MIT license template is preserved in turnip-a830/mesa/MIT-LICENSE.
   Build options: UniXNU-turnip build-turnip-macos-piano.py's, with -Dtu-darwin-abi-dir pointing at the ABI below.
 Kernel ABI (MIT): https://github.com/Shad0w23333/Adreno830 1a1321056ffc5428ae925f4680093718b46ca7c2, NativeAdrenoABI.h
@@ -156,6 +163,10 @@ Frontend (MIT): UniXNU-turnip drivers/AdrenoMetal (NativeMetal fb063de per the V
   0022-frontend-ml-apple5.patch (2026-12-02, MIT as the file): MTLGPUFamilyApple4/Apple5 for the machine-learning
   clients' images alone (MPS, MPSGraph, CoreML/Espresso, MetalFX, Vision, matched by framework directory), with the
   six SPI answers in family_host (test-family-host.sh).
+  RenderStateCache.h (MIT, UniXNU/AdrenoMetal PR #78 and yzddmr6/onepluspad-2pro-macos PR #118) has a standalone ASan/UBSan
+  test in test-metal-host.py. The upstream render-state deduplication (PR #118) and surface-import orphan grace (PR #111)
+  frontend hunks fail strict -F 0 application on the available c179 frontend snapshot after 0022. The staged frontend
+  series ends at 0022.
 Abort reporter (ours, BSD-2-Clause-Patent): tooling/metal/turnip-a830/abort_reporter.mm, linked into the plugin as a third object; it is
   this repository's package/NativeSoftMetal/NativeSoftMetalPlugin.mm reporter (2026-11-11) with chaining to the process's own handlers.
 Bridge (GPL-2.0-or-later OR LGPL-3.0-or-later): external

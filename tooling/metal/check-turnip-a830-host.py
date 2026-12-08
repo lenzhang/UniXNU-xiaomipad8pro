@@ -193,12 +193,13 @@ def main():
     macos_objects.append(compile_one(SIM / 'host_gpu_service.cpp', macos_out / 'host_gpu_service.o', macos_flags, headers))
     # NativeAdrenoSubmit's admission switch and in-flight peak (machdep.piano_gpu_ext_inflight, gpu-gap B) are defined in
     # Adreno830Status.cpp, the board's status rows, which this core does not link: the host's copies, at the kernel's defaults (0: one
-    # job per external range), only for a tree whose submit path reads them and whose core does not define them.
+    # job per external range), only for a tree whose submit path reads them. Weak definitions let a host simulator
+    # supply its own status rows.
     submit_source = (A830 / 'NativeAdrenoSubmit.cpp').read_text()
     status_globals = [n for n in ('adreno830_ext_inflight', 'adreno830_gap_jobs_peak') if n in submit_source]
     if status_globals:
         stub = out / 'host_status_globals.cpp'
-        stub_text = '#include <cstdint>\n' + ''.join(f'volatile uint32_t {n} = 0;\n' for n in status_globals)
+        stub_text = '#include <cstdint>\n' + ''.join(f'__attribute__((weak)) volatile uint32_t {n} = 0;\n' for n in status_globals)
         if not stub.exists() or stub.read_text() != stub_text:
             stub.write_text(stub_text)
         stub_object = compile_one(stub, out / 'host_status_globals.o', [], [])

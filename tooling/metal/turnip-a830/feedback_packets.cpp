@@ -64,7 +64,10 @@ struct tu_cmd_buffer {
       unsigned dirty = TU_CMD_DIRTY_FS;
       struct { unsigned flush_bits = CLEAR_OR_BARRIER; } renderpass_cache{};
       struct { unsigned retained = 0, skipped = 0; } fb_drain_pending{};
-      struct { bool fb_drain_after_clear = false; } rp{};
+      struct {
+         bool fb_drain_after_clear = false;
+         bool reads_own_attachments = false;
+      } rp{};
    } state;
    tu_device *device;
 };

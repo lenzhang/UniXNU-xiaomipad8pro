@@ -35,6 +35,11 @@ def main():
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         "-I", TURNIP / "frontend", TESTS / "air_signature_host.cpp", "-o", binary], check=True)
         subprocess.run([binary, bitcode], check=True, timeout=30)
+        state_cache = out / "render_state_cache_host"
+        subprocess.run(["xcrun", "clang++", "-std=c++17", "-g", "-O1", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        "-I", TURNIP / "frontend", TESTS / "test_render_state_cache.cpp", "-o", state_cache], check=True)
+        subprocess.run([state_cache], check=True, timeout=30)
         subprocess.run([sys.executable, TESTS / "frontend_pressure_host.py", "--mock-iosurface", "--out", tmp], check=True)
         trace = out / "render_trace_host"
         frameworks = ("Foundation", "Metal", "IOSurface", "CoreGraphics", "ImageIO", "QuartzCore", "CoreVideo")

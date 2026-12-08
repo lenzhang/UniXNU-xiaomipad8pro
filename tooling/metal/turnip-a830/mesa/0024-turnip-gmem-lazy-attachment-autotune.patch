@@ -1,0 +1,150 @@
+SPDX-License-Identifier: MIT
+Origin: yzddmr6/onepluspad-2pro-macos patches 0043, 0046, 0047 and PR #115.
+
+turnip: autotune GMEM for Metal feedback and transient attachments
+
+Normalize recreated lazy attachment history keys, prefer GMEM for input
+attachment feedback and unbacked memoryless targets, and let small
+clear/blend passes enter bandwidth autotuning when they can save traffic.
+
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -853,14 +853,31 @@
+       *ptr++ = framebuffer->layers;
+ 
+       for (unsigned i = 0; i < pass->attachment_count; i++) {
++         const struct tu_image_view *iview = cmd->state.attachments[i];
++         const struct tu_image *img = iview->image;
+          /* Every image reaching a render pass must have an identity (see
+           * tu_image_id_mode); 0 means a new image path missed assigning one.
+           */
+-         assert(cmd->state.attachments[i]->image->id != 0);
++         assert(img->id != 0);
++
++         uint64_t att_key;
++         if (!(img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++             img->mem && img->mem->lazy) {
++            /* Lazy/transient attachments have a fresh monotonic image->id when
++             * recreated across frames; normalize by (format, width, height) with
++             * bit 63 set so recreated transient attachments share one rp_history.
++             */
++            att_key = (1ull << 63) |
++                      ((uint64_t)(uint32_t)img->vk.format << 32) |
++                      ((uint64_t)(img->vk.extent.width & 0xffffu) << 16) |
++                      (uint64_t)(img->vk.extent.height & 0xffffu);
++         } else {
++            att_key = img->id;
++         }
+ 
+          packed_att_properties props = {
+-            .img_id = cmd->state.attachments[i]->image->id,
+-            .view_offset = cmd->state.attachments[i]->view.offset,
++            .img_id = att_key,
++            .view_offset = iview->view.offset,
+             .load = pass->attachments[i].load,
+             .store = pass->attachments[i].store,
+             .load_stencil = pass->attachments[i].load_stencil,
+@@ -1802,6 +1819,14 @@
+    if (rp_state->sysmem_single_prim_mode)
+       return render_mode::GMEM;
+ 
++   /* 0046: On a7xx/a8xx (has_coherent_ubwc_flag_caches), tu6_emit_prim_mode_sysmem() is skipped so
++    * sysmem_single_prim_mode stays false even when a draw reads the pass's attachments through
++    * input attachments (Metal framebuffer fetch: Liquid Glass, backdrop, vibrancy, RenderBox).
++    * Steer these passes into Adreno 830's 12 MB on-chip GMEM instead of SYSMEM DDR!
++    */
++   if (rp_state->reads_own_attachments)
++      return render_mode::GMEM;
++
+    /* If the user is using a fragment density map, then this will cause less FS invocations with GMEM, which has a
+     * hard-to-measure impact on performance because it depends on how heavy the FS is in addition to how many
+     * invocations there were and the density. Let's assume the user knows what they're doing when they added the map,
+@@ -1827,6 +1852,22 @@
+       const struct tu_render_pass_attachment *att = &pass->attachments[i];
+       if (att->samples > 1 && !att->store && !att->store_stencil)
+          return render_mode::GMEM;
++      /* A lazily allocated transient attachment (Metal's MTLStorageModeMemoryless, including
++       * single-sample targets) stays purely in GMEM when neither loaded nor stored and not used
++       * for LRZ (matching tu_allocate_transient_attachments), whereas SYSMEM permanently
++       * materializes a non-cacheable wired BO via tu_allocate_lazy_memory() and streams its
++       * pixels to DDR. */
++      const struct tu_image_view *iview =
++         (cmd_state->attachments && framebuffer && i < framebuffer->attachment_count)
++            ? cmd_state->attachments[i]
++            : NULL;
++      if (iview && !(iview->image->vk.create_flags &
++                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++          iview->image->mem && !iview->image->mem->bo &&
++          !att->load && !att->load_stencil &&
++          !att->store && !att->store_stencil &&
++          iview != cmd_state->lrz.image_view)
++         return render_mode::GMEM;
+    }
+ 
+    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
+@@ -1855,7 +1896,20 @@
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
+     */
++   /* Let small passes (1..4 draws) enter bandwidth_algo when their static per-pixel bandwidth can
++    * beat GMEM at 1x per-draw coverage (matching bandwidth_algo::get_optimal_mode()'s inequality),
++    * e.g. CLEAR+draw, blended multi-draw, or unstored depth/stencil passes. Single-draw unblended
++    * DONT_CARE->STORE overwrites and single-draw LOAD->STORE blends fail this test and stay on
++    * SYSMEM with zero autotune query overhead.
++    */
++   const bool small_rp_may_prefer_gmem =
++      rp_state->drawcall_count > 0 &&
++      (static_cast<uint64_t>(pass->sysmem_bandwidth_per_pixel) +
++       rp_state->drawcall_bandwidth_per_sample_sum) * 10 >
++      static_cast<uint64_t>(pass->gmem_bandwidth_per_pixel) * 11 +
++      rp_state->drawcall_bandwidth_per_sample_sum;
+    bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++                          !small_rp_may_prefer_gmem &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+    if (!enabled || simultaneous_use || ignore_small_rp)
+@@ -1943,7 +1997,8 @@
+    const struct tu_framebuffer *framebuffer = cmd_state->framebuffer;
+    const struct tu_render_pass_state *rp_state = &cmd_state->rp;
+ 
+-   if (!enabled || !active_config.load().test(mod_flag::PREEMPT_OPTIMIZE) || rp_state->sysmem_single_prim_mode ||
++   if (!enabled || !active_config.load().test(mod_flag::PREEMPT_OPTIMIZE) ||
++       rp_state->sysmem_single_prim_mode || rp_state->reads_own_attachments ||
+        pass->has_fdm || cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+       return 1;
+ 
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6296,6 +6296,7 @@
+    dst->has_zpass_done_sample_count_write_in_rp |= src->has_zpass_done_sample_count_write_in_rp;
+    dst->disable_gmem |= src->disable_gmem;
+    dst->sysmem_single_prim_mode |= src->sysmem_single_prim_mode;
++   dst->reads_own_attachments |= src->reads_own_attachments;
+    dst->lrz_disable_for_next_rp |= src->lrz_disable_for_next_rp;
+    dst->fb_drain_after_clear |= src->fb_drain_after_clear;
+    dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
+@@ -8581,11 +8582,11 @@
+ {
+    const auto policy = tu_get_fb_drain_policy(cmd->device->darwin_a830_fb_coherent);
+    const bool trace = TU_DEBUG_START(A830_FB_TRACE);
+-   if (policy == TU_FB_DRAIN_OFF && !trace)
+-      return;
+-
+    const char *why = tu_draw_reads_own_attachments(cmd, policy == TU_FB_DRAIN_ALL);
+    if (!why)
++      return;
++   cmd->state.rp.reads_own_attachments = true;
++   if (policy == TU_FB_DRAIN_OFF && !trace)
+       return;
+ 
+    const bool skip = policy == TU_FB_DRAIN_OFF ||
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -315,6 +315,7 @@
+    bool has_zpass_done_sample_count_write_in_rp;
+    bool disable_gmem;
+    bool sysmem_single_prim_mode;
++   bool reads_own_attachments;
+    bool lrz_disable_for_next_rp;
+    bool fb_drain_after_clear;
+ 
