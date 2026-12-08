@@ -17,8 +17,8 @@
   "accidental_waivers": [
     {
       "file": "package/PianoVideo/PianoVideo.cpp",
-      "contains": "managedBytes",
-      "gap": "G1: the session arena (allocateMixed, the XNU-window part of the daily boot reservation) becomes a scattered lease (video lane); this waiver is removed when that fix lands"
+      "contains": "backing.bytes",
+      "gap": "G1: the session arena (allocateMixed on main, wireArena on the memory line; the XNU-window part of the daily boot reservation) becomes a scattered lease (video lane); this waiver is removed when that fix lands"
     },
     {
       "file": "package/PianoDpu/DpuFlip.cpp",
