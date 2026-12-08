@@ -13,7 +13,11 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(KERNEL)
+#include <libkern/libkern.h>   // snprintf in the kernel
+#else
 #include <stdio.h>
+#endif
 
 namespace pianomem {
 
