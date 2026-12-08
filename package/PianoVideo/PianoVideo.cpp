@@ -453,6 +453,38 @@ void invalidateFromPoc(const void *start, uint64_t length)
   dsb();
 }
 
+// Video multi-session (b): ONE core-operation lock. Several decoder sessions (and the encoder, exclusive with them by lease)
+// share the resident core's HFI command/message queues, the tx/rx packet buffers, the packet ids, the SMMU tables and TLB and
+// the ArenaIova/ArenaCache, none of which a second caller may touch while a first is mid-operation. Every native entry point
+// that reaches any of them (prepare/OPEN, submit, poll/pump, frame_release, the direct install/retarget, drain, close, the
+// encoder's) holds this lock for the whole call; piano_video_native_open and encoder_reserve touch only the leases under
+// gNativeLock and need it not.
+//   Lock order: gNativeOpLock -> gNativeLock (the lease transitions inside the entry points) -> arenaCacheLock (retireArena's
+//   park, prepareSession's reuse). Nothing takes them in another order: the decay and pressure callbacks take arenaCacheLock
+//   alone, encodeSelfTest and the VT host take gNativeLock alone and call nothing under it that wants the op lock.
+//   Never sleep holding it: the one bounded sleep inside an op is the HFI wait (SelfTest::wait, the encoder's), and the Hw's
+//   own wait (KernelHw::videoIrqWait) drops the lock around the wait and takes it back before the pump that follows.
+//   gNativeOpYield counts the NativeOp objects alive (written only under the lock): a thread that reads a non-zero count
+//   holds the lock through a session that may wait. A sibling's op that begins and ends inside this thread's wait leaves the
+//   count non-zero, so this thread's next wait yields again.
+IOLock *gNativeOpLock;
+unsigned gNativeOpYield = 0;
+struct NativeOp {
+  bool held;
+  NativeOp() : held(gNativeOpLock != nullptr)
+  {
+    if (!held) return;
+    IOLockLock(gNativeOpLock);
+    ++gNativeOpYield;
+  }
+  ~NativeOp()
+  {
+    if (!held) return;
+    --gNativeOpYield;
+    IOLockUnlock(gNativeOpLock);
+  }
+};
+
 // ------------------------------------------------------------------------------------------------------------- the kernel's Hw
 struct KernelHw {
   // MMIO, time, the log
@@ -481,10 +513,44 @@ struct KernelHw {
   // a stray entry - SpiLine's storm guard retires the line at the distributor (2000 in 100 ms) and everyone polls.
   pianoirq::SpiLine line{};
   pianoirq::Waiter waiter{};
-  pianoirq::MissGuard miss = pianoirq::missGuard(3);
+  // Per-worker miss accounting (video multi-session, REA E2). Each worker thread (a decoder session's, the encoder's) has its
+  // own miss run and its own view of the responses: one slow session's three timed-out HFI waits in a row make only its own
+  // waits poll, and a sibling's real interrupt is not credited to it. A slot is claimed by its thread (thread_t, the kernel's
+  // own identity); the least recently used slot is reclaimed when every one is claimed, which with at most kMaxNativeSessions
+  // decoder workers and one encoder worker alive is always a departed thread's.
+  struct Misses {
+    thread_t thread = nullptr;
+    uint64_t used = 0;
+    pianoirq::MissGuard guard = pianoirq::missGuard(3);
+    uint32_t responsesAtMiss = 0;
+  };
+  static constexpr unsigned kMissSlots = stream::kMaxNativeSessions + 2;
+  Misses misses[kMissSlots];
+  uint64_t missUses = 0;
+  Misses &missSlot()
+  {
+    const thread_t self = current_thread();
+    for (auto &m : misses)
+      if (__atomic_load_n(&m.thread, __ATOMIC_ACQUIRE) == self) return m;
+    Misses *oldest = &misses[0];
+    for (auto &m : misses) {
+      thread_t expected = nullptr;
+      if (__atomic_compare_exchange_n(&m.thread, &expected, self, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        m.guard = pianoirq::missGuard(3);
+        m.responsesAtMiss = __atomic_load_n(&irqResponses, __ATOMIC_ACQUIRE);
+        return m;
+      }
+      if (__atomic_load_n(&m.used, __ATOMIC_ACQUIRE) < __atomic_load_n(&oldest->used, __ATOMIC_ACQUIRE)) oldest = &m;
+    }
+    thread_t expected = __atomic_load_n(&oldest->thread, __ATOMIC_ACQUIRE);
+    if (__atomic_compare_exchange_n(&oldest->thread, &expected, self, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      oldest->guard = pianoirq::missGuard(3);
+      oldest->responsesAtMiss = __atomic_load_n(&irqResponses, __ATOMIC_ACQUIRE);
+    }
+    return *oldest;
+  }
   volatile uint32_t irqWatchdog = 0;
   volatile uint32_t irqResponses = 0;
-  uint32_t responsesAtMiss = 0;
   uintptr_t statusVa = 0, clearVa = 0;
   bool irqTried = false, irqAttached = false;
 
@@ -550,33 +616,47 @@ struct KernelHw {
            (rb >> 8) & 0xff, (unsigned long long)line.router, mask, unmasked,
            irqAttached ? "the A2H message wakes the HFI waits" : "the HFI waits poll");
   }
-  bool irqLive() const { return irqAttached && line.live() && !miss.dead; }
+  bool irqLive(const Misses &m) const { return irqAttached && line.live() && !m.guard.dead; }
   // The wake contract (VideoIrq.h): the ISR's or a wire path's kick ends a bounded wait early; a retired line
   // (storm guard, three timed-out HFI waits in a row, the boot arg off) keeps the exact polled step.
   uint32_t videoIrqGen() const { return waiter.now(); }
+  // One wait step of the calling worker (its own miss slot). The core-op lock is never held across the sleep: a thread that
+  // holds it through a waiting session (gNativeOpYield, written under the lock) drops it here and takes it back, so the
+  // sibling's pump runs meanwhile and this worker's next pump (under the lock again) sees what it routed.
   bool videoIrqWait(uint32_t seen, uint32_t ms)
   {
-    if (!irqLive()) {
-      sleepMs(1);
-      return false;
-    }
-    const bool woke = waiter.wait(seen, ms ? ms : 1);
-    if (woke) miss.delivered();
+    Misses &m = missSlot();
+    __atomic_store_n(&m.used, __atomic_add_fetch(&missUses, 1u, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    const bool yield = gNativeOpYield;
+    if (yield) IOLockUnlock(gNativeOpLock);
+    bool woke = false;
+    if (irqLive(m)) woke = waiter.wait(seen, ms ? ms : 1);
+    else sleepMs(1);
+    if (woke) m.guard.delivered();
+    if (yield) IOLockLock(gNativeOpLock);
     return woke;
   }
   uint32_t videoIrqWatchdog() const { return __atomic_load_n(&irqWatchdog, __ATOMIC_ACQUIRE); }
+  // A wait of this worker that the interrupt ended: its own miss run starts over.
+  void missDelivered(Misses &m)
+  {
+    __atomic_store_n(&m.used, __atomic_add_fetch(&missUses, 1u, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    m.guard.delivered();
+  }
   void videoIrqMiss()
   {
-    if (!irqLive()) return;
+    Misses &m = missSlot();
+    __atomic_store_n(&m.used, __atomic_add_fetch(&missUses, 1u, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    if (!irqLive(m)) return;
     // A response can arrive after a timeout or during the next pump. Only a
     // serviced interrupt breaks the worker's miss run; guest wire kicks share the waiter.
     const uint32_t responses = __atomic_load_n(&irqResponses, __ATOMIC_ACQUIRE);
-    if (responses != responsesAtMiss) miss.delivered();
-    responsesAtMiss = responses;
-    if (miss.miss())
-      ::note("video irq: %u HFI waits in a row ran out their budget (SPI %u count %llu, %llu strays): the HFI waits poll "
-             "from now on",
-             miss.run, kIrisSpi, (unsigned long long)line.count(), (unsigned long long)line.strays);
+    if (responses != m.responsesAtMiss) m.guard.delivered();
+    m.responsesAtMiss = responses;
+    if (m.guard.miss())
+      ::note("video irq: %u HFI waits in a row ran out their budget (SPI %u count %llu, %llu strays): this session's HFI waits "
+             "poll from now on",
+             m.guard.run, kIrisSpi, (unsigned long long)line.count(), (unsigned long long)line.strays);
   }
 
   // PianoA830's DRV-2 owner word: compare-exchange 0 for our tag, 10 us between tries, at most 2 s (its documented protocol).
@@ -1124,8 +1204,10 @@ diagnostic::Hardware gTimeoutHardware;
 session::Observation gTimeoutCurrent;
 void nativeSnapshot(NativeOwner &owner, bool sampleMmio)
 {
-  if(gTimeoutCaptured)return;
-  gTimeoutCaptured=true;
+  // The first-error snapshot is taken once per boot. Two workers may reach this at once (REA E1): the compare-exchange
+  // is what makes exactly one of them write the text; the loser returns before it reads anything.
+  bool expected = false;
+  if (!__atomic_compare_exchange_n(&gTimeoutCaptured, &expected, true, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
   // All sampling precedes formatting/logging and any worker error cleanup.
   gTimeoutCurrent=owner.tx.observation();
   gTimeoutHardware.capture(owner.core,sampleMmio);
@@ -1216,6 +1298,9 @@ void encodeSelfTest(IOService *service)
     service->setProperty("piano-video-enc-result", "not started: the core was not free");
     return;
   }
+  // E1 runs alone on the core (the encoder's lease is exclusive with every decoder slot); the core-op lock still serializes
+  // its HFI work against any later entry point, and its waits yield it exactly as a decoder's do.
+  NativeOp op;
   auto &core = gBringup;
   // E1 runs at most once per boot on its own thread: its session memory is this one static object (never the 16 KiB stack).
   SessionMemory &mem = gEncSelfTestSession;
@@ -1288,7 +1373,7 @@ void encodeThread(void *service, wait_result_t)
 extern "C" bool piano_video_native_ready(void)
 {
   // A Poisoned lease in any slot (or the encoder's), or the core's own quarantine latch, ends native decode for this boot.
-  return __atomic_load_n(&gNativeEnabled, __ATOMIC_ACQUIRE) && !gNative.quarantined() && !gBringup.quarantineReason;
+  return __atomic_load_n(&gNativeEnabled, __ATOMIC_ACQUIRE) && gNativeOpLock && !gNative.quarantined() && !gBringup.quarantineReason;
 }
 
 // Wide codec support is available when the native endpoint is enabled.
@@ -1345,6 +1430,7 @@ extern "C" int piano_video_native_encoder_prepare(uint32_t sid, const enc::Setti
   const bool narrow = width <= enc::kNarrowWidth && height <= enc::kNarrowHeight;
   if (!narrow && !(settings->codec == enc::CodecEncodeHevc ? piano_video_native_wide_hevc() : piano_video_native_wide_avc()))
     return kErrArgument;
+  NativeOp op;   // the shared queues, ids, tables and arena allocator: one core operation
   auto &core = gBringup;
   // The encoder session's own layout and arena, allocated and freed with its transaction.
   auto *mem = new SessionMemory;
@@ -1381,42 +1467,50 @@ extern "C" int piano_video_native_encoder_prepare(uint32_t sid, const enc::Setti
   return gVTEncoderError;
 }
 
-// The encoder entry points' one lookup: the live encoder transaction by its lease's id (none for an unknown sid).
+// The encoder entry points' one lookup: the live encoder transaction by its lease's id (none for an unknown sid). Each one
+// is a core operation under the op lock (the queues, ids, tables and arena allocator are the decoders').
 EncoderTransaction *nativeEncoder(uint32_t sid) { return sid && sid == gVTEncoderId ? gVTEncoder : nullptr; }
 
 extern "C" int piano_video_native_encoder_submit(uint32_t sid, const uint8_t *raw, uint32_t size, uint64_t timestamp, bool forceKeyFrame)
 {
+  NativeOp op;
   EncoderTransaction *tx = nativeEncoder(sid);
   return tx ? tx->submitStream(raw, size, timestamp, forceKeyFrame) : kErrArgument;
 }
 extern "C" int piano_video_native_encoder_poll(uint32_t sid)
 {
+  NativeOp op;
   EncoderTransaction *tx = nativeEncoder(sid);
   return tx ? tx->pump() : kErrArgument;
 }
 extern "C" int piano_video_native_encoder_take(uint32_t sid, uint8_t *out, uint32_t cap, uint32_t *size, uint64_t *timestamp)
 {
+  NativeOp op;
   EncoderTransaction *tx = nativeEncoder(sid);
   return tx && size && timestamp ? tx->takeStream(out, cap, *size, *timestamp) : kErrArgument;
 }
 extern "C" int piano_video_native_encoder_drain(uint32_t sid)
 {
+  NativeOp op;
   EncoderTransaction *tx = nativeEncoder(sid);
   return tx ? tx->drainStream() : kErrArgument;
 }
 extern "C" int piano_video_native_encoder_drain_status(uint32_t sid)
 {
+  NativeOp op;
   EncoderTransaction *tx = nativeEncoder(sid);
   return tx ? int(tx->streamDrained()) : kErrArgument;
 }
 extern "C" int piano_video_native_encoder_resume(uint32_t sid)
 {
+  NativeOp op;
   EncoderTransaction *tx = nativeEncoder(sid);
   return tx ? tx->resumeStream() : kErrArgument;
 }
 extern "C" int piano_video_native_encoder_close(uint32_t sid)
 {
   if (!gNativeLock || !sid || sid != gVTEncoderId) return kErrArgument;
+  NativeOp op;
   IOLockLock(gNativeLock);
   const int transition = gNative.encoder.closing(sid, false);
   IOLockUnlock(gNativeLock);
@@ -1471,6 +1565,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   // All work here depends on the validated format, not an access unit. VT's
   // synchronous StartSession must finish it before item/window eligibility.
   if (!piano_video_native_ready() || !format || !codec::nativeAdmitted(*format, piano_video_native_wide_hevc())) return -22;
+  NativeOp op;   // OPEN, the queues, the tables, the arena allocator: one core operation from here to the first input
   IOLockLock(gNativeLock);
   const int slot=gNative.find(sid);
   IOLockUnlock(gNativeLock);
@@ -1584,6 +1679,7 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
       size > (format->isVp9() ? session::kInputBytesVp9 : session::kInputBytes) ||
       !codec::nativeAdmitted(*format, piano_video_native_wide_hevc()) ||
       !codec::normalized(bytes,size,*format,&picture,vtcontract::auCapBytes())) return -22;
+  NativeOp op;   // the ETB write, the packet ids and the first input's OPEN/PSC waits: one core operation
   IOLockLock(gNativeLock);
   const int slot=gNative.find(sid);
   IOLockUnlock(gNativeLock);
@@ -1607,6 +1703,7 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
 }
 extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
 {
+  NativeOp op;   // the pump reads the shared message queue; a packet of another session is routed to it under this lock
   NativeOwner *owner=gNative.ownerOf(sid);
   if(!owner)return -22;
   NativeOwner &o=*owner;
@@ -1669,21 +1766,25 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
 }
 // The waiters' wake word (VideoIrq.h's contract; the VT decode worker and the VT encoder worker): arm before the
 // pump, wait after it. The IRIS A2H handler and the wire paths (piano_video_native_wake) end it early; the bound is
-// the caller's. With the line not live the wait is exactly the old one-millisecond poll.
+// the caller's. With the line not live the wait is exactly the old one-millisecond poll. Neither takes the core-op
+// lock: the wait sleeps, and the word is the waiter's own.
 extern "C" uint32_t piano_video_native_arm(void) { return gHw.waiter.now(); }
 extern "C" bool piano_video_native_wait(uint32_t seen,uint32_t ms,bool awaitingHfi)
 {
-  if(!gHw.irqLive()){
+  KernelHw::Misses &misses=gHw.missSlot();   // this worker's own miss run (video multi-session)
+  if(!gHw.irqLive(misses)){
     IOSleep(1);
     return false;
   }
   const bool woke = gHw.waiter.wait(seen,ms?ms:1);
+  if (woke) gHw.missDelivered(misses);
   if (!woke && awaitingHfi) gHw.videoIrqMiss();
   return woke;
 }
 extern "C" void piano_video_native_wake(void) { gHw.waiter.kick(); }
 extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *frame)
 {
+  NativeOp op;   // the RAW re-queue writes the shared command queue
   if(!frame||!frame->memory||frame->index>=stream::Raws)return -22;
   NativeOwner *owner=gNative.ownerOf(sid);
   if(!owner||owner->loans[frame->index]!=frame->memory||!owner->tx.ledger.ownsRaw(frame->index,frame->token))return -22;
@@ -1791,6 +1892,7 @@ extern "C" void piano_video_direct_report(char *text, unsigned long size)
 
 extern "C" bool piano_video_native_direct(uint32_t sid)
 {
+  NativeOp op;
   NativeOwner *owner=gNative.ownerOf(sid);
   return owner && owner->directMode != 0;
 }
@@ -1799,6 +1901,7 @@ extern "C" int piano_video_native_direct_plan(uint32_t sid, uint64_t size, const
                                               uint64_t *planeOffset, uint64_t *bytes)
 {
   if (!offset || !stride || !planeOffset || !bytes) return -22;
+  NativeOp op;   // reads the session's adopted geometry and crop under the lock the pump writes them with
   NativeOwner *owner=gNative.ownerOf(sid);
   if (!owner) return -22;
   NativeOwner &o = *owner;
@@ -1830,6 +1933,7 @@ extern "C" int piano_video_native_direct_plan(uint32_t sid, uint64_t size, const
 
 extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMemoryDescriptor *memory, uint32_t surfaceID)
 {
+  NativeOp op;   // the RAW re-queue, the table leaves and the bank's TLB: one core operation
   NativeOwner *owner=gNative.ownerOf(sid);
   if (!owner) return -22;
   NativeOwner &o = *owner;
@@ -1939,6 +2043,7 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
 
 extern "C" void piano_video_native_cancel(uint32_t sid)
 {
+  // The cleanup word alone (one flag store, as before): the ingress path must return without waiting for a core operation.
   if(NativeOwner *owner=gNative.ownerOf(sid)){
     owner->tx.cleanup=true;
     piano_video_native_wake();   // a parked/cancelling session's worker is waiting on the word
@@ -1946,12 +2051,14 @@ extern "C" void piano_video_native_cancel(uint32_t sid)
 }
 extern "C" int piano_video_native_drain(uint32_t sid)
 {
+  NativeOp op;   // the Drain command
   const int slot=gNative.find(sid);
   if(slot<0)return -22;
   return gNative.owner[slot]?gNative.owner[slot]->tx.beginDrain():0;
 }
 extern "C" int piano_video_native_drain_status(uint32_t sid,uint64_t *noOutputToken)
 {
+  NativeOp op;   // reads the ledger the pump writes
   const int slot=gNative.find(sid);
   if(slot<0)return -22;
   NativeOwner *owner=gNative.owner[slot];
@@ -1974,6 +2081,7 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
 {
   if (dmaStopped) *dmaStopped = false;
   if (!gNativeLock) return -45;
+  NativeOp op;   // STOP/CLOSE and the arena's retire: one core operation; the HFI waits inside it yield the lock
   IOLockLock(gNativeLock);
   // The session's slot by its lease; the index stays for the end of the close (the lease stops owning sid once Closing).
   const int slot = gNative.find(sid);
@@ -2090,7 +2198,8 @@ bool PianoVideo::start(IOService *provider)
   }
   if (gArgs.level == 6) {
     gNativeLock = IOLockAlloc();
-    if (!gNativeLock) return false;
+    gNativeOpLock = IOLockAlloc();   // video multi-session (b): the one core-operation lock
+    if (!gNativeLock || !gNativeOpLock) return false;
     gVideoService = this;
     gHw.startArenaCache();
     note("native session arenas: layout-sized, IOVA limit %#llx, idle decay %u ms",
