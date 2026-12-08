@@ -260,9 +260,8 @@ void testSkinBands()
   const Band docked[] = {{35000, 33000, 13}, {45000, 43000, 12}, {47000, 45000, 11}, {49000, 47000, 10},
                          {51000, 49000, 9}, {53000, 51000, 7}, {55000, 53000, 6}};
   const Band handheld[] = {{25000, 23000, 13}, {45000, 42000, 9}};
-  // combined8: the hardware safety envelope (skin table 2), the CPU curve's points
-  const Band envelope[] = {{42000, 41000, 13}, {43000, 42000, 12}, {44000, 43000, 10}, {44500, 43500, 9}, {45000, 44000, 9},
-                           {47000, 45000, 7}};
+  // the handheld envelope (skin table 2, 2026-12-08): the docked envelope's battery-driven rows 2 C lower; no longer the CPU curve's points
+  const Band envelope[] = {{44000, 42000, 13}, {46000, 44000, 11}, {48000, 46000, 9}, {51000, 49000, 7}, {54000, 52000, 3}};
   const Band cover[] = {{46000, 44000, 13}, {48000, 46000, 11}, {50000, 48000, 9}, {53000, 51000, 7}, {56000, 54000, 3}};
   for (uint8_t selector : {0, 1, 2, 3}) {
     boot(1100, selector);
@@ -916,15 +915,50 @@ void testSustain()
   CHECK(guard.high() && guard.thermal().ups == ups + 1 && !guard.reason());
 }
 
-// combined8 (the hardware safety envelope, docs/drivers/thermal.md section 16): the whole chain with PianoThermal's one skin switch:
-// the ADC snapshot -> fillSkinTemps (version 2, skin_policy) -> the qualification thread's selectTable -> the guard -> DCVS -> the vote.
-//   - the GPU's rungs are the CPU curve's (Envelope.h EnvelopeCap fed the same readings: the same rung at every step of a 0.1 C sweep);
-//   - the vote never exceeds the envelope's rung (45 C: 734 MHz, 47 C: 607), a floor and a boost at the top stay under it;
-//   - against today's docked table: higher from 37 to 41.9 C (1100 vs 1050), equal 42-42.9; counted (not required) above;
+// The handheld envelope (2026-12-08; the owner's 12-05 skin rule): the GPU's table 2 is no longer the CPU curve's rungs. It is the docked
+// envelope's battery-driven rows 2 C lower (44 / 46 / 48 / 51 / 54 C -> 1050 / 900 / 734 / 607 / 342 MHz, each band clearing 2 C under its
+// trigger, fault 734), so a held pad keeps a 2 C margin over the docked rows. The whole chain with PianoThermal's one skin switch: the ADC
+// snapshot -> fillSkinTemps (version 2, skin_policy) -> the qualification thread's selectTable -> the guard -> DCVS -> the vote.
+//   - the rows are exactly the specified ones, and PianoThermal's CPU curve (Envelope.h kEnvelope0/1) is unchanged at 42 / 43 / 44 /
+//     44.5 / 45 / 47 C: the two kexts no longer share rungs;
+//   - over a 0.1 C sweep up and down (30..60 C, hysteresis state by hysteresis state) the handheld cap is never above the docked
+//     envelope's rung at the same skin, and never below the old handheld rows except for the specified 54 C -> 342 MHz rung (in hand
+//     from 54 C until the skin falls under 52 C, where the old floor was 607: counted and printed);
+//   - the ceiling rung holds against a floor and a boost at the top; a skin fault holds 734 MHz or a tighter hot rung;
 //   - policy 0 is today exactly (the same votes as the docked / Android table set directly), the switch works both ways at run time;
-//   - a skin fault holds 734 MHz or a tighter hot rung.
-constexpr uint8_t kEnvelopeLevel[] = {13, 12, 10, 9, 9, 7};   // per Envelope.h rung (kEnvelope0/1 index)
-uint8_t envelopeLevel(int rung) { return rung < 0 ? 14 : kEnvelopeLevel[rung]; }
+//   - the battery lane stays under the skin rows: the pack ladder's rungs and the Low Power ceiling cap the vote whatever the skin row.
+constexpr A830R3bThermal::SkinBand kOldHandheld[] = {{42000, 41000, 13}, {43000, 42000, 12}, {44000, 43000, 10}, {44500, 43500, 9},
+                                                     {45000, 44000, 9}, {47000, 45000, 7}};   // table 2 until 2026-12-08
+constexpr int32_t kCpuTriggers[] = {42000, 43000, 44000, 44500, 45000, 47000}, kCpuClears[] = {41000, 42000, 43000, 43500, 44000, 45000};
+
+// PianoThermal's CPU curve, cluster by cluster: the same triggers and clear points as before.
+template <size_t N>
+constexpr bool cpuRowsMatch(const pianothermal::perf::Step (&rows)[N])
+{
+  for (size_t i = 0; i < N; ++i)
+    if (rows[i].trigMilli != kCpuTriggers[i] || rows[i].clrMilli != kCpuClears[i]) return false;
+  return true;
+}
+static_assert(std::size(kCpuTriggers) == 6 && std::size(kCpuClears) == 6 && pianothermal::perf::kEnvelopeSteps == 6);
+static_assert(cpuRowsMatch(pianothermal::perf::kEnvelope0) && cpuRowsMatch(pianothermal::perf::kEnvelope1));
+static_assert(pianothermal::perf::kEnvelope0[pianothermal::perf::kEnvelopeCeiling].khz == 748800 &&
+              pianothermal::perf::kEnvelope1[pianothermal::perf::kEnvelopeCeiling].khz == 1017600 &&   // the 45 C rung
+              pianothermal::perf::kEnvelope0[5].khz == 384000 && pianothermal::perf::kEnvelope1[5].khz == 1017600);  // the 47 C rung
+// The GPU's rows: the handheld envelope (table 2) and, unchanged, the docked envelope (table 3).
+static_assert(A830R3bThermal::EnvelopeBands == 5 && A830R3bThermal::Envelope[0].on == 44000 && A830R3bThermal::Envelope[1].on == 46000 &&
+              A830R3bThermal::Envelope[2].on == 48000 && A830R3bThermal::Envelope[3].on == 51000 && A830R3bThermal::Envelope[4].on == 54000 &&
+              A830R3bThermal::Envelope[0].off == 42000 && A830R3bThermal::Envelope[1].off == 44000 && A830R3bThermal::Envelope[2].off == 46000 &&
+              A830R3bThermal::Envelope[3].off == 49000 && A830R3bThermal::Envelope[4].off == 52000 && A830R3bThermal::Envelope[0].level == 13 &&
+              A830R3bThermal::Envelope[1].level == 11 && A830R3bThermal::Envelope[2].level == 9 && A830R3bThermal::Envelope[3].level == 7 &&
+              A830R3bThermal::Envelope[4].level == 3 && A830R3bThermal::EnvelopeCeilingMilli == 48000 &&
+              A830R3bThermal::EnvelopeCeilingLevel == 9 && A830R3bThermal::EnvelopeFaultLevel == 9 &&
+              A830R3bThermal::DockedEnvelope[0].on == 46000 && A830R3bThermal::DockedEnvelope[1].on == 48000 &&
+              A830R3bThermal::DockedEnvelope[2].on == 50000 && A830R3bThermal::DockedEnvelope[3].on == 53000 &&
+              A830R3bThermal::DockedEnvelope[4].on == 56000 && A830R3bThermal::DockedEnvelope[0].level == 13 &&
+              A830R3bThermal::DockedEnvelope[1].level == 11 && A830R3bThermal::DockedEnvelope[2].level == 9 &&
+              A830R3bThermal::DockedEnvelope[3].level == 7 && A830R3bThermal::DockedEnvelope[4].level == 3);
+static_assert(expectedMhz[14 - 1] == 1100 && expectedMhz[13 - 1] == 1050 && expectedMhz[11 - 1] == 900 && expectedMhz[9 - 1] == 734 &&
+              expectedMhz[7 - 1] == 607 && expectedMhz[3 - 1] == 342);
 
 std::vector<uint8_t> sweepVotes(int policy, uint32_t boardTable, uint8_t directTable, const std::vector<int32_t> &sweep)
 {
@@ -943,7 +977,6 @@ std::vector<uint8_t> sweepVotes(int policy, uint32_t boardTable, uint8_t directT
 
 void testEnvelope()
 {
-  static_assert(std::size(kEnvelopeLevel) == pianothermal::perf::kEnvelopeSteps);
   // the two kexts' shared numbers: PianoThermal's GpuPowerState / BatteryHeat are PianoA830's kPower* / kBattery*
   static_assert(uint32_t(pianothermal::perf::GpuPowerState::governor) == pianogpu::kPowerGovernor &&
                 uint32_t(pianothermal::perf::GpuPowerState::floor) == pianogpu::kPowerFloor &&
@@ -952,87 +985,99 @@ void testEnvelope()
                 uint32_t(pianothermal::perf::BatteryHeat::warm) == pianogpu::kBatteryWarm &&
                 uint32_t(pianothermal::perf::BatteryHeat::hot) == pianogpu::kBatteryHot &&
                 uint32_t(pianothermal::perf::BatteryHeat::critical) == pianogpu::kBatteryCritical);
-  static_assert(A830R3bThermal::EnvelopeBands == pianothermal::perf::kEnvelopeSteps);
-  // the tables agree point by point: the same triggers and clear points as the CPU curve, the ceiling rung at 45 C
-  for (unsigned i = 0; i < A830R3bThermal::EnvelopeBands; ++i) {
-    CHECK(A830R3bThermal::Envelope[i].on == pianothermal::perf::kEnvelope0[i].trigMilli);
-    CHECK(A830R3bThermal::Envelope[i].off == pianothermal::perf::kEnvelope0[i].clrMilli);
-    CHECK(A830R3bThermal::Envelope[i].level == kEnvelopeLevel[i]);
-  }
-  CHECK(A830R3bThermal::Envelope[pianothermal::perf::kEnvelopeCeiling].on == pianothermal::perf::kEnvelopeCeilingMilli &&
-        A830R3bThermal::Envelope[pianothermal::perf::kEnvelopeCeiling].level == A830R3bThermal::EnvelopeCeilingLevel &&
-        expectedMhz[A830R3bThermal::EnvelopeCeilingLevel - 1] == 734 && expectedMhz[kEnvelopeLevel[5] - 1] == 607 &&
-        A830R3bThermal::EnvelopeFaultLevel == A830R3bThermal::EnvelopeCeilingLevel);
+  // (1) the rows at run time too: the row whose trigger is the ceiling's is the 48 C one and caps at 734 MHz; the fault is the ceiling
+  CHECK(A830R3bThermal::EnvelopeCeilingLevel == 9 && A830R3bThermal::EnvelopeFaultLevel == A830R3bThermal::EnvelopeCeilingLevel);
+  for (unsigned i = 0; i < A830R3bThermal::EnvelopeBands; ++i)
+    if (A830R3bThermal::Envelope[i].on == A830R3bThermal::EnvelopeCeilingMilli)
+      CHECK(A830R3bThermal::Envelope[i].level == A830R3bThermal::EnvelopeCeilingLevel && expectedMhz[A830R3bThermal::EnvelopeCeilingLevel - 1] == 734);
 
   std::vector<int32_t> sweep;
-  for (int32_t m = 30000; m <= 50000; m += 100) sweep.push_back(m);
-  for (int32_t m = 50000; m >= 30000; m -= 100) sweep.push_back(m);
-  for (int32_t m = 30000; m <= 46000; m += 700) sweep.push_back(m);   // a coarser second pass: other phases of the hysteresis
+  for (int32_t m = 30000; m <= 60000; m += 100) sweep.push_back(m);
+  for (int32_t m = 60000; m >= 30000; m -= 100) sweep.push_back(m);
+  for (int32_t m = 30000; m <= 60000; m += 700) sweep.push_back(m);   // a coarser second pass: other phases of the hysteresis
+  for (int32_t m = 60000; m >= 30000; m -= 700) sweep.push_back(m);
 
-  // 1. policy 1 (the board says docked): the envelope, rung for rung with the CPU curve; never above its rung
+  // 1. policy 1 (the board says docked): the handheld envelope row by row over the sweep; never above the docked envelope's rung at the
+  //    same skin (the docked rows are walked on the same readings, hysteresis state by hysteresis state), never below the old handheld
+  //    rows under 54 C. PianoThermal's CPU curve on the same readings keeps the old rungs.
   boot(1100, 1);
   Sensors sensors;
   sensors.policy = 1;
   sensors.boardTable = 1;
   sensors.warmup(22000);
-  CHECK(guard.thermal().skinTable == 2 && guard.thermal().envelopePolicy);
+  CHECK(guard.thermal().skinTable == 2 && guard.thermal().envelopePolicy && guard.thermal().envBand == 0 && guard.thermal().dockedBand == 0);
   pianothermal::perf::EnvelopeCap cpu0, cpu1;
-  A830R3bThermal docked, android;   // today's two tables on the same readings (skinTick only)
-  docked.android = android.android = true;
-  docked.skinTable = 1;
-  unsigned higher = 0, equal = 0, lower = 0, ceilingRounds = 0, emergencyRounds = 0;
+  A830R3bThermal dockedTable;   // today's docked table (table 1) on the same readings (skinTick only)
+  dockedTable.android = true;
+  dockedTable.skinTable = 1;
+  uint8_t oldIndex = 0;
+  unsigned higher = 0, equal = 0, lower = 0, ceilingRounds = 0, emergencyRounds = 0, floorRounds = 0, newFloor = 0;
   bool rising = true;
   int32_t last = 0;
+  std::vector<int32_t> aboveDocked, belowOld;
   for (const int32_t m : sweep) {
     rising = m >= last;
     last = m;
     sensors.setSkin(m);
+    const A830R3bThermal &t = guard.thermal();
+    const uint8_t cap = t.skinCap;
+    // the row in force by the table's own hysteresis, the docked envelope's, and the old handheld rows' (the guard's walk on the old table)
+    const uint8_t row = t.envBand ? A830R3bThermal::Envelope[t.envBand - 1].level : 14;
+    const uint8_t dockedLevel = t.dockedBand ? A830R3bThermal::DockedEnvelope[t.dockedBand - 1].level : 14;
+    t.walk(kOldHandheld, oldIndex);
+    const uint8_t oldLevel = oldIndex ? kOldHandheld[oldIndex - 1].level : 14;
     cpu0.update(0, true, m);
     cpu1.update(1, true, m);
-    docked.skinTick(&sensors.skin);
-    android.skinTick(&sensors.skin);
-    const uint8_t want = envelopeLevel(cpu0.step());
-    CHECK(cpu1.step() == cpu0.step() && guard.thermal().envBand == cpu0.step() + 1);
-    expectThermalVote(want);
-    CHECK(guard.thermal().skinCap == want && (want == 14 || guard.thermal().cause == A830R3bThermal::CauseSkinBand));
-    // the hard ceilings of the envelope, whatever the hysteresis
-    if (m >= 45000) { CHECK(dcvs.level() <= 9 && cpu0.atCeiling()); ++ceilingRounds; }
-    if (m >= 47000) { CHECK(dcvs.level() <= 7); ++emergencyRounds; }
-    if (cpu0.atCeiling()) CHECK(dcvs.level() <= 9);
-    if (rising && m < 42000) CHECK(dcvs.level() == 14);
-    // against today, rising from 37 C
-    if (rising && m >= 37000 && m < 45000) {
-      const uint8_t today = docked.skinCap;
-      CHECK(android.skinCap == today);   // both today's tables cap 1050 between 37 and 45 C
-      if (m < 42000) CHECK(want > today);
-      else if (m < 43000) CHECK(want == today);
-      if (want > today) ++higher; else if (want == today) ++equal; else ++lower;
+    CHECK(cpu0.step() + 1 == oldIndex && cpu1.step() == cpu0.step());   // the CPU curve is the old rungs, on the same readings
+    CHECK(cap == row && t.activeBand() == t.envBand);
+    expectThermalVote(cap);
+    CHECK((cap == 14 && t.cause == A830R3bThermal::CauseNone) || t.cause == A830R3bThermal::CauseSkinBand);
+    // the hard ceilings of the table, whatever the hysteresis
+    if (m >= 48000) { CHECK(cap <= 9); ++ceilingRounds; }
+    if (m >= 51000) { CHECK(cap <= 7); ++emergencyRounds; }
+    if (m >= 54000) { CHECK(cap == 3); ++floorRounds; }
+    if (rising && m < 44000) CHECK(cap == 14);
+    if (cap > dockedLevel) aboveDocked.push_back(m);
+    // against the old handheld rows: never below them, with one specified exception. The 54 C -> 342 rung is in hand from 54 C until
+    // the skin falls under 52 C, where the old table's floor was 607 (its 47 C rung): there the new rows are tighter, by design.
+    if (cap < oldLevel) {
+      if (cap == 3 && t.envBand == 5 && oldLevel == 7) ++newFloor;
+      else belowOld.push_back(m);
     }
+    // against today's docked table, rising: counted, not required
+    dockedTable.skinTick(&sensors.skin);
+    if (rising) { if (cap > dockedTable.skinCap) ++higher; else if (cap == dockedTable.skinCap) ++equal; else ++lower; }
   }
-  CHECK(higher >= 50 && equal >= 10 && ceilingRounds > 0 && emergencyRounds > 0);
-  std::printf("envelope vs today's docked table, rising 37.0-44.9 C (a 0.1 C and a 0.7 C pass): higher at %u points (37-41.9 C: 1100 vs 1050 MHz), "
-              "equal at %u (42-42.9 C), lower at %u (43-44.9 C: 967 / 832 / 734 vs 1050, the specified approach)\n",
-              higher, equal, lower);
+  CHECK(ceilingRounds > 0 && emergencyRounds > 0 && floorRounds > 0 && newFloor > 0);
+  for (const int32_t m : aboveDocked) std::fprintf(stderr, "handheld envelope above the docked envelope at %.1f C\n", m / 1000.0);
+  for (const int32_t m : belowOld) std::fprintf(stderr, "handheld envelope below the old rows at %.1f C (outside the 54 C -> 342 rung)\n", m / 1000.0);
+  CHECK(aboveDocked.empty() && belowOld.empty());
+  std::printf("handheld envelope, %zu sweep points 30.0-60.0 C up and down (0.1 C and 0.7 C passes): above the docked envelope at 0 points; "
+              "below the old handheld rows at 0 points except the specified 54 C -> 342 MHz rung, in hand from 54 C down to 52 C, which is "
+              "tighter than the old 607 MHz floor at %u points; against the docked table (table 1), rising: higher at %u points, equal at %u, lower at %u\n",
+              sweep.size(), newFloor, higher, equal, lower);
 
   // 2. the ceiling holds against a floor and a boost at the top
   sensors.setSkin(30000);
   expectThermalVote(14);
   dcvs.setAcFloor(1100000);
-  sensors.setSkin(45000);
+  sensors.setSkin(48000);
   expectThermalVote(9);
   dcvs.requestBoost(1100000, 1000);
   sensors.tick();
   expectThermalVote(9);
-  sensors.setSkin(47000);
+  sensors.setSkin(51000);
   expectThermalVote(7);
-  sensors.setSkin(45000);
-  expectThermalVote(7);   // the emergency rung leaves under 45 C
-  sensors.setSkin(44999);
+  sensors.setSkin(50000);
+  expectThermalVote(7);   // the 51 C rung leaves under 49 C
+  sensors.setSkin(49000);
+  expectThermalVote(7);
+  sensors.setSkin(48999);
   expectThermalVote(9);
-  sensors.setSkin(44000);
-  expectThermalVote(9);   // the ceiling leaves under 44 C
-  sensors.setSkin(43999);
-  expectThermalVote(9);
+  sensors.setSkin(46000);
+  expectThermalVote(9);   // the ceiling leaves under 46 C
+  sensors.setSkin(45999);
+  expectThermalVote(11);
   dcvs.setAcFloor(0);
   for (unsigned i = 0; i < 12; ++i) sensors.tick();   // the boost's hold ends
 
@@ -1048,13 +1093,13 @@ void testEnvelope()
   sensors.setSkin(30000);
   expectThermalVote(14);
 
-  // 4. the switch at run time (PianoThermal's machdep.piano_cpufreq_skin_policy): 46 C reads 734 / 967 (docked) / 734 (android)
-  sensors.setSkin(46000);
-  expectThermalVote(9);
+  // 4. the switch at run time (PianoThermal's machdep.piano_cpufreq_skin_policy): 52 C reads 607 / 734 (docked) / 734 (android) / 607
+  sensors.setSkin(52000);
+  expectThermalVote(7);
   sensors.policy = 0;
   sensors.tick();
   CHECK(guard.thermal().skinTable == 1);
-  expectThermalVote(12);
+  expectThermalVote(9);
   sensors.boardTable = 0;
   sensors.tick();
   CHECK(guard.thermal().skinTable == 0);
@@ -1062,7 +1107,7 @@ void testEnvelope()
   sensors.policy = 1;
   sensors.tick();
   CHECK(guard.thermal().skinTable == 2);
-  expectThermalVote(9);
+  expectThermalVote(7);
   // a failed PianoThermal call (a zeroed reading) keeps the policy it read last: the envelope's fault cap, not the board's
   guard.thermal().selectTable(nullptr, 1);
   CHECK(guard.thermal().skinTable == 2);
@@ -1108,6 +1153,77 @@ void testEnvelope()
   setCeiling(pianogpu::kCeilingLowPower, 0);
   sensors.tick();
   expectThermalVote(14);
+
+  // 6. the battery lane under the new rows (independent of the skin table): the pack ladder caps the vote whatever the skin row, a
+  //    missing pack reading keeps a hot rung, and BatteryGuard's heat takes the floor away. Since the pack ladder replaced it
+  //    (2026-12-05), BatteryGuard's 48 C level no longer caps the GPU at 342 by itself: at 48 C pack and 40 C skin the vote is
+  //    1100 MHz outside Low Power, where the Energy Mode's own 342 MHz ceiling holds.
+  {
+    using pianothermal::perf::BatteryGuard;
+    boot(1100, 1);
+    sensors = {};
+    sensors.policy = 1;
+    sensors.warmup(22000);
+    CHECK(guard.thermal().skinTable == 2);
+    BatteryGuard battery;
+    pianogpu::PackLadder pack;
+    // PianoThermal's report (gpuPowerStateReport: the guarded state, the heat, the pack rung) and PianoA830's two consumers of it
+    // (powerPolicyApply: the floor and the Low Power ceiling; the pack slot of "piano-gpu-power-state")
+    const auto report = [&](bool valid, int32_t packMilli, int32_t skinMilli, PowerState mode = PowerState::acStrong) {
+      battery.update(valid, packMilli);
+      pack.update(valid, packMilli);
+      const auto guarded = pianothermal::perf::gpuPowerStateGuarded(mode, battery.level(), true);
+      const uint32_t state = pianogpu::powerStateEffective(uint32_t(guarded), false, uint32_t(battery.level()));
+      dcvs.setAcFloor(pianogpu::powerFloorMhz(state, pianogpu::kAcFloorDefaultMhz) * 1000u);
+      setCeiling(pianogpu::kCeilingLowPower, pianogpu::powerCapMhz(state, pianogpu::kLowCapDefaultMhz) * 1000u);
+      const unsigned rung = pack.activeRung(true);
+      bool changed;
+      slots.setPack(rung ? Adreno830FulloppMhz[pianogpu::packLevel(rung)] * 1000u : 0, &changed);
+      if (changed) adreno830_dcvs_set_ceiling(slots.effective);
+      sensors.setSkin(skinMilli);
+    };
+    report(true, 35000, 40000);
+    expectVote(14, 1100000);
+    report(true, 48000, 40000);
+    CHECK(battery.level() == BatteryHeat::hot && pack.rung == 0 && guard.thermal().skinCap == 14);
+    expectVote(14, 1100000);   // BatteryGuard hot alone: the floor is gone, no cap
+    report(true, 48000, 40000, PowerState::lowPower);
+    expectVote(3, 342000);     // Low Power's 342 MHz ceiling under a hot pack, under a 40 C skin
+    report(true, 49999, 40000);
+    CHECK(battery.level() == BatteryHeat::hot && guard.thermal().skinCap == 14);
+    expectVote(14, 1100000);
+    // the pack ladder: 50 / 52 / 54 / 56 / 58 C -> 1050 / 900 / 734 / 607 / 342 MHz, each below the 40 C skin row (14)
+    const uint8_t levels[] = {14, 13, 11, 9, 7, 3};
+    for (unsigned rung = 1; rung <= 5; ++rung) {
+      report(true, 48000 + int32_t(rung) * 2000, 40000);
+      CHECK(pack.rung == rung && guard.thermal().skinCap == 14);
+      expectVote(levels[rung], expectedMhz[levels[rung] - 1] * 1000u);
+    }
+    // the hottest rung (342 MHz) under every skin row: the guard's cap is the row's, the vote is the pack's
+    const int32_t skins[] = {44500, 47000, 49000, 52000};
+    const uint8_t rows[] = {13, 11, 9, 7};
+    for (unsigned i = 0; i < std::size(skins); ++i) {
+      report(true, 58000, skins[i]);
+      CHECK(pack.rung == 5 && guard.thermal().skinCap == rows[i]);
+      expectVote(3, 342000);
+    }
+    // a cooler rung (54 C: 734 MHz) binds under looser skin rows and yields to tighter ones; a missing reading keeps it
+    report(true, 53999, 40000);
+    CHECK(pack.rung == 3 && guard.thermal().skinCap == 14);
+    expectVote(9, 734000);
+    report(true, 53999, 44500);
+    CHECK(guard.thermal().skinCap == 13);   // under a looser skin row (1050): still the pack's
+    expectVote(9, 734000);
+    report(true, 53999, 52000);
+    CHECK(guard.thermal().skinCap == 7);    // under a tighter skin row (607): the skin's
+    expectVote(7, 607000);
+    report(false, 0, 44500);
+    CHECK(pack.rung == 3 && battery.unknown() && guard.thermal().skinCap == 11);   // a missing pack reading keeps the rung
+    expectVote(9, 734000);
+    report(true, 47000, 40000);
+    CHECK(pack.rung == 0 && battery.level() == BatteryHeat::hot && guard.thermal().skinCap == 14);
+    expectVote(14, 1100000);
+  }
 }
 
 void testHotProfileSwitch()
@@ -1117,29 +1233,34 @@ void testHotProfileSwitch()
   s.policy = 1;
   s.warmup(22000);
   s.setSkin(47000);
-  expectThermalVote(7);
+  expectThermalVote(11);  // handheld: the 46 C rung (900 MHz)
   // The cover can change during a missing thermal-service round. Retain the policy and the hot handheld cap.
   const piano_skin_temps unread{};
   guard.thermal().selectTable(&unread, 1, 0, true);
   guard.thermal().skinTick(&unread);
-  CHECK(guard.thermal().skinTable == 3 && guard.thermal().skinCap == 7);
+  CHECK(guard.thermal().skinTable == 3 && guard.thermal().skinCap == 9);
   s.attached = true;
   s.tick();
   CHECK(guard.thermal().skinTable == 3);
-  expectThermalVote(7);
+  expectThermalVote(11);  // the docked table would allow 1050 at 47 C: the handheld rung in force is kept
+  CHECK(guard.thermal().previousBand == 2 && guard.thermal().dockedBand == 1);
   s.setSkin(45000);
-  expectThermalVote(7);
-  s.setSkin(44999);
-  expectThermalVote(9);
-  s.setSkin(41000);
+  expectThermalVote(11);
+  s.setSkin(44000);
+  expectThermalVote(11);
+  s.setSkin(43999);
+  expectThermalVote(13);  // the 46 C rung left under 44 C: the 44 C rung (1050) is still in hand
+  CHECK(guard.thermal().previousBand == 1);
+  s.setSkin(42000);
   expectThermalVote(13);
-  s.setSkin(40999);
+  s.setSkin(41999);
   expectThermalVote(14);
+  CHECK(guard.thermal().previousBand == 0);
   s.setSkin(56000);
   expectThermalVote(3);
   s.overrideMode = 1; // force handheld even with the cover attached
   s.tick();
-  CHECK(guard.thermal().skinTable == 2);
+  CHECK(guard.thermal().skinTable == 2 && guard.thermal().previousBand == 5);
   expectThermalVote(3);
   s.adc.validMask &= ~(1u << channelIndex("wifi"));
   s.tick();
@@ -1151,8 +1272,12 @@ void testHotProfileSwitch()
   expectThermalVote(3);
   s.overrideMode = 0;
   s.setSkin(54000);
-  expectThermalVote(3);
+  expectThermalVote(3);  // handheld: the docked 56 C rung (342) is still in hand, and so is the handheld's own 54 C rung
+  CHECK(guard.thermal().previousBand == 5 && guard.thermal().envBand == 5);
   s.setSkin(53999);
+  expectThermalVote(3);  // the docked rung left under 54 C; the handheld's own 342 rung holds until under 52 C
+  CHECK(guard.thermal().previousBand == 4);
+  s.setSkin(51999);
   expectThermalVote(7);
   s.setSkin(22000);
   s.overrideMode = 2;

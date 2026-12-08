@@ -43,13 +43,16 @@ struct A830R3bThermal {
     static constexpr unsigned DockedBands=7;
     static constexpr SkinBand Docked[DockedBands]={{35000,33000,13},{45000,43000,12},{47000,45000,11},{49000,47000,10},
                                                   {51000,49000,9},{53000,51000,7},{55000,53000,6}};
-    // Under PianoThermal's envelope policy the keyboard cover selects the docked curve.
-    static constexpr unsigned EnvelopeBands=6;
-    static constexpr SkinBand Envelope[EnvelopeBands]={{42000,41000,13},{43000,42000,12},{44000,43000,10},{44500,43500,9},
-                                                      {45000,44000,9},{47000,45000,7}};
+    /* The handheld envelope (skin table 2; the owner's 12-05 skin rule, 12-08): the docked envelope's battery-driven rows 2 C lower, so a
+     * held pad keeps a 2 C margin. No cap under 44 C, then one GMU level per band; each band clears 2 C under its trigger. The 734 MHz
+     * ceiling (EnvelopeCeilingMilli) sits at 48 C; the skin fault, XO, the die ladder and the exits are the same in every table. The
+     * battery lane (the pack ladder, BatteryGuard, the charge steps) is independent of this table and unchanged.
+     * Under PianoThermal's envelope policy the keyboard cover selects the docked curve. */
+    static constexpr unsigned EnvelopeBands=5;
+    static constexpr SkinBand Envelope[EnvelopeBands]={{44000,42000,13},{46000,44000,11},{48000,46000,9},{51000,49000,7},{54000,52000,3}};
     static constexpr SkinBand DockedEnvelope[]={{46000,44000,13},{48000,46000,11},{50000,48000,9},{53000,51000,7},{56000,54000,3}};
     static constexpr uint8_t EnvelopeCeilingLevel=9,EnvelopeFaultLevel=9;
-    static constexpr int32_t EnvelopeCeilingMilli=45000;
+    static constexpr int32_t EnvelopeCeilingMilli=48000;   /* the trigger of the row whose level is the ceiling */
     uint8_t skinTable=0,band=0,envBand=0,dockedBand=0;
     uint8_t previousBand=0; // outstanding rungs of the departing envelope, can only cool
     bool envelopePolicy=false;
