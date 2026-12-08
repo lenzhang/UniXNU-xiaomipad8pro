@@ -28,9 +28,9 @@ struct ChargeLog {
                                p.fallback == PIANO_CHG_FALLBACK_READBACK || p.fallback == PIANO_CHG_FALLBACK_TIMEOUT ||
                                p.fallback == PIANO_CHG_FALLBACK_AUTH;
     const bool fastChange = fast.changed(path, s.hv, s.hv_pps, s.hv_qc, s.term_hot, s.fv_hold, p.fallback);
-    line(verbose || fastChange || fallbackFault, "buck-fast: seq=%u path=%s hv=%u pps=%u qc=%u budget=%u icl=%u fcc=%u in=%d mW battery=%d mW fv=%u hot=%u hold=%u fallback=%u "
+    line(verbose || fastChange || fallbackFault, "buck-fast: seq=%u path=%s hv=%u pps=%u qc=%u budget=%u icl=%u fcc=%u in=%d mW battery=%d mW fv=%u fv_why=%s hot=%u hold=%u fallback=%u "
          "[PianoFastChargeV1]", seq, piano_charge_path_name(path), s.hv, s.hv_pps, s.hv_qc, s.hv_ma, p.icl_ma, p.fcc_ma, inMw,
-         batMw, p.fv_mv ? p.fv_mv : 4400u, s.term_hot, s.fv_hold, p.fallback);
+         batMw, p.fv_mv ? p.fv_mv : 4400u, piano_charge_fv_why_name(p.fv_why), s.term_hot, s.fv_hold, p.fallback);
     const bool linkChange = link.changed(c.generation, mca.links, rawType, x.type, c.valid, c.connector, c.sink, c.pd);
     line(verbose || linkChange, "buck: seq=%u gen=%u link=%u raw=%d effective=%d valid=%u connector=%u sink=%u pd=%u", seq, c.generation,
          mca.links, rawType, x.type, c.valid, c.connector, c.sink, c.pd);

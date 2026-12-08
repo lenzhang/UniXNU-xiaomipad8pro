@@ -1757,26 +1757,51 @@ static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, Pian
      * source class; with the firmware's 4400 the gauges stay short of Full (4371 mV rest) and the restart's 30 mV margin is
      * never met (4371 + 30 > 4400). Not for a PD source (its firmware type or a contract: at 5 V it keeps the 4400 its 9 V
      * request is gated on, hv_float_matches) nor a QC session (its own rows); as at 9 V, a board hold or a lost gauge
-     * reading restores the firmware's float below. */
-    const int usb_5v = p->cls >= PIANO_CHG_C_SDP && p->cls <= PIANO_CHG_C_TYPEC && !strict_contract(in) && !qc_session(c, s) &&
-                       !is_pd(piano_charge_class((in->valid & PIANO_CHG_IN_TYPE) ? in->type : s->type)) &&
-                       (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= ONLINE_MV && in->bus_mv < HV_5V_MAX_MV &&
-                       (p->icl_why == PIANO_CHG_ICL_ROW || p->icl_why == PIANO_CHG_ICL_RP);
-    if (!normal_full(c) && piano_charge_pd_buck(c) && p->charge &&
-        ((p->icl_why == PIANO_CHG_ICL_9V &&
-          (strict_contract(in) || (in->contract_notify_pending && (in->valid & PIANO_CHG_IN_FV) &&
-                                   in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_FULL)))) || usb_5v) &&
-        !s->contract_transition && !s->hv_qc && !cp_buck_owns(in) && !s->sleeping &&
-        gauge_fresh(in, now) && t->valid && !s->term_hot && !s->pps_skin_hot)
-        target = PIANO_CHG_FV_FULL;
-    if (c->full_charge && !c->strict_contract) target = piano_charge_fv_target(&s->term_hot, t->valid, t->warm);
-    else if (warm_float(c) && s->term_hot) target = PIANO_CHG_FV_HOT;   /* protection() keeps term_hot */
-    else if (c->stock_table && s->cold_float) target = PIANO_CHG_FV_COLD;
-    else if (!target && ((s->touched & (1u << PIANO_CHG_S_FV)) ||
-                         (c->hv_caps && !cp_buck_owns(in) && (in->valid & PIANO_CHG_IN_FV) &&
-                          in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_FULL))))
+     * reading restores the firmware's float below.
+     * 2026-12-08 (pad2 at 89 % "not charging", fv=4400, packs 43 C, the virtual skin in its 42-44 C latch band after a GPU run):
+     * no skin latch on this 5 V branch. xiaomi_mca.c's float selection has no skin or board term at all (xiaomi_mca_gauges
+     * :3051: the cells' own temperatures; 4060 from 48 C, which term_hot keeps below), so 4480 stands on every 5 V class. The
+     * 9 V / PPS session keeps the latch (strict_hv withdraws it to 5 V while the latch holds; pps_thermal_cap). Every current
+     * cap, the warm/cold float rows and the other guards are as they were. */
+    const int usb_5v_source = p->cls >= PIANO_CHG_C_SDP && p->cls <= PIANO_CHG_C_TYPEC && !strict_contract(in) && !qc_session(c, s) &&
+                              !is_pd(piano_charge_class((in->valid & PIANO_CHG_IN_TYPE) ? in->type : s->type)) &&
+                              (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= ONLINE_MV && in->bus_mv < HV_5V_MAX_MV;
+    const int usb_5v = usb_5v_source && (p->icl_why == PIANO_CHG_ICL_ROW || p->icl_why == PIANO_CHG_ICL_RP);
+    const int pd_9v = p->icl_why == PIANO_CHG_ICL_9V &&
+                      (strict_contract(in) || (in->contract_notify_pending && (in->valid & PIANO_CHG_IN_FV) &&
+                                               in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_FULL)));
+    /* The rule read term by term in its own order: the first false one is plan.fv_why (the buck-fast line's fv_why), so the
+     * next read names the term without a per-term field. The last else is the rule holding: every term above it is true. */
+    uint8_t fv_why = PIANO_CHG_FV_WHY_NONE;
+    if (normal_full(c)) fv_why = PIANO_CHG_FV_WHY_NORMAL_FULL;
+    else if (!piano_charge_pd_buck(c)) fv_why = PIANO_CHG_FV_WHY_NO_PD_BUCK;
+    else if (!p->charge) fv_why = PIANO_CHG_FV_WHY_NO_CHARGE;
+    else if (!pd_9v && !usb_5v)
+        fv_why = usb_5v_source && p->icl_why != PIANO_CHG_ICL_9V ? PIANO_CHG_FV_WHY_ICL_WHY : PIANO_CHG_FV_WHY_NOT_5V_OR_9V;
+    else if (s->contract_transition) fv_why = PIANO_CHG_FV_WHY_CONTRACT_TRANSITION;
+    else if (s->hv_qc) fv_why = PIANO_CHG_FV_WHY_HV_QC;
+    else if (cp_buck_owns(in)) fv_why = PIANO_CHG_FV_WHY_CP_OWNS;
+    else if (s->sleeping) fv_why = PIANO_CHG_FV_WHY_SLEEPING;
+    else if (!gauge_fresh(in, now)) fv_why = PIANO_CHG_FV_WHY_GAUGE_STALE;
+    else if (!t->valid) fv_why = PIANO_CHG_FV_WHY_TEMP_INVALID;
+    else if (s->term_hot) fv_why = PIANO_CHG_FV_WHY_TERM_HOT;
+    else if (!usb_5v && s->pps_skin_hot) fv_why = PIANO_CHG_FV_WHY_SKIN_HOT;   /* 9 V / PPS only (usb_5v and pd_9v never both) */
+    else {target = PIANO_CHG_FV_FULL; fv_why = PIANO_CHG_FV_WHY_FULL;}
+    if (c->full_charge && !c->strict_contract) {
+        target = piano_charge_fv_target(&s->term_hot, t->valid, t->warm);
+        fv_why = PIANO_CHG_FV_WHY_FULL_PATH;
+    } else if (warm_float(c) && s->term_hot) {
+        target = PIANO_CHG_FV_HOT;   /* protection() keeps term_hot */
+        fv_why = PIANO_CHG_FV_WHY_WARM_FLOAT;
+    } else if (c->stock_table && s->cold_float) {
+        target = PIANO_CHG_FV_COLD;
+        fv_why = PIANO_CHG_FV_WHY_COLD_FLOAT;
+    } else if (!target && ((s->touched & (1u << PIANO_CHG_S_FV)) ||
+                           (c->hv_caps && !cp_buck_owns(in) && (in->valid & PIANO_CHG_IN_FV) &&
+                            in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_FULL))))
         target = PIANO_CHG_FV_DEFAULT;   /* restore the firmware's float after HV, including across a reset */
     p->fv_mv = target;
+    p->fv_why = fv_why;   /* under a restored 4400: the term that kept the stock float off */
     if (!target) return;
     const int valid = (in->valid & PIANO_CHG_IN_FV) != 0;
     const int agrees = valid && in->fv_raw == piano_charge_fv_raw(target);
@@ -2799,6 +2824,15 @@ const char *piano_charge_path_name(int path)
 {
     static const char *const names[] = {"none", "USB 5 V", "PD 5 V", "PD 9 V", "PPS 9 V", "QC 9 V", "asking 9 V"};
     return path >= 0 && path <= PIANO_CHG_PATH_ASKING ? names[path] : "?";
+}
+
+const char *piano_charge_fv_why_name(int why)
+{
+    static const char *const names[] = {"NONE", "FULL", "NORMAL_FULL", "NO_PD_BUCK", "NO_CHARGE", "NOT_5V_OR_9V", "ICL_WHY",
+                                        "CONTRACT_TRANSITION", "HV_QC", "CP_OWNS", "SLEEPING", "GAUGE_STALE", "TEMP_INVALID",
+                                        "TERM_HOT", "SKIN_HOT", "FULL_PATH", "WARM_FLOAT", "COLD_FLOAT"};
+    _Static_assert(sizeof names / sizeof *names == PIANO_CHG_FV_WHY_COUNT, "one buck-fast fv_why name per PIANO_CHG_FV_WHY_*");
+    return why >= 0 && why < PIANO_CHG_FV_WHY_COUNT ? names[why] : "?";
 }
 
 void piano_charge_shutdown(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p)

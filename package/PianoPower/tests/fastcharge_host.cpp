@@ -785,20 +785,48 @@ static void usbFiveVoltFloat() {
     CHECK(b.count(PIANO_CHG_FV) == 1 && b.fv == 4480 && b.link.plan.fv_mv == 4480 && b.bus == 5000 && b.enable && !b.raises);
     b.ticks(6);
     CHECK(b.count(PIANO_CHG_FV) == 1 && b.fv == 4480);   // in force: not sent again
+    // 2026-12-08 (pad2 at 89 % "not charging" on the firmware's 4400, packs 43 C, the virtual skin latched in its 42-44 C band after
+    // a GPU run): the skin latch no longer gates the plain USB 5 V float (xiaomi_mca.c reads the cells' own temperatures only); the
+    // input limit is unchanged, the latch holds through the dead band; fv_why names the rule's first false term (FULL: none)
+    for (auto &g : b.packs) g.tempDeciC = 430;
+    const uint32_t icl = b.icl;
+    b.skin.virtual_milli_c = 44000; b.tick();
+    CHECK(b.link.st.pps_skin_hot && b.fv == 4480 && b.link.plan.fv_mv == 4480 && b.link.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    b.skin.virtual_milli_c = 43000; b.ticks(6);
+    CHECK(b.link.st.pps_skin_hot && b.fv == 4480 && b.link.plan.fv_mv == 4480 && b.link.plan.fv_why == PIANO_CHG_FV_WHY_FULL &&
+          b.count(PIANO_CHG_FV) == 1 && b.icl == icl && b.enable);
     for (auto &g : b.packs) g.tempDeciC = 485;
     b.ticks(2);
-    CHECK(b.fv == 4060 && b.link.st.term_hot && b.count(PIANO_CHG_FV) == 2);
+    CHECK(b.fv == 4060 && b.link.st.term_hot && b.count(PIANO_CHG_FV) == 2 && b.link.plan.fv_why == PIANO_CHG_FV_WHY_WARM_FLOAT);
     for (auto &g : b.packs) g.tempDeciC = 455;
     b.ticks(2);
-    CHECK(b.fv == 4480 && !b.link.st.term_hot);
+    CHECK(b.fv == 4480 && !b.link.st.term_hot && b.link.st.pps_skin_hot && b.link.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
     // a stale gauge reading: the firmware's 4400 at once, the stale stop next; the full float when the gauges read again
     const auto before = b.writes.size();
     b.packsFresh = false; b.tick();
-    CHECK(b.fv == 4400 && b.wrote(PIANO_CHG_FV, 4400, before));
+    CHECK(b.fv == 4400 && b.wrote(PIANO_CHG_FV, 4400, before) && b.link.plan.fv_why == PIANO_CHG_FV_WHY_GAUGE_STALE);
     b.tick();
-    CHECK(!b.enable && b.fv == 4400);
+    CHECK(!b.enable && b.fv == 4400 && b.link.plan.fv_why == PIANO_CHG_FV_WHY_NO_CHARGE);
     b.packsFresh = true; b.ticks(6);
-    CHECK(b.fv == 4480 && b.enable && b.count(PIANO_CHG_FV) == 5);
+    CHECK(b.fv == 4480 && b.enable && b.count(PIANO_CHG_FV) == 5 && b.link.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    b.skin.virtual_milli_c = 41999; b.ticks(2);
+    CHECK(!b.link.st.pps_skin_hot && b.fv == 4480);
+  }
+  {   // the 9 V PD session keeps the latch (2026-12-08): at 44.0 C it is withdrawn to 5 V in that decision (strict_hv, fallback
+      // SAFETY: the 5 V request out, the stock float not planned) and no 4480 while the latch holds; 9 V and 4480 below 42.0 C
+    Options o; o.caps = true;
+    Bench b(fixedOnly(), o);
+    CHECK(b.untilOn() && b.fv == 4480 && b.link.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    const auto before = b.writes.size();
+    b.skin.virtual_milli_c = 44000; b.tick();
+    CHECK(b.link.st.pps_skin_hot && b.link.plan.fallback == PIANO_CHG_FALLBACK_SAFETY && b.link.plan.fv_why != PIANO_CHG_FV_WHY_FULL);
+    b.ticks(8);   // the 5 V request behind the reduced-current barrier
+    CHECK(b.bus == 5000 && b.fv == 4400 && b.link.st.pps_skin_hot && b.link.plan.fv_why == PIANO_CHG_FV_WHY_NOT_5V_OR_9V);
+    CHECK(b.wrote(PIANO_CHG_PD_FIXED, 5000, before));
+    b.skin.virtual_milli_c = 41999;
+    CHECK(b.untilOn());
+    b.ticks(10);
+    CHECK(!b.link.st.pps_skin_hot && b.fv == 4480 && b.link.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
   }
   {   // without the caps, or in mode 0: the float is never written at 5 V
     Options o;

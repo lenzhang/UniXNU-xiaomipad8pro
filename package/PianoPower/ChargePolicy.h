@@ -414,6 +414,24 @@ enum {PIANO_CHG_OFF_NONE = 0, PIANO_CHG_OFF_LIMIT, PIANO_CHG_OFF_HOT, PIANO_CHG_
 /* where the input limit came from (plan.icl_why) */
 enum {PIANO_CHG_ICL_ROW = 0, PIANO_CHG_ICL_RP, PIANO_CHG_ICL_9V, PIANO_CHG_ICL_CONN, PIANO_CHG_ICL_CHGR,
       PIANO_CHG_ICL_CONTRACT_5V};
+/* why the stock 4480 mV float is not in force (plan.fv_why, the buck-fast line's fv_why): plan_fv reads its own predicate
+ * term by term, in its order, and records the first false one (the diagnostic of 2026-12-08: pad2 at 89 % "not charging" on
+ * the firmware's 4400 while every readable term held); or the branch that set the float. NONE: no decision reached the float. */
+enum {PIANO_CHG_FV_WHY_NONE = 0,
+      PIANO_CHG_FV_WHY_FULL,               /* the stock float is the plan's target */
+      PIANO_CHG_FV_WHY_NORMAL_FULL,        /* the software CV/termination profile owns the float (cfg.cp_full in the fast buck) */
+      PIANO_CHG_FV_WHY_NO_PD_BUCK,         /* not the PD buck profile (cfg.strict_contract, hv_caps, hv) */
+      PIANO_CHG_FV_WHY_NO_CHARGE,          /* the plan does not want charging now */
+      PIANO_CHG_FV_WHY_NOT_5V_OR_9V,       /* neither a 9 V PD session nor a plain USB 5 V one (PD without a contract, QC, ...) */
+      PIANO_CHG_FV_WHY_ICL_WHY,            /* a USB 5 V source, but the input limit is neither the class row nor the Rp current (a board hold) */
+      PIANO_CHG_FV_WHY_CONTRACT_TRANSITION, PIANO_CHG_FV_WHY_HV_QC, PIANO_CHG_FV_WHY_CP_OWNS, PIANO_CHG_FV_WHY_SLEEPING,
+      PIANO_CHG_FV_WHY_GAUGE_STALE, PIANO_CHG_FV_WHY_TEMP_INVALID, PIANO_CHG_FV_WHY_TERM_HOT,
+      PIANO_CHG_FV_WHY_SKIN_HOT,           /* the 9 V / PPS session only: a plain USB 5 V float has no skin gate */
+      PIANO_CHG_FV_WHY_FULL_PATH,          /* cfg.full_charge without the strict contract: its own float table */
+      PIANO_CHG_FV_WHY_WARM_FLOAT,         /* 4060 from 48 degC */
+      PIANO_CHG_FV_WHY_COLD_FLOAT,         /* 4500, the stock cold row */
+      PIANO_CHG_FV_WHY_COUNT};
+const char *piano_charge_fv_why_name(int why);
 
 /* Charging ladder: a standard 5 V contract can advance directly to the buck's 9 V path. An armed pump may use 5 V for MiPPS. */
 enum {
@@ -451,6 +469,7 @@ typedef struct {
     uint8_t resync;        /* send the board configuration and read everything again (PianoMca relink), as a rebind did (#18) */
     uint32_t events;
     uint8_t icl_why;       /* PIANO_CHG_ICL_* */
+    uint8_t fv_why;        /* PIANO_CHG_FV_WHY_*: why the stock 4480 mV float is not the target (FULL when it is) */
     uint32_t rp_ma;        /* the Rp current the input limit follows (0: not from the Rp) */
     /* the stepped Rp limit (cfg.ramp): the step now (0: not stepping), the step it came from (PIANO_CHG_EV_RAMP_STEP), where it is
      * heading (the source current within the cap and the board holds, before the temporary ceiling), the ceiling (0: none), why it waits,
