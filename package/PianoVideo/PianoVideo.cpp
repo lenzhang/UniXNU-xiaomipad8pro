@@ -1344,9 +1344,9 @@ static ClockLoad coreLoad()
 //             of its "SensorsDeciC" that carried a reading earlier in this boot and reports none now: an incomplete poll, which
 //             PianoThermal publishes as no state of its own (it stands by a lost sensor's last reading for three polls first, so
 //             the loss is seen that late; a sensor dead from boot is not seen).
-//   the skin  its "piano-thermal-skin-temps" platform function (lock-free: the last round's readings, their age applied), the
-//             cover attached as PianoA830 reads it for the docked profile (board/PianoA830.cpp coverAttached) and PianoA830's two
-//             skin sysctls by name: SkinGuard's verdict over all of that.
+//   the skin  its "piano-thermal-skin-temps" platform function (lock-free: the last round's readings, their age applied) and
+//             PianoA830's two skin sysctls by name (the profile: docked unless root's handheld override 1; the keyboard cover is
+//             not read, as PianoA830 does not since 91be26554): SkinGuard's verdict over all of that.
 // No service (PianoThermal not loaded): no cap, as before there was one.
 // Re-evaluated on PianoThermal's property messages and every 5 s while there is a point to lower or a cap to lift (the triggers
 // and the call are below the evaluation): both only schedule the thread call, which takes the core-operation lock and runs
@@ -1380,20 +1380,6 @@ static bool thermalSensorsLost(IOService *thermal)
   }
   OSSafeReleaseNULL(property);
   return lost;
-}
-// The keyboard cover, as PianoA830 reads it for its docked skin profile: the PianoKeyboard service's "piano-keyboard-attached"
-// reads 1; a service missing or unpublished is the handheld profile.
-static bool keyboardCoverAttached()
-{
-  OSDictionary *match = IOService::serviceMatching("PianoKeyboard");
-  IOService *keyboard = match ? IOService::copyMatchingService(match) : nullptr;
-  OSSafeReleaseNULL(match);
-  OSObject *property = keyboard ? keyboard->copyProperty("piano-keyboard-attached") : nullptr;
-  OSNumber *number = OSDynamicCast(OSNumber, property);
-  const bool attached = number && number->unsigned32BitValue() == 1;
-  OSSafeReleaseNULL(property);
-  OSSafeReleaseNULL(keyboard);
-  return attached;
 }
 // One of PianoA830's skin sysctls by name (an int), its boot default when there is no such sysctl (PianoA830 not loaded: then
 // the skin never limits the GPU either).
@@ -1433,7 +1419,7 @@ static ThermalCap thermalCapNow()
   r.virtualUsed = skin.virtual_used;
   r.xoMilli = skin.milli_c[PIANO_SKIN_XO];
   r.skinPolicy = skin.skin_policy;
-  gSkinGuard.selectTable(r, keyboardCoverAttached(), gpuSkinSysctl("machdep.piano_gpu_skin_table", 1),
+  gSkinGuard.selectTable(r, gpuSkinSysctl("machdep.piano_gpu_skin_table", 1),
                          gpuSkinSysctl("machdep.piano_gpu_skin_profile", 0));
   gSkinGuard.tick(r);
   t.skinLimited = gSkinGuard.limited();

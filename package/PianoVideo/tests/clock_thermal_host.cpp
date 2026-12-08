@@ -90,12 +90,12 @@ static void bandTests()
     // The envelope (the skin policy 1, the handheld profile): nothing under 42 C, then one rung per band up to 607 MHz at 47 C,
     // each left under its own clear point.
     SkinGuard g;
-    g.selectTable(unread, false);
+    g.selectTable(unread, 1, 1);
     g.tick(unread);
     CHECK(g.table() == 1 && !g.valid() && !g.limited());   // no reading to say which policy is in force: the stock docked table
     CHECK(g.gpuCap() == kSkinFaultLevel);   // PianoA830's rule gives its fault level here: the video cap takes none
     const SkinReading cool = skinOf(20000);
-    g.selectTable(cool, false);
+    g.selectTable(cool, 1, 1);
     g.tick(cool);
     CHECK(g.table() == 2);
     bandIs(g, 14, true);
@@ -130,7 +130,7 @@ static void bandTests()
   {
     // The envelope's docked curve (the cover attached): 46 C the first rung, 56 C the lowest (342 MHz).
     SkinGuard g;
-    g.selectTable(skinOf(20000), true);
+    g.selectTable(skinOf(20000), 1, 0);
     g.tick(skinOf(20000));
     CHECK(g.table() == 3);
     bandIs(g, 14, true);
@@ -145,7 +145,7 @@ static void bandTests()
     // The stock scenes (the skin policy 0): Android's normal one with its two trips, 25 C to 1050 MHz and 45 C to 734 MHz, and
     // the XO thermistor's, 78 C to 734 MHz.
     SkinGuard g;
-    g.selectTable(skinOf(20000, 40000, 0), false, 0);   // machdep.piano_gpu_skin_table 0: the normal scene
+    g.selectTable(skinOf(20000, 40000, 0), 0, 1);   // machdep.piano_gpu_skin_table 0: the normal scene
     g.tick(skinOf(20000, 40000, 0));
     CHECK(g.table() == 0);
     bandIs(g, 14, true);
@@ -174,7 +174,7 @@ static void bandTests()
     // The docked table (machdep.piano_gpu_skin_table 1, the boot default): one GMU level per 2 C band from 35 C, the XO trip on
     // top.
     SkinGuard d;
-    d.selectTable(skinOf(20000, 40000, 0), false, 1);
+    d.selectTable(skinOf(20000, 40000, 0), 1, 1);
     d.tick(skinOf(20000, 40000, 0));
     CHECK(d.table() == 1);
     const int32_t rungs[][2] = {{35000, 13}, {45000, 12}, {47000, 11}, {49000, 10}, {51000, 9}, {53000, 7}, {55000, 6}, {54000, 6},
@@ -193,12 +193,12 @@ static void bandTests()
     SkinGuard g;
     SkinReading r = skinOf(47000);
     r.read = false;   // the service did not answer with the version asked for: it says no policy either
-    g.selectTable(r, false);
+    g.selectTable(r, 1, 1);
     g.tick(r);
     CHECK(g.table() == 1 && !g.valid() && !g.limited() && g.gpuCap() == kSkinFaultLevel);
     r = skinOf(47000);
     r.running = false;   // STARTING, or STOPPED for the boot
-    g.selectTable(r, false);
+    g.selectTable(r, 1, 1);
     g.tick(r);
     CHECK(g.table() == 2 && !g.valid() && !g.limited());
     for (unsigned fault = 0; fault < 7; ++fault) {
@@ -223,7 +223,7 @@ static void bandTests()
     // A missing or stale reading is not cool: the cap a valid reading put in place stays (never looser than before); a valid
     // cool reading lifts it.
     SkinGuard g;
-    g.selectTable(skinOf(47000), false);
+    g.selectTable(skinOf(47000), 1, 1);
     g.tick(skinOf(47000));
     bandIs(g, 7, true);
     SkinReading stale = skinOf(47000);
@@ -236,7 +236,7 @@ static void bandTests()
     bandIs(g, 14, true);
     // The XO reading gone: the virtual skin still counts, but an envelope rung is left only with a valid XO reading.
     SkinGuard x;
-    x.selectTable(skinOf(47000), false);
+    x.selectTable(skinOf(47000), 1, 1);
     x.tick(skinOf(47000));
     bandIs(x, 7, true);
     SkinReading noXo = skinOf(20000);
@@ -247,7 +247,7 @@ static void bandTests()
     bandIs(x, 14, true);
     // The XO trip alone (the virtual skin's inputs lost): 78 C caps at the 734 MHz level, and clears under 70 C on its own.
     SkinGuard o;
-    o.selectTable(skinOf(20000), false);
+    o.selectTable(skinOf(20000), 1, 1);
     o.tick(skinOf(20000));
     SkinReading xoOnly = skinOf(20000, 78000);
     xoOnly.valid = 1u << kSkinXo;
@@ -261,25 +261,25 @@ static void bandTests()
     // A table change (the cover attached): what the new table holds at once, and never looser than the rung the leaving envelope
     // held; that one a valid reading cooled under its clear point releases.
     SkinGuard g;
-    g.selectTable(skinOf(43000), false);
+    g.selectTable(skinOf(43000), 1, 1);
     g.tick(skinOf(43000));
     CHECK(g.table() == 2);
     bandIs(g, 12, true);                  // handheld at 43 C: the 967 MHz rung
-    g.selectTable(skinOf(47000), true);   // the cover goes on at 47 C: the docked curve's first rung, the left one still 900 MHz
+    g.selectTable(skinOf(47000), 1, 0);   // the cover goes on at 47 C: the docked curve's first rung, the left one still 900 MHz
     g.tick(skinOf(47000));
     CHECK(g.table() == 3);
     bandIs(g, 11, true);
     SkinGuard k;
-    k.selectTable(skinOf(43000), false);
+    k.selectTable(skinOf(43000), 1, 1);
     k.tick(skinOf(43000));
-    k.selectTable(unread, true);   // on while the reading is lost: the verdict stays, the table is taken
+    k.selectTable(unread, 1, 0);   // on while the reading is lost: the verdict stays, the table is taken
     k.tick(unread);
     CHECK(k.table() == 3 && !k.valid() && k.limited() && k.gpuCap() == kSkinFaultLevel);
     k.tick(skinOf(43000));   // back at 43 C: the left rung is cooled out under its clear point (44 C)
     bandIs(k, 14, true);
     // The docked curve from a cool start: 30 C nothing, 47 C its first rung (1050 MHz).
     SkinGuard h;
-    h.selectTable(skinOf(30000), true);
+    h.selectTable(skinOf(30000), 1, 0);
     h.tick(skinOf(30000));
     bandIs(h, 14, true);
     h.tick(skinOf(47000));
@@ -287,15 +287,36 @@ static void bandTests()
     // The profile override (machdep.piano_gpu_skin_profile 2): the docked curve without a cover; under the stock scenes the
     // profile is nothing and machdep.piano_gpu_skin_table decides.
     SkinGuard p;
-    p.selectTable(skinOf(30000), false, 1, 2);
+    p.selectTable(skinOf(30000), 1, 2);
     p.tick(skinOf(30000));
     CHECK(p.table() == 3);
     bandIs(p, 14, true);
     p.tick(skinOf(47000));
     bandIs(p, 13, true);
-    p.selectTable(skinOf(30000, 40000, 0), true, 0, 2);
+    p.selectTable(skinOf(30000, 40000, 0), 0, 2);
     p.tick(skinOf(30000, 40000, 0));
     CHECK(p.table() == 0);
+  }
+  {
+    // Owner 2026-12-08 (PianoA830 91be26554): the automatic profile (machdep.piano_gpu_skin_profile 0) is the docked envelope with
+    // no keyboard cover read at all, so the video cap uses the band the GPU uses: nothing at 45 C (the handheld curve would cap at
+    // 734 MHz there), the docked curve's first rung at 46 C. Profile 2 is the same; only root's override 1 takes the handheld one.
+    SkinGuard a;
+    a.selectTable(skinOf(45000), 1, 0);
+    a.tick(skinOf(45000));
+    CHECK(a.table() == 3);
+    bandIs(a, 14, true);
+    CHECK(!a.limited());
+    a.tick(skinOf(46000));
+    bandIs(a, 13, true);
+    SkinGuard two;
+    two.selectTable(skinOf(45000), 1, 2);
+    two.tick(skinOf(45000));
+    CHECK(two.table() == 3 && !two.limited());
+    SkinGuard hand;
+    hand.selectTable(skinOf(45000), 1, 1);
+    hand.tick(skinOf(45000));
+    CHECK(hand.table() == 2 && hand.limited());
   }
 }
 
@@ -387,7 +408,7 @@ static void sequenceTests()
     // the load's point returns.
     Fixture x;
     SkinGuard g;
-    g.selectTable(skinOf(20000), false);
+    g.selectTable(skinOf(20000), 1, 1);
     g.tick(skinOf(20000));
     CHECK(!g.limited() && g.valid());
     CHECK(x.power.setOpp(4, 8, eight, cap(normal, g.limited(), g.valid())) == kOk && x.pst.opp == 4 && x.pst.thermalLowers == 0);
