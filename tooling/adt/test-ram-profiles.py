@@ -396,10 +396,12 @@ class Table(unittest.TestCase):
 
     def test_no_builder_takes_a_ram_profile_or_names_a_retired_argument(self):
         """IMPL-WP8, the builders and the installer: build-esp.py has no --ram and no --unit-profile and adds no GPU memory-cap
-        argument; its entries never carry the retired pools' arguments or the compressor pool's pin (K27_ARGS has it: it is
-        dropped); build-native-image.sh refuses PIANO_RAM_PROFILE and no longer offers PIANO_EXTRA_RAM; no tool in tooling/
+        argument; its entries never carry the retired pools' arguments or the compressor pool's pin (out of K27_ARGS as well
+        since IMPL-WP8b); build-native-image.sh refuses PIANO_RAM_PROFILE and no longer offers PIANO_EXTRA_RAM; no tool in tooling/
         names piano-gpu-user-vm as a proven driver argument."""
         build_esp = load('build_esp_lines', DEVICE / 'tooling/persist/build-esp.py')
+        self.assertNotIn('vm_compression_limit', [x.split('=', 1)[0] for x in common.ram_images().K27_ARGS],
+                         'build-ram-images.py K27_ARGS pins the compressor pool no more')
         self.assertNotIn("'--ram'", Path(build_esp.__file__).read_text().replace('--ram-window', ''))
         self.assertNotIn('--unit-profile', Path(build_esp.__file__).read_text())
         self.assertNotIn('ram_gpu_cap_args(', Path(build_esp.__file__).read_text())
@@ -653,12 +655,19 @@ class Adts(unittest.TestCase):
         self.assertIsNone(ram.window_profile(facts['window'], adt.read_bytes()))
 
     def test_readers_and_the_post_boot_cross_check(self):
-        """IMPL-WP8: common.ram_gpu_cap_args adds nothing (kept only for tooling/bootimg/build-ram-images.py); build-esp.py
+        """IMPL-WP8 / IMPL-WP8b: no tool names the GPU memory-cap argument any more (the shims common.GPU_CAP_ARG,
+        common.ram_gpu_cap_args and Profile.gpu_cap_mib are deleted with build-ram-images.py's use of them); build-esp.py
         has no unit-profile check; the post-boot cross-check (installed_boot_identity.py) reads the plan a boot probed and
         logs it against the unit's own DDR top, as a log line and never a gate."""
-        self.assertEqual(common.ram_gpu_cap_args('12g'), [])
-        self.assertEqual(common.ram_gpu_cap_args(None), [], 'no profile: no token')
-        self.assertEqual(common.ram_gpu_cap_args('8g', ()), [])
+        self.assertFalse(hasattr(common, 'GPU_CAP_ARG'), 'the cap argument\'s name is gone from common.py')
+        self.assertFalse(hasattr(common, 'ram_gpu_cap_args'), 'no builder asks for a GPU memory-cap argument')
+        self.assertFalse(hasattr(ram.Profile, 'gpu_cap_mib'), 'a capacity has no GPU cap')
+        self.assertNotIn('GPU_FREE_MIB', vars(ram), 'the retired cap\'s margin is gone')
+        images = load('build_ram_images_cap', DEVICE / 'tooling/bootimg/build-ram-images.py')
+        text = Path(images.__file__).read_text()
+        for gone in ('GPU_CAP_ARG', 'ram_gpu_cap_args', 'gpu_cap_mib', 'piano-gpu-mem-cap-mib'):
+            self.assertNotIn(gone, text, f'build-ram-images.py names {gone}')
+        self.assertEqual(text.count('ram_profile_of('), 2, 'its definition and main(): the refusal of a mixed geometry stays')
         build_esp = load('build_esp_readers', DEVICE / 'tooling/persist/build-esp.py')
         self.assertFalse(hasattr(build_esp, 'check_unit_profile'), 'the unit-profile fit check is gone with the SKU input')
         identity = load('boot_identity', DEVICE / 'tooling/persist/installed_boot_identity.py')

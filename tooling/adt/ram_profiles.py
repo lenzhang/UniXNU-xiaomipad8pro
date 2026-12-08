@@ -25,8 +25,7 @@ The old-FD fallback (OldFdFallback) stays what the universal ADT carries by defa
 2 MiB block lower, the one static geometry an FD before 0006 serves on 8, 12, 16 and 24 GB alike (review P1-4).
 
 What is gone with the fixed profiles (IMPL-WP3 to IMPL-WP6): the GPU memory cap (`piano-gpu-mem-cap-mib`: no kext reads it, and no
-builder emits it; `Profile.gpu_cap_mib` and common.GPU_CAP_ARG / ram_gpu_cap_args remain only for tooling/bootimg/build-ram-images.py,
-which still calls them), the extra-RAM pools (`piano-extra-ram*`), the GPU tier (`piano-gpu-tier`), the 4K video reservation
+tool names it), the extra-RAM pools (`piano-extra-ram*`), the GPU tier (`piano-gpu-tier`), the 4K video reservation
 (`piano-video-4k`) and the compressor pool pin (`vm_compression_limit=1572864`: k27 0137 sizes the pool from the memory the kernel
 manages when the argument is absent).
 
@@ -66,7 +65,6 @@ PRAM_BELOW_TOP = 2 << 20
 BLOCK = 2 << 20                   # DarwinBoot's window block
 WINDOW_MIN, WINDOW_MAX = 0x10000000, 0x340000000   # WindowSize.h DarwinWindowSizeValid
 BOOTSTRAP_PAGES = 48              # k27 0051: 2 + 2 x (1 GiB regions) used
-GPU_FREE_MIB = 3068               # 13308 - 10240: the margin the 16 GB release kept outside the GPU cap (retired: gpu_cap_mib)
 MIB, GIB = 1 << 20, 1 << 30
 DEFAULT = '16g'
 RAM_CLASSES_GIB = (8, 12, 16, 24)
@@ -151,12 +149,6 @@ class Profile:
     def main_span(self):
         """The probed plan's MAIN span: MAIN_BASE to the DDR top."""
         return self.run_top - MAIN_BASE
-
-    @property
-    def gpu_cap_mib(self):
-        """Retired with the GPU cap (IMPL-WP5: the kext no longer reads piano-gpu-mem-cap-mib). Kept only because
-        tooling/bootimg/build-ram-images.py still reads it; no builder emits the argument (common.ram_gpu_cap_args is [])."""
-        return max(1024, ((self.owned >> 20) - GPU_FREE_MIB + 512) // 1024 * 1024)
 
     @property
     def bootstrap_pages(self):
