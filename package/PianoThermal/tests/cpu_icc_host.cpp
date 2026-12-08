@@ -74,7 +74,35 @@ static void testCpuPath()
     std::puts("PASS: SM8750 CPU ICC path peak OPPs, VCD order, demand and decay");
 }
 
+static void testVoteAllowed()
+{
+    // all hard inputs OK: a thermal step is not an input, so the vote is allowed
+    assert(cpuicc::voteAllowed(false, false, false, true, true, false, false, true, true));
+    assert(!cpuicc::voteAllowed(true, false, false, true, true, false, false, true, true));   // critical
+    assert(!cpuicc::voteAllowed(false, true, false, true, true, false, false, true, true));   // unresolved
+    assert(!cpuicc::voteAllowed(false, false, true, true, true, false, false, true, true));   // battery hot
+    assert(!cpuicc::voteAllowed(false, false, false, false, true, false, false, true, true)); // thermal 0 invalid
+    assert(!cpuicc::voteAllowed(false, false, false, true, false, false, false, true, true)); // thermal 1 invalid
+    assert(!cpuicc::voteAllowed(false, false, false, true, true, true, false, true, true));   // cut 0
+    assert(!cpuicc::voteAllowed(false, false, false, true, true, false, true, true, true));   // cut 1
+    assert(!cpuicc::voteAllowed(false, false, false, true, true, false, false, false, true)); // domain 0 not ok
+    assert(!cpuicc::voteAllowed(false, false, false, true, true, false, false, true, false)); // domain 1 not ok
+
+    cpuicc::Demand demand;
+    constexpr uint64_t ms = 1000000;
+    assert(demand.update(1 * ms, true, true, 500, 500, false) == cpuicc::kPeakKBps[2]);
+    assert(cpuicc::kPeakKBps[2] == 19046400);
+    for (uint64_t t = 2; t < 2000; ++t) {
+        const bool sampled = t % 5 == 0;
+        assert(demand.update(t * ms, true, sampled, sampled ? 500 : 0, sampled ? 500 : 0, false) == 19046400);
+    }
+    assert(demand.update(2001 * ms, false, true, 500, 500, false) == 0);
+    assert(demand.peak() == 0);
+    std::puts("PASS: SM8750 CPU ICC voteAllowed hard conditions and a steady top tier");
+}
+
 int main()
 {
     testCpuPath();
+    testVoteAllowed();
 }
