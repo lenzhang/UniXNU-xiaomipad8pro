@@ -152,20 +152,33 @@ Plan plan(Read rd)
 }
 
 // --------------------------------------------------------------------------------------------------------------- the table
-// Four 4 KiB pages, physically contiguous: L1, L2, then two L3 tables covering [kIovaBase, kIovaBase + 4 MiB).
+// Four 4 KiB pages, physically contiguous: L1, L2 (of L1 entry 2), then two L3 tables covering [kIovaBase, kIovaBase + 4 MiB).
 constexpr unsigned kTablePages = 4, kWindowPages = kUcRegionBytes / 4096, kUcPages = kUcBytes / 4096;
-// Session storage adds the second L2, then one L3 per 2 MiB IOVA block.
-// The L3 pages stay in IOVA order so one contiguous CPU write can retarget RAW
-// leaves even when a buffer crosses the L1 boundary.
+// Session storage, one contiguous allocation. T0SZ 32 at a 4 KiB granule: L1 has four entries of 1 GiB (0..3), and each one the
+// window touches links its own L2 table (kL2Page). Today's table is the prefix: page 4 is the L2 of L1 entry 3, then HIGH's L3
+// pages [kArenaBase, kIovaLimit), one per 2 MiB of IOVA, in IOVA order so one contiguous CPU write can retarget RAW leaves even
+// when a buffer crosses the L1 boundary. The IOVA rung adds the L2 tables of L1 entry 0 (linked from kIovaLowBase only: nothing
+// below it is ever linked) and of L1 entry 1, then LOW's L3 pages [kIovaLowBase, kIovaBase) the same way. A core whose larger
+// allocation was refused keeps the prefix and HIGH alone.
 constexpr unsigned kArenaTableStart = kTablePages + 1;
+constexpr unsigned kHighOnlyTablePages = kArenaTableStart + session::kArenaIovaBytes / session::kArenaGranule;
+constexpr unsigned kLowTableStart = kHighOnlyTablePages + 2;
+constexpr unsigned kL2Page[4] = {kHighOnlyTablePages, kHighOnlyTablePages + 1, 1, kTablePages};
 constexpr unsigned sessionTablePages(uint32_t bytes, uint32_t base = session::kArenaBase)
 {
-  return session::arenaRange(base, bytes) ?
-    kArenaTableStart + (base - session::kArenaBase + bytes) / session::kArenaGranule : 0;
+  if (!session::arenaRange(base, bytes)) return 0;
+  return base >= kIovaBase ? kArenaTableStart + (base - session::kArenaBase + bytes) / session::kArenaGranule
+                           : kLowTableStart + (base - kIovaLowBase + bytes) / session::kArenaGranule;
 }
-constexpr unsigned kMaxSessionTablePages = sessionTablePages(session::kArenaIovaBytes);
-constexpr unsigned arenaLeaf(uint32_t iova) { return kArenaTableStart * 512 + (iova - session::kArenaBase) / 4096; }
-constexpr unsigned arenaL2(uint32_t iova) { return (iova >> 30) == (kIovaBase >> 30) ? 1 : kTablePages; }
+constexpr unsigned kMaxSessionTablePages = kLowTableStart + session::kLowIovaBytes / session::kArenaGranule;
+constexpr unsigned arenaLeaf(uint32_t iova)
+{
+  return iova >= kIovaBase ? kArenaTableStart * 512 + (iova - session::kArenaBase) / 4096
+                           : kLowTableStart * 512 + (iova - kIovaLowBase) / 4096;
+}
+constexpr unsigned arenaL2(uint32_t iova) { return kL2Page[iova >> 30]; }
+static_assert(kArenaTableStart + session::kArenaIovaBytes / session::kArenaGranule == kHighOnlyTablePages &&
+              kLowTableStart + session::kLowIovaBytes / session::kArenaGranule == kMaxSessionTablePages, "one L3 page per 2 MiB block of each range");
 static_assert(kWindowPages == 2 * 512, "two level-3 tables");
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
 constexpr uint64_t kDescTable = 3, kDescPage = 3, kAf = 1ull << 10, kShOuter = 2ull << 8, kApRw = 1ull << 6;

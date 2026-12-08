@@ -232,7 +232,6 @@ static void wideIovaTest() {
   CHECK(first.place(iova.take(first.arenaBytes())) && first.base == kArenaBase);
   CHECK(second.place(iova.take(second.arenaBytes())) && second.base == first.base + first.arenaBytes());
   CHECK(second.base < 0xc0000000 && second.base + second.arenaBytes() > 0xc0000000);
-  CHECK(iova.take(first.arenaBytes()) == 0);
   CHECK(!iova.release(second.base + kArenaGranule, second.arenaBytes() - kArenaGranule));
   CHECK(!second.place(uint32_t(kIovaLimit) - kArenaGranule));
   std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), uc(vsmmu::kUcPages);
@@ -267,10 +266,103 @@ static void wideIovaTest() {
   std::puts("two wide arenas walked across 0xC0000000 at 8/12/16/24 GB");
   CHECK(iova.release(first.base, first.arenaBytes()));
   CHECK(iova.take(first.arenaBytes()) == first.base);
+  // The rung: the third wide placement goes to LOW (rungIovaTest places it; fourWideArenasTest walks it).
+  const uint32_t third = iova.take(first.arenaBytes());
+  CHECK(third == kIovaLowBase && iova.release(third, first.arenaBytes()));
+}
+
+// The IOVA rung: HIGH [kArenaBase, kIovaLimit) is searched first, then LOW [kIovaLowBase, kIovaBase); a session is contiguous
+// inside one range. Today's table pages stay the prefix of the larger one.
+static void rungIovaTest() {
+  constexpr uint32_t MiB = 1024 * 1024, g = kArenaGranule;
+  CHECK(kIovaLowBase == 0x25a00000u && kIovaLowBase - (kCpStart + kCpSize) == g && kIovaLowBase % g == 0);
+  CHECK(kArenaBase == 0x80400000u && kArenaIovaBytes == 1532 * MiB && kLowIovaBytes == 1446 * MiB && kIovaWindowBytes == 2978 * MiB);
+  // A range: whole 2 MiB blocks inside HIGH or inside LOW; never the CP range or its guard, never across the UC hole, never the limit.
+  CHECK(arenaRange(kIovaLowBase, g) && arenaRange(kIovaLowBase, kLowIovaBytes) && arenaRange(kIovaBase - g, g));
+  CHECK(arenaRange(kIovaBase - 684 * MiB, 684 * MiB) && arenaRange(kArenaBase, kArenaIovaBytes) && arenaRange(kIovaLimit - g, g));
+  const uint32_t outside[][2] = {{0, g}, {kCpStart + kCpSize - g, g}, {kCpStart + kCpSize, g}, {kIovaLowBase - g, g},
+      {kIovaLowBase, 1u << 20}, {kIovaLowBase, 0}, {kIovaLowBase, kLowIovaBytes + g}, {kIovaBase - 684 * MiB + g, 684 * MiB},
+      {kIovaBase - g, 2 * g}, {kIovaBase, g}, {kArenaBase - g, g}, {kArenaBase, kArenaIovaBytes + g}, {kIovaLimit - g, 2 * g},
+      {kIovaLimit, g}, {0xdff00000u, g}, {UINT32_MAX, g}};
+  for (const auto &r : outside) CHECK(!arenaRange(r[0], r[1]));
+  // The table: page 4 is L1 entry 3's L2, HIGH's L3 pages follow as today, then L1 entries 0 and 1's L2, then LOW's L3 pages.
+  CHECK(vsmmu::kArenaTableStart == 5 && vsmmu::kHighOnlyTablePages == 771 && vsmmu::kLowTableStart == 773);
+  CHECK(vsmmu::kL2Page[0] == 771 && vsmmu::kL2Page[1] == 772 && vsmmu::kL2Page[2] == 1 && vsmmu::kL2Page[3] == 4);
+  CHECK(vsmmu::kMaxSessionTablePages == 1496);
+  CHECK(vsmmu::sessionTablePages(kArenaIovaBytes) == 771 && vsmmu::sessionTablePages(kLowIovaBytes, kIovaLowBase) == 1496);
+  CHECK(vsmmu::sessionTablePages(684 * MiB) == 5 + 342 && vsmmu::sessionTablePages(684 * MiB, kIovaLowBase) == 773 + 342);
+  CHECK(vsmmu::sessionTablePages(g, kIovaBase - g) == 1496 && vsmmu::sessionTablePages(g, kIovaBase - 2 * g) == 1495);
+  CHECK(!vsmmu::sessionTablePages(g, kIovaBase) && !vsmmu::sessionTablePages(684 * MiB, kIovaBase - 684 * MiB + g));
+  CHECK(vsmmu::arenaLeaf(kArenaBase) == 5 * 512 && vsmmu::arenaLeaf(0xdffff000u) == 771 * 512 - 1);   // HIGH: as today
+  CHECK(vsmmu::arenaLeaf(kIovaLowBase) == 773 * 512 && vsmmu::arenaLeaf(0x7ffff000u) == 1496 * 512 - 1);
+  CHECK(vsmmu::arenaL2(kIovaLowBase) == 771 && vsmmu::arenaL2(0x40000000u) == 772 && vsmmu::arenaL2(kIovaBase) == 1 && vsmmu::arenaL2(0xc0000000u) == 4);
+  // Every stream: both ranges filled until refusal, each session inside one range.
+  Layout h10, h8, avc, avcW, p10, p8, pavc;
+  CHECK(h10.initHevc(3840, 2176, 10) && h8.initHevc(3840, 2176, 8) && avc.init(3840, 2160) && avcW.init(4096, 2176) &&
+        p10.initHevc(1920, 1088, 10) && p8.initHevc(1920, 1088, 8) && pavc.init(1920, 1088));
+  struct Stream { const char *name; uint32_t bytes, mib; unsigned high, low; };
+  const Stream streams[] = {{"4K HEVC Main10", h10.arenaBytes(), 684, 2, 2}, {"4K HEVC 8-bit", h8.arenaBytes(), 524, 2, 2},
+      {"4K AVC 3840x2160", avc.arenaBytes(), 450, 3, 3}, {"4K AVC 4096x2176", avcW.arenaBytes(), 480, 3, 3},
+      {"1080p HEVC Main10", p10.arenaBytes(), 188, 8, 7}, {"1080p HEVC 8-bit", p8.arenaBytes(), 148, 10, 9},
+      {"1080p AVC", pavc.arenaBytes(), 178, 8, 8}};
+  for (const auto &s : streams) {
+    CHECK(s.bytes == s.mib * MiB);
+    ArenaIova iova;
+    std::vector<uint32_t> bases;
+    for (uint32_t base; (base = iova.take(s.bytes)) && bases.size() < 64;) {
+      CHECK(highRange(base, s.bytes) != lowRange(base, s.bytes));
+      bases.push_back(base);
+    }
+    unsigned high = 0, low = 0;
+    for (uint32_t base : bases) (base >= kIovaBase ? high : low)++;
+    std::printf("iova window %s %u MiB: %u sessions (%u HIGH, %u LOW)\n", s.name, s.mib, unsigned(bases.size()), high, low);
+    CHECK(high == s.high && low == s.low);
+    CHECK(iova.usedMib(false) == s.high * s.mib && iova.usedMib(true) == s.low * s.mib);
+    // First fit: HIGH from its base, then LOW from its base, each run right after the previous one.
+    for (unsigned i = 0; i < bases.size() && i < s.high; ++i) CHECK(bases[i] == kArenaBase + i * s.bytes);
+    for (unsigned i = s.high; i < bases.size(); ++i) CHECK(bases[i] == kIovaLowBase + (i - s.high) * s.bytes);
+    std::vector<uint32_t> again;
+    for (uint32_t base : bases) CHECK(iova.release(base, s.bytes));
+    CHECK(iova.usedMib(false) == 0 && iova.usedMib(true) == 0);
+    for (uint32_t base; (base = iova.take(s.bytes));) again.push_back(base);
+    CHECK(again == bases);
+  }
+  // The first two 4K Main10 sessions: byte for byte today's bases (the second crosses 0xC0000000); then two in LOW.
+  ArenaIova iova;
+  const uint32_t bytes = h10.arenaBytes();
+  const uint32_t a = iova.take(bytes), b = iova.take(bytes), c = iova.take(bytes), d = iova.take(bytes);
+  CHECK(a == 0x80400000u && b == 0xab000000u && b < 0xc0000000u && b + bytes > 0xc0000000u);
+  CHECK(c == kIovaLowBase && d == c + bytes && d + bytes == kIovaBase - 78 * MiB && !iova.take(bytes));
+  CHECK(iova.usedMib(false) == 1368 && iova.usedMib(true) == 1368);
+  CHECK(!iova.release(c + g, bytes - g) && !iova.release(a, bytes - g) && !iova.release(a, bytes + g));
+  CHECK(!iova.release(kIovaLowBase - g, g) && !iova.release(kIovaLimit - g, g) && !iova.release(kIovaBase, g));
+  CHECK(iova.release(c, bytes) && iova.release(b, bytes));
+  CHECK(iova.take(bytes) == b && iova.take(bytes) == c);   // each range's own hole, the same bases
+  CHECK(iova.release(a, bytes) && iova.take(g) == a && iova.release(a, g) && !iova.release(a, g));
+  CHECK(iova.take(bytes) == a && iova.usedMib(false) == 1368 && iova.usedMib(true) == 1368);
+  // A request that would cross 0x80000000 is never produced: LOW's last block goes alone, a pair there is refused.
+  ArenaIova edge;
+  CHECK(edge.take(kArenaIovaBytes) == kArenaBase && edge.take(kLowIovaBytes - g) == kIovaLowBase);
+  CHECK(!edge.take(2 * g) && edge.take(g) == kIovaBase - g && !edge.take(g) && !edge.take(1534 * MiB));
+  CHECK(edge.usedMib(false) == 1532 && edge.usedMib(true) == 1446);
+  // The high-only fallback (the larger table allocation refused): today's placements and today's refusal of the third.
+  ArenaIova highOnly;
+  highOnly.tables(vsmmu::kHighOnlyTablePages);
+  CHECK(highOnly.take(bytes) == 0x80400000u && highOnly.take(bytes) == 0xab000000u);
+  CHECK(!highOnly.take(bytes) && highOnly.usedMib(false) == 1368 && highOnly.usedMib(true) == 0);
+  CHECK(highOnly.take(148 * MiB) == 0xd5c00000u && highOnly.take(16 * MiB) == 0xdf000000u && !highOnly.take(g));   // HIGH's rest
+  highOnly.tables(vsmmu::kMaxSessionTablePages);
+  CHECK(highOnly.take(148 * MiB) == kIovaLowBase);
+  // A layout takes a base in either range, never one that would run it across the hole or below the LOW base.
+  Layout l = h10;
+  CHECK(l.place(kIovaLowBase) && l.buf[l.used - 1].base == kIovaLowBase && l.buf[0].iova() == kIovaLowBase);
+  CHECK(!l.place(kIovaLowBase - g) && !l.place(kIovaBase - bytes + g) && !l.place(kIovaBase));
+  CHECK(l.place(kIovaBase - bytes) && l.buf[l.used - 1].iova() + l.buf[l.used - 1].capacity <= kIovaBase);
+  CHECK(l.place(kIovaLimit - bytes) && l.base + l.arenaBytes() == kIovaLimit);
 }
 
 static void hevcTests() {
-  CHECK(vsmmu::kMaxSessionTablePages == 771 && kArenaBase + kArenaIovaBytes == kIovaLimit);
+  CHECK(vsmmu::kMaxSessionTablePages == 1496 && vsmmu::kHighOnlyTablePages == 771 && kArenaBase + kArenaIovaBytes == kIovaLimit);
   CHECK(!vsmmu::sessionTablePages(0) && !vsmmu::sessionTablePages(1));
   CHECK(!vsmmu::sessionTablePages(kArenaIovaBytes + kArenaGranule) && !vsmmu::sessionTablePages(UINT32_MAX));
   for (const auto &v : hevcVectors) {
@@ -582,6 +674,7 @@ int main() {
   invalidTableRangeTest();
   main10PageTableTest();
   wideIovaTest();
+  rungIovaTest();
   CHECK(adoptedArenas > 0);   // the adopted low bank backed at least one arena
   std::printf("geometry: %s (%u failures, %u arenas also covered adopted region0 pages)\n", failures ? "FAIL" : "PASS", failures, adoptedArenas);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;

@@ -12,17 +12,30 @@ namespace pianovideo
 {
 namespace session
 {
+// Two arena ranges of whole 2 MiB blocks: HIGH [kArenaBase, kIovaLimit), the tablet-proven window, and LOW [kIovaLowBase, kIovaBase),
+// the IOVA rung below it. The UC region and the queues stay at kIovaBase: a session is contiguous inside ONE range, never across
+// the hole. roundedArenaBytes judges a layout by the larger range.
 constexpr uint32_t kArenaBase = kIovaBase + kUcRegionBytes;
 constexpr uint32_t kArenaGranule = 2 * 1024 * 1024;
 constexpr uint32_t kArenaIovaBytes = kIovaLimit - kArenaBase;
+constexpr uint32_t kLowIovaBytes = kIovaBase - kIovaLowBase;
+constexpr uint32_t kIovaWindowBytes = kArenaIovaBytes + kLowIovaBytes;
+static_assert(!(kLowIovaBytes % kArenaGranule) && kIovaLowBase % kArenaGranule == 0, "the LOW range: whole 2 MiB blocks");
 constexpr uint32_t roundedArenaBytes(uint64_t bytes)
 {
   return bytes <= kArenaIovaBytes ? uint32_t((bytes + kArenaGranule - 1) & ~(uint64_t(kArenaGranule) - 1)) : 0;
 }
+constexpr bool highRange(uint32_t base, uint32_t bytes)
+{
+  return base >= kArenaBase && base < kIovaLimit && bytes <= kIovaLimit - base;
+}
+constexpr bool lowRange(uint32_t base, uint32_t bytes)
+{
+  return base >= kIovaLowBase && base < kIovaBase && bytes <= kIovaBase - base;
+}
 constexpr bool arenaRange(uint32_t base, uint32_t bytes)
 {
-  return bytes && (bytes % kArenaGranule == 0) && (base % kArenaGranule == 0) &&
-         base >= kArenaBase && base < kIovaLimit && bytes <= kIovaLimit - base;
+  return bytes && (bytes % kArenaGranule == 0) && (base % kArenaGranule == 0) && (highRange(base, bytes) || lowRange(base, bytes));
 }
 constexpr unsigned kMaxN = 64, kSlots = 141;
 // Size of each native DMA input slot. The VT host separately caps one AU,

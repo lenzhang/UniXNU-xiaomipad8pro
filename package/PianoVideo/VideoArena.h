@@ -8,17 +8,18 @@ namespace pianovideo
 {
 namespace session
 {
-// First fit in 2 MiB blocks. A run can use consecutive blocks from both L2s.
+// First fit in 2 MiB blocks over two ranges: HIGH [kArenaBase, kIovaLimit), then LOW [kIovaLowBase, kIovaBase). HIGH is searched
+// first, so one and two sessions place exactly where they did before the rung. A run may use consecutive blocks across an L1
+// boundary inside its range (0xC0000000 in HIGH, 0x40000000 in LOW), never across the UC hole at kIovaBase.
 // Only the exact reservation can be released, after its DMA fence.
 class ArenaIova {
-  uint16_t runs[kArenaIovaBytes / kArenaGranule] = {};
-public:
-  uint32_t take(uint32_t bytes)
+  uint16_t highRuns[kArenaIovaBytes / kArenaGranule] = {}, lowRuns[kLowIovaBytes / kArenaGranule] = {};
+  uint32_t usedHigh = 0, usedLow = 0;   // reserved bytes per range: relaxed snapshots for the native state text
+  unsigned tablePages = vsmmu::kMaxSessionTablePages;
+  static uint32_t take(uint16_t *runs, unsigned count, uint32_t rangeBase, unsigned need)
   {
-    if (!arenaRange(kArenaBase, bytes)) return 0;
-    const unsigned need = bytes / kArenaGranule;
     unsigned start = 0, free = 0;
-    for (unsigned i = 0; i < sizeof runs / sizeof *runs;) {
+    for (unsigned i = 0; i < count;) {
       if (runs[i]) {
         i += runs[i];
         start = i;
@@ -27,20 +28,41 @@ public:
         ++i;
         if (++free == need) {
           runs[start] = uint16_t(need);
-          return kArenaBase + start * kArenaGranule;
+          return rangeBase + start * kArenaGranule;
         }
       }
     }
     return 0;
   }
+public:
+  // The pages of the core's table (VideoBringup.h). LOW is searched only when they cover all of it: the high-only fallback
+  // after a refused table allocation (PianoVideo.cpp dmaAlloc) never places a session there.
+  void tables(unsigned pages) { tablePages = pages; }
+  uint32_t take(uint32_t bytes)
+  {
+    if (!arenaRange(kArenaBase, bytes)) return 0;   // whole blocks, and no larger than the larger range
+    if (uint32_t base = take(highRuns, sizeof highRuns / sizeof *highRuns, kArenaBase, bytes / kArenaGranule)) {
+      __atomic_fetch_add(&usedHigh, bytes, __ATOMIC_RELAXED);
+      return base;
+    }
+    if (tablePages < vsmmu::kMaxSessionTablePages) return 0;
+    const uint32_t base = take(lowRuns, sizeof lowRuns / sizeof *lowRuns, kIovaLowBase, bytes / kArenaGranule);
+    if (base) __atomic_fetch_add(&usedLow, bytes, __ATOMIC_RELAXED);
+    return base;
+  }
   bool release(uint32_t base, uint32_t bytes)
   {
     if (!arenaRange(base, bytes)) return false;
-    auto &run = runs[(base - kArenaBase) / kArenaGranule];
+    const bool inHigh = base >= kIovaBase;
+    uint16_t *runs = inHigh ? highRuns : lowRuns;
+    auto &run = runs[(base - (inHigh ? kArenaBase : kIovaLowBase)) / kArenaGranule];
     if (run != bytes / kArenaGranule) return false;
     run = 0;
+    __atomic_fetch_sub(inHigh ? &usedHigh : &usedLow, bytes, __ATOMIC_RELAXED);
     return true;
   }
+  // The reserved MiB of a range, for the native state text.
+  uint32_t usedMib(bool low) const { return __atomic_load_n(low ? &usedLow : &usedHigh, __ATOMIC_RELAXED) >> 20; }
 };
 
 // Callers serialize these pointer transfers. Wiring, unwiring and hardware

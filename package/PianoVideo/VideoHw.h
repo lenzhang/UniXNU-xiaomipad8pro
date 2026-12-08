@@ -113,6 +113,11 @@ constexpr uint32_t kCpStart = 0, kCpSize = 0x25800000, kCpNonPixelStart = 0x0100
 constexpr uint32_t kScmMpVideoVar = 0x42000c08;
 // The device address limit (iris_platform_vpu3x.c sm8750_data.dma_mask = 0xe0000000 - 1): every IOVA the core is given lies below.
 constexpr uint64_t kIovaLimit = 0xe0000000;
+// The IOVA window's LOW range: [0x25A00000, 0x80000000), below the UC region and the HIGH range (VideoBuffers.h, VideoSmmu.h).
+// 0x25A00000 is the first 2 MiB boundary above the content-protection range's end (kCpStart + kCpSize = 0x25800000) plus one 2 MiB
+// guard. The vendor DT maps [0, 0x25800000) into secure_pixel_cb (REA-video-iova-window), so nothing the core is given lies below.
+constexpr uint32_t kIovaLowBase = 0x25a00000u;
+static_assert(kIovaLowBase >= kCpStart + kCpSize && kIovaLowBase < 0x80000000u, "the LOW range lies above the CP range, below the UC region");
 // The firmware file (DT firmware-name; pin: 2409160 bytes, signed ELF32, from the stock odm_a firmware/vpu35_4v.mbn of
 // OS3.0.303.0.WPYCNXM, sha256 95c5882f...). Read at run time from the owner's tablet; never in this repository.
 constexpr const char *kFirmwareName = "qcom/sm8750/vpu35_4v.mbn";
