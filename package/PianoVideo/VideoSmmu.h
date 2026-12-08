@@ -25,7 +25,8 @@
 //     keeps the tables and UC memory. Unsupported reset words are never written back (docs/drivers/camera.md section 4.3).
 #pragma once
 #include <stdint.h>
-#include <stdio.h>   // snprintf for the plan's free-bank line (video-multi 4b)
+// The plan's free-bank line (video-multi 4b) uses snprintf: the kext gets it from libkern/libkern.h, which every native
+// TU includes before this header; host tests declare it themselves (stdio/cstdio in the TU that includes this header).
 #include "VideoBuffers.h"
 #include "../include/PianoRam.h"
 

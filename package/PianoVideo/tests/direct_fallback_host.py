@@ -21,12 +21,12 @@ session_memory = section((video / 'VideoSession.h').read_text(), "// One session
 
 unit = build / 'direct_fallback.cpp'
 unit.write_text('''
+#include <cstdio>   // snprintf: VideoDirect.h -> VideoArena.h -> VideoSmmu.h's plan() line; declare before it
 #include "VideoDecodeControls.h"
 #include "VideoDirect.h"
 #include "VideoStreamState.h"
 #include "RamModel.h"
 #include <cassert>
-#include <cstdio>
 #include <cstring>
 #include <vector>
 

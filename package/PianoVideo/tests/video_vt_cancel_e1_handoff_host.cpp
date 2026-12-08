@@ -4,6 +4,8 @@
 // Apple transport, native decode completions and Iris registers are scripted.
 #include "vt_cancel_kernel_shim.h"
 #include "HEVCFixture.h"
+#include <stdio.h>   // VideoSmmu.h's plan() calls snprintf; the kext gets it from libkern, host TUs declare it here
+#include <cstdio>
 #include "../VideoBringup.h"
 #include <algorithm>
 #include <array>

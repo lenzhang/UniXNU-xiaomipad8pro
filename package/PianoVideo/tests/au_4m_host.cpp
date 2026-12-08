@@ -2,12 +2,12 @@
 // Copyright (c) 2026 Leo Zhang.
 // G16 (AVC-4K.md section 1.7): piano-video-au-4m raises the one-access-unit bound from 1 MiB to 4 MiB; the default 0 keeps
 // today's narrow path exactly. c++ -std=c++20 -O2 -Wall -Wextra -Werror -I.. -I../vt -I../../include au_4m_host.cpp -o /tmp/au_4m_host && /tmp/au_4m_host
+#include <cstdio>   // snprintf: VideoSession.h reaches VideoSmmu.h's plan() line; declare before it
 #include "PianoVideoVTContract.h"
 #include "AvcFixture.h"
 #include "HEVCFixture.h"
 #include "VideoSession.h"
 #include <cstdarg>
-#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <string>

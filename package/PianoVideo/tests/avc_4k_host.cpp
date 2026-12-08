@@ -3,6 +3,7 @@
 // AVC above 1080p on the wide reservation (AVC-4K.md): admission (narrow and wide envelopes, the level/DPB rule), the sample
 // path at 4K, the native layout and its 420v surfaces, and direct output against layouts CoreVideo printed on a Mac.
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include avc_4k_host.cpp -o /tmp/avc_4k_host && /tmp/avc_4k_host
+#include <cstdio>   // snprintf: VideoArena.h (through VideoDirect.h) reaches VideoSmmu.h's plan() line; declare before it
 #include "AvcFixture.h"
 #include "PianoVideoVTSurface.h"
 #include "VideoDirect.h"
@@ -10,7 +11,6 @@
 #include "RamModel.h"
 #include <algorithm>
 #include <cassert>
-#include <cstdio>
 #include <vector>
 
 using namespace pianovideo;
