@@ -541,6 +541,101 @@ static void idleWatchdogRecovery()
   std::puts("GOP idle watchdog recovery: full native image verified across 2136 rows");
 }
 
+// A linear two-plane 420v video as the fullscreen base (YUV base plane, increment 1): accepted only with allowYuv.
+static constexpr Layer video(uint32_t w = 1920, uint32_t h = 1080)
+{
+  Layer l;
+  const uint64_t pitch = (w + 63) & ~uint64_t(63), luma = pitch * h;
+  l.surface = {{7, 3}, kFormat420v, 2, 1, w, h, 0, pitch, luma + pitch * (h / 2), Layout::linear, Fence::retired, wc, luma, pitch};
+  l.src = {0, 0, int32_t(w), int32_t(h)};
+  l.dst = {0, 0, 3200, 2136};
+  l.content = Content::detached;
+  l.blend = Blend::opaque;
+  l.color = Color::matchingSdr;
+  l.detachFlags = kSingleLayerDetach;
+  l.identityTransform = l.zKnown = true;
+  l.z = 5;
+  return l;
+}
+
+static void yuvSurfaces()
+{
+  constexpr Layer v = video();
+  static_assert(validatePixels(v, true, true) == Reason::none && validate(v, true, true) == Reason::none);
+  static_assert(validatePixels(video(3200, 2136), true, true) == Reason::none);
+  static_assert(validatePixels(video(1280, 720), true, true) == Reason::none);
+  // Every existing call keeps its behaviour: the default refuses the video, multi-plane BGRA, and the live handoff never admits it.
+  static_assert(validatePixels(v, true) != Reason::none && validate(v, true) != Reason::none);
+  assert(compositorHandoff(true, 1, 1, v) != Reason::none);
+  refusal(admit(Layers{{v}}, single, panel), Reason::geometry);
+  Layer twoPlane = fullscreen();
+  twoPlane.surface.planes = 2;
+  assert(validatePixels(twoPlane, true) == Reason::format && validatePixels(twoPlane, true, true) == Reason::format);
+  assert(validatePixels(fullscreen(), true, true) == Reason::none && validatePixels(fullscreen(), true) == Reason::none);
+  // 420f has no CSC table: refused as a format, and only the video-range fourcc is accepted.
+  Layer full = v;
+  full.surface.fourcc = kFormat420f;
+  assert(validatePixels(full, true, true) == Reason::format && !yuvHasCsc(kFormat420f) && yuvHasCsc(kFormat420v));
+  // Format and layout.
+  for (const auto edit : std::initializer_list<void (*)(Layer &)>{
+           [](Layer &l) { l.surface.planes = 1; },
+           [](Layer &l) { l.surface.planes = 3; },
+           [](Layer &l) { l.surface.bytesPerElement = 2; },
+           [](Layer &l) { l.surface.layout = Layout::tiled; },
+           [](Layer &l) { l.surface.fourcc = gopcompose::kFormatBGRA; l.surface.planes = 2; l.surface.bytesPerElement = 4; }}) {
+    Layer l = v;
+    edit(l);
+    assert(validatePixels(l, true, true) != Reason::none);
+  }
+  // A video is the base only; an overlay pair (DMA) never gets one.
+  assert(validatePixels(v, false, true) == Reason::format);
+  // Geometry: identity, the whole luma plane to the whole panel, 4:2:0 shape, scale limits.
+  Layer l = v;
+  l.identityTransform = false;
+  assert(validatePixels(l, true, true) == Reason::geometry);
+  l = v; l.dst = {0, 0, 3200, 2134};
+  assert(validatePixels(l, true, true) == Reason::geometry);
+  l = v; l.src = {2, 0, 1918, 1080};
+  assert(validatePixels(l, true, true) == Reason::geometry);
+  l = v; l.src.w = 1918;
+  assert(validatePixels(l, true, true) == Reason::geometry);
+  assert(validatePixels(video(1922, 1080), true, true) == Reason::geometry);   // width not a multiple of 4: the split half has an odd origin
+  assert(validatePixels(video(1920, 1081), true, true) == Reason::geometry);
+  assert(validatePixels(video(640, 400), true, true) == Reason::geometry);     // more than 4x up
+  l = v; l.color = Color::hdr;
+  assert(validatePixels(l, true, true) == Reason::color);
+  // Pitch and offsets: 64-byte rule per plane, plane 1 after plane 0, inside the allocation and the guarded window.
+  l = v; l.surface.rowBytes = 1900;
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  l = v; l.surface.rowBytes1 = 1900;
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  l = v; l.surface.rowBytes = 1856;   // below the width
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  l = v; l.surface.rowBytes1 = 1856;
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  l = v; l.surface.rowBytes1 = 0x10000;
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  l = v; l.surface.offset = 32;
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  l = v; l.surface.offset1 += 32;
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  l = v; l.surface.offset1 = 1920 * 1079;   // plane 1 inside plane 0
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  l = v; l.surface.offset1 = l.surface.allocation;   // plane 1 outside the allocation
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  l = v; l.surface.allocation -= 64;   // the last chroma row cut short
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  l = v; l.surface.allocation = uint64_t(33) << 20;
+  assert(validatePixels(l, true, true) == Reason::bounds);
+  // The fence is the last proof, as for BGRA; the visibility proof is validate()'s.
+  l = v; l.surface.fence = Fence::missing;
+  assert(validatePixels(l, true, true) == Reason::missingFence);
+  l = v; l.surface.fence = Fence::pending;
+  assert(validatePixels(l, true, true) == Reason::pendingFence);
+  l = v; l.surface.visibility = {};
+  assert(validatePixels(l, true, true) == Reason::none && validate(l, true, true) == Reason::visibility);
+}
+
 int main()
 {
   slotRoles();
@@ -554,5 +649,6 @@ int main()
   scaledSwapSnapshots();
   scaledCopyKeepsSourceEdges();
   idleWatchdogRecovery();
+  yuvSurfaces();
   std::puts("GOP direct scanout model OK");
 }

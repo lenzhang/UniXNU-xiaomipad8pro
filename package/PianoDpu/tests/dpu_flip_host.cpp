@@ -2878,6 +2878,82 @@ static void testCursorUnconfirmedRetirement()
   CHECK(!glyph.refs && !r.hw.liveCookies);
 }
 
+// A fullscreen video on the base pair (YUV base plane, increment 1): the route compares against the staged YUV program.
+static void testYuvCursorRoute()
+{
+  using C = PianoDpuRouteCheck;
+  using R = PianoDpuCursorResult;
+  struct Direct {
+    Rig &r;
+    void wr(uint64_t pa, uint32_t v) { r.dpu.regs[pa] = v; }
+  };
+  Rig r;
+  CHECK(readyCursor(r));
+  overlay::RouteRefusal why;
+  const auto route = [&] { why = {}; return r.f.cursorRoute(&why); };   // a success leaves why as it was
+  const uint64_t vig0 = kMdp + kPipes[0].base, vig1 = kMdp + kPipes[1].base, lm0 = kMdp + kLmBase, lm1 = lm0 + kLmStride;
+  const scaler::Nv12Planes planes{{r.f.current.base, r.f.current.base + 0x400000}, {r.f.current.stride, r.f.current.stride}};
+  const auto plan = overlay::makeVideoPlan({true, overlay::kCursorStage}, {1920, 1080});
+  CHECK(plan.ok && plan.yuv);
+  scaler::YuvProgram program[2];
+  for (unsigned side = 0; side < 2; ++side) program[side] = scaler::yuv(plan.base[side], r.f.path.pipe[side].opMode, planes);
+  // What does not qualify: a BGRA plan, a plan at another stage, and nothing changes in the route.
+  CHECK(!r.f.stageYuvBase(overlay::makePlan({true, overlay::kCursorStage}), program));
+  CHECK(!r.f.stageYuvBase(overlay::makeVideoPlan({true, 3}, {1920, 1080}), program) && !r.f.stageYuvBase({}, program));
+  CHECK(route() && why.check == C::none);
+  CHECK(r.f.stageYuvBase(plan, program) && !r.f.stageYuvBase(plan, program));   // once
+  // The pipes still hold the BGRA desktop: a route that would blend over a video the pipes do not show is refused.
+  CHECK(!route() && why.check != C::none);
+  Direct d{r};
+  for (unsigned side = 0; side < 2; ++side) scaler::writeYuv(d, side, program[side]);
+  CHECK(route() && why.check == C::none);
+  CHECK(r.dpu.regs[vig0 + kSrcFormat] == scaler::kNv12Format && r.dpu.regs[vig1 + scaler::kCscOpMode] == 3);
+  // The hardware cursor shows, moves and clears over the video.
+  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
+  auto show = cursorReq(&glyph);
+  CHECK(r.f.requestCursor(show) == R::shown && route() && why.check == C::none);
+  auto move = cursorReq(&glyph, 1590, 200);
+  CHECK(r.f.requestCursor(move) == R::shown && route() && why.check == C::none);
+  CHECK(r.f.clearCursor() && route() && why.check == C::none);
+  // A foreign pipe in any other stage of either mixer still refuses, the stage named.
+  for (unsigned side = 0; side < 2; ++side) {
+    const uint64_t lm = side ? lm1 : lm0;
+    for (unsigned stage = 0; stage < kLmStages; ++stage) {
+      if (stage == 5) continue;
+      const uint64_t sel = lm + lmStage(stage) + kLmFgSrcSel;
+      const uint32_t idle = r.dpu.regs[sel], bad = (idle & ~0xffu) | 0x43u;   // VIG3
+      r.dpu.regs[sel] = bad;
+      CHECK(!route() && why.check == C::lmStageSource && why.side == side && why.stage == stage && why.read == bad);
+      r.dpu.regs[sel] = idle;
+    }
+  }
+  CHECK(r.f.cursorRoute());
+  // The pipes must carry the video's own words: the BGRA ones, a different CSC, a foreign matrix state or scaler are refused by name.
+  struct Case { C check; uint64_t reg; uint32_t bad, expected; };
+  const Case cases[] = {
+    {C::pipeFormat, vig0 + kSrcFormat, r.f.path.pipe[0].format[0], scaler::kNv12Format},
+    {C::pipeUnpack, vig1 + kUnpack, r.f.path.pipe[1].unpack, scaler::kNv12Unpack},
+    {C::pipeOpMode, vig0 + scaler::kCscOpMode, 0, 3},
+    {C::pipeQseed, vig1 + scaler::kMode, scaler::kRgbBilinear8, scaler::value(program[1].scaler, scaler::kMode)},
+    {C::pipeQseed, vig0 + scaler::kStepX, scaler::kUnityStep, scaler::value(program[0].scaler, scaler::kStepX)},
+    {C::pipeQseed, vig1 + scaler::kBlock + 0x1c, scaler::kUnityStep, scaler::value(program[1].scaler, scaler::kBlock + 0x1c)},
+  };
+  for (const auto &c : cases) {
+    const uint32_t saved = r.dpu.regs[c.reg];
+    r.dpu.regs[c.reg] = c.bad;
+    CHECK(!route() && why.check == c.check && why.read == c.bad && why.expected == c.expected);
+    r.dpu.regs[c.reg] = saved;
+    CHECK(r.f.cursorRoute());
+  }
+  // Back to the desktop: the YUV words no longer belong, the BGRA ones do again once the pipes are restored.
+  r.f.clearYuvBase();
+  CHECK(!route() && why.check != C::none);
+  CHECK(r.f.stageYuvBase(plan, program) && r.f.cursorRoute());
+  r.f.revert("model done");
+  CHECK(!glyph.refs && !r.hw.liveCookies);
+  std::puts("PianoDpu YUV base: the cursor route takes the staged video program and refuses foreign pipes, formats and CSC/scaler state");
+}
+
 int main(int argc, char **argv)
 {
   testram::bind();   // the probed PA domain, before any page is offered to a window
@@ -2930,6 +3006,7 @@ int main(int argc, char **argv)
   testCursorRefusals();
   testTcr2Tbi();
   testCursorRouteReasons();
+  testYuvCursorRoute();
   testCursorDpLease();
   testCursorLifecycle();
   testCursorUnconfirmedRetirement();

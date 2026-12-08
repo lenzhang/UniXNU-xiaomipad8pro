@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I .. dpu_overlay_plan_host.cpp -o /tmp/dpu_overlay_plan_host && /tmp/dpu_overlay_plan_host
 #include "DpuOverlayPlan.h"
+#include "DpuScaler.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
 
 using namespace pianodpu::overlay;
+using pianodpu::kLmStages;
+using pianodpu::kPipes;
 
 static void assertLegacy(const Plan &p, unsigned lm, uint32_t layer, uint32_t ext = 0, uint32_t ext2 = 0)
 {
@@ -157,11 +160,138 @@ static void scaledBase()
   assert(scaledStride({2700, 1800}) == 12800 && scaledStride({3600, 2400}) == 14464);
 }
 
+// ---------------------------------------------------------------------------------------------------- YUV base plane, increment 1
+static void yuvProgram()
+{
+  using namespace pianodpu;
+  const scaler::Nv12Planes planes{{0x80000000u, 0x80ff0000u}, {1984, 1984}};
+  constexpr uint32_t op = 0x10;
+  // 1920x1080 -> 3200x2136: each pipe takes one 960-wide half of the source to one 1600-wide half of the panel.
+  for (unsigned side = 0; side < 2; ++side) {
+    const PipeRect rect = baseRect(side, {1920, 1080});
+    const auto p = scaler::yuv(rect, op, planes);
+    const auto &r = p.scaler;
+    assert(scaler::value(r, kSrcSize) == (1080u << 16 | 960u) && scaler::value(r, kSrcXy) == (side ? 960u : 0u));
+    assert(scaler::value(r, kOutSize) == (2136u << 16 | 1600u) && scaler::value(r, kOutXy) == side * 1600u);
+    // The SSPP OP_MODE keeps the caller's bits plus the pixel-extension override; the legacy 8-bit CSC bits are never set.
+    assert(scaler::value(r, kOpMode) == (op | scaler::kPixelExtensionOverride));
+    assert(!(scaler::value(r, kOpMode) & (scaler::kLegacyOpCscEnable | scaler::kLegacyOpCscSrcYuv)));
+    // CSC enabled with a YUV source in the CSC block, written last by writeYuv.
+    assert(p.csc[0] == (scaler::kCscEnable | scaler::kCscSrcYuv) && scaler::kCscRegisters[0] == 0x1a00);
+    assert(p.format == 0x0192923f && p.unpack == 0x0201);
+    assert((p.format >> 15 & 1) && (p.format >> 23 & 3) == 3 && (p.format >> 19 & 3) == 2);   // YUV source, 4:2:0, pseudo-planar
+    assert(p.addr[0] == 0x80000000u && p.addr[1] == 0x80ff0000u && p.ystride0 == (1984u | 1984u << 16));
+    // QSEED3: luma steps from the half, chroma steps from half the half, both against the same output.
+    assert(scaler::value(r, scaler::kStepX) == 0x133333 && scaler::value(r, scaler::kStepY) == 0x102e05);
+    assert(scaler::value(r, scaler::kBlock + 0x18) == 0x99999 && scaler::value(r, scaler::kBlock + 0x1c) == 0x81702);
+    assert(scaler::value(r, scaler::kBlock + 0x40) == (1080u << 16 | 960u) && scaler::value(r, scaler::kBlock + 0x44) == (540u << 16 | 480u));
+    assert(scaler::value(r, scaler::kBlock + 0x48) == (2136u << 16 | 1600u));
+    assert(scaler::value(r, scaler::kMode) == (scaler::kRgbBilinear8 | scaler::kScalerYuv | scaler::kScalerUvBilinear));
+    assert(scaler::value(r, 0x108) == (1080u << 16 | 960u) && scaler::value(r, 0x118) == (540u << 16 | 480u));   // pixel extension
+    assert(scaler::yuvRect(rect));
+    // The RGB program is untouched: the same rect gives the unchanged words, chroma steps equal to luma, one source size everywhere.
+    const auto rgb = scaler::rgb(rect, op);
+    assert(scaler::value(rgb, kOpMode) == (op | scaler::kPixelExtensionOverride) && scaler::value(rgb, scaler::kMode) == scaler::kRgbBilinear8);
+    assert(scaler::value(rgb, scaler::kStepX) == 0x133333 && scaler::value(rgb, scaler::kBlock + 0x18) == 0x133333);
+    assert(scaler::value(rgb, scaler::kBlock + 0x44) == (1080u << 16 | 960u) && scaler::value(rgb, 0x118) == (1080u << 16 | 960u));
+  }
+  // Native size: the scaler stays on at unity for luma and at half steps for chroma (a chroma sample covers two output pixels).
+  for (unsigned side = 0; side < 2; ++side) {
+    const auto p = scaler::yuv(baseRect(side, {3200, 2136}), op, planes);
+    assert(scaler::value(p.scaler, scaler::kStepX) == scaler::kUnityStep && scaler::value(p.scaler, scaler::kStepY) == scaler::kUnityStep);
+    assert(scaler::value(p.scaler, scaler::kBlock + 0x18) == scaler::kUnityStep / 2 && scaler::value(p.scaler, scaler::kBlock + 0x1c) == scaler::kUnityStep / 2);
+    assert(scaler::value(p.scaler, kSrcSize) == (2136u << 16 | 1600u) && scaler::value(p.scaler, scaler::kBlock + 0x44) == (1068u << 16 | 800u));
+  }
+}
+
+static void yuvCsc()
+{
+  using namespace pianodpu::scaler;
+  // BT.601 limited: msm's S15.16 words >> 7 are the S4.9 values; the same words give the 13-bit register fields.
+  constexpr int32_t linux601[9] = {0x00012A00, 0x00000000, 0x00019880, 0x00012A00, int32_t(0xFFFF9B80), int32_t(0xFFFF3000),
+                                   0x00012A00, 0x00020480, 0x00000000};
+  const Csc c601 = cscTable(Matrix::bt601Limited), c709 = cscTable(Matrix::bt709Limited);
+  for (unsigned i = 0; i < 9; ++i) assert(cscCoef(c601.mv[i]) == ((uint32_t(linux601[i]) >> 7) & 0x1fff));
+  // BT.709 limited: 1.164 Y + 1.793 Cr, 1.164 Y - 0.213 Cb - 0.533 Cr, 1.164 Y + 2.112 Cb (S15.16: 0x12a00, 0x1cb00, 0xffffc980, 0xffff7780, 0x21d00).
+  const int32_t linux709[9] = {0x00012A00, 0, 0x0001CB00, 0x00012A00, int32_t(0xFFFFC980), int32_t(0xFFFF7780), 0x00012A00, 0x00021D00, 0};
+  for (unsigned i = 0; i < 9; ++i) assert(cscCoef(c709.mv[i]) == ((uint32_t(linux709[i]) >> 7) & 0x1fff));
+  uint32_t w[kCscWords];
+  cscWords(c709, w);
+  assert(w[0] == 3 && w[1] == 596u && w[2] == (918u | 596u << 16) && w[3] == (cscCoef(-109) | cscCoef(-273) << 16));
+  assert(w[4] == (596u | 1082u << 16) && w[5] == 0);
+  // Limited-range input window, full-range output, the 10-bit pre-bias Y-16 / C-128 in 10-bit units.
+  assert(w[6] == (0x40u << 16 | 0x3ac) && w[7] == (0x40u << 16 | 0x3c0) && w[8] == w[7]);
+  assert(w[9] == (0x3ffu) && w[10] == 0x3ff && w[11] == 0x3ff);
+  assert(w[12] == 0xffc0 && w[13] == 0xfe00 && w[14] == 0xfe00 && w[15] == 0 && w[16] == 0 && w[17] == 0);
+  // Register offsets in order, the CSC block's matrix at +4 then pre clamp, post clamp, pre bias, post bias.
+  assert(kCscRegisters[1] == 0x1a04 && kCscRegisters[6] == 0x1a18 && kCscRegisters[9] == 0x1a24 &&
+         kCscRegisters[12] == 0x1a30 && kCscRegisters[15] == 0x1a3c && kCscRegisters[17] == 0x1a44);
+  // The two tables differ and both keep the luma gain.
+  assert(c601.mv[2] != c709.mv[2] && c601.mv[0] == c709.mv[0]);
+}
+
+static void yuvPlan()
+{
+  constexpr Topology top{true, kCursorStage};   // foreground index 5, the desktop's own stage
+  constexpr Plan video = makeVideoPlan(top, {1920, 1080});
+  static_assert(video.ok && video.yuv && video.baseStage == 6 && video.fetchActive == kBaseFetch && video.pipeActive == kBaseFetch);
+  static_assert(video.layerActive == 3 && !video.overlay[0].used() && !video.overlay[1].used());
+  for (unsigned side = 0; side < 2; ++side) {
+    const auto &lm = video.lm[side];
+    assert(video.base[side].pipe == side && video.base[side].scaler && video.base[side].dst.x == int32_t(side) * kSeam);
+    assert(video.base[side].src.w == 960 && video.base[side].src.x == int32_t(side) * 960);
+    for (unsigned stage = 0; stage < kLmStages; ++stage) {
+      if (stage == 5) {
+        assert(lm.fg[stage].source == 0x4140 && lm.fg[stage].op == kOpaqueBlend);   // the video, VIG0 then VIG1, replaces the desktop
+      } else {
+        assert(lm.fg[stage].source == kNoSource);   // the desktop is not staged; the cursor's stage 6 is free
+      }
+    }
+    assert(lm.bgSource == kNoSource && lm.opMode == (side ? kMixerSideMask : 0u));
+  }
+  // The cursor's own plane layered on the video plan lands above the base: stage 6 against the base at 5.
+  static_assert(kCursorStage > video.baseStage - 1);
+  assert(video.flush == makePlan(top).flush);
+  // Native size and a different shape.
+  assert(makeVideoPlan(top, {3200, 2136}).ok && makeVideoPlan(top, {1280, 720}).ok && makeVideoPlan({true, 1}, {1920, 1080}).ok);
+  // Refusals: not qualified, background stage, a base stage the cursor would not stay above, a size 4:2:0 cannot split, scale limits.
+  assert(!makeVideoPlan({}, {1920, 1080}).ok && !makeVideoPlan({true, 0}, {1920, 1080}).ok);
+  assert(!makeVideoPlan({true, kCursorStage + 1}, {1920, 1080}).ok);
+  for (const BaseSize bad : {BaseSize{}, {1922, 1080}, {1920, 1081}, {0, 1080}, {1920, 0}, {600, 400}, {1920, 100}, {12800, 8544 + 2}})
+    assert(!makeVideoPlan(top, bad).ok && !validYuvSize(bad));
+  assert(validYuvSize({3200, 2136}) && !validBaseSize({3200, 2136}));   // a 1:1 video is valid, a 1:1 RGB "scaled" base is not
+  // The RGB path never takes a video-only size, and a video plan takes no overlay geometry.
+  assert(!makePlan(top, 0, nullptr, {3200, 2136}).ok && makePlan(top, 0, nullptr, {1920, 1080}).ok && !makePlan(top, 0, nullptr, {1920, 1080}).yuv);
+  const Geometry window{{0, 0, 128, 64}, {64, 64, 128, 64}, 256, 128};
+  assert(!makePlan(top, 0x3f | (3u << 18), &window, {1920, 1080}, true).ok);
+  // The overlay ladder: a YUV surface only ever takes a VIG pair; the same surface as BGRA prefers the DMA pairs.
+  constexpr uint32_t allFree = 0x3f | (0xfu << 16);
+  Geometry g{{0, 0, 128, 64}, {64, 64, 128, 64}, 256, 128};
+  const Plan rgbOverlay = makePlan({true, 1}, allFree, &g);
+  assert(rgbOverlay.ok && rgbOverlay.overlay[0].pipe == 4);
+  g.yuv = true;
+  const Plan yuvOverlay = makePlan({true, 1}, allFree, &g);
+  assert(yuvOverlay.ok && yuvOverlay.overlay[0].pipe == 2 && kPipes[yuvOverlay.overlay[0].pipe].vig);
+  assert(!makePlan({true, 1}, 0xf, &g).ok);                              // DMA0..3 free, no VIG pair: refused, never a DMA pipe
+  assert(!makePlan({true, 1}, 0x3f | (1u << 19), &g).ok);                // a left window needs VIG2; VIG3 alone is refused
+  assert(makePlan({true, 1}, 0x3f | (1u << 18), &g).ok);
+  assert(!makePlan({true, 1}, (1u << 4) | (1u << 5), &g).ok);            // only the cursor's DMA4/5: refused
+  Geometry across{{0, 0, 256, 64}, {1568, 64, 256, 64}, 256, 128, true};
+  const Plan acrossPlan = makePlan({true, 1}, allFree, &across);
+  assert(acrossPlan.ok && acrossPlan.overlay[0].pipe == 2 && acrossPlan.overlay[1].pipe == 3);
+  assert(!makePlan({true, 1}, 0x3f | (1u << 18), &across).ok);
+  across.yuv = false;
+  assert(makePlan({true, 1}, 0xf, &across).ok);
+}
+
 int main()
 {
   registers();
   allHorizontalIntervals();
   invalidGeometry();
   scaledBase();
+  yuvProgram();
+  yuvCsc();
+  yuvPlan();
   std::puts("DPU overlay plan OK");
 }
