@@ -46,10 +46,10 @@ compiler path uses MTLCompilerService over XPC and accepts
 
 The runtime uses the upstream plain, indexed and patch record prefix.
 The extended header carries the refusal count. Inherited indexed buffers use
-five masked topology streams, executed per command in order. The render
-encoder supplies their bindings. A GPU-held range selects records into
-scratch and supplies a reset record at each excluded index. Each topology
-call executes one sequence. `scripts/build-desktop-probes.sh` builds the
+five masked topology streams, executed per part in command order. The render
+encoder supplies their bindings. A GPU-held range selects its records densely
+into scratch and counts them, and each part runs by that count through every
+topology stream (Part 8). `scripts/build-desktop-probes.sh` builds the
 `icb-check` pixel probe. With the A830 host peer built, run
 `scripts/test-icb-hostsim.sh "$NAM" "$ICD"` to check the submitted record
 order, scratch stream and sequence counts.
@@ -122,9 +122,37 @@ scopes. No host read of the range: the device reads it at execution.
 The host test `a_gravitymark_execution_bounds_its_region_and_chunks_its_parts`
 checks both shapes; the `icb-check` probe runs a 30,000-command buffer whose
 parts outnumber the slots, and `scripts/test-icb-hostsim.sh` reads its stream.
-The parts are still recorded one execute a stream, so a buffer of inherited
-indexed commands costs five executes a command over its whole capacity, whatever
-the range holds: that count, not the region, bounds such a frame now.
+The parts were still recorded one execute a stream, so a buffer of inherited
+indexed commands cost five executes a command over its whole capacity, whatever
+the range held: Part 8 closes that count.
+
+## Part 8 inherited executions scale with their parts
+
+An inherited indexed buffer over a GPU-held range copies every record, a part a
+command through five topology streams: GravityMark's 559,240 commands recorded
+2,796,200 generated-command calls an execution, seven a frame, and Turnip's
+command streams for them filled the 4 GiB client window (pad1, part 7). Patches
+0075 to 0078 compact the range's records on the GPU: `SelectInheritedDraws`
+writes them densely, in command order, and their count, and the count kernel
+writes each part's count from it in the same interruption of the rendering. A
+part holds the most commands whose preprocess one stream answers at or under
+2 MiB, as a command-owned buffer's does (2,269 on the R4a Turnip), and the
+recording loop runs each part through the five streams by its count: GravityMark
+records 1,235 calls an execution (8,645 a frame) where a part a command recorded
+2,796,200, and the selection kernel writes the range's 144-byte records alone.
+The parts still cover the capacity, since only the GPU reads the range, and the
+scratch block holds the capacity's records.
+
+The host test takes the shape at 1 KiB a sequence (2,048 commands a part, 274
+parts through six slots, 1,370 calls); the `icb-check` probe's buffer returns to
+300,000 commands with every thousandth command a triangle of a colour by its
+thousand, and five GPU-written ranges (the scene's two commands, one across
+parts, one from inside a part, one clamped past the commands, an empty one) read
+their pixels back on lavapipe; `scripts/test-icb-hostsim.sh` counts 133 parts of
+2,269 through five streams a leg on the host peer, 665 calls where a part a
+command's 1.5 million exhausted the command stream. Cross-topology order holds
+through the mask slots as before: one dense stream, every topology stream over
+each part.
 
 ## Part 6 archive loading and shader census
 
