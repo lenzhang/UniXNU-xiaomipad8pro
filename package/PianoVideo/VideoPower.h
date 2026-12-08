@@ -54,6 +54,12 @@ struct PowerState {
   // session's HFI exchanges; loadKhz is the last load the OPP was evaluated against. The counters are read by machdep.piano_video_vt_state.
   int opp = 0, oppRails = 0;
   uint32_t oppRaises = 0, oppLowers = 0, latchFailed = 0, cornerFailed = 0, loadKhz = 0;
+  // The thermal cap on the operating point (VideoSurvey.h ThermalCap): the OPP it allows (-1 none), the die state and the skin
+  // verdict last given, and the lowers the cap made.
+  int thermalCap = -1;
+  ThermalDie thermalDie = ThermalDie::none;
+  bool thermalSkinLimited = false, thermalSkinValid = true;
+  uint32_t thermalLowers = 0;
 };
 
 template <class O>
@@ -275,12 +281,30 @@ class Power {
   // only what changes), then PLL0 re-locked to OPP x 3 while it runs; lower: PLL0 first, then the corners. A corner vote that fails
   // means no clock raise; a latch that is not acknowledged puts the old L/alpha back through the same latch and the OPP stays. The
   // caller holds the core-operation lock and places the call between a session's HFI exchanges (PianoVideo.cpp).
+  // On top of the load, the thermal cap (VideoSurvey.h thermalOppCap): while PianoThermal's protection would cap the GPU, the core
+  // stays at OPP 0 whatever the load; the cap and its two inputs are kept and noted here, re-evaluated by PianoVideo.cpp on
+  // PianoThermal's messages and every 5 s while there is something to lower or to lift.
   // 0 when the core runs at `to` (or already did); kErrRpmh / kErrPll when it stays where it was; kErrArgument when not powered.
-  int setOpp(unsigned to, unsigned sessions, uint64_t loadHz)
+  // `loadOpp` is the load's operating point (oppForLoad) and `thermal` the cap's inputs (VideoSurvey.h): the core goes to the
+  // lower of the two. A cap change is noted and kept whatever the core does ("video clock: thermal cap ..."); a lower the cap
+  // made is counted (thermalLowers).
+  int setOpp(unsigned loadOpp, unsigned sessions, uint64_t loadHz, const ThermalCap &thermal = ThermalCap())
   {
-    if (to >= kOppCount) return kErrArgument;
+    if (loadOpp >= kOppCount) return kErrArgument;
     st.loadKhz = uint32_t(loadHz / 1000);
     if (!st.on || !st.railsUp || !st.pll) return kErrArgument;
+    const unsigned cap = thermalOppCap(thermal.die, thermal.skinLimited);
+    const unsigned to = cap < loadOpp ? cap : loadOpp;
+    const int capNow = cap == kThermalCapOpp ? 0 : -1;   // PowerState's spelling: the capped OPP, -1 none
+    if (capNow != st.thermalCap || thermal.die != st.thermalDie || thermal.skinLimited != st.thermalSkinLimited ||
+        thermal.skinValid != st.thermalSkinValid) {
+      ops.hw.note("video clock: thermal cap %s (die %s skin %s)", thermalCapWord(cap), thermalDieName(thermal.die),
+                  thermalSkinWord(thermal));
+      st.thermalCap = capNow;
+      st.thermalDie = thermal.die;
+      st.thermalSkinLimited = thermal.skinLimited;
+      st.thermalSkinValid = thermal.skinValid;
+    }
     const int from = st.opp;
     if (int(to) == from && int(to) == st.oppRails) return kOk;   // already there: no vote, no register access, no line
     const bool up = int(to) > from;
@@ -299,6 +323,7 @@ class Power {
       if (pllRelock(kPllOppL[to], kPllOppAlpha[to], int(to))) {
         st.opp = int(to);
         up ? ++st.oppRaises : ++st.oppLowers;
+        if (!up && cap < loadOpp) ++st.thermalLowers;   // the lower was the cap's
       } else {
         ++st.latchFailed;
         ops.hw.note("video clock: opp %d -> %d (%u MHz) load-khz %u sessions %u mxc hlvl %u mmcx hlvl %u latch failed: the old "
