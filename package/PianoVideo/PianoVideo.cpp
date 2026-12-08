@@ -1203,6 +1203,9 @@ struct NativeOwner {
   session::SelfTest<Bringup<KernelHw>> tx;
   IOMemoryDescriptor *loans[stream::Raws] = {};
   codec::Config config;
+  // Raw fields, not AuSizeWindow: direct_fallback_host.py extracts this owner without VideoSurvey.h.
+  uint32_t auSizes[60] = {}, auLargest = 0;
+  unsigned auNext = 0, auCount = 0, auLastOpp = 0;
   diagnostic::History history;
   int error = 0;
   bool prepared = false, attempted = false;
@@ -1323,8 +1326,8 @@ int gVTEncoderError;
 // owner's admitted format (the SPS picture in macroblocks and its admitted rate, an unknown one 30) and the live encoder's geometry,
 // each by the Linux vpu3x terms (VideoSurvey.h loadStreamHz), summed and ceil'd into the OPP table; then the rails' corners and
 // PLL0 (VideoPower.h Power::setOpp). Evaluated under the core-op lock, between a session's HFI exchanges: at prepare before its
-// SESSION_OPEN, at a healthy close after its CLOSE_DONE, the same for the encoder. One stream never reaches 240 MHz, so a single
-// session moves nothing at all: no vote, no register access.
+// SESSION_OPEN, at a healthy close after its CLOSE_DONE, the same for the encoder, and on an accepted decoder AU whose bounded
+// 60-AU-maximum VSP contribution crosses an OPP boundary (VideoSurvey.h AuSizeWindow). The thermal cap still applies to every trigger.
 // The video-mem bandwidth the same sessions need (Linux bw_tbl_dec) is summed and reported with the clock; its DRV-2 vote is not
 // made here: the DDR BCMs (SH0, MC0, ACV) are PianoA830's host vote from this DRV, so a vote of ours would replace the GPU's
 // 16.5 GB/s with video's 0.8 GB/s, not add to it (the shared MM votes carry MXC, MMCX and MM1 only).
@@ -1349,6 +1352,7 @@ static LoadStream streamLoad(const codec::Config &c)
   s.mbColumns = (c.s.width + 15) / 16;
   s.mbRows = (c.s.height + 15) / 16;
   s.fps = admittedFps(c);
+  s.stage2 = session::decoderStage(c.s.width, c.s.height) == 2;
   return s;
 }
 // What the live sessions need: the decoder owners of the slots and the encoder's transaction. A closing session is gone from
@@ -1359,7 +1363,8 @@ static ClockLoad coreLoad()
   for (unsigned i = 0; i < stream::kMaxNativeSessions; ++i) {
     const NativeOwner *o = gNative.owner[i];
     if (!o) continue;
-    const LoadStream s = streamLoad(o->config);
+    LoadStream s = streamLoad(o->config);
+    s.auBytes = o->auLargest;
     l.hz += loadStreamHz(s);
     l.kbps += videoMemKbps(s);
     ++l.sessions;
@@ -2040,6 +2045,10 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
     if(!rc){IOLockLock(gNativeLock);gNative.lease[slot].start(sid);IOLockUnlock(gNativeLock);}
     if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
   }else rc=owner->tx.streamSubmit(bytes,size,token);
+  // A successfully submitted AU joins this session's bounded VSP statistic. Re-evaluate only when its
+  // own max(vpp, vsp, fw) contribution crosses an OPP boundary; ordinary per-AU jitter touches no clock.
+  if(!rc && observeAuSize(streamLoad(owner->config),size,owner->auSizes,owner->auNext,owner->auCount,
+                          owner->auLargest,owner->auLastOpp))videoClockEvaluate();
   if(!rc && frameLogging()){char digest[65];hashBytes(bytes,size,digest);
     note("V6 native submit session %08x token %llu bytes %u SHA256 %s persistent 1",sid,(unsigned long long)token,size,digest);}
   return rc;

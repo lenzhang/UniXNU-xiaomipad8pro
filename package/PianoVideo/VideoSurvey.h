@@ -147,11 +147,14 @@ inline int pllOppIndex(uint32_t l, uint32_t alpha)
 // iris_set_clocks, then devfreq's ceil into the OPP table; anything above the top entry is clipped to it). Pure: no hardware here.
 // A stream as the formula takes it: its kind (no term of the formula depends on the kind: the cycle counts are the platform's; it
 // is carried for the diagnostics), its picture in macroblocks (the SPS picture in 16x16 blocks rounded up: 3840x2160 = 32400, as the
-// load admission counts it) and its rate in frames per second (0 = not known: 30, Linux's DEFAULT_FPS).
+// load admission counts it), its rate in frames per second (0 = not known: 30, Linux's DEFAULT_FPS), the representative access-unit
+// size in bytes (0 = unknown: no VSP term), and the decoder's STAGE selection (VideoSession.h's property 0x0300010a).
 enum class LoadCodec : uint8_t { Avc, Hevc, Vp9, Av1 };
 struct LoadStream {
   LoadCodec codec = LoadCodec::Avc;
   uint32_t mbColumns = 0, mbRows = 0, fps = 0;
+  uint32_t auBytes = 0;
+  bool stage2 = true;
 };
 constexpr uint32_t kLoadDefaultFps = 30;
 constexpr uint64_t kMbCyclesVpp = 200, kMbCyclesFwVpp = 66234, kMbCyclesFw = 489583;   // the pipes: kVppPipes (VideoHw.h)
@@ -165,8 +168,11 @@ inline const char *loadCodecName(LoadCodec c)
   }
   return "?";
 }
-// One stream's vote in Hz: vpp = macroblocks/s x 200 / 4 pipes, + max(vpp / 20, fps x 66234), x 1.059 (four pipes), x 1.05 (STAGE_2);
-// fw = fps x 489583; the larger of the two. Every term in 64-bit integers, truncated as Linux's div_u64 does.
+// One stream's vote in Hz (iris_vpu_common.c:467-506). vpp = macroblocks/s x 200 / 4 pipes,
+// + max(vpp / 20, fps x 66234), x 1.059 (four pipes), and x 1.05 only for STAGE_2;
+// vsp = fps x AU bytes x 8, / 2, x 21 / 20, then x 3 for STAGE_1; fw = fps x 489583.
+// The largest of all three wins. Every term uses 64-bit integers in Linux's operation order,
+// truncating each division as div_u64 does. Unknown AU size (0) leaves the old max(vpp, fw).
 inline uint64_t loadStreamHz(const LoadStream &s)
 {
   const uint64_t fps = s.fps ? s.fps : kLoadDefaultFps;
@@ -174,9 +180,14 @@ inline uint64_t loadStreamHz(const LoadStream &s)
   const uint64_t fifth = vpp / 20, fwVpp = fps * kMbCyclesFwVpp;
   vpp += fifth > fwVpp ? fifth : fwVpp;
   vpp += vpp * 59 / 1000;
-  vpp += vpp * 5 / 100;
+  if (s.stage2) vpp += vpp * 5 / 100;
+  uint64_t vsp = fps * uint64_t(s.auBytes) * 8;
+  vsp /= 2;
+  vsp = vsp * 21 / 20;
+  if (!s.stage2) vsp *= 3;
   const uint64_t fw = fps * kMbCyclesFw;
-  return vpp > fw ? vpp : fw;
+  const uint64_t larger = vpp > vsp ? vpp : vsp;
+  return larger > fw ? larger : fw;
 }
 // The OPP a summed load needs: the first table entry at or above it; above the top entry, the top entry.
 inline unsigned oppForLoad(uint64_t hz)
@@ -185,6 +196,45 @@ inline unsigned oppForLoad(uint64_t hz)
     if (hz <= uint64_t(kOppMHz[i]) * 1000000u) return i;
   return kOppCount - 1;
 }
+
+// The bitstream vote uses a bounded per-session statistic rather than relocking the PLL for every AU.
+// Linux takes the largest currently queued input and rescales on each input (iris_power.c:100-119); this
+// native path instead retains the largest of the last 60 accepted AUs (one second at 60 fps). A large AU
+// raises the vote immediately; expiry of the ring entry is its decay. Alternating sizes cannot alternate
+// the vote while any large sample remains, and there is at most one down transition per departed maximum.
+// observe reports only a crossing of this session's own OPP boundary, the sole per-submit clock trigger.
+// Unlike Linux's queued-input maximum, the history includes already consumed AUs for up to 59 successors.
+constexpr unsigned kAuSizeWindow = 60;
+// Field-reference entry point as well as the small owner below: PianoVideo's direct-fallback host extracts
+// NativeOwner without VideoSurvey.h, so the owner carries only this fixed array and these scalar fields.
+inline bool observeAuSize(const LoadStream &s, uint32_t bytes, uint32_t *sizes, unsigned &next, unsigned &count,
+                          uint32_t &largest, unsigned &lastOpp)
+{
+  sizes[next] = bytes;
+  next = (next + 1) % kAuSizeWindow;
+  if (count < kAuSizeWindow) ++count;
+  largest = 0;
+  for (unsigned i = 0; i < count; ++i)
+    if (sizes[i] > largest) largest = sizes[i];
+  LoadStream vote = s;
+  vote.auBytes = largest;
+  const unsigned opp = oppForLoad(loadStreamHz(vote));
+  const bool crossed = opp != lastOpp;
+  lastOpp = opp;
+  return crossed;
+}
+struct AuSizeWindow {
+  uint32_t sizes[kAuSizeWindow] = {};
+  unsigned next = 0, count = 0, lastOpp = 0;
+  uint32_t largest = 0;
+
+  uint32_t auBytes() const { return largest; }
+  bool observe(const LoadStream &s, uint32_t bytes)
+  {
+    return observeAuSize(s, bytes, sizes, next, count, largest, lastOpp);
+  }
+  void clear() { *this = AuSizeWindow{}; }
+};
 // The video-mem bandwidth a stream votes, in kbps (Linux iris_platform_vpu3x.c bw_tbl_dec through iris_calc_bw: the table runs from
 // the largest load down, the vote is the last row whose macroblocks/s the stream does not exceed; it is made at DEFAULT_FPS whatever
 // the stream's own rate, as iris does).
