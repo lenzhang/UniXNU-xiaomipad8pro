@@ -384,11 +384,24 @@ elif name == "ssh":
         def report(key, value):
             print("PIANO_GUI", key, value, sep="\t")
 
-        if probe == "reports":
-            end = int(argv[11])
-            for filename, birth in state.get("crash_reports", []):
-                if int(boot) <= birth <= end:
-                    report("REPORT", filename)
+        # A report exists on the tablet from its birth on; the next boot starts after every report of this one.
+        # boot_real holds a boot's true start when its kern.boottime (boot_epochs) is wrong (early clock offset).
+        nxt = str(state["boot"] + 1)
+        following = state.get("boot_real", {}).get(
+            nxt, state.get("boot_epochs", {}).get(nxt, state.get("boot_epoch", 100 + state["boot"] + 1)))
+        present = [filename for filename, birth in state.get("crash_reports", []) if birth < following]
+        script = argv[6]
+        known = None
+        if script.startswith("known="):
+            known = set(filter(None, shlex.split(script.split("\n#!/bin/sh", 1)[0])[0][len("known="):].split("\n")))
+        if probe in ("reports", "list"):
+            for filename in present:
+                report("SEEN", filename)
+            if probe == "reports":
+                end = int(argv[11])
+                for filename, birth in state.get("crash_reports", []):
+                    if int(boot) <= birth <= end:
+                        report("REPORT", filename)
             report("REPORTS", "complete")
             sys.exit(0)
         if probe == "panel":
@@ -400,7 +413,7 @@ elif name == "ssh":
             report("FLIPS", 100 if stalled else 100 + 10 * n)
             sys.exit(0)
         for filename, birth in state.get("crash_reports", []):
-            if birth >= int(boot):
+            if (filename in present and filename not in known) if known is not None else birth >= int(boot):
                 report("DEAD", f"new WindowServer crash report {filename}")
                 sys.exit(0)
         if probe == "sample":

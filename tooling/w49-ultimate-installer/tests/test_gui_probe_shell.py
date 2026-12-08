@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pad_gui_alive import BootIdentity, GuiDead, GuiUnverified, pre_deploy_reports, sample_windowserver, verify_metal
+from pad_gui_alive import (BootIdentity, GuiDead, GuiUnverified, pre_deploy_reports, sample_windowserver, snapshot_reports,
+                            verify_metal)
 from pad_install import Install
 
 
@@ -93,7 +94,7 @@ elif name == "pgrep":
     print("172")
 elif name == "ps":
     assert args == ["-p", "172", "-o", "state=", "-o", "lstart="]
-    print("S   Fri Dec  4 03:24:13 2026")
+    print("S   " + os.getenv("GUI_TEST_WS_LSTART", "Fri Dec  4 03:24:13 2026"))
 elif name == "stat":
     assert args[:2] == ["-f", "%B"] and len(args) == 3
     print(json.loads(os.environ["GUI_TEST_REPORT_BIRTH"])[Path(args[2]).name])
@@ -204,6 +205,37 @@ class GuiProbeShellTests(unittest.TestCase):
         (reports / current).touch()
         with self.assertRaisesRegex(GuiDead, f"new WindowServer crash report {current}"):
             sample_windowserver(self.install, self.log, monotonic() + 5, self.boot)
+
+    def test_r5u9t_k2_boot_2_judges_new_reports_by_membership_not_a_wrong_boottime(self):
+        # 20261209-032620-pad1-hv6ktau4: boot 2's early clock ran ~18 h behind, so kern.boottime
+        # (1796693061) preceded a report boot 1 already listed before the deployment. That read as
+        # "new" and rolled the install back. Membership in the pre-reboot listing must decide.
+        wrong_boot, real_now = 1796693061, 1796758320
+        old = "WindowServer-2026-12-08-163940.ips"
+        fresh = "WindowServer-2026-12-09-034501.ips"
+        birth = {old: wrong_boot + 30000, fresh: real_now}
+        self.install.env.update(GUI_TEST_REPORT_BIRTH=json.dumps(birth), GUI_TEST_WS_LSTART="Tue Dec  8 09:24:26 2026")
+        reports = self.root / "DiagnosticReports"
+        (reports / old).touch()
+        boot2 = BootIdentity(SESSION, wrong_boot)
+        # Without a listing the probe falls back to creation time and repeats the false FAIL.
+        with self.assertRaisesRegex(GuiDead, f"new WindowServer crash report {old}"):
+            sample_windowserver(self.install, self.log, monotonic() + 5, boot2)
+        # The boot-1 pre-deploy listing records every report present, also ones outside the time window.
+        self.assertEqual(pre_deploy_reports(self.install, BootIdentity(SESSION, wrong_boot + 40000), wrong_boot + 50000,
+                                            self.log), [])
+        self.assertEqual(self.install.ws_report_baseline, {old})
+        ws, _ = sample_windowserver(self.install, self.log, monotonic() + 5, boot2)
+        self.assertEqual(ws, (172, wrong_boot + 5))
+        # A pre-reboot snapshot replaces the set; a report it did not contain is still caught.
+        self.assertEqual(snapshot_reports(self.install, boot2, self.log), [old])
+        (reports / fresh).touch()
+        with self.assertRaisesRegex(GuiDead, f"new WindowServer crash report {fresh}"):
+            sample_windowserver(self.install, self.log, monotonic() + 5, boot2)
+        self.assertEqual(json.loads((self.install.run / "ws-reports.json").read_text())["reports"], [old])
+        self.install.ws_report_baseline = None
+        self.install.load_ws_report_baseline()
+        self.assertEqual(self.install.ws_report_baseline, {old})
 
 
 if __name__ == "__main__":

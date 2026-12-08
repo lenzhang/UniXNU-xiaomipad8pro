@@ -1985,6 +1985,25 @@ finally:
         self.assertEqual(len(self.calls("writer1")), 1)
         self.assertFalse(any("--send" in args for _, args, *_ in self.calls("usb-console")))
 
+    def test_replays_r5u9t_k2_early_clock_boot_2_keeps_the_pre_deploy_crash_expected(self):
+        # 20261209-032620-pad1-hv6ktau4: boot 2's clock started ~18 h behind (kern.boottime 1796693061, real
+        # ~1796758320), so boot 1's pre-deploy WindowServer report looked newer than boot 2 and the install
+        # rolled back. The report was listed before the reboot; membership, not creation time, decides.
+        record, crash, boot2 = self.prepare_pad1_deploy_replay()
+        self.state["boot_real"] = {"2": boot2}
+        self.state["boot_epochs"]["2"] = boot2 - 65259
+        with patch("pad_userland_gate.signatures", return_value={"arm64e": "ab" * 20}):
+            rc, output = self.run_tool("--userland", self.root / "userland", "--expect-record", record,
+                                       "--rollback-on-fail", "--boots", 3)
+        self.assertEqual(rc, 0, output)
+        self.assertIn(f"Boot 1: expected pre-deploy WindowServer crash report {crash}", output)
+        self.assertIn("WindowServer crash report(s) present before the reboot", output)
+        self.assertIn("Boot 2: PASS", output)
+        self.assertNotIn("gui-dead", output)
+        self.assertEqual(json.loads((self.run_folder() / "ws-reports.json").read_text())["reports"], [crash])
+        receipt = json.loads((self.run_folder() / "boot-02/gui-esp.json").read_text())
+        self.assertEqual(receipt["boot"], boot2 - 65259)
+
     def test_panel_and_agents_wait_for_bindfs_refresh(self):
         record, _, _ = self.prepare_pad1_deploy_replay()
         with patch("pad_userland_gate.signatures", return_value={"arm64e": "ab" * 20}):

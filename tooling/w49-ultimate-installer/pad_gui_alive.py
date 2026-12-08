@@ -108,12 +108,24 @@ scanout() {
             if (shown != "") printf "PIANO_GUI\tSWAPS\t%s %d\n", shown, copied
         }'
 }
+nl='
+'
 check_reports() {
     cutoff=${1:-}
     dir=/Library/Logs/DiagnosticReports
     [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || fail 'cannot read WindowServer crash reports'
     for report in "$dir"/WindowServer-*.ips "$dir"/WindowServer_*.ips; do
         [ -e "$report" ] || continue
+        name=${report##*/}
+        if [ -n "$cutoff" ]; then
+            emit SEEN "$name"
+        elif [ -n "${known+x}" ]; then
+            # Membership, not time: the early boot clock can run hours behind, so
+            # kern.boottime cannot date a report. New = absent before the reboot.
+            case "$nl$known$nl" in *"$nl$name$nl"*) continue;; esac
+            dead "new WindowServer crash report $name"
+        fi
+        [ "$cutoff" = list ] && continue
         birth=$(/usr/bin/stat -f %B "$report") || fail 'cannot date a WindowServer crash report'
         case "$birth" in ''|0|*[!0-9]*) fail 'missing WindowServer crash report creation time';; esac
         [ "$birth" -ge "$boot" ] || continue
@@ -126,6 +138,12 @@ check_reports() {
 }
 
 check_boot
+if [ "$1" = list ]; then
+    check_reports list
+    check_boot
+    emit REPORTS complete
+    exit 0
+fi
 if [ "$1" = reports ]; then
     check_reports "$4"
     check_boot
@@ -182,7 +200,12 @@ def probe(run, log, deadline, mode, boot, *args):
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise GuiUnverified("GUI evidence deadline expired before the probe could start")
-    command = shlex.join(["/bin/sh", "-c", GUI_PROBE, "pad-gui-alive", mode,
+    script = GUI_PROBE
+    baseline = getattr(run, "ws_report_baseline", None)
+    if baseline is not None:
+        # Reports present before this boot's reboot; any other report is new.
+        script = f"known={shlex.quote(chr(10).join(sorted(baseline)))}\n" + script
+    command = shlex.join(["/bin/sh", "-c", script, "pad-gui-alive", mode,
                           boot.session, str(boot.epoch), *map(str, args)])
     with log.open("a") as handle:
         print(f"\n[sudo GUI probe {mode}] /usr/bin/sudo -S -p '' {command}", file=handle)
@@ -211,9 +234,29 @@ def pre_deploy_reports(run, boot, cutoff, log):
     if cutoff is None or cutoff < boot.epoch:
         raise GuiUnverified("no valid deployment verification timestamp")
     fields = probe(run, log, monotonic() + 25, "reports", boot, cutoff)
-    if fields.get("REPORTS") != ["complete"] or set(fields) - {"REPORTS", "REPORT"}:
+    if fields.get("REPORTS") != ["complete"] or set(fields) - {"REPORTS", "REPORT", "SEEN"}:
         raise GuiUnverified("incomplete WindowServer crash report listing")
+    remember_reports(run, fields.get("SEEN", []))
     return fields.get("REPORT", [])
+
+
+def snapshot_reports(run, boot, log):
+    """List every WindowServer crash report before a reboot. The next boot judges "new" against this set."""
+    fields = probe(run, log, monotonic() + 25, "list", boot)
+    if fields.get("REPORTS") != ["complete"] or set(fields) - {"REPORTS", "SEEN"}:
+        raise GuiUnverified("incomplete WindowServer crash report listing")
+    names = fields.get("SEEN", [])
+    remember_reports(run, names)
+    return names
+
+
+def remember_reports(run, names):
+    if any(not name or "\n" in name for name in names):
+        raise GuiUnverified("invalid WindowServer crash report name")
+    run.ws_report_baseline = frozenset(names)
+    save = getattr(run, "save_ws_report_baseline", None)
+    if save is not None:
+        save()
 
 
 def wake_panel(run, log):

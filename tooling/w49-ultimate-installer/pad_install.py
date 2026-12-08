@@ -454,6 +454,7 @@ class Install:
         self.resume_identity = None
         self.resume_previous = None
         self.resume_from_maintenance = False
+        self.ws_report_baseline = None
         self.release_launcher = None
         self.deployment_stage = None
         self.check_resume_stage = False
@@ -1333,6 +1334,26 @@ class Install:
         # before monitor_boot publishes the pending items for this boot.
         return "PASS"
 
+    def save_ws_report_baseline(self):
+        pad_resume.save(self.run / "ws-reports.json", {"reports": sorted(self.ws_report_baseline)})
+
+    def load_ws_report_baseline(self):
+        path = self.run / "ws-reports.json"
+        if path.is_file():
+            self.ws_report_baseline = frozenset(json.loads(path.read_text())["reports"])
+
+    def snapshot_ws_reports(self, previous, log):
+        """Record the WindowServer crash reports present before an orderly reboot."""
+        if previous is None:
+            return
+        try:
+            names = pad_gui_alive.snapshot_reports(self, previous, log)
+        except (pad_gui_alive.GuiUnverified, OSError, subprocess.SubprocessError) as error:
+            kept = "none" if self.ws_report_baseline is None else f"{len(self.ws_report_baseline)} from an earlier listing"
+            self.log(f"Could not list WindowServer crash reports before the reboot ({error}). Known reports: {kept}")
+            return
+        self.log(f"{len(names)} WindowServer crash report(s) present before the reboot; the next boot judges new ones by name")
+
     def wait_for_boot_guard(self):
         deadline = time.monotonic() + self.reboot_min_uptime
         if self.reboot_min_uptime:
@@ -1362,16 +1383,20 @@ class Install:
                     require(self.boot_identity(folder / "ssh.log") == retry_session,
                             "Stopped boot session changed before qualification")
                 elif number == 1 or (self.resume_from_maintenance and number == self.resume_number):
+                    # No macOS listing precedes a maintenance reboot: fall back to report creation times.
+                    self.ws_report_baseline = None
                     self.reboot_maintenance()
-                elif not after_deploy:
-                    self.reboot_macos(reboot_log)
-                elif self.needs_reboot_fallback(previous, reboot_log):
-                    # Give the reset helper sole ownership of the console.
-                    captures.close()
-                    require(self.reset_to_abl("the reboot fallback", root / "reboot-console"),
-                            "Reboot fallback could not reach ABL fastboot. See reboot-console.log.")
-                    captures.enter_context(self.capture_console(folder))
-                    self.reboot_fastboot()
+                else:
+                    self.snapshot_ws_reports(previous, root / "ws-reports.log")
+                    if not after_deploy:
+                        self.reboot_macos(reboot_log)
+                    elif self.needs_reboot_fallback(previous, reboot_log):
+                        # Give the reset helper sole ownership of the console.
+                        captures.close()
+                        require(self.reset_to_abl("the reboot fallback", root / "reboot-console"),
+                                "Reboot fallback could not reach ABL fastboot. See reboot-console.log.")
+                        captures.enter_context(self.capture_console(folder))
+                        self.reboot_fastboot()
 
                 deadline = time.monotonic() + self.boot_timeout
                 ssh_log = folder / "ssh.log"
@@ -1755,6 +1780,7 @@ class Install:
         self.log(f"Resuming {original} at boot {number}. Checks: {log}")
         self.run = original
         self.resume_number = number
+        self.load_ws_report_baseline()
         mismatch = not stage and (not matches or outcome == "FAIL userland-mismatch")
         if current and current in (identity, previous):
             self.rollback_plan, self.userland_mismatch = plan, mismatch
