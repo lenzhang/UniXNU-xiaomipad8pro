@@ -221,7 +221,10 @@ static void netScenario(FakeHal &h, G &g, unsigned P)
   controlNoData(h, g, setupBytes(0x21, ncm::SET_NTB_FORMAT, 0, comm, 0));
   CHECK(stalls(h, g, setupBytes(0x21, ncm::SET_NTB_FORMAT, 1, comm, 0)));   // no NTB32
   CHECK(get32(controlIn(h, g, setupBytes(0xa1, ncm::GET_NTB_INPUT_SIZE, 0, comm, 4)), 0) == ncm::kNtbMax);
-  const struct { unsigned asked, kept; } sizes[] = {{4096, 4096}, {100, ncm::kNtbMinIn}, {65536, ncm::kNtbMax}, {8192, 8192}};
+  // Zero and undersized values select dwNtbInMaxSize (6.2.7); oversized values are capped there.
+  const struct { unsigned asked, kept; } sizes[] = {
+    {0, ncm::kNtbMax}, {100, ncm::kNtbMax}, {4096, 4096}, {8192, 8192}, {16384, 16384}, {65536, ncm::kNtbMax}};
+
   for (const auto &s : sizes) {
     controlOut(h, g, setupBytes(0x21, ncm::SET_NTB_INPUT_SIZE, 0, comm, 4), le32(s.asked));
     CHECK(get32(controlIn(h, g, setupBytes(0xa1, ncm::GET_NTB_INPUT_SIZE, 0, comm, 4)), 0) == s.kept);
