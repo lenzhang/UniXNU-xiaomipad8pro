@@ -159,7 +159,7 @@ static void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { CC_SHA256(p,
 
 // ------------------------------------------------------------------------------------------------------------------ the SoC
 struct Faults {
-  bool gccStuck = false, gdscStuck = false, codecGdscStuck = false, pllNoLock = false, rcgStuck = false,
+  bool gccStuck = false, gdscStuck = false, codecGdscStuck = false, pllNoLock = false, rcgStuck = false, latchNoAck = false,
        branchStuck = false, wrongDivider = false, rpmhNoComplete = false, drv2Busy = false, rscReadback = false, lpiDeny = false,
        cpuLpiStuck = false, notIdle = false, noCmdDb = false, noFile = false, dmaFail = false, fwNoBoot = false, fwBadUc = false,
        fwNoReply = false, fwInitFail = false, fwSysError = false, fwNoVersion = false, fwNotIdle = false, smmuExisting = false,
@@ -386,10 +386,12 @@ struct Model {
     return (!(v & kCbcrOff) || ((v & (kCbcrEnable | kCbcrHwcg)) == (kCbcrEnable | kCbcrHwcg))) && mxc >= kMxcLowSvs &&
            mmcx >= kMmcxLowSvs;
   }
+  // PLL0 is locked at any rate of the operating-point table (PLL0 = OPP x 3; VideoHw.h kPllOppL/kPllOppAlpha): the 720 MHz one the
+  // power-on configures, or another one it finds running (the video clock re-locks it between them).
   bool pllLocked()
   {
     const uint64_t p = kVideoCc + kCcPll0;
-    return R(p + kPllOpmode) == kPllRun && (R(p) & kPllResetN) && (R(p + kPllL) & 0xffff) == kPllConfigL && !f.pllNoLock;
+    return R(p + kPllOpmode) == kPllRun && (R(p) & kPllResetN) && pllOppIndex(R(p + kPllL), R(p + kPllAlpha)) >= 0 && !f.pllNoLock;
   }
   bool pllOut() { return pllLocked() && (R(kVideoCc + kCcPll0) & kPllOutctrl) && (R(kVideoCc + kCcPll0 + kPllUserCtl) & 7) == 7; }
   bool rcgRunning() { return ((rcgActive >> 8) & 7) == 1 ? pllOut() : true; }
@@ -415,7 +417,10 @@ struct Model {
   {
     uint32_t v = R(kVideoCc + o);
     switch (o) {
-    case kCcPll0: return (v & ~(kPllLockDet | kPllPcalNotDone)) | (pllLocked() ? kPllLockDet : 0) | (pcalDone ? 0 : kPllPcalNotDone);
+    case kCcPll0:
+      // The latch's acknowledge follows LATCH_INPUT while it is set (a running PLL), unless the fault withholds it.
+      return (v & ~(kPllLockDet | kPllPcalNotDone | kPllAckLatch)) | (pllLocked() ? kPllLockDet : 0) | (pcalDone ? 0 : kPllPcalNotDone) |
+             ((v & kPllLatchInput) && !f.latchNoAck ? kPllAckLatch : 0);
     case kCcMvs0Rcg: {
       v &= ~(kRcgUpdate | kRcgRootOff);
       if (rcgPending) {
@@ -1206,7 +1211,8 @@ static void testV1FoundRequestedOn()
   }
 }
 
-// PLL0 found running at another rate: its configuration is kept (as Linux does), so the power-on refuses it at step 15.
+// PLL0 found running at a rate outside the operating-point table: its configuration is kept (as Linux does), so the power-on
+// refuses it at step 15 (no corner could be voted for it).
 static void testV1PllFoundRunning()
 {
   Run x(2);
@@ -1218,8 +1224,50 @@ static void testV1PllFoundRunning()
   x.m->R(p + kPllAlpha) = 0;
   x.m->pcalDone = true;   // a PLL that runs has calibrated
   CHECK(x.go() == kErrPll && x.b->rep.failedStep == kStepCtrlClocks);
-  CHECK(x.m->logged("PLL0 already runs (L 0x30)") && x.m->logged("not Linux's 720 MHz configuration: refused"));
+  CHECK(x.m->logged("PLL0 already runs (L 0x30)") && x.m->logged("not an operating point of the table"));
   CHECK(!x.m->mvs0cOn() && !x.m->mvs0On() && x.m->mxc == 0 && x.m->mm1 != kBcmMm1On);
+}
+
+// PLL0 found running at 1014 MHz (OPP 1: L 52, alpha 0xd000) or 900 MHz (L 46, alpha 0xe000: 46.875 x 19.2, not a table rate): the
+// table rate is taken as the operating point and the cycle completes; the power-off puts PLL0 back to 720 MHz through the latch
+// (Linux's LATCH_INPUT / ACK_LATCH sequence on the running PLL), so the next power-on finds the proven configuration. A latch that
+// is not acknowledged leaves it there and says so.
+static void testV1PllFoundAtOpp()
+{
+  for (bool ack : {true, false}) {
+    Run x(2);
+    const uint64_t p = kVideoCc + kCcPll0;
+    x.m->R(p) = kPllOutctrl | kPllResetN;
+    x.m->R(p + kPllOpmode) = kPllRun;
+    x.m->R(p + kPllUserCtl) = kPllOutMask;
+    x.m->R(p + kPllL) = kPllOppL[1];
+    x.m->R(p + kPllAlpha) = kPllOppAlpha[1];
+    x.m->pcalDone = true;
+    x.m->f.latchNoAck = !ack;
+    CHECK(x.go() == kOk);
+    CHECK(x.m->logged("PLL0 already runs at 1014 MHz (OPP 1, 338 MHz core): taken as that operating point"));
+    // OPP 1's corners are OPP 0's (MXC svs; MMCX at the display floor): nothing was sent for them.
+    CHECK(x.m->count("vote mxc 4") == 1 && x.m->mxc == 0 && x.m->allOff());
+    CHECK(ack ? (x.m->R(p + kPllL) & 0xffff) == kPllConfigL && (x.m->R(p + kPllAlpha) & 0xffff) == kPllConfigAlpha &&
+               x.b->pst.opp == 0 && x.b->pst.oppLowers == 1 && x.b->pst.latchFailed == 0 && x.m->logged("PLL0 back to 720 MHz")
+             : (x.m->R(p + kPllL) & 0xffff) == kPllOppL[1] && x.b->pst.opp == 1 && x.b->pst.oppLowers == 0 &&
+               x.b->pst.latchFailed == 1 && x.m->logged("return to 720 MHz was not latched"));
+    // The cycle's write log is the cycle's own: one latch at the power-off, no corner vote.
+    CHECK(x.b->log.writes > 0 && x.b->pst.oppRaises == 0 && x.b->pst.cornerFailed == 0);
+    quiet(*x.m, "V1 PLL0 found at OPP 1");
+  }
+  for (uint32_t l : {46u, 48u}) {   // 900 MHz (L 46, alpha 0xe000) and 921.6 MHz (L 48): outside the table
+    Run x(2);
+    const uint64_t p = kVideoCc + kCcPll0;
+    x.m->R(p) = kPllOutctrl | kPllResetN;
+    x.m->R(p + kPllOpmode) = kPllRun;
+    x.m->R(p + kPllUserCtl) = kPllOutMask;
+    x.m->R(p + kPllL) = l;
+    x.m->R(p + kPllAlpha) = l == 46 ? 0xe000 : 0;
+    x.m->pcalDone = true;
+    CHECK(x.go() == kErrPll && x.b->rep.failedStep == kStepCtrlClocks && x.b->pst.opp == 0 && x.m->allOff());
+  }
+  CHECK(pllHz(46, 0xe000) == 900000000u);
 }
 
 static void testV1Stops()
@@ -2119,8 +2167,8 @@ static void testPoweredVerdict()
   r.powerStatus = 0;
   CHECK(poweredVerdict(c, r) && std::strstr(poweredVerdict(c, r), "CORE_POWER_STATUS"));
   r.powerStatus = kCorePowered;
-  c.mvs0Div = 0;   // 720 MHz: not the 240 MHz OPP
-  CHECK(poweredVerdict(c, r) && std::strstr(poweredVerdict(c, r), "240 MHz"));
+  c.mvs0Div = 0;   // 720 MHz: no operating point of the table
+  CHECK(poweredVerdict(c, r) && std::strstr(poweredVerdict(c, r), "operating point"));
   c.mvs0Div = kMvs0DivFor240;
   c.codec = false;
   CHECK(poweredVerdict(c, r) && std::strstr(poweredVerdict(c, r), "codec's gate"));
@@ -2177,6 +2225,7 @@ int main()
   testV1Faults();
   testV1FoundRequestedOn();
   testV1PllFoundRunning();
+  testV1PllFoundAtOpp();
   testV1Stops();
   testV1OffWarnings();
   testMmcxFloor();

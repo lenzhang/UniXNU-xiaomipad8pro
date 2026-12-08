@@ -407,6 +407,24 @@ int railsUp(O &ops, const Resources &res, Votes &v)
     ops.hw.note("rpmh: rails up: nothing sent (%s)", m.error == PianoMmBusy ? "the shared vote lock stayed held" : "no level or address");
   return rc;
 }
+// The rails an operating point needs (VideoHw.h kOppMxcNeed / kOppMmcxNeed): MXC to its corner, MMCX to its corner (never below the
+// display floor: the helper's rule), one TCS, only what changes. 0 or kErrRpmh. OPP 0's needs are the ones railsUp votes.
+template <class O>
+int railsOpp(O &ops, const Resources &res, Votes &v, int opp)
+{
+  if (res.error || opp < 0 || opp >= int(kOppCount)) return kErrRpmh;
+  const uint32_t need[PIANO_MM_RESOURCES] = {kOppMxcNeed[opp], kOppMmcxNeed[opp], 0};
+  const int rc = mmUpdate(ops, res, v, 1u << PIANO_MM_MXC | 1u << PIANO_MM_MMCX, need);
+  const PianoMmVotes &m = v.mm;
+  if (m.count)
+    ops.hw.note("rpmh: rails for OPP %d: mxc.lvl hlvl %u (vlvl %#x), mmcx.lvl hlvl %u (vlvl %#x, floor %#x; others mxc %#x mmcx "
+                "%#x): %u command(s), TCS %d, %s after %u ms",
+                opp, m.level[PIANO_MM_MXC], m.vote[PIANO_MM_MXC], m.level[PIANO_MM_MMCX], m.vote[PIANO_MM_MMCX], v.floorVlvl,
+                m.others[PIANO_MM_MXC], m.others[PIANO_MM_MMCX], m.count, int(v.last.tcs), rc ? "FAILED" : "completed", v.last.polls);
+  else if (rc)
+    ops.hw.note("rpmh: rails for OPP %d: nothing sent (%s)", opp, m.error == PianoMmBusy ? "the shared vote lock stayed held" : "no level or address");
+  return rc;
+}
 // After the power-off: MXC to hlvl 0, MMCX to the floor (nothing when it already is there: the usual case). Only what changes; with
 // another client's need (the camera's), its level instead.
 template <class O>

@@ -28,6 +28,8 @@
 //      debug bridge; then MVS0C off, MVS0C free-running off, the RCG parked on XO, PLL0 standby, GCC AXI1 off, MVS0C collapsed,
 //      the four resets (GCC AXI0/AXI1 ARES, VIDEO_CC MVS0C/MVS0 free-running ARES: assert, 1 us, deassert)
 //   22 both GDSCs read back collapsed (before the rails go: VIDEO_CC is not read without them)    23 MM1 off, then the rails
+// Before 20, a core that ran above the lowest operating point puts PLL0 back to 720 MHz (Power::off; the latch sequence of "the
+// clock" below, which also moves the core between operating points while it runs: Power::setOpp, between a session's HFI exchanges).
 #pragma once
 #include <stdint.h>
 #include "VideoRpmh.h"
@@ -47,6 +49,11 @@ struct PowerState {
   // Off-side events (Linux goes on past them; they are reported).
   uint32_t offWarnings = 0;
   const char *lastWarning = nullptr;
+  // The operating point the core runs (VideoHw.h kOppMHz) and the one whose corners the rails hold: both 0 after a cold power-on;
+  // a PLL0 found running at another table rate is that OPP with OPP 0's corners until they are raised. setOpp moves them, between a
+  // session's HFI exchanges; loadKhz is the last load the OPP was evaluated against. The counters are read by machdep.piano_video_vt_state.
+  int opp = 0, oppRails = 0;
+  uint32_t oppRaises = 0, oppLowers = 0, latchFailed = 0, cornerFailed = 0, loadKhz = 0;
 };
 
 template <class O>
@@ -108,6 +115,21 @@ class Power {
   int off()
   {
     st.on = false;
+    // A core that ran above the lowest operating point goes back to it first, while everything is still clocked (the lower's
+    // order: the clock, then the rails, which go off with everything else below): the next power-on finds the proven 720 MHz.
+    if (st.opp > 0 && st.pll && ccReadable()) {
+      const int from = st.opp;
+      if (pllRelock(kPllOppL[0], kPllOppAlpha[0], 0)) {
+        ++st.oppLowers;
+        st.opp = 0;
+        ops.hw.note("power-off: PLL0 back to 720 MHz (OPP %d -> 0) before the power-off", from);
+      } else {
+        ++st.latchFailed;
+        ops.hw.note("power-off: PLL0's return to 720 MHz was not latched: it stays at OPP %d; the next power-on takes it as that OPP",
+                    from);
+      }
+    }
+    st.oppRails = 0;   // the rails' votes end with this power-off (the next power-on votes OPP 0's corners again)
     step(kStepCodecOff, "codec power-off (Linux iris_vpu35_power_off_hw)");
     codecOff();
     step(kStepCtrlOff, "controller power-off (Linux iris_vpu35_vpu4x_power_off_controller)");
@@ -248,6 +270,93 @@ class Power {
     return ok;
   }
 
+  // ---------------------------------------------------------------------------------------------------------- the clock
+  // The core's operating point follows the load (ANALYSIS-clock-load.md). Raise: the rails' corners first (the shared MM votes,
+  // only what changes), then PLL0 re-locked to OPP x 3 while it runs; lower: PLL0 first, then the corners. A corner vote that fails
+  // means no clock raise; a latch that is not acknowledged puts the old L/alpha back through the same latch and the OPP stays. The
+  // caller holds the core-operation lock and places the call between a session's HFI exchanges (PianoVideo.cpp).
+  // 0 when the core runs at `to` (or already did); kErrRpmh / kErrPll when it stays where it was; kErrArgument when not powered.
+  int setOpp(unsigned to, unsigned sessions, uint64_t loadHz)
+  {
+    if (to >= kOppCount) return kErrArgument;
+    st.loadKhz = uint32_t(loadHz / 1000);
+    if (!st.on || !st.railsUp || !st.pll) return kErrArgument;
+    const int from = st.opp;
+    if (int(to) == from && int(to) == st.oppRails) return kOk;   // already there: no vote, no register access, no line
+    const bool up = int(to) > from;
+    const unsigned mhzTo = kOppMHz[to];
+    if (up) {
+      if (int(to) != st.oppRails && rpmh::railsOpp(ops, res, votes, int(to))) {
+        ++st.cornerFailed;
+        ops.hw.note("video clock: opp %d -> %d (%u MHz) load-khz %u sessions %u mxc hlvl %u mmcx hlvl %u latch none corner-failed: "
+                    "no clock raise", from, int(to), mhzTo, st.loadKhz, sessions, votes.mm.level[PIANO_MM_MXC],
+                    votes.mm.level[PIANO_MM_MMCX]);
+        return kErrRpmh;
+      }
+      st.oppRails = int(to);
+    }
+    if (int(to) != from) {
+      if (pllRelock(kPllOppL[to], kPllOppAlpha[to], int(to))) {
+        st.opp = int(to);
+        up ? ++st.oppRaises : ++st.oppLowers;
+      } else {
+        ++st.latchFailed;
+        ops.hw.note("video clock: opp %d -> %d (%u MHz) load-khz %u sessions %u mxc hlvl %u mmcx hlvl %u latch failed: the old "
+                    "L/alpha restored, OPP %d kept", from, int(to), mhzTo, st.loadKhz, sessions, votes.mm.level[PIANO_MM_MXC],
+                    votes.mm.level[PIANO_MM_MMCX], from);
+        return kErrPll;
+      }
+    }
+    bool corners = false;
+    if (int(to) != st.oppRails) {   // the lower's second half (a raise's corners are already there)
+      if (rpmh::railsOpp(ops, res, votes, int(to))) {
+        ++st.cornerFailed;
+        corners = true;
+      } else st.oppRails = int(to);
+    }
+    ops.hw.note("video clock: opp %d -> %d (%u MHz) load-khz %u sessions %u mxc hlvl %u mmcx hlvl %u latch ok%s", from, int(to), mhzTo,
+                st.loadKhz, sessions, votes.mm.level[PIANO_MM_MXC], votes.mm.level[PIANO_MM_MMCX],
+                corners ? " corner-failed: the rails stay above this OPP" : "");
+    return corners ? kErrRpmh : kOk;
+  }
+
+  // __alpha_pll_trion_set_rate with the 5LPE latch bits: L_VAL's low 16 bits and ALPHA_VAL written, latched; true when PLL0 runs
+  // with them. Not acknowledged (or not locked afterwards): the old words back through the same latch, false.
+  bool pllRelock(uint32_t l, uint32_t alpha, int opp)
+  {
+    const uint64_t p = kVideoCc + kCcPll0;
+    const uint32_t oldL = ops.rd(p + kPllL), oldAlpha = ops.rd(p + kPllAlpha);
+    ops.hw.note("clock: PLL0 to OPP %d (%u MHz): L %#x alpha %#x (was L %#x alpha %#x)", opp, kPllOppMHz[opp], l, alpha,
+                oldL & 0xffffu, oldAlpha & 0xffffu);
+    ops.update(p + kPllL, 0xffffu, l, "pll0 L_VAL: the new L (low 16 bits; the calibration value kept)");   // CAL_L above stays
+    ops.wr(p + kPllAlpha, alpha, "pll0 ALPHA_VAL: the new alpha");
+    if (pllLatch()) return true;
+    ops.hw.note("clock: PLL0's latch for OPP %d was not acknowledged or did not lock: the old L %#x alpha %#x latched back", opp,
+                oldL & 0xffffu, oldAlpha & 0xffffu);
+    ops.update(p + kPllL, 0xffffu, oldL, "pll0 L_VAL: the old L back");
+    ops.wr(p + kPllAlpha, oldAlpha, "pll0 ALPHA_VAL: the old alpha back");
+    return pllLatch();
+  }
+  bool pllLatch()
+  {
+    const uint64_t p = kVideoCc + kCcPll0;
+    uint32_t last = 0;
+    ops.set(p, kPllLatchInput, "pll0 MODE: LATCH_INPUT");
+    ops.hw.delayUs(1);   // two reference cycles before the acknowledge is read
+    const bool acked = ops.poll(p, kPllAckLatch, kPllAckLatch, kPllLatchUs, 1, &last);
+    ops.clear(p, kPllLatchInput, "pll0 MODE: LATCH_INPUT cleared");
+    if (!acked) {
+      ops.hw.note("clock: PLL0 MODE %#x has no ACK_LATCH after %u us", last, kPllLatchUs);
+      return false;
+    }
+    if (!ops.poll(p, kPllLockDet, kPllLockDet, kPllLockUs, 1, &last)) {
+      ops.hw.note("clock: PLL0 MODE %#x: LOCK_DET did not come back after the latch", last);
+      return false;
+    }
+    ops.hw.delayUs(kPllSettleUs);   // the output takes 100 us to stabilize
+    return true;
+  }
+
   int onSteps()
   {
     uint32_t last = 0;
@@ -256,6 +365,7 @@ class Power {
     if (!st.railsUp) {
       if (rpmh::railsUp(ops, res, votes)) return fail(kStepRails, kErrRpmh, votes.last.status);
       st.railsUp = true;
+      st.oppRails = 0;   // these are OPP 0's corners
     }
     if (stopHere(kStepRails)) return fail(kStepRails, kErrStopped, 0);
     step(kStepBus, "bus: BCM MM1 on");
@@ -331,13 +441,28 @@ class Power {
         pllDisable();
       }
       if (!pllEnable(&last)) return fail(kStepCtrlClocks, kErrPll, last);
-      // A PLL0 found running keeps its configuration (as in Linux): it must be the 720 MHz one, or the core would run above the
-      // rate the rails are voted for.
+      // A PLL0 found running keeps its configuration (as in Linux): it must be at a rate of the OPP table (PLL0 = OPP x 3), and
+      // that is the operating point the core runs from here, with that OPP's corners voted before the codec's clocks come on;
+      // anything else is refused: there is no corner to vote for it.
       const uint32_t l = ops.rd(p + kPllL) & 0xffffu, alpha = ops.rd(p + kPllAlpha) & 0xffffu;
-      if (l != kPllConfigL || alpha != kPllConfigAlpha) {
-        ops.hw.note("power: PLL0 runs at L %#x alpha %#x (%llu MHz), not Linux's 720 MHz configuration: refused", l, alpha,
-                    (unsigned long long)(pllHz(l, alpha) / 1000000));
+      const int found = pllOppIndex(l, alpha);
+      st.opp = 0;
+      if (found < 0) {
+        ops.hw.note("power: PLL0 runs at L %#x alpha %#x (%llu MHz), not an operating point of the table (PLL0 = OPP x 3): refused",
+                    l, alpha, (unsigned long long)(pllHz(l, alpha) / 1000000));
         return fail(kStepCtrlClocks, kErrPll, l);
+      }
+      if (found > 0) {
+        st.opp = found;
+        if (rpmh::railsOpp(ops, res, votes, found)) {
+          ++st.cornerFailed;
+          ops.hw.note("power: PLL0 already runs at %u MHz (OPP %d) and its corners could not be voted: refused", kPllOppMHz[found],
+                      found);
+          return fail(kStepCtrlClocks, kErrRpmh, votes.last.status);
+        }
+        st.oppRails = found;
+        ops.hw.note("power: PLL0 already runs at %u MHz (OPP %d, %u MHz core): taken as that operating point, its corners voted",
+                    kPllOppMHz[found], found, kOppMHz[found]);
       }
     }
     if (!st.rcg) {
@@ -346,8 +471,8 @@ class Power {
     }
     const uint32_t div = ops.rd(kVideoCc + kCcMvs0Div) & 0xfu;
     if (div != kMvs0DivFor240) {
-      ops.hw.note("power: mvs0 divider %u: the core would run at %u MHz, not the 240 MHz the rails are voted for", div + 1,
-                  720 / (div + 1));
+      ops.hw.note("power: mvs0 divider %u: the core would run at %u MHz, not the /3 the operating points are tabled for", div + 1,
+                  uint32_t(kPllOppMHz[st.opp] / (div + 1)));
       return fail(kStepCtrlClocks, kErrDivider, div);
     }
     if (!st.ctrlFreerun) {
@@ -542,8 +667,9 @@ class Power {
 };
 
 // V1's check of a powered core (the level 1 survey's readout with the gate open): both domains read, the codec powered, words that
-// are not all ones (a bus error's pattern), no firmware (CTRL_STATUS 0), PLL0 locked and the core clock at the 240 MHz OPP. The
-// version word's layout is only inferred for VPU 3.5 (VideoHw.h), so a 0 there is recorded, not refused.
+// are not all ones (a bus error's pattern), no firmware (CTRL_STATUS 0), PLL0 locked and the core clock at an operating point of the
+// table (the 240 MHz one after a cold power-on; another one when PLL0 was found running there). The version word's layout is only
+// inferred for VPU 3.5 (VideoHw.h), so a 0 there is recorded, not refused.
 inline const char *poweredVerdict(const Clocks &c, const Core &r)
 {
   if (!c.controller || !r.controllerRead) return "the controller's gate is closed after the power-on";
@@ -552,7 +678,7 @@ inline const char *poweredVerdict(const Clocks &c, const Core &r)
   if (r.hwVersion == 0xffffffffu || r.powerStatus == 0xffffffffu || r.intrMask == 0xffffffffu)
     return "the core's words read all ones (a bus error?)";
   if (r.ctrlStatus) return "CTRL_STATUS is not 0 (a firmware runs?)";
-  if (!pllLocked(c.pllMode) || oppIndex(mvs0Hz(c)) != 0) return "PLL0 is not locked or the core clock is not 240 MHz";
+  if (!pllLocked(c.pllMode) || oppIndex(mvs0Hz(c)) < 0) return "PLL0 is not locked or the core clock is not at an operating point";
   return nullptr;
 }
 
