@@ -4,7 +4,7 @@
     "package/NativeUfs/NativeUfs.cpp": 6,
     "package/PianoA830/adreno830/NativeAdrenoMemory.cpp": 1,
     "package/PianoCamera/PianoCamera.cpp": 2,
-    "package/PianoDpu/DpuFlip.cpp": 2,
+    "package/PianoDpu/DpuFlip.cpp": 1,
     "package/PianoDwc3/PianoDwc3.cpp": 2,
     "package/PianoIR/PianoIR.cpp": 1,
     "package/PianoPower/PianoAdsp.cpp": 1,
@@ -19,11 +19,6 @@
       "file": "package/PianoVideo/PianoVideo.cpp",
       "contains": "backing.bytes",
       "gap": "G1: the session arena (allocateMixed on main, wireArena on the memory line; the XNU-window part of the daily boot reservation) becomes a scattered lease (video lane); this waiver is removed when that fix lands"
-    },
-    {
-      "file": "package/PianoDpu/DpuFlip.cpp",
-      "contains": "(bytes + 16383)",
-      "gap": "D1: the diagnostic test pattern takes page-size alignment (job impl-mempol-d1-dpu); this waiver is removed when that fix lands"
     }
   ]
 }
