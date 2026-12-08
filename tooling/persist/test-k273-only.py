@@ -140,7 +140,7 @@ def line_273(store=f'native-ufs-root-part=linux_data data-store-lba={STORE_LBA} 
     line, pad = '', 0
     while not line or (long and len(line) < 960):
         extra = ''.join(f'p{i}=0 ' for i in range(pad))
-        line = f'{GENERIC} {DRIVERS if long else "piano-usb=2"} {extra}{store}data-persist=2 droidvm-utc=1700000000 sheng-smp=1 smp=1 armcpu-self-ipi=1'
+        line = f'{GENERIC} {DRIVERS if long else "piano-usb=2"} {extra}{store}data-persist=2 droidvm-utc=1700000000 sheng-smp=1 smp=1'
         pad += 1
     assert len(line) < 1000, len(line)
     return line
@@ -288,17 +288,16 @@ def test_builder(tmp):
     short = json.loads((out / 'esp-short-only.json').read_text()) if rc == 0 else {}
     check(rc == 0 and 'macos-27.3-diag' in short.get('cmdlines', {}) and 'piano-reset-after=240' in short['cmdlines']['macos-27.3-diag'],
           'a short line: the -diag entry is there (reset after 240 s)')
-    legacy_line = line_273(long=False).replace(' smp=1', '').replace(' armcpu-self-ipi=1', '')
+    legacy_line = line_273(long=False).replace(' smp=1', '')
     make_dual(out, 'esp-legacy', legacy_line, inputs)
     rc, log = build(out, 'esp-legacy', '--name', 'esp-legacy-fixed')
     fixed = json.loads((out / 'esp-legacy-fixed.json').read_text()) if rc == 0 else {}
-    check(rc == 0 and fixed.get('cmdlines', {}).get('macos-27.3') == legacy_line + ' smp=1 armcpu-self-ipi=1',
-          f'an otherwise unchanged legacy base gains only smp=1 and armcpu-self-ipi=1 ({log.strip().splitlines()[-1] if log.strip() else ""})')
+    check(rc == 0 and fixed.get('cmdlines', {}).get('macos-27.3') == legacy_line + ' smp=1',
+          f'an otherwise unchanged legacy base gains only smp=1 ({log.strip().splitlines()[-1] if log.strip() else ""})')
     check(all(fixed['cmdlines'][entry].split().count('sheng-smp=1') == 1 and
-              fixed['cmdlines'][entry].split().count('smp=1') == 1 and
-              fixed['cmdlines'][entry].split().count('armcpu-self-ipi=1') == 1
+              fixed['cmdlines'][entry].split().count('smp=1') == 1
               for entry in ('macos-27.3', 'macos-27.3-diag', 'fastboot')),
-          'the carried main, diagnostic and fastboot entries all carry the SMP pair and the self-IPI')
+          'the carried main, diagnostic and fastboot entries all carry the SMP pair')
     for n in ('esp-bad', 'esp-nolba', 'esp-otherlba', 'esp-short', 'esp-short-only'):
         for suffix in ('.img', '.json'):
             (out / (n + suffix)).unlink(missing_ok=True)

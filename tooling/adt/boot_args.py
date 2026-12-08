@@ -43,11 +43,7 @@ LEGACY_MAX = 1023     # BOOT_LINE_LENGTH - 1, k27 0066's kern.bootargs clip
 MERGED_MAX = 4095      # PIANO_BOOT_ARGS_SIZE - 1
 PROP = 'piano-boot-args'
 # ArmCpu 16040839 renamed sheng-smp to smp. Emit both until every older KC is retired.
-# ArmCpu 16040839 and upstream also default the boot-time self-IPI off (gSelfIpi=false); XNU clears SIGPdisabled only when a core takes
-# its first IPI, so without armcpu-self-ipi=1 no core gets IPIs or enters idle. Older ArmCpu parses it as `!= 0` (default on): harmless.
-SELF_IPI_ARG = 'armcpu-self-ipi=1'
-SMP_PAIR = ('sheng-smp=1', 'smp=1')
-SMP_ARGS = (*SMP_PAIR, SELF_IPI_ARG)
+SMP_ARGS = ('sheng-smp=1', 'smp=1')
 # The complete sheng- prefix removals at the current platform pins. A KC carrying the new C string must not
 # receive only the legacy spelling. Optional diagnostic arguments stay optional unless the profile used one.
 RENAMED_PLATFORM_ARGS = (
@@ -95,15 +91,13 @@ def name_of(arg):
 
 
 def with_smp_compatibility(args):
-    """Pair an explicitly enabled old or new ArmCpu SMP argument for cross-KC profiles, and add the boot self-IPI."""
+    """Pair an explicitly enabled old or new ArmCpu SMP argument for cross-KC profiles."""
     args = list(args)
-    old, new = SMP_PAIR
+    old, new = SMP_ARGS
     if old in args and new not in args:
         args.insert(args.index(old) + 1, new)
     elif new in args and old not in args:
         args.insert(args.index(new), old)
-    if (old in args or new in args) and not any(name_of(arg) == name_of(SELF_IPI_ARG) for arg in args):
-        args.insert(max(args.index(arg) for arg in SMP_PAIR if arg in args) + 1, SELF_IPI_ARG)
     return args
 
 
@@ -381,7 +375,7 @@ def check_renamed_args(kc, entries, adt):
     """Refuse a profile that gives a renamed platform argument only its legacy spelling.
 
     KC is the collection path, ENTRIES maps entry names to loader lines, and ADT is the payload ADT bytes.
-    smp=1 and armcpu-self-ipi=1 are mandatory with the renamed ArmCpu (except the intentional cpus=1 control entry). The other
+    smp=1 is mandatory with the renamed ArmCpu (except the intentional cpus=1 control entry). The other
     renamed arguments keep their compiled defaults unless the profile carries the legacy token; then the
     new token must carry the same value. Exact NUL-delimited C strings avoid matching suffixes of old names.
     """
@@ -399,10 +393,6 @@ def check_renamed_args(kc, entries, adt):
         values = {name_of(word): word.split('=', 1)[1] for word in words if '=' in word}
         if values.get('cpus') == '1':
             continue
-        if any(row[3] == 'smp' for row in renamed) and values.get(name_of(SELF_IPI_ARG)) != '1':
-            got = f'armcpu-self-ipi={values[name_of(SELF_IPI_ARG)]}' if name_of(SELF_IPI_ARG) in values else 'no armcpu-self-ipi'
-            failures.append(f'{entry}: KC ArmCpu 16040839 defaults the boot self-IPI off: require {SELF_IPI_ARG} '
-                            f'(else SIGPdisabled is never cleared: no IPIs, no idle); the profile has {got}')
         for component, pin, legacy, current in renamed:
             mandatory = current == 'smp'
             if not mandatory and legacy not in values:
