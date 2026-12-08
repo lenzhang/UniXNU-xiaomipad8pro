@@ -43,6 +43,10 @@ enum {
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8
 };
+/* Every binary built on this header (the kernel collection's PianoA830 and the Turnip KMD) carries this string; tooling/k27/
+ * check-gpu-abi-match.py reads it from both and refuses an image whose pair differs. Not read by any code. Keep the number equal to
+ * NativeAdrenoAbiVersion above (the check refuses a header where they differ). */
+static const char NativeAdrenoAbiMarker[] __attribute__((used)) = "piano-a830-uc-abi=3";
 struct NativeAdrenoAbiParams {
     uint32_t abi_version;
     uint32_t input_bits;          /* GPU VA bits below 2^input_bits */
