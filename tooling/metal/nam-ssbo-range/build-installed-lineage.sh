@@ -5,7 +5,8 @@
 #
 # LINEAGE_TREE is the translator tree the installed NativeAdrenoMetal (sha256 5b611f03...) was built from (tree digest
 # 3918bba5...); it is read, never written. A copy of it in WORK_DIR/translator takes
-# source/bridge-inputs/patches/render-icb-a830-bound-replay-installed.patch (applied with -F 0), the bridge is built by
+# source/bridge-inputs/patches/render-icb-a830-bound-replay-installed.patch and then
+# source/bridge-inputs/patches/kept-token-mutex-drop-installed.patch (each applied with -F 0), the bridge is built by
 # the recipe of build-final7.sh (the one build-final8d.sh ends in) over a scratch copy of bridge-manifest.json whose
 # translator entry names the copy, and source/relink-plugin.sh links the frontend series beside it. Nothing is written
 # into this tree. The result is WORK_DIR/build/{NativeAdrenoMetal,nam-gl-compiler,libnative_metal_bridge.a,SHA256SUMS}.
@@ -23,7 +24,8 @@ repo=$(cd "$scope/../../.." && pwd)
 tree=$(cd "${1:?usage: build-installed-lineage.sh LINEAGE_TREE WORK_DIR}" && pwd)
 mkdir -p "${2:?usage: build-installed-lineage.sh LINEAGE_TREE WORK_DIR}"
 work=$(cd "$2" && pwd)
-patch=$scope/source/bridge-inputs/patches/render-icb-a830-bound-replay-installed.patch
+patches=("$scope/source/bridge-inputs/patches/render-icb-a830-bound-replay-installed.patch"
+         "$scope/source/bridge-inputs/patches/kept-token-mutex-drop-installed.patch")
 helper=$repo/tooling/kernel/build-kernel.py
 file=crates/metal2vulkan-runtime/src/render/executions.rs
 [ -f "$tree/$file" ] || { echo "not a translator tree: $tree" >&2; exit 1; }
@@ -31,12 +33,20 @@ hash_tree() { python3 -B "$helper" --hash-tree "$1"; }
 
 rm -rf "$work/translator"
 cp -Rc "$tree" "$work/translator"
-# /usr/bin/patch backs the file up as .orig even with -V never, over the lineage's own stale backup of the same name
-# (the tree digest covers it): that backup is held aside and put back, so the copy is the lineage tree plus the patch alone.
+# /usr/bin/patch backs each file up as .orig even with -V never, over the lineage's own stale backup of the same name
+# (the tree digest covers it): that backup is held aside and put back, so the copy is the lineage tree plus the patches
+# alone. Each patch changes the one file its header names.
 stale=$work/stale-orig
-[ -f "$work/translator/$file.orig" ] && mv "$work/translator/$file.orig" "$stale"
-LC_ALL=C /usr/bin/patch -f -s -F 0 -V never -r /dev/null -p1 -d "$work/translator" < "$patch"
-if [ -f "$stale" ]; then mv -f "$stale" "$work/translator/$file.orig"; else rm -f "$work/translator/$file.orig"; fi
+hunks=0
+for patch in "${patches[@]}"; do
+    target=$(sed -n '1s|^--- a/||p' "$patch")
+    [ -f "$work/translator/$target" ] || { echo "$patch: no $target in the copy" >&2; exit 1; }
+    rm -f "$stale"
+    [ -f "$work/translator/$target.orig" ] && mv "$work/translator/$target.orig" "$stale"
+    LC_ALL=C /usr/bin/patch -f -s -F 0 -V never -r /dev/null -p1 -d "$work/translator" < "$patch"
+    if [ -f "$stale" ]; then mv -f "$stale" "$work/translator/$target.orig"; else rm -f "$work/translator/$target.orig"; fi
+    hunks=$(( hunks + $(grep -c '^@@' "$patch") ))
+done
 echo "lineage tree $(hash_tree "$tree")"
 echo "patched tree $(hash_tree "$work/translator")"
 
@@ -95,4 +105,4 @@ codesign --verify --strict NativeAdrenoMetal
 shasum -a 256 NativeAdrenoMetal nam-gl-compiler libnative_metal_bridge.a > SHA256SUMS
 cat SHA256SUMS
 codesign -dvvv NativeAdrenoMetal 2>&1 | grep -E '^(CDHash|Signature)='
-echo "installed lineage + $(( $(grep -c '^@@' "$patch") )) hunks: $PWD/NativeAdrenoMetal"
+echo "installed lineage + ${#patches[@]} patches, $hunks hunks: $PWD/NativeAdrenoMetal"
