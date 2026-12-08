@@ -1798,6 +1798,7 @@ struct StrictSim : Sim {
   uint8_t mippsPending = 0;   // charge/mipps2: MiPPS will run on this attach
   uint8_t protocol = 1;
   int hwAicl = -1;            // >= 0: the firmware's AICL status (0x2029 done bit) is read, PIANO_CHG_IN_HW_AICL
+  int skinDc = 300;           // PianoThermal's virtual skin, 0.1 degC (the PPS skin latch: 440 sets it, below 420 releases it)
   // charge/mipps2: the default source advertises the PPS APDO its contract offers (pps9) in its 0x21011 list too: a request may only
   // name an object the list holds (the ladder), so the contract's and the list's offers must agree, as on the tablet
   StrictSim() {cfg.strict_contract = 1; cfg.limit = 1; cfg.hv = 1; pd({{5000, 5000, 3000}, {9000, 9000, 2000}, {3300, 11000, 3000}});}
@@ -1825,7 +1826,7 @@ struct StrictSim : Sim {
       if (!a9) in.pps9_ma = 0;
     }
     in.safety = safe; in.faults = faults;
-    in.valid |= PIANO_CHG_IN_SKIN; in.t_skin_dc = 300;
+    in.valid |= PIANO_CHG_IN_SKIN; in.t_skin_dc = int16_t(skinDc);
     in.mipps_pending = mippsPending;
     if (hwAicl >= 0) {in.valid |= PIANO_CHG_IN_HW_AICL; in.hw_aicl = hwAicl;}
     piano_charge_decide(&cfg, &in, &st, &plan); check();
@@ -2000,6 +2001,38 @@ static void usb_fallback_float()
     CHECK(s.plan.icl_why == PIANO_CHG_ICL_CONN && s.wrote(PIANO_CHG_FV, 4400));
     s.conn1Dc = 450; s.run(4);
     CHECK(s.fv == 4480 && s.plan.icl_why == PIANO_CHG_ICL_RP);
+  }
+  {   // 2026-12-08 (pad2 at 89 % "not charging" on the firmware's 4400, packs 43 C, the virtual skin latched in its 42-44 C band after a
+      // GPU run; every other term of the rule read true): the skin latch no longer gates the plain USB 5 V float. xiaomi_mca.c's float
+      // selection reads the cells' own temperatures only. fv_why names the rule's first false term.
+    StrictSim s;
+    usb(s);
+    s.run(10);
+    CHECK(s.fv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL && s.plan.icl_why == PIANO_CHG_ICL_RP);
+    const uint32_t icl = s.icl;
+    s.skinDc = 440; s.step();
+    CHECK(s.st.pps_skin_hot && s.fv == 4480 && s.plan.fv_mv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    s.skinDc = 430; s.temp(43); s.run(6);   // the dead band: the latch holds; the packs as on pad2
+    CHECK(s.st.pps_skin_hot && s.fv == 4480 && s.plan.fv_mv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL &&
+          s.plan.icl_why == PIANO_CHG_ICL_RP && s.icl == icl && s.plan.charge && s.enable == 1);
+    // the cells at 48 C: the warm float as before (4060); 4480 again below 46 with the latch still set
+    s.temp(48); s.step();
+    CHECK(s.fv == 4060 && s.st.term_hot && s.plan.fv_why == PIANO_CHG_FV_WHY_WARM_FLOAT);
+    s.temp(45); s.run(4);
+    CHECK(s.fv == 4480 && !s.st.term_hot && s.st.pps_skin_hot && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    // the first false term, named: a stale gauge reading (the stop comes next), a connector hold; the latch released below 42 C
+    s.bothGauges = false; s.step();
+    CHECK(s.wrote(PIANO_CHG_FV, 4400) && s.plan.fv_why == PIANO_CHG_FV_WHY_GAUGE_STALE);
+    s.step();
+    CHECK(!s.plan.charge && s.plan.fv_why == PIANO_CHG_FV_WHY_NO_CHARGE);
+    s.bothGauges = true; s.run(12);
+    CHECK(s.fv == 4480 && s.plan.charge && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    s.conn1Dc = 600; s.step();
+    CHECK(s.plan.icl_why == PIANO_CHG_ICL_CONN && s.wrote(PIANO_CHG_FV, 4400) && s.plan.fv_why == PIANO_CHG_FV_WHY_ICL_WHY);
+    s.conn1Dc = 310; s.run(8);
+    CHECK(s.fv == 4480 && s.plan.icl_why == PIANO_CHG_ICL_RP && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL && s.st.pps_skin_hot);
+    s.skinDc = 419; s.step();
+    CHECK(!s.st.pps_skin_hot && s.fv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
   }
   {   // no temperature at all (no pack reading, an implausible 0x202a, no board thermistor): the firmware's 4400, nothing more;
       // a session that never had a temperature writes no float at all
@@ -2829,6 +2862,20 @@ static void testT14NineVolt()
   {   // 9 V 3 A (the 70 W charger's fixed object, RDO 3000): 2500 in, 3500 charge
     StrictSim s; daily(s); at9(s, 3000, 3000);
     CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500 && s.fcc == 4000 && s.plan.icl_why == PIANO_CHG_ICL_9V);
+  }
+  {   // the 9 V PD session keeps the skin latch (2026-12-08; the plain USB 5 V float does not): at 44.0 C the session is withdrawn in
+      // that decision (strict_hv, fallback SAFETY) and no 4480 is planned while the latch holds (fv_why NOT_5V_OR_9V on the PD 5 V
+      // session that follows); 9 V and 4480 again below 42.0 C
+    StrictSim s; daily(s); at9(s, 3000, 3000);
+    CHECK(s.busMv == 9000 && s.fv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
+    s.skinDc = 440; s.step();
+    CHECK(s.st.pps_skin_hot && s.plan.fallback == PIANO_CHG_FALLBACK_SAFETY && s.plan.fv_why != PIANO_CHG_FV_WHY_FULL);
+    s.run(20);
+    CHECK(s.busMv == 5000 && s.fv == 4400 && s.st.pps_skin_hot && s.plan.fv_why == PIANO_CHG_FV_WHY_NOT_5V_OR_9V);
+    s.skinDc = 419;
+    for (unsigned i = 0; i < 80 && s.busMv != 9000; ++i) s.step();
+    s.run(6);
+    CHECK(s.busMv == 9000 && !s.st.pps_skin_hot && s.fv == 4480 && s.plan.fv_why == PIANO_CHG_FV_WHY_FULL);
   }
   {   // 9 V 2 A (an 18 W charger): the object's 2000, independent 3500 mA CC vote
     StrictSim s; daily(s); at9(s, 2000, 2000);

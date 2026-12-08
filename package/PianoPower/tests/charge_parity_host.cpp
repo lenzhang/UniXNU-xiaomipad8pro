@@ -391,6 +391,57 @@ static void usbFiveVoltFloat()
         CHECK(r.written_fv == 4480, "the hold released: the full float, got %u", r.written_fv);
         CHECK(r.st.iterm_set == 0, "no ITERM written");
     }
+    {   // 2026-12-08 (pad2 at 89 % "not charging" on the firmware's 4400, packs 43 C, the virtual skin latched in its 42-44 C band after a
+        // GPU run): the skin latch no longer gates the plain USB 5 V float (xiaomi_mca.c reads the cells' own temperatures only); the
+        // input limit is unchanged; the warm row from 48 C as before; fv_why names the rule's first false term
+        Rig r;
+        strict(r, PIANO_CHG_T_TYPEC);
+        r.settle(4);
+        const uint32_t icl = r.p.icl_ma;
+        const uint8_t icl_why = r.p.icl_why;
+        CHECK(r.written_fv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "before the latch: why %s", piano_charge_fv_why_name(r.p.fv_why));
+        r.in.valid |= PIANO_CHG_IN_SKIN;
+        r.in.t_skin_dc = 440;
+        r.step();
+        CHECK(r.st.pps_skin_hot && r.p.fv_mv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "skin latched: the stock float on 5 V, got %u why %s",
+              r.p.fv_mv, piano_charge_fv_why_name(r.p.fv_why));
+        r.in.t_skin_dc = 430;   // the dead band: held until below 42.0 C
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = r.in.t_ntc_dc = 430;
+        r.settle(4);
+        CHECK(r.st.pps_skin_hot && r.written_fv == 4480 && r.p.fv_mv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL &&
+               r.p.icl_ma == icl && r.p.icl_why == icl_why && r.p.charge, "packs 43 C, the latch held: fv %u why %s icl %u",
+              r.p.fv_mv, piano_charge_fv_why_name(r.p.fv_why), r.p.icl_ma);
+        // the cells at 48 C: the warm float as before (4060); 4480 again below 46 with the latch still set
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = r.in.t_ntc_dc = 485;
+        r.settle(2);
+        CHECK(r.written_fv == 4060 && r.st.term_hot && r.p.fv_why == PIANO_CHG_FV_WHY_WARM_FLOAT, "the cells at 48 C: the warm float, got %u why %s",
+              r.written_fv, piano_charge_fv_why_name(r.p.fv_why));
+        r.in.t_warm_dc = r.in.t_cool_dc = r.in.tbat_c = r.in.t_ntc_dc = 455;
+        r.settle(2);
+        CHECK(r.written_fv == 4480 && !r.st.term_hot && r.st.pps_skin_hot && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "below 46 C: the full float, got %u why %s",
+              r.written_fv, piano_charge_fv_why_name(r.p.fv_why));
+        // the first false term, named: a connector hold (the input limit neither the row nor the Rp current), a stale gauge reading (the
+        // stop, NO_CHARGE, comes next; a pack reading gone is the temperature's too, and the gauge term is read first)
+        r.in.t_conn1_dc = 600;
+        r.settle(2);
+        CHECK(r.written_fv == 4400 && r.p.icl_why == PIANO_CHG_ICL_CONN && r.p.fv_why == PIANO_CHG_FV_WHY_ICL_WHY, "a board hold: why %s",
+              piano_charge_fv_why_name(r.p.fv_why));
+        r.in.t_conn1_dc = 300;
+        r.settle(6);
+        CHECK(r.written_fv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "the hold released: the full float, got %u why %s",
+              r.written_fv, piano_charge_fv_why_name(r.p.fv_why));
+        r.in.valid &= ~PIANO_CHG_IN_GAUGES;
+        r.step();
+        CHECK(r.written_fv == 4400 && r.p.fv_why == PIANO_CHG_FV_WHY_GAUGE_STALE, "stale gauges: why %s", piano_charge_fv_why_name(r.p.fv_why));
+        r.step();
+        CHECK(r.written_fv == 4400 && r.p.fv_why == PIANO_CHG_FV_WHY_NO_CHARGE, "the stale stop: why %s", piano_charge_fv_why_name(r.p.fv_why));
+        r.in.valid |= PIANO_CHG_IN_GAUGES;
+        r.settle(6);
+        r.in.t_skin_dc = 419;
+        r.step();
+        CHECK(!r.st.pps_skin_hot && r.written_fv == 4480 && r.p.fv_why == PIANO_CHG_FV_WHY_FULL, "the latch released below 42 C: got %u why %s",
+              r.written_fv, piano_charge_fv_why_name(r.p.fv_why));
+    }
     {   // a session that starts without a gauge reading or a temperature writes no float at all (the firmware's 4400)
         Rig r;
         strict(r, PIANO_CHG_T_TYPEC);
