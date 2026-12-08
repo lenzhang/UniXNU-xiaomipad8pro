@@ -30,6 +30,26 @@ elif [ -n "${DARWINBOOT:-}" ]; then
   echo "FAIL: DARWINBOOT checkout does not contain $PIN" >&2
   exit 1
 fi
+# The DWC3 global/device register offsets 0006 reads are the driver's own (package/PianoDwc3/Dwc3Regs.h; Linux dwc3 core.h):
+# 0006 once read GSTS at 0xc10c (GRXTHRCFG), so CURMOD was never seen and the host role always answered -1.
+python3 -I - "$D" <<'PY'
+import re, sys, pathlib
+d = pathlib.Path(sys.argv[1])
+regs = (d / 'package/PianoDwc3/Dwc3Regs.h').read_text()
+want = {n: int(v, 16) for n, v in re.findall(r'\b(GCTL|GSTS|DCTL|DSTS)\s*=\s*(0x[0-9a-fA-F]+)', regs)}
+assert set(want) == {'GCTL', 'GSTS', 'DCTL', 'DSTS'}, want
+patch = (d / 'firmware/patches/darwinboot').glob('0006-*.patch')
+text = ''.join(l[1:] for f in patch for l in f.read_text().splitlines(True) if l.startswith('+'))
+role = re.findall(r'ExtraRamUsbRole\(INHERITED_DMA_READ\(EXTRA_DWC3_PAGE \+ (0x[0-9a-f]+)\), INHERITED_DMA_READ\(EXTRA_DWC3_PAGE \+ (0x[0-9a-f]+)\)\)', text)
+assert role, 'no ExtraRamUsbRole read found in 0006'
+for gctl, gsts in role:
+    assert 0xc000 + int(gctl, 16) == want['GCTL'] and 0xc000 + int(gsts, 16) == want['GSTS'], (gctl, gsts, want)
+t = re.search(r'#define GSTS\s+\(EXTRA_DWC3_PAGE \+ (0x[0-9a-f]+)\)', text)
+assert t and 0xc000 + int(t.group(1), 16) == want['GSTS'], 'Test/inherited-dma.c GSTS define'
+for name, off in (('DCTL', '0x704'), ('DSTS', '0x70c')):
+    assert 0xc000 + int(off, 16) == want[name] and ('EXTRA_DWC3_PAGE + %s' % off) in text, name
+print('PASS: 0006 DWC3 offsets = Dwc3Regs.h (GCTL/GSTS %d reads, DCTL, DSTS)' % len(role))
+PY
 W=$(mktemp -d "${TMPDIR:-/tmp}/darwinboot-memory-plan.XXXXXX")
 trap 'rm -rf -- "$W"' EXIT
 if [ "$have_checkout" = 1 ]; then

@@ -1429,7 +1429,7 @@ index 0000000..dee4ed7
 +  default: return 0;
 +  }
 +  if (!INHERITED_DMA_READABLE(EXTRA_DWC3_PAGE, MayMap)) { return 0; }
-+  switch (ExtraRamUsbRole(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x110), INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x10c))) {
++  switch (ExtraRamUsbRole(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x110), INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x118))) {
 +  case EXTRA_USB_DEVICE: break;
 +  case EXTRA_USB_HOST: return 1;
 +  default: return 0;
@@ -1495,9 +1495,9 @@ index 0000000..dee4ed7
 +  case EXTRA_STOPPED:
 +    break;
 +  case EXTRA_RUNNING:
-+    // The global registers answer in every role (GCTL 0xc110, GSTS 0xc10c); the device and the xHCI registers only in theirs.
++    // The global registers answer in every role (GCTL 0xc110, GSTS 0xc118); the device and the xHCI registers only in theirs.
 +    if (!INHERITED_DMA_READABLE(EXTRA_DWC3_PAGE, MayMap)) { return -1; }
-+    switch (ExtraRamUsbRole(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x110), INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x10c))) {
++    switch (ExtraRamUsbRole(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x110), INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x118))) {
 +    case EXTRA_USB_DEVICE:
 +      // DCTL 0xc704, DSTS 0xc70c. Final decides the published list; before ExitBootServices the event buffer is only
 +      // recorded (a firmware ExitBootServices callback may still stop the controller).
@@ -2748,7 +2748,7 @@ index 0000000..f724bb4
 +#define AXI_UFS   (EXTRA_GCC + 0x77018)
 +#define AHB_UFS   (EXTRA_GCC + 0x77024)
 +#define GCTL      (EXTRA_DWC3_PAGE + 0x110)
-+#define GSTS      (EXTRA_DWC3_PAGE + 0x10c)
++#define GSTS      (EXTRA_DWC3_PAGE + 0x118)
 +#define DCTL      (EXTRA_DWC3_PAGE + 0x704)
 +#define DSTS      (EXTRA_DWC3_PAGE + 0x70c)
 +#define GEVNTADR  (EXTRA_DWC3_PAGE + 0x400)
