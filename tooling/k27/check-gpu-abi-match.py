@@ -13,10 +13,12 @@ What it reads
   Turnip   libvulkan_freedreno.dylib: the version(s) its dw_open_connection accepts, read from the code (an arm64 `cmp w8,#N` followed
            by `ccmp w0,#0,#0,ne`: the Query reply's abi_version test), and the marker when present (the two must agree).
   bridge   NativeAdrenoMetal (the plugin executable): the exported `_nmb_piano_purgeable_abi_N` symbol of the v3 Metal runtime
-           (build-metal-bridge.py --piano-purgeable). A v3 Turnip needs it; a v2 one has none.
+           (build-metal-bridge.py --piano-purgeable). A v3 Turnip needs it; a v2 one has none. --allow-old-bridge: a v3 KC and Turnip
+           with a plugin executable that has no v3 runtime is reported (no setPurgeableState reaches the kernel) instead of refused:
+           the minimal-delta bundle that keeps the installed executable and replaces only the Turnip KMD.
   header   --header: NativeAdrenoABI.h's NativeAdrenoAbiVersion enum against its marker string (the source of truth of both).
 
-usage: check-gpu-abi-match.py --kc KC.bin --nam NativeAdrenoMetal.bundle [--header NativeAdrenoABI.h] [--quiet]
+usage: check-gpu-abi-match.py --kc KC.bin --nam NativeAdrenoMetal.bundle [--header NativeAdrenoABI.h] [--allow-old-bridge] [--quiet]
        check-gpu-abi-match.py --kc KC.bin --dylib libvulkan_freedreno.dylib [--exe NativeAdrenoMetal]
        check-gpu-abi-match.py --self-test [--legacy-kc KC --legacy-nam BUNDLE]
 Exit 0 = the pair agrees, 1 = refused (the message names both versions), 2 = a binary could not be read / usage."""
@@ -92,7 +94,7 @@ def header_versions(path):
     return int(enum.group(1)), int(mark.group(1))
 
 
-def check(kc, dylib, exe=None, header=None, log=None):
+def check(kc, dylib, exe=None, header=None, log=None, allow_old_bridge=False):
     """Raise Refused when the pair disagrees. Returns the agreed version. log(line) gets the evidence lines."""
     log = log or (lambda line: None)
     kc_v, kc_how = kc_version(kc)
@@ -115,7 +117,9 @@ def check(kc, dylib, exe=None, header=None, log=None):
     if exe:
         runtimes = bridge_runtime(exe)
         log(f'bridge {exe}: exports purgeable runtime {["_nmb_piano_purgeable_abi_%d" % r for r in runtimes] or "none"}')
-        if kc_v >= 3 and kc_v not in runtimes:
+        if kc_v >= 3 and kc_v not in runtimes and allow_old_bridge:
+            log(f'WARNING: {exe} has no _nmb_piano_purgeable_abi_{kc_v} runtime (allowed): no setPurgeableState reaches the kernel; the Turnip KMD alone speaks v{kc_v}')
+        elif kc_v >= 3 and kc_v not in runtimes:
             raise Refused(f'A830 ABI MISMATCH: ABI v{kc_v} needs the bridge runtime _nmb_piano_purgeable_abi_{kc_v} in {exe} '
                           f'(build-metal-bridge.py --piano-purgeable); it has {runtimes or "none"}')
         if kc_v < 3 and runtimes:
@@ -128,11 +132,11 @@ def bundle_files(bundle):
     return macos / 'libvulkan_freedreno.dylib', macos / 'NativeAdrenoMetal'
 
 
-def run(kc, bundle=None, dylib=None, exe=None, header=None, quiet=False):
+def run(kc, bundle=None, dylib=None, exe=None, header=None, quiet=False, allow_old_bridge=False):
     if bundle:
         dylib, exe = bundle_files(bundle)
     lines = []
-    version = check(kc, dylib, exe, header, lines.append)
+    version = check(kc, dylib, exe, header, lines.append, allow_old_bridge)
     if not quiet:
         print('\n'.join(lines))
     return version, lines
@@ -175,6 +179,7 @@ def self_test(legacy_kc=None, legacy_nam=None):
         expect('unmarked v2 KC vs a v2 Turnip', 'PASS', lambda: check(kc, dylib, exe))
         kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, bridge=None)
         expect('v3 pair without the bridge runtime', 'REFUSE', lambda: check(kc, dylib, exe))
+        expect('v3 pair without the bridge runtime, --allow-old-bridge', 'PASS', lambda: check(kc, dylib, exe, allow_old_bridge=True))
         kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, dylib_marker=2, bridge=3)
         expect('Turnip marker disagrees with its code', 'REFUSE', lambda: check(kc, dylib, exe))
         kc, dylib, exe = synthetic(tmp, kc_marker=2, dylib_imm=3, bridge=3)
@@ -203,6 +208,7 @@ def main(argv=None):
     ap.add_argument('--exe')
     ap.add_argument('--header')
     ap.add_argument('--quiet', action='store_true')
+    ap.add_argument('--allow-old-bridge', action='store_true')
     ap.add_argument('--self-test', action='store_true')
     ap.add_argument('--legacy-kc')
     ap.add_argument('--legacy-nam')
@@ -212,7 +218,7 @@ def main(argv=None):
     if not args.kc or not (args.nam or args.dylib):
         ap.error('--kc and one of --nam / --dylib are required')
     try:
-        version, _ = run(args.kc, args.nam, args.dylib, args.exe, args.header, args.quiet)
+        version, _ = run(args.kc, args.nam, args.dylib, args.exe, args.header, args.quiet, args.allow_old_bridge)
     except Refused as error:
         print(f'check-gpu-abi-match: REFUSED: {error}', file=sys.stderr)
         return 1
