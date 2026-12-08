@@ -1354,6 +1354,126 @@ static void unitIdentityTests(bool quiet)
               "the parser, an enumerated core, the legacy fallback\n");
 }
 
+// A suspended link (DSTS link state 3 or 5) with the device NOT configured (pad2, REA-pad2-dwc3-nohost.md): the host gave up before
+// SET_CONFIGURATION and left its port suspended, nothing on the bus ever stirs, and the only way back is a soft disconnect/connect.
+// (a) after Gadget::kSuspNotConfiguredUs the bounded reconnect runs (soft connect again, counters kept); (b) a CONFIGURED link in U3 (the
+// host's selective suspend) never gets one, nor does a core that is halted or one the caller marks as not its to touch (sleep kept,
+// hand-off); (c) with the host never coming back the attempts back off (gaps of 10 s, 20 s, 40 s, then 60 s) and never exceed kSuspMaxPerMinute in
+// 60 s; (d) the host configuring the device after an attempt counts as recovered and starts the back-off over.
+static void suspendedNotConfigured(unsigned state)
+{
+  const uint64_t kThreshold = G::kSuspNotConfiguredUs;
+  auto fresh = [&](FakeHal &h, G &g) {
+    g.bind(&h, kPorts, kProduct, 0, true);
+    h.regs[DSTS] = DSTS_DEVCTRLHLT;
+    CHECK(g.init() && g.run(10));
+    h.hostReset();
+    h.devEvent(DEVT_CONNECT_DONE);
+    step(g);
+    controlNoData(h, g, setupBytes(0, 5, 7, 0, 0));   // addressed, not configured
+    CHECK(!g.configured() && g.stats.connects);
+  };
+  // (a) threshold, one attempt, counters kept.
+  {
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    const unsigned startcfg = h.count(CMD_DEPSTARTCFG, 0), connects = g.stats.connects, setups = g.stats.setups;
+    h.regs[DSTS] = (h.regs[DSTS] & ~(0xfu << 18)) | (state << 18);
+    step(g);
+    h.now += kThreshold / 2;
+    step(g);
+    CHECK(g.stats.suspReconnects == 0 && h.count(CMD_DEPSTARTCFG, 0) == startcfg);   // not for the first seconds
+    h.now += kThreshold / 2 + 1000;
+    step(g);
+    CHECK(g.stats.suspReconnects == 1 && h.count(CMD_DEPSTARTCFG, 0) == startcfg + 1 && g.stats.suspReconnectFailed == 0);
+    CHECK((h.regs[DCTL] & DCTL_RUN_STOP) && h.eps[0].active && h.trbType(0) == TRBCTL_CONTROL_SETUP && g.stats.address == 0);
+    CHECK(g.stats.connects == connects && g.stats.setups == setups);   // the counters were kept
+    step(g);
+    CHECK(g.stats.suspReconnects == 1);   // not again at once
+  }
+  // (b) never when configured, halted, or the caller says no.
+  {
+    FakeHal h;
+    G g{};
+    g.bind(&h, kPorts, kProduct, 0, true);
+    CHECK(g.init() && g.run(10));
+    attachComposite(h, g);
+    const unsigned startcfg = h.count(CMD_DEPSTARTCFG, 0);
+    h.regs[DSTS] = (h.regs[DSTS] & ~(0xfu << 18)) | (state << 18);
+    for (unsigned i = 0; i < 300; ++i) {   // 5 minutes of a host's selective suspend
+      h.now += 1000000;
+      step(g);
+    }
+    CHECK(g.stats.suspReconnects == 0 && h.count(CMD_DEPSTARTCFG, 0) == startcfg && g.configured());
+  }
+  {
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    const unsigned startcfg = h.count(CMD_DEPSTARTCFG, 0);
+    h.regs[DSTS] = (h.regs[DSTS] & ~(0xfu << 18)) | (state << 18);
+    for (unsigned i = 0; i < 120; ++i) {   // the sleep's kept state, a hand-off: the caller says the controller is not the gadget's
+      h.now += 1000000;
+      while (g.poll()) {}
+      g.tick(false);
+    }
+    CHECK(g.stats.suspReconnects == 0 && h.count(CMD_DEPSTARTCFG, 0) == startcfg);
+    CHECK(g.sleepDisconnect());   // halted core: the quiesce of a system sleep
+    for (unsigned i = 0; i < 120; ++i) {
+      h.now += 1000000;
+      g.tick();
+    }
+    CHECK(g.stats.suspReconnects == 0 && h.count(CMD_DEPSTARTCFG, 0) == startcfg);
+  }
+  // (c) the host never returns: back-off, no storm. (d) then it configures the device: recovered, back-off starts over.
+  {
+    FakeHal h;
+    G g{};
+    fresh(h, g);
+    h.regs[DSTS] = (h.regs[DSTS] & ~(0xfu << 18)) | (state << 18);
+    std::vector<uint64_t> at;
+    const uint64_t t0 = h.now;
+    for (unsigned i = 0; i < 600; ++i) {   // 10 minutes in 1 s steps
+      h.now += 1000000;
+      const unsigned before = g.stats.suspReconnects;
+      step(g);
+      h.regs[DSTS] = (h.regs[DSTS] & ~(0xfu << 18)) | (state << 18);   // the link stays suspended (the model's halt/run leave it)
+      if (g.stats.suspReconnects != before) at.push_back(h.now - t0);
+    }
+    CHECK(at.size() >= 6 && at.size() <= 12);   // 10, 20, 40, then every 60 s: about 10 in 10 minutes
+    for (size_t i = 0; i < at.size(); ++i)
+      for (size_t j = i + 1; j < at.size(); ++j)
+        if (j - i >= G::kSuspMaxPerMinute) CHECK(at[j] - at[i] >= 60000000);   // at most N in any 60 s
+    CHECK(at.size() >= 5 && at[0] >= kThreshold && at[1] - at[0] >= 10000000 && at[2] - at[1] >= 20000000 &&
+          at[3] - at[2] >= 40000000 && at[4] - at[3] >= 60000000);   // the gaps: 10 s (the threshold), 20, 40, then 60 s
+    CHECK(g.stats.suspReconnects == at.size() && g.stats.suspReconnectFailed == 0 && g.stats.suspRecovered == 0);
+    // The host comes back and configures the device.
+    h.regs[DSTS] &= ~(0xfu << 18);
+    h.hostReset();
+    h.devEvent(DEVT_CONNECT_DONE);
+    step(g);
+    controlNoData(h, g, setupBytes(0, 5, 7, 0, 0));
+    controlNoData(h, g, setupBytes(0, 9, 1, 0, 0));
+    controlNoData(h, g, setupBytes(1, 11, 1, 2 * kPorts + 1, 0));
+    step(g);
+    CHECK(g.configured() && g.stats.suspRecovered == 1);
+    // Unconfigured and suspended again: the first attempt comes after the threshold alone (the back-off started over).
+    h.hostReset();
+    h.devEvent(DEVT_CONNECT_DONE);
+    step(g);
+    controlNoData(h, g, setupBytes(0, 5, 7, 0, 0));
+    CHECK(!g.configured());
+    h.now += 2 * G::kSuspBackoffMaxUs;   // clear the per-minute window of the run above
+    h.regs[DSTS] = (h.regs[DSTS] & ~(0xfu << 18)) | (state << 18);
+    const unsigned attempts = g.stats.suspReconnects;
+    step(g);
+    h.now += kThreshold + 1000;
+    step(g);
+    CHECK(g.stats.suspReconnects == attempts + 1);
+  }
+}
+
 int main(int argc, char **argv)
 {
   (void)argv;
@@ -1363,6 +1483,8 @@ int main(int argc, char **argv)
   wedgeScenarios(argc < 2);
   busSuspend(3);
   busSuspend(5);
+  suspendedNotConfigured(3);
+  suspendedNotConfigured(5);
   eventRingRecovery(0);
   eventRingRecovery(Layout::kEventBytes + 4);
   eventRingRecovery(7);
@@ -1373,7 +1495,7 @@ int main(int argc, char **argv)
   ncmStartFailure(1, false);
   ncmStartFailure(2, false);
   ncmStartFailure(1, true);
-  std::puts("Host suspend/resume, event-ring recovery and NCM IN start faults: 14 scenarios");
+  std::puts("Host suspend/resume, suspended-link reconnect, event-ring recovery and NCM IN start faults: 16 scenarios");
   goldenDescriptors();
   unitIdentityTests(argc < 2);
   scenario(2, false, argc < 2);
