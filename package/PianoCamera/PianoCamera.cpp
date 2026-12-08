@@ -49,6 +49,7 @@
 #include "CameraPower.h"
 #include "CameraLiveArbiter.h"
 #include "CameraRing.h"
+#include "CameraLastFrame.h"
 #include "CameraStream.h"
 #include "CameraRpmh.h"
 #include "CameraSurvey.h"
@@ -111,6 +112,10 @@ Plan gPlan;
 
 // Level 5 (the user client, first version: one capture per call; PianoCameraABI.h): the request words under gServeLock, the last
 // capture's description, and memory type 0 (the last capture's RAW10 frame, kRawCap bytes: the rear's 16 MiB frame buffer's worth).
+// The buffer is a lease (CameraLastFrame.h, memory policy C1): none before the first capture, pageable pages from the capture until
+// 30 s idle, kept while a client connection maps it. gServeLock protects gRawMem, gRawBytes and gRawLease; the frame copy
+// (Ops::frameReady) runs on the camera thread between the lease's beginCapture() and endCapture(), when the serve loop, the one
+// owner of the release, cannot run.
 constexpr uint64_t kRawCap = 16ull << 20;
 IOLock *gServeLock;
 bool gRequestPending, gRequestDone, gRequestAbandoned, gServing;
@@ -119,6 +124,7 @@ PianoCameraCaptureArgs gRequest;
 PianoCameraFrameInfo gInfo;
 IOBufferMemoryDescriptor *gRawMem;
 uint8_t *gRawBytes;
+lastframe::Lease gRawLease;
 bool gKeepFrame;      // the next level-3 frameReady copies the frame into gRawMem
 uint64_t gKept;       // the bytes it copied
 uint32_t gCaptures;
@@ -1036,11 +1042,13 @@ class Ops {
     return ns / 1000;
   }
   // Level 5: the stream's last frame (the write master stopped, the buffer invalidated by the statistics) into memory type 0.
+  // No buffer (the lease has none, or the capture's allocation failed): nothing kept, and the capture's info says so.
   void frameReady(const uint8_t *buf, const StreamResult &r)
   {
     const uint64_t n = uint64_t(r.stats.stride) * r.height;
     gKept = 0;
     if (!gKeepFrame || !gRawBytes || !n || n > r.frameBytes || n > kRawCap) return;
+    stackCheck("the last frame's copy into its pageable buffer");   // the copy faults the pages in on this thread's stack
     memcpy(gRawBytes, buf, n);
     gKept = n;
   }
@@ -1257,6 +1265,66 @@ void fillInfo(const StreamResult &r)
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
   i.timeNs = ns;
   snprintf(i.verdict, sizeof i.verdict, "%s", gL3);
+}
+
+// ------------------------------------------------------------------------------------------------------- the last frame's buffer
+// Memory policy C1 (CameraLastFrame.h). The camera thread's serve loop is the one owner of the release: its deadline sleep ends at
+// the lease's deadline and calls rawExpireLocked(). Under gServeLock, except rawAllocate(), which sleeps and publishes under it.
+
+// The idle time of the last frame's buffer, as a mach absolute deadline from now.
+uint64_t rawIdleDeadline()
+{
+  uint64_t deadline = 0;
+  clock_interval_to_deadline(lastframe::kIdleMs, kMillisecondScale, &deadline);
+  return deadline;
+}
+// The capture is over: the buffer, if any, is idle from now.
+void rawEndCaptureLocked() { gRawLease.endCapture(rawIdleDeadline()); }
+
+// The lease's deadline passed. The descriptor to release outside the lock, or null: nothing due, or a connection maps the buffer.
+IOBufferMemoryDescriptor *rawExpireLocked(uint64_t now)
+{
+  const lastframe::Expire e = gRawLease.expire(now);
+  if (e == lastframe::Expire::none) return nullptr;
+  if (e == lastframe::Expire::kept) {
+    note("last frame: the idle time passed after capture %u, buffer kept: %u connection(s) map it", gInfo.sequence, gRawLease.maps());
+    return nullptr;
+  }
+  IOBufferMemoryDescriptor *expired = gRawMem;
+  gRawMem = nullptr;
+  gRawBytes = nullptr;
+  if (gInfo.status == kPianoCameraFrameReady) {   // a frame was in memory 0: it no longer is
+    gInfo.status = kPianoCameraFrameReleased;
+    gInfo.bytes = 0;
+  }
+  note("last frame: released the idle buffer of capture %u (%u lease(s), %u release(s) since boot)", gInfo.sequence, gRawLease.allocations(),
+       gRawLease.releases());
+  return expired;
+}
+
+// The capture whose lease has no buffer allocates it: pageable, scattered, page aligned (an alignment above the page size would ask
+// for one physically contiguous run on this 4 KiB-page kernel) and shared with the client that maps memory type 0. No hardware
+// touches it: the frame is copied in after the write master stopped, so nothing wires the pages and XNU may compress them.
+bool rawAllocate()
+{
+  stackCheck("the last frame's buffer");
+  IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(
+      kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared) | IOOptionBits(kIOMemoryPageable), kRawCap,
+      PAGE_SIZE);
+  uint8_t *bytes = mem ? static_cast<uint8_t *>(mem->getBytesNoCopy()) : nullptr;
+  if (!bytes) {
+    note("level 5: failed step=%s bytes=%llu result=%#x", mem ? "raw-cpu-view" : "raw-alloc", (unsigned long long)kRawCap,
+         kIOReturnNoMemory);
+    if (mem) mem->release();
+    return false;
+  }
+  IOLockLock(gServeLock);
+  gRawMem = mem;
+  gRawBytes = bytes;
+  gRawLease.allocated();
+  IOLockUnlock(gServeLock);
+  note("last frame: leased %llu bytes pageable on demand for capture %u", (unsigned long long)kRawCap, gCaptures + 1);
+  return true;
 }
 
 // ------------------------------------------------------------------------------------------- the sequence's objects, off the stack
@@ -1593,6 +1661,7 @@ bool PianoCamera::sequence(char *verdict, size_t size)
       if (gKeepFrame) {
         IOLockLock(gServeLock);
         gRequestResult = kIOReturnOffline;
+        rawEndCaptureLocked();   // no capture ran: a buffer this request leased is idle from now
         IOLockUnlock(gServeLock);
       }
       IOLockUnlock(gSequenceLock);
@@ -1609,6 +1678,7 @@ bool PianoCamera::sequence(char *verdict, size_t size)
       IOLockLock(gServeLock);
       fillInfo(r);   // after reportStream: the description carries its result line
       if (!r.cleanOff) gHardwareUnsafe = true;
+      rawEndCaptureLocked();   // the frame is kept (or the capture failed): the buffer is idle from now
       IOLockUnlock(gServeLock);
     }
     setProperty("piano-camera-level3", gL3);
@@ -1769,24 +1839,14 @@ void PianoCamera::serveLive(uint32_t sensor)
 
 // Level 5: the camera thread waits for a user client's capture (gRequest), runs it as a level-3 sequence with the request's sensor,
 // pattern and exposure loop (one frame after the loop), keeps the frame in memory type 0 and its description in gInfo, and is idle
-// (everything powered down) between captures.
+// (everything powered down) between captures. The last frame's buffer comes with the capture that needs it and goes back when it
+// is idle (CameraLastFrame.h): nothing is held while the camera is unused.
 void PianoCamera::serve()
 {
-  gRawMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared),
-                                                     kRawCap, 1);
-  gRawBytes = gRawMem ? static_cast<uint8_t *>(gRawMem->getBytesNoCopy()) : nullptr;
   memset(&gInfo, 0, sizeof gInfo);
   gInfo.version = kPianoCameraABIVersion;
-  gInfo.status = 1;
+  gInfo.status = kPianoCameraNoCapture;
   gInfo.level = 5;
-  if (!gRawBytes) {
-    note("level 5: failed step=%s bytes=%llu result=%#x", gRawMem ? "raw-cpu-view" : "raw-alloc",
-         (unsigned long long)kRawCap, kIOReturnNoMemory);
-    if (gRawMem) gRawMem->release();
-    gRawMem = nullptr;
-    stage(-7, "level 5: no memory for the frame (16 MiB); no user client");
-    return;
-  }
   IOLockLock(gServeLock);
   gServing = true;
   IOLockUnlock(gServeLock);
@@ -1796,11 +1856,19 @@ void PianoCamera::serve()
   for (;;) {
     IOLockLock(gServeLock);
     while ((!gRequestPending || gRequestDone) && !gLiveRing.active) {
-      const uint64_t deadline = ops.dmaLease.deadline();
+      // The idle deadline sleep: the earlier of the frame backing's lease (ops.dmaLease, the memory line's WP6) and the last
+      // frame buffer's (gRawLease, CameraLastFrame.h). Its timeout runs both reaps, each nothing when its own lease is not due;
+      // the lock is dropped for the releases.
+      const uint64_t dmaDeadline = ops.dmaLease.deadline();
+      const uint64_t rawDeadline = gRawLease.deadline();
+      const uint64_t deadline = dmaDeadline && rawDeadline ? (dmaDeadline < rawDeadline ? dmaDeadline : rawDeadline)
+                                                           : dmaDeadline ? dmaDeadline : rawDeadline;
       if (!deadline) {
         IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
       } else if (IOLockSleepDeadline(gServeLock, &gRequestPending, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+        IOBufferMemoryDescriptor *expired = rawExpireLocked(mach_absolute_time());
         IOLockUnlock(gServeLock);
+        if (expired) expired->release();
         ops.reapDma(mach_absolute_time());
         IOLockLock(gServeLock);
       }
@@ -1812,9 +1880,20 @@ void PianoCamera::serve()
       continue;
     }
     const PianoCameraCaptureArgs q = gRequest;
+    const bool allocate = gRawLease.beginCapture();   // the first capture, or the first after the buffer went back
     IOLockUnlock(gServeLock);
     note("level 5: capture %u: the %s, %s, exposure loop %s (target %u)", gCaptures + 1, q.sensor == kPianoCameraFront ? "front" : "rear",
          q.pattern ? "colour bars" : "the scene", q.ae ? "on" : "off", q.aeTarget ? q.aeTarget : gArgs.aeTarget);
+    if (allocate && !rawAllocate()) {   // the capture fails before any hardware is powered; a later capture tries again
+      IOLockLock(gServeLock);
+      rawEndCaptureLocked();
+      gRequestResult = kIOReturnNoMemory;
+      gRequestDone = true;
+      if (gRequestAbandoned) gRequestPending = false;
+      IOLockWakeup(gServeLock, &gRequestDone, false);
+      IOLockUnlock(gServeLock);
+      continue;
+    }
     const Args saved = gArgs;
     gArgs.level = 3;
     gArgs.sensor = q.sensor == kPianoCameraFront ? 2 : 1;
@@ -1857,6 +1936,7 @@ class PianoCameraUserClient : public IOUserClient {
   IOBufferMemoryDescriptor *ring_ = nullptr;
   uint64_t token_ = 0;
   bool admin_ = false, closed_ = false;
+  bool rawMapped_ = false;   // this connection was handed memory type 0: it keeps the last frame's buffer until free()
 
  public:
   IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *dispatch, OSObject *target,
@@ -1904,6 +1984,13 @@ IOReturn PianoCameraUserClient::clientClose()
 void PianoCameraUserClient::free()
 {
   if (ring_) ring_->release();
+  if (rawMapped_ && gServeLock) {   // the connection is gone: the buffer may go back now, and the serve loop looks again
+    rawMapped_ = false;
+    IOLockLock(gServeLock);
+    gRawLease.unmapped(mach_absolute_time());
+    IOLockWakeup(gServeLock, &gRequestPending, false);
+    IOLockUnlock(gServeLock);
+  }
   IOUserClient::free();
 }
 
@@ -2184,7 +2271,15 @@ IOReturn PianoCameraUserClient::clientMemoryForType(UInt32 type, IOOptionBits *o
   IOBufferMemoryDescriptor *buffer = nullptr;
   if (!closed_) {
     if (type == kPianoCameraMemoryRing) buffer = ring_;
-    if (type == kPianoCameraMemoryRaw && admin_ && gServing) buffer = gRawMem;
+    // The last frame's buffer, when the lease has one (CameraLastFrame.h): the connection keeps it from its first mapping until
+    // it is gone (IOConnectUnmapMemory64 gives no call back), so memory 0 of a live connection never changes under a client.
+    if (type == kPianoCameraMemoryRaw && admin_ && gServing && gRawMem) {
+      buffer = gRawMem;
+      if (!rawMapped_) {
+        rawMapped_ = true;
+        gRawLease.mapped();
+      }
+    }
   }
   if (buffer) buffer->retain();
   IOLockUnlock(gServeLock);

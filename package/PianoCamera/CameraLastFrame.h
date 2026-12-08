@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The ABI 1 last frame's buffer (memory type 0, 16 MiB) as a lease of the system's memory: POLICY-system-memory.md
-// (private/host-checks/20261207-memory) rule 2.1 M3 and gap C1. Before: the buffer was taken when the camera thread started and
+// The ABI 1 last frame's buffer (memory type 0, 16 MiB) as a lease of the system's memory: the system memory policy
+// (POLICY-system-memory.md) rule 2.1 M3 and gap C1. Before: the buffer was taken when the camera thread started and
 // held for the boot, 16 MiB of wired memory with the camera unused. Now:
 //
 //   before the first capture   no buffer. Info says status 1 (no capture yet); memory type 0 answers kIOReturnBadArgument.

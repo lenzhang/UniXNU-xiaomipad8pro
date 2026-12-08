@@ -557,7 +557,11 @@ captures. The ABI is `package/PianoCamera/PianoCameraABI.h` (C): `kPianoCameraCa
 timeout) runs one level-3 sequence on the camera thread (the sensor up, the exposure loop, one frame after it, everything down
 again: a few seconds; one capture at a time) and answers with `PianoCameraFrameInfo` (size, stride, Bayer order, black level,
 exposure, gain, the loop's verdict, means, the result line); memory type 0 (`IOConnectMapMemory64`, read-only) is the last frame,
-RAW10 MIPI-packed, kept in a 16 MiB `kIOMemoryKernelUserShared` buffer by `Ops::frameReady` after the write master stopped.
+RAW10 MIPI-packed, copied by `Ops::frameReady` after the write master stopped into a 16 MiB `kIOMemoryKernelUserShared` buffer
+that is a lease (`CameraLastFrame.h`, the system memory policy's gap C1): none before the first capture; allocated at the capture
+that needs it as pageable, scattered, page-aligned memory; released 30 s after the last capture unless a connection still maps
+it (a connection keeps it from its first mapping until it closes); a new one at the next capture. After a release `status` is 3
+(`kPianoCameraFrameReleased`, `bytes` 0) and the mapping fails with `kIOReturnBadArgument` until the next capture.
 `kPianoCameraInfo` reads the last description. An administrator only in this version (`clientHasPrivilege`). The software ISP's
 first version is `package/PianoCamera/CameraIsp.h` (C, host-tested): quads (one RGB pixel per 2x2), `scale` x `scale` of them
 averaged, the black level, grey-world balance, a digital gain to the 99th percentile, the sRGB curve. Its first client,
