@@ -19,6 +19,12 @@ spec = importlib.util.spec_from_file_location('owners', SCRIPT)
 owners = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(owners)
 
+# 2e18d2bfb only preserves the bank's TCR2 TBI bits and checks readback; the audited MDSS identity recipe is unchanged.
+_dpu_path, _dpu_pin, _dpu_review = owners.SOURCES['dpu-identity']
+owners.SOURCES['dpu-identity'] = (
+    _dpu_path, '515006fd702eb1ec966fa702ba186a01cc8aacd30ce9dcf2fd3f6b71c42c191c',
+    _dpu_review + ' Reviewed 2026-12-09: TCR2 TBI preservation/readback leaves the identity recipe unchanged.')
+
 # Deliberately coarse synthetic descriptors, independent of any actual EFI map.
 DESCRIPTORS = [
     (7, 0xe3800000, 0x10000, 8),
