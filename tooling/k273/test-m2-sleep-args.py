@@ -184,10 +184,21 @@ class M2SleepArgs(unittest.TestCase):
         base_names = {boot_args.name_of(x): x for x in self.base}
         for token in self.base:
             name = boot_args.name_of(token)
-            if name in self.drop or name in {'piano-sleep-state', boot_args.PROP}:
+            if name in self.drop or name in m2.RETIRED or name in {'piano-sleep-state', boot_args.PROP}:
                 continue
             self.assertEqual(self.names.get(name), [token.partition('=')[2]],
                              f'daily token {token} regressed')
+
+    def test_retired_tokens_leave_by_name(self):
+        """IMPL-WP8: vm_compression_limit, the compressor pool's 6 GiB pin, is not pruned (its reader exists: the kernel's
+        vm_compressor.c) but leaves the profile as a named retirement; the record says so, and the governed file has no row
+        that would claim the drop is value-neutral."""
+        self.assertEqual(m2.RETIRED, {'vm_compression_limit'})
+        self.assertEqual(self.record['retired'], ['vm_compression_limit'], 'the pin was on the base line and is recorded')
+        self.assertNotIn('vm_compression_limit', self.names, 'no vm_compression_limit on the M2 line')
+        self.assertNotIn('vm_compression_limit', self.drop, 'a retirement is not a prune')
+        governed = m2.governed_names()
+        self.assertFalse(m2.RETIRED & governed, f'the governed file still has a row for {m2.RETIRED & governed}')
 
     def test_daily_gate_required(self):
         # mirrors daily-gate defaults.json profile_required / profile_min / profile_forbidden_names_nonzero

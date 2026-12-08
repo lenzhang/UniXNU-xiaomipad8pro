@@ -38,8 +38,6 @@ piano-gpu
 piano-gpu-boost
 piano-gpu-hang-ms
 piano-gpu-idle
-piano-gpu-mem
-piano-gpu-user-vm
 piano-gpu-wire-workers
 piano-input
 piano-ir

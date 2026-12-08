@@ -37,6 +37,11 @@ frame copies), piano-backlight-android's PianoSensors reader defaults it to 0 (P
 consumes the same list: build-k273-esp.py --drop-args-file tooling/k27/args-governed-defaults.py --drop-arg
 <each KEEP> --arg <each stage-2 token>.
 
+Retired (IMPL-WP8, the on-demand memory line): vm_compression_limit, the compressor pool's 6 GiB pin, leaves the profile by
+name, not by the prune. It is a change of value: k27 0137 sizes the pool from the memory the kernel manages when the argument
+is absent (6144/13308 of it, at least 2 GiB: the same 6 GiB on the 16 GB unit's 13308 MiB window), and the unified line
+manages more. build-k273-esp.py drops the token from every entry the same way; an explicit --arg pins it again.
+
 KEEP (runtime pins that stay on the line):
   piano-gpu-fullopp=1, piano-cpufreq-fullopp=1                 the daily gate's fullopp (DEFAULTS-0545)
   piano-gpu-skin-table=1, piano-power-hv=1, pdo-mca/hv-order/
@@ -129,6 +134,14 @@ BASE_TAIL = (
 STAGE2 = ('piano-sleep-state=3', 'piano-sleep-rpmh=1', 'piano-llcc-island-live=1', 'piano-gpu-suspend=1',
           'piano-gpu-sleep-ddr=1', 'piano-wcn-sleep-release=1', 'piano-sleep-usb=0', 'piano-dark-idle=15',
           'piano-sleep-sched=1')
+
+# Tokens that leave the profile because their reader's default is now the design's choice. Unlike the prune this is a
+# change of value, not a value-neutral drop (IMPL-WP8): the record names them under 'retired'.
+RETIRED = {
+    # The compressor pool's 6 GiB pin: k27 0137 sizes the pool from the memory the kernel manages when no such argument is
+    # present (6144/13308 of it, at least 2 GiB), so one line serves every capacity. The governed file has no row for it.
+    'vm_compression_limit',
+}
 
 # The runtime pins the prune never drops (see the module docstring); piano-sleep-state is here so the
 # governed-defaults file (whose row still pins the old installed value 1) never eats the stage-2 edit.
@@ -240,7 +253,8 @@ def build():
         raise SystemExit(f'a stage-2 token is itself governed (the prune would fight the edit): {sorted(missing)}')
 
     kept = [x for x in base if name_of(x) not in drop and name_of(x) not in set(stage2_names)
-            and name_of(x) != boot_args.PROP]
+            and name_of(x) != boot_args.PROP and name_of(x) not in RETIRED]
+    retired = sorted(RETIRED & set(names))
     line = ' '.join(kept + list(STAGE2))
     words = line.split()
     names = [name_of(x) for x in words]
@@ -265,7 +279,7 @@ def build():
                  'line_bytes': len(BASE_LINE.encode()), 'tail_bytes': len(BASE_TAIL.encode()),
                  'merged_bytes': len(base_merged.encode()), 'tokens': len(base)},
         'stage2': list(STAGE2),
-        'drop': drop, 'keep_pins': sorted(KEEP),
+        'drop': drop, 'retired': retired, 'keep_pins': sorted(KEEP),
         'line_bytes': len(loader.encode()), 'tail_bytes': len(tail_text.encode()), 'merged_bytes': merged_bytes,
         'tokens': len(words),
         'budgets': {'merged_max': boot_args.MERGED_MAX, 'target': 3900,
