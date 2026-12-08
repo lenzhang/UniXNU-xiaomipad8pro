@@ -88,8 +88,8 @@ static void testDrainDuringDispatch()
     while (!source->dispatching) std::this_thread::yield();   // the rendezvous: the handler holds the gate inside the trigger
     disarmStarted = true;
     disarmEntry(table, source, &gate);                    // the drain: waits for the trigger to return
+    firedAfterDrain = source->fired.load();             // before disarmDone: the main thread reads it once disarmDone is seen
     disarmDone = true;
-    firedAfterDrain = source->fired.load();
     source->disable();
     source->removeEventSource();
     source->release();                                    // after the drain: no dispatch is in flight
