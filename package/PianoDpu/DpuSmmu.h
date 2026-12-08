@@ -50,7 +50,11 @@ constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6
 // FSR: TF 1, AFF 2, PF 3, EF 4, TLBMCF 5, TLBLKF 6, ASF 7, UUT 8, SS 30 (a stalled transaction), MULTI 31; write one to clear.
 constexpr uint32_t kFsrFaults = 0xc00001feu, kFsrSs = 1u << 30;
 // TCR (VA64): T0SZ 5:0, IRGN0 9:8, ORGN0 11:10, SH0 13:12, TG0 15:14 (0 = 4 KiB), EPD1 23; for stage 2 also SL0 7:6, PS 18:16.
-// TCR2 (stage 1): PASize 2:0, SEP 17:15 (7: the sign extension comes from the upstream bus).
+// TCR2 (stage 1): PASize 2:0, SEP 17:15 (7: the sign extension comes from the upstream bus), TBI 6:5 (top byte ignore, one bit a
+// TTBR: IHI 0062's CB_TCR2, the MMU-500 layout). The pads' bank 2 has both TBI bits set as found and keeps them through our write
+// (the bank or the hypervisor: r5u9n on pad1 read 0x60 back as 0x38061 against our 0x38001, and the cursor route refused 100 %),
+// so they are kept rather than fought: our IOVAs are 32-bit (T0SZ 32) and the top byte never takes part in a lookup.
+constexpr uint32_t kTcr2Tbi = 3u << 5;
 constexpr uint32_t kT0sz = 32;                                   // 32-bit IOVA: the walk starts at level 1
 constexpr uint32_t kTcrS1 = kT0sz | 1u << 23;                    // non-cacheable non-shareable walks, 4 KiB, no TTBR1
 constexpr uint32_t tcrS2(unsigned ps) { return kT0sz | 1u << 6 /* SL0: level 1 */ | uint32_t(ps) << 16; }
@@ -270,13 +274,20 @@ inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tabl
   w.ttbr0hi = uint32_t(tablePa >> 32) | (p.stage == Stage::s1 ? found.ttbr0hi & 0xffff0000u : 0);   // stage 1 keeps its ASID
   if (p.stage == Stage::s1) {
     w.tcr = kTcrS1;
-    w.tcr2 = tcr2S1(p.pasize);
+    w.tcr2 = tcr2S1(p.pasize) | (found.tcr2 & kTcr2Tbi);
     w.mair0 = kMair0Nc;   // attributes 1-3 (unused by our descriptors) and MAIR1 as found: not written
   } else {
     w.tcr = tcrS2(p.pasize);
   }
   w.sctlr = (found.sctlr & ~kSctlrCfcfg) | kSctlrM | kSctlrCfre | kSctlrCfie;
   return w;
+}
+
+// The bank exactly as wantRegs has it, every register compared: the DP path's ownership check (dpBankOwned) of what it reads back.
+inline bool bankMatches(const BankRegs &live, const BankRegs &want)
+{
+  return live.ttbr0lo == want.ttbr0lo && live.ttbr0hi == want.ttbr0hi && live.sctlr == want.sctlr && live.tcr == want.tcr &&
+         live.tcr2 == want.tcr2 && live.mair0 == want.mair0 && live.mair1 == want.mair1;
 }
 
 // ---------------------------------------------------------------------------------------------------- TLB and the bank
@@ -373,6 +384,7 @@ EnableResult enableBank(const BankPlan &p, const BankRegs &found, uint64_t table
   if (p.stage == Stage::s1) {
     io.wr(cb + kTcr2, want.tcr2);
     io.wr(cb + kMair0, want.mair0);
+    if (io.rd(cb + kTcr2) != want.tcr2) return fail("the bank ignores our writes (TCR2 readback)");
   }
   io.wr(cb + kTcr, want.tcr);
   if (io.rd(cb + kTtbr0Lo) != want.ttbr0lo || io.rd(cb + kTtbr0Hi) != want.ttbr0hi || io.rd(cb + kTcr) != want.tcr)

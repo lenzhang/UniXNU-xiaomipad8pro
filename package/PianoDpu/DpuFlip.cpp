@@ -768,9 +768,7 @@ bool dpBankOwned(DpSmmuIo &io)
   if (!dpBankFormatMatches(plan, io)) return false;
   const auto expected = smmu::wantRegs(plan, gFlipper.found, gFlipper.tables.pa);
   const auto live = smmu::readBank(io, plan.cb);
-  return live.ttbr0lo == expected.ttbr0lo && live.ttbr0hi == expected.ttbr0hi && live.sctlr == expected.sctlr &&
-         live.tcr == expected.tcr && live.tcr2 == expected.tcr2 && live.mair0 == expected.mair0 &&
-         live.mair1 == expected.mair1;
+  return smmu::bankMatches(live, expected);
 }
 
 bool dpBankHealthy(DpSmmuIo &io)

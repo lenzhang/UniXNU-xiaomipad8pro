@@ -79,6 +79,8 @@ struct SmmuModel {
   unsigned pages = 128, bank = 2;
   unsigned syncBusy = 2, syncLeft = 0;
   bool syncStuck = false, ignoreTtbr = false, ignoreSctlrM = false, walkFromLevel0 = false;
+  bool ignoreTcr2 = false;
+  uint32_t tbiKeep = 0;              // ORed into every TCR2 write: the pads' bank keeps its TBI bits (TCR2 0x60 as found)
   unsigned faultAfter = 0;            // > 0: the n-th translation from now on faults
   unsigned translations = 0;
   uint32_t cb() const { return (pages + bank) * 4096; }
@@ -133,7 +135,9 @@ struct SmmuModel {
       return;
     }
     if (ignoreTtbr && (off == cb() + sm::kTtbr0Lo || off == cb() + sm::kTtbr0Hi)) return;
+    if (ignoreTcr2 && off == cb() + sm::kTcr2) return;
     if (ignoreSctlrM && off == cb() + sm::kSctlr) v &= ~1u;
+    if (off == cb() + sm::kTcr2) v |= tbiKeep;
     regs[off] = v;
   }
   bool onlyBankWrites() const
@@ -2484,6 +2488,77 @@ static void testCursorRefusals()
   std::puts("PianoDpu DMA4: 14 refusals leave no cursor staged");
 }
 
+// The pads' bank 2 as r5u9n found it on pad1 (2026-12-08 09:17): TCR2 0x60 (TBI0/TBI1) read back 0x38061 after our write of 0x38001 (the
+// bank keeps its TBI bits), so the cursor route, comparing TCR2 exactly against wantRegs, refused every request ("smmu-tcr2: read 00038061
+// expected 00038001"). wantRegs keeps the found TBI bits, the enable reads TCR2 back, and the route and the DP path's compare
+// (dpBankOwned: bankMatches) read the same words.
+static void testTcr2Tbi()
+{
+  using C = PianoDpuRouteCheck;
+  const uint32_t liveIdr2 = 0x00001015;   // OAS 36 bits: PASize 1, the 0x38001 of the live TCR2
+  {   // wantRegs: PASize and SEP ours, the TBI bits the bank's, nothing else of its word; stage 2: TCR2 not ours, as found
+    sm::BankPlan p;
+    p.stage = sm::Stage::s1;
+    p.pasize = 1;
+    sm::BankRegs found{0xe0, 0x60, 0x12345000, 0x00030000, 0x80000000, 0xff44, 0};
+    CHECK(sm::wantRegs(p, found, 0x8c1000000ull).tcr2 == 0x00038061u);   // the live case
+    found.tcr2 = 0;
+    CHECK(sm::wantRegs(p, found, 0x8c1000000ull).tcr2 == 0x00038001u);
+    found.tcr2 = 0x0003a0e1;   // a boot loader's PASize and SEP and another bit: only TBI survives
+    CHECK(sm::wantRegs(p, found, 0x8c1000000ull).tcr2 == 0x00038061u);
+    p.stage = sm::Stage::s2;
+    CHECK(sm::wantRegs(p, found, 0x8c1000000ull).tcr2 == 0x0003a0e1);
+  }
+  {   // the device keeps TBI through our write: the enable's readback, the route and the DP compare all read 0x38061
+    Rig r;
+    r.smmu.regs[0x28] = liveIdr2;
+    r.smmu.regs[r.smmu.cb() + sm::kTcr2] = 0x60;
+    r.smmu.tbiKeep = 0x60;
+    r.m = surveySmmu(2, [&](uint32_t off) { return r.smmu.rd(off); });
+    CHECK(readyCursor(r, true));
+    const uint32_t cb = r.smmu.cb();
+    CHECK(r.f.smmuOn && r.f.plan.pasize == 1 && r.smmu.rd(cb + sm::kTcr2) == 0x38061);
+    CHECK(r.hw.said("as found: sctlr 000000e0 tcr 80000000 tcr2 00000060") && r.hw.said("tcr2 00038061 ttbr0 00030008"));
+    overlay::RouteRefusal why;
+    CHECK(r.f.cursorRoute(&why) && why.check == C::none && r.f.routeRefused[unsigned(C::smmuTcr2)].count == 0);
+    Io io{r.smmu, &r.hw};
+    const sm::BankRegs expected = sm::wantRegs(r.f.plan, r.f.found, r.f.tables.pa), live = sm::readBank(io, cb);
+    CHECK(expected.tcr2 == 0x38061 && live.tcr2 == 0x38061 && sm::bankMatches(live, expected));
+    sm::BankRegs old = expected;   // the r5u9n write, without the TBI bits: the DP path would never own the bank either
+    old.tcr2 = sm::tcr2S1(r.f.plan.pasize);
+    CHECK(!sm::bankMatches(live, old) && old.tcr2 == 0x38001);
+    r.dpu.regs[kMdp + kCtlBase + kCtlWbActive] = 1;   // any other refused check still names itself
+    CHECK(!r.f.cursorRoute(&why) && why.check == C::ctlWb);
+    r.dpu.regs[kMdp + kCtlBase + kCtlWbActive] = 0;
+    FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
+    auto show = cursorReq(&glyph, 1560);
+    CHECK(r.f.requestCursor(show) == PianoDpuCursorResult::shown && !show.routeReason);
+    checkCursorStage(r, true);
+    CHECK(r.f.cursorRoute(&why) && r.f.clearCursor());
+    r.f.revert("model done");
+    CHECK(!glyph.refs && !r.hw.liveCookies);
+  }
+  {   // a TBI bit the bank did not have as found, or a TCR2 write it ignores: the enable refuses by name and the bank is back as found
+    for (unsigned kind = 0; kind < 2; ++kind) {
+      Rig r;
+      r.smmu.regs[0x28] = liveIdr2;
+      r.smmu.regs[r.smmu.cb() + sm::kTcr2] = kind == 1 ? 0x60 : 0;
+      r.smmu.tbiKeep = kind == 1 ? 0 : 0x60;
+      r.smmu.ignoreTcr2 = kind == 1;
+      r.m = surveySmmu(2, [&](uint32_t off) { return r.smmu.rd(off); });
+      const uint32_t cb = r.smmu.cb(), before = r.smmu.rd(cb + sm::kTcr2);
+      Io io{r.smmu, &r.hw};
+      const sm::BankPlan p = sm::planBank(r.m, r.smmu.rd(0x20), r.smmu.rd(0x28), false);
+      uint64_t *cpu = nullptr, pa = 0;
+      r.hw.allocTables(&cpu, &pa);
+      const sm::EnableResult e = sm::enableBank(p, sm::readBank(io, p.cb), pa, 50000, io);
+      CHECK(!e.ok && std::strstr(e.why, "(TCR2 readback)") && e.restored);
+      CHECK(!(r.smmu.rd(cb) & 1u) && r.smmu.rd(cb + sm::kTcr2) == (before | r.smmu.tbiKeep));
+    }
+  }
+  std::puts("PianoDpu B1b: TCR2 keeps the bank's TBI bits (pad1 r5u9n: 0x60 -> 0x38061), the enable reads it back");
+}
+
 // The cursor plane's route names its first failing check (private ROOT-CAUSE-cursor.md: both pads refused every cursor request
 // and the check inside the route was never named): the firmware's own words are taken, every other word is refused with the
 // check, the side and the stage and the two words, and a refused request carries the reason for NativeGopDisplay's line.
@@ -2819,6 +2894,7 @@ int main(int argc, char **argv)
   testCursorGeometry();
   testCursorFrameOrder();
   testCursorRefusals();
+  testTcr2Tbi();
   testCursorRouteReasons();
   testCursorDpLease();
   testCursorLifecycle();
