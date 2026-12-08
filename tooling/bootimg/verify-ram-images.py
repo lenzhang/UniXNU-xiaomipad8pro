@@ -8,7 +8,9 @@ command line and id; the id is recomputed; the kernel field is BootShim (ARM64 L
 boot DTB; the v2 dtb section is the boot DTB; the ramdisk is a FAT volume whose files
 are listed and, for the macOS image, hashed against the inputs, with the boot addon and the ADT's GpuAddon slot present
 together or not at all and every addon entry matching its pin in the payload's collection or the recorded sensor pack
-(docs/kc-space.md); an AVB footer,
+(docs/kc-space.md); a pool-only line (native-ufs-pool-only: the installed pool layout, whose root lives in the resumed
+store) must be one native-ufs-pool-only=1 with one data-persist=2, or it is a FAIL row (any other line never reaches
+launchd: NativeUfs.cpp:4427, NativeRamBlock.cpp:499); an AVB footer,
 when present, is shown and verified with the public key. Prints a log; exits 1 on any failure.
 """
 import argparse
@@ -187,6 +189,16 @@ def store_arguments(args):
     return settings
 
 
+POOL_ONLY = 'native-ufs-pool-only'
+
+
+def pool_only_words(args):
+    """The native-ufs-pool-only occurrences of a kernel argument line that make NativeUfs take it as pool-only: any but a single
+    =0 (build-ram-images.py pool_only_line, NativeUfs.cpp:4422-4429). [] for a non-pool line."""
+    words = [word for word in args.split() if word.split('=', 1)[0] == POOL_ONLY]
+    return [] if words in ([], [POOL_ONLY + '=0']) else words
+
+
 def check_store(settings, store, warm, has_guard):
     mode = int(settings.get('data-persist', '0'))
     if store is not None:
@@ -242,6 +254,15 @@ def check_entries(config, macos, adt, ramdisk, info, kc_name):
         print(f'    boot-args ({status}): {merged}')
         check(status in ('appended', 'none', 'off'), 'ADT boot arguments resolve')
         settings = store_arguments(merged)
+        # Pool-only (the installed pool layout: the root lives in the resumed store, package/NativeUfs NativeUfs.cpp:4427,
+        # package/NativeRamBlock NativeRamBlock.cpp:499): any other line has no root and no Data disk on the tablet, XNU waits for
+        # the root's IOMedia until the reset and launchd never runs (pad1 2026-12-08: every RAM image of that day).
+        pool = pool_only_words(merged)
+        if pool:
+            check(pool == [POOL_ONLY + '=1'] and settings.get('data-persist') == '2',
+                  f'pool-only boots only with one {POOL_ONLY}=1 and one data-persist=2 (this entry: {" ".join(pool)}, data-persist='
+                  f'{settings.get("data-persist", "absent")}; NativeUfs.cpp:4427 refuses the line and NativeRamBlock.cpp:499 the disk: '
+                  'no root, launchd never runs)')
         if settings.get('data-persist') == '2' and has_guard is None:
             has_guard = b'data-store-replace' in fat_file(ramdisk, kc_name)
         check_store(settings, store, warm, has_guard)

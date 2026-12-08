@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Verify synthetic Android v2 containers with an in-memory FAT file listing, and the RAM builder's pool-only preflight
-(build-ram-images.py: a pool-only line needs data-persist=2)."""
+"""Verify synthetic Android v2 containers with an in-memory FAT file listing, and the builders' pool-only rule (build-ram-images.py's
+preflight and the verifier's FAIL row: a pool-only line needs data-persist=2)."""
 import contextlib
 import hashlib
 import importlib.util
@@ -27,7 +27,10 @@ def load(name):
 vr = load('verify-ram-images')
 builder = load('build-ram-images')
 PAGE = 2048
+POOL_ROOT = b'0032966A-79AD-4C43-AF81-7C3AC780C43B'     # pad1's PianoOS: the pool's lower root volume, what XNU waits for
+POOL_UPPER = b'9A0E8F4C-BCFB-42F1-8DD2-8D1175536B18'    # pad1's PianoSystemOSFix: the pool's upper volume
 POOL_SEED = b'DBRDISK1' + struct.pack('<II', 1, 4096) + struct.pack('<QQ', 128 << 30, 0)   # the installed pool's 32-byte seed
+POOL_ROW = 'FAIL  pool-only boots only with one native-ufs-pool-only=1 and one data-persist=2'
 
 
 def digest(data):
@@ -267,6 +270,66 @@ class VerifyRamImages(unittest.TestCase):
         self.check_result(1, 'replacement or flattening requires the recorded guarded mode')
         self.info['data_store']['replace'] = '1'
         self.check_result(0, 'PASS: 0 failure(s)')
+    def pool_adt(self):
+        """The ADT of a pool unit: /chosen root-matching names PianoOS and owner-systemos-uuid the upper volume."""
+        root = (b'<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key><dict><key>UUID</key><string>'
+                + POOL_ROOT + b'</string></dict></dict>')
+        adt = list(vr.PAYLOADS)[1]
+        props = [('root-matching', root + b'\0'), ('owner-systemos-uuid', POOL_UPPER + b'\0')]
+        self.files[adt] = node('device-tree', children=[node('chosen', props, [node('memory-map')])])
+        self.info['adt_sha256'] = digest(self.files[adt])
+
+    def test_pool_only_line_needs_data_persist_two(self):
+        """The 2026-12-08 pad1 images: a pool-only line with data-persist=0 (the build record says so) never reached launchd
+        (NativeUfs.cpp:4427, NativeRamBlock.cpp:499) and passed this verifier. One FAIL row per XNU entry now."""
+        line = 'native-ufs-root=1 panic_on_crash_disabled=1 piano-boot-guard=180 native-ufs-pool-only=1 data-persist=0 piano-usb-shell=1'
+        self.macos(line)
+        self.pool_adt()
+        self.info['data_store'] = {'data_persist': 0, 'same_seed': False, 'kc_has_store_guard': True}
+        code, output = self.verify()
+        self.assertEqual(code, 1, output)
+        self.assertEqual(output.count(POOL_ROW), 1, output)      # one row per XNU entry; this menu has one
+        self.assertIn('(this entry: native-ufs-pool-only=1, data-persist=0; NativeUfs.cpp:4427 refuses the line and '
+                      'NativeRamBlock.cpp:499 the disk: no root, launchd never runs)', output)
+        self.assertTrue(output.rstrip().endswith('FAIL: 1 failure(s)'), output[-200:])
+        # the bootable pool profile: data-persist=2 with the installed seed (the store resumed read-write)
+        self.macos(line.replace('data-persist=0', 'data-persist=2'))
+        self.pool_adt()
+        self.info['data_store'] = {'data_persist': 2, 'seed_identity': 'a' * 64, 'installed_seed': 'a' * 16, 'same_seed': True}
+        self.check_result(0, 'PASS: 0 failure(s)')
+        # a volatile line without pool-only is not held against the rule
+        self.macos('native-ufs-root=1 data-persist=0')
+        self.info['data_store'] = {'data_persist': 0}
+        self.check_result(0, 'PASS: 0 failure(s)')
+        self.macos('native-ufs-root=1 native-ufs-pool-only=0 data-persist=0')
+        self.check_result(0, 'PASS: 0 failure(s)')
+
+    def test_pool_only_switch_in_the_adt_tail_counts(self):
+        """The rule reads the merged arguments: a switch the ADT tail carries is the kernel's line too, and so is a second
+        data-persist (its own row, from store_arguments)."""
+        self.macos('piano-boot-args=ram native-ufs-root=1', tail='native-ufs-pool-only=1 data-persist=0')
+        self.info['data_store'] = {'data_persist': 0}
+        self.check_result(1, POOL_ROW)
+        self.check_result(1, '(this entry: native-ufs-pool-only=1, data-persist=0;')
+        self.macos('piano-boot-args=ram native-ufs-root=1 native-ufs-pool-only=1', tail='data-persist=0 data-persist=2')
+        self.check_result(1, 'invalid or repeated data-persist boot argument')
+        for line in ('native-ufs-root=1 native-ufs-pool-only=1 data-persist=1',
+                     'native-ufs-root=1 native-ufs-pool-only=1 data-persist=2 native-ufs-pool-only=1',
+                     'native-ufs-root=1 native-ufs-pool-only=2 data-persist=2',
+                     'native-ufs-root=1 native-ufs-pool-only=0 native-ufs-pool-only=0 data-persist=0',
+                     'native-ufs-root=1 native-ufs-pool-only=1'):
+            with self.subTest(line=line):
+                self.macos(line)
+                if 'native-ufs-pool-only=1' in line:
+                    self.pool_adt()      # the menu text names the switch: the verifier asks for the pool's root UUIDs too
+                self.info['data_store'] = {'data_persist': 0}
+                self.check_result(1, POOL_ROW)
+
+    def test_pool_only_words(self):
+        self.assertEqual(vr.pool_only_words('native-ufs-root=1 data-persist=0'), [])
+        self.assertEqual(vr.pool_only_words('native-ufs-root=1 native-ufs-pool-only=0 data-persist=0'), [])
+        self.assertEqual(vr.pool_only_words('native-ufs-root=1 native-ufs-pool-only=1 data-persist=2'), ['native-ufs-pool-only=1'])
+        self.assertEqual(vr.pool_only_words('native-ufs-pool-only=0 native-ufs-pool-only=0'), ['native-ufs-pool-only=0'] * 2)
 
 
 POOL_REFUSED = [
