@@ -60,7 +60,7 @@ A830ExitTrace a830ExitTrace;
 extern "C" __attribute__((weak)) void adreno830_qualification_note(const char *) {}
 extern "C" __attribute__((weak)) void adreno830_qualification_resume_seen(void) {}
 extern "C" bool adreno830_qualification_log_ready();
-extern "C" __attribute__((weak)) bool adreno830_qualification_temps(piano_gpu_temps *,piano_skin_temps *,bool *) {return false;}
+extern "C" __attribute__((weak)) bool adreno830_qualification_temps(piano_gpu_temps *,piano_skin_temps *) {return false;}
 extern "C" __attribute__((weak)) void adreno830_qualification_unsafe(A830ExitOrigin,uint64_t,bool,bool) {}
 uint32_t adreno830_legacy_board_mode;
 
@@ -3566,8 +3566,7 @@ void qualificationThread(void *)
         piano_skin_temps *fulloppSkin=gQualification.isFullopp()?&skin:nullptr;
         // Read skin on each guard round so its validity mask has this round's
         // ADC age, including when a concurrent power mode change clears a slot.
-        bool attached=false;
-        const bool ok=adreno830_qualification_temps(&board,fulloppSkin,&attached);
+        const bool ok=adreno830_qualification_temps(&board,fulloppSkin);
         const auto test=__atomic_load_n(&gQualificationExitTest,__ATOMIC_ACQUIRE);
         bool injectTrip=false;
         if(test==3 || test==4) {
@@ -3579,8 +3578,9 @@ void qualificationThread(void *)
             if(accepted && test==4)g830.recovery.requestQualificationLow(A830QualBoardHot,now,true);
             __atomic_store_n(&gQualificationExitTest,test-2,__ATOMIC_RELEASE);
         }
+        /* machdep.piano_gpu_skin_profile (gSkinProfile): 0 automatic and 2 the docked envelope, 1 (root's test override) the handheld one */
         const uint32_t profile=__atomic_load_n(&gSkinProfile,__ATOMIC_ACQUIRE);
-        if(gQualification.isFullopp())gQualification.thermal().selectTable(fulloppSkin,__atomic_load_n(&gSkinTable,__ATOMIC_ACQUIRE),profile,attached);
+        if(gQualification.isFullopp())gQualification.thermal().selectTable(fulloppSkin,__atomic_load_n(&gSkinTable,__ATOMIC_ACQUIRE),profile);
         else gQualification.thermal().skinTable=0;
         {
             const auto &t=gQualification.thermal();

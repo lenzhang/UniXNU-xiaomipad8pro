@@ -47,9 +47,13 @@ struct A830R3bThermal {
      * held pad keeps a 2 C margin. No cap under 44 C, then the docked rows' levels (13 / 11 / 9 / 7 / 3); each band clears 2 C under its
      * trigger. The 734 MHz ceiling (EnvelopeCeilingMilli) sits at 48 C; the skin fault, XO, the die ladder and the exits are the same in
      * every table. The battery lane (the pack ladder, BatteryGuard, the charge steps) is independent of this table and unchanged.
-     * Under PianoThermal's envelope policy the keyboard cover selects the docked curve. */
+     * Under PianoThermal's envelope policy the guard does not use this table unless root asks for it (selectTable). */
     static constexpr unsigned EnvelopeBands=5;
     static constexpr SkinBand Envelope[EnvelopeBands]={{44000,42000,13},{46000,44000,11},{48000,46000,9},{51000,49000,7},{54000,52000,3}};
+    /* The docked envelope (skin table 3): the table the guard uses under PianoThermal's envelope policy (skin policy 1), on either
+     * power source and whether or not a keyboard cover is attached (owner 2026-12-08: the GPU skin policy does not consider handheld
+     * use). No cap under 46 C, then 1050 / 900 / 734 / 607 / 342 MHz at 46 / 48 / 50 / 53 / 56 C, each band clearing 2 C under its
+     * trigger. A skin fault and no reading cap at Skin45Level (734); XO, the die ladder and the exits as in every table. */
     static constexpr SkinBand DockedEnvelope[]={{46000,44000,13},{48000,46000,11},{50000,48000,9},{53000,51000,7},{56000,54000,3}};
     static constexpr uint8_t EnvelopeCeilingLevel=9,EnvelopeFaultLevel=9;
     static constexpr int32_t EnvelopeCeilingMilli=48000;   /* the trigger of the row whose level is the ceiling */
@@ -57,9 +61,11 @@ struct A830R3bThermal {
     uint8_t previousBand=0; // outstanding rungs of the departing envelope, can only cool
     bool envelopePolicy=false;
     bool dockedProfile=false;
-    void selectTable(const piano_skin_temps *skin,uint32_t boardTable,uint32_t overrideMode=0,bool attached=false) {
+    /* overrideMode is machdep.piano_gpu_skin_profile: 0 (automatic) and 2 select the docked envelope (table 3); 1, root's test
+     * override, the handheld one (table 2). The keyboard cover is not read for this choice. */
+    void selectTable(const piano_skin_temps *skin,uint32_t boardTable,uint32_t overrideMode=0) {
         if(skin && skin->version==PIANO_SKIN_TEMPS_VERSION)envelopePolicy=skin->skin_policy==1;
-        dockedProfile=overrideMode==2 || (overrideMode==0 && attached);
+        dockedProfile=overrideMode!=1;
         const uint8_t next=envelopePolicy?(dockedProfile?3:2):(boardTable==1?1:0);
         if(next!=skinTable) {
             previousBand=next>=2 && skinTable>=2?activeBand():0;

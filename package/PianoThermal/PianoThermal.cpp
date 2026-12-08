@@ -1893,7 +1893,7 @@ void PianoThermal::cpuStart()
     __atomic_store_n(&gAcHoldPct, gArgs.acHoldPct, __ATOMIC_RELEASE);
     __atomic_store_n(&gAcDropPct, gArgs.acDropPct, __ATOMIC_RELEASE);
     note("envelope: machdep.piano_cpufreq_skin_policy now %u (piano-cpufreq-skin-policy): 1 = the safety envelope (no skin cap "
-         "under 42 C, the approach to the 45 C ceiling, 47 C emergency, boosts end at 45 C until under 43; GPU table 2 handheld or 3 docked"
+         "under 42 C, the approach to the 45 C ceiling, 47 C emergency, boosts end at 45 C until under 43; GPU table 3 docked (table 2 handheld only by root's machdep.piano_gpu_skin_profile=1)"
          "), 0 = the stock comfort scenes (the GPU: machdep.piano_gpu_skin_table); "
          "machdep.piano_cpufreq_battery_guard now %u: battery 45 C no release (CPU and GPU floors), 48 C CPU Low Power cap, "
          "55 C slowest CPU; GPU steps at 50/52/54/56/58 C", gEnvArgs.skinPolicy, gEnvArgs.batteryGuard);

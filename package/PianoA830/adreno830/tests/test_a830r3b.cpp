@@ -286,71 +286,87 @@ static void envelopeProfile() {
     k=skinOf(20000,90000);tickF(740,&k);CHECK(qual.reason()==A830QualBoardHot && power.qualificationCap()==1);
     /* the table follows PianoThermal's skin policy: 1 the envelope whatever the board's table, 0 the board's; a round without a
      * reading (a failed call zeroes the structure) keeps the last policy; before any reading, a version-1 reading or another value:
-     * the board's table */
+     * the board's table. Under the policy the envelope is the docked one (table 3) in the automatic profile (owner 2026-12-08: the GPU
+     * skin policy does not consider handheld use); machdep.piano_gpu_skin_profile 1 (root, tests only) selects the handheld one (2) */
     {
         A830R3bThermal t;
         t.selectTable(nullptr,1);CHECK(t.skinTable==1);t.selectTable(nullptr,0);CHECK(t.skinTable==0);
         piano_skin_temps p=skinOf(20000);p.skin_policy=1;
-        t.selectTable(&p,1);CHECK(t.skinTable==2);t.selectTable(&p,0);CHECK(t.skinTable==2);
+        t.selectTable(&p,1);CHECK(t.skinTable==3 && t.dockedProfile);t.selectTable(&p,0);CHECK(t.skinTable==3);
         const piano_skin_temps none={};
-        t.selectTable(&none,0);CHECK(t.skinTable==2);t.selectTable(nullptr,1);CHECK(t.skinTable==2);
+        t.selectTable(&none,0);CHECK(t.skinTable==3);t.selectTable(nullptr,1);CHECK(t.skinTable==3);
         p.skin_policy=0;t.selectTable(&p,1);CHECK(t.skinTable==1);t.selectTable(&p,0);CHECK(t.skinTable==0);
         t.selectTable(&none,1);CHECK(t.skinTable==1);
         p.skin_policy=7;t.selectTable(&p,1);CHECK(t.skinTable==1);
         p.skin_policy=1;p.version=PIANO_SKIN_TEMPS_VERSION_1;t.selectTable(&p,1);CHECK(t.skinTable==1);
-        p.version=PIANO_SKIN_TEMPS_VERSION;t.selectTable(&p,3);CHECK(t.skinTable==2);
+        p.version=PIANO_SKIN_TEMPS_VERSION;t.selectTable(&p,3);CHECK(t.skinTable==3);
         p.skin_policy=0;t.selectTable(&p,3);CHECK(t.skinTable==0);   /* an unknown board table is Android's normal scene, as before */
+        /* the profile (machdep.piano_gpu_skin_profile): 2 docks like the automatic 0; 1 is the handheld envelope; policy 0 ignores it */
+        p.skin_policy=1;t.selectTable(&p,1,2);CHECK(t.skinTable==3 && t.dockedProfile);
+        t.selectTable(&p,1,1);CHECK(t.skinTable==2 && !t.dockedProfile);
+        t.selectTable(&p,1,0);CHECK(t.skinTable==3 && t.dockedProfile);
+        p.skin_policy=0;t.selectTable(&p,1,1);CHECK(t.skinTable==1);
     }
-    /* switching at run time at 52 C: the envelope 607, the docked table 734, Android's normal scene 734, the envelope again */
+    /* switching at run time at 49 C (the docked envelope's 48 C rung 900, the docked table's 49 C rung 832, Android's 45 C rung 734):
+     * the envelope, the docked table, Android's normal scene, the envelope again */
     bootFull();openB();driveF(240,740,&cool);
-    k=skinOf(52000);k.skin_policy=1;
+    k=skinOf(49000);k.skin_policy=1;
     auto drive=[&](unsigned n,uint32_t board) {for(unsigned i=0;i<n;++i){qual.thermal().selectTable(&k,board);driveF(1,740,&k);}};
-    drive(3,1);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==7 && dcvs.level()==7);
-    k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinTable==1 && qual.thermal().skinCap==9 && dcvs.level()==9);
+    drive(3,1);CHECK(qual.thermal().skinTable==3 && qual.thermal().skinCap==11 && dcvs.level()==11);
+    k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinTable==1 && qual.thermal().skinCap==10 && dcvs.level()==10);
     drive(3,0);CHECK(qual.thermal().skinTable==0 && qual.thermal().skinCap==9 && dcvs.level()==9);
-    k.skin_policy=1;drive(3,0);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==7 && dcvs.level()==7);
-    /* the envelope's rung is tracked whatever the table: a switch at 48.5 C starts from it (734), not from the bottom */
-    k=skinOf(20000);k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinCap==14 && qual.thermal().envBand==0);
-    k=skinOf(48500);k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinTable==1 && qual.thermal().skinCap==11 && qual.thermal().envBand==3);
-    k.skin_policy=1;drive(1,1);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==9);
-    /* handheld <-> docked at run time (skin policy 1: overrideMode 2 docks, 1 forces handheld, 0 follows the cover). A handheld -> docked
-     * switch at 47 C keeps the handheld rung in force (the 46 C rung, 900) although the docked table allows 1050 there, until the skin
-     * falls under its clear point (44 C); the 44 C rung (1050) until under 42 C. */
+    k.skin_policy=1;drive(3,0);CHECK(qual.thermal().skinTable==3 && qual.thermal().skinCap==11 && dcvs.level()==11);
+    /* the envelopes' rungs are tracked whatever the table: a switch at 48.5 C starts from the docked envelope's own rung (the 48 C
+     * one, 900), not from the bottom; the handheld walk is tracked too (its 48 C rung, 734) */
+    k=skinOf(20000);k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinCap==14 && qual.thermal().dockedBand==0);
+    k=skinOf(48500);k.skin_policy=0;drive(3,1);CHECK(qual.thermal().skinTable==1 && qual.thermal().skinCap==11 && qual.thermal().envBand==3 &&
+                                               qual.thermal().dockedBand==2);
+    k.skin_policy=1;drive(1,1);CHECK(qual.thermal().skinTable==3 && qual.thermal().skinCap==11 && qual.thermal().activeBand()==qual.thermal().dockedBand);
+    /* the owner's 12-08 decision, from the automatic profile (no keyboard property anywhere in this chain): 1100 under 46 C, 1050 at
+     * 46 C, and at 47 C the docked row (1050), not the handheld 900 */
+    auto autoRow=[&](int32_t milli) {k=skinOf(milli);k.skin_policy=1;drive(3,1);};
+    autoRow(20000);CHECK(qual.thermal().skinTable==3 && qual.thermal().skinCap==14 && qual.thermal().previousBand==0);
+    autoRow(45999);CHECK(qual.thermal().skinTable==3 && qual.thermal().skinCap==14);
+    autoRow(46000);CHECK(qual.thermal().skinTable==3 && qual.thermal().skinCap==13);
+    autoRow(47000);CHECK(qual.thermal().skinTable==3 && qual.thermal().skinCap==13 && qual.thermal().dockedBand==1 && dcvs.level()==13);
+    /* handheld <-> docked at run time by root's machdep.piano_gpu_skin_profile only (overrideMode 2 or 0 docks, 1 forces handheld; the
+     * keyboard cover is not read). A handheld -> docked switch at 47 C keeps the handheld rung in force (the 46 C rung, 900) although the
+     * docked table allows 1050 there, until the skin falls under its clear point (44 C); the 44 C rung (1050) until under 42 C. */
     /* (skinOf leaves skin_policy 0: every reading here sets PianoThermal's envelope policy back to 1) */
-    auto select=[&](uint32_t mode,bool cover) {k.skin_policy=1;for(unsigned i=0;i<3;++i) {qual.thermal().selectTable(&k,1,mode,cover);driveF(1,740,&k);}};
-    k=skinOf(20000);k.skin_policy=1;drive(3,1);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==14 && qual.thermal().previousBand==0);
-    k=skinOf(47000);k.skin_policy=1;drive(3,1);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==11 && qual.thermal().envBand==2 && dcvs.level()==11);
-    select(2,false);CHECK(qual.thermal().skinTable==3 && qual.thermal().dockedBand==1 && qual.thermal().previousBand==2);
+    auto select=[&](uint32_t mode) {k.skin_policy=1;for(unsigned i=0;i<3;++i) {qual.thermal().selectTable(&k,1,mode);driveF(1,740,&k);}};
+    k=skinOf(20000);select(1);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==14 && qual.thermal().previousBand==0);
+    k=skinOf(47000);select(1);CHECK(qual.thermal().skinTable==2 && qual.thermal().skinCap==11 && qual.thermal().envBand==2 && dcvs.level()==11);
+    select(2);CHECK(qual.thermal().skinTable==3 && qual.thermal().dockedBand==1 && qual.thermal().previousBand==2);
     CHECK(qual.thermal().skinCap==11 && power.qualificationCap()==11 && dcvs.level()==11 && qual.thermal().cause==A830R3bThermal::CauseSkinBand);
-    /* (milli-C, cap, the outstanding handheld rung, the docked table's own band) */
+    /* (milli-C, cap, the outstanding handheld rung, the docked table's own band); the automatic profile (0) hands over the same way */
     struct Hand {int32_t milli;uint8_t cap,band,docked;};
     static const Hand handoff[]={{44000,11,2,1},{43999,13,1,0},{42000,13,1,0},{41999,14,0,0}};
     for(const Hand &r:handoff) {
-        k=skinOf(r.milli);select(2,false);
+        k=skinOf(r.milli);select(0);
         CHECK(qual.thermal().skinTable==3 && qual.thermal().previousBand==r.band && qual.thermal().dockedBand==r.docked);
         CHECK(qual.thermal().skinCap==r.cap && dcvs.level()==r.cap);
     }
-    /* a docked -> handheld switch at 56 C carries the docked 342 rung over (previousBand 5) and keeps it until the skin falls under
-     * its clear point (54 C), then the next departing docked rung (53 / 50 / 48 / 46 C, clearing under 51 / 48 / 46 / 44 C). The
-     * handheld rows are those rows 2 C lower, so its own row in hand is never looser than the departing one: the cap stays 342 until
-     * the skin falls under 52 C (the handheld's own 54 C row), then 607 to 49 C, 734 to 46 C, 900 to 44 C and 1050 to 42 C. */
+    /* a docked -> handheld switch at 56 C (root's override 2 -> 1) carries the docked 342 rung over (previousBand 5) and keeps it until
+     * the skin falls under its clear point (54 C), then the next departing docked rung (53 / 50 / 48 / 46 C, clearing under 51 / 48 / 46 /
+     * 44 C). The handheld rows are those rows 2 C lower, so its own row in hand is never looser than the departing one: the cap stays
+     * 342 until the skin falls under 52 C (the handheld's own 54 C row), then 607 to 49 C, 734 to 46 C, 900 to 44 C and 1050 to 42 C. */
     /* (milli-C, cap, the outstanding docked rung, the handheld table's own band) */
     struct Inherit {int32_t milli;uint8_t cap,band,own;};
-    k=skinOf(56000);select(2,false);
+    k=skinOf(56000);select(2);
     CHECK(qual.thermal().skinTable==3 && qual.thermal().dockedBand==5 && qual.thermal().skinCap==3 && dcvs.level()==3);
-    select(1,false);CHECK(qual.thermal().skinTable==2 && qual.thermal().envBand==5 && qual.thermal().previousBand==5);
+    select(1);CHECK(qual.thermal().skinTable==2 && qual.thermal().envBand==5 && qual.thermal().previousBand==5);
     CHECK(qual.thermal().skinCap==3 && dcvs.level()==3);
     static const Inherit inherit[]={{54000,3,5,5},{53999,3,4,5},{52000,3,4,5},{51999,7,4,4},{51000,7,4,4},{50999,7,3,4},{49000,7,3,4},
                                     {48999,9,3,3},{48000,9,3,3},{47999,9,2,3},{46000,9,2,3},{45999,11,1,2},{44000,11,1,2},{43999,13,0,1},
                                     {42000,13,0,1},{41999,14,0,0}};
     for(const Inherit &r:inherit) {
-        k=skinOf(r.milli);select(1,false);
+        k=skinOf(r.milli);select(1);
         CHECK(qual.thermal().skinTable==2 && qual.thermal().previousBand==r.band && qual.thermal().envBand==r.own);
         CHECK(qual.thermal().skinCap==r.cap && power.qualificationCap()==r.cap && dcvs.level()==r.cap && !qual.reason());
         CHECK(qual.thermal().cause==(r.cap<14?A830R3bThermal::CauseSkinBand:A830R3bThermal::CauseNone));
     }
-    /* and back: at 41.999 C nothing is outstanding, so docking again is the docked table alone (14) */
-    select(2,false);CHECK(qual.thermal().skinTable==3 && qual.thermal().previousBand==0 && qual.thermal().skinCap==14 && dcvs.level()==14);
+    /* and back: at 41.999 C nothing is outstanding, so the automatic profile again is the docked table alone (14) */
+    select(0);CHECK(qual.thermal().skinTable==3 && qual.thermal().previousBand==0 && qual.thermal().skinCap==14 && dcvs.level()==14);
 }
 /* gpu/throttle1: which limit holds the cap (the y12c consoles' "cause=skin25" under Low Power Mode's 342 MHz) */
 static void bindNames() {

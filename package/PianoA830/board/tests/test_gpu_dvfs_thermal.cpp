@@ -92,10 +92,11 @@ struct Sensors {
   uint32_t gpuValid = 0xff;
   int16_t die = 706;
   // combined8: >= 0 = PianoThermal's skin policy in the version-2 reading, and the qualification thread's table choice
-  // (A830R3bThermal::selectTable with the board's machdep.piano_gpu_skin_table) before each guard round; -1 = the table set by boot()
+  // (A830R3bThermal::selectTable with the board's machdep.piano_gpu_skin_table and the machdep.piano_gpu_skin_profile value) before
+  // each guard round; -1 = the table set by boot(). No keyboard property anywhere in this chain (owner 2026-12-08: the automatic
+  // profile is the docked envelope; 1 = root's handheld override, 2 = docked).
   int policy = -1;
   uint32_t boardTable = 1, overrideMode = 0;
-  bool attached = false;
 
   void refreshAdc(int32_t skinMilli, int32_t xoMilli = 40000)
   {
@@ -134,7 +135,7 @@ struct Sensors {
     board.version = PIANO_GPU_TEMPS_VERSION;
     const bool ok = pianothermal::adc::fillGpuTemps(adc, gEnv.now / 1000, &board);
     refreshSkin();
-    if (policy >= 0) guard.thermal().selectTable(&skin, boardTable, overrideMode, attached);
+    if (policy >= 0) guard.thermal().selectTable(&skin, boardTable, overrideMode);
     guard.tick(gEnv.now, gpu, board, ok, false, &skin);
   }
 
@@ -917,7 +918,9 @@ void testSustain()
 
 // The handheld envelope (2026-12-08; the owner's 12-05 skin rule): the GPU's table 2 is no longer the CPU curve's rungs. It is the docked
 // envelope's battery-driven rows 2 C lower (44 / 46 / 48 / 51 / 54 C -> 1050 / 900 / 734 / 607 / 342 MHz, each band clearing 2 C under its
-// trigger, fault 734), so a held pad keeps a 2 C margin over the docked rows. The whole chain with PianoThermal's one skin switch: the ADC
+// trigger, fault 734), so a held pad keeps a 2 C margin over the docked rows. Since the owner's decision of 2026-12-08 (the GPU skin
+// policy does not consider handheld use) the guard reaches table 2 only through root's machdep.piano_gpu_skin_profile=1 (overrideMode 1
+// here); the automatic profile is the docked envelope (testDockedEnvelope). The whole chain with PianoThermal's one skin switch: the ADC
 // snapshot -> fillSkinTemps (version 2, skin_policy) -> the qualification thread's selectTable -> the guard -> DCVS -> the vote.
 //   - the rows are exactly the specified ones, and PianoThermal's CPU curve (Envelope.h kEnvelope0/1) is unchanged at 42 / 43 / 44 /
 //     44.5 / 45 / 47 C: the two kexts no longer share rungs;
@@ -960,12 +963,15 @@ static_assert(A830R3bThermal::EnvelopeBands == 5 && A830R3bThermal::Envelope[0].
 static_assert(expectedMhz[14 - 1] == 1100 && expectedMhz[13 - 1] == 1050 && expectedMhz[11 - 1] == 900 && expectedMhz[9 - 1] == 734 &&
               expectedMhz[7 - 1] == 607 && expectedMhz[3 - 1] == 342);
 
-std::vector<uint8_t> sweepVotes(int policy, uint32_t boardTable, uint8_t directTable, const std::vector<int32_t> &sweep)
+// overrideMode is machdep.piano_gpu_skin_profile (0 automatic, 1 handheld, 2 docked), read with the policy.
+std::vector<uint8_t> sweepVotes(int policy, uint32_t boardTable, uint8_t directTable, const std::vector<int32_t> &sweep,
+                                uint32_t overrideMode = 0)
 {
   boot(1100, directTable);
   Sensors sensors;
   sensors.policy = policy;
   sensors.boardTable = boardTable;
+  sensors.overrideMode = overrideMode;
   sensors.warmup(22000);
   std::vector<uint8_t> votes;
   for (const int32_t m : sweep) {
@@ -997,12 +1003,13 @@ void testEnvelope()
   for (int32_t m = 30000; m <= 60000; m += 700) sweep.push_back(m);   // a coarser second pass: other phases of the hysteresis
   for (int32_t m = 60000; m >= 30000; m -= 700) sweep.push_back(m);
 
-  // 1. policy 1 (the board says docked): the handheld envelope row by row over the sweep; never above the docked envelope's rung at the
-  //    same skin (the docked rows are walked on the same readings, hysteresis state by hysteresis state), never below the old handheld
-  //    rows apart from the specified 54 C -> 342 rung. PianoThermal's CPU curve on the same readings keeps the old rungs.
+  // 1. policy 1 with root's override 1 (handheld): the handheld envelope row by row over the sweep; never above the docked envelope's
+  //    rung at the same skin (the docked rows are walked on the same readings, hysteresis state by hysteresis state), never below the old
+  //    handheld rows apart from the specified 54 C -> 342 rung. PianoThermal's CPU curve on the same readings keeps the old rungs.
   boot(1100, 1);
   Sensors sensors;
   sensors.policy = 1;
+  sensors.overrideMode = 1;   // root's override: the handheld envelope; the automatic profile is the docked one (testDockedEnvelope)
   sensors.boardTable = 1;
   sensors.warmup(22000);
   CHECK(guard.thermal().skinTable == 2 && guard.thermal().envelopePolicy && guard.thermal().envBand == 0 && guard.thermal().dockedBand == 0);
@@ -1109,16 +1116,21 @@ void testEnvelope()
   CHECK(guard.thermal().skinTable == 2);
   expectThermalVote(7);
   // a failed PianoThermal call (a zeroed reading) keeps the policy it read last: the envelope's fault cap, not the board's
-  guard.thermal().selectTable(nullptr, 1);
+  guard.thermal().selectTable(nullptr, 1, sensors.overrideMode);
   CHECK(guard.thermal().skinTable == 2);
   sensors.setSkin(30000);
   expectThermalVote(14);
 
-  // 5. policy 0 is today: the same votes as the docked table (and Android's normal scene) set directly, over the whole sweep
+  // 5. policy 0 is today: the same votes as the docked table (and Android's normal scene) set directly, over the whole sweep. Policy 1
+  //    is the docked envelope (table 3) whatever the board's table, and root's override 1 the handheld one (table 2).
   CHECK(sweepVotes(0, 1, 0, sweep) == sweepVotes(-1, 1, 1, sweep));
   CHECK(sweepVotes(0, 0, 1, sweep) == sweepVotes(-1, 0, 0, sweep));
-  CHECK(sweepVotes(1, 0, 0, sweep) == sweepVotes(-1, 0, 2, sweep));   // policy 1 = table 2, whatever the board's table
-  CHECK(sweepVotes(0, 1, 0, sweep) != sweepVotes(1, 1, 0, sweep));    // a negative control: the switch changes the votes
+  CHECK(sweepVotes(1, 0, 0, sweep) == sweepVotes(-1, 0, 3, sweep));                      // policy 1 = table 3, whatever the board's table
+  CHECK(sweepVotes(1, 1, 0, sweep) == sweepVotes(-1, 1, 3, sweep));
+  CHECK(sweepVotes(1, 0, 0, sweep, 1) == sweepVotes(-1, 0, 2, sweep));                    // override 1 = table 2
+  CHECK(sweepVotes(1, 0, 0, sweep, 2) == sweepVotes(-1, 0, 3, sweep));                    // override 2 = table 3, as the automatic 0
+  CHECK(sweepVotes(0, 1, 0, sweep) != sweepVotes(1, 1, 0, sweep));                       // a negative control: the switch changes the votes
+  CHECK(sweepVotes(1, 0, 0, sweep, 1) != sweepVotes(1, 0, 0, sweep));                    // and the profile changes them
 
   // The power state under pack heat retains only the independent Low Power cap.
   using pianothermal::perf::BatteryHeat;
@@ -1163,6 +1175,7 @@ void testEnvelope()
     boot(1100, 1);
     sensors = {};
     sensors.policy = 1;
+    sensors.overrideMode = 1;   // the handheld rows, root's override (the docked table's rows with the pack ladder: testPackLadder)
     sensors.warmup(22000);
     CHECK(guard.thermal().skinTable == 2);
     BatteryGuard battery;
@@ -1226,20 +1239,23 @@ void testEnvelope()
   }
 }
 
+// The profile switch at run time, now by root's machdep.piano_gpu_skin_profile alone (overrideMode: 1 handheld, 2 docked, 0 automatic =
+// docked; the keyboard cover is not read). A rung of the departing envelope stays in force until it clears on valid readings.
 void testHotProfileSwitch()
 {
   boot();
   Sensors s;
   s.policy = 1;
+  s.overrideMode = 1;   // the handheld override is the only way a hot handheld rung can be in hand
   s.warmup(22000);
   s.setSkin(47000);
   expectThermalVote(11);  // handheld: the 46 C rung (900 MHz)
-  // The cover can change during a missing thermal-service round. Retain the policy and the hot handheld cap.
+  // The profile can change during a missing thermal-service round. Retain the policy and the hot handheld cap.
   const piano_skin_temps unread{};
-  guard.thermal().selectTable(&unread, 1, 0, true);
+  guard.thermal().selectTable(&unread, 1, 2);
   guard.thermal().skinTick(&unread);
   CHECK(guard.thermal().skinTable == 3 && guard.thermal().skinCap == 9);
-  s.attached = true;
+  s.overrideMode = 2;
   s.tick();
   CHECK(guard.thermal().skinTable == 3);
   expectThermalVote(11);  // the docked table would allow 1050 at 47 C: the handheld rung in force is kept
@@ -1258,7 +1274,7 @@ void testHotProfileSwitch()
   CHECK(guard.thermal().previousBand == 0);
   s.setSkin(56000);
   expectThermalVote(3);
-  s.overrideMode = 1; // force handheld even with the cover attached
+  s.overrideMode = 1;  // root forces handheld
   s.tick();
   CHECK(guard.thermal().skinTable == 2 && guard.thermal().previousBand == 5);
   expectThermalVote(3);
@@ -1266,11 +1282,10 @@ void testHotProfileSwitch()
   s.tick();
   expectThermalVote(3);
   s.overrideMode = 2;
-  s.attached = false;
   s.tick();
   CHECK(guard.thermal().skinTable == 3);
   expectThermalVote(3);
-  s.overrideMode = 0;
+  s.overrideMode = 1;
   s.setSkin(54000);
   expectThermalVote(3);  // handheld: the docked 56 C rung (342) is still in hand, and so is the handheld's own 54 C rung
   CHECK(guard.thermal().previousBand == 5 && guard.thermal().envBand == 5);
@@ -1292,13 +1307,137 @@ void testHotProfileSwitch()
   expectThermalVote(14);
 }
 
+// The docked envelope (table 3) is the one the GPU uses by itself: the owner decided on 2026-12-08 that the GPU skin policy does not
+// consider handheld use, so under skin policy 1 the automatic profile is table 3 whatever a keyboard cover would say (none is published
+// in this chain: every row below is the keyboard-absent case). The rows: 1100 MHz under 46 C, then 1050 / 900 / 734 / 607 / 342 MHz at
+// 46 / 48 / 50 / 53 / 56 C, each band clearing 2 C under its trigger; a skin fault 734; the ceiling rungs at 50 / 53 / 56 C.
+//   - the regression row of the decision: 47 C with no keyboard property is the docked 46 C rung (1050 MHz), not the handheld 900;
+//   - over the 0.1 C and 0.7 C sweeps (30..60 C up and down) the cap is the docked envelope's own rung, hysteresis state by state,
+//     and never tighter than the handheld envelope's rung on the same readings (it is that table 2 C higher);
+//   - root's profile 1 still gives the handheld table, 2 and 0 the docked one; a hot handheld rung survives the return to docked;
+//   - policy 0 is today (the manual tables), and the switch works both ways at run time.
+void testDockedEnvelope()
+{
+  boot(1100, 1);
+  Sensors s;
+  s.policy = 1;
+  s.warmup(22000);
+  const A830R3bThermal &t = guard.thermal();
+  CHECK(t.skinTable == 3 && t.envelopePolicy && t.dockedProfile && t.dockedBand == 0 && t.activeBand() == 0);
+  // the regression row and the table's rows up
+  struct Row {int32_t milli; uint8_t cap, band;};
+  static const Row up[] = {{45999, 14, 0}, {46000, 13, 1}, {47000, 13, 1}, {47999, 13, 1}, {48000, 11, 2}, {49999, 11, 2},
+                           {50000, 9, 3}, {52999, 9, 3}, {53000, 7, 4}, {55999, 7, 4}, {56000, 3, 5}, {60000, 3, 5}};
+  for (const Row &r : up) {
+    s.setSkin(r.milli);
+    CHECK(t.skinTable == 3 && t.skinCap == r.cap && t.dockedBand == r.band && t.activeBand() == r.band && t.previousBand == 0);
+    CHECK(t.cause == (r.cap < 14 ? A830R3bThermal::CauseSkinBand : A830R3bThermal::CauseNone));
+    expectThermalVote(r.cap);
+  }
+  // down: each band leaves only under its own clear point (2 C under its trigger)
+  static const Row down[] = {{54000, 3, 5}, {53999, 7, 4}, {51000, 7, 4}, {50999, 9, 3}, {48000, 9, 3}, {47999, 11, 2},
+                             {46000, 11, 2}, {45999, 13, 1}, {44000, 13, 1}, {43999, 14, 0}};
+  for (const Row &r : down) {
+    s.setSkin(r.milli);
+    CHECK(t.skinCap == r.cap && t.dockedBand == r.band);
+    expectThermalVote(r.cap);
+  }
+  // a skin fault on the docked envelope: 734; a fresh reading releases
+  s.setSkin(30000);
+  expectThermalVote(14);
+  s.adc.atUs[channelIndex("batt")] = gEnv.now / 1000 - 10'000'000;
+  s.tick(1);
+  s.tick();
+  CHECK(t.skinTable == 3);
+  expectThermalVote(9);
+  CHECK(t.cause == A830R3bThermal::CauseSkinUnknown);
+  s.setSkin(30000);
+  expectThermalVote(14);
+
+  // the sweep: the docked envelope's own rung, never tighter than the handheld envelope's on the same readings
+  std::vector<int32_t> sweep;
+  for (int32_t m = 30000; m <= 60000; m += 100) sweep.push_back(m);
+  for (int32_t m = 60000; m >= 30000; m -= 100) sweep.push_back(m);
+  for (int32_t m = 30000; m <= 60000; m += 700) sweep.push_back(m);
+  for (int32_t m = 60000; m >= 30000; m -= 700) sweep.push_back(m);
+  A830R3bThermal handheld;   // the handheld table (2) on the same readings (skinTick only)
+  handheld.android = true;
+  handheld.skinTable = 2;
+  unsigned ceilingRounds = 0, rungRounds = 0, floorRounds = 0;
+  int32_t last = 0;
+  bool rising = true;
+  std::vector<int32_t> tighter;
+  for (const int32_t m : sweep) {
+    rising = m >= last;
+    last = m;
+    s.setSkin(m);
+    const uint8_t row = t.dockedBand ? A830R3bThermal::DockedEnvelope[t.dockedBand - 1].level : 14;
+    CHECK(t.skinCap == row && t.activeBand() == t.dockedBand);
+    CHECK((t.skinCap == 14 && t.cause == A830R3bThermal::CauseNone) || t.cause == A830R3bThermal::CauseSkinBand);
+    expectThermalVote(t.skinCap);
+    // the hard ceilings of the table, whatever the hysteresis
+    if (m >= 50000) { CHECK(t.skinCap <= 9); ++ceilingRounds; }
+    if (m >= 53000) { CHECK(t.skinCap <= 7); ++rungRounds; }
+    if (m >= 56000) { CHECK(t.skinCap == 3); ++floorRounds; }
+    if (rising && m < 46000) CHECK(t.skinCap == 14);
+    handheld.skinTick(&s.skin);
+    if (t.skinCap < handheld.skinCap) tighter.push_back(m);
+  }
+  CHECK(ceilingRounds > 0 && rungRounds > 0 && floorRounds > 0);
+  for (const int32_t m : tighter) std::fprintf(stderr, "docked envelope tighter than the handheld envelope at %.1f C\n", m / 1000.0);
+  CHECK(tighter.empty());
+  std::printf("docked envelope, %zu sweep points 30.0-60.0 C up and down (0.1 C and 0.7 C passes): the docked rung at every point, "
+              "tighter than the handheld envelope at 0 points; ceiling rounds %u, 607 rung rounds %u, 342 rung rounds %u\n",
+              sweep.size(), ceilingRounds, rungRounds, floorRounds);
+
+  // the profile at 47 C: root's 1 is the handheld table (its 46 C rung, 900), and that rung stays in hand when the profile
+  // returns to docked (2) or automatic (0) until the skin falls under 44 C
+  s.setSkin(47000);
+  expectThermalVote(13);  // the regression row again, after the sweep: 1050, not the handheld 900
+  s.overrideMode = 1;
+  s.tick();
+  CHECK(t.skinTable == 2 && !t.dockedProfile && t.previousBand == 1);
+  expectThermalVote(11);
+  s.overrideMode = 2;
+  s.tick();
+  CHECK(t.skinTable == 3 && t.dockedProfile && t.previousBand == 2);
+  expectThermalVote(11);
+  s.setSkin(43999);
+  expectThermalVote(13);
+  CHECK(t.previousBand == 1);
+  s.setSkin(41999);
+  expectThermalVote(14);
+  CHECK(t.previousBand == 0);
+
+  // the switch at run time (PianoThermal's machdep.piano_cpufreq_skin_policy) at 56 C: 342 (docked envelope) / 525 (docked table) /
+  // 734 (Android's normal scene) / 342
+  s.setSkin(56000);
+  expectThermalVote(3);
+  s.policy = 0;
+  s.tick();
+  CHECK(t.skinTable == 1);
+  expectThermalVote(6);
+  s.boardTable = 0;
+  s.tick();
+  CHECK(t.skinTable == 0);
+  expectThermalVote(9);
+  s.policy = 1;
+  s.tick();
+  CHECK(t.skinTable == 3);
+  expectThermalVote(3);
+  // a failed PianoThermal call (a zeroed reading) keeps the policy it read last: the envelope's fault cap, not the board's
+  guard.thermal().selectTable(nullptr, 1);
+  CHECK(t.skinTable == 3);
+  s.setSkin(30000);
+  expectThermalVote(14);
+}
+
 void testPackLadder()
 {
   using namespace pianogpu;
   boot();
   Sensors s;
   s.policy = 1;
-  s.attached = true;
   s.warmup(22000);
   PackLadder pack;
   const auto observe = [&](bool valid, int32_t packMilli, unsigned expectedRung, unsigned expectedLevel,
@@ -1364,6 +1503,7 @@ int main()
   testAtomicCapHandoff();
   testSustain();
   testEnvelope();
+  testDockedEnvelope();
   testHotProfileSwitch();
   testPackLadder();
   testParkBeforeDcvsStart();   // last: the park holds for the rest of the process

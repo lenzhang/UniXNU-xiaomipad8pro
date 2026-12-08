@@ -117,28 +117,8 @@ extern "C" void adreno830_qualification_unsafe(A830ExitOrigin origin,uint64_t pr
   if (!a830Emergency(origin,piano_halt_claim,piano_halt_stage,piano_halt_reset_site,issue)) return;
   panic("PianoA830: emergency PSCI power-off and reset returned");
 }
-// Only the qualification thread owns this retained service. Missing/unpublished attachment means handheld.
-static bool coverAttached() {
-  static IOService *keyboard;
-  static uint64_t retryNs;
-  if (keyboard && keyboard->isInactive()) OSSafeReleaseNULL(keyboard);
-  if (!keyboard) {
-    uint64_t now;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
-    if (now < retryNs) return false;
-    retryNs = now + 1000000000ull;
-    OSDictionary *match = IOService::serviceMatching("PianoKeyboard");
-    keyboard = match ? IOService::copyMatchingService(match) : nullptr;
-    OSSafeReleaseNULL(match);
-  }
-  OSObject *property = keyboard ? keyboard->copyProperty("piano-keyboard-attached") : nullptr;
-  OSNumber *number = OSDynamicCast(OSNumber, property);
-  const bool attached = number && number->unsigned32BitValue() == 1;
-  OSSafeReleaseNULL(property);
-  return attached;
-}
-extern "C" bool adreno830_qualification_temps(piano_gpu_temps *out, piano_skin_temps *skin, bool *attached) {
-  *attached = skin && coverAttached();
+// The qualification thread's one reader of PianoThermal's GPU and skin readings (the skin structure's version 2 carries the skin policy).
+extern "C" bool adreno830_qualification_temps(piano_gpu_temps *out, piano_skin_temps *skin) {
   OSDictionary *match=IOService::serviceMatching("PianoThermal");
   if(!match)return false;
   IOService *thermal=IOService::copyMatchingService(match);
@@ -2248,7 +2228,8 @@ void registerGpuSweepCeiling()
 // machdep.piano_gpu_skin_table (root, 0/1; boot default piano-gpu-skin-table, 1): 1 the docked table (one GMU level per 2 C band of
 // the virtual skin, 1050 from 35 C down to 525 from 55 C), 0 Android's normal scene (1050 from 25 C, 734 from 45 C). Only the
 // fullopp guard uses it; the die ladder, the XO rules, the guard exit and the unsafe exit are the same in both.
-// With skin policy 1 the cover/profile selects envelope table 2 (handheld) or 3 (docked).
+// With skin policy 1 the profile (machdep.piano_gpu_skin_profile, 0/1/2) selects envelope table 3 (docked: 0 automatic and 2) or 2
+// (handheld: root's 1, for tests only). The keyboard cover is not read for this choice (owner 2026-12-08).
 // machdep.piano_gpu_state (read only): the voted level and MHz, the cap and MHz, why (demand = the governor votes below the cap, else
 // the binding limit: lpm, thermal, top, ladder, skin25, skin45, skinband, xo, skin-unknown, hard, startup, permit, knob, boostcap), the
 // governor's level, the table, its band, the guard's step, the external slot, skin / GPU raw / filtered / XO in deci-C,
@@ -2321,7 +2302,7 @@ void registerGpuThrottle()
   profile.oid_parent = &sysctl__machdep_children; profile.oid_number = OID_AUTO;
   profile.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
   profile.oid_name = "piano_gpu_skin_profile"; profile.oid_handler = sysctlGpuSkinProfile; profile.oid_fmt = "I";
-  profile.oid_descr = "GPU envelope profile: 0 automatic (keyboard cover), 1 handheld, 2 docked";
+  profile.oid_descr = "GPU envelope profile: 0 automatic (docked), 1 handheld (root, tests only), 2 docked";
   profile.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&profile);
   state.oid_parent = &sysctl__machdep_children; state.oid_number = OID_AUTO;
   state.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
@@ -3131,7 +3112,8 @@ bool PianoA830::start(IOService *provider)
     adreno830_set_skin_table(bootArg("piano-gpu-skin-table", 1) == 1 ? 1u : 0u);
     registerGpuThrottle();
     piano_a830_note("throttle: skin table %s (piano-gpu-skin-table, machdep.piano_gpu_skin_table), the hardware safety envelope "
-                    "(table 2 handheld / 3 docked) instead while PianoThermal's machdep.piano_cpufreq_skin_policy reads 1; machdep.piano_gpu_state; "
+                    "(table 3 docked; table 2 handheld only by machdep.piano_gpu_skin_profile=1) instead while PianoThermal's "
+                    "machdep.piano_cpufreq_skin_policy reads 1; machdep.piano_gpu_state; "
                     "machdep.piano_gpu_limits (gpu-nolatch: the active limit, its reason, since, peak, next re-check); "
                     "android-curve preset %s (piano-gpu-android-curve); hang watchdog %u ms (piano-gpu-hang-ms, 0: the watchdogs' "
                     "own 2000 ms)", adreno830_skin_table() ? "docked" : "android normal",
