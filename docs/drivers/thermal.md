@@ -1043,8 +1043,9 @@ stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay
   battery guard warm|hot|critical|normal at N C (sources)` per change, `[Ns] envelope: skin policy N, c0 rung i cap N MHz, c1 rung
   i cap N MHz (ceiling 45 C); battery N C (sources), guard on|off LEVEL` every 30 s. `machdep.piano_cpufreq_state` ends with `| env
   skin_policy= battery_guard= env_step0= env_cap0= env_step1= env_cap1= batt_mC= batt_valid= batt_src= batt_heat=`.
-- **GPU on K2V thermal.** Skin policy 1 selects the handheld or docked GPU envelope. The keyboard cover selects docked automatically.
-  Skin policy 0 retains the manual tables. The 45 °C pack threshold still removes the performance floor.
+- **GPU on K2V thermal.** Skin policy 1 selects the docked GPU envelope (table 3), with or without the keyboard cover: since 2026-12-08
+  the GPU skin policy does not consider handheld use, so the cover no longer selects anything. The handheld envelope (table 2) stays
+  reachable by root for tests only (`machdep.piano_gpu_skin_profile=1`). Skin policy 0 retains the manual tables. The 45 °C pack threshold still removes the performance floor.
   The GPU pack cap steps at 50/52/54/56/58 °C and composes with the skin cap in every Energy Mode.
   The CPU and charging limits above retain their original thresholds. [Profile selection, GPU rungs and stock comparison](gpu-dvfs-thermal.md#docked-and-mobile-skin-bands)
 

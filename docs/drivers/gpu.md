@@ -658,11 +658,12 @@ time for the four guarded up-steps and at least 600 seconds of acknowledged leve
   per 2 C band of the virtual skin: 1050 MHz from 35 C (clear < 33), 967 from 45 (< 43), 900 from 47 (< 45), 832 from 49 (< 47), 734
   from 51 (< 49), 607 from 53 (< 51), 525 from 55 (< 53); 0 = Android's normal scene (1050 from 25 C, 734 from 45 C). Both: no usable
   reading and XO >= 78 C cap 734, the die ladder (95 / 90 C), the guard exit (raw 100 C, XO 90 C) and the unsafe exit (105 C).
-  **combined8**: while PianoThermal's `machdep.piano_cpufreq_skin_policy` reads 1 (default) the guard uses table 2, the handheld
-  envelope (since 2026-12-08 the docked envelope's battery-driven rows 2 C lower: 1100 MHz under 44 C, then 1050 / 900 / 734 / 607 /
-  342 at 44 / 46 / 48 / 51 / 54 C, each left 2 C under its trigger; the 734 MHz ceiling at 48 C; no reading and the skin fault 734;
-  `A830R3bThermal.h` `Envelope`, [gpu-dvfs-thermal.md](gpu-dvfs-thermal.md)); this switch decides only with the policy 0
-  ([thermal.md](thermal.md) §16).
+  **combined8**: while PianoThermal's `machdep.piano_cpufreq_skin_policy` reads 1 (default) the guard uses table 3, the docked
+  envelope: 1100 MHz under 46 C, then 1050 / 900 / 734 / 607 / 342 at 46 / 48 / 50 / 53 / 56 C, each left 2 C under its trigger; the
+  734 MHz ceiling at 50 C; no reading and the skin fault 734 (`A830R3bThermal.h` `DockedEnvelope`, [gpu-dvfs-thermal.md](gpu-dvfs-thermal.md)).
+  With or without a keyboard cover, since 2026-12-08 (owner: the GPU skin policy does not consider handheld use). The handheld envelope,
+  table 2 (the same rows 2 C lower), is root's test override `machdep.piano_gpu_skin_profile=1`. The skin table switch
+  (`machdep.piano_gpu_skin_table`) decides only with the policy 0 ([thermal.md](thermal.md) §16).
 - **Power policy** (`PianoGpuCeiling.h`; PianoThermal reports the state through `piano-gpu-power-state`, read-only
   `machdep.piano_gpu_power_state`): **1 floor** on external power while performance is released (PianoThermal's `Perf.h` PowerState
   ac-strong, `acReleased`, the same computation as the CPU's floor: the battery-balance latch `BalanceGate`, released while the
