@@ -243,6 +243,12 @@ extern "C" {
 bool piano_video_native_ready() { return true; }
 bool piano_video_native_wide_hevc() { return false; }
 bool piano_video_native_wide_avc() { return false; }
+// The report's counters (video-multi c): this case never exercises them, the report only needs to link.
+unsigned long long piano_video_native_refused_load(){return 0;}
+unsigned long long piano_video_native_refused_iova(){return 0;}
+unsigned long long piano_video_native_hfi_stale(){return 0;}
+unsigned piano_video_native_slot_count(){return pianovideo::stream::kMaxNativeSessions;}
+unsigned piano_video_native_slot_phase(unsigned){return 0;}
 int piano_video_native_open(uint32_t *sid) { return resident->acquire(sid); }
 int piano_video_native_prepare(uint32_t sid, const codec::Config *cfg,bool) {
   resident->prepareDecode(sid, *cfg);
@@ -405,7 +411,7 @@ struct Transport {
     assert(client);
   }
   ~Transport() {
-    assert(!worker.joinable() && !client->session && empty());
+    assert(!worker.joinable() && !client->live[0] && empty());
     droidvm_vthost_client_close(client);
   }
   static bool enqueue(void *context, const uint8_t *b, uint32_t n) {
@@ -486,7 +492,7 @@ struct Transport {
   }
   void joined(int error, unsigned accepted, unsigned retired, const Header &last) {
     reply(cc("dinv"), 90, error);
-    auto *s = client->session;
+    auto *s = client->live[0];
     IOLockLock(s->lock);
     assert(!s->workerRunning && !s->native && !s->invalidateRequest && !s->guest.type);
     assert(s->frames.accepted == accepted && !s->frames.pending);
@@ -496,7 +502,7 @@ struct Transport {
     assert(ack(last) == -1);
     request(cc("-dec"), 93);
     worker.join();
-    assert(!client->session && empty());
+    assert(!client->live[0] && empty());
     assert(resident->owner.phase == stream::Owner::Idle && resident->pendingDecode.empty() && !resident->loans);
   }
 };
@@ -574,7 +580,7 @@ Header cancelEpoch(Transport &vt, const DecodeFixture &fixture, unsigned epoch, 
     assert(vt.ack(future) == -1);
     if (previous.request) assert(vt.ack(previous) == -1);
     if (stale) assert(vt.ack(*stale) == -1);
-    auto *s = vt.client->session;
+    auto *s = vt.client->live[0];
     IOLockLock(s->lock);
     assert(s->invalidateRequest == 90 && s->invalidateDeadline == testClockMs + 900);
     assert(s->guest.matches(demt.request, demt.type) && s->workerRunning);
