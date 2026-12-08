@@ -11,8 +11,7 @@
     "package/PianoTouch/PianoTouch.cpp": 1,
     "package/PianoUsbHost/PianoUsbHost.cpp": 2,
     "package/PianoVideo/PianoVideo.cpp": 3,
-    "package/PianoVideo/vt/PianoVideoVTParavirt.cpp": 1,
-    "package/PianoWifi/PianoWifi.cpp": 2
+    "package/PianoVideo/vt/PianoVideoVTParavirt.cpp": 1
   },
   "accidental_waivers": []
 }

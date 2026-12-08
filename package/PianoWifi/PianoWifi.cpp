@@ -1630,13 +1630,16 @@ bool smmuStream(uint16_t stream)
 }
 
 // ================================================================================================== level 4: DMA, BAR0, MHI
-// The DMA window: one physically contiguous range below 2^36 (what ath12k and the 13T's cnss2 both allow this chip), the cacheable
-// alias cleaned out of the caches once and then only ever reached through a write-combined mapping, as PianoDwc3's gadget memory
-// is: the endpoint's stream bypasses the SMMU, so a bus address is a physical address and nothing keeps the two views coherent.
+// The DMA window. With piano-wifi-iova=1 (the default) the endpoint's stream translates through its own bank (iovaWindow() below)
+// and the window is a scattered, wired lease: whatever pages the allocator gives, each one a 4 KiB leaf of the bank's linear 32-bit
+// window (memory policy W1; PianoCamera's form), so attaching never needs a 42-50 MiB contiguous run. With piano-wifi-iova=0 the
+// stream bypasses the SMMU, a bus address is a physical address, and the window is one contiguous range below 2^36 (what ath12k and
+// the 13T's cnss2 both allow this chip). Either way the cacheable alias is cleaned out of the caches once and then only ever reached
+// through a write-combined mapping, as PianoDwc3's gadget memory is: nothing keeps the two views coherent.
 IOBufferMemoryDescriptor *gDmaBuffer;
 IOMemoryMap *gDmaMap;
 Arena gArena;
-uint64_t gDmaPa;
+uint64_t gDmaPa;   // bypass mode only: the contiguous range's base (zero for the scattered lease)
 
 void cleanToPoc(const void *start, size_t length)
 {
@@ -1648,33 +1651,63 @@ void cleanToPoc(const void *start, size_t length)
   dsb();
 }
 
+// The physical page behind a 4 KiB offset of the scattered lease, or zero when it cannot be a leaf (the camera's dmaPage).
+uint64_t dmaPage(IOBufferMemoryDescriptor *buffer, uint32_t offset)
+{
+  IOByteCount length = 0;
+  const uint64_t pa = buffer->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+  return length >= iova::kPageBytes && pianoram::pageManaged(pa) ? pa : 0;
+}
+
 bool dmaWindow(uint32_t bytes)
 {
   if (gDmaBuffer || !bytes) return false;
-  IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-      kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes,
-      0x0000000fffe00000ull);   // 36-bit firmware addresses and 2 MiB SMMU blocks
+  const bool scattered = gArgs.iova != 0;
+  IOBufferMemoryDescriptor *buffer = nullptr;
+  if (scattered) {
+    if (bytes & (PAGE_SIZE - 1)) {
+      note("dma: the window of %u bytes is not whole pages", bytes);
+      return false;
+    }
+    buffer = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone), bytes, PAGE_SIZE);
+  } else {
+    // PIANOMEM-CONTIG: piano-wifi-iova=0, the stream bypasses the SMMU: a bus address is a physical address (one run).
+    buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes,
+        0x0000000fffe00000ull);   // 36-bit firmware addresses and 2 MiB aligned
+  }
   if (!buffer) {
-    note("dma: no %u MiB contiguous below 2^36", bytes >> 20);
+    if (scattered) note("dma: no %u MiB of wired pages", bytes >> 20);
+    else note("dma: no %u MiB contiguous below 2^36", bytes >> 20);
     return false;
   }
-  if (buffer->prepare() != kIOReturnSuccess) {
+  if (buffer->prepare() != kIOReturnSuccess) {   // wired for the radio's life, until complete()
     buffer->release();
     note("dma: the window could not be prepared");
     return false;
   }
-  const DmaPhysicalRun run = dmaPhysicalRun(bytes, [&](uint64_t offset, uint64_t &available) {
-    IOByteCount contiguous = 0;
-    const uint64_t pa = buffer->getPhysicalSegment(offset, &contiguous, kIOMemoryMapperNone);
-    available = contiguous;
-    return pa;
-  });
-  const uint64_t pa = run.base;
+  uint64_t pa = 0, runBytes = 0;
   uint8_t *cached = static_cast<uint8_t *>(buffer->getBytesNoCopy());
-  if (!cached || (pa & (kIovaBlockBytes - 1)) || !run.covers(bytes, 1ull << 36) || !pianoram::rangeManaged(pa, bytes)) {
+  bool usable = cached != nullptr;
+  if (scattered) {
+    pa = dmaPage(buffer, 0);   // the first page, for the log; iovaWindow() checks every page as it writes the leaf
+    usable = usable && pa != 0;
+  } else {
+    const DmaPhysicalRun run = dmaPhysicalRun(bytes, [&](uint64_t offset, uint64_t &available) {
+      IOByteCount contiguous = 0;
+      const uint64_t seg = buffer->getPhysicalSegment(offset, &contiguous, kIOMemoryMapperNone);
+      available = contiguous;
+      return seg;
+    });
+    pa = run.base;
+    runBytes = run.bytes;
+    usable = usable && !(pa & (kIovaBlockBytes - 1)) && run.covers(bytes, 1ull << 36) && pianoram::rangeManaged(pa, bytes);
+  }
+  if (!usable) {
     buffer->complete();
     buffer->release();
-    note("dma: the window is not usable (pa %#llx contiguous %llu)", (unsigned long long)pa, (unsigned long long)run.bytes);
+    note("dma: the window is not usable (pa %#llx contiguous %llu)", (unsigned long long)pa, (unsigned long long)runBytes);
     return false;
   }
   bzero(cached, size_t(bytes));
@@ -1690,20 +1723,21 @@ bool dmaWindow(uint32_t bytes)
   }
   gDmaMap = map;
   gDmaBuffer = buffer;
-  gDmaPa = pa;
-  // piano-wifi-iova=1: the chip's addresses are the 32-bit window's, which the SMMU translates to this range (iovaWindow()
+  gDmaPa = scattered ? 0 : pa;
+  // piano-wifi-iova=1: the chip's addresses are the 32-bit window's, which the SMMU translates to these pages (iovaWindow()
   // below, called once stream 0x1401 has its bank); otherwise they are physical, which only works while the stream bypasses.
-  arenaInit(gArena, va, gArgs.iova ? uint64_t(kIovaWindowBase) : pa, uint32_t(bytes));
-  note("dma: %u MiB at %#llx (write-combined mapping %p), the endpoint's addresses are %s",
-       bytes >> 20, (unsigned long long)pa, va,
-       gArgs.iova ? "this window's 32-bit addresses (stream 0x1401 translates)" : "physical (stream 0x1401 bypasses)");
+  arenaInit(gArena, va, scattered ? uint64_t(kIovaWindowBase) : pa, uint32_t(bytes));
+  note("dma: %u MiB %s %#llx (write-combined mapping %p), the endpoint's addresses are %s",
+       bytes >> 20, scattered ? "of wired pages, the first at" : "at", (unsigned long long)pa, va,
+       scattered ? "this window's 32-bit addresses (stream 0x1401 translates)" : "physical (stream 0x1401 bypasses)");
   return true;
 }
 
 // ---- the 32-bit window for the endpoint's stream (WifiSmmuWindow.h), with piano-wifi-iova=1 ----
 // The page table is a buffer of its own, not part of the window: the chip can reach every byte of the window, and its own
 // translation tables must not be among them. The table is cacheable and cleaned to the point of coherency once, as the SMMU's
-// walker is not coherent with the CPU's caches (the bank walks non-cacheable).
+// walker is not coherent with the CPU's caches (the bank walks non-cacheable). It is the one contiguous piece (L1 + L2 + one L3
+// page per 2 MiB: 108 KiB for 50 MiB); the window's pages are whatever the lease holds.
 IOBufferMemoryDescriptor *gIovaTable;
 iova::Plan gIovaPlan;
 bool gIovaFenced;
@@ -1718,51 +1752,53 @@ bool iovaWindow()
   }
   const unsigned outputBits = iova::kPaBits[gIovaPlan.pasize];
   const uint32_t bytes = gArena.bytes;
-  if (!pianoram::PaGate::fits(gDmaPa, bytes, outputBits)) {
-    note("iova: the DMA window exceeds the bank's %u-bit output", outputBits);
-    return false;
-  }
+  const uint64_t tableBytes = (iova::tableBytes(bytes) + PAGE_SIZE - 1) & ~uint64_t(PAGE_SIZE - 1);
+  // PIANOMEM-CONTIG: the SMMU walks the table by physical address: the level-2 and level-3 pages sit at tablePa + page * 4 KiB.
   IOBufferMemoryDescriptor *table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-      kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), iova::kTableBytes,
+      kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), tableBytes,
       0x0000000ffffff000ull);   // 36 bits, 4 KiB aligned
   if (!table || table->prepare() != kIOReturnSuccess) {
     if (table) table->release();
-    note("iova: no page table of %llu bytes", (unsigned long long)iova::kTableBytes);
+    note("iova: no page table of %llu bytes", (unsigned long long)tableBytes);
     return false;
   }
   IOByteCount contiguous = 0;
   const uint64_t tablePa = table->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
   uint64_t *words = static_cast<uint64_t *>(table->getBytesNoCopy());
-  if (!tablePa || !words || contiguous < iova::kTableBytes || !pianoram::rangeManaged(tablePa, iova::kTableBytes) ||
-      !pianoram::PaGate::fits(tablePa, iova::kTableBytes, outputBits)) {
+  if (!tablePa || !words || contiguous < tableBytes || !pianoram::rangeManaged(tablePa, tableBytes) ||
+      !pianoram::PaGate::fits(tablePa, tableBytes, outputBits)) {
     table->complete();
     table->release();
     note("iova: the page table is not usable (pa %#llx)", (unsigned long long)tablePa);
     return false;
   }
   iova::Window window;
-  if (!iova::buildWindow(window, words, words + 512, tablePa, gDmaPa, bytes, kIovaWindowBase)) {
+  IOBufferMemoryDescriptor *lease = gDmaBuffer;
+  if (!lease || !iova::buildWindow(window, words, tablePa, bytes, kIovaWindowBase, uint64_t(1) << outputBits,
+                                   [lease](uint32_t off) { return dmaPage(lease, off); })) {
     table->complete();
     table->release();
-    note("iova: the window (%#x + %u MiB over %#llx) does not fit the rule", kIovaWindowBase, bytes >> 20,
-         (unsigned long long)gDmaPa);
+    note("iova: the window (%#x + %u MiB over %u leased pages) does not fit the rule", kIovaWindowBase, bytes >> 20,
+         bytes / uint32_t(PAGE_SIZE));
     return false;
   }
-  note("iova: window %#x + %u MiB -> %#llx in %u blocks of 2 MiB, table at %#llx; SMMU groups %u banks %u pages %u: %s slot %u "
-       "bank %u (output %u bits)",
-       window.base, window.bytes >> 20, (unsigned long long)gDmaPa, window.blocks,
-       (unsigned long long)tablePa, gIovaPlan.groups, gIovaPlan.banks, gIovaPlan.pages,
+  note("iova: window %#x + %u MiB -> %u leased 4 KiB pages (first %#llx), table %llu KiB at %#llx; SMMU groups %u banks %u pages "
+       "%u: %s slot %u bank %u (output %u bits)",
+       window.base, window.bytes >> 20, window.bytes / uint32_t(PAGE_SIZE), (unsigned long long)dmaPage(lease, 0),
+       (unsigned long long)(tableBytes >> 10), (unsigned long long)tablePa, gIovaPlan.groups, gIovaPlan.banks, gIovaPlan.pages,
        gIovaPlan.reuse ? "the stream's own" : "free", gIovaPlan.slot, gIovaPlan.bank, outputBits);
-  // The self-check before the chip is given any of these addresses: every block translates to where the window really is.
-  for (uint32_t block = 0; block < window.blocks; ++block) {
-    const uint64_t at = uint64_t(window.base) + uint64_t(block) * kIovaBlockBytes;
-    if (iova::translate(window, at) == gDmaPa + uint64_t(block) * kIovaBlockBytes) continue;
+  // The self-check before the chip is given any of these addresses: every page of the window translates to where the lease's
+  // page really is.
+  for (uint32_t off = 0; off < window.bytes; off += uint32_t(PAGE_SIZE)) {
+    const uint64_t at = uint64_t(window.base) + off;
+    const uint64_t want = dmaPage(lease, off);
+    if (want && iova::translate(window, at) == want) continue;
     note("iova: the table does not translate %#llx: the window is not usable", (unsigned long long)at);
     table->complete();
     table->release();
     return false;
   }
-  cleanToPoc(words, size_t(iova::kTableBytes));
+  cleanToPoc(words, size_t(tableBytes));
   gIovaTable = table;
   gIovaFenced = false;
   const uint64_t deadline = nowMs() + 100;
