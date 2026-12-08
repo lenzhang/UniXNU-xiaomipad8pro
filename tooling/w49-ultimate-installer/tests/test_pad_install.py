@@ -643,8 +643,9 @@ finally:
             with self.subTest(sku=name):
                 self.setUp()
                 self.setup_image(window=row.owned)
-                rc, output = self.run_tool("--unverified-ram")
-                self.assertNotEqual(rc, 0, "--unverified-ram is no longer an option of the installer")
+                with self.assertRaises(SystemExit) as stopped:   # main() runs in-process: argparse exits on the removed flag
+                    self.run_tool("--unverified-ram")
+                self.assertEqual(stopped.exception.code, 2, "--unverified-ram is no longer an option of the installer")
                 rc, output = self.run_tool()
                 self.assertEqual(rc, 0, output)
                 self.assertIn(f"{row.window_mib} MiB RAM window ({name})", output)
