@@ -524,7 +524,9 @@ class Session:
         return 'unknown contents', None
 
     def esp_by_sha(self, sha):
-        """The build record (out/persistent/*.json) of the ESP image with this sha256, else None (installed.json is no record)."""
+        """The build record (out/persistent/*.json) of the ESP image with this sha256, else None (installed.json is no record).
+        A record that cannot be read (a *.json symlink whose target was offloaded to the NAS) is skipped with a note: it can
+        name no ESP."""
         if not sha:
             return None
         for path in sorted(OUT.glob('*.json')):
@@ -532,7 +534,8 @@ class Session:
                 continue
             try:
                 record = json.loads(path.read_text())
-            except ValueError:
+            except (ValueError, OSError) as exc:
+                self.log(f'skip {path.name}: {exc}')
                 continue
             if isinstance(record, dict) and record.get('sha256') == sha and record.get('image'):
                 return record

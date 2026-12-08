@@ -171,7 +171,8 @@ def expect_files(img, state):
 
 def resolve_record(out, name_or_sha):
     """The build record of the ESP with this image name or sha256, from OUT (the ledger installed.json names the installed
-    one); None when unknown."""
+    one); None when unknown. The scan skips a record it cannot read (a *.json symlink whose target was offloaded to the NAS):
+    it can name no ESP; a record the caller named explicitly must still be readable or this stops loudly."""
     if name_or_sha:
         path = out / (name_or_sha.removesuffix('.img') + '.json')
         if path.is_file():
@@ -181,12 +182,16 @@ def resolve_record(out, name_or_sha):
                     return record
             except ValueError:
                 pass
+        elif path.is_symlink():
+            raise Stop(f'{path.name}: the record {name_or_sha} names is an unreadable symlink '
+                       f'(target {os.readlink(path)!r} is gone)')
     for path in sorted(out.glob('*.json')):
         if path.name == 'installed.json':
             continue
         try:
             record = json.loads(path.read_text())
-        except ValueError:
+        except (ValueError, OSError) as exc:
+            log(f'skip {path.name}: {exc}')
             continue
         if isinstance(record, dict) and record.get('sha256') == name_or_sha and record.get('image'):
             return record

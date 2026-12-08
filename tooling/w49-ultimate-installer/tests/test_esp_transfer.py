@@ -140,6 +140,27 @@ class ConcurrentWritersTests(unittest.TestCase):
         writer.Server = FixtureServer
         return writer
 
+    def test_record_scan_skips_a_dangling_symlink_and_a_named_one_stops(self):
+        # r5u9o-pad2: a *.json symlink in out/persistent whose target was offloaded to the NAS crashed the scan
+        # (FileNotFoundError); the scan must skip it with a note, while the record the caller names must still be readable.
+        with tempfile.TemporaryDirectory(prefix="esp-dangling-", dir=HERE) as temp:
+            root = Path(temp)
+            common = ModuleType("common")
+            common.DEVICE = root
+            common.LBA = 4096
+            with patch.dict(sys.modules, {"common": common, "unit_profile": ModuleType("unit_profile")}):
+                with patch.object(sys, "path", sys.path.copy()):
+                    writer = self.load_writer("esp-write-pad2")
+            writer.LOG = None
+            (root / "esp-good.json").write_text(json.dumps({"sha256": "cafe", "image": "esp-good.img"}))
+            (root / "esp-a-offloaded.json").symlink_to(root / "nas-target.json")   # target never exists; sorts before the good record
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(writer.resolve_record(root, "cafe"), {"sha256": "cafe", "image": "esp-good.img"})
+            self.assertIn("skip esp-a-offloaded.json:", out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(pad_esp_transfer.Stop):
+                    writer.resolve_record(root, "esp-a-offloaded.img")
+
     def install_and_restore(self, writer, root, index, downloads, uploads, *, fail_stage=False):
         root.mkdir()
         original = bytes([65 + index]) * (2 * MIB)

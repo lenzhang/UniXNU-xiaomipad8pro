@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Offline regression tests for the GPT, verified backups and live boot identity."""
+import contextlib
 import hashlib
 import importlib.util
+import io
+import json
 import plistlib
 import struct
 import subprocess
@@ -55,6 +58,34 @@ class BootMenuCompatibility(unittest.TestCase):
                   patch.object(common, 'adt_ram_window', return_value=13956546560) as window):
                 self.assertEqual(session.esp_window({'image': 'fixture.img', 'sha256': 'fixture'}), 13956546560)
                 window.assert_called_once_with(b'daily ADT')
+
+
+class DanglingRecordSymlink(unittest.TestCase):
+    """r5u9o-pad2: a *.json symlink in out/persistent whose target was offloaded to the NAS crashed the record scans
+    (FileNotFoundError); every scan skips it with a skip line, and a record the caller names explicitly must be readable."""
+
+    def test_persist_writer_scan_skips_unreadable_json(self):
+        writer = load('esp-write-pad2')
+        writer.LOG = None
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'esp-good.json').write_text(json.dumps({'sha256': 'cafe', 'image': 'esp-good.img'}))
+            (root / 'esp-a-offloaded.json').symlink_to(root / 'nas-target.json')   # target never exists; sorts before the good record
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(writer.resolve_record(root, 'cafe'), {'sha256': 'cafe', 'image': 'esp-good.img'})
+                self.assertIn('skip esp-a-offloaded.json:', out.getvalue())
+                with self.assertRaises(writer.Stop):
+                    writer.resolve_record(root, 'esp-a-offloaded.img')
+
+    def test_maint_session_scan_skips_unreadable_json(self):
+        session = maint.Session.__new__(maint.Session)
+        session.log = Mock()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(maint, 'OUT', Path(tmp)):
+            (Path(tmp) / 'esp-good.json').write_text(json.dumps({'sha256': 'cafe', 'image': 'esp-good.img'}))
+            (Path(tmp) / 'esp-a-offloaded.json').symlink_to(Path(tmp) / 'nas-target.json')   # target never exists; sorts first
+            self.assertEqual(session.esp_by_sha('cafe'), {'sha256': 'cafe', 'image': 'esp-good.img'})
+        session.log.assert_called_once()
+        self.assertIn('skip esp-a-offloaded.json:', session.log.call_args[0][0])
 
 
 def sha(data):
