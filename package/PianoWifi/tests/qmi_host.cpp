@@ -2042,34 +2042,89 @@ static void testDmaPhysicalRun()
   }).covers(24 * mib, limit));
 }
 
+// The scattered lease: window page n lives at a page the allocator happened to give, never next to the previous one.
+static uint64_t scatteredPage(uint32_t off)
+{
+  constexpr uint64_t pages = 50u * 256;   // 50 MiB of 4 KiB pages
+  const uint64_t n = off / 4096;
+  return 0x880000000ull + ((n * 7919) % pages) * 4096;   // 7919 is prime: a bijection, and neighbours are 31 MiB apart
+}
+
 static void testWindow()
 {
-  // The table and its translations.
-  std::vector<uint64_t> table(2 * 512, 0);
+  // The table (L1 + L2 + one L3 page per 2 MiB of the window) and the walk of every page of the window.
+  constexpr uint64_t limit = 1ull << 40;
+  const uint64_t tablePa = 0x8c0100000ull;
+  CHECK(iova::tableBytes(2u << 20) == 3 * 4096ull);
+  CHECK(iova::tableBytes(24u << 20) == 14 * 4096ull);
+  CHECK(iova::tableBytes(50u << 20) == 27 * 4096ull);   // 108 KiB for the largest window (the analysis's number)
+  std::vector<uint64_t> table(iova::tableBytes(50u << 20) / 8, 0);
   iova::Window w;
-  const uint64_t tablePa = 0x8c0100000ull, arenaPa = 0x8c2000000ull;
-  CHECK(iova::buildWindow(w, table.data(), table.data() + 512, tablePa, arenaPa, 24u << 20, kIovaWindowBase));
-  CHECK(w.blocks == 12 && w.bytes == (24u << 20));
+  CHECK(iova::buildWindow(w, table.data(), tablePa, 24u << 20, kIovaWindowBase, limit, scatteredPage));
+  CHECK(w.bytes == (24u << 20) && w.base == kIovaWindowBase && w.tablePa == tablePa);
   CHECK((table[0] & 3) == iova::kDescTable && (table[0] & iova::kOutMask) == tablePa + 4096);
-  for (uint32_t block = 0; block < w.blocks; ++block) {
-    const uint64_t iova = kIovaWindowBase + uint64_t(block) * kIovaBlockBytes;
-    CHECK(iova::translate(w, iova) == arenaPa + uint64_t(block) * kIovaBlockBytes);
-    CHECK(iova::translate(w, iova + 0x1000) == arenaPa + uint64_t(block) * kIovaBlockBytes + 0x1000);
-    CHECK(iova::busOf(w, uint64_t(block) * kIovaBlockBytes) == iova);
+  const uint32_t firstSlot = kIovaWindowBase / kIovaBlockBytes;
+  for (uint32_t block = 0; block < 12; ++block) {
+    CHECK((table[512 + firstSlot + block] & iova::kOutMask) == tablePa + uint64_t(2 + block) * 4096);
+    CHECK((table[512 + firstSlot + block] & 3) == iova::kDescTable);
   }
+  CHECK(table[512 + firstSlot + 12] == 0);   // nothing past the window
+  uint64_t scattered = 0;
+  for (uint32_t off = 0; off < w.bytes; off += 4096) {
+    const uint64_t at = uint64_t(kIovaWindowBase) + off;
+    CHECK(iova::translate(w, at) == scatteredPage(off));
+    CHECK(iova::translate(w, at + 0xfff) == scatteredPage(off) + 0xfff);
+    CHECK(iova::busOf(w, off) == at);
+    if (off && scatteredPage(off) != scatteredPage(off - 4096) + 4096) ++scattered;
+    const uint64_t leaf = table[(2u + off / kIovaBlockBytes) * 512 + ((off >> 12) & 511)];
+    CHECK(leaf == iova::pageDesc(scatteredPage(off)) && (leaf & 3) == iova::kDescPage);
+  }
+  CHECK(scattered > 6000);   // the fixture really is scattered (no run of two pages is adjacent but a few)
   CHECK(iova::translate(w, kIovaWindowBase - 0x1000) == 0);                    // just below the window
   CHECK(iova::translate(w, kIovaWindowBase + w.bytes) == 0);                   // just above it
   CHECK(iova::translate(w, 0x40000000) == 0);                                  // another gigabyte: nothing is mapped
   CHECK(iova::busOf(w, w.bytes) == 0);
-  CHECK(iova::blockDesc(arenaPa) == (arenaPa | iova::kLeafRw | iova::kDescBlock));
-  // What the builder refuses: a window or a range that is not 2 MiB aligned, a size that is not whole blocks, a window that would
-  // leave the first gigabyte, and a table that is not page aligned.
+  CHECK(iova::pageDesc(0x880001000ull) == (0x880001000ull | iova::kLeafRw | iova::kDescPage));
+  // A broken descriptor on the walk is not translated: the walk checks L1, L2 and the leaf.
+  {
+    std::vector<uint64_t> broken = table;
+    iova::Window bw = w;
+    bw.tables = broken.data();
+    broken[(2 + 3) * 512 + 7] = 0;
+    CHECK(iova::translate(bw, kIovaWindowBase + 3 * kIovaBlockBytes + 7 * 4096) == 0);
+    CHECK(iova::translate(bw, kIovaWindowBase + 3 * kIovaBlockBytes + 8 * 4096) != 0);
+    broken[512 + firstSlot + 3] = 0;
+    CHECK(iova::translate(bw, kIovaWindowBase + 3 * kIovaBlockBytes + 8 * 4096) == 0);
+    broken[0] = 0;
+    CHECK(iova::translate(bw, kIovaWindowBase) == 0);
+  }
+  // The largest window (50 MiB) builds and every page of it walks.
+  {
+    iova::Window big;
+    CHECK(iova::buildWindow(big, table.data(), tablePa, 50u << 20, kIovaWindowBase, limit, scatteredPage));
+    for (uint32_t off = 0; off < big.bytes; off += 4096)
+      CHECK(iova::translate(big, uint64_t(kIovaWindowBase) + off) == scatteredPage(off));
+  }
+  // What the builder refuses: a window that is not 2 MiB aligned, a size that is not whole pages, a window that would leave the
+  // first gigabyte, a table that is not page aligned, a page that is zero, unaligned or beyond the output size, a table beyond it.
   iova::Window bad;
-  CHECK(!iova::buildWindow(bad, table.data(), table.data() + 512, tablePa, arenaPa + 0x1000, 24u << 20, kIovaWindowBase));
-  CHECK(!iova::buildWindow(bad, table.data(), table.data() + 512, tablePa, arenaPa, (24u << 20) + 4096, kIovaWindowBase));
-  CHECK(!iova::buildWindow(bad, table.data(), table.data() + 512, tablePa, arenaPa, 24u << 20, 0x40000000));
-  CHECK(!iova::buildWindow(bad, table.data(), table.data() + 512, tablePa + 1, arenaPa, 24u << 20, kIovaWindowBase));
-  CHECK(!iova::buildWindow(bad, nullptr, nullptr, tablePa, arenaPa, 24u << 20, kIovaWindowBase));
+  CHECK(!iova::buildWindow(bad, table.data(), tablePa, 24u << 20, kIovaWindowBase + 0x1000, limit, scatteredPage));
+  CHECK(!iova::buildWindow(bad, table.data(), tablePa, (24u << 20) + 100, kIovaWindowBase, limit, scatteredPage));
+  CHECK(!iova::buildWindow(bad, table.data(), tablePa, 0, kIovaWindowBase, limit, scatteredPage));
+  CHECK(!iova::buildWindow(bad, table.data(), tablePa, 24u << 20, 0x40000000, limit, scatteredPage));
+  CHECK(!iova::buildWindow(bad, table.data(), tablePa, 0x30000000, kIovaWindowBase, limit, scatteredPage));   // past 1 GiB
+  CHECK(!iova::buildWindow(bad, table.data(), tablePa + 1, 24u << 20, kIovaWindowBase, limit, scatteredPage));
+  CHECK(!iova::buildWindow(bad, nullptr, tablePa, 24u << 20, kIovaWindowBase, limit, scatteredPage));
+  CHECK(!iova::buildWindow(bad, table.data(), tablePa, 24u << 20, kIovaWindowBase, (1ull << 48) + 1, scatteredPage));
+  CHECK(!iova::buildWindow(bad, table.data(), limit - 4096, 24u << 20, kIovaWindowBase, limit, scatteredPage));   // table past the top
+  CHECK(!bad.tables && !bad.bytes);
+  for (uint32_t badOff : {0u, 4096u, (12u << 20) + 8192u, (24u << 20) - 4096u}) {
+    for (uint64_t badPa : {uint64_t(0), scatteredPage(badOff) + 1, limit, limit - 2048}) {
+      CHECK(!iova::buildWindow(bad, table.data(), tablePa, 24u << 20, kIovaWindowBase, limit, [&](uint32_t off) {
+        return off == badOff ? badPa : scatteredPage(off);
+      }));
+    }
+  }
 
   // The plan: a free group and the highest free bank below the top one.
   SmmuModel model;
@@ -2104,15 +2159,20 @@ static void testWindow()
   CHECK(iova::plan(kStreamEndpoint, kSmmuBytes, (1ull << 36) + 4096, rd7).error);
   {
     using namespace piano_ram_fixture;
-    uint64_t l1[512]{}, l2[512]{};
+    // A leaf is only ever a managed page: the kext's page callback returns zero for one that is not.
+    std::vector<uint64_t> fixtureTable(iova::tableBytes(blockBytes) / 8);
     iova::Window window;
     for (uint64_t pa : managed) {
       CHECK(pianoram::rangeManaged(pa, blockBytes, managedPage));
-      CHECK(iova::buildWindow(window, l1, l2, managed[0], pa, blockBytes, kIovaWindowBase));
+      auto page = [&](uint32_t off) { return pianoram::pageManaged(pa + off, managedPage) ? pa + off : uint64_t(0); };
+      CHECK(iova::buildWindow(window, fixtureTable.data(), managed[0], blockBytes, kIovaWindowBase, kDramTop, page));
       CHECK(iova::translate(window, kIovaWindowBase + 4096) == pa + 4096);
     }
-    for (uint64_t pa : firmware)
+    for (uint64_t pa : firmware) {
       CHECK(!pianoram::rangeManaged(pa, blockBytes, managedPage));
+      auto page = [&](uint32_t off) { return pianoram::pageManaged(pa + off, managedPage) ? pa + off : uint64_t(0); };
+      CHECK(!iova::buildWindow(window, fixtureTable.data(), managed[0], blockBytes, kIovaWindowBase, kDramTop, page));
+    }
   }
   SmmuModel noStage1;
   noStage1.regs[iova::kIdr0] = 128;
