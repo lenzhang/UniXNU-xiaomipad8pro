@@ -1863,6 +1863,11 @@ static void testIovaRungFallback()
         CHECK(x.m->translate(kStreamSecond, bases[n] + 4096 * i + 0x10, &pa) && pa == x.mem.arena.arenaPages[i] + 0x10);
       }
       CHECK(!vsmmu::walk(x.b->tables, bases[n] + bytes));   // the block after the arena: walk only, a DMA read would latch FSR
+      // M0: the model's 684 MiB arena is non-adjacent pages (an adopted pair, then every other page), and every page of it is
+      // under the table: its own backing, or nothing for the guards.
+      CHECK(session::paRuns(x.mem.arena.arenaPages, pages) == pages - 1);
+      for (unsigned i = 0; i < pages; ++i)
+        CHECK(vsmmu::walk(x.b->tables, bases[n] + 4096 * i) == (x.mem.layout.mapped(i) ? x.mem.arena.arenaPages[i] : 0));
       // The first session alone in HIGH; the others beside the ranges held for their owners.
       CHECK(x.b->arenaIova.usedMib(false) == (n == 0 ? 684 : 1368) && x.b->arenaIova.usedMib(true) == (n == 2 ? 684 : 0));
       CHECK(x.m->translate(kStreamFirst, kIovaBase, &pa) && pa == x.b->dma.pages[0]);

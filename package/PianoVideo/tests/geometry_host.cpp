@@ -491,6 +491,69 @@ static void fourWideArenasTest() {
   std::puts("four 684 MiB arenas walked: two in HIGH (one across 0xC0000000), two in LOW; the 771-page table is today's");
 }
 
+// M0: the arena is allocated at the kernel page size (kArenaAllocAlign), so XNU hands the table ordinary pages: on a warm
+// system, runs of mixed lengths with other owners' pages between them. Whatever the list's shape, the table gives every arena
+// page its own leaf (its backing, or nothing for a guard), the rest of the table does not depend on it, and pa-runs (the
+// session arena log line) counts the list's runs: 1 was the contiguous arena XNU made at a 16 KiB alignment.
+static void scatteredArenaTest() {
+  constexpr unsigned pages = 684u * 1024 * 1024 / 4096, count = vsmmu::kMaxSessionTablePages;
+  const uint32_t bytes = 684u * 1024 * 1024;
+  CHECK(kArenaAllocAlign == 4096);
+  Layout l;
+  CHECK(l.initHevc(3840, 2176, 10) && l.place(kArenaBase) && l.base == kArenaBase && l.arenaBytes() == bytes);
+  std::vector<uint64_t> contiguous(pages), isolated(pages), warm(pages);
+  // A warm system's list: runs of 1 to 16 pages (a buddy allocator's orders), one to three pages apart, above the tables
+  // and the UC region. The same list every run.
+  uint32_t rng = 0x56340001u;
+  unsigned runs = 0;
+  for (unsigned i = 0, at = 0x10000000u / 4096u; i < pages; ++runs) {
+    rng = rng * 1664525u + 1013904223u;
+    unsigned len = 1u << (rng >> 8) % 5u;
+    if (len > pages - i) len = pages - i;
+    for (unsigned k = 0; k < len; ++k, ++i) warm[i] = kWin + 0x10000000ull + 4096ull * (at + k);
+    at += len + 1 + (rng >> 16) % 3u;
+  }
+  for (unsigned i = 0; i < pages; ++i) {
+    contiguous[i] = kWin + 0x40000000ull + 4096ull * i;   // the arena XNU used to make: one physical span
+    isolated[i] = kWin + 0x60000000ull + 8192ull * i;      // no two arena pages adjacent
+  }
+  CHECK(runs > pages / 16 && runs < pages);
+  CHECK(paRuns(nullptr, 0) == 0 && paRuns(contiguous.data(), pages) == 1 && paRuns(isolated.data(), pages) == pages);
+  CHECK(paRuns(warm.data(), pages) == runs);
+  std::vector<uint64_t> words(count * 512), uc(vsmmu::kUcPages);
+  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kWin + i * 4096ull;
+  vsmmu::Tables t{words.data(), kWin + 0x2000000, count};
+  CHECK(vsmmu::build(t, uc.data(), uc.size(), kWin + 0x3000000));
+  const unsigned first = vsmmu::arenaLeaf(kArenaBase);
+  // Every page of the arena to its own backing or to nothing (guards); the last byte of every buffer; none past it.
+  const auto walkAll = [&](const std::vector<uint64_t> &backing) {
+    for (unsigned i = 0; i < pages; ++i) CHECK(vsmmu::walk(t, kArenaBase + 4096 * i) == (l.mapped(i) ? backing[i] : 0));
+    for (unsigned i = 0; i < l.used; ++i) {
+      const auto &b = l.buf[i];
+      CHECK(vsmmu::walk(t, b.iova() + b.size - 1) == backing[(b.off + b.size - 1) / 4096] + (b.size - 1) % 4096);
+      CHECK(!vsmmu::walk(t, b.iova() + ((b.capacity + 16383) & ~16383u)));
+    }
+    CHECK(!vsmmu::walk(t, kArenaBase + bytes));
+  };
+  CHECK(buildArena(t, l, contiguous.data()));
+  walkAll(contiguous);
+  const auto one = words;
+  for (const std::vector<uint64_t> *list : {&isolated, &warm}) {
+    CHECK(unmapArena(t, kArenaBase, bytes));
+    for (unsigned i = 0; i < pages; ++i) CHECK(!vsmmu::walk(t, kArenaBase + 4096 * i));
+    CHECK(buildArena(t, l, list->data()));
+    walkAll(*list);
+    // The list changes what the mapped leaves name, nothing else: the guards stay unmapped, the L2 links, the core table
+    // and the UC region stay as the contiguous build left them.
+    for (unsigned i = 0; i < pages; ++i) CHECK(bool(words[first + i]) == bool(one[first + i]));
+    for (unsigned i = 0; i < count * 512; ++i)
+      if (i < first || i >= first + pages) CHECK(words[i] == one[i]);
+  }
+  CHECK(vsmmu::walk(t, kIovaBase) == uc[0] && vsmmu::walk(t, kArenaBase - 4096) == kWin + 0x3000000);   // the UC region and its scratch alias
+  std::printf("684 MiB arena on scattered pages: contiguous (1 run), isolated (%u runs) and a warm list (%u runs, runs of at most 16 pages) all walked page by page\n",
+              pages, runs);
+}
+
 static void hevcTests() {
   CHECK(vsmmu::kMaxSessionTablePages == 1496 && vsmmu::kHighOnlyTablePages == 771 && kArenaBase + kArenaIovaBytes == kIovaLimit);
   CHECK(!vsmmu::sessionTablePages(0) && !vsmmu::sessionTablePages(1));
@@ -806,6 +869,7 @@ int main() {
   wideIovaTest();
   rungIovaTest();
   fourWideArenasTest();
+  scatteredArenaTest();
   CHECK(adoptedArenas > 0);   // the adopted low bank backed at least one arena
   std::printf("geometry: %s (%u failures, %u arenas also covered adopted region0 pages)\n", failures ? "FAIL" : "PASS", failures, adoptedArenas);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;

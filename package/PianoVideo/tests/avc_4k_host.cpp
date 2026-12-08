@@ -276,6 +276,8 @@ void wideArenaPages() {
   vsmmu::Tables t{words.data(), testram::kWindowStretch + 0x2000000, tables};
   CHECK(vsmmu::build(t, uc.data(), uc.size(), testram::kWindowStretch + 0x3000000));
   CHECK(session::buildArena(t, layout, pages.data()));
+  // M0: one adopted run, then window pages no two of which are adjacent: the session arena log line's pa-runs for this list.
+  CHECK(session::paRuns(pages.data(), count) == 1 + count - low / 4096);
   for (unsigned i = 0; i < layout.used; ++i) {
     const auto &b = layout.buf[i];
     CHECK(vsmmu::walk(t, b.iova()) == pages[b.off / 4096]);
@@ -283,9 +285,9 @@ void wideArenaPages() {
   }
   std::printf("AVC4K_WIDE_MAP 4096x2176 layout %u on adopted region0 pages + window pages\n", layout.bytes);
   CHECK(!vsmmu::walk(t, session::kArenaBase + layout.arenaBytes()));
-  // Mapping the same layout on window pages only.
+  // Mapping the same layout on window pages only: the contiguous list XNU used to make is one run.
   for (unsigned i = 0; i < count; ++i) pages[i] = testram::kWindowStretch + 0x10000000 + 4096ull * i;
-  CHECK(session::buildArena(t, layout, pages.data()));
+  CHECK(session::buildArena(t, layout, pages.data()) && session::paRuns(pages.data(), count) == 1);
   // A firmware page is refused.
   pages[0] = 0x9c300000ull;
   CHECK(!session::buildArena(t, layout, pages.data()));
