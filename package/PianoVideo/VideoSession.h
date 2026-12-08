@@ -342,6 +342,11 @@ public:
   // worker that read another session's packet consume it there without treating its session id as a protocol error.
   int (*routeResponse)(void *, SelfTest &, const uint32_t *, uint32_t) = nullptr;
   void *routeContext = nullptr;
+  // An error a SIBLING's pump routed into this session (ResponseDispatcher::route sets it when the routed packet
+  // records r.error here): only such an error ends a non-cleanup wait early. An error this session recorded itself —
+  // a rejected stage property, fail() without a return — keeps the original single-session flow: the wait drains the
+  // remaining answers until done. Cleared when the wait consumes it.
+  bool routedError = false;
   // The arena behind this session's layout. A native session binds its own (SessionArena: one per live session, owned
   // by its NativeOwner); a host peer without one keeps reading its owner's `dma.arena`, the original single view (an owner
   // that has no such member, the core itself, reads none: every transaction on it binds a session arena).
@@ -1098,9 +1103,13 @@ public:
       if (rc && (!cleanup || failClosedCleanup))
         return rc;
       // A packet another worker read may have recorded this session's error (a routed session-local HFI error): the
-      // wake hook ended the wait, and the error ends it here too, not the budget.
-      if (r.error && !cleanup)
+      // wake hook ended the wait, and the error ends it here too, not the budget. Only a routed error does: an error
+      // this session recorded itself (a rejected stage property, fail() without a return) keeps the original flow —
+      // the wait drains the remaining answers until done(), byte-identically to the single-session case.
+      if (r.error && !cleanup && routedError) {
+        routedError = false;
         return r.error;
+      }
       if (failClosedCleanup && r.error) return r.error;
       if (done() && (cleanup || !retryAwaitingReply()))
         return 0;
@@ -1477,9 +1486,15 @@ template <class Owner> class ResponseDispatcher {
       if (tx && tx->sessionId == b[1] && !tx->r.closed) {
         if (tx->streaming && tx->history && tx->tracePacketHistory())
           tx->history->messages.add(b, bytes, tx->o.hw.nowUs());
+        const uint32_t serial = tx->errorSerial;
         const int rc = tx->receive(b, bytes);
         // The target owns a session-local protocol error. Only a core-global system error is also actionable by the reader.
-        if (tx != &from && d.wake) d.wake(d.wakeContext);
+        if (tx != &from) {
+          // An error recorded here by a sibling's pump ends that owner's own wait (routedError, consumed there);
+          // an error the owner recorded by its own pump never sets it — its wait drains to done as a single session's did.
+          if (tx->errorSerial != serial) tx->routedError = true;
+          if (d.wake) d.wake(d.wakeContext);
+        }
         return rc == kErrSysError ? rc : 0;
       }
     // Unknown, closed or detached: a malformed message, or a system failure, is still the reading session's to report.

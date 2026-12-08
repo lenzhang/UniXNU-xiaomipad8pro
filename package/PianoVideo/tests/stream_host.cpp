@@ -341,6 +341,41 @@ static void stageRejection()
   }
 }
 
+// A routed error belongs to the owner it was routed into: ResponseDispatcher::route marks it (routedError) and only
+// such an error ends a non-cleanup wait early. A single session is byte-identically the pre-routing flow — the
+// rejected-stage transcript above is that case — and an error its own pump recorded never ends a wait: the loop
+// drains the remaining answers to done or the budget exactly as it did before the dispatcher existed.
+static void routedErrorTests()
+{
+  Fixture f;
+  stageGeometry(f,1280,720);
+  f.start(1);
+  ResponseDispatcher<Peer> dispatcher;
+  CHECK(dispatcher.attach(0,f.tx));
+  // A second live session on the same core queues: its own layout, its own id, nothing submitted.
+  Layout second; CHECK(second.init(1280,720));
+  SelfTest<Peer> other(f.peer,second);
+  other.streaming=true; other.checkGolden=false;
+  other.sessionId=0x56369999u;
+  CHECK(dispatcher.attach(1,other));
+  // A's pump reads B's packet: the session-local error stays with B (routed, not stale); the reader is untouched.
+  f.peer.reply({Peer::packet(0x03000162,kHfiFwSessionError,2,1,{2})},0x56369999u);
+  CHECK(f.tx.pump()==0 && f.tx.r.error==0 && !f.tx.routedError);
+  CHECK(other.r.error==kErrHfi && other.routedError && dispatcher.stale==0);
+  // B's wait ends on the routed error, not on its budget, and consumes the flag.
+  const uint64_t routedClock=f.peer.hw.clock;
+  CHECK(other.wait([]{return false;},1000)==kErrHfi && !other.routedError && f.peer.hw.clock==routedClock);
+  // The same payload for A's own session: receive records and returns it (the pre-routing path), routedError stays
+  // clear, and a wait entered with r.error already set runs its budget — it does not return the error early.
+  f.peer.reply({Peer::packet(0x03000162,kHfiFwSessionError,2,1,{2})});
+  CHECK(f.tx.pump()==kErrHfi && f.tx.r.error==kErrHfi && !f.tx.routedError);
+  const uint64_t localClock=f.peer.hw.clock;
+  CHECK(f.tx.wait([]{return false;},10)==kErrHfiTimeout && f.peer.hw.clock>=localClock+10*1000 && !f.tx.routedError);
+  dispatcher.detach(other);
+  dispatcher.detach(f.tx);
+  CHECK(!f.tx.routeResponse && !other.routeResponse);
+}
+
 // Flood at the observed EBD-gated handoff. Each successful EBD makes the next
 // input eligible two ticks later; only the modeled firmware service changes.
 // A bounded four-frame downstream window retires on ordered output.
@@ -1147,7 +1182,7 @@ static void passiveHardwareTests() {
 }
 int main() {
   CHECK(!frameLogging());
-  latencyAccounting();stageTranscripts(); stageRejection();
+  latencyAccounting();stageTranscripts(); stageRejection(); routedErrorTests();
   for (unsigned stage : {1u,2u}) CHECK(stageCadence(stage,false) == stageCadence(stage,true));
   preparedInputTests();
   decodeQuiet=0;productionWorkTests();decodeQuiet=1;
