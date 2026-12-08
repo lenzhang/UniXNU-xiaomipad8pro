@@ -4250,6 +4250,7 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
     IOLockUnlock(display->fCopyLock);
     if (wake) {
         display->darkIdleLit();   // piano-dark-idle: the drivers back at their lit state before the backlight
+        display->dpuIdleDisplay(true);   // PianoDpu's idle refresh learns the display is on: the panel back at 120 Hz before the backlight
         display->publishDisplayPower(true);
         if (display->fModeGateAttached)
             display->fModeGate->commandWakeup(&display->fPanelPower, false);
