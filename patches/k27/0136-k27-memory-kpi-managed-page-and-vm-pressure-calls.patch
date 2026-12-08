@@ -13,28 +13,33 @@ piano_ram_page_managed(ppnum) answers with pmap_valid_page(): a page of
 the window that is not an excluded range, or an adopted page of the DRAM
 outside it. Firmware memory, carve-outs and refused pages answer false.
 
-piano_vm_pressure_register(fn, ref) takes at most 8 handlers.
-piano_vm_pressure_unregister() waits for a call in flight. The kernel
-notes a level change in vm_pressure_response() and a wiring fault about
-to wait for pages in vm_fault() and vm_fault_wire(); both notes are an
-atomic update and one wakeup, as the wakeups beside them. One thread of
-its own calls the handlers in registration order with no VM lock held
+piano_vm_pressure_register_class(fn, ref, cls) takes at most 8 handlers,
+each in one of the four arbitration classes (PIANO_VM_PRESSURE_CLASS_CACHE,
+_BACKGROUND, _FOREGROUND, _RENDER_SERVER: caches first, then what the
+background clients hold, then a live client's own caches, the render server
+last). piano_vm_pressure_register(fn, ref) is the ABI of before the classes
+and means the foreground class. piano_vm_pressure_unregister() waits for a
+call in flight. The kernel notes a level change in vm_pressure_response()
+and a wiring fault about to wait for pages in vm_fault() and
+vm_fault_wire(); both notes are an atomic update and one wakeup, as the
+wakeups beside them. One thread of its own calls the handlers by class and,
+inside a class, in the order of registration with no VM lock held
 (PIANO_VM_PRESSURE_LEVEL_CHANGE, PIANO_VM_PRESSURE_WIRED_SHORTAGE and the
-level now), so a handler may unwire memory and sleep.
+level now), so a handler may unwire memory and sleep. The snapshot and the
+order are plain C in the header (piano_vm_kpi_pass_take,
+piano_vm_pressure_order), so the host test compiles the kernel's own code.
 
 machdep.piano_vm_pressure_{level,handlers,changes,shortages,passes,calls}
 and machdep.piano_ram_{excluded_pages,outside_pages,outside_refused} show
 the state without the console.
 ---
  bsd/dev/arm64/sysctl.c     |  29 ++++++
- osfmk/arm64/piano_vm_kpi.c | 207 +++++++++++++++++++++++++++++++++++++
- osfmk/arm64/piano_vm_kpi.h | 100 ++++++++++++++++++
+ osfmk/arm64/piano_vm_kpi.c | 214 +++++++++++++++++++++++++++++++++++++++++++++
+ osfmk/arm64/piano_vm_kpi.h | 171 ++++++++++++++++++++++++++++++++++++
  osfmk/conf/files.arm64     |   1 +
  osfmk/vm/vm_fault.c        |   7 ++
  osfmk/vm/vm_pageout.c      |   3 +
- 6 files changed, 347 insertions(+)
- create mode 100644 osfmk/arm64/piano_vm_kpi.c
- create mode 100644 osfmk/arm64/piano_vm_kpi.h
+ 6 files changed, 425 insertions(+)
 
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
 index fa65f6c..9616a23 100644
@@ -78,10 +83,10 @@ index fa65f6c..9616a23 100644
  
 diff --git a/osfmk/arm64/piano_vm_kpi.c b/osfmk/arm64/piano_vm_kpi.c
 new file mode 100644
-index 0000000..f9ca7b1
+index 0000000..790e07e
 --- /dev/null
 +++ b/osfmk/arm64/piano_vm_kpi.c
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,214 @@
 +/*
 + * piano (k27 0136): the kernel's memory KPI for the drivers; the contract is in piano_vm_kpi.h.
 + *
@@ -107,6 +112,9 @@ index 0000000..f9ca7b1
 +static uint32_t piano_vm_pressure_pending;
 +static thread_t piano_vm_pressure_thread = THREAD_NULL;   /* the delivery thread, once it runs */
 +
++/* Under the lock: the number the next registration takes (the order inside a class). */
++static unsigned int piano_vm_pressure_serial;
++
 +/* Read by the sysctls (bsd/dev/arm64/sysctl.c); samples, no decision reads them. */
 +int piano_vm_pressure_level = PIANO_VM_PRESSURE_NORMAL;
 +unsigned int piano_vm_pressure_handlers;
@@ -122,12 +130,12 @@ index 0000000..f9ca7b1
 +}
 +
 +kern_return_t
-+piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref)
++piano_vm_pressure_register_class(piano_vm_pressure_fn fn, void *ref, uint32_t cls)
 +{
 +	kern_return_t kr = KERN_NO_SPACE;
 +	int index;
 +
-+	if (fn == NULL) {
++	if (fn == NULL || !piano_vm_kpi_class_ok(cls)) {
 +		return KERN_INVALID_ARGUMENT;
 +	}
 +	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
@@ -136,11 +144,20 @@ index 0000000..f9ca7b1
 +	} else if ((index = piano_vm_kpi_slot_free(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS)) >= 0) {
 +		piano_vm_pressure_slots[index].fn = fn;
 +		piano_vm_pressure_slots[index].ref = ref;
++		piano_vm_pressure_slots[index].serial = piano_vm_pressure_serial++;
++		piano_vm_pressure_slots[index].cls = (uint8_t)cls;
 +		os_atomic_inc(&piano_vm_pressure_handlers, relaxed);
 +		kr = KERN_SUCCESS;
 +	}
 +	simple_unlock(&piano_vm_pressure_lock);
 +	return kr;
++}
++
++/* The ABI of before the classes (2026-12-08): a kext built against the older header lands in the foreground class. */
++kern_return_t
++piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref)
++{
++	return piano_vm_pressure_register_class(fn, ref, PIANO_VM_PRESSURE_CLASS_FOREGROUND);
 +}
 +
 +kern_return_t
@@ -216,24 +233,19 @@ index 0000000..f9ca7b1
 +	}
 +}
 +
-+/* One pass: every handler registered when the pass began, in the order of registration. */
++/* One pass: every handler registered when the pass began, by class and inside a class in the order of registration
++ * (piano_vm_kpi_pass_take). A slot unregistered since the snapshot is skipped at its turn. */
 +static void
 +piano_vm_pressure_deliver(uint32_t reasons, uint32_t level)
 +{
 +	struct piano_vm_pressure_slot *taken[PIANO_VM_PRESSURE_SLOTS];
 +	struct piano_vm_pressure_slot *slot;
-+	unsigned int count = 0, i;
++	unsigned int count, i;
 +	piano_vm_pressure_fn fn;
 +	void *ref;
 +
 +	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
-+	for (i = 0; i < PIANO_VM_PRESSURE_SLOTS; i++) {
-+		slot = &piano_vm_pressure_slots[i];
-+		if (slot->fn != NULL) {
-+			slot->busy = true;
-+			taken[count++] = slot;
-+		}
-+	}
++	count = piano_vm_kpi_pass_take(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS, taken);
 +	simple_unlock(&piano_vm_pressure_lock);
 +
 +	for (i = 0; i < count; i++) {
@@ -291,10 +303,10 @@ index 0000000..f9ca7b1
 +STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_vm_pressure_start);
 diff --git a/osfmk/arm64/piano_vm_kpi.h b/osfmk/arm64/piano_vm_kpi.h
 new file mode 100644
-index 0000000..7ae55b4
+index 0000000..6047999
 --- /dev/null
 +++ b/osfmk/arm64/piano_vm_kpi.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,171 @@
 +/*
 + * piano (k27 0136): the kernel's memory KPI for the drivers. With the window probed at each boot (k27 0130-0134) the
 + * memory XNU manages is no longer one fixed run: region1 is inside the window with firmware holes excluded, the free
@@ -335,15 +347,32 @@ index 0000000..7ae55b4
 +#define PIANO_VM_PRESSURE_WIRED_SHORTAGE 0x2u  /* a thread wiring memory is waiting for pages */
 +
 +/*
-+ * Called by one kernel thread, one handler at a time, in the order of registration, with no VM lock held. `level` is
-+ * the level when the call is made (read it again on PIANO_VM_PRESSURE_LEVEL_CHANGE; the handlers have no state to
-+ * keep for it). A handler may sleep and may unwire memory; it must not call the register functions, and it must not
-+ * wait for a lock a thread wiring memory may hold: PIANO_VM_PRESSURE_WIRED_SHORTAGE is taken while such a thread
-+ * waits, uninterruptibly, for pages. Calls noted before a handler registered are not replayed to it.
++ * The arbitration classes, in the order one pass calls them (UniXNU-piano ADDENDUM-arbitration.md 2): caches first
++ * (a video session's decayed arena, the GPU's Volatile BOs), then what background clients hold (parked hidden GPU
++ * connections, a camera's idle frame backing), then a live client's own caches, and the render server last. The
++ * order was the order of registration, which is the kexts' boot order, an accident; a driver now names its class.
++ */
++#define PIANO_VM_PRESSURE_CLASS_CACHE         0u
++#define PIANO_VM_PRESSURE_CLASS_BACKGROUND    1u
++#define PIANO_VM_PRESSURE_CLASS_FOREGROUND    2u
++#define PIANO_VM_PRESSURE_CLASS_RENDER_SERVER 3u
++#define PIANO_VM_PRESSURE_CLASS_COUNT         4u   /* the first value that is no class */
++
++/*
++ * Called by one kernel thread, one handler at a time, by class and inside a class in the order of registration, with
++ * no VM lock held. `level` is the level when the call is made (read it again on PIANO_VM_PRESSURE_LEVEL_CHANGE; the
++ * handlers have no state to keep for it). A handler may sleep and may unwire memory; it must not call the register
++ * functions, and it must not wait for a lock a thread wiring memory may hold: PIANO_VM_PRESSURE_WIRED_SHORTAGE is
++ * taken while such a thread waits, uninterruptibly, for pages. Calls noted before a handler registered are not
++ * replayed to it.
 + */
 +typedef void (*piano_vm_pressure_fn)(void *ref, uint32_t reasons, uint32_t level);
 +
-+/* At most 8 handlers. KERN_ALREADY_IN_SET for the same fn and ref again, KERN_NO_SPACE when the table is full. */
++/* At most 8 handlers. KERN_ALREADY_IN_SET for the same fn and ref again, KERN_NO_SPACE when the table is full,
++ * KERN_INVALID_ARGUMENT for no function or a class that is not one of the four. */
++extern kern_return_t piano_vm_pressure_register_class(piano_vm_pressure_fn fn, void *ref, uint32_t cls);
++
++/* The ABI of before the classes: a handler registered by it is of the foreground class. */
 +extern kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);
 +
 +/* No call of the handler after this returns; it waits for a call in flight (KERN_FAILURE from inside a handler). */
@@ -355,14 +384,16 @@ index 0000000..7ae55b4
 +
 +/*
 + * The table of handlers, as plain C over a caller-locked array, so that its rules are the same in the kernel and in
-+ * the host test (UniXNU-piano tooling/k27/test-k27-memory-kernel.py).
++ * the host test (UniXNU-piano tooling/k27/test-k27-memory-kernel.py, package/include/tests/vm_pressure_host.cpp).
 + */
 +#define PIANO_VM_PRESSURE_SLOTS 8
 +
 +struct piano_vm_pressure_slot {
 +	piano_vm_pressure_fn fn;
 +	void *ref;
-+	bool busy;        /* the delivery thread is calling this slot, or was when it was cleared */
++	unsigned int serial;   /* the registration's number: the order inside a class, whatever slot it took */
++	uint8_t cls;           /* the arbitration class, while fn is set */
++	bool busy;             /* the delivery thread is calling this slot, or was when it was cleared */
 +};
 +
 +/* The slot holding fn and ref, -1 when none does. */
@@ -388,6 +419,58 @@ index 0000000..7ae55b4
 +		}
 +	}
 +	return -1;
++}
++
++/* Whether a handler may register in the class. */
++static inline bool
++piano_vm_kpi_class_ok(uint32_t cls)
++{
++	return cls < PIANO_VM_PRESSURE_CLASS_COUNT;
++}
++
++/* Whether a is called after b: a later class, or the same class and a later registration. */
++static inline bool
++piano_vm_kpi_after(const struct piano_vm_pressure_slot *a, const struct piano_vm_pressure_slot *b)
++{
++	return a->cls != b->cls ? a->cls > b->cls : a->serial > b->serial;
++}
++
++/* In place: by class, the cache class first and the render server's last; inside a class by registration, never by
++ * the slot a handler took. At most PIANO_VM_PRESSURE_SLOTS entries: an insertion sort, no allocation. */
++static inline void
++piano_vm_pressure_order(struct piano_vm_pressure_slot **taken, unsigned int count)
++{
++	for (unsigned int i = 1; i < count; i++) {
++		struct piano_vm_pressure_slot *candidate = taken[i];
++		unsigned int at = i;
++		while (at && piano_vm_kpi_after(taken[at - 1], candidate)) {
++			taken[at] = taken[at - 1];
++			--at;
++		}
++		taken[at] = candidate;
++	}
++}
++
++/*
++ * The pass's snapshot, under the lock: every slot registered when the pass began (fn set), each marked busy for the
++ * length of the pass so that unregister waits and the slot is not handed out again, in the order the pass calls them
++ * (piano_vm_pressure_order). A slot unregistered after this is skipped at its turn: its fn is read again under the
++ * lock before the call. `taken` holds PIANO_VM_PRESSURE_SLOTS pointers.
++ */
++static inline unsigned int
++piano_vm_kpi_pass_take(struct piano_vm_pressure_slot *slots, unsigned int count,
++    struct piano_vm_pressure_slot **taken)
++{
++	unsigned int n = 0;
++
++	for (unsigned int i = 0; i < count; i++) {
++		if (slots[i].fn != NULL) {
++			slots[i].busy = true;
++			taken[n++] = &slots[i];
++		}
++	}
++	piano_vm_pressure_order(taken, n);
++	return n;
 +}
 +
 +#ifdef __cplusplus
