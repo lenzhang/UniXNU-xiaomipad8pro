@@ -529,7 +529,7 @@ PianoNullEthernet, after checking that the TimeSync clock ID stays stable. The M
 | `piano-wifi-dma=M` | 24 (64 at level 5) | the DMA window in MiB (12–96, rounded down to whole 2 MiB blocks). Level 5 also carries the firmware's regions, the two microcodes and the router's buffers in it |
 | `piano-wifi-fwtimeout=MS` | 20000 | the deadline of each MHI phase |
 | `piano-wifi-qmitimeout=MS` | 10000 | the deadline of each level 5 request (the service's own request timeout): it starts again at every step and at every answer or indication, so a download of many segments gets it per segment; the level's hard deadline (`piano-wifi-deadline`) still bounds the whole. At the trace configuration (step 513) it gives that step up instead of ending the level |
-| `piano-wifi-iova=1` | 0 | give the endpoint's stream 0x1401 a translating context bank whose 32-bit window (`0x20000000` + the window's size, 2 MiB blocks) maps the DMA window, and hand the chip those addresses instead of physical ones. The only way to give this chip a 32-bit address, which its own driver uses for the data path's rings (§10.11); the page table is a buffer of its own, outside the window the chip can reach |
+| `piano-wifi-iova=1` | 0 | give the endpoint's stream 0x1401 a translating context bank whose 32-bit window (`0x20000000` + the window's size, 4 KiB leaves) maps the DMA window, which in this mode is a scattered, wired lease (no contiguous run needed), and hand the chip those addresses instead of physical ones. The only way to give this chip a 32-bit address, which its own driver uses for the data path's rings (§10.11); the page table is a buffer of its own, outside the window the chip can reach |
 | `piano-wifi-mode=1` | 0 | level 5 also sends the firmware's options (logging), the host's copy-engine configuration and the mode — the three messages that start the radio and open level 6. By default level 5 stops at the ready indication |
 | `piano-wifi-shadow=1` | 0 | put the shadow register list in that configuration (40 addresses computed from the chip's register map for the rings level 8's data path will create; level 6 writes the real registers through the window instead, §10.18, and §10.19 is what to try if that turns out to be the wrong path) |
 | `piano-wifi-noc=0` | 1 | no vote for the PCIe NoC's bus clock manager `SN4` before level 3's clocks. By default level 3 votes it at the link's peak (Gen × 2 lanes, as pcie-qcom does), and every level that gives the chip up withdraws it (§10.21). `=0` is only the A/B test of that vote |
@@ -621,7 +621,7 @@ descriptors and on the collection's log.
 | `WifiChannels.h` | level 5's transport: the two IPC router channels' contexts and rings, the start commands, the receive buffers, a send, the event walk |
 | `WifiQmi.h` | level 5: the QMI message writer and the typed readers (on the copied codec's parse) |
 | `WifiWlfw.h` | level 5: the firmware's message set and the step machine, the memory answer, the downloads, the copy-engine configuration, the shadow list |
-| `WifiSmmuWindow.h` | level 5: the 32-bit window for stream 0x1401 — a translating context bank and its two-page table (§10.11) |
+| `WifiSmmuWindow.h` | level 5: the 32-bit window for stream 0x1401 — a translating context bank and its table of 4 KiB leaves (§10.11) |
 | `WifiQrtr.c/.h` | the IPC router and the QMI header/TLV parse: a copy of PianoPower's with two additions (`UPSTREAM`) |
 | `WifiFirmware.c/.h` | the firmware read in place from `modem_a` through NativeUfs (ranges only; no file is ever held whole) |
 | `WifiCe.h` | level 6: the copy engine — the three rings of a pipe in the window, the registers that describe them, a send, the receive buffers, the event walk and the teardown |
@@ -926,7 +926,7 @@ start the radio, and `piano-wifi-shadow=1` to put the shadow register list in th
 What it writes, beyond level 4's: in the DMA window the two channels' rings, 67 buffers of 8 KiB, the firmware's memory regions and
 the two microcodes; in the channel contexts level 4 already gave the chip, channels 20 and 21 (state enabled, burst mode disabled,
 the event ring, the ring); on the command ring two "start channel" commands; and one doorbell per submission (the command ring's,
-the two channels', the event rings'). With `piano-wifi-iova=1` also one SMMU context bank, its two-page table (a buffer of its own,
+the two channels', the event rings'). With `piano-wifi-iova=1` also one SMMU context bank, its table (a contiguous buffer of its own, 108 KiB for a 50 MiB window,
 outside the window the chip can reach) and the one store that points stream 0x1401 at it. The window is 64 MiB by default at this
 level: `piano-wifi-dma=M` changes it.
 
@@ -1838,10 +1838,11 @@ network (§5.2 C).
 11. **32-bit addresses.** This chip's own driver allows it 36 bits for the firmware's regions but only 32 for the rings of the data
    path, and piano's XNU memory is all above 4 GiB, so a stream that bypasses the SMMU (levels 3 and 4) can never produce an
    address level 6 will need. `piano-wifi-iova=1` answers it: stream 0x1401 gets a translating stage-1 context bank whose 32-bit
-   window (`0x20000000`, 2 MiB blocks, attribute Normal non-cacheable to match the write-combined mapping) maps the window, and
+   window (`0x20000000`, 4 KiB leaves, attribute Normal non-cacheable to match the write-combined mapping) maps the window, and
    every address handed to the chip is the window's. The bank is found and programmed the way PianoDwc3's and PianoUsbHost's are
    (a free group, or the bypass entry level 3 left for the same stream redirected in place; a free bank from one below the top),
-   its two-page table is a buffer of its own so that the chip cannot reach its own translation tables, and every block is checked
+   its table (L1, L2 and one L3 page per 2 MiB) is a contiguous buffer of its own so that the chip cannot reach its own translation tables
+   (the window's pages are a scattered, wired lease, memory policy W1; with `piano-wifi-iova=0` the window stays one contiguous run), and every page is checked
    to translate back to the window before the chip is told anything. What is not settled from here: whether this firmware insists
    on 32-bit addresses for the regions it asks for at level 5 as well (boots 4 and 5 of §8.8 answer exactly that), and whether the
    hypervisor lets EL1 program that bank at all — level 3's bypass bank is the precedent, and a refusal shows as a read-back

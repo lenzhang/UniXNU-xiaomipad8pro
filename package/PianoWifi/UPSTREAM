@@ -87,8 +87,8 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
     so nothing keeps caches and the device coherent), and the TLBIALL/TLBSYNC/TLBSTATUS sequence with non-zero written values and
     bounded waits; from SmmuIdentity.h the plan/apply split for a stream with no translating bank of its own (a free group or the
     stream's own exact entry redirected in place, a free bank found from one below the top, the whole bank programmed before the
-    one store that switches the stream to it). Ours: the 32-bit input space (T0SZ 32, the walk from level 1), the two-page table,
-    and the window's 2 MiB blocks over level 4's contiguous range. Neither package is modified.
+    one store that switches the stream to it). Ours: the 32-bit input space (T0SZ 32, the walk from level 1), the table (L1, L2, one L3
+    page per 2 MiB), and the window's 4 KiB leaves over level 4's scattered, wired lease (the camera's form). Neither package is modified.
   package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): the SMMU geometry
     checks and the stream-match decode, re-expressed read-only in surveySmmu (no plan, no write); and copied byte for byte as
     SmmuStream.h but for its first three lines (the namespace pianousb -> pianowifi and one provenance line), which level 3 uses for
