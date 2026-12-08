@@ -589,6 +589,65 @@ static void twoSessionTests()
   CHECK(slots.serial == serial && slots.live() == 1);
   CHECK(unsigned(slots.lease[slotA].phase) == 0);   // slot_phase as machdep.piano_video_vt_state reads it: Idle is 0
 }
+// ---------------------------------------------------------------------------- a session refusal ends that session alone (R1)
+// pad1 Safari 2026-12-08: one session's first SETTINGS_CHANGE refused (there VP9 asked 11 pairs over 9) quarantined the core.
+// Now: B's refused PSC is a session refusal; its fence close answers STOP/CLOSE, its arena retires, its lease goes Idle, the core
+// is not latched, a fresh id acquires, and A keeps decoding on the same core.
+static void sessionRefusalTests()
+{
+  Core core;
+  Session A(3840, 2176, true, 10), B(3840, 2176, true, 10);
+  CHECK(core.core.prepareResidentSession(A.mem) == kOk && core.core.prepareResidentSession(B.mem) == kOk);
+  Slots slots;
+  unsigned phase = 0;
+  uint32_t sidA = 0, sidB = 0;
+  CHECK(slots.acquire(&sidA, &phase) == 0 && slots.acquire(&sidB, &phase) == 0);
+  const int slotA = slots.find(sidA), slotB = slots.find(sidB);
+  slots.owner[slotA] = &A;
+  slots.owner[slotB] = &B;
+  DualPeer peer(core.core.mem, core.core.plan);
+  peer.bind(peer.a, sidA, A.mem);
+  peer.bind(peer.b, sidB, B.mem);
+  peer.b.firmwareMinimum = 99;   // more pairs than B's layout holds: the first PSC is refused
+  SelfTest<DualPeer> txA(peer, A.mem.layout), txB(peer, B.mem.layout);
+  configure4K(txA, sidA, A);
+  configure4K(txB, sidB, B);
+  CHECK(slots.lease[slotA].start(sidA) && slots.lease[slotB].start(sidB));
+  ResponseDispatcher<DualPeer> dispatcher;
+  unsigned wakes = 0;
+  dispatcher.wake = [](void *c) { ++*static_cast<unsigned *>(c); };
+  dispatcher.wakeContext = &wakes;
+  CHECK(dispatcher.attach(slotA, txA) && dispatcher.attach(slotB, txB));
+  CHECK(txA.prepareInput() == 0 && txB.prepareInput() == 0);
+  CHECK(txA.pump() == 0 && txB.pump() == 0);
+  peer.hw.clock += 10000000;
+  CHECK(txA.pump() == 0 && txB.pump() == 0);
+  CHECK(txA.nativeInput(sidA, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+  CHECK(txB.nativeInput(sidB, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+  CHECK(txA.transaction() == 0);
+  CHECK(txB.transaction() == kErrHfi && txB.r.errorType == 0x0100000cu && txB.sessionRefusal() && !txB.r.decoded);
+  CHECK(txA.pump() == 0 && txA.r.error == 0);
+  // The kernel's close chain for B (piano_video_native_close): a session refusal on a healthy core takes the fence close.
+  CHECK(!core.core.watchdogSeen && !core.core.rep.fsr && !core.core.rep.error && core.core.coreFault == kOk);
+  CHECK(slots.closing(sidB, false) == 0);
+  const int rc = txB.closeRejectedStage();
+  CHECK(rc == 0 && txB.r.closed && peer.b.closes == 1 && txB.r.error == kErrHfi);
+  dispatcher.detach(txB);
+  CHECK(core.core.retireArena(B.mem) == kOk);
+  slots.closed(slotB, rc != 0, rc);
+  CHECK(slots.lease[slotB].phase == Phase::Idle && !slots.quarantined() && slots.sessionLimit() == 16 && slots.live() == 1);
+  CHECK(!core.core.quarantineReason && core.core.coreFault == kOk);
+  uint32_t sidC = 0;
+  CHECK(slots.acquire(&sidC, &phase) == 0 && sidC != sidB && sidC != sidA);   // a fresh id on the same boot
+  // A decodes on: its first picture out, a second AU through.
+  SelfTest<DualPeer>::OutputFrame out;
+  CHECK(txA.popOutput(out) && out.token == kTimestamp && txA.releaseOutput(out.index, out.token) == 0);
+  CHECK(txA.streamSubmit(kAccessUnit, sizeof kAccessUnit, kTimestamp + 1000000) == 0 && txA.pump() == 0);
+  CHECK(txA.r.decoded == 2 && txA.r.error == 0);
+  CHECK(txA.popOutput(out) && txA.releaseOutput(out.index, out.token) == 0);
+  CHECK(txA.shutdown() == 0 && txA.r.closed);
+  dispatcher.detach(txA);
+}
 // ---------------------------------------------------------------------------- firmware system error: the core still quarantines
 // A core-global failure routed through the dispatcher is returned to the reader as well: every live session fails, the
 // fail-closed cleanup of the owner that recorded it aborts, a healthy sibling still confirms STOP/CLOSE, the core's fault
@@ -853,6 +912,7 @@ int main()
 {
   testram::bind();
   twoSessionTests();
+  sessionRefusalTests();
   systemErrorTests();
   loadRefusalTests();
   admissionTests();
