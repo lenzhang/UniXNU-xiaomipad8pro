@@ -19,6 +19,9 @@ enum {
   kPianoCameraCapture = 1,
 };
 enum { kPianoCameraMemoryRaw = 0 };
+// PianoCameraFrameInfo.status. 3 since memory policy C1: the last frame's buffer goes back 30 s after its capture when no
+// connection maps it (a connection that mapped it keeps it until it is gone); memory 0 is empty until the next capture.
+enum { kPianoCameraFrameReady = 0, kPianoCameraNoCapture = 1, kPianoCameraNoFrame = 2, kPianoCameraFrameReleased = 3 };
 enum { kPianoCameraRear = 1, kPianoCameraFront = 2 };
 // The Bayer order of the frame's first two lines (CameraHw.h: the rear S5KJN1 unflipped GRBG, the c3r colour bars confirm it; the
 // front OV32D40 BGGR, its driver's media bus code).
@@ -38,9 +41,10 @@ typedef struct {
 
 typedef struct {
   uint32_t version;     // kPianoCameraABIVersion
-  uint32_t status;      // 0: a frame is in memory 0; else the step the capture failed at (3xx, 2xx), or 1 (no capture yet)
+  uint32_t status;      // 0: a frame is in memory 0; 3: the frame was released after its idle time (bytes 0; map fails until the
+                        // next capture); else the step the capture failed at (3xx, 2xx), or 1 (no capture yet), or 2 (no frame kept)
   uint32_t sensor, width, height, stride, bayer, black;
-  uint64_t bytes;       // stride x height
+  uint64_t bytes;       // stride x height (0 unless status is 0)
   uint32_t exposure, gain, gainUnit;   // the frame's controls (gainUnit: the gain code of 1x)
   uint32_t aeVerdict, aeSamples;       // CameraStream.h AeVerdict (0 not run, 1 converged, 2 dark, 3 dim, 4 saturated, ...)
   uint32_t means[4];    // the frame's mean per Bayer position (with the black level)

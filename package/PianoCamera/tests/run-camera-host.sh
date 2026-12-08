@@ -44,3 +44,10 @@ python3 tooling/camera/sensor-tables.py header data/camera "$build_dir/CameraTab
   -I package/PianoCamera -I package/PianoPower -I package/PianoKeyboard -I package/include -I "$build_dir" \
   package/PianoCamera/tests/camera_host.cpp -o "$build_dir/camera_host"
 PIANO_CAMERA_MANIFEST=data/camera/MANIFEST "$build_dir/camera_host"
+
+# The ABI 1 last frame's buffer as a lease (CameraLastFrame.h, memory policy C1): none before the first capture, released
+# after its idle time, kept while a connection maps it.
+"${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror \
+  -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I package/PianoCamera package/PianoCamera/tests/camera_lastframe_host.cpp -o "$build_dir/camera_lastframe_host"
+"$build_dir/camera_lastframe_host"
