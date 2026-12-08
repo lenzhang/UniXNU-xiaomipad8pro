@@ -13,13 +13,12 @@
 //     the engine is stopped), sets INTR_CTRL bit 0; the panel halves follow the DCS commands they receive;
 //   - the store guard: a store DpuSlices.h does not allow is refused and recorded;
 //   - the MDP core clock: the RCG and PLL0 words the boot stages leave, and the Taycan ELU rate-change hardware (latch input,
-//     acknowledgement, lock detector) per DpuMdpClock.h; the rail around it is the real PianoMmVotes helper on the model's own words.
+//     acknowledgement, lock detector) per DpuMdpClock.h; the MMCX level the transaction reads before it (read only: the model counts reads and sees no write).
 // Fault injection: a DMA that never finishes, an engine that does not stop or start, a flush that never latches, counters off,
 // a PLL latch that is never acknowledged or a release that never locks.
 #pragma once
 #include "DpuSlices.h"
 #include "DpuMdpClock.h"
-#include "../../include/PianoMmVotes.h"
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -96,11 +95,12 @@ struct Dpu {
   std::vector<Dcs> dcs;
   std::vector<LongPacket> longWrites, ppsPackets;   // DCS long writes (0x39) and PPS packets (0x0A) the panel took
   std::vector<size_t> bandwidthVotes; // store log position when the request completed
-  struct RailSend { size_t at; uint32_t addr, data; };   // a rail transaction: store log position, RPMh address and hlvl sent
-  std::vector<RailSend> railSends;                       // the MMCX sends the shared helper made through this model's ops
+  // The live MMCX level the transaction reads before the 575 MHz step: the vlvl the rail stands at (boot: NOM_L1, 0x140), or a read
+  // error. PianoDpu writes nothing on the rail, so there is nothing to count but the reads and where in the store log they happened.
+  uint32_t mmcxVlvl = 0x140;
+  bool mmcxReadFails = false;
+  std::vector<size_t> mmcxReads;                         // store log position of each MMCX read
   std::vector<mdpclock::Step> clockSteps;                // the MDP clock steps, as mdpclock::step answered them
-  volatile uint32_t mmWords[PIANO_MM_WORDS] = {};        // the shared multimedia votes' words (the model's own copy)
-  volatile uint32_t mmOwner = 0;                         // their lock
   unsigned glitches = 0, midFrameTotal = 0, commandsInFrame = 0, desync = 0, irqDepth = 0;
   struct Intf {
     bool on = true, stopPending = false, counting = true;
@@ -314,43 +314,12 @@ struct Dpu {
     return true;
   }
 
-  // ---- the MDP core clock and the rail around it (DpuModeSwitch.h's hooks, on DpuMdpClock.h and the real PianoMmVotes helper)
-  static constexpr uint32_t kMmcxAddr = 0x00030000u;   // synthetic: the ARC slave's id 3 in the high half, as cmd-db names it
-  static constexpr uint16_t kMmcxLevels[5] = {0, 64, 128, 256, 320};   // NOM_L1 (vlvl 320 = 0x140) is hlvl 4
-  static uint32_t railAddress(void *, unsigned r) { return r == PIANO_MM_MMCX ? kMmcxAddr : 0; }
-  static int railLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl)
+  // ---- the MDP core clock and the rail around it (DpuModeSwitch.h's hooks, on DpuMdpClock.h; the rail is only read)
+  bool mmcxAtNomL1()
   {
-    if (r != PIANO_MM_MMCX) return PianoMmNoLevel;
-    PianoMmArc arc{};
-    arc.addr = kMmcxAddr;
-    for (unsigned i = 0; i < 16; ++i) arc.vlvl[i] = i < 5 ? kMmcxLevels[i] : 0;
-    arc.count = 5;
-    return piano_mm_arc_level(&arc, vlvl, hlvl);
+    mmcxReads.push_back(stores.size());
+    return !mmcxReadFails && mmcxVlvl >= 0x140;
   }
-  static int railSend(void *context, const PianoMmCmd *cmds, unsigned n)
-  {
-    Dpu &io = *static_cast<Dpu *>(context);
-    for (unsigned i = 0; i < n; ++i) io.railSends.push_back({io.stores.size(), cmds[i].addr, cmds[i].data});
-    return 0;
-  }
-  static void railSleep(void *context, uint32_t ms) { static_cast<Dpu *>(context)->sleepMs(ms); }
-
-  bool updateMmcx(uint32_t needVlvl)
-  {
-    PianoMmVotes v{};
-    v.words = mmWords;
-    v.lock = &mmOwner;
-    v.tag = PianoMmTagDisplay;
-    v.client = PIANO_MM_DISPLAY;
-    v.floor[PIANO_MM_MMCX] = 0x140;   // the boot's display corner, as the kernel client declares
-    const PianoMmVotesOps ops = {this, railAddress, railLevel, railSend, railSleep, nullptr};
-    v.ops = &ops;
-    const uint32_t need[PIANO_MM_RESOURCES] = {0, needVlvl, 0};
-    const int rc = piano_mm_votes_update(&v, 1u << PIANO_MM_MMCX, need);
-    return rc == PianoMmOk;
-  }
-  bool raiseMmcxNeed() { return updateMmcx(0x140); }
-  bool lowerMmcxNeed() { return updateMmcx(0); }
 
   // The Hal of DpuMdpClock.h on this model: the PLL stores already carry their own guard and hardware above.
   struct MdpHal {
@@ -532,12 +501,15 @@ struct Dpu {
         --dropCount;
         return true;   // accepted, hardware read-back unchanged
       }
+      const uint32_t previous = regs[pa];
       regs[pa] = v;
       if (pa != mdpclock::kMode) {
         regs[mdpclock::kMode] &= ~mdpclock::kLockDet;   // the rate input moved: the lock detector drops
       } else if (v & mdpclock::kLatchInput) {
         if (pllAckFailures) --pllAckFailures;
         else regs[pa] |= mdpclock::kAckLatch;           // the PLL acknowledges the latch
+      } else if (!(previous & mdpclock::kAckLatch)) {
+        // a latch input cleared without an acknowledgement: no release, so no lock
       } else if (pllLockFailures) {
         --pllLockFailures;                              // this release does not lock
       } else {

@@ -8,12 +8,14 @@
 //
 // Who votes what (2026-11-12): PianoVideo (V1-V3: MXC svs, MMCX low_svs, MM1 on while the core is powered) and PianoCamera (levels
 // 2-3: MXC low_svs for CAMCC, MMCX no need of its own (the boot display's vote covers CAMCC's low_svs) but its floor declared, MM1 on
-// for the camera NoC's qnm_camnoc_hf while a level 3 stream runs). The display (PianoDpu, the PIANO_MM_DISPLAY client) votes MMCX:
-// its need is NOM_L1 (vlvl 0x140) while the MDP core clock runs at Linux's 575 MHz OPP for 144 Hz (package/PianoDpu/DpuMdpClock.h)
-// and 0 when the core goes back to the inherited 532 MHz; its floor is the boot's display corner 0x140, the same floor every client
-// declares (PianoVideo's piano-video-mmcx-floor, PianoCamera's piano-camera-mmcx-floor, both 0x140 by default); the floor word keeps
-// the highest floor any client declared, so neither a vote nor a release ever goes below another's floor. PianoA830 votes CX, MX, the
-// DDR BCMs (SH0, MC0, ACV) and CN0 from DRV-2, none of these three: it only defines the words. A client slot is reserved for the GPU.
+// for the camera NoC's qnm_camnoc_hf while a level 3 stream runs). PianoDp is the PIANO_MM_DISPLAY voter
+// (DpSm8750Kernel.cpp: MMCX for DP's HBR2 need, floor 0x140). PianoDpu, the panel's display driver, votes nothing here: before the
+// 144 Hz entry's 575 MHz MDP core step it only READS the live MMCX level and refuses 144 below NOM_L1 (vlvl 0x140). The boot
+// framebuffer's MMCX stays at NOM_L1 (ABL left it so, and nothing natively lowers it): the display's standing need is the MMCX floor
+// every client declares (PianoVideo's piano-video-mmcx-floor, PianoCamera's piano-camera-mmcx-floor, both 0x140 by default); the
+// floor word keeps the highest floor any client declared, so no client's vote ever goes below another's floor. PianoA830 votes CX,
+// MX, the DDR BCMs (SH0, MC0, ACV) and CN0 from DRV-2, none of these three: it only defines the words. A client slot is reserved for
+// the GPU, for when it votes one of these resources.
 //
 // The words (defined by PianoA830 in board/PianoA830.cpp next to sm8750_scm_owner and the WCN rails' words, for the same reason:
 // PianoA830 links before every user, whose descriptors name com.unixnu.driver.PianoA830 as a library, so the KC resolves every import
@@ -55,7 +57,7 @@ enum {
     PIANO_MM_ALL = (1u << PIANO_MM_RESOURCES) - 1,
     PIANO_MM_VIDEO = 0,                       // clients
     PIANO_MM_CAMERA = 1,
-    PIANO_MM_DISPLAY = 2,                     // PianoDpu: the MDP core clock's MMCX need (its tag below)
+    PIANO_MM_DISPLAY = 2,                     // reserved
     PIANO_MM_GPU = 3,                         // reserved
     PIANO_MM_CLIENTS = 4,
     PIANO_MM_WORDS = 32,
@@ -63,7 +65,6 @@ enum {
 enum {
     PianoMmTagVideo = 0x56494445u,            // "VIDE" (PianoVideo's DRV-2 tag)
     PianoMmTagCamera = 0x43414d31u,           // "CAM1" (PianoCamera's)
-    PianoMmTagDisplay = 0x44505531u,          // "DPU1" (PianoDpu's DRV-2 tag)
     PianoMmDefaultBoundMs = 5000,
 };
 // The BCM command word (Linux bcm-voter.c's encoding): bit 30 commit, bit 29 valid, x (average) 27:14, y (peak) 13:0.

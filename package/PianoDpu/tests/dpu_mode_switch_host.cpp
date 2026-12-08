@@ -66,12 +66,11 @@ void clockAndRail()
   CHECK(switchOk(io, 144, boot144));
   checkMode(io, 144);
   CHECK(io.clockSteps.size() == 1 && io.clockSteps.front().ok && io.clockSteps.front().writes == 4);
-  CHECK(io.railSends.size() == 1 && io.railSends[0].addr == model::Dpu::kMmcxAddr && io.railSends[0].data == 4);
-  CHECK(io.mmWords[piano_mm_need_index(PIANO_MM_MMCX, PIANO_MM_DISPLAY)] == 0x140);
-  const int rail = int(io.railSends[0].at);
-  CHECK(io.bandwidthVotes.size() == 1 && int(io.bandwidthVotes.front()) <= rail);   // MM0 vote, then the rail
+  CHECK(io.mmcxReads.size() == 1);   // the rail is read once, and PianoDpu never writes it (the model has no rail write at all)
+  const int rail = int(io.mmcxReads[0]);
+  CHECK(io.bandwidthVotes.size() == 1 && int(io.bandwidthVotes.front()) <= rail);   // MM0 vote, then the rail read
   const int pll = io.firstStore(mdpclock::kL, mdpclock::kHigh.l);
-  CHECK(rail == pll);                                                               // the rail transaction precedes the first PLL store
+  CHECK(rail == pll);                                                               // the read precedes the first PLL store
   CHECK(pll < io.firstStore(kMdp + kTopIntrClear, kUnderrunBits));                  // and the clock step precedes the timing
   CHECK(io.storesTo(mdpclock::kL) == 1 && io.storesTo(mdpclock::kAlpha) == 1 && io.storesTo(mdpclock::kMode) == 2);
   CHECK(io.regs[mdpclock::kL] == 0x59 && io.regs[mdpclock::kAlpha] == 0xd800);
@@ -79,14 +78,13 @@ void clockAndRail()
 
   CHECK(switchOk(io, 144));   // a re-request of the running 144 steps nothing (its own mode is not boot-qualified to step again)
   CHECK(io.clockSteps.size() == 2 && io.clockSteps[1].ok && io.clockSteps[1].writes == 0);
-  CHECK(io.railSends.size() == 1);
+  CHECK(io.mmcxReads.size() == 2);
 
   const size_t start = io.stores.size();
   CHECK(switchOk(io, 120));
   checkMode(io, 120);
   CHECK(io.clockSteps.size() == 3 && io.clockSteps[2].ok && io.clockSteps[2].writes == 4);
-  CHECK(io.railSends.size() == 1);   // the release is a vote change with no transaction: the declared floor keeps the corner
-  CHECK(io.mmWords[piano_mm_need_index(PIANO_MM_MMCX, PIANO_MM_DISPLAY)] == 0);
+  CHECK(io.mmcxReads.size() == 2);   // leaving 144 reads nothing and releases nothing: there is no PianoDpu vote
   const int down = io.firstStore(mdpclock::kL, mdpclock::kInherited.l);
   CHECK(down >= int(start));         // the step back belongs to this switch
   CHECK(down >= 0 && down + 1 == io.firstStore(mdpclock::kAlpha, mdpclock::kInherited.alpha));   // Linux's write order
@@ -97,7 +95,7 @@ void clockAndRail()
   CHECK(io.regs[mdpclock::kL] == 0x53 && io.regs[mdpclock::kAlpha] == 0x2000);
   CHECK(io.glitches == 0 && io.refused.empty());
 
-  // A failed step keeps the mode and stages nothing (fail closed); the rail was raised before it.
+  // A failed step keeps the mode and stages nothing (fail closed); the rail was read (and found at NOM_L1) before it.
   auto failCase = [](model::Dpu &blocked, const char *expected, mdpclock::Fail fail, bool restored) {
     const auto r = m::switchTiming(blocked, 144, kAllTimings);
     CHECK(r.why && std::strcmp(r.why, expected) == 0);
@@ -108,7 +106,7 @@ void clockAndRail()
     CHECK(std::strcmp(line, expected) != 0 && std::strstr(line, expected) && std::strstr(line, "refused"));
     CHECK(blocked.clockSteps.size() == 1 && blocked.clockSteps.front().fail == fail &&
           blocked.clockSteps.front().restored == restored);
-    CHECK(blocked.railSends.size() == 1 && blocked.mmWords[piano_mm_need_index(PIANO_MM_MMCX, PIANO_MM_DISPLAY)] == 0x140);
+    CHECK(blocked.mmcxReads.size() == 1);
   };
 
   io = model::modeSwitchFixture();
@@ -145,13 +143,43 @@ void clockAndRail()
   failCase(io, "the DISPCC clock words did not read back", mdpclock::Fail::unreadable, false);
   CHECK(io.clockSteps.front().writes == 0);
 
-  // 60 and 120 alone never touch the PLL or the rail.
+  // The MMCX read gates the step: below NOM_L1 or a read error refuses 144 with no PLL0 store and no timing store, mode kept.
+  auto railCase = [&](uint32_t vlvl, bool readFails) {
+    auto blocked = model::modeSwitchFixture();
+    blocked.minFetchLineNs = 3300;
+    blocked.votedMinFetchLineNs = 2900;
+    blocked.mmcxVlvl = vlvl;
+    blocked.mmcxReadFails = readFails;
+    const auto r = m::switchTiming(blocked, 144, kAllTimings);
+    CHECK(r.why && std::strcmp(r.why, "MMCX is below NOM_L1 (vlvl 0x140) for the 575 MHz MDP corner") == 0);
+    CHECK(!r.reverted && !r.timingTouched);
+    checkMode(blocked, 120);
+    CHECK(blocked.mmcxReads.size() == 1 && blocked.clockSteps.empty());
+    CHECK(blocked.storesTo(mdpclock::kL) == 0 && blocked.storesTo(mdpclock::kAlpha) == 0 && blocked.storesTo(mdpclock::kMode) == 0);
+    // no timing staging: the INTF period/flush stores and the underrun clear never ran (the counter enables before the gate are not timing)
+    CHECK(blocked.storesTo(kMdp + kTopIntrClear) == 0 && blocked.storesTo(intfReg(1, kIntfVsyncPeriod)) == 0 &&
+          blocked.storesTo(ctlReg(0, kCtlFlush)) == 0 && blocked.dcs.empty());
+    CHECK(blocked.regs[mdpclock::kL] == 0x53 && blocked.regs[mdpclock::kAlpha] == 0x2000);
+  };
+  railCase(0x100, false);   // one level below NOM_L1
+  railCase(0, false);
+  railCase(0x140, true);    // the read failed: fail closed even though the model's rail stands at NOM_L1
+  {
+    auto above = model::modeSwitchFixture();   // above NOM_L1 (a higher corner) is allowed
+    above.minFetchLineNs = 3300;
+    above.votedMinFetchLineNs = 2900;
+    above.mmcxVlvl = 0x180;
+    CHECK(switchOk(above, 144, boot144));
+    CHECK(above.clockSteps.size() == 1 && above.clockSteps[0].ok);
+  }
+
+  // 60 and 120 alone never touch the PLL or read the rail.
   io = model::modeSwitchFixture();
   CHECK(switchOk(io, 60, {}));
   CHECK(switchOk(io, 120));
   checkMode(io, 120);
-  CHECK(io.clockSteps.empty() && io.railSends.empty() && io.storesTo(mdpclock::kL) == 0 && io.storesTo(mdpclock::kAlpha) == 0 &&
-        io.storesTo(mdpclock::kMode) == 0 && !io.mmWords[piano_mm_need_index(PIANO_MM_MMCX, PIANO_MM_DISPLAY)]);
+  CHECK(io.clockSteps.empty() && io.mmcxReads.empty() && io.storesTo(mdpclock::kL) == 0 && io.storesTo(mdpclock::kAlpha) == 0 &&
+        io.storesTo(mdpclock::kMode) == 0);
 
   // Leaving 144 on a step that cannot lock is reported, not a switch failure: 120 is committed and keeps running at 575 MHz.
   io = model::modeSwitchFixture();
@@ -164,7 +192,6 @@ void clockAndRail()
   CHECK(left.clockWhy && std::strcmp(left.clockWhy, "PLL0 did not lock in time; the previous L and ALPHA are not restored") == 0);
   CHECK(io.clockSteps.size() == 2 && !io.clockSteps[1].ok && !io.clockSteps[1].restored);
   checkMode(io, 120);
-  CHECK(io.mmWords[piano_mm_need_index(PIANO_MM_MMCX, PIANO_MM_DISPLAY)] == 0);   // the rail released despite the clock failure
 }
 
 void allPairs()

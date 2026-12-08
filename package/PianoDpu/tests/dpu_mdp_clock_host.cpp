@@ -50,12 +50,15 @@ struct Pll {
     if (!mdpclock::storeAllowed(pa, v, rd(mdpclock::kMode), rd(mdpclock::kL))) return false;
     stores.push_back({pa, v});
     if (dropWrites) return true;
+    const uint32_t previous = regs[pa];
     regs[pa] = v;
     if (pa != mdpclock::kMode) {
       regs[mdpclock::kMode] &= ~mdpclock::kLockDet;   // the rate input moved
     } else if (v & mdpclock::kLatchInput) {
       if (ackFailures) --ackFailures;
       else regs[pa] |= mdpclock::kAckLatch;
+    } else if (!(previous & mdpclock::kAckLatch)) {
+      // a latch input cleared without an acknowledgement: no release, so no lock (the step failed at the latch)
     } else if (lockFailures) {
       --lockFailures;
     } else {
@@ -157,6 +160,20 @@ void faults()
   io.ackFailures = 1;    // the step's latch is never acknowledged; the restore's latch is
   const auto latch = mdpclock::step(io, mdpclock::kHighMdpHz);
   CHECK(!latch.ok && latch.fail == mdpclock::Fail::latch && latch.restored);
+  // The unacknowledged latch input was cleared before the restore, so the restore's own latch has a rising edge: two latch
+  // input stores with a clear between, and bit 14 low at the end.
+  {
+    unsigned rises = 0, falls = 0;
+    bool high = false;
+    for (const auto &st : io.stores) {
+      if (st.first != mdpclock::kMode) continue;
+      const bool now = st.second & mdpclock::kLatchInput;
+      rises += now && !high;
+      falls += !now && high;
+      high = now;
+    }
+    CHECK(rises == 2 && falls == 2 && !high && !(io.regs[mdpclock::kMode] & mdpclock::kLatchInput));
+  }
   CHECK(std::strcmp(latch.why, mdpclock::text(mdpclock::Fail::latch, true)) == 0);
   CHECK(io.regs[mdpclock::kL] == 0x53 && io.regs[mdpclock::kAlpha] == 0x2000 && (io.regs[mdpclock::kMode] & mdpclock::kLockDet));
 
@@ -164,12 +181,13 @@ void faults()
   io.ackFailures = 2;    // neither latch is acknowledged
   const auto noAck = mdpclock::step(io, mdpclock::kHighMdpHz);
   CHECK(!noAck.ok && noAck.fail == mdpclock::Fail::latch && !noAck.restored);
+  CHECK(!(io.regs[mdpclock::kMode] & mdpclock::kLatchInput));   // the failed latch leaves bit 14 clear
 
   io = Pll();
   io.dropWrites = true;   // the hardware takes the stores but nothing reads back
   const auto dropped = mdpclock::step(io, mdpclock::kHighMdpHz);
-  CHECK(!dropped.ok && dropped.fail == mdpclock::Fail::readBack && !dropped.restored && dropped.writes == 5);
-  CHECK(io.stores.size() == 5);   // two for the step, the restore's L, ALPHA and latch input
+  CHECK(!dropped.ok && dropped.fail == mdpclock::Fail::readBack && !dropped.restored && dropped.writes == 6);
+  CHECK(io.stores.size() == 6);   // two for the step, the restore's L, ALPHA, latch input and its clearing
   // The restore writes the previous words back (they read back as-is), but this hardware never acknowledges the latch
   // either, so the restore reports a latch failure and the step stays failed.
   CHECK(io.regs[mdpclock::kL] == 0x53 && io.us >= mdpclock::kLatchWaitUs);

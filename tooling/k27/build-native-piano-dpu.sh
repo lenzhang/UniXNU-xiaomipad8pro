@@ -62,7 +62,6 @@ KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhWriteActive \
   --library-prefix _native_adreno_display_lease_current --library-prefix _Sm8750CmdDbArc --library-prefix _Sm8750RpmhReadActive \
   --library-prefix _adreno830_dcvs_display_bound --library-prefix _adreno830_dcvs_display_activity \
-  --library-prefix _piano_mm_votes \
   --library-prefix __ZNK9IOSurface12getCacheModeEv --library-prefix __ZNK9IOSurface13getUnlockSeedEv \
   --library-prefix __ZNK9IOSurface19getMemoryDescriptorEv \
   | cut -c1-160 >&2

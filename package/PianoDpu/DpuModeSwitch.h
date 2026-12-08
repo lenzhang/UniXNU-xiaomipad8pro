@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // M3: the verified mode transaction shared by the kernel slice and the timed host model. Beyond the Io of DpuSlices.h the
-// transaction also asks the Io for the MDP core clock and the rail around it (DpuMdpClock.h, PianoMmVotes.h):
-//   bool raiseMmcxNeed(); bool lowerMmcxNeed()   the display client's MMCX need (NOM_L1 for the 575 MHz OPP, 0 to release)
+// transaction also asks the Io for the MDP core clock and the rail around it (DpuMdpClock.h):
+//   bool mmcxAtNomL1()                            the live MMCX level read, true only when it stands at NOM_L1 (vlvl 0x140); no vote is written
 //   const char *stepMdpClock(uint64_t mdpHz)     nullptr once PLL0 runs so the RCG decodes that rate, else the failure line
 #pragma once
 #include "DpuNightShift.h"
@@ -636,12 +636,15 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
     return r;
   }
   // The rail before the clock and the clock before the timing, Linux's order (dpu_core_perf.c:382-399 reaches the OPP after
-  // the bandwidth vote): MMCX NOM_L1 for the 575 MHz corner, then PLL0 to 1725 MHz through the ELU rate ops before the
-  // timing staging (DpuMdpClock.h, docs/drivers/dpu-m3-144.md "MDP clock ownership"). A step that cannot lock writes PLL0's
-  // previous L and ALPHA back and refuses the switch: the current mode is kept and nothing was staged (fail closed). A rail
-  // that did not raise is logged by the client; the floor every client declares protects the corner regardless.
+  // the bandwidth vote): MMCX must stand at NOM_L1 for the 575 MHz corner, then PLL0 to 1725 MHz through the ELU rate ops before
+  // the timing staging (DpuMdpClock.h, docs/drivers/dpu-m3-144.md "MDP clock ownership"). PianoDpu writes no rail vote (PianoDp owns
+  // the PIANO_MM_DISPLAY slot): it reads the live level and fails closed when that read fails or reads below NOM_L1. A step that
+  // cannot lock writes PLL0's previous L and ALPHA back and refuses the switch too: the current mode is kept, nothing was staged.
   if (hz == kHighModeHz) {
-    io.raiseMmcxNeed();
+    if (!io.mmcxAtNomL1()) {
+      r.why = "MMCX is below NOM_L1 (vlvl 0x140) for the 575 MHz MDP corner";
+      return r;
+    }
     if (const char *clockFail = io.stepMdpClock(mdpclock::kHighMdpHz)) {
       r.why = clockFail;
       return r;
@@ -689,12 +692,11 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   }
   if (!r.why || !r.timingTouched) {
     // Leaving 144 for good: the new timing latched and verified, so step the core back to the inherited 532 MHz through
-    // PLL0 and release the rail need (the floor every client declares keeps the corner). A committed 120/60 mode also runs
+    // PLL0. A committed 120/60 mode also runs
     // on 575 MHz — it is Linux's own pick for those rates — so a failed step down is reported through clockWhy and does
     // not undo the mode; only the switch into 144 is fail-closed.
     if (!r.why && r.from == kHighModeHz && hz != kHighModeHz) {
       r.clockWhy = io.stepMdpClock(mdpclock::kInheritedMdpHz);
-      io.lowerMmcxNeed();
     }
     return r;
   }

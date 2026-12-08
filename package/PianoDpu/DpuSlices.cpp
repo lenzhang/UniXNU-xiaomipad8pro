@@ -83,7 +83,6 @@
 #include "DpuFlipKernel.h"
 #include <PianoPowerContract.h>   // piano-dark-idle bit 0 (pianopower::DarkIdle) and the scan-out the GPU's DDR vote follows
 #include <PianoGpuDisplayActivity.h>
-#include <PianoMmVotes.h>         // the shared MXC/MMCX/MM1 votes: PianoDpu is the display client (MMCX for the 575 MHz MDP OPP)
 
 using namespace pianodpu;
 using namespace pianodpu::slices;
@@ -91,8 +90,6 @@ using namespace pianodpu::slices;
 extern "C" {
 extern volatile int32_t piano_dpu_stage;          // PianoDpu.cpp's survey: 5 when done (B1b's steps 6..8 follow), negative when failed
 volatile int32_t piano_dpu_slices_stage = 0;      // this file's breadcrumb: the step reached, negative when it failed there
-extern volatile uint32_t piano_mm_votes_owner;    // the shared multimedia votes' lock and words, defined by PianoA830
-extern volatile uint32_t piano_mm_votes[32];      // (board/PianoA830.cpp, next to its other DRV-2 words: one copy for every client)
 }
 
 // The interface PianoDpu.cpp calls (declared there).
@@ -236,72 +233,14 @@ bool voteDisplayBandwidth(const Mode &mode, uint32_t videoKBps = 0)
   return rc == Sm8750RpmhOk;
 }
 
-// The display's MMCX need for the MDP core clock (DpuMdpClock.h): PianoDpu registers the shared votes' PIANO_MM_DISPLAY client
-// (package/include/PianoMmVotes.h; PianoA830's words, its DRV-2 lock, the same apps DRV-2 ACTIVE TCS as the MM0 vote — no new
-// transport). The need is NOM_L1 — vlvl 320 = 0x140, the corner Linux's opp-575000000 requires (docs/drivers/dpu-clkread.md) — while
-// the core runs at 575 MHz for 144 Hz; 0 releases it, and the helper's max(need, floor) keeps the rail at the highest floor any
-// client declared, so the release cannot lower another client's corner or the boot's.
+// The MDP core clock's MMCX corner (DpuMdpClock.h): PianoDpu votes nothing on the rail. PianoDp already votes MMCX as the
+// PIANO_MM_DISPLAY client (DpSm8750Kernel.cpp: its HBR2 need, floor 0x140), so a second writer on that slot would overwrite it
+// and A830's sleep gate reads it. Before the 575 MHz step PianoDpu only READS the live mmcx.lvl level, as DpSm8750Kernel.cpp
+// does, and refuses 144 unless the rail stands at NOM_L1 (vlvl 0x140, the corner Linux's opp-575000000 requires,
+// docs/drivers/dpu-clkread.md). Any failed lookup or read refuses too: nothing steps the clock on an unproven rail.
 constexpr uint32_t kMmcxNomL1 = 0x140;
 
-struct MmcxClient {
-  uint32_t addr = 0;                                // mmcx.lvl's RPMh address, read from the live cmd-db like the MM0 vote
-  uint16_t levels[Sm8750RpmhArcMaxLevels] = {};     // its vlvl table (vlvl per hlvl)
-  unsigned count = 0;
-};
-struct MmcxUpdate {
-  MmcxClient client;
-  Sm8750RpmhResult last{};                          // the TCS evidence of this client's last transaction
-  PianoMmVotes votes{};                             // this client's view of the shared votes (its counters persist)
-};
-
-uint32_t mmcxAddress(void *context, unsigned resource)
-{
-  return resource == PIANO_MM_MMCX ? static_cast<MmcxUpdate *>(context)->client.addr : 0;
-}
-// The first hlvl whose vlvl reaches the need (vlvl 0: hlvl 0): the same cmd-db translation PianoA830's ARC reader applies.
-int mmcxLevel(void *context, unsigned resource, uint32_t vlvl, uint32_t *hlvl)
-{
-  if (resource != PIANO_MM_MMCX) return PianoMmNoLevel;
-  MmcxUpdate &u = *static_cast<MmcxUpdate *>(context);
-  Sm8750RpmhArc arc{};
-  arc.addr = u.client.addr;
-  for (unsigned i = 0; i < Sm8750RpmhArcMaxLevels && i < u.client.count; ++i) arc.vlvl[i] = u.client.levels[i];
-  arc.count = uint8_t(u.client.count);
-  arc.present = 1;
-  return Sm8750RpmhArcLevel(&arc, vlvl, hlvl);
-}
-// One transaction through the apps DRV-2 ACTIVE TCS, under the DRV-2 lock the transport takes itself (PianoA830's, as the MM0 vote).
-int mmcxSend(void *context, const PianoMmCmd *cmds, unsigned n)
-{
-  MmcxUpdate &u = *static_cast<MmcxUpdate *>(context);
-  IOMemoryMap *drv = mapVoteRange(0x16520000, 0x10000);
-  if (!drv) {
-    note("mode: MMCX apps DRV-2 unavailable");
-    return -1;
-  }
-  const Sm8750RpmhIo rpmh{
-      reinterpret_cast<void *>(uintptr_t(drv->getVirtualAddress())),
-      [](void *base, uint32_t offset) { return rd32(uintptr_t(base) + offset); },
-      [](void *base, uint32_t offset, uint32_t value) { wr32(uintptr_t(base) + offset, value); },
-      [](void *, unsigned us) { if (us >= 1000) IOSleep(us / 1000); else IODelay(us); }};
-  Sm8750RpmhCmd cmd[PIANO_MM_RESOURCES];
-  for (unsigned i = 0; i < n && i < PIANO_MM_RESOURCES; ++i) cmd[i] = {cmds[i].addr, cmds[i].data};
-  const int rc = Sm8750RpmhWriteActive(&rpmh, cmd, n, (1u << n) - 1, &u.last);
-  drv->release();
-  return rc;
-}
-void mmcxSleep(void *, uint32_t ms) { IOSleep(ms); }
-void mmcxReport(void *, uint32_t event, uint32_t a, uint32_t b)
-{
-  if (event == PianoMmLockWaiting || event == PianoMmLockBusy || event == PianoMmLockLost)
-    note("rpmh: the shared multimedia-vote lock %s %#x%s", event == PianoMmLockWaiting ? "is held by"
-          : event == PianoMmLockBusy ? "stayed held by" : "was lost to", a, event == PianoMmLockBusy ? ": nothing voted" : "");
-  (void)b;
-}
-
-// One update of the display client's need of the rail: cmd-db read fresh, the level table from the live mmcx.lvl entry, and the
-// transaction only when the aggregated vote changes. true: the shared words now say what DRV-2 was told, successfully.
-bool updateDisplayMmcx(uint32_t needVlvl)
+bool readMmcxAtNomL1()
 {
   IOMemoryMap *dbMap = mapVoteRange(0x81c60000, Sm8750CmdDbBytes);
   if (!dbMap) {
@@ -310,36 +249,40 @@ bool updateDisplayMmcx(uint32_t needVlvl)
   }
   auto *db = static_cast<Sm8750CmdDb *>(IOMallocData(sizeof(Sm8750CmdDb)));
   int rc = db ? Sm8750RpmhOk : Sm8750RpmhIoError;
-  MmcxClient client;
+  uint32_t addr = 0;
+  uint16_t levels[Sm8750RpmhArcMaxLevels] = {};
+  unsigned count = 0;
   if (db) {
     const auto read = [](void *base, uint32_t offset) { return rd32(uintptr_t(base) + offset); };
     const Sm8750RpmhIo dbIo{reinterpret_cast<void *>(uintptr_t(dbMap->getVirtualAddress())), read, nullptr, nullptr};
     rc = Sm8750CmdDbCopy(&dbIo, db);
-    if (!rc) rc = Sm8750CmdDbArc(db, "mmcx.lvl", &client.addr, client.levels, &client.count);
+    if (!rc) rc = Sm8750CmdDbArc(db, "mmcx.lvl", &addr, levels, &count);
     IOFreeData(db, sizeof(Sm8750CmdDb));
   }
   dbMap->release();
-  if (rc) {
+  if (rc || !addr) {
     note("mode: MMCX not in cmd-db (%d)", rc);
     return false;
   }
-  MmcxUpdate update{};
-  update.client = client;
-  const PianoMmVotesOps ops = {&update, mmcxAddress, mmcxLevel, mmcxSend, mmcxSleep, mmcxReport};
-  PianoMmVotes &v = update.votes;
-  v.words = piano_mm_votes;
-  v.lock = &piano_mm_votes_owner;
-  v.tag = PianoMmTagDisplay;
-  v.client = PIANO_MM_DISPLAY;
-  v.floor[PIANO_MM_MMCX] = kMmcxNomL1;   // the boot's display corner: ABL left MMCX at NOM_L1 and nothing natively lowers it
-  v.ops = &ops;
-  const uint32_t need[PIANO_MM_RESOURCES] = {0, needVlvl, 0};
-  const int voteRc = piano_mm_votes_update(&v, 1u << PIANO_MM_MMCX, need);
-  v.ops = nullptr;
-  note("mode: MMCX need %#x: vote %#x hlvl %u (others %#x): %u command(s), RPMh %d step %u slot %u status %#x",
-       needVlvl, v.vote[PIANO_MM_MMCX], unsigned(v.level[PIANO_MM_MMCX]), v.others[PIANO_MM_MMCX], v.count,
-       voteRc, update.last.step, update.last.tcs, update.last.command[0]);
-  return voteRc == PianoMmOk;
+  IOMemoryMap *drv = mapVoteRange(0x16520000, 0x10000);
+  if (!drv) {
+    note("mode: MMCX apps DRV-2 unavailable");
+    return false;
+  }
+  const Sm8750RpmhIo rpmh{
+      reinterpret_cast<void *>(uintptr_t(drv->getVirtualAddress())),
+      [](void *base, uint32_t offset) { return rd32(uintptr_t(base) + offset); },
+      [](void *base, uint32_t offset, uint32_t value) { wr32(uintptr_t(base) + offset, value); },
+      [](void *, unsigned us) { if (us >= 1000) IOSleep(us / 1000); else IODelay(us); }};
+  uint32_t actual = UINT32_MAX;
+  Sm8750RpmhResult result{};
+  rc = Sm8750RpmhReadActive(&rpmh, addr, &actual, &result);
+  drv->release();
+  const bool ok = !rc && actual < count && levels[actual] >= kMmcxNomL1;
+  note("mode: MMCX read: RPMh %d step %u slot %u status %#x, hlvl %u of %u, vlvl %#x: %s", rc, result.step, result.tcs,
+       result.command[0], unsigned(actual), count, actual < count ? unsigned(levels[actual]) : 0u,
+       ok ? "NOM_L1 or above" : "below NOM_L1 or unreadable");
+  return ok;
 }
 
 const char *kernelStepMdpClock(uint64_t mdpHz);   // defined below over MdpClockHal, after gIo
@@ -355,10 +298,8 @@ struct KernelIo {
     const bool ok = voteDisplayBandwidth(mode, video);
     return ok;
   }
-  // The rail around the MDP core clock step (the mode-switch transaction, DpuModeSwitch.h): NOM_L1 before the step to 575 MHz,
-  // released after the step back to the inherited rate. Failures are logged by updateDisplayMmcx; the floor keeps the rail anyway.
-  bool raiseMmcxNeed() { return updateDisplayMmcx(kMmcxNomL1); }
-  bool lowerMmcxNeed() { return updateDisplayMmcx(0); }
+  // The live MMCX level against NOM_L1, read only (the mode-switch transaction refuses 144 when false): no vote is written.
+  bool mmcxAtNomL1() { return readMmcxAtNomL1(); }
   // The MDP core clock through PLL0 (DpuMdpClock.h): nullptr once the RCG decodes mdpHz, else the step's failure line (its L and
   // ALPHA already written back). The transaction fails closed on it: the current mode stays and nothing was staged.
   const char *stepMdpClock(uint64_t mdpHz) { return kernelStepMdpClock(mdpHz); }

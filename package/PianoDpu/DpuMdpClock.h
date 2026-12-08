@@ -28,7 +28,7 @@
 //     (alpha_pll_lucid_5lpe_set_rate :2082-2088, clk_alpha_pll_lucid_evo_ops :2575-2584) with the two bits at :362-363; the lock
 //     wait is wait_for_pll (:396-423) through wait_for_pll_enable_lock (:428-429).
 //   - Linux raises the rail with the clock: it sets the OPP after the bandwidth vote (dpu_core_perf.c:382-399) and the MDP's
-//     opp-575000000 requires rpmhpd NOM_L1 (sm8750.dtsi:4140-4143). Here that vote is PianoMmVotes' display client (DpuSlices.cpp).
+//     opp-575000000 requires rpmhpd NOM_L1 (sm8750.dtsi:4140-4143). Here the rail is only READ: DpuSlices.cpp refuses 144 unless MMCX stands at NOM_L1 (PianoDp owns the PIANO_MM_DISPLAY vote).
 #pragma once
 #include <stdint.h>
 #include "DpuClockRead.h"
@@ -125,7 +125,11 @@ Fail retune(Hal &hal, const Words &to, unsigned &writes, unsigned &lockUs)
   if (!hal.wr(kMode, hal.rd(kMode) | kLatchInput)) return Fail::store;   // latch the input
   ++writes;
   hal.delayUs(kLatchWaitUs);
-  if (!(hal.rd(kMode) & kAckLatch)) return Fail::latch;
+  if (!(hal.rd(kMode) & kAckLatch)) {
+    // No acknowledgement: clear the latch input again (best effort) so the restore's own latch has a rising edge.
+    if (hal.wr(kMode, hal.rd(kMode) & ~kLatchInput)) ++writes;
+    return Fail::latch;
+  }
   if (!hal.wr(kMode, hal.rd(kMode) & ~kLatchInput)) return Fail::store;   // return the latch input to 0
   ++writes;
   const uint64_t start = hal.nowUs();
