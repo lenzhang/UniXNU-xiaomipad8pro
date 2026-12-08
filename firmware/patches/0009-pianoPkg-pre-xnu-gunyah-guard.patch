@@ -1,6 +1,9 @@
 --- a/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c
 +++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c
-@@ -12,12 +12,14 @@
+@@ -9,18 +9,20 @@
+ #include <Library/DeviceBootManagerLib.h>
+ #include <Library/RfsProtectionLib.h>
+ #include <Library/UefiBootManagerLib.h>
  #include <Library/DevicePathLib.h>
  #include <Library/MemoryAllocationLib.h>
  #include <Library/UefiLib.h>
@@ -15,7 +18,13 @@
  
  //
  // Start \EFI\BOOT\BOOTAA64.EFI (rEFInd or another boot manager) from the
-@@ -55,9 +57,13 @@
+ // first file system that has it. Returns only if none starts.
+ //
+ STATIC
+@@ -52,15 +54,19 @@
+     Path = FileDevicePath (Handles[Index], EFI_REMOVABLE_MEDIA_FILE_NAME);
+     if (Path == NULL) {
+       continue;
      }
  
      if (!EFI_ERROR (gBS->LoadImage (TRUE, gImageHandle, Path, NULL, 0, &Image))) {
@@ -29,7 +38,13 @@
      }
  
      FreePool (Path);
-@@ -99,7 +105,10 @@
+   }
+ 
+   FreePool (Handles);
+@@ -96,13 +102,16 @@
+   Status = EfiBootManagerInitializeLoadOption (&Option, LoadOptionNumberUnassigned, LoadOptionTypeBoot, LOAD_OPTION_ACTIVE, Name, DevicePath, NULL, 0);
+   FreePool (DevicePath);
+   if (EFI_ERROR (Status)) {
      return;
    }
  
@@ -40,7 +55,13 @@
    EfiBootManagerFreeLoadOption (&Option);
  }
  
-@@ -127,7 +136,23 @@
+ STATIC
+ VOID
+ DummyNotify (
+@@ -124,13 +133,29 @@
+ EFI_DEVICE_PATH_PROTOCOL**
+ EFIAPI
+ DeviceBootManagerAfterConsole ()
  {
    EFI_STATUS Status;
    EFI_EVENT  InitEvent;
@@ -64,9 +85,15 @@
    // Create SD Card Init Event
    Status = gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, DummyNotify, NULL, &gSdCardInitGuid, &InitEvent);
    if (EFI_ERROR (Status)) {
+     DEBUG ((EFI_D_ERROR, "%a: Failed to Create SD Card Init Event! Status = %r\n", __FUNCTION__, Status));
+     return NULL;
+   }
 --- a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
 +++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
-@@ -21,6 +21,7 @@
+@@ -18,12 +18,13 @@
+   Everything else, flash and erase included, is refused.
+ 
+   SPDX-License-Identifier: BSD-2-Clause-Patent
  **/
  #include <Uefi.h>
  #include "piano_fw_halt.h"
@@ -74,7 +101,13 @@
  #include <Protocol/GraphicsOutput.h>
  #include <Protocol/UsbIo.h>
  #include <Library/BaseLib.h>
-@@ -662,7 +663,11 @@
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
+@@ -659,13 +660,17 @@
+   }
+   mBooting = TRUE;
+   Status = gBS->LoadImage (FALSE, gImageHandle, NULL, App, AppSize, &Image);
    if (!EFI_ERROR (Status)) {
      Tpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
      gBS->RestoreTPL (TPL_APPLICATION);
@@ -86,7 +119,13 @@
      gBS->RaiseTPL (Tpl);
    }
  
-@@ -856,6 +861,10 @@
+   Print (L"fastboot: boot returned %r\n", Status);
+   mBooting = FALSE;
+   if (mPollEnabled) {
+@@ -853,12 +858,16 @@
+   UINTN                  Size;
+ 
+   if (mSuspended || mTransitioning || mBooting || !mPollEnabled) {
      return;
    }
  
@@ -97,3 +136,6 @@
    Size = sizeof (Payload);
    if (EFI_ERROR (mUsb->HandleEvent (&Msg, &Size, &Payload))) {
      return;
+   }
+ 
+   if (Msg == UsbDeviceEventDeviceStateChange) {

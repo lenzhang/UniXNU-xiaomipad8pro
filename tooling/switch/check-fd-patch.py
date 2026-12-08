@@ -92,6 +92,57 @@ def main():
          '+  DEBUG ((DEBUG_INFO, "fastboot: ready as piano-uefi\\n"));' in fb_banner_patch,
          'minimalist ring splash replaces Silicium logo and top-left fastboot text'),
     ])
+
+    # Pre-XNU boot guard (docs/boot-guard.md, lead review 2026-12-08): the FD arms the
+    # Gunyah SMCCC watchdog at DeviceBootManager entry with the ABL restart reason set to
+    # bootloader, pings only at progress points, and disarms on every non-XNU handoff.
+    guard_piano_patch = (R / 'firmware/patches/0009-pianoPkg-pre-xnu-gunyah-guard.patch').read_text()
+    guard_unixnu_patch = (R / 'firmware/patches/unixnu/0013-UniXNULib-gunyah-guard-ping-and-non-xnu-disarm.patch').read_text()
+    guard_darwinboot_patch = (R / 'firmware/patches/darwinboot/0006-DarwinBoot-gunyah-guard-stage-pings-and-args-gated-disarm.patch').read_text()
+    gh_wdt = (R / 'firmware/bootmenu/piano_gh_wdt.h').read_text()
+    glue = (R / 'firmware/bootmenu/uefi_picker_glue.c').read_text()
+    sec = guard_darwinboot_patch.split('+++ b/DarwinBootPkg/Driver/piano_gh_wdt.h', 1)[1].split('\n', 1)[1]
+    body = ''.join(line[1:] + '\n' for line in sec.split('\n') if line.startswith('+'))
+    arm_line = guard_piano_patch.find('+  Guarded = PianoGhWdtArm ();')
+    after_console = guard_piano_patch.find('DeviceBootManagerAfterConsole')
+    poll_guard = guard_piano_patch.find('if (mSuspended || mTransitioning || mBooting || !mPollEnabled)')
+    poll_ping = guard_piano_patch.find('+  PianoGhWdtPing ();')
+    menu_ping = guard_unixnu_patch.find('+    PianoGhWdtPing ();')
+    boot_disarm = guard_unixnu_patch.find('+  PianoGhWdtDisarm ();')
+    boot_image = guard_unixnu_patch.find('Status       = gBS->StartImage')
+    checks.extend([
+        (body == gh_wdt, 'the Gunyah guard header in the DarwinBoot patch = firmware/bootmenu/piano_gh_wdt.h'),
+        ('GH_WDT_CONTROL  0x86000005ULL' in gh_wdt and 'GH_WDT_SET_TIME 0x86000008ULL' in gh_wdt and
+         'GH_WDT_BARK_MS  30000u' in gh_wdt and 'GH_WDT_BITE_MS  32000u' in gh_wdt,
+         'the watchdog ids and the 30 s bark / 32 s bite are copied from k27 0056, no new numbers'),
+        (arm_line > after_console and arm_line < guard_piano_patch.find('Create SD Card Init Event'),
+         'the guard arms at DeviceBootManager entry, before the boot sequence runs'),
+        ('piano-guard: Gunyah watchdog' in guard_piano_patch and
+         'PIANO_FD_GUARD_TEST_HANG' in guard_piano_patch and 'CpuDeadLoop ();' in guard_piano_patch,
+         'one ConOut/serial log line; the test-only CpuDeadLoop stays behind a build define'),
+        (poll_guard >= 0 and poll_ping > poll_guard,
+         'the fastboot poll loop pings only when the poll actually runs'),
+        (guard_piano_patch.count('PianoGhWdtDisarm ();') == 3 and
+         guard_piano_patch.count('PianoGhWdtArm ();') == 4,
+         'pianoPkg disarms at every EFI-app handoff and re-arms when the image returns'),
+        (guard_unixnu_patch.count('PianoGhWdtDisarm ();') == 1 and
+         guard_unixnu_patch.count('PianoGhWdtArm ();') == 1 and
+         boot_disarm >= 0 and boot_disarm < boot_image,
+         'the picker disarms before every non-XNU StartImage (Linux/Windows/EFI app/tool)'),
+        (menu_ping >= 0 and menu_ping < guard_unixnu_patch.find('Status = gBS->WaitForEvent'),
+         'the menu tick loop pings at its tick, not from a timer callback of the guard'),
+        ('#include "piano_gh_wdt.h"' in glue and 'PianoGhWdtPing();' in glue and
+         'piano_gh_wdt.h' in setup and 'piano_gh_wdt.h' in guard_piano_patch,
+         'the graphical picker tick pings; the header is staged into both trees and included'),
+        (guard_darwinboot_patch.count('+  PianoGhWdtPing ();') >= 7 and
+         '+  if (!PianoGhWdtXnuTakesOver (CommandLine)) {' in guard_darwinboot_patch and
+         '+    PianoGhWdtDisarm ();' in guard_darwinboot_patch and
+         'piano-boot-guard' in guard_darwinboot_patch and 'piano-reset-after' in guard_darwinboot_patch,
+         'DarwinBoot pings at the stage boundaries and disarms before the XNU jump only without a guard arg'),
+        (not any(tok in guard_piano_patch + guard_unixnu_patch + guard_darwinboot_patch + gh_wdt + glue
+                 for tok in ('EVT_TIMER', 'SetTimer (')),
+         'no periodic timer-event ping: the guard adds no timer of its own'),
+    ])
     if args.fd:
         try:
             volume = piano_firmware_volume(args.fd.read_bytes())
@@ -100,7 +151,10 @@ def main():
         checks.extend((f'action: {action}\0'.encode() in volume, f'built FD contains menu dispatch for {action}')
                       for action in ACTIONS)
         checks.extend([(b'config: volume %s' in volume, 'built FD contains RAM payload precedence'),
-                       ('taken (largest run)'.encode('utf-16le') in volume, 'built FD contains the extended DarwinBoot window')])
+                       ('taken (largest run)'.encode('utf-16le') in volume, 'built FD contains the extended DarwinBoot window'),
+                       ('piano-guard: Gunyah watchdog'.encode('utf-16le') in volume,
+                        'built FD contains the guard arm line (ConOut)'),
+                       (b'piano-guard: %a\n' in volume, 'built FD contains the guard serial log line')])
         if args.require_picker or args.private_picker:
             flavor, other = ('private', 'neutral') if args.private_picker else ('neutral', 'private')
             checks.append((f'picker: {flavor} sprites\0'.encode() in volume and
