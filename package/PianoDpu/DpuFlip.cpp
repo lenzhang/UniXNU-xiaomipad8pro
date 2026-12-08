@@ -645,7 +645,11 @@ class KernelHw {
     static const uint32_t bars[8] = {0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000};
     const uint32_t width = cursor ? 128 : kPanelWidth, height = cursor ? 128 : kPanelHeight;
     const uint64_t bytes = uint64_t(width) * height * 4;
-    IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, (bytes + 16383) & ~16383ull, 16384);
+    // Page-size alignment: XNU hands out scattered pages and the SMMU maps one 4 KiB leaf per page (DpuSmmu.h mapSlot), as for every
+    // scanned surface. An alignment above the page size makes XNU allocate one physically contiguous run instead (26 MiB here) that
+    // nothing reads contiguously (memory policy M2). No 16 KiB rounding either: both patterns are a whole number of pages (6675 and
+    // 16), so the guard pages follow the last pixel at once.
+    IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, bytes, page_size);
     if (!b) return false;
     uint32_t *px = static_cast<uint32_t *>(b->getBytesNoCopy());
     for (uint32_t y = 0; y < height; ++y)
