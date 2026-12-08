@@ -31,6 +31,7 @@ constexpr bool even(Rect r) { return ((r.x | r.y | r.w | r.h) & 1) == 0; }
 struct Geometry {
   Rect src, dst;
   uint32_t width = 0, height = 0;  // source plane extent
+  bool yuv = false;                // NV12/420v: needs the colour conversion and the scaler of a VIG pipe, never a DMA pipe
 };
 constexpr bool valid(Geometry g)
 {
@@ -131,6 +132,7 @@ struct Plan {
   bool ok = false;
   unsigned baseStage = 0;
   PipeRect base[2], overlay[2];
+  bool yuv = false;  // the base pair fetches a two-plane NV12 video (the fullscreen-video plan), not the BGRA desktop
   Mixer lm[2];
   uint32_t fetchActive = 0, pipeActive = 0, layerActive = 0, flush = 0;
 };
@@ -172,11 +174,14 @@ constexpr PipeRect cursorRect(Rect glyph, int32_t x, int32_t y)
 
 // freeFetch uses CTL_FETCH_PIPE_ACTIVE bit numbering. Both used members of a pair must be leased.
 // The caller may count already-owned overlay pipes as free for transition to another frame.
-constexpr Plan makePlan(Topology path, uint32_t freeFetch = 0, const Geometry *g = nullptr, BaseSize size = {})
+// video: the fullscreen-video plan (makeVideoPlan below): the base pair carries a YUV source of the given size.
+constexpr Plan makePlan(Topology path, uint32_t freeFetch = 0, const Geometry *g = nullptr, BaseSize size = {}, bool video = false)
 {
   if (!path.qualified || path.baseStage > kLmStages || (g && (!valid(*g) || path.baseStage == kLmStages)) ||
-      (size.scaled() && !validBaseSize(size)))
+      (size.scaled() && !(video ? validYuvSize(size) : validBaseSize(size))))
     return {};
+  // The video replaces the desktop on its own pair and stage: it needs a size, no overlay, and a stage below the cursor's.
+  if (video && (g || !size.scaled() || path.baseStage == 0 || path.baseStage > kCursorStage)) return {};
 
   Plan out;
   if (g) {
@@ -184,6 +189,7 @@ constexpr Plan makePlan(Topology path, uint32_t freeFetch = 0, const Geometry *g
     // Prefer unscaled DMA, then the remaining VIG pair. Reserve the cursor-specific DMA4/5.
     constexpr unsigned pairs[][2] = {{4, 5}, {6, 7}, {2, 3}};
     for (const auto &pair : pairs) {
+      if (g->yuv && !kPipes[pair[0]].vig) continue;  // colour conversion exists on the VIG pipes only
       const uint32_t needed = (left ? fetchBit(pair[0]) : 0) | (right ? fetchBit(pair[1]) : 0);
       if ((freeFetch & needed) != needed) continue;
       const int32_t leftWidth = left && right ? kSeam - g->dst.x : left ? g->dst.w : 0;
@@ -199,6 +205,7 @@ constexpr Plan makePlan(Topology path, uint32_t freeFetch = 0, const Geometry *g
   }
 
   out.ok = true;
+  out.yuv = video;
   out.baseStage = path.baseStage;
   out.fetchActive = kBaseFetch;
   out.layerActive = 3;  // LM0 and LM1
@@ -223,6 +230,11 @@ constexpr Plan makePlan(Topology path, uint32_t freeFetch = 0, const Geometry *g
   }
   return out;
 }
+
+// Fullscreen video: the 420v source on the desktop's own VIG0+VIG1 pair at the base stage, source-split at x = kSeam of the panel (each
+// half of the source feeds one mixer), the desktop not staged. The cursor keeps DMA4 at kCursorStage above it, so the stage-6 collision
+// of the two-plane overlay design (a second pair above the base) does not arise. A baseStage at or above the cursor's is refused.
+constexpr Plan makeVideoPlan(Topology path, BaseSize size) { return makePlan(path, 0, nullptr, size, true); }
 
 struct Transition {
   uint32_t flush = 0;
