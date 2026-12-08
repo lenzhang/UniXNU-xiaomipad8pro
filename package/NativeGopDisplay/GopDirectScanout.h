@@ -51,6 +51,7 @@ struct Surface {
   Layout layout = Layout::unknown;
   Fence fence = Fence::missing;
   Visibility visibility;
+  uint64_t offset1 = 0, rowBytes1 = 0;  // plane 1 (the interleaved CbCr of a two-plane YUV): offset from the allocation start, pitch
 };
 
 struct Layer {
@@ -124,8 +125,46 @@ constexpr bool overlayRole(const Layer &l)
          (l.content == Content::cursor || l.content == Content::detached || l.content == Content::composed);
 }
 
-constexpr Reason validatePixels(const Layer &l, bool base)
+// Two-plane 4:2:0 video: 420v (video range) is the only fourcc with a CSC table (scaler::cscTable, BT.709/601 limited). 420f (full
+// range) is recognised so it is refused as a format, never mistaken for something else. Reachable only with allowYuv: the live
+// image publishes IOMFBYUVSupportKey=false, so CA never detaches one.
+constexpr uint32_t kFormat420v = '420v', kFormat420f = '420f';
+constexpr bool yuvFourcc(uint32_t fourcc) { return fourcc == kFormat420v || fourcc == kFormat420f; }
+constexpr bool yuvHasCsc(uint32_t fourcc) { return fourcc == kFormat420v; }
+
+constexpr Reason validateYuvPixels(const Layer &l, bool base)
 {
+  const Surface &s = l.surface;
+  // A base only: the whole luma plane, taken to the whole panel by the VIG pair's scaler (every coordinate even, validYuvSize).
+  if (!base) return Reason::format;  // increment 1: a YUV surface is only the fullscreen base, never an overlay on a DMA pair
+  if (!l.identityTransform || !fullPanel(l.dst) || l.src.x || l.src.y || uint64_t(l.src.w) != s.width ||
+      uint64_t(l.src.h) != s.height || !dpu::validYuvSize({s.width, s.height}))
+    return Reason::geometry;
+  if (l.color != Color::matchingSdr) return Reason::color;
+  if (!yuvHasCsc(s.fourcc) || s.planes != 2 || s.layout != Layout::linear || s.bytesPerElement != 1) return Reason::format;
+
+  // Same 64-byte pitch/offset policy and guarded 32 MiB window as the BGRA flip, applied to each plane. Plane 1 (CbCr pairs, half
+  // height) starts after plane 0 ends.
+  constexpr uint64_t guardGranule = 4096;
+  constexpr uint64_t window = pianodpu::smmu::kSlotBytes - pianodpu::smmu::kGuardPages * guardGranule;
+  if (s.rowBytes < s.width || s.rowBytes > 0xffff || s.rowBytes % 64 || s.offset % 64 ||
+      s.rowBytes1 < s.width || s.rowBytes1 > 0xffff || s.rowBytes1 % 64 || s.offset1 % 64 ||
+      s.offset >= s.allocation || s.allocation > window || s.offset >= window - guardGranule)
+    return Reason::bounds;
+  const uint64_t luma = uint64_t(s.height - 1) * s.rowBytes + s.width;
+  const uint64_t chroma = uint64_t(s.height / 2 - 1) * s.rowBytes1 + s.width;
+  if (luma > s.allocation - s.offset || s.offset1 < s.offset + luma || s.offset1 >= s.allocation ||
+      chroma > s.allocation - s.offset1 || s.offset1 + chroma > window - guardGranule)
+    return Reason::bounds;
+
+  if (s.fence == Fence::missing) return Reason::missingFence;
+  if (s.fence != Fence::retired) return Reason::pendingFence;
+  return Reason::none;
+}
+
+constexpr Reason validatePixels(const Layer &l, bool base, bool allowYuv = false)
+{
+  if (allowYuv && yuvFourcc(l.surface.fourcc)) return validateYuvPixels(l, base);
   const Surface &s = l.surface;
   if (!l.identityTransform || !dpu::valid(geometry(l)) ||
       (base && (!fullPanel(l.src) || s.width != kPanelWidth || s.height != kPanelHeight)))
@@ -150,9 +189,9 @@ constexpr Reason validatePixels(const Layer &l, bool base)
   return Reason::none;
 }
 
-constexpr Reason validate(const Layer &l, bool base)
+constexpr Reason validate(const Layer &l, bool base, bool allowYuv = false)
 {
-  const Reason why = validatePixels(l, base);
+  const Reason why = validatePixels(l, base, allowYuv);
   if (why != Reason::none) return why;
   return l.surface.visibility.ready() ? Reason::none : Reason::visibility;
 }

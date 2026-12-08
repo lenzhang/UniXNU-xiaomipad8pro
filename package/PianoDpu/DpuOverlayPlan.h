@@ -95,6 +95,16 @@ constexpr bool validBaseSize(BaseSize size)
          valid(baseRect(0, size), size.width, size.height) && valid(baseRect(1, size), size.width, size.height);
 }
 
+// A fullscreen YUV (NV12/420v) base source. 4:2:0 chroma needs every luma source coordinate even, including the source-split origin
+// x = width / 2 of the right pipe, so the width is a multiple of 4 and the height even. The scale limits are the RGB base's (a VIG
+// pair scales both planes), and the size may equal the panel: the scaler left on at 1:1 passes pixels unchanged.
+constexpr bool validYuvSize(BaseSize size)
+{
+  return size.width && size.height && size.width % 4 == 0 && size.height % 2 == 0 &&
+         scaleAxis(size.width, kPanelWidth) && scaleAxis(size.height, kPanelHeight) &&
+         valid(baseRect(0, size), size.width, size.height) && valid(baseRect(1, size), size.width, size.height);
+}
+
 // The boot splash carve-out is the CPU compositor's scanout backing. Keep a
 // trailing guard for burst reads. A native-width pitch can be reused on upscale.
 constexpr uint32_t scaledStride(BaseSize size)
