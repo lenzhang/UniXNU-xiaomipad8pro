@@ -191,6 +191,8 @@ static CVPixelBufferRef make_frame(int w, int h, OSType fmt, int index)
   return pb;
 }
 
+static bool gMain10 = false;   // --main10: HEVC Main10 profile (use with --format p010)
+
 static OSStatus set_num(VTCompressionSessionRef s, CFStringRef key, double value, bool integer)
 {
   CFNumberRef n = integer ? CFNumberCreate(NULL, kCFNumberSInt32Type, &(int32_t){(int32_t)value})
@@ -214,7 +216,7 @@ static int app_properties(VTCompressionSessionRef s, bool hevc, int fps, int w, 
   int failures = 0;
   report("RealTime", VTSessionSetProperty(s, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue), &failures, true);
   report("ProfileLevel", VTSessionSetProperty(s, kVTCompressionPropertyKey_ProfileLevel,
-         hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel), &failures, true);
+         hevc ? (gMain10 ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) : kVTProfileLevel_H264_High_AutoLevel), &failures, true);
   report("AllowFrameReordering", VTSessionSetProperty(s, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse), &failures, true);
   report("AverageBitRate", set_num(s, kVTCompressionPropertyKey_AverageBitRate, (double)w * h * fps / 8 * 0.6, true), &failures, true);
   report("ExpectedFrameRate", set_num(s, kVTCompressionPropertyKey_ExpectedFrameRate, fps, false), &failures, true);
@@ -242,12 +244,13 @@ static int encode(int argc, char **argv)
     else if (!strcmp(a, "--size")) { sscanf(v, "%dx%d", &w, &h); ++i; }
     else if (!strcmp(a, "--fps")) { fps = atoi(v); ++i; }
     else if (!strcmp(a, "--frames")) { frames = atoi(v); ++i; }
-    else if (!strcmp(a, "--format")) { fmt = !strcmp(v, "BGRA") ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; ++i; }
+    else if (!strcmp(a, "--format")) { fmt = !strcmp(v, "BGRA") ? kCVPixelFormatType_32BGRA : !strcmp(v, "p010") ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; ++i; }
     else if (!strcmp(a, "--encoder")) { encoderId = v; ++i; }
     else if (!strcmp(a, "--props")) { props = v; ++i; }
     else if (!strcmp(a, "--force-idr")) { forceIdr = atoi(v); ++i; }
     else if (!strcmp(a, "--out")) { out = v; ++i; }
     else if (!strcmp(a, "--require-hw")) requireHw = true;
+    else if (!strcmp(a, "--main10")) gMain10 = true;
     else if (!strcmp(a, "--no-hw")) noHw = true;
     else if (!strcmp(a, "--supported")) supported = true;
     else { fprintf(stderr, "unknown argument %s\n", a); return 2; }
