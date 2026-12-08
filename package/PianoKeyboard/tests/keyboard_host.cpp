@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of PianoKeyboard's portable parts: the WN8030 codec (Wn8030Piano.h: commands, the RAM image's header and data blocks,
 // piano's packed frames, vendor messages; the frames captured on piano 2026-11-11 and key, consumer, touchpad, attach and
-// authentication frames of the same shape), the keyboard filter (rollover, the opt-in Fn row), the pointer made of touchpad reports
+// authentication frames of the same shape), the keyboard filter (rollover, the Fn row), the pointer made of touchpad reports
 // (swipes, scrolling, taps, the contact count, the press button, the axes' scale; with the defaults: fine natural scrolling and its
 // axis lock, three-finger swipes, the typing guard, press settling), the touchpad descriptor's declared resolutions, the backlight,
-// the poll plan and the interrupt wait's timeouts and outcomes, the panel's brightness keys as PianoBacklightClient.h's KeyWatch
+// the poll plan and Hall confirmation deadlines, the panel's brightness keys as PianoBacklightClient.h's KeyWatch
 // sees the cover's reports, CoverPower.h (the closed-cover input gate, gpio95's sleep latch and its decision, the MCU's power
 // following the display and the system sleep, the unblank's wait for gpio97),
 // BitI2c.h against a bit-level I2C target model
@@ -411,7 +411,7 @@ static void testCaptured()
     f[67] = trailers[i];
     CHECK(frameSumOk(f));
     CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && n == 1 && r[0].id == 0x23 && r[0].length == 32);
-    CHECK(vendorKind(r[0], &attached) == Vendor::other && attached == -1 && !authPayload(r[0]));
+    CHECK(vendorKind(r[0], &attached) == Vendor::other && attached == -1);
     CHECK(sum8(r[0].bytes, 11) == r[0].bytes[11]);   // the message's own sum: bytes 0..5+length
     f[20] ^= 0x10;
     CHECK(!frameSumOk(f) && unpackFrame(f, r, 24, &n) == Frame::reports);   // a bad sum is only a diagnostic
@@ -521,12 +521,12 @@ static void testAuth()
   uint8_t f[kFrameBytes];
   pack(f, 1, {unhex("22 31 38 80 24 01 64 94 00 00 00 00 00 00 00 00")});
   CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authReply(r[0], wire) == AuthStep::init);
-  CHECK(wire[3] == kChannelAuth && wire[7] == kAuthInit && std::memcmp(wire + 9, "MIAUTH", 6) == 0 && !authPayload(r[0]));
+  CHECK(wire[3] == kChannelAuth && wire[7] == kAuthInit && std::memcmp(wire + 9, "MIAUTH", 6) == 0);
   // The cover's init reply (0x31, UID at +8) in a 32-byte report: the offline s3t1. In a 16-byte one: too short.
   std::vector<uint8_t> uid = vendor(0x23, 0x31, {0, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
                                                  0xee, 0xf0, 0x01}, 32);
   pack(f, 2, {uid});
-  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authPayload(r[0]) && authReply(r[0], wire) == AuthStep::s3t1);
+  CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authReply(r[0], wire) == AuthStep::s3t1);
   CHECK(wire[7] == kAuthS3t1 && wire[8] == 20 && wire[12] == 0x02 && wire[13] == 0x80);
   pack(f, 3, {vendor(0x22, 0x31, {0, 0, 0x11, 0x22}, 16)});
   CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authReply(r[0], wire) == AuthStep::tooShort);
@@ -535,7 +535,7 @@ static void testAuth()
   challenge.resize(40, 0x5a);
   pack(f, 4, {challenge});
   CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && n == 1 && r[0].length == kFrameBytes - 4);
-  CHECK(authPayload(r[0]) && authReply(r[0], wire) == AuthStep::challenge);
+  CHECK(authReply(r[0], wire) == AuthStep::challenge);
   pack(f, 5, {vendor(0x23, 0x32, {}, 32)});
   CHECK(unpackFrame(f, r, 24, &n) == Frame::reports && authReply(r[0], wire) == AuthStep::tooShort);
   // Nothing else is answered.
@@ -587,7 +587,7 @@ static void testKeys()
   const std::vector<uint8_t> five = keys(0, {0x04, 0x05, 0x06, 0x07, 0x08});
   k.filter(five.data(), out);
   CHECK(sentIs(out, 0, {0x04, 0x05, 0x06, 0x07, 0x08}));
-  // Without fnRow (the default), Right Ctrl + 1 is Ctrl+1.
+  // Without fnRow, Right Ctrl + 1 is Ctrl+1.
   const std::vector<uint8_t> ctrl1 = keys(kModRightCtrl, {0x1e});
   k.filter(ctrl1.data(), out);
   CHECK(sentIs(out, kModRightCtrl, {0x1e}));
@@ -755,7 +755,7 @@ static void testCmdDb()
   CHECK(cmdDbFind(db.data(), db.size(), "ldob1", &a) == -2);
   db[4] = 0;
   CHECK(cmdDbFind(db.data(), db.size(), "ldob11", &a) == -1);
-  CHECK(rscLayout(0x30000).cmdStride == 24 && rscLayout(0x20000).cmdStride == 20);
+
 }
 
 // ----------------------------------------------------------------------------------------------------------- the descriptors
@@ -961,7 +961,7 @@ static void testPalmDuringTouchpadGesture()
   touchpad(tp, 0, {{touch, 2, 1400, 1000}, {palm, 1, 1000, 1000}});
   CHECK(p.touch(tp, 1040, out) == 0);
   touchpad(tp, 0, {{palm, 1, 1000, 1000}});
-  CHECK(p.touch(tp, 1080, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
+  CHECK(p.touch(tp, 1080, out) == 0 && p.taps() == 0);   // blocked until the palm lifts
 }
 
 static void testSameCountContactReplacement()
@@ -978,7 +978,7 @@ static void testSameCountContactReplacement()
   touchpad(tp, 0, {{kPalm, 2, 850, 500}, {kTouch, 3, 2900, 500}, {kTouch, 1, 450, 500}});
   CHECK(p.touch(tp, 1020, out) == 0);
   touchpad(tp, 0, {{kTouch, 1, 500, 500}, {kTouch, 3, 2950, 500}});
-  CHECK(p.touch(tp, 1030, out) == 1 && int8_t(out[0][6]) == 10);
+  CHECK(p.touch(tp, 1030, out) == 0);  // no scrolling while the cancelled set is still down
   touchpad(tp, 0, {});
   CHECK(p.touch(tp, 1040, out) == 0 && p.taps() == 0);
 
@@ -1007,7 +1007,7 @@ static void testFreshTouchAfterReplacement()
   constexpr uint8_t kTouch = 7, kPalm = 3;
   uint8_t tp[kTouchpadBytes], out[2][kPointerBytes];
   Pointer p;
-  // A fast tap can replace a palm even after the old gesture has moved too far and exceeded the tap deadline.
+  // A followed palm cancels this whole set. The next fresh touch can still tap.
   touchpad(tp, 0, {{kTouch, 1, 500, 500}, {kTouch, 2, 700, 500}});
   CHECK(p.touch(tp, 1000, out) == 0);
   touchpad(tp, 0, {{kTouch, 1, 750, 500}, {kTouch, 2, 950, 500}});
@@ -1015,9 +1015,15 @@ static void testFreshTouchAfterReplacement()
   touchpad(tp, 0, {{kPalm, 1, 750, 500}, {kTouch, 3, 2000, 500}});
   CHECK(p.touch(tp, 1300, out) == 0 && p.taps() == 0);
   touchpad(tp, 0, {{kPalm, 1, 750, 500}});
-  CHECK(p.touch(tp, 1320, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
+  CHECK(p.touch(tp, 1320, out) == 0 && p.taps() == 0);
+  touchpad(tp, 0, {});
+  CHECK(p.touch(tp, 1330, out) == 0);
+  touchpad(tp, 0, {{kTouch, 3, 2000, 500}});
+  CHECK(p.touch(tp, 1340, out) == 0);
+  touchpad(tp, 0, {});
+  CHECK(p.touch(tp, 1350, out) == 2 && out[0][0] == 1 && out[1][0] == 0 && p.taps() == 1);
 
-  // The new finger can track as soon as the typing guard expires, including a drag across another ID change.
+  // The new finger can track as soon as the typing guard expires, and a followed palm ends its drag immediately.
   p.keyTyped(1400);
   touchpad(tp, 0, {{kTouch, 4, 1000, 500}});
   CHECK(p.touch(tp, 1410, out) == 0);
@@ -1030,11 +1036,11 @@ static void testFreshTouchAfterReplacement()
   touchpad(tp, 1, {{kTouch, 5, 1540, 500}});
   CHECK(p.touch(tp, 1670, out) == 1 && out[0][0] == 1);
   touchpad(tp, 1, {{kPalm, 5, 1540, 500}, {kTouch, 6, 2000, 500}});
-  CHECK(p.touch(tp, 1720, out) == 0);
+  CHECK(p.touch(tp, 1720, out) == 1 && out[0][0] == 0);
   touchpad(tp, 1, {{kTouch, 6, 2030, 500}});
-  CHECK(p.touch(tp, 1730, out) == 1 && out[0][0] == 1 && px(out[0]) == 30);
+  CHECK(p.touch(tp, 1730, out) == 0);
   touchpad(tp, 0, {});
-  CHECK(p.touch(tp, 1740, out) == 1 && out[0][0] == 0 && p.taps() == 1);
+  CHECK(p.touch(tp, 1740, out) == 0 && p.taps() == 1);
 
   // Partially overlapping sets may scroll again, but cannot turn the change in finger count into a tap.
   touchpad(tp, 0, {{kTouch, 1, 500, 500}, {kTouch, 2, 700, 500}});
@@ -1356,50 +1362,6 @@ static void testPollPlan()
   CHECK(r.sleepMs(PollMode::idle) == 50 && r.sleepMs(PollMode::slow) == 500 && r.sleepMs(PollMode::active) == 4);
 }
 
-// The interrupt wait (piano-keyboard-irq=1): its timeout and how it ended.
-static void testIrqWait()
-{
-  PollPlan p;
-  // Polled: the mode's sleep. With the interrupt: 500 ms (the hall sensor's period) in every mode; a burst never waits; errors 1 s.
-  CHECK(p.waitMs(PollMode::active, false, false, false) == 4 && p.waitMs(PollMode::idle, false, false, false) == 30 &&
-        p.waitMs(PollMode::slow, false, false, false) == 200);
-  CHECK(p.waitMs(PollMode::active, true, false, false) == 500 && p.waitMs(PollMode::idle, true, false, false) == 500 &&
-        p.waitMs(PollMode::slow, true, false, false) == 500);
-  CHECK(p.waitMs(PollMode::idle, true, true, false) == 0 && p.waitMs(PollMode::idle, false, true, false) == 0);
-  CHECK(p.waitMs(PollMode::idle, true, false, true) == 1000 && p.waitMs(PollMode::idle, false, false, true) == 1000);
-  PollConfig slowHall;
-  slowHall.hallMs = 2000;
-  p.configure(slowHall);
-  CHECK(p.waitMs(PollMode::active, true, false, false) == 1000 && p.waitMs(PollMode::idle, true, false, false) == 2000);
-  // At rest with the interrupt: two wakeups a second instead of 33.
-  PollPlan q;
-  uint64_t t = 0;
-  unsigned wakes = 0;
-  while (t < 60000) {
-    t += q.waitMs(q.mode(t, true, false), true, false, false);
-    ++wakes;
-  }
-  CHECK(wakes == 120);
-  // The outcomes.
-  CHECK(waitEnd(true, true, false) == WaitEnd::irq && waitEnd(true, true, true) == WaitEnd::irq);
-  CHECK(waitEnd(true, false, true) == WaitEnd::kick && waitEnd(false, true, false) == WaitEnd::miss);
-  CHECK(waitEnd(false, false, false) == WaitEnd::timeout && waitEnd(true, false, false) == WaitEnd::timeout);
-  CHECK(waitEnd(false, true, true) == WaitEnd::miss);   // a kick that came too late does not hide a miss
-  // The first keystroke after a pause is read on its edge: a synthetic edge `in` ms into a live wait ends it there (the
-  // read runs in the same pass; the kernel's wake adds the sub-millisecond slice the host cannot model), at any phase. The
-  // fallback: three latched edges the wait never woke for are three misses (pianoirq::MissGuard, PianoKeyboard's fMiss)
-  // and the loop polls again; one delivered edge resets the run.
-  {
-    PollPlan p;
-    pianoirq::MissGuard miss = pianoirq::missGuard(3);
-    for (uint64_t in = 1; in < 500; in += 61) CHECK(in < p.waitMs(PollMode::idle, true, false, false));
-    CHECK(!miss.miss() && !miss.miss());
-    CHECK(miss.miss() && miss.dead);   // the third in a row: fIrqLive false, the polled waits from then on (dead is final)
-    miss.delivered();                  // a delivered interrupt resets the run -- but only before the limit said dead
-    CHECK(miss.run == 0 && miss.dead);
-  }
-}
-
 // The panel's brightness keys through PianoBacklightClient.h's KeyWatch, fed as the kext feeds it: the consumer usage, and the
 // keyboard report as the cover sent it (before the Fn row turns Right Ctrl + 2 into F2).
 static void testBrightnessKeys()
@@ -1669,6 +1631,7 @@ static void testLinkRetries()
       CHECK(c.retryTick(now + 999) == Step::none);
       CHECK(c.retryTick(now + 1000) == Step::retryUnblank && c.running());
     }
+    CHECK(c.retries() == 5);
     for (uint8_t stop : {0x23, 0x33, 0x00}) {
       c.observeAttach(stop);
       CHECK(!c.retryPending() && c.retryTick(now + 900000) == Step::none);
@@ -1676,12 +1639,16 @@ static void testLinkRetries()
       CHECK(c.retryTick(now) == Step::none);
       CHECK(c.retryTick(now + 30000) == Step::blank);
       c.sleep(true, now + 30001);
-      CHECK(c.retryTick(now + 60000) == Step::none && !c.running());
+      CHECK(c.retryTick(now + 60000) == Step::none && c.running() == !blank);
       c.display(0, now + 70000);
       c.sleep(false, now + 80000);
-      CHECK(c.retryTick(now + 99000) == Step::none && !c.running());
-      c.display(1, now + 100000);
-      CHECK(c.retryTick(now + 100000) == Step::retryUnblank && c.running());
+      CHECK(c.retryTick(now + 99000) == Step::none && c.running() == !blank);
+      CHECK(c.display(1, now + 100000) == (blank ? Step::unblank : Step::none));
+      CHECK(c.retryTick(now + 100000) == Step::none);
+      // The blank and the sleep reset the series: the next cycle is 30 s after the display is lit.
+      CHECK(c.retryTick(now + 129999) == Step::none);
+      CHECK(c.retryTick(now + 130000) == Step::blank);
+      CHECK(c.retryTick(now + 131000) == Step::retryUnblank && c.running());
       now += 100000;
     }
     c.observeAttach(0);
@@ -1695,6 +1662,102 @@ static void testLinkRetries()
     CHECK(c.retryTick(now + 90000) == Step::none);
     CHECK(c.retryTick(now + 119999) == Step::none);
     CHECK(c.retryTick(now + 120000) == Step::blank);
+  }
+  for (uint8_t good : {0x23, 0x33}) {   // a good attach never starts a retry
+    CoverPower c;
+    c.configure(true);
+    c.display(1, 0);
+    c.observeAttach(good);
+    CHECK(!c.retryPending() && c.retries() == 0 && c.running());
+    for (uint64_t t = 30000; t <= 900000; t += 30000) CHECK(c.retryTick(t) == Step::none && c.running());
+    CHECK(!c.retryPending() && c.retries() == 0);
+  }
+  {   // a blank display resets the backoff and cancels a low phase
+    CoverPower c;
+    c.configure(true);
+    c.display(1, 0);
+    c.observeAttach(0x43);
+    CHECK(c.retryTick(0) == Step::none);
+    CHECK(c.retryTick(30000) == Step::blank);
+    CHECK(c.retryTick(31000) == Step::retryUnblank);
+    CHECK(c.retryTick(40000) == Step::none);   // the next delay would be 60 s
+    c.display(0, 50000);
+    c.display(1, 51000);
+    CHECK(c.retryTick(51000) == Step::none);
+    CHECK(c.retryTick(51000 + 29999) == Step::none);
+    CHECK(c.retryTick(51000 + 30000) == Step::blank);
+    c.display(0, 81000 + 400);
+    CHECK(c.display(1, 81000 + 500) == Step::unblank && c.running());
+    CHECK(c.retryTick(81500) == Step::none);
+    CHECK(c.retryTick(81500 + 29999) == Step::none);
+    CHECK(c.retryTick(81500 + 30000) == Step::blank);
+  }
+  {   // a system sleep resets the backoff and cancels a low phase
+    CoverPower c;
+    c.configure(true);
+    c.display(1, 0);
+    c.observeAttach(0x43);
+    CHECK(c.retryTick(0) == Step::none);
+    CHECK(c.retryTick(30000) == Step::blank);
+    CHECK(c.retryTick(31000) == Step::retryUnblank);
+    CHECK(c.sleep(true, 40000) == Step::blank);
+    CHECK(c.retryTick(50000) == Step::none);
+    CHECK(c.sleep(false, 50000) == Step::unblank && c.running());
+    CHECK(c.retryTick(50000) == Step::none);
+    CHECK(c.retryTick(50000 + 29999) == Step::none);
+    CHECK(c.retryTick(50000 + 30000) == Step::blank);
+    CHECK(c.retryTick(80000 + 1000) == Step::retryUnblank);
+    // blank=0: a sleep in the low phase wakes the MCU and still releases input
+    CoverPower d;
+    d.configure(false);
+    d.display(1, 0);
+    d.observeAttach(0x43);
+    CHECK(d.retryTick(0) == Step::none);
+    CHECK(d.retryTick(30000) == Step::blank);
+    CHECK(d.sleep(true, 30500) == Step::unblank && d.running());
+    CHECK(d.retryTick(31000) == Step::none);
+    CHECK(d.sleep(false, 31500) == Step::none && d.running());
+    CHECK(d.retryTick(31500) == Step::none);
+    CHECK(d.retryTick(31500 + 30000) == Step::blank);
+  }
+  {   // a good attach or detach stops a low phase at once and resets the series
+    for (uint8_t stop : {uint8_t(0x23), uint8_t(0x00)}) {
+      CoverPower c;
+      c.configure(true);
+      c.display(1, 0);
+      c.observeAttach(0x43);
+      CHECK(c.retryTick(0) == Step::none);
+      CHECK(c.retryTick(30000) == Step::blank && !c.running());
+      c.observeAttach(stop);
+      CHECK(!c.retryPending() && c.running());
+      CHECK(c.retryTick(31000) == Step::none);
+      c.observeAttach(0x43);
+      CHECK(c.retryTick(32000) == Step::none);
+      CHECK(c.retryTick(32000 + 29999) == Step::none);
+      CHECK(c.retryTick(32000 + 30000) == Step::blank);
+    }
+  }
+  {   // with lid-drop a closed cover pauses new cycles; opening restarts at 30 s
+    CoverPower c;
+    c.configure(true);
+    c.display(1, 0);
+    c.observeAttach(0x43);
+    CHECK(c.retryTick(0) == Step::none);
+    CHECK(c.retryTick(30000) == Step::blank);
+    CHECK(c.retryTick(31000) == Step::retryUnblank);
+    c.setLidClosed(true);
+    CHECK(c.retryTick(100000) == Step::none);
+    CHECK(c.retryTick(1000000) == Step::none && c.retries() == 1);
+    c.setLidClosed(false);
+    CHECK(c.retryTick(1000000) == Step::none);
+    CHECK(c.retryTick(1000000 + 29999) == Step::none);
+    CHECK(c.retryTick(1000000 + 30000) == Step::blank);
+    c.setLidClosed(true);   // a low phase already started still finishes
+    CHECK(c.retryTick(1000000 + 31000) == Step::retryUnblank && c.running());
+    CHECK(c.retryTick(1000000 + 60000) == Step::none);
+    c.setLidClosed(false);
+    CHECK(c.retryTick(1000000 + 60000) == Step::none);
+    CHECK(c.retryTick(1000000 + 90000) == Step::blank);
   }
 }
 
@@ -1757,6 +1820,11 @@ static void testCoverInputRelease()
 static void testHallDebounce()
 {
   HallDebounce h;
+  h.reset(1);
+  CHECK(!h.sample(1, 1, true, 0));
+  CHECK(h.waitMs(0, 500) == 5);  // IRQ can precede the level
+  CHECK(!h.sample(1, 0, false, 5));
+  CHECK(h.waitMs(5, 500) == 15 && h.sample(1, 0, false, 20));
   InputGate gate;
   gate.configure(true);
   int accepted = 1;
@@ -1768,11 +1836,11 @@ static void testHallDebounce()
     if (gate.hall(level)) ++releases;
   };
   sample(0, true, 100);
-  CHECK(h.pending() && h.waitMs(100, 500) == HallDebounce::kConfirmMs && gate.pass());
+  CHECK(h.pending() && h.waitMs(100, 500) == 5 && gate.pass());
   sample(1, true, 103);
   sample(0, true, 107);
   sample(1, true, 110);
-  CHECK(!h.pending() && accepted == 1 && releases == 0);
+  CHECK(h.pending() && accepted == 1 && releases == 0);
   sample(0, true, 112);
   sample(0, true, 116);   // a new latched edge pushes back confirmation even if the sampled level is the same
   const uint64_t confirm = 116 + HallDebounce::kConfirmMs;
@@ -1788,8 +1856,8 @@ static void testHallDebounce()
   sample(0, false, 650);   // no latch: two agreeing scheduled polls
   sample(1, false, 1150);
   sample(0, false, 1650);
-  CHECK(accepted == 1 && !h.pending() && releases == 1);
-  sample(0, false, 2150);
+  CHECK(accepted == 1 && h.pending() && h.waitMs(1650, 2000) == 20 && releases == 1);
+  sample(0, false, 1670);
   CHECK(accepted == 0 && releases == 2);
 }
 
@@ -1909,7 +1977,6 @@ int main(int argc, char **argv)
   testRestingThumb();
   testBacklight();
   testPollPlan();
-  testIrqWait();
   testBrightnessKeys();
   testCoverPower();
   testPogoVerdicts();
