@@ -44,6 +44,25 @@ import ServiceManagement
     precondition(calls.count == 2)
     try configure([])
     precondition(try! PropertyListDecoder().decode(LoginItems.Receipt.self, from: Data(contentsOf: url)).configured.isEmpty)
-    print("9 login-item checks passed (journal, retry, partial replay, owner opt-out, profile change, rollback, prior state, replay, empty profile)")
+    // Never-registered service: BTM has no record, so status reads .notFound (not .notRegistered).
+    // register() runs exactly once, unregister() never.
+    states = ["fresh": .notFound]
+    calls = []
+    try configure(["fresh"])
+    precondition(calls == ["add fresh"] && states["fresh"] == .enabled)
+    try configure(["fresh"])
+    precondition(calls == ["add fresh"])
+    // A registration that fails and leaves the record missing is not rolled back with unregister().
+    states = ["missing": .notFound]
+    calls = []
+    do {
+      try LoginItems.configure(["missing"], receiptURL: url, removing: false, status: { states[$0] ?? .notRegistered },
+        register: { name in calls.append("add " + name); throw LoginItems.Failure("simulated error") },
+        unregister: { name in calls.append("remove " + name) })
+      fatalError("accepted failed registration from notFound")
+    } catch is LoginItems.Failure {}
+    try configure([])
+    precondition(calls == ["add missing"] && states["missing"] == .notFound)
+    print("12 login-item checks passed (journal, retry, partial replay, owner opt-out, profile change, rollback, prior state, replay, empty profile, notFound registers once, notFound never unregisters)")
   }
 }

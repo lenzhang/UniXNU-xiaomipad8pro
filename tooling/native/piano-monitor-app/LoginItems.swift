@@ -76,22 +76,32 @@ enum LoginItems {
       ? PropertyListDecoder().decode(Receipt.self, from: Data(contentsOf: url)) : Receipt()
     func save() throws { try PropertyListEncoder().encode(receipt).write(to: url, options: .atomic) }
     for name in receipt.configured.union(receipt.added).subtracting(desired).sorted() {
-      if receipt.added.contains(name), status(name) != .notRegistered {
-        try unregister(name)
+      // A missing BTM record (.notFound) has nothing to unregister, same as .notRegistered.
+      if receipt.added.contains(name) {
+        let current = status(name)
+        if current != .notRegistered && current != .notFound { try unregister(name) }
       }
       receipt.added.remove(name)
       receipt.configured.remove(name)
       try save()
     }
     for name in desired.subtracting(receipt.configured).sorted() {
-      if status(name) == .notRegistered {
+      // One status read per query point. A never-registered service has no BTM record and reads
+      // .notFound, not .notRegistered; register() is what creates the record.
+      let current = status(name)
+      var final = current
+      if current == .notRegistered || current == .notFound {
         receipt.added.insert(name)
         try save()
         do { try register(name) }
-        catch { if status(name) != .requiresApproval && status(name) != .enabled { throw error } }
+        catch {
+          let after = status(name)
+          if after != .requiresApproval && after != .enabled { throw error }
+        }
+        final = status(name)
       }
-      guard status(name) == .enabled || status(name) == .requiresApproval else {
-        throw Failure("\(name) registration status \(status(name).rawValue)")
+      guard final == .enabled || final == .requiresApproval else {
+        throw Failure("\(name) registration status \(final.rawValue)")
       }
       receipt.configured.insert(name)
       try save()
