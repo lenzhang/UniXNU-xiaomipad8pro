@@ -338,6 +338,10 @@ public:
   diagnostic::History *history = nullptr; // storage belongs to the native owner, never the kernel stack
   void (*timeoutObserver)(void *, const SelfTest &) = nullptr;
   void *observerContext = nullptr;
+  // A shared-core dispatcher (ResponseDispatcher, below) may hand this session a packet another worker read, and lets a
+  // worker that read another session's packet consume it there without treating its session id as a protocol error.
+  int (*routeResponse)(void *, SelfTest &, const uint32_t *, uint32_t) = nullptr;
+  void *routeContext = nullptr;
   // The arena behind this session's layout. A native session binds its own (SessionArena: one per live session, owned
   // by its NativeOwner); a host peer without one keeps reading its owner's `dma.arena`, the original single view (an owner
   // that has no such member, the core itself, reads none: every transaction on it binds a session arena).
@@ -1040,12 +1044,15 @@ public:
       const unsigned seq=++o.rxEvents;
       const bool packetTrace=!streaming || frameLogging();
       if(packetTrace) o.packetTrace("RX",seq,o.rx,bytes);
-      const bool traced = streaming && history && tracePacketHistory();
+      // Another live session's packet (by header session id), or one for this session after its CLOSE: the dispatcher
+      // routes it to its owner or drops it as stale; only a system error comes back to this worker.
+      const bool foreign = routeResponse && o.rx[1] && (o.rx[1] != sessionId || r.closed);
+      const bool traced = streaming && history && tracePacketHistory() && !foreign;
       if(traced) history->messages.add(o.rx,bytes,o.hw.nowUs());
-      const int got = receive(o.rx, bytes);
+      const int got = foreign ? routeResponse(routeContext,*this,o.rx,bytes) : receive(o.rx, bytes);
       if (got) {
         if(!packetTrace) o.packetTrace("RX",seq,o.rx,bytes);
-        if(streaming && history && !traced) history->messages.add(o.rx,bytes,o.hw.nowUs());
+        if(streaming && history && !traced && !foreign) history->messages.add(o.rx,bytes,o.hw.nowUs());
         rc = got;
         if (failClosedCleanup) return rc;
       }
@@ -1090,6 +1097,10 @@ public:
       const int rc = pump();
       if (rc && (!cleanup || failClosedCleanup))
         return rc;
+      // A packet another worker read may have recorded this session's error (a routed session-local HFI error): the
+      // wake hook ended the wait, and the error ends it here too, not the budget.
+      if (r.error && !cleanup)
+        return r.error;
       if (failClosedCleanup && r.error) return r.error;
       if (done() && (cleanup || !retryAwaitingReply()))
         return 0;
@@ -1442,6 +1453,61 @@ public:
               psc.returned);
     shutdown();
     return rc ? rc : r.error ? r.error : r.close;
+  }
+};
+
+// Several native decoder sessions share the core's message queue, and any worker may be the one that reads a packet: route
+// each message by its header session id to the live owner's receive, never by the worker that happened to run (the Linux
+// iris rule, iris_hfi_gen2_response.c: session_id 0 is the system path, else iris_get_instance(core, id)).
+//   - session id 0 and a firmware system error keep the core path: the reading session's receive fails with kErrSysError,
+//     exactly as with one session, and the core is quarantined;
+//   - a packet for a closed, detached or unknown session is evidence, not an error in the reading session: counted as
+//     stale and dropped;
+//   - a session-local HFI error routed to its owner stays with that owner (its pump, its close); only a system error is
+//     returned to the reader too;
+//   - a packet that lands in another owner calls the wake hook, so that owner's worker re-checks promptly.
+// The caller serializes attach, detach and every pump of an attached session (PianoVideo.cpp's core-operation lock).
+template <class Owner> class ResponseDispatcher {
+  using Tx = SelfTest<Owner>;
+  Tx *slots[stream::kMaxNativeSessions] = {};
+  static int route(void *context, Tx &from, const uint32_t *b, uint32_t bytes) {
+    auto &d = *static_cast<ResponseDispatcher *>(context);
+    if (!b || bytes < 8 || !b[1]) return from.receive(b, bytes);   // the system path
+    for (auto *tx : d.slots)
+      if (tx && tx->sessionId == b[1] && !tx->r.closed) {
+        if (tx->streaming && tx->history && tx->tracePacketHistory())
+          tx->history->messages.add(b, bytes, tx->o.hw.nowUs());
+        const int rc = tx->receive(b, bytes);
+        // The target owns a session-local protocol error. Only a core-global system error is also actionable by the reader.
+        if (tx != &from && d.wake) d.wake(d.wakeContext);
+        return rc == kErrSysError ? rc : 0;
+      }
+    // Unknown, closed or detached: a malformed message, or a system failure, is still the reading session's to report.
+    if (!from.validate(b, bytes)) return from.receive(b, bytes);
+    for (unsigned at = 32; at < bytes; at += b[at / 4]) {
+      const uint32_t *p = b + at / 4;
+      if ((p[2] & kHfiFwSystemError) || (p[1] > 0x05000000 && p[1] < 0x05ffffff))
+        return from.receive(b, bytes);
+    }
+    __atomic_fetch_add(&d.stale, 1u, __ATOMIC_RELAXED);
+    from.o.hw.note("V6 HFI stale response session %08x header %u dropped closed-or-detached 1 stale %llu",
+                   b[1], b[2], (unsigned long long)__atomic_load_n(&d.stale, __ATOMIC_RELAXED));
+    return 0;
+  }
+public:
+  uint64_t stale = 0;                       // hfi-stale in machdep.piano_video_vt_state
+  void (*wake)(void *) = nullptr;           // the IRQ waiter's kick (the kernel's piano_video_native_wake)
+  void *wakeContext = nullptr;
+  bool attach(unsigned slot, Tx &tx) {
+    if (slot >= stream::kMaxNativeSessions || slots[slot]) return false;
+    slots[slot] = &tx;
+    tx.routeResponse = route;
+    tx.routeContext = this;
+    return true;
+  }
+  void detach(Tx &tx) {
+    for (auto *&slot : slots) if (slot == &tx) slot = nullptr;
+    if (tx.routeContext == this) { tx.routeResponse = nullptr; tx.routeContext = nullptr; }
   }
 };
 } // namespace session

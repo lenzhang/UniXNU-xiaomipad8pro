@@ -1128,6 +1128,11 @@ struct KernelHw {
 
 KernelHw gHw;
 Bringup<KernelHw> gBringup(gHw);
+// Video multi-session (b): the live decoder sessions' shared message-queue dispatcher (VideoSession.h). Each owner is
+// attached in its slot between its prepare and its deletion.
+session::ResponseDispatcher<Bringup<KernelHw>> gNativeDispatcher;
+// A packet that landed in another owner ends that owner's HFI wait: the same wake word the ISR and the wire paths kick.
+void nativeDispatcherWake(void *) { gHw.waiter.kick(); }
 
 // Level 6 keeps the initialized core resident between leases. The serialized
 // worker owns the session arena, HFI session and output loans.
@@ -1163,6 +1168,8 @@ struct NativeOwner {
   bool armedDirect = false;
   unsigned slot = 0;   // this session's native slot (gNative.lease[slot]: its phase and serial in the first-error snapshot)
   NativeOwner() : core(gBringup), tx(core, mem.layout) { tx.backing = &mem.arena; }
+  // Detach before the memory goes: a sibling's pump must never route into a deleted owner.
+  ~NativeOwner() { gNativeDispatcher.detach(tx); }
 };
 // The bring-up ladder's own level 5 transaction (piano-video=5: the kernel AVC self-test) is a session too: its layout and
 // arena live here for that run, as a native session's live in its NativeOwner.
@@ -1580,6 +1587,9 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   owner->tx.history=&owner->history;owner->tx.streaming=true;
   owner->tx.sessionId=sid;owner->tx.checkGolden=false;
   owner->tx.accessUnit=nullptr;owner->tx.accessUnitBytes=0;
+  // Its slot in the shared queue's dispatcher from here until the owner is deleted: every pump of every live session
+  // routes by session id from now on, and this owner's own packets reach its state machine whichever worker read them.
+  if(!gNativeDispatcher.attach(unsigned(slot),owner->tx)){delete owner;gNative.owner[slot]=nullptr;return kErrNoMemory;}
   const auto setting=__atomic_load_n(&piano_video_direct_mode,__ATOMIC_ACQUIRE);
   auto choice=chooseDirectMode(setting,format->s.width,format->s.height,webKit);
   owner->directMode=choice.mode;
@@ -2149,6 +2159,8 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
          unsigned(owner->tx.r.stopInput), unsigned(owner->tx.r.closed), owner->core.teardownRc, unsigned(held),
          unsigned(owner->core.watchdogSeen != 0), owner->core.rep.fsr);
     closed = owner->tx.r.closed;
+    // Off the dispatcher either way: a quarantined owner is held with its arena, and nothing may route into it again.
+    gNativeDispatcher.detach(owner->tx);
     if (!rc) { delete owner; gNative.owner[slot] = nullptr; }
     else note("V9c cycle quarantined session %08x status %d dma-held %u no-reopen 1",sid,rc,unsigned(held));
   } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(gBringup.firstHfi));
@@ -2201,6 +2213,7 @@ bool PianoVideo::start(IOService *provider)
     gNativeOpLock = IOLockAlloc();   // video multi-session (b): the one core-operation lock
     if (!gNativeLock || !gNativeOpLock) return false;
     gVideoService = this;
+    gNativeDispatcher.wake = nativeDispatcherWake;   // a routed packet ends its owner's HFI wait
     gHw.startArenaCache();
     note("native session arenas: layout-sized, IOVA limit %#llx, idle decay %u ms",
          (unsigned long long)kIovaLimit, gHw.pressureRegistered ? session::kArenaDecayMs : 0);
