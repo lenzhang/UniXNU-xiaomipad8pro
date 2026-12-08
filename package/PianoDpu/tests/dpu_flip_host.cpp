@@ -2544,7 +2544,7 @@ static void testTcr2Tbi()
     r.dpu.regs[kMdp + kCtlBase + kCtlWbActive] = 1;   // any other refused check still names itself
     CHECK(!r.f.cursorRoute(&why) && why.check == C::ctlWb);
     r.dpu.regs[kMdp + kCtlBase + kCtlWbActive] = 0;
-    FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
+    FakeSurface glyph(testram::kRegion1Page, 65536);   // region1 below the old base: managed (WP3's PA domain; kXnuDramBase is gone)
     auto show = cursorReq(&glyph, 1560);
     CHECK(r.f.requestCursor(show) == PianoDpuCursorResult::shown && !show.routeReason);
     checkCursorStage(r, true);
