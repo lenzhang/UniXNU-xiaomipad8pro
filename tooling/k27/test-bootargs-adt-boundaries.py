@@ -44,8 +44,9 @@ kc_check = ROOT / 'tooling/k27/check-piano-bootargs-kc.py'
 
 
 def sized_tail(size):
-    """Tail arguments for an SMP entry with exactly SIZE merged ASCII bytes."""
-    tail = ['piano-power-b4pd=0', 'piano-gpu-tier=0']
+    """Tail arguments for an SMP entry with exactly SIZE merged ASCII bytes (current arguments: piano-gpu-tier left with the tier,
+    IMPL-WP3; piano-video=0 is 16 bytes as that token was, so the probe padding of every case is unchanged)."""
+    tail = ['piano-power-b4pd=0', 'piano-video=0']
     if size > 1024:
         tail += [f'piano-probe-{i:02d}=' + 'x' * 50 for i in range(44)]
     base_size = len(' '.join([*PREFIX, SELECTOR, SMP_TEXT, *tail, 'piano-pad=', USB_SHELL]))
@@ -107,7 +108,7 @@ class BootArgs(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, 'data-persist must occur at most once'):
                     ram.exact_store_mode(full.split())
 
-        for flag, enabled in (('piano-power-b4pd', '1'), ('piano-gpu-tier', '2')):
+        for flag, enabled in (('piano-power-b4pd', '1'), ('piano-video', '4')):
             off, on = f'{flag}=0', f'{flag}={enabled}'
             for pair in ((off, off), (on, off), (off, on)):
                 with self.subTest(args=pair):

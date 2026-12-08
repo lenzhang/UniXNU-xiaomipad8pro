@@ -27,15 +27,19 @@ import common
 checker = common.by_path('check_args_defaults', REPO / 'tooling/k27/check-args-defaults.py')
 gpt = common.by_path('build_gpt', REPO / 'tooling/persist/build-gpt.py')
 DROP_CLASSES = {'A', 'E', 'P', 'V'}
+# The defaults the governed rows spell as identifiers (their site-pin rows carry '-' for the value). The last two resolve rows that
+# exist at an earlier --base only: the current tree has no reader for piano-gpu-mem (IMPL-WP5) or for the extra-RAM pools' any-owner
+# (IMPL-WP3). Against the current tree the proof resolves them to <absent> and names them in the effective differences, and an
+# installed line that still carries one of those tokens is refused as unclassified before that.
 SYMBOLIC = {
     'piano-wifi-l8': '55',
     'piano-wifi-apple80211-gaps': '3',
     'piano-power-delay': '0',
-    'piano-gpu-mem': 'paged',
     'piano-sleep-max': '0',
     'native-ufs-qd': '1',
-    'piano-extra-ram-any': '3',
     'droidvm-tz': 'OS /etc/localtime',
+    'piano-gpu-mem': 'paged',
+    'piano-extra-ram-any': '3',
 }
 STORE_KEYS = ('data-store-part', 'data-store-lba', 'native-ufs-shared-part')
 HARNESS = REPO / 'tooling/k27/args-governed-harness.txt'
