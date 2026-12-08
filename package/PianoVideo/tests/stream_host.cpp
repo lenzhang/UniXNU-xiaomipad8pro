@@ -747,6 +747,30 @@ static void firstPscTests() {
     CHECK(!f.tx.rawStarted&&f.peer.dpbs==0&&f.peer.ftbs==0&&f.peer.drains==0);
     CHECK(f.tx.shutdown()==0&&f.peer.stops==1&&f.peer.closes==1);
   }
+  // R1's session-scoped half (REA-vp9-session-guard.md): a refused first SETTINGS_CHANGE is a session refusal; the fence close
+  // answers STOP/CLOSE, keeps the recorded error, and the lease goes back to Idle with a fresh id next (no quarantine).
+  for(unsigned kind=0;kind<3;++kind){
+    Fixture f;
+    if(kind==0)f.peer.n=65; else if(kind==1)f.peer.pscLevel=5; else f.peer.pscDepth=0x000a000a;
+    CHECK(f.tx.nativeInput(f.sid,kAccessUnit,sizeof kAccessUnit,79));CHECK(f.tx.transaction()==kErrHfi);
+    CHECK(f.tx.r.error==kErrHfi&&f.tx.r.errorType==0x0100000cu&&f.tx.sessionRefusal());
+    stream::Owner lease; uint32_t sid=0,next=0;
+    CHECK(!lease.acquire(&sid)&&lease.start(sid)&&!lease.closing(sid,false));
+    const int rc=f.tx.closeRejectedStage(); lease.closed(rc!=0,rc);
+    CHECK(!rc&&f.tx.r.closed&&f.peer.closes==1&&f.peer.stops==1&&f.tx.r.error==kErrHfi);
+    CHECK(!lease.acquire(&next)&&next!=sid);
+  }
+  { // Not a session refusal: no recorded error, or a transport timeout, is never fence-closed by this path.
+    Fixture f;
+    CHECK(!f.tx.sessionRefusal()&&f.tx.closeRejectedStage()==kErrArgument&&f.peer.closes==0);
+    f.tx.r.error=kErrHfiTimeout; f.tx.r.errorType=0x0100000cu;
+    CHECK(!f.tx.sessionRefusal()&&f.tx.closeRejectedStage()==kErrArgument&&f.peer.closes==0);
+    f.tx.r.error=kErrHfi; f.tx.r.errorType=0x05000001u;   // a system error is a core fault
+    CHECK(!f.tx.sessionRefusal());
+    f.tx.r.errorType=0x04000002u;   // a session error packet is the session's
+    CHECK(f.tx.sessionRefusal());
+    f.tx.r.error=0; f.tx.r.errorType=0;   // never opened: nothing to close
+  }
 }
 static void profileAbiTests() {
   // Pinned gen2/sheng ABI, independent of the AVC header's conversion helper.

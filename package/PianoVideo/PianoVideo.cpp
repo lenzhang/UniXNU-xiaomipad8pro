@@ -2449,9 +2449,16 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
       rc = owner->tx.shutdown(true);
       note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u",sid,
            owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans));
-    } else if (rc == kErrStageRejected && owner->tx.r.error == rc &&
+    } else if ((rc == kErrStageRejected || owner->tx.sessionRefusal()) && owner->tx.r.error == rc &&
                !owner->core.watchdogSeen && !owner->core.rep.fsr && !owner->core.rep.error && !owner->core.coreFault) {
+      // A rejected stage or a session refusal (a refused SETTINGS_CHANGE, a 0x0400000x session error) on a healthy core: the
+      // session alone is fenced closed and its lease returns to Idle; only a CLOSE the firmware does not answer quarantines.
+      const bool refusal = owner->tx.sessionRefusal();
+      const uint32_t type = owner->tx.r.errorType, stage = owner->tx.r.failedStage;
       rc = owner->tx.closeRejectedStage();
+      if (refusal)
+        note("iris-session-refusal: session %08x error %d type %08x stage %u on a healthy core: fence close %d (%s)", sid,
+             owner->tx.r.error, type, stage, rc, rc ? "CLOSE not confirmed: quarantine" : "lease idle, core kept");
     } else if (stream::leaseRecoverable(rc,owner->tx.r.error,owner->tx.r.errorType,owner->error!=0,
                  owner->core.watchdogSeen!=0,owner->core.rep.fsr,owner->core.rep.error!=0,owner->core.coreFault)) {
       // IRIS-LEASE: one picture-level firmware error on a healthy core is not a quarantine. Run the

@@ -517,6 +517,31 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
   // The scratch generations hold BIN and LINE: the released set is index 0 of each, disjoint from set 1.
   CHECK(layout.find(Bin, 0)->released && layout.find(Line, 0)->released && !layout.find(Bin, 1)->released);
 }
+// The firmware asking more VP9 pairs than the layout holds (12 > 11) is refused at the first PSC as a session refusal, and the
+// fence close ends that session alone (STOP, CLOSE answered): the pad1 2026-12-08 shape, now without a quarantine.
+static void vp9RefusalTests() {
+  Peer p;
+  p.vp9 = true; p.depth = 8; p.firmwareMinimum = 12; p.hevcPicture = 1; p.vp9Level = 3;
+  CHECK(p.vg.configure(1280, 736, 8));
+  Layout layout;
+  CHECK(layout.initVp9(1280, 736, 8));
+  p.arena.resize(layout.arenaBytes()); p.dma.arena = p.arena.data();
+  SelfTest<Peer> tx(p, layout);
+  tx.streaming = true;
+  tx.activeWidth = 1280; tx.activeHeight = 720;
+  tx.expectedProfile = 0; tx.expectedLevel = 3; tx.expectedDepth = 8; tx.expectedTier = 0;
+  tx.psc.resolution = (1280u << 16) | 736; tx.psc.crop[0] = 0; tx.psc.crop[1] = 16; tx.psc.depth = 0x00080008;
+  tx.psc.profile = 0; tx.psc.level = 3; tx.psc.tier = 0; tx.initialPsc = tx.psc;
+  tx.sessionId = 0x5639abce; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+  CHECK(tx.prepareInput() == 0);
+  p.hw.clock += 10000000;
+  CHECK(tx.pump() == 0);
+  const uint8_t key[16] = {0x80, 0x9a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+  p.expectedInput.assign(key, key + sizeof key);
+  CHECK(tx.nativeInput(0x5639abce, p.expectedInput.data(), uint32_t(p.expectedInput.size()), kTimestamp));
+  CHECK(tx.transaction() == kErrHfi && tx.r.errorType == 0x0100000cu && tx.sessionRefusal() && !tx.r.decoded);
+  CHECK(tx.closeRejectedStage() == 0 && tx.r.closed && tx.r.error == kErrHfi);
+}
 // The VP9 PSC gate: every mandatory field returned and agreeing with the vpcC-configured session; anything
 // missing or disagreeing refuses before adoption, and adoption may only shrink payloads inside the capacities.
 static void vp9GeometryTests() {
@@ -794,6 +819,7 @@ int main()
   vp9ProtocolTests(3840,2176);
   vp9ProtocolTests(4096,2176,true);
   vp9GeometryTests();
+  vp9RefusalTests();
   // Fixed Iris COMV-per-picture and IBC sizes at the two coded resolutions.
   av1ProtocolTests(1280, 720, 11, 337920, 1998848);
   av1ProtocolTests(1920, 1080, 11, 760320, 4628480);
