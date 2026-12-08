@@ -642,6 +642,7 @@ private:
     bool fGpuFences;
     IOService *fGpu;                  // retained once found (written once, by the swap path)
     const OSSymbol *fGpuFenceSymbol;
+    const OSSymbol *fGpuDeadlineSymbol = nullptr;
     const OSSymbol *fGpuFenceEventSymbol = nullptr;   // gpu-gap A: the fence wait on PianoA830's completion event
     uint64_t fGpuLookupNext;          // mach time of the next lookup while none was found
     uint64_t fGpuWaits, fGpuWaitNs, fGpuWaitMaxNs, fGpuTimeouts;
@@ -1520,6 +1521,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     fTimedEstimate = timedPresent == 2;
     fTimedPresent = timedPresent == 1 || fTimedEstimate;
     fGpuFenceSymbol = OSSymbol::withCStringNoCopy("native-adreno-fences");
+    fGpuDeadlineSymbol = OSSymbol::withCStringNoCopy("piano-gpu-fence-deadline");
     // gpu-gap A (20261130-ui-perf/ANALYSIS.md): machdep.piano_gpu_fence_event=1 lets the fence wait block on PianoA830's
     // completion event, the 1 ms poll as the bounded timeout; the GPU answers "native-adreno-fence-event-wait".
     fGpuFenceEventSymbol = OSSymbol::withCStringNoCopy("native-adreno-fence-event-wait");
@@ -2051,6 +2053,7 @@ void NativeGopDisplay::releaseDisplayResources()
     OSSafeReleaseNULL(fDpuVblankSymbol);
     OSSafeReleaseNULL(fGpu);
     OSSafeReleaseNULL(fGpuFenceSymbol);
+    OSSafeReleaseNULL(fGpuDeadlineSymbol);
     OSSafeReleaseNULL(fGpuFenceEventSymbol);
     OSSafeReleaseNULL(fGpuBoostSymbol);
     OSSafeReleaseNULL(fDpu);
@@ -3561,6 +3564,24 @@ void NativeGopDisplay::program_hardware_gated()
     }
     gopcompose::LayerChange change;
     Job job = fPipe.swapJob(composedJob, fenced, fence, fFlipMode, &change);
+    if (!fExternal && fenced && job.kind != Job::kNone && fGpu && fGpuDeadlineSymbol) {
+        const uint64_t nowAbs = mach_absolute_time();
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(nowAbs, &nowNs);
+        const uint64_t periodNs = fRefreshHz ? (1000000000ULL / fRefreshHz) : 8333333ULL;
+        const uint64_t delayNs = periodNs > 500000ULL ? periodNs - 500000ULL : periodNs;
+        uint64_t deadlineNs = nowNs > UINT64_MAX - delayNs ? UINT64_MAX : nowNs + delayNs;
+        const uint64_t vblDue = fVBLDue;
+        if (vblDue > nowAbs) {
+            uint64_t vblNs = 0;
+            absolutetime_to_nanoseconds(vblDue, &vblNs);
+            if (vblNs > nowNs && vblNs - nowNs > 500000ULL && vblNs - nowNs <= periodNs * 2)
+                deadlineNs = vblNs - 500000ULL;
+        }
+        fGpu->callPlatformFunction(fGpuDeadlineSymbol, false,
+                                   reinterpret_cast<void *>(uintptr_t(fence)),
+                                   reinterpret_cast<void *>(uintptr_t(deadlineNs)), nullptr, nullptr);
+    }
     if (fPhysical) {
         job.displayGeneration = dpGeneration();
         job.scanoutFamilyReady = (fDirectSlots & ~fDirectReadySlots & 3u) == 0;

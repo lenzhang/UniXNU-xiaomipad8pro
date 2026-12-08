@@ -118,6 +118,8 @@ struct A830DcvsConfig {
     uint32_t touchBoostKhz=525000,touchHoldMs=300;
     uint16_t lateBusyPermille=500;
     uint32_t lateHoldMs=100;
+    uint32_t deadlineLeadMs=3;          /* begin this far ahead of the VSYNC deadline */
+    uint32_t deadlineBoostHoldMs=50;    /* maximum hold, ending earlier on retirement or expiry */
     uint32_t acdOffMaxKhz=734000;
     uint32_t sustainKhz=734000;         /* the highest level a burst reaches; 0 = none (every level at once) */
     uint16_t sustainWindows=12;         /* saturated windows in a row at that level or above for one level more */
@@ -172,7 +174,7 @@ struct A830DcvsOps {
 };
 
 struct A830DcvsStats {
-    uint32_t windows,votes,voteFailures,wakeBoosts,touchBoosts,lateBoosts,lateFrames,thermalCaps,busMaxEntries,floorRaises;
+    uint32_t windows,votes,voteFailures,wakeBoosts,touchBoosts,lateBoosts,deadlineBoosts,lateFrames,thermalCaps,busMaxEntries,floorRaises;
     uint32_t boostRequests;             /* requestBoost calls (piano-gpu-boost: input kexts, the CPU agent) */
     /* gpu-boost342c (machdep.piano_gpu_busy): bursts begun (a submission after the input hold ran out), submissions inside a burst
      * while the lowest level was voted, bursts sent to the top (burstTopMs); GPU busy time in all and at the lowest level (each
@@ -220,6 +222,8 @@ public:
     void forceQualificationVote() {__atomic_store_n(&forceVote_,true,__ATOMIC_RELEASE);env_.wake(env_.context);}
     void noteVsync();                   /* a display TE */
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
+    void noteFenceDeadline(uint32_t fence,uint64_t deadlineNs);
+    void deadlineBoostChanged() {env_.wake(env_.context);}
     void setInputFloor(uint32_t khz) {__atomic_store_n(&inputFloorKhz_,khz,__ATOMIC_RELEASE);env_.wake(env_.context);}
     /* The external power + High Power floor (machdep.piano_gpu_ac_floor; PianoA830 decides when it is in force): a level floor
      * held during a submission stream until idle, under every ceiling (thermal, skin, knob, slots). 0: off. */
@@ -287,6 +291,8 @@ private:
     bool thermalPressure() const;       /* design: filtered temperature at or above target - band */
     void publishThermal(bool active);   /* the word adreno830_thermal_state() reads */
     void sampleTouch(uint64_t now);
+    void checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger);
+    bool deadlineBoostActive(uint64_t now) const;
     void periodic(uint64_t now);
     bool readBusy(uint64_t *ticks);
     void account(uint64_t now);
@@ -357,6 +363,15 @@ private:
     uint32_t underrunStreak_=0;
     uint64_t underrunAt_=0;
     bool busMax_=false,floorRaised_=false;
+    struct DeadlineInboxSlot {uint32_t state;uint32_t fence;uint64_t generation;uint64_t deadlineNs;};
+    struct DeadlineEntry {uint32_t fence;uint64_t deadlineNs;uint64_t boostUntil;uint8_t level;};
+    static constexpr unsigned kDeadlineInboxSize=8;
+    static constexpr unsigned kDeadlinePendingMax=4;
+    DeadlineInboxSlot deadlineInbox_[kDeadlineInboxSize]={};
+    DeadlineEntry deadlines_[kDeadlinePendingMax]={};
+    uint64_t deadlineGeneration_=0;
+    uint64_t deadlineBoostUntil_=0;
+    uint8_t deadlineBoostLevel_=0;
 };
 
 extern "C" {
@@ -364,6 +379,10 @@ extern "C" {
  * without this driver). All are interrupt-safe and do nothing before S10. */
 void adreno830_dcvs_vsync(void);                   /* each panel TE */
 void adreno830_dcvs_late_frame(uint32_t late_us);
+void adreno830_dcvs_fence_deadline(uint32_t fence,uint64_t deadline_ns); /* monotonic ns */
+/* A setting written before S10 persists into startup. */
+void adreno830_dcvs_set_deadline_boost(uint32_t enabled);
+uint32_t adreno830_dcvs_deadline_boost_enabled(void);
 int adreno830_dcvs_set_input_floor(uint32_t mhz);   /* 0 off, else 160..1100 MHz; -1 before the DCVS runs */
 int adreno830_dcvs_set_ac_floor(uint32_t mhz);      /* 0 off, else 222..1100 MHz; -1 before the DCVS runs, -2 out of range */
 uint32_t adreno830_dcvs_ac_floor(void);              /* MHz in force, 0 none */

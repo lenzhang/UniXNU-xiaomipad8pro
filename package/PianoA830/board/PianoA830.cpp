@@ -825,7 +825,7 @@ extern "C" uint32_t adreno830_board_cpu_mhz(void)
 }
 
 // The GPU's idle policy (adreno830/A830Idle.h):
-//   piano-gpu-idle=0|1|2 (default 1): 0 as before; 1 the DCVS floor (no wake boost, the idle window); 2 + the idle votes and slumber;
+//   piano-gpu-idle=0|1|2 (default 1): 0 as before; 1 the stretched DCVS idle window; 2 + the idle votes and slumber;
 //   piano-gpu-idle-ms=<ms> (1000, 100..60000): quiet this long -> the idle votes and slumber;
 //   piano-gpu-idle-slumber=0|1 (1): with 2, also P1's full slumber (0: the votes alone);
 //   piano-gpu-idle-ddr=<level> (the scanout's: twice the panel's read rate at 120 Hz, from the boot framebuffer): the host DDR bus level
@@ -2913,6 +2913,27 @@ struct PianoDpuDirectRequest;
 extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *);
 extern "C" bool native_adreno_display_lease_current(OSObject *,const PianoDpuDirectRequest *);
 
+namespace {
+int sysctlGpuDeadlineBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(adreno830_dcvs_deadline_boost_enabled());
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  adreno830_dcvs_set_deadline_boost(uint32_t(value));
+  return 0;
+}
+void registerGpuDeadlineBoost()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children; oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_gpu_deadline_boost"; oid.oid_handler = sysctlGpuDeadlineBoost; oid.oid_fmt = "I";
+  oid.oid_descr = "Display fence deadline GPU clock and bus boost (0/1)";
+  oid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&oid);
+}
+}  // namespace
+
 class PianoA830 : public IOService {
   OSDeclareDefaultStructors(PianoA830)
 public:
@@ -3122,6 +3143,7 @@ bool PianoA830::start(IOService *provider)
   // 2026-11-22 (private 20261122-render/ANALYSIS.md): the recovery replays innocent clients' jobs unless piano-gpu-recovery-replay=0.
   adreno830_recovery_set_replay(bootArg("piano-gpu-recovery-replay", 1) != 0 ? 1u : 0u);
   registerGpuRecovery();
+  registerGpuDeadlineBoost();
   piano_a830_note("recovery: piano-gpu-recovery-replay=%u: %s (machdep.piano_gpu_recovery_replay, machdep.piano_gpu_recovery)",
                   adreno830_recovery_replay_mode(), adreno830_recovery_replay_mode() ?
                   "a GPU hang faults the culprit alone, the other clients' jobs in flight are replayed" :
@@ -3239,6 +3261,10 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
     if (!param1 || !param2) return kIOReturnBadArgument;
     return native_adreno_display_fence_watch(*static_cast<const uint32_t *>(param1), *static_cast<const uint64_t *>(param2),
                                             static_cast<pianodisplay::FenceWake *>(param3));
+  }
+  if (functionName && functionName->isEqualTo("piano-gpu-fence-deadline")) {
+    adreno830_dcvs_fence_deadline(uint32_t(uintptr_t(param1)), uint64_t(uintptr_t(param2)));
+    return kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo("native-adreno-fences")) {
     if (!param1 || !param2) return kIOReturnBadArgument;

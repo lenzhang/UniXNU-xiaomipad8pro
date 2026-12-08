@@ -387,6 +387,7 @@ public:
     uint8_t votedLevel() const {return __atomic_load_n(&votedLevel_,__ATOMIC_RELAXED);}
     uint8_t votedBus() const {return __atomic_load_n(&votedBus_,__ATOMIC_RELAXED);}
     uint32_t submittedSeqno() const {return ops_.lastSubmitted(ops_.context);}
+    uint32_t retiredSeqno() const {return ops_.retired(ops_.context);}
     /* Work submitted and not yet retired (memptrs fence behind the last seqno written). */
     bool inFlight() const {return ops_.retired(ops_.context)!=ops_.lastSubmitted(ops_.context);}
     uint32_t holders() const {return __atomic_load_n(&refs_,__ATOMIC_SEQ_CST);}

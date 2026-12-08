@@ -3752,15 +3752,16 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.thermalTargetDeci=int32_t(b->knobs.ttarget)*10;   /* pagani-gpu-ttarget (S0 checked 50..100 C) */
     config.fixedLevel=uint8_t(b->knobs.perf);
     config.acd=d->acd_running;   /* P3 (pagani-gpu-acd=1): the AOP took val 1 and the GMU acknowledged the ACD table */
+    config.sustainKhz=0;         /* no 734 MHz burst cap below the selected OPP maximum */
     config.abVote=d->hfi.abSupported();
     config.initialLevel=d->level;config.initialBus=d->bus;
     config.hostBootKbps=adreno830_ddr_kbps(b->knobs.ddr_boot);
     config.hostFloorKbps=adreno830_ddr_kbps(b->knobs.ddr_floor);
     const A830DcvsTable table={d->votes.level,d->votes.levels,b->ddr_kbps,b->ddr_levels};
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano (A830Idle.h): from piano-gpu-idle=1 on no wake boost (an isolated frame runs at the floor) and the idle window;
+    /* UniXNU-piano (A830Idle.h): from piano-gpu-idle=1 on use the stretched idle window;
      * from 2 on the idle votes. */
-    if(gIdle.mode>=1) {config.wakeBoostKhz=0;config.idleWindowMs=gIdle.windowMs;}
+    if(gIdle.mode>=1) {config.idleWindowMs=gIdle.windowMs;}
     config.activeIdleMin=gIdle.activeMin && gIdle.mode==1 && fullopp && b->qualification_daily==1 && config.kgsl &&
                          config.governor && config.minMhz==222;
 #ifndef ADRENO830_HOST_TEST
