@@ -816,7 +816,9 @@ struct KernelHw {
     if (!arenaCacheLock) return;
     arenaDecay = thread_call_allocate_with_options(decayArena, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!arenaDecay) return;
-    pressureRegistered = piano_vm_pressure_register(pressureArena, this) == KERN_SUCCESS;
+    // The decayed arena backing is a cache (k27 0136 calls the pressure handlers by arbitration class): the pass
+    // detaches it before anything of a background or live client, and before the render server's connection parks.
+    pressureRegistered = piano_vm_pressure_register_class(pressureArena, this, PIANO_VM_PRESSURE_CLASS_CACHE) == KERN_SUCCESS;
     if (!pressureRegistered) {
       thread_call_free(arenaDecay);
       arenaDecay = nullptr;
