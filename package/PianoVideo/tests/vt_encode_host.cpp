@@ -188,6 +188,13 @@ int piano_video_native_open(uint32_t *sid){
 }
 // Video multi-session (d): the VT host asks the native layer's concurrent-session limit; this model has one lease.
 unsigned piano_video_native_session_limit(){return 1;}
+// The report tail (video-multi c): this model never refuses by load or IOVA and reads no stale packets, so the counters
+// are 0 and every slot reads Idle.
+unsigned long long piano_video_native_refused_load(){return 0;}
+unsigned long long piano_video_native_refused_iova(){return 0;}
+unsigned long long piano_video_native_hfi_stale(){return 0;}
+unsigned piano_video_native_slot_count(){return pianovideo::stream::kMaxNativeSessions;}
+unsigned piano_video_native_slot_phase(unsigned){return 0;}
 int piano_video_native_prepare(uint32_t,const codec::Config *,bool){std::abort();}
 int piano_video_native_submit(uint32_t,const uint8_t *,uint32_t,uint64_t,const codec::Config *,pianovideo::timing::Submission){std::abort();}
 int piano_video_native_poll(uint32_t,pianovideo::native::Frame *){std::abort();}

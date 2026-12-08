@@ -724,7 +724,11 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
       const PropertyList info(m.get(cc(",gin"), cc("=pls")));
       if (info.dictionary(info.top) < 0) return answer(Parameter);
     }
-    if (c->encoderSession || (c->session && !memcmp(c->session->uuid, h.uuid, 16))) return answer(InvalidSession);
+    // Video multi-session (c/4): the encoder shares the client's UUID space with every live decoder slot, not just the
+    // first one - an +enc whose UUID belongs to any live decoder is the same InvalidSession answer.
+    bool decoderSame = false;
+    for (auto *d : c->live) if (d && !memcmp(d->uuid, h.uuid, 16)) { decoderSame = true; break; }
+    if (c->encoderSession || decoderSame) return answer(InvalidSession);
     auto *s = new EncoderSession();
     auto *p = new Plist();
     if (s) s->lock = IOLockAlloc();

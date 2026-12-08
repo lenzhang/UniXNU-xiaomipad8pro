@@ -5,6 +5,9 @@
 #pragma once
 #include <stdint.h>
 #include "../VideoTiming.h"
+// The native layer's slot count for the VT host: stream::kMaxNativeSessions, the firmware's max_session_count. The VT
+// host's holder set and each client's live decoder array are sized to it (video-multi c/4).
+#include "../VideoStreamState.h"
 class IOMemoryDescriptor;
 namespace pianovideo { namespace codec { struct Config; } namespace enc { struct Settings; } namespace native {
 struct Layout {
