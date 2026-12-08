@@ -283,7 +283,13 @@ BOOT_ARGS_SET = 'ram'
 # split_line: the kexts read them through the merged PE boot arguments). Without them a RAM image of an installed line that
 # carries them cannot fit DarwinBoot's line (the combined10 / combined11 line: 1141 bytes).
 EXTRA_TAIL_KEYS = ('native-gop-display-night-shift', 'data-store-write-back', 'native-ufs-irq-spin', 'native-ufs-qd',
-                   'data-store-depth', 'data-store-split-streams', 'data-store-async-large')
+                   'data-store-depth', 'data-store-split-streams', 'data-store-async-large',
+                   # The installed r5u9p line's own ADT tail carries these kernel-only keys (2026-12-08): a RAM image of that line
+                   # (PIANO_EXACT_ARGS) places them the same way. ArmCpu and the kexts read them with PE_parse_boot_argn (k27 0066).
+                   'native-ufs-irq', 'native-gop-display-vblank-irq', 'native-ufs-direct-read', 'native-gop-display-timed-present',
+                   'edge-prime-cpu', 'armcpu-idle-latency-us', 'armcpu-timer-priority', 'armcpu-timer-stats', 'sheng-fb-gpu',
+                   'a830-dcvs-display-bound', 'wifi-link-quality', 'wifi-rx-meta-heap', 'a830-fault-continue', 'wifi-sleep-scans',
+                   'gop-relbufinfo', 'ufs-rpmb', 'native-gop-display-late-boost')
 
 
 def boot_entry_args(ba, base, *, force=False):
