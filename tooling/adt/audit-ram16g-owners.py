@@ -55,23 +55,39 @@ CLASSES = (
     ('DXETAIL/heap-top', 'DXETAIL', 0xd7000000, 0xd7e00000),
 )
 
-# Reviewed tracked inputs, not upstream checkouts or a same-boot owner census.
+# Reviewed tracked inputs, not upstream checkouts or a same-boot owner census: (path, sha256, review note).
 # A changed/missing file invalidates its scoped proof until reviewed again.
+# firmware/patches/darwinboot/region0-allow.json ("firmware-policy": the region0 pools' never list) is no longer an input:
+# IMPL-WP3 retired it with the pools and their /chosen handoff. The kind stays in the vocabulary for an operator's additive
+# --exclusions file only; nothing tracked fills it.
 SOURCES = {
     'running-dt': ('docs/hyp-evidence/memory-map-running-dt.txt',
-                   'db825201fbea06a9f4beced20a081f98623dbe3aed31c8df6197cc1c45041f08'),
+                   'db825201fbea06a9f4beced20a081f98623dbe3aed31c8df6197cc1c45041f08',
+                   'pad1\'s running DT; the memory, reservation and hole rows the exclusions are read from'),
     'native-dts': ('dts/piano.dts',
-                   'b505f46dee9ffc8fc6ee1de0962a0f754a5e0583b95983cef34f3451224d4d10'),
+                   '6adc36cc12af10078dd276cf2b1dd8e05c05946f63c15e730191f8a950843c2c',
+                   'reviewed 2026-12-08 (IMPL-WP8): against the version pinned before only the memory@8c0000000 comment changed '
+                   '(IMPL-WP2: a static legacy identity; a 0006 FD probes the live unit). The four explicit reserved-memory '
+                   'entries this audit reads are as before, and a test derives them from the file'),
     'dt-streams': ('docs/hyp-evidence/iommus-running-dt.txt',
-                   'd78e4bf143031fe9f3d9d42bd3148f59145ed859ee58a744ba30f66c860c31b0'),
-    'firmware-policy': ('firmware/patches/darwinboot/region0-allow.json',
-                        'a3f4d12d5b4ad8b42e88be084ab00fc66862664878961aa05b0ddc652688836f'),
+                   'd78e4bf143031fe9f3d9d42bd3148f59145ed859ee58a744ba30f66c860c31b0',
+                   'the running DT\'s IOMMU stream declarations; a declaration is not a live mapping'),
     # The optional DP arena uses L1[0] in the existing MDSS bank. The identity blocks use L1[2:4].
     'dpu-identity': ('package/PianoDpu/DpuSmmu.h',
-                     '3397ecb873b2d8d7ba94e6e5900dcb73f64ed5ae9a20a147fbf6ce2a47326fb9'),
+                     'dd635aa8c5847871ebfe94556fe539c5b79d4bd47d9c6bb8c0691cb4a3eec9c7',
+                     'reviewed 2026-12-08 (IMPL-WP8): IMPL-WP3 replaced the fixed window constants with the kernel\'s PA domain '
+                     '(mapSlot takes a page the kernel manages, PianoRam.h over k27 0136, not kXnuDramBase..kXnuDramEnd; '
+                     'planBank gates the output size on the probed DRAM top, PaGate, which refuses a 32-bit output too). '
+                     'The MDSS identity this audit reads is unchanged: kIdentityBase/End, the L1[2] and L1[3] identity blocks, '
+                     'smmu 0x15000000 sid 0x800 mask 0x2'),
     'publication-contract': ('firmware/patches/darwinboot/0002-DarwinBoot-region1-extra-ram-reserve-and-publish.patch',
-                             '8c057187bfa07505354f5268254ba7489047688e74520b136a89a1adfe9046dd'),
+                             '8c057187bfa07505354f5268254ba7489047688e74520b136a89a1adfe9046dd',
+                             'the 0002 patch as the series carries it: history since IMPL-WP2\'s 0006 removed the pool '
+                             'publication from the built firmware; it decides no bucket any more'),
 }
+# No region0 publication exists on the unified memory line: the pools are gone (IMPL-WP3) and the probed plan (0006)
+# hands the kernel what ABL's device tree grants; the kernel adopts those runs.
+PUBLICATION = 'none: the region0 pools are retired (IMPL-WP3); a 0006 FD probes the FDT and the kernel adopts granted runs'
 OPEN_PROOFS = ('R-CPU', 'R-SEC', 'R-VM', 'R-DMA', 'R-DUMP')
 EXCLUSION_KINDS = ('dt-reserved', 'dt-hole', 'firmware-policy', 'smmu-reachable',
                    'dma-physical', 'hypervisor-physical')
@@ -92,7 +108,7 @@ def static_inventory(root=None):
     """
     root = Path(__file__).resolve().parents[2] if root is None else Path(root)
     texts, sources, exclusions, memory, streams = {}, {}, [], [], []
-    for name, (path, digest) in SOURCES.items():
+    for name, (path, digest, _review) in SOURCES.items():
         try:
             data = (root / path).read_bytes()
             if hashlib.sha256(data).hexdigest() != digest:
@@ -101,7 +117,7 @@ def static_inventory(root=None):
             state = 'verified'
         except (OSError, UnicodeError, ValueError):
             state = 'unknown'
-        sources[name] = dict(path=path, sha256=digest, status=state)
+        sources[name] = dict(path=path, sha256=digest, status=state, review=_review)
 
     def add(kind, base, end, source, record, owner='unknown', **facts):
         exclusions.append(dict(kind=kind, base=base, end=end, source=source,
@@ -121,11 +137,6 @@ def static_inventory(root=None):
         for index, (base, end) in enumerate(((0xfc800000, 0xff300000), (0x80000000, 0x81200000),
                                             (0x81c60000, 0x81c80000), (0x81d00000, 0x81f00000))):
             add('dt-reserved', base, end, 'native-dts', index)
-    if 'firmware-policy' in texts:
-        policy = json.loads(texts['firmware-policy'])
-        for index, row in enumerate(policy['never']):
-            add('firmware-policy', int(row['base'], 16), int(row['end'], 16),
-                'firmware-policy', index, 'firmware')
     if 'dpu-identity' in texts:
         add('smmu-reachable', 0x80000000, 0x100000000, 'dpu-identity', 0, 'DPU',
             smmu=0x15000000, sid=0x800, mask=0x2, scope='source-recipe-only')
@@ -208,8 +219,10 @@ def bucket_dispositions(slabs, inventory, ranges=RANGES):
         for kind in EXCLUSION_KINDS:
             indices = [i for i, x in enumerate(inventory['exclusions'])
                        if x['kind'] == kind and intersects(base, end, x['base'], x['end'])]
+            # 'firmware-policy' has no tracked dependency since IMPL-WP3 (the region0 allow list is retired): only an
+            # operator's additive exclusion can fill it, so without one it is unknown, never disjoint.
             dependencies = {'dt-reserved': ('running-dt', 'native-dts'),
-                            'dt-hole': ('running-dt',), 'firmware-policy': ('firmware-policy',),
+                            'dt-hole': ('running-dt',),
                             'smmu-reachable': ('dpu-identity', 'dt-streams')}.get(kind)
             status = ('overlap' if indices else 'unknown' if dependencies is None or
                       any(s in missing for s in dependencies) else 'scoped-disjoint')
@@ -236,10 +249,7 @@ def bucket_dispositions(slabs, inventory, ranges=RANGES):
                                                                 if name == 'KERNEL' else
                                                                 'conditional-on-EBS-and-last-reference'),
                                      ebs_receipt='unknown', cpu_last_reference='unknown',
-                                     publication=('unknown' if any(s in missing for s in
-                                                  ('firmware-policy', 'publication-contract')) else
-                                                  'stage-2-blocked-by-stage-1-cap' if name == 'CMA' else
-                                                  'excluded-by-tracked-policy')),
+                                     publication=('unknown' if 'publication-contract' in missing else PUBLICATION)),
                            open_proofs=list(OPEN_PROOFS)))
     return result
 

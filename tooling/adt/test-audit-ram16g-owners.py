@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Synthetic fixtures only: no captured console, identifiers, paths or secrets."""
 import copy
+import hashlib
 import importlib.util
 import json
 import re
@@ -182,9 +183,7 @@ class AuditTest(unittest.TestCase):
             [dict(base=0xa7000000, end=0xa7600000), dict(base=0xa7800000, end=0xa8000000)]])
         self.assertEqual(sum(b['non_runtime_slabs'] for b in buckets), 319)
         self.assertEqual([b['dt_memory_covered_slabs'] for b in buckets], [128, 186, 8])
-        # The tracked never list (S3 contract, commit a342a0723) keeps only the fixed edges outside these
-        # buckets (DXE head, hwfence edge, Piano_Log); the FD/DXE interiors became stage-3 S3 allow rows,
-        # so only the runtime slabs stay statically excluded; the rest wait for the live proofs as unknown.
+        # Only the runtime slabs stay statically excluded; the rest wait for the live proofs as unknown.
         self.assertEqual([b['slab_dispositions'] for b in buckets],
                          [{'unknown': 128}, {'unknown': 184, 'excluded': 2}, {'unknown': 7, 'excluded': 1}])
         for bucket in buckets:
@@ -193,8 +192,10 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(checks['dt-hole']['overlap_slabs'], 0)
             self.assertEqual(checks['smmu-reachable']['status'], 'overlap')
             self.assertEqual(checks['smmu-reachable']['overlap_slabs'], bucket['total_slabs'])
-            # The never rows are fixed edges outside every bucket; no slab is firmware-denied here.
+            # No tracked policy rows exist since IMPL-WP3 (the region0 allow list is retired); the kind is unknown without
+            # an operator's additive exclusion, and no slab is firmware-denied here.
             self.assertEqual(checks['firmware-policy']['overlap_slabs'], 0)
+            self.assertEqual(checks['firmware-policy']['status'], 'unknown')
             self.assertEqual(checks['hypervisor-physical']['status'], 'unknown')
             self.assertEqual(bucket['static_proof'], 'scoped-only')
             self.assertEqual(set(bucket['hypervisor'].values()), {'unknown'})
@@ -208,8 +209,8 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(buckets['DXE']['uefi']['type_pages'], {'4': 94208, '5': 1024})
         self.assertEqual(buckets['FD']['uefi']['type_pages'], {'4': 4087, '6': 9})
         self.assertEqual(buckets['FD']['efi_receipts'], {'observed': 7, 'excluded': 1})
-        self.assertEqual(buckets['CMA']['uefi']['publication'], 'stage-2-blocked-by-stage-1-cap')
-        self.assertEqual(buckets['DXE']['uefi']['publication'], 'excluded-by-tracked-policy')
+        for bucket in buckets.values():
+            self.assertEqual(bucket['uefi']['publication'], owners.PUBLICATION)
         for bucket in buckets.values():
             self.assertEqual(bucket['uefi']['ebs_receipt'], 'unknown')
             self.assertEqual(bucket['uefi']['cpu_last_reference'], 'unknown')
@@ -249,22 +250,24 @@ class AuditTest(unittest.TestCase):
         self.assertIn('l1[2] = blockDesc(t.stage, kIdentityBase, true);', source)
         self.assertIn('l1[3] = blockDesc(t.stage, kIdentityBase + 0x40000000ull, true);', source)
 
-    def test_publication_contract_matches_tracked_cap_and_cma_stage(self):
-        policy = json.loads((SCRIPT.parents[2] / owners.SOURCES['firmware-policy'][0]).read_text())
-        cma = next(row for row in policy['allow'] if row['name'] == 'cma-block')
-        self.assertEqual((int(cma['base'], 16), int(cma['size'], 16), cma['stage']),
-                         (0xe3800000, 0x10000000, 2))
-        # A run at the DXE base may only exist as an S3 stage-3 row: below the default stage cap the
-        # DXE heap stays unpublished, as when it was never-listed (commit a342a0723).
-        self.assertFalse(any(int(row['base'], 16) == owners.RANGES['DXE'][0] and row['stage'] <= 1
-                             for row in policy['allow']))
-        self.assertTrue(any(int(row['base'], 16) == owners.RANGES['DXE'][0] and row['stage'] == 3
-                            and row.get('firmware') == 'S3' for row in policy['allow']))
-        source = (SCRIPT.parents[2] / owners.SOURCES['publication-contract'][0]).read_text()
-        self.assertIn('#define DARWIN_EXTRA_RAM_REGION0_STAGE 1u', source)
-        self.assertIn('if (Allowed->stage > Stage)', source)
-        self.assertIn('{{0xe3800000ULL, 0x10000000ULL, 0, 0}, 2, "cma-block"}', source)
-        self.assertIn('AllocatePages (AllocateAddress, EfiLoaderData', source)
+    def test_the_retired_policy_is_no_input_and_the_pins_carry_their_review(self):
+        """IMPL-WP8: firmware/patches/darwinboot/region0-allow.json is retired with the region0 pools (IMPL-WP3) and is no
+        tracked input; the kind stays in the additive vocabulary only. Every pin carries a review note; the two IMPL-WP8
+        re-pinned name their review, and their files are the ones the notes describe."""
+        self.assertNotIn('firmware-policy', owners.SOURCES)
+        self.assertFalse((SCRIPT.parents[2] / 'firmware/patches/darwinboot/region0-allow.json').exists())
+        inventory = owners.static_inventory()
+        self.assertFalse(any(x['kind'] == 'firmware-policy' for x in inventory['exclusions']))
+        self.assertEqual(set(inventory['sources']), {'running-dt', 'native-dts', 'dt-streams', 'dpu-identity', 'publication-contract'})
+        for name, (path, digest, review) in owners.SOURCES.items():
+            with self.subTest(source=name):
+                self.assertEqual(hashlib.sha256((SCRIPT.parents[2] / path).read_bytes()).hexdigest(), digest, 'pinned as reviewed')
+                self.assertEqual(inventory['sources'][name]['review'], review)
+                self.assertTrue(len(review) > 40, 'a review note, not a label')
+        for name in ('native-dts', 'dpu-identity'):
+            self.assertIn('reviewed 2026-12-08 (IMPL-WP8)', owners.SOURCES[name][2])
+        self.assertIn('IMPL-WP3 replaced the fixed window constants', owners.SOURCES['dpu-identity'][2])
+        self.assertIn('only the memory@8c0000000 comment changed', owners.SOURCES['native-dts'][2])
 
     def test_static_streams_are_not_live_translations_or_ipa_proof(self):
         report = owners.audit(fixture(), '')
@@ -293,17 +296,22 @@ class AuditTest(unittest.TestCase):
     def test_changed_source_requires_new_review(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for path, _ in owners.SOURCES.values():
+            for path, _, _ in owners.SOURCES.values():
                 target = root / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(SCRIPT.parents[2] / path, target)
-            path = root / owners.SOURCES['firmware-policy'][0]
+            path = root / owners.SOURCES['native-dts'][0]
             path.write_text(path.read_text() + '\n')
             report = owners.audit(fixture(), '', source_root=root)
-        self.assertEqual(report['static_inventory']['sources']['firmware-policy']['status'], 'unknown')
+        # one changed file: that source is unknown (its proof waits for a review), the others stay verified
+        sources = report['static_inventory']['sources']
+        self.assertEqual(sources['native-dts']['status'], 'unknown')
+        self.assertTrue(all(s['status'] == 'verified' for n, s in sources.items() if n != 'native-dts'))
+        self.assertEqual(sum(x['source'] == 'native-dts' for x in report['static_inventory']['exclusions']), 0)
         self.assertFalse(any(x['kind'] == 'firmware-policy' for x in report['static_inventory']['exclusions']))
+        self.assertTrue(all('native-dts' in b['missing_sources'] for b in report['bucket_dispositions']))
         self.assertTrue(all(b['static_proof'] == 'unknown' for b in report['bucket_dispositions']))
-        self.assertTrue(all(b['uefi']['publication'] == 'unknown' for b in report['bucket_dispositions']))
+        self.assertTrue(all(b['uefi']['publication'] == owners.PUBLICATION for b in report['bucket_dispositions']))
         self.assertEqual(report['released_mib'], 0)
 
     def test_supplemental_half_open_overlap_and_unknown_owner(self):
