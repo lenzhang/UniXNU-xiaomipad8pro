@@ -1011,15 +1011,17 @@ struct KernelHw {
   bool wireArena(ArenaBacking &backing, const Dma &d)
   {
     const unsigned count = backing.bytes / 4096;
+    // M0: at the kernel page size (VideoArena.h kArenaAllocAlign), so XNU hands out ordinary pages; the table maps them one
+    // leaf each. Any larger alignment made XNU carve the whole arena out physically contiguously.
     backing.memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-        IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone), backing.bytes, 16384);
+        IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone), backing.bytes, session::kArenaAllocAlign);
     if (!backing.memory || backing.memory->getLength() != backing.bytes) return false;
     backing.prepared = backing.memory->prepare() == kIOReturnSuccess;
     if (!backing.prepared) return false;
     backing.map = backing.memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache | kIOMapPrefault);
     if (!backing.map || backing.map->getLength() != backing.bytes) return false;
     const vm_offset_t va = backing.map->getVirtualAddress();
-    if (!va || va % 16384) return false;
+    if (!va || va % session::kArenaAllocAlign) return false;
     backing.pages = static_cast<uint64_t *>(IOMallocData(uint64_t(count) * sizeof(uint64_t)));
     if (!backing.pages) return false;
     unsigned slots = 4096;
