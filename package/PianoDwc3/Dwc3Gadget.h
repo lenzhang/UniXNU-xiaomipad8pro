@@ -10,7 +10,7 @@
 //   uint32_t rd(uint32_t off); void wr(uint32_t off, uint32_t v);   core registers (offsets of Dwc3Regs.h)
 //   void barrier();                                                 complete DMA-memory stores/loads against MMIO (dsb sy)
 //   void udelay(unsigned us);
-//   uint64_t nowUs();                                               a monotonic clock (the EP0 watchdog, snapshots)
+//   uint64_t nowUs();                                               a monotonic clock (the EP0 and NTB IN watchdogs, snapshots)
 //   uint8_t *dma(); uint64_t dmaPhys();                             the non-cacheable region of Layout (CPU / device view)
 //   unsigned txFill(unsigned port, uint8_t *dst, unsigned cap);     bytes to send on the port's bulk IN (0: nothing)
 //   unsigned rxSpace(unsigned port);                                room for bulk OUT data
@@ -72,6 +72,8 @@ struct GadgetStats {
   // tick()'s reconnect of a suspended link that never configured (REA-pad2-dwc3-nohost): attempts, those whose soft disconnect/connect
   // did not go through (the USB thread then recovers the controller), and the attempts after which the host did configure the device.
   uint32_t suspReconnects, suspReconnectFailed, suspRecovered;
+  // The NTB IN watchdog (netPump): transfers to the host it ended because the host completed none for kNetInStuckUs on a live link.
+  uint32_t netInTimeouts;
 };
 
 template <class Hal>
@@ -390,6 +392,15 @@ public:
     suspNotConfiguredSince = after;   // and suspNotConfigured stays true: the threshold counts from the attempt
   }
 
+  // The NTB IN watchdog (netPump). An NTB IN transfer the host has not completed for kNetInStuckUs on a live link is ended and the
+  // next one armed in the same pass (pad2, REA-tx-after-busreset.md): after the Mac's port reset and its re-select of alternate 1
+  // its NCM poller stopped reading bulk IN, the armed transfer never completed, busy stayed set and netPump returned on it forever:
+  // TX idle, and with it the stall/restart of the frame queue (a restart needs the ring drained, the drain needs a pass past that
+  // gate), while RX, gated on its own, went on. The frames of the ended NTB are lost. The watch starts over when the pump comes
+  // back from a pause of kNetInPauseUs or more (the link suspended, a system sleep: the host polls only on a live link; the USB
+  // thread's passes are 20 ms apart on this link otherwise).
+  static constexpr uint64_t kNetInStuckUs = 2000000, kNetInPauseUs = 1000000;
+
   // A system sleep without a host kept (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
   // forgotten, the counters kept. sleepConnect() after the wake: what the halt produced drained, the device side set up again,
   // RUN_STOP on (the host enumerates afresh). Together what reconnect() does, without its 300 ms wait (the sleep is the gap).
@@ -544,6 +555,8 @@ private:
   bool pendNetAlt;
   uint8_t netNotifyPending;    // kNotifySpeed / kNotifyConnect still to send
   uint16_t netSeq;             // wSequence of the next NTB to the host
+  uint64_t netInArmedUs = 0;   // the NTB IN watchdog: when the transfer in flight was armed (or when its watch started over)
+  uint64_t netPumpUs = 0;      //   the previous netPump pass on a live link: a pause since then starts the watch over
   enum : uint8_t { kNotifySpeed = 1, kNotifyConnect = 2 };
 
   void wakePhy()
@@ -1373,7 +1386,7 @@ private:
   }
 
   // While the host runs the link: the notifications, one NTB OUT queued whenever an NTB's worth of frames fits on this side, one
-  // NTB IN built from the queued frames whenever there are some.
+  // NTB IN built from the queued frames whenever there are some; the NTB IN watchdog ends a transfer the host leaves uncompleted.
   void netPump()
   {
     if (!configured()) return;
@@ -1382,7 +1395,22 @@ private:
     EpState &out = ep[kNetOutPhys], &in = ep[kNetInPhys];
     if (!out.busy && out.configured && h->netRxSpace() >= ncm::kNtbMax)
       startXfer(kNetOutPhys, Layout::kNetOut, ncm::kNtbMax, dwc3::TRBCTL_NORMAL, false);
-    if (wedged_ || in.busy || !in.configured) return;
+    if (wedged_ || !in.configured) return;
+    const uint64_t now = h->nowUs();
+    // Back from a pause: the host could not poll, so the watch of the transfer in flight starts over.
+    if (now - netPumpUs >= kNetInPauseUs) netInArmedUs = now;
+    netPumpUs = now;
+    if (in.busy) {
+      if (now - netInArmedUs < kNetInStuckUs) return;
+      // Stuck: ended as a bus reset ends it, and the next NTB is armed below, so the frame ring drains again.
+      ++stats.netInTimeouts;
+      // A host that never reads again would have a line every 2 s: the first 8, then one per 128 (about every 4 minutes).
+      if (stats.netInTimeouts <= 8 || !(stats.netInTimeouts % 128))
+        h->note("net: the host has not completed the NTB IN armed %u s ago on a live link: ended so that TX goes on (%u so far)",
+                unsigned((now - netInArmedUs) / 1000000), stats.netInTimeouts);
+      endXfer(kNetInPhys);
+      if (wedged_) return;   // END TRANSFER refused: the USB thread recovers the controller
+    }
     uint8_t *const buffer = h->dma() + Layout::kNetIn;
     ncm::NtbWriter w;
     w.begin(buffer, netStats.ntbInSize);
@@ -1411,6 +1439,7 @@ private:
     netStats.txFrames += frames;
     netStats.txBytes += bytes;
     netStats.zlps += zlp;
+    netInArmedUs = h->nowUs();   // the watch of this transfer starts here
   }
 
   // A bulk OUT completion may contain adjacent NTBs. Each block's offsets are relative to its own NTH16.
