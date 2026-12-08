@@ -106,6 +106,26 @@ Keep the OS libraries, captures and sweep results in local build storage.
 The Part 5 delivery retains the signed bundle and probe kit layout,
 including both injector slices and the fixture checksums.
 
+## Part 7 bounded preprocess region
+
+An execution over a range a buffer holds records every part of the buffer's
+capacity, since only the GPU reads the range. GravityMark's indirect command
+buffer inherits its buffers, so a part is a command through five topology
+streams, about 5 KiB of preprocess each on Turnip: 559,240 parts asked 2731 MiB
+of preprocess at once, past the driver's 1024 MiB per-object limit, on each of
+its seven executions a frame. Patches 0070 to 0074 bound the region at the pool's
+64 MiB (`Indirect::slots` parts) and run the parts in chunks into the same slots,
+with the preprocess barrier the reuse owes before each chunk past the first. The
+render pass objects carry the dependency of the subpass on itself in those
+scopes. No host read of the range: the device reads it at execution.
+
+The host test `a_gravitymark_execution_bounds_its_region_and_chunks_its_parts`
+checks both shapes; the `icb-check` probe runs a 30,000-command buffer whose
+parts outnumber the slots, and `scripts/test-icb-hostsim.sh` reads its stream.
+The parts are still recorded one execute a stream, so a buffer of inherited
+indexed commands costs five executes a command over its whole capacity, whatever
+the range holds: that count, not the region, bounds such a frame now.
+
 ## Part 6 archive loading and shader census
 
 NAM uses the translator's selected metallib range for regular function
