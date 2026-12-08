@@ -1,8 +1,15 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 963e266..c39805c 100644
+index 963e266..613bcf7 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -9,6 +9,7 @@
+@@ -3,12 +3,14 @@
+ #include <Guid/FileInfo.h>
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
++#include <Library/CacheMaintenanceLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
  #include <Library/DxeServicesTableLib.h>
  #include <Library/PrintLib.h>
  #include <Library/UefiLib.h>
@@ -10,7 +17,7 @@ index 963e266..c39805c 100644
  #include <Protocol/UniXNULoader.h>
  #include <Protocol/LoadedImage.h>
  #include <Protocol/GraphicsOutput.h>
-@@ -18,7 +19,9 @@
+@@ -18,7 +20,9 @@
  #include "BootVideo.h"
  #include "PackedRamdisk.h"
  #include "WindowSize.h"
@@ -21,7 +28,7 @@ index 963e266..c39805c 100644
 
  #define WINDOW_SIZE  SIZE_256MB
  #define BLOCK_SIZE   SIZE_2MB
-@@ -46,8 +49,8 @@ typedef struct {
+@@ -46,8 +50,8 @@ typedef struct {
  STATIC EFI_HANDLE  mImage;
  UINT64 EFIAPI DarwinCurrentEl (VOID);
  VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
@@ -32,7 +39,7 @@ index 963e266..c39805c 100644
  VOID EFIAPI DarwinEnterExtra (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes,
                                UINT64 Records, UINT64 Count);
 
-@@ -275,76 +278,107 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+@@ -275,76 +279,107 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
    return Found ? EFI_SUCCESS : EFI_LOAD_ERROR;
  }
 
@@ -179,7 +186,7 @@ index 963e266..c39805c 100644
      }
      *Offset += Length;
      if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
-@@ -354,6 +388,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+@@ -354,6 +389,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
    if (Depth == 0) { Path = 0; }
    if ((Depth == 1) && (ParentPath == 0) && (NameLength == 7) && (CompareMem (Name, "chosen", 7) == 0)) { Path = 1; }
    if ((Depth == 2) && (ParentPath == 1) && (NameLength == 11) && (CompareMem (Name, "memory-map", 11) == 0)) { Path = 2; }
@@ -187,7 +194,7 @@ index 963e266..c39805c 100644
    if ((Path == 2) && (Candidate != MAX_UINTN)) {
      if (*RamdiskOffset != MAX_UINTN) { return FALSE; }
      *RamdiskOffset = Candidate;
-@@ -374,14 +409,38 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+@@ -374,14 +410,38 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
      if ((Path != 1) || (*WindowSize != 0)) { return FALSE; }
      *WindowSize = U64 (Data + MemoryCandidate);
      if (!DarwinWindowSizeValid (*WindowSize)) { return FALSE; }
@@ -230,7 +237,7 @@ index 963e266..c39805c 100644
    }
    return TRUE;
  }
-@@ -437,15 +496,9 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
+@@ -437,15 +497,9 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
  }
 
  // ---------------------------------------------------------------------------------------------- stage 3: inherited DMA
@@ -249,7 +256,7 @@ index 963e266..c39805c 100644
  STATIC
  BOOLEAN
  ExtraRamDeviceMapped (UINT64 Page)
-@@ -476,110 +529,7 @@ ExtraRamDevicePage (UINT64 Page, BOOLEAN MayMap)
+@@ -476,110 +530,7 @@ ExtraRamDevicePage (UINT64 Page, BOOLEAN MayMap)
 
  STATIC UINT32 ExtraRamMmio (UINT64 Address) { return *(volatile UINT32 *)(UINTN)Address; }
 
@@ -361,7 +368,7 @@ index 963e266..c39805c 100644
 
  // End of the run of EfiConventionalMemory that begins at Start: the UEFI map often lists physically
  // adjacent free ranges as separate descriptors, so extend over every descriptor that continues the run.
-@@ -657,7 +607,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+@@ -657,7 +608,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
 
  STATIC
  EFI_STATUS
@@ -370,7 +377,7 @@ index 963e266..c39805c 100644
  {
    EFI_MEMORY_DESCRIPTOR *Map;
    EFI_MEMORY_DESCRIPTOR *Descriptor;
-@@ -744,6 +694,206 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
+@@ -744,6 +695,206 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
    return Status;
  }
 
@@ -577,7 +584,17 @@ index 963e266..c39805c 100644
  STATIC
  EFI_STATUS
  EFIAPI
-@@ -786,14 +936,16 @@ Boot (
+@@ -773,6 +924,9 @@ Boot (
+   UINT64                          TreeAddress;
+   UINT64                          Used;
+   UINT64                          WindowSize;
++  MEMORY_PLAN_RANGE               CleanRuns[MEMORY_PLAN_MAX_CLEAN];
++  UINT32                          CleanCount;
++  UINT64                          CleanBytes;
+   UINT64                          RamdiskAddress;
+   UINTN                           RamdiskOffset;
+   UINTN                           RamdiskBytes;
+@@ -786,14 +940,16 @@ Boot (
    VOID                            *Policies;
    UINTN                           PolicySize;
    UINTN                           PolicyOffset;
@@ -602,7 +619,7 @@ index 963e266..c39805c 100644
    INTN                            ExtraDmaCount;
    UINT64                          PolicyAddress;
    DARWIN_BOOT_ARGS                *Args;
-@@ -838,9 +990,10 @@ Boot (
+@@ -838,9 +994,10 @@ Boot (
    PolicySize = 0;
    TreePath = NULL;
    Map = NULL;
@@ -615,7 +632,7 @@ index 963e266..c39805c 100644
    Address = 0;
    Capacity = 0;
    Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-@@ -873,15 +1026,15 @@ Boot (
+@@ -873,15 +1030,15 @@ Boot (
    TrustCacheOffset = MAX_UINTN;
    AddonOffset = MAX_UINTN;
    PolicyOffset = MAX_UINTN;
@@ -638,7 +655,7 @@ index 963e266..c39805c 100644
    }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
-@@ -946,78 +1099,40 @@ Boot (
+@@ -946,78 +1103,40 @@ Boot (
    }
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
@@ -664,7 +681,11 @@ index 963e266..c39805c 100644
 -                                        Run->PhysicalStart + EFI_PAGES_TO_SIZE (Run->NumberOfPages),
 -                                        DarwinExtraRamRegion1[Range][0], MIN (Address, DarwinExtraRamRegion1[Range][1]), &Dropped);
 -      }
--    }
++    if (EFI_ERROR (Status)) { MemoryPlanRefused ("map", Status); goto Fail; }
++    UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
++    if (UefiCount == 0) {
++      Status = EFI_COMPROMISED_DATA; MemoryPlanRefused ("map-descriptors", Status); goto Fail;
+     }
 -    if (Dropped) { Print (L"DARWINBOOT: extra-ram region1: %u candidates refused at capacity\n", Dropped); }
 -    for (ExtraIndex = 0; ExtraIndex < ExtraCount; ) {
 -      EFI_PHYSICAL_ADDRESS RunBase = ExtraRuns[ExtraIndex].base;
@@ -678,11 +699,7 @@ index 963e266..c39805c 100644
 -      Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx published: conventional memory reserved\n",
 -             ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size);
 -      ExtraAllocated[ExtraIndex++] = TRUE;
-+    if (EFI_ERROR (Status)) { MemoryPlanRefused ("map", Status); goto Fail; }
-+    UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
-+    if (UefiCount == 0) {
-+      Status = EFI_COMPROMISED_DATA; MemoryPlanRefused ("map-descriptors", Status); goto Fail;
-     }
+-    }
 -    for (ExtraIndex = 0; ExtraIndex < ARRAY_SIZE (DarwinExtraRamRegion0); ExtraIndex++) {
 -      CONST DARWIN_EXTRA_ALLOWED *Allowed = &DarwinExtraRamRegion0[ExtraIndex];
 -      EFI_PHYSICAL_ADDRESS RunBase = Allowed->run.base;
@@ -745,7 +762,7 @@ index 963e266..c39805c 100644
    TrustCacheAddress = RamdiskAddress + RamdiskBytes;
    AddonAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
    PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
-@@ -1029,23 +1144,22 @@ Boot (
+@@ -1029,23 +1148,22 @@ Boot (
    }
    ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
    for (Index = 0; Index < Kernel.Count; Index++) {
@@ -773,7 +790,7 @@ index 963e266..c39805c 100644
    if (Request->Ramdisk != NULL) {
      if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
      else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
-@@ -1074,15 +1188,26 @@ Boot (
+@@ -1074,15 +1192,39 @@ Boot (
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
    Root->Close (Root); Root = NULL;
@@ -784,18 +801,31 @@ index 963e266..c39805c 100644
      ExtraDmaCount = ExtraRamInheritedDma (ExtraDma, 0, TRUE, FALSE);
 -    Print (L"DARWINBOOT: extra-ram stage 3: inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount);
 +    Print (L"DARWINBOOT: memory-plan inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount);
-   }
++  }
++  // The rest of the L0 window (minus the firmware-owned holes and the [Address, Address + Used) DarwinEnter* cleans) is cleaned
++  // to PoC with the MMU on after ExitBootServices; the runs are computed here, from the plan alone, so the line below can name them.
++  CleanCount = 0; CleanBytes = 0;
++  if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0)) {
++    unsigned int  Runs = 0;
++    if (MemoryPlanCleanRuns (Address, WindowSize, Plan.excluded, Plan.excluded_count, Address, Used,
++                             CleanRuns, MEMORY_PLAN_MAX_CLEAN, &Runs)) {
++      CleanCount = Runs; CleanBytes = mp_sum (CleanRuns, Runs);
++    } else {
++      Print (L"DARWINBOOT: hand-off clean list refused, only 0x%lx bytes are cleaned\n", Used);
++    }
++  }
 +  // The last line before the hand-off (held 3 s for a camera frame): what XNU receives and how it is entered.
 +  {
 +    BOOLEAN L0 = Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0);
 +    UINTN   Low = L0 ? Plan.low_count : 0;
 +    Print (L"DARWINBOOT: hand-off L%u va 0x%lx pa 0x%lx window 0x%lx entry 0x%lx outside %u runs %lu MiB first 0x%lx+0x%lx "
-+           L"last 0x%lx+0x%lx enter %a\n",
++           L"last 0x%lx+0x%lx enter %a clean %u runs %lu MiB\n",
 +           Memory.Present ? Plan.level : 2, VirtualBase, Address, (UINT64)WindowSize, Address + Kernel.Entry - VirtualBase,
 +           (UINT32)Low, L0 ? (Plan.outside_bytes >> 20) : 0, Low ? Plan.low[0].base : 0, Low ? Plan.low[0].size : 0,
-+           Low ? Plan.low[Low - 1].base : 0, Low ? Plan.low[Low - 1].size : 0, Low ? "extra" : "plain");
++           Low ? Plan.low[Low - 1].base : 0, Low ? Plan.low[Low - 1].size : 0, Low ? "extra" : "plain",
++           CleanCount, CleanBytes >> 20);
 +    gBS->Stall (3000000);
-+  }
+   }
    Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
    if (EFI_ERROR (Status)) { goto Fail; }
    DEBUG ((DEBUG_INFO, "DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
@@ -804,7 +834,7 @@ index 963e266..c39805c 100644
    DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
            Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));
    DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\n", CommandLine));
-@@ -1095,14 +1220,14 @@ Boot (
+@@ -1095,14 +1237,14 @@ Boot (
    //
    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
    DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
@@ -824,7 +854,7 @@ index 963e266..c39805c 100644
    DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
    DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
-@@ -1117,19 +1242,19 @@ Boot (
+@@ -1117,19 +1259,24 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
@@ -841,6 +871,11 @@ index 963e266..c39805c 100644
 +        (VOID)MemoryPlanFinalize (&Plan, Uefi, (unsigned int)UefiCount, (CONST MEMORY_PLAN_RANGE *)ExtraDma,
 +                                  (int)ExtraDmaCount);
 +        MemoryPlanAdtFinalize ((UINT8 *)(UINTN)TreeAddress, &Memory, &Plan);
++        // The window outside [Address, Address + Used), without a hole: cleaned and invalidated to PoC with the MMU still on
++        // (every run is window memory this loader allocated; DarwinEnter* cleans [Address, Address + Used) itself and the outside runs).
++        for (Index = 0; Index < CleanCount; Index++) {
++          WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)CleanRuns[Index].base, (UINTN)CleanRuns[Index].size);
++        }
        }
 -      if ((ExtraOffset != MAX_UINTN) && (ExtraStage >= 2) && (ExtraCount != 0)) {
 -        DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4],
@@ -854,7 +889,7 @@ index 963e266..c39805c 100644
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-@@ -1145,10 +1270,13 @@ Fail:
+@@ -1145,10 +1292,13 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
@@ -872,10 +907,10 @@ index 963e266..c39805c 100644
    return Status;
  }
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
-index 98a35aa..d31fee9 100644
+index 98a35aa..043df1f 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.inf
 +++ b/DarwinBootPkg/Driver/DarwinBoot.inf
-@@ -14,9 +14,12 @@
+@@ -14,16 +14,21 @@
    BootVideo.h
    DiagFont.h
    Entry.S
@@ -888,15 +923,16 @@ index 98a35aa..d31fee9 100644
    UniXNUPkg/UniXNUPkg.dec
 
  [LibraryClasses]
-@@ -24,6 +27,7 @@
+   BaseLib
    BaseMemoryLib
++  CacheMaintenanceLib
    DebugLib
    DxeServicesTableLib
 +  HobLib
    MemoryAllocationLib
    PrintLib
    UefiBootServicesTableLib
-@@ -38,3 +42,4 @@
+@@ -38,3 +43,4 @@
 
  [Guids]
    gEfiFileInfoGuid
@@ -1406,10 +1442,10 @@ index 0000000..55f4d4d
 +#endif
 diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
 new file mode 100644
-index 0000000..99fc4ff
+index 0000000..ac24a33
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/MemoryPlan.h
-@@ -0,0 +1,699 @@
+@@ -0,0 +1,750 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_MEMORY_PLAN_H
 +#define DARWINBOOT_MEMORY_PLAN_H
@@ -2037,6 +2073,57 @@ index 0000000..99fc4ff
 +  return 0;
 +}
 +
++// The hand-off's cache maintenance (DarwinBoot, MMU still on, after ExitBootServices): the runs of [window_base, +window_size)
++// that are neither a firmware-owned hole nor the already cleaned [done_base, +done_size) (DarwinEnter* cleans that one by itself).
++// The firmware's holes are neither RAM nor reserved memory to the VM: a dc civac there is a translation or stage-2 abort
++// (pad1 KG-a, 12-08, a silent hang), so no run may ever touch one.
++//   window   whole pages only (rounded inward); size 0 is an empty window: success, no run.
++//   holes    rounded OUTWARD to whole pages, clipped to the window, overlaps merged; a hole outside the window or of size 0 is
++//            ignored; at most MEMORY_PLAN_MAX_EXCLUDED rows.
++//   done     rounded INWARD to whole pages (a partly done page is cleaned again), clipped to the window; size 0 = nothing done.
++//   out      sorted ascending, page-aligned, disjoint, never touching a hole; at most `cap` rows (MEMORY_PLAN_MAX_CLEAN is enough).
++// Fail closed: a wrapping or past-the-last-page range, too many holes, or too small a `cap` returns 0 with *count = 0 - the
++// caller then cleans nothing extra, never a partial list.
++#define MEMORY_PLAN_MAX_CLEAN  (MEMORY_PLAN_MAX_EXCLUDED + 2u)
++
++static inline int mp_pages(MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size, int outward,
++                           MEMORY_PLAN_U64 *lo, MEMORY_PLAN_U64 *hi) {
++  const MEMORY_PLAN_U64 mask = MEMORY_PLAN_PAGE - 1;
++  *lo = *hi = 0;
++  if (!size) { return 1; }
++  if (base > ~0ULL - size || base + size > ~0ULL - mask) { return 0; }
++  MEMORY_PLAN_U64 end = base + size;
++  if (outward) { *lo = base & ~mask; *hi = (end + mask) & ~mask; }
++  else         { *lo = (base + mask) & ~mask; *hi = end & ~mask; if (*hi < *lo) { *lo = *hi = 0; } }
++  return 1;
++}
++
++static inline int MemoryPlanCleanRuns(MEMORY_PLAN_U64 window_base, MEMORY_PLAN_U64 window_size,
++                                      const MEMORY_PLAN_RANGE *holes, unsigned int hole_count,
++                                      MEMORY_PLAN_U64 done_base, MEMORY_PLAN_U64 done_size,
++                                      MEMORY_PLAN_RANGE *out, unsigned int cap, unsigned int *count) {
++  MEMORY_PLAN_RANGE cut[MEMORY_PLAN_MAX_EXCLUDED + 1u], window;
++  unsigned int cut_count = 0;
++  MEMORY_PLAN_U64 wlo, whi, lo, hi;
++  if (!count) { return 0; }
++  *count = 0;
++  if (!out || hole_count > MEMORY_PLAN_MAX_EXCLUDED || (hole_count && !holes)) { return 0; }
++  if (!mp_pages(window_base, window_size, 0, &wlo, &whi)) { return 0; }
++  for (unsigned int i = 0; i < hole_count; ++i) {
++    if (!mp_pages(holes[i].base, holes[i].size, 1, &lo, &hi)) { return 0; }
++    lo = mp_max(lo, wlo); hi = mp_min(hi, whi);
++    if (lo < hi && !mp_add(cut, &cut_count, MEMORY_PLAN_MAX_EXCLUDED + 1u, lo, hi - lo)) { return 0; }
++  }
++  if (!mp_pages(done_base, done_size, 0, &lo, &hi)) { return 0; }
++  lo = mp_max(lo, wlo); hi = mp_min(hi, whi);
++  if (lo < hi && !mp_add(cut, &cut_count, MEMORY_PLAN_MAX_EXCLUDED + 1u, lo, hi - lo)) { return 0; }
++  if (wlo >= whi) { return 1; }
++  if (!mp_normalize(cut, &cut_count)) { return 0; }
++  window.base = wlo; window.size = whi - wlo;
++  if (!mp_subtract(out, count, cap, &window, 1, cut, cut_count)) { *count = 0; return 0; }
++  return 1;
++}
++
 +// Phase A, the allocation. The plan's high runs are taken at their addresses through three operations of the caller's
 +// (DarwinBoot: gBS->AllocatePages (AllocateAddress), gBS->FreePages, and the panel's lines); the host test supplies a map
 +// that refuses a run.
@@ -2109,6 +2196,165 @@ index 0000000..99fc4ff
 +}
 +
 +#endif
+diff --git a/Test/clean-runs.c b/Test/clean-runs.c
+new file mode 100644
+index 0000000..be00b33
+--- /dev/null
++++ b/Test/clean-runs.c
+@@ -0,0 +1,153 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host test of MemoryPlanCleanRuns (the hand-off's cache maintenance list): the L0 window minus the firmware-owned holes
++// minus the range DarwinEnter* already cleans. Build with -fsanitize=address,undefined.
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "../DarwinBootPkg/Driver/MemoryPlan.h"
++
++#define MiB 0x100000ULL
++#define PAGE 0x1000ULL
++
++typedef MEMORY_PLAN_RANGE R;
++
++static int clean(MEMORY_PLAN_U64 wb, MEMORY_PLAN_U64 ws, const R *holes, unsigned int hn, MEMORY_PLAN_U64 db, MEMORY_PLAN_U64 ds,
++                 R *out, unsigned int *n) {
++  return MemoryPlanCleanRuns(wb, ws, holes, hn, db, ds, out, MEMORY_PLAN_MAX_CLEAN, n);
++}
++
++// pad1 12-08 (check-ram-window-universal-L0-16g): window 0x880000000..0xbffc00000, three excluded holes, Used from the KG-b line.
++static void test_pad1(void) {
++  const R holes[] = {{0x8af6fd000ULL, 0x903000ULL}, {0x8b5500000ULL, 0x200000ULL}, {0x8b7500000ULL, 0x8b00000ULL}};
++  const MEMORY_PLAN_U64 wb = 0x880000000ULL, we = 0xbffc00000ULL, used = 0xbf04000ULL;
++  R out[MEMORY_PLAN_MAX_CLEAN]; unsigned int n = 99;
++  assert(clean(wb, we - wb, holes, 3, wb, used, out, &n) && n == 4);
++  assert(out[0].base == wb + used && out[0].size == 0x8af6fd000ULL - (wb + used));   // starts at Address + Used, stops at hole 1
++  assert(out[1].base == 0x8b0000000ULL && out[1].size == 0x8b5500000ULL - 0x8b0000000ULL);
++  assert(out[2].base == 0x8b5700000ULL && out[2].size == 0x8b7500000ULL - 0x8b5700000ULL);
++  assert(out[3].base == 0x8c0000000ULL && out[3].size == we - 0x8c0000000ULL);
++  MEMORY_PLAN_U64 total = 0;
++  for (unsigned int i = 0; i < n; ++i) {
++    total += out[i].size;
++    assert(!(out[i].base & (PAGE - 1)) && !(out[i].size & (PAGE - 1)));
++    for (unsigned int j = 0; j < 3; ++j) { assert(!mp_overlap(out[i], holes[j])); }
++    assert(!mp_overlap(out[i], (R){wb, used}));
++    if (i) { assert(out[i - 1].base + out[i - 1].size < out[i].base); }
++  }
++  // total = window - holes - Used
++  assert(total == (we - wb) - used - (0x8b0000000ULL - 0x8af6fd000ULL) - 0x200000ULL - 0x8b00000ULL);
++}
++
++static void test_edges(void) {
++  R out[MEMORY_PLAN_MAX_CLEAN]; unsigned int n = 7;
++  // empty window, size 0 and sub-page: success, no run
++  assert(clean(0x880000000ULL, 0, NULL, 0, 0, 0, out, &n) && n == 0);
++  assert(clean(0x880000800ULL, 0x700, NULL, 0, 0, 0, out, &n) && n == 0);
++  assert(clean(0x880000800ULL, 0x1000, NULL, 0, 0, 0, out, &n) && n == 0);       // rounds inward to nothing
++  // no holes, nothing done: the whole window, one run; an unaligned window shrinks inward
++  assert(clean(0x880000800ULL, 0x3000, NULL, 0, 0, 0, out, &n) && n == 1 && out[0].base == 0x880001000ULL && out[0].size == 0x2000);
++  // an unaligned hole grows outward, an unaligned done range shrinks inward
++  { const R h[] = {{0x880002800ULL, 0x100}};
++    assert(clean(0x880000000ULL, 0x8000, h, 1, 0x880000100ULL, 0x1f00, out, &n) && n == 2);
++    assert(out[0].base == 0x880000000ULL && out[0].size == 0x1000);   // done [0x100,0x2000) keeps only page 1; page 0 is cleaned again
++    assert(out[1].base == 0x880003000ULL && out[1].size == 0x5000); }
++  // overlapping, duplicated, out-of-window and zero-size holes
++  { const R h[] = {{0x880004000ULL, 0x2000}, {0x880005000ULL, 0x3000}, {0x880004000ULL, 0x2000}, {0x700000000ULL, 0x1000},
++                   {0xa00000000ULL, 0x10000}, {0x880006000ULL, 0}, {0x87ffff000ULL, 0x2000}};
++    assert(clean(0x880000000ULL, 0x10000, h, 7, 0, 0, out, &n) && n == 2);
++    assert(out[0].base == 0x880001000ULL && out[0].size == 0x3000);   // hole 7 overhangs the window start by one page
++    assert(out[1].base == 0x880008000ULL && out[1].size == 0x8000); }
++  // a hole covering Used: no run before the hole's end, the part below Used is not cleaned twice
++  { const R h[] = {{0x880000000ULL, 0x10000}};
++    assert(clean(0x880000000ULL, 0x40000, h, 1, 0x880000000ULL, 0x4000, out, &n) && n == 1);
++    assert(out[0].base == 0x880010000ULL && out[0].size == 0x30000); }
++  // holes cover the whole window: success, no run
++  { const R h[] = {{0x87fff0000ULL, 0x100000}};
++    assert(clean(0x880000000ULL, 0x4000, h, 1, 0, 0, out, &n) && n == 0); }
++  // Used covers the whole window
++  assert(clean(0x880000000ULL, 0x4000, NULL, 0, 0x880000000ULL, 0x8000, out, &n) && n == 0);
++  // Used outside the window is ignored
++  assert(clean(0x880000000ULL, 0x4000, NULL, 0, 0x900000000ULL, 0x8000, out, &n) && n == 1 && out[0].size == 0x4000);
++}
++
++static void test_fail_closed(void) {
++  R out[MEMORY_PLAN_MAX_CLEAN], h[MEMORY_PLAN_MAX_EXCLUDED + 1]; unsigned int n = 5;
++  assert(!MemoryPlanCleanRuns(0x880000000ULL, 0x10000, NULL, 0, 0, 0, out, MEMORY_PLAN_MAX_CLEAN, NULL));
++  assert(!MemoryPlanCleanRuns(0x880000000ULL, 0x10000, NULL, 0, 0, 0, NULL, MEMORY_PLAN_MAX_CLEAN, &n) && n == 0);
++  n = 5; assert(!clean(0xfffffffffffff000ULL, 0x2000, NULL, 0, 0, 0, out, &n) && n == 0);          // window wraps
++  n = 5; assert(!clean(0xffffffffffff0000ULL, 0xfff0, NULL, 0, 0, 0, out, &n) && n == 0);          // runs into the last page
++  { const R w[] = {{0xfffffffffffff000ULL, 0x2000}};
++    n = 5; assert(!clean(0x880000000ULL, 0x10000, w, 1, 0, 0, out, &n) && n == 0); }               // a wrapping hole, even outside
++  n = 5; assert(!clean(0x880000000ULL, 0x10000, NULL, 0, 0xfffffffffffff000ULL, 0x2000, out, &n) && n == 0);
++  for (unsigned int i = 0; i < MEMORY_PLAN_MAX_EXCLUDED + 1; ++i) { h[i].base = 0x880000000ULL + 2 * i * PAGE; h[i].size = PAGE; }
++  n = 5; assert(!clean(0x880000000ULL, 0x100000, h, MEMORY_PLAN_MAX_EXCLUDED + 1, 0, 0, out, &n) && n == 0);   // too many holes
++  n = 5; assert(!clean(0x880000000ULL, 0x100000, NULL, 3, 0, 0, out, &n) && n == 0);                          // holes row missing
++  // the output cap: 16 holes + done range cut the window into 18 runs; a smaller cap refuses with nothing, the full cap passes
++  for (unsigned int i = 0; i < MEMORY_PLAN_MAX_EXCLUDED; ++i) { h[i].base = 0x880000000ULL + (2 * i + 3) * PAGE; h[i].size = PAGE; }
++  n = 5; assert(!MemoryPlanCleanRuns(0x880000000ULL, 0x100000, h, MEMORY_PLAN_MAX_EXCLUDED, 0x880000000ULL, PAGE, out,
++                                     MEMORY_PLAN_MAX_CLEAN - 2, &n) && n == 0);
++  assert(clean(0x880000000ULL, 0x100000, h, MEMORY_PLAN_MAX_EXCLUDED, 0x880000000ULL, PAGE, out, &n) && n == MEMORY_PLAN_MAX_EXCLUDED + 1);
++}
++
++// Reference: a page bitmap of a small address space [BASE, BASE + NPAGES pages). Same rules, spelled per page.
++#define NPAGES 600
++#define BASE   0x880000000ULL
++static uint64_t rnd_state = 0x9e3779b97f4a7c15ULL;
++static uint64_t rnd(void) { rnd_state ^= rnd_state << 13; rnd_state ^= rnd_state >> 7; rnd_state ^= rnd_state << 17; return rnd_state; }
++static uint64_t below(uint64_t n) { return rnd() % n; }
++
++static void random_range(MEMORY_PLAN_U64 *b, MEMORY_PLAN_U64 *s) {
++  // up to 40 pages outside the bitmap on both sides, byte-granular edges half the time
++  *b = BASE - 40 * PAGE + below((NPAGES + 80) * PAGE);
++  *s = below(3) == 0 ? below(4 * PAGE) : below(200 * PAGE);
++  if (below(2)) { *b &= ~(PAGE - 1); *s &= ~(PAGE - 1); }
++}
++
++static void test_random(void) {
++  for (int iter = 0; iter < 20000; ++iter) {
++    static uint8_t window[NPAGES], hole[NPAGES], done[NPAGES];
++    R holes[MEMORY_PLAN_MAX_EXCLUDED], out[MEMORY_PLAN_MAX_CLEAN];
++    MEMORY_PLAN_U64 wb, ws, db, ds; unsigned int hn = (unsigned int)below(MEMORY_PLAN_MAX_EXCLUDED + 1), n = 3;
++    memset(window, 0, sizeof window); memset(hole, 0, sizeof hole); memset(done, 0, sizeof done);
++    random_range(&db, &ds);
++    // the window lies inside the bitmap (so every run can be checked page by page); holes and Used spill out on both sides
++    wb = BASE + below(NPAGES * PAGE); ws = below(3) == 0 ? below(4 * PAGE) : below(300 * PAGE);
++    if (below(2)) { wb &= ~(PAGE - 1); ws &= ~(PAGE - 1); }
++    if (wb + ws > BASE + NPAGES * PAGE) { ws = BASE + NPAGES * PAGE - wb; }
++    if (below(4) == 0) { wb = BASE; ws = NPAGES * PAGE; }
++    for (unsigned int i = 0; i < hn; ++i) { random_range(&holes[i].base, &holes[i].size); }
++    for (int p = 0; p < NPAGES; ++p) {
++      MEMORY_PLAN_U64 lo = BASE + (MEMORY_PLAN_U64)p * PAGE, hi = lo + PAGE;
++      // window and done: pages wholly inside; holes: pages touched at all
++      window[p] = ws && wb <= lo && wb + ws >= hi;
++      done[p] = ds && db <= lo && db + ds >= hi;
++      for (unsigned int i = 0; i < hn; ++i) { if (holes[i].size && holes[i].base < hi && holes[i].base + holes[i].size > lo) { hole[p] = 1; } }
++    }
++    int ok = MemoryPlanCleanRuns(wb, ws, holes, hn, db, ds, out, MEMORY_PLAN_MAX_CLEAN, &n);
++    assert(ok && n <= MEMORY_PLAN_MAX_CLEAN);
++    static uint8_t got[NPAGES];
++    memset(got, 0, sizeof got);
++    for (unsigned int i = 0; i < n; ++i) {
++      assert(out[i].size && !(out[i].base & (PAGE - 1)) && !(out[i].size & (PAGE - 1)));
++      if (i) { assert(out[i - 1].base + out[i - 1].size < out[i].base); }            // sorted, disjoint, merged
++      assert(out[i].base >= BASE && out[i].base + out[i].size <= BASE + NPAGES * PAGE);   // inside the window, so the bitmap
++      for (MEMORY_PLAN_U64 a = out[i].base; a < out[i].base + out[i].size; a += PAGE) {
++        int p = (int)((a - BASE) / PAGE);
++        assert(!hole[p]);                                                            // never a page of a hole
++        assert(!got[p]); got[p] = 1;
++      }
++    }
++    for (int p = 0; p < NPAGES; ++p) { assert(got[p] == (window[p] && !hole[p] && !done[p])); }   // the union is exact
++  }
++}
++
++int main(void) {
++  test_pad1();
++  test_edges();
++  test_fail_closed();
++  test_random();
++  puts("PASS: clean-runs (the hand-off cleans the window minus the holes minus Used, 20000 random tables)");
++  return 0;
++}
 diff --git a/Test/extra-ram.c b/Test/extra-ram.c
 deleted file mode 100644
 index e67f623..0000000

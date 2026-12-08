@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Host test of firmware/patches/darwinboot/0006 (the boot-probed unified memory plan): apply the complete series at unixnu.lock's
 # DarwinBoot pin, then run its L2 window test, the production MemoryPlan C test (the allocation and its L1 fallback included),
-# the production ADT parser test, the production MemoryPlanAllocate test (the panel's lines in order over a firmware that
-# refuses a run), the four-SKU and adversarial-map fixtures, and the unchanged kernel/ramdisk parsers. Without a checkout,
+# the hand-off clean-list test (the window minus the holes minus Used, 20000 random tables), the production ADT parser test,
+# the production MemoryPlanAllocate test (the panel's lines in order over a firmware that refuses a run), the four-SKU and adversarial-map fixtures, and the unchanged kernel/ramdisk parsers. Without a checkout,
 # run the checkout-independent C and fixture tests directly from patch 0006.
 #   DARWINBOOT=<checkout> tooling/firmware/test-darwinboot-extra-ram.sh   (optional default checkout; explicit checkout must contain the pin)
 set -euo pipefail
@@ -44,10 +44,14 @@ if [ "$have_checkout" = 1 ]; then
 else
   cd "$W"
   git apply --include=DarwinBootPkg/Driver/MemoryPlan.h --include=DarwinBootPkg/Driver/InheritedDma.h \
-    --include=Test/memory-plan.c --include=Test/inherited-dma.c "$D"/firmware/patches/darwinboot/0006-*.patch
+    --include=Test/memory-plan.c --include=Test/inherited-dma.c --include=Test/clean-runs.c \
+    "$D"/firmware/patches/darwinboot/0006-*.patch
 fi
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/memory-plan.c -o memory-plan
 ./memory-plan
+# The hand-off clean list (MemoryPlanCleanRuns): the L0 window minus the firmware-owned holes minus Used, never a hole.
+cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/clean-runs.c -o clean-runs
+./clean-runs
 # The inherited-DMA reader (InheritedDma.h) over the states of the 2026-12-08 review: HWCG idle, a stop only requested.
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/inherited-dma.c -o inherited-dma
 ./inherited-dma
