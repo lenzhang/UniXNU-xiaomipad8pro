@@ -71,9 +71,11 @@ bool piano_video_native_wide_avc(){return wideHeld;}
 // (the first after a reset keeps the id every single-session case was written against), so a session's pictures stay
 // its own after another has come and gone.
 constexpr uint32_t kFirstNativeId=0x56360021;
+// The encoder lease the model hands out (encoderParkCases): exclusive with every decoder slot, as NativeSlots::acquireEncoder.
+std::atomic<bool> modelEncoderHeld{false};
 int piano_video_native_open(uint32_t *s){
   ++native.openAsks;
-  if(nativeLive()>=nativeSessionLimit.load()){*s=0;return -16;}
+  if(modelEncoderHeld.load()||nativeLive()>=nativeSessionLimit.load()){*s=0;return -16;}
   *s=kFirstNativeId+native.opens;++native.opens;return 0;
 }
 // The state report's admission fields (video-multi c): this model refuses by its limit, never by load or IOVA, so the
@@ -1602,7 +1604,7 @@ static void codecMaskCases(){
     assert(!h.session()&&!native.opens&&gVt.created==created+(c.offered?1u:0u));   // one decoder created and retired per offered fourcc
     const unsigned asked=c.offered?1u:0u;
     assert(gVt.vp09Asked==vp09+(c.fourcc==cc("vp09")?asked:0u)&&gVt.av01Asked==av01+(c.fourcc==cc("av01")?asked:0u));
-    char text[768];piano_video_vt_report(text,sizeof text);
+    char text[1024];piano_video_vt_report(text,sizeof text);   // the line grew by the encoder counters
     if(!c.mask)assert(!std::strstr(text,"vp09-asked")&&!std::strstr(text,"av01-asked"));
     else{
       char askedText[64];
@@ -2582,6 +2584,130 @@ static void yieldAndReturnCase(){
             "parked-frame refusal, second player unchanged, native handback on first dfrm");
 }
 
+// Encode on the daily desktop: the encoder's reservation (reserveEncoderLease) over the real VT host. (i) the aerials holder
+// is the only live decoder: it is parked as a player parks it, the encoder takes the lease, a new aerial open while the
+// encoder holds the core waits lease-pending (status 0, no software), and after the encoder closes its first dfrm decodes
+// again; (ii) a player holding the core, alone or beside the aerial, keeps today's Busy and nothing is parked; (iii) the
+// encoder holding the core refuses a second encoder with nothing to park; the counters add up.
+static void encoderParkCases(){
+  const hevcfixture::Vui rate{.scale=240,.ticks=1};
+  const hevcfixture::Fixture aerial(10,true,3840,2160,183,0,4,&rate,nullptr,0,false,6);
+  const auto au=avcfixture::lengthPrefixed({aerial.slice()});
+  const auto nameClient=[](Harness &h,const char *name){
+    std::memset(h.client->name,0,sizeof h.client->name);std::strcpy(h.client->name,name);
+  };
+  const auto dropType=[](Harness &h,uint32_t type){
+    std::lock_guard<std::mutex> l(h.queueMutex);
+    h.messages.erase(std::remove_if(h.messages.begin(),h.messages.end(),[&](const auto &m){
+      Header header;return vtwire::header(m.data(),uint32_t(m.size()),header)&&header.type==type;
+    }),h.messages.end());
+  };
+  // The encoder lease as the native layer grants it: exclusive with every live decoder (a holder entry), one at a time.
+  encoderReserveModel=[](uint32_t,uint32_t *sid){
+    if(nativeLive()||modelEncoderHeld.exchange(true))return -16;
+    *sid=0x56360100;return 0;
+  };
+  const auto closeEncoder=[]{modelEncoderHeld=false;releaseEncoderLease();};
+  native.reset();native.submitLimit=1000;native.copyNoShow=true;
+  piano_video_vt_park_ms=0;piano_video_vt_retire_wait_ms=0;wideHeld=true;pianovideo::decodeHevcL61=1;
+  const auto startAerial=[&](Harness &h){
+    assert(!h.createDecoder(cc("hvc1"))&&replyStatus(h)==0);
+    Session *s=h.session();
+    assert(!h.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true)&&replyStatus(h)==0);
+    return s;
+  };
+
+  // (i) The aerial is parked for the encoder, waits behind it, and resumes after it.
+  {
+    const uint64_t parked0=gVt.encoderParkedAerial,refused0=gVt.encoderBusyRefused,parkedCount=gVt.parked,pending0=gVt.leasePending,
+      resumed0=gVt.leaseResumed;const unsigned closes0=native.closes;
+    Harness wallpaper(false);nameClient(wallpaper,"WallpaperAerials");
+    Session *holder=startAerial(wallpaper);
+    assert(holder->started&&holder->workerRunning&&nativeHolder()==holder&&!gVt.encoderHeld);
+    uint32_t sid=0;
+    assert(reserveEncoderLease(1,&sid)==0&&sid==0x56360100);
+    assert(gVt.encoderHeld==1&&gVt.encoderParkedAerial==parked0+1&&gVt.encoderBusyRefused==refused0);
+    assert(wallpaper.workerThread.joinable());wallpaper.workerThread.join();
+    assert(holder->retireWanted&&!holder->successor&&holder->parked&&!holder->native&&!holder->workerRunning&&!nativeHolder()&&
+      gVt.parked==parkedCount+1&&unsigned(native.closes)==closes0+1&&!nativeReservation());
+    // The parked aerial drops a picture; it never re-selects software.
+    const uint64_t parkedFrames=gVt.parkedFrames;
+    assert(wallpaper.submitLargeFrame(holder->uuid,(holder->client->nextRequest<<32)|90,90,au)==kBadState&&gVt.parkedFrames==parkedFrames+1);
+    // The encoder holds the core: a new aerial open is admitted lease-pending, as behind a player.
+    ++wallpaper.epoch;assert(!wallpaper.createDecoder(cc("hvc1"))&&replyStatus(wallpaper)==0);
+    Session *waiting=wallpaper.session();
+    assert(waiting&&waiting!=holder);
+    assert(!wallpaper.startAvc(3840,2160,aerial.hvcc.data(),unsigned(aerial.hvcc.size()),true));
+    assert(replyStatus(wallpaper)==0&&waiting->leasePending&&!waiting->started&&!waiting->workerRunning&&!nativeHolder()&&
+      gVt.leasePending==pending0+1);
+    // The encoder closes: the aerial's first picture opens native again and decodes.
+    closeEncoder();
+    assert(!gVt.encoderHeld);
+    wallpaper.allowEmpty=true;wallpaper.syncOriginals=true;wallpaper.messages.clear();
+    assert(!kernelThreadJoinTarget);kernelThreadJoinTarget=&wallpaper.workerThread;
+    const int resumedFrame=wallpaper.submitLargeFrame(waiting->uuid,wallpaper.token(1),1,au,9);
+    kernelThreadJoinTarget=nullptr;assert(!resumedFrame);
+    assert(nativeHolder()==waiting&&waiting->started&&!waiting->leasePending&&gVt.leaseResumed==resumed0+1);
+    dropType(wallpaper,cc("Dpba"));
+    while(wallpaper.empties<1)wallpaper.pump();
+    while(wallpaper.admissions<1)wallpaper.pump();
+    assert(wallpaper.pending==0&&nativeHolder()==waiting);
+    wallpaper.invalidating=true;wallpaper.requestType(cc("dinv"),170);
+    while(!wallpaper.dinvReplies)wallpaper.pump();
+    assert(wallpaper.workerThread.joinable());wallpaper.workerThread.join();wallpaper.drain();
+    assert(wallpaper.dinvStatus==0&&!nativeHolder());
+    wallpaper.requestType(cc("-dec"),171);assert(!wallpaper.client->live[0]);
+    uint8_t b[128];Writer w(b,sizeof b);w.header(cc("-dec"),FlagRequest,holder->uuid,172);
+    assert(!wallpaper.ingress(w,b)&&!wallpaper.client->parked[0]);
+    assert(gVt.encoderParkedAerial==parked0+1&&gVt.encoderBusyRefused==refused0);
+  }
+
+  // (ii) A player holding the core keeps today's Busy: nothing is parked, nothing is closed.
+  {
+    const uint64_t parked0=gVt.encoderParkedAerial,refused0=gVt.encoderBusyRefused;const unsigned closes0=native.closes;
+    Harness player(false);nameClient(player,"QuickTime");
+    assert(!player.createDecoder(cc("avc1"))&&replyStatus(player)==0&&!player.startDecoder()&&replyStatus(player)==0);
+    Session *playerSession=player.session();
+    uint32_t sid=0;
+    assert(reserveEncoderLease(1,&sid)==-16);
+    assert(gVt.encoderParkedAerial==parked0&&gVt.encoderBusyRefused==refused0+1&&!gVt.encoderHeld&&
+      !playerSession->retireWanted&&playerSession->started&&nativeHolder()==playerSession&&unsigned(native.closes)==closes0);
+    // The aerial beside the player (two slots): still Busy, and the aerial is left alone.
+    nativeSessionLimit=2;
+    Harness wallpaper(false);nameClient(wallpaper,"WallpaperAerials");
+    Session *holder=startAerial(wallpaper);
+    assert(holder->started&&nativeLive()==2);
+    assert(reserveEncoderLease(1,&sid)==-16);
+    assert(gVt.encoderParkedAerial==parked0&&gVt.encoderBusyRefused==refused0+2&&!holder->retireWanted&&holder->workerRunning&&
+      !playerSession->retireWanted&&nativeLive()==2&&unsigned(native.closes)==closes0);
+    nativeSessionLimit=1;
+    dropType(wallpaper,cc("Dpba"));
+    wallpaper.invalidating=true;wallpaper.requestType(cc("dinv"),180);
+    while(!wallpaper.dinvReplies)wallpaper.pump();
+    assert(wallpaper.workerThread.joinable());wallpaper.workerThread.join();wallpaper.drain();
+    wallpaper.requestType(cc("-dec"),181);
+    dropWireType(player,cc("Dpba"));player.invalidating=true;player.requestType(cc("dinv"),182);
+    while(!player.dinvReplies)player.pump();
+    assert(player.workerThread.joinable());player.workerThread.join();player.drain();
+    player.requestType(cc("-dec"),183);assert(!nativeHolder());
+  }
+
+  // (iii) The encoder holds the core: a second reservation is refused with nothing to park (counted), then it closes.
+  {
+    const uint64_t parked0=gVt.encoderParkedAerial,refused0=gVt.encoderBusyRefused;
+    uint32_t sid=0,second=0;
+    assert(reserveEncoderLease(1,&sid)==0&&gVt.encoderHeld==1);
+    assert(reserveEncoderLease(1,&second)==-16&&gVt.encoderParkedAerial==parked0&&gVt.encoderBusyRefused==refused0+1&&gVt.encoderHeld==1);
+    closeEncoder();
+    assert(reserveEncoderLease(1,&sid)==0);closeEncoder();
+  }
+  encoderReserveModel=nullptr;
+  wideHeld=false;pianovideo::decodeHevcL61=0;native.copyNoShow=false;native.reset();
+  char state[3072];piano_video_vt_report(state,sizeof state);
+  assert(std::strstr(state," encoder-parked-aerial ")&&std::strstr(state," encoder-busy-refused ")&&state[std::strlen(state)-1]=='\n');
+  std::puts("Encoder park PASS: aerial parked for the encoder, waits lease-pending behind it, resumes after; a player keeps Busy");
+}
+
 // Video multi-session (d): the VT host over a native layer that hosts two decoder sessions (the model's
 // piano_video_native_session_limit is raised to 2; the kext answers 1 until the native work lands). Real selector, worker,
 // UUID routing and teardown throughout: (i) two clients decode at once and close independently; (ii) one client, two
@@ -2627,7 +2753,7 @@ static void multiSessionCases(){
     const char *at=std::strstr(text," out-of-order-prevented ");assert(at);
     Live v;char phases[128]={};int used=0;
     assert(std::sscanf(at," out-of-order-prevented %*llu native-live %u concurrent-high-water %u second-session-admits %llu"
-      " refused-load %llu refused-iova %llu hfi-stale %llu slot-phases %127[^ \n]%n",
+      " refused-load %llu refused-iova %llu hfi-stale %llu slot-phases %127[^ \n] encoder-parked-aerial %*llu encoder-busy-refused %*llu%n",
       &v.live,&v.highWater,&v.admits,&v.refusedLoad,&v.refusedIova,&v.stale,phases,&used)==7&&at[used]=='\n');
     assert(std::count(phases,phases+sizeof phases,'/')==int(pianovideo::stream::kMaxNativeSessions)-1);
     return v;
@@ -3648,6 +3774,7 @@ int main(int argc,char **argv){
   holderLifetimeCase();
   recoveredCloseHandoffCase();
   yieldAndReturnCase();
+  encoderParkCases();
   multiSessionCases();
   quietWorkerCase();
   for(const auto *scenario:pipelineScenarios)pipelineCase(scenario);

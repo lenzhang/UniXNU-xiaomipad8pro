@@ -75,6 +75,9 @@ struct VtStats {
   uint64_t created=0, refusedBusy=0, refusedOther=0, started=0, declined=0, rejected=0, nativeBusy=0, prepareFailed=0, closed=0;
   uint64_t parked=0, parkedFrames=0, retired=0, retired2nd=0, quietTimeouts=0;
   uint64_t handoffs=0, leasePending=0, leaseResumed=0;
+  // Encode on the daily desktop: aerials holders an encoder reservation parked, and encoder reservations refused Busy.
+  uint64_t encoderParkedAerial=0, encoderBusyRefused=0;
+  uint32_t encoderHeld=0;   // the VT encoder's reservation is held (set by reserveEncoderLease, cleared by releaseEncoderLease)
   Session *holders[kVtHolders] = {};   // every session between its native open and its release
   Session *reservation = nullptr;      // the row 66 share policy's named successor
   unsigned holderOrders = 0;           // registration stamps: the oldest holder retires first
@@ -651,6 +654,9 @@ void recordCopyTiming(Session::CopyTiming sample) {
   if (historyCount < 256) ++historyCount;
   IOLockUnlock(timingLock);
 }
+// The encoder's reservation (below, with busyStart): parks the aerials holder when it is the only thing holding the core.
+int reserveEncoderLease(uint32_t codec,uint32_t *sid);
+void releaseEncoderLease();
 #include "PianoVideoVTEncoder.h"
 bool releaseSurface(Session *s){
   // Keep the lookup alive while an unsuccessful unlock still owns the write.
@@ -1623,12 +1629,17 @@ int busyStart(Session *s,const Header &h,bool &handled){
       Session *holder=holderAt(i);
       if(holder&&!aerialsClient(holder->client))behind=holder;
     }
-    if(behind){
+    // The VT encoder holding the core is waited behind like a player (its holder is the encoder session, not a decoder):
+    // the aerial's first dfrm after the encoder closes takes the lease back (the parked-by-encoder aerial resumes).
+    const bool behindEncoder=!behind&&__atomic_load_n(&gVt.encoderHeld,__ATOMIC_ACQUIRE);
+    if(behind||behindEncoder){
       s->leasePending=true;++gVt.leasePending;countAdmission(s);
       const bool replied=status(s->client,h,0);
       __atomic_fetch_add(replied?&s->client->stats().admitted:&s->client->stats().declined,1,__ATOMIC_RELAXED);
-      IOLog("PianoVideoVT row66 share: dsta pid %d admitted lease-pending behind player pid %d; status 0, software-decode 0\n",
+      if(behind)IOLog("PianoVideoVT row66 share: dsta pid %d admitted lease-pending behind player pid %d; status 0, software-decode 0\n",
         s->client->pid,behind->client->pid);
+      else IOLog("PianoVideoVT row66 share: dsta pid %d admitted lease-pending behind the encoder; status 0, software-decode 0\n",
+        s->client->pid);
       if(!replied)fenceAbandoned(s);
       IOLockUnlock(registry);
       return replied?0:kDecodeError;
@@ -1661,6 +1672,60 @@ int busyStart(Session *s,const Header &h,bool &handled){
   IOLockUnlock(registry);
   handled=false;return 0;
 }
+// Encode on the daily desktop. The encoder lease is exclusive with every decoder slot, and the aerial wallpaper holds a
+// decoder lease for as long as it plays. When every live holder is the aerials holder (and no player waits behind the core),
+// park it exactly as busyStart parks it for a player: retireWanted with no successor, so its worker drains its current
+// picture, closes and releases the core (completeLeaseHandoff counts it in `parked`). The aerial comes back as it does after
+// a player: its client opens a new decoder once the encoder closes. Any other holder keeps the Busy refusal (VideoToolbox
+// takes its software encoder). 0 = every holder gone, the core is free to take; -16 = not parked, nothing changed for a player.
+constexpr unsigned kEncoderParkWaitMs=3000;
+int parkAerialsForEncoder(){
+  IOLock *registry=holderRegistryLock();if(!registry)return -16;
+  IOLockLock(registry);   // lock order: holder registry -> H
+  bool ok=!nativeReservation();unsigned holders=0;
+  for(unsigned i=0;i<kVtHolders;++i){
+    Session *holder=holderAt(i);
+    if(!holder)continue;
+    ++holders;if(!aerialsClient(holder->client))ok=false;
+  }
+  if(!ok||!holders){IOLockUnlock(registry);return -16;}
+  for(unsigned i=0;i<kVtHolders;++i){
+    Session *holder=holderAt(i);
+    if(!holder)continue;
+    IOLockLock(holder->lock);
+    const bool yield=holder->started&&holder->workerRunning&&!holder->stopping&&!holder->invalidating&&!holder->firstError&&
+                     !holder->successor&&!holder->retireWanted;
+    if(yield){holder->retireWanted=true;__atomic_fetch_add(&gVt.encoderParkedAerial,1,__ATOMIC_RELAXED);}
+    // A holder already going away (retiring, stopping, invalidating, failed) frees the core by itself; anything else
+    // (a successor waiting, not yet started) is not ours to move.
+    else if(!(holder->retireWanted||holder->stopping||holder->invalidating||holder->firstError))ok=false;
+    IOLockUnlock(holder->lock);
+  }
+  IOLockUnlock(registry);
+  if(!ok)return -16;
+  IOLog("PianoVideoVT row66 share: encoder parks %u aerials holder%s; the aerial reopens when the encoder closes\n",holders,holders==1?"":"s");
+  for(unsigned waited=0;nativeLive();waited+=2){
+    if(waited>=kEncoderParkWaitMs)return -16;
+    IOSleep(2);
+  }
+  return 0;
+}
+// piano_video_native_encoder_reserve, with the aerials park between refusals. A late aerial open can slip in between the
+// park and the reservation; a few rounds settle it, and the Busy that remains is counted (encoder-busy-refused).
+int reserveEncoderLease(uint32_t codec,uint32_t *sid){
+  int rc=piano_video_native_encoder_reserve(codec,sid);
+  for(unsigned round=0;rc==-16&&round<4;++round){
+    if(parkAerialsForEncoder())break;
+    rc=piano_video_native_encoder_reserve(codec,sid);
+  }
+  if(!rc)__atomic_store_n(&gVt.encoderHeld,1,__ATOMIC_RELEASE);
+  if(rc==-16){
+    __atomic_fetch_add(&gVt.encoderBusyRefused,1,__ATOMIC_RELAXED);
+    IOLog("PianoVideoVT state: encoder reserve refused busy: a decoder other than the aerials holds the core\n");
+  }
+  return rc;
+}
+void releaseEncoderLease(){__atomic_store_n(&gVt.encoderHeld,0,__ATOMIC_RELEASE);}
 int startNative(Session *s,const Header &h,bool arbitrate,bool answer){
   IOLockLock(s->lock);const bool abandoned=s->abandoning;IOLockUnlock(s->lock);
   if(abandoned)return kDecodeError;
@@ -2073,7 +2138,8 @@ void piano_video_vt_report(char *text,unsigned long size){
     " au-cap %u largest-au %llu au-refused-over-cap %llu message-refused %llu lease-recovered %llu"
     " share-handoffs %llu lease-pending %llu lease-resumed %llu retired-on-second-dec %llu quiet-wait-timeouts %llu in-flight-max %u replies-at-accept %llu out-of-order-prevented %llu"
     " native-live %u concurrent-high-water %u second-session-admits %llu"
-    " refused-load %llu refused-iova %llu hfi-stale %llu slot-phases %s\n",
+    " refused-load %llu refused-iova %llu hfi-stale %llu slot-phases %s"
+    " encoder-parked-aerial %llu encoder-busy-refused %llu\n",
     __atomic_load_n(&piano_video_vt_park_ms,__ATOMIC_ACQUIRE),(unsigned long long)v.created,(unsigned long long)v.refusedBusy,
     (unsigned long long)v.refusedOther,(unsigned long long)v.started,(unsigned long long)v.declined,(unsigned long long)v.rejected,
     (unsigned long long)v.nativeBusy,(unsigned long long)v.prepareFailed,(unsigned long long)v.closed,(unsigned long long)v.parked,
@@ -2086,7 +2152,8 @@ void piano_video_vt_report(char *text,unsigned long size){
     __atomic_load_n(&v.inFlightMax,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&v.repliesAtAccept,__ATOMIC_RELAXED),
     (unsigned long long)__atomic_load_n(&v.orderPrevented,__ATOMIC_RELAXED),nativeLive(),
     __atomic_load_n(&v.concurrentHighWater,__ATOMIC_RELAXED),(unsigned long long)v.secondAdmits,
-    piano_video_native_refused_load(),piano_video_native_refused_iova(),piano_video_native_hfi_stale(),slotPhases);
+    piano_video_native_refused_load(),piano_video_native_refused_iova(),piano_video_native_hfi_stale(),slotPhases,
+    (unsigned long long)__atomic_load_n(&v.encoderParkedAerial,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&v.encoderBusyRefused,__ATOMIC_RELAXED));
   // piano-video-codecs (non-zero only): who asked for a stub VP9/AV1 session.
   if(__atomic_load_n(&piano_video_codecs_mask,__ATOMIC_ACQUIRE)){
     const unsigned long used=strlen(text);

@@ -188,7 +188,7 @@ struct EncoderSession {
 
   int reserveHardware() {
     // Reserve before allocating streaming buffers or touching core state.
-    const int reserve = piano_video_native_encoder_reserve(settings.codec, &sid);
+    const int reserve = reserveEncoderLease(settings.codec, &sid);
     if (reserve) return reserve == -16 ? Busy : Malfunction;
     return allocateBuffers() ? 0 : Allocation;
   }
@@ -196,6 +196,7 @@ struct EncoderSession {
     if (!sid) return;
     IOLockUnlock(lock);
     const int rc = piano_video_native_encoder_close(sid);
+    releaseEncoderLease();   // the aerials' lease-pending dsta stops waiting behind the encoder
     IOLockLock(lock);
     sid = 0;
     prepared = draining = false;
