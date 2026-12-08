@@ -33,10 +33,14 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/libkern.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/crypto/sha2.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -69,6 +73,7 @@ volatile int32_t piano_video_stage = 0;
 #include "VideoEncodeContract.h"
 #include "VideoDecodeControls.h"
 #include <PianoRam.h>
+#include <PianoBoardTemps.h>   // the skin reading PianoThermal's "piano-thermal-skin-temps" fills (struct piano_skin_temps)
 #include "VideoDirect.h"
 #include "VideoDirectMode.h"
 #include "VideoNativeState.h"
@@ -1283,6 +1288,7 @@ int gVTEncoderError;
 // The video-mem bandwidth the same sessions need (Linux bw_tbl_dec) is summed and reported with the clock; its DRV-2 vote is not
 // made here: the DDR BCMs (SH0, MC0, ACV) are PianoA830's host vote from this DRV, so a vote of ours would replace the GPU's
 // 16.5 GB/s with video's 0.8 GB/s, not add to it (the shared MM votes carry MXC, MMCX and MM1 only).
+// On top of the load, the thermal cap (below): while PianoThermal's protection would cap the GPU, the core stays at OPP 0.
 struct ClockLoad {
   uint64_t hz = 0;
   uint32_t kbps = 0;
@@ -1330,18 +1336,134 @@ static ClockLoad coreLoad()
   }
   return l;
 }
-// One evaluation: the core must be up with its firmware and not quarantined (a failed core is not touched). A change that fails
-// (a corner vote, a latch) is counted and noted by setOpp; the sessions run on at the operating point the core keeps.
-static void videoClockEvaluate()
+// ---------------------------------------------------------------------------------------------------------- the thermal cap
+// The cap follows PianoThermal as the GPU does (VideoSurvey.h: ThermalCap, thermalOppCap, SkinGuard), PianoThermal not being a
+// library of this kext. Its service is found by class (IOService::addMatchingNotification, as PianoPolicy watches it) and read at
+// every evaluation under the core-operation lock:
+//   the die   its "ThermalState" property (set at every protection state change: normal, warm, PASSIVE, CRITICAL), and a sensor
+//             of its "SensorsDeciC" that carried a reading earlier in this boot and reports none now: an incomplete poll, which
+//             PianoThermal publishes as no state of its own (it stands by a lost sensor's last reading for three polls first, so
+//             the loss is seen that late; a sensor dead from boot is not seen).
+//   the skin  its "piano-thermal-skin-temps" platform function (lock-free: the last round's readings, their age applied), the
+//             cover attached as PianoA830 reads it for the docked profile (board/PianoA830.cpp coverAttached) and PianoA830's two
+//             skin sysctls by name: SkinGuard's verdict over all of that.
+// No service (PianoThermal not loaded): no cap, as before there was one.
+// Re-evaluated on PianoThermal's property messages and every 5 s while there is a point to lower or a cap to lift (the triggers
+// and the call are below the evaluation): both only schedule the thread call, which takes the core-operation lock and runs
+// videoClockEvaluate. The message handler itself touches nothing of the core. Ships on: no boot argument.
+IOService *gThermalService;            // retained from its publication to the stop
+IONotifier *gThermalPublished;         // the publication; removed at the stop
+IONotifier *gThermalInterest;          // its property messages; removed at the stop
+thread_call_t gVideoClockThermalCall;  // both triggers' one call
+SkinGuard gSkinGuard;                  // under the core-operation lock only
+uint64_t gThermalSeenSensors;          // the TSENS slots that carried a reading this boot (under the core-operation lock)
+unsigned long long gVideoClockThermalEvals;   // the thermal path's evaluations (machdep.piano_video_vt_state)
+constexpr unsigned kThermalControllers = 4, kThermalSensors = 16;   // PianoThermal's sensor map: [controller][sensor]
+static_assert(kSkinBattery == PIANO_SKIN_BATTERY && kSkinQuiet == PIANO_SKIN_QUIET && kSkinCharger == PIANO_SKIN_CHARGER &&
+                  kSkinWifi == PIANO_SKIN_WIFI && kSkinMsm == PIANO_SKIN_MSM && kSkinXo == PIANO_SKIN_XO,
+              "VideoSurvey.h's skin inputs are piano_skin_temps'");
+
+// A sensor that carried a reading earlier in this boot and reads none now (SensorsDeciC: int16 per [controller][sensor],
+// -32768 = no reading). False while every slot that ever read still does.
+static bool thermalSensorsLost(IOService *thermal)
+{
+  OSObject *property = thermal->copyProperty("SensorsDeciC");
+  OSData *data = OSDynamicCast(OSData, property);
+  bool lost = false;
+  if (data && data->getLength() == sizeof(int16_t) * kThermalControllers * kThermalSensors) {
+    const int16_t *words = static_cast<const int16_t *>(data->getBytesNoCopy());
+    for (unsigned i = 0; i < kThermalControllers * kThermalSensors && !lost; ++i) {
+      const uint64_t bit = 1ull << i;
+      if (words[i] == int16_t(-32768)) lost = (gThermalSeenSensors & bit) != 0;
+      else gThermalSeenSensors |= bit;
+    }
+  }
+  OSSafeReleaseNULL(property);
+  return lost;
+}
+// The keyboard cover, as PianoA830 reads it for its docked skin profile: the PianoKeyboard service's "piano-keyboard-attached"
+// reads 1; a service missing or unpublished is the handheld profile.
+static bool keyboardCoverAttached()
+{
+  OSDictionary *match = IOService::serviceMatching("PianoKeyboard");
+  IOService *keyboard = match ? IOService::copyMatchingService(match) : nullptr;
+  OSSafeReleaseNULL(match);
+  OSObject *property = keyboard ? keyboard->copyProperty("piano-keyboard-attached") : nullptr;
+  OSNumber *number = OSDynamicCast(OSNumber, property);
+  const bool attached = number && number->unsigned32BitValue() == 1;
+  OSSafeReleaseNULL(property);
+  OSSafeReleaseNULL(keyboard);
+  return attached;
+}
+// One of PianoA830's skin sysctls by name (an int), its boot default when there is no such sysctl (PianoA830 not loaded: then
+// the skin never limits the GPU either).
+static uint32_t gpuSkinSysctl(const char *name, uint32_t fallback)
+{
+  int value = 0;
+  size_t bytes = sizeof value;
+  if (kernel_sysctlbyname(name, &value, &bytes, nullptr, 0) != 0 || bytes != sizeof value) return fallback;
+  return value > 0 ? uint32_t(value) : 0;
+}
+// What PianoThermal says now: the die state and the skin band's verdict.
+static ThermalCap thermalCapNow()
+{
+  ThermalCap t;
+  IOService *thermal = gThermalService;
+  if (!thermal) return t;   // no PianoThermal service: no cap
+  OSObject *property = thermal->copyProperty("ThermalState");
+  const OSString *state = OSDynamicCast(OSString, property);
+  if (state) {
+    const char *s = state->getCStringNoCopy();
+    t.die = !strcmp(s, "CRITICAL") ? ThermalDie::critical : !strcmp(s, "PASSIVE") ? ThermalDie::passive
+                                  : !strcmp(s, "warm") ? ThermalDie::warm : !strcmp(s, "normal") ? ThermalDie::normal : ThermalDie::none;
+  }
+  OSSafeReleaseNULL(property);
+  if (t.die != ThermalDie::passive && t.die != ThermalDie::critical && thermalSensorsLost(thermal)) t.die = ThermalDie::incomplete;
+  piano_skin_temps skin{};
+  skin.version = PIANO_SKIN_TEMPS_VERSION;
+  if (thermal->callPlatformFunction("piano-thermal-skin-temps", false, &skin, nullptr, nullptr, nullptr) != kIOReturnSuccess)
+    skin = piano_skin_temps{};   // as PianoA830 takes a failed read: nothing counts
+  SkinReading r;
+  r.read = skin.version == PIANO_SKIN_TEMPS_VERSION;
+  r.running = skin.state == PIANO_BOARD_TEMPS_RUNNING;
+  r.valid = skin.valid;
+  r.disabled = skin.disabled;
+  r.virtualMilli = skin.virtual_milli_c;
+  r.virtualValid = skin.virtual_valid;
+  r.virtualUsed = skin.virtual_used;
+  r.xoMilli = skin.milli_c[PIANO_SKIN_XO];
+  r.skinPolicy = skin.skin_policy;
+  gSkinGuard.selectTable(r, keyboardCoverAttached(), gpuSkinSysctl("machdep.piano_gpu_skin_table", 1),
+                         gpuSkinSysctl("machdep.piano_gpu_skin_profile", 0));
+  gSkinGuard.tick(r);
+  t.skinLimited = gSkinGuard.limited();
+  t.skinValid = gSkinGuard.valid();
+  return t;
+}
+
+// One evaluation (the thread call's body below and the open/close paths call it): the core must be up with its firmware and not
+// quarantined (a failed core is not touched). A change that fails (a corner vote, a latch) is counted and noted by setOpp; the
+// sessions run on at the operating point the core keeps. On top of the load, the thermal cap (thermalCapNow above). `thermal`
+// marks the cap's own triggers (PianoThermal's messages, its 5 s tick).
+static void videoClockEvaluate(bool thermal = false)
 {
   auto &core = gBringup;
   if (!core.firstHfi || core.quarantineReason || !core.domainPowerReady()) return;
   const ClockLoad l = coreLoad();
   __atomic_store_n(&gVideoMemKbps, uint64_t(l.kbps), __ATOMIC_RELAXED);
-  (void)core.power.setOpp(oppForLoad(l.hz), l.sessions, l.hz);
+  if (thermal) __atomic_add_fetch(&gVideoClockThermalEvals, 1ull, __ATOMIC_RELAXED);
+  (void)core.power.setOpp(oppForLoad(l.hz), l.sessions, l.hz, thermalCapNow());
+  // The 5 s tick: the evaluation that ran last arms it while a point could come down or a cap could lift (VideoSurvey.h
+  // thermalTickAgain); at OPP 0 with no cap nothing arms it and it dies out.
+  if (gVideoClockThermalCall && thermalTickAgain(core.pst.opp, core.pst.thermalCap)) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kVideoClockThermalMs, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(gVideoClockThermalCall, deadline);
+  }
 }
 // The last line of machdep.piano_video_vt_state (PianoVideoSysctl.cpp appends it to the VT host's text, so the existing fields
-// keep their places): the operating point the core runs, the changes counted, the last load and the video-mem bandwidth needed.
+// keep their places): the operating point the core runs, the changes counted, the last load and the video-mem bandwidth needed;
+// then the thermal cap (the OPP it allows, -1 none), the lowers it made and the evaluations of its own triggers.
 extern "C" void piano_video_clock_report(char *text, unsigned long size)
 {
   const unsigned long used = strnlen(text, size);
@@ -1349,9 +1471,70 @@ extern "C" void piano_video_clock_report(char *text, unsigned long size)
   const PowerState &p = gBringup.pst;
   const auto word = [](const uint32_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); };
   snprintf(text + used, size - used,
-           "clock-opp %d opp-raises %u opp-lowers %u latch-failed %u corner-failed %u load-khz %u video-mem-kbps %llu\n",
+           "clock-opp %d opp-raises %u opp-lowers %u latch-failed %u corner-failed %u load-khz %u video-mem-kbps %llu "
+           "thermal-cap %d thermal-lowers %u thermal-evals %llu\n",
            __atomic_load_n(&p.opp, __ATOMIC_RELAXED), word(p.oppRaises), word(p.oppLowers), word(p.latchFailed), word(p.cornerFailed),
-           word(p.loadKhz), (unsigned long long)__atomic_load_n(&gVideoMemKbps, __ATOMIC_RELAXED));
+           word(p.loadKhz), (unsigned long long)__atomic_load_n(&gVideoMemKbps, __ATOMIC_RELAXED),
+           __atomic_load_n(&p.thermalCap, __ATOMIC_RELAXED), word(p.thermalLowers),
+           (unsigned long long)__atomic_load_n(&gVideoClockThermalEvals, __ATOMIC_RELAXED));
+}
+
+// PianoThermal's "ThermalState" (a protection state change) and "TemperaturesDeciC" (its report): one kick each. Nothing of the
+// core is touched here: the thread call takes the core-operation lock and evaluates.
+static IOReturn thermalInterest(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t)
+{
+  if (messageType != kIOMessageServicePropertyChange) return kIOReturnUnsupported;
+  if (gVideoClockThermalCall) (void)thread_call_enter(gVideoClockThermalCall);
+  return kIOReturnSuccess;
+}
+static void videoClockThermalFire(thread_call_param_t, thread_call_param_t)
+{
+  NativeOp op;
+  videoClockEvaluate(true);
+}
+// PianoThermal published (now or already): kept once, listened to, and looked at at once - it may be hot already.
+static bool thermalPublished(void *, void *, IOService *service, IONotifier *)
+{
+  IOService *empty = nullptr;
+  if (!__atomic_compare_exchange_n(&gThermalService, &empty, service, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
+  service->retain();
+  gThermalInterest = service->registerInterest(gIOGeneralInterest, &thermalInterest, nullptr, nullptr);
+  note("video clock: watching PianoThermal (its state and report messages re-evaluate the thermal cap)");
+  if (gVideoClockThermalCall) (void)thread_call_enter(gVideoClockThermalCall);
+  return true;
+}
+void videoClockThermalStart()
+{
+  if (!gVideoClockThermalCall)
+    gVideoClockThermalCall = thread_call_allocate_with_options(videoClockThermalFire, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                               THREAD_CALL_OPTIONS_ONCE);
+  OSDictionary *match = IOService::serviceMatching("PianoThermal");
+  if (!match) return;
+  gThermalPublished = IOService::addMatchingNotification(gIOPublishNotification, match, &thermalPublished, nullptr, nullptr);
+  match->release();
+}
+// The stop: the listeners first (no kick can follow them), then the call (thread_call_cancel_wait waits out a running or pending
+// evaluation), then the service.
+void videoClockThermalStop()
+{
+  if (gThermalInterest) {
+    gThermalInterest->remove();
+    gThermalInterest = nullptr;
+  }
+  if (gThermalPublished) {
+    gThermalPublished->remove();
+    gThermalPublished = nullptr;
+  }
+  thread_call_t call = gVideoClockThermalCall;
+  gVideoClockThermalCall = nullptr;
+  if (call) {
+    thread_call_cancel_wait(call);
+    thread_call_free(call);
+  }
+  if (gThermalService) {
+    gThermalService->release();
+    gThermalService = nullptr;
+  }
 }
 
 // core is set to the encoder geometry, then gets firmware and this session's arena: the cold path boots the firmware, the
@@ -2346,6 +2529,7 @@ bool PianoVideo::start(IOService *provider)
     gVideoService = this;
     gNativeDispatcher.wake = nativeDispatcherWake;   // a routed packet ends its owner's HFI wait
     gHw.startArenaCache();
+    videoClockThermalStart();   // the thermal cap's call and its watch on PianoThermal
     note("native session arenas: layout-sized, IOVA limit %#llx, idle decay %u ms",
          (unsigned long long)kIovaLimit, gHw.pressureRegistered ? session::kArenaDecayMs : 0);
     __atomic_store_n(&gNativeEnabled, true, __ATOMIC_RELEASE);
@@ -2406,6 +2590,7 @@ void PianoVideo::stop(IOService *provider)
 {
   if (gArgs.level == 6) {
     __atomic_store_n(&gNativeEnabled, false, __ATOMIC_RELEASE);
+    videoClockThermalStop();
     gHw.stopArenaCache();
   }
   IOService::stop(provider);

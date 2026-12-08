@@ -46,7 +46,8 @@ bool piano_video_vt_timing_init();
 void piano_video_vt_timing_report(char *, unsigned long);
 void piano_video_latency_report(char *, unsigned long);
 void piano_video_vt_report(char *text, unsigned long size);
-// The video clock (PianoVideo.cpp): the operating point the core runs and its counters, appended to the text above.
+// The video clock (PianoVideo.cpp): the operating point the core runs and its counters, the thermal cap on it (-1 none, else the
+// OPP it allows), the lowers the cap made and the evaluations of its own triggers, appended to the text above.
 void piano_video_clock_report(char *text, unsigned long size);
 }
 namespace {
@@ -177,7 +178,7 @@ int latencyHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 int vtStateHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  char text[3584];   // full-width counters for every codec and client class, then the video clock's line
+  char text[3712];   // full-width counters for every codec and client class, then the video clock's line with the thermal cap's
   piano_video_vt_report(text, sizeof text);
   piano_video_clock_report(text, sizeof text);   // appended (PianoVideo.cpp): the fields above keep their order
   return SYSCTL_OUT(req, text, strnlen(text, sizeof text) + 1);
