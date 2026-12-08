@@ -24,6 +24,7 @@ struct WopInput {
   bool gate = false;         // machdep.piano_power_wake_on_plug
   int edge = kWopEdgeNone;   // the attach edge seen this pass: the charge link's source attach or the connector plan
   bool awake = true;         // the system is awake: no sleep handover, no shutdown in view (S3: the wake mask does it)
+  bool attachedBeforeSleep = false;  // this source was already attached at the sleep handover: a wake resync is not a plug
   int display = -1;          // -1 unknown (no dark-idle block), 0 lit, 1 dark (the dark word of pianodark::Block)
   int lid = -1;              // -1 unknown (no PianoKeyboard service), 0 closed, 1 open (piano-keyboard-hall)
   uint64_t nowMs = 0;

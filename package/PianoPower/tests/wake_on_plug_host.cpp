@@ -15,10 +15,12 @@ static int failures, checks;
 #define CHECK(cond, ...) do { ++checks; if (!(cond)) { ++failures; std::printf("FAIL %s:%d: ", __FILE__, __LINE__); \
   std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
 
-static WopInput in(int edge, uint64_t now, int display = 1, int lid = -1, bool awake = true, bool gate = true)
+static WopInput in(int edge, uint64_t now, int display = 1, int lid = -1, bool awake = true, bool gate = true,
+                   bool attachedBeforeSleep = false)
 {
   WopInput x;
-  x.gate = gate; x.edge = edge; x.awake = awake; x.display = display; x.lid = lid; x.nowMs = now;
+  x.gate = gate; x.edge = edge; x.awake = awake; x.attachedBeforeSleep = attachedBeforeSleep;
+  x.display = display; x.lid = lid; x.nowMs = now;
   return x;
 }
 
@@ -70,6 +72,22 @@ static void testOnePhysicalPlug()
   CHECK(wopDecide(in(kWopEdgeNone, 20200), &st) == nullptr, "the detach that follows is not an edge");
 }
 
+static void testResumeReattach()
+{
+  WopState attached;
+  CHECK(wopDecide(in(kWopEdgeSource, 20000, 1, -1, true, true, true), &attached) == nullptr,
+        "a source attached before sleep: its wake-resync attach is not a plug");
+  CHECK(attached.lastMs == 0, "the suppressed resume re-attach starts no rate-limit window");
+  attached.lastMs = 0;
+  CHECK(wopDecide(in(kWopEdgePlan, 20100, 1, -1, true, true, true), &attached) == nullptr,
+        "the connector plan's resume re-attach is not a plug either");
+
+  WopState unplugged;
+  CHECK(wopDecide(in(kWopEdgeSource, 30000, 1, -1, true, true, false), &unplugged) != nullptr,
+        "unplugged before sleep, attached after the wake: a real plug still wakes");
+  CHECK(unplugged.lastMs == 30000, "the real post-wake plug starts the window");
+}
+
 static void testPlanConsumer()
 {
   CHECK(!wopPlanConsumer(0, 1, 2), "not a fresh committed sample");
@@ -89,6 +107,7 @@ int main()
   testDisplayAndCover();
   testRateLimit();
   testOnePhysicalPlug();
+  testResumeReattach();
   testPlanConsumer();
   std::printf("wake_on_plug_host: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
