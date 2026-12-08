@@ -395,6 +395,7 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-underrun=0` | 1 | an underrun neither stops the ladder nor reverts |
 | `piano-dpu-latch=MS` | 50 | the latch timeout (10..500): past it, a revert and flips off for the boot |
 | `piano-dpu-clean-threads=N` | 1 | the clean of a flip split over N threads (1..8; `DpuCadence.h` `cleanBand`: the same DC CVAC over the same lines, each band ending with its own DSB, one more DSB before the flush); a band whose thread does not start is cleaned by the flip's own thread. Ranges under 1 MiB stay on one thread. At `piano-dpu-flip=4` also `machdep.piano_dpu_clean_threads` (root writes 1..8 at run time, so one boot compares) |
+| `piano-dpu-yuv=1` | 0 | Fullscreen `420v` video on the base VIG pair (§ YUV base plane, increment 2). Read by NativeGopDisplay (IOMFB YUV keys, the video slot role, `machdep.piano_dpu_yuv` 0/1 at run time) and by PianoDpu (`PianoDpuVideoRequest`, the MM0 video vote). With 0 every published key, flip register write and vote is that of the image without it. PianoDpu reads only the boot-arg: the sysctl stops or re-enables the NativeGopDisplay side |
 | `piano-dpu-flip-ring=1` | 0 | at `piano-dpu-flip=4`: one record per latched new-surface flip (monotonic time, INTF1 frame and line counters before the flush and after the latch, latch wait) in a ring of 8,192, read through the read-only `machdep.piano_dpu_flip_ring`; `piano-frametime` reads it for the panel-side present cadence ([frame-time probe](../tools/frametime.md#panel-side-series-the-flip-ring)). Off: nothing allocated, no register read added to a flip |
 | `piano-dpu-pipeline=1` | 0 | NativeGopDisplay's side of the flip path: a queued swap waits for the GPU sequence read when it was queued; live off-control `machdep.piano_dpu_pipeline`. PianoDpu itself is unchanged (one flip per latch). See [native-gop-display.md](native-gop-display.md) §3 and [the swap pipeline](m120-throughput.md#swap-pipeline-2026-11-29). |
 | `piano-dpu-cadence=S` | 0 | two lines every S s of flips, each under the console's 256-byte line: `cadence N:` latched-flip interval percentiles and bands (<=9.5, 9.5-12.5, 12.5-18, 18-26, 26-35, >35 ms), new frames per second, the clean-thread count; `cadence N cpu:` the clean, the latch wait, the CPU part (map + clean) and the arrival (request after the previous latch: a late frame vs a slow flip) percentiles; the presented cadence of the 120 Hz contract (`native-gop-display-120`) |
@@ -897,6 +898,71 @@ at 120 Hz, `copied` flat, the cursor on DMA4 (plane moves rise with the pointer,
 Host tests: `dpu_overlay_plan_host` (program words and steps at 1920x1080 and 3200x2136, the CSC tables against msm's numbers, the
 video plan and its refusals, the ladder), `gop_direct_scanout_host` (`validatePixels` with and without `allowYuv`), `dpu_flip_host`
 (`testYuvCursorRoute`: the cursor shows, moves and clears over a staged video; foreign pipes, BGRA words, CSC and scaler state refuse by name).
+
+## YUV base plane, increment 2
+
+The caller side and the flip of the fullscreen `420v`, **host-tested and inert**: everything below is reachable only with `piano-dpu-yuv=1`
+(boot-arg, default 0; NativeGopDisplay also mirrors it in the RW `machdep.piano_dpu_yuv`). It flips to default-on only after the live gate
+below passes, in a later change.
+
+| Piece | Where | What |
+|---|---|---|
+| Capability keys | `GopLayerRoles.h` `yuvCapability`, `NativeGopDisplay.cpp` | Switch 0: `IOMFBYUVSupportKey=false`, `IOMFBYUV420UnSupported=true`, `IOMFBYUVPackedUnSupported=true`, the three literals of the image without the switch (the start fixture pins the publication count and order). Switch 1: `true / false / true` (packed stays unsupported), so CA may detach a `420v`. |
+| Video role | `GopLayerRoles.h` `SlotKind::video` | A `420v` in pass-through slot 2 or 3 whose destination is the whole panel; keyed by format + destination, so it never collides with the cursor (`BGRA` up to 128x128) or the desktop (RGB, panel size). The surface keeps its raw slot in role form (swap 1952 put the video on slot 2). Slot 0/1, windowed, `420f` and everything else stay `other`. |
+| Windowed or unshowable 420v | `YuvState` | Mechanism: the capability. QuartzCore's `detachable_layer_impl` rejects a format whose capability is absent, so the first detached `420v` that cannot be shown republishes the three keys as unsupported (withdrawn, logged once with its size and destination, counted) and CA composites it in its base from its next display-limits update. Until then the slot is only referenced and the desktop keeps its last frame, counted in the log. `machdep.piano_dpu_yuv` 1 re-decides. Unverified: whether CA re-reads the keys at runtime (live gate item 8). |
+| Jobs | `GopCompose.h` `swapJob(.., videoSlot, videoEdge)`, `Job::video` | A new video frame, and the swap that starts or ends the video, are jobs of their own; the end composes the whole desktop, so the desktop's presentation (a BGRA flip or the boot framebuffer) takes the pipes back and PianoDpu restores the BGRA program in that flip. `Job` and `Pipeline` keep their sizes (the flag sits in padding; asserted). Refresh jobs leave a video alone. |
+| Admission | `GopDirectScanout.h` `videoLayer`, `fillVideoRequest`, `videoMatrix` | The IOSurface's plane facts become the layer `validatePixels(allowYuv)` admits and the `PianoDpuVideoRequest` (`kPianoDpuFlipVideo`, flip version 4). BT.709 for HD sizes, BT.601 below (no colour attachments are read). The family's ready bit stands for the decoder's completion (no GPU fence on a video). |
+| Flip | `DpuFlip.h` `requestVideo`, `Target::video`, `programVideo`, `leaveVideo` | The first frame: `cursorRoute` qualifies the crossbar, SMMU, bond and pipes exactly as for the DMA4 cursor (a visible cursor stays up), the inherited QSEED words are saved, the vote goes up, then one flush of the whole base plan writes `scaler::writeYuv` to VIG0 and VIG1 and `stageYuvBase` makes the route check follow the video's words. Later frames of the same size change only the plane addresses (the pipes' own flush); another size flushes the plan again. Leaving (a BGRA frame, `toBoot`, a revert, a refusal) writes CSC off, the surveyed unpack, the inherited QSEED/OP_MODE words and the BGRA address, pitch and format in one flush and `clearYuvBase`s. A refusal after the video is staged restores the BGRA program in a flip of its own, the result still naming the refusal. |
+| Readbacks | `videoReadback`, `directBasePlan`, `cursorRoute` | After the flip: both pipes' QSEED words, `SRC_FORMAT`, unpack, both plane addresses, `YSTRIDE0` and the CSC enable word must equal the staged program, else revert (the matrix words are logged, not compared). `directBasePlan` compares the staged program (YUV or BGRA) and the staged plan's geometry. The watchdog treats the video like a scaled base (mixers blank, revert, native copy). |
+| MM0 vote | `DpuBandwidth.h` `videoFetchKBps`, `mm0Vote(.., videoKBps)`, `DpuSlices.cpp` `voteVideoBandwidth` | NV12 `width * height * 1.5` bytes a frame at the panel's rate, +20 % for the QSEED prefill, added to the base average **and** peak (1920x1080 at 120 Hz: 447,897 kB/s, MM0 words 1176/2352 at unit 2,000,000 aux 32 against 1064/2128 for the base). Up before the flip that stages or grows the video, down after the flip that removes or shrinks it; an unacknowledged vote stops the first frame before any register is written. The vote is cast only when the video starts, not at boot, so a fixed-120 image still casts none without the switch. |
+
+**Inert proof (switch 0).** `dpu_flip_host` runs a BGRA session (flips, the DMA4 cursor shown and moved, the way back) and hashes every
+register write in order: `dpu_flip_host hash` prints `bgra-session-writes d0ef988305f43162`, the same value the sources before this change
+give (`-DPIANO_DPU_YUV_MAIN` build against the tree at `12ca2ec67`); the test also asserts the trace is identical with `cfg.yuv` on and off.
+`requestVideo` with the switch off answers `kPianoDpuFlipOff` before reading or writing a register and casts no vote. The start fixture
+asserts the keys for 0 and 1; `gop_video_role_host` asserts them against the three literals.
+
+**Host tests.** `gop_video_role_host` (role classification for every slot and destination, the capability state machine, the role-form swap,
+job sequences, `Job`/`Pipeline` sizes), `gop_direct_scanout_host` (`videoLayer`, request fields, matrix choice), `dpu_flip_host`
+(`testVideoFlip`: switch 0, refusal before any write, the first frame with the vote up before the flush, steady frames, larger and smaller
+sizes with the vote order, the cursor over the video and its route reasons, a foreign pipe refusing the next frame and restoring BGRA in
+one flush, five refusal kinds, exit by BGRA frame, `toBoot` and `revert`, an underrun at a flip, the watchdog, `directBasePlan` readback),
+`dpu_mode_switch_host` (vote amounts as `static_assert`s).
+
+**Live gate (tablet, attended; nothing below has run).** Boot with `piano-dpu-yuv=1` added to the installed line (daily defaults otherwise),
+`piano-dpu-snapshot=1 piano-dpu-clkread=1`, then play a fullscreen movie (QuickTime or Safari, full screen) at the panel's 120 Hz:
+
+1. Start lines: `PianoDpu: B1b: piano-dpu-yuv=1: a fullscreen 420v is served ...` (the `yuv keys:` line is the republish after a withdrawal, not printed at boot). The registry keys read
+   `ioreg -l | grep -E "IOMFBYUV"`: `IOMFBYUVSupportKey` Yes, `IOMFBYUV420UnSupported` No, `IOMFBYUVPackedUnSupported` Yes.
+2. `yuv: swap N: the fullscreen video starts (slot 2)` then `yuv: video flip 1 shown (WxH 420v)` and the `PianoDpu: video VIG0:` / `video VIG1:` lines with
+   `SRC_FORMAT=0192923f CSC=00000003` (both pipes), `SRC_SIZE`/`OUT_SIZE` the source half and `00858 0640`-class panel half, QSEED mode with bit 12 and
+   bits 25:24 set, steps `src/dst` on both axes, the chroma steps half the luma source over the same output.
+3. `sudo sysctl -n machdep.piano_dpu_snapshot` during playback: the VIG pipes' `SRC_FORMAT`, the CSC word (+0x1a00), the scaler mode and steps
+   as in step 2; the same read after the movie ends shows the BGRA words again (`SRC_FORMAT` of the splash, CSC 0).
+4. No INTF underrun at 120 Hz: the periodic flip line shows `underrun` flat and no `revert:` or `video:` refusal line; the TOP interrupt status
+   bits 26/28 stay clear (snapshot).
+5. The movie is visible and correct: colours (limited range, 709 for HD), no tearing, no green or purple band; chroma edges (a red/blue test
+   clip) show no half-pixel shift (the chroma init phase is zero: record how large the shift is).
+6. `copied` flat (the periodic line's copied and cursor-forced counts do not grow during playback).
+7. The cursor stays on DMA4: `plane_swaps` and `plane_moves` rise with the pointer over the video, `route=` refusals flat.
+8. The unshowable fallback: play a windowed movie. Expect one `yuv: swap N slot S: a detached 420v ... is not a fullscreen 420v` line and
+   `yuv keys: IOMFBYUVSupportKey=0`; record whether CA then composes the movie (video visible in the window) or keeps detaching (the slot is dropped:
+   the hole). `sudo sysctl machdep.piano_dpu_yuv=1` re-enables.
+9. The MDP core clock holds 120 Hz: `piano-dpu-clkread=1` snapshot shows the MDP RCG source and divider during playback as before it; the
+   vote line `mode: MM0 AB/IB <avg>/<peak> kB/s (video 447897 kB/s)` appears at the movie's start and a base-only line at its end.
+10. Leaving: stop the movie, the desktop returns without a black frame; leave and re-enter five times; then `sudo sysctl machdep.piano_dpu_yuv=0`
+    during playback, the next swap ends the video (`the fullscreen video ends`) and the desktop is back.
+Fail-closed: a refused frame, an underrun or a latch failure puts the BGRA program back and withdraws the capability; record the log line.
+
+**Not verified / deviations from the brief.** (a) PianoDpu reads `piano-dpu-yuv` from the boot-arg only; the sysctl is NativeGopDisplay's (a
+`1` without the boot-arg published keys never reach a PianoDpu that serves them: it answers off and the fallback withdraws the capability).
+(b) The video surface is held outside `Job` (the display class and `Job` are at their size limits): `Job::video` is a flag, the surface is
+read under `fCopyLock` at run time, so a newer video frame wins over an older queued job. (c) The first-frame qualification is `cursorRoute`,
+not `directBasePlan`: the latter compares the generated blend words, which the firmware's stage words do not match live (the cursor route keeps
+the firmware's). (d) `NativeGopDisplay.cpp` is not compiled by any host recipe; its video functions were checked against doubles for syntax and
+types only (`-fsyntax-only`), so the first kext build is the compile check. (e) `YSTRIDE1` and the original `SRC1_ADDR` are not saved: BGRA does
+not read them. (f) The QSEED mode bits, the zero chroma phase, 10-bit CSC levels and the `YSTRIDE0` upper half are the increment-1 unverified
+items and are what gate items 2, 3 and 5 test.
 
 ## 11. Licence note
 
