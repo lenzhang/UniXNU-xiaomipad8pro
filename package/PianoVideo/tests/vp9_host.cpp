@@ -43,12 +43,38 @@ int main() {
     {0, 21, 12, 0x00, false}, {0, 21, 10, 0x00, false}, {2, 41, 8, 0x00, false},   // wrong depths
     {0, 21, 8, 0x01, false},                          // full range
     {0, 21, 8, 0x02, false}, {0, 21, 8, 0x04, false}, {0, 21, 8, 0x06, false},     // 4:2:2/4:4:4
-    {0, 51, 8, 0x00, true}, {0, 52, 8, 0x00, true}, {0, 62, 8, 0x00, true}, {0, 99, 8, 0x00, false}, // syntax includes levels declined at admission
+    {0, 51, 8, 0x00, true}, {0, 52, 8, 0x00, true}, {0, 62, 8, 0x00, true}, {0, 99, 8, 0x00, true},  // syntax includes levels declined at admission; an undefined byte is unspecified
   };
   for (const V &v : table) {
     const uint8_t rec[20] = {1, uint8_t(v.profile), uint8_t(v.level), uint8_t(v.depth), uint8_t(v.sub), 0, 0, 0, 0, 0};
     CHECK(codec::parseVp9(rec, sizeof rec, c) == v.ok);
   }
+  // FFmpeg/IINA write AV_LEVEL_UNKNOWN (-99 = 157) into the vpcC level byte, some writers 0xFF: an unspecified level, not a bad record.
+  for (uint32_t unknown : {157u, 0xFFu, 9u, 63u, 22u, 53u}) {
+    const uint8_t ff[12] = {1, 0, 0, 0, 0, uint8_t(unknown), 0x82, 1, 1, 1, 0, 0};   // FullBox v1, profile 0, 8-bit 4:2:0
+    codec::Config u, z;
+    const uint8_t zero[12] = {1, 0, 0, 0, 0, 0, 0x82, 1, 1, 1, 0, 0};
+    CHECK(vp9::parseVpcC(ff, sizeof ff, u.vp9) && u.vp9.levelByte == 0 && u.vp9.profile == 0 && u.vp9.bitDepth == 8);
+    CHECK(vp9::parseVpcC(zero, sizeof zero, z.vp9) && z.vp9.levelByte == 0);
+    for (auto [w, h] : {std::pair<uint32_t, uint32_t>{1920u, 1080u}, {3840u, 2160u}}) {
+      u.vp9.width = z.vp9.width = w; u.vp9.height = z.vp9.height = h;
+      CHECK(u.vp9.hfiLevel() == z.vp9.hfiLevel());
+      CHECK(u.vp9.same(z.vp9) && z.vp9.same(u.vp9));   // format-change detection does not flap
+    }
+    CHECK(u.vp9.hfiLevel() == 9);   // 3840x2160 picks the L5.1 envelope like level 0
+    u.vp9.width = 1920; u.vp9.height = 1080; CHECK(u.vp9.hfiLevel() == 0);
+    CHECK(codec::parseVp9(ff, sizeof ff, c) && c.vp9.levelByte == 0 && c.s.level == 0);
+    const uint8_t v20[20] = {1, 0, uint8_t(unknown), 8, 0, 0, 0, 0, 0, 0};
+    CHECK(codec::parseVp9(v20, sizeof v20, c) && c.vp9.levelByte == 0);   // the unpacked record too
+    { uint8_t bad[12]; memcpy(bad, ff, sizeof bad); bad[4] = 1; CHECK(!vp9::parseVpcC(bad, sizeof bad, u.vp9)); }          // profile 1
+    { uint8_t bad[12]; memcpy(bad, ff, sizeof bad); bad[6] = 0xc2; CHECK(!vp9::parseVpcC(bad, sizeof bad, u.vp9)); }       // 12-bit
+    { uint8_t bad[12]; memcpy(bad, ff, sizeof bad); bad[1] = 1; CHECK(!vp9::parseVpcC(bad, sizeof bad, u.vp9)); }          // FullBox flags
+  }
+  for (uint32_t level : {10u, 31u, 51u, 62u}) {   // defined levels are unchanged
+    const uint8_t rec[12] = {1, 0, 0, 0, 0, uint8_t(level), 0x82, 1, 1, 1, 0, 0};
+    CHECK(vp9::parseVpcC(rec, sizeof rec, c.vp9) && c.vp9.levelByte == level);
+  }
+  { codec::Config l0 = admitted(0, 0, 8, 1280, 720), l157 = admitted(0, 157, 8, 1280, 720); CHECK(l0.same(l157) && l157.same(l0)); }
   { uint8_t init[20] = {1, 0, 21, 8, 0, 0, 0, 0, 0, 4}; CHECK(!codec::parseVp9(init, sizeof init, c)); }   // codecInit
   // The level table: the nine defined bytes map to the V4L2 menu index; 0 maps to 0.
   for (auto [byte, index] : {std::pair<uint32_t, uint32_t>{10u, 0u}, {11u, 1u}, {20u, 2u}, {21u, 3u}, {30u, 4u}, {31u, 5u}, {40u, 6u}, {41u, 7u}, {50u, 8u}, {0u, 0u}}) {

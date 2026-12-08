@@ -53,10 +53,13 @@ inline bool parseVpcC(const uint8_t *p, uint32_t n, Config &c) {
     c.primaries = p[5]; c.transfer = p[6]; c.matrix = p[7];
   }
   if (c.profile != 0 && c.profile != 2) return false;
-  // Parse the defined levels here. Admission classifies an over-budget
-  // level as a hardware decline so VT can select another decoder.
+  // Defined VP9 levels pass through; admission classifies an over-budget
+  // level as a hardware decline so VT can select another decoder. Any other
+  // byte means "unspecified" (0): FFmpeg's videotoolbox path (IINA) writes
+  // AV_LEVEL_UNKNOWN (-99 = 157) there and some writers use 0xFF, and the
+  // level is advisory, so rejecting would only force software decode.
   if (c.levelByte && (c.levelByte < 10 || c.levelByte > 62 ||
-      c.levelByte % 10 > (c.levelByte >= 50 ? 2u : 1u))) return false;
+      c.levelByte % 10 > (c.levelByte >= 50 ? 2u : 1u))) c.levelByte = 0;
   if (c.profile == 0 ? c.bitDepth != 8 : c.bitDepth != 10) return false;
   return true;
 }
