@@ -169,14 +169,16 @@ struct Owner {
 // slots never share an id. The encoder has its own lease (encoder): exclusive with every slot. A Poisoned lease anywhere is a
 // core quarantine: nothing is granted again and the effective limit reads 0. Not synchronized: the kernel serializes every
 // transition under its lock. SessionOwner is the native owner type; it is opaque here.
-constexpr unsigned kMaxNativeSessions = 4;
-constexpr unsigned kNativeSessionLimit = 1;   // the effective limit of this step: one live decoder session
+// The sm8750 firmware's max_session_count (Linux iris_vcaps.c): the core admits every session the hardware allows,
+// nothing hard-coded below it. Load (iris_drv.h mbpf/mbps) and the IOVA fit bound what actually runs.
+constexpr unsigned kMaxNativeSessions = 16;
+constexpr unsigned kNativeSessionLimit = 16;  // the effective limit when the core is ready; 0 under quarantine
 template <class SessionOwner> struct NativeSlots {
   Owner lease[kMaxNativeSessions] = {};
   SessionOwner *owner[kMaxNativeSessions] = {};
   Owner encoder;
   uint32_t serial = 0;                   // the boot's one id serial
-  unsigned limit = kNativeSessionLimit;  // raised only by the host test
+  unsigned limit = kNativeSessionLimit;  // the effective limit; host tests lower it to exercise the refusal
   unsigned live() const { unsigned n=0;for(const auto &s:lease)n+=s.phase!=Owner::Idle;return n; }
   bool quarantined() const {
     if(encoder.phase==Owner::Poisoned)return true;

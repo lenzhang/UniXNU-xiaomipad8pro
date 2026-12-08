@@ -1190,6 +1190,9 @@ bool gNativeEnabled;
 // boot (the first of a boot 0x56360001), the encoder's lease exclusive with all of them, any Poisoned lease a core quarantine.
 // gNative.ownerOf(sid) is the one lookup every native entry point starts from.
 stream::NativeSlots<NativeOwner> gNative;
+// Admission refusals counted for machdep.piano_video_vt_state (video-multi c): the MBPF/MBPS load sum that refused a
+// prepare, and the IOVA/backing refusals the layout hits before the firmware OPEN. A refusal writes no hardware.
+unsigned long long gNativeRefusedLoad = 0, gNativeRefusedIova = 0;
 IOService *gVideoService;
 session::Observation gPreviousNative;
 bool gTimeoutCaptured=false;
@@ -1396,11 +1399,22 @@ extern "C" bool piano_video_native_wide_avc(void)
   return piano_video_native_wide_hevc() && __atomic_load_n(&piano_video_avc_wide, __ATOMIC_ACQUIRE) != 0;
 }
 
-// The effective limit the VT host's share/fallback decision reads: 0 when the native layer is not ready or quarantined, else
-// the decoder sessions it admits. This step admits one (VideoStreamState.h kNativeSessionLimit): exactly the single lease before.
+// The effective limit the VT host's share/fallback decision reads: 0 when the native layer is not ready or quarantined,
+// else the sessions it admits (VideoStreamState.h kNativeSessionLimit): the full 16-slot set the firmware allows, bounded
+// by the load and IOVA admission in native_prepare.
 extern "C" unsigned piano_video_native_session_limit(void)
 {
   return piano_video_native_ready() ? gNative.sessionLimit() : 0;
+}
+
+// The admission counters and slot inspection for machdep.piano_video_vt_state (video-multi c): the refusals by load and by
+// IOVA/backing, the routed packets dropped as stale (ResponseDispatcher), and each slot's lease phase.
+extern "C" unsigned long long piano_video_native_refused_load(void) { return __atomic_load_n(&gNativeRefusedLoad, __ATOMIC_RELAXED); }
+extern "C" unsigned long long piano_video_native_refused_iova(void) { return __atomic_load_n(&gNativeRefusedIova, __ATOMIC_RELAXED); }
+extern "C" unsigned long long piano_video_native_hfi_stale(void) { return __atomic_load_n(&gNativeDispatcher.stale, __ATOMIC_RELAXED); }
+extern "C" unsigned piano_video_native_slot_count(void) { return stream::kMaxNativeSessions; }
+extern "C" unsigned piano_video_native_slot_phase(unsigned slot) {
+  return slot < stream::kMaxNativeSessions ? unsigned(__atomic_load_n(&gNative.lease[slot].phase, __ATOMIC_RELAXED)) : 0;
 }
 
 extern "C" bool piano_video_native_encoder_enabled(void)
@@ -1577,6 +1591,19 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   const int slot=gNative.find(sid);
   IOLockUnlock(gNativeLock);
   if(slot < 0 || gNative.owner[slot]) return -22;
+  // Load admission over every decoder the core already runs (Linux iris_get_mbpf style): the frame macroblocks of all
+  // live sessions plus this format, and the sum per second at each one's admitted rate (an unknown rate is DEFAULT_FPS).
+  // The check is under the core-op lock, before any hardware: a refusal opens nothing and leaves every other session -
+  // its slot, queues and arena - exactly as it was, and the lease stays as open() left it for the guest to close.
+  uint64_t mbpf = codec::sessionMbpf(*format), mbps = codec::sessionMbps(*format);
+  for (unsigned i = 0; i < stream::kMaxNativeSessions; ++i)
+    if (gNative.owner[i]) { mbpf += codec::sessionMbpf(gNative.owner[i]->config); mbps += codec::sessionMbps(gNative.owner[i]->config); }
+  if (mbpf > codec::kCoreMbpf || mbps > codec::kCoreMbps) {
+    __atomic_add_fetch(&gNativeRefusedLoad, 1ull, __ATOMIC_RELAXED);
+    note("V9c cycle refused reason load mbpf %llu/%u mbps %llu/%u session %08x",
+         (unsigned long long)mbpf, codec::kCoreMbpf, (unsigned long long)mbps, codec::kCoreMbps, sid);
+    return -16;
+  }
   auto *owner=new NativeOwner;
   if (!owner) return kErrNoMemory;
   const uint64_t prepareUs=nowUs();
@@ -1610,6 +1637,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
     rc=core.run(options, &mem);
   }
   if (core.sessionRefused) {
+    __atomic_add_fetch(&gNativeRefusedIova, 1ull, __ATOMIC_RELAXED);   // WP4 backing/IOVA refusal, reported in vt_state
     delete owner;
     gNative.owner[slot] = nullptr;
     note("session arena refused session %08x status %d before firmware OPEN", sid, rc);

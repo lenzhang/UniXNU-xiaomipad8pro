@@ -32,8 +32,16 @@ bool piano_video_native_wide_hevc(void);
 // Native codec support and machdep.piano_video_avc_wide: AVC to 4096x2160 level 5.2 (AVC-4K.md).
 bool piano_video_native_wide_avc(void);
 // Native decoder sessions the layer admits now: 0 when it is not ready or quarantined (a failed session: nothing opens
-// again in this boot), else the effective limit. 1: one decoder session at a time, the encoder exclusive with it.
+// again in this boot), else the effective limit: the 16 slots the firmware's max_session_count allows (VideoStreamState.h
+// kMaxNativeSessions), bounded per session by the load and IOVA admission in prepare. The encoder stays exclusive with all.
 unsigned piano_video_native_session_limit(void);
+// The admission outcome for machdep.piano_video_vt_state (video-multi c): refusals by the core load sum (MBPF/MBPS) and by
+// the IOVA/backing fit, routed packets dropped as stale, the slot count and each slot's lease phase (Idle is 0).
+unsigned long long piano_video_native_refused_load(void);
+unsigned long long piano_video_native_refused_iova(void);
+unsigned long long piano_video_native_hfi_stale(void);
+unsigned piano_video_native_slot_count(void);
+unsigned piano_video_native_slot_phase(unsigned slot);
 // Reserve the exclusive core without powering it. Native session IDs are fresh.
 int piano_video_native_open(uint32_t *session);
 // Metadata-only control path, before a successful VT StartSession reply. Opens

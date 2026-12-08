@@ -203,6 +203,31 @@ inline Admission vp9Admission(const vp9::Config &v, bool wide, Rate &rate) {
   const uint64_t bytes = session::Vp9Geometry::arenaBytes(w,h,session::Vp9Geometry::MaxN);
   return session::roundedArenaBytes(bytes) ? Admission::Wide : Admission::Envelope;
 }
+// Core load admission (Linux iris_drv.h, the mbpf/mbps vbounds the iris_get_mbpf style check reads): the core budgets the
+// macroblocks of one frame summed over the live sessions (MBPF) and that sum per second (MBPS). A frame's macroblocks are
+// the picture size rounded up to 16x16 blocks - the SPS picture, the larger of the format and its crop (the conformance
+// window only shrinks it): 3840x2160 = 32400, NOT the CTB-aligned coded height 2176.
+constexpr uint32_t kCoreMbpf = 278528;   // iris_drv.h MBPF
+constexpr uint32_t kCoreMbps = 7776000;  // iris_drv.h MBPS: (7680*4320/256)*60
+constexpr uint32_t kDefaultFps = 30;     // iris_drv.h DEFAULT_FPS for a stream with no fixed clock
+inline uint64_t frameMacroblocks(const Config &c) {
+  return uint64_t((c.s.width + 15) / 16) * ((c.s.height + 15) / 16);
+}
+// The session's clock as an exact rational: the HEVC VPS/SPS fixed clock, the AVC fixed VUI, nothing for VP9/AV1.
+inline Rate admittedRate(const Config &c) {
+  Rate rate;
+  if (c.isHevc()) { rate.add(c.hevc.s.timing, "sps"); rate.add(c.hevc.v.timing, "vps"); }
+  else if (!c.isVp9() && !c.isAv1()) rate.add(c.s.timeScale, uint64_t(2) * c.s.fixedTick, "fixed-vui");
+  return rate;
+}
+inline uint64_t sessionMbpf(const Config &c) { return frameMacroblocks(c); }
+// The session's share of the MBPS budget at its admitted rate; an unknown rate counts as DEFAULT_FPS as Linux does.
+// ceil(MBs * num / den) with the exact rational - 8x 4K30 lands exactly on the 7776000 budget and passes (`<=`).
+inline uint64_t sessionMbps(const Config &c) {
+  const uint64_t mbs = frameMacroblocks(c);
+  const Rate rate = admittedRate(c);
+  return rate.den && rate.num ? (mbs * rate.num + rate.den - 1) / rate.den : mbs * kDefaultFps;
+}
 inline bool nativeAdmitted(const Config &c, bool wide = false) {
   if (!c.valid()) return false;
   if (c.isAv1()) {
