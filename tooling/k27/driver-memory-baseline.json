@@ -1,0 +1,28 @@
+{
+  "comment": "check-driver-memory.py baseline: contiguous sites without a PIANOMEM-CONTIG reason, per file; accidental-contiguity waivers name the gap that removes them (POLICY-system-memory.md section 4)",
+  "contiguous_counts": {
+    "package/NativeUfs/NativeUfs.cpp": 6,
+    "package/PianoCamera/PianoCamera.cpp": 1,
+    "package/PianoDpu/DpuFlip.cpp": 2,
+    "package/PianoDwc3/PianoDwc3.cpp": 2,
+    "package/PianoIR/PianoIR.cpp": 1,
+    "package/PianoPower/PianoAdsp.cpp": 1,
+    "package/PianoTouch/PianoTouch.cpp": 1,
+    "package/PianoUsbHost/PianoUsbHost.cpp": 2,
+    "package/PianoVideo/PianoVideo.cpp": 3,
+    "package/PianoVideo/vt/PianoVideoVTParavirt.cpp": 1,
+    "package/PianoWifi/PianoWifi.cpp": 2
+  },
+  "accidental_waivers": [
+    {
+      "file": "package/PianoVideo/PianoVideo.cpp",
+      "contains": "backing.bytes",
+      "gap": "G1: the session arena becomes a scattered lease (video lane M0)"
+    },
+    {
+      "file": "package/PianoDpu/DpuFlip.cpp",
+      "contains": "(bytes + 16383)",
+      "gap": "D1: the diagnostic test pattern takes page-size alignment"
+    }
+  ]
+}
