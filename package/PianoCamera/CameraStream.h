@@ -312,11 +312,30 @@ class DmaLease {
     return expired;
   }
 
+  // The VM pressure call's early expiry (k27 0136, the background class): it does not free anything itself —
+  // freeing the frame backing stays the worker's single-owner path (reapDma). It pulls the idle deadline in to
+  // an instant already past, so the worker's own wait times out at once and reaps; a taken lease (a stream
+  // writing) is never touched, whatever the pressure.
+  bool pressureExpire()
+  {
+    if (busy_ || !deadline_) return false;
+    deadline_ = 1;
+    return true;
+  }
+
  private:
   Dma backing_;
   uint64_t deadline_ = 0;
   bool busy_ = false;
 };
+
+// The pressure call's whole decision (PianoCamera.cpp pressureIdleDma, k27 0136 the background class): with a live
+// stream, a capture queued, or the worker holding the serve lock there is nothing to take back; otherwise the idle
+// window's 30 s expiry comes now, and the worker's own timeout path frees the backing.
+inline bool pressureIdleDmaWanted(bool liveRingActive, bool captureQueued, bool workerHoldsLock, DmaLease &lease)
+{
+  return !liveRingActive && !captureQueued && !workerHoldsLock && lease.pressureExpire();
+}
 
 struct ChannelStats {
   uint32_t min = 1023, max = 0;

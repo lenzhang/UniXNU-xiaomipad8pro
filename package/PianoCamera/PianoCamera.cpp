@@ -1294,6 +1294,20 @@ struct Work {
 };
 Work gWork;
 
+// The VM pressure call (k27 0136, the background class; ADDENDUM-arbitration.md 2): the idle frame backing goes
+// now instead of at the 30 s window's end, so a thread wiring memory gets its pages. It frees nothing itself —
+// releasing the backing stays the worker's single-owner timeout path (serve's reapDma): it pulls the idle
+// deadline in and wakes that wait. While the worker holds the serve lock, while a live stream runs or a capture
+// is queued, the link's hardware may still be writing and there is nothing to take back: the call does nothing.
+void pressureIdleDma(void *ref, uint32_t reasons, uint32_t level)
+{
+  (void)ref; (void)reasons; (void)level;
+  if (!gServeLock || !IOLockTryLock(gServeLock)) return;   // the worker holds it: serving now
+  const bool wanted = pressureIdleDmaWanted(gLiveRing.active, gRequestPending && !gRequestDone, false, gWork.ops.dmaLease);
+  if (wanted) IOLockWakeup(gServeLock, &gRequestPending, false);   // its wait times out at once: the reap runs now
+  IOLockUnlock(gServeLock);
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------------ the service
@@ -1410,6 +1424,10 @@ bool PianoCamera::start(IOService *provider)
   }
   thread_deallocate(t);
   if (gArgs.level >= 2) pianopower::join(this);   // setPowerState(kOff) waits for a running sequence's power-down
+  // The published service and its locks have boot lifetime; the pressure call (k27 0136, the background class)
+  // does nothing until level 5 serves with an idle lease, so it is registered once, here.
+  if (piano_vm_pressure_register_class(pressureIdleDma, nullptr, PIANO_VM_PRESSURE_CLASS_BACKGROUND) != KERN_SUCCESS)
+    note("the VM pressure call could not be registered; an idle frame backing will wait out its 30 s window");
   registerService();
   return true;
 }
