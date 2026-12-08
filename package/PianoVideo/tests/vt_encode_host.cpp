@@ -449,7 +449,8 @@ struct Harness {
     word(b, cc(",err"), cc("=s32"), 0);
     return send(b);
   }
-  std::pair<uint64_t,Bytes> emission(int error, bool fragmentExpected = false) {
+  bool anyFragments = false;   // the sample's size, not its fragment count, is under test
+  std::pair<uint64_t,Bytes> emission(int error, bool fragmentExpected = false, int64_t token = Token) {
     e2host::FragmentReader reader;
     uint64_t id = 0;
     unsigned fragments = 0;
@@ -468,8 +469,8 @@ struct Harness {
       assert(msg.h.flags == 0x10);
       if (fragments == 1) assert(ack(id) == vtencode::Parameter);
     }
-    assert((fragments > 1) == fragmentExpected);
-    assert(reader.frame.token == Token && reader.frame.pixel == PixelID);
+    assert(anyFragments || (fragments > 1) == fragmentExpected);
+    assert(reader.frame.token == token && reader.frame.pixel == PixelID);
     return {id, std::move(reader.sample)};
   }
 };
@@ -1224,6 +1225,35 @@ void forcedKeyFrames()
   }
 }
 
+// The guest's per-frame token (the VTVideoEncoderFrame token of the efrm) comes back unchanged on that frame's Eemt, in
+// submit order, including the failed frame's own error emission. Never a host counter: VideoToolbox claims the frame by it
+// (live pad2 15:52: "Unrecognised VTVideoEncoderFrame token 0x1" for a host-side count).
+void frameTokenEcho()
+{
+  const int64_t tokens[] = {0x1000, 0x2001, 0x3002, 1, 0x3c, INT64_MAX, -7, 0x7ff0000000000001};
+  for (bool hevc : {false, true}) {
+    Harness h;
+    h.create(hevc);
+    h.anyFragments = true;
+    for (const int64_t token : tokens) {
+      assert(!h.send(h.frame(Pts, SessionID, token), SurfaceID));
+      h.expect(cc("efrm"), 0);
+      const auto [id, bytes] = h.emission(0, true, token);
+      assert(!bytes.empty());
+      assert(!h.ack(id));
+    }
+    // A failed frame carries its own token with the error, and the next frame's token is unaffected.
+    iris.oversizeOutput = true;
+    assert(!h.send(h.frame(Pts, SessionID, 0x4003), SurfaceID));
+    h.expect(cc("efrm"), 0);
+    const auto [failedId, failed] = h.emission(vtencode::Malfunction, false, 0x4003);
+    assert(failed.empty() && !h.ack(failedId));
+    h.control(cc("einv"), vtencode::Malfunction);
+    h.destroySession();
+    iris.oversizeOutput = false;
+  }
+}
+
 void invalidateBeforeEmission()
 {
   for (bool expires : {false, true}) {
@@ -1322,6 +1352,7 @@ int main()
   badOutputAndDeath();
   hevcEncode();
   forcedKeyFrames();
+  frameTokenEcho();
   invalidateBeforeEmission();
   abortAndQuarantine();
   assert(unlocks == locks && releases == leases && !sourceLocked);
