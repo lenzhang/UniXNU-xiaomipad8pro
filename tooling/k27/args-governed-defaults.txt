@@ -318,5 +318,5 @@ piano-fastrpc|X|1|-|-|FastRPC defaults on (S47+); the daily line carries piano-f
 piano-sensors-persist|X|1|-|-|alternate ext4 calibration source lacks per-unit equivalence proof
 
 # --- piano-dpu-yuv (overlay increment 2): ONE compiled default, kPianoDpuYuvDefault in PianoDpuFlipClient.h, read by both kexts ---
-piano-dpu-yuv|A|0|package/PianoDpu/DpuFlip.cpp:1445|bootArg\(kPianoDpuYuvSwitch, (kPianoDpuYuvDefault)\)|fullscreen 420v; default 0 until the live gate
-piano-dpu-yuv|A|0|package/NativeGopDisplay/NativeGopDisplay.cpp:1044|unsigned value = (kPianoDpuYuvDefault);|fullscreen 420v; default 0 until the live gate
+piano-dpu-yuv|A|1|package/PianoDpu/DpuFlip.cpp:1445|bootArg\(kPianoDpuYuvSwitch, (kPianoDpuYuvDefault)\)|fullscreen 420v; default on after the pad1 live gate
+piano-dpu-yuv|A|1|package/NativeGopDisplay/NativeGopDisplay.cpp:1044|unsigned value = (kPianoDpuYuvDefault);|fullscreen 420v; default on after the pad1 live gate
