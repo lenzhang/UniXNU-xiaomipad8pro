@@ -1997,7 +1997,7 @@ void dpuSlicesReadArgs() { readSliceArgs(); }
 // the slices are running plus the video's fetch; 0 kB/s is the base vote alone. Caller holds the flip lock. The mode is gHz (the slices'
 // running rate: kModes' own entry, else the vfp family member); only when neither matches does the flip engine's measured hz pick the
 // kModes entry, with the 120 Hz profile as the last resort. An acknowledged vote is kept in gVideoVote for voteModeBandwidth.
-bool voteVideoBandwidth(uint32_t hz, uint32_t videoKBps)
+bool pianodpu::voteVideoBandwidth(uint32_t hz, uint32_t videoKBps)
 {
   const unsigned running = gHz ? gHz : hz;
   const Mode *mode = nullptr;

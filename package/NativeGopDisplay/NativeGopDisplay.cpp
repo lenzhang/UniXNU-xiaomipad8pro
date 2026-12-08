@@ -5012,7 +5012,7 @@ bool NativeGopDisplay::runVideoJob(const Job &job, bool &flipped, bool &settled)
         object->retain();
     IOLockUnlock(fCopyLock);
     IOService *dpu = object ? dpuService(false) : nullptr;
-    auto *surface = static_cast<IOSurface *>(object);
+    auto *surface = static_cast<IOSurface *>(static_cast<void *>(object));
     IOMemoryDescriptor *memory = surface ? ioSurfaceMemory(surface) : nullptr;
     Reason refusal = Reason::none;
     uint32_t result = kPianoDpuFlipOff, shownWidth = 0, shownHeight = 0;   // the log reads these, never the surface after the release
