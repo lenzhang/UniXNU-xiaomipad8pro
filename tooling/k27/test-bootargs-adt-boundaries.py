@@ -22,9 +22,9 @@ PATCHES = ROOT / 'patches/k27'
 OPT_IN = 'piano-long-boot-args=1'
 USB_SHELL = 'piano-usb-shell=1'
 SELECTOR = 'piano-boot-args=ram'
-SMP = ('sheng-smp=1', 'smp=1')
+SMP = ('sheng-smp=1', 'smp=1', 'armcpu-self-ipi=1')
 SMP_TEXT = ' '.join(SMP)
-PREFIX = (OPT_IN, 'data-persist=0', 'native-ufs-root=1', 'probe=' + 'x' * 850)
+PREFIX = (OPT_IN, 'data-persist=0', 'native-ufs-root=1', 'probe=' + 'x' * 840)  # was 850: the armcpu-self-ipi=1 word grows the line, and the 1023-byte case still has to fit
 
 
 def load(name, path):
@@ -61,7 +61,7 @@ class BootArgs(unittest.TestCase):
                 one, smp, tail = ram.boot_entry_args(ba, [*PREFIX, *expected_tail], force=size <= 1024)
                 self.assertEqual(tail, expected_tail)
                 tree = ba.with_set(ba.tiny_adt(), 'ram', tail)
-                for line, expected_size in ((smp, size), (one, size - 11)):
+                for line, expected_size in ((smp, size), (one, size - 29)):
                     self.assertLessEqual(len(line.encode('ascii')), 1008)
                     self.assertIn(OPT_IN, line.split())
                     full, status = ba.merged(line, tree)
@@ -212,7 +212,7 @@ class RenamedPlatformArgGuards(unittest.TestCase):
 
     def test_old_kc_old_args_and_new_kc_new_args_pass(self):
         self.check(b'\0sheng-smp\0\0sheng-smp-gic\0', 'debug=0x14e sheng-smp=1')
-        self.check(b'\0smp\0\0smp-gic\0', 'debug=0x14e sheng-smp=1 smp=1')
+        self.check(b'\0smp\0\0smp-gic\0', 'debug=0x14e sheng-smp=1 smp=1 armcpu-self-ipi=1')
 
     def test_new_kc_old_args_fails(self):
         with self.assertRaisesRegex(SystemExit, 'ArmCpu 16040839.*require smp=1'):
@@ -228,14 +228,62 @@ class RenamedPlatformArgGuards(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn('platform-stage=2', message)
         self.assertIn('platform-panic=3', message)
-        paired = legacy + ' smp=1 smp-gic=1 platform-stage=2 platform-panic=3'
+        paired = legacy + ' smp=1 armcpu-self-ipi=1 smp-gic=1 platform-stage=2 platform-panic=3'
         self.check(markers, paired)
         # The optional diagnostics stay at their compiled defaults when their legacy token was never used.
-        self.check(markers, 'sheng-smp=1 smp=1')
+        self.check(markers, 'sheng-smp=1 smp=1 armcpu-self-ipi=1')
 
     def test_exact_markers_and_one_cpu_control(self):
         self.check(b'not-smp\0smp-gic-extra\0', 'sheng-smp=1')
         self.check(b'\0smp\0', 'cpus=1')
+
+    def test_new_kc_without_self_ipi_fails(self):
+        # ArmCpu 16040839 defaults gSelfIpi=false: SIGPdisabled is never cleared (no IPIs, no idle).
+        with self.assertRaisesRegex(SystemExit, 'armcpu-self-ipi=1'):
+            self.check(b'\0smp\0\0smp-gic\0', 'debug=0x14e sheng-smp=1 smp=1')
+
+    def test_new_kc_self_ipi_off_fails(self):
+        with self.assertRaisesRegex(SystemExit, 'armcpu-self-ipi=1.*armcpu-self-ipi=0'):
+            self.check(b'\0smp\0\0smp-gic\0', 'debug=0x14e sheng-smp=1 smp=1 armcpu-self-ipi=0')
+
+    def test_new_kc_self_ipi_on_passes(self):
+        self.check(b'\0smp\0\0smp-gic\0', 'debug=0x14e sheng-smp=1 smp=1 armcpu-self-ipi=1')
+
+    def test_old_kc_needs_no_self_ipi(self):
+        self.check(b'\0sheng-smp\0\0sheng-smp-gic\0', 'debug=0x14e sheng-smp=1 smp=1')
+
+    def test_one_cpu_control_is_exempt_from_self_ipi(self):
+        self.check(b'\0smp\0\0smp-gic\0', 'debug=0x14e cpus=1')
+
+    def test_self_ipi_failure_names_the_failing_entry_only(self):
+        self.kc.write_bytes(b'\0smp\0')
+        entries = {'macos': 'sheng-smp=1 smp=1 armcpu-self-ipi=1', 'diag': 'sheng-smp=1 smp=1', 'one': 'cpus=1'}
+        with self.assertRaises(SystemExit) as caught:
+            ba.check_renamed_args(self.kc, entries, self.adt)
+        message = str(caught.exception)
+        self.assertIn('diag: KC ArmCpu 16040839 defaults the boot self-IPI off', message)
+        self.assertNotIn('macos:', message)
+        self.assertNotIn('one:', message)
+
+
+class SelfIpiCompatibility(unittest.TestCase):
+    def test_each_smp_selector_adds_self_ipi_once(self):
+        for given in (['sheng-smp=1'], ['smp=1']):
+            got = ba.with_smp_compatibility(['debug=0x14e', *given, 'x=1'])
+            self.assertEqual(got, ['debug=0x14e', 'sheng-smp=1', 'smp=1', 'armcpu-self-ipi=1', 'x=1'])
+            self.assertEqual(got.count('armcpu-self-ipi=1'), 1)
+
+    def test_existing_self_ipi_is_not_duplicated_or_overridden(self):
+        self.assertEqual(ba.with_smp_compatibility(['sheng-smp=1', 'armcpu-self-ipi=1']),
+                         ['sheng-smp=1', 'smp=1', 'armcpu-self-ipi=1'])
+        self.assertEqual(ba.with_smp_compatibility(['smp=1', 'armcpu-self-ipi=0']),
+                         ['sheng-smp=1', 'smp=1', 'armcpu-self-ipi=0'])
+        full = list(ba.SMP_ARGS)
+        self.assertEqual(ba.with_smp_compatibility(full), full)
+
+    def test_no_smp_no_self_ipi(self):
+        self.assertEqual(ba.with_smp_compatibility(['cpus=1']), ['cpus=1'])
+        self.assertEqual(ba.with_smp_compatibility(['sheng-smp=0']), ['sheng-smp=0'])
 
 
 class AdtPacking(unittest.TestCase):
