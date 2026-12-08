@@ -846,11 +846,11 @@ index 963e266..c39805c 100644
 -        DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4],
 -                          TreeAddress + ExtraOffset, ExtraCount);
 +      if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0) && (Plan.outside_count != 0)) {
-+        DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, WindowSize, Video[0], Video[2] * Video[4],
++        DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, Used, Video[0], Video[2] * Video[4],
 +                          TreeAddress + Memory.Outside, Plan.outside_count);
        }
 -      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
-+      DarwinEnter (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, WindowSize, Video[0], Video[2] * Video[4]);
++      DarwinEnter (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, Used, Video[0], Video[2] * Video[4]);
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
