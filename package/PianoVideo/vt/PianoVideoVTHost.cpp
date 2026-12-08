@@ -2231,7 +2231,8 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
     // self-exited on an error. Then beside the rest only with a free client slot and a native session to spare
     // (piano_video_native_session_limit); otherwise the client's first live decoder is asked to retire as before.
     bool free=true;
-    for(Session *old:{c->session,c->second}){
+    Session *const live[Client::Live]={c->session,c->second};
+    for(Session *old:live){
       if(!old||(old!=reuse&&!finishedDecoder(old)))continue;
       if(!free)break;
       free=retireForNewDecoder(c,old);
