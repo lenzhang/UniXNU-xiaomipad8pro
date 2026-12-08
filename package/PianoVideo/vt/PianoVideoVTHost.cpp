@@ -199,9 +199,6 @@ struct Session {
   // not show (NOSHOW) stays held for the next picture.
   enum class Direct : uint8_t { Idle, Surface, Submit, Decode };
   bool direct=false, directHeld=false, directPlanned=false;
-  // The current picture's AU went into the firmware while its predecessor still awaited the guest's Demt ACK
-  // (directRunAhead): its Submit stage only arms the output.
-  bool directEarly=false;
   Direct directStage=Direct::Idle;
   int directInput=-1;
   uint8_t directUuid[16]={};
@@ -921,9 +918,11 @@ IOMemoryDescriptor *directMemory(Session *s){
   return IOMemoryDescriptor::withAddressRange(v.base+planeOffset,bytes,kIODirectionInOut,s->client->task);
 }
 // Parser run-ahead: the copy worker submits the oldest accepted AU whenever a DMA input is free, independent of the previous
-// picture's Demt ACK. EBD returns the input, never frame credit. Direct mode does the same once the current picture's own AU is
-// in the firmware (its Decode stage, or waiting for the Demt ACK); the next AU's output is armed only when it becomes current,
-// so exactly one RAW slot is ever queued and the firmware cannot return a picture for an AU whose destination is not armed.
+// picture's Dbuf, decode and Demt ACK. EBD returns the input, never frame credit. Direct mode does the same: a queued AU goes
+// into the firmware while the picture before it is still waiting for its destination (Dbuf), decoding, or awaiting the guest's ACK,
+// and the current picture's own AU may go in while its destination is still being fetched. Only the output stays serial: exactly
+// one RAW slot is armed at a time, in decode order, when the AU becomes current (Submit stage), so the firmware has no buffer to
+// return a picture for an AU whose destination is not armed.
 // 1 = submitted, 0 = nothing to do or input back-pressure (nothing changed), <0 = the session failed.
 int directRunAhead(Session *s){
   using pianovideo::stream::Phase;
@@ -1028,7 +1027,8 @@ int directStep(Session *s){
   }
   if(s->directStage==Stage::Submit){
     auto &in=s->inputs[s->directInput];auto &record=s->frames.frames[s->directInput];
-    if(!s->directEarly){
+    IOLockLock(s->lock);const bool submitted=record.phase==pianovideo::stream::Phase::Submitted;IOLockUnlock(s->lock);
+    if(!submitted){   // else directRunAhead already put it into the firmware: only the output is armed here
       const int rc=piano_video_native_submit(s->native,in.bytes,in.size,record.token,&s->config,{&s->latency,in.acceptedUs});
       if(rc<0){failure(s,70,rc);return -1;}
       if(rc)return 1;   // input back-pressure: nothing changed, try again
@@ -1042,13 +1042,12 @@ int directStep(Session *s){
     if(armed<0){failure(s,87,armed);return -1;}
     // Arena slot: nothing is written through the lock taken for the in-place case; the copy takes its own.
     if(armed&&s->writeSurfaceID&&!unlockSurfaceWrite(s))return -1;
-    s->directEarly=false;
     s->directStage=Stage::Decode;
     return 1;
   }
   if(s->current||s->directStage!=Stage::Idle){
-    // The current AU is in the firmware (Decode) or its picture waits for the guest's ACK (Idle): feed the parser.
-    if(s->current&&(s->directStage==Stage::Decode||s->directStage==Stage::Idle)&&directRunAhead(s)<0)return -1;
+    // A picture is being fetched, decoded or acknowledged: feed the parser with the next queued AU meanwhile.
+    if(directRunAhead(s)<0)return -1;
     return 1;
   }
   contract::RejectedFrame rejected;
@@ -1064,10 +1063,9 @@ int directStep(Session *s){
   }
   const int chosen=queued?int(queued-s->frames.frames):-1;
   const uint32_t flags=queued?queued->flags:0;const uint64_t token=queued?queued->token:0;
-  const bool early=queued&&queued->phase==pianovideo::stream::Phase::Submitted;
   IOLockUnlock(s->lock);
   if(chosen<0)return 0;
-  s->current=true;s->currentAccepted=true;s->currentToken=token;s->directInput=chosen;s->directError=0;s->directEarly=early;
+  s->current=true;s->currentAccepted=true;s->currentToken=token;s->directInput=chosen;s->directError=0;
   if((flags&2)||s->directHeld){s->directStage=Stage::Submit;return 1;}
   uint8_t b[128];const uint64_t id=s->client->takeRequest();Writer w(b,sizeof b);
   w.header(cc("Dbuf"),FlagHostRequest,s->uuid,id);w.s64(cc(",frm"),int64_t(token));
