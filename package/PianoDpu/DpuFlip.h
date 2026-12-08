@@ -1162,8 +1162,9 @@ class Flipper {
     if (!(io.rd(plan.cb + smmu::kSctlr) & smmu::kSctlrM) ||
         io.rd(plan.cb + smmu::kTtbr0Lo) != installed.ttbr0lo || io.rd(plan.cb + smmu::kTtbr0Hi) != installed.ttbr0hi ||
         io.rd(plan.cb + smmu::kTcr) != installed.tcr ||
-        (plan.stage == smmu::Stage::s1 && (io.rd(plan.cb + smmu::kTcr2) != installed.tcr2 ||
-                                         (io.rd(plan.cb + smmu::kMair0) & 0xffu) != installed.mair0)) ||
+        (plan.stage == smmu::Stage::s1 &&
+         ((io.rd(plan.cb + smmu::kTcr2) & ~smmu::kTcr2Sticky) != installed.tcr2 ||
+          (io.rd(plan.cb + smmu::kMair0) & 0xffu) != installed.mair0)) ||
         (io.rd(smmu::s2crOffset(plan.group)) & 0x300ffu) != plan.bank ||
         !smrCovers(io.rd(smmu::smrOffset(plan.group)), kStreamDpu))
       return false;

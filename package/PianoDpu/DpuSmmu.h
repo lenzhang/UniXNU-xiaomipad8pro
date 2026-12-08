@@ -55,6 +55,8 @@ constexpr uint32_t kT0sz = 32;                                   // 32-bit IOVA:
 constexpr uint32_t kTcrS1 = kT0sz | 1u << 23;                    // non-cacheable non-shareable walks, 4 KiB, no TTBR1
 constexpr uint32_t tcrS2(unsigned ps) { return kT0sz | 1u << 6 /* SL0: level 1 */ | uint32_t(ps) << 16; }
 constexpr uint32_t tcr2S1(unsigned pasize) { return uint32_t(pasize) | 7u << 15; }
+// SM8750 bank 2 has sticky TCR2 bits [6:5]. A write of 0x00038001 reads back as 0x00038061.
+constexpr uint32_t kTcr2Sticky = 0x60u;
 // tcr2S1 leaves AS clear. The upper byte of the retained TTBR ASID is
 // ignored on lookup and reserved in a TLBIVAL operand.
 constexpr uint8_t installedAsid(uint32_t ttbr0hi) { return uint8_t(ttbr0hi >> 16); }

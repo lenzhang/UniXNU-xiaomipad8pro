@@ -78,6 +78,7 @@ struct SmmuModel {
   unsigned pages = 128, bank = 2;
   unsigned syncBusy = 2, syncLeft = 0;
   bool syncStuck = false, ignoreTtbr = false, ignoreSctlrM = false, walkFromLevel0 = false;
+  bool stickyTcr2 = false;
   unsigned faultAfter = 0;            // > 0: the n-th translation from now on faults
   unsigned translations = 0;
   uint32_t cb() const { return (pages + bank) * 4096; }
@@ -133,6 +134,7 @@ struct SmmuModel {
     }
     if (ignoreTtbr && (off == cb() + sm::kTtbr0Lo || off == cb() + sm::kTtbr0Hi)) return;
     if (ignoreSctlrM && off == cb() + sm::kSctlr) v &= ~1u;
+    if (stickyTcr2 && off == cb() + sm::kTcr2) v |= 0x60u;
     regs[off] = v;
   }
   bool onlyBankWrites() const
@@ -2268,6 +2270,36 @@ static PianoDpuCursorRequest cursorReq(FakeSurface *glyph, int32_t x = 100, int3
   return r;
 }
 
+static void testCursorTcr2Readback()
+{
+  using R = PianoDpuCursorResult;
+  Rig r;
+  r.smmu.stickyTcr2 = true;
+  r.smmu.regs[sm::kIdr2] = 0x00001015;   // PTFS 4 KiB, OAS 36 (PASize 1), IAS 48
+  CHECK(readyCursor(r));
+  const auto installed = sm::wantRegs(r.f.plan, r.f.found, r.f.tables.pa);
+  CHECK(installed.tcr2 == 0x00038001u);
+  CHECK(r.smmu.rd(r.f.plan.cb + sm::kTcr2) == (installed.tcr2 | 0x60u));
+  CHECK(r.f.cursorRoute());
+
+  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
+  auto show = cursorReq(&glyph);
+  CHECK(r.f.requestCursor(show) == R::shown && show.flushed && show.newSurface);
+  CHECK(r.dpu.lastFetch.size() == 6 && r.dpu.lastFetch[4] == glyph.pages[0]);
+  auto move = cursorReq(&glyph, 1701, 101);
+  CHECK(r.f.requestCursor(move) == R::shown && move.flushed && move.moved);
+  CHECK(r.dpu.act(overlay::kCursorPipe, kOutXy) == (101u << 16 | 1701u));
+  CHECK(r.f.clearCursor());
+
+  r.smmu.regs[r.f.plan.cb + sm::kTcr2] ^= 1u;   // PASize bit, outside the SM8750 sticky bits
+  CHECK(!r.f.cursorRoute());
+  auto mismatch = cursorReq(&glyph);
+  CHECK(r.f.requestCursor(mismatch) == R::route && !mismatch.flushed);
+  if (r.f.smmuOn) r.f.revert("model done");
+  CHECK(!glyph.refs && !r.hw.liveCookies);
+  std::puts("PianoDpu DMA4: SM8750 TCR2 sticky-bit readback and PASize mismatch");
+}
+
 static void checkCursorStage(Rig &r, bool shown)
 {
   for (unsigned side = 0; side < 2; ++side)
@@ -2585,6 +2617,7 @@ int main(int argc, char **argv)
   testModeQuarantineHoldsScanout();
   testSharedBankPrimaryRecovery();
   testCursorGeometry();
+  testCursorTcr2Readback();
   testCursorFrameOrder();
   testCursorRefusals();
   testCursorDpLease();
