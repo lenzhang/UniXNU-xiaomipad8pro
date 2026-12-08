@@ -1013,3 +1013,20 @@ int main(void)
     puts("PASS: SM8750 GENI/TLMM transport, MCU lifecycle, stop terms and picker handoff");
     return 0;
 }
+
+/* The picker tick pings the FD's pre-XNU guard (piano_gh_wdt.h); the mock
+ * harness stubs the calls so the loop runs without a hypervisor. */
+int64_t PianoGhWdtHostSmc(uint64_t Fn, uint64_t A1, uint64_t A2)
+{
+    (void)Fn; (void)A1; (void)A2;
+    return 0;
+}
+uint32_t PianoGhWdtHostRead(uintptr_t Addr)
+{
+    (void)Addr;
+    return 0u;
+}
+void PianoGhWdtHostWrite(uintptr_t Addr, uint32_t Val)
+{
+    (void)Addr; (void)Val;
+}

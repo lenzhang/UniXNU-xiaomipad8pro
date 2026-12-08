@@ -6,9 +6,10 @@ WARN = -Wall -Wextra -Werror
 FREESTANDING = -std=c11 $(WARN) -pedantic -ffreestanding -fno-builtin
 SANITIZE = -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all
 AARCH64 = --target=aarch64-unknown-windows-msvc -mgeneral-regs-only -mno-implicit-float
-MOCK = -Itest/uefi
+MOCK = -Itest/uefi -DPIANO_GH_WDT_HOST
 MOCK_HEADERS = $(wildcard test/uefi/*.h test/uefi/*/*.h)
-GLUE_HEADERS = uefi_picker_glue.h apple_picker.h $(MOCK_HEADERS)
+GH_HEADERS = piano_gh_wdt.h
+GLUE_HEADERS = uefi_picker_glue.h apple_picker.h $(GH_HEADERS) $(MOCK_HEADERS)
 DISK_HEADERS = uefi_picker_disk_detect.h $(MOCK_HEADERS)
 POGO_HEADERS = pogo_uefi_kb.h apple_picker.h test/uefi/Uefi.h
 SM8750_HEADERS = pogo_sm8750_backend.h $(POGO_HEADERS)
@@ -29,15 +30,15 @@ PREVIEW_CHECK = --neutral-exact
 endif
 
 .DEFAULT_GOAL := test
-.PHONY: all clean test previews check-aarch64
-all: $(OBJECTS) $(OUT)/host-preview $(OUT)/uefi-picker-test $(OUT)/pogo-uefi-kb-test $(OUT)/pogo-sm8750-test $(OUT)/pogo-uefi-platform-test $(OUT)/piano-tools-test
+.PHONY: all clean test previews check-aarch64 check-no-timer-ping
+all: $(OBJECTS) $(OUT)/host-preview $(OUT)/uefi-picker-test $(OUT)/pogo-uefi-kb-test $(OUT)/pogo-sm8750-test $(OUT)/pogo-uefi-platform-test $(OUT)/piano-tools-test $(OUT)/piano-gh-wdt-test
 
 clean:
 	rm -f $(OBJECTS) "$(OUT)/host-preview" "$(OUT)/host-preview-sanitized" \
 	  "$(OUT)/uefi-picker-test" "$(OUT)/pogo-uefi-kb-test" "$(OUT)/pogo-sm8750-test" \
-	  "$(OUT)/pogo-uefi-platform-test" "$(OUT)/piano-tools-test"
+	  "$(OUT)/pogo-uefi-platform-test" "$(OUT)/piano-tools-test" "$(OUT)/piano-gh-wdt-test"
 
-test: all $(OUT)/host-preview-sanitized check-aarch64
+test: all $(OUT)/host-preview-sanitized check-aarch64 check-no-timer-ping
 	$(OUT)/host-preview
 	$(OUT)/host-preview-sanitized
 	$(OUT)/uefi-picker-test
@@ -45,6 +46,16 @@ test: all $(OUT)/host-preview-sanitized check-aarch64
 	$(OUT)/pogo-sm8750-test
 	$(OUT)/pogo-uefi-platform-test
 	$(OUT)/piano-tools-test
+	$(OUT)/piano-gh-wdt-test
+
+# The guard must ping at progress points only: a periodic timer-event ping
+# would keep a spinning DXE alive forever (docs/boot-guard.md 2026-12-08 lead
+# review). The picker tick loop pings; nothing in the guard creates a timer.
+check-no-timer-ping:
+	@grep -q 'PianoGhWdtPing' uefi_picker_glue.c || { echo 'FAIL: the picker tick loop does not ping the guard'; exit 1; }
+	@if grep -nE 'EVT_TIMER|SetTimer|CreateEvent' piano_gh_wdt.h uefi_picker_glue.c; then \
+	  echo 'FAIL: the guard pings from a periodic timer event'; exit 1; fi
+	@echo 'PASS: the picker tick loop pings; the guard adds no periodic timer event'
 
 # With these features disabled, LLVM prints FP/SIMD instructions as <unknown>.
 check-aarch64: $(AARCH64_OBJECTS)
@@ -139,3 +150,6 @@ $(OUT)/pogo-uefi-platform-test: test/pogo_uefi_platform_test.c pogo_uefi_platfor
 
 $(OUT)/piano-tools-test: test/piano_tools_test.c piano_tools_logic.c $(TOOLS_HEADERS) | $(OUT)
 	$(CC) $(CPPFLAGS) -I. -std=c11 $(WARN) $(SANITIZE) $(filter %.c,$^) -o $@
+
+$(OUT)/piano-gh-wdt-test: test/piano_gh_wdt_test.c $(GH_HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) -DPIANO_GH_WDT_HOST -std=c11 $(WARN) $(SANITIZE) $(filter %.c,$^) -o $@

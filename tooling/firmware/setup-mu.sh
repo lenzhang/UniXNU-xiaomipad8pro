@@ -84,9 +84,11 @@ apply_series "$M" "$D"/firmware/patches/mu-silicium/*.patch
 apply_series "$R/UniXNU" "$D"/firmware/patches/unixnu/*.patch
 picker=$R/UniXNU/package/UniXNUPkg/Library/UniXNULib/PianoPicker
 for lib in "${picker%/PianoPicker}" "$P/uefi/pianoPkg/Library/DeviceBootManagerLib"; do
-  cp "$D/firmware/selector/halt_site.h" "$D/firmware/bootmenu/piano_fw_halt.h" "$lib/"
+  cp "$D/firmware/selector/halt_site.h" "$D/firmware/bootmenu/piano_fw_halt.h" \
+     "$D/firmware/bootmenu/piano_gh_wdt.h" "$lib/"
 done
 mkdir -p "$picker"
+cp "$D/firmware/bootmenu/piano_gh_wdt.h" "$picker/"
 for source in apple_picker.c apple_picker.h picker_font.h picker_sprites.h \
               uefi_picker_disk_detect.c uefi_picker_disk_detect.h \
               uefi_picker_glue.c uefi_picker_glue.h pogo_uefi_kb.c pogo_uefi_kb.h \

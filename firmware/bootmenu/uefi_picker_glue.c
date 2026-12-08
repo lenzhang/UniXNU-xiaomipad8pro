@@ -2,6 +2,7 @@
 #include "uefi_picker_glue.h"
 #include "pogo_sm8750_backend.h"
 #include "pogo_uefi_kb.h"
+#include "piano_gh_wdt.h"
 
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -139,6 +140,10 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
         struct picker_rect dirty = picker_dirty(&surface, &before, &state);
         if (dirty.width)
             picker_render(&surface, &state, &dirty);
+
+        /* The picker loop is alive: ping the FD's pre-XNU watchdog here, never
+         * from a periodic timer event (that would keep a spinning DXE alive). */
+        PianoGhWdtPing();
 
         status = gBS->Stall(POLL_US);
         if (status != EFI_SUCCESS)
