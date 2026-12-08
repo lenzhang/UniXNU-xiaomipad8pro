@@ -183,8 +183,8 @@ and the 638 MiB firmware region stay later as planned. [BH-2 fix-image gate](pow
 Owner decision 2026-11-29: the general pool that an S3 FD releases outside XNU's window goes to the GPU. It is a second tier pool
 next to region1's 870 MiB. Video keeps its 684 MiB.
 
-**Layout.** The pool spans the stage-3 spans of [PianoExtraRam.h](../../package/include/PianoExtraRam.h) and
-[region0-allow.json](../../firmware/patches/darwinboot/region0-allow.json) (`"firmware": "S3"` rows):
+**Layout.** The pool spans the stage-3 spans of [PianoExtraRam.h](../extra-ram.md#history) and
+[region0-allow.json](../extra-ram.md#history) (`"firmware": "S3"` rows), both retired with the pools (IMPL-WP3):
 
 | span | range | use | what |
 |---|---|---|---|
@@ -204,7 +204,7 @@ outcome the never list gave before. Video's pool starts with stage limit 3 (Pian
 (`RAM16G HEVC mixed boot self-test PASS: reserved 684 MiB region0 684 MiB XNU 0 MiB`); VideoHw.h `extraArenaPa` admits pages of
 those three runs. With the 0002 FD or a lower stage nothing changes (the modem run only).
 
-**GPU side.** [A830GpuTier.h](../../package/PianoA830/adreno830/A830GpuTier.h) takes up to 16 runs: region1 first, then region0.
+**GPU side.** [A830GpuTier.h](gpu.md#6-boot-args), retired with the tier (IMPL-WP3), takes up to 16 runs: region1 first, then region0.
 The pass-mask bits 0..2 stay region1's.
 - A refused region0 GPU record closes pool 2 only. Region1 keeps working.
 - Every pool-2 slab passes a CPU pattern test through a write-combined view, then carries a canary until its first allocation. A

@@ -543,5 +543,5 @@ Linux ISP implementation or prior daily movie result cannot independently releas
 [defaults]: ../../tooling/camera/extension/camera-default.m
 [ci-compat]: ../../tooling/camera/extension/coreimage-compat.m
 [app-check]: ../../tooling/native/piano-cam-apps-check
-[extra]: ../../package/include/PianoExtraRam.h
+[extra]: ../extra-ram.md#history
 [ram-patch]: ../../firmware/patches/darwinboot/0002-DarwinBoot-region1-extra-ram-reserve-and-publish.patch
