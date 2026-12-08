@@ -211,7 +211,7 @@ template <class SessionOwner> struct NativeSlots {
   }
   // closing() needs the lease still Reserved or Running (find(sid) succeeds); the slot index is kept for closed().
   int closing(uint32_t sid, bool loans) { const int i=find(sid);return i<0?-22:lease[i].closing(sid,loans); }
-  void closed(int slot, bool held, int error=0) { if(slot>=0&&slot<kMaxNativeSessions)lease[slot].closed(held,error); }
+  void closed(int slot, bool held, int error=0) { if(slot>=0&&slot<int(kMaxNativeSessions))lease[slot].closed(held,error); }
   void encoderClosed(bool held, int error=0) { encoder.closed(held,error); }
 };
 } }

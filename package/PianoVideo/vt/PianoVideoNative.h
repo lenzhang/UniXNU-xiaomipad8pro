@@ -31,6 +31,9 @@ bool piano_video_native_ready(void);
 bool piano_video_native_wide_hevc(void);
 // Native codec support and machdep.piano_video_avc_wide: AVC to 4096x2160 level 5.2 (AVC-4K.md).
 bool piano_video_native_wide_avc(void);
+// Native decoder sessions the layer admits now: 0 when it is not ready or quarantined (a failed session: nothing opens
+// again in this boot), else the effective limit. 1: one decoder session at a time, the encoder exclusive with it.
+unsigned piano_video_native_session_limit(void);
 // Reserve the exclusive core without powering it. Native session IDs are fresh.
 int piano_video_native_open(uint32_t *session);
 // Metadata-only control path, before a successful VT StartSession reply. Opens

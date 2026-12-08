@@ -1294,6 +1294,13 @@ extern "C" bool piano_video_native_wide_avc(void)
   return piano_video_native_wide_hevc() && __atomic_load_n(&piano_video_avc_wide, __ATOMIC_ACQUIRE) != 0;
 }
 
+// The effective limit the VT host's share/fallback decision reads: 0 when the native layer is not ready or quarantined, else
+// the decoder sessions it admits. This step admits one (VideoStreamState.h kNativeSessionLimit): exactly the single lease before.
+extern "C" unsigned piano_video_native_session_limit(void)
+{
+  return piano_video_native_ready() ? gNative.sessionLimit() : 0;
+}
+
 extern "C" bool piano_video_native_encoder_enabled(void)
 {
   return gEnc.enabled && gEnc.vt && piano_video_native_ready();
