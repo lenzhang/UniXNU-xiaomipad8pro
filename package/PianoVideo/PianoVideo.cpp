@@ -1354,7 +1354,7 @@ void encodeSelfTest(IOService *service)
            (unsigned long long)((nowUs() - beginUs) / 1000));
   service->setProperty("piano-video-enc-result", text);
   if (rc && !refused) {
-    if (!core.quarantineReason) core.quarantineReason = rc;
+    core.quarantine(rc);
     if (core.dmaHeld && !core.teardownRc) (void)core.teardown(&mem);
   }
   core.encoder = false;
@@ -1596,11 +1596,12 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   int rc=0;
   const uint32_t codedWidth=format->isVp9()||format->isAv1()?(format->s.codedWidth+31)&~31u:format->isHevc()?(format->s.codedWidth+31)&~31u:format->s.codedWidth;
   const uint32_t codedHeight=format->isVp9()||format->isAv1()?(format->s.codedHeight+31)&~31u:format->isHevc()?(format->s.codedHeight+31)&~31u:format->s.codedHeight;
-  owner->core.avcWidth=codedWidth;owner->core.avcHeight=codedHeight;
-  owner->core.hevc=format->isHevc();owner->core.vp9=format->isVp9();owner->core.av1=format->isAv1();owner->core.bitdepth=format->depth;
   auto &core=owner->core;
   // This session's layout and arena: the cold path boots the firmware with them, the resident path leases a fresh arena.
   auto &mem=owner->mem;
+  // The selection the layout is built from is this session's own input (never a field of the shared core).
+  mem.selection.avcWidth=codedWidth;mem.selection.avcHeight=codedHeight;
+  mem.selection.hevc=format->isHevc();mem.selection.vp9=format->isVp9();mem.selection.av1=format->isAv1();mem.selection.bitdepth=format->depth;
   const bool resident=core.firstHfi;
   if (resident) {
     rc=core.prepareResidentSession(mem);
@@ -2106,8 +2107,10 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
   bool held = false;
   bool closed = !owner;
   if (owner) {
+    // This session's own errors first, then the core's (its failed bring-up, a fault, the watchdog, a core-global failure a
+    // sibling observed). The no-reopen latch alone (a sibling's session-local error) never charges a healthy close.
     rc = owner->error ? owner->error : owner->tx.r.error ? owner->tx.r.error : owner->core.rep.error ? owner->core.rep.error :
-         owner->core.watchdogSeen ? kErrWatchdog : owner->core.rep.fsr ? kErrFault : owner->core.quarantineReason;
+         owner->core.watchdogSeen ? kErrWatchdog : owner->core.rep.fsr ? kErrFault : owner->core.coreFault;
     int recoverableError = 0;
     if (!rc && owner->attempted) {
       owner->tx.ledger.cancel();
@@ -2115,10 +2118,10 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
       note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u",sid,
            owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans));
     } else if (rc == kErrStageRejected && owner->tx.r.error == rc &&
-               !owner->core.watchdogSeen && !owner->core.rep.fsr && !owner->core.rep.error && !owner->core.quarantineReason) {
+               !owner->core.watchdogSeen && !owner->core.rep.fsr && !owner->core.rep.error && !owner->core.coreFault) {
       rc = owner->tx.closeRejectedStage();
     } else if (stream::leaseRecoverable(rc,owner->tx.r.error,owner->tx.r.errorType,owner->error!=0,
-                 owner->core.watchdogSeen!=0,owner->core.rep.fsr,owner->core.rep.error!=0,owner->core.quarantineReason)) {
+                 owner->core.watchdogSeen!=0,owner->core.rep.fsr,owner->core.rep.error!=0,owner->core.coreFault)) {
       // IRIS-LEASE: one picture-level firmware error on a healthy core is not a quarantine. Run the
       // ordinary cancel + STOP/CLOSE shutdown in its non-failClosed form (the abortCleanup early return
       // must not fire for the recorded picture error), and return the lease to Idle like any healthy
@@ -2144,8 +2147,8 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
     }
     if (rc) {
       nativeSnapshot(*owner,false);
-      // A failed cold bring-up may already have entered quarantine.
-      if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
+      // The no-reopen latch (a failed session never bootstraps the core again); a core-global error is every session's.
+      owner->core.quarantine(rc);
       if (!owner->core.teardownRc) (void)owner->core.teardown(&owner->mem);
     }
     if (owner->prepared)

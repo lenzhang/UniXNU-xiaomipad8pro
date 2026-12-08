@@ -156,10 +156,11 @@ struct Resident {
     assert(owner.owns(sid) && !core.encoder && pendingDecode.empty() && !loans && !pictures);
     submits = 0;
     cancelled = false;
-    core.hevc = format.isHevc();
-    core.bitdepth = format.depth;
-    core.avcWidth = format.s.codedWidth;
-    core.avcHeight = format.s.codedHeight;
+    // The layout is built from this session's own selection (SessionMemory::selection), never a field of the core.
+    mem.selection.hevc = format.isHevc();
+    mem.selection.bitdepth = format.depth;
+    mem.selection.avcWidth = format.s.codedWidth;
+    mem.selection.avcHeight = format.s.codedHeight;
     remap();
     if (format.isHevc()) {
       assert(mem.layout.hevc && mem.layout.hevcGeometry.bitDepth == 10 && words != avcTable);

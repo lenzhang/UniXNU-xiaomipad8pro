@@ -31,6 +31,13 @@ struct SessionArena {
 };
 // A session's memory: its IOVA-placed buffer layout and the arena behind it, allocated together and retired together.
 struct SessionMemory {
+  // What the core's prepareLayout builds for the session (VideoBringup.h): the codec selection of its validated format.
+  // The session's own input, never a field of the core: two sessions prepare under the core-operation lock, each from its own.
+  struct Selection {
+    uint32_t avcWidth = 0, avcHeight = 0;   // the coded size; zero preserves the legacy qualification
+    bool hevc = false, vp9 = false, av1 = false;
+    uint32_t bitdepth = 8;
+  } selection;
   session::Layout layout;
   SessionArena arena;
 };
@@ -357,6 +364,10 @@ public:
   static bool peerMixed(...) { return false; }
   volatile uint8_t *sessionArena() const { return backing ? backing->arena : peerArena(o); }
   bool sessionMixedArena() const { return backing ? backing->mixed : peerMixed(o); }
+  // The owner of a fault address, as the core (Bringup) can tell it from its live arenas; a peer without the word logs none.
+  // A pointer, never the object: a host peer takes the trivial fallback, no non-trivial class through a variadic call.
+  template <class T> static auto faultArenaNote(T *owner, uint64_t far) -> decltype(owner->faultArenaNote(far)) { owner->faultArenaNote(far); }
+  static void faultArenaNote(const volatile void *, uint64_t) {}
   explicit SelfTest(Owner &owner, Layout &l) : o(owner), layout(l) {}
   Observation observation() const {
     Observation s; s.r=r;s.psc=psc;s.ledger=ledger;s.sid=sessionId;s.token=token;s.deadline=deadline;s.outputCount=outputCount;
@@ -1072,9 +1083,17 @@ public:
       if (failClosedCleanup) return rc;
     }
     const vsmmu::Fault fault = vsmmu::fault(o.plan, o.ops);
+    const uint32_t fresh = fault.fsr & vsmmu::kFsrFaults & ~o.rep.fsr;
     o.rep.fsr |= fault.fsr & vsmmu::kFsrFaults;
-    if (fault.fsr & vsmmu::kFsrFaults)
+    if (fault.fsr & vsmmu::kFsrFaults) {
+      // A context fault stays the core's (every live session fails on its next pump); the address says whose IOVA it was
+      // in, once, as evidence. A core with live-arena ranges knows (Bringup::faultArenaNote); a host peer has none.
+      if (fresh) {
+        o.hw.note("smmu: FAULT seen by session %08x: fsr %08x far %08x%08x fsynr0 %08x", sessionId, fault.fsr, fault.farHi, fault.farLo, fault.fsynr0);
+        faultArenaNote(&o, (uint64_t(fault.farHi) << 32) | fault.farLo);
+      }
       rc = fail(kErrFault);
+    }
     if (streaming) {
       ledger.ack = r.drainAck; ledger.last = r.last;
       // The consumer's own retire (releaseOutput) can be what makes a owed drop attributable; complete it

@@ -95,6 +95,13 @@ uint64_t armcpu_spi_count(uint32_t id) { CHECK(id==intid); return hw.entries; }
 uint64_t mach_absolute_time() { return hw.clock; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *ticks) { *ticks=ns; }
 void bump(volatile uint64_t &count) { __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED); }
+// The per-worker miss slots (video multi-session): one host worker, one thread identity; the core-op lock is never taken here.
+using thread_t = void *;
+thread_t current_thread() { static char self; return &self; }
+void *gNativeOpLock = nullptr;
+unsigned gNativeOpYield = 0;
+void IOLockLock(void *) {}
+void IOLockUnlock(void *) {}
 uint32_t bootArg(const char *name, uint32_t) { CHECK(!std::strcmp(name,"piano-video-irq")); return hw.enabled; }
 void IOSleep(uint32_t ms) { hw.polls.push_back(ms); hw.clock+=uint64_t(ms)*1000000; }
 void note(const char *fmt, ...) {
@@ -150,7 +157,7 @@ void addresses() {
   gHw.attachIrq();
   CHECK(hw.accesses==std::vector<Access>({{'R',mask,0x7f},{'W',mask,0x73},{'R',mask,0x73}}));
   CHECK(hw.log.find("intr-mask 0000007f -> 00000073")!=std::string::npos);
-  CHECK(gHw.irqLive());
+  CHECK(gHw.irqLive(gHw.missSlot()));
   hw.accesses.clear();
   hw.fire(4);
   CHECK(hw.accesses==std::vector<Access>({{'R',status,4},{'W',clear,1}}));
@@ -160,42 +167,41 @@ void fallback() {
   for (const auto page : {cpu,wrapper}) {
     reset(); hw.missing=page;
     gHw.attachIrq();
-    CHECK(!gHw.irqLive() && !hw.handler && hw.accesses.empty() && hw.outside==0);
+    CHECK(!gHw.irqLive(gHw.missSlot()) && !hw.handler && hw.accesses.empty() && hw.outside==0);
     CHECK(hw.log.find("the IRIS CPU_CS/WRAPPER pages do not map: the HFI waits poll")!=std::string::npos);
     pollSteps();
   }
   reset(); hw.enabled=false;
   gHw.attachIrq();
-  CHECK(!gHw.irqLive() && !hw.mapsRequested && hw.accesses.empty());
+  CHECK(!gHw.irqLive(gHw.missSlot()) && !hw.mapsRequested && hw.accesses.empty());
   pollSteps();
   reset(); hw.refuse=true;
   gHw.attachIrq();
-  CHECK(!gHw.irqLive() && !hw.handler && hw.outside==0);
+  CHECK(!gHw.irqLive(gHw.missSlot()) && !hw.handler && hw.outside==0);
   CHECK(hw.log.find("intr-mask 0000007f -> 0000007f")!=std::string::npos);
   pollSteps();
 }
 void deadLine() {
   reset(); gHw.attachIrq();
   for (unsigned i=0;i<40;++i) CHECK(!workerWait(false));  // a quiet guest, no HFI response due
-  CHECK(gHw.irqLive() && gHw.miss.total==0);
-  for (unsigned i=1;i<=3;++i) {
+  CHECK(gHw.irqLive(gHw.missSlot()) && gHw.missSlot().guard.total==0);
+  for (unsigned i=1;i<=3;++i) {  // three awaiting waits in a row, nothing waking them: the worker's own line dies
     auto start=hw.clock;
     CHECK(!workerWait());
-    CHECK(hw.clock-start==10000000 && gHw.miss.run==i);
-    if (i<3) {
-      const auto seen=piano_video_native_arm();
-      piano_video_native_wake();  // wire traffic alone cannot establish that the line is live
-      CHECK(step(piano_video_native_wait,seen,false));
-      CHECK(gHw.irqLive());
-    }
+    CHECK(hw.clock-start==10000000 && gHw.missSlot().guard.run==i);
   }
-  CHECK(!gHw.irqLive() && hw.log.find("3 HFI waits in a row ran out their budget")!=std::string::npos);
+  CHECK(!gHw.irqLive(gHw.missSlot()) && hw.log.find("3 HFI waits in a row ran out their budget")!=std::string::npos);
   pollSteps();
-  CHECK(gHw.miss.total==3);
+  CHECK(gHw.missSlot().guard.total==3);
+  reset(); gHw.attachIrq();
+  CHECK(!workerWait());
+  const auto seen=piano_video_native_arm();
+  piano_video_native_wake();  // wire traffic alone cannot establish that the line is live; the wake starts the run over
+  CHECK(step(piano_video_native_wait,seen,false) && gHw.irqLive(gHw.missSlot()) && gHw.missSlot().guard.run==0);
   reset(); gHw.attachIrq();
   CHECK(!workerWait() && !workerWait());
   hw.fire(4);  // a late response before the next arm breaks the previous miss run
-  CHECK(!workerWait() && gHw.irqLive() && gHw.miss.run==1);
+  CHECK(!workerWait() && gHw.irqLive(gHw.missSlot()) && gHw.missSlot().guard.run==1);
 }
 struct PumpPeer : Peer {
   struct : TestHw {
@@ -217,7 +223,7 @@ void service() {
     if (!woke || !ordered) break;
     hw.clock+=16666667;
   }
-  CHECK(gHw.irqLive() && hw.entries==60 && gHw.waiter.now()==60 && !hw.fullTimeouts && !gHw.line.strays);
+  CHECK(gHw.irqLive(gHw.missSlot()) && hw.entries==60 && gHw.waiter.now()==60 && !hw.fullTimeouts && !gHw.line.strays);
   for (const auto bits : {8u,12u}) {
     reset(); gHw.attachIrq();
     hw.accesses.clear();
@@ -234,11 +240,11 @@ void service() {
   }
   reset(); gHw.attachIrq();
   for (unsigned i=0;i<2000;++i) hw.fire(0);
-  CHECK(gHw.irqLive() && hw.distributorEnabled && gHw.waiter.now()==0);
+  CHECK(gHw.irqLive(gHw.missSlot()) && hw.distributorEnabled && gHw.waiter.now()==0);
   hw.accesses.clear();
   hw.fire(0);
   CHECK(hw.accesses==std::vector<Access>({{'R',status,0},{'W',pianoirq::kGicd+0x198,1u<<14}}));
-  CHECK(!hw.distributorEnabled && !gHw.irqLive() && gHw.line.strays==2001 && gHw.waiter.now()==1);
+  CHECK(!hw.distributorEnabled && !gHw.irqLive(gHw.missSlot()) && gHw.line.strays==2001 && gHw.waiter.now()==1);
   pollSteps();
 }
 }

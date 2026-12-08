@@ -56,10 +56,19 @@ void loadBootSetting() {
 '''
     + section(extra, 'int directHandler(', 'int directStateHandler(')
     + '''
+// The dispatcher the extracted prepare latch attaches the owner's tx to (video-multi b/2); the attach always succeeds here.
+struct NativeDispatcherStub {
+  template <class T> bool attach(unsigned, T &) { return true; }
+} gNativeDispatcher;
 unsigned prepare(unsigned width,unsigned height,[[maybe_unused]] bool webKit) {
   struct { struct { uint32_t width,height; } s; } config{{width,height}};
   [[maybe_unused]] const auto *format=&config;
-  struct { uint32_t directMode; } session{}, *owner=&session;
+  // The owner the extracted prepare latch names: the dispatcher attach (video-multi b/2) needs a tx, the slot and the
+  // registry it deletes back out of; the attach always succeeds here, so the refusal path never runs.
+  struct { uint32_t directMode; int tx; } session{}, *owner=&session;
+  unsigned slot=0;
+  struct { void *owner[16]={}; } gNative;
+  constexpr int kErrNoMemory=-15;
 ''' + section(native, '  owner->tx.accessUnit=nullptr;owner->tx.accessUnitBytes=0;\n', '  int rc=0;').split('\n', 1)[1]
     + publish_choice + '''
   return owner->directMode;

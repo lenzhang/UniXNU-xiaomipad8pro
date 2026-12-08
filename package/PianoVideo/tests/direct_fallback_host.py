@@ -82,6 +82,10 @@ template<class Hw> struct Bringup {
   vsmmu::Tables tables;
 };
 Bringup<KernelHw> gBringup;
+// The core-op lock and the response dispatcher the extracted owner/destructor and entry points name (video-multi b/1, b/2);
+// this model drives one session at a time, so the lock is trivial and every attach succeeds.
+struct NativeOp { NativeOp() {} ~NativeOp() {} };
+struct { template <class T> bool attach(unsigned, T &) { return true; } template <class T> void detach(T &) {} } gNativeDispatcher;
 namespace pianovideo {
 ''' + session_memory + '''
 namespace codec { struct Config {}; }

@@ -253,8 +253,9 @@ static void residentArenaTests()
   TestHw hw;
   Bringup<TestHw> core(hw);
   SessionMemory mem;   // each layout built below is this session's, mapped through the core's tables
-  core.avcWidth = 1920;
-  core.avcHeight = 1088;
+  // The decoder layout is built from the session's own selection (SessionMemory::selection); the encoder's stays the core's.
+  mem.selection.avcWidth = 1920;
+  mem.selection.avcHeight = 1088;
   std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), uc(vsmmu::kUcPages);
   std::vector<uint64_t> pages(188u * 1024 * 1024 / 4096);
   for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + i * 4096ull;
@@ -267,8 +268,8 @@ static void residentArenaTests()
       pages[i] = !kind ? kXnuDramBase + 0x10000000 + ((i * 7907u) % pages.size()) * 4096ull
                : i < lowPages ? testram::kRegion0Page + i * 4096ull : kXnuDramBase + 0x10000000 + (i - lowPages) * 4096ull;
     CHECK(vsmmu::build(tables, uc.data(), unsigned(uc.size()), kXnuDramBase + 0x3000000));
-    core.hevc = false;
-    core.bitdepth = 8;
+    mem.selection.hevc = false;
+    mem.selection.bitdepth = 8;
     core.encoder = bootEnabled("piano-video=6 piano-video-enc=0");
     CHECK(core.prepareLayout(mem) && !mem.layout.hevc && mem.layout.used > 10);
     CHECK(!mem.layout.find(9, 0) && hw.log.find("E1") == std::string::npos);
@@ -296,13 +297,13 @@ static void residentArenaTests()
       CHECK(session::unmapArena(tables, mem.layout.base, mem.layout.arenaBytes()));
 
       core.encoder = false;
-      core.hevc = true;
-      core.bitdepth = 10;
+      mem.selection.hevc = true;
+      mem.selection.bitdepth = 10;
       CHECK(core.prepareLayout(mem) && mem.layout.hevc && mem.layout.arenaBytes() == 188 * 1024 * 1024);
       CHECK(session::buildArena(tables, mem.layout, pages.data()));
       CHECK(session::unmapArena(tables, mem.layout.base, mem.layout.arenaBytes()));
-      core.hevc = false;
-      core.bitdepth = 8;
+      mem.selection.hevc = false;
+      mem.selection.bitdepth = 8;
       CHECK(core.prepareLayout(mem) && !mem.layout.find(9, 0));
       CHECK(session::buildArena(tables, mem.layout, pages.data()));
       CHECK(words == avcLeaves);
