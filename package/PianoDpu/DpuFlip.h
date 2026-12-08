@@ -449,7 +449,15 @@ class Flipper {
     if (!(total > kPanelHeight && a < total && b < total)) return fail(a, total);
     const unsigned phase = a >= b ? a - b : b - a;
     if (phase <= 12 || total - phase <= 12) return true;
-    return fail(b, a);
+    // The pair's counters advance one line every ~3.6 µs at 120 Hz, so one slow read pair (cpuidle
+    // and cpufreq ramps, DDR vote transitions, SMMU-MMIO back-pressure) can stretch the gap between
+    // these two reads past a few line times and tip the phase over the bound once. Like the
+    // counter-stability double-read in DpuPanel.h, re-read the pair and refuse only if the second
+    // sample is out of step too — the real lockstep bound is unchanged.
+    const unsigned a2 = intf(1, kIntfLineCount), b2 = intf(2, kIntfLineCount);
+    const unsigned phase2 = a2 >= b2 ? a2 - b2 : b2 - a2;
+    if (phase2 <= 12 || total - phase2 <= 12) return true;
+    return fail(b2, a2);
   }
 
   // ------------------------------------------------------------------------------------------------- program and latch

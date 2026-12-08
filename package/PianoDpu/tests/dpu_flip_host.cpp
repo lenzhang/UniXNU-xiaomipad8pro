@@ -206,6 +206,12 @@ struct DpuModel {
   std::vector<std::pair<uint64_t, uint32_t>> writes;
   uint32_t pendingFlush = 0, status = 0, en = 0, frameCount = 1000, rightFrameCount = 1000, mdssOther = 0;
   bool latchNever = false, rightStalled = false, rawLatch = true, underrunNext = false;
+  // The bonded pair's line counters as bondedDirect's phase test sees them: lineGap reports the slave
+  // counter this many lines further than its pinned value (a slow read pair caught it mid-advance);
+  // lineGapOnce inflates only the first read, so bondedDirect's re-read lands back in lockstep.
+  uint32_t lineGap = 0;
+  bool lineGapOnce = false;
+  unsigned lineGapReads = 0;
   uint64_t ignoredWrite = 0;
   unsigned flushWrites = 0;
   SmmuModel *smmu = nullptr;
@@ -220,6 +226,11 @@ struct DpuModel {
     if (pa == kMdss + kMdssIntrStatus) return ((status & en) ? kMdssIntrMdp : 0) | mdssOther;
     if (pa == kMdp + kIntfBase + kIntfStride + kIntfFrameCount) return frameCount;
     if (pa == kMdp + kIntfBase + 2 * kIntfStride + kIntfFrameCount) return rightFrameCount;
+    if (lineGap && pa == kMdp + kIntfBase + 2 * kIntfStride + kIntfLineCount &&
+        (!lineGapOnce || ++lineGapReads <= 1)) {
+      auto it = regs.find(pa);
+      return (it == regs.end() ? 0u : it->second) + lineGap;   // a slow read, the slave advanced
+    }
     auto it = regs.find(pa);
     return it == regs.end() ? 0 : it->second;
   }
@@ -2676,6 +2687,25 @@ static void testCursorRouteReasons()
     CHECK(!ok && why.check == c.check && why.side == c.side && why.stage == c.stage && why.read == c.read && why.expected == c.expected);
     CHECK(why.reason() == pianoDpuRouteReason(c.check, c.side, c.stage) && r.f.cursorRoute());
     ++reasons;
+  }
+  // One slow read pair of the counter registers must not refuse the route: the first sample fails the
+  // line-phase bound, bondedDirect re-reads the pair and the second sample lands in lockstep (it refuses
+  // only on two consecutive failing samples, the pattern DpuPanel.h's counter-stability double-read uses).
+  {
+    Rig s;
+    CHECK(readyCursor(s));
+    s.dpu.lineGap = 100; s.dpu.lineGapOnce = true;   // the first pair reads 100 lines apart, the re-read is clean
+    CHECK(s.f.cursorRoute(&why));
+    s.dpu.lineGap = 0; s.dpu.lineGapOnce = false;
+    CHECK(s.f.cursorRoute());
+  }
+  {
+    Rig s;
+    CHECK(readyCursor(s));
+    s.dpu.lineGap = 100;   // both samples of the pair out of step: the route refuses, named bond
+    CHECK(!s.f.cursorRoute(&why) && why.check == C::bond && why.read == 100 && why.expected == 0);
+    s.dpu.lineGap = 0;
+    CHECK(s.f.cursorRoute());
   }
   // Without its scaler on, a pipe's output size is the plan's to compare (the 1:1 check reads it first otherwise).
   {
