@@ -132,7 +132,7 @@ An inherited indexed buffer over a GPU-held range copies every record, a part a
 command through five topology streams: GravityMark's 559,240 commands recorded
 2,796,200 generated-command calls an execution, seven a frame, and Turnip's
 command streams for them filled the 4 GiB client window (pad1, part 7). Patches
-0075 to 0080 compact the range's records on the GPU: `SelectInheritedDraws`
+0075 to 0081 compact the range's records on the GPU: `SelectInheritedDraws`
 writes them densely, in command order, and their count, and the count kernel
 writes each part's count from it in the same interruption of the rendering. A
 part holds the most commands whose preprocess one stream answers at or under

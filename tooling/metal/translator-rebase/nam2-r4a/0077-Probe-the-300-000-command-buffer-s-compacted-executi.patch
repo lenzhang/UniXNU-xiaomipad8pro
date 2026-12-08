@@ -1,7 +1,7 @@
 From e60d051a0cc7deb6d1c427867150652218791318 Mon Sep 17 00:00:00 2001
 From: lenzhang <zwj8727@gmail.com>
 Date: Tue, 8 Dec 2026 12:43:23 +0800
-Subject: [PATCH 3/6] Probe the 300,000-command buffer's compacted execution
+Subject: [PATCH 3/7] Probe the 300,000-command buffer's compacted execution
 
 The icb-check probe's chunked buffer returns to 300,000 commands, which a part
 a command's 1.5 million executes had shrunk to 30,000: the GPU writes every

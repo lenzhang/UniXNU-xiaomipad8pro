@@ -1,7 +1,7 @@
 From 26df96f23e8fb9f877a6785373c791a785b45b26 Mon Sep 17 00:00:00 2001
 From: lenzhang <zwj8727@gmail.com>
 Date: Tue, 8 Dec 2026 12:40:03 +0800
-Subject: [PATCH 2/6] Test GravityMark's compacted shape: its calls, the
+Subject: [PATCH 2/7] Test GravityMark's compacted shape: its calls, the
  region, the selection
 
 The host test takes the inherited buffer's new shape at 1 KiB a sequence:

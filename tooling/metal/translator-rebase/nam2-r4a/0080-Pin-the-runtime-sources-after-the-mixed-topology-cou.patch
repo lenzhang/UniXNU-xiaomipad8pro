@@ -1,7 +1,7 @@
 From 609f92619fbe46df51a957a0e6dae1458ec03781 Mon Sep 17 00:00:00 2001
 From: lenzhang <zwj8727@gmail.com>
 Date: Tue, 8 Dec 2026 13:05:34 +0800
-Subject: [PATCH 6/6] Pin the runtime sources after the mixed-topology count
+Subject: [PATCH 6/7] Pin the runtime sources after the mixed-topology count
 
 The selection kernel's source moved with its count (the previous commit);
 the runtime version is 2603, where that commit bumped it, so validation pins
