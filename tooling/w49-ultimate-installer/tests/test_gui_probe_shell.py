@@ -105,7 +105,10 @@ elif name == "codesign":
 elif name == "log":
     assert args[:8] == ["show", "--style", "ndjson", "--no-pager", "--info", "--debug", "--start", "@1796325853"]
     assert args[8] == "--predicate" and "processIdentifier == 172" in args[9]
-    print('{"count":0,"finished":1}')
+    events = json.loads(os.getenv("GUI_TEST_LOG_EVENTS", "[]"))
+    for event in events:
+        print(json.dumps(event))
+    print(json.dumps({"count": len(events), "finished": 1}))
 else:
     raise AssertionError(name)
 '''
@@ -236,6 +239,26 @@ class GuiProbeShellTests(unittest.TestCase):
         self.install.ws_report_baseline = None
         self.install.load_ws_report_baseline()
         self.assertEqual(self.install.ws_report_baseline, {old})
+
+    def test_r5u9u_k2_metal_check_ignores_another_boots_log_events_with_the_same_pid(self):
+        # 20261209-044347-pad1-on8ma2wl boot 2: the early clock started at the same wrong calendar as earlier boots,
+        # so `log show --start` returned WindowServer PID 168's "Metal device initially absent" from boot 68066A3E.
+        ws, _ = sample_windowserver(self.install, self.log, monotonic() + 5, self.boot)
+        metal = self.root / "Cryptex binary"
+        metal.write_bytes(b"test Cryptex binary")
+        absent = {"eventMessage": "Metal device initially absent.", "processID": 172}
+        self.install.env["GUI_TEST_LOG_EVENTS"] = json.dumps([
+            dict(absent, bootUUID="68066A3E-9975-4CA9-849D-621BB21F8A88"),
+            dict(absent, eventMessage="No suitable Metal devices present after 30 seconds.",
+                 bootUUID="68066A3E-9975-4CA9-849D-621BB21F8A88")])
+        with patch("pad_gui_alive.CRYPTEX_METAL", str(metal)):
+            self.assertEqual(verify_metal(self.install, self.log, monotonic() + 15, self.boot, ws, {CDHASH}), CDHASH)
+            self.install.env["GUI_TEST_LOG_EVENTS"] = json.dumps([dict(absent, bootUUID=SESSION.lower())])
+            with self.assertRaisesRegex(GuiDead, "logged Metal device initially absent"):
+                verify_metal(self.install, self.log, monotonic() + 15, self.boot, ws, {CDHASH})
+            self.install.env["GUI_TEST_LOG_EVENTS"] = json.dumps([absent])  # no boot UUID: still counts
+            with self.assertRaisesRegex(GuiDead, "logged Metal device initially absent"):
+                verify_metal(self.install, self.log, monotonic() + 15, self.boot, ws, {CDHASH})
 
 
 if __name__ == "__main__":

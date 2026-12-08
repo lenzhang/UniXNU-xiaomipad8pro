@@ -373,6 +373,11 @@ def verify_metal(run, log, deadline, boot, ws, cache):
         if not events or events[-1] != {"count": len(events) - 1, "finished": 1}:
             raise ValueError
         for event in events[:-1]:
+            # The log window starts at WindowServer's start on the pad clock. Boots whose early clock starts at the
+            # same wrong calendar overlap, and WindowServer often has the same PID: keep only this boot's events.
+            other = event.get("bootUUID")
+            if other and other.casefold() != boot.session.casefold():
+                continue
             message = event["eventMessage"]
             for phrase in METAL_ERRORS:
                 if phrase.casefold() in message.casefold():
