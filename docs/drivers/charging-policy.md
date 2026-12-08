@@ -1407,21 +1407,35 @@ or the Type-C current, in the strict buck profile with `piano-power-hv-caps=1`):
 cold, the firmware's 4400 whenever its guards fail, as at 9 V. Host: `policy_host.cpp usb_fallback_float`,
 `charge_parity_host.cpp usbFiveVoltFloat`, `fastcharge_host.cpp usbFiveVoltFloat`. Not yet run on a tablet.
 
+**2026-12-08, the skin latch off the plain 5 V float.** After that change pad2 sat at **89 % "not charging"** on the same
+kind of source (`buck-fast: path=USB 5 V ... icl=2200 fv=4400 fallback=1`, `icl_why` RP, packs 43 °C, `hot=0`,
+`desired=1`): the one term of the rule with no readable field was `!s->pps_skin_hot`, the PPS pump's latch (set at a
+44.0 °C virtual skin, released only below 42.0 °C), held in that band after a GPU run. xiaomi_mca.c's float selection
+has no skin or board term at all (the cells' own temperatures: 4480 up to 48 °C, 4060 from 48, 4500 cold), so the USB
+5 V branch no longer requires it; the 9 V / PPS session keeps the latch (`strict_hv` withdraws it to 5 V while it
+holds, so there the line reads `fallback=2`), and every current cap, the board holds and the warm/cold rows stand. The
+same change adds `fv_why=<NAME>` after `fv=` on the `buck-fast` line: `plan_fv` reads its own predicate term by term and
+records the first false one (`PIANO_CHG_FV_WHY_*`: `FULL` when the stock float is the target; `NORMAL_FULL`,
+`NO_PD_BUCK`, `NO_CHARGE`, `NOT_5V_OR_9V`, `ICL_WHY` for a board hold, the guards `CONTRACT_TRANSITION` to `TERM_HOT`,
+`SKIN_HOT` on the 9 V path only; `FULL_PATH` / `WARM_FLOAT` / `COLD_FLOAT` when a later branch sets the float). Host:
+the three suites above, each with pad2's shape (the skin latched at 44.0 °C and held at 43.0 °C, packs 43 °C: 4480,
+`fv_why=FULL`, the input limit unchanged). Not yet run on a tablet: the read expected on pad2 is `fv=4480 fv_why=FULL`.
+
 Ubuntu column: `linux-sm8750-piano/drivers/power/supply/xiaomi_mca.c` (the pinned port driver), ours:
-`package/PianoPower/ChargePolicy.c` (`.h` where marked). Line numbers as of this change.
+`package/PianoPower/ChargePolicy.c` (`.h` where marked). Line numbers as of the 2026-12-08 change.
 
 | Step | Ubuntu `xiaomi_mca.c` | Ours `ChargePolicy.c` | Verdict |
 |---|---|---|---|
-| Option and default | `full_charge = true` (`:322`, needs `charge_policy`); the constants `:313-320` | the full float under `strict_contract && hv_caps && hv` (`piano_charge_pd_buck`, ChargePolicy.h:160; all three default on in the daily profile); the non-strict `full_charge` opt-in is its own path (`:1772`, ChargePolicy.h:102) | same in the daily profile |
-| Normal float target | `xiaomi_mca_cell_fv` `:2771-2778` → `MCA_TERM_FULL_MV` 4480 (`:314`) | `PIANO_CHG_FV_FULL` 4480 (ChargePolicy.h:94) at `:1771` | same |
-| Where it applies | `xiaomi_mca_full_charge_poll` `:3037-3099`, from the work loop `:5619` with no type or bus condition: every source class at 5 V and 9 V | PD 9 V: `:1766-1768` (the 9 V row + a validated contract); USB 5 V without PD since 2026-12-07: `:1761-1764` (the class row or the Type-C current, 4-6 V bus) | **different**: a PD source sitting at 5 V and a QC session keep 4400 — `hv_float_matches` `:1263-1273` gates the 9 V request on the firmware's float, QC keeps its own rows |
-| Firmware default, option off | `MCA_TERM_DEFAULT_MV` 4400 (`:313`); option off → `xiaomi_mca_restore_term_volt` `:2981-2993` (`:3047-3049`) | 4400 (ChargePolicy.h:93); the restore `:1775-1778` when the float was written or reads 4480 after HV | same value; ours restores whenever its rule does not hold, Ubuntu only with the option off |
-| Hot float | `term_hot` → `MCA_TERM_HOT_MV` 4060 (`:2773-2774`, `:318`); written `+30` = 4090 (`:2788`), reported 4060 (`:6307`); entered ≥ 48 °C, left < 46 (`:319-320`, `:3073-3075`) | 4060 (ChargePolicy.h:95) at `:1773`, written and read back; 48 / 46 at `:1874-1875` | same thresholds; **different** written value: ours 4060, 30 mV lower |
-| Cold float | `MCA_TERM_COLD_MV` 4500 (`:301`); `cold_fv` once every sensor is ≤ 16 °C, left at 18 (`:2663-2664`); `:2777-2778` | 4500 (ChargePolicy.h:88) at `:1774` with `stock_table`; `:1865-1867` | same |
-| Gauge reading missing | the last accepted voltage stands (`:310`); a transport error retains every vote (`:3056-3072`); three misses → 4400 (4090 hot) + ITERM 100 (`:4019`, `:4028-4029`, `:4037-4040`) | the rule needs `gauge_fresh` (`:1770`): 4400 at the first missed reading (`:1775-1778`); charging held from the second (`stale_soc_stop`) | **different**: ours lowers the float at once (more conservative) |
-| Temperature missing | no temperature is never a vote; a surviving hot sensor still holds (`:3056-3072`) | `t->valid` required (`:1770`): without a temperature never 4480, 4400 if it was written | **different**: Ubuntu keeps its last accepted float, ours the firmware's |
-| Board thermistors | none in the float selection: only the cells' own temperatures decide (`xiaomi_mca_gauges`, `:3051`); the die derate `:4344-4353` acts on the pump's bus current | only the class row / Type-C current qualify (`:1764`): a connector or charger hold restores 4400, as at 9 V | **missing on Ubuntu** (ours more conservative) |
+| Option and default | `full_charge = true` (`:322`, needs `charge_policy`); the constants `:313-320` | the full float under `strict_contract && hv_caps && hv` (`piano_charge_pd_buck`, ChargePolicy.h:160; all three default on in the daily profile); the non-strict `full_charge` opt-in is its own path (`:1790-1792`, ChargePolicy.h:102) | same in the daily profile |
+| Normal float target | `xiaomi_mca_cell_fv` `:2771-2778` → `MCA_TERM_FULL_MV` 4480 (`:314`) | `PIANO_CHG_FV_FULL` 4480 (ChargePolicy.h:94) at `:1789` | same |
+| Where it applies | `xiaomi_mca_full_charge_poll` `:3037-3099`, from the work loop `:5619` with no type or bus condition: every source class at 5 V and 9 V | PD 9 V: `:1770-1772` (the 9 V row + a validated contract); USB 5 V without PD since 2026-12-07: `:1766-1769` (the class row or the Type-C current, 4-6 V bus) | **different**: a PD source sitting at 5 V and a QC session keep 4400 — `hv_float_matches` `:1263-1273` gates the 9 V request on the firmware's float, QC keeps its own rows |
+| Firmware default, option off | `MCA_TERM_DEFAULT_MV` 4400 (`:313`); option off → `xiaomi_mca_restore_term_volt` `:2981-2993` (`:3047-3049`) | 4400 (ChargePolicy.h:93); the restore `:1799-1802` when the float was written or reads 4480 after HV | same value; ours restores whenever its rule does not hold, Ubuntu only with the option off |
+| Hot float | `term_hot` → `MCA_TERM_HOT_MV` 4060 (`:2773-2774`, `:318`); written `+30` = 4090 (`:2788`), reported 4060 (`:6307`); entered ≥ 48 °C, left < 46 (`:319-320`, `:3073-3075`) | 4060 (ChargePolicy.h:95) at `:1793-1795`, written and read back; 48 / 46 at `:1899-1900` | same thresholds; **different** written value: ours 4060, 30 mV lower |
+| Cold float | `MCA_TERM_COLD_MV` 4500 (`:301`); `cold_fv` once every sensor is ≤ 16 °C, left at 18 (`:2663-2664`); `:2777-2778` | 4500 (ChargePolicy.h:88) at `:1796-1798` with `stock_table`; `:1890-1892` | same |
+| Gauge reading missing | the last accepted voltage stands (`:310`); a transport error retains every vote (`:3056-3072`); three misses → 4400 (4090 hot) + ITERM 100 (`:4019`, `:4028-4029`, `:4037-4040`) | the rule needs `gauge_fresh` (`:1785`): 4400 at the first missed reading (`:1799-1802`); charging held from the second (`stale_soc_stop`) | **different**: ours lowers the float at once (more conservative) |
+| Temperature missing | no temperature is never a vote; a surviving hot sensor still holds (`:3056-3072`) | `t->valid` required (`:1786`): without a temperature never 4480, 4400 if it was written | **different**: Ubuntu keeps its last accepted float, ours the firmware's |
+| Board thermistors | none in the float selection: only the cells' own temperatures decide (`xiaomi_mca_gauges`, `:3051`); the die derate `:4344-4353` acts on the pump's bus current | only the class row / Type-C current qualify (`:1769`): a connector or charger hold restores 4400, as at 9 V | **missing on Ubuntu** (ours more conservative) |
 | CV trim near full | `fv - buck_cv_steps * 5` (`:2789`) | `full_fv` `:1258-1261`, the cp-full branch `:1744-1752` | same steps; off on this image (cp compiled off) |
 | ITERM | `xiaomi_mca_pmic_iterm` `:2745-2750`: 100 (`:316`), 246 with the option | 100 / 246 (`:17-18`); written only under `cp_full` (`:406-408`, `:1746-1747`) | same values; **different** on this image: ours never writes ITERM, the firmware's own stands |
-| Hot and cold charge stops | 55 / −9 °C, release 53 / −7 (`:3999-4002`, `:4009-4012`) | `:1854-1860` with `stock_table` | same |
-| Restart margin | none (status 5 reasserts at ≤ 97 % raw SOC, [Android comparison](charging-android-parity.md)) | 30 mV below the float in force (`:94`, `fv_in_force` `:2118-2121`, `:2174`) | **missing on Ubuntu** (the port's restart); at 4371 mV it re-arms under 4480 (109 mV) and never did under 4400 (29 mV) |
+| Hot and cold charge stops | 55 / −9 °C, release 53 / −7 (`:3999-4002`, `:4009-4012`) | `:1879-1885` with `stock_table` | same |
+| Restart margin | none (status 5 reasserts at ≤ 97 % raw SOC, [Android comparison](charging-android-parity.md)) | 30 mV below the float in force (`:94`, `fv_in_force` `:2143-2146`, `:2199`) | **missing on Ubuntu** (the port's restart); at 4371 mV it re-arms under 4480 (109 mV) and never did under 4400 (29 mV) |
