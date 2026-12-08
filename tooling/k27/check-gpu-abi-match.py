@@ -3,7 +3,7 @@
 
 The KG-d1 image (2026-12-08) paired the memory line's KC (NativeAdrenoABI.h v3: BoSetPurgeable) with the installed r5u9p NativeAdrenoMetal
 bundle, whose Turnip KMD accepts only v2 (`cmp w8,#2` after Query in dw_open_connection). Every Metal open was granted and closed
-at once, WindowServer found no device and aborted (private/host-checks/20261207-memory/REA-kgd1-ws-metal.md). This check reads both
+at once, WindowServer found no device and aborted (the KG-d1 review note). This check reads both
 sides from the finished binaries and refuses a pair that does not agree, so no image of such a pair can be built again.
 
 What it reads
