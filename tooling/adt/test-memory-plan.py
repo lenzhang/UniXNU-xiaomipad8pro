@@ -7,7 +7,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ram_profiles
-from memory_plan import MemoryPlan, ranges, TAKEN_AS_BUILT, TAKEN_AS_L1, TAKEN_NOT, OUT_OF_RESOURCES
+from memory_plan import (MemoryPlan, ranges, TAKEN_AS_BUILT, TAKEN_AS_L1, TAKEN_NOT, OUT_OF_RESOURCES,
+                         PIL_MPSS, PIL_ADSP, PIL_DMA, PIL_ADOPTED, ADSP_STOPPED, ADSP_RUNNING, ADSP_UNKNOWN)
 
 MiB = 1 << 20
 GiB = 1 << 30
@@ -54,7 +55,7 @@ class Fdt:
         self.prop('#address-cells', struct.pack('>I', 2))
         self.prop('#size-cells', struct.pack('>I', 2))
 
-    def build(self, banks, grants, held=(), memreserve=(), ddr=True):
+    def build(self, banks, grants, held=(), memreserve=(), ddr=True, nodes=()):
         self.begin('')
         self.cells()
         if ddr:
@@ -71,6 +72,12 @@ class Fdt:
         for i, (base, size) in enumerate(held):
             self.begin(f'held-{i}@{base:x}')
             self.prop('reg', struct.pack('>QQ', base, size))
+            self.end()
+        for name, base, size, status in nodes:      # named reserved-memory children, with an optional status string
+            self.begin(name)
+            self.prop('reg', struct.pack('>QQ', base, size))
+            if status is not None:
+                self.prop('status', status.encode() + b'\0')
             self.end()
         self.end()
         self.end()
@@ -283,6 +290,126 @@ class MemoryPlanFixtures(unittest.TestCase):
         final = [(0x89e00000 + i * 2 * PAGE, PAGE, 7) for i in range(129)]
         self.assertFalse(self.mp.finalize(p, final, []))
         self.assertEqual((p.outside_count, p.kept_count, p.outside_bytes), (0, 0, 0))
+
+
+MPSS = (0x8ba00000, 0xf600000)                 # the DT's mpss node: reg 0x8ba00000 + 0xf600000, status "disabled", no-map
+PIL_MODEM = (0x89e00000, 0x9b000000)           # the two spans the adoption may add (the FD row's modem span and pil-tail)
+PIL_TAIL = (0x9ee00000, 0xa3400000)
+PIL_PAGES = (PIL_MODEM[1] - PIL_MODEM[0] + PIL_TAIL[1] - PIL_TAIL[0]) // PAGE
+
+
+class PilAdoptionFixtures(unittest.TestCase):
+    """The REA-mem-pil-344 change: the FD's PIL_Reserved row is non-runtime EfiReservedMemoryType, so the modem span and the
+    pil-tail were refused. MemoryPlanFinalizePil adopts them (88064 pages = 344 MiB) only when all of (a) the HOB FDT's mpss node
+    says status = "disabled", (b) the bounded ADSP read says stopped, (c) the inherited-DMA list is known hold; every other
+    state is today's result, field for field. The node zone, the 1 MiB at the row's end and ramoops/Demura are never adopted."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mp = MemoryPlan()
+
+    def plan(self, status='disabled', name='mpss@8ba00000', reg=MPSS):
+        banks, grants = sku('16g')
+        fdt = Fdt().build(banks, grants, HELD, nodes=[(name, reg[0], reg[1], status)])
+        return self.mp.build(fdt, FDT_PA, conventional(banks), 120 * MiB)
+
+    def final_map(self):
+        banks, _ = sku('16g')
+        final = [(0x80000000, PIL_MODEM[0] - 0x80000000, 7),
+                 (PIL_MODEM[0], 0xa3500000 - PIL_MODEM[0], 0, 0x400),         # the FD row, whole: node zone and remainder inside it
+                 (0xa3500000, 0xc0000000 - 0xa3500000, 7)]
+        return final + [(base, size, 7) for base, size in banks if base != 0x80000000]
+
+    def outside(self, p):
+        return ranges(p, 'outside')
+
+    def test_status_disabled_mpss_is_released_by_the_build_only_when_disabled(self):
+        held = self.plan(status='okay')
+        none = self.plan(status=None)
+        other = self.plan(name='modem@8ba00000')
+        released = self.plan()
+        for p in (held, none, other):
+            self.assertEqual((p.level, p.pil_mpss_count), (0, 0))
+            self.assertFalse(any(b < MPSS[0] + MPSS[1] and b + s > MPSS[0] for b, s in ranges(p, 'low')), 'mpss stays held')
+        self.assertEqual(ranges(held, 'low'), ranges(none, 'low'))
+        self.assertEqual(ranges(held, 'low'), ranges(other, 'low'))
+        self.assertEqual((released.level, released.pil_mpss_count), (0, 1))
+        self.assertIn((0x89d80000, PIL_MODEM[1] - 0x89d80000), ranges(released, 'low'))   # the modem span, whole
+        self.assertEqual(released.outside_bytes - held.outside_bytes, MPSS[1])
+
+    def test_a_disabled_mpss_outside_the_modem_span_stays_held(self):
+        for reg in ((0x9b000000, 0x80000), (0x8ba00000, 0x20000000), (0x8000000, 0x1000)):
+            with self.subTest(reg=hex(reg[0])):
+                p = self.plan(reg=reg)
+                self.assertEqual(p.pil_mpss_count, 0)
+
+    def test_three_gates_adopt_88064_pages(self):
+        base = self.plan()
+        today = self.plan(status='okay')
+        self.assertTrue(self.mp.finalize(today, self.final_map(), []))
+        self.assertTrue(self.mp.finalize(base, self.final_map(), [], ADSP_STOPPED))
+        self.assertEqual((base.pil_pages, base.pil_gate), (PIL_PAGES, PIL_MPSS | PIL_ADSP | PIL_DMA | PIL_ADOPTED))
+        self.assertEqual(PIL_PAGES, 88064)
+        self.assertEqual(base.outside_bytes - today.outside_bytes, 88064 * PAGE)
+        self.assertEqual(base.outside_bytes - today.outside_bytes, 344 * MiB)
+        spans = [(a, b) for a, b in ((PIL_MODEM[0], PIL_MODEM[1]), (PIL_TAIL[0], PIL_TAIL[1]))]
+        for a, b in spans:
+            self.assertTrue(any(base_ <= a and b <= base_ + size for base_, size in self.outside(base)), f'{a:#x}..{b:#x} adopted whole')
+        for a, b in ((0x9b000000, 0x9ee00000), (0xa3400000, 0xa7000000)):     # the node zone; the remainder, ramoops and Demura
+            self.assertFalse(any(base_ < b and base_ + size > a for base_, size in self.outside(base)), f'{a:#x}..{b:#x} stays out')
+        # Today's outside runs are inside the adopted ones: nothing was lost.
+        for a, size in self.outside(today):
+            self.assertTrue(any(b <= a and a + size <= b + s for b, s in self.outside(base)))
+
+    def test_known_positive_refusals_are_todays_result(self):
+        today = self.plan(status='okay')
+        self.assertTrue(self.mp.finalize(today, self.final_map(), []))
+        for name, adsp, dma in (('ADSP running', ADSP_RUNNING, []), ('ADSP unknown or timed out', ADSP_UNKNOWN, []),
+                                ('DMA list unknown', ADSP_STOPPED, None), ('no ADSP read', None, [])):
+            with self.subTest(name):
+                p = self.plan()
+                self.assertTrue(self.mp.finalize(p, self.final_map(), dma, adsp))
+                self.assertEqual(ranges(p, 'outside'), ranges(today, 'outside') if dma is not None else ranges(p, 'outside'))
+                self.assertEqual(p.pil_pages, 0)
+                self.assertFalse(p.pil_gate & PIL_ADOPTED)
+                if dma is not None:
+                    self.assertEqual((p.outside_bytes, p.kept_count), (today.outside_bytes, today.kept_count))
+        # mpss okay: unchanged whatever the ADSP says.
+        for adsp in (ADSP_STOPPED, ADSP_RUNNING, ADSP_UNKNOWN):
+            p = self.plan(status='okay')
+            self.assertTrue(self.mp.finalize(p, self.final_map(), [], adsp))
+            self.assertEqual((ranges(p, 'outside'), p.pil_pages, p.pil_gate & (PIL_MPSS | PIL_ADOPTED)),
+                             (ranges(today, 'outside'), 0, 0))
+        # The unknown-DMA fail-closed heap hole is today's too: no heap run, and no PIL page either.
+        p = self.plan()
+        self.assertTrue(self.mp.finalize(p, self.final_map(), None, ADSP_STOPPED))
+        self.assertEqual(p.pil_pages, 0)
+        for base, size in ranges(p, 'outside'):
+            self.assertFalse(base < 0xd8000000 and base + size > 0xbd930000, 'unknown-DMA heap adopted')
+            self.assertFalse(base < PIL_MODEM[1] and base + size > PIL_MODEM[0] + 0x1000000 and base >= PIL_MODEM[0], 'PIL page adopted')
+
+    def test_a_runtime_reserved_pil_page_is_never_adopted(self):
+        final = self.final_map()
+        final[1:2] = [(PIL_MODEM[0], 0x1000, 0, 0x400 | RUNTIME), (PIL_MODEM[0] + 0x1000, 0xa3500000 - PIL_MODEM[0] - 0x1000, 0, 0x400)]
+        p = self.plan()
+        self.assertTrue(self.mp.finalize(p, final, [], ADSP_STOPPED))
+        self.assertEqual(p.pil_pages, PIL_PAGES - 1)
+        self.assertFalse(any(b < PIL_MODEM[0] + 0x1000 and b + s > PIL_MODEM[0] for b, s in ranges(p, 'outside')))
+
+    def test_a_dma_page_inside_a_span_is_kept_and_not_counted(self):
+        p = self.plan()
+        self.assertTrue(self.mp.finalize(p, self.final_map(), [(0xa0000800, 0x1000)], ADSP_STOPPED))
+        self.assertEqual(p.pil_pages, PIL_PAGES - 2)
+        self.assertEqual(ranges(p, 'kept'), [(0xa0000000, 0x2000)])
+
+    def test_the_placeholders_carry_only_what_the_outside_runs_say(self):
+        p = self.plan()
+        self.assertTrue(self.mp.finalize(p, self.final_map(), [], ADSP_STOPPED))
+        banks, excluded, outside, kept, summary = self.mp.encode(p)
+        self.assertEqual(struct.unpack_from('<I', summary, 16)[0], p.outside_count)
+        self.assertEqual(struct.unpack_from('<Q', summary, 56)[0], p.outside_bytes)
+        for i, (base, size) in enumerate(ranges(p, 'outside')):
+            self.assertEqual(struct.unpack_from('<QQ', outside, 16 * i), (base, size))
 
 
 L0_RUNS = [(0x880000000, 0x8af6fd000 - 0x880000000), (0x8b0000000, 0x8b5500000 - 0x8b0000000),

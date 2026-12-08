@@ -47,7 +47,12 @@ class Plan(ctypes.Structure):
                [(name, ctypes.c_uint) for name in
                 ('level', 'reason', 'bank_count', 'excluded_count', 'low_count', 'outside_count', 'kept_count', 'high_count')] + \
                [('banks', Range * 16), ('excluded', Range * 16), ('low', Range * 128), ('outside', Range * 128),
-                ('kept', Range * 16), ('high', Range * 17)]
+                ('kept', Range * 16), ('high', Range * 17), ('pil_mpss', Range * 2), ('pil_mpss_count', ctypes.c_uint),
+                ('pil_gate', ctypes.c_uint), ('pil_pages', ctypes.c_uint64)]
+
+# The PIL adoption's gates (plan.pil_gate bits) and the ADSP-state verdicts MemoryPlanFinalizePil takes.
+PIL_MPSS, PIL_ADSP, PIL_DMA, PIL_ADOPTED = 1, 2, 4, 8
+ADSP_STOPPED, ADSP_RUNNING, ADSP_UNKNOWN = 0, 1, 2
 
 
 TAKE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))
@@ -79,6 +84,10 @@ void mp_build(MEMORY_PLAN *plan, const unsigned char *fdt, MEMORY_PLAN_U64 fdt_b
 int mp_finalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
                 const MEMORY_PLAN_RANGE *dma, int dma_count) {
   return MemoryPlanFinalize(plan, map, count, dma, dma_count);
+}
+int mp_finalize_pil(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
+                    const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp) {
+  return MemoryPlanFinalizePil(plan, map, count, dma, dma_count, adsp);
 }
 unsigned int mp_take(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, MEMORY_PLAN_U64 offset,
                      MEMORY_PLAN_ALLOC *alloc, unsigned int *held, unsigned int *refused,
@@ -114,6 +123,9 @@ void mp_encode(const MEMORY_PLAN *plan, unsigned char *banks, unsigned char *exc
         self.lib.mp_finalize.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
                                          ctypes.POINTER(Range), ctypes.c_int]
         self.lib.mp_finalize.restype = ctypes.c_int
+        self.lib.mp_finalize_pil.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
+                                             ctypes.POINTER(Range), ctypes.c_int, ctypes.c_uint]
+        self.lib.mp_finalize_pil.restype = ctypes.c_int
         self.lib.mp_take.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint, ctypes.c_uint64,
                                      ctypes.POINTER(Alloc), ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
                                      ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
@@ -137,14 +149,18 @@ void mp_encode(const MEMORY_PLAN *plan, unsigned char *banks, unsigned char *exc
                           descriptors, len(descriptors), used, kernel_offset)
         return plan
 
-    def finalize(self, plan, efi, dma=None):
+    def finalize(self, plan, efi, dma=None, adsp=None):
+        """Phase B. adsp None = no ADSP read (MemoryPlanFinalize: the PIL spans stay out); ADSP_STOPPED / ADSP_RUNNING /
+        ADSP_UNKNOWN = the verdict MemoryPlanFinalizePil takes (the spans are adopted only with all three gates)."""
         descriptors = self.efi(efi)
         if dma is None:
             records, count = None, -1
         else:
             records = (Range * len(dma))(*(Range(base, size) for base, size in dma))
             count = len(dma)
-        return self.lib.mp_finalize(ctypes.byref(plan), descriptors, len(descriptors), records, count)
+        if adsp is None:
+            return self.lib.mp_finalize(ctypes.byref(plan), descriptors, len(descriptors), records, count)
+        return self.lib.mp_finalize_pil(ctypes.byref(plan), descriptors, len(descriptors), records, count, adsp)
 
     def take(self, plan, efi, refuse=(), kernel_offset=0):
         """Phase A through a firmware that refuses every run whose base is in `refuse` (EFI_OUT_OF_RESOURCES).
