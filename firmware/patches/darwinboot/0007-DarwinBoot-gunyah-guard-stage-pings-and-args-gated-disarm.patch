@@ -1,6 +1,6 @@
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -14,6 +14,7 @@
+@@ -15,6 +15,7 @@
  #include <Protocol/GraphicsOutput.h>
  #include <Protocol/SimpleFileSystem.h>
  #include "BootArgs.h"
@@ -8,7 +8,7 @@
  #include "PrelinkXml.h"
  #include "BootVideo.h"
  #include "PackedRamdisk.h"
-@@ -861,6 +862,7 @@ Boot (
+@@ -1014,6 +1015,7 @@ Boot (
        goto Fail;
      }
    }
@@ -16,7 +16,7 @@
    Length = StrSize (Request->KernelPath);
    TreePath = AllocatePool (Length + 11 * sizeof (CHAR16));
    if (TreePath == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Fail; }
-@@ -885,6 +887,7 @@ Boot (
+@@ -1038,6 +1040,7 @@ Boot (
    }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
@@ -24,23 +24,23 @@
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
    if (Request->Ramdisk != NULL) {
      if ((RamdiskOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + RamdiskOffset) != 0) ||
-@@ -948,6 +951,7 @@ Boot (
-   if (EFI_ERROR (Status)) { goto Fail; }
-   Status = AllocateWindow (&Kernel, &WindowSize, &Address);
-   if (EFI_ERROR (Status)) { goto Fail; }
+@@ -1130,6 +1133,7 @@ Boot (
+     Status = AllocateWindowLegacy (&Kernel, &WindowSize, &Address);
+     if (EFI_ERROR (Status)) { goto Fail; }
+   }
 +  PianoGhWdtPing ();   // stage: the kernel window is allocated
-   // With a placeholder, reserve whole region1 slabs for GPU and qualify the region0 allow-list.
-   if (ExtraOffset != MAX_UINTN) {
-     unsigned Dropped = 0;
-@@ -1032,6 +1036,7 @@ Boot (
-     CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - Kernel.Base),
+   ArgsAddress = ALIGN_VALUE (Address + Kernel.End - VirtualBase, SIZE_16KB);
+   TreeAddress = ArgsAddress + EFI_PAGE_SIZE;
+   RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, EFI_PAGE_SIZE);
+@@ -1147,6 +1151,7 @@ Boot (
+     CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - VirtualBase),
               (UINT8 *)Image + Kernel.Segments[Index].FileOffset, (UINTN)Kernel.Segments[Index].FileSize);
    }
 +  PianoGhWdtPing ();   // stage: the kernel segments are placed
    Args = (DARWIN_BOOT_ARGS *)(UINTN)ArgsAddress;
    Args->Revision = 2;
    Args->Version = 2;
-@@ -1052,6 +1057,7 @@ Boot (
+@@ -1166,6 +1171,7 @@ Boot (
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RamdiskOffset), RamdiskAddress);
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RamdiskOffset + 8), KeepPacked ? Request->RamdiskSize : RamdiskBytes);
    }
@@ -48,7 +48,7 @@
    if (TrustCaches != NULL) {
      CopyMem ((VOID *)(UINTN)TrustCacheAddress, TrustCaches, TrustCacheSize);
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + TrustCacheOffset), TrustCacheAddress);
-@@ -1070,6 +1076,7 @@ Boot (
+@@ -1184,6 +1190,7 @@ Boot (
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + PolicyOffset + 8), PolicySize);
      FreePool (Policies); Policies = NULL;
    }
@@ -56,7 +56,7 @@
    FreePool (Image); Image = NULL;
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
-@@ -1108,6 +1115,13 @@ Boot (
+@@ -1222,6 +1229,13 @@ Boot (
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
    DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
    DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));

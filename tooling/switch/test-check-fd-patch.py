@@ -25,7 +25,9 @@ EXTRA_RAM = b'piano-extra-ram\0'
 AUDIT = b'piano-efi-map-audit\0'
 # what the plain --fd checks ask of every FD: the five menu actions, the RAM payload precedence and the extended window
 PLAIN = b''.join([*(f'action: {action}\0'.encode() for action in check_fd_patch.ACTIONS), b'config: volume %s',
-                  'taken (largest run)'.encode('utf-16le')])
+                  'taken (largest run)'.encode('utf-16le'),
+                  # the pre-XNU guard's arm lines (pianoPkg 0009), asked of every FD
+                  'piano-guard: Gunyah watchdog'.encode('utf-16le'), b'piano-guard: %a\n'])
 HANDOFF = 'built FD contains the extra-RAM handoff'
 PLAN = 'built FD contains the probed memory plan (darwinboot 0006)'
 EFI_MAP = 'built FD contains the EFI-map audit handoff'
