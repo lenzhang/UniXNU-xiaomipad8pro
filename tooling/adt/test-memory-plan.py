@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ram_profiles
 from memory_plan import MemoryPlan, ranges, TAKEN_AS_BUILT, TAKEN_AS_L1, TAKEN_NOT, OUT_OF_RESOURCES
 
 MiB = 1 << 20
@@ -13,15 +14,14 @@ GiB = 1 << 30
 PAGE = 4096
 RUNTIME = 1 << 63
 FDT_PA = 0x81a00000
-LOW_BANK = (0x80000000, 2 * GiB)
-LOW_GRANTS = [
-    (0x81960000, 0x81a00000), (0x81a40000, 0x81c00000), (0x81cf4800, 0x81d00000),
-    (0x82460000, 0x824a0000), (0x84800000, 0x84a00000), (0x89d80000, 0x9b000000),
-    (0x9ee00000, 0xb8000000), (0xbd980000, 0xd4e23000), (0xd5100000, 0xd8000000),
-    (0xe3720000, 0xf3800000), (0xfc400000, 0xfc800000), (0xff300000, 0xff800000),
-]
-HELD = [(0xa3500000, 0x400000), (0xd4e23000, 0x2e0000), (0xfc800000, 0x2b00000)]
-HIGH_HOLES = [(0x8af6fd000, 0x8b0000000), (0x8b5500000, 0x8b5700000), (0x8b7500000, 0x8c0000000)]
+# The capacities come from tooling/adt/fixtures/*.json (IMPL-WP8: one fixture per capacity, the probe's input and the plan it
+# must give). The low rows, the held rows and the three holes are pad1's measured 16g map on every one of them.
+MEASURED = ram_profiles.fixture('16g')
+LOW_BANK = MEASURED['ddr_regions'][0]
+LOW_GRANTS = [row for row in MEASURED['memory'] if row[0] < (1 << 32)]
+HELD = list(MEASURED['reserved_memory'])
+HIGH_HOLES = [(base, base + size) for base, size in MEASURED['holes']]
+SKUS = ram_profiles.names()
 
 
 class Fdt:
@@ -86,24 +86,9 @@ class Fdt:
 
 
 def sku(name):
-    # The low map and the three high holes are pad1's measured 2026-11-10 map. Other capacities are inferred fixtures.
-    high = [(0x880000000, 0x8af6fd000), (0x8b0000000, 0x8b5500000), (0x8b5700000, 0x8b7500000)]
-    if name == '16g':
-        banks = [LOW_BANK, (0x880000000, 6 * GiB), (0xa00000000, 8 * GiB)]
-        high.append((0x8c0000000, 0xc00000000))
-    elif name == '24g':
-        banks = [LOW_BANK, (0x880000000, 6 * GiB), (0xa00000000, 8 * GiB), (0xc00000000, 8 * GiB)]
-        high.append((0x8c0000000, 0xe00000000))
-    elif name == '12g':
-        banks = [LOW_BANK, (0x880000000, 4 * GiB), (0x980000000, 6 * GiB)]
-        high.append((0x8c0000000, 0xb00000000))
-    elif name == '8g':
-        banks = [LOW_BANK, (0x880000000, 2 * GiB), (0x900000000, 4 * GiB)]
-        high.append((0x8c0000000, 0xa00000000))
-    else:
-        raise ValueError(name)
-    grants = [(a, b - a) for a, b in LOW_GRANTS + high]
-    return banks, grants
+    # One fixture per capacity (tooling/adt/fixtures/<name>-*.json): its /ddr-regions banks and its /memory rows.
+    fixture = ram_profiles.fixture(name)
+    return list(fixture['ddr_regions']), list(fixture['memory'])
 
 
 def conventional(banks):
@@ -121,19 +106,24 @@ class MemoryPlanFixtures(unittest.TestCase):
         return self.mp.build(fdt, FDT_PA, conventional(banks), used)
 
     def test_four_skus(self):
-        expected = {'16g': (0xc00000000, 14 * GiB), '24g': (0xe00000000, 22 * GiB),
-                    '12g': (0xb00000000, 10 * GiB), '8g': (0xa00000000, 6 * GiB)}
-        for name, (top, span) in expected.items():
+        """Each capacity's fixture is the probe's input, and the plan MemoryPlan builds from it is the fixture's `expected`
+        (IMPL-WP8: the fixtures drive these tests; no SKU geometry is written here)."""
+        self.assertEqual(SKUS, ('8g', '12g', '16g', '24g'))
+        for name in SKUS:
+            want = ram_profiles.fixture(name)['expected']
             with self.subTest(sku=name):
                 p = self.build(name)
-                self.assertEqual(p.level, 0, p.reason)
-                self.assertEqual(p.window_base, 0x880000000)
-                self.assertEqual(p.main_end, top)
-                self.assertEqual(p.window_size, span - 4 * MiB)
-                self.assertEqual(p.pram_base, top - 2 * MiB)
-                self.assertEqual(p.dram_base, 0x80000000)
+                self.assertEqual((p.level, p.reason), (want['level'], 0))
+                self.assertEqual(p.window_base, want['window_base'])
+                self.assertEqual(p.main_end, want['main_end'])
+                self.assertEqual(p.window_size, want['window_bytes'])
+                self.assertEqual(p.main_end - p.window_base, want['main_span'], 'MAIN is the span of the fixture')
+                self.assertEqual(p.window_size, (want['main_span'] - 4 * MiB), 'the window is MAIN less 4 MiB')
+                self.assertEqual(p.pram_base, want['pram_base'])
+                self.assertEqual((p.dram_base, p.dram_size), (want['dram_base'], want['dram_size']))
                 self.assertEqual(p.dram_size, int(name[:-1]) * GiB)
                 self.assertEqual(ranges(p, 'excluded'), [(a, b - a) for a, b in HIGH_HOLES])
+                self.assertEqual([(base, base + size) for base, size in want['excluded']], HIGH_HOLES)
                 self.assertEqual(p.usable, p.window_size - sum(b - a for a, b in HIGH_HOLES))
                 self.assertGreater(p.low_count, 0)
                 self.assertEqual(p.outside_bytes, sum(size for _, size in ranges(p, 'low')))
@@ -219,7 +209,7 @@ class MemoryPlanFixtures(unittest.TestCase):
 
     def test_first_run_too_small_is_stranded(self):
         banks, _ = sku('16g')
-        grants = LOW_GRANTS and [(a, b - a) for a, b in LOW_GRANTS]
+        grants = list(LOW_GRANTS)
         grants += [(0x880000000, 4 * MiB), (0x8c0000000, 0xc00000000 - 0x8c0000000)]
         fdt = Fdt().build(banks, grants, HELD)
         p = self.mp.build(fdt, FDT_PA, conventional(banks), 120 * MiB)
@@ -230,7 +220,7 @@ class MemoryPlanFixtures(unittest.TestCase):
 
     def test_three_gib_window(self):
         banks = [LOW_BANK, (0x880000000, 3 * GiB + 4 * MiB)]
-        grants = [(a, b - a) for a, b in LOW_GRANTS] + [(0x880000000, 3 * GiB + 4 * MiB)]
+        grants = list(LOW_GRANTS) + [(0x880000000, 3 * GiB + 4 * MiB)]
         fdt = Fdt().build(banks, grants, HELD)
         p = self.mp.build(fdt, FDT_PA, conventional(banks), 32 * MiB)
         self.assertEqual(p.level, 0, p.reason)
@@ -238,7 +228,7 @@ class MemoryPlanFixtures(unittest.TestCase):
 
     def test_non_page_hole_rounds_safely(self):
         banks, _ = sku('16g')
-        grants = [(a, b - a) for a, b in LOW_GRANTS]
+        grants = list(LOW_GRANTS)
         grants += [(0x880000000, 0x8af6fd123 - 0x880000000),
                    (0x8b0000123, 0xc00000000 - 0x8b0000123)]
         fdt = Fdt().build(banks, grants, HELD)
@@ -380,7 +370,7 @@ class MemoryPlanTakeFixtures(unittest.TestCase):
 
     def test_map_without_an_l1_window_is_a_refusal(self):
         banks = [LOW_BANK, (0x880000000, 4 * GiB)]
-        grants = [(a, b - a) for a, b in LOW_GRANTS] + [(0x880000000, 4 * GiB)]
+        grants = list(LOW_GRANTS) + [(0x880000000, 4 * GiB)]
         fdt = Fdt().build(banks, grants, HELD)
         p = self.mp.build(fdt, FDT_PA, conventional(banks), 120 * MiB, kernel_offset=0x4000)
         self.assertEqual((p.level, p.window_size), (0, 4 * GiB - 4 * MiB))

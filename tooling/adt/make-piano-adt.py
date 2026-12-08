@@ -10,10 +10,11 @@ RAM window).
                     [--ram 8g|12g|16g] [--bt-address-file FILE | --no-bt-address] [--hw-serial HEX]
                     [--wifi-address-file FILE | --no-wifi-address]
 
---ram selects only the legacy static ADT geometry of that SKU (fixture compatibility; else env PIANO_RAM_PROFILE). It does not
-select the memory a 0006 FD uses: the live FDT/UEFI probe replaces the static run, window request and /pram on every unit.
-Without --ram the static values are the old-FD fallback (ram_profiles.OldFdFallback: the smallest class's run, its request one
-block lower), the one geometry an FD before 0006 serves on 8, 12, 16 and 24 GB alike. --ram-window still wins for the request.
+--ram NAMES selects only the legacy static line of that capacity (a fixture ADT, or the static values an FD before 0006 uses; 8g,
+12g, 16g). It does not select the memory a 0006 FD uses: the live FDT/UEFI probe replaces the static run, window request and /pram
+on every unit, and no builder passes it (IMPL-WP8: the fixed RAM-profile inputs are gone). Without --ram the static values are the
+old-FD fallback (ram_profiles.OldFdFallback: the smallest class's run, its request one block lower), the one geometry an FD before
+0006 serves on 8, 12, 16 and 24 GB alike. --ram-window still wins for the request.
 
 --data / --trust: the payload carries a Data seed / trust cache (their /chosen/memory-map slots).
 --addon: the payload carries Payloads/kernel.macho.gpuaddon (the /chosen/memory-map GpuAddon slot DarwinBoot fills): a RAM test image
@@ -181,11 +182,12 @@ def main():
     # XNU's RAM window (/chosen darwinboot-memory-size) instead of configs/k27-adt.toml's owned_memory_size: 0x200000000 for an image
     # or ESP booted by an FD whose DarwinBoot lacks firmware/patches/darwinboot/0001 (it refuses more than 8 GiB).
     p.add_argument('--ram-window', type=lambda v: int(v, 0), help='bytes, 2 MiB steps, 256 MiB to 13 GiB')
-    # The RAM SKU of the unit (tooling/adt/ram_profiles.py): its run in the dtb's /memory reg, payload.dram_size, the window
-    # request and /pram. Default 16g (dts/piano.dts's own geometry: the bytes do not change), else env PIANO_RAM_PROFILE.
-    p.add_argument('--ram', choices=ram_profiles.names(), default=os.environ.get('PIANO_RAM_PROFILE') or None,
-                   help='that SKU\'s static geometry instead of the universal ADT\'s old-FD fallback (env PIANO_RAM_PROFILE); '
-                        '12g and 8g are not verified on a real unit')
+    # The legacy static line of one capacity (tooling/adt/fixtures/*.json: 8g, 12g, 16g): a fixture ADT, or the static values an
+    # FD before 0006 uses as they are. Never an image's selector (IMPL-WP8): build-native-image.sh, build-esp.py and the
+    # installer take no --ram and no PIANO_RAM_PROFILE. 24g has no static line (an old FD boots a 24 GB unit with the 16g line).
+    p.add_argument('--ram', choices=ram_profiles.legacy_names(),
+                   help='that capacity\'s legacy static line instead of the universal ADT\'s old-FD fallback: fixtures and an FD '
+                        'before 0006, never an image selector; 12g and 8g are not verified on a real unit')
     p.add_argument('--extra-ram', action='store_true',
                    help='add the 384-byte /chosen/piano-extra-ram placeholder for DarwinBoot GPU and region0 pools')
     p.add_argument('--bt-address-file', type=Path, help='the unit Bluetooth address (default: private/bluetooth-address if present)')

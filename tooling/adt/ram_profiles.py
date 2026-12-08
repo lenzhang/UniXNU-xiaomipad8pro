@@ -1,49 +1,49 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The RAM SKU table (8 GB, 12 GB, 16 GB): the one place the numbers of a RAM profile live (REA-12g-ram-profile.md, 2026-12-07).
+"""The RAM capacities as fixtures (tooling/adt/fixtures/*.json), and the reader of a unit's DDR top.
 
-Every SM8750 piano map seen has its hole-free DRAM run from RUN_BASE (0x8c0000000) to the DDR top, and the top moves with the SKU:
+On the on-demand memory line (DESIGN-unified-memory.md, IMPL-WP2 and IMPL-WP8) no builder takes a RAM SKU as an input: a 0006
+DarwinBoot probes the live unit (FDT /memory, /reserved-memory, /ddr-regions) and draws its own window, and the kexts are clients of
+the kernel's VM (PianoRam.h over k27 0136). So the numbers that were a per-SKU table are now evidence: one fixture per capacity,
+each the input the probe reads and the plan it must give (MemoryPlan's host tests, test-memory-plan.py and
+test-check-memory-plan.py, build from these files).
 
-  name  DDR top       run     XNU window (owned)      /pram        GPU cap    status
-  16g   0xc00000000   13 GiB  0x33fc00000 = 13308 MiB  0xbffe00000  10240 MiB  measured (pad1's running DT; boots on both units)
-  12g   0xb00000000    9 GiB  0x23fc00000 =  9212 MiB  0xaffe00000   6144 MiB  inferred: the SM8750 12 GB maps on disk (2+4+6 GiB)
-  8g    0xa00000000    5 GiB  0x13fc00000 =  5116 MiB  0x9ffe00000   2048 MiB  inferred by arithmetic only: no 8 GB map was ever read
+  fixture          DDR top       MAIN (probed)     /pram        legacy L2 line (an FD before 0006)   evidence
+  16g-measured     0xc00000000   14 GiB            0xbffe00000  13308 MiB                           measured (pad1's running DT)
+  24g-inferred     0xe00000000   22 GiB            0xdffe00000  none: it boots the 16g line         inferred (pad1's low map + 8 GiB)
+  12g-inferred     0xb00000000   10 GiB            0xaffe00000  9212 MiB                            inferred (the 12 GB maps on disk)
+  8g-inferred      0xa00000000    6 GiB            0x9ffe00000  5116 MiB                            inferred (arithmetic only)
 
-The rules (the 16g row reproduces today's literals exactly: that is the table's own regression test):
-  owned       run - 4 MiB: /pram (1 MiB, run top - 2 MiB) and the kernel collection's offset in its 2 MiB block (configs/k27-adt.toml)
-  pram        run top - 2 MiB: the panic region XNU maps at every boot (check_for_panic_log)
-  gpu cap     window - 3068 MiB (the margin the 16 GB release kept outside the cap: 13308 - 10240), to the GiB, at least 1024
-  8g's top    every SM8750 map on disk ends its high DRAM at 0x800000000 + the nominal class (16 GB piano and Odin 3: 0xc00000000;
-              12 GB 13T and Ace 6: 0xb00000000), so 8 GB ends at 0xa00000000 and its run is 0x140000000 = 5120 MiB.
+Schema `memory-plan-fixture/1`: ddr_regions and memory are (base, size) pairs in hex, as /ddr-regions and /memory reg carry them
+(the low rows and the three holes below 0x8c0000000 are pad1's measured ones on every capacity; the inferred ones change MAIN only);
+reserved_memory is /reserved-memory; holes are the holes inside MAIN (the probed plan's excluded list); expected is the L0 plan
+MemoryPlan must build; legacy is the static line a `make-piano-adt.py --ram NAME` ADT carries for an FD before 0006, which ignores the
+memory-plan placeholders and uses the ADT's own values. A 24 GB unit has no such line (its request would exceed DarwinBoot's 13 GiB
+bound): with an old FD it boots the 16g line. `legacy.owned` is the run less 4 MiB (/pram and the kernel collection's block offset).
 
-Why the 8 GB row's other budgets need no value of their own (stated per item; all of it is host reasoning, none of it ran on a unit):
-  DarwinBoot  a request at or below 8 GiB is never shrunk (DarwinWindowFit: the floor is the shrink floor), it must fit whole:
-              5116 + 4 MiB = the run exactly, so UEFI's own pages at the top of DRAM have the same 4 MiB they have on 16g; if they
-              take more, no run holds the request and DarwinBoot draws no window (a refusal, never a wrong window).
-  k27 0051    bootstrap table 2 + 2 x regions: 12 of 48 pages at 5 GiB (20 at 9, 28 at 13).
-  k27 0052    the zone map is VA, about 3/8 of RAM below its 8 GiB cap: it scales by itself.
-  NativeRamBlock (RAM boots)  volatile Data: a quarter of the window (1279 MiB), a sixth reserved (852 MiB), both capped at 2 GiB.
-  kt_fixed_zones=120   the fixed kalloc_type zone budget (osfmk/kern/kalloc.c): a count of zones, not of RAM.
-  vm_compression_limit=1572864   compressor pool of 1572864 4 KiB pages = 6 GiB (vm_compressor.c): a lazily filled pool's limit,
-              above the whole 5116 MiB window, so it caps nothing there, as upstream's own 16 x max_mem default caps nothing below 8 GiB.
-  k27 0124    idle compressor: absolute 3200 / 1024 MiB budgets behind a max_mem > 4 GiB gate (5116 MiB passes it).
-  k27 0123    4 KiB free-page limits: 27 / 55 / 64 MiB in pages, not of RAM.
-  audit-ram16g-owners.py   every slab it audits (CMA, DXE, FD, KERNEL, DXETAIL) is below 4 GiB: the same on every SKU, and its reviewed
-              digests (dts/piano.dts, ...) are untouched: an 8g / 12g ADT rewrites the compiled dtb's reg, never the DTS.
+The old-FD fallback (OldFdFallback) stays what the universal ADT carries by default: the smallest class's run, its request one
+2 MiB block lower, the one static geometry an FD before 0006 serves on 8, 12, 16 and 24 GB alike (review P1-4).
+
+What is gone with the fixed profiles (IMPL-WP3 to IMPL-WP6): the GPU memory cap (`piano-gpu-mem-cap-mib`: no kext reads it, and no
+builder emits it; `Profile.gpu_cap_mib` and common.GPU_CAP_ARG / ram_gpu_cap_args remain only for tooling/bootimg/build-ram-images.py,
+which still calls them), the extra-RAM pools (`piano-extra-ram*`), the GPU tier (`piano-gpu-tier`), the 4K video reservation
+(`piano-video-4k`) and the compressor pool pin (`vm_compression_limit=1572864`: k27 0137 sizes the pool from the memory the kernel
+manages when the argument is absent).
 
 Detection ("the DDR size the boot chain reports"): XBL trains the DDR and writes the SMEM RAM-partition table; ABL builds /memory and
 /ddr-regions from it in the device tree it boots. On Android without root:
   adb shell cat /sys/firmware/devicetree/base/memory/reg > memory-reg.bin
   python3 tooling/adt/ram_profiles.py --dt-reg memory-reg.bin --out out/ram-<serial>.json
-The run top is the end of the /memory range that holds RUN_BASE. The profile is the row with that top; a DDR top above every row's takes
-the largest row (its run contains the 16 GB one: the 24 GB reference unit boots 16g); anything else is REFUSED (exit 2) with the measured
-top printed. --meminfo and --ddr-reg are cross-checks (the nominal class): a disagreement refuses too, it is never averaged.
-The unit fact is two fields, `ram_profile` and `ram_run_top`, in the JSON --out writes and in tooling/persist/unit_probe.py's profile.
+The DDR top is the end of the /memory range that holds RUN_BASE (0x8c0000000). The capacity is the fixture with that top; a top above
+every fixture's takes the largest (nothing larger is known); anything else is REFUSED (exit 2) with the measured top printed.
+--meminfo and --ddr-reg are cross-checks (the nominal class): a disagreement refuses too, it is never averaged.
+The unit fact is two fields, `ram_profile` and `ram_run_top`, in the JSON --out writes and in tooling/persist/unit_probe.py's profile:
+a unit fact for the run log and the post-boot cross-check, never a builder's input.
 
     ram_profiles.py --dt-reg FILE [--cells A S] [--ddr-reg FILE ...] [--meminfo FILE] [--out UNIT.json]
     ram_profiles.py --iomem FILE | --unit-top HEX      (the same from /proc/iomem or a known top)
-    ram_profiles.py --adt ADT                          the profile an ADT carries, and whether it is consistent (exit 1 if not)
-    ram_profiles.py --show [NAME]                      the table
+    ram_profiles.py --adt ADT                          the legacy line an ADT carries, and whether it is consistent (exit 1 if not)
+    ram_profiles.py --show [NAME]                      the fixtures
 """
 import argparse
 import importlib.util
@@ -54,15 +54,19 @@ import sys
 from pathlib import Path
 
 DEVICE = Path(__file__).resolve().parents[2]
+FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+SCHEMA = 'memory-plan-fixture/1'
+PAIR_KEYS = ('ddr_regions', 'memory', 'reserved_memory', 'holes')   # (base, size) rows, as /ddr-regions and /memory carry them
 
-RUN_BASE = 0x8c0000000            # the hole-free run starts here on every map seen (16 GB unit measured; 13T and Ace 6 12 GB)
+RUN_BASE = 0x8c0000000            # the hole-free run's base on every map seen: the legacy L2 lines, and where a unit's DDR top is read
+MAIN_BASE = 0x880000000           # the probed plan's MAIN base (MemoryPlan L0 on every fixture)
 HEADROOM = 4 << 20                # /pram (1 MiB) + the kernel collection's 2 MiB block offset
 PRAM_SIZE = 1 << 20
 PRAM_BELOW_TOP = 2 << 20
 BLOCK = 2 << 20                   # DarwinBoot's window block
 WINDOW_MIN, WINDOW_MAX = 0x10000000, 0x340000000   # WindowSize.h DarwinWindowSizeValid
 BOOTSTRAP_PAGES = 48              # k27 0051: 2 + 2 x (1 GiB regions) used
-GPU_FREE_MIB = 3068               # 13308 - 10240: outside the GPU cap on the 16 GB release (report-gpu-cap-owner-10g.md)
+GPU_FREE_MIB = 3068               # 13308 - 10240: the margin the 16 GB release kept outside the GPU cap (retired: gpu_cap_mib)
 MIB, GIB = 1 << 20, 1 << 30
 DEFAULT = '16g'
 RAM_CLASSES_GIB = (8, 12, 16, 24)
@@ -71,72 +75,114 @@ HIGH_DRAM_BASE = 0x800000000      # DDR top = this + the nominal class, on every
 
 
 class Unknown(ValueError):
-    """A RAM size no row describes (the tools exit 2 with the message and the measured top)."""
+    """A RAM size no fixture describes (the tools exit 2 with the message and the measured top)."""
+
+
+def _pairs(rows):
+    return tuple((int(base, 16), int(size, 16)) for base, size in rows)
+
+
+def _number(value):
+    return int(value, 16) if isinstance(value, str) else value
+
+
+def fixture_files():
+    """{fixture name: (path, parsed JSON)} of fixtures/*.json, by capacity."""
+    rows = {}
+    for path in sorted(FIXTURES.glob('*.json')):
+        data = json.loads(path.read_text())
+        if data.get('schema') != SCHEMA:
+            raise ValueError(f'{path.name}: schema {data.get("schema")!r}, not {SCHEMA}')
+        rows[data['name']] = (path, data)
+    return dict(sorted(rows.items(), key=lambda item: item[1][1]['gib']))
+
+
+FIXTURE_FILES = fixture_files()
+
+
+def fixture(name):
+    """Fixture NAME as numbers: ddr_regions, memory, reserved_memory and holes as ((base, size) ints); expected as the L0 plan
+    MemoryPlan must build (excluded as pairs, the rest as ints). What the MemoryPlan host tests build an FDT from."""
+    try:
+        _, data = FIXTURE_FILES[name]
+    except KeyError:
+        raise Unknown(f'fixture {name!r}: unknown (known: {", ".join(FIXTURE_FILES)})') from None
+    out = {key: _pairs(data[key]) for key in PAIR_KEYS}
+    out.update(name=data['name'], gib=data['gib'], evidence=data['evidence'], source=data['source'],
+               expected={key: _pairs(value) if key == 'excluded' else _number(value) for key, value in data['expected'].items()})
+    return out
 
 
 class Profile:
-    """One SKU row. Everything is derived from the run; nothing is stored twice."""
+    """One capacity, read from its fixture. run_top is the DDR top (the probed plan's MAIN end) and pram_base the /pram 2 MiB
+    below it, on every capacity. The legacy L2 line (run, owned: the static values an FD before 0006 uses as they are) is
+    there only for a capacity that has one; `boots` names the line an old FD boots a capacity without its own."""
 
-    def __init__(self, name, gib, run, measured, source):
-        self.name = name                # '8g' | '12g' | '16g': the --ram value
+    def __init__(self, name, gib, run_top, evidence, source, *, legacy=None, boots=None, path=None):
+        self.name = name                # '8g' | '12g' | '16g' | '24g'
         self.gib = gib                  # the nominal class
-        self.run = run                  # bytes of the hole-free run RUN_BASE..run_top
-        self.measured = measured        # a unit's own DT gave this top (False: the installer wants --unverified-ram)
+        self.run_top = run_top          # the DDR top: the end of the hole-free run RUN_BASE..run_top
+        self.evidence = evidence        # 'measured' | 'inferred'
+        self.measured = evidence == 'measured'   # a unit's own DT gave this top
         self.source = source
+        self.path = path                # the fixture file
+        self.legacy = legacy            # {'run_base','run','owned','window_mib'} or None
+        self.boots = boots              # the legacy line an old FD boots for a capacity without its own
+        self.run = legacy['run'] if legacy else None             # bytes of the hole-free run RUN_BASE..run_top
+        self.owned = legacy['owned'] if legacy else None         # XNU's window request (darwinboot-memory-size)
+        self.pram_base = run_top - PRAM_BELOW_TOP
 
-    @property
-    def run_top(self):
-        return RUN_BASE + self.run
-
-    @property
-    def owned(self):
-        """XNU's window request (/chosen darwinboot-memory-size, owned_memory_size)."""
-        return self.run - HEADROOM
+    @classmethod
+    def from_fixture(cls, path, data):
+        legacy = data.get('legacy') or {}
+        line = None
+        if 'run' in legacy:
+            line = {'run_base': _number(legacy['run_base']), 'run': _number(legacy['run']), 'owned': _number(legacy['owned']),
+                    'window_mib': legacy['window_mib']}
+        return cls(data['name'], data['gib'], _number(data['expected']['main_end']), data['evidence'], data['source'],
+                   legacy=line, boots=legacy.get('boots'), path=path)
 
     @property
     def window_mib(self):
-        return self.owned >> 20
+        """The legacy L2 window request in MiB (None for a capacity without a static line)."""
+        return self.owned >> 20 if self.owned is not None else None
 
     @property
-    def pram_base(self):
-        return self.run_top - PRAM_BELOW_TOP
+    def main_span(self):
+        """The probed plan's MAIN span: MAIN_BASE to the DDR top."""
+        return self.run_top - MAIN_BASE
 
     @property
     def gpu_cap_mib(self):
-        """piano-gpu-mem-cap-mib: the window less GPU_FREE_MIB, rounded to the GiB, never below 1 GiB."""
-        return max(1024, (self.window_mib - GPU_FREE_MIB + 512) // 1024 * 1024)
+        """Retired with the GPU cap (IMPL-WP5: the kext no longer reads piano-gpu-mem-cap-mib). Kept only because
+        tooling/bootimg/build-ram-images.py still reads it; no builder emits the argument (common.ram_gpu_cap_args is [])."""
+        return max(1024, ((self.owned >> 20) - GPU_FREE_MIB + 512) // 1024 * 1024)
 
     @property
     def bootstrap_pages(self):
-        """k27 0051's table at the worst kernel collection offset (just under 2 MiB into its block)."""
+        """k27 0051's table at the worst kernel collection offset (just under 2 MiB into its block): a legacy L2 line's."""
         start = RUN_BASE + BLOCK - 1
         return 2 + 2 * ((start + self.owned - 1) // GIB - start // GIB + 1)
 
     def fits(self, unit_run_top):
-        """The unit's DDR run reaches this row's top (None: nothing is known, so nothing fits)."""
+        """The unit's DDR run reaches this capacity's top (None: nothing is known, so nothing fits)."""
         return unit_run_top is not None and self.run_top <= unit_run_top
 
     def as_dict(self):
-        return {'ram_profile': self.name, 'ram_gib': self.gib, 'ram_measured': self.measured,
-                'dram_base': hex(RUN_BASE), 'dram_size': hex(self.run), 'run_top': hex(self.run_top),
-                'window_bytes': hex(self.owned), 'window_mib': self.window_mib,
-                'pram_base': hex(self.pram_base), 'gpu_cap_mib': self.gpu_cap_mib,
-                'bootstrap_pages': self.bootstrap_pages, 'source': self.source}
+        line = ({key: hex(value) for key, value in self.legacy.items() if key != 'window_mib'} |
+                {'window_mib': self.legacy['window_mib']}) if self.legacy else self.boots
+        return {'ram_profile': self.name, 'ram_gib': self.gib, 'ram_measured': self.measured, 'evidence': self.evidence,
+                'dram_top': hex(self.run_top), 'main_base': hex(MAIN_BASE), 'main_span': hex(self.main_span),
+                'pram_base': hex(self.pram_base), 'legacy_l2': line, 'source': self.source}
 
     def __repr__(self):
         return f'Profile({self.name})'
 
 
-PROFILES = (
-    Profile('8g', 8, 0x140000000, False,
-            'inferred by arithmetic: no 8 GB piano map was ever read (DDR top = 0x800000000 + the class)'),
-    Profile('12g', 12, 0x240000000, False,
-            'inferred: the SM8750 12 GB maps on disk (DDR regions 2+4+6 GiB, run 0x8c0000000..0xb00000000)'),
-    Profile('16g', 16, 0x340000000, True,
-            'measured: the reference unit\'s running DT (docs/hyp-evidence/memory-map-running-dt.txt); both units boot it'),
-)
+PROFILES = tuple(Profile.from_fixture(path, data) for path, data in FIXTURE_FILES.values())
 BY_NAME = {p.name: p for p in PROFILES}
-LARGEST = max(PROFILES, key=lambda p: p.run)
+LARGEST = max(PROFILES, key=lambda p: p.run_top)
+LEGACY_ROWS = tuple(p for p in PROFILES if p.legacy)     # the capacities an FD before 0006 serves with their own static line
 TABLE_JSON = 'ram_profile'
 
 
@@ -145,40 +191,42 @@ class OldFdFallback(Profile):
     firmware/patches/darwinboot/0006: that DarwinBoot's DarwinWindowFit takes a request at or below its 8 GiB floor only whole,
     never shrunk, and /pram is the ADT's. One geometry is safe on 8, 12, 16 and 24 GB alike only as the smallest class's: its run
     exists on every unit seen, its /pram (run top less 2 MiB) is inside every unit's DRAM, and its request fits whole on all of
-    them. The request is one 2 MiB block below that row's, so it is no row's window: the tools that read a SKU from an ADT (its
-    piano-gpu-mem-cap-mib, the "never verified on a unit" gate, the ram_profile key of a record) read none from a universal ADT.
+    them. The request is one 2 MiB block below that row's, so it is no row's window: no tool takes a capacity from a universal ADT.
     A 0006 FD overwrites all of it from the live probe (L0/L1); only this compatibility path uses the common floor."""
     name = 'old-fd'
 
     def __init__(self):
-        row = min(PROFILES, key=lambda p: p.run)
-        super().__init__(self.name, row.gib, row.run, row.measured,
-                         'the universal ADT\'s static geometry for an FD before 0006: the smallest class\'s run')
-
-    @property
-    def owned(self):
-        return self.run - HEADROOM - BLOCK
+        row = min(LEGACY_ROWS, key=lambda p: p.run)
+        super().__init__(self.name, row.gib, row.run_top, row.evidence,
+                         'the universal ADT\'s static geometry for an FD before 0006: the smallest class\'s run',
+                         legacy={**row.legacy, 'owned': row.owned - BLOCK}, path=row.path)
 
 
 OLD_FD_FALLBACK = OldFdFallback()
 
 
 def names():
+    """Every capacity a fixture describes (8g, 12g, 16g, 24g)."""
     return tuple(p.name for p in PROFILES)
 
 
+def legacy_names():
+    """The capacities with a static L2 line: the `--ram` values make-piano-adt.py takes for a legacy ADT (24g has none)."""
+    return tuple(p.name for p in LEGACY_ROWS)
+
+
 def old_fd_fallback():
-    """The row the universal ADT carries for an FD before 0006 (OldFdFallback): not a SKU of the table, never a --ram value."""
+    """The line the universal ADT carries for an FD before 0006 (OldFdFallback): not a capacity of the fixtures, never a --ram value."""
     return OLD_FD_FALLBACK
 
 
 def get(name):
-    """The row NAME ('8g', '12g', '16g'), else None."""
+    """The fixture NAME ('8g', '12g', '16g', '24g'), else None."""
     return BY_NAME.get(name)
 
 
 def require(name):
-    """The row NAME, or Unknown naming the table (an argparse choices list would hide the reason)."""
+    """The fixture NAME, or Unknown naming them (an argparse choices list would hide the reason)."""
     profile = get(name)
     if profile is None:
         raise Unknown(f'RAM profile {name!r}: unknown (known: {", ".join(names())})')
@@ -186,13 +234,13 @@ def require(name):
 
 
 def of_window(window):
-    """The row whose XNU window is WINDOW bytes, else None (no profile: a --ram-window test ADT, or no request)."""
-    return next((p for p in PROFILES if p.owned == window), None)
+    """The legacy line whose XNU window is WINDOW bytes, else None (no line: a --ram-window test ADT, or no request)."""
+    return next((p for p in LEGACY_ROWS if p.owned == window), None)
 
 
 def of_dram(base, size):
-    """The row whose DRAM range is BASE + SIZE, else None."""
-    return next((p for p in PROFILES if (base, size) == (RUN_BASE, p.run)), None)
+    """The legacy line whose DRAM range is BASE + SIZE, else None."""
+    return next((p for p in LEGACY_ROWS if (base, size) == (RUN_BASE, p.run)), None)
 
 
 def run_top_of(banks):
@@ -214,24 +262,25 @@ def ram_class_of(memtotal_kib):
 
 
 def detect(run_top, memtotal_kib=None, ddr_bytes=None, class_gib=None):
-    """The profile for a unit whose DDR run ends at RUN_TOP: (profile or None, how it was found, problems).
-    An exact top is that row; a top above every row's takes the largest row (its run contains that one); anything else is no
-    profile. MemTotal's class, the ddr-regions' sum and a RAM class already read (unit_probe.py) are cross-checks: a
+    """The capacity of a unit whose DDR run ends at RUN_TOP: (profile or None, how it was found, problems).
+    An exact top is that fixture; a top above every fixture's takes the largest (nothing larger is known); anything else is no
+    capacity. MemTotal's class, the ddr-regions' sum and a RAM class already read (unit_probe.py) are cross-checks: a
     disagreement is a problem (the two views disagree)."""
     problems = []
     if run_top is None:
         return None, 'no DDR run top was read', ['no RAM fact: read the unit\'s /memory/reg (ram_profiles.py --dt-reg)']
     if run_top % BLOCK:
-        problems.append(f'DDR run top {run_top:#x} is not in 2 MiB steps: not a DRAM boundary this table knows')
+        problems.append(f'DDR run top {run_top:#x} is not in 2 MiB steps: not a DRAM boundary these fixtures know')
     profile = next((p for p in PROFILES if p.run_top == run_top), None)
     if profile is not None:
         how = f'the unit\'s DDR run ends at {run_top:#x}'
     elif run_top > LARGEST.run_top:
-        profile, how = LARGEST, f'DDR top {run_top:#x} is above {LARGEST.name}\'s {LARGEST.run_top:#x}: that row fits'
+        profile, how = LARGEST, f'DDR top {run_top:#x} is above every fixture\'s (the largest, {LARGEST.name}, ends at ' \
+                                  f'{LARGEST.run_top:#x}): that capacity is taken'
     else:
         low = max((p for p in PROFILES if p.run_top < run_top), key=lambda p: p.run_top, default=None)
         return None, f'DDR run top {run_top:#x}', problems + [
-            f'DDR run top {run_top:#x} is no RAM profile: it is {f"between {low.name}\'s {low.run_top:#x} and " if low else "below "}'
+            f'DDR run top {run_top:#x} is no fixture\'s DDR top: it is {f"between {low.name}\'s {low.run_top:#x} and " if low else "below "}'
             f'{next(p for p in PROFILES if p.run_top > run_top).run_top:#x} (known tops: '
             + ', '.join(f'{p.name} {p.run_top:#x}' for p in PROFILES) + ')']
     for label, gib in (('MemTotal', ram_class_of(memtotal_kib)), ('ddr-regions', ddr_bytes >> 30 if ddr_bytes else None),
@@ -304,7 +353,7 @@ def adt_facts(adt):
 
 
 def profile_of_adt(adt):
-    """(profile or None, problems): the row an ADT's DRAM range names, and whether its window and /pram are that row's."""
+    """(profile or None, problems): the legacy line an ADT's DRAM range names, and whether its window and /pram are that line's."""
     facts = adt_facts(adt)
     profile = of_dram(facts['dram_base'], facts['dram_size'])
     if profile is None:
@@ -318,12 +367,14 @@ def profile_of_adt(adt):
 
 
 def window_profile(window, adt):
-    """The RAM profile a builder or the installer takes for an ADT asking for WINDOW bytes: None when the window is no row's
-    (a --ram-window test ADT, or no request: nothing is profile-driven), else that row — but only once profile_of_adt has
-    confirmed the ADT's WHOLE geometry is that row's. /chosen dram-size and /pram must be the window's row's too: an ADT made
-    with `--ram 16g --ram-window 0x23fc00000` asks for 12g's window over the 16 GB run and /pram, and taken by its window
-    alone it passes a 12 GB unit's fit check with its /pram above that unit's DDR top. ValueError names what is another
-    row's — or missing: an ADT that carries no /chosen dram-base/dram-size cannot be checked, so it is not taken."""
+    """The legacy line an ADT asking for WINDOW bytes names: None when the window is no line's (a --ram-window test ADT, or no
+    request: nothing is profile-driven), else that line — but only once profile_of_adt has confirmed the ADT's WHOLE geometry is
+    that line's. /chosen dram-size and /pram must be the window's line's too: an ADT made with `--ram 16g --ram-window
+    0x23fc00000` asks for 12g's window over the 16 GB run and /pram, and taken by its window alone it passes a 12 GB unit's fit
+    check with its /pram above that unit's DDR top. ValueError names what is another line's — or missing: an ADT that carries no
+    /chosen dram-base/dram-size cannot be checked, so it is not taken.
+    A statement about the ADT, not a builder's input (IMPL-WP8: no builder takes a capacity from an ADT). The one caller left
+    is tooling/bootimg/build-ram-images.py, for its refusal of a mixed geometry and its build record."""
     row = of_window(window)
     if row is None:
         return None
@@ -343,14 +394,14 @@ def status(profile):
 
 
 def show(name='all'):
-    """The table (one row with NAME), as text."""
+    """The fixtures (one capacity with NAME), as text."""
     rows = [p for p in PROFILES if name in ('all', p.name)]
     if not rows:
         raise Unknown(f'RAM profile {name!r}: unknown (known: {", ".join(names())})')
-    lines = ['name  DDR top       run        XNU window (owned)      /pram        GPU cap     k27 0051 pages  status']
+    lines = ['name  DDR top       MAIN      /pram        legacy L2 line        status']
     for p in rows:
-        lines.append(f'{p.name:<5} {p.run_top:#012x}  {p.run >> 30:>2} GiB     {p.owned:#x} = {p.window_mib:>5} MiB  '
-                     f'{p.pram_base:#011x}  {p.gpu_cap_mib:>5} MiB  {p.bootstrap_pages:>2} of {BOOTSTRAP_PAGES}       {status(p)}')
+        line = f'{p.owned:#x} = {p.window_mib:>5} MiB' if p.legacy else f'none (boots {p.boots})'
+        lines.append(f'{p.name:<5} {p.run_top:#011x}  {p.main_span >> 30:>2} GiB    {p.pram_base:#011x}  {line}  {status(p)}')
     return '\n'.join(lines)
 
 
@@ -423,8 +474,9 @@ def main():
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(json.dumps(unit_fact(profile, run_top, how), indent=1, sort_keys=True) + '\n')
-    print(f'DDR run top {run_top:#x} ({where}): RAM profile {profile.name}: window {profile.window_mib} MiB, '
-          f'/pram {profile.pram_base:#x}, GPU cap {profile.gpu_cap_mib} MiB; {status(profile)}')
+    print(f'DDR run top {run_top:#x} ({where}): {profile.name}: MAIN {profile.main_span >> 30} GiB, /pram {profile.pram_base:#x}, '
+          + (f'legacy L2 window {profile.window_mib} MiB' if profile.legacy else f'no legacy L2 line (an old FD boots {profile.boots})')
+          + f'; {status(profile)}')
     return 0
 
 

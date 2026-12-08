@@ -130,22 +130,26 @@ class PanicPramArithmetic(unittest.TestCase):
                     self.assertLess(base + (size or 0), 1 << 32, f'{name}: /chosen {role} is below 4 GiB')
 
     def test_every_ram_profile_keeps_the_region_above_every_window(self):
-        """The other SKUs (tooling/adt/ram_profiles.py: 8g, 12g; the 16g row is the two tests above): the same contract per
-        row, from the table's own values."""
+        """Every capacity's fixture (tooling/adt/fixtures/*.json): /pram is the top 1 MiB below the DDR top less 2 MiB. For a
+        capacity with a legacy static line (8g, 12g; the 16g line is the two tests above) the same contract per line, from
+        the fixture's own values; 24g has none (an old FD boots it with the 16g line)."""
         profiles = load('ram_profiles', TOOLS / 'ram_profiles.py')
         self.assertEqual((profiles.get('16g').pram_base, profiles.PRAM_SIZE), (PRAM_BASE, PRAM_SIZE), 'the 16g row is this file')
         for row in profiles.PROFILES:
-            with self.subTest(sku=row.name):
+            with self.subTest(capacity=row.name):
                 base, size = row.pram_base, profiles.PRAM_SIZE
                 self.assertEqual(base, row.run_top - (2 << 20), 'the top 1 MiB below the run top less 2 MiB')
                 self.assertGreaterEqual(base, profiles.RUN_BASE)
-                self.assertLessEqual(base + size, row.run_top, 'the region is inside the SKU\'s DRAM run')
+                self.assertLessEqual(base + size, row.run_top, 'the region is inside the capacity\'s DRAM run')
                 self.assertEqual(base % BLOCK, 0)
                 self.assertGreaterEqual(size, EMBEDDED_PANIC_HEADER_SIZE)
                 self.assertLessEqual(0x100000, size, 'embedded-panic-log-size (both identity tomls)')
-                self.assertLess(profiles.RUN_BASE + (BLOCK - 1) + row.owned, base,
-                                'the window covers the panic region at some collection offset')
                 self.assertGreater(base, SUBSYSTEM_BAND[1])
+        for row in profiles.LEGACY_ROWS:
+            with self.subTest(line=row.name):
+                self.assertLess(profiles.RUN_BASE + (BLOCK - 1) + row.owned, row.pram_base,
+                                'the window covers the panic region at some collection offset')
+        self.assertEqual([row.name for row in profiles.LEGACY_ROWS], ['8g', '12g', '16g'])
 
 
 class PanicPramGenerated(unittest.TestCase):
