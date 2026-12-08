@@ -92,7 +92,7 @@ static void bandTests()
     SkinGuard g;
     g.selectTable(unread, false);
     g.tick(unread);
-    CHECK(g.table() == 0 && !g.valid() && !g.limited());
+    CHECK(g.table() == 1 && !g.valid() && !g.limited());   // no reading to say which policy is in force: the stock docked table
     CHECK(g.gpuCap() == kSkinFaultLevel);   // PianoA830's rule gives its fault level here: the video cap takes none
     const SkinReading cool = skinOf(20000);
     g.selectTable(cool, false);
@@ -145,7 +145,7 @@ static void bandTests()
     // The stock scenes (the skin policy 0): Android's normal one with its two trips, 25 C to 1050 MHz and 45 C to 734 MHz, and
     // the XO thermistor's, 78 C to 734 MHz.
     SkinGuard g;
-    g.selectTable(skinOf(20000, 40000, 0), false);
+    g.selectTable(skinOf(20000, 40000, 0), false, 0);   // machdep.piano_gpu_skin_table 0: the normal scene
     g.tick(skinOf(20000, 40000, 0));
     CHECK(g.table() == 0);
     bandIs(g, 14, true);
@@ -171,7 +171,8 @@ static void bandTests()
     bandIs(g, 9, true);
     g.tick(skinOf(20000, 69999, 0));
     bandIs(g, 14, true);
-    // The docked table (machdep.piano_gpu_skin_table 1): one GMU level per 2 C band from 35 C, the XO trip on top.
+    // The docked table (machdep.piano_gpu_skin_table 1, the boot default): one GMU level per 2 C band from 35 C, the XO trip on
+    // top.
     SkinGuard d;
     d.selectTable(skinOf(20000, 40000, 0), false, 1);
     d.tick(skinOf(20000, 40000, 0));
@@ -194,7 +195,7 @@ static void bandTests()
     r.read = false;   // the service did not answer with the version asked for: it says no policy either
     g.selectTable(r, false);
     g.tick(r);
-    CHECK(g.table() == 0 && !g.valid() && !g.limited() && g.gpuCap() == kSkinFaultLevel);
+    CHECK(g.table() == 1 && !g.valid() && !g.limited() && g.gpuCap() == kSkinFaultLevel);
     r = skinOf(47000);
     r.running = false;   // STARTING, or STOPPED for the boot
     g.selectTable(r, false);
@@ -283,6 +284,18 @@ static void bandTests()
     bandIs(h, 14, true);
     h.tick(skinOf(47000));
     bandIs(h, 13, true);
+    // The profile override (machdep.piano_gpu_skin_profile 2): the docked curve without a cover; under the stock scenes the
+    // profile is nothing and machdep.piano_gpu_skin_table decides.
+    SkinGuard p;
+    p.selectTable(skinOf(30000), false, 1, 2);
+    p.tick(skinOf(30000));
+    CHECK(p.table() == 3);
+    bandIs(p, 14, true);
+    p.tick(skinOf(47000));
+    bandIs(p, 13, true);
+    p.selectTable(skinOf(30000, 40000, 0), true, 0, 2);
+    p.tick(skinOf(30000, 40000, 0));
+    CHECK(p.table() == 0);
   }
 }
 

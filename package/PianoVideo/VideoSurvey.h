@@ -282,13 +282,15 @@ constexpr SkinBand kSkinBandsDockedEnvelope[] = {{46000, 44000, 13}, {48000, 460
 class SkinGuard {
  public:
   // Before a tick (selectTable, :57-65). The skin policy in force selects the table: the envelope (1) takes the envelope curve,
-  // the docked one with the cover attached; the stock scenes (0) Android's normal one, or the docked table while
-  // machdep.piano_gpu_skin_table reads 1 (boardTable; PianoVideo passes 0, its default: that sysctl is PianoA830's). A change
-  // keeps the rung the leaving envelope held until a valid reading cools under it (:61-64, :111-112).
-  void selectTable(const SkinReading &r, bool coverAttached, uint32_t boardTable = 0)
+  // the docked one in the docked profile; the stock scenes (0) the docked table while machdep.piano_gpu_skin_table reads 1
+  // (PianoA830's boot default), else Android's normal one. The docked profile is the cover attached, or the profile override
+  // machdep.piano_gpu_skin_profile at 2 (PianoVideo reads both sysctls by name). A change keeps the rung the leaving envelope
+  // held until a valid reading cools under it (:61-64, :111-112).
+  void selectTable(const SkinReading &r, bool coverAttached, uint32_t boardTable = 1, uint32_t overrideMode = 0)
   {
-    if (r.read) envelopePolicy_ = r.skinPolicy == 1;                                                          // :58
-    const uint8_t next = envelopePolicy_ ? uint8_t(coverAttached ? 3 : 2) : uint8_t(boardTable == 1 ? 1 : 0);  // :59-60
+    if (r.read) envelopePolicy_ = r.skinPolicy == 1;                                                         // :58
+    const bool dockedProfile = overrideMode == 2 || (overrideMode == 0 && coverAttached);                    // :59
+    const uint8_t next = envelopePolicy_ ? uint8_t(dockedProfile ? 3 : 2) : uint8_t(boardTable == 1 ? 1 : 0);  // :60
     if (next != table_) {
       previous_ = next >= 2 && table_ >= 2 ? activeBand() : 0;                                                 // :62
       table_ = next;
