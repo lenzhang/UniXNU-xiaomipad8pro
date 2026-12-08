@@ -9,7 +9,7 @@
 //   piano_ram_page_managed(ppnum_t)   the page is memory the VM manages: inside the probed window and not an excluded range, or
 //                                      an adopted page of the DRAM outside the window. Firmware memory, carve-outs, a run the loader
 //                                      listed and the probe refused, and the address-space gap answer false.
-//   piano_vm_pressure_register_class/unregister(fn, ref, cls)   the VM's pressure calls (at most 8 handlers; PIANO_VM_PRESSURE_*
+//   piano_vm_pressure_register_class/unregister(fn, ref, cls)   the VM's pressure calls (at most 16 handlers; PIANO_VM_PRESSURE_*
 //                                      below): one pass calls the classes in the order CACHE, BACKGROUND, FOREGROUND,
 //                                      RENDER_SERVER, and inside a class the order of registration. register(fn, ref) is the ABI
 //                                      of before the classes and means FOREGROUND.
@@ -19,6 +19,13 @@
 //                        mapped, but a managed page's aperture mapping is a different question from its ownership).
 //   is_dram_addr(pa)     the PA is inside a DDR bank the loader probed (gDramBase/gDramSize, darwinboot-dram-banks).
 //   gDramBase, gDramSize  the probed DRAM: its top is what an SMMU output-size gate must reach.
+// and what 0139 added for the memory policy's ledger and synchronous reclaim (POLICY-system-memory.md 2.4, 2.6):
+//   piano_vm_pressure_register_bytes(fn, ref, cls)   a handler that returns the bytes it released; the two register functions
+//                                      above keep their ABI and their handler (void: it counts 0).
+//   piano_vm_pressure_reclaim(below_class, want)     a driver whose allocation failed runs the classes below its own on its own
+//                                      thread and retries once; it replaces a call into another driver (PianoVideo used to ask
+//                                      PianoA830 through "piano-gpu-reclaim-memory").
+//   piano_mem_ledger_register(row)        the driver's row of machdep.piano_mem (PianoMem.h), filled from its counters.
 //
 // Three questions, three answers:
 //   managed      may this page be given to hardware (scanout, a DMA arena, an SMMU leaf)?   pageManaged()
@@ -48,6 +55,7 @@ extern "C" {
 #define PIANO_VM_PRESSURE_CRITICAL  3u
 #define PIANO_VM_PRESSURE_LEVEL_CHANGE   0x1u   /* the level changed since the last call */
 #define PIANO_VM_PRESSURE_WIRED_SHORTAGE 0x2u   /* a thread wiring memory is waiting for pages */
+#define PIANO_VM_PRESSURE_SYNCHRONOUS   0x4u   /* k27 0139: this pass is a driver's piano_vm_pressure_reclaim, on its own thread */
 
 /* The arbitration classes of a pressure handler (ADDENDUM-arbitration.md 2): when several clients want pages at once, one pass
  * calls every handler of the cache class, then the background class, then the foreground class, then the render-server class;
@@ -58,8 +66,10 @@ extern "C" {
  *                 camera's idle frame backing (PianoCamera); the wallpaper decode parks on its still by itself.
  *   FOREGROUND    a live client's own caches only: nothing a working client is using. The class register(fn, ref) means.
  *   RENDER_SERVER WindowServer's GPU connection, after every other handler whatever its activity (PianoA830).
- * A handler runs on the kernel's pressure thread with no VM lock held: it takes its own locks by try-lock only, never waits for a
- * lock a thread wiring memory may hold, and never frees backing its hardware is writing. */
+ * A handler runs with no VM lock held and no lock of the kernel's table: on the kernel's pressure thread, or on the thread of a driver
+ * that asked for a synchronous pass (piano_vm_pressure_reclaim). It takes its own locks by try-lock only, never waits for a lock a
+ * thread wiring memory may hold (or one the driver whose thread runs the pass may hold), and never frees backing its hardware is
+ * writing. */
 #define PIANO_VM_PRESSURE_CLASS_CACHE         0u
 #define PIANO_VM_PRESSURE_CLASS_BACKGROUND    1u
 #define PIANO_VM_PRESSURE_CLASS_FOREGROUND    2u
@@ -307,15 +317,34 @@ extern int arm_is_dram_address(uint64_t addr);               /* the PA is inside
 #define is_dram_addr(addr) arm_is_dram_address((uint64_t)(addr))
 #endif
 
-/* ---- the KPI, as the kernel exports it (k27 0136, osfmk/arm64/piano_vm_kpi.h). A kext links these symbols;
+/* ---- the KPI, as the kernel exports it (k27 0136 and 0139, osfmk/arm64/piano_vm_kpi.h). A kext links these symbols;
  * check-kext-imports.py proves it. ---- */
 extern "C" {
 bool piano_ram_page_managed(ppnum_t pn);
 #if defined(KERNEL)
+/* The handler of the ABI of before k27 0139: it returns nothing, so it counts 0 - it frees on the driver's own thread, or only notes
+ * the request (the camera's wake, the Wi-Fi ladder's answer). */
 typedef void (*piano_vm_pressure_fn)(void *ref, uint32_t reasons, uint32_t level);
+/* The handler of k27 0139: the bytes the call released to the pool (purged, or unwired for the VM to take), 0 when it released
+ * nothing now. The kernel's ledger (reclaimed=) and a synchronous caller's stop read it. */
+typedef uint64_t (*piano_vm_pressure_bytes_fn)(void *ref, uint32_t reasons, uint32_t level);
 kern_return_t piano_vm_pressure_register_class(piano_vm_pressure_fn fn, void *ref, uint32_t cls);   /* cls: PIANO_VM_PRESSURE_CLASS_*; an unknown class is KERN_INVALID_ARGUMENT */
 kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);                     /* the foreground class */
+kern_return_t piano_vm_pressure_register_bytes(piano_vm_pressure_bytes_fn fn, void *ref, uint32_t cls);   /* k27 0139 */
 kern_return_t piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref);
+/* A handler registered by piano_vm_pressure_register_bytes is unregistered by the pointer it was registered with. */
+inline kern_return_t piano_vm_pressure_unregister_bytes(piano_vm_pressure_bytes_fn fn, void *ref)
+{
+  piano_vm_pressure_fn pointer;
+  __builtin_memcpy(&pointer, &fn, sizeof pointer);
+  return piano_vm_pressure_unregister(pointer, ref);
+}
+/* k27 0139: a driver whose allocation failed (want bytes) asks for the classes below its own class, once, from its own thread,
+ * which may sleep (it waits for a pass in flight; a handler may sleep). Returns the bytes the handlers reported; 0 and nothing is
+ * called for want 0, for a class that is not one, and from inside a handler (refused and counted). No handler waits for the caller:
+ * the pass holds no lock across a call and the handlers take their own locks by try-lock only. The caller retries once and counts
+ * its ledger row's refused-memory= when that fails too. */
+uint64_t piano_vm_pressure_reclaim(uint32_t below_class, uint64_t want_bytes);
 #endif
 }
 
