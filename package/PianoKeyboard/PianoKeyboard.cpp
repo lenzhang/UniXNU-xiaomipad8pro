@@ -2058,10 +2058,20 @@ void PianoKeyboard::sleepPark()
   fStatusCfg = rd32(status + kIntrCfg);
   wr32(status + kIntrCfg, latchCfg(fStatusCfg, false));
   wr32(status + kIntrStatus, 0);
-  if (d.arm) wr32(status + kIntrCfg, latchCfg(fStatusCfg, true));
-  note("sleep %u: scanning stopped, MCU %s; gpio95 latch %s (%s): INTR_CFG %08x -> %08x", n,
+  unsigned postArmStatus = 0, ackedStatus = 0;
+  if (d.arm) {
+    wr32(status + kIntrCfg, latchCfg(fStatusCfg, true));
+    postArmStatus = rd32(status + kIntrStatus) & 1u;
+    wr32(status + kIntrStatus, 0);   // ack the INTR_CFG change (pinctrl-msm.c:1186-1187)
+    ackedStatus = rd32(status + kIntrStatus) & 1u;
+    if (ackedStatus) {
+      wr32(status + kIntrStatus, 0);   // one bounded re-ack if the spurious latch reappears
+      ackedStatus = rd32(status + kIntrStatus) & 1u;
+    }
+  }
+  note("sleep %u: scanning stopped, MCU %s; gpio95 latch %s (%s): INTR_CFG %08x -> %08x; post-arm status %u -> acked %u", n,
        fCover.running() ? "running (piano-keyboard-blank=0)" : "blanked", d.arm ? "ARMED" : "off", d.why, fStatusCfg,
-       rd32(status + kIntrCfg));
+       rd32(status + kIntrCfg), postArmStatus, ackedStatus);
   IOLockLock(fSleepLock);
   fParked = true;
   IOLockWakeup(fSleepLock, &fParked, false);

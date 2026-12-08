@@ -1466,7 +1466,11 @@ static void parkLatch(TlmmLatch &t, bool arm)
   const uint32_t found = t.cfg;
   t.writeCfg(latchCfg(found, false));
   t.ack();
-  if (arm) t.writeCfg(latchCfg(found, true));
+  if (arm) {
+    t.writeCfg(latchCfg(found, true));
+    t.ack();
+    if (t.status & 1u) t.ack();
+  }
 }
 
 // The power policy parts (CoverPower.h): the gate, the latch, the MCU's power.
