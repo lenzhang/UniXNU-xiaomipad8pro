@@ -10,6 +10,8 @@
 # of the gate, the flush on a model of DRV2's registers, ss3 only after a flush, both sets disarmed after the wake) the same way.
 # k27 0088 (piano_sleep_sched_policy.h: macOS's scheduled wakes as the suspend's timer, their kinds, the stale / used-up rules,
 # the battery check, 0062 / 0082's timer unchanged when first or alone) the same way;
+# k27 0140 (piano_cpuidle_gate_policy.h: piano-cpuidle's PSCI states only after the secondary CPUs' bring-up: level 0 until two
+# checks 1 s apart found every CPU up, or 30 s; a sysctl-set level stays) the same way, and a check of the patch's kernel code.
 # k27 0087 changes the rpmh header (the wake set's commands ask for a response).
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
@@ -17,7 +19,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/piano-pm.XXXXXX")
 trap 'rm -rf -- "$T"' EXIT
 S=$D/tooling/k27/piano-pm
 for t in test_piano_pm_policy test_piano_s2idle_policy test_piano_sleep_next_policy test_piano_rpmh_sleep_policy \
-    test_piano_sleep_sched_policy; do
+    test_piano_sleep_sched_policy test_piano_cpuidle_gate_policy; do
   "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O2 -I "$S" "$S/$t.c" -o "$T/$t"
   "$T/$t"
   "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$S" \
@@ -26,11 +28,15 @@ for t in test_piano_pm_policy test_piano_s2idle_policy test_piano_sleep_next_pol
 done
 # (0062 adds the stray-SPI mask to 0061's header; 0086 adds piano_rpmh_sleep_policy.h, 0087 changes it: applied in order)
 for pair in 0061,0062:piano_pm_policy.h 0064:piano_s2idle_policy.h 0082:piano_sleep_next_policy.h 0086,0087:piano_rpmh_sleep_policy.h \
-    0088:piano_sleep_sched_policy.h; do
+    0088:piano_sleep_sched_policy.h 0140:piano_cpuidle_gate_policy.h; do
   patches=()
   for n in $(echo "${pair%%:*}" | tr , ' '); do patches+=("$D"/patches/k27/"$n"-*.patch); done
   python3 "$D/tooling/k27/check-policy-header.py" "osfmk/arm64/${pair#*:}" "$S/${pair#*:}" "${patches[@]}"
 done
+# 0140's kernel code: the level in force starts at the gate's initial level (not the boot argument's), the gate is armed from init,
+# its tick raises through the policy header and a sysctl write marks the level as set (fails on the pre-0140 init, which stored
+# the argument's level in force at once).
+python3 -I "$D/tooling/k27/check-cpuidle-gate-patch.py" "$D"/patches/k27/0140-*.patch
 # --kext: package/include/PianoPowerContract.h compiled as a kext (the k27 objects' recipe, -Werror), and with K27_KERNEL set
 # (a 0062 kernel) its imports resolved against that kernel.
 if [ "${1:-}" = --kext ]; then
