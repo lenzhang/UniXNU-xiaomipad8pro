@@ -930,13 +930,16 @@ namespace {
 #ifdef ADRENO830_MACOS
 static_assert(nativereclaim::LevelWarning==PIANO_VM_PRESSURE_WARNING && nativereclaim::LevelCritical==PIANO_VM_PRESSURE_CRITICAL,
     "the reclaim order reads the WP1 KPI's levels");
+static_assert(nativereclaim::ReasonShortage==PIANO_VM_PRESSURE_WIRED_SHORTAGE,"the reclaim order reads the WP1 KPI's reasons");
 static_assert(+nativereclaim::MaxClients==+NativeAdrenoMaxClients,"the reclaim order's client table is the shell's");
 uint32_t pressureLevel,shortagePending,reclaimRunning;
 
-/* One reclaim pass in the order of NativeAdrenoReclaim.h. Returns kIOReturnSuccess when the pass ran (whatever it found),
- * kIOReturnNotReady with no published GPU or during a recovery or after a loss, kIOReturnBusy while another pass runs or another
- * thread holds the registry. The order of the clients is decided by the header and is what test_reclaim.cpp checks. */
-IOReturn reclaimGpu(uint32_t level,bool shortage,bool may_wake)
+/* One reclaim pass in the order of NativeAdrenoReclaim.h, over the steps it is given: a class handler runs its own step (the
+ * kernel calls the classes in this order, k27 0136), the synchronous reclaim and the tick run all of them. Returns kIOReturnSuccess
+ * when the pass ran (whatever it found), kIOReturnNotReady with no published GPU or during a recovery or after a loss, kIOReturnBusy
+ * while another pass runs or another thread holds the registry. The order of the clients is decided by the header and is what
+ * test_reclaim.cpp checks. */
+IOReturn reclaimGpu(uint32_t level,bool shortage,bool may_wake,uint8_t steps=nativereclaim::StepAll)
 {
     if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || recovering() || lost())return kIOReturnNotReady;
     if(__atomic_exchange_n(&reclaimRunning,1u,__ATOMIC_ACQUIRE))return kIOReturnBusy;
@@ -952,7 +955,7 @@ IOReturn reclaimGpu(uint32_t level,bool shortage,bool may_wake)
     IOLockUnlock(g.lock);
     const uint64_t quiet_before=nativereclaim::quietBefore(nowUs(),shortage,level);
     nativereclaim::order(clients,count);
-    if(nativereclaim::volatileFirst(shortage,level)) {
+    if(nativereclaim::discardsVolatile(steps,shortage,level)) {
         for(unsigned i=0;i<count;++i)AGXDeviceUserClient::tryReclaim(clients[i].slot,clients[i].id,quiet_before,true);
     }
     // The VM-pressure callback must run without waiting for a wiring thread.
@@ -960,7 +963,7 @@ IOReturn reclaimGpu(uint32_t level,bool shortage,bool may_wake)
     A830PowerState *wake=nullptr;
     if(may_wake) {
         for(unsigned i=0;i<count;++i) {
-            if(nativereclaim::parks(clients[i],quiet_before) &&
+            if(nativereclaim::parks(clients[i],quiet_before,steps) &&
                 AGXDeviceUserClient::tryReclaim(clients[i].slot,clients[i].id,quiet_before,false,true)) {
                 wake=wakeVmIfSlumber();
                 break;
@@ -968,20 +971,27 @@ IOReturn reclaimGpu(uint32_t level,bool shortage,bool may_wake)
         }
     }
     for(unsigned i=0;i<count;++i) {
-        if(nativereclaim::parks(clients[i],quiet_before))
+        if(nativereclaim::parks(clients[i],quiet_before,steps))
             AGXDeviceUserClient::tryReclaim(clients[i].slot,clients[i].id,quiet_before,false);
     }
     if(wake)wake->release();
     return kIOReturnSuccess;
 }
 
-void gpuMemoryPressure(void *,uint32_t reasons,uint32_t level)
+/* The kernel's pressure pass calls the GPU once per arbitration class (k27 0136; UniXNU-piano ADDENDUM-arbitration.md 2): its
+ * Volatile BO discard with the caches, the quiet connections' park with the background clients, the render server's park last
+ * of all. Each call notes the level for the tick (the same values, thrice) and runs only its step; reclaimGpu is try-locks
+ * only, so a step that finds another pass running is not run now (the pass in flight, the next pass or the tick runs it). */
+static void gpuPressureStep(uint8_t step,uint32_t reasons,uint32_t level)
 {
     __atomic_store_n(&pressureLevel,level,__ATOMIC_RELAXED);
     const bool shortage=(reasons&PIANO_VM_PRESSURE_WIRED_SHORTAGE)!=0;
     if(shortage)__atomic_store_n(&shortagePending,1u,__ATOMIC_RELAXED);
-    if(shortage || level>=PIANO_VM_PRESSURE_WARNING)(void)reclaimGpu(level,shortage,false);
+    if(nativereclaim::reclaims(reasons,level))(void)reclaimGpu(level,shortage,false,step);
 }
+void gpuCachePressure(void *,uint32_t reasons,uint32_t level) {gpuPressureStep(nativereclaim::StepCache,reasons,level);}
+void gpuBackgroundPressure(void *,uint32_t reasons,uint32_t level) {gpuPressureStep(nativereclaim::StepBackground,reasons,level);}
+void gpuRenderServerPressure(void *,uint32_t reasons,uint32_t level) {gpuPressureStep(nativereclaim::StepRenderServer,reasons,level);}
 #endif
 
 CoreBox *slotBox(unsigned s)
@@ -2854,9 +2864,15 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     }
 #endif
 #ifdef ADRENO830_MACOS
-    // The published service and its VM have boot lifetime.
-    if(piano_vm_pressure_register(gpuMemoryPressure,nullptr)!=KERN_SUCCESS)
-        boot_progress_gpu_event("GPU VM pressure handler registration failed");
+    // The published service and its VM have boot lifetime. The kernel's pressure pass calls the GPU once per arbitration class
+    // (k27 0136): its cache step with the caches, its quiet connections' park with the background clients, the render server last.
+    static const struct {piano_vm_pressure_fn fn;uint32_t cls;} handlers[]={
+        {gpuCachePressure,PIANO_VM_PRESSURE_CLASS_CACHE},{gpuBackgroundPressure,PIANO_VM_PRESSURE_CLASS_BACKGROUND},
+        {gpuRenderServerPressure,PIANO_VM_PRESSURE_CLASS_RENDER_SERVER}};
+    for(const auto &handler:handlers) {
+        if(piano_vm_pressure_register_class(handler.fn,nullptr,handler.cls)!=KERN_SUCCESS)
+            boot_progress_gpu_event("GPU VM pressure handler registration failed");
+    }
 #endif
     service->registerService();
     return kIOReturnSuccess;

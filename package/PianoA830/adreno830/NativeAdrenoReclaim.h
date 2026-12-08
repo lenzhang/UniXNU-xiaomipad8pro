@@ -11,11 +11,18 @@
  *    their pages without compressing them; a BO with a CPU or display lease is never volatile);
  *  - then the quiet connections' parked-eligible BOs, the quietest first, the render server after every other connection.
  * The levels are the WP1 KPI's, which are XNU's memorystatus levels 0..3. No constant caps a client's bytes: admission is what
- * XNU gives after a pass. */
+ * XNU gives after a pass.
+ * The steps of a pass are the kernel's arbitration classes (k27 0136 calls a pressure pass's handlers by class: the caches, the
+ * background clients, the foreground, the render server; UniXNU-piano ADDENDUM-arbitration.md 2). The shell registers one handler
+ * per class and each runs its step: the Volatile BO discard is the cache step, the quiet connections' park the background step,
+ * the render server's park the render-server step; the kernel's class order and the header's step order are the same. A caller
+ * that runs the whole pass itself (the synchronous reclaim, the once-a-second tick) names every step. */
 namespace nativereclaim {
 enum : uint32_t {LevelNormal=0,LevelWarning=1,LevelUrgent=2,LevelCritical=3};
 enum : uint64_t {QuietNormalUs=UINT64_C(10000000),QuietWarningUs=UINT64_C(1000000)};
 enum : unsigned {MaxClients=64};   /* the publish shell's NativeAdrenoMaxClients */
+enum : uint32_t {ReasonShortage=0x2};   /* the KPI's PIANO_VM_PRESSURE_WIRED_SHORTAGE (the shell checks the two agree) */
+enum : uint8_t {StepCache=1,StepBackground=2,StepRenderServer=4,StepAll=7};   /* a pass names the steps it runs */
 struct Client {unsigned slot,id;uint64_t last_activity_us;bool render_server;};
 
 /* The instant a connection's last call must not be later than, for it to be quiet. */
@@ -26,8 +33,16 @@ inline uint64_t quietBefore(uint64_t now_us,bool shortage,uint32_t level)
 }
 /* Whether a pass discards Volatile BOs before it parks anything. */
 inline bool volatileFirst(bool shortage,uint32_t level) {return shortage || level>=LevelWarning;}
-/* Whether a connection's parked-eligible BOs are parked by this pass. The render server is one too, last in the order. */
-inline bool parks(const Client &client,uint64_t quiet_before) {return client.last_activity_us<=quiet_before;}
+/* Whether a pass runs its Volatile BO discard: it names the cache step, and the discard comes first from the warning level or
+ * on a shortage. */
+inline bool discardsVolatile(uint8_t steps,bool shortage,uint32_t level) {return (steps&StepCache) && volatileFirst(shortage,level);}
+/* Whether a pressure call makes the shell run a pass: from the warning level, or whenever a thread wiring memory is short of
+ * pages (a change back to the normal level runs none). */
+inline bool reclaims(uint32_t reasons,uint32_t level) {return (reasons&ReasonShortage)!=0 || level>=LevelWarning;}
+/* Whether a connection's parked-eligible BOs are parked by this pass: it is quiet, and its step is one the pass runs (a quiet
+ * connection is the background step, the render server the render-server step, last in the order). */
+inline bool parks(const Client &client,uint64_t quiet_before,uint8_t steps=StepAll)
+{return client.last_activity_us<=quiet_before && (client.render_server?(steps&StepRenderServer)!=0:(steps&StepBackground)!=0);}
 
 /* In place: by last activity, the quietest first (equal activities keep their order); the render server after every other
  * connection whatever its activity. */

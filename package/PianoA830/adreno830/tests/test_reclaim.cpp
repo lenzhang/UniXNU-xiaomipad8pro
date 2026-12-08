@@ -3,13 +3,15 @@
  * half of the publish shell's reclaim pass (NativeAdrenoPublish.cpp reclaimGpu, which needs IOKit): when a connection is quiet
  * (10 s at the normal level, 1 s from the warning level, never at the critical level or while a thread wiring memory is short of
  * pages), which passes discard Volatile BOs first, and in which order the connections lose their parked-eligible BOs (the quietest
- * first, the render server after every other connection). The BO side (a busy connection, CPU and display leases, the Volatile
+ * first, the render server after every other connection). The pass's steps are the kernel's arbitration classes (k27 0136: the
+ * shell registers one handler per class and each runs its step). The BO side (a busy connection, CPU and display leases, the Volatile
  * round trip, a failed parking sync) is test_p1vm.cpp connectionResidency and parkSyncFailure.
  * host-test: NativeAdrenoReclaim.h */
 #include "NativeAdrenoReclaim.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 using nativereclaim::Client;
@@ -57,6 +59,21 @@ int main()
     CHECK(nativereclaim::parks(Client{1,1,0,false},0) && !nativereclaim::parks(Client{1,1,1,false},0));   /* the instant itself is quiet */
     CHECK(nativereclaim::parks(server,nativereclaim::quietBefore(now,true,nativereclaim::LevelNormal)));
     checks+=3;
+    /* The steps are the kernel's arbitration classes (k27 0136; the pressure pass calls the shell once per class): a class handler's
+     * pass runs its own step only, the synchronous reclaim and the tick run all of them. */
+    CHECK(nativereclaim::StepCache==1 && nativereclaim::StepBackground==2 && nativereclaim::StepRenderServer==4 && nativereclaim::StepAll==7);
+    CHECK(nativereclaim::discardsVolatile(nativereclaim::StepAll,false,nativereclaim::LevelWarning));         /* the whole pass, from the warning level */
+    CHECK(!nativereclaim::discardsVolatile(nativereclaim::StepBackground,true,nativereclaim::LevelCritical));  /* not the cache step's pass */
+    CHECK(!nativereclaim::discardsVolatile(nativereclaim::StepCache,false,nativereclaim::LevelNormal));        /* its step, but the level runs none yet */
+    CHECK(nativereclaim::discardsVolatile(nativereclaim::StepCache,true,nativereclaim::LevelNormal));          /* a shortage runs the cache step at once */
+    CHECK(nativereclaim::reclaims(0,nativereclaim::LevelWarning) && !nativereclaim::reclaims(0,nativereclaim::LevelNormal));
+    CHECK(nativereclaim::reclaims(nativereclaim::ReasonShortage,nativereclaim::LevelNormal) && !nativereclaim::reclaims(0x1,nativereclaim::LevelNormal));
+    CHECK(nativereclaim::parks(app,quiet,nativereclaim::StepBackground) && !nativereclaim::parks(app,quiet,nativereclaim::StepRenderServer) &&
+          !nativereclaim::parks(app,quiet,nativereclaim::StepCache));                                         /* a quiet connection is the background step's */
+    CHECK(nativereclaim::parks(server,now,nativereclaim::StepRenderServer) && !nativereclaim::parks(server,now,nativereclaim::StepBackground) &&
+          nativereclaim::parks(server,now,nativereclaim::StepAll));                                            /* the render server the render-server step's */
+    CHECK(!nativereclaim::parks(busy,quiet,nativereclaim::StepAll) && !nativereclaim::parks(busy,quiet,nativereclaim::StepBackground));   /* busy keeps its BOs whatever the step */
+    checks+=10;
     /* The order: the quietest first; the render server after every other connection whatever its activity; a busy client keeps
      * its place and is simply not parked by the normal-level pass. */
     {
@@ -89,7 +106,9 @@ int main()
         CHECK(same(one,reference({{9,90,1,false}})) && same(alone,reference({{0,1,900,true}})));
         checks+=6;
     }
-    /* Every random list, up to the shell's client count and with many equal activities: the header's order is the reference's. */
+    /* Every random list, up to the shell's client count and with many equal activities: the header's order is the reference's; and
+     * the kernel's two park calls (the background class, then the render-server class) park exactly the connections the whole pass
+     * parks, in its order (the render server after every other connection, whichever class call parks it). */
     for(unsigned round=0;round<20000;++round) {
         const unsigned count=1+unsigned(next()%(2*nativereclaim::MaxClients+1));
         std::vector<Client> clients;
@@ -99,10 +118,17 @@ int main()
         for(unsigned i=0;i<count;++i)ordered[i]=clients[i];
         nativereclaim::order(ordered,count);
         CHECK(same(ordered,reference(clients)));
+        const uint64_t soon=nativereclaim::quietBefore(now,false,nativereclaim::LevelWarning);
+        unsigned whole[2*nativereclaim::MaxClients+1],split[2*nativereclaim::MaxClients+1],parked=0,by_class=0;
+        for(unsigned i=0;i<count;++i)if(nativereclaim::parks(ordered[i],soon,nativereclaim::StepAll))whole[parked++]=ordered[i].slot;
+        for(unsigned i=0;i<count;++i)if(nativereclaim::parks(ordered[i],soon,nativereclaim::StepBackground))split[by_class++]=ordered[i].slot;
+        for(unsigned i=0;i<count;++i)if(nativereclaim::parks(ordered[i],soon,nativereclaim::StepRenderServer))split[by_class++]=ordered[i].slot;
+        CHECK(parked==by_class && !std::memcmp(whole,split,parked*sizeof whole[0]));
         ++orders;
     }
     std::printf("PASS: reclaim order (unified memory WP5): %u checks: quiet before 10 s / 1 s / 0 s by level and 0 on a shortage; Volatile BOs "
         "first from the warning level or a shortage; the quietest connection first, equal activities stable, the render server after every "
-        "other connection; %u random orders equal a stable sort\n",checks,orders);
+        "other connection; the class steps (cache, background, render server) are the whole pass; %u random orders equal a stable sort and "
+        "the two class calls park the whole pass's connections in its order\n",checks,orders);
     return 0;
 }
