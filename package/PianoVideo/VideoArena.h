@@ -104,6 +104,14 @@ struct ArenaCache {
 // buffer guards and the 2 MiB IOVA rounding are unchanged: every buffer sits at a 16 KiB offset of a page-aligned base.
 constexpr uint32_t kArenaAllocAlign = 4096;
 static_assert(kArenaAllocAlign == 4096 && !(16384 % kArenaAllocAlign), "a page-sized allocation keeps every buffer on its pages");
+// The physically contiguous runs of a page list, in page order: 1 for the contiguous arena XNU used to make, the page count
+// when no two pages are adjacent. The session arena log line reports it (pa-runs).
+inline unsigned paRuns(const uint64_t *pages, unsigned count)
+{
+  unsigned runs = 0;
+  for (unsigned i = 0; i < count; ++i) runs += !i || pages[i] != pages[i - 1] + 4096;
+  return runs;
+}
 
 // The arena's table: its L3 pages are allocated and both L1 entries of its range (HIGH: 2 and 3, LOW: 0 and 1) link their
 // L2 tables, so a session may cross the L1 boundary inside its range. The page count is what decides: today's table

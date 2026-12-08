@@ -1043,8 +1043,11 @@ struct KernelHw {
   }
   // One session's arena (VideoSession.h SessionArena): a fresh backing, or the parked one when the layout matches. core is the
   // live core memory: its pages join the uniqueness ledger, and its tables are the ones the arena is mapped through.
+  // The log line carries the backing's physically contiguous runs (pa-runs; 1 was the contiguous arena) and the time the
+  // backing took to get (alloc-us), for CK8: how close a 684 MiB open is to failing after hours of use.
   bool arenaAlloc(SessionArena &a, const Dma &core, uint32_t bytes)
   {
+    const uint64_t started = nowUs();
     auto *backing = takeIdleArena();
     if (backing && backing->bytes != bytes) {
       freeArena(backing);
@@ -1061,6 +1064,7 @@ struct KernelHw {
         return false;
       }
     }
+    const uint64_t allocUs = nowUs() - started;
     auto *base = reinterpret_cast<uint8_t *>(backing->map->getVirtualAddress());
     bzero(base, bytes);
     ::cleanToPoc(base, bytes);
@@ -1070,7 +1074,8 @@ struct KernelHw {
     a.owner = backing;
     a.mixed = true;
     __atomic_store_n(&activeArenaBytes, bytes, __ATOMIC_RELAXED);
-    ::note("session arena %s bytes %u pages %u", reused ? "reused" : "allocated", bytes, bytes / 4096);
+    ::note("session arena %s bytes %u pages %u pa-runs %u alloc-us %llu", reused ? "reused" : "allocated", bytes, bytes / 4096,
+           session::paRuns(backing->pages, bytes / 4096), (unsigned long long)allocUs);
     return true;
   }
   // The arena object reads empty afterwards; its backing is parked for the next matching layout or freed.
