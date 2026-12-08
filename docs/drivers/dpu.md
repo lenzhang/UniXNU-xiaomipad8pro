@@ -450,6 +450,16 @@ reverts, the policy and a 30 s session), `dpu_pcc_host.cpp` (S31.32 both sign co
 pow, S3.15 words, the stores read back by the survey's decoder, the gamma fit), `dpu_panel_host.cpp` (the packet, the stores and
 their restore, blanking with and without the hardware's block, refusals, the sleep/wake order and timing, 50 cycles, failures).
 
+Header variables shared between translation units (`DpuHw.h`'s `pageManagedHook` and `dramTopHook`, `VideoHw.h`'s pair): the kext is
+compiled with `-fapple-kext`, which gives a C++17 `inline` variable internal linkage (kxld and the fileset KC have no weak coalescing),
+so every translation unit owns a private copy. `PianoDpu.cpp` bound its copy while `DpuFlip.cpp`'s SMMU gate read its own constant
+nullptr ("the DRAM top was not probed", the bank refused, every frame CPU-copied: the r5u9u boot); the host tests link with a normal
+compiler, which merges the variable, so no host test can see it. Such a variable is therefore `extern` under `#ifdef KERNEL` with exactly
+one definition in the kext's `.cpp` (`inline` only in the host-test branch). `tooling/k27/check-kext-header-linkage.py` enforces it: a
+lint over `package/**/*.h` (no mutable namespace-scope `inline` variable outside the host-test branch; CI runs it with its self-test as
+`tooling/k27/test-check-kext-header-linkage.py`) and an object check (with the pinned k27 tree: `nm -m` of `DpuFlip.o`, `PianoDpu.o`
+and `PianoVideo.o` must show the hooks as an undefined external reference there and one external definition in the owner).
+
 ## 8. Hardware test plan (RAM boots; B1a and B1c's plan unattended, the rest attended)
 
 ```sh
