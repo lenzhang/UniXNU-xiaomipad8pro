@@ -357,6 +357,10 @@ class PilAdoptionFixtures(unittest.TestCase):
             self.assertTrue(any(base_ <= a and b <= base_ + size for base_, size in self.outside(base)), f'{a:#x}..{b:#x} adopted whole')
         for a, b in ((0x9b000000, 0x9ee00000), (0xa3400000, 0xa7000000)):     # the node zone; the remainder, ramoops and Demura
             self.assertFalse(any(base_ < b and base_ + size > a for base_, size in self.outside(base)), f'{a:#x}..{b:#x} stays out')
+        # The two spans are runs of their own (the console's per-run lines read 70144 and 17920 pages), never merged into a neighbour.
+        self.assertIn((PIL_MODEM[0], 70144 * PAGE), self.outside(base))
+        self.assertIn((PIL_TAIL[0], 17920 * PAGE), self.outside(base))
+        self.assertEqual(self.outside(base), sorted(self.outside(base)))
         # Today's outside runs are inside the adopted ones: nothing was lost.
         for a, size in self.outside(today):
             self.assertTrue(any(b <= a and a + size <= b + s for b, s in self.outside(base)))

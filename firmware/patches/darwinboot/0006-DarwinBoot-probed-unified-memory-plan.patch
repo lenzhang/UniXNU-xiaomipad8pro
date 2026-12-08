@@ -1797,10 +1797,10 @@ index 0000000..c354310
 +#endif
 diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
 new file mode 100644
-index 0000000..b9028f1
+index 0000000..d6b8b80
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/MemoryPlan.h
-@@ -0,0 +1,858 @@
+@@ -0,0 +1,861 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_MEMORY_PLAN_H
 +#define DARWINBOOT_MEMORY_PLAN_H
@@ -2508,18 +2508,21 @@ index 0000000..b9028f1
 +                      plan->low, plan->low_count, holes, hole_count)) { goto fail; }
 +    mp_copy(plan->kept, kept, kept_count * sizeof(kept[0])); plan->kept_count = kept_count;
 +  }
-+  if (adopt && pil_count) {
-+    // The adopted spans join the eligible pages; plan->pil_pages counts what survives the DMA holes.
-+    MEMORY_PLAN_RANGE kept_pil[64]; unsigned int kept_pil_count = 0;
-+    if (!mp_subtract(kept_pil, &kept_pil_count, 64, pil, pil_count, holes, hole_count)) { goto fail; }
-+    plan->pil_pages = mp_sum(kept_pil, kept_pil_count) / MEMORY_PLAN_PAGE;
-+    for (unsigned int i = 0; i < pil_count; ++i) {
-+      if (!mp_add(eligible, &eligible_count, 256, pil[i].base, pil[i].size)) { goto fail; }
-+    }
-+    if (!mp_normalize(eligible, &eligible_count)) { goto fail; }
-+  }
 +  if (!mp_subtract(plan->outside, &plan->outside_count, MEMORY_PLAN_MAX_OUTSIDE,
 +                   eligible, eligible_count, holes, hole_count)) { goto fail; }
++  if (adopt && pil_count) {
++    // The adopted spans are runs of their own (never merged into a neighbour: the kernel's per-run line then names each span and
++    // its refusals), less the DMA holes; plan->pil_pages counts them. Merged into the sorted outside list.
++    MEMORY_PLAN_RANGE pil_out[64], merged[MEMORY_PLAN_MAX_OUTSIDE]; unsigned int pil_out_count = 0, n = 0, i = 0, j = 0;
++    if (!mp_subtract(pil_out, &pil_out_count, 64, pil, pil_count, holes, hole_count)) { goto fail; }
++    plan->pil_pages = mp_sum(pil_out, pil_out_count) / MEMORY_PLAN_PAGE;
++    while (i < plan->outside_count || j < pil_out_count) {
++      if (n >= MEMORY_PLAN_MAX_OUTSIDE) { goto fail; }
++      if (j >= pil_out_count || (i < plan->outside_count && plan->outside[i].base < pil_out[j].base)) { merged[n++] = plan->outside[i++]; }
++      else { merged[n++] = pil_out[j++]; }
++    }
++    mp_copy(plan->outside, merged, n * sizeof(merged[0])); plan->outside_count = n;
++  }
 +  plan->outside_bytes = mp_sum(plan->outside, plan->outside_count);
 +  if (adopt && plan->pil_pages) { plan->pil_gate |= MEMORY_PLAN_PIL_ADOPTED; }
 +  return 1;
@@ -2661,10 +2664,10 @@ index 0000000..b9028f1
 +#endif
 diff --git a/Test/adsp-state.c b/Test/adsp-state.c
 new file mode 100644
-index 0000000..ef349d8
+index 0000000..0b5add9
 --- /dev/null
 +++ b/Test/adsp-state.c
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,291 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// The ADSP-state reader (AdspState.h, gate (b) of the PIL adoption) over the SMEM, AOSS and RSC states a unit can hand DarwinBoot,
 +// and the finalize it feeds. Everything is a read: the fixture has no write hook (INHERITED_DMA_WRITE aborts), a read outside
@@ -2923,8 +2926,9 @@ index 0000000..ef349d8
 +  plan_fixture(&p);
 +  assert(MemoryPlanFinalizePil(&p, kPilMap, 2, no_dma, 0, verdict));
 +  assert(p.pil_gate == (MEMORY_PLAN_PIL_GATES | MEMORY_PLAN_PIL_ADOPTED) && p.pil_pages == 88064u);
-+  assert(p.outside_count == 2 && p.outside[0].base == 0x89d80000ULL && p.outside[0].size == 0x9b000000ULL - 0x89d80000ULL);
-+  assert(p.outside[1].base == 0x9ee00000ULL && p.outside[1].size == 0xa3400000ULL - 0x9ee00000ULL);
++  assert(p.outside_count == 3 && p.outside[0].base == 0x89d80000ULL && p.outside[0].size == 0x80000ULL);
++  assert(p.outside[1].base == 0x89e00000ULL && p.outside[1].size == 70144ULL * 4096ULL);       // the console's per-run lines: 70144 ...
++  assert(p.outside[2].base == 0x9ee00000ULL && p.outside[2].size == 17920ULL * 4096ULL);       // ... and 17920 pages
 +  assert(p.outside_bytes == 0x80000ULL + 88064ULL * 4096ULL && p.outside_bytes - today.outside_bytes == 360710144ULL);
 +  printf("pil-adopt: stopped reader -> outside %u runs, +%llu pages (%llu bytes), gate %#x\n", p.outside_count,
 +         (unsigned long long)p.pil_pages, (unsigned long long)(p.outside_bytes - today.outside_bytes), p.pil_gate);
@@ -3717,10 +3721,10 @@ index 0000000..c7a6aac
 +}
 diff --git a/Test/memory-plan.c b/Test/memory-plan.c
 new file mode 100644
-index 0000000..17f0328
+index 0000000..41e6da2
 --- /dev/null
 +++ b/Test/memory-plan.c
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,344 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include <assert.h>
 +#include <stdio.h>
@@ -3977,9 +3981,11 @@ index 0000000..17f0328
 +  assert(pil_bytes == 344 * MiB && 70144ULL + 17920ULL == 88064ULL);
 +  // (a)+(b stopped)+(c): the two spans, 70144 + 17920 pages.
 +  pil_plan(&p);
-+  pil_expect(&p, pil_map, 2, none, 0, MEMORY_PLAN_ADSP_STOPPED, 2, today + pil_bytes, 88064ULL, MEMORY_PLAN_PIL_GATES | MEMORY_PLAN_PIL_ADOPTED);
-+  assert(p.outside[0].base == 0x89d80000ULL && p.outside[0].size == 0x9b000000ULL - 0x89d80000ULL);   // merged with the conventional run
-+  assert(p.outside[1].base == 0x9ee00000ULL && p.outside[1].size == 0xa3400000ULL - 0x9ee00000ULL);
++  pil_expect(&p, pil_map, 2, none, 0, MEMORY_PLAN_ADSP_STOPPED, 3, today + pil_bytes, 88064ULL, MEMORY_PLAN_PIL_GATES | MEMORY_PLAN_PIL_ADOPTED);
++  // Three runs, never merged: the 128 conventional pages, the modem span (70144 pages) and the pil-tail (17920 pages).
++  assert(p.outside[0].base == 0x89d80000ULL && p.outside[0].size == 0x80000ULL);
++  assert(p.outside[1].base == 0x89e00000ULL && p.outside[1].size == 70144ULL * MEMORY_PLAN_PAGE);
++  assert(p.outside[2].base == 0x9ee00000ULL && p.outside[2].size == 17920ULL * MEMORY_PLAN_PAGE);
 +  // Each of the gates alone refuses, the result today's: 128 pages, one run.
 +  pil_plan(&p);
 +  pil_expect(&p, pil_map, 2, none, 0, MEMORY_PLAN_ADSP_RUNNING, 1, today, 0, MEMORY_PLAN_PIL_MPSS | MEMORY_PLAN_PIL_DMA);
@@ -4006,9 +4012,9 @@ index 0000000..17f0328
 +  // The node zone (0x9b000000..0x9ee00000) and the 1 MiB at the row's end are never adopted, even if a plan's low runs reached them.
 +  pil_plan(&p);
 +  p.low_count = 1; set_range(&p.low[0], 0x89d80000ULL, 0xa3500000ULL);
-+  pil_expect(&p, pil_map, 2, none, 0, MEMORY_PLAN_ADSP_STOPPED, 2, today + pil_bytes, 88064ULL, MEMORY_PLAN_PIL_GATES | MEMORY_PLAN_PIL_ADOPTED);
-+  assert(p.outside[0].base == 0x89d80000ULL && p.outside[0].size == 0x9b000000ULL - 0x89d80000ULL);
-+  assert(p.outside[1].base == 0x9ee00000ULL && p.outside[1].size == 0xa3400000ULL - 0x9ee00000ULL);
++  pil_expect(&p, pil_map, 2, none, 0, MEMORY_PLAN_ADSP_STOPPED, 3, today + pil_bytes, 88064ULL, MEMORY_PLAN_PIL_GATES | MEMORY_PLAN_PIL_ADOPTED);
++  assert(p.outside[1].base == 0x89e00000ULL && p.outside[1].size == 0x9b000000ULL - 0x89e00000ULL);
++  assert(p.outside[2].base == 0x9ee00000ULL && p.outside[2].size == 0xa3400000ULL - 0x9ee00000ULL);
 +}
 +
 +// The disabled mpss node is released by the build and held again by the finalize unless all three gates pass: a map that calls
@@ -4041,7 +4047,7 @@ index 0000000..17f0328
 +  pil_plan(&p);
 +  assert(MemoryPlanFinalizePil(&p, pil_map, 2, dma, 1, MEMORY_PLAN_ADSP_STOPPED));
 +  assert(p.pil_pages == 88064ULL - 2 && p.kept_count == 1 && p.kept[0].base == 0xa0000000ULL && p.kept[0].size == 0x2000ULL);
-+  assert(p.outside_count == 3);
++  assert(p.outside_count == 4);                                                        // conventional, modem, the tail in two pieces
 +}
 +
 +int main(void) {
