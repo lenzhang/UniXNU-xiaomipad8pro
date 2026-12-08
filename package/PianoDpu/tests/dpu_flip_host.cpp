@@ -2954,9 +2954,333 @@ static void testYuvCursorRoute()
   std::puts("PianoDpu YUV base: the cursor route takes the staged video program and refuses foreign pipes, formats and CSC/scaler state");
 }
 
+// ------------------------------------------------------------------------------------- piano-dpu-yuv: the fullscreen video flip
+// The programming trace of a BGRA session (flips, the cursor over them, the way back), as a hash: the same function runs on main's
+// sources (docs/drivers/dpu.md, increment 2: the switch at 0 changes no register write).
+static uint64_t traceHash(const std::vector<std::pair<uint64_t, uint32_t>> &writes)
+{
+  uint64_t h = 1469598103934665603ull;
+  for (const auto &[pa, v] : writes) {
+    h = (h ^ pa) * 1099511628211ull;
+    h = (h ^ v) * 1099511628211ull;
+  }
+  return h;
+}
+static uint64_t bgraSessionHash(bool yuvSwitch)
+{
+  Rig r;
+  (void)yuvSwitch;
+  CHECK(readyCursor(r));
+#ifndef PIANO_DPU_YUV_MAIN
+  r.f.cfg.yuv = yuvSwitch;
+#endif
+  FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), glyph(kXnuDramBase + 0x6000000, 65536);
+  r.dpu.writes.clear();
+  auto q = req(&a);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  auto c = cursorReq(&glyph);
+  CHECK(r.f.requestCursor(c) == PianoDpuCursorResult::shown);
+  c = cursorReq(&glyph, 1590, 200);
+  CHECK(r.f.requestCursor(c) == PianoDpuCursorResult::shown);
+  q = req(&b);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  CHECK(r.f.clearCursor());
+  q = req(nullptr);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  return traceHash(r.dpu.writes);
+}
+#ifndef PIANO_DPU_YUV_MAIN
+struct VoteRecord {
+  uint32_t hz, kbps;
+  bool staged;
+  uint32_t format0, csc0;
+};
+static std::vector<VoteRecord> gVotes;
+static Rig *gVoteRig;
+static bool gVoteOk = true;
+static bool videoVoteHook(uint32_t hz, uint32_t kbps)
+{
+  const uint64_t vig0 = kMdp + kPipes[0].base;
+  gVotes.push_back({hz, kbps, gVoteRig->f.videoStaged, gVoteRig->dpu.regs[vig0 + kSrcFormat], gVoteRig->dpu.regs[vig0 + scaler::kCscOpMode]});
+  return gVoteOk;
+}
+static PianoDpuVideoRequest videoReq(FakeSurface *surface, uint32_t w = 1920, uint32_t h = 1080)
+{
+  PianoDpuVideoRequest v{};
+  v.flip = req(surface);
+  v.flip.size = sizeof v;
+  v.flip.version = kPianoDpuVideoVersion;
+  v.flip.width = w;
+  v.flip.height = h;
+  v.flip.format = kFourcc420v;
+  v.flip.planes = 2;
+  v.flip.rowBytes = v.rowBytes1 = (w + 63) & ~63u;
+  v.offset1 = (v.flip.rowBytes * h + 63) & ~63ull;
+  return v;
+}
+static unsigned flushesSince(Rig &r, size_t from)
+{
+  unsigned n = 0;
+  for (size_t i = from; i < r.dpu.writes.size(); ++i)
+    n += r.dpu.writes[i].first == DpuModel::kFlush && r.dpu.writes[i].second;
+  return n;
+}
+// The pipes carry the BGRA program again: the surveyed format and unpack, the colour conversion off, the inherited QSEED words.
+static void checkBgraProgram(Rig &r, const char *where)
+{
+  for (unsigned side = 0; side < 2; ++side) {
+    const uint64_t b = kMdp + kPipes[side].base;
+    const auto &p = r.f.path.pipe[side];
+    const uint32_t format = p.format[0] & ~(r.f.current.surface && r.f.path.alpha ? kFormatAlphaEnable : 0u);
+    if (r.dpu.regs[b + kSrcFormat] != format || r.dpu.regs[b + kUnpack] != p.unpack || r.dpu.regs[b + scaler::kCscOpMode] != 0 ||
+        !(scaler::read(r.hw, side) == r.f.inheritedScaler[side])) {
+      std::printf("FAIL %s: pipe %u not back on the BGRA program\n", where, side);
+      ++failures;
+    }
+  }
+  CHECK(!r.f.videoStaged && !r.f.videoOn() && !r.f.current.video.scaled());
+}
+
+static void testVideoFlip()
+{
+  using R = PianoDpuCursorResult;
+  using C = PianoDpuRouteCheck;
+  const uint64_t vig0 = kMdp + kPipes[0].base, vig1 = kMdp + kPipes[1].base;
+  FakeSurface a(kXnuDramBase + 0x2000000, 0x400000), b(kXnuDramBase + 0x3000000, 0x400000), big(kXnuDramBase + 0x4000000, 0xb00000);
+  FakeSurface glyph(kXnuDramBase + 0x6000000, 65536);
+
+  // The switch at 0: refused as off before anything is read or written, no vote, whatever the request carries.
+  {
+    Rig r;
+    CHECK(readyCursor(r));
+    gVoteRig = &r;
+    gVotes.clear();
+    r.f.cfg.videoVote = videoVoteHook;
+    const size_t before = r.dpu.writes.size();
+    auto v = videoReq(&a);
+    CHECK(r.f.requestVideo(v) == kPianoDpuFlipOff && r.dpu.writes.size() == before && gVotes.empty() && !r.f.videoStaged);
+    auto old = videoReq(&a);
+    old.flip.version = kPianoDpuFlipVersion;
+    CHECK(r.f.requestVideo(old) == kPianoDpuFlipVersionMismatch);
+    auto nothing = videoReq(nullptr);
+    CHECK(r.f.requestVideo(nothing) == kPianoDpuFlipOff && r.dpu.writes.size() == before);
+    // BGRA sessions write the same with the switch off or on (and against main's sources: -DPIANO_DPU_YUV_MAIN, argument hash).
+    CHECK(bgraSessionHash(false) == bgraSessionHash(true));
+  }
+
+  Rig r;
+  CHECK(readyCursor(r));
+  gVoteRig = &r;
+  gVotes.clear();
+  gVoteOk = true;
+  r.f.cfg.yuv = true;
+  r.f.cfg.videoVote = videoVoteHook;
+  // A frame that is no video leaves everything alone: no vote, no register write, the pipes still BGRA.
+  {
+    const size_t before = r.dpu.writes.size();
+    auto bad = videoReq(&a);
+    bad.flip.format = 0x34323066;   // '420f': no CSC table
+    CHECK(r.f.requestVideo(bad) == kPianoDpuFlipFormat && r.dpu.writes.size() == before && gVotes.empty());
+    bad = videoReq(&a, 1918, 1080);   // width not a multiple of 4
+    CHECK(r.f.requestVideo(bad) == kPianoDpuFlipSize && r.dpu.writes.size() == before && gVotes.empty());
+    bad = videoReq(&a);
+    bad.flip.planes = 1;
+    CHECK(r.f.requestVideo(bad) == kPianoDpuFlipPlanes);
+    bad = videoReq(&a);
+    bad.rowBytes1 = 1950;
+    CHECK(r.f.requestVideo(bad) == kPianoDpuFlipStride);
+    bad = videoReq(&a);
+    bad.offset1 += 32;
+    CHECK(r.f.requestVideo(bad) == kPianoDpuFlipAlign);
+    bad = videoReq(&a);
+    bad.offset1 = bad.flip.rowBytes * 1000;   // plane 1 inside plane 0
+    CHECK(r.f.requestVideo(bad) == kPianoDpuFlipSize && gVotes.empty() && !r.f.videoStaged && r.dpu.writes.size() == before);
+    // an unacknowledged vote stops the first frame before the flip
+    gVoteOk = false;
+    auto v = videoReq(&a);
+    CHECK(r.f.requestVideo(v) == kPianoDpuFlipPlan && gVotes.size() == 1 && !r.f.videoStaged && flushesSince(r, before) <= 1);
+    gVoteOk = true;
+    gVotes.clear();
+  }
+
+  // The first frame: the vote goes up before the flip (the pipes still BGRA then), the program is read back, the cursor takes the route.
+  auto v = videoReq(&a);
+  const size_t first = r.dpu.writes.size();
+  CHECK(r.f.requestVideo(v) == kPianoDpuFlipShown);
+  CHECK(r.f.videoStaged && r.f.videoOn() && r.f.current.video == overlay::BaseSize({1920, 1080}) && r.f.watching());
+  CHECK(gVotes.size() == 1 && gVotes[0].hz == 120 && gVotes[0].kbps == modes::videoFetchKBps(1920, 1080, 120) && !gVotes[0].staged &&
+        gVotes[0].format0 == r.f.path.pipe[0].format[0] && gVotes[0].csc0 == 0);
+  CHECK(r.f.videoVotedKBps == gVotes[0].kbps && gVotes[0].kbps == 447897);
+  CHECK(flushesSince(r, first) == 1);   // one flip (the cursor was never shown)
+  const uint32_t iova = sm::slotIova(unsigned(r.f.slots.shown)) + 0;
+  for (unsigned side = 0; side < 2; ++side) {
+    const uint64_t pipe = side ? vig1 : vig0;
+    CHECK(r.dpu.regs[pipe + kSrcFormat] == scaler::kNv12Format && r.dpu.regs[pipe + kUnpack] == scaler::kNv12Unpack);
+    CHECK(r.dpu.regs[pipe + scaler::kCscOpMode] == 3 && r.dpu.regs[pipe + kSrc0Addr] == iova);
+    CHECK(r.dpu.regs[pipe + kSrc1Addr] == iova + uint32_t(v.offset1) && r.dpu.regs[pipe + kYStride0] == (1920u | 1920u << 16));
+    CHECK(scaler::read(r.hw, side) == r.f.videoProgram(side).scaler);
+    CHECK(r.dpu.regs[pipe + scaler::kStepX] == scaler::phaseStep(side ? 960 : 960, 1600));
+  }
+  CHECK(r.f.videoReadback() && r.f.cursorRoute());
+  // readback matches the staged program, not the BGRA one: a pipe back on BGRA words is seen by name
+  {
+    const uint32_t saved = r.dpu.regs[vig1 + kSrcFormat];
+    r.dpu.regs[vig1 + kSrcFormat] = r.f.path.pipe[1].format[0];
+    CHECK(!r.f.videoReadback());
+    overlay::RouteRefusal why;
+    CHECK(!r.f.cursorRoute(&why) && why.check == C::pipeFormat);
+    r.dpu.regs[vig1 + kSrcFormat] = saved;
+    CHECK(r.f.videoReadback() && r.f.cursorRoute());
+  }
+
+  // The cursor over the video: shown, moved, cleared; the route follows the staged program, plane moves rise, no refusal.
+  auto show = cursorReq(&glyph);
+  CHECK(r.f.requestCursor(show) == R::shown && r.f.cursorRoute());
+  auto move = cursorReq(&glyph, 1590, 200);
+  CHECK(r.f.requestCursor(move) == R::shown && move.moved && r.f.cursorRoute());
+  for (const auto &count : r.f.routeRefused) CHECK(!count.count);
+
+  // The next frame of the same size: only the addresses change, no flush mask of the whole plan, no vote.
+  const size_t next = r.dpu.writes.size();
+  auto v2 = videoReq(&b);
+  CHECK(r.f.requestVideo(v2) == kPianoDpuFlipShown && gVotes.size() == 1 && r.f.cursorRoute());
+  CHECK(r.dpu.regs[vig0 + kSrc0Addr] != iova && r.dpu.regs[vig0 + kSrcFormat] == scaler::kNv12Format && flushesSince(r, next) == 1);
+
+  // A larger video: the vote grows before the flip (the pipes still hold the smaller one); a smaller one gives back after it.
+  auto v3 = videoReq(&big, 3200, 2136);
+  CHECK(r.f.requestVideo(v3) == kPianoDpuFlipShown && gVotes.size() == 2 && gVotes[1].staged &&
+        gVotes[1].kbps == modes::videoFetchKBps(3200, 2136, 120) && r.f.current.video == overlay::BaseSize({3200, 2136}));
+  CHECK(r.dpu.regs[vig0 + kSrcSize] == overlay::PipeRect::word(2136, 1600) && r.f.cursorRoute());
+  auto v4 = videoReq(&a, 1280, 720);
+  CHECK(r.f.requestVideo(v4) == kPianoDpuFlipShown && gVotes.size() == 3 && gVotes[2].staged &&
+        gVotes[2].kbps == modes::videoFetchKBps(1280, 720, 120) && gVotes[2].kbps < gVotes[1].kbps);
+  CHECK(r.dpu.regs[vig0 + kSrcSize] == overlay::PipeRect::word(720, 640) && r.f.cursorRoute());
+
+  // A foreign pipe in a mixer stage refuses the next frame: the BGRA program is back in one flip, the refusal named.
+  {
+    const uint64_t sel = kMdp + kLmBase + lmStage(2) + kLmFgSrcSel;
+    const uint32_t idle = r.dpu.regs[sel];
+    r.dpu.regs[sel] = (idle & ~0xffu) | 0x43u;
+    const size_t before = r.dpu.writes.size();
+    auto again = videoReq(&b, 1280, 720);
+    CHECK(r.f.requestVideo(again) == kPianoDpuFlipPlan && pianoDpuRouteSide(again.routeReason) == 0);
+    CHECK((again.routeReason & 0xff) == unsigned(C::lmStageSource) && flushesSince(r, before) >= 1);
+    r.dpu.regs[sel] = idle;
+    checkBgraProgram(r, "foreign pipe");
+    CHECK(gVotes.size() == 4 && gVotes[3].kbps == 0 && !gVotes[3].staged && gVotes[3].format0 == r.f.path.pipe[0].format[0] && r.f.videoVotedKBps == 0);
+  }
+
+  // Refusals after the video is staged, each restoring the BGRA program with one flip and the vote's video part down.
+  struct Refusal { const char *name; uint32_t expect; std::function<void(PianoDpuVideoRequest &)> bend; };
+  const Refusal refusals[] = {
+    {"420f", kPianoDpuFlipFormat, [](PianoDpuVideoRequest &q) { q.flip.format = 0x34323066; }},
+    {"odd width", kPianoDpuFlipSize, [](PianoDpuVideoRequest &q) { q.flip.width = 1918; }},
+    {"pitch", kPianoDpuFlipStride, [](PianoDpuVideoRequest &q) { q.rowBytes1 = 1950; }},
+    {"offset", kPianoDpuFlipAlign, [](PianoDpuVideoRequest &q) { q.offset1 += 32; }},
+    {"unmapped", kPianoDpuFlipMemory, [](PianoDpuVideoRequest &q) { static_cast<FakeSurface *>(q.flip.surface)->mapFails = true; }},
+  };
+  for (const auto &refusal : refusals) {
+    FakeSurface fresh(kXnuDramBase + 0x5000000, 0x400000);
+    CHECK(r.f.clearCursor());
+    auto good = videoReq(&a);
+    CHECK(r.f.requestVideo(good) == kPianoDpuFlipShown && r.f.videoStaged);
+    const size_t before = r.dpu.writes.size();
+    const size_t votes = gVotes.size();
+    auto bad = videoReq(refusal.expect == kPianoDpuFlipMemory ? &fresh : &b);
+    refusal.bend(bad);
+    CHECK(r.f.requestVideo(bad) == refusal.expect);
+    CHECK(flushesSince(r, before) == 1 && r.hw.liveCookies >= 0);   // one flip: back to the BGRA base
+    checkBgraProgram(r, refusal.name);
+    CHECK(gVotes.size() == votes + 1 && gVotes.back().kbps == 0 && !gVotes.back().staged && gVotes.back().format0 == r.f.path.pipe[0].format[0]);
+    CHECK(r.f.cursorRoute());
+  }
+
+  // Leaving by a BGRA frame (the role gone, the desktop back): the same flip restores the program; the vote comes down after it.
+  auto again = videoReq(&a);
+  CHECK(r.f.requestVideo(again) == kPianoDpuFlipShown && r.f.videoStaged);
+  FakeSurface desktop(0x8d0000000ull, 2136ull * 12800);
+  const size_t votesBefore = gVotes.size(), writesBefore = r.dpu.writes.size();
+  auto q = req(&desktop);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  checkBgraProgram(r, "bgra frame");
+  CHECK(flushesSince(r, writesBefore) == 1 && gVotes.size() == votesBefore + 1 && gVotes.back().kbps == 0 && !gVotes.back().staged);
+  CHECK(gVotes.back().format0 == (r.f.path.pipe[0].format[0] & ~(r.f.path.alpha ? kFormatAlphaEnable : 0u)) && r.f.cursorRoute());
+
+  // Leaving by the boot framebuffer (toBoot), and by a revert while the video is up.
+  CHECK(r.f.requestVideo(again) == kPianoDpuFlipShown && r.f.videoStaged);
+  auto boot = req(nullptr);
+  CHECK(r.f.request(boot) == kPianoDpuFlipShown);
+  checkBgraProgram(r, "toBoot");
+  CHECK(gVotes.back().kbps == 0 && !gVotes.back().staged);
+  auto last = videoReq(&b);
+  CHECK(r.f.requestVideo(last) == kPianoDpuFlipShown && r.f.videoStaged);
+  r.f.revert("model done");
+  checkBgraProgram(r, "revert");
+  CHECK(gVotes.back().kbps == 0 && r.f.videoVotedKBps == 0);
+  // The hardware failures while the video is up: an underrun at a flip (the next frame) and the watchdog's sticky underrun. Both put the
+  // BGRA program back through the revert (the watchdog blanks the mixers first, the native copy follows), the vote's video part down.
+  for (bool atFlip : {true, false}) {
+    Rig w;
+    CHECK(readyCursor(w));
+    gVoteRig = &w;
+    gVotes.clear();
+    w.f.cfg.yuv = true;
+    w.f.cfg.videoVote = videoVoteHook;
+    auto up = videoReq(&a);
+    CHECK(w.f.requestVideo(up) == kPianoDpuFlipShown && w.f.videoStaged && gVotes.size() == 1);
+    if (atFlip) {
+      w.dpu.underrunNext = true;
+      auto nextFrame = videoReq(&b);
+      CHECK(w.f.requestVideo(nextFrame) == kPianoDpuFlipUnderrun);
+    } else {
+      w.hw.sticky |= 1u << 28;
+      w.f.watch();
+      CHECK(w.f.needsNativeCopy());
+    }
+    CHECK(w.f.state == State::failed && gVotes.size() == 2 && gVotes.back().kbps == 0 && w.f.videoVotedKBps == 0);
+    checkBgraProgram(w, atFlip ? "underrun at flip" : "watchdog");
+  }
+  // The direct base plan's readback follows the staged program too (the scale and direct paths use it): the video's words pass, the BGRA
+  // ones no longer do, and a pipe on other words than the staged program is refused.
+  {
+    Rig d;
+    directCrossbar(d);
+    CHECK(d.ready());
+    const auto plan = overlay::makeVideoPlan({true, overlay::kCursorStage}, {1920, 1080});
+    const scaler::Nv12Planes planes{{d.f.current.base, d.f.current.base + 0x400000}, {d.f.current.stride, d.f.current.stride}};
+    scaler::YuvProgram program[2];
+    for (unsigned side = 0; side < 2; ++side) program[side] = scaler::yuv(plan.base[side], d.f.path.pipe[side].opMode, planes);
+    CHECK(d.f.directBasePlan().ok && d.f.stageYuvBase(plan, program));
+    CHECK(!d.f.directBasePlan().ok);   // staged, but the pipes still hold the BGRA words
+    struct Direct {
+      Rig &r;
+      void wr(uint64_t pa, uint32_t v) { r.dpu.regs[pa] = v; }
+    } io{d};
+    for (unsigned side = 0; side < 2; ++side) scaler::writeYuv(io, side, program[side]);
+    CHECK(d.f.directBasePlan().ok);
+    const uint32_t saved = d.dpu.regs[vig0 + kSrcFormat];
+    d.dpu.regs[vig0 + kSrcFormat] = d.f.path.pipe[0].format[0];
+    CHECK(!d.f.directBasePlan().ok);
+    d.dpu.regs[vig0 + kSrcFormat] = saved;
+    d.dpu.regs[vig1 + kUnpack] = d.f.path.pipe[1].unpack;
+    CHECK(!d.f.directBasePlan().ok);
+    d.dpu.regs[vig1 + kUnpack] = scaler::kNv12Unpack;
+    CHECK(d.f.directBasePlan().ok);
+    d.f.clearYuvBase();
+    CHECK(!d.f.directBasePlan().ok);
+  }
+  std::puts("PianoDpu video: switch 0 refuses before any write, the video stages with vote up first, the cursor rides the staged route, "
+            "every refusal and exit restores the BGRA program in one flip with the vote down after");
+}
+#endif
+
 int main(int argc, char **argv)
 {
   testram::bind();   // the probed PA domain, before any page is offered to a window
+  if (argc > 1 && !std::strcmp(argv[1], "hash")) {   // the BGRA session's register-write hash (compared against main's sources)
+    std::printf("bgra-session-writes %016llx\n", (unsigned long long)bgraSessionHash(false));
+    return failures != 0;
+  }
   if (argc > 1) {   // dpu_flip_host N: step N against the model, its log lines as the kernel prints them (docs/drivers/dpu.md §8)
     Rig r;
     r.hw.verbose = true;
@@ -3007,6 +3331,9 @@ int main(int argc, char **argv)
   testTcr2Tbi();
   testCursorRouteReasons();
   testYuvCursorRoute();
+#ifndef PIANO_DPU_YUV_MAIN
+  testVideoFlip();
+#endif
   testCursorDpLease();
   testCursorLifecycle();
   testCursorUnconfirmedRetirement();

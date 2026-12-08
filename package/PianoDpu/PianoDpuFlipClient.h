@@ -62,7 +62,7 @@ constexpr uintptr_t kPianoDpuFlipCursor = 5;
 // (both kexts read the boot-arg; NativeGopDisplay also mirrors it in machdep.piano_dpu_yuv). PianoDpu answers kPianoDpuFlipOff
 // without it, so a caller that asks anyway changes nothing.
 constexpr uintptr_t kPianoDpuFlipVideo = 6;
-constexpr uint32_t kPianoDpuVideoVersion = 1;
+constexpr uint32_t kPianoDpuVideoVersion = 4;   // in flip.version (the direct request's is 2, the scale request's 3)
 constexpr char kPianoDpuYuvSwitch[] = "piano-dpu-yuv";
 constexpr char kPianoDpuYuvSysctl[] = "piano_dpu_yuv";
 constexpr bool pianoDpuYuvEnabled(uint32_t arg) { return arg == 1; }

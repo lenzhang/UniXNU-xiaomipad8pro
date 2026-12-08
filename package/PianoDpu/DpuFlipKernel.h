@@ -32,6 +32,9 @@ IOReturn scanoutRead(PianoDpuScanoutRequest *request, PianoDpuScanoutDiagnostics
 // the enable on for it. Caller holds flipTransactionLock(). False: no live line — the caller keeps its spin.
 bool flipVsyncWait(uint32_t us);
 
+// The MM0 bandwidth vote with the fullscreen video's fetch added (DpuSlices.cpp; the flip engine's Config::videoVote).
+bool voteVideoBandwidth(uint32_t hz, uint32_t videoKBps);
+
 // Serializes timing and PCC transactions with flips.
 IOLock *flipTransactionLock();
 void flipInvalidateCleanEpochs();   // caller holds flipTransactionLock()

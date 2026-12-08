@@ -378,6 +378,17 @@ void fixed144Boot()
   static_assert(mm0At144.peak == 2128 && mm0At120.peak == mm0At144.peak);
   static_assert(m::mm0Vote(kModes[0], 0, 32).average == 0 && m::mm0Vote(kModes[0], 1, 0).peak == 0);
   static_assert(m::mm0Vote(kModes[0], 1, 32).average == Sm8750RpmhBcmVoteMask);
+  // The fullscreen video's fetch on top (piano-dpu-yuv, docs/drivers/dpu.md increment 2): NV12 is width * height * 1.5 bytes a frame at the
+  // mode's rate with the base path's 20 % prefill margin; 0 leaves the base vote word for word, otherwise both fields carry it.
+  static_assert(m::videoFetchKBps(1920, 1080, 120) == 447897 && m::videoFetchKBps(3200, 2136, 120) == 1476403 &&
+                m::videoFetchKBps(1920, 1080, 144) == 537477 && m::videoFetchKBps(0, 1080, 120) == 0);
+  static_assert(m::mm0Vote(kModes[1], 2000000, 32, 0).average == mm0At120.average &&
+                m::mm0Vote(kModes[1], 2000000, 32, 0).peak == mm0At120.peak &&
+                m::mm0Vote(kModes[0], 2000000, 32, 0).average == mm0At144.average);
+  constexpr auto mm0Video = m::mm0Vote(kModes[1], 2000000, 32, m::videoFetchKBps(1920, 1080, 120));
+  static_assert(mm0Video.average == 1176 && mm0Video.peak == 2352);
+  static_assert(mm0Video.average > mm0At120.average && mm0Video.peak > mm0At120.peak);
+  static_assert(m::mm0Vote(kModes[1], 0, 32, 1000).average == 0 && m::mm0Vote(kModes[1], 1, 32, 1000).average == Sm8750RpmhBcmVoteMask);
 
   const m::Options options{.fixedHz = m::kHighModeHz};
   for (unsigned from : {60u, 120u}) {

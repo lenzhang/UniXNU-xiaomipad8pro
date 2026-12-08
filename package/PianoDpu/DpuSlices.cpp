@@ -183,7 +183,7 @@ IOMemoryMap *mapVoteRange(uint64_t base, uint32_t size)
   return map;
 }
 
-bool voteDisplayBandwidth(const Mode &mode)
+bool voteDisplayBandwidth(const Mode &mode, uint32_t videoKBps = 0)
 {
   // sm8750.dtsi aop-cmd-db and apps_rsc/DRV-2. Copy cmd-db once and use the
   // same validated parser and serialized ACTIVE TCS transport as PianoA830.
@@ -202,7 +202,7 @@ bool voteDisplayBandwidth(const Mode &mode)
   if (!rc) rc = Sm8750CmdDbBcm(db, "MM0", &addr, &unit, &width, &vcd);
   if (db) IOFreeData(db, sizeof(Sm8750CmdDb));
   dbMap->release();
-  const auto vote = modes::mm0Vote(mode, unit, width);
+  const auto vote = modes::mm0Vote(mode, unit, width, videoKBps);
   if (rc || !vote.average || !vote.peak) {
     note("mode: MM0 missing or invalid in cmd-db (%d, unit %u, width %u)", rc, unit, unsigned(width));
     return false;
@@ -221,8 +221,8 @@ bool voteDisplayBandwidth(const Mode &mode)
   Sm8750RpmhResult result;
   rc = Sm8750RpmhWriteActive(&rpmh, &cmd, 1, 1, &result);
   drv->release();
-  note("mode: MM0 AB/IB %u/%u kB/s, aux %u/%u vcd %u, cmd %#x=%#x, RPMh %d step %u slot %u status %#x",
-       modes::scanoutAvgKBps(mode), modes::kMm0PeakKBps, unit, unsigned(width), unsigned(vcd), addr, cmd.data,
+  note("mode: MM0 AB/IB %u/%u kB/s (video %u kB/s), aux %u/%u vcd %u, cmd %#x=%#x, RPMh %d step %u slot %u status %#x",
+       modes::scanoutAvgKBps(mode) + videoKBps, modes::kMm0PeakKBps + videoKBps, videoKBps, unit, unsigned(width), unsigned(vcd), addr, cmd.data,
        rc, result.step, result.tcs, result.command[0]);
   // Keep an acknowledged vote until reboot, including after a timing rollback.
   // This transaction does not save the inherited DRV-2 vote.
@@ -1980,6 +1980,16 @@ void worker(void *, wait_result_t)
 
 // ------------------------------------------------------------------------------------------------------------- the interface
 void dpuSlicesReadArgs() { readSliceArgs(); }
+
+// The flip engine's MM0 vote while a fullscreen video is staged (piano-dpu-yuv, DpuFlip.h Config::videoVote): the base vote of the mode
+// running at hz (the 120 Hz profile when none matches) plus the video's fetch; 0 kB/s is the base vote alone. Caller holds the flip lock.
+bool voteVideoBandwidth(uint32_t hz, uint32_t videoKBps)
+{
+  const Mode *mode = &kModes[1];
+  for (const Mode &m : kModes)
+    if (m.hz == hz) mode = &m;
+  return voteDisplayBandwidth(*mode, videoKBps);
+}
 
 // G4 (2026-12-02): the panel route is fixed (the mode path off or the inherited 120 Hz profile), so startDpScanout may
 // allocate the DP arena beside the live panel; see SliceArgs::fixedPanel in DpuSliceArgs.h.

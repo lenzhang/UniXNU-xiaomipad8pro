@@ -12,6 +12,14 @@ constexpr uint32_t scanoutAvgKBps(const Mode &mode)
   return uint32_t(uint64_t(kPanelWidth) * 4 * modeVtotal(mode) * mode.hz * 120 / 100 / 1000);
 }
 
+// The fullscreen NV12 video's fetch (piano-dpu-yuv, docs/drivers/dpu.md "YUV base plane, increment 2"): width * height * 1.5 bytes a
+// frame at the panel's rate, with the same 20 % margin as the base path for the QSEED prefill. Added to the base vote while the video
+// plan is staged; 0 when no video is.
+constexpr uint32_t videoFetchKBps(uint32_t width, uint32_t height, uint32_t hz)
+{
+  return uint32_t(uint64_t(width) * height * 3 / 2 * hz * 120 / 100 / 1000);
+}
+
 // Keep the reference splash peak when taking over the same DRV-2 resource.
 constexpr uint32_t kKmsPeakKBps = 800000;
 constexpr uint32_t kMm0PeakKBps = kSplashPeakKBps > kKmsPeakKBps ? kSplashPeakKBps : kKmsPeakKBps;
@@ -34,10 +42,12 @@ struct Mm0Vote {
   uint32_t average = 0, peak = 0;
 };
 
-constexpr Mm0Vote mm0Vote(const Mode &mode, uint32_t unit, uint16_t auxWidth)
+// videoKBps: the video fetch on top of the base scanout, in the average and the peak (the video replaces the BGRA fetch while it is
+// staged, but the vote keeps the base and adds: the safe side for an unverified QSEED prefill). 0: the base vote, word for word.
+constexpr Mm0Vote mm0Vote(const Mode &mode, uint32_t unit, uint16_t auxWidth, uint32_t videoKBps = 0)
 {
   if (!unit || !auxWidth) return {};
-  return {mm0Field(scanoutAvgKBps(mode), unit, auxWidth, 2), mm0Field(kMm0PeakKBps, unit, auxWidth, 1)};
+  return {mm0Field(scanoutAvgKBps(mode) + videoKBps, unit, auxWidth, 2), mm0Field(kMm0PeakKBps + videoKBps, unit, auxWidth, 1)};
 }
 
 }  // namespace pianodpu::modes

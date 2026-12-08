@@ -1123,8 +1123,10 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
     if (after && !before) gWatch.kick();
     return true;
   }
-  const uint32_t version = direct ? kPianoDpuDirectVersion : scale ? kPianoDpuScaleVersion : kPianoDpuFlipVersion;
-  if (!r || r->size < (direct ? sizeof(PianoDpuDirectRequest) : sizeof(PianoDpuFlipRequest)) || r->version != version) {
+  const bool video = kind == kPianoDpuFlipVideo;
+  const uint32_t version = direct ? kPianoDpuDirectVersion : scale ? kPianoDpuScaleVersion : video ? kPianoDpuVideoVersion : kPianoDpuFlipVersion;
+  if (!r || r->size < (direct ? sizeof(PianoDpuDirectRequest) : video ? sizeof(PianoDpuVideoRequest) : sizeof(PianoDpuFlipRequest)) ||
+      r->version != version) {
     if (r && r->size >= sizeof(PianoDpuFlipRequest)) r->result = kPianoDpuFlipVersionMismatch;
     *result = kIOReturnBadArgument;
     return true;
@@ -1171,6 +1173,8 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
     gFlipper.requestDirect(*static_cast<PianoDpuDirectRequest *>(request));
   else if (scale)
     gFlipper.requestScale(*r, kind == kPianoDpuScalePrepare);
+  else if (video)
+    gFlipper.requestVideo(*static_cast<PianoDpuVideoRequest *>(request));
   else
     gFlipper.request(*r, kind == kPianoDpuFlipProducerComplete);
   const bool after = gFlipper.watching();
@@ -1440,6 +1444,10 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   cfg.directScanout = pianoDpuDirectEnabled(bootArg("piano-dpu-direct-scanout", kPianoDpuDirectDefault), autonomousRefresh,
                                            hardwarePair, bootArg("piano-dp-stream", 0));
   cfg.dpHoldsPipe = dp::dpScanoutHoldsPipe;
+  // piano-dpu-yuv (default 0): the fullscreen 420v on the base VIG pair and its MM0 vote. Without it requestVideo answers Off.
+  cfg.yuv = pianoDpuYuvEnabled(bootArg(kPianoDpuYuvSwitch, 0));
+  cfg.videoVote = cfg.yuv ? voteVideoBandwidth : nullptr;
+  if (cfg.yuv) note("B1b: piano-dpu-yuv=1: a fullscreen 420v is served on the base VIG pair (docs/drivers/dpu.md, increment 2)");
   cfg.flush = bootArg("piano-dpu-flush", 0);
   cfg.underrun = bootArg("piano-dpu-underrun", 1) != 0;
   cfg.latchMs = bootArg("piano-dpu-latch", 50);

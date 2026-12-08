@@ -48,6 +48,7 @@
 #include "DpuCursorPlan.h"
 #include "DpuFlipRing.h"
 #include "DpuLatchSchedule.h"
+#include "DpuBandwidth.h"
 #include "DpuModes.h"
 #include "DpuOverlayPlan.h"
 #include "DpuScaler.h"
@@ -154,6 +155,11 @@ struct Target {
   uint32_t base = uint32_t(kSplash), stride = kSplashStride;
   bool surface = false;       // not the boot framebuffer (the alpha bit cleared when the path has one)
   overlay::BaseSize scale{};
+  // The fullscreen NV12 video (piano-dpu-yuv, docs/drivers/dpu.md "YUV base plane, increment 2"): the luma extent (empty: the BGRA
+  // base above), base/stride then address plane 0 and base1/stride1 plane 1 (the interleaved CbCr).
+  overlay::BaseSize video{};
+  uint32_t base1 = 0, stride1 = 0;
+  scaler::Matrix matrix = scaler::Matrix::bt709Limited;
 };
 constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
 {
@@ -161,7 +167,8 @@ constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
 }
 inline bool sameTarget(const Target &a, const Target &b)
 {
-  return a.base == b.base && a.stride == b.stride && a.surface == b.surface && a.scale == b.scale;
+  return a.base == b.base && a.stride == b.stride && a.surface == b.surface && a.scale == b.scale && a.video == b.video &&
+         a.base1 == b.base1 && a.stride1 == b.stride1 && a.matrix == b.matrix;
 }
 
 // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
@@ -185,6 +192,38 @@ inline Need checkSurface(const PianoDpuFlipRequest &r, uint32_t version = kPiano
   if (n.result != kPianoDpuFlipShown) return n;
   n.bytes = (uint64_t(kPanelHeight) - 1) * r.rowBytes + uint64_t(kPanelWidth) * 4;
   if (r.offset > smmu::kSlotBytes || r.offset + n.bytes + 4096 > smmu::kSlotBytes - smmu::kGuardPages * 4096ull)
+    n.result = kPianoDpuFlipSize;
+  return n;
+}
+
+// A video frame's second plane and colour matrix (the PianoDpuVideoRequest's words past the flip request).
+struct VideoFrame {
+  uint64_t offset1 = 0, rowBytes1 = 0;
+  scaler::Matrix matrix = scaler::Matrix::bt709Limited;
+};
+constexpr uint32_t kFourcc420v = 0x34323076u;   // '420v': video-range two-plane 4:2:0 (the CSC table covers it; 420f has none)
+// The surface rules for a 420v frame: the luma plane (offset, rowBytes) and the CbCr plane (VideoFrame) each in multiples of 64 bytes,
+// plane 1 after plane 0, both inside the guarded window, a size the VIG pair can take (validYuvSize). need.bytes runs from plane 0's
+// offset to the end of the CbCr plane's last row, so the clean and the mapping checks cover both planes and the gap.
+inline Need checkVideo(const PianoDpuFlipRequest &r, const VideoFrame &v)
+{
+  Need n;
+  if (r.size < sizeof(PianoDpuFlipRequest) || r.version != kPianoDpuVideoVersion) n.result = kPianoDpuFlipVersionMismatch;
+  else if (r.format != kFourcc420v) n.result = kPianoDpuFlipFormat;
+  else if (r.planes != 2) n.result = kPianoDpuFlipPlanes;
+  else if (r.width > UINT32_MAX || r.height > UINT32_MAX ||
+           !overlay::validYuvSize({uint32_t(r.width), uint32_t(r.height)})) n.result = kPianoDpuFlipSize;
+  else if (r.rowBytes > 0xffff || r.rowBytes < r.width || r.rowBytes % kRowAlign || v.rowBytes1 > 0xffff ||
+           v.rowBytes1 < r.width || v.rowBytes1 % kRowAlign) n.result = kPianoDpuFlipStride;
+  else if (r.offset % kRowAlign || v.offset1 % kRowAlign) n.result = kPianoDpuFlipAlign;
+  if (n.result != kPianoDpuFlipShown) return n;
+  const uint64_t luma = (r.height - 1) * r.rowBytes + r.width, chroma = (r.height / 2 - 1) * v.rowBytes1 + r.width;
+  if (r.offset > smmu::kSlotBytes || v.offset1 < r.offset + luma) {
+    n.result = kPianoDpuFlipSize;
+    return n;
+  }
+  n.bytes = (v.offset1 - r.offset) + chroma;
+  if (v.offset1 > smmu::kSlotBytes || r.offset + n.bytes + 4096 > smmu::kSlotBytes - smmu::kGuardPages * 4096ull)
     n.result = kPianoDpuFlipSize;
   return n;
 }
@@ -215,6 +254,10 @@ struct Config {
   bool cleanSkip = false;     // piano-dpu-clean-skip=1: strict cleans, WC-preserving aperture
   bool directScanout = false;
   bool scaler = false;
+  bool yuv = false;           // piano-dpu-yuv=1: PianoDpuVideoRequest serves a fullscreen 420v on the base VIG pair (default off: refused)
+  // MM0 bandwidth for the video fetch (docs/drivers/dpu.md, increment 2): hz is the panel's refresh, kbps the NV12 fetch to add on top
+  // of the base vote (0: back to the base vote alone). True when the vote is acknowledged. Null: no vote (the host rigs without one).
+  bool (*videoVote)(uint32_t hz, uint32_t kbps) = nullptr;
   bool forceFullClean = false;  // same-boot control for the conditional policy
   uint32_t flush = 0;         // piano-dpu-flush: a CTL_FLUSH mask instead of the pipes' bits (0)
   bool underrun = true;       // piano-dpu-underrun: an underrun reverts
@@ -314,6 +357,7 @@ class Flipper {
   overlay::Plan cursorBase, cursorBaseBgra;
   struct YuvBase {
     bool on = false;
+    overlay::Plan plan;          // the generated video plan (the geometry the readback compares), cursorBase carries the firmware's blend words
     scaler::YuvProgram pipe[2];
   } yuvBase;
   smmu::Slot cursorSlots[smmu::kCursorSlots];
@@ -357,6 +401,9 @@ class Flipper {
   unsigned directStage = 0;
   scaler::Registers inheritedScaler[2];
   bool scalerSaved = false, scalerStaged = false, scalerRefusalLogged = false;
+  bool videoNoted = false;           // the first video flip's register words were logged
+  bool videoStaged = false;          // the pipes carry the NV12 video program (piano-dpu-yuv): the BGRA words are restored by the next flip
+  uint32_t videoVotedKBps = 0;       // the video fetch the MM0 vote holds now (0: the base vote alone)
   uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (64 KiB: not in the kext's __DATA, which the KC has little room for)
   // The cursor plane's route refusals by their first failing check (overlay::RouteRefusal): a check's first reason is noted once
   // with its words (noteRoute) and every refusal of that check is counted; the side or stage seen first names it.
@@ -465,8 +512,43 @@ class Flipper {
   }
 
   // ------------------------------------------------------------------------------------------------- program and latch
+  // The fullscreen video's plan and the program of each base pipe for target t (false: no plan at the surveyed base stage).
+  bool videoPrograms(const Target &t, overlay::Plan &plan, scaler::YuvProgram (&program)[2]) const
+  {
+    if (!cursorBase.ok) return false;
+    plan = overlay::makeVideoPlan({true, cursorBase.baseStage}, t.video);
+    if (!plan.ok) return false;
+    const scaler::Nv12Planes planes{{t.base, t.base1}, {t.stride, t.stride1}};
+    for (unsigned side = 0; side < 2; ++side)
+      program[side] = scaler::yuv(plan.base[side], path.pipe[side].opMode, planes, t.matrix);
+    return true;
+  }
+  void programVideo(const Target &t)
+  {
+    overlay::Plan plan;
+    scaler::YuvProgram program[2];
+    if (!videoPrograms(t, plan, program)) return;   // requestVideo qualified the plan before any flush
+    for (unsigned side = 0; side < 2; ++side) scaler::writeYuv(hw, side, program[side]);
+    videoStaged = true;
+  }
+  // Back from the video to the BGRA base: colour conversion off first, the surveyed unpack pattern, the inherited QSEED/OP_MODE words;
+  // programFrame then writes the BGRA address, pitch and format in the same flush.
+  void leaveVideo()
+  {
+    for (unsigned side = 0; side < 2; ++side) {
+      const uint64_t b = kMdp + kPipes[path.pipe[side].pipe].base;
+      hw.wr(b + scaler::kCscOpMode, 0);
+      hw.wr(b + kUnpack, path.pipe[side].unpack);
+      scaler::write(hw, side, inheritedScaler[side]);
+    }
+  }
   void programFrame(const Target &t)
   {
+    if (t.video.scaled()) {
+      programVideo(t);
+      return;
+    }
+    if (videoStaged) leaveVideo();
     if (t.scale.scaled() || scalerStaged) {
       for (unsigned side = 0; side < 2; ++side) {
         const auto words = t.scale.scaled() ? scaler::rgb(overlay::baseRect(side, t.scale), path.pipe[side].opMode)
@@ -631,15 +713,28 @@ class Flipper {
     const bool requireFrame = flush != 0;  // the direct lease retires only at a frame boundary
     if (!flush) flush = path.flushMask;
     Latch l = present(&t, flush, requireFrame, cursor, cursorResult);
-    if (l.ok && scalerStaged && !t.scale.scaled()) {
+    if (l.ok && (scalerStaged || videoStaged) && !t.scale.scaled() && !t.video.scaled()) {
       for (unsigned side = 0; side < 2; ++side)
         l.ok &= scaler::read(hw, side) == inheritedScaler[side];
     }
     if (l.ok) {
       if (scalerStaged && !t.scale.scaled())
         hw.note("RGB scaler restored inherited VIG geometry and registers");
+      const bool leftVideo = videoStaged && !t.video.scaled();
       current = t;
       scalerStaged = t.scale.scaled();
+      videoStaged = t.video.scaled();
+      // The route check follows the program the pipes now hold (docs/drivers/dpu.md, increment 2): the staged video's, or the BGRA one.
+      clearYuvBase();
+      if (t.video.scaled()) {
+        overlay::Plan plan;
+        scaler::YuvProgram program[2];
+        if (videoPrograms(t, plan, program)) stageYuvBase(plan, program);
+      }
+      if (leftVideo) {
+        hw.note("video: the BGRA base program is back (SRC_FORMAT, CSC off, inherited QSEED words)");
+        voteVideo(0);   // down after the flip that removed the video
+      }
     }
     return l;
   }
@@ -996,13 +1091,19 @@ class Flipper {
     summary(false);
     return why;
   }
+  // The flush the transition to t needs: none while the base keeps its kind (BGRA to BGRA, video to video: the pipes' own address words),
+  // the whole base plan's when the video starts or ends (the program words, the scaler and the CSC change with it).
+  uint32_t transitionFlush(const Target &t) const
+  {
+    return t.video == current.video ? 0 : overlay::makePlan({true, 0}).flush;
+  }
   uint32_t flipSurface(PianoDpuFlipRequest &r, bool producerComplete = false, const overlay::CursorTarget *cursor = nullptr,
-                       PianoDpuCursorResult *cursorResult = nullptr)
+                       PianoDpuCursorResult *cursorResult = nullptr, const VideoFrame *video = nullptr)
   {
     const uint64_t t0 = hw.nowUs();
     r.latchUs = r.workUs = 0;
     if (state != State::ready) return refuse(r, kPianoDpuFlipOff);
-    const Need need = checkSurface(r);
+    const Need need = video ? checkVideo(r, *video) : checkSurface(r);
     if (need.result != kPianoDpuFlipShown) return refuse(r, need.result);
     if (cfg.cleanSkip) {
       for (unsigned i = 0; i < smmu::kSlots; ++i)
@@ -1074,8 +1175,14 @@ class Flipper {
       }
     }
     const uint64_t cleanUs = hw.nowUs() - c0;
-    const Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true};
-    if (s == slots.shown && (!(cfg.cleanSkip || cursor) || sameTarget(current, t))) {
+    Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true};
+    if (video) {
+      t.video = {uint32_t(r.width), uint32_t(r.height)};
+      t.base1 = smmu::slotIova(unsigned(s)) + uint32_t(video->offset1);
+      t.stride1 = uint32_t(video->rowBytes1);
+      t.matrix = video->matrix;
+    }
+    if (s == slots.shown && current.video.scaled() == t.video.scaled() && (!(cfg.cleanSkip || cursor) || sameTarget(current, t))) {
       if (cursor && !present(nullptr, 0, false, cursor, cursorResult).ok) {
         revert("a DMA4 cursor update did not latch");
         return refuse(r, kPianoDpuFlipLatch);
@@ -1098,11 +1205,15 @@ class Flipper {
       ringLine = intf(1, kIntfLineCount);
     }
     const uint64_t p0 = hw.nowUs();
-    const Latch l = flushTo(t, 0, cursor, cursorResult);
+    const Latch l = flushTo(t, transitionFlush(t), cursor, cursorResult);
     r.latchUs = l.us;
     if (!l.ok) {
       revert("a flip did not latch");
       return refuse(r, kPianoDpuFlipLatch);
+    }
+    if (video && !videoReadback()) {
+      revert("the video program readback differed");
+      return refuse(r, kPianoDpuFlipPlan);
     }
     const uint32_t f = fsr(), u = underruns();
     if (f & smmu::kFsrFaults) {
@@ -1144,12 +1255,12 @@ class Flipper {
     r.result = kPianoDpuFlipShown;
     r.latchUs = r.workUs = 0;
     if (!clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
-    if (state != State::ready || (slots.shown < 0 && !scalerStaged)) return r.result;
-    const Latch l = flushTo(Target{}, scalerStaged ? overlay::makePlan({true, 0}).flush : 0);
+    if (state != State::ready || (slots.shown < 0 && !scalerStaged && !videoStaged)) return r.result;
+    const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0);
     r.latchUs = l.us;
     if (!l.ok) {
       revert("the flip back to the boot framebuffer did not latch");
-      r.result = scalerStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
+      r.result = scalerStaged || videoStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
       return r.result;
     }
     slots.shown = -1;
@@ -1206,8 +1317,11 @@ class Flipper {
       yuvBase.pipe[side] = program[side];
     }
     yuvBase.on = true;
+    yuvBase.plan = plan;
     return true;
   }
+  bool videoOn() const { return yuvBase.on; }
+  const scaler::YuvProgram &videoProgram(unsigned side) const { return yuvBase.pipe[side]; }
   void clearYuvBase()
   {
     if (!yuvBase.on) return;
@@ -1547,19 +1661,118 @@ class Flipper {
       if (stage == kLmStages) return {};
       ++stage;
     }
-    const auto base = overlay::makePlan({true, stage}, 0, nullptr, current.scale);
+    // The plan the pipes and mixers must hold: the staged video's (its source-split geometry), or the BGRA base.
+    const auto base = yuvBase.on && yuvBase.plan.baseStage == stage ? yuvBase.plan
+                                                                    : overlay::makePlan({true, stage}, 0, nullptr, current.scale);
     if (!overlay::matchesSingleBase(base, unsigned(path.ctl), read, allowedPending)) return {};
     for (unsigned i = 0; i < 2; ++i) {
       const auto &p = path.pipe[i];
       const uint64_t b = kMdp + kPipes[i].base;
-      const uint32_t format = p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0);
-      const uint32_t op = p.opMode | (current.scale.scaled() ? scaler::kPixelExtensionOverride : 0);
-      if (p.pipe != i || p.multirect || p.offset[0] || read(b + kUnpack) != p.unpack ||
+      // The program the pipes hold: the staged video's words (piano-dpu-yuv) or the BGRA ones.
+      const auto &yuv = yuvBase.pipe[i];
+      const uint32_t format = yuvBase.on ? yuv.format : p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0);
+      const uint32_t op = yuvBase.on ? scaler::value(yuv.scaler, kOpMode)
+                                     : p.opMode | (current.scale.scaled() ? scaler::kPixelExtensionOverride : 0);
+      if (p.pipe != i || p.multirect || p.offset[0] || read(b + kUnpack) != (yuvBase.on ? yuv.unpack : p.unpack) ||
           read(b + kOpMode) != op) return {};
       if (!allowedPending && (read(b + kSrc0Addr) != current.base || read(b + kSrcFormat) != format ||
                               (read(b + kYStride0) & 0xffffu) != current.stride)) return {};
     }
     return base;
+  }
+
+  // ------------------------------------------------------------------------------------------ the fullscreen video (piano-dpu-yuv)
+  uint32_t hzNow() const
+  {
+    return framePeriodUs ? uint32_t((1000000ull + framePeriodUs / 2) / framePeriodUs) : modes::kInheritedModeHz;
+  }
+  // The MM0 vote with the video fetch added (kbps; 0: the base vote alone). False when the vote was not acknowledged: the caller keeps
+  // the order up before the flip that stages the video, down after the flip that removes it.
+  bool voteVideo(uint32_t kbps)
+  {
+    if (kbps == videoVotedKBps) return true;
+    if (cfg.videoVote && !cfg.videoVote(hzNow(), kbps)) {
+      hw.note("video: the MM0 vote for %u kB/s of video fetch was not acknowledged", kbps);
+      return false;
+    }
+    videoVotedKBps = kbps;
+    return true;
+  }
+  // The program the pipes must hold, read back after the flip: SRC_FORMAT, unpack, both plane addresses, pitches, the CSC enable word
+  // and every QSEED word of the program (the CSC matrix words are logged for the live gate, not compared).
+  bool videoReadback()
+  {
+    if (!yuvBase.on) return false;
+    bool ok = true;
+    for (unsigned side = 0; side < 2; ++side) {
+      const auto &y = yuvBase.pipe[side];
+      const uint64_t b = kMdp + kPipes[side].base;
+      const uint32_t format = hw.rd(b + kSrcFormat), csc = hw.rd(b + scaler::kCscOpMode);
+      ok &= scaler::read(hw, side) == y.scaler && format == y.format && hw.rd(b + kUnpack) == y.unpack &&
+            hw.rd(b + kSrc0Addr) == y.addr[0] && hw.rd(b + kSrc1Addr) == y.addr[1] && hw.rd(b + kYStride0) == y.ystride0 &&
+            csc == y.csc[0];
+      if (!videoNoted)
+        hw.note("video VIG%u: SRC_FORMAT=%08x CSC=%08x SRC_SIZE=%08x OUT_SIZE=%08x QSEED mode=%08x steps=%08x/%08x chroma=%08x/%08x", side,
+                format, csc, hw.rd(b + kSrcSize), hw.rd(b + kOutSize), hw.rd(b + scaler::kMode), hw.rd(b + scaler::kStepX),
+                hw.rd(b + scaler::kStepY), hw.rd(b + scaler::kBlock + 0x18), hw.rd(b + scaler::kBlock + 0x1c));
+    }
+    videoNoted = true;
+    return ok;
+  }
+  // A video request: a 420v surface onto the base VIG pair (docs/drivers/dpu.md, "YUV base plane, increment 2"). Refused as kPianoDpuFlipOff
+  // without piano-dpu-yuv=1. Any refusal after the video was staged restores the BGRA base program in a flip of its own (the result still
+  // names the refusal), so a refused frame never leaves the pipes on a video the caller no longer presents. surface == nullptr: toBoot.
+  uint32_t requestVideo(PianoDpuVideoRequest &v)
+  {
+    auto &r = v.flip;
+    v.routeReason = 0;
+    r.latchUs = r.workUs = 0;
+    if (r.size < sizeof(v) || r.version != kPianoDpuVideoVersion) return r.result = kPianoDpuFlipVersionMismatch;
+    if (!cfg.yuv) return r.result = kPianoDpuFlipOff;
+    if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
+    if (needsNativeCopy()) return r.result = kPianoDpuFlipPaused;
+    if (!r.surface) return toBoot(r);
+    const auto refuseVideo = [&](uint32_t why) {
+      if (videoStaged && !quarantined()) {
+        PianoDpuFlipRequest back{};
+        toBoot(back);   // BGRA words, CSC off and the base vote's video part down, in the same flip
+      }
+      if (!videoStaged) voteVideo(0);
+      return r.result = why;
+    };
+    if (state != State::ready || !smmuOn) return refuseVideo(kPianoDpuFlipOff);
+    if (directBusy() || scalerStaged || current.scale.scaled()) return refuseVideo(kPianoDpuFlipPlan);
+    if (!cursorBase.ok || !directCounterVerified || path.count != 2 || path.pipe[0].pipe != 0 || path.pipe[1].pipe != 1)
+      return refuseVideo(kPianoDpuFlipPlan);
+    const VideoFrame frame{v.offset1, v.rowBytes1, v.matrix == 1 ? scaler::Matrix::bt601Limited : scaler::Matrix::bt709Limited};
+    const Need need = checkVideo(r, frame);
+    if (need.result != kPianoDpuFlipShown) return refuseVideo(need.result);
+    // The route check is the qualification, first frame and later ones alike: the crossbar, the SMMU bank, the bond and the pipes' own
+    // program (the surveyed BGRA words, or the staged video's) exactly as the DMA4 cursor needs them; a visible cursor stays up.
+    overlay::RouteRefusal why;
+    if (!cursorRoute(&why)) {
+      noteRoute(why);
+      v.routeReason = why.reason();
+      return refuseVideo(kPianoDpuFlipPlan);
+    }
+    if (!videoStaged) {
+      // The first frame saves the inherited QSEED words for the way back; a scaler the firmware left on is not ours to restore.
+      if (!scalerSaved) {
+        for (unsigned side = 0; side < 2; ++side)
+          if (hw.rd(kMdp + kPipes[side].base + scaler::kMode) & scaler::kEnabled) return refuseVideo(kPianoDpuFlipPlan);
+        for (unsigned side = 0; side < 2; ++side) inheritedScaler[side] = scaler::read(hw, side);
+        scalerSaved = true;
+      }
+      underruns();
+    }
+    // Up before the flip that stages it (or grows it).
+    const uint32_t kbps = modes::videoFetchKBps(uint32_t(r.width), uint32_t(r.height), hzNow());
+    if (kbps > videoVotedKBps && !voteVideo(kbps)) return refuseVideo(kPianoDpuFlipPlan);
+    const uint32_t result = flipSurface(r, v.producerComplete, nullptr, nullptr, &frame);
+    if (result != kPianoDpuFlipShown) return refuseVideo(result);
+    // A smaller frame gives the difference back after its flip.
+    if (kbps < videoVotedKBps) voteVideo(kbps);
+    return result;
   }
 
   uint32_t requestScale(PianoDpuFlipRequest &r, bool prepare)
@@ -1727,7 +1940,7 @@ class Flipper {
   }
   bool watching() const
   {
-    return !quarantined() && state == State::ready && (slots.shown >= 0 || current.scale.scaled() || cursorShown.visible()) && cfg.watchS;
+    return !quarantined() && state == State::ready && (slots.shown >= 0 || current.scale.scaled() || current.video.scaled() || cursorShown.visible()) && cfg.watchS;
   }
 
   bool finishNativeCopy()
@@ -1863,9 +2076,9 @@ class Flipper {
     fail(why);
     const bool hasCursor = cursorShown.visible() || cursorStaged;
     const overlay::CursorTarget hidden;
-    const Latch l = flushTo(Target{}, scalerStaged ? overlay::makePlan({true, 0}).flush : 0, hasCursor ? &hidden : nullptr);
+    const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, hasCursor ? &hidden : nullptr);
     if (!l.ok) {
-      if (scalerStaged || hasCursor) quarantine();
+      if (scalerStaged || videoStaged || hasCursor) quarantine();
       hw.note("revert: the boot framebuffer did NOT latch (flush %08x after %u us): translation and windows left as they are", l.flush, l.us);
       return;
     }
@@ -1915,8 +2128,9 @@ class Flipper {
 
   void watchRevert(const char *why)
   {
-    if (current.scale.scaled()) {
-      const auto base = directBasePlan();
+    if (current.scale.scaled() || current.video.scaled()) {
+      // The video's mixers are the route check's (the firmware's own blend words), which the direct plan does not match live.
+      const auto base = yuvBase.on ? cursorBase : directBasePlan();
       if (base.ok) {
         const uint32_t source = base.baseStage ? lmStage(base.baseStage - 1) + kLmFgSrcSel : kLmBgSrcSel;
         for (unsigned side = 0; side < 2; ++side) {
