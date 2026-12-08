@@ -22,8 +22,9 @@
 //   - FastChannel discovery and payloads: Arm DEN0056 sections 4.5.2 and 4.5.3.13 (SCMI 3.2): DESCRIPTOR_FASTCHANNEL
 //     returns attributes, rate_limit (a 32-bit minimum spacing in microseconds), the channel address/size, and for a doorbell
 //     channel the doorbell address, set and preserve masks; the channel is written, a barrier, the doorbell, a barrier. A fast
-//     channel lives in memory the platform designates; on this SoC the DT names the SCMI shared SRAM and the CPUCP tx mailbox
-//     range, so a descriptor naming anything else is refused (kSramBase/kMboxTx windows).
+//     channel lives in memory the platform designates; on this SoC that is the SCMI shared SRAM and the CPUCP tx mailbox range the
+//     DT names (kSramBase/kMboxTx) and the CPUCP DCVS page the firmware itself named (kCpucpDcvsPage), so a descriptor naming
+//     anything else is refused.
 // Every mailbox wait is bounded (Channel::freeWaitUs, replyWaitUs).
 #ifndef PIANO_THERMAL_SCMI_H
 #define PIANO_THERMAL_SCMI_H
@@ -39,8 +40,14 @@ constexpr uint64_t kMboxTx = 0x17830000;     // mailbox@16430000's second reg
 constexpr uint32_t kDoorbell = 0x100 + 8 * 0 + 4;   // channel 0
 // Where the DT of this SoC puts the memory the CPUCP shares with the agent: sram@17b4e000 ("mmio-sram", reg 0x400: the tx section @0,
 // the rx section @0x200) and mailbox@16430000's second reg (the CPUCP tx range, 0x8000). A fast channel the firmware describes
-// must lie inside one of them, or it is refused before anything is mapped (mapFastChannel).
+// must lie inside one of them or in the CPUCP DCVS page below, or it is refused before anything is mapped (mapFastChannel).
 constexpr uint64_t kSramBase = 0x17b4e000, kSramBytes = 0x400, kMboxBytes = 0x8000;
+// The CPUCP DCVS page: what the CPUCP firmware itself names as its fast channels. pad1 (2026-12-08, r5u9p): DESCRIBE_FASTCHANNEL
+// gave channel 0x17842040 for domain 0 and 0x17842144 for domain 1, both in this one 4 KiB page. No DT of this SoC names it (the
+// vendor Android DT has no reg between the tx range and cpuss-sleep-stats@17850000) and Android's kernel does not map it either;
+// Linux maps whatever the firmware describes (arm_scmi driver.c scmi_common_fastchannel_init checks the size and ioremap's the
+// address). The page is taken as the firmware's own and nothing wider: the rest of the 0x17840000 block stays refused.
+constexpr uint64_t kCpucpDcvsPage = 0x17842000, kCpucpDcvsBytes = 0x1000;
 
 constexpr uint32_t kChanStatus = 0x04, kChanFlags = 0x10, kLength = 0x14, kHeader = 0x18, kPayload = 0x1c;
 constexpr uint32_t kStatusFree = 1u << 0, kStatusError = 1u << 1;
@@ -473,11 +480,13 @@ inline bool inRange(uint64_t pa, uint32_t bytes, uint64_t base, uint64_t size)
   return pa >= base && bytes <= size && pa - base <= size - bytes;
 }
 
-// The firmware's descriptor may only name memory the DT of this SoC gives to the CPUCP: the SCMI shared SRAM or the CPUCP tx
-// mailbox range. Anything else (a bogus descriptor) would map an unrelated page of MMIO or DRAM and the doorbell would write to it.
+// The firmware's descriptor may only name memory the DT of this SoC gives to the CPUCP (the SCMI shared SRAM, the CPUCP tx mailbox
+// range) or the one DCVS page the firmware itself named (kCpucpDcvsPage). Anything else (a bogus descriptor) would map an unrelated
+// page of MMIO or DRAM and the doorbell would write to it.
 inline bool fastChannelRangeOk(uint64_t pa, uint32_t bytes)
 {
-  return inRange(pa, bytes, kSramBase, kSramBytes) || inRange(pa, bytes, kMboxTx, kMboxBytes);
+  return inRange(pa, bytes, kSramBase, kSramBytes) || inRange(pa, bytes, kMboxTx, kMboxBytes) ||
+         inRange(pa, bytes, kCpucpDcvsPage, kCpucpDcvsBytes);
 }
 
 // Map a descriptor the firmware described: the channel, then its doorbell. map(pa, bytes) is the kext's MMIO mapping (0 when it
