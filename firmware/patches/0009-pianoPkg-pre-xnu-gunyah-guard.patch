@@ -1,0 +1,99 @@
+--- a/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c
++++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c
+@@ -12,12 +12,14 @@
+ #include <Library/DevicePathLib.h>
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiLib.h>
++#include <Library/BaseLib.h>
+ #include <Protocol/LoadedImage.h>
+ #include <Protocol/SimpleFileSystem.h>
+ #include <Protocol/PartitionInfo.h>
+ #include <Guid/Gpt.h>
+ 
+ #include "Piano.h"
++#include "piano_gh_wdt.h"
+ 
+ //
+ // Start \EFI\BOOT\BOOTAA64.EFI (rEFInd or another boot manager) from the
+@@ -55,9 +57,13 @@
+     }
+ 
+     if (!EFI_ERROR (gBS->LoadImage (TRUE, gImageHandle, Path, NULL, 0, &Image))) {
++      // Handing off to an EFI loader (rEFInd, a shell, a tool): the pre-XNU
++      // guard ends here, and resumes when the loader comes back.
++      PianoGhWdtDisarm ();
+       Found = TRUE;
+       gBS->StartImage (Image, NULL, NULL);
+       gBS->UnloadImage (Image);
++      PianoGhWdtArm ();
+     }
+ 
+     FreePool (Path);
+@@ -99,7 +105,10 @@
+     return;
+   }
+ 
++  // Handing off to an EFI app from our own FV (the UEFI Shell among them).
++  PianoGhWdtDisarm ();
+   EfiBootManagerBoot (&Option);
++  PianoGhWdtArm ();   // the app returned: the pre-XNU window is open again
+   EfiBootManagerFreeLoadOption (&Option);
+ }
+ 
+@@ -127,7 +136,23 @@
+ {
+   EFI_STATUS Status;
+   EFI_EVENT  InitEvent;
++  BOOLEAN    Guarded;
+ 
++  // Pre-XNU boot guard, at the first piano-uefi code after DXE dispatch: the
++  // Gunyah watchdog (k27 0056's service, copied ids and timings) with the ABL
++  // restart reason set to bootloader, so any hang before XNU bites in 32 s
++  // and lands in ABL fastboot by itself. Pings happen only at progress
++  // points (fastboot poll, picker tick, DarwinBoot stages), never from a
++  // periodic timer event, and every non-XNU handoff disarms.
++  Guarded = PianoGhWdtArm ();
++  Print (L"piano-guard: Gunyah watchdog %s, restart reason bootloader\n",
++         Guarded ? L"armed (bite 32000 ms)" : L"not available");
++  DEBUG ((DEBUG_ERROR, "piano-guard: %a\n", Guarded ? "armed" : "not available"));
++#ifdef PIANO_FD_GUARD_TEST_HANG
++  CpuDeadLoop ();   // test-only build define (never in the shipped patch set):
++                    // the guard is armed, nothing pings, the bite returns to ABL
++#endif
++
+   // Create SD Card Init Event
+   Status = gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, DummyNotify, NULL, &gSdCardInitGuid, &InitEvent);
+   if (EFI_ERROR (Status)) {
+--- a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
++++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
+@@ -21,6 +21,7 @@
+ **/
+ #include <Uefi.h>
+ #include "piano_fw_halt.h"
++#include "piano_gh_wdt.h"
+ #include <Protocol/GraphicsOutput.h>
+ #include <Protocol/UsbIo.h>
+ #include <Library/BaseLib.h>
+@@ -662,7 +663,11 @@
+   if (!EFI_ERROR (Status)) {
+     Tpl = gBS->RaiseTPL (TPL_HIGH_LEVEL);
+     gBS->RestoreTPL (TPL_APPLICATION);
++    // "fastboot boot" hands off to a downloaded app or kernel: not the pre-XNU
++    // window this guard covers.
++    PianoGhWdtDisarm ();
+     Status = gBS->StartImage (Image, NULL, NULL);
++    PianoGhWdtArm ();   // it returned: the fastboot poll is live again
+     gBS->RaiseTPL (Tpl);
+   }
+ 
+@@ -856,6 +861,10 @@
+     return;
+   }
+ 
++  // The fastboot poll loop is alive: pre-XNU guard progress point. A stall in
++  // the USB stack stops these polls, and the watchdog bites back to fastboot.
++  PianoGhWdtPing ();
++
+   Size = sizeof (Payload);
+   if (EFI_ERROR (mUsb->HandleEvent (&Msg, &Size, &Payload))) {
+     return;
