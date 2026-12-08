@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Test the k27 memory series as the host can: k27 0130-0138 (the probed window, the memory KPI, the budgets' table, the DDR
+"""Test the k27 memory series as the host can: k27 0130-0139 (the probed window, the memory KPI and its ledger, the budgets' table, the DDR
 bank list).
 
 Without arguments, from the patches alone: the bootstrap table's bound for the 8, 12, 16 and 24 GB windows (0135),
-the handler table of the memory KPI (0136) and where the kernel notes the pressure, and that the GPU-tier WC runs
+the handler table of the memory KPI (0136), the synchronous pass and the ledger's text (0139) and where the kernel notes the
+pressure, and that the GPU-tier WC runs
 (0077, 0089) select nothing once the window starts at 0x880000000 (the unified memory plan), and the kernel's reader of
 /chosen/darwinboot-dram-banks (0134, 0138) over the universal ADT's placeholder and a plan's list.
 
     test-k27-memory-kernel.py [XNU] [--recipes OBJ --tree STAGED] [--kernel MACHO] [--sanitize]
 
-XNU: a read-only XNU source tree through k27 0129: the nine patches are applied there, in order, with the options
+XNU: a read-only XNU source tree through k27 0129: the ten patches are applied there, in order, with the options
 the kernel build uses (tooling/kernel/k27-source.py), on a scratch clone. --recipes with --tree: the obj directory of
 a finished standalone build (DEVELOPMENT_ARM64_BCM2837) and the staged tree it compiled; the files the patches touch
 are compiled again with the kernel's own flags. --kernel: that build's linked kernel; its KPI symbols and imports.
@@ -133,7 +134,7 @@ int main(void)
     for (unsigned i=0;i<4;i++) {
         slots[i].fn=h; slots[i].ref=(void *)(unsigned long)i; slots[i].serial=i; slots[i].cls=(uint8_t)(3-i);
     }
-    assert(piano_vm_kpi_pass_take(slots,PIANO_VM_PRESSURE_SLOTS,taken)==4);
+    assert(piano_vm_kpi_pass_take(slots,PIANO_VM_PRESSURE_SLOTS,taken,PIANO_VM_PRESSURE_CLASS_COUNT)==4);
     assert(taken[0]==&slots[3] && taken[1]==&slots[2] && taken[2]==&slots[1] && taken[3]==&slots[0]);
 
     /* Every random table: no entry is after its predecessor (piano_vm_kpi_after is the pass's own comparison), so the
@@ -148,11 +149,226 @@ int main(void)
             slots[i].serial = reg ? serial++ : 0;
             slots[i].cls=(uint8_t)(next()&3u);
         }
-        unsigned count=piano_vm_kpi_pass_take(slots,PIANO_VM_PRESSURE_SLOTS,taken);
+        unsigned count=piano_vm_kpi_pass_take(slots,PIANO_VM_PRESSURE_SLOTS,taken,PIANO_VM_PRESSURE_CLASS_COUNT);
         for (unsigned i=1;i<count;i++) assert(!piano_vm_kpi_after(taken[i-1],taken[i]));
         for (unsigned i=0;i<PIANO_VM_PRESSURE_SLOTS;i++) if (slots[i].fn) assert(slots[i].busy);
     }
     puts("order ok");
+    return 0;
+}
+'''
+
+RECLAIM_HARNESS = r'''
+#include <assert.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include "piano_vm_kpi.h"
+
+/* k27 0139: the synchronous pass over the kernel's own code: the snapshot with a bound (piano_vm_kpi_pass_take), the
+   pass (piano_vm_kpi_pass_run) with its two kinds of handler, its stop rule and its lock discipline, the refusal rule
+   (piano_vm_kpi_reclaim_allowed) and the ledger's text. The lock, the call counter and the end of a turn are the
+   host's stand-ins for what piano_vm_kpi.c supplies. */
+
+static unsigned state=0x9e3779b9u;
+static unsigned next(void) {state^=state<<13;state^=state>>7;state^=state<<17;return state;}
+
+struct handler {unsigned id;uint64_t bytes;unsigned calls;};
+static unsigned held,counted,lockErrors,reasonErrors,calls;
+static unsigned char log[PIANO_VM_PRESSURE_SLOTS];
+static const uint32_t reasonsOfAPass=PIANO_VM_PRESSURE_WIRED_SHORTAGE|PIANO_VM_PRESSURE_SYNCHRONOUS;
+
+/* The ABI of before k27 0139: returns nothing, so it counts 0. */
+static void plain(void *ref,uint32_t reasons,uint32_t level)
+{
+    struct handler *h=ref;(void)reasons;(void)level;
+    if(held)++lockErrors;
+    log[calls]=(unsigned char)h->id;++calls;++h->calls;
+}
+/* k27 0139: returns the bytes it released. */
+static uint64_t freed(void *ref,uint32_t reasons,uint32_t level)
+{
+    struct handler *h=ref;(void)level;
+    if(held)++lockErrors;
+    if(reasons!=reasonsOfAPass)++reasonErrors;
+    log[calls]=(unsigned char)h->id;++calls;++h->calls;
+    return h->bytes;
+}
+
+static void lock(void *ctx) {(void)ctx;if(held)++lockErrors;held=1;}
+static void unlock(void *ctx) {(void)ctx;held=0;}
+static void count_call(void *ctx) {(void)ctx;++counted;}
+static void turn_end(void *ctx,struct piano_vm_pressure_slot *slot) {(void)ctx;if(!held)++lockErrors;slot->busy=false;}
+static void woke(void *ctx,struct piano_vm_pressure_slot *slot) {(void)ctx;(void)slot;if(held)++lockErrors;}
+static const struct piano_vm_kpi_pass_ops ops={lock,unlock,count_call,turn_end,woke};
+
+/* One pass as piano_vm_pressure_deliver runs it: the snapshot under the lock, then the pass. */
+static uint64_t deliver(struct piano_vm_pressure_slot *slots,uint32_t below,uint64_t want)
+{
+    struct piano_vm_pressure_slot *taken[PIANO_VM_PRESSURE_SLOTS];
+    unsigned count;
+    lock(0);
+    count=piano_vm_kpi_pass_take(slots,PIANO_VM_PRESSURE_SLOTS,taken,below);
+    unlock(0);
+    return piano_vm_kpi_pass_run(&ops,0,taken,count,reasonsOfAPass,PIANO_VM_PRESSURE_NORMAL,want);
+}
+
+/* A full table of alternating kinds; ordered: its slots of a class below `below`, by class and then by serial (the
+   reference order, sorted here by the same comparison the pass uses). */
+static unsigned fill(struct piano_vm_pressure_slot *slots,struct piano_vm_pressure_slot *ordered[PIANO_VM_PRESSURE_SLOTS],
+    struct handler *handlers,uint32_t below)
+{
+    unsigned n=0;
+    memset(slots,0,PIANO_VM_PRESSURE_SLOTS*sizeof *slots);
+    for(unsigned i=0;i<PIANO_VM_PRESSURE_SLOTS;i++) {
+        slots[i].fn=i&1?piano_vm_kpi_pointer(freed):plain;      /* as register_bytes and register_class store them */
+        slots[i].returns_bytes=(i&1)!=0;
+        slots[i].ref=&handlers[i];
+        slots[i].serial=i;
+        slots[i].cls=(uint8_t)((i*7u)%4u);
+        if(slots[i].cls<below)ordered[n++]=&slots[i];
+    }
+    for(unsigned i=1;i<n;i++) {
+        struct piano_vm_pressure_slot *candidate=ordered[i];
+        unsigned at=i;
+        while(at && piano_vm_kpi_after(ordered[at-1],candidate)) {ordered[at]=ordered[at-1];--at;}
+        ordered[at]=candidate;
+    }
+    return n;
+}
+
+struct sink {char *text;size_t size,at;};
+static int sink_take(void *ctx,const char *text,size_t len)
+{
+    struct sink *s=ctx;
+    if(s->at+len>=s->size)return 1;
+    memcpy(s->text+s->at,text,len);s->at+=len;
+    return 0;
+}
+static int stop_second(void *ctx,const char *text,size_t len)
+{
+    unsigned *pieces=ctx;(void)text;(void)len;
+    return ++*pieces==2?7:0;
+}
+
+int main(void)
+{
+    static struct piano_vm_pressure_slot slots[PIANO_VM_PRESSURE_SLOTS],*ordered[PIANO_VM_PRESSURE_SLOTS];
+    static struct handler handlers[PIANO_VM_PRESSURE_SLOTS];
+    assert(PIANO_VM_PRESSURE_SLOTS==16);                       /* k27 0139: the table takes 16 handlers, 8 before */
+    assert(PIANO_VM_PRESSURE_SYNCHRONOUS==0x4u && (PIANO_VM_PRESSURE_SYNCHRONOUS&PIANO_VM_PRESSURE_WIRED_SHORTAGE)==0);
+    assert(PIANO_MEM_STATES==6 && PIANO_MEM_ACTIVE==2 && PIANO_MEM_PARKED==3 && PIANO_MEM_HELD==5 && PIANO_MEM_ROWS==16);
+
+    /* The table takes 16 handlers of either kind: the 17th has no slot, and a pointer of either kind is found. */
+    for(unsigned i=0;i<PIANO_VM_PRESSURE_SLOTS;i++) {
+        handlers[i].id=i;handlers[i].bytes=0;handlers[i].calls=0;
+        slots[i].fn=i&1?piano_vm_kpi_pointer(freed):plain;
+        slots[i].returns_bytes=(i&1)!=0;
+        slots[i].ref=&handlers[i];slots[i].serial=i;slots[i].cls=(uint8_t)(i&3u);slots[i].busy=false;
+    }
+    assert(piano_vm_kpi_slot_find(slots,PIANO_VM_PRESSURE_SLOTS,piano_vm_kpi_pointer(freed),&handlers[15])==15);
+    assert(piano_vm_kpi_slot_find(slots,PIANO_VM_PRESSURE_SLOTS,plain,&handlers[14])==14);
+    assert(piano_vm_kpi_slot_free(slots,PIANO_VM_PRESSURE_SLOTS)==-1);                       /* full: KERN_NO_SPACE */
+    slots[15].fn=NULL;slots[15].busy=true;                                                  /* unregistered, its call in flight */
+    assert(piano_vm_kpi_slot_free(slots,PIANO_VM_PRESSURE_SLOTS)==-1);                       /* not handed out again */
+    slots[15].busy=false;
+    assert(piano_vm_kpi_slot_free(slots,PIANO_VM_PRESSURE_SLOTS)==15);
+
+    /* The bound: a pass up to a class takes exactly the classes below it, in the pass's order, and marks them busy;
+       the classes from it on are neither taken nor marked. */
+    for(uint32_t below=0;below<=PIANO_VM_PRESSURE_CLASS_COUNT;below++) {
+        struct piano_vm_pressure_slot *taken[PIANO_VM_PRESSURE_SLOTS];
+        const unsigned n=fill(slots,ordered,handlers,below);
+        lock(0);
+        const unsigned count=piano_vm_kpi_pass_take(slots,PIANO_VM_PRESSURE_SLOTS,taken,below);
+        unlock(0);
+        assert(count==n);
+        for(unsigned i=0;i<count;i++) {
+            assert(taken[i]==ordered[i] && taken[i]->cls<below && taken[i]->busy);
+            if(i)assert(!piano_vm_kpi_after(taken[i-1],taken[i]));
+        }
+        for(unsigned i=0;i<PIANO_VM_PRESSURE_SLOTS;i++)assert(slots[i].busy==(slots[i].cls<below));
+    }
+
+    /* The stop rule and the refusal rule. */
+    assert(!piano_vm_kpi_pass_stops(0,0) && !piano_vm_kpi_pass_stops(UINT64_MAX,0));   /* the kernel's own pass has no target */
+    assert(!piano_vm_kpi_pass_stops(0,1) && piano_vm_kpi_pass_stops(1,1) && piano_vm_kpi_pass_stops(4096,4095));
+    assert(piano_vm_kpi_reclaim_allowed(NULL,(void *)1u,PIANO_VM_PRESSURE_CLASS_FOREGROUND));       /* no pass runs */
+    assert(piano_vm_kpi_reclaim_allowed((void *)2u,(void *)1u,PIANO_VM_PRESSURE_CLASS_COUNT));      /* another thread's pass: the caller waits for the turn */
+    assert(!piano_vm_kpi_reclaim_allowed((void *)1u,(void *)1u,PIANO_VM_PRESSURE_CLASS_BACKGROUND)); /* from inside a handler of the pass this thread runs */
+    assert(!piano_vm_kpi_reclaim_allowed((void *)2u,(void *)1u,PIANO_VM_PRESSURE_CLASS_COUNT+1u));  /* a class that is not one */
+    assert(piano_vm_kpi_reclaim_allowed(NULL,(void *)1u,0));                                       /* the cache class: nothing is below it */
+
+    /* Every random table and every target: the pass calls the registered handlers below the bound in the reference
+       order, each once, adds what the handlers that return bytes report (a plain one 0), and stops at the first
+       handler after which the sum has reached the target; with no target it calls all of them. Every slot ends its
+       turn, and nothing runs under the lock. */
+    for(unsigned round=0;round<20000;round++) {
+        const uint32_t below=next()%(PIANO_VM_PRESSURE_CLASS_COUNT+1u);
+        const unsigned n=fill(slots,ordered,handlers,below);
+        uint64_t sum=0,want=0,freedBytes;
+        unsigned called=0;
+        bool stopped=false;
+        for(unsigned i=0;i<PIANO_VM_PRESSURE_SLOTS;i++) {        /* some slots are left empty; every byte figure is random */
+            if(!(next()%5u))slots[i].fn=NULL;
+            handlers[i].bytes=(next()&7u)?(uint64_t)(next()%4096u)*4096u:0;
+        }
+        const unsigned kind=next()%4u;
+        if(kind==1)want=(uint64_t)(next()%20000u)*4096u;          /* a target the pass may or may not reach */
+        else if(kind==2)want=UINT64_MAX;                         /* never reached: every handler is called */
+        calls=0;counted=0;
+        freedBytes=deliver(slots,below,want);
+        for(unsigned i=0;i<n;i++) {
+            const struct piano_vm_pressure_slot *slot=ordered[i];
+            if(!stopped && slot->fn!=NULL) {
+                const struct handler *h=slot->ref;
+                assert(called<calls && log[called]==h->id);
+                ++called;
+                if(slot->returns_bytes)sum+=h->bytes;
+                stopped=piano_vm_kpi_pass_stops(sum,want);
+            }
+        }
+        assert(called==calls && counted==calls && freedBytes==sum);
+        for(unsigned i=0;i<PIANO_VM_PRESSURE_SLOTS;i++)assert(!slots[i].busy);
+    }
+    assert(lockErrors==0 && reasonErrors==0 && !held);
+
+    /* The ledger's text: the columns of POLICY-system-memory.md 2.4, the same for every driver. The layout is the one
+       PianoMem.h's Row mirrors (client, six states, six counters, the pid, its bytes). */
+    {
+        struct piano_mem_row rows[PIANO_MEM_ROWS];
+        const struct piano_mem_row *pointers[PIANO_MEM_ROWS];
+        char line[PIANO_MEM_ROW_TEXT],small[16],text[PIANO_MEM_ROWS*PIANO_MEM_ROW_TEXT];
+        struct sink sink={text,sizeof text,0};
+        unsigned pieces=0;
+        size_t lines=0;
+        memset(rows,0,sizeof rows);
+        assert(sizeof(struct piano_mem_row)==120 && offsetof(struct piano_mem_row,bytes)==8 &&
+               offsetof(struct piano_mem_row,tables)==56 && offsetof(struct piano_mem_row,top_pid)==104 &&
+               offsetof(struct piano_mem_row,top_bytes)==112);
+        rows[0].client="gpu";
+        for(unsigned i=0;i<PIANO_MEM_STATES;i++)rows[0].bytes[i]=i+1;
+        rows[0].tables=7;rows[0].contiguous=8;rows[0].peak_active=9;rows[0].refused_iova=10;rows[0].refused_memory=11;
+        rows[0].reclaimed=12;rows[0].top_pid=13;rows[0].top_bytes=14;
+        const int n=piano_mem_row_line(&rows[0],line,sizeof line);
+        assert(n>0 && line[n]=='\0');
+        assert(!strcmp(line,"client=gpu reserved-va=1 backed=2 active=3 parked=4 volatile=5 held=6 tables=7 contiguous=8 "
+                            "peak-active=9 refused-iova=10 refused-memory=11 reclaimed=12 top=13:14"));
+        assert(piano_mem_row_line(&rows[0],small,sizeof small)==n && small[15]=='\0' && !strncmp(small,line,15));   /* cut; the length is the whole */
+        assert(piano_mem_row_line(&rows[0],small,1)==n && small[0]=='\0');
+        rows[1].client=NULL;                                      /* a driver that set no name: the column is empty, never a fault */
+        rows[2].client="wifi";rows[2].bytes[PIANO_MEM_ACTIVE]=UINT64_MAX;rows[2].contiguous=UINT64_MAX;rows[2].top_bytes=UINT64_MAX;
+        assert(piano_mem_row_line(&rows[1],line,sizeof line)>0 && !strncmp(line,"client= reserved-va=0",20));
+        assert(piano_mem_row_line(&rows[2],line,sizeof line)>0 && strstr(line," active=18446744073709551615") &&
+               strstr(line," contiguous=18446744073709551615") && strstr(line," top=0:18446744073709551615"));
+        for(unsigned i=0;i<PIANO_MEM_ROWS;i++)pointers[i]=&rows[i%3];
+        assert(piano_mem_rows_emit(pointers,PIANO_MEM_ROWS,sink_take,&sink)==0);             /* every row fits the 16 the ledger takes */
+        for(size_t i=0;i<sink.at;i++)lines+=text[i]=='\n';
+        assert(lines==PIANO_MEM_ROWS && sink.at<sizeof text && text[0]=='c' && text[sink.at-1]=='\n');
+        assert(piano_mem_rows_emit(pointers,0,sink_take,&sink)==0);
+        assert(piano_mem_rows_emit(pointers,3,stop_second,&pieces)==7 && pieces==2);         /* the error stops it and is returned */
+    }
+    puts("reclaim ok");
     return 0;
 }
 '''
@@ -197,7 +413,11 @@ def worst_pages(window_bytes):
     return 3 + 2 * l2_pages((1 << 30) - (1 << 21), (window_bytes >> 21) - 1)
 
 
-NUMBERS = ('0130', '0131', '0132', '0133', '0134', '0135', '0136', '0137', '0138')
+NUMBERS = ('0130', '0131', '0132', '0133', '0134', '0135', '0136', '0137', '0138', '0139')
+KPI_SOURCE = KPI_HEADER.with_suffix('.c')
+SYSCTL = Path('bsd/dev/arm64/sysctl.c')
+# The files k27 0139 changes (its own hunks over what the patches before it show of them).
+AMENDED = (KPI_HEADER, KPI_SOURCE, SYSCTL)
 
 
 def patch(number):
@@ -321,6 +541,27 @@ def arm_init_text(scratch, files):
                 subprocess.run(['patch', '-s', '-p1', '-d', str(tree)], input=('diff --git ' + section).encode(), check=True,
                                capture_output=True)
     return path.read_text()
+
+
+def amended(scratch, files, number):
+    """{path: text} of the files `number` changes, as the series leaves them: what the patches before show of each (their hunks'
+    post-images stitched), with the patch's own hunks applied over that. A hunk's post-image alone is not the file."""
+    tree = scratch / 'amended'
+    tree.mkdir(parents=True, exist_ok=True)
+    text = patch(number).read_text()
+    before = stitched(NUMBERS[:NUMBERS.index(number)])      # what the patches before it show of every file
+    out = dict(files)
+    for section in re.split(r'(?m)^diff --git ', text)[1:]:
+        name = Path(section.split('\n', 1)[0].split(' b/', 1)[1])
+        path = tree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(before[name])
+        result = subprocess.run(['patch', '-s', '-p1', '-d', str(tree)], input=('diff --git ' + section).encode(),
+                                capture_output=True)
+        assert result.returncode == 0, (f'k27 {number} hunks for {name} do not apply: '
+                                        f'{result.stdout.decode()[-1000:]}{result.stderr.decode()[-2000:]}')
+        out[name] = path.read_text()
+    return out
 
 
 def banks_harness(init):
@@ -488,6 +729,7 @@ class KpiTests(unittest.TestCase):
         self.assertIn('#define PIANO_VM_PRESSURE_LEVEL_CHANGE  0x1u', header)
         self.assertIn('#define PIANO_VM_PRESSURE_WIRED_SHORTAGE 0x2u', header)
         self.assertIn('typedef void (*piano_vm_pressure_fn)(void *ref, uint32_t reasons, uint32_t level);', header)
+        self.assertIn('typedef uint64_t (*piano_vm_pressure_bytes_fn)(void *ref, uint32_t reasons, uint32_t level);', header)
         self.assertIn('extern kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);', header)
         self.assertIn('extern kern_return_t piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref);', header)
         self.assertIn('wait for a lock a thread wiring memory may hold', header)
@@ -503,8 +745,8 @@ class KpiTests(unittest.TestCase):
         self.assertIn('piano_vm_kpi_class_ok(cls)', source)                                   # an unknown class is refused
         self.assertIn('piano_vm_pressure_slots[index].serial = piano_vm_pressure_serial++;', source)
         self.assertIn('piano_vm_pressure_slots[index].cls = (uint8_t)cls;', source)          # the class per slot
-        self.assertIn('return piano_vm_pressure_register_class(fn, ref, PIANO_VM_PRESSURE_CLASS_FOREGROUND);', source)
-        self.assertIn('count = piano_vm_kpi_pass_take(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS, taken);', source)
+        self.assertIn('return piano_vm_pressure_add(fn, ref, PIANO_VM_PRESSURE_CLASS_FOREGROUND, false);', source)
+        self.assertIn('count = piano_vm_kpi_pass_take(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS, taken, below_class);', source)
         header = self.files[KPI_HEADER]
         self.assertIn('#define PIANO_VM_PRESSURE_CLASS_CACHE         0u', header)
         self.assertIn('#define PIANO_VM_PRESSURE_CLASS_RENDER_SERVER 3u', header)
@@ -553,6 +795,110 @@ class KpiTests(unittest.TestCase):
                      'piano_vm_pressure_shortages', 'piano_vm_pressure_passes', 'piano_vm_pressure_calls',
                      'piano_ram_excluded_pages', 'piano_ram_outside_pages', 'piano_ram_outside_refused'):
             self.assertEqual(sysctl.count(f'OID_AUTO, {name},'), 1, name)
+        for name in ('piano_vm_pressure_reclaims', 'piano_vm_pressure_refused', 'piano_vm_pressure_freed'):
+            self.assertEqual(self.files[SYSCTL].count(f'OID_AUTO, {name},'), 1, name)
+
+class ReclaimTests(unittest.TestCase):
+    """k27 0139 (POLICY-system-memory.md 2.4, 2.6; row L1+R1): a handler returns the bytes it released, a driver runs the pass
+    itself below its own class, the table takes 16 handlers, and machdep.piano_mem prints one row per driver. The pass, the
+    snapshot, the stop and refusal rules and the row's text are plain C in the kernel's header: RECLAIM_HARNESS runs them as the
+    kernel compiles them, and the source checks pin how piano_vm_kpi.c drives them."""
+    files = {}
+    executable = None
+
+    def test_the_synchronous_pass_and_the_ledger_are_the_kernel_s_own_code(self):
+        self.assertEqual(subprocess.check_output([self.executable], text=True), 'reclaim ok\n')
+
+    def test_the_old_abi_counts_nothing_and_the_new_handler_its_bytes(self):
+        source = self.files[KPI_SOURCE]
+        self.assertIn('piano_vm_pressure_slots[index].returns_bytes = returns_bytes;\n', source)
+        self.assertIn('return piano_vm_pressure_add(fn, ref, cls, false);\n', source)                  # register_class: the ABI of before 0139
+        self.assertIn('return piano_vm_pressure_add(fn, ref, PIANO_VM_PRESSURE_CLASS_FOREGROUND, false);\n', source)
+        self.assertIn('return piano_vm_pressure_add(piano_vm_kpi_pointer(fn), ref, cls, true);\n', source)
+        self.assertIn('kern_return_t\npiano_vm_pressure_register_bytes(piano_vm_pressure_bytes_fn fn, void *ref, uint32_t cls)\n', source)
+        header = self.files[KPI_HEADER]
+        self.assertIn('extern kern_return_t piano_vm_pressure_register_bytes(piano_vm_pressure_bytes_fn fn, void *ref, uint32_t cls);\n', header)
+        self.assertIn('extern kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);\n', header)   # kept
+        self.assertIn('extern uint64_t piano_vm_pressure_reclaim(uint32_t below_class, uint64_t want_bytes);\n', header)
+        self.assertIn('#define PIANO_VM_PRESSURE_SLOTS 16\n', header)                                    # 8 until k27 0139
+        self.assertNotIn('#define PIANO_VM_PRESSURE_SLOTS 8\n', header)
+        self.assertIn('#define PIANO_VM_PRESSURE_SYNCHRONOUS   0x4u', header)
+        self.assertIn('bool returns_bytes;        /* k27 0139: registered by piano_vm_pressure_register_bytes */\n', header)
+        self.assertIn('return want_bytes != 0 && freed >= want_bytes;\n', header)                      # the stop rule
+        self.assertIn('return running != self && below_class <= PIANO_VM_PRESSURE_CLASS_COUNT;\n', header)      # the refusal rule
+        self.assertIn('if (slots[i].fn != NULL && slots[i].cls < below_class) {\n', header)             # the bound
+
+    def test_the_pass_holds_no_lock_across_a_call_and_takes_the_table_s_turn(self):
+        """The risk the policy named (row L1+R1, "lock order of a pass run on a driver thread"): the pass locks the table to
+        read a slot and to end its turn only; a caller waits for the pass in flight with the lock dropped; nothing waits inside
+        a handler (the GPU shell's handlers stay try-locks: test_reclaim pins it)."""
+        header = self.files[KPI_HEADER]
+        run = header[header.index('\npiano_vm_kpi_pass_run('):]
+        run = run[:run.index('\n}\n')]
+        call = run.index('piano_vm_kpi_call(fn, ref, returns_bytes, reasons, level)')
+        self.assertLess(run.index('ops->unlock(ctx);'), call)
+        self.assertLess(call, run.index('ops->turn_end(ctx, slot);'))
+        self.assertEqual(run.count('ops->lock(ctx);'), 2)
+        self.assertEqual(run.count('ops->unlock(ctx);'), 2)
+        self.assertIn('if (!stopped) {\n', run)                                        # a pass that stopped still ends every turn
+        source = self.files[KPI_SOURCE]
+        self.assertIn('\tsimple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);\n'
+                      '\tcount = piano_vm_kpi_pass_take(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS, taken, below_class);\n'
+                      '\tsimple_unlock(&piano_vm_pressure_lock);\n'
+                      '\tfreed = piano_vm_kpi_pass_run(&piano_vm_pressure_ops, NULL, taken, count, reasons, level, want_bytes);\n', source)
+        turn = source[source.index('\npiano_vm_pressure_take_turn('):]
+        turn = turn[:turn.index('\n}\n')]
+        self.assertIn('\twhile (piano_vm_pressure_running != THREAD_NULL) {\n'
+                      '\t\tassert_wait((event_t)&piano_vm_pressure_running, THREAD_UNINT);\n'
+                      '\t\tsimple_unlock(&piano_vm_pressure_lock);\n'
+                      '\t\tthread_block(THREAD_CONTINUE_NULL);\n', turn)
+        self.assertIn('\tpiano_vm_pressure_running = self;\n', turn)
+        self.assertIn('\t.lock = piano_vm_pressure_lock_table,\n\t.unlock = piano_vm_pressure_unlock_table,\n'
+                      '\t.called = piano_vm_pressure_counted,\n\t.turn_end = piano_vm_pressure_turn_end,\n'
+                      '\t.woke = piano_vm_pressure_woke,\n', source)
+        end = source[source.index('\npiano_vm_pressure_turn_end('):]
+        end = end[:end.index('\n}\n')]
+        self.assertEqual(end, '\npiano_vm_pressure_turn_end(void *ctx __unused, struct piano_vm_pressure_slot *slot)\n'
+                              '{\n\tslot->busy = false;')
+
+    def test_a_re_entrant_call_is_refused_and_counted(self):
+        source = self.files[KPI_SOURCE]
+        self.assertIn('uint64_t\npiano_vm_pressure_reclaim(uint32_t below_class, uint64_t want_bytes)\n{\n'
+                      '\tthread_t self = current_thread();\n\tuint64_t freed;\n\n'
+                      '\tif (!piano_vm_kpi_reclaim_allowed(os_atomic_load(&piano_vm_pressure_running, relaxed), self, below_class)) {\n'
+                      '\t\t/* From inside a handler of the pass this very thread runs, or up to a class that is not one. */\n'
+                      '\t\tos_atomic_inc(&piano_vm_pressure_refused, relaxed);\n\t\treturn 0;\n\t}\n'
+                      '\tif (want_bytes == 0) {\n\t\treturn 0;\n\t}\n'
+                      '\tpiano_vm_pressure_take_turn(self);\n', source)
+        self.assertIn('\tpiano_vm_pressure_give_turn();\n\tos_atomic_inc(&piano_vm_pressure_reclaims, relaxed);\n', source)
+        # The synchronous call is a shortage (the handlers' own gate) and says it is synchronous (the GPU wakes a slumbering device).
+        self.assertIn('freed = piano_vm_pressure_deliver(PIANO_VM_PRESSURE_WIRED_SHORTAGE | PIANO_VM_PRESSURE_SYNCHRONOUS,', source)
+        # unregister refuses the same thread: the one that runs a pass.
+        self.assertIn('\tif (current_thread() == os_atomic_load(&piano_vm_pressure_running, relaxed)) {\n\t\treturn KERN_FAILURE;\n\t}\n', source)
+        # The kernel's own pass takes every class and has no target.
+        self.assertIn('PIANO_VM_PRESSURE_CLASS_COUNT, 0);\n\t\t\tpiano_vm_pressure_give_turn();', source)
+
+    def test_the_ledger_copies_a_row_whole_under_the_lock(self):
+        source = self.files[KPI_SOURCE]
+        self.assertIn('\tsimple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);\n\tfor (count = 0; count < piano_mem_row_count; count++) {\n'
+                      '\t\trows[count] = *piano_mem_rows[count];\n\t}\n\tsimple_unlock(&piano_vm_pressure_lock);\n', source)
+        self.assertIn('\treturn piano_mem_rows_emit(pointers, count, emit, ctx);\n', source)
+        self.assertIn('} else if (piano_mem_row_count < PIANO_MEM_ROWS) {\n', source)                # KERN_NO_SPACE at 16 rows
+        self.assertIn('if (row == NULL || row->client == NULL) {\n\t\treturn KERN_INVALID_ARGUMENT;\n\t}\n', source)
+        self.assertNotIn('kalloc', source)                                                           # a read under pressure allocates nothing
+        header = self.files[KPI_HEADER]
+        self.assertIn('#define PIANO_MEM_ROWS 16', header)
+        self.assertIn('\tuint64_t bytes[PIANO_MEM_STATES];   /* by state */\n', header)
+        for column in ('tables', 'contiguous', 'peak_active', 'refused_iova', 'refused_memory', 'reclaimed', 'top_pid', 'top_bytes'):
+            self.assertRegex(header, rf'(?m)^\tuint(32|64)_t {column};')
+        self.assertIn('"reserved-va", "backed", "active", "parked", "volatile", "held",\n'
+                      '\t\t"tables", "contiguous", "peak-active", "refused-iova", "refused-memory", "reclaimed",\n', header)
+        self.assertIn('package/include/PianoMem.h', header)                                        # the drivers' copy of the row
+        sysctl = self.files[SYSCTL]
+        self.assertIn('SYSCTL_PROC(_machdep, OID_AUTO, piano_mem,\n', sysctl)
+        self.assertIn('\treturn error != 0 ? error : SYSCTL_OUT(req, "", 1);\n', sysctl)
+        self.assertIn('extern int piano_mem_read(int (*emit)(void *ctx, const char *text, size_t len), void *ctx);\n', sysctl)
+
 
 def match(lib, mode, payload, window, pa):
     return lib.match(mode, payload, len(payload), window, pa)
@@ -743,7 +1089,7 @@ class KernelImportTests(unittest.TestCase):
 
 
 def apply_series(xnu, destination):
-    """A scratch clone of the XNU tree with k27 0130-0138 applied in order as the kernel build applies them."""
+    """A scratch clone of the XNU tree with k27 0130-0139 applied in order as the kernel build applies them."""
     subprocess.run(['git', 'clone', '-q', '--shared', '--no-checkout', str(xnu), str(destination)],
                    check=True, env=GIT_ENV, capture_output=True, text=True)
     subprocess.run([*GIT, '-C', str(destination), 'checkout', '-q', '--detach', 'HEAD'], check=True,
@@ -769,6 +1115,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix='k27-memory-kernel-') as scratch:
         workspace = Path(scratch)
         files = stitched(NUMBERS)
+        if not args.xnu:
+            # Without the tree: the files k27 0139 changes as the series leaves them, its hunks over what the patches before show.
+            files.update(amended(workspace, files, '0139'))
         if args.xnu:
             tree = workspace / 'xnu'
             log = apply_series(args.xnu.resolve(strict=True), tree)
@@ -795,6 +1144,10 @@ def main():
         (workspace / 'order').mkdir()                    # its own directory: compile() names the executable 'test'
         (workspace / 'order' / 'order.c').write_text(ORDER_HARNESS)
         KpiTests.orderExecutable = compile(workspace / 'order' / 'order.c', '-I', str(include), sanitizers=sanitizers)
+        (workspace / 'reclaim').mkdir()                  # its own directory: compile() names the executable 'test'
+        (workspace / 'reclaim' / 'reclaim.c').write_text(RECLAIM_HARNESS)
+        ReclaimTests.files = files
+        ReclaimTests.executable = compile(workspace / 'reclaim' / 'reclaim.c', '-I', str(include), sanitizers=sanitizers)
         (workspace / 'banks').mkdir()                    # its own directory: compile() names the executable 'test'
         init = files[ARM_INIT] if args.xnu else arm_init_text(workspace, files)
         (workspace / 'banks' / 'banks.c').write_text(banks_harness(init))
@@ -804,8 +1157,8 @@ def main():
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', '-fsyntax-only',
                         '-I', str(include), str(workspace / 'cxx.cpp')], check=True)
         suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(case) for case in
-                                   (BootstrapTableTests, KpiTests, GpuTierWcRetiredTests, DramBankListTests, SeriesTests,
-                                    RecipeTests, KernelImportTests))
+                                   (BootstrapTableTests, KpiTests, ReclaimTests, GpuTierWcRetiredTests, DramBankListTests,
+                                    SeriesTests, RecipeTests, KernelImportTests))
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         sys.exit(0 if result.wasSuccessful() else 1)
 

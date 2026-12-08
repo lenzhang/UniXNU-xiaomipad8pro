@@ -1,0 +1,840 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Tue, 8 Dec 2026 18:15:25 +0800
+Subject: [PATCH 1/1] k27 0139: the memory ledger and the synchronous reclaim
+
+The drivers' memory policy (UniXNU-piano private/host-checks/20261207-memory/
+POLICY-system-memory.md 2.4 and 2.6, row L1+R1): a pressure handler
+returns the bytes it released, a driver whose allocation failed runs the
+pass itself instead of asking another driver, and every driver reports
+one row of a common ledger.
+
+A handler registered by piano_vm_pressure_register_bytes returns the
+bytes the call released to the pool. piano_vm_pressure_register and
+piano_vm_pressure_register_class keep the ABI of before this patch (a
+handler that returns nothing counts 0), and unregister takes a pointer of
+either kind. The table takes 16 handlers (8 until now).
+
+piano_vm_pressure_reclaim(below_class, want_bytes) runs the classes below
+the caller's own once, on the caller's thread, and stops when want_bytes
+are freed. One pass runs at a time on whichever thread holds the table's
+turn, the delivery thread's or the driver's. The pass holds the table's
+lock only to read a slot and to end its turn, never across a call, and a
+handler takes its own locks by try-lock only, so no handler waits for the
+thread that waits for the turn. A call from inside a handler is refused
+and counted. The pass itself (piano_vm_kpi_pass_run) is plain C in the
+header, so the host tests run the kernel's own code.
+
+The ledger: machdep.piano_mem prints one row per driver that registers
+one (piano_mem_ledger_register), the same columns for all. The row is the
+driver's own memory, filled from its counters; the kernel copies it whole
+under the lock before any of it is read. The drivers' copy of the row is
+package/include/PianoMem.h.
+
+machdep.piano_vm_pressure_{reclaims,refused,freed} show the synchronous
+calls. Host tests: tooling/k27/test-k27-memory-kernel.py and
+package/include/tests/vm_pressure_host.cpp.
+---
+ bsd/dev/arm64/sysctl.c     |  36 ++++
+ osfmk/arm64/piano_vm_kpi.c | 248 +++++++++++++++++++++++----
+ osfmk/arm64/piano_vm_kpi.h | 335 ++++++++++++++++++++++++++++++++++---
+ 3 files changed, 564 insertions(+), 55 deletions(-)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 5cf7b6c..117ab47 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -247,6 +247,42 @@ SYSCTL_UINT(_machdep, OID_AUTO, piano_ram_outside_pages, CTLFLAG_RD | CTLFLAG_LO
+ SYSCTL_UINT(_machdep, OID_AUTO, piano_ram_outside_refused, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &ml_outside_memory_refused, 0, "Pages of the DRAM outside the window a refused read left alone");
+ 
++/* piano (k27 0139): the synchronous reclaim a driver asks for after a failed allocation, and the ledger: one row per
++ * driver with the same columns (osfmk/arm64/piano_vm_kpi.c; UniXNU-piano package/include/PianoMem.h is the drivers'
++ * copy of the row; POLICY-system-memory.md 2.4). */
++extern uint64_t piano_vm_pressure_reclaims, piano_vm_pressure_refused, piano_vm_pressure_freed;
++extern int piano_mem_read(int (*emit)(void *ctx, const char *text, size_t len), void *ctx);
++
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_vm_pressure_reclaims, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_pressure_reclaims, "Synchronous reclaim passes the drivers asked for");
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_vm_pressure_refused, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_pressure_refused, "Synchronous reclaim calls refused: from inside a handler, or a class that is not one");
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_vm_pressure_freed, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_vm_pressure_freed, "Bytes the handlers reported freed to the synchronous passes");
++
++static int
++sysctl_piano_mem_out(void *ctx, const char *text, size_t len)
++{
++	struct sysctl_req *req = ctx;
++
++	return SYSCTL_OUT(req, text, len);
++}
++
++static int
++sysctl_piano_mem SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	int error = piano_mem_read(sysctl_piano_mem_out, req);
++
++	return error != 0 ? error : SYSCTL_OUT(req, "", 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_mem,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_mem, "A",
++    "piano-mem: the memory ledger, one row per driver: client= reserved-va= backed= active= parked= volatile= held= "
++    "tables= contiguous= peak-active= refused-iova= refused-memory= reclaimed= top=pid:bytes");
++
+ /* piano (k27 0062): suspend-to-idle, its count, last duration and wake reasons */
+ extern size_t piano_sleep_format(char *buf, size_t len);
+ 
+diff --git a/osfmk/arm64/piano_vm_kpi.c b/osfmk/arm64/piano_vm_kpi.c
+index 790e07e..2366649 100644
+--- a/osfmk/arm64/piano_vm_kpi.c
++++ b/osfmk/arm64/piano_vm_kpi.c
+@@ -4,7 +4,10 @@
+  * The notes are taken where the VM decides: vm_pressure_response() when the pressure level changes (vm_pageout.c) and
+  * the wiring faults before they wait for pages (vm_fault.c). Both may run with the page queues locked and preemption
+  * off, as the wakeups next to them do, so a note is an atomic update and at most one thread_wakeup(). The handlers
+- * run on one thread of their own, one at a time: a handler unwires memory and may sleep.
++ * run one at a time with no lock of the table held: a handler unwires memory and may sleep. One thread of the
++ * kernel's own delivers the notes; a driver whose allocation failed runs the same pass on its own thread
++ * (piano_vm_pressure_reclaim, k27 0139). One pass runs at a time, whichever thread holds the table's turn: the
++ * handlers take their own locks by try-lock only, so none of them waits for the thread that waits for the turn.
+  */
+ #include <kern/startup.h>
+ #include <kern/thread.h>
+@@ -17,12 +20,19 @@
+ #include <arm64/piano_vm_kpi.h>
+ 
+ static struct piano_vm_pressure_slot piano_vm_pressure_slots[PIANO_VM_PRESSURE_SLOTS];
++static struct piano_mem_row *piano_mem_rows[PIANO_MEM_ROWS];   /* under the lock, in the order of registration */
++static unsigned int piano_mem_row_count;                       /* under the lock */
+ static SIMPLE_LOCK_DECLARE(piano_vm_pressure_lock, 0);
+ 
+ /* Without the lock. `pending` is set by the notes and taken by the delivery thread. */
+ static uint32_t piano_vm_pressure_pending;
+ static thread_t piano_vm_pressure_thread = THREAD_NULL;   /* the delivery thread, once it runs */
+ 
++/* Under the lock: the thread running a pass (the delivery thread's, or a driver's in piano_vm_pressure_reclaim),
++ * THREAD_NULL when none. Read without the lock, by a thread about to run one: on its own thread it names the pass
++ * whose handler is calling (k27 0139). */
++static thread_t piano_vm_pressure_running = THREAD_NULL;
++
+ /* Under the lock: the number the next registration takes (the order inside a class). */
+ static unsigned int piano_vm_pressure_serial;
+ 
+@@ -33,6 +43,9 @@ uint64_t piano_vm_pressure_changes;
+ uint64_t piano_vm_pressure_shortages;
+ uint64_t piano_vm_pressure_passes;
+ uint64_t piano_vm_pressure_calls;
++uint64_t piano_vm_pressure_reclaims;   /* k27 0139: synchronous passes that ran */
++uint64_t piano_vm_pressure_refused;    /* k27 0139: synchronous calls refused */
++uint64_t piano_vm_pressure_freed;      /* k27 0139: bytes the handlers reported to the synchronous passes */
+ 
+ bool
+ piano_ram_page_managed(ppnum_t pn)
+@@ -40,8 +53,8 @@ piano_ram_page_managed(ppnum_t pn)
+ 	return pmap_valid_page(pn);
+ }
+ 
+-kern_return_t
+-piano_vm_pressure_register_class(piano_vm_pressure_fn fn, void *ref, uint32_t cls)
++static kern_return_t
++piano_vm_pressure_add(piano_vm_pressure_fn fn, void *ref, uint32_t cls, bool returns_bytes)
+ {
+ 	kern_return_t kr = KERN_NO_SPACE;
+ 	int index;
+@@ -57,6 +70,7 @@ piano_vm_pressure_register_class(piano_vm_pressure_fn fn, void *ref, uint32_t cl
+ 		piano_vm_pressure_slots[index].ref = ref;
+ 		piano_vm_pressure_slots[index].serial = piano_vm_pressure_serial++;
+ 		piano_vm_pressure_slots[index].cls = (uint8_t)cls;
++		piano_vm_pressure_slots[index].returns_bytes = returns_bytes;
+ 		os_atomic_inc(&piano_vm_pressure_handlers, relaxed);
+ 		kr = KERN_SUCCESS;
+ 	}
+@@ -64,11 +78,25 @@ piano_vm_pressure_register_class(piano_vm_pressure_fn fn, void *ref, uint32_t cl
+ 	return kr;
+ }
+ 
++kern_return_t
++piano_vm_pressure_register_class(piano_vm_pressure_fn fn, void *ref, uint32_t cls)
++{
++	return piano_vm_pressure_add(fn, ref, cls, false);
++}
++
+ /* The ABI of before the classes (2026-12-08): a kext built against the older header lands in the foreground class. */
+ kern_return_t
+ piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref)
+ {
+-	return piano_vm_pressure_register_class(fn, ref, PIANO_VM_PRESSURE_CLASS_FOREGROUND);
++	return piano_vm_pressure_add(fn, ref, PIANO_VM_PRESSURE_CLASS_FOREGROUND, false);
++}
++
++/* k27 0139: a handler that returns the bytes it released. Its pointer is kept as any handler's is, and is called as
++ * its own kind when its turn comes (piano_vm_kpi_call). */
++kern_return_t
++piano_vm_pressure_register_bytes(piano_vm_pressure_bytes_fn fn, void *ref, uint32_t cls)
++{
++	return piano_vm_pressure_add(piano_vm_kpi_pointer(fn), ref, cls, true);
+ }
+ 
+ kern_return_t
+@@ -81,7 +109,7 @@ piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref)
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 	/* A handler cannot unregister: its own slot, and every slot of this pass, is being called. */
+-	if (current_thread() == os_atomic_load(&piano_vm_pressure_thread, relaxed)) {
++	if (current_thread() == os_atomic_load(&piano_vm_pressure_running, relaxed)) {
+ 		return KERN_FAILURE;
+ 	}
+ 	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
+@@ -113,6 +141,75 @@ piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref)
+ 	}
+ }
+ 
++/*
++ * k27 0139: the table's turn, the right to run a pass. The thread that takes it waits for the pass in flight: its
++ * handlers take their own locks by try-lock only, so they never wait for the thread that waits here.
++ */
++static void
++piano_vm_pressure_take_turn(thread_t self)
++{
++	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++	while (piano_vm_pressure_running != THREAD_NULL) {
++		assert_wait((event_t)&piano_vm_pressure_running, THREAD_UNINT);
++		simple_unlock(&piano_vm_pressure_lock);
++		thread_block(THREAD_CONTINUE_NULL);
++		simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++	}
++	piano_vm_pressure_running = self;
++	simple_unlock(&piano_vm_pressure_lock);
++}
++
++static void
++piano_vm_pressure_give_turn(void)
++{
++	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++	piano_vm_pressure_running = THREAD_NULL;
++	simple_unlock(&piano_vm_pressure_lock);
++	thread_wakeup((event_t)&piano_vm_pressure_running);
++}
++
++/* What the pass needs of the kernel (piano_vm_kpi_pass_run): the table's lock, the call counter and the end of a
++ * slot's turn. */
++static void
++piano_vm_pressure_lock_table(void *ctx __unused)
++{
++	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++}
++
++static void
++piano_vm_pressure_unlock_table(void *ctx __unused)
++{
++	simple_unlock(&piano_vm_pressure_lock);
++}
++
++static void
++piano_vm_pressure_counted(void *ctx __unused)
++{
++	os_atomic_inc(&piano_vm_pressure_calls, relaxed);
++}
++
++/* Under the lock: the slot's turn ended, whatever its handler did. */
++static void
++piano_vm_pressure_turn_end(void *ctx __unused, struct piano_vm_pressure_slot *slot)
++{
++	slot->busy = false;
++}
++
++/* After the lock: an unregister waiting for the end of this call. */
++static void
++piano_vm_pressure_woke(void *ctx __unused, struct piano_vm_pressure_slot *slot)
++{
++	thread_wakeup((event_t)slot);
++}
++
++static const struct piano_vm_kpi_pass_ops piano_vm_pressure_ops = {
++	.lock = piano_vm_pressure_lock_table,
++	.unlock = piano_vm_pressure_unlock_table,
++	.called = piano_vm_pressure_counted,
++	.turn_end = piano_vm_pressure_turn_end,
++	.woke = piano_vm_pressure_woke,
++};
++
+ static void
+ piano_vm_pressure_wake(void)
+ {
+@@ -144,37 +241,51 @@ piano_vm_pressure_note_shortage(void)
+ 	}
+ }
+ 
+-/* One pass: every handler registered when the pass began, by class and inside a class in the order of registration
+- * (piano_vm_kpi_pass_take). A slot unregistered since the snapshot is skipped at its turn. */
+-static void
+-piano_vm_pressure_deliver(uint32_t reasons, uint32_t level)
++/*
++ * One pass, on the thread that holds the turn: every handler registered when the pass began of a class below
++ * below_class (piano_vm_kpi_pass_take), stopping when want_bytes are freed. Returns the bytes the handlers reported.
++ * A slot unregistered since the snapshot is skipped at its turn.
++ */
++static uint64_t
++piano_vm_pressure_deliver(uint32_t reasons, uint32_t level, uint32_t below_class, uint64_t want_bytes)
+ {
+ 	struct piano_vm_pressure_slot *taken[PIANO_VM_PRESSURE_SLOTS];
+-	struct piano_vm_pressure_slot *slot;
+-	unsigned int count, i;
+-	piano_vm_pressure_fn fn;
+-	void *ref;
++	uint64_t freed;
++	unsigned int count;
+ 
+ 	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
+-	count = piano_vm_kpi_pass_take(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS, taken);
++	count = piano_vm_kpi_pass_take(piano_vm_pressure_slots, PIANO_VM_PRESSURE_SLOTS, taken, below_class);
+ 	simple_unlock(&piano_vm_pressure_lock);
++	freed = piano_vm_kpi_pass_run(&piano_vm_pressure_ops, NULL, taken, count, reasons, level, want_bytes);
++	os_atomic_inc(&piano_vm_pressure_passes, relaxed);
++	return freed;
++}
+ 
+-	for (i = 0; i < count; i++) {
+-		slot = taken[i];
+-		simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
+-		fn = slot->fn;
+-		ref = slot->ref;
+-		simple_unlock(&piano_vm_pressure_lock);
+-		if (fn != NULL) {
+-			fn(ref, reasons, level);
+-			os_atomic_inc(&piano_vm_pressure_calls, relaxed);
+-		}
+-		simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
+-		slot->busy = false;
+-		simple_unlock(&piano_vm_pressure_lock);
+-		thread_wakeup((event_t)slot);   /* an unregister waiting for the end of this call */
++/*
++ * k27 0139: a driver whose allocation failed asks for the classes below its own, on its own thread, and retries. The
++ * call is a shortage (the handlers' own gate) and says it is synchronous (the GPU wakes a slumbering device for it).
++ */
++uint64_t
++piano_vm_pressure_reclaim(uint32_t below_class, uint64_t want_bytes)
++{
++	thread_t self = current_thread();
++	uint64_t freed;
++
++	if (!piano_vm_kpi_reclaim_allowed(os_atomic_load(&piano_vm_pressure_running, relaxed), self, below_class)) {
++		/* From inside a handler of the pass this very thread runs, or up to a class that is not one. */
++		os_atomic_inc(&piano_vm_pressure_refused, relaxed);
++		return 0;
+ 	}
+-	os_atomic_inc(&piano_vm_pressure_passes, relaxed);
++	if (want_bytes == 0) {
++		return 0;
++	}
++	piano_vm_pressure_take_turn(self);
++	freed = piano_vm_pressure_deliver(PIANO_VM_PRESSURE_WIRED_SHORTAGE | PIANO_VM_PRESSURE_SYNCHRONOUS,
++	    (uint32_t)os_atomic_load(&piano_vm_pressure_level, relaxed), below_class, want_bytes);
++	piano_vm_pressure_give_turn();
++	os_atomic_inc(&piano_vm_pressure_reclaims, relaxed);
++	os_atomic_add(&piano_vm_pressure_freed, freed, relaxed);
++	return freed;
+ }
+ 
+ static void
+@@ -194,7 +305,11 @@ piano_vm_pressure_delivery_thread(void *arg __unused, wait_result_t result __unu
+ 		}
+ 		reasons = os_atomic_xchg(&piano_vm_pressure_pending, 0, relaxed);
+ 		if (reasons != 0) {
+-			piano_vm_pressure_deliver(reasons, (uint32_t)os_atomic_load(&piano_vm_pressure_level, relaxed));
++			/* The kernel's own pass: every class, no target. */
++			piano_vm_pressure_take_turn(self);
++			(void)piano_vm_pressure_deliver(reasons, (uint32_t)os_atomic_load(&piano_vm_pressure_level, relaxed),
++			    PIANO_VM_PRESSURE_CLASS_COUNT, 0);
++			piano_vm_pressure_give_turn();
+ 		}
+ 	}
+ }
+@@ -212,3 +327,76 @@ piano_vm_pressure_start(void)
+ 	}
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_vm_pressure_start);
++
++/* Under the lock: the row's place in the ledger, -1 when it is not registered. */
++static int
++piano_mem_row_find(const struct piano_mem_row *row)
++{
++	for (unsigned int i = 0; i < piano_mem_row_count; i++) {
++		if (piano_mem_rows[i] == row) {
++			return (int)i;
++		}
++	}
++	return -1;
++}
++
++kern_return_t
++piano_mem_ledger_register(struct piano_mem_row *row)
++{
++	kern_return_t kr = KERN_NO_SPACE;
++
++	if (row == NULL || row->client == NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++	if (piano_mem_row_find(row) >= 0) {
++		kr = KERN_ALREADY_IN_SET;
++	} else if (piano_mem_row_count < PIANO_MEM_ROWS) {
++		piano_mem_rows[piano_mem_row_count++] = row;
++		kr = KERN_SUCCESS;
++	}
++	simple_unlock(&piano_vm_pressure_lock);
++	return kr;
++}
++
++kern_return_t
++piano_mem_ledger_unregister(struct piano_mem_row *row)
++{
++	unsigned int i;
++	int index;
++
++	if (row == NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++	index = piano_mem_row_find(row);
++	if (index >= 0) {
++		/* The other rows keep their order. */
++		for (i = (unsigned int)index; i + 1 < piano_mem_row_count; i++) {
++			piano_mem_rows[i] = piano_mem_rows[i + 1];
++		}
++		piano_mem_rows[--piano_mem_row_count] = NULL;
++	}
++	simple_unlock(&piano_vm_pressure_lock);
++	return index >= 0 ? KERN_SUCCESS : KERN_INVALID_ARGUMENT;
++}
++
++int
++piano_mem_read(piano_mem_emit_t emit, void *ctx)
++{
++	struct piano_mem_row rows[PIANO_MEM_ROWS];
++	const struct piano_mem_row *pointers[PIANO_MEM_ROWS];
++	unsigned int count, i;
++
++	/* The rows are the drivers' memory and change as they run: each is copied whole under the lock, and nothing
++	 * of a driver's but its name is read after it. */
++	simple_lock(&piano_vm_pressure_lock, LCK_GRP_NULL);
++	for (count = 0; count < piano_mem_row_count; count++) {
++		rows[count] = *piano_mem_rows[count];
++	}
++	simple_unlock(&piano_vm_pressure_lock);
++	for (i = 0; i < count; i++) {
++		pointers[i] = &rows[i];
++	}
++	return piano_mem_rows_emit(pointers, count, emit, ctx);
++}
+diff --git a/osfmk/arm64/piano_vm_kpi.h b/osfmk/arm64/piano_vm_kpi.h
+index 6047999..d5ddce2 100644
+--- a/osfmk/arm64/piano_vm_kpi.h
++++ b/osfmk/arm64/piano_vm_kpi.h
+@@ -1,10 +1,15 @@
+ /*
+  * piano (k27 0136): the kernel's memory KPI for the drivers. With the window probed at each boot (k27 0130-0134) the
+  * memory XNU manages is no longer one fixed run: region1 is inside the window with firmware holes excluded, the free
+- * DRAM below the window is adopted page by page, and a unit never seen before brings another size. So a driver asks
++ * DRAM below it (region0) is adopted page by page, and a unit never seen before brings another size. So a driver asks
+  * the kernel whether a page is memory the VM manages, instead of comparing the address with a constant, and it hands
+  * back what it holds when the VM is short: GPU objects park, a closed video session's arena goes. The drivers' copy
+  * of this ABI is UniXNU-piano package/include/PianoRam.h (the names and values must agree).
++ *
++ * k27 0139 (UniXNU-piano private/host-checks/20261207-memory/POLICY-system-memory.md 2.4, 2.6; row L1+R1): a handler
++ * returns the bytes it released; a driver whose allocation failed runs the same pass itself (piano_vm_pressure_reclaim);
++ * the table takes 16 handlers; and the ledger (machdep.piano_mem, one row per driver) is kept here. The drivers' copy
++ * of the row is package/include/PianoMem.h (the layout and the columns must agree).
+  */
+ #ifndef PIANO_VM_KPI_H
+ #define PIANO_VM_KPI_H
+@@ -33,9 +38,15 @@ extern bool piano_ram_page_managed(ppnum_t pn);
+ #define PIANO_VM_PRESSURE_URGENT    2u
+ #define PIANO_VM_PRESSURE_CRITICAL  3u
+ 
+-/* Why the handlers are called; both can be pending at once. */
+-#define PIANO_VM_PRESSURE_LEVEL_CHANGE  0x1u   /* the pressure level changed since the last call */
++/*
++ * Why the handlers are called; the first two can be pending at once.
++ *   SYNCHRONOUS (k27 0139): this pass is a driver's piano_vm_pressure_reclaim. It runs on the driver's own thread, which
++ *   failed an allocation and waits for the answer, so a handler may do for it at once what it leaves to the driver's
++ *   own thread when the kernel's thread calls (the GPU wakes a slumbering device to remove the PTEs of a park).
++ */
++#define PIANO_VM_PRESSURE_LEVEL_CHANGE  0x1u   /* the level changed since the last call */
+ #define PIANO_VM_PRESSURE_WIRED_SHORTAGE 0x2u  /* a thread wiring memory is waiting for pages */
++#define PIANO_VM_PRESSURE_SYNCHRONOUS   0x4u   /* k27 0139: a driver's own synchronous reclaim */
+ 
+ /*
+  * The arbitration classes, in the order one pass calls them (UniXNU-piano ADDENDUM-arbitration.md 2): caches first
+@@ -50,41 +61,69 @@ extern bool piano_ram_page_managed(ppnum_t pn);
+ #define PIANO_VM_PRESSURE_CLASS_COUNT         4u   /* the first value that is no class */
+ 
+ /*
+- * Called by one kernel thread, one handler at a time, by class and inside a class in the order of registration, with
+- * no VM lock held. `level` is the level when the call is made (read it again on PIANO_VM_PRESSURE_LEVEL_CHANGE; the
+- * handlers have no state to keep for it). A handler may sleep and may unwire memory; it must not call the register
+- * functions, and it must not wait for a lock a thread wiring memory may hold: PIANO_VM_PRESSURE_WIRED_SHORTAGE is
+- * taken while such a thread waits, uninterruptibly, for pages. Calls noted before a handler registered are not
+- * replayed to it.
++ * Called one handler at a time, by class and inside a class in the order of registration, with no lock of the table
++ * held and no VM lock. `level` is the level when the call is made (read it again on PIANO_VM_PRESSURE_LEVEL_CHANGE;
++ * the handlers have no state to keep for it). A handler may sleep and may unwire memory. It takes its own locks by
++ * try-lock only and gives up (0) when it cannot take one: it must not wait for a lock a thread wiring memory may hold
++ * (PIANO_VM_PRESSURE_WIRED_SHORTAGE is taken while such a thread waits, uninterruptibly, for pages), and not for one
++ * the driver whose thread runs a synchronous pass may hold. It must not call the register functions or
++ * piano_vm_pressure_reclaim (refused). Calls noted before a handler registered are not replayed to it.
++ *
++ * Two kinds (k27 0139):
++ *   - piano_vm_pressure_bytes_fn returns the bytes the call released to the pool (purged, or unwired for the VM to
++ *     take), 0 when it released nothing now: what the ledger's reclaimed= and a synchronous caller's stop read;
++ *   - piano_vm_pressure_fn is the ABI of before k27 0139: it returns nothing and counts 0, because it frees on the
++ *     driver's own thread or only notes the request (the camera's wake, the Wi-Fi ladder's answer).
+  */
+ typedef void (*piano_vm_pressure_fn)(void *ref, uint32_t reasons, uint32_t level);
++typedef uint64_t (*piano_vm_pressure_bytes_fn)(void *ref, uint32_t reasons, uint32_t level);
+ 
+-/* At most 8 handlers. KERN_ALREADY_IN_SET for the same fn and ref again, KERN_NO_SPACE when the table is full,
+- * KERN_INVALID_ARGUMENT for no function or a class that is not one of the four. */
++/* At most 16 handlers (k27 0139: 8 until then). KERN_ALREADY_IN_SET for the same fn and ref again, KERN_NO_SPACE when
++ * the table is full, KERN_INVALID_ARGUMENT for no function or a class that is not one of the four. */
+ extern kern_return_t piano_vm_pressure_register_class(piano_vm_pressure_fn fn, void *ref, uint32_t cls);
+ 
+ /* The ABI of before the classes: a handler registered by it is of the foreground class. */
+ extern kern_return_t piano_vm_pressure_register(piano_vm_pressure_fn fn, void *ref);
+ 
+-/* No call of the handler after this returns; it waits for a call in flight (KERN_FAILURE from inside a handler). */
++/* k27 0139: a handler that returns the bytes it released (piano_vm_pressure_bytes_fn). */
++extern kern_return_t piano_vm_pressure_register_bytes(piano_vm_pressure_bytes_fn fn, void *ref, uint32_t cls);
++
++/* No call of the handler after this returns; it waits for a call in flight (KERN_FAILURE from inside a handler). `fn`
++ * is the pointer the handler was registered with, of either kind: the pointer alone identifies it. */
+ extern kern_return_t piano_vm_pressure_unregister(piano_vm_pressure_fn fn, void *ref);
+ 
++/*
++ * k27 0139: the synchronous reclaim. A driver whose allocation failed calls this from its own thread with its own
++ * class: the handlers of the classes below it run once, in the order of the kernel's pass, and the pass stops as soon
++ * as they have returned want_bytes in all. Returns the bytes the handlers reported. 0, and nothing is called, for
++ * want_bytes 0, for a class that is not one, and from inside a handler: a re-entrant call is refused (the thread is
++ * running the very pass that would answer) and counted in machdep.piano_vm_pressure_refused.
++ *
++ * The pass takes no lock across a handler, so a handler meets none of this table's locks and, taking its own by
++ * try-lock only, never waits for the caller. The caller's thread may sleep: it waits for a pass in flight (one pass
++ * runs at a time, whichever thread runs it) and a handler may sleep. After the call the driver retries its allocation
++ * once and refuses it with its ledger's refused-memory= when that fails too.
++ */
++extern uint64_t piano_vm_pressure_reclaim(uint32_t below_class, uint64_t want_bytes);
++
+ /* The kernel's own notes (vm_pageout.c, vm_fault.c); the drivers do not call these. */
+ extern void piano_vm_pressure_note_level(uint32_t level);
+ extern void piano_vm_pressure_note_shortage(void);
+ 
+ /*
+- * The table of handlers, as plain C over a caller-locked array, so that its rules are the same in the kernel and in
+- * the host test (UniXNU-piano tooling/k27/test-k27-memory-kernel.py, package/include/tests/vm_pressure_host.cpp).
++ * The table of handlers and the pass over it, as plain C over a caller-locked array, so that its rules are the same
++ * in the kernel and in the host test (UniXNU-piano tooling/k27/test-k27-memory-kernel.py,
++ * package/include/tests/vm_pressure_host.cpp).
+  */
+-#define PIANO_VM_PRESSURE_SLOTS 8
++#define PIANO_VM_PRESSURE_SLOTS 16
+ 
+ struct piano_vm_pressure_slot {
+-	piano_vm_pressure_fn fn;
++	piano_vm_pressure_fn fn;   /* the handler's pointer, of either kind (returns_bytes says which): its identity */
+ 	void *ref;
+-	unsigned int serial;   /* the registration's number: the order inside a class, whatever slot it took */
+-	uint8_t cls;           /* the arbitration class, while fn is set */
+-	bool busy;             /* the delivery thread is calling this slot, or was when it was cleared */
++	unsigned int serial;       /* the registration's number: the order inside a class, whatever slot it took */
++	uint8_t cls;               /* the arbitration class, while fn is set */
++	bool returns_bytes;        /* k27 0139: registered by piano_vm_pressure_register_bytes */
++	bool busy;                 /* the thread running a pass is calling this slot, or was when it was cleared */
+ };
+ 
+ /* The slot holding fn and ref, -1 when none does. */
+@@ -142,20 +181,62 @@ piano_vm_pressure_order(struct piano_vm_pressure_slot **taken, unsigned int coun
+ 	}
+ }
+ 
++/* A handler that returns bytes, as the slot keeps every handler's pointer: the pointer of either kind identifies it. */
++static inline piano_vm_pressure_fn
++piano_vm_kpi_pointer(piano_vm_pressure_bytes_fn fn)
++{
++	piano_vm_pressure_fn pointer;
++
++	__builtin_memcpy(&pointer, &fn, sizeof pointer);
++	return pointer;
++}
++
++/* The handler called as its registration declared it: the bytes it released, or 0 for the ABI of before k27 0139. */
++static inline uint64_t
++piano_vm_kpi_call(piano_vm_pressure_fn fn, void *ref, bool returns_bytes, uint32_t reasons, uint32_t level)
++{
++	piano_vm_pressure_bytes_fn bytes;
++
++	if (!returns_bytes) {
++		fn(ref, reasons, level);
++		return 0;
++	}
++	__builtin_memcpy(&bytes, &fn, sizeof bytes);
++	return bytes(ref, reasons, level);
++}
++
++/* Whether a pass that has freed `freed` so far has what it was asked for. The kernel's own pass has no target (0)
++ * and never stops early; a synchronous one stops at want_bytes. */
++static inline bool
++piano_vm_kpi_pass_stops(uint64_t freed, uint64_t want_bytes)
++{
++	return want_bytes != 0 && freed >= want_bytes;
++}
++
++/* Whether the thread `self` may run the synchronous reclaim: not from inside a handler (`running` is the thread that
++ * runs the pass in flight, NULL when none: a handler of it runs on that very thread), and only up to a class. */
++static inline bool
++piano_vm_kpi_reclaim_allowed(const void *running, const void *self, uint32_t below_class)
++{
++	return running != self && below_class <= PIANO_VM_PRESSURE_CLASS_COUNT;
++}
++
+ /*
+- * The pass's snapshot, under the lock: every slot registered when the pass began (fn set), each marked busy for the
+- * length of the pass so that unregister waits and the slot is not handed out again, in the order the pass calls them
+- * (piano_vm_pressure_order). A slot unregistered after this is skipped at its turn: its fn is read again under the
+- * lock before the call. `taken` holds PIANO_VM_PRESSURE_SLOTS pointers.
++ * The pass's snapshot, under the lock: every slot registered when the pass began (fn set) of a class below
++ * `below_class`, each marked busy for the length of the pass so that unregister waits and the slot is not handed out
++ * again, in the order the pass calls them (piano_vm_pressure_order). The kernel's own pass takes every class
++ * (PIANO_VM_PRESSURE_CLASS_COUNT); a synchronous reclaim takes the classes below the driver's own. A slot
++ * unregistered after this is skipped at its turn: its fn is read again under the lock before the call. `taken` holds
++ * PIANO_VM_PRESSURE_SLOTS pointers.
+  */
+ static inline unsigned int
+ piano_vm_kpi_pass_take(struct piano_vm_pressure_slot *slots, unsigned int count,
+-    struct piano_vm_pressure_slot **taken)
++    struct piano_vm_pressure_slot **taken, uint32_t below_class)
+ {
+ 	unsigned int n = 0;
+ 
+ 	for (unsigned int i = 0; i < count; i++) {
+-		if (slots[i].fn != NULL) {
++		if (slots[i].fn != NULL && slots[i].cls < below_class) {
+ 			slots[i].busy = true;
+ 			taken[n++] = &slots[i];
+ 		}
+@@ -164,6 +245,210 @@ piano_vm_kpi_pass_take(struct piano_vm_pressure_slot *slots, unsigned int count,
+ 	return n;
+ }
+ 
++/*
++ * What the pass needs from its host, so that the pass itself is the same code in the kernel and in the host test:
++ * the table's lock (the kernel's simple lock; a mark in the test), a handler's call counted (the sysctl's counter),
++ * and the end of a slot's turn (under the lock it is no longer being called; after it, whoever waits for the end of
++ * that call is told).
++ */
++struct piano_vm_kpi_pass_ops {
++	void (*lock)(void *ctx);
++	void (*unlock)(void *ctx);
++	void (*called)(void *ctx);
++	void (*turn_end)(void *ctx, struct piano_vm_pressure_slot *slot);
++	void (*woke)(void *ctx, struct piano_vm_pressure_slot *slot);
++};
++
++/*
++ * One pass over a snapshot, as the kernel runs it on whichever thread holds the table's turn: in the snapshot's
++ * order, each slot's handler is read again under the lock (a slot unregistered since the snapshot is skipped at its
++ * turn) and called with no lock held; the bytes it returns are added to what the pass freed, and the pass stops as
++ * soon as they reach want_bytes (0: no target). The lock is taken to read a slot and to end its turn, never across a
++ * call. Every slot of the snapshot ends its turn, also those the pass did not reach: unregister waits for that.
++ * Returns the bytes the handlers reported.
++ */
++static inline uint64_t
++piano_vm_kpi_pass_run(const struct piano_vm_kpi_pass_ops *ops, void *ctx,
++    struct piano_vm_pressure_slot **taken, unsigned int count, uint32_t reasons, uint32_t level, uint64_t want_bytes)
++{
++	uint64_t freed = 0;
++	bool stopped = false;
++
++	for (unsigned int i = 0; i < count; i++) {
++		struct piano_vm_pressure_slot *slot = taken[i];
++
++		if (!stopped) {
++			piano_vm_pressure_fn fn;
++			void *ref;
++			bool returns_bytes;
++
++			ops->lock(ctx);
++			fn = slot->fn;
++			ref = slot->ref;
++			returns_bytes = slot->returns_bytes;
++			ops->unlock(ctx);
++			if (fn != NULL) {
++				freed += piano_vm_kpi_call(fn, ref, returns_bytes, reasons, level);
++				ops->called(ctx);
++			}
++			stopped = piano_vm_kpi_pass_stops(freed, want_bytes);
++		}
++		ops->lock(ctx);
++		ops->turn_end(ctx, slot);
++		ops->unlock(ctx);
++		ops->woke(ctx, slot);
++	}
++	return freed;
++}
++
++/*
++ * The ledger (k27 0139; POLICY-system-memory.md 2.4): one row per driver, the same columns for all, the common
++ * summary machdep.piano_mem prints beside the drivers' own sysctls. The row is the driver's own storage, inside its
++ * kext: the driver registers it once, fills it from its counters with plain 64-bit stores (the kernel copies a row
++ * whole and no decision reads one), and unregisters it before the memory goes. A column the driver does not count
++ * stays 0. The drivers' copy is UniXNU-piano package/include/PianoMem.h (pianomem::Row; the layout and the text
++ * must agree: package/include/tests/vm_pressure_host.cpp compiles both).
++ */
++#define PIANO_MEM_ROWS 16          /* one row per driver that registers one */
++#define PIANO_MEM_ROW_TEXT 512     /* a row's line fits whole: every column at 20 digits */
++
++/* The lease's states, the order of the row's bytes (PianoMem.h pianomem::State). */
++enum piano_mem_state {
++	PIANO_MEM_RESERVED_VA = 0,   /* address space reserved; no page behind it */
++	PIANO_MEM_BACKED = 1,        /* pages taken; no hardware reaches them yet */
++	PIANO_MEM_ACTIVE = 2,        /* the hardware may use the pages now */
++	PIANO_MEM_PARKED = 3,        /* unwired: the VM may take the pages and the client refaults them */
++	PIANO_MEM_VOLATILE = 4,      /* purgeable: XNU may empty it */
++	PIANO_MEM_HELD = 5,          /* kept by a fault until it is released; the policy wants 0 */
++	PIANO_MEM_STATES = 6
++};
++
++struct piano_mem_row {
++	const char *client;                 /* the driver's name: the first column */
++	uint64_t bytes[PIANO_MEM_STATES];   /* by state */
++	uint64_t tables;                    /* SMMU and GMU tables: the floor, read by PA */
++	uint64_t contiguous;                /* what else is physically contiguous (rule M9) */
++	uint64_t peak_active;               /* the high-water mark of active */
++	uint64_t refused_iova;              /* allocations refused for want of address space */
++	uint64_t refused_memory;            /* allocations refused for want of memory, after a reclaim */
++	uint64_t reclaimed;                 /* bytes the driver released to the pool */
++	uint32_t top_pid;                   /* the client holding the most; 0 when there is none */
++	uint64_t top_bytes;
++};
++
++/* KERN_NO_SPACE at PIANO_MEM_ROWS rows, KERN_ALREADY_IN_SET for a row registered again, KERN_INVALID_ARGUMENT for no
++ * row or no client. The row must stay valid until piano_mem_ledger_unregister returns. */
++extern kern_return_t piano_mem_ledger_register(struct piano_mem_row *row);
++extern kern_return_t piano_mem_ledger_unregister(struct piano_mem_row *row);
++
++/* Receives the ledger's text in pieces; 0 took it, anything else stops the reading and is returned. */
++typedef int (*piano_mem_emit_t)(void *ctx, const char *text, size_t len);
++
++/* k27 0139: the whole ledger as machdep.piano_mem prints it, one line per row in the order of registration. Every
++ * row is copied whole under the table's lock before any of it is read, so a driver changing its counters, or
++ * unregistering its row, never leaves a half row or a freed row in the text. Returns what emit returned. */
++extern int piano_mem_read(piano_mem_emit_t emit, void *ctx);
++
++struct piano_mem_text {
++	char *out;
++	size_t size;   /* with the terminator */
++	size_t at;     /* the line's length so far, also past the buffer's end */
++};
++
++static inline void
++piano_mem_text_put(struct piano_mem_text *text, char c)
++{
++	if (text->at + 1 < text->size) {
++		text->out[text->at] = c;
++	}
++	text->at++;
++}
++
++static inline void
++piano_mem_text_puts(struct piano_mem_text *text, const char *s)
++{
++	for (; *s != '\0'; s++) {
++		piano_mem_text_put(text, *s);
++	}
++}
++
++static inline void
++piano_mem_text_putn(struct piano_mem_text *text, uint64_t n)
++{
++	char digits[20];
++	unsigned int i = 0;
++
++	do {
++		digits[i++] = (char)('0' + (n % 10));
++		n /= 10;
++	} while (n != 0);
++	while (i != 0) {
++		piano_mem_text_put(text, digits[--i]);
++	}
++}
++
++/*
++ * One row as machdep.piano_mem prints it, without its newline: the same columns for every driver, in the order of
++ * POLICY-system-memory.md 2.4. Returns the line's length without the terminator, as snprintf does (a buffer too small
++ * gets the line cut).
++ */
++static inline int
++piano_mem_row_line(const struct piano_mem_row *row, char *out, size_t size)
++{
++	static const char *const columns[PIANO_MEM_STATES + 6] = {
++		"reserved-va", "backed", "active", "parked", "volatile", "held",
++		"tables", "contiguous", "peak-active", "refused-iova", "refused-memory", "reclaimed",
++	};
++	uint64_t values[PIANO_MEM_STATES + 6];
++	struct piano_mem_text text = {out, size, 0};
++
++	for (unsigned int i = 0; i < PIANO_MEM_STATES; i++) {
++		values[i] = row->bytes[i];
++	}
++	values[PIANO_MEM_STATES + 0] = row->tables;
++	values[PIANO_MEM_STATES + 1] = row->contiguous;
++	values[PIANO_MEM_STATES + 2] = row->peak_active;
++	values[PIANO_MEM_STATES + 3] = row->refused_iova;
++	values[PIANO_MEM_STATES + 4] = row->refused_memory;
++	values[PIANO_MEM_STATES + 5] = row->reclaimed;
++	piano_mem_text_puts(&text, "client=");
++	piano_mem_text_puts(&text, row->client != NULL ? row->client : "");
++	for (unsigned int i = 0; i < PIANO_MEM_STATES + 6; i++) {
++		piano_mem_text_put(&text, ' ');
++		piano_mem_text_puts(&text, columns[i]);
++		piano_mem_text_put(&text, '=');
++		piano_mem_text_putn(&text, values[i]);
++	}
++	piano_mem_text_puts(&text, " top=");
++	piano_mem_text_putn(&text, row->top_pid);
++	piano_mem_text_put(&text, ':');
++	piano_mem_text_putn(&text, row->top_bytes);
++	if (size != 0) {
++		out[text.at < size ? text.at : size - 1] = '\0';
++	}
++	return (int)text.at;
++}
++
++/* Every row, one line each (with its newline), through `emit`. Returns what emit returned (0: all were taken). */
++static inline int
++piano_mem_rows_emit(const struct piano_mem_row *const *rows, unsigned int count, piano_mem_emit_t emit, void *ctx)
++{
++	char line[PIANO_MEM_ROW_TEXT];
++
++	for (unsigned int i = 0; i < count; i++) {
++		const int n = piano_mem_row_line(rows[i], line, sizeof(line));
++		int error = emit(ctx, line, (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1);
++
++		if (error == 0) {
++			error = emit(ctx, "\n", 1);
++		}
++		if (error != 0) {
++			return error;
++		}
++	}
++	return 0;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+-- 
+2.56.1
+
