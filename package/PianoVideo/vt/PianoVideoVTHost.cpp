@@ -79,6 +79,10 @@ struct VtStats {
   Session *holders[kVtHolders] = {};   // every session between its native open and its release
   Session *reservation = nullptr;      // the row 66 share policy's named successor
   unsigned holderOrders = 0;           // registration stamps: the oldest holder retires first
+  // machdep.piano_video_vt_state: the most native sessions live at once, and the +dec admitted beside a live decoder of
+  // the same client. Both stay 0 with the native limit of 1.
+  unsigned concurrentHighWater = 0;
+  uint64_t secondAdmits = 0;
   uint32_t inFlightMax=0;
   uint64_t repliesAtAccept=0, orderPrevented=0;
   uint64_t largestAu=0, refusedAuCap=0, refusedMessage=0;
@@ -293,6 +297,8 @@ bool holdNative(Session *s) {
       s->holderOrder=__atomic_add_fetch(&gVt.holderOrders,1,__ATOMIC_RELAXED);
       Session *self=s;   // the waiting player's own reservation ends with its start
       __atomic_compare_exchange_n(&gVt.reservation,&self,nullptr,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED);
+      unsigned seen=__atomic_load_n(&gVt.concurrentHighWater,__ATOMIC_RELAXED);   // two selectors may register at once
+      for(const unsigned live=nativeLive();live>seen&&!__atomic_compare_exchange_n(&gVt.concurrentHighWater,&seen,live,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED);){}
       return true;
     }
   }
@@ -2055,7 +2061,8 @@ void piano_video_vt_report(char *text,unsigned long size){
     "native-busy %llu prepare-failed %llu closed %llu parked %llu parked-frames %llu retired %llu frames-in %u frames-out %u errors %u "
     "last-error stage %u value %d last-refused pid %d idle-ms %llu pending %u last-declined %ux%u last-native-busy pid %d rc %d"
     " au-cap %u largest-au %llu au-refused-over-cap %llu message-refused %llu lease-recovered %llu"
-    " share-handoffs %llu lease-pending %llu lease-resumed %llu retired-on-second-dec %llu quiet-wait-timeouts %llu in-flight-max %u replies-at-accept %llu out-of-order-prevented %llu\n",
+    " share-handoffs %llu lease-pending %llu lease-resumed %llu retired-on-second-dec %llu quiet-wait-timeouts %llu in-flight-max %u replies-at-accept %llu out-of-order-prevented %llu"
+    " native-live %u concurrent-high-water %u second-session-admits %llu\n",
     __atomic_load_n(&piano_video_vt_park_ms,__ATOMIC_ACQUIRE),(unsigned long long)v.created,(unsigned long long)v.refusedBusy,
     (unsigned long long)v.refusedOther,(unsigned long long)v.started,(unsigned long long)v.declined,(unsigned long long)v.rejected,
     (unsigned long long)v.nativeBusy,(unsigned long long)v.prepareFailed,(unsigned long long)v.closed,(unsigned long long)v.parked,
@@ -2066,7 +2073,8 @@ void piano_video_vt_report(char *text,unsigned long size){
     (unsigned long long)piano_video_lease_recovered,(unsigned long long)v.handoffs,(unsigned long long)v.leasePending,
     (unsigned long long)v.leaseResumed,(unsigned long long)v.retired2nd,(unsigned long long)v.quietTimeouts,
     __atomic_load_n(&v.inFlightMax,__ATOMIC_RELAXED),(unsigned long long)__atomic_load_n(&v.repliesAtAccept,__ATOMIC_RELAXED),
-    (unsigned long long)__atomic_load_n(&v.orderPrevented,__ATOMIC_RELAXED));
+    (unsigned long long)__atomic_load_n(&v.orderPrevented,__ATOMIC_RELAXED),nativeLive(),
+    __atomic_load_n(&v.concurrentHighWater,__ATOMIC_RELAXED),(unsigned long long)v.secondAdmits);
   // piano-video-codecs (non-zero only): who asked for a stub VP9/AV1 session.
   if(__atomic_load_n(&piano_video_codecs_mask,__ATOMIC_ACQUIRE)){
     const unsigned long used=strlen(text);
@@ -2283,7 +2291,17 @@ static int droidvm_vthost_message_impl(void *host,const uint8_t *m,uint32_t n,co
       s=newDecoderSession(c,uint32_t(codec),h.uuid);
       if(!s){c->recordDecline();status(c,h,kNoMemory);}
       else if(!decoderAccept(s,h.request)){destroy(s);IOLockUnlock(c->lock);return kDecodeError;}
-      else *freeLiveSlot(c)=s;   // a slot is free: checked above under the client lock, and decoderAccept publishes none
+      else{
+        *freeLiveSlot(c)=s;   // a slot is free: checked above under the client lock, and decoderAccept publishes none
+        const unsigned live=liveSessions(c);
+        if(live>1){
+          // Video multi-session (d): this client now holds two live decoders (second-session-admits). Loud on purpose:
+          // both decode in hardware and each closes alone.
+          ++gVt.secondAdmits;
+          IOLog("PianoVideoVT row66 v4: +dec pid %d admitted beside a live decoder (live %u, client limit %u, native limit %u): "
+            "both decode in hardware, each closes alone\n",c->pid,live,Client::Live,capacity);
+        }
+      }
     }
   }else if(Session *p=owned?nullptr:parkedSession(c,h.uuid)){
     // A parked decoder owns no native session and no worker. Its teardown messages are answered; a picture fails alone
