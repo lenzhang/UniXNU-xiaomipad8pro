@@ -183,6 +183,10 @@ IOMemoryMap *mapVoteRange(uint64_t base, uint32_t size)
   return map;
 }
 
+IOLock *gLock;   // the slices' lock (declared here: the video vote below is guarded by it)
+// The acknowledged video vote (bytes per frame; 0 kB/s when none), guarded by gLock; read by voteModeBandwidth.
+modes::VideoVote gVideoVote;
+
 bool voteDisplayBandwidth(const Mode &mode, uint32_t videoKBps = 0)
 {
   // sm8750.dtsi aop-cmd-db and apps_rsc/DRV-2. Copy cmd-db once and use the
@@ -230,7 +234,16 @@ bool voteDisplayBandwidth(const Mode &mode, uint32_t videoKBps = 0)
 }
 
 struct KernelIo {
-  bool voteModeBandwidth(const Mode &mode) { return voteDisplayBandwidth(mode); }
+  // A switch while a video is staged keeps the video's bytes per frame in the vote, scaled to the new mode's rate.
+  bool voteModeBandwidth(const Mode &mode)
+  {
+    uint32_t video = 0;
+    if (gLock) IOLockLock(gLock);
+    video = gVideoVote.kbpsAt(mode.hz);
+    if (gLock) IOLockUnlock(gLock);
+    const bool ok = voteDisplayBandwidth(mode, video);
+    return ok;
+  }
   uint32_t rd(uint64_t pa)
   {
     const uintptr_t va = pa & 3u ? 0 : pageVa(pa);
@@ -308,7 +321,6 @@ bool premap()
 
 // --------------------------------------------------------------------------------------------- requests and state
 IOService *gService;
-IOLock *gLock;
 enum class SliceOwner { idle, worker, modeCaller };
 struct Shared {
   bool wake = false;
@@ -1982,13 +1994,28 @@ void worker(void *, wait_result_t)
 void dpuSlicesReadArgs() { readSliceArgs(); }
 
 // The flip engine's MM0 vote while a fullscreen video is staged (piano-dpu-yuv, DpuFlip.h Config::videoVote): the base vote of the mode
-// running at hz (the 120 Hz profile when none matches) plus the video's fetch; 0 kB/s is the base vote alone. Caller holds the flip lock.
+// the slices are running plus the video's fetch; 0 kB/s is the base vote alone. Caller holds the flip lock. The mode is gHz (the slices'
+// running rate: kModes' own entry, else the vfp family member); only when neither matches does the flip engine's measured hz pick the
+// kModes entry, with the 120 Hz profile as the last resort. An acknowledged vote is kept in gVideoVote for voteModeBandwidth.
 bool voteVideoBandwidth(uint32_t hz, uint32_t videoKBps)
 {
-  const Mode *mode = &kModes[1];
+  const unsigned running = gHz ? gHz : hz;
+  const Mode *mode = nullptr;
   for (const Mode &m : kModes)
-    if (m.hz == hz) mode = &m;
-  return voteDisplayBandwidth(*mode, videoKBps);
+    if (m.hz == running) mode = &m;
+  Mode family{};
+  if (!mode && (family = modes::familyMode(running)).hz) mode = &family;
+  if (!mode)
+    for (const Mode &m : kModes)
+      if (m.hz == hz) mode = &m;
+  if (!mode) mode = &kModes[1];
+  const bool ok = voteDisplayBandwidth(*mode, videoKBps);
+  if (ok) {
+    if (gLock) IOLockLock(gLock);
+    gVideoVote.set(mode->hz, videoKBps);
+    if (gLock) IOLockUnlock(gLock);
+  }
+  return ok;
 }
 
 // G4 (2026-12-02): the panel route is fixed (the mode path off or the inherited 120 Hz profile), so startDpScanout may

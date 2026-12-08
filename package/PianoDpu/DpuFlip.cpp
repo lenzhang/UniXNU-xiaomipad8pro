@@ -1445,7 +1445,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
                                            hardwarePair, bootArg("piano-dp-stream", 0));
   cfg.dpHoldsPipe = dp::dpScanoutHoldsPipe;
   // piano-dpu-yuv (default 0): the fullscreen 420v on the base VIG pair and its MM0 vote. Without it requestVideo answers Off.
-  cfg.yuv = pianoDpuYuvEnabled(bootArg(kPianoDpuYuvSwitch, 0));
+  cfg.yuv = pianoDpuYuvEnabled(bootArg(kPianoDpuYuvSwitch, kPianoDpuYuvDefault));
   cfg.videoVote = cfg.yuv ? voteVideoBandwidth : nullptr;
   if (cfg.yuv) note("B1b: piano-dpu-yuv=1: a fullscreen 420v is served on the base VIG pair (docs/drivers/dpu.md, increment 2)");
   cfg.flush = bootArg("piano-dpu-flush", 0);

@@ -3037,6 +3037,11 @@ static void checkBgraProgram(Rig &r, const char *where)
       std::printf("FAIL %s: pipe %u not back on the BGRA program\n", where, side);
       ++failures;
     }
+    // The video's plane-1 address and pitch are gone with it (Linux's packed-RGB program): SRC1 0, the pitch word's upper half the inherited one.
+    if (!p.multirect && (r.dpu.regs[b + kSrc1Addr] != 0 || (r.dpu.regs[b + kYStride0] & 0xffff0000u) != (p.ystride0 & 0xffff0000u))) {
+      std::printf("FAIL %s: pipe %u keeps the video's plane-1 SRC1/YSTRIDE0 words\n", where, side);
+      ++failures;
+    }
   }
   CHECK(!r.f.videoStaged && !r.f.videoOn() && !r.f.current.video.scaled());
 }

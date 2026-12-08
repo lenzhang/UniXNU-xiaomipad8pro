@@ -389,6 +389,23 @@ void fixed144Boot()
   static_assert(mm0Video.average == 1176 && mm0Video.peak == 2352);
   static_assert(mm0Video.average > mm0At120.average && mm0Video.peak > mm0At120.peak);
   static_assert(m::mm0Vote(kModes[1], 0, 32, 1000).average == 0 && m::mm0Vote(kModes[1], 1, 32, 1000).average == Sm8750RpmhBcmVoteMask);
+  // A mode switch while a video is staged (DpuSlices.cpp voteModeBandwidth): the acknowledged video vote keeps its bytes per frame and is
+  // scaled to the new mode's rate, so base(new mode) + video(new rate) is voted, never the base alone; clearing returns the base word.
+  constexpr m::VideoVote videoAt120 = [] { m::VideoVote v; v.set(120, m::videoFetchKBps(1920, 1080, 120)); return v; }();
+  static_assert(videoAt120.kbpsAt(120) == 447897);              // the same rate: exactly the acknowledged vote
+  static_assert(videoAt120.kbpsAt(144) == 537476 && videoAt120.kbpsAt(144) + 1 >= m::videoFetchKBps(1920, 1080, 144) &&
+                videoAt120.kbpsAt(144) <= m::videoFetchKBps(1920, 1080, 144));   // bytes per frame x 144 (the direct form rounds up by 1)
+  static_assert(videoAt120.kbpsAt(60) == 223949);               // 60 Hz: half the fetch
+  constexpr auto mm0Switched = m::mm0Vote(kModes[0], 2000000, 32, videoAt120.kbpsAt(kModes[0].hz));
+  static_assert(mm0Switched.average > mm0At144.average && mm0Switched.peak > mm0At144.peak);   // 144 + video, not 144 alone
+  static_assert(mm0Switched.average == m::mm0Vote(kModes[0], 2000000, 32, 537476).average);
+  constexpr m::VideoVote videoCleared = [] { m::VideoVote v; v.set(120, 447897); v.set(120, 0); return v; }();
+  static_assert(videoCleared.kbps == 0 && videoCleared.hz == 0 && videoCleared.kbpsAt(144) == 0 && videoCleared.kbpsAt(120) == 0);
+  static_assert(m::mm0Vote(kModes[0], 2000000, 32, videoCleared.kbpsAt(kModes[0].hz)).average == mm0At144.average &&
+                m::mm0Vote(kModes[0], 2000000, 32, videoCleared.kbpsAt(kModes[0].hz)).peak == mm0At144.peak &&
+                m::mm0Vote(kModes[1], 2000000, 32, videoCleared.kbpsAt(120)).average == mm0At120.average &&
+                m::mm0Vote(kModes[1], 2000000, 32, videoCleared.kbpsAt(120)).peak == mm0At120.peak);   // none staged: the base word exactly
+  static_assert(m::VideoVote{}.kbpsAt(144) == 0);
 
   const m::Options options{.fixedHz = m::kHighModeHz};
   for (unsigned from : {60u, 120u}) {

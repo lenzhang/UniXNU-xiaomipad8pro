@@ -540,6 +540,9 @@ class Flipper {
       hw.wr(b + scaler::kCscOpMode, 0);
       hw.wr(b + kUnpack, path.pipe[side].unpack);
       scaler::write(hw, side, inheritedScaler[side]);
+      // The video's plane-1 address goes back to 0 like Linux's packed-RGB program; programFrame writes the whole YSTRIDE0 word (the plane-1
+      // pitch half returns to the inherited value there) and, for a multirect pipe, SRC1 itself.
+      if (!path.pipe[side].multirect) hw.wr(b + kSrc1Addr, 0);
     }
   }
   void programFrame(const Target &t)

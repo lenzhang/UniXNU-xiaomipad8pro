@@ -20,6 +20,21 @@ constexpr uint32_t videoFetchKBps(uint32_t width, uint32_t height, uint32_t hz)
   return uint32_t(uint64_t(width) * height * 3 / 2 * hz * 120 / 100 / 1000);
 }
 
+// The acknowledged video vote the MM0 keeps across a mode switch: the fetch is bytes per frame (kB/s at the hz it was voted at), so a
+// switch to another rate re-votes base(new mode) + the same bytes per frame at the new rate; 0 kB/s (no video) is the base word alone.
+struct VideoVote {
+  uint32_t kbps = 0, hz = 0;
+  constexpr void set(uint32_t votedHz, uint32_t votedKBps)
+  {
+    kbps = votedKBps;
+    hz = votedKBps ? votedHz : 0;
+  }
+  constexpr uint32_t kbpsAt(uint32_t newHz) const
+  {
+    return kbps && hz ? uint32_t((uint64_t(kbps) * newHz + hz / 2) / hz) : 0;
+  }
+};
+
 // Keep the reference splash peak when taking over the same DRV-2 resource.
 constexpr uint32_t kKmsPeakKBps = 800000;
 constexpr uint32_t kMm0PeakKBps = kSplashPeakKBps > kKmsPeakKBps ? kSplashPeakKBps : kKmsPeakKBps;

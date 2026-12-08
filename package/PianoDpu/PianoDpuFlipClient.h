@@ -64,6 +64,7 @@ constexpr uintptr_t kPianoDpuFlipCursor = 5;
 constexpr uintptr_t kPianoDpuFlipVideo = 6;
 constexpr uint32_t kPianoDpuVideoVersion = 4;   // in flip.version (the direct request's is 2, the scale request's 3)
 constexpr char kPianoDpuYuvSwitch[] = "piano-dpu-yuv";
+constexpr uint32_t kPianoDpuYuvDefault = 0;   // the one compiled default of piano-dpu-yuv: both kexts read it (args-governed-defaults.txt)
 constexpr char kPianoDpuYuvSysctl[] = "piano_dpu_yuv";
 constexpr bool pianoDpuYuvEnabled(uint32_t arg) { return arg == 1; }
 constexpr uint32_t kPianoDpuCursorVersion = 1;

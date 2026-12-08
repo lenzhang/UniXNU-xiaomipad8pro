@@ -1042,7 +1042,7 @@ void yuvInit()
     gYuvLock = IOLockAlloc();
     if (!gYuvLock)
         return;
-    unsigned value = 0;
+    unsigned value = kPianoDpuYuvDefault;   // piano-dpu-yuv
     PE_parse_boot_argn(kPianoDpuYuvSwitch, &value, sizeof value);
     gYuv = gopcompose::YuvState(pianoDpuYuvEnabled(value));
 }
@@ -5015,7 +5015,7 @@ bool NativeGopDisplay::runVideoJob(const Job &job, bool &flipped, bool &settled)
     auto *surface = static_cast<IOSurface *>(object);
     IOMemoryDescriptor *memory = surface ? ioSurfaceMemory(surface) : nullptr;
     Reason refusal = Reason::none;
-    uint32_t result = kPianoDpuFlipOff;
+    uint32_t result = kPianoDpuFlipOff, shownWidth = 0, shownHeight = 0;   // the log reads these, never the surface after the release
     if (!surface || !memory || !dpu) {
         refusal = Reason::hardware;
     } else {
@@ -5024,6 +5024,8 @@ bool NativeGopDisplay::runVideoJob(const Job &job, bool &flipped, bool &settled)
         v.planes = ioSurfacePlaneCount(surface);
         v.width = uint32_t(ioSurfaceWidth(surface));
         v.height = uint32_t(ioSurfaceHeight(surface));
+        shownWidth = v.width;
+        shownHeight = v.height;
         if (v.planes == 2) {
             v.bytesPerElement = ioSurfacePlaneBytesPerElement(surface, 0);
             v.offset = ioSurfacePlaneOffset(surface, 0);
@@ -5057,7 +5059,7 @@ bool NativeGopDisplay::runVideoJob(const Job &job, bool &flipped, bool &settled)
         flipped = true;
         settled = true;
         if (++gVideoFlips <= 3)
-            GOPLOG("yuv: video flip %u shown (%ux%u 420v)\n", gVideoFlips, unsigned(ioSurfaceWidth(surface)), unsigned(ioSurfaceHeight(surface)));
+            GOPLOG("yuv: video flip %u shown (%ux%u 420v)\n", gVideoFlips, shownWidth, shownHeight);
         return true;
     }
     if (refusal == Reason::none && result == kPianoDpuFlipPaused) {   // the panel is asleep: the job waits for wake
