@@ -63,6 +63,8 @@ case "$mode" in
     # even if launchd would allow two definitions of the same service.
     [ ! -e "$R/Library/LaunchAgents/com.unixnu.piano-monitor.plist" ] || fail 'legacy Monitor wrapper still present'
     for f in "$jobs"/*.plist; do
+        # r5u3: a bundled job the manifest turns off may run as its plain /Library/LaunchAgents agent.
+        awk -F '\t' -v p="${f#"$R"}" '$3 == 1 && $9 == p {on=1} END {exit !on}' "$manifest" || continue
         [ ! -e "$R/Library/LaunchAgents/${f##*/}" ] || fail "legacy job still present: ${f##*/}"
     done
     desired=$(awk -F '\t' '$3 == 1 && $9 == "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor" {print "main"}

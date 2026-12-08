@@ -175,6 +175,19 @@ class FirstLogin(unittest.TestCase):
                     self.assertEqual(self.entries(folder), [])
                 self.assertEqual(self.logged(), [])
 
+    def test_queue_accepts_a_plain_agent_for_a_bundled_job_the_manifest_turns_off(self):
+        # r5u9r 12-08 21:37: the installed lineage ships the nine Aqua jobs as /Library/LaunchAgents agents with their bundled
+        # copies off (legacy_agents.py); --queue refused "legacy job still present" because the r5u3 coexistence rule lived only
+        # in the packaging transform. An ON bundled job with a plain twin still fails.
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                tmp = self.fixture(Path(shell).name + '-coexist')
+                write(self.root / BUNDLE.lstrip('/') / 'Contents/Library/LaunchAgents' / AGENT, '<plist/>\n')
+                write(self.root / 'Library/LaunchAgents' / AGENT, '<plist/>\n')
+                self.run_worker(shell, '--queue', str(tmp / 'main-only.tsv'))
+                proc = self.run_worker(shell, '--queue', str(tmp / 'manifest.tsv'), status=1)
+                self.assertIn(f'legacy job still present: {AGENT}', proc.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
