@@ -35,6 +35,9 @@
 using namespace pianodpu;
 using namespace pianodpu::flip;
 namespace sm = pianodpu::smmu;
+// The old DpuHw.h window base's name, kept for the YUV tests' page arithmetic (the planes' and the cursor glyph's fixture
+// addresses): the same value as before, testram's hole-free stretch of the window (WP3 deleted the constant; RamModel.h).
+static constexpr uint64_t kXnuDramBase = testram::kWindowStretch;
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
