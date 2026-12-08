@@ -55,7 +55,7 @@ Classes classify(const char *name, const Layout &l, unsigned w, unsigned h)
     }
   }
   c.direct = c.n > 1 ? uint64_t(l.rawBytes() & ~4095u) * (c.n - 1) : 0;
-  c.mbpf = ((w + 15) / 16) * ((h + 15) / 16);
+  c.mbpf = ((w + 15) / 16) * ((h + 15) / 16);   // the SPS picture, not the CTB-aligned coded size (vt/PianoVideoCodec.h frameMacroblocks)
   CHECK(c.nonPixel + c.pixel == l.bytes);
   return c;
 }
@@ -85,17 +85,17 @@ int main()
 
   struct Row { Classes c; bool ok; };
   Row rows[] = {
-    {classify("4K HEVC Main10 3840x2176", h10, 3840, 2176), true},
-    {classify("4K HEVC 8-bit  3840x2176", h8, 3840, 2176), true},
+    {classify("4K HEVC Main10 3840x2176", h10, 3840, 2160), true},
+    {classify("4K HEVC 8-bit  3840x2176", h8, 3840, 2160), true},
     {classify("4K AVC         3840x2160", avc, 3840, 2160), true},
-    {classify("4K AVC         4096x2176", avcw, 4096, 2176), true},
+    {classify("4K AVC         4096x2176", avcw, 4096, 2160), true},
     {vp9Wide ? classify("4K VP9 8-bit   3840x2160", vp9, 3840, 2160) : Classes{}, vp9Wide},
     {av1Wide ? classify("4K AV1 Main8   3840x2160", av1, 3840, 2160) : Classes{}, av1Wide},
-    {classify("1080p HEVC Main10", h10hd, 1920, 1088), true},
-    {classify("1080p HEVC 8-bit", h8hd, 1920, 1088), true},
-    {classify("1080p AVC", avchd, 1920, 1088), true},
-    {classify("1080p VP9 8-bit", vp9hd, 1920, 1088), true},
-    {classify("1080p AV1 Main8", av1hd, 1920, 1088), true},
+    {classify("1080p HEVC Main10", h10hd, 1920, 1080), true},
+    {classify("1080p HEVC 8-bit", h8hd, 1920, 1080), true},
+    {classify("1080p AVC", avchd, 1920, 1080), true},
+    {classify("1080p VP9 8-bit", vp9hd, 1920, 1080), true},
+    {classify("1080p AV1 Main8", av1hd, 1920, 1080), true},
   };
 
   constexpr uint32_t kCoreMbpf = 2 * (8192 * 4352 / 256), kCoreMbps = (7680 * 4320 / 256) * 60, kSlotsFw = 16;
@@ -120,8 +120,8 @@ int main()
   const Classes &m10 = rows[0].c;
   CHECK(m10.arena == 684 * MiB && m10.n == 10);
   CHECK(fit(m10.arena, w1, 1) == 2 && fit(m10.arena, w2, 2) == 4);
-  CHECK(fit(g2(m10.pixel), px, 1) >= 6);
-  CHECK(kCoreMbpf / m10.mbpf == 8 && kCoreMbps / (m10.mbpf * 60) == 3 && kCoreMbps / (m10.mbpf * 30) == 7);
+  CHECK(m10.mbpf == 32400 && kCoreMbpf / m10.mbpf == 8 && kCoreMbps / (m10.mbpf * 60) == 4 && kCoreMbps / (m10.mbpf * 30) == 8);
+  CHECK(fit(g2(m10.nonPixel), w2, 2) >= 8 && fit(g2(m10.pixel), px, 1) == 8);   // W3 holds eight aerial-shape sessions unchanged
 
   // Table RAM, eager (as built at boot today) against lazy (a session carries its own level-3 pages).
   const unsigned eagerHigh = vsmmu::kHighOnlyTablePages, eagerRung = vsmmu::kMaxSessionTablePages;
