@@ -1,8 +1,9 @@
-"""Verify the boot arguments and bound Data store of an installed ESP."""
+"""Verify the boot arguments and bound Data store of an installed ESP, and log the memory plan its boot probed."""
 
 import plistlib
 import re
 import shlex
+import struct
 from xml.parsers.expat import ExpatError
 
 
@@ -18,6 +19,9 @@ STORE = re.compile(
     r"[^\r\n]*?\bseed ([0-9a-f]{8}), store seed ([0-9a-f]{8})(?:,|\s|$)",
     re.M,
 )
+# Console lines of the drivers a needed argument is proven by. A token whose reader is gone is not here: the GPU cap, the
+# extra-RAM pools and the GPU tier (IMPL-WP3, IMPL-WP5) and piano-gpu-user-vm, whose "gpu bo backing: user fallback" line
+# the kext no longer prints (IMPL-WP5), are read by nothing.
 DRIVER_ARGS = {
     "piano-usb": r"^PianoDwc3: start: piano-usb=(\d+) ",
     "piano-usb-net": r"^PianoDwc3: start: [^\n]*?\bnet=(\d+) ",
@@ -28,8 +32,11 @@ DRIVER_ARGS = {
     "piano-audio-gain": r"^PianoAudio: live: level \d+: [^\n]*?playing gain (\d+) ",
     "piano-video": r"^PianoVideo: start: piano-video=(\d+) ",
     "piano-video-vt": r"^PianoVideo: vt attach: piano-video-vt=(\d+) ",
-    "piano-gpu-user-vm": r"^PianoA830: gpu bo backing: user fallback=(unmapped-vm|mapped-control);",
 }
+# Retired tokens a needed-arguments line may still name: nothing proves them and nothing is held against them.
+RETIRED_ARGS = ("piano-gpu-mem-cap-mib", "piano-gpu-user-vm", "piano-gpu-tier", "piano-video-4k", "vm_compression_limit")
+MIB = 1 << 20
+PLAN_LEVELS = {0: "L0", 1: "L1", 2: "L2"}
 
 
 class MissingBootEvidence(ValueError):
@@ -114,14 +121,82 @@ def check_legacy(profile, reported):
 def check_driver_args(data, needed, must_show):
     for word in needed.split():
         key, _, expected = word.partition("=")
+        if key in RETIRED_ARGS:
+            continue   # no reader prints a line for a retired token: the argument line alone is checked (need_args)
         pattern = DRIVER_ARGS.get(key)
         seen = set(re.findall(pattern, data, re.M)) if pattern else set()
-        if key == "piano-gpu-user-vm":
-            seen = {"1" if value == "unmapped-vm" else "0" for value in seen}
         if not seen and key in must_show:
             raise MissingBootEvidence(f"no same-boot console evidence for {key}")
         if seen and seen != {expected}:
             raise ValueError(f"same-boot driver value differs for {key}")
+
+
+def _u64(raw):
+    return struct.unpack("<Q", raw)[0] if isinstance(raw, (bytes, bytearray)) and len(raw) == 8 else None
+
+
+def probed_dram(chosen):
+    """The memory plan a boot carries, from the live /chosen (a dict of the node's properties), or None without dram-base
+    and dram-size. With firmware/patches/darwinboot/0006 the placeholders hold the plan DarwinBoot probed on this unit
+    (piano-memory-plan: version, ladder level, run counts, the window and its end). With an older FD they are zero: the
+    values are then the ADT's static line, used as they are (legacy L2)."""
+    base, size = _u64(chosen.get("dram-base")), _u64(chosen.get("dram-size"))
+    if base is None or size is None:
+        return None
+    fact = {"dram_base": base, "dram_size": size, "window": _u64(chosen.get("darwinboot-memory-size"))}
+    plan = chosen.get("piano-memory-plan")
+    if isinstance(plan, (bytes, bytearray)) and len(plan) >= 56 and any(plan):
+        version, level, banks, excluded, outside, kept, window_base, window, main_end, usable, outside_bytes = \
+            struct.unpack_from("<6I5Q", plan)
+        fact.update(version=version, level=level, banks=banks, excluded=excluded, outside=outside, kept=kept,
+                    window_base=window_base, window=window, main_end=main_end, usable=usable, outside_bytes=outside_bytes)
+    return fact
+
+
+def dram_cross_check(fact, unit_top=None):
+    """One line for a run log: the DRAM the boot's plan names (base + size and its top), the window and the ladder level,
+    against the unit's own DDR top (UNIT_TOP, bytes; a unit's recorded top may be a lower bound). A log line, never a gate:
+    since the on-demand pool no ESP is built for a RAM SKU, so nothing is held against the unit here."""
+    if fact is None:
+        return "no dram-base/dram-size in /chosen (not this kernel's device tree)"
+    # A probed plan's dram-size is the DRAM's size, not an extent from dram-base (the low bank and the high ones are apart):
+    # its DDR top is MAIN's end. A static line is one run: base + size is its top.
+    top = fact["main_end"] if "main_end" in fact else fact["dram_base"] + fact["dram_size"]
+    where = f"DRAM {fact['dram_base']:#x} + {fact['dram_size'] >> 20} MiB (DDR top {top:#x})"
+    if "level" in fact:
+        where += (f", {PLAN_LEVELS.get(fact['level'], 'L?')} plan {fact['version']}: window {fact['window_base']:#x}.."
+                  f"{fact['window_base'] + fact['window']:#x} ({fact['window'] // MIB} MiB), {fact['banks']} bank(s), "
+                  f"{fact['excluded']} excluded and {fact['outside']} outside runs ({fact['outside_bytes'] // MIB} MiB adopted)")
+    else:
+        where += ", static line (no probed plan in /chosen: an FD before 0006)" + (
+            f", request {fact['window'] // MIB} MiB" if fact["window"] else "")
+    if unit_top is None:
+        return where + "; the unit's own DDR top was never read"
+    if top == unit_top:
+        return where + f"; unit DDR top {unit_top:#x}: matches"
+    return where + (f"; unit DDR top {unit_top:#x}: the probe read {(top - unit_top) // MIB} MiB MORE (the unit's is a lower bound)"
+                    if top > unit_top else
+                    f"; unit DDR top {unit_top:#x}: the probe read {(unit_top - top) // MIB} MiB LESS than the unit's own: re-probe")
+
+
+def chosen_of(text):
+    """The /chosen node of an `ioreg -a -l -p IODeviceTree -r -n chosen -d 1` capture (a dict of its properties), or None
+    when the text is not that plist."""
+    try:
+        chosen, = [node for node in plistlib.loads(text.encode()) if node.get("IORegistryEntryName") == "chosen"]
+    except (AttributeError, ValueError, TypeError, plistlib.InvalidFileException, ExpatError):
+        return None
+    return chosen
+
+
+def probed_dram_report(reported):
+    """dram_cross_check's line for a BOOT_PROBE capture (its third part is the /chosen plist), or None when it is not one."""
+    try:
+        _, _, frame = reported.split("\n", 2)
+        xml, _ = frame.rstrip("\r\n").rsplit("\n", 1)
+    except (AttributeError, ValueError, TypeError):
+        return None
+    return dram_cross_check(probed_dram(chosen_of(xml)))
 
 
 def live_identity(profile, needed, console, source, reported):
@@ -137,6 +212,9 @@ def live_identity(profile, needed, console, source, reported):
         if tail != profile["tail"]:
             raise ValueError("live /chosen boot-args tail differs from the ESP")
         proof = "kern.bootargs and exact /chosen tail"
+        probed = probed_dram_report(reported)
+        if probed:
+            print(f"probed memory: {probed}")   # the post-boot cross-check of the memory plan (IMPL-WP8): a log line
     elif source == "console-replay":
         # The archived launchd line was interleaved. The replay supplies only its intact cmdline
         # segment and requires positive driver evidence for every requested argument beyond it.

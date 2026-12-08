@@ -633,48 +633,49 @@ finally:
         self.assertIn("ESP image SHA-256 differs", output)
         self.assertFalse(self.calls())
 
-    def test_ram_profile_windows_need_the_unverified_flag_and_set_the_fd_flag(self):
-        """8g and 12g (tooling/adt/ram_profiles.py) pass the window gate only with --unverified-ram; the log names the SKU, and the
-        writer gets the FD flag exactly when the request is above the old DarwinBoot's 8 GiB (12g yes, 8g no)."""
+    def test_static_lines_pass_the_window_gate_and_set_the_fd_flag(self):
+        """A legacy static line (8g, 12g: tooling/adt/ram_profiles.py) passes the window gate with no flag: no ESP is built
+        for a RAM SKU since the on-demand pool (IMPL-WP8) and --unverified-ram is gone. The log names the line, the probed
+        memory of the boot is logged (the fake repo has no reader here: "not read"), and the writer gets the FD flag exactly
+        when the request is above the old DarwinBoot's 8 GiB (12g yes, 8g no)."""
         for name, flag in (("12g", "1"), ("8g", None)):
             row = ram_profiles.get(name)
             with self.subTest(sku=name):
                 self.setUp()
                 self.setup_image(window=row.owned)
-                rc, output = self.run_tool()
-                self.assertEqual(rc, 1, output)
-                self.assertIn(f"ESP RAM profile {name} was never verified on a real unit", output)
-                self.assertFalse(self.calls())
                 rc, output = self.run_tool("--unverified-ram")
+                self.assertNotEqual(rc, 0, "--unverified-ram is no longer an option of the installer")
+                rc, output = self.run_tool()
                 self.assertEqual(rc, 0, output)
                 self.assertIn(f"{row.window_mib} MiB RAM window ({name})", output)
-                self.assertIn(f"RAM profile {name}: NOT verified on a real unit (--unverified-ram)", output)
+                self.assertNotIn("unverified", output)
+                self.assertIn("Probed memory: not read (", output)
                 self.assertEqual(self.calls("writer2")[0][3], flag)
-        self.assertEqual(RAM_WINDOW, ram_profiles.get("16g").owned, "the default window is the 16g row's")
+        self.assertEqual(RAM_WINDOW, ram_profiles.get("16g").owned, "the default window is the 16g line's")
 
-    def test_ram_profile_must_fit_the_units_ddr_run(self):
-        """A 16g ESP on a unit whose DDR run ends at the 12 GB top is refused with both tops named before anything is written;
-        the 12g ESP fits it (still unverified on a unit), and the 8g one fits every unit."""
+    def test_static_pram_must_be_inside_the_units_ddr_run(self):
+        """No RAM profile is held against the unit (IMPL-WP8: an FD with darwinboot/0006 probes it at boot); the geometry an
+        FD before 0006 would use as it is still is. A 16g static ADT, whose /pram sits at the 16 GB top, on a unit whose DDR
+        run ends at the 12 GB top is refused with both named before anything is written; the 12g and 8g lines fit that unit."""
         self.units = {pad: replace(unit, ram_top=0xb00000000) for pad, unit in self.units.items()}
         self.setup_image()
         rc, output = self.run_tool()
         self.assertEqual(rc, 1, output)
-        self.assertIn("ESP RAM profile 16g (DDR run to 0xc00000000) does not fit this unit's DDR run (top 0xb00000000)", output)
+        self.assertIn("ESP ADT /pram 0xbffe00000 is above this unit's DDR run (top 0xb00000000)", output)
         self.assertFalse(self.calls())
         for name in ("12g", "8g"):
             with self.subTest(sku=name):
                 self.setUp()
                 self.units = {pad: replace(unit, ram_top=0xb00000000) for pad, unit in self.units.items()}
                 self.setup_image(window=ram_profiles.get(name).owned)
-                rc, output = self.run_tool("--unverified-ram")
+                rc, output = self.run_tool()
                 self.assertEqual(rc, 0, output)
                 self.assertIn(f"RAM window ({name})", output)
 
     def test_esp_adt_must_be_one_sku(self):
-        """P1-3: the RAM profile is read from the ADT's WHOLE geometry. On a 12 GB unit a 12g window over the 16 GB DRAM
-        run and /pram (make-piano-adt.py --ram 16g --ram-window 0x23fc00000) passes the fit check by its window alone; it
-        is refused before anything is written, and so is a 12g ADT whose /pram is another SKU's. The 12g ADT itself
-        installs as before."""
+        """P1-3: the static line is read from the ADT's WHOLE geometry. On a 12 GB unit a 12g window over the 16 GB DRAM
+        run and /pram (make-piano-adt.py --ram 16g --ram-window 0x23fc00000) is refused before anything is written, and so
+        is a 12g ADT whose /pram is another SKU's. The 12g ADT itself installs as before."""
         twelve, sixteen = ram_profiles.get("12g"), ram_profiles.get("16g")
         for dram, pram, text in (
                 (sixteen.run, sixteen.pram_base,
@@ -686,29 +687,27 @@ finally:
                 self.setUp()
                 self.units = {pad: replace(unit, ram_top=0xb00000000) for pad, unit in self.units.items()}
                 self.setup_image(window=twelve.owned, dram=dram, pram=pram)
-                rc, output = self.run_tool("--unverified-ram")
+                rc, output = self.run_tool()
                 self.assertEqual(rc, 1, output)
                 self.assertIn(f"STOP: ESP ADT: {text}", output)
                 self.assertFalse(self.calls())
         self.setUp()
         self.units = {pad: replace(unit, ram_top=0xb00000000) for pad, unit in self.units.items()}
         self.setup_image(window=twelve.owned)                     # the 12g ADT: its own DRAM run and /pram
-        rc, output = self.run_tool("--unverified-ram")
+        rc, output = self.run_tool()
         self.assertEqual(rc, 0, output)
         self.assertIn("RAM window (12g)", output)
 
-    def test_unit_without_a_ddr_top_takes_16g_and_needs_the_flag_for_another_sku(self):
-        """A unit registered without a DDR top (Unit.ram_top None): the 16g ESP installs as no image was ever checked against
-        a unit; another SKU still needs --unverified-ram."""
-        for window, args, code, text in ((RAM_WINDOW, (), 0, "13308 MiB RAM window"),
-                                         (ram_profiles.get("12g").owned, (), 1, "never verified on a real unit"),
-                                         (ram_profiles.get("12g").owned, ("--unverified-ram",), 0, "RAM window (12g)")):
-            with self.subTest(window=window // MIB, args=args):
+    def test_unit_without_a_ddr_top_takes_every_static_line(self):
+        """A unit registered without a DDR top (Unit.ram_top None): nothing geometric is held against it; every static line
+        installs, and the cross-check of the probed plan says the unit's own top was never read."""
+        for window, text in ((RAM_WINDOW, "13308 MiB RAM window"), (ram_profiles.get("12g").owned, "RAM window (12g)")):
+            with self.subTest(window=window // MIB):
                 self.setUp()
                 self.units = {pad: replace(unit, ram_top=None) for pad, unit in self.units.items()}
                 self.setup_image(window=window)
-                rc, output = self.run_tool(*args)
-                self.assertEqual(rc, code, output)
+                rc, output = self.run_tool()
+                self.assertEqual(rc, 0, output)
                 self.assertIn(text, output)
 
     def test_nested_builder_manifest_without_window_selects_darwinboot(self):

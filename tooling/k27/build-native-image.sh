@@ -122,25 +122,20 @@ if [ "$KC_ONLY" != 1 ]; then
 # takes (out/adt/piano-k27.adt) never has it (build-esp.py refuses one that does).
 ADT_OUT=out/adt/piano-k27.adt
 if [ -n "${PIANO_SENSOR_PACK:-}" ]; then ADT_OUT=out/adt/piano-k27-addon.adt; export PIANO_SENSOR_PACK; fi
-# PIANO_RAM_PROFILE=8g|12g|16g: the RAM SKU of the unit these images are for (tooling/adt/ram_profiles.py, the table every value
-# comes from). Unset or 16g is dts/piano.dts's own geometry and out/adt/piano-k27.adt is what it always was. 12g and 8g (neither
-# verified on a real unit) rewrite the dtb's DRAM run, the window request and /pram for that SKU, into
-# out/adt/piano-k27-<sku>.adt instead: no ESP profile picks another SKU's ADT up by default (build-esp.py --ram 12g takes it).
-# The unit's SKU is its own device tree's, never a guess: on Android without root,
-#   adb shell cat /sys/firmware/devicetree/base/memory/reg > memory-reg.bin
-#   python3 tooling/adt/ram_profiles.py --dt-reg memory-reg.bin
-# which prints the profile and refuses a DDR size no row describes.
-case ${PIANO_RAM_PROFILE:-} in
-  ''|16g) ;;
-  8g|12g) ADT_OUT=${ADT_OUT%.adt}-$PIANO_RAM_PROFILE.adt ;;
-  *) echo "PIANO_RAM_PROFILE=$PIANO_RAM_PROFILE: unknown (8g, 12g, 16g: tooling/adt/ram_profiles.py; the unit's DDR top decides)" >&2; exit 1 ;;
-esac
-# PIANO_RAM_WINDOW=BYTES: XNU's RAM window for this build (else the RAM profile's request: configs/k27-adt.toml's owned_memory_size,
-# 13 GiB less 4 MiB on 16g, which needs an FD with firmware/patches/darwinboot/0001: tooling/firmware/build-fd.sh; 0x200000000 for an
-# older FD). It moves the request only: the DRAM range and /pram stay the profile's.
+# No RAM profile input (IMPL-WP8): one image line for 8, 12, 16 and 24 GB. A 0006 DarwinBoot probes the unit's own memory at
+# boot (firmware/patches/darwinboot/0006), the kernel sizes its budgets from the memory it manages (k27 0137) and the kexts
+# are clients of the VM, so out/adt/piano-k27.adt is the universal ADT on every unit (the old-FD fallback's static line plus the
+# memory-plan placeholders, tooling/adt/make-piano-adt.py). The capacities are fixtures (tooling/adt/fixtures/*.json), never an
+# image's source. PIANO_RAM_PROFILE is refused, not ignored: a value left in a shell must not pass as if it still selected an image.
+if [ -n "${PIANO_RAM_PROFILE:-}" ]; then
+  echo "PIANO_RAM_PROFILE=$PIANO_RAM_PROFILE: no longer an input (IMPL-WP8: one image for every capacity, the FD probes the unit). Unset it." >&2; exit 1
+fi
+# PIANO_RAM_WINDOW=BYTES: XNU's RAM window request of this build's ADT (else the universal ADT's old-FD fallback request,
+# tooling/adt/ram_profiles.py OldFdFallback: 5114 MiB, the one line an FD before 0006 serves on every capacity). It moves the
+# request only: the DRAM range and /pram stay the ADT's, and a 0006 FD replaces all of it from the live probe.
 python3 tooling/adt/make-piano-adt.py "$ADT_OUT" --unique-chip-id "${UNIQUE_CHIP_ID:-47554e5941480001}" --data --trust \
   --clock-floor "$(date +%s)" \
-  ${PIANO_SENSOR_PACK:+--addon} ${PIANO_VMM_PRESENT:+--vmm-present "$PIANO_VMM_PRESENT"} ${PIANO_RAM_PROFILE:+--ram "$PIANO_RAM_PROFILE"} \
+  ${PIANO_SENSOR_PACK:+--addon} ${PIANO_VMM_PRESENT:+--vmm-present "$PIANO_VMM_PRESENT"} \
   ${PIANO_RAM_WINDOW:+--ram-window "$PIANO_RAM_WINDOW"} > /dev/null
 # PIANO_IDENTITY=vma2|piano|k114c (docs/identity.md): the machine identity of this build's images. vma2 (the default) is
 # configs/k27-adt.toml's VirtualMac2,1; another is configs/k27-identity/NAME.toml applied by tooling/adt/set-identity.py to a copy,
@@ -261,8 +256,6 @@ COMMON=(--fd out/fd/piano-uefi-A-bundled.fd --fd-name A-bundled --kc out/k27/kc-
 # image with another seed cannot reset the store of the installed system (docs/persistent-boot.md).
 PIANO_RESET_AFTER=1 PIANO_DATA_PERSIST=0 python3 tooling/bootimg/build-ram-images.py "${COMMON[@]}" --out out/ram-dump > out/k27/build-ram-dump.log 2>&1 &
 DUMP_PID=$!
-# RAM16G R1 uses an opt-in placeholder in the primary RAM payload.
-if [ "${PIANO_EXTRA_RAM:-0}" = 1 ]; then COMMON+=(--extra-ram); fi
 RAM_STATUS=0
 python3 tooling/bootimg/build-ram-images.py "${COMMON[@]}" --out out/ram | tail -1 || RAM_STATUS=$?
 wait "$DUMP_PID" || { tail -3 out/k27/build-ram-dump.log >&2; exit 1; }

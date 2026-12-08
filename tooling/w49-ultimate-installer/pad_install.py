@@ -40,7 +40,7 @@ from pad_userland_gate import (
 )
 
 MIB = 1 << 20
-RAM_WINDOW = 13308 * MIB   # the 16g RAM profile's window (tooling/adt/ram_profiles.py, the table every profile is read from)
+RAM_WINDOW = 13308 * MIB   # a registry unit's default window pin: the 16 GB line's request (the reference units pin none)
 SHA = r"[0-9a-f]{64}"
 BOOT_UUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 SSD = Path(os.environ.get("PIANO_SCRATCH_ROOT") or Path(__file__).resolve().parents[2] / "out/scratch")  # maintainer scratch root
@@ -85,12 +85,13 @@ class Unit:
     esp_mib: int
     gpt: tuple
     data_partition: tuple
-    # The DDR top of the unit's hole-free run (0x8c0000000..top: tooling/adt/ram_profiles.py): an ESP's RAM profile must fit
-    # below it (read_esp_image). pad1's is measured (its running DT); pad2's is a lower bound: the 24 GB unit boots the 13 GiB
-    # window of the 16g profile, and its own top was never read. Keyword-only: a registry record builds a Unit positionally.
+    # The DDR top of the unit's hole-free run (0x8c0000000..top: tooling/adt/ram_profiles.py --dt-reg): the ESP's static /pram must
+    # lie below it (read_esp_image), and the plan a boot probes is logged against it (log_probed_memory). pad1's is measured (its
+    # running DT); pad2's is a lower bound: the 24 GB unit's own top was never read. Keyword-only: a registry record builds a Unit
+    # positionally.
     ram_top: int | None = field(default=None, kw_only=True)
-    # A registry unit may additionally pin its exact ESP window. The two reference units leave this unset: the RAM-profile
-    # table and DDR-fit check supersede their old single-window gate, and permit safe smaller profiles.
+    # A registry unit may additionally pin its exact ESP window. The two reference units leave this unset: a static ADT line
+    # above the old DarwinBoot's 8 GiB is vouched for by its own whole geometry, and the universal ADT asks for less.
     ram_window: int | None = None
     # The LAYOUT KIND picks the writer family, never the --pad label (unit_profile.UnitLayout.kind): 'pad2' is a unit layout
     # profile's table (the pad2 ESP writer with --profile, the pad2 GPT kit, the serial-checked maintenance boot); 'pad1' is
@@ -359,28 +360,29 @@ def read_esp_image(image, sha, unit, common, record=None):
     recorded_window = record.get("ram_window", window)
     require(type(recorded_window) is int and recorded_window == window,
             f"ESP ADT RAM window differs from its build record (ADT {window}, record {recorded_window!r})")
-    # The RAM profile is read from each ADT's WHOLE geometry, never from the window alone (tooling/adt/ram_profiles.py
-    # window_profile): an ADT whose window says 12g while its DRAM run and /pram are 16g's would pass the unit fit check
-    # below with its /pram above the unit's DDR top.
+    # Each ADT's static line is checked as a whole (ram_profiles.window_profile: a window over another capacity's DRAM run
+    # or /pram is refused) and is the voucher for a window above the old DarwinBoot's 8 GiB. No RAM profile is taken from
+    # it (IMPL-WP8): an FD with firmware/patches/darwinboot/0006 probes the unit at boot, so nothing is held against the
+    # unit's SKU here. What stays is geometry an FD before 0006 would use as it is: /pram inside the unit's DDR run.
+    legacy = []
     for adt, adt_window in zip(adts, windows):
         try:
-            common.ram_profiles().window_profile(adt_window, adt)
+            row = common.ram_profiles().window_profile(adt_window, adt)
+            pram = common.ram_profiles().adt_facts(adt)
         except ValueError as error:
             raise Stop(f"ESP ADT: {error}") from None
-    # A window above the old DarwinBoot's 8 GiB is taken only as a RAM profile's (tooling/adt/ram_profiles.py: 16g 13308 MiB as
-    # before, 12g 9212, 8g 5116), and a profile's DDR run must fit the unit's own (both tops named when it does not).
-    # A registry unit may also pin its exact window; the reference units use the profile gate alone.
-    ram_profile = common.ram_profile_of_window(window)
+        legacy.append(row)
+        if unit.ram_top is not None and pram.get("pram_base") is not None:
+            require(pram["pram_base"] + pram.get("pram_size", MIB) <= unit.ram_top,
+                    f"ESP ADT /pram {pram['pram_base']:#x} is above this unit's DDR run (top {unit.ram_top:#x})")
+    # A window above the old DarwinBoot's 8 GiB is taken only as a legacy line's (16g 13308 MiB as before, 12g 9212,
+    # 8g 5116; the universal ADT asks for 5114) and needs the installed FD's darwinboot/0001. A registry unit may also pin
+    # its exact window; the reference units use the static line alone.
     if window > common.OLD_DARWINBOOT_WINDOW_MAX and unit.ram_window is not None:
         require(window == unit.ram_window,
                 f"Unsupported DarwinBoot RAM window ({window // MIB} MiB; this unit's is {unit.ram_window // MIB} MiB)")
-    require(0 < window <= common.OLD_DARWINBOOT_WINDOW_MAX or ram_profile is not None,
+    require(0 < window <= common.OLD_DARWINBOOT_WINDOW_MAX or any(legacy),
             f"Unsupported DarwinBoot RAM window ({window // MIB} MiB)")
-    if ram_profile is not None and unit.ram_top is not None:
-        row = common.ram_profiles().get(ram_profile)
-        require(row.fits(unit.ram_top),
-                f"ESP RAM profile {ram_profile} (DDR run to {row.run_top:#x}) does not fit this unit's DDR run (top "
-                f"{unit.ram_top:#x}): build the ESP for the unit's own SKU")
     menu_path = "EFI/UniXNU/unixnu.toml"
     require(menu_path in files, "Missing boot menu in the ESP")
     menu = common.toml_loads(files[menu_path].decode())
@@ -1387,6 +1389,7 @@ class Install:
                             require(not retry_session or candidate == retry_session,
                                     "Stopped boot session changed during qualification")
                             identity = candidate
+                            self.log_probed_memory(ssh_log)   # the probed memory plan of this boot: a log line (IMPL-WP8)
                             if root == self.run and self.rollback_plan:
                                 pad_resume.save(folder / "resume.json", {
                                     "sha": esp.sha, "session": identity.session, "epoch": identity.epoch,
@@ -1759,7 +1762,6 @@ class Install:
         esp = read_esp(self.args.esp, self.unit, common)
         require(esp.sha == plan["sha"], "Candidate ESP differs from the verified write")
         self.expected_userland = expected_userland(esp, pad=self.args.pad)
-        self.require_verified_ram(esp, common)
         if esp.window > common.OLD_DARWINBOOT_WINDOW_MAX:   # the installed FD needs darwinboot/0001 for any request above 8 GiB
             self.env["PIANO_BOOT_FD_RAM_WINDOW"] = "1"
         if identity and current == identity:
@@ -1790,15 +1792,17 @@ class Install:
         self.boot_series(esp, rows, matches)
         pad_resume.save(original / "install-complete.json", {"sha": esp.sha})
 
-    def require_verified_ram(self, esp, common):
-        """An ESP of a RAM profile no unit ever verified (8g, 12g: tooling/adt/ram_profiles.py) is written only on purpose:
-        --unverified-ram, and the run log says so. 16g and a window of no profile are as before."""
-        row = common.ram_profiles().get(common.ram_profile_of_window(esp.window))
-        if row is not None and not row.measured:
-            require(self.args.unverified_ram,
-                    f"ESP RAM profile {row.name} was never verified on a real unit: --unverified-ram installs it anyway")
-            self.log(f"RAM profile {row.name}: NOT verified on a real unit (--unverified-ram): DDR run to {row.run_top:#x}, "
-                     f"window {row.window_mib} MiB")
+    def log_probed_memory(self, log):
+        """The post-boot cross-check of the on-demand memory line (IMPL-WP8): the plan DarwinBoot probed on this unit, read
+        from the live /chosen over SSH, logged against the unit's own DDR top. No ESP is built for a RAM SKU any more, so
+        this is a log line, never a gate; an install is never stopped or failed by it."""
+        try:
+            identity = load_module(self.repo / "tooling/persist/installed_boot_identity.py", "piano_boot_identity")
+            result = self.remote("/usr/sbin/ioreg -a -l -p IODeviceTree -r -n chosen -d 1", log)
+            self.log("Probed memory: " + identity.dram_cross_check(identity.probed_dram(identity.chosen_of(result.stdout)),
+                                                                    self.unit.ram_top))
+        except Exception as error:   # noqa: BLE001 - a log line only
+            self.log(f"Probed memory: not read ({type(error).__name__})")
 
     def execute(self):
         self.log(f"Run folder: {self.run}")
@@ -1826,7 +1830,6 @@ class Install:
         common = load_module(self.repo / "tooling/persist/common.py", "piano_esp_common")
         esp = read_esp(self.args.esp.resolve(), self.unit, common)
         self.expected_userland = expected_userland(esp, pad=self.args.pad)
-        self.require_verified_ram(esp, common)
         if esp.window > common.OLD_DARWINBOOT_WINDOW_MAX:   # the installed FD needs darwinboot/0001 for any request above 8 GiB
             self.env["PIANO_BOOT_FD_RAM_WINDOW"] = "1"
         expected = self.args.expect_record
@@ -1981,9 +1984,6 @@ def parse_args():
     parser.add_argument("--expect-record", type=Path, metavar="JSON")
     parser.add_argument("--once-android", action="store_true")
     parser.add_argument("--rollback-on-fail", action="store_true")
-    parser.add_argument("--unverified-ram", action="store_true",
-                        help="install an ESP of the 8g or 12g RAM profile: neither was ever verified on a real unit "
-                             "(tooling/adt/ram_profiles.py); the run log records it")
     args = parser.parse_args()
     if (args.login_secret is None) != (args.input_device is None) or args.input_device == "":
         parser.error("--login-secret FILE and --input-device DEV must be supplied together")
@@ -2000,7 +2000,7 @@ def parse_args():
         or any(not char.isprintable() for char in args.ack_userland_mismatch)
     ):
         parser.error("--ack-userland-mismatch requires --esp and a nonempty single-line reason")
-    if args.rollback and (args.userland or args.expect_record or args.once_android or args.rollback_on_fail or args.unverified_ram
+    if args.rollback and (args.userland or args.expect_record or args.once_android or args.rollback_on_fail
                           or args.boots != 1):
         parser.error("--rollback takes only --pad and the original run folder")
     if args.resume and (args.userland or args.expect_record or args.once_android or args.rollback_on_fail or args.boots != 1):

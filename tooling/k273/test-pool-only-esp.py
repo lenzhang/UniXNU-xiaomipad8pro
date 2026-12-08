@@ -165,8 +165,9 @@ class PoolEsp(unittest.TestCase):
 
     def test_persistence_builder_refuses_a_mismatched_adt(self):
         """An ADT whose window says 12g while its DRAM run and /pram are 16g's (make-piano-adt.py --ram 16g --ram-window
-        0x23fc00000) is refused by build-esp.py before any output: until now --ram 12g and a 12 GB unit's fit check took
-        the window alone, and that ADT's /pram sat above the unit's DDR top."""
+        0x23fc00000) is refused by build-esp.py before any output: taken by its window alone that ADT passed a 12 GB unit's
+        fit check, and its /pram sat above the unit's DDR top. The check is the ADT's whole static line (check_static_line);
+        since IMPL-WP8 the builder takes no --ram and no unit profile."""
         builder = fixtures.bp.build_esp
         ram = common.ram_profiles()
         twelve, sixteen = ram.get('12g'), ram.get('16g')
@@ -183,13 +184,11 @@ class PoolEsp(unittest.TestCase):
             chosen, tk.adt_node([('name', b'pram\0'), ('reg', struct.pack('<QQ', sixteen.pram_base, ram.PRAM_SIZE))])]),
             fixtures.NEW)[0])
         trust.write_bytes(b'fixture trust cache')
-        unit = self.out / 'unit-12gb.json'                 # a 12 GB unit: the window alone would pass its fit check
-        unit.write_text(json.dumps({'ram_profile': '12g', 'ram_run_top': twelve.run_top}))
         fake = SimpleNamespace(K27_ARGS=['native-ufs-root=1'], fast_boot=lambda base, *_: base, deny_exec=lambda base, *_: base,
                                boot_args_module=lambda: SimpleNamespace(check_userland=Mock(), merged=fixtures.ba.merged))
         cmd = ['build-esp.py', '--profile', 'base', '--kc', str(kc), '--adt', str(adt), '--trust', str(trust),
-               '--seed', str(self.out / 'seed.img'), '--out', str(self.out), '--name', 'persist-mixed', '--ram', '12g',
-               '--unit-profile', str(unit), '--esp-hiddsec', str(ESP), '--store-bounds', *map(str, BOUNDS)]
+               '--seed', str(self.out / 'seed.img'), '--out', str(self.out), '--name', 'persist-mixed',
+               '--esp-hiddsec', str(ESP), '--store-bounds', *map(str, BOUNDS)]
         with (patch.object(sys, 'argv', cmd), patch.object(common, 'ram_images', return_value=fake),
               patch.dict('os.environ', PIANO_BOOT_FD_RAM_WINDOW='1'),
               patch.object(common, 'installed_seed', return_value=(None, 'fixture')),

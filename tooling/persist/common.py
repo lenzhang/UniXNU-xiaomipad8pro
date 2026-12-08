@@ -111,36 +111,37 @@ def adt_ram_window(path):
     return None
 
 
-# The RAM SKU table (tooling/adt/ram_profiles.py; REA-12g-ram-profile.md): one row per SKU, the only place its numbers live.
+# The RAM capacities: tooling/adt/fixtures/*.json through tooling/adt/ram_profiles.py. Since the on-demand memory pool
+# (IMPL-WP8) no builder takes a capacity as an input and none names a GPU memory cap: the kext no longer reads
+# piano-gpu-mem-cap-mib (IMPL-WP5 deleted the cap). GPU_CAP_ARG and ram_gpu_cap_args remain only because
+# tooling/bootimg/build-ram-images.py (outside IMPL-WP8's files) still reads them; the function adds no argument.
 GPU_CAP_ARG = 'piano-gpu-mem-cap-mib'
 
 
 def ram_profiles():
-    """tooling/adt/ram_profiles.py as a module (the RAM SKU table)."""
+    """tooling/adt/ram_profiles.py as a module (the capacity fixtures and the DDR-top reader)."""
     return by_path('ram_profiles', DEVICE / 'tooling/adt/ram_profiles.py')
 
 
 def ram_profile_of_window(window):
-    """The RAM profile ('8g', '12g', '16g') whose XNU window is WINDOW bytes, else None (a --ram-window test ADT, or no request).
-    An ESP record carries it as 'ram_profile' only when it is not '16g': the 16g records and images do not change."""
+    """The capacity whose legacy L2 line asks for WINDOW bytes ('8g', '12g', '16g'), else None (the universal ADT's old-FD
+    fallback, a --ram-window test ADT, no request). A statement about a legacy ADT's static line: a 0006 FD's window is
+    the live probe's and is none of them. Never a builder's input."""
     profile = ram_profiles().of_window(window)
     return profile.name if profile else None
 
 
 def ram_record(window):
-    """{'ram_profile': NAME} for a window of a SKU other than 16g, {} otherwise (merged beside a record's 'ram_window')."""
+    """{'ram_profile': NAME} for the window of a legacy line other than 16g, {} otherwise (merged beside a record's
+    'ram_window'): a record of what a legacy ADT carried."""
     name = ram_profile_of_window(window)
     return {'ram_profile': name} if name and name != ram_profiles().DEFAULT else {}
 
 
 def ram_gpu_cap_args(name, given=()):
-    """[piano-gpu-mem-cap-mib=N] for the RAM profile NAME when it is not 16g: its window less the margin the 16 GB release kept
-    outside the cap. [] for 16g or no profile (the kext's own default stays, as in every 16g image), and [] when GIVEN (the
-    argument names of the command line) already names it."""
-    profile = ram_profiles().get(name)
-    if profile is None or name == ram_profiles().DEFAULT or GPU_CAP_ARG in given:
-        return []
-    return [f'{GPU_CAP_ARG}={profile.gpu_cap_mib}']
+    """[]: no builder adds a GPU memory-cap argument, the kext reads none. Kept because tooling/bootimg/build-ram-images.py
+    still calls it; NAME and GIVEN are not read."""
+    return []
 
 
 def fd_ram_window(fd):

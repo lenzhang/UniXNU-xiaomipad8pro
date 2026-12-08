@@ -125,9 +125,11 @@ def make_esp(image, files):
         mtools('mcopy', '-i', str(image), '-s', '-Q', '-m', str(stage / 'EFI'), '::/')
 
 
+# The installed line's loader part, without the compressor pool's pin: vm_compression_limit is a default drop of
+# build-k273-esp.py since IMPL-WP8 (k27 0137 sizes the pool), so a base line of these fixtures carries it no more.
 GENERIC = ('debug=0x14e kt_fixed_zones=120 -no_slto_panic tlto_us=0 -apfs_shared_datavolume offline-apfs-load=1 owner-staged-apps=1 '
            'mac-amfi-launch-permissive=1 union-hide-lower=1 malloc-ranges-off=1 arm64_maxoffset=0x7FFE000000 '
-           'droidvm-timebase-hz=24000000 rootauth=0 vm_compression_limit=1572864 droidvm-tz=UTC pstore-console=0x9cb00000 '
+           'droidvm-timebase-hz=24000000 rootauth=0 droidvm-tz=UTC pstore-console=0x9cb00000 '
            'pstore-console-size=0x700000 native-ufs-root=1')
 DRIVERS = ('piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-usb=2 piano-usb-hid=1 piano-gpu-hang-ms=10000 '
            'piano-keyboard=2 piano-keyboard-gestures=1 piano-backlight=2 piano-backlight-keys=1 piano-touch=2 piano-power=2 '

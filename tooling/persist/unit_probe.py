@@ -215,9 +215,10 @@ def normalize_dram(spec):
     gib = total / GIB
     nominal = min(RAM_CLASSES_GIB, key=lambda r: abs(r - gib))
     class_gib = nominal if abs(nominal - gib) <= RAM_TOLERANCE_GIB else None
-    # The RAM SKU of the unit (tooling/adt/ram_profiles.py): the end of the range that holds the hole-free run's base is the
-    # DDR top, and the table's row with that top is the profile every image of the unit is built for (make-piano-adt.py --ram,
-    # build-esp.py --ram). The banks' own class is a cross-check of it. None and an issue when no row describes the top.
+    # The capacity of the unit (tooling/adt/ram_profiles.py over tooling/adt/fixtures/*.json): the end of the range that holds
+    # the hole-free run's base is the DDR top, and the fixture with that top names the capacity. A unit fact for the run log and
+    # the post-boot cross-check (IMPL-WP8), never a builder's input: no image is built per capacity. The banks' own class is a
+    # cross-check of it. None and an issue when no fixture describes the top.
     ram = common.ram_profiles()
     run_top = ram.run_top_of(banks)
     ram_profile, ram_how, ram_problems = ram.detect(run_top, class_gib=class_gib)

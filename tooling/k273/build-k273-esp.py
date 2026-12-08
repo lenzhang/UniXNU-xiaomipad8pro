@@ -62,9 +62,6 @@ import firmware  # noqa: E402
 spec = importlib.util.spec_from_file_location('boot_args', D / 'tooling/adt/boot_args.py')
 boot_args = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(boot_args)
-spec = importlib.util.spec_from_file_location('adt_extra_ram', D / 'tooling/adt/adt_extra_ram.py')
-adt_extra_ram = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(adt_extra_ram)
 spec = importlib.util.spec_from_file_location('build_esp', D / 'tooling/persist/build-esp.py')
 build_esp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build_esp)
@@ -259,9 +256,6 @@ def main():
     p.add_argument('--split', action='store_true', help='move the piano-* arguments into the ADT (k27 0066) even when the line fits')
     p.add_argument('--diag-reset-after', type=int, default=240, metavar='SECS',
                    help='the -diag entry\'s reset (included when its loader line fits the selected layout)')
-    p.add_argument('--extra-ram', action='store_true',
-                   help='the entry\'s ADT must carry the zeroed 384-byte /chosen/piano-extra-ram placeholder '
-                        '(tooling/adt/make-piano-adt.py --extra-ram); refused otherwise; recorded as extra_ram. Without it nothing changes.')
     p.add_argument('--firmware-dir', type=Path, metavar='DIR',
                    help='pinned firmware the base lacks, added from DIR/<pin path> (out/firmware\'s layout), size and SHA-256 '
                         'checked against the pin (a private pin\'s hash checked, never shown or recorded)')
@@ -384,9 +378,9 @@ def build(a, base_json, base, base_img, image):
         recorded_window = (base.get('k273') or {}).get('ram_window') or base.get('ram_window')
         if recorded_window and window != recorded_window:
             raise SystemExit(f'{a.entry}\'s ADT asks for {window} bytes of RAM window, its record {recorded_window}')
-        # The RAM SKU is read from the ADT's WHOLE geometry (build_esp.ram_profile_of: the window's row only once the DRAM run
-        # and /pram are that row's), never from the window alone: a 12g window over the 16 GB run must not draw 12g's GPU cap.
-        entry_ram = build_esp.ram_profile_of(adt)
+        # The ADT's static line is checked as a whole (build_esp.check_static_line: the window's legacy line only once the DRAM
+        # run and /pram are that line's too). Which capacity it names is a fact of the ADT, never an edit of this build (IMPL-WP8).
+        build_esp.check_static_line(adt)
         if common.adt_addon_slot(adt):
             raise SystemExit(f'{a.entry}\'s ADT has the GpuAddon slot of a RAM test image')
         seed = common.seed_info(seed_file)
@@ -440,13 +434,12 @@ def build(a, base_json, base, base_img, image):
                     cls in {'A', 'E', 'P', 'V'} and value == expected and expected != '-'
                     for cls, expected in rows):
                 a.drop_arg.append(name)
-        a.drop_arg = sorted(set(a.drop_arg))
+        # The compressor pool's pin leaves every entry (IMPL-WP8): k27 0137 sizes the pool from the memory the kernel
+        # manages when no vm_compression_limit argument is present, so one line serves every capacity. A --arg
+        # vm_compression_limit=N still pins it (an edit replaces the dropped occurrence).
+        a.drop_arg = sorted(set(a.drop_arg) | {'vm_compression_limit'})
         edits = list(a.arg)
-        # A RAM SKU other than 16g (the entry ADT's whole geometry: tooling/adt/ram_profiles.py) gets its piano-gpu-mem-cap-mib unless the
-        # base's line or an edit names one; a 16g ESP is what it always was.
-        if entry_ram not in (None, common.ram_profiles().DEFAULT) and not any(
-                name_of(x) == common.GPU_CAP_ARG for x in line.split() + edits):
-            edits += common.ram_gpu_cap_args(entry_ram)
+        # No GPU memory-cap argument is added: the kext reads none since the on-demand pool (IMPL-WP5, IMPL-WP8).
         requested_pool = common.pool_only_args(edits) or (common.pool_only_args(base_args) and
                          'native-ufs-pool-only' not in a.drop_arg and 'native-ufs-pool-only=0' not in edits)
         if a.seed and not requested_pool:
@@ -528,15 +521,6 @@ def build(a, base_json, base, base_img, image):
         # args governance 2026-12-01: the build time as the ADT's RTC-invalid clock floor (/chosen/piano-clock-floor,
         # k27 0060 reads it when the PMIC RTC gives no date; no droidvm-utc on the line any more)
         adt.write_bytes(boot_args.with_clock_floor(adt.read_bytes(), clock_floor))
-        if a.extra_ram:
-            # the placeholder is the ADT's, not ours to add here: refuse a stale ADT instead of a boot that finds no handoff
-            try:
-                placeholder = adt_extra_ram.extra_ram_property(adt.read_bytes())
-            except ValueError as error:
-                raise SystemExit(f'--extra-ram: {a.entry}\'s ADT is malformed ({error})')
-            if placeholder != bytes(adt_extra_ram.BYTES):
-                raise SystemExit(f'--extra-ram: {a.entry}\'s ADT has no zeroed {adt_extra_ram.BYTES}-byte /chosen/'
-                                 f'{adt_extra_ram.NAME} placeholder (generate it with make-piano-adt.py --extra-ram)')
 
         # -- firmware the 27.3 collection pins; other non-payload files stay; the 27.0.1 payload goes --------------------------
         # non-payload files only: the payload is staged above (with --kc/--adt/--trust/--seed and the ADT tail) and must not be
@@ -680,7 +664,7 @@ def build(a, base_json, base, base_img, image):
                 'args': prev_entry['args'],
             }
             boot_args.check_userland({'macos-rollback': rb_entry['args']}, rb_adt.read_bytes(), rb_kc, seed=None, live=True)
-            build_esp.ram_profile_of(rb_adt)   # the rollback ADT's whole geometry is checked like the entry's
+            build_esp.check_static_line(rb_adt)   # the rollback ADT's whole static line is checked like the entry's
             rb_meta = {
                 'from_esp': prev['image'],
                 'from_sha256': prev['sha256'],
@@ -921,7 +905,6 @@ def build(a, base_json, base, base_img, image):
         'fat': {k: v for k, v in new.items() if k not in ('files', 'problems')},
         'files': {n: 'private' if n in private_paths else v for n, v in want.items()},
         'unixnu_toml': new_text,
-        **({'extra_ram': True} if a.extra_ram else {}),
         **({'rollback': rb_meta} if rb_meta is not None else {}),
         **({'maintenance': maint_meta} if maint_meta is not None else {}),
         **({'ubuntu': {'entry_id': 'ubuntu', 'files': ubuntu_paths}} if ubuntu is not None else {}),

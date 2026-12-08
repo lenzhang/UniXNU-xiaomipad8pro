@@ -170,7 +170,11 @@ CHARGING = {
         # the collection's PianoPower must have the steps (a 2026-11-11 one would take the Rp current at once): its boot argument
         'kc_marker': b'piano-power-rp-max'},
 }
-DROPPED = ('piano-reset-after', 'piano-reset-to', 'data-persist', 'droidvm-utc')
+# Set here (the store's), or left to the ADT (the clock floor, k27 0060). vm_compression_limit: the compressor pool's 6 GiB pin
+# leaves the line on the on-demand pool (IMPL-WP8). k27 0137 sizes the pool from the memory the kernel manages when no such
+# argument is present (6144/13308 of it, at least 2 GiB: the same 6 GiB on the 16 GB unit's 13308 MiB), so one line serves every
+# capacity; an explicit --arg vm_compression_limit=N still pins it.
+DROPPED = ('piano-reset-after', 'piano-reset-to', 'data-persist', 'droidvm-utc', 'vm_compression_limit')
 # Set only by their own options (--replace-data, --flatten-data; data-persist is always 2 here), so the intent is explicit and recorded.
 STORE_ARGS = ('data-persist', 'data-store-replace', 'data-store-flatten')
 # k27 0063's arguments (piano-boot-guard, -exec, -ping, -cpus, -test): never on the fastboot entry.
@@ -282,11 +286,7 @@ def resolve_inputs(a, profile):
             inputs[n] = base[n]
         else:
             inputs[n] = (Path(given) if given is not None else a.source / value).resolve()
-    # --ram NAME without --adt: the SKU's own ADT (build-native-image.sh's PIANO_RAM_PROFILE output); 16g is the profile's.
-    if getattr(a, 'ram', None) is not None and getattr(a, 'adt', None) is None:
-        row = common.ram_profiles().get(a.ram)
-        inputs['adt'] = ((a.source / f'out/adt/piano-k27-{a.ram}.adt').resolve() if row.run != 0x340000000
-                         else a.source / profile['adt'])
+    # No RAM profile input (IMPL-WP8): the ADT is the one the profile or --adt names, the universal ADT on every capacity.
     layer = None
     if a.layer:
         if a.trust is not None and str(a.trust) != BASE:
@@ -415,9 +415,6 @@ def args_of(a, profile, utc, *, legacy=False):
     charging = [x for x in charging if x.split('=', 1)[0] not in given]   # --arg NAME=VALUE replaces the same NAME
     own = [x for x in profile['args'] if x.split('=', 1)[0] not in given]   # the profile's too (e.g. --arg piano-touch=0)
     extra = own + charging + a.arg + rtc_args(a.rtc_offset) + ([f'{GUARD_PREFIX}={guard}'] if guard else [])
-    # An ESP of a RAM SKU other than 16g carries that SKU's GPU memory cap (main sets a.ram_profile; tooling/adt/ram_profiles.py);
-    # a --arg naming it wins, and 16g is as before.
-    extra += common.ram_gpu_cap_args(getattr(a, 'ram_profile', None), given)
     names = {x.split('=', 1)[0] for x in extra}
     if names & set(STORE_ARGS):
         raise SystemExit(f'--arg {", ".join(sorted(names & set(STORE_ARGS)))}: the Data store arguments come from --replace-data / '
@@ -459,44 +456,17 @@ def args_of(a, profile, utc, *, legacy=False):
     return lines
 
 
-def ram_profile_of(adt):
-    """The RAM SKU of an ADT (tooling/adt/ram_profiles.py): the row its WINDOW names, taken only after the ADT's WHOLE
-    geometry is checked against it (ram_profiles.window_profile: /chosen dram-base/dram-size and /pram must be that row's
-    too). An ADT made with `--ram 16g --ram-window 0x23fc00000` asks for 12g's window over the 16 GB run and /pram: by its
-    window alone it passed --ram 12g and a 12 GB unit's fit check with its /pram above that unit's DDR top. None for a
-    window of no row (a --ram-window test ADT, no request). ADT is a path."""
+def check_static_line(adt):
+    """The ADT's static line must be one a boot can use as it is (tooling/adt/ram_profiles.py window_profile): the window's legacy
+    line only once /chosen dram-base/dram-size and /pram are that line's too. An ADT made with `--ram 16g --ram-window 0x23fc00000`
+    asks for 12g's window over the 16 GB run and /pram: with an FD before firmware/patches/darwinboot/0006 its /pram would lie
+    above a 12 GB unit's DDR top. A 0006 FD probes the live unit and replaces all of it. Returns the line's capacity or None
+    (the universal ADT, a --ram-window test ADT): a fact about the ADT, never an input of this build. ADT is a path."""
     try:
         row = common.ram_profiles().window_profile(common.adt_ram_window(adt), Path(adt).read_bytes())
     except ValueError as exc:
         raise SystemExit(f'{adt}: {exc}') from None
     return row.name if row else None
-
-
-def check_unit_profile(path, ram):
-    """--unit-profile: the unit's RAM fact (ram_profile and ram_run_top: tooling/adt/ram_profiles.py --out, or a unit_probe.py
-    profile). The ESP's SKU must fit the unit's own DDR run top. A unit whose top was never read takes no SKU but 16g, what every
-    image was until now (a loud note, as no image was ever checked against a unit); no SKU at all (a --ram-window test ADT) is
-    not held against the unit."""
-    try:
-        fact = json.loads(Path(path).read_text())
-    except (OSError, ValueError) as exc:
-        raise SystemExit(f'--unit-profile {path}: not a JSON unit profile ({exc})') from None
-    top, unit = fact.get('ram_run_top'), fact.get('ram_profile')
-    if ram is None:
-        return
-    row = common.ram_profiles().get(ram)
-    if top is None:
-        if ram != common.ram_profiles().DEFAULT:
-            raise SystemExit(f'--unit-profile {path}: the unit\'s DDR top was never read, so no {ram} ESP can be checked against it: '
-                             'read it (tooling/adt/ram_profiles.py --dt-reg, on Android without root); 16g is the only SKU built '
-                             'without it')
-        loud(f'--unit-profile {path}: the unit\'s DDR top is unknown: this 16g ESP is not checked against the unit (no image ever was)')
-    elif not row.fits(top):
-        raise SystemExit(f'--unit-profile {path}: RAM profile {ram} needs a DDR run to {row.run_top:#x}, the unit\'s ends at {top:#x} '
-                         f'({unit or "no profile"}): build the ESP for that unit'
-                         + (f' (--ram {unit})' if unit and unit != ram else ' (no RAM profile has that top)'))
-    elif unit and unit != ram:
-        loud(f'--unit-profile {path}: the unit is {unit}, this ESP is {ram}: it fits (the window is inside the unit\'s run)')
 
 
 def fit_entry_args(lines, adt, kc):
@@ -637,15 +607,6 @@ def main():
     p.add_argument('--arg', action='append', default=[], help='one more kernel argument NAME=VALUE (replaces the same NAME)')
     p.add_argument('--drop-arg', action='append', default=[], metavar='NAME',
                    help='leave one of the RAM images\' base arguments out (e.g. native-ufs-diagnostics, when the lines run long)')
-    p.add_argument('--ram', choices=('8g', '12g', '16g'),
-                   help='the RAM SKU of the unit (tooling/adt/ram_profiles.py): the SKU\'s ADT is the input ADT unless --adt is given '
-                        '(out/adt/piano-k27-12g.adt, made by PIANO_RAM_PROFILE=12g tooling/k27/build-native-image.sh), a given one must '
-                        'be that SKU\'s, and the entries get that SKU\'s piano-gpu-mem-cap-mib unless --arg names it. Default: the SKU of '
-                        'the input ADT\'s own window. 8g and 12g are not verified on a real unit')
-    p.add_argument('--unit-profile', type=Path, metavar='JSON',
-                   help='the unit\'s RAM fact (tooling/adt/ram_profiles.py --dt-reg ... --out, or a unit_probe.py profile): with it an '
-                        'ESP of a SKU the unit\'s DDR run does not hold is refused, and so is an 8g/12g ESP for a unit whose DDR top '
-                        'was never read')
     p.add_argument('--esp-hiddsec', type=common.esp_hiddsec, default=common.ESP_FIRST, metavar='LBA')
     p.add_argument('--esp-blocks', type=int, default=common.ESP_BLOCKS, metavar='BLOCKS',
                    help='the ESP size in 4096-byte blocks (pad1: %d = 1 GiB; pad2\'s triple-os ESP: %d = 2 GiB, layout_pad2)'
@@ -753,9 +714,8 @@ def main():
         # The ESP is booted by the installed boot_a's FD, not by this checkout's: until that FD has firmware/patches/darwinboot/0001
         # (and PIANO_BOOT_FD_RAM_WINDOW=1 says so), an ADT asking for more than 8 GiB would not boot.
         window = common.adt_ram_window(adt)
-        sku = common.ram_profile_of_window(window)
         if window is not None and window > common.OLD_DARWINBOOT_WINDOW_MAX and os.environ.get('PIANO_BOOT_FD_RAM_WINDOW') != '1':
-            raise SystemExit(f'{adt} asks for a {window >> 20} MiB RAM window' + (f' (RAM profile {sku})' if sku not in (None, '16g') else '') +
+            raise SystemExit(f'{adt} asks for a {window >> 20} MiB RAM window'
                              '; the installed boot_a\'s DarwinBoot takes at most 8192 MiB '
                              'unless its FD was built with firmware/patches/darwinboot/0001 (then PIANO_BOOT_FD_RAM_WINDOW=1). Else make '
                              'the ESP\'s ADT with tooling/adt/make-piano-adt.py --ram-window 0x200000000')
@@ -765,21 +725,11 @@ def main():
     prev = None
     if a.prev_kc:
         prev = {'kc': a.prev_kc.resolve(), 'adt': (a.prev_adt or inputs['adt']).resolve(), 'trust': (a.prev_trust or inputs['trust']).resolve()}
-    # The RAM SKU of this ESP (tooling/adt/ram_profiles.py). --ram names it and the input ADT must be that SKU's; without --ram it is
-    # the SKU of the input ADT's own window (16g: the default, and nothing changes) — read from the ADT's whole geometry, never
-    # the window alone (ram_profile_of). A previous collection's ADT is the same SKU's.
-    # With --unit-profile the SKU must fit the unit's own DDR run top (refused otherwise, never guessed).
-    ram = ram_profile_of(inputs['adt'])
-    if a.ram is not None and ram != a.ram:
-        whose = f'RAM profile {ram}' if ram else 'no RAM profile'
-        raise SystemExit(f'--ram {a.ram}: {inputs["adt"]} asks for a {common.adt_ram_window(inputs["adt"]) >> 20} MiB RAM window, '
-                         f'{whose}\'s: build the ADT with PIANO_RAM_PROFILE={a.ram} tooling/k27/build-native-image.sh, or give '
-                         'that SKU\'s ADT with --adt')
-    if prev and ram_profile_of(prev['adt']) != ram:
-        raise SystemExit(f'--prev-adt {prev["adt"]}: another RAM SKU than {inputs["adt"]} ({ram or "no profile"}): one ESP, one SKU')
-    if a.unit_profile:
-        check_unit_profile(a.unit_profile, ram)
-    a.ram_profile = ram   # args_of: the SKU's piano-gpu-mem-cap-mib
+    # Each ADT's static line is checked as a whole (check_static_line: a window over another capacity's DRAM run or /pram is
+    # refused). Which capacity a legacy line names is a fact of that ADT, never an input of this build: no --ram and no unit
+    # profile (IMPL-WP8). A 0006 FD probes the unit at boot and replaces the static values; an older FD uses them as they are.
+    for adt in {inputs['adt'], (a.prev_adt or inputs['adt']).resolve()}:
+        check_static_line(adt)
     fw_dir = (a.firmware_dir or a.source / 'out/firmware').resolve()
     fw_pins, fw_found, fw_problems = esp_firmware(a, inputs['kc'], prev['kc'] if prev else None, fw_dir)
     fw_private = {f'{firmware.ESP_DIR}/{pin["path"]}' for pin in fw_pins if pin['private']}
@@ -883,7 +833,7 @@ def main():
             'utc': a.utc, 'rtc_offset': a.rtc_offset, 'kc_has_rtc_calendar': kc_rtc, 'boot_guard': guard, 'charging': level,
             'kc_has_boot_guard': kc_guard, 'cmdlines': lines,
             # XNU's RAM window the ADT asks for: maint-session.py writes the ESP only onto a boot_a whose DarwinBoot takes it.
-            # ram_profile (a SKU other than 16g only: tooling/adt/ram_profiles.py) rides beside it.
+            # ram_profile rides beside it for a legacy line other than 16g: a record of what the ADT carries.
             'ram_window': common.adt_ram_window(inputs['adt']), **common.ram_record(common.adt_ram_window(inputs['adt'])),
             'inputs': {n: {'path': str(path), 'sha256': common.sha(path)} for n, path in inputs.items()},
             'previous': {n: {'path': str(path), 'sha256': common.sha(path)} for n, path in prev.items()} if prev else None,
