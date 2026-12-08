@@ -8,12 +8,18 @@ from pathlib import Path
 GRADER = Path(__file__).resolve().parents[1] / "m120c-grade-clkread.py"
 
 
-def sample(serial, x, corner=320, mdp=575_000_000, mode=144):
+def sample(serial, x, corner=320, mdp=None, mode=144, pll=None):
+    # PianoDpu owns the MDP core clock: 120 Hz reads the inherited 532 MHz (PLL0 1596 MHz, no PLL store) and 144 Hz the
+    # 575 MHz OPP (PLL0 1725 MHz), the PLL locked at both.
+    if mdp is None:
+        mdp = 575_000_000 if mode == 144 else 532_000_000
+    if pll is None:
+        pll = 1_725_000_000 if mode == 144 else 1_596_000_000
     rows = [
         f"snapshot {serial} at {serial * 200000} us:",
         f"mode: live {mode} Hz (both links)",
         f"clkread_mdp status=ok hz={mdp}",
-        "clkread_pll0 status=ok hz=1725000000",
+        f"clkread_pll0 status=ok hz={pll}",
         "clkread_cesta status=ok enabled=1",
         "clkread_rpmh voter=apps-drv2 aggregate=unavailable",
     ]
@@ -67,6 +73,23 @@ class ClkreadGradeTest(unittest.TestCase):
     def test_rejects_wrong_mode(self):
         result = self.grade(["arm", "120"], [sample(1, 2128), sample(2, 2128)], 1)
         self.assertEqual(result["CLKREAD_MODE"], "FAIL")
+
+    def test_mdp_ownership(self):
+        control = [sample(1, 2128, mode=120), sample(2, 2128, mode=120)]
+        treatment = [sample(1, 2554), sample(2, 2554)]
+        self.assertEqual(self.grade(["arm", "120"], control, 0)["CLKREAD_MDP"], "PASS")
+        self.assertEqual(self.grade(["compare"], control + treatment, 0)["CLKREAD_MDP_120_144"], "PASS")
+        # A 120 boot that ran the OPP step (PLL 1725 MHz) is not the inherited clock: ownership failed.
+        opp = [sample(1, 2128, mode=120, mdp=575_000_000, pll=1_725_000_000),
+               sample(2, 2128, mode=120, mdp=575_000_000, pll=1_725_000_000)]
+        self.assertEqual(self.grade(["arm", "120"], opp, 1)["CLKREAD_MDP"], "FAIL")
+        # An unlocked PLL0 fails the grade at 144 and in the A/B pair.
+        unlocked = [treatment[0], treatment[1].replace("clkread_pll0 status=ok", "clkread_pll0 status=not-running")]
+        self.assertEqual(self.grade(["arm", "144"], unlocked, 1)["CLKREAD_MDP"], "FAIL")
+        self.assertEqual(self.grade(["compare"], control + unlocked, 1)["CLKREAD_MDP_120_144"], "FAIL")
+        # The 144 side's PLL must run at 1725 MHz.
+        wrongPll = [sample(1, 2554), sample(2, 2554, pll=1_596_000_000)]
+        self.assertEqual(self.grade(["arm", "144"], wrongPll, 1)["CLKREAD_MDP"], "FAIL")
 
     def test_opp_tolerance_boundaries(self):
         start = sample(1, 2554)

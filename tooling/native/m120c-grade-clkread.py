@@ -11,6 +11,11 @@ BCMS = ("MM0", "SH0", "ACV", "MC0")
 ARCS = ("mmcx.lvl", "mxc.lvl")
 OPP_HZ = 575_000_000
 OPP_TOLERANCE_HZ = 1_000
+# PianoDpu owns the MDP core clock (package/PianoDpu/DpuMdpClock.h): 144 Hz runs on the OPP through PLL0 at 1725 MHz over the
+# RCG's divide-by-3, and 120 Hz keeps the inherited 532 MHz (PLL0 1596 MHz, no PLL store) — the PLL must be locked at both.
+INHERITED_HZ = 532_000_000
+INHERITED_PLL_HZ = 1_596_000_000
+HIGH_PLL_HZ = 1_725_000_000
 
 
 @dataclass(frozen=True)
@@ -136,10 +141,13 @@ def arm(hz, before, after):
     samples = (before, after)
     valid = grade("CLKREAD_FRESH", fresh(*samples), before.error or after.error or f"{before.stamp} -> {after.stamp}")
     valid &= grade("CLKREAD_MODE", before.mode == after.mode == hz, f"snapshot mode {before.mode} -> {after.mode} expected={hz}")
+    mdp_expect, pll_expect = (OPP_HZ, HIGH_PLL_HZ) if hz == 144 else (INHERITED_HZ, INHERITED_PLL_HZ)
     mdp = [snap.number("clkread_mdp", "hz") for snap in samples]
     pll = [snap.number("clkread_pll0", "hz") for snap in samples]
-    clock_ok = all(rate is not None and abs(rate - OPP_HZ) <= OPP_TOLERANCE_HZ for rate in mdp)
-    valid &= grade("CLKREAD_MDP", clock_ok and all(rate is not None and rate > 0 for rate in pll), f"mdp_hz={mdp} pll0_hz={pll}")
+    clock_ok = (all(rate is not None and abs(rate - mdp_expect) <= OPP_TOLERANCE_HZ for rate in mdp) and
+                all(rate is not None and abs(rate - pll_expect) <= OPP_TOLERANCE_HZ for rate in pll) and
+                all(snap.ok("clkread_pll0") for snap in samples))
+    valid &= grade("CLKREAD_MDP", clock_ok, f"mdp_hz={mdp} pll0_hz={pll} expected={mdp_expect}/{pll_expect}")
     mm0 = [live_mm0(snap) for snap in samples]
     mm0_ok = all(matches_144(vote) for vote in mm0) if hz == 144 else all(mm0)
     valid &= grade("CLKREAD_MM0", mm0_ok, f"apps-drv2 {hz}Hz {mm0}")
@@ -162,9 +170,15 @@ def compare(control, treatment):
     mm0 = [(live_mm0(low), live_mm0(high)) for low, high in zip(control, treatment)]
     ab_raised = all(low and matches_144(high) and low.identity == high.identity and high.x > low.x for low, high in mm0)
     valid &= grade("CLKREAD_MM0_AB_RAISED", ab_raised, f"apps-drv2 120->144 {mm0}")
+    # The 120 side must show the inherited clock (no PLL step at 120) and the 144 side the OPP, both with PLL0 locked.
     mdp = [(low.number("clkread_mdp", "hz"), high.number("clkread_mdp", "hz")) for low, high in zip(control, treatment)]
-    clock_ok = all(None not in pair and all(abs(rate - OPP_HZ) <= OPP_TOLERANCE_HZ for rate in pair) for pair in mdp)
-    valid &= grade("CLKREAD_MDP_120_144", clock_ok, f"120->144 mdp_hz={mdp}")
+    pll = [(low.number("clkread_pll0", "hz"), high.number("clkread_pll0", "hz")) for low, high in zip(control, treatment)]
+    clock_ok = all(rate is not None and abs(rate - (INHERITED_HZ if i == 0 else OPP_HZ)) <= OPP_TOLERANCE_HZ
+                   for pair in mdp for i, rate in enumerate(pair))
+    clock_ok = clock_ok and all(rate is not None and abs(rate - (INHERITED_PLL_HZ if i == 0 else HIGH_PLL_HZ)) <= OPP_TOLERANCE_HZ
+                                for pair in pll for i, rate in enumerate(pair))
+    clock_ok = clock_ok and all(snap.ok("clkread_pll0") for snap in (*control, *treatment))
+    valid &= grade("CLKREAD_MDP_120_144", clock_ok, f"120->144 mdp_hz={mdp} pll0_hz={pll}")
     for name in ARCS:
         levels = [(low.arc(name), high.arc(name)) for low, high in zip(control, treatment)]
         addresses_match = all(low.ok(name).get("addr") == high.ok(name).get("addr") for low, high in zip(control, treatment))
