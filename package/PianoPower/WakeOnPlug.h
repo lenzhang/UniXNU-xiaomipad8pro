@@ -41,7 +41,8 @@ inline const char *wopEdgeName(int e)
 
 // The connector plan's own attach edge from its bytes: a fresh committed sample (valid), connected, and the power direction
 // known with us the consumer (power 2): external power attached. A provider edge (power 1, our own sourced VBUS) and an
-// unknown direction (power 0) are not plugs of external power.
+// unknown direction (power 0) are not plugs of external power. A source already attached at the sleep handover is remembered by
+// the caller: its attach edge after a wake resync is not a new plug; a real detach clears that memory.
 inline bool wopPlanConsumer(uint32_t valid, uint32_t connected, uint32_t power)
 {
   return valid != 0 && connected != 0 && power == 2u;
@@ -54,6 +55,7 @@ inline const char *wopDecide(const WopInput &in, WopState *st)
   if (!in.gate || in.edge == kWopEdgeNone || !in.awake) return nullptr;   // asleep or no edge: nothing to do
   if (in.display != 1) return nullptr;                                    // lit or unknown: nothing to light
   if (in.lid == 0) return nullptr;                                        // the cover is closed: must not wake
+  if (in.attachedBeforeSleep) return nullptr;                             // a wake resync, not a detach -> attach
   if (st->lastMs && in.nowMs >= st->lastMs && in.nowMs - st->lastMs < kWopMinMs) return nullptr;
   st->lastMs = in.nowMs;
   return in.edge == kWopEdgeSource ? "a source attached on the charge link, the display dark"

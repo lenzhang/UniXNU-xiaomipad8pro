@@ -4,7 +4,8 @@
 // open and unknown do), the 10 s bound (a flapping cable: one request per 10 s at most, the boundary exact, a clock that went
 // backwards counts as elapsed, a no leaves the rate-limit state untouched), the connector plan's consumer edge (power known
 // as ours-the-consumer only: a provider edge and an unknown direction never make the edge), and both edges of one physical
-// plug leaving a single request.
+// plug leaving a single request. A source attached before sleep does not wake again when the charge link or connector plan
+// re-reports it after a wake resync; a source unplugged before sleep and attached after the wake still does.
 #include <cstdio>
 #include <string>
 #include "WakeOnPlug.h"

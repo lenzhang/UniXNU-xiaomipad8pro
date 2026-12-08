@@ -913,6 +913,7 @@ class PianoPower : public IOService {
   // IOPMrootDomain::requestUserActive - the API macOS itself uses (powerd's user active; the display lights).
   pianopower::WopState fWop;
   bool fWopPlanConsumer = false;    // the last pass's connector plan: connected as a power consumer
+  bool fWopAttachedBeforeSleep = false;  // external power at the sleep handover; a real detach clears it
   bool fWopDisplayLogged = false;   // the no-dark-word log, once
   void wakeOnPlug(uint64_t now, int edge);
   void logPolicy(const LinkOutcome &o, uint64_t now);
@@ -4206,13 +4207,18 @@ void PianoPower::wakeOnPlug(uint64_t now, int edge)
   in.edge = edge;
   in.awake = !(fHandover.snapshot() & 1u) && !fSleepReports.quiet && !fShutdownSeen &&
              __atomic_load_n(&fShutdownAsk, __ATOMIC_ACQUIRE) == 0;   // asleep: the wake mask of piano-sleep-wake bit 4 does it
+  in.attachedBeforeSleep = fWopAttachedBeforeSleep;
   pianodark::Block *blk = fDark.block();
   in.display = blk && pianodark::valid(blk) ? (pianodark::load(blk->dark) ? 1 : 0) : -1;
   in.lid = coverHall();
   in.nowMs = now;
   const char *why = pianopower::wopDecide(in, &fWop);
   if (!why) {
-    if (in.gate && edge != pianopower::kWopEdgeNone && in.awake && !blk && !fWopDisplayLogged) {
+    if (in.gate && edge != pianopower::kWopEdgeNone && in.awake && in.display == 1 && in.lid != 0 &&
+        in.attachedBeforeSleep) {
+      note("wake-on-plug: display wake suppressed (%s after wake; the source was already attached before sleep)",
+           pianopower::wopEdgeName(edge));
+    } else if (in.gate && edge != pianopower::kWopEdgeNone && in.awake && !blk && !fWopDisplayLogged) {
       fWopDisplayLogged = true;
       note("wake-on-plug: no dark-idle block from NativeGopDisplay: the display state is unknown, so an attach does not wake");
     }
@@ -4233,10 +4239,13 @@ void PianoPower::stepPolicy(uint64_t now)
   const uint32_t sleepRequest = fHandover.snapshot();
   const bool downAsk = __atomic_load_n(&fShutdownAsk, __ATOMIC_ACQUIRE) != 0;
   if (fHandover.update(sleepRequest, now)) {
-    if (fHandover.active())
+    if (fHandover.active()) {
+      // A wake resync makes ChargePolicy and the connector plan report the still-attached source as a fresh attach.
+      // Remember the physical attachment instead; only a real detach below makes a later attach a plug again.
+      fWopAttachedBeforeSleep = fLink.st.attached != 0 || fWopPlanConsumer;
       note("policy: system sleep: handing the charger over (the class's 5 V limits%s), at most 2 s",
            fLink.cfg.limit ? ", charging stopped for the sleep below the limit" : "");
-    else note("policy: awake again (wake %u)", sleepRequest >> 1);
+    } else note("policy: awake again (wake %u)", sleepRequest >> 1);
   }
   if (downAsk && !fShutdownSeen) {
     fShutdownSeen = true;
@@ -4332,6 +4341,7 @@ void PianoPower::stepPolicy(uint64_t now)
   LinkOutcome o;
   if (reachable) fLink.step(fMca, v, o);
   else o.handoverReady = !fLink.st.disabled && !fLink.st.pending && !(fLink.cfg.writes && fLink.cfg.limit);
+  if (fLink.in.physical_detach || (o.events & PIANO_CHG_EV_DETACH)) fWopAttachedBeforeSleep = false;
   if (o.events & PIANO_CHG_EV_ATTACH) wakeOnPlug(now, pianopower::kWopEdgeSource);   // owner UX 12-01: the source attach edge (WakeOnPlug.h)
   // chg-events (2026-12-01): the pump session evaluates on the attach/detach edge, not on its next idle tick. serviceCp's
   // sessionDue samples runCpSession every 1000 ms while idle (its own nextMs re-arm), so the pump start, and the prompt stop
@@ -4488,6 +4498,8 @@ void PianoPower::run()
     PianoUsbcPlan wopPlan;
     piano_usbc_plan(&wopPlan);
     const bool wopConsumer = pianopower::wopPlanConsumer(wopPlan.valid, wopPlan.connected, wopPlan.power);
+    // An invalid/resyncing plan is not a detach. A fresh committed disconnected plan is, and arms the next real attach.
+    if (wopPlan.valid && !wopPlan.connected) fWopAttachedBeforeSleep = false;
     if (wopConsumer && !fWopPlanConsumer) wakeOnPlug(now, pianopower::kWopEdgePlan);
     fWopPlanConsumer = wopConsumer;
     // Between the sleep handover's acknowledgement and the wake: no report (the gauges' I2C idle, docs/power.md 4); after the wake
