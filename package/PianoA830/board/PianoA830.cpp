@@ -2772,8 +2772,6 @@ void run(void *, wait_result_t)
 // native_adreno_fences() (NativeAdrenoPublish.cpp): kIOReturnSuccess with both, kIOReturnNotReady before S9 or after a device loss.
 // Lock-free, any thread context.
 extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
-// Unified memory WP5: the synchronous reclaim pass behind callPlatformFunction("piano-gpu-reclaim-memory") (NativeAdrenoPublish.cpp).
-extern "C" IOReturn native_adreno_reclaim_memory(void);
 extern "C" bool native_adreno_display_fence(pianodisplay::Fence *);
 struct PianoDpuDirectRequest;
 extern "C" bool native_adreno_display_lease(PianoDpuDirectRequest *);
@@ -3151,10 +3149,6 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
   }
   if (functionName && functionName->isEqualTo("piano-gpu-boost"))
     return gpuBoost(uintptr_t(param1), uintptr_t(param2), uintptr_t(param4));
-  // Unified memory WP5 (DESIGN-unified-memory.md 1.4 "Failure at open"): another driver that could not allocate calls this before its
-  // one retry (PianoVideo's session arena). One synchronous reclaim pass in the GPU's order; thread context.
-  if (functionName && functionName->isEqualTo("piano-gpu-reclaim-memory"))
-    return native_adreno_reclaim_memory();
   // piano-dark-idle (PianoPowerContract.h pianopower::DarkIdle::scanoutRaise): PianoDpu before a faster scan-out, param1 = Hz. The host
   // DDR vote raised now when it sits below that scan-out's floor (a dark floor); thread context.
   if (functionName && functionName->isEqualTo(pianopower::kGpuScanoutFunction))

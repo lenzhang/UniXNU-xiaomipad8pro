@@ -68,12 +68,14 @@ KNOWN = {
     # UniXNU-piano (2026-11-23, GPU-PAGED P1b): split user BOs wired in parallel, and the allocation path's micro-benchmark
     'test_p1wire': (['NativeAdrenoMemory.cpp'], [], None, 'GPU-PAGED P1b'),
     # UniXNU-piano (2026-12-08, unified memory WP5): the reclaim order the publish shell applies (NativeAdrenoReclaim.h); its
-    # steps are the kernel's arbitration classes (k27 0136, the pressure pass's class handlers)
+    # steps are the kernel's arbitration classes (k27 0136, the pressure pass's class handlers); a handler returns what its step
+    # released (k27 0139)
     'test_reclaim': (['NativeAdrenoReclaim.h'], [],
-        'PASS: reclaim order (unified memory WP5): 28 checks: quiet before 10 s / 1 s / 0 s by level and 0 on a shortage; Volatile BOs '
+        'PASS: reclaim order (unified memory WP5): 31 checks: quiet before 10 s / 1 s / 0 s by level and 0 on a shortage; Volatile BOs '
         'first from the warning level or a shortage; the quietest connection first, equal activities stable, the render server after every '
         'other connection; the class steps (cache, background, render server) are the whole pass; 20000 random orders equal a stable sort '
-        'and the two class calls park the whole pass\'s connections in its order', 'unified memory WP5'),
+        'and the two class calls park the whole pass\'s connections in its order; what a step released is the bytes purged plus the bytes '
+        'parked, never below 0', 'unified memory WP5'),
     'test_timer': (['NativeAdrenoTimer.cpp'], [],
         'PASS: GMU AO counter at gmu +0x47100/+0x47104 and CP 0x8E7/0x8E8, 19 high-low-high reads (rollovers included), 12 '
         'refusals over a software counter peer', 'M6'),

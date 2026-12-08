@@ -738,12 +738,6 @@ unsigned native_adreno_report_rows(char rows[3][68]);
  * follower of NativeGopDisplay's piano-display-power (any context). */
 void native_adreno_mailbox_pace(bool poll,uint32_t dark_ms);
 void native_adreno_mailbox_display(bool dark);
-/* UniXNU-piano (unified memory WP5): one synchronous reclaim pass for another driver that is about to retry a refused allocation
- * (the board's callPlatformFunction "piano-gpu-reclaim-memory", PianoVideo's session arena). Volatile BOs first, then the quiet
- * connections' parked-eligible BOs, the render server last; a connection with a job in flight keeps its BOs wired. kIOReturnSuccess
- * when the pass ran, whatever it found; kIOReturnNotReady before S9, during a recovery or after a device loss; kIOReturnBusy while
- * another pass runs. Thread context; it never waits for a lock a thread wiring memory may hold. */
-IOReturn native_adreno_reclaim_memory(void);
 #endif
 /* The coherence level the plugin may rely on (NativeAdrenoCoherentImports, user-space patch M8, ARCHITECTURE 4.14.1): the VM's
  * effective level (NativeAdrenoVm::coherence(): 0 none, 1 GPU-read-only imports coherent after V9a, 2 also GPU-written imports after

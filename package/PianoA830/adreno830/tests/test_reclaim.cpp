@@ -126,9 +126,16 @@ int main()
         CHECK(parked==by_class && !std::memcmp(whole,split,parked*sizeof whole[0]));
         ++orders;
     }
+    /* k27 0139: a handler returns what its step released, from the byte counters read either side of it: the bytes purged and the
+     * bytes parked; nothing moving is 0, and a client resuming BOs during the pass (parked falling) is not a negative release. */
+    CHECK(nativereclaim::released(100,200,100,200)==0);
+    CHECK(nativereclaim::released(100,200,100+4096,200+8192)==4096+8192);
+    CHECK(nativereclaim::released(100,200,100,64)==0);
+    checks+=3;
     std::printf("PASS: reclaim order (unified memory WP5): %u checks: quiet before 10 s / 1 s / 0 s by level and 0 on a shortage; Volatile BOs "
         "first from the warning level or a shortage; the quietest connection first, equal activities stable, the render server after every "
         "other connection; the class steps (cache, background, render server) are the whole pass; %u random orders equal a stable sort and "
-        "the two class calls park the whole pass's connections in its order\n",checks,orders);
+        "the two class calls park the whole pass's connections in its order; what a step released is the bytes purged plus the bytes "
+        "parked, never below 0\n",checks,orders);
     return 0;
 }

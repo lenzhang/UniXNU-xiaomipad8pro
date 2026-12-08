@@ -16,7 +16,9 @@
  * background clients, the foreground, the render server; UniXNU-piano ADDENDUM-arbitration.md 2). The shell registers one handler
  * per class and each runs its step: the Volatile BO discard is the cache step, the quiet connections' park the background step,
  * the render server's park the render-server step; the kernel's class order and the header's step order are the same. A caller
- * that runs the whole pass itself (the synchronous reclaim, the once-a-second tick) names every step. */
+ * that runs the whole pass itself (the once-a-second tick) names every step. A handler returns what its step released to the
+ * pool (k27 0139: released(), from the shell's byte counters): the kernel's ledger and a driver's synchronous reclaim
+ * (piano_vm_pressure_reclaim) read it. */
 namespace nativereclaim {
 enum : uint32_t {LevelNormal=0,LevelWarning=1,LevelUrgent=2,LevelCritical=3};
 enum : uint64_t {QuietNormalUs=UINT64_C(10000000),QuietWarningUs=UINT64_C(1000000)};
@@ -39,6 +41,11 @@ inline bool discardsVolatile(uint8_t steps,bool shortage,uint32_t level) {return
 /* Whether a pressure call makes the shell run a pass: from the warning level, or whenever a thread wiring memory is short of
  * pages (a change back to the normal level runs none). */
 inline bool reclaims(uint32_t reasons,uint32_t level) {return (reasons&ReasonShortage)!=0 || level>=LevelWarning;}
+/* What a pass released to the pool, from the shell's byte counters read either side of it: the bytes XNU emptied (purged: the
+ * pages are the pool's again) and the bytes parked (unwired: the VM may take them and the client refaults them). A client that
+ * resumed BOs during the pass lowers parked: that is not a negative release. */
+inline uint64_t released(uint64_t purged_before,uint64_t parked_before,uint64_t purged_after,uint64_t parked_after)
+{return purged_after-purged_before+(parked_after>parked_before?parked_after-parked_before:0);}
 /* Whether a connection's parked-eligible BOs are parked by this pass: it is quiet, and its step is one the pass runs (a quiet
  * connection is the background step, the render server the render-server step, last in the order). */
 inline bool parks(const Client &client,uint64_t quiet_before,uint8_t steps=StepAll)

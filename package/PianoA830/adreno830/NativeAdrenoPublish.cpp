@@ -489,6 +489,7 @@ struct NativeAdrenoSubmitRefusal {};
 #ifdef ADRENO830_MACOS
 #include "PianoGpuIdle.h"   /* UniXNU-piano: the mailbox server's pace (board/PianoGpuIdle.h) */
 #include "PianoRam.h"   /* UniXNU-piano: the WP1 pressure KPI */
+#include "PianoMem.h"   /* UniXNU-piano (k27 0139): the GPU's row of machdep.piano_mem */
 #include "NativeAdrenoReclaim.h"   /* UniXNU-piano (WP5): the reclaim order, host-tested */
 #endif
 
@@ -933,6 +934,9 @@ static_assert(nativereclaim::LevelWarning==PIANO_VM_PRESSURE_WARNING && nativere
 static_assert(nativereclaim::ReasonShortage==PIANO_VM_PRESSURE_WIRED_SHORTAGE,"the reclaim order reads the WP1 KPI's reasons");
 static_assert(+nativereclaim::MaxClients==+NativeAdrenoMaxClients,"the reclaim order's client table is the shell's");
 uint32_t pressureLevel,shortagePending,reclaimRunning;
+/* UniXNU-piano (k27 0139): the GPU's row of machdep.piano_mem, filled once a second by native_adreno_client_tick from the byte
+ * counters of NativeAdrenoMemory.cpp; registered at publish, for the service's boot lifetime. */
+pianomem::Row ledgerRow;
 
 /* One reclaim pass in the order of NativeAdrenoReclaim.h, over the steps it is given: a class handler runs its own step (the
  * kernel calls the classes in this order, k27 0136), the synchronous reclaim and the tick run all of them. Returns kIOReturnSuccess
@@ -981,17 +985,24 @@ IOReturn reclaimGpu(uint32_t level,bool shortage,bool may_wake,uint8_t steps=nat
 /* The kernel's pressure pass calls the GPU once per arbitration class (k27 0136; UniXNU-piano ADDENDUM-arbitration.md 2): its
  * Volatile BO discard with the caches, the quiet connections' park with the background clients, the render server's park last
  * of all. Each call notes the level for the tick (the same values, thrice) and runs only its step; reclaimGpu is try-locks
- * only, so a step that finds another pass running is not run now (the pass in flight, the next pass or the tick runs it). */
-static void gpuPressureStep(uint8_t step,uint32_t reasons,uint32_t level)
+ * only, so a step that finds another pass running is not run now (the pass in flight, the next pass or the tick runs it).
+ * k27 0139: the call returns the bytes the step released (nativereclaim::released, the shell's byte counters read either side
+ * of it), and a driver's synchronous pass (PIANO_VM_PRESSURE_SYNCHRONOUS, on that driver's thread) may wake a slumbering GPU
+ * for the PTEs it removes, as the driver-to-driver call this replaced did; the kernel's own thread still never wakes one. */
+static uint64_t gpuPressureStep(uint8_t step,uint32_t reasons,uint32_t level)
 {
     __atomic_store_n(&pressureLevel,level,__ATOMIC_RELAXED);
     const bool shortage=(reasons&PIANO_VM_PRESSURE_WIRED_SHORTAGE)!=0;
     if(shortage)__atomic_store_n(&shortagePending,1u,__ATOMIC_RELAXED);
-    if(nativereclaim::reclaims(reasons,level))(void)reclaimGpu(level,shortage,false,step);
+    if(!nativereclaim::reclaims(reasons,level))return 0;
+    const NativeAdrenoBackingTotals before=NativeAdrenoMemory::backingTotals();
+    (void)reclaimGpu(level,shortage,(reasons&PIANO_VM_PRESSURE_SYNCHRONOUS)!=0,step);
+    const NativeAdrenoBackingTotals after=NativeAdrenoMemory::backingTotals();
+    return nativereclaim::released(before.purged,before.parked,after.purged,after.parked);
 }
-void gpuCachePressure(void *,uint32_t reasons,uint32_t level) {gpuPressureStep(nativereclaim::StepCache,reasons,level);}
-void gpuBackgroundPressure(void *,uint32_t reasons,uint32_t level) {gpuPressureStep(nativereclaim::StepBackground,reasons,level);}
-void gpuRenderServerPressure(void *,uint32_t reasons,uint32_t level) {gpuPressureStep(nativereclaim::StepRenderServer,reasons,level);}
+uint64_t gpuCachePressure(void *,uint32_t reasons,uint32_t level) {return gpuPressureStep(nativereclaim::StepCache,reasons,level);}
+uint64_t gpuBackgroundPressure(void *,uint32_t reasons,uint32_t level) {return gpuPressureStep(nativereclaim::StepBackground,reasons,level);}
+uint64_t gpuRenderServerPressure(void *,uint32_t reasons,uint32_t level) {return gpuPressureStep(nativereclaim::StepRenderServer,reasons,level);}
 #endif
 
 CoreBox *slotBox(unsigned s)
@@ -2570,16 +2581,6 @@ extern "C" void native_adreno_retire_completed(void)
 {
     if(g.published && g.submit)(void)g.submit->retireCompleted();
 }
-#ifdef ADRENO830_MACOS
-/* UniXNU-piano (WP5): another driver's synchronous reclaim before it retries a refused allocation (PianoVideo's session arena
- * through the board's "piano-gpu-reclaim-memory"; DESIGN 1.4 "Failure at open: one reclaim pass (GPU park, decayed arenas) and one
- * retry"). The pass runs as a shortage: Volatile BOs first, then every quiet connection's parked-eligible BOs, the render server
- * last, waking a slumbering GPU for the PTEs it removes. Never waits for a lock a wiring thread holds (try-locks only). */
-extern "C" IOReturn native_adreno_reclaim_memory(void)
-{
-    return reclaimGpu(PIANO_VM_PRESSURE_CRITICAL,true,true);
-}
-#endif
 /* Once a second (Adreno830Start's memory row on the DCVS thread). First the orphans: a closed connection whose jobs had not completed
  * within its 2 s teardown (or whose objects refused) is released as soon as that is possible, not only when a later open finds every
  * slot taken; only while the GPU is awake (the unmaps touch the SMMU), never during a recovery (its end reaps) or after a loss. Then
@@ -2664,6 +2665,25 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
     }
 #endif
     IOLockUnlock(g.lock);
+#ifdef ADRENO830_MACOS
+    /* UniXNU-piano (k27 0139): the GPU's row of machdep.piano_mem (package/include/PianoMem.h), from the byte counters the MEM row
+     * reads: BO backing the driver owns that is neither parked nor volatile is active; the BO pool's and the imported bytes are
+     * another's (the pool is not a lease, an import is charged to its maker) and are not in the row; the pages XNU emptied are
+     * reclaimed; the client holding the most is the tick's top. The tables, contiguous and refusal columns stay 0 until the
+     * shell counts them. Once a second, on this thread. */
+    {
+        const NativeAdrenoBackingTotals bt=NativeAdrenoMemory::backingTotals();
+        const uint64_t owned=bt.mapped+bt.unmapped,quiet=bt.parked+bt.volatile_bytes;
+        const uint64_t active=owned>quiet?owned-quiet:0;
+        ledgerRow.client="gpu";
+        ledgerRow.bytes[size_t(pianomem::State::Active)]=active;
+        ledgerRow.bytes[size_t(pianomem::State::Parked)]=bt.parked;
+        ledgerRow.bytes[size_t(pianomem::State::Volatile)]=bt.volatile_bytes;
+        if(active>ledgerRow.peakActive)ledgerRow.peakActive=active;
+        ledgerRow.reclaimed=bt.purged;
+        ledgerRow.topBytes=top;
+    }
+#endif
 #ifdef ADRENO830_MACOS
     {
         static uint32_t ticks,printedAt,printedSignature;
@@ -2866,13 +2886,16 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
 #ifdef ADRENO830_MACOS
     // The published service and its VM have boot lifetime. The kernel's pressure pass calls the GPU once per arbitration class
     // (k27 0136): its cache step with the caches, its quiet connections' park with the background clients, the render server last.
-    static const struct {piano_vm_pressure_fn fn;uint32_t cls;} handlers[]={
+    // Each says how much it released (k27 0139), and the GPU's row of machdep.piano_mem is registered with them.
+    static const struct {piano_vm_pressure_bytes_fn fn;uint32_t cls;} handlers[]={
         {gpuCachePressure,PIANO_VM_PRESSURE_CLASS_CACHE},{gpuBackgroundPressure,PIANO_VM_PRESSURE_CLASS_BACKGROUND},
         {gpuRenderServerPressure,PIANO_VM_PRESSURE_CLASS_RENDER_SERVER}};
     for(const auto &handler:handlers) {
-        if(piano_vm_pressure_register_class(handler.fn,nullptr,handler.cls)!=KERN_SUCCESS)
+        if(piano_vm_pressure_register_bytes(handler.fn,nullptr,handler.cls)!=KERN_SUCCESS)
             boot_progress_gpu_event("GPU VM pressure handler registration failed");
     }
+    ledgerRow.client="gpu";
+    if(piano_mem_ledger_register(&ledgerRow)!=KERN_SUCCESS)boot_progress_gpu_event("GPU memory ledger row registration failed");
 #endif
     service->registerService();
     return kIOReturnSuccess;
