@@ -999,7 +999,7 @@ void testEnvelope()
 
   // 1. policy 1 (the board says docked): the handheld envelope row by row over the sweep; never above the docked envelope's rung at the
   //    same skin (the docked rows are walked on the same readings, hysteresis state by hysteresis state), never below the old handheld
-  //    rows under 54 C. PianoThermal's CPU curve on the same readings keeps the old rungs.
+  //    rows apart from the specified 54 C -> 342 rung. PianoThermal's CPU curve on the same readings keeps the old rungs.
   boot(1100, 1);
   Sensors sensors;
   sensors.policy = 1;
@@ -1157,7 +1157,7 @@ void testEnvelope()
   // 6. the battery lane under the new rows (independent of the skin table): the pack ladder caps the vote whatever the skin row, a
   //    missing pack reading keeps a hot rung, and BatteryGuard's heat takes the floor away. Since the pack ladder replaced it
   //    (2026-12-05), BatteryGuard's 48 C level no longer caps the GPU at 342 by itself: at 48 C pack and 40 C skin the vote is
-  //    1100 MHz outside Low Power, where the Energy Mode's own 342 MHz ceiling holds.
+  //    1100 MHz in the other Energy Modes; in Low Power the Energy Mode's own 342 MHz ceiling holds.
   {
     using pianothermal::perf::BatteryGuard;
     boot(1100, 1);
