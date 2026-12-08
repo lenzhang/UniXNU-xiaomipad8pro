@@ -76,6 +76,14 @@ KNOWN = {
         'other connection; the class steps (cache, background, render server) are the whole pass; 20000 random orders equal a stable sort '
         'and the two class calls park the whole pass\'s connections in its order; what a step released is the bytes purged plus the bytes '
         'parked, never below 0', 'unified memory WP5'),
+    # UniXNU-piano (2026-12-08, memory policy A1 on claude/next): every client BO charged to its client's task (setOwnership at
+    # BoAlloc; this line's BO entries are purgeable, so the call charges), kernel objects never; park/volatile/purge keep the owner
+    'test_ownership': (SUBMIT + ['NativeAdrenoUserClient.cpp', 'NativeAdrenoTimer.cpp'], ['smmu', 'pm4', 'proc'],
+        'PASS: memory policy A1 (claude/next): 206 checks: setOwnership once per client BO entry (its parts too) with the client\'s '
+        'task, the graphics tag and the kernel flag, CHARGING on purgeable entries and never for a kernel object; park, volatile, purge '
+        'and resume keep the owner and the charge; a refused call (entry not purgeable) counted with its status, the BO unchanged, no '
+        'reference kept; the reference goes back with the BO; the connection\'s own task through the user client, two connections, the '
+        'physical-mask path, the paged row', 'memory policy A1'),
     'test_timer': (['NativeAdrenoTimer.cpp'], [],
         'PASS: GMU AO counter at gmu +0x47100/+0x47104 and CP 0x8E7/0x8E8, 19 high-low-high reads (rollovers included), 12 '
         'refusals over a software counter peer', 'M6'),

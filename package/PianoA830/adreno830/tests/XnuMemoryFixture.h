@@ -25,6 +25,11 @@ constexpr unsigned kIOMemoryPurgeable=0x40,kIOMemoryPurgeableKeepCurrent=1,
  kIOMemoryPurgeableNonVolatile=2,kIOMemoryPurgeableVolatile=3,kIOMemoryPurgeableEmpty=4;
 inline void *kernel_task=reinterpret_cast<void *>(1);
 using task_t=void *;
+/* UniXNU-piano (2026-12-08, memory policy A1): the two constants the driver's setOwnership call names, with their xnu values
+ * (IOKit/IOMemoryDescriptor.h, mach/vm_statistics.h), and kern's answer to a named entry that is not fully owned. */
+constexpr int kIOMemoryLedgerTagGraphics=4;
+constexpr IOOptionBits VM_LEDGER_FLAG_FROM_KERNEL=1u<<2;
+constexpr IOReturn kKernInvalidArgument=4;
 /* ScatterUnlessContiguous: what the tablet does, one physical page per span unless the caller asked for contiguous memory. */
 enum SegmentMode {Contiguous,Scattered,ZeroPhysical,UnalignedPhysical,ShortSegment,HighPhysical,Paired,ScatterUnlessContiguous};
 class IOBufferMemoryDescriptor;
@@ -49,6 +54,15 @@ struct MemoryFixture {
     unsigned multi_created=0,multi_live=0;
     IOReturn cpu_status=kIOReturnSuccess;
     SegmentMode mode=Contiguous;
+    /* UniXNU-piano (2026-12-08, memory policy A1): every setOwnership call in order. XNU makes a named entry fully owned only when it
+     * is created purgeable or ledger-tagged (mach_make_memory_entry_named_create) and refuses the call for any other
+     * (mach_memory_entry_ownership: KERN_INVALID_ARGUMENT). claude/next's BO entries are kIOMemoryPageable|kIOMemoryPurgeable, so the
+     * double follows the entry's own kind: it qualifies exactly when the descriptor was created with kIOMemoryPurgeable.
+     * entries_not_purgeable makes the factory drop that option (the kind of a line whose entries are not purgeable, main's). */
+    struct Ownership {IOBufferMemoryDescriptor *descriptor;task_t task;int tag;IOOptionBits flags;IOReturn status;};
+    std::vector<Ownership> ownership;
+    bool entries_not_purgeable=false;
+    unsigned task_references=0,task_deallocates=0;
     std::vector<IOBufferMemoryDescriptor *> live;
     std::vector<void *> metadata;
     std::vector<unsigned> cache_operations;
@@ -56,6 +70,13 @@ struct MemoryFixture {
 inline MemoryFixture fixture;
 /* UniXNU-piano (GPU-PAGED P1b): the doubles' shared lists under one lock (BOs are allocated and released on several threads). */
 inline std::recursive_mutex &fixtureLock() {static std::recursive_mutex m;return m;}
+/* The task reference a charged BO takes when it is charged and gives back when it is released (kern/task_ref.h's pair). A test
+ * that carries its own doubles of the pair (GLSurfaceFixture.h, for the publish shell's hand-off task) defines
+ * NATIVE_ADRENO_OWN_TASK_REF_DOUBLE before its first include. */
+#ifndef NATIVE_ADRENO_OWN_TASK_REF_DOUBLE
+inline void task_reference(task_t) {std::lock_guard<std::recursive_mutex> guard(fixtureLock());++fixture.task_references;}
+inline void task_deallocate(task_t) {std::lock_guard<std::recursive_mutex> guard(fixtureLock());++fixture.task_deallocates;}
+#endif
 inline void *fixtureMetadata(size_t bytes) {
     std::lock_guard<std::recursive_mutex> guard(fixtureLock());
     if(fixture.metadata_fail)return nullptr;
@@ -79,6 +100,8 @@ public:
     uint64_t mask=0;
     uint64_t physical_base=0;
     bool contiguous=false,vm_object=false,write_combined=false;
+    bool memref=false;   /* prepare() succeeded once: the descriptor's memory reference exists (xnu keeps it through complete() until free) */
+    task_t owner=nullptr;   /* the object's owner (vo_owner): set by a successful setOwnership, kept through complete/volatile/empty */
     unsigned purgeable=0;
     unsigned references=1;
     void retain() {std::lock_guard<std::recursive_mutex> guard(fixtureLock());++references;}
@@ -100,7 +123,7 @@ public:
         if(task || !(options&kIOMemoryPageable) || alignment!=4096)std::abort();
         auto *d=inTaskWithPhysicalMask(kernel_task,options,bytes,UINT64_C(0xFFFFFFFFFFFFF000));
         if(d) {d->vm_object=true;d->write_combined=options&kIOMapWriteCombineCache;
-            if(options&kIOMemoryPurgeable)d->purgeable=kIOMemoryPurgeableNonVolatile;
+            if((options&kIOMemoryPurgeable) && !fixture.entries_not_purgeable)d->purgeable=kIOMemoryPurgeableNonVolatile;
             std::memset(d->raw,0,fixture.sparse_pageable?4096:bytes);}
         return d;
     }
@@ -122,8 +145,23 @@ public:
             const auto until=std::chrono::steady_clock::now()+std::chrono::nanoseconds(uint64_t(fixture.prepare_ns_per_page)*(bytes/4096));
             while(std::chrono::steady_clock::now()<until) {}
         }
-        if(!fail && fixture.prepare_hook)return fixture.prepare_hook(bytes);
-        return fail?kIOReturnIOError:kIOReturnSuccess;
+        IOReturn status=fail?kIOReturnIOError:kIOReturnSuccess;
+        if(!fail && fixture.prepare_hook)status=fixture.prepare_hook(bytes);
+        if(!status){std::lock_guard<std::recursive_mutex> guard(lock());memref=true;}
+        return status;
+    }
+    /* UniXNU-piano (2026-12-08, memory policy A1): xnu's rules (IOMemoryDescriptor.cpp setOwnership, vm_memory_entry.c
+     * mach_memory_entry_ownership): no memory reference before prepare() answers Unsupported; then only a named entry that is fully
+     * owned (created purgeable) is charged; anything else, a kernel-wired buffer's entry included, is KERN_INVALID_ARGUMENT. Every
+     * call is recorded. A purgeable entry keeps its state (nonvolatile/volatile/empty) and the owner set here. */
+    IOReturn setOwnership(task_t task,int tag,IOOptionBits flags) {
+        std::lock_guard<std::recursive_mutex> guard(lock());
+        IOReturn status=kKernInvalidArgument;
+        if(!memref)status=kIOReturnUnsupported;
+        else if(vm_object && purgeable)status=kIOReturnSuccess;
+        if(status==kIOReturnSuccess)owner=task;
+        fixture.ownership.push_back({this,task,tag,flags,status});
+        return status;
     }
     IOReturn complete() {std::lock_guard<std::recursive_mutex> guard(lock());++fixture.completed;return fixture.complete_fail?kIOReturnIOError:kIOReturnSuccess;}
     void release() {

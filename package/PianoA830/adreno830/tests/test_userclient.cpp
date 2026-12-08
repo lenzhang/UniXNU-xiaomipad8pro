@@ -2,6 +2,12 @@
 /* Real user-client body over software SMMU/CP register peers, and the publish shell's pure policies (windows, fault attribution,
  * open refusal, slot choice). No IOKit. ARCHITECTURE 4.13, 5.4, 6; IMPLEMENTATION_PLAN 2.1 test_userclient (M7, M9, M10).
  * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp Adreno830Status.cpp */
+/* Under ADRENO830_MACOS, GLSurfaceFixture.h brings its own task_reference/task_deallocate doubles (the hand-off task's references):
+ * the shared fixture's pair (memory policy A1's BO references, XnuMemoryFixture.h) stays out of that build; without the flag
+ * GLSurfaceFixture.h is not included and the shared pair serves. */
+#ifdef ADRENO830_MACOS
+#define NATIVE_ADRENO_OWN_TASK_REF_DOUBLE
+#endif
 #include "XnuMemoryFixture.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
