@@ -21,9 +21,9 @@ def fixture_line():
 
 
 def mixed_capture(reuse_wire_tokens=False):
-    console = [VERDICT["BOOT"],
-               "RAM16G HEVC mixed boundary: type 10 index 1 IOVA 8c8bc000 bytes 83558912 seam 91600000",
-               "V9 HEVC PSC active 3840x2160 coded 3840x2176 crop 00000000/00000010 depth 10 byte-stride 7680"]
+    # What a current collection prints: the arena is leased per session at OPEN (PianoVideo.cpp "session arena leased session");
+    # no reservation and no self-test line at boot (IMPL-WP4).
+    console = ["V9 HEVC PSC active 3840x2160 coded 3840x2176 crop 00000000/00000010 depth 10 byte-stride 7680"]
     tool = ["video-v6: hevc-begin pid=91 mode=mixed", fixture_line()]
     aus = [(i + 100, hashlib.sha256(bytes([i])).hexdigest()) for i in range(12)]
     tool += [f"video-v6: hevc-au index={i} normalized-bytes={size} sha256={digest}"
@@ -35,7 +35,7 @@ def mixed_capture(reuse_wire_tokens=False):
         tool.append(f"video-v6: phase-begin name={phase}")
         console += [
             f"PianoVideoVT V9: dsta native session {session} bounded-format 3840x2160 codec 68766331 profile 2 level 150 depth 10",
-            f"V9h boot reservation leased session {sid} backing 717225984 layout 717225984 resident {run}",
+            f"session arena leased session {sid} {VERDICT['ARENA']} resident {run}",
             f"V6 persistent OPEN ready session {sid} PSC 1 N 8 decode-order 1 aperture 716914688 entries 31",
         ]
         for i, (size, digest) in enumerate(aus, 1):
@@ -152,7 +152,10 @@ class VerdictTests(unittest.TestCase):
         self.assertTrue(self.mixed(tool=self.tool.replace("HEVC_TOOL_EXIT=0", "HEVC_TOOL_EXIT=1")))
 
     def test_pixels_alone_do_not_prove_native_mixed_decode(self):
-        for marker, replacement in (("seam 91600000", "seam 92000000"), ("resident 1", "resident 0"),
+        for marker, replacement in (("resident 1", "resident 0"),
+                                    # the arena: refused instead of leased, not the 4K Main10 layout, or the retired boot reservation's line
+                                    ("session arena leased", "session arena refused"), ("backing 717225984", "backing 716914688"),
+                                    ("session arena leased session", "V9h boot reservation leased session"),
                                     ("V6 native submit session", "unmatched submit"),
                                     ("V6 FBD session", "unmatched FBD"),
                                     ("STOP 1/1", "STOP 1/0"), ("fault-bits 00000000", "fault-bits 00000001")):

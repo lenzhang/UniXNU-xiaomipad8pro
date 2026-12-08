@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Grade the video-v6 4K Main10 captures offline."""
+"""Grade the video-v6 4K Main10 captures offline.
+
+The arena is per session since IMPL-WP4 (unified memory): PianoVideo leases a session's arena when the session opens
+(`session arena leased session ...`, the size of the admitted stream's layout) and frees it at CLOSE. The V9h boot reservation, its
+self-test line and the region0/XNU seam are gone, so the mixed grade takes the arena from each session's leased line; nothing is
+reserved at boot.
+"""
 
 import argparse
 import json
@@ -8,7 +14,8 @@ import re
 from pathlib import Path
 
 
-BOOT = "RAM16G HEVC mixed boot self-test PASS: reserved 684 MiB region0 274 MiB XNU 410 MiB"
+# The 4K Main10 layout (package/PianoVideo/tests/hevc_host.cpp HEVC_MAIN10_ARENA_PASS): guarded 716914688, the arena rounded to it.
+ARENA = "backing 717225984 layout 717225984"
 NATIVE_DSTA = r"V9: dsta native session (\d+) bounded-format 3840x2160 codec 68766331 profile 2 level 150 depth 10"
 FRAME = re.compile(
     r"video-v6: frame phase=(hevc-(?:first|reopen)) epoch=(\d+) token=(\d+) "
@@ -112,13 +119,10 @@ def evaluate(mode, console, tool, manifest, timing_split=False):
                   "HEVC-admission-level120 geometry1920x1080" in console)
         require(re.search(r"^video-v6: PASS hevc-wide-declined status=-(?:12906|12910)$", tool, re.M) and
                 (decline or capped), "wide stream declined at HEVC admission")
-        require(not native_ids and BOOT not in console and "video-v6: frame " not in tool, "control had no 4K output")
+        require(not native_ids and "video-v6: frame " not in tool, "control had no 4K output")
         require(not timing_split, "timing split requires the mixed decode")
         return errors
 
-    require(BOOT in console, "684 MiB mixed reservation with both backing owners")
-    require(re.search(r"RAM16G HEVC mixed boundary: type 10 index 1 IOVA 8c8bc000 bytes 83558912 seam 91600000",
-                      console), "4K layout crosses the region0/XNU seam")
     require(re.search(r"V9 HEVC PSC active 3840x2160 coded 3840x(?:2160|2176) crop [a-f0-9/]+ depth 10 ", console),
             "firmware reported active 4K Main10")
     require(not re.search(r"smmu: FAULT on the video bank|V9c cycle quarantined session", console), "no SMMU fault or quarantine")
@@ -186,8 +190,8 @@ def evaluate(mode, console, tool, manifest, timing_split=False):
         windows = native_windows(console, sid, records)
         require(windows, f"{phase} native records fenced by dsta and CLOSE")
         resident = "[01]" if phase == "hevc-first" else "1"
-        require(re.search(rf"V9h boot reservation leased session {sid} backing 717225984 layout 717225984 resident {resident}\b",
-                          console), f"{phase} leased the mixed arena")
+        require(re.search(rf"session arena leased session {sid} {ARENA} resident {resident}\b", console),
+                f"{phase} leased the 4K Main10 session arena")
         require(re.search(rf"V6 persistent OPEN ready session {sid} PSC 1 N (?:[1-9]|10) "
                           r"decode-order 1 aperture 716914688 entries 31", console), f"{phase} 4K PSC accepted")
         for lo, hi in windows:

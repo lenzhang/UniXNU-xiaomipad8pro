@@ -3,6 +3,10 @@
 //
 // piano-tier-workload: a Metal workload that reaches the RAM16G GPU-private tier (docs/drivers/ram16g-tier-crash.md).
 //
+// The tier is retired: PianoA830 reads no piano-gpu-tier and exports no machdep.piano_gpu_tier any more (IMPL-WP3). On a current
+// collection the copy workload below still runs, but every "tier" line says "unreadable", so --require-tier exits 4 and
+// --tier-report fails with "unreadable". The tool stays, with its host tests (test_cli.py, tests.c), as the record of that workload.
+//
 // The only Turnip allocation that asks for the tier (mesa 0015) is the device scratch BO of tu_copy_image_to_image's two-pass
 // staging blit. metal2vulkan records copyFromTexture:toTexture: between two private textures of one copy unit as vkCmdCopyImage of
 // the two images' own formats; Turnip stages that copy through tu_get_scratch_bo when both images are tiled and their formats differ
@@ -171,7 +175,8 @@ static void usage(FILE *f)
         "  --keep-going       continue after a mismatch (default: stop the hold at the first mismatch)\n"
         "  --require-tier     require the expected mode and state=ready before and during the workload. Exit 4\n"
         "                     if private-req, allocs or used-mib fall short or a tier denial counter changes\n"
-        "  --expect-mode 1|2  expected piano-gpu-tier mode for --require-tier or --tier-report (default 1)\n"
+        "  --expect-mode 1|2  expected mode of the retired piano-gpu-tier in the machdep.piano_gpu_tier line, for --require-tier or\n"
+        "                     --tier-report (default 1). A current PianoA830 exports no such sysctl: every sample is \"unreadable\"\n"
         "  --dry-run          print the workload configuration without opening Metal or reading tier telemetry\n"
         "  --help             this text\n"
         "\n"
