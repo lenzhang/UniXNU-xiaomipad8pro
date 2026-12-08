@@ -1266,7 +1266,8 @@ class Flipper {
       const auto &yuv = yuvBase.pipe[side];
       if (yuvBase.on) {
         // The video's scaler program, word for word: mode, luma and chroma phase steps.
-        for (const uint32_t reg : {scaler::kMode, scaler::kStepX, scaler::kStepY, scaler::kBlock + 0x18, scaler::kBlock + 0x1c}) {
+        constexpr uint32_t video[] = {scaler::kMode, scaler::kStepX, scaler::kStepY, scaler::kBlock + 0x18, scaler::kBlock + 0x1c};
+        for (const uint32_t reg : video) {
           const uint32_t got = hw.rd(b + reg), want = scaler::value(yuv.scaler, reg);
           if (got != want) return fail(C::pipeQseed, side, got, want);
         }
