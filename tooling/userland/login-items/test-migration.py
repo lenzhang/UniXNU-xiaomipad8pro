@@ -20,6 +20,38 @@ fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 
 
+def legacy_layer(output):
+    """A fixture legacy layer in the released overlay's layout: the sealed PianoMonitor.app as generic pad-install rows
+    typed file, the typed passd helper, and a loose /Library/LaunchAgents agent for each on bundled agent and the Monitor."""
+    plan = stage.load_manifest(stage.D / 'configs/userland.toml')
+    files = [f for unit in plan['units'] for f in unit['files']]
+    on = {unit['name']: unit['on'] for unit in plan['units']}
+    subprocess.run(['bash', stage.D / 'tooling/native/piano-monitor-app/build-app.sh', output], check=True, capture_output=True)
+    app = output / 'PianoMonitor.app'
+    rows = []
+
+    def add(unit, kind, label, mode, dest, data):
+        # The overlay form of a job row (valid_rows' alias): files/pad-install followed by the destination.
+        staged = 'files/pad-install' + dest if unit == 'pad-install' and kind != 'file' else f'files/{unit}/{Path(dest).name}'
+        rows.append((dict(unit=unit, kind=kind, label=label, mode=mode, owner='root:wheel', on=True, dest=dest,
+                          name=Path(dest).name, staged=staged, sha256=stage.sha(data)), data))
+
+    for p in sorted(app.rglob('*')):
+        if p.is_file():
+            add('pad-install', 'file', '-', '0755' if p.name == 'PianoMonitor' else '0644',
+                '/Applications/PianoMonitor.app/' + p.relative_to(app).as_posix(), p.read_bytes())
+    for f in files:
+        if stage.BUNDLED_AGENT.fullmatch(f['dest']) and on[f['unit']]:
+            add(f['unit'], 'agent', Path(f['dest']).stem, '0644', '/Library/LaunchAgents/' + Path(f['dest']).name,
+                (stage.D / f['sources'][0]).read_bytes())
+    helper = next(f for f in files if f['dest'] == '/usr/local/libexec/piano-passd-policy')
+    add(helper['unit'], 'file', '-', helper['mode'], helper['dest'], (stage.D / helper['sources'][0]).read_bytes())
+    add('pad-install', 'agent', 'com.unixnu.piano-monitor', '0644', '/Library/LaunchAgents/com.unixnu.piano-monitor.plist',
+        plistlib.dumps({'Label': 'com.unixnu.piano-monitor', 'LimitLoadToSessionType': 'Aqua', 'RunAtLoad': True,
+                        'ProgramArguments': ['PianoMonitor', '--run-agent', '/usr/local/libexec/piano-login-front']}))
+    stage.sync_tree(output, stage.staging_tree({}, rows))
+
+
 def exercise(source, update, temp):
     rig = fixtures.Rig(temp, '/bin/sh')
     root = rig.root
@@ -126,14 +158,30 @@ def exercise(source, update, temp):
     assert {'gui/0/com.unixnu.piano-osk-watch-loginwindow', 'gui/0/com.unixnu.piano-rotated-loginwindow'} <= rig.loaded()
     with (launch / 'loaded').open('a') as f:
         f.write('gui/501\n')
+    items = state / 'login-items'
+    manifest = stage_dir / 'manifest.tsv'
     (launch / 'fail').touch()
-    run([worker], False)
-    assert (state / 'login-items/pending/501').exists() and not (state / 'login-items/done/501').exists()
+    # A failed registration parks its request and the job exits 0: the queue no
+    # longer keeps launchd retrying every ThrottleInterval.
+    run([worker])
+    assert not (items / 'pending/501').exists() and not (items / 'done/501').exists()
+    assert (items / 'failed/501').read_text().splitlines()[0].startswith('failed ') and \
+        (items / 'failed/501').read_text().splitlines()[0].endswith('exit 71')
+    attempts = calls.read_bytes()
+    run([worker])
+    assert calls.read_bytes() == attempts
+    # The installer keeps reading the parked request as pending.
+    parked = subprocess.run([worker, '--check', manifest], env=rig.env, text=True, capture_output=True, timeout=180)
+    assert parked.returncode == 1 and parked.stderr == 'piano-first-login: registration pending for uid 501\n'
     (launch / 'fail').unlink()
+    # The next install or boot queues one new request; a failed first open is parked the same way.
+    run([worker, '--queue', manifest])
+    assert (items / 'pending/501').exists() and not (items / 'failed/501').exists()
     (launch / 'open-failed').touch()
-    run([worker], False)
-    assert not (state / 'login-items/done/501').exists()
+    run([worker])
+    assert not (items / 'done/501').exists() and not (items / 'pending/501').exists()
     (launch / 'open-failed').unlink()
+    run([worker, '--queue', manifest])
     run([worker])
     desired = set(calls.read_text().splitlines()[-1].split()[1:])
     assert desired == {'main'} | {
@@ -162,13 +210,19 @@ def exercise(source, update, temp):
     revert()
     assert calls.read_bytes() == reverted_calls
     print(f'PASS {len(rows)} baseline rows, {len(loose)} retired plists, {len(desired)} requested services, '
-          'two simulated logins, failed-registration retry, seal rejection and repeatable apply/revert')
+          'two simulated logins, failed-registration parking, seal rejection and repeatable apply/revert')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('before', type=Path)
-    parser.add_argument('prepared', type=Path)
+    parser.add_argument('before', type=Path, nargs='?')
+    parser.add_argument('prepared', type=Path, nargs='?')
+    parser.add_argument('--fixture', action='store_true', help='build a fixture legacy layer and its prepared tree instead')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
+        if args.fixture:
+            from prepare import prepare
+            args.before, args.prepared = Path(tmp) / 'legacy', Path(tmp) / 'prepared'
+            legacy_layer(args.before)
+            prepare(args.before, args.prepared, None)
         exercise(args.before.resolve(), args.prepared.resolve(), Path(tmp))

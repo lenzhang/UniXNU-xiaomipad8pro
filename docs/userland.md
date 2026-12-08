@@ -264,7 +264,27 @@ one request per account. The installer queues the factory owner and other local 
 accounts at install or boot. When that account's GUI domain is ready,
 the helper runs the bundle executable as the user. It registers the requested services
 with Service Management and opens the menu-bar app once. Completion survives reboot.
+A request whose registration or first open fails is moved from `pending/<uid>` to
+`failed/<uid>`, a small file with the time, the exit code and the requested items, and
+the job exits 0 after one `logger -t piano-first-login` line. launchd runs the job again
+only for a new `pending/` entry, which the next install or boot writes, not every
+`ThrottleInterval` (15 s) for good. `--check` keeps reporting that account as
+`registration pending`, the line the installer waits for and then accepts as a warning.
 The app's **Launch at login** toggle controls the menu-bar item independently of the agents. Apple documents the per-user registration and subsequent launches in [SMAppService.register()](https://developer.apple.com/documentation/servicemanagement/smappservice/register%28%29).
+
+Why that registration fails on the tablets is a separate, open issue. `SMAppService.status`
+answers `.notFound` (3) for each requested item and `backgroundtaskmanagementd` logs
+`record not found: appURL=/Applications/PianoMonitor.app`: BTM holds no record of the app.
+`configure()` in `LoginItems.swift` calls `register()` only from `.notRegistered`; from
+`.notFound` it goes straight to the `guard` and throws `registration status 3`, so the
+registration is never attempted. The app is ad hoc signed, with the designated requirement
+`identifier "com.unixnu.piano-monitor"` and no Team ID (`build-app.sh`), and the
+[BTM analysis](drivers/btm-background-items-analysis.md) records the Team ID and
+associated-identifier attribution that Apple asks of a login item's owner as missing for
+ad-hoc code. Whether BTM refuses to create the record for that reason, or Launch Services
+does not know the bundle on the fresh Data volume and the lookup misses, is not yet
+separated: a `--login-status` probe after `lsregister -f`, then one `register()` attempt
+from `.notFound` to capture BTM's error, decides it.
 
 The two loose jobs end in `-loginwindow`. Rotation and the cover-aware keyboard
 need their own LoginWindow instances before a user's Service Management domain exists.

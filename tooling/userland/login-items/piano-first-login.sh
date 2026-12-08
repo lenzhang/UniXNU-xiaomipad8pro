@@ -3,6 +3,8 @@
 # The boot installer queues the factory owner (even before Setup Assistant) and
 # existing local login accounts. launchd runs this system job only for a nonempty
 # queue. All ServiceManagement calls run in the corresponding user's GUI domain.
+# A request that fails is parked under failed/ with its time and exit code, so the
+# queue empties; the next install or boot queues one new request for that account.
 set -eu
 umask 077
 R=${PIANO_USERLAND_ROOT:-}
@@ -17,7 +19,7 @@ if [ "$mode" = --revert ] && [ ! -d "$state" ]; then exit 0; fi
 if [ "$mode" = --check ]; then
     [ -d "$state/pending" ] || fail 'first-login queue missing'
 else
-    mkdir -p "$state/pending" "$state/done" "$state/started"
+    mkdir -p "$state/pending" "$state/done" "$state/started" "$state/failed"
 fi
 # Serialize a launchd activation with a live layer swap. The synchronous installer
 # path already holds fd 9 and calls us with the same lock identity.
@@ -39,6 +41,21 @@ user_app() {
     launchctl asuser "$uid" sudo -H -u "#$uid" "$bin" "$@"
 }
 ready() { launchctl print "gui/$uid" >/dev/null 2>&1; }
+# park FILE UID WHAT CODE: launchd reruns this job while the queue directory is
+# non-empty, so a request whose registration fails would repeat it every
+# ThrottleInterval (15 s) for good. Keep the request under failed/ with the time
+# and the exit code, report it once, and leave the queue empty. started/<uid>
+# stays: a partially registered account is still reverted by --revert.
+park() {
+    if { printf 'failed %s exit %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$4"; cat "$1"; } > "$state/failed/$2.new" &&
+       mv -f "$state/failed/$2.new" "$state/failed/$2" && rm -f "$1"; then
+        note="request parked in failed/$2 until the next install or boot"
+    else
+        note="could not write failed/$2; the request stays queued"
+    fi
+    echo "piano-first-login: $3 for uid $2 (exit $4); $note" >&2
+    logger -t piano-first-login "$3 for uid $2 (exit $4); $note" 2> /dev/null || true
+}
 case "$mode" in
 --queue|--check)
     manifest=${2:?manifest required}
@@ -51,11 +68,19 @@ case "$mode" in
     desired=$(awk -F '\t' '$3 == 1 && $9 == "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor" {print "main"}
       $3 == 1 && $9 ~ /^\/Applications\/PianoMonitor\.app\/Contents\/Library\/LaunchAgents\// {n=split($9,p,"/"); print p[n]}' "$manifest" | sort)
     if [ "$mode" = --check ]; then
-        for f in "$state/pending"/* "$state/done"/*; do
+        for f in "$state/pending"/* "$state/failed"/* "$state/done"/*; do
             [ -f "$f" ] || continue
-            case "$f" in "$state/done/"*) [ ! -f "$state/pending/${f##*/}" ] || continue ;; esac
-            [ "$(cat "$f")" = "$desired" ] || fail "stale profile: $f"
-            case "$f" in "$state/pending/"*)
+            # A queued request outranks a done registration, which outranks a parked failure.
+            case "$f" in
+                "$state/done/"*) [ ! -f "$state/pending/${f##*/}" ] || continue ;;
+                "$state/failed/"*) [ ! -f "$state/done/${f##*/}" ] || continue ;;
+            esac
+            # failed/<uid> starts with its "failed <time> exit <code>" line.
+            case "$f" in "$state/failed/"*) queued=$(tail -n +2 "$f") ;; *) queued=$(cat "$f") ;; esac
+            [ "$queued" = "$desired" ] || fail "stale profile: $f"
+            case "$f" in "$state/pending/"*|"$state/failed/"*)
+                # A parked failure reads as pending here on purpose: the installer
+                # waits for this exact line and treats any other as a hard failure.
                 uid=${f##*/}
                 if ready; then fail "registration pending for uid $uid"; fi
                 echo "Piano Monitor: queued for first login of uid $uid" ;;
@@ -68,7 +93,8 @@ case "$mode" in
                 fi ;;
             esac
         done
-        [ -f "$state/done/501" ] || [ -f "$state/pending/501" ] || fail 'owner has no registration or queued request'
+        [ -f "$state/done/501" ] || [ -f "$state/pending/501" ] || [ -f "$state/failed/501" ] ||
+            fail 'owner has no registration or queued request'
         exit 0
     fi
     uids=$(accounts) || fail 'cannot enumerate login accounts'
@@ -79,6 +105,7 @@ case "$mode" in
         fi
         printf '%s\n' "$desired" > "$state/request.new"
         mv -f "$state/request.new" "$state/pending/$uid"
+        rm -f "$state/failed/$uid"
     done ;;
 --run)
     for f in "$state/pending"/*; do
@@ -88,11 +115,13 @@ case "$mode" in
         set -- --configure-login-items
         while IFS= read -r name; do [ -z "$name" ] || set -- "$@" "$name"; done < "$f"
         : > "$state/started/$uid"
-        result=$(user_app "$@") || fail "registration failed for uid $uid"
+        result=$(user_app "$@") || { park "$f" "$uid" 'registration failed' $?; continue; }
         # The bundle CLI has exited before Launch Services looks for a running
-        # instance. The durable queue also retries a failed first open.
+        # instance. A failed first open is parked with the request and retried
+        # at the next install or boot.
         if [ "$result" = main-enabled ] && ! grep -qx main "$state/done/$uid" 2>/dev/null; then
-            launchctl asuser "$uid" sudo -H -u "#$uid" /usr/bin/open -g "$app" || fail "first open failed for uid $uid"
+            launchctl asuser "$uid" sudo -H -u "#$uid" /usr/bin/open -g "$app" ||
+                { park "$f" "$uid" 'first open failed' $?; continue; }
         fi
         mv -f "$f" "$state/done/$uid"
         rm -f "$state/started/$uid"
@@ -105,5 +134,5 @@ case "$mode" in
         user_app --revert-login-items || fail "unregister failed for uid $uid"
         rm -f "$state/done/$uid" "$state/started/$uid"
     done
-    rm -f "$state/pending/"* ;;
+    rm -f "$state/pending/"* "$state/failed/"* ;;
 esac
