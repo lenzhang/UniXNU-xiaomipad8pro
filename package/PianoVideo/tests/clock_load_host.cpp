@@ -31,6 +31,22 @@ static void ladderTests()
   CHECK(loadStreamHz(stream(Vp9, 3840, 2160, 60)) == loadStreamHz(avc4k60) && loadStreamHz(stream(Av1, 3840, 2160, 60)) == loadStreamHz(avc4k60));
   // An unknown rate is 30, as Linux's DEFAULT_FPS.
   CHECK(stream(Avc, 1920, 1080, 0).fps == 0 && loadStreamHz(stream(Avc, 1920, 1080, 0)) == loadStreamHz(stream(Avc, 1920, 1080, 30)));
+  // VSP, iris_vpu_common.c:497-505: 60 * 1,000,000 * 8 = 480,000,000; / 2 = 240,000,000;
+  // * 21 / 20 = 252,000,000. This exceeds the 113,485,617 VPP vote and ceils into the 338 MHz OPP.
+  const LoadStream flood = stream(Avc, 3840, 2160, 60, 1000000);
+  CHECK(loadStreamHz(flood) == 252000000ull && loadStreamHz(flood) > 240000000ull && oppForLoad(loadStreamHz(flood)) == 1 &&
+        kOppMHz[oppForLoad(loadStreamHz(flood))] == 338);
+  // AU size 0 has no VSP term: the result is exactly today's 113,485,617 Hz.
+  CHECK(loadStreamHz(stream(Avc, 3840, 2160, 60, 0)) == 113485617ull);
+  // 1080p30 STAGE_2 VPP: 120 * 68 * 30 * 200 / 4 = 12,240,000; + max(612,000, 1,987,020) =
+  // 14,227,020; + 839,394 + 753,320 = 15,819,734. A 10,000-byte AU's VSP is
+  // 30 * 10,000 * 8 / 2 * 21 / 20 = 1,260,000, so both the vote and OPP 0 stay unchanged.
+  CHECK(loadStreamHz(stream(Avc, 1920, 1080, 30, 10000)) == 15819734ull && oppForLoad(loadStreamHz(stream(Avc, 1920, 1080, 30, 10000))) == 0);
+  // 640x360 is STAGE_1. VPP adds no 5%: 40 * 23 * 30 * 200 / 4 = 1,380,000;
+  // + max(69,000, 1,987,020) = 3,367,020; + 198,654 = 3,565,674. VSP for a 100,000-byte AU is
+  // 30 * 100,000 * 8 / 2 * 21 / 20 = 12,600,000, then STAGE_1 * 3 = 37,800,000.
+  const LoadStream stage1 = stream(Avc, 640, 360, 30, 100000);
+  CHECK(!stage1.stage2 && loadStreamHz(stage1) == 37800000ull);
   // The ladder: the summed load ceil'd into the OPP table (devfreq's ceil: the first entry at or above the load). The pins the
   // analysis and the step brief list, as the formula gives them: 1x AVC 4K60 -> 240; 2x HEVC10 4K30 -> 240; 8x AVC 4K30 -> 533;
   // 4x AVC 4K60 -> 533; above 630 -> 630. Two of the brief's rows are not what its own formula gives, and the formula wins:
@@ -56,6 +72,31 @@ static void ladderTests()
   CHECK(videoMemKbps(hevc4k30) == 826000 && videoMemKbps(stream(Avc, 3840, 2160, 60)) == 826000 && videoMemKbps(p1080p60) == 567000);
   CHECK(videoMemKbps(stream(Avc, 4096, 2160, 60)) == 826000 && videoMemKbps(stream(Avc, 7680, 4320, 60)) == 1608000);
   CHECK(videoMemKbps(stream(Avc, 1280, 720, 30)) == 294000);
+}
+
+// A 60-AU maximum tracks a sustained bitstream load without relocking for per-AU jitter.
+static void auWindowTests()
+{
+  const LoadStream s = stream(LoadCodec::Avc, 3840, 2160, 60);
+  // VSP at 950,000 bytes is 239,400,000 Hz (OPP 0); at 960,000 it is 241,920,000 (OPP 1).
+  AuSizeWindow w;
+  unsigned changes = w.observe(s, 950000) ? 1 : 0;
+  for (unsigned i = 0; i < 60; ++i) changes += w.observe(s, i & 1 ? 950000 : 960000) ? 1 : 0;
+  CHECK(changes == 1 && w.auBytes() == 960000);   // one rise, not one relock per alternating AU
+  for (unsigned i = 0; i < 60; ++i) changes += w.observe(s, 950000) ? 1 : 0;
+  CHECK(changes == 2 && w.auBytes() == 950000);   // one decay after the last large AU leaves the window
+
+  AuSizeWindow rising;
+  CHECK(!rising.observe(s, 10000));
+  changes = 0;
+  for (unsigned i = 0; i < 60; ++i) changes += rising.observe(s, 1000000) ? 1 : 0;
+  CHECK(changes == 1 && rising.auBytes() == 1000000);   // a sustained rise votes 252 MHz on its first AU
+  LoadStream vote = s;
+  vote.auBytes = rising.auBytes();
+  CHECK(loadStreamHz(vote) == 252000000ull && oppForLoad(loadStreamHz(vote)) == 1);
+  rising.clear();   // closing the owner removes its whole contribution from coreLoad's sum
+  vote.auBytes = rising.auBytes();
+  CHECK(rising.auBytes() == 0 && loadStreamHz(vote) == 113485617ull && oppForLoad(loadStreamHz(vote)) == 0);
 }
 
 // -------------------------------------------------------------------------------------------------------------- the tables
@@ -190,6 +231,7 @@ static void sequenceTests()
 int main()
 {
   ladderTests();
+  auWindowTests();
   tableTests();
   sequenceTests();
   if (!failures)

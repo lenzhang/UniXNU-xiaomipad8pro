@@ -278,9 +278,13 @@ struct Fixture {
 };
 
 // -------------------------------------------------------------------------------------------------------------- the streams
-inline LoadStream stream(LoadCodec codec, uint32_t width, uint32_t height, uint32_t fps)
+inline LoadStream stream(LoadCodec codec, uint32_t width, uint32_t height, uint32_t fps, uint32_t auBytes = 0)
 {
-  return {codec, (width + 15) / 16, (height + 15) / 16, fps};
+  LoadStream s{codec, (width + 15) / 16, (height + 15) / 16, fps};
+  s.auBytes = auBytes;
+  // VideoSession.h decoderStage: STAGE_1 only below all three limits.
+  s.stage2 = !(s.mbColumns * s.mbRows < 80 * 45 && width < 1280 && height < 1280);
+  return s;
 }
 inline uint64_t sum(const LoadStream &s, unsigned n)
 {
