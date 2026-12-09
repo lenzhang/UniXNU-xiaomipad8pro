@@ -49,7 +49,8 @@ enum : int32_t {
   kGuardInterval = 55, kMcs = 57, kRsnConf = 77,
   kPmkCache = 83, kScanReqMultiple = 86, kVirtualIfRole = 96, kScanCacheClear = 90, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177,
   kMcsVht = 195, kTxNss = 196, kChannelsInfo = 207,
-  kHwSupportedChannels = 254, kMaxNssForAp = 259, kScanControl = 360, kCurPmk = 376, kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
+  kHwSupportedChannels = 254, kMaxNssForAp = 259, kLqmConfig = 337, kScanControl = 360, kCurPmk = 376, kLqmSummary = 386,
+  kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
   kSuspendInterface = 606, kAggressiveEdca = 607,
 };
 
@@ -101,8 +102,10 @@ inline const char *requestName(int32_t type)
   case kChannelsInfo: return "CHANNELS_INFO";
   case kHwSupportedChannels: return "HW_SUPPORTED_CHANNELS";
   case kMaxNssForAp: return "MAX_NSS_FOR_AP";
+  case kLqmConfig: return "LQM_CONFIG";
   case kScanControl: return "SCAN_CONTROL";
   case kCurPmk: return "CUR_PMK";
+  case kLqmSummary: return "LQM_SUMMARY";
   case kRsnXe: return "RSN_XE";
   case kInfraEnumerated: return "INFRA_ENUMERATED";
   case kHeCapability: return "HE_CAPABILITY";
@@ -567,6 +570,9 @@ static_assert(sizeof(Rssi) == 52, "rssi");
 // DRIVER_VERSION / HARDWARE_VERSION: 27.3 asks with a 384-byte buffer and reads a NUL-terminated UTF-8 string from offset 0 (no
 // version word, no number checked; sheng's layout). airportd's interface set-up fails without a DRIVER_VERSION answer.
 constexpr uint32_t kVersionBytes = 384;
+// LQM_SUMMARY: CoreWiFi's 27.3 getter allocates and zero-fills a 0x15a0-byte reply (REA ledger 26). Its field vocabulary and
+// the source of WiFiVelocity's displayed transmit rate remain open; this change supplies only that fixed, zeroed reply shape.
+constexpr uint32_t kLqmSummaryBytes = 0x15a0;
 // STATUS_DEV_NAME: not asked by 27.3's bind; answered like the versions (a string from offset 0), its layout not re-read.
 // COUNTRY_CODE: 3 bytes, a C string (27.3, as sheng's).
 inline bool validCountryCode(uint8_t a, uint8_t b)
@@ -1044,8 +1050,8 @@ struct UserIo {
 // The scratch buffer the kext gives the handler (never on the stack). It holds
 // the complete 27.3 scan record and the larger out-of-line CHANNELS_INFO reply.
 constexpr uint32_t kScratchBytes = kChannelsInfoBytes;
-static_assert(sizeof(ScanResult) <= kScratchBytes && sizeof(ChannelList) <= kScratchBytes && kVersionBytes <= kScratchBytes,
-              "the scratch buffer holds every answer");
+static_assert(sizeof(ScanResult) <= kScratchBytes && sizeof(ChannelList) <= kScratchBytes && kVersionBytes <= kScratchBytes &&
+              kLqmSummaryBytes <= kScratchBytes, "the scratch buffer holds every answer");
 
 namespace detail {
 inline void zero(uint8_t *p, uint32_t n)
@@ -1478,6 +1484,14 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     // Shape-only, per REA ledger 26: snapshot v5 carries no MCS, guard-interval or NSS field. Do not invent driver state or
     // hard-code the two-stream join log's value; a future snapshot extension can replace these zero values at this one site.
     a.error = value(rq, io, 0, a);
+    return a;
+  case kLqmConfig:
+    a.error = value(rq, io, 0, a);
+    return a;
+  case kLqmSummary:
+    // handle() zeroed the scratch buffer. The 5536-byte reply is deliberately shape-only; GET 8 still answers rate_mbps and
+    // must not be changed to chase WiFiVelocity's separate, not-yet-established link-quality display source (REA ledger 26).
+    a.error = copyOut(rq, io, scratch, kLqmSummaryBytes, a);
     return a;
   case kSsid:
     if (!s.association.associated) { a.error = kErrNotAssociated; return a; }
