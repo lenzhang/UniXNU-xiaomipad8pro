@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -210,6 +211,8 @@ HEALTHY = [
      "lw-quiet=absent /usr/local/libexec/piano-lw-quiet", 0, 0, None],
     # the step-3.1 rows (2026-12-10): the PIL span adopted (pad2's fdms-pad2-0411 capture), the stage byte, the PON FIFO snapshot
     ["piano-inherited-dma-why", '    | |   "piano-inherited-dma-why" = <574859310300000003000000000001010000000000000000000000001f000000>', 0, 0, None],
+    # pad1's plan under the window-at-/pram rule: window 0x880000000 + 0x37fe00000 = /pram 0xbffe00000, MAIN ends 0xc00000000
+    ["piano-memory-plan", "window-end 51537510400\npram 51537510400\nmain-end 51539607552\n", 0, 0, None],
     ["machdep.piano_sdam_survey", "sdam 0x7100 0x40..0xbf: 80 bytes read (hex count)\n40: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n50: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n60: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n70: 00 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n90: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\na0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nb0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nflag 0x49 = 00 (baseline)\n", 0, 0, None],
     ["pon-history-v1:", LOG + "2026-12-10 05:00:01.000 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: begin banks=2 sid=0 read-only=1\n2026-12-10 05:00:01.010 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: entry=00 offset=000 raw=07010000 state=WARM(01) event=07 data=0001 reset-type=WARM\n", 0, 0, None],
 ]
@@ -325,6 +328,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
      "lw-quiet=absent /usr/local/libexec/piano-lw-quiet"],
     ["ASSOCIATE accepted", MENU_NONE],   # no SET 20 reached the front end: the join is gone
     ["piano-inherited-dma-why", '    | |   "piano-inherited-dma-why" = <5748593103000000030000000000010100000000000000000000000006000000>'],   # installed step 3 with fd-Guc: pil gate 0x6, mpss n
+    ["piano-memory-plan", "window-end 51535413248\npram 51537510400\nmain-end 51539607552\n"],   # the 4 MiB headroom: 2 MiB unmanaged below /pram
     ["machdep.piano_sdam_survey", "sdam 0x7100 0x40..0xbf: 80 bytes read (hex count)\n40: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n50: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n60: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n70: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n90: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\na0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nb0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nflag 0x49 = 00 (baseline)\n"],   # an FD without the stage byte: the cell stays 0x00
     ["pon-history-v1:", LOG + "2026-12-10 05:00:01.000 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: begin banks=2 sid=0 read-only=1\n2026-12-10 05:00:01.001 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: end valid=0 reason=not-v7\n"],   # the snapshot ran but read nothing
 ]
@@ -338,7 +342,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=28 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=29 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -358,10 +362,11 @@ class RunnerTests(unittest.TestCase):
                                             "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled",
                                             "lock-screen-setting-untouched", "spotlight-flags-not-rewritten",
                                             "lw-quiet-unit-gone", "wifi-menu-join-600-ping",
-                                            "memplan-pil-gate-adopted", "prexnu-stage-byte-handoff", "pon-history-snapshot"})
+                                            "memplan-pil-gate-adopted", "memplan-top-headroom-2mib", "prexnu-stage-byte-handoff",
+                                            "pon-history-snapshot"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=25 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=26 SKIP=4", result.stdout)
         self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
@@ -716,6 +721,21 @@ class ChecksFileTests(unittest.TestCase):
         self.assertEqual(self.fed("aerial-one-session", LOG + AERIAL + "\n" + BESIDE.format(pid=900)), "aerial-pids 1 beside-admits 0\n")
         self.assertEqual(self.fed("aerial-one-session", LOG + AERIAL + "\n" + BESIDE.format(pid=527)), "aerial-pids 1 beside-admits 1\n")
         self.assertEqual(self.fed("aerial-one-session", LOG), "aerial-pids 0 beside-admits 0\n")
+
+    def test_the_top_headroom_row_reads_the_plan_and_pram_as_the_rule_has_them(self):
+        # synthetic ioreg lines (the layout of piano-memory-plan: version, level, banks, excluded, outside, 1, then the window
+        # base, the window and MAIN's end as little-endian u64s; /pram reg: base, size): pad1 and pad2 under the rule, pad1 under
+        # the old 4 MiB headroom. The row's awk is the only reader; the rule is judged by run-regress.py's grader.
+        def ioreg(window_base, window, main_end, pram):
+            plan = struct.pack("<6I5Q", 1, 0, 3, 3, 11, 1, window_base, window, main_end, 0x37f22d000, 300 << 20) + bytes(24)
+            return (f'+-o chosen\n    | |   "piano-memory-plan" = <{plan.hex()}>\n==pram==\n'
+                    f'+-o pram\n    | |   "reg" = <{struct.pack("<QQ", pram, 0x100000).hex()}>\n')
+        self.assertEqual(self.fed("memplan-top-headroom-2mib", ioreg(0x880000000, 0x37fe00000, 0xc00000000, 0xbffe00000)),
+                         "window-end 51537510400\npram 51537510400\nmain-end 51539607552\n")
+        self.assertEqual(self.fed("memplan-top-headroom-2mib", ioreg(0x880000000, 0x57fe00000, 0xe00000000, 0xdffe00000)),
+                         "window-end 60127444992\npram 60127444992\nmain-end 60129542144\n")
+        self.assertEqual(self.fed("memplan-top-headroom-2mib", ioreg(0x880000000, 0x37fc00000, 0xc00000000, 0xbffe00000)),
+                         "window-end 51535413248\npram 51537510400\nmain-end 51539607552\n")
 
     def test_the_menu_join_command_reads_both_log_shapes_and_the_no_join_shape(self):
         # The row's command on this host, the tablet's log, sysctl, route and ping answered from files: what the fake ssh

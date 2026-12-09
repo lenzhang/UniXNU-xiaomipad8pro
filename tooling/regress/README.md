@@ -114,7 +114,11 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
   `0x30`: this boot's DarwinBoot stamped the XNU jump, and nothing clears the cell before the next FD. A boot from an FD
   without the stage byte leaves `00` and FAILs. `pon-history-snapshot` counts the PMIC PON FIFO entries that
   `piano-pon-history=1` logs. The last two rows are `UNVERIFIED` on the pad until an installed boot prints them. The
-  memory size itself is judged per unit by the installer, not here.
+  memory size itself is judged per unit by the installer, not here. `memplan-top-headroom-2mib` (2026-12-10) reads the same
+  boot's plan and /pram and holds the window-at-/pram rule: the window (`piano-memory-plan` base + size) ends exactly at /pram's
+  start, /pram is 2 MiB-aligned inside MAIN and MAIN ends one block above it. No per-unit number is in the row: pad1 and pad2
+  both satisfy it, and the 4 MiB headroom of before 0006's rule change FAILs it by 2 MiB. It is `UNVERIFIED` on the pad until
+  an installed boot prints the two properties.
 * A need that an install flow never meets (`slept`, `vp09`) leaves its row SKIP. Run with `--sleep-once` after an install,
   and after a VP9 clip, to judge them.
 
