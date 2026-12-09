@@ -150,6 +150,177 @@ inline unsigned paRuns(const uint64_t *pages, unsigned count)
   return runs;
 }
 
+// ------------------------------------------------------------------------------------------------- an arena on physical pages
+// Which buffers of a layout the CPU ever touches, and so the only ones that take kernel VA when the arena stands on physical
+// pages (REA-arena-kernel-va §2): every Bitstream slot (the AU copy-in, the encoder's stream read-out) and every RAW slot of a
+// session that copies its pictures out. A direct-output session writes no RAW; it reads slot 0 alone, and only when a picture
+// had no destination, so that one is taken on request (PageArena::view). PERSIST is touched by the zero pass alone; the DPB and
+// the scratch buffers belong to the firmware through the SMMU.
+inline bool cpuTouched(uint32_t type, bool copyOut) { return type == Bitstream || (copyOut && type == Raw); }
+// A view covers its buffer's capacity, rounded to whole pages as its kernel mapping is.
+inline uint64_t viewLength(const Buffer &b) { return (uint64_t(b.capacity) + 4095) & ~4095ull; }
+// The kernel bytes the views of a layout take when its session is attached.
+inline uint64_t viewBytes(const Layout &layout, bool copyOut)
+{
+  uint64_t bytes = 0;
+  for (unsigned i = 0; i < layout.used; ++i)
+    if (cpuTouched(layout.buf[i].type, copyOut)) bytes += viewLength(layout.buf[i]);
+  return bytes;
+}
+
+// One session arena on the page-list API: REA-arena-kernel-va §3 and REA-arena-kva-linkcheck §3, Linux iris's
+// DMA_ATTR_NO_KERNEL_MAPPING for the firmware's own buffers (iris_buffer.c iris_create_internal_buffer). The arena is `count`
+// zeroed wired pages and their PA list (arenaPages: the SMMU tables, paRuns and the direct retarget read it as before) behind
+// one physical descriptor. It has no whole-arena kernel mapping: the only kernel VA it ever takes is a view per CPU-touched
+// buffer. Api is what the kernel side provides (PianoVideo.cpp: vm_page_alloc_list, vm_page_wire, flush_dcache64,
+// vm_page_free_unlocked, IOMemoryDescriptor::withOptions and createMappingInTask) and what a host double counts:
+//   using Page, Map;
+//   Page *pages(unsigned count)          count pages as a list, each zeroed by the allocator; null when refused
+//   static Page *next(Page *)            the successor of a page in the list
+//   static uint64_t pa(Page *)           a page's physical address
+//   void wire(Page *)                    the wiring is the arena's to do, page by page
+//   void zero(uint64_t pa)               zero one page through its physical alias
+//   void clean(uint64_t pa)              clean one page to the Point of Coherence
+//   bool describe(uint64_t *pas, unsigned count)   the physical descriptor over the PA list, kept by reference
+//   Map *map(uint64_t offset, uint64_t bytes)      the kernel view of [offset, offset + bytes) of the arena
+//   static volatile uint8_t *address(Map *) / static void unmap(Map *) / void undescribe() / void free(Page *)
+template <class Api>
+struct PageArena {
+  using Page = typename Api::Page;
+  using Map = typename Api::Map;
+  struct View {
+    uint32_t type = 0, index = ~0u;
+    uint64_t off = 0, bytes = 0;
+    Map *map = nullptr;
+    volatile uint8_t *va = nullptr;
+  };
+  Api api;                      // the primitives, and what they hold (the descriptor and its ranges)
+  Page *list = nullptr;         // the page list's head; every page is freed from it
+  uint64_t *pas = nullptr;      // the owner's PA list (the arena's arenaPages), in list order
+  unsigned count = 0;           // pages
+  bool described = false;       // the physical descriptor stands over pas[]
+  View views[kViews] = {};
+  unsigned viewCount = 0;       // views[0, viewCount), packed
+  PageArena() = default;
+  PageArena(const PageArena &) = delete;
+  PageArena &operator=(const PageArena &) = delete;
+  ~PageArena() { release(); }
+  bool held() const { return list != nullptr; }
+  uint64_t mappedBytes() const
+  {
+    uint64_t bytes = 0;
+    for (unsigned i = 0; i < viewCount; ++i) bytes += views[i].bytes;
+    return bytes;
+  }
+  // Every attach of a session. A fresh arena takes its pages: allocated zeroed, wired one by one, published on the PA list and
+  // cleaned to the Point of Coherence, then described. A parked one is zeroed and cleaned again through its pages, as the
+  // whole-arena bzero was. Either way the SMMU finds no page that is not zeroed and clean. False, holding nothing, when the
+  // pages or the descriptor were refused.
+  bool attach(uint64_t *pageList, uint32_t bytes)
+  {
+    if (!bytes || bytes % 4096) return false;
+    if (held()) {
+      if (pas != pageList || count != bytes / 4096) return false;
+      for (unsigned i = 0; i < count; ++i) {
+        api.zero(pas[i]);
+        api.clean(pas[i]);
+      }
+      return true;
+    }
+    pas = pageList;
+    count = bytes / 4096;
+    list = api.pages(count);
+    if (!list) {
+      reset();
+      return false;
+    }
+    for (Page *p = list; p; p = api.next(p)) api.wire(p);
+    unsigned i = 0;
+    for (Page *p = list; p && i <= count; p = api.next(p)) {   // one step past the count tells a list that is not the pages asked for
+      if (i < count) {
+        pas[i] = api.pa(p);
+        api.clean(pas[i]);
+      }
+      ++i;
+    }
+    described = i == count && api.describe(pas, count);
+    if (!described) release();
+    return described;
+  }
+  // The kernel view of one CPU-touched buffer, taken when first asked for and kept with the arena. Null for any other buffer
+  // (nothing else is ever mapped), and when the kernel map has no room for it. A parked arena's next session may have placed
+  // this slot elsewhere: such a view is dropped and taken again.
+  volatile uint8_t *view(const Buffer &b)
+  {
+    if (!held() || !b.capacity || !cpuTouched(b.type, true)) return nullptr;
+    for (unsigned i = 0; i < viewCount; ++i) {
+      if (views[i].type != b.type || views[i].index != b.index) continue;
+      if (views[i].off == b.off && views[i].bytes == viewLength(b)) return views[i].va;
+      drop(i);
+      break;
+    }
+    if (viewCount == kViews) return nullptr;
+    Map *map = api.map(b.off, viewLength(b));
+    if (!map) return nullptr;
+    View &v = views[viewCount++];
+    v.type = b.type;
+    v.index = b.index;
+    v.off = b.off;
+    v.bytes = viewLength(b);
+    v.map = map;
+    v.va = api.address(map);
+    if (!v.va) {
+      drop(viewCount - 1);
+      return nullptr;
+    }
+    return v.va;
+  }
+  // Make the views exactly the CPU-touched buffers of a layout: one this session never touches goes (a parked arena's previous
+  // session may have copied out where this one writes in place), a missing one is mapped. False when the kernel map refused
+  // one; the views taken until then stay for the release.
+  bool takeViews(const Layout &layout, bool copyOut)
+  {
+    if (!held()) return false;
+    for (unsigned i = viewCount; i;) {
+      --i;
+      const Buffer *b = layout.find(views[i].type, views[i].index);
+      if (!b || !cpuTouched(b->type, copyOut) || views[i].off != b->off || views[i].bytes != viewLength(*b)) drop(i);
+    }
+    for (unsigned n = 0; n < layout.used; ++n)
+      if (cpuTouched(layout.buf[n].type, copyOut) && !view(layout.buf[n])) return false;
+    return true;
+  }
+  // The arena gone: its views first (a page still mapped must never be freed), then the descriptor, then every page, each
+  // after its successor was read. The arena reads empty afterwards, and nothing is held.
+  void release()
+  {
+    while (viewCount) drop(viewCount - 1);
+    if (described) {
+      api.undescribe();
+      described = false;
+    }
+    for (Page *p = list; p;) {
+      Page *next = api.next(p);
+      api.free(p);
+      p = next;
+    }
+    reset();
+  }
+private:
+  void drop(unsigned i)
+  {
+    api.unmap(views[i].map);
+    views[i] = views[--viewCount];
+  }
+  void reset()
+  {
+    list = nullptr;
+    pas = nullptr;
+    count = 0;
+    described = false;
+  }
+};
+
 // The arena's table: its L3 pages are allocated and both L1 entries of its range (HIGH: 2 and 3, LOW: 0 and 1) link their
 // L2 tables, so a session may cross the L1 boundary inside its range. The page count is what decides: today's table
 // (kHighOnlyTablePages) takes HIGH arenas only.
