@@ -313,6 +313,24 @@ int piano_video_native_encoder_close(uint32_t sid) {
 }
 
 namespace {
+// REA-vt-encode-12902: Apple's guest appends the pixel buffer's CV attachments (,pat), the IOSurface bulk block
+// (,bat) and the IOSurface data properties (,dp0..,dp4) after the four core atoms. The keys are the measured ones
+// (AppendPixelBufferAndIOSurfaceAttachments, sub_196ff86c0); the encoder never reads the payloads.
+enum Attachment : unsigned { kPat = 1u << 0, kBat = 1u << 1, kDp0 = 1u << 2, kProbe = kPat, kGuest = kPat | kBat | kDp0,
+                             kEvery = 0x7f };
+static_assert(cc(",pat") == 0x2c706174 && cc(",bat") == 0x2c626174 && cc(",dp0") == 0x2c647030);
+void attachments(Bytes &b, unsigned atoms) {
+  if (atoms & kPat) { // the probe's only CV attachment: {IOSurfaceProperties: {}}
+    Plist p;
+    const int properties = p.dict(nullptr, nullptr, 0), key = p.string("IOSurfaceProperties");
+    parameter(b, cc(",pat"), cc("=pls"), plistBytes(p, p.dict(&key, &properties, 1)));
+  }
+  if (atoms & kBat) parameter(b, cc(",bat"), cc("=dat"), Bytes(132, 0x5a));
+  constexpr uint32_t data[] = {cc(",dp0"), cc(",dp1"), cc(",dp2"), cc(",dp3"), cc(",dp4")};
+  for (unsigned i = 0; i < 5; ++i)
+    if (atoms & (kDp0 << i)) parameter(b, data[i], cc("=dat"), Bytes(64 + 8 * i, uint8_t(0x11 * (i + 1))));
+}
+
 struct Harness {
   std::mutex mutex;
   std::condition_variable cv;
@@ -422,12 +440,13 @@ struct Harness {
     assert(p.integer(p.key(p.top, "Height").value()) == 1080);
     expect(cc("esta"), 0);
   }
-  Bytes frame(Time pts = Pts, const Uuid &uuid = SessionID, int64_t token = Token) {
+  Bytes frame(Time pts = Pts, const Uuid &uuid = SessionID, int64_t token = Token, unsigned atoms = 0) {
     auto b = request(cc("efrm"), uuid);
     integer64(b, cc(",frm"), token);
     parameter(b, cc(",uui"), cc("=uui"), PixelID);
     timeParameter(b, cc(",pts"), pts);
     timeParameter(b, cc(",dur"), Duration);
+    attachments(b, atoms);
     return b;
   }
   void flush(Time cutoff) {
@@ -1254,6 +1273,108 @@ void frameTokenEcho()
   }
 }
 
+// REA-vt-encode-12902: Apple's guest (AppendPixelBufferAndIOSurfaceAttachments, sub_196ff86c0) always appends ,pat
+// (CVBufferGetAttachments) and, when set, ,bat and ,dp0..,dp4. The exact 4/5-field count refused every real frame with
+// -12902. A known attachment atom counts once with its type; the core atoms stay strict and unknown atoms stay refused.
+void frameAttachmentAtoms()
+{
+  iris.args = HevcEnabled;
+  for (bool hevc : {false, true}) {
+    // Per round: the refusals below must leave the encoder, the surface and the lease untouched.
+    const auto submits = iris.submits.load(), mapsBefore = maps.load(), reserves = iris.reserves.load(), prepares = iris.prepares.load();
+    Harness h;
+    h.create(hevc);
+    auto refused = [&](const Bytes &bad) {
+      assert(!h.send(bad, SurfaceID));
+      h.expect(cc("efrm"), vtencode::Parameter);
+    };
+    auto extra = [](Bytes &b, uint32_t key, uint32_t type, size_t bytes) { parameter(b, key, type, Bytes(bytes, 0x5a)); };
+    // An unknown atom, a known key with the wrong type and a key past ,dp4 are refused, alone and beside the guest's set.
+    auto bad = h.frame();
+    extra(bad, cc(",zzz"), cc("=dat"), 8);
+    refused(bad);
+    bad = h.frame();
+    extra(bad, cc(",pat"), cc("=dat"), 132);
+    refused(bad);
+    bad = h.frame();
+    extra(bad, cc(",bat"), cc("=pls"), 8);
+    refused(bad);
+    bad = h.frame();
+    extra(bad, cc(",dp5"), cc("=dat"), 64);
+    refused(bad);
+    bad = h.frame(Pts, SessionID, Token, kGuest);
+    extra(bad, cc(",zzz"), cc("=dat"), 8);
+    refused(bad);
+    bad = h.frame(Pts, SessionID, Token, kGuest);
+    appendKeyFrameOption(bad, true);
+    extra(bad, cc(",dp5"), cc("=dat"), 64);
+    refused(bad);
+    // An attachment never stands in for a bad core atom: the count matches and the core check refuses.
+    auto made = [&](const Uuid &pixel, Time pts, Time duration) {
+      auto b = h.request(cc("efrm"));
+      integer64(b, cc(",frm"), Token);
+      parameter(b, cc(",uui"), cc("=uui"), pixel);
+      timeParameter(b, cc(",pts"), pts);
+      timeParameter(b, cc(",dur"), duration);
+      attachments(b, kPat);
+      return b;
+    };
+    refused(made(Uuid{}, Pts, Duration));                  // a zero pixel UUID
+    refused(made(PixelID, Time{0, 0, 0, 0}, Duration));    // an invalid PTS
+    refused(made(PixelID, Pts, Time{-1001, 30000, 1, 0})); // a negative duration
+    // ,fpr beside the attachments is judged by its dictionary, exactly as without them.
+    bad = h.frame(Pts, SessionID, Token, kGuest);
+    appendKeyFrameOption(bad, true, true);
+    refused(bad);
+    bad = h.frame(Pts, SessionID, Token, kGuest);
+    {
+      Plist p;
+      const int key = p.string("NotAFrameOption"), value = p.boolean(true);
+      parameter(bad, cc(",fpr"), cc("=pls"), plistBytes(p, p.dict(&key, &value, 1)));
+    }
+    assert(!h.send(bad, SurfaceID));
+    h.expect(cc("efrm"), vtencode::Unsupported);
+    // Two ,pat never reach the session: the transport's duplicate-key rule refuses the message without an answer.
+    bad = h.frame(Pts, SessionID, Token, kProbe);
+    attachments(bad, kPat);
+    assert(h.send(bad, SurfaceID));
+    h.empty();
+    // The efrm check alone refuses the same bytes: the count is above the expected one.
+    Header head;
+    assert(header(bad.data(), uint32_t(bad.size()), head));
+    vtencode::Message wire{head, bad.data(), uint32_t(bad.size())};
+    const uint8_t *at = bad.data() + HeaderBytes;
+    for (Atom field; next(at, bad.data() + bad.size(), field);) ++wire.fields;
+    const uint32_t ids[vtcontract::kMaxSidebandSurfaces] = {SurfaceID};
+    auto *s = static_cast<Client *>(h.client)->encoderSession;
+    IOLockLock(s->lock);
+    assert(!encoder::sessionMessage(*s, wire, ids, 1));
+    IOLockUnlock(s->lock);
+    h.expect(cc("efrm"), vtencode::Parameter);
+    assert(iris.submits == submits && maps == mapsBefore && iris.reserves == reserves && iris.prepares == prepares);
+    // The old shapes, the probe's exact one, the guest's full one and every attachment atom: each frame reaches the
+    // encoder and completes; a forced key frame rides the same atoms.
+    const struct { unsigned atoms; bool force; } shapes[] = {
+        {0, false}, {kProbe, false}, {kGuest, false}, {kEvery, false}, {kGuest, true}};
+    unsigned count = 0;
+    for (const auto &[atoms, force] : shapes) {
+      auto b = h.frame(Pts, SessionID, Token, atoms);
+      if (force) appendKeyFrameOption(b, true);
+      assert(!h.send(b, SurfaceID));
+      h.expect(cc("efrm"), 0);
+      const bool sync = !count || force;
+      const auto [id, bytes] = h.emission(0, sync);
+      if (hevc) validateHevcSample(bytes, sync);
+      else validateSample(bytes, Pts, sync);
+      ++count;
+      assert(!h.ack(id) && iris.submits == submits + count);
+    }
+    h.destroySession();
+    h.waitWorker();
+    assert(iris.owner.phase == stream::Owner::Idle);
+  }
+}
+
 void invalidateBeforeEmission()
 {
   for (bool expires : {false, true}) {
@@ -1353,6 +1474,7 @@ int main()
   hevcEncode();
   forcedKeyFrames();
   frameTokenEcho();
+  frameAttachmentAtoms();
   invalidateBeforeEmission();
   abortAndQuarantine();
   assert(unlocks == locks && releases == leases && !sourceLocked);
