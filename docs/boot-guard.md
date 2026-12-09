@@ -137,6 +137,79 @@ piano-boot-guard: healthy after 180 s, but a restart began at 171234 ms (machdep
 0062's wake window now ends with `piano-sleep: the wake went through: the Gunyah watchdog stays on (held by piano-reset-after or
 piano-boot-guard)` when another holder keeps it.
 
+### 5b. The hung-CPU dump (k27 0141)
+
+Until 0141 the verdict above was all the guard said: the CPU's number. Four boots were reset that way (r5u9q ram1 CPU 4, r5u9r-b
+CPU 3, r5u9w-K2 pad1 CPU 5, pad2 inferred) and none of the hypotheses could be settled from it (a masked spin, a lost SGI at the
+GIC CPU interface, a PSCI idle that never woke, a CPU that never cleared `SIGPdisabled`, a stalled SPMI holder). 0141 is
+diagnostic only: the guard's course is the one above; the dump is printed after the verdict line and **before** the 200 ms
+delay and the PSCI reset. It has no boot argument and no switch of its own: it runs with the CPU check
+(`piano-boot-guard-cpus=0` turns both off).
+
+**The records.** Every CPU keeps one 64-byte record (`osfmk/arm64/piano_guard_dump.h`, `struct piano_hb`), written by that CPU
+alone, only while the guard's CPU check is armed: from `cpu_signal_handler_internal` (the IPI it took) and around its idle entry.
+
+| Field | Written | Meaning |
+|---|---|---|
+| `sgi_at`, `sgi_count` | each IPI | `mach_absolute_time` of the last IPI the CPU took (0: none yet), IPIs taken |
+| `sgi_pc`, `sgi_cpsr` | each IPI | the interrupted PC (`ELR_EL1`) and PSTATE (DAIF in bits 9..6, mode in 3..0) from `cpu_int_state` |
+| `sgi_thread`, flag IDLE_THREAD | each IPI | `current_thread()`, and whether it was the CPU's idle thread |
+| `sgi_pmr`, `sgi_rpr`, `sgi_igrpen1` | each IPI | `ICC_PMR_EL1`, `ICC_RPR_EL1`, `ICC_IGRPEN1_EL1` as the SGI was taken |
+| `idle_at`, `idle_entries`, `in_idle` | idle entry (`cpu_idle`) | time of the last idle entry, entries, 1 until the exit |
+| `idle_level`, `idle_param`, flag IDLE_PD | `piano_idle_do` | the piano-cpuidle level (0 = WFI), the PSCI `power_state`, a power-down request |
+| `exit_at` | idle exit | time of the last exit (after the WFI, or the power-down resume) |
+
+Nothing calls into another CPU: the guard reads the records as they are, so a stopped CPU answers with what it wrote last (the
+record of a CPU that still runs may be torn between two fields; a hung CPU's is not). The cost is a few stores and three
+system register reads per IPI and per idle entry.
+
+**The block** (one `printf` per line, every line starts `piano-boot-guard: dump:`; the lines below are what the host test
+`tooling/kernel/test-boot-guard-hung-dump.py` pins, with the values of its fixture):
+
+```
+piano-boot-guard: CPU 5 took no interrupt across 2 ticks (a nop IPI each): hung; no more pings, PSCI reset into ABL fastboot
+piano-boot-guard: dump: CPU 5 hung (no interrupt across 2 ticks), uptime 30312 ms, 8 CPUs, kernel slide 0x1a2b4000 (pc - slide = the unslid address)
+piano-boot-guard: dump: cpu 5 HUNG: proc-state 4 flags 0x3000 sigp 0x0 irq_ex 1234 quiet 2 ticks ipi_cnt 3 nops_sent 2 armcpu sgi 3 timer 9000 | last sgi #3 20102 ms ago pc 0xfffffff0071234a8 cpsr 0x604003c5 daif DAIF mode 0x5 thread 0xfffffe2a1b0c3000 (idle thread) pmr 0xf8 rpr 0x80 igrpen1 1 | idle IN level 1 psci 0x40000001 entry 20099 ms ago exit 20103 ms ago entries 812
+piano-boot-guard: dump: cpu 0 self: ...   (one line per CPU, the same fields; "up", "self" or "not up")
+piano-boot-guard: dump: gate: level 0 of 1, in force n (the gate is still waiting: WFI only), 29 checks, 1 up in a row, armed at 412 ms, now 30310 ms
+piano-boot-guard: dump: ipi_sent 52 ipi_taken 50 (ArmCpu, machdep.armcpu_timer_stats), guard nops sent 12 in 3 ticks
+piano-boot-guard: dump: spmi lock held by tag 0x48414c54 "HALT" depth 1 thread 0xfffffe2a1b0c3000 (cpu 5), the same hold as at the tick before (held since at least then); takes 100 contended 4 taken_over 0 hold_max 33 us wait_max 1881 us
+piano-boot-guard: dump: end (the lines are in the pstore mailbox too)
+```
+
+`flags` is `cpu_data.cpu_flags` (0x3000 = `InitState|StartedState`), `sigp` the CPU's `cpu_signal` (0x80000000 = `SIGPdisabled`:
+the guard never pokes such a CPU, so it can never be named, but the dump shows it), `proc-state` the processor state (4 =
+idle, 6 = running), `irq_ex`/`quiet` the count the guard compares and the ticks it has not moved. `last sgi ... ago` is the age of
+the last *IPI* (the guard's nop, an AST, an xcall), not of the last interrupt: a CPU that only takes its timer keeps an old record.
+`pc - slide` is the unslid kernel address for symbolication. The SPMI line reads the kexts' shared word (`piano_spmi_words`: owner
+tag, depth, holder thread, counts) without taking it, finds the CPU that runs the holder thread now, and says whether owner,
+holder and take count are the same as at the previous tick (the same hold for at least one tick, 10 s). `ipi_sent`/`ipi_taken` are
+ArmCpu's counts (the two numbers `machdep.armcpu_timer_stats` prints), the per-CPU `armcpu sgi/timer` its per-core counts.
+
+**Where it lands.** Every line goes through `printf`, and `console_write` copies each string into the pstore RAM mailbox (k27
+0055: the cvp ring at 0x9cb00000, stored 11 times, which survives the PSCI reset) before any serial output, so a park with no
+console capture still answers: read the mailbox from the maintenance image (`tooling/w49-ultimate-installer/read-xnu-mailbox`) and
+grep `piano-boot-guard: dump:`. The block is about 4 KiB for 8 CPUs (a CPU line is about 400 bytes). A guard reset console (or the mailbox) is checked with
+`grep -c 'piano-boot-guard: dump: ' console.txt`: the head, one line per CPU, the gate, ipi, spmi and end lines (13 for 8 CPUs).
+
+**Reading it** (against REA-k2-stuckcpu-r5u9w.md's ranking):
+
+| The hung CPU's line | Class |
+|---|---|
+| `idle IN level N>0 psci 0x...`, `exit` older than `entry` | H1: a PSCI CPU_SUSPEND whose wake was lost |
+| `idle IN level 0` (WFI) and `quiet 2` | H3: the SGI and the timer PPI never reach a CPU in WFI; compare `pmr`/`rpr`/`igrpen1` of its last IPI with a healthy CPU's, and `armcpu sgi` against the nops sent |
+| `idle out`, a thread that is not the idle thread, the SPMI line names this CPU, `same hold` | H4: an IRQ-masked spin in the SPMI holder |
+| `idle out` and no SPMI holder | H4 elsewhere (a masked spin): the record is where the CPU was last alive, not where it stopped; `pc` says in which code it ran |
+| `last sgi ... never`, `sigp` with 0x80000000, `not up` | H2: the CPU never took its first IPI (`SIGPdisabled` still set) |
+| the 0140 line says `in force n` | the level stayed WFI-only, so H1 is out for this boot |
+
+**Limits.** The PC and DAIF are those of the last IPI, not of the stop (nothing may call into the stopped CPU). The records only exist
+when the guard's CPU check is armed (`piano-boot-guard=SECS`, not deferred, not `piano-boot-guard-cpus=0`). A CPU that took no IPI
+since the guard armed has no record (`never`). The dump is not printed for the health-decision reset (no CPU is named there).
+Tests: `tooling/kernel/test-boot-guard-hung-dump.py` (the record layout, every line, the order before the reset, no new boot
+argument, no cross-CPU call, no write to the SPMI word; with `PIANO_XNU_TREE` also `git apply --check` on a tree with the
+series through 0140). Not run on a tablet yet.
+
 ### 6. Build
 
 ```sh
