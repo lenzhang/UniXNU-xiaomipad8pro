@@ -1296,7 +1296,6 @@ struct KernelHw {
     struct ParkEnv {
       KernelHw &hw;
       bool hasLock() { return hw.arenaCacheLock != nullptr; }
-      int sysctl(int *level, size_t *bytes) { return kernel_sysctlbyname("machdep.piano_vm_pressure_level", level, bytes, nullptr, 0); }
       void lock() { IOLockLock(hw.arenaCacheLock); }
       void unlock() { IOLockUnlock(hw.arenaCacheLock); }
       uint64_t deadline() { uint64_t d; clock_interval_to_deadline(session::kArenaDecayMs, kMillisecondScale, &d); return d; }
