@@ -36,6 +36,13 @@ Order (sessions as in the plan; s = the maintenance RAM image, a = ABL fastboot)
 The pair on the tablet stays bootable: an ESP whose ADT asks for a larger RAM window than boot_a's DarwinBoot takes never boots,
 so esp-final refuses such an ESP until boot-a has written an FD that takes it, and boot-a / rollback boot-a refuse an older FD
 while such an ESP is on the tablet (rollback esp-final first). Each is checked against the tablet's bytes, not the state file.
+The same pair rule for the memory plan (2026-12-10): an ESP whose ADT carries DarwinBoot's memory-plan placeholders
+(darwinboot-dram-banks ... piano-memory-plan, piano-inherited-dma, the optional piano-inherited-dma-why; tooling/adt/
+adt_memory_plan.py) is refused with a boot_a whose DarwinBoot does not write them, and boot-a / rollback boot-a are refused
+while such an ESP is on the tablet and the image's FD does not. That pair does not fail: the placeholders stay zero and XNU runs
+the old plan. The FD's DarwinBoot is read from the image itself (the names in the firmware volume it carries), the ESP's ADT
+from the ESP image; both SHA-256 values are in the refusal. Before the steps run, a session that writes both checks the pair
+of --esp-final and --boot-image on the host.
 Never used: fastboot flash, erase, set_active, any oem to ABL; nothing is written to xbl, abl, tz, hyp, vbmeta, dtbo, persist or
 any _b partition (boot_b is backed up only); vendor_boot_a and init_boot_a are only read and backed up unless step companion-pair
 is explicitly run with --companion-dir. No password anywhere.
@@ -54,6 +61,8 @@ import hashlib
 import http.server
 import importlib.util
 import json
+import lzma
+import mmap
 import os
 import re
 import shlex
@@ -452,6 +461,54 @@ def inflate(path, digest=None):
         yield out
 
 
+# ---- the memory-plan pair rule --------------------------------------------------------------------------------------------
+# An ESP ADT with DarwinBoot's memory-plan placeholders (tooling/adt/adt_memory_plan.py: the universal set, the inherited-DMA
+# count and its optional diagnostic record) needs an FD whose DarwinBoot writes them. With an older FD the boot does not fail:
+# the placeholders stay zero and XNU runs the old plan, so the pair is refused as the RAM-window pair is. Until 2026-12-10 only
+# out-of-tree gates checked it (the step-3 build's G12).
+# The FD is known by its bytes, as the tablet knows it: the names are ASCII literals of DarwinBoot.efi in the firmware volume's
+# LZMA section (the section tooling/switch/check-fd-patch.py reads for build-fd.sh), compressed in the FD as it is stored.
+
+_plan = None
+
+
+def plan_tools():
+    """(tooling/adt/adt_memory_plan.py, tooling/switch/check-fd-patch.py) as modules."""
+    global _plan
+    if _plan is None:
+        _plan = (common.by_path('adt_memory_plan', common.DEVICE / 'tooling/adt/adt_memory_plan.py'),
+                 common.by_path('check_fd_patch', common.DEVICE / 'tooling/switch/check-fd-patch.py'))
+    return _plan
+
+
+def plan_names():
+    """The /chosen memory-plan placeholder names: the set and the optional ones."""
+    memory, _ = plan_tools()
+    return [name for name, _ in memory.PLACEHOLDERS + memory.OPTIONAL_PLACEHOLDERS]
+
+
+def adt_plan_names(adt):
+    """The memory-plan placeholder names an ADT's /chosen carries: adt_memory_plan's own reader; where that reader rejects the
+    tree (a placeholder outside /chosen, trailing bytes), a search for the names, so that a marker is never missed."""
+    memory, _ = plan_tools()
+    if not adt:
+        return set()
+    try:
+        return set(memory.memory_plan_properties(adt)) | set(memory.optional_properties(adt))
+    except (ValueError, struct.error):
+        return {name for name in plan_names() if name.encode() + b'\0' in adt}
+
+
+def fd_plan_names(data):
+    """The memory-plan names the DarwinBoot of an FD writes, or of a boot image carrying it (bytes or an mmap): the names in the
+    firmware volume's LZMA section. None: no such section (not an image of this firmware)."""
+    try:
+        volume = plan_tools()[1].piano_firmware_volume(data)
+    except (ValueError, lzma.LZMAError):
+        return None
+    return {name for name in plan_names() if name.encode() + b'\0' in volume}
+
+
 class Session:
     def __init__(self, a):
         self.a, self.execute = a, not a.dry_run
@@ -480,6 +537,9 @@ class Session:
         self.boot = self.boot_records()
         # What a dry run's earlier steps would have written (boot_a, ESP sha256), for the later steps' pair checks.
         self.sim, self.windows = {}, {}
+        # The memory-plan pair rule's reads (by ESP and by boot_a SHA-256): the names an ESP's ADT carries, the names a boot_a's
+        # DarwinBoot writes.
+        self.plans, self.fds = {}, {}
         self.esp = self.esp_record(a.esp)
         self.nodes = self.state.get('nodes', dict(self.layout.nodes))
         self.sizes = self.state.get('sizes', {'boot_a': common.BOOT_PARTITION_BYTES, 'boot_b': common.BOOT_PARTITION_BYTES,
@@ -503,8 +563,11 @@ class Session:
                 bound = common.boot_fd_bound(record)
                 for name, entry in (record.get('signed') or {}).items():
                     signed[name] = {**entry, 'record': path.name, 'fd_bound': bound}
-                for name in record.get('images') or {}:
-                    unsigned[name] = {'record': path.name, 'fd_bound': bound}
+                images = record.get('images') or {}
+                for name in images:
+                    built = images.get(name) if isinstance(images, dict) else None
+                    unsigned[name] = {'record': path.name, 'fd_bound': bound,
+                                      'sha256': built.get('sha256') if isinstance(built, dict) else None}
         return {'signed': signed, 'unsigned': unsigned}
 
     def boot_identity(self, sha):
@@ -594,18 +657,103 @@ class Session:
         return self.sim.get('esp') or self.esp_state()[1] or self.ledger_esp()[1]
 
     def pair(self, boot_sha, esp_record, what):
-        """The rule: an ESP whose ADT asks for more than boot_a's DarwinBoot takes never boots (DarwinBoot refuses the ADT)."""
+        """The rule: an ESP whose ADT asks for more than boot_a's DarwinBoot takes never boots (DarwinBoot refuses the ADT). And the
+        memory-plan pair rule (pair_plan) for every pair."""
         window = self.esp_window(esp_record)
         name, bound = self.boot_identity(boot_sha)
         if not window or window <= common.OLD_DARWINBOOT_WINDOW_MAX or boot_sha == common.BOOT_A_SHA256:
             self.log(f'  info  {what}: boot_a {name}, ESP {esp_record["image"] if esp_record else "-"} '
                      f'(RAM window {window >> 20 if window else "-"} MiB): every DarwinBoot takes it')
+            self.pair_plan(boot_sha, esp_record, what)
             return
         self.need(bound is not None and bound >= window,
                   f'{what}: boot_a {name} ({boot_sha and boot_sha[:16]}) takes the RAM window of ESP {esp_record["image"]} '
                   f'({window >> 20} MiB): its DarwinBoot\'s bound is {bound >> 20 if bound else "unknown"} MiB' +
                   ('' if bound and bound >= window else ' -> that pair never boots: boot_a first (boot-a with an FD that takes it) '
                    'before esp-final, and rollback esp-final before rollback boot-a'))
+        self.pair_plan(boot_sha, esp_record, what)
+
+    def esp_markers(self, record):
+        """The memory-plan placeholder names in the ADT of every XNU entry of an ESP image: what the ESP asks its DarwinBoot to
+        write (cached by the image's SHA-256). Read from the image itself; empty when there is no image to read: the write steps'
+        preflight (inspect_esp) stops on such an ESP before any pair check."""
+        key = (record or {}).get('sha256')
+        plans = self.__dict__.setdefault('plans', {})   # a session built without __init__ (the unit tests') gets its caches here
+        if key in plans:
+            return plans[key]
+        names, image = set(), OUT / record['image'] if record and record.get('image') else None
+        if image is not None and image.is_file():
+            try:
+                files = common.fat32_read(image)['files']
+                menu = common.toml_loads(files['EFI/UniXNU/unixnu.toml'].decode())
+                for entry in menu.get('entry') or []:
+                    if entry.get('type') == 'xnu':
+                        names |= adt_plan_names(files.get(f'EFI/UniXNU/{entry["path"]}.adt'))
+            except (ValueError, IndexError, KeyError, TypeError, struct.error, OSError):
+                names = set()
+        plans[key] = names
+        return names
+
+    def boot_images(self, boot_sha):
+        """The files that may hold the boot_a contents boot_sha, best first, each with the SHA-256 it must have (None: not
+        recorded): the signed image its record names; a dry run's image that is not signed yet; then any boot_a-sized *.img in
+        out/persistent, one directory deep (a former boot_a kept for rollback), that hashes to it."""
+        if not isinstance(boot_sha, str) or not boot_sha:
+            return []
+        if boot_sha.startswith('planned:'):
+            name = boot_sha.removeprefix('planned:').replace('-signed.img', '.img')
+            return [(OUT / name, (self.boot['unsigned'].get(name) or {}).get('sha256'))]
+        found = [(OUT / name, entry.get('sha256')) for name, entry in self.boot['signed'].items()
+                 if entry.get('sha256') == boot_sha and (OUT / name).is_file()]
+        found += [(path, boot_sha) for pattern in ('*.img', '*/*.img') for path in sorted(OUT.glob(pattern))
+                  if path not in [item for item, _ in found] and path.is_file()
+                  and path.stat().st_size == common.BOOT_PARTITION_BYTES]
+        return found
+
+    def fd_writes(self, boot_sha):
+        """The memory-plan names the DarwinBoot of the boot_a contents boot_sha writes (a set), read from the FD the image
+        carries; None when no file holding these contents is at hand (unknown). Cached by boot_sha."""
+        fds = self.__dict__.setdefault('fds', {})
+        if boot_sha in fds:
+            return fds[boot_sha]
+        names = None
+        for path, digest in self.boot_images(boot_sha):
+            try:
+                with path.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    if not digest or hashlib.sha256(data).hexdigest() == digest:
+                        names = fd_plan_names(data)
+            except (OSError, ValueError):
+                names = None   # cannot be read: not an image to judge
+            if names is not None:
+                break
+        fds[boot_sha] = names
+        return names
+
+    def pair_plan(self, boot_sha, record, what):
+        """The memory-plan pair rule: an ESP whose ADT carries memory-plan placeholders needs boot_a's DarwinBoot to write them.
+        With an FD that does not, the boot does not fail: the placeholders stay zero and XNU runs the old plan. Ubuntu's and
+        stock Android's boot_a boot no ESP."""
+        if not record or boot_sha in (common.BOOT_A_SHA256, common.ANDROID_BOOT_A_SHA256):
+            return
+        markers = self.esp_markers(record)
+        if not markers:
+            return
+        writes = self.fd_writes(boot_sha)
+        name, _ = self.boot_identity(boot_sha)
+        esp = f'ESP {record["image"]} (sha256 {record["sha256"]})'
+        boot = f'boot_a {name} (sha256 {boot_sha})'
+        missing = None if writes is None else sorted(markers - writes)
+        order = ('boot_a first (an FD whose DarwinBoot writes them) before esp-final, and rollback esp-final before '
+                 'rollback boot-a')
+        if missing is None:
+            self.need(False, f'{what}: {esp} carries memory-plan placeholders {sorted(markers)}, but no image of {boot} is at '
+                             f'hand to read its DarwinBoot: the pair is not proven (with an FD that does not write them, that '
+                             f'pair boots the old plan) -> keep an image of that boot_a in out/persistent, or: {order}')
+        elif missing:
+            self.need(False, f'{what}: {esp} carries memory-plan placeholders {missing}, which {boot} does not write -> that '
+                             f'pair boots the old plan: {order}')
+        else:
+            self.log(f'  ok    {what}: the memory-plan placeholders {sorted(markers)} of {esp} are written by {boot}\'s DarwinBoot')
 
     def esp_record(self, name):
         filename = name if name.endswith('.img') else name + '.img'
@@ -2785,6 +2933,8 @@ def check_esp_store_and_pair(s, record):
         s.pair(s.tablet_boot_a(), record, f'{record["image"]} asks for {window >> 20} MiB')
     else:
         s.log(f'  info  {record["image"]}: RAM window {window >> 20 if window else "-"} MiB, which every DarwinBoot takes')
+        if s.esp_markers(record):   # the memory-plan pair rule needs boot_a's DarwinBoot for a window every one takes as well
+            s.pair_plan(s.tablet_boot_a(), record, f'the memory plan of {record["image"]} with boot_a on the tablet')
 
 
 def verify_esp_write(s, record, lun, esp, *, by=None):
@@ -2937,7 +3087,8 @@ def esp_step(s):
 @rollback('esp')
 def esp_back(s):
     """Restore the verified ESP from this session's rollback receipt or NAS backup and read it back. Refuse an ESP whose RAM
-    window boot_a's DarwinBoot cannot take. A pre-ESP backup restores the original linux_rootfs tail."""
+    window boot_a's DarwinBoot cannot take, or whose memory-plan placeholders it does not write. A pre-ESP backup restores the
+    original linux_rootfs tail."""
     saved = s.state.get('esp_rollback')
     record = s.preflight_esp(saved['image'], digest=saved['sha256']) if saved else verified_esp_backup(s)
     lun, esp = esp_write_target(s, allow_missing=not record)
@@ -2947,6 +3098,8 @@ def esp_back(s):
         window = s.esp_window(record)
         if window and window > common.OLD_DARWINBOOT_WINDOW_MAX:
             s.pair(s.tablet_boot_a(), record, f'the backed-up ESP {record["image"]} asks for {window >> 20} MiB')
+        elif s.esp_markers(record):
+            s.pair_plan(s.tablet_boot_a(), record, f'the memory plan of the backed-up ESP {record["image"]} with boot_a on the tablet')
         why = common.entry_uses_rootfs({'type': 'xnu', 'args': (record.get('cmdlines') or {}).get(record.get('default'), '')})
         if why:
             _, image, magic = root_manifest(s, 'linux_rootfs')
@@ -3212,6 +3365,8 @@ def ram_boot_a(s):
     window = s.esp_window(esp)
     s.need(bool(entry) and (window or 0) <= entry['fd_bound'],
            f'the ESP on the tablet ({esp["image"] if esp else "unknown"}, RAM window {window >> 20 if window else "-"} MiB) boots with this FD')
+    if entry:
+        s.pair_plan(entry['sha256'], esp, 'the memory plan of the ESP on the tablet with this FD')
     guid = s.gpt['esp_guid'] if s.gpt else '<esp guid>'
     if not s.wait(s.serial, True, 240):
         raise Stop('no ABL fastboot (from the installed system: usb-console.py --send "reset fastboot" --capture 5)')
@@ -3295,9 +3450,12 @@ def map_boot_a(s):
 
 def check_boot_image_pair(s, sha, what, *, require_esp=False):
     """Before boot_a gets the contents SHA: the ESP on the tablet (read from it) must boot with their DarwinBoot (the pair rule).
-    An FD whose DarwinBoot takes every window needs no read; Ubuntu's boot_a boots no ESP."""
+    An FD whose DarwinBoot takes every window and writes every memory-plan placeholder needs no read; Ubuntu's boot_a boots
+    no ESP."""
     name, bound = s.boot_identity(sha)
-    if not require_esp and (sha == common.BOOT_A_SHA256 or (bound and bound >= common.DARWIN_WINDOW_MAX)):
+    every = (not require_esp and sha != common.BOOT_A_SHA256 and bool(bound) and bound >= common.DARWIN_WINDOW_MAX
+             and s.fd_writes(sha) == set(plan_names()))
+    if not require_esp and (sha == common.BOOT_A_SHA256 or every):
         s.log(f'  info  {what}: {name} (DarwinBoot window up to {bound >> 20 if bound else "-"} MiB): every ESP\'s window boots')
         return
     esp_sha = s.tablet_esp(verify_partition=True)
@@ -3453,7 +3611,8 @@ def companion_pair_back(s):
 def boot_a_step(s):
     """boot_a = the signed image (--boot-image: a signed image of boot.json or boot-v*.json; the signed v2 test image is the
     fallback), written by dd from the maintenance image so slot A's successful bit and retry count stay as they are. Read back
-    whole. Refused when the ESP on the tablet asks for a RAM window this image's DarwinBoot does not take (the pair rule)."""
+    whole. Refused when the ESP on the tablet asks for a RAM window this image's DarwinBoot does not take, or carries
+    memory-plan placeholders it does not write (the pair rule)."""
     image, entry, selector = signed_boot_image(s)
     signed = entry.get('sha256')
     if selector:
@@ -3545,7 +3704,7 @@ def verify_boot_rollback(s, name, digest):
 def boot_a_back(s):
     """boot_a as backed up (the verified backup boot_a of this backup set: Ubuntu's 389d4271 when the install started, the
     image of before in a later set), read back. Refused while the ESP on the tablet asks for a RAM window the backup's DarwinBoot
-    does not take: rollback esp-final first (the pair rule)."""
+    does not take, or carries memory-plan placeholders it does not write: rollback esp-final first (the pair rule)."""
     selector = bool(s.state.get('selector_write_sha256'))
     if selector:
         require_abl_check(s)
@@ -4484,9 +4643,13 @@ def main():
             raise Stop(f'install writes are on HOLD ({hold})')
         for kind, name in todo:
             if kind == 'step' and name in ('esp', 'esp-final', 'esp-delta'):
-                s.preflight_esp(a.esp_final if name == 'esp-final' else a.esp)
+                record = s.preflight_esp(a.esp_final if name == 'esp-final' else a.esp)
                 if name == 'esp-delta' or (s.ledger_esp()[0] and not s.state.get('backups', {}).get(s.layout.esp_backup_key)):
                     installed_esp(s)
+                if any(k == 'step' and step == 'boot-a' for k, step in todo):
+                    # this session writes both: their memory-plan pair is checked here, before anything is sent
+                    s.pair_plan((s.boot['signed'].get(a.boot_image) or {}).get('sha256') or f'planned:{a.boot_image}', record,
+                                f'{name} {record["image"]} with --boot-image {a.boot_image} in this session')
         localnet_preflight(s)
         for kind, name in todo:
             table = ROLLBACKS if kind == 'rollback' else STEPS
