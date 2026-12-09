@@ -31,10 +31,18 @@
                  let language = n.string(Some("air.language_version"))?;
                  // Apple's OpenGL front end names a linked program's module "OpenGL Program".
                  if !matches!(language, b"Metal" | b"OpenGL GLSL" | b"OpenGL Program") {
-@@ -330,7 +349,10 @@
-             // Apple's OpenGL front end states fast math both disabled and enabled in a linked program's
-             // merged list. Precise math is a valid lowering of either statement, so it wins.
-             Some(_) if precise_wins => *slot = Some(false),
+@@ -325,12 +344,15 @@
+             _ => return Err(site.err(AbiError::UnknownKey, key)),
+         };
+         match *slot {
++            // Apple's OpenGL front end repeats fast math in a linked program's merged list. Precise
++            // math is a valid lowering of either statement, so it wins even over an equal repeat.
++            Some(_) if precise_wins => *slot = Some(false),
+             // A repeat states nothing new (upstream 8df330490).
+             Some(stated) if stated == value => {}
+-            // Apple's OpenGL front end states fast math both disabled and enabled in a linked program's
+-            // merged list. Precise math is a valid lowering of either statement, so it wins.
+-            Some(_) if precise_wins => *slot = Some(false),
 -            Some(_) => return Err(site.err(AbiError::BadValue, key)),
 +            // A linked program merges its own option list with each linked module's: the program's
 +            // statement comes first and wins; a later module's statement describes that module, not
@@ -71,13 +79,13 @@
      );
      // A language other than Metal.
      expect_abi(
-@@ -2494,11 +2500,14 @@
+@@ -2494,30 +2500,56 @@
          })
      };
      let glsl_program = options(&[
-+        // The program's statements first, then GLDBuiltins' merged statements.
-         "air.compile.fast_math_disable",
--        "air.compile.fast_math_enable",
+-        "air.compile.fast_math_disable",
++        // The 10780 program's statements first, then GLDBuiltins' merged statements.
+         "air.compile.fast_math_enable",
          "air.compile.denorms_disable",
          "air.compile.native_double_disable",
          "air.compile.framebuffer_fetch_disable",
@@ -87,7 +95,13 @@
      ])
      .expect("the GL front end's merged option list");
      assert_eq!(glsl_program.compile.fast_math, Some(false));
-@@ -2511,13 +2520,36 @@
+     assert!(glsl_program.compile.denorms_disable);
+     assert_eq!(glsl_program.compile.framebuffer_fetch, Some(false));
+     for (names, want) in [
+-        (&["air.compile.fast_math_enable", "air.compile.fast_math_enable"][..], Some(true)),
++        (&["air.compile.fast_math_enable", "air.compile.fast_math_enable"][..], Some(false)),
+         (&["air.compile.fast_math_enable", "air.compile.fast_math_disable", "air.compile.fast_math_enable"], Some(false)),
+         (&["air.compile.denorms_disable", "air.compile.denorms_disable"], None),
      ] {
          assert_eq!(options(names).expect("accepted").compile.fast_math, want, "{names:?}");
      }
