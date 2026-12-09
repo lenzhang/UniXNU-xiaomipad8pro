@@ -21,6 +21,7 @@ from pathlib import Path
 
 DEVICE = Path(__file__).resolve().parents[2]
 BLOCK = 0x200000
+PRAM_SIZE = 0x100000                     # the panic region: XNU maps it at every boot (test-adt-panic-pram.py)
 DARWIN_WINDOW_MAX, OLD_MAX = 0x340000000, 0x200000000
 BOOTSTRAP_PAGES_L2 = 48                 # current k27 0051
 BOOTSTRAP_PAGES_PLAN = 64               # WP1's excluded/outside-capable table
@@ -168,8 +169,16 @@ def run_plan(a, c, kc_base, kc_end):
         regions = (plan.window_base + plan.window_size - 1) // (1 << 30) - plan.window_base // (1 << 30) + 1
         if 2 + 2 * regions > BOOTSTRAP_PAGES_PLAN:
             problems.append(f'{2 + 2 * regions} bootstrap pages needed, the memory-plan kernel has {BOOTSTRAP_PAGES_PLAN}')
-        if plan.pram_base < plan.window_base + plan.window_size:
-            problems.append(f'/pram {plan.pram_base:#x} overlaps the window ending {plan.window_base + plan.window_size:#x}')
+        window_end = plan.window_base + plan.window_size
+        if plan.pram_base < window_end:
+            problems.append(f'/pram {plan.pram_base:#x} overlaps the window ending {window_end:#x}')
+        if plan.pram_base % BLOCK or plan.pram_base + PRAM_SIZE > plan.main_end:
+            problems.append(f'/pram {plan.pram_base:#x} is not 2 MiB-aligned inside MAIN ending {plan.main_end:#x}')
+        if plan.level == 0 and window_end != plan.pram_base:
+            # The rule (0006 MEMORY_PLAN_PRAM_BELOW_TOP): the window ends where /pram starts; the old 4 MiB headroom left a
+            # further 2 MiB unmanaged below it.
+            problems.append(f'the window ends {window_end:#x}, not at /pram {plan.pram_base:#x} (a MemoryPlan from before the '
+                            f'window-at-/pram rule leaves {(plan.pram_base - window_end) >> 20} MiB unmanaged)')
     print(f'MemoryPlan L{plan.level} (reason {plan.reason}): Used {used:#x} ({(used + (1 << 20) - 1 >> 20)} MiB), '
           f'window {plan.window_base:#x}..{plan.window_base + plan.window_size:#x} ({plan.window_size >> 20} MiB), '
           f'MAIN end {plan.main_end:#x}, /pram {plan.pram_base:#x}')

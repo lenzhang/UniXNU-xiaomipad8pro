@@ -195,7 +195,7 @@ class Table(unittest.TestCase):
                 self.assertEqual(plans.ranges(plan, 'excluded'), [(base, size) for base, size in want['excluded']])
                 holes = list(fixture['holes'])            # (base, size), as the probed plan excludes them
                 self.assertEqual([(base, size) for base, size in want['excluded']], holes, 'the probed plan excludes its holes')
-                self.assertEqual(plan.usable, (want['main_span'] - 4 * MIB) - sum(size for _, size in holes))
+                self.assertEqual(plan.usable, (want['main_span'] - 2 * MIB) - sum(size for _, size in holes))
                 if name == '24g':
                     self.assertNotEqual(holes, [(a, b - a) for a, b in plans.HIGH_HOLES], 'the 24 GB unit\'s own holes')
                     self.assertEqual(plan.usable, want['usable'], 'the usable size of the unit\'s /chosen piano-memory-plan')
@@ -701,8 +701,8 @@ class Adts(unittest.TestCase):
         self.assertEqual((fact['level'], fact['window_base'], fact['window'], fact['main_end']),
                          (0, want['window_base'], want['window_bytes'], top))
         line = identity.dram_cross_check(fact, top)
-        self.assertIn('DRAM 0x80000000 + 16384 MiB (DDR top 0xc00000000), L0 plan 1: window 0x880000000..0xbffc00000 '
-                      '(14332 MiB), 3 bank(s), 3 excluded and 11 outside runs (300 MiB adopted)', line)
+        self.assertIn('DRAM 0x80000000 + 16384 MiB (DDR top 0xc00000000), L0 plan 1: window 0x880000000..0xbffe00000 '
+                      '(14334 MiB), 3 bank(s), 3 excluded and 11 outside runs (300 MiB adopted)', line)
         self.assertTrue(line.endswith('unit DDR top 0xc00000000: matches'), line)
         self.assertIn('LESS than the unit\'s own: re-probe', identity.dram_cross_check(fact, 0xe00000000))
         self.assertIn('MORE (the unit\'s is a lower bound)', identity.dram_cross_check(fact, 0xb00000000))

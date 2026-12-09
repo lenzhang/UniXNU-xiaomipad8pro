@@ -69,7 +69,7 @@ class CheckMemoryPlan(unittest.TestCase):
         adt, collection, fdt, efi = self.case('16g')
         out = self.run_check(adt, collection, '--fdt', fdt, '--efi-map', efi)
         self.assertIn('MemoryPlan L0', out)
-        self.assertIn('window 0x880000000..0xbffc00000', out)
+        self.assertIn('window 0x880000000..0xbffe00000', out)   # the window ends at /pram's start
         self.assertIn('/pram 0xbffe00000', out)
         self.assertIn('excluded 3', out)
         self.assertIn('bootstrap limit 64 pages', out)
@@ -80,6 +80,7 @@ class CheckMemoryPlan(unittest.TestCase):
         self.assertIn('MemoryPlan L0', out)
         self.assertIn('MAIN end 0xe00000000', out)
         self.assertIn('/pram 0xdffe00000', out)
+        self.assertIn('..0xdffe00000 (', out)   # pad2: the window ends at /pram's start too
 
     def test_missing_fdt_l1(self):
         adt, collection, _, efi = self.case('l1')

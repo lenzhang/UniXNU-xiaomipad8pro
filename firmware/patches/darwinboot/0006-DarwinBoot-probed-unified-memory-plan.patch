@@ -2126,10 +2126,10 @@ index 0000000..0f2c9f0
 +#endif
 diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
 new file mode 100644
-index 0000000..0366bc5
+index 0000000..eccb7d3
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/MemoryPlan.h
-@@ -0,0 +1,1019 @@
+@@ -0,0 +1,1023 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_MEMORY_PLAN_H
 +#define DARWINBOOT_MEMORY_PLAN_H
@@ -2147,7 +2147,7 @@ index 0000000..0366bc5
 +#define MEMORY_PLAN_SAFE_BASE           0x8c0000000ULL
 +#define MEMORY_PLAN_MIN_WINDOW          0xc0000000ULL       // 3 GiB
 +#define MEMORY_PLAN_PRAM_SIZE           0x100000ULL
-+#define MEMORY_PLAN_TOP_HEADROOM        0x400000ULL         // /pram plus the old block-offset guard
++#define MEMORY_PLAN_PRAM_BELOW_TOP      0x200000ULL         // /pram starts this far under MAIN's end (its 1 MiB, then 1 MiB unmanaged); the window ends at /pram's start
 +#define MEMORY_PLAN_EXCLUDED_RESERVE(S) (((S) / 64ULL) > 0x2000000ULL ? ((S) / 64ULL) : 0x2000000ULL)
 +#define MEMORY_PLAN_MAX_BANKS           16u
 +#define MEMORY_PLAN_MAX_HIGH            17u                 // at most 16 excluded holes
@@ -2212,8 +2212,8 @@ index 0000000..0366bc5
 +
 +typedef struct {
 +  MEMORY_PLAN_U64 window_base;
-+  MEMORY_PLAN_U64 window_size;       // boot_args MemorySize; MAIN less 4 MiB
-+  MEMORY_PLAN_U64 main_end;          // the first byte above MAIN (before the 4 MiB headroom)
++  MEMORY_PLAN_U64 window_size;       // boot_args MemorySize; MAIN less 2 MiB (it ends at /pram's start)
++  MEMORY_PLAN_U64 main_end;          // the first byte above MAIN (/pram sits 2 MiB under it)
 +  MEMORY_PLAN_U64 pram_base;
 +  MEMORY_PLAN_U64 dram_base;
 +  MEMORY_PLAN_U64 dram_size;         // sum of DDR banks, not the address-space span
@@ -2640,7 +2640,7 @@ index 0000000..0366bc5
 +  if (!mp_normalize(runs, &n)) { plan->level = MEMORY_PLAN_LEVEL_REFUSE; return; }
 +  // Each run is measured between its two aligned ends before one is chosen: the base is the run's start rounded up to a
 +  // block plus the kernel's offset in its block, and /pram sits 2 MiB below the run's end rounded down to a block, so the
-+  // window (the 4 MiB top headroom kept) is the whole blocks between them. A run that does not start or end on a block
++  // window (it ends at /pram's start, no further headroom) is the whole blocks between them. A run that does not start or end on a block
 +  // gives what lies between; it is not refused for crossing the /pram its own length pointed at.
 +  MEMORY_PLAN_U64 best = 0;
 +  for (unsigned int i = 0; i < n; ++i) {
@@ -2648,7 +2648,7 @@ index 0000000..0366bc5
 +    base += kernel_offset & (MEMORY_PLAN_BLOCK - 1);
 +    MEMORY_PLAN_U64 end = runs[i].base + runs[i].size;
 +    if (base < runs[i].base || base >= end) { continue; }
-+    MEMORY_PLAN_U64 pram = (end & ~(MEMORY_PLAN_BLOCK - 1)) - MEMORY_PLAN_TOP_HEADROOM / 2;
++    MEMORY_PLAN_U64 pram = (end & ~(MEMORY_PLAN_BLOCK - 1)) - MEMORY_PLAN_PRAM_BELOW_TOP;
 +    MEMORY_PLAN_U64 bytes = pram > base ? (pram - base) & ~(MEMORY_PLAN_BLOCK - 1) : 0;
 +    if (bytes >= MEMORY_PLAN_MIN_WINDOW && bytes > best) {
 +      best = bytes; plan->window_base = base; plan->window_size = bytes; plan->main_end = end; plan->pram_base = pram;
@@ -2772,13 +2772,17 @@ index 0000000..0366bc5
 +    plan->stranded_bytes += w.high[first].size;
 +  }
 +  if (first == w.high_count || (w.high[first].base & (MEMORY_PLAN_BLOCK - 1)) ||
-+      (span & (MEMORY_PLAN_BLOCK - 1)) || span < MEMORY_PLAN_MIN_WINDOW + MEMORY_PLAN_TOP_HEADROOM) {
++      (span & (MEMORY_PLAN_BLOCK - 1)) || span < MEMORY_PLAN_MIN_WINDOW + MEMORY_PLAN_PRAM_BELOW_TOP) {
 +    reason = first == w.high_count ? MEMORY_PLAN_REASON_PLACEMENT : MEMORY_PLAN_REASON_ALIGNMENT; goto fallback;
 +  }
 +  plan->level = MEMORY_PLAN_LEVEL_L0; plan->reason = MEMORY_PLAN_REASON_NONE;
-+  plan->window_base = w.high[first].base; plan->window_size = span - MEMORY_PLAN_TOP_HEADROOM;
++  // The window ends where /pram starts: MAIN's end is a block (the span and the base are), /pram is the block below it, and the
++  // window is the whole blocks from its base up to that block. The panic region is never inside the window.
++  plan->window_base = w.high[first].base; plan->window_size = span - MEMORY_PLAN_PRAM_BELOW_TOP;
 +  plan->main_end = w.high[w.high_count - 1].base + w.high[w.high_count - 1].size;
-+  plan->pram_base = plan->main_end - MEMORY_PLAN_TOP_HEADROOM / 2;
++  plan->pram_base = plan->main_end - MEMORY_PLAN_PRAM_BELOW_TOP;
++  if ((plan->pram_base & (MEMORY_PLAN_BLOCK - 1)) || plan->window_base + plan->window_size > plan->pram_base ||
++      plan->pram_base + MEMORY_PLAN_PRAM_SIZE > plan->main_end) { reason = MEMORY_PLAN_REASON_ALIGNMENT; goto fallback; }
 +  plan->high_count = w.high_count - first;
 +  for (unsigned int i = 0; i < plan->high_count; ++i) { plan->high[i] = w.high[first + i]; }
 +  MEMORY_PLAN_U64 window_end = plan->window_base + plan->window_size;
@@ -3541,7 +3545,7 @@ index 0000000..e00efa2
 +}
 diff --git a/Test/clean-runs.c b/Test/clean-runs.c
 new file mode 100644
-index 0000000..be00b33
+index 0000000..a6f8013
 --- /dev/null
 +++ b/Test/clean-runs.c
 @@ -0,0 +1,153 @@
@@ -3565,10 +3569,10 @@ index 0000000..be00b33
 +  return MemoryPlanCleanRuns(wb, ws, holes, hn, db, ds, out, MEMORY_PLAN_MAX_CLEAN, n);
 +}
 +
-+// pad1 12-08 (check-ram-window-universal-L0-16g): window 0x880000000..0xbffc00000, three excluded holes, Used from the KG-b line.
++// pad1 12-08 (check-ram-window-universal-L0-16g): window 0x880000000..0xbffe00000 (the window ends at /pram), three excluded holes, Used from the KG-b line.
 +static void test_pad1(void) {
 +  const R holes[] = {{0x8af6fd000ULL, 0x903000ULL}, {0x8b5500000ULL, 0x200000ULL}, {0x8b7500000ULL, 0x8b00000ULL}};
-+  const MEMORY_PLAN_U64 wb = 0x880000000ULL, we = 0xbffc00000ULL, used = 0xbf04000ULL;
++  const MEMORY_PLAN_U64 wb = 0x880000000ULL, we = 0xbffe00000ULL, used = 0xbf04000ULL;
 +  R out[MEMORY_PLAN_MAX_CLEAN]; unsigned int n = 99;
 +  assert(clean(wb, we - wb, holes, 3, wb, used, out, &n) && n == 4);
 +  assert(out[0].base == wb + used && out[0].size == 0x8af6fd000ULL - (wb + used));   // starts at Address + Used, stops at hole 1
@@ -4604,7 +4608,7 @@ index 0000000..b018e49
 +}
 diff --git a/Test/memory-plan.c b/Test/memory-plan.c
 new file mode 100644
-index 0000000..cd67dbd
+index 0000000..629c082
 --- /dev/null
 +++ b/Test/memory-plan.c
 @@ -0,0 +1,635 @@
@@ -4728,16 +4732,16 @@ index 0000000..cd67dbd
 +// The 16g fixture's L0 plan as MemoryPlanBuild gives it (tooling/adt/test-memory-plan.py: four high runs, three holes).
 +static void l0_fixture(MEMORY_PLAN *p) {
 +  mp_zero(p, sizeof(*p));
-+  p->level = MEMORY_PLAN_LEVEL_L0; p->window_base = 0x880000000ULL; p->window_size = 14 * GiB - 4 * MiB;
++  p->level = MEMORY_PLAN_LEVEL_L0; p->window_base = 0x880000000ULL; p->window_size = 14 * GiB - 2 * MiB;
 +  p->main_end = 0xc00000000ULL; p->pram_base = 0xbffe00000ULL; p->dram_base = 0x80000000ULL; p->dram_size = 16 * GiB;
-+  p->usable = 0x3765fd000ULL; p->bank_count = 3; p->excluded_count = 3; p->low_count = 1; p->high_count = 4;
++  p->usable = 0x3767fd000ULL; p->bank_count = 3; p->excluded_count = 3; p->low_count = 1; p->high_count = 4;
 +  set_range(&p->banks[0], 0x80000000ULL, 0x100000000ULL); set_range(&p->banks[1], 0x880000000ULL, 0xa00000000ULL);
 +  set_range(&p->banks[2], 0xa00000000ULL, 0xc00000000ULL);
 +  set_range(&p->excluded[0], 0x8af6fd000ULL, 0x8b0000000ULL); set_range(&p->excluded[1], 0x8b5500000ULL, 0x8b5700000ULL);
 +  set_range(&p->excluded[2], 0x8b7500000ULL, 0x8c0000000ULL);
 +  set_range(&p->low[0], 0x89e00000ULL, 0xa7600000ULL); p->outside_bytes = p->low[0].size;
 +  set_range(&p->high[0], 0x880000000ULL, 0x8af6fd000ULL); set_range(&p->high[1], 0x8b0000000ULL, 0x8b5500000ULL);
-+  set_range(&p->high[2], 0x8b5700000ULL, 0x8b7500000ULL); set_range(&p->high[3], 0x8c0000000ULL, 0xbffc00000ULL);
++  set_range(&p->high[2], 0x8b5700000ULL, 0x8b7500000ULL); set_range(&p->high[3], 0x8c0000000ULL, 0xbffe00000ULL);
 +}
 +// The placeholders are little-endian (mp_put64), unlike the FDT.
 +static MEMORY_PLAN_U64 le64(const unsigned char *p) {
@@ -5553,7 +5557,7 @@ index 0000000..ff72964
 +print('PASS: universal ADT placeholders validate; old ADT selects L2; partial/nonzero/misplaced/malformed sets refuse')
 diff --git a/Test/test-memory-plan-allocate.py b/Test/test-memory-plan-allocate.py
 new file mode 100644
-index 0000000..c5c00e5
+index 0000000..39c4664
 --- /dev/null
 +++ b/Test/test-memory-plan-allocate.py
 @@ -0,0 +1,340 @@
@@ -5666,16 +5670,16 @@ index 0000000..c5c00e5
 +  g_events = g_refuses = 0;
 +  memcpy(g_map, measured, sizeof(measured));
 +  if (plan == 0) {
-+    g_plan.level = 0; g_plan.window_base = 0x880000000ULL; g_plan.window_size = (14ULL << 30) - (4ULL << 20);
++    g_plan.level = 0; g_plan.window_base = 0x880000000ULL; g_plan.window_size = (14ULL << 30) - (2ULL << 20);
 +    g_plan.main_end = 0xc00000000ULL; g_plan.pram_base = 0xbffe00000ULL; g_plan.dram_base = 0x80000000ULL; g_plan.dram_size = 16ULL << 30;
-+    g_plan.usable = 0x3765fd000ULL; g_plan.bank_count = 3; g_plan.excluded_count = 3; g_plan.low_count = 1; g_plan.high_count = 4;
++    g_plan.usable = 0x3767fd000ULL; g_plan.bank_count = 3; g_plan.excluded_count = 3; g_plan.low_count = 1; g_plan.high_count = 4;
 +    range(&g_plan.banks[0], 0x80000000ULL, 0x100000000ULL); range(&g_plan.banks[1], 0x880000000ULL, 0xa00000000ULL);
 +    range(&g_plan.banks[2], 0xa00000000ULL, 0xc00000000ULL);
 +    range(&g_plan.excluded[0], 0x8af6fd000ULL, 0x8b0000000ULL); range(&g_plan.excluded[1], 0x8b5500000ULL, 0x8b5700000ULL);
 +    range(&g_plan.excluded[2], 0x8b7500000ULL, 0x8c0000000ULL);
 +    range(&g_plan.low[0], 0x89e00000ULL, 0xa7600000ULL); g_plan.outside_bytes = g_plan.low[0].size;
 +    range(&g_plan.high[0], 0x880000000ULL, 0x8af6fd000ULL); range(&g_plan.high[1], 0x8b0000000ULL, 0x8b5500000ULL);
-+    range(&g_plan.high[2], 0x8b5700000ULL, 0x8b7500000ULL); range(&g_plan.high[3], 0x8c0000000ULL, 0xbffc00000ULL);
++    range(&g_plan.high[2], 0x8b5700000ULL, 0x8b7500000ULL); range(&g_plan.high[3], 0x8c0000000ULL, 0xbffe00000ULL);
 +  } else if (plan == 1) {
 +    // A map whose only high run is 0x880000000..0x980000000 gives L0 nothing and L1 less than 3 GiB.
 +    g_map[1].size = 4ULL << 30; g_map[2].size = 0;
@@ -5783,21 +5787,21 @@ index 0000000..c5c00e5
 +    assert (status, address, allocated) == (0, 0x880000000, 4), (hex(status), hex(address), allocated)
 +    takes = [i for i, line in enumerate(lines) if line.startswith('take ')]
 +    assert len(takes) == 4
-+    plan_line = [i for i, line in enumerate(lines) if line.startswith('DARWINBOOT: memory-plan L0 reason 0 base 0x880000000 window 0x37fc00000')]
++    plan_line = [i for i, line in enumerate(lines) if line.startswith('DARWINBOOT: memory-plan L0 reason 0 base 0x880000000 window 0x37fe00000')]
 +    assert len(plan_line) == 1 and plan_line[0] < takes[0], lines
 +    assert sum(line.startswith('DARWINBOOT: memory-plan outside candidate ') for line in lines) == 1
 +    assert [line for line in lines if line.startswith('DARWINBOOT: memory-plan excluded ')] == [
 +        'DARWINBOOT: memory-plan excluded 0x8af6fd000..0x8b0000000',
 +        'DARWINBOOT: memory-plan excluded 0x8b5500000..0x8b5700000',
 +        'DARWINBOOT: memory-plan excluded 0x8b7500000..0x8c0000000'], lines
-+    runs = [(0x880000000, 0x8af6fd000), (0x8b0000000, 0x8b5500000), (0x8b5700000, 0x8b7500000), (0x8c0000000, 0xbffc00000)]
++    runs = [(0x880000000, 0x8af6fd000), (0x8b0000000, 0x8b5500000), (0x8b5700000, 0x8b7500000), (0x8c0000000, 0xbffe00000)]
 +    for index, (base, end) in enumerate(runs):
 +        assert lines[takes[index]] == f'take 0x{base:x}+0x{end - base:x}', lines[takes[index]]
 +        assert lines[takes[index] + 1] == f'DARWINBOOT: memory-plan run 0x{base:x}..0x{end:x} allocated', lines
-+    assert lines[-1] == 'DARWINBOOT: memory-plan run 0x8c0000000..0xbffc00000 allocated'
++    assert lines[-1] == 'DARWINBOOT: memory-plan run 0x8c0000000..0xbffe00000 allocated'
 +    assert not any(word in line for line in lines for word in ('fallback', 'refused', 'released', 'give '))
 +    assert (plan.level, plan.reason, plan.high_count, plan.window_base) == (0, 0, 4, 0x880000000)
-+    assert U64(M['Window']) == 0x37fc00000 and U64(M['DramBase']) == 0x80000000 and U64(M['DramSize']) == 0x400000000
++    assert U64(M['Window']) == 0x37fe00000 and U64(M['DramBase']) == 0x80000000 and U64(M['DramSize']) == 0x400000000
 +    assert (U64(M['Pram']), U64(M['Pram'] + 8)) == (0xbffe00000, 0x100000)
 +    assert [(U64(M['Banks'] + 16 * i), U64(M['Banks'] + 16 * i + 8)) for i in range(3)] == [
 +        (0x80000000, 2 * GiB), (0x880000000, 6 * GiB), (0xa00000000, 8 * GiB)] and U64(M['Banks'] + 48) == 0

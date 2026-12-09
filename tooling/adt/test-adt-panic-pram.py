@@ -151,6 +151,30 @@ class PanicPramArithmetic(unittest.TestCase):
                                 'the window covers the panic region at some collection offset')
         self.assertEqual([row.name for row in profiles.LEGACY_ROWS], ['8g', '12g', '16g'])
 
+    def test_probed_window_ends_at_pram_and_never_covers_it(self):
+        """The 0006 plan's window ends where /pram starts (MEMORY_PLAN_PRAM_BELOW_TOP, no 4 MiB headroom): the 2 MiB block
+        /pram sits in is the only thing between the window and MAIN's end. /pram (1 MiB, 2 MiB-aligned) stays outside the
+        managed window and inside MAIN on every capacity, derived from the probed top and never a per-unit constant."""
+        profiles = load('ram_profiles', TOOLS / 'ram_profiles.py')
+        for row in profiles.PROFILES:
+            fixture = profiles.fixture(row.name)['expected']
+            with self.subTest(capacity=row.name):
+                top, base, size = row.run_top, row.pram_base, profiles.PRAM_SIZE
+                window_base = fixture['window_base']
+                window_end = window_base + fixture['window_bytes']
+                self.assertEqual(row.window_top, base, 'the window top is /pram\'s start')
+                self.assertEqual(window_end, base, 'the fixture\'s window ends at /pram')
+                self.assertEqual(base, top - BLOCK, 'derived: the top less one block')
+                self.assertEqual(base % BLOCK, 0, '/pram stays 2 MiB-aligned')
+                self.assertEqual(window_end % BLOCK, 0, 'the window is whole blocks (DarwinWindowSizeValid)')
+                self.assertLessEqual(window_end, base, 'the window never covers /pram')
+                self.assertLessEqual(base + size, top, '/pram is inside MAIN')
+                self.assertEqual(row.window_bytes, fixture['window_bytes'], 'the row derives the fixture\'s window')
+                self.assertEqual(top - window_end, BLOCK, 'the window top is one block under MAIN\'s end (was two blocks)')
+        # The two units: pad1 (16 GB, label 0xc00000000) and pad2 (24 GB, label 0xe00000000).
+        self.assertEqual({r.name: r.window_top for r in profiles.PROFILES if r.name in ('16g', '24g')},
+                         {'16g': 0xbffe00000, '24g': 0xdffe00000})
+
 
 class PanicPramGenerated(unittest.TestCase):
     """The generated ADT bytes, when this host can run the generator."""

@@ -116,6 +116,16 @@ class MemoryPlanFixtures(unittest.TestCase):
         fdt = Fdt().build(banks, grants, HELD)
         return self.mp.build(fdt, FDT_PA, conventional(banks), used)
 
+    def assert_pram_outside_window(self, p):
+        """The /pram panic region (1 MiB, 2 MiB-aligned: XNU maps it at every boot, test-adt-panic-pram.py) stays outside the
+        managed window and inside MAIN. The window ends at /pram's start: no 2 MiB block-offset guard and no unmanaged tail
+        between them (the 1 MiB tail above /pram stays unmanaged)."""
+        self.assertEqual(p.pram_base % (2 * MiB), 0, '/pram stays 2 MiB-aligned')
+        self.assertEqual(p.pram_base, p.main_end - 2 * MiB, '/pram is the block below MAIN\'s end')
+        self.assertLessEqual(p.window_base + p.window_size, p.pram_base, 'the window never covers /pram')
+        self.assertLessEqual(p.pram_base + 1 * MiB, p.main_end, '/pram (1 MiB) is inside MAIN')
+        self.assertTrue(p.level != 0 or p.window_base + p.window_size == p.pram_base, 'L0: the window ends at /pram')
+
     def test_four_skus(self):
         """Each capacity's fixture is the probe's input, and the plan MemoryPlan builds from it is the fixture's `expected`
         (IMPL-WP8: the fixtures drive these tests; no SKU geometry is written here). The 24g row is the 24 GB unit's own
@@ -132,8 +142,9 @@ class MemoryPlanFixtures(unittest.TestCase):
                 self.assertEqual(p.main_end, want['main_end'])
                 self.assertEqual(p.window_size, want['window_bytes'])
                 self.assertEqual(p.main_end - p.window_base, want['main_span'], 'MAIN is the span of the fixture')
-                self.assertEqual(p.window_size, (want['main_span'] - 4 * MiB), 'the window is MAIN less 4 MiB')
+                self.assertEqual(p.window_size, (want['main_span'] - 2 * MiB), 'the window is MAIN less 2 MiB')
                 self.assertEqual(p.pram_base, want['pram_base'])
+                self.assert_pram_outside_window(p)
                 self.assertEqual((p.dram_base, p.dram_size), (want['dram_base'], want['dram_size']))
                 self.assertEqual(p.dram_size, int(name[:-1]) * GiB)
                 self.assertEqual(ranges(p, 'excluded'), [(a, b - a) for a, b in holes])
@@ -145,12 +156,14 @@ class MemoryPlanFixtures(unittest.TestCase):
                 self.assertEqual(p.outside_bytes, sum(size for _, size in ranges(p, 'low')))
         self.assertGreaterEqual(self.build('16g').usable, 13 * GiB - 4 * MiB,
                                 '16g never regresses below today\'s 13308 MiB window')
+        self.assertEqual(self.build('16g').window_size, 14 * GiB - 2 * MiB, 'pad1: the window top moved up 2 MiB (was 14 GiB - 4 MiB)')
         self.assertEqual(self.build('16g').pram_base, 0xbffe00000)
 
     def test_24g_is_the_measured_units_plan(self):
         """H3's 24g row is the 24 GB unit's own plan (24g-pad2-measured, STATUS-20261210 F1): banks 2 + 6 + 16 GiB and
-        holes 13.02 + 2 + 203 MiB, usable 22,306.0 MiB; the inferred map it replaces (2 + 6 + 8 + 8 GiB, pad1's holes)
-        gave 22,374 MiB, 68 MiB the unit does not have."""
+        holes 13.02 + 2 + 203 MiB, usable 22,308.0 MiB under the window-at-/pram rule; the inferred map it replaces (2 + 6 + 8 + 8 GiB, pad1's holes)
+        gave 22,374 MiB, 68 MiB the unit does not have. The unit's own probed plan (4 MiB window headroom) read usable
+        22,306.0 MiB; the rule that ends the window at /pram adds the 2 MiB block between them."""
         fixture = ram_profiles.fixture('24g')
         self.assertEqual((fixture['evidence'], Path(ram_profiles.get('24g').path).name), ('measured', '24g-pad2-measured.json'))
         self.assertEqual([size for _, size in fixture['ddr_regions']], [2 * GiB, 6 * GiB, 16 * GiB])
@@ -158,8 +171,10 @@ class MemoryPlanFixtures(unittest.TestCase):
         self.assertEqual([(base, base + size) for base, size in ranges(p, 'banks')],
                          [(0x80000000, 0x100000000), (0x880000000, 0xa00000000), (0xa00000000, 0xe00000000)])
         self.assertEqual((p.window_base, p.window_size, p.main_end, p.pram_base, p.usable),
-                         (0x880000000, 0x57fc00000, 0xe00000000, 0xdffe00000, 0x5721fc000))
-        self.assertEqual(round(p.usable / MiB, 1), 22306.0)
+                         (0x880000000, 0x57fe00000, 0xe00000000, 0xdffe00000, 0x5723fc000))
+        self.assertEqual(round(p.usable / MiB, 1), 22308.0)
+        self.assertEqual(p.usable - 2 * MiB, ram_profiles.fixture('24g')['expected']['usable_measured_under_4mib_rule'], 'the measured plan, 2 MiB lower')
+        self.assert_pram_outside_window(p)
         self.assertEqual(sum(size for _, size in ranges(p, 'excluded')) / MiB, 218.015625)
         self.assertEqual(round((22 * GiB - 4 * MiB - sum(b - a for a, b in HIGH_HOLES)) / MiB), 22374, 'what the inferred row gave')
         self.assertEqual(p.low_count, 11, 'pad1\'s measured low rows: the low bank is the same on every unit')
@@ -258,7 +273,21 @@ class MemoryPlanFixtures(unittest.TestCase):
         fdt = Fdt().build(banks, grants, HELD)
         p = self.mp.build(fdt, FDT_PA, conventional(banks), 32 * MiB)
         self.assertEqual(p.level, 0, p.reason)
-        self.assertEqual(p.window_size, 3 * GiB)
+        self.assertEqual(p.window_size, 3 * GiB + 2 * MiB)
+        self.assert_pram_outside_window(p)
+
+    def test_window_floor_edge(self):
+        """The smallest span that gives L0 is 3 GiB + 2 MiB (the window is the span less the block /pram sits in); a
+        span of 3 GiB never reaches it: no L0, and no L1 window of 3 GiB either, so the plan is refused (level 255)."""
+        for span, level in ((3 * GiB + 2 * MiB, 0), (3 * GiB, 255)):
+            with self.subTest(span=hex(span)):
+                banks = [LOW_BANK, (0x880000000, span)]
+                grants = list(LOW_GRANTS) + [(0x880000000, span)]
+                p = self.mp.build(Fdt().build(banks, grants, HELD), FDT_PA, conventional(banks), 32 * MiB)
+                self.assertEqual(p.level, level, p.reason)
+                if level == 0:
+                    self.assertEqual(p.window_size, 3 * GiB)
+                    self.assert_pram_outside_window(p)
 
     def test_non_page_hole_rounds_safely(self):
         banks, _ = sku('16g')
@@ -499,7 +528,7 @@ class PilAdoptionFixtures(unittest.TestCase):
 
 
 L0_RUNS = [(0x880000000, 0x8af6fd000 - 0x880000000), (0x8b0000000, 0x8b5500000 - 0x8b0000000),
-           (0x8b5700000, 0x8b7500000 - 0x8b5700000), (0x8c0000000, 0xbffc00000 - 0x8c0000000)]
+           (0x8b5700000, 0x8b7500000 - 0x8b5700000), (0x8c0000000, 0xbffe00000 - 0x8c0000000)]
 L1_RUN = (0x8c0004000, 0x33fc00000)                                     # today's window: 13308 MiB at the KC's block offset
 
 
@@ -586,11 +615,11 @@ class MemoryPlanTakeFixtures(unittest.TestCase):
         grants = list(LOW_GRANTS) + [(0x880000000, 4 * GiB)]
         fdt = Fdt().build(banks, grants, HELD)
         p = self.mp.build(fdt, FDT_PA, conventional(banks), 120 * MiB, kernel_offset=0x4000)
-        self.assertEqual((p.level, p.window_size), (0, 4 * GiB - 4 * MiB))
+        self.assertEqual((p.level, p.window_size), (0, 4 * GiB - 2 * MiB))
         outcome, held, refused, _, status, calls = self.mp.take(p, conventional(banks), refuse={0x880000000}, kernel_offset=0x4000)
         # L1 needs 3 GiB at or above 0x8c0000000; the run above it is 0x8c0000000..0x980000000 less its alignment: 3054 MiB.
         self.assertEqual((outcome, held, refused, status), (TAKEN_NOT, 0, 0, OUT_OF_RESOURCES))
-        self.assertEqual(calls, [('take', 0x880000000, 4 * GiB - 4 * MiB)])           # the run, clipped to its window
+        self.assertEqual(calls, [('take', 0x880000000, 4 * GiB - 2 * MiB)])           # the run, clipped to its window
         self.assertEqual((p.level, p.reason, p.high_count, p.window_size), (255, 8, 0, 0))
 
 

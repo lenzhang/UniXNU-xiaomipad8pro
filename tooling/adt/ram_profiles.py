@@ -20,7 +20,10 @@ plan: banks 2 + 6 + 16 GiB, holes 13.02 + 2 + 203 MiB, and `adopted`, the outsid
 reserved_memory is /reserved-memory; holes are the holes inside MAIN (the probed plan's excluded list); expected is the L0 plan
 MemoryPlan must build; legacy is the static line a `make-piano-adt.py --ram NAME` ADT carries for an FD before 0006, which ignores the
 memory-plan placeholders and uses the ADT's own values. A 24 GB unit has no such line (its request would exceed DarwinBoot's 13 GiB
-bound): with an old FD it boots the 16g line. `legacy.owned` is the run less 4 MiB (/pram and the kernel collection's block offset).
+bound): with an old FD it boots the 16g line. `legacy.owned` is the run less 4 MiB (/pram and the kernel collection's block offset): the
+static line of an FD before 0006 only. The probed plan (0006) has no such headroom: its window ends where /pram starts, so
+`window_top` is `pram_base` (the probed top less 2 MiB: /pram's 1 MiB, then 1 MiB unmanaged above it) for every unit, derived
+from the top and never a per-unit constant; `expected.window_bytes` of a fixture is MAIN less that 2 MiB.
 
 The old-FD fallback (OldFdFallback) stays what the universal ADT carries by default: the smallest class's run, its request one
 2 MiB block lower, the one static geometry an FD before 0006 serves on 8, 12, 16 and 24 GB alike (review P1-4).
@@ -60,9 +63,9 @@ PAIR_KEYS = ('ddr_regions', 'memory', 'reserved_memory', 'holes')   # (base, siz
 
 RUN_BASE = 0x8c0000000            # the hole-free run's base on every map seen: the legacy L2 lines, and where a unit's DDR top is read
 MAIN_BASE = 0x880000000           # the probed plan's MAIN base (MemoryPlan L0 on every fixture)
-HEADROOM = 4 << 20                # /pram (1 MiB) + the kernel collection's 2 MiB block offset
+HEADROOM = 4 << 20                # the LEGACY L2 line only (an FD before 0006): /pram (1 MiB) + the kernel collection's 2 MiB block offset
 PRAM_SIZE = 1 << 20
-PRAM_BELOW_TOP = 2 << 20
+PRAM_BELOW_TOP = 2 << 20          # /pram starts here under the probed top; the probed plan's window ends at /pram's start
 BLOCK = 2 << 20                   # DarwinBoot's window block
 WINDOW_MIN, WINDOW_MAX = 0x10000000, 0x340000000   # WindowSize.h DarwinWindowSizeValid
 BOOTSTRAP_PAGES = 48              # k27 0051: 2 + 2 x (1 GiB regions) used
@@ -149,6 +152,17 @@ class Profile:
     def window_mib(self):
         """The legacy L2 window request in MiB (None for a capacity without a static line)."""
         return self.owned >> 20 if self.owned is not None else None
+
+    @property
+    def window_top(self):
+        """Where the probed plan's window ends (0006 MemoryPlan): /pram's start. The 2 MiB block-offset guard is not kept."""
+        return self.pram_base
+
+    @property
+    def window_bytes(self):
+        """The probed plan's L0 window with no hole: MAIN less the 2 MiB /pram sits in (hw.memsize adds the adopted runs, takes
+        the excluded holes)."""
+        return self.window_top - MAIN_BASE
 
     @property
     def main_span(self):

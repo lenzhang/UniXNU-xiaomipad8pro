@@ -19,7 +19,7 @@
   "window_base": "0x880000000",
   "main_end": "0xc00000000",
   "main_span": "0x380000000",
-  "window_bytes": "0x37fc00000",
+  "window_bytes": "0x37fe00000",
   "pram_base": "0xbffe00000",
   "dram_base": "0x80000000",
   "dram_size": "0x400000000",
