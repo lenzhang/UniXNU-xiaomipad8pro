@@ -280,3 +280,53 @@ checklist called for G1, G2, G4 and G5 before deploying the guard. The installed
 `bsd/dev/arm64/sysctl.c`: `machdep.piano_boot_guard`), `tooling/k27/piano-guard/` (the policy header and its host test),
 `tooling/k27/test-piano-guard.sh`, `patches/k27/0080-*.patch` (the orderly reboot(2) path; `osfmk/arm64/piano_orderly_policy.h`, host-tested by `tooling/k27/test-piano-halt.sh`), `tooling/k27/build-guard-test-images.sh`, `tooling/persist/build-esp.py` (`--boot-guard`),
 `tooling/bootimg/build-ram-images.py` (`PIANO_RESET_AFTER=0` drops both reset arguments).
+
+## 10. Retained pre-XNU stage byte (2026-12-10, host-tested only)
+
+FD patch 0009, UniXNU patch 0013 and DarwinBoot patch 0007 share `firmware/bootmenu/piano_gh_wdt.h`. They stamp one-shot
+progress in PMIC SID 0 SDAM `0x7100[0x71]`, which survives the reset that destroys the hypervisor watchdog's state. At the next
+FD's `DeviceBootManagerAfterConsole`, before the arm and the first new stamp, the FD reads the old stage, halt site `0x70`,
+restart reason `0x48` and bootloop guard `0x4A`. It prints this line to both ConOut and the DEBUG ring, then clears a known old
+stage and stamps `0x01`:
+
+```
+piano-guard: previous boot: stage 0x%02x site 0x%02x reason 0x%02x guard 0x%02x
+```
+
+The periodic fastboot poll and menu tick still only ping; they do not stamp. The stage table (the twelve post-AfterConsole
+stamps plus that initial `0x01`) is:
+
+| Code | One-shot progress point |
+|---|---|
+| `0x01` | FD reached `DeviceBootManagerAfterConsole` (stamped after the previous-boot line is logged and cleared) |
+| `0x10` | UniXNU printed its startup banner |
+| `0x11` | `unixnu.toml` was loaded from the selected config volume |
+| `0x12` | an XNU entry was chosen and its persistent bootloop-guard preparation finished |
+| `0x13` | UniXNU is calling the DarwinBoot loader's `Boot` callback |
+| `0x21` | DarwinBoot loaded, parsed and prelink-checked the kernel |
+| `0x22` | DarwinBoot read the boot plan from the ADT |
+| `0x23` | DarwinBoot allocated the kernel window |
+| `0x24` | DarwinBoot placed the kernel segments |
+| `0x25` | DarwinBoot placed the device tree and ramdisk |
+| `0x26` | DarwinBoot placed every input in the window |
+| `0x27` | DarwinBoot reached the last progress point before `ExitBootServices` |
+| `0x30` | `ExitBootServices` returned; the XNU jump follows |
+
+The cell is shared PMIC storage, not an unconditionally owned byte. `0x00` and the allocated codes above are ours. A different
+non-zero value is logged as foreign and is never cleared or overwritten; all later stamps refuse as well. An unreadable field is
+printed as `0xff`. The REA's live `machdep.piano_sdam_survey` qualification of cell `0x71` and the RAM-only device checks remain
+required: this change has not been built into an FD or run on a tablet.
+
+### Reader command
+
+After a miss, boot the qualified UEFI-only reader image in RAM and take its 1 MiB `Piano_Log` dump as in the 2026-12-10
+installed-preXNU evidence REA §5.3. With that dump at `$D/piano-log-1.bin`, decode the retained stage and the other three
+previous-boot bytes with:
+
+```sh
+LC_ALL=C strings -n 6 "$D/piano-log-1.bin" | grep -a 'piano-guard: previous boot:'
+```
+
+The line is in the reader FD's own `AfterConsole` output, before its UniXNU/DarwinBoot portion, not in the easily overwritten
+stale tail. The soak-boot/install-runner MISS branches that automate this capture live in the external harness, not this
+repository; no runner change is claimed here.
