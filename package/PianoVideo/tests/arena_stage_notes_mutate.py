@@ -4,10 +4,14 @@
 
 A RAM boot's console names the step an arena stalled in by its last "arena-stage:" line, and tests/arena_pages_host.cpp
 (section e) compares every line of a fresh backing, of a parked one and of each refusal with one written out by hand. Each
-arenaStage<Notes>(...) call in VideoArena.h is one of those lines. The script replaces each in turn with `(void)0;`, builds
+arenaStage<Notes>(...) call in VideoArena.h is one of those lines, and so is the first line's arenaStagePool<Notes>(...),
+which carries the free pool's counts (REA-arena-alloc-list-stall). The script replaces each in turn with `(void)0;`, builds
 the host test against the mutant in a scratch copy of the headers (tests/run-bringup-host.sh's flags) and fails if any
-mutant still passes, if the unmutated test does not pass, or if a mutant does not build. Run it after changing VideoArena.h
-or the test:
+mutant still passes, if the unmutated test does not pass, or if a mutant does not build.
+
+It then makes one mutant of the kext itself: the page-list grab without KMA_NOPAGEWAIT (PianoVideo.cpp KernelPageApi::pages),
+the word the r5u9y pad2 boot froze on. The kext is not compiled on the host, so the test pins that call by its text, and it
+must fail when the flag leaves it. Run it after changing VideoArena.h, PianoVideo.cpp's grab or the test:
 
     python3 package/PianoVideo/tests/arena_stage_notes_mutate.py
 """
@@ -24,7 +28,10 @@ VIDEO = TESTS.parent
 PACKAGE = VIDEO.parent
 REPO = PACKAGE.parent
 HEADER = VIDEO / 'VideoArena.h'
-CALL = re.compile(r'arenaStage<Notes>\([^;]*\);')
+CALL = re.compile(r'arenaStage(?:Pool)?<Notes>\([^;]*\);')
+GRAB = 'vm_page_alloc_list(n, kPageListZero | kPageListNoPageWait, &list)'
+WAITING = 'vm_page_alloc_list(n, kPageListZero, &list)'
+DROPPED = f'occurrences(kext, "{GRAB}") == 1'   # what the test prints when the kext's call has lost the flag
 FLAGS = ['-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 
 
@@ -80,11 +87,21 @@ def main():
                 failures.append(f'VideoArena.h:{line}: the test passes without "{call.group(0)}"')
             elif verdict.startswith('build failed'):
                 failures.append(f'VideoArena.h:{line}: {verdict}')
+        # The kext's grab as it was on r5u9y: KMA_ZERO alone, which waits in the free pool's dry state. The test reads the
+        # kext's text, so this must fail it; a pass would mean a boot could freeze again with no host test to say so.
+        header.write_text(source)
+        kext = package / 'PianoVideo/PianoVideo.cpp'
+        kext.write_text(kext.read_text().replace(GRAB, WAITING))
+        verdict = build_and_run(base)
+        print(f"the kext's grab without KMA_NOPAGEWAIT (PianoVideo.cpp): {verdict}")
+        if not verdict.startswith('killed: ') or not verdict.rstrip().endswith(DROPPED):
+            failures.append(f'PianoVideo.cpp: the grab without KMA_NOPAGEWAIT {verdict}; want it killed at "{DROPPED}"')
     for failure in failures:
         print('FAIL: ' + failure)
     if failures:
         return 1
     print(f'arena stage notes mutation PASS: {len(calls)} notes, and arena_pages_host fails without each one')
+    print("arena grab flag mutation PASS: arena_pages_host fails when the kext's grab drops KMA_NOPAGEWAIT")
     return 0
 
 

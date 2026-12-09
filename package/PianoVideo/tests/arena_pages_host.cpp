@@ -8,7 +8,9 @@
 // streaming transactions run over per-buffer views, ask for Bitstream and RAW slots only, and fail closed without one.
 // (e) names each step of a fresh backing as it finishes it, from the one function the kext's console runs (arenaStage): the
 // lines, whole and in order, for a 4K session, a parked backing and every refusal (tests/arena_stage_notes_mutate.py deletes
-// each note in turn).
+// each note in turn). The grab never sleeps (REA-arena-alloc-list-stall): every grab is made with KMA_ZERO | KMA_NOPAGEWAIT,
+// a free pool too small for it is a refusal holding nothing (the r5u9y pad2 state, which waited before), and the first line
+// carries the pool's four counts, so the next RAM boot shows what the grab met.
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include arena_pages_host.cpp -o /tmp/arena_pages_host && /tmp/arena_pages_host
 #include <algorithm>
 #include <cstdio>
@@ -38,6 +40,11 @@ constexpr uint64_t kWindow = testram::kWindowStretch;   // a hole-free stretch o
 // its counters run across all of the case's open and close cycles, and the kernel map's room is the ledger's to set. The
 // double refuses what it is told to, and fails the case when one of the kernel's own rules is broken: a page freed while a
 // view or the descriptor still names it, or while the SMMU still reaches it, or mapped for DMA before it is zeroed and clean.
+// The flag word of a grab is the kernel entry's: the ledger keeps the word of every grab, and the free pool is the ledger's to
+// size (freePages), so a grab the pool cannot cover runs it dry.
+constexpr unsigned int kZero = 0x80, kNoPageWait = 0x2;   // KMA_ZERO, KMA_NOPAGEWAIT: the kext's kPageListZero, kPageListNoPageWait
+constexpr unsigned int kGrabFlags = kZero | kNoPageWait;
+static_assert(kGrabFlags == 0x82);
 struct PageNode {
   uint64_t pa = 0;
   PageNode *next = nullptr;
@@ -55,6 +62,8 @@ struct Ledger {
   unsigned requests = 0, mapped = 0, unmapped = 0, described = 0, undescribed = 0, refused = 0;
   unsigned refusePages = 0, refuseDescribe = 0, refuseViews = 0, extraPages = 0;   // extraPages: a list longer than asked for
   unsigned nullViews = 0;   // the next views mapped, each without an address
+  unsigned freePages = ~0u;   // pages in the free pool: a grab for more than this runs it dry
+  std::vector<unsigned> flags;   // the flag word of every grab
   std::vector<std::unique_ptr<PageNode>> pageStore;
   std::vector<std::unique_ptr<ViewModel>> viewStore;
   uint64_t tick() { return clock++; }
@@ -67,10 +76,19 @@ struct Api {
   std::vector<Page *> order;   // page i of the arena, as the PA list numbers them
   std::vector<ViewModel *> liveViews;
   bool described = false;
+  unsigned flags = kGrabFlags;   // the word this double's grab hands the entry
   Page *pages(unsigned count)
   {
+    g->flags.push_back(flags);
     if (g->refusePages) {
       --g->refusePages;
+      return nullptr;
+    }
+    if (count > g->freePages) {
+      // The pool runs dry under the grab. With KMA_NOPAGEWAIT the entry fails the call at once and hands back what it took.
+      // Without it a thread that is not VM-privileged sleeps in VM_PAGE_WAIT, no timeout, holding every page so far: the r5u9y
+      // pad2 freeze. The double has no such sleep, so that word ends the case here.
+      CHECK(flags & kNoPageWait);
       return nullptr;
     }
     basePa = g->nextPa;
@@ -213,13 +231,16 @@ bool covers(const Layout &l, const ViewModel &v)
   }
   return false;
 }
-// Nothing is held any more, and every pair of the ledger's counters is balanced.
+// Nothing is held any more, and every pair of the ledger's counters is balanced. Every grab of the ledger's carried the flag
+// word that cannot sleep, KMA_ZERO | KMA_NOPAGEWAIT (the kext's KernelPageApi::pages; stageNotes pins its lines by text).
 void settled(const Ledger &g)
 {
   CHECK(!g.live && !g.liveBytes);
   CHECK(g.allocated == g.freed && g.allocated == g.wired);
   CHECK(g.mapped == g.unmapped && g.requests == g.mapped + g.refused);   // no request was left unanswered
   CHECK(g.described == g.undescribed);
+  CHECK(!g.flags.empty());
+  for (unsigned word : g.flags) CHECK(word == kGrabFlags);
 }
 
 // (a) A session arena takes kernel VA for its CPU-touched buffers alone. The aerial's layout: 4K HEVC Main10, Ncap 10, 684 MiB.
@@ -289,7 +310,8 @@ void accounting()
   }
 }
 
-// A refusal holds nothing: the pages, the descriptor, or (the pad1 case) the kernel map's room for a view.
+// A refusal holds nothing: the pages (told to refuse, or a free pool too small for the grab), the descriptor, or (the pad1
+// case) the kernel map's room for a view.
 void refusals()
 {
   Ledger g;
@@ -302,6 +324,11 @@ void refusals()
   CHECK(!arena.attach(pas.data(), bytes + 1) && !arena.held() && !g.allocated);   // whole pages only
   g.refusePages = 1;
   CHECK(!arena.attach(pas.data(), bytes) && !arena.held() && !g.allocated && !g.requests && !g.wired);
+  // The r5u9y pad2 state (REA-arena-alloc-list-stall): the pool holds fewer pages than the grab asks for. KMA_NOPAGEWAIT makes
+  // that the same refusal, one grab and nothing held, where the wait froze the pad; one page short is enough.
+  g.freePages = bytes / 4096 - 1;
+  CHECK(!arena.attach(pas.data(), bytes) && !arena.held() && !g.allocated && !g.requests && !g.wired && g.flags.size() == 2);
+  g.freePages = ~0u;
   g.refuseDescribe = 1;
   CHECK(!arena.attach(pas.data(), bytes) && !arena.held() && g.allocated == g.freed && !g.described && !g.requests);
   // A list that is not exactly the pages asked for names no arena (the kernel's entry returns the count or fails).
@@ -542,13 +569,18 @@ void stageNotes()
   }
   CHECK(sameLines("a parked backing's copy-out views", parked));
   arena.release();
-  // Each refusal ends its step's lines: the list; the descriptor, and a list that is not the pages asked for, where it is
-  // never asked (the wiring ran on to the extra page, the clean stopped at the count); a view the kernel map has no room for,
-  // and a mapping that comes back with no address.
-  Capture::lines.clear();
-  g.refusePages = 1;
-  CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
-  CHECK(sameLines("a refused list", {kBegin, "arena-stage: 1 pages refused count 175104 us 0"}));
+  // Each refusal ends its step's lines: the list, told to refuse and with a pool too small for the grab (the r5u9y pad2
+  // state: the grab is refused on the next line, where it waited before); the descriptor, and a list that is not the pages
+  // asked for, where it is never asked (the wiring ran on to the extra page, the clean stopped at the count); a view the
+  // kernel map has no room for, and a mapping that comes back with no address.
+  for (const bool dry : {false, true}) {
+    Capture::lines.clear();
+    g.refusePages = !dry;
+    g.freePages = dry ? pages - 1 : ~0u;
+    CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
+    CHECK(sameLines(dry ? "a pool too small for the grab" : "a refused list", {kBegin, "arena-stage: 1 pages refused count 175104 us 0"}));
+  }
+  g.freePages = ~0u;
   g.refuseDescribe = 1;
   Capture::lines.clear();
   CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
@@ -590,6 +622,15 @@ void stageNotes()
   const std::string kext = readText((slash == std::string::npos ? std::string(".") : here.substr(0, slash)) + "/../PianoVideo.cpp");
   CHECK(!kext.empty() && occurrences(kext, "session::PageArena<KernelPageApi, KernelStageNotes> arena;") == 1 &&
         occurrences(kext, "static void emit(const char *line) { note(\"%s\", line); }") == 1);
+  // The kext's grab is the word every grab of the ledger's carries, KMA_ZERO | KMA_NOPAGEWAIT: its two constants and its call,
+  // by their text (the kext is not compiled here). Without that flag a pool too small for the grab is the r5u9y pad2 wait
+  // again, and the first line's counts are what would name it on a boot, so the four kernel reads are pinned the same way:
+  // a binding lost would print a zero where the count belongs.
+  CHECK(occurrences(kext, "constexpr unsigned int kPageListZero = 0x80;") == 1 &&
+        occurrences(kext, "constexpr unsigned int kPageListNoPageWait = 0x2;") == 1 &&
+        occurrences(kext, "vm_page_alloc_list(n, kPageListZero | kPageListNoPageWait, &list)") == 1);
+  CHECK(occurrences(kext, "free = vm_page_free_count;") == 1 && occurrences(kext, "target = vm_page_free_target;") == 1 &&
+        occurrences(kext, "reserved = vm_page_free_reserved;") == 1 && occurrences(kext, "wired = vm_page_wire_count;") == 1);
 }
 // The decoder reaches its session's arena one buffer at a time (VideoSession.h SessionArena::cpu). With a view per buffer and
 // no alias of the arena, the V4 transaction puts the AU and the sentinel where the scripted firmware reads them, and it asks
@@ -732,5 +773,5 @@ int main()
   placing();
   stageNotes();
   sessionViews();
-  std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, each step of a fresh backing noted on the console in order, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);
+  std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, each step of a fresh backing noted on the console in order with the free pool on the first line, every grab KMA_ZERO | KMA_NOPAGEWAIT and a pool too small for it a refusal holding nothing, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);
 }
