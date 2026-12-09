@@ -25,6 +25,12 @@ constexpr uint32_t roundedArenaBytes(uint64_t bytes)
 {
   return bytes <= kArenaIovaBytes ? uint32_t((bytes + kArenaGranule - 1) & ~(uint64_t(kArenaGranule) - 1)) : 0;
 }
+// A layout too large for either range is placed as TWO runs (E6): the non-pixel buffers (bitstream, PERSIST, scratch), then the
+// DPB/RAW pairs, each run contiguous in ONE range and each at most the larger range. The two runs together fit the window.
+constexpr uint32_t roundedSpanBytes(uint64_t bytes)
+{
+  return bytes <= kIovaWindowBytes ? uint32_t((bytes + kArenaGranule - 1) & ~(uint64_t(kArenaGranule) - 1)) : 0;
+}
 constexpr bool highRange(uint32_t base, uint32_t bytes)
 {
   return base >= kArenaBase && base < kIovaLimit && bytes <= kIovaLimit - base;
@@ -59,14 +65,19 @@ constexpr uint32_t scratchBytes(unsigned i, unsigned n)
 struct Buffer {
   uint32_t type = 0, index = 0, off = 0, capacity = 0, size = 0, port = 0;
   bool queued = false, pendingRelease = false, readonly = false, released = false;
-  uint32_t base = kArenaBase;
-  uint32_t iova() const { return base + off; }
+  uint32_t base = kArenaBase;   // the IOVA of the start of the buffer's run
+  uint32_t runOff = 0;          // the layout offset where that run starts (0, or Layout::split for the pixel run)
+  uint32_t iova() const { return base + (off - runOff); }
 };
 struct Layout {
   Buffer buf[kSlots] = {};
   unsigned used = 0;
   uint32_t bytes = 0;
   uint32_t base = kArenaBase;
+  // E6: 0 = one run [0, arenaBytes()) at base. Else the layout offset (a 2 MiB block) where the second run starts: run 0 holds the
+  // non-pixel buffers [0, split) at base, run 1 the DPB/RAW pairs [split, arenaBytes()) at base2. Page i of the backing is the
+  // same page in both views; only the IOVA of a run's first page differs.
+  uint32_t split = 0, base2 = 0;
   bool general = false;
   bool hevc = false;
   bool vp9 = false;
@@ -80,11 +91,32 @@ struct Layout {
   Av1Geometry av1Geometry;
   // Back the full capacity layout, including both scratch generations,
   // Ncap DPB/RAW pairs and guards, rounded to one L3 table's coverage.
-  uint32_t arenaBytes() const { return roundedArenaBytes(bytes); }
+  uint32_t arenaBytes() const { return split ? roundedSpanBytes(bytes) : roundedArenaBytes(bytes); }
+  unsigned runs() const { return split ? 2 : 1; }
+  unsigned runOf(uint32_t off) const { return split && off >= split ? 1 : 0; }
+  uint32_t runBase(unsigned r) const { return r ? base2 : base; }
+  uint32_t runBytes(unsigned r) const { return split ? (r ? arenaBytes() - split : split) : arenaBytes(); }
+  // The IOVA of a layout offset: its run's base plus the offset inside the run.
+  uint32_t iovaAt(uint32_t off) const { return runOf(off) ? base2 + (off - split) : base + off; }
   bool place(uint32_t start) {
-    if (!arenaRange(start, arenaBytes())) return false;
+    if (split || !arenaRange(start, arenaBytes())) return false;
     base = start;
     for (unsigned i = 0; i < used; ++i) buf[i].base = start;
+    return true;
+  }
+  // Two runs: the first at b1 (inside one range), the second at b2 (inside one range, not overlapping the first).
+  bool placeRuns(uint32_t b1, uint32_t b2) {
+    const uint32_t total = arenaBytes();
+    if (!split || !total || split >= total) return false;
+    const uint32_t n1 = split, n2 = total - split;
+    if (!arenaRange(b1, n1) || !arenaRange(b2, n2) || (uint64_t(b1) < uint64_t(b2) + n2 && uint64_t(b2) < uint64_t(b1) + n1)) return false;
+    base = b1;
+    base2 = b2;
+    for (unsigned i = 0; i < used; ++i) {
+      const bool second = buf[i].off >= split;
+      buf[i].base = second ? b2 : b1;
+      buf[i].runOff = second ? split : 0;
+    }
     return true;
   }
   unsigned scratchCount() const { return vp9 ? Vp9Geometry::ScratchCount : av1 ? Av1Geometry::ScratchCount : hevc ? HevcGeometry::ScratchCount : general ? AvcGeometry::ScratchCount : 5; }
@@ -115,7 +147,8 @@ struct Layout {
   {
     const uint64_t off = (uint64_t(bytes) + 16383) & ~16383ull;
     const uint64_t end = off + ((uint64_t(capacity) + 16383) & ~16383ull) + 16384; // invalid guard, including XNU page boundary
-    if (!capacity || used >= kSlots || end > kArenaIovaBytes)
+    // Each run is one range at most; two runs together are the window at most.
+    if (!capacity || used >= kSlots || end - split > kArenaIovaBytes || end > kIovaWindowBytes)
       return false;
     Buffer &b = buf[used++];
     b = Buffer{};
@@ -126,6 +159,7 @@ struct Layout {
     b.size = capacity;
     b.port = port;
     b.base = base;
+    b.runOff = split;
     bytes = uint32_t(end);
     return true;
   }
@@ -183,10 +217,15 @@ struct Layout {
     general = av1 = true;
     return populate();
   }
-  bool populate()
+  // One run when it fits a range (every 4K layout, and an 8K one that fits). A layout wider than 4096 that does not is placed as
+  // two runs (E6): populate falls back to it, and splitRuns() asks for it when a one-run layout found no hole to place in.
+  bool populate() { return populateRuns(false) || (wide() && populateRuns(true)); }
+  bool splitRuns() { return wide() && populateRuns(true); }
+  bool populateRuns(bool two)
   {
     used = bytes = 0;
     base = kArenaBase;
+    split = base2 = 0;
     const uint32_t input = inputBytes();
     if (!add(Bitstream, 0, input, 1) || !add(Bitstream, 1, input, 1) || !add(Persist, 0, persistBytes(), 0))
       return false;
@@ -197,6 +236,10 @@ struct Layout {
         if (!add(type, set, capacity, 1))
           return false;
       }
+    if (two) {   // the split: the 2 MiB block after the last non-pixel buffer (and its guard); the first DPB starts the second run
+      split = uint32_t((uint64_t(bytes) + kArenaGranule - 1) & ~(uint64_t(kArenaGranule) - 1));
+      bytes = split;
+    }
     for (unsigned i = 0; i < maxN(); ++i)
       if (!add(Dpb, i, dpbBytes(), 2) || !add(Raw, i, rawBytes(), 2))
         return false;

@@ -1961,6 +1961,10 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   if(!rc){
     note("session arena leased session %08x backing %u layout %u resident %u",
          sid,mem.arena.arenaBytes,mem.layout.arenaBytes(),unsigned(resident));
+    if(mem.layout.split)note("session arena runs session %08x two runs non-pixel [%08x,%08x) %u MiB pixel [%08x,%08x) %u MiB iova-low-used-mib %u iova-high-used-mib %u",
+         sid,mem.layout.base,mem.layout.base+mem.layout.runBytes(0),mem.layout.runBytes(0)>>20,
+         mem.layout.base2,mem.layout.base2+mem.layout.runBytes(1),mem.layout.runBytes(1)>>20,
+         gBringup.arenaIova.usedMib(true),gBringup.arenaIova.usedMib(false));
     owner->tx.expectedPoc=format->s.pocType;
     owner->tx.expectedProfile=format->hfiProfile();
     owner->tx.expectedLevel=format->hfiLevel();

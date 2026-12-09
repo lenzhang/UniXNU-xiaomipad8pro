@@ -61,8 +61,10 @@ inline DirectPlan directPlan(const DirectSurface &s, uint32_t stride, uint32_t s
 inline bool retargetRaw(vsmmu::Tables &t, const Layout &layout, const Buffer &b, const uint64_t *arenaPages,
                         const uint64_t *foreign, unsigned count, unsigned *firstLeaf = nullptr, unsigned *leaves = nullptr)
 {
-  if (!arenaTables(t, layout.base, layout.arenaBytes()) || !arenaPages || b.base != layout.base ||
-      b.type != Raw || (b.off & 4095) || !b.capacity ||
+  // The RAW slot lies inside one run (E6): that run's tables and base are the ones it is retargeted through.
+  const unsigned run = layout.runOf(b.off);
+  if (!arenaTables(t, layout.runBase(run), layout.runBytes(run)) || !arenaPages || b.base != layout.runBase(run) ||
+      b.runOff != (run ? layout.split : 0) || b.type != Raw || (b.off & 4095) || !b.capacity ||
       b.capacity > layout.arenaBytes() || b.off > layout.arenaBytes() - b.capacity)
     return false;
   const unsigned first = b.off / 4096, pages = unsigned((uint64_t(b.capacity) + 4095) / 4096);
