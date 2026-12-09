@@ -59,6 +59,9 @@ rm -f "$O/plugin/frontend.mm.new"
 echo "frontend: $U/NativeBridgeMetalFrontend.mm + piano patch + ${#FRONTEND_PATCHES[@]} patch(es)"
 "${CXX[@]}" "$O/plugin/frontend.mm" -o "$O/plugin/frontend.o"
 
+# frontend 0149's sandboxed GLCoreIR fallback; the worker below stays a separate, unchanged build.
+"${CXX[@]}" "$S/../host/glcoreir/GLCoreIRInProcess.mm" -o "$O/plugin/glcoreir-in-process.o"
+
 # reporter.o: the abort reporter, always linked when present
 if [ -f "$P/abort_reporter.mm" ]; then
   "${CXX[@]}" "$P/abort_reporter.mm" -o "$O/plugin/reporter.o"
@@ -100,7 +103,7 @@ PRIVATE_BRIDGE_SYMBOLS+=(-unexported_symbol '_OBJC_IVAR_$_NBParallelChild.ended'
                         -unexported_symbol '_OBJC_IVAR_$_NBCommandBuffer.encodedSignals' \
                         -unexported_symbol '_OBJC_IVAR_$_NBCommandBuffer.completionDelivered')
 if ! xcrun ld -arch arm64e -platform_version macos 14.0 27.2 -syslibroot "$SDK" -F "$D/package/NativeSoftMetal/frameworks" \
-  -bundle -dead_strip -S "${PRIVATE_BRIDGE_SYMBOLS[@]}" -o "$EXE" "$O/plugin/plugin.o" "$O/plugin/frontend.o" ${EXTRA_OBJECTS[@]+"${EXTRA_OBJECTS[@]}"} "$BRIDGE" \
+  -bundle -dead_strip -S "${PRIVATE_BRIDGE_SYMBOLS[@]}" -o "$EXE" "$O/plugin/plugin.o" "$O/plugin/frontend.o" "$O/plugin/glcoreir-in-process.o" ${EXTRA_OBJECTS[@]+"${EXTRA_OBJECTS[@]}"} "$BRIDGE" \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework IOGPU \
   -lobjc -lc++ -lSystem -liconv > "$O/plugin/link.log" 2>&1; then
   cat "$O/plugin/link.log" >&2

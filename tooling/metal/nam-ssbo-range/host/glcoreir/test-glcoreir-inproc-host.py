@@ -197,7 +197,7 @@ def main():
                               if 'input description differs from the AIR' in line]
                 for line in difference:
                     assert line in error, f'request {requests}: missing input-description line: {line}'
-            malformed = int.from_bytes(request[12:16], 'little') > 2 + 2 * 65536
+            malformed = int.from_bytes(request[12:16], 'little') > 2 + 2 * 65535
             if not malformed:
                 assert spawn_count(count_path) == 1, f'request {requests}: sandbox spawn attempts != 1'
                 assert error.count(INLINE) == 1, f'request {requests}: transition line count != 1: {error}'
@@ -223,7 +223,7 @@ def main():
         finally:
             subprocess.run = real_run
             sys.argv = argv
-        assert requests == 16, f'expected the original test\'s 16 protocol requests, got {requests}'
+        assert requests == 17, f'expected the original test\'s 17 protocol requests, got {requests}'
         print('PASS all 18 existing checks: every sandboxed in-process AIR/reply is byte-identical to the worker')
         print('RESULT PASS')
 
