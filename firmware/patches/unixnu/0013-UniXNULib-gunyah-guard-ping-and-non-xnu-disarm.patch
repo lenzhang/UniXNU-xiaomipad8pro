@@ -1,35 +1,35 @@
---- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
-+++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -12,6 +12,7 @@
- **/
- 
- #include "Internal.h"
-+#include "piano_gh_wdt.h"
- #include "PianoPicker/piano_tools_logic.h"
- #include "PianoPicker/pogo_uefi_platform.h"
- #include "PianoPicker/uefi_picker_disk_detect.h"
-@@ -756,6 +757,10 @@
-       LastShownSecond = Second;
-     }
- 
-+    // The menu tick loop is alive: progress point for the FD's pre-XNU
-+    // guard (the tick timer belongs to this loop, not to the guard).
-+    PianoGhWdtPing ();
-+
-     Status = gBS->WaitForEvent (EventCount, Events, &Signaled);
-     if (EFI_ERROR (Status)) {
-       break;
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+index 64bb36d..0c405f4 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
 @@ -7,6 +7,7 @@
- 
+
  #include <Uefi.h>
  #include "piano_fw_halt.h"
 +#include "piano_gh_wdt.h"
  #include "Internal.h"
- 
+
  #include <Guid/Fdt.h>
-@@ -268,7 +269,12 @@
+@@ -119,6 +121,7 @@ RunXnu (
+   Request.Kexts          = Kexts;
+   Request.KextCount      = KextCount;
+   UniXNULog ("xnu: handing off %u staged kext(s) to loader", (UINT32)KextCount);
++  (VOID)PianoGhWdtStage (0x13);   // DarwinBoot is called at the loader's Boot
+   Status = Loader->Boot (Loader, &Request);
+   UniXNUFreeKexts (Kexts, KextCount);
+   return Status;
+@@ -165,6 +168,10 @@ UniXNUBootEntry (
+     Entry = GuardedEntry;
+   }
+
++  if (Entry->Type == UniXNUEntryXnu) {
++    (VOID)PianoGhWdtStage (0x12);   // entry chosen; persistent bootloop guard done
++  }
++
+   Fdt          = NULL;
+   FdtSize      = 0;
+   Initrd       = NULL;
+@@ -268,7 +275,12 @@ UniXNUBootEntry (
    UniXNULog ("boot: starting %s", Entry->Path);
    ExitData     = NULL;
    ExitDataSize = 0;
@@ -42,3 +42,66 @@
    UniXNULog ("boot: %s returned %r", Entry->Path, Status);
    if (ExitData != NULL) {
      FreePool (ExitData);
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+index 8295e07..f33863d 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -9,6 +9,7 @@
+
+ #include "Internal.h"
+ #include "PianoPicker/uefi_picker_disk_detect.h"
++#include "piano_gh_wdt.h"
+
+ #include <Library/FdtLib.h>
+
+@@ -1777,6 +1778,7 @@ TryVolume (
+   }
+
+   UniXNULog ("config: loaded %s", (CONST CHAR16 *)PcdGetPtr (PcdUniXNUConfigPath));
++  (VOID)PianoGhWdtStage (0x11);
+   LogVolume (Volume);
+   ApplyRoot (Config, Root);
+   TomlFree (Root);
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+index 22e1d48..46fb364 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -7,6 +7,7 @@
+
+ #include "Internal.h"
+ #include "PianoPicker/piano_tools_logic.h"
++#include "piano_gh_wdt.h"
+
+ #include <Protocol/SerialIo.h>
+
+@@ -76,6 +77,7 @@ UniXNURun (
+     (gST->FirmwareVendor != NULL) ? gST->FirmwareVendor : L"?",
+     gST->FirmwareRevision
+     );
++  (VOID)PianoGhWdtStage (0x10);
+
+   //
+   // Storage may not be connected yet, whichever way UniXNU was entered. Started
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+index 5791fca..88deafd 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -12,6 +12,7 @@
+ **/
+
+ #include "Internal.h"
++#include "piano_gh_wdt.h"
+ #include "PianoPicker/piano_tools_logic.h"
+ #include "PianoPicker/pogo_uefi_platform.h"
+ #include "PianoPicker/uefi_picker_disk_detect.h"
+@@ -756,6 +757,10 @@ UniXNUMenuRun (
+       LastShownSecond = Second;
+     }
+
++    // The menu tick loop is alive: progress point for the FD's pre-XNU
++    // guard (the tick timer belongs to this loop, not to the guard).
++    PianoGhWdtPing ();
++
+     Status = gBS->WaitForEvent (EventCount, Events, &Signaled);
+     if (EFI_ERROR (Status)) {
+       break;

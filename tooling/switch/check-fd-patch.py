@@ -132,6 +132,13 @@ def main():
     menu_ping = guard_unixnu_patch.find('+    PianoGhWdtPing ();')
     boot_disarm = guard_unixnu_patch.find('+  PianoGhWdtDisarm ();')
     boot_image = guard_unixnu_patch.find('Status       = gBS->StartImage')
+    previous_read = guard_piano_patch.find('PianoGhWdtReadPrevious')
+    previous_print = guard_piano_patch.find('Print (L"piano-guard: previous boot: stage 0x%02x site 0x%02x reason 0x%02x guard 0x%02x')
+    previous_debug = guard_piano_patch.find('DEBUG ((DEBUG_ERROR, "piano-guard: previous boot: stage 0x%02x site 0x%02x reason 0x%02x guard 0x%02x')
+    previous_clear = guard_piano_patch.find('PianoGhWdtClearStage')
+    first_stage = guard_piano_patch.find('PianoGhWdtStage (0x01);')
+    downstream_patches = guard_unixnu_patch + guard_darwinboot_patch
+    downstream_codes = ('10', '11', '12', '13', '21', '22', '23', '24', '25', '26', '27', '30')
     checks.extend([
         (body == gh_wdt, 'the Gunyah guard header in the DarwinBoot patch = firmware/bootmenu/piano_gh_wdt.h'),
         ('GH_WDT_CONTROL  0x86000005ULL' in gh_wdt and 'GH_WDT_SET_TIME 0x86000008ULL' in gh_wdt and
@@ -164,6 +171,19 @@ def main():
         (not any(tok in guard_piano_patch + guard_unixnu_patch + guard_darwinboot_patch + gh_wdt + glue
                  for tok in ('EVT_TIMER', 'SetTimer (')),
          'no periodic timer-event ping: the guard adds no timer of its own'),
+        (downstream_patches.count('PianoGhWdtStage (0x') == 12 and
+         all(downstream_patches.count(f'PianoGhWdtStage (0x{code});') == 1 for code in downstream_codes) and
+         all(f'PianoGhWdtPing ();   // stage:' in guard_darwinboot_patch and
+             f'(VOID)PianoGhWdtStage (0x{code});' in guard_darwinboot_patch
+             for code in downstream_codes[4:11]) and
+         guard_unixnu_patch.find('PianoGhWdtStage (0x10);') > guard_unixnu_patch.find('gST->FirmwareRevision') >= 0 and
+         guard_unixnu_patch.find('PianoGhWdtStage (0x11);') > guard_unixnu_patch.find('config: loaded') >= 0 and
+         guard_unixnu_patch.find('PianoGhWdtStage (0x12);') > guard_unixnu_patch.find('Entry = GuardedEntry;') >= 0 and
+         guard_unixnu_patch.find('PianoGhWdtStage (0x13);') < guard_unixnu_patch.find('Loader->Boot') and
+         guard_darwinboot_patch.find('PianoGhWdtStage (0x30);') > guard_darwinboot_patch.find('ExitBootServices (mImage, Key)'),
+         'every one-shot progress point of the list stamps the stage byte (12 stamps)'),
+        (after_console < previous_read < previous_print < previous_debug < previous_clear < first_stage < arm_line,
+         'the previous-boot line is read and logged before the arm and before the first stamp'),
     ])
     offenders = carveout_guard(R / 'firmware/patches')
     checks.append((not offenders, 'no patch turns the PIL_Reserved remote-processor carve-out into SYS_MEM or cacheable'

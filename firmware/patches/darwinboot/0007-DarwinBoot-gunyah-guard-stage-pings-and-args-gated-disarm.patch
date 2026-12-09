@@ -1,6 +1,8 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index e9c6300..c68b5f1 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -15,6 +15,7 @@
+@@ -16,6 +16,7 @@
  #include <Protocol/GraphicsOutput.h>
  #include <Protocol/SimpleFileSystem.h>
  #include "BootArgs.h"
@@ -8,59 +10,66 @@
  #include "PrelinkXml.h"
  #include "BootVideo.h"
  #include "PackedRamdisk.h"
-@@ -1014,6 +1015,7 @@ Boot (
+@@ -1100,6 +1101,8 @@ Boot (
        goto Fail;
      }
    }
 +  PianoGhWdtPing ();   // stage: kernel loaded, parsed and prelink-checked (pre-XNU guard)
++  (VOID)PianoGhWdtStage (0x21);
    Length = StrSize (Request->KernelPath);
    TreePath = AllocatePool (Length + 11 * sizeof (CHAR16));
    if (TreePath == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Fail; }
-@@ -1038,6 +1040,7 @@ Boot (
+@@ -1124,6 +1127,8 @@ Boot (
    }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
 +  PianoGhWdtPing ();   // stage: the boot plan is read from the ADT
++  (VOID)PianoGhWdtStage (0x22);
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
    if (Request->Ramdisk != NULL) {
      if ((RamdiskOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + RamdiskOffset) != 0) ||
-@@ -1130,6 +1133,7 @@ Boot (
+@@ -1216,6 +1221,8 @@ Boot (
      Status = AllocateWindowLegacy (&Kernel, &WindowSize, &Address);
      if (EFI_ERROR (Status)) { goto Fail; }
    }
 +  PianoGhWdtPing ();   // stage: the kernel window is allocated
++  (VOID)PianoGhWdtStage (0x23);
    ArgsAddress = ALIGN_VALUE (Address + Kernel.End - VirtualBase, SIZE_16KB);
    TreeAddress = ArgsAddress + EFI_PAGE_SIZE;
    RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, EFI_PAGE_SIZE);
-@@ -1147,6 +1151,7 @@ Boot (
+@@ -1233,6 +1240,8 @@ Boot (
      CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - VirtualBase),
               (UINT8 *)Image + Kernel.Segments[Index].FileOffset, (UINTN)Kernel.Segments[Index].FileSize);
    }
 +  PianoGhWdtPing ();   // stage: the kernel segments are placed
++  (VOID)PianoGhWdtStage (0x24);
    Args = (DARWIN_BOOT_ARGS *)(UINTN)ArgsAddress;
    Args->Revision = 2;
    Args->Version = 2;
-@@ -1166,6 +1171,7 @@ Boot (
+@@ -1252,6 +1261,8 @@ Boot (
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RamdiskOffset), RamdiskAddress);
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RamdiskOffset + 8), KeepPacked ? Request->RamdiskSize : RamdiskBytes);
    }
 +  PianoGhWdtPing ();   // stage: the device tree and ramdisk are placed
++  (VOID)PianoGhWdtStage (0x25);
    if (TrustCaches != NULL) {
      CopyMem ((VOID *)(UINTN)TrustCacheAddress, TrustCaches, TrustCacheSize);
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + TrustCacheOffset), TrustCacheAddress);
-@@ -1184,6 +1190,7 @@ Boot (
+@@ -1270,6 +1281,8 @@ Boot (
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + PolicyOffset + 8), PolicySize);
      FreePool (Policies); Policies = NULL;
    }
 +  PianoGhWdtPing ();   // stage: every input is placed in the window
++  (VOID)PianoGhWdtStage (0x26);
    FreePool (Image); Image = NULL;
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
-@@ -1222,6 +1229,13 @@ Boot (
+@@ -1349,6 +1362,14 @@ Boot (
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
    DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
    DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
 +  PianoGhWdtPing ();   // stage: the last progress point before ExitBootServices
++  (VOID)PianoGhWdtStage (0x27);
 +  if (!PianoGhWdtXnuTakesOver (CommandLine)) {
 +    // Neither piano-boot-guard nor piano-reset-after in the merged boot args:
 +    // XNU does not take the watchdog over early, so the FD's pre-XNU window
@@ -70,9 +79,20 @@
    for (Attempt = 0; Attempt < 3; Attempt++) {
      MapSize = Capacity;
      Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
+@@ -1358,6 +1379,7 @@ Boot (
+     }
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
++      (VOID)PianoGhWdtStage (0x30);   // ExitBootServices returned; the XNU jump follows
+       // No boot service or console output below (DEBUG writes the Piano_Log RAM ring only): filter the map this successful
+       // call took, publish outside/kept, then enter XNU.
+       if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0)) {
+diff --git a/DarwinBootPkg/Driver/piano_gh_wdt.h b/DarwinBootPkg/Driver/piano_gh_wdt.h
+new file mode 100644
+index 0000000..a897b3a
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/piano_gh_wdt.h
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,298 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Pre-XNU boot guard in the FD: the Gunyah SMCCC hypervisor watchdog, the same
 +// service k27 0056/0063 use (same function ids and timings, copied there). The
@@ -82,9 +102,11 @@
 +// non-XNU handoff and restore the restart reason, so a later unrelated reset
 +// does not park the tablet in fastboot.
 +//
-+// The state lives in the hypervisor, which restarts on reset: nothing persists
-+// into ABL or Android (unlike PMIC S2_CTL2). UEFI runs as the same EL1 guest
-+// XNU does, so the FD drives it with the same SMCCC calls.
++// The watchdog state lives in the hypervisor, which restarts on reset. The
++// one-shot stage byte therefore lives in PMIC SDAM instead: the next FD reads
++// and logs it before clearing it and stamping its own AfterConsole stage.
++// UEFI runs as the same EL1 guest XNU does, so the FD drives the watchdog with
++// the same SMCCC calls.
 +#ifndef PIANO_GH_WDT_H
 +#define PIANO_GH_WDT_H
 +
@@ -103,6 +125,11 @@
 +#define GH_RESTART_CELL       0x48u
 +#define GH_RESTART_BOOTLOADER 2u
 +#define GH_RESTART_NORMAL     0u
++
++/* Retained pre-XNU progress: SID 0 SDAM 0x7100 byte 0x71. Zero or one of our
++ * stage codes may be replaced; any other non-zero byte is foreign and is never
++ * written. The next FD logs the old byte before clearing it and stamping 0x01. */
++#define GH_STAGE_CELL         0x71u
 +
 +/* SPMI arbiter raw channels, the same map as piano_fw_halt.h and PianoBootFlag.c. */
 +#define GH_SPMI_CORE ((uintptr_t)0x0c400000)
@@ -211,6 +238,50 @@
 +    return PianoGhPoll (Ch);
 +}
 +
++static inline int PianoGhWdtStageKnown (uint8_t Stage)
++{
++    return Stage == 0x00u || Stage == 0x01u ||
++           (Stage >= 0x10u && Stage <= 0x13u) ||
++           (Stage >= 0x21u && Stage <= 0x27u) || Stage == 0x30u;
++}
++
++/* Read the previous boot's retained evidence without changing any cell. The
++ * caller logs these values, then calls PianoGhWdtClearStage (*Stage) before its
++ * first new stamp. 0xff marks a value that could not be read. */
++static inline int PianoGhWdtReadPrevious (uint8_t *Stage, uint8_t *Site,
++                                          uint8_t *Reason, uint8_t *Guard)
++{
++    if (Stage == 0 || Site == 0 || Reason == 0 || Guard == 0) {
++        return -1;
++    }
++    *Stage = *Site = *Reason = *Guard = 0xffu;
++    int apid = PianoGhFindSdam ();
++    if (apid < 0) {
++        return -1;
++    }
++    if (PianoGhRead8 (apid, GH_STAGE_CELL, Stage) != 0 ||
++        PianoGhRead8 (apid, 0x70u, Site) != 0 ||
++        PianoGhRead8 (apid, GH_RESTART_CELL, Reason) != 0 ||
++        PianoGhRead8 (apid, 0x4au, Guard) != 0) {
++        return -1;
++    }
++    return 0;
++}
++
++/* Clear only a value the reader actually returned. In particular, a foreign
++ * non-zero stage byte is left untouched and suppresses all later stage writes. */
++static inline int PianoGhWdtClearStage (uint8_t Old)
++{
++    if (!PianoGhWdtStageKnown (Old)) {
++        return -1;
++    }
++    if (Old == 0) {
++        return 0;
++    }
++    int apid = PianoGhFindSdam ();
++    return PianoGhWrite8 (apid, GH_STAGE_CELL, 0);
++}
++
 +/* RMW the restart reason: bit 0 kept, bits 1-7 set, read-back verified. */
 +static inline int PianoGhSetRestartReason (uint8_t Reason)
 +{
@@ -250,6 +321,28 @@
 +        return 0;
 +    }
 +    return 1;
++}
++
++/* Stamp a one-shot pre-XNU stage. Read first so a foreign owner of the shared
++ * SDAM cell is never overwritten; an unrecognised old byte disables stamping. */
++static inline int PianoGhWdtStage (uint8_t Stage)
++{
++    if (Stage == 0 || !PianoGhWdtStageKnown (Stage)) {
++        return -1;
++    }
++    int apid = PianoGhFindSdam ();
++    if (apid < 0) {
++        return -1;
++    }
++    uint8_t old;
++    if (PianoGhRead8 (apid, GH_STAGE_CELL, &old) != 0 ||
++        !PianoGhWdtStageKnown (old)) {
++        return -1;
++    }
++    if (old == Stage) {
++        return 0;
++    }
++    return PianoGhWrite8 (apid, GH_STAGE_CELL, Stage);
 +}
 +
 +/* Ping at a progress point. Harmless while the watchdog is unarmed (the guard

@@ -23,6 +23,8 @@ GUARD_MESSAGES = [
     'the graphical picker tick pings; the header is staged into both trees and included',
     'DarwinBoot pings at the stage boundaries and disarms before the XNU jump only without a guard arg',
     'no periodic timer-event ping: the guard adds no timer of its own',
+    'every one-shot progress point of the list stamps the stage byte (12 stamps)',
+    'the previous-boot line is read and logged before the arm and before the first stamp',
 ]
 
 
