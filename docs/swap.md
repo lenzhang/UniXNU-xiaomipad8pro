@@ -203,6 +203,10 @@ launchctl bootout system/com.unixnu.piano-swap-vm; umount /System/Volumes/VM; di
 files; 0 I/O errors; `--check` exit 0; wake after swap. In a RAM test image the unit prints `none volatile` and that is the
 pass: a RAM disk must not carry swap.
 
+The session runner for this check is `tooling/native/swap-pressure-run.sh` with `piano-anonhog` (`make -C tooling/native/piano-anonhog`;
+host proof `make -C tooling/native/piano-anonhog smoke`): on the pad, as root, `bash swap-pressure-run.sh --anonhog ./piano-anonhog`;
+it ends in one `SWAPRUN VERDICT` line (PASS, FAIL, VOID-no-swap, INCONCLUSIVE) and keeps its record in `--out`.
+
 ## 8. Files
 
 - `tooling/userland/piano-swap-vm`, `tooling/userland/com.unixnu.piano-swap-vm.plist`, the unit `piano-swap-vm` of
