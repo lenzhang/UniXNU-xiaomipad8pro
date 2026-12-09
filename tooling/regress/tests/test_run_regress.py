@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The read-back suite's own tests, with no tablet: checks.tsv against this tree, then run-regress.py against a fake ssh
-(tests/fake_ssh.py) whose answers are lines captured on the installed systems."""
+(tests/fake_ssh.py) whose answers are lines captured on the installed systems (the menu-join row's are the code's format:
+no boot has printed its accepted SET 20 line yet, and its command is run here with stubs)."""
 import importlib.util
 import json
 import os
@@ -22,6 +23,7 @@ CREDENTIAL = "fake-test-credential"
 spec = importlib.util.spec_from_file_location("run_regress", HERE.parent / "run-regress.py")
 regress = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(regress)
+JOIN_ROW = next(check for check in regress.load_checks(CHECKS) if check.id == "wifi-menu-join-600-ping")
 
 
 # ---- lines as the installed systems printed them (the known-positive form and the form each fix removes) ----
@@ -71,6 +73,77 @@ CPU = ("cpu{i} state wfi entries 145{i}967 residency 23.1%, state ret entries 38
 CPUIDLE = "level {level} of {level}, platform-coordinated mode, latency limit 44 us; psci version 0x10001, CPU_SUSPEND features 3"
 SLEEP = ("on; state 1, poll 100 ms, wake mask 0x13, max 0 s; suspends {suspends} (aborted 0), last {last} ms by {who}, "
          "total {last} ms; wakes: power-key 0 lid 0 usb 0 volume-down 0 timer 0 irq 0 keyboard 0 cancelled 0 rtc 1")
+
+# ---- the menu-join row (ledger 18): the code's format, since no boot has printed the accepted line yet (review P1-1,
+# ---- 2026-12-09). `log show --style compact` lines as the installed systems print kernel lines; then what the row's command
+# ---- makes of them (tests below run the command itself on this host with stubs for log, sysctl, route and ping).
+JOIN_STAMP = "2026-12-09 06:42:{:06.3f} Df kernel.development[0:1e] (PianoWifi) "
+JOIN_LOG = ('Filtering the log data using "eventMessage CONTAINS"\n'
+            "Timestamp                  Thread     PID    Type    Activity\n")
+ACCEPT_SAE = ("PianoWifi80211: en0: ASSOCIATE accepted: layout 656; h08 00000001 h0c 00001000; upper auth WPA3_SAE; "
+              "credential length 13 cipher 10; profile WPA3-SAE")
+ACCEPT_WPA2 = ("PianoWifi80211: en0: ASSOCIATE accepted: layout 656; h08 00000001 h0c 00000008; upper auth WPA2_PSK; "
+               "credential length 13 cipher 10; profile WPA2-PSK")
+ACCEPT_FT_SAE = ACCEPT_SAE.replace("00001000", "00002000").replace("WPA3_SAE", "FT_SAE")
+REFUSED_8021X = ("PianoWifi80211: en0: ASSOCIATE refused: authentication selector/flags are inconsistent (layout 656; "
+                 "h00 00000000 h04 00000000 h08 00000001 h0c 00000040; credential length 8 cipher 10; no profile kept; "
+                 "upper auth 8021X)")
+PROFILE_SAE = ("PianoWifiMenuJoinProfile: menu join profile set (generation 3): a network name of 9 byte(s), WPA3-SAE with a "
+               "passphrase, the access point not given (none of it is logged)")
+PROFILE_WPA2 = ("PianoWifiMenuJoinProfile: menu join profile set (generation 2): a network name of 9 byte(s), WPA2-PSK with a "
+                "passphrase, the access point not given (none of it is logged)")
+SAE_STATE = ("sae=1 state=0 commits_tx=1 confirms_tx=1 commits_rx=1 confirms_rx=1 refused=0 dropped=0 timeouts=0 "
+             "igtk_installed=1 igtk_refused=0 joins={joins} verified={verified} confirm_mismatch=0 h2e_commits=1")
+SAE_VERIFIED, SAE_IDLE, SAE_UNVERIFIED = (SAE_STATE.format(joins=1, verified=1), SAE_STATE.format(joins=0, verified=0),
+                                          SAE_STATE.format(joins=1, verified=0))
+ROUTE = ("   route to: default\ndestination: default\n       mask: default\n    gateway: example-gateway\n"
+         "  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n")
+PING = ("64 bytes from example-gateway: icmp_seq=600 ttl=64 time=3.9 ms\n--- example-gateway ping statistics ---\n"
+        "600 packets transmitted, 600 packets received, 0.0% packet loss\n"
+        "round-trip min/avg/max/stddev = 2.1/4.5/9.1/1.2 ms\n")
+
+
+def stamped(*texts):
+    return "".join(JOIN_STAMP.format((index + 1) * 7.1251) + text + "\n" for index, text in enumerate(texts))
+
+
+LOG_SAE = JOIN_LOG + stamped(REFUSED_8021X, ACCEPT_SAE, PROFILE_SAE)   # a refusal, then the WPA3 join of a later menu join
+LOG_WPA2 = JOIN_LOG + stamped(ACCEPT_WPA2, PROFILE_WPA2)
+LOG_FALLBACK = JOIN_LOG + stamped(ACCEPT_SAE, PROFILE_SAE, ACCEPT_WPA2, PROFILE_WPA2)   # SAE accepted, then WPA2
+MENU_WPA2 = ("menu-join iface=en0 h0c=0x00000008 upper=WPA2_PSK profile=WPA2-PSK\n"
+             "sae-lane joins=0 verified=0 sae-accepted=0\n"
+             "join-soak 600 sent, 600 received, 0.0% loss\n"
+             "menu-profile WPA2-PSK generation=2\n"
+             "default-route interface=en0 gateway=yes\n")
+MENU_SAE = ("menu-join iface=en0 h0c=0x00001000 upper=WPA3_SAE profile=WPA3-SAE\n"
+            "sae-lane joins=1 verified=1 sae-accepted=1\n"
+            "join-soak 600 sent, 600 received, 0.0% loss\n"
+            "menu-profile WPA3-SAE generation=3\n"
+            "default-route interface=en0 gateway=yes\n" + REFUSED_8021X + "\n")
+MENU_NONE = ("menu-join none this boot\n"   # no SET 20 reached the front end this boot, and no link either
+             "sae-lane joins=0 verified=0 sae-accepted=0\n"
+             "join-soak none: no default gateway\n"
+             "default-route interface=none gateway=none\n")
+
+
+def menu_join(log, sae=SAE_VERIFIED, route=ROUTE, ping=PING):
+    """The menu-join row's command run on this host: the tablet's log, sysctl, route and ping answer from files, so nothing
+    is read from this Mac's log or network and nothing is pinged. Returns the command's output."""
+    root = Path(tempfile.mkdtemp(prefix="regress-join-"))
+    command = JOIN_ROW.command
+    for tool, answer in (("/usr/bin/log", log), ("/usr/sbin/sysctl", sae), ("/sbin/route", route), ("/sbin/ping", ping)):
+        data = root / tool.strip("/").replace("/", "-")
+        data.write_text(answer)
+        stub = root / (tool.strip("/").replace("/", "-") + ".sh")
+        stub.write_text("#!/bin/sh\n/bin/cat " + shlex.quote(str(data)) + "\n")
+        stub.chmod(0o700)
+        assert tool + " " in command, tool
+        command = command.replace(tool + " ", shlex.quote(str(stub)) + " ")
+    assert not any(tool + " " in command for tool in ("/usr/bin/log", "/usr/sbin/sysctl", "/sbin/route", "/sbin/ping"))
+    result = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, timeout=120)
+    shutil.rmtree(root, ignore_errors=True)
+    assert (result.returncode, result.stderr) == (0, ""), (result.returncode, result.stderr, result.stdout)
+    return result.stdout
 
 
 def probe(boot="{ago:3600}", now="{host_now}", suspends=0, aerial="running", dpu="display=on content_frames=30 ",
@@ -124,6 +197,7 @@ HEALTHY = [
     # the defaults audit's rows (2026-12-09): no capture of their own; the passing form is the values, then the header alone
     ["skForPassword", "lock ask=0 delay=300\n" + LOG, 0, 0, None],
     ["mdutil -s", "/:\n\tIndexing enabled. \n/System/Volumes/Data:\n\tIndexing disabled.\n" + LOG, 0, 0, None],
+    ["ASSOCIATE accepted", MENU_WPA2, 0, 0, None],   # the menu join of this boot took the WPA2 path
 ]
 
 
@@ -232,6 +306,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["mdutil -s", "/:\n\tIndexing enabled. \n/System/Volumes/Data:\n\tIndexing enabled. \n" + LOG +
      "2026-12-09 05:44:02.000 Df logger[812:2b] volumes: indexing on /System/Volumes/Data (mdutil -i on)\n"
      "2026-12-09 05:47:10.000 Df logger[900:3c] spotlight: indexing paused on /System/Volumes/Data (mdutil -i off)\n"],
+    ["ASSOCIATE accepted", MENU_NONE],   # no SET 20 reached the front end: the join is gone
 ]
 
 
@@ -243,7 +318,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=22 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 3 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=23 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 3 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -260,10 +335,12 @@ class RunnerTests(unittest.TestCase):
                                             "smmu-translation-on", "ncm-no-ntb-in-timeouts", "video-core-not-quarantined",
                                             "aerial-one-session", "video-arena-kva", "ws-mem-flat-idle", "hid-login-console-session",
                                             "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled",
-                                            "lock-screen-setting-untouched", "spotlight-flags-not-rewritten"})
+                                            "lock-screen-setting-untouched", "spotlight-flags-not-rewritten",
+                                            "wifi-menu-join-600-ping"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=19 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=20 SKIP=4", result.stdout)
+        self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
         self.assertIn("has not completed the NTB IN", self.rig.rows["ncm-no-ntb-in-timeouts"][1])
@@ -434,6 +511,38 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(reads[0]["stdin"], "")
         self.assertIn("/bin/launchctl print-disabled system 2>&1; /bin/launchctl print-disabled gui/501 2>&1", reads[0]["command"])
 
+    def test_the_menu_join_row_splits_on_the_h0c_word_and_never_skips(self):
+        # Review P1-1 (2026-12-09): a WPA2/WPA3 transition access point is joined by whichever path airportd chose. The row
+        # reads the last accepted SET 20's h0c word and judges that path. It has no need and no skip unless: a boot with a
+        # join is always judged, and a boot without one FAILs instead of skipping.
+        self.assertEqual((JOIN_ROW.needs, [clause.kind for clause in JOIN_ROW.rule]), ([], ["num"] * 4))
+        five = PING.replace("600 packets received, 0.0% packet loss", "598 packets received, 0.33% packet loss")
+        cases = [  # (the row's output as the command made it on this host, the status, what the detail names)
+            (menu_join(LOG_SAE), "PASS", "h0c=0x00001000"),   # the SAE arm: accepted, verified, 600 answered
+            (menu_join(LOG_WPA2, sae=SAE_IDLE), "PASS", "h0c=0x00000008"),   # the WPA2 arm
+            (menu_join(LOG_SAE, sae=SAE_UNVERIFIED), "FAIL", "verified=0"),   # accepted; the exchange never verified
+            (menu_join(LOG_FALLBACK, sae=SAE_IDLE), "FAIL", "accepted=1"),   # SAE accepted, then WPA2: the first never verified
+            (menu_join(JOIN_LOG + stamped(ACCEPT_FT_SAE, PROFILE_SAE)), "FAIL", "h0c='0x00002000'"),   # not a word of the gate
+            (menu_join(JOIN_LOG + stamped(REFUSED_8021X), sae=SAE_IDLE, route=""), "FAIL", "menu-join none this boot"),
+            (menu_join(JOIN_LOG, sae=SAE_IDLE, route=""), "FAIL", "menu-join none this boot"),   # nothing reached SET 20
+            (menu_join(LOG_SAE, route=ROUTE.replace("interface: en0", "interface: en5")), "FAIL", "route='en5'"),
+            (menu_join(LOG_SAE, route=""), "FAIL", "gw='none'"),   # an accepted join with no link of its own
+            (menu_join(LOG_SAE, ping=five), "FAIL", "rx=598"),
+            (menu_join(LOG_SAE, sae="sysctl: unknown oid 'machdep.piano_wifi_sae_state'\n"), "FAIL", "does not match"),
+        ]
+        for out, want, named in cases:
+            result = self.rig.run(swap(HEALTHY, "ASSOCIATE accepted", out))
+            status, detail = self.rig.rows["wifi-menu-join-600-ping"]
+            self.assertEqual(status, want, (out, detail))
+            self.assertIn(named, detail)
+            self.assertEqual(result.returncode, 0 if want == "PASS" else 1, result.stdout)
+        # a PASS records the word, the lane's counts and the soak on the row's own line
+        self.rig.run(swap(HEALTHY, "ASSOCIATE accepted", menu_join(LOG_SAE)))
+        detail = self.rig.rows["wifi-menu-join-600-ping"][1]
+        for seen in ("h0c=0x00001000", "sae-lane joins=1 verified=1 sae-accepted=1",
+                     "join-soak 600 sent, 600 received, 0.0% loss"):
+            self.assertIn(seen, detail)
+
 
 class ChecksFileTests(unittest.TestCase):
     """checks.tsv against this tree: every OID a command names is registered where the file says it is."""
@@ -446,6 +555,7 @@ class ChecksFileTests(unittest.TestCase):
         "machdep.piano_video_vt_state": ("package/PianoVideo/PianoVideoSysctl.cpp", '"piano_video_vt_state"'),
         "machdep.piano_wifi_ps": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_ps"'),
         "machdep.piano_wifi_sae": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_sae"'),
+        "machdep.piano_wifi_sae_state": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_sae_state"'),
     }
     # XNU's own, of the k27 tree (bsd/kern/kern_mib.c: hw.ncpu, hw.activecpu; bsd/kern/kern_sysctl.c: the three kern ones).
     STOCK = {"hw.ncpu", "hw.activecpu", "kern.uuid", "kern.boottime", "kern.bootsessionuuid"}
@@ -461,7 +571,7 @@ class ChecksFileTests(unittest.TestCase):
                        "ws-mem-flat-idle", "hid-login-console-session", "video-core-not-quarantined", "vp9-first-psc-no-quarantine",
                        "aerial-hw-decode", "aerial-one-session", "boot-quiet-r1-not-disabled", "video-arena-kva",
                        "lock-screen-setting-untouched", "spotlight-flags-not-rewritten", "passd-owner-state-recorded",
-                       "installer-hold-ended"):
+                       "installer-hold-ended", "wifi-menu-join-600-ping"):
             self.assertIn(wanted, ids)
 
     def test_the_attended_rows_are_never_owner_free(self):
@@ -558,6 +668,35 @@ class ChecksFileTests(unittest.TestCase):
         self.assertEqual(self.fed("aerial-one-session", LOG + AERIAL + "\n" + BESIDE.format(pid=900)), "aerial-pids 1 beside-admits 0\n")
         self.assertEqual(self.fed("aerial-one-session", LOG + AERIAL + "\n" + BESIDE.format(pid=527)), "aerial-pids 1 beside-admits 1\n")
         self.assertEqual(self.fed("aerial-one-session", LOG), "aerial-pids 0 beside-admits 0\n")
+
+    def test_the_menu_join_command_reads_both_log_shapes_and_the_no_join_shape(self):
+        # The row's command on this host, the tablet's log, sysctl, route and ping answered from files: what the fake ssh
+        # answers above is what the command prints.
+        self.assertEqual(menu_join(LOG_SAE), MENU_SAE)
+        self.assertEqual(menu_join(LOG_WPA2, sae=SAE_IDLE), MENU_WPA2)
+        self.assertEqual(menu_join(JOIN_LOG, sae=SAE_IDLE, route=""), MENU_NONE)   # log show printed no event line
+        self.assertEqual(menu_join("", sae=SAE_IDLE, route=""), MENU_NONE)   # log show printed nothing at all
+        # the earlier accepted and refused lines of the boot follow the judged ones; no address is printed
+        fallback = menu_join(LOG_FALLBACK, sae=SAE_IDLE)
+        self.assertEqual(fallback, MENU_WPA2.replace("sae-accepted=0", "sae-accepted=1")
+                         + ACCEPT_SAE + "\n" + PROFILE_SAE + "\n")
+        for out in (MENU_SAE, MENU_WPA2, MENU_NONE, fallback):
+            self.assertNotIn("example-gateway", out)
+
+    def test_the_menu_join_lines_are_the_code_s_format(self):
+        # The fixtures above and the command's patterns follow these format strings and names: a change to one moves the row.
+        front = (ROOT / "package/PianoWifi/PianoWifi80211.h").read_text()
+        self.assertIn('IOLog("PianoWifi80211: %s\\n", line);', front)
+        self.assertIn('"%s: ASSOCIATE accepted: layout %u; h08 %08x h0c %08x; upper auth %s; credential length %u cipher %u; "',
+                      front)
+        core = (ROOT / "package/PianoWifi/PianoWifi.cpp").read_text()
+        self.assertIn("PianoWifiMenuJoinProfile: menu join profile set (generation %u): a network name of %u byte(s), %s%s, "
+                      "the access point %s (none of it is logged)", core)
+        self.assertIn("igtk_refused=%u joins=%u verified=%u confirm_mismatch=%u h2e_commits=%u", core)
+        for name in ('"WPA2-PSK"', '"WPA3-SAE"'):
+            self.assertIn(name, (ROOT / "package/PianoWifi/WifiProfile.h").read_text())
+        for name in ('return "WPA3_SAE";', 'return "WPA2_PSK";', 'return "FT_SAE";'):
+            self.assertIn(name, (ROOT / "package/PianoWifi/WifiApple80211.h").read_text())
 
 
 if __name__ == "__main__":

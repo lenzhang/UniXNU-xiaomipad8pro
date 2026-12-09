@@ -42,6 +42,9 @@ What the lead should know before applying it:
   in the command leaves the slow row out.
 * Rows that an install flow cannot judge SKIP, never pass: the two sleep rows (`slept`), `vp9-first-psc-no-quarantine`
   (`vp09`), `clock-early-boot` (first 60 s only).
+* `wifi-menu-join-600-ping` (ledger 18) never SKIPs and adds about two minutes (600 pings) to every read-back. It judges the
+  final boot's menu join by the `h0c` word of its accepted SET 20 line, so a pad whose final boot did not join its network
+  FAILs it (`menu-join none this boot`) and the install ends `FAIL read-back`: install where the pad reaches its network.
 * On a kernel that takes its calendar from the build time (every K2 kernel of 2026-12-09) the read-back FAILs on
   `clock-boot-calendar` (ledger row 24, open). That is the suite doing its job: land that fix, or the install of such an
   image ends `FAIL read-back` until it does.

@@ -101,6 +101,13 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
   line no pad has printed yet: its healthy form is the host's. On an image whose arenas still hold two kernel mappings each it
   FAILs, as it should (no line carries a kernel VA, and the third 4K arena's refusal is in the log); a session that copies its
   pictures out is not judged by the 32 MiB (its line names its RAW views).
+* `wifi-menu-join-600-ping` never SKIPs. It judges the boot's last accepted menu join by the path airportd chose for it, read
+  from the accepted SET 20's `h0c` word: `0x00001000` is the SAE lane (`machdep.piano_wifi_sae_state` joins and verified at
+  least 1, and every SAE join this boot accepted was verified), `0x00000008` the WPA2-PSK path; both carry the 600-ping soak to
+  the default gateway, which must be the join's interface. Any other word, no accepted line (`menu-join none this boot`) or a
+  lost ping FAILs: a WPA2/WPA3 transition access point is not read as WPA2-PSK, the word says which path it took (review
+  P1-1, 2026-12-09). It takes about two minutes, it is `UNVERIFIED` on the pad until a boot prints the accepted line, and a pad
+  out of range of its network FAILs it: run it where the pad joins.
 * A need that an install flow never meets (`slept`, `vp09`) leaves its row SKIP. Run with `--sleep-once` after an install,
   and after a VP9 clip, to judge them.
 
@@ -138,4 +145,5 @@ owner-free row of a run the installer itself starts.
 `python3 scripts/ci/self-tests.py --only tooling/regress` runs [tests/test_run_regress.py](tests/test_run_regress.py) with no
 tablet: `checks.tsv` against this tree, the rule grammar, and `run-regress.py` end to end over a fake `ssh`
 ([tests/fake_ssh.py](tests/fake_ssh.py)) whose answers are lines captured on the installed systems: every fix is read back
-in its healthy form and in the form it must not return to.
+in its healthy form and in the form it must not return to. The menu-join row's command is also run on the host itself, with
+stubs for the tablet's `log`, `sysctl`, `route` and `ping`, for both log shapes and the no-join shape.
