@@ -584,6 +584,13 @@ class ChecksFileTests(unittest.TestCase):
         self.assertFalse(row.owner_free)
         self.assertEqual(row.ledger, "26")
         self.assertIn("system_profiler SPAirPortDataType", row.command)
+        # review N1: only the Current Network block is read (the Other Local Wi-Fi Networks list carries PHY Mode lines too)
+        script = row.command.replace("/usr/sbin/system_profiler SPAirPortDataType 2>&1", "/bin/cat")
+        report = ("Current Network Information:\n  home:\n      PHY Mode: 802.11n\n      Channel: 36 (5GHz, 20MHz)\n"
+                  "Other Local Wi-Fi Networks:\n  other:\n      PHY Mode: 802.11ax\n      Channel: 149 (5GHz, 80MHz)\n")
+        seen = subprocess.run(["/bin/sh", "-c", script], input=report, capture_output=True, text=True).stdout
+        self.assertEqual(regress.grade(row, seen, 0)[0], "FAIL", seen)
+        self.assertNotIn("149", seen)
         self.assertEqual(regress.grade(row, "      PHY Mode: 802.11ax\n      Channel: 36 (5GHz, 80MHz)\n", 0)[0], "PASS")
         for old_or_partial in ("      PHY Mode: 802.11n\n      Channel: 36 (5GHz, 20MHz)\n",
                                "      PHY Mode: 802.11ax\n      Channel: 36 (5GHz, 20MHz)\n",
