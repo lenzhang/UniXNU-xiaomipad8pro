@@ -192,7 +192,8 @@ inline uint64_t viewBytes(const Layout &layout, bool copyOut)
 //   static uint64_t nowUs()               the clock the durations read
 //   static void emit(const char *line)    one finished line (the kernel: the driver's own log; a host double: its list)
 // `us` on a line is how long that line's step has run; a view's lines, that view. The notes move no step and add no lock or
-// sleep, and their count is bounded: about twenty lines for a 4K session, of which the wiring's are one in kStageStride pages.
+// sleep, and their count is bounded: nineteen lines for a direct 4K session (one that copies its pictures out adds two a view),
+// of which the wiring's are one in kStageStride pages.
 constexpr unsigned kStageStride = 16384;
 struct NoStageNotes {
   static uint64_t nowUs() { return 0; }

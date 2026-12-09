@@ -511,7 +511,7 @@ void stageNotes()
       "arena-stage: 6 view 1 begin pages 1728",
       "arena-stage: 6 view 1 done pages 1728 us 0"};
   fresh.insert(fresh.end(), last.begin(), last.end());
-  CHECK(fresh.size() == 19 && sameLines("a fresh 4K backing", fresh));   // about twenty lines, as VideoArena.h says
+  CHECK(fresh.size() == 19 && sameLines("a fresh 4K backing", fresh));   // nineteen lines, as VideoArena.h says
   // The view a direct session takes on request (a picture that had no destination) is noted like the others; asked for again,
   // the one it has is returned with no line.
   Capture::lines.clear();
