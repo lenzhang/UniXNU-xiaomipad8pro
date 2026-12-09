@@ -93,6 +93,14 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
 * A need that an install flow never meets (`slept`, `vp09`) leaves its row SKIP. Run with `--sleep-once` after an install,
   and after a VP9 clip, to judge them.
 
+## No persistent pmset timers from a test
+
+[pmset_guard.py](pmset_guard.py) fails on any command line that sets `sleep`, `displaysleep` or `disksleep` with pmset
+(defaults-audit C8, 2026-12-09: a check's `pmset -a sleep 0 displaysleep 0 disksleep 0` stayed in the owner's store).
+A test holds the pad awake with `caffeinate -dimsu -t RUN_S` or `-w PID`; a line that restores the macOS stock values
+carries the marker `pmset-restore`. `tests/test_pmset_guard.py` runs it over `tooling/` and `scripts/`; run it over the
+host harness folders too: `python3 tooling/regress/pmset_guard.py DIR ...`.
+
 ## Tests
 
 `python3 scripts/ci/self-tests.py --only tooling/regress` runs [tests/test_run_regress.py](tests/test_run_regress.py) with no
