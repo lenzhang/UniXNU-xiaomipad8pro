@@ -177,7 +177,10 @@ def withhold(checkout, before, after, data):
             else:
                 ours.unlink()
     git(checkout, 'add', '-A')
-    git(checkout, 'commit', '-qm', f'Withhold {len(added)} files of a held patch')
+    # Like apply_patch(), make the commit identity reproducible so independently staged retries record the same head.
+    date = '2000-01-01T00:00:00+00:00'
+    subprocess.run([*GIT, '-C', str(checkout), 'commit', '-qm', f'Withhold {len(added)} files of a held patch'],
+                   env=dict(GIT_ENV, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date), check=True)
 
 
 def verified_patch(entry, baseline, url):
