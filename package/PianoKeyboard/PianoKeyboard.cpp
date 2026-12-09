@@ -1427,8 +1427,9 @@ static pianogpuboost::InputBoostSender gGpuBoost;   // zero-initialised: PianoA8
 
 // One report to macOS. origin says whose it is. A report the cover sent is the user's doing: once macOS took it, IOHIDSystem counts
 // it as user activity (PianoHidActivity.h). A report releaseAll made (Origin::driver) is delivered the same way and is not counted:
-// live on pad2 (2026-12-10, no cover), with every release counted, each display off woke the display again 60-90 ms later and
-// `pmset sleepnow` never slept (releaseAll runs at the off, and a device's first report always tickles).
+// live on pad2 (2026-12-10, no cover), with every release counted, the tickle reached the root domain 66 and 93 ms after each
+// display off, the display came back at once, and `pmset sleepnow` never slept (releaseAll runs at the off, and a device's first
+// report always tickles).
 IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length, Origin origin)
 {
   PianoKeyboardHID *hid = fHid[kind == Kind::keyboard ? 0 : 1];

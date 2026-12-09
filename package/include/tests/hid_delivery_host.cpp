@@ -361,11 +361,12 @@ static void touchpad(uint8_t out[kTouchpadBytes], uint8_t buttons, std::initiali
 // PianoKeyboard at a power change: the kext's own applyCover and releaseAll over its own CoverPower, Pointer, Keys and KeyWatch.
 // Live on pad2 (installed step 3.1, no cover, 2026-12-10 05:28:27 and :58; host-checks/20261210-display-blip/LIVE-pad2-blip-0526.txt):
 // at each display off the kernel printed `PMRD: requestUserActive from PianoKeyboardHID (0x100000294)` and `... (0x100000297)` `for
-// kIOHIDSystemActivityTickle nxEvent: 0x5230000`, and powerd turned the display on again 60-90 ms after its off ("Display is asleep on
-// activity tickle. Lets turn it on"). 0x5230000 is IOHIDSystem's own print of NX_NULLEVENT, the type the tickle passes (27.3
-// IOHIDFamily 0xab86040: 0x5230000 | type << 2): the keyboard device's first release report and the touchpad device's, both from
-// releaseAll. The releases must keep reaching macOS (a key held at the off is not left down there, the pointer and the filters start
-// clean); nobody pressed them, so they must not tickle. Every gap is let past before each change: a release that tickled would show.
+// kIOHIDSystemActivityTickle nxEvent: 0x5230000` 66 and 93 ms after powerd's off, and powerd turned the display on at once ("Display
+// is asleep on activity tickle. Lets turn it on"). 0x5230000 is IOHIDSystem's own print of NX_NULLEVENT, the type the tickle passes
+// (27.3 IOHIDFamily 0xab86040: 0x5230000 | type << 2): the keyboard device's first release report and the touchpad device's, both
+// from releaseAll. The releases must keep reaching macOS (a key held at the off is not left down there, the pointer and the filters
+// start clean); nobody pressed them, so they must not tickle. Every gap is let past before each change: a release that tickled would
+// show.
 static void coverPowerChanges()
 {
   using pianokeyboard::Kind;
