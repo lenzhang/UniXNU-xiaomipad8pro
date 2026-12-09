@@ -85,7 +85,10 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
   install's gates it SKIPs and `clock-boot-calendar` (the first report's own RTC line) is the row that still holds.
 * `clock-boot-calendar` reads a mismatch stamped with one digit of seconds (`[0s]` to `[9s]`): the first report printed
   `[0s]` on every boot captured so far. A later line is timed's step and is not a FAIL.
-* `ws-mem-flat-idle` and `pmset-displaysleep` are `UNVERIFIED` on the pad: their formats were read on the host's tools.
+* `ws-mem-flat-idle` is `UNVERIFIED` on the pad: its format was read on the host's tools.
+* `pmset-defaults-no-override` judges no timer value (owner 12-09: the owner's pmset values are the owner's). It PASSes when
+  piano-pmset-defaults has a state line per source (applied, or skipped because timers were there first) and no source it
+  skipped was written this boot (no "<Source> Power: set" logger line after a skipped line).
 * `ncm-no-ntb-in-timeouts` counts a line no tablet has printed yet; the row SKIPs until the NCM link is up this boot.
 * A need that an install flow never meets (`slept`, `vp09`) leaves its row SKIP. Run with `--sleep-once` after an install,
   and after a VP9 clip, to judge them.

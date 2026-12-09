@@ -74,6 +74,14 @@ def probe(boot="{ago:3600}", now="{host_now}", suspends=0, aerial="running", dpu
 
 SESSION = "1E5EF534-9DC9-4FB2-B031-0D2C79DB7F60"
 OTHER = "00000000-0000-4000-8000-000000000001"
+# piano-pmset-defaults' state file (both sources held by the owner's own timers: pads 12-09) and a logger line of the script
+PMSET_SKIPPED = ("battery skipped the owner's Battery Power timers were there first\n"
+                 "ac skipped the owner's AC Power timers were there first\nprefs 0f0f\n")
+PMSET_APPLIED = ("battery applied sleep 5 displaysleep 5 hibernatemode 0 powernap 0 tcpkeepalive 0 left standby\n"
+                 "ac applied sleep 0 displaysleep 15\nprefs 0f0f\n")
+PMSET_SET_BATTERY = ("Timestamp               Ty Process[PID:TID]\n"
+                     "2026-12-09 11:40:02.118 Df logger[412:1f03] Battery Power: set displaysleep 5\n")
+
 HEALTHY = [
     ["uuid=$(", probe(), 0, 0, None],
     ["hw.activecpu hw.ncpu", "8\n8", 0, 0, None],
@@ -94,7 +102,7 @@ HEALTHY = [
     ["-stats pid,mem", "170   1903M\n170   1905M+\n", 0, 0, None],
     ["machdep.piano_sleep", SLEEP.format(suspends=1, last=90091, who="rtc"), 0, 0, None],
     ["console-uid=", "console-uid=501\nfinder=up", 0, 0, None],
-    ["displaysleep", "battery 5\nac 15", 0, 0, None],
+    ["piano-userland/pmset-defaults", PMSET_SKIPPED, 0, 0, None],
     ["machdep.piano_wifi_ps", "1\n1", 0, 0, None],
 ]
 
@@ -194,7 +202,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["length(a)", "aerial-pids 1 beside-admits 1\n"],
     ["-stats pid,mem", "170   1903M\n170   1990M+\n"],
     ["console-uid=", "console-uid=0\nfinder=down"],
-    ["displaysleep", "battery 0\nac 0"],
+    ["piano-userland/pmset-defaults", PMSET_SKIPPED + PMSET_SET_BATTERY],
     ["machdep.piano_wifi_ps", "0\n1"],
 ]
 
@@ -223,7 +231,7 @@ class RunnerTests(unittest.TestCase):
                                             "display-state-consistent", "backlight-auto", "flips-over-copies-while-lit",
                                             "smmu-translation-on", "ncm-no-ntb-in-timeouts", "video-core-not-quarantined",
                                             "aerial-one-session", "ws-mem-flat-idle", "hid-login-console-session",
-                                            "pmset-displaysleep", "wifi-ps-sae-defaults"})
+                                            "pmset-defaults-no-override", "wifi-ps-sae-defaults"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
         self.assertIn("RESULT FAIL (PASS=3 FAIL=15 SKIP=4", result.stdout)
@@ -267,7 +275,7 @@ class RunnerTests(unittest.TestCase):
         # the tablet's shell answers, and its command failed: graded on what it printed
         entries = swap(HEALTHY, "machdep.piano_video_direct_state",
                        "sysctl: unknown oid 'machdep.piano_video_direct_state'\nREGRESS-RC=1")
-        entries = swap(entries, "displaysleep", "battery 5\nac 15\nREGRESS-RC=2")   # matching text, a failing command
+        entries = swap(entries, "piano-userland/pmset-defaults", PMSET_SKIPPED + "REGRESS-RC=2")   # matching text, a failing command
         entries = swap(entries, "machdep.piano_wifi_ps", "ssh: connect to host: No route to host", rc=255)
         entries = swap(entries, "flip mode:", "sudo: 1 incorrect password attempt", rc=1)
         result = self.rig.run(entries)
@@ -276,8 +284,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(status, "FAIL")
         self.assertIn("does not match", detail)
         self.assertIn("unknown oid 'machdep.piano_video_direct_state'", detail)
-        self.assertEqual(self.rig.rows["pmset-displaysleep"][0], "FAIL")
-        self.assertIn("the command exited 2", self.rig.rows["pmset-displaysleep"][1])
+        self.assertEqual(self.rig.rows["pmset-defaults-no-override"][0], "FAIL")
+        self.assertIn("the command exited 2", self.rig.rows["pmset-defaults-no-override"][1])
         self.assertEqual(self.rig.rows["wifi-ps-sae-defaults"], ("ERROR", "ssh exit 255: ssh: connect to host: No route to host"))
         self.assertIn("the remote shell did not report (exit 1): 'sudo: 1 incorrect password attempt'",
                       self.rig.rows["flips-over-copies-while-lit"][1])
@@ -313,10 +321,11 @@ class RunnerTests(unittest.TestCase):
     def test_the_sudo_credential_travels_on_standard_input_only(self):
         self.assertEqual(self.rig.run().returncode, 0)
         root = [call for call in self.rig.calls if call["command"].startswith("/usr/bin/sudo -S -p '' sh -c ")]
-        self.assertEqual(len(root), 1)   # flips-over-copies-while-lit is the one root row this boot ran
-        self.assertEqual(root[0]["stdin"], CREDENTIAL + "\n")
-        self.assertIn("/sbin/dmesg | /usr/bin/grep -a", root[0]["command"])
-        self.assertTrue(root[0]["command"].endswith("echo \"REGRESS-RC=$?\"'"))
+        self.assertEqual(len(root), 2)   # the two root rows this boot ran: flips-over-copies-while-lit, pmset-defaults-no-override
+        self.assertTrue(all(call["stdin"] == CREDENTIAL + "\n" for call in root))
+        self.assertTrue(any("/sbin/dmesg | /usr/bin/grep -a" in call["command"] for call in root))
+        self.assertTrue(any("/private/var/db/piano-userland/pmset-defaults" in call["command"] for call in root))
+        self.assertTrue(all(call["command"].endswith("echo \"REGRESS-RC=$?\"'") for call in root))
         self.assertTrue(all(call["stdin"] == "" for call in self.rig.calls if call not in root))
         self.assertTrue(all(CREDENTIAL not in call["command"] for call in self.rig.calls))   # never in argv
         self.assertNotIn(CREDENTIAL, self.rig.written())
@@ -357,6 +366,19 @@ class RunnerTests(unittest.TestCase):
         result = self.rig.run(next_probe(HEALTHY, probe().replace(SESSION, OTHER)))
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.rig.failed(), {"boot-same"})
+
+
+    def test_pmset_defaults_row_judges_no_value_only_an_override(self):
+        cases = [(PMSET_SKIPPED, "PASS"),   # the owner's 0/0 left alone
+                 (PMSET_APPLIED, "PASS"),   # our values on a pad whose timers were ours
+                 (PMSET_APPLIED + PMSET_SET_BATTERY, "PASS"),   # we set a source we own: no override
+                 (PMSET_SKIPPED + PMSET_SET_BATTERY, "FAIL"),   # we wrote a source the owner holds
+                 ("battery skipped the owner's Battery Power timers were there first\nac applied sleep 0 displaysleep 15\n"
+                  "2026-12-09 11:40:02.118 Df logger[412:1f03] AC Power: set displaysleep 15\n", "PASS"),
+                 ("cat: /private/var/db/piano-userland/pmset-defaults: No such file or directory\n", "FAIL")]   # never ran
+        for out, want in cases:
+            self.rig.run(swap(HEALTHY, "piano-userland/pmset-defaults", out))
+            self.assertEqual(self.rig.rows["pmset-defaults-no-override"][0], want, out)
 
 
 class ChecksFileTests(unittest.TestCase):
@@ -446,9 +468,6 @@ class ChecksFileTests(unittest.TestCase):
         self.assertEqual(self.fed("aerial-one-session", LOG + AERIAL + "\n" + BESIDE.format(pid=900)), "aerial-pids 1 beside-admits 0\n")
         self.assertEqual(self.fed("aerial-one-session", LOG + AERIAL + "\n" + BESIDE.format(pid=527)), "aerial-pids 1 beside-admits 1\n")
         self.assertEqual(self.fed("aerial-one-session", LOG), "aerial-pids 0 beside-admits 0\n")
-        self.assertEqual(self.fed("pmset-displaysleep", "Battery Power:\n lidwake 1\n displaysleep 5\nAC Power:\n displaysleep 15\n"
-                                                    " sleepy 1\n"), "battery 5\nac 15\n")
-        self.assertEqual(self.fed("pmset-displaysleep", "AC Power:\n displaysleep 0\n"), "ac 0\n")
 
 
 if __name__ == "__main__":
