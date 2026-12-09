@@ -42,6 +42,11 @@ constexpr unsigned kMaxN = 64, kSlots = 141;
 // including the normalized parameter prefix, at auCapBytes() (1 MiB, 4 MiB with
 // piano-video-au-4m); the wide cap must always fit this slot (VideoSession.h).
 constexpr uint32_t kInputBytes = 7077888, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
+// A layout wider than 4096 takes Linux's bitstream slot (iris_buffer.c iris_dec_bitstream_buffer_size, above 4K): the instance MBPF
+// cap x 256 x 3/2 / 4 = 139264 x 96. The AU cap does not move (vtcontract::kMaxAuBytesWide stays inside it); 4096 wide and below keep
+// kInputBytes (VP9: its own slot) byte for byte, and a wide layout is never given a smaller slot than it had at 4K.
+constexpr uint32_t kWideLayoutWidth = 4096, kInputBytesWide = 139264u * 256 * 3 / 2 / 4;
+static_assert(kInputBytesWide == 13369344 && kInputBytesWide % 4096 == 0 && kInputBytesWide > kInputBytes, "the above-4K bitstream slot");
 constexpr uint32_t kInputBytesVp9 = Vp9Geometry::InputBytes, kPersistBytesVp9 = Vp9Geometry::PersistBytes;
 constexpr uint32_t kPersistBytesAv1 = Av1Geometry::PersistBytes;   // AV1's input slot is kInputBytes: no VP9 doubling
 constexpr uint32_t comvBytes(unsigned n) { return 43008 * n + 512; }
@@ -93,6 +98,13 @@ struct Layout {
   uint32_t rawBytes() const { return av1 ? av1Geometry.raw : vp9 ? vp9Geometry.raw : hevc ? hevcGeometry.raw : general ? geometry.raw : kRawBytes; }
   uint32_t dpbBytes() const { return av1 ? av1Geometry.dpb : vp9 ? vp9Geometry.dpb : hevc ? hevcGeometry.dpb : general ? geometry.dpb : kDpbBytes; }
   uint32_t uvOffset() const { return av1 ? av1Geometry.uvOffset : vp9 ? vp9Geometry.uvOffset : hevc ? hevcGeometry.uvOffset : general ? geometry.uvOffset : kUvOffset; }
+  // The bitstream slot of this layout (E4): Linux's above-4K slot for a picture wider than 4096, else today's.
+  bool wide() const { return picWidth() > kWideLayoutWidth; }
+  uint32_t inputBytes() const
+  {
+    const uint32_t today = vp9 ? kInputBytesVp9 : kInputBytes;
+    return wide() && today < kInputBytesWide ? kInputBytesWide : today;
+  }
   uint32_t persistBytes() const { return av1 ? kPersistBytesAv1 : vp9 ? kPersistBytesVp9 : hevc ? HevcGeometry::PersistBytes : 498176; }
   // The reserved coded geometry of the layout, for the output stride/scanline properties.
   uint32_t picWidth() const { return av1 ? av1Geometry.width : vp9 ? vp9Geometry.width : hevc ? hevcGeometry.width : general ? geometry.width : 320; }
@@ -175,7 +187,7 @@ struct Layout {
   {
     used = bytes = 0;
     base = kArenaBase;
-    const uint32_t input = vp9 ? kInputBytesVp9 : kInputBytes;
+    const uint32_t input = inputBytes();
     if (!add(Bitstream, 0, input, 1) || !add(Bitstream, 1, input, 1) || !add(Persist, 0, persistBytes(), 0))
       return false;
     for (unsigned set = 0; set < 2; ++set)
