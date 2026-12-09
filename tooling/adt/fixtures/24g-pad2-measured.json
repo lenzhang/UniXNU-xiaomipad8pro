@@ -3,7 +3,7 @@
  "name": "24g",
  "gib": 24,
  "evidence": "measured",
- "source": "pad2's plan as DarwinBoot probed it (private/host-checks/20261207-memory/pad2-chosen-installed-1210.txt: darwinboot-dram-banks, darwinboot-memory-excluded, piano-memory-plan, darwinboot-memory-outside-kept) and its step-3 RAM console (w49-r5u9z/pad2-ram/v3run/home/runs/step3-pad2-0121/capture.out: the per-run outside lines), 2026-12-10",
+ "source": "pad2's plan as DarwinBoot probed it on its installed boot (its /chosen read of 2026-12-10 02:55: darwinboot-dram-banks, darwinboot-memory-excluded, piano-memory-plan, darwinboot-memory-outside-kept) and its step-3 RAM console (the per-run outside lines of the 2026-12-10 01:21 boot)",
  "note": "Measured, not inferred: banks 2 + 6 + 16 GiB and three hypervisor holes of 13.02 + 2 + 203 MiB, where the inferred 24g map assumed 2 + 6 + 8 + 8 GiB and pad1's holes (STATUS-20261210 F1). The low rows are pad1's measured ones: the low bank is the same on every unit, and only the heap runs differ between the two pads. Region1's RAM rows are the plan's own boundaries (each hole splits the window): the captured plan gives the banks and the holes, not ABL's row list, and the full FDT was never dumped. `adopted` is the 22 outside runs of the step-3 RAM boot (330029 pages); the held list is their complement in the low bank. It carries no EFI type: the capture described none. No static L2 line of its own: an FD before 0006 boots a 24 GB unit with the 16g line (legacy.boots).",
  "ddr_regions": [["0x80000000", "0x80000000"], ["0x880000000", "0x180000000"], ["0xa00000000", "0x400000000"]],
  "memory": [
