@@ -663,8 +663,8 @@ def carry_units(a, plan, built):
     names = {u['name'] for u in plan['units']}
     wanted = list(dict.fromkeys([*plan.get('addons', []), *a.carry_unit]))
     if not a.carry:
-        if a.carry_unit or a.drop or a.carry_file:
-            raise SystemExit('--carry-unit, --carry-file and --drop need --carry STAGING')
+        if a.carry_unit or a.drop or a.carry_file or getattr(a, 'carry_dest', []) or getattr(a, 'keep_loose_agents', False):
+            raise SystemExit('--carry-unit, --carry-file, --carry-dest, --keep-loose-agents and --drop need --carry STAGING')
         if wanted and not a.no_carry:
             raise SystemExit(f'{rel(plan["path"])} has addons ({", ".join(wanted)}): a live update without them prunes them from the '
                              'tablet. Pass --carry <a copy of the installed /private/var/piano/userland> (or --no-carry to drop '
@@ -706,10 +706,26 @@ def carry_units(a, plan, built):
             problems.append(f'--carry-file {dest}: given twice')
         else:
             replace[dest.casefold()] = Path(src)
+    # --carry-dest: single installed rows by destination; --keep-loose-agents: the installed loose overlay copies of the plan's
+    # bundled Aqua agents (r5u3 coexistence layout: loose jobs on, bundled copies off; r5u9z lead decision R1 b, 12-09).
+    extra = {d.casefold(): d for d in getattr(a, 'carry_dest', [])}
+    bundled = {f['dest'].rpartition('/')[2]: f for f, _ in built if BUNDLED_AGENT.fullmatch(f['dest'])}
+    keep_loose = getattr(a, 'keep_loose_agents', False)
+    loose_kept = []
+    installed_dests = {r[8].casefold() for r in rows}
+    for d in extra.values():
+        if d.casefold() not in installed_dests:
+            problems.append(f'--carry-dest {d}: no installed row has this destination')
     out = []
     for unit, kind, on, mode, user, group, digest, staged, dest, label in rows:
-        if unit not in report['carried']:
+        loose = (keep_loose and kind == 'agent' and staged == 'files/pad-install' + dest and dest.startswith('/Library/LaunchAgents/')
+                 and dest.rpartition('/')[2] in bundled)
+        if unit not in report['carried'] and dest.casefold() not in extra and not loose:
             continue
+        if loose:
+            loose_kept.append(dest)
+        elif unit not in report['carried']:
+            report.setdefault('carried_dests', []).append(dest)
         if dest.casefold() in dests:
             problems.append(f'{unit}: {dest} is also a plan file\'s')
         dests.add(dest.casefold())
@@ -754,6 +770,12 @@ def carry_units(a, plan, built):
         out.append((f, data))
     for dest in replace:
         problems.append(f'--carry-file {dest}: no carried row has this destination')
+    if keep_loose:
+        if not loose_kept:
+            problems.append('--keep-loose-agents: the carried staging has no loose overlay copy of a bundled agent')
+        for dest in loose_kept:
+            bundled[dest.rpartition('/')[2]]['on'] = False   # the bundled copy stays off (its bytes do not change: a file row)
+        report['loose_agents_kept'] = sorted(loose_kept)
     if problems:
         raise SystemExit(f'--carry {a.carry}:\n  ' + '\n  '.join(problems))
     for r in report.get('replaced_files', []):
@@ -761,6 +783,10 @@ def carry_units(a, plan, built):
               + (f', CDHash {r["cdhash"][:16]} (to the trust cache)' if r['cdhash'] else ''))
     for name in report['carried']:
         print(f'carried {name}: {sum(1 for f, _ in out if f["unit"] == name)} file(s) byte for byte from the installed staging')
+    for dest in report.get('carried_dests', []):
+        print(f'carried row {dest}: byte for byte from the installed staging (--carry-dest)')
+    for dest in report.get('loose_agents_kept', []):
+        print(f'kept loose agent {dest} (on as installed); its bundled copy stays off (--keep-loose-agents)')
     for name in report['replaced_by_plan']:
         print(f'addon {name}: built by this plan (replaces the installed rows)')
     for name in report['new_units']:
@@ -1564,8 +1590,9 @@ def store_notes(identity, input_identity, seed):
 # ---- the modes ---------------------------------------------------------------------------------------------------------------
 
 def stage_seed(a, plan):
-    if a.carry or a.carry_unit or a.drop or a.carry_file:
-        raise SystemExit('--carry, --carry-unit, --carry-file and --drop are for a live update (--live): a seed starts from its own staging')
+    if a.carry or a.carry_unit or a.drop or a.carry_file or a.carry_dest or a.keep_loose_agents:
+        raise SystemExit('--carry, --carry-unit, --carry-file, --carry-dest, --keep-loose-agents and --drop are for a live update (--live): '
+                         'a seed starts from its own staging')
     seed_in, trust_in, out = a.seed.resolve(), a.trust.resolve(), a.out.resolve()
     if (out / 'scratch-data.img') in (seed_in,) or (out / 'kernel.macho.trustcache') in (trust_in,):
         raise SystemExit(f'--out {rel(out)} would overwrite the input seed or trust cache: stage into another directory')
@@ -1868,6 +1895,12 @@ def main():
     p.add_argument('--carry-file', action='append', default=[], metavar='DEST=FILE',
                    help='live, with --carry: replace the carried row of DEST by FILE (its CDHash to the trust cache)')
     p.add_argument('--drop', action='append', default=[], metavar='UNIT', help='live: let install.sh remove this installed unit')
+    p.add_argument('--carry-dest', action='append', default=[], metavar='DEST',
+                   help='live, with --carry: carry the installed row of DEST byte for byte (its unit as installed, even a dropped one); '
+                        'refused when the plan also installs DEST')
+    p.add_argument('--keep-loose-agents', action='store_true',
+                   help='live, with --carry: the coexistence layout. The installed loose /Library/LaunchAgents copies of the bundled Piano '
+                        'Monitor agents are carried byte for byte (on as installed) and the bundled copies stay off (same bytes)')
     p.add_argument('--trust-rekey-release', action='store_true',
                    help='the installed trust cache is full and its first module is a Piano release module re-keyed by an earlier set '
                         '(r5u9r-b, v3nam): merge the new CDHashes into that module only (modules 1..39 byte for byte, deterministic identity)')

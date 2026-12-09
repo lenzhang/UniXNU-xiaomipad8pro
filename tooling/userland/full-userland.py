@@ -134,7 +134,7 @@ def canonical(live, installed_trust):
         'manifest_sha256': sha(files['manifest.tsv']), 'sums_sha256': sha((live / 'staging/SHA256SUMS').read_bytes()),
         'install_sh_sha256': sha(files['install.sh']), 'archive_sha256': report['archive_sha256'],
         'carry': {k: report['carry'][k] for k in ('from_manifest_sha256', 'from_sums_sha256', 'carried', 'replaced_by_plan',
-                                                  'dropped', 'new_units', 'untrusted_as_installed') if k in report['carry']}
+                                                  'dropped', 'new_units', 'untrusted_as_installed', 'carried_dests', 'loose_agents_kept') if k in report['carry']}
         if report.get('carry') else None,
         'units': sorted({r['unit'] for r in out}), 'rows': out,
         'trust': {'installed': trust_summary(installed_trust), 'final': trust_summary(final),
@@ -202,6 +202,10 @@ def run_stage(a, out):
             command += ['--drop', unit]
     for unit in a.exclude:
         command += ['--exclude', unit]
+    for dest in getattr(a, 'carry_dest', []):
+        command += ['--carry-dest', dest]
+    if getattr(a, 'keep_loose_agents', False):
+        command.append('--keep-loose-agents')
     result = subprocess.run(command, cwd=D, capture_output=True, text=True)
     (out / 'stage.log').write_text(result.stdout + result.stderr)
     if result.returncode:
@@ -220,7 +224,8 @@ def build(a, out=None):
     run_stage(a, out)
     installed = Path(a.installed_trust).read_bytes()
     record = write_record(out / 'live', out, installed)
-    record = {**record, **state, 'excluded': sorted(a.exclude), 'toolchain_sha256': sha(stage.toolchain().encode()),
+    record = {**record, **state, 'excluded': sorted(a.exclude), 'carry_dests': sorted(getattr(a, 'carry_dest', [])),
+              'keep_loose_agents': bool(getattr(a, 'keep_loose_agents', False)), 'toolchain_sha256': sha(stage.toolchain().encode()),
               'irlib_sha256': None if 'piano-remote-app' in a.exclude else IRLIB_SHA256}
     (out / 'full-userland.json').write_text(json.dumps(record, indent=1, sort_keys=True) + '\n')
     print(f'{out / "full-userland.json"}: {len(record["rows"])} rows, {len(record["units"])} units, commit {state["commit"][:12]}, '
@@ -467,6 +472,10 @@ def main():
         s.add_argument('--irlib-sha256', default=IRLIB_SHA256)
         s.add_argument('--exclude', action='append', default=[])
         s.add_argument('--drop', action='append', default=list(DEFAULT_DROP))
+        s.add_argument('--carry-dest', action='append', default=[], metavar='DEST',
+                       help='carry this installed row byte for byte (e.g. a hand-deployed row of the dropped pad-install unit)')
+        s.add_argument('--keep-loose-agents', action='store_true',
+                       help='coexistence layout: keep the installed loose Aqua agents on, the bundled copies off')
         s.add_argument('--allow-dirty', action='store_true')
     s = sub.add_parser('diff')
     s.add_argument('--old', type=Path, required=True)
