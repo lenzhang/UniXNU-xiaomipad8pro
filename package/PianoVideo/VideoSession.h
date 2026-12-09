@@ -521,26 +521,33 @@ public:
   }
   int subscribe(unsigned port, bool properties)
   {
-    uint32_t v[12] = {properties ? 2u : 1u};
+    uint32_t v[16] = {properties ? 2u : 1u};
     unsigned count = 1;
+    bool overflow = false;   // an id past the array end is dropped and fails the call, never written
+    auto push = [&](uint32_t id) {
+      if (count < sizeof(v) / sizeof(v[0])) v[count++] = id;
+      else overflow = true;
+    };
     if (properties) {
-      v[count++] = port == 1 ? 0x0300016a : 0x03000162;
+      push(port == 1 ? 0x0300016a : 0x03000162);
       if (port == 2 && layout.av1) {   // AV1 subscribes PICTURE_TYPE and the two WORST_* properties
-        v[count++] = kAv1WorstCompression;
-        v[count++] = kAv1WorstComplexity;
+        push(kAv1WorstCompression);
+        push(kAv1WorstComplexity);
       } else if (port == 2 && !layout.vp9)   // VP9 subscribes PICTURE_TYPE only
-        v[count++] = 0x03000121;
+        push(0x03000121);
     } else {
       for (unsigned i = 0; i < pscCount(); ++i)
-        if(pscField(i))v[count++] = pscId(i);
+        if(pscField(i))push(pscId(i));
       // AV1 port 1: the reference's eleven input-config ids end with the two volatile caps FILM_GRAIN_PRESENT and
       // SUPER_BLOCK_ENABLED (iris_hfi_gen2_defines.h:151-152; the AV1 input-config list of the Iris gen2 platform data);
       // the firmware validates this subscription at START (REA-av1-start-refused). Port 2 and every other codec: unchanged.
       if (layout.av1 && port == 1) {
-        v[count++] = kAv1FilmGrain;
-        v[count++] = kAv1SuperBlock;
+        push(kAv1FilmGrain);
+        push(kAv1SuperBlock);
       }
     }
+    // Fail closed: a future id list longer than the array is refused before anything reaches the ring.
+    if (overflow) return kErrArgument;
     return tx(Subscribe, 3, port, 11, v, count);
   }
   int quad(uint32_t id, const uint32_t *v, uint32_t port)
@@ -898,6 +905,11 @@ public:
     Buffer *b = layout.find(v[0], v[1]);
     if (!b || !b->queued || b->port != p[4] || v[2] != b->iova() || v[3] || v[4] || v[5] > b->size || v[6] > v[5] ||
         v[7] > v[5] - v[6]) {
+      // Failure path only: name the violated field (the buffer answer is a session refusal, REA-vp9-two-session-buffer).
+      o.hw.note("V4 completion payload invariant violated session %08x type %u index %u port %u v2 %08x v3 %08x v4 %08x v5 %08x v6 %08x v7 %08x "
+                "registered %d iova %08x size %u queued %d buffer-port %u",
+                sessionId, v[0], v[1], p[4], v[2], v[3], v[4], v[5], v[6], v[7], b ? 1 : 0, b ? b->iova() : 0u, b ? b->size : 0u,
+                b ? int(b->queued) : 0, b ? b->port : 0u);
       fail(kErrHfi, Buffers, p[2], p[4], p[5], header);
       return;
     }
