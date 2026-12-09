@@ -597,6 +597,8 @@ struct Bss {
   uint8_t rateCount = 0;
   uint8_t rsn[64] = {};          // the RSN element whole (48, length, body)
   uint8_t rsnLength = 0;
+  uint8_t rsnxe[18] = {};        // the RSNXE element whole (244, length, body), as the station's scan entry keeps it
+  uint8_t rsnxeLength = 0;
   uint64_t heardNs = 0;           // absent from snapshots on the default path
 };
 
@@ -629,6 +631,16 @@ inline uint32_t channelOfFreq(uint32_t mhz)
   return dot11ChannelOfFreq(mhz);
 }
 
+// The RSNXE (element 244) of a scan entry when it is whole: at least its two header bytes, no longer than the list keeps, the
+// element's identifier, and a length that matches what is kept. Else 0: left out of the record.
+inline uint32_t rsnxeElementBytes(const Bss &b)
+{
+  if (b.rsnxeLength < 2 || b.rsnxeLength > sizeof b.rsnxe || b.rsnxe[0] != PIANO_WIFI_RSNXE_ID ||
+      uint32_t(b.rsnxe[1]) + 2 != b.rsnxeLength)
+    return 0;
+  return b.rsnxeLength;
+}
+
 inline uint32_t rsnElementBytes(const Bss &b)
 {
   if (b.rsnLength < 4 || b.rsnLength > sizeof b.rsn || b.rsn[0] != kDot11ElementRsn ||
@@ -652,8 +664,9 @@ inline void fillChannel(Channel &c, uint32_t mhz, uint32_t channel, uint32_t wid
 }
 
 // The elements of a scan result, rebuilt from what the list keeps (the list does not keep the frame's elements): SSID (0), the
-// supported rates (1, at most 8), the DS parameter set (3, 2.4 GHz), the extended rates (50, the rest) and the RSN element (48)
-// as the frame carried it. Enough for the menu: the name, the band, the security. Returns the bytes written.
+// supported rates (1, at most 8), the DS parameter set (3, 2.4 GHz), the extended rates (50, the rest), the RSN element (48) and
+// the RSNXE (244) as the frame carried them. Enough for the menu: the name, the band, the security, and — from the RSNXE — an
+// H2E-only or SAE-PK access point (IO80211 has a parser for it, _Apple80211ParseRSNXE; REA ledger 18). Returns the bytes written.
 inline uint32_t buildElements(const Bss &b, uint8_t *out, uint32_t capacity, bool *hasRsn = nullptr)
 {
   uint32_t n = 0;
@@ -674,6 +687,8 @@ inline uint32_t buildElements(const Bss &b, uint8_t *out, uint32_t capacity, boo
   const uint32_t rsnBytes = rsnElementBytes(b);
   if (hasRsn) *hasRsn = rsnBytes != 0;
   if (rsnBytes) put(kDot11ElementRsn, b.rsn + 2, rsnBytes - 2);
+  const uint32_t rsnxeBytes = rsnxeElementBytes(b);
+  if (rsnxeBytes) put(uint8_t(PIANO_WIFI_RSNXE_ID), b.rsnxe + 2, rsnxeBytes - 2);
   return n;
 }
 

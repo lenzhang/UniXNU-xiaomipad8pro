@@ -196,6 +196,8 @@ void publishBss(FrontEnd &front, const ScanEntry &entry)
   std::memcpy(bss.rates, entry.rates, entry.rateCount);
   bss.rsnLength = entry.rsnElementLength;
   std::memcpy(bss.rsn, entry.rsnElement, bss.rsnLength);
+  bss.rsnxeLength = entry.rsnxeLength;
+  std::memcpy(bss.rsnxe, entry.rsnxe, bss.rsnxeLength);
   front.state.scan.count = 1;
 }
 

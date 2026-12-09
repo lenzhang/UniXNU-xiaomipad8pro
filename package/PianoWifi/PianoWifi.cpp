@@ -3588,11 +3588,16 @@ bool publishScan(IOService *owner, const ScanList &list, bool initial, bool comp
     if (interval) one->setObject("beacon-interval", interval);
     if (rates) one->setObject("rates", rates);
     if (rsn) one->setObject("rsn", rsn);
+    // The RSNXE (element 244) as the frame carried it (WifiWmi.h ScanEntry): the apple80211 scan record carries it, so the menu
+    // can tell an H2E-only or SAE-PK access point (the station already picked H2E from its own scan entry).
+    OSData *rsnxe = entry.rsnxeLength ? OSData::withBytes(entry.rsnxe, entry.rsnxeLength) : nullptr;
+    if (rsnxe) one->setObject("rsnxe", rsnxe);
     OSSafeReleaseNULL(ssidRaw);
     OSSafeReleaseNULL(capability);
     OSSafeReleaseNULL(interval);
     OSSafeReleaseNULL(rates);
     OSSafeReleaseNULL(rsn);
+    OSSafeReleaseNULL(rsnxe);
     OSSafeReleaseNULL(ssid);
     OSSafeReleaseNULL(address);
     OSSafeReleaseNULL(channel);

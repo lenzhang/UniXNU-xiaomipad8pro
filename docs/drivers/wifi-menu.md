@@ -158,6 +158,9 @@ stack check bounds the filter's own frames (928 bytes, limit 3 KiB).
 A scan record's elements are rebuilt from what the list keeps: SSID, the supported and extended rates, the DS parameter set
 (2.4 GHz), the RSN element as the frame carried it; the capability field is the frame's (ESS, privacy). For that the scan list
 (PianoWifi.cpp `publishScan`) now also carries `ssid-raw`, `capability`, `beacon-interval`, `rates` and `rsn` for each network.
+The RSNXE (element 244) rides after the RSN element since 2026-12-09 (`rsnxe`, REA ledger 18): airportd tells an H2E-only or
+SAE-PK access point from it (IO80211 has a parser for it, `_Apple80211ParseRSNXE`). The station keeps its own copy and picked
+H2E from it before; the exchange never depended on the record. A torn RSNXE (the station's scan entry keeps none) is left out.
 
 ### 5.5 The scan list and the events
 

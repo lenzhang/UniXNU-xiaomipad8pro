@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <utility>
 #include <vector>
 
 using namespace pianowifi;
@@ -843,6 +844,73 @@ int main()
       if (std::memcmp(result.elements + at, want, sizeof want) == 0) { found = true; break; }
     }
     CHECK(found);
+  }
+
+  // ---- a WPA3 access point's scan record carries its RSNXE (element 244) after the RSN element, as the frame sent it: airportd
+  // reads an H2E-only or SAE-PK access point from it (IO80211's _Apple80211ParseRSNXE; REA ledger 18). A torn one is left out.
+  {
+    Bss b = network(9, "wpa3", 5180, -42, true);
+    const uint8_t h2eOnly[] = {244, 2, 0x20, 0x00};
+    std::memcpy(b.rsnxe, h2eOnly, sizeof h2eOnly);
+    b.rsnxeLength = sizeof h2eOnly;
+    CHECK(rsnxeElementBytes(b) == sizeof h2eOnly);
+    ScanResult result = {};
+    fillScanResult(result, b);
+    const uint8_t rsn[] = {48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0,
+                           0x00, 0x0f, 0xac, 2, 0, 0};
+    CHECK(std::memcmp(result.elements + result.elementsLength - sizeof h2eOnly, h2eOnly, sizeof h2eOnly) == 0);
+    CHECK(std::memcmp(result.elements + result.elementsLength - sizeof h2eOnly - sizeof rsn, rsn, sizeof rsn) == 0);
+    // a SAE-PK access point: its RSNXE's third byte carries bit B3 beside H2E's B2, and the record keeps the bytes as they are
+    const uint8_t saePk[] = {244, 2, 0x30, 0x00};
+    std::memcpy(b.rsnxe, saePk, sizeof saePk);
+    ScanResult pk = {};
+    fillScanResult(pk, b);
+    CHECK(std::memcmp(pk.elements + pk.elementsLength - sizeof saePk, saePk, sizeof saePk) == 0 &&
+          pk.elementsLength == result.elementsLength);
+    // the whole of a long one (sixteen capability bytes is the most the list keeps)
+    Bss longOne = b;
+    for (uint32_t i = 0; i < sizeof longOne.rsnxe; ++i) longOne.rsnxe[i] = uint8_t(i);
+    longOne.rsnxe[0] = 244;
+    longOne.rsnxe[1] = sizeof longOne.rsnxe - 2;
+    longOne.rsnxeLength = sizeof longOne.rsnxe;
+    CHECK(rsnxeElementBytes(longOne) == sizeof longOne.rsnxe);
+    // torn ones: no header, a length that does not match, another element's identifier, more than the list keeps: left out,
+    // and the record is then exactly the one without it
+    const uint32_t withoutRsnxe = result.elementsLength - sizeof h2eOnly;
+    for (uint8_t length : {uint8_t(0), uint8_t(1), uint8_t(19), uint8_t(5), uint8_t(3)}) {
+      Bss torn = b;
+      torn.rsnxeLength = length;
+      CHECK(rsnxeElementBytes(torn) == 0);
+      ScanResult r = {};
+      fillScanResult(r, torn);
+      CHECK(r.elementsLength == withoutRsnxe);
+    }
+    for (auto damage : {std::pair<uint32_t, uint8_t>{0, 48}, {1, 3}, {1, 17}}) {
+      Bss torn = b;
+      torn.rsnxe[std::get<0>(damage)] = std::get<1>(damage);
+      CHECK(rsnxeElementBytes(torn) == 0);
+      ScanResult r = {};
+      fillScanResult(r, torn);
+      CHECK(r.elementsLength == withoutRsnxe);
+    }
+    // through the requests: SCAN_RESULT, and CURRENT_NETWORK (the joined access point's record, found in the list by its address)
+    std::memcpy(b.rsnxe, h2eOnly, sizeof h2eOnly);
+    Rig r;
+    r.st.scan.bss[0] = b;
+    r.st.scan.count = 1;
+    CHECK(r.ask(false, kScanResult, kScanResultBytes27).error == 0);
+    ScanResult got = {};
+    std::memcpy(&got, r.at(0), sizeof got);
+    CHECK(got.elementsLength == result.elementsLength &&
+          std::memcmp(got.elements, result.elements, result.elementsLength) == 0);
+    r.st.association.associated = true;
+    r.st.association.authorized = true;
+    std::memcpy(r.st.association.bssid, b.bssid, 6);
+    r.st.association.ssidLength = 0;
+    r.st.association.authType = 2;
+    CHECK(r.ask(false, kCurrentNetwork, kScanResultBytes27).error == 0);
+    std::memcpy(&got, r.at(0), sizeof got);
+    CHECK(std::memcmp(got.elements + got.elementsLength - sizeof h2eOnly, h2eOnly, sizeof h2eOnly) == 0);
   }
 
   // Raw IOC numbers and the exact Apple startup/on/off/on sequence. SET22

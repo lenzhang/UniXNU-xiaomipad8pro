@@ -26,6 +26,7 @@ constexpr uint8_t kTransition[] = {48, 24, 1, 0, 0, 0x0f, 0xac, 2, 1, 0, 0, 0x0f
                                   2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac, 8, 0x80, 0};
 constexpr uint8_t kSae[] = {48, 26, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8,
                             0xc0, 0, 0, 0, 0, 0x0f, 0xac, 6}; // PMF required/capable, no PMKIDs, BIP-CMAC-128
+constexpr uint8_t kH2eOnly[] = {PIANO_WIFI_RSNXE_ID, 1, PIANO_WIFI_RSNXE_H2E}; // an RSNXE that asks for hash-to-element
 constexpr uint8_t kOweAkm = 18;
 constexpr uint8_t kOwe[] = {48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, kOweAkm, 0xc0, 0};
 
@@ -128,6 +129,8 @@ struct FrontEnd {
       std::memcpy(bss.rates, entry.rates, bss.rateCount);
       bss.rsnLength = entry.rsnElementLength;
       std::memcpy(bss.rsn, entry.rsnElement, bss.rsnLength);
+      bss.rsnxeLength = entry.rsnxeLength;
+      std::memcpy(bss.rsnxe, entry.rsnxe, bss.rsnxeLength);
     }
   }
 
@@ -151,14 +154,14 @@ struct FrontEnd {
 
 bool equal(Bytes a, Bytes b) { return std::ranges::equal(a, b); }
 
-void checkBss(const apple::ScanResult &record, const ScanEntry &entry, Bytes rsn = {})
+void checkBss(const apple::ScanResult &record, const ScanEntry &entry, Bytes rsn = {}, Bytes rsnxe = {})
 {
   assert(equal(record.bssid, entry.bssid));
   assert(record.ssidLength == entry.ssidLength && equal({record.ssid, record.ssidLength}, {entry.ssidRaw, entry.ssidLength}));
   assert(record.channel.channel == entry.channel && record.rssi == entry.rssi);
   assert(record.capability == entry.capability);
   assert(record.elementsLength <= sizeof record.elements);
-  unsigned ssids = 0, rsns = 0;
+  unsigned ssids = 0, rsns = 0, rsnxes = 0;
   for (unsigned at = 0; at < record.elementsLength;) {
     assert(record.elementsLength - at >= 2);
     const uint8_t *element = record.elements + at;
@@ -172,9 +175,14 @@ void checkBss(const apple::ScanResult &record, const ScanEntry &entry, Bytes rsn
       ++rsns;
       assert(equal({element, bytes}, rsn));
     }
+    if (element[0] == PIANO_WIFI_RSNXE_ID) {
+      ++rsnxes;
+      assert(equal({element, bytes}, rsnxe));
+    }
     at += bytes;
   }
   assert(ssids == 1 && rsns == (rsn.empty() ? 0u : 1u));
+  assert(rsnxes == (rsnxe.empty() ? 0u : 1u));
 }
 
 void testDenseScan()
@@ -341,11 +349,16 @@ void testAdvertisedSecurity()
   // A mixed WPA/WPA2 advertisement carries both the vendor IE and the RSN IE.
   const auto *mixed = hear(list, 5, kChannels[1], -43, false, kName, kSecured, kTransition, kWpa);
   assert(mixed && mixed->security.rsn && mixed->security.wpa1 && mixed->security.akm == (psk | sae));
+  // A WPA3 access point's RSNXE rides its record as the frame sent it (the menu reads an H2E-only network from it); the
+  // records of the networks without one carry none.
+  const auto *wpa3 = hear(list, 6, kChannels[4], -48, false, kName, kSecured, kSae, kH2eOnly);
+  assert(wpa3 && wpa3->rsnxeLength == std::size(kH2eOnly) && !wpa3->rsnxeMalformed);
   front.publish(list);
   assert(!front.ask(true, apple::kScanReq).error);
   for (unsigned i = 0; i < std::size(cases); ++i)
     checkBss(front.readBss(apple::kScanResult), list.entries[i], cases[i].rsn);
   checkBss(front.readBss(apple::kScanResult), *mixed, kTransition);
+  checkBss(front.readBss(apple::kScanResult), *wpa3, kSae, kH2eOnly);
   assert(front.ask(false, apple::kScanResult).error == apple::kErrEndOfResults);
 }
 

@@ -859,6 +859,10 @@ void PianoWifi80211::refreshScanLocked()
       b.rsnLength = uint8_t(rsn->getLength() <= sizeof b.rsn ? rsn->getLength() : 0);
       memcpy(b.rsn, rsn->getBytesNoCopy(), b.rsnLength);
     }
+    if (OSData *rsnxe = OSDynamicCast(OSData, d->getObject("rsnxe"))) {
+      b.rsnxeLength = uint8_t(rsnxe->getLength() <= sizeof b.rsnxe ? rsnxe->getLength() : 0);
+      memcpy(b.rsnxe, rsnxe->getBytesNoCopy(), b.rsnxeLength);
+    }
     b.hidden = d->getObject("hidden") == kOSBooleanTrue;
     ++snap.count;
   }
