@@ -146,6 +146,7 @@ struct Adreno830Device {
     Sm8750ScmOps scm_ops;
     Sm8750Scm scm;
     void *scm_mutex;
+    uint32_t sw_fuse;                       /* S2's CX_MISC_SW_FUSE_VALUE; 0 when its read failed */
     /* S3 */
     A830SmmuMmio smmu_mmio;
     ArmSmmu4KIo smmu_io;
@@ -1640,9 +1641,14 @@ IOReturn stageSecureCx(Adreno830Device *d,Adreno830Failure *f)
     recordTcs(d->host.last);
     if(rc!=Sm8750RpmhOk)
         return refuse(f,A830S2StepDdr,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),kbps,kIOReturnIOError);
-    /* The software fuses, recorded only (a non-zero value also shows TZ ran INIT_REGS, 4.4.2). TCM_RET_CNTL read only. */
+    /* The software fuses, recorded only (a non-zero value also shows TZ ran INIT_REGS, 4.4.2). Keep the word after the S2
+     * status page is replaced: S9 publishes only RAYTRACING, and only when the read above returned bit 2. TCM_RET_CNTL read only. */
     adreno830_status_step(A830S2StepFuse);
     const uint32_t fuse=dwordOr(A8XX_CX_MISC_SW_FUSE_VALUE,0);   /* in this order (the trace shows it) */
+    d->sw_fuse=fuse;
+#ifndef ADRENO830_HOST_TEST
+    IOLog("PianoA830: sw-fuse 0x%08x raytracing %d\n",fuse,(fuse&A8XX_CX_MISC_SW_FUSE_RAYTRACING)?1:0);
+#endif
     s.aux[4]=fuse|uint64_t(dwordOr(A8XX_CX_MISC_SW_FUSE_FREQ_LIMIT_STATUS,0))<<32;
     (void)dwordOr(A8XX_CX_MISC_TCM_RET_CNTL,0);
     return kIOReturnSuccess;
@@ -2423,7 +2429,8 @@ IOReturn stageMetal(Adreno830Device *d,Adreno830Failure *f)
         b->knobs.va==2?A830_GPU_VA_CLIENT_END_2G:A830_GPU_VA_CLIENT_END_4G)-A830_GPU_VA_CLIENT_BASE;
     info.highest_bank_bit=b->highest_bank_bit;info.ubwc_swizzle=A830_UBWC_SWIZZLE;info.macrotile_mode=A830_UBWC_MACROTILE_MODE;
     info.ubwc_version=b->ubwc_mode;
-    info.flags=NativeAdrenoDeviceClientIova|(d->selftest.coherence.level>=A830CoherenceFull?NativeAdrenoDeviceCachedCoherent:0u);
+    info.flags=NativeAdrenoDeviceClientIova|(d->selftest.coherence.level>=A830CoherenceFull?NativeAdrenoDeviceCachedCoherent:0u)|
+        (d->sw_fuse&A8XX_CX_MISC_SW_FUSE_RAYTRACING?NativeAdrenoDeviceRaytracing:0u);
     info.reserved=0;
     adreno830_status_step(A830S9StepSubmit);
     NativeAdrenoVm *vm=d->gpu_context.vm();

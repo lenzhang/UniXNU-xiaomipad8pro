@@ -218,7 +218,8 @@ struct NativeAdrenoAbiStatus {
  * them from the pinned sources (a6xx catalog, UBWC config, the programmed UCHE ranges), never from a guess. */
 enum {
     NativeAdrenoDeviceClientIova = 1,     /* flags: the client chooses BO addresses (BoMap iova) */
-    NativeAdrenoDeviceCachedCoherent = 2  /* flags: unused until IO-coherent BO memory exists */
+    NativeAdrenoDeviceCachedCoherent = 2, /* flags: unused until IO-coherent BO memory exists */
+    NativeAdrenoDeviceRaytracing = 4      /* flags: CX_MISC_SW_FUSE_VALUE.RAYTRACING was set at S2 */
 };
 struct NativeAdrenoAbiDeviceInfo {
     uint32_t chip_id;             /* ADRENO_CHIPID, e.g. 0x43050a01 */
