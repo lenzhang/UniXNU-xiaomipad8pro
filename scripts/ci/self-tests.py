@@ -42,7 +42,11 @@ A830_HOST_TESTS = 'package/PianoA830/adreno830/tests/run-host-tests.py'
 CHARGE_HOST_TESTS = 'package/PianoPower/tests/run-charge-host.sh'
 VIDEO_HOST_TESTS = 'package/PianoVideo/tests/run-bringup-host.sh'
 CAMERA_HOST_TESTS = 'package/PianoCamera/tests/run-camera-host.sh'
+DEBUG_MARKER_HOST_TEST = 'tooling/metal/nam-ssbo-range/host/debugmarker/test-debug-marker-host.py'
+REFLECTION_HOST_TEST = 'tooling/metal/nam-ssbo-range/host/reflection/test-reflection-rate-map-host.sh'
 PARALLEL_SHELL_SUITES = {CHARGE_HOST_TESTS, VIDEO_HOST_TESTS, CAMERA_HOST_TESTS}
+# This guard resolves its optional local input and reports a runtime SKIP when it is absent.
+RUNTIME_SKIP_TESTS = {REFLECTION_HOST_TEST}
 # Approximate wall times from macos-26 CI (run 47739358377: four workers, the heaviest suites four at a time). Unmeasured
 # suites count as one second and keep discovery order. test_pad_install.py had not finished there after 727 s when the job
 # was cancelled (359 s alone on an M5 Pro): its figure is an estimate.
@@ -56,6 +60,7 @@ ESTIMATED_SECONDS = {
     'tooling/metal/nam-ssbo-range/host/sharedevent/test-sharedevent-machport-host.py': 2,
     VIDEO_HOST_TESTS: 476,
     'tooling/userland/test-boot-quiet.py': 326,
+    REFLECTION_HOST_TEST: 300,
     'tooling/userland/test-stage.py': 283,
     'tooling/native/piano-osk/tests/run-osk-host.sh': 272,
     'tooling/native/piano-policy-agent/test-piano-policy-agent.py': 249,
@@ -72,6 +77,7 @@ ESTIMATED_SECONDS = {
     'tooling/native/piano-monitor-app/tests/run-monitor-app-host.sh': 55,
     'tooling/native/piano-monitor-app/test-smappservice-association.py': 20,
     'tooling/pool/test-pool-device.sh': 52,
+    DEBUG_MARKER_HOST_TEST: 15,
 }
 SANITIZED_SHELL_SUITES = {'package/common/tests/run.sh', 'package/include/tests/run.sh'}
 TIMEOUT = int(os.environ.get('SELFTEST_TIMEOUT', '600'))
@@ -100,7 +106,16 @@ def load_skips():
                 continue
             path, _, why = line.partition('#')
             skips[path.strip()] = why.strip() or 'no reason given'
+    # The reflection guard used to require a hand-supplied path. It now performs the same
+    # lineage resolution as the build-host checks, so its historical ARGS entry must not hide it.
+    for path in RUNTIME_SKIP_TESTS:
+        skips.pop(path, None)
     return skips
+
+
+def runtime_skip(output):
+    """A successful test may explicitly report unavailable optional input; never count that as a pass."""
+    return next((line[5:].strip() for line in output.splitlines() if line.startswith('SKIP:')), '')
 
 
 def split_shards(tests, count):
@@ -237,6 +252,8 @@ def write_junit(path, results, skipped, name='self-tests'):
         if not ok:
             failure = ElementTree.SubElement(case, 'failure', message='failed')
             failure.text = INVALID_XML.sub('\ufffd', output[-20000:])
+        elif reason := runtime_skip(output):
+            ElementTree.SubElement(case, 'skipped', message=INVALID_XML.sub('\ufffd', reason))
     for test, reason in skipped:
         case = ElementTree.SubElement(suite, 'testcase', classname='selftest', name=INVALID_XML.sub('\ufffd', test))
         ElementTree.SubElement(case, 'skipped', message=INVALID_XML.sub('\ufffd', reason))
@@ -306,8 +323,11 @@ def main():
                 for f in concurrent.futures.as_completed(futures):
                     path, ok, secs, output = f.result()
                     results.append((path, ok, secs, output))
-                    print(f'{"PASS" if ok else "FAIL"} {secs:6.1f}s {path}', flush=True)
-                    if not ok:
+                    reason = runtime_skip(output) if ok else ''
+                    print(f'{"SKIP" if reason else "PASS" if ok else "FAIL"} {secs:6.1f}s {path}', flush=True)
+                    if reason:
+                        print(f'    SKIP: {reason}', flush=True)
+                    elif not ok:
                         print('    ' + '\n    '.join(output.strip().splitlines()[-25:]), flush=True)
             except BaseException:
                 processes.stop()
@@ -322,8 +342,12 @@ def main():
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
     failed = [r for r in results if not r[1]]
-    print(f'\n{label}{len(results) - len(failed)} passed, {len(failed)} failed, {len(tests) - len(run)} skipped '
-          f'(scripts/ci/self-tests.skip), {len(unrunnable)} C/C++ tests without a build line')
+    runtime_skipped = [r for r in results if r[1] and runtime_skip(r[3])]
+    passed = len(results) - len(failed) - len(runtime_skipped)
+    print(f'\n{label}{passed} passed, {len(failed)} failed, '
+          f'{len(tests) - len(run) + len(runtime_skipped)} skipped '
+          f'({len(tests) - len(run)} scripts/ci/self-tests.skip, {len(runtime_skipped)} runtime), '
+          f'{len(unrunnable)} C/C++ tests without a build line')
     if stale_message:
         print(stale_message)
     if a.junit:
