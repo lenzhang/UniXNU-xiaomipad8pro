@@ -1433,10 +1433,16 @@ public:
   // Fence DMA with the same confirmed STOP/CLOSE used by a healthy session.
   // A per-session firmware refusal (DESIGN-full-capability.md 5.2, R1): a SETTINGS_CHANGE this session refused (the first one
   // outside its limits, a second one outside the AV1 replay) or a session error packet (0x0400000x). The firmware answered; the
-  // session ends, the core does not (Linux iris: that instance goes to its error state, the others run on).
+  // session ends, the core does not (Linux iris: that instance goes to its error state, the others run on). Also a refused
+  // session COMMAND: a 0x01xxxxxx echo the firmware flagged SESSION_ERROR without SYSTEM_ERROR (a START refused with flags 4,
+  // REA-av1-start-refused; Linux handle_session_error fails that instance only). A system error, watchdog or fault is
+  // recorded as another code (kErrSysError/kErrWatchdog/kErrFault) and never matches here.
   bool sessionRefusal() const
   {
-    return r.error == kErrHfi && (r.errorType == Settings || (r.errorType > 0x04000000u && r.errorType <= 0x0400000fu));
+    const bool commandRefused = (r.errorFlags & kHfiFwSessionError) && !(r.errorFlags & kHfiFwSystemError) &&
+                                r.errorType > 0x01000000u && r.errorType < 0x01ffffffu;
+    return r.error == kErrHfi && (r.errorType == Settings || commandRefused ||
+                                  (r.errorType > 0x04000000u && r.errorType <= 0x0400000fu));
   }
   // The fence close of a session the firmware refused (a rejected stage, or a session refusal above): STOP and CLOSE in their
   // fail-closed form; an unanswered CLOSE fails as before (the caller quarantines). The recorded error is kept for the report.
