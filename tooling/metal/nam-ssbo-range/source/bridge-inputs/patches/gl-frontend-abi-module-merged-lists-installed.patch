@@ -194,5 +194,5 @@
 +        AbiError::BadValue,
 +    );
  }
- 
+
  /// The `!llvm.module.flags` entries a modern Apple Metal compiler writes (Zed's
