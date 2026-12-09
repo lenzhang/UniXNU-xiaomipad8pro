@@ -271,6 +271,16 @@ class TurnipContracts(unittest.TestCase):
         self.assertNotIn("cannot grow", unlocked)
         self.assertIn("!e->evicting && e->stamp <= cutoff", backend)
 
+    def test_pressure_flush_refuses_cache_refill(self):
+        backend = self.patch("mesa", 27)["src/freedreno/vulkan/tu_knl_darwin.cc"]
+        put = self.capture(r"(darwin_cache_put\([\s\S]*?^\})", backend)
+        flush = self.capture(r"(darwin_cache_flush\([\s\S]*?^\})", backend)
+        self.assertIn("if (retire->cache_flushing)\n      return false;", put)
+        self.assertIn("retire->cache_flushing = true;", flush)
+        self.assertIn("retire->cache_flushing = false;", flush)
+        self.assertLess(flush.index("retire->cache_flushing = true;"), flush.index("darwin_cache_evict_unlocked"))
+        self.assertGreater(flush.index("retire->cache_flushing = false;"), flush.index("darwin_cache_evict_unlocked"))
+
     def test_feedback_flag_contract(self):
         prefix = "src/freedreno/vulkan/"
         patch = self.patch("mesa", 17)
