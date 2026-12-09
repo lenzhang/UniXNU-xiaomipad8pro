@@ -130,6 +130,27 @@ void named()
   { ArenaCache<Backing> cache; Env e(base); Backing *none = nullptr; CHECK(!arenaPark(e, cache, none, true) && e.lines.empty()); }
 }
 
+// The hand-back direction (unified-memory rule: the cache is on demand and gives its pages back). The cache holds at most one
+// arena; a parked arena goes back to the caller (who frees it) on pressure, on a wired shortage at NORMAL, and at its deadline;
+// once pressure latched, the next close does not park.
+void handBack()
+{
+  Backing b, c2;
+  const Case base{true, true, true, false, false};
+  { ArenaCache<Backing> cache; Env e(base); CHECK(arenaPark(e, cache, &b, true));
+    CHECK(cache.pressure(0, 1) == &b && cache.idle == nullptr && cache.pressured);   // pressure after the park: handed back
+    Env e2(base); CHECK(!arenaPark(e2, cache, &c2, true) && cache.idle == nullptr);   // and the next close is freed, not parked
+    CHECK(e2.lines.size() == 1 && e2.lines[0] == "session arena park refused: decay 1 lock 1 decay-call 1 idle-held 0 pressured 1"); }
+  { ArenaCache<Backing> cache; Env e(base); CHECK(arenaPark(e, cache, &b, true));
+    CHECK(cache.pressure(PIANO_VM_PRESSURE_WIRED_SHORTAGE, 0) == &b && cache.idle == nullptr && !cache.pressured);   // shortage at NORMAL
+    Env e2(base); CHECK(arenaPark(e2, cache, &c2, true) && cache.idle == &c2); }   // not latched: the next close parks again
+  { ArenaCache<Backing> cache; Env e(base); CHECK(arenaPark(e, cache, &b, true) && cache.deadline == 1234);
+    CHECK(cache.expire(1233) == nullptr && cache.idle == &b);   // before the deadline it stays
+    CHECK(cache.expire(1234) == &b && cache.idle == nullptr); }   // at the deadline the decay call hands it back
+  { ArenaCache<Backing> cache; Env e(base); CHECK(arenaPark(e, cache, &b, true));
+    Env e2(base); CHECK(!arenaPark(e2, cache, &c2, true) && cache.idle == &b); }   // one arena at most: a second close is freed
+}
+
 // The kext calls the helper and adds nothing of its own around it: arenaFree has the one call, and the old inline gate is gone.
 std::string slurp(const char *path)
 {
@@ -160,6 +181,7 @@ int main()
 {
   everyCombination();
   named();
+  handBack();
   kextWiring();
   CHECK(combos >= 32 && parkedCount > 0 && refusedCount > 0 && silent > 0);
   std::printf("arena park PASS: the park gate over %u input combinations (%u parked, %u refused, %u teardown), "
