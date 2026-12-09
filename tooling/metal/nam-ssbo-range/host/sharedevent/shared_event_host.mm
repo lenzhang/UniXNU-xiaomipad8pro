@@ -229,10 +229,12 @@ int main() {
             }
         }
         mach_port_urefs_t afterSends = 0, afterReceives = 0;
-        if (!refs(port, MACH_PORT_RIGHT_SEND, &afterSends) || afterSends != sends ||
+        if (!refs(port, MACH_PORT_RIGHT_SEND, &afterSends) || afterSends != 0 ||
             !refs(port, MACH_PORT_RIGHT_RECEIVE, &afterReceives) || afterReceives != receives)
-            return fail("mach port rights leaked over 10000 round trips");
-        printf("PASS 10000 round trips: send/receive rights unchanged (%u/%u)\n", afterSends, afterReceives);
+            return fail("caller-deallocated round trips did not return send rights to zero");
+        if (event.eventPort != port || !refs(port, MACH_PORT_RIGHT_SEND, &afterSends) || afterSends != 1)
+            return fail("eventPort did not recreate its send right after urefs reached zero");
+        printf("PASS 10000 caller-deallocated round trips: zero send urefs, then one recreated\n");
 
         for (int index = 0; index < 70000; ++index) {
             if (event.eventPort != port)
