@@ -506,7 +506,12 @@ struct NativeOp {
 // The session arena's pages without a kernel mapping (REA-arena-kernel-va §3, REA-arena-kva-linkcheck §1-3): XNU's page-list
 // entry and the VM's per-page primitives, linked by name the way NativeUfs externs the page counters (each is one definition in
 // the k27 kernel). The handles are opaque: VideoArena.h's PageArena walks the list with vm_page_get_next and asks each page for
-// its PA, and no vm_page field is read here. The widths are the k27 tree's own prototypes: vm_pageout_xnu.h (vm_page_alloc_list
+// its PA. Exactly ONE vm_page field is written here, the list link, and read back: struct vm_page opens with a union of the queue
+// links (vmp_pageq) and the list link (vmp_snext) (osfmk/vm/vm_page.h:287-289), vm_page_alloc_list chains its pages through
+// vmp_snext, and vm_page_wire / vm_page_free_unlocked run vm_page_queues_remove, which asserts vmp_pageq is zero. The kernel's
+// own consumers pop a page with _vm_page_list_pop, whose VM_PAGE_ZERO_PAGEQ_ENTRY (vm_page.h:660-663) writes vmp_snext = 0
+// before the wire; unlink() below writes that same word (offset 0) and the arena reads it back through vm_page_get_next, which
+// returns exactly vmp_snext (vm_resident.c:8772), before it wires the first page. The widths are the k27 tree's own prototypes: vm_pageout_xnu.h (vm_page_alloc_list
 // answers kern_return_t and takes a 64-bit vm_size_t; kma_flags_t is uint32 and KMA_ZERO is KMEM_ZERO, 0x80), mach/vm_types.h
 // (ppnum_t uint32, vm_tag_t uint16), vm_resident.c (vm_page_wire wants the page-queues lock held; vm_page_free_unlocked is the
 // free that unwinds a wired page), osfmk/arm/pmap (pmap_zero_page zeroes one physical page: what KMA_ZERO does for each page).
@@ -520,6 +525,7 @@ extern void vm_page_lock_queues(void);
 extern void vm_page_unlock_queues(void);
 extern void vm_page_wire(PianoVideoPage *page, unsigned short tag, int check_memorystatus);
 extern void vm_page_free_unlocked(PianoVideoPage *page);
+extern void vm_page_free_list(PianoVideoPage *freeq, bool prepare_object);   // vm_resident.c:6011; pops and zeroes each link
 extern void pmap_zero_page(unsigned int page);
 }
 constexpr unsigned int kPageListZero = 0x80;   // KMA_ZERO
@@ -548,15 +554,27 @@ struct KernelPageApi {
     return vm_page_alloc_list(n, kPageListZero | kPageListNoPageWait, &list) == 0 && list ? list : nullptr;
   }
   static Page *next(Page *page) { return vm_page_get_next(page); }
+  // VM_PAGE_ZERO_PAGEQ_ENTRY: vmp_snext is the first member of vm_page's leading union (vm_page.h:287-289), so it is the
+  // pointer-sized word at offset 0. The write is volatile so the arena's read-back through vm_page_get_next is never folded.
+  static void unlink(Page *page) { *reinterpret_cast<Page *volatile *>(page) = nullptr; }
+  // A list that is still linked and unwired (a refused unlink, a surplus tail): vm_page_free_list pops and zeroes each page and
+  // frees it. prepare_object false (these pages have no object); the page-queues lock is not held here.
+  static void freeList(Page *list)
+  {
+    if (list) vm_page_free_list(list, false);
+  }
+  // The arena's page array, one pointer a page (1.4 MiB for the 4K aerial), taken before the grab.
+  static Page **handles(unsigned n) { return IONew(Page *, n); }
+  static void freeHandles(Page **handles, unsigned n) { IODelete(handles, Page *, n); }
   static uint64_t pa(Page *page) { return uint64_t(vm_page_get_phys_page(page)) * 4096; }
-  // Grabbed pages are not wired: the arena wires its own, one under each hold of the page-queues lock.
+  // Grabbed pages are not wired: the arena unlinks and wires its own, one under each hold of the page-queues lock.
   static void wire(Page *page)
   {
     vm_page_lock_queues();
     vm_page_wire(page, 0, 0);   // VM_KERN_MEMORY_NONE, no memorystatus check
     vm_page_unlock_queues();
   }
-  static void free(Page *page) { vm_page_free_unlocked(page); }   // unwinds the wiring, then the free list
+  static void free(Page *page) { vm_page_free_unlocked(page); }   // an unlinked wired page: unwinds the wiring, then the free list
   static void zero(uint64_t address) { pmap_zero_page(unsigned(address >> 12)); }
   static void clean(uint64_t address) { flush_dcache64(address, 4096, 1); }
   // A physical descriptor is wired by definition: no prepare, and no kernel VA until something maps it. The ranges stay
