@@ -389,14 +389,12 @@ constexpr uint32_t kOpModeStation = 1;
 enum : uint32_t { kPhyAuto = 0x1, kPhy11a = 0x2, kPhy11b = 0x4, kPhy11g = 0x8, kPhy11n = 0x10, kPhy11ac = 0x80,
                   kPhyHe = 0x100, kPhyBe = 0x200 };
 constexpr uint32_t kPhySupported = kPhyAuto | kPhy11a | kPhy11b | kPhy11g | kPhy11n | kPhy11ac | kPhyHe;
-// Channel flags: 20 MHz, 2.4 GHz, 5 GHz, active (not passive-only). sheng's conservative set (REPORT.md 5: Ventura's menu wanted
-// conservative scan-channel flags). 20261201-wifi-160 (rank 5): the wider-width bits continue the width family — 20 MHz is bit 1,
-// so 40 MHz is bit 2, 80 MHz bit 5 and 160 MHz bit 6 (bit 7 stays Apple's active gate, the one the RE parser discusses:
-// 20261116-wifi-re ANALYSIS:269; bit 13/0x2000 is Apple's RSSI path, untouched). What Apple derives from these bits for the
-// wdutil width annotation stays unknown (the analysis: it is Apple-side); the parser-confirmed width path is the CHANNELS_INFO
-// 40/80 bytes below (kChannelsInfo40At/80At). A wide link no longer reads /20 because we never say it is 20 MHz wide.
-enum : uint32_t { kChan20MHz = 0x2, kChan40MHz = 0x4, kChan2GHz = 0x8, kChan5GHz = 0x10, kChan80MHz = 0x20,
-                  kChan160MHz = 0x40, kChanActive = 0x80 };
+// Channel flags: Apple's width family is 20 MHz bit 1, 40 MHz bit 2, 80 MHz bit 10 and 160 MHz bit 11; the band bits are
+// 2.4 GHz bit 3 and 5 GHz bit 4. 27.3's -[CWFInterface __flagsForChannelBand:width:] writes exactly these values, and
+// CWChannel/CWFChannel read bits 10/11 for 80/160 (REA ledger 26). Bit 7 remains the supported list's active (not
+// passive-only) gate, not a width bit; bit 13/0x2000 stays untouched here.
+enum : uint32_t { kChan20MHz = 0x2, kChan40MHz = 0x4, kChan2GHz = 0x8, kChan5GHz = 0x10, kChan80MHz = 0x400,
+                  kChan160MHz = 0x800, kChanActive = 0x80 };
 // Card capabilities (GET 12), one table: a bit's number is its index in the bitmap — bit b is bit b % 8 of byte b / 8 of the
 // 23-byte answer. Sheng's set is what this station does (WPA2-PSK with CCMP, power save, 11n): AES, AES-CCM, power management,
 // short slot, short preamble, WPA2, short guard interval at 20 MHz, TSN. 27.3 (host analysis 2026-11-14,
@@ -653,10 +651,9 @@ inline uint32_t rsnElementBytes(const Bss &b)
   return security.truncated ? 0 : b.rsnLength;
 }
 
-// `widthMhz` (20261201-wifi-160, rank 5) is the negotiated link's width, 0 when the caller does not state one: the scan
-// list's entries are 20 MHz channels (the width stays unset, as today); the CHANNEL answer of an associated station carries
-// the link's own width bit instead of always claiming 20 MHz. One width bit, not accumulated: the flags name the channel's
-// operating width, not what it could do.
+// `widthMhz` is the negotiated link's width, 0 when the caller does not state one: scan results and supported-channel entries
+// stay 20 MHz (their callers pass 0), while GET 4's CHANNEL answer carries the associated link's own width. Exactly one width
+// bit is set: these flags name the channel's operating width, not what it could do.
 inline void fillChannel(Channel &c, uint32_t mhz, uint32_t channel, uint32_t widthMhz = 0)
 {
   c.version = 1;
