@@ -20,7 +20,7 @@ of the two installed inputs. Nothing is written outside --out and this worktree'
   full-userland.py record --new DIR                                                (re)write DIR/full-userland.json from DIR/live
 
 STAGE is a copy of an installed staging directory (a package's stage/ or the tablet's /private/var/piano/userland); the commands
-check it against its SHA256SUMS. docs/userland.md section 7.8 has the procedure and the risks.
+check it against its SHA256SUMS. docs/userland.md section 7.7 has the procedure and the risks.
 """
 import argparse
 import csv
