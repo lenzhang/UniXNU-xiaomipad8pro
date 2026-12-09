@@ -4,8 +4,8 @@ Date: Wed, 9 Dec 2026 21:00:00 +0800
 Subject: [PATCH 1/1] k27 0143: print the kept inherited-DMA pairs and piano-inherited-dma
 
 DarwinBoot 0006 (DXE-heap quiesce, IMPL-mem-dxe-heap-402) halts the DWC3 device and drains the UFS doorbells
-before its Final inherited-DMA read, keeps the pages a still-running controller may write out of the outside
-runs (/chosen/darwinboot-memory-outside-kept, 16 (base, size) slots) and writes the Final count of those pages
+before its Final inherited-DMA read, keeps the pages a still-running controller may write out of the outside runs
+(/chosen/darwinboot-memory-outside-kept, 16 (base, size) slots) and writes the Final count of those pages
 into /chosen/piano-inherited-dma (u32; 0xffffffff = unknown, the DXE heap then stays out as a whole). The
 kernel used the kept pairs (arm_vm_outside_add) but never said what they were, so a boot's outcome needed an
 ADT dump. Now ml_adopt_outside_memory first prints, read only, one line per kept pair and one summary line:
@@ -16,19 +16,115 @@ ADT dump. Now ml_adopt_outside_memory first prints, read only, one line per kept
 "absent" = the ADT has no such property (a pre-0006 plan or an old ADT), "malformed" = not 4 bytes. The lines
 come just before the per-run "outside [..): N adopted, M refused" lines. No boot argument, nothing else
 changes (memory-outside=0 still leaves the runs alone; the report is printed either way).
-Host test: tooling/kernel/test-outside-kept-print.py (compiles the function out of this patch against stub
-device-tree calls and pins both formats; with a built kernel it checks the strings are in it).
+
+The held list: DarwinBoot 0006 also publishes, in /chosen/darwinboot-memory-held, the DRAM below 4 GiB the VM
+does not manage (the low bank less the adopted outside runs) as 32 records of 17 bytes (base, size, and one
+byte for what the final EFI map said over the run). A boot printed its adopted runs and its kept pairs only;
+the rest of the low bank had to be derived on a host. ml_outside_held_report lists them, read only, just
+before the kept pairs:
+
+  outside held [0x<base>,0x<end>): EFI type <n>[ runtime] | none | mixed, <n> KiB
+  darwinboot-memory-held: written <n> run(s), 0x<bytes> bytes | overflow <n> run(s), not listed | absent |
+                          malformed <n> bytes | not written
+
+"absent" = no such property (an ESP without the optional placeholder), "not written" = the zeroed placeholder
+(an L1 boot, or a DarwinBoot before the list), "overflow" = the one record that says the list did not fit. The
+kernel names no run: PianoRam.h and the host tools do. k27 0144's line still follows the kept pairs.
+Host test: tooling/kernel/test-outside-kept-print.py (compiles both functions out of this patch against stub
+device-tree calls and pins every format; with a built kernel it checks the strings are in it).
 ---
- osfmk/arm64/machine_routines.c | 55 ++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 55 insertions(+)
+ osfmk/arm64/machine_routines.c | 138 +++++++++++++++++++++++++++++++++
+ 1 file changed, 138 insertions(+)
 
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -3776,6 +3776,60 @@
+@@ -3797,13 +3797,151 @@
  #endif
  
  
++/*
++ * k27 0143: the held list on the console, beside the kept pairs. DarwinBoot (firmware patch 0006) lists in
++ * /chosen/darwinboot-memory-held the DRAM below 4 GiB the VM does not manage - the low bank less the adopted outside
++ * runs, the bytes "memory outside the span: N pages adopted" says nothing about - as at most 32 records of 17 bytes:
++ * base, size (u64, little-endian as the ADT carries them) and one byte for what the final EFI map said over that run:
++ * the memory type, | 0x80 when every descriptor there is EFI_RUNTIME, 0xfe where the map says more than one thing or
++ * describes the run only partly, 0xff where it has no descriptor over it. A zeroed record ends the list. One record of
++ * base 0 says the list did not fit: its size is the number of the runs held, none is listed. The property is optional
++ * (an ESP without it boots as before) and a boot with no list leaves it zeroed. Read only, no boot argument. The
++ * kernel has no names for these runs: the driver table (PianoRam.h) and the host tools name them.
++ * Lines (tooling/kernel/test-outside-kept-print.py pins them):
++ *   outside held [0x<base>,0x<end>): EFI type <n>[ runtime] | none | mixed, <n> KiB
++ *   darwinboot-memory-held: written <n> run(s), 0x<n> bytes | overflow <n> run(s), not listed | absent |
++ *                           malformed <n> bytes | not written
++ */
++#define ML_HELD_RECORD      17u
++#define ML_HELD_BYTES       (32u * ML_HELD_RECORD)
++#define ML_HELD_NONE        0xffu
++#define ML_HELD_MIXED       0xfeu
++
++static void
++ml_outside_held_report(void)
++{
++	DTEntry chosen;
++	const uint8_t *held = NULL;
++	unsigned int held_size = 0, runs = 0;
++	uint64_t bytes = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess) {
++		printf("darwinboot-memory-held: no /chosen\n");
++		return;
++	}
++	if (SecureDTGetProperty(chosen, "darwinboot-memory-held", (void const **)&held, &held_size) != kSuccess) {
++		printf("darwinboot-memory-held: absent\n");
++		return;
++	}
++	if (held == NULL || held_size != ML_HELD_BYTES) {
++		printf("darwinboot-memory-held: malformed %u bytes\n", held_size);
++		return;
++	}
++	for (unsigned int i = 0; i < held_size; ++i) {
++		if (held[i] != 0) {
++			goto listed;
++		}
++	}
++	printf("darwinboot-memory-held: not written\n");   /* an L1 boot, or a DarwinBoot before the list */
++	return;
++listed:
++	for (unsigned int off = 0; off + ML_HELD_RECORD <= held_size; off += ML_HELD_RECORD) {
++		uint64_t base, size;
++		uint8_t type;
++
++		memcpy(&base, held + off, sizeof(base));
++		memcpy(&size, held + off + sizeof(base), sizeof(size));
++		type = held[off + 2 * sizeof(base)];
++		if (base == 0) {
++			if (off == 0 && size != 0) {
++				printf("darwinboot-memory-held: overflow %llu run(s), not listed\n", (unsigned long long)size);
++				return;
++			}
++			break;       /* the zeroed records after the list */
++		}
++		if (size == 0 || base + size < base) {
++			continue;
++		}
++		runs++;
++		bytes += size;
++		if (type == ML_HELD_NONE) {
++			printf("outside held [0x%llx,0x%llx): EFI type none, %llu KiB\n",
++			    (unsigned long long)base, (unsigned long long)(base + size), (unsigned long long)(size >> 10));
++		} else if (type == ML_HELD_MIXED) {
++			printf("outside held [0x%llx,0x%llx): EFI type mixed, %llu KiB\n",
++			    (unsigned long long)base, (unsigned long long)(base + size), (unsigned long long)(size >> 10));
++		} else {
++			printf("outside held [0x%llx,0x%llx): EFI type %u%s, %llu KiB\n",
++			    (unsigned long long)base, (unsigned long long)(base + size), type & 0x7fu,
++			    (type & 0x80u) ? " runtime" : "", (unsigned long long)(size >> 10));
++		}
++	}
++	printf("darwinboot-memory-held: written %u run(s), 0x%llx bytes\n", runs, (unsigned long long)bytes);
++}
++
 +/*
 + * k27 0143: the loader's inherited-DMA outcome on the console, so one boot shows it. DarwinBoot (firmware patch
 + * 0006) lists in /chosen/darwinboot-memory-outside-kept the pages it kept out of the outside runs because a
@@ -86,7 +182,8 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  __startup_func
  static void
  ml_adopt_outside_memory(void)
-@@ -3783,6 +3837,7 @@
+ {
++	ml_outside_held_report();     /* the held list, then the kept pairs: both before the per-run lines */
  	pmap_paddr_t base, end;
  	uint32_t adopted = 0, refused = 0;
  
@@ -95,4 +192,5 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		const uint32_t before = adopted, errors = refused;
  		for (pmap_paddr_t pa = base; pa < end; pa += PAGE_SIZE) {
 -- 
-2.39.5
+2.54.0 (Apple Git-157)
+
