@@ -10,6 +10,23 @@
 //   --window WxH (points, 1024x640)  --res WxH (drawable pixels)  --instances N (4096)  --subdiv N (2)  --lights N (4)  --msaa 1|4
 //   --runtime-shaders  --warmup S (2)  --period S (10)  --hang-timeout S (5)  --drawables 2|3 (3)  --link auto|cv  --no-display-sync
 //   --no-cull  --cells N (16; 0 = off)
+// Headless modes (no window and no GUI session: the binary runs over ssh; build.sh links it bare as piano-gpubench too). Signals:
+// SIGUSR1 and the three end signals SIGTERM, SIGINT, SIGUSR2. --out defaults to /tmp/piano-gpubench-<mode>.txt.
+//   --alloc-climb S M   S GiB of private Metal buffers a step, up to M GiB; between the steps one command buffer writes --touch-mb at
+//                       the start of every buffer held (the working set). A line a step: GPUBENCH_ALLOC_STEP step= step_bytes= held_bytes=
+//                       chunks= alloc=ok|refused alloc_ms= touch=ok|error|hang ms=. SIGUSR1 between two steps holds the climb
+//                       (GPUBENCH_ALLOC_HOLD: nothing is submitted); the next SIGUSR1 writes the working set again, which resumes the
+//                       buffers a park had unwired (GPUBENCH_ALLOC_RESUME), and the climb goes on. At the top (GPUBENCH_ALLOC_TOP: M
+//                       reached, or a step refused) SIGUSR1 only writes the set (GPUBENCH_ALLOC_TOUCH). Every buffer is released at the
+//                       end (GPUBENCH_ALLOC_RELEASE). rc 0 M reached, 4 refused before M (held_bytes at the top is the ceiling), 3 a GPU
+//                       error or a hang on a write, 143 ended by a signal before the top, 2 no device.
+//   --purgeable-test    a 64 MiB private texture is cleared, read back and marked volatile (GPUBENCH_PURGEABLE phase=filled|marked); its
+//                       state is read once a second for --wait s: state=empty once XNU emptied it, else state=volatile. After Empty it is
+//                       made non-volatile, cleared to another colour and read back (refill=). rc 0 Empty and refilled, 4 not emptied in
+//                       the wait, 143 ended by a signal, 3 a GPU error, 2 no device or the marking refused.
+//   --wire-hold M        a throwaway wired allocator: M MiB of anonymous memory locked a chunk at a time (mlock), every page touched
+//                       (GPUBENCH_WIRE_STEP, _TOP); an end signal unlocks it (GPUBENCH_WIRE_RELEASE). rc 0, 2 mmap or mlock refused.
+//   Their options: --chunk-mb N (64)  --touch-mb N (4)  --step-delay S (2)  --touch-timeout S (60)  --wait S (60)  --wire-chunk-mb N (64)
 // Cells: a strip of N cells along the top 12 % of the drawable; only cell (frame % N) is white, the others black, where frame counts
 // submitted frames: a 30 fps camera sees ~4 lit cells per exposure at 120 Hz presentation, ~2 at 60 Hz (CELLS=N in GPUBENCH_START).
 // Output: every line goes to stdout and to --out, flushed per line. First line GPUBENCH_START, last line GPUBENCH_END rc=N.
@@ -23,21 +40,23 @@
 #import <simd/simd.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <errno.h>
 #include <os/lock.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
-#define GPUBENCH_VERSION "1.0"
+#define GPUBENCH_VERSION "1.1"
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"   // CVDisplayLink: the fallback path and the --modes periods
 
 // ---------------------------------------------------------------------------------------------------------------- options
 
-typedef enum { M_NONE, M_MODES, M_CADENCE, M_BENCH3D, M_STARTUP } BenchMode;
+typedef enum { M_NONE, M_MODES, M_CADENCE, M_BENCH3D, M_STARTUP, M_ALLOC, M_PURGEABLE, M_WIRE } BenchMode;
 
 static const char *modeName(BenchMode m)
 {
@@ -46,6 +65,9 @@ static const char *modeName(BenchMode m)
     case M_CADENCE: return "cadence";
     case M_BENCH3D: return "bench3d";
     case M_STARTUP: return "startup-check";
+    case M_ALLOC: return "alloc-climb";
+    case M_PURGEABLE: return "purgeable-test";
+    case M_WIRE: return "wire-hold";
     default: return "none";
     }
 }
@@ -63,6 +85,11 @@ typedef struct {
     int forceCv;
     int noDisplaySync, noCull;
     int cells;
+    double allocStep, allocMax;      // --alloc-climb STEP_GB MAX_GB (GiB)
+    double stepDelay, touchTimeout;  // the quiet time after a step line; a write without a completion for this long is a hang
+    double wait;                     // --purgeable-test: how long the state is read for Empty
+    int chunkMb, touchMb, wireMaxMb, wireChunkMb;
+    unsigned long long chunkBytes, touchBytes;
 } Opts;
 
 static Opts O;
@@ -72,13 +99,23 @@ static int parseWxH(const char *s, int *w, int *h)
     return sscanf(s, "%dx%d", w, h) == 2 && *w > 0 && *h > 0 && *w <= 16384 && *h <= 16384;
 }
 
+static int parseGb(const char *s, double *out)
+{
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s || *end || !(v > 0) || !(v <= 1024)) return 0;
+    *out = v;
+    return 1;
+}
+
 static const char *parseArgs(int argc, const char **argv)
 {
     static char err[256];
     O.fps = 120; O.instances = 4096; O.subdiv = 2; O.lights = 4; O.msaa = 1;
     O.winW = 1024; O.winH = 640; O.period = 10; O.warmup = 2; O.hangTimeout = 5; O.drawables = 3; O.cells = 16;
+    O.chunkMb = 64; O.touchMb = 4; O.stepDelay = 2; O.touchTimeout = 60; O.wait = 60; O.wireChunkMb = 64;
     snprintf(O.out, sizeof O.out, "/tmp/piano-gpubench.txt");
-    int modes = 0;
+    int modes = 0, outGiven = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         const char *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -89,7 +126,7 @@ static const char *parseArgs(int argc, const char **argv)
         else if (!strcmp(a, "--startup-check")) { O.mode = M_STARTUP; modes++; }
         else if (!strcmp(a, "--cadence")) { NEEDV(); O.mode = M_CADENCE; O.seconds = atof(v); modes++; }
         else if (!strcmp(a, "--bench3d")) { NEEDV(); O.mode = M_BENCH3D; O.seconds = atof(v); modes++; }
-        else if (!strcmp(a, "--out")) { NEEDV(); snprintf(O.out, sizeof O.out, "%s", v); }
+        else if (!strcmp(a, "--out")) { NEEDV(); snprintf(O.out, sizeof O.out, "%s", v); outGiven = 1; }
         else if (!strcmp(a, "--frames-csv")) { NEEDV(); snprintf(O.csv, sizeof O.csv, "%s", v); }
         else if (!strcmp(a, "--fps")) { NEEDV(); O.fps = atoi(v); }
         else if (!strcmp(a, "--fullscreen")) O.fullscreen = 1;
@@ -109,10 +146,23 @@ static const char *parseArgs(int argc, const char **argv)
         else if (!strcmp(a, "--no-display-sync")) O.noDisplaySync = 1;
         else if (!strcmp(a, "--no-cull")) O.noCull = 1;
         else if (!strcmp(a, "--cells")) { NEEDV(); O.cells = atoi(v); }
+        else if (!strcmp(a, "--alloc-climb")) {
+            if (!v || i + 2 >= argc) { snprintf(err, sizeof err, "%s needs STEP_GB MAX_GB", a); return err; }
+            if (!parseGb(argv[i + 1], &O.allocStep) || !parseGb(argv[i + 2], &O.allocMax)) { snprintf(err, sizeof err, "bad --alloc-climb %s %s (STEP_GB MAX_GB in GiB, 0 < S <= M <= 1024)", argv[i + 1], argv[i + 2]); return err; }
+            i += 2; O.mode = M_ALLOC; modes++;
+        }
+        else if (!strcmp(a, "--purgeable-test")) { O.mode = M_PURGEABLE; modes++; }
+        else if (!strcmp(a, "--wire-hold")) { NEEDV(); O.wireMaxMb = atoi(v); O.mode = M_WIRE; modes++; }
+        else if (!strcmp(a, "--chunk-mb")) { NEEDV(); O.chunkMb = atoi(v); }
+        else if (!strcmp(a, "--touch-mb")) { NEEDV(); O.touchMb = atoi(v); }
+        else if (!strcmp(a, "--step-delay")) { NEEDV(); O.stepDelay = atof(v); }
+        else if (!strcmp(a, "--touch-timeout")) { NEEDV(); O.touchTimeout = atof(v); }
+        else if (!strcmp(a, "--wait")) { NEEDV(); O.wait = atof(v); }
+        else if (!strcmp(a, "--wire-chunk-mb")) { NEEDV(); O.wireChunkMb = atoi(v); }
         else { snprintf(err, sizeof err, "unknown argument %s", a); return err; }
 #undef NEEDV
     }
-    if (modes != 1) return "give exactly one of --modes, --cadence S, --bench3d S, --startup-check";
+    if (modes != 1) return "give exactly one of --modes, --cadence S, --bench3d S, --startup-check, --alloc-climb S M, --purgeable-test, --wire-hold M";
     if ((O.mode == M_CADENCE || O.mode == M_BENCH3D) && !(O.seconds > 0 && O.seconds <= 86400)) return "duration must be 0 < S <= 86400";
     if (O.fps < 1 || O.fps > 1000) return "--fps must be 1..1000";
     if (O.instances < 1 || O.instances > 1 << 20) return "--instances must be 1..1048576";
@@ -124,6 +174,20 @@ static const char *parseArgs(int argc, const char **argv)
     if (!(O.period >= 1)) return "--period must be >= 1";
     if (!(O.warmup >= 0)) return "--warmup must be >= 0";
     if (!(O.hangTimeout >= 0.5)) return "--hang-timeout must be >= 0.5";
+    if (O.chunkMb < 1 || O.chunkMb > 1024) return "--chunk-mb must be 1..1024";
+    if (O.touchMb < 1 || O.touchMb > 256) return "--touch-mb must be 1..256";
+    if (!(O.stepDelay >= 0 && O.stepDelay <= 3600)) return "--step-delay must be 0..3600";
+    if (!(O.touchTimeout >= 1 && O.touchTimeout <= 3600)) return "--touch-timeout must be 1..3600";
+    if (!(O.wait >= 1 && O.wait <= 86400)) return "--wait must be 1..86400";
+    if (O.wireChunkMb < 1 || O.wireChunkMb > 1024) return "--wire-chunk-mb must be 1..1024";
+    O.chunkBytes = (unsigned long long)O.chunkMb << 20;
+    O.touchBytes = (unsigned long long)O.touchMb << 20;
+    if (O.mode == M_ALLOC) {
+        if (O.allocStep > O.allocMax) return "--alloc-climb: STEP_GB must not exceed MAX_GB";
+        if (O.allocStep * 1073741824.0 < 1048576.0) return "--alloc-climb: STEP_GB must be at least 1 MiB";
+    }
+    if (O.mode == M_WIRE && (O.wireMaxMb < 1 || O.wireMaxMb > 1 << 20)) return "--wire-hold must be 1..1048576 MiB";
+    if (!outGiven && (O.mode == M_ALLOC || O.mode == M_PURGEABLE || O.mode == M_WIRE)) snprintf(O.out, sizeof O.out, "/tmp/piano-gpubench-%s.txt", modeName(O.mode));
     if (O.mode == M_STARTUP) O.warmup = 0;
     return NULL;
 }
@@ -1340,6 +1404,377 @@ static void watchdog(void)
     if (gMeasEnd > 0 && t >= gMeasEnd + 1.0) finish(0, "time");
 }
 
+// ---------------------------------------------------------------------------------------------------------------- headless modes
+// --alloc-climb, --purgeable-test and --wire-hold need no window: main() runs them and returns before AppKit starts. The tablet's
+// session (the a-f steps of the GPU headroom measurement) is tooling/native/mem-headroom-run.sh; this file is what it runs.
+
+static volatile sig_atomic_t gHlUsr1;   // SIGUSR1s received
+static volatile sig_atomic_t gHlEnd;    // SIGTERM, SIGINT or SIGUSR2 received
+
+static void hlUsr1(int sig) { (void)sig; gHlUsr1++; }
+static void hlEnd(int sig) { (void)sig; gHlEnd = 1; }
+
+static void hlSignals(void)
+{
+    signal(SIGUSR1, hlUsr1);
+    signal(SIGUSR2, hlEnd);
+    signal(SIGTERM, hlEnd);
+    signal(SIGINT, hlEnd);
+}
+
+static void hlPause(double seconds)   // asleep in 100 ms slices; a signal wakes it early
+{
+    for (double t = 0; t < seconds && !gHlEnd; t += 0.1) usleep(100000);
+}
+
+static void hlDone(int rc)   // a headless mode's last line
+{
+    L("GPUBENCH_END rc=%d", rc);
+    if (gOut) { fflush(gOut); fclose(gOut); gOut = NULL; }
+    fflush(stdout);
+}
+
+// The other modes' START line; with needDevice and no device, the error line and END rc=2.
+static void hlStart(const char *mode, id<MTLDevice> dev, int needDevice)
+{
+    char dn[256];
+    snprintf(dn, sizeof dn, "%s", (dev ? dev.name : @"none").UTF8String);
+    sanitize(dn);
+    L("GPUBENCH_START mode=%s version=%s device=\"%s\" shaders=none pid=%d", mode, GPUBENCH_VERSION, dn, getpid());
+    if (needDevice && !dev) {
+        L("GPUBENCH_ERROR kind=device what=\"MTLCreateSystemDefaultDevice returned nil\"");
+        hlDone(2);
+    }
+}
+
+static void gpuError(const char *what, int r, long status, long code)   // a write that did not complete
+{
+    if (r == -2) L("GPUBENCH_GPU_ERROR kind=hang what=%s waited_s=%.1f (no completion of the command buffer; the run stops here)", what, O.touchTimeout);
+    else L("GPUBENCH_GPU_ERROR kind=command_buffer what=%s status=%ld code=%ld", what, status, code);
+}
+
+static NSMutableArray<id<MTLBuffer>> *gHeld;   // the private buffers held, in the order they were made
+static unsigned long long gHeldBytes;
+
+static const char *touchWord(int r) { return r == 0 ? "ok" : r == -2 ? "hang" : "error"; }
+
+// One command buffer writes touchBytes at the start of every buffer held: the working set between two steps, and the "use them
+// again" of a resume (the kernel resumes a buffer this write reaches). 0 completed, -1 no command buffer, -2 no completion within
+// --touch-timeout (a hang), -3 completed with another status (status and code say which).
+static int writeWorkingSet(id<MTLCommandQueue> queue, double *ms, long *status, long *code)
+{
+    double t0 = now();
+    *status = MTLCommandBufferStatusNotEnqueued;
+    *code = 0;
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) { *ms = (now() - t0) * 1000.0; return -1; }
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    for (id<MTLBuffer> b in gHeld) {
+        NSUInteger n = b.length < (NSUInteger)O.touchBytes ? b.length : (NSUInteger)O.touchBytes;
+        if (n) [bl fillBuffer:b range:NSMakeRange(0, n) value:0x5A];
+    }
+    [bl endEncoding];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block MTLCommandBufferStatus st = MTLCommandBufferStatusNotEnqueued;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { st = c.status; dispatch_semaphore_signal(sem); }];
+    [cb commit];
+    long r = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(O.touchTimeout * NSEC_PER_SEC)));
+    *ms = (now() - t0) * 1000.0;
+    if (r) return -2;
+    *status = (long)st;
+    *code = (long)cb.error.code;
+    if (st != MTLCommandBufferStatusCompleted) return -3;
+    return 0;
+}
+
+// One step's buffers, chunks of --chunk-mb. 0 every chunk made, -1 refused (why: nil, or the exception's name).
+static int allocChunks(id<MTLDevice> dev, unsigned long long bytes, long *chunks, double *ms, char *why, size_t whyMax)
+{
+    double t0 = now();
+    int rc = 0;
+    *chunks = 0;
+    why[0] = 0;
+    while (bytes > 0) {
+        unsigned long long n = bytes < O.chunkBytes ? bytes : O.chunkBytes;
+        id<MTLBuffer> b = nil;
+        @try { b = [dev newBufferWithLength:(NSUInteger)n options:MTLResourceStorageModePrivate]; }
+        @catch (NSException *e) { snprintf(why, whyMax, "exception=%s", e.name.UTF8String); rc = -1; break; }
+        if (!b) { snprintf(why, whyMax, "nil"); rc = -1; break; }
+        [gHeld addObject:b];
+        bytes -= n;
+        gHeldBytes += n;
+        (*chunks)++;
+    }
+    *ms = (now() - t0) * 1000.0;
+    return rc;
+}
+
+// The climb. Between two steps SIGUSR1 holds it (nothing submitted, so the kernel's quiet time runs); the next SIGUSR1 writes the
+// working set again before the next step. At the top the process is quiet until an end signal; SIGUSR1 there only writes the set.
+static int allocClimb(id<MTLDevice> dev)
+{
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    gHeld = [NSMutableArray new];
+    unsigned long long stepBytes = (unsigned long long)(O.allocStep * 1073741824.0 + 0.5);
+    unsigned long long maxBytes = (unsigned long long)(O.allocMax * 1073741824.0 + 0.5);
+    long steps = 0, refusedStep = 0, holds = 0, touches = 0, touchErrors = 0, status = 0, code = 0;
+    double allocMs = 0, touchMs = 0, ms = 0, t0 = 0;
+    sig_atomic_t usr1 = gHlUsr1;
+    int rc = 0, held = 0, fail = 0, complete = 0;
+    const char *ended = "signal";
+    if (!queue) { L("GPUBENCH_ERROR kind=setup what=\"newCommandQueue returned nil\""); hlDone(2); return 2; }
+    L("GPUBENCH_ALLOC_CONFIG step_bytes=%llu max_bytes=%llu chunk_bytes=%llu touch_bytes=%llu step_delay=%.2f touch_timeout=%.1f",
+      stepBytes, maxBytes, O.chunkBytes, O.touchBytes, O.stepDelay, O.touchTimeout);
+    while (!gHlEnd && !fail && gHeldBytes < maxBytes) {
+        if (gHlUsr1 != usr1 && !held) {   // the hold is always taken between two steps
+            usr1 = gHlUsr1;
+            held = 1;
+            holds++;
+            L("GPUBENCH_ALLOC_HOLD step=%ld held_bytes=%llu", steps, gHeldBytes);
+        }
+        while (held && !gHlEnd && !fail) {
+            if (gHlUsr1 != usr1) {
+                usr1 = gHlUsr1;
+                held = 0;
+                int r = writeWorkingSet(queue, &ms, &status, &code);
+                touches++;
+                touchMs += ms;
+                L("GPUBENCH_ALLOC_RESUME step=%ld held_bytes=%llu touch=%s ms=%.1f", steps, gHeldBytes, touchWord(r), ms);
+                if (r) { touchErrors++; fail = 1; gpuError("resume", r, status, code); }
+            }
+            if (held) usleep(50000);
+        }
+        if (gHlEnd || fail) break;
+        unsigned long long want = maxBytes - gHeldBytes < stepBytes ? maxBytes - gHeldBytes : stepBytes;
+        char why[96];
+        double ams = 0;
+        long chunks = 0;
+        int a = allocChunks(dev, want, &chunks, &ams, why, sizeof why);
+        allocMs += ams;
+        steps++;
+        sanitize(why);
+        int t = writeWorkingSet(queue, &ms, &status, &code);
+        touches++;
+        touchMs += ms;
+        L("GPUBENCH_ALLOC_STEP step=%ld step_bytes=%llu held_bytes=%llu chunks=%ld alloc=%s%s%s alloc_ms=%.1f touch=%s ms=%.1f",
+          steps, want, gHeldBytes, chunks, a ? "refused" : "ok", why[0] ? " why=\"" : "", why, ams, touchWord(t), ams + ms);
+        if (t) { touchErrors++; fail = 1; gpuError("step", t, status, code); break; }
+        if (a) { refusedStep = steps; break; }   // the ceiling: what is held now
+        hlPause(O.stepDelay);
+    }
+    complete = !fail && (refusedStep || gHeldBytes >= maxBytes);
+    ended = fail ? "gpu_error" : refusedStep ? "refused" : complete ? "top" : "signal";
+    if (complete) L("GPUBENCH_ALLOC_TOP held_bytes=%llu steps=%ld refused_step=%ld ceiling_bytes=%llu", gHeldBytes, steps, refusedStep, gHeldBytes);
+    else L("GPUBENCH_ALLOC_CUT held_bytes=%llu steps=%ld refused_step=%ld why=%s", gHeldBytes, steps, refusedStep, ended);
+    while (complete && !gHlEnd && !fail) {
+        if (gHlUsr1 != usr1) {
+            usr1 = gHlUsr1;
+            int r = writeWorkingSet(queue, &ms, &status, &code);
+            touches++;
+            touchMs += ms;
+            L("GPUBENCH_ALLOC_TOUCH step=top held_bytes=%llu touch=%s ms=%.1f", gHeldBytes, touchWord(r), ms);
+            if (r) { touchErrors++; fail = 1; gpuError("top", r, status, code); break; }
+        }
+        usleep(50000);
+    }
+    t0 = now();
+    [gHeld removeAllObjects];   // the release: every buffer's last reference goes here
+    usleep(1000000);            // the frees land before END: wired memory is read right after the run
+    L("GPUBENCH_ALLOC_RELEASE held_bytes=%llu ms=%.1f", gHeldBytes, (now() - t0) * 1000.0);
+    NSDictionary *sum = @{
+        @"mode": @"alloc-climb", @"version": @GPUBENCH_VERSION, @"ended": @(ended), @"step_bytes": @(stepBytes), @"max_bytes": @(maxBytes),
+        @"chunk_bytes": @(O.chunkBytes), @"touch_bytes": @(O.touchBytes), @"held_bytes": @(gHeldBytes), @"steps": @(steps),
+        @"refused_step": @(refusedStep), @"ceiling_bytes": complete ? (id)@(gHeldBytes) : (id)[NSNull null], @"holds": @(holds),
+        @"touches": @(touches), @"touch_errors": @(touchErrors), @"alloc_ms": pj(allocMs), @"touch_ms": pj(touchMs)};
+    NSData *js = [NSJSONSerialization dataWithJSONObject:sum options:NSJSONWritingSortedKeys error:nil];
+    L("GPUBENCH_ALLOC_SUMMARY %s", (js ? [[NSString alloc] initWithData:js encoding:NSUTF8StringEncoding] : @"{}").UTF8String);
+    rc = fail ? 3 : refusedStep ? 4 : complete ? 0 : 143;
+    hlDone(rc);
+    return rc;
+}
+
+// ---- the purgeable texture (Q10)
+
+enum { kPurgeSize = 4096, kPurgeRW = 64, kPurgeRH = 16 };   // a 64 MiB texture; 64 pixels a row read back (256-byte rows)
+
+static const char *purgeWord(MTLPurgeableState s)
+{
+    return s == MTLPurgeableStateEmpty ? "empty" : s == MTLPurgeableStateVolatile ? "volatile" : "nonvolatile";
+}
+
+// A render pass clears the texture to one colour, a blit copies kPurgeRW x kPurgeRH pixels of its centre into a shared buffer and
+// the CPU reads them. 0 completed (px holds them), -1 no buffer or command buffer, -2 no completion, -3 another status.
+static int clearAndRead(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLTexture> tex, MTLClearColor colour, uint8_t *px,
+                        long *status, long *code)
+{
+    const long bytes = kPurgeRW * kPurgeRH * 4;
+    *status = MTLCommandBufferStatusNotEnqueued;
+    *code = 0;
+    id<MTLBuffer> buf = [dev newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!buf || !cb) return -1;
+    memset(buf.contents, 0, (size_t)bytes);
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = tex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.colorAttachments[0].clearColor = colour;
+    [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((kPurgeSize - kPurgeRW) / 2, (kPurgeSize - kPurgeRH) / 2, 0)
+              sourceSize:MTLSizeMake(kPurgeRW, kPurgeRH, 1) toBuffer:buf destinationOffset:0
+        destinationBytesPerRow:kPurgeRW * 4 destinationBytesPerImage:bytes];
+    [bl endEncoding];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block MTLCommandBufferStatus st = MTLCommandBufferStatusNotEnqueued;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { st = c.status; dispatch_semaphore_signal(sem); }];
+    [cb commit];
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(O.touchTimeout * NSEC_PER_SEC)))) return -2;
+    *status = (long)st;
+    *code = (long)cb.error.code;
+    if (st != MTLCommandBufferStatusCompleted) return -3;
+    memcpy(px, buf.contents, (size_t)bytes);
+    return 0;
+}
+
+// 1 when every pixel read back is the clear colour (within 6 of each byte).
+static int isColour(const uint8_t *px, long pixels, MTLClearColor c)
+{
+    const int want[4] = {(int)lround(c.red * 255.0), (int)lround(c.green * 255.0), (int)lround(c.blue * 255.0), (int)lround(c.alpha * 255.0)};
+    for (long i = 0; i < pixels; i++)
+        for (int k = 0; k < 4; k++) if (abs(px[i * 4 + k] - want[k]) > 6) return 0;
+    return 1;
+}
+
+// Marked volatile, then the state is read once a second until it is Empty (XNU took the pages) or --wait is over.
+static int purgeableMain(id<MTLDevice> dev)
+{
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:kPurgeSize height:kPurgeSize mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = queue ? [dev newTextureWithDescriptor:td] : nil;
+    const unsigned long long bytes = (unsigned long long)kPurgeSize * kPurgeSize * 4;
+    const MTLClearColor first = MTLClearColorMake(0.5, 0.25, 0.5, 1.0), again = MTLClearColorMake(0.25, 0.75, 0.25, 1.0);   // red = blue: no BGRA order can fail the read
+    const long pixels = kPurgeRW * kPurgeRH;
+    uint8_t *px = malloc((size_t)pixels * 4);
+    long status = 0, code = 0, polls = 1;
+    int rc = 0, r = -1, match = 0, tries = 0, marked = 0;
+    double t0 = 0;
+    MTLPurgeableState p = MTLPurgeableStateNonVolatile;
+    if (!tex) {
+        L("GPUBENCH_ERROR kind=setup what=\"no %s\"", queue ? "64 MiB texture" : "command queue");
+        free(px);
+        hlDone(2);
+        return 2;
+    }
+    L("GPUBENCH_PURGEABLE_CONFIG bytes=%llu wait=%.1f", bytes, O.wait);
+    r = clearAndRead(dev, queue, tex, first, px, &status, &code);
+    match = r ? -1 : isColour(px, pixels, first);
+    L("GPUBENCH_PURGEABLE phase=filled bytes=%llu write=%s read=%s", bytes, touchWord(r), match == 1 ? "ok" : match == 0 ? "mismatch" : "none");
+    if (r || match != 1) {
+        if (r) gpuError("fill", r, status, code);
+        else L("GPUBENCH_READBACK_FAIL what=purgeable (the clear colour was not read back)");
+        free(px);
+        hlDone(3);
+        return 3;
+    }
+    // Volatile: asked, then read. A refused call answers non-volatile (a BO a job still references is refused), so it is asked again.
+    for (tries = 0; tries < 50 && !gHlEnd; tries++) {
+        (void)[tex setPurgeableState:MTLPurgeableStateVolatile];
+        p = [tex setPurgeableState:MTLPurgeableStateVolatile];
+        if (p != MTLPurgeableStateNonVolatile) { marked = 1; break; }
+        usleep(100000);
+    }
+    L("GPUBENCH_PURGEABLE phase=marked bytes=%llu state=%s tries=%d", bytes, purgeWord(p), tries + 1);
+    if (!marked) {
+        L("GPUBENCH_ERROR kind=purgeable what=\"setPurgeableState never answered volatile\"");
+        free(px);
+        rc = gHlEnd ? 143 : 2;
+        hlDone(rc);
+        return rc;
+    }
+    t0 = now();
+    while (p == MTLPurgeableStateVolatile && !gHlEnd && now() - t0 < O.wait) {
+        usleep(1000000);
+        p = [tex setPurgeableState:MTLPurgeableStateVolatile];
+        polls++;
+    }
+    int emptied = p == MTLPurgeableStateEmpty;
+    L("GPUBENCH_PURGEABLE state=%s wait_s=%.1f polls=%ld", purgeWord(p), now() - t0, polls);
+    // Non-volatile again (after Empty that call answers the Empty it was), cleared to another colour, read back: the texture is
+    // still a texture whether XNU emptied it or not.
+    p = [tex setPurgeableState:MTLPurgeableStateNonVolatile];
+    r = clearAndRead(dev, queue, tex, again, px, &status, &code);
+    match = r ? -1 : isColour(px, pixels, again);
+    L("GPUBENCH_PURGEABLE refill=%s read=%s prev=%s", touchWord(r), match == 1 ? "ok" : match == 0 ? "mismatch" : "none", purgeWord(p));
+    if (r) gpuError("refill", r, status, code);
+    rc = (r || match != 1) ? 3 : emptied ? 0 : gHlEnd ? 143 : 4;
+    free(px);
+    hlDone(rc);
+    return rc;
+}
+
+// ---- the wired allocator (the shortage step)
+
+// M MiB of anonymous memory, a chunk at a time: mapped, locked (mlock: no privilege needed, mach_vm_wire wants root), then every
+// page is written once: the first touch of a locked page is the wiring fault the kernel's shortage note is taken on.
+static int wireMain(void)
+{
+    const size_t page = (size_t)getpagesize();
+    const unsigned long long chunkBytes = (unsigned long long)O.wireChunkMb << 20, maxBytes = (unsigned long long)O.wireMaxMb << 20;
+    void **blocks = NULL;
+    size_t *sizes = NULL;
+    long n = 0;
+    unsigned long long wired = 0;
+    int rc = 0;
+    L("GPUBENCH_WIRE_CONFIG max_bytes=%llu chunk_bytes=%llu page_bytes=%zu", maxBytes, chunkBytes, page);
+    while (!gHlEnd && wired < maxBytes) {
+        size_t want = (size_t)(maxBytes - wired < chunkBytes ? maxBytes - wired : chunkBytes);
+        void *a = mmap(NULL, want, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (a == MAP_FAILED) { L("GPUBENCH_WIRE_REFUSED step=%ld wired_bytes=%llu what=mmap errno=%d", n + 1, wired, errno); rc = 2; break; }
+        if (mlock(a, want)) {
+            L("GPUBENCH_WIRE_REFUSED step=%ld wired_bytes=%llu what=mlock errno=%d", n + 1, wired, errno);
+            munmap(a, want);
+            rc = 2;
+            break;
+        }
+        double t0 = now();
+        volatile uint8_t *p = (volatile uint8_t *)a;
+        for (size_t o = 0; o < want; o += page) {
+            p[o] = 1;
+            if (!(o & 0xffff) && gHlEnd) break;   // an end signal is answered between the pages, not after the chunk
+        }
+        void **nb = realloc(blocks, sizeof(void *) * (size_t)(n + 1));
+        size_t *ns = nb ? realloc(sizes, sizeof(size_t) * (size_t)(n + 1)) : NULL;
+        if (!nb || !ns) {   // no room for one more block: everything is given back here
+            L("GPUBENCH_WIRE_REFUSED step=%ld wired_bytes=%llu what=memory errno=%d", n + 1, wired, errno);
+            munmap(a, want);
+            for (long i = 0; i < n; i++) munmap(blocks[i], sizes[i]);
+            L("GPUBENCH_WIRE_RELEASE wired_bytes=%llu", wired);
+            free(nb);
+            free(ns ? ns : sizes);
+            hlDone(2);
+            return 2;
+        }
+        blocks = nb;
+        sizes = ns;
+        blocks[n] = a;
+        sizes[n] = want;
+        n++;
+        wired += want;
+        L("GPUBENCH_WIRE_STEP step=%ld wired_bytes=%llu ms=%.1f", n, wired, (now() - t0) * 1000.0);
+    }
+    L("GPUBENCH_WIRE_TOP wired_bytes=%llu blocks=%ld refused=%d", wired, n, rc != 0);
+    while (!gHlEnd && !rc) usleep(50000);   // held wired until an end signal
+    for (long i = n - 1; i >= 0; i--) munmap(blocks[i], sizes[i]);
+    L("GPUBENCH_WIRE_RELEASE wired_bytes=%llu", wired);
+    free(blocks);
+    free(sizes);
+    hlDone(rc);
+    return rc;
+}
+
 // ---------------------------------------------------------------------------------------------------------------- main
 
 int main(int argc, const char **argv)
@@ -1354,6 +1789,14 @@ int main(int argc, const char **argv)
             L("GPUBENCH_USAGE_ERROR %s", err);
             L("GPUBENCH_END rc=1");
             return 1;
+        }
+        if (O.mode == M_ALLOC || O.mode == M_PURGEABLE || O.mode == M_WIRE) {   // headless: AppKit never starts below
+            hlSignals();
+            id<MTLDevice> dev = O.mode == M_WIRE ? nil : MTLCreateSystemDefaultDevice();
+            hlStart(modeName(O.mode), dev, O.mode != M_WIRE);
+            if (O.mode == M_WIRE) return wireMain();
+            if (!dev) return 2;
+            return O.mode == M_ALLOC ? allocClimb(dev) : purgeableMain(dev);
         }
         long cap = (long)((O.seconds + O.warmup + 60) * 250) + 2000;
         gCap = cap;
