@@ -590,17 +590,18 @@ mode (or is not there yet) `off` waits on the slow retry. The daemon does not wa
 --auto 1` holds until the next apply. `--check` prints `backlight.piano-backlight-auto-requested=N wants M` (a `MISMATCH` counts in the
 exit status; `absent ... UNAVAILABLE` does not). Host test: `run-power-settings-host.sh` section 5 (a PianoBacklight stand-in file).
 
-**Screen lock behind a display-off power key (combined13).** With `PowerKeyShortPress=displayOff` the display goes off but only a
-locked session needs the password afterwards, which is the macOS user setting "require password immediately after sleep or screen
-saver begins": `com.apple.screensaver` `askForPassword` = 1 and `askForPasswordDelay` = 0 (seconds) in the console user's
-preferences. The daemon turns it on (the documented preferences: no TCC, SIP or profile change; run as
-`launchctl asuser UID sudo -u #UID defaults write ...`, read first, written only where they differ) at start, at every apply of the
-plist, when a user logs in after a start at the login window (a slow retry on the retry period, one `stat` of `/dev/console` per
-turn) and before the next display-off request if it was still pending. With `PowerKeyShortPress=sleep` the daemon neither reads nor
-writes the user's setting (it stays whatever the user chose). `piano-power-settings --check` prints `screen_lock_wanted`,
-`console_uid` and, when wanted, the two values (information only: not part of the exit status). Host test: `run-power-settings-host.sh`
-section 4 (a `defaults` stand-in). Not run on the tablet: whether the 27.3 lock screen honours the preference written this way is
-read with `sysadminctl -screenLock status` and a lid/power-key sleep with the display waking on the password prompt.
+**The Lock Screen setting is the owner's (2026-12-09, defaults audit row A35; host-tested, not run on the tablet).** With
+`PowerKeyShortPress=displayOff` the display goes off through `pmset displaysleepnow`; whether the session then asks for the password,
+and after how long, is the owner's setting in System Settings › Lock Screen ("require password after sleep or screen saver begins":
+`com.apple.screensaver` `askForPassword`, `askForPasswordDelay`). The daemon does not read or write it. Until 2026-12-09 it wrote
+`askForPassword = 1` and `askForPasswordDelay = 0` for the console user at every start, apply, login and key press while the key choice
+was displayOff (`launchctl asuser UID sudo -u #UID defaults write`), which put "immediately" back over the owner's own choice (for
+example "after 5 minutes") at the next boot. The pane always said "Locking follows Lock Screen settings", and its button opens that pane.
+A tablet updated from an earlier layer keeps the values the old daemon wrote last: they are ordinary preferences now, and the owner
+changes them once in System Settings if they are not what they want. `piano-power-settings --check` prints `console_uid` and no
+`screen_lock` line any more. Host test: `run-power-settings-host.sh` section 2 (the installed build carries neither `/usr/bin/defaults`
+nor the domain nor its two keys) and section 4 (a start, a login, four applies and a key press with uid 501 logged in and the key on
+displayOff: pmset alone, no Lock Screen line in the daemon's log).
 
 **The pane is fat arm64e+arm64, the app is staged (combined13).** On the tablet, System Settings refused the arm64-only
 `PianoTablet.prefPane` (`legacyLoader-arm64`: `dlopen(...PianoTablet) ... incompatible architecture (have 'arm64', need 'arm64e')`).
