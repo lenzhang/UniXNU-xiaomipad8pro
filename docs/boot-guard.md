@@ -169,8 +169,10 @@ system register reads per IPI and per idle entry.
 ```
 piano-boot-guard: CPU 5 took no interrupt across 2 ticks (a nop IPI each): hung; no more pings, PSCI reset into ABL fastboot
 piano-boot-guard: dump: CPU 5 hung (no interrupt across 2 ticks), uptime 30312 ms, 8 CPUs, kernel slide 0x1a2b4000 (pc - slide = the unslid address)
-piano-boot-guard: dump: cpu 5 HUNG: proc-state 4 flags 0x3000 sigp 0x0 irq_ex 1234 quiet 2 ticks ipi_cnt 3 nops_sent 2 armcpu sgi 3 timer 9000 | last sgi #3 20102 ms ago pc 0xfffffff0071234a8 cpsr 0x604003c5 daif DAIF mode 0x5 thread 0xfffffe2a1b0c3000 (idle thread) pmr 0xf8 rpr 0x80 igrpen1 1 | idle IN level 1 psci 0x40000001 entry 20099 ms ago exit 20103 ms ago entries 812
-piano-boot-guard: dump: cpu 0 self: ...   (one line per CPU, the same fields; "up", "self" or "not up")
+piano-boot-guard: dump: cpu 5 HUNG: proc-state 4 flags 0x3000 sigp 0x0 irq_ex 1234 quiet 2 ticks ipi_cnt 3 nops_sent 2 armcpu sgi 3 timer 9000
+piano-boot-guard: dump: cpu 5 HUNG: last sgi #3 20102 ms ago pc 0xfffffff0071234a8 cpsr 0x604003c5 daif DAIF mode 0x5 thread 0xfffffe2a1b0c3000 (idle thread)
+piano-boot-guard: dump: cpu 5 HUNG: pmr 0xf8 rpr 0x80 igrpen1 1 | idle IN level 1 psci 0x40000001 entry 20099 ms ago exit 20103 ms ago entries 812
+piano-boot-guard: dump: cpu 0 self: ...   (three lines per CPU, the same fields; "up", "self" or "not up")
 piano-boot-guard: dump: gate: level 0 of 1, in force n (the gate is still waiting: WFI only), 29 checks, 1 up in a row, armed at 412 ms, now 30310 ms
 piano-boot-guard: dump: ipi_sent 52 ipi_taken 50 (ArmCpu, machdep.armcpu_timer_stats), guard nops sent 12 in 3 ticks
 piano-boot-guard: dump: spmi lock held by tag 0x48414c54 "HALT" depth 1 thread 0xfffffe2a1b0c3000 (cpu 5), the same hold as at the tick before (held since at least then); takes 100 contended 4 taken_over 0 hold_max 33 us wait_max 1881 us
@@ -189,8 +191,8 @@ ArmCpu's counts (the two numbers `machdep.armcpu_timer_stats` prints), the per-C
 **Where it lands.** Every line goes through `printf`, and `console_write` copies each string into the pstore RAM mailbox (k27
 0055: the cvp ring at 0x9cb00000, stored 11 times, which survives the PSCI reset) before any serial output, so a park with no
 console capture still answers: read the mailbox from the maintenance image (`tooling/w49-ultimate-installer/read-xnu-mailbox`) and
-grep `piano-boot-guard: dump:`. The block is about 4 KiB for 8 CPUs (a CPU line is about 400 bytes). A guard reset console (or the mailbox) is checked with
-`grep -c 'piano-boot-guard: dump: ' console.txt`: the head, one line per CPU, the gate, ipi, spmi and end lines (13 for 8 CPUs).
+grep `piano-boot-guard: dump:`. The block is about 4 KiB for 8 CPUs (three lines per CPU, each under 200 characters: the kernel console drops whatever one printf writes past 255 characters, osfmk/console/serial_general.c SERIAL_CONS_BUF_SIZE). A guard reset console (or the mailbox) is checked with
+`grep -c 'piano-boot-guard: dump: ' console.txt`: the head, three lines per CPU, the gate, ipi, spmi and end lines (29 for 8 CPUs).
 
 **Reading it** (against REA-k2-stuckcpu-r5u9w.md's ranking):
 
