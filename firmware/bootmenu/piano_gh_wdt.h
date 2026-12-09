@@ -7,9 +7,11 @@
 // non-XNU handoff and restore the restart reason, so a later unrelated reset
 // does not park the tablet in fastboot.
 //
-// The state lives in the hypervisor, which restarts on reset: nothing persists
-// into ABL or Android (unlike PMIC S2_CTL2). UEFI runs as the same EL1 guest
-// XNU does, so the FD drives it with the same SMCCC calls.
+// The watchdog state lives in the hypervisor, which restarts on reset. The
+// one-shot stage byte therefore lives in PMIC SDAM instead: the next FD reads
+// and logs it before clearing it and stamping its own AfterConsole stage.
+// UEFI runs as the same EL1 guest XNU does, so the FD drives the watchdog with
+// the same SMCCC calls.
 #ifndef PIANO_GH_WDT_H
 #define PIANO_GH_WDT_H
 
@@ -28,6 +30,11 @@
 #define GH_RESTART_CELL       0x48u
 #define GH_RESTART_BOOTLOADER 2u
 #define GH_RESTART_NORMAL     0u
+
+/* Retained pre-XNU progress: SID 0 SDAM 0x7100 byte 0x71. Zero or one of our
+ * stage codes may be replaced; any other non-zero byte is foreign and is never
+ * written. The next FD logs the old byte before clearing it and stamping 0x01. */
+#define GH_STAGE_CELL         0x71u
 
 /* SPMI arbiter raw channels, the same map as piano_fw_halt.h and PianoBootFlag.c. */
 #define GH_SPMI_CORE ((uintptr_t)0x0c400000)
@@ -136,6 +143,50 @@ static inline int PianoGhWrite8 (int Apid, uint8_t Offset, uint8_t Val)
     return PianoGhPoll (Ch);
 }
 
+static inline int PianoGhWdtStageKnown (uint8_t Stage)
+{
+    return Stage == 0x00u || Stage == 0x01u ||
+           (Stage >= 0x10u && Stage <= 0x13u) ||
+           (Stage >= 0x21u && Stage <= 0x27u) || Stage == 0x30u;
+}
+
+/* Read the previous boot's retained evidence without changing any cell. The
+ * caller logs these values, then calls PianoGhWdtClearStage (*Stage) before its
+ * first new stamp. 0xff marks a value that could not be read. */
+static inline int PianoGhWdtReadPrevious (uint8_t *Stage, uint8_t *Site,
+                                          uint8_t *Reason, uint8_t *Guard)
+{
+    if (Stage == 0 || Site == 0 || Reason == 0 || Guard == 0) {
+        return -1;
+    }
+    *Stage = *Site = *Reason = *Guard = 0xffu;
+    int apid = PianoGhFindSdam ();
+    if (apid < 0) {
+        return -1;
+    }
+    if (PianoGhRead8 (apid, GH_STAGE_CELL, Stage) != 0 ||
+        PianoGhRead8 (apid, 0x70u, Site) != 0 ||
+        PianoGhRead8 (apid, GH_RESTART_CELL, Reason) != 0 ||
+        PianoGhRead8 (apid, 0x4au, Guard) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+/* Clear only a value the reader actually returned. In particular, a foreign
+ * non-zero stage byte is left untouched and suppresses all later stage writes. */
+static inline int PianoGhWdtClearStage (uint8_t Old)
+{
+    if (!PianoGhWdtStageKnown (Old)) {
+        return -1;
+    }
+    if (Old == 0) {
+        return 0;
+    }
+    int apid = PianoGhFindSdam ();
+    return PianoGhWrite8 (apid, GH_STAGE_CELL, 0);
+}
+
 /* RMW the restart reason: bit 0 kept, bits 1-7 set, read-back verified. */
 static inline int PianoGhSetRestartReason (uint8_t Reason)
 {
@@ -175,6 +226,28 @@ static inline int PianoGhWdtArm (void)
         return 0;
     }
     return 1;
+}
+
+/* Stamp a one-shot pre-XNU stage. Read first so a foreign owner of the shared
+ * SDAM cell is never overwritten; an unrecognised old byte disables stamping. */
+static inline int PianoGhWdtStage (uint8_t Stage)
+{
+    if (Stage == 0 || !PianoGhWdtStageKnown (Stage)) {
+        return -1;
+    }
+    int apid = PianoGhFindSdam ();
+    if (apid < 0) {
+        return -1;
+    }
+    uint8_t old;
+    if (PianoGhRead8 (apid, GH_STAGE_CELL, &old) != 0 ||
+        !PianoGhWdtStageKnown (old)) {
+        return -1;
+    }
+    if (old == Stage) {
+        return 0;
+    }
+    return PianoGhWrite8 (apid, GH_STAGE_CELL, Stage);
 }
 
 /* Ping at a progress point. Harmless while the watchdog is unarmed (the guard

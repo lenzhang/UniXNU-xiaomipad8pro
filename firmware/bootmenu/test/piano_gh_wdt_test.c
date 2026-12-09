@@ -8,7 +8,10 @@
  * kept) so a later reset does not land in fastboot; the XNU handoff keeps the
  * guard armed exactly when the merged boot args carry piano-boot-guard or
  * piano-reset-after; the SDAM walk prefers the EE 0 APID; failed raw writes are
- * detected (read-back verified) without breaking the arm.
+ * detected (read-back verified) without breaking the arm. The retained-stage
+ * tests prove that the previous boot is read before its clear and the first new
+ * stamp, every stage write is preceded by a read, a foreign non-zero byte is
+ * never written, and the reader clears a known stage it returned.
  */
 #include "../piano_gh_wdt.h"
 
@@ -36,6 +39,15 @@ static int last_write_apid = -1;
 static int readback_stale = 0;
 static int obs_error = 0;
 static int chn_error = 0;
+
+enum { MAX_SPMI_OPS = 64 };
+static uint8_t read_offsets[MAX_SPMI_OPS];
+static uint8_t write_offsets[MAX_SPMI_OPS];
+static unsigned read_count;
+static unsigned write_count;
+static unsigned stage_write_without_read;
+static unsigned foreign_stage_writes;
+static int stage_read_pending;
 
 /* The four arbiter regions map onto the fake arrays by (addr - base) / 4. */
 static uint32_t *fake_slot(uintptr_t addr)
@@ -83,6 +95,11 @@ void PianoGhWdtHostWrite(uintptr_t Addr, uint32_t Val)
         /* read command: channel[0] of the observer window */
         unsigned offset = (Val >> 4) & 0xffu;
         unsigned apid = (unsigned)((Addr - GH_SPMI_OBSV) / 0x20u);
+        if (read_count < MAX_SPMI_OPS)
+            read_offsets[read_count] = (uint8_t)offset;
+        ++read_count;
+        if (offset == GH_STAGE_CELL)
+            stage_read_pending = 1;
         fake_obs[apid * 8 + 2] = 1u | (obs_error ? 8u : 0u);
         fake_obs[apid * 8 + 6] = readback_stale ? sdam[offset] + 1u : sdam[offset];
     } else if (Addr >= GH_SPMI_CHNL && (Addr - GH_SPMI_CHNL) % 0x1000u == 0x10u) {
@@ -93,6 +110,16 @@ void PianoGhWdtHostWrite(uintptr_t Addr, uint32_t Val)
         /* write command: apply the byte and mark channel[2] done */
         unsigned offset = (Val >> 4) & 0xffu;
         unsigned apid = (unsigned)((Addr - GH_SPMI_CHNL) / 0x1000u);
+        if (write_count < MAX_SPMI_OPS)
+            write_offsets[write_count] = (uint8_t)offset;
+        ++write_count;
+        if (offset == GH_STAGE_CELL) {
+            if (!stage_read_pending)
+                ++stage_write_without_read;
+            if (!PianoGhWdtStageKnown (sdam[offset]))
+                ++foreign_stage_writes;
+            stage_read_pending = 0;
+        }
         last_write_apid = (int)apid;
         if (!chn_error)
             sdam[offset] = (uint8_t)fake_chn[apid * 0x1000 / 4 + 4];
@@ -116,6 +143,13 @@ static void reset_fake(void)
     readback_stale = 0;
     obs_error = 0;
     chn_error = 0;
+    memset(read_offsets, 0, sizeof(read_offsets));
+    memset(write_offsets, 0, sizeof(write_offsets));
+    read_count = 0;
+    write_count = 0;
+    stage_write_without_read = 0;
+    foreign_stage_writes = 0;
+    stage_read_pending = 0;
     /* A live arbiter: version 7, three mappings, PPID 0x71 at APID 1 (not EE 0)
      * and APID 2 (EE 0); an unrelated PPID at APID 0. */
     fake_core[0] = 7u << 28;
@@ -234,6 +268,64 @@ int main(void)
         PianoGhWdtDisarm();
     check(sdam[0x48] == 0x01, "the XNU path without a guard arg restores the reason");
     check(call_is(0, (int64_t)GH_WDT_CONTROL, 2, 0), "the XNU path without a guard arg disarms");
+
+    /* 11. clean previous boot: all four bytes are read before the first stamp. */
+    uint8_t prev_stage, prev_site, prev_reason, prev_guard;
+    reset_fake();
+    sdam[0x70] = 0xb1;
+    sdam[0x48] = 0x04;
+    sdam[0x4a] = 0x51;
+    check(PianoGhWdtReadPrevious(&prev_stage, &prev_site, &prev_reason, &prev_guard) == 0 &&
+          prev_stage == 0x00 && prev_site == 0xb1 && prev_reason == 0x04 && prev_guard == 0x51,
+          "the previous-boot reader returns stage, site, reason and guard from a clean stage cell");
+    check(read_count == 4 && read_offsets[0] == 0x71 && read_offsets[1] == 0x70 &&
+          read_offsets[2] == 0x48 && read_offsets[3] == 0x4a && write_count == 0,
+          "the previous-boot reader only reads, in stage/site/reason/guard order");
+    check(PianoGhWdtClearStage(prev_stage) == 0 && write_count == 0,
+          "clearing an already-clean stage cell needs no write");
+    check(PianoGhWdtStage(0x01) == 0 && sdam[0x71] == 0x01 &&
+          read_count == 5 && write_count == 1 && write_offsets[0] == 0x71 &&
+          stage_write_without_read == 0,
+          "the first new stamp re-reads the clean cell before writing 0x01");
+
+    /* 12. a known previous stage is logged by the caller, cleared, then replaced. */
+    reset_fake();
+    sdam[0x71] = 0x30;
+    sdam[0x70] = 0xba;
+    check(PianoGhWdtReadPrevious(&prev_stage, &prev_site, &prev_reason, &prev_guard) == 0 &&
+          prev_stage == 0x30 && prev_site == 0xba,
+          "the reader returns the previous boot's 0x30 XNU-jump stage");
+    check(PianoGhWdtClearStage(prev_stage) == 0 && sdam[0x71] == 0x00 &&
+          read_count == 4 && write_count == 1 && write_offsets[0] == 0x71,
+          "the reader clears the known stage it read, after all four evidence reads");
+    check(PianoGhWdtStage(0x01) == 0 && sdam[0x71] == 0x01 &&
+          read_count == 5 && write_count == 2 && stage_write_without_read == 0,
+          "read, clear, re-read and first stamp preserve read-before-write order");
+    check(sdam[0x70] == 0xba, "stage read and clear leave the firmware halt-site cell untouched");
+
+    /* 13. foreign contents and invalid stage codes are strictly read-only. */
+    reset_fake();
+    sdam[0x71] = 0xa5;
+    check(PianoGhWdtReadPrevious(&prev_stage, &prev_site, &prev_reason, &prev_guard) == 0 &&
+          prev_stage == 0xa5, "a foreign non-zero stage byte is still read for the log");
+    check(PianoGhWdtClearStage(prev_stage) == -1 && PianoGhWdtStage(0x01) == -1 &&
+          PianoGhWdtStage(0x02) == -1 && sdam[0x71] == 0xa5 && write_count == 0 &&
+          foreign_stage_writes == 0,
+          "neither the reader nor a stamp writes a foreign or invalid stage byte");
+
+    /* 14. every allocated stage code round-trips through the guarded writer. */
+    static const uint8_t stage_codes[] = {
+        0x01, 0x10, 0x11, 0x12, 0x13,
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x30
+    };
+    int all_stages_ok = 1;
+    for (unsigned i = 0; i < sizeof(stage_codes); ++i) {
+        reset_fake();
+        if (PianoGhWdtStage(stage_codes[i]) != 0 || sdam[0x71] != stage_codes[i] ||
+            stage_write_without_read != 0 || foreign_stage_writes != 0)
+            all_stages_ok = 0;
+    }
+    check(all_stages_ok, "all 13 allocated stage codes write only after a clean-cell read");
 
     printf("%s: fake-HVC/fake-SPMI guard harness, %d failures\n",
            checks_failed ? "FAIL" : "PASS", checks_failed);
