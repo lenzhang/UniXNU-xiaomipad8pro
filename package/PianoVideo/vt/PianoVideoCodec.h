@@ -46,10 +46,10 @@ inline uint32_t hevcMaxLevel(bool wide, bool hevcL61 = false) {
   if (!wide) return kHevcMaxLevel;
   return hevcL61 ? session::kWideHevcLevelMax : session::kWideHevcLevel;
 }
-// What VT is told (VTMaxDecodeLevel / VTMaxPlaybackLevel, the level times ten): the wide envelope advertises 6.0, the
-// level of an 8K30 picture; admission itself runs to session::kWideAvcLevel (6.2). HEVC keeps its two levels.
-constexpr uint32_t kAvcAdvertisedWideLevel = 60;
-inline uint32_t avcMaxLevel(bool wide) { return wide ? kAvcAdvertisedWideLevel : session::kAvcLevel; }
+// What VT is told (VTMaxDecodeLevel / VTMaxPlaybackLevel, the level times ten) is the ceiling of the admission table below,
+// never a second constant: the wide envelope's is session::kWideAvcLevel (6.2), the narrow one's session::kAvcLevel (4.2).
+// avcWide and avcHevcAdmission read the same two levels. HEVC's are hevcMaxLevel's.
+inline uint32_t avcMaxLevel(bool wide) { return wide ? session::kWideAvcLevel : session::kAvcLevel; }
 // H.264 Table A-1 for the wide levels: MaxFS (macroblocks a frame) and MaxDpbMbs. 6.0, 6.1 and 6.2 (MaxMBPS
 // 4,177,920 / 8,355,840 / 16,711,680: an 8K picture at 30 / 60 / 120 fps) share MaxFS 139,264 and MaxDpbMbs 696,320.
 inline uint32_t avcMaxFs(uint32_t level) {
@@ -185,7 +185,7 @@ inline Admission avcHevcAdmission(const Config &c, bool wide, Rate &rate, bool h
       return Admission::Timing;
     }
   }
-  const uint32_t maxLevel = hevc ? hevcMaxLevel(wide, hevcL61) : session::kWideAvcLevel;
+  const uint32_t maxLevel = hevc ? hevcMaxLevel(wide, hevcL61) : avcMaxLevel(wide);
   const bool highLevel = hevc && s.level > session::kWideHevcLevel && s.level <= maxLevel;
   if (!highLevel && rate.exceeds(1, 60)) return Admission::RateLimit;
   if (s.level > maxLevel) return Admission::Level;

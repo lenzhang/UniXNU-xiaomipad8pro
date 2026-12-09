@@ -178,8 +178,27 @@ void boundaryAdmit() {
     CHECK(decision(formatMessage(cc("vp09"), Width, CodedHeight, kVp9VpcC, sizeof kVp9VpcC), "vp9-native-envelope"));
   });
   GROUP("ADVERTISED", {
-    // What VT is told: AVC 6.0 (an 8K30 picture is a 6.0 picture), HEVC keeps its two levels.
-    CHECK(codec::avcMaxLevel(true) == 60 && codec::avcMaxLevel(false) == 42);
+    // What VT is told (VTMaxDecodeLevel / VTMaxPlaybackLevel, the level times ten; the wire pins are vt_contract_host and
+    // vt_cancel_host) is the admission table's own ceiling, one constant for both: AVC 6.2, HEVC keeps its two levels.
+    CHECK(codec::avcMaxLevel(true) == 62 && codec::avcMaxLevel(false) == 42);
+    CHECK(codec::avcMaxLevel(true) == session::kWideAvcLevel && codec::avcMaxLevel(false) == session::kAvcLevel);
+    // The highest level row the admission table admits is the advertised one, and the table has no row above it.
+    uint32_t top = 0;
+    for (uint32_t level = 255; level && !top; --level) if (codec::avcMaxFs(level) || codec::avcMaxDpbMbs(level)) top = level;
+    CHECK(top == codec::avcMaxLevel(true));
+    CHECK(codec::avcMaxFs(top) == 139264 && codec::avcMaxDpbMbs(top) == 696320);
+    CHECK(!codec::avcMaxFs(top + 1) && !codec::avcMaxDpbMbs(top + 1));
+    // A stream at the advertised level is admitted through dsta; one above it is not even AVC syntax (avc::kEightK).
+    const avcfixture::Stream atTop(Width, Height, 62, 1, 1, 66, 0, 60, 1), over(Width, Height, 63, 1, 1, 66, 0, 60, 1);
+    codec::Config cfg;
+    CHECK(codec::parseAvc(atTop.avcc.data(), uint32_t(atTop.avcc.size()), cfg, true) && cfg.s.level == top);
+    CHECK(codec::avcWide(cfg.s) && codec::nativeAdmitted(cfg, true));
+    CHECK(decision(formatMessage(cc("avc1"), Width, Height, atTop.avcc.data(), uint32_t(atTop.avcc.size())), "accept"));
+    CHECK(!codec::parseAvc(over.avcc.data(), uint32_t(over.avcc.size()), cfg, true));
+    // The 8K clip is level 6.1: not above what VT is told, so it reaches this driver, and its SPS is admitted.
+    codec::Config clip;
+    CHECK(codec::parseAvc(kAvcC, kAvcCBytes, clip, true) && clip.s.level == 61);
+    CHECK(clip.s.level <= codec::avcMaxLevel(true) && codec::nativeAdmitted(clip, true));
   });
 }
 

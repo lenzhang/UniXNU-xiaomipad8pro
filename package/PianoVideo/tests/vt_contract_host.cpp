@@ -425,7 +425,7 @@ static void capabilitiesTests(bool wide,bool hevcL61=false){
     const auto per=view.key(cap,"VTPerProfileSupport");
     for(const char *profile:hevc?std::vector<const char *>{"1","2"}:std::vector<const char *>{"66","77","100"}){
       const auto support=view.key(per,profile);CHECK(bytes[view.offset(view.key(support,"VTIsHardwareAccelerated"))]==9);
-      const int level=hevc?(wide?(hevcL61?183:153):120):(wide?60:42);   // AVC advertises 6.0 with the 8K envelope
+      const int level=hevc?(wide?(hevcL61?183:153):120):(wide?62:42);   // AVC advertises its admission ceiling, 6.2, with the 8K envelope
       CHECK(view.integer(view.key(support,"VTMaxDecodeLevel"))==level);
       CHECK(view.integer(view.key(support,"VTMaxPlaybackLevel"))==level);
     }
