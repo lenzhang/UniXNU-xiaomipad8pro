@@ -135,7 +135,8 @@ class Patch(unittest.TestCase):
         return out
 
     def test_one_cpu_is_three_lines_and_no_line_carries_the_whole_record(self):
-        # the one-line form was 383 characters on a hung boot and the kernel's printf keeps 255 of one line
+        # the one-line form ran past the 255 characters the kernel's printf keeps of one line on a hung boot (383 with that
+        # CPU's captured values)
         lines = self.per_cpu_formats()
         self.assertEqual(len(lines), 3)
         words = ('proc-state', 'last sgi #', 'idle %s level')   # the counts, the last IPI, the GIC state with the idle entry
