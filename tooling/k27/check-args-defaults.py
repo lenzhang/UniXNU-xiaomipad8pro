@@ -15,10 +15,10 @@ the CI gate for that: tooling/k27/args-governed-defaults.txt carries one row per
   in the ADT - and the row pins the derivation site), with the READER (the file of the parse site or the
   initializer) and NEEDLE, a regex that must match at exactly ONE place in the reader file and whose
   FIRST GROUP is the default: a numeric (decimal or hex) or string literal, or an identifier
-  the checker resolves one hop (`#define ID n` / `constexpr ... ID = n` / `enum { ... ID = n ... }`) and
-  compares against the installed value (numerically when both sides parse as integers). Class A and V
-  rows must additionally carry the argument's name literal within WINDOW lines of the needle's match;
-  E/P rows pin values at initializers and preset tables, so only their needle must hold;
+  the checker resolves one hop (`#define ID n` / `constexpr ... ID = n` / `enum { ... ID = n ... }`) - captured
+  whole, never the start of a longer name - and compares against the installed value (numerically when both sides parse as integers). Class A and V
+  rows must additionally carry the argument's name literal within WINDOW non-blank lines of the needle's
+  match; E/P rows pin values at initializers and preset tables, so only their needle must hold;
 - a V row with value "-" is a SITE-PIN row: the derived value is computed (the store window's LBA) or is
   a property name; only the needle must match;
 - other rows (B/C/D/X: the token stays on the line) carry reader "-" and are not checked here.
@@ -31,14 +31,17 @@ The needle sits AT the default: the PE_parse_boot_argn fallback argument, the fi
 reader call - so the row names its reader by text, never by line: a reader that only moves (lines added
 or removed above it) needs no row change, while one whose text changes, or that is removed, fails here,
 not on the tablet. Where one file reads a token at several sites the needle carries the text that
-identifies its site. The builders consume classes and matching values in the same file: build-k273-esp.py --drop-args-file.
+identifies its site. The name-literal window counts non-blank lines, so blank lines added anywhere - above
+a reader, or between a default and the line naming its argument - change no verdict. The builders consume
+classes and matching values in the same file: build-k273-esp.py --drop-args-file.
 
 A row may still name a line (`reader:line`): it is checked as every row was before 2026-12-09, by the
-first match within WINDOW lines of that one. Only archived revisions carry such rows (prove-args-defaults.py
---base reads the governed file of the installed line's revision); the checked-in file has none, and
-tooling/k27/test-args-defaults-bytext.py holds it to that.
+first match within WINDOW lines of that one and with the name literal in a window of raw lines. Only
+archived revisions carry such rows (prove-args-defaults.py --base reads the governed file of the installed
+line's revision); the checked-in file has none, and tooling/k27/test-args-defaults-bytext.py holds it to that.
 """
 import argparse
+from bisect import bisect_left
 from functools import lru_cache
 import re
 import sys
@@ -46,7 +49,7 @@ import tempfile
 from pathlib import Path
 
 GOVERNED = Path(__file__).resolve().parents[1] / 'k27/args-governed-defaults.txt'
-WINDOW = 8              # lines around the needle's match (a line-numbered row: around its line) searched for an A/V row's name literal
+WINDOW = 8              # non-blank lines around a needle's match (a line-numbered row: raw lines around its line) searched for an A/V row's name literal
 IDENT = r'[A-Za-z_][A-Za-z0-9_]*'
 
 
@@ -93,15 +96,20 @@ def as_int(text):
 
 
 @lru_cache(maxsize=None)
+def definition(ident):
+    """The pattern whose group 1 or 2 is the number IDENT denotes: a #define, a constexpr/= initializer or an enum entry."""
+    return re.compile(rf'^\s*(?:#\s*define\s+{ident}\s+(\d+|0[xX][0-9a-fA-F]+)|(?:constexpr[^=]*|static\s+const[^=]*|int(?:32_t|64_t)?\s+)?{ident}\s*=\s*(\d+|0[xX][0-9a-fA-F]+)\s*[,;])', re.M)
+
+
+@lru_cache(maxsize=None)
 def resolve_ident(repo, ident):
-    """The integer an identifier denotes, one hop: #define, constexpr/=, or an enum entry."""
-    pat = re.compile(rf'^\s*(?:#\s*define\s+{ident}\s+(\d+|0[xX][0-9a-fA-F]+)|(?:constexpr[^=]*|static\s+const[^=]*|int(?:32_t|64_t)?\s+)?{ident}\s*=\s*(\d+|0[xX][0-9a-fA-F]+)\s*[,;])', re.M)
+    """The integer an identifier denotes, one hop, and the file it is defined in."""
     header = repo / 'package/include/PianoDriverDefaults.h'
     paths = [header] if ident.startswith('kDefault') and ident.endswith('Level') and header.is_file() else sorted(repo.rglob('*'))
     for path in paths:
         if path.suffix not in ('.h', '.hpp', '.c', '.cpp'):
             continue
-        m = pat.search(path.read_text(errors='replace'))
+        m = definition(ident).search(path.read_text(errors='replace'))
         if m:
             return int(m.group(1) or m.group(2), 0), path
     return None, None
@@ -112,6 +120,13 @@ def locate(text, needle):
     return [(text[:m.start()].count('\n') + 1, m) for m in re.finditer(needle, text)]
 
 
+def context(lines, at):
+    """The text of the WINDOW non-blank lines above and below 1-based line AT: blank lines carry nothing to find."""
+    code = [index for index, line in enumerate(lines) if line.strip()]
+    pos = bisect_left(code, at - 1)
+    return '\n'.join(lines[index] for index in code[max(0, pos - WINDOW):pos + WINDOW + 1])
+
+
 def check_row(repo, n, name, cls, value, reader, needle):
     path_text = reader.split(':')
     path = repo / path_text[0]
@@ -119,16 +134,18 @@ def check_row(repo, n, name, cls, value, reader, needle):
         return f'{GOVERNED.name}:{n}: {name}: reader {reader} does not exist'
     at = int(path_text[1]) if len(path_text) > 1 and path_text[1].isdigit() else 0
     lines = path.read_text(errors='replace').splitlines()
+    flat = '\n'.join(lines)
     if at:
         # A line-numbered row (a revision archived before readers were located by text): the first match in the window.
         lo, hi = max(0, at - 1 - WINDOW), min(len(lines), at + WINDOW)
         window_text = '\n'.join(lines[lo:hi])
-        m = re.search(needle, window_text)
+        m, searched = re.search(needle, window_text), window_text
+        near = f'{WINDOW} lines of {reader}'
         if not m:
             return (f'{GOVERNED.name}:{n}: {name}: needle {needle!r} does not match near {reader} '
                     '(the compiled default moved: update the row, or the default is wrong)')
     else:
-        hits = locate('\n'.join(lines), needle)
+        hits = locate(flat, needle)
         if not hits:
             return (f'{GOVERNED.name}:{n}: {name}: needle {needle!r} does not match in {reader} '
                     '(the reader changed or was removed: update the row, or the default is wrong)')
@@ -136,9 +153,10 @@ def check_row(repo, n, name, cls, value, reader, needle):
             return (f'{GOVERNED.name}:{n}: {name}: needle {needle!r} matches {len(hits)} places in {reader} '
                     f'(lines {", ".join(str(line) for line, _ in hits)}): add the text that identifies this reader')
         at, m = hits[0]
-        window_text = '\n'.join(lines[max(0, at - 1 - WINDOW):min(len(lines), at + WINDOW)])
+        window_text, searched = context(lines, at), flat
+        near = f'{WINDOW} non-blank lines of the needle\'s match in {path_text[0]}'
     if at and cls in ('A', 'V') and not re.search(rf'["\']?{re.escape(name)}["\']?', window_text):
-        return f'{GOVERNED.name}:{n}: {name}: no "{name}" literal within {WINDOW} lines of {reader}'
+        return f'{GOVERNED.name}:{n}: {name}: no "{name}" literal within {near}'
     if value == '-':
         return None   # a site-pin row: the default is symbolic (e.g. kGapDefault = kGapAll); the inventory carries the chain
     got = m.group(1)
@@ -147,6 +165,9 @@ def check_row(repo, n, name, cls, value, reader, needle):
     elif got == 'false':
         got = '0'
     if re.fullmatch(IDENT, got) and as_int(value) is not None:
+        if re.match(r'\w', searched[m.end(1):m.end(1) + 1]):   # kDefaultX captured out of kDefaultX2 is another default
+            return (f'{GOVERNED.name}:{n}: {name}: needle default {got!r} is only the start of the reader\'s identifier '
+                    f'{searched[m.start(1):m.end(1) + 1]!r}: the row must capture the whole identifier')
         resolved, where = resolve_ident(repo, got)
         if resolved is None:
             return f'{GOVERNED.name}:{n}: {name}: needle default {got!r} not resolvable to a number'
@@ -174,6 +195,8 @@ SOURCE = (
     'PE_parse_boot_arg_str("data-store-part", part, sizeof part); strlcpy(part, "macos_data", sizeof part);\n'  # line 10: derived
     'l.flag = piano_audio_boot_enabled(PE_boot_args(), "piano-flag", true);\n'  # line 11
     'uint32_t orphan = kMissing;   // piano-gone\n'                              # line 12: an identifier nothing defines
+    '// piano-pair: the argument whose default stands below\n' + '\n' * 12 + 'uint32_t paired = 1;\n'
+    '// piano-far\n' + ''.join(f'int filler{index} = 0;\n' for index in range(9)) + 'uint32_t alone = 1;\n'
 )
 
 
@@ -214,7 +237,12 @@ def self_test():
         assert 'compiled default 1' in one('piano-x', 'A', '2', 'drv.cpp', r'"piano-x", &v, sizeof v\) \? v : (\d+)')
         assert 'compiled default 243' in one('piano-gain', 'A', '9', 'drv.cpp', r'gain = bootArg\("piano-gain", (kFallback)\)')
         ghost = one('piano-ghost', 'A', '0x9cb00000', 'drv.cpp', r'pick\("piano-b", (kBase)\)')
-        assert ghost and 'no "piano-ghost" literal within 8 lines' in ghost, ghost    # an A row's name literal must be near
+        assert ghost and 'no "piano-ghost" literal within 8 non-blank lines' in ghost, ghost   # an A row names its argument
+        assert verdict(r'piano-pair|A|1|drv.cpp|paired = (1);|') is None     # twelve blank lines between the name and the default
+        far = verdict(r'piano-far|A|1|drv.cpp|alone = (1);|')
+        assert far and 'no "piano-far" literal within 8 non-blank lines' in far, far   # nine code lines is too far
+        cut = verdict(r'piano-gone|A|5|drv.cpp|orphan = (kMiss)|')
+        assert cut and "is only the start of the reader's identifier 'kMissi'" in cut, cut   # a capture must be whole
         gone = verdict(r'piano-gone|A|5|drv.cpp|orphan = (kMissing);|')
         assert gone and "'kMissing' not resolvable to a number" in gone, gone
         x_needle = r'"piano-x", &v, sizeof v\) \? v : (\d+)'
