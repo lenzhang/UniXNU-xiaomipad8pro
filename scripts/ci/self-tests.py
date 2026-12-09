@@ -44,9 +44,11 @@ VIDEO_HOST_TESTS = 'package/PianoVideo/tests/run-bringup-host.sh'
 CAMERA_HOST_TESTS = 'package/PianoCamera/tests/run-camera-host.sh'
 DEBUG_MARKER_HOST_TEST = 'tooling/metal/nam-ssbo-range/host/debugmarker/test-debug-marker-host.py'
 REFLECTION_HOST_TEST = 'tooling/metal/nam-ssbo-range/host/reflection/test-reflection-rate-map-host.sh'
+IMAGEBLOCK_HOST_TEST = 'tooling/metal/nam-ssbo-range/host/imageblock/test-compute-imageblock-host.py'
+IMAGEBLOCK_TRANSLATOR_TEST = 'tooling/metal/nam-ssbo-range/host/imageblock/test-imageblock-translator-host.sh'
 PARALLEL_SHELL_SUITES = {CHARGE_HOST_TESTS, VIDEO_HOST_TESTS, CAMERA_HOST_TESTS}
-# This guard resolves its optional local input and reports a runtime SKIP when it is absent.
-RUNTIME_SKIP_TESTS = {REFLECTION_HOST_TEST}
+# These guards resolve their optional local input and report a runtime SKIP when it is absent.
+RUNTIME_SKIP_TESTS = {REFLECTION_HOST_TEST, IMAGEBLOCK_TRANSLATOR_TEST}
 # Approximate wall times from macos-26 CI (run 47739358377: four workers, the heaviest suites four at a time). Unmeasured
 # suites count as one second and keep discovery order. test_pad_install.py had not finished there after 727 s when the job
 # was cancelled (359 s alone on an M5 Pro): its figure is an estimate.
@@ -61,6 +63,7 @@ ESTIMATED_SECONDS = {
     VIDEO_HOST_TESTS: 476,
     'tooling/userland/test-boot-quiet.py': 326,
     REFLECTION_HOST_TEST: 300,
+    IMAGEBLOCK_TRANSLATOR_TEST: 300,
     'tooling/userland/test-stage.py': 283,
     'tooling/native/piano-osk/tests/run-osk-host.sh': 272,
     'tooling/native/piano-policy-agent/test-piano-policy-agent.py': 249,
@@ -78,6 +81,7 @@ ESTIMATED_SECONDS = {
     'tooling/native/piano-monitor-app/test-smappservice-association.py': 20,
     'tooling/pool/test-pool-device.sh': 52,
     DEBUG_MARKER_HOST_TEST: 15,
+    IMAGEBLOCK_HOST_TEST: 15,
 }
 SANITIZED_SHELL_SUITES = {'package/common/tests/run.sh', 'package/include/tests/run.sh'}
 TIMEOUT = int(os.environ.get('SELFTEST_TIMEOUT', '600'))
