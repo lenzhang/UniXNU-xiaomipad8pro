@@ -7,6 +7,8 @@ Always (seconds, nothing outside a temporary directory is written):
   1. refusals   a fixture irlib.bin stub / a wrong pin / an absent library; a dirty worktree
   2. classify   header-only text, plist serialization, unit moves, Mach-O slices, the trust summary
   3. record     the canonical record of a hand-made `stage.py --live` output: sorted rows, CDHash trust status, nothing removed
+  1b. carry-file --carry-file DEST=FILE reaches stage.py (the release NAM / Turnip rows of a carried plugin), its sha256 is in the
+                record, a malformed spec is refused
 Only with the installed inputs (the GUARD, minutes: two clean builds of every unit):
   4. build      full-userland.py verify: two builds from empty directories give one record, one archive, one trust cache;
                 every row's sha256 is its staged file's; every Mach-O row is trusted or listed; the trust cache drops nothing
@@ -152,6 +154,33 @@ def record_tests(tmp):
     check(fu.canonical(live, installed)['trust']['removed'] == [('01' * 20)], 'a trust cache that drops a CDHash shows it as removed')
 
 
+def carry_file_tests(tmp):
+    print('1b. carry-file')
+    import argparse
+    nam = tmp / 'NativeAdrenoMetal'
+    nam.write_bytes(b'\xcf\xfa\xed\xfe rebuilt plugin')
+    dest = '/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal'
+    a = argparse.Namespace(carry=tmp / 'carry', installed_trust=tmp / 'trust', exclude=[], drop=[], carry_dest=[], keep_loose_agents=False,
+                           carry_file=[f'{dest}={nam}'])
+    seen = []
+    saved_run, saved_rows = fu.subprocess.run, fu.read_rows
+    try:
+        fu.subprocess.run = lambda cmd, **kw: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, 'ok\n', '')
+        fu.read_rows = lambda staging: ({}, {})
+        (tmp / 'out').mkdir()
+        fu.run_stage(a, tmp / 'out')
+    finally:
+        fu.subprocess.run, fu.read_rows = saved_run, saved_rows
+    cmd = seen[0] if seen else []
+    pairs = list(zip(cmd, cmd[1:]))
+    check(('--carry-file', f'{dest}={nam}') in pairs, 'stage.py is run with --carry-file DEST=FILE')
+    check(fu.carry_files(a) == [{'dest': dest, 'sha256': hashlib.sha256(nam.read_bytes()).hexdigest()}],
+          "the record names the replaced destination and the new file's sha256")
+    for bad in ('relative/path=' + str(nam), dest, f'{dest}={tmp / "absent"}'):
+        a.carry_file = [bad]
+        check(refused(fu.carry_files, a, match='--carry-file'), f'--carry-file {bad[-24:]!r}: refused')
+
+
 def build_tests(tmp):
     carry, trust = os.environ.get('FULL_USERLAND_CARRY'), os.environ.get('FULL_USERLAND_TRUST')
     print('4. build (the GUARD)')
@@ -198,7 +227,7 @@ def argparse_ns(**kw):
 def main():
     with tempfile.TemporaryDirectory(prefix='full-userland-test-') as tmp:
         tmp = Path(tmp)
-        for name, fn in (('r', refusal_tests), ('c', classify_tests), ('rec', record_tests), ('b', build_tests)):
+        for name, fn in (('r', refusal_tests), ('cf', carry_file_tests), ('c', classify_tests), ('rec', record_tests), ('b', build_tests)):
             (tmp / name).mkdir()
             fn(tmp / name)
     print(f'\n{"PASS" if not failures else "FAIL"}: {len(failures)} failure(s)')

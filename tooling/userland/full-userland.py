@@ -10,6 +10,7 @@ into the installed full trust cache's release module, and writes ONE canonical r
 of the two installed inputs. Nothing is written outside --out and this worktree's out/; no tablet, no mount, no network.
 
   full-userland.py build  --carry STAGE --installed-trust FILE --out DIR [--irlib FILE] [--exclude UNIT]... [--drop UNIT]...
+                          [--carry-dest DEST]... [--carry-file DEST=FILE]... [--keep-loose-agents]
       DIR/live/{staging,userland-update.tar,kernel.macho.trustcache,live.json}   what stage.py --live writes
       DIR/full-userland.json                                                       the canonical record (rows, CDHashes, trust)
       DIR/manifest.canonical.tsv                                                   one line per row, sorted by destination
@@ -192,6 +193,17 @@ def preflight_irlib(path, expect):
                          f'({IRLIB_PATH.stat().st_size} bytes: a fixture stub from a test is not a shippable library)')
 
 
+def carry_files(a):
+    """--carry-file DEST=FILE as record rows: the destination and the replacement's sha256 (its path is not part of the record)."""
+    rows = []
+    for spec in getattr(a, 'carry_file', []):
+        dest, eq, path = spec.partition('=')
+        if not eq or not dest.startswith('/') or not Path(path).is_file():
+            raise SystemExit(f'--carry-file {spec!r}: DEST=FILE with an absolute DEST and a regular FILE')
+        rows.append({'dest': dest, 'sha256': sha(Path(path).read_bytes())})
+    return sorted(rows, key=lambda r: r['dest'].casefold())
+
+
 def run_stage(a, out):
     """stage.py --live into OUT/live (its build directory is OUT/build: a fresh OUT is a clean build). Returns the output text."""
     command = [sys.executable, '-I', str(HERE / 'stage.py'), '--live', str(out / 'live'), '--carry', str(a.carry),
@@ -204,6 +216,8 @@ def run_stage(a, out):
         command += ['--exclude', unit]
     for dest in getattr(a, 'carry_dest', []):
         command += ['--carry-dest', dest]
+    for spec in getattr(a, 'carry_file', []):   # a carried plugin file replaced by a rebuilt one (the release NAM / Turnip rows)
+        command += ['--carry-file', spec]
     if getattr(a, 'keep_loose_agents', False):
         command.append('--keep-loose-agents')
     result = subprocess.run(command, cwd=D, capture_output=True, text=True)
@@ -231,6 +245,7 @@ def build(a, out=None):
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f'{out}: not empty (a build starts from an empty directory)')
     state = source_state(a.allow_dirty)
+    carry_files(a)   # a malformed --carry-file is refused before anything is built
     if 'piano-remote-app' not in a.exclude:
         preflight_irlib(a.irlib, a.irlib_sha256)
     out.mkdir(parents=True, exist_ok=True)
@@ -239,7 +254,8 @@ def build(a, out=None):
     installed = Path(a.installed_trust).read_bytes()
     record = write_record(out / 'live', out, installed)
     record = {**record, **state, 'excluded': sorted(a.exclude), 'carry_dests': sorted(getattr(a, 'carry_dest', [])),
-              'keep_loose_agents': bool(getattr(a, 'keep_loose_agents', False)), 'toolchain_sha256': sha(stage.toolchain().encode()),
+              'keep_loose_agents': bool(getattr(a, 'keep_loose_agents', False)), 'carry_files': carry_files(a),
+              'toolchain_sha256': sha(stage.toolchain().encode()),
               'irlib_sha256': None if 'piano-remote-app' in a.exclude else IRLIB_SHA256}
     (out / 'full-userland.json').write_text(json.dumps(record, indent=1, sort_keys=True) + '\n')
     print(f'{out / "full-userland.json"}: {len(record["rows"])} rows, {len(record["units"])} units, commit {state["commit"][:12]}, '
@@ -488,6 +504,8 @@ def main():
         s.add_argument('--drop', action='append', default=list(DEFAULT_DROP))
         s.add_argument('--carry-dest', action='append', default=[], metavar='DEST',
                        help='carry this installed row byte for byte (e.g. a hand-deployed row of the dropped pad-install unit)')
+        s.add_argument('--carry-file', action='append', default=[], metavar='DEST=FILE',
+                       help="replace one carried plugin bundle file's bytes by FILE (stage.py --carry-file): its CDHash joins the trust cache")
         s.add_argument('--keep-loose-agents', action='store_true',
                        help='coexistence layout: keep the installed loose Aqua agents on, the bundled copies off')
         s.add_argument('--allow-dirty', action='store_true')
