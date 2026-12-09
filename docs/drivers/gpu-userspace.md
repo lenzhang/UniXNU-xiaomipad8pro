@@ -653,7 +653,9 @@ DYLD_INSERT_LIBRARIES=$O/hostsim/libhostiokit.dylib HOSTSIM_GPU=a830 HOSTSIM_PAG
   Apple6/Apple7/Metal3 are the owner-selected compatibility target, with no caller class or opt-in. Apple8+, Common3, Metal4 and the
   Metal4+Apple10 tensor gate stay NO. This is a target-family answer with the explicitly enumerated waivers in
   [Family answer = feature truth](#family-answer--feature-truth-2026-12-09), not a claim that every Apple7 row is implemented: tile
-  shaders, imageblocks, raster-order groups, sparse resources and ray tracing still answer NO and their operations still refuse.
+  shaders and imageblock tile memory still answer NO and unsupported operations still refuse. Ordinary compute explicit imageblocks
+  have their own `NBComputeEncoder` selector (0153), wired to the runtime's existing implementation. Raster-order groups, sparse
+  resources and ray tracing still answer NO and their operations still refuse.
   The independent Mac2 application/browser answer is a separate legacy rule (0011/0016), because otherwise Blender runs its no-GPU
   backend and crashes at launch. A/B for that Mac2 rule alone: `NMB_APP_MAC2=0` in the app's environment or
   `/private/var/ngpu/debug/no-app-mac2`; log line `metal: family Mac2 answered for an app image (NAME)`. 0016 also answers
@@ -1107,7 +1109,8 @@ installed lineage); `F` = the installed frontend series; `M` = Mesa `74d4e41b2bb
 | Tessellation, indirect tessellation | Post-tessellation and indirect-render cases remain refused (`families/features.rs:1209-1217,1349-1352`). | unsupported / waived |
 | Indirect draw arguments; render ICBs and their memory barriers | The host-step/runtime gaps remain (`families/features.rs:1317-1352`). | unsupported / waived |
 | Border color | A830 lacks the required RGBA4 opaque-black swizzle property; hostsim names `SamplerBorderColor` (`families/features.rs:899-905`). | unsupported / waived |
-| Imageblocks; tile shaders; imageblock coverage; nonsquare tile dispatch | Multisample/layer/odd-side and imageblock-master cases remain; the frontend explicitly answers `supportsTileShaders=NO` and `supportsImageBlocks=NO` (`families/features.rs:1353-1390`; F/0121). | unsupported / waived; selectors stay NO |
+| Ordinary compute explicit imageblocks | `NBComputeEncoder setImageblockWidth:height:` reaches the runtime setter and dispatch binder (0153); the CPU-interpreter guard checks 32x32 neighbour reads and the default 1x1. | supported on hostsim; tablet read-back required |
+| Imageblock tile memory; tile shaders; imageblock coverage; nonsquare tile dispatch | Multisample/layer/odd-side and imageblock-master cases remain; the frontend explicitly answers `supportsTileShaders=NO` and `supportsImageBlocks=NO` (`families/features.rs:1353-1390`; F/0121). | unsupported / waived; selectors stay NO |
 | Post-depth coverage | A830 lacks `VK_EXT_post_depth_coverage` (`families/features.rs:1218-1238`). | unsupported / waived |
 | Raster order groups | A830 has neither fragment pixel nor sample interlock; the public query is NO. This must not be inferred from programmable blending (`families/features.rs:1140-1149`; `capabilities.rs:239-249`). | unsupported / waived |
 | Texture swizzle | The texture-buffer `ulong` form is still refused (`families/features.rs:985-989`). | unsupported / waived |
