@@ -1240,6 +1240,24 @@ def trust_tests(tmp):
     check(refused(stage.add_trust, trust_cache([[a]] * 40), [c.hex()], match='reproducible Piano'),
           'a full cache with an unfamiliar first module is refused')
 
+    # --trust-rekey-release: a full cache whose first module an earlier set re-keyed (r5u9r-b, v3nam) merges into that module only
+    full40 = trust_cache([[a, b]] + [[a]] * 39)
+    parts = lambda blob: [blob[o:e] for o, e in zip(struct.unpack_from('<40I', blob, 4), [*struct.unpack_from('<40I', blob, 4)[1:], len(blob)])]
+    merged, added = stage.add_trust(full40, [c.hex(), a.hex()], rekey_release=True)
+    check(module_count(merged) == 40 and added == [c.hex()] and hashes_of(merged, tmp) == {a, b, c}
+          and parts(merged)[1:] == parts(full40)[1:] and parts(merged)[0][:4] == parts(full40)[0][:4]
+          and parts(merged)[0][4:20] != parts(full40)[0][4:20],
+          'a re-keyed release module takes the new CDHashes: modules 1..39 byte for byte, a new identity, nothing dropped')
+    check(stage.add_trust(full40, [c.hex()], rekey_release=True)[0] == merged, 'the re-keyed merge is deterministic (same input, same bytes)')
+    check(stage.add_trust(merged, [c.hex(), b.hex()], rekey_release=True) == (merged, []), 'all there: the input byte for byte')
+    check(refused(stage.add_trust, full40, [c.hex()], match='--trust-rekey-release'), 'without the flag the same cache is still refused, and the message names it')
+    first = parts(full40)[0]
+    swapped = first[:24] + first[48:72] + first[24:48]
+    unsorted_cache = full40[:struct.unpack_from('<I', full40, 4)[0]] + swapped + b''.join(parts(full40)[1:])
+    check(refused(stage.add_trust, unsorted_cache, [c.hex()], True, match='sorted'), 'an unsorted first module is refused even with the flag')
+    vendor = trust_cache([[a, b]] + [[a]] * 38 + [[b]])
+    check(parts(stage.add_trust(vendor, [c.hex()], rekey_release=True)[0])[-1] == parts(vendor)[-1], 'the last vendor module is untouched')
+
 
 def build_c(tmp, name, text):
     src = write(tmp / f'{name}.c', text)

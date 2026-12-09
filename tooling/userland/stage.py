@@ -88,6 +88,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 from pathlib import Path
 
 try:
@@ -1470,8 +1471,36 @@ def mounted_seed(seed, out, result):
         os.replace(packed, out / 'scratch-data.img')
 
 
-def add_trust(trust_bytes, cdhashes):
-    """Add missing hashes in a Piano module, merging the release module at the 40-module limit."""
+def rekey_release_module(trust_bytes, need):
+    """A full (40-module) cache whose first module is a Piano release module that an earlier set re-keyed (r5u9r-b, v3nam: the
+    module's identity is a uuid5 of the previous one, so trust_bundle cannot reproduce it). Merge NEED into that module only:
+    modules 1..39 stay byte for byte, no hash is dropped, the hashes stay sorted, and the identity is a pure function of the old
+    identity and the added hashes (the same input gives the same bytes)."""
+    count, = struct.unpack_from('<I', trust_bytes)
+    offsets = list(struct.unpack_from(f'<{count}I', trust_bytes, 4))
+    ends = offsets[1:] + [len(trust_bytes)]
+    modules = [trust_bytes[o:e] for o, e in zip(offsets, ends)]
+    first = modules[0]
+    version, ident, n = struct.unpack_from('<I16sI', first)
+    if version != 2 or len(first) != 24 + 24 * n:
+        raise SystemExit('ESP trust cache: the first module is not a version 2 Piano module')
+    entries = [first[i:i + 24] for i in range(24, len(first), 24)]
+    if any(e[20:] != bytes([2, 0, 0, 0]) for e in entries) or [e[:20] for e in entries] != sorted(e[:20] for e in entries):
+        raise SystemExit('ESP trust cache: the first module is not a sorted SHA-256 (hash type 2, flags 0) Piano release module')
+    hashes = sorted({e[:20] for e in entries} | set(need))
+    identifier = uuid.uuid5(uuid.UUID(bytes=ident), 'unixnu-piano-userland-trust:' + ''.join(h.hex() for h in sorted(need)))
+    own = struct.pack('<I16sI', 2, identifier.bytes, len(hashes)) + b''.join(h + bytes([2, 0, 0, 0]) for h in hashes)
+    modules[0] = own
+    offsets, cursor = [], 4 + 4 * len(modules)
+    for module in modules:
+        offsets.append(cursor)
+        cursor += len(module)
+    return struct.pack(f'<{len(modules) + 1}I', len(modules), *offsets) + b''.join(modules)
+
+
+def add_trust(trust_bytes, cdhashes, rekey_release=False):
+    """Add missing hashes in a Piano module, merging the release module at the 40-module limit. rekey_release (--trust-rekey-release):
+    the full cache's first module is a re-keyed Piano release module (see rekey_release_module) instead of the one trust_bundle makes."""
     ssm = soft_metal()
     count, = struct.unpack_from('<I', trust_bytes)
     if count > 40:
@@ -1490,7 +1519,10 @@ def add_trust(trust_bytes, cdhashes):
         base = struct.pack('<40I', 39, *(o - (end - start + 4) for o in offsets[1:])) + trust_bytes[end:]
         release = [trust_bytes[i:i + 20] for i in range(start + 24, end, 24)]
         if ssm.trust_bundle(release, base) != trust_bytes:
-            raise SystemExit('ESP is full and the first module is not the reproducible Piano release module')
+            if rekey_release:
+                return rekey_release_module(trust_bytes, need), [h.hex() for h in need]
+            raise SystemExit('ESP is full and the first module is not the reproducible Piano release module '
+                             '(a module re-keyed by an earlier set: --trust-rekey-release merges into it)')
         trust_bytes = base
         additions = release + need
     return ssm.trust_bundle(additions, trust_bytes), [h.hex() for h in need]
@@ -1576,7 +1608,7 @@ def stage_seed(a, plan):
               f'{rel(trust_out)} unchanged')
         return record
 
-    trust_new, added = add_trust(trust_bytes, trusted_cdhashes)
+    trust_new, added = add_trust(trust_bytes, trusted_cdhashes, a.trust_rekey_release)
     tmp = trust_out.with_name(trust_out.name + '.new')
     tmp.write_bytes(trust_new)
     os.replace(tmp, trust_out)
@@ -1770,7 +1802,7 @@ def stage_live(a, plan):
         for dest in carried_untrusted:
             print(f'  {dest}: carried, CDHash not in the installed trust cache (as installed; not added)')
         if new:
-            trust_new, added = add_trust(installed_bytes, [h for _, h in new])
+            trust_new, added = add_trust(installed_bytes, [h for _, h in new], a.trust_rekey_release)
             report['trust'] = {'path': rel(out / 'kernel.macho.trustcache'), 'sha256': sha(trust_new), 'added_cdhashes': added}
             print(f'{rel(out / "kernel.macho.trustcache")}: the installed trust cache + {len(added)} CDHash(es). An ESP with it '
                   'and the INSTALLED seed (the store\'s base: the same identity, the store resumes) makes them trusted from its first '
@@ -1836,6 +1868,9 @@ def main():
     p.add_argument('--carry-file', action='append', default=[], metavar='DEST=FILE',
                    help='live, with --carry: replace the carried row of DEST by FILE (its CDHash to the trust cache)')
     p.add_argument('--drop', action='append', default=[], metavar='UNIT', help='live: let install.sh remove this installed unit')
+    p.add_argument('--trust-rekey-release', action='store_true',
+                   help='the installed trust cache is full and its first module is a Piano release module re-keyed by an earlier set '
+                        '(r5u9r-b, v3nam): merge the new CDHashes into that module only (modules 1..39 byte for byte, deterministic identity)')
     p.add_argument('--no-carry', action='store_true', help='live: build without the manifest\'s addons (they get pruned)')
     p.add_argument('--exclude', action='append', default=[], metavar='UNIT', help='leave this manifest unit out of the build')
     a = p.parse_args()
