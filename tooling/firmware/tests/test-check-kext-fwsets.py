@@ -126,7 +126,10 @@ class Verdicts(Scratch):
     def test_an_edited_header_is_refused(self):
         good = self.real_tables()
         header = good / 'PianoFwSets.h'
-        header.write_text(header.read_text().replace('#define PIANO_FWSET_COUNT 2', '#define PIANO_FWSET_COUNT 4'))
+        before = header.read_text()
+        needle = f'#define PIANO_FWSET_COUNT {len(REAL)}\n'   # the header carries the set count too
+        self.assertIn(needle, before)
+        header.write_text(before.replace(needle, f'#define PIANO_FWSET_COUNT {len(REAL) + 2}\n'))
         r = self.check(good)
         self.assertEqual(r.returncode, 1)
         self.assertIn('although it names the real sets', r.stderr)
