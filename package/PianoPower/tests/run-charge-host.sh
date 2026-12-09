@@ -11,7 +11,7 @@ trap 'rm -rf -- "$T"' EXIT
 # PianoMca.c maps its property ids through the firmware known-set tables (piano-fwset, firmware/known-sets/README.md): the
 # generated PianoFwSets.h/.c beside the objects, and PianoFwSets.o linked wherever PianoMca.o is.
 G=$T/gen
-python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$G"
+python3 "$D/tooling/firmware/make-fwset-header.py" --sets "$D/firmware/known-sets" --sets "$P/tests/fixtures/fwsets" --out-dir "$G"
 for f in PianoMca ChargePolicy; do
   "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$G" -c "$P/$f.c" -o "$T/$f.o"
 done
@@ -33,6 +33,15 @@ run_charge_test() {
       ;;
     power_buck_health_stress_host)
       (cd "$P/tests" && compile_and_run "$1" -I "$D/package/include" "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o")
+      ;;
+    fwset_mca_host)
+      # The codec through the firmware known sets (its header's build line): the C objects and the generated table.
+      compile_and_run "$1" -I "$G" "$T/PianoMca.o" "$T/PianoFwSets.o"
+      ;;
+    pps_buck_hv2_audit_host)
+      # Its header's build line compiles the C sources as C++ (c99 designators, _Static_assert): the generated table with them.
+      (cd "$P/tests" && "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -Wno-c99-designator "${san[@]}" -D_Static_assert=static_assert \
+         -I .. -I ../../include -I "$G" -x c++ "$1.cpp" ../ChargePolicy.c ../PianoMca.c "$G/PianoFwSets.c" -o "$T/$1") && "$T/$1"
       ;;
     policy_host)
       compile_and_run "$1" "$T/ChargePolicy.o"
@@ -92,7 +101,7 @@ run_charge_sim() {
 
 tests=(log_quiet_host power_host_san policy_host contract_link_host pdo_firmware_host fastcharge_host contract_host contract_init_host
        cp_driver_host cp_driver_host_san cp_session_host cp_session_host_san loan_settle_host charge_parity_host battery_host
-       charge_state_host power_buck_health_stress_host)
+       charge_state_host power_buck_health_stress_host fwset_mca_host pps_buck_hv2_audit_host)
 jobs=$(host_job_limit)
 if (( jobs == 1 )); then
   run_host_jobs "$T" run_charge_test "${tests[@]}"

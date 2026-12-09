@@ -30,6 +30,7 @@ package/PianoAudio/tests/spkprot_host.c                # SUITE: package/PianoAud
 package/PianoAudio/tests/tap_host.c                    # SUITE: package/PianoAudio/tests/run-audio-host.sh
 package/PianoAudio/tests/timing_host.c                 # SUITE: package/PianoAudio/tests/run-audio-host.sh
 package/PianoAudio/tests/va_host.c                     # SUITE: package/PianoAudio/tests/run-audio-host.sh
+package/PianoAudio/tests/duplex_timing_model_host.cpp  # HEADER: AudioAmps.c includes the generated PianoFwSets.h (tooling/firmware/make-fwset-header.py over firmware/known-sets); run by package/PianoAudio/tests/run-audio-host.sh
 package/PianoBluetooth/tests/firmware_host.c           # SUITE: package/PianoBluetooth/tests/run-firmware-host.py prepares the host headers
 package/PianoCamera/tests/camera_host.cpp              # SUITE: package/PianoCamera/tests/run-camera-host.sh
 package/PianoCamera/tests/camera_isp_contract_host.cpp # SUITE: package/PianoCamera/tests/run-camera-host.sh
@@ -52,17 +53,21 @@ package/PianoPower/tests/cp_session_host.cpp         # SUITE: package/PianoPower
 package/PianoPower/tests/cp_sim_host.cpp             # SUITE: package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/log_quiet_host.cpp          # SUITE: package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/fastcharge_host.cpp         # SUITE: package/PianoPower/tests/run-charge-host.sh
+package/PianoPower/tests/fwset_mca_host.cpp          # HEADER: PianoMca.c includes the generated PianoFwSets.h (tooling/firmware/make-fwset-header.py over firmware/known-sets and tests/fixtures/fwsets); run by package/PianoPower/tests/run-charge-host.sh and tooling/k27/build-native-piano-power.sh
 package/PianoPower/tests/glink_return_host.c         # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/mipps_mca_host.cpp          # HEADER: PianoMca.c includes the generated PianoFwSets.h (see fwset_mca_host.cpp); run by package/PianoPower/tests/run-charge-host.sh (mipps_mca_host_san) and tooling/k27/build-native-piano-power.sh
 package/PianoPower/tests/observe_host.cpp            # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/pdo_firmware_host.cpp       # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/platform_host.c             # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/policy_host.cpp              # SUITE: package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/pon_history_host.cpp        # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/port_events_host.cpp        # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/power_buck_health_stress_host.cpp  # HEADER: PianoMca.c includes the generated PianoFwSets.h (see fwset_mca_host.cpp); run by package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/rsc_irq_handoff_host.cpp    # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/rsc_irq_host.cpp            # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/ports_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/power_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/pps_buck_hv2_audit_host.cpp # HEADER: PianoMca.c includes the generated PianoFwSets.h (see fwset_mca_host.cpp); run by package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/trace_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/ubuntu_charge_host.cpp      # SUITE: package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/usbc_host.cpp               # SUITE: package/PianoPower/tests/run-platform-host.sh
