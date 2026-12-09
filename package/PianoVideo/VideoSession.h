@@ -530,9 +530,17 @@ public:
         v[count++] = kAv1WorstComplexity;
       } else if (port == 2 && !layout.vp9)   // VP9 subscribes PICTURE_TYPE only
         v[count++] = 0x03000121;
-    } else
+    } else {
       for (unsigned i = 0; i < pscCount(); ++i)
         if(pscField(i))v[count++] = pscId(i);
+      // AV1 port 1: the reference's eleven input-config ids end with the two volatile caps FILM_GRAIN_PRESENT and
+      // SUPER_BLOCK_ENABLED (iris_hfi_gen2_defines.h:151-152; the AV1 input-config list of the Iris gen2 platform data);
+      // the firmware validates this subscription at START (REA-av1-start-refused). Port 2 and every other codec: unchanged.
+      if (layout.av1 && port == 1) {
+        v[count++] = kAv1FilmGrain;
+        v[count++] = kAv1SuperBlock;
+      }
+    }
     return tx(Subscribe, 3, port, 11, v, count);
   }
   int quad(uint32_t id, const uint32_t *v, uint32_t port)
