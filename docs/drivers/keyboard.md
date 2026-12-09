@@ -216,6 +216,11 @@ PDC reference routes GPIO80 via PDC 122 → SPI 633 and GPIO95 via PDC 128 → S
   `-status` message) or macOS's own (the drained key as HID input). Lines: `blank N (display off): keyboard power 0x25 = 0 sent, sleep
   line asserted; ...`, `unblank N (display on): sleep line released, gpio97 high at once, K frames drained, keyboard power 0x25 = 1
   sent (with the LEDs and the backlight)`, `status gpio95 rising while blanked: the MCU wakes (PianoPolicy's answer)`.
+- **Status 2026-12-10 (host-tested; the tablet read is open):** the releases a power change posts (`releaseAll`: a display off, a
+  system sleep, a detach, a closing cover) still reach macOS and no longer count as user activity. Until then each display off woke
+  the display again 60-90 ms later and `pmset sleepnow` never slept (pad2, step 3.1, no cover: `PMRD: requestUserActive from
+  PianoKeyboardHID (0x100000294 | 0x100000297) for kIOHIDSystemActivityTickle nxEvent: 0x5230000`). A key, a touch or a consumer
+  key the cover itself sends still wakes a dark display. Test: `package/include/tests/hid_delivery_host.cpp`.
 - **System sleep** ([power.md](../power.md) §4): PianoKeyboard is in the power tree (`pianopower::join`). `setPowerState(off)`
   asks the serving thread to park (the interrupt and polled waits are both kicked, with a 900 ms acknowledgement budget), and the thread, which owns the
   bus and the pins: with `piano-keyboard-blank=1` blanks the MCU (if the display had not); masks gpio97 when its interrupt is live
