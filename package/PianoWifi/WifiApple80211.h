@@ -292,11 +292,69 @@ static_assert(sizeof(AssociateRequestLegacy) == 592 && offsetof(AssociateRequest
 static_assert(sizeof(AssociateRequest27) == 656 && offsetof(AssociateRequest27, network) == 0x10,
               "modern association layout");
 
-// The upper authentication word of a keyed 27.3 request (the decoded bit field, 20261116-wifi-re/JOIN.md:118): WPA 0x1,
-// WPA_PSK 0x2, WPA2 0x4, WPA2_PSK 0x8, then the SHA256/SAE variants 0x10 and 0x40.  Only 0x40, the SAE variant, is a
-// WPA3-SAE join: it becomes the wpa3-sae profile, which takes the passphrase (cipher 10); the profile rule refuses a raw
-// PSK in it.  0x10, the PSK-SHA256 variant, stays a WPA2-PSK profile: its lane stays behind piano-wifi-sae.
-constexpr uint32_t kAuthUpperSae = 0x40;
+// The upper authentication word of a keyed request (the 32-bit word at 0x0c of the 27.3 record): one enumerated value, not a bit
+// field. The values and their names are IO80211 27.3's own, `apple80211_authtype_uppertoStr` (0x1c467af74-0x1c467b144), and
+// Apple80211Associate2 writes the record's word from them (0x1c4648538 / 0x1c4648570 / 0x1c464858c; WPA3_SAE 0x1000 from
+// 0x1c46484c0). This replaces the reading of 20261116-wifi-re/JOIN.md:118, "SHA256/SAE variants 0x10 and 0x40": 0x10 is FT_PSK and
+// 0x40 is 8021X, so a front end keyed on 0x40 refuses the menu's WPA3 request (0x1000) and takes an enterprise request that
+// carries a password for it (REA ledger 18, 2026-12-09).
+enum : uint32_t {
+  kAuthUpperWpa = 0x1, kAuthUpperWpaPsk = 0x2, kAuthUpperWpa2 = 0x4, kAuthUpperWpa2Psk = 0x8, kAuthUpperFtPsk = 0x10,
+  kAuthUpperLeap = 0x20, kAuthUpper8021x = 0x40, kAuthUpperFt8021x = 0x80, kAuthUpperWps = 0x100, kAuthUpperWapi = 0x200,
+  kAuthUpperSha256Psk = 0x400, kAuthUpperSha2568021x = 0x800, kAuthUpperWpa3Sae = 0x1000, kAuthUpperFtSae = 0x2000,
+  kAuthUpperSha3848021x = 0x4000, kAuthUpperSha384Ft8021x = 0x8000, kAuthUpperAkm24 = 0x10000, kAuthUpperAkm25 = 0x20000,
+};
+
+// The name IO80211's table gives an upper-auth word (for the refusal's log line; the legacy record's word is not named by it).
+inline const char *authUpperName(uint32_t upper)
+{
+  switch (upper) {
+  case 0: return "NONE";
+  case kAuthUpperWpa: return "WPA";
+  case kAuthUpperWpaPsk: return "WPA_PSK";
+  case kAuthUpperWpa2: return "WPA2";
+  case kAuthUpperWpa2Psk: return "WPA2_PSK";
+  case kAuthUpperFtPsk: return "FT_PSK";
+  case kAuthUpperLeap: return "LEAP";
+  case kAuthUpper8021x: return "8021X";
+  case kAuthUpperFt8021x: return "FT_8021X";
+  case kAuthUpperWps: return "WPS";
+  case kAuthUpperWapi: return "WAPI";
+  case kAuthUpperSha256Psk: return "SHA256_PSK";
+  case kAuthUpperSha2568021x: return "SHA256_8021X";
+  case kAuthUpperWpa3Sae: return "WPA3_SAE";
+  case kAuthUpperFtSae: return "FT_SAE";
+  case kAuthUpperSha3848021x: return "SHA384_8021X";
+  case kAuthUpperSha384Ft8021x: return "SHA384_FT_8021X";
+  case kAuthUpperAkm24: return "AKM_24";
+  case kAuthUpperAkm25: return "AKM_25";
+  default: return "unknown";
+  }
+}
+
+// What the front end makes of a 27.3 record's upper-auth word:
+// - the wpa3-sae profile (the lane piano-wifi-sae gates; it takes the passphrase, cipher 10) for WPA3_SAE and FT_SAE. FT_SAE is
+//   SAE with fast transition, which the lane does not speak: the profile joins such a network by its plain SAE selector when the
+//   access point offers one beside the fast-transition selector, and the lane's own security check refuses it when it does not
+//   (WifiSta.h securityFits) — the rule FT_PSK has always had on the WPA2-PSK profile;
+// - the WPA2-PSK profile for WPA_PSK, WPA2_PSK, FT_PSK and SHA256_PSK (with the lane on, a SHA256_PSK network is joined by the
+//   PSK-SHA256 key management it asks for);
+// - a refusal for every other value: 8021X and its SHA-256, SHA-384 and fast-transition forms are enterprise (no supplicant of
+//   ours stands behind them), WPA and WPA2 alone are their enterprise selectors, and LEAP, WPS and WAPI are not spoken here.
+enum : uint32_t { kAuthPathRefused = 0, kAuthPathWpa2Psk = 1, kAuthPathSae = 2 };
+constexpr uint32_t authPath27(uint32_t upper)
+{
+  return upper == kAuthUpperWpa3Sae || upper == kAuthUpperFtSae ? kAuthPathSae
+       : upper == kAuthUpperWpaPsk || upper == kAuthUpperWpa2Psk || upper == kAuthUpperFtPsk || upper == kAuthUpperSha256Psk
+         ? kAuthPathWpa2Psk : kAuthPathRefused;
+}
+
+// The legacy (592-byte) record's upper word is another encoding, whose WPA2-Personal is 0x10: its keyed requests are WPA_PSK,
+// WPA2_PSK and 0x10, as before 2026-12-08, and every other word is refused (27.3's table does not name it).
+constexpr uint32_t authPathLegacy(uint32_t upper)
+{
+  return upper == kAuthUpperWpaPsk || upper == kAuthUpperWpa2Psk || upper == kAuthUpperFtPsk ? kAuthPathWpa2Psk : kAuthPathRefused;
+}
 
 enum : uint32_t {
   kAssociateProblemNone = 0,
@@ -1035,18 +1093,16 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
     zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
     return false;
   }
-  // Associate2's selector is open-system (1); the upper word is the upper
-  // authentication bit field of a keyed request: WPA_PSK 0x02, WPA2_PSK 0x08
-  // (the value a real 27.3 menu join sends: wifi-join8, "h0c 00000008"),
-  // and the 0x10 / 0x40 encodings of the host fixtures.  Reject a keyed
-  // request without one of them and an open request with any.
+  // Associate2's selector is open-system (1); the upper word is the upper authentication value of a keyed request (the table
+  // above): WPA2_PSK 0x08 is what a real 27.3 menu join sends (wifi-join8, "h0c 00000008"), WPA3_SAE 0x1000 its WPA3 one, and
+  // authPath27 says which profile each value of the 27.3 record makes. The legacy record's word is another encoding (its
+  // WPA2-Personal is 0x10): there WPA_PSK 0x02, WPA2_PSK 0x08 and 0x10 are the keyed requests, as before 2026-12-08, and
+  // nothing else is. Reject a keyed request without an accepted word and an open request with any.
   const uint32_t selector = layout == sizeof(AssociateRequest27) ? a.associationHeader8 : uint32_t(wire.legacy.auth_lower);
   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
-  const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == kAuthUpperSae;
-  // The SAE variant names a WPA3-SAE join in the 27.3 record alone: the legacy record's word is another encoding (its
-  // WPA2-Personal is 0x10), so the same value there stays what it was, a WPA2-PSK request.
-  const bool sae = layout == sizeof(AssociateRequest27) && flags == kAuthUpperSae;
-  if (selector != 1 || (network->key_length ? !wpa2Flags : flags != 0)) {
+  const bool modern = layout == sizeof(AssociateRequest27);
+  const uint32_t path = modern ? authPath27(flags) : authPathLegacy(flags);
+  if (selector != 1 || (network->key_length ? path == kAuthPathRefused : flags != 0)) {
     associateProblem(a, kAssociateProblemAuth, layout);
     zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
     return false;
@@ -1070,9 +1126,10 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   piano_wifi_profile &p = a.associationProfileData;
   p.magic = PIANO_WIFI_PROFILE_MAGIC;
   p.version = PIANO_WIFI_PROFILE_VERSION;
-  // The menu's SAE request becomes the WPA3-SAE profile, the lane piano-wifi-sae gates at the level-7 boundary; the profile
-  // rule below refuses a derived PMK in it (a raw PSK is the WPA2 credential). Every other keyed request stays WPA2-PSK.
-  p.security = !network->key_length ? PianoWifiSecOpen : sae ? PianoWifiSecSae : PianoWifiSecWpa2Psk;
+  // The menu's WPA3 request (WPA3_SAE, FT_SAE) becomes the WPA3-SAE profile, the lane piano-wifi-sae gates at the level-7
+  // boundary; the profile rule below refuses a derived PMK in it (a raw PSK is the WPA2 credential). Every other keyed request
+  // stays WPA2-PSK.
+  p.security = !network->key_length ? PianoWifiSecOpen : path == kAuthPathSae ? PianoWifiSecSae : PianoWifiSecWpa2Psk;
   p.ssid_len = uint8_t(network->ssid_length);
   for (uint32_t i = 0; i < network->ssid_length; ++i) p.ssid[i] = network->ssid[i];
   bool bssid = false;

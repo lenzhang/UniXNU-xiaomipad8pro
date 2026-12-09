@@ -1031,47 +1031,106 @@ int main()
           a.associationProfileData.psk_len == 13 && std::memcmp(a.associationProfileData.ssid, "test", 4) == 0);
     CHECK(a.associationHeaderValid && a.associationHeader0 == 1 && a.associationHeader8 == 1 &&
           a.associationHeaderC == 0x08 && a.associationCredentialLength == 13 && a.associationCredentialCipher == 10);
-    for (uint32_t f : {0x02u, 0x08u, 0x10u}) {   // the other keyed encodings, the PSK-SHA256 variant included, stay WPA2-PSK
+    // ---- the upper-auth word is IO80211 27.3's enumerated value (apple80211_authtype_uppertoStr), not the 12-07 bit field
+    // the WPA2-PSK words: WPA_PSK, WPA2_PSK (the captured menu join), FT_PSK and SHA256_PSK (the PSK-SHA256 lane behind
+    // piano-wifi-sae); 0x10 is FT_PSK, no longer read as "the PSK-SHA256 variant"
+    const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+    piano_wifi_profile wpa2 = {};   // the WPA2-PSK profile image, written out field by field: byte-identical to before the decode
+    wpa2.magic = PIANO_WIFI_PROFILE_MAGIC;
+    wpa2.version = PIANO_WIFI_PROFILE_VERSION;
+    wpa2.flags = PianoWifiProfileBssid;
+    wpa2.security = PianoWifiSecWpa2Psk;
+    wpa2.ssid_len = 4;
+    std::memcpy(wpa2.ssid, "test", 4);
+    std::memcpy(wpa2.bssid, bssid, sizeof bssid);
+    wpa2.psk_len = 13;
+    std::memcpy(wpa2.psk, "abcdefghijklm", 13);
+    static_assert(sizeof(piano_wifi_profile) == 124, "the profile has no padding: the image compares byte for byte");
+    for (uint32_t f : {kAuthUpperWpaPsk, kAuthUpperWpa2Psk, kAuthUpperFtPsk, kAuthUpperSha256Psk}) {
       r.wpaFlags = f;
       a = r.associate();
-      CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.security == PianoWifiSecWpa2Psk);
+      CHECK(a.error == 0 && a.associationProfile && a.associationLayout == 656 && a.associationProblem == kAssociateProblemNone);
+      CHECK(a.associationHeaderC == f && std::memcmp(&a.associationProfileData, &wpa2, sizeof wpa2) == 0);
     }
-    // The menu's WPA3 request (ledger 18): the 656-byte record's header words read back as version 1, mode 2, selector 1
-    // and the upper-auth SAE variant 0x40 (the decoded 27.3 bit field), its credential a cipher-10 passphrase. It becomes
-    // the wpa3-sae profile: the passphrase's bytes as given, valid at the level-7 boundary, which gates it on piano-wifi-sae.
-    const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
-    r.wpaFlags = 0x40;
-    a = r.associate(sizeof(AssociateRequest27), 10, 13);
-    CHECK(a.error == 0 && a.associationProfile && a.associationLayout == 656 && a.associationProblem == kAssociateProblemNone);
-    CHECK(a.associationHeaderValid && a.associationHeader0 == 1 && a.associationHeader4 == 2 && a.associationHeader8 == 1 &&
-          a.associationHeaderC == 0x40 && a.associationCredentialLength == 13 && a.associationCredentialCipher == 10);
-    CHECK(a.associationProfileData.magic == PIANO_WIFI_PROFILE_MAGIC &&
-          a.associationProfileData.version == PIANO_WIFI_PROFILE_VERSION && a.associationProfileData.security == PianoWifiSecSae &&
-          a.associationProfileData.ssid_len == 4 && std::memcmp(a.associationProfileData.ssid, "test", 4) == 0 &&
-          a.associationProfileData.psk_len == 13 && std::memcmp(a.associationProfileData.psk, "abcdefghijklm", 13) == 0);
-    CHECK(a.associationProfileData.flags == PianoWifiProfileBssid &&
-          std::memcmp(a.associationProfileData.bssid, bssid, sizeof bssid) == 0);
-    CHECK(piano_wifi_profile_problem(&a.associationProfileData, sizeof a.associationProfileData) == nullptr &&
-          std::strcmp(piano_wifi_security_name(a.associationProfileData.security), "WPA3-SAE") == 0);
-    // the SAE variant with a derived PMK (cipher 6): refused by the profile's rule, a raw PSK being the WPA2 credential
-    // (which form the 27.3 menu hands for a WPA3 network is the tablet capture's to settle; the refusal names the words)
+    // the PMK form (cipher 6, 32 bytes): the 64 hex characters, as before
+    r.wpaFlags = kAuthUpperSha256Psk;
     a = r.associate(sizeof(AssociateRequest27), 6, 32);
-    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemProfile &&
-          a.associationHeaderC == 0x40 && a.associationCredentialCipher == 6);
-    a = r.associate(sizeof(AssociateRequest27), 10, 0);   // the SAE bit without a credential: an open request with a flag
-    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemAuth);
-    r.wpaFlags = 0x48;   // WPA2_PSK and SAE together is none of the known encodings: refused as before, not guessed at
+    CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.security == PianoWifiSecWpa2Psk &&
+          a.associationProfileData.psk_len == 64 && a.associationProfileData.psk[0] == '6' && a.associationProfileData.psk[1] == '1');
+    // The menu's WPA3 request (ledger 18, REA 2026-12-09): the 656-byte record's header words read back as version 1, mode 2,
+    // selector 1 and the upper-auth value WPA3_SAE 0x1000, its credential a cipher-10 passphrase. It becomes the wpa3-sae
+    // profile: the passphrase's bytes as given, valid at the level-7 boundary, which gates it on piano-wifi-sae. (The 12-08
+    // fixture read 0x40 here: that word is 8021X below.)
+    for (uint32_t f : {kAuthUpperWpa3Sae, kAuthUpperFtSae}) {   // FT_SAE takes the same profile; the lane decides (below)
+      r.wpaFlags = f;
+      a = r.associate(sizeof(AssociateRequest27), 10, 13);
+      CHECK(a.error == 0 && a.associationProfile && a.associationLayout == 656 && a.associationProblem == kAssociateProblemNone);
+      CHECK(a.associationHeaderValid && a.associationHeader0 == 1 && a.associationHeader4 == 2 && a.associationHeader8 == 1 &&
+            a.associationHeaderC == f && a.associationCredentialLength == 13 && a.associationCredentialCipher == 10);
+      piano_wifi_profile sae = wpa2;
+      sae.security = PianoWifiSecSae;
+      CHECK(std::memcmp(&a.associationProfileData, &sae, sizeof sae) == 0);
+      CHECK(piano_wifi_profile_problem(&a.associationProfileData, sizeof a.associationProfileData) == nullptr &&
+            std::strcmp(piano_wifi_security_name(a.associationProfileData.security), "WPA3-SAE") == 0);
+    }
+    // 8021X is enterprise: a keyed 0x40 is refused (it was taken for SAE from 12-08 to 12-09), with its name in the log
+    r.wpaFlags = kAuthUpper8021x;
     a = r.associate();
     CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemAuth &&
-          a.associationHeaderC == 0x48);
-    r.wpaFlags = 0x00; CHECK(r.associate().error != 0);   // a keyed request without an upper-auth bit is refused
-    r.wpaFlags = 0x08;
-    (void)r.associate(sizeof(AssociateRequestLegacy), 10, 13);   // the legacy record's word is another encoding:
-    r.put16(8, 0x40);                                            // its 0x40 stays a WPA2-PSK request
-    a = r.ask(true, kAssociate, sizeof(AssociateRequestLegacy));
-    CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.security == PianoWifiSecWpa2Psk);
+          a.associationHeaderC == 0x40 && std::strcmp(authUpperName(a.associationHeaderC), "8021X") == 0);
+    // every other value of the table, and no value of it (two words together are not one of them): refused, not guessed at
+    for (uint32_t f : {0x01u, 0x04u, 0x20u, 0x80u, 0x100u, 0x200u, 0x800u, 0x4000u, 0x8000u, 0x10000u, 0x20000u, 0x48u, 0x1008u,
+                       0x3000u, 0x40000u}) {
+      r.wpaFlags = f;
+      a = r.associate();
+      CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemAuth &&
+            a.associationHeaderC == f);
+    }
+    CHECK(authPath27(kAuthUpperWpa3Sae) == kAuthPathSae && authPath27(kAuthUpperFtSae) == kAuthPathSae);
+    CHECK(authPath27(kAuthUpperWpa2Psk) == kAuthPathWpa2Psk && authPath27(kAuthUpperSha256Psk) == kAuthPathWpa2Psk);
+    CHECK(authPath27(kAuthUpper8021x) == kAuthPathRefused && authPath27(0) == kAuthPathRefused);
+    // IO80211's names, one per value (the refusal line prints them)
+    struct { uint32_t value; const char *name; } named[] = {
+        {0, "NONE"}, {0x1, "WPA"}, {0x2, "WPA_PSK"}, {0x4, "WPA2"}, {0x8, "WPA2_PSK"}, {0x10, "FT_PSK"}, {0x20, "LEAP"},
+        {0x40, "8021X"}, {0x80, "FT_8021X"}, {0x100, "WPS"}, {0x200, "WAPI"}, {0x400, "SHA256_PSK"}, {0x800, "SHA256_8021X"},
+        {0x1000, "WPA3_SAE"}, {0x2000, "FT_SAE"}, {0x4000, "SHA384_8021X"}, {0x8000, "SHA384_FT_8021X"}, {0x10000, "AKM_24"},
+        {0x20000, "AKM_25"}};
+    for (const auto &n : named) CHECK(std::strcmp(authUpperName(n.value), n.name) == 0);
+    CHECK(std::strcmp(authUpperName(0x48), "unknown") == 0 && std::strcmp(authUpperName(0x40000), "unknown") == 0);
+    CHECK(kAuthUpperWpa3Sae == 0x1000 && kAuthUpperFtSae == 0x2000 && kAuthUpperSha256Psk == 0x400 && kAuthUpperFtPsk == 0x10 &&
+          kAuthUpper8021x == 0x40);
+    // a WPA3 word with a derived PMK (cipher 6): refused by the profile's rule, a raw PSK being the WPA2 credential (the
+    // passphrase is the credential Associate2's own SAE path takes: a 64-character one ends "Missing password")
+    for (uint32_t f : {kAuthUpperWpa3Sae, kAuthUpperFtSae}) {
+      r.wpaFlags = f;
+      a = r.associate(sizeof(AssociateRequest27), 6, 32);
+      CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemProfile &&
+            a.associationHeaderC == f && a.associationCredentialCipher == 6);
+      a = r.associate(sizeof(AssociateRequest27), 10, 0);   // the word without a credential: an open request with a flag
+      CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemAuth);
+    }
+    a = r.associate(sizeof(AssociateRequest27), 10, 7);     // shorter than a passphrase
+    CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemCipher);
+    r.wpaFlags = 0x00; CHECK(r.associate().error != 0);   // a keyed request without an upper-auth value is refused
+    // the legacy (592-byte) record's word is another encoding: WPA_PSK, WPA2_PSK and 0x10 are its keyed requests, the same
+    // WPA2-PSK image; its 0x40 (and the 27.3 table's other words) are refused there, as before 2026-12-08
+    for (uint32_t f : {kAuthUpperWpaPsk, kAuthUpperWpa2Psk, kAuthUpperFtPsk}) {
+      (void)r.associate(sizeof(AssociateRequestLegacy), 10, 13);
+      r.put16(8, uint16_t(f));
+      a = r.ask(true, kAssociate, sizeof(AssociateRequestLegacy));
+      CHECK(a.error == 0 && a.associationProfile && a.associationLayout == 592 && std::memcmp(&a.associationProfileData, &wpa2, sizeof wpa2) == 0);
+    }
+    for (uint32_t f : {0x40u, 0x400u, 0x1000u, 0x2000u, 0x48u}) {
+      (void)r.associate(sizeof(AssociateRequestLegacy), 10, 13);
+      r.put16(8, uint16_t(f));
+      a = r.ask(true, kAssociate, sizeof(AssociateRequestLegacy));
+      CHECK(a.error == kErrInval && !a.associationProfile && a.associationProblem == kAssociateProblemAuth);
+    }
+    CHECK(authPathLegacy(0x02) == kAuthPathWpa2Psk && authPathLegacy(0x08) == kAuthPathWpa2Psk &&
+          authPathLegacy(0x10) == kAuthPathWpa2Psk && authPathLegacy(kAuthUpper8021x) == kAuthPathRefused);
     a = r.associate(sizeof(AssociateRequestLegacy), 10, 8);
     CHECK(a.error == 0 && a.associationProfile && a.associationLayout == 592 && a.associationProfileData.psk_len == 8);
+    r.wpaFlags = kAuthUpperWpa2Psk;
     a = r.associate(sizeof(AssociateRequest27), 6, 32);
     CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.psk_len == 64 &&
           a.associationProfileData.psk[0] == '6' && a.associationProfileData.psk[1] == '1');
@@ -1201,6 +1260,51 @@ int main()
     std::memcpy(&joined, r.at(0), sizeof joined);
     CHECK(joined.elementsLength == withoutRsn && joined.beaconInterval == 100 && (joined.capability & 0x11) == 0x11);
     CHECK(r.associate().error == 0 && r.ask(true, kDisassociate, 0).error == 0);
+  }
+
+  // ---- the FT_SAE word's profile meets the lane (WifiSta.h securityFits): an SAE profile has no fast transition, so it joins
+  // by the plain SAE selector when the access point offers one beside the fast-transition selector, and the lane refuses it —
+  // no frame goes out — when it does not
+  {
+    auto network = [](Sta &s, std::initializer_list<uint8_t> akm) {   // CCMP both ways, the key managements given, MFP required
+      ScanEntry &net = s.choice.net;
+      net = {};
+      net.capability = kDot11CapEss | kDot11CapPrivacy;
+      uint8_t e[40] = {48, 0, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, uint8_t(akm.size()), 0};
+      uint32_t n = 16;
+      for (uint8_t selector : akm) { e[n++] = 0; e[n++] = 15; e[n++] = 172; e[n++] = selector; }
+      e[n++] = 0xc0;
+      e[n++] = 0;
+      e[1] = uint8_t(n - 2);
+      net.rsnElementLength = uint8_t(n);
+      std::memcpy(net.rsnElement, e, n);
+      wmiParseRsn(net.security, net.rsnElement + 2, net.rsnElementLength - 2);
+    };
+    auto profile = [](Sta &s) {
+      s.options.flags = kStaFlagsDefault | kStaFlagSae;
+      s.security = PianoWifiSecSae;
+    };
+    for (uint8_t ft : {uint8_t(3), uint8_t(9)}) {   // FT over SAE, and its SHA-256 form
+      Sta alone;
+      network(alone, {ft});
+      profile(alone);
+      CHECK(!stadetail::securityFits(alone) && !alone.saeActive);
+      for (auto both : {std::initializer_list<uint8_t>{ft, 8}, std::initializer_list<uint8_t>{8, ft}}) {
+        Sta s;
+        network(s, both);
+        profile(s);
+        CHECK(stadetail::securityFits(s) && s.saeActive && s.akm == kRsnAkmSae && s.pairwise == kRsnCipherCcmp);
+      }
+    }
+    Sta plain;
+    network(plain, {8});   // WPA3_SAE alone: the SAE profile's own case
+    profile(plain);
+    CHECK(stadetail::securityFits(plain) && plain.akm == kRsnAkmSae);
+    Sta off;                // the lane off (piano-wifi-sae=0): the same profile never joins
+    network(off, {8});
+    off.options.flags = kStaFlagsDefault;
+    off.security = PianoWifiSecSae;
+    CHECK(!stadetail::securityFits(off));
   }
 
   // ---- the accept modes: unknown sets accepted, unknown gets zeroed at their own length (in pieces), VIRTUAL_IF_ROLE answered

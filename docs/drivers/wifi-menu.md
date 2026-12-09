@@ -528,14 +528,20 @@ window through `0x28f` is **unknown**: keep the whole request and log an unexpec
 The first WPA2-PSK/CCMP join builds its own RSN element from the selected scan entry's policy (our existing association-request
 builder) instead of depending on the unrecovered trailing IE offset; a separate RSN_IE set, if received, is retained and checked
 for consistency.
-The upper word's **SAE variant `0x40`** (the decoded 27.3 bit field, `20261116-wifi-re/JOIN.md:118`; ledger 18, 2026-12-08) becomes
-the `wpa3-sae` profile, the lane `piano-wifi-sae` gates at the level-7 boundary: it takes the passphrase (cipher 10) and refuses a
-derived PMK (cipher 6 with `0x40`: `the association did not form a usable join profile`, the refusal line naming `h0c 00000040` and
-the cipher). `0x02`, `0x08` and `0x10` (the PSK-SHA256 variant) stay the WPA2-PSK profile. Which words the 27.3 menu sends for a
-WPA3 network, and whether Associate2 gates SAE on a capability bit we do not advertise, is the tablet capture's to settle: a word
-that is none of the four (for example `0x48`, WPA2_PSK and SAE together) is refused with `authentication selector/flags are
-inconsistent` and its `h0c` in the line. An accepted one logs `PianoWifiMenuJoinProfile: menu join profile set (generation G): a
-network name of N byte(s), WPA3-SAE, with a passphrase, ...` (`tests/apple80211_host.cpp`, the SAE fixture).
+The upper word is one **enumerated value**, IO80211 27.3's own (`apple80211_authtype_uppertoStr`, 0x1c467af74; REA ledger 18,
+2026-12-09, which replaces the bit-field reading of `20261116-wifi-re/JOIN.md:118`): WPA `0x1`, WPA_PSK `0x2`, WPA2 `0x4`, WPA2_PSK
+`0x8`, FT_PSK `0x10`, LEAP `0x20`, 8021X `0x40`, FT_8021X `0x80`, WPS `0x100`, WAPI `0x200`, SHA256_PSK `0x400`, SHA256_8021X
+`0x800`, **WPA3_SAE `0x1000`**, FT_SAE `0x2000`, SHA384_8021X `0x4000`, SHA384_FT_8021X `0x8000`, AKM_24 `0x10000`, AKM_25 `0x20000`.
+WPA3_SAE and FT_SAE become the `wpa3-sae` profile, the lane `piano-wifi-sae` gates at the level-7 boundary: it takes the passphrase
+(cipher 10) and refuses a derived PMK (cipher 6 with `0x1000`: `the association did not form a usable join profile`, the refusal line
+naming `h0c 00001000`, the cipher and `upper auth WPA3_SAE`). The lane has no fast transition: an FT_SAE request joins by the plain SAE
+selector when the access point offers one, and the lane's security check refuses it when it does not. WPA_PSK, WPA2_PSK, FT_PSK and
+SHA256_PSK stay the WPA2-PSK profile (with the lane on, a SHA256_PSK network is joined by the PSK-SHA256 key management it asks for).
+`0x40` is **8021X**: a keyed `0x40` is refused with `authentication selector/flags are inconsistent` (it was taken for SAE from
+2026-12-08 to 2026-12-09), as is every other value and any two together (for example `0x1008`, WPA2_PSK and WPA3_SAE). An accepted
+one logs `PianoWifiMenuJoinProfile: menu join profile set (generation G): a network name of N byte(s), WPA3-SAE, with a passphrase,
+...` (`tests/apple80211_host.cpp`, the SET 20 block). The legacy 592-byte record's word is another encoding (its WPA2-Personal is
+`0x10`): `0x02`, `0x08` and `0x10` are its keyed requests and nothing else is.
 
 The other sizes: **AUTH_TYPE** 16 bytes (version, lower, upper, reserved, all 32-bit words; a 12-byte legacy set form is accepted
 as a compatibility convenience; lower 1 = open system, upper `0x10` = WPA2-Personal in our working binding). **RSN_IE** 264 bytes

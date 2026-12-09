@@ -709,11 +709,14 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
       }
     } else if (a.error) {
       if (a.associationHeaderValid) {
-        note80211("%s: ASSOCIATE refused: %s (layout %u; h00 %08x h04 %08x h08 %08x h0c %08x; credential length %u cipher %u; no profile kept)",
+        // The upper-auth word's name comes from IO80211's own table (the tablet capture of a WPA3 menu join reads it here).
+        note80211("%s: ASSOCIATE refused: %s (layout %u; h00 %08x h04 %08x h08 %08x h0c %08x; credential length %u cipher %u; no "
+                  "profile kept; upper auth %s)",
                   fIfName, associateProblemName(a.associationProblem), unsigned(a.associationLayout),
                   unsigned(a.associationHeader0), unsigned(a.associationHeader4), unsigned(a.associationHeader8),
                   unsigned(a.associationHeaderC), unsigned(a.associationCredentialLength),
-                  unsigned(a.associationCredentialCipher));
+                  unsigned(a.associationCredentialCipher),
+                  a.associationLayout == sizeof(AssociateRequest27) ? authUpperName(a.associationHeaderC) : "legacy");
       } else {
         note80211("%s: ASSOCIATE refused: %s (layout %u; no profile kept)", fIfName,
                   associateProblemName(a.associationProblem), unsigned(a.associationLayout));
