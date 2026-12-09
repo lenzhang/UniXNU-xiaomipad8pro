@@ -15,6 +15,10 @@
 //     malformed answer, no memory, the stop argument at every step. After each: everything off, the votes dropped, no violation.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. bringup_host.cpp QcomMdt.o -o /tmp/bringup_host && /tmp/bringup_host
 //   (VIDEO_HOST_ECHO=1 prints every log line; VIDEO_HOST_FW=<path> also checks the owner's vpu35_4v.mbn against the real pin.)
+// PianoRam.h's kernel half too (the step-41 case below runs the real pianoram::gate() over doubles of the kernel's answers).
+#define PIANO_RAM_KERNEL_HALF 1
+#include <cstdint>
+using ppnum_t = unsigned int;
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -2157,6 +2161,46 @@ static void testSmmuPieces()
   testram::bind();
 }
 
+// The doubles of the kernel's DRAM answers for the step-41 case: the pad2 unit under kernel A (efdbc228), as the step-2 capture
+// (video-step41-notes.txt) saw it. DarwinBoot 0006 publishes dram-size = the SUM of the banks (24 GiB), so base + size = 0x680000000
+// lies below the VM window; vm_last_phys is the window's end. (The other names are the kernel half's, unused by the case.)
+extern "C" {
+uint64_t gDramBase = 0x80000000ull, gDramSize = 0x600000000ull, vm_last_phys = 0xe00000000ull, vm_outside_last_phys = 0x100000000ull;
+bool piano_ram_page_managed(ppnum_t pn) { return pianovideo::testram::pageManaged(uint64_t(pn) << 12); }
+int arm_aperture_contains_pa(unsigned long long pa) { return pianovideo::testram::pageManaged(pa); }
+int arm_is_dram_address(uint64_t pa) { return pa >= gDramBase && pa < gDramBase + gDramSize; }
+}
+
+// Step 41 of the step-2 capture: "smmu: a page of the UC region or the table is not a 4 KiB page of XNU's RAM". The table the
+// kernel handed (0x8e40c4000, a managed page of the window) was refused because the probed top (0x680000000) lay below every page
+// of the window. With the gate's top (the VM's own end) the same table passes the check and the OAS gate. Before the fix the top
+// was gDramBase + gDramSize and this case failed on the first CHECK.
+static void testTableStorageUnderBankSumTop()
+{
+  using namespace pianovideo;
+  testram::bind();
+  std::vector<uint64_t> mem(vsmmu::kTablePages * 512);
+  vsmmu::Tables t;
+  t.cpu = mem.data();
+  t.pa = 0x8e40c4000ull;
+  CHECK(testram::pageManaged(t.pa) && arenaPagePa(t.pa));   // the KPI never was the problem
+  // The old top: base + size. The table is refused (the capture's V9c quarantine).
+  dramTopHook = []() { return gDramBase + gDramSize; };
+  CHECK(dramTop() == 0x680000000ull && !vsmmu::validTableStorage(t));
+  // The probed top of the fixed PianoRam.h gate(): reaches the window, and the table passes, as does the SMMU's OAS gate.
+  dramTopHook = []() { return pianoram::gate().top; };
+  CHECK(dramTop() == 0xe00000000ull && vsmmu::validTableStorage(t));
+  CHECK(!pianoram::gateWhy(pianoram::PaGate{dramTop()}, 36));
+  // Bounds still hold: a table that starts below the top and runs past it, a table at the top, and a firmware page are refused.
+  t.pa = 0xe00000000ull - 4096;
+  CHECK(!vsmmu::validTableStorage(t));
+  t.pa = 0xe00000000ull;
+  CHECK(!vsmmu::validTableStorage(t));
+  t.pa = 0x9c300000ull;
+  CHECK(!vsmmu::validTableStorage(t));
+  testram::bind();
+}
+
 static void testPoweredVerdict()
 {
   Clocks c;
@@ -2461,6 +2505,7 @@ int main()
   testPackets();
   testRpmhPieces();
   testSmmuPieces();
+  testTableStorageUnderBankSumTop();
   testPoweredVerdict();
   testIdleClock();
   testRealFirmware();
