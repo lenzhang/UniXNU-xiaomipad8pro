@@ -13,7 +13,7 @@ lines, ml_adopt_outside_memory prints it decoded, read only, no boot argument:
   piano-inherited-dma-why: final dwc3 DCTL 0x.. RUN_STOP <0|1> CSFTRST <0|1>, DSTS 0x.. DEVCTRLHLT <0|1>   (only for device-running;
                            xhci-running and ufs-doorbell have their own line)
   piano-inherited-dma-why: stop <stopped|not stopped>, ufs <verdict> (<n> pauses), usb <verdict> (<n> pauses)
-  piano-inherited-dma-why: pil gate 0x<g> (mpss y|n, adsp y|n, dma y|n, adopted y|n), finalize <n>; adsp before <v> (why <w>), hand-off <v> (why <w>)
+  piano-inherited-dma-why: pil gate 0x<g> (mpss y|n, adsp y|n, dma y|n, adopted y|n), finalize <n>; mpss route <r> verdict <v>; adsp before <v> (why <w>), hand-off <v> (why <w>)
   piano-inherited-dma-why: words <the 8 words in hex>
 
 or one line "absent" (an ADT without the placeholder), "malformed N bytes", "not written (0x..)" (a zeroed
@@ -47,8 +47,8 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 + *   piano-inherited-dma-why: final xhci USBCMD 0x<a> RS <0|1>, USBSTS 0x<b> HCHalted <0|1>                     (xhci-running)
 + *   piano-inherited-dma-why: final ufs UTRLDBR 0x<a> UTMRLDBR 0x<b>                                              (ufs-doorbell)
 + *   piano-inherited-dma-why: stop <stopped|not stopped>, ufs <verdict> (<n> pauses), usb <verdict> (<n> pauses)
-+ *   piano-inherited-dma-why: pil gate 0x<g> (mpss <y|n>, adsp <y|n>, dma <y|n>, adopted <y|n>), finalize <n>; adsp before
-+ *       <stopped|running|unknown> (why <name>), hand-off <...> (why <name>)                                       (one line)
++ *   piano-inherited-dma-why: pil gate 0x<g> (mpss <y|n>, adsp <y|n>, dma <y|n>, adopted <y|n>), finalize <n>; mpss route
++ *       <disabled|stock-name+survey> verdict <stopped|running|unknown>; adsp before <v> (why <name>), hand-off <v> (why <name>)
 + *   piano-inherited-dma-why: words <w0> <w1> <w2> <w3> <w4> <w5> <w6> <w7>
 + * The names are the firmware's (InheritedDma.h ExtraRamWhyName / ExtraRamCtrlName / ExtraRamQvName, AdspState.h ADSP_WHY_*).
 + */
@@ -111,11 +111,12 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 +	printf("piano-inherited-dma-why: stop %s, ufs %s (%u pauses), usb %s (%u pauses)\n",
 +	    (w[3] & 0xffffu) == 0 ? "stopped" : "not stopped", ML_WHY_NAME(ml_why_stop, w[3] >> 24), w[4] >> 16,
 +	    ML_WHY_NAME(ml_why_stop, (w[3] >> 16) & 0xffu), w[4] & 0xffffu);
-+	printf("piano-inherited-dma-why: pil gate 0x%x (mpss %s, adsp %s, dma %s, adopted %s), finalize %u; "
++	printf("piano-inherited-dma-why: pil gate 0x%x (mpss %s, adsp %s, dma %s, adopted %s), finalize %u; mpss route %s verdict %s; "
 +	    "adsp before %s (why %s), hand-off %s (why %s)\n",
 +	    w[7] & 0xfu, ML_WHY_YN(w[7], 1u), ML_WHY_YN(w[7], 2u), ML_WHY_YN(w[7], 4u), ML_WHY_YN(w[7], 8u), (w[7] >> 4) & 0xfu,
-+	    ML_WHY_NAME(ml_why_adsp, w[7] >> 28), ML_WHY_NAME(ml_why_adsp_why, (w[7] >> 8) & 0xffu),
-+	    ML_WHY_NAME(ml_why_adsp, (w[7] >> 24) & 0xfu), ML_WHY_NAME(ml_why_adsp_why, (w[7] >> 16) & 0xffu));
++	    (w[7] & (1u << 27)) ? "stock-name+survey" : "disabled", ML_WHY_NAME(ml_why_adsp, w[7] >> 30),
++	    ML_WHY_NAME(ml_why_adsp, (w[7] >> 28) & 3u), ML_WHY_NAME(ml_why_adsp_why, (w[7] >> 8) & 0xffu),
++	    ML_WHY_NAME(ml_why_adsp, (w[7] >> 24) & 3u), ML_WHY_NAME(ml_why_adsp_why, (w[7] >> 16) & 0xffu));
 +	printf("piano-inherited-dma-why: words %08x %08x %08x %08x %08x %08x %08x %08x\n",
 +	    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
 +}

@@ -83,7 +83,7 @@ WHY_FORMATS = (
     'piano-inherited-dma-why: final xhci USBCMD 0x%08x RS %u, USBSTS 0x%08x HCHalted %u\\n',
     'piano-inherited-dma-why: final ufs UTRLDBR 0x%08x UTMRLDBR 0x%08x\\n',
     'piano-inherited-dma-why: stop %s, ufs %s (%u pauses), usb %s (%u pauses)\\n',
-    'piano-inherited-dma-why: pil gate 0x%x (mpss %s, adsp %s, dma %s, adopted %s), finalize %u; '
+    'piano-inherited-dma-why: pil gate 0x%x (mpss %s, adsp %s, dma %s, adopted %s), finalize %u; mpss route %s verdict %s; '
     'adsp before %s (why %s), hand-off %s (why %s)\\n',
     'piano-inherited-dma-why: words %08x %08x %08x %08x %08x %08x %08x %08x\\n',
 )
@@ -293,19 +293,28 @@ def main():
               P + 'before count 3 known none; final unknown -1 device-running dwc3 a 0x10f00000 b 0x00934554\n' +
               P + 'final dwc3 DCTL 0x10f00000 RUN_STOP 0 CSFTRST 0, DSTS 0x00934554 DEVCTRLHLT 0\n' +
               P + 'stop not stopped, ufs idle (0 pauses), usb timeout (10000 pauses)\n' +
-              P + 'pil gate 0x3 (mpss y, adsp y, dma n, adopted n), finalize 1; adsp before stopped (why stopped), '
+              P + 'pil gate 0x3 (mpss y, adsp y, dma n, adopted n), finalize 1; mpss route disabled verdict stopped; adsp before stopped (why stopped), '
                   'hand-off stopped (why stopped)\n' +
               P + 'words 31594857 00000003 0502ffff 0103ffff 00002710 10f00000 00934554 00000013\n')
         check('0144 disk boot, all known (firmware vector "disk")', why_run(exe, data=words(vectors['disk'])),
               P + 'before count 3 known none; final count 3 known none a 0x00000000 b 0x00000000\n' +
               P + 'stop stopped, ufs idle (0 pauses), usb idle (0 pauses)\n' +
-              P + 'pil gate 0xf (mpss y, adsp y, dma y, adopted y), finalize 1; adsp before stopped (why stopped), '
+              P + 'pil gate 0xf (mpss y, adsp y, dma y, adopted y), finalize 1; mpss route disabled verdict stopped; adsp before stopped (why stopped), '
                   'hand-off stopped (why stopped)\n' +
               P + 'words 31594857 00000003 00000003 01010000 00000000 00000000 00000000 0000001f\n')
+        stock = list(vectors['disk'])
+        stock[7] |= 0x08000000
+        check('0144 stock MPSS route, survey stopped', why_run(exe, data=words(stock)).splitlines()[2],
+              P + 'pil gate 0xf (mpss y, adsp y, dma y, adopted y), finalize 1; mpss route stock-name+survey verdict stopped; '
+                  'adsp before stopped (why stopped), hand-off stopped (why stopped)')
+        stock[7] |= 0x40000000
+        check('0144 stock MPSS route, survey running', why_run(exe, data=words(stock)).splitlines()[2],
+              P + 'pil gate 0xf (mpss y, adsp y, dma y, adopted y), finalize 1; mpss route stock-name+survey verdict running; '
+                  'adsp before stopped (why stopped), hand-off stopped (why stopped)')
         check('0144 sticky: the read before ExitBootServices unknown (firmware vector "sticky")', why_run(exe, data=words(vectors['sticky'])),
               P + 'before unknown -1 unmapped dwc3; final unknown -1 sticky none a 0xffffffff b 0x00000000\n' +
               P + 'stop stopped, ufs idle (0 pauses), usb idle (0 pauses)\n' +
-              P + 'pil gate 0x1 (mpss y, adsp n, dma n, adopted n), finalize 1; adsp before unknown (why budget), '
+              P + 'pil gate 0x1 (mpss y, adsp n, dma n, adopted n), finalize 1; mpss route disabled verdict stopped; adsp before unknown (why budget), '
                   'hand-off running (why item-rx)\n' +
               P + 'words 31594857 0202ffff 0100ffff 01010000 00000000 ffffffff 00000000 21060911\n')
         xhci = [0x31594857, 0x00000002, 0x0703ffff, 0x01070000, 0, 0x00000001, 0x00000000, 0x00000013]
@@ -322,7 +331,7 @@ def main():
         check('0144 codes past the tables print "?"', why_run(exe, data=words(odd)).splitlines()[:3],
               [P + 'before count 7 ? ?; final unknown -1 ? ? a 0x00000001 b 0x00000002',
                P + 'stop not stopped, ufs ? (0 pauses), usb ? (0 pauses)',
-               P + 'pil gate 0x0 (mpss n, adsp n, dma n, adopted n), finalize 0; adsp before ? (why ?), hand-off ? (why ?)'])
+               P + 'pil gate 0x0 (mpss n, adsp n, dma n, adopted n), finalize 0; mpss route disabled verdict ?; adsp before ? (why ?), hand-off ? (why ?)'])
         check('0144 zeroed placeholder: not written', why_run(exe, data=bytes(32)), P + 'not written (0x00000000)\n')
         check('0144 no property: absent (an ADT without the placeholder)', why_run(exe), P + 'absent\n')
         check('0144 malformed (16 bytes)', why_run(exe, data=bytes(16)), P + 'malformed 16 bytes\n')
