@@ -391,6 +391,18 @@ restore_original() {
   esac
   original=$STATE/prev$dest
   stamp=$STATE/prev-sha256$dest
+  # A file this installer took over in Piano's own namespace was an earlier Piano overlay's copy (hand-deployed before the
+  # receipt existed), never Apple's or the owner's: a dropped row removes it, as a row it installed itself (r5u9z pad2: putting
+  # back the 12-02 copy of the retired piano-lw-quiet relaunched it at boot). Apple ships no com.unixnu.* job and nothing under
+  # /usr/local. The snapshot in $STATE/prev stays, as for the retired Aqua agents above.
+  case "$dest" in
+    /Library/LaunchDaemons/com.unixnu.piano-*.plist|/Library/LaunchAgents/com.unixnu.piano-*.plist|/usr/local/libexec/piano-*|/usr/local/bin/piano-*)
+      if [ -e "$original" ] || [ -L "$original" ] || [ -e "$stamp" ]; then
+        rm -f "$dst" || return 1
+        say "$dest: removed (no longer in the manifest; the copy it had replaced was an earlier Piano overlay's, kept in $STATE/prev)"
+        return 0
+      fi ;;
+  esac
   if [ -e "$original" ] || [ -L "$original" ] || [ -e "$stamp" ]; then
     sig=$(fingerprint "$original") || return 1
     case "$sig" in *unknown|*' ') return 1 ;; esac

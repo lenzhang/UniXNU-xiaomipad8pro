@@ -817,6 +817,7 @@ def installer_tests(tmp):
         check(sh([shell, str(tmp / tag / 'stage/install.sh'), '--bogus'], timeout=60, env=rig.env, capture_output=True).returncode == 2,
               f'{tag}: an unknown mode is refused')
         layer_tests(tmp, shell, tag)
+        own_overlay_tests(tmp, shell, tag)
 
 
 def reload_tests(tmp):
@@ -855,6 +856,36 @@ def reload_tests(tmp):
               following[:2] == [f'print {service}'] * 2 and len(following) == 4 and
               following[2] == following[3] and following[2].startswith('bootstrap system '),
               f'{tag}: fresh stage polls for the old system service and retries a transient bootstrap failure')
+
+
+def own_overlay_tests(tmp, shell, tag):
+    """A file in Piano's own namespace that this installer took over (an earlier overlay's hand-deployed copy, from before the
+    receipt) is removed when its row is dropped, never put back (r5u9z pad2: the 12-02 piano-lw-quiet came back and launchd
+    relaunched it at boot); a non-Piano file taken over the same way still comes back; the snapshots stay in $STATE/prev."""
+    rig = Rig(tmp / f'{tag}-own', shell)
+    label = 'com.unixnu.piano-oldq'
+    job, helper, other = f'/Library/LaunchDaemons/{label}.plist', '/usr/local/libexec/piano-oldq', '/usr/local/libexec/oldq-tool'
+    old = {job: job_plist(label, ['/bin/sh', helper, 'v0']), helper: b'#!/bin/sh\n# the 12-02 overlay copy\n', other: b'owner conf\n'}
+    for dest, data in old.items():
+        write(rig.root(dest), data, 0o644)
+    cli = ('cli', True, [('/usr/local/bin/cli', '0755', b'#!/bin/sh\necho cli\n')])
+    unit = ('piano-oldq', True, [(job, '0644', job_plist(label, ['/bin/sh', helper])), (helper, '0755', b'#!/bin/sh\n# release\n'),
+                                 (other, '0644', b'release conf\n')])
+    rig.files([cli, unit])
+    code, out = rig.run('--live')
+    prev = tmp / f'{tag}-own/root/private/var/db/piano-userland/prev'
+    check(code == 0 and out.count('was not installed by this installer') == 3 and f'system/{label}' in rig.loaded(),
+          f'{tag}: own overlay: the earlier copies taken over (snapshots made), the job loaded')
+    rig.files([cli])
+    code, out = rig.run('--live')
+    check(code == 0 and not rig.root(job).exists() and not rig.root(helper).exists() and f'system/{label}' not in rig.loaded() and
+          out.count("an earlier Piano overlay's") == 2, f'{tag}: own overlay: the dropped Piano rows are removed, not put back ({out[-200:]})')
+    check(rig.root(other).read_bytes() == b'owner conf\n' and out.count('the file it had replaced is back') == 1,
+          f'{tag}: own overlay: a file outside the Piano namespace still comes back byte for byte')
+    check((prev / job.lstrip('/')).read_bytes() == old[job] and (prev / helper.lstrip('/')).read_bytes() == old[helper],
+          f'{tag}: own overlay: the snapshots of the earlier copies stay')
+    code, out = rig.run('--check')
+    check(code == 0, f'{tag}: own overlay: --check passes after the drop ({out[-160:]})')
 
 
 def layer_tests(tmp, shell, tag):
