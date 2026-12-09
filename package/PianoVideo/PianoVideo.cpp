@@ -502,6 +502,94 @@ struct NativeOp {
   }
 };
 
+// ----------------------------------------------------------------------------------------------------------- the page-list API
+// The session arena's pages without a kernel mapping (REA-arena-kernel-va §3, REA-arena-kva-linkcheck §1-3): XNU's page-list
+// entry and the VM's per-page primitives, linked by name the way NativeUfs externs the page counters (each is one definition in
+// the k27 kernel). The handles are opaque: VideoArena.h's PageArena walks the list with vm_page_get_next and asks each page for
+// its PA, and no vm_page field is read here. The widths are the k27 tree's own prototypes: vm_pageout_xnu.h (vm_page_alloc_list
+// answers kern_return_t and takes a 64-bit vm_size_t; kma_flags_t is uint32 and KMA_ZERO is KMEM_ZERO, 0x80), mach/vm_types.h
+// (ppnum_t uint32, vm_tag_t uint16), vm_resident.c (vm_page_wire wants the page-queues lock held; vm_page_free_unlocked is the
+// free that unwinds a wired page), osfmk/arm/pmap (pmap_zero_page zeroes one physical page: what KMA_ZERO does for each page).
+extern "C" {
+struct piano_video_page;   // XNU's vm_page, opaque: a handle is a pointer to it
+using PianoVideoPage = struct piano_video_page;
+extern int vm_page_alloc_list(unsigned long long page_count, unsigned int flags, PianoVideoPage **list);
+extern PianoVideoPage *vm_page_get_next(PianoVideoPage *page);
+extern unsigned int vm_page_get_phys_page(PianoVideoPage *page);
+extern void vm_page_lock_queues(void);
+extern void vm_page_unlock_queues(void);
+extern void vm_page_wire(PianoVideoPage *page, unsigned short tag, int check_memorystatus);
+extern void vm_page_free_unlocked(PianoVideoPage *page);
+extern void pmap_zero_page(unsigned int page);
+}
+constexpr unsigned int kPageListZero = 0x80;   // KMA_ZERO
+// VideoArena.h PageArena's Api, the kernel's: the page list, a zero and a clean per page, the physical descriptor over the PA
+// list and the kernel views of the CPU-touched buffers. flush_dcache64(pa, 4096, 1) cleans a page to the Point of Coherence
+// through the kernel's physical alias of every page of RAM (osfmk/arm/caches.c, the cross-CPU dispatch included), which the
+// allocator's zeroing does not: it zeroes through a copyback alias and flushes nothing.
+struct KernelPageApi {
+  using Page = PianoVideoPage;
+  using Map = IOMemoryMap;
+  IOMemoryDescriptor *memory = nullptr;   // the physical descriptor over the page list, by reference
+  IOAddressRange *ranges = nullptr;       // its ranges: one {PA, 4096} a page
+  unsigned count = 0;
+  // The list comes out newest page first (the entry prepends each page it grabs); the arena numbers its pages in walk order.
+  Page *pages(unsigned n)
+  {
+    Page *list = nullptr;
+    return vm_page_alloc_list(n, kPageListZero, &list) == 0 && list ? list : nullptr;
+  }
+  static Page *next(Page *page) { return vm_page_get_next(page); }
+  static uint64_t pa(Page *page) { return uint64_t(vm_page_get_phys_page(page)) * 4096; }
+  // Grabbed pages are not wired: the arena wires its own, one under each hold of the page-queues lock.
+  static void wire(Page *page)
+  {
+    vm_page_lock_queues();
+    vm_page_wire(page, 0, 0);   // VM_KERN_MEMORY_NONE, no memorystatus check
+    vm_page_unlock_queues();
+  }
+  static void free(Page *page) { vm_page_free_unlocked(page); }   // unwinds the wiring, then the free list
+  static void zero(uint64_t address) { pmap_zero_page(unsigned(address >> 12)); }
+  static void clean(uint64_t address) { flush_dcache64(address, 4096, 1); }
+  // A physical descriptor is wired by definition: no prepare, and no kernel VA until something maps it. The ranges stay
+  // ours (kIOMemoryAsReference): the backing outlives the descriptor, and frees the array only after it.
+  bool describe(uint64_t *pas, unsigned n)
+  {
+    ranges = IONew(IOAddressRange, n);
+    if (!ranges) return false;
+    for (unsigned i = 0; i < n; ++i) {
+      ranges[i].address = pas[i];
+      ranges[i].length = 4096;
+    }
+    count = n;
+    memory = IOMemoryDescriptor::withOptions(ranges, n, 0, nullptr,
+        kIOMemoryTypePhysical | kIOMemoryAsReference | kIOMemoryMapperNone | kIODirectionInOut, kIOMapperSystem);
+    if (memory && memory->getLength() == uint64_t(n) * 4096) return true;
+    if (memory) memory->release();
+    memory = nullptr;
+    IODelete(ranges, IOAddressRange, count);
+    ranges = nullptr;
+    count = 0;
+    return false;
+  }
+  // One CPU-touched buffer's kernel view, in the kernel's shared data range and only as large as the buffer. No kIOMapPrefault:
+  // it needs a descriptor prepared with a UPL, which a physical one never has.
+  Map *map(uint64_t off, uint64_t bytes)
+  {
+    return memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache, off, bytes);
+  }
+  static volatile uint8_t *address(Map *map) { return reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()); }
+  static void unmap(Map *map) { map->release(); }
+  void undescribe()
+  {
+    if (memory) memory->release();   // the completion a physical descriptor implies
+    memory = nullptr;
+    if (ranges) IODelete(ranges, IOAddressRange, count);
+    ranges = nullptr;
+    count = 0;
+  }
+};
+
 // ------------------------------------------------------------------------------------------------------------- the kernel's Hw
 struct KernelHw {
   // MMIO, time, the log
@@ -846,22 +934,23 @@ struct KernelHw {
   IOMemoryMap *ucMap = nullptr;
   bool ucPrepared = false, tablePrepared = false;
 
+  // One session's arena on physical pages (VideoArena.h PageArena over the page-list API above): the pages, the physical
+  // descriptor, the kernel views of the CPU-touched buffers, and their PA list. No whole-arena kernel mapping.
   struct ArenaBacking {
-    IOBufferMemoryDescriptor *memory = nullptr;
-    IOMemoryMap *map = nullptr;
-    uint64_t *pages = nullptr;
+    session::PageArena<KernelPageApi> arena;
+    uint64_t *pages = nullptr;   // the PA list (arenaPages): 8 bytes a page, the SMMU build's and paRuns' input as before
     uint32_t bytes = 0;
-    bool prepared = false;
     ~ArenaBacking()
     {
-      if (map) map->release();
-      if (memory) {
-        if (prepared) memory->complete();
-        memory->release();
-      }
+      arena.release();   // the views, then the descriptor, then every page
       if (pages) IOFreeData(pages, uint64_t(bytes / 4096) * sizeof(*pages));
     }
   };
+  // SessionArena::view (VideoSession.h): the kernel view of one CPU-touched buffer, taken on request.
+  static volatile uint8_t *arenaView(void *owner, const session::Buffer &b)
+  {
+    return static_cast<ArenaBacking *>(owner)->arena.view(b);
+  }
   session::ArenaCache<ArenaBacking> arenaCache;
   IOLock *arenaCacheLock = nullptr;
   thread_call_t arenaDecay = nullptr;
@@ -903,8 +992,8 @@ struct KernelHw {
     freeArena(expired);
   }
   /* The row from the counters (plain 64-bit stores: the kernel copies the row whole, and no decision reads one). The decay
-   * arena is backed and wired with nothing reaching it; the session arena and the SMMU tables are contiguous allocations today
-   * (the policy's G1 leaves: the arena is one run by its alignment), so they count under contiguous as well. */
+   * arena is backed and wired with nothing reaching it; the session arena (wired pages behind the SMMU's G1 leaves, page by
+   * page) and the SMMU tables are DMA memory this driver holds, so they count under contiguous as well. */
   void syncLedger()
   {
     const uint64_t active = __atomic_load_n(&activeArenaBytes, __ATOMIC_RELAXED);
@@ -932,7 +1021,7 @@ struct KernelHw {
     if (backing) __atomic_fetch_add(&hw.reclaimedArenaBytes, bytes, __ATOMIC_RELAXED);
     freeArena(backing);
     hw.syncLedger();
-    return bytes;   // the backing's pages went with the descriptor
+    return bytes;   // the backing's pages went with it
   }
   void startArenaCache()
   {
@@ -1058,22 +1147,17 @@ struct KernelHw {
            (unsigned long long)tableBytes(d.tablePages), d.tablePages);
     return true;
   }
+  // A fresh backing: `bytes` of ordinary pages from the page-list entry (M0: the kernel page size, so the table maps each its
+  // own leaf), every page zeroed by the allocator and cleaned to the Point of Coherence, behind one physical descriptor. No
+  // IOBufferMemoryDescriptor and no kernel mapping of the arena: the pages, their PA list and the descriptor take no kernel VA
+  // (REA-arena-kernel-va §3, REA-arena-kva-linkcheck §3). Every page must be one the VM manages and none may repeat a page of
+  // the core, of another arena or its own.
   bool wireArena(ArenaBacking &backing, const Dma &d)
   {
     const unsigned count = backing.bytes / 4096;
-    // M0: at the kernel page size (VideoArena.h kArenaAllocAlign), so XNU hands out ordinary pages; the table maps them one
-    // leaf each. Any larger alignment made XNU carve the whole arena out physically contiguously.
-    backing.memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-        IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone), backing.bytes, session::kArenaAllocAlign);
-    if (!backing.memory || backing.memory->getLength() != backing.bytes) return false;
-    backing.prepared = backing.memory->prepare() == kIOReturnSuccess;
-    if (!backing.prepared) return false;
-    backing.map = backing.memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache | kIOMapPrefault);
-    if (!backing.map || backing.map->getLength() != backing.bytes) return false;
-    const vm_offset_t va = backing.map->getVirtualAddress();
-    if (!va || va % session::kArenaAllocAlign) return false;
     backing.pages = static_cast<uint64_t *>(IOMallocData(uint64_t(count) * sizeof(uint64_t)));
     if (!backing.pages) return false;
+    if (!backing.arena.attach(backing.pages, backing.bytes)) return false;
     unsigned slots = 4096;
     const unsigned needed = count + vsmmu::kUcPages + 1 + unsigned(tableBytes(d.tablePages) / 4096);
     while (slots / 2 < needed) slots *= 2;
@@ -1081,21 +1165,28 @@ struct KernelHw {
     if (!ledger) return false;
     bool ok = rememberCore(d, ledger, slots);
     for (unsigned i = 0; ok && i < count; ++i) {
-      const uint64_t offset = 4096ull * i;
-      IOByteCount segment = 0;
-      const uint64_t pa = backing.memory->getPhysicalSegment(offset, &segment, kIOMemoryMapperNone);
-      ok = segment >= 4096 && rememberPage(pa, ledger, slots) && ml_vtophys(va + offset) == pa;
-      if (!ok) ::note("session arena page refused index %u PA %#llx", i, (unsigned long long)pa);
-      backing.pages[i] = pa;
+      ok = rememberPage(backing.pages[i], ledger, slots);
+      if (!ok) ::note("session arena page refused index %u PA %#llx", i, (unsigned long long)backing.pages[i]);
     }
     IOFreeData(ledger, uint64_t(slots) * sizeof(uint64_t));
     return ok;
   }
-  // One session's arena (VideoSession.h SessionArena): a fresh backing, or the parked one when the layout matches. core is the
-  // live core memory: its pages join the uniqueness ledger, and its tables are the ones the arena is mapped through.
-  // The log line carries the backing's physically contiguous runs (pa-runs; 1 was the contiguous arena) and the time the
-  // backing took to get (alloc-us), for CK8: how close a 684 MiB open is to failing after hours of use.
-  bool arenaAlloc(SessionArena &a, const Dma &core, uint32_t bytes, const session::Layout &)
+  bool refuseArena(uint32_t bytes, const char *what)
+  {
+    refusedArenaBytes += bytes;
+    syncLedger();
+    ::note("session arena allocation refused bytes %u: %s", bytes, what);
+    return false;
+  }
+  // One session's arena (VideoSession.h SessionArena): a fresh backing, or the parked one when the layout's size matches. core
+  // is the live core memory: its pages join the uniqueness ledger, and its tables are the ones the arena is mapped through.
+  // layout is the session's, and copyOut (SessionArena) whether it reads its pictures back: the CPU-touched buffers (VideoArena.h
+  // cpuTouched) take their kernel views here, before the firmware OPEN, so a kernel map with no room for one refuses the
+  // session as an arena refusal (leaseLayout's reclaim and retry), never at its first picture.
+  // The log line carries the backing's physically contiguous runs (pa-runs; 1 was the contiguous arena), the time the backing
+  // took to get (alloc-us), for CK8: how close a 684 MiB open is to failing after hours of use, and the kernel VA the session
+  // holds for it (kernel-va-bytes; the arena itself holds none) with the number of its views.
+  bool arenaAlloc(SessionArena &a, const Dma &core, uint32_t bytes, const session::Layout &layout)
   {
     const uint64_t started = nowUs();
     auto *backing = takeIdleArena();
@@ -1104,31 +1195,38 @@ struct KernelHw {
       backing = nullptr;
     }
     const bool reused = backing != nullptr;
-    if (!backing) {
+    if (backing) {
+      // The parked arena is zeroed and cleaned again for this session, page by page (the whole-arena bzero and cleanToPoc
+      // it replaces): nothing the previous session decoded is left in it.
+      if (!backing->arena.attach(backing->pages, bytes)) {
+        delete backing;
+        return refuseArena(bytes, "parked pages");
+      }
+    } else {
       backing = new ArenaBacking;
       if (!backing) return false;
       backing->bytes = bytes;
       if (!wireArena(*backing, core)) {
         delete backing;
-        refusedArenaBytes += bytes;
-        syncLedger();
-        ::note("session arena allocation refused bytes %u", bytes);
-        return false;
+        return refuseArena(bytes, "pages");
       }
     }
+    if (!backing->arena.takeViews(layout, a.copyOut)) {
+      delete backing;
+      return refuseArena(bytes, "CPU views");
+    }
     const uint64_t allocUs = nowUs() - started;
-    auto *base = reinterpret_cast<uint8_t *>(backing->map->getVirtualAddress());
-    bzero(base, bytes);
-    ::cleanToPoc(base, bytes);
-    a.arena = base;
+    a.arena = nullptr;
+    a.view = arenaView;
     a.arenaPages = backing->pages;
     a.arenaBytes = bytes;
     a.owner = backing;
     a.mixed = true;
     __atomic_store_n(&activeArenaBytes, bytes, __ATOMIC_RELAXED);
     syncLedger();
-    ::note("session arena %s bytes %u pages %u pa-runs %u alloc-us %llu", reused ? "reused" : "allocated", bytes, bytes / 4096,
-           session::paRuns(backing->pages, bytes / 4096), (unsigned long long)allocUs);
+    ::note("session arena %s bytes %u pages %u pa-runs %u alloc-us %llu kernel-va-bytes %llu views %u", reused ? "reused" : "allocated",
+           bytes, bytes / 4096, session::paRuns(backing->pages, bytes / 4096), (unsigned long long)allocUs,
+           (unsigned long long)backing->arena.mappedBytes(), backing->arena.viewCount);
     return true;
   }
   // The arena object reads empty afterwards; its backing is parked for the next matching layout or freed.
@@ -1138,6 +1236,7 @@ struct KernelHw {
     a.owner = nullptr;
     a.arenaPages = nullptr;
     a.arena = nullptr;
+    a.view = nullptr;
     a.arenaBytes = 0;
     a.mixed = false;
     __atomic_store_n(&activeArenaBytes, 0, __ATOMIC_RELAXED);
@@ -1163,8 +1262,10 @@ struct KernelHw {
   }
   IOMemoryDescriptor *loanArena(const SessionArena &a, const session::Buffer &b)
   {
+    // A sub-range of the physical descriptor: its mapping, when the consumer takes one, lands in its own task.
     auto *backing = static_cast<ArenaBacking *>(a.owner);
-    return backing ? IOSubMemoryDescriptor::withSubRange(backing->memory, b.off, b.size, kIODirectionInOut) : nullptr;
+    IOMemoryDescriptor *memory = backing ? backing->arena.api.memory : nullptr;
+    return memory ? IOSubMemoryDescriptor::withSubRange(memory, b.off, b.size, kIODirectionInOut) : nullptr;
   }
   void hashActive(const volatile uint8_t *base, char text[65])
   {
@@ -1946,6 +2047,11 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   // The selection the layout is built from is this session's own input (never a field of the shared core).
   mem.selection.avcWidth=codedWidth;mem.selection.avcHeight=codedHeight;
   mem.selection.hevc=format->isHevc();mem.selection.vp9=format->isVp9();mem.selection.av1=format->isAv1();mem.selection.bitdepth=format->depth;
+  // Whether this session reads its pictures back through the CPU (SessionArena::copyOut, VideoSession.h): every RAW slot of
+  // one that copies takes a kernel view when its arena is leased. Direct output needs a sized layout (general, as directPages
+  // below requires); the legacy layout always copies. A session that loses direct output after the lease (no page list for its
+  // destinations) takes each RAW slot's view when it first copies out of it.
+  mem.arena.copyOut=!owner->directMode||!codedWidth;
   const bool resident=core.firstHfi;
   if (resident) {
     rc=core.prepareResidentSession(mem);
@@ -2100,20 +2206,24 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
   session::SelfTest<Bringup<KernelHw>>::OutputFrame f;
   if(!o.tx.popOutput(f)){loan->release();return o.tx.fail(kErrHfi);}
   // Direct output: the armed slot's leaves name the destination, so the picture is already there and the arena's own
-  // pages under this slot hold nothing. The loan stays the ledger's handle; there is no CPU view to copy from.
+  // pages under this slot hold nothing. The loan stays the ledger's handle; there is no CPU view to copy from. Without a
+  // destination the same session copies out of its arena slot (VideoDirect.h kDirectArenaSlot) like any other: through that
+  // slot's kernel view (SessionArena::cpu), taken the first time here, and a kernel map with no room for it ends the session.
   const bool direct=o.directMode&&o.armed==int(f.index)&&o.armedDirect&&f.bytes;
+  volatile uint8_t *raw=direct?nullptr:o.mem.arena.cpu(*b);
+  if(!raw&&!direct){loan->release();return o.tx.fail(kErrNoMemory);}
   if(o.directMode&&o.armed==int(f.index)){
     if(direct)++gDirectStats.pictures;else if(f.bytes)++gDirectStats.copied;
     o.armed=-1;o.armedDirect=false;
   }
   if (o.mem.arena.mixed && f.bytes && !direct) {
     // RAW DMA completed before the loan. The CPU only reads this aligned buffer.
-    ::cleanToPoc(const_cast<const uint8_t *>(o.mem.arena.arena + b->off), b->size);
+    ::cleanToPoc(const_cast<const uint8_t *>(raw), b->size);
   }
   o.loans[f.index]=loan;
-  frame->memory=loan;frame->cpu=direct?nullptr:o.mem.arena.arena+b->off;frame->length=b->size;
+  frame->memory=loan;frame->cpu=raw;frame->length=b->size;
   frame->direct=direct;
-  frame->deviceMemory=false;   // the arena is VM pages with a copyback alias: ordinary loads
+  frame->deviceMemory=false;   // the slot's view is a copyback kernel mapping: ordinary loads
   frame->fbdUs=f.fbdUs;frame->iova=b->iova();frame->token=f.token;frame->index=f.index;
   const auto &l=o.mem.layout;const auto &psc=o.tx.psc;
   const uint32_t width=l.picWidth();

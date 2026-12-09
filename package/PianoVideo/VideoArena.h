@@ -135,10 +135,11 @@ struct ArenaCache {
   }
 };
 
-// M0: a session arena is allocated at the kernel page size. IOBufferMemoryDescriptor makes any larger alignment physically
-// contiguous (alignment > page_size sets kIOMemoryPhysicallyContiguous, then IOKernelAllocateWithPhysicalRestrict calls
-// kmem_alloc_contig); at the page size the arena is ordinary wired pages and the SMMU gives each its own 4 KiB leaf. The
-// buffer guards and the 2 MiB IOVA rounding are unchanged: every buffer sits at a 16 KiB offset of a page-aligned base.
+// M0: a session arena is kernel pages. It was an IOBufferMemoryDescriptor allocated at the page size (any larger alignment
+// makes one physically contiguous: alignment > page_size sets kIOMemoryPhysicallyContiguous, then IOKernelAllocateWithPhysicalRestrict
+// calls kmem_alloc_contig); it is the page-list backing now (PageArena below). Either way the arena is ordinary pages and the
+// SMMU gives each its own 4 KiB leaf. The buffer guards and the 2 MiB IOVA rounding are unchanged: every buffer sits at a
+// 16 KiB offset of a page-aligned base.
 constexpr uint32_t kArenaAllocAlign = 4096;
 static_assert(kArenaAllocAlign == 4096 && !(16384 % kArenaAllocAlign), "a page-sized allocation keeps every buffer on its pages");
 // The physically contiguous runs of a page list, in page order: 1 for the contiguous arena XNU used to make, the page count
