@@ -179,7 +179,7 @@ int main()
     own.ppet5g.numssM1 = 1;
     own.ppet5g.ruMask = 0xf;
     const PhyChoice he = phyChoose(ap, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, false, &own, nullptr});
-    CHECK(he.kind == kPhyHe && he.he && he.bw80 && !he.bw160);
+    CHECK(he.kind == pianowifi::kPhyHe && he.he && he.bw80 && !he.bw160);
     CHECK(he.phyMode == kWmiModeHe80 && kWmiModeHe80 == 18u);
     CHECK(he.centerFreq == 5210);   // the VHT operation's segment centre, kept
     CHECK((he.peerFlags & kWmiPeerFlagHe) && (he.peerFlags & kWmiPeerFlag80) && (he.peerFlags & kWmiPeerFlagVht));
@@ -191,11 +191,11 @@ int main()
     wide.vhtOp[1] = 50;
     const RegDomain reg = cnRules();
     const PhyChoice he160 = phyChoose(wide, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, true, &own, &reg});
-    CHECK(he160.kind == kPhyHe && he160.bw160 && he160.phyMode == kWmiModeHe160);
+    CHECK(he160.kind == pianowifi::kPhyHe && he160.bw160 && he160.phyMode == kWmiModeHe160);
     ScanEntry noName = wide;
     noName.heCap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G);   // the network names no 160
     const PhyChoice refused = phyChoose(noName, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, true, &own, &reg});
-    CHECK(refused.kind == kPhyHe && !refused.bw160 && !refused.bw80);
+    CHECK(refused.kind == pianowifi::kPhyHe && !refused.bw160 && !refused.bw80);
     CHECK(!(refused.peerFlags & kWmiPeerFlag160) && !(refused.peerFlags & kWmiPeerFlag80));
     CHECK(refused.bw40 && refused.phyMode == kWmiModeHe40);   // the 40 MHz below it (the fixture's HT operation names it)
   }

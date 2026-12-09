@@ -513,7 +513,7 @@ static void testMediaDefault()
 
 // wifi-gap (20261130-gap-wifi-bands): CHANNELS_INFO's 40MHZ/80MHZ byte arrays carry the domain's AUTO-BW merged width per
 // channel (CN's 5150-5350 merge puts the 80 byte on 36-64; the 27.3 parser has no 160 byte), and PHY_MODE's active mode
-// follows the association's PHY (11ac on VHT; 11n otherwise; 0 idle).
+// follows the association's PHY (11ax on HE, 11ac on VHT, 11n otherwise; 0 idle). Ledger 26 pins Apple's literal bit values.
 static void testWifiGapWidthsAndPhy()
 {
   RegulatorySnapshot snap;
@@ -539,16 +539,54 @@ static void testWifiGapWidthsAndPhy()
   CHECK(info[kChannelsInfo40At] == 5 && info[kChannelsInfo80At] == 6);
   CHECK(info[kChannelsInfoChannelAt + 4 * kLegacyChannelsInfoStride] == 5 &&
         info[kChannelsInfoChannelAt + 5 * kLegacyChannelsInfoStride] == 6);
-  // the active PHY mode of an association
+  // the active PHY mode of an association, and Apple's exact 27.3 bit vocabulary (REA ledger 26)
+  CHECK(a80211::kPhyHe == 0x100 && kPhyBe == 0x200 && (kPhySupported & a80211::kPhyHe) && !(kPhySupported & kPhyBe));
+  CHECK(kChan20MHz == 0x2 && kChan40MHz == 0x4 && kChan80MHz == 0x400 && kChan160MHz == 0x800 && kChanActive == 0x80);
   Rig r;
   CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(4) == kPhySupported && r.u32(8) == 0);
   r.st.association.associated = true;
   CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == kPhy11n);
   r.st.association.vht = true;
   CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == kPhy11ac);
+  piano_wifi_assoc_snapshot raw = {};
+  raw.associated = 1;
+  raw.reserved = 3;   // WifiHtVht.h PhyKind HE
+  r.st.association = associationFromSnapshot(raw);
+  CHECK(r.st.association.he && !r.st.association.vht);
+  CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(4) == kPhySupported && r.u32(8) == a80211::kPhyHe);
   r.st.association.associated = false;
-  r.st.association.vht = false;
   CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == 0);
+
+  // A scan record never inherits the associated link's width: fillScanResult passes widthMhz=0, so it stays a 20 MHz channel.
+  Bss bss = {};
+  bss.freq = 5180;
+  bss.channel = 36;
+  ScanResult scan;
+  fillScanResult(scan, bss);
+  CHECK(scan.channel.flags == (kChan20MHz | kChan5GHz));
+}
+
+static void testPhyTelemetryAndLqmShapes()
+{
+  Rig r;
+  r.st.association.associated = true;
+  // Snapshot v5 has no MCS/GI/NSS fields. These ids must be real value() answers, not the unknown-GET fallback, and must not
+  // manufacture NSS=2 (or any other value) from the station's join log. Both the req_val and {version,value} forms are pinned.
+  for (int32_t type : {kGuardInterval, kMcs, kMcsVht, kTxNss, kMaxNssForAp, kLqmConfig}) {
+    Answer a = r.ask(false, type, 0, false);
+    CHECK(a.error == 0 && !a.accepted && r.rq.value == 0 && r.st.acceptedUnknown == 0);
+    a = r.ask(false, type, 8);
+    CHECK(a.error == 0 && a.wrote == 8 && !a.accepted && r.u32(0) == 1 && r.u32(4) == 0 && r.st.acceptedUnknown == 0);
+  }
+  CHECK(kLqmSummaryBytes == 5536);
+  Answer a = r.ask(false, kLqmSummary, kLqmSummaryBytes);
+  CHECK(a.error == 0 && a.wrote == kLqmSummaryBytes && !a.accepted && r.st.acceptedUnknown == 0);
+  for (uint32_t i = 0; i < kLqmSummaryBytes; ++i) CHECK(r.at(i)[0] == 0);
+  CHECK(r.at(kLqmSummaryBytes)[0] == 0xa5);   // exactly the reply, no scratch overrun into the caller's next byte
+  a = r.ask(false, kLqmSummary, 16);
+  CHECK(a.error == 0 && a.wrote == 16 && r.u32(0) == 0 && r.u32(12) == 0);
+  a = r.ask(false, kLqmSummary, 0, false);
+  CHECK(a.error == kErrInval && !a.accepted && r.st.acceptedUnknown == 0);
 }
 
 static void testSleepAwareScanResults()
@@ -594,6 +632,7 @@ int main()
   testSleepAwareScanResults();
   testMediaDefault();
   testWifiGapWidthsAndPhy();
+  testPhyTelemetryAndLqmShapes();
   testRegulatorySnapshot();
   testPowerAndAvailabilityEvents();
   // Replay validated SET19 -> production boot guard -> owner -> coherent GET
@@ -1342,7 +1381,7 @@ int main()
     ScanResult joined;
     std::memcpy(&joined, r.at(0), sizeof joined);
     CHECK(joined.ssidLength == 4 && std::memcmp(joined.ssid, "test", 4) == 0 && joined.bssid[5] == 0x55 &&
-          joined.rssi == -47 && (joined.capability & 0x11) == 0x11);
+          joined.rssi == -47 && (joined.capability & 0x11) == 0x11 && joined.channel.flags == (kChan20MHz | kChan5GHz));
     auto &candidate = r.st.scan.bss[0];
     std::memcpy(candidate.bssid, bssid, sizeof bssid);
     candidate.rsnLength = 4;
