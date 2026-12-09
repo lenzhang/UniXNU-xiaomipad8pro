@@ -29,6 +29,30 @@ reads, each with the channel's done status clean, a failed read restarting the a
 [2026-01-01, 2100-01-01), takes the ADT's `piano-clock-floor` (`piano_rtc_pick`), not 1970. New console lines: `the SDAM offset
 cell read N times before two agreed`, `... does not read the same twice (N reads): the calendar takes the ADT's clock floor`.
 Host tests: `power_host.cpp` (torn first read, persistent disagreement, out of range, the normal path). Not run on a tablet yet.
+(Round 2 below shows this was not the cause of the 16-18 h gap: the kernel never read the cell at bsd_init. The stable read stays; it
+now runs, for the first time, through the board clock.)
+
+## 0a''. 2026-12-09, round 2: the boot calendar was the version-string floor; the RTC is now the platform's board clock
+
+- **Root cause.** `clock_initialize_calendar` (bsd_init) takes `PEGetUTCTimeOfDay` -> `ArmDTPlatform::getGMTTimeOfDay`. That
+  function answers the kernel version string's date (the build time read as UTC, the zone token skipped, less one day: 16 h behind the
+  real build moment) unless a board clock is registered with `armdt_platform_clock_register`, and then answers the clock when it
+  gives a date not before that floor. Nothing registered one, so the platform never answered 0: the `*secs == 0` hook never fired,
+  `piano_rtc_calendar` (the RTC, the SDAM cell, the `piano-rtc:` lines) never ran, and every boot started at the floor (K2
+  1796693061 = 2026-12-08 01:24:21 UTC, K3 1796710911; both = the version strings). The 0a' torn-read theory is refuted.
+- **The change (0060).** With `piano-rtc=1` a `STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_rtc_clock_init)` hook calls
+  `armdt_platform_clock_register(piano_rtc_clock_read, NULL)`. The reader returns 0 and `piano_rtc_calendar`'s date (count + the SDAM
+  cell, the same plausibility check; the ADT floor when the RTC gives none) and -1 otherwise; the set function is NULL, so the kernel
+  stays read-only. `getGMTTimeOfDay` keeps the floor for a stale cell (`now >= built`). The `*secs == 0` hook stays for a platform that
+  answers 0. Without `piano-rtc=1` nothing is registered. Side effects: the VM line (no SPMI) keeps the floor, now the calendar's
+  start instead of 1970; a wake that is not taken by 0062's exact `piano_s2idle_take_wake_utc` reads the RTC (1 s resolution)
+  instead of the floor.
+- **What the RAM boot must show** (`piano-rtc=1`, no `piano-rtc-offset`): (1) early console, before launchd:
+  `piano-rtc: RTC_RW APID <a> (owner EE <e>), EN_CTL 0x.., offset <CELL> from the SDAM cell` and
+  `piano-rtc: count <C> + offset <CELL> = <U>, <date> UTC: the calendar starts there` with the real date; (2) `sysctl kern.boottime`
+  within 60 s of the host's `date -u` (not 16 h behind); (3) launchd's first log stamped with the real date; (4) install gate:
+  WindowServer age < 300 s at boot. No lines at all would mean the gate (`piano-rtc=1` not seen at EARLY_BOOT) or the registration
+  did not run. Not run on a tablet yet; host: `python3 tooling/native/test_rtc_offset.py` (`BoardClockRegistration`).
 
 ## 0b. 2026-11-30: the count restarts when the battery drains; the SDAM cell now follows the clock
 
