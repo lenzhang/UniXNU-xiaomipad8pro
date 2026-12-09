@@ -1,0 +1,98 @@
+# Regression read-backs: every fixed tablet bug, re-read on every install
+
+A fix that was proven once on a tablet was never read again on the next image, so fixed bugs came back (the early-clock
+row, the flip-to-copy regression, the aerial session storm). [checks.tsv](checks.tsv) holds one row per bug that was fixed
+and proven on a tablet; [run-regress.py](run-regress.py) runs the rows on an installed system over SSH and FAILs the
+read-back when a fix is gone.
+
+**Rule (owner, 2026-12-09): closing a tablet bug means adding its row to `checks.tsv` in the same change.**
+
+## Run
+
+```
+python3 tooling/regress/run-regress.py pad1 [--out DIR] [--only SUBSTR ...] [--sleep-once] [--quick]
+```
+
+`PAD` is a unit label of the installer. The target comes from the installer's own helpers, so nothing here names an
+address, a serial or a host path: `PAD_INSTALL_<PAD>_SSH_TARGET` (or the link-local discovery on `PAD_INSTALL_<PAD>_SSH_IFACE`),
+`PAD_INSTALL_SSH_KEY`, `PAD_INSTALL_SUDO_SECRET`, the unit registry (`PAD_INSTALL_UNITS`). The installer's environment already
+carries them; by hand, source the same environment file the installer uses.
+
+A row's command runs through `sh -c` on the tablet as the console user and is read-only. A command that begins with
+`sudo ` runs through the installer's sudo transport: everything after that word runs under `sudo -S -p ''`, with the
+credential on standard input. It is never in argv and never in a file this tool writes. Without a usable credential the
+run stops (exit 2) before anything is judged.
+
+Result per row: `PASS`, `FAIL`, `TIMEOUT` (no answer in the row's time; a failure), `ERROR` (the remote shell never ran:
+SSH lost or sudo refused; a failure) or `SKIP` (a need of the row is not met on this boot, so nothing was judged).
+Needs: `display-on`, `content` (swaps in the last second), `slept`, `aerial`, `vp09`, `uptime>=S`, `uptime<=S`, `idle>=S`.
+A SKIP is never a pass: the summary shows it, and the row is judged on a boot that can show it.
+
+* `--sleep-once` first sleeps the pad once with a timer wake 90 s out (the ledger's owner-free sleep read-back); the pad
+  must suspend once more and come back in the same boot, or the sleep rows FAIL.
+* `--quick` leaves out the rows marked `slow` (`ws-mem-flat-idle` waits its ten minutes).
+* The run's own row `boot-same` FAILs when another boot session answers at the end.
+
+Output: `OUT/regress.tsv` (a `# key=value` line per fact of the boot, then `id, ledger row, status, seconds, detail`), the
+same lines on stdout and a last `RESULT PASS|FAIL (PASS=.. FAIL=.. SKIP=.. TIMEOUT=.. ERROR=..; ..)` line. Exit 0 when no
+row failed, 1 when any row FAILed, timed out or errored, 2 when the checks file, the target or the credential was unusable.
+
+## What a FAIL means on today's lines
+
+A FAIL is the truth about the image, not a harness fault. On 2026-12-09: `clock-boot-calendar` (ledger row 24, open) FAILs on
+every kernel that takes its calendar from the build time instead of the RTC (the K2 line) and passes from the kernel that
+reads the RTC first. `flips-over-copies-while-lit` (rows 14 and 28) FAILed on pad1's r5u9u-K2 (every swap copied) and
+passes from r5u9w on. `smmu-translation-on` FAILs on the same KCs. The installer integration is in [INTEGRATION.md](INTEGRATION.md).
+
+## Add a row
+
+One tab-separated line, nine columns, no tab or newline inside a field:
+
+| column | what it holds |
+|---|---|
+| `id` | `kebab-case`, unique; the name the summary prints |
+| `ledger row` | the row of the ledger (several as `14, 28`), or `new` with the date |
+| `command` | read-only, absolute paths, one `sh -c` line; `sudo ` first only for what needs root |
+| `expected` | the rule, below |
+| `known-positive` | a real line from a capture, as the text that passes; for a `nore`, the failing line the fix removes |
+| `needs` | the needs of the row, space separated, or empty |
+| `owner-free` | `yes` (run on every install) or `no` (attended: listed, never run) |
+| `verified` | where the OID or the log line is read in the code of this tree (`package/...`, `patches/...`, or `xnu` for XNU's own), or `UNVERIFIED` with why |
+| `opts` | `timeout=S`, `slow` |
+
+The rule is a list of clauses joined by ` && `:
+
+* `re PATTERN`: a line of the output matches.
+* `nore PATTERN`: no line of the output matches.
+* `count PATTERN -> EXPRESSION`: `n` is the number of matching lines.
+* `num PATTERN -> EXPRESSION`: the named groups of the first match (a number when they read as one); the expression also
+  sees `host_now` and `kmg(value, unit)`.
+* `skip unless PATTERN`: SKIP when no line matches (the feature is not on this boot: nothing to count).
+
+A PASS also needs the command's own exit status to be 0 or 1 (1 is `grep` finding nothing).
+
+Before committing the row: grep the OID in this tree and name the file in `verified`. The 12-08 read-back named
+`machdep.piano_policy_display_sleep_requests`, which nobody registers; the right leaf was `..._served`.
+[tests/test_run_regress.py](tests/test_run_regress.py) refuses an OID that is not in its table with its registration line,
+and a `verified` column that names no file of this tree. A format that was read only on the host is `UNVERIFIED` on the pad
+until a run prints it. Keep captures clean: no address, serial, SSID, MAC or account name in the file.
+
+## Limits, so a result is read right
+
+* Boot-time kernel lines are read with `log show --last boot`, not `dmesg`: the pad's message buffer wraps within a boot,
+  and a line of the first second is gone from it by the time the desktop is up.
+* `clock-early-boot` is judged in the first 60 s of a boot only (timed's step moves `kern.boottime` after that); after an
+  install's gates it SKIPs and `clock-boot-calendar` (the first report's own RTC line) is the row that still holds.
+* `clock-boot-calendar` reads a mismatch stamped with one digit of seconds (`[0s]` to `[9s]`): the first report printed
+  `[0s]` on every boot captured so far. A later line is timed's step and is not a FAIL.
+* `ws-mem-flat-idle` and `pmset-displaysleep` are `UNVERIFIED` on the pad: their formats were read on the host's tools.
+* `ncm-no-ntb-in-timeouts` counts a line no tablet has printed yet; the row SKIPs until the NCM link is up this boot.
+* A need that an install flow never meets (`slept`, `vp09`) leaves its row SKIP. Run with `--sleep-once` after an install,
+  and after a VP9 clip, to judge them.
+
+## Tests
+
+`python3 scripts/ci/self-tests.py --only tooling/regress` runs [tests/test_run_regress.py](tests/test_run_regress.py) with no
+tablet: `checks.tsv` against this tree, the rule grammar, and `run-regress.py` end to end over a fake `ssh`
+([tests/fake_ssh.py](tests/fake_ssh.py)) whose answers are lines captured on the installed systems: every fix is read back
+in its healthy form and in the form it must not return to.
