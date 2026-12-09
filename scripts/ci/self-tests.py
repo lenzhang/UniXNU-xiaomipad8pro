@@ -53,6 +53,7 @@ ESTIMATED_SECONDS = {
     'tooling/persist/test-persist.py': 708,
     CHARGE_HOST_TESTS: 657,
     A830_HOST_TESTS: 566,
+    'tooling/metal/nam-ssbo-range/host/sharedevent/test-sharedevent-machport-host.py': 2,
     VIDEO_HOST_TESTS: 476,
     'tooling/userland/test-boot-quiet.py': 326,
     'tooling/userland/test-stage.py': 283,
