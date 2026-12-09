@@ -21,8 +21,10 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoVideo; O=$D/out/native-kexts/PianoVideo
 mkdir -p "$O/host-tests" "$O/gen"
 # The firmware known-set tables (firmware/known-sets/README.md): the kext embeds them and VideoFirmware.h consults the active
-# set on a pin miss; the host tests link the same table (piano_fwset_*), generated next to the pin header.
+# set on a pin miss; the host tests link the same table (piano_fwset_*), generated next to the pin header from firmware/known-sets
+# alone. check-kext-fwsets.py fails the build on anything but the real sets (a host-test fixture set must never reach a kext).
 python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
+python3 "$D/tooling/firmware/check-kext-fwsets.py" "$O/gen"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$O/gen" -c "$O/gen/PianoFwSets.c" -o "$O/host-tests/PianoFwSets.o"
 "$D/package/include/tests/run.sh"   # PianoScmLock.h (the secure-call lock around every SCM request and the PAS 9 sequence, docs/scm-lock.md), PianoMmVotes.h (the shared MXC/MMCX/MM1 votes)
 python3 "$D/package/common/tests/run-firmware-tests.py"   # the shared firmware loader (docs/kc-space.md §6)

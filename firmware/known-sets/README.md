@@ -43,6 +43,15 @@ the same selection from `PIANO_FWSET`. Regenerate the C tables the kexts embed w
 python3 tooling/firmware/make-fwset-header.py --out-dir OUTDIR
 ```
 
+**A kext embeds the real sets only.** Each kext build generates its tables from this directory alone (no `--sets`) into
+its own gen dir (`out/native-kexts/<Kext>/gen`): PianoPower, PianoAudio, PianoVideo, PianoA830 and PianoWifi. Host tests may
+add fixture sets with `--sets <fixtures dir>`, but only into their own build directories. A fixture selected by name on a real
+unit is a hazard: `piano-fwset=shift` would send the Power suite's shifted MCA property ids to the charger firmware, writes
+included. `tooling/firmware/check-kext-fwsets.py GEN_DIR` fails unless a directory holds exactly what this directory generates
+(a fixture set, a fixture standing in for a real set's name, a missing real set, a stale or an edited table);
+`tooling/k27/build-native-kext.py` runs it on every `PianoFwSets.c` it compiles, and each wrapper runs it right after
+generating the kext's tables.
+
 To re-collect OS4 values from a backup (no blob enters the repo):
 
 ```sh

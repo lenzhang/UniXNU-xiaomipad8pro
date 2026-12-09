@@ -22,8 +22,10 @@ O=$D/out/native-kexts/PianoA830
 mkdir -p "$O" "$D/out/k27/kext"
 python3 "$D/tooling/k27/gen-piano-gpu-inputs.py" --check ${PIANO_DTB:+--boot-dtb "$PIANO_DTB"}
 # The firmware known-set tables (firmware/known-sets/README.md): the board consults the active set (boot piano-fwset) when an
-# embedded image is not the build-pinned file (board/PianoA830Board.cpp).
+# embedded image is not the build-pinned file (board/PianoA830Board.cpp). From firmware/known-sets alone; check-kext-fwsets.py
+# fails the build on anything but the real sets (a host-test fixture set must never reach a kext).
 python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
+python3 "$D/tooling/firmware/check-kext-fwsets.py" "$O/gen"
 "$D/package/include/tests/run.sh" >&2   # PianoScmLock.h: the secure-call lock the board takes (docs/scm-lock.md)
 python3 "$D/tooling/k27/stage-piano-gpu-firmware.py" ${PIANO_GPU_NO_FIRMWARE:+--no-firmware}
 # PIANO_A830_HOST_TESTS: 1 always, 0 never, auto (default) when the driver sources, the kits or the test runner changed since the last

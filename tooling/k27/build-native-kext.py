@@ -29,6 +29,15 @@ parser.add_argument('--recipe-dir', type=Path, default=os.environ.get('K27_RECIP
 parser.add_argument('--c-recipe', default='bsd/DEVELOPMENT/bsd_init.o.json',
                     help="the kernel C file whose flags the C sources take (osfmk/DEVELOPMENT/startup.o.json for osfmk's private headers)")
 args = parser.parse_args()
+# The firmware known-set tables (piano-fwset) a kext embeds must be exactly what firmware/known-sets generates, never a
+# host-test fixture set: selected by name on a real unit, a fixture's charger (MCA) property ids go on the wire, writes included.
+# tooling/firmware/check-kext-fwsets.py compares every PianoFwSets.c it is given with a fresh generation and fails here, before
+# the recipes are read or anything is compiled, so no wrapper can leave the check out.
+for source in args.sources:
+    if Path(source).name == 'PianoFwSets.c':
+        checked = subprocess.run([sys.executable, str(PIANO / 'tooling/firmware/check-kext-fwsets.py'), str(Path(source).parent)])
+        if checked.returncode:
+            sys.exit(checked.returncode)
 tree = args.recipe_dir or k27_tree() / 'out/x12377/build/xnu' / args.obj / 'DEVELOPMENT_ARM64_BCM2837'
 recipes = {suffix: json.JSONDecoder().raw_decode((tree / name).read_text())[0]   # C sources build like the kernel's C files
            for suffix, name in (('.cpp', 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'), ('.c', args.c_recipe))}

@@ -21,8 +21,11 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoWifi; O=$D/out/native-kexts/PianoWifi
 mkdir -p "$O/host-tests" "$O/gen"
 # The known-set tables (firmware/known-sets/README.md): hashes and sizes only, no blob; the level 4 image hash names the
-# set selected with piano-fwset when this build's amss pin misses (WifiPbl.h fwsetClause, PianoWifi.cpp imageHash).
+# set selected with piano-fwset when this build's amss pin misses (WifiPbl.h fwsetClause, PianoWifi.cpp imageHash). From
+# firmware/known-sets alone (the host tests link the same table); check-kext-fwsets.py fails the build on anything but the
+# real sets (a host-test fixture set must never reach a kext).
 python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
+python3 "$D/tooling/firmware/check-kext-fwsets.py" "$O/gen"
 "$D/package/include/tests/run.sh"   # PianoWcnRails.h: the rails shared with PianoBluetooth (docs/drivers/bluetooth.md section 7)
 # WifiQrtr.c (the copy of PianoPower's QRTR codec) is a C source: the level 5 test links its object.
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/WifiQrtr.c" -o "$O/host-tests/WifiQrtr.o"

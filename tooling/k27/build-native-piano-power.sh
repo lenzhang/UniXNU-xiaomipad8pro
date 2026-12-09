@@ -140,8 +140,10 @@ mkdir -p "$O/gen"
 # The tables the KEXT embeds (PianoMca.c, PianoPower.cpp): firmware/known-sets alone (os3.0.303 and os4.0.5), generated into the
 # kext's own gen dir beside the pins. Never the host tests' fixture tables ($G above): a kext carrying "shift" answers
 # piano-fwset=shift with shifted MCA property ids on a real unit's wire, writes included, and real firmware maps them to other
-# properties (the 11-24 MiPPS 100 mA lesson).
+# properties (the 11-24 MiPPS 100 mA lesson). check-kext-fwsets.py fails the build on anything but the real sets; the shared kext
+# compiler (build-native-kext.py) repeats it on every PianoFwSets.c it is given.
 python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
+python3 "$D/tooling/firmware/check-kext-fwsets.py" "$O/gen"
 MIPPS_KEYS=${PIANO_POWER_MIPPS_KEYS:-$D/private/charging/mipps-keys.bin}
 MIPPS_SRC=()
 # PIANO_POWER_MIPPS=require (a daily build whose profile carries piano-power-mipps=1): no key file is an error, not a silent MiPPS-off

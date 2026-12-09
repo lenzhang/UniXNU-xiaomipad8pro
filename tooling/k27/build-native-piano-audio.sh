@@ -127,8 +127,11 @@ python3 "$D/tooling/persist/firmware.py" stage --kext PianoAudio --header "$O/ge
   --source "$O/gen/PianoAudioFirmware.c" "${PRESET:-$O/preset/fs19xx.fsm}=4348:$PRESET_SHA" ${SPK[@]+"${SPK[@]}"}
 rm -rf "$O/preset" "$O/spk"
 # The known-set tables (firmware/known-sets/README.md): hashes and sizes only, no blob; level 5 consults the set selected
-# with piano-fwset when the preset pin misses (AudioAmps.c). Generated into $O/gen beside the pins' header.
+# with piano-fwset when the preset pin misses (AudioAmps.c). Generated into $O/gen beside the pins' header, from firmware/known-sets
+# alone: the host suite's fixture tables (run-audio-host.sh: the "test" set and an os3.0.303 stand-in) are generated into the host
+# tests' own directory and never reach the kext. check-kext-fwsets.py fails the build on anything but the real sets.
 python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
+python3 "$D/tooling/firmware/check-kext-fwsets.py" "$O/gen"
 python3 "$D/tooling/k27/build-native-kext.py" PianoAudio "$P/PianoAudio.cpp" "$P/AudioDsp.cpp" "$P/AudioBoard.cpp" "$P/PianoAudioDevice.cpp" "$P/PianoAudioTap.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" "$P/PianoGpr.c" "$P/PianoAudioReach.c" "$P/AudioSequence.c" "$P/Fs19xx.c" "$P/AudioSha256.c" \
   "$P/AudioSafety.c" "$P/AudioDspLink.c" "$P/AudioPcm.c" "$P/AudioAmps.c" "$P/AudioSession.c" "$P/AudioPreset.c" "$P/FatVolume.c" \
