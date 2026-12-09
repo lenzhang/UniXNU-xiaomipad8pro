@@ -204,7 +204,7 @@ unimplemented. The capability-truth probe's tile row (a descriptor without a til
  - (NSArray *)objectBindings {return _objectList?:@[];}
  - (NSArray *)meshBindings {return _meshList?:@[];}
  @end
-@@ -9518,19 +9590,92 @@ static id pipelineUnavailable(NSError **error,NSString *what) {
+@@ -9518,19 +9590,93 @@ static id pipelineUnavailable(NSError **error,NSString *what) {
    completeCompilation(^{handler(state,reflection,error);});
   });
  }
@@ -232,6 +232,7 @@ unimplemented. The capability-truth probe's tile row (a descriptor without a til
 + p.adding_binary_functions=d.supportAddingBinaryFunctions;
 + for(NSUInteger index=0;index<31;++index)p.mutability[index]=d.tileBuffers[index].mutability;
 + p.preloaded=preloaded.data();p.preloaded_count=preloaded.size();
++ p.label=d.label.UTF8String;
 + return nil;
 +}
 +// One refusal line with its reason, as 0154's clean-refusal contract has it: a tile pipeline this frontend or the runtime refuses.
