@@ -597,12 +597,28 @@ struct KernelPageApi {
     count = 0;
   }
 };
+// The kernel's page counters, for the first stage line's free-pool counts (VideoArena.h arenaStagePool; REA-arena-alloc-list-stall
+// Q3): each is one definition in the k27 kernel (vm_resident.c), externed by name as NativeUfs externs them (NativeUfs.cpp).
+extern "C" {
+extern unsigned int vm_page_free_count, vm_page_free_target, vm_page_free_reserved, vm_page_wire_count;
+}
 // The stage notes of a fresh session backing on the console (VideoArena.h arenaStage's Notes; REA-arena-boot-hang §5 item 3):
 // each line goes out as this driver's own, through note's IOLog, the path whose lines did reach the console before the r5u9y
 // pad2 stall, and its durations read the driver's clock. A stall inside the arena leaves the stopped step's line the last.
 struct KernelStageNotes {
   static uint64_t nowUs() { return ::nowUs(); }
   static void emit(const char *line) { note("%s", line); }
+  // The free pool as the arena's grab is about to meet it, read once each and without a lock: vm_page_free_count is what the
+  // grab takes from, vm_page_free_target the free count the entry's loop would have waited for had it been allowed to, and
+  // vm_page_free_reserved what is kept back for VM-privileged threads. Whether the r5u9y pad2 boot's 175104-page ask met a
+  // pool that small is open (REA-arena-alloc-list-stall Q3): this line settles it, and the grab is refused on the next one.
+  static void pool(unsigned &free, unsigned &target, unsigned &reserved, unsigned &wired)
+  {
+    free = vm_page_free_count;
+    target = vm_page_free_target;
+    reserved = vm_page_free_reserved;
+    wired = vm_page_wire_count;
+  }
 };
 
 // ------------------------------------------------------------------------------------------------------------- the kernel's Hw

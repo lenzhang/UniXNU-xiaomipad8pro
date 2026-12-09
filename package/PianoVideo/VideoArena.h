@@ -176,7 +176,8 @@ inline uint64_t viewBytes(const Layout &layout, bool copyOut)
 // buffer. Api is what the kernel side provides (PianoVideo.cpp: vm_page_alloc_list, vm_page_wire, flush_dcache64,
 // vm_page_free_unlocked, IOMemoryDescriptor::withOptions and createMappingInTask) and what a host double counts:
 //   using Page, Map;
-//   Page *pages(unsigned count)          count pages as a list, each zeroed by the allocator; null when refused
+//   Page *pages(unsigned count)          count pages as a list, each zeroed by the allocator; null when refused. The kernel's
+//                                         grab never sleeps (KMA_NOPAGEWAIT): a pool too small is a refusal, not a wait
 //   static Page *next(Page *)            the successor of a page in the list
 //   static uint64_t pa(Page *)           a page's physical address
 //   void wire(Page *)                    the wiring is the arena's to do, page by page
@@ -191,6 +192,8 @@ inline uint64_t viewBytes(const Layout &layout, bool copyOut)
 // for the host test alike; Notes is where the two differ:
 //   static uint64_t nowUs()               the clock the durations read
 //   static void emit(const char *line)    one finished line (the kernel: the driver's own log; a host double: its list)
+//   static void pool(unsigned &free, unsigned &target, unsigned &reserved, unsigned &wired)
+//                                          the free pool's counts, for the first line alone (arenaStagePool)
 // `us` on a line is how long that line's step has run; a view's lines, that view. The notes move no step and add no lock or
 // sleep, and their count is bounded: nineteen lines for a direct 4K session (one that copies its pictures out adds two a view),
 // of which the wiring's are one in kStageStride pages.
@@ -198,20 +201,44 @@ constexpr unsigned kStageStride = 16384;
 struct NoStageNotes {
   static uint64_t nowUs() { return 0; }
   static void emit(const char *) {}
+  static void pool(unsigned &free, unsigned &target, unsigned &reserved, unsigned &wired) { free = target = reserved = wired = 0; }
 };
 // The steps are REA-arena-boot-hang §2's: 0 the fresh backing begins, 1 its pages, 2 the wiring, 3 the clean, 5 the descriptor
 // (4, the ledger, is the kernel's own between attach and takeViews), 6 a view. `format` is the line after the step: at most
 // two conversions, both %llu, filled from a and b. A line that has a duration ends in " us" and that duration, appended here
 // from `us`; a line without one leaves it at kStageNoUs.
 constexpr uint64_t kStageNoUs = ~0ull;
+// One finished line: the step, the body and, unless it is kStageNoUs, the duration.
 template <class Notes>
-__attribute__((format(printf, 2, 0))) inline void arenaStage(unsigned step, const char *format, uint64_t a, uint64_t b = 0, uint64_t us = kStageNoUs)
+inline void arenaStageLine(unsigned step, const char *body, uint64_t us)
 {
-  char body[128], line[160];
-  snprintf(body, sizeof body, format, (unsigned long long)a, (unsigned long long)b);
+  char line[160];
   if (us == kStageNoUs) snprintf(line, sizeof line, "arena-stage: %u %s", unsigned(step), body);
   else snprintf(line, sizeof line, "arena-stage: %u %s us %llu", unsigned(step), body, (unsigned long long)us);
   Notes::emit(line);
+}
+template <class Notes>
+__attribute__((format(printf, 2, 0))) inline void arenaStage(unsigned step, const char *format, uint64_t a, uint64_t b = 0, uint64_t us = kStageNoUs)
+{
+  char body[128];
+  snprintf(body, sizeof body, format, (unsigned long long)a, (unsigned long long)b);
+  arenaStageLine<Notes>(step, body, us);
+}
+// The first line, and the only one with a second formatter: it carries the free pool as the grab is about to meet it
+// (REA-arena-alloc-list-stall Q3). The grab passes KMA_NOPAGEWAIT, so a pool with too little in it now refuses the session
+// instead of freezing the pad (PianoVideo.cpp KernelPageApi::pages); whether it had 684 MiB and the reserve at uptime 18 s was
+// left open, and this line settles it on the next RAM boot. `pages` is what is asked for; Notes::pool gives the rest: free, the
+// pages the grab takes from; target, the free count the entry would wait for; reserved, what is kept for VM-privileged threads;
+// wired. The line has no duration.
+template <class Notes>
+inline void arenaStagePool(unsigned step, uint64_t pages)
+{
+  unsigned free = 0, target = 0, reserved = 0, wired = 0;
+  Notes::pool(free, target, reserved, wired);
+  char body[128];
+  snprintf(body, sizeof body, "fresh begin pages %llu free %u target %u reserved %u wired %u",
+           (unsigned long long)pages, free, target, reserved, wired);
+  arenaStageLine<Notes>(step, body, kStageNoUs);
 }
 template <class Api, class Notes = NoStageNotes>
 struct PageArena {
@@ -244,7 +271,8 @@ struct PageArena {
   // Every attach of a session. A fresh arena takes its pages: allocated zeroed, wired one by one, published on the PA list and
   // cleaned to the Point of Coherence, then described. A parked one is zeroed and cleaned again through its pages, as the
   // whole-arena bzero was. Either way the SMMU finds no page that is not zeroed and clean. False, holding nothing, when the
-  // pages or the descriptor were refused. A fresh backing ends each of its steps with a stage note (arenaStage).
+  // pages or the descriptor were refused. A fresh backing ends each of its steps with a stage note (arenaStage); the first
+  // of them, printed before the grab, also carries the free pool's counts (arenaStagePool).
   bool attach(uint64_t *pageList, uint32_t bytes)
   {
     if (!bytes || bytes % 4096) return false;
@@ -258,7 +286,7 @@ struct PageArena {
     }
     pas = pageList;
     count = bytes / 4096;
-    arenaStage<Notes>(0, "fresh begin pages %llu", count);
+    arenaStagePool<Notes>(0, count);
     uint64_t began = Notes::nowUs();
     list = api.pages(count);
     arenaStage<Notes>(1, list ? "pages allocated count %llu" : "pages refused count %llu", count, 0, Notes::nowUs() - began);

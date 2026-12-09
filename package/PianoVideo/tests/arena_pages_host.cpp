@@ -437,6 +437,8 @@ void placing()
 // (e) The stage notes (REA-arena-boot-hang §5 item 3): a fresh backing names each of its steps as it finishes it, from the one
 // function the kext's console runs (VideoArena.h arenaStage), in the order the steps run and in no other: the beginning, the
 // pages, the wiring every kStageStride pages and its end, the clean, the descriptor, then each view's beginning and its end.
+// The beginning's line is the one with a second formatter (arenaStagePool): it carries the free pool's four counts (REA-arena-
+// alloc-list-stall Q3), which is what tells the next RAM boot whether a refused grab met a pool too small for it.
 // The kernel's log is a shim here: Capture keeps the lines and reads the double's tick counter for its clock. Every line is
 // compared whole with one written out here, so a note that goes missing, moves or changes its words fails this test; a
 // refusal ends its step's lines with the refusal.
@@ -445,7 +447,17 @@ struct Capture {
   static inline const Ledger *clock = nullptr;
   static uint64_t nowUs() { return clock->clock; }
   static void emit(const char *line) { lines.emplace_back(line); }
+  // The free pool's counts, four different numbers: a line that carries one of them in another's place is not the expected one.
+  static void pool(unsigned &free, unsigned &target, unsigned &reserved, unsigned &wired)
+  {
+    free = 123456;
+    target = 4000;
+    reserved = 4321;
+    wired = 987654;
+  }
 };
+// The first line of a fresh backing, whole: the pages asked for and the pool's four counts in their order.
+const std::string kBegin = "arena-stage: 0 fresh begin pages 175104 free 123456 target 4000 reserved 4321 wired 987654";
 // The captured lines against the expected ones; the first difference is printed.
 bool sameLines(const char *what, const std::vector<std::string> &want)
 {
@@ -500,7 +512,7 @@ void stageNotes()
   // the allocator hands out, once for each it wires and once for each it cleans, and never for the descriptor or a view: so
   // every line's us is its own step's, counted from that step's beginning, and none is a running total.
   CHECK(arena.attach(pas.data(), l.arenaBytes()) && arena.takeViews(l, false) && arena.viewCount == 2);
-  std::vector<std::string> fresh{"arena-stage: 0 fresh begin pages 175104", "arena-stage: 1 pages allocated count 175104 us 175104"};
+  std::vector<std::string> fresh{kBegin, "arena-stage: 1 pages allocated count 175104 us 175104"};
   wiring(fresh);
   const std::vector<std::string> last{
       "arena-stage: 2 wired done count 175104 us 175104",
@@ -536,7 +548,7 @@ void stageNotes()
   Capture::lines.clear();
   g.refusePages = 1;
   CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
-  CHECK(sameLines("a refused list", {"arena-stage: 0 fresh begin pages 175104", "arena-stage: 1 pages refused count 175104 us 0"}));
+  CHECK(sameLines("a refused list", {kBegin, "arena-stage: 1 pages refused count 175104 us 0"}));
   g.refuseDescribe = 1;
   Capture::lines.clear();
   CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
