@@ -198,6 +198,8 @@ HEALTHY = [
     ["skForPassword", "lock ask=0 delay=300\n" + LOG, 0, 0, None],
     ["mdutil -s", "/:\n\tIndexing enabled. \n/System/Volumes/Data:\n\tIndexing disabled.\n" + LOG, 0, 0, None],
     ["ASSOCIATE accepted", MENU_WPA2, 0, 0, None],   # the menu join of this boot took the WPA2 path
+    ["piano-lw-quiet.plist", "lw-quiet=absent /Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist\n"
+     "lw-quiet=absent /usr/local/libexec/piano-lw-quiet", 0, 0, None],
 ]
 
 
@@ -306,6 +308,8 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["mdutil -s", "/:\n\tIndexing enabled. \n/System/Volumes/Data:\n\tIndexing enabled. \n" + LOG +
      "2026-12-09 05:44:02.000 Df logger[812:2b] volumes: indexing on /System/Volumes/Data (mdutil -i on)\n"
      "2026-12-09 05:47:10.000 Df logger[900:3c] spotlight: indexing paused on /System/Volumes/Data (mdutil -i off)\n"],
+    ["piano-lw-quiet.plist", "lw-quiet=present /Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist\n"
+     "lw-quiet=absent /usr/local/libexec/piano-lw-quiet"],
     ["ASSOCIATE accepted", MENU_NONE],   # no SET 20 reached the front end: the join is gone
 ]
 
@@ -318,7 +322,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=23 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=24 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -336,10 +340,10 @@ class RunnerTests(unittest.TestCase):
                                             "aerial-one-session", "video-arena-kva", "ws-mem-flat-idle", "hid-login-console-session",
                                             "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled",
                                             "lock-screen-setting-untouched", "spotlight-flags-not-rewritten",
-                                            "wifi-menu-join-600-ping"})
+                                            "lw-quiet-unit-gone", "wifi-menu-join-600-ping"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=20 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=21 SKIP=4", result.stdout)
         self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
@@ -348,6 +352,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("'n >= 1' is false", self.rig.rows["video-arena-kva"][1])   # no arena line carries its kernel VA
         self.assertIn("a line the fix must remove: 'askForPassword'", self.rig.rows["lock-screen-setting-untouched"][1])
         self.assertIn("a line the fix must remove: 'mdutil -i on'", self.rig.rows["spotlight-flags-not-rewritten"][1])
+        self.assertIn("n=1", self.rig.rows["lw-quiet-unit-gone"][1])
 
     def test_the_rows_a_need_holds_back_run_once_the_boot_shows_it(self):
         # 45 s into a boot whose kernel clock is 60330 s behind, a VP9 clip asked and answered with -19, a spurious wake
@@ -570,7 +575,7 @@ class ChecksFileTests(unittest.TestCase):
                        "ncm-no-ntb-in-timeouts", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake", "smmu-translation-on",
                        "ws-mem-flat-idle", "hid-login-console-session", "video-core-not-quarantined", "vp9-first-psc-no-quarantine",
                        "aerial-hw-decode", "aerial-one-session", "boot-quiet-r1-not-disabled", "video-arena-kva",
-                       "lock-screen-setting-untouched", "spotlight-flags-not-rewritten", "passd-owner-state-recorded",
+                       "lock-screen-setting-untouched", "spotlight-flags-not-rewritten", "lw-quiet-unit-gone", "passd-owner-state-recorded",
                        "installer-hold-ended", "wifi-menu-join-600-ping", "wifi-phy-report-he-80"):
             self.assertIn(wanted, ids)
 
@@ -600,7 +605,8 @@ class ChecksFileTests(unittest.TestCase):
     def test_the_audit_rows_name_the_removed_line_in_their_known_positive(self):
         """A `nore` row of the defaults audit says in its known-positive what it must not return."""
         for name, text in (("lock-screen-setting-untouched", "askForPassword 0 -> 1"),
-                           ("spotlight-flags-not-rewritten", "mdutil -i off")):
+                           ("spotlight-flags-not-rewritten", "mdutil -i off"),
+                           ("lw-quiet-unit-gone", "lw-quiet=present")):
             check = next(check for check in self.checks if check.id == name)
             self.assertIn(text, check.known_positive, name)
             self.assertTrue(check.verified.startswith("tooling/"), name)
