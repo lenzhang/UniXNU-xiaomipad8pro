@@ -523,6 +523,7 @@ extern void vm_page_free_unlocked(PianoVideoPage *page);
 extern void pmap_zero_page(unsigned int page);
 }
 constexpr unsigned int kPageListZero = 0x80;   // KMA_ZERO
+constexpr unsigned int kPageListNoPageWait = 0x2;   // KMA_NOPAGEWAIT (KMEM_NOPAGEWAIT, vm_kern_xnu.h:275)
 // VideoArena.h PageArena's Api, the kernel's: the page list, a zero and a clean per page, the physical descriptor over the PA
 // list and the kernel views of the CPU-touched buffers. flush_dcache64(pa, 4096, 1) cleans a page to the Point of Coherence
 // through the kernel's physical alias of every page of RAM (osfmk/arm/caches.c, the cross-CPU dispatch included), which the
@@ -534,10 +535,17 @@ struct KernelPageApi {
   IOAddressRange *ranges = nullptr;       // its ranges: one {PA, 4096} a page
   unsigned count = 0;
   // The list comes out newest page first (the entry prepends each page it grabs); the arena numbers its pages in walk order.
+  // This grab can never sleep (REA-arena-alloc-list-stall). The session-open thread is not VM-privileged, so with KMA_ZERO
+  // alone a free pool that runs dry mid-grab sent vm_page_alloc_list's loop into VM_PAGE_WAIT() (vm_resident.c): no timeout,
+  // exit only at free >= vm_page_free_target, and it holds every page grabbed so far and gNativeOpLock while it waits. That is
+  // the r5u9y pad2 freeze: the 4K aerial's 175104 pages at uptime 18 s, the console ending at the arena's first stage line. With
+  // KMA_NOPAGEWAIT the same state fails the call at once: KERN_RESOURCE_SHORTAGE and every grabbed page returned, nothing held,
+  // then the arena's "pages refused" line, the reclaim retry and the software fallback. The pages it does hand out are the same
+  // zeroed ones (KMA_ZERO's pass is unchanged).
   Page *pages(unsigned n)
   {
     Page *list = nullptr;
-    return vm_page_alloc_list(n, kPageListZero, &list) == 0 && list ? list : nullptr;
+    return vm_page_alloc_list(n, kPageListZero | kPageListNoPageWait, &list) == 0 && list ? list : nullptr;
   }
   static Page *next(Page *page) { return vm_page_get_next(page); }
   static uint64_t pa(Page *page) { return uint64_t(vm_page_get_phys_page(page)) * 4096; }
