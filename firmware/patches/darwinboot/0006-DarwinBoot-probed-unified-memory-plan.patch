@@ -221,7 +221,7 @@ index 0000000..f6268b1
 +
 +#endif
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 963e266..d757dc5 100644
+index 963e266..4f7af63 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -3,12 +3,14 @@
@@ -989,7 +989,7 @@ index 963e266..d757dc5 100644
 +  }
 +  // The held list's placeholder is cleared before anything is written, on every path: a list is published by the Final write
 +  // below or by nothing, never left over from another boot.
-+  if (Memory.Held != MAX_UINTN) { ZeroMem (Tree + Memory.Held, MEMORY_PLAN_HELD_BYTES); }
++  if (Memory.Held < MEMORY_ADT_HELD_NONE) { ZeroMem (Tree + Memory.Held, MEMORY_PLAN_HELD_BYTES); }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
@@ -5339,10 +5339,10 @@ index bb21e23..d98c348 100644
  #include <stddef.h>
 diff --git a/Test/test-memory-plan-adt.py b/Test/test-memory-plan-adt.py
 new file mode 100644
-index 0000000..75cf123
+index 0000000..ff72964
 --- /dev/null
 +++ b/Test/test-memory-plan-adt.py
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,208 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +"""Compile production AdtNode + MemoryPlanAdtValidate and test universal/old ADT classification."""
@@ -5356,6 +5356,10 @@ index 0000000..75cf123
 +src = (root / 'DarwinBootPkg/Driver/DarwinBoot.c').read_text()
 +fn = src[src.index('typedef struct {\n  UINTN Window, DramBase'):src.index('STATIC\nBOOLEAN\nValidTrustCaches')]
 +validate = src[src.index('STATIC\nBOOLEAN\nMemoryPlanPlaceholderZero'):src.index('STATIC\nVOID\nMemoryPlanAdtSummary')]
++# Boot's own line that clears the held list's placeholder before anything is written (taken from the production source).
++clear = src[src.index('  if (Memory.Held'):]
++clear = clear[:clear.index('\n')]
++assert 'ZeroMem (Tree + Memory.Held, MEMORY_PLAN_HELD_BYTES)' in clear, clear
 +pre = r'''
 +#include <stdint.h>
 +#include <stddef.h>
@@ -5370,6 +5374,7 @@ index 0000000..75cf123
 +#define MAX_UINTN SIZE_MAX
 +#define ALIGN_VALUE(v,a) (((v)+((a)-1)) & ~((UINTN)(a)-1))
 +#define CompareMem(a,b,n) memcmp(a,b,n)
++#define ZeroMem(p,n) memset(p,0,n)
 +#define AsciiStrCmp(a,b) strcmp(a,b)
 +static const void *ScanMem8(const void *p, UINTN n, UINT8 v) { return memchr(p, v, n); }
 +static UINT32 U32(const void *p) { UINT32 v; memcpy(&v,p,4); return v; }
@@ -5403,6 +5408,16 @@ index 0000000..75cf123
 +  if (m.Held == MAX_UINTN) { return -1; }
 +  if (m.Held == MEMORY_ADT_HELD_NONE) { return -2; }
 +  return (long long)m.Held;
++}
++
++// Boot's clear of the held placeholder, on a tree Boot has just parsed (the production line, unchanged).
++int clear_held(UINT8 *Tree, UINTN n) {
++  UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN;
++  UINT64 w = 0; BOOLEAN kp = 0; MEMORY_ADT_OFFSETS Memory;
++  MemoryAdtOffsetsInit(&Memory);
++  if (!AdtNode(Tree, n, &off, 0, 3, &r, &t, &a, &pol, &w, &kp, &Memory) || off != n) { return -3; }
++  @CLEAR@
++  return 0;
 +}
 +'''
 +
@@ -5439,7 +5454,7 @@ index 0000000..75cf123
 +
 +with tempfile.TemporaryDirectory() as tmp:
 +    w = Path(tmp)
-+    (w / 'adt.c').write_text(pre + fn + validate + glue)
++    (w / 'adt.c').write_text(pre + fn + validate + glue.replace('@CLEAR@', clear))
 +    subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-shared', '-fPIC', '-I',
 +                    str(root / 'DarwinBootPkg/Driver'), str(w / 'adt.c'), '-o', str(w / 'adt.dylib')], check=True)
 +    lib = ctypes.CDLL(str(w / 'adt.dylib'))
@@ -5458,6 +5473,13 @@ index 0000000..75cf123
 +
 +    def held(blob):
 +        return lib.held(ctypes.create_string_buffer(bytes(blob)), len(blob))
++    lib.clear_held.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
++    lib.clear_held.restype = ctypes.c_int
++
++    def cleared(blob):
++        buf = ctypes.create_string_buffer(bytes(blob), len(blob))
++        assert lib.clear_held(buf, len(blob)) == 0
++        return buf.raw
 +
 +    universal = tree(chosen(PLACEHOLDERS))
 +    assert check(universal) == 1
@@ -5500,6 +5522,16 @@ index 0000000..75cf123
 +    assert check(tree(chosen([lst]))) == -1                               # alone it is still an old ADT: L2
 +    for odd in ([prop('darwinboot-memory-held', bytes(32 * 17 - 1))], [prop('darwinboot-memory-held', bytes(32 * 17 + 16))], [lst, lst]):
 +        assert check(tree(chosen(PLACEHOLDERS + [dma, rec] + odd))) == 1 and held(tree(chosen(PLACEHOLDERS + [dma, rec] + odd))) == -2
++    # Boot clears the placeholder before it writes anything: exactly the 544 bytes of a list taken once at its size, and nothing
++    # at all for an ADT without one, a wrong size (256 B) or a second copy (two 544 B): the tree stays byte-identical.
++    full_list = prop('darwinboot-memory-held', b'\xaa' * (32 * 17))
++    mine = tree(chosen(PLACEHOLDERS + [dma, rec, full_list]))
++    at = held(mine)
++    assert at > 0 and cleared(mine) == mine[:at] + bytes(32 * 17) + mine[at + 32 * 17:]
++    for odd in ([prop('darwinboot-memory-held', b'\xaa' * 256)], [full_list, full_list], [prop('darwinboot-memory-held', b'\xaa' * 543)]):
++        blob = tree(chosen(PLACEHOLDERS + [dma, rec] + odd))
++        assert held(blob) == -2 and cleared(blob) == blob
++    assert held(full) == -1 and cleared(full) == full
 +    alike = tree(chosen(PLACEHOLDERS + [dma, rec, prop('darwinboot-memory-held-list', bytes(32 * 17))]))
 +    assert check(alike) == 1 and held(alike) == -1                      # a look-alike name is an ordinary property
 +    elsewhere = node([prop('name', b'device-tree\0')], [chosen(PLACEHOLDERS + [dma, rec]), node([prop('name', b'cpus\0'), lst]),
