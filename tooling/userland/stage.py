@@ -733,7 +733,10 @@ def carry_units(a, plan, built):
             target = files[staged].decode('utf-8', 'replace')
             if not CARRY_DEST.fullmatch(dest) or not target.startswith('/') or not WORD.fullmatch(target):
                 problems.append(f'{unit}: link {dest} -> {target!r}: only a plugin bundle\'s link to an absolute plain path')
-        elif not (dest_kind(dest) == kind or (kind == 'file' and CARRY_DEST.fullmatch(dest))):
+        # --carry-dest names an installed row on purpose (a hand-deployed file the plan has no recipe for): any plain absolute path
+        elif not (dest_kind(dest) == kind or (kind == 'file' and CARRY_DEST.fullmatch(dest))
+                  or (kind == 'file' and dest.casefold() in extra and WORD.fullmatch(dest) and dest.startswith('/')
+                      and not any(x in ('', '.', '..') for x in dest[1:].split('/')))):
             problems.append(f'{unit}: {kind} {dest}: not a destination this tool installs')
         if kind in ('daemon', 'agent'):
             try:
