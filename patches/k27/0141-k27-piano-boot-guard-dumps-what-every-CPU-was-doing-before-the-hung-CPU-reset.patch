@@ -80,7 +80,7 @@ index 46f16f5..4bcbb9e 100644
  			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
  		}
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index a1d2080..eec6410 100644
+index a1d2080..f488905 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -977,6 +977,7 @@ ml_read_psci_conduit(void)
@@ -240,7 +240,7 @@ index a1d2080..eec6410 100644
 +static void
 +piano_guard_dump(int stuck, uint64_t now_ms)
 +{
-+	char line[512];
++	char line[640];
 +	const uint64_t now = mach_absolute_time();
 +	piano_hb_format_head(line, sizeof(line), stuck, PIANO_GUARD_QUIET_TICKS, now_ms, (uint64_t)vm_kernel_slide,
 +	    ml_get_max_cpu_number() + 1);
