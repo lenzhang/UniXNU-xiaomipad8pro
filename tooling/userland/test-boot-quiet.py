@@ -635,7 +635,8 @@ def run_tests():
         assert r1_lines() == settled and "r1-restore" in "".join(p.name for p in state.iterdir())
 
         # d. An installed system whose receipt names them: the step takes the entries over (enable only, no bootstrap
-        #    by retire_stale), they leave the receipt, and one the owner had disabled before the unit stays disabled.
+        #    by retire_stale), they leave the receipt, and one the receipt records as disabled before the unit (original
+        #    true: our seed's, the receipt cannot say whose) is enabled too.
         disabled = {"system": {"com.apple.usbctelemetryd": "disabled", "com.apple.csrutil.report": "disabled",
                                "com.apple.logkextloadsd": "disabled", "com.apple.prngseedd": "disabled"},
                     "uid/501": {"com.apple.pluginkit.pkreporter": "disabled", "com.apple.appleseed.seedusaged": "disabled",
@@ -648,14 +649,14 @@ def run_tests():
             "system\tcom.apple.prngseedd\tdefault\n")
         start = len(h.db()["calls"])
         r = h.run("--apply")
-        assert r.returncode == 0 and " r1=4" in r.stdout, r.stdout + r.stderr
+        assert r.returncode == 0 and " r1=5" in r.stdout, r.stdout + r.stderr
         assert sorted(r1_calls(h.db()["calls"][start:])) == sorted([
             ("enable", "system", "com.apple.usbctelemetryd"), ("enable", "system", "com.apple.logkextloadsd"),
-            ("enable", "gui/501", "com.apple.pluginkit.pkreporter"), ("enable", "gui/501", "com.apple.appleseed.seedusaged"),
-            ("disable", "system", "com.apple.csrutil.report")]), r1_calls(h.db()["calls"][start:])
+            ("enable", "system", "com.apple.csrutil.report"),
+            ("enable", "gui/501", "com.apple.pluginkit.pkreporter"), ("enable", "gui/501", "com.apple.appleseed.seedusaged")]), r1_calls(h.db()["calls"][start:])
         db = h.db()
-        assert "retired system/com.apple.csrutil.report" in r.stdout and "restored its recorded state 'true'" in r.stdout
-        assert db["disabled"]["system"]["com.apple.csrutil.report"] == "disabled"   # the owner's: kept
+        assert "retired system/com.apple.csrutil.report" not in r.stdout
+        assert db["disabled"]["system"]["com.apple.csrutil.report"] == "enabled"   # the seed's disable, not the owner's
         assert db["disabled"]["system"]["com.apple.usbctelemetryd"] == "enabled"
         assert db["disabled"]["system"]["com.apple.logkextloadsd"] == "enabled"
         assert db["disabled"]["uid/501"]["com.apple.appleseed.seedusaged"] == "enabled"
@@ -663,7 +664,7 @@ def run_tests():
         receipt = (state / "receipt.tsv").read_text()
         assert not [label for label in R1 if label in receipt] and "com.apple.prngseedd\tdefault" in receipt, receipt
         assert r1_lines() == sorted([
-            ["system", "com.apple.usbctelemetryd", "true"], ["system", "com.apple.csrutil.report", "kept"],
+            ["system", "com.apple.usbctelemetryd", "true"], ["system", "com.apple.csrutil.report", "true"],
             ["system", "com.apple.logkextloadsd", "true"], ["system", "com.apple.systemstats.daily", "default"],
             ["gui/501", "com.apple.pluginkit.pkreporter", "true"], ["gui/501", "com.apple.appleseed.seedusaged", "true"],
             ["gui/501", "com.apple.loginwindow.LWWeeklyMessageTracer", "default"],
@@ -672,7 +673,43 @@ def run_tests():
         assert h.run("--apply").returncode == 0 and h.run("--rollback").returncode == 0
         assert r1_calls(h.db()["calls"][start:]) == []
         db = h.db()
-        assert db["disabled"]["system"]["com.apple.usbctelemetryd"] == "enabled" and db["disabled"]["system"]["com.apple.csrutil.report"] == "disabled"
+        assert db["disabled"]["system"]["com.apple.usbctelemetryd"] == "enabled" and db["disabled"]["system"]["com.apple.csrutil.report"] == "enabled"
+
+        # d2. pad2 (12-09): all four system labels recorded `true` at the unit's first apply (seed-era disabled.plist), the four
+        #     of UID 501 `default`: every one is enabled on the first R1 run; none is "kept".
+        disabled = {"system": {label: "disabled" for label in R1_SYSTEM}, "uid/501": {label: "disabled" for label in R1_GUI}}
+        fresh(disabled=disabled)
+        (state / "receipt.tsv").write_text("".join(f"system\t{label}\ttrue\n" for label in R1_SYSTEM) +
+                                           "system\tcom.apple.prngseedd\tdefault\n")
+        start = len(h.db()["calls"])
+        r = h.run("--apply")
+        assert r.returncode == 0 and " r1=8" in r.stdout and "kept" not in "".join(l for _, _, l in map(tuple, r1_lines())), r.stdout + r.stderr
+        assert sorted(r1_calls(h.db()["calls"][start:])) == sorted(want), r1_calls(h.db()["calls"][start:])
+        db = h.db()
+        assert all(db["disabled"][table][label] == "enabled" for table, labels in (("system", R1_SYSTEM), ("uid/501", R1_GUI))
+                   for label in labels)
+        assert r1_lines() == sorted([["system", label, "true"] for label in R1_SYSTEM] +
+                                    [["gui/501", label, "true"] for label in R1_GUI]), r1_lines()
+        keep_off_three(db)
+        # An owner disable made AFTER r1-restore.tsv exists is the owner's: the next boot leaves it alone.
+        db["disabled"]["system"]["com.apple.logkextloadsd"] = "disabled"
+        h.save(db)
+        start = len(h.db()["calls"])
+        r = h.run("--apply")
+        assert r.returncode == 0 and " r1=" not in r.stdout and r1_calls(h.db()["calls"][start:]) == [], r.stdout
+        assert h.db()["disabled"]["system"]["com.apple.logkextloadsd"] == "disabled"
+        # An r1-restore.tsv written by the earlier helper ("kept": it read receipt `true` as the owner's) is reopened once.
+        db = h.db()
+        db["disabled"]["system"]["com.apple.csrutil.report"] = "disabled"
+        h.save(db)
+        lines = r1_file.read_text().replace("system\tcom.apple.csrutil.report\ttrue", "system\tcom.apple.csrutil.report\tkept")
+        assert "kept" in lines
+        r1_file.write_text(lines)
+        start = len(h.db()["calls"])
+        r = h.run("--apply")
+        assert r.returncode == 0 and " r1=1" in r.stdout, r.stdout + r.stderr
+        assert r1_calls(h.db()["calls"][start:]) == [("enable", "system", "com.apple.csrutil.report")], r1_calls(h.db()["calls"][start:])
+        assert ["system", "com.apple.csrutil.report", "true"] in r1_lines() and "kept" not in r1_file.read_text()
 
         # e. Before the login: the four of UID 501 wait for the login pass (status says so); with only user/501 they are
         #    enabled there (the same per-UID table).
