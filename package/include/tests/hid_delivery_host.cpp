@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // Host test of the three HID report delivery points that tell IOHIDSystem the user is active (package/include/PianoHidActivity.h,
-// ledger 25): PianoTouch.cpp sendNative (the native touch screen), PianoKeyboard.cpp send (the cover's keys and its trackpad) and
-// PianoDwc3.cpp hidSend (the debug-HID pointer). Each is the kext's own function: hid_delivery_sources.py takes it out of its source
-// by name and this file compiles it over a model of what it calls (the whole source needs the kernel's headers): a device whose
-// handleReport answers as told, the clock, a counting tickle. The model's device holds the real limiter the kext's device holds.
+// ledger 25): PianoTouch.cpp sendNative (the native touch screen), PianoKeyboard.cpp send (the cover's keys and its trackpad's
+// pointer reports) and PianoDwc3.cpp hidSend (the debug-HID pointer). Each is the kext's own function: hid_delivery_sources.py takes
+// it out of its source by name and this file compiles it over a model of what it calls (the whole source needs the kernel's
+// headers): a device whose handleReport answers as told, the clock, a counting tickle. The model's device holds the real limiter
+// the kext's device holds.
 //   a report macOS took tickles once: the device is the sender, the type NX_NULLEVENT;
 //   a report macOS refused, a missing device or a report that could not be built never tickles;
 //   a second report inside 100 ms does not tickle, one after it does; another device's report follows its own gap.
