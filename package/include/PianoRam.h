@@ -18,7 +18,8 @@
 //                        This is what makes phystokv() and ml_phys_* safe; `managed` alone does not (an adopted page is managed and is
 //                        mapped, but a managed page's aperture mapping is a different question from its ownership).
 //   is_dram_addr(pa)     the PA is inside a DDR bank the loader probed (gDramBase/gDramSize, darwinboot-dram-banks).
-//   gDramBase, gDramSize  the probed DRAM: its top is what an SMMU output-size gate must reach.
+//   gDramBase, gDramSize  the probed DRAM (gDramSize is the SUM of the banks, not a span): with vm_last_phys and vm_outside_last_phys
+//                        (k27 0131, the ends of the memory the VM manages) they give the top an SMMU output-size gate must reach.
 // and what 0139 added for the memory policy's ledger and synchronous reclaim (POLICY-system-memory.md 2.4, 2.6):
 //   piano_vm_pressure_register_bytes(fn, ref, cls)   a handler that returns the bytes it released; the two register functions
 //                                      above keep their ABI and their handler (void: it counts 0).
@@ -31,7 +32,7 @@
 //   managed      may this page be given to hardware (scanout, a DMA arena, an SMMU leaf)?   pageManaged()
 //   fw-reserved  may this fixed range be mapped as a device carve-out (the cdsp slice, the splash)?  no page of it managed, and it
 //                lies in the firmware's own list below (a name for the refusal)                       firmwareReserved()
-//   probed top   does the SMMU's output size reach every managed page?                               PaGate over gDramBase + gDramSize
+//   probed top   does the SMMU's output size reach every managed page?                               PaGate: max(gDramBase + gDramSize, vm_last_phys, vm_outside_last_phys)
 //
 // The pure half (no IOKit; host tests: tests/piano_ram_host.cpp) is parameterised by the predicate, so a host test models any
 // unit: pages at 0x9ee00000 (region0, adopted), 0x880000000 (region1 below the old 0x8c0000000 window) and 0xdff000000 (the 24 GB
@@ -298,7 +299,7 @@ inline const char *gateWhy(const PaGate &g, unsigned bits)
 /* =======================================================================================================================
  * The kernel half: the KPI bound. A kext compiles this (KERNEL) with the kernel's own mach headers, which carry isphysmem and
  * is_dram_addr since k27 0134 (osfmk/mach/arm/vm_param.h: arm_aperture_contains_pa, arm_is_dram_address) and gDramBase/gDramSize.
- * A host test compiles the same half with PIANO_RAM_KERNEL_HALF and its own extern "C" doubles of the four kernel answers below.
+ * A host test compiles the same half with PIANO_RAM_KERNEL_HALF and its own extern "C" doubles of the kernel answers below.
  * ======================================================================================================================= */
 #if (defined(KERNEL) || defined(PIANO_RAM_KERNEL_HALF)) && defined(__cplusplus)
 #if defined(KERNEL)
@@ -307,10 +308,12 @@ inline const char *gateWhy(const PaGate &g, unsigned bits)
 #endif
 /* The kernel's own answers of k27 0134 (osfmk/mach/arm/vm_param.h declares them there, but a kext compiles against the k27
  * tree's headers, which predate the series: the declarations are made here, over the symbols the linked WP1 kernel exports).
- * A host test (PIANO_RAM_KERNEL_HALF) supplies doubles of the same four names; kern_return_t and ppnum_t come from its
+ * A host test (PIANO_RAM_KERNEL_HALF) supplies doubles of the same names; kern_return_t and ppnum_t come from its
  * kernel-header fixture. */
 extern "C" {
 extern uint64_t gDramBase, gDramSize;                       /* /chosen dram-base, dram-size (arm_init): the probed DRAM */
+extern uint64_t vm_last_phys, vm_outside_last_phys;          /* k27 0131: the exclusive ends of the VM window and of the adopted outside run
+                                                                (pmap_paddr_t is 64-bit); both exported by kernel A (efdbc228) and K5 (390b0816) */
 extern int arm_aperture_contains_pa(unsigned long long addr); /* the PA has a kernel linear (aperture) mapping */
 extern int arm_is_dram_address(uint64_t addr);               /* the PA is inside a probed DDR bank */
 }
@@ -371,12 +374,21 @@ inline bool linearMapped(uint64_t pa) { return pageAligned(pa) && isphysmem(pa);
 /* The PA is inside a DDR bank the loader probed. */
 inline bool dram(uint64_t pa) { return is_dram_addr(pa); }
 
-/* The probed top, as the OAS gates take it. Until the probe publishes dram-base/dram-size the kernel panics on their absence
+/* The probed top, as the OAS gates take it: the end of the memory the VM may hand to hardware, never below the loader's
+ * dram-base + dram-size. dram-size is not a span: DarwinBoot 0006 publishes the SUM of the DDR banks, and the banks are discontiguous
+ * (pad2, 24 GB: base 0x80000000 + 0x600000000 = 0x680000000, while the VM window lies at 0x880000000 and above), so base + size alone
+ * can lie below every page the VM manages and a table page there was refused (step 41, V9c). The VM's own ends (vm_last_phys, the
+ * exclusive end of the window; vm_outside_last_phys, the adopted run below it) say where the managed pages stop; the top is the
+ * highest of the three. It is never lower than base + size, so no gate gets stricter, and on a kernel whose banks are contiguous
+ * (window end == base + size) it is unchanged. Until the probe publishes dram-base/dram-size the kernel panics on their absence
  * (arm_init), so the top is never 0 on a booted kernel; the host model still tests that refusal. */
 inline PaGate gate()
 {
   if (!gDramSize || gDramSize > UINT64_MAX - gDramBase) return PaGate{0};
-  return PaGate{gDramBase + gDramSize};
+  uint64_t top = gDramBase + gDramSize;
+  if (vm_last_phys > top) top = vm_last_phys;
+  if (vm_outside_last_phys > top) top = vm_outside_last_phys;
+  return PaGate{top};
 }
 
 /* Optional diagnostics for drivers that report physical address refusals. Storage is local to each kext. */

@@ -3,6 +3,10 @@
 // firmware-reserved answer for a deliberate carve-out mapping, the probed-top gate arithmetic, and the firmware table against the
 // measured running DT.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. piano_ram_host.cpp -o /tmp/piano_ram_host && /tmp/piano_ram_host
+// The kernel half of PianoRam.h (gate(), the KPI bound) is compiled too, over the doubles of the kernel's answers further down.
+#define PIANO_RAM_KERNEL_HALF 1
+#include <stdint.h>
+using ppnum_t = unsigned int;
 #include "PianoRam.h"
 
 #include <algorithm>
@@ -116,6 +120,90 @@ static Unit today()
   u.windowBase = 0x8c0004000ull;
   u.windowSize = 0x33fe00000ull;
   return u;
+}
+
+// ------------------------------------------------------------------------------------------------ the kernel half's top
+// PianoRam.h's kernel half (PIANO_RAM_KERNEL_HALF, defined above the include) over doubles of the kernel's answers.
+static const Unit *gKernelUnit = nullptr;   // the unit piano_ram_page_managed answers for
+extern "C" {
+uint64_t gDramBase = 0, gDramSize = 0, vm_last_phys = 0, vm_outside_last_phys = 0;
+bool piano_ram_page_managed(ppnum_t pn) { return gKernelUnit && gKernelUnit->managedPage(pn); }
+int arm_aperture_contains_pa(unsigned long long pa) { return gKernelUnit && gKernelUnit->managedPage(pa >> 12); }
+int arm_is_dram_address(uint64_t pa) { return pa >= gDramBase && pa < gDramBase + gDramSize; }
+}
+
+static void kernelState(const Unit *u, uint64_t base, uint64_t size, uint64_t last, uint64_t outsideLast)
+{
+  gKernelUnit = u;
+  gDramBase = base;
+  gDramSize = size;
+  vm_last_phys = last;
+  vm_outside_last_phys = outsideLast;
+}
+
+// The probed top as kernel A hands it: DarwinBoot 0006 publishes dram-size = the SUM of the DDR banks, from the first bank's base.
+static void testKernelTop()
+{
+  const Unit p2 = pad2();
+  // (1) pad2 under kernel A (efdbc228): base 0x80000000, size = 24 GiB = 0x600000000, so base + size = 0x680000000 lies BELOW the
+  // window (0x880000000..0xe00000000). The top follows the VM: the window's end, which is past the video table page of the tablet
+  // capture (0x8e40c4000), every managed page, and the page the old top refused.
+  const uint64_t windowEnd = p2.windowBase + p2.windowSize;
+  kernelState(&p2, 0x80000000ull, 0x600000000ull, windowEnd, 0x100000000ull /* the adopted run below the window */);
+  CHECK(gDramBase + gDramSize == 0x680000000ull);   // the step-2 capture's "DRAM top 0x680000000 (probed)"
+  CHECK(gate().top == windowEnd && gate().top >= vm_last_phys && gate().top > gDramBase + gDramSize);
+  CHECK(belowTop(gate(), 0x8e40c4000ull) && !belowTop(PaGate{gDramBase + gDramSize}, 0x8e40c4000ull));   // the table page, fails before
+  CHECK(belowTop(gate(), 0xdfffff000ull) && pageManaged(0xdfffff000ull) && !belowTop(gate(), windowEnd));
+  CHECK(gate().covers(36) && !gate().covers(35) && !gateWhy(gate(), 36));
+  // Every page the VM manages lies under the top (the point of the gate), on every modelled unit that has a window.
+  for (uint64_t pa = p2.windowBase; pa < windowEnd; pa += 0x1000000ull)
+    if (pageManaged(pa)) CHECK(belowTop(gate(), pa));
+  for (const Range &r : p2.adopted) CHECK(belowTop(gate(), r.base) && belowTop(gate(), r.end() - kPage));
+  // pad1 under kernel A: banks 2 + 6 + 8 GiB sum to 16 GiB (0x400000000): base + size = 0x480000000, below the window again.
+  const Unit p1 = pad1();
+  kernelState(&p1, 0x80000000ull, 0x400000000ull, p1.windowBase + p1.windowSize, 0x100000000ull);
+  CHECK(gate().top == 0xc00000000ull && belowTop(gate(), 0x8e40c4000ull));
+  // (2) the r5u9z shape: one window ending at 0xc00000000 and base + size = 0x8c0000000 + 0x340000000 = 0xc00000000: unchanged.
+  const Unit t = today();
+  kernelState(&t, 0x8c0000000ull, 0x340000000ull, 0xc00000000ull, 0);
+  CHECK(gate().top == 0xc00000000ull);
+  kernelState(&t, 0x8c0000000ull, 0x340000000ull, 0xc00000000ull, 0x100000000ull);
+  CHECK(gate().top == 0xc00000000ull);
+  // The window's end below base + size (a window that stops short of the span): base + size still wins.
+  kernelState(&t, 0x8c0000000ull, 0x340000000ull, 0xbffe04000ull, 0);
+  CHECK(gate().top == 0xc00000000ull);
+  // (3) never lower than base + size, whatever the VM's ends say (including 0: a kernel before 0131 would export neither).
+  const uint64_t bases[] = {0x80000000ull, 0x8c0000000ull, 0x880000000ull}, sizes[] = {0x1000ull, 0x340000000ull, 0x600000000ull, 0xd80000000ull};
+  const uint64_t lasts[] = {0, 0x1000ull, 0x680000000ull, 0xc00000000ull, 0xe00000000ull, UINT64_MAX};
+  for (uint64_t b : bases)
+    for (uint64_t sz : sizes)
+      for (uint64_t last : lasts)
+        for (uint64_t outside : lasts) {
+          kernelState(&p2, b, sz, last, outside);
+          const PaGate g = gate();
+          if (sz > UINT64_MAX - b) CHECK(!g.top);
+          else CHECK(g.top >= b + sz && g.top >= last && g.top >= outside && (g.top == b + sz || g.top == last || g.top == outside));
+        }
+  // The adopted outside run alone can be the highest end.
+  kernelState(&p2, 0x80000000ull, 0x10000000ull, 0, 0x100000000ull);
+  CHECK(gate().top == 0x100000000ull);
+  // (4) a non-RAM page still answers unmanaged: a firmware carve-out, a region1 hole, the splash, the page at the top and an address
+  // above it; the higher top changes only what belowTop admits, never the KPI.
+  kernelState(&p2, 0x80000000ull, 0x600000000ull, windowEnd, 0x100000000ull);
+  for (uint64_t pa : {0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8af700000ull, 0x8b8000000ull, 0x100000000ull, windowEnd, windowEnd + kPage, 0x8c0000000ull - kPage})
+    CHECK(!pageManaged(pa) && !rangeManaged(pa, kPage) && !bytesManaged(pa, 1));
+  CHECK(pageManaged(0x8e40c4000ull) && pageManaged(0x9ee00000ull) && pageManaged(0x880000000ull) && !pageManaged(0x8e40c4001ull));
+  CHECK(!linearMapped(0xfc800000ull) && linearMapped(0x8e40c4000ull));
+  // (5) the overflow refusal and the unprobed refusal stay: size > UINT64_MAX - base, size 0.
+  kernelState(&p2, 0x80000000ull, UINT64_MAX - 0x7fffffffull, windowEnd, 0x100000000ull);
+  CHECK(gate().top == 0);
+  kernelState(&p2, 0x80000000ull, UINT64_MAX - 0x80000000ull, 0, 0);
+  CHECK(gate().top == UINT64_MAX);   // exactly representable: base + size = UINT64_MAX
+  kernelState(&p2, 0x80000000ull, 0, windowEnd, 0x100000000ull);
+  CHECK(gate().top == 0 && !gate().covers(48));
+  kernelState(nullptr, 0, 0, 0, 0);
+  std::printf("kernel top: pad2/pad1 under kernel A reach the window (0x8e40c4000 under the top), r5u9z unchanged, never below base + size, "
+              "non-RAM unmanaged, overflow refused\n");
 }
 
 // unified: the three fixture addresses of the WP3 host-test row are pages the kernel manages (region0 adopted, region1 below
@@ -361,6 +449,7 @@ int main()
   testGate();
   testTableShape();
   testPilAdoption();
+  testKernelTop();
   if (failures) {
     std::fprintf(stderr, "piano_ram_host: %d failures\n", failures);
     return 1;
