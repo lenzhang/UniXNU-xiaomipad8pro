@@ -1,7 +1,10 @@
 --- a/crates/metal2vulkan-air/src/canon/link/stitching_tests.rs
 +++ b/crates/metal2vulkan-air/src/canon/link/stitching_tests.rs
-@@ -5,12 +5,12 @@
+@@ -3,14 +3,15 @@
+ use std::collections::BTreeMap;
+
  use super::*;
++use crate::abi::{AbiInt, ArgTypeInfo, OutputBinding, OutputRole};
  use crate::abi::{
      CompileOptions, EntryPoint, LinkageSignature, LinkageSignatureKind, ModuleLimits, Stage,
 -    VisibleFunction, VisibleFunctionRef, VisibleSymbol, VisibleTarget,
@@ -11,14 +14,15 @@
  use crate::canon::{specialize_linked, Entry, SpecRequest};
  use crate::ir::build::{FunctionBuilder, ModuleBuilder};
 -use crate::ir::{Call, FastMath, TailKind, Value};
-+use crate::ir::{AddrSpace, Call, FastMath, TailKind, Type, Value};
- 
++use crate::ir::{AddrSpace, ArgIdx, Call, FastMath, InstId, TailKind, Type, Value};
+
  fn meter() -> Meter {
      Meter::new(&Budget::default())
-@@ -281,3 +281,98 @@
+@@ -280,4 +281,180 @@
+         Found::At(i, item) => panic!("linked-constants export found at {i}, {item:?}"),
          Found::Nowhere => panic!("linked-constants export disappeared"),
      }
- }
++}
 +
 +/// The captured RenderBox declaration: half4(float2, half4, constant ptr, device ptr x4).
 +/// Its call shape is position, color, the packed argument buffer, then the caller's resources.
@@ -46,11 +50,22 @@
 +    let mut abi = abi();
 +    abi.entries = vec![EntryPoint {
 +        func,
-+        stage: Stage::Kernel {
-+            max_total_threads: None,
++        stage: Stage::Fragment {
++            early_fragment_tests: false,
 +        },
 +        params: Vec::new(),
-+        outputs: Vec::new(),
++        outputs: vec![OutputBinding {
++            field: 0,
++            role: OutputRole::RenderTarget {
++                attachment: AbiInt::Const(0),
++                index: 0,
++                raster_order_group: None,
++            },
++            shared: false,
++            predicate: None,
++            ty: ArgTypeInfo::default(),
++            name: None,
++        }],
 +        name: DiagName::new("custom_effect_fragment"),
 +        user_annotation: None,
 +    }];
@@ -59,17 +74,18 @@
 +        symbol: VisibleSymbol(b"custom_fn".as_slice().into()),
 +    }];
 +    (module, abi, stub)
-+}
+ }
 +
 +/// Apple 32023's stitched export for the captured graph: half4(float2, half4, float).
-+fn linked_code_seven_vs_three(kind: Option<LinkageSignatureKind>) -> LinkedCode {
++fn linked_code_three_params(kind: Option<LinkageSignatureKind>, captured: bool) -> LinkedCode {
 +    let mut m = ModuleBuilder::new();
 +    let half = m.ty(Type::Half);
 +    let float = m.float();
 +    let float2 = m.vector(float, 2);
 +    let half4 = m.vector(half, 4);
 +    let zero = Value::Const(m.constant(half4, Const::Null));
-+    let fty = m.fn_ty(half4, &[float2, half4, float]);
++    let color = if captured { half4 } else { float };
++    let fty = m.fn_ty(half4, &[float2, color, float]);
 +    let mut f = m.define("custom_fn", fty);
 +    f.ret(Some(zero));
 +    let func = f.finish();
@@ -86,13 +102,17 @@
 +    LinkedCode { module, abi }
 +}
 +
-+fn specialize_captured(kind: Option<LinkageSignatureKind>) -> Result<Entry, Error> {
++fn specialize_captured_code(code: LinkedCode) -> Result<Entry, Error> {
 +    let (module, abi, _) = client_seven_param_stub();
 +    let linked = [LinkedModule {
 +        functions: vec![linked_name()],
-+        code: Ok(linked_code_seven_vs_three(kind)),
++        code: Ok(code),
 +    }];
 +    specialize_linked(module, &abi, &request(), &linked, &mut meter())
++}
++
++fn specialize_captured(kind: Option<LinkageSignatureKind>) -> Result<Entry, Error> {
++    specialize_captured_code(linked_code_three_params(kind, true))
 +}
 +
 +fn assert_signature_refusal(error: Error) {
@@ -110,7 +130,72 @@
 +    let entry = specialize_captured(Some(LinkageSignatureKind::StitchingModules));
 +    assert!(entry.is_ok(), "stitched captured pair refused: {entry:?}");
 +    assert_signature_refusal(specialize_captured(None).unwrap_err());
-+    assert_air_signature(
-+        specialize_captured(Some(LinkageSignatureKind::LinkedConstants)).unwrap_err(),
++    let error = specialize_captured(Some(LinkageSignatureKind::LinkedConstants)).unwrap_err();
++    match error {
++        Error::Unsupported(u) => assert_call_refusal(&u, "air.signature"),
++        other => panic!("expected linked-constants air.signature refusal, got {other:?}"),
++    }
++}
++
++#[test]
++fn stitched_adapter_loads_packed_args_and_preserves_position_and_color() {
++    let linked = [LinkedModule {
++        functions: vec![linked_name()],
++        code: Ok(linked_code_three_params(
++            Some(LinkageSignatureKind::StitchingModules),
++            true,
++        )),
++    }];
++    let (module, abi, stub) = client_seven_param_stub();
++    let (parts, stubs, _, _) = link(
++        module.into_parts(),
++        &abi,
++        (&linked, &DynamicLinks::default()),
++        false,
++        &mut meter(),
++    )
++    .unwrap();
++    assert!(matches!(stubs.get(stub), Some(Stub::Resolved(def)) if *def == stub));
++    let body = parts.funcs.get(stub).and_then(|f| f.body.as_ref()).unwrap();
++    let load = body.insts.get(InstId::new(0)).unwrap();
++    assert!(matches!(
++        &load.kind,
++        InstKind::Load {
++            ptr: Value::Arg(a),
++            ..
++        } if *a == ArgIdx::new(2)
++    ));
++    let InstKind::Call(call) = &body.insts.get(InstId::new(1)).unwrap().kind else {
++        panic!("adapter's second instruction is not its call");
++    };
++    let Callee::Direct(def) = call.callee else {
++        panic!("adapter does not call the stitched definition directly");
++    };
++    assert_ne!(def, stub);
++    assert_eq!(
++        call.args.as_ref(),
++        &[
++            Value::Arg(ArgIdx::new(0)),
++            Value::Arg(ArgIdx::new(1)),
++            Value::Inst(InstId::new(0)),
++        ]
 +    );
++    let def_ty = parts.funcs.get(def).map(|f| f.ty).unwrap();
++    assert!(matches!(
++        parts.types.get(def_ty),
++        Some(Type::Function { params, .. }) if params.len() == 3
++    ));
++}
++
++#[test]
++fn stitched_reference_without_a_derivable_mapping_has_an_explicit_refusal() {
++    let error = specialize_captured_code(linked_code_three_params(
++        Some(LinkageSignatureKind::StitchingModules),
++        false,
++    ))
++    .unwrap_err();
++    match error {
++        Error::Unsupported(u) => assert_call_refusal(&u, "air.stitching_arguments"),
++        other => panic!("expected stitching argument-mapping refusal, got {other:?}"),
++    }
 +}

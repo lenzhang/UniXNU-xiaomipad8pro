@@ -1,0 +1,265 @@
+--- a/crates/metal2vulkan-air/src/canon/link.rs
++++ b/crates/metal2vulkan-air/src/canon/link.rs
+@@ -50,9 +50,10 @@
+ use crate::budget::Meter;
+ use crate::error::{DiagName, Location};
+ use crate::error::{Error, Feature, LinkProblem, MissingInput, RequestError, Unsupported};
++use crate::ir::{Align, ArgIdx, Block, Body, Call, Constant, FastMath, Inst, InstId, TailKind};
+ use crate::ir::{Arena, Callee, Const, ConstId, ConstTable, DataLayout, FuncId, Function, Global};
+ use crate::ir::{GlobalId, Idx, InstKind, Linkage, Module, ModuleParts, Section, Symbols};
+-use crate::ir::{TypeId, TypeTable, Visibility};
++use crate::ir::{Type, TypeId, TypeLayouts, TypeTable, Value, Visibility};
+
+ use super::renumber::{bodies, inst_refs, isomorphism, Bodies, Renumber, Syms};
+ use super::rewrite::{filled, invariant, scoped};
+@@ -591,6 +592,25 @@
+                         let types = (&tables.types, &tables.types);
+                         if want == got {
+                             Stub::Resolved(def)
++                        } else if l.code.as_ref().ok().is_some_and(|code| {
++                            code.abi.linkage_signature.is_some_and(|s| {
++                                s.kind == crate::abi::LinkageSignatureKind::StitchingModules
++                            })
++                        }) {
++                            match stitched_adapter(
++                                stub,
++                                def,
++                                &mut tables,
++                                &mut funcs,
++                                &data_layout,
++                                m,
++                            )? {
++                                Some(adapter) => Stub::Resolved(adapter),
++                                None => Stub::Refused(not_implemented(
++                                    &symbol.0,
++                                    "air.stitching_arguments",
++                                )),
++                            }
+                         } else if isomorphism(types, (got, want), |_| None, m)?.is_some() {
+                             // Another reference to a definition already imported for a reference
+                             // of a different but isomorphic type (two identified structs of one
+@@ -1888,6 +1908,224 @@
+     m.charge(std::mem::size_of::<(Item, Error)>())?;
+     stubs.refused.insert(item, e);
+     Ok(tables)
++}
++
++/// Give a stitched reference's declaration a body that calls its definition at the definition's
++/// own type. Stitching input nodes name caller arguments: equal types pass straight through;
++/// scalar and vector effect arguments are read from the caller's constant argument buffer, at
++/// their successive ABI offsets. Extra caller arguments have no definition parameter and are not
++/// passed. `None` means that mapping is not derivable; no call is redirected to an ill-typed callee.
++fn stitched_adapter(
++    stub: FuncId,
++    def: FuncId,
++    tables: &mut Tables,
++    funcs: &mut Arena<FuncId, Function>,
++    layout: &DataLayout,
++    m: &mut Meter,
++) -> Result<Option<FuncId>, Error> {
++    enum Arg {
++        Direct(u32),
++        Load {
++            buffer: u32,
++            offset: u64,
++            align: u64,
++        },
++    }
++
++    let ty = |f| {
++        funcs
++            .get(f)
++            .map(|f| f.ty)
++            .ok_or_else(|| invariant("a stitched adapter function out of range"))
++    };
++    let (want, got) = (ty(stub)?, ty(def)?);
++    let signature = |ty| match tables.types.get(ty) {
++        Some(Type::Function {
++            ret,
++            params,
++            vararg,
++        }) => Some((*ret, params.clone(), *vararg)),
++        _ => None,
++    };
++    let (want_ret, want_params, want_vararg) =
++        signature(want).ok_or_else(|| invariant("a stitched reference without a function type"))?;
++    let (got_ret, got_params, got_vararg) =
++        signature(got).ok_or_else(|| invariant("a stitched definition without a function type"))?;
++    m.charge(
++        std::mem::size_of_val(&*want_params).saturating_add(std::mem::size_of_val(&*got_params)),
++    )?;
++    if want_ret != got_ret || want_vararg || got_vararg {
++        return Ok(None);
++    }
++    if funcs.get(stub).is_none_or(|f| f.body.is_some()) {
++        return Err(invariant("a stitched reference already has a body"));
++    }
++
++    let layouts = TypeLayouts::new(layout, &tables.types, m)?;
++    let mut args = Vec::new();
++    m.reserve(&mut args, got_params.len())?;
++    let mut buffer = None;
++    let mut offset = 0u64;
++    for (i, &got_ty) in got_params.iter().enumerate() {
++        m.tick(1)?;
++        let i = u32::try_from(i).map_err(|_| invariant("too many stitched parameters"))?;
++        if want_params.get(i as usize) == Some(&got_ty) {
++            args.push(Arg::Direct(i));
++            continue;
++        }
++        if let Some(want_ty) = want_params.get(i as usize) {
++            let constant = matches!(
++                tables.types.get(*want_ty),
++                Some(Type::Ptr { space }) if *space == crate::ir::AddrSpace::Constant
++            );
++            if constant && buffer.is_some_and(|b| b != i) {
++                return Ok(None);
++            }
++            if constant {
++                buffer = Some(i);
++            }
++        }
++        let Some(buffer) = buffer else {
++            return Ok(None);
++        };
++        if !matches!(
++            tables.types.get(got_ty),
++            Some(
++                Type::Int(_)
++                    | Type::Half
++                    | Type::BFloat
++                    | Type::Float
++                    | Type::Double
++                    | Type::Vector { .. }
++            )
++        ) {
++            return Ok(None);
++        }
++        let Some(arg_layout) = layouts.get(got_ty) else {
++            return Ok(None);
++        };
++        let rem = offset % arg_layout.abi_align;
++        if rem != 0 {
++            offset = match offset.checked_add(arg_layout.abi_align - rem) {
++                Some(offset) => offset,
++                None => return Ok(None),
++            };
++        }
++        if Align::from_bytes(arg_layout.abi_align).is_none() {
++            return Ok(None);
++        }
++        args.push(Arg::Load {
++            buffer,
++            offset,
++            align: arg_layout.abi_align,
++        });
++        offset = match offset.checked_add(arg_layout.alloc_size) {
++            Some(offset) => offset,
++            None => return Ok(None),
++        };
++    }
++
++    let geps = args
++        .iter()
++        .filter(|arg| matches!(arg, Arg::Load { offset, .. } if *offset != 0))
++        .count();
++    let mut body = Body::with_capacity(args.len() + geps + 2, 1, m)?;
++    let mut values = Vec::new();
++    m.reserve(&mut values, args.len())?;
++    for (arg, &got_ty) in args.into_iter().zip(got_params.iter()) {
++        let value = match arg {
++            Arg::Direct(i) => Value::Arg(ArgIdx::new(i)),
++            Arg::Load {
++                buffer,
++                offset,
++                align,
++            } => {
++                let mut ptr = Value::Arg(ArgIdx::new(buffer));
++                if offset != 0 {
++                    let i8 = tables.types.intern(Type::Int(8), m)?;
++                    let i64 = tables.types.intern(Type::Int(64), m)?;
++                    let at = tables.consts.intern(
++                        Constant {
++                            ty: i64,
++                            value: Const::Int(offset),
++                        },
++                        m,
++                    )?;
++                    let ptr_ty = *want_params
++                        .get(buffer as usize)
++                        .ok_or_else(|| invariant("a stitched buffer out of range"))?;
++                    ptr = Value::Inst(body.push_inst(
++                        Inst {
++                            ty: ptr_ty,
++                            kind: InstKind::Gep {
++                                src_ty: i8,
++                                base: ptr,
++                                indices: Box::new([Value::Const(at)]),
++                                inbounds: false,
++                            },
++                        },
++                        m,
++                    )?);
++                }
++                Value::Inst(body.push_inst(
++                    Inst {
++                        ty: got_ty,
++                        kind: InstKind::Load {
++                            ptr,
++                            align: Align::from_bytes(align),
++                            volatile: false,
++                            atomic: None,
++                            range: None,
++                        },
++                    },
++                    m,
++                )?)
++            }
++        };
++        values.push(value);
++    }
++    let result = body.push_inst(
++        Inst {
++            ty: got_ret,
++            kind: InstKind::Call(Box::new(Call {
++                callee: Callee::Direct(def),
++                args: values.into(),
++                fmf: FastMath::NONE,
++                tail: TailKind::None,
++                attrs: None,
++                range: None,
++            })),
++        },
++        m,
++    )?;
++    let void = tables.types.intern(Type::Void, m)?;
++    body.push_inst(
++        Inst {
++            ty: void,
++            kind: InstKind::Ret(
++                (!matches!(tables.types.get(got_ret), Some(Type::Void)))
++                    .then_some(Value::Inst(result)),
++            ),
++        },
++        m,
++    )?;
++    let start = InstId::new(0);
++    let end = InstId::from_index(body.insts.len())
++        .ok_or_else(|| invariant("too many stitched adapter instructions"))?;
++    body.blocks.push(
++        Block {
++            start,
++            end,
++            name: None,
++        },
++        m,
++    )?;
++    let f = funcs
++        .get_mut(stub)
++        .ok_or_else(|| invariant("a stitched reference out of range"))?;
++    f.body = Some(body);
++    f.section = None;
++    Ok(Some(stub))
+ }
+
+ /// Redirect every direct call to a resolved stub or function import to its definition.
