@@ -185,7 +185,34 @@ inline uint64_t viewBytes(const Layout &layout, bool copyOut)
 //   bool describe(uint64_t *pas, unsigned count)   the physical descriptor over the PA list, kept by reference
 //   Map *map(uint64_t offset, uint64_t bytes)      the kernel view of [offset, offset + bytes) of the arena
 //   static volatile uint8_t *address(Map *) / static void unmap(Map *) / void undescribe() / void free(Page *)
-template <class Api>
+// The stage notes of a fresh backing (REA-arena-boot-hang §5 item 3). The r5u9y pad2 RAM boot stalled inside this path with its
+// console silent from the dma line on, so no line could say which step had stopped; the console did flow up to there, so a line
+// after each step leaves the stopped step's the last. One function, arenaStage, formats every line for the kext's console and
+// for the host test alike; Notes is where the two differ:
+//   static uint64_t nowUs()               the clock the durations read
+//   static void emit(const char *line)    one finished line (the kernel: the driver's own log; a host double: its list)
+// `us` on a line is how long that line's step has run; a view's lines, that view. The notes move no step and add no lock or
+// sleep, and their count is bounded: about twenty lines for a 4K session, of which the wiring's are one in kStageStride pages.
+constexpr unsigned kStageStride = 16384;
+struct NoStageNotes {
+  static uint64_t nowUs() { return 0; }
+  static void emit(const char *) {}
+};
+// The steps are REA-arena-boot-hang §2's: 0 the fresh backing begins, 1 its pages, 2 the wiring, 3 the clean, 5 the descriptor
+// (4, the ledger, is the kernel's own between attach and takeViews), 6 a view. `format` is the line after the step: at most
+// two conversions, both %llu, filled from a and b. A line that has a duration ends in " us" and that duration, appended here
+// from `us`; a line without one leaves it at kStageNoUs.
+constexpr uint64_t kStageNoUs = ~0ull;
+template <class Notes>
+__attribute__((format(printf, 2, 0))) inline void arenaStage(unsigned step, const char *format, uint64_t a, uint64_t b = 0, uint64_t us = kStageNoUs)
+{
+  char body[128], line[160];
+  snprintf(body, sizeof body, format, (unsigned long long)a, (unsigned long long)b);
+  if (us == kStageNoUs) snprintf(line, sizeof line, "arena-stage: %u %s", unsigned(step), body);
+  else snprintf(line, sizeof line, "arena-stage: %u %s us %llu", unsigned(step), body, (unsigned long long)us);
+  Notes::emit(line);
+}
+template <class Api, class Notes = NoStageNotes>
 struct PageArena {
   using Page = typename Api::Page;
   using Map = typename Api::Map;
@@ -216,7 +243,7 @@ struct PageArena {
   // Every attach of a session. A fresh arena takes its pages: allocated zeroed, wired one by one, published on the PA list and
   // cleaned to the Point of Coherence, then described. A parked one is zeroed and cleaned again through its pages, as the
   // whole-arena bzero was. Either way the SMMU finds no page that is not zeroed and clean. False, holding nothing, when the
-  // pages or the descriptor were refused.
+  // pages or the descriptor were refused. A fresh backing ends each of its steps with a stage note (arenaStage).
   bool attach(uint64_t *pageList, uint32_t bytes)
   {
     if (!bytes || bytes % 4096) return false;
@@ -230,12 +257,22 @@ struct PageArena {
     }
     pas = pageList;
     count = bytes / 4096;
+    arenaStage<Notes>(0, "fresh begin pages %llu", count);
+    uint64_t began = Notes::nowUs();
     list = api.pages(count);
+    arenaStage<Notes>(1, list ? "pages allocated count %llu" : "pages refused count %llu", count, 0, Notes::nowUs() - began);
     if (!list) {
       reset();
       return false;
     }
-    for (Page *p = list; p; p = api.next(p)) api.wire(p);
+    began = Notes::nowUs();
+    unsigned wired = 0;
+    for (Page *p = list; p; p = api.next(p)) {
+      api.wire(p);
+      if (++wired % kStageStride == 0) arenaStage<Notes>(2, "wired %llu of %llu", wired, count, Notes::nowUs() - began);
+    }
+    arenaStage<Notes>(2, "wired done count %llu", wired, 0, Notes::nowUs() - began);
+    began = Notes::nowUs();
     unsigned i = 0;
     for (Page *p = list; p && i <= count; p = api.next(p)) {   // one step past the count tells a list that is not the pages asked for
       if (i < count) {
@@ -244,13 +281,17 @@ struct PageArena {
       }
       ++i;
     }
+    arenaStage<Notes>(3, "cleaned count %llu", i < count ? i : count, 0, Notes::nowUs() - began);
+    began = Notes::nowUs();
     described = i == count && api.describe(pas, count);
+    arenaStage<Notes>(5, described ? "described count %llu" : "describe refused count %llu", count, 0, Notes::nowUs() - began);
     if (!described) release();
     return described;
   }
   // The kernel view of one CPU-touched buffer, taken when first asked for and kept with the arena. Null for any other buffer
   // (nothing else is ever mapped), and when the kernel map has no room for it. A parked arena's next session may have placed
-  // this slot elsewhere: such a view is dropped and taken again.
+  // this slot elsewhere: such a view is dropped and taken again. Every mapping taken prints a stage note before it and one
+  // after: done, or refused.
   volatile uint8_t *view(const Buffer &b)
   {
     if (!held() || !b.capacity || !cpuTouched(b.type, true)) return nullptr;
@@ -261,8 +302,15 @@ struct PageArena {
       break;
     }
     if (viewCount == kViews) return nullptr;
+    const unsigned index = viewCount;
+    const uint64_t pages = viewLength(b) / 4096;
+    arenaStage<Notes>(6, "view %llu begin pages %llu", index, pages);
+    const uint64_t began = Notes::nowUs();
     Map *map = api.map(b.off, viewLength(b));
-    if (!map) return nullptr;
+    if (!map) {
+      arenaStage<Notes>(6, "view %llu refused pages %llu", index, pages, Notes::nowUs() - began);
+      return nullptr;
+    }
     View &v = views[viewCount++];
     v.type = b.type;
     v.index = b.index;
@@ -272,8 +320,10 @@ struct PageArena {
     v.va = api.address(map);
     if (!v.va) {
       drop(viewCount - 1);
+      arenaStage<Notes>(6, "view %llu refused pages %llu", index, pages, Notes::nowUs() - began);
       return nullptr;
     }
+    arenaStage<Notes>(6, "view %llu done pages %llu", index, pages, Notes::nowUs() - began);
     return v.va;
   }
   // Make the views exactly the CPU-touched buffers of a layout: one this session never touches goes (a parked arena's previous

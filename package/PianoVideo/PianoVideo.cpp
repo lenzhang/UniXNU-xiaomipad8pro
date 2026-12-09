@@ -589,6 +589,13 @@ struct KernelPageApi {
     count = 0;
   }
 };
+// The stage notes of a fresh session backing on the console (VideoArena.h arenaStage's Notes; REA-arena-boot-hang §5 item 3):
+// each line goes out as this driver's own, through note's IOLog, the path whose lines did reach the console before the r5u9y
+// pad2 stall, and its durations read the driver's clock. A stall inside the arena leaves the stopped step's line the last.
+struct KernelStageNotes {
+  static uint64_t nowUs() { return ::nowUs(); }
+  static void emit(const char *line) { note("%s", line); }
+};
 
 // ------------------------------------------------------------------------------------------------------------- the kernel's Hw
 struct KernelHw {
@@ -935,9 +942,10 @@ struct KernelHw {
   bool ucPrepared = false, tablePrepared = false;
 
   // One session's arena on physical pages (VideoArena.h PageArena over the page-list API above): the pages, the physical
-  // descriptor, the kernel views of the CPU-touched buffers, and their PA list. No whole-arena kernel mapping.
+  // descriptor, the kernel views of the CPU-touched buffers, and their PA list. No whole-arena kernel mapping. A fresh
+  // backing's steps are noted on the console as they run (KernelStageNotes).
   struct ArenaBacking {
-    session::PageArena<KernelPageApi> arena;
+    session::PageArena<KernelPageApi, KernelStageNotes> arena;
     uint64_t *pages = nullptr;   // the PA list (arenaPages): 8 bytes a page, the SMMU build's and paRuns' input as before
     uint32_t bytes = 0;
     ~ArenaBacking()
