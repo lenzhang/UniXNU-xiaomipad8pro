@@ -115,7 +115,9 @@ int main() {
   sixty.add(60,1,"matrix");
   CHECK(codec::vp9Admission(admitted(0,50,8,3840,2160).vp9,true,sixty)==codec::Admission::Workload);
   CHECK(!codec::nativeAdmitted(admitted(0,41,8,3840,2160),true));
-  CHECK(codec::vp9Admission(admitted(0,52,8,3840,2160).vp9,true,sixty)==codec::Admission::Level);
+  // The firmware's level menu ends at 6.0: 5.2 is inside it, 6.1 is declined as level-high.
+  CHECK(codec::vp9Admission(admitted(0,52,8,3840,2160).vp9,true,sixty)==codec::Admission::Wide);
+  CHECK(codec::vp9Admission(admitted(0,61,8,3840,2160).vp9,true,sixty)==codec::Admission::Level);
   CHECK(!codec::nativeAdmitted(admitted(0,51,8,4095,2160),true));
   CHECK(!codec::nativeAdmitted(admitted(0,51,8,4096,4352),true));   // the coded height as a display height is outside the envelope
   for (unsigned placeholder : {0u,10u}) {

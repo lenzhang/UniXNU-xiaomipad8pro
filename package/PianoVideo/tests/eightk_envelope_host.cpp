@@ -158,11 +158,131 @@ void boundaryDimensions() {
   });
 }
 
+// The 8K streams admitted at the VT boundary, and the level rows that admit them.
+void boundaryAdmit() {
+  const Bytes avc = formatMessage(cc("avc1"), Width, Height, kAvcC, kAvcCBytes);
+  const Bytes hevc = formatMessage(cc("hvc1"), Width, Height, kHevcHvcC, kHevcBytes);
+  const Bytes vp9 = formatMessage(cc("vp09"), Width, Height, kVp9VpcC, sizeof kVp9VpcC);
+  GROUP("VT_ADMIT", {
+    vtcontract::FormatReport report;
+    codec::Config config;
+    // 8K AVC 6.1, HEVC 6.0 (the L61 switch on) and VP9 6.0 are admitted with their wide envelopes and declined without.
+    CHECK(ask(avc, report, config, false, true, false) && !std::strcmp(report.decision, "accept"));
+    CHECK(report.admission == codec::Admission::Wide && codec::nativeAdmitted(config, true) && config.s.level == 61);
+    CHECK(decision(avc, "avc-native-envelope", false, false, false));
+    CHECK(ask(hevc, report, config, true, false, true) && !std::strcmp(report.decision, "accept") && config.hevcHighLevel);
+    CHECK(decision(hevc, "level-high", true, false, false) && decision(hevc, "hevc-native-envelope", false, false, true));
+    CHECK(ask(vp9, report, config, true, false, false) && !std::strcmp(report.decision, "accept") && config.s.level == 11);
+    CHECK(decision(vp9, "vp9-native-envelope", false, false, false));
+    // VP9 carries no parameter sets: 7680x4352 is inside the hardware's coded area and outside the envelope.
+    CHECK(decision(formatMessage(cc("vp09"), Width, CodedHeight, kVp9VpcC, sizeof kVp9VpcC), "vp9-native-envelope"));
+  });
+  GROUP("ADVERTISED", {
+    // What VT is told: AVC 6.0 (an 8K30 picture is a 6.0 picture), HEVC keeps its two levels.
+    CHECK(codec::avcMaxLevel(true) == 60 && codec::avcMaxLevel(false) == 42);
+  });
+}
+
+void levels() {
+  const hevcfixture::Vui rate60{.scale = 60, .ticks = 1}, rate30{.scale = 30, .ticks = 1};
+  GROUP("AVC_LEVELS", {
+    // H.264 Table A-1: levels 6.0, 6.1 and 6.2 share MaxFS 139,264 macroblocks and MaxDpbMbs 696,320.
+    for (uint32_t level : {60u, 61u, 62u}) CHECK(codec::avcMaxFs(level) == 139264 && codec::avcMaxDpbMbs(level) == 696320);
+    CHECK(codec::avcMaxFs(52) == 36864 && codec::avcMaxDpbMbs(52) == 184320 && !codec::avcMaxFs(63));
+    codec::Config eightK, cfg;
+    CHECK(codec::parseAvc(kAvcC, kAvcCBytes, eightK, true) && codec::avcLevelDpb(eightK.s) == 5 && codec::avcWide(eightK.s));
+    // 8K30 is the AVC vendor row exactly (129,600 macroblocks x 30 = 3,888,000 a second); 8K60 is above it.
+    const avcfixture::Stream k30(Width, Height, 61, 1, 1, 66, 0, 60, 1), k60(Width, Height, 61, 1, 1, 66, 0, 120, 1);
+    CHECK(codec::parseAvc(k30.avcc.data(), uint32_t(k30.avcc.size()), cfg, true) && codec::nativeAdmitted(cfg, true));
+    CHECK(codec::parseAvc(k60.avcc.data(), uint32_t(k60.avcc.size()), cfg, true) && !codec::nativeAdmitted(cfg, true));
+    CHECK(decision(formatMessage(cc("avc1"), Width, Height, k30.avcc.data(), uint32_t(k30.avcc.size())), "accept"));
+    CHECK(decision(formatMessage(cc("avc1"), Width, Height, k60.avcc.data(), uint32_t(k60.avcc.size())), "level-workload"));
+    // A level whose MaxFS cannot hold an 8K picture is declined by the level rule, not as bad syntax.
+    const avcfixture::Stream l52(Width, Height, 52, 1, 1, 66);
+    CHECK(decision(formatMessage(cc("avc1"), Width, Height, l52.avcc.data(), uint32_t(l52.avcc.size())), "avc-native-envelope"));
+  });
+  GROUP("HEVC_LEVELS", {
+    // H.265 Annex A Table A.1, the rows for HFI levels 9-11 (5.2, 6.0, 6.1). 5.2 cannot hold an 8K picture;
+    // 6.0 and 6.1 hold it with a DPB of 6.
+    codec::Rate rate;
+    codec::Config cfg;
+    for (unsigned level : {180u, 183u}) {
+      const hevcfixture::Fixture f(8, true, Width, Height, level, 0, 2, &rate60);
+      CHECK(codec::parseHevc(f.hvcc.data(), uint32_t(f.hvcc.size()), cfg) && codec::hevcWorkload(cfg, rate, true));
+      CHECK(rate.workload == uint64_t(Width) * Height * 60);
+      CHECK(decision(formatMessage(cc("hvc1"), Width, Height, f.hvcc.data(), uint32_t(f.hvcc.size())), "accept"));
+    }
+    const hevcfixture::Fixture l52(8, true, Width, Height, 156, 0, 2, &rate60), dpb8(8, true, Width, Height, 180, 0, 2, &rate60, nullptr, 0, false, 8);
+    CHECK(codec::parseHevc(l52.hvcc.data(), uint32_t(l52.hvcc.size()), cfg) && !codec::hevcWorkload(cfg, rate, true));
+    CHECK(decision(formatMessage(cc("hvc1"), Width, Height, l52.hvcc.data(), uint32_t(l52.hvcc.size())), "level-workload"));
+    CHECK(decision(formatMessage(cc("hvc1"), Width, Height, dpb8.hvcc.data(), uint32_t(dpb8.hvcc.size())), "level-workload"));
+    // 4K decisions at the high levels keep the 5.1 reference row: a DPB of 7 at 4K60 is still declined.
+    const hevcfixture::Fixture dpb7(10, true, 3840, 2160, 183, 0, 2, &rate60, nullptr, 0, false, 7);
+    CHECK(decision(formatMessage(cc("hvc1"), 3840, 2160, dpb7.hvcc.data(), uint32_t(dpb7.hvcc.size())), "level-workload"));
+  });
+  GROUP("VP9_LEVELS", {
+    // The VP9 level table (WebM Project, VP9 Levels): 5.2 and 6 share the 1,176,502,272 luma samples/s;
+    // level 6 holds 35,651,584 luma samples a picture.
+    CHECK(vp9::kMaxLevelByte == 60);
+    uint8_t v52[12], v61[12], unspecified[12];
+    std::memcpy(v52, kVp9VpcC, 12); v52[5] = 52;
+    std::memcpy(v61, kVp9VpcC, 12); v61[5] = 61;
+    std::memcpy(unspecified, kVp9VpcC, 12); unspecified[5] = 0;
+    codec::Config cfg;
+    CHECK(codec::parseVp9(v52, 12, cfg) && cfg.hfiLevel() == 10);
+    CHECK(codec::vp9Limit(cfg.vp9).samples == 8912896 && codec::vp9Limit(cfg.vp9).perSecond == 1176502272);
+    CHECK(codec::parseVp9(kVp9VpcC, 12, cfg) && cfg.hfiLevel() == 11);
+    CHECK(codec::vp9Limit(cfg.vp9).samples == 35651584 && codec::vp9Limit(cfg.vp9).perSecond == 1176502272);
+    // An unspecified or placeholder level above 4096 wide is admitted against the 6.0 row and sends level 11;
+    // at 4K and below it still configures the tested 5.1 envelope (the dimensions come from the ImageDescription).
+    CHECK(codec::parseVp9(unspecified, 12, cfg));
+    cfg.vp9.width = Width; cfg.vp9.height = Height;
+    CHECK(cfg.hfiLevel() == 11 && cfg.vp9.hfiLevel() == 11 && codec::vp9Limit(cfg.vp9).samples == 35651584);
+    cfg.vp9.width = 4096; cfg.vp9.height = 2160;
+    CHECK(cfg.vp9.hfiLevel() == 9 && codec::vp9Limit(cfg.vp9).samples == 8912896);
+    cfg.vp9.width = 4097;
+    CHECK(cfg.vp9.hfiLevel() == 11);
+    CHECK(decision(formatMessage(cc("vp09"), Width, Height, unspecified, 12), "accept"));
+    CHECK(decision(formatMessage(cc("vp09"), Width, Height, v52, 12), "level-workload"));   // 5.2 cannot hold an 8K picture
+    CHECK(decision(formatMessage(cc("vp09"), Width, Height, v61, 12), "level-high"));       // the firmware's menu ends at 6.0
+    // Level 6.0 is an 8K30 row by its luma sample rate: a declared 30 fps is inside it, 60 fps above it.
+    codec::Rate sixty, thirty;
+    CHECK(sixty.add(60, 1, "test") && thirty.add(30, 1, "test"));
+    CHECK(codec::parseVp9(kVp9VpcC, 12, cfg));
+    cfg.vp9.width = Width; cfg.vp9.height = Height;
+    CHECK(codec::allowed(codec::vp9Admission(cfg.vp9, true, thirty)));
+    CHECK(codec::vp9Admission(cfg.vp9, true, sixty) == codec::Admission::Workload);
+  });
+  GROUP("CORE_BUDGET", {
+    // piano_video_native_prepare sums every session's frame macroblocks and rate share against 278,528 and 7,776,000.
+    const auto fits = [](std::initializer_list<const codec::Config *> sessions) {
+      uint64_t mbpf = 0, mbps = 0;
+      for (const auto *c : sessions) { mbpf += codec::sessionMbpf(*c); mbps += codec::sessionMbps(*c); }
+      return mbpf <= codec::kCoreMbpf && mbps <= codec::kCoreMbps;
+    };
+    const hevcfixture::Fixture f60(8, true, Width, Height, 183, 0, 2, &rate60), f30(8, true, Width, Height, 180, 0, 2, &rate30);
+    const hevcfixture::Fixture fUhd(8, true, 3840, 2160, 153, 0, 2, &rate60), fAerial(8, true, 3840, 2176, 150, 16, 2, &rate30);
+    codec::Config k60, k30, uhd60, aerial;
+    CHECK(codec::parseHevc(f60.hvcc.data(), uint32_t(f60.hvcc.size()), k60) && k60.s.level == 183);
+    CHECK(codec::parseHevc(f30.hvcc.data(), uint32_t(f30.hvcc.size()), k30) && codec::parseHevc(fUhd.hvcc.data(), uint32_t(fUhd.hvcc.size()), uhd60));
+    k60.hevcHighLevel = k30.hevcHighLevel = true;   // what the VT boundary sets for a stream above 5.1
+    CHECK(codec::parseHevc(fAerial.hvcc.data(), uint32_t(fAerial.hvcc.size()), aerial));
+    CHECK(codec::sessionMbpf(k60) == 129600 && codec::sessionMbps(k60) == 7776000 && codec::sessionMbps(k30) == 3888000);
+    CHECK(codec::sessionMbps(uhd60) == 1944000 && codec::sessionMbps(aerial) == 972000);
+    CHECK(codec::nativeAdmitted(k60, true) && codec::nativeAdmitted(k30, true) && codec::nativeAdmitted(uhd60, true));
+    CHECK(fits({&k60}) && !fits({&k60, &uhd60}));   // 8K60 takes the whole budget: any co-session is refused
+    CHECK(fits({&k30, &aerial}));                   // 8K30 takes half of it
+    CHECK(!fits({&k60, &k30}) && fits({&k30, &k30}) && fits({&k30, &aerial, &aerial}));
+  });
+}
+
 } // namespace
 
 int main() {
   parsers();
   boundaryDimensions();
+  boundaryAdmit();
+  levels();
   std::printf("PianoVideo 8K envelope: %s (%u checks, %u failures)\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures ? 1 : 0;
 }

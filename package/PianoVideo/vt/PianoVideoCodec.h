@@ -46,13 +46,21 @@ inline uint32_t hevcMaxLevel(bool wide, bool hevcL61 = false) {
   if (!wide) return kHevcMaxLevel;
   return hevcL61 ? session::kWideHevcLevelMax : session::kWideHevcLevel;
 }
-inline uint32_t avcMaxLevel(bool wide) { return wide ? session::kWideAvcLevel : session::kAvcLevel; }
-// H.264 Table A-1 for the wide levels: MaxFS (macroblocks a frame) and MaxDpbMbs.
-inline uint32_t avcMaxFs(uint32_t level) { return level == 50 ? 22080 : level == 51 || level == 52 ? 36864 : 0; }
-inline uint32_t avcMaxDpbMbs(uint32_t level) { return level == 50 ? 110400 : level == 51 || level == 52 ? 184320 : 0; }
+// What VT is told (VTMaxDecodeLevel / VTMaxPlaybackLevel, the level times ten): the wide envelope advertises 6.0, the
+// level of an 8K30 picture; admission itself runs to session::kWideAvcLevel (6.2). HEVC keeps its two levels.
+constexpr uint32_t kAvcAdvertisedWideLevel = 60;
+inline uint32_t avcMaxLevel(bool wide) { return wide ? kAvcAdvertisedWideLevel : session::kAvcLevel; }
+// H.264 Table A-1 for the wide levels: MaxFS (macroblocks a frame) and MaxDpbMbs. 6.0, 6.1 and 6.2 (MaxMBPS
+// 4,177,920 / 8,355,840 / 16,711,680: an 8K picture at 30 / 60 / 120 fps) share MaxFS 139,264 and MaxDpbMbs 696,320.
+inline uint32_t avcMaxFs(uint32_t level) {
+  return level == 50 ? 22080 : level == 51 || level == 52 ? 36864 : level >= 60 && level <= 62 ? 139264 : 0;
+}
+inline uint32_t avcMaxDpbMbs(uint32_t level) {
+  return level == 50 ? 110400 : level == 51 || level == 52 ? 184320 : level >= 60 && level <= 62 ? 696320 : 0;
+}
 // The AVC envelope (AVC-4K.md). Narrow: what V8 qualified (1920x1080, coded 1088, level 4.2, four references).
 // Wide: only a stream the narrow envelope does not hold,
-// level 5.0-5.2 with its frame size inside MaxFS, and a DPB the reserved pictures hold whatever the firmware derives it from:
+// level 5.0-6.2 with its frame size inside MaxFS, and a DPB the reserved pictures hold whatever the firmware derives it from:
 // the level's MaxDpbFrames (min(MaxDpbMbs / frame, 16)) plus the two pictures the firmware adds (1080p High 4.0: DPB 4, PSC
 // N 6) must fit kWideAvcMaxN, and the stream's own references and max_dec_frame_buffering must fit that DPB.
 inline bool avcNarrow(const avc::Sps &s) {
@@ -112,15 +120,23 @@ struct Rate {
 enum class Admission { Narrow, Wide, Envelope, Timing, RateLimit, Level, Workload };
 inline bool allowed(Admission a) { return a == Admission::Narrow || a == Admission::Wide; }
 
-// HEVC Annex A, MaxLumaPs and MaxLumaSr for Main/Main10 through level 5.1.
+// HEVC Annex A Table A.1, MaxLumaPs and MaxLumaSr for Main/Main10, indexed by hevc::level(): levels 1, 2, 2.1, 3, 3.1,
+// 4, 4.1, 5, 5.1, 5.2, 6, 6.1. 5.2 is 8,912,896 / 1,069,547,520; 6 is 35,651,584 / 1,069,547,520 (an 8K30 picture);
+// 6.1 is 35,651,584 / 2,139,095,040. 6.2 is beyond kWideHevcLevelMax and hevc::level()'s table.
 inline bool hevcWorkload(const Config &c, Rate &rate, bool highLevel) {
   struct Limit { uint32_t samples, perSecond; };
   constexpr Limit limits[] = {{36864,552960}, {122880,3686400}, {245760,7372800}, {552960,16588800},
-    {983040,33177600}, {2228224,66846720}, {2228224,133693440}, {8912896,267386880}, {8912896,534773760}};
-  const unsigned level = hevc::level(highLevel ? session::kWideHevcLevel : c.s.level);
-  if (level >= sizeof(limits)/sizeof(limits[0])) return false;
-  const Limit lim = limits[level];
+    {983040,33177600}, {2228224,66846720}, {2228224,133693440}, {8912896,267386880}, {8912896,534773760},
+    {8912896,1069547520}, {35651584,1069547520}, {35651584,2139095040}};
+  const unsigned count = sizeof(limits)/sizeof(limits[0]);
   const uint32_t frame = c.s.codedWidth * c.s.codedHeight;
+  // A high-level stream keeps the 5.1 reference row while that row holds its picture (the 4K decisions are unchanged);
+  // a picture above the 5.1 MaxLumaPs, 8K, is judged by its own level's row.
+  unsigned level = hevc::level(highLevel ? session::kWideHevcLevel : c.s.level);
+  if (level >= count) return false;
+  if (highLevel && frame > limits[level].samples) level = hevc::level(c.s.level);
+  if (level >= count) return false;
+  const Limit lim = limits[level];
   const unsigned dpb = frame <= lim.samples / 4 ? 16 : frame <= lim.samples / 2 ? 12 :
                        frame <= 3 * lim.samples / 4 ? 8 : 6;
   if (!frame || frame > lim.samples || c.s.maxDpb > dpb) return false;
@@ -176,13 +192,17 @@ inline Admission avcHevcAdmission(const Config &c, bool wide, Rate &rate, bool h
 // VP9 levels specify maximum luma picture area and samples/second. WebKit's
 // WebM parser synthesizes L1.0 irrespective of dimensions (VP9UtilitiesCocoa.mm,
 // createVideoInfoFromVP9HeaderParser). Bound that placeholder like level zero.
+// The VP9 level table (the VP9 Bitstream Specification's level limits; WebM Project, "VP9 Levels"), indexed by
+// hfiLevel(): 5.2 is 8,912,896 / 1,176,502,272; 6 is 35,651,584 / 1,176,502,272 (an 8K30 picture; its 6.1 and 6.2 double
+// and quadruple the sample rate but are outside the firmware's level menu and are declined as level-high).
 struct Vp9Limit { uint32_t samples, perSecond; };
 inline Vp9Limit vp9Limit(const vp9::Config &v) {
   constexpr Vp9Limit limits[] = {{36864,829440}, {73728,2764800}, {122880,4608000},
     {245760,9216000}, {552960,20736000}, {983040,36864000}, {2228224,83558400},
-    {2228224,160432128}, {8912896,311951360}, {8912896,588251136}};
-  if (!v.levelByte || v.levelByte == 10) return limits[9];
-  return v.hfiLevel() < 10 ? limits[v.hfiLevel()] : Vp9Limit{};
+    {2228224,160432128}, {8912896,311951360}, {8912896,588251136}, {8912896,1176502272}, {35651584,1176502272}};
+  // An unspecified or placeholder level is 5.1, and 6.0 above 4096 wide (vp9::Config::hfiLevel sends the same).
+  if (!v.levelByte || v.levelByte == 10) return limits[v.width > 4096 ? 11 : 9];
+  return v.hfiLevel() < sizeof(limits)/sizeof(limits[0]) ? limits[v.hfiLevel()] : Vp9Limit{};
 }
 inline Admission vp9RateBudget(Rate &rate, uint32_t samples, uint32_t perSecond) {
   if (rate.exceeds(1,60)) return Admission::RateLimit;

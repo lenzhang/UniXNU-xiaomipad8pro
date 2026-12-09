@@ -13,7 +13,7 @@ constexpr uint32_t kWideHevcLevelMax = 183;
 // AVC above the 1920x1088 layout (AVC-4K.md): coded up to 7680x4352 (480x272 macroblocks), active 7680x4320,
 // levels 5.0-6.2, at most kWideAvcMaxN DPB/RAW pairs (a conforming 4K stream needs MaxDpbFrames 5, an 8K one the same 5; the firmware asks 5 + 2).
 constexpr uint32_t kAvcWidth = 1920, kAvcHeight = 1080, kAvcCodedHeight = 1088, kAvcLevel = 42;
-constexpr uint32_t kWideAvcWidth = 7680, kWideAvcHeight = 4320, kWideAvcCodedHeight = 4352, kWideAvcLevel = 52;
+constexpr uint32_t kWideAvcWidth = 7680, kWideAvcHeight = 4320, kWideAvcCodedHeight = 4352, kWideAvcLevel = 62;
 constexpr unsigned kWideAvcMaxN = 10;
 struct AvcGeometry {
   static constexpr unsigned MaxN = 16, ScratchCount = 4;
