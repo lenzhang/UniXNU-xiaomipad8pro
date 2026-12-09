@@ -5,7 +5,9 @@
 The real script runs under /bin/sh (and /bin/dash where present) against stub tools on PATH (pmset, mdutil, launchctl, stat, id,
 dscl, pgrep, taskpolicy, notifyutil, sysctl, sleep, logger) and a scratch root (PIANO_USERLAND_ROOT). Never calls the host's
 mdutil, launchctl or taskpolicy. Every test also checks the unit's limits: no persistent launchd override, no signal tool, no
-pmset or sysctl write (the CPU/GPU performance mode is not this unit's), mdutil only as -s / -i on / -i off.
+pmset or sysctl write (the CPU/GPU performance mode is not this unit's), and no Spotlight write at all (defaults audit A18,
+2026-12-09): the only mdutil call the unit can make is `mdutil -i on /System/Volumes/Data`, once, for a volume that the receipt
+of an earlier version names. A volume's indexing flag is macOS's and the owner's; the stub's `mdutil -i off` stands in for the owner.
 """
 import os
 import plistlib
@@ -20,7 +22,7 @@ AGENT = HERE / 'piano-battery-saver.sh'
 SHELLS = [s for s in ('/bin/sh', '/bin/dash') if Path(s).exists()]
 FORBIDDEN = ('launchctl enable', 'launchctl disable', 'launchctl bootout', 'launchctl remove', 'launchctl unload', 'pmset -a',
              'pmset -b', 'pmset -c', 'pmset displaysleepnow', 'sysctl -w', 'killall', 'pkill', 'mdutil -E', 'mdutil -X', 'mdutil -a',
-             'mdutil -d')
+             'mdutil -d', 'mdutil -s', 'mdutil -i off')
 LOG = 'printf "%s\\n" "$(basename "$0") $*" >> "$MODEL/calls"\n'
 STUBS = {
     'pmset': '[ "$1 $2" = "-g batt" ] && cat "$MODEL/batt"\nexit 0\n',
@@ -79,6 +81,7 @@ class Saver(unittest.TestCase):
         (self.model / 'md/_').write_text('off\n')                       # "/": Indexing disabled (the installed system today)
         (self.model / 'md/_System_Volumes_Data').write_text('on\n')
         self.power(BATTERY)
+        self.legacy_receipt = False   # set by legacy_pause(): the test starts from the receipt an earlier version left
 
     def tearDown(self):
         calls = self.calls()
@@ -90,7 +93,9 @@ class Saver(unittest.TestCase):
             if c.startswith('sysctl'):
                 self.assertEqual(c, 'sysctl -n kern.boottime')
             if c.startswith('mdutil'):
-                self.assertIn(c.split()[1], ('-s', '-i'))
+                # the one write that is left: putting back what an earlier version paused, for a volume its receipt names
+                self.assertTrue(self.legacy_receipt, c)
+                self.assertEqual(c, 'mdutil -i on /System/Volumes/Data')
             if c.startswith('launchctl'):
                 self.assertEqual(c, 'launchctl kickstart -k gui/501/com.apple.wallpaper.agent')
         shutil.rmtree(self.tmp)
@@ -98,15 +103,33 @@ class Saver(unittest.TestCase):
     def power(self, text):
         (self.model / 'batt').write_text(text)
 
+    def legacy_pause(self, text='/System/Volumes/Data\n'):
+        """What an earlier version of the unit left on a tablet that was on battery: its receipt, and Data's flag off."""
+        self.legacy_receipt = True
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / 'spotlight.volumes').write_text(text)
+        (self.model / 'md/_System_Volumes_Data').write_text('off\n')
+
+    def owner(self, *args):
+        """What the owner does by hand (`mdutil -i off VOLUME`; System Settings' Spotlight switch writes the same flag).
+        The stub logs to the unit's call file: the owner's own lines are taken out again."""
+        before = self.calls()
+        r = subprocess.run([str(self.bin / 'mdutil'), *args], env=self.agent_env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (self.model / 'calls').write_text(''.join(line + '\n' for line in before))
+
+    def agent_env(self, env=None):
+        e = {'PATH': f'{self.bin}:/usr/bin:/bin', 'MODEL': str(self.model), 'PIANO_USERLAND_ROOT': str(self.root),
+             'PIANO_SAVER_NOCHOWN': '1', 'TMPDIR': str(self.tmp)}
+        e.update(env or {})
+        return e
+
     def calls(self):
         f = self.model / 'calls'
         return f.read_text().splitlines() if f.exists() else []
 
     def run_agent(self, *args, env=None):
-        e = {'PATH': f'{self.bin}:/usr/bin:/bin', 'MODEL': str(self.model), 'PIANO_USERLAND_ROOT': str(self.root),
-             'PIANO_SAVER_NOCHOWN': '1', 'TMPDIR': str(self.tmp)}
-        e.update(env or {})
-        return subprocess.run([self.shell, str(AGENT), *args], env=e, capture_output=True, text=True, timeout=60)
+        return subprocess.run([self.shell, str(AGENT), *args], env=self.agent_env(env), capture_output=True, text=True, timeout=60)
 
     def md(self, volume):
         return (self.model / 'md' / volume.replace('/', '_')).read_text().strip()
@@ -116,17 +139,14 @@ class Saver(unittest.TestCase):
         self.assertEqual(self.index.read_bytes(), STILL)
         self.assertEqual((self.state / 'wallpaper.501.plist').read_bytes(), AERIAL)
         self.assertEqual((self.state / 'state').read_text().strip(), 'battery')
-        self.assertEqual(self.md('/System/Volumes/Data'), 'off')
-        self.assertEqual(self.md('/'), 'off')
-        self.assertEqual((self.state / 'spotlight.volumes').read_text(), '/System/Volumes/Data\n')
+        self.assertFalse((self.state / 'spotlight.volumes').exists())
         calls = self.calls()
         self.assertEqual(calls.count('launchctl kickstart -k gui/501/com.apple.wallpaper.agent'), 1)
-        self.assertNotIn('mdutil -i off /', calls)   # found disabled: not ours
+        self.assertFalse([c for c in calls if c.startswith('mdutil')], calls)   # A18: indexing is macOS's and the owner's
         # a second battery event changes nothing
         self.run_agent('--event')
-        self.assertEqual(self.calls().count('mdutil -i off /System/Volumes/Data'), 1)
         self.assertEqual(self.calls().count('launchctl kickstart -k gui/501/com.apple.wallpaper.agent'), 1)
-        # external power: back, byte for byte, and only what was paused
+        # external power: the wallpaper back, byte for byte; the indexing flags were never touched
         self.power(AC)
         self.run_agent('--event')
         self.assertEqual(self.index.read_bytes(), AERIAL)
@@ -134,9 +154,26 @@ class Saver(unittest.TestCase):
         self.assertFalse((self.state / 'spotlight.volumes').exists())
         self.assertEqual(self.md('/System/Volumes/Data'), 'on')
         self.assertEqual(self.md('/'), 'off')
-        self.assertNotIn('mdutil -i on /', self.calls())
+        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')], self.calls())
         self.assertEqual((self.state / 'state').read_text().strip(), 'ac')
         self.assertEqual(self.calls().count('launchctl kickstart -k gui/501/com.apple.wallpaper.agent'), 2)
+
+    def test_owner_mdutil_choice_stands_across_the_power_source(self):
+        # A18: until 2026-12-09 battery ran `mdutil -i off` on Data and external power `mdutil -i on`, so the owner's own
+        # flag was rewritten at every change of the power source.
+        self.owner('-i', 'off', '/System/Volumes/Data')      # the owner turned Data's indexing off
+        self.owner('-i', 'on', '/')                          # and the boot volume's on
+        for source in (BATTERY, AC, BATTERY, AC):
+            self.power(source)
+            self.run_agent('--event')
+            self.assertEqual(self.md('/System/Volumes/Data'), 'off')
+            self.assertEqual(self.md('/'), 'on')
+        self.run_agent('--restore')
+        self.run_agent('--apply')
+        self.run_agent('--restore')
+        self.assertEqual(self.md('/System/Volumes/Data'), 'off')
+        self.assertEqual(self.md('/'), 'on')
+        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')], self.calls())
 
     def test_still_choice_is_never_touched(self):
         self.index.write_bytes(USERS)
@@ -181,16 +218,17 @@ class Saver(unittest.TestCase):
 
     def test_conf_switches(self):
         self.state.mkdir(parents=True)
-        (self.state / 'conf').write_text('spotlight=0\n')
-        self.run_agent('--event')
-        self.assertEqual(self.index.read_bytes(), STILL)
-        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
-        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')])
-        self.run_agent('--restore')
-        (self.state / 'conf').write_text('wallpaper = 0\nspotlight=1\n')
+        (self.state / 'conf').write_text('wallpaper=0\n')
         self.run_agent('--event')
         self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertEqual(self.md('/System/Volumes/Data'), 'off')
+        self.assertFalse((self.state / 'wallpaper.501.plist').exists())
+        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')])
+        self.run_agent('--restore')
+        (self.state / 'conf').write_text('wallpaper = 0\nspotlight=1\n')   # a stale spotlight line means nothing any more
+        self.run_agent('--event')
+        self.assertEqual(self.index.read_bytes(), AERIAL)
+        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
+        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')])
 
     def test_defer_list(self):
         self.run_agent('--event')
@@ -216,53 +254,82 @@ class Saver(unittest.TestCase):
         self.run_agent('--event')
         self.assertNotIn('taskpolicy -B -p 500', self.calls())
 
-    def test_mdutil_on_failure_is_retried(self):
-        self.run_agent('--event')
-        (self.model / 'md-fail-on').write_text('')
+    def test_legacy_pause_is_put_back_once_and_never_made_again(self):
+        # A tablet that was on battery when the earlier version's pause was in force: the receipt names the volume that
+        # version turned off. It is turned on once (the pause is undone), the receipt goes, and from then on the flag is the owner's.
+        self.legacy_pause()
+        self.run_agent('--event')                                  # still on battery: the pause of the earlier version stays for now
+        self.assertEqual(self.md('/System/Volumes/Data'), 'off')
+        self.assertEqual((self.state / 'spotlight.volumes').read_text(), '/System/Volumes/Data\n')
         self.power(AC)
+        self.run_agent('--event')                                  # external power: put back, once
+        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
+        self.assertFalse((self.state / 'spotlight.volumes').exists())
+        self.assertEqual(self.calls().count('mdutil -i on /System/Volumes/Data'), 1)
+        for source in (BATTERY, AC, BATTERY):
+            self.power(source)
+            self.run_agent('--event')
+            self.assertEqual(self.md('/System/Volumes/Data'), 'on')
+        self.assertEqual((self.state / 'state').read_text().strip(), 'battery')
+        self.run_agent('--restore')
+        self.owner('-i', 'off', '/System/Volumes/Data')            # the owner's choice, after the update: it stands
+        for source in (BATTERY, AC):
+            self.power(source)
+            self.run_agent('--event')
+        self.run_agent('--restore')
+        self.assertEqual(self.md('/System/Volumes/Data'), 'off')
+        self.assertEqual(self.calls().count('mdutil -i on /System/Volumes/Data'), 1)
+        self.assertFalse([c for c in self.calls() if c.startswith('mdutil -s')], self.calls())
+
+    def test_legacy_put_back_failure_keeps_the_receipt_for_the_next_event(self):
+        self.legacy_pause()
+        self.power(AC)
+        (self.model / 'md-fail-on').touch()
         self.run_agent('--event')
+        self.assertEqual(self.md('/System/Volumes/Data'), 'off')
         self.assertEqual((self.state / 'spotlight.volumes').read_text(), '/System/Volumes/Data\n')
         (self.model / 'md-fail-on').unlink()
-        self.run_agent('--event')
+        self.run_agent('--event')                                  # tried again at the next evaluation of the power source
         self.assertFalse((self.state / 'spotlight.volumes').exists())
         self.assertEqual(self.md('/System/Volumes/Data'), 'on')
+        self.run_agent('--event')
+        self.assertEqual(self.calls().count('mdutil -i on /System/Volumes/Data'), 2)
 
-    def test_deferred_spotlight_init_finishes_on_ac(self):
-        # Data init can finish on AC. Only the index unit can finish a pending boot-volume init.
+    def test_legacy_pause_is_put_back_by_an_agent_start(self):
+        self.legacy_pause()
+        self.power(AC)
+        (self.model / 'events').write_text('0\n')
+        self.assertEqual(self.run_agent().returncode, 0)
+        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
+        self.assertFalse((self.state / 'spotlight.volumes').exists())
+        self.assertEqual(self.calls().count('mdutil -i on /System/Volumes/Data'), 1)
+
+    def test_deferred_init_marker_is_not_ours_to_finish(self):
+        # piano-spotlight-index's deferred-init marker names volumes an earlier pair of units meant to turn on: this unit does not.
         sdir = self.root / 'private/var/db/piano-userland/spotlight-index'
         sdir.mkdir(parents=True)
         marker = sdir / 'init.deferred'
         marker.write_text('/\n/System/Volumes/Data\n')
         (self.model / 'md/_System_Volumes_Data').write_text('off\n')
-        self.power(AC)
-        (self.model / 'md-fail-on').touch()
-        self.run_agent('--event')
-        self.assertTrue(marker.exists())
-        (self.model / 'md-fail-on').unlink()
-        self.run_agent('--event')
-        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
-        self.assertEqual(self.md('/'), 'off')
-        self.assertEqual(marker.read_text(), '/\n')
-        (self.model / 'md/_System_Volumes_Data').write_text('off\n')  # owner's subsequent choice
-        (self.model / 'md/_').write_text('on\n')  # index unit finished the boot volume
-        self.run_agent('--event')
-        self.assertFalse(marker.exists())
+        for source in (BATTERY, AC, BATTERY):
+            self.power(source)
+            self.run_agent('--event')
+        self.run_agent('--restore')
+        self.assertEqual(marker.read_text(), '/\n/System/Volumes/Data\n')
         self.assertEqual(self.md('/System/Volumes/Data'), 'off')
-        self.assertEqual(self.calls().count('mdutil -i on /System/Volumes/Data'), 2)
-        self.assertNotIn('mdutil -i on /', self.calls())
+        self.assertEqual(self.md('/'), 'off')
+        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')], self.calls())
 
-    def test_legacy_pause_receipt_and_enabled_union_root(self):
-        self.state.mkdir(parents=True)
-        (self.state / 'spotlight.volumes').write_text('/\n/Volumes/other\n/System/Volumes/Data\n')
-        (self.model / 'md/_').write_text('on\n')
+    def test_legacy_pause_receipt_puts_back_data_only(self):
+        self.legacy_pause('/\n/Volumes/other\n/System/Volumes/Data\n')
         self.power(AC)
         self.assertEqual(self.run_agent().returncode, 0)
         self.assertFalse((self.state / 'spotlight.volumes').exists())
         self.assertIn('mdutil -i on /System/Volumes/Data', self.calls())
-        self.assertEqual(self.run_agent('--apply', 'spotlight').returncode, 0)
-        self.assertEqual(self.md('/'), 'on')
-        self.assertEqual(self.md('/System/Volumes/Data'), 'off')
-        for call in ('mdutil -i off /', 'mdutil -i on /', 'mdutil -i on /Volumes/other'):
+        self.assertEqual(self.run_agent('--apply', 'spotlight').returncode, 2)   # no Spotlight action any more
+        self.assertEqual(self.md('/'), 'off')
+        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
+        for call in ('mdutil -i off /', 'mdutil -i on /', 'mdutil -i on /Volumes/other', 'mdutil -s /', 'mdutil -i off'):
             self.assertNotIn(call, self.calls())
 
     def test_unknown_source_keeps_what_is_in_force(self):
@@ -276,11 +343,15 @@ class Saver(unittest.TestCase):
         self.power(AC)
         self.assertEqual(self.run_agent('--apply').returncode, 0)
         self.assertEqual(self.index.read_bytes(), STILL)
-        self.assertEqual(self.md('/System/Volumes/Data'), 'off')
-        self.assertIn('state battery', self.run_agent('--status').stdout)
+        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
+        status = self.run_agent('--status').stdout
+        self.assertIn('state battery', status)
+        self.assertIn('conf: wallpaper 1 defer 1', status)
+        self.assertNotIn('spotlight', status)
         self.assertEqual(self.run_agent('--restore').returncode, 0)
         self.assertEqual(self.index.read_bytes(), AERIAL)
         self.assertEqual(self.md('/System/Volumes/Data'), 'on')
+        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')], self.calls())
 
     def test_apply_one_part(self):
         self.power(AC)
@@ -289,12 +360,11 @@ class Saver(unittest.TestCase):
         self.assertEqual(self.md('/System/Volumes/Data'), 'on')
         self.run_agent('--restore')
         self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertEqual(self.run_agent('--apply', 'spotlight').returncode, 0)
+        self.assertEqual(self.run_agent('--apply', 'spotlight').returncode, 2)   # --apply spotlight is gone with the pause
         self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertEqual(self.md('/System/Volumes/Data'), 'off')
-        self.run_agent('--event')                      # the agent's next look on external power puts it back
         self.assertEqual(self.md('/System/Volumes/Data'), 'on')
         self.assertEqual(self.run_agent('--apply', 'bogus').returncode, 2)
+        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')], self.calls())
 
     def test_agent_start_puts_back_leftovers_then_applies(self):
         self.run_agent('--event')                       # an earlier run left battery applied, then the tablet rebooted on AC
