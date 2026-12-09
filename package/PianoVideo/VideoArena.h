@@ -135,6 +135,57 @@ struct ArenaCache {
   }
 };
 
+// The park decision of KernelHw::arenaFree (REA-arena-reuse: on pad2 step-3 0 of 505 session arenas were reused, each close
+// printing only "session arena freed" after "arena-retained 1"). It is the kernel's decision unchanged, in one place so a host
+// test runs the very code the kext does; Env supplies the kernel's primitives:
+//   bool hasLock()                     the cache lock exists
+//   int sysctl(int *level, size_t *bytes)   machdep.piano_vm_pressure_level; the kernel_sysctlbyname rc
+//   void lock() / void unlock()        the cache lock
+//   uint64_t deadline()                now + kArenaDecayMs
+//   bool hasTimer()                    the decay thread call exists (read under the lock)
+//   void parked(Backing *, uint64_t deadline)   the backing is idle now: the ledger store and the timer arm
+//   void emit(const char *line)        one finished line
+// Returns true when the backing was parked (the caller then frees nothing). With no backing or decay false (the teardown path)
+// nothing is read and nothing is noted; when decay was asked for and the backing is not parked, exactly one note names the
+// values the gate saw. A value the gate never reached prints as -1 (sysctl-rc, level) or 0 (the flags of a later step).
+template <class Env, class Cache, class Backing>
+inline bool arenaPark(Env &env, Cache &cache, Backing *backing, bool decay)
+{
+  if (!backing || !decay) return false;
+  const bool lockExists = env.hasLock();
+  int rc = -1, level = -1, probe = 0;
+  size_t probeBytes = sizeof probe;
+  bool sizeOk = false;
+  if (lockExists) {
+    rc = env.sysctl(&probe, &probeBytes);
+    if (rc == 0) {
+      level = probe;
+      sizeOk = probeBytes == sizeof probe;
+    }
+  }
+  bool timer = false, idleHeld = false, pressured = false, parked = false;
+  if (lockExists && rc == 0 && sizeOk && level == int(PIANO_VM_PRESSURE_NORMAL)) {
+    env.lock();
+    const uint64_t deadline = env.deadline();
+    timer = env.hasTimer();
+    if (timer && cache.park(backing, deadline)) {
+      env.parked(backing, deadline);
+      parked = true;
+    }
+    idleHeld = cache.idle != nullptr && !parked;   // park refuses on idle held; a parked backing is not "held" evidence
+    pressured = cache.pressured;
+    env.unlock();
+  }
+  if (parked) return true;
+  char line[200];
+  snprintf(line, sizeof line,
+           "session arena park refused: decay %u lock %u sysctl-rc %d level %d bytes %zu decay-call %u idle-held %u pressured %u",
+           1u, lockExists ? 1u : 0u, rc, level, rc == 0 ? probeBytes : size_t(0), timer ? 1u : 0u, idleHeld ? 1u : 0u,
+           pressured ? 1u : 0u);
+  env.emit(line);
+  return false;
+}
+
 // M0: a session arena is kernel pages. It was an IOBufferMemoryDescriptor allocated at the page size (any larger alignment
 // makes one physically contiguous: alignment > page_size sets kIOMemoryPhysicallyContiguous, then IOKernelAllocateWithPhysicalRestrict
 // calls kmem_alloc_contig); it is the page-list backing now (PageArena below). Either way the arena is ordinary pages and the

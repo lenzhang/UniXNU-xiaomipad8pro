@@ -1290,23 +1290,25 @@ struct KernelHw {
     a.arenaBytes = 0;
     a.mixed = false;
     __atomic_store_n(&activeArenaBytes, 0, __ATOMIC_RELAXED);
-    // The KPI does not replay pressure transitions from before registration.
-    // Sample the current level outside the cache lock before parking pages.
-    int level = 0;
-    size_t levelBytes = sizeof level;
-    if (backing && decay && arenaCacheLock &&
-        kernel_sysctlbyname("machdep.piano_vm_pressure_level", &level, &levelBytes, nullptr, 0) == 0 &&
-        levelBytes == sizeof level && level == PIANO_VM_PRESSURE_NORMAL) {
-      IOLockLock(arenaCacheLock);
-      uint64_t deadline;
-      clock_interval_to_deadline(session::kArenaDecayMs, kMillisecondScale, &deadline);
-      if (arenaDecay && arenaCache.park(backing, deadline)) {
-        __atomic_store_n(&idleArenaBytes, backing->bytes, __ATOMIC_RELAXED);
-        thread_call_enter_delayed(arenaDecay, deadline);
-        backing = nullptr;
+    // The KPI does not replay pressure transitions from before registration. The decision is VideoArena.h arenaPark's (the
+    // host test runs the same code): it samples the current level outside the cache lock, parks under it, and names on the
+    // console why a backing it was asked to keep was not parked (REA-arena-reuse).
+    struct ParkEnv {
+      KernelHw &hw;
+      bool hasLock() { return hw.arenaCacheLock != nullptr; }
+      int sysctl(int *level, size_t *bytes) { return kernel_sysctlbyname("machdep.piano_vm_pressure_level", level, bytes, nullptr, 0); }
+      void lock() { IOLockLock(hw.arenaCacheLock); }
+      void unlock() { IOLockUnlock(hw.arenaCacheLock); }
+      uint64_t deadline() { uint64_t d; clock_interval_to_deadline(session::kArenaDecayMs, kMillisecondScale, &d); return d; }
+      bool hasTimer() { return hw.arenaDecay != nullptr; }
+      void parked(ArenaBacking *backing, uint64_t d)
+      {
+        __atomic_store_n(&hw.idleArenaBytes, backing->bytes, __ATOMIC_RELAXED);
+        thread_call_enter_delayed(hw.arenaDecay, d);
       }
-      IOLockUnlock(arenaCacheLock);
-    }
+      void emit(const char *line) { ::note("%s", line); }
+    } env{*this};
+    if (session::arenaPark(env, arenaCache, backing, decay)) backing = nullptr;
     freeArena(backing);
     syncLedger();
   }
