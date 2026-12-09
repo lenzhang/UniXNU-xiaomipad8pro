@@ -741,7 +741,7 @@ class Session:
         writes = self.fd_writes(boot_sha)
         name, _ = self.boot_identity(boot_sha)
         esp = f'ESP {record["image"]} (sha256 {record["sha256"]})'
-        boot = f'boot_a {name} (sha256 {boot_sha})'
+        boot = f'boot_a {name} (sha256 {boot_sha or "-"})'
         missing = None if writes is None else sorted(markers - writes)
         order = ('boot_a first (an FD whose DarwinBoot writes them) before esp-final, and rollback esp-final before '
                  'rollback boot-a')

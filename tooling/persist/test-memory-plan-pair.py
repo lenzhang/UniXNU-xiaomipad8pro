@@ -198,6 +198,12 @@ def rule(tmp, fixtures_dir, pins):
                       f'{what}: the refusal names the ESP\'s and the boot_a\'s SHA-256 and the placeholders the FD lacks')
                 if kind is None:
                     check('no image of boot_a' in text and 'not proven' in text, f'{what}: an unknown FD is refused as unproven')
+        s.dry_failures.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            s.pair(None, esps['esp-step3'], 'a dry run with a fresh state')
+        check(len(s.dry_failures) == 1 and 'boot_a unknown contents (sha256 -)' in s.dry_failures[0]
+              and 'not proven' in s.dry_failures[0],
+              'a session that has not read boot_a yet (a dry run with a fresh state) is told the pair is not proven')
         # The two callers whose window check never reached a pair rule: rollback esp (esp_back) and the RAM boot (ram-boot-a).
         backed = Mock(execute=True, state={'esp_rollback': {'image': 'esp-step3.img', 'sha256': esps['esp-step3']['sha256']}},
                       preflight_esp=Mock(return_value=esps['esp-step3']), tablet_boot_a=Mock(return_value=boots['old']))
