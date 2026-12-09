@@ -46,7 +46,7 @@ probe's input and the plan it must give; the MemoryPlan host tests build from th
 | fixture | DDR top | probed MAIN | `/pram` | static line an old FD uses | evidence |
 |---|---|---|---|---|---|
 | `16g-measured` | `0xc00000000` | 14 GiB | `0xbffe00000` | 13308 MiB | measured on pad1's running device tree (2026-11-10) |
-| `24g-inferred` | `0xe00000000` | 22 GiB | `0xdffe00000` | none: an old FD boots it with the 16g line | **not verified on a real unit**: pad1's low layout plus 8 GiB, inferred |
+| `24g-pad2-measured` | `0xe00000000` | 22 GiB | `0xdffe00000` | none: an old FD boots it with the 16g line | **not verified on a real unit**: pad1's low layout plus 8 GiB, inferred |
 | `12g-inferred` | `0xb00000000` | 10 GiB | `0xaffe00000` | 9212 MiB | **not verified on a real unit**: inferred from the SM8750 12 GB maps on disk |
 | `8g-inferred` | `0xa00000000` | 6 GiB | `0x9ffe00000` | 5116 MiB | **not verified on a real unit**: inferred by address arithmetic only |
 
