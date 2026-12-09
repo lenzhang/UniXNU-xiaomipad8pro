@@ -22,7 +22,8 @@ define void @fixture() {
 
 def main():
     subprocess.run([sys.executable, HERE / "check-bundle-paths.py", "--self-test"], check=True)
-    for script in (HERE / "build-turnip-a830.sh", *sorted(TURNIP.glob("test-*-host.sh"))):
+    for script in (HERE / "build-turnip-a830.sh", TURNIP / "ab-pr20/build-turnip-ab.sh",
+                   *sorted(TURNIP.glob("test-*-host.sh"))):
         subprocess.run(["bash", "-n", script], check=True)
     with tempfile.TemporaryDirectory(prefix="metal-host-") as tmp:
         out = Path(tmp)

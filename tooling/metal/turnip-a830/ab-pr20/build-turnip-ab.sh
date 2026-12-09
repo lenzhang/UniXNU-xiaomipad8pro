@@ -1,21 +1,21 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Out-of-process A/B of PR #20 (Mesa 0024 GMEM autotune, 0025 fence watcher, 0026 async BO reclaim)
+# Out-of-process A/B of PR #20 on claude/next (Mesa 0025 GMEM autotune, 0026 fence watcher, 0027 async BO reclaim)
 # on the nam2-r4a standalone Turnip recipe, which needs no seed staging:
-#   A (control) = the recipe unchanged: the pinned Droid-VM Mesa, the 23 VM patches, the 22-patch Piano series
-#   B           = the same + 0024, 0025, 0026 from tooling/metal/turnip-a830/mesa, appended after the series in that order
+#   A (control) = the pinned Droid-VM Mesa, 23 VM patches, the recipe's 22-patch Piano series + next's 0023/0024, ABI v3
+#   B           = A + 0025, 0026, 0027 from tooling/metal/turnip-a830/mesa, appended in that order
 # The recipe's own `LC_ALL=C /usr/bin/patch -f -s -F 0 -V never -r /dev/null -p1` applies every patch; a hunk that does not
 # apply at fuzz 0 fails the build before anything is configured (see `replay` for the per-hunk log).
-# Diagnostic variants (variants/*.patch): each is A (the 45 recipe patches) + ONE extra patch applied after 0090, built into its own
-# work directory and arm directory (D-ibsize, E-indexzero for the part-8 fault FAR 0x8dd00000000). A itself is never changed.
+# Diagnostic variants (variants/*.patch): each is A (47 patches) + ONE extra patch applied last, built into its own
+# work directory and arm directory (D-ibsize, E-indexzero for the part-8 fault FAR 0x8dd00000000). Neither is a default arm.
 # The source recipe is only read. Nothing here touches a tablet, an image or the installed driver.
 #
 # usage: build-turnip-ab.sh stage | build A | build B | build D | build E | replay | inspect | vdiff | clean
-#   stage    copy the recipe script and its inputs to $TURNIP_AB_OUT/recipe, add the three PR patches, derive the B script
-#   build    run one recipe script (A: byte-identical copy of build-turnip-r4a.sh; B: the copy with its patch list extended)
-#   replay   apply 0024, 0025, 0026 verbosely to a copy of A's Mesa tree and diff it against B's tree
+#   stage    copy the recipe and inputs, add next 0023/0024 and PR 0025-0027, derive the A/B/D/E scripts and ABI v3 header
+#   build    run one derived recipe script (A: next control; B: A plus the three PR patches; D/E: A plus one diagnostic)
+#   replay   apply 0025, 0026, 0027 verbosely to a copy of A's Mesa tree and diff it against B's tree
 #   inspect  record arch, signature, sha256, CDHash, size and otool -L of both dylibs; write SHA256SUMS
-#   build D|E  the variant build: A's recipe + variants/D-ibsize.patch (MAX_IB_DWORDS 0x01ffff) or variants/E-indexzero.patch
+#   build D|E  the variant build: A + variants/D-ibsize.patch (MAX_IB_DWORDS 0x01ffff) or variants/E-indexzero.patch
 #              (INDEX_VULKAN/INDEX_DX size 0 when the index buffer address is 0); run `build A` first
 #   vdiff    diff -ru of A's Mesa tree against each built variant tree (one hunk per file edit) -> $TURNIP_AB_OUT/variant-diffs.txt
 #   clean    delete the Mesa trees and meson build directories, keep the dylibs, stamps and logs
@@ -46,51 +46,55 @@ stage() {
     [[ -n $SRC ]] || { echo 'set TURNIP_AB_RECIPE to the nam2-r4a checkout' >&2; exit 2; }
     [[ -f $SRC/scripts/build-turnip-r4a.sh && -f $SRC/PINS && -d $SRC/inputs/abi ]] || {
         echo "TURNIP_AB_RECIPE=$SRC is not the nam2-r4a checkout" >&2; exit 2; }
-    mkdir -p "$R/scripts" "$R/inputs" "$OUT/tmp"
+    mkdir -p "$R/scripts" "$R/inputs/turnip" "$R/inputs/turnip-vm" "$R/inputs/abi" "$OUT/tmp"
     cp "$SRC/scripts/build-turnip-r4a.sh" "$SRC/scripts/macho-weak-self-binds.py" "$R/scripts/"
     cp "$SRC/PINS" "$R/"
-    cp -R "$SRC/inputs/turnip" "$SRC/inputs/turnip-vm" "$SRC/inputs/abi" "$R/inputs/"
-    mkdir -p "$R/inputs/turnip-pr20"
-    cp "$D"/tooling/metal/turnip-a830/mesa/002[456]-*.patch "$R/inputs/turnip-pr20/"
-    [[ $(ls "$R/inputs/turnip-pr20" | wc -l) -eq 3 ]]
-    # B differs from A in its patch list only: three PR patches after 0090, and the two count guards 22->25, 45->48.
-    python3 -B - "$R/scripts/build-turnip-r4a.sh" "$R/scripts/build-turnip-pr20.sh" <<'EOF'
+    rsync -a --delete "$SRC/inputs/turnip/" "$R/inputs/turnip/"
+    rsync -a --delete "$SRC/inputs/turnip-vm/" "$R/inputs/turnip-vm/"
+    rsync -a --delete "$SRC/inputs/abi/" "$R/inputs/abi/"
+    mkdir -p "$R/inputs/turnip-next" "$R/inputs/turnip-pr20" "$R/inputs/turnip-var"
+    find "$R/inputs/turnip-next" "$R/inputs/turnip-pr20" "$R/inputs/turnip-var" -type f -name '*.patch' -delete
+    cp "$D"/tooling/metal/turnip-a830/mesa/0023-turnip-darwin-null-cs-device.patch \
+       "$D"/tooling/metal/turnip-a830/mesa/0024-turnip-darwin-purgeable-bo.patch "$R/inputs/turnip-next/"
+    cp "$D"/tooling/metal/turnip-a830/mesa/002[567]-*.patch "$R/inputs/turnip-pr20/"
+    [[ $(ls "$R/inputs/turnip-next" | wc -l) -eq 2 && $(ls "$R/inputs/turnip-pr20" | wc -l) -eq 3 ]]
+    # The standalone recipe's old ABI v2 cannot compile next's purgeable patch. Generate the same ABI v3 wrapper as the real builder.
+    local abi=$D/package/PianoA830/adreno830/NativeAdrenoABI.h
+    cp "$abi" "$R/inputs/abi/NativeAdrenoABI.v3.h"
+    { echo '/* Generated by ab-pr20/build-turnip-ab.sh from the in-tree native ABI v3. */'
+      echo '#include "NativeAdrenoABI.v3.h"'
+      grep -q NativeAdrenoParamsOwnedCoherent "$abi" || echo '#include "NativeAdrenoABICompat.h"'
+      grep -q NativeAdrenoParamsGpuPrivate "$abi" || echo 'enum { NativeAdrenoParamsGpuPrivate = 4, NativeAdrenoBoAllocGpuPrivate = 4 };'
+    } > "$R/inputs/abi/NativeAdrenoABI.h"
+    cp "$V/D-ibsize.patch" "$V/E-indexzero.patch" "$R/inputs/turnip-var/"
+    # A adds next 0023/0024 (24 Piano, 47 total); B adds PR 0025-0027 (27/50); D/E add one diagnostic to A (25/48).
+    python3 -B - "$R/scripts/build-turnip-r4a.sh" "$R/scripts" <<'EOF'
 import sys
-src, dst = sys.argv[1:3]
-text = open(src).read()
-subs = [("# Piano's standalone Turnip stages, with the system-driver patch series after 0019.\n",
-         "# Piano's standalone Turnip stages, with the system-driver patch series after 0019,\n"
-         "# then PR #20's 0024, 0025, 0026 after the 22-patch series (derived by build-turnip-ab.sh).\n"),
-        ("inputs/turnip/0090-*.patch)\n", "inputs/turnip/0090-*.patch inputs/turnip-pr20/*.patch)\n"),
-        ("-eq 22 ]]\n", "-eq 25 ]]\n"), ("-eq 45 ]]\n", "-eq 48 ]]\n")]
-for old, new in subs:
-    if text.count(old) != 1:
-        sys.exit(f'anchor not found exactly once: {old!r}')
-    text = text.replace(old, new)
-open(dst, 'w').write(text)
+source, out = sys.argv[1:3]
+base = open(source).read()
+jobs = [
+    ("build-turnip-control.sh", "next's 0023 and 0024", "inputs/turnip-next/*.patch", 24, 47),
+    ("build-turnip-pr20.sh", "next's 0023 and 0024, then PR #20's 0025, 0026 and 0027",
+     "inputs/turnip-next/*.patch inputs/turnip-pr20/*.patch", 27, 50),
+    ("build-turnip-var-D-ibsize.sh", "next's 0023 and 0024, then diagnostic D-ibsize",
+     "inputs/turnip-next/*.patch inputs/turnip-var/D-ibsize.patch", 25, 48),
+    ("build-turnip-var-E-indexzero.sh", "next's 0023 and 0024, then diagnostic E-indexzero",
+     "inputs/turnip-next/*.patch inputs/turnip-var/E-indexzero.patch", 25, 48),
+]
+for name, description, extra, piano_count, total_count in jobs:
+    text = base
+    subs = [("# Piano's standalone Turnip stages, with the system-driver patch series after 0019.\n",
+             "# Piano's standalone Turnip stages, with the system-driver patch series after 0019,\n"
+             f"# then {description} after 0090 (derived by build-turnip-ab.sh).\n"),
+            ("inputs/turnip/0090-*.patch)\n", f"inputs/turnip/0090-*.patch {extra})\n"),
+            ("-eq 22 ]]\n", f"-eq {piano_count} ]]\n"),
+            ("-eq 45 ]]\n", f"-eq {total_count} ]]\n")]
+    for old, new in subs:
+        if text.count(old) != 1:
+            sys.exit(f'anchor not found exactly once: {old!r}')
+        text = text.replace(old, new)
+    open(f"{out}/{name}", 'w').write(text)
 EOF
-    # Variants D and E differ from A in the patch list only: one variants/*.patch after 0090, count guards 22->23, 45->46.
-    local v
-    mkdir -p "$R/inputs/turnip-var"
-    for v in D-ibsize E-indexzero; do
-        [[ -f $V/$v.patch ]] || { echo "missing $V/$v.patch" >&2; exit 2; }
-        cp "$V/$v.patch" "$R/inputs/turnip-var/"
-        python3 -B - "$R/scripts/build-turnip-r4a.sh" "$R/scripts/build-turnip-var-$v.sh" "$v" <<'EOF2'
-import sys
-src, dst, v = sys.argv[1:4]
-text = open(src).read()
-subs = [("# Piano's standalone Turnip stages, with the system-driver patch series after 0019.\n",
-         "# Piano's standalone Turnip stages, with the system-driver patch series after 0019,\n"
-         f"# then the diagnostic variant patch {v} after 0090 (derived by build-turnip-ab.sh).\n"),
-        ("inputs/turnip/0090-*.patch)\n", f"inputs/turnip/0090-*.patch inputs/turnip-var/{v}.patch)\n"),
-        ("-eq 22 ]]\n", "-eq 23 ]]\n"), ("-eq 45 ]]\n", "-eq 46 ]]\n")]
-for old, new in subs:
-    if text.count(old) != 1:
-        sys.exit(f'anchor not found exactly once: {old!r}')
-    text = text.replace(old, new)
-open(dst, 'w').write(text)
-EOF2
-    done
     # The recipe runs `git archive $pin` in its own root and fetches the pin from GitHub when the object is missing.
     # Borrow the source checkout's object store instead (read-only through objects/info/alternates), shallow boundary included.
     local pin gitdir
@@ -104,16 +108,17 @@ EOF2
         git -C "$R" update-ref "refs/tags/upstream-mesa-${pin:0:8}" "$pin"
     fi
     git -C "$R" cat-file -e "$pin^{commit}" || { echo "Mesa pin $pin is not in $SRC" >&2; exit 1; }
-    echo "== A script is the source recipe: $(cmp -s "$SRC/scripts/build-turnip-r4a.sh" "$R/scripts/build-turnip-r4a.sh" && echo identical || echo DIFFERENT)"
-    echo "== B script against A script:"
-    diff -u "$R/scripts/build-turnip-r4a.sh" "$R/scripts/build-turnip-pr20.sh" || true
-    echo "== recipe inputs: $(ls "$R/inputs/turnip-vm" | wc -l | tr -d ' ') VM patches, $(ls "$R/inputs/turnip"/*.patch | wc -l | tr -d ' ') Piano patches, $(ls "$R/inputs/turnip-pr20" | wc -l | tr -d ' ') PR patches, pin $pin"
+    echo "== A control against the source R4a recipe (next 0023/0024 and counts only):"
+    diff -u "$R/scripts/build-turnip-r4a.sh" "$R/scripts/build-turnip-control.sh" || true
+    echo "== B script against A script (PR 0025-0027 and counts only):"
+    diff -u "$R/scripts/build-turnip-control.sh" "$R/scripts/build-turnip-pr20.sh" || true
+    echo "== recipe inputs: $(ls "$R/inputs/turnip-vm" | wc -l | tr -d ' ') VM patches, $(ls "$R/inputs/turnip"/*.patch | wc -l | tr -d ' ') R4a patches, $(ls "$R/inputs/turnip-next" | wc -l | tr -d ' ') next patches, $(ls "$R/inputs/turnip-pr20" | wc -l | tr -d ' ') PR patches, pin $pin"
 }
 
 build() {
     local variant=$1 script name work
     case $variant in
-        A) script=build-turnip-r4a.sh name=A-control ;;
+        A) script=build-turnip-control.sh name=A-control ;;
         B) script=build-turnip-pr20.sh name=B-pr20 ;;
         D) script=build-turnip-var-D-ibsize.sh name=D-ibsize ;;
         E) script=build-turnip-var-E-indexzero.sh name=E-indexzero ;;
