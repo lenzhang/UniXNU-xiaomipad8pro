@@ -14,6 +14,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 A830 = ROOT / "package/PianoA830/adreno830"
 BUILD = HERE.parent / "build-turnip-a830.sh"
+NAM = ROOT / "tooling/metal/nam-ssbo-range"
+# build-installed-lineage.sh's adapter_patches in its order: what it applies, each at fuzz 0, to its copy of the adapter base
+# the bridge manifest digests (source/work/adapter). The last withholds ray query from the Metal runtime's Vulkan device.
+NAM_ADAPTER_PATCHES = ("command-buffer-debug-marker-installed.patch", "compute-imageblock-size-installed.patch",
+                       "truthful-capability-answers-installed.patch", "withhold-ray-query-installed.patch")
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?")
 # Machine-specific paths are refused in the staged diffs. The platform's own locations stay: the ngpu
 # debug and tmp subdirectories, /private/var/tmp, and the bare addon root /private/var/ngpu itself
@@ -259,6 +264,47 @@ class TurnipContracts(unittest.TestCase):
         self.assertEqual(start.count(log), 1)
         self.assertIn("d->sw_fuse=fuse;", start)
         self.assertIn("d->sw_fuse&A8XX_CX_MISC_SW_FUSE_RAYTRACING?NativeAdrenoDeviceRaytracing:0u", start)
+
+    def test_raytracing_withhold_contract(self):
+        """A fuse-set A830 is the host's (the hostsim's HOSTSIM_RT), and the NAM bridge's device withholds what no acceleration
+        structure runtime backs (REA-metal-rt-runtime, Fix-image gate): the four names the installed lineage's build puts into
+        its adapter's DeviceOptions, next to DeviceOptions::default(), and nothing else."""
+        service = read(A830 / "tests/hostsim/host_gpu_service.cpp")
+        knob = 'const char *rt=std::getenv("HOSTSIM_RT");return rt && !std::strcmp(rt,"1")?1:0;'
+        self.assertEqual(service.count(knob), 1)
+        self.assertEqual(service.count("|NativeAdrenoDeviceRaytracing,"), 2)   # both aperture layouts
+        self.assertIn("if(raytracing())return va16()?infoA830Va16Rt:infoA830Rt;\n"
+                      "    return va16()?infoA830Va16:infoA830;", service)      # unset: the fused-out facts
+        for check in (HERE.parent / "check-turnip-a830-host.py", NAM / "host/capability/test-capability-truth-host.py"):
+            self.assertIn("HOSTSIM_RT", read(check), check.name)
+
+        build = read(NAM / "build-installed-lineage.sh")
+        listed = self.capture(r"^adapter_patches=\((.*)\)$", build)
+        self.assertEqual(re.findall(r"\$(\w+)", listed), ["marker", "imageblock", "truthful", "withhold"])
+        for name, variable in zip(NAM_ADAPTER_PATCHES, ("marker", "imageblock", "truthful", "withhold")):
+            self.assertIn(f"{variable}=$scope/source/bridge-inputs/patches/{name}\n", build)
+
+        # The bridge as that build leaves it: the adapter base the manifest digests, then its adapter patches in its order.
+        base = read(NAM / "source/work/adapter/bridge/NativeMetalObjects.rs")
+        self.assertNotIn("withheld_", base)
+        with tempfile.TemporaryDirectory(prefix="turnip-abi-nam-") as directory:
+            bridge = Path(directory) / "bridge/NativeMetalObjects.rs"
+            bridge.parent.mkdir()
+            bridge.write_text(base)
+            for name in NAM_ADAPTER_PATCHES:
+                patch = NAM / "source/bridge-inputs/patches" / name
+                self.assertTrue(patch.is_file(), f"{patch.relative_to(ROOT)}: an installed-lineage adapter patch")
+                process = subprocess.run(["/usr/bin/patch", "-f", "-s", "-F", "0", "-V", "never", "-r", "/dev/null", "-p1",
+                                          "-d", directory], input=patch.read_bytes(), capture_output=True, timeout=30)
+                self.assertEqual(process.returncode, 0, f"{name}: {process.stderr.decode(errors='replace')}")
+            options = self.capture(r"let mut options = DeviceOptions::default\(\);\n([\s\S]*?)Device::system_default_with\(&options\)",
+                                   bridge.read_text())
+        self.assertEqual([line.strip() for line in options.splitlines() if "withheld_" in line], [
+            "options.withheld_features.insert(metal2vulkan::device::VkFeature::RayQuery);",
+            "options.withheld_features.insert(metal2vulkan::device::VkFeature::AccelerationStructure);",
+            "options.withheld_extensions.insert(metal2vulkan::device::VkExtension::KhrRayQuery);",
+            "options.withheld_extensions.insert(metal2vulkan::device::VkExtension::KhrAccelerationStructure);",
+        ])
 
     def test_bo_cache_panel_budget_contract(self):
         prefix = "src/freedreno/vulkan/"
