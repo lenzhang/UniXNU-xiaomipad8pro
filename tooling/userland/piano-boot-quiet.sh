@@ -565,6 +565,8 @@ do_status() {
       drift=$((drift + 1))
     fi
   done < "$RECEIPT"
+  r1_wait=$(r1_open)
+  [ "$r1_wait" -eq 0 ] || say "R1 pending: the one-time enable of $r1_wait label(s) waits for the next apply or login pass"
   pn=$(read_ac_powernap)
   if [ -f "$POWERNAP_ORIG" ] && [ "$pn" != 0 ]; then
     say "DRIFT AC powernap=$pn (expected 0)"
@@ -579,8 +581,6 @@ do_status() {
     say "FAIL last policy run failed; inspect $STATE/status"
     exit 1
   fi
-  r1_wait=$(r1_open)
-  [ "$r1_wait" -eq 0 ] || say "R1 pending: the one-time enable of $r1_wait label(s) waits for the next apply or login pass"
   if [ "$pending" -gt 0 ] || [ "$r1_wait" -gt 0 ] || [ "$last" = PENDING ]; then
     say "PENDING ok=$ok ac_powernap=$pn (GUI policy waiting for login or apply)"
     exit 0
