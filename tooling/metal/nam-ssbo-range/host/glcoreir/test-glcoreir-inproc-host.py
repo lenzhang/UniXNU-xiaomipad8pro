@@ -161,9 +161,10 @@ def main():
         requests = 0
         first = True
         serial = 0
+        first_request = None
 
         def paired_run(command, **kwargs):
-            nonlocal requests, first, serial
+            nonlocal requests, first, serial, first_request
             if Path(command[0]).resolve() != worker:
                 return real_run(command, **kwargs)
             reference = real_run(command, **kwargs)
@@ -174,6 +175,7 @@ def main():
             env = protocol(os.environ, count_path)
 
             if first:
+                first_request = request
                 primary = real_run([str(driver)], env=env, **kwargs)
                 assert primary.returncode == reference.returncode == 0, primary.stderr.decode()
                 assert primary.stdout == reference.stdout, 'unsandboxed AIR differs from the worker'
@@ -224,6 +226,14 @@ def main():
             subprocess.run = real_run
             sys.argv = argv
         assert requests == 17, f'expected the original test\'s 17 protocol requests, got {requests}'
+        count_path = work / 'spawns-missing-worker'
+        env = protocol(os.environ, count_path)
+        worker.rename(work / 'nam-gl-compiler-hidden')
+        missing = real_run([str(driver)], input=first_request, capture_output=True, timeout=25, env=env)
+        missing_error = missing.stderr.decode()
+        assert missing.returncode == 1 and 'GLCoreIR refused: compiler launch: No such file or directory' in missing_error
+        assert INLINE not in missing_error and not missing.stdout
+        print('PASS ENOENT keeps the original compiler-launch refusal (no in-process fallback)')
         print('PASS all 18 existing checks: every sandboxed in-process AIR/reply is byte-identical to the worker')
         print('RESULT PASS')
 
