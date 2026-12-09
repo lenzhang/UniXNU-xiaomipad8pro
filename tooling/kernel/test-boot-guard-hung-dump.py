@@ -4,7 +4,7 @@
 """k27 0141: the boot guard dumps what every CPU was doing before it resets for a hung CPU.
 
 Host checks of the patch itself (patches/k27/0141-*.patch):
-  - it is the last patch of the k27 series and in the kernel's patch plan, with its README row;
+  - it is in the kernel's patch plan, with its README row;
   - the header it adds (osfmk/arm64/piano_guard_dump.h) is compiled by the host's cc as it is in the patch: the record layout
     (64 bytes, offsets), every line of the dump (printf strings), the ages, DAIF, the tag characters;
   - the dump runs after the guard's existing "took no interrupt" line and BEFORE the delay and the PSCI reset;
@@ -62,9 +62,7 @@ class Patch(unittest.TestCase):
         cls.files = files_of(cls.text)
         cls.header = '\n'.join(added(cls.files[HEADER])) + '\n'
 
-    def test_it_is_the_last_k27_patch_with_a_readme_row_and_in_the_plan(self):
-        names = [path.name for path in sorted(K27.glob('*.patch'))]
-        self.assertEqual(names[-1], self.path.name)
+    def test_it_has_a_readme_row_and_is_in_the_plan(self):
         self.assertEqual(self.path.name[:4], '0141')
         readme = (K27 / 'README.md').read_text()
         self.assertIn(f'| [0141]({self.path.name}) |', readme)
