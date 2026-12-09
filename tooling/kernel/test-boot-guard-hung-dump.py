@@ -9,7 +9,10 @@ Host checks of the patch itself (patches/k27/0141-*.patch):
     (64 bytes, offsets), every line of the dump (printf strings), the ages, DAIF, the tag characters;
   - the dump runs after the guard's existing "took no interrupt" line and BEFORE the delay and the PSCI reset;
   - no new boot argument, no new cross-CPU call (xcall / cpu_signal / PSCI) and no write to the SPMI word;
-  - the lines go through printf, which console_write mirrors into the pstore RAM mailbox (patch 0055).
+  - the lines go through printf, which console_write mirrors into the pstore RAM mailbox (patch 0055);
+  - one CPU is three lines (the kernel's counts, its last IPI, the GIC CPU interface with the idle entry), each naming the CPU and
+    its role again and each under PIANO_HB_CPU_LINE (200) characters at the widest field values: the kernel's printf keeps the
+    first 255 characters of one line (console_printbuf_putc), and the one-line form lost every CPU's pmr/rpr/igrpen1 and idle record.
 PIANO_XNU_TREE (a Git checkout of the XNU source with the k27 series through 0140 applied, never modified) adds a
 `git apply --check` of the patch on it.
 """
@@ -97,9 +100,12 @@ class Patch(unittest.TestCase):
         self.assertIn('printf("%s\\n", line);', text)                       # every line through printf
         self.assertIn('printf("piano-boot-guard: dump: end (the lines are in the pstore mailbox too)\\n");', text)
         order = [text.index(token) for token in (
-            'piano_hb_format_head(', 'piano_hb_format_cpu(', 'piano_hb_format_gate(', 'piano_hb_format_ipi(',
-            'piano_hb_format_spmi(', 'dump: end')]
+            'piano_hb_format_head(', 'piano_hb_format_cpu(', 'piano_hb_format_cpu_sgi(', 'piano_hb_format_cpu_idle(',
+            'piano_hb_format_gate(', 'piano_hb_format_ipi(', 'piano_hb_format_spmi(', 'dump: end')]
         self.assertEqual(order, sorted(order))
+        # one CPU is three lines, each formatted into the buffer and printed at once, in the loop's body
+        for name in ('piano_hb_format_cpu', 'piano_hb_format_cpu_sgi', 'piano_hb_format_cpu_idle'):
+            self.assertEqual(text.count(f'\t\t{name}(line, sizeof(line), &v);\n\t\tpiano_hb_line(line);\n'), 1, name)
         # the pstore mirror sits in console_write, ahead of any serial output: a printf lands in the RAM mailbox at once
         pstore = sorted(K27.glob('0055-*.patch'))[0].read_text()
         self.assertRegex(pstore, r'\+console_write\(char \*str, int size\)\n\+?\{?\s*\n?.*console_pstore_put\(str, size\)|'
@@ -118,6 +124,24 @@ class Patch(unittest.TestCase):
     def test_the_kernel_formats_into_a_buffer_the_widest_line_fits(self):
         text = '\n'.join(added(self.files['osfmk/arm64/machine_routines.c']))
         self.assertIn('\tchar line[640];', text)
+
+    def per_cpu_formats(self):
+        """the format strings of the header that start a per-CPU line, in the header's order"""
+        out = []
+        for call in re.findall(r'snprintf\(buf, len,((?:\s*"(?:[^"\\]|\\.)*")+),', self.header):
+            text = ''.join(re.findall(r'"((?:[^"\\]|\\.)*)"', call))
+            if text.startswith('piano-boot-guard: dump: cpu %d %s: '):
+                out.append(text)
+        return out
+
+    def test_one_cpu_is_three_lines_and_no_line_carries_the_whole_record(self):
+        # the one-line form was 383 characters on a hung boot and the kernel's printf keeps 255 of one line
+        lines = self.per_cpu_formats()
+        self.assertEqual(len(lines), 3)
+        words = ('proc-state', 'last sgi #', 'idle %s level')   # the counts, the last IPI, the GIC state with the idle entry
+        for text, word in zip(lines, words):
+            self.assertEqual([w for w in words if w in text], [word])
+        self.assertIn('#define PIANO_HB_CPU_LINE 200', self.header)
 
     def test_each_cpu_writes_only_its_own_record(self):
         text = '\n'.join(added(self.files['osfmk/arm64/machine_routines.c']))
@@ -153,6 +177,15 @@ static int fails;
 #define EXPECT(cond) do { if (!(cond)) { printf("FAIL line %d: %s\n", __LINE__, #cond); fails++; } } while (0)
 #define SAME(got, want) do { if (strcmp((got), (want)) != 0) { printf("FAIL line %d:\n  got  %s\n  want %s\n", __LINE__, (got), (want)); fails++; } } while (0)
 
+/* The three lines of one CPU each name it with its role, so a reader pairs them. */
+static int all_three_name(const struct piano_hb_cpu_view *v, const char *role)
+{
+	char a[PIANO_HB_CPU_LINE], b[PIANO_HB_CPU_LINE], c[PIANO_HB_CPU_LINE], want[24];
+	snprintf(want, sizeof(want), "cpu %d %s:", v->cpu, role);
+	piano_hb_format_cpu(a, sizeof(a), v); piano_hb_format_cpu_sgi(b, sizeof(b), v); piano_hb_format_cpu_idle(c, sizeof(c), v);
+	return strstr(a, want) && strstr(b, want) && strstr(c, want) ? 0 : 1;
+}
+
 int main(void)
 {
 	char line[640];
@@ -186,8 +219,12 @@ int main(void)
 	v.sgi_age_ms = 20102; v.idle_age_ms = 20099; v.exit_age_ms = 20103;
 	piano_hb_format_cpu(line, sizeof(line), &v);
 	SAME(line, "piano-boot-guard: dump: cpu 5 HUNG: proc-state 4 flags 0x3000 sigp 0x0 irq_ex 1234 quiet 2 ticks ipi_cnt 3 nops_sent 2 "
-	    "armcpu sgi 3 timer 9000 | last sgi #3 20102 ms ago pc 0xfffffff0071234a8 cpsr 0x604003c5 daif DAIF mode 0x5 "
-	    "thread 0xfffffe2a1b0c3000 (idle thread) pmr 0xf8 rpr 0x80 igrpen1 1 | idle IN level 1 psci 0x40000001 "
+	    "armcpu sgi 3 timer 9000");
+	piano_hb_format_cpu_sgi(line, sizeof(line), &v);
+	SAME(line, "piano-boot-guard: dump: cpu 5 HUNG: last sgi #3 20102 ms ago pc 0xfffffff0071234a8 cpsr 0x604003c5 daif DAIF mode 0x5 "
+	    "thread 0xfffffe2a1b0c3000 (idle thread)");
+	piano_hb_format_cpu_idle(line, sizeof(line), &v);
+	SAME(line, "piano-boot-guard: dump: cpu 5 HUNG: pmr 0xf8 rpr 0x80 igrpen1 1 | idle IN level 1 psci 0x40000001 "
 	    "entry 20099 ms ago exit 20103 ms ago entries 812");
 
 	/* a CPU that never took an IPI and never idled, not up, no saved state; the others' roles */
@@ -196,14 +233,31 @@ int main(void)
 	v.hb.flags = PIANO_HB_FLAG_NO_STATE | PIANO_HB_FLAG_IDLE_PD;
 	piano_hb_format_cpu(line, sizeof(line), &v);
 	SAME(line, "piano-boot-guard: dump: cpu 2 not up: proc-state 0 flags 0x0 sigp 0x0 irq_ex 0 quiet 0 ticks ipi_cnt 0 nops_sent 0 "
-	    "armcpu sgi 0 timer 0 | last sgi #0 never ago pc 0x0 cpsr 0x00000000 daif .... mode 0x0 thread 0x0 pmr 0x00 rpr 0x00 "
-	    "igrpen1 0 (no saved state) | idle out level 0 psci 0x0 power-down entry never ago exit never ago entries 0");
-	v.up = true; piano_hb_format_cpu(line, sizeof(line), &v); EXPECT(strstr(line, "cpu 2 up:") != NULL);
-	v.self = true; piano_hb_format_cpu(line, sizeof(line), &v); EXPECT(strstr(line, "cpu 2 self:") != NULL);
-	v.hung = true; piano_hb_format_cpu(line, sizeof(line), &v); EXPECT(strstr(line, "cpu 2 HUNG:") != NULL);
-	/* every field at its widest: the line stays inside the 640-byte buffer the kernel formats into (snprintf would cut it, never overrun) */
-	memset(&v, 0xff, sizeof(v)); v.hung = true; v.sgi_age_ms = v.idle_age_ms = v.exit_age_ms = 18446744073709551614ULL;
-	EXPECT(piano_hb_format_cpu(line, sizeof(line), &v) < 600);
+	    "armcpu sgi 0 timer 0");
+	piano_hb_format_cpu_sgi(line, sizeof(line), &v);
+	SAME(line, "piano-boot-guard: dump: cpu 2 not up: last sgi #0 never ago pc 0x0 cpsr 0x00000000 daif .... mode 0x0 thread 0x0");
+	piano_hb_format_cpu_idle(line, sizeof(line), &v);
+	SAME(line, "piano-boot-guard: dump: cpu 2 not up: pmr 0x00 rpr 0x00 igrpen1 0 (no saved state) | idle out level 0 psci 0x0 "
+	    "power-down entry never ago exit never ago entries 0");
+	v.up = true; EXPECT(all_three_name(&v, "up") == 0);
+	v.self = true; EXPECT(all_three_name(&v, "self") == 0);
+	v.hung = true; EXPECT(all_three_name(&v, "HUNG") == 0);
+	/*
+	 * The widest field values a dump can print: every count and word at the widest of its type (the quiet ticks are a uint8 in the
+	 * kernel's guard, 255 at most), every note set, the ages at 9999999999 ms (115 days of uptime), the CPU as -1 and the longest
+	 * role. Each line fits PIANO_HB_CPU_LINE (200) bytes whole: 198, 174 and 196 characters.
+	 */
+	memset(&v, 0xff, sizeof(v)); v.hung = false; v.quiet_ticks = 255; v.sgi_age_ms = v.idle_age_ms = v.exit_age_ms = 9999999999ULL;
+	char a[PIANO_HB_CPU_LINE], b[PIANO_HB_CPU_LINE], c[PIANO_HB_CPU_LINE];
+	size_t la = piano_hb_format_cpu(a, sizeof(a), &v), lb = piano_hb_format_cpu_sgi(b, sizeof(b), &v),
+	    lc = piano_hb_format_cpu_idle(c, sizeof(c), &v);
+	EXPECT(la < sizeof(a) && lb < sizeof(b) && lc < sizeof(c));
+	EXPECT(strstr(a, "timer 4294967295") != NULL && strstr(b, "(idle thread)") != NULL && strstr(c, "entries 4294967295") != NULL);
+	/* every field at UINT32_MAX / UINT64_MAX, ages no boot reaches: no line comes near the 255 characters the kernel's printf keeps
+	 * of one line (console_printbuf_putc), so no value cuts a line: 205, 184 and 216 here */
+	v.quiet_ticks = 0xffffffffu; v.sgi_age_ms = v.idle_age_ms = v.exit_age_ms = 18446744073709551614ULL;
+	EXPECT(piano_hb_format_cpu(line, sizeof(line), &v) < 255 && piano_hb_format_cpu_sgi(line, sizeof(line), &v) < 255 &&
+	    piano_hb_format_cpu_idle(line, sizeof(line), &v) < 255);
 	{ char d[5]; piano_hb_daif(0x3c0, d); SAME(d, "DAIF"); piano_hb_daif(0x80, d); SAME(d, "..I."); piano_hb_daif(0x240, d); SAME(d, "D..F"); }
 
 	struct piano_hb_gate_view g = { .idle_on = true, .decided = false, .level = 0, .max = 1, .up_checks = 1, .checks = 29,
