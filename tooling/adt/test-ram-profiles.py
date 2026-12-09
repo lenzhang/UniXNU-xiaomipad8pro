@@ -17,6 +17,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
 import re
 import shutil
 import struct
@@ -727,6 +728,108 @@ class Adts(unittest.TestCase):
         self.assertNotIn('require_verified_ram', installer)
         images = load('build_ram_images_record', DEVICE / 'tooling/bootimg/build-ram-images.py')
         self.assertIn("**common.ram_record(window)}", Path(images.__file__).read_text())
+
+    def test_the_held_list_of_a_chosen(self):
+        """/chosen/darwinboot-memory-held as installed_boot_identity.py reads it (DarwinBoot 0006's held list, k27 0143's
+        lines): the measured 24 GB unit's /chosen, with the property encoded by the firmware's own encoder, lists its 22
+        held runs, names them from PianoRam.h (685.3 MiB named, 73.5 MiB unnamed), and closes both sums - the low bank
+        against the adopted runs, and label - hw.memsize against holes and headroom - to the byte. The command line of the
+        tablet gate reads a capture; a tampered capture fails."""
+        identity = load('boot_identity', DEVICE / 'tooling/persist/installed_boot_identity.py')
+        plans = load('memory_plan_tests_held', TOOLS / 'test-memory-plan.py')
+        mp = plans.MemoryPlan()
+        fixture = ram.fixture('24g')
+        want = fixture['expected']
+        binding = sys.modules[type(mp).__module__]       # tooling/adt/memory_plan.py: MemoryPlan.h's constants, compiled
+        self.assertEqual((identity.HELD_BYTES, identity.HELD_RECORD, identity.HELD_SLOTS),
+                         (binding.HELD_BYTES, binding.HELD_RECORD, binding.MAX_HELD))
+        self.assertEqual((identity.HELD_NONE, identity.HELD_MIXED, identity.HELD_RUNTIME),
+                         (binding.HELD_NONE, binding.HELD_MIXED, binding.HELD_RUNTIME))
+
+        def pairs(rows, slots):
+            return b''.join(struct.pack('<QQ', base, size) for base, size in rows) + bytes(16 * (slots - len(rows)))
+
+        def chosen(adopted, held, memsize_unused=None):
+            """The unit's /chosen: its plan (the captured summary's words), and the held list as DarwinBoot encodes it."""
+            held_bytes = sum(size for _, size, _ in held)
+            adopted_bytes = sum(size for _, size in adopted)
+            return {'dram-base': struct.pack('<Q', 0x80000000), 'dram-size': struct.pack('<Q', want['dram_size']),
+                    'darwinboot-dram-banks': pairs(fixture['ddr_regions'], 16),
+                    'darwinboot-memory-excluded': pairs(fixture['holes'], 16),
+                    'darwinboot-memory-outside': pairs(adopted, 128),
+                    'piano-memory-plan': struct.pack('<6I5Q2Q', 1, 0, 3, 3, len(adopted), 2, want['window_base'],
+                                                     want['window_bytes'], want['main_end'], want['usable'], adopted_bytes,
+                                                     0x5d17aa80, 0x1d9238),
+                    'darwinboot-memory-held': mp.encode_held(held)}
+
+        def held_of(adopted):
+            held, cursor = [], 0x80000000
+            for base, size in sorted(adopted):
+                if base > cursor:
+                    held.append((cursor, base - cursor, 0xff))
+                cursor = max(cursor, base + size)
+            held.append((cursor, 0x100000000 - cursor, 0xff))
+            return held
+
+        ram_boot = chosen(fixture['adopted'], held_of(fixture['adopted']))
+        self.assertEqual(identity.held_runs(ram_boot)[0], 'written')
+        fact = identity.probed_dram(ram_boot)
+        self.assertEqual((fact['held_state'], len(fact['held_runs']), fact['held_bytes']), ('written', 22, 0x2f6d3000))
+        self.assertTrue(identity.dram_cross_check(fact, 0xe00000000).endswith(
+            '(1289 MiB adopted); held: 22 run(s), 0x2f6d3000 bytes (758.8 MiB); unit DDR top 0xe00000000: matches'), identity.dram_cross_check(fact, 0xe00000000))
+        report = identity.held_report(ram_boot, 24741318656)
+        self.assertEqual(report[-1], 'RESULT PASS', '\n'.join(report))
+        self.assertEqual(report[0], 'held list: 22 run(s), 0x2f6d3000 bytes (758.8 MiB)')
+        self.assertIn('  [0x80000000,0x81a40000)     26.25 MiB  EFI type none          partly unnamed (4 row(s), 640 KiB no row names)', report)
+        self.assertIn('  [0x9b000000,0x9ee00000)        62 MiB  EFI type none          firmware rows', report)
+        self.assertIn('  [0xa7601000,0xa7602000)         4 KiB  EFI type none          unnamed', report)
+        self.assertIn('named by the table 685.32 MiB (49 piece(s)); unnamed 73.504 MiB (11 run(s) with no row)', report)
+        self.assertIn('  [0xd7e00000,0xe3720000)   185.125 MiB  EFI type none          partly unnamed (2 row(s), 2 MiB no row names)', report)
+        self.assertIn('low bank 0x80000000 + 0x80000000 = held 0x2f6d3000 + adopted 0x5092d000 (22 run(s)): equal', report)
+        self.assertIn('label 0x600000000 - hw.memsize 0x5c2b29000 - excluded 0xda04000 - headroom 0x400000 = 0x2f6d3000; '
+                      'held 0x2f6d3000: equal to the byte', report)
+        # the installed boot: the PIL gate closed, 20 adopted runs (the captured outside_bytes) and 21 held runs
+        installed_adopted = [row for row in fixture['adopted'] if row[0] not in (0x89e00000, 0x9ee00000)]
+        report = identity.held_report(chosen(installed_adopted, held_of(installed_adopted)), 24380608512)
+        self.assertEqual(report[0], 'held list: 21 run(s), 0x44ed3000 bytes (1102.8 MiB)')
+        self.assertEqual(report[-1], 'RESULT PASS', '\n'.join(report))
+        # a tampered capture fails and says by how much
+        report = identity.held_report(ram_boot, 24741318656 + 4096)
+        self.assertEqual(report[-1], 'RESULT FAIL')
+        self.assertTrue(report[-2].endswith('DIFFER by -4096 B (-1 page(s))'), report[-2])
+        report = identity.held_report(chosen(fixture['adopted'], held_of(fixture['adopted'])[:-1]), 24741318656)
+        self.assertTrue(report[-3].endswith('DIFFER by 0xc800000'), report[-3])             # the 200 MiB run f3800000..
+        self.assertTrue(report[-2].endswith('DIFFER by 209715200 B (51200 page(s))'), report[-2])
+        self.assertEqual(report[-1], 'RESULT FAIL')
+        # no hw.memsize given: the second sum is not checked, the first still is
+        report = identity.held_report(ram_boot)
+        self.assertIn('label - hw.memsize: hw.memsize or the plan was not given, the sum is not checked', report)
+        self.assertEqual(report[-1], 'RESULT PASS')
+        report = identity.held_report(ram_boot, names=False)
+        self.assertIn('names unavailable (PianoRam.h did not compile here): the runs are listed unnamed, none is guessed', report)
+        # the states that are no list
+        for raw, state in ((None, 'absent'), (bytes(544), 'not written'), (bytes(16), 'malformed'),
+                           (mp.encode_held([(0, 33, 0xff)]), 'overflow')):
+            report = identity.held_report(dict(ram_boot, **{'darwinboot-memory-held': raw} if raw is not None else {}) if raw is not None
+                                          else {key: value for key, value in ram_boot.items() if key != 'darwinboot-memory-held'})
+            self.assertEqual((report[0], report[-1]), (f'held list: {state}' + (' (not listed)' if state == 'overflow' else ''), 'RESULT FAIL'), state)
+        self.assertEqual(identity.held_runs({}), ('absent', []))
+        self.assertEqual(identity.held_runs(None), ('absent', []))
+        # the types: the firmware's byte for byte
+        typed = [(0x80000000, 0x1000, 7 | identity.HELD_RUNTIME), (0x80001000, 0x1000, 0), (0x80002000, 0x1000, identity.HELD_MIXED)]
+        self.assertEqual(identity.held_runs({'darwinboot-memory-held': mp.encode_held(typed)}), ('written', typed))
+        # ... and the command line of the tablet gate: an ioreg plist or a BOOT_PROBE capture; junk is refused.
+        plist = plistlib.dumps([{'IORegistryEntryName': 'chosen', **ram_boot}]).decode()
+        with tempfile.TemporaryDirectory() as tmp:
+            for text, code in ((plist, 0), (f'{identity.BOOT_UUID.search("00000000-0000-0000-0000-000000000000").group()}\n'
+                                            f'piano-reset-after=240\n{plist}00000000-0000-0000-0000-000000000000\n', 0), ('junk', 1)):
+                capture = Path(tmp) / 'capture.txt'
+                capture.write_text(text)
+                result = subprocess.run([sys.executable, '-I', str(DEVICE / 'tooling/persist/installed_boot_identity.py'),
+                                         str(capture), '--memsize', str(24741318656)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                if code == 0:
+                    self.assertEqual(result.stdout.strip().splitlines()[-1], 'RESULT PASS', result.stdout)
 
 
 if __name__ == '__main__':
