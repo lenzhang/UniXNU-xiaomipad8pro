@@ -1914,7 +1914,6 @@ class Install:
             text = self.read_ssh_manifest(self.run / "preflight-ssh.log")
             if text is not None:
                 self.log("macOS manifest read over SSH.")
-                self.preflight_ws_reports()
             else:
                 self.log("macOS manifest unavailable over SSH. Using the maintenance manifest.")
                 self.maintenance_active = self.maintenance_ready(verify_serial=True)
@@ -1922,6 +1921,8 @@ class Install:
                 self.check_expected_esp(expected, expected_sha)
             if text is not None:
                 manifest_matches = self.userland_preflight(text, rows)
+                # The first installed boot judges WindowServer reports by this listing (no early-clock false gui-dead).
+                self.preflight_ws_reports()
             if self.maintenance_active:
                 self.log(f"Continuing from the existing maintenance RAM boot for {self.args.pad} ({self.unit.serial}).")
                 self.extend_maintenance()
