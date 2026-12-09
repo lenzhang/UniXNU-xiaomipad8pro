@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The read-back suite's own tests, with no tablet: checks.tsv against this tree, then run-regress.py against a fake ssh
+(tests/fake_ssh.py) whose answers are lines captured on the installed systems."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+CHECKS = HERE.parent / "checks.tsv"
+CREDENTIAL = "fake-test-credential"
+
+spec = importlib.util.spec_from_file_location("run_regress", HERE.parent / "run-regress.py")
+regress = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(regress)
+
+
+# ---- lines as the installed systems printed them (the known-positive form and the form each fix removes) ----
+FLIP = ("[  {t}]: NativeGopDisplay: flip mode: {flips} swaps flipped (no copy, no refresh copies; {flips} '&BGA' plane 0), "
+        "{copies} copied (PianoDpu refused them, is not serving, or a cursor was on the panel: {forced}); surface maps: 0 prepared "
+        "read-only, 0 failed; cursor_plane=on plane_swaps=8 plane_moves=0 plane_surface_changes=7 plane_seed_changes=0 "
+        "plane_cache_mode=0x400 refusals={refusals}")
+FLIPS = {
+    "fixed": [FLIP.format(t=185.268492, flips=2281, copies=3, forced=3, refusals="route=3,direct=1,route.bond=3"),
+              FLIP.format(t=285.361239, flips=5030, copies=5, forced=5, refusals="route=5,direct=1,route.bond=5")],
+    "all-copy": [FLIP.format(t=144.851589, flips=0, copies=1255, forced=1159, refusals="off=1159,shadow=7"),
+                 FLIP.format(t=254.896785, flips=0, copies=1863, forced=1767, refusals="off=1767,shadow=47")],
+}
+RTC = ("2026-12-09 06:42:40.123 Df kernel.development[0:1e] (PianoPower) PianoPower: [0s] rtc: 1341543 (2026-12-08 22:16:20 UTC, "
+       "offset 1795426637 from the SDAM cell), enabled 1")
+RTC_WRONG = RTC + ("\n2026-12-09 06:42:40.456 Df kernel.development[0:1e] (PianoPower) PianoPower: [0s] rtc: the clock "
+                   "(2026-12-08 01:24:26 UTC) is not count 1341543 + the SDAM cell 1795426637: cell -> 1795351523, reads back "
+                   "1795351523 (status 0x1; 1 stored this boot)\n"
+                   "2026-12-09 06:43:10.789 Df kernel.development[0:1e] (PianoPower) PianoPower: [30s] rtc: the clock "
+                   "(2026-12-08 22:16:49 UTC) is not count 1341573 + the SDAM cell 1795351523: cell -> 1795426636, reads back "
+                   "1795426636 (status 0x1; 2 stored this boot)")
+LOG = 'Filtering the log data using "eventMessage CONTAINS"\nTimestamp                  Thread     PID    Type    Activity\n'
+SMMU = ("2026-11-16 23:53:54.793 Df kernel.development[0:304] (PianoDpu) PianoDpu: smmu: translation on in place: sctlr 00000061 "
+        "tcr 00800020 tcr2 00038061 ttbr0 000000097152c000 mair0 00000044; fsr 0 for 50000 us of the display's own fetches")
+SMMU_OFF = ("2026-12-09 05:45:01.002 Df kernel.development[0:3] (PianoDpu) PianoDpu: smmu: not taken: the DRAM top was not probed "
+            "(route bank-off)\n2026-12-09 05:45:01.003 Df kernel.development[0:3] (PianoDpu) PianoDpu: B1b off for the boot: the SMMU "
+            "bank was not taken\n2026-12-09 05:45:01.004 Df kernel.development[0:3] (PianoDpu) PianoDpu: FAILED at stage 7: B1b zero-copy route")
+AERIAL = ("2026-12-08 09:24:36.646 Df kernel.development[0:c1e] (PianoVideo) PianoVideoVT row66 sync-completion: dsta pid 527 name "
+          "WallpaperAerials native session 1446379521 codec 68766331 async-flag-cleared 1 pipeline 0 dfrm-reply-after-Demt-ACK 1 "
+          "hardware-decode 1")
+BESIDE = ("2026-12-08 09:24:40.001 Df kernel.development[0:c1e] (PianoVideo) PianoVideoVT row66 v4: +dec pid {pid} admitted beside "
+          "a live decoder (live 2, client limit 16, native limit 16): both decode in hardware, each closes alone")
+VT = ("park-ms 500 created 30 refused-client-busy 0 refused-other 0 started 0 declined-envelope 8 rejected-format 0 native-busy 0 "
+      "prepare-failed 0 closed 0 parked 0 parked-frames 0 retired 0 frames-in 0 frames-out 0 {errors} last-refused pid 0 idle-ms 0 "
+      "pending 0 last-declined 3840x2160 last-native-busy pid 0 rc 0 au-cap 4194304 largest-au 0")
+DIRECT = "mode 0 wide {wide} sessions 0 direct 0 copied 0 no-destination 0 installs 0 reuses 0"
+CPU = ("cpu{i} state wfi entries 145{i}967 residency 23.1%, state ret entries 383{i}32 residency 22.9% "
+       "(denied 0, rejected 0, last error 0)")
+CPUIDLE = "level {level} of {level}, platform-coordinated mode, latency limit 44 us; psci version 0x10001, CPU_SUSPEND features 3"
+SLEEP = ("on; state 1, poll 100 ms, wake mask 0x13, max 0 s; suspends {suspends} (aborted 0), last {last} ms by {who}, "
+         "total {last} ms; wakes: power-key 0 lid 0 usb 0 volume-down 0 timer 0 irq 0 keyboard 0 cancelled 0 rtc 1")
+
+
+def probe(boot="{ago:3600}", now="{host_now}", suspends=0, aerial="running", dpu="display=on content_frames=30 ",
+          idle="500000000000", asked=0):
+    """The need read of a boot an hour up, its panel lit with content flowing."""
+    return (f"uuid=6E074656-5B57-37ED-8892-1C08960E047B\nsession={SESSION}\nboot={boot}\nnow={now}\ndpu={dpu}\n"
+            f"idle={idle}\nsuspends={suspends}\nvp09=vp09-asked {asked}\naerial={aerial}\n")
+
+
+SESSION = "1E5EF534-9DC9-4FB2-B031-0D2C79DB7F60"
+OTHER = "00000000-0000-4000-8000-000000000001"
+HEALTHY = [
+    ["uuid=$(", probe(), 0, 0, None],
+    ["hw.activecpu hw.ncpu", "8\n8", 0, 0, None],
+    ["machdep.piano_cpuidle", CPUIDLE.format(level=1) + "\n" + "\n".join(CPU.format(i=i) for i in range(8)), 0, 0, None],
+    ['] rtc: "', RTC, 0, 0, None],
+    ["kern.boottime; /bin/date +%s", "{ sec = {ago:3600}, usec = 621429 } Tue Dec  9 06:46:40 2026\n{host_now}", 0, 0, None],
+    ["piano-backlight-lit", "display=on\n" + '    | | |   "piano-backlight-lit" = Yes', 0, 0, None],
+    ["piano-backlight-(ambient-valid", '"piano-backlight-ambient-valid" = Yes\n"piano-backlight-auto-active" = Yes\n'
+     '"piano-backlight-auto-fault" = No\n', 0, 0, None],
+    ["flip mode:", "\n".join(FLIPS["fixed"]), 0, 0, None],
+    ["smmu: translation on in place", LOG + SMMU, 0, 0, None],
+    ["has not completed the NTB IN", LOG + "2026-12-09 06:42:41.000 Df kernel.development[0:5] (PianoDwc3) PianoDwc3: net: "
+     "the Mac selected the NCM data interface\n", 0, 0, None],
+    ["last-error|^mode ", VT.format(errors="errors 0 last-error stage 0 value 0") + "\n" + DIRECT.format(wide=1), 0, 0, None],
+    ["machdep.piano_video_direct_state", DIRECT.format(wide=1), 0, 0, None],
+    ["row66 sync-completion", LOG + AERIAL, 0, 0, None],
+    ["length(a)", "aerial-pids 1 beside-admits 0\n", 0, 0, None],
+    ["-stats pid,mem", "170   1903M\n170   1905M+\n", 0, 0, None],
+    ["machdep.piano_sleep", SLEEP.format(suspends=1, last=90091, who="rtc"), 0, 0, None],
+    ["console-uid=", "console-uid=501\nfinder=up", 0, 0, None],
+    ["displaysleep", "battery 5\nac 15", 0, 0, None],
+    ["machdep.piano_wifi_ps", "1\n1", 0, 0, None],
+]
+
+
+def swap(entries, key, out, rc=0, sleep=0, times=None):
+    """HEALTHY with the entry whose key it is replaced."""
+    return [[key, out, rc, sleep, times] if entry[0] == key else entry for entry in entries]
+
+
+def before(entries, key, entry):
+    """HEALTHY with an entry in front of the one whose key it is."""
+    out = []
+    for item in entries:
+        if item[0] == key:
+            out.append(entry)
+        out.append(item)
+    return out
+
+
+def next_probe(entries, out):
+    """HEALTHY whose first need read is used up, so the second one answers every later read (entries with TIMES)."""
+    entries = swap(entries, "uuid=$(", probe(), times=1)
+    return entries[:1] + [["uuid=$(", out, 0, 0, None]] + entries[1:]
+
+
+SLEEP_PROBE = "kern.bootsessionuuid) $("
+NEED_READ = ("uuid=$(", SLEEP_PROBE)   # the two reads that carry no exit line
+
+
+class Rig:
+    """run-regress.py against fake_ssh.py: the entries answer the remote commands; a row's answer ends with the exit line
+    the tablet's shell would append."""
+
+    def __init__(self):
+        self.root = Path(tempfile.mkdtemp(prefix="regress-test-"))
+        self.count = 0
+
+    def close(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def write(self, name, text, mode=0o600):
+        path = self.root / name
+        path.write_text(text)
+        path.chmod(mode)
+        return path
+
+    def run(self, entries=HEALTHY, *args, checks=CHECKS, pad="pad1", secret=True, extra=None):
+        self.count += 1   # a run of its own: the entries' TIMES counts and the calls start fresh
+        self.calls = self.root / f"calls-{self.count}.jsonl"
+        script = [[key, out if key in NEED_READ or rc or "REGRESS-RC=" in out else out + "\nREGRESS-RC=0", rc, sleep, times]
+                  for key, out, rc, sleep, times in entries]
+        shutil.copyfile(HERE / "fake_ssh.py", self.root / "ssh")
+        (self.root / "ssh").chmod(0o700)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PIANO_")}
+        env.update(REGRESS_FAKE_SSH=str(self.write("script.json", json.dumps(script))), REGRESS_FAKE_CALLS=str(self.calls),
+                   REGRESS_FAKE_LEFT=str(self.root / f"left-{self.count}.json"), REGRESS_SLEEP_WAIT_S="2",
+                   PAD_INSTALL_SSH=str(self.root / "ssh"), PAD_INSTALL_SSH_KEY=str(self.write("key", "fake identity")),
+                   PAD_INSTALL_REPO=str(self.root), PAD_INSTALL_LOCK_DIR=str(self.root),
+                   PAD_INSTALL_PAD1_SSH_TARGET="leo@fake-tablet", PAD_INSTALL_PAD2_SSH_TARGET="leo@fake-tablet")
+        if secret:
+            env["PAD_INSTALL_SUDO_SECRET"] = str(self.write("sudo.secret", CREDENTIAL + "\n"))
+        env.update(extra or {})
+        self.out = self.root / "out"
+        self.result = subprocess.run([sys.executable, str(HERE.parent / "run-regress.py"), pad, "--checks", str(checks),
+                                      "--out", str(self.out), *args], env=env, capture_output=True, text=True, timeout=300)
+        self.calls = [json.loads(line) for line in self.calls.read_text().splitlines()] if self.calls.exists() else []
+        self.rows = {}
+        if (self.out / "regress.tsv").exists():
+            self.rows = {parts[0]: (parts[2], parts[4]) for parts in (line.split("\t") for line in
+                         (self.out / "regress.tsv").read_text().splitlines()) if not parts[0].startswith(("#", "id"))}
+        return self.result
+
+    def failed(self):
+        return {name for name, (status, _) in self.rows.items() if status in ("FAIL", "TIMEOUT", "ERROR")}
+
+    def written(self):
+        """Every byte the run wrote or printed."""
+        text = self.result.stdout + self.result.stderr
+        for path in self.out.glob("*"):
+            text += path.read_text(errors="replace")
+        return text
+
+
+BROKEN = [  # (key, the installed systems' broken form): every fix read back in the form it must not return to
+    ["hw.activecpu hw.ncpu", "1\n8"],
+    ["machdep.piano_cpuidle", CPUIDLE.format(level=0)],
+    ['] rtc: "', RTC_WRONG],
+    ["kern.boottime; /bin/date +%s", "{ sec = {ago:60360}, usec = 621429 } Tue Dec  9 06:46:40 2026\n{ago:60330}"],
+    ["piano-backlight-lit", "display=off\n" + '    | | |   "piano-backlight-lit" = Yes'],
+    ["piano-backlight-(ambient-valid", '"piano-backlight-ambient-valid" = Yes\n"piano-backlight-auto-active" = No\n'
+     '"piano-backlight-auto-fault" = No\n'],
+    ["flip mode:", "\n".join(FLIPS["all-copy"])],
+    ["smmu: translation on in place", LOG + SMMU_OFF],
+    ["has not completed the NTB IN", LOG + "PianoDwc3: net: the Mac selected the NCM data interface\nPianoDwc3: net: the host "
+     "has not completed the NTB IN armed 2 s ago on a live link: ended so that TX goes on (1 so far)\n"],
+    ["machdep.piano_video_direct_state", DIRECT.format(wide=0)],
+    ["length(a)", "aerial-pids 1 beside-admits 1\n"],
+    ["-stats pid,mem", "170   1903M\n170   1990M+\n"],
+    ["console-uid=", "console-uid=0\nfinder=down"],
+    ["displaysleep", "battery 0\nac 0"],
+    ["machdep.piano_wifi_ps", "0\n1"],
+]
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.rig = Rig()
+        self.addCleanup(self.rig.close)
+
+    def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
+        result = self.rig.run()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RESULT PASS (PASS=18 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 1 attended rows not run", result.stdout)
+        self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
+                         {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
+        self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
+        self.assertIn("# uuid=6E074656-5B57-37ED-8892-1C08960E047B", (self.rig.out / "regress.tsv").read_text())
+
+    def test_every_fix_read_back_in_its_broken_form_fails(self):
+        entries = HEALTHY
+        for key, out in BROKEN:
+            entries = swap(entries, key, out)
+        result = self.rig.run(entries)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.rig.failed(), {"cpus-8-online", "cpuidle-8-cpus-idle", "clock-boot-calendar", "clock-wall-after-sync",
+                                            "display-state-consistent", "backlight-auto", "flips-over-copies-while-lit",
+                                            "smmu-translation-on", "ncm-no-ntb-in-timeouts", "video-core-not-quarantined",
+                                            "aerial-one-session", "ws-mem-flat-idle", "hid-login-console-session",
+                                            "pmset-displaysleep", "wifi-ps-sae-defaults"})
+        self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
+        self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=15 SKIP=4", result.stdout)
+        self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
+        self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
+        self.assertIn("has not completed the NTB IN", self.rig.rows["ncm-no-ntb-in-timeouts"][1])
+        self.assertIn("f1=0, c1=1255, f2=0, c2=1863", self.rig.rows["flips-over-copies-while-lit"][1])
+
+    def test_the_rows_a_need_holds_back_run_once_the_boot_shows_it(self):
+        # 45 s into a boot whose kernel clock is 60330 s behind, a VP9 clip asked and answered with -19, a spurious wake
+        entries = swap(HEALTHY, "uuid=$(", probe(boot="{ago:60375}", now="{ago:60330}", suspends=1, asked=3))
+        entries = swap(entries, "kern.boottime; /bin/date +%s", "{ sec = {ago:60375}, usec = 621429 } Tue Dec  9 06:46:40 2026\n{ago:60330}")
+        entries = swap(entries, "last-error|^mode ", VT.format(errors="errors 1 last-error stage 70 value -19") + "\n" + DIRECT.format(wide=1))
+        entries = swap(entries, "machdep.piano_sleep", SLEEP.format(suspends=1, last=0, who="keyboard"))
+        self.assertEqual(self.rig.run(entries).returncode, 1)
+        self.assertEqual(self.rig.failed(), {"clock-early-boot", "vp9-first-psc-no-quarantine",
+                                            "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
+        self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
+                         {"video-core-not-quarantined", "backlight-auto", "clock-wall-after-sync"})   # bound to a later uptime
+        self.assertIn("value=-19", self.rig.rows["vp9-first-psc-no-quarantine"][1])
+        self.assertIn("who='keyboard'", self.rig.rows["sleep-no-spurious-keyboard-wake"][1])
+        # the same uptime, every fix in place: the rows it held back pass
+        entries = swap(HEALTHY, "uuid=$(", probe(boot="{ago:45}", suspends=1, asked=1))
+        result = self.rig.run(entries)
+        self.assertEqual((result.returncode, self.rig.failed()), (0, set()), result.stdout)
+
+    def test_a_dark_panel_and_a_missing_link_skip_instead_of_judging(self):
+        entries = swap(HEALTHY, "uuid=$(", probe(dpu="display=off content_frames=0 "))
+        entries = swap(entries, "piano-backlight-lit", "display=off\n" + '    | | |   "piano-backlight-lit" = No')
+        entries = swap(entries, "has not completed the NTB IN", LOG)   # no NCM link this boot: nothing to count
+        result = self.rig.run(entries)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
+                         {"flips-over-copies-while-lit", "backlight-auto", "ncm-no-ntb-in-timeouts", "clock-early-boot",
+                          "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
+        lit = swap(entries, "piano-backlight-lit", "display=off\n" + '    | | |   "piano-backlight-lit" = Yes')   # pad2's row 22
+        self.assertEqual(self.rig.run(lit).returncode, 1)
+        self.assertEqual(self.rig.failed(), {"display-state-consistent"})
+
+    def test_an_unknown_oid_a_lost_ssh_and_a_refused_sudo_never_pass(self):
+        # the tablet's shell answers, and its command failed: graded on what it printed
+        entries = swap(HEALTHY, "machdep.piano_video_direct_state",
+                       "sysctl: unknown oid 'machdep.piano_video_direct_state'\nREGRESS-RC=1")
+        entries = swap(entries, "displaysleep", "battery 5\nac 15\nREGRESS-RC=2")   # matching text, a failing command
+        entries = swap(entries, "machdep.piano_wifi_ps", "ssh: connect to host: No route to host", rc=255)
+        entries = swap(entries, "flip mode:", "sudo: 1 incorrect password attempt", rc=1)
+        result = self.rig.run(entries)
+        self.assertEqual(result.returncode, 1)
+        status, detail = self.rig.rows["video-core-not-quarantined"]
+        self.assertEqual(status, "FAIL")
+        self.assertIn("does not match", detail)
+        self.assertIn("unknown oid 'machdep.piano_video_direct_state'", detail)
+        self.assertEqual(self.rig.rows["pmset-displaysleep"][0], "FAIL")
+        self.assertIn("the command exited 2", self.rig.rows["pmset-displaysleep"][1])
+        self.assertEqual(self.rig.rows["wifi-ps-sae-defaults"], ("ERROR", "ssh exit 255: ssh: connect to host: No route to host"))
+        self.assertIn("the remote shell did not report (exit 1): 'sudo: 1 incorrect password attempt'",
+                      self.rig.rows["flips-over-copies-while-lit"][1])
+        self.assertEqual(self.rig.run(swap(HEALTHY, "uuid=$(", "ssh_exchange_identification: Connection closed", rc=255)).returncode, 2)
+
+    def test_a_command_that_does_not_answer_in_time_is_a_timeout(self):
+        checks = self.rig.write("checks.tsv", "\n".join([
+            "slow\t1\t/bin/sleep 5\tre .\tknown\t\tyes\tUNVERIFIED\ttimeout=1",
+            "quick\t1\t/bin/echo up\tre up\tknown\t\tyes\tUNVERIFIED\t"]))
+        result = self.rig.run([["uuid=$(", probe(), 0, 0, None], ["/bin/sleep 5", "", 0, 3, None],
+                               ["/bin/echo up", "up", 0, 0, None]], checks=checks)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.rig.rows["slow"], ("TIMEOUT", "no answer in 1 s"))
+        self.assertEqual(self.rig.rows["quick"][0], "PASS")
+        self.assertIn("TIMEOUT=1", result.stdout)
+
+    def test_only_runs_the_named_rows_and_the_attended_rows_never_run(self):
+        result = self.rig.run(HEALTHY, "--only", "ncm")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(set(self.rig.rows), {"ncm-no-ntb-in-timeouts", "boot-same"})
+        result = self.rig.run(HEALTHY, "--quick")
+        self.assertEqual(self.rig.rows["ws-mem-flat-idle"], ("SKIP", "needs: a full run (--quick leaves the slow rows out)"))
+        self.assertEqual(self.rig.rows["clock-wall-after-sync"][0], "PASS")
+        # an attended row is never run, whatever this boot would let it judge
+        rows = [line for line in CHECKS.read_text().splitlines()
+                if line.startswith(("cpus-8-online\t", "sleep-key-press-wake\t"))]
+        checks = self.rig.write("checks.tsv", "\n".join(rows) + "\n")
+        result = self.rig.run(swap(HEALTHY, "uuid=$(", probe(suspends=1)), checks=checks)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(set(self.rig.rows), {"cpus-8-online", "boot-same"})
+        self.assertIn("1 attended rows not run", result.stdout)
+
+    def test_the_sudo_credential_travels_on_standard_input_only(self):
+        self.assertEqual(self.rig.run().returncode, 0)
+        root = [call for call in self.rig.calls if call["command"].startswith("/usr/bin/sudo -S -p '' sh -c ")]
+        self.assertEqual(len(root), 1)   # flips-over-copies-while-lit is the one root row this boot ran
+        self.assertEqual(root[0]["stdin"], CREDENTIAL + "\n")
+        self.assertIn("/sbin/dmesg | /usr/bin/grep -a", root[0]["command"])
+        self.assertTrue(root[0]["command"].endswith("echo \"REGRESS-RC=$?\"'"))
+        self.assertTrue(all(call["stdin"] == "" for call in self.rig.calls if call not in root))
+        self.assertTrue(all(CREDENTIAL not in call["command"] for call in self.rig.calls))   # never in argv
+        self.assertNotIn(CREDENTIAL, self.rig.written())
+
+    def test_without_a_credential_the_root_rows_cannot_run(self):
+        result = self.rig.run(secret=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("STOP:", result.stderr)
+        self.assertEqual(self.rig.run(HEALTHY, "--only", "cpus-8-online", secret=False).returncode, 0)
+        self.assertEqual(self.rig.run(pad="pad9").returncode, 2)
+
+    def sleeping(self, after, answer):
+        """HEALTHY for a --sleep-once run: one need read, the dropped sleep request, then `answer`, then `after`."""
+        entries = next_probe(HEALTHY, after)
+        entries = before(entries, "machdep.piano_sleep", [SLEEP_PROBE, answer, 0, 0, None])
+        return before(entries, SLEEP_PROBE, ["pmset relative wake 90", "", 255, 0, None])
+
+    def test_sleep_once_judges_the_sleep_rows_and_needs_the_same_boot(self):
+        entries = self.sleeping(probe(suspends=1), f"{SESSION} 1\n")
+        result = self.rig.run(entries, "--sleep-once")
+        self.assertEqual((result.returncode, self.rig.failed()), (0, set()), result.stdout)
+        self.assertEqual({self.rig.rows[name][0] for name in ("sleep-no-selfwake", "sleep-no-spurious-keyboard-wake")}, {"PASS"})
+        self.assertIn("sleep-once: slept and came back in the same boot", result.stdout)
+        self.assertTrue(any(call["command"] == "/usr/bin/sudo -S -p '' sh -c " + shlex.quote("pmset relative wake 90 && pmset sleepnow")
+                            and call["stdin"] == CREDENTIAL + "\n" for call in self.rig.calls), self.rig.calls)
+        # the pad reboots instead of waking: a failed sleep, said on the sleep rows and on the run's own row
+        result = self.rig.run(self.sleeping(probe().replace(SESSION, OTHER), f"{OTHER} 0\n"), "--sleep-once")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.rig.failed(), {"sleep-no-selfwake", "sleep-no-spurious-keyboard-wake", "boot-same"})
+        self.assertIn("another boot", self.rig.rows["sleep-no-selfwake"][1])
+        # a sleep assertion holds the pad: nothing is judged
+        result = self.rig.run(self.sleeping(probe(), f"{SESSION} 0\n"), "--sleep-once")
+        self.assertEqual((result.returncode, self.rig.failed()), (0, set()), result.stdout)
+        self.assertIn("sleep-once: the pad did not suspend within 2 s", result.stdout)
+        self.assertEqual(self.rig.rows["sleep-no-selfwake"][0], "SKIP")
+
+    def test_the_boot_must_be_the_same_at_the_end(self):
+        result = self.rig.run(next_probe(HEALTHY, probe().replace(SESSION, OTHER)))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.rig.failed(), {"boot-same"})
+
+
+class ChecksFileTests(unittest.TestCase):
+    """checks.tsv against this tree: every OID a command names is registered where the file says it is."""
+
+    OID_SOURCES = {
+        "machdep.piano_cpuidle": ("patches/k27/0061-*.patch", "OID_AUTO, piano_cpuidle,"),
+        "machdep.piano_sleep": ("patches/k27/0062-*.patch", "OID_AUTO, piano_sleep,"),
+        "machdep.piano_dpu_idle_state": ("package/PianoDpu/DpuSlices.cpp", '"piano_dpu_idle_state"'),
+        "machdep.piano_video_direct_state": ("package/PianoVideo/PianoVideoSysctl.cpp", '"piano_video_direct_state"'),
+        "machdep.piano_video_vt_state": ("package/PianoVideo/PianoVideoSysctl.cpp", '"piano_video_vt_state"'),
+        "machdep.piano_wifi_ps": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_ps"'),
+        "machdep.piano_wifi_sae": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_sae"'),
+    }
+    # XNU's own, of the k27 tree (bsd/kern/kern_mib.c: hw.ncpu, hw.activecpu; bsd/kern/kern_sysctl.c: the three kern ones).
+    STOCK = {"hw.ncpu", "hw.activecpu", "kern.uuid", "kern.boottime", "kern.bootsessionuuid"}
+
+    def setUp(self):
+        self.checks = regress.load_checks(CHECKS)
+
+    def test_the_rows_the_briefs_asked_for_are_here(self):
+        ids = {check.id for check in self.checks}
+        for wanted in ("cpus-8-online", "cpuidle-8-cpus-idle", "clock-rtc-cell-at-boot", "clock-boot-calendar",
+                       "clock-wall-after-sync", "clock-early-boot", "backlight-auto", "flips-over-copies-while-lit",
+                       "ncm-no-ntb-in-timeouts", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake", "smmu-translation-on",
+                       "ws-mem-flat-idle", "hid-login-console-session", "video-core-not-quarantined", "vp9-first-psc-no-quarantine",
+                       "aerial-hw-decode", "aerial-one-session"):
+            self.assertIn(wanted, ids)
+
+    def test_every_oid_a_command_names_is_registered_in_the_tree(self):
+        texts = [(check.command, check.verified) for check in self.checks] + [(regress.PROBE, "")]
+        for command, verified in texts:
+            for oid in set(re.findall(r"(?:machdep|hw|kern)\.[a-z0-9_.]+", command)):
+                self.assertIn(oid, set(self.OID_SOURCES) | self.STOCK, f"{oid}: add it to OID_SOURCES with its registration")
+                if oid in self.STOCK:
+                    continue
+                pattern, literal = self.OID_SOURCES[oid]
+                files = [path for path in ROOT.glob(pattern) if path.is_file()]
+                self.assertTrue(files, f"{oid}: {pattern} matches no file")
+                self.assertTrue(any(literal in path.read_text(errors="replace") for path in files),
+                                f"{oid}: no {pattern} file registers it as {literal}")
+                if verified:
+                    self.assertIn(pattern, verified, f"a row reading {oid} must name {pattern} in its verified column")
+        self.assertTrue(any('"AppleARMBacklight"' in path.read_text(errors="replace")
+                            for path in (ROOT / "package/PianoBacklight").glob("*.cpp")), "the ioreg class of the backlight rows")
+
+    def test_verified_names_a_file_of_this_tree_or_says_unverified(self):
+        for check in self.checks:
+            named = re.findall(r"(?:package|patches|tooling)/[A-Za-z0-9_./*-]+", check.verified)
+            self.assertTrue(named or check.verified.startswith("xnu ") or "UNVERIFIED" in check.verified, check.id)
+            for name in named:
+                self.assertTrue(any(path.is_file() for path in ROOT.glob(name)), f"{check.id}: {name} is not in this tree")
+
+    def test_the_required_rows_cover_their_ledger_rows(self):
+        ledger = " ".join(check.ledger for check in self.checks)
+        for row in ("2", "5", "8", "19", "21", "25", "26", "28", "31", "35"):
+            self.assertRegex(ledger, rf"(?<!\d){row}(?!\d)")
+
+    def test_no_private_material_and_no_tab_inside_a_field(self):
+        text = CHECKS.read_text()
+        self.assertNotRegex(text, r"(?<!\d)(?:10|192|172)\.\d{1,3}\.\d{1,3}\.\d{1,3}(?!\d)")
+        self.assertNotRegex(text, r"/Users/|(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|password|login\.secret")
+        self.assertNotIn("\r", text)
+
+    def test_a_command_that_changes_the_tablet_is_refused(self):
+        for command in ("sudo pmset sleepnow", "/usr/bin/sysctl -w machdep.piano_sleep=0", "/bin/echo x >/tmp/y",
+                        "defaults write a b", "launchctl list", "/bin/rm /tmp/y"):
+            with self.assertRaisesRegex(regress.ConfigError, "not read-only"):
+                regress.Check("\t".join(["x", "1", command, "re .", "known", "", "yes", "UNVERIFIED", ""]), 1)
+        self.assertEqual(regress.Check("\t".join(["x", "1", "/usr/bin/log show 2>&1 | /usr/bin/true >/dev/null", "re .",
+                                                  "known", "", "yes", "UNVERIFIED", ""]), 1).id, "x")
+
+    def test_a_malformed_row_is_a_config_error(self):
+        row = "\t".join(["x", "1", "true", "num (\\d+) -> n > 1", "known", "", "yes", "UNVERIFIED", ""])
+        for bad in (row.replace("num (\\d+) -> n > 1", "maybe x"), row.replace("known", ""), row.replace("\tyes\t", "\tperhaps\t"),
+                    row.replace("\t\t", "\tuptime>=x\t")):
+            with self.assertRaises(regress.ConfigError):
+                regress.Check(bad, 1)
+
+    def fed(self, row, text):
+        """A row's command after its first pipe, run on this host with `text` fed in place of the part before it."""
+        command = next(check.command for check in self.checks if check.id == row)
+        return subprocess.run(["/bin/sh", "-c", "cat | " + command.partition(" | ")[2]], input=text, capture_output=True,
+                              text=True, timeout=60).stdout
+
+    def test_the_awk_filters_read_the_captured_lines_as_intended(self):
+        self.assertEqual(self.fed("aerial-one-session", LOG + AERIAL + "\n" + BESIDE.format(pid=900)), "aerial-pids 1 beside-admits 0\n")
+        self.assertEqual(self.fed("aerial-one-session", LOG + AERIAL + "\n" + BESIDE.format(pid=527)), "aerial-pids 1 beside-admits 1\n")
+        self.assertEqual(self.fed("aerial-one-session", LOG), "aerial-pids 0 beside-admits 0\n")
+        self.assertEqual(self.fed("pmset-displaysleep", "Battery Power:\n lidwake 1\n displaysleep 5\nAC Power:\n displaysleep 15\n"
+                                                    " sleepy 1\n"), "battery 5\nac 15\n")
+        self.assertEqual(self.fed("pmset-displaysleep", "AC Power:\n displaysleep 0\n"), "ac 0\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
