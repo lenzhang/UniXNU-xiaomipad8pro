@@ -176,11 +176,18 @@ inline uint64_t viewBytes(const Layout &layout, bool copyOut)
 // buffer. Api is what the kernel side provides (PianoVideo.cpp: vm_page_alloc_list, vm_page_wire, flush_dcache64,
 // vm_page_free_unlocked, IOMemoryDescriptor::withOptions and createMappingInTask) and what a host double counts:
 //   using Page, Map;
+//   Page **handles(unsigned count)       the array that holds the pages once they are off the list (count entries); null when
+//                                         refused. Taken BEFORE the grab, so a refusal holds no page
+//   void freeHandles(Page **, unsigned count)   the array back
 //   Page *pages(unsigned count)          count pages as a list, each zeroed by the allocator; null when refused. The kernel's
 //                                         grab never sleeps (KMA_NOPAGEWAIT): a pool too small is a refusal, not a wait
-//   static Page *next(Page *)            the successor of a page in the list
+//   static Page *next(Page *)            the successor of a page in the list (vmp_snext)
+//   void unlink(Page *)                  take a page off the list: its list link zeroed. XNU keeps the list link and the queue links
+//                                         in ONE field (vm_page.h:287-289), and vm_page_wire / vm_page_free_unlocked assert the
+//                                         queue links are zero (vm_page_queues_remove), so a page is unlinked before it is wired
+//   void freeList(Page *)                free a list that is still linked and unwired (vm_page_free_list); a single page is a list
 //   static uint64_t pa(Page *)           a page's physical address
-//   void wire(Page *)                    the wiring is the arena's to do, page by page
+//   void wire(Page *)                    the wiring is the arena's to do, page by page, on a page that is off the list
 //   void zero(uint64_t pa)               zero one page through its physical alias
 //   void clean(uint64_t pa)              clean one page to the Point of Coherence
 //   bool describe(uint64_t *pas, unsigned count)   the physical descriptor over the PA list, kept by reference
@@ -251,7 +258,7 @@ struct PageArena {
     volatile uint8_t *va = nullptr;
   };
   Api api;                      // the primitives, and what they hold (the descriptor and its ranges)
-  Page *list = nullptr;         // the page list's head; every page is freed from it
+  Page **handles = nullptr;     // the arena's pages, `count` entries in list order, wired and off the list; null = nothing held
   uint64_t *pas = nullptr;      // the owner's PA list (the arena's arenaPages), in list order
   unsigned count = 0;           // pages
   bool described = false;       // the physical descriptor stands over pas[]
@@ -261,15 +268,16 @@ struct PageArena {
   PageArena(const PageArena &) = delete;
   PageArena &operator=(const PageArena &) = delete;
   ~PageArena() { release(); }
-  bool held() const { return list != nullptr; }
+  bool held() const { return handles != nullptr; }
   uint64_t mappedBytes() const
   {
     uint64_t bytes = 0;
     for (unsigned i = 0; i < viewCount; ++i) bytes += views[i].bytes;
     return bytes;
   }
-  // Every attach of a session. A fresh arena takes its pages: allocated zeroed, wired one by one, published on the PA list and
-  // cleaned to the Point of Coherence, then described. A parked one is zeroed and cleaned again through its pages, as the
+  // Every attach of a session. A fresh arena takes its pages: allocated zeroed, taken off the list and wired one by one (the
+  // list link is the queue link, REA-arena-pagelist-link-assert), published on the PA list and cleaned to the Point of
+  // Coherence, then described. A parked one is zeroed and cleaned again through its pages, as the
   // whole-arena bzero was. Either way the SMMU finds no page that is not zeroed and clean. False, holding nothing, when the
   // pages or the descriptor were refused. A fresh backing ends each of its steps with a stage note (arenaStage); the first
   // of them, printed before the grab, also carries the free pool's counts (arenaStagePool).
@@ -288,31 +296,49 @@ struct PageArena {
     count = bytes / 4096;
     arenaStagePool<Notes>(0, count);
     uint64_t began = Notes::nowUs();
-    list = api.pages(count);
-    arenaStage<Notes>(1, list ? "pages allocated count %llu" : "pages refused count %llu", count, 0, Notes::nowUs() - began);
-    if (!list) {
+    handles = api.handles(count);   // before the grab: a refusal here holds no page
+    if (!handles) {
+      arenaStage<Notes>(1, "handles refused count %llu", count, 0, Notes::nowUs() - began);
       reset();
+      return false;
+    }
+    for (unsigned i = 0; i < count; ++i) handles[i] = nullptr;
+    Page *chain = api.pages(count);   // linked through vmp_snext: no page of it is wired while it is on the chain
+    arenaStage<Notes>(1, chain ? "pages allocated count %llu" : "pages refused count %llu", count, 0, Notes::nowUs() - began);
+    if (!chain) {
+      release();
       return false;
     }
     began = Notes::nowUs();
     unsigned wired = 0;
-    for (Page *p = list; p; p = api.next(p)) {
+    bool surplus = false;
+    for (Page *p = chain, *next; p; p = next) {
+      if (wired == count) {   // a list longer than the pages asked for names no arena: the rest is still linked and unwired
+        api.freeList(p);
+        surplus = true;
+        break;
+      }
+      next = api.next(p);
+      api.unlink(p);
+      if (api.next(p)) {   // the read-back: the unlink did not take, so wiring would hit the queue-link assert. Checked before the
+        api.freeList(p);   // first wire, and on every page after it. This page still heads the rest of the chain: free it whole
+        arenaStage<Notes>(2, "unlink refused at %llu of %llu", wired, count, Notes::nowUs() - began);
+        release();   // the pages wired before this one go through the handles
+        return false;
+      }
+      handles[wired++] = p;
       api.wire(p);
-      if (++wired % kStageStride == 0) arenaStage<Notes>(2, "wired %llu of %llu", wired, count, Notes::nowUs() - began);
+      if (wired % kStageStride == 0) arenaStage<Notes>(2, "wired %llu of %llu", wired, count, Notes::nowUs() - began);
     }
     arenaStage<Notes>(2, "wired done count %llu", wired, 0, Notes::nowUs() - began);
     began = Notes::nowUs();
-    unsigned i = 0;
-    for (Page *p = list; p && i <= count; p = api.next(p)) {   // one step past the count tells a list that is not the pages asked for
-      if (i < count) {
-        pas[i] = api.pa(p);
-        api.clean(pas[i]);
-      }
-      ++i;
+    for (unsigned i = 0; i < wired; ++i) {
+      pas[i] = api.pa(handles[i]);
+      api.clean(pas[i]);
     }
-    arenaStage<Notes>(3, "cleaned count %llu", i < count ? i : count, 0, Notes::nowUs() - began);
+    arenaStage<Notes>(3, "cleaned count %llu", wired, 0, Notes::nowUs() - began);
     began = Notes::nowUs();
-    described = i == count && api.describe(pas, count);
+    described = !surplus && wired == count && api.describe(pas, count);
     arenaStage<Notes>(5, described ? "described count %llu" : "describe refused count %llu", count, 0, Notes::nowUs() - began);
     if (!described) release();
     return described;
@@ -370,8 +396,9 @@ struct PageArena {
       if (cpuTouched(layout.buf[n].type, copyOut) && !view(layout.buf[n])) return false;
     return true;
   }
-  // The arena gone: its views first (a page still mapped must never be freed), then the descriptor, then every page, each
-  // after its successor was read. The arena reads empty afterwards, and nothing is held.
+  // The arena gone: its views first (a page still mapped must never be freed), then the descriptor, then every page from the
+  // handles (each is off the list and wired: vm_page_free_unlocked unwires and frees it), then the array. The arena reads
+  // empty afterwards, and nothing is held.
   void release()
   {
     while (viewCount) drop(viewCount - 1);
@@ -379,10 +406,10 @@ struct PageArena {
       api.undescribe();
       described = false;
     }
-    for (Page *p = list; p;) {
-      Page *next = api.next(p);
-      api.free(p);
-      p = next;
+    if (handles) {
+      for (unsigned i = 0; i < count; ++i)
+        if (handles[i]) api.free(handles[i]);
+      api.freeHandles(handles, count);
     }
     reset();
   }
@@ -394,7 +421,7 @@ private:
   }
   void reset()
   {
-    list = nullptr;
+    handles = nullptr;
     pas = nullptr;
     count = 0;
     described = false;
