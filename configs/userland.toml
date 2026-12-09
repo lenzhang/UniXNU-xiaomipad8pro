@@ -367,6 +367,20 @@ dest = "/usr/local/bin/vtenc-probe"
 mode = "0755"
 
 [[unit]]
+name = "vdec-probe"
+about = "hardware decode check (REA-vp9-8k-vt-12906): vdec-probe FILE [--seconds S] [--require-hw] [--no-alt-key] [--x420]; AVAssetReader passthrough into a public VTDecompressionSession with the AllowAlternateDecoderSelection spec key VP9/AV1 need, one VDEC line; nothing runs unless invoked"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/vdec-probe.m"
+build = "cc"
+arch = "arm64"
+cflags = ["-fobjc-arc"]
+frameworks = ["Foundation", "AVFoundation", "CoreMedia", "CoreVideo", "VideoToolbox"]
+dest = "/usr/local/bin/vdec-probe"
+mode = "0755"
+
+[[unit]]
 name = "piano-ir"
 about = "the IR transmitter from macOS (docs/drivers/ir.md): sudo piano-ir status|send-nec|send-raw; sends need PianoIR at piano-ir=1"
 default_on = true

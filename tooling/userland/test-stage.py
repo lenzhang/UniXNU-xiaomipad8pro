@@ -1638,7 +1638,7 @@ def live_tests(tmp):
                               '/usr/local/bin/piano-ir',
                               '/usr/local/libexec/piano-wifi-join', '/usr/local/libexec/piano-en0-wifi-service', '/usr/local/bin/piano-camera-grab',
                               '/usr/local/libexec/piano-wifi-supplicant', '/usr/local/bin/piano-camera-default',
-                              '/usr/local/bin/piano-camera-runtime', '/usr/local/bin/vtenc-probe',
+                              '/usr/local/bin/piano-camera-runtime', '/usr/local/bin/vtenc-probe', '/usr/local/bin/vdec-probe',
                               '/usr/local/bin/piano-coreimage-compat', '/usr/local/libexec/piano-brightness-sync',
                               '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls',
                               '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-keepawake',
