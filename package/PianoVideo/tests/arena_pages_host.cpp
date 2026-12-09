@@ -6,11 +6,15 @@
 // place exactly as before. The kernel's primitives are a counting double (below), so every rule is asserted on its ledger.
 // The decoder reaches an arena through its buffers' views alone (VideoSession.h SessionArena::cpu): the scripted V4 and AV1
 // streaming transactions run over per-buffer views, ask for Bitstream and RAW slots only, and fail closed without one.
+// (e) names each step of a fresh backing as it finishes it, from the one function the kext's console runs (arenaStage): the
+// lines, whole and in order, for a 4K session, a parked backing and every refusal (tests/arena_stage_notes_mutate.py deletes
+// each note in turn).
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include arena_pages_host.cpp -o /tmp/arena_pages_host && /tmp/arena_pages_host
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <string>
 #include <vector>
 #include "VideoArena.h"
 #include "VideoEncode.h"
@@ -42,7 +46,7 @@ struct PageNode {
 };
 struct ViewModel {
   uint64_t off = 0, bytes = 0;
-  bool live = false;
+  bool live = false, null = false;   // null: the kernel map hands back a mapping that has no address
 };
 struct Ledger {
   uint64_t clock = 1, nextPa = kWindow, room = ~0ull;   // room: the free bytes of the kernel's shared data range
@@ -50,6 +54,7 @@ struct Ledger {
   unsigned live = 0, allocated = 0, freed = 0, wired = 0, zeroed = 0, cleaned = 0;
   unsigned requests = 0, mapped = 0, unmapped = 0, described = 0, undescribed = 0, refused = 0;
   unsigned refusePages = 0, refuseDescribe = 0, refuseViews = 0, extraPages = 0;   // extraPages: a list longer than asked for
+  unsigned nullViews = 0;   // the next views mapped, each without an address
   std::vector<std::unique_ptr<PageNode>> pageStore;
   std::vector<std::unique_ptr<ViewModel>> viewStore;
   uint64_t tick() { return clock++; }
@@ -140,6 +145,10 @@ struct Api {
     view->off = off;
     view->bytes = bytes;
     view->live = true;
+    if (g->nullViews) {
+      --g->nullViews;
+      view->null = true;
+    }
     ViewModel *v = view.get();
     g->viewStore.push_back(std::move(view));
     liveViews.push_back(v);
@@ -149,7 +158,7 @@ struct Api {
     ++g->mapped;
     return v;
   }
-  static volatile uint8_t *address(ViewModel *v) { return reinterpret_cast<volatile uint8_t *>(uintptr_t(v)); }
+  static volatile uint8_t *address(ViewModel *v) { return v->null ? nullptr : reinterpret_cast<volatile uint8_t *>(uintptr_t(v)); }
   void unmap(ViewModel *v)
   {
     CHECK(v->live);
@@ -424,6 +433,152 @@ void placing()
   Layout refused;
   CHECK(!refused.initHevc(7680, 4320, 10));
 }
+
+// (e) The stage notes (REA-arena-boot-hang §5 item 3): a fresh backing names each of its steps as it finishes it, from the one
+// function the kext's console runs (VideoArena.h arenaStage), in the order the steps run and in no other: the beginning, the
+// pages, the wiring every kStageStride pages and its end, the clean, the descriptor, then each view's beginning and its end.
+// The kernel's log is a shim here: Capture keeps the lines and reads the double's tick counter for its clock. Every line is
+// compared whole with one written out here, so a note that goes missing, moves or changes its words fails this test; a
+// refusal ends its step's lines with the refusal.
+struct Capture {
+  static inline std::vector<std::string> lines;
+  static inline const Ledger *clock = nullptr;
+  static uint64_t nowUs() { return clock->clock; }
+  static void emit(const char *line) { lines.emplace_back(line); }
+};
+// The captured lines against the expected ones; the first difference is printed.
+bool sameLines(const char *what, const std::vector<std::string> &want)
+{
+  const auto &got = Capture::lines;
+  for (size_t i = 0; i < got.size() && i < want.size(); ++i) {
+    if (got[i] == want[i]) continue;
+    std::printf("FAIL %s: line %zu reads \"%s\", want \"%s\"\n", what, i, got[i].c_str(), want[i].c_str());
+    return false;
+  }
+  if (got.size() == want.size()) return true;
+  const size_t i = std::min(got.size(), want.size());
+  std::printf("FAIL %s: %zu lines, want %zu; the next is \"%s\"\n", what, got.size(), want.size(),
+              i < got.size() ? got[i].c_str() : want[i].c_str());
+  return false;
+}
+// A file's whole text, empty when it cannot be read; and how many times a needle is in a text.
+std::string readText(const std::string &path)
+{
+  std::FILE *file = std::fopen(path.c_str(), "rb");
+  if (!file) return {};
+  std::string text;
+  char block[4096];
+  for (size_t n; (n = std::fread(block, 1, sizeof block, file)) > 0;) text.append(block, n);
+  std::fclose(file);
+  return text;
+}
+unsigned occurrences(const std::string &text, const std::string &needle)
+{
+  unsigned n = 0;
+  for (size_t at = 0; (at = text.find(needle, at)) != std::string::npos; at += needle.size()) ++n;
+  return n;
+}
+// The wiring's progress lines, one in kStageStride pages (ten for 175104), as the wiring runs them off.
+void wiring(std::vector<std::string> &into)
+{
+  for (unsigned n = kStageStride; n <= 175104; n += kStageStride)
+    into.push_back("arena-stage: 2 wired " + std::to_string(n) + " of 175104 us " + std::to_string(n));
+}
+
+void stageNotes()
+{
+  Ledger g;
+  Layout l;
+  CHECK(l.initHevc(3840, 2176, 10) && l.arenaBytes() == 684 * kMiB);   // the aerial's layout (accounting)
+  const unsigned pages = l.arenaBytes() / 4096;   // 175104
+  CHECK(pages == 175104 && kInputBytes / 4096 == 1728 && l.rawBytes() / 4096 == 6120);
+  std::vector<uint64_t> pas(pages);
+  Capture::clock = &g;
+  PageArena<Api, Capture> arena;
+  arena.api.g = &g;
+  // A fresh backing for a direct-output session, then its two Bitstream slots. The double's clock ticks once for each page
+  // the allocator hands out, once for each it wires and once for each it cleans, and never for the descriptor or a view: so
+  // every line's us is its own step's, counted from that step's beginning, and none is a running total.
+  CHECK(arena.attach(pas.data(), l.arenaBytes()) && arena.takeViews(l, false) && arena.viewCount == 2);
+  std::vector<std::string> fresh{"arena-stage: 0 fresh begin pages 175104", "arena-stage: 1 pages allocated count 175104 us 175104"};
+  wiring(fresh);
+  const std::vector<std::string> last{
+      "arena-stage: 2 wired done count 175104 us 175104",
+      "arena-stage: 3 cleaned count 175104 us 175104",
+      "arena-stage: 5 described count 175104 us 0",
+      "arena-stage: 6 view 0 begin pages 1728",
+      "arena-stage: 6 view 0 done pages 1728 us 0",
+      "arena-stage: 6 view 1 begin pages 1728",
+      "arena-stage: 6 view 1 done pages 1728 us 0"};
+  fresh.insert(fresh.end(), last.begin(), last.end());
+  CHECK(fresh.size() == 19 && sameLines("a fresh 4K backing", fresh));   // about twenty lines, as VideoArena.h says
+  // The view a direct session takes on request (a picture that had no destination) is noted like the others; asked for again,
+  // the one it has is returned with no line.
+  Capture::lines.clear();
+  CHECK(arena.view(*l.find(Raw, 0)) && arena.viewCount == 3);
+  CHECK(sameLines("a view on request", {"arena-stage: 6 view 2 begin pages 6120", "arena-stage: 6 view 2 done pages 6120 us 0"}));
+  CHECK(arena.view(*l.find(Raw, 0)) && Capture::lines.size() == 2);
+  // The parked backing: its pages are zeroed and cleaned again with no line (the notes are the fresh path's), and the views it
+  // keeps are kept in silence. A session that copies its pictures out then takes ten more, each noted in its turn.
+  Capture::lines.clear();
+  CHECK(arena.attach(pas.data(), l.arenaBytes()) && arena.takeViews(l, false) && arena.viewCount == 2 && Capture::lines.empty());
+  CHECK(arena.takeViews(l, true) && arena.viewCount == 12);
+  std::vector<std::string> parked;
+  for (unsigned n = 2; n < 12; ++n) {
+    parked.push_back("arena-stage: 6 view " + std::to_string(n) + " begin pages 6120");
+    parked.push_back("arena-stage: 6 view " + std::to_string(n) + " done pages 6120 us 0");
+  }
+  CHECK(sameLines("a parked backing's copy-out views", parked));
+  arena.release();
+  // Each refusal ends its step's lines: the list; the descriptor, and a list that is not the pages asked for, where it is
+  // never asked (the wiring ran on to the extra page, the clean stopped at the count); a view the kernel map has no room for,
+  // and a mapping that comes back with no address.
+  Capture::lines.clear();
+  g.refusePages = 1;
+  CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
+  CHECK(sameLines("a refused list", {"arena-stage: 0 fresh begin pages 175104", "arena-stage: 1 pages refused count 175104 us 0"}));
+  g.refuseDescribe = 1;
+  Capture::lines.clear();
+  CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
+  std::vector<std::string> expected(fresh.begin(), fresh.begin() + 14);   // the beginning through the clean
+  expected.push_back("arena-stage: 5 describe refused count 175104 us 0");
+  CHECK(sameLines("a refused descriptor", expected));
+  Capture::lines.clear();
+  g.extraPages = 1;
+  CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
+  expected = {fresh[0], "arena-stage: 1 pages allocated count 175104 us 175105"};
+  expected.insert(expected.end(), fresh.begin() + 2, fresh.begin() + 12);   // the same ten progress lines
+  expected.push_back("arena-stage: 2 wired done count 175105 us 175105");
+  expected.push_back(fresh[13]);
+  expected.push_back("arena-stage: 5 describe refused count 175104 us 0");
+  CHECK(sameLines("a longer list", expected));
+  g.extraPages = 0;
+  Capture::lines.clear();
+  g.room = 2 * kInputBytes - 4096;   // the kernel map one page short of the second Bitstream view
+  CHECK(arena.attach(pas.data(), l.arenaBytes()) && !arena.takeViews(l, false) && arena.viewCount == 1);
+  expected.assign(fresh.begin(), fresh.begin() + 17);   // through the first view's end
+  expected.push_back("arena-stage: 6 view 1 begin pages 1728");
+  expected.push_back("arena-stage: 6 view 1 refused pages 1728 us 0");
+  CHECK(sameLines("a refused view", expected));
+  arena.release();
+  Capture::lines.clear();
+  g.room = ~0ull;
+  g.nullViews = 1;
+  CHECK(arena.attach(pas.data(), l.arenaBytes()) && !arena.takeViews(l, false) && !arena.viewCount);
+  expected.assign(fresh.begin(), fresh.begin() + 16);   // through the first view's beginning
+  expected.push_back("arena-stage: 6 view 0 refused pages 1728 us 0");
+  CHECK(sameLines("a view with no address", expected));
+  arena.release();
+  settled(g);
+  // The kext runs this very function with its console notes: its one backing is the template over them, and a line leaves
+  // through the driver's own note. Were that binding lost, a boot would print no line at all, which reads as a stall before
+  // step 1.
+  const std::string here = __FILE__;
+  const size_t slash = here.find_last_of('/');
+  const std::string kext = readText((slash == std::string::npos ? std::string(".") : here.substr(0, slash)) + "/../PianoVideo.cpp");
+  CHECK(!kext.empty() && occurrences(kext, "session::PageArena<KernelPageApi, KernelStageNotes> arena;") == 1 &&
+        occurrences(kext, "static void emit(const char *line) { note(\"%s\", line); }") == 1);
+}
 // The decoder reaches its session's arena one buffer at a time (VideoSession.h SessionArena::cpu). With a view per buffer and
 // no alias of the arena, the V4 transaction puts the AU and the sentinel where the scripted firmware reads them, and it asks
 // for Bitstream and RAW slots alone; a buffer without a view fails the session before a byte is written.
@@ -563,6 +718,7 @@ int main()
   refusals();
   cycles();
   placing();
+  stageNotes();
   sessionViews();
-  std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);
+  std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, each step of a fresh backing noted on the console in order, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);
 }
