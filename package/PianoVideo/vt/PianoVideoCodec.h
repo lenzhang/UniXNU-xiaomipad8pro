@@ -146,6 +146,17 @@ inline bool hevcWorkload(const Config &c, Rate &rate, bool highLevel) {
   rate.workload = uint64_t(frame) * 60;
   return true;
 }
+// Placement (VideoArena.h ArenaIova::placeLayout): a layout wider than session::kWideLayoutWidth may be placed as TWO runs, the
+// non-pixel buffers then the DPB/RAW pairs, each inside ONE IOVA range, together inside the window. So a wide layout is
+// admitted when its pixel run fits one range and its whole span fits the window; at 4096 wide and below it must fit one range
+// as before. A layout that can never be placed is refused here (software), never left to the arena refusal path, which
+// would hold the stream lease-pending for a release that cannot help it.
+inline uint64_t wideSlot(uint64_t bytes) { return ((bytes + 16383) & ~16383ull) + 16384; }
+template <class G> inline uint64_t widePixelRun(const G &g, unsigned n) { return uint64_t(n) * (wideSlot(g.dpb) + wideSlot(g.raw)); }
+inline bool layoutPlaceable(uint32_t width, uint64_t span, uint64_t pixelRun) {
+  if (width <= session::kWideLayoutWidth) return session::roundedArenaBytes(span) != 0;
+  return span && pixelRun && session::roundedSpanBytes(span) != 0 && session::roundedArenaBytes(pixelRun) != 0;
+}
 inline Admission avcHevcAdmission(const Config &c, bool wide, Rate &rate, bool hevcL61 = false) {
   const auto &s = c.s;
   const bool hevc = c.isHevc();
@@ -182,10 +193,20 @@ inline Admission avcHevcAdmission(const Config &c, bool wide, Rate &rate, bool h
     if (s.width > session::kWideHevcWidth || s.height > session::kWideHevcHeight ||
         s.codedWidth > session::kWideHevcWidth || s.codedHeight > session::kWideHevcCodedHeight) return Admission::Envelope;
     if (!hevcWorkload(c, rate, highLevel)) return Admission::Workload;
+    if (s.codedWidth > session::kWideLayoutWidth) {   // 8K: the pixel run must fit one IOVA range (Main10 8K does not)
+      session::HevcGeometry g;
+      if (!g.configure(s.codedWidth, s.codedHeight, c.depth) ||
+          !layoutPlaceable(s.codedWidth, 1, widePixelRun(g, session::HevcGeometry::MaxN))) return Admission::Envelope;
+    }
   } else {
     if (!avcWide(s)) return Admission::Envelope;
     const uint32_t maxMbs = 3888000;  // Vendor c2.qti.avc.decoder throughput in 16x16 macroblocks/s (2x 4K60).
     if (!rate.fitsWorkload(s.macroblocks(), maxMbs)) return Admission::Workload;
+    if (s.width > session::kWideLayoutWidth) {   // 8K: the pixel run must fit one IOVA range
+      session::AvcGeometry g;
+      if (!g.configure(s.width, (s.height + 31) & ~31u) ||
+          !layoutPlaceable(s.width, 1, widePixelRun(g, session::kWideAvcMaxN))) return Admission::Envelope;
+    }
   }
   return Admission::Wide;
 }
@@ -222,7 +243,9 @@ inline Admission vp9Admission(const vp9::Config &v, bool wide, Rate &rate) {
   const auto budget = vp9RateBudget(rate,w*h,limit.perSecond);
   if (!allowed(budget)) return budget;
   const uint64_t bytes = session::Vp9Geometry::arenaBytes(w,h,session::Vp9Geometry::MaxN);
-  return session::roundedArenaBytes(bytes) ? Admission::Wide : Admission::Envelope;
+  session::Vp9Geometry g;
+  const uint64_t pixel = g.configure(w,h,8) ? widePixelRun(g, session::Vp9Geometry::MaxN) : 0;
+  return layoutPlaceable(w, bytes, w > session::kWideLayoutWidth ? pixel : bytes) ? Admission::Wide : Admission::Envelope;
 }
 // Core load admission (Linux iris_drv.h, the mbpf/mbps vbounds the iris_get_mbpf style check reads): the core budgets the
 // macroblocks of one frame summed over the live sessions (MBPF) and that sum per second (MBPS). A frame's macroblocks are
@@ -260,7 +283,9 @@ inline bool nativeAdmitted(const Config &c, bool wide = false) {
     const uint32_t w = (c.av1.width + 31) & ~31u, h = (c.av1.height + 31) & ~31u;
     if (w > kAv1WideWidth || h > kAv1WideCodedHeight) return false;
     const uint64_t span = session::Av1Geometry::arenaBytes(w, h, session::Av1Geometry::MaxN);
-    return session::roundedArenaBytes(span) != 0;
+    session::Av1Geometry g;
+    const uint64_t pixel = g.configure(w, h, 8) ? widePixelRun(g, session::Av1Geometry::MaxN) : 0;
+    return layoutPlaceable(w, span, w > session::kWideLayoutWidth ? pixel : span);
   }
   Rate rate;
   if (c.isVp9()) return allowed(vp9Admission(c.vp9,wide,rate));

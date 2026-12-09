@@ -270,6 +270,18 @@ void levels() {
     CHECK(codec::sessionMbpf(k60) == 129600 && codec::sessionMbps(k60) == 7776000 && codec::sessionMbps(k30) == 3888000);
     CHECK(codec::sessionMbps(uhd60) == 1944000 && codec::sessionMbps(aerial) == 972000);
     CHECK(codec::nativeAdmitted(k60, true) && codec::nativeAdmitted(k30, true) && codec::nativeAdmitted(uhd60, true));
+    // Two-run placement: an 8-bit 8K HEVC pixel run fits one IOVA range; a Main10 one does not, so it is refused here
+    // (software) instead of being admitted into an arena refusal that no release can cure.
+    const hevcfixture::Fixture f10(10, true, Width, Height, 180, 0, 2, &rate30);
+    codec::Config k10;
+    CHECK(codec::parseHevc(f10.hvcc.data(), uint32_t(f10.hvcc.size()), k10) && k10.depth == 10);
+    k10.hevcHighLevel = true;
+    CHECK(!codec::nativeAdmitted(k10, true));
+    session::HevcGeometry g8, g10;
+    CHECK(g8.configure(Width, 4352, 8) && g10.configure(Width, 4352, 10));
+    CHECK(session::roundedArenaBytes(codec::widePixelRun(g8, session::HevcGeometry::MaxN)) != 0 &&
+          session::roundedArenaBytes(codec::widePixelRun(g10, session::HevcGeometry::MaxN)) == 0);
+    CHECK(codec::layoutPlaceable(3840, 1, 0) && !codec::layoutPlaceable(Width, 1, 0));   // 4K: one range as before
     CHECK(fits({&k60}) && !fits({&k60, &uhd60}));   // 8K60 takes the whole budget: any co-session is refused
     CHECK(fits({&k30, &aerial}));                   // 8K30 takes half of it
     CHECK(!fits({&k60, &k30}) && fits({&k30, &k30}) && fits({&k30, &aerial, &aerial}));
@@ -333,14 +345,18 @@ void av1Record() {
     CHECK(!parses(bad));                                   // the reserved OBU bit
     const uint8_t five[] = {0x81, 0x08, 0x0c, 0x00, 0x00};
     CHECK(!parses(record(five, sizeof five)));             // one tail byte is never a header plus a size
-    // The 8K record through dsta: the av1C is accepted; what then answers is the arena test (VideoArena.h).
-    const bool arenaFits = session::roundedArenaBytes(session::Av1Geometry::arenaBytes(Width, CodedHeight, session::Av1Geometry::MaxN)) != 0;
-    std::printf("  av1 8K layout arena %s one IOVA range\n", arenaFits ? "fits" : "exceeds");
+    // The 8K record through dsta: the av1C is accepted, and the layout is placed as two runs (VideoArena.h placeLayout):
+    // it exceeds one IOVA range, its pixel run fits one, its span fits the window.
+    const uint64_t span = session::Av1Geometry::arenaBytes(Width, CodedHeight, session::Av1Geometry::MaxN);
+    session::Av1Geometry g;
+    CHECK(g.configure(Width, CodedHeight, 8));
+    CHECK(session::roundedArenaBytes(span) == 0 && session::roundedSpanBytes(span) != 0 &&
+          session::roundedArenaBytes(codec::widePixelRun(g, session::Av1Geometry::MaxN)) != 0);
     vtcontract::FormatReport report;
     codec::Config config;
     const auto av1 = formatMessage(cc("av01"), Width, Height, kAv1C8K, sizeof kAv1C8K);
-    CHECK(ask(av1, report, config, true, false, false) == arenaFits);
-    CHECK(!std::strcmp(report.decision, arenaFits ? "accept" : "av1-native-envelope") && config.av1.level == 16);
+    CHECK(ask(av1, report, config, true, false, false));
+    CHECK(!std::strcmp(report.decision, "accept") && config.av1.level == 16);
   });
 }
 } // namespace
