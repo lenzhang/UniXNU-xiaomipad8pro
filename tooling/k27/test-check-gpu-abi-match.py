@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Host test of check-gpu-abi-match.py: the synthetic pairs (a v3 pair passes; the KG-d1 shape, a v3 KC on a v2 Turnip, is refused; a
-missing bridge runtime, a disagreeing marker, a v2 KC on a v3 Turnip and a disagreeing header are refused; an unreadable dylib is
-reported as such), and the header of this checkout (NativeAdrenoAbiVersion equals its marker, one definition of each). Minimal fixtures
-from the real r5u9z KC and installed c462 NAM pin the known-good v3 pair without a purgeable bridge export; a v2-only bridge must still
-be refused. With GPU_ABI_LEGACY_KC and GPU_ABI_LEGACY_NAM set (a v3 KC and a v2 NativeAdrenoMetal.bundle, e.g. the KG-d1 pair) the real
-legacy pair is checked too and must be refused."""
+missing optional bridge runtime uses the Metal fallback, while a disagreeing marker, a v2-only bridge, a v2 KC on a v3 Turnip and a
+disagreeing header are refused; an unreadable dylib is reported as such), and the header of this checkout (NativeAdrenoAbiVersion equals
+its marker, one definition of each). Minimal fixtures from the real r5u9z KC and installed c462 NAM pin the known-good v3 pair without a
+purgeable bridge export. With GPU_ABI_LEGACY_KC and GPU_ABI_LEGACY_NAM set (a v3 KC and a v2 NativeAdrenoMetal.bundle, e.g. the KG-d1
+pair) the real legacy pair is checked too and must be refused."""
 import importlib.util
 import os
 import sys

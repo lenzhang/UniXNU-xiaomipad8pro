@@ -12,10 +12,11 @@ What it reads
            NativeAdrenoMemory.cpp), else 2.
   Turnip   libvulkan_freedreno.dylib: the version(s) its dw_open_connection accepts, read from the code (an arm64 `cmp w8,#N` followed
            by `ccmp w0,#0,#0,ne`: the Query reply's abi_version test), and the marker when present (the two must agree).
-  bridge   NativeAdrenoMetal (the plugin executable): the exported `_nmb_piano_purgeable_abi_N` symbol of the v3 Metal runtime
-           (build-metal-bridge.py --piano-purgeable). A v3 Turnip needs it; a v2 one has none. --allow-old-bridge: a v3 KC and Turnip
-           with a plugin executable that has no v3 runtime is reported (no setPurgeableState reaches the kernel) instead of refused:
-           the minimal-delta bundle that keeps the installed executable and replaces only the Turnip KMD.
+  bridge   NativeAdrenoMetal (the plugin executable): the optional exported `_nmb_piano_purgeable_abi_N` symbol of the native Metal
+           purgeable runtime (build-metal-bridge.py --piano-purgeable). The kernel/Turnip handshake does not involve this symbol:
+           NativeAdrenoUserClient::query returns the ABI version and Turnip's dw_open_connection compares it. Without the export the
+           Metal runtime keeps its existing purgeable fallback; an export for another ABI is a real mismatch. --allow-old-bridge remains
+           accepted for command-line compatibility but no longer changes the verdict.
   header   --header: NativeAdrenoABI.h's NativeAdrenoAbiVersion enum against its marker string (the source of truth of both).
 
 usage: check-gpu-abi-match.py --kc KC.bin --nam NativeAdrenoMetal.bundle [--header NativeAdrenoABI.h] [--allow-old-bridge] [--quiet]
@@ -117,13 +118,14 @@ def check(kc, dylib, exe=None, header=None, log=None, allow_old_bridge=False):
     if exe:
         runtimes = bridge_runtime(exe)
         log(f'bridge {exe}: exports purgeable runtime {["_nmb_piano_purgeable_abi_%d" % r for r in runtimes] or "none"}')
-        if kc_v >= 3 and kc_v not in runtimes and allow_old_bridge:
-            log(f'WARNING: {exe} has no _nmb_piano_purgeable_abi_{kc_v} runtime (allowed): no setPurgeableState reaches the kernel; the Turnip KMD alone speaks v{kc_v}')
-        elif kc_v >= 3 and kc_v not in runtimes:
-            raise Refused(f'A830 ABI MISMATCH: ABI v{kc_v} needs the bridge runtime _nmb_piano_purgeable_abi_{kc_v} in {exe} '
-                          f'(build-metal-bridge.py --piano-purgeable); it has {runtimes or "none"}')
-        if kc_v < 3 and runtimes:
-            raise Refused(f'A830 ABI MISMATCH: {exe} carries the v{runtimes} bridge runtime but the KC answers v{kc_v}')
+        # The user-client Query handshake is only between the KC and Turnip. The bridge export opts into native Metal
+        # purgeable forwarding (vkPianoSetMemoryPurgeable); without it the Metal runtime uses its existing attribute fallback.
+        if kc_v >= 3 and not runtimes:
+            log(f'NOTE: {exe} has no native Metal purgeable runtime; the KC/Turnip ABI still matches and the Metal fallback stays in use')
+        if runtimes and kc_v not in runtimes:
+            raise Refused(f'A830 ABI MISMATCH: the KC and Turnip speak ABI v{kc_v}, but {exe} exports only purgeable runtime '
+                          f'{runtimes} (_nmb_piano_purgeable_abi_N). Remove the stale runtime or rebuild it for v{kc_v}; '
+                          'a bridge with no purgeable runtime is valid and uses the Metal fallback.')
     return kc_v
 
 
@@ -178,8 +180,11 @@ def self_test(legacy_kc=None, legacy_nam=None):
         kc, dylib, exe = synthetic(tmp, kc_marker=None, dylib_imm=2)
         expect('unmarked v2 KC vs a v2 Turnip', 'PASS', lambda: check(kc, dylib, exe))
         kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, bridge=None)
-        expect('v3 pair without the bridge runtime', 'REFUSE', lambda: check(kc, dylib, exe))
-        expect('v3 pair without the bridge runtime, --allow-old-bridge', 'PASS', lambda: check(kc, dylib, exe, allow_old_bridge=True))
+        expect('v3 pair without the optional bridge runtime', 'PASS', lambda: check(kc, dylib, exe))
+        expect('v3 pair without the bridge runtime, legacy --allow-old-bridge', 'PASS',
+               lambda: check(kc, dylib, exe, allow_old_bridge=True))
+        kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, bridge=2)
+        expect('v3 pair with a v2-only bridge runtime', 'REFUSE', lambda: check(kc, dylib, exe))
         kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, dylib_marker=2, bridge=3)
         expect('Turnip marker disagrees with its code', 'REFUSE', lambda: check(kc, dylib, exe))
         kc, dylib, exe = synthetic(tmp, kc_marker=2, dylib_imm=3, bridge=3)
