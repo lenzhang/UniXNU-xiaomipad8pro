@@ -35,7 +35,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     struct tu_device *dev;
     /* 0013: the last BOs finished (struct, kernel handle, size), to name a submit entry whose BO was cleared under it. */
     struct darwin_finished_bo { const struct tu_bo *bo; uint64_t handle, size; } finished[64];
-@@ -691,22 +694,22 @@
+@@ -702,22 +705,22 @@
     mtx_unlock(&dev->vma_mutex);
  }
 
@@ -62,7 +62,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     *token = 0;
     return VK_SUCCESS;
  }
-@@ -726,12 +729,13 @@
+@@ -737,12 +740,13 @@
     return kr;
  }
 
@@ -79,7 +79,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     if (result != VK_SUCCESS)
        return result;
     NativeAdrenoAbiBoFree release = {.handle = handle};
-@@ -739,7 +743,7 @@
+@@ -750,7 +754,7 @@
     if (kr == kIOReturnBusy)
        return VK_NOT_READY;
     if (kr != KERN_SUCCESS)
@@ -88,7 +88,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     darwin_free_iova(dev, iova, size);
     return VK_SUCCESS;
  }
-@@ -823,15 +827,58 @@
+@@ -834,15 +838,61 @@
  darwin_cache_evict(struct tu_device *dev, struct darwin_retire_state *retire, unsigned at)
  {
     struct darwin_cached_bo *e = &retire->cache[at];
@@ -133,6 +133,9 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
 +   }
 +   assert(at < retire->cache_count);
 +   if (result == VK_NOT_READY) {
++      /* darwin_release_native may have dropped the CPU lease before BoFree answered busy: keep what it left. */
++      retire->cache[at].mapping = e.mapping;
++      retire->cache[at].token = e.token;
 +      retire->cache[at].evicting = false;
 +      retire->cache[at].stamp = ++retire->cache_stamp;
 +      retire->cache_bytes += e.size;
@@ -149,7 +152,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
  }
 
  /* The most bytes the cache keeps (TU_DARWIN_BO_CACHE_MB, 96 by default; 0: no limit, as before): past it the least recently cached BOs
-@@ -854,6 +901,8 @@
+@@ -865,6 +915,8 @@
  static bool
  darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, struct darwin_retired_bo *bo)
  {
@@ -158,7 +161,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     if (retire->cache_count == retire->cache_capacity) {
        const unsigned capacity = retire->cache_capacity ? retire->cache_capacity * 2 : 64;
        struct darwin_cached_bo *cache = (struct darwin_cached_bo *)realloc(retire->cache, capacity * sizeof(*cache));
-@@ -867,8 +916,12 @@
+@@ -878,8 +930,12 @@
     if (bo->size > (darwin_small(bo->size) ? darwin_cache_small_budget() : darwin_cache_budget()))
        return false;
     if (tu_darwin_purgeable_available()) {
@@ -172,7 +175,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
        uint32_t previous;
        // A busy connection defers or frees the BO through the regular retirement path.
        if (darwin_bo_purgeable(bo->handle, NativeAdrenoPurgeableVolatile, &previous) != KERN_SUCCESS)
-@@ -889,7 +942,7 @@
+@@ -900,7 +956,7 @@
        int oldest = -1;
        for (unsigned i = 0; i < retire->cache_count; ++i) {
           const struct darwin_cached_bo *e = &retire->cache[i];
@@ -181,7 +184,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
               (oldest < 0 || e->stamp < retire->cache[oldest].stamp))
              oldest = (int)i;
        }
-@@ -958,8 +1011,12 @@
+@@ -969,8 +1025,12 @@
           if (retire->cs_reserve[i].stamp < retire->cs_reserve[oldest].stamp)
              oldest = i;
        struct darwin_cached_bo *e = &retire->cs_reserve[oldest];
@@ -195,7 +198,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
        retire->cs_bytes -= e->size;
        *e = retire->cs_reserve[--retire->cs_count];
        ++retire->cs_stats.evictions;
-@@ -994,8 +1051,12 @@
+@@ -1005,8 +1065,12 @@
  {
     for (unsigned i = retire->cs_count; i-- > 0;) {
        struct darwin_cached_bo *e = &retire->cs_reserve[i];
@@ -209,7 +212,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
        retire->cs_bytes -= e->size;
        *e = retire->cs_reserve[--retire->cs_count];
        ++retire->cs_stats.drained;
-@@ -1030,10 +1091,13 @@
+@@ -1041,10 +1105,13 @@
            (unsigned long long)st->reclaims_asked, retire->count);
  }
 
@@ -225,7 +228,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     ++retire->cache_stats.lookups;
     const bool small = darwin_small(size);
     if (small)
-@@ -1041,11 +1105,18 @@
+@@ -1052,11 +1119,18 @@
     int best = -1;
     for (unsigned i = 0; i < retire->cache_count; ++i) {
        const struct darwin_cached_bo *e = &retire->cache[i];
@@ -249,7 +252,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     }
     if (best >= 0 && tu_darwin_purgeable_available()) {
        uint32_t previous;
-@@ -1071,13 +1142,35 @@
+@@ -1082,13 +1156,35 @@
     return best >= 0;
  }
 
@@ -288,7 +291,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     if (any)
        ++retire->cache_stats.flushes;
     return any;
-@@ -1106,7 +1199,11 @@
+@@ -1117,7 +1213,11 @@
     return age;
  }
 
@@ -301,7 +304,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
  static void
  darwin_cache_age(struct tu_device *dev, struct darwin_retire_state *retire)
  {
-@@ -1114,10 +1211,30 @@
+@@ -1125,10 +1225,30 @@
     if (!age || !retire->cache_count)
        return;
     const uint64_t now = os_time_get_nano();
@@ -336,7 +339,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     }
  }
 
-@@ -1253,11 +1370,14 @@
+@@ -1264,11 +1384,14 @@
        if (ready && !(bo->cacheable && (darwin_cs_put(dev, retire, bo) || darwin_cache_put(dev, retire, bo)))) {
           if (retire->failure != VK_SUCCESS)
              return retire->failure;
@@ -354,7 +357,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
        }
        if (ready) {
           ++retire->reaped;
-@@ -1281,7 +1401,8 @@
+@@ -1292,7 +1415,8 @@
     VkResult result = darwin_reap_locked(dev, retire);
     if (result == VK_SUCCESS) {
        darwin_cache_trim(dev, retire);
@@ -364,7 +367,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
        if (retire->cs_count && !darwin_cs_enabled())
           darwin_cs_drain(dev, retire);   /* 0014: switched off: the old path exactly */
        darwin_cs_report(retire);
-@@ -1349,11 +1470,13 @@
+@@ -1360,11 +1484,13 @@
     const uint64_t before_va = retire->va.used;
     mtx_unlock(&dev->vma_mutex);
     const uint64_t before_heap = p_atomic_read(&dev->physical_device->heap.used);
@@ -379,7 +382,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     mtx_unlock(&dev->vma_mutex);
     if (collected != VK_SUCCESS)
        retire->failure = collected;
-@@ -1763,15 +1886,17 @@
+@@ -1774,15 +1900,17 @@
           if (darwin_cs_get(retire, alloc_size, &hit)) {
              reused = true;
              ++retire->cs_stats.reserve_hits;

@@ -269,6 +269,11 @@ class TurnipContracts(unittest.TestCase):
         self.assertIn("retire->cache[at].evicting = false;", unlocked)
         self.assertNotIn("realloc(", unlocked)
         self.assertNotIn("cannot grow", unlocked)
+        # darwin_release_native drops the CPU lease before BoFree: a busy BO's restored slot must take the
+        # mapping/token it left (a stale mapping is a CPU view the kernel already unmapped).
+        busy = unlocked[unlocked.index("if (result == VK_NOT_READY)"):unlocked.index("} else {")]
+        self.assertIn("retire->cache[at].mapping = e.mapping;", busy)
+        self.assertIn("retire->cache[at].token = e.token;", busy)
         self.assertIn("!e->evicting && e->stamp <= cutoff", backend)
 
     def test_pressure_flush_refuses_cache_refill(self):
