@@ -9,17 +9,18 @@
 +mod stitching_tests;
 --- /dev/null
 +++ b/crates/metal2vulkan-air/src/canon/link/stitching_tests.rs
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,283 @@
 +//! Linkage-signature gates: stitched modules are closed; linked-constants modules stay refused.
 +
 +use std::collections::BTreeMap;
 +
 +use super::*;
 +use crate::abi::{
-+    CompileOptions, LinkageSignature, LinkageSignatureKind, ModuleLimits, VisibleFunction,
-+    VisibleFunctionRef, VisibleSymbol, VisibleTarget,
++    CompileOptions, EntryPoint, LinkageSignature, LinkageSignatureKind, ModuleLimits, Stage,
++    VisibleFunction, VisibleFunctionRef, VisibleSymbol, VisibleTarget,
 +};
 +use crate::budget::Budget;
++use crate::canon::{specialize_linked, Entry, SpecRequest};
 +use crate::ir::build::{FunctionBuilder, ModuleBuilder};
 +use crate::ir::{Call, FastMath, TailKind, Value};
 +
@@ -45,14 +46,13 @@
 +    }
 +}
 +
-+/// A closed module exporting visible function `f(x) = x`, marked with the signature `kind`.
++/// A closed module exporting visible function `custom_fn()`, marked with the signature `kind`.
 +fn linked_code(kind: LinkageSignatureKind) -> LinkedCode {
 +    let mut m = ModuleBuilder::new();
-+    let i32t = m.int(32);
-+    let fty = m.fn_ty(i32t, &[i32t]);
-+    let mut f = m.define("f", fty);
-+    let x = f.arg(0);
-+    f.ret(Some(x));
++    let void = m.void();
++    let fty = m.fn_ty(void, &[]);
++    let mut f = m.define("custom_fn", fty);
++    f.ret(None);
 +    let func = f.finish();
 +    let module = m.finish().unwrap();
 +    let mut abi = abi();
@@ -61,7 +61,7 @@
 +        params: Vec::new(),
 +        outputs: Vec::new(),
 +        stitching: None,
-+        name: DiagName::new("f"),
++        name: DiagName::new("custom_fn"),
 +    }];
 +    abi.linkage_signature = Some(LinkageSignature { kind, operands: 0 });
 +    LinkedCode { module, abi }
@@ -69,8 +69,8 @@
 +
 +fn linked_name() -> LinkedName {
 +    LinkedName {
-+        name: b"f".as_slice().into(),
-+        symbol: b"f".as_slice().into(),
++        name: b"custom_fn".as_slice().into(),
++        symbol: b"custom_fn".as_slice().into(),
 +        constants: Ok(BTreeMap::new()),
 +        handle: None,
 +    }
@@ -97,35 +97,53 @@
 +    let mut m = meter();
 +    let mut held = 0;
 +    let mut libraries = Libraries::new(links, &mut m, &mut held)?;
-+    libraries.search(b"f", layout, &mut m, &mut held)
++    libraries.search(b"custom_fn", layout, &mut m, &mut held)
 +}
 +
-+/// A kernel calling the visible-function reference stub of `f`.
-+fn client() -> (ModuleParts, AirAbi, FuncId) {
++/// `custom_effect_fragment()` calling `custom_fn()`, through its reference stub when `reference`.
++fn client(reference: bool) -> (Module, AirAbi, FuncId) {
 +    let mut m = ModuleBuilder::new();
-+    let i32t = m.int(32);
-+    let fty = m.fn_ty(i32t, &[i32t]);
-+    let stub = m.declare("f.MTL_VISIBLE_FN_REF", fty);
-+    let mut k = m.define("k", fty);
-+    let x = k.arg(0);
-+    let value = call(&mut k, i32t, stub, x);
-+    k.ret(Some(value));
-+    k.finish();
++    let void = m.void();
++    let fty = m.fn_ty(void, &[]);
++    let name = if reference {
++        "custom_fn.MTL_VISIBLE_FN_REF"
++    } else {
++        "custom_fn"
++    };
++    let stub = m.declare(name, fty);
++    let mut k = m.define("custom_effect_fragment", fty);
++    call(&mut k, void, stub, &[]);
++    k.ret(None);
++    let func = k.finish();
 +    let module = m.finish().unwrap();
 +    let mut abi = abi();
-+    abi.visible_function_refs = vec![VisibleFunctionRef {
-+        target: VisibleTarget::Function(stub),
-+        symbol: VisibleSymbol(b"f".as_slice().into()),
++    abi.entries = vec![EntryPoint {
++        func,
++        stage: Stage::Kernel {
++            max_total_threads: None,
++        },
++        params: Vec::new(),
++        outputs: Vec::new(),
++        name: DiagName::new("custom_effect_fragment"),
++        user_annotation: None,
 +    }];
-+    (module.into_parts(), abi, stub)
++    abi.visible_function_refs = if reference {
++        vec![VisibleFunctionRef {
++            target: VisibleTarget::Function(stub),
++            symbol: VisibleSymbol(b"custom_fn".as_slice().into()),
++        }]
++    } else {
++        Vec::new()
++    };
++    (module, abi, stub)
 +}
 +
-+fn call(f: &mut FunctionBuilder<'_>, ty: TypeId, callee: FuncId, arg: Value) -> Value {
++fn call(f: &mut FunctionBuilder<'_>, ty: TypeId, callee: FuncId, args: &[Value]) -> Value {
 +    f.push(
 +        ty,
 +        InstKind::Call(Box::new(Call {
 +            callee: Callee::Direct(callee),
-+            args: vec![arg].into(),
++            args: args.into(),
 +            fmf: FastMath::NONE,
 +            tail: TailKind::None,
 +            attrs: None,
@@ -134,17 +152,50 @@
 +    )
 +}
 +
++fn request() -> SpecRequest {
++    SpecRequest {
++        call_stack_depth: 1,
++        entry: "custom_effect_fragment".into(),
++        constants: BTreeMap::new(),
++    }
++}
++
++fn specialize_client(linked: &[LinkedModule], reference: bool) -> Result<Entry, Error> {
++    let (module, abi, _) = client(reference);
++    specialize_linked(module, &abi, &request(), linked, &mut meter())
++}
++
++fn assert_call_refusal(u: &Unsupported, reason: &'static str) {
++    assert_eq!(u.feature, Feature::Linking, "{u}");
++    assert_eq!(u.symbol, Some(DiagName::new("custom_fn")), "{u}");
++    assert_eq!(
++        u.location,
++        Some(Location::function(
++            DiagName::new("custom_effect_fragment"),
++            Some(0),
++            Some(0),
++        )),
++        "{u}"
++    );
++    assert_eq!(u.reason, Some(reason), "{u:?}");
++    assert!(
++        format!("{u:?}").contains(&format!("reason: Some(\"{reason}\")")),
++        "{u:?}"
++    );
++    assert!(format!("{u}").contains(&format!("reason: {reason}")), "{u}");
++}
++
 +fn assert_air_signature(error: Error) {
 +    let u = match error {
 +        Error::Unsupported(u) => u,
 +        other => panic!("expected Unsupported, got {other:?}"),
 +    };
 +    assert_eq!(u.feature, Feature::Linking, "{u}");
-+    assert_eq!(u.symbol, Some(DiagName::new("f")), "{u}");
++    assert_eq!(u.symbol, Some(DiagName::new("custom_fn")), "{u}");
 +    assert_eq!(
 +        u.location,
 +        Some(Location::metadata(
-+            Some(DiagName::new("f")),
++            Some(DiagName::new("custom_fn")),
 +            None,
 +            Some("air.signature"),
 +        )),
@@ -177,13 +228,50 @@
 +        code: Ok(code),
 +    }];
 +    let dynamic = DynamicLinks::default();
-+    let (parts, abi, stub) = client();
-+    let (parts, stubs, _, _) = link(parts, &abi, (&linked, &dynamic), false, &mut meter()).unwrap();
++    let (module, abi, stub) = client(true);
++    let (parts, stubs, _, _) = link(
++        module.into_parts(),
++        &abi,
++        (&linked, &dynamic),
++        false,
++        &mut meter(),
++    )
++    .unwrap();
 +    let def = match stubs.get(stub) {
 +        Some(Stub::Resolved(def)) => *def,
 +        other => panic!("stitched function not statically linked: {other:?}"),
 +    };
 +    assert!(parts.funcs.get(def).is_some_and(|f| f.body.is_some()));
++}
++
++/// A present stitched `custom_fn` links after the signature gate fix. Before it, the surviving
++/// call reports the `Stub::Refused` plan error, with `air.signature` retained at the call site.
++#[test]
++fn stitching_modules_specialize_call_distinguishes_plan_refusal() {
++    let linked = [LinkedModule {
++        functions: vec![linked_name()],
++        code: Ok(linked_code(LinkageSignatureKind::StitchingModules)),
++    }];
++    match specialize_client(&linked, true) {
++        Ok(_) => {}
++        Err(Error::Unsupported(u)) => {
++            assert_call_refusal(&u, "air.signature");
++            panic!("Stub::Refused kept the stitched custom_fn unlinked: {u:?}");
++        }
++        Err(other) => panic!("unexpected stitched-call error: {other:?}"),
++    }
++}
++
++/// Without a visible-function reference or any linked `custom_fn`, post-check takes the
++/// `stub=None` branch. Its reason remains distinct after stitched modules become linkable.
++#[test]
++fn absent_custom_fn_distinguishes_not_found_refusal() {
++    let error = specialize_client(&[], false).unwrap_err();
++    let u = match error {
++        Error::Unsupported(u) => u,
++        other => panic!("expected Unsupported, got {other:?}"),
++    };
++    assert_call_refusal(&u, "link.not_found");
 +}
 +
 +#[test]
