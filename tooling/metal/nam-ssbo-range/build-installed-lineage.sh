@@ -6,7 +6,8 @@
 # LINEAGE_TREE is the translator tree the installed NativeAdrenoMetal (sha256 5b611f03...) was built from (tree digest
 # 3918bba5...); it is read, never written. A copy of it in WORK_DIR/translator takes
 # source/bridge-inputs/patches/render-icb-a830-bound-replay-installed.patch and then
-# source/bridge-inputs/patches/kept-token-mutex-drop-installed.patch (each applied with -F 0), the bridge is built by
+# source/bridge-inputs/patches/kept-token-mutex-drop-installed.patch and the three gl-frontend-abi-*-installed.patch
+# files (the AIR shapes Apple's OpenGL front end writes; each applied with -F 0), the bridge is built by
 # the recipe of build-final7.sh (the one build-final8d.sh ends in) over a scratch copy of bridge-manifest.json whose
 # translator entry names the copy, and source/relink-plugin.sh links the frontend series beside it. Nothing is written
 # into this tree. The result is WORK_DIR/build/{NativeAdrenoMetal,nam-gl-compiler,libnative_metal_bridge.a,SHA256SUMS}.
@@ -25,7 +26,10 @@ tree=$(cd "${1:?usage: build-installed-lineage.sh LINEAGE_TREE WORK_DIR}" && pwd
 mkdir -p "${2:?usage: build-installed-lineage.sh LINEAGE_TREE WORK_DIR}"
 work=$(cd "$2" && pwd)
 patches=("$scope/source/bridge-inputs/patches/render-icb-a830-bound-replay-installed.patch"
-         "$scope/source/bridge-inputs/patches/kept-token-mutex-drop-installed.patch")
+         "$scope/source/bridge-inputs/patches/kept-token-mutex-drop-installed.patch"
+         "$scope/source/bridge-inputs/patches/gl-frontend-abi-module-installed.patch"
+         "$scope/source/bridge-inputs/patches/gl-frontend-abi-flat-installed.patch"
+         "$scope/source/bridge-inputs/patches/gl-frontend-abi-tests-installed.patch")
 helper=$repo/tooling/kernel/build-kernel.py
 file=crates/metal2vulkan-runtime/src/render/executions.rs
 [ -f "$tree/$file" ] || { echo "not a translator tree: $tree" >&2; exit 1; }
