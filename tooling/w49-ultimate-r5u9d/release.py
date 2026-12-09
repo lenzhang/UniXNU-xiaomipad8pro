@@ -181,7 +181,7 @@ TURNIP_OLD_SHA = "48f8939fe1ac9fb8d76e814af991c8f7081c0786ab9b10ad1465f33a999770
 # tooling/metal/nam-ssbo-range/host/glcoreir/test-glcoreir-host.sh (Xcode 27.2); the dp2 download does not match this
 # row, so stage the kit from R5U_ASSET_DIR until a release carries it.
 GPU_ASSETS = {
-    "NativeAdrenoMetal": ("fd3d278adae96e4eae8fab68341a6aac47ddbbd753730eea0e84749f3c7dfee9", "5783e96b5cb2142725828b5f715f2d7ad010dab6"),
+    "NativeAdrenoMetal": ("27b3225aa640b7f97752645bf1b616b37afc7714bccaf6bef908aad3305659d7", "3a7a771909ece111d9254fda2bc7402b4201c659"),
     "nam-gl-compiler": ("edb5602a6c2e94a44a7e7602b6795b319088b2d379a361a02086bcbf790e1d8c", "bd2195c634646437353323eaf605f6c261535e5f"),
     "libvulkan_freedreno.dylib": (TURNIP_SHA, TURNIP_CDHASH),
 }
