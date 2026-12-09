@@ -259,7 +259,7 @@ mode = "0644"
 
 [[unit]]
 name = "piano-spotlight-index"
-about = "Spotlight indexing on by default (docs/userland.md section 6c): once per boot launchctl enable clears the VM-era seed's disable of com.apple.metadata.mds, .index and .scan and loads them, then mdutil -i on for / and /System/Volumes/Data where indexing is off; on battery and while piano-battery-saver's pause is in force the volume flags stay with the saver and a still-off volume is recorded in spotlight-index/init.deferred, which the next AC run finishes (the saver can also initialize Data on external power); kill switch spotlight-index/off"
+about = "the image's undo for Spotlight (docs/userland.md section 6c): once per boot launchctl enable clears the VM-era seed's disable of com.apple.metadata.mds, .index and .scan and loads them; the unit runs no mdutil -i (a volume's indexing flag is macOS's and the owner's; defaults audit A20) and becomes a one-shot migration once the seed stops disabling the indexers (B1); kill switch spotlight-index/off"
 default_on = true
 
 [[unit.file]]
