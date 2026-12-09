@@ -1012,6 +1012,41 @@ page and a page of video@9c300000 is not. The bank's output size is checked agai
 not a constant. The 684 MiB 4K reservation (`piano-video-4k=1`) is all VM pages behind one copyback CPU alias; WP4 makes the arena
 per session.
 
+**The arena's kernel VA (2026-12-09).** A session's arena was an `IOBufferMemoryDescriptor`, which is itself a kernel mapping of
+the whole arena, plus a second whole-arena copyback mapping over the same pages. Both landed in `kmem_data_shared_range`
+(2664.9 MiB on pad1), 1368 MiB of it for the aerial's 684 MiB 4K Main10 layout, so the third concurrent 4K arena was
+`KERN_NO_SPACE` while RAM still had room (REA-ledger1's gate B). An arena is now its pages alone, as Linux iris allocates every
+firmware-owned buffer (`DMA_ATTR_NO_KERNEL_MAPPING`, `iris_buffer.c iris_create_internal_buffer`). `VideoArena.h` `PageArena`
+takes them from XNU's page-list entry (`vm_page_alloc_list`; KMA_ZERO zeroes each page), wires them one by one, publishes their
+PA list (what the SMMU tables, `pa-runs` and the direct retarget always read), cleans each page to the Point of Coherence
+(`flush_dcache64`) and describes them with one physical `IOMemoryDescriptor`. The arena takes no kernel VA. The only kernel
+mappings are one view per CPU-touched buffer: both Bitstream slots always, and every RAW slot of a session that copies its
+pictures out; a direct-output session takes the view of its arena RAW slot only when a picture without a destination is first
+copied out of it. PERSIST, the DPB and the scratch buffers are never mapped (the firmware reaches them through the SMMU alone).
+A parked arena is zeroed and cleaned again for its next session. At the release the views go first, then the descriptor, then
+every page. Buffer counts, the layouts and the two-range IOVA placement are unchanged. Host: `tests/arena_pages_host.cpp` (a
+counting double of the kernel's primitives).
+
+One line per arena says what the session holds of the kernel's range:
+`session arena allocated|reused bytes N pages P pa-runs R alloc-us U kernel-va-bytes K views V`. A direct 4K
+AVC/HEVC/AV1 session holds 13.5 MiB (27 MiB VP9, 25.5 MiB above 4096 wide, both Bitstream slots); a 4K Main10 session that
+copies out holds 252.5 MiB (its ten RAW slots beside them).
+
+Tablet read-back for this change. None of it has run on a pad: the branch is held until r5u9x's 8K run shows
+`allocation refused`.
+
+- `machdep.piano_mem` Active still rises by the arena's bytes at a session open (wired pages now, not the kernel heap), and
+  `kmem_data_shared_range` (`kmem_lines`) no longer grows by the arena there.
+- Three concurrent 4K arenas allocate in one boot: three `session arena allocated` lines and no `session arena allocation refused`
+  after them.
+- `V4 mapping arena ... full-walk PASS` on every session, and `V9j3 native first-input` on every started session with no
+  `first-error stage 30`.
+- Proposed regress row `video-arena-kva`, *kmem shared range use per live session <= 32 MiB*. With the aerial (direct 4K
+  Main10) playing on pad1, `sudo dmesg | grep -a "session arena a"` gives every arena's `kernel-va-bytes` <= 33554432 with
+  `views 2`. A session that copies out (VP9 or AV1, or `machdep.piano_video_direct=0`) is judged by the same line instead:
+  `kernel-va-bytes` is twice its Bitstream slot plus its RAW slots times its picture bytes. The row is a proposal for the
+  tablet gate; no tooling grades it yet.
+
 ### 18. E1 bounded native H.264 encode self-test
 
 E1 exercises the native Iris encoder once with synthetic frames. It requires one literal

@@ -64,7 +64,7 @@ batched tablet test list with its expected lines and the risks: `docs/drivers/vi
 | `VideoFirmware.h` | portable: V2's pin, the image's place in the carveout, PAS 9 + MP_VIDEO_VAR under the secure-call lock, PAS shutdown |
 | `VideoSmmu.h` | portable: V3's SMMU plan, our table for the UC region, the bank and routes, the teardown |
 | `VideoHfi.h` | portable: V3's queue table and queues, HFI gen2 packets and answers, the boot words |
-| `VideoSession.h`, `VideoGeometry.h`, `VideoBuffers.h`, `VideoArena.h` | bounded AVC/HEVC session, codec-specific sizes, guarded arenas and same-bank tables |
+| `VideoSession.h`, `VideoGeometry.h`, `VideoBuffers.h`, `VideoArena.h` | bounded AVC/HEVC session, codec-specific sizes, guarded arenas and same-bank tables; a session arena on the page-list API (no whole-arena kernel mapping, one kernel view per CPU-touched buffer) |
 | `VideoFixture.h` | own generated SPS/PPS/IDR; reproduction, SPS inspection and software golden verification in `tests/fixture_host.py` |
 | `tests/session_host.cpp` | asynchronous scripted peer, counts 1/4/7/64, reordered replies, checksum and failure injection (host evidence only) |
 | `VideoBringup.h` | portable: levels 2-6 as one sequence (V1, V2, V3, the idle collapse, resume, unload, failures) |
