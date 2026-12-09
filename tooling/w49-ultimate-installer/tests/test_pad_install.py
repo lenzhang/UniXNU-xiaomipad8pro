@@ -1705,6 +1705,16 @@ finally:
         self.assertEqual(calls, [[self.pad, "--out", str(self.run_folder() / "regress")]])
         self.assertIn("RESULT PASS", (self.run_folder() / "regress.log").read_text())
 
+    def test_regress_readback_runs_under_the_release_bindings_launcher(self):
+        # production sets PAD_INSTALL_PYTHON to release-bindings/with-bindings, which refuses anything but pad_install.py
+        wrapper = self.write("bin/with-bindings", "#!/bin/sh\necho 'Invoke with the production pad-install.sh' >&2\nexit 1\n")
+        wrapper.chmod(0o755)
+        self.env["PAD_INSTALL_PYTHON"] = str(wrapper)
+        rc, output = self.run_regress_fixture("PASS")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("Regress read-back: RESULT PASS (PASS=18 FAIL=0", output)
+        self.assertEqual(len((self.root / "regress-calls.jsonl").read_text().splitlines()), 1)
+
     def test_regress_fail_is_a_readback_fail_and_the_install_stays(self):
         rc, output = self.run_regress_fixture("FAIL")
         self.assertNotEqual(rc, 0, output)

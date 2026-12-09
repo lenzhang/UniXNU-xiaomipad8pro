@@ -1966,7 +1966,9 @@ class Install:
     def readback_regress(self):
         """The fixed-bug read-backs (tooling/regress/README.md): every owner-free row of checks.tsv on the installed system."""
         log = self.run / "regress.log"
-        result = self.command([os.environ.get("PAD_INSTALL_PYTHON") or "python3", "-B", self.repo / "tooling/regress/run-regress.py",
+        # sys.executable, not PAD_INSTALL_PYTHON: in production that is the release-bindings wrapper, which runs pad_install.py only
+        # ("Invoke with the production pad-install.sh"; r5u9x installs 12-09: the read-back never ran on either pad).
+        result = self.command([sys.executable, "-B", self.repo / "tooling/regress/run-regress.py",
                                self.args.pad, "--out", self.run / "regress"], log, float(os.environ.get("PAD_INSTALL_REGRESS_TIMEOUT", "1800")))
         summary = [line for line in result.stdout.splitlines() if line.startswith("RESULT")]
         self.log(f"Regress read-back: {summary[-1] if summary else f'no RESULT line (exit {result.returncode})'}")
