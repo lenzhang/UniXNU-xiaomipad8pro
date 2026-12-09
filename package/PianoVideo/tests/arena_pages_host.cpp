@@ -11,6 +11,7 @@
 // each note in turn). The grab never sleeps (REA-arena-alloc-list-stall): every grab is made with KMA_ZERO | KMA_NOPAGEWAIT,
 // a free pool too small for it is a refusal holding nothing (the r5u9y pad2 state, which waited before), and the first line
 // carries the pool's four counts, so the next RAM boot shows what the grab met.
+// The page list's link and the queue links are one field in XNU (REA-arena-pagelist-link-assert): see unlinking() below.
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include arena_pages_host.cpp -o /tmp/arena_pages_host && /tmp/arena_pages_host
 #include <algorithm>
 #include <cstdio>
@@ -45,9 +46,12 @@ constexpr uint64_t kWindow = testram::kWindowStretch;   // a hole-free stretch o
 constexpr unsigned int kZero = 0x80, kNoPageWait = 0x2;   // KMA_ZERO, KMA_NOPAGEWAIT: the kext's kPageListZero, kPageListNoPageWait
 constexpr unsigned int kGrabFlags = kZero | kNoPageWait;
 static_assert(kGrabFlags == 0x82);
+// XNU's struct vm_page starts with ONE union (vm_page.h:287-289): vmp_pageq, the queue links, and vmp_snext, the link of a page
+// list from vm_page_alloc_list, are the same storage. The double has that one field, `link`: next() reads it, and the fake wire
+// and free fail the case when it is not zero, exactly like vm_page_queues_remove's MACH_ASSERT (vm_resident.c:10589 / :10616).
 struct PageNode {
   uint64_t pa = 0;
-  PageNode *next = nullptr;
+  PageNode *link = nullptr;   // vmp_snext == vmp_pageq
   bool allocated = false, wired = false, zeroed = false, cleaned = false, freed = false, described = false, dma = false;
   uint64_t zeroedAt = 0, wiredAt = 0, cleanedAt = 0;
 };
@@ -61,6 +65,9 @@ struct Ledger {
   unsigned live = 0, allocated = 0, freed = 0, wired = 0, zeroed = 0, cleaned = 0;
   unsigned requests = 0, mapped = 0, unmapped = 0, described = 0, undescribed = 0, refused = 0;
   unsigned refusePages = 0, refuseDescribe = 0, refuseViews = 0, extraPages = 0;   // extraPages: a list longer than asked for
+  unsigned refuseHandles = 0;   // the next handle arrays refused
+  unsigned handleArrays = 0, handleFrees = 0, listFreed = 0;   // arrays given and returned; pages freed through the list primitive
+  unsigned listFrees = 0;   // calls of the list-free primitive
   unsigned nullViews = 0;   // the next views mapped, each without an address
   unsigned freePages = ~0u;   // pages in the free pool: a grab for more than this runs it dry
   std::vector<unsigned> flags;   // the flag word of every grab
@@ -77,6 +84,44 @@ struct Api {
   std::vector<ViewModel *> liveViews;
   bool described = false;
   unsigned flags = kGrabFlags;   // the word this double's grab hands the entry
+  unsigned breakUnlinkAt = ~0u;   // the unlink call (counted from 0 in each attach) that does not take: the link stays set
+  unsigned unlinks = 0;
+  unsigned handleCount = 0;   // the size of the array handed out last
+  Page **handles(unsigned count)
+  {
+    if (g->refuseHandles) {
+      --g->refuseHandles;
+      return nullptr;
+    }
+    ++g->handleArrays;
+    unlinks = 0;
+    handleCount = count;
+    return new Page *[count];
+  }
+  void freeHandles(Page **h, unsigned count)
+  {
+    CHECK(h && count == handleCount);
+    delete[] h;
+    ++g->handleFrees;
+  }
+  // The kernel's own consumers pop a page off the list before they wire it (_vm_page_list_pop zeroes vmp_snext).
+  void unlink(Page *p)
+  {
+    if (unlinks++ != breakUnlinkAt) p->link = nullptr;
+  }
+  // vm_page_free_list on a still-linked, unwired list: each page is popped and its link zeroed, then it is freed.
+  void freeList(Page *list)
+  {
+    ++g->listFrees;
+    for (Page *p = list, *next; p; p = next) {
+      next = p->link;
+      p->link = nullptr;
+      CHECK(p->allocated && !p->freed && !p->wired && !p->described && !p->dma);
+      p->freed = true;
+      ++g->freed;
+      ++g->listFreed;
+    }
+  }
   Page *pages(unsigned count)
   {
     g->flags.push_back(flags);
@@ -100,22 +145,23 @@ struct Api {
       page->allocated = true;
       page->zeroed = true;   // KMA_ZERO: the allocator zeroes every page it hands out
       page->zeroedAt = g->tick();
-      page->next = list;   // the kernel prepends each page it grabs: the head is the last one
+      page->link = list;   // the kernel prepends each page it grabs: the head is the last one
       list = page.get();
       g->pageStore.push_back(std::move(page));
       ++g->allocated;
     }
     order.clear();
-    for (Page *p = list; p; p = p->next) order.push_back(p);
+    for (Page *p = list; p; p = p->link) order.push_back(p);
     g->nextPa += 8192ull * count;
     return list;
   }
-  static Page *next(Page *p) { return p->next; }
+  static Page *next(Page *p) { return p->link; }
   static uint64_t pa(Page *p) { return p->pa; }
-  Page &at(uint64_t address) { return *order[unsigned((address - basePa) / 8192)]; }
+  Page &at(uint64_t address) { return *order[order.size() - 1 - unsigned((address - basePa) / 8192)]; }   // the page of that PA: the list runs newest first
   void wire(Page *p)
   {
     CHECK(p->allocated && !p->wired && !p->freed);
+    CHECK(p->link == nullptr);   // vm_page_wire -> vm_page_queues_remove: vmp_pageq.next == 0 && .prev == 0
     p->wired = true;
     p->wiredAt = g->tick();
     ++g->wired;
@@ -199,10 +245,10 @@ struct Api {
   void free(Page *p)
   {
     CHECK(p->allocated && !p->freed && p->wired && !p->described && !p->dma);
+    CHECK(p->link == nullptr);   // vm_page_free_prepare_queues -> vm_page_queues_remove asserts the same on a wired page
     const unsigned index = unsigned((p->pa - basePa) / 8192);
     for (const ViewModel *v : liveViews) CHECK(!(index * 4096 < v->off + v->bytes && v->off < (index + 1) * 4096));
     p->freed = true;
-    p->next = nullptr;   // the kernel's link is the freed page's own: a walk that reads it after the free stops here
     ++g->freed;
   }
   // The SMMU map (VideoBringup.h mapArena) as the case drives it: no page is named before it is zeroed and clean, the
@@ -236,7 +282,8 @@ bool covers(const Layout &l, const ViewModel &v)
 void settled(const Ledger &g)
 {
   CHECK(!g.live && !g.liveBytes);
-  CHECK(g.allocated == g.freed && g.allocated == g.wired);
+  CHECK(g.allocated == g.freed && g.allocated == g.wired + g.listFreed);   // a page is freed wired, or off the list unwired
+  CHECK(g.handleArrays == g.handleFrees);   // every handle array given came back
   CHECK(g.mapped == g.unmapped && g.requests == g.mapped + g.refused);   // no request was left unanswered
   CHECK(g.described == g.undescribed);
   CHECK(!g.flags.empty());
@@ -352,6 +399,63 @@ void refusals()
   CHECK(viewBytes(l, true) == 2 * kInputBytes + 64 * l.rawBytes());
   arena.release();
   settled(g);
+}
+
+// (a) The unfixed attach walked the list and wired every page while it was still linked: the double's wire() fails the case on
+// the first page, as vm_page_queues_remove's assert did on the tablet (the fail-before run of this file on the base commit stops
+// at that CHECK). (b) The fixed attach unlinks each page first: every page is wired with a zero link, the PAs are the grab's
+// order, the handle array is the arena's and goes back with the pages, each freed exactly once (the double's free() fails the
+// case on a second free or a link that is not zero). (c) An unlink that does not take (the link stays set): the arena refuses
+// before the wire of that page, frees the still-linked list through the list-free primitive and the pages it had wired through
+// their handles, each exactly once, and holds nothing. (d) A handle array that is refused: no grab is made, nothing is freed.
+void unlinking()
+{
+  Layout l;
+  CHECK(l.init());
+  const uint32_t bytes = l.arenaBytes();
+  const unsigned pages = bytes / 4096;
+  std::vector<uint64_t> pas(pages);
+  {
+    Ledger g;
+    PageArena<Api> arena;
+    arena.api.g = &g;
+    CHECK(arena.attach(pas.data(), bytes) && arena.held() && arena.count == pages);
+    CHECK(g.handleArrays == 1 && g.handleFrees == 0 && g.listFrees == 0 && g.wired == pages && g.cleaned == pages && g.described == 1);
+    for (unsigned i = 0; i < pages; ++i) {
+      const PageNode *p = arena.handles[i];
+      CHECK(p && p->wired && !p->freed && p->link == nullptr && p == arena.api.order[i]);   // off the list, wired, in grab order
+      CHECK(pas[i] == p->pa && pas[i] == arena.api.basePa + 8192ull * (pages - 1 - i));
+    }
+    arena.release();
+    CHECK(!arena.held() && !arena.handles && g.freed == pages && g.listFreed == 0 && g.listFrees == 0 && g.handleFrees == 1);
+    for (const auto &page : g.pageStore) CHECK(page->freed);
+    settled(g);
+    arena.release();   // nothing is held: nothing is freed twice
+    CHECK(g.freed == pages && g.handleFrees == 1);
+  }
+  for (const unsigned at : {0u, 1u, pages / 2, pages - 2}) {   // the first page: nothing wired yet; then after wired pages (the last page's link is zero anyway)
+    Ledger g;
+    PageArena<Api> arena;
+    arena.api.g = &g;
+    arena.api.breakUnlinkAt = at;
+    CHECK(!arena.attach(pas.data(), bytes) && !arena.held() && !arena.handles && !arena.count);
+    CHECK(g.allocated == pages && g.wired == at && g.cleaned == 0 && g.described == 0 && !g.requests);
+    CHECK(g.listFrees == 1 && g.listFreed == pages - at && g.freed == pages && g.handleFrees == 1);   // every page back once
+    for (const auto &page : g.pageStore) CHECK(page->freed && page->link == nullptr);
+    settled(g);
+  }
+  {
+    Ledger g;
+    g.refuseHandles = 1;
+    PageArena<Api> arena;
+    arena.api.g = &g;
+    CHECK(!arena.attach(pas.data(), bytes) && !arena.held());
+    CHECK(g.flags.empty() && !g.allocated && !g.freed && !g.wired && !g.listFrees && !g.handleArrays && !g.handleFrees);   // no grab
+    g.refuseHandles = 0;
+    CHECK(arena.attach(pas.data(), bytes) && arena.held());   // and the next attach is a fresh one
+    arena.release();
+    settled(g);
+  }
 }
 
 // (c) A hundred sessions on one arena, fresh and parked by turns, copying out and writing in place by turns: the views, the
@@ -571,7 +675,7 @@ void stageNotes()
   arena.release();
   // Each refusal ends its step's lines: the list, told to refuse and with a pool too small for the grab (the r5u9y pad2
   // state: the grab is refused on the next line, where it waited before); the descriptor, and a list that is not the pages
-  // asked for, where it is never asked (the wiring ran on to the extra page, the clean stopped at the count); a view the
+  // asked for, where it is never asked (the surplus page is freed off the list, unwired, and the arena is refused); a view the
   // kernel map has no room for, and a mapping that comes back with no address.
   for (const bool dry : {false, true}) {
     Capture::lines.clear();
@@ -590,13 +694,30 @@ void stageNotes()
   Capture::lines.clear();
   g.extraPages = 1;
   CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held());
-  expected = {fresh[0], "arena-stage: 1 pages allocated count 175104 us 175105"};
-  expected.insert(expected.end(), fresh.begin() + 2, fresh.begin() + 12);   // the same ten progress lines
-  expected.push_back("arena-stage: 2 wired done count 175105 us 175105");
-  expected.push_back(fresh[13]);
+  expected = {fresh[0], "arena-stage: 1 pages allocated count 175104 us 175105"};   // the allocator made 175105
+  expected.insert(expected.end(), fresh.begin() + 2, fresh.begin() + 13);   // the same ten progress lines, and the wiring's end:
+  expected.push_back(fresh[13]);   // the surplus page is freed unwired off the list, so only 175104 are wired and cleaned
   expected.push_back("arena-stage: 5 describe refused count 175104 us 0");
   CHECK(sameLines("a longer list", expected));
   g.extraPages = 0;
+  // The handle array refused: the grab is never made. An unlink that does not take: the arena stops before the wire of that
+  // page (the first, or one after wired pages and a progress line), frees the rest of the still-linked list and the pages it
+  // wired, holds nothing.
+  Capture::lines.clear();
+  g.refuseHandles = 1;
+  CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held() && !g.flags.empty() && g.handleArrays == g.handleFrees);
+  CHECK(sameLines("a refused handle array", {kBegin, "arena-stage: 1 handles refused count 175104 us 0"}));
+  const unsigned grabs = g.flags.size();
+  for (const unsigned at : {0u, kStageStride + 3}) {
+    Capture::lines.clear();
+    arena.api.breakUnlinkAt = at;
+    CHECK(!arena.attach(pas.data(), l.arenaBytes()) && !arena.held() && g.flags.size() > grabs);
+    expected = {kBegin, "arena-stage: 1 pages allocated count 175104 us 175104"};
+    if (at) expected.push_back("arena-stage: 2 wired 16384 of 175104 us 16384");
+    expected.push_back("arena-stage: 2 unlink refused at " + std::to_string(at) + " of 175104 us " + std::to_string(at));
+    CHECK(sameLines(at ? "an unlink that stops taking" : "an unlink that never takes", expected));
+    arena.api.breakUnlinkAt = ~0u;
+  }
   Capture::lines.clear();
   g.room = 2 * kInputBytes - 4096;   // the kernel map one page short of the second Bitstream view
   CHECK(arena.attach(pas.data(), l.arenaBytes()) && !arena.takeViews(l, false) && arena.viewCount == 1);
@@ -629,6 +750,12 @@ void stageNotes()
   CHECK(occurrences(kext, "constexpr unsigned int kPageListZero = 0x80;") == 1 &&
         occurrences(kext, "constexpr unsigned int kPageListNoPageWait = 0x2;") == 1 &&
         occurrences(kext, "vm_page_alloc_list(n, kPageListZero | kPageListNoPageWait, &list)") == 1);
+  // The unlink that makes the wire legal, and the primitives around it, by their text: without the write, the first wire of a
+  // boot is the r5u9y 20:14 panic again (vm_page_queues_remove's assert), and the double cannot see the kext.
+  CHECK(occurrences(kext, "if (list) vm_page_free_list(list, false);") == 1 &&
+        occurrences(kext, "static Page **handles(unsigned n) { return IONew(Page *, n); }") == 1 &&
+        occurrences(kext, "static void freeHandles(Page **handles, unsigned n) { IODelete(handles, Page *, n); }") == 1);
+  CHECK(occurrences(kext, "static void unlink(Page *page) { *reinterpret_cast<Page *volatile *>(page) = nullptr; }") == 1);
   CHECK(occurrences(kext, "free = vm_page_free_count;") == 1 && occurrences(kext, "target = vm_page_free_target;") == 1 &&
         occurrences(kext, "reserved = vm_page_free_reserved;") == 1 && occurrences(kext, "wired = vm_page_wire_count;") == 1);
 }
@@ -769,9 +896,10 @@ int main()
   testram::bind();
   accounting();
   refusals();
+  unlinking();
   cycles();
   placing();
   stageNotes();
   sessionViews();
-  std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, each step of a fresh backing noted on the console in order with the free pool on the first line, every grab KMA_ZERO | KMA_NOPAGEWAIT and a pool too small for it a refusal holding nothing, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);
+  std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, each step of a fresh backing noted on the console in order with the free pool on the first line, every grab KMA_ZERO | KMA_NOPAGEWAIT and a pool too small for it a refusal holding nothing, every page off the list (one link field with the queue links, zero at wire and free) before it is wired and freed from a handle array, an unlink that does not take refused with the list freed whole, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);
 }

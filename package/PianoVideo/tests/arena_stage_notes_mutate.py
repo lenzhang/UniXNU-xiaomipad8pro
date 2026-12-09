@@ -9,9 +9,12 @@ which carries the free pool's counts (REA-arena-alloc-list-stall). The script re
 the host test against the mutant in a scratch copy of the headers (tests/run-bringup-host.sh's flags) and fails if any
 mutant still passes, if the unmutated test does not pass, or if a mutant does not build.
 
-It then makes one mutant of the kext itself: the page-list grab without KMA_NOPAGEWAIT (PianoVideo.cpp KernelPageApi::pages),
-the word the r5u9y pad2 boot froze on. The kext is not compiled on the host, so the test pins that call by its text, and it
-must fail when the flag leaves it. Run it after changing VideoArena.h, PianoVideo.cpp's grab or the test:
+It then makes mutants of the kext itself: the page-list grab without KMA_NOPAGEWAIT (PianoVideo.cpp KernelPageApi::pages),
+the word the r5u9y pad2 boot froze on, and the page unlink with no write (KernelPageApi::unlink), the missing step of the r5u9y
+20:14 panic (vm_page_wire on a page still chained through vmp_snext). The kext is not compiled on the host, so the test pins
+those calls by their text, and it must fail when either changes; and one mutant of the arena itself: the wire loop without its
+api.unlink(p), which the double's one-link-field wire() must kill. Run it after changing VideoArena.h, PianoVideo.cpp's grab or
+unlink, or the test:
 
     python3 package/PianoVideo/tests/arena_stage_notes_mutate.py
 """
@@ -32,6 +35,10 @@ CALL = re.compile(r'arenaStage(?:Pool)?<Notes>\([^;]*\);')
 GRAB = 'vm_page_alloc_list(n, kPageListZero | kPageListNoPageWait, &list)'
 WAITING = 'vm_page_alloc_list(n, kPageListZero, &list)'
 DROPPED = f'occurrences(kext, "{GRAB}") == 1'   # what the test prints when the kext's call has lost the flag
+UNLINK = 'static void unlink(Page *page) { *reinterpret_cast<Page *volatile *>(page) = nullptr; }'
+NO_UNLINK = 'static void unlink(Page *page) { (void)page; }'
+LOST_UNLINK = f'occurrences(kext, "{UNLINK}") == 1'   # what the test prints when the kext's unlink has lost its write
+WALK = '      api.unlink(p);\n'
 FLAGS = ['-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 
 
@@ -91,17 +98,35 @@ def main():
         # kext's text, so this must fail it; a pass would mean a boot could freeze again with no host test to say so.
         header.write_text(source)
         kext = package / 'PianoVideo/PianoVideo.cpp'
-        kext.write_text(kext.read_text().replace(GRAB, WAITING))
+        kext_source = kext.read_text()
+        kext.write_text(kext_source.replace(GRAB, WAITING))
         verdict = build_and_run(base)
         print(f"the kext's grab without KMA_NOPAGEWAIT (PianoVideo.cpp): {verdict}")
         if not verdict.startswith('killed: ') or not verdict.rstrip().endswith(DROPPED):
             failures.append(f'PianoVideo.cpp: the grab without KMA_NOPAGEWAIT {verdict}; want it killed at "{DROPPED}"')
+        # The kext's unlink with no write: the pin on its text must fail the test.
+        kext.write_text(kext_source.replace(UNLINK, NO_UNLINK))
+        verdict = build_and_run(base)
+        print(f"the kext's unlink without its write (PianoVideo.cpp): {verdict}")
+        if not verdict.startswith('killed: ') or not verdict.rstrip().endswith(LOST_UNLINK):
+            failures.append(f'PianoVideo.cpp: the unlink without its write {verdict}; want it killed at "{LOST_UNLINK}"')
+        # The arena that wires a page still on the list: the double's wire() sees the link and fails the case.
+        kext.write_text(kext_source)
+        if source.count(WALK) != 1:
+            failures.append('VideoArena.h: the wire loop has no single api.unlink(p) line to mutate')
+        else:
+            header.write_text(source.replace(WALK, ''))
+            verdict = build_and_run(base)
+            print(f'the arena wires without unlinking (VideoArena.h): {verdict}')
+            if not verdict.startswith('killed: '):
+                failures.append(f'VideoArena.h: the wire loop without api.unlink(p) {verdict}')
     for failure in failures:
         print('FAIL: ' + failure)
     if failures:
         return 1
     print(f'arena stage notes mutation PASS: {len(calls)} notes, and arena_pages_host fails without each one')
     print("arena grab flag mutation PASS: arena_pages_host fails when the kext's grab drops KMA_NOPAGEWAIT")
+    print("arena unlink mutation PASS: arena_pages_host fails when the kext's unlink or the arena's api.unlink(p) goes")
     return 0
 
 
