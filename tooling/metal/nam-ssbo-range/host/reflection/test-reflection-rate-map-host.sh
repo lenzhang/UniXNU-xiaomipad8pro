@@ -5,7 +5,8 @@
 # Defaults: TREE, then the build host's documented installed-lineage copies (the same
 # resolution as test-keptoken-heap-host.sh). Without one, print SKIP and exit 0.
 # The test patch alone must fail on the installed lineage with Unsupported(Reflection).
-# Once reflection-rate-map-installed.patch exists, the same test must pass after it.
+# reflection-rate-map-installed.patch fixes the sized fixture; the size-less fixture must still
+# fail there. reflection-sizeless-rate-map-installed.patch then makes both pass.
 set -euo pipefail
 scope=$(cd "$(dirname "$0")/../.." && pwd)
 # self-tests.py uses an empty HOME; the passwd entry still locates rustup and the documented tree.
@@ -38,17 +39,18 @@ export PATH="$user_home/.cargo/bin:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:$
 export CARGO_HOME=${CARGO_HOME:-$user_home/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$user_home/.rustup}
 export CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=$work/target
 apply() { LC_ALL=C /usr/bin/patch -f -s -F 0 -V never -r /dev/null -p1 -d "$work/translator" < "$1"; }
+sized=reflection::tests::vertex_reflection_includes_the_rasterization_rate_map
+sizeless=reflection::tests::vertex_reflection_includes_a_sizeless_rasterization_rate_map
 run() {
     set +e
-    (cd "$work/translator" && cargo test --offline -p metal2vulkan --lib \
-        reflection::tests::vertex_reflection_includes_the_rasterization_rate_map -- --exact) \
+    (cd "$work/translator" && cargo test --offline -p metal2vulkan --lib "$1" -- --exact) \
         > "$work/output" 2>&1
     rc=$?
     set -e
     return "$rc"
 }
 apply "$patches/reflection-rate-map-tests-installed.patch"
-if run; then
+if run "$sized"; then
     echo 'FAIL: base accepted the rate-map guard; the known-positive is gone'
     exit 1
 fi
@@ -62,9 +64,27 @@ if [ ! -f "$code" ]; then
     exit 1
 fi
 apply "$code"
-if ! run; then
-    echo 'FAIL: rate-map reflection after the patch'; cat "$work/output"; exit 1
+if ! run "$sized"; then
+    echo 'FAIL: sized rate-map reflection after the 0152 patch'; cat "$work/output"; exit 1
+fi
+if run "$sizeless"; then
+    echo 'FAIL: 0152 accepted the size-less rate-map guard; the known-positive is gone'
+    exit 1
+fi
+grep -E 'Unsupported.*Reflection|feature: Reflection|size-less vertex reflection refused' "$work/output" | tail -4 || {
+    echo 'FAIL: the 0152 size-less refusal is not Unsupported(Reflection)'; cat "$work/output"; exit 1;
+}
+echo 'FAIL-BEFORE: size-less vertex reflection refused: Unsupported(Reflection), as expected'
+sizeless_code=$patches/reflection-sizeless-rate-map-installed.patch
+if [ ! -f "$sizeless_code" ]; then
+    echo 'RESULT FAIL: reflection-sizeless-rate-map-installed.patch is absent'
+    exit 1
+fi
+apply "$sizeless_code"
+if ! run "$sized" || ! run "$sizeless"; then
+    echo 'FAIL: rate-map reflection after both patches'; cat "$work/output"; exit 1
 fi
 grep -E '^test result: ok\.' "$work/output" | tail -1
-printf 'PASS-AFTER: full vertex reflection, rate-map buffer index 10, read-only opaque struct\n'
+printf 'PASS-AFTER: sized rate-map buffer index 10, read-only opaque struct\n'
+printf 'PASS-AFTER: size-less rate-map buffer index 10, size 0, align 4, None, inactive and unused\n'
 echo 'RESULT PASS'
