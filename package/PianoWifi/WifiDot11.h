@@ -350,6 +350,120 @@ inline uint32_t dot11BuildDeauth(uint8_t *f, uint32_t capacity, const uint8_t *o
   return bytes;
 }
 
+// ------------------------------------------------------------------------------- SA Query and protected management frames
+// IEEE 802.11-2020 11.13 (the SA Query procedure of management frame protection) and 12.5.3 (CCMP: the 8-byte header after
+// the MAC header, the 8-byte MIC after the body). Category 8 is "protected dual of public action": a robust action frame, so
+// with PMF it travels protected. The firmware decrypts and MIC-checks the access point's frames and hands them up with the
+// Protected bit still set and the CCMP header and MIC still in place (that is the shape the mac80211 receive path expects from
+// ath12k); on the way out it takes the host's Protected + CCMP-header form and appends the MIC itself.
+constexpr uint8_t kDot11CategorySaQuery = 8, kDot11SaQueryRequest = 0, kDot11SaQueryResponse = 1;
+constexpr uint8_t kDot11SubtypeActionFrame = 0xd0, kDot11FcProtectedBit = 0x40, kDot11FcOrderBit = 0x80;
+constexpr uint32_t kDot11CcmpHeaderBytes = 8, kDot11CcmpMicBytes = 8;
+constexpr uint32_t kDot11SaQueryBodyBytes = 4;                      // category, action, the two-byte transaction identifier
+constexpr uint32_t kDot11SaQueryTxBytes = kDot11HeaderBytes + kDot11CcmpHeaderBytes + kDot11SaQueryBodyBytes;   // 36
+constexpr uint8_t kDot11CcmpExtIv = 0x20;                           // the key-identifier octet's Ext IV bit
+constexpr uint64_t kDot11PnMask = 0xffffffffffffull;                // a CCMP packet number has 48 bits
+
+struct Dot11Ccmp {
+  uint64_t pn = 0;
+  uint8_t keyId = 0;
+};
+
+// The CCMP header's fields: PN0, PN1, reserved 0, the key identifier octet (reserved bits, Ext IV, key id in bits 6-7), then
+// PN2 to PN5. False when the reserved octet is not 0 or Ext IV is not set.
+inline bool dot11CcmpParse(const uint8_t *h, Dot11Ccmp &out)
+{
+  if (!h || h[2] != 0 || !(h[3] & kDot11CcmpExtIv)) return false;
+  out.keyId = uint8_t(h[3] >> 6);
+  out.pn = uint64_t(h[0]) | uint64_t(h[1]) << 8 | uint64_t(h[4]) << 16 | uint64_t(h[5]) << 24 | uint64_t(h[6]) << 32 |
+           uint64_t(h[7]) << 40;
+  return true;
+}
+
+inline void dot11CcmpWrite(uint8_t *h, uint64_t pn, uint8_t keyId)
+{
+  h[0] = uint8_t(pn);
+  h[1] = uint8_t(pn >> 8);
+  h[2] = 0;
+  h[3] = uint8_t(kDot11CcmpExtIv | (keyId & 3u) << 6);
+  h[4] = uint8_t(pn >> 16);
+  h[5] = uint8_t(pn >> 24);
+  h[6] = uint8_t(pn >> 32);
+  h[7] = uint8_t(pn >> 40);
+}
+
+// A management frame that is individually addressed to `own` from `bssid` (the address 2 and 3 both the network's), whose
+// subtype is a deauthentication, a disassociation or an action, and whose Protected bit is set: the robust frames a PMF
+// association's rules are about. Only these are taken through the decapsulation below.
+inline bool dot11IsProtectedUnicastRobust(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid)
+{
+  if (!f || !own || !bssid || length < kDot11HeaderBytes + 2) return false;
+  if ((f[0] & kDot11FcTypeMask) != kDot11FcTypeManagement || !(f[1] & kDot11FcProtectedBit)) return false;
+  const uint8_t subtype = f[0] & kDot11FcSubtypeMask;
+  if (subtype != kDot11Deauth && subtype != kDot11Disassoc && subtype != kDot11SubtypeActionFrame) return false;
+  for (unsigned i = 0; i < 6; ++i)
+    if (f[4 + i] != own[i] || f[10 + i] != bssid[i] || f[16 + i] != bssid[i]) return false;
+  return true;
+}
+
+// The firmware's receive shape of a protected management frame: the 24-byte header, the CCMP header, the (already decrypted)
+// body, the MIC. Writes into `out` the header (the Protected bit kept: it is what the frame was) and the body, the CCMP header
+// and MIC gone; a body longer than the buffer keeps its first bytes (a deauthentication's reason and an SA Query's four bytes
+// come first; the tail is never read). Returns the normalized length, or 0 when the frame is not of that shape: Protected
+// not set, the order bit (an HT control field would follow the header), the CCMP header malformed, or less than a header,
+// the CCMP header, a two-byte body and the MIC.
+inline uint32_t dot11DecapProtectedMgmt(const uint8_t *f, uint32_t length, uint8_t *out, uint32_t outCapacity, Dot11Ccmp &ccmp)
+{
+  const uint32_t overhead = kDot11HeaderBytes + kDot11CcmpHeaderBytes + kDot11CcmpMicBytes;
+  if (!f || !out || length < overhead + 2 || outCapacity < kDot11HeaderBytes + 2) return 0;
+  if (!(f[1] & kDot11FcProtectedBit) || (f[1] & kDot11FcOrderBit)) return 0;
+  if (!dot11CcmpParse(f + kDot11HeaderBytes, ccmp)) return 0;
+  const uint32_t body = length - overhead;
+  const uint32_t keep = body < outCapacity - kDot11HeaderBytes ? body : outCapacity - kDot11HeaderBytes;
+  for (uint32_t i = 0; i < kDot11HeaderBytes; ++i) out[i] = f[i];
+  for (uint32_t i = 0; i < keep; ++i) out[kDot11HeaderBytes + i] = f[kDot11HeaderBytes + kDot11CcmpHeaderBytes + i];
+  return kDot11HeaderBytes + keep;
+}
+
+enum Dot11SaQueryKind : uint32_t { kDot11SaQueryNone = 0, kDot11SaQueryIsRequest, kDot11SaQueryIsResponse };
+
+// A normalized frame (above) is an SA Query of the current access point's: individually addressed to us, address 2 and 3 the
+// network's, protected, category 8 and a body of at least the four bytes. `txId` gets the request's identifier (a response's
+// is read too, for the log; nothing answers it).
+inline uint32_t dot11SaQueryParse(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid, uint8_t *txId)
+{
+  if (!f || !own || !bssid || !txId || length < kDot11HeaderBytes + kDot11SaQueryBodyBytes) return kDot11SaQueryNone;
+  if ((f[0] & (kDot11FcTypeMask | kDot11FcSubtypeMask)) != kDot11SubtypeActionFrame || !(f[1] & kDot11FcProtectedBit))
+    return kDot11SaQueryNone;
+  for (unsigned i = 0; i < 6; ++i)
+    if (f[4 + i] != own[i] || f[10 + i] != bssid[i] || f[16 + i] != bssid[i]) return kDot11SaQueryNone;
+  const uint8_t *b = f + kDot11HeaderBytes;
+  if (b[0] != kDot11CategorySaQuery) return kDot11SaQueryNone;
+  if (b[1] != kDot11SaQueryRequest && b[1] != kDot11SaQueryResponse) return kDot11SaQueryNone;
+  txId[0] = b[2];
+  txId[1] = b[3];
+  return b[1] == kDot11SaQueryRequest ? kDot11SaQueryIsRequest : kDot11SaQueryIsResponse;
+}
+
+// Our SA Query response: the request's identifier, address 1 and 3 the access point, address 2 us, the Protected bit set and
+// the CCMP header (key id 0, `pn`) in place for the firmware to encrypt (no MIC: the firmware appends it). 36 bytes, or 0 when
+// it does not fit, an address is missing, or the packet number is 0 or beyond 48 bits.
+inline uint32_t dot11BuildSaQueryResponse(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
+                                          const uint8_t *txId, uint64_t pn)
+{
+  using namespace dot11detail;
+  if (!f || capacity < kDot11SaQueryTxBytes || !own || !bssid || !txId || !pn || pn > kDot11PnMask) return 0;
+  header(f, kDot11SubtypeActionFrame, bssid, own, bssid, seq);
+  f[1] = kDot11FcProtectedBit;
+  dot11CcmpWrite(f + kDot11HeaderBytes, pn, 0);
+  uint8_t *b = f + kDot11HeaderBytes + kDot11CcmpHeaderBytes;
+  b[0] = kDot11CategorySaQuery;
+  b[1] = kDot11SaQueryResponse;
+  b[2] = txId[0];
+  b[3] = txId[1];
+  return kDot11SaQueryTxBytes;
+}
+
 // The names the log gives the status and reason codes that matter for a first join (802.11's table; anything else is its
 // number alone).
 inline const char *dot11StatusName(uint16_t status)

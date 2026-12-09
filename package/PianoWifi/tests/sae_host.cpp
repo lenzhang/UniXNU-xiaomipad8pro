@@ -2011,6 +2011,144 @@ static void testSaeExchangeRestartDrain()
   CHECK(m.relayedUp.size() == 2 && m.relayMatches(kDot11AuthTransactionCommit, commitB));
 }
 
+// ================================================================================ SA Query and the protected-frame codec
+// The firmware's receive shape of a protected unicast management frame (24-byte header, 8-byte CCMP header, the decrypted body,
+// 8-byte MIC) and our response's transmit shape (header, CCMP header, body; no MIC), pinned byte by byte.
+static std::vector<uint8_t> protectedWmiFrame(uint8_t subtype, const std::vector<uint8_t> &body, uint64_t pn, const uint8_t *da = kOwn,
+                                              const uint8_t *sa = kAp5, const uint8_t *bssid = kAp5, uint8_t keyId = 0)
+{
+  std::vector<uint8_t> f(kDot11HeaderBytes + kDot11CcmpHeaderBytes + body.size() + kDot11CcmpMicBytes, 0);
+  f[0] = subtype;
+  f[1] = 0x40;
+  std::memcpy(f.data() + 4, da, 6);
+  std::memcpy(f.data() + 10, sa, 6);
+  std::memcpy(f.data() + 16, bssid, 6);
+  dot11CcmpWrite(f.data() + kDot11HeaderBytes, pn, keyId);
+  std::memcpy(f.data() + kDot11HeaderBytes + kDot11CcmpHeaderBytes, body.data(), body.size());
+  for (unsigned i = 0; i < kDot11CcmpMicBytes; ++i) f[f.size() - 1 - i] = uint8_t(0xa0 + i);   // the MIC: never read
+  return f;
+}
+
+static std::vector<uint8_t> saQueryRequestFrame(uint64_t pn, uint8_t id0 = 0x12, uint8_t id1 = 0x34)
+{
+  return protectedWmiFrame(kDot11SubtypeActionFrame, {kDot11CategorySaQuery, kDot11SaQueryRequest, id0, id1}, pn);
+}
+
+static void testSaQueryCodec()
+{
+  // the CCMP header: PN0 PN1 0 (Ext IV | key id << 6) PN2..PN5
+  uint8_t h[8];
+  dot11CcmpWrite(h, 0x060504030201ull, 0);
+  static const uint8_t wantHdr[8] = {0x01, 0x02, 0x00, 0x20, 0x03, 0x04, 0x05, 0x06};
+  CHECK(std::memcmp(h, wantHdr, 8) == 0);
+  Dot11Ccmp c;
+  CHECK(dot11CcmpParse(h, c) && c.pn == 0x060504030201ull && c.keyId == 0);
+  dot11CcmpWrite(h, 0xffffffffffffull, 3);
+  CHECK(dot11CcmpParse(h, c) && c.pn == 0xffffffffffffull && c.keyId == 3);
+  h[2] = 1;
+  CHECK(!dot11CcmpParse(h, c));                  // the reserved octet
+  dot11CcmpWrite(h, 5, 0);
+  h[3] = 0;
+  CHECK(!dot11CcmpParse(h, c));                  // no Ext IV
+  // the receive shape is taken apart: the CCMP header and MIC gone, Protected kept, the body whole
+  const std::vector<uint8_t> req = saQueryRequestFrame(7);
+  CHECK(req.size() == 24 + 8 + 4 + 8);
+  CHECK(dot11IsProtectedUnicastRobust(req.data(), uint32_t(req.size()), kOwn, kAp5));
+  uint8_t norm[128];
+  const uint32_t n = dot11DecapProtectedMgmt(req.data(), uint32_t(req.size()), norm, sizeof norm, c);
+  CHECK(n == 28 && c.pn == 7 && c.keyId == 0 && norm[1] == 0x40 && norm[24] == 8 && norm[25] == 0 && norm[26] == 0x12 &&
+        norm[27] == 0x34);
+  uint8_t id[2] = {0, 0};
+  CHECK(dot11SaQueryParse(norm, n, kOwn, kAp5, id) == kDot11SaQueryIsRequest && id[0] == 0x12 && id[1] == 0x34);
+  // the refusals: truncation at every length, an unprotected frame, the order bit, a bad CCMP header, a cut output buffer
+  for (uint32_t cut = 0; cut < req.size(); ++cut) {
+    const uint32_t m = dot11DecapProtectedMgmt(req.data(), cut, norm, sizeof norm, c);
+    const bool whole = cut >= 24 + 8 + 2 + 8;
+    CHECK(whole ? m == cut - 16 : m == 0);
+    if (m) CHECK(dot11SaQueryParse(norm, m, kOwn, kAp5, id) == (cut >= 24 + 8 + 4 + 8 ? kDot11SaQueryIsRequest : kDot11SaQueryNone));
+  }
+  {
+    std::vector<uint8_t> f = req;
+    f[1] = 0;
+    CHECK(!dot11IsProtectedUnicastRobust(f.data(), uint32_t(f.size()), kOwn, kAp5));
+    CHECK(dot11DecapProtectedMgmt(f.data(), uint32_t(f.size()), norm, sizeof norm, c) == 0);
+    f = req;
+    f[1] |= 0x80;
+    CHECK(dot11DecapProtectedMgmt(f.data(), uint32_t(f.size()), norm, sizeof norm, c) == 0);
+    f = req;
+    f[27] = 0;   // key-id octet without Ext IV
+    CHECK(dot11DecapProtectedMgmt(f.data(), uint32_t(f.size()), norm, sizeof norm, c) == 0);
+    CHECK(dot11DecapProtectedMgmt(req.data(), uint32_t(req.size()), norm, 20, c) == 0);
+  }
+  // a body longer than the buffer keeps its head
+  {
+    std::vector<uint8_t> body(100, 0x55);
+    body[0] = 3;
+    body[1] = 0;
+    const std::vector<uint8_t> big = protectedWmiFrame(kDot11Deauth, body, 9);
+    uint8_t small[40];
+    CHECK(dot11DecapProtectedMgmt(big.data(), uint32_t(big.size()), small, sizeof small, c) == 40 && small[24] == 3 && small[25] == 0);
+  }
+  // wrong DA / SA / BSSID, and subtypes outside the robust set, are not the protected unicast robust frames
+  CHECK(!dot11IsProtectedUnicastRobust(protectedWmiFrame(kDot11SubtypeActionFrame, {8, 0, 1, 2}, 7, kAp5).data(), 44, kOwn, kAp5));
+  CHECK(!dot11IsProtectedUnicastRobust(protectedWmiFrame(kDot11SubtypeActionFrame, {8, 0, 1, 2}, 7, kOwn, kAp2).data(), 44, kOwn, kAp5));
+  CHECK(!dot11IsProtectedUnicastRobust(protectedWmiFrame(kDot11SubtypeActionFrame, {8, 0, 1, 2}, 7, kOwn, kAp5, kAp2).data(), 44, kOwn, kAp5));
+  CHECK(!dot11IsProtectedUnicastRobust(protectedWmiFrame(kDot11Auth, {8, 0, 1, 2}, 7).data(), 44, kOwn, kAp5));
+  // the parser: wrong addresses, an unprotected frame, another category or action, a response (read, not answered)
+  {
+    std::vector<uint8_t> r(28, 0);
+    const std::vector<uint8_t> src = saQueryRequestFrame(7);
+    dot11DecapProtectedMgmt(src.data(), uint32_t(src.size()), r.data(), 28, c);
+    CHECK(dot11SaQueryParse(r.data(), 28, kOwn, kAp5, id) == kDot11SaQueryIsRequest);
+    CHECK(dot11SaQueryParse(r.data(), 27, kOwn, kAp5, id) == kDot11SaQueryNone);
+    CHECK(dot11SaQueryParse(r.data(), 28, kOwn, kAp2, id) == kDot11SaQueryNone);
+    CHECK(dot11SaQueryParse(r.data(), 28, kAp2, kAp5, id) == kDot11SaQueryNone);
+    std::vector<uint8_t> t = r;
+    t[1] = 0;
+    CHECK(dot11SaQueryParse(t.data(), 28, kOwn, kAp5, id) == kDot11SaQueryNone);
+    t = r;
+    t[24] = 3;
+    CHECK(dot11SaQueryParse(t.data(), 28, kOwn, kAp5, id) == kDot11SaQueryNone);
+    t = r;
+    t[25] = 1;
+    CHECK(dot11SaQueryParse(t.data(), 28, kOwn, kAp5, id) == kDot11SaQueryIsResponse);
+    t[25] = 2;
+    CHECK(dot11SaQueryParse(t.data(), 28, kOwn, kAp5, id) == kDot11SaQueryNone);
+    t = r;
+    t[10] ^= 1;
+    CHECK(dot11SaQueryParse(t.data(), 28, kOwn, kAp5, id) == kDot11SaQueryNone);
+    t = r;
+    t[16] ^= 1;
+    CHECK(dot11SaQueryParse(t.data(), 28, kOwn, kAp5, id) == kDot11SaQueryNone);
+  }
+  // our response: address 1 and 3 the access point, 2 us, Protected, CCMP header (key id 0, the PN), the body, no MIC
+  {
+    uint8_t out[kDot11SaQueryTxBytes];
+    const uint8_t txId[2] = {0xab, 0xcd};
+    CHECK(dot11BuildSaQueryResponse(out, sizeof out, kOwn, kAp5, 9, txId, 0x0100000002ull) == 36);
+    CHECK(out[0] == 0xd0 && out[1] == 0x40);
+    CHECK(std::memcmp(out + 4, kAp5, 6) == 0 && std::memcmp(out + 10, kOwn, 6) == 0 && std::memcmp(out + 16, kAp5, 6) == 0);
+    CHECK(out[22] == uint8_t(9u << kStaFrameSeqShift) && out[23] == uint8_t((9u << kStaFrameSeqShift) >> 8));
+    static const uint8_t wantCcmp[8] = {0x02, 0x00, 0x00, 0x20, 0x00, 0x00, 0x01, 0x00};
+    CHECK(std::memcmp(out + 24, wantCcmp, 8) == 0);
+    CHECK(out[32] == 8 && out[33] == 1 && out[34] == 0xab && out[35] == 0xcd);
+    CHECK(dot11BuildSaQueryResponse(out, 35, kOwn, kAp5, 9, txId, 1) == 0);
+    CHECK(dot11BuildSaQueryResponse(out, sizeof out, kOwn, kAp5, 9, txId, 0) == 0);
+    CHECK(dot11BuildSaQueryResponse(out, sizeof out, kOwn, kAp5, 9, txId, kDot11PnMask + 1) == 0);
+    CHECK(dot11BuildSaQueryResponse(out, sizeof out, nullptr, kAp5, 9, txId, 1) == 0);
+    CHECK(dot11BuildSaQueryResponse(out, sizeof out, kOwn, kAp5, 9, nullptr, 1) == 0);
+    // our own response is, read back through the receive path's shape, a response (the parser's other arm)
+    std::vector<uint8_t> wire(out, out + 36);
+    wire.resize(36 + 8, 0);
+    dot11CcmpWrite(wire.data() + 24, 2, 0);
+    uint8_t back[64];
+    const uint32_t m = dot11DecapProtectedMgmt(wire.data(), uint32_t(wire.size()), back, sizeof back, c);
+    std::memcpy(back + 4, kOwn, 6);
+    std::memcpy(back + 10, kAp5, 6);
+    CHECK(m == 28 && dot11SaQueryParse(back, m, kOwn, kAp5, id) == kDot11SaQueryIsResponse && id[0] == 0xab);
+  }
+}
+
 int main()
 {
   printf("piano-wifi SAE host tests\n");
@@ -2024,6 +2162,7 @@ int main()
   testRelayMachine();
   testAssociationGeneration();
   testBipReceiveRule();
+  testSaQueryCodec();
   testSaeJoin(false);
   testSaeJoin(true);
   testSaeRefusals();
