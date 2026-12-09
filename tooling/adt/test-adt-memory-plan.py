@@ -108,6 +108,51 @@ class RoundTrip(unittest.TestCase):
             x.ensure_memory_plan_placeholders(partial)
 
 
+class OptionalWhy(unittest.TestCase):
+    def test_inherited_dma_why_is_optional(self):
+        """/chosen/piano-inherited-dma-why (32 zeroed bytes, DarwinBoot 0006's diagnostic record): never part of the six-name
+        set, added only on request to a complete set, and its presence changes no answer of the set's readers."""
+        six = x.add_memory_plan_placeholders(old_tree())
+        self.assertEqual(x.OPTIONAL_PLACEHOLDERS, (('piano-inherited-dma-why', 32),))
+        self.assertNotIn('piano-inherited-dma-why', x.NAMES)
+        self.assertEqual(len(x.NAMES), 6)
+        self.assertEqual(x.optional_properties(six), {})
+        seven = x.add_optional_placeholders(six)
+        self.assertEqual(len(seven), len(six) + 36 + 32)
+        self.assertEqual(x.optional_properties(seven), {'piano-inherited-dma-why': bytes(32)})
+        self.assertEqual(x.add_optional_placeholders(six, ['piano-inherited-dma-why']), seven)
+        self.assertTrue(x.has_memory_plan(seven))
+        self.assertEqual(x.memory_plan_properties(seven), x.memory_plan_properties(six))
+        self.assertEqual(x.ensure_memory_plan_placeholders(seven), seven)
+        off, _ = x.find_chosen(seven)
+        self.assertEqual(struct.unpack_from('<I', seven, off)[0], struct.unpack_from('<I', six, off)[0] + 1)
+        with self.assertRaisesRegex(ValueError, 'already has the optional'):
+            x.add_optional_placeholders(seven)
+        with self.assertRaisesRegex(ValueError, 'already'):
+            x.add_memory_plan_placeholders(seven)
+        with self.assertRaisesRegex(ValueError, 'not an optional'):
+            x.add_optional_placeholders(six, ['piano-inherited-dma'])
+        with self.assertRaisesRegex(ValueError, 'no memory-plan placeholder set|incomplete'):
+            x.add_optional_placeholders(old_tree())
+        dirty = bytearray(seven)
+        dirty[dirty.index(b'piano-inherited-dma-why\0') + 36] = 0x57
+        with self.assertRaisesRegex(ValueError, 'piano-inherited-dma-why must be a 32-byte zeroed placeholder'):
+            x.ensure_memory_plan_placeholders(bytes(dirty))
+        with self.assertRaisesRegex(ValueError, 'duplicate piano-inherited-dma-why'):
+            x.optional_properties(bytes(self.twice(seven)))
+        # the ADT dumper and the old-FD readers see one more ordinary property
+        parsed, end = load('adt_dump', TOOLS / 'adt-dump.py').parse(seven)
+        self.assertEqual(end, len(seven))
+
+    @staticmethod
+    def twice(tree):
+        t = bytearray(tree)
+        off, props_end = x.find_chosen(t)
+        t[props_end:props_end] = prop('piano-inherited-dma-why', bytes(32))
+        struct.pack_into('<I', t, off, struct.unpack_from('<I', t, off)[0] + 1)
+        return t
+
+
 class GeneratedAdt(unittest.TestCase):
     def test_default_adt_is_universal_with_the_old_fd_fallback(self):
         """The default ADT carries the placeholders and the one static geometry an FD before 0006 serves on every capacity
