@@ -156,8 +156,14 @@ com.apple.spotlightknowledged.updater
 # schedules a calendar job itself, at its next boot or login). r1-restore.tsv is the receipt that
 # makes it once: one line per label (DOMAIN LABEL state), written when the label is settled, so
 # the step never looks at that label again and the owner's own later choice stands. A label the
-# unit's receipt names leaves that receipt with the step; one the owner had disabled before the
-# unit (original true) is recorded "kept" and stays disabled.
+# unit's receipt names leaves that receipt with the step.
+# Origin: receipt.tsv records only the override found at the unit's first apply (true|false|default),
+# not who set it, and the pre-unit "disabled" of these eight is our own seed's (disabled.plist of
+# the seed era) or an earlier piano unit's: the owner never had a UI for these launchd jobs. So on
+# the first R1 run every R1 label is ours and a disabled override is enabled whatever the receipt's
+# original says; only a change the owner makes after its r1-restore.tsv line exists is theirs.
+# A "kept" line written by the earlier helper (which read the receipt's true as the owner's choice)
+# is reopened once, the same way.
 # ---------------------------------------------------------------------------
 R1_SYS='
 com.apple.usbctelemetryd
@@ -679,14 +685,14 @@ retire_stale() {
   mv -f "$RECEIPT.keep" "$RECEIPT"
 }
 
-# r1-restore.tsv names DOM LABEL, whatever its state; "open" (an empty state) is a label the
-# one-time enable has not settled yet.
+# r1-restore.tsv names DOM LABEL, whatever its state; "open" (an empty state, or "kept" from the
+# earlier helper, which reenable_r1 reopens) is a label the one-time enable has not settled yet.
 r1_has() {
   [ -f "$R1_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l { f=1; exit 0 } END { exit !f }' "$R1_RECEIPT"
 }
 
 r1_is_open() {
-  [ -f "$R1_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l && $3 == "" { f=1; exit 0 } END { exit !f }' "$R1_RECEIPT"
+  [ -f "$R1_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l && ($3 == "" || $3 == "kept") { f=1; exit 0 } END { exit !f }' "$R1_RECEIPT"
 }
 
 # The R1 labels the one-time enable still has to settle: the open lines of r1-restore.tsv, or all
@@ -695,7 +701,7 @@ r1_open() {
   local n=0 dom label state
   if [ -f "$R1_RECEIPT" ]; then
     while IFS='	' read -r dom label state; do
-      [ -n "$dom" ] && [ -z "$state" ] && n=$((n + 1))
+      [ -n "$dom" ] && { [ -z "$state" ] || [ "$state" = kept ]; } && n=$((n + 1))
     done < "$R1_RECEIPT"
   else
     for label in $R1_SYS $R1_GUI; do n=$((n + 1)); done
@@ -710,16 +716,16 @@ R1_ERRS=0
 reenable_r1() {
   local dom label list state eff cur after
   R1_GIVEN=0; R1_WAIT=0; R1_ERRS=0
-  # Every label of the lists gets its line once. "kept": the unit's receipt says the owner had the
-  # job disabled before the unit; it stays disabled and retire_stale() handles that entry.
+  # Every label of the lists gets its line once, open (no state) until it is settled. The unit's
+  # receipt cannot tell the owner's pre-unit disable from ours, so none is kept (see the R1 note
+  # above); a "kept" line of the earlier helper is reopened.
   : > "$R1_RECEIPT.new" || return 1
-  [ ! -f "$R1_RECEIPT" ] || cat "$R1_RECEIPT" >> "$R1_RECEIPT.new"
+  [ ! -f "$R1_RECEIPT" ] || awk -F '\t' -v OFS='\t' '$3 == "kept" { $3 = "" } { print }' "$R1_RECEIPT" >> "$R1_RECEIPT.new"
   for dom in system "$GUI_DOMAIN"; do
     case "$dom" in system) list=$R1_SYS ;; *) list=$R1_GUI ;; esac
     for label in $list; do
       r1_has "$dom" "$label" && continue
-      if [ "$(receipt_orig "$dom" "$label")" = true ]; then state=kept; else state=''; fi
-      printf '%s\t%s\t%s\n' "$dom" "$label" "$state" >> "$R1_RECEIPT.new" || return 1
+      printf '%s\t%s\t\n' "$dom" "$label" >> "$R1_RECEIPT.new" || return 1
     done
   done
   mv -f "$R1_RECEIPT.new" "$R1_RECEIPT" || return 1
