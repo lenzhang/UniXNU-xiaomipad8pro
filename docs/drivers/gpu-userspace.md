@@ -1058,3 +1058,80 @@ refuse a collection without the va/sizes line and a seed without 0009's message.
 K27_KERNEL=<k27 tree>/out/k27/kernel-k27-0064-native.macho PIANO_GPU=2 PIANO_VMM_PRESENT=0 tooling/k27/build-native-image.sh
 DESK_RTC_OFFSET=1794397906 tooling/k27/build-desktop-images.sh desk-dev
 ```
+
+### Family answer = feature truth (2026-12-09)
+
+The public contract is Apple's [Metal feature set tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf), edition
+2026-10-23, pp. 3–6 (feature availability) and pp. 7–18 (limits and formats), and Apple's [Metal Shading Language
+Specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf), edition 2026-06-04, §§2.4 and 6.8.
+The first says that Metal 3 is the combined Metal 1/2/3 programming model, not a promise that every Apple-only feature exists on a
+Mac; the second lists `simdgroup_half8x8`, `simdgroup_bfloat8x8` and `simdgroup_float8x8`. It does not list 16x16 or integer
+simdgroup matrices. Those two forms are therefore recorded below as unsupported forms, not silently added to Apple7's public
+promise.
+
+There are two different questions in the existing implementation. `Device::supports_family` is a **strict audit**: every published
+row must be exact (`metal2vulkan-runtime/src/families/mod.rs:401-409`). The bridge's `TARGET_FAMILIES` is the **OS compatibility
+answer**: Apple1–3 and Common1–2 are answered YES even with waivers, because Core Image and QuartzCore otherwise take paths this
+machine cannot run; every waived operation still refuses where it is used (`AdrenoMetal/bridge/NativeMetalObjects.rs:649-656`). Even
+Apple3 is not strict-audit clean on A830 (its hostsim blockers include depth resolve, linear textures, tessellation, indirect draws,
+texture swizzle and fast resource loading). Thus "highest family with zero waived rows" is not a useful shipping answer here: it is
+not even Apple3. The owner-selected compatibility target is Apple7 + Metal3, with the waivers enumerated below and with each
+individual capability query left truthful. Apple8+, Common3, Metal4 and Metal4-tensor are not target families.
+
+In the table, **supported** means that the installed translator and runtime lower the operation on A830, not that an application has
+already exercised it on the tablet. **Unsupported / waived** means a strict family audit blocks the row; the corresponding selector
+or encoder must not be flipped to YES by the family patch. **Live** marks a code-supported path whose correctness still needs the
+out-of-process application check. Source abbreviations: `T` = the installed translator's `crates/` tree (base `624bab39` plus the
+installed lineage); `F` = the installed frontend series; `M` = Mesa `74d4e41b2bb1`, `src/freedreno/vulkan/tu_device.cc`.
+
+| Apple6 / Apple7 / Metal3 row | A830 lowering and the individual answer | Verdict |
+| --- | --- | --- |
+| SIMD barrier | Cross-lane BASIC is tiered; Turnip publishes compute BASIC (`T/metal2vulkan/src/device/subgroup.rs:18-40`, `M:954-965`). | supported |
+| SIMD permute, shuffle up/down/xor/broadcast | SHUFFLE, SHUFFLE_RELATIVE and BALLOT lower, including the 32-lane clusters inside Turnip's 64-lane subgroup (`T/metal2vulkan/src/lower/simd/group.rs:251-298`, `M:954-965`). | supported; Live for matrix pipelines |
+| SIMD and quad reductions / prefix scans | Arithmetic reductions use Turnip ARITHMETIC + CLUSTERED; scans use the bounded ballot/shuffle `lane_scan` (`T/metal2vulkan/src/lower/simd/group.rs:96-116,942-996`, `M:957-965`). | supported; Live |
+| 8x8 `half` / `bfloat` / `float` matrices | Per-lane fragments, shuffle multiply-accumulate, load/store/fill are lowered for kernels (`T/metal2vulkan/src/lower/simd/matrix.rs:1-49,290-385`). | supported in compute; Live |
+| 16x16 matrices; i8/i32 matrices | Explicitly refused (`matrix.rs:47-49,96-105,298-306`). Not in the cited MSL edition's public 8x8 type list. | unsupported form; no capability claim |
+| Threadgroup memory | 32 KiB is both Apple's Apple4+ row and the answer ggml reads; Turnip takes `cs_shared_mem_size` (`T/metal2vulkan-runtime/src/capabilities.rs:105-110`, `M:1231`). | supported |
+| `bfloat` scalar/vector and bf16 matrix cells | Held widened exactly; the family row is Exact (`T/metal2vulkan-runtime/src/families/features.rs:1245-1260`; `matrix.rs:39-42,96-104`). | supported; Live for bf16 execution |
+| Argument buffers tier 2 | Device addresses plus descriptor indexing derive Tier2; the A830 host device answers Tier2 (`T/metal2vulkan/src/device/metal.rs:130-167`; `families/features.rs:1321-1329`). | supported |
+| Function pointers in compute and render | Visible tables and pointer calls lower through the pipeline's function directory (`families/features.rs:1424-1440`). | supported |
+| Render / compute dynamic libraries; binary archives | Runtime linking and archive paths are built (`families/features.rs:1441-1453`). | supported |
+| Floating-point and texture atomics | Float atomics use the exact CAS fallback; R32 integer texture atomics come from the format audit (`families/features.rs:906-912,1245-1260`). | supported |
+| Programmable blending / framebuffer reads | Ordered input attachments lower and `isFramebufferReadSupported` comes from that row (`families/features.rs:1002-1030`; `T/metal2vulkan-runtime/src/private_properties.rs:274-280,651`). Raster-order groups below are a different row. | supported code path; Live for stale reads |
+| Programmable sample positions | The public query is answered from `VK_EXT_sample_locations`; A830 hostsim answers YES (`T/metal2vulkan-runtime/src/capabilities.rs:157-159,260-267`). | supported |
+| Array-of-textures read/write, cube arrays, read/write textures, layered rendering, multiple viewports, primitive ID, barycentrics, stencil feedback, nonuniform threadgroups, memory barriers, resource/placement heaps, store+resolve, memoryless/deferred store, MSAA blits | Their device-backed rows are Exact on the A830 host device; the decisions are per feature in `families/features.rs:918-995,1046-1114,1120-1139,1192-1199,1455-1459`. | supported |
+| ASTC LDR/HDR and BC formats | ASTC (including HDR) passes the format audit. BC is per-device before Apple9, not an Apple7 requirement; this device answers `supportsBCTextureCompression=YES` (`families/features.rs:869-898`; frontend `bridge-supportsBC`). | supported; BC not a family promise |
+| Separate depth/stencil resolve; MSAA depth resolve; stencil `DepthResolvedSample` | Layered/sample-refusal and min/max gaps remain (`families/features.rs:1031-1045`). | unsupported / waived |
+| Linear textures | Texture views and copies still have the listed runtime gap (`families/features.rs:918-924`). | unsupported / waived |
+| Tessellation, indirect tessellation | Post-tessellation and indirect-render cases remain refused (`families/features.rs:1209-1217,1349-1352`). | unsupported / waived |
+| Indirect draw arguments; render ICBs and their memory barriers | The host-step/runtime gaps remain (`families/features.rs:1317-1352`). | unsupported / waived |
+| Border color | A830 lacks the required RGBA4 opaque-black swizzle property; hostsim names `SamplerBorderColor` (`families/features.rs:899-905`). | unsupported / waived |
+| Imageblocks; tile shaders; imageblock coverage; nonsquare tile dispatch | Multisample/layer/odd-side and imageblock-master cases remain; the frontend explicitly answers `supportsTileShaders=NO` and `supportsImageBlocks=NO` (`families/features.rs:1353-1390`; F/0121). | unsupported / waived; selectors stay NO |
+| Post-depth coverage | A830 lacks `VK_EXT_post_depth_coverage` (`families/features.rs:1218-1238`). | unsupported / waived |
+| Raster order groups | A830 has neither fragment pixel nor sample interlock; the public query is NO. This must not be inferred from programmable blending (`families/features.rs:1140-1149`; `capabilities.rs:239-249`). | unsupported / waived |
+| Texture swizzle | The texture-buffer `ulong` form is still refused (`families/features.rs:985-989`). | unsupported / waived |
+| Sparse color/depth/stencil textures; sparse heaps | Runtime tile-map/access-counter gaps remain and the frontend answers all three public sparse selectors NO (`families/features.rs:1460-1473`; F/0120). | unsupported / waived; selectors stay NO |
+| Variable rasterization rate; vertex amplification | Layered-map/scissor and tessellated-amplification cases remain (`families/features.rs:1150-1191`). | unsupported / waived |
+| Mesh shading / indirect mesh | A830 has no mesh/task shader features (`families/features.rs:1391-1412`). | unsupported / waived |
+| Ray tracing in compute or render | A830 has no ray query/acceleration structure; frontend `supportsRaytracing*` stays NO (`families/features.rs:1413-1422`; F/0096). | unsupported / waived; selectors stay NO |
+| Global built-ins/bindings; coherent texture memory | Stage-I/O and coherent-texture lowering remain refused (`families/features.rs:1240-1243,1274-1286`). | unsupported / waived |
+| Per-pipeline validation, shader logging, residency sets | Runtime pieces are gaps (`families/features.rs:1475-1481`; F/0105 implements the frontend objects, not the missing shader/runtime semantics). | unsupported / waived |
+| Fragment visibility accumulation; texture view pools; color attachment mapping | Their render/runtime gaps remain (`families/features.rs:1200-1207,1481-1483`). | unsupported / waived |
+| 2x1 / 1x2 block reads; integer texture-coordinate offsets | Not lowered (`families/features.rs:996-1000`). | unsupported / waived |
+| Fast resource loading | `MTLIOCommandQueue` remains a gap (`families/features.rs:1475-1479`). | unsupported / waived |
+| MetalFX spatial/temporal/frame interpolation | Framework rows, not a device feature (`families/mod.rs:69-75`; `features.rs:859-867`). | not a family blocker; app/Live |
+| Metal4 API, argument tables, command allocators, decoupled queues, command barriers, compilation contexts, pipeline datasets, flexible render state | The Metal4 programming model is not implemented (`families/mod.rs:47-48,360-363`). | unsupported; Metal4=NO |
+| Metal4 ML encoding, tensors / `matmul2d`, tensor-family answer, performance-counter heaps | Metal4-only rows. AIR `matmul2d` synthesis in the translator does not implement the MTL4 API or make Metal4/tensor support true (`families/features.rs:1485-1489`). | unsupported; Metal4 and Metal4-tensor=NO |
+| Apple8+ additions (lossy compression, SIMD shift/fill, sparse depth/stencil, indirect mesh, 64-bit atomics) | Outside the selected target; several also have explicit device/runtime gaps. | unsupported as a family; Apple8+=NO |
+
+The resulting rule is deliberately narrow: **every caller receives the same Apple6=YES, Apple7=YES and Metal3=YES compatibility
+answer; no caller receives Apple8+, Metal4 or a tensor family**. This removes the caller allow-list, not the operation-level
+refusals. In particular, a family YES is not evidence that tile shaders, imageblocks, raster-order groups, mesh/ray/sparse paths or
+16x16/integer matrices work. Those rows stay NO or refuse, and the broad-application tablet run is a hard gate because programs
+that gate solely on `supportsFamily:` can still choose one of the waived paths.
+
+For llama.cpp, the relevant subset is much smaller and is covered without those waivers: ggml's reduction/permute, 32 KiB
+threadgroup tiles, 8x8 floating/bfloat matrices and bfloat lowering are the rows above. The measured pre-change problem was the
+frontend's unconditional Apple6/Apple7/Metal3 NO, which made ggml reject every MUL_MAT before pipeline creation. The post-change
+question is therefore not "did the family number change" but "did the GPU pipelines translate and run without taking any waived
+row"; the application/refusal checklist is part of the change's acceptance gate.
