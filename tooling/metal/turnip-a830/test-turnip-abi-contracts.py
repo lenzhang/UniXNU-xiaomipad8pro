@@ -248,6 +248,18 @@ class TurnipContracts(unittest.TestCase):
                     self.assertTrue(parse_patch(path))
         self.assertCountEqual(names, [path.name for patches in self.series.values() for path in patches])
 
+    def test_raytracing_fuse_contract(self):
+        backend = self.patch("mesa", 1)["src/freedreno/vulkan/tu_knl_darwin.cc"]
+        line = "device->has_raytracing = !!(info->flags & NativeAdrenoDeviceRaytracing);"
+        self.assertIn(line, backend)
+        self.assertEqual(backend.count("device->has_raytracing ="), 1)
+        self.assertNotIn("device->has_raytracing = false;", backend)
+        start = read(A830 / "Adreno830Start.cpp")
+        log = 'IOLog("PianoA830: sw-fuse 0x%08x raytracing %d\\n",fuse,'
+        self.assertEqual(start.count(log), 1)
+        self.assertIn("d->sw_fuse=fuse;", start)
+        self.assertIn("d->sw_fuse&A8XX_CX_MISC_SW_FUSE_RAYTRACING?NativeAdrenoDeviceRaytracing:0u", start)
+
     def test_bo_cache_panel_budget_contract(self):
         prefix = "src/freedreno/vulkan/"
         backend = self.patch("mesa", 18)[prefix + "tu_knl_darwin.cc"]
@@ -415,6 +427,10 @@ static_assert(NativeAdrenoParamsOwnedCoherent == 2);
 static_assert(!(NativeAdrenoParamsHostImport & unsigned(NativeAdrenoParamsOwnedCoherent)));
 static_assert(!(NativeAdrenoParamsGpuPrivate & (NativeAdrenoParamsHostImport | unsigned(NativeAdrenoParamsOwnedCoherent))));
 static_assert(!(NativeAdrenoDeviceClientIova & NativeAdrenoDeviceCachedCoherent));
+static_assert(NativeAdrenoAbiVersion == 3);   /* a new DeviceInfo flag is additive; the record and handshake stay v3 */
+static_assert(NativeAdrenoDeviceRaytracing == 4);
+static_assert(!(NativeAdrenoDeviceRaytracing &
+                (NativeAdrenoDeviceClientIova | NativeAdrenoDeviceCachedCoherent)));
 static_assert(unsigned(kmd::NativeAdrenoParamsOwnedCoherent) == unsigned(NativeAdrenoParamsOwnedCoherent));
 static_assert(unsigned(fallback::NativeAdrenoParamsGpuPrivate) == unsigned(NativeAdrenoParamsGpuPrivate));
 static_assert(unsigned(fallback::NativeAdrenoBoAllocGpuPrivate) == unsigned(NativeAdrenoBoAllocGpuPrivate));

@@ -40,6 +40,15 @@ Against the VM-era Mesa tree of tooling/metal/UPSTREAM (cecc0e9 + UniXNU-turnip 
     device->gmem_size = debug_get_num_option("TU_GMEM", info->gmem_bytes);
     device->gmem_base = info->gmem_base;
     device->uche_trap_base = info->uche_trap_base;
+@@ -1704,7 +1714,7 @@
+    device->has_lazy_bos = device->has_set_iova && debug_get_bool_option("TU_DARWIN_LAZY_BOS", true);
+    device->has_sparse = false;
+    device->has_sparse_prr = false;
+-   device->has_raytracing = false;
++   device->has_raytracing = !!(info->flags & NativeAdrenoDeviceRaytracing);
+    device->has_preemption = false;
+    device->is_perf_cntr_selectable = false;
+    device->has_cached_coherent_memory = !!(info->flags & NativeAdrenoDeviceCachedCoherent);
 --- a/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin_virtgpu.cc
 @@ -125,14 +125,18 @@
