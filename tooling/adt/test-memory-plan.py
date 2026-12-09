@@ -309,8 +309,11 @@ class PilAdoptionFixtures(unittest.TestCase):
         cls.mp = MemoryPlan()
 
     def plan(self, status='disabled', name='mpss@8ba00000', reg=MPSS):
+        return self.plan_nodes([(name, reg[0], reg[1], status)])
+
+    def plan_nodes(self, nodes):
         banks, grants = sku('16g')
-        fdt = Fdt().build(banks, grants, HELD, nodes=[(name, reg[0], reg[1], status)])
+        fdt = Fdt().build(banks, grants, HELD, nodes=nodes)
         return self.mp.build(fdt, FDT_PA, conventional(banks), 120 * MiB)
 
     def final_map(self):
@@ -336,6 +339,45 @@ class PilAdoptionFixtures(unittest.TestCase):
         self.assertEqual((released.level, released.pil_mpss_count), (0, 1))
         self.assertIn((0x89d80000, PIL_MODEM[1] - 0x89d80000), ranges(released, 'low'))   # the modem span, whole
         self.assertEqual(released.outside_bytes - held.outside_bytes, MPSS[1])
+
+    def test_stock_tree_mpss_rows_need_the_two_surveys(self):
+        """Header-v4 installed boot: the real stock name with no status is one unproven row. Only stopped + stopped adopts;
+        running or either unknown refuses and re-holds exactly as today. Stock + disabled and the UniXNU name need no survey."""
+        for status in (None, 'okay'):
+            with self.subTest(status=status):
+                p = self.plan(status=status, name='mpss_region@8ba00000')
+                self.assertEqual((p.level, p.pil_mpss_count, p.pil_mpss_unproven), (0, 1, 1))
+                self.assertEqual(p.pil_mpss_node, b'mpss_region@8ba00000')
+                self.assertTrue(self.mp.finalize(p, self.final_map(), [], ADSP_STOPPED, ADSP_STOPPED))
+                self.assertEqual((p.pil_pages, p.pil_gate), (PIL_PAGES, PIL_MPSS | PIL_ADSP | PIL_DMA | PIL_ADOPTED))
+        for verdict in (ADSP_RUNNING, ADSP_UNKNOWN):
+            with self.subTest(verdict=verdict):
+                p = self.plan(status=None, name='mpss_region@8ba00000')
+                today = self.plan(status='okay')
+                self.assertTrue(self.mp.finalize(today, self.final_map(), []))
+                self.assertTrue(self.mp.finalize(p, self.final_map(), [], ADSP_STOPPED, verdict))
+                self.assertEqual((p.pil_pages, p.pil_gate & (PIL_MPSS | PIL_ADOPTED)), (0, 0))
+                self.assertEqual(ranges(p, 'outside'), ranges(today, 'outside'))
+        p = self.plan(status='disabled', name='mpss_region@8ba00000')
+        self.assertEqual((p.pil_mpss_count, p.pil_mpss_unproven), (1, 0))
+        self.assertTrue(self.mp.finalize(p, self.final_map(), [], ADSP_STOPPED, ADSP_RUNNING))
+        self.assertEqual(p.pil_pages, PIL_PAGES, 'stock + disabled is the established route and ignores the MPSS verdict')
+        p = self.plan(status='okay')
+        self.assertEqual((p.pil_mpss_count, p.pil_mpss_unproven), (0, 0), 'plain mpss@ + okay never takes the survey route')
+
+    def test_stock_tree_bad_rows_and_two_candidates_stay_held(self):
+        for reg in ((PIL_MODEM[1], 0x80000), (MPSS[0], 0x20000000), (0x8000000, 0x1000)):
+            with self.subTest(reg=hex(reg[0])):
+                p = self.plan(status=None, name='mpss_region@8ba00000', reg=reg)
+                self.assertEqual(p.pil_mpss_count, 0)
+        stock = ('mpss_region@8ba00000', MPSS[0], MPSS[1], None)
+        disabled = ('mpss@8ba00000', MPSS[0], MPSS[1], 'disabled')
+        for nodes in ((stock, stock), (disabled, stock)):
+            with self.subTest(nodes=len(nodes)):
+                p = self.plan_nodes(nodes)
+                self.assertEqual((p.level, p.pil_mpss_count, p.pil_mpss_unproven), (0, 0, 0))
+                self.assertTrue(self.mp.finalize(p, self.final_map(), [], ADSP_STOPPED, ADSP_STOPPED))
+                self.assertEqual((p.pil_pages, p.pil_gate & PIL_MPSS), (0, 0))
 
     def test_a_disabled_mpss_outside_the_modem_span_stays_held(self):
         for reg in ((0x9b000000, 0x80000), (0x8ba00000, 0x20000000), (0x8000000, 0x1000)):

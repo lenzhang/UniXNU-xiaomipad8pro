@@ -1,9 +1,9 @@
 diff --git a/DarwinBootPkg/Driver/AdspState.h b/DarwinBootPkg/Driver/AdspState.h
 new file mode 100644
-index 0000000..1862ff6
+index 0000000..f6268b1
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/AdspState.h
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,216 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_ADSP_STATE_H
 +#define DARWINBOOT_ADSP_STATE_H
@@ -22,6 +22,9 @@ index 0000000..1862ff6
 +// DSP's two items absent (a DSP that ran this boot has made them), the AOSS magic and the RSC id sane. A DSP item present is
 +// RUNNING (or was: the hand-off cannot tell), anything unreadable, malformed, unmapped or over the read budget is UNKNOWN:
 +// both refuse. A bounded read count stands for the timeout: the walks cannot spin on a SMEM the DSP keeps rewriting.
++// The same reader also proves gate (a)'s stock-named modem rows: ExtraRamMpssState selects the APPS/MPSS partition (hosts 0
++// and 1) and requires the modem-made SMP2P item 435 and GLINK RX item 480 absent. It uses the same SMEM/AOSS/RSC addresses,
++// read budget, mapping rules and stopped/running/unknown answers; it adds no write, allocation, timeout loop or new mechanism.
 +//
 +// Like InheritedDma.h this header has no EDK2 or libc dependency, so the host test runs the production reader. The platform
 +// supplies, before including it, InheritedDma.h's INHERITED_DMA_READABLE (Device-mapped page) and INHERITED_DMA_READ, and
@@ -44,6 +47,8 @@ index 0000000..1862ff6
 +#define ADSP_ITEM_GLINK_DESC 478u               // apps-made
 +#define ADSP_ITEM_GLINK_TX   479u               // apps-made
 +#define ADSP_ITEM_GLINK_RX   480u               // kItemGlinkRx: the DSP's FIFO
++#define MPSS_REMOTE_PID      1u                 // the modem's SMEM host (APPS/MPSS = hosts 0 and 1)
++#define MPSS_ITEM_IN         435u               // SMP2P, the modem to the apps; GLINK RX is the same item 480
 +#ifndef ADSP_STATE_MAX_READS
 +#define ADSP_STATE_MAX_READS 20000u             // every walk of one read is bounded by this budget
 +#endif
@@ -88,8 +93,9 @@ index 0000000..1862ff6
 +static inline unsigned int AdspSmem (ADSP_STATE *S, unsigned int Offset) { return AdspRead (S, ADSP_SMEM + Offset); }
 +static inline int AdspFits (MEMORY_PLAN_U64 At, MEMORY_PLAN_U64 Length, MEMORY_PLAN_U64 Size) { return At <= Size && Length <= Size - At; }
 +
-+// The partition shared by the apps (host 0) and the DSP (host 2), as qcom_smem_partition finds it. 0 = found.
-+static inline int AdspPartition (ADSP_STATE *S, unsigned int *Offset, unsigned int *Size, unsigned int *Cacheline) {
++// The partition shared by the apps (host 0) and the remote processor, as qcom_smem_partition finds it. 0 = found.
++static inline int AdspPartition (ADSP_STATE *S, unsigned int RemotePid, unsigned int *Offset, unsigned int *Size,
++                                 unsigned int *Cacheline) {
 +  unsigned int Toc = ADSP_SMEM_SIZE - 0x1000u;
 +  if (AdspSmem (S, Toc) != ADSP_TOC_MAGIC || AdspSmem (S, Toc + 4) != 1u) { return -1; }
 +  unsigned int Count = AdspSmem (S, Toc + 8);
@@ -100,7 +106,7 @@ index 0000000..1862ff6
 +    unsigned int H0 = Hosts & 0xffffu, H1 = Hosts >> 16;
 +    if (S->over) { return -4; }
 +    if (!Off || !Bytes) { continue; }
-+    if (!((H0 == 0u && H1 == ADSP_REMOTE_PID) || (H0 == ADSP_REMOTE_PID && H1 == 0u))) { continue; }
++    if (!((H0 == 0u && H1 == RemotePid) || (H0 == RemotePid && H1 == 0u))) { continue; }
 +    if (!AdspFits (Off, Bytes, Toc) || Bytes < 32u + 32u || (Off & 7u) || (Line & (Line - 1u))) { return -3; }
 +    if (AdspSmem (S, Off) != ADSP_PART_MAGIC || AdspSmem (S, Off + 4) != Hosts || AdspSmem (S, Off + 8) != Bytes) { return -3; }
 +    unsigned int FreeUncached = AdspSmem (S, Off + 12), FreeCached = AdspSmem (S, Off + 16);
@@ -143,11 +149,11 @@ index 0000000..1862ff6
 +  return -7;
 +}
 +
-+// The DSP's SMP2P "slave-kernel" word (what PianoAdsp's survey reports), -1 when the item is not valid or has no such entry.
-+static inline int AdspSlave (ADSP_STATE *S, unsigned int Data, unsigned int Bytes) {
++// The remote processor's SMP2P "slave-kernel" word (what PianoAdsp's survey reports), -1 when absent or malformed.
++static inline int AdspSlave (ADSP_STATE *S, unsigned int RemotePid, unsigned int Data, unsigned int Bytes) {
 +  unsigned int Counts, Valid;
 +  if (Bytes < 20u || AdspSmem (S, Data) != ADSP_SMP2P_MAGIC || (AdspSmem (S, Data + 4) & 0xffu) != 1u) { return -1; }
-+  if (AdspSmem (S, Data + 8) != ADSP_REMOTE_PID) { return -1; }          // the DSP writes its own pid as local, the apps' (0) as remote
++  if (AdspSmem (S, Data + 8) != RemotePid) { return -1; }               // remote's local pid; the apps' (0) is the remote pid
 +  Counts = AdspSmem (S, Data + 12); Valid = Counts >> 16;
 +  if ((Counts & 0xffffu) > 16u || Valid > (Counts & 0xffffu) || Bytes < 20u + 20u * Valid) { return -1; }
 +  for (unsigned int Index = 0; Index < Valid; ++Index) {
@@ -160,31 +166,36 @@ index 0000000..1862ff6
 +  return -1;
 +}
 +
-+// The state of the audio DSP at this moment, reads only. MayMap lets the Device pages of the AOSS and the RSC be added to the
-+// firmware's map before ExitBootServices (as InheritedDma.h does); the SMEM is never mapped here, only checked.
-+static inline unsigned int ExtraRamAdspState (int MayMap, ADSP_STATE *S) {
++// The state of one remote processor at this moment, reads only. MayMap lets the Device pages of the AOSS and the RSC be added
++// to the firmware's map before ExitBootServices; the SMEM is never mapped here, only checked. The ADSP scans its three apps-made
++// items as diagnostic context too; the modem scans only its own two items. Both use the same walk, bounds and verdicts.
++static inline unsigned int ExtraRamRemoteState (int MayMap, ADSP_STATE *S, unsigned int RemotePid, unsigned int ItemIn,
++                                                int AdspItems) {
 +  unsigned int Part = 0, Size = 0, Line = 0, Data = 0, Bytes = 0;
-+  static const unsigned int Ids[5] = { ADSP_ITEM_IN, ADSP_ITEM_OUT, ADSP_ITEM_GLINK_DESC, ADSP_ITEM_GLINK_TX, ADSP_ITEM_GLINK_RX };
++  unsigned int Ids[5] = { ItemIn, AdspItems ? ADSP_ITEM_OUT : ADSP_ITEM_GLINK_RX,
++                          ADSP_ITEM_GLINK_DESC, ADSP_ITEM_GLINK_TX, ADSP_ITEM_GLINK_RX };
++  unsigned int Count = AdspItems ? 5u : 2u;
 +  int Rc;
 +  S->state = MEMORY_PLAN_ADSP_UNKNOWN; S->why = ADSP_WHY_SMEM_MAP; S->reads = 0; S->over = 0;
 +  S->partition = -1; S->items = 0; S->slave = -1; S->aoss = 0; S->rsc_id = 0;
 +  for (unsigned int Page = 0; Page < ADSP_SMEM_SIZE; Page += (unsigned int)EXTRA_PAGE) {
 +    if (!ADSP_STATE_SMEM_READABLE (ADSP_SMEM + Page)) { return S->state; }
 +  }
-+  S->partition = AdspPartition (S, &Part, &Size, &Line);
++  S->partition = AdspPartition (S, RemotePid, &Part, &Size, &Line);
 +  if (S->over) { S->why = ADSP_WHY_BUDGET; return S->state; }
 +  if (S->partition == -1) { S->why = ADSP_WHY_TOC; return S->state; }
 +  if (S->partition) { S->why = ADSP_WHY_PARTITION; return S->state; }
-+  for (unsigned int Index = 0; Index < 5; ++Index) {
++  for (unsigned int Index = 0; Index < Count; ++Index) {
 +    Rc = AdspFind (S, Part, Size, Line, Ids[Index], &Data, &Bytes);
 +    if (S->over) { S->why = ADSP_WHY_BUDGET; return S->state; }
 +    if (Rc == 0) {
-+      S->items |= 1u << Index;
-+      if (Index == 0) { S->slave = AdspSlave (S, Data, Bytes); }
++      unsigned int Bit = (!AdspItems && Index == 1) ? 4u : Index;
++      S->items |= 1u << Bit;
++      if (Index == 0) { S->slave = AdspSlave (S, RemotePid, Data, Bytes); }
 +    } else if (Rc != -7) { S->why = ADSP_WHY_WALK; return S->state; }
 +  }
 +  if (S->over) { S->why = ADSP_WHY_BUDGET; return S->state; }
-+  // The DSP's own items: a DSP that ran this boot made both. The apps' three say only that someone allocated them.
++  // The remote's own items: a processor that ran this boot made them. The ADSP apps' three are not ownership evidence.
 +  if (S->items & (1u << 0)) { S->state = MEMORY_PLAN_ADSP_RUNNING; S->why = ADSP_WHY_ITEM_IN; return S->state; }
 +  if (S->items & (1u << 4)) { S->state = MEMORY_PLAN_ADSP_RUNNING; S->why = ADSP_WHY_ITEM_RX; return S->state; }
 +  if (!INHERITED_DMA_READABLE (ADSP_AOSS & ~(EXTRA_PAGE - 1), MayMap)) { S->why = ADSP_WHY_AOSS; return S->state; }
@@ -200,9 +211,17 @@ index 0000000..1862ff6
 +  return S->state;
 +}
 +
++static inline unsigned int ExtraRamAdspState (int MayMap, ADSP_STATE *S) {
++  return ExtraRamRemoteState (MayMap, S, ADSP_REMOTE_PID, ADSP_ITEM_IN, 1);
++}
++
++static inline unsigned int ExtraRamMpssState (int MayMap, ADSP_STATE *S) {
++  return ExtraRamRemoteState (MayMap, S, MPSS_REMOTE_PID, MPSS_ITEM_IN, 0);
++}
++
 +#endif
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 963e266..e9c6300 100644
+index 963e266..18e65d4 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -3,12 +3,14 @@
@@ -857,7 +876,7 @@ index 963e266..e9c6300 100644
    UINT64                          RamdiskAddress;
    UINTN                           RamdiskOffset;
    UINTN                           RamdiskBytes;
-@@ -786,15 +1006,28 @@ Boot (
+@@ -786,15 +1006,31 @@ Boot (
    VOID                            *Policies;
    UINTN                           PolicySize;
    UINTN                           PolicyOffset;
@@ -891,10 +910,13 @@ index 963e266..e9c6300 100644
 +  ADSP_STATE                      AdspBefore;
 +  ADSP_STATE                      AdspFinal;
 +  UINT32                          AdspVerdict;
++  ADSP_STATE                      MpssBefore;
++  ADSP_STATE                      MpssFinal;
++  UINT32                          MpssVerdict;
    UINT64                          PolicyAddress;
    DARWIN_BOOT_ARGS                *Args;
    EFI_MEMORY_DESCRIPTOR           *Map;
-@@ -838,9 +1071,15 @@ Boot (
+@@ -838,9 +1074,18 @@ Boot (
    PolicySize = 0;
    TreePath = NULL;
    Map = NULL;
@@ -907,12 +929,15 @@ index 963e266..e9c6300 100644
 +  AdspVerdict = MEMORY_PLAN_ADSP_UNKNOWN;
 +  ZeroMem (&AdspBefore, sizeof (AdspBefore));
 +  ZeroMem (&AdspFinal, sizeof (AdspFinal));
++  MpssVerdict = MEMORY_PLAN_ADSP_UNKNOWN;
++  ZeroMem (&MpssBefore, sizeof (MpssBefore));
++  ZeroMem (&MpssFinal, sizeof (MpssFinal));
 +  Fdt = NULL;
 +  FdtAddress = FdtBytes = 0;
    Address = 0;
    Capacity = 0;
    Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-@@ -873,15 +1112,15 @@ Boot (
+@@ -873,15 +1118,15 @@ Boot (
    TrustCacheOffset = MAX_UINTN;
    AddonOffset = MAX_UINTN;
    PolicyOffset = MAX_UINTN;
@@ -935,7 +960,7 @@ index 963e266..e9c6300 100644
    }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
-@@ -946,78 +1185,40 @@ Boot (
+@@ -946,78 +1191,40 @@ Boot (
    }
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
@@ -979,7 +1004,14 @@ index 963e266..e9c6300 100644
 -      Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx published: conventional memory reserved\n",
 -             ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size);
 -      ExtraAllocated[ExtraIndex++] = TRUE;
--    }
++    Fdt = MemoryPlanFdt (&FdtAddress, &FdtBytes);
++    MemoryPlanBuild (&Plan, Fdt, Fdt ? FdtBytes : 0, FdtAddress, Uefi, (unsigned int)UefiCount, Used,
++                     Kernel.Base & (BLOCK_SIZE - 1));
++    if (Plan.level == MEMORY_PLAN_LEVEL_REFUSE) {
++      MemoryPlanPrint (&Plan);
++      DiagDraw (L"NO WINDOW: no conventional run holds a 3 GiB window", 0);
++      Status = EFI_OUT_OF_RESOURCES; MemoryPlanRefused ("plan", Status); goto Fail;
+     }
 -    for (ExtraIndex = 0; ExtraIndex < ARRAY_SIZE (DarwinExtraRamRegion0); ExtraIndex++) {
 -      CONST DARWIN_EXTRA_ALLOWED *Allowed = &DarwinExtraRamRegion0[ExtraIndex];
 -      EFI_PHYSICAL_ADDRESS RunBase = Allowed->run.base;
@@ -1010,14 +1042,7 @@ index 963e266..e9c6300 100644
 -             Decision == DarwinExtraRamReserve ? "conventional memory reserved" : "EfiReservedMemoryType");
 -      ExtraRuns[ExtraCount] = Allowed->run;
 -      ExtraAllocated[ExtraCount++] = (Decision == DarwinExtraRamReserve);
-+    Fdt = MemoryPlanFdt (&FdtAddress, &FdtBytes);
-+    MemoryPlanBuild (&Plan, Fdt, Fdt ? FdtBytes : 0, FdtAddress, Uefi, (unsigned int)UefiCount, Used,
-+                     Kernel.Base & (BLOCK_SIZE - 1));
-+    if (Plan.level == MEMORY_PLAN_LEVEL_REFUSE) {
-+      MemoryPlanPrint (&Plan);
-+      DiagDraw (L"NO WINDOW: no conventional run holds a 3 GiB window", 0);
-+      Status = EFI_OUT_OF_RESOURCES; MemoryPlanRefused ("plan", Status); goto Fail;
-     }
+-    }
 -    Status = EFI_SUCCESS;
 -    Print (L"DARWINBOOT: extra-ram %u runs, %lu MiB outside the window 0x%lx\n", (UINT32)ExtraCount,
 -           DarwinExtraRamTotal (ExtraRuns, (unsigned)ExtraCount) >> 20, Address);
@@ -1042,7 +1067,7 @@ index 963e266..e9c6300 100644
    TrustCacheAddress = RamdiskAddress + RamdiskBytes;
    AddonAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
    PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
-@@ -1029,23 +1230,22 @@ Boot (
+@@ -1029,23 +1236,22 @@ Boot (
    }
    ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
    for (Index = 0; Index < Kernel.Count; Index++) {
@@ -1070,7 +1095,7 @@ index 963e266..e9c6300 100644
    if (Request->Ramdisk != NULL) {
      if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
      else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
-@@ -1074,15 +1274,56 @@ Boot (
+@@ -1074,15 +1280,67 @@ Boot (
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
    Root->Close (Root); Root = NULL;
@@ -1086,9 +1111,19 @@ index 963e266..e9c6300 100644
 +    DEBUG ((DEBUG_ERROR, "DARWINBOOT: inherited DMA before ExitBootServices %d why %a %a 0x%x 0x%x\n", (INT32)ExtraDmaCount,
 +            ExtraRamWhyName (DmaWhyBefore.reason), ExtraRamCtrlName (DmaWhyBefore.controller), DmaWhyBefore.a, DmaWhyBefore.b));
 +    // The PIL spans (the modem span and the pil-tail, EfiReserved in the firmware's map) enter the VM only when three gates agree.
-+    // Each outcome is on the panel BEFORE anything is adopted, and the ADSP read is announced before it is made: it only reads.
-+    Print (L"DARWINBOOT: memory-plan pil gate (a) mpss node status disabled: %a (%u row(s), held-skip %a)\n",
-+           Plan.pil_mpss_count ? "yes" : "no", Plan.pil_mpss_count, Plan.pil_mpss_count ? "on" : "off, mpss stays held");
++    // Each outcome is on the panel BEFORE anything is adopted, and every remote-processor read is announced before it is made.
++    Print (L"DARWINBOOT: memory-plan pil gate (a) mpss node %a route %a (%u row(s), held-skip %a)\n",
++           Plan.pil_mpss_count ? Plan.pil_mpss_node : "none",
++           Plan.pil_mpss_count ? (Plan.pil_mpss_unproven ? "stock-name+survey" : "disabled") : "none",
++           Plan.pil_mpss_count, Plan.pil_mpss_count ? "on" : "off, mpss stays held");
++    if (Plan.pil_mpss_unproven) {
++      Print (L"DARWINBOOT: memory-plan pil gate (a) reading the MPSS state (reads only: SMEM APPS/MPSS partition, AOSS, RSC)\n");
++      MpssVerdict = ExtraRamMpssState (TRUE, &MpssBefore);
++      Print (L"DARWINBOOT: memory-plan pil gate (a) MPSS %a why %u reads %u partition %d items 0x%x slave %d aoss 0x%x rsc 0x%x\n",
++             MpssVerdict == MEMORY_PLAN_ADSP_STOPPED ? "stopped" : MpssVerdict == MEMORY_PLAN_ADSP_RUNNING ? "running" : "unknown",
++             MpssBefore.why, MpssBefore.reads, MpssBefore.partition, MpssBefore.items, MpssBefore.slave, MpssBefore.aoss,
++             MpssBefore.rsc_id);
++    }
 +    Print (L"DARWINBOOT: memory-plan pil gate (b) reading the ADSP state (reads only: SMEM APPS/ADSP partition, AOSS, RSC)\n");
 +    AdspVerdict = ExtraRamAdspState (TRUE, &AdspBefore);
 +    Print (L"DARWINBOOT: memory-plan pil gate (b) ADSP %a why %u reads %u partition %d items 0x%x slave %d aoss 0x%x rsc 0x%x\n",
@@ -1098,7 +1133,8 @@ index 963e266..e9c6300 100644
 +    Print (L"DARWINBOOT: memory-plan pil spans 0x%lx..0x%lx and 0x%lx..0x%lx: %a before ExitBootServices (the final reads decide)\n",
 +           (UINT64)MEMORY_PLAN_PIL_MODEM_BASE, (UINT64)MEMORY_PLAN_PIL_MODEM_END, (UINT64)MEMORY_PLAN_PIL_TAIL_BASE,
 +           (UINT64)MEMORY_PLAN_PIL_TAIL_END,
-+           (Plan.pil_mpss_count && (AdspVerdict == MEMORY_PLAN_ADSP_STOPPED) && (ExtraDmaCount >= 0)) ? "candidate" : "refused");
++           (Plan.pil_mpss_count && (!Plan.pil_mpss_unproven || MpssVerdict == MEMORY_PLAN_ADSP_STOPPED) &&
++            (AdspVerdict == MEMORY_PLAN_ADSP_STOPPED) && (ExtraDmaCount >= 0)) ? "candidate" : "refused");
 +  }
 +  // The rest of the L0 window (minus the firmware-owned holes and the [Address, Address + Used) DarwinEnter* cleans) is cleaned
 +  // to PoC with the MMU on after ExitBootServices; the runs are computed here, from the plan alone, so the line below can name them.
@@ -1132,7 +1168,7 @@ index 963e266..e9c6300 100644
    DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
            Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));
    DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\n", CommandLine));
-@@ -1095,14 +1336,14 @@ Boot (
+@@ -1095,14 +1353,14 @@ Boot (
    //
    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
    DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
@@ -1152,7 +1188,7 @@ index 963e266..e9c6300 100644
    DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
    DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
-@@ -1117,19 +1358,47 @@ Boot (
+@@ -1117,19 +1375,59 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
@@ -1181,12 +1217,24 @@ index 963e266..e9c6300 100644
 +        } else {
 +          AdspVerdict = MEMORY_PLAN_ADSP_UNKNOWN;
 +        }
++        if (Plan.pil_mpss_unproven) {
++          // Gate (a)'s stock-name route also reads again here. The log precedes the read; no boot service or console is used.
++          DEBUG ((DEBUG_ERROR, "DARWINBOOT: memory-plan pil gate (a) reading the MPSS state at hand-off (reads only)\n"));
++          if (ExtraRamMpssState (FALSE, &MpssFinal) == MEMORY_PLAN_ADSP_STOPPED && MpssVerdict == MEMORY_PLAN_ADSP_STOPPED) {
++            MpssVerdict = MEMORY_PLAN_ADSP_STOPPED;
++          } else if (MpssFinal.state == MEMORY_PLAN_ADSP_RUNNING || MpssVerdict == MEMORY_PLAN_ADSP_RUNNING) {
++            MpssVerdict = MEMORY_PLAN_ADSP_RUNNING;
++          } else {
++            MpssVerdict = MEMORY_PLAN_ADSP_UNKNOWN;
++          }
++        }
 +        UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
-+        PilStatus = MemoryPlanFinalizePil (&Plan, Uefi, (unsigned int)UefiCount, (CONST MEMORY_PLAN_RANGE *)ExtraDma,
-+                                           (int)ExtraDmaCount, AdspVerdict);
++        PilStatus = MemoryPlanFinalizePilMpss (&Plan, Uefi, (unsigned int)UefiCount, (CONST MEMORY_PLAN_RANGE *)ExtraDma,
++                                               (int)ExtraDmaCount, AdspVerdict, MpssVerdict);
 +        MemoryPlanAdtFinalize ((UINT8 *)(UINTN)TreeAddress, &Memory, &Plan, (INT32)ExtraDmaCount);
 +        ExtraRamWhyEncode (DmaWhyWords, (int)ExtraDmaBefore, &DmaWhyBefore, (int)ExtraDmaCount, &DmaWhyFinal, QuiesceStatus, &QuiesceWhy,
-+                           ExtraRamWhyPil (AdspVerdictBefore, AdspFinal.state, AdspFinal.why, AdspBefore.why, PilStatus, Plan.pil_gate));
++                           ExtraRamWhyPilMpss (AdspVerdictBefore, AdspFinal.state, AdspFinal.why, AdspBefore.why, PilStatus,
++                                               Plan.pil_gate, Plan.pil_mpss_unproven, MpssVerdict));
 +        MemoryPlanAdtWhy ((UINT8 *)(UINTN)TreeAddress, &Memory, DmaWhyWords);
 +        // Piano_Log only (the DEBUG serial port is the RAM ring: no boot service). The console line is k27 0144's.
 +        DEBUG ((DEBUG_ERROR, "DARWINBOOT: inherited DMA stop %d ufs %a (%u) usb %a (%u); final %d why %a %a 0x%x 0x%x; pil 0x%x\n",
@@ -1211,7 +1259,7 @@ index 963e266..e9c6300 100644
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-@@ -1145,10 +1414,13 @@ Fail:
+@@ -1145,10 +1443,13 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
@@ -1580,10 +1628,10 @@ index f2ee531..e69de29 100644
 -#endif
 diff --git a/DarwinBootPkg/Driver/InheritedDma.h b/DarwinBootPkg/Driver/InheritedDma.h
 new file mode 100644
-index 0000000..aecb761
+index 0000000..0f2c9f0
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/InheritedDma.h
-@@ -0,0 +1,450 @@
+@@ -0,0 +1,458 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_INHERITED_DMA_H
 +#define DARWINBOOT_INHERITED_DMA_H
@@ -2006,7 +2054,8 @@ index 0000000..aecb761
 +//   [3] the stop: UFS verdict << 24 | USB verdict << 16 | its answer & 0xffff (0 both stopped, 0xffff = -1)
 +//   [4] the stop's waits: UFS pauses << 16 | USB pauses (about 100 us each; 5000 / 10000 = ran out)
 +//   [5] Final's deciding register a, [6] Final's deciding register b (EXTRA_WHY_* above; 0 when KNOWN)
-+//   [7] the PIL gates: ADSP verdict before ExitBootServices << 28 | ADSP state at the hand-off << 24 | its why << 16 |
++//   [7] the PIL gates: combined MPSS survey verdict << 30 (two bits), MPSS route stock-name+survey << 27 |
++//       ADSP verdict before ExitBootServices << 28 (two bits) | ADSP state at the hand-off << 24 (two bits) | its why << 16 |
 +//       the before why << 8 | MemoryPlanFinalizePil's answer << 4 | plan pil_gate (MEMORY_PLAN_PIL_*: 1 mpss, 2 ADSP, 4 DMA, 8 adopted)
 +#define EXTRA_WHY_WORDS   8u
 +#define EXTRA_WHY_MAGIC   0x31594857u
@@ -2027,19 +2076,26 @@ index 0000000..aecb761
 +  Out[7] = Pil;
 +}
 +
++static inline unsigned int ExtraRamWhyPilMpss(unsigned int AdspBefore, unsigned int AdspFinal, unsigned int AdspFinalWhy,
++                                              unsigned int AdspBeforeWhy, int Finalized, unsigned int PilGate,
++                                              unsigned int MpssRoute, unsigned int MpssVerdict) {
++  return (AdspBefore & 3u) << 28 | (AdspFinal & 3u) << 24 | (AdspFinalWhy & 0xffu) << 16 | (AdspBeforeWhy & 0xffu) << 8 |
++         ((unsigned int)Finalized & 0xfu) << 4 | (PilGate & 0xfu) | (MpssRoute & 1u) << 27 |
++         ((MpssRoute & 1u) ? ((MpssVerdict & 3u) << 30) : 0u);
++}
++
 +static inline unsigned int ExtraRamWhyPil(unsigned int AdspBefore, unsigned int AdspFinal, unsigned int AdspFinalWhy,
 +                                          unsigned int AdspBeforeWhy, int Finalized, unsigned int PilGate) {
-+  return (AdspBefore & 0xfu) << 28 | (AdspFinal & 0xfu) << 24 | (AdspFinalWhy & 0xffu) << 16 | (AdspBeforeWhy & 0xffu) << 8 |
-+         ((unsigned int)Finalized & 0xfu) << 4 | (PilGate & 0xfu);
++  return ExtraRamWhyPilMpss(AdspBefore, AdspFinal, AdspFinalWhy, AdspBeforeWhy, Finalized, PilGate, 0, MEMORY_PLAN_ADSP_STOPPED);
 +}
 +
 +#endif
 diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
 new file mode 100644
-index 0000000..d6b8b80
+index 0000000..8c89f6b
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/MemoryPlan.h
-@@ -0,0 +1,861 @@
+@@ -0,0 +1,921 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_MEMORY_PLAN_H
 +#define DARWINBOOT_MEMORY_PLAN_H
@@ -2071,9 +2127,9 @@ index 0000000..d6b8b80
 +#define MEMORY_PLAN_EFI_RUNTIME         0x8000000000000000ULL
 +
 +// The two spans of the FD's PIL_Reserved row (0x89e00000, 0x19700000: EfiReservedMemoryType, UEFI never allocates there) that
-+// are dead after ExitBootServices when the modem is disabled and the ADSP is stopped: the modem span (the disabled mpss node
-+// lies inside it) and the pil-tail. The node zone between them (every DT carve node: firmware homes) and the 1 MiB below the
-+// row's end (held with ramoops and Display_Demura by the board row) are never named here.
++// are dead after ExitBootServices when the modem is disabled or twice surveyed stopped and the ADSP is stopped: the modem span
++// (the disabled mpss or stock mpss_region node lies inside it) and the pil-tail. The node zone between them (every DT carve
++// node: firmware homes) and the 1 MiB below the row's end (held with ramoops and Display_Demura by the board row) stay out.
 +#define MEMORY_PLAN_PIL_MODEM_BASE      0x89e00000ULL
 +#define MEMORY_PLAN_PIL_MODEM_END       0x9b000000ULL
 +#define MEMORY_PLAN_PIL_TAIL_BASE       0x9ee00000ULL
@@ -2081,7 +2137,7 @@ index 0000000..d6b8b80
 +#define MEMORY_PLAN_MAX_MPSS            2u
 +
 +// The three gates of the PIL adoption (plan->pil_gate bits); the spans are adopted only when all three hold.
-+#define MEMORY_PLAN_PIL_MPSS            1u    // (a) the FDT's mpss node says status = "disabled" (and lies in the modem span)
++#define MEMORY_PLAN_PIL_MPSS            1u    // (a) disabled mpss rows, or stock mpss_region rows + two stopped MPSS surveys
 +#define MEMORY_PLAN_PIL_ADSP            2u    // (b) the bounded read shows the ADSP stopped
 +#define MEMORY_PLAN_PIL_DMA             4u    // (c) the inherited-DMA list is known
 +#define MEMORY_PLAN_PIL_ADOPTED         8u    // the spans were adopted (all three held)
@@ -2147,12 +2203,15 @@ index 0000000..d6b8b80
 +  MEMORY_PLAN_RANGE outside[MEMORY_PLAN_MAX_OUTSIDE];   // phase-B final-map and inherited-DMA result
 +  MEMORY_PLAN_RANGE kept[MEMORY_PLAN_MAX_KEPT];         // inherited DMA inside a candidate run
 +  MEMORY_PLAN_RANGE high[MEMORY_PLAN_MAX_HIGH];         // allocatable runs inside the window
-+  // The PIL adoption (MemoryPlanFinalizePil): the disabled mpss node's reg rows, released from the held list by the build and
-+  // held again by the finalize unless the three gates pass; the gates the finalize saw; the pages the type-0 spans added.
++  // The PIL adoption (MemoryPlanFinalizePil): the disabled mpss or stock mpss_region node's reg rows, released from the held
++  // list by the build and held again by the finalize unless the three gates pass. Stock rows without "disabled" are unproven:
++  // gate (a) then additionally needs the before-EBS and hand-off MPSS surveys to say stopped.
 +  MEMORY_PLAN_RANGE pil_mpss[MEMORY_PLAN_MAX_MPSS];
 +  unsigned int pil_mpss_count;
++  unsigned int pil_mpss_unproven;
 +  unsigned int pil_gate;
 +  MEMORY_PLAN_U64 pil_pages;
++  char pil_mpss_node[32];
 +} MEMORY_PLAN;
 +
 +typedef struct {
@@ -2164,6 +2223,8 @@ index 0000000..d6b8b80
 +  MEMORY_PLAN_RANGE conventional[MEMORY_PLAN_MAX_EFI];
 +  MEMORY_PLAN_RANGE mpss[MEMORY_PLAN_MAX_MPSS];
 +  unsigned int bank_count, granted_count, held_count, free_count, high_count, conventional_count, mpss_count;
++  unsigned int mpss_unproven, mpss_candidates;
++  char mpss_node[32];
 +} MEMORY_PLAN_WORK;
 +
 +static inline unsigned long long mp_min(unsigned long long a, unsigned long long b) { return a < b ? a : b; }
@@ -2361,12 +2422,33 @@ index 0000000..d6b8b80
 +  return p[0] == 'm' && p[1] == 'p' && p[2] == 's' && p[3] == 's' && (p[4] == 0 || p[4] == '@');
 +}
 +
++// ABL's stock vendor_boot tree calls the same node "mpss_region@<hex>". The suffix is exact: one to sixteen hex digits.
++static inline int mp_mpss_stock_name(const unsigned char *p) {
++  static const char prefix[] = "mpss_region@";
++  unsigned int i = 0;
++  for (; prefix[i]; ++i) { if (p[i] != (unsigned char)prefix[i]) { return 0; } }
++  unsigned int digits = 0;
++  for (;; ++i) {
++    unsigned char c = p[i];
++    int hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
++    if (!hex) { break; }
++    if (++digits > 16) { return 0; }
++  }
++  return digits != 0 && p[i] == 0;
++}
++
++static inline void mp_mpss_copy_name(char out[32], const unsigned char *name) {
++  unsigned int i = 0;
++  while (i < 31 && name[i]) { out[i] = (char)name[i]; ++i; }
++  out[i] = 0;
++}
++
 +typedef struct {
 +  const unsigned char *name;
 +  const unsigned char *reg;
 +  unsigned int reg_len;
 +  unsigned int address_cells, size_cells;
-+  unsigned int have_address, have_size, memory, disabled, status_disabled;
++  unsigned int have_address, have_size, memory, disabled, status_disabled, status_okay, have_status;
 +} MP_FDT_NODE;
 +
 +static inline int mp_fdt_reg(MEMORY_PLAN_RANGE *rows, unsigned int *count, unsigned int cap,
@@ -2428,23 +2510,39 @@ index 0000000..d6b8b80
 +      } else if (depth == 2 && mp_memory_name(n->name) && n->memory && !n->disabled) {
 +        if (!mp_fdt_reg(w->granted, &w->granted_count, MEMORY_PLAN_MAX_FDT_RANGES, n->reg, n->reg_len)) { return 0; }
 +      } else if (depth == 3 && mp_string(stack[depth - 2].name, "reserved-memory") && n->reg) {
-+        // A reserved child is held whatever its status, with one exception: the mpss node that says status = "disabled" (the
-+        // modem never loads, so its load area is no one's) and whose reg rows all lie inside the modem span. Its rows are
-+        // kept apart (w->mpss) and MemoryPlanFinalizePil holds them again unless the ADSP read and the DMA list agree.
-+        if (n->status_disabled && mp_mpss_name(n->name) && n->reg_len && n->reg_len <= 16u * MEMORY_PLAN_MAX_MPSS &&
-+            !(n->reg_len & 15u) && !w->mpss_count) {
-+          MEMORY_PLAN_RANGE rows[MEMORY_PLAN_MAX_MPSS]; unsigned int rows_count = 0;
-+          if (!mp_fdt_reg(rows, &rows_count, MEMORY_PLAN_MAX_MPSS, n->reg, n->reg_len)) { return 0; }
-+          int inside = rows_count != 0;
-+          for (unsigned int i = 0; i < rows_count; ++i) {
-+            if (rows[i].base < MEMORY_PLAN_PIL_MODEM_BASE || rows[i].base > MEMORY_PLAN_PIL_MODEM_END ||
-+                rows[i].size > MEMORY_PLAN_PIL_MODEM_END - rows[i].base) { inside = 0; }
++        // A reserved child is held whatever its status, with two tightly bounded exceptions. The UniXNU mpss/mpss@ node must
++        // say "disabled". The stock mpss_region@<hex> node takes the same disabled route when it says "disabled"; with no
++        // status or "okay" its rows are unproven and gate (a) also needs two stopped MPSS surveys. Any other status stays held.
++        int plain = mp_mpss_name(n->name), stock = mp_mpss_stock_name(n->name);
++        int route = n->status_disabled ? (plain || stock) : (stock && (!n->have_status || n->status_okay));
++        if (route) {
++          ++w->mpss_candidates;
++          if (w->mpss_candidates == 1 && n->reg_len && n->reg_len <= 16u * MEMORY_PLAN_MAX_MPSS && !(n->reg_len & 15u)) {
++            MEMORY_PLAN_RANGE rows[MEMORY_PLAN_MAX_MPSS]; unsigned int rows_count = 0;
++            if (!mp_fdt_reg(rows, &rows_count, MEMORY_PLAN_MAX_MPSS, n->reg, n->reg_len)) { return 0; }
++            int inside = rows_count != 0;
++            for (unsigned int i = 0; i < rows_count; ++i) {
++              if (rows[i].base < MEMORY_PLAN_PIL_MODEM_BASE || rows[i].base > MEMORY_PLAN_PIL_MODEM_END ||
++                  rows[i].size > MEMORY_PLAN_PIL_MODEM_END - rows[i].base) { inside = 0; }
++            }
++            if (inside) {
++              for (unsigned int i = 0; i < rows_count; ++i) { w->mpss[i] = rows[i]; }
++              w->mpss_count = rows_count;
++              w->mpss_unproven = !n->status_disabled;
++              mp_mpss_copy_name(w->mpss_node, n->name);
++              goto reserved_done;
++            }
 +          }
-+          if (inside) {
-+            for (unsigned int i = 0; i < rows_count; ++i) { w->mpss[i] = rows[i]; }
-+            w->mpss_count = rows_count;
-+          } else if (!mp_fdt_reg(w->held, &w->held_count, MEMORY_PLAN_MAX_FDT_RANGES, n->reg, n->reg_len)) { return 0; }
-+        } else if (!mp_fdt_reg(w->held, &w->held_count, MEMORY_PLAN_MAX_FDT_RANGES, n->reg, n->reg_len)) { return 0; }
++          // Two route candidates, or one with rows outside the span, never leave the first one's rows released.
++          if (w->mpss_count) {
++            for (unsigned int i = 0; i < w->mpss_count; ++i) {
++              if (!mp_add(w->held, &w->held_count, MEMORY_PLAN_MAX_FDT_RANGES, w->mpss[i].base, w->mpss[i].size)) { return 0; }
++            }
++            w->mpss_count = w->mpss_unproven = 0; w->mpss_node[0] = 0;
++          }
++        }
++        if (!mp_fdt_reg(w->held, &w->held_count, MEMORY_PLAN_MAX_FDT_RANGES, n->reg, n->reg_len)) { return 0; }
++reserved_done:;
 +      }
 +      --depth;
 +    } else if (token == 3) { // FDT_PROP
@@ -2460,7 +2558,9 @@ index 0000000..d6b8b80
 +      if (mp_string(name, "reg")) { n->reg = value; n->reg_len = len; }
 +      else if (mp_string(name, "device_type")) { n->memory = mp_value_string(value, len, "memory"); }
 +      else if (mp_string(name, "status")) {
-+        n->disabled = !(mp_value_string(value, len, "okay") || mp_value_string(value, len, "ok"));
++        n->have_status = 1;
++        n->status_okay = mp_value_string(value, len, "okay");
++        n->disabled = !(n->status_okay || mp_value_string(value, len, "ok"));
 +        n->status_disabled = mp_value_string(value, len, "disabled");
 +      }
 +      else if (mp_string(name, "#address-cells")) { if (len != 4) { return 0; } n->address_cells = mp_be32(value); n->have_address = 1; }
@@ -2471,7 +2571,12 @@ index 0000000..d6b8b80
 +      }
 +      off = (off + len + 3) & ~3u;
 +    } else if (token == 4) { // FDT_NOP
-+    } else if (token == 9) { // FDT_END
++    } else if (token == 9) { // FDT_END (stock vendor_boot omits the root's FDT_END_NODE)
++      if (depth == 1) {
++        MP_FDT_NODE *n = &stack[0];
++        if (!n->have_address || !n->have_size || n->address_cells != 2 || n->size_cells != 2) { return 0; }
++        depth = 0;
++      }
 +      if (depth != 0 || off != struct_end) { return 0; }
 +      ended = 1;
 +      break;
@@ -2664,7 +2769,9 @@ index 0000000..d6b8b80
 +  plan->outside_bytes = mp_sum(plan->low, plan->low_count);
 +  plan->bank_count = w.bank_count;
 +  plan->pil_mpss_count = w.mpss_count;
++  plan->pil_mpss_unproven = w.mpss_unproven;
 +  for (unsigned int i = 0; i < w.mpss_count; ++i) { plan->pil_mpss[i] = w.mpss[i]; }
++  mp_copy(plan->pil_mpss_node, w.mpss_node, sizeof(plan->pil_mpss_node));
 +  mp_copy(plan->banks, w.banks, w.bank_count * sizeof(w.banks[0]));
 +  plan->dram_base = w.banks[0].base; plan->dram_size = mp_sum(w.banks, w.bank_count);
 +  if (plan->usable < MEMORY_PLAN_MIN_WINDOW) { reason = MEMORY_PLAN_REASON_PLACEMENT; goto fallback; }
@@ -2680,19 +2787,22 @@ index 0000000..d6b8b80
 +// The PIL adoption (MemoryPlanFinalizePil): the FD's PIL_Reserved row is EfiReservedMemoryType, which no list above keeps, so
 +// the modem span and the pil-tail are refused by default. They enter the outside runs, as the non-runtime type-0 pages the
 +// final map really shows inside those two spans, only when ALL THREE gates hold: (a) the FDT's mpss node says status =
-+// "disabled" (plan->pil_mpss), (b) the ADSP-state read (AdspState.h) shows the ADSP stopped, (c) the inherited-DMA list is
-+// known (dma_count >= 0). Any other state - the ADSP running, unknown or timed out, the mpss node enabled or absent, the DMA
-+// list unknown - leaves today's result exactly: the disabled mpss node's rows are held again, the type-0 pages stay out.
-+// The node zone, the 1 MiB at the row's end, ramoops and Display_Demura are not in the two spans and are never adopted.
-+static inline int MemoryPlanFinalizePil(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
-+                                        const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp) {
++// "disabled" (plan->pil_mpss), or its stock mpss_region node is absent/"okay" and the combined before/hand-off MPSS survey is
++// stopped, (b) the ADSP-state read (AdspState.h) shows the ADSP stopped, (c) the inherited-DMA list is known (dma_count >= 0).
++// Any other state - a remote processor running, unknown or timed out, the mpss node enabled or absent, the DMA list unknown -
++// leaves today's result exactly: the mpss rows are held again, the type-0 pages stay out. The node zone, the 1 MiB at the
++// row's end, ramoops and Display_Demura are not in the two spans and are never adopted.
++static inline int MemoryPlanFinalizePilMpss(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
++                                            const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp, unsigned int mpss_state) {
 +  plan->outside_count = plan->kept_count = 0; plan->outside_bytes = 0;
 +  plan->pil_gate = 0; plan->pil_pages = 0;
 +  if (plan->level != MEMORY_PLAN_LEVEL_L0 || !mp_map_valid(map, map_count) || dma_count > (int)MEMORY_PLAN_MAX_KEPT) { return 0; }
 +  if (dma_count < 0) { dma_count = -1; }
 +  MEMORY_PLAN_RANGE eligible[256], holes[MEMORY_PLAN_MAX_KEPT + 1], pil[64], mpss[MEMORY_PLAN_MAX_MPSS];
 +  unsigned int eligible_count = 0, hole_count = 0, pil_count = 0, mpss_count = 0;
-+  if (plan->pil_mpss_count) { plan->pil_gate |= MEMORY_PLAN_PIL_MPSS; }
++  if (plan->pil_mpss_count && (!plan->pil_mpss_unproven || mpss_state == MEMORY_PLAN_ADSP_STOPPED)) {
++    plan->pil_gate |= MEMORY_PLAN_PIL_MPSS;
++  }
 +  if (adsp == MEMORY_PLAN_ADSP_STOPPED) { plan->pil_gate |= MEMORY_PLAN_PIL_ADSP; }
 +  if (dma_count >= 0) { plan->pil_gate |= MEMORY_PLAN_PIL_DMA; }
 +  int adopt = (plan->pil_gate & MEMORY_PLAN_PIL_GATES) == MEMORY_PLAN_PIL_GATES;
@@ -2772,10 +2882,16 @@ index 0000000..d6b8b80
 +  return 0;
 +}
 +
++// The established disabled-node route needs no MPSS survey. Keep its caller and its result unchanged.
++static inline int MemoryPlanFinalizePil(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
++                                        const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp) {
++  return MemoryPlanFinalizePilMpss(plan, map, map_count, dma, dma_count, adsp, MEMORY_PLAN_ADSP_STOPPED);
++}
++
 +// Without an ADSP read (the caller has none): the PIL spans stay out, as before the adoption existed.
 +static inline int MemoryPlanFinalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
 +                                     const MEMORY_PLAN_RANGE *dma, int dma_count) {
-+  return MemoryPlanFinalizePil(plan, map, map_count, dma, dma_count, MEMORY_PLAN_ADSP_UNKNOWN);
++  return MemoryPlanFinalizePilMpss(plan, map, map_count, dma, dma_count, MEMORY_PLAN_ADSP_UNKNOWN, MEMORY_PLAN_ADSP_UNKNOWN);
 +}
 +
 +// The hand-off's cache maintenance (DarwinBoot, MMU still on, after ExitBootServices): the runs of [window_base, +window_size)
@@ -2903,10 +3019,10 @@ index 0000000..d6b8b80
 +#endif
 diff --git a/Test/adsp-state.c b/Test/adsp-state.c
 new file mode 100644
-index 0000000..0b5add9
+index 0000000..e00efa2
 --- /dev/null
 +++ b/Test/adsp-state.c
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,384 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// The ADSP-state reader (AdspState.h, gate (b) of the PIL adoption) over the SMEM, AOSS and RSC states a unit can hand DarwinBoot,
 +// and the finalize it feeds. Everything is a read: the fixture has no write hook (INHERITED_DMA_WRITE aborts), a read outside
@@ -3019,6 +3135,63 @@ index 0000000..0b5add9
 +         s.partition, s.items, s.slave);
 +  assert(got == want_state && s.state == want_state && s.why == want_why);
 +  assert(s.reads == g_reads);
++}
++
++static void expect_mpss(const char *name, unsigned int want_state, unsigned int want_why) {
++  ADSP_STATE s;
++  g_reads = 0;
++  unsigned int got = ExtraRamMpssState(1, &s);
++  printf("mpss-state %-34s -> %-7s why %u reads %u partition %d items %#x slave %d\n", name, verdict_name(got), s.why, s.reads,
++         s.partition, s.items, s.slave);
++  assert(got == want_state && s.state == want_state && s.why == want_why);
++  assert(s.reads == g_reads);
++}
++
++// The modem's APPS/MPSS partition is hosts 0 and 1. Keep a different host-2 partition in the table to prove the choice.
++static void mpss_reset(void) {
++  smem_reset(0u | (MPSS_REMOTE_PID << 16));
++  toc_entry(0, 0x80000u, 0x20000u, 0u | (ADSP_REMOTE_PID << 16), 64u);
++  part_header(0x80000u, 0x20000u, 0u | (ADSP_REMOTE_PID << 16));
++}
++
++static void mpss_scenarios(const char *only) {
++#define SCENARIO(name) if (!only || !strcmp(only, name))
++  SCENARIO("mpss-stopped") {
++    mpss_reset(); expect_mpss("MPSS stopped (no modem items)", MEMORY_PLAN_ADSP_STOPPED, ADSP_WHY_STOPPED);
++    ADSP_STATE s; ExtraRamMpssState(1, &s);
++    assert(s.partition == 0 && s.items == 0 && s.slave == -1 && s.aoss == 0x1f00u && s.rsc_id == 0x30800u);
++  }
++  SCENARIO("mpss-stopped-hosts-swapped") {
++    mpss_reset();
++    toc_entry(1, PART_OFF, PART_SIZE, MPSS_REMOTE_PID | (0u << 16), 64u);
++    part_header(PART_OFF, PART_SIZE, MPSS_REMOTE_PID | (0u << 16));
++    expect_mpss("MPSS stopped (hosts 1,0)", MEMORY_PLAN_ADSP_STOPPED, ADSP_WHY_STOPPED);
++  }
++  SCENARIO("mpss-running-smp2p") {
++    mpss_reset(); add_item(MPSS_ITEM_IN, NULL, 25);
++    expect_mpss("MPSS running (SMP2P item 435)", MEMORY_PLAN_ADSP_RUNNING, ADSP_WHY_ITEM_IN);
++  }
++  SCENARIO("mpss-running-glink") {
++    mpss_reset(); add_item(ADSP_ITEM_GLINK_RX, NULL, 16);
++    expect_mpss("MPSS running (GLINK item 480)", MEMORY_PLAN_ADSP_RUNNING, ADSP_WHY_ITEM_RX);
++  }
++  SCENARIO("mpss-unknown-unmapped") {
++    mpss_reset(); g_unreadable_smem_page = SMEM_BASE + 0x1000ULL;
++    expect_mpss("MPSS unknown (SMEM page unmapped)", MEMORY_PLAN_ADSP_UNKNOWN, ADSP_WHY_SMEM_MAP);
++    assert(g_reads == 0);
++  }
++  SCENARIO("mpss-unknown-budget") {
++    mpss_reset(); g_max_reads = 5;
++    expect_mpss("MPSS unknown (read budget)", MEMORY_PLAN_ADSP_UNKNOWN, ADSP_WHY_BUDGET);
++    assert(g_reads <= 5);
++  }
++  SCENARIO("mpss-unknown-aoss-rsc") {
++    mpss_reset(); g_aoss[0] = 0;
++    expect_mpss("MPSS unknown (AOSS magic)", MEMORY_PLAN_ADSP_UNKNOWN, ADSP_WHY_AOSS);
++    mpss_reset(); g_rsc_id = 0;
++    expect_mpss("MPSS unknown (RSC id zero)", MEMORY_PLAN_ADSP_UNKNOWN, ADSP_WHY_RSC);
++  }
++#undef SCENARIO
 +}
 +
 +// Today's boot of the console capture: the DSP not running: the partition has the apps' items (429, 478, 479) and no item of the DSP.
@@ -3191,11 +3364,47 @@ index 0000000..0b5add9
 +  printf("pil-adopt: ADSP unknown -> refused, identical to today\n");
 +}
 +
++static void feed_mpss_finalize(void) {
++  MEMORY_PLAN_RANGE no_dma[1] = {{0, 0}};
++  MEMORY_PLAN p; ADSP_STATE s;
++  mpss_reset();
++  unsigned int verdict = ExtraRamMpssState(1, &s);
++  plan_fixture(&p); p.pil_mpss_unproven = 1;
++  assert(verdict == MEMORY_PLAN_ADSP_STOPPED);
++  assert(MemoryPlanFinalizePilMpss(&p, kPilMap, 2, no_dma, 0, MEMORY_PLAN_ADSP_STOPPED, verdict));
++  assert(p.pil_gate == (MEMORY_PLAN_PIL_GATES | MEMORY_PLAN_PIL_ADOPTED) && p.pil_pages == 88064u);
++  printf("pil-adopt: stock MPSS stopped -> 1 unproven row proven, gate %#x, 88064 pages\n", p.pil_gate);
++
++  mpss_reset(); add_item(MPSS_ITEM_IN, NULL, 25); verdict = ExtraRamMpssState(1, &s);
++  plan_fixture(&p); p.pil_mpss_unproven = 1;
++  assert(verdict == MEMORY_PLAN_ADSP_RUNNING);
++  assert(MemoryPlanFinalizePilMpss(&p, kPilMap, 2, no_dma, 0, MEMORY_PLAN_ADSP_STOPPED, verdict));
++  assert(p.pil_pages == 0 && p.outside_count == 1 && p.outside_bytes == 0x80000ULL &&
++         !(p.pil_gate & (MEMORY_PLAN_PIL_MPSS | MEMORY_PLAN_PIL_ADOPTED)));
++  printf("pil-adopt: stock MPSS running -> held, gate (a) n\n");
++
++  mpss_reset(); g_unreadable_smem_page = SMEM_BASE + 0x1000ULL; verdict = ExtraRamMpssState(1, &s);
++  plan_fixture(&p); p.pil_mpss_unproven = 1;
++  assert(verdict == MEMORY_PLAN_ADSP_UNKNOWN);
++  assert(MemoryPlanFinalizePilMpss(&p, kPilMap, 2, no_dma, 0, MEMORY_PLAN_ADSP_STOPPED, verdict));
++  assert(p.pil_pages == 0 && p.outside_bytes == 0x80000ULL && !(p.pil_gate & MEMORY_PLAN_PIL_MPSS));
++  printf("pil-adopt: stock MPSS unknown (unmapped) -> held, gate (a) n\n");
++
++  mpss_reset(); g_max_reads = 5; verdict = ExtraRamMpssState(1, &s);
++  plan_fixture(&p); p.pil_mpss_unproven = 1;
++  assert(verdict == MEMORY_PLAN_ADSP_UNKNOWN && s.why == ADSP_WHY_BUDGET);
++  assert(MemoryPlanFinalizePilMpss(&p, kPilMap, 2, no_dma, 0, MEMORY_PLAN_ADSP_STOPPED, verdict));
++  assert(p.pil_pages == 0 && p.outside_bytes == 0x80000ULL && !(p.pil_gate & MEMORY_PLAN_PIL_MPSS));
++  printf("pil-adopt: stock MPSS unknown (budget) -> held, gate (a) n\n");
++}
++
 +int main(int argc, char **argv) {
 +  const char *only = argc > 1 ? argv[1] : NULL;
 +  scenarios(only);
++  mpss_scenarios(only);
 +  if (!only || !strcmp(only, "feed")) { feed_finalize(); }
-+  printf("PASS: ADSP state (a read of the DSP's own items; the apps' items and every unreadable or malformed state refuse)\n");
++  if (!only || !strcmp(only, "mpss-feed")) { feed_mpss_finalize(); }
++  printf("PASS: ADSP/MPSS state (a read of each remote's own items; every unreadable or malformed state refuses)\n");
 +  return 0;
 +}
 diff --git a/Test/clean-runs.c b/Test/clean-runs.c
@@ -3579,10 +3788,10 @@ index e67f623..e69de29 100644
 -}
 diff --git a/Test/inherited-dma-why.c b/Test/inherited-dma-why.c
 new file mode 100644
-index 0000000..4f9d322
+index 0000000..5da62a8
 --- /dev/null
 +++ b/Test/inherited-dma-why.c
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,297 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// The inherited-DMA diagnostic record (InheritedDma.h: ExtraRamInheritedDmaWhy, ExtraRamQuiesceWhy, ExtraRamWhyEncode), on the
 +// fixture of Test/inherited-dma.c: every gate that answers -1 names itself (reason, controller, the deciding registers), the
@@ -3840,6 +4049,12 @@ index 0000000..4f9d322
 +                    ExtraRamWhyPil(MEMORY_PLAN_ADSP_STOPPED, MEMORY_PLAN_ADSP_STOPPED, 0, 0, 1, 0xfu));
 +  const unsigned int disk[EXTRA_WHY_WORDS] = { 0x31594857u, 0x00000003u, 0x00000003u, 0x01010000u, 0, 0, 0, 0x0000001fu };
 +  assert(memcmp(w, disk, sizeof(disk)) == 0);
++  // Stock-name+survey, both MPSS reads stopped: route bit 27, verdict 0 in bits 30..31; the established words are unchanged.
++  ExtraRamWhyEncode(w, n0, &before, n1, &final, qs, &q,
++                    ExtraRamWhyPilMpss(MEMORY_PLAN_ADSP_STOPPED, MEMORY_PLAN_ADSP_STOPPED, 0, 0, 1, 0xfu, 1,
++                                       MEMORY_PLAN_ADSP_STOPPED));
++  const unsigned int stock[EXTRA_WHY_WORDS] = { 0x31594857u, 0x00000003u, 0x00000003u, 0x01010000u, 0, 0, 0, 0x0800001fu };
++  assert(memcmp(w, stock, sizeof(stock)) == 0);
 +  // the before read unknown (a page MayMap could not map): the Final read is sticky, its words say so
 +  unit_state(); g_unreadable = EXTRA_DWC3_PAGE;
 +  n0 = ExtraRamInheritedDmaWhy(g_dma, 0, 1, 0, &before);
@@ -3853,9 +4068,10 @@ index 0000000..4f9d322
 +  // every field masked to its width
 +  EXTRA_DMA_WHY wide = { 0x1ffu, 0x1ffu, 1u, 2u };
 +  EXTRA_QUIESCE_WHY qw = { 0x1ffu, 0x1ffu, 0x1ffffu, 0x1ffffu };
-+  ExtraRamWhyEncode(w, 0x12345, &wide, -1, &wide, 7, &qw, ExtraRamWhyPil(0x1fu, 0x1fu, 0x1ffu, 0x1ffu, 0x1f, 0x1fu));
-+  assert(w[1] == 0xffff2345u && w[2] == 0xffffffffu && w[3] == 0xffff0007u && w[4] == 0xffffffffu && w[7] == 0xffffffffu);
-+  g_checks += 4;
++  ExtraRamWhyEncode(w, 0x12345, &wide, -1, &wide, 7, &qw,
++                    ExtraRamWhyPilMpss(0x1fu, 0x1fu, 0x1ffu, 0x1ffu, 0x1f, 0x1fu, 0x1fu, 0x1fu));
++  assert(w[1] == 0xffff2345u && w[2] == 0xffffffffu && w[3] == 0xffff0007u && w[4] == 0xffffffffu && w[7] == 0xfbffffffu);
++  g_checks += 5;
 +}
 +
 +int main(void) {
@@ -4256,10 +4472,10 @@ index 0000000..b018e49
 +}
 diff --git a/Test/memory-plan.c b/Test/memory-plan.c
 new file mode 100644
-index 0000000..41e6da2
+index 0000000..6b78854
 --- /dev/null
 +++ b/Test/memory-plan.c
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,480 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include <assert.h>
 +#include <stdio.h>
@@ -4585,7 +4801,138 @@ index 0000000..41e6da2
 +  assert(p.outside_count == 4);                                                        // conventional, modem, the tail in two pieces
 +}
 +
-+int main(void) {
++// A minimal FDT for the production mp_fdt_extract: root cells, one memory grant and the requested reserved-memory children.
++typedef struct {
++  unsigned char bytes[8192], strings[128];
++  unsigned int structure, strings_bytes;
++} FDT_TEST;
++enum { FDT_ADDRESS_CELLS = 0, FDT_SIZE_CELLS = 15, FDT_DEVICE_TYPE = 27, FDT_REG = 39, FDT_STATUS = 43 };
++static void fdt_u32(FDT_TEST *f, unsigned int v) {
++  f->bytes[f->structure++] = (unsigned char)(v >> 24); f->bytes[f->structure++] = (unsigned char)(v >> 16);
++  f->bytes[f->structure++] = (unsigned char)(v >> 8); f->bytes[f->structure++] = (unsigned char)v;
++}
++static void fdt_raw(FDT_TEST *f, const void *data, unsigned int bytes) {
++  memcpy(f->bytes + f->structure, data, bytes); f->structure += bytes;
++  while (f->structure & 3u) { f->bytes[f->structure++] = 0; }
++}
++static void fdt_begin(FDT_TEST *f, const char *name) { fdt_u32(f, 1); fdt_raw(f, name, (unsigned int)strlen(name) + 1); }
++static void fdt_prop(FDT_TEST *f, unsigned int name, const void *value, unsigned int bytes) {
++  fdt_u32(f, 3); fdt_u32(f, bytes); fdt_u32(f, name); fdt_raw(f, value, bytes);
++}
++static void fdt_cells(FDT_TEST *f) {
++  unsigned char cells[8] = {0, 0, 0, 2, 0, 0, 0, 2};
++  fdt_prop(f, FDT_ADDRESS_CELLS, cells, 4); fdt_prop(f, FDT_SIZE_CELLS, cells + 4, 4);
++}
++static void fdt_reg(FDT_TEST *f, MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size) {
++  unsigned char reg[16];
++  for (unsigned int i = 0; i < 8; ++i) {
++    reg[7 - i] = (unsigned char)(base >> (8 * i)); reg[15 - i] = (unsigned char)(size >> (8 * i));
++  }
++  fdt_prop(f, FDT_REG, reg, sizeof(reg));
++}
++typedef struct { const char *name, *status; MEMORY_PLAN_U64 base, size; } FDT_MPSS_NODE;
++static MEMORY_PLAN_U64 fdt_mpss(FDT_TEST *f, const FDT_MPSS_NODE *nodes, unsigned int count) {
++  static const char strings[] = "#address-cells\0#size-cells\0device_type\0reg\0status\0";
++  memset(f, 0, sizeof(*f)); memcpy(f->strings, strings, sizeof(strings)); f->strings_bytes = sizeof(strings);
++  fdt_begin(f, ""); fdt_cells(f);
++  fdt_begin(f, "memory"); fdt_prop(f, FDT_DEVICE_TYPE, "memory\0", 7); fdt_reg(f, 0x80000000ULL, 2 * GiB); fdt_u32(f, 2);
++  fdt_begin(f, "reserved-memory"); fdt_cells(f);
++  for (unsigned int i = 0; i < count; ++i) {
++    fdt_begin(f, nodes[i].name); fdt_reg(f, nodes[i].base, nodes[i].size);
++    if (nodes[i].status) { fdt_prop(f, FDT_STATUS, nodes[i].status, (unsigned int)strlen(nodes[i].status) + 1); }
++    fdt_u32(f, 2);
++  }
++  fdt_u32(f, 2); fdt_u32(f, 2); fdt_u32(f, 9);
++  unsigned int off_struct = 56, off_strings = off_struct + f->structure;
++  memmove(f->bytes + off_struct, f->bytes, f->structure); memcpy(f->bytes + off_strings, f->strings, f->strings_bytes);
++  unsigned int header[10] = {0xd00dfeedU, off_strings + f->strings_bytes, off_struct, off_strings, 40, 17, 16, 0,
++                             f->strings_bytes, f->structure};
++  for (unsigned int i = 0; i < 10; ++i) {
++    for (unsigned int b = 0; b < 4; ++b) { f->bytes[4 * i + b] = (unsigned char)(header[i] >> (24 - 8 * b)); }
++  }
++  memset(f->bytes + 40, 0, 16);
++  return header[1];
++}
++static void test_mpss_stock_tree(void) {
++  static const FDT_MPSS_NODE stock = {"mpss_region@8ba00000", NULL, 0x8ba00000ULL, 0xf600000ULL};
++  FDT_TEST f; MEMORY_PLAN_WORK w; MEMORY_PLAN_U64 bytes;
++#define MPSS_EXTRACT(nodes, count, want, unproven) do { \
++  memset(&w, 0, sizeof(w)); bytes = fdt_mpss(&f, (nodes), (count)); \
++  assert(mp_fdt_extract(f.bytes, bytes, &w)); \
++  assert(w.mpss_count == (want) && w.mpss_unproven == (unproven)); \
++} while (0)
++  MPSS_EXTRACT(&stock, 1, 1, 1);                         // fails before the stock-name route
++  assert(!strcmp(w.mpss_node, "mpss_region@8ba00000") && w.mpss[0].base == stock.base && w.mpss[0].size == stock.size);
++  FDT_MPSS_NODE node = stock; node.status = "okay";
++  MPSS_EXTRACT(&node, 1, 1, 1);
++  node.status = "disabled";                            // stock name + disabled: the established route, no MPSS survey
++  MPSS_EXTRACT(&node, 1, 1, 0);
++  node.status = "ok";                                 // only absent or the full "okay" string takes the survey route
++  MPSS_EXTRACT(&node, 1, 0, 0);
++  node.status = "enabled";
++  MPSS_EXTRACT(&node, 1, 0, 0);
++  FDT_MPSS_NODE plain = {"mpss@8ba00000", "disabled", stock.base, stock.size};
++  MPSS_EXTRACT(&plain, 1, 1, 0);                        // the UniXNU tree is unchanged
++  assert(!strcmp(w.mpss_node, "mpss@8ba00000"));
++  plain.status = "okay";
++  MPSS_EXTRACT(&plain, 1, 0, 0);                        // plain mpss@ + okay never takes the stock survey route
++  node = stock; node.base = MEMORY_PLAN_PIL_MODEM_END;
++  MPSS_EXTRACT(&node, 1, 0, 0);
++  node = stock; node.size = 0x20000000ULL;
++  MPSS_EXTRACT(&node, 1, 0, 0);
++  node = stock; node.size = 0;
++  MPSS_EXTRACT(&node, 1, 0, 0);
++  FDT_MPSS_NODE pair[2] = {stock, stock};
++  MPSS_EXTRACT(pair, 2, 0, 0);                          // two candidates: both held, including the first one
++  assert(w.held_count == 2);
++  pair[0] = plain; pair[0].status = "disabled"; pair[1] = stock;
++  MPSS_EXTRACT(pair, 2, 0, 0);
++  assert(w.held_count == 2);
++  bytes = fdt_mpss(&f, &stock, 1);                      // a reg property not a whole pair of u64 cells: held
++  unsigned int reg_property = 0;
++  for (unsigned int i = 56; i + 12 < bytes; ++i) {
++    if (f.bytes[i] == 0 && f.bytes[i + 1] == 0 && f.bytes[i + 2] == 0 && f.bytes[i + 3] == 3 &&
++        f.bytes[i + 8] == 0 && f.bytes[i + 9] == 0 && f.bytes[i + 10] == 0 && f.bytes[i + 11] == FDT_REG && ++reg_property == 2) {
++      f.bytes[i + 7] = 15; break;
++    }
++  }
++  assert(reg_property == 2);
++  memset(&w, 0, sizeof(w));
++  int extracted = mp_fdt_extract(f.bytes, bytes, &w);     // today's malformed-reg answer: no L0 plan, never an adoption
++  assert((!extracted || w.mpss_count == 0) && w.mpss_count == 0);
++#undef MPSS_EXTRACT
++
++  // Extraction alone never adopts: the unproven route needs the combined before-EBS and hand-off verdict.
++  MEMORY_PLAN p; MEMORY_PLAN_RANGE none[1] = {{0, 0}};
++  pil_plan(&p); p.pil_mpss_unproven = 1;
++  assert(MemoryPlanFinalizePilMpss(&p, pil_map, 2, none, 0, MEMORY_PLAN_ADSP_STOPPED, MEMORY_PLAN_ADSP_STOPPED));
++  assert(p.pil_gate == (MEMORY_PLAN_PIL_GATES | MEMORY_PLAN_PIL_ADOPTED) && p.pil_pages == 88064u);
++  for (unsigned int verdict = MEMORY_PLAN_ADSP_RUNNING; verdict <= MEMORY_PLAN_ADSP_UNKNOWN; ++verdict) {
++    pil_plan(&p); p.pil_mpss_unproven = 1;
++    assert(MemoryPlanFinalizePilMpss(&p, pil_map, 2, none, 0, MEMORY_PLAN_ADSP_STOPPED, verdict));
++    assert(p.pil_pages == 0 && p.outside_count == 1 && p.outside_bytes == 0x80000ULL);
++    assert(!(p.pil_gate & (MEMORY_PLAN_PIL_MPSS | MEMORY_PLAN_PIL_ADOPTED)));
++  }
++}
++
++static void test_mpss_real_fixture(const char *directory, const char *file, int stock) {
++  static unsigned char bytes[65536];
++  char path[1024];
++  assert(snprintf(path, sizeof(path), "%s/%s", directory, file) > 0);
++  FILE *f = fopen(path, "rb"); assert(f != NULL);
++  assert(fseek(f, 0, SEEK_END) == 0); long size = ftell(f); assert(size > 40 && (unsigned long)size <= sizeof(bytes));
++  assert(fseek(f, 0, SEEK_SET) == 0); assert(fread(bytes, 1, (unsigned long)size, f) == (unsigned long)size);
++  assert(fclose(f) == 0);
++  MEMORY_PLAN_WORK w; memset(&w, 0, sizeof(w));
++  assert(mp_fdt_extract(bytes, (MEMORY_PLAN_U64)size, &w));
++  assert(w.granted_count != 0 && w.mpss_count == 1 && w.mpss_unproven == (stock ? 1u : 0u));
++  assert(w.mpss[0].base == 0x8ba00000ULL && w.mpss[0].size == 0xf600000ULL);
++  assert(!strcmp(w.mpss_node, stock ? "mpss_region@8ba00000" : "mpss@8ba00000"));
++  printf("PASS: real %s FDT -> mpss row 0x8ba00000+0xf600000, unproven %u, node %s\n",
++         stock ? "stock vendor_boot" : "UniXNU", w.mpss_unproven, w.mpss_node);
++}
++
++int main(int argc, char **argv) {
 +  test_l1_legacy_geometry();
 +  test_l1_unaligned_run();
 +  test_ranges();
@@ -4599,6 +4946,11 @@ index 0000000..41e6da2
 +  test_pil_adoption_and_its_gates();
 +  test_pil_mpss_is_held_again_unless_all_gates_pass();
 +  test_pil_dma_hole_inside_a_span();
++  test_mpss_stock_tree();
++  if (argc > 1) {
++    test_mpss_real_fixture(argv[1], "pad2-stock-vendor-boot-mpss.fdt", 1);
++    test_mpss_real_fixture(argv[1], "pad2-unixnu-mpss.fdt", 0);
++  }
 +  puts("PASS: MemoryPlan L1 legacy geometry and its unaligned run, range subtraction, post-EBS DMA/runtime filtering and encoding bounds; "
 +       "allocation: L0 unchanged, a refused run ends as L1 with the placeholders holding it, nothing held when L1 refuses or has no window; "
 +       "PIL adoption: 88064 pages behind three gates, every other state today's result");

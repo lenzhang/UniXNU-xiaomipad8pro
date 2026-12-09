@@ -108,7 +108,10 @@ else
     "$D"/firmware/patches/darwinboot/0006-*.patch
 fi
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/memory-plan.c -o memory-plan
-./memory-plan
+# Real reserved-memory bytes, not a vendor blob: stock vendor_boot_a sha256 99ef425b..., FDT offset 0x1b85400 (actual
+# totalsize 515284), and the step3 UniXNU image sha256 5d3bc3f1..., FDT offset 0x3010c0. The minimised fixtures keep the root
+# cells and every reserved-memory child; only the source's zeroed ABL-filled /memory reg becomes a 2 GiB host-test grant.
+./memory-plan "$D/tooling/adt/fixtures"
 # The hand-off clean list (MemoryPlanCleanRuns): the L0 window minus the firmware-owned holes minus Used, never a hole.
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/clean-runs.c -o clean-runs
 ./clean-runs

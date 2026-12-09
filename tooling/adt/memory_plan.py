@@ -48,7 +48,8 @@ class Plan(ctypes.Structure):
                 ('level', 'reason', 'bank_count', 'excluded_count', 'low_count', 'outside_count', 'kept_count', 'high_count')] + \
                [('banks', Range * 16), ('excluded', Range * 16), ('low', Range * 128), ('outside', Range * 128),
                 ('kept', Range * 16), ('high', Range * 17), ('pil_mpss', Range * 2), ('pil_mpss_count', ctypes.c_uint),
-                ('pil_gate', ctypes.c_uint), ('pil_pages', ctypes.c_uint64)]
+                ('pil_mpss_unproven', ctypes.c_uint), ('pil_gate', ctypes.c_uint), ('pil_pages', ctypes.c_uint64),
+                ('pil_mpss_node', ctypes.c_char * 32)]
 
 # The PIL adoption's gates (plan.pil_gate bits) and the ADSP-state verdicts MemoryPlanFinalizePil takes.
 PIL_MPSS, PIL_ADSP, PIL_DMA, PIL_ADOPTED = 1, 2, 4, 8
@@ -89,6 +90,10 @@ int mp_finalize_pil(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigne
                     const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp) {
   return MemoryPlanFinalizePil(plan, map, count, dma, dma_count, adsp);
 }
+int mp_finalize_pil_mpss(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count,
+                         const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp, unsigned int mpss) {
+  return MemoryPlanFinalizePilMpss(plan, map, count, dma, dma_count, adsp, mpss);
+}
 unsigned int mp_take(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, MEMORY_PLAN_U64 offset,
                      MEMORY_PLAN_ALLOC *alloc, unsigned int *held, unsigned int *refused,
                      MEMORY_PLAN_U64 *refused_status, MEMORY_PLAN_U64 *status) {
@@ -126,6 +131,9 @@ void mp_encode(const MEMORY_PLAN *plan, unsigned char *banks, unsigned char *exc
         self.lib.mp_finalize_pil.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
                                              ctypes.POINTER(Range), ctypes.c_int, ctypes.c_uint]
         self.lib.mp_finalize_pil.restype = ctypes.c_int
+        self.lib.mp_finalize_pil_mpss.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
+                                                  ctypes.POINTER(Range), ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+        self.lib.mp_finalize_pil_mpss.restype = ctypes.c_int
         self.lib.mp_take.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint, ctypes.c_uint64,
                                      ctypes.POINTER(Alloc), ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
                                      ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
@@ -149,9 +157,10 @@ void mp_encode(const MEMORY_PLAN *plan, unsigned char *banks, unsigned char *exc
                           descriptors, len(descriptors), used, kernel_offset)
         return plan
 
-    def finalize(self, plan, efi, dma=None, adsp=None):
+    def finalize(self, plan, efi, dma=None, adsp=None, mpss=None):
         """Phase B. adsp None = no ADSP read (MemoryPlanFinalize: the PIL spans stay out); ADSP_STOPPED / ADSP_RUNNING /
-        ADSP_UNKNOWN = the verdict MemoryPlanFinalizePil takes (the spans are adopted only with all three gates)."""
+        ADSP_UNKNOWN = the verdict MemoryPlanFinalizePil takes. mpss is the combined before/hand-off verdict required only
+        for stock-name unproven rows; the established disabled route ignores it."""
         descriptors = self.efi(efi)
         if dma is None:
             records, count = None, -1
@@ -160,6 +169,8 @@ void mp_encode(const MEMORY_PLAN *plan, unsigned char *banks, unsigned char *exc
             count = len(dma)
         if adsp is None:
             return self.lib.mp_finalize(ctypes.byref(plan), descriptors, len(descriptors), records, count)
+        if mpss is not None:
+            return self.lib.mp_finalize_pil_mpss(ctypes.byref(plan), descriptors, len(descriptors), records, count, adsp, mpss)
         return self.lib.mp_finalize_pil(ctypes.byref(plan), descriptors, len(descriptors), records, count, adsp)
 
     def take(self, plan, efi, refuse=(), kernel_offset=0):
