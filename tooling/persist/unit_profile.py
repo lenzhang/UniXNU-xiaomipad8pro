@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The unit layout profile (LAYOUT.md R2/R6, M3; MULTICONFIG.md §4.3 rank 1): the LUN 0 layout a unit's installer steps use.
 
-Three kinds:
+Four kinds:
   pad1 — the fixed, installed layout pinned in common.py: taken when there is neither a profile nor a serial (the pad1 tools'
          default kind), or for an explicit legacy_pad1=True (`--legacy-pad1`). Every number is read from common at resolve()
          time, so tests that patch common's pins see their own values.
@@ -13,11 +13,19 @@ Three kinds:
   pad2 size rule — marked "layout_kind": "pad2-size-rule": the A/B tables already in the field. The stored table is recomputed
          from the rule and compared before use (unit_probe verifies phase-a units with it), but it is NOT installable: its
          partition names are refused by the driver (UnitLayout.installable), and build-gpt-pad2.py refuses it.
+  recorded table — marked "layout_kind": "recorded-table": a unit whose table no rule computes (pad1 since its 2026-11-29 A2
+         pool move: userdata | linux_rootfs | shared_data | esp | macos_data, entry numbers out of disk order). The table is
+         RECORDED from the unit's own GPT bins (recorded_gpt: head_file/tail_file + their sha256 pins) and checked, never
+         computed; maint-session's map step requires the staged gpt.json to pin exactly those tables (gpt_current_pins).
 
 A --serial without a usable profile is REFUSED (ValueError naming the profile path): an unknown unit never silently becomes
 pad1 (2026-12-07 storage-SKU design D4). Nothing here touches a device."""
+import hashlib
 import json
 import re
+import struct
+import uuid
+import zlib
 from pathlib import Path
 
 import common
@@ -58,6 +66,7 @@ class UnitLayout:
         self.store_last = store_last
         self.table = table                # the raw profile layout (pad2), else None
         self.refused_names = tuple(refused_names)   # partition names the installed driver refuses (a size-rule table)
+        self.gpt_current_pins = None      # a recorded-table profile's (head, tail) sha256: the tables the unit holds now
 
     @property
     def legacy(self):
@@ -189,8 +198,102 @@ def profile_of(path, serial=None):
         return _size_rule_profile(path, profile, lp)
     if marker == lp.TRIPLE_OS_MARKER:
         return _triple_os_profile(path, profile, lp)
-    raise ValueError(f'{path.name}: no {MARKER!r} or {lp.TRIPLE_OS_MARKER!r} marker: not a unit layout profile; the '
-                     'fixed pad1 layout is never taken from a profile file')
+    if marker == RECORDED_MARKER:
+        return _recorded_table_profile(path, profile, lp)
+    raise ValueError(f'{path.name}: no {MARKER!r}, {lp.TRIPLE_OS_MARKER!r} or {RECORDED_MARKER!r} marker: not a unit '
+                     'layout profile; the fixed pad1 layout is never taken from a profile file')
+
+
+# The recorded-table kind (2026-12-09): a unit whose table no rule computes — pad1's 2026-11-29 cutover table, physical
+# order userdata | linux_rootfs | shared_data | esp | macos_data with the entry numbers out of disk order. The profile states
+# the table as RECORDED from the unit's own GPT bins plus their pins; it is checked, never computed: the driver's names,
+# whole disjoint extents inside the usable range, an EFI esp, the bound store exactly where the store rule puts it inside
+# macos_data, and the table equal to what the recorded bins hold (both CRCs, both arrays) whose sha256 are the pins.
+RECORDED_MARKER = 'recorded-table'
+_RECORDED_KEYS = ('index', 'number', 'name', 'first', 'last', 'type_guid')
+
+
+def _recorded_gpt_entries(head_file, tail_file, pins):
+    """{number: entry} of the recorded GPT pair, refused unless both header CRCs, both entry-array CRCs and the arrays'
+    identity hold and the bins' sha256 are the profile's pins (head whole; tail = its last 5 LBAs)."""
+    b = common.LBA
+    head, tail = Path(head_file).read_bytes(), Path(tail_file).read_bytes()
+    if len(head) != 6 * b or len(tail) != 5 * b:
+        raise ValueError('the recorded GPT bins are not 6 + 5 LBAs')
+    if (hashlib.sha256(head).hexdigest(), hashlib.sha256(tail[-5 * b:]).hexdigest()) != pins:
+        raise ValueError('the recorded GPT bins are not the pinned tables')
+    alt, first_usable, last_usable = struct.unpack_from('<QQQ', head, b + 32)
+    geometry = (alt + 1, first_usable, last_usable)
+    if struct.unpack_from('<QQQQ', tail, 4 * b + 24) != (alt, 1, first_usable, last_usable):
+        raise ValueError('the recorded primary and backup headers disagree')
+    arrays = []
+    for hdr, arr in ((head[b:2 * b], head[2 * b:6 * b]), (tail[4 * b:], tail[:4 * b])):
+        size, crc = struct.unpack_from('<II', hdr, 12)
+        h = bytearray(hdr[:size])
+        h[16:20] = bytes(4)
+        count, esize, ecrc = struct.unpack_from('<III', hdr, 80)
+        if hdr[:8] != b'EFI PART' or zlib.crc32(h) != crc or zlib.crc32(arr[:count * esize]) != ecrc:
+            raise ValueError('a recorded GPT header or entry array fails its CRC')
+        arrays.append((arr[:count * esize], esize))
+    if arrays[0] != arrays[1]:
+        raise ValueError('the recorded primary and backup entry arrays differ')
+    arr, esize = arrays[0]
+    out = {}
+    for i in range(len(arr) // esize):
+        e = arr[i * esize:(i + 1) * esize]
+        if any(e[:16]):
+            first, last = struct.unpack_from('<QQ', e, 32)
+            out[i + 1] = {'index': i, 'number': i + 1, 'name': e[56:128].decode('utf-16-le').rstrip('\0'), 'first': first,
+                          'last': last, 'type_guid': str(uuid.UUID(bytes_le=bytes(e[:16]))).upper()}
+    return geometry, out
+
+
+def _recorded_table_profile(path, profile, lp):
+    t, rec = profile.get('layout'), profile.get('recorded_gpt') or {}
+    if not isinstance(t, dict):
+        raise ValueError(f'{path.name}: no layout table (the recorded-table kind states the unit\'s table)')
+    pins = (_hex(rec.get('head_sha256'), 'recorded_gpt.head_sha256'), _hex(rec.get('tail_sha256'), 'recorded_gpt.tail_sha256'))
+    try:
+        blocks, first_usable, last_usable = t['blocks'], t['first_usable'], t['last_usable']
+        if lp.capacity_of(blocks) is None or last_usable != blocks - 6 or first_usable < 6:
+            raise ValueError(f'{blocks} blocks / usable {first_usable}..{last_usable} is no LUN 0 of a known class')
+        entries = t['entries']
+        names = [e['name'] for e in entries]
+        if len(set(names)) != len(names) or len({e['number'] for e in entries}) != len(entries):
+            raise ValueError('duplicate partition names or numbers')
+        if not {'userdata', 'esp', 'macos_data'} <= set(names) or set(names) - set(lp.DRIVER_NAMES):
+            raise ValueError(f'names {names}: need userdata, esp, macos_data, all of them the driver\'s')
+        for e in entries:
+            if not (all(type(e[k]) is int for k in ('index', 'number', 'first', 'last', 'blocks')) and e['number'] == e['index'] + 1
+                    and first_usable <= e['first'] <= e['last'] <= last_usable and e['blocks'] == e['last'] - e['first'] + 1):
+                raise ValueError(f'{e["name"]}: not a whole extent inside the usable range')
+        ext = sorted((e['first'], e['last']) for e in entries)
+        if any(x[1] >= y[0] for x, y in zip(ext, ext[1:])):
+            raise ValueError('overlapping extents')
+        by = {e['name']: e for e in entries}
+        esp, md = by['esp'], by['macos_data']
+        if esp['type_guid'] != lp.ESP_TYPE or (t['esp_first'], t['esp_blocks']) != (esp['first'], esp['blocks']):
+            raise ValueError('esp_first/esp_blocks are not the EFI esp entry')
+        seed = lp._gib(t['seed_gib'], 'seed_gib', lp.SEED_GIB_MIN, lp.SEED_GIB_MAX)
+        window = lp.window_blocks(seed)
+        dsl = md['last'] + 1 - lp.STORE_RESERVE - window
+        if (t['window_blocks'], t['data_store_lba'], list(t['store_bounds']), t['store_blocks']) != (
+                window, dsl, [dsl, md['last']], md['blocks']) or dsl < md['first']:
+            raise ValueError(f'the store is not where the store rule puts a {seed} GiB window in macos_data '
+                             f'(data-store-lba {dsl})')
+        geometry, recorded = _recorded_gpt_entries(rec['head_file'], rec['tail_file'], pins)
+        if geometry != (blocks, first_usable, last_usable):
+            raise ValueError(f'LUN 0 {blocks} blocks / usable {first_usable}..{last_usable} is not the recorded GPT\'s {geometry}')
+        if any({k: e[k] for k in _RECORDED_KEYS} != recorded.get(e['number']) for e in entries):
+            raise ValueError('the table differs from the recorded GPT bins\' entries')
+    except (KeyError, TypeError, OSError) as exc:
+        raise ValueError(f'{path.name}: its recorded table is unusable ({type(exc).__name__}: {exc})') from None
+    except ValueError as exc:
+        raise ValueError(f'{path.name}: its recorded table is refused ({exc})') from None
+    want = dict(t, store_bounds=tuple(t['store_bounds']))
+    layout = _unit_layout(want, path, profile, ('linux_rootfs',) if 'linux_rootfs' in names else (), lp)
+    layout.gpt_current_pins = pins     # maint-session map: gpt.json must pin exactly these tables
+    return layout
 
 
 def _size_rule_profile(path, profile, lp):

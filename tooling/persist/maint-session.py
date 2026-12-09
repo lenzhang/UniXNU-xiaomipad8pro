@@ -2042,6 +2042,10 @@ def map_step(s):
     lun0 = s.nodes['lun0']
     head, tail = s.region_sha(lun0, 0, 6), s.region_sha(lun0, s.layout.tail_lba, 5)
     new = (s.gpt or {}).get('gpt-head.bin', {}).get('sha256'), (s.gpt or {}).get('gpt-tail.bin', {}).get('sha256')
+    current = getattr(s.layout, 'gpt_current_pins', None)       # a recorded-table profile's pins (unit_profile)
+    if current is not None:
+        s.need(new == current, f'gpt.json ({OUT}) pins the unit profile\'s recorded tables '
+                               f'({current[0][:16]}/{current[1][:16]}), not {str(new[0])[:16]}/{str(new[1])[:16]}')
     old_pins = s.layout.gpt_old_pins
     if s.execute:
         state = 'old' if old_pins and (head, tail) == old_pins else 'new' if (head, tail) == new else 'unknown'
@@ -2875,7 +2879,7 @@ def write_esp(s, image_name):
 
 
 @step('esp-delta', 'maintenance, WRITE partition 37: only the MiB in which --esp differs from the installed ESP',
-      writes='LUN 0 LBA 71527424-71789567, the changed MiB only')
+      writes='LUN 0: the unit layout\'s esp partition, the changed MiB only')
 def esp_delta(s):
     """Write the changed MiB over the verified installed ESP. Keep that image for rollback esp-final."""
     record = s.preflight_esp(s.a.esp)
@@ -2923,7 +2927,7 @@ def esp_delta(s):
     verify_esp_write(s, record, lun, esp, by=f'esp-delta over {old["image"]}')
 
 
-@step('esp', 'maintenance, WRITE partition 37 (test-phase ESP)', writes='LUN 0 LBA 71527424-71789567')
+@step('esp', 'maintenance, WRITE partition 37 (test-phase ESP)', writes='LUN 0: the unit layout\'s esp partition')
 def esp_step(s):
     """The ESP image (--esp, default esp-base-diag.img: default entry macos-diag) onto partition 37; read back through the
     partition and through LUN 0."""
@@ -3576,7 +3580,7 @@ def boot_a_back(s):
         s.save(boot_a_written=None, boot_a_sha256=entry['sha256'], selector_write_sha256=None)
 
 
-@step('esp-final', 'maintenance, WRITE partition 37 (daily-use ESP)', writes='LUN 0 LBA 71527424-71789567')
+@step('esp-final', 'maintenance, WRITE partition 37 (daily-use ESP)', writes='LUN 0: the unit layout\'s esp partition')
 def esp_final(s):
     """Optional: the ESP image whose default entry is macos (--esp-final, default esp-base-macos.img), as step esp."""
     write_esp(s, s.a.esp_final)
