@@ -10,14 +10,20 @@
 //   a report macOS took tickles once: the device is the sender, the type NX_NULLEVENT;
 //   a report macOS refused, a missing device or a report that could not be built never tickles;
 //   a second report inside 100 ms does not tickle, one after it does; another device's report follows its own gap;
-//   the cover trackpad's multitouch frames count through the multitouch device, whose limiter is its own beside the pointer's.
-// Built by run-hid-activity-host.sh with the four PIANO_HID_DELIVERY_* paths; not standalone (scripts/ci/self-tests.skip).
+//   the cover trackpad's multitouch frames count through the multitouch device, whose limiter is its own beside the pointer's;
+//   at PianoKeyboard's power changes (its own applyCover and releaseAll, over its own CoverPower, Pointer, Keys and KeyWatch) the
+//   reports releaseAll makes are delivered to macOS and never tickle; a report the cover sent meanwhile still does.
+// Built by run-hid-activity-host.sh with the PIANO_HID_DELIVERY_* paths; not standalone (scripts/ci/self-tests.skip).
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <cstring>
+#include <initializer_list>
 #include "PianoHidActivity.h"
 #include "HidDescriptors.h"
 #include "Wn8030Piano.h"
+#include "CoverPower.h"
+#include "../../PianoBacklight/PianoBacklightClient.h"
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { ++failures; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -38,6 +44,12 @@ static int32_t gLastType;                    // ... and its type
 static uint64_t clockNs() { return gNowNs; }
 static void countTickle(int32_t type, void *sender) { ++gTickles; gLastType = type; gLastSender = sender; }
 static void advance(unsigned ms) { gNowNs += uint64_t(ms) * 1000000ull; }
+static uint64_t gNowMs = 5000;   // the kexts' own millisecond clock (nowMs), which stamps a frame; it moves with the nanosecond one
+static void advanceMs(unsigned ms)
+{
+  advance(ms);
+  gNowMs += ms;
+}
 
 static bool gNoMemory;                       // withBytes answers null: the report is not built
 static unsigned gReportLength;               // the bytes of the report last built
@@ -83,16 +95,45 @@ struct PianoTouch {
 using namespace pianokeyboard;   // as the kext's source has it: send's parameter is Kind, unqualified
 using PianoKeyboardHID = FakeHid;
 using PianoKeyboardMT = FakeHid;   // the cover trackpad's multitouch device (piano-keyboard-mt=1): a second device beside the pointer's
+// What the unblank does for input: the MCU's pending frames drained and dispatched, so the key that woke it reaches macOS by send.
+// A test's stand-in for readFrame and dispatch, which need the bus.
+static void (*gDrained)(struct PianoKeyboard &) = nullptr;
+// The pointer as the kext configures it under piano-keyboard-mt=1 (the default): two or more counted fingers are the multitouch device's.
+static pianokeyboard::PointerConfig pointerSettings()
+{
+  pianokeyboard::PointerConfig c;
+  c.mt = true;
+  return c;
+}
 struct PianoKeyboard {
   PianoKeyboardHID *fHid[2] = {nullptr, nullptr};
   PianoKeyboardMT *fMtHid = nullptr;
   uint64_t fMtEpochMs = 0, fMtLastMs = 0;
   uint32_t fSent = 0, fSendErrors = 0, fMtSent = 0, fMtErrors = 0;
+  // applyCover's and releaseAll's: the kext's own CoverPower, Pointer, Keys and KeyWatch. The MCU's blank and unblank are counted
+  // here (no I2C in this model); an unblank drains what the test says the MCU had pending.
+  Pointer fPointer{pointerSettings()};
+  Keys fKeyFilter;
+  pianobacklight::KeyWatch fBrightness;
+  uint8_t fLastKeys[kKeyboardBytes] = {kIdKeyboard};
+  CoverPower fCover;
+  unsigned blanks = 0, unblanks = 0;
+  uint64_t nowMs() const { return gNowMs; }
+  void blank(const char *) { ++blanks; }
+  void unblank(const char *, bool retry = false)
+  {
+    ++unblanks;
+    if (!retry && gDrained) gDrained(*this);
+  }
   IOReturn send(pianokeyboard::Kind kind, const uint8_t *bytes, unsigned length);
   void sendMt(const pianokeyboard::CoverMtFrame &frame, uint64_t now);
+  void releaseAll();
+  void applyCover(CoverPower::Step step, const char *why);
 };
 #include PIANO_HID_DELIVERY_KEYBOARD
 #include PIANO_HID_DELIVERY_KEYBOARD_MT
+#include PIANO_HID_DELIVERY_APPLY_COVER
+#include PIANO_HID_DELIVERY_RELEASE_ALL
 
 // --------------------------------------------------------------------------------------------------------------- PianoDwc3.cpp
 using PianoUsbHID = FakeHid;
@@ -218,13 +259,6 @@ static pianokeyboard::CoverMtFrame twoFingers()
   return frame;
 }
 
-static uint64_t gNowMs = 5000;   // the kexts' own millisecond clock (nowMs), which stamps a frame; it moves with the nanosecond one
-static void advanceMs(unsigned ms)
-{
-  advance(ms);
-  gNowMs += ms;
-}
-
 // The cover trackpad's multitouch route (the default piano-keyboard-mt=1): a touch of two or more counted fingers leaves by sendMt,
 // by the multitouch device, not by the pointer device's reports, so it has to count by itself (Wn8030Piano.h: the claim silences
 // the plain pointer).
@@ -302,6 +336,180 @@ static void coverTrackpadMultitouch()
   CHECK(gTickles == 6 && gLastSender == &pad && mt.reports == 20 && pad.reports == 3);
 }
 
+// ------------------------------------------------------------------------------------------------------------------- the power changes
+// A touchpad report as the cover's touch frames carry it (tests/keyboard_host.cpp's touchpad): the buttons and up to three
+// {flags, id, x, y}. kTouch: touching, in range, valid.
+struct Finger { uint8_t flags, id; uint16_t x, y; };
+static constexpr uint8_t kTouch = 1 | 2 | 4;
+static void touchpad(uint8_t out[kTouchpadBytes], uint8_t buttons, std::initializer_list<Finger> fingers)
+{
+  std::memset(out, 0, kTouchpadBytes);
+  out[0] = kIdTouchpad;
+  out[1] = buttons;
+  unsigned i = 0;
+  for (const Finger &f : fingers) {
+    uint8_t *p = out + 2 + 8 * i++;
+    p[0] = f.flags;
+    p[1] = f.id;
+    putLe16(p + 4, f.x);
+    putLe16(p + 6, f.y);
+  }
+  out[26] = uint8_t(i);
+}
+
+// PianoKeyboard at a power change: the kext's own applyCover and releaseAll over its own CoverPower, Pointer, Keys and KeyWatch.
+// Live on pad2 (installed step 3.1, no cover, 2026-12-10 05:28:27 and :58; host-checks/20261210-display-blip/LIVE-pad2-blip-0526.txt):
+// at each display off the kernel printed `PMRD: requestUserActive from PianoKeyboardHID (0x100000294)` and `... (0x100000297)` `for
+// kIOHIDSystemActivityTickle nxEvent: 0x5230000`, and powerd turned the display on again 60-90 ms after its off ("Display is asleep on
+// activity tickle. Lets turn it on"). 0x5230000 is IOHIDSystem's own print of NX_NULLEVENT, the type the tickle passes (27.3
+// IOHIDFamily 0xab86040: 0x5230000 | type << 2): the keyboard device's first release report and the touchpad device's, both from
+// releaseAll. The releases must keep reaching macOS (a key held at the off is not left down there, the pointer and the filters start
+// clean); nobody pressed them, so they must not tickle. Every gap is let past before each change: a release that tickled would show.
+static void coverPowerChanges()
+{
+  using pianokeyboard::Kind;
+  using Step = CoverPower::Step;
+  reset();
+  gNowMs = 5000;
+  PianoKeyboard d;
+  PianoKeyboardHID keys, pad;
+  PianoKeyboardMT mt;
+  d.fHid[0] = &keys;
+  d.fHid[1] = &pad;
+  d.fMtHid = &mt;
+  d.fMtEpochMs = 1000;
+  // readDisplay's, sleepPark's and the loop's step, as the serving thread applies each
+  const auto display = [&](int state, const char *why) {
+    const Step s = d.fCover.display(state, gNowMs);
+    d.applyCover(s, why);
+    return s;
+  };
+  const auto systemSleep = [&](bool asleep, const char *why) {
+    const Step s = d.fCover.sleep(asleep, gNowMs);
+    d.applyCover(s, why);
+    return s;
+  };
+  const auto earlyWakeEnded = [&](const char *why) {
+    const Step s = d.fCover.tick(gNowMs);
+    d.applyCover(s, why);
+    return s;
+  };
+  const auto counts = [&] {   // the reports the three devices had
+    struct { unsigned keys, pad, mt; } c = {keys.reports, pad.reports, mt.reports};
+    return c;
+  };
+
+  // (a) No cover, nothing held, piano-keyboard-blank=1: the display goes off. The keyboard device has the key release and the
+  // consumer release, the touchpad device the pointer release; the MCU is blanked; IOHIDSystem is told nothing.
+  d.fCover.configure(true);
+  const auto a0 = counts();
+  CHECK(display(1, "display on") == Step::none && counts().keys == a0.keys);
+  CHECK(display(0, "display off") == Step::blank && d.blanks == 1 && !d.fCover.running());
+  CHECK(counts().keys == a0.keys + 2 && counts().pad == a0.pad + 1 && counts().mt == a0.mt);
+  CHECK(gTickles == 0 && gLastSender == nullptr);
+  // on again: nothing is posted (the cover's own reports are the cover's); off once more, a second later: still nothing told
+  advanceMs(1000);
+  CHECK(display(1, "display on") == Step::unblank && d.unblanks == 1);
+  CHECK(counts().keys == a0.keys + 2 && counts().pad == a0.pad + 1 && gTickles == 0);
+  advanceMs(1000);
+  CHECK(display(0, "display off") == Step::blank && d.blanks == 2);
+  CHECK(counts().keys == a0.keys + 4 && counts().pad == a0.pad + 2 && gTickles == 0);
+  // a system sleep with the display on (pmset sleepnow): the release, then the blank with it; the wake unblanks
+  advanceMs(1000);
+  CHECK(display(1, "display on") == Step::unblank);
+  advanceMs(1000);
+  CHECK(systemSleep(true, "system sleep") == Step::blank && d.blanks == 3 && d.fCover.asleep());
+  CHECK(counts().keys == a0.keys + 6 && counts().pad == a0.pad + 3 && gTickles == 0);
+  CHECK(systemSleep(false, "system wake") == Step::unblank && gTickles == 0);
+  // the display off first, as a sleep takes it (IOMFB's system power state), then the sleep: nothing new, nothing told
+  advanceMs(1000);
+  CHECK(display(0, "display off") == Step::blank && counts().keys == a0.keys + 8 && counts().pad == a0.pad + 4 && gTickles == 0);
+  advanceMs(1000);
+  CHECK(systemSleep(true, "system sleep") == Step::none && counts().keys == a0.keys + 8 && gTickles == 0);
+  CHECK(systemSleep(false, "system wake") == Step::none && gTickles == 0);   // a resume without a display-on sends nothing
+  advanceMs(1000);
+  CHECK(display(1, "display on") == Step::unblank && gTickles == 0);
+  // piano-keyboard-blank=0: a display off is no step at all; a system sleep releases and leaves the MCU running
+  d.fCover.configure(false);
+  advanceMs(1000);
+  CHECK(display(0, "display off") == Step::none && counts().keys == a0.keys + 8 && d.fCover.running() && gTickles == 0);
+  CHECK(systemSleep(true, "system sleep") == Step::release);
+  CHECK(counts().keys == a0.keys + 10 && counts().pad == a0.pad + 5 && d.fCover.running() && gTickles == 0);
+  CHECK(systemSleep(false, "system wake") == Step::none && gTickles == 0);
+  d.fCover.configure(true);
+
+  // (b) The cover attached (link ok) and idle: the same off, the same three releases, no tickle.
+  d.fCover.observeAttach(0x31);   // the connected bit and the 0x30 verdict bits: link ok
+  advanceMs(1000);
+  CHECK(display(1, "display on") == Step::none && d.fCover.link() == KeyboardLink::ok);
+  const auto b0 = counts();
+  advanceMs(1000);
+  CHECK(display(0, "display off") == Step::blank);
+  CHECK(counts().keys == b0.keys + 2 && counts().pad == b0.pad + 1 && counts().mt == b0.mt && gTickles == 0);
+  // With a key, the left button and two fingers down at the off (two fingers: the multitouch route, piano-keyboard-mt=1). The
+  // reports that put them down are the cover's: they tickle. The off releases all of them, on all three devices, and tells
+  // IOHIDSystem nothing.
+  advanceMs(1000);
+  CHECK(display(1, "display on") == Step::unblank);
+  const uint8_t a[9] = {kIdKeyboard, 0, 0, 0x04, 0, 0, 0, 0, 0};   // 'a' as the cover sends it
+  uint8_t keyReport[kKeyboardBytes], tp[kTouchpadBytes], pointer[2][kPointerBytes];
+  CoverMtOut mo;
+  const uint32_t h0 = gTickles;
+  CHECK(!d.fKeyFilter.filter(a, keyReport) && d.send(Kind::keyboard, keyReport, kKeyboardBytes) == kIOReturnSuccess);
+  std::memcpy(d.fLastKeys, a, kKeyboardBytes);
+  touchpad(tp, 1, {{kTouch, 1, 800, 800}, {kTouch, 2, 1600, 1200}});
+  const unsigned n = d.fPointer.touch(tp, gNowMs, pointer, &mo);
+  for (unsigned i = 0; i < n; ++i) d.send(Kind::touchpad, pointer[i], kPointerBytes);
+  for (unsigned i = 0; i < mo.frameCount; ++i) d.sendMt(mo.frames[i], gNowMs);
+  CHECK(mo.claimed && mo.frameCount == 1 && n == 0);
+  CHECK(gTickles == h0 + 2 && gLastSender == &mt);   // the key by the keyboard device, the fingers' frame by the multitouch device
+  const uint32_t held = gTickles;
+  const auto b1 = counts();
+  advanceMs(1000);
+  CHECK(display(0, "display off") == Step::blank);
+  // keyboard: the key release and the consumer release; touchpad: the pointer release; multitouch: lift, gone, empty
+  CHECK(counts().keys == b1.keys + 2 && counts().pad == b1.pad + 1 && counts().mt == b1.mt + 3);
+  CHECK(gTickles == held);
+  // and nothing stays down or tracked: the pointer's tracker and the filters are as after a release
+  CoverMtOut again;
+  d.fPointer.mtRelease(&again);
+  CHECK(again.frameCount == 0 && d.fKeyFilter.sent()[0] == 0 && d.fLastKeys[3] == 0);
+
+  // (c) A real key while the display is off: gpio95 rose, the MCU woke (the early wake) and its drained frame is a key. That is the
+  // user, and it tickles as it always did, by the keyboard device. (Each count is taken from the moment before, so this says the
+  // same whether or not a release tickled.)
+  gDrained = [](PianoKeyboard &k) {
+    const uint8_t key[kKeyboardBytes] = {kIdKeyboard, 0, 0, 0x05, 0, 0, 0, 0, 0};   // 'b'
+    k.send(Kind::keyboard, key, kKeyboardBytes);
+  };
+  advanceMs(1000);
+  const uint32_t c1 = gTickles;
+  CHECK(d.fCover.display() == 0 && !d.fCover.running());
+  CHECK(d.fCover.wakeRequest(true, gNowMs) == Step::unblank && d.fCover.display() == 0);
+  d.applyCover(Step::unblank, "gpio95 rising, the display may wake");
+  CHECK(d.fCover.running() && d.fCover.display() == 0 && counts().keys == b1.keys + 3);
+  CHECK(gTickles == c1 + 1 && gLastSender == &keys);
+  gDrained = nullptr;
+  // a trackpad report of the cover's while the display is still off (the MCU is up for its 10 s): the user again, by the touchpad device
+  const uint8_t move[kPointerBytes] = {0, 3, 0, 0, 0, 0, 0};
+  advanceMs(100);
+  CHECK(d.send(Kind::touchpad, move, kPointerBytes) == kIOReturnSuccess && gTickles == c1 + 2 && gLastSender == &pad);
+  // (d) The cover's consumer keys (report 6: a power, sleep or brightness key rides it): the route is as it was, and it tickles.
+  const uint8_t consumer[kConsumerBytes] = {kIdConsumer, 0x30, 0};   // Consumer Control: Power
+  advanceMs(100);
+  CHECK(d.send(Kind::keyboard, consumer, kConsumerBytes) == kIOReturnSuccess);
+  CHECK(gTickles == c1 + 3 && gLastSender == &keys);
+  // the early wake's 10 s end with the display still off: blanked again, the release posted, nothing told
+  const auto c0 = counts();
+  advanceMs(CoverPower::kEarlyWakeMs);
+  CHECK(earlyWakeEnded("the display stayed off after the early wake") == Step::blank && !d.fCover.running());
+  CHECK(counts().keys == c0.keys + 2 && counts().pad == c0.pad + 1 && gTickles == c1 + 3 && d.fCover.earlyTimeouts() == 1);
+  // the release itself (a detach with the display on, a closing cover under piano-keyboard-lid-drop=1): never a tickle either
+  advanceMs(1000);
+  d.releaseAll();
+  CHECK(counts().keys == c0.keys + 4 && counts().pad == c0.pad + 2 && gTickles == c1 + 3);
+}
+
 static void usbPointer()
 {
   reset();
@@ -343,6 +551,7 @@ int main()
   touchScreen();
   coverKeyboard();
   coverTrackpadMultitouch();
+  coverPowerChanges();
   usbPointer();
   if (failures) {
     fprintf(stderr, "hid_delivery_host: %d failure(s)\n", failures);
