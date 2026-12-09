@@ -50,6 +50,14 @@ static const char *const kCapabilities[] = {
     "supportsReadWriteTextureArgumentsTier2", "supportsNorm16BCubicFiltering",
 };
 
+// Frontend 0150 changes only the three compatibility-family answers. These public rows must stay false for every caller:
+// advertising Apple7 is not evidence that the waived Apple-only paths work.
+static const char *const kRefusedCapabilities[] = {
+    "supportsTileShaders", "supportsImageBlocks", "supportsRaytracing", "supportsRaytracingFromRender",
+    "supportsSparseTextures", "supportsSparseHeaps", "supportsSparseDepthAttachments",
+    "supportsMTL4PlacementSparse", "supportsPlacementSparseTextures", "supportsPlacementSparse",
+};
+
 using CapabilityAsker = BOOL (*)(id<MTLDevice>, SEL);
 static BOOL selfCapability(id<MTLDevice> device, SEL selector) {
     volatile BOOL answer = ((BOOL (*)(id, SEL))objc_msgSend)(device, selector);
@@ -202,9 +210,15 @@ int main(int argc, char **argv)
             printf("capability %s = %d\n", name, askCapability(device, selector));
             if (gAsker) printf("self capability %s = %d\n", name, selfCapability(device, selector));
         }
+        for (const char *name : kRefusedCapabilities) {
+            SEL selector = sel_registerName(name);
+            printf("refused capability %s = %d\n", name, askCapability(device, selector));
+            if (gAsker) printf("self refused capability %s = %d\n", name, selfCapability(device, selector));
+        }
         SEL blockers = sel_registerName("droidvmFamilyBlockers:");
         // The rows of Apple's tables the plugin finds unmet, for the families browsers ask about; for a family it answers true these
-        // are the rows its claim waives (Apple1-3 today), so the rows Mac2 would add are the Mac2 lines missing from the Apple3 ones.
+        // are the rows its compatibility claim waives (Apple1-3 and, since 0150, Apple6/Apple7/Metal3), so the rows Mac2 would add
+        // are the Mac2 lines missing from the Apple3 ones.
         for (NSInteger f : {(NSInteger)1003, (NSInteger)2002, (NSInteger)1004, (NSInteger)1007, (NSInteger)3003, (NSInteger)5001})
             if ([device respondsToSelector:blockers]) {
                 NSString *text = ((NSString * (*)(id, SEL, NSInteger))objc_msgSend)(device, blockers, f);
@@ -258,11 +272,11 @@ int main(int argc, char **argv)
             printf("gate blender-metal-supported (argument buffers tier 2 = %d, barycentrics = %d, Mac2 = %d) = %s\n", tier2, barycentrics,
                    mac2, tier2 && barycentrics && mac2 ? "PASS" : "FAIL");
         }
-        // UniXNU-piano (0015): the OpenGL-on-Metal renderer's device init (GLDDeviceRec::initWithDisplayMask) accepts a non-x86-vendor
-        // device only if supportsFamily: answers YES for MTLGPUFamilyApple7 (0x3ef, its first ask) or Apple5 (0x3ed), else it asserts
-        // "Unknown GPU!!" (MTLReleaseAssertionFailure, line 405, process-fatal) in every CGL client (cgltest, Safari, IINA). Asked
-        // through an AppleMetalOpenGLRenderer.bundle image (the script's as-gld run) this gate is the c16t fix; through any other
-        // image it stays the device's answer (both NO today), which the script wants as FAIL there.
+        // UniXNU-piano (0015/0150): the OpenGL-on-Metal renderer's device init (GLDDeviceRec::initWithDisplayMask) accepts a
+        // non-x86-vendor device only if supportsFamily: answers YES for MTLGPUFamilyApple7 (0x3ef, its first ask) or Apple5
+        // (0x3ed), else it asserts "Unknown GPU!!" (MTLReleaseAssertionFailure, line 405, process-fatal) in every CGL client
+        // (cgltest, Safari, IINA). 0015 answered through AppleMetalOpenGLRenderer.bundle alone; 0150's global Apple7 makes this
+        // gate PASS through every image, and the old caller-attributed Apple5 exception no longer runs.
         const BOOL apple7 = family(device, 1007), apple5 = family(device, 1005);
         printf("gate gld-unknown-gpu (Apple7 or Apple5) = %s\n", apple7 || apple5 ? "PASS" : "FAIL");
 

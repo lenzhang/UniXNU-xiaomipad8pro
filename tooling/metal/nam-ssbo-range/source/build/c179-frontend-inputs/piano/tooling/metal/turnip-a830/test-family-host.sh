@@ -54,6 +54,8 @@ bundle_info Applications/FamilyTest.app org.unixnu.test.family
 bundle_info "Applications/Google Chrome.app" com.google.Chrome
 bundle_info Applications/Code.app com.microsoft.VSCode
 bundle_info Applications/Blender.app org.blenderfoundation.blender
+bundle_info Applications/Weather.app org.unixnu.test.weather
+bundle_info Applications/Luanti.app org.unixnu.test.luanti
 bundle_info Applications/AppleTest.app com.apple.FamilyControl
 bundle_info sysroot/System/Applications/FamilyTest.app org.unixnu.test.family
 bundle_info sysroot/usr/lib/FamilyTest.app org.unixnu.test.family
@@ -103,6 +105,11 @@ as-gld|format|format|as-gld/AppleMetalOpenGLRenderer.bundle/Contents/MacOS/Apple
 as-metal|format|format|sysroot/System/Library/Frameworks/Metal.framework/Versions/A/Metal
 as-mps|device|device|as-mps/MetalPerformanceShaders.framework/Versions/A/MPSCore
 as-mps-system|device|device|sysroot/System/Library/Frameworks/MetalPerformanceShaders.framework/Versions/A/MPSCore
+as-windowserver|device|device|sysroot/System/Library/CoreServices/WindowServer
+as-quartzcore|device|device|sysroot/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore
+as-blender|device|app|Applications/Blender.app/Contents/MacOS/Blender
+as-weather|device|app|Applications/Weather.app/Contents/MacOS/Weather
+as-luanti|device|app|Applications/Luanti.app/Contents/MacOS/luanti
 as-chrome-app|browser|browser|Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/158/Google Chrome Framework
 as-electron-app|browser|browser|Applications/Code.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework
 as-app-glesv2|browser|browser|Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/158/Libraries/libGLESv2.dylib
@@ -159,6 +166,9 @@ want() {
 
 capabilities=(supportsArrayOfTextures supportsWritableArrayOfTextures supportsSIMDShufflesAndBroadcast
               supportsQuadShufflesAndBroadcast supportsReadWriteTextureArgumentsTier2 supportsNorm16BCubicFiltering)
+refused_capabilities=(supportsTileShaders supportsImageBlocks supportsRaytracing supportsRaytracingFromRender
+                      supportsSparseTextures supportsSparseHeaps supportsSparseDepthAttachments
+                      supportsMTL4PlacementSparse supportsPlacementSparseTextures supportsPlacementSparse)
 printf 'caller\tprofile\n' > "$OUT/profiles.tsv"
 for entry in "${cases[@]}"; do
   IFS='|' read -r name mac2 profile <<< "$entry"
@@ -175,11 +185,24 @@ for entry in "${cases[@]}"; do
     want "$file" "capability $selector = $caller_value"
     if [[ $name == as-* ]]; then want "$file" "self capability $selector = $self_value"; fi
   done
+  # 0150: family YES must not flip any unsupported capability row; these remain NO for caller and self alike.
+  for selector in "${refused_capabilities[@]}"; do
+    want "$file" "refused capability $selector = 0"
+    if [[ $name == as-* ]]; then want "$file" "self refused capability $selector = 0"; fi
+  done
   want "$file" 'RESULT PASS'
   want "$file" "family Mac2 = $mac2"
   for family in Apple1 Apple2 Apple3 Common1 Common2; do want "$file" "family $family = 1"; done
-  for family in Apple6 Apple7 Apple8 Apple9 Apple10 Metal3 Metal4 Common3 MacCatalyst1 MacCatalyst2; do
+  target=1
+  if [[ -n $baseline ]]; then target=0; fi
+  # 0150: the old as-gld/as-other/as-mps/as-system split is gone; every image gets one target-family answer.
+  for family in Apple6 Apple7 Metal3; do
+    want "$file" "family $family = $target"
+    if [[ $name == as-* ]]; then want "$file" "self family $family = $target"; fi
+  done
+  for family in Apple8 Apple9 Apple10 Metal4 Common3 MacCatalyst1 MacCatalyst2; do
     want "$file" "family $family = 0"
+    if [[ $name == as-* ]]; then want "$file" "self family $family = 0"; fi
   done
   case "$name" in
     as-electron|as-electron-app)
@@ -190,28 +213,46 @@ for entry in "${cases[@]}"; do
       ;;
     *) want "$file" 'family Mac1 = 0' ;;
   esac
-  if [[ $profile == format ]]; then
+  if (( target )); then
+    # 0150: the inherited Apple4/Apple5 answers are global too; the Apple-family ladder cannot go 7=YES, 5=NO.
+    for family in Apple4 Apple5; do
+      want "$file" "family $family = 1"
+      if [[ $name == as-* ]]; then want "$file" "self family $family = 1"; fi
+    done
+  elif [[ $profile == format ]]; then
     want "$file" 'family Apple4 = 1'
     want "$file" 'family Apple5 = 1'
     want "$file" 'self family Apple5 = 0'
-    want "$file" 'dawn limits row = Apple5'
-    want "$file" 'gate gld-unknown-gpu (Apple7 or Apple5) = PASS'
   else
     apple4=0
     if [[ $profile == webkit ]]; then apple4=1; fi
     want "$file" "family Apple4 = $apple4"
     want "$file" 'family Apple5 = 0'
-    if [[ $mac2 == 1 ]]; then
-      want "$file" 'dawn limits row = Mac2'
-      want "$file" 'gate angle-metal-renderer-available (default device in Mac2) = PASS'
-    else
-      want "$file" 'dawn limits row = Apple3'
-    fi
+  fi
+  if [[ $mac2 == 1 ]]; then
+    want "$file" 'dawn limits row = Mac2'
+    want "$file" 'gate angle-metal-renderer-available (default device in Mac2) = PASS'
+  elif (( target )); then
+    # 0150: Dawn's old Apple3/GLD-Apple5 rows become Apple7 because it chooses the highest Apple family.
+    want "$file" 'dawn limits row = Apple7'
+  elif [[ $profile == format ]]; then
+    want "$file" 'dawn limits row = Apple5'
+  else
+    want "$file" 'dawn limits row = Apple3'
+  fi
+  # 0150: Apple7 makes the GLD unknown-GPU gate PASS for every caller, not just the GLD image.
+  if (( target )) || [[ $profile == format ]]; then
+    want "$file" 'gate gld-unknown-gpu (Apple7 or Apple5) = PASS'
+  else
     want "$file" 'gate gld-unknown-gpu (Apple7 or Apple5) = FAIL'
   fi
   want "$file" 'gate sampler-aniso64-clamped = PASS'
   want "$file" 'supportsShaderBarycentricCoordinates = 1'
   want "$file" 'barycentricCoordsSupported = 1'
+  if [[ $(grep -cF 'metal: family Apple6/Apple7/Metal3 answered for every caller' "$OUT/$name.err" || true) != $target ]]; then
+    echo "FAIL $name: global family log count is not $target"
+    fail=1
+  fi
 done
 
 want "$OUT/as-other.txt" 'spi gpuCoreCount = answered type Q value 8'
@@ -225,9 +266,12 @@ if ! grep -q '^blocker 1007: Tile shaders' "$OUT/as-other.txt" ||
   echo 'FAIL Apple7 simulator blocker rows'
   fail=1
 fi
-if [[ $(grep -cF 'metal: family Apple5 answered for AppleMetalOpenGLRenderer' "$OUT/as-gld.err" || true) != 1 ]] ||
+# 0150: the caller-attributed GLD Apple5 exception is superseded by the global answer, so its old log must not fire.
+old_gld_log=0
+if [[ -n $baseline ]]; then old_gld_log=1; fi
+if [[ $(grep -cF 'metal: family Apple5 answered for AppleMetalOpenGLRenderer' "$OUT/as-gld.err" || true) != $old_gld_log ]] ||
    grep -qF 'metal: family Apple5 answered for AppleMetalOpenGLRenderer' "$OUT/as-other.err"; then
-  echo 'FAIL caller-attributed GLD log'
+  echo 'FAIL superseded caller-attributed GLD log'
   fail=1
 fi
 if [[ -n $METALLIB ]]; then want "$OUT/as-angle.txt" 'gate angle-internal-shaders = PASS'; fi

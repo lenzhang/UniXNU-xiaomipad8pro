@@ -649,15 +649,16 @@ DYLD_INSERT_LIBRARIES=$O/hostsim/libhostiokit.dylib HOSTSIM_GPU=a830 HOSTSIM_PAG
 
 (`$O/hostsim` is made by `check-turnip-a830-host.py`.) What it showed:
 
-- **The device answers `MTLGPUFamilyApple1` to `Apple3`** to every caller but RenderBox (frontend `familyForCaller`), not `Apple4` and
-  later, nor `Mac2`. Those families have programmable blending, so Core Animation reads the framebuffer in its shaders.
-  Per-caller answers on top of that (the device's own answer stays what the system's code sees): `Mac2` to the browsers' GPU images
-  (0011), `Apple7`/`Apple5`/`Apple4` to Apple's OpenGL-on-Metal renderer (0015), and since 0016 `Mac2` to an app's own image (code
-  outside /System, /usr, /bin, /sbin, /Library/Apple and this plugin): on macOS every Metal device is in Mac2, and Mac apps take a
-  device outside it as no GPU (Blender 5.3 then ran its no-GPU backend and crashed at launch). A/B: `NMB_APP_MAC2=0` in the app's
-  environment or the file `/private/var/ngpu/debug/no-app-mac2`; log line `metal: family Mac2 answered for an app image (NAME)`.
-  0016 also answers `supportsShaderBarycentricCoordinates` from the runtime's family rows (YES here) instead of the base class's
-  unfilled NO. Host check: `tooling/metal/turnip-a830/test-family-host.sh`.
+- **The device answers Apple1–7 and Metal3** to every caller. Apple4/Apple5 are global as well, keeping the family ladder monotonic;
+  Apple6/Apple7/Metal3 are the owner-selected compatibility target, with no caller class or opt-in. Apple8+, Common3, Metal4 and the
+  Metal4+Apple10 tensor gate stay NO. This is a target-family answer with the explicitly enumerated waivers in
+  [Family answer = feature truth](#family-answer--feature-truth-2026-12-09), not a claim that every Apple7 row is implemented: tile
+  shaders, imageblocks, raster-order groups, sparse resources and ray tracing still answer NO and their operations still refuse.
+  The independent Mac2 application/browser answer is a separate legacy rule (0011/0016), because otherwise Blender runs its no-GPU
+  backend and crashes at launch. A/B for that Mac2 rule alone: `NMB_APP_MAC2=0` in the app's environment or
+  `/private/var/ngpu/debug/no-app-mac2`; log line `metal: family Mac2 answered for an app image (NAME)`. 0016 also answers
+  `supportsShaderBarycentricCoordinates` from the runtime's family rows (YES here) instead of the base class's unfilled NO. Host
+  check: `tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-family-host.sh`.
 - **Extended-range 10-bit formats** (`supportsExtendedXR10Formats`; `BGRA10_XR`, `BGR10_XR` and their sRGB forms) are withheld
   from the render server only (WindowServer: it would pick a wide-gamut framebuffer the display chain cannot present) since
   frontend 0017; a client gets the runtime's answer (YES: the runtime makes the four formats, also over `w30r` / `w40a` surfaces).
@@ -1125,7 +1126,8 @@ installed lineage); `F` = the installed frontend series; `M` = Mesa `74d4e41b2bb
 | Apple8+ additions (lossy compression, SIMD shift/fill, sparse depth/stencil, indirect mesh, 64-bit atomics) | Outside the selected target; several also have explicit device/runtime gaps. | unsupported as a family; Apple8+=NO |
 
 The resulting rule is deliberately narrow: **every caller receives the same Apple6=YES, Apple7=YES and Metal3=YES compatibility
-answer; no caller receives Apple8+, Metal4 or a tensor family**. This removes the caller allow-list, not the operation-level
+answer; the inherited Apple4/Apple5 answers are global too, so the Apple-family ladder stays monotonic; no caller receives Apple8+,
+Metal4 or a tensor family**. This removes the caller allow-list, not the operation-level
 refusals. In particular, a family YES is not evidence that tile shaders, imageblocks, raster-order groups, mesh/ray/sparse paths or
 16x16/integer matrices work. Those rows stay NO or refuse, and the broad-application tablet run is a hard gate because programs
 that gate solely on `supportsFamily:` can still choose one of the waived paths.

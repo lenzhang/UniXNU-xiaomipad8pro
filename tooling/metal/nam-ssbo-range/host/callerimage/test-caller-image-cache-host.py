@@ -3,8 +3,8 @@
 
 The frontend series is applied to its base tree as source/relink-plugin.sh applies it (the piano edits, then frontend/*.patch in
 order) and the production callerImage block is compiled into a small executable with dladdr replaced by a counting wrapper. The
-block as it was before 0148 is compiled beside it from the same series without its last patch, so every answer is compared with
-the code the patch replaces. No built Metal bridge, no tablet.
+block as it was before 0148 is compiled beside it from the series stopped before that patch, so every answer is compared with
+the code the patch replaces. Later frontend patches do not become part of the old-side fixture. No built Metal bridge, no tablet.
 
 Checked, each in a process of its own (the maps live for the process):
   * the same address asked 10,000 times costs one dladdr call, through a caller's return address as the frontend asks and
@@ -231,8 +231,11 @@ def patched_frontend(work, with_last_patch):
     """The frontend as source/relink-plugin.sh builds it: the piano edits, then frontend/*.patch in name order."""
     patches = sorted(FRONTEND_DIR.glob("*.patch"))
     if not with_last_patch:
-        # The comparison is the series before 0148, not before whatever patch happens to be last today.
-        patches = patches[:[patch.name for patch in patches].index(LAST_PATCH)]
+        names = [patch.name for patch in patches]
+        if LAST_PATCH not in names:
+            raise AssertionError(f"{LAST_PATCH} is not in the series")
+        # The old side is the code immediately before 0148, not merely the current series minus its last patch.
+        patches = patches[:names.index(LAST_PATCH)]
     target = work / (f"frontend-{'after' if with_last_patch else 'before'}.mm")
     env = {key: value for key, value in os.environ.items() if key != "NMB_FRAME_ROWS"}
     run(["python3", "-B", str(FRONTEND_DIR / "piano-frontend-patch.py"), str(BASE), str(target)], env=env)
@@ -278,7 +281,7 @@ def main():
                 raise AssertionError(f"production callerImage block does not contain {needed}")
         if new_block.index("kept.addresses.find(address)") > new_block.index("dladdr(address,&info)"):
             raise AssertionError("the address map is not checked before dladdr")
-        print("PASS the frontend series applies with 0148 present; the address map is searched before dladdr and bounded at 4096")
+        print("PASS the frontend series applies; 0148's address map is searched before dladdr and bounded at 4096")
         # The block 0148 replaces, under the name the test compares with.
         old_block = block(patched_frontend(work, False), OLD_START)
         if OLD_COMMENT not in old_block:
