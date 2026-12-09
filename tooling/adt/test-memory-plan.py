@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """MemoryPlan host fixtures: the measured 16g and 24g units, the inferred 12g/8g maps, and adversarial FDT/EFI maps."""
 import importlib.util
+import re
 import struct
 import sys
 import unittest
@@ -786,6 +787,15 @@ class HeldListFixtures(unittest.TestCase):
         held, total = closes(installed)
         self.assertEqual((total, sum(size for _, size, _ in held)), (21, 0x44ed3000))
         self.assertEqual(sum(size for _, size, _ in held) / MiB, 1102.82421875)
+
+    def test_the_driver_host_tests_copy_of_the_console_is_the_fixtures(self):
+        """package/include/tests/piano_ram_host.cpp names the held list's complement from its own copy of the unit's 22 adopted
+        runs (kPad2Adopted): that copy is the fixture's `adopted`, row for row."""
+        text = (Path(__file__).resolve().parents[2] / 'package/include/tests/piano_ram_host.cpp').read_text()
+        start = text.index('static const Range kPad2Adopted[] = {')
+        rows = [(int(base, 16), int(size, 16)) for base, size in
+                re.findall(r'\{(0x[0-9a-f]+)ull, (0x[0-9a-f]+)ull\}', text[start:text.index('};', start)])]
+        self.assertEqual(rows, list(ram_profiles.fixture('24g')['adopted']))
 
     def test_the_property_round_trips_through_the_adt(self):
         """The placeholder adt_memory_plan adds (544 zeroed bytes) takes the encoded list unchanged; the six-name set does

@@ -385,8 +385,9 @@ static void testGate()
   std::printf("gate: the probed top, 8/12/16/24 GB, every OAS encoding\n");
 }
 
-// The firmware table against the measured map: every RSV/HOLE row of region0 and region1 is a row (the UEFI rows the DT does not
-// name are the loader's business, in DarwinBoot's plan, not here), rows are sorted and disjoint, and the DT's RAM rows are not in it.
+// The firmware table against the measured map: every reserved row of region0 is a row (the UEFI rows the DT does not name are
+// the loader's business, in DarwinBoot's plan, not here; region1's holes are not rows: they are per-unit), rows are sorted and
+// disjoint, and the DT's RAM rows are not in it.
 static void testTableShape()
 {
   for (unsigned i = 0; i < kFirmwareRangeCount; ++i) {
@@ -402,9 +403,13 @@ static void testTableShape()
   CHECK(firmwareRange(0x9d200000ull) && firmwareRange(0x9d200000ull)->kind == FwDsp);      // cdsp
   CHECK(firmwareRange(0xa3500000ull) && firmwareRange(0xa3500000ull)->kind == FwPersist);  // ramoops
   CHECK(firmwareRange(0xfc800000ull) && firmwareRange(0xfc800000ull)->kind == FwSplash);   // splash
-  CHECK(firmwareRange(0x8af6fd000ull) && firmwareRange(0x8bffffffull));                    // region1's holes
   // RAM rows are not firmware rows.
   CHECK(!firmwareRange(0x9ee00000ull) && !firmwareRange(0x89d80000ull) && !firmwareRange(0x8b0000000ull) && !firmwareRange(0x8c0000000ull));
+  // Region1's holes are not rows: they are per-unit (pad2's first hole starts at 0x8af2fc000, 4 MiB below pad1's 0x8af6fd000,
+  // where a row that said "9 MiB" named nothing of pad2's), the probed plan's excluded list is their source (unmanagedName,
+  // testHeldNames). The table is region0's, the bank that is the same on every unit.
+  CHECK(!firmwareRange(0x8af6fd000ull) && !firmwareRange(0x8af2fc000ull) && !firmwareRange(0x8bfffff000ull));
+  for (const FirmwareRange &r : kFirmwareRanges) CHECK(r.end <= 0x100000000ull);
   // The RAM rows of region0 the map grants: none is in the table (an adopted page must never be refused as firmware).
   const Unit u = pad1();
   for (const Range &r : u.adopted)
@@ -413,14 +418,13 @@ static void testTableShape()
       if (f) std::fprintf(stderr, "adopted %#llx is a firmware row: %s\n", (unsigned long long)pa, f->name);
       CHECK(!f);
     }
-  // Every firmware row of the low bank and of region1's holes is unmanaged on the model: the loader excludes them.
-  for (const FirmwareRange &r : kFirmwareRanges)
-    if (r.end <= 0x100000000ull || r.base >= 0x880000000ull) {
-      for (uint64_t pa = r.base; pa < r.end; pa += kPage) {
-        if (u.managedPage(pageOf(pa))) std::fprintf(stderr, "firmware row %s has a managed page at %#llx\n", r.name, (unsigned long long)pa);
-        CHECK(!u.managedPage(pageOf(pa)));
-      }
+  // Every firmware row is unmanaged on the model: the loader excludes them.
+  for (const FirmwareRange &r : kFirmwareRanges) {
+    for (uint64_t pa = r.base; pa < r.end; pa += kPage) {
+      if (u.managedPage(pageOf(pa))) std::fprintf(stderr, "firmware row %s has a managed page at %#llx\n", r.name, (unsigned long long)pa);
+      CHECK(!u.managedPage(pageOf(pa)));
     }
+  }
   // firmwareRangeOf: the first range a mapping touches (one that straddles two rows names the lower one).
   CHECK(firmwareRangeOf(0x9d1ff000ull, 8192) == firmwareRange(0x9cb00000ull));
   CHECK(firmwareRangeOf(0x9d200000ull, 8192) == firmwareRange(0x9d200000ull));
@@ -493,6 +497,117 @@ static void testPilAdoption()
               mpss ? mpss->name : "?");
 }
 
+// ------------------------------------------------------------------------------------------------ the held list, named
+// The measured 24 GB unit's step-3 RAM console (the `adopted` rows of tooling/adt/fixtures/24g-pad2-measured.json; test-memory-plan.py
+// checks this copy against that file): the 22 runs of the low bank the kernel adopted. What the bank holds besides them is the
+// held list DarwinBoot 0006 publishes (/chosen/darwinboot-memory-held, k27 0143 prints it): heldListOf is its arithmetic.
+static const Range kPad2Adopted[] = {
+    {0x81a40000ull, 0x1c0000ull}, {0x81cf5000ull, 0xb000ull},   {0x82460000ull, 0x40000ull},   {0x84800000ull, 0x200000ull},
+    {0x89d80000ull, 0x80000ull},  {0x89e00000ull, 0x11200000ull}, {0x9ee00000ull, 0x4600000ull}, {0xa7000000ull, 0x601000ull},
+    {0xa7602000ull, 0x3000ull},   {0xa760d000ull, 0x109f3000ull}, {0xbd980000ull, 0x1549f000ull}, {0xd2e20000ull, 0xd96000ull},
+    {0xd3c16000ull, 0x25000ull},  {0xd3cfb000ull, 0x5a000ull},   {0xd3dc5000ull, 0x103b000ull}, {0xd5200000ull, 0x1147000ull},
+    {0xd6367000ull, 0x38000ull},  {0xd640f000ull, 0xc3000ull},   {0xd64d4000ull, 0x199000ull},  {0xd673d000ull, 0x552000ull},
+    {0xd6e51000ull, 0xfaf000ull}, {0xe3720000ull, 0x100e0000ull},
+};
+
+// The low bank less its adopted runs (ascending): the held runs, as maximal runs.
+static std::vector<Range> heldListOf(const Range *adopted, size_t count)
+{
+  std::vector<Range> held;
+  uint64_t cursor = 0x80000000ull;
+  for (size_t i = 0; i < count; ++i) {
+    if (adopted[i].base > cursor) held.push_back({cursor, adopted[i].base - cursor});
+    if (adopted[i].end() > cursor) cursor = adopted[i].end();
+  }
+  held.push_back({cursor, 0x100000000ull - cursor});
+  return held;
+}
+
+// "Each kept reservation needs a written hardware reason": every held run of the measured unit is named by a row of the table, or
+// is `unnamed`, or says that rows cover only part of it - never a guess. The audit's own split of this list (STATUS-20261210
+// section C): 685.3 MiB carry a named firmware row, 73.5 MiB (the 55 MiB at 0xa3900000, 9 MiB around the splash, 2 MiB of
+// Piano_Log's slab, the small runs between the heap runs, the kept DMA pages) do not.
+static void testHeldNames()
+{
+  using namespace std::literals;
+  const std::vector<Range> held = heldListOf(kPad2Adopted, sizeof kPad2Adopted / sizeof kPad2Adopted[0]);
+  uint64_t named = 0, unnamed = 0, bytes = 0;
+  unsigned pieces = 0, oneRow = 0, rows = 0, partly = 0, noRow = 0;
+  CHECK(held.size() == 22);
+  for (const Range &r : held) {
+    const HeldParts p = heldParts(r.base, r.bytes);
+    const std::string_view name = heldName(r.base, r.bytes);
+    CHECK(p.inRows + p.unnamed == r.bytes && !name.empty());
+    CHECK((p.inRows != 0) == (name != "unnamed"sv));
+    CHECK(p.unnamed == 0 || name != "firmware rows"sv);
+    CHECK(!p.row || (p.rows == 1 && name == p.row->name));
+    named += p.inRows;
+    unnamed += p.unnamed;
+    bytes += r.bytes;
+    pieces += p.rows;
+    oneRow += p.row != nullptr;
+    rows += p.inRows != 0 && p.unnamed == 0;
+    partly += p.inRows != 0 && p.unnamed != 0;
+    noRow += p.inRows == 0;
+  }
+  CHECK(named == 718610432ull && unnamed == 77074432ull && bytes == 795684864ull);
+  CHECK(pieces == 49 && oneRow == 0 && rows == 6 && partly == 5 && noRow == 11);
+  // The node zone between the two PIL spans is seventeen rows; the 60 MiB behind the pil-tail is ramoops and 55 MiB no row
+  // names; the runtime page and the kept DMA page are nobody's.
+  const HeldParts zone = heldParts(0x9b000000ull, 0x9ee00000ull - 0x9b000000ull);
+  CHECK(zone.rows == 17 && zone.unnamed == 0 && zone.row == nullptr && heldName(0x9b000000ull, 0x9ee00000ull - 0x9b000000ull) == "firmware rows"sv);
+  const HeldParts tail = heldParts(0xa3400000ull, 0x3c00000ull);
+  CHECK(tail.row == nullptr && tail.rows == 1 && tail.inRows == 0x400000ull && tail.unnamed == 0x3800000ull &&
+        heldName(0xa3400000ull, 0x3c00000ull) == "partly unnamed"sv);
+  CHECK(heldParts(0xa3900000ull, 0x3700000ull).inRows == 0 && heldName(0xa7601000ull, kPage) == "unnamed"sv && heldName(0xd2e1f000ull, kPage) == "unnamed"sv);
+  // A run inside one row carries its name; one that rows cover whole through several carries theirs; an empty or a wrapping
+  // range is all unnamed.
+  CHECK(heldName(0x9d201000ull, kPage) == "cdsp (the DSP carve-out, PianoDspMemory.h)"sv);
+  CHECK(heldParts(0x9d201000ull, kPage).row == firmwareRange(0x9d200000ull));
+  CHECK(heldName(0x9d200000ull, 0x1c00000ull) == "firmware rows"sv && heldParts(0x9d200000ull, 0x1c00000ull).rows == 5);
+  CHECK(heldName(0x9d200000ull, 0) == "unnamed"sv && heldName(UINT64_MAX - 4095, 8192) == "unnamed"sv && heldName(0x9d200000ull, 0) == "unnamed"sv);
+  CHECK(heldParts(0x9d200000ull, 0).inRows == 0 && heldParts(UINT64_MAX - 4095, 8192).unnamed == 0);
+  // The property: 17-byte records (a u64 base, a u64 size, the type byte), as DarwinBoot encodes and k27 0143 reads them.
+  {
+    unsigned char property[kHeldBytes] = {};
+    const HeldRun runs[3] = {{0x80000000ull, 0x1a40000ull, HeldNone}, {0x81c00000ull, 0xf5000ull, 7u | HeldRuntime}, {0xa3400000ull, 0x3c00000ull, HeldMixed}};
+    for (unsigned i = 0; i < 3; ++i) {
+      __builtin_memcpy(property + kHeldRecord * i, &runs[i].base, 8);
+      __builtin_memcpy(property + kHeldRecord * i + 8, &runs[i].bytes, 8);
+      property[kHeldRecord * i + 16] = runs[i].type;
+    }
+    HeldRun run{};
+    const char *const names[3] = {"partly unnamed", "firmware rows", "partly unnamed"};
+    unsigned n = 0;
+    for (unsigned i = 0; heldAt(property, sizeof property, i, run); ++i, ++n) {
+      CHECK(run.base == runs[i].base && run.bytes == runs[i].bytes && run.type == runs[i].type);
+      CHECK(heldName(run.base, run.bytes) == std::string_view(names[i]));
+    }
+    CHECK(n == 3);   // a zeroed record ends the list
+    CHECK(!heldAt(property, sizeof property - 1, 0, run) && !heldAt(property, sizeof property, kHeldSlots, run) && !heldAt(nullptr, kHeldBytes, 0, run));
+    const uint64_t none = 0, thirty_three = 33;         // the one record that says the list did not fit is not a run
+    __builtin_memcpy(property, &none, 8);
+    __builtin_memcpy(property + 8, &thirty_three, 8);
+    CHECK(!heldAt(property, sizeof property, 0, run));
+  }
+  // Region1's holes are the probed plan's own: each unit's list names its pages, a row never has to.
+  {
+    const auto pad2 = [](uint64_t pa) {
+      return (pa >= 0x8af2fc000ull && pa < 0x8b0000000ull) || (pa >= 0x8b1500000ull && pa < 0x8b1700000ull) || (pa >= 0x8b3500000ull && pa < 0x8c0000000ull);
+    };
+    const auto pad1 = [](uint64_t pa) { return pa >= 0x8af6fd000ull && pa < 0x8b0000000ull; };
+    const auto none = [](uint64_t) { return false; };
+    const std::string_view hole = "region1 hole (the probed plan's excluded list)"sv;
+    CHECK(unmanagedName(0x8af2fc000ull, pad2) == hole && unmanagedName(0x8c0000000ull - kPage, pad2) == hole);
+    CHECK(unmanagedName(0x8af700000ull, pad1) == hole);
+    CHECK(unmanagedName(0x8af2fc000ull, pad1) == "unnamed"sv);   // pad1's list does not hold it, and no row claims it
+    CHECK(unmanagedName(0xd8700000ull, none) == "a firmware hole"sv && unmanagedName(0xa3900000ull, none) == "unnamed"sv);
+  }
+  std::printf("held: the measured unit's 22 runs, %.1f MiB named by %u pieces of the table, %.1f MiB unnamed "
+              "(%u runs with no row, %u partly named, none inside one row alone)\n",
+              (double)named / 1048576.0, pieces, (double)unnamed / 1048576.0, noRow, partly);
+}
+
 int main()
 {
   testManaged("pad1", pad1(), true);
@@ -502,6 +617,7 @@ int main()
   testGate();
   testTableShape();
   testPilAdoption();
+  testHeldNames();
   testKernelTop();
   testGap16Top();
   if (failures) {

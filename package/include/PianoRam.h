@@ -33,6 +33,8 @@
 //   fw-reserved  may this fixed range be mapped as a device carve-out (the cdsp slice, the splash)?  no page of it managed, and it
 //                lies in the firmware's own list below (a name for the refusal)                       firmwareReserved()
 //   probed top   does the SMMU's output size reach every managed page?                               PaGate: max(gDramBase + gDramSize, vm_last_phys, vm_outside_last_phys)
+//   held name    what is this page of the DRAM below 4 GiB the VM does not manage?                      heldName(): a firmware
+//                row's name, or `unnamed`; a region1 hole from the probed plan's own excluded list         unmanagedName()
 //
 // The pure half (no IOKit; host tests: tests/piano_ram_host.cpp) is parameterised by the predicate, so a host test models any
 // unit: pages at 0x9ee00000 (region0, adopted), 0x880000000 (region1 below the old 0x8c0000000 window) and 0xdff000000 (the 24 GB
@@ -111,6 +113,10 @@ inline uint64_t pageOf(uint64_t pa) { return pa >> 12; }
  * is refused as a carve-out (firmwareReserved / rangeUnmanaged below), and a page a driver maps as one is not the VM's. The table is for the driver that maps a carve-out on
  * purpose and must say what it touched, and for the cross-check a refusal prints. It is NOT the source of truth and must not grow
  * into one: a new unit's map is the probe's business (DarwinBoot 0006), not a row here.
+ *   Region0 only. Every row lies below 4 GiB, the bank that is the same on every unit. Region1's holes are NOT rows: they
+ *   are per-unit (pad2's are 13.02 + 2 + 203 MiB where pad1's are 9.02 + 2 + 139 MiB), the probed plan's excluded list
+ *   is their source (/chosen/darwinboot-memory-excluded, DarwinBoot 0006; the kernel keeps it as its excluded ranges,
+ *   k27 0130), and a page of one is named from that list (unmanagedName below), never from a constant of another unit.
  *   kind: 1 a subsystem load area the PAS/TZ image loader fixes (video, camera, cvp, adsp; never started or stopped by us),
  *         2 the DSP's own carve-out (PianoDspMemory.h splits it),
  *         3 firmware that must survive a reset (ramoops, the boot log, the panel's calibration),
@@ -125,7 +131,7 @@ struct FirmwareRange {
 enum FirmwareKind : uint8_t { FwLoader = 1, FwDsp = 2, FwPersist = 3, FwSplash = 4, FwOther = 5 };
 
 inline constexpr FirmwareRange kFirmwareRanges[] = {
-    // ---- region0, the 2 GiB bank at 0x80000000 (SoC/board firmware: the same on every SKU) ----
+    // ---- region0, the 2 GiB bank at 0x80000000 (SoC/board firmware: the same on every SKU; the table ends with it) ----
     {0x80000000ull, 0x81200000ull, FwOther, "gunyah-hyp"},
     {0x81200000ull, 0x81400000ull, FwOther, "cpucp"},
     {0x81400000ull, 0x81960000ull, FwOther, "a firmware hole"},
@@ -176,10 +182,6 @@ inline constexpr FirmwareRange kFirmwareRanges[] = {
     {0xfc000000ull, 0xfc400000ull, FwOther, "vm-shared"},
     {0xfc800000ull, 0xff300000ull, FwSplash, "splash_region (the boot framebuffer)"},
     {0xff800000ull, 0x100000000ull, FwOther, "llcc-lpi"},
-    // ---- region1's holes (the hypervisor's, between the HLOS runs) ----
-    {0x8af6fd000ull, 0x8b0000000ull, FwOther, "region1 hole 9 MiB"},
-    {0x8b5500000ull, 0x8b5700000ull, FwOther, "region1 hole 2 MiB"},
-    {0x8b7500000ull, 0x8c0000000ull, FwOther, "region1 hole 139 MiB"},
 };
 constexpr unsigned kFirmwareRangeCount = sizeof kFirmwareRanges / sizeof kFirmwareRanges[0];
 
@@ -198,6 +200,84 @@ inline const FirmwareRange *firmwareRangeOf(uint64_t pa, uint64_t bytes)
   for (const FirmwareRange &r : kFirmwareRanges)
     if (overlaps(pa, pa + bytes, r.base, r.end)) return &r;
   return nullptr;
+}
+
+/* =====================================================================================================================
+ * A held run of the probed plan, named. DarwinBoot 0006 publishes in /chosen/darwinboot-memory-held the DRAM below 4 GiB the
+ * VM does not manage (the low bank less the adopted outside runs), run by run, each with the EFI type the final map showed
+ * over it (MemoryPlan.h MemoryPlanHeld; k27 0143 prints the lines). "Each kept reservation needs a written hardware reason"
+ * (owner decision 12-08) is checked here, run by run: the rows above are the written reasons, and a run no row holds is
+ * said to be `unnamed` - never a guess, never the name of a neighbour. The list carries no name itself: a name is this
+ * table's or nothing.
+ * ===================================================================================================================== */
+struct HeldParts {
+  uint64_t inRows;                /* bytes of the run that lie in firmware rows */
+  uint64_t unnamed;               /* bytes of the run no row names */
+  unsigned rows;                  /* the rows the run touches */
+  const FirmwareRange *row;       /* the one row that holds the whole run, nullptr when there is none */
+};
+
+/* What the table says over the whole-page range [base, base + bytes): an empty or wrapping range is all unnamed. */
+inline HeldParts heldParts(uint64_t base, uint64_t bytes)
+{
+  HeldParts p{0, 0, 0, nullptr};
+  if (!bytes || bytes > UINT64_MAX - base) return p;
+  for (const FirmwareRange &r : kFirmwareRanges) {
+    if (r.end <= base) continue;
+    if (r.base >= base + bytes) break;
+    const uint64_t low = base > r.base ? base : r.base, high = base + bytes < r.end ? base + bytes : r.end;
+    p.inRows += high - low;
+    ++p.rows;
+  }
+  p.unnamed = bytes - p.inRows;
+  const FirmwareRange *whole = firmwareRange(base);
+  if (whole && bytes <= whole->end - base) p.row = whole;
+  return p;
+}
+
+/* What a held run prints with: its one row's name; `firmware rows` where rows cover it whole but more than one;
+ * `partly unnamed` where rows cover part of it; `unnamed` where no row holds a byte of it. */
+inline const char *heldName(uint64_t base, uint64_t bytes)
+{
+  const HeldParts p = heldParts(base, bytes);
+  if (p.row) return p.row->name;
+  if (!p.inRows) return "unnamed";
+  return p.unnamed ? "partly unnamed" : "firmware rows";
+}
+
+/* One record of /chosen/darwinboot-memory-held: 17 bytes (a u64 base, a u64 size and the EFI type byte), little-endian, as
+ * DarwinBoot's MemoryPlanEncodeHeld writes it and k27 0143 reads it. 32 records; the unused ones are zero. */
+struct HeldRun {
+  uint64_t base, bytes;
+  uint8_t type;
+};
+constexpr unsigned kHeldRecord = 17, kHeldSlots = 32, kHeldBytes = kHeldRecord * kHeldSlots;
+enum HeldType : uint8_t { HeldNone = 0xff, HeldMixed = 0xfe, HeldRuntime = 0x80 };
+
+/* Record `index` of the property (its bytes and their count as the device tree carries them): false when there is no such
+ * record - a malformed property, a zeroed record past the list, or the one record (base 0) that says the list did not fit.
+ * The type byte is the final EFI map's own answer: a memory type, | HeldRuntime when every descriptor over the run is
+ * EFI_RUNTIME, HeldMixed where the map says more than one thing or describes the run only partly, HeldNone where it has
+ * no descriptor over it. */
+inline bool heldAt(const void *property, size_t bytes, unsigned index, HeldRun &out)
+{
+  if (!property || index >= kHeldSlots || bytes != kHeldBytes) return false;
+  const uint8_t *record = static_cast<const uint8_t *>(property) + kHeldRecord * index;
+  HeldRun run{};
+  __builtin_memcpy(&run.base, record, sizeof run.base);
+  __builtin_memcpy(&run.bytes, record + sizeof run.base, sizeof run.bytes);
+  run.type = record[kHeldRecord - 1];
+  if (!run.base || !run.bytes || run.base + run.bytes < run.base) return false;
+  out = run;
+  return true;
+}
+
+/* What an unmanaged page of the DRAM prints with. `excluded` answers whether the probed plan's own excluded list holds the
+ * page (a region1 hole: per-unit, the list is the source); a page of a held run takes its row's name or `unnamed`. */
+template <class Excluded>
+inline const char *unmanagedName(uint64_t pa, Excluded excluded)
+{
+  return excluded(pa) ? "region1 hole (the probed plan's excluded list)" : heldName(pa, kPage);
 }
 
 /* =====================================================================================================================
