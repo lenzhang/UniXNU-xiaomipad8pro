@@ -2044,8 +2044,8 @@ def map_step(s):
     new = (s.gpt or {}).get('gpt-head.bin', {}).get('sha256'), (s.gpt or {}).get('gpt-tail.bin', {}).get('sha256')
     current = getattr(s.layout, 'gpt_current_pins', None)       # a recorded-table profile's pins (unit_profile)
     if current is not None:
-        s.need(new == current, f'gpt.json ({OUT}) pins the unit profile\'s recorded tables '
-                               f'({current[0][:16]}/{current[1][:16]}), not {str(new[0])[:16]}/{str(new[1])[:16]}')
+        s.need(new == current, f'gpt.json ({OUT}) pins the unit profile\'s recorded tables ({current[0][:16]}/{current[1][:16]})'
+                               + ('' if new == current else f', not {str(new[0])[:16]}/{str(new[1])[:16]}'))
     old_pins = s.layout.gpt_old_pins
     if s.execute:
         state = 'old' if old_pins and (head, tail) == old_pins else 'new' if (head, tail) == new else 'unknown'
