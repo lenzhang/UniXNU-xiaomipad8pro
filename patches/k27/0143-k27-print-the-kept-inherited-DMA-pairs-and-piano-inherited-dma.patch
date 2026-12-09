@@ -183,10 +183,10 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  static void
  ml_adopt_outside_memory(void)
  {
-+	ml_outside_held_report();     /* the held list, then the kept pairs: both before the per-run lines */
  	pmap_paddr_t base, end;
  	uint32_t adopted = 0, refused = 0;
  
++	ml_outside_held_report();     /* the held list, then the kept pairs: both before the per-run lines */
 +	ml_outside_kept_report();
  	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
  		const uint32_t before = adopted, errors = refused;

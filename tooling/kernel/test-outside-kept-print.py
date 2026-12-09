@@ -22,7 +22,7 @@ over /chosen/darwinboot-memory-held as DarwinBoot 0006 writes it (32 records of 
 MemoryPlan.h MemoryPlanHeld / MemoryPlanEncodeHeld): the measured 24 GB unit's list - the complement of its step-3 RAM
 console's 22 adopted runs (tooling/adt/fixtures/24g-pad2-measured.json) in the 2 GiB low bank, each run with a type of
 its own - the one record that says the list did not fit, the zeroed placeholder, a malformed property, no property, and
-no /chosen. The call is the first statement of ml_adopt_outside_memory, so the kept pairs and 0144's line keep their place.
+no /chosen. The call sits right before ml_outside_kept_report(), after the declarations (no statement before them), so the kept pairs and 0144's line keep their place.
 
 With --kernel <path> (a built kernel, e.g. mach.development.bcm2837.unstripped.noctf) it also checks that the format
 strings of all three are in that binary.
@@ -308,7 +308,7 @@ def main():
     check('format of the summary line pinned', ('\tprintf("%s",' % LINE_SUM) in '\n'.join(added), True)
     # The call is the first statement of ml_adopt_outside_memory's body, before the per-run loop.
     check('called first in ml_adopt_outside_memory',
-          ' \tuint32_t adopted = 0, refused = 0;\n \n+\tml_outside_kept_report();\n \tfor (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {' in text, True)
+          ' \tuint32_t adopted = 0, refused = 0;\n \n+\tml_outside_held_report();     /* the held list, then the kept pairs: both before the per-run lines */\n+\tml_outside_kept_report();\n \tfor (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {' in text, True)
     check('one file, only additions', text.count('diff --git') == 1 and not any(
         l.startswith('-') and not l.startswith('---') and l != '-- ' for l in text.split('\ndiff --git', 1)[1].splitlines()), True)
 
@@ -348,8 +348,11 @@ def main():
               '#define ML_HELD_RECORD      17u' in flat and '#define ML_HELD_BYTES       (32u * ML_HELD_RECORD)' in flat
               and '#define MEMORY_PLAN_HELD_BYTES          (MEMORY_PLAN_MAX_HELD * 17u)' in '\n'.join(
                   l[1:] for l in FIRMWARE.read_text().splitlines(True) if l.startswith('+')), True)
-        check('held: called first in ml_adopt_outside_memory, the kept pairs and 0144\'s line keep their place',
-              ' ml_adopt_outside_memory(void)\n {\n+\tml_outside_held_report();' in text, True)
+        check('held: called right before the kept pairs (after the declarations), 0144\'s line keeps its place',
+              ' ml_adopt_outside_memory(void)\n {\n \tpmap_paddr_t base, end;' in text
+              and '\n+\tml_outside_held_report();' in text
+              and text.index('+\tml_outside_held_report();') < text.index('+\tml_outside_kept_report();')
+              and text.index('+\tml_outside_held_report();') > text.index('uint32_t adopted = 0, refused = 0;'), True)
         check('held: the report is called once, and only additions (checked above for the file)',
               flat.count('ml_outside_held_report();') == 1 and not any(
                   l.startswith('-') and not l.startswith('---') and l != '-- '
