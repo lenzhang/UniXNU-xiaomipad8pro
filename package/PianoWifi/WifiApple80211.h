@@ -45,9 +45,11 @@ enum : int32_t {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10,
   kScanResult = 11, kCardCapabilities = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19,
   kAssociate = 20, kAssociateResult = 21, kDisassociate = 22, kStatusDevName = 23, kSupportedChannels = 27, kLocale = 28,
-  kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kRadioInfo = 54, kRsnConf = 77,
-  kPmkCache = 83, kScanReqMultiple = 86, kVirtualIfRole = 96, kScanCacheClear = 90, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177, kChannelsInfo = 207,
-  kHwSupportedChannels = 254, kScanControl = 360, kCurPmk = 376, kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
+  kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kRsnIe = 46, kCountryCode = 51, kRadioInfo = 54,
+  kGuardInterval = 55, kMcs = 57, kRsnConf = 77,
+  kPmkCache = 83, kScanReqMultiple = 86, kVirtualIfRole = 96, kScanCacheClear = 90, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177,
+  kMcsVht = 195, kTxNss = 196, kChannelsInfo = 207,
+  kHwSupportedChannels = 254, kMaxNssForAp = 259, kScanControl = 360, kCurPmk = 376, kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
   kSuspendInterface = 606, kAggressiveEdca = 607,
 };
 
@@ -84,6 +86,8 @@ inline const char *requestName(int32_t type)
   case kRsnIe: return "RSN_IE";
   case kCountryCode: return "COUNTRY_CODE";
   case kRadioInfo: return "RADIO_INFO";
+  case kGuardInterval: return "GUARD_INTERVAL";
+  case kMcs: return "MCS";
   case kRsnConf: return "RSN_CONF";
   case kPmkCache: return "PMK_CACHE";
   case kScanReqMultiple: return "SCAN_REQ_MULTIPLE";
@@ -92,8 +96,11 @@ inline const char *requestName(int32_t type)
   case kCurrentNetwork: return "CURRENT_NETWORK";
   case kLinkChangedEventData: return "LINK_CHANGED_EVENT_DATA";
   case kOffloadRsn: return "OFFLOAD_RSN";
+  case kMcsVht: return "MCS_VHT";
+  case kTxNss: return "TX_NSS";
   case kChannelsInfo: return "CHANNELS_INFO";
   case kHwSupportedChannels: return "HW_SUPPORTED_CHANNELS";
+  case kMaxNssForAp: return "MAX_NSS_FOR_AP";
   case kScanControl: return "SCAN_CONTROL";
   case kCurPmk: return "CUR_PMK";
   case kRsnXe: return "RSN_XE";
@@ -1462,6 +1469,15 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     return a;
   case kRate:
     a.error = s.association.associated ? value(rq, io, s.association.rate, a) : kErrNotAssociated;
+    return a;
+  case kGuardInterval:
+  case kMcs:
+  case kMcsVht:   // CoreWiFi uses 195 for both VHT MCS and VHT guard interval.
+  case kTxNss:
+  case kMaxNssForAp:
+    // Shape-only, per REA ledger 26: snapshot v5 carries no MCS, guard-interval or NSS field. Do not invent driver state or
+    // hard-code the two-stream join log's value; a future snapshot extension can replace these zero values at this one site.
+    a.error = value(rq, io, 0, a);
     return a;
   case kSsid:
     if (!s.association.associated) { a.error = kErrNotAssociated; return a; }
