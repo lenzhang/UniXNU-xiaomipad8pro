@@ -2321,6 +2321,110 @@ static void testTwoRunSession()
   }
 }
 
+// Diagnostic only: mapArena's refusal names why. One case per buildArena branch (and the backing check) on the real Bringup over the
+// two-run layout; each asserts the exact V4 note, the page cases the page index and PA, and a clean map afterwards.
+static void testArenaMapRefusalNotes()
+{
+  using namespace wide8k;
+  Run x(6);
+  x.m->sparseArena = true;
+  CHECK(x.go() == kOk && x.b->retireArena(x.mem) == kOk);
+  CHECK(build(x.mem.layout, kAvc) && x.mem.layout.split && leaseResident(x) == kOk);
+  Layout &l = x.mem.layout;
+  Bringup<Model> &b = *x.b;
+  const uint32_t total = l.arenaBytes();
+  const auto refusals = [&](size_t from) {
+    std::vector<std::string> out;
+    for (size_t i = from; i < x.m->lines.size(); ++i)
+      if (x.m->lines[i].rfind("V4 arena map refused", 0) == 0 || x.m->lines[i].rfind("managed-check", 0) == 0) out.push_back(x.m->lines[i]);
+    return out;
+  };
+  const auto note = [&](const char *reason, unsigned index, uint64_t pa, uint32_t arenaBytes) {
+    char t[200];
+    std::snprintf(t, sizeof t, "V4 arena map refused: reason %s index %u pa %#llx arena-bytes %u layout-bytes %u", reason, index,
+                  (unsigned long long)pa, unsigned(arenaBytes), unsigned(total));
+    return std::string(t);
+  };
+  const auto refused = [&](const std::string &expect, const char *what) {
+    const size_t from = x.m->lines.size();
+    const bool mapped = b.mapArena(x.mem);
+    const auto got = refusals(from);
+    const bool ok = !mapped && got.size() == 1 && got[0] == expect;
+    if (!ok) {
+      std::printf("  arena map refusal %s: mapped %d, %zu note(s), wanted \"%s\", got \"%s\"\n", what, int(mapped), got.size(),
+                  expect.c_str(), got.empty() ? "" : got[0].c_str());
+      ++failures;
+    }
+  };
+  CHECK(refusals(0).empty() && b.mapArena(x.mem));
+  {   // backing: a backing of another size than the layout
+    x.mem.arena.arenaBytes -= 4096;
+    refused(note("backing", 0, 0, total - 4096), "backing");
+    x.mem.arena.arenaBytes += 4096;
+  }
+  {   // layout: the tables do not hold it
+    const unsigned pc = b.tables.pageCount;
+    b.tables.pageCount = 0;
+    refused(note("layout", 0, 0, total), "layout");
+    b.tables.pageCount = pc;
+  }
+  {   // slots: more buffers than slots
+    const unsigned used = l.used;
+    l.used = session::kSlots + 1;
+    refused(note("slots", session::kSlots + 1, 0, total), "slots");
+    l.used = used;
+  }
+  {   // placement: a buffer off the 16 KiB grid
+    l.buf[1].off += 4096;
+    refused(note("placement", 1, 0, total), "placement");
+    l.buf[1].off -= 4096;
+  }
+  {   // guard: the last buffer and its guard end past the layout
+    const unsigned n = l.used - 1;
+    l.buf[n].capacity += 4u << 20;
+    refused(note("guard", n, 0, total), "guard");
+    l.buf[n].capacity -= 4u << 20;
+  }
+  {   // run-cross: the last buffer of run 0 reaches over the run boundary with its guard
+    unsigned n = 0;
+    for (unsigned i = 0; i < l.used; ++i)
+      if (l.buf[i].off < l.split && l.buf[i].off >= l.buf[n].off) n = i;
+    const uint32_t saved = l.buf[n].capacity;
+    l.buf[n].capacity = l.split - l.buf[n].off - 16383;
+    refused(note("run-cross", n, 0, total), "run-cross");
+    l.buf[n].capacity = saved;
+  }
+  {   // unmanaged: a firmware page in the middle of the arena
+    const unsigned n = l.used / 2;
+    const unsigned page = l.buf[n].off / 4096 + (l.buf[n].capacity > 4096 ? 1 : 0);
+    const uint64_t saved = x.mem.arena.arenaPages[page], bad = testram::kFirmwarePages[0];
+    x.mem.arena.arenaPages[page] = bad;
+    char dram[80];
+    std::snprintf(dram, sizeof dram, "managed-check: dram-top %#llx", (unsigned long long)dramTop());
+    const size_t from = x.m->lines.size();
+    CHECK(!b.mapArena(x.mem));
+    const auto got = refusals(from);
+    CHECK(got.size() == 2 && got[0] == note("unmanaged", page, bad, total) && got[1] == dram);
+    CHECK(bad && page && page != l.buf[0].off / 4096 && page < total / 4096 - 1);
+    x.mem.arena.arenaPages[page] = saved;
+  }
+  {   // walk: a page whose address the descriptor cannot hold reads back another (the IOVA stands in the pa field)
+    const unsigned n = l.used / 2;
+    const unsigned page = l.buf[n].off / 4096;
+    const uint64_t saved = x.mem.arena.arenaPages[page], high = (1ull << 48) + 0x1000;
+    x.mem.arena.arenaPages[page] = high;
+    pageManagedHook = [](uint64_t pa) { return pa == (1ull << 48) + 0x1000 || testram::pageManaged(pa); };
+    refused(note("walk", page, l.iovaAt(page * 4096), total), "walk");
+    x.mem.arena.arenaPages[page] = saved;
+    testram::bind();
+  }
+  // Everything restored: the same arena maps again with no refusal note.
+  const size_t from = x.m->lines.size();
+  CHECK(b.mapArena(x.mem) && refusals(from).empty());
+  CHECK(b.retireArena(x.mem) == kOk);
+  quiet(*x.m, "arena map refusal notes");
+}
+
 int main()
 {
   testram::bind();
@@ -2351,6 +2455,7 @@ int main()
   testSessionArenaPressure();
   testIovaRungFallback();
   testTwoRunSession();
+  testArenaMapRefusalNotes();
   testNativeQuarantine();
   testQueues();
   testPackets();

@@ -454,26 +454,61 @@ inline bool layoutTables(const vsmmu::Tables &t, const Layout &layout)
   return true;
 }
 
+// Why buildArena refused (diagnostic only: what is accepted or refused does not depend on it). Field use per reason:
+//   Layout    index 0, pa 0: the tables do not hold the layout, no page list, or no buffer
+//   Slots     index = layout.used (more buffers than kSlots), pa 0
+//   Placement index = buffer, pa 0: no capacity, wrong run base/offset, offset not 16 KiB aligned, or inside the previous guard
+//   Guard     index = buffer, pa 0: the buffer and its guard end past the layout
+//   RunCross  index = buffer, pa 0: the buffer and its guard cross a run boundary
+//   Unmanaged index = page index in the arena, pa = that page's PA (not a managed DRAM page)
+//   Walk      index = page index in the arena, pa = the IOVA (not a PA) whose walk did not read back the page
+struct ArenaMapFail {
+  enum Reason : unsigned { None, Layout, Slots, Placement, Guard, RunCross, Unmanaged, Walk };
+  Reason reason = None;
+  unsigned index = 0;
+  uint64_t pa = 0;
+  static const char *name(Reason r)
+  {
+    switch (r) {
+      case Layout: return "layout";
+      case Slots: return "slots";
+      case Placement: return "placement";
+      case Guard: return "guard";
+      case RunCross: return "run-cross";
+      case Unmanaged: return "unmanaged";
+      case Walk: return "walk";
+      default: return "none";
+    }
+  }
+};
+
 // Map a placed layout: page i of the backing is leaf i of its run (layout offset order), so each run links its own L2 entries to
 // its own logical L3 pages and a RAW slot stays one contiguous leaf range. A layout with one run is exactly today's mapping.
-inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *pages, unsigned *mappedPages = nullptr)
+inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *pages, unsigned *mappedPages = nullptr,
+                       ArenaMapFail *why = nullptr)
 {
-  const uint32_t arenaBytes = layout.arenaBytes();
-  if (!layoutTables(t, layout) || !pages || !layout.used || layout.used > kSlots)
+  const auto refuse = [why](ArenaMapFail::Reason r, unsigned index = 0, uint64_t pa = 0) {
+    if (why) *why = ArenaMapFail{r, index, pa};
     return false;
+  };
+  if (why) *why = ArenaMapFail{};
+  const uint32_t arenaBytes = layout.arenaBytes();
+  if (!layoutTables(t, layout) || !pages || !layout.used) return refuse(ArenaMapFail::Layout);
+  if (layout.used > kSlots) return refuse(ArenaMapFail::Slots, layout.used);
   const unsigned arenaPages = arenaBytes / 4096;
   unsigned mapped = 0;
   uint64_t guardEnd = 0;
   for (unsigned n = 0; n < layout.used; ++n) {
     const auto &b = layout.buf[n];
     const unsigned r = layout.runOf(b.off);
-    if (!b.capacity || b.base != layout.runBase(r) || b.runOff != (r ? layout.split : 0) || (b.off & 16383) || b.off < guardEnd) return false;
+    if (!b.capacity || b.base != layout.runBase(r) || b.runOff != (r ? layout.split : 0) || (b.off & 16383) || b.off < guardEnd)
+      return refuse(ArenaMapFail::Placement, n);
     guardEnd = b.off + ((uint64_t(b.capacity) + 16383) & ~16383ull) + 16384;
-    if (guardEnd > layout.bytes) return false;
-    if (layout.runOf(uint32_t(guardEnd - 1)) != r) return false;   // a buffer and its guard stay inside one run
+    if (guardEnd > layout.bytes) return refuse(ArenaMapFail::Guard, n);
+    if (layout.runOf(uint32_t(guardEnd - 1)) != r) return refuse(ArenaMapFail::RunCross, n);   // a buffer and its guard stay inside one run
     const unsigned count = (b.capacity + 4095) / 4096;
     for (unsigned i = 0; i < count; ++i)
-      if (!arenaPagePa(pages[b.off / 4096 + i])) return false;
+      if (!arenaPagePa(pages[b.off / 4096 + i])) return refuse(ArenaMapFail::Unmanaged, b.off / 4096 + i, pages[b.off / 4096 + i]);
     mapped += count;
   }
   for (unsigned r = 0; r < layout.runs(); ++r) {
@@ -491,7 +526,7 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
   for (unsigned i = 0; i < arenaPages; ++i) {
     const uint32_t iova = layout.iovaAt(i * 4096);
     if (vsmmu::walk(t, iova) != (t.cpu[vsmmu::arenaLeaf(iova)] ? pages[i] : 0))
-      return false;
+      return refuse(ArenaMapFail::Walk, i, iova);
   }
   if (mappedPages) *mappedPages = mapped;
   return true;
