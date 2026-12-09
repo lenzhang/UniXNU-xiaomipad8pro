@@ -55,6 +55,9 @@ MAILBOX_READER_SHA256 = "51db9596c031a48854bed9100bb6d555a5d380e2c102a64df76c90c
 INTERRUPT_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
 PENDING_LOGIN = "PASS-PENDING-LOGIN"
 PASSED = ("PASS", PENDING_LOGIN)
+# The caffeinate an install run started to keep the tablet awake (pad_resume.save): a stopped run's --resume adopts it, so the
+# hold ends with the install as a whole and never outlives it.
+KEEP_AWAKE_RECORD = "keep-awake.json"
 LOGIN_WINDOW_PANEL_FAILURE = "FAIL gui-unverified (panel pre-gate login-window, see "
 
 
@@ -464,6 +467,7 @@ class Install:
         self.pending_login_items = None
         self.gui_verified_session = None
         self.remote_deadline = None
+        self.hold_pid = None   # the caffeinate -dims this install started (or adopted from a stopped run): ended by main()
         self.poll = float(os.environ.get("PAD_INSTALL_POLL_SECONDS", "1"))
         self.boot_timeout = float(os.environ.get("PAD_INSTALL_BOOT_TIMEOUT", "240"))
         self.maint_timeout = float(os.environ.get("PAD_INSTALL_MAINT_TIMEOUT", "100"))
@@ -1680,14 +1684,57 @@ class Install:
         else:
             raise Stop("macOS responds to SSH, but no logged-in console user was observed")
         self.ensure_keep_awake(log)
-        self.log(f"Final state verified: SSH up, console user {user}, caffeinate running")
+        self.log(f"Final state verified: SSH up, console user {user}, held awake until the install ends")
 
     def ensure_keep_awake(self, log):
+        """Keep the tablet awake while the install runs: a `caffeinate -dims` unless a caffeinate runs already (the
+        hand-installed keep-awake job, a panel gate's own hold). The one this run starts is remembered and ends with the
+        install (release_keep_awake, called by main on every exit); it used to be left for the rest of the boot."""
         result = self.remote(
-            "/usr/bin/pgrep -x caffeinate >/dev/null || "
-            "{ /usr/bin/nohup /usr/bin/caffeinate -dims </dev/null >/dev/null 2>&1 & /bin/sleep 1; }; "
+            "/usr/bin/pgrep -x caffeinate >/dev/null && echo running || "
+            "{ /usr/bin/nohup /usr/bin/caffeinate -dims </dev/null >/dev/null 2>&1 & echo started $!; /bin/sleep 1; }; "
             "/usr/bin/pgrep -x caffeinate", log)
         require(result.returncode == 0, "Unable to verify caffeinate on macOS")
+        # ssh's own warnings share the stream: read the marker line, not the first line.
+        started = re.search(r"^started ([1-9][0-9]*)$", result.stdout or "", re.M)
+        if started:
+            self.hold_pid = int(started[1])
+            pad_resume.save(self.run / KEEP_AWAKE_RECORD, {"pid": self.hold_pid})
+        elif self.hold_pid is None and re.search(r"^running$", result.stdout or "", re.M):
+            self.hold_pid = self.held_pid()   # a stopped run of this install left its hold in this boot
+
+    def held_pid(self):
+        """The caffeinate a stopped run of this install started (its record in the run folder; --resume reads the original
+        run's), or None."""
+        folder = getattr(self.args, "resume", None) or self.run
+        try:
+            pid = json.loads((folder / KEEP_AWAKE_RECORD).read_text())["pid"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return pid if isinstance(pid, int) and pid > 0 else None
+
+    def release_keep_awake(self):
+        """End the install's hold: stop the caffeinate this install started (the defaults audit's row C4, 2026-12-09: it used
+        to be left for the rest of the boot). Any other caffeinate stays, and so does a pid that is no longer a caffeinate (a
+        hold of an earlier boot ended with that boot). Never raises: it runs on main()'s exit paths."""
+        pid, self.hold_pid = self.hold_pid, None
+        if pid is None:
+            return
+        try:
+            result = self.remote(f"/usr/bin/pgrep -x caffeinate | /usr/bin/grep -qx {pid} && "
+                                 f"{{ /bin/kill {pid} && echo ended {pid}; }} || echo gone {pid}; /bin/true", self.run / "keep-awake.log")
+            if re.search(rf"^ended {pid}$", result.stdout or "", re.M):
+                self.log(f"Install hold ended: caffeinate {pid} stopped; the tablet may idle-sleep again")
+            else:
+                self.log(f"Install hold ended: caffeinate {pid} was not running any more")
+            for folder in {self.run, getattr(self.args, "resume", None) or self.run}:
+                (folder / KEEP_AWAKE_RECORD).unlink(missing_ok=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            try:
+                self.log(f"Install hold: could not be ended over SSH ({type(error).__name__}); "
+                         "it ends with the tablet's next reboot")
+            except OSError:
+                pass
 
     def verify_resume_stage(self, log):
         names = ("manifest.tsv", "SHA256SUMS")
@@ -2135,6 +2182,8 @@ def main(*, verify=False, verify_gui=False, release_launcher=None):
             print(message, file=sys.stderr)
         return 1
     finally:
+        if run is not None:
+            run.release_keep_awake()   # the install's hold on sleep ends with the install, on every exit path
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
     return 0

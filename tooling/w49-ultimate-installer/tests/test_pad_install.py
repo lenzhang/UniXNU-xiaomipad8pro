@@ -454,9 +454,17 @@ sys.stdout.buffer.write(raw[12:12+size])
         self.assertIn("Boot 2: PASS", output)
         self.assertEqual(output.count("GUI verified: WindowServer PID 420 stable for 60 s"), 2)
         self.assertEqual(self.gui_sleeps, [10] * 12)
-        self.assertIn("console user leo, caffeinate running", output)
+        self.assertIn("console user leo, held awake until the install ends", output)
         self.assertIn("pad2 is already in ABL fastboot for installer preflight", output)
         self.assertFalse(any("--send" in args for _, args, *_ in self.calls("usb-console")))
+        # The install's hold on sleep ends with the install (C4): the caffeinate it started is its last ssh command.
+        commands = [row[1][-1] for row in self.calls("ssh")]
+        self.assertEqual(commands[-1], "/usr/bin/pgrep -x caffeinate | /usr/bin/grep -qx 457 && "
+                         "{ /bin/kill 457 && echo ended 457; } || echo gone 457; /bin/true")
+        self.assertIn("Install hold ended: caffeinate 457 stopped; the tablet may idle-sleep again", output)
+        self.assertEqual(output.strip().splitlines()[-1].split(" ", 1)[1],
+                         "Install hold ended: caffeinate 457 stopped; the tablet may idle-sleep again")
+        self.assertFalse((self.run_folder() / "keep-awake.json").exists())
         call = self.calls("writer2")[0]
         self.assertEqual(call[2:], ["10.80.1.46", "1"])
         self.assertIn(str(record), call[1])
@@ -1766,7 +1774,7 @@ finally:
         if success:
             self.assertEqual(len(after_login), 1)
             self.assertLess(awake[0], after_login[0])
-            self.assertIn("console user leo, caffeinate running", output)
+            self.assertIn("console user leo, held awake until the install ends", output)
         else:
             self.assertEqual(after_login, [])
             self.assertEqual(awake, [])
@@ -2339,6 +2347,35 @@ finally:
         self.assertIn("no logged-in console user was observed", output)
         self.assertFalse(any("caffeinate" in row[1][-1] for row in self.calls("ssh")))
 
+    def test_a_caffeinate_that_is_not_the_install_s_is_left_running(self):
+        # The hand-installed keep-awake job's caffeinate (AUDIT C7) is there before the install: the install holds nothing
+        # of its own and ends nothing.
+        self.setup_image()
+        self.state["foreign_caffeinate"] = [900]
+        rc, output = self.run_tool()
+        self.assertEqual(rc, 0, output)
+        self.assertIn("console user leo, held awake until the install ends", output)
+        self.assertNotIn("Install hold", output)
+        self.assertFalse(any("/bin/kill" in row[1][-1] for row in self.calls("ssh")), [row[1][-1] for row in self.calls("ssh")])
+        self.assertFalse((self.run_folder() / "keep-awake.json").exists())
+        self.assertEqual(json.loads((self.root / "state.json").read_text())["foreign_caffeinate"], [900])
+
+    def test_the_hold_is_released_when_the_install_fails_after_it_started(self):
+        # main() ends the hold on every exit path, also a STOP after the hold began.
+        self.setup_image()
+        released = []
+
+        def execute(run):
+            run.hold_pid = 457
+            raise Stop("simulated failure after the hold started")
+
+        with patch.object(Install, "execute", execute), \
+                patch.object(Install, "release_keep_awake", lambda run: released.append(run.hold_pid)):
+            rc, output = self.run_tool()
+        self.assertEqual(rc, 1, output)
+        self.assertIn("STOP: simulated failure after the hold started", output)
+        self.assertEqual(released, [457])
+
     def test_no_userland_refuses_stale_manifest_before_writer(self):
         self.setup_image()
         path = self.root / "manifest.tsv"
@@ -2770,6 +2807,92 @@ fi
                 f"tablet_path\tsha256\tmode\towner\n{TARGET}\t{sha(b'test')}\t0755\troot:wheel\n")
             with self.assertRaises(ValueError):
                 deployment(root)
+
+
+class KeepAwakeTests(unittest.TestCase):
+    """The install's hold on sleep (the defaults audit's C4): one caffeinate -dims per install, remembered, ended on exit
+    and adopted by --resume. The remote answers are scripted; the end-to-end flow is in InstallTests."""
+
+    END = "/usr/bin/pgrep -x caffeinate | /usr/bin/grep -qx 457 && { /bin/kill 457 && echo ended 457; } || echo gone 457; /bin/true"
+
+    def setUp(self):
+        self.sandbox = tempfile.TemporaryDirectory(prefix="fixture-", dir=HERE)
+        self.addCleanup(self.sandbox.cleanup)
+        self.root = Path(self.sandbox.name).resolve()
+
+    def holder(self, answers, resume=None):
+        """An Install with remote() answering from ANSWERS (CompletedProcess results or exceptions), one per call."""
+        lines, sent, queue = [], [], list(answers)
+
+        def remote(command, log, *args, **kwargs):
+            sent.append(command)
+            answer = queue.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        holder = Install.__new__(Install)
+        holder.run, holder.args, holder.hold_pid = self.root / "run", Namespace(resume=resume), None
+        holder.log, holder.remote = lines.append, remote
+        holder.run.mkdir()
+        return holder, lines, sent
+
+    def test_a_started_hold_is_remembered_and_ended(self):
+        holder, lines, sent = self.holder([subprocess.CompletedProcess([], 0, "started 457\n457\n"),
+                                           subprocess.CompletedProcess([], 0, "ended 457\n")])
+        Install.ensure_keep_awake(holder, self.root / "log")
+        self.assertEqual(holder.hold_pid, 457)
+        self.assertEqual(json.loads((holder.run / "keep-awake.json").read_text()), {"pid": 457})
+        Install.release_keep_awake(holder)
+        self.assertEqual(sent, [sent[0], self.END])
+        self.assertIsNone(holder.hold_pid)
+        self.assertFalse((holder.run / "keep-awake.json").exists())
+        self.assertEqual(lines, ["Install hold ended: caffeinate 457 stopped; the tablet may idle-sleep again"])
+        Install.release_keep_awake(holder)   # a second call sends nothing
+        self.assertEqual(len(sent), 2)
+
+    def test_a_caffeinate_someone_else_started_is_not_ended(self):
+        holder, lines, sent = self.holder([subprocess.CompletedProcess([], 0, "running\n900\n")])
+        Install.ensure_keep_awake(holder, self.root / "log")
+        self.assertIsNone(holder.hold_pid)
+        self.assertFalse((holder.run / "keep-awake.json").exists())
+        Install.release_keep_awake(holder)
+        self.assertEqual((len(sent), lines), (1, []))
+
+    def test_a_stopped_run_s_hold_is_adopted_by_a_resumed_one(self):
+        original = self.root / "original-run"
+        original.mkdir()
+        (original / "keep-awake.json").write_text(json.dumps({"pid": 457}) + "\n")   # what the stopped run recorded
+        holder, lines, sent = self.holder([subprocess.CompletedProcess([], 0, "running\n457\n"),
+                                           subprocess.CompletedProcess([], 0, "ended 457\n")], resume=original)
+        Install.ensure_keep_awake(holder, self.root / "log")
+        self.assertEqual(holder.hold_pid, 457)
+        Install.release_keep_awake(holder)
+        self.assertIn(self.END, sent)
+        self.assertFalse((original / "keep-awake.json").exists())
+        self.assertIn("Install hold ended: caffeinate 457 stopped; the tablet may idle-sleep again", lines)
+
+    def test_a_hold_of_an_earlier_boot_is_gone_and_its_record_goes(self):
+        holder, lines, sent = self.holder([subprocess.CompletedProcess([], 0, "started 457\n457\n"),
+                                           subprocess.CompletedProcess([], 0, "gone 457\n")])
+        Install.ensure_keep_awake(holder, self.root / "log")
+        Install.release_keep_awake(holder)
+        self.assertEqual(lines, ["Install hold ended: caffeinate 457 was not running any more"])
+        self.assertFalse((holder.run / "keep-awake.json").exists())
+
+    def test_a_release_that_cannot_reach_the_tablet_is_logged_and_the_record_stays(self):
+        holder, lines, sent = self.holder([subprocess.CompletedProcess([], 0, "started 457\n457\n"),
+                                           subprocess.TimeoutExpired(["ssh"], 10)])
+        Install.ensure_keep_awake(holder, self.root / "log")
+        Install.release_keep_awake(holder)
+        self.assertEqual(lines, ["Install hold: could not be ended over SSH (TimeoutExpired); it ends with the tablet's next reboot"])
+        self.assertIsNone(holder.hold_pid)
+        self.assertEqual(json.loads((holder.run / "keep-awake.json").read_text()), {"pid": 457})
+
+    def test_the_marker_is_read_behind_a_ssh_warning(self):
+        holder, lines, sent = self.holder([subprocess.CompletedProcess([], 0, "Warning: Permanently added\nstarted 458\n458\n")])
+        Install.ensure_keep_awake(holder, self.root / "log")
+        self.assertEqual(holder.hold_pid, 458)
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ def save(**changes):
 
 
 def next_boot():
-    save(boot=state.get("boot", 0) + 1, gui_samples=0)
+    save(boot=state.get("boot", 0) + 1, gui_samples=0, install_hold=[])   # a boot ends every caffeinate of the one before
     if "login_window_on_boots" in state:
         pending = state["boot"] in state["login_window_on_boots"]
         save(login_window=pending, console_user="root" if pending else "leo", finder=not pending, submits=0)
@@ -544,11 +544,25 @@ elif name == "ssh":
             save(mode="abl")
             sys.exit(255)
         print(state.get("console_user", "leo"))
+    elif "pgrep -x caffeinate | /usr/bin/grep -qx" in command:
+        # The install's own hold ends with the install: only the pid it started is stopped, and only while it is a caffeinate.
+        pid = int(command.split("| /usr/bin/grep -qx ")[1].split()[0])
+        if pid in state.get("install_hold", []):
+            save(install_hold=[p for p in state["install_hold"] if p != pid])
+            print(f"ended {pid}")
+        else:
+            print(f"gone {pid}")
     elif "pgrep -x caffeinate" in command:
         assert "/usr/bin/nohup /usr/bin/caffeinate -dims </dev/null >/dev/null 2>&1 &" in command
-        if not state.get("caffeinate"):
-            save(caffeinate=True)
-        print("123")
+        assert "echo started $!" in command and command.endswith("/usr/bin/pgrep -x caffeinate")
+        others = [state["gate_caffeinate"]] if state.get("gate_caffeinate") else []
+        if not state.get("install_hold") and not state.get("foreign_caffeinate") and not others:
+            save(install_hold=[457])
+            print("started 457")
+        else:
+            print("running")
+        for p in [*state.get("install_hold", []), *state.get("foreign_caffeinate", []), *others]:
+            print(p)
     elif "caffeinate -d -u" in command:
         # The panel gate's display hold: start it bounded, report its PID, stop it when the gate ends.
         assert state.get("panel_fixture")
