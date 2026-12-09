@@ -61,7 +61,7 @@ struct ResidentHw {
   void reclaimArenaMemory(uint32_t) { std::abort(); }
   void noteRefusedIova(uint32_t) { std::abort(); }
   // The one session of this fixture (a decoder, or the encoder that follows it) gets its arena here.
-  bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes, const session::Layout &) {
+  bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes) {
     assert(!a.arena && !a.arenaPages && !a.arenaBytes);
     a.arena = arena;
     a.arenaPages = pages;

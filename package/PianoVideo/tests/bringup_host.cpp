@@ -692,7 +692,7 @@ struct Model {
   // sparseArena (the 8K two-run tests): the page list is the full arena's, the CPU bytes and the DMA-readable pages are one page's:
   // those tests look at the table and the IOVA runs, never at pictures.
   bool sparseArena = false;
-  bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes, const session::Layout &)
+  bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes)
   {
     ++arenaAttempts;
     if (arenaFailures) { --arenaFailures; return false; }
