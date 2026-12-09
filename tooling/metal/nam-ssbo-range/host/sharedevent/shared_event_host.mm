@@ -208,13 +208,15 @@ int main() {
         dispatch_semaphore_t notified = dispatch_semaphore_create(0);
         MTLSharedEventListener *listener = [[MTLSharedEventListener alloc]
             initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0)];
+        __block BOOL notificationOK = NO;
         [event notifyListener:listener atValue:74 block:^(id<MTLSharedEvent> observed, uint64_t value) {
-            if (observed != other || value < 74) dispatch_semaphore_signal(notified);
+            notificationOK = observed == other && value >= 74;
             dispatch_semaphore_signal(notified);
         }];
         [buffer encodeSignalEvent:other value:74];
         if (dispatch_semaphore_wait(notified, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)))
             return fail("command-buffer signal did not notify the other reference's listener");
+        if (!notificationOK) return fail("listener observed another event or an older value");
         printf("PASS encodeSignalEvent: CPU wait and notifyListener released across the round trip\n");
 
         for (int index = 0; index < 10000; ++index) {
@@ -232,6 +234,23 @@ int main() {
             return fail("mach port rights leaked over 10000 round trips");
         printf("PASS 10000 round trips: send/receive rights unchanged (%u/%u)\n", afterSends, afterReceives);
 
+        mach_port_t dyingPort = MACH_PORT_NULL;
+        {
+            NBSharedEvent *dying = (NBSharedEvent *)[device newSharedEvent];
+            __weak NBSharedEvent *weakDying = dying;
+            dyingPort = dying.eventPort;
+            if (mach_port_deallocate(mach_task_self(), dyingPort) != KERN_SUCCESS)
+                return fail("could not release the dealloc fixture's send right");
+            dying = nil;
+            if (weakDying) return fail("event dealloc did not run");
+        }
+        mach_port_urefs_t deadReceive = 0;
+        if (refs(dyingPort, MACH_PORT_RIGHT_RECEIVE, &deadReceive))
+            return fail("event dealloc leaked its receive right");
+        if ([device newSharedEventWithMachPort:dyingPort])
+            return fail("event dealloc left a live port-table entry");
+        printf("PASS event dealloc: weak-table entry and receive right released\n");
+
         mach_port_t foreign = MACH_PORT_NULL;
         if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &foreign) != KERN_SUCCESS)
             return fail("could not allocate a foreign-port fixture");
@@ -239,8 +258,11 @@ int main() {
             if ([device newSharedEventWithMachPort:foreign]) return fail("a foreign port returned an event");
         if ([device newSharedEventWithMachPort:MACH_PORT_NULL]) return fail("MACH_PORT_NULL returned an event");
         if (foreignLogCount() != 1) return fail("foreign-port refusal was not logged exactly once");
-        if (mach_port_deallocate(mach_task_self(), foreign) != KERN_SUCCESS)
+        kern_return_t foreignReleased = mach_port_mod_refs(mach_task_self(), foreign, MACH_PORT_RIGHT_RECEIVE, -1);
+        if (foreignReleased != KERN_SUCCESS) {
+            fprintf(stderr, "FAIL: foreign receive-right release returned %d for port %u\n", foreignReleased, foreign);
             return fail("could not release the foreign-port fixture");
+        }
         printf("PASS foreign ports: nil, no crash, one process-wide log line\n");
 
         NBCommandBuffer *diagnostic = [NBCommandBuffer new];
