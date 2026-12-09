@@ -175,12 +175,10 @@ def lint_text(text):
     return found
 
 
-# Known mutable inline variables the lint does not refuse, each with its reason (path, a name in the declaration).
-ALLOWED = {
-    ('package/include/PianoSpmi.h', 'piano_spmi_kext_lock'):
-        'per-kext SPMI lock handle: the lock itself is the shared extern piano_spmi_words; only the per-TU statistics counters '
-        'and the tag are copied (not a hook another TU must see bound); recorded for the owner, not changed here',
-}
+# Known mutable inline variables the lint does not refuse, each with its reason (path, a name in the declaration). Empty since
+# 2026-12-09: PianoSpmi.h's piano_spmi_kext_lock, the last one, is `extern` + one definition per kext now (each kext's .cpp), so
+# its entry is gone; an entry here defers a fix for the header's owner, it is not one.
+ALLOWED = {}
 
 
 def tracked_headers():
