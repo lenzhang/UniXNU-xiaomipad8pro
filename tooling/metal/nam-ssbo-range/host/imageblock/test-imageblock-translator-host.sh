@@ -52,8 +52,8 @@ run() {
 run metal2vulkan-runtime tests::compute_imageblock_guard::set_imageblock_size_follows_metal_rules
 echo 'PASS runtime rules: 32x32, 16x32, 0x5->1x1, non-power-of-two roundup and Invalid refusal'
 run metal2vulkan tests::engine_imageblock::compute_dispatch_specializes_set_imageblock_and_defaults_to_one_cell
-grep -E 'dispatch extent (1x1|32x32), neighbour reference PASS' "$work/output" | tail -6
-echo 'BEFORE setter call: the same explicit-imageblock pipeline specializes its default extent 1x1'
+grep -E 'set_imageblock_size\(32,32\) neighbour reference PASS|32x32-threadgroup dispatch extent (1x1|32x32)' "$work/output" | tail -9
+echo 'BEFORE setter call: the same 32x32-threadgroup dispatch specializes its default extent 1x1'
 echo 'AFTER set_imageblock_size(32,32): 32x32 threadgroups, neighbour read-back reference PASS'
 run metal2vulkan tests::engine_imageblock::the_binder_specializes_and_charges_the_imageblock
 echo 'PASS binder: specialized extent and imageblock bytes charged to maxComputeSharedMemorySize'

@@ -1,6 +1,6 @@
 --- a/crates/metal2vulkan/src/tests/engine_imageblock.rs
 +++ b/crates/metal2vulkan/src/tests/engine_imageblock.rs
-@@ -221,6 +221,49 @@
+@@ -221,6 +221,53 @@
                  let want = [fl(nx as f32 + 100.0 * y as f32), nx | (y << 16), w, h];
                  assert_eq!(out[4 * i..4 * i + 4], want, "{stem} ({x}, {y})");
              }
@@ -10,9 +10,9 @@
 +    assert!(ran > 0);
 +}
 +
-+/// A 32x32 threadgroup after set_imageblock_size(32, 32), and the 1x1 imageblock a dispatch
-+/// without that call specializes. The interpreter checks the neighbour read's reference output;
-+/// the binder checks the extent. This is not a real-GPU execution.
++/// A 32x32 threadgroup after set_imageblock_size(32, 32), and the same dispatch's 1x1
++/// imageblock without that call. The interpreter checks the set case's neighbour reference output;
++/// the binder checks both extents. This is not a real-GPU execution.
 +#[test]
 +fn compute_dispatch_specializes_set_imageblock_and_defaults_to_one_cell() {
 +    let Some(bc) = owned() else { return };
@@ -23,30 +23,34 @@
 +            continue;
 +        };
 +        let pipe = pipeline(&dev, &bc, "imageblock_neighbours");
-+        for (w, h) in [(1u32, 1u32), (32u32, 32u32)] {
-+            let d = Dispatch {
-+                local: [w, h],
-+                block: [w, h],
-+                buffers: &[vec![0; (w * h * 16) as usize]],
-+                threadgroup: &[],
-+            };
-+            let (bufs, _) = run(&plan, &m, &d, &[]);
-+            let out = words(&bufs[0]);
-+            for y in 0..h {
-+                for x in 0..w {
-+                    let i = (y * w + x) as usize;
-+                    let nx = (x + 1) % w;
-+                    let want = [fl(nx as f32 + 100.0 * y as f32), nx | (y << 16), w, h];
-+                    assert_eq!(out[4 * i..4 * i + 4], want, "{stem} ({x}, {y})");
-+                }
++        let (w, h) = (32u32, 32u32);
++        let d = Dispatch {
++            local: [w, h],
++            block: [w, h],
++            buffers: &[vec![0; (w * h * 16) as usize]],
++            threadgroup: &[],
++        };
++        let (bufs, _) = run(&plan, &m, &d, &[]);
++        let out = words(&bufs[0]);
++        for y in 0..h {
++            for x in 0..w {
++                let i = (y * w + x) as usize;
++                let nx = (x + 1) % w;
++                let want = [fl(nx as f32 + 100.0 * y as f32), nx | (y << 16), w, h];
++                assert_eq!(out[4 * i..4 * i + 4], want, "{stem} ({x}, {y})");
 +            }
++        }
++        println!("{stem}: set_imageblock_size(32,32) neighbour reference PASS");
++        // The runtime's ComputeCommandEncoder initializes 1x1. Keep the dispatch's 32x32
++        // threadgroup unchanged; only the presence of the setter call changes this bind shape.
++        for (bw, bh) in [(1u32, 1u32), (32u32, 32u32)] {
 +            let mut s = BindState::default();
 +            s.stages.insert(Stage::Kernel, StageTable::default());
-+            s.imageblock_size = ImageblockSize::new(w, h);
++            s.imageblock_size = ImageblockSize::new(bw, bh);
 +            let bound = pipe.plan(&dev, &s.shape()).expect("imageblock plan");
-+            assert_eq!(specialized(&pipe, &bound, SpecKey::ImageblockWidth), Some(w));
-+            assert_eq!(specialized(&pipe, &bound, SpecKey::ImageblockHeight), Some(h));
-+            println!("{stem}: dispatch extent {w}x{h}, neighbour reference PASS");
++            assert_eq!(specialized(&pipe, &bound, SpecKey::ImageblockWidth), Some(bw));
++            assert_eq!(specialized(&pipe, &bound, SpecKey::ImageblockHeight), Some(bh));
++            println!("{stem}: 32x32-threadgroup dispatch extent {bw}x{bh}");
          }
          ran += 1;
      }
