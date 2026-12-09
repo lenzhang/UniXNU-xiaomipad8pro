@@ -191,6 +191,7 @@ bool gIoWarm;
 uint32_t gTickMaxUs, gSliceMaxUs;
 uint32_t gPmRequest, gPmAck, gPmSleep, gPmGeneration;
 int gPmResult, gPmFailed, gPmOwnerReady;
+int gPmNotRun;   // levels 8-10 did not run in this boot (piano_audio_levels): no plan and no DMA, so a sleep request is answered at once
 
 uint32_t gMicHalReportAt, gMicHalControls;
 
@@ -958,6 +959,9 @@ extern "C" void piano_audio_producer_trace(uint32_t frames, uint32_t late, uint6
 
 extern "C" int piano_audio_power_request(int sleep)
 {
+    // A boot whose levels 8-10 did not run has nothing to drain or to rearm: answered at once, so that its kOff neither fails
+    // (PianoAudio.cpp then cancels the suspend and asserts the readiness gate again) nor waits for an owner that never comes.
+    if (__atomic_load_n(&gPmNotRun, __ATOMIC_ACQUIRE)) return 0;
     if (!__atomic_load_n(&gPmOwnerReady, __ATOMIC_ACQUIRE) || __atomic_load_n(&gPmFailed, __ATOMIC_ACQUIRE)) return -1;
     __atomic_store_n(&gPmSleep,sleep?1u:0u,__ATOMIC_RELEASE);
     const uint32_t n=__atomic_add_fetch(&gPmRequest,1u,__ATOMIC_ACQ_REL);
@@ -1073,7 +1077,11 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
             piano_audio_log("levels 8-%u: not run: %s", a->level, !gShared ? "no dsp transport" : "levels 4, 5 and 6 must pass in the same boot");
             // A failed or abandoned bring-up must never block system sleep: the readiness gate held since start() gets the same
             // probe-and-release a healthy boot gets below liveRun (pad1 r5u9z, 2026-12-10 02:31: level 6 failed, this branch
-            // ran, nothing released the gate, and the root domain cancelled every sleep of the boot).
+            // ran, nothing released the gate, and the root domain cancelled every sleep of the boot). The boot's sleep requests
+            // are answered at once too: with only the release, the first of them failed for want of a live owner, and PianoAudio
+            // cancelled that suspend and asserted the gate again.
+            __atomic_store_n(&gPmNotRun, 1, __ATOMIC_RELEASE);
+            piano_audio_log("sleep-contract1: levels 8-%u did not run: nothing to drain or to rearm; sleep requests acknowledged at once", a->level);
             piano_audio_power_ready();
         }
         if (n < size) n += size_t(snprintf(summary + n, size - n, ", 8-%u %s", a->level, gSession.kept ? "ran" : "not run"));

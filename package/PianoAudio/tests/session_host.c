@@ -11,8 +11,8 @@
 //     status changes, the watchdog: the amplifiers go down at once, nothing new goes to the DSP that should not, what was done is
 //     undone, the levels after are skipped;
 //   - level 5 without the DSP, a missing amplifier, a preset that is not the stock file;
-//   - the sleep readiness gate of a boot whose levels 8-10 did not run: released (the kext glue's text, which the host does
-//     not compile).
+//   - the sleep readiness gate of a boot whose levels 8-10 did not run: released, and the boot's sleep requests answered
+//     (the kext glue's text, which the host does not compile).
 //   cc -std=c11 -Wall -Wextra -Werror session_host.c ../AudioSession.c ../AudioAmps.c ../Fs19xx.c ../AudioSha256.c \
 //      ../AudioSequence.c ../PianoAudioReach.c ../PianoGpr.c ../AudioSafety.c ../AudioDspLink.c && ./a.out
 #include <stdarg.h>
@@ -800,6 +800,20 @@ static void testSleepGateAfterFailedLevels(void)
         fprintf(stderr, "levels 8-N: not run, and for the rest of the boot every sleep is cancelled: the branch that logs it never calls "
                         "piano_audio_power_ready()\n");
     CHECK(released);
+    // A sleep of that boot must not be cancelled either. PianoAudio.cpp's powerThread runs piano_audio_power_request() at the
+    // driver's kOff and, when it fails, re-asserts the gate and cancels the suspend; the request failed whenever no live owner is
+    // ready (gPmOwnerReady: liveRun's alone), which is every not-run boot. So the branch marks the boot and the request answers
+    // at once for it, before the owner is asked for.
+    const char *power = strstr(text, "extern \"C\" int piano_audio_power_request(int sleep)");
+    CHECK(power);
+    const char *powerEnd = blockEnd(strchr(power, '{'));
+    const char *marked = strstr(power, "gPmNotRun"), *owner = strstr(power, "gPmOwnerReady");
+    const int answered = inBlock(notRun, notRunEnd, "__atomic_store_n(&gPmNotRun, 1, __ATOMIC_RELEASE);") && marked && owner &&
+                         marked < owner && owner < powerEnd && inBlock(marked, owner, "return 0");
+    if (!answered)
+        fprintf(stderr, "the first sleep of a not-run boot is cancelled by its own kOff: no live owner answers the request, the gate "
+                        "is asserted again and the suspend cancelled\n");
+    CHECK(answered);
     // and the release is the one a healthy boot gets: the assertion off, the registry's "piano-audio-sleep-ready", the ready note
     const char *ready = strstr(glue("../PianoAudio.cpp"), "void piano_audio_power_ready(void)");
     CHECK(ready);
