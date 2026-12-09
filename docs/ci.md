@@ -74,9 +74,9 @@ USB, Wi-Fi and Bluetooth, long boot arguments and ADT merge, ESP tooling, and us
 ### Adreno830 host suite
 
 The suite fetches the public `ArmSmmu4K`, `AdrenoPM4` and `AdrenoFirmware` kits with `scripts/fetch-pins.py --only`. It checks
-each checkout's HEAD against `unixnu.lock` and adds PianoA830's `ArmSmmu4KPaged.c/.h` to the staged SMMU kit. The ArmSmmu4K pin
-matches the driver's fixed-pool API. The kits and test binaries share a temporary directory, and the 1,500-second budget
-covers the fetch, compile and run with ASan and UBSan.
+each checkout's HEAD against `unixnu.lock` and adds PianoA830's `ArmSmmu4KPaged.c/.h` and `ArmSmmu4KLive.c` (the pinned source
+with the per-leaf walk) to the staged SMMU kit. The ArmSmmu4K pin matches the driver's fixed-pool API. The kits and test binaries
+share a temporary directory, and the 1,500-second budget covers the fetch, compile and run with ASan and UBSan.
 [Adreno830 CI wrapper](../scripts/ci/adreno830-host.py) · [Lockfile](../unixnu.lock) · [Kit provenance](../package/PianoA830/UPSTREAM)
 
 The suite covers the tier allocator, paged SMMU, PM4 submission, HFI votes and recovery, among other host checks.
