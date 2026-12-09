@@ -231,9 +231,8 @@ def patched_frontend(work, with_last_patch):
     """The frontend as source/relink-plugin.sh builds it: the piano edits, then frontend/*.patch in name order."""
     patches = sorted(FRONTEND_DIR.glob("*.patch"))
     if not with_last_patch:
-        if patches[-1].name != LAST_PATCH:
-            raise AssertionError(f"{LAST_PATCH} is not the last patch of the series")
-        patches = patches[:-1]
+        # The comparison is the series before 0148, not before whatever patch happens to be last today.
+        patches = patches[:[patch.name for patch in patches].index(LAST_PATCH)]
     target = work / (f"frontend-{'after' if with_last_patch else 'before'}.mm")
     env = {key: value for key, value in os.environ.items() if key != "NMB_FRAME_ROWS"}
     run(["python3", "-B", str(FRONTEND_DIR / "piano-frontend-patch.py"), str(BASE), str(target)], env=env)
@@ -279,7 +278,7 @@ def main():
                 raise AssertionError(f"production callerImage block does not contain {needed}")
         if new_block.index("kept.addresses.find(address)") > new_block.index("dladdr(address,&info)"):
             raise AssertionError("the address map is not checked before dladdr")
-        print("PASS the frontend series applies with 0148 last; the address map is searched before dladdr and bounded at 4096")
+        print("PASS the frontend series applies with 0148 present; the address map is searched before dladdr and bounded at 4096")
         # The block 0148 replaces, under the name the test compares with.
         old_block = block(patched_frontend(work, False), OLD_START)
         if OLD_COMMENT not in old_block:
