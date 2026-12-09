@@ -1,0 +1,606 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Wed, 9 Dec 2026 09:44:38 +0800
+Subject: [PATCH 1/1] k27 0141: the boot guard dumps what every CPU was doing
+ before it resets for a hung CPU
+
+Four boots were reset by "CPU N took no interrupt across 2 ticks" (r5u9q ram1 CPU 4, r5u9r-b CPU 3, r5u9w-K2 pad1 CPU 5, pad2
+inferred) and every time the line named the CPU and nothing else, so no hypothesis (a masked spin, a lost SGI at the GIC CPU
+interface, a PSCI idle that never woke, a stalled SPMI holder) could be settled. Diagnostic only; the guard's behaviour is
+the same, ships on with the CPU check (piano-boot-guard-cpus=0 turns both off), no boot argument.
+
+Every CPU keeps a 64-byte heartbeat record (osfmk/arm64/piano_guard_dump.h), written by that CPU only while the guard's CPU
+check is armed: from cpu_signal_handler_internal (the IPI it took: mach_absolute_time, the interrupted PC and PSTATE from
+cpu_int_state, the thread, whether it was the idle thread, ICC_PMR_EL1, ICC_RPR_EL1, ICC_IGRPEN1_EL1) and around the idle
+entry (cpu_idle's WFI, piano_idle_do's level and PSCI power_state, the exit, the power-down resume).
+
+When the guard declares a CPU hung it prints, after the existing line and before delay() and the PSCI reset, one block of
+"piano-boot-guard: dump:" lines: a head (the CPU, uptime, kernel slide), one line per CPU (the hung one marked HUNG, the others
+"up", "self" or "not up": the record, its age, irq_ex and the quiet ticks, ipi_cnt, nops sent, ArmCpu's per-core sgi/timer),
+the 0140 gate (level, in force y/n, checks), ipi_sent/ipi_taken, and the SPMI word of the kexts (owner tag, depth, holder thread
+and the CPU that runs it, takes, and whether it is the same hold as at the tick before; read only, never taken). Nothing calls
+into another CPU: a stopped CPU answers with what it last wrote. Every line goes through printf, which console_write mirrors at
+once into the pstore RAM mailbox (k27 0055, the cvp ring read-xnu-mailbox reads), so a park with no capture still answers.
+---
+ osfmk/arm/cpu_common.c         |   6 +
+ osfmk/arm64/cpu.c              |   6 +
+ osfmk/arm64/machine_routines.c | 211 +++++++++++++++++++++++++++++++++
+ osfmk/arm64/piano_guard_dump.h | 181 ++++++++++++++++++++++++++++
+ osfmk/arm64/piano_pm.c         |  19 +++
+ osfmk/arm64/piano_pm.h         |  12 ++
+ 6 files changed, 435 insertions(+)
+ create mode 100644 osfmk/arm64/piano_guard_dump.h
+
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index eadffaf..ae07038 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -57,6 +57,9 @@
+ #include <arm/machine_routines.h>
+ #include <arm64/proc_reg.h>
+ #include <libkern/OSAtomic.h>
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++#include <arm64/piano_pm.h>
++#endif
+ 
+ SECURITY_READ_ONLY_LATE(struct percpu_base) percpu_base;
+ vm_address_t     percpu_base_cur;
+@@ -615,6 +618,9 @@ cpu_signal_handler_internal(boolean_t disable_signal)
+ 	cpu_data_ptr->cpu_stat.ipi_cnt++;
+ 	cpu_data_ptr->cpu_stat.ipi_cnt_wake++;
+ 	SCHED_STATS_INC(ipi_count);
++#if defined(XNU_VM_GUEST) && defined(__arm64__)
++	piano_hb_sgi(cpu_data_ptr);   /* k27 0141: the boot guard's heartbeat record of this CPU */
++#endif
+ 
+ 	/*
+ 	 * Employ an acquire barrier when loading cpu_signal to ensure that
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 46f16f5..4bcbb9e 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -647,6 +647,9 @@ cpu_idle(void)
+ 			 * at once on a vCPU that reports itself idle means the hypervisor does not block the vCPU in it. */
+ 			extern uint64_t virt_idle_entries, virt_wfi_ticks, virt_wfi_entries;
+ 			uint64_t before = mach_absolute_time();
++#if defined(XNU_VM_GUEST)
++			piano_hb_idle_enter(cpu_data_ptr);   /* k27 0141: the boot guard's heartbeat record */
++#endif
+ 			os_atomic_inc(&virt_wfi_entries, relaxed);
+ 			os_atomic_inc(&virt_idle_entries, relaxed);
+ 			os_atomic_inc(&virt_idle_exit[3], relaxed);
+@@ -660,6 +663,9 @@ cpu_idle(void)
+ 			} else
+ #endif
+ 			__builtin_arm_wfi();
++#endif
++#if defined(XNU_VM_GUEST)
++			piano_hb_idle_exit(cpu_data_ptr);   /* k27 0141 */
+ #endif
+ 			os_atomic_add(&virt_wfi_ticks, mach_absolute_time() - before, relaxed);
+ 		}
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index a1d2080..eec6410 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -977,6 +977,7 @@ ml_read_psci_conduit(void)
+ #include "piano_halt_policy.h"
+ #include "piano_orderly_policy.h"
+ #include "piano_halt_record.h"
++#include "piano_guard_dump.h"
+ static unsigned halt_owner;
+ static void piano_record_watchdog(unsigned holders);
+ static void (*halt_gpu)(void);
+@@ -1707,6 +1708,205 @@ piano_guard_log(void)
+ 	printf("piano-boot-guard: %s", line);
+ }
+ 
++/*
++ * k27 0141: the hung-CPU dump (piano_guard_dump.h has the record and the lines; UniXNU-piano docs/boot-guard.md "The hung-CPU
++ * dump"). Every CPU keeps a heartbeat record of its own: the last IPI it took (interrupted PC and PSTATE, thread, the GIC CPU
++ * interface) and its last idle entry (level, PSCI state, inside now). Written by the CPU itself, only while the guard's CPU check is
++ * armed (piano_hb_on, set where it arms: piano-boot-guard-cpus=0 turns it off with the check), a few stores and three system
++ * register reads per IPI and per idle entry. When the guard declares a CPU hung it prints all of them before the PSCI reset, and
++ * nothing here calls into another CPU: a stopped CPU answers with what it wrote last. Every line goes through printf, so
++ * console_write mirrors it at once into the pstore RAM mailbox (k27 0055: the cvp ring that survives the reset and that
++ * read-xnu-mailbox reads), whether or not a serial capture is running.
++ */
++#define PIANO_HB_ICC_PMR_EL1     "S3_0_C4_C6_0"
++#define PIANO_HB_ICC_RPR_EL1     "S3_0_C12_C11_3"
++#define PIANO_HB_ICC_IGRPEN1_EL1 "S3_0_C12_C12_7"
++extern volatile uint64_t armcpu_ipi_sent, armcpu_ipi_interrupts;   /* ArmCpu (the platform sources built into the kernel) */
++extern volatile uint32_t armcpu_core_sgi[8], armcpu_core_timer[8];
++
++bool piano_hb_on;
++static struct piano_hb piano_hb[MAX_CPUS];
++static uint32_t piano_guard_nops[MAX_CPUS];      /* nop IPIs the guard sent each CPU */
++static uint32_t piano_guard_ticks;               /* ticks that ran the CPU check */
++static struct piano_guard_spmi_sample {
++	uint32_t owner, takes;
++	uint64_t holder;
++	bool valid;
++} piano_guard_spmi_cur, piano_guard_spmi_prev;
++
++/* cpu_signal_handler_internal: this CPU took an IPI (interrupts masked; cpu_int_state is the interrupted context). */
++void
++piano_hb_sgi(cpu_data_t *cdp)
++{
++	if (!piano_hb_on || cdp->cpu_number >= MAX_CPUS) {
++		return;
++	}
++	struct piano_hb *h = &piano_hb[cdp->cpu_number];
++	const arm_saved_state_t *state = cdp->cpu_int_state;
++	thread_t thread = current_thread();
++	h->sgi_at = mach_absolute_time();
++	if (state != NULL) {
++		h->sgi_pc = get_saved_state_pc(state);
++		h->sgi_cpsr = get_saved_state_cpsr(state);
++		h->flags &= (uint8_t)~PIANO_HB_FLAG_NO_STATE;
++	} else {
++		h->sgi_pc = 0;
++		h->sgi_cpsr = 0;
++		h->flags |= PIANO_HB_FLAG_NO_STATE;
++	}
++	h->sgi_thread = (uint64_t)(uintptr_t)thread;
++	if (thread != THREAD_NULL && thread == current_processor()->idle_thread) {
++		h->flags |= PIANO_HB_FLAG_IDLE_THREAD;
++	} else {
++		h->flags &= (uint8_t)~PIANO_HB_FLAG_IDLE_THREAD;
++	}
++	h->sgi_pmr = (uint8_t)__builtin_arm_rsr64(PIANO_HB_ICC_PMR_EL1);
++	h->sgi_rpr = (uint8_t)__builtin_arm_rsr64(PIANO_HB_ICC_RPR_EL1);
++	h->sgi_igrpen1 = (uint8_t)(__builtin_arm_rsr64(PIANO_HB_ICC_IGRPEN1_EL1) & 1u);
++	h->sgi_count++;
++}
++
++/* cpu_idle: before the WFI or the CPU_SUSPEND (interrupts masked). piano_hb_idle_state says which. */
++void
++piano_hb_idle_enter(cpu_data_t *cdp)
++{
++	if (!piano_hb_on || cdp->cpu_number >= MAX_CPUS) {
++		return;
++	}
++	struct piano_hb *h = &piano_hb[cdp->cpu_number];
++	h->idle_at = mach_absolute_time();
++	h->idle_level = 0;
++	h->idle_param = 0;
++	h->flags &= (uint8_t)~PIANO_HB_FLAG_IDLE_PD;
++	h->idle_entries++;
++	h->in_idle = 1;
++}
++
++/* piano_idle_do: the state this idle entry is about to enter (LEVEL 0: WFI; PARAM the PSCI power_state). */
++void
++piano_hb_idle_state(cpu_data_t *cdp, int level, uint32_t param, bool power_down)
++{
++	if (!piano_hb_on || cdp->cpu_number >= MAX_CPUS) {
++		return;
++	}
++	struct piano_hb *h = &piano_hb[cdp->cpu_number];
++	h->idle_level = (uint8_t)level;
++	h->idle_param = param;
++	if (power_down) {
++		h->flags |= PIANO_HB_FLAG_IDLE_PD;
++	} else {
++		h->flags &= (uint8_t)~PIANO_HB_FLAG_IDLE_PD;
++	}
++	if (!h->in_idle) {   /* the suspend loops of 0062 enter piano_idle_do without cpu_idle */
++		h->idle_at = mach_absolute_time();
++		h->idle_entries++;
++		h->in_idle = 1;
++	}
++}
++
++/* cpu_idle after the WFI, and the reset path of a power-down (piano_cpuidle_reset_resume). */
++void
++piano_hb_idle_exit(cpu_data_t *cdp)
++{
++	if (!piano_hb_on || cdp->cpu_number >= MAX_CPUS) {
++		return;
++	}
++	struct piano_hb *h = &piano_hb[cdp->cpu_number];
++	h->exit_at = mach_absolute_time();
++	h->in_idle = 0;
++}
++
++static uint64_t
++piano_hb_age_ms(uint64_t now, uint64_t then)
++{
++	uint64_t ns;
++	if (then == 0) {
++		return PIANO_HB_NEVER;
++	}
++	absolutetime_to_nanoseconds(now > then ? now - then : 0, &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++static void
++piano_hb_line(const char *line)
++{
++	printf("%s\n", line);
++}
++
++/* The thread that holds the SPMI word is a thread of some CPU's now, or of none. */
++static int
++piano_hb_thread_cpu(uint64_t thread)
++{
++	for (int cpu = 0; thread != 0 && cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS; cpu++) {
++		cpu_data_t *cdp = cpu_datap(cpu);
++		if (cdp != NULL && (uint64_t)(uintptr_t)os_atomic_load(&cdp->cpu_active_thread, relaxed) == thread) {
++			return cpu;
++		}
++	}
++	return -1;
++}
++
++/*
++ * The dump, from the guard's tick, before the PSCI reset: STUCK's record, the others, the 0140 gate, the IPI counts, the SPMI
++ * lock. Read only; takes no lock and signals nobody (the SPMI word is read, never taken). NOW is mach_absolute_time at the tick.
++ */
++static void
++piano_guard_dump(int stuck, uint64_t now_ms)
++{
++	char line[512];
++	const uint64_t now = mach_absolute_time();
++	piano_hb_format_head(line, sizeof(line), stuck, PIANO_GUARD_QUIET_TICKS, now_ms, (uint64_t)vm_kernel_slide,
++	    ml_get_max_cpu_number() + 1);
++	piano_hb_line(line);
++	uint64_t nops = 0;
++	const int self = cpu_number();
++	for (int cpu = 0; cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS; cpu++) {
++		cpu_data_t *cdp = cpu_datap(cpu);
++		if (cdp == NULL) {
++			continue;
++		}
++		processor_t proc = cpu_to_processor(cpu);
++		struct piano_hb_cpu_view v = {
++			.cpu = cpu, .hung = cpu == stuck, .self = cpu == self, .proc_state = proc != PROCESSOR_NULL ? (int)proc->state : -1,
++			.cpu_flags = (uint32_t)os_atomic_load(&cdp->cpu_flags, relaxed),
++			.cpu_signal = (uint32_t)os_atomic_load(&cdp->cpu_signal, relaxed),
++			.irq_ex = (uint32_t)os_atomic_load(&cdp->cpu_stat.irq_ex_cnt, relaxed), .quiet_ticks = piano_guard_quiet[cpu],
++			.ipi_cnt = (uint32_t)os_atomic_load(&cdp->cpu_stat.ipi_cnt, relaxed), .nops_sent = piano_guard_nops[cpu],
++			.armcpu_sgi = armcpu_core_sgi[cpu & 7], .armcpu_timer = armcpu_core_timer[cpu & 7],
++			.hb = piano_hb[cpu],
++		};
++		v.up = proc != PROCESSOR_NULL && proc->state >= PROCESSOR_IDLE &&
++		    (v.cpu_flags & (InitState | StartedState)) == (InitState | StartedState);
++		v.sgi_age_ms = piano_hb_age_ms(now, v.hb.sgi_at);
++		v.idle_age_ms = piano_hb_age_ms(now, v.hb.idle_at);
++		v.exit_age_ms = piano_hb_age_ms(now, v.hb.exit_at);
++		nops += piano_guard_nops[cpu];
++		piano_hb_format_cpu(line, sizeof(line), &v);
++		piano_hb_line(line);
++	}
++	struct piano_hb_gate_view gate;
++	piano_cpuidle_gate_view(&gate);
++	piano_hb_format_gate(line, sizeof(line), &gate);
++	piano_hb_line(line);
++	piano_hb_format_ipi(line, sizeof(line), armcpu_ipi_sent, armcpu_ipi_interrupts, nops, piano_guard_ticks);
++	piano_hb_line(line);
++	struct piano_hb_spmi_view spmi = {
++		.owner = os_atomic_load(&piano_spmi_words.owner, relaxed), .depth = os_atomic_load(&piano_spmi_words.depth, relaxed),
++		.holder = os_atomic_load(&piano_spmi_words.holder, relaxed), .takes = os_atomic_load(&piano_spmi_words.takes, relaxed),
++		.contended = os_atomic_load(&piano_spmi_words.contended, relaxed),
++		.taken_over = os_atomic_load(&piano_spmi_words.taken_over, relaxed),
++		.hold_max_us = os_atomic_load(&piano_spmi_words.hold_max_us, relaxed),
++		.wait_max_us = os_atomic_load(&piano_spmi_words.wait_max_us, relaxed),
++		.prev_valid = piano_guard_spmi_prev.valid,
++	};
++	spmi.holder_cpu = spmi.owner != 0 ? piano_hb_thread_cpu(spmi.holder) : -1;
++	spmi.same_hold = spmi.prev_valid && spmi.owner != 0 && piano_guard_spmi_prev.owner == spmi.owner &&
++	    piano_guard_spmi_prev.holder == spmi.holder && piano_guard_spmi_prev.takes == spmi.takes;
++	piano_hb_format_spmi(line, sizeof(line), &spmi);
++	piano_hb_line(line);
++	printf("piano-boot-guard: dump: end (the lines are in the pstore mailbox too)\n");
++}
++
+ /* Every other running CPU took an interrupt since the last tick (each gets a nop IPI per tick): -1, else the first one stuck. */
+ static int
+ piano_guard_check_cpus(void)
+@@ -1714,6 +1914,12 @@ piano_guard_check_cpus(void)
+ 	int stuck = -1;
+ 	disable_preemption();
+ 	const int self = cpu_number();
++	piano_guard_ticks++;
++	piano_guard_spmi_prev = piano_guard_spmi_cur;   /* k27 0141: the SPMI word at the tick before, for the dump */
++	piano_guard_spmi_cur = (struct piano_guard_spmi_sample){
++		.owner = os_atomic_load(&piano_spmi_words.owner, relaxed), .takes = os_atomic_load(&piano_spmi_words.takes, relaxed),
++		.holder = os_atomic_load(&piano_spmi_words.holder, relaxed), .valid = true,
++	};
+ 	for (int cpu = 0; cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS; cpu++) {
+ 		cpu_data_t *cdp = cpu_datap(cpu);
+ 		processor_t proc = cdp != NULL ? cpu_to_processor(cpu) : PROCESSOR_NULL;
+@@ -1724,6 +1930,9 @@ piano_guard_check_cpus(void)
+ 			stuck = cpu;
+ 		}
+ 		piano_guard_poked[cpu] = up && cpu_signal(cdp, SIGPnop, NULL, NULL) == KERN_SUCCESS;
++		if (piano_guard_poked[cpu]) {
++			piano_guard_nops[cpu]++;
++		}
+ 	}
+ 	enable_preemption();
+ 	return stuck;
+@@ -1771,6 +1980,7 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 			piano_guard_silent = true;
+ 			printf("piano-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
+ 			    "into %s\n", stuck, PIANO_GUARD_QUIET_TICKS, into);
++			piano_guard_dump(stuck, now / NSEC_PER_MSEC);   /* k27 0141: what every CPU was doing, before the reset */
+ 			delay(200000);
+ 			piano_psci_reset(PR_GUARD_CPU);
+ 			piano_halt_reset_site(PR_NONE);
+@@ -1885,6 +2095,7 @@ piano_boot_guard_init(void)
+ 	    THREAD_CALL_OPTIONS_ONCE);
+ 	piano_guard_need_exec = !piano_guard_exec_none(piano_guard_exec_name);
+ 	piano_guard_state = PIANO_GUARD_ARMED;
++	piano_hb_on = piano_guard_cpus;   /* k27 0141: the heartbeat records run with the CPU check, no argument of its own */
+ 	printf("piano-boot-guard: armed: restart reason %s until healthy, Gunyah watchdog %s, CPU check %s; health at %u s: %s%s, "
+ 	    "else a PSCI reset into ABL fastboot\n", piano_guard_reason_name(piano_guard_reason),
+ 	    wdt ? (piano_guard_ping ? "armed (32 s bite), pinged every 10 s" : "armed (32 s bite)") : "not available",
+diff --git a/osfmk/arm64/piano_guard_dump.h b/osfmk/arm64/piano_guard_dump.h
+new file mode 100644
+index 0000000..0bdedd0
+--- /dev/null
++++ b/osfmk/arm64/piano_guard_dump.h
+@@ -0,0 +1,181 @@
++/*
++ * piano (k27 0141): what the boot guard prints before it resets the tablet for a hung CPU (UniXNU-piano docs/boot-guard.md,
++ * "The hung-CPU dump"). Plain C with no kernel headers (snprintf is the kernel's or the host's), so tooling/kernel/
++ * test-boot-guard-hung-dump.py compiles this file as it is in the patch and checks the record layout and every line.
++ *
++ * The per-CPU record (struct piano_hb, 64 bytes, its own cache line) is written only by its own CPU: from the IPI handler
++ * (cpu_signal_handler_internal: the interrupted PC and PSTATE, the thread, the GIC CPU interface) and around the idle entry (cpu_idle,
++ * piano_idle_do). Nobody calls into a CPU to read it: the guard reads the records of the other CPUs as they are, so a CPU that has
++ * stopped answers with what it last wrote. A record may be torn against a CPU that is still running; a hung CPU's is not.
++ */
++#ifndef PIANO_GUARD_DUMP_H
++#define PIANO_GUARD_DUMP_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define PIANO_HB_FLAG_IDLE_THREAD  0x01u   /* the last IPI interrupted the CPU's idle thread */
++#define PIANO_HB_FLAG_NO_STATE     0x02u   /* the last IPI had no saved state (taken by hand): pc and cpsr are 0 */
++#define PIANO_HB_FLAG_IDLE_PD      0x04u   /* the last idle entry asked for a power-down (piano-cpuidle-pd) */
++
++struct piano_hb {
++	uint64_t sgi_at;        /* mach_absolute_time of the last IPI (SGI) this CPU took; 0: none yet */
++	uint64_t sgi_pc;        /* the interrupted PC (ELR_EL1) at that IPI */
++	uint64_t sgi_thread;    /* current_thread() at that IPI */
++	uint64_t idle_at;       /* mach_absolute_time of the last idle entry; 0: none yet */
++	uint64_t exit_at;       /* mach_absolute_time of the last idle exit; 0: none yet */
++	uint32_t sgi_cpsr;      /* the interrupted PSTATE: DAIF in bits 9..6, the mode in bits 3..0 */
++	uint32_t sgi_count;     /* IPIs this record has seen */
++	uint32_t idle_entries;  /* idle entries this record has seen */
++	uint32_t idle_param;    /* the PSCI power_state of the last entry (0 for WFI) */
++	uint8_t  idle_level;    /* the piano-cpuidle level of the last entry (0: WFI) */
++	uint8_t  in_idle;       /* 1 from the idle entry to the idle exit */
++	uint8_t  sgi_pmr;       /* ICC_PMR_EL1 at the IPI */
++	uint8_t  sgi_rpr;       /* ICC_RPR_EL1 at the IPI (the running priority: the SGI's own, as it is not yet ended) */
++	uint8_t  sgi_igrpen1;   /* ICC_IGRPEN1_EL1 at the IPI (bit 0: group 1 enabled) */
++	uint8_t  flags;         /* PIANO_HB_FLAG_* */
++	uint16_t pad;
++} __attribute__((aligned(64)));
++_Static_assert(sizeof(struct piano_hb) == 64, "the heartbeat record is one cache line");
++_Static_assert(__builtin_offsetof(struct piano_hb, sgi_cpsr) == 40, "piano_hb layout: sgi_cpsr at 40");
++_Static_assert(__builtin_offsetof(struct piano_hb, idle_level) == 56, "piano_hb layout: idle_level at 56");
++
++#define PIANO_HB_NEVER  UINT64_MAX   /* an age (ms) of something that never happened */
++
++/* One CPU as the dump shows it: the record, the kernel's own counts, and the ages in ms against the dump's clock. */
++struct piano_hb_cpu_view {
++	int      cpu;
++	bool     hung, self, up;
++	int      proc_state;                /* processor->state */
++	uint32_t cpu_flags, cpu_signal;     /* cpu_data: InitState|StartedState, SIGPdisabled... */
++	uint32_t irq_ex, quiet_ticks;       /* cpu_stat.irq_ex_cnt (what the guard compares) and the ticks it has not moved in a row */
++	uint32_t ipi_cnt;                   /* cpu_stat.ipi_cnt: IPIs the kernel's handler ran */
++	uint32_t nops_sent;                 /* nop IPIs the guard sent this CPU */
++	uint32_t armcpu_sgi, armcpu_timer;  /* ArmCpu's per-core SGI 0 and timer PPI counts */
++	uint64_t sgi_age_ms, idle_age_ms, exit_age_ms;   /* PIANO_HB_NEVER when the record has none */
++	struct piano_hb hb;
++};
++
++struct piano_hb_gate_view {             /* k27 0140's gate */
++	bool     idle_on;                   /* piano-cpuidle is on */
++	bool     decided, by_sysctl;
++	int      level, max;                /* the level in force, the boot argument's */
++	uint32_t up_checks, checks;
++	uint64_t armed_ms, now_ms;
++};
++
++struct piano_hb_spmi_view {             /* piano_spmi_words, read only */
++	uint32_t owner, depth;              /* owner: 0 free, else the holder kext's tag */
++	uint64_t holder;                    /* the holding thread */
++	int      holder_cpu;                /* the CPU that runs that thread now, -1 none */
++	uint32_t takes, contended, taken_over, hold_max_us, wait_max_us;
++	bool     prev_valid, same_hold;     /* the sample of the tick before: the same owner, holder and take count */
++};
++
++static inline char
++piano_hb_tag_char(uint32_t tag, int shift)
++{
++	uint32_t c = (tag >> shift) & 0xffu;
++	return c >= 0x20u && c < 0x7fu ? (char)c : '.';
++}
++
++/* DAIF of a PSTATE as "DAIF" with a dot for each clear bit */
++static inline void
++piano_hb_daif(uint32_t cpsr, char out[5])
++{
++	out[0] = (cpsr & (1u << 9)) ? 'D' : '.';
++	out[1] = (cpsr & (1u << 8)) ? 'A' : '.';
++	out[2] = (cpsr & (1u << 7)) ? 'I' : '.';
++	out[3] = (cpsr & (1u << 6)) ? 'F' : '.';
++	out[4] = 0;
++}
++
++static inline size_t
++piano_hb_age(char *buf, size_t len, uint64_t ms)
++{
++	if (ms == PIANO_HB_NEVER) {
++		return (size_t)snprintf(buf, len, "never");
++	}
++	return (size_t)snprintf(buf, len, "%llu ms", (unsigned long long)ms);
++}
++
++/* The header line of the block. */
++static inline size_t
++piano_hb_format_head(char *buf, size_t len, int cpu, unsigned quiet_ticks, uint64_t now_ms, uint64_t slide, int ncpus)
++{
++	return (size_t)snprintf(buf, len, "piano-boot-guard: dump: CPU %d hung (no interrupt across %u ticks), uptime %llu ms, %d CPUs, "
++	    "kernel slide 0x%llx (pc - slide = the unslid address)", cpu, quiet_ticks, (unsigned long long)now_ms, ncpus,
++	    (unsigned long long)slide);
++}
++
++/* One CPU, one line: its record and the counts around it. */
++static inline size_t
++piano_hb_format_cpu(char *buf, size_t len, const struct piano_hb_cpu_view *v)
++{
++	char sgi[24], ent[24], ext[24], daif[5];
++	piano_hb_age(sgi, sizeof(sgi), v->sgi_age_ms);
++	piano_hb_age(ent, sizeof(ent), v->idle_age_ms);
++	piano_hb_age(ext, sizeof(ext), v->exit_age_ms);
++	piano_hb_daif(v->hb.sgi_cpsr, daif);
++	const struct piano_hb *h = &v->hb;
++	const char *role = v->hung ? "HUNG" : v->self ? "self" : v->up ? "up" : "not up";
++	return (size_t)snprintf(buf, len,
++	    "piano-boot-guard: dump: cpu %d %s: proc-state %d flags 0x%x sigp 0x%x irq_ex %u quiet %u ticks ipi_cnt %u nops_sent %u "
++	    "armcpu sgi %u timer %u | last sgi #%u %s ago pc 0x%llx cpsr 0x%08x daif %s mode 0x%x thread 0x%llx%s pmr 0x%02x rpr 0x%02x "
++	    "igrpen1 %u%s | idle %s level %u psci 0x%x%s entry %s ago exit %s ago entries %u",
++	    v->cpu, role, v->proc_state, v->cpu_flags, v->cpu_signal, v->irq_ex, v->quiet_ticks, v->ipi_cnt, v->nops_sent, v->armcpu_sgi,
++	    v->armcpu_timer, h->sgi_count, sgi, (unsigned long long)h->sgi_pc, h->sgi_cpsr, daif, h->sgi_cpsr & 0xfu,
++	    (unsigned long long)h->sgi_thread, (h->flags & PIANO_HB_FLAG_IDLE_THREAD) ? " (idle thread)" : "", h->sgi_pmr,
++	    h->sgi_rpr, h->sgi_igrpen1 & 1u, (h->flags & PIANO_HB_FLAG_NO_STATE) ? " (no saved state)" : "",
++	    h->in_idle ? "IN" : "out", h->idle_level, h->idle_param, (h->flags & PIANO_HB_FLAG_IDLE_PD) ? " power-down" : "", ent, ext,
++	    h->idle_entries);
++}
++
++/* k27 0140's gate. */
++static inline size_t
++piano_hb_format_gate(char *buf, size_t len, const struct piano_hb_gate_view *g)
++{
++	if (!g->idle_on) {
++		return (size_t)snprintf(buf, len, "piano-boot-guard: dump: gate: piano-cpuidle off (WFI only, no gate)");
++	}
++	return (size_t)snprintf(buf, len, "piano-boot-guard: dump: gate: level %d of %d, in force %s (%s), %u checks, %u up in a row, "
++	    "armed at %llu ms, now %llu ms%s", g->level, g->max, g->decided ? "y" : "n",
++	    g->decided ? (g->level == 0 ? "decided, level stays 0" : "raised after SMP bring-up") : "the gate is still waiting: WFI only",
++	    g->checks, g->up_checks, (unsigned long long)g->armed_ms, (unsigned long long)g->now_ms,
++	    g->by_sysctl ? ", level set by machdep.piano_cpuidle_level" : "");
++}
++
++/* The IPI counts of the whole machine. */
++static inline size_t
++piano_hb_format_ipi(char *buf, size_t len, uint64_t ipi_sent, uint64_t ipi_taken, uint64_t nops_sent, unsigned ticks)
++{
++	return (size_t)snprintf(buf, len, "piano-boot-guard: dump: ipi_sent %llu ipi_taken %llu (ArmCpu, machdep.armcpu_timer_stats), "
++	    "guard nops sent %llu in %u ticks", (unsigned long long)ipi_sent, (unsigned long long)ipi_taken,
++	    (unsigned long long)nops_sent, ticks);
++}
++
++/* The SPMI bus word the kexts share (the kernel's piano_spmi_words). */
++static inline size_t
++piano_hb_format_spmi(char *buf, size_t len, const struct piano_hb_spmi_view *s)
++{
++	if (s->owner == 0) {
++		return (size_t)snprintf(buf, len, "piano-boot-guard: dump: spmi lock free; takes %u contended %u taken_over %u hold_max %u us "
++		    "wait_max %u us", s->takes, s->contended, s->taken_over, s->hold_max_us, s->wait_max_us);
++	}
++	char cpu[16];
++	if (s->holder_cpu >= 0) {
++		snprintf(cpu, sizeof(cpu), "cpu %d", s->holder_cpu);
++	} else {
++		snprintf(cpu, sizeof(cpu), "on no CPU now");
++	}
++	return (size_t)snprintf(buf, len, "piano-boot-guard: dump: spmi lock held by tag 0x%08x \"%c%c%c%c\" depth %u thread 0x%llx (%s), "
++	    "%s; takes %u contended %u taken_over %u hold_max %u us wait_max %u us", s->owner, piano_hb_tag_char(s->owner, 24),
++	    piano_hb_tag_char(s->owner, 16), piano_hb_tag_char(s->owner, 8), piano_hb_tag_char(s->owner, 0), s->depth,
++	    (unsigned long long)s->holder, cpu,
++	    !s->prev_valid ? "no sample from the tick before" :
++	    s->same_hold ? "the same hold as at the tick before (held since at least then)" : "a different hold than at the tick before",
++	    s->takes, s->contended, s->taken_over, s->hold_max_us, s->wait_max_us);
++}
++
++#endif /* PIANO_GUARD_DUMP_H */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 9e6dc47..6b880dc 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -64,6 +64,7 @@
+ #include <arm64/piano_rpmh_sleep_policy.h>   /* k27 0086 */
+ #include <arm64/piano_sleep_sched_policy.h>  /* k27 0088 */
+ #include <arm64/piano_cpuidle_gate_policy.h>  /* k27 0140 */
++#include <arm64/piano_guard_dump.h>            /* k27 0141 */
+ 
+ #if defined(XNU_VM_GUEST)
+ 
+@@ -473,6 +474,7 @@ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t po
+ 			pc->pd_pending = 1;
+ 			__builtin_arm_dsb(DSB_SY);
+ 		}
++		piano_hb_idle_state(cdp, level, param, (param & PIANO_PM_POWER_DOWN) != 0);   /* k27 0141: the guard's dump */
+ 		uint64_t called = piano_counter();
+ 		int64_t r = (int64_t)piano_pm_call(PSCI_CPU_SUSPEND64, param, piano_resume_pa, (uint64_t)cpu);
+ 		if (r == PSCI_E_DENIED && level >= 2) {
+@@ -506,6 +508,7 @@ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t po
+ 			pc->quick[level] = 0;
+ 		}
+ 	} else {
++		piano_hb_idle_state(cdp, 0, 0, false);   /* k27 0141 */
+ 		__builtin_arm_dsb(DSB_SY);
+ 		__builtin_arm_wfi();
+ 	}
+@@ -547,6 +550,7 @@ piano_cpuidle_reset_resume(cpu_data_t *cdp)
+ 	ClearIdlePop(FALSE);   /* the decrementer again: its compare value did not survive the reset */
+ 	pc->pd_pending = 0;
+ 	os_atomic_andnot(&piano_idle_mask, 1u << cdp->cpu_number, release);
++	piano_hb_idle_exit(cdp);   /* k27 0141: back through the reset vector, not through cpu_idle's own exit */
+ 	pc->reset_resumes++;
+ 	pc->entries[pc->pd_level]++;
+ 	pc->ticks[pc->pd_level] += piano_counter() - pc->pd_t0;
+@@ -801,6 +805,21 @@ piano_idle_gate_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __u
+ 	}
+ }
+ 
++/* k27 0141: the gate for the boot guard's dump of a hung CPU. Read only, no lock. */
++void
++piano_cpuidle_gate_view(struct piano_hb_gate_view *v)
++{
++	v->idle_on = piano_cpuidle_on;
++	v->decided = piano_idle_gate.decided;
++	v->by_sysctl = os_atomic_load(&piano_cpuidle_by_sysctl, relaxed);
++	v->level = os_atomic_load(&piano_cpuidle_cur, relaxed);
++	v->max = piano_cpuidle_max;
++	v->up_checks = piano_idle_gate.up_checks;
++	v->checks = piano_idle_gate.checks;
++	v->armed_ms = piano_idle_gate.armed_ms;
++	v->now_ms = piano_idle_gate_now_ms();
++}
++
+ static void
+ piano_cpuidle_init(void)
+ {
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 70f935f..1170fd7 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -20,6 +20,18 @@ extern bool piano_cpuidle_on;
+ void piano_cpuidle_enter(cpu_data_t *cdp);
+ /* arm_init_idle_cpu: a CPU back through the reset vector after a power-down CPU_SUSPEND (piano-cpuidle-pd=1). */
+ void piano_cpuidle_reset_resume(cpu_data_t *cdp);
++/*
++ * k27 0141: the boot guard's per-CPU heartbeat (machine_routines.c, arm64/piano_guard_dump.h), written by each CPU itself and only
++ * while the guard's CPU check is armed (piano_hb_on): an IPI taken (cpu_signal_handler_internal), the idle entry and exit (cpu_idle,
++ * piano_idle_do, the power-down resume). piano_cpuidle_gate_view fills the 0140 gate's state for the guard's dump (read only).
++ */
++struct piano_hb_gate_view;
++extern bool piano_hb_on;
++void piano_hb_sgi(cpu_data_t *cdp);
++void piano_hb_idle_enter(cpu_data_t *cdp);
++void piano_hb_idle_state(cpu_data_t *cdp, int level, uint32_t param, bool power_down);
++void piano_hb_idle_exit(cpu_data_t *cdp);
++void piano_cpuidle_gate_view(struct piano_hb_gate_view *view);
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
+ __BEGIN_DECLS
