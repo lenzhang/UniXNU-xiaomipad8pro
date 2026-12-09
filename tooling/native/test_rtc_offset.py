@@ -177,6 +177,126 @@ class KernelPatch(unittest.TestCase):
         self.assertEqual([l[1:] for l in part], header)
 
 
+def board_clock_answer(built, read):
+    """ArmDTPlatform::getGMTTimeOfDay (drivers/ArmDTPlatform/ArmDTPlatform.cpp): the version-string floor `built`, or the registered
+    board clock's seconds when read(&now) == 0 and now >= built. `read` is None (nothing registered) or a function returning
+    (status, seconds)."""
+    if read is not None:
+        status, now = read()
+        if status == 0 and now >= built:
+            return now
+    return built
+
+
+def version_floor(version):
+    """versionSeconds() of that file: the version string's date read as UTC (the time zone token skipped), less one day."""
+    import calendar
+    import re
+    m = re.search(r': \w{3} (\w{3}) +(\d+) (\d+):(\d+):(\d+) \S+ (\d{4});', version)
+    mon = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split().index(m.group(1)) + 1
+    day, hh, mm, ss, year = (int(m.group(i)) for i in (2, 3, 4, 5, 6))
+    return calendar.timegm((year, mon, day, hh, mm, ss)) - 86400
+
+
+class BoardClockRegistration(unittest.TestCase):
+    """k27 0060, round 2 (2026-12-09): the PMIC RTC is registered as ArmDTPlatform's board clock. The calendar at bsd_init is
+    getGMTTimeOfDay(), which answered the version-string floor (build date as UTC less a day) because nothing registered a clock,
+    so PEGetUTCTimeOfDay's "*secs == 0" hook never fired and piano_rtc_calendar() never ran."""
+
+    PROTOTYPE = 'extern void armdt_platform_clock_register(int (*read)(uint64_t *seconds), void (*set)(uint64_t seconds));'
+
+    @classmethod
+    def setUpClass(cls):
+        root = HERE.parents[1]
+        cls.patch = next((root / 'patches' / 'k27').glob('0060-*.patch')).read_text()
+        part = cls.patch.split('+++ b/osfmk/arm64/machine_routines.c\n', 1)[1].split('\ndiff --git ', 1)[0]
+        cls.mr = part
+        cls.added = '\n'.join(l[1:] for l in part.splitlines() if l.startswith('+'))
+
+    def body(self, name):
+        """The text of the function `name` (static int/void name(...) { ... }) in the added lines."""
+        start = self.added.index(f'\n{name}(')
+        end = self.added.index('\n}\n', start)
+        return self.added[start:end + 3]
+
+    def test_prototype_is_armdtplatforms(self):
+        # ArmDTPlatform.cpp:62 (extern "C"): void armdt_platform_clock_register (int (*read) (uint64_t *seconds), void (*set) (uint64_t seconds))
+        self.assertEqual(self.added.count(self.PROTOTYPE), 1)
+        self.assertIn('static int\npiano_rtc_clock_read(uint64_t *seconds)', self.added)
+
+    def test_registration_hook_and_gate(self):
+        self.assertEqual(self.added.count('STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_rtc_clock_init);'), 1)
+        init = self.body('piano_rtc_clock_init')
+        self.assertEqual(init.count('armdt_platform_clock_register(piano_rtc_clock_read, NULL);'), 1)   # read-only: no set function
+        gate = init.index('PE_parse_boot_argn("piano-rtc"')
+        self.assertIn('on != 1', init[gate:init.index('armdt_platform_clock_register')])
+        self.assertIn('return;', init[gate:init.index('armdt_platform_clock_register')])
+        # nothing else registers a clock, and nothing writes one back
+        self.assertEqual(self.added.count('armdt_platform_clock_register('), 2)   # the prototype and the one call
+
+    def test_reader_return_convention(self):
+        rd = self.body('piano_rtc_clock_read')
+        self.assertIn('piano_rtc_calendar(&utc) != 0', rd)
+        self.assertIn('return -1;', rd)
+        self.assertIn('return 0;', rd)
+        # *seconds is written only after the date is known, and from the calendar's value
+        self.assertLess(rd.index('piano_rtc_calendar(&utc)'), rd.index('*seconds = (uint64_t)utc;'))
+        self.assertEqual(rd.count('*seconds ='), 1)
+
+    def test_registration_path_does_not_depend_on_secs_zero(self):
+        for name in ('piano_rtc_clock_read', 'piano_rtc_clock_init'):
+            self.assertNotIn('== 0', self.body(name).replace('!= 0', ''), name)
+            self.assertNotIn('*secs', self.body(name), name)
+        # PEGetUTCTimeOfDay's hook stays (a platform that answers 0, e.g. without the floor), unchanged
+        self.assertIn('if (*secs == 0 && piano_rtc_calendar(secs) == 0) {', self.patch)
+
+    def test_first_piano_rtc_lines_come_from_the_readers_first_call(self):
+        # piano_rtc_setup (the "RTC_RW APID ... offset ... from the SDAM cell" line) runs at the first piano_rtc_calendar call, and
+        # the registered reader is that call's caller; the count line prints in the same first call; the ADT-floor line only once
+        cal = self.added[self.added.index('\npiano_rtc_calendar(clock_sec_t *secs)'):]
+        self.assertIn('piano_rtc_state = piano_rtc_setup() == 0 ? 1 : -1;', cal[:200])
+        self.assertIn('if (!piano_rtc_logged) {', cal)
+        self.assertIn('if (pick == 1 && !piano_rtc_floor_logged) {', cal)
+        self.assertEqual(self.added.count('printf("piano-rtc: RTC_RW APID'), 1)
+        self.assertEqual(self.added.count('the calendar starts there\\n"'), 1)
+
+    def test_tail_anchor_of_later_patches_is_kept(self):
+        # 0068 (and the series after it) anchor on "return 0; } #endif" at the end of this block: the new code sits before it
+        tail = self.mr.split('+\tif (pick < 0) {', 1)[1]
+        self.assertIn('+\t*secs = utc;\n+\treturn 0;\n+}\n #endif /* defined(XNU_VM_GUEST) */\n \n __attribute__((noreturn))', tail)
+
+    def test_hunk_header_counts(self):
+        import re
+        for m in re.finditer(r'^@@ -\d+,(\d+) \+\d+,(\d+) @@[^\n]*\n(.*?)(?=^@@ |^diff --git |^-- $|\Z)', self.patch, re.M | re.S):
+            body = m.group(3).split('\n')
+            if body and body[-1] == '':
+                body.pop()
+            self.assertEqual(sum(1 for l in body if l[:1] in ' -'), int(m.group(1)))
+            self.assertEqual(sum(1 for l in body if l[:1] in ' +'), int(m.group(2)))
+
+    def test_floor_and_reader_semantics_against_the_measured_boots(self):
+        k2 = 'Darwin Kernel Version 27.0.0: Wed Dec  9 01:24:21 +08 2026; leo:obj/DEVELOPMENT_ARM64_BCM2837'
+        k3 = 'Darwin Kernel Version 27.0.0: Wed Dec  9 06:21:51 +08 2026; leo:obj/DEVELOPMENT_ARM64_BCM2837'
+        self.assertEqual(version_floor(k2), 1796693061)   # the kern.boottime of all ten installed boots
+        self.assertEqual(version_floor(k3), 1796710911)   # the K3 RAM boot
+        built = version_floor(k2)
+        real = 1796779461 + 3 * 3600   # a real date, 16+ h after the floor
+        # nothing registered: the floor (the bug); registered and the RTC gives a date: count + cell; no answer: the floor
+        self.assertEqual(board_clock_answer(built, None), built)
+        self.assertEqual(board_clock_answer(built, lambda: (0, real)), real)
+        self.assertEqual(board_clock_answer(built, lambda: (-1, 0)), built)           # reader: -1 when the RTC gives none
+        self.assertEqual(board_clock_answer(built, lambda: (0, built - 1)), built)    # a stale cell: the floor's now >= built guard
+
+    def test_prototype_matches_the_platform_source_when_present(self):
+        import os
+        src = Path(os.environ.get('PIANO_ARMDT_PLATFORM_SRC', 'ArmDTPlatform.cpp'))   # the platform library's source, when at hand
+        if not src.is_file():
+            self.skipTest('PIANO_ARMDT_PLATFORM_SRC is not set')
+        text = src.read_text()
+        self.assertIn('armdt_platform_clock_register (int (*read) (uint64_t *seconds), void (*set) (uint64_t seconds))', text)
+        self.assertIn('if (read != nullptr && read (&now) == 0 && now >= built)', text)
+
+
 class Stamps(unittest.TestCase):
     def test_lines_and_partials(self):
         out = io.StringIO()
