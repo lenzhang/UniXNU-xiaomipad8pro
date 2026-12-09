@@ -28,9 +28,11 @@ T=$D/out/native-kexts/PianoPower/host-tests; mkdir -p "$T"
 "$T/pon_history_host" > "$T/pon-history-fixture.txt"
 tail -1 "$T/pon-history-fixture.txt"
 "$D/package/include/tests/run.sh"   # PianoScmLock.h: the secure-call lock around every SCM request and PAS sequence (docs/scm-lock.md)
-G=$D/out/native-kexts/PianoPower/gen; mkdir -p "$G"
-# The firmware known sets (firmware/known-sets/, boot arg piano-fwset): the C tables the codec and PianoPower map through,
-# plus the shift/noid host-test fixtures beside the real sets.
+G=$T/gen; mkdir -p "$G"
+# The firmware known sets (firmware/known-sets/, boot arg piano-fwset) for the HOST TESTS: the C tables the codec and PianoPower
+# map through, plus the shift/noid host-test fixtures beside the real sets. Host tests only: this directory is never on the kext's
+# include path. The kext's own tables come from firmware/known-sets alone, generated into the kext's gen dir at the kext build
+# below (a kext carrying "shift" would send shifted MCA property ids, writes included, to a real unit's charger firmware).
 python3 "$D/tooling/firmware/make-fwset-header.py" --sets "$D/firmware/known-sets" --sets "$P/tests/fixtures/fwsets" --out-dir "$G"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$G" -c "$P/PianoMca.c" -o "$T/PianoMca.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$G" -c "$G/PianoFwSets.c" -o "$T/PianoFwSets.o"
@@ -135,6 +137,11 @@ done
 # at run time through <PianoFirmware.h>. Without the file the kext has no pin and MiPPS stays off (5 A pump budget), logged.
 O=$D/out/native-kexts/PianoPower
 mkdir -p "$O/gen"
+# The tables the KEXT embeds (PianoMca.c, PianoPower.cpp): firmware/known-sets alone (os3.0.303 and os4.0.5), generated into the
+# kext's own gen dir beside the pins. Never the host tests' fixture tables ($G above): a kext carrying "shift" answers
+# piano-fwset=shift with shifted MCA property ids on a real unit's wire, writes included, and real firmware maps them to other
+# properties (the 11-24 MiPPS 100 mA lesson).
+python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
 MIPPS_KEYS=${PIANO_POWER_MIPPS_KEYS:-$D/private/charging/mipps-keys.bin}
 MIPPS_SRC=()
 # PIANO_POWER_MIPPS=require (a daily build whose profile carries piano-power-mipps=1): no key file is an error, not a silent MiPPS-off
@@ -173,8 +180,8 @@ esac
 python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/PianoMca.c" "$P/ChargePolicy.c" "$P/ChargePumpSession.c" "$P/PianoQrtr.c" "$P/PianoAdspFirmware.c" "$P/QcomSmem.c" "$P/QcomSmp2p.c" "$P/QcomGlink.c" "$P/QcomQmp.c" \
   "$P/QcomRpmh.c" "$P/QcomMdt.c" "$P/QcomQrtr.c" "$P/QrtrPorts.c" "$P/PortEvents.c" "$P/FatVolume.c" "$P/Sm8750Scm.c" "$P/UsbcRelay.c" \
-  "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" "$G/PianoFwSets.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \
-  ${image_flags[@]+"${image_flags[@]}"} -I "$P" -I "$D/package/common" -I "$O/gen" -I "$G" --obj "${K27_OBJ:-k27-native-obj}"
+  "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" "$O/gen/PianoFwSets.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \
+  ${image_flags[@]+"${image_flags[@]}"} -I "$P" -I "$D/package/common" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
 # The imports the KC resolves from the libraries PianoPower.json names: NativeUfs's partition reads, PianoA830's DRV-2 and secure-call
 # lock words (package/include/PianoScmLock.h, docs/scm-lock.md) and its optional LLCC audit gate.
 # The kernel must define the remaining imports.
