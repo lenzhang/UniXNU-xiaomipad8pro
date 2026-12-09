@@ -6,6 +6,9 @@
 //   - speaker safety: at no point does a write power an amplifier up, unmute it or set a gain above 231 except fs19xx_start (power,
 //     capped gain) and fs19xx_mute(.., 0); a hostile preset is filtered; a failing start leaves it shut down;
 //   - the power sequences in order, the status reads and the group check that stops a stream.
+//   - the boot path's bounded retry (level 5 failed on 7 of pad2's 19 boots, 2026-12-08..10, each on one transfer that got no
+//     acknowledge while its amplifier flapped): a REVID read is polled with DEVID's budget, a preset read or write is tried again
+//     three times 10 ms apart; every try is counted, and a budget spent gives exactly the verdict one failure has today.
 //   - the preset's identity: SHA-256 against the FIPS 180-4 vectors, the stock size and digest.
 //   cc -std=c11 -Wall -Wextra -Werror fs19xx_host.c ../Fs19xx.c ../AudioSha256.c && ./a.out
 #include <stdio.h>
@@ -18,7 +21,7 @@ static unsigned checks;
 #define CHECK(x) do {if (!(x)) {fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1);} ++checks;} while (0)
 
 // ------------------------------------------------------------------------------------------------------------ the bus model
-struct Amp {uint8_t address; int present; uint16_t devid; uint16_t reg[256]; int devid_nacks;};
+struct Amp {uint8_t address; int present; uint16_t devid; uint16_t reg[256]; int devid_nacks; int revid_nacks, revid_dead;};
 struct Write {uint8_t address, reg; uint16_t value; int acked;};
 struct Model {
     struct Amp amp[4];
@@ -27,6 +30,9 @@ struct Model {
     uint64_t slept_us;
     int fail_at;          // the transfer (by count) that fails, -1 none
     int fail_reg;         // or every write to this register fails, -1 none
+    int fail_read_reg;    // or every read of this register gets no acknowledge, -1 none
+    int nack_reg;         // a transient: of this register, the next nack_writes writes and nack_reads reads get no acknowledge, -1 none
+    unsigned nack_writes, nack_reads;
     int allow_power;      // the test is inside fs19xx_start / fs19xx_mute(0)
     unsigned violations;
 };
@@ -44,9 +50,11 @@ static void model_init(void)
     memset(&m, 0, sizeof m);
     const uint8_t addresses[4] = {0x35, 0x37, 0x34, 0x36};   // slot order: TL TR BL BR
     for (int i = 0; i < 4; ++i) {m.amp[i].address = addresses[i]; m.amp[i].present = 1; m.amp[i].devid = FS19XX_DEVID; reset_amp(&m.amp[i]);}
-    m.fail_at = -1; m.fail_reg = -1;
+    m.fail_at = -1; m.fail_reg = -1; m.fail_read_reg = -1; m.nack_reg = -1;
 }
 static struct Amp *find(uint8_t address) {for (int i = 0; i < 4; ++i) if (m.amp[i].address == address && m.amp[i].present) return &m.amp[i]; return 0;}
+// The scripted transient: this transfer gets no acknowledge while the count lasts; then the bus answers again.
+static int nack(uint8_t reg, unsigned *left) {if (reg != m.nack_reg || !*left) return 0; --*left; return 1;}
 static void derive(struct Amp *a)
 {
     const int on = !(a->reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN) && a->reg[FS19XX_REG_SYSCTRL] == FS19XX_SYSCTRL_ON;
@@ -62,20 +70,23 @@ static int transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t out
     if (out_len == 3 && !in_len) {
         const uint8_t reg = out[0];
         const uint16_t v = (uint16_t)(out[1] << 8 | out[2]);
-        const int acked = !(reg == FS19XX_REG_PWRCTRL && (v & FS19XX_PWRCTRL_I2CR)) && reg != m.fail_reg;
-        if (m.writes < 4096) m.log[m.writes++] = (struct Write){address, reg, v, acked};
+        const int reset = reg == FS19XX_REG_PWRCTRL && (v & FS19XX_PWRCTRL_I2CR);   // the soft reset request: never acknowledged
+        const int unacked = !reset && (reg == m.fail_reg || nack(reg, &m.nack_writes));
+        if (m.writes < 4096) m.log[m.writes++] = (struct Write){address, reg, v, !reset && !unacked};
         // the safety invariants, checked at every write
         if (reg == FS19XX_REG_VOLCTRL && (v >> 8) > FS19XX_GAIN_HARD_LIMIT) m.violations++;   // 243: the core's hard limit (2026-11-21)
         if (!m.allow_power && reg == FS19XX_REG_PWRCTRL && !(v & (FS19XX_PWRCTRL_PWDN | FS19XX_PWRCTRL_I2CR))) m.violations++;
         if (!m.allow_power && reg == FS19XX_REG_DACCTRL && !(v & FS19XX_DACCTRL_MUTE_BIT)) m.violations++;
-        if (reg == FS19XX_REG_PWRCTRL && (v & FS19XX_PWRCTRL_I2CR)) {reset_amp(a); return -1;}   // soft reset: no acknowledge
-        if (reg == m.fail_reg) return -1;
+        if (reset) {reset_amp(a); return -1;}   // soft reset: no acknowledge
+        if (unacked) return -1;
         a->reg[reg] = v;
         derive(a);
         return 0;
     }
     if (out_len == 1 && in_len == 2) {
+        if (out[0] == m.fail_read_reg || nack(out[0], &m.nack_reads)) return -1;
         if (out[0] == FS19XX_REG_DEVID && a->devid_nacks > 0) {a->devid_nacks--; return -1;}
+        if (out[0] == FS19XX_REG_REVID && (a->revid_dead || a->revid_nacks > 0)) {if (a->revid_nacks > 0) a->revid_nacks--; return -1;}
         in[0] = (uint8_t)(a->reg[out[0]] >> 8); in[1] = (uint8_t)a->reg[out[0]];
         return 0;
     }
@@ -253,6 +264,22 @@ static int configure_all(int hostile)
     return r;
 }
 
+// The top left amplifier alone, probed and with its block found: the one the retry cases configure. Its block in `preset`.
+static Fs19xxPreset preset;
+static void one_amp(void)
+{
+    model_init();
+    build_fsm(0);
+    fs19xx_init_amp(&amps[0], &bus, 0x35);
+    CHECK(fs19xx_probe(&amps[0]) == Fs19xxOk && fsm_find(fsm, fsm_size, 0x35, amps[0].devid, &preset) == FsmOk);
+}
+static unsigned count_writes(uint8_t reg)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < m.writes; ++i) n += m.log[i].reg == reg;
+    return n;
+}
+
 static void testConfigure(void)
 {
     CHECK(configure_all(0) == 0);
@@ -390,6 +417,107 @@ static void testFailures(void)
     CHECK(m.violations == 0);
 }
 
+// ---- the boot path's bounded retry. Level 5 failed on 7 of pad2's 19 boots (2026-12-08..10): an amplifier's I2C interface flaps while
+// it comes out of reset and while its preset moves it, and the first transfer that got no acknowledge ended the level (one REVID read:
+// "not all four amplifiers answered"; six preset writes: "configuring an amplifier failed"). The other polls on this bus (DEVID, the
+// level-6 status) already take such a failure; the boot path's operations do now too, each within a budget. A budget spent is the
+// failure it was today: the amplifier absent, or the configure FAILED and the amplifier shut down.
+static void testBootRetry(void)
+{
+    Fs19xx *a = &amps[0];
+
+    // ---- REVID, polled like DEVID: every 5 ms, up to 100 ms
+    // DEVID answered, the next transaction got no acknowledge (nd1-pad2-0606 06:07, bottom right): the poll 5 ms later answers
+    model_init();
+    m.amp[0].revid_nacks = 1;
+    fs19xx_init_amp(a, &bus, 0x35);
+    CHECK(fs19xx_probe(a) == Fs19xxOk && a->state == Fs19xxIdentified && a->devid == 0x2900 && a->revid == 0xb1);
+    CHECK(a->reads == 3 && a->bus_errors == 1 && m.transfers == 3 && m.slept_us == 5000 && m.writes == 0);   // the failed poll is counted
+    // a late DEVID and a late REVID: each its own budget
+    model_init();
+    m.amp[0].devid_nacks = 2; m.amp[0].revid_nacks = 3;
+    fs19xx_init_amp(a, &bus, 0x35);
+    CHECK(fs19xx_probe(a) == Fs19xxOk && a->revid == 0xb1 && a->reads == 7 && a->bus_errors == 5 && m.slept_us == 25000);
+    // the budget's last poll answers (19 failed)
+    model_init();
+    m.amp[0].revid_nacks = 19;
+    fs19xx_init_amp(a, &bus, 0x35);
+    CHECK(fs19xx_probe(a) == Fs19xxOk && a->revid == 0xb1 && a->reads == 21 && a->bus_errors == 19 && m.slept_us == 95000);
+    // REVID never answers: after the whole budget (DEVID, then 20 polls 5 ms apart) absent with today's bus error of one failed read
+    model_init();
+    m.amp[0].revid_dead = 1;
+    fs19xx_init_amp(a, &bus, 0x35);
+    CHECK(fs19xx_probe(a) == Fs19xxErrBus && a->state == Fs19xxAbsent && a->last_error == Fs19xxErrBus && a->revid == 0);
+    CHECK(a->reads == 21 && a->bus_errors == 20 && m.transfers == 21 && m.slept_us == 100000 && m.writes == 0);
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxErrState && fs19xx_start(a, 48000, 6144000, 160, 0) == Fs19xxErrState);   // nothing to configure or start
+    model_init();
+    m.amp[0].revid_nacks = 1000;
+    fs19xx_init_amp(a, &bus, 0x35);
+    CHECK(fs19xx_probe(a) == Fs19xxErrBus && a->state == Fs19xxAbsent && a->reads == 21 && m.amp[0].revid_nacks == 980);   // 20 polls: no 21st
+
+    // ---- the preset. One clean configure of the amplifier, for the counts (a try of a transfer is a write, a read, a transfer)
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk && a->state == Fs19xxReady && a->bus_errors == 1);   // the soft reset's own unacknowledged request
+    const uint32_t writes = a->writes, reads = a->reads, errors = a->bus_errors;
+    const unsigned transfers = m.transfers;
+    const uint64_t slept = m.slept_us;
+
+    // the speaker coefficient: no acknowledge once, the next try 10 ms later is taken; the failed try is counted
+    one_amp(); m.nack_reg = FS19XX_REG_SPKCOEF; m.nack_writes = 1;
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk && a->state == Fs19xxReady);
+    CHECK(a->writes == writes + 1 && a->reads == reads && a->bus_errors == errors + 1 && m.transfers == transfers + 1);
+    CHECK(m.slept_us == slept + 10000 && m.amp[0].reg[FS19XX_REG_SPKCOEF] == 0x55 << 1 && count_writes(FS19XX_REG_SPKCOEF) == 2);
+    const unsigned c = find_write(0, 0x35, FS19XX_REG_SPKCOEF);
+    CHECK(!m.log[c].acked && m.log[c + 1].acked && m.log[c].value == m.log[c + 1].value);   // the same write again
+    // a table's whole-register write: the same
+    one_amp(); m.nack_reg = 0x1a; m.nack_writes = 1;
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk && a->state == Fs19xxReady && m.amp[0].reg[0x1a] == 1);
+    CHECK(a->writes == writes + 1 && a->reads == reads && a->bus_errors == errors + 1 && m.transfers == transfers + 1 && m.slept_us == slept + 10000);
+    // three times, the third retry taken: the budget is three retries (30 ms at most per transfer)
+    one_amp(); m.nack_reg = 0x1a; m.nack_writes = 3;
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk && a->state == Fs19xxReady && m.amp[0].reg[0x1a] == 1);
+    CHECK(a->writes == writes + 3 && a->reads == reads && a->bus_errors == errors + 3 && m.transfers == transfers + 3 && m.slept_us == slept + 30000);
+    CHECK(count_writes(0x1a) == 4);
+    // a field unit's read-modify-write read
+    one_amp(); m.nack_reg = 0xbd; m.nack_reads = 1;
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk && a->state == Fs19xxReady && m.amp[0].reg[0xbd] == 0xa55f);
+    CHECK(a->writes == writes && a->reads == reads + 1 && a->bus_errors == errors + 1 && m.transfers == transfers + 1 && m.slept_us == slept + 10000);
+    // a wait's read: the retry answers, the wait is not missed
+    one_amp(); m.nack_reg = 0xc0; m.nack_reads = 1;
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk && a->state == Fs19xxReady && a->waits_missed == 0);
+    CHECK(a->writes == writes && a->reads == reads + 1 && a->bus_errors == errors + 1 && m.transfers == transfers + 1 && m.slept_us == slept + 10000);
+
+    // ---- the budget spent. Each operation that gets no acknowledge again and again: the first try and three retries, 10 ms apart,
+    // then the verdict one failed transfer has today (Fs19xxErrBus, configured FAILED), the amplifier shut down (powered down, muted,
+    // the blocks off), no unit after it written, and nothing left to start. reads_before: the reads before the operation (the probe's
+    // two and the soft reset's two, then the units' own); slept_before: the sleeps of the configure before it; written: the first
+    // unit's register 0x1a (the synthetic table's units in order: 0x1a written whole, 0xbd read and written, a 2 ms delay, the wait
+    // on 0xc0)
+    const struct {int write, read; uint32_t reads_before; uint64_t slept_before; uint16_t written;} spent[] = {
+        {FS19XX_REG_SPKCOEF, -1, 4, 0, 0},     // the speaker coefficient: the preset's first write
+        {0x1a, -1, 4, 0, 0},                   // the first unit's whole-register write
+        {-1, 0xbd, 4, 0, 1},                   // the second unit's read-modify-write read
+        {-1, 0xc0, 5, 3000, 1},                // the wait's read (after the delay and the wait's own 1 ms)
+    };
+    for (unsigned i = 0; i < 4; ++i) {
+        one_amp();
+        m.fail_reg = spent[i].write; m.fail_read_reg = spent[i].read;
+        CHECK(fs19xx_configure(a, &preset) == Fs19xxErrBus && a->state == Fs19xxFailed && a->last_error == Fs19xxErrBus);
+        CHECK(fs19xx_start(a, 48000, 6144000, 160, 0) == Fs19xxErrState && fs19xx_mute(a, 0) == Fs19xxErrState);
+        CHECK(a->reads == spent[i].reads_before + (spent[i].read < 0 ? 0 : 4));   // its four tries, and no read past it
+        CHECK(count_writes((uint8_t)spent[i].write) == (spent[i].write < 0 ? 0u : 4u));   // its four tries, and no write past it
+        CHECK(m.slept_us == 15000 + spent[i].slept_before + 30000 + FS19XX_STOP_WAIT_US);
+        CHECK(m.amp[0].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN && m.amp[0].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE &&
+              m.amp[0].reg[FS19XX_REG_SYSCTRL] == 0);
+        CHECK(m.amp[0].reg[0x1a] == spent[i].written && m.amp[0].reg[0x1c] == 0 && a->otp_unlocks == 0);   // the tables stopped at it
+    }
+    CHECK(m.amp[0].reg[0xbd] == 0xa55f);   // (the last case: the unit before the wait was written)
+    // five in a row: still the first try and three retries (no fourth retry), the verdict the same
+    one_amp(); m.nack_reg = FS19XX_REG_SPKCOEF; m.nack_writes = 5;
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxErrBus && a->state == Fs19xxFailed && count_writes(FS19XX_REG_SPKCOEF) == 4 && m.nack_writes == 1);
+    CHECK(m.violations == 0);   // every try passed the safety invariants, like the clean writes
+}
+
 
 static int hex_is(const uint8_t d[32], const char *hex)
 {
@@ -441,6 +569,7 @@ int main(void)
     testHostilePreset();
     testStartStop();
     testFailures();
+    testBootRetry();
     printf("PASS fs19xx: %u checks\n", checks);
     return 0;
 }

@@ -19,6 +19,10 @@
 #define UNIT_WAIT 2u
 #define DELAY_CAP_MS 100u
 #define WAIT_TRIES 35u
+#define PROBE_POLLS 20u                /* DEVID, then REVID: a poll every 5 ms while it fails, this many at most (100 ms) */
+#define PROBE_POLL_US 5000u
+#define BUS_RETRIES 3u                 /* a preset read or write that fails on the bus: its first try, then this many more, 10 ms apart */
+#define BUS_RETRY_US 10000u
 
 static uint16_t le16(const uint8_t *p) {return (uint16_t)(p[0] | p[1] << 8);}
 
@@ -57,18 +61,57 @@ int fs19xx_write(Fs19xx *a, uint8_t reg, uint16_t value)
     return Fs19xxOk;
 }
 
+/* The boot path's bounded retry. An amplifier's I2C interface flaps while it comes out of reset and while its preset moves it: a
+ * transfer gets no acknowledge (or finds the line held low) and the next one, a few milliseconds later, is answered. Level 5 took the
+ * first such error as final on its REVID read and on every read and write of the preset (pad2, 7 of 19 boots 2026-12-08..10: one
+ * REVID read judged an amplifier that had answered DEVID absent, six preset writes "configuring an amplifier failed"), while DEVID's
+ * poll and level 6's status read already took one. These operations have a budget each:
+ *
+ * A poll of one register (DEVID and REVID alike): every PROBE_POLL_US while it fails, PROBE_POLLS times at most. The poll's own
+ * result: 0, or the error of the last one. */
+static int poll_register(Fs19xx *a, uint8_t reg, uint16_t *value)
+{
+    int r = Fs19xxErrBus;
+    for (unsigned i = 0; i < PROBE_POLLS && r; ++i) {
+        r = fs19xx_read(a, reg, value);
+        if (r) sleep_us(a, PROBE_POLL_US);
+    }
+    return r;
+}
+
+/* A read or a write of the preset (the boot path only: the live path keeps its own handling): its first try, then while it fails at
+ * most BUS_RETRIES more, BUS_RETRY_US apart. Every try is one transfer of the owner's bus (which checks the lines and frees a held
+ * one before each) and is counted like any other: reads or writes, and bus_errors for a failed one. The one exit with a result is the
+ * transfer's own: 0 when it was answered, or its error once the budget is spent, which the caller takes exactly as it took a single
+ * failure before (Fs19xxErrBus: the configure stops and the amplifier is shut down). An amplifier that stays silent is not rescued.
+ * A retried write sends the same bytes: the value is computed once, before the first try. */
+static int retried_read(Fs19xx *a, uint8_t reg, uint16_t *value)
+{
+    int r;
+    for (unsigned retry = 0; ; ++retry) {
+        r = fs19xx_read(a, reg, value);
+        if (!r || retry == BUS_RETRIES) return r;
+        sleep_us(a, BUS_RETRY_US);
+    }
+}
+
+static int retried_write(Fs19xx *a, uint8_t reg, uint16_t value)
+{
+    int r;
+    for (unsigned retry = 0; ; ++retry) {
+        r = fs19xx_write(a, reg, value);
+        if (!r || retry == BUS_RETRIES) return r;
+        sleep_us(a, BUS_RETRY_US);
+    }
+}
+
 int fs19xx_probe(Fs19xx *a)
 {
     uint16_t id = 0, rev = 0;
-    int r = Fs19xxErrBus;
-    for (unsigned i = 0; i < 20 && r; ++i) {
-        r = fs19xx_read(a, FS19XX_REG_DEVID, &id);
-        if (r) sleep_us(a, 5000);
-    }
-    if (r) {a->state = Fs19xxAbsent; return a->last_error = Fs19xxErrTimeout;}
+    if (poll_register(a, FS19XX_REG_DEVID, &id)) {a->state = Fs19xxAbsent; return a->last_error = Fs19xxErrTimeout;}
     a->devid = id;
     if (id >> 8 != FS19XX_DEVID_FAMILY) {a->state = Fs19xxAbsent; return a->last_error = Fs19xxErrId;}
-    if (fs19xx_read(a, FS19XX_REG_REVID, &rev)) {a->state = Fs19xxAbsent; return Fs19xxErrBus;}
+    if (poll_register(a, FS19XX_REG_REVID, &rev)) {a->state = Fs19xxAbsent; return Fs19xxErrBus;}
     a->revid = rev & 0xffu;
     a->state = Fs19xxIdentified;
     return Fs19xxOk;
@@ -194,7 +237,7 @@ int fs19xx_unit(Fs19xx *a, uint16_t unit, uint16_t value)
             for (unsigned i = 0; i < WAIT_TRIES; ++i) {
                 uint16_t v;
                 sleep_us(a, 1000);
-                if (fs19xx_read(a, reg, &v)) return Fs19xxErrBus;
+                if (retried_read(a, reg, &v)) return Fs19xxErrBus;
                 if (((v >> at) & mask) == (value & 0xffu)) return Fs19xxOk;
             }
             a->waits_missed++;
@@ -207,14 +250,14 @@ int fs19xx_unit(Fs19xx *a, uint16_t unit, uint16_t value)
     if (!(first == 0 && width == 15)) {
         const uint16_t mask = field_mask(first, width);
         uint16_t old;
-        if (fs19xx_read(a, reg, &old)) return Fs19xxErrBus;
+        if (retried_read(a, reg, &old)) return Fs19xxErrBus;
         v = (uint16_t)((old & ~mask) | ((uint32_t)value << first & mask));
     }
     int changed = 0;
     v = fs19xx_filter(reg, v, &changed);
     if (changed) a->filtered++;
     if (reg == FS19XX_REG_OTPACC && v == FS19XX_OTPACC_KEY) a->otp_unlocks++;
-    return fs19xx_write(a, reg, v);
+    return retried_write(a, reg, v);
 }
 
 /* ------------------------------------------------------------------------------------------------------- the sequences */
@@ -259,7 +302,7 @@ int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p)
     if (a->state != Fs19xxIdentified && a->state != Fs19xxReady) return Fs19xxErrState;
     if (!p || (p->common_count && !p->common) || (p->scene_count && !p->scenes)) return Fs19xxErrArg;
     int r = soft_reset(a);
-    if (!r) r = fs19xx_write(a, FS19XX_REG_SPKCOEF, (uint16_t)(p->tcoef << 1));
+    if (!r) r = retried_write(a, FS19XX_REG_SPKCOEF, (uint16_t)(p->tcoef << 1));
     for (uint32_t i = 0; !r && i < p->common_count; ++i)
         r = fs19xx_unit(a, le16(p->common + 4 * i), le16(p->common + 4 * i + 2));
     for (uint32_t i = 0; !r && i < p->scene_count; ++i)

@@ -106,8 +106,10 @@ int fs19xx_read(Fs19xx *a, uint8_t reg, uint16_t *value);
 int fs19xx_write(Fs19xx *a, uint8_t reg, uint16_t value);   /* raw (the filter applies to preset units and fs19xx_* sequences) */
 
 /* The amplifier out of reset (its reset line released at least 10 ms ago, the owner's GPIO): DEVID polled every 5 ms for up to
- * 100 ms (the first power-up after a cold boot answers late), then REVID. Fs19xxOk with state Identified, Fs19xxErrTimeout (no answer),
- * Fs19xxErrId (another device). */
+ * 100 ms (the first power-up after a cold boot answers late), then REVID, polled the same way (an amplifier that answered DEVID gets
+ * no acknowledge now and then on its next transaction). Fs19xxOk with state Identified, Fs19xxErrTimeout (DEVID never answered),
+ * Fs19xxErrId (another device), Fs19xxErrBus (REVID never answered: absent, as one failed read made it before). Every poll is
+ * counted (reads, bus_errors). */
 int fs19xx_probe(Fs19xx *a);
 
 /* ---- the preset container (fs19xx.fsm): little endian; a 28-byte header (size at 22, CRC16 of bytes 26.. at 24, the count of
@@ -137,13 +139,16 @@ int fsm_find(const uint8_t *data, uint32_t size, uint8_t address, uint16_t devid
 const char *fsm_error(int error);
 
 /* One preset unit, through the safety filter: a PWRCTRL value keeps PWDN set, a DACCTRL value keeps the mute bit, a VOLCTRL gain is
- * capped; delays are capped at 100 ms, waits poll 35 times at 1 ms (a wait that never matches is counted, not an error). */
+ * capped; delays are capped at 100 ms, waits poll 35 times at 1 ms (a wait that never matches is counted, not an error). A read or a
+ * write that fails on the bus is tried again at most 3 times, 10 ms apart, every try counted; still failing, Fs19xxErrBus as one
+ * failure was before. */
 int fs19xx_unit(Fs19xx *a, uint16_t unit, uint16_t value);
 /* The filter alone: the value that may be written to reg (*changed: 1 when it differs). */
 uint16_t fs19xx_filter(uint8_t reg, uint16_t value, int *changed);
 
 /* Configure an identified amplifier from its preset block, powered down: soft reset (until CHIPINI reads 0x0003 or 0x0300, 5 tries),
- * the speaker coefficient, the common table, the music scene, then shut down. State Ready. */
+ * the speaker coefficient, the common table, the music scene, then shut down. The coefficient write and the units' reads and writes
+ * take the bounded retry of fs19xx_unit. State Ready. */
 int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p);
 /* Power up a Ready amplifier with the bit clock running: 48 kHz / 6.144 MHz only; the gain is capped. muted: leave the DAC muted
  * (fs19xx_mute(a, 0) later). State Playing; on an error the amplifier is shut down again and the state is Failed. */
