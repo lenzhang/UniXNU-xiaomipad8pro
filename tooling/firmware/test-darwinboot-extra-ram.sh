@@ -41,6 +41,8 @@ assert set(want) == {'GCTL', 'GSTS', 'DCTL', 'DSTS'}, want
 patch = (d / 'firmware/patches/darwinboot').glob('0006-*.patch')
 text = ''.join(l[1:] for f in patch for l in f.read_text().splitlines(True) if l.startswith('+'))
 role = re.findall(r'ExtraRamUsbRole\(INHERITED_DMA_READ\(EXTRA_DWC3_PAGE \+ (0x[0-9a-f]+)\), INHERITED_DMA_READ\(EXTRA_DWC3_PAGE \+ (0x[0-9a-f]+)\)\)', text)
+# the reader keeps the two words for its diagnostic record (EXTRA_WHY_NO_ROLE): Gctl = READ(..); Gsts = READ(..); ExtraRamUsbRole(Gctl, Gsts)
+role += re.findall(r'Gctl = INHERITED_DMA_READ\(EXTRA_DWC3_PAGE \+ (0x[0-9a-f]+)\); Gsts = INHERITED_DMA_READ\(EXTRA_DWC3_PAGE \+ (0x[0-9a-f]+)\);\n\s*switch \(ExtraRamUsbRole\(Gctl, Gsts\)\)', text)
 assert role, 'no ExtraRamUsbRole read found in 0006'
 for gctl, gsts in role:
     assert 0xc000 + int(gctl, 16) == want['GCTL'] and 0xc000 + int(gsts, 16) == want['GSTS'], (gctl, gsts, want)
@@ -102,7 +104,7 @@ if [ "$have_checkout" = 1 ]; then
 else
   cd "$W"
   git apply --include=DarwinBootPkg/Driver/MemoryPlan.h --include=DarwinBootPkg/Driver/InheritedDma.h --include=DarwinBootPkg/Driver/AdspState.h \
-    --include=Test/memory-plan.c --include=Test/inherited-dma.c --include=Test/clean-runs.c --include=Test/adsp-state.c \
+    --include=Test/memory-plan.c --include=Test/inherited-dma.c --include=Test/inherited-dma-why.c --include=Test/clean-runs.c --include=Test/adsp-state.c \
     "$D"/firmware/patches/darwinboot/0006-*.patch
 fi
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/memory-plan.c -o memory-plan
@@ -114,6 +116,10 @@ cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/clean-runs.c -o c
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/inherited-dma.c -o inherited-dma
 ./inherited-dma
 echo "PASS: inherited DMA (a page enters the VM only after its owner is proven stopped)"
+# Its diagnostic record (/chosen/piano-inherited-dma-why): every gate that answers -1 and every stop verdict names itself, the
+# encoded words k27 0144 decodes, and the reads, writes and pauses the same with and without the record.
+cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/inherited-dma-why.c -o inherited-dma-why
+./inherited-dma-why | grep -v '^PASS: [a-z_]*$'
 # The ADSP-state reader (AdspState.h): gate (b) of the PIL adoption, over the SMEM / AOSS / RSC states, and the finalize it feeds.
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/adsp-state.c -o adsp-state
 ./adsp-state

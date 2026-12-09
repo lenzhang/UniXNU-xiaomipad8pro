@@ -202,7 +202,7 @@ index 0000000..1862ff6
 +
 +#endif
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 963e266..e0ee40b 100644
+index 963e266..e9c6300 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -3,12 +3,14 @@
@@ -242,20 +242,25 @@ index 963e266..e0ee40b 100644
  VOID EFIAPI DarwinEnterExtra (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes,
                                UINT64 Records, UINT64 Count);
  
-@@ -275,76 +279,111 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+@@ -275,76 +279,119 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
    return Found ? EFI_SUCCESS : EFI_LOAD_ERROR;
  }
  
 +typedef struct {
-+  UINTN Window, DramBase, DramSize, Banks, Excluded, Outside, Kept, Summary, Pram, Dma;
++  UINTN Window, DramBase, DramSize, Banks, Excluded, Outside, Kept, Summary, Pram, Dma, Why;
 +  BOOLEAN Present;
 +} MEMORY_ADT_OFFSETS;
++// /chosen/piano-inherited-dma-why: the diagnostic record of the inherited-DMA reads (InheritedDma.h EXTRA_WHY_WORDS u32). Taken
++// only at exactly this size and only once; anything else is ignored, never a refusal: it decides nothing.
++#define MEMORY_ADT_WHY_BYTES  32u
++#define MEMORY_ADT_WHY_NONE   (MAX_UINTN - 1)   // seen more than once, or the wrong size: not written
 +
 +STATIC
 +VOID
 +MemoryAdtOffsetsInit (MEMORY_ADT_OFFSETS *M)
 +{
 +  M->Window = M->DramBase = M->DramSize = M->Banks = M->Excluded = M->Outside = M->Kept = M->Summary = M->Pram = M->Dma = MAX_UINTN;
++  M->Why = MAX_UINTN;
 +  M->Present = FALSE;
 +}
 +
@@ -280,7 +285,7 @@ index 963e266..e0ee40b 100644
 +  UINT32 Properties, Children, Length;
 +  UINTN Index, Path, Candidate, TrustCandidate, AddonCandidate, PolicyCandidate, MemoryCandidate;
 +  UINTN DramBaseCandidate, DramSizeCandidate, BanksCandidate, ExcludedCandidate, OutsideCandidate, KeptCandidate;
-+  UINTN SummaryCandidate, PramCandidate, DmaCandidate;
++  UINTN SummaryCandidate, PramCandidate, DmaCandidate, WhyCandidate;
 +  UINT32 PramLength;
    CONST UINT8 *Name;
 -  UINTN  NameLength;
@@ -297,7 +302,7 @@ index 963e266..e0ee40b 100644
 +  Name = NULL; NameLength = 0;
 +  Candidate = TrustCandidate = AddonCandidate = PolicyCandidate = MemoryCandidate = MAX_UINTN;
 +  DramBaseCandidate = DramSizeCandidate = BanksCandidate = ExcludedCandidate = OutsideCandidate = KeptCandidate = MAX_UINTN;
-+  SummaryCandidate = PramCandidate = DmaCandidate = MAX_UINTN;
++  SummaryCandidate = PramCandidate = DmaCandidate = WhyCandidate = MAX_UINTN;
 +  PramLength = 0;
    if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
 -  Properties = U32 (Data + *Offset);
@@ -387,13 +392,16 @@ index 963e266..e0ee40b 100644
 +      if ((DmaCandidate != MAX_UINTN) || (Length != 4)) { return FALSE; }
 +      DmaCandidate = *Offset;
 +    }
++    if (AsciiStrCmp (Key, "piano-inherited-dma-why") == 0) {
++      WhyCandidate = ((WhyCandidate == MAX_UINTN) && (Length == MEMORY_ADT_WHY_BYTES)) ? *Offset : MEMORY_ADT_WHY_NONE;
++    }
 +    if (AsciiStrCmp (Key, "reg") == 0) {
 +      if (PramCandidate != MAX_UINTN) { return FALSE; }
 +      PramCandidate = *Offset; PramLength = Length;
      }
      *Offset += Length;
      if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
-@@ -354,6 +393,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+@@ -354,6 +401,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
    if (Depth == 0) { Path = 0; }
    if ((Depth == 1) && (ParentPath == 0) && (NameLength == 7) && (CompareMem (Name, "chosen", 7) == 0)) { Path = 1; }
    if ((Depth == 2) && (ParentPath == 1) && (NameLength == 11) && (CompareMem (Name, "memory-map", 11) == 0)) { Path = 2; }
@@ -401,7 +409,7 @@ index 963e266..e0ee40b 100644
    if ((Path == 2) && (Candidate != MAX_UINTN)) {
      if (*RamdiskOffset != MAX_UINTN) { return FALSE; }
      *RamdiskOffset = Candidate;
-@@ -374,14 +414,43 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+@@ -374,14 +422,47 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
      if ((Path != 1) || (*WindowSize != 0)) { return FALSE; }
      *WindowSize = U64 (Data + MemoryCandidate);
      if (!DarwinWindowSizeValid (*WindowSize)) { return FALSE; }
@@ -419,10 +427,7 @@ index 963e266..e0ee40b 100644
 +  if (Candidate != MAX_UINTN) { \
 +    if ((Path != 1) || (Memory->Field != MAX_UINTN)) { return FALSE; } \
 +    Memory->Field = Candidate; Memory->Present = TRUE; \
-   }
--  if (ExtraCandidate != MAX_UINTN) {
--    if ((Path != 1) || (*ExtraOffset != MAX_UINTN)) { return FALSE; }
--    *ExtraOffset = ExtraCandidate;
++  }
 +  MEMORY_PLACEHOLDER (BanksCandidate, Banks)
 +  MEMORY_PLACEHOLDER (ExcludedCandidate, Excluded)
 +  MEMORY_PLACEHOLDER (OutsideCandidate, Outside)
@@ -433,6 +438,13 @@ index 963e266..e0ee40b 100644
 +    // The Final inherited-DMA count (/chosen/piano-inherited-dma); optional, so an ADT without it still boots, and it never makes the set "present".
 +    if ((Path != 1) || (Memory->Dma != MAX_UINTN)) { return FALSE; }
 +    Memory->Dma = DmaCandidate;
+   }
+-  if (ExtraCandidate != MAX_UINTN) {
+-    if ((Path != 1) || (*ExtraOffset != MAX_UINTN)) { return FALSE; }
+-    *ExtraOffset = ExtraCandidate;
++  if ((WhyCandidate != MAX_UINTN) && (Path == 1)) {
++    // The inherited-DMA diagnostic record (/chosen/piano-inherited-dma-why); optional, never part of the set, never a refusal.
++    Memory->Why = (Memory->Why == MAX_UINTN) ? WhyCandidate : MEMORY_ADT_WHY_NONE;
 +  }
 +  if (PramCandidate != MAX_UINTN) {
 +    // "reg" is special only on the root /pram node; every other node's reg remains an ordinary property.
@@ -449,7 +461,7 @@ index 963e266..e0ee40b 100644
    }
    return TRUE;
  }
-@@ -437,15 +506,9 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
+@@ -437,15 +518,9 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
  }
  
  // ---------------------------------------------------------------------------------------------- stage 3: inherited DMA
@@ -468,7 +480,7 @@ index 963e266..e0ee40b 100644
  STATIC
  BOOLEAN
  ExtraRamDeviceMapped (UINT64 Page)
-@@ -474,112 +537,39 @@ ExtraRamDevicePage (UINT64 Page, BOOLEAN MayMap)
+@@ -474,112 +549,41 @@ ExtraRamDevicePage (UINT64 Page, BOOLEAN MayMap)
    return ExtraRamDeviceMapped (Page);
  }
  
@@ -601,10 +613,12 @@ index 963e266..e0ee40b 100644
 -}
 +#include "InheritedDma.h"
 +#include "AdspState.h"
++
++STATIC_ASSERT (MEMORY_ADT_WHY_BYTES == 4 * EXTRA_WHY_WORDS, "piano-inherited-dma-why is EXTRA_WHY_WORDS u32");
  
  // End of the run of EfiConventionalMemory that begins at Start: the UEFI map often lists physically
  // adjacent free ranges as separate descriptors, so extend over every descriptor that continues the run.
-@@ -657,7 +647,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+@@ -657,7 +661,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
  
  STATIC
  EFI_STATUS
@@ -613,7 +627,7 @@ index 963e266..e0ee40b 100644
  {
    EFI_MEMORY_DESCRIPTOR *Map;
    EFI_MEMORY_DESCRIPTOR *Descriptor;
-@@ -744,6 +734,209 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
+@@ -744,6 +748,219 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
    return Status;
  }
  
@@ -820,10 +834,20 @@ index 963e266..e0ee40b 100644
 +  MemoryPlanAdtSummary (Tree, M, Plan);
 +}
 +
++// The inherited-DMA diagnostic record (InheritedDma.h ExtraRamWhyEncode), written only into a placeholder of its exact size.
++STATIC
++VOID
++MemoryPlanAdtWhy (UINT8 *Tree, CONST MEMORY_ADT_OFFSETS *M, CONST UINT32 *Words)
++{
++  UINTN Index;
++  if (M->Why >= MEMORY_ADT_WHY_NONE) { return; }
++  for (Index = 0; Index < EXTRA_WHY_WORDS; Index++) { WriteUnaligned32 ((UINT32 *)(Tree + M->Why + 4 * Index), Words[Index]); }
++}
++
  STATIC
  EFI_STATUS
  EFIAPI
-@@ -773,6 +966,9 @@ Boot (
+@@ -773,6 +990,9 @@ Boot (
    UINT64                          TreeAddress;
    UINT64                          Used;
    UINT64                          WindowSize;
@@ -833,7 +857,7 @@ index 963e266..e0ee40b 100644
    UINT64                          RamdiskAddress;
    UINTN                           RamdiskOffset;
    UINTN                           RamdiskBytes;
-@@ -786,15 +982,20 @@ Boot (
+@@ -786,15 +1006,28 @@ Boot (
    VOID                            *Policies;
    UINTN                           PolicySize;
    UINTN                           PolicyOffset;
@@ -856,13 +880,21 @@ index 963e266..e0ee40b 100644
 +  UINT64                          VirtualBase;
 +  MEMORY_PLAN_U64                ExtraDma[2 * MEMORY_PLAN_MAX_DMA];
    INTN                            ExtraDmaCount;
++  INTN                            ExtraDmaBefore;
++  INT32                           QuiesceStatus;
++  INT32                           PilStatus;
++  UINT32                          AdspVerdictBefore;
++  EXTRA_DMA_WHY                   DmaWhyBefore;
++  EXTRA_DMA_WHY                   DmaWhyFinal;
++  EXTRA_QUIESCE_WHY               QuiesceWhy;
++  UINT32                          DmaWhyWords[EXTRA_WHY_WORDS];
 +  ADSP_STATE                      AdspBefore;
 +  ADSP_STATE                      AdspFinal;
 +  UINT32                          AdspVerdict;
    UINT64                          PolicyAddress;
    DARWIN_BOOT_ARGS                *Args;
    EFI_MEMORY_DESCRIPTOR           *Map;
-@@ -838,9 +1039,13 @@ Boot (
+@@ -838,9 +1071,15 @@ Boot (
    PolicySize = 0;
    TreePath = NULL;
    Map = NULL;
@@ -870,6 +902,8 @@ index 963e266..e0ee40b 100644
 -  ExtraStage = 0;
 +  PlanAllocated = 0;
    ExtraDmaCount = 0;
++  ExtraDmaBefore = 0;
++  ZeroMem (&DmaWhyBefore, sizeof (DmaWhyBefore));
 +  AdspVerdict = MEMORY_PLAN_ADSP_UNKNOWN;
 +  ZeroMem (&AdspBefore, sizeof (AdspBefore));
 +  ZeroMem (&AdspFinal, sizeof (AdspFinal));
@@ -878,7 +912,7 @@ index 963e266..e0ee40b 100644
    Address = 0;
    Capacity = 0;
    Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-@@ -873,15 +1078,15 @@ Boot (
+@@ -873,15 +1112,15 @@ Boot (
    TrustCacheOffset = MAX_UINTN;
    AddonOffset = MAX_UINTN;
    PolicyOffset = MAX_UINTN;
@@ -901,7 +935,7 @@ index 963e266..e0ee40b 100644
    }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
-@@ -946,78 +1151,40 @@ Boot (
+@@ -946,78 +1185,40 @@ Boot (
    }
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
@@ -927,7 +961,11 @@ index 963e266..e0ee40b 100644
 -                                        Run->PhysicalStart + EFI_PAGES_TO_SIZE (Run->NumberOfPages),
 -                                        DarwinExtraRamRegion1[Range][0], MIN (Address, DarwinExtraRamRegion1[Range][1]), &Dropped);
 -      }
--    }
++    if (EFI_ERROR (Status)) { MemoryPlanRefused ("map", Status); goto Fail; }
++    UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
++    if (UefiCount == 0) {
++      Status = EFI_COMPROMISED_DATA; MemoryPlanRefused ("map-descriptors", Status); goto Fail;
+     }
 -    if (Dropped) { Print (L"DARWINBOOT: extra-ram region1: %u candidates refused at capacity\n", Dropped); }
 -    for (ExtraIndex = 0; ExtraIndex < ExtraCount; ) {
 -      EFI_PHYSICAL_ADDRESS RunBase = ExtraRuns[ExtraIndex].base;
@@ -941,11 +979,7 @@ index 963e266..e0ee40b 100644
 -      Print (L"DARWINBOOT: extra-ram bank=1 use=1 0x%lx+0x%lx published: conventional memory reserved\n",
 -             ExtraRuns[ExtraIndex].base, ExtraRuns[ExtraIndex].size);
 -      ExtraAllocated[ExtraIndex++] = TRUE;
-+    if (EFI_ERROR (Status)) { MemoryPlanRefused ("map", Status); goto Fail; }
-+    UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
-+    if (UefiCount == 0) {
-+      Status = EFI_COMPROMISED_DATA; MemoryPlanRefused ("map-descriptors", Status); goto Fail;
-     }
+-    }
 -    for (ExtraIndex = 0; ExtraIndex < ARRAY_SIZE (DarwinExtraRamRegion0); ExtraIndex++) {
 -      CONST DARWIN_EXTRA_ALLOWED *Allowed = &DarwinExtraRamRegion0[ExtraIndex];
 -      EFI_PHYSICAL_ADDRESS RunBase = Allowed->run.base;
@@ -1008,7 +1042,7 @@ index 963e266..e0ee40b 100644
    TrustCacheAddress = RamdiskAddress + RamdiskBytes;
    AddonAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
    PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
-@@ -1029,23 +1196,22 @@ Boot (
+@@ -1029,23 +1230,22 @@ Boot (
    }
    ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
    for (Index = 0; Index < Kernel.Count; Index++) {
@@ -1036,17 +1070,21 @@ index 963e266..e0ee40b 100644
    if (Request->Ramdisk != NULL) {
      if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
      else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
-@@ -1074,15 +1240,53 @@ Boot (
+@@ -1074,15 +1274,56 @@ Boot (
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
    Root->Close (Root); Root = NULL;
 -  // Stage 3: the inherited DMA as the firmware drivers left it, read (and its pages mapped if needed) before the final map is taken.
 -  if ((ExtraOffset != MAX_UINTN) && (ExtraStage >= DARWIN_EXTRA_RAM_POST_STAGE)) {
+-    ExtraDmaCount = ExtraRamInheritedDma (ExtraDma, 0, TRUE, FALSE);
+-    Print (L"DARWINBOOT: extra-ram stage 3: inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount);
 +  // The final outside list keeps 0005's inherited-DMA exclusions, read before the final map is taken.
 +  if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0)) {
-     ExtraDmaCount = ExtraRamInheritedDma (ExtraDma, 0, TRUE, FALSE);
--    Print (L"DARWINBOOT: extra-ram stage 3: inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount);
++    ExtraDmaCount = ExtraRamInheritedDmaWhy (ExtraDma, 0, TRUE, FALSE, &DmaWhyBefore);
++    ExtraDmaBefore = ExtraDmaCount;
 +    Print (L"DARWINBOOT: memory-plan inherited DMA %d ranges before ExitBootServices\n", (INT32)ExtraDmaCount);
++    DEBUG ((DEBUG_ERROR, "DARWINBOOT: inherited DMA before ExitBootServices %d why %a %a 0x%x 0x%x\n", (INT32)ExtraDmaCount,
++            ExtraRamWhyName (DmaWhyBefore.reason), ExtraRamCtrlName (DmaWhyBefore.controller), DmaWhyBefore.a, DmaWhyBefore.b));
 +    // The PIL spans (the modem span and the pil-tail, EfiReserved in the firmware's map) enter the VM only when three gates agree.
 +    // Each outcome is on the panel BEFORE anything is adopted, and the ADSP read is announced before it is made: it only reads.
 +    Print (L"DARWINBOOT: memory-plan pil gate (a) mpss node status disabled: %a (%u row(s), held-skip %a)\n",
@@ -1094,7 +1132,7 @@ index 963e266..e0ee40b 100644
    DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
            Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));
    DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\n", CommandLine));
-@@ -1095,14 +1299,14 @@ Boot (
+@@ -1095,14 +1336,14 @@ Boot (
    //
    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
    DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
@@ -1114,22 +1152,26 @@ index 963e266..e0ee40b 100644
    DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
    DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
-@@ -1117,19 +1321,36 @@ Boot (
+@@ -1117,19 +1358,47 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
 -      // Stage 3 from the map this successful call took: no boot service, no output, ordinary stores into the ADT copy in the window.
 -      if ((ExtraOffset != MAX_UINTN) && (ExtraStage >= DARWIN_EXTRA_RAM_POST_STAGE)) {
-+      // No boot service or output below: filter the map this successful call took, publish outside/kept, then enter XNU.
-+      if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0)) {
-+        // A fastboot RAM boot hands the USB device over running: halt it and drain the UFS doorbells (bounded) so the Final
-+        // read can prove them stopped. A stop that does not show leaves the read at -1, today's fail-closed heap hole.
-+        (VOID)ExtraRamQuiesce (FALSE);
-         ExtraDmaCount = ExtraRamInheritedDma (ExtraDma, ExtraDmaCount, FALSE, TRUE);
+-        ExtraDmaCount = ExtraRamInheritedDma (ExtraDma, ExtraDmaCount, FALSE, TRUE);
 -        ExtraCount = DarwinExtraRamPostEbs ((CONST UINT8 *)Map, MapSize, Stride, DarwinExtraRamRegion0, ARRAY_SIZE (DarwinExtraRamRegion0),
 -                                            ExtraDma, (int)ExtraDmaCount, Address, Address + WindowSize, ExtraRuns, (unsigned)ExtraCount,
 -                                            DARWIN_EXTRA_RAM_MAX_RUNS, NULL);
 -        DarwinExtraRamEncode (ExtraRuns, (unsigned)ExtraCount, (UINT8 *)(UINTN)(TreeAddress + ExtraOffset));
++      // No boot service or console output below (DEBUG writes the Piano_Log RAM ring only): filter the map this successful
++      // call took, publish outside/kept, then enter XNU.
++      if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0)) {
++        // A fastboot RAM boot hands the USB device over running: halt it and drain the UFS doorbells (bounded) so the Final
++        // read can prove them stopped. A stop that does not show leaves the read at -1, today's fail-closed heap hole.
++        // The stop's verdicts and the Final read's reason are recorded (/chosen/piano-inherited-dma-why); they decide nothing.
++        QuiesceStatus = ExtraRamQuiesceWhy (FALSE, &QuiesceWhy);
++        ExtraDmaCount = ExtraRamInheritedDmaWhy (ExtraDma, ExtraDmaCount, FALSE, TRUE, &DmaWhyFinal);
++        AdspVerdictBefore = AdspVerdict;
 +        // Gate (b) again at the hand-off, reads only (no boot service, no Print): both reads must say stopped, a running one
 +        // wins, anything else is unknown. The pages are adopted by MemoryPlanFinalizePil only when (a), (b) and (c) all hold.
 +        if (ExtraRamAdspState (FALSE, &AdspFinal) == MEMORY_PLAN_ADSP_STOPPED && AdspVerdict == MEMORY_PLAN_ADSP_STOPPED) {
@@ -1140,9 +1182,17 @@ index 963e266..e0ee40b 100644
 +          AdspVerdict = MEMORY_PLAN_ADSP_UNKNOWN;
 +        }
 +        UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
-+        (VOID)MemoryPlanFinalizePil (&Plan, Uefi, (unsigned int)UefiCount, (CONST MEMORY_PLAN_RANGE *)ExtraDma,
-+                                     (int)ExtraDmaCount, AdspVerdict);
++        PilStatus = MemoryPlanFinalizePil (&Plan, Uefi, (unsigned int)UefiCount, (CONST MEMORY_PLAN_RANGE *)ExtraDma,
++                                           (int)ExtraDmaCount, AdspVerdict);
 +        MemoryPlanAdtFinalize ((UINT8 *)(UINTN)TreeAddress, &Memory, &Plan, (INT32)ExtraDmaCount);
++        ExtraRamWhyEncode (DmaWhyWords, (int)ExtraDmaBefore, &DmaWhyBefore, (int)ExtraDmaCount, &DmaWhyFinal, QuiesceStatus, &QuiesceWhy,
++                           ExtraRamWhyPil (AdspVerdictBefore, AdspFinal.state, AdspFinal.why, AdspBefore.why, PilStatus, Plan.pil_gate));
++        MemoryPlanAdtWhy ((UINT8 *)(UINTN)TreeAddress, &Memory, DmaWhyWords);
++        // Piano_Log only (the DEBUG serial port is the RAM ring: no boot service). The console line is k27 0144's.
++        DEBUG ((DEBUG_ERROR, "DARWINBOOT: inherited DMA stop %d ufs %a (%u) usb %a (%u); final %d why %a %a 0x%x 0x%x; pil 0x%x\n",
++                QuiesceStatus, ExtraRamQvName (QuiesceWhy.ufs), QuiesceWhy.ufs_pauses, ExtraRamQvName (QuiesceWhy.usb),
++                QuiesceWhy.usb_pauses, (INT32)ExtraDmaCount, ExtraRamWhyName (DmaWhyFinal.reason),
++                ExtraRamCtrlName (DmaWhyFinal.controller), DmaWhyFinal.a, DmaWhyFinal.b, DmaWhyWords[7]));
 +        // The window outside [Address, Address + Used), without a hole: cleaned and invalidated to PoC with the MMU still on
 +        // (every run is window memory this loader allocated; DarwinEnter* cleans [Address, Address + Used) itself and the outside runs).
 +        for (Index = 0; Index < CleanCount; Index++) {
@@ -1161,7 +1211,7 @@ index 963e266..e0ee40b 100644
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-@@ -1145,10 +1366,13 @@ Fail:
+@@ -1145,10 +1414,13 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
@@ -1530,10 +1580,10 @@ index f2ee531..e69de29 100644
 -#endif
 diff --git a/DarwinBootPkg/Driver/InheritedDma.h b/DarwinBootPkg/Driver/InheritedDma.h
 new file mode 100644
-index 0000000..c354310
+index 0000000..11082cf
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/InheritedDma.h
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,450 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_INHERITED_DMA_H
 +#define DARWINBOOT_INHERITED_DMA_H
@@ -1650,6 +1700,102 @@ index 0000000..c354310
 +  return Count + 1;
 +}
 +
++// Why the reader and the hand-off's stop answered as they did: the diagnostic record DarwinBoot publishes in
++// /chosen/piano-inherited-dma-why (ExtraRamWhyEncode below). It records and never decides: ExtraRamInheritedDmaWhy and
++// ExtraRamQuiesceWhy make exactly the reads, writes and pauses of ExtraRamInheritedDma and ExtraRamQuiesce, in the same order,
++// and return the same value; those two names are the *Why functions with no record (Why NULL).
++// The reader's reason (EXTRA_DMA_WHY.reason; the first gate that answered -1, KNOWN when the list is known) and the
++// registers that decided it (a, b):
++#define EXTRA_WHY_KNOWN           0u   // n >= 0: every gate read and every running controller proven stopped
++#define EXTRA_WHY_STICKY          1u   // the Count passed in was already -1 (the Final read: the read before ExitBootServices said unknown)
++#define EXTRA_WHY_UNMAPPED        2u   // a page is not Device-mapped (after ExitBootServices nothing is mapped); a = the page's low word
++#define EXTRA_WHY_CLOCK_PARTIAL   3u   // powered, some clock off: USB a = GDSC, b = the enabled-branch mask; UFS a = GDSC, b = AXI.0 | AHB.0 << 1
++#define EXTRA_WHY_NO_ROLE         4u   // the DWC3 in no role (OTG, none, CURMOD not the role's side): a = GCTL, b = GSTS
++#define EXTRA_WHY_DEVICE_RUNNING  5u   // Final: the device controller not halted: a = DCTL (31 RUN_STOP, 30 CSFTRST), b = DSTS (22 DEVCTRLHLT)
++#define EXTRA_WHY_XHCI_CAPLENGTH  6u   // the host role's xHCI registers do not answer: a = CAPLENGTH
++#define EXTRA_WHY_XHCI_RUNNING    7u   // Final: the xHCI not halted: a = USBCMD (0 RS), b = USBSTS (0 HCHalted)
++#define EXTRA_WHY_UFS_MCQ         8u   // UFS MCQ: a = CAP (30 MCQ), b = the word at 0x300 (0 MCQ enabled)
++#define EXTRA_WHY_UFS_DOORBELL    9u   // Final: commands in flight: a = UTRLDBR 0x58, b = UTMRLDBR 0x78 (read only when a is 0)
++#define EXTRA_WHY_TABLE_FULL     10u   // more than MEMORY_PLAN_MAX_DMA pairs: a = the base's low word, b = the bytes
++// The controller (EXTRA_DMA_WHY.controller): the block whose gate answered.
++#define EXTRA_CTRL_NONE           0u
++#define EXTRA_CTRL_GCC_USB        1u   // the GCC page of the USB30 GDSC and branches (0x00139000)
++#define EXTRA_CTRL_DWC3           2u   // the DWC3 global and device registers (0x0a60c000)
++#define EXTRA_CTRL_XHCI           3u   // the same core's xHCI (0x0a600000)
++#define EXTRA_CTRL_GCC_UFS        4u   // the GCC page of the UFS PHY GDSC and branches (0x00177000)
++#define EXTRA_CTRL_UFS            5u   // the UFS host controller (0x01d84000)
++// The stop's verdict per controller (EXTRA_QUIESCE_WHY.ufs / .usb).
++#define EXTRA_QV_NOT_RUN          0u
++#define EXTRA_QV_IDLE             1u   // stopped at the first look (USB halted before any write; UFS doorbells clear on the first poll)
++#define EXTRA_QV_HALTED           2u   // stopped within the bound (USB DEVCTRLHLT after RUN_STOP cleared; UFS doorbells drained)
++#define EXTRA_QV_TIMEOUT          3u   // not stopped within the bound
++#define EXTRA_QV_UNPOWERED        4u   // GDSC collapsed or no clock enabled: nothing to stop
++#define EXTRA_QV_CLOCK_PARTIAL    5u   // powered with some clock off: neither readable nor stopped
++#define EXTRA_QV_UNMAPPED         6u   // a page not Device-mapped
++#define EXTRA_QV_HOST_ROLE        7u   // USB in the host role: the reader judges the xHCI
++#define EXTRA_QV_NO_ROLE          8u   // USB in no role
++#define EXTRA_QV_SOFT_RESET       9u   // USB DCTL.CSFTRST pending: nothing is touched
++
++typedef struct {
++  unsigned int reason, controller, a, b;
++} EXTRA_DMA_WHY;
++
++typedef struct {
++  unsigned int ufs, usb;              // EXTRA_QV_*
++  unsigned int ufs_pauses, usb_pauses;   // the pauses (about 100 us each) each wait took
++} EXTRA_QUIESCE_WHY;
++
++// Record the first gate that answered -1 (a later one never overwrites it); returns -1, the reader's answer.
++static inline int ExtraRamDmaWhy(EXTRA_DMA_WHY *Why, unsigned int Reason, unsigned int Controller, unsigned int A, unsigned int B) {
++  if (Why && Why->reason == EXTRA_WHY_KNOWN) { Why->reason = Reason; Why->controller = Controller; Why->a = A; Why->b = B; }
++  return -1;
++}
++
++static inline const char *ExtraRamWhyName(unsigned int Reason) {
++  switch (Reason) {
++  case EXTRA_WHY_KNOWN: return "known";
++  case EXTRA_WHY_STICKY: return "sticky";
++  case EXTRA_WHY_UNMAPPED: return "unmapped";
++  case EXTRA_WHY_CLOCK_PARTIAL: return "clock-partial";
++  case EXTRA_WHY_NO_ROLE: return "no-role";
++  case EXTRA_WHY_DEVICE_RUNNING: return "device-running";
++  case EXTRA_WHY_XHCI_CAPLENGTH: return "xhci-caplength";
++  case EXTRA_WHY_XHCI_RUNNING: return "xhci-running";
++  case EXTRA_WHY_UFS_MCQ: return "ufs-mcq";
++  case EXTRA_WHY_UFS_DOORBELL: return "ufs-doorbell";
++  case EXTRA_WHY_TABLE_FULL: return "table-full";
++  default: return "?";
++  }
++}
++
++static inline const char *ExtraRamCtrlName(unsigned int Controller) {
++  switch (Controller) {
++  case EXTRA_CTRL_NONE: return "none";
++  case EXTRA_CTRL_GCC_USB: return "gcc-usb";
++  case EXTRA_CTRL_DWC3: return "dwc3";
++  case EXTRA_CTRL_XHCI: return "xhci";
++  case EXTRA_CTRL_GCC_UFS: return "gcc-ufs";
++  case EXTRA_CTRL_UFS: return "ufs";
++  default: return "?";
++  }
++}
++
++static inline const char *ExtraRamQvName(unsigned int Verdict) {
++  switch (Verdict) {
++  case EXTRA_QV_NOT_RUN: return "not-run";
++  case EXTRA_QV_IDLE: return "idle";
++  case EXTRA_QV_HALTED: return "halted";
++  case EXTRA_QV_TIMEOUT: return "timeout";
++  case EXTRA_QV_UNPOWERED: return "unpowered";
++  case EXTRA_QV_CLOCK_PARTIAL: return "clock-partial";
++  case EXTRA_QV_UNMAPPED: return "unmapped";
++  case EXTRA_QV_HOST_ROLE: return "host-role";
++  case EXTRA_QV_NO_ROLE: return "no-role";
++  case EXTRA_QV_SOFT_RESET: return "soft-reset";
++  default: return "?";
++  }
++}
++
 +// The hand-off's stop of the two controllers, before the Final read. A fastboot RAM boot hands the device controller over
 +// still running (its gadget runs in UEFI and the ExitBootServices callback only cancels the timer), so the Final read could
 +// only answer unknown. The disk boot arrives with the gadget already stopped; this brings the RAM boot to the same state
@@ -1663,76 +1809,104 @@ index 0000000..c354310
 +#define EXTRA_QUIESCE_UFS_POLLS  5000u    // 0.5 s for the doorbells
 +
 +// 1: the device controller is halted as it reports, or there is none to halt (unpowered, no clock, the host role: the
-+// reader judges the xHCI). 0: it did not halt in time, cannot be read, or has a soft reset pending.
-+static inline int ExtraRamQuiesceUsb(int MayMap) {
-+  unsigned int Branches[5], Gdsc, Dctl, Count;
-+  if (!INHERITED_DMA_READABLE(EXTRA_GCC_USB_PAGE, MayMap)) { return 0; }
++// reader judges the xHCI). 0: it did not halt in time, cannot be read, or has a soft reset pending. Verdict (EXTRA_QV_*) and
++// Pauses, when not NULL, say which.
++static inline int ExtraRamQuiesceUsbWhy(int MayMap, unsigned int *Verdict, unsigned int *Pauses) {
++  unsigned int Branches[5], Gdsc, Dctl, Count, Unused;
++  if (!Verdict) { Verdict = &Unused; }
++  if (!Pauses) { Pauses = &Unused; }
++  *Pauses = 0;
++  if (!INHERITED_DMA_READABLE(EXTRA_GCC_USB_PAGE, MayMap)) { *Verdict = EXTRA_QV_UNMAPPED; return 0; }
 +  Gdsc = INHERITED_DMA_READ(EXTRA_GCC + 0x39004);
 +  for (unsigned int Index = 0; Index < 5; ++Index) { Branches[Index] = INHERITED_DMA_READ(EXTRA_GCC + ExtraRamUsbBranches[Index]); }
 +  switch (ExtraRamUsbPower(Gdsc, Branches)) {
-+  case EXTRA_STOPPED: return 1;
++  case EXTRA_STOPPED: *Verdict = EXTRA_QV_UNPOWERED; return 1;
 +  case EXTRA_RUNNING: break;
-+  default: return 0;
++  default: *Verdict = EXTRA_QV_CLOCK_PARTIAL; return 0;
 +  }
-+  if (!INHERITED_DMA_READABLE(EXTRA_DWC3_PAGE, MayMap)) { return 0; }
++  if (!INHERITED_DMA_READABLE(EXTRA_DWC3_PAGE, MayMap)) { *Verdict = EXTRA_QV_UNMAPPED; return 0; }
 +  switch (ExtraRamUsbRole(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x110), INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x118))) {
 +  case EXTRA_USB_DEVICE: break;
-+  case EXTRA_USB_HOST: return 1;
-+  default: return 0;
++  case EXTRA_USB_HOST: *Verdict = EXTRA_QV_HOST_ROLE; return 1;
++  default: *Verdict = EXTRA_QV_NO_ROLE; return 0;
 +  }
 +  Dctl = INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x704);
-+  if (ExtraRamUsbDeviceHalted(Dctl, INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x70c))) { return 1; }
-+  if (Dctl & 0x40000000u) { return 0; }                            // CSFTRST pending: nothing is touched
++  if (ExtraRamUsbDeviceHalted(Dctl, INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x70c))) { *Verdict = EXTRA_QV_IDLE; return 1; }
++  if (Dctl & 0x40000000u) { *Verdict = EXTRA_QV_SOFT_RESET; return 0; }   // CSFTRST pending: nothing is touched
 +  if (Dctl & EXTRA_BIT31) { INHERITED_DMA_WRITE(EXTRA_DWC3_PAGE + 0x704, Dctl & ~EXTRA_BIT31); }
 +  for (unsigned int Poll = 0; Poll < EXTRA_QUIESCE_USB_POLLS; ++Poll) {
 +    Count = INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x40c) & 0xfffcu;   // GEVNTCOUNT: take the events the halt waits for
 +    if (Count) { INHERITED_DMA_WRITE(EXTRA_DWC3_PAGE + 0x40c, Count); }
 +    if (ExtraRamUsbDeviceHalted(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x704), INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x70c))) {
++      *Verdict = EXTRA_QV_HALTED; *Pauses = Poll;
 +      return 1;
 +    }
 +    INHERITED_DMA_PAUSE();
 +  }
++  *Verdict = EXTRA_QV_TIMEOUT; *Pauses = EXTRA_QUIESCE_USB_POLLS;
 +  return 0;
 +}
 +
++static inline int ExtraRamQuiesceUsb(int MayMap) { return ExtraRamQuiesceUsbWhy(MayMap, 0, 0); }
++
 +// 1: the UFS host has no command in flight (both doorbells clear, and clear again on the re-check) or is not running its
-+// lists here. 0: a doorbell stayed set, or the host cannot be read.
-+static inline int ExtraRamQuiesceUfs(int MayMap) {
-+  if (!INHERITED_DMA_READABLE(EXTRA_GCC_UFS_PAGE, MayMap)) { return 0; }
++// lists here. 0: a doorbell stayed set, or the host cannot be read. Verdict and Pauses as for USB.
++static inline int ExtraRamQuiesceUfsWhy(int MayMap, unsigned int *Verdict, unsigned int *Pauses) {
++  unsigned int Unused;
++  if (!Verdict) { Verdict = &Unused; }
++  if (!Pauses) { Pauses = &Unused; }
++  *Pauses = 0;
++  if (!INHERITED_DMA_READABLE(EXTRA_GCC_UFS_PAGE, MayMap)) { *Verdict = EXTRA_QV_UNMAPPED; return 0; }
 +  switch (ExtraRamUfsPower(INHERITED_DMA_READ(EXTRA_GCC + 0x77004), INHERITED_DMA_READ(EXTRA_GCC + 0x77018),
 +                           INHERITED_DMA_READ(EXTRA_GCC + 0x77024))) {
-+  case EXTRA_STOPPED: return 1;
++  case EXTRA_STOPPED: *Verdict = EXTRA_QV_UNPOWERED; return 1;
 +  case EXTRA_RUNNING: break;
-+  default: return 0;
++  default: *Verdict = EXTRA_QV_CLOCK_PARTIAL; return 0;
 +  }
-+  if (!INHERITED_DMA_READABLE(EXTRA_UFS_HC, MayMap)) { return 0; }
++  if (!INHERITED_DMA_READABLE(EXTRA_UFS_HC, MayMap)) { *Verdict = EXTRA_QV_UNMAPPED; return 0; }
 +  for (unsigned int Poll = 0; Poll < EXTRA_QUIESCE_UFS_POLLS; ++Poll) {
 +    if (!INHERITED_DMA_READ(EXTRA_UFS_HC + 0x58) && !INHERITED_DMA_READ(EXTRA_UFS_HC + 0x78)) {
-+      if (!INHERITED_DMA_READ(EXTRA_UFS_HC + 0x58) && !INHERITED_DMA_READ(EXTRA_UFS_HC + 0x78)) { return 1; }
++      if (!INHERITED_DMA_READ(EXTRA_UFS_HC + 0x58) && !INHERITED_DMA_READ(EXTRA_UFS_HC + 0x78)) {
++        *Verdict = Poll ? EXTRA_QV_HALTED : EXTRA_QV_IDLE; *Pauses = Poll;
++        return 1;
++      }
 +    }
 +    INHERITED_DMA_PAUSE();
 +  }
++  *Verdict = EXTRA_QV_TIMEOUT; *Pauses = EXTRA_QUIESCE_UFS_POLLS;
 +  return 0;
 +}
 +
++static inline int ExtraRamQuiesceUfs(int MayMap) { return ExtraRamQuiesceUfsWhy(MayMap, 0, 0); }
++
 +// Both stops. 0: both controllers show their stop; -1: one did not (the Final read will say unknown). The UFS drain comes
-+// first and the Final read re-reads the doorbells after the USB halt, so a doorbell rung in between is seen there.
-+static inline int ExtraRamQuiesce(int MayMap) {
-+  int Ufs = ExtraRamQuiesceUfs(MayMap);
-+  int Usb = ExtraRamQuiesceUsb(MayMap);
++// first and the Final read re-reads the doorbells after the USB halt, so a doorbell rung in between is seen there. Why, when
++// not NULL, gets each controller's verdict and the pauses its wait took.
++static inline int ExtraRamQuiesceWhy(int MayMap, EXTRA_QUIESCE_WHY *Why) {
++  int Ufs = ExtraRamQuiesceUfsWhy(MayMap, Why ? &Why->ufs : 0, Why ? &Why->ufs_pauses : 0);
++  int Usb = ExtraRamQuiesceUsbWhy(MayMap, Why ? &Why->usb : 0, Why ? &Why->usb_pauses : 0);
 +  return (Ufs && Usb) ? 0 : -1;
 +}
++
++static inline int ExtraRamQuiesce(int MayMap) { return ExtraRamQuiesceWhy(MayMap, 0); }
 +
 +// Add the inherited DMA ranges to Dma (pairs base, bytes; Count so far). -1 = unknown: a gate or a block could not be
 +// read, a controller is powered with no readable state (some clock off, no role), or, in Final (the list published after
 +// ExitBootServices), a controller that shows no halt or a UFS host with commands in flight. Then no slab of the DXE heap
 +// is published. Each block is read only when the GCC says its GDSC is powered and its clocks are enabled, and only through
-+// a page the MMU maps as Device.
-+static inline int ExtraRamInheritedDma(MEMORY_PLAN_U64 *Dma, int Count, int MayMap, int Final) {
-+  unsigned int Branches[5], Gdsc, Cap, Caplength, Usbcmd, Usbsts;
-+  MEMORY_PLAN_U64 Bytes;
-+  if (Count < 0) { return Count; }
-+  if (!INHERITED_DMA_READABLE(EXTRA_GCC_USB_PAGE, MayMap) || !INHERITED_DMA_READABLE(EXTRA_GCC_UFS_PAGE, MayMap)) { return -1; }
++// a page the MMU maps as Device. Why, when not NULL, gets the first gate that answered -1 and the registers that decided it
++// (EXTRA_WHY_*, EXTRA_CTRL_*), or KNOWN; it changes no read and no answer.
++static inline int ExtraRamInheritedDmaWhy(MEMORY_PLAN_U64 *Dma, int Count, int MayMap, int Final, EXTRA_DMA_WHY *Why) {
++  unsigned int Branches[5], Gdsc, Cap, Caplength, Usbcmd, Usbsts, Gctl, Gsts, Dctl, Dsts, Axi, Ahb, Mcq, Utrldbr, Utmrldbr;
++  MEMORY_PLAN_U64 Bytes, Base;
++  if (Why) { Why->reason = EXTRA_WHY_KNOWN; Why->controller = EXTRA_CTRL_NONE; Why->a = Why->b = 0; }
++  if (Count < 0) { (void)ExtraRamDmaWhy(Why, EXTRA_WHY_STICKY, EXTRA_CTRL_NONE, (unsigned int)Count, 0); return Count; }
++  if (!INHERITED_DMA_READABLE(EXTRA_GCC_USB_PAGE, MayMap)) {
++    return ExtraRamDmaWhy(Why, EXTRA_WHY_UNMAPPED, EXTRA_CTRL_GCC_USB, (unsigned int)EXTRA_GCC_USB_PAGE, 0);
++  }
++  if (!INHERITED_DMA_READABLE(EXTRA_GCC_UFS_PAGE, MayMap)) {
++    return ExtraRamDmaWhy(Why, EXTRA_WHY_UNMAPPED, EXTRA_CTRL_GCC_UFS, (unsigned int)EXTRA_GCC_UFS_PAGE, 0);
++  }
 +
 +  // DWC3: the USB30 GDSC and its five branches decide whether the core answers at all.
 +  Gdsc = INHERITED_DMA_READ(EXTRA_GCC + 0x39004);
@@ -1742,56 +1916,121 @@ index 0000000..c354310
 +    break;
 +  case EXTRA_RUNNING:
 +    // The global registers answer in every role (GCTL 0xc110, GSTS 0xc118); the device and the xHCI registers only in theirs.
-+    if (!INHERITED_DMA_READABLE(EXTRA_DWC3_PAGE, MayMap)) { return -1; }
-+    switch (ExtraRamUsbRole(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x110), INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x118))) {
++    if (!INHERITED_DMA_READABLE(EXTRA_DWC3_PAGE, MayMap)) {
++      return ExtraRamDmaWhy(Why, EXTRA_WHY_UNMAPPED, EXTRA_CTRL_DWC3, (unsigned int)EXTRA_DWC3_PAGE, 0);
++    }
++    Gctl = INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x110); Gsts = INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x118);
++    switch (ExtraRamUsbRole(Gctl, Gsts)) {
 +    case EXTRA_USB_DEVICE:
 +      // DCTL 0xc704, DSTS 0xc70c. Final decides the published list; before ExitBootServices the event buffer is only
 +      // recorded (a firmware ExitBootServices callback may still stop the controller).
-+      if (Final && !ExtraRamUsbDeviceHalted(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x704), INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x70c))) {
-+        return -1;
++      if (Final) {
++        Dctl = INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x704); Dsts = INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x70c);
++        if (!ExtraRamUsbDeviceHalted(Dctl, Dsts)) { return ExtraRamDmaWhy(Why, EXTRA_WHY_DEVICE_RUNNING, EXTRA_CTRL_DWC3, Dctl, Dsts); }
 +      }
 +      break;
 +    case EXTRA_USB_HOST:
-+      if (!INHERITED_DMA_READABLE(EXTRA_XHCI_PAGE, MayMap)) { return -1; }
++      if (!INHERITED_DMA_READABLE(EXTRA_XHCI_PAGE, MayMap)) {
++        return ExtraRamDmaWhy(Why, EXTRA_WHY_UNMAPPED, EXTRA_CTRL_XHCI, (unsigned int)EXTRA_XHCI_PAGE, 0);
++      }
 +      Caplength = INHERITED_DMA_READ(EXTRA_XHCI_PAGE) & 0xffu;
-+      if (Caplength < 0x20u || (Caplength & 3u)) { return -1; }   // the xHCI's registers do not answer
++      if (Caplength < 0x20u || (Caplength & 3u)) {   // the xHCI's registers do not answer
++        return ExtraRamDmaWhy(Why, EXTRA_WHY_XHCI_CAPLENGTH, EXTRA_CTRL_XHCI, Caplength, 0);
++      }
 +      Usbcmd = INHERITED_DMA_READ(EXTRA_XHCI_PAGE + Caplength);
 +      Usbsts = INHERITED_DMA_READ(EXTRA_XHCI_PAGE + Caplength + 4);
-+      if (Final && !ExtraRamUsbXhciHalted(Caplength, Usbcmd, Usbsts)) { return -1; }
++      if (Final && !ExtraRamUsbXhciHalted(Caplength, Usbcmd, Usbsts)) {
++        return ExtraRamDmaWhy(Why, EXTRA_WHY_XHCI_RUNNING, EXTRA_CTRL_XHCI, Usbcmd, Usbsts);
++      }
 +      break;
-+    default:
-+      return -1;                    // no role, OTG, or CURMOD not the role's side
++    default:                        // no role, OTG, or CURMOD not the role's side
++      return ExtraRamDmaWhy(Why, EXTRA_WHY_NO_ROLE, EXTRA_CTRL_DWC3, Gctl, Gsts);
 +    }
 +    // The event buffer (GEVNTADR 0xc400), at least the page GEVNTSIZ (0xc408) counts: kept out of the VM.
 +    Bytes = mp_max((MEMORY_PLAN_U64)(INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x408) & 0xfffcu), (MEMORY_PLAN_U64)EXTRA_PAGE);
-+    Count = ExtraRamDmaAdd(Dma, Count, ((MEMORY_PLAN_U64)INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x404) << 32) |
-+                           INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x400), Bytes);
++    Base = ((MEMORY_PLAN_U64)INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x404) << 32) | INHERITED_DMA_READ(EXTRA_DWC3_PAGE + 0x400);
++    Count = ExtraRamDmaAdd(Dma, Count, Base, Bytes);
++    if (Count < 0) { (void)ExtraRamDmaWhy(Why, EXTRA_WHY_TABLE_FULL, EXTRA_CTRL_DWC3, (unsigned int)Base, (unsigned int)Bytes); }
 +    break;
 +  default:                          // powered with some clock off
-+    return -1;
++    {
++      unsigned int Enabled = 0;
++      for (unsigned int Index = 0; Index < 5; ++Index) { Enabled |= (Branches[Index] & 1u) << Index; }
++      return ExtraRamDmaWhy(Why, EXTRA_WHY_CLOCK_PARTIAL, EXTRA_CTRL_GCC_USB, Gdsc, Enabled);
++    }
 +  }
 +
 +  // UFS: the PHY GDSC and its AXI and AHB branches.
-+  switch (ExtraRamUfsPower(INHERITED_DMA_READ(EXTRA_GCC + 0x77004), INHERITED_DMA_READ(EXTRA_GCC + 0x77018),
-+                           INHERITED_DMA_READ(EXTRA_GCC + 0x77024))) {
++  Gdsc = INHERITED_DMA_READ(EXTRA_GCC + 0x77004); Axi = INHERITED_DMA_READ(EXTRA_GCC + 0x77018); Ahb = INHERITED_DMA_READ(EXTRA_GCC + 0x77024);
++  switch (ExtraRamUfsPower(Gdsc, Axi, Ahb)) {
 +  case EXTRA_STOPPED:
 +    break;
 +  case EXTRA_RUNNING:
-+    if (!INHERITED_DMA_READABLE(EXTRA_UFS_HC, MayMap)) { return -1; }
-+    Cap = INHERITED_DMA_READ(EXTRA_UFS_HC + 0x00);
-+    if ((Cap & 0x40000000u) && (INHERITED_DMA_READ(EXTRA_UFS_HC + 0x300) & 1u)) { return -1; }   // MCQ: the queues are not these lists
-+    if (Final && (INHERITED_DMA_READ(EXTRA_UFS_HC + 0x58) || INHERITED_DMA_READ(EXTRA_UFS_HC + 0x78))) {
-+      return -1;                    // doorbells: commands in flight
++    if (!INHERITED_DMA_READABLE(EXTRA_UFS_HC, MayMap)) {
++      return ExtraRamDmaWhy(Why, EXTRA_WHY_UNMAPPED, EXTRA_CTRL_UFS, (unsigned int)EXTRA_UFS_HC, 0);
 +    }
-+    Count = ExtraRamDmaAdd(Dma, Count, ((MEMORY_PLAN_U64)INHERITED_DMA_READ(EXTRA_UFS_HC + 0x54) << 32) | INHERITED_DMA_READ(EXTRA_UFS_HC + 0x50),
-+                           ((Cap & 0x1fu) + 1u) * 32u);
-+    Count = ExtraRamDmaAdd(Dma, Count, ((MEMORY_PLAN_U64)INHERITED_DMA_READ(EXTRA_UFS_HC + 0x74) << 32) | INHERITED_DMA_READ(EXTRA_UFS_HC + 0x70),
-+                           (((Cap >> 16) & 7u) + 1u) * 80u);
++    Cap = INHERITED_DMA_READ(EXTRA_UFS_HC + 0x00);
++    if (Cap & 0x40000000u) {        // MCQ: the queues are not these lists
++      Mcq = INHERITED_DMA_READ(EXTRA_UFS_HC + 0x300);
++      if (Mcq & 1u) { return ExtraRamDmaWhy(Why, EXTRA_WHY_UFS_MCQ, EXTRA_CTRL_UFS, Cap, Mcq); }
++    }
++    if (Final) {                    // doorbells: commands in flight
++      Utrldbr = INHERITED_DMA_READ(EXTRA_UFS_HC + 0x58);
++      Utmrldbr = Utrldbr ? 0u : INHERITED_DMA_READ(EXTRA_UFS_HC + 0x78);
++      if (Utrldbr || Utmrldbr) { return ExtraRamDmaWhy(Why, EXTRA_WHY_UFS_DOORBELL, EXTRA_CTRL_UFS, Utrldbr, Utmrldbr); }
++    }
++    Base = ((MEMORY_PLAN_U64)INHERITED_DMA_READ(EXTRA_UFS_HC + 0x54) << 32) | INHERITED_DMA_READ(EXTRA_UFS_HC + 0x50);
++    Bytes = ((Cap & 0x1fu) + 1u) * 32u;
++    Count = ExtraRamDmaAdd(Dma, Count, Base, Bytes);
++    if (Count < 0) { (void)ExtraRamDmaWhy(Why, EXTRA_WHY_TABLE_FULL, EXTRA_CTRL_UFS, (unsigned int)Base, (unsigned int)Bytes); }
++    Base = ((MEMORY_PLAN_U64)INHERITED_DMA_READ(EXTRA_UFS_HC + 0x74) << 32) | INHERITED_DMA_READ(EXTRA_UFS_HC + 0x70);
++    Bytes = (((Cap >> 16) & 7u) + 1u) * 80u;
++    Count = ExtraRamDmaAdd(Dma, Count, Base, Bytes);
++    if (Count < 0) { (void)ExtraRamDmaWhy(Why, EXTRA_WHY_TABLE_FULL, EXTRA_CTRL_UFS, (unsigned int)Base, (unsigned int)Bytes); }
 +    break;
 +  default:                          // the DMA path enabled, the registers not readable
-+    return -1;
++    return ExtraRamDmaWhy(Why, EXTRA_WHY_CLOCK_PARTIAL, EXTRA_CTRL_GCC_UFS, Gdsc, (Axi & 1u) | (Ahb & 1u) << 1);
 +  }
 +  return Count;
++}
++
++static inline int ExtraRamInheritedDma(MEMORY_PLAN_U64 *Dma, int Count, int MayMap, int Final) {
++  return ExtraRamInheritedDmaWhy(Dma, Count, MayMap, Final, 0);
++}
++
++// /chosen/piano-inherited-dma-why: EXTRA_WHY_WORDS little-endian u32, written by the hand-off after the Final read (DarwinBoot.c
++// MemoryPlanAdtWhy) when the ADT carries the zeroed placeholder of exactly this size; read by k27 0144's console line.
++//   [0] EXTRA_WHY_MAGIC ("WHY1"): the record was written (a zeroed placeholder = an FD that does not write it, or no L0 hand-off)
++//   [1] before ExitBootServices: reason << 24 | controller << 16 | count & 0xffff (0xffff = -1, unknown)
++//   [2] Final (after the stop):  reason << 24 | controller << 16 | count & 0xffff
++//   [3] the stop: UFS verdict << 24 | USB verdict << 16 | its answer & 0xffff (0 both stopped, 0xffff = -1)
++//   [4] the stop's waits: UFS pauses << 16 | USB pauses (about 100 us each; 5000 / 10000 = ran out)
++//   [5] Final's deciding register a, [6] Final's deciding register b (EXTRA_WHY_* above; 0 when KNOWN)
++//   [7] the PIL gates: ADSP verdict before ExitBootServices << 28 | ADSP state at the hand-off << 24 | its why << 16 |
++//       the before why << 8 | MemoryPlanFinalizePil's answer << 4 | plan pil_gate (MEMORY_PLAN_PIL_*: 1 mpss, 2 ADSP, 4 DMA, 8 adopted)
++#define EXTRA_WHY_WORDS   8u
++#define EXTRA_WHY_MAGIC   0x31594857u
++
++static inline unsigned int ExtraRamWhyRead(int Count, const EXTRA_DMA_WHY *Why) {
++  return (Why->reason & 0xffu) << 24 | (Why->controller & 0xffu) << 16 | ((unsigned int)Count & 0xffffu);
++}
++
++static inline void ExtraRamWhyEncode(unsigned int *Out, int Before, const EXTRA_DMA_WHY *BeforeWhy, int Final,
++                                     const EXTRA_DMA_WHY *FinalWhy, int Quiesce, const EXTRA_QUIESCE_WHY *Stop, unsigned int Pil) {
++  Out[0] = EXTRA_WHY_MAGIC;
++  Out[1] = ExtraRamWhyRead(Before, BeforeWhy);
++  Out[2] = ExtraRamWhyRead(Final, FinalWhy);
++  Out[3] = (Stop->ufs & 0xffu) << 24 | (Stop->usb & 0xffu) << 16 | ((unsigned int)Quiesce & 0xffffu);
++  Out[4] = (Stop->ufs_pauses & 0xffffu) << 16 | (Stop->usb_pauses & 0xffffu);
++  Out[5] = FinalWhy->a;
++  Out[6] = FinalWhy->b;
++  Out[7] = Pil;
++}
++
++static inline unsigned int ExtraRamWhyPil(unsigned int AdspBefore, unsigned int AdspFinal, unsigned int AdspFinalWhy,
++                                          unsigned int AdspBeforeWhy, int Finalized, unsigned int PilGate) {
++  return (AdspBefore & 0xfu) << 28 | (AdspFinal & 0xfu) << 24 | (AdspFinalWhy & 0xffu) << 16 | (AdspBeforeWhy & 0xffu) << 8 |
++         ((unsigned int)Finalized & 0xfu) << 4 | (PilGate & 0xfu);
 +}
 +
 +#endif
@@ -3338,6 +3577,260 @@ index e67f623..e69de29 100644
 -  puts("PASS: extra-ram region1 clipping, region0 map decisions, stage-3 post-ExitBootServices records and mixed-bank ADT records");
 -  return 0;
 -}
+diff --git a/Test/inherited-dma-why.c b/Test/inherited-dma-why.c
+new file mode 100644
+index 0000000..b1488e6
+--- /dev/null
++++ b/Test/inherited-dma-why.c
+@@ -0,0 +1,248 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// The inherited-DMA diagnostic record (InheritedDma.h: ExtraRamInheritedDmaWhy, ExtraRamQuiesceWhy, ExtraRamWhyEncode), on the
++// fixture of Test/inherited-dma.c: every gate that answers -1 names itself (reason, controller, the deciding registers), the
++// stop names each controller's verdict and the pauses it took, and the published words have the layout k27 0144 decodes. The
++// record decides nothing: with and without it the reader and the stop make the same reads, writes and pauses and answer the
++// same, on every state below.
++#define main inherited_dma_scenarios
++#include "inherited-dma.c"
++#undef main
++
++static int g_checks;
++
++// The reader twice on the current registers, without and with the record: same answer, same reads, same list.
++static int why_read(int count, int may_map, int final, EXTRA_DMA_WHY *why) {
++  unsigned long long plain[2 * MEMORY_PLAN_MAX_DMA];
++  unsigned int reads = g_reads, plain_reads;
++  memset(plain, 0, sizeof(plain)); memset(g_dma, 0, sizeof(g_dma));
++  for (int i = 0; i < count; ++i) { plain[2 * i] = g_dma[2 * i] = 0x1000000ull * (unsigned)(i + 1); plain[2 * i + 1] = g_dma[2 * i + 1] = 0x1000u; }
++  int a = ExtraRamInheritedDma(plain, count, may_map, final);
++  plain_reads = g_reads - reads; reads = g_reads;
++  memset(why, 0xa5, sizeof(*why));
++  int b = ExtraRamInheritedDmaWhy(g_dma, count, may_map, final, why);
++  assert(a == b && plain_reads == g_reads - reads && memcmp(plain, g_dma, sizeof(plain)) == 0);
++  assert((b >= 0) == (why->reason == EXTRA_WHY_KNOWN));
++  ++g_checks;
++  return b;
++}
++
++static void expect(int count, int may_map, int final, unsigned int reason, unsigned int controller, unsigned int a, unsigned int b) {
++  EXTRA_DMA_WHY why;
++  int got = why_read(count, may_map, final, &why);
++  if (got != -1 || why.reason != reason || why.controller != controller || why.a != a || why.b != b) {
++    fprintf(stderr, "got %d reason %u (%s) controller %u (%s) a %#x b %#x; want reason %u controller %u a %#x b %#x\n", got,
++            why.reason, ExtraRamWhyName(why.reason), why.controller, ExtraRamCtrlName(why.controller), why.a, why.b, reason,
++            controller, a, b);
++    abort();
++  }
++}
++
++static void reader_known(void) {
++  EXTRA_DMA_WHY why;
++  unit_state(); assert(why_read(0, PUBLISHED, &why) == 3 && why.reason == EXTRA_WHY_KNOWN && why.controller == EXTRA_CTRL_NONE);
++  assert(why.a == 0 && why.b == 0);
++  unit_state(); dev(RUNNING); assert(why_read(0, BEFORE_EBS, &why) == 3 && why.reason == EXTRA_WHY_KNOWN);   // recorded only
++  host_state(0, 1, 0x40u); assert(why_read(0, PUBLISHED, &why) == 2 && why.reason == EXTRA_WHY_KNOWN);
++  unit_state(); put(GDSC_USB, 0x0222f800u); put(GDSC_UFS, 0x02000010u); assert(why_read(0, PUBLISHED, &why) == 0 && why.reason == 0);
++}
++
++static void reader_sticky(void) {
++  EXTRA_DMA_WHY why;
++  unit_state(); g_reads = 0;
++  assert(ExtraRamInheritedDmaWhy(g_dma, -1, 0, 1, &why) == -1 && g_reads == 0);
++  assert(why.reason == EXTRA_WHY_STICKY && why.controller == EXTRA_CTRL_NONE && why.a == 0xffffffffu && why.b == 0);
++  ++g_checks;
++}
++
++static void reader_unmapped(void) {
++  unit_state(); g_unreadable = EXTRA_GCC_USB_PAGE; expect(0, BEFORE_EBS, EXTRA_WHY_UNMAPPED, EXTRA_CTRL_GCC_USB, 0x00139000u, 0);
++  unit_state(); g_unreadable = EXTRA_GCC_UFS_PAGE; expect(0, PUBLISHED, EXTRA_WHY_UNMAPPED, EXTRA_CTRL_GCC_UFS, 0x00177000u, 0);
++  unit_state(); g_unreadable = EXTRA_DWC3_PAGE; expect(0, PUBLISHED, EXTRA_WHY_UNMAPPED, EXTRA_CTRL_DWC3, 0x0a60c000u, 0);
++  host_state(0, 1, 0x40u); g_unreadable = EXTRA_XHCI_PAGE; expect(0, PUBLISHED, EXTRA_WHY_UNMAPPED, EXTRA_CTRL_XHCI, 0x0a600000u, 0);
++  unit_state(); g_unreadable = EXTRA_UFS_HC; expect(0, PUBLISHED, EXTRA_WHY_UNMAPPED, EXTRA_CTRL_UFS, 0x01d84000u, 0);
++}
++
++static void reader_clock_partial(void) {
++  unit_state(); put(EXTRA_GCC + kBranch[0], OFF); expect(0, BEFORE_EBS, EXTRA_WHY_CLOCK_PARTIAL, EXTRA_CTRL_GCC_USB, 0xfa22f800u, 0x1eu);
++  unit_state(); for (unsigned int i = 1; i < 5; ++i) { put(EXTRA_GCC + kBranch[i], OFF); }
++  expect(0, PUBLISHED, EXTRA_WHY_CLOCK_PARTIAL, EXTRA_CTRL_GCC_USB, 0xfa22f800u, 0x01u);
++  unit_state(); put(AHB_UFS, OFF); expect(0, PUBLISHED, EXTRA_WHY_CLOCK_PARTIAL, EXTRA_CTRL_GCC_UFS, 0x82000010u, 0x1u);
++}
++
++static void reader_no_role(void) {
++  unit_state(); put(GCTL, 0x00103005u); expect(0, PUBLISHED, EXTRA_WHY_NO_ROLE, EXTRA_CTRL_DWC3, 0x00103005u, 0);
++  unit_state(); put(GCTL, 0x00102005u); put(GSTS, 1u); expect(0, BEFORE_EBS, EXTRA_WHY_NO_ROLE, EXTRA_CTRL_DWC3, 0x00102005u, 1u);
++}
++
++// The gate the 2026-12-09 pad1 boot most likely hit: the device controller not halted at the Final read. RUN_STOP set, a stop
++// only requested (DEVCTRLHLT clear), a soft reset pending: DCTL and DSTS are the record's two words.
++static void reader_device_running(void) {
++  unit_state(); dev(RUNNING); expect(0, PUBLISHED, EXTRA_WHY_DEVICE_RUNNING, EXTRA_CTRL_DWC3, 0x90f00000u, 0x00934554u);
++  unit_state(); dev(REQUESTED); expect(0, PUBLISHED, EXTRA_WHY_DEVICE_RUNNING, EXTRA_CTRL_DWC3, 0x10f00000u, 0x00934554u);
++  unit_state(); dev(0x50f00000u, 0x00d34554u); expect(0, PUBLISHED, EXTRA_WHY_DEVICE_RUNNING, EXTRA_CTRL_DWC3, 0x50f00000u, 0x00d34554u);
++}
++
++static void reader_xhci(void) {
++  host_state(0, 1, 0x13u); expect(0, BEFORE_EBS, EXTRA_WHY_XHCI_CAPLENGTH, EXTRA_CTRL_XHCI, 0x13u, 0);
++  host_state(1, 0, 0x40u); expect(0, PUBLISHED, EXTRA_WHY_XHCI_RUNNING, EXTRA_CTRL_XHCI, 1u, 0);
++  host_state(0, 0, 0x40u); expect(0, PUBLISHED, EXTRA_WHY_XHCI_RUNNING, EXTRA_CTRL_XHCI, 0, 0);
++}
++
++static void reader_ufs(void) {
++  unit_state(); put(EXTRA_UFS_HC + 0x00, 0x4007000fu); put(EXTRA_UFS_HC + 0x300, 1u);
++  expect(0, BEFORE_EBS, EXTRA_WHY_UFS_MCQ, EXTRA_CTRL_UFS, 0x4007000fu, 1u);
++  unit_state(); put(EXTRA_UFS_HC + 0x58, 0x3u); expect(0, PUBLISHED, EXTRA_WHY_UFS_DOORBELL, EXTRA_CTRL_UFS, 0x3u, 0);   // 0x78 not read
++  unit_state(); put(EXTRA_UFS_HC + 0x78, 0x2u); expect(0, PUBLISHED, EXTRA_WHY_UFS_DOORBELL, EXTRA_CTRL_UFS, 0, 0x2u);
++}
++
++// The table holds MEMORY_PLAN_MAX_DMA pairs: the pair that does not fit names itself, and it stays the reason when a later gate
++// also answers -1 (the first gate wins).
++static void reader_table_full(void) {
++  unit_state(); expect(8, BEFORE_EBS, EXTRA_WHY_TABLE_FULL, EXTRA_CTRL_DWC3, 0xd359f000u, 0x1000u);
++  unit_state(); expect(7, BEFORE_EBS, EXTRA_WHY_TABLE_FULL, EXTRA_CTRL_UFS, 0xd3000000u, 16u * 32u);
++  unit_state(); put(EXTRA_UFS_HC + 0x58, 1u); expect(8, PUBLISHED, EXTRA_WHY_TABLE_FULL, EXTRA_CTRL_DWC3, 0xd359f000u, 0x1000u);
++}
++
++// The stop twice on the same state, without and with the record: same answer, reads, writes and pauses; then its verdicts.
++static void stop(int want, unsigned int ufs, unsigned int usb, unsigned int ufs_pauses, unsigned int usb_pauses,
++                 void (*state)(void)) {
++  EXTRA_QUIESCE_WHY why;
++  state();
++  int a = ExtraRamQuiesce(0);
++  unsigned int reads = g_reads, writes = g_writes, pauses = g_pauses;
++  state();
++  memset(&why, 0xa5, sizeof(why));
++  int b = ExtraRamQuiesceWhy(0, &why);
++  assert(a == b && reads == g_reads && writes == g_writes && pauses == g_pauses);
++  if (b != want || why.ufs != ufs || why.usb != usb || why.ufs_pauses != ufs_pauses || why.usb_pauses != usb_pauses) {
++    fprintf(stderr, "stop %d ufs %s (%u) usb %s (%u); want %d ufs %s (%u) usb %s (%u)\n", b, ExtraRamQvName(why.ufs), why.ufs_pauses,
++            ExtraRamQvName(why.usb), why.usb_pauses, want, ExtraRamQvName(ufs), ufs_pauses, ExtraRamQvName(usb), usb_pauses);
++    abort();
++  }
++  assert(why.ufs_pauses + why.usb_pauses == g_pauses);
++  ++g_checks;
++}
++
++static void s_idle(void) { unit_state(); }
++static void s_usb_halts(void) { unit_state(); dev(RUNNING); put(GEVNTADR + 0xc, 24u); g_halt_after = 3; }
++static void s_usb_timeout(void) { unit_state(); dev(RUNNING); g_halt_after = -1; }
++static void s_usb_requested(void) { unit_state(); dev(REQUESTED); g_halting = 1; g_halt_count = 2; }
++static void s_usb_soft_reset(void) { unit_state(); put(DCTL, 0xd0f00000u); put(DSTS, 0x00934554u); }
++static void s_usb_collapsed(void) { unit_state(); put(GDSC_USB, 0x0222f800u); }
++static void s_usb_no_clock(void) { unit_state(); for (unsigned int i = 0; i < 5; ++i) { put(EXTRA_GCC + kBranch[i], OFF); } }
++static void s_usb_partial(void) { unit_state(); put(EXTRA_GCC + kBranch[0], OFF); dev(RUNNING); }
++static void s_usb_host(void) { host_state(1, 0, 0x40u); }
++static void s_usb_no_role(void) { unit_state(); put(GCTL, 0x00103005u); dev(RUNNING); }
++static void s_usb_unmapped(void) { unit_state(); g_unreadable = EXTRA_DWC3_PAGE; dev(RUNNING); }
++static void s_usb_gcc_unmapped(void) { unit_state(); g_unreadable = EXTRA_GCC_USB_PAGE; }
++static void s_ufs_drains(void) { static const unsigned int v[] = { 1u, 1u, 0u }; unit_state(); seq(DB_TR, 3, v); }
++static void s_ufs_stuck(void) { static const unsigned int v[] = { 1u }; unit_state(); seq(DB_TM, 1, v); }
++static void s_ufs_collapsed(void) { static const unsigned int v[] = { 1u }; unit_state(); put(GDSC_UFS, 0x02000010u); seq(DB_TR, 1, v); }
++static void s_ufs_axi_off(void) { unit_state(); put(AXI_UFS, OFF); }
++static void s_ufs_partial(void) { unit_state(); put(AHB_UFS, OFF); }
++static void s_ufs_unmapped(void) { unit_state(); g_unreadable = EXTRA_UFS_HC; }
++static void s_ufs_gcc_unmapped(void) { unit_state(); g_unreadable = EXTRA_GCC_UFS_PAGE; }
++// The RAM boot's worst case in one: a doorbell stuck and a halt never reported; both waits run out.
++static void s_both_timeout(void) { static const unsigned int v[] = { 1u }; unit_state(); seq(DB_TR, 1, v); dev(RUNNING); g_halt_after = -1; }
++
++static void quiesce_verdicts(void) {
++  stop(0, EXTRA_QV_IDLE, EXTRA_QV_IDLE, 0, 0, s_idle);
++  stop(0, EXTRA_QV_IDLE, EXTRA_QV_HALTED, 0, 4, s_usb_halts);
++  stop(-1, EXTRA_QV_IDLE, EXTRA_QV_TIMEOUT, 0, EXTRA_QUIESCE_USB_POLLS, s_usb_timeout);
++  stop(0, EXTRA_QV_IDLE, EXTRA_QV_HALTED, 0, 3, s_usb_requested);
++  stop(-1, EXTRA_QV_IDLE, EXTRA_QV_SOFT_RESET, 0, 0, s_usb_soft_reset);
++  stop(0, EXTRA_QV_IDLE, EXTRA_QV_UNPOWERED, 0, 0, s_usb_collapsed);
++  stop(0, EXTRA_QV_IDLE, EXTRA_QV_UNPOWERED, 0, 0, s_usb_no_clock);
++  stop(-1, EXTRA_QV_IDLE, EXTRA_QV_CLOCK_PARTIAL, 0, 0, s_usb_partial);
++  stop(0, EXTRA_QV_IDLE, EXTRA_QV_HOST_ROLE, 0, 0, s_usb_host);
++  stop(-1, EXTRA_QV_IDLE, EXTRA_QV_NO_ROLE, 0, 0, s_usb_no_role);
++  stop(-1, EXTRA_QV_IDLE, EXTRA_QV_UNMAPPED, 0, 0, s_usb_unmapped);
++  stop(-1, EXTRA_QV_IDLE, EXTRA_QV_UNMAPPED, 0, 0, s_usb_gcc_unmapped);
++  stop(0, EXTRA_QV_HALTED, EXTRA_QV_IDLE, 2, 0, s_ufs_drains);
++  stop(-1, EXTRA_QV_TIMEOUT, EXTRA_QV_IDLE, EXTRA_QUIESCE_UFS_POLLS, 0, s_ufs_stuck);
++  stop(0, EXTRA_QV_UNPOWERED, EXTRA_QV_IDLE, 0, 0, s_ufs_collapsed);
++  stop(0, EXTRA_QV_UNPOWERED, EXTRA_QV_IDLE, 0, 0, s_ufs_axi_off);
++  stop(-1, EXTRA_QV_CLOCK_PARTIAL, EXTRA_QV_IDLE, 0, 0, s_ufs_partial);
++  stop(-1, EXTRA_QV_UNMAPPED, EXTRA_QV_IDLE, 0, 0, s_ufs_unmapped);
++  stop(-1, EXTRA_QV_UNMAPPED, EXTRA_QV_IDLE, 0, 0, s_ufs_gcc_unmapped);
++  stop(-1, EXTRA_QV_TIMEOUT, EXTRA_QV_TIMEOUT, EXTRA_QUIESCE_UFS_POLLS, EXTRA_QUIESCE_USB_POLLS, s_both_timeout);
++}
++
++// The codes are an interface (k27 0144 decodes them by number and prints these names): pinned here, by number.
++static void codes_and_names(void) {
++  static const char *const why[] = { "known", "sticky", "unmapped", "clock-partial", "no-role", "device-running", "xhci-caplength",
++                                     "xhci-running", "ufs-mcq", "ufs-doorbell", "table-full" };
++  static const char *const ctrl[] = { "none", "gcc-usb", "dwc3", "xhci", "gcc-ufs", "ufs" };
++  static const char *const qv[] = { "not-run", "idle", "halted", "timeout", "unpowered", "clock-partial", "unmapped", "host-role",
++                                    "no-role", "soft-reset" };
++  for (unsigned int i = 0; i < sizeof(why) / sizeof(why[0]); ++i) { assert(strcmp(ExtraRamWhyName(i), why[i]) == 0); }
++  for (unsigned int i = 0; i < sizeof(ctrl) / sizeof(ctrl[0]); ++i) { assert(strcmp(ExtraRamCtrlName(i), ctrl[i]) == 0); }
++  for (unsigned int i = 0; i < sizeof(qv) / sizeof(qv[0]); ++i) { assert(strcmp(ExtraRamQvName(i), qv[i]) == 0); }
++  assert(!strcmp(ExtraRamWhyName(11), "?") && !strcmp(ExtraRamCtrlName(6), "?") && !strcmp(ExtraRamQvName(10), "?"));
++  assert(EXTRA_WHY_KNOWN == 0 && EXTRA_WHY_STICKY == 1 && EXTRA_WHY_UNMAPPED == 2 && EXTRA_WHY_CLOCK_PARTIAL == 3);
++  assert(EXTRA_WHY_NO_ROLE == 4 && EXTRA_WHY_DEVICE_RUNNING == 5 && EXTRA_WHY_XHCI_CAPLENGTH == 6 && EXTRA_WHY_XHCI_RUNNING == 7);
++  assert(EXTRA_WHY_UFS_MCQ == 8 && EXTRA_WHY_UFS_DOORBELL == 9 && EXTRA_WHY_TABLE_FULL == 10);
++  assert(EXTRA_CTRL_GCC_USB == 1 && EXTRA_CTRL_DWC3 == 2 && EXTRA_CTRL_XHCI == 3 && EXTRA_CTRL_GCC_UFS == 4 && EXTRA_CTRL_UFS == 5);
++  assert(EXTRA_QV_IDLE == 1 && EXTRA_QV_HALTED == 2 && EXTRA_QV_TIMEOUT == 3 && EXTRA_QV_UNPOWERED == 4 && EXTRA_QV_CLOCK_PARTIAL == 5);
++  assert(EXTRA_QV_UNMAPPED == 6 && EXTRA_QV_HOST_ROLE == 7 && EXTRA_QV_NO_ROLE == 8 && EXTRA_QV_SOFT_RESET == 9);
++  ++g_checks;
++}
++
++// The published words, end to end on the fixture: the RAM boot whose halt never shows (the pad1 2026-12-09 hypothesis) and the
++// disk boot (everything stopped, three ranges known).
++static void encoded_words(void) {
++  EXTRA_DMA_WHY before, final;
++  EXTRA_QUIESCE_WHY q;
++  unsigned int w[EXTRA_WHY_WORDS];
++  unit_state(); dev(RUNNING); g_halt_after = -1;
++  int n0 = ExtraRamInheritedDmaWhy(g_dma, 0, 1, 0, &before);
++  int qs = ExtraRamQuiesceWhy(0, &q);
++  int n1 = ExtraRamInheritedDmaWhy(g_dma, n0, 0, 1, &final);
++  ExtraRamWhyEncode(w, n0, &before, n1, &final, qs, &q, ExtraRamWhyPil(MEMORY_PLAN_ADSP_STOPPED, MEMORY_PLAN_ADSP_STOPPED, 0, 0, 1, 3u));
++  const unsigned int want[EXTRA_WHY_WORDS] = { 0x31594857u, 0x00000003u, 0x0502ffffu, 0x0103ffffu, 0x00002710u, 0x10f00000u,
++                                               0x00934554u, 0x00000013u };
++  for (unsigned int i = 0; i < EXTRA_WHY_WORDS; ++i) {
++    if (w[i] != want[i]) { fprintf(stderr, "word %u %#010x want %#010x\n", i, w[i], want[i]); abort(); }
++  }
++  assert(memcmp(w, "WHY1", 4) == 0);   // little-endian: the magic reads "WHY1" in the ADT bytes
++  unit_state();
++  n0 = ExtraRamInheritedDmaWhy(g_dma, 0, 1, 0, &before);
++  qs = ExtraRamQuiesceWhy(0, &q);
++  n1 = ExtraRamInheritedDmaWhy(g_dma, n0, 0, 1, &final);
++  ExtraRamWhyEncode(w, n0, &before, n1, &final, qs, &q,
++                    ExtraRamWhyPil(MEMORY_PLAN_ADSP_STOPPED, MEMORY_PLAN_ADSP_STOPPED, 0, 0, 1, 0xfu));
++  const unsigned int disk[EXTRA_WHY_WORDS] = { 0x31594857u, 0x00000003u, 0x00000003u, 0x01010000u, 0, 0, 0, 0x0000001fu };
++  assert(memcmp(w, disk, sizeof(disk)) == 0);
++  // the before read unknown (a page MayMap could not map): the Final read is sticky, its words say so
++  unit_state(); g_unreadable = EXTRA_DWC3_PAGE;
++  n0 = ExtraRamInheritedDmaWhy(g_dma, 0, 1, 0, &before);
++  g_unreadable = 0;
++  qs = ExtraRamQuiesceWhy(0, &q);
++  n1 = ExtraRamInheritedDmaWhy(g_dma, n0, 0, 1, &final);
++  ExtraRamWhyEncode(w, n0, &before, n1, &final, qs, &q,
++                    ExtraRamWhyPil(MEMORY_PLAN_ADSP_UNKNOWN, MEMORY_PLAN_ADSP_RUNNING, 6u, 9u, 1, 1u));
++  const unsigned int sticky[EXTRA_WHY_WORDS] = { 0x31594857u, 0x0202ffffu, 0x0100ffffu, 0x01010000u, 0, 0xffffffffu, 0, 0x21060911u };
++  assert(memcmp(w, sticky, sizeof(sticky)) == 0);
++  // every field masked to its width
++  EXTRA_DMA_WHY wide = { 0x1ffu, 0x1ffu, 1u, 2u };
++  EXTRA_QUIESCE_WHY qw = { 0x1ffu, 0x1ffu, 0x1ffffu, 0x1ffffu };
++  ExtraRamWhyEncode(w, 0x12345, &wide, -1, &wide, 7, &qw, ExtraRamWhyPil(0x1fu, 0x1fu, 0x1ffu, 0x1ffu, 0x1f, 0x1fu));
++  assert(w[1] == 0xffff2345u && w[2] == 0xffffffffu && w[3] == 0xffff0007u && w[4] == 0xffffffffu && w[7] == 0xffffffffu);
++  g_checks += 4;
++}
++
++int main(void) {
++  static const struct { const char *name; void (*run)(void); } cases[] = {
++    SCENARIO(reader_known), SCENARIO(reader_sticky), SCENARIO(reader_unmapped), SCENARIO(reader_clock_partial),
++    SCENARIO(reader_no_role), SCENARIO(reader_device_running), SCENARIO(reader_xhci), SCENARIO(reader_ufs),
++    SCENARIO(reader_table_full), SCENARIO(quiesce_verdicts), SCENARIO(codes_and_names), SCENARIO(encoded_words),
++  };
++  for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
++    cases[i].run();
++    printf("PASS: why %s\n", cases[i].name);
++  }
++  // The scenarios of inherited-dma.c, unchanged, through the same header (the old names are the *Why functions with no record).
++  if (inherited_dma_scenarios(1, (char *[]){ "inherited-dma-why", 0 }) != 0) { return 1; }
++  printf("PASS: inherited-DMA record: %d checks; every -1 gate and every stop verdict names itself, the reads unchanged\n", g_checks);
++  return 0;
++}
 diff --git a/Test/inherited-dma.c b/Test/inherited-dma.c
 new file mode 100644
 index 0000000..c7a6aac
@@ -4165,10 +4658,10 @@ index bb21e23..d98c348 100644
  #include <stddef.h>
 diff --git a/Test/test-memory-plan-adt.py b/Test/test-memory-plan-adt.py
 new file mode 100644
-index 0000000..3db7861
+index 0000000..af84f80
 --- /dev/null
 +++ b/Test/test-memory-plan-adt.py
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,148 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +"""Compile production AdtNode + MemoryPlanAdtValidate and test universal/old ADT classification."""
@@ -4211,6 +4704,15 @@ index 0000000..3db7861
 +  if (!AdtNode(p, n, &off, 0, 3, &r, &t, &a, &pol, &w, &kp, &m) || off != n) { return -2; }
 +  if (!m.Present) { return -1; }
 +  return MemoryPlanAdtValidate(p, &m) ? 1 : 0;
++}
++long long why(const UINT8 *p, UINTN n) {
++  UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN;
++  UINT64 w = 0; BOOLEAN kp = 0; MEMORY_ADT_OFFSETS m;
++  MemoryAdtOffsetsInit(&m);
++  if (!AdtNode(p, n, &off, 0, 3, &r, &t, &a, &pol, &w, &kp, &m) || off != n) { return -3; }
++  if (m.Why == MAX_UINTN) { return -1; }
++  if (m.Why == MEMORY_ADT_WHY_NONE) { return -2; }
++  return (long long)m.Why;
 +}
 +'''
 +
@@ -4256,6 +4758,11 @@ index 0000000..3db7861
 +
 +    def check(blob):
 +        return lib.check(ctypes.create_string_buffer(bytes(blob)), len(blob))
++    lib.why.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
++    lib.why.restype = ctypes.c_longlong
++
++    def why(blob):
++        return lib.why(ctypes.create_string_buffer(bytes(blob)), len(blob))
 +
 +    universal = tree(chosen(PLACEHOLDERS))
 +    assert check(universal) == 1
@@ -4274,6 +4781,21 @@ index 0000000..3db7861
 +    dirty = bytearray(tree(chosen(PLACEHOLDERS + [dma])))
 +    dirty[dirty.index(b'piano-inherited-dma\0') + 36] = 1
 +    assert check(dirty) == 0
++    # /chosen/piano-inherited-dma-why (the diagnostic record, 32 bytes): optional and never a refusal. Taken once at its exact
++    # size, in /chosen only; a wrong size or a second one is ignored (not written); its content is never validated.
++    rec = prop('piano-inherited-dma-why', bytes(32))
++    full = tree(chosen(PLACEHOLDERS + [dma, rec]))
++    assert check(full) == 1 and why(full) == full.index(b'piano-inherited-dma-why\0') + 36
++    assert why(tree(chosen(PLACEHOLDERS + [dma]))) == -1
++    assert check(tree(chosen([rec]))) == -1                       # alone it is still an old ADT: L2
++    for odd in ([prop('piano-inherited-dma-why', bytes(16))], [prop('piano-inherited-dma-why', bytes(36))], [rec, rec]):
++        assert check(tree(chosen(PLACEHOLDERS + [dma] + odd))) == 1 and why(tree(chosen(PLACEHOLDERS + [dma] + odd))) == -2
++    stale = bytearray(full)
++    stale[stale.index(b'piano-inherited-dma-why\0') + 36] = 0x57
++    assert check(stale) == 1
++    elsewhere = node([prop('name', b'device-tree\0')], [chosen(PLACEHOLDERS + [dma]), node([prop('name', b'cpus\0'), rec]),
++                     node([prop('name', b'pram\0'), prop('reg', struct.pack('<QQ', 0xbffe00000, 0x100000))])])
++    assert check(elsewhere) == 1 and why(elsewhere) == -1
 +    nonzero = bytearray(universal)
 +    at = nonzero.index(b'darwinboot-memory-outside\0') + 36
 +    nonzero[at] = 1
