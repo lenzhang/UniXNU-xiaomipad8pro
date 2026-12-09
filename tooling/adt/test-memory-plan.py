@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """MemoryPlan host fixtures: measured 16g, inferred 24/12/8g and adversarial FDT/EFI maps."""
+import importlib.util
 import struct
 import sys
 import unittest
@@ -7,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ram_profiles
-from memory_plan import (MemoryPlan, ranges, TAKEN_AS_BUILT, TAKEN_AS_L1, TAKEN_NOT, OUT_OF_RESOURCES,
+from memory_plan import (MemoryPlan, Plan, Range, ranges, TAKEN_AS_BUILT, TAKEN_AS_L1, TAKEN_NOT, OUT_OF_RESOURCES,
                          PIL_MPSS, PIL_ADSP, PIL_DMA, PIL_ADOPTED, ADSP_STOPPED, ADSP_RUNNING, ADSP_UNKNOWN)
 
 MiB = 1 << 20
@@ -565,6 +566,178 @@ class MemoryPlanTakeFixtures(unittest.TestCase):
         self.assertEqual((outcome, held, refused, status), (TAKEN_NOT, 0, 0, OUT_OF_RESOURCES))
         self.assertEqual(calls, [('take', 0x880000000, 4 * GiB - 4 * MiB)])           # the run, clipped to its window
         self.assertEqual((p.level, p.reason, p.high_count, p.window_size), (255, 8, 0, 0))
+
+
+HELD_NONE, HELD_MIXED, HELD_RUNTIME = 0xff, 0xfe, 0x80
+BANK0 = (0x80000000, 2 * GiB)
+PIL_ROW = (PIL_MODEM[0], 0xa3500000 - PIL_MODEM[0], 0)            # the FD's reserved PIL row as the final map shows it
+
+
+class HeldListFixtures(unittest.TestCase):
+    """The held list DarwinBoot 0006 publishes in /chosen/darwinboot-memory-held (STATUS-20261210 E4): the DRAM below
+    4 GiB less the adopted outside runs, as maximal runs, each with the type the FINAL EFI map showed over it. A boot
+    printed its adopted runs and its kept DMA pairs only; the rest of the low bank had to be derived on a host. The type
+    is the map's answer, never an inference: one EFI type, the runtime bit, MIXED where the map says more than one thing
+    or describes a run only partly, NONE where it has no descriptor over the run."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mp = MemoryPlan()
+
+    def plan(self):
+        """The 16g fixture's DT with its disabled mpss node: the modem span and the pil-tail are low candidates."""
+        banks, grants = sku('16g')
+        return self.mp.build(Fdt().build(banks, grants, HELD, nodes=[('mpss@8ba00000', MPSS[0], MPSS[1], 'disabled')]),
+                             FDT_PA, conventional(banks), 120 * MiB)
+
+    @staticmethod
+    def final(low):
+        """A final map: the high banks conventional, `low` in the low bank; nothing else there is described."""
+        return [(base, size, 7) for base, size in sku('16g')[0] if base >= (1 << 32)] + list(low)
+
+    @staticmethod
+    def adopted_plan(banks, outside):
+        """An L0 plan with these banks and adopted runs, as a finalize leaves it (level, banks, outside; nothing else)."""
+        plan = Plan()
+        plan.level = 0
+        plan.bank_count = len(banks)
+        for index, (base, size) in enumerate(banks):
+            plan.banks[index] = Range(base, size)
+        plan.outside_count = len(outside)
+        for index, (base, size) in enumerate(outside):
+            plan.outside[index] = Range(base, size)
+        return plan
+
+    def test_adopted_and_held_are_the_low_bank(self):
+        low = [(0x89d80000, 0x80000, 7), PIL_ROW]
+        efi = self.final(low)
+        p = self.plan()
+        self.assertTrue(self.mp.finalize(p, efi, [], ADSP_STOPPED))
+        self.assertEqual(ranges(p, 'outside'), [(0x89d80000, 0x80000), (PIL_MODEM[0], PIL_MODEM[1] - PIL_MODEM[0]),
+                                                (PIL_TAIL[0], PIL_TAIL[1] - PIL_TAIL[0])])
+        held, total = self.mp.held(p, efi)
+        # Below the first run the map says nothing (none); the node zone between the two spans is under the map's one
+        # reserved descriptor (type 0); the rest of the bank that descriptor covers for 1 MiB only (mixed).
+        self.assertEqual((total, held), (3, [
+            (0x80000000, 0x89d80000 - 0x80000000, HELD_NONE),
+            (PIL_MODEM[1], 0x9ee00000 - PIL_MODEM[1], 0),
+            (PIL_TAIL[1], BANK0[0] + BANK0[1] - PIL_TAIL[1], HELD_MIXED)]))
+        self.assertEqual(sum(size for _, size, _ in held) + p.outside_bytes, BANK0[1])
+
+    def test_a_refused_gate_holds_the_spans(self):
+        efi = self.final([(0x89d80000, 0x80000, 7), PIL_ROW])
+        p = self.plan()
+        self.assertTrue(self.mp.finalize(p, efi, [], ADSP_RUNNING))
+        self.assertEqual(ranges(p, 'outside'), [(0x89d80000, 0x80000)])
+        held, total = self.mp.held(p, efi)
+        self.assertEqual(total, 2)
+        self.assertEqual(held[0], (0x80000000, 0x89d80000 - 0x80000000, HELD_NONE))
+        self.assertEqual(held[1], (PIL_MODEM[0], BANK0[0] + BANK0[1] - PIL_MODEM[0], HELD_MIXED))
+        self.assertEqual(sum(size for _, size, _ in held) + p.outside_bytes, BANK0[1])
+
+    def test_the_types_are_the_maps(self):
+        def held_over(low):
+            efi = self.final(low)
+            p = self.plan()
+            self.assertTrue(self.mp.finalize(p, efi, [], ADSP_STOPPED))
+            return self.mp.held(p, efi)[0]
+
+        zone = (0x9b000000, 0x9ee00000 - 0x9b000000, 0)
+        # Every byte of the node zone under one reserved descriptor: type 0.
+        self.assertIn(zone, held_over([(0x89d80000, 0x80000, 7), (PIL_MODEM[0], PIL_MODEM[1] - PIL_MODEM[0], 0), zone,
+                                       (PIL_TAIL[0], PIL_TAIL[1] - PIL_TAIL[0], 0)]))
+        # Two descriptors of different types over it: mixed.
+        self.assertIn((zone[0], zone[1], HELD_MIXED),
+                      held_over([(0x89d80000, 0x80000, 7), (PIL_MODEM[0], PIL_MODEM[1] - PIL_MODEM[0], 0),
+                                 (0x9b000000, 0x1000000, 0), (0x9c000000, 0x9ee00000 - 0x9c000000, 11),
+                                 (PIL_TAIL[0], PIL_TAIL[1] - PIL_TAIL[0], 0)]))
+        # One type over it, the same two descriptors: that type again (the split alone makes nothing mixed).
+        self.assertIn((zone[0], zone[1], 3),
+                      held_over([(0x89d80000, 0x80000, 7), (PIL_MODEM[0], PIL_MODEM[1] - PIL_MODEM[0], 0),
+                                 (0x9b000000, 0x1000000, 3), (0x9c000000, 0x9ee00000 - 0x9c000000, 3),
+                                 (PIL_TAIL[0], PIL_TAIL[1] - PIL_TAIL[0], 0)]))
+        # A runtime page inside the adopted modem span is a held run of its own: the map's type with the runtime bit on.
+        self.assertIn((0x90000000, PAGE, 7 | HELD_RUNTIME),
+                      held_over([(0x89d80000, 0x80000, 7), (PIL_MODEM[0], 0x90000000 - PIL_MODEM[0], 0),
+                                 (0x90000000, PAGE, 7, RUNTIME), (0x90001000, 0xa3500000 - 0x90001000, 0)]))
+        # A page of a type the byte cannot carry, inside the span: mixed, never a wrong number.
+        self.assertIn((0x90000000, PAGE, HELD_MIXED),
+                      held_over([(0x89d80000, 0x80000, 7), (PIL_MODEM[0], 0x90000000 - PIL_MODEM[0], 0),
+                                 (0x90000000, PAGE, 0x1234), (0x90001000, PIL_MODEM[1] - 0x90001000, 0), zone,
+                                 (PIL_TAIL[0], PIL_TAIL[1] - PIL_TAIL[0], 0)]))
+
+    def test_a_list_over_the_capacity_is_never_truncated(self):
+        """31 adopted odd pages of the bank's start leave exactly 32 held runs, and the 32 records hold them; one more
+        adopted page leaves 33, and the property is then the single row (0, N, none): N runs are held, none is listed."""
+        banks = [BANK0]
+        outside = [(BANK0[0] + (2 * i + 1) * PAGE, PAGE) for i in range(31)]
+        held, total = self.mp.held(self.adopted_plan(banks, outside), conventional(banks))
+        self.assertEqual((total, len(held)), (32, 32))
+        self.assertEqual((held[0][:2], held[-1][:2]), ((BANK0[0], PAGE), (BANK0[0] + 62 * PAGE, 2 * GiB - 62 * PAGE)))
+        self.assertEqual(sum(size for _, size, _ in held) + 31 * PAGE, BANK0[1])
+        held, total = self.mp.held(self.adopted_plan(banks, outside + [(BANK0[0] + 63 * PAGE, PAGE)]), conventional(banks))
+        self.assertEqual((total, held), (33, [(0, 33, HELD_NONE)]))
+
+    def test_two_low_banks_and_the_edges_of_the_low_region(self):
+        banks = [(0x80000000, 0x10000000), (0xc0000000, 0x40000000)]
+        held, total = self.mp.held(self.adopted_plan(banks, [(0xc0001000, PAGE)]), conventional(banks))
+        self.assertEqual((total, [(b, s, t) for b, s, t in held]), (3, [
+            (0x80000000, 0x10000000, 7), (0xc0000000, PAGE, 7), (0xc0002000, 0x100000000 - 0xc0002000, 7)]))
+        # A bank that crosses 4 GiB is listed up to 4 GiB; one off a page boundary rounds inward.
+        held, total = self.mp.held(self.adopted_plan([(0x80000800, 0x100001000 - 0x80000800)], []), [(0x80000000, 4 * GiB, 7)])
+        self.assertEqual((total, held), (1, [(0x80001000, 0x100000000 - 0x80001000, 7)]))
+
+    def test_no_list_without_an_l0_plan_and_a_valid_map(self):
+        banks, _ = sku('16g')
+        self.assertIsNone(self.mp.held(self.mp.build(None, 0, conventional(banks), 120 * MiB), conventional(banks)))   # L1
+        whole = self.adopted_plan([BANK0], [])
+        self.assertEqual(self.mp.held(whole, conventional([BANK0])), ([(BANK0[0], BANK0[1], 7)], 1))   # a finalize that adopted nothing
+        overlap = [(0x80000000, 2 * GiB, 7), (0x80000000, 2 * GiB, 7)]
+        self.assertIsNone(self.mp.held(whole, overlap))                       # a malformed map
+        self.assertIsNone(self.mp.held(whole, [(0x80000000, 2 * GiB + 1, 7)]))
+        unsorted = self.adopted_plan([BANK0], [(0x90000000, PAGE), (0x88000000, PAGE)])
+        self.assertIsNone(self.mp.held(unsorted, conventional([BANK0])))       # an outside list out of order
+        twice = self.adopted_plan([BANK0], [(0x90000000, PAGE), (0x90000000, PAGE)])
+        self.assertIsNone(self.mp.held(twice, conventional([BANK0])))          # an adopted run twice
+        efi = self.final([(0x89d80000, 0x80000, 7), PIL_ROW])
+        p = self.plan()
+        self.assertTrue(self.mp.finalize(p, efi, [], ADSP_STOPPED))
+        before = bytes(p)
+        self.assertEqual(len(self.mp.held(p, efi)[0]), 3)
+        self.assertEqual(bytes(p), before, 'the plan is read, never written')
+
+    def test_the_property_round_trips_through_the_adt(self):
+        """The placeholder adt_memory_plan adds (544 zeroed bytes) takes the encoded list unchanged; the six-name set does
+        not change with it, and an ADT without it is still what it was."""
+        import adt_memory_plan
+        efi = self.final([(0x89d80000, 0x80000, 7), PIL_ROW])
+        p = self.plan()
+        self.assertTrue(self.mp.finalize(p, efi, [], ADSP_STOPPED))
+        held, _ = self.mp.held(p, efi)
+        raw = self.mp.encode_held(held)
+        self.assertEqual(len(raw), 544)
+        rows = [struct.unpack_from('<QQB', raw, 17 * i) for i in range(32)]
+        self.assertEqual([row for row in rows if row[1]], held)             # a zeroed record ends the list
+        self.assertEqual(rows[len(held):], [(0, 0, 0)] * (32 - len(held)))
+        self.assertEqual((raw[16], raw[17 + 16]), (HELD_NONE, 0))
+        six = adt_memory_plan.add_memory_plan_placeholders(adt_fixtures_old_tree())
+        self.assertEqual(adt_memory_plan.optional_properties(six), {})
+        seven = adt_memory_plan.add_optional_placeholders(six, ['darwinboot-memory-held'])
+        self.assertEqual(adt_memory_plan.optional_properties(seven), {'darwinboot-memory-held': bytes(544)})
+        self.assertTrue(adt_memory_plan.has_memory_plan(seven))
+        self.assertEqual(adt_memory_plan.memory_plan_properties(seven), adt_memory_plan.memory_plan_properties(six))
+        tree = bytearray(seven)
+        at = tree.index(b'darwinboot-memory-held\0') + 36
+        tree[at:at + 544] = raw
+        self.assertEqual(adt_memory_plan.optional_properties(bytes(tree))['darwinboot-memory-held'], raw)
+
+
+def adt_fixtures_old_tree():
+    """/chosen of test-adt-memory-plan.py's old tree (an ADT before the placeholders), by that file's own builder."""
+    spec = importlib.util.spec_from_file_location('adt_fixtures', Path(__file__).resolve().parent / 'test-adt-memory-plan.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.old_tree()
 
 
 if __name__ == '__main__':

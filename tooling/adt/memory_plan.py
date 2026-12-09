@@ -3,6 +3,9 @@
 
 No Python reimplementation of the memory arithmetic is kept here: tests and check-ram-window.py compile and call the exact C
 header which the FD build applies. This module is host-only and touches no device.
+
+MemoryPlan.held() is the held list DarwinBoot publishes in /chosen/darwinboot-memory-held (the DRAM below 4 GiB the VM does
+not manage, with the EFI type the final map showed for each run); the constants of the property are here too, for the readers.
 """
 import ctypes
 import subprocess
@@ -50,6 +53,16 @@ class Plan(ctypes.Structure):
                 ('kept', Range * 16), ('high', Range * 17), ('pil_mpss', Range * 2), ('pil_mpss_count', ctypes.c_uint),
                 ('pil_mpss_unproven', ctypes.c_uint), ('pil_gate', ctypes.c_uint), ('pil_pages', ctypes.c_uint64),
                 ('pil_mpss_node', ctypes.c_char * 32)]
+
+
+class Held(ctypes.Structure):
+    _fields_ = [('base', ctypes.c_uint64), ('size', ctypes.c_uint64), ('type', ctypes.c_uint), ('pad', ctypes.c_uint)]
+
+
+MAX_HELD = 32                      # MEMORY_PLAN_MAX_HELD: 17 bytes per record (base, size, the EFI type byte)
+HELD_RECORD = 17
+HELD_BYTES = MAX_HELD * HELD_RECORD
+HELD_NONE, HELD_MIXED, HELD_RUNTIME = 0xff, 0xfe, 0x80
 
 # The PIL adoption's gates (plan.pil_gate bits) and the ADSP-state verdicts MemoryPlanFinalizePil takes.
 PIL_MPSS, PIL_ADSP, PIL_DMA, PIL_ADOPTED = 1, 2, 4, 8
@@ -112,6 +125,15 @@ void mp_encode(const MEMORY_PLAN *plan, unsigned char *banks, unsigned char *exc
   MemoryPlanEncodeRanges(plan->kept, plan->kept_count, MEMORY_PLAN_MAX_KEPT, kept);
   MemoryPlanEncodeSummary(plan, summary);
 }
+/* The held list (/chosen/darwinboot-memory-held): the low banks less the adopted outside runs, one EFI type per run. */
+unsigned int mp_held_bytes(void) { return MEMORY_PLAN_HELD_BYTES; }
+int mp_held(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, MEMORY_PLAN_HELD *out, unsigned int cap,
+            unsigned int *n, unsigned int *total) {
+  return MemoryPlanHeld(plan, map, count, out, cap, n, total);
+}
+void mp_encode_held(const MEMORY_PLAN_HELD *rows, unsigned int count, unsigned char *out) {
+  MemoryPlanEncodeHeld(rows, count, out);
+}
 ''')
         library = root / 'binding.dylib'
         subprocess.run(['clang', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC', '-I', str(root),
@@ -139,6 +161,12 @@ void mp_encode(const MEMORY_PLAN *plan, unsigned char *banks, unsigned char *exc
                                      ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)]
         self.lib.mp_take.restype = ctypes.c_uint
         self.lib.mp_encode.argtypes = [ctypes.POINTER(Plan)] + [ctypes.c_void_p] * 5
+        self.lib.mp_held_bytes.restype = ctypes.c_uint
+        assert self.lib.mp_held_bytes() == HELD_BYTES, 'the header\'s held-list property size'
+        self.lib.mp_held.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint, ctypes.POINTER(Held),
+                                     ctypes.c_uint, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+        self.lib.mp_held.restype = ctypes.c_int
+        self.lib.mp_encode_held.argtypes = [ctypes.POINTER(Held), ctypes.c_uint, ctypes.c_void_p]
 
     @staticmethod
     def efi(rows):
@@ -207,6 +235,29 @@ void mp_encode(const MEMORY_PLAN *plan, unsigned char *banks, unsigned char *exc
         buffers = [ctypes.create_string_buffer(size) for size in (16 * 16, 16 * 16, 128 * 16, 16 * 16, 80)]
         self.lib.mp_encode(ctypes.byref(plan), *[ctypes.cast(buffer, ctypes.c_void_p) for buffer in buffers])
         return [buffer.raw for buffer in buffers]
+
+    def held(self, plan, efi):
+        """The held list of `plan` over the final map `efi` (MemoryPlanHeld): the DRAM below 4 GiB less the adopted outside
+        runs, [(base, size, type)] ascending, and the number of held runs. The type is the map's own answer per run: the EFI
+        memory type, | HELD_RUNTIME when every descriptor over the run is EFI_RUNTIME, HELD_MIXED where the map says more than
+        one thing or describes the run only partly, HELD_NONE where it has no descriptor over the run. None: no list to publish
+        (not an L0 plan, a malformed map, an outside list that is not sorted and disjoint). A list over MAX_HELD is never
+        truncated: [(0, N, HELD_NONE)] says N runs are held and lists none."""
+        descriptors = self.efi(efi)
+        rows, count, total = (Held * MAX_HELD)(), ctypes.c_uint(), ctypes.c_uint()
+        if not self.lib.mp_held(ctypes.byref(plan), descriptors, len(descriptors), rows, MAX_HELD,
+                                ctypes.byref(count), ctypes.byref(total)):
+            return None
+        return [(row.base, row.size, row.type) for row in rows[:count.value]], total.value
+
+    def encode_held(self, rows):
+        """/chosen/darwinboot-memory-held for `rows` ([(base, size, type)], the rows `held` returns): HELD_BYTES."""
+        buffer = ctypes.create_string_buffer(HELD_BYTES + 1)
+        raw, count = (Held * MAX_HELD)(), min(len(rows), MAX_HELD)
+        for index in range(count):
+            raw[index] = Held(rows[index][0], rows[index][1], rows[index][2], 0)
+        self.lib.mp_encode_held(raw, count, ctypes.cast(buffer, ctypes.c_void_p))
+        return buffer.raw[:HELD_BYTES]
 
 
 def ranges(plan, name):

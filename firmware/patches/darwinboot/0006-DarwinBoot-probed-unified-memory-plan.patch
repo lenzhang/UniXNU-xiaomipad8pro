@@ -221,7 +221,7 @@ index 0000000..f6268b1
 +
 +#endif
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 963e266..18e65d4 100644
+index 963e266..d757dc5 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -3,12 +3,14 @@
@@ -261,25 +261,29 @@ index 963e266..18e65d4 100644
  VOID EFIAPI DarwinEnterExtra (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes,
                                UINT64 Records, UINT64 Count);
  
-@@ -275,76 +279,119 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+@@ -275,76 +279,126 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
    return Found ? EFI_SUCCESS : EFI_LOAD_ERROR;
  }
  
 +typedef struct {
-+  UINTN Window, DramBase, DramSize, Banks, Excluded, Outside, Kept, Summary, Pram, Dma, Why;
++  UINTN Window, DramBase, DramSize, Banks, Excluded, Outside, Kept, Summary, Pram, Dma, Why, Held;
 +  BOOLEAN Present;
 +} MEMORY_ADT_OFFSETS;
 +// /chosen/piano-inherited-dma-why: the diagnostic record of the inherited-DMA reads (InheritedDma.h EXTRA_WHY_WORDS u32). Taken
 +// only at exactly this size and only once; anything else is ignored, never a refusal: it decides nothing.
 +#define MEMORY_ADT_WHY_BYTES  32u
 +#define MEMORY_ADT_WHY_NONE   (MAX_UINTN - 1)   // seen more than once, or the wrong size: not written
++#define MEMORY_ADT_HELD_NONE  (MAX_UINTN - 1)   // the same for the held list
++// /chosen/darwinboot-memory-held: the low bank's pages the VM does not manage, with the EFI type of each (MemoryPlanHeld).
++// Taken only at exactly MEMORY_PLAN_HELD_BYTES and only once, in /chosen only; a wrong size or a second one is not written.
++// A publication: it decides nothing, and an ADT without it boots exactly as before.
 +
 +STATIC
 +VOID
 +MemoryAdtOffsetsInit (MEMORY_ADT_OFFSETS *M)
 +{
 +  M->Window = M->DramBase = M->DramSize = M->Banks = M->Excluded = M->Outside = M->Kept = M->Summary = M->Pram = M->Dma = MAX_UINTN;
-+  M->Why = MAX_UINTN;
++  M->Why = M->Held = MAX_UINTN;
 +  M->Present = FALSE;
 +}
 +
@@ -304,7 +308,7 @@ index 963e266..18e65d4 100644
 +  UINT32 Properties, Children, Length;
 +  UINTN Index, Path, Candidate, TrustCandidate, AddonCandidate, PolicyCandidate, MemoryCandidate;
 +  UINTN DramBaseCandidate, DramSizeCandidate, BanksCandidate, ExcludedCandidate, OutsideCandidate, KeptCandidate;
-+  UINTN SummaryCandidate, PramCandidate, DmaCandidate, WhyCandidate;
++  UINTN SummaryCandidate, PramCandidate, DmaCandidate, WhyCandidate, HeldCandidate;
 +  UINT32 PramLength;
    CONST UINT8 *Name;
 -  UINTN  NameLength;
@@ -321,7 +325,7 @@ index 963e266..18e65d4 100644
 +  Name = NULL; NameLength = 0;
 +  Candidate = TrustCandidate = AddonCandidate = PolicyCandidate = MemoryCandidate = MAX_UINTN;
 +  DramBaseCandidate = DramSizeCandidate = BanksCandidate = ExcludedCandidate = OutsideCandidate = KeptCandidate = MAX_UINTN;
-+  SummaryCandidate = PramCandidate = DmaCandidate = WhyCandidate = MAX_UINTN;
++  SummaryCandidate = PramCandidate = DmaCandidate = WhyCandidate = HeldCandidate = MAX_UINTN;
 +  PramLength = 0;
    if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
 -  Properties = U32 (Data + *Offset);
@@ -414,13 +418,16 @@ index 963e266..18e65d4 100644
 +    if (AsciiStrCmp (Key, "piano-inherited-dma-why") == 0) {
 +      WhyCandidate = ((WhyCandidate == MAX_UINTN) && (Length == MEMORY_ADT_WHY_BYTES)) ? *Offset : MEMORY_ADT_WHY_NONE;
 +    }
++    if (AsciiStrCmp (Key, "darwinboot-memory-held") == 0) {
++      HeldCandidate = ((HeldCandidate == MAX_UINTN) && (Length == MEMORY_PLAN_HELD_BYTES)) ? *Offset : MEMORY_ADT_HELD_NONE;
++    }
 +    if (AsciiStrCmp (Key, "reg") == 0) {
 +      if (PramCandidate != MAX_UINTN) { return FALSE; }
 +      PramCandidate = *Offset; PramLength = Length;
      }
      *Offset += Length;
      if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
-@@ -354,6 +401,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+@@ -354,6 +408,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
    if (Depth == 0) { Path = 0; }
    if ((Depth == 1) && (ParentPath == 0) && (NameLength == 7) && (CompareMem (Name, "chosen", 7) == 0)) { Path = 1; }
    if ((Depth == 2) && (ParentPath == 1) && (NameLength == 11) && (CompareMem (Name, "memory-map", 11) == 0)) { Path = 2; }
@@ -428,7 +435,7 @@ index 963e266..18e65d4 100644
    if ((Path == 2) && (Candidate != MAX_UINTN)) {
      if (*RamdiskOffset != MAX_UINTN) { return FALSE; }
      *RamdiskOffset = Candidate;
-@@ -374,14 +422,47 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+@@ -374,14 +429,51 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
      if ((Path != 1) || (*WindowSize != 0)) { return FALSE; }
      *WindowSize = U64 (Data + MemoryCandidate);
      if (!DarwinWindowSizeValid (*WindowSize)) { return FALSE; }
@@ -465,6 +472,10 @@ index 963e266..18e65d4 100644
 +    // The inherited-DMA diagnostic record (/chosen/piano-inherited-dma-why); optional, never part of the set, never a refusal.
 +    Memory->Why = (Memory->Why == MAX_UINTN) ? WhyCandidate : MEMORY_ADT_WHY_NONE;
 +  }
++  if ((HeldCandidate != MAX_UINTN) && (Path == 1)) {
++    // The held list (/chosen/darwinboot-memory-held); optional, never part of the set, never a refusal.
++    Memory->Held = (Memory->Held == MAX_UINTN) ? HeldCandidate : MEMORY_ADT_HELD_NONE;
++  }
 +  if (PramCandidate != MAX_UINTN) {
 +    // "reg" is special only on the root /pram node; every other node's reg remains an ordinary property.
 +    if (Path == 4) {
@@ -480,7 +491,7 @@ index 963e266..18e65d4 100644
    }
    return TRUE;
  }
-@@ -437,15 +518,9 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
+@@ -437,15 +529,9 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
  }
  
  // ---------------------------------------------------------------------------------------------- stage 3: inherited DMA
@@ -499,7 +510,7 @@ index 963e266..18e65d4 100644
  STATIC
  BOOLEAN
  ExtraRamDeviceMapped (UINT64 Page)
-@@ -474,112 +549,41 @@ ExtraRamDevicePage (UINT64 Page, BOOLEAN MayMap)
+@@ -474,112 +560,41 @@ ExtraRamDevicePage (UINT64 Page, BOOLEAN MayMap)
    return ExtraRamDeviceMapped (Page);
  }
  
@@ -637,7 +648,7 @@ index 963e266..18e65d4 100644
  
  // End of the run of EfiConventionalMemory that begins at Start: the UEFI map often lists physically
  // adjacent free ranges as separate descriptors, so extend over every descriptor that continues the run.
-@@ -657,7 +661,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+@@ -657,7 +672,7 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
  
  STATIC
  EFI_STATUS
@@ -646,7 +657,7 @@ index 963e266..18e65d4 100644
  {
    EFI_MEMORY_DESCRIPTOR *Map;
    EFI_MEMORY_DESCRIPTOR *Descriptor;
-@@ -744,6 +748,219 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
+@@ -744,6 +759,237 @@ AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *A
    return Status;
  }
  
@@ -853,6 +864,24 @@ index 963e266..18e65d4 100644
 +  MemoryPlanAdtSummary (Tree, M, Plan);
 +}
 +
++// The held list, from the plan the Finalize left and the map it used. Written only into a placeholder of its exact size; a
++// boot with none, or with no list to publish (not an L0 plan), leaves it as the zeroed placeholder Boot() cleared it to, so a
++// stale list never reaches the kernel. Piano_Log only after ExitBootServices; the console line is k27 0143's.
++STATIC
++VOID
++MemoryPlanAdtHeld (UINT8 *Tree, CONST MEMORY_ADT_OFFSETS *M, CONST MEMORY_PLAN *Plan,
++                   CONST MEMORY_PLAN_EFI_RANGE *Map, UINTN MapCount)
++{
++  MEMORY_PLAN_HELD         Held[MEMORY_PLAN_MAX_HELD];
++  UINT8                    Encoded[MEMORY_PLAN_HELD_BYTES];
++  unsigned int             Count = 0, Total = 0;
++  if ((M->Held >= MEMORY_ADT_HELD_NONE) || (MapCount > MEMORY_PLAN_MAX_EFI)) { return; }
++  if (!MemoryPlanHeld (Plan, Map, (unsigned int)MapCount, Held, MEMORY_PLAN_MAX_HELD, &Count, &Total)) { return; }
++  MemoryPlanEncodeHeld (Held, Count, Encoded);
++  CopyMem (Tree + M->Held, Encoded, sizeof (Encoded));
++  DEBUG ((DEBUG_ERROR, "DARWINBOOT: held list %u run(s), listed %u\n", Total, (UINT32)(Total == Count)));   // 0: over the capacity
++}
++
 +// The inherited-DMA diagnostic record (InheritedDma.h ExtraRamWhyEncode), written only into a placeholder of its exact size.
 +STATIC
 +VOID
@@ -866,7 +895,7 @@ index 963e266..18e65d4 100644
  STATIC
  EFI_STATUS
  EFIAPI
-@@ -773,6 +990,9 @@ Boot (
+@@ -773,6 +1019,9 @@ Boot (
    UINT64                          TreeAddress;
    UINT64                          Used;
    UINT64                          WindowSize;
@@ -876,7 +905,7 @@ index 963e266..18e65d4 100644
    UINT64                          RamdiskAddress;
    UINTN                           RamdiskOffset;
    UINTN                           RamdiskBytes;
-@@ -786,15 +1006,31 @@ Boot (
+@@ -786,15 +1035,31 @@ Boot (
    VOID                            *Policies;
    UINTN                           PolicySize;
    UINTN                           PolicyOffset;
@@ -916,7 +945,7 @@ index 963e266..18e65d4 100644
    UINT64                          PolicyAddress;
    DARWIN_BOOT_ARGS                *Args;
    EFI_MEMORY_DESCRIPTOR           *Map;
-@@ -838,9 +1074,18 @@ Boot (
+@@ -838,9 +1103,18 @@ Boot (
    PolicySize = 0;
    TreePath = NULL;
    Map = NULL;
@@ -937,7 +966,7 @@ index 963e266..18e65d4 100644
    Address = 0;
    Capacity = 0;
    Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
-@@ -873,15 +1118,15 @@ Boot (
+@@ -873,16 +1147,19 @@ Boot (
    TrustCacheOffset = MAX_UINTN;
    AddonOffset = MAX_UINTN;
    PolicyOffset = MAX_UINTN;
@@ -954,13 +983,17 @@ index 963e266..18e65d4 100644
 +  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset,
 +                  &WindowSize, &KeepPacked, &Memory) || (Offset != TreeSize)) {
 +    Status = EFI_COMPROMISED_DATA; MemoryPlanRefused ("adt", Status); goto Fail;
-+  }
+   }
 +  if (!MemoryPlanAdtValidate (Tree, &Memory)) {
 +    Status = EFI_COMPROMISED_DATA; MemoryPlanRefused ("placeholders", Status); goto Fail;
-   }
++  }
++  // The held list's placeholder is cleared before anything is written, on every path: a list is published by the Final write
++  // below or by nothing, never left over from another boot.
++  if (Memory.Held != MAX_UINTN) { ZeroMem (Tree + Memory.Held, MEMORY_PLAN_HELD_BYTES); }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
-@@ -946,78 +1191,40 @@ Boot (
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -946,78 +1223,40 @@ Boot (
    }
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
@@ -1067,7 +1100,7 @@ index 963e266..18e65d4 100644
    TrustCacheAddress = RamdiskAddress + RamdiskBytes;
    AddonAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
    PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
-@@ -1029,23 +1236,22 @@ Boot (
+@@ -1029,23 +1268,22 @@ Boot (
    }
    ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
    for (Index = 0; Index < Kernel.Count; Index++) {
@@ -1095,7 +1128,7 @@ index 963e266..18e65d4 100644
    if (Request->Ramdisk != NULL) {
      if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
      else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
-@@ -1074,15 +1280,67 @@ Boot (
+@@ -1074,15 +1312,67 @@ Boot (
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
    Root->Close (Root); Root = NULL;
@@ -1168,7 +1201,7 @@ index 963e266..18e65d4 100644
    DEBUG ((DEBUG_INFO, "DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
            Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]));
    DEBUG ((DEBUG_INFO, "DARWINBOOT: command line: %a\n", CommandLine));
-@@ -1095,14 +1353,14 @@ Boot (
+@@ -1095,14 +1385,14 @@ Boot (
    //
    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
    DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, Address));
@@ -1188,7 +1221,7 @@ index 963e266..18e65d4 100644
    DEBUG ((DEBUG_ERROR, "CurrentEL %lu  SCTLR_EL1 0x%lx  TCR_EL1 0x%lx\n", DarwinCurrentEl () >> 2, READ_SYSREG (sctlr_el1), READ_SYSREG (tcr_el1)));
    DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
-@@ -1117,19 +1375,59 @@ Boot (
+@@ -1117,19 +1407,60 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
@@ -1232,6 +1265,7 @@ index 963e266..18e65d4 100644
 +        PilStatus = MemoryPlanFinalizePilMpss (&Plan, Uefi, (unsigned int)UefiCount, (CONST MEMORY_PLAN_RANGE *)ExtraDma,
 +                                               (int)ExtraDmaCount, AdspVerdict, MpssVerdict);
 +        MemoryPlanAdtFinalize ((UINT8 *)(UINTN)TreeAddress, &Memory, &Plan, (INT32)ExtraDmaCount);
++        MemoryPlanAdtHeld ((UINT8 *)(UINTN)TreeAddress, &Memory, &Plan, Uefi, UefiCount);
 +        ExtraRamWhyEncode (DmaWhyWords, (int)ExtraDmaBefore, &DmaWhyBefore, (int)ExtraDmaCount, &DmaWhyFinal, QuiesceStatus, &QuiesceWhy,
 +                           ExtraRamWhyPilMpss (AdspVerdictBefore, AdspFinal.state, AdspFinal.why, AdspBefore.why, PilStatus,
 +                                               Plan.pil_gate, Plan.pil_mpss_unproven, MpssVerdict));
@@ -1259,7 +1293,7 @@ index 963e266..18e65d4 100644
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-@@ -1145,10 +1443,13 @@ Fail:
+@@ -1145,10 +1476,13 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
@@ -2092,10 +2126,10 @@ index 0000000..0f2c9f0
 +#endif
 diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
 new file mode 100644
-index 0000000..8c89f6b
+index 0000000..0366bc5
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/MemoryPlan.h
-@@ -0,0 +1,916 @@
+@@ -0,0 +1,1019 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_MEMORY_PLAN_H
 +#define DARWINBOOT_MEMORY_PLAN_H
@@ -3009,6 +3043,109 @@ index 0000000..8c89f6b
 +  mp_put64(out + 24, plan->window_base); mp_put64(out + 32, plan->window_size);
 +  mp_put64(out + 40, plan->main_end); mp_put64(out + 48, plan->usable);
 +  mp_put64(out + 56, plan->outside_bytes); mp_put64(out + 64, plan->granted_bytes); mp_put64(out + 72, plan->held_bytes);
++}
++
++// ---- the held list (/chosen/darwinboot-memory-held; k27 0143 prints it) ------------------------------------------------------------------
++// The DRAM below 4 GiB (the low bank, where the outside runs lie) that the VM does NOT manage: the low banks less the adopted
++// outside runs, as maximal whole-page runs in ascending order, each with what the Final map said about it. A boot could print
++// its adopted runs and its kept DMA pairs only; the rest of the bank had to be derived on a host from the adopted runs
++// (STATUS-20261210 F3), so "each kept reservation needs a written hardware reason" had no list to be checked against.
++// The type byte is the map's own answer, never an inference:
++//   0x00..0x7f   every descriptor over the run is of this EFI memory type
++//   | 0x80       and every one of them carries EFI_RUNTIME (a runtime page is held for its attribute, not its type)
++//   0xfe (mixed) more than one type or runtime attribute over the run, a type above 0x7f, or a run the map only partly describes
++//   0xff (none)  the Final map has no descriptor over the run
++// A list longer than the capacity is never truncated: the one row {0, N, none} says that N runs are held and lists none.
++// There is no list (0): not an L0 plan, a malformed map, an outside list that is not sorted and disjoint, low banks that
++// overlap. Nothing decides on this list: the adoption is final when it is computed.
++#define MEMORY_PLAN_MAX_HELD            32u
++#define MEMORY_PLAN_HELD_BYTES          (MEMORY_PLAN_MAX_HELD * 17u)
++#define MEMORY_PLAN_HELD_NONE           0xffu
++#define MEMORY_PLAN_HELD_MIXED          0xfeu
++#define MEMORY_PLAN_HELD_RUNTIME        0x80u
++
++typedef struct {
++  MEMORY_PLAN_U64 base;
++  MEMORY_PLAN_U64 size;
++  unsigned int type;                            // the EFI memory type, or MEMORY_PLAN_HELD_NONE / _MIXED
++  unsigned int pad;
++} MEMORY_PLAN_HELD;
++
++// What the Final map says over [base, end): see the type byte above.
++static inline unsigned int mp_held_type(MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 end,
++                                        const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count) {
++  unsigned int seen = 0, type = 0, runtime = 0;
++  MEMORY_PLAN_U64 covered = 0;
++  for (unsigned int i = 0; i < map_count; ++i) {
++    MEMORY_PLAN_U64 b = mp_max(base, map[i].base), e = mp_min(end, map[i].base + map[i].size);
++    unsigned int t = map[i].type, r = (map[i].attribute & MEMORY_PLAN_EFI_RUNTIME) ? 1u : 0u;
++    if (b >= e) { continue; }
++    covered += e - b;                          // the descriptors of a valid map do not overlap
++    if (!seen) { seen = 1; type = t; runtime = r; }
++    else if (t != type || r != runtime) { return MEMORY_PLAN_HELD_MIXED; }
++  }
++  if (!seen) { return MEMORY_PLAN_HELD_NONE; }
++  if (covered != end - base || type > 0x7fu) { return MEMORY_PLAN_HELD_MIXED; }
++  return type | (runtime ? MEMORY_PLAN_HELD_RUNTIME : 0u);
++}
++
++// The held list of an L0 plan: out[0..*count) ascending, *total the number of held runs (more than *count only when the list
++// did not fit: out[0] is then the row that says so). Returns 0 with *count = *total = 0 when there is no list to publish.
++static inline int MemoryPlanHeld(const MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
++                                 MEMORY_PLAN_HELD *out, unsigned int cap, unsigned int *count, unsigned int *total) {
++  unsigned int all = 0;
++  MEMORY_PLAN_U64 low_end = 0;
++  if (!count || !total) { return 0; }
++  *count = *total = 0;
++  if (plan->level != MEMORY_PLAN_LEVEL_L0 || !out || !cap || plan->bank_count > MEMORY_PLAN_MAX_BANKS ||
++      plan->outside_count > MEMORY_PLAN_MAX_OUTSIDE || !mp_map_valid(map, map_count)) { return 0; }
++  for (unsigned int i = 0; i < plan->outside_count; ++i) {
++    if (!plan->outside[i].size || plan->outside[i].base > ~0ULL - plan->outside[i].size ||
++        (i && plan->outside[i - 1].base + plan->outside[i - 1].size > plan->outside[i].base)) { return 0; }
++  }
++  for (unsigned int b = 0; b < plan->bank_count; ++b) {
++    MEMORY_PLAN_U64 base = plan->banks[b].base, cursor;
++    MEMORY_PLAN_U64 end = base + plan->banks[b].size;
++    if (!plan->banks[b].size || base > ~0ULL - plan->banks[b].size) { return 0; }
++    if (base >= MEMORY_PLAN_4G) { continue; }  // a bank above the low region has no outside runs
++    base = (base + MEMORY_PLAN_PAGE - 1) & ~(MEMORY_PLAN_PAGE - 1);
++    if (end > MEMORY_PLAN_4G) { end = MEMORY_PLAN_4G; }
++    end &= ~(MEMORY_PLAN_PAGE - 1);
++    if (end <= base || base < low_end) { return 0; }
++    cursor = base;
++    for (unsigned int i = 0; cursor < end; ++i) {
++      MEMORY_PLAN_U64 adopted = end, adopted_end = end;   // past the last run: the rest of the bank
++      if (i < plan->outside_count) { adopted = plan->outside[i].base; adopted_end = adopted + plan->outside[i].size; }
++      if (adopted_end <= cursor) { continue; }
++      if (adopted > cursor) {
++        MEMORY_PLAN_U64 held_end = mp_min(adopted, end);
++        if (all < cap) {
++          out[all].base = cursor; out[all].size = held_end - cursor;
++          out[all].type = mp_held_type(cursor, held_end, map, map_count); out[all].pad = 0;
++        }
++        ++all;
++      }
++      cursor = mp_max(cursor, mp_min(adopted_end, end));
++    }
++    low_end = end;
++  }
++  *total = all;
++  if (all > cap) {                             // never a truncated list: one row says how many were held
++    out[0].base = 0; out[0].size = all; out[0].type = MEMORY_PLAN_HELD_NONE; out[0].pad = 0;
++    *count = 1;
++    return 1;
++  }
++  *count = all;
++  return 1;
++}
++
++// The property: MEMORY_PLAN_MAX_HELD records of 17 bytes (base, size, the type byte), little-endian, the unused ones zero.
++static inline void MemoryPlanEncodeHeld(const MEMORY_PLAN_HELD *rows, unsigned int count, unsigned char *out) {
++  mp_zero(out, MEMORY_PLAN_HELD_BYTES);
++  for (unsigned int i = 0; i < count && i < MEMORY_PLAN_MAX_HELD; ++i) {
++    mp_put64(out + 17 * i, rows[i].base); mp_put64(out + 17 * i + 8, rows[i].size);
++    out[17 * i + 16] = (unsigned char)rows[i].type;
++  }
 +}
 +
 +#endif
@@ -4467,10 +4604,10 @@ index 0000000..b018e49
 +}
 diff --git a/Test/memory-plan.c b/Test/memory-plan.c
 new file mode 100644
-index 0000000..6b78854
+index 0000000..cd67dbd
 --- /dev/null
 +++ b/Test/memory-plan.c
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,635 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include <assert.h>
 +#include <stdio.h>
@@ -4927,6 +5064,160 @@ index 0000000..6b78854
 +         stock ? "stock vendor_boot" : "UniXNU", w.mpss_unproven, w.mpss_node);
 +}
 +
++// The held list (MemoryPlanHeld): the low bank less the adopted runs, each run with the Final map's own answer.
++static MEMORY_PLAN_U64 held_bytes(const MEMORY_PLAN_HELD *rows, unsigned int count) {
++  MEMORY_PLAN_U64 total = 0;
++  for (unsigned int i = 0; i < count; ++i) { total += rows[i].size; }
++  return total;
++}
++static void test_held_list(void) {
++  MEMORY_PLAN p, q;
++  MEMORY_PLAN_HELD held[MEMORY_PLAN_MAX_HELD];
++  MEMORY_PLAN_RANGE none[1] = {{0, 0}};
++  unsigned int count, total, i;
++  const MEMORY_PLAN_EFI_RANGE conventional[1] = {{0x80000000ULL, 2 * GiB, 0, 7, 0}};
++  count = total = 99;
++  // (a)+(b)+(c): the 128 conventional pages, the modem span and the pil-tail are adopted. Held: below the first run (the map
++  // has no descriptor there: none), the node zone between the two spans (one type-0 descriptor: type 0), the rest of the
++  // bank (the map describes its first 1 MiB only: mixed). Held and adopted together are the whole low bank.
++  pil_plan(&p);
++  p.bank_count = 1; set_range(&p.banks[0], 0x80000000ULL, 0x100000000ULL);
++  assert(MemoryPlanFinalizePil(&p, pil_map, 2, none, 0, MEMORY_PLAN_ADSP_STOPPED) && p.outside_count == 3);
++  assert(MemoryPlanHeld(&p, pil_map, 2, held, MEMORY_PLAN_MAX_HELD, &count, &total));
++  assert(count == 3 && total == 3);
++  assert(held[0].base == 0x80000000ULL && held[0].size == 0x89d80000ULL - 0x80000000ULL && held[0].type == MEMORY_PLAN_HELD_NONE);
++  assert(held[1].base == 0x9b000000ULL && held[1].size == 0x9ee00000ULL - 0x9b000000ULL && held[1].type == 0u);
++  assert(held[2].base == 0xa3400000ULL && held[2].size == 0x100000000ULL - 0xa3400000ULL && held[2].type == MEMORY_PLAN_HELD_MIXED);
++  assert(p.outside_bytes + held_bytes(held, count) == 2 * GiB);
++  // A gate that refuses: the two spans stay out and are held, most of them inside the map's one type-0 descriptor: mixed.
++  pil_plan(&p);
++  p.bank_count = 1; set_range(&p.banks[0], 0x80000000ULL, 0x100000000ULL);
++  assert(MemoryPlanFinalizePil(&p, pil_map, 2, none, 0, MEMORY_PLAN_ADSP_RUNNING) && p.outside_count == 1);
++  assert(MemoryPlanHeld(&p, pil_map, 2, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 2 && total == 2);
++  assert(held[0].base == 0x80000000ULL && held[0].type == MEMORY_PLAN_HELD_NONE);
++  assert(held[1].base == 0x89e00000ULL && held[1].size == 0x100000000ULL - 0x89e00000ULL && held[1].type == MEMORY_PLAN_HELD_MIXED);
++  assert(p.outside_bytes + held_bytes(held, count) == 2 * GiB);
++  // A runtime page inside an adopted span is a held run of its own: the map's type with the runtime bit on.
++  {
++    MEMORY_PLAN_EFI_RANGE page = {0x90000000ULL, MEMORY_PLAN_PAGE, MEMORY_PLAN_EFI_RUNTIME, 7, 0};
++    MEMORY_PLAN_EFI_RANGE split[4] = {pil_map[0], {0x89e00000ULL, 0x90000000ULL - 0x89e00000ULL, 0x400, 0, 0}, page,
++                                      {0x90001000ULL, 0xa3500000ULL - 0x90001000ULL, 0x400, 0, 0}};
++    pil_plan(&p);
++    p.bank_count = 1; set_range(&p.banks[0], 0x80000000ULL, 0x100000000ULL);
++    assert(MemoryPlanFinalizePil(&p, split, 4, none, 0, MEMORY_PLAN_ADSP_STOPPED) && p.outside_count == 4);
++    assert(MemoryPlanHeld(&p, split, 4, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 4 && total == 4);
++    assert(held[1].base == 0x90000000ULL && held[1].size == MEMORY_PLAN_PAGE && held[1].type == (7u | MEMORY_PLAN_HELD_RUNTIME));
++    assert(held[2].base == 0x9b000000ULL && held[2].type == 0u);
++    assert(p.outside_bytes + held_bytes(held, count) == 2 * GiB);
++  }
++  // Two descriptors of different types over one held run, even one the map covers whole: mixed; one type: that type.
++  {
++    MEMORY_PLAN_EFI_RANGE two[2] = {{0x80000000ULL, GiB, 0x400, 0, 0}, {0x80000000ULL + GiB, GiB, 0, 4, 0}};
++    MEMORY_PLAN_EFI_RANGE mmio[4];
++    mp_zero(&p, sizeof(p)); p.level = MEMORY_PLAN_LEVEL_L0; p.bank_count = 1;
++    set_range(&p.banks[0], 0x80000000ULL, 0x100000000ULL);
++    assert(MemoryPlanHeld(&p, two, 2, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 1 && total == 1);
++    assert(held[0].base == 0x80000000ULL && held[0].size == 2 * GiB && held[0].type == MEMORY_PLAN_HELD_MIXED);
++    two[1].type = 0;
++    assert(MemoryPlanHeld(&p, two, 2, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 1 && held[0].type == 0u);
++    // Reserved, then memory-mapped I/O behind an adopted modem span: the rest of the bank is one mixed run.
++    mmio[0] = pil_map[0]; mmio[1].base = 0x89e00000ULL; mmio[1].size = 0x9b000000ULL - 0x89e00000ULL; mmio[1].attribute = 0x400; mmio[1].type = 0;
++    mmio[2].base = 0x9b000000ULL; mmio[2].size = 0x9c000000ULL - 0x9b000000ULL; mmio[2].attribute = 0x400; mmio[2].type = 0;
++    mmio[3].base = 0x9c000000ULL; mmio[3].size = 0xa3500000ULL - 0x9c000000ULL; mmio[3].attribute = 0; mmio[3].type = 11;
++    mmio[0].pad = mmio[1].pad = mmio[2].pad = mmio[3].pad = 0;
++    pil_plan(&p);
++    p.bank_count = 1; set_range(&p.banks[0], 0x80000000ULL, 0x100000000ULL);
++    assert(MemoryPlanFinalizePil(&p, mmio, 4, none, 0, MEMORY_PLAN_ADSP_STOPPED) && p.outside_count == 2);
++    assert(MemoryPlanHeld(&p, mmio, 4, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 2 && total == 2);
++    assert(held[1].base == 0x9b000000ULL && held[1].size == 0x100000000ULL - 0x9b000000ULL && held[1].type == MEMORY_PLAN_HELD_MIXED);
++  }
++  // A finalize that fails closed adopts nothing: the whole low bank is one held run.
++  {
++    MEMORY_PLAN_EFI_RANGE map[129];
++    mp_zero(&p, sizeof(p)); p.level = MEMORY_PLAN_LEVEL_L0; p.low_count = 1; p.bank_count = 1;
++    set_range(&p.banks[0], 0x80000000ULL, 0x100000000ULL);
++    set_range(&p.low[0], 0x89e00000ULL, 0x89e00000ULL + 129 * 2 * MEMORY_PLAN_PAGE);
++    for (i = 0; i < 129; ++i) {
++      map[i].base = p.low[0].base + i * 2 * MEMORY_PLAN_PAGE; map[i].size = MEMORY_PLAN_PAGE;
++      map[i].attribute = 0; map[i].type = 7; map[i].pad = 0;
++    }
++    assert(!MemoryPlanFinalize(&p, map, 129, NULL, 0) && p.outside_count == 0);
++    assert(MemoryPlanHeld(&p, map, 129, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 1 && total == 1);
++    assert(held[0].base == 0x80000000ULL && held[0].size == 2 * GiB && held[0].type == MEMORY_PLAN_HELD_MIXED);
++  }
++  // The capacity, with a map that calls the whole bank conventional: 31 adopted odd pages leave 32 gaps and the list fits
++  // exactly; 40 leave 41, and the one row then listed says how many are held (never a truncated list).
++  mp_zero(&p, sizeof(p)); p.level = MEMORY_PLAN_LEVEL_L0; p.bank_count = 1;
++  set_range(&p.banks[0], 0x80000000ULL, 0x100000000ULL);
++  for (i = 0; i < 40; ++i) {
++    set_range(&p.outside[i], 0x80001000ULL + 2 * i * MEMORY_PLAN_PAGE, 0x80001000ULL + (2 * i + 1) * MEMORY_PLAN_PAGE);
++  }
++  p.outside_count = 31;
++  assert(MemoryPlanHeld(&p, conventional, 1, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 32 && total == 32);
++  assert(held[0].base == 0x80000000ULL && held[0].size == MEMORY_PLAN_PAGE && held[0].type == 7u);
++  assert(held[31].base == 0x80000000ULL + 62 * MEMORY_PLAN_PAGE && held[31].size == 2 * GiB - 62 * MEMORY_PLAN_PAGE);
++  assert(p.outside_count * MEMORY_PLAN_PAGE + held_bytes(held, count) == 2 * GiB);
++  p.outside_count = 40;
++  assert(MemoryPlanHeld(&p, conventional, 1, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 1 && total == 41);
++  assert(held[0].base == 0 && held[0].size == 41 && held[0].type == MEMORY_PLAN_HELD_NONE && held[0].pad == 0);
++  p.outside_count = 31;
++  assert(MemoryPlanHeld(&p, conventional, 1, held, 31, &count, &total) && count == 1 && total == 32);   // one row too few
++  // Two low banks are one list; the runs are sorted.
++  p.outside_count = 1; set_range(&p.outside[0], 0xc0001000ULL, 0xc0002000ULL);
++  p.bank_count = 2; set_range(&p.banks[0], 0x80000000ULL, 0x90000000ULL); set_range(&p.banks[1], 0xc0000000ULL, 0x100000000ULL);
++  assert(MemoryPlanHeld(&p, conventional, 1, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 3 && total == 3);
++  assert(held[0].base == 0x80000000ULL && held[0].size == 0x10000000ULL && held[1].base == 0xc0000000ULL &&
++         held[2].base == 0xc0002000ULL && held[2].size == 0x100000000ULL - 0xc0002000ULL);
++  // A bank that crosses 4 GiB is listed up to 4 GiB; a bank off a page boundary rounds inward.
++  p.outside_count = 0; p.bank_count = 1; set_range(&p.banks[0], 0x80000800ULL, 0x100001000ULL);
++  assert(MemoryPlanHeld(&p, conventional, 1, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 1 && total == 1);
++  assert(held[0].base == 0x80001000ULL && held[0].size == 0x100000000ULL - 0x80001000ULL);
++  // No list: not an L0 plan, a malformed map, an outside list that is not sorted and disjoint, low banks out of order, no
++  // room to write. The counts say so; nothing half-written is taken for a list.
++  count = total = 99;
++  p.level = MEMORY_PLAN_LEVEL_L1;
++  assert(!MemoryPlanHeld(&p, conventional, 1, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 0 && total == 0);
++  p.level = MEMORY_PLAN_LEVEL_L0; p.bank_count = 1; set_range(&p.banks[0], 0x80000000ULL, 0x100000000ULL);
++  {
++    MEMORY_PLAN_EFI_RANGE overlap[2] = {{0x80000000ULL, GiB, 0, 7, 0}, {0x80000000ULL, GiB, 0, 7, 0}};
++    assert(!MemoryPlanHeld(&p, overlap, 2, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 0 && total == 0);
++  }
++  p.outside_count = 2; set_range(&p.outside[0], 0x90000000ULL, 0x90001000ULL); set_range(&p.outside[1], 0x88000000ULL, 0x88001000ULL);
++  assert(!MemoryPlanHeld(&p, conventional, 1, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 0 && total == 0);
++  set_range(&p.outside[1], 0x90000000ULL, 0x90002000ULL);                       // a base inside the first run
++  assert(!MemoryPlanHeld(&p, conventional, 1, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 0 && total == 0);
++  p.outside_count = 1; p.bank_count = 2; set_range(&p.banks[1], 0x90000000ULL, 0xa0000000ULL);
++  assert(!MemoryPlanHeld(&p, conventional, 1, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 0 && total == 0);
++  p.bank_count = 1;
++  assert(!MemoryPlanHeld(&p, conventional, 1, held, 0, &count, &total) && count == 0 && total == 0);
++  assert(!MemoryPlanHeld(&p, conventional, 1, NULL, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 0 && total == 0);
++  assert(!MemoryPlanHeld(&p, conventional, 1, held, MEMORY_PLAN_MAX_HELD, NULL, &total));
++  assert(!MemoryPlanHeld(&p, conventional, 1, held, MEMORY_PLAN_MAX_HELD, &count, NULL));
++  // The plan is read, never written.
++  pil_plan(&q);
++  p = q; p.bank_count = 1; set_range(&p.banks[0], 0x80000000ULL, 0x100000000ULL);
++  p.outside_count = 1; set_range(&p.outside[0], 0x89d80000ULL, 0x89e00000ULL); p.outside_bytes = 0x80000ULL; p.pil_gate = 0;
++  { MEMORY_PLAN before = p;
++    assert(MemoryPlanHeld(&p, pil_map, 2, held, MEMORY_PLAN_MAX_HELD, &count, &total) && count == 2);
++    assert(memcmp(&p, &before, sizeof(p)) == 0); }
++  // The property: 17 bytes per record (base, size, the type byte), little-endian, the unused records zero, nothing past it.
++  assert(MEMORY_PLAN_HELD_BYTES == MEMORY_PLAN_MAX_HELD * 17u);
++  {
++    unsigned char encoded[MEMORY_PLAN_HELD_BYTES + 1];
++    MEMORY_PLAN_HELD row;
++    memset(encoded, 0xff, sizeof(encoded));
++    mp_zero(&row, sizeof(row)); row.base = 0x80000000ULL; row.size = MEMORY_PLAN_PAGE; row.type = 7u | MEMORY_PLAN_HELD_RUNTIME;
++    MemoryPlanEncodeHeld(&row, 1, encoded);
++    assert(le64(encoded) == 0x80000000ULL && le64(encoded + 8) == MEMORY_PLAN_PAGE && encoded[16] == 0x87);
++    for (i = 17; i < MEMORY_PLAN_HELD_BYTES; ++i) { assert(encoded[i] == 0); }
++    assert(encoded[MEMORY_PLAN_HELD_BYTES] == 0xff);
++    MemoryPlanEncodeHeld(NULL, 0, encoded);
++    for (i = 0; i < MEMORY_PLAN_HELD_BYTES; ++i) { assert(encoded[i] == 0); }
++  }
++  puts("PASS: held list: the low bank less the adopted runs, one EFI type per run (none / mixed / runtime are the map's own "
++       "answers), a list over the capacity says so and lists nothing, no list without an L0 plan and a valid map");
++}
++
 +int main(int argc, char **argv) {
 +  test_l1_legacy_geometry();
 +  test_l1_unaligned_run();
@@ -4941,6 +5232,7 @@ index 0000000..6b78854
 +  test_pil_adoption_and_its_gates();
 +  test_pil_mpss_is_held_again_unless_all_gates_pass();
 +  test_pil_dma_hole_inside_a_span();
++  test_held_list();
 +  test_mpss_stock_tree();
 +  if (argc > 1) {
 +    test_mpss_real_fixture(argv[1], "pad2-stock-vendor-boot-mpss.fdt", 1);
@@ -5047,10 +5339,10 @@ index bb21e23..d98c348 100644
  #include <stddef.h>
 diff --git a/Test/test-memory-plan-adt.py b/Test/test-memory-plan-adt.py
 new file mode 100644
-index 0000000..af84f80
+index 0000000..75cf123
 --- /dev/null
 +++ b/Test/test-memory-plan-adt.py
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,176 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +"""Compile production AdtNode + MemoryPlanAdtValidate and test universal/old ADT classification."""
@@ -5103,6 +5395,15 @@ index 0000000..af84f80
 +  if (m.Why == MEMORY_ADT_WHY_NONE) { return -2; }
 +  return (long long)m.Why;
 +}
++long long held(const UINT8 *p, UINTN n) {
++  UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN;
++  UINT64 w = 0; BOOLEAN kp = 0; MEMORY_ADT_OFFSETS m;
++  MemoryAdtOffsetsInit(&m);
++  if (!AdtNode(p, n, &off, 0, 3, &r, &t, &a, &pol, &w, &kp, &m) || off != n) { return -3; }
++  if (m.Held == MAX_UINTN) { return -1; }
++  if (m.Held == MEMORY_ADT_HELD_NONE) { return -2; }
++  return (long long)m.Held;
++}
 +'''
 +
 +
@@ -5152,6 +5453,11 @@ index 0000000..af84f80
 +
 +    def why(blob):
 +        return lib.why(ctypes.create_string_buffer(bytes(blob)), len(blob))
++    lib.held.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
++    lib.held.restype = ctypes.c_longlong
++
++    def held(blob):
++        return lib.held(ctypes.create_string_buffer(bytes(blob)), len(blob))
 +
 +    universal = tree(chosen(PLACEHOLDERS))
 +    assert check(universal) == 1
@@ -5185,6 +5491,20 @@ index 0000000..af84f80
 +    elsewhere = node([prop('name', b'device-tree\0')], [chosen(PLACEHOLDERS + [dma]), node([prop('name', b'cpus\0'), rec]),
 +                     node([prop('name', b'pram\0'), prop('reg', struct.pack('<QQ', 0xbffe00000, 0x100000))])])
 +    assert check(elsewhere) == 1 and why(elsewhere) == -1
++    # /chosen/darwinboot-memory-held (the held list: 32 records of 17 bytes, base / size / the EFI type byte): optional and never
++    # a refusal, like the record. Taken once at its exact size, in /chosen only; a wrong size or a second one is not written.
++    lst = prop('darwinboot-memory-held', bytes(32 * 17))
++    every = tree(chosen(PLACEHOLDERS + [dma, rec, lst]))
++    assert check(every) == 1 and held(every) == every.index(b'darwinboot-memory-held\0') + 36
++    assert held(full) == -1                                               # an ADT without it (every ESP before the list)
++    assert check(tree(chosen([lst]))) == -1                               # alone it is still an old ADT: L2
++    for odd in ([prop('darwinboot-memory-held', bytes(32 * 17 - 1))], [prop('darwinboot-memory-held', bytes(32 * 17 + 16))], [lst, lst]):
++        assert check(tree(chosen(PLACEHOLDERS + [dma, rec] + odd))) == 1 and held(tree(chosen(PLACEHOLDERS + [dma, rec] + odd))) == -2
++    alike = tree(chosen(PLACEHOLDERS + [dma, rec, prop('darwinboot-memory-held-list', bytes(32 * 17))]))
++    assert check(alike) == 1 and held(alike) == -1                      # a look-alike name is an ordinary property
++    elsewhere = node([prop('name', b'device-tree\0')], [chosen(PLACEHOLDERS + [dma, rec]), node([prop('name', b'cpus\0'), lst]),
++                     node([prop('name', b'pram\0'), prop('reg', struct.pack('<QQ', 0xbffe00000, 0x100000))])])
++    assert check(elsewhere) == 1 and held(elsewhere) == -1              # not in /chosen: not written
 +    nonzero = bytearray(universal)
 +    at = nonzero.index(b'darwinboot-memory-outside\0') + 36
 +    nonzero[at] = 1
@@ -5201,10 +5521,10 @@ index 0000000..af84f80
 +print('PASS: universal ADT placeholders validate; old ADT selects L2; partial/nonzero/misplaced/malformed sets refuse')
 diff --git a/Test/test-memory-plan-allocate.py b/Test/test-memory-plan-allocate.py
 new file mode 100644
-index 0000000..b71b05c
+index 0000000..c5c00e5
 --- /dev/null
 +++ b/Test/test-memory-plan-allocate.py
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,340 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +"""Compile production MemoryPlanAllocate + MemoryPlanPrint + MemoryPlanAdtWrite over a firmware that refuses a run.
@@ -5223,7 +5543,9 @@ index 0000000..b71b05c
 +offsets = src[src.index('typedef struct {\n  UINTN Window, DramBase'):src.index('STATIC\nBOOLEAN\nAdtNode')]
 +allocate = src[src.index('STATIC\nVOID\nMemoryPlanPrint'):src.index('STATIC\nBOOLEAN\nMemoryPlanPlaceholderZero')]
 +write = src[src.index('STATIC\nVOID\nMemoryPlanAdtSummary'):src.index('STATIC\nVOID\nMemoryPlanAdtFinalize')]
++held = src[src.index('STATIC\nVOID\nMemoryPlanAdtHeld'):src.index('STATIC\nVOID\nMemoryPlanAdtWhy')]
 +assert 'MemoryPlanAdtWrite' in write and 'MemoryPlanFellBack' in allocate and 'MemoryPlanRefused' in allocate
++assert 'MemoryPlanHeld (Plan' in held and 'MemoryPlanEncodeHeld (Held, Count, Encoded)' in held and 'Tree + M->Held' in held
 +pre = r'''
 +#include <stdint.h>
 +#include <stddef.h>
@@ -5335,7 +5657,7 @@ index 0000000..b71b05c
 +  }
 +  // The placeholders of /chosen at fixed offsets of the pool copy (as AdtNode finds them).
 +  g_m.Window = 0; g_m.DramBase = 8; g_m.DramSize = 16; g_m.Pram = 24; g_m.Banks = 40; g_m.Excluded = 296;
-+  g_m.Outside = 552; g_m.Kept = 2600; g_m.Summary = 2856; g_m.Present = TRUE;
++  g_m.Outside = 552; g_m.Kept = 2600; g_m.Summary = 2856; g_m.Present = TRUE; g_m.Held = MAX_UINTN;
 +}
 +void refuse(MEMORY_PLAN_U64 base, EFI_STATUS status) { g_refuse_status[g_refuses] = status; g_refuse[g_refuses++] = base; }
 +// Boot()'s plan block after MemoryPlanBuild: allocate, then the placeholders (or L2 when the ADT has none).
@@ -5346,8 +5668,33 @@ index 0000000..b71b05c
 +  return Status;
 +}
 +EFI_STATUS refused_step(const char *step, EFI_STATUS status) { MemoryPlanRefused(step, status); return status; }
++MEMORY_PLAN_EFI_RANGE g_held_map[2];
++// The low bank, the 128 conventional pages and the modem span adopted as touching runs, the pil-tail adopted; the Final map:
++// those 2 MiB conventional, the firmware's reserved PIL row behind them (type 0), nothing over the rest of the bank.
++void held_setup(int level, unsigned int outside_count, int bad_map) {
++  mp_zero(&g_plan, sizeof(g_plan)); mp_zero(g_tree, sizeof(g_tree)); g_debug[0] = 0;
++  g_plan.level = (unsigned int)level; g_plan.bank_count = 1;
++  range(&g_plan.banks[0], 0x80000000ULL, 0x100000000ULL);
++  g_plan.outside_count = outside_count;
++  range(&g_plan.outside[0], 0x89d80000ULL, 0x9b000000ULL);
++  range(&g_plan.outside[1], 0x9ee00000ULL, 0xa3400000ULL);
++  g_held_map[0].base = 0x89d80000ULL; g_held_map[0].size = 0x80000ULL; g_held_map[0].attribute = 0; g_held_map[0].type = 7; g_held_map[0].pad = 0;
++  g_held_map[1].base = 0x89e00000ULL; g_held_map[1].size = 0x19700000ULL; g_held_map[1].attribute = 0x400; g_held_map[1].type = 0;
++  g_held_map[1].pad = 0;
++  if (bad_map) { g_held_map[1].base = g_held_map[0].base; }
++}
++void held_write(UINTN offset) { g_m.Held = offset; MemoryPlanAdtHeld(g_tree, &g_m, &g_plan, g_held_map, 2); }
 +'''
-+glue = offsets + allocate + write + post
++held_pre = r'''
++// The held list's writer runs after ExitBootServices: no Print, and DEBUG is the RAM ring (one formatted line here).
++#define DEBUG_ERROR 0x80000000u
++char g_debug[256];
++static void host_debug(unsigned int mask, const char *fmt, ...) {
++  va_list ap; (void)mask; va_start(ap, fmt); vsnprintf(g_debug, sizeof(g_debug), fmt, ap); va_end(ap);
++}
++#define DEBUG(x) host_debug x
++'''
++glue = offsets + allocate + write + held_pre + held + post
 +
 +MiB, GiB = 1 << 20, 1 << 30
 +OUT_OF_RESOURCES = 0x8000000000000002
@@ -5381,6 +5728,9 @@ index 0000000..b71b05c
 +    lib.refuse.argtypes = [ctypes.c_uint64, ctypes.c_size_t]
 +    lib.refused_step.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
 +    lib.refused_step.restype = ctypes.c_size_t
++    lib.held_setup.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_int]
++    lib.held_write.argtypes = [ctypes.c_size_t]
++    ring = (ctypes.c_char * 256).in_dll(lib, 'g_debug')
 +    events = ctypes.c_uint.in_dll(lib, 'g_events')
 +    log = (ctypes.c_char * 192 * 64).in_dll(lib, 'g_event')
 +    plan = ctypes.cast(lib.g_plan, ctypes.POINTER(Plan)).contents
@@ -5491,6 +5841,28 @@ index 0000000..b71b05c
 +    lib.reset(0)
 +    assert lib.refused_step(b'placeholders', COMPROMISED) == COMPROMISED
 +    assert log[0].value.decode() == 'DARWINBOOT: memory-plan placeholders refused: r8000000000000035' and events.value == 1
++    # ---- the held list's placeholder: 17-byte records at its offset, the map's own type per run (none / 0 / mixed here).
++    # Nothing is written without a placeholder, for a plan with no list (L1) or over a malformed map: the zeroed placeholder
++    # Boot() cleared stays zero, so a list another boot left never reaches the kernel. The RAM ring names the count.
++    H, LIST = 3200, 32 * 17
++    lib.held_setup(0, 2, 0)
++    tree[H + 10] = 0x57
++    lib.held_write(2 ** 64 - 1)                                       # an ADT without the placeholder
++    assert tree[H + 10] == 0x57 and ring.value == b''
++    lib.held_setup(0, 2, 0)
++    tree[H + 10] = 0x57
++    lib.held_write(H)
++    rows = [(U64(H + 17 * i), U64(H + 17 * i + 8), tree[H + 17 * i + 16]) for i in range(3)]
++    assert rows == [(0x80000000, 0x89d80000 - 0x80000000, 0xff), (0x9b000000, 0x9ee00000 - 0x9b000000, 0),
++                    (0xa3400000, 0x100000000 - 0xa3400000, 0xfe)], rows
++    assert not any(tree[H + 51:H + LIST]) and tree[H + LIST] == 0    # the unused records are zero; nothing past the property
++    assert ring.value == b'DARWINBOOT: held list 3 run(s), listed 1\n'
++    lib.held_setup(1, 0, 0)                                           # an L1 boot has no list to publish
++    lib.held_write(H)
++    assert not any(tree[H:H + LIST]) and ring.value == b''
++    lib.held_setup(0, 2, 1)                                           # a malformed Final map: no list
++    lib.held_write(H)
++    assert not any(tree[H:H + LIST]) and ring.value == b''
 +print('PASS: MemoryPlanAllocate prints the plan before the first AllocatePages, one line per run; a refused run ends as L1 with '
 +      'the placeholders holding it; every refusal names its step and status')
 diff --git a/Test/test-packed-ramdisk.py b/Test/test-packed-ramdisk.py

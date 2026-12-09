@@ -113,11 +113,12 @@ class OptionalWhy(unittest.TestCase):
         """/chosen/piano-inherited-dma-why (32 zeroed bytes, DarwinBoot 0006's diagnostic record): never part of the six-name
         set, added only on request to a complete set, and its presence changes no answer of the set's readers."""
         six = x.add_memory_plan_placeholders(old_tree())
-        self.assertEqual(x.OPTIONAL_PLACEHOLDERS, (('piano-inherited-dma-why', 32),))
+        self.assertEqual(x.OPTIONAL_PLACEHOLDERS, (('piano-inherited-dma-why', 32), ('darwinboot-memory-held', 544)))
         self.assertNotIn('piano-inherited-dma-why', x.NAMES)
+        self.assertNotIn('darwinboot-memory-held', x.NAMES)
         self.assertEqual(len(x.NAMES), 6)
         self.assertEqual(x.optional_properties(six), {})
-        seven = x.add_optional_placeholders(six)
+        seven = x.add_optional_placeholders(six, ['piano-inherited-dma-why'])
         self.assertEqual(len(seven), len(six) + 36 + 32)
         self.assertEqual(x.optional_properties(seven), {'piano-inherited-dma-why': bytes(32)})
         self.assertEqual(x.add_optional_placeholders(six, ['piano-inherited-dma-why']), seven)
@@ -151,6 +152,40 @@ class OptionalWhy(unittest.TestCase):
         t[props_end:props_end] = prop('piano-inherited-dma-why', bytes(32))
         struct.pack_into('<I', t, off, struct.unpack_from('<I', t, off)[0] + 1)
         return t
+
+    def test_the_held_list_placeholder_is_optional(self):
+        """/chosen/darwinboot-memory-held (DarwinBoot 0006's held list: 32 records of base / size / the EFI type byte, 544
+        zeroed bytes): the second optional placeholder, the record's rules exactly. Never part of the six-name set; added on
+        request or with all the optional ones, after the record; a hand-written byte in it is not a universal ADT."""
+        six = x.add_memory_plan_placeholders(old_tree())
+        self.assertEqual(x.OPTIONAL_PLACEHOLDERS, (('piano-inherited-dma-why', 32), ('darwinboot-memory-held', 32 * 17)))
+        held = x.add_optional_placeholders(six, ['darwinboot-memory-held'])
+        self.assertEqual(len(held), len(six) + 36 + 544)
+        self.assertEqual(x.optional_properties(held), {'darwinboot-memory-held': bytes(544)})
+        both = x.add_optional_placeholders(six)
+        self.assertEqual(len(both), len(six) + 2 * 36 + 32 + 544)
+        self.assertEqual(x.optional_properties(both), {'piano-inherited-dma-why': bytes(32), 'darwinboot-memory-held': bytes(544)})
+        self.assertEqual(x.add_optional_placeholders(x.add_optional_placeholders(six, ['piano-inherited-dma-why']),
+                                                    ['darwinboot-memory-held']), both)
+        # one more property of /chosen, in the record's order; the six names and the old-FD readers see nothing new
+        off, _ = x.find_chosen(both)
+        six_off, _ = x.find_chosen(six)
+        self.assertEqual(struct.unpack_from('<I', both, off)[0], struct.unpack_from('<I', six, six_off)[0] + 2)
+        self.assertEqual(both.index(b'piano-inherited-dma-why\0') < both.index(b'darwinboot-memory-held\0'), True)
+        self.assertTrue(x.has_memory_plan(both) and x.has_memory_plan(held))
+        self.assertEqual(x.memory_plan_properties(both), x.memory_plan_properties(six))
+        self.assertEqual(x.memory_plan_properties(held), x.memory_plan_properties(six))
+        self.assertEqual(x.ensure_memory_plan_placeholders(both), both)
+        self.assertEqual(x.ensure_memory_plan_placeholders(held), held)
+        parsed, end = load('adt_dump', TOOLS / 'adt-dump.py').parse(both)
+        self.assertEqual(end, len(both))
+        for odd in (['darwinboot-memory-held-list'], ['darwinboot-memory-held', 'piano-memory-plan']):
+            with self.assertRaisesRegex(ValueError, 'not an optional placeholder'):
+                x.add_optional_placeholders(six, odd)
+        dirty = bytearray(held)
+        dirty[dirty.index(b'darwinboot-memory-held\0') + 36 + 17 * 3] = 0x57
+        with self.assertRaisesRegex(ValueError, 'darwinboot-memory-held must be a 544-byte zeroed placeholder'):
+            x.ensure_memory_plan_placeholders(bytes(dirty))
 
 
 class GeneratedAdt(unittest.TestCase):

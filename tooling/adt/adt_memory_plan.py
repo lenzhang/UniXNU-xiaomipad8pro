@@ -18,6 +18,13 @@ piano-inherited-dma-why is OPTIONAL and never part of that set: 32 zeroed bytes 
 with why the inherited-DMA reads answered as they did (DarwinBoot 0006 InheritedDma.h ExtraRamWhyEncode; k27 0144 prints it). The FD
 writes it only when it is in /chosen with exactly that size; an ADT without it boots exactly as before. memory_plan_properties and
 has_memory_plan see the six names only; optional_properties returns it; add_optional_placeholders adds it to a complete set.
+
+darwinboot-memory-held is the second optional one: 544 zeroed bytes (32 records of 17: base, size, the EFI type byte) the
+hand-off fills after ExitBootServices with the held list (DarwinBoot 0006 MemoryPlanHeld; k27 0143 prints it): the DRAM below
+4 GiB the VM does not manage, run by run, each with the type the final EFI map showed for it. The same rules: written only into
+a placeholder of exactly that size, an ADT without it boots exactly as before, never part of the six-name set. The pair rule
+(tooling/persist/maint-session.py) reads the optional names too, so an ESP that carries it is installed only with a DarwinBoot
+that writes it: the FD and its ESP move together.
 """
 import struct
 from pathlib import Path
@@ -33,6 +40,7 @@ PLACEHOLDERS = (
 NAMES = frozenset(name for name, _ in PLACEHOLDERS)
 OPTIONAL_PLACEHOLDERS = (
     ('piano-inherited-dma-why', 32),
+    ('darwinboot-memory-held', 32 * 17),
 )
 OPTIONAL_NAMES = frozenset(name for name, _ in OPTIONAL_PLACEHOLDERS)
 
