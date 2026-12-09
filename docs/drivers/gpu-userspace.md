@@ -1,5 +1,8 @@
 # GPU userspace on the A830: the VM's Metal plugin, Turnip on Adreno830's ABI v2
 
+> Current builds stage [DirectMetal](../directmetal-directinfer.md) for A830 user-client ABI 6.
+> The Turnip paths and experiments below describe earlier releases. Historical source paths refer to the driver project.
+
 ## Daily status (2026-11-27)
 
 The installed daily build is **v13.1y12q**. WindowServer and apps use the Adreno 830 Metal plug-in. The November 26
@@ -17,13 +20,14 @@ with no GPU open refusals or page faults. [November 26 Metal results](../results
   [November 27 Chrome results](../results-2026-11-27.md#chrome)
 - **Safari on installed v13.1y12o, November 26.** WebGPU and WebGL 2 passed. On the earlier v13.1y12m check the WebGPU
   page ran at about 52 fps with correct readback. [November 26 browser follow-up](../results-2026-11-26.md#v131y12o-installed)
+- **GPU memory headroom, December 10 (tool only; no tablet run yet).** `tooling/native/piano-gpubench` builds a bare `piano-gpubench` with headless modes for an ssh shell: `--alloc-climb S M` holds S GiB of private Metal buffers a step up to M GiB (one line a step: bytes held, alloc ok or refused, ms; SIGUSR1 holds the climb and the next SIGUSR1 resumes it; the top line carries the ceiling in bytes), with `--purgeable-test` and `--wire-hold` beside it, and [`mem-headroom-run.sh`](../../tooling/native/mem-headroom-run.sh) runs the memory session's a-f on one pad: idle, the climb, a 60 s quiet time and the resume, `memory_pressure -l warn` then `-l critical`, a wired shortage and the release, every level and allocator under a timer of its own that restores `-l normal`, writing `steps.csv` and one `HEADROOM PASS|FAIL|VOID` line. Host-tested over a fake pad and with the real binary; the pad gates are open.
 
 The installed ten-minute Metal sustain run is complete. Chrome on RAM boots remains open.
 [Installed Metal sustain results](../results-2026-11-27.md#sustained-metal-3d-installed-v131y12q) · [Support status](../STATUS.md) · [Hardware backlog](../BACKLOG-hardware.md) · [Metal sustain check](../tools/metal-sustain.md)
 
 ## Metal bridge host audit
 
-The in-tree patch series lives under `tooling/metal/turnip-a830/`. Mesa 0016 carries the ABI reply-length, fence and CPU lease fixes.
+The legacy patch series lived under `DirectMetal/turnip-a830/`. Mesa 0016 carries the ABI reply-length, fence and CPU lease fixes.
 Frontend 0012 leaves a failed command's drawable unpresented and lets the completion handler report the error. The optional GPU-private
 allocation remains gated on the existing Query bit and limited to internal, GPU-only scratch. Import and map rollback preserve the
 kernel's ownership until backing can safely be released.
@@ -37,10 +41,125 @@ path remapping through `PIANO_METAL_BRIDGE`; the existing archive remains approp
 The offline host suite uses the real kernel-side BO, VM, ring and user-client code with software CP/SMMU peers. The focused
 `--bridge-regressions` run needs binaries with both patches. It covers fence values in the upper 32-bit half and rollover, an empty
 submit behind pending work, malformed reply and CPU-view lengths, an injected reset status in a wait-any call, and successful and
-refused Metal command buffers with drawable handlers. [Host runner](../../tooling/metal/check-turnip-a830-host.py) · [Fix-image gate](gpu.md#fix-image-gate)
+refused Metal command buffers with drawable handlers. [Host runner](https://github.com/lenzhang/DirectMetal) · [Fix-image gate](gpu.md#fix-image-gate)
 
 The RenderBox and Core Animation trace tool checks arguments and reports setup, completion and PNG export errors. It releases its
-IOSurface, pixel-buffer and Core Graphics references on exit. [Render trace source](../../tooling/metal/turnip-a830/render_trace_host.mm)
+IOSurface, pixel-buffer and Core Graphics references on exit. [Render trace source](https://github.com/lenzhang/DirectMetal)
+
+## Direct statistics on demand
+
+The Metal Direct driver (`DirectMetal/c179/direct`, `libpiano_a830_direct`) keeps always-on counters, and any
+process that loaded it prints them once on request. Nothing has to be stopped or relaunched, and no environment
+variable is needed (W-103, W-104, W-107, W-108, W-109).
+
+```sh
+notifyutil -p com.unixnu.piano.direct.stats
+log show --last 2m --style compact --info \
+    --predicate 'subsystem == "com.unixnu.piano.direct" AND category == "stats"'
+```
+
+- **The trigger is a Darwin notification**, `com.unixnu.piano.direct.stats`; it uses no signal and no file polling.
+  The driver registers it when its device opens, on a utility-QoS serial queue of its own. Every process with
+  the driver loaded (WindowServer and the apps) answers once.
+- **The output goes to os_log**, subsystem `com.unixnu.piano.direct`, category `stats`. With
+  `PIANO_METAL_DIRECT_STATS=1` it is also echoed to stderr.
+- **Line format:** each answer is one line per group,
+  `direct_stats v=1 pid=P proc=NAME group=G key=value ...`. The block opens with `group=header` and closes with
+  `group=end lines=N truncated=0|1`, where N counts the group lines before it.
+- **Repeated cadence lines:** after the end line, the dump repeats the driver's 10 s cadence
+  lines as they stand (`native-metal direct: batched_jobs=...`, fence waits, pass and invalidation reasons).
+  They keep their own format, and the parser skips them.
+- **Values and names:** values are integers, a decimal, a token (`[A-Za-z0-9._-]`; anything else becomes `_`),
+  or a comma list of integers. Names are stable; a renamed or removed key raises `v`.
+- **Counter totals:** every counter is a total since the process loaded the driver. Two dumps subtract.
+- **A dump never ends the process:** lines are formatted one at a time into a fixed buffer and logged as they
+  are made. A failed allocation or lock while a group is collected leaves that group out and sets
+  `truncated=1` on the end line.
+
+**Cost.**
+- Counting uses relaxed atomics, and nothing on the draw path takes a lock.
+- A command buffer's stage record is a few stores into a per-queue ring. The ring is a seqlock: a writer that finds
+  its slot busy drops the record and counts it in `dropped`.
+- Each command buffer adds three clock reads (encode, submitted, completed). The commit and scheduled stamps reuse
+  clocks the driver already reads.
+- The ring holds 8 records for each of the queue's `maxCommandBufferCount` buffers (512 records of 80 B for the
+  default 64), allocated on the queue's first record.
+
+**Stage intervals.** Each queue line carries the intervals over the records still in its ring, as
+`p50,p90,p99,max` in µs (nearest rank). Records whose buffer failed (`errors`) are left out.
+
+| interval | from | to |
+|---|---|---|
+| `encode_us` | first encoder, or commit when there is none | commit |
+| `submit_us` | commit | last kernel job accepted (`commitAndWaitUntilSubmitted` returns here) |
+| `schedule_us` | commit | scheduled handlers |
+| `gpu_us` | submitted | GPU end, on the GPU clock correlated to host time; retired when uncorrelated |
+| `retire_us` | GPU end | the driver saw the retire |
+| `callback_us` | retired | completed handlers start |
+| `total_us` | encode | completed handlers start |
+
+**Schedule order (W-104).** A command buffer's scheduled callback ran before or after its render finished on the GPU.
+`unknown` means the GPU end time was not correlated, the buffer failed, or a stamp was missing.
+
+**Groups and keys.**
+
+| group | key | value |
+|---|---|---|
+| header | `dump` | dumps answered by this process, this one included |
+| header | `uptime_s` | seconds since the driver's device opened |
+| header | `queues` | live command queues; one `queue` line each |
+| queue | `queue` | the queue's number in this process (creation order); a queue's label, which is client text, is never logged |
+| queue | `capacity` | ring records |
+| queue | `recorded` | records ever pushed |
+| queue | `dropped` | records dropped at a busy slot |
+| queue | `records` | records in the ring the intervals are taken over |
+| queue | `window_s` | seconds from the oldest record's encode to the newest record's completion |
+| queue | `gpu_clock` | records whose GPU end came from the GPU clock |
+| queue | `errors` | records of failed buffers |
+| queue | `encode_us` `submit_us` `schedule_us` `gpu_us` `retire_us` `callback_us` `total_us` | p50,p90,p99,max µs |
+| queue | `passes` | render passes (encoders) per buffer, p50,max |
+| queue | `draws` | draws per buffer, p50,max |
+| queue | `worker_jobs` | kernel jobs the device worker submitted while it ran this buffer's tasks, p50,max. Jobs other threads submit meanwhile (a synchronous `replaceRegion` / `getBytes`) are not counted; a batch leader carries the jobs it submits for its followers, and a drain inside the run can submit an earlier buffer's batched passes |
+| queue | `scheduled_before_gpu_done` `scheduled_after_gpu_done` | the ring's records by schedule order |
+| schedule | `before_gpu_done` `after_gpu_done` `unknown` | all command buffers since load, by schedule order |
+| schedule | `surface_before_gpu_done` `surface_after_gpu_done` `surface_unknown` | the same for buffers that wrote an IOSurface |
+| cpu_copy | `replace` `get_bytes` | `replaceRegion` / `getBytes` on a texture: calls,bytes,us,max_us |
+| cpu_copy | `blit_upload` `blit_readback` | buffer to texture and texture to buffer blits copied by the CPU |
+| cpu_copy | `texture_copy` | texture to texture blits copied by the CPU |
+| cpu_copy | `mipmap` | `generateMipmaps` levels read and written by the CPU |
+| cpu_copy | `staging` | engine copies through a staging buffer in `transfer_texture` (also counted in the cause above them) |
+| texture_transfer | `uploads_direct` `uploads_staged_busy` `uploads_staged_ubwc` `uploads_waited` | `replaceRegion` uploads: written by the CPU directly, staged and copied by the 2D engine because the texture is busy or UBWC, or written after waiting for that texture's jobs |
+| texture_transfer | `upload_bytes_direct` `upload_bytes_staged` | uploaded bytes by path |
+| texture_transfer | `readbacks_cpu` `readbacks_waited` `readbacks_gpu` `readback_bytes` | `getBytes` readbacks: CPU copies, those that waited for the texture's writers, UBWC copies by the 2D engine, bytes |
+| texture_transfer | `gpu_copies` `gpu_copy_blits` `gpu_copy_bytes` | texture-to-texture copies on the 2D engine: calls, rectangles, bytes |
+| texture_transfer | `cpu_copies_wide_samples` `cpu_copies_unaligned` `cpu_copy_bytes` | texture copies by the CPU: wide MSAA blocks, unaligned linear planes, bytes |
+| texture_transfer | `cpu_upload_us` `cpu_staging_us` `cpu_readback_us` `cpu_copy_us` | CPU time of the copies above, µs |
+| texture_transfer | `uploads_staging_refused` | busy uploads that found no staging memory and waited for the texture |
+| pipeline | `render_created` `render_failed` `compute_created` `compute_failed` | pipeline state objects asked for |
+| pipeline | `render_create_us` `compute_create_us` | µs creating them: sum,max |
+| pipeline | `creating_peak` | most pipeline creations at once |
+| pipeline | `render_cache_hits` `render_compiled` `render_translated` | render pipeline cache: hits, native compiles, translations |
+| pipeline | `compute_cache_hits` `compute_cache_misses` | compute shader cache |
+| pipeline | `key_calls` `key_bytes_hashed` | shader key derivations and the bytes they hashed |
+| pipeline | `key_material_bytes` `key_material_peak_bytes` | bytes held by live pipeline cache keys, now and at most |
+| pipeline | `nam_containers_hashed` `nam_container_bytes_hashed` | NAM shader containers hashed and their bytes |
+| submit | `kernel_jobs` | kernel jobs PianoA830 accepted |
+| submit | `command_buffers` | command buffers created |
+| reach | `implied_twin` | textures the commit added to argument-buffer lookups because another texture of the same IOSurface was declared, not they themselves. Counted once per compute encoder, or per stage of a render encoder, that looks textures up, and again when a kernel follows further `useResource` calls or an indirect command buffer runs. Reachable, not read: no counter sees what a shader reads |
+| reach | `implied_memory` | likewise, because the parent of the view, the buffer under it or a texture over the same bytes was declared |
+| reach | `implied_set` `implied_queue_set` | likewise, because a residency set of the command buffer or of the queue holds them |
+| reach | `implied_surface` | how many of the four above lie on an IOSurface |
+| reach | `unreachable_kernel` `unreachable_draw` | texture handles in the argument buffers of a dispatch, or of a stage of a draw, that the lookup does not have: a read through this handle returns zeros. Whether the shader reads it is not known. A draw's are counted once per change of pipeline, buffers or declared resources |
+| reach | `unreachable_surface` | how many of those belong to a live texture on an IOSurface |
+| reach | `unreachable_sibling` | how many of those belong to a texture whose heap or buffer has another texture that the lookup does have. Metal reaches these |
+| reach | `empty` | handles of 0 in the same places: nothing was written there |
+| reach | `unread` | places the count could not read: a private buffer, an offset past its end, an argument buffer behind another one, a bindless array past its 64th texture |
+| reach | `unbound_kernel_texture` `unbound_draw_texture` `unbound_draw_buffer` | slots a shader uses that had no texture, or no buffer; they read zeros |
+| reach | `arguments_dropped` | resources given to an argument encoder that had no argument buffer |
+| reach | `mipmaps_skipped` | `generateMipmaps` calls the driver left out |
+| end | `lines` `truncated` | group lines in this dump; 1 when a group was left out (an allocation or lock failed while it was collected), else 0 |
+
+The host bundle case `dm-175` posts the notification in its own process, checks every group, and prints a dump.
 
 ## Historical GPU bring-up
 
@@ -52,15 +171,15 @@ those builds. The [first desktop work](#desktop-readiness-2026-11-11) follows th
 WindowServer and every other Metal client get a real Metal device on piano's Adreno 830. The userspace is the one that drew the macOS 27
 desktop in the VM (`NativeAdrenoMetal.bundle`: plugin, frontend, Rust bridge, metal2vulkan, Turnip). Only Turnip's transport changes.
 In the VM, Turnip's darwin backend reached the host GPU through virtio-gpu (the `dwv` backend, accelerator open type 0x4149).
-Natively it uses its NativeAdreno backend (open type 0x4147) on Adreno830's user client, as on the OnePlus 13T.
+Natively it uses its NativeAdreno backend (ABI v4, open type 0x44147) on Adreno830's user client, as on the OnePlus 13T.
 
 | Piece | Natively | Source |
 |---|---|---|
-| `Contents/MacOS/NativeAdrenoMetal` (plugin + frontend + bridge) | the VM's plugin and bridge, its frontend with one patch, plus an abort reporter, linked here (CDHash `3b48e955…` with frontend 0003, 2026-11-12; `9c42e844…` since the evening of 2026-11-11; the login run had the VM's binary, `ea549d13…`). The objects are compiled without objc_msgSend selector stubs, which makes the link reproducible | the repo-owned plugin adapter, UniXNU-turnip `drivers/AdrenoMetal` + `tooling/metal/turnip-a830/frontend/`, `tooling/metal/turnip-a830/abort_reporter.mm`, verified `PIANO_METAL_BRIDGE` archive |
-| `Contents/MacOS/libvulkan_freedreno.dylib` (Turnip) | rebuilt: the VM's Mesa tree, `NativeAdrenoABI.h` v2, 8 patches (CDHash `33f6503b…` with 0008, 2026-11-12; `5efbe639…` with 0006; `205e665f…` with 0004/0005, `031df58a…` with 3, `eaa367a2…` with 2 in the login run; cold builds byte-identical) | Mesa `cecc0e9` + 23 VM-era patches (`tooling/metal/UPSTREAM`) + `tooling/metal/turnip-a830/mesa/` |
+| `Contents/MacOS/NativeAdrenoMetal` (plugin + frontend + bridge) | the VM's plugin and bridge, its frontend with one patch, plus an abort reporter, linked here (CDHash `3b48e955…` with frontend 0003, 2026-11-12; `9c42e844…` since the evening of 2026-11-11; the login run had the VM's binary, `ea549d13…`). The objects are compiled without objc_msgSend selector stubs, which makes the link reproducible | the repo-owned plugin adapter, UniXNU-turnip `drivers/AdrenoMetal` + `DirectMetal/turnip-a830/frontend/`, `DirectMetal/turnip-a830/abort_reporter.mm`, verified `PIANO_METAL_BRIDGE` archive |
+| `Contents/MacOS/libvulkan_freedreno.dylib` (Turnip) | rebuilt: the VM's Mesa tree, `NativeAdrenoABI.h` v2, 8 patches (CDHash `33f6503b…` with 0008, 2026-11-12; `5efbe639…` with 0006; `205e665f…` with 0004/0005, `031df58a…` with 3, `eaa367a2…` with 2 in the login run; cold builds byte-identical) | Mesa `cecc0e9` + 23 VM-era patches (`DirectMetal/UPSTREAM`) + `DirectMetal/turnip-a830/mesa/` |
 | `Contents/Info.plist` | the VM's (`org.droidvm.NativeAdrenoMetal`, a legacy bundle identifier kept as staged; principal class `NativeAdrenoMetalDevice`) | |
 
-The Turnip patches (`tooling/metal/turnip-a830/mesa/`):
+The Turnip patches (`DirectMetal/turnip-a830/mesa/`):
 - `0001-turnip-darwin-native-a830.patch`:
   - The virtio-gpu backend runs only with `TU_DARWIN_VIRTGPU=1` (`=probe`: the VM's board probe). So no Metal process opens the
     accelerator with type 0x4149.
@@ -113,7 +232,7 @@ The Turnip patches (`tooling/metal/turnip-a830/mesa/`):
   memory; every GPU process was asked for its cached BOs; made after N waits`).
   [Out of device memory on the first desktop sessions](#out-of-device-memory-on-the-first-desktop-sessions-2026-11-12).
 
-The frontend patches (`tooling/metal/turnip-a830/frontend/`, applied in order after `tooling/metal/turnip-a830/frontend/piano-frontend-patch.py`):
+The frontend patches (`DirectMetal/turnip-a830/frontend/`, applied in order after `DirectMetal/turnip-a830/frontend/piano-frontend-patch.py`):
 - `0001-…patch`: the stderr copy of its `NBLOG` lines is rate-limited per call site (8 lines, then the 16th, 32nd, … with the count);
   `no device answer` goes to the unified log only; `computeCommandEncoderWithDispatchType:` with a concurrent type returns the serial
   encoder instead of failing the command buffer.
@@ -129,44 +248,27 @@ The frontend patches (`tooling/metal/turnip-a830/frontend/`, applied in order af
 
 The abort reporter (`abort_reporter.mm`, ours) is NativeSoftMetal's, see the desktop section.
 
-ABI: `NativeAdrenoABI.h` from `package/PianoA830/` when the kernel side has it, else Adreno830 `1a13210`'s
-(SHA-256 `20ac9298…70d2` by default for an explicit override). The backend also uses one name v2
-lacks, `NativeAdrenoParamsOwnedCoherent` (Adreno740's v2 flag for IO-coherent BOs, value 2), added by
-`tooling/metal/turnip-a830/NativeAdrenoABICompat.h`. Adreno830 never sets it, so CPU views of BOs stay write-combined.
-
-Turnip uses selectors 1–16 with either setting of `piano-gpu-abi-ext`. The optional NativeMetal extension uses the same `0x4147`
-client and NTNL tunnel. Check Query flags `0x08` and `0x10` for the fixed manifest and its tagged-entry/surface-generation support.
-Each Method 19 request has room for 128 IBs. Split a larger workload and use the returned fences to chain requests. See the
-[PianoA830 ABI](gpu.md#5-iokit-family--abi) for the wire records and the A830's FIFO and cache behavior.
-
-NativeMetal's XNU backend at `b17c4b7` accepts A740 and A750 chip IDs. A830 needs its own chip support and Gen8 command emission.
-The backend can fall back from variable-length Method 21 to fixed Method 19 and from the shared `STAT` page to fence calls.
-PianoA830 uses its existing cache maintenance for both plain and manifest submissions. The type-0 OpenGL drawable broker is a
-separate client contract.
+The current kernel and both userland drivers require ABI v5 from
+`package/PianoA830/adreno830/NativeAdrenoABI.h`. GPU clients open with
+`NativeAdrenoPluginOpenType` (`0x54147`) and submit through selector 22.
+The request keeps executable IBs and resource pins separate. Query carries
+the connection's pin ceiling. The access manifest provides per-surface
+write fences and can use conservative accounting when the write set overflows.
+See the [PianoA830 ABI](gpu.md#5-iokit-family--abi) for the wire records.
 
 ### 2. Build, check, stage
 
-Supply the verified Mesa, frontend, bind-helper and path-remapped bridge inputs before building the bundle.
-Set `PIANO_A830_METAL=0` for an image that omits this staging step.
-[Metal inputs](../../tooling/metal/UPSTREAM)
+Stage the signed DirectMetal release from the repository root on a Mac.
 
 ```sh
-tooling/metal/build-turnip-a830.sh           # -> out/turnip-a830/NativeAdrenoMetal.bundle (about 50 s cold on the M1 Pro, seconds after)
-python3 tooling/metal/check-turnip-a830-host.py   # the offline ABI handshake and the plugin checks (§3), about a minute
-# staging alone (build-native-image.sh does it by itself when PianoA830 is linked):
-python3 tooling/k27/stage-soft-metal.py --out out/turnip-a830/stage \
-  --file out/turnip-a830/tu-debug:private/var/ngpu/debug/tu-debug out/turnip-a830/NativeAdrenoMetal.bundle
+bash tooling/pipeline/bundle.sh out/turnip-a830
+(cd out/turnip-a830 && shasum -a 256 -c SHA256SUMS)
 ```
 
-`tooling/k27/build-native-image.sh` builds and stages this whenever `PianoA830` is linked, either from the list or from
-`PIANO_EXTRA_KEXTS`. `PIANO_A830_METAL=0|1` overrides that. The result goes to `out/turnip-a830/stage/{scratch-data.img,kernel.macho.trustcache}`,
-and the image takes those files unless `PIANO_SEED` / `PIANO_TRUST` name others. The staging is redone only when the input seed, the
-input trust cache, the stage script, the bundle's files or `PIANO_A830_TU_DEBUG` change (`out/turnip-a830/stage/stamp`).
-For reproducibility, Mesa's generators run with `PYTHONHASHSEED=0`, and the plugin's objects are
-compiled without objc_msgSend selector stubs (ld-1267 orders the stubs it makes differently from link to link; without them ten links
-were identical). So the staged seed keeps its identity across rebuilds (the login run of 2026-11-11 had the VM's binary).
-`PIANO_A830_TU_DEBUG` defaults to `sysmem` (no GMEM rendering, the plan's first bring-up setting); `PIANO_A830_TU_DEBUG=` stages none.
-NativeSoftGpu and PianoA830 together are refused: Metal takes the first accelerator and SkyLight the first device's port.
+The current plug-in is `out/turnip-a830/pure-direct/NativeAdrenoMetal6.bundle`.
+`tooling/k27/build-native-image.sh` stages it when PianoA830 is linked. Set `PIANO_A830_METAL=0` to omit it.
+See [pack inputs](../directmetal-directinfer.md) for local cache and verification instructions.
+
 
 Measured 2026-11-11: the staged seed is 124.6 MB packed (the input was 84.0 MB), so the macOS RAM image grows by about 40 MB to about 245 MB.
 Check that ABL's `max-download-size` takes it before the first run.
@@ -176,7 +278,7 @@ Check that ABL's `max-download-size` takes it before the first run.
 The bundle's own arm64e Turnip runs on this Mac against Adreno830's host copy of its kernel stack. That is
 `tests/hostsim/host_gpu_service.cpp` with `HOSTSIM_GPU=a830`: the real GPU-context bring-up, VM, ring, submit and user-client code
 over software SMMU and CP peers, the A830's device facts and the render server's slot-0 window. The host copy is reached through its
-IOKit shim (`DYLD_INSERT_LIBRARIES`). The shim answers as the tablet must: service `AGXAccelerator`, open type 0x4147 only, every
+IOKit shim (`DYLD_INSERT_LIBRARIES`). The shim answers as the tablet must: service `AGXAccelerator`, open type 0x44147 only, every
 method through the NTNL tunnel of one admitted selector. PAC is active for arm64e processes on this Mac, so the pointer-authentication
 ABI is exercised too. No GPU is used. The software CP retires every submission without executing it, so no pixel is checked.
 
@@ -188,9 +290,15 @@ Result 2026-11-11, all pass:
 - `deferred_bo`: the normal mode and 6 error modes (busy, fence, free, lease, view, map cleanup). Two of the test's expectations
   are the 13T Turnip's policies, which this Turnip does not share:
   - the BO cache keeps a freed small BO, so mode `normal` runs with the cache off;
-  - the deferred-free queue grows instead of waiting for the GPU at 256 entries; `pressure` is checked for exactly that.
+  - the deferred-free queue grows instead of waiting for the GPU at 256 entries; `pressure` is checked for exactly that. Since
+    Mesa 0028's bound (2026-12-11) it has two caps, 1024 records and 256 MiB of BOs (`TU_DARWIN_RETIRE_CAP`,
+    `TU_DARWIN_RETIRE_PENDING_MB`; 0: none): past either, a free waits for the fence the oldest record is held behind (eight slices
+    of 250 ms at most, the sweep after each) and the ring takes one record only when that wait saw no progress; the first pass of
+    a capacity retry waits the same way once. A purge the kernel answers Busy (a job of the connection in flight) releases the BO
+    instead of leaving it pending. Modes `bounded` (cap 8) and `bounded-bytes` (1 MiB, 64 records) queue that many frees behind a
+    pending fence without a wait and check that the next one waits.
 - `plugin_smoke` (AdrenoMetal's `NativeTurnipSmoke.h`): a fill, a compute pipeline and a render pass, compiled by ir3 for the A830.
-- `plugin_host` (`tooling/metal/turnip-a830/plugin_host.mm`), with both page sizes: the staged `NativeAdrenoMetal` itself. Its frontend
+- `plugin_host` (`DirectMetal/turnip-a830/plugin_host.mm`), with both page sizes: the staged `NativeAdrenoMetal` itself. Its frontend
   opens the device on this Turnip. The bridge's AIR fixtures are translated (AIR → SPIR-V → NIR → ir3), then a compute dispatch, a
   render pass into an IOSurface and a blit run. All 3 command buffers complete, with 3 kernel submissions and 1 BoImport (the path of
   WindowServer's framebuffers).
@@ -221,7 +329,7 @@ Read from Turnip's darwin backend, the plugin and the frontend. The hostsim alre
      (default 1) is the A/B switch that removes the pair again in `AGXAccelerator::start`.
    - It is registered only when the GPU is up: before then, WindowServer must find no accelerator, or a software one.
    - Only one accelerator may be in the KC.
-2. **Connections.** `newUserClient` with type **0x4147** gives one NativeAdreno client, whose user client class is
+2. **Connections.** `newUserClient` with type **0x44147** (ABI v4; the log lines below predate it and show 0x4147) gives one NativeAdreno client, whose user client class is
    `AGXDeviceUserClient` (the name the macOS sandbox profiles admit).
    - Every Metal process opens twice: Turnip's enumeration opens and closes, then the device opens. The slot must be free again
      when `IOServiceClose` returns. The VM-era native log's three `0xe00002d5` refusals were this.
@@ -242,9 +350,15 @@ Read from Turnip's darwin backend, the plugin and the frontend. The hostsim alre
    - BoAlloc (4 KiB multiples) and BoMap (at the client's iova; permissions 1 or 3, writeback 0, shareability 2).
    - BoCpuMap gives a token for `IOConnectMapMemory64(..., kIOMapAnywhere | kIOMapWriteCombineCache)`, which must be honoured as WC.
      BoCpuUnmap releases it.
-   - BoFree: `kIOReturnBusy` means try again later.
-   - BoImport pins the caller's own 4 KiB-aligned pages, for IOSurfaces. The frontend cleans and invalidates each surface's
-     range with `sys_dcache_flush` at commit and completion.
+   - BoFree: `kIOReturnBusy` means try again later. For a mapped BO of a windowed connection it also means a job in flight at
+     this request may still reach the BO indirectly. A refusal during an active Submit wrapper can precede the kernel's retirement
+     snapshot. Once the wrapper drains, a free can capture the newest outstanding fence and succeed after that fence completes,
+     even while later work runs (gpu.md, bounded retirement). BoSetPurgeable Volatile is refused
+     for as long as any job of the connection is in flight (the kernel parks only an idle window): Turnip then releases the BO
+     through BoFree instead of caching it.
+   - BoImport pins the caller's own 4 KiB-aligned pages, for IOSurfaces. The frontend calls `sys_dcache_flush` for each distinct
+     surface range at commit and completion unless the kernel publishes effective writable-import coherence (level 2 or higher).
+     See [IOSurface CPU and GPU cache policy](#iosurface-cpu-and-gpu-cache-policy).
    - Submit takes at most 128 IBs on queue 0. `kIOReturnBusy` means the ring is full, and Turnip then waits for its oldest fence.
    - WaitFence takes slices of at most 100 ms and returns `kIOReturnTimeout`.
    - GetStatus reports faults and suspends; `kIOReturnUnsupported` is accepted as "no counters".
@@ -256,6 +370,26 @@ Read from Turnip's darwin backend, the plugin and the frontend. The hostsim alre
    Adreno740's `native_adreno_fences()` export, which Adreno830 lacks (plan §3), is the way to do that. The copy must also invalidate
    the CPU's lines of those pages, because GPU writes are not coherent.
 7. **Not needed now:** virtio-gpu methods, display holds and surface-sync tickets (§6), and GPU-copy present (`fb-gpu`, `0x7000`–`0x7005`).
+
+#### IOSurface CPU and GPU cache policy
+
+Turnip requests GPU read/write permissions (3) for ordinary IOSurface imports. At level 1, `NativeAdrenoVm::attributes()` grants
+cached-coherent SMMU mappings only to GPU-read-only imports. A writable import gets `writeback=0`, the SMMU's Normal Non-Cacheable
+attribute, and outer shareability. At level 2 the writable import gets `writeback=1` and inner shareability. The published
+`NativeAdrenoCoherentImports` value is capped at 1 unless DeviceInfo advertises `NativeAdrenoDeviceCachedCoherent`.
+
+The task's existing CPU mapping follows the IOSurface allocation's CPU cache mode. The API defaults to `kIOMapDefaultCache`
+and supports copy-back/write-back allocations. The import pins the caller's range and programs GPU page tables, so GPU
+Normal Non-Cacheable says nothing about the CPU PTEs. `NativeAdrenoImportClean` describes the initial physical clean and, for a
+writable non-coherent import, invalidate before first GPU use. The VM excludes these writable imports from its per-submit
+maintenance list and import pages from its completion and unmap invalidation. Later CPU writes and GPU readback on a reused
+mapping therefore need their own coherence guarantee. [Apple IOSurface cache mode](https://developer.apple.com/documentation/iosurface/kiosurfacecachemode?language=objc)
+
+On arm64 macOS 27.2.1 (26B131) and the macOS 27.3 (26C60) target dyld cache, `libsystem_platform.dylib` implements
+`sys_dcache_flush` as `dsb ish; ret` (instruction words `d5033b9f d65f03c0`). The call orders memory accesses and performs
+zero cache-line maintenance on those builds. NAM frontend patches 0024 and 0157 preserve calls at effective levels 0 and 1
+and skip them at level 2 or higher. This policy does not use OS build IDs. The A/B override `PIANO_METAL_SURFACE_FLUSH=1|0`
+takes precedence over the diagnostic file and the kernel policy. Reused read/write surfaces still require target qualification.
 
 ### 5. Test on the tablet (main session)
 
@@ -283,7 +417,7 @@ The success lines, in order (`stderr-log=1` keeps the first 159 bytes of each wr
 
 | Line | Reading |
 |---|---|
-| `NativeAdrenoMetal: <proc>: no device: … IOServiceOpen(AGXAccelerator, 0x4147) failed: 0x…` | the kernel refused the open: `0xe00002d5` busy (no slot, or the probe's not yet freed), `0xe00002e2` not permitted or `0xe00002c1` not privileged (the open type, or the sandbox) |
+| `NativeAdrenoMetal: <proc>: no device: … IOServiceOpen(AGXAccelerator, 0x44147) failed: 0x…` | the kernel refused the open: `0xe00002d5` busy (no slot, or the probe's not yet freed), `0xe00002e2` not permitted or `0xe00002c1` not privileged (the open type, or the sandbox) |
 | `… no external-method selector is admitted for this process` | no selector answered the tunnel probe |
 | `… NativeAdreno query failed: 0xe00002c7` | Query's `abi_version` is not 2 |
 | `NativeAdreno: tu_physical_device_init failed` | GetDeviceInfo: a chip id or GMEM Turnip does not know |
@@ -303,9 +437,26 @@ The success lines, in order (`stderr-log=1` keeps the first 159 bytes of each wr
 - **First boot**: shader translation and compilation for every client (about 40 s cold in the VM). Caches go to
   `<user cache>/com.apple.metal/<bundle>/m2v` and persist with `data-persist=2`.
   A process that may write in none of the plugin's five candidates (Chrome's GPU helper: its `gpu.sb` allows only Apple's Metal cache
-  names) opens its device without the disk cache since plugin 0012 (`tooling/metal/turnip-a830/plugin/0012-*.patch`, the runtime's
+  names) opens its device without the disk cache since plugin 0012 (`DirectMetal/turnip-a830/plugin/0012-*.patch`, the runtime's
   `METAL2VULKAN_SHADER_CACHE_OPTIONAL`) and says `NativeAdrenoMetal: <prog>: no writable cache directory: opening without the m2v disk
-  cache`; its translations are then kept in memory only. Host check: `tooling/metal/turnip-a830/test-cache-fallback-host.sh`.
+  cache`; its translations are then kept in memory only. Host check: `DirectMetal/turnip-a830/test-cache-fallback-host.sh`.
+  Turnip's own ir3 object cache is Mesa's disk cache (`-Dshader-cache=enabled`, keyed on a build id taken from the Mesa tree, its patch
+  series and the ABI headers, so a compiler change cannot serve stale ir3; the VM build's static forty `1` is gone): the frontend
+  (0027 public / 0164 installed, `ShaderCacheEnv.h`) makes `<m2v>/ir3` before the first device open only where `sandbox_check` (with
+  `SANDBOX_FILTER_PATH`: the report flag alone ignores the path) allows it and sets `MESA_SHADER_CACHE_DIR` to it, else
+  `MESA_SHADER_CACHE_DISABLE=true`, so Mesa never probes `$HOME/.cache`; a value in the environment stands. A cold app launch, and the
+  second boot of a new seed, then read ir3 objects from `ir3/mesa_shader_cache` instead of compiling again (on the host over the hostsim:
+  a first process 0 hits / 2 misses, a second 3 hits / 0 misses; not yet measured on the pad: `mesa_shader_cache` directories under the user
+  cache after a Metal app runs, none from a sandboxed helper). Host checks: `test-cache-fallback-host.sh` (`--guard-only` for the guard
+  alone) and `check-turnip-a830-host.py` (section 0).
+- **Shader cache sweep**: the runtime no longer walks `<cache root>/v1` at device creation. Its `metal2vulkan-shader-cache`
+  thread still starts at open to drain queued writes, and runs `Store::sweep` at most once per device after the first
+  command-buffer submission (`DeviceShared::submit_logged`), rate-limited to once every 24 hours per cache directory by an
+  atomically written `<cache root>/v1/.sweep-stamp` that carries the counted byte total so processes skipping the walk still
+  enforce the cache cap via `evict`. Each sweep keeps the current build, the two newest other builds by use time, and the
+  shared content directory, prunes older build directories regardless of age, and never reads or removes anything outside
+  `<cache root>/v1` (leaving Turnip's sibling `<cache root>/ir3` cache untouched). Host check:
+  `DirectMetal/nam-ssbo-range/host/cachesweep/test-cache-sweep-host.sh`.
 
 ### 7. CPU fallback (lavapipe): not built
 
@@ -350,7 +501,7 @@ To switch the plugin's ICD for a CPU fallback:
 - The plugin (`NativeAdrenoMetalPlugin.mm`): GPL-2.0-or-later (the macOS-DroidVM-derived Metal plugin).
 - The bridge: metal2vulkan, GPL-2.0-or-later OR LGPL-3.0-or-later. It is linked statically into the plugin. If the bundle is ever
   published, honour the LGPL's terms for static linking.
-- Binaries are never committed. Provenance of every input: `tooling/metal/UPSTREAM`.
+- Binaries are never committed. Provenance of every input: `DirectMetal/UPSTREAM`.
 
 ### Measured 2026-11-11 07:45: the login screen on the A830
 
@@ -424,7 +575,8 @@ frontend refuses, so none of them reaches the screen (2026-11-12: the flat grey 
 Metal clients. At the login screen 7 processes had a device. After it, expect the Dock (a large slot), Finder, SystemUIServer, Control
 Centre, Notification Centre and its widget renderer (chronod), WindowManager, Spotlight, WallpaperAgent (large), TextInput and
 accessibility agents, screencaptureui on a screenshot, Safari's `com.apple.WebKit.GPU` when Safari opens, and background daemons that
-use Metal for Core ML and video (media and photo analysis, more VTDecoderXPCService instances): 15-25 live connections. The kernel has
+use Metal for Core ML and video (media and photo analysis, more VTDecoderXPCService instances): 15-25 live connections. (Since
+2026-12-23 there is no table of slots: [gpu.md](gpu.md#connections-places-in-the-gpus-address-space).) The kernel had
 32 slots in the 16 GiB table (`va=16`): slot 0 WindowServer's 1.5 GiB window (446 MiB used at the login screen), slots 1-3 large
 (512 MiB: Dock, WallpaperAgent, iconservicesagent), 28 small (448 MiB) for everyone else; a process on neither list gets a small slot
 only while more than 4 are free. Each connection holds up to 4096 objects (16384 for WindowServer, 8192 for a large client). Memory
@@ -467,7 +619,7 @@ allowed, the third gives the GPU up for the boot.
   `piano-gpu-hang-ms` (gpu.md §6).
 - Turnip `0003-turnip-darwin-failures-on-stderr.patch` (§1): device lost and failed kernel calls on stderr.
 - Frontend patch (§1): `NBLOG` rate-limited per call site on stderr, `no device answer` off the console, concurrent compute serial.
-- Abort reporter (`tooling/metal/turnip-a830/abort_reporter.mm`, ours: NativeSoftMetal's): in WindowServer, Dock, Finder,
+- Abort reporter (`DirectMetal/turnip-a830/abort_reporter.mm`, ours: NativeSoftMetal's): in WindowServer, Dock, Finder,
   SystemUIServer, ControlCenter, NotificationCenter, WindowManager, Spotlight, loginwindow, SecurityAgent and the other desktop system
   processes, an abort, an uncaught exception, a C++ terminate or a fatal signal prints `NativeAdrenoMetal: <proc>: SIGABRT`, the
   `crash message (<image>)` lines (SkyLight's and assert()'s text), `uncaught <name>`/`reason: …` and the stack as `#N <image>+0x…`,
@@ -634,12 +786,12 @@ glass login with this plugin and Mesa round, at 1280x800 (the VM-era screenshot 
 
 #### How the login window's renderers use the device (host trace)
 
-`tooling/metal/turnip-a830/render_trace_host.mm` (new) drives RenderBox and Core Animation on the build Mac through the staged
+`DirectMetal/turnip-a830/render_trace_host.mm` (new) drives RenderBox and Core Animation on the build Mac through the staged
 plugin over Adreno830's hostsim (no shader runs there), and through the Mac's own GPU for comparison. It prints every pass, pipeline,
 binding, draw and barrier they ask for. The Objective-C runtime is used to reach the frameworks; only their behaviour is observed.
 
 ```sh
-xcrun clang++ -target arm64e-apple-macos14.0 -fobjc-arc -std=c++17 -O1 -x objective-c++ tooling/metal/turnip-a830/render_trace_host.mm \
+xcrun clang++ -target arm64e-apple-macos14.0 -fobjc-arc -std=c++17 -O1 -x objective-c++ DirectMetal/turnip-a830/render_trace_host.mm \
   -o /tmp/rth -framework Foundation -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework QuartzCore \
   -framework CoreVideo
 O=out/turnip-a830; B=$O/NativeAdrenoMetal.bundle/Contents/MacOS; mkdir -p /tmp/rth-cache
@@ -647,7 +799,23 @@ DYLD_INSERT_LIBRARIES=$O/hostsim/libhostiokit.dylib HOSTSIM_GPU=a830 HOSTSIM_PAG
   TU_DEBUG=sysmem CA_MODE=1 CA_GLASS=1 CA_BACKDROP=1 /tmp/rth plugin 3200 2136 $B/NativeAdrenoMetal $B/libvulkan_freedreno.dylib /tmp/rth-cache
 ```
 
-(`$O/hostsim` is made by `check-turnip-a830-host.py`.) What it showed:
+(`$O/hostsim` is made by `check-turnip-a830-host.py`.) The observations below predate the December 27 changes.
+
+**Current device answers, December 27.** Turnip frontend patches 0028 and 0165 give every client Mac1/2, Common1–3,
+Apple1–7 and Metal3. The runtime supplies individual feature flags. The earlier image checks and
+`NMB_APP_MAC2` switch described below have retired. WindowServer still needs an eight-bit scanout format.
+Direct exposes Common1–3, Mac1/2, Apple2/3, Apple6/7, Metal3 and Metal4. Apple4 stays NO: it selects Core Animation's compute
+backdrop blur, which took 14.1 ms per frame on the tablet where the fragment blur took 4.1 (ten backdrops, 3200x2136), and the
+3.6.76 desktop corruption on that path was never explained. Compute encoders between the render or copy passes of a command
+buffer run inside the render queue's job (`PIANO_DIRECT_JOIN_COMPUTE=0` gives each a job of its own).
+`supportsTileShaders` and `supportsImageBlocks` answer NO, because only part of them works: a tile function that reaches
+single-sampled color attachments through the implicit imageblock runs as a kernel on copies of them, between two parts of its
+pass and in the same job (`DirectTile.inc`). Refused by name: memoryless attachments, layered and multisampled passes, tile
+threadgroup memory, an explicit imageblock outside the attachments (so also fragment functions' `[[imageblock_data]]`),
+dispatches of a region, and Metal 4's `dispatchThreadsPerTile:`.
+Direct advertises native FP16, cubic filtering and GMEM memoryless render targets.
+Its XR10 textures support sampling. Extended-range presentation still needs biased fragment exports and blending.
+The device name identifies the Adreno backend and the Apple Metal API for every process, including Cycles helpers.
 
 - **The device answers Apple1–7 and Metal3** to every caller. Apple4/Apple5 are global as well, keeping the family ladder monotonic;
   Apple6/Apple7/Metal3 are the owner-selected compatibility target, with no caller class or opt-in. Apple8+, Common3, Metal4 and the
@@ -660,14 +828,14 @@ DYLD_INSERT_LIBRARIES=$O/hostsim/libhostiokit.dylib HOSTSIM_GPU=a830 HOSTSIM_PAG
   backend and crashes at launch. A/B for that Mac2 rule alone: `NMB_APP_MAC2=0` in the app's environment or
   `/private/var/ngpu/debug/no-app-mac2`; log line `metal: family Mac2 answered for an app image (NAME)`. 0016 also answers
   `supportsShaderBarycentricCoordinates` from the runtime's family rows (YES here) instead of the base class's unfilled NO. Host
-  check: `tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-family-host.sh`.
+  check: `DirectMetal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/DirectMetal/turnip-a830/test-family-host.sh`.
 - **Extended-range 10-bit formats** (`supportsExtendedXR10Formats`; `BGRA10_XR`, `BGR10_XR` and their sRGB forms) are withheld
   from the render server only (WindowServer: it would pick a wide-gamut framebuffer the display chain cannot present) since
   frontend 0017; a client gets the runtime's answer (YES: the runtime makes the four formats, also over `w30r` / `w40a` surfaces).
   Until then every process but the `*Poster*` extensions was told NO, and `CAMetalLayer`, which asks the layer's device before it
   takes such a format, raised `CAMetalLayerInvalid: unsupported extended range format` in Weather's astronomy view (the app aborted
   at its first launch, 2026-12-01). A/B: `NMB_CLIENT_XR10=0` or the file `/private/var/ngpu/debug/no-client-xr10`. Host check:
-  `tooling/metal/turnip-a830/test-xr10-host.sh`. Not yet seen on the tablet: how WindowServer composites a client's XR10 layer.
+  `DirectMetal/turnip-a830/test-xr10-host.sh`. Not yet seen on the tablet: how WindowServer composites a client's XR10 layer.
 - **Core Animation's glass and backdrop** (a `CASDFLayer` with `CASDFElementLayer` circle and capsule elements, `CASDFGlassDisplacementEffect`,
   and a `CABackdropLayer` with a blur). The last pass into the target surface draws the elements' SDF pieces (`…S1…_Iscd`, `…_Irsd`)
   into a memoryless RGBA16F colour attachment 1, then the glass draw (`…Tdgd…_IsrcM1`) reads attachments 0 and 1 back in the same
@@ -692,8 +860,8 @@ DYLD_INSERT_LIBRARIES=$O/hostsim/libhostiokit.dylib HOSTSIM_GPU=a830 HOSTSIM_PAG
    pieces. Which pieces win depends on the cache, so the shape degenerates to the polygon through the arcs' end points: a diamond for
    a circle, a hexagon for a capsule. In the boxed boots the avatar's glass is not drawn (the image under it is round), but the
    field's white fill still has its pointed end. A second candidate, tested apart: CPU-written surface pages that the GPU reads stale. The kernel maps GPU-writable imports (every
-   IOSurface Turnip imports: permissions 3) non-coherent at coherence level 1 and cleans them only when it maps them. The frontend's
-   `sys_dcache_flush` at commit does no maintenance on Apple's arm64 (a barrier), which the frontend's own comment says of iPadOS 27.
+   IOSurface Turnip imports: permissions 3) non-coherent at coherence level 1 and cleans them when it maps them. The verified macOS
+   `sys_dcache_flush` implementations are barriers. See [IOSurface CPU and GPU cache policy](#iosurface-cpu-and-gpu-cache-policy).
 2. **The 45° line.** Inference only. Two candidates. (a) The same read-back, within one draw: a full-screen draw that reads the
    framebuffer (the login's tint or vibrancy over the wallpaper) is two triangles. Along their shared edge, a UBWC block or a cache
    line holds pixels of both, and `SINGLE_PRIM_MODE` flushes only for a pixel that overlaps. (b) Guard-band clipping of a quad far
@@ -743,7 +911,7 @@ DYLD_INSERT_LIBRARIES=$O/hostsim/libhostiokit.dylib HOSTSIM_GPU=a830 HOSTSIM_PAG
 
 Bundle built 2026-11-12 (this tree, from scratch twice with the same result): `libvulkan_freedreno.dylib` CDHash `6c23e546dcf62259c14d69a081cba0225519fcbf`,
 `NativeAdrenoMetal` `21a1ded0176b1970a9934f49731b39e613d83a2f`. A new plugin is a new seed identity, so the installed store's seed keeps
-the old one until the system layer (data-store.md §9: `stage.py --live DIR --gpu-bundle out/turnip-a830/NativeAdrenoMetal.bundle
+the old one until the system layer (data-store.md §9: `stage.py --live DIR --gpu-bundle out/turnip-a830/pure-direct/NativeAdrenoMetal6.bundle
 --installed-trust <the base's trust cache>`, then `build-esp.py --layer DIR` and the owner's `apply-update.sh`) installs it.
 
 #### Test images (unattended, 12 minutes each)
@@ -762,6 +930,10 @@ piano-sleep-max=30`: the window drawn first, then again after the wake; `GFX_SLE
 Each seed's boot job prints the error and fault messages of
 `process == "WindowServer" OR process == "SecurityAgent" OR process == "loginwindow"` (`GFX_LOG` sets another predicate, `GFX_LOG=`
 none).
+
+S8 now runs V9b and V9c by default. The graphics comparison images below
+set `piano-gpu-cohtest=0` except for `ram-gfx-coh`, preserving their original control.
+The generic `pagani-gpu-cohtest` spelling also works when the Piano argument is absent.
 
 | Image | Seed `tu-debug` | Own arguments | Question |
 |---|---|---|---|
@@ -838,10 +1010,12 @@ remains, each layer's limit is a real resource, and each refusal says which one 
 
 | Layer | Limit | Refused with |
 |---|---|---|
-| Kernel, per object (PianoA830 macOS builds) | Query's `max_bo_bytes` = the connection's GPU window (the render server's 3.5 GiB, large 768 MiB, small 320 MiB; at most 4 GiB less a page, the largest size Turnip's fields describe; upstream 256 MiB) | `PianoA830: gpu call failed: <proc>[pid] slot N BoAlloc -> 0xe00002c2 (BadArgument)` then `gpu BoAlloc refused: N MiB is past this connection's per-object limit of W MiB (its GPU window)` (BoImport alike) |
+| Kernel, per object (PianoA830 macOS builds) | Query's `max_bo_bytes` = the connection's GPU window, at most 4 GiB less a page, the largest size Turnip's fields describe: that is the limit for every connection, since the smallest window is 10 GiB (upstream 256 MiB) | `PianoA830: gpu call failed: <proc>[pid] slot N BoAlloc -> 0xe00002c2 (BadArgument)` then `gpu BoAlloc refused: N MiB is past this connection's per-object limit of W MiB (its GPU window)` (BoImport alike) |
 | Kernel, memory | the BO pool (a quarter of the RAM up to 2 GiB; a 1 GiB BO is one extent when one is free), else scattered wired pages from XNU | `gpu BoAlloc refused: N MiB: pool F MiB free, largest L; then no pages from XNU (0xe00002bd NoMemory)` |
+| Kernel, the memory budget | 75 % of the RAM for all connections together (12 GiB of 16), the last 1.5 GiB of it WindowServer's; an IOSurface counts once ([gpu.md](gpu.md#connections-places-in-the-gpus-address-space)) | `kIOReturnNoResources` (`memory-refused=` in `machdep.piano_gpu_places`), after idle connections' memory was parked and the call tried once more |
 | Kernel, the shared VM | 524288 table ranges (a scattered 1 GiB BO takes 262144 of them), 32768 mapping records | `gpu BoMap refused by the VM: table ranges full, N needed, M free of 524288 (...)` |
 | Kernel, the window | each mapping inside the connection's window | `gpu BoMap refused: iova ... + N KiB ends past this connection's window ...` |
+| Kernel, the GPU address space (host-tested 2026-12-23, W-091; not yet on the tablet) | the SMMU's whole 48-bit input; one 10 GiB window per connection, 26207 of them, made on demand, and WindowServer's 63.5 GiB. The tables chosen by `pagani-gpu-va` (512 and 256 GiB, with 64 windows) are gone ([gpu.md](gpu.md#connections-places-in-the-gpus-address-space)) | with every window taken: `kIOReturnNoResources` and `refused=` in `machdep.piano_gpu_places`; a full window: Turnip's `no GPU address range ...` as above |
 | Turnip (0004, 0008) | `maxMemoryAllocationSize`, `maxBufferSize`, images' `maxResourceSize` = the per-object limit within the window; images 16384 (1D, 2D, cube), 2048 (3D), 2048 layers | `TU: error: NativeAdreno: a BO of N MiB is past the per-object limit of L MiB (maxMemoryAllocationSize: the kernel's K MiB, GPU window W MiB); refused`; a full window: `TU: error: darwin: no GPU address range of N bytes: U of W bytes in use, H holes` |
 | Metal (frontend 0003) | `maxBufferLength` = Turnip's per-object limit; `maxTextureWidth2D`/`Height2D` 16384 (the runtime's), `maxTextureDimensionCube` 16384, `maxTextureWidth3D`/`Height3D`/`Depth3D` 2048, `maxTextureWidth1D` 16384, `maxTextureLayers` 2048, `maxTextureBufferWidth` Turnip's `maxTexelBufferElements` (all of these but the 2D ones answered 0 before); `recommendedMaxWorkingSetSize` Turnip's heap (the window, at most its share of the RAM) | `native-metal: texture (fmt F WxHxD, L levels, S slices, layout N, maxBufferLength M) refused: <the runtime's reason>`; `native-metal: buffer of N (options O, maxBufferLength M) refused: ...`; surface textures below |
 | IOSurface | Apple's own maximum (16384x16384 on the build Mac); an import is one BO within the per-object limit | `native-metal: surface texture WxH fmt F plane P (at O, row R): refused (4): import: ...` |
@@ -862,7 +1036,8 @@ height). Large plain textures and buffers: `native-metal: texture 16384x16384x1 
 #### Host checks (all pass, 22 of 22)
 
 `check-turnip-a830-host.py` builds the hostsim twice: as upstream (256 MiB) and as piano's kext (`-DADRENO830_MACOS`, with the 16 GiB
-aperture, `HOSTSIM_VA=16`). plugin_host's new sections, per run:
+aperture, `HOSTSIM_VA=16`; since 2026-12-23 the kext's 48-bit input and places, whatever `HOSTSIM_VA` says). plugin_host's new
+sections, per run:
 
 | Run | Per-object limit | 16384x16384 BGRA8 texture, and over a 16384x16384 IOSurface | 4096x2160 frames |
 |---|---|---|---|
@@ -1162,5 +1337,31 @@ Made true in the same change, because QuartzCore uses it once it sees Apple4+:
   WindowServer materials rendered magenta (bisected on pad1, 2026-12-09).
 - truthful answers for the capability selectors that Metal's feature-query init and RenderBox read (frontend/bridge 0154).
 
-Separate, not family-gated (present on the installed line too): SwiftUI stitchable shaders (`colorEffect`/`layerEffect`) refuse
-with `Unsupported(Linking)`. Function linking is a later item.
+| Separate, not family-gated | Status |
+| --- | --- |
+| SwiftUI stitched shaders (`colorEffect`/`layerEffect`/`distortionEffect`) | The translator accepts closed `StitchingModules` in its link gates; `supportsFunctionPointers` and `supportsFunctionPointersFromRender` still answer NO. |
+
+#### Individual selector answers and waived-row refusals (0154)
+
+These capability answers are device-wide and do not change any family answer. The FloatAtomics lowering is
+`metal2vulkan/src/lower/access/atomic.rs:26-56`; its Exact family row is
+`metal2vulkan-runtime/src/families/features.rs:1245-1260`.
+
+| Individual selector | A830 answer | Feature-row source |
+| --- | --- | --- |
+| `supportsAtomicFloat` | YES | Exact FloatAtomics: device and threadgroup f32 add/sub, min/max, exchange and compare-exchange, native add or CAS |
+| `maxFramebufferStorageBits` | 1024 | Apple Metal Feature Set Tables 2026-10-23, Maximum framebuffer storage bits, Apple7 |
+| `supportsFP8` | NO | No FP8 storage/format lowering row |
+| `supportsMXU` | NO | Apple7's 8x8 float-matrix row is not an MXU promise |
+| `supportsPackUnpackSmallInteger` | NO | No small-integer pack/unpack lowering row |
+| `supportsSIMDGroupParallelForwardProgress` | NO | Turnip wave granularity is not this forward-progress guarantee |
+| `supportsTextureMultifetch` | NO | No translator/Turnip texture-multifetch row |
+| `supportsAtomicWaitNotify` | NO | Core Vulkan atomics do not provide Metal wait/notify semantics |
+
+| Waived row | Clean failure at pipeline creation |
+| --- | --- |
+| Fragment `[[imageblock_data]]` | Pinned: nil + NSError naming Imageblocks / FragmentShaderPixelInterlock; one refusal |
+| `[[raster_order_group(0)]]` | Pinned: nil + NSError naming RasterOrderGroups / FragmentShaderPixelInterlock; one refusal |
+| Mesh/object pipeline | 0154: frontend refusal, nil + NSError naming mesh; one refusal; no software pipeline escapes |
+| Ray-tracing kernel | 0154: nil + NSError naming RayTracing; the detailed refusal is logged once, not twice. Fuse-set A830 (2026-12-10): Turnip there lists `VK_KHR_ray_query` and `VK_KHR_acceleration_structure`, and the NAM bridge withholds both from its Vulkan device until a structure runtime exists (`withhold-ray-query-installed.patch`; native Vulkan apps keep ray query), so the pipeline is still refused at its creation. `HOSTSIM_RT=1` is that device on the host; the pad read is open |
+| Tile render pipeline | 0154: sync/async nil + NSError naming tile; exactly one refusal |
