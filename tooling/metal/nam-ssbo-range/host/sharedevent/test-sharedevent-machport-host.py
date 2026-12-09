@@ -6,8 +6,10 @@ device-creation and command-buffer methods are then spliced into a small host
 bridge, so the check covers production code without a built NAM or a tablet.
 On the pre-0151 series both selectors are missing: the known-positive failure.
 With 0151, a mach-port round trip returns the same event and timeline, a command
-buffer signal releases CPU waits and listeners, foreign ports refuse once, and
-10,000 round trips leave the process's port-right counts unchanged.
+buffer signal releases CPU waits and listeners, foreign ports refuse once,
+10,000 round trips with caller deallocation leave the process's port-right
+counts unchanged, and 70,000 calls without deallocation retain at most one
+send right.
 """
 import os
 from pathlib import Path

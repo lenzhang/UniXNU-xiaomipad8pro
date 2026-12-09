@@ -234,6 +234,19 @@ int main() {
             return fail("mach port rights leaked over 10000 round trips");
         printf("PASS 10000 round trips: send/receive rights unchanged (%u/%u)\n", afterSends, afterReceives);
 
+        for (int index = 0; index < 70000; ++index) {
+            if (event.eventPort != port)
+                return fail("eventPort failed while the caller retained every send right");
+        }
+        mach_port_urefs_t retainedSends = 0;
+        if (!refs(port, MACH_PORT_RIGHT_SEND, &retainedSends) || retainedSends > 1)
+            return fail("70000 caller-retained eventPort calls accumulated more than one send right");
+        if (event.eventPort != port)
+            return fail("eventPort was invalid after caller-retained calls");
+        if ([device newSharedEventWithMachPort:port] != event)
+            return fail("mach-port import changed events after caller-retained calls");
+        printf("PASS 70000 caller-retained eventPort calls: send urefs %u, port and event stable\n", retainedSends);
+
         mach_port_t dyingPort = MACH_PORT_NULL;
         {
             NBSharedEvent *dying = (NBSharedEvent *)[device newSharedEvent];
