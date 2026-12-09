@@ -1826,6 +1826,20 @@ def carry_tests(tmp):
     check(code == 0 and '/usr/local/bin/tool2' not in (tmp / 'o/f/staging/manifest.tsv').read_text(), '--exclude leaves a manifest unit out')
     code, text = stage_run(*live, '--live', tmp / 'o/g', '--no-carry', '--exclude', 'nosuch')
     check(code != 0 and 'no such manifest unit' in text, '--exclude of an unknown unit: refused')
+    # --carry-dest (r5u9z R2, 12-09): one installed row of a dropped unit carried byte for byte by its destination
+    code, text = stage_run(*live, '--live', tmp / 'o/k', '--carry', installed, '--drop', 'stale', '--carry-dest', '/usr/local/bin/stale')
+    stale_row = next(l for l in (installed / 'manifest.tsv').read_text().splitlines() if l.startswith('stale\t'))
+    check(code == 0 and stale_row in (tmp / 'o/k/staging/manifest.tsv').read_text().splitlines()
+          and (tmp / 'o/k/staging/files/stale/stale').read_bytes() == (installed / 'files/stale/stale').read_bytes()
+          and 'carried row /usr/local/bin/stale' in text,
+          '--carry-dest: the installed row of a dropped unit stays, as installed' + ('' if code == 0 else ':\n' + text[-1500:]))
+    code, text = stage_run(*live, '--live', tmp / 'o/l', '--carry', installed, '--drop', 'stale', '--carry-dest', '/usr/local/bin/nosuch')
+    check(code != 0 and 'no installed row has this destination' in text, '--carry-dest of a destination nothing installed: refused')
+    code, text = stage_run(*live, '--live', tmp / 'o/m', '--no-carry', '--carry-dest', '/usr/local/bin/stale')
+    check(code != 0 and 'need --carry' in text, '--carry-dest without --carry: refused')
+    code, text = stage_run(*live, '--live', tmp / 'o/n', '--carry', installed, '--drop', 'stale', '--keep-loose-agents')
+    check(code != 0 and 'no loose overlay copy of a bundled agent' in text,
+          '--keep-loose-agents with no installed loose copy of a bundled agent: refused (nothing to keep is a wrong input)')
     # the dry run: the installed staging on a scratch root, then the update's (install.sh --live): the addons untouched
     for shell in SHELLS:
         tag = Path(shell).name
