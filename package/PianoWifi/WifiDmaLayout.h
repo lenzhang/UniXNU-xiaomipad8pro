@@ -90,6 +90,7 @@ inline uint32_t dmaWindowBytes(const DmaConfig &c)
     }
     if (c.level >= 8) {
       charge(kConnProbeTries * kConnApProbeBytes);
+      charge(kSaQuerySlotBytes);   // wifi-sa-query: the SA Query response's frame
       if (c.rx && c.dp) {
         charge(9 * 4);
         charge(kDpTclEntries * kDpTclEntryWords * 4);

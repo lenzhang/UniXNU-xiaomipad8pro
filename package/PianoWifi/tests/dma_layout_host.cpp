@@ -65,7 +65,10 @@ static uint32_t exercise(DmaConfig c, uint64_t base, bool dpFirst, bool calTail)
       alloc(kAssocFrameBytes, kAssocFrameBuffers);
       alloc(stadetail::kStaReoqBytes);
       if (c.reoPool) alloc(kReoPoolBytes);
-      if (c.level >= 8) alloc(kConnProbeTries * kConnApProbeBytes);
+      if (c.level >= 8) {
+        alloc(kConnProbeTries * kConnApProbeBytes);
+        alloc(kSaQuerySlotBytes);
+      }
     }
     if (c.rx && c.dp && c.level >= 8 && !dpFirst) assert(dpPlan(dp, arena, &rx));
     if (c.level >= 7) alloc(stadetail::kStaReoqBytes);

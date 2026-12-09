@@ -5133,6 +5133,11 @@ StaDma gStaFrames[kAssocFrameBuffers];
 WifiConnMonitor gConnMonitor;
 StaDma gConnProbeDma;
 constexpr uint32_t kConnProbeDescBase = 0x0bc00000, kConnProbeDescMask = 0xfff00000;
+// wifi-sa-query: the SA Query response's own frame slot and completion namespace (0x0ba BA responses, 0x0bc connection probes,
+// 0x0bd this one; the join machine's own ids are small counters and never reach the 0x0b prefixes).
+StaDma gSaqDma;
+constexpr uint32_t kSaqDescBase = 0x0bd00000, kSaqDescMask = 0xfff00000;
+StaSaQueryFlight gSaq;
 uint32_t gConnProbeIds[kConnProbeTries], gConnProbeSerial;
 StaDma gStaReoq, gStaReoq2;      // the second for the rejoin: the queues of two peers in a row never share memory
 // Boot 10s (WifiBa.h): the reorder queues' pool, every join's 17 queues and every block-ack agreement's queue fresh memory while
@@ -5358,6 +5363,19 @@ struct BaState {
   uint32_t total = 0, totalAccepted = 0, totalDeclined = 0, totalEnded = 0;   // since the boot
 };
 BaState gBa;
+
+// wifi-sa-query: the completion of our SA Query response (the descriptor namespace is this response's alone).
+bool saqEvent(uint32_t id, const uint8_t *payload, uint32_t length)
+{
+  if (id != uint32_t(kWmiEvtMgmtTxCompletion)) return false;
+  MgmtTxComplete c;
+  if (!assocParseMgmtTxComplete(c, payload, length) || (c.descId & kSaqDescMask) != kSaqDescBase) return false;
+  const bool ok = c.status == kWmiMgmtTxStatusOk;
+  if (staSaQueryComplete(gSaq, c.descId, ok) && (gSaq.acked + gSaq.notAcked <= 8 || !ok))
+    note("level 8: our SA Query response %u: %s (completion status %u)", c.descId & 0xfffffu,
+         ok ? "acknowledged" : "not acknowledged", c.status);
+  return true;
+}
 
 bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
 {
@@ -5594,6 +5612,7 @@ bool staHook(void *, uint32_t id, const uint8_t *payload, uint32_t length, uint6
   }
   if (level8Event(id, payload, length)) return true;
   if (connProbeEvent(id, payload, length, now)) return true;
+  if (saqEvent(id, payload, length)) return true;
   if (baEvent(id, payload, length)) return true;
   if (bgScanEvent(id, payload, length)) return true;
   const uint32_t disconnect = gSta.disconnect, beaconMisses = gSta.beaconMisses, kickouts = gSta.kickouts;
@@ -6840,6 +6859,12 @@ __attribute__((noinline)) void level8Rates(uint64_t now, const char *why)
          why, __atomic_load_n(&gRxbaWanted, __ATOMIC_ACQUIRE), gBa.requests, gBa.accepted, gBa.declined, gBa.ended, gBa.acked,
          gBa.notAcked, gBa.failed, gBa.totalAccepted, gBa.total, gReoPool.takes, gReoPool.wraps, st.reoUpdateStatuses,
          st.reoUpdateFailures);
+    if (stadetail::staPmfActive(gSta))
+      note("level 8 %s: SA Query (PMF association): %u request(s), %u queued, %u busy, %u not ready, %u replayed, %u malformed, "
+           "%u sent (%u acknowledged, %u not, %u ring full), %u failed, %u stale; protected-frame packet numbers rx %llu tx %llu",
+           why, gSta.saq.requests, gSta.saq.queued, gSta.saq.busy, gSta.saq.notReady, gSta.saq.replays, gSta.saq.malformed,
+           gSta.saq.sent, gSaq.acked, gSaq.notAcked, gSaq.ringFull, gSta.saq.failed + gSaq.noSlot, gSaq.stale,
+           (unsigned long long)gSta.saq.rxPn, (unsigned long long)gSta.saq.txPn);
   } else if (gArgs.l8stats)
     note("level 8 %s: the firmware's device counters: no answer yet (%u asked for)", why, v.asked);
 }
@@ -7368,6 +7393,7 @@ void level8Requests(uint64_t now)
       return;
     }
     for (unsigned i = 0; i < 6; ++i) k.peer[i] = gSta.bssid[i];
+    if (!k.group) staSaQueryNewKey(gSta);   // wifi-sa-query: a new pairwise key starts the management packet numbers again
     // A TKIP group key comes as the GTK KDE carries it: the key, the authenticator's transmit Michael key, its receive one.
     // The firmware takes the station's view (its transmit Michael key, then its receive one), so the two halves change
     // places, as a station's supplicant does before it hands a TKIP group key to its driver (boot 10f-c: group frames all
@@ -8100,6 +8126,36 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
   }
 }
 
+// wifi-sa-query: the access point's SA Query request (queued by the join machine's receive rule, WifiSta.h) answered from the
+// ladder's thread: one response frame in its own DMA slot (protected, the CCMP header's packet number the association's next),
+// through the same management-transmit command as the block-ack responses. A full command ring retries the very same frame at
+// the next turn (nothing is consumed before the command is on the ring); a response still in flight keeps the slot, so a
+// second request waits for its completion and is never written over the first. The machine's pending state is the only queue.
+__attribute__((noinline)) void saQueryTurn(uint64_t now, bool stopping)
+{
+  if (stopping || !gSta.saq.pending || gSta.outLength) return;
+  const int what = staSaQueryTurn(gSta, gSaq, gSaqDma.va, gSaqDma.bytes, now, kSaqDescBase, kSaqDescMask,
+                                  [](const uint8_t *frame, uint32_t length, uint32_t descId) -> int {
+    MgmtTx tx;
+    tx.vdevId = gSta.options.vdevId;
+    tx.descId = descId;
+    tx.freq = 0;
+    tx.bus = gSaqDma.bus;
+    tx.frame = frame;
+    tx.bytes = length;
+    WmiWriter w;
+    const uint32_t n = assocBuildMgmtTx(w, gL8Out, sizeof gL8Out, tx);
+    return n ? linkSendWmi(gLink, gL8Out, n) : -1;
+  });
+  if (what == kSaQuerySentNow && gSta.saq.sent <= 8)
+    note("level 8: the access point's SA Query request %u of this association answered: response %u sent (protected, packet "
+         "number %llu)",
+         gSta.saq.queued, gSaq.descId & 0xfffffu, (unsigned long long)gSta.saq.txPn);
+  else if (what == kSaQueryDropped)
+    note("level 8: the SA Query response was dropped (%u failed, %u without a slot, %u stale)", gSta.saq.failed, gSaq.noSlot,
+         gSaq.stale);
+}
+
 void releaseDmaWindow();
 
 // The radio powered down between two passes (level 8's restart): WLAN_EN low and PERST# asserted, the PCIe NoC's vote and the
@@ -8261,6 +8317,8 @@ __attribute__((noinline)) void ladderReset()
   renew(gSta);
   for (StaDma &f : gStaFrames) renew(f);
   renew(gConnProbeDma);
+  renew(gSaqDma);
+  renew(gSaq);
   bzero(gConnProbeIds, sizeof gConnProbeIds);
   gConnMonitor.setActive(false, 0);
   renew(gStaReoq);
@@ -8457,6 +8515,8 @@ int level7(IOService *owner)
     gStaPlanned = ok;
     if (ok && gArgs.level >= 8) {
       gConnProbeDma.va = arenaAlloc(gArena, kConnProbeTries * kConnApProbeBytes, &gConnProbeDma.bus);
+      gSaqDma.va = arenaAlloc(gArena, kSaQuerySlotBytes, &gSaqDma.bus);
+      gSaqDma.bytes = gSaqDma.va ? kSaQuerySlotBytes : 0;
     }
   }
   if (!gStaPlanned) {
@@ -8688,6 +8748,7 @@ int level7(IOService *owner)
     }
     phyTurn(now, stopping);
     baTurn(now, stopping);
+    saQueryTurn(now, stopping);
     const bool timedDrop = gArgs.dropTest && !gDropDone && firstOpenAt &&
                            now >= firstOpenAt + uint64_t(gArgs.dropTest) * 1000;
     if (!stopping && gSta.step == kStaAssociated && gSta.authorized &&

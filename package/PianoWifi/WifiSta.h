@@ -294,6 +294,7 @@ struct StaSaQuery {
   uint32_t requests = 0, queued = 0, busy = 0, notReady = 0, replays = 0, malformed = 0, responsesSeen = 0, sent = 0, failed = 0;
 };
 
+constexpr uint32_t kSaQuerySlotBytes = 128;      // the SA Query response's DMA frame slot (36 bytes used)
 constexpr uint32_t kStaRobustNormBytes = 128;   // the normalized protected frame's bound (a deauthentication or an SA Query is far less)
 
 struct Sta {
@@ -1238,6 +1239,68 @@ inline void staSaQueryFailed(Sta &s)
 {
   ++s.saq.failed;
   s.saq.pending = false;
+}
+
+// The owner's side of the response: the frame in flight (its DMA slot is the firmware's to read until the completion, so
+// nothing is written to it for kSaQueryHoldMs) and the counters of the log.
+constexpr uint64_t kSaQueryHoldMs = 500;
+struct StaSaQueryFlight {
+  uint64_t sentAt = 0;
+  uint32_t descId = 0;
+  uint32_t serial = 0, acked = 0, notAcked = 0, unmatched = 0, ringFull = 0, noSlot = 0, stale = 0;
+};
+
+enum StaSaQueryTurn : int { kSaQueryIdle = 0, kSaQuerySentNow, kSaQueryRetry, kSaQueryDropped };
+
+// One turn of the owner: send the waiting response, if there is one and the slot is free. `send(frame, length, descId)`
+// puts the management-transmit command on the ring and answers as the link's send does: 1 sent, 0 the ring is full (try
+// again at the next turn), negative failed. The packet number and sequence number are consumed only by a send that took the
+// command (a full ring re-sends the very same frame later); a response in flight keeps the slot, a second request waits for
+// its completion (or for the hold's end) and never writes over the first.
+template <class Send>
+inline int staSaQueryTurn(Sta &s, StaSaQueryFlight &f, uint8_t *slot, uint32_t slotBytes, uint64_t now, uint32_t descBase,
+                          uint32_t descMask, Send send)
+{
+  if (!s.saq.pending) return kSaQueryIdle;
+  if (!staSaQueryReady(s)) {
+    s.saq.pending = false;   // the association it asked about is gone or not settled
+    ++f.stale;
+    return kSaQueryDropped;
+  }
+  if (f.descId && now < f.sentAt + kSaQueryHoldMs) return kSaQueryIdle;
+  if (!slot || slotBytes < kDot11SaQueryTxBytes) {
+    staSaQueryFailed(s);
+    ++f.noSlot;
+    return kSaQueryDropped;
+  }
+  const uint32_t length = staSaQueryBuild(s, slot, slotBytes);
+  const uint32_t descId = descBase | ((f.serial + 1) & ~descMask);
+  const int rc = length ? send(static_cast<const uint8_t *>(slot), length, descId) : -1;
+  if (rc == 0) {
+    ++f.ringFull;
+    return kSaQueryRetry;
+  }
+  if (rc < 0) {
+    staSaQueryFailed(s);
+    return kSaQueryDropped;
+  }
+  ++f.serial;
+  staSaQuerySent(s);
+  f.descId = descId;
+  f.sentAt = now;
+  return kSaQuerySentNow;
+}
+
+// The completion of a response of ours (its id matched by the owner's namespace): counted, the slot freed.
+inline bool staSaQueryComplete(StaSaQueryFlight &f, uint32_t descId, bool ok)
+{
+  if (!f.descId || f.descId != descId) {
+    ++f.unmatched;
+    return false;
+  }
+  ok ? ++f.acked : ++f.notAcked;
+  f.descId = 0;
+  return true;
 }
 
 // The pairwise key's install begins a new key generation: the packet numbers of both directions start again.

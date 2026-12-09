@@ -2294,6 +2294,144 @@ static void testSaQueryReceive()
   }
 }
 
+// ===================================================================== SA Query: the response, its packet number, its slot
+// The owner's turn (WifiSta.h staSaQueryTurn, the very function the kext runs) against a model of the command ring: exactly
+// one response per accepted request, the request's identifier, a strictly increasing transmit packet number consumed only by a
+// send the ring took, and a response in flight keeping its slot.
+struct SaqRing {
+  std::vector<std::vector<uint8_t>> frames;
+  std::vector<uint32_t> ids;
+  int answer = 1;   // what the ring says: 1 took it, 0 full, -1 failed
+  int send(const uint8_t *f, uint32_t length, uint32_t descId)
+  {
+    if (answer == 1) {
+      frames.emplace_back(f, f + length);
+      ids.push_back(descId);
+    }
+    return answer;
+  }
+};
+
+static int saqTurn(Model &m, StaSaQueryFlight &fl, std::vector<uint8_t> &slot, SaqRing &ring, uint64_t now)
+{
+  return staSaQueryTurn(m.sta, fl, slot.data(), uint32_t(slot.size()), now, 0x0bd00000u, 0xfff00000u,
+                        [&](const uint8_t *f, uint32_t length, uint32_t id) { return ring.send(f, length, id); });
+}
+
+static void testSaQueryResponse()
+{
+  const StaOptions o = saqOptions();
+  Model m;
+  joinSaeAssociated(m, o);
+  StaSaQueryFlight fl;
+  std::vector<uint8_t> slot(kSaQuerySlotBytes, 0xee);
+  SaqRing ring;
+  uint64_t now = 100000;
+  CHECK(saqTurn(m, fl, slot, ring, now) == kSaQueryIdle && ring.frames.empty());   // nothing asked: nothing sent
+  m.deliver(saQueryRequestFrame(1, 0x12, 0x34), m.startFreq);
+  const uint16_t seq0 = m.sta.seq;
+  // the ring is full twice: the same frame stands in the slot, no packet number or sequence number consumed, nothing sent
+  ring.answer = 0;
+  CHECK(saqTurn(m, fl, slot, ring, now) == kSaQueryRetry);
+  const std::vector<uint8_t> first(slot.begin(), slot.begin() + 36);
+  CHECK(saqTurn(m, fl, slot, ring, now + 2) == kSaQueryRetry);
+  CHECK(std::vector<uint8_t>(slot.begin(), slot.begin() + 36) == first);
+  CHECK(ring.frames.empty() && m.sta.saq.txPn == 0 && m.sta.seq == seq0 && m.sta.saq.pending && fl.ringFull == 2 && fl.descId == 0);
+  // the ring takes it: exactly one response, the same identifier, the packet number 1, the access point's addresses
+  ring.answer = 1;
+  CHECK(saqTurn(m, fl, slot, ring, now + 4) == kSaQuerySentNow);
+  CHECK(ring.frames.size() == 1 && ring.frames[0].size() == 36 && ring.frames[0] == first);
+  {
+    const std::vector<uint8_t> &r = ring.frames[0];
+    Dot11Ccmp c;
+    CHECK(r[0] == 0xd0 && r[1] == 0x40 && dot11CcmpParse(r.data() + 24, c) && c.pn == 1 && c.keyId == 0);
+    CHECK(r[32] == 8 && r[33] == 1 && r[34] == 0x12 && r[35] == 0x34);
+    CHECK(std::memcmp(r.data() + 4, kAp5, 6) == 0 && std::memcmp(r.data() + 10, kOwn, 6) == 0 && std::memcmp(r.data() + 16, kAp5, 6) == 0);
+    CHECK(ring.ids[0] == 0x0bd00001u);
+  }
+  CHECK(!m.sta.saq.pending && m.sta.saq.txPn == 1 && m.sta.seq == uint16_t(seq0 + 1) && m.sta.saq.sent == 1);
+  CHECK(saqTurn(m, fl, slot, ring, now + 6) == kSaQueryIdle && ring.frames.size() == 1);   // never twice
+  // a second request while the first is in flight: queued, but the slot stays the first response's until its completion
+  m.deliver(saQueryRequestFrame(2, 0x56, 0x78), m.startFreq);
+  CHECK(m.sta.saq.pending);
+  const std::vector<uint8_t> slotInFlight = slot;
+  CHECK(saqTurn(m, fl, slot, ring, now + 100) == kSaQueryIdle && slot == slotInFlight && ring.frames.size() == 1);
+  // a third one while the second waits: counted busy, never overwrites the second's identifier
+  m.deliver(saQueryRequestFrame(3, 0x9a, 0xbc), m.startFreq);
+  CHECK(m.sta.saq.busy == 1 && m.sta.saq.txId[0] == 0x56 && m.sta.saq.txId[1] == 0x78);
+  CHECK(saqTurn(m, fl, slot, ring, now + 200) == kSaQueryIdle && slot == slotInFlight);
+  // an unrelated completion id and one with the wrong id do not free the slot; the right one does
+  CHECK(!staSaQueryComplete(fl, 0x0bd00063u, true) && fl.unmatched == 1 && fl.descId == 0x0bd00001u);
+  CHECK(staSaQueryComplete(fl, 0x0bd00001u, true) && fl.acked == 1 && fl.descId == 0);
+  CHECK(!staSaQueryComplete(fl, 0x0bd00001u, true) && fl.unmatched == 2);   // a second completion of it counts as unmatched
+  CHECK(saqTurn(m, fl, slot, ring, now + 300) == kSaQuerySentNow && ring.frames.size() == 2);
+  {
+    Dot11Ccmp c;
+    const std::vector<uint8_t> &r = ring.frames[1];
+    CHECK(dot11CcmpParse(r.data() + 24, c) && c.pn == 2 && r[34] == 0x56 && r[35] == 0x78 && ring.ids[1] == 0x0bd00002u);
+  }
+  CHECK(!m.sta.saq.pending && m.sta.saq.txPn == 2);
+  // a response whose completion never comes frees its slot after the hold
+  m.deliver(saQueryRequestFrame(4, 0x01, 0x02), m.startFreq);
+  CHECK(saqTurn(m, fl, slot, ring, now + 300 + kSaQueryHoldMs - 1) == kSaQueryIdle && ring.frames.size() == 2);
+  CHECK(saqTurn(m, fl, slot, ring, now + 300 + kSaQueryHoldMs) == kSaQuerySentNow && ring.frames.size() == 3);
+  {
+    Dot11Ccmp c;
+    CHECK(dot11CcmpParse(ring.frames[2].data() + 24, c) && c.pn == 3);   // strictly increasing: 1, 2, 3
+  }
+  // a replay of an answered request gets nothing
+  m.deliver(saQueryRequestFrame(4, 0x01, 0x02), m.startFreq);
+  CHECK(!m.sta.saq.pending && saqTurn(m, fl, slot, ring, now + 5000) == kSaQueryIdle && ring.frames.size() == 3);
+  // a ring that fails the command: the request is dropped, no packet number consumed
+  m.deliver(saQueryRequestFrame(5, 0x03, 0x04), m.startFreq);
+  ring.answer = -1;
+  CHECK(staSaQueryComplete(fl, ring.ids[2], true));
+  CHECK(saqTurn(m, fl, slot, ring, now + 6000) == kSaQueryDropped && !m.sta.saq.pending && m.sta.saq.txPn == 3 && m.sta.saq.failed == 1);
+  // no slot: dropped too, counted
+  ring.answer = 1;
+  m.deliver(saQueryRequestFrame(6, 0x05, 0x06), m.startFreq);
+  CHECK(staSaQueryTurn(m.sta, fl, nullptr, 0, now + 7000, 0x0bd00000u, 0xfff00000u, [&](const uint8_t *, uint32_t, uint32_t) { return 1; }) ==
+        kSaQueryDropped);
+  CHECK(fl.noSlot == 1 && !m.sta.saq.pending && ring.frames.size() == 3);
+  // a request that waits when the association ends is dropped, not answered
+  m.deliver(saQueryRequestFrame(7, 0x07, 0x08), m.startFreq);
+  CHECK(m.sta.saq.pending);
+  m.sta.authorized = false;
+  CHECK(saqTurn(m, fl, slot, ring, now + 8000) == kSaQueryDropped && fl.stale == 1 && ring.frames.size() == 3);
+  m.sta.authorized = true;
+  // a new pairwise key starts both packet numbers again
+  staSaQueryNewKey(m.sta);
+  CHECK(m.sta.saq.rxPn == 0 && m.sta.saq.txPn == 0 && !m.sta.saq.pending);
+  m.deliver(saQueryRequestFrame(1, 0x0a, 0x0b), m.startFreq);
+  CHECK(m.sta.saq.pending);
+  CHECK(saqTurn(m, fl, slot, ring, now + 9000) == kSaQuerySentNow && ring.frames.size() == 4);
+  {
+    Dot11Ccmp c;
+    CHECK(dot11CcmpParse(ring.frames[3].data() + 24, c) && c.pn == 1 && ring.frames[3][34] == 0x0a);
+  }
+  // the join's end resets the packet numbers and the waiting request (resetJoin), and the response is gone with them
+  m.deliver(saQueryRequestFrame(2, 0x0c, 0x0d), m.startFreq);
+  CHECK(m.sta.saq.pending);
+  stadetail::resetJoin(m.sta);
+  CHECK(!m.sta.saq.pending && m.sta.saq.rxPn == 0 && m.sta.saq.txPn == 0);
+  // the WPA2 association never answers: the turn finds nothing, whatever the machine holds
+  {
+    Model w;
+    w.wpa2Networks();
+    w.begin(o, PianoWifiSecWpa2Psk, kStaFlagSae);
+    for (unsigned t = 0; t < 800 && w.sta.step != kStaAssociated; ++t) w.turn();
+    CHECK(w.sta.step == kStaAssociated && !w.sta.saeActive);
+    w.sta.authorized = true;
+    w.deliver(saQueryRequestFrame(1), w.startFreq);
+    StaSaQueryFlight wf;
+    SaqRing wr;
+    std::vector<uint8_t> ws(kSaQuerySlotBytes, 0);
+    w.sta.saq.pending = true;   // even a forced pending request (a bug elsewhere) is not answered: the gate is the association's
+    CHECK(staSaQueryBuild(w.sta, ws.data(), uint32_t(ws.size())) == 0);
+    CHECK(saqTurn(w, wf, ws, wr, 1000) == kSaQueryDropped && wr.frames.empty() && wf.stale == 1);
+  }
+}
+
 int main()
 {
   printf("piano-wifi SAE host tests\n");
@@ -2313,6 +2451,7 @@ int main()
   testSaeRefusals();
   testPmfJoinReceive();
   testSaQueryReceive();
+  testSaQueryResponse();
   testSaeExchangeRestartDrain();
   testWireCompatB1();
   testDefaultOffJoin();
