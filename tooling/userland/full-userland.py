@@ -213,6 +213,19 @@ def run_stage(a, out):
     return result.stdout
 
 
+def rehearse(a, out):
+    """The GUARD of every build (r5u9z pad2 12-09 17:21: a --keep-loose-agents staging that stage.py accepted made the tablet's
+    install.sh --live refuse 'passd policy: incomplete or invalid unit'): the carried (installed) staging -> this staging with the
+    real install.sh on a scratch root (rehearse-transition.py). A staging the on-tablet installer refuses is never an output."""
+    result = subprocess.run([sys.executable, '-I', str(HERE / 'rehearse-transition.py'), '--old', str(a.carry), '--new', str(out / 'live/staging'),
+                             '--work', str(out / 'rehearse'), '--json', str(out / 'rehearse.json')], cwd=D, capture_output=True, text=True)
+    (out / 'rehearse.log').write_text(result.stdout + result.stderr)
+    if result.returncode:
+        raise SystemExit(f'rehearse-transition.py failed (rc {result.returncode}): the installed staging -> this staging does not install, '
+                         f'{out / "rehearse.log"}:\n' + '\n'.join((result.stdout + result.stderr).splitlines()[:12]))
+    shutil.rmtree(out / 'rehearse', ignore_errors=True)
+
+
 def build(a, out=None):
     out = Path(out or a.out).resolve()
     if out.exists() and any(out.iterdir()):
@@ -222,6 +235,7 @@ def build(a, out=None):
         preflight_irlib(a.irlib, a.irlib_sha256)
     out.mkdir(parents=True, exist_ok=True)
     run_stage(a, out)
+    rehearse(a, out)
     installed = Path(a.installed_trust).read_bytes()
     record = write_record(out / 'live', out, installed)
     record = {**record, **state, 'excluded': sorted(a.exclude), 'carry_dests': sorted(getattr(a, 'carry_dest', [])),

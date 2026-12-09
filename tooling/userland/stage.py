@@ -713,6 +713,7 @@ def carry_units(a, plan, built):
     keep_loose = getattr(a, 'keep_loose_agents', False)
     loose_kept = []
     installed_dests = {r[8].casefold() for r in rows}
+    installed_unit = {r[8].casefold(): r[0] for r in rows}
     for d in extra.values():
         if d.casefold() not in installed_dests:
             problems.append(f'--carry-dest {d}: no installed row has this destination')
@@ -777,7 +778,16 @@ def carry_units(a, plan, built):
         if not loose_kept:
             problems.append('--keep-loose-agents: the carried staging has no loose overlay copy of a bundled agent')
         for dest in loose_kept:
-            bundled[dest.rpartition('/')[2]]['on'] = False   # the bundled copy stays off (its bytes do not change: a file row)
+            copy = bundled[dest.rpartition('/')[2]]
+            copy['on'] = False   # the bundled copy stays off (its bytes do not change: a file row)
+            # ... and stays in the unit the installed staging lists it under: the coexistence layout files the passd copy under
+            # piano-monitor-app (install.sh policy_unit_on accepts piano-passd-policy only as ONE helper + ONE job row; r5u9z pad2
+            # 12-09 17:21 'passd policy: incomplete or invalid unit; hook refused' with the copy under piano-passd-policy).
+            was = installed_unit.get(copy['dest'].casefold())
+            if was and was != copy['unit']:
+                report.setdefault('bundled_unit_as_installed', []).append({'dest': copy['dest'], 'unit': was, 'plan_unit': copy['unit']})
+                copy['unit'] = was
+                copy['staged'] = None if copy.get('staged') is None else f'files/{was}/{copy["name"]}'
         report['loose_agents_kept'] = sorted(loose_kept)
     if problems:
         raise SystemExit(f'--carry {a.carry}:\n  ' + '\n  '.join(problems))
