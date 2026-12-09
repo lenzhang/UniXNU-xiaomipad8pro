@@ -9,6 +9,7 @@
 #include "VideoDirect.h"
 #include "RamModel.h"
 #include "VideoDecodeControls.h"
+#include "Wide8k.h"
 using namespace pianovideo;
 using namespace pianovideo::session;
 static unsigned failures = 0;
@@ -153,6 +154,74 @@ static void retargetTests()
   CHECK(words == pristine);
 }
 
+
+// E6: an 8K layout is two runs (non-pixel in HIGH, pixel in LOW). A RAW slot lies inside the pixel run, so it is retargeted by one
+// contiguous write of that run's leaves, exactly as in a one-run layout; the other run is never touched.
+static void retarget8kTests()
+{
+  using namespace wide8k;
+  Layout layout;
+  ArenaIova iova;
+  CHECK(build(layout, kAvc) && iova.placeLayout(layout) && layout.split && layout.base == kArenaBase && layout.base2 == kIovaLowBase);
+  const Buffer &slot = *layout.find(Raw, 3), &dpb = *layout.find(Dpb, 4), &next = *layout.find(Raw, 4), &input = *layout.find(Bitstream, 0);
+  CHECK(slot.off >= layout.split && slot.base == layout.base2 && slot.iova() >= kIovaLowBase && slot.iova() + slot.capacity <= kIovaBase);
+  const uint32_t arenaBytes = layout.arenaBytes();
+  std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), pages(arenaBytes / 4096), uc(vsmmu::kUcPages);
+  for (unsigned i = 0; i < pages.size(); ++i) pages[i] = 0x900000000ull + 4096ull * i;
+  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = 0x8d0000000ull + 4096ull * i;
+  vsmmu::Tables tables{words.data(), 0x8e0000000ull, vsmmu::kMaxSessionTablePages};
+  CHECK(vsmmu::build(tables, uc.data(), unsigned(uc.size()), 0x8e1000000ull));
+  CHECK(buildArena(tables, layout, pages.data()));
+  const std::vector<uint64_t> pristine = words;
+  const unsigned slotPages = (slot.capacity + 4095) / 4096;
+  CHECK(slotPages == 12150);
+  std::vector<uint64_t> foreign(slotPages - 2);
+  for (unsigned i = 0; i < foreign.size(); ++i) foreign[i] = 0xc00000000ull + 4096ull * ((i * 7919u) % 100003u);
+  foreign[0] = testram::kRegion0Page;
+  foreign[1] = testram::kRegion1Page;
+  unsigned first = 0, leaves = 0;
+  CHECK(retargetRaw(tables, layout, slot, pages.data(), foreign.data(), unsigned(foreign.size()), &first, &leaves));
+  CHECK(leaves == slotPages && first == vsmmu::arenaLeaf(slot.iova()) && first >= vsmmu::kLowTableStart * 512);   // LOW's leaves
+  for (unsigned i = 0; i < slotPages; ++i)
+    CHECK(vsmmu::walk(tables, slot.iova() + 4096 * i) == (i < foreign.size() ? foreign[i] : pages[slot.off / 4096 + i]));
+  // One contiguous write: every changed leaf is one of the slot's, in the pixel run's leaf range, and only the foreign ones differ.
+  unsigned changed = 0, outside = 0;
+  for (unsigned i = 0; i < words.size(); ++i)
+    if (words[i] != pristine[i]) { ++changed; outside += i < first || i >= first + slotPages; }
+  CHECK(changed == foreign.size() && !outside);
+  CHECK(!vsmmu::walk(tables, slot.iova() + ((slot.capacity + 16383) & ~16383u)));   // the guard stays invalid
+  CHECK(vsmmu::walk(tables, dpb.iova()) == pages[dpb.off / 4096] && vsmmu::walk(tables, next.iova()) == pages[next.off / 4096]);
+  CHECK(vsmmu::walk(tables, input.iova()) == pages[input.off / 4096] && vsmmu::walk(tables, layout.base) == pages[0]);   // the non-pixel run
+  // Restore: bit for bit.
+  CHECK(retargetRaw(tables, layout, slot, pages.data(), nullptr, 0) && words == pristine);
+  // Refusals change nothing: a Buffer that names the other run, a non-RAW buffer, a table without LOW's pages.
+  Buffer wrongRun = slot;
+  wrongRun.base = layout.base;
+  CHECK(!retargetRaw(tables, layout, wrongRun, pages.data(), foreign.data(), 16) && words == pristine);
+  wrongRun = slot;
+  wrongRun.runOff = 0;
+  CHECK(!retargetRaw(tables, layout, wrongRun, pages.data(), foreign.data(), 16) && words == pristine);
+  CHECK(!retargetRaw(tables, layout, input, pages.data(), foreign.data(), 16) && !retargetRaw(tables, layout, dpb, pages.data(), foreign.data(), 16) && words == pristine);
+  vsmmu::Tables small{words.data(), tables.pa, vsmmu::kHighOnlyTablePages};
+  CHECK(!retargetRaw(small, layout, slot, pages.data(), foreign.data(), 16) && words == pristine);
+  // Another slot of the pixel run, then the first again: independent, restored bit for bit.
+  std::vector<uint64_t> full(slotPages), other(slotPages);
+  for (unsigned i = 0; i < slotPages; ++i) { full[i] = 0xb00000000ull + 4096ull * i; other[i] = 0xb80000000ull + 4096ull * (slotPages - i); }
+  CHECK(retargetRaw(tables, layout, slot, pages.data(), full.data(), slotPages) && retargetRaw(tables, layout, next, pages.data(), other.data(), slotPages));
+  CHECK(vsmmu::walk(tables, slot.iova() + slot.capacity - 1) == full[slotPages - 1] + 4095 && vsmmu::walk(tables, next.iova()) == other[0]);
+  CHECK(retargetRaw(tables, layout, slot, pages.data(), nullptr, 0) && retargetRaw(tables, layout, next, pages.data(), nullptr, 0) && words == pristine);
+  // A one-run 8K layout (VP9 profile 0 alone in HIGH) retargets through its single run as before.
+  Layout one;
+  ArenaIova alone;
+  CHECK(build(one, kVp9p0) && alone.placeLayout(one) && !one.split);
+  const Buffer &raw = *one.find(Raw, 1);
+  std::vector<uint64_t> pagesOne(one.arenaBytes() / 4096);
+  for (unsigned i = 0; i < pagesOne.size(); ++i) pagesOne[i] = 0x900000000ull + 4096ull * i;
+  CHECK(vsmmu::build(tables, uc.data(), unsigned(uc.size()), 0x8e1000000ull) && buildArena(tables, one, pagesOne.data()));
+  CHECK(retargetRaw(tables, one, raw, pagesOne.data(), full.data(), slotPages, &first, &leaves) && first == vsmmu::arenaLeaf(raw.iova()));
+  CHECK(vsmmu::walk(tables, raw.iova()) == full[0] && vsmmu::walk(tables, raw.iova() + 4096 * (slotPages - 1)) == full[slotPages - 1]);
+}
+
 static void slotTests()
 {
   DirectSlots s;
@@ -220,6 +289,7 @@ int main()
   attributeTests();
   planTests();
   retargetTests();
+  retarget8kTests();
   slotTests();
   if (failures) {
     std::printf("direct_host: %u check(s) failed\n", failures);

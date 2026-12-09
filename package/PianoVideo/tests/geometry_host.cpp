@@ -8,6 +8,7 @@
 #include <vector>
 #include "VideoArena.h"
 #include "RamModel.h"
+#include "Wide8k.h"
 using namespace pianovideo;
 using namespace pianovideo::session;
 static unsigned failures;
@@ -792,6 +793,194 @@ static void av1Tests() {
   }
 }
 
+
+// ------------------------------------------------------------------------------------------------------------------ 8K: two runs
+// E4 + E6. A layout wider than 4096 takes Linux's bitstream slot; one too large for a range is two runs (non-pixel, pixel), each
+// inside ONE range. 4K layouts stay one run, byte for byte. The 8K layouts are built directly (tests/Wide8k.h).
+static void wideRunsTest() {
+  using namespace wide8k;
+  testram::bind();
+  const uint32_t g = kArenaGranule;
+  for (unsigned k = 0; k < kKinds; ++k) CHECK(agrees(Kind(k)));   // the table is the formulas', once configure() takes 8K
+  // The run sizes at today's N (MiB), with the above-4K bitstream slot (REA fit table + 12 MiB of slots for AVC/HEVC/AV1).
+  struct Row { Kind k; bool fits; unsigned runs, run0, run1, n; };
+  const Row rows[] = {
+    {kAvc, true, 2, 768, 954, 10}, {kHevc8, true, 2, 1068, 954, 10}, {kHevc10, false, 0, 0, 0, 10},
+    {kVp9p0, true, 1, 1470, 0, 11}, {kVp9p2, false, 0, 0, 0, 11}, {kAv1, true, 2, 802, 1050, 11}};
+  for (const Row &r : rows) {
+    Layout l;
+    CHECK(build(l, r.k) == r.fits && l.maxN() == r.n && l.wide());
+    std::printf("8K %-15s N %2u: %s", name(r.k), r.n, r.fits ? "" : "refused (a pixel run over one range)\n");
+    if (!r.fits) continue;
+    const Parts p = parts(l);
+    CHECK(l.runs() == r.runs && l.runBytes(0) == r.run0 * kMiB);
+    // The bitstream slot: Linux's 12.75 MiB above 4K (VP9 keeps its larger own slot), the AU cap does not move.
+    const uint32_t slot = r.k == kVp9p0 ? 14155776u : 13369344u;
+    CHECK(l.find(Bitstream, 0)->capacity == slot && l.find(Bitstream, 1)->capacity == slot);
+    CHECK(l.arenaBytes() >= roundMiB2(p.nonPixel + p.pixel) && l.arenaBytes() <= roundMiB2(p.nonPixel + p.pixel) + 2 * g);
+    if (r.runs == 1) {
+      CHECK(!l.split && !l.base2 && l.arenaBytes() == 1470 * kMiB && l.arenaBytes() <= kArenaIovaBytes);
+      std::printf("one run %u MiB\n", r.run0);
+      continue;
+    }
+    std::printf("two runs: non-pixel %u MiB + pixel %u MiB\n", r.run0, r.run1);
+    CHECK(l.split == r.run0 * kMiB && !(l.split % g) && l.runBytes(1) == r.run1 * kMiB && l.arenaBytes() == l.runBytes(0) + l.runBytes(1));
+    CHECK(roundMiB2(p.nonPixel) == l.runBytes(0) && roundMiB2(p.pixel) == l.runBytes(1));   // the independent sums
+    CHECK(l.runBytes(0) <= kArenaIovaBytes && l.runBytes(1) <= kArenaIovaBytes && l.arenaBytes() <= kIovaWindowBytes);
+    for (unsigned i = 0; i < l.used; ++i) {
+      const Buffer &b = l.buf[i];
+      const bool pixel = b.type == Dpb || b.type == Raw;
+      const uint64_t end = b.off + ((uint64_t(b.capacity) + 16383) & ~16383ull) + 16384;
+      CHECK(pixel ? b.off >= l.split : end <= l.split);   // a buffer and its guard stay in their own run
+      CHECK(l.runOf(b.off) == (pixel ? 1u : 0u) && b.runOff == (pixel ? l.split : 0u));
+    }
+    CHECK(l.buf[0].off == 0 && l.find(Dpb, 0)->off == l.split);   // the first DPB opens the second run
+    // The split is the first 2 MiB block after the last non-pixel buffer's guard.
+    uint64_t last = 0;
+    for (unsigned i = 0; i < l.used; ++i) if (l.buf[i].type != Dpb && l.buf[i].type != Raw) last = l.buf[i].off + ((uint64_t(l.buf[i].capacity) + 16383) & ~16383ull) + 16384;
+    CHECK(l.split >= last && l.split - last < g);
+  }
+  // 4K and below: one run, today's numbers (the existing tests pin the sizes; here the E6 fields).
+  {
+    Layout l;
+    CHECK(l.initHevc(3840, 2176, 10) && !l.wide() && !l.split && !l.base2 && l.runs() == 1 && l.arenaBytes() == 684 * kMiB);
+    CHECK(l.find(Bitstream, 0)->capacity == kInputBytes && l.runBytes(0) == 684 * kMiB && l.iovaAt(4096) == kArenaBase + 4096);
+    CHECK(l.init(4096, 2176) && !l.wide() && !l.split && l.find(Bitstream, 1)->capacity == kInputBytes && l.arenaBytes() == 480 * kMiB);
+    CHECK(l.initVp9(4096, 2176, 8) && !l.wide() && !l.split && l.find(Bitstream, 0)->capacity == kInputBytesVp9);
+    CHECK(l.initAv1(3840, 2176, 8) && !l.wide() && !l.split && l.find(Bitstream, 0)->capacity == kInputBytes && l.arenaBytes() == Av1Geometry::arenaBytes(3840, 2176, Av1Geometry::MaxN));
+    CHECK(l.init() && !l.wide() && !l.split && l.used == 141);
+    CHECK(!l.splitRuns());   // a 4K layout never splits: its refusal is today's
+  }
+  // Placement alone on the window: the non-pixel run first in HIGH, the pixel run in LOW (HIGH's rest is too small); a layout that
+  // fits one range stays one run.
+  struct Alone { Kind k; uint32_t high, low; };
+  for (const Alone &a : {Alone{kAvc, 768, 954}, Alone{kHevc8, 1068, 954}, Alone{kAv1, 802, 1050}, Alone{kVp9p0, 1470, 0}}) {
+    Layout l;
+    ArenaIova iova;
+    CHECK(build(l, a.k) && iova.placeLayout(l));
+    CHECK(l.base == kArenaBase && (a.low ? l.base2 == kIovaLowBase && l.split : !l.base2 && !l.split));
+    CHECK(iova.usedMib(false) == a.high && iova.usedMib(true) == a.low);
+    for (unsigned i = 0; i < l.used; ++i) {
+      const Buffer &b = l.buf[i];
+      CHECK(b.iova() == l.iovaAt(b.off) && (highRange(b.iova(), b.capacity) || lowRange(b.iova(), b.capacity)));
+      CHECK(b.base == (b.off >= l.split && l.split ? l.base2 : l.base));
+    }
+    CHECK(iova.releaseLayout(l) && iova.usedMib(false) == 0 && iova.usedMib(true) == 0);
+    CHECK(!iova.releaseLayout(l));   // nothing left to release
+  }
+  // Every page walked in its own run and absent from the other: the whole window is walked and holds exactly the layout's pages.
+  for (Kind k : {kAvc, kAv1, kVp9p0}) {
+    Layout l;
+    ArenaIova iova;
+    CHECK(build(l, k) && iova.placeLayout(l));
+    const unsigned pages = l.arenaBytes() / 4096;
+    std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), uc(vsmmu::kUcPages), pa(pages);
+    for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kWin + i * 4096ull;
+    for (unsigned i = 0; i < pages; ++i) pa[i] = kWin + 0x40000000ull + 4096ull * i;
+    vsmmu::Tables t{words.data(), kWin + 0x2000000, vsmmu::kMaxSessionTablePages};
+    CHECK(vsmmu::build(t, uc.data(), uc.size(), kWin + 0x3000000));
+    const std::vector<uint64_t> clean = words;
+    unsigned mapped = 0;
+    CHECK(buildArena(t, l, pa.data(), &mapped));
+    unsigned expected = 0;
+    for (unsigned i = 0; i < pages; ++i) {
+      const bool live = l.mapped(i);
+      expected += live;
+      CHECK(vsmmu::walk(t, l.iovaAt(i * 4096)) == (live ? pa[i] : 0));
+    }
+    CHECK(mapped == expected);
+    unsigned walked = 0;   // the arena ranges of the window: nothing is mapped but the layout's own pages
+    for (uint64_t iova = kArenaBase; iova < kIovaLimit; iova += 4096) walked += vsmmu::walk(t, uint32_t(iova)) != 0;
+    for (uint64_t iova = kIovaLowBase; iova < kIovaBase; iova += 4096) walked += vsmmu::walk(t, uint32_t(iova)) != 0;
+    CHECK(walked == expected);
+    if (l.split) {   // a non-pixel page is not at the pixel run's IOVA and the reverse: the two runs name disjoint IOVA
+      for (unsigned i = 0; i < l.used; ++i) {
+        const Buffer &b = l.buf[i];
+        const bool pixel = b.type == Dpb || b.type == Raw;
+        const uint32_t otherBase = pixel ? l.base : l.base2, otherSpan = pixel ? l.runBytes(0) : l.runBytes(1);
+        const uint32_t own = pixel ? l.base2 : l.base, ownOff = pixel ? b.off - l.split : b.off;
+        CHECK(b.iova() == own + ownOff && !(b.iova() >= otherBase && b.iova() - otherBase < otherSpan));
+        CHECK(vsmmu::walk(t, b.iova()) == pa[b.off / 4096] && vsmmu::walk(t, b.iova() + b.capacity - 1) == pa[(b.off + b.capacity - 1) / 4096] + (b.capacity - 1) % 4096);
+        CHECK(!vsmmu::walk(t, b.iova() + ((b.capacity + 16383) & ~16383u)));   // the invalid guard
+      }
+      for (unsigned r = 0; r < 2; ++r)   // each run's L2 entries link its own L3 pages, nothing past the run
+        for (uint32_t off = 0; off < l.runBytes(r); off += g) {
+          const uint32_t iova = l.runBase(r) + off;
+          CHECK(words[vsmmu::arenaL2(iova) * 512 + ((iova >> 21) & 511u)] == vsmmu::tableDesc(t.pa + 4096ull * (vsmmu::arenaLeaf(iova) / 512)));
+        }
+    }
+    CHECK(vsmmu::walk(t, kIovaBase) == uc[0] && vsmmu::walk(t, kIovaBase + kUcBytes) == kWin + 0x3000000);   // the UC hole is as before
+    // A table too small for LOW cannot map a LOW run, and writes nothing.
+    if (l.split) {
+      vsmmu::Tables small{words.data(), t.pa, vsmmu::kHighOnlyTablePages};
+      const auto before = words;
+      CHECK(!buildArena(small, l, pa.data()) && words == before);
+      CHECK(!unmapLayout(small, l) && words == before);
+    }
+    CHECK(unmapLayout(t, l) && words == clean);   // unmapping both runs restores the table, bit for bit
+    for (unsigned i = 0; i < pages; ++i) CHECK(!vsmmu::walk(t, l.iovaAt(i * 4096)));
+  }
+  // Beside the live aerial 4K Main10 (684 MiB in HIGH): the REA's yes/no at today's N, a half-placed layout holding nothing.
+  Layout aerial;
+  CHECK(aerial.initHevc(3840, 2176, 10));
+  struct Beside { Kind k; bool places; uint32_t high, low; };
+  for (const Beside &b : {Beside{kAvc, true, 768, 954}, Beside{kHevc8, false, 0, 0}, Beside{kAv1, true, 802, 1050}, Beside{kVp9p0, true, 422, 1050}}) {
+    ArenaIova iova;
+    CHECK(iova.placeLayout(aerial) && aerial.base == kArenaBase);
+    Layout l;
+    CHECK(build(l, b.k));
+    const bool ok = iova.placeLayout(l);
+    CHECK(ok == b.places);
+    if (!b.places) {   // the non-pixel run took LOW, the pixel run found nothing: run 1 is released, the aerial is as it was
+      CHECK(iova.usedMib(false) == 684 && iova.usedMib(true) == 0);
+      continue;
+    }
+    CHECK(iova.usedMib(false) == 684 + b.high && iova.usedMib(true) == b.low);
+    CHECK(l.split && l.base == kArenaBase + 684 * kMiB && l.base2 == kIovaLowBase);
+    // The spare numbers: HIGH keeps 80 / 46 / 426 MiB and LOW 492 / 396 / 396; a third 4K Main10 does not place and holds nothing.
+    Layout third;
+    CHECK(third.initHevc(3840, 2176, 10) && !iova.placeLayout(third));
+    CHECK(iova.usedMib(false) == 684 + b.high && iova.usedMib(true) == b.low);
+    CHECK(iova.releaseLayout(l) && iova.usedMib(false) == 684 && iova.usedMib(true) == 0);
+    CHECK(iova.releaseLayout(aerial) && iova.usedMib(false) == 0);
+  }
+  // A pixel run that finds no room releases the non-pixel run: LOW taken, HIGH free, the layout refused with nothing held.
+  {
+    ArenaIova iova;
+    CHECK(iova.take(kArenaIovaBytes) == kArenaBase && iova.take(kLowIovaBytes) == kIovaLowBase && iova.release(kArenaBase, kArenaIovaBytes));
+    Layout l;
+    CHECK(build(l, kAvc) && !iova.placeLayout(l));
+    CHECK(iova.usedMib(false) == 0 && iova.usedMib(true) == 1446);
+    CHECK(build(l, kAvc) && !iova.placeLayout(l) && iova.take(kArenaIovaBytes) == kArenaBase);   // the whole of HIGH is still free
+  }
+  // The high-only table (a refused larger allocation): the 8K two-run layout is refused and nothing is held; a one-run layout
+  // that fits HIGH is placed as ever.
+  {
+    ArenaIova iova;
+    iova.tables(vsmmu::kHighOnlyTablePages);
+    Layout l;
+    CHECK(build(l, kAvc) && !iova.placeLayout(l) && iova.usedMib(false) == 0 && iova.usedMib(true) == 0);
+    CHECK(build(l, kVp9p0) && iova.placeLayout(l) && l.base == kArenaBase && !l.split && iova.usedMib(false) == 1470);
+    Layout again;
+    CHECK(build(again, kVp9p0) && !iova.placeLayout(again) && iova.usedMib(false) == 1470 && iova.usedMib(true) == 0);
+  }
+  // placeRuns() refuses what no range holds: overlap, a run across the hole, a single-run layout.
+  {
+    Layout l;
+    CHECK(build(l, kAvc));
+    const uint32_t n1 = l.runBytes(0), n2 = l.runBytes(1);
+    CHECK(!l.place(kArenaBase) && !l.placeRuns(kArenaBase, kArenaBase + g) && !l.placeRuns(kIovaBase - g, kArenaBase));
+    CHECK(!l.placeRuns(kArenaBase, kIovaBase - 3 * g) && !l.placeRuns(kIovaLowBase - g, kIovaBase - n2) && !l.placeRuns(kArenaBase, kIovaLowBase + n2 - g));
+    CHECK(l.placeRuns(kIovaBase - n1, kArenaBase) && l.base == kIovaBase - n1 && l.base2 == kArenaBase);   // either order, either range
+    CHECK(l.buf[0].iova() == kIovaBase - n1 && l.find(Dpb, 0)->iova() == kArenaBase);
+    Layout one;
+    CHECK(build(one, kVp9p0) && !one.split && !one.placeRuns(kArenaBase, kIovaLowBase));   // a one-run layout is not placed as two
+    CHECK(one.splitRuns() && one.split == 422 * kMiB && one.placeRuns(kArenaBase, kArenaBase + 422 * kMiB));   // both in HIGH, adjacent
+    CHECK(one.find(Dpb, 0)->iova() == kArenaBase + 422 * kMiB && one.buf[0].iova() == kArenaBase);
+    CHECK(!one.placeRuns(kArenaBase, kArenaBase + 421 * kMiB));   // overlapping by a block
+  }
+}
+
 int main() {
   testram::bind();
   // The PA domain as VideoHw.h sees it: the three fixture pages accepted, every firmware address refused, unaligned refused.
@@ -870,6 +1059,7 @@ int main() {
   rungIovaTest();
   fourWideArenasTest();
   scatteredArenaTest();
+  wideRunsTest();
   CHECK(adoptedArenas > 0);   // the adopted low bank backed at least one arena
   std::printf("geometry: %s (%u failures, %u arenas also covered adopted region0 pages)\n", failures ? "FAIL" : "PASS", failures, adoptedArenas);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;

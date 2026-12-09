@@ -27,6 +27,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include "VideoBringup.h"
 #include "RamModel.h"
+#include "Wide8k.h"
 
 using namespace pianovideo;
 static int failures;
@@ -688,18 +689,21 @@ struct Model {
     return true;
   }
   // One session's arena: the model's pages and bytes, described by the session's own SessionArena.
+  // sparseArena (the 8K two-run tests): the page list is the full arena's, the CPU bytes and the DMA-readable pages are one page's:
+  // those tests look at the table and the IOVA runs, never at pictures.
+  bool sparseArena = false;
   bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes)
   {
     ++arenaAttempts;
     if (arenaFailures) { --arenaFailures; return false; }
     sessionPa.assign(bytes / 4096, 0);
     a.arenaPages = sessionPa.data();
-    sessionArena.assign(bytes, 0);
+    sessionArena.assign(sparseArena ? 4096 : bytes, 0);
     a.arena = sessionArena.data();
     a.arenaBytes = bytes;
     for (unsigned i = 0; i < sessionPa.size(); ++i) {
       a.arenaPages[i] = i < 2 ? testram::kRegion0Page + i * 4096 : 0x900000000ull + i * 8192ull;
-      phys[a.arenaPages[i]] = sessionArena.data() + 4096 * i;
+      if (!sparseArena) phys[a.arenaPages[i]] = sessionArena.data() + 4096 * i;
     }
     return true;
   }
@@ -2225,6 +2229,98 @@ static void testRealFirmware()
               m.lines.empty() ? "" : m.lines.back().c_str() + 10, (unsigned long long)stored);
 }
 
+
+// E6 on the real Bringup over the register/DMA model: an 8K layout is two runs (non-pixel in HIGH, pixel in LOW). prepareLayout would
+// build it from the stream's coded size once the geometry caps move; here the layout is built directly (Wide8k.h) and leaseLayout
+// does the rest of prepareSession: the runs, the backing, the lease. Both runs are mapped through the one bank, both are released by
+// retireArena and by a teardown, a half-placed layout releases its first run, and the high-only table refuses the layout with
+// nothing opened with the firmware.
+static int leaseResident(Run &x)
+{
+  Bringup<Model> &b = *x.b;
+  b.sessionRefused = false;
+  if (!b.leaseLayout(x.mem)) return kErrNoMemory;
+  if (const int rc = b.checkFault()) return rc;
+  if (!b.mapArena(x.mem)) return kErrSmmu;
+  b.hw.cleanToPoc(b.tables.cpu, b.tables.pageCount * 4096);
+  if (!vsmmu::tlbSync(b.ops, b.plan.cb()) || !vsmmu::globalSync(b.ops)) return kErrSmmu;
+  return b.checkFault();
+}
+
+static void testTwoRunSession()
+{
+  using namespace wide8k;
+  for (bool refused : {false, true}) {
+    Run x(6);
+    x.m->f.rungTableRefused = refused;
+    x.m->sparseArena = true;
+    CHECK(x.go() == kOk && x.b->dmaHeld && x.b->firstHfi && x.b->retireArena(x.mem) == kOk && x.m->arenaFrees == 1);
+    CHECK(build(x.mem.layout, kAvc) && x.mem.layout.split);
+    const uint32_t total = x.mem.layout.arenaBytes();
+    const auto resident4k = [&]() {
+      x.mem.selection.hevc = true; x.mem.selection.avcWidth = 3840; x.mem.selection.avcHeight = 2176; x.mem.selection.bitdepth = 10;
+      CHECK(x.b->prepareResidentSession(x.mem) == kOk && x.mem.layout.base == session::kArenaBase && !x.mem.layout.split);
+    };
+    if (refused) {
+      // HIGH-only: the two-run layout is refused before any allocation or hardware write; nothing is held, nothing opened.
+      const unsigned writes = x.m->writes, reads = x.b->ops.reads, attempts = x.m->arenaAttempts, allocs = x.m->dmaAllocs, reclaims = x.m->reclaims;
+      CHECK(leaseResident(x) == kErrNoMemory && x.b->sessionRefused && !x.mem.arena.arena && !x.b->quarantineReason);
+      CHECK(x.m->writes == writes && x.b->ops.reads == reads && x.m->arenaAttempts == attempts && x.m->dmaAllocs == allocs && x.m->reclaims == reclaims);
+      CHECK(x.m->fw.session == 0 && x.m->refusedIova == x.mem.layout.arenaBytes() && x.b->arenasLive() == 0 && x.b->dmaHeld);
+      CHECK(x.b->arenaIova.usedMib(false) == 0 && x.b->arenaIova.usedMib(true) == 0);
+      resident4k();   // the core is intact: a 4K session places as ever
+      CHECK(x.b->retireArena(x.mem) == kOk);
+      quiet(*x.m, "two-run session: high-only table");
+      continue;
+    }
+    // A half-placed layout: the pixel run finds no room (LOW held), the non-pixel run is released again; nothing allocated.
+    {
+      ArenaIova &iova = x.b->arenaIova;
+      CHECK(iova.take(session::kArenaIovaBytes) == session::kArenaBase && iova.take(session::kLowIovaBytes) == kIovaLowBase &&
+            iova.release(session::kArenaBase, session::kArenaIovaBytes));
+      const unsigned writes = x.m->writes, attempts = x.m->arenaAttempts;
+      CHECK(leaseResident(x) == kErrNoMemory && x.b->sessionRefused && !x.mem.arena.arena && x.b->arenasLive() == 0);
+      CHECK(iova.usedMib(false) == 0 && iova.usedMib(true) == 1446 && x.m->refusedIova == total);
+      CHECK(x.m->writes == writes && x.m->arenaAttempts == attempts && x.m->fw.session == 0);
+      CHECK(iova.release(kIovaLowBase, session::kLowIovaBytes) && iova.usedMib(true) == 0);
+      x.m->refusedIova = 0;
+    }
+    // Placed: run 0 (non-pixel) first in HIGH, run 1 (pixel) in LOW. Both mapped through the one bank, under both streams.
+    CHECK(build(x.mem.layout, kAvc) && leaseResident(x) == kOk && !x.b->sessionRefused);
+    const Layout &l = x.mem.layout;
+    CHECK(l.split && l.base == session::kArenaBase && l.base2 == kIovaLowBase && x.mem.arena.arenaBytes == total && x.m->refusedIova == 0);
+    CHECK(l.runBytes(0) == 768u * kMiB && l.runBytes(1) == 954u * kMiB);
+    CHECK(x.b->arenaIova.usedMib(false) == 768 && x.b->arenaIova.usedMib(true) == 954 && x.b->arenasLive() == 1);
+    CHECK(x.b->arenaAt(l.base) && x.b->arenaAt(l.base + l.runBytes(0) - 1) && x.b->arenaAt(l.base2) && x.b->arenaAt(l.base2 + l.runBytes(1) - 1));
+    CHECK(!x.b->arenaAt(l.base + l.runBytes(0)) && !x.b->arenaAt(l.base2 + l.runBytes(1)) && !x.b->arenaAt(kIovaBase));
+    uint64_t pa = 0;
+    for (unsigned i = 0; i < l.used; ++i) {
+      const Buffer &b = l.buf[i];
+      const uint64_t first = x.mem.arena.arenaPages[b.off / 4096], last = x.mem.arena.arenaPages[(b.off + b.capacity - 1) / 4096];
+      CHECK(vsmmu::walk(x.b->tables, b.iova()) == first && vsmmu::walk(x.b->tables, b.iova() + b.capacity - 1) == last + (b.capacity - 1) % 4096);
+      CHECK(x.m->translate(kStreamFirst, b.iova(), &pa) && pa == first);
+      CHECK(x.m->translate(kStreamSecond, b.iova() + b.capacity - 1, &pa) && pa == last + (b.capacity - 1) % 4096);
+      CHECK(!vsmmu::walk(x.b->tables, b.iova() + ((b.capacity + 16383) & ~16383u)));
+    }
+    unsigned live = 0, expected = 0;   // exactly the layout's pages in the window, and the UC region as ever
+    for (unsigned i = 0; i < total / 4096; ++i) expected += l.mapped(i);
+    for (uint64_t iova = session::kArenaBase; iova < kIovaLimit; iova += 4096) live += vsmmu::walk(x.b->tables, uint32_t(iova)) != 0;
+    for (uint64_t iova = kIovaLowBase; iova < kIovaBase; iova += 4096) live += vsmmu::walk(x.b->tables, uint32_t(iova)) != 0;
+    CHECK(live == expected && x.m->translate(kStreamFirst, kIovaBase, &pa) && pa == x.b->dma.pages[0]);
+    CHECK(!x.b->quarantineReason && !x.b->rep.fsr && x.b->checkFault() == kOk);
+    // Close: both runs unmapped, both reservations released, the lease gone; the same layout places again at the same bases.
+    CHECK(x.b->retireArena(x.mem) == kOk && !x.mem.arena.arena && x.b->arenasLive() == 0 && x.m->arenaFrees == 2);
+    CHECK(x.b->arenaIova.usedMib(false) == 0 && x.b->arenaIova.usedMib(true) == 0);
+    for (unsigned i = 0; i < total / 4096; ++i) CHECK(vsmmu::walk(x.b->tables, x.mem.layout.iovaAt(i * 4096)) == 0);
+    CHECK(x.m->translate(kStreamFirst, kIovaBase, &pa) && pa == x.b->dma.pages[0]);
+    CHECK(build(x.mem.layout, kAvc) && leaseResident(x) == kOk && x.mem.layout.base == session::kArenaBase && x.mem.layout.base2 == kIovaLowBase);
+    // A teardown with the session live releases both runs too.
+    CHECK(x.b->teardown(&x.mem) == kOk && x.b->arenaIova.usedMib(false) == 0 && x.b->arenaIova.usedMib(true) == 0 && x.b->arenasLive() == 0);
+    CHECK(x.m->arenaFrees == 3 && !x.mem.arena.arena);
+    quiet(*x.m, "two-run session");
+  }
+}
+
 int main()
 {
   testram::bind();
@@ -2254,6 +2350,7 @@ int main()
   testV5DemandLifetime();
   testSessionArenaPressure();
   testIovaRungFallback();
+  testTwoRunSession();
   testNativeQuarantine();
   testQueues();
   testPackets();
