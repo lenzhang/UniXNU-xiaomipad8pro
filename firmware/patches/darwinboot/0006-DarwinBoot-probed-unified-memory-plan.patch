@@ -1580,7 +1580,7 @@ index f2ee531..e69de29 100644
 -#endif
 diff --git a/DarwinBootPkg/Driver/InheritedDma.h b/DarwinBootPkg/Driver/InheritedDma.h
 new file mode 100644
-index 0000000..11082cf
+index 0000000..aecb761
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/InheritedDma.h
 @@ -0,0 +1,450 @@
@@ -1858,7 +1858,7 @@ index 0000000..11082cf
 +  *Pauses = 0;
 +  if (!INHERITED_DMA_READABLE(EXTRA_GCC_UFS_PAGE, MayMap)) { *Verdict = EXTRA_QV_UNMAPPED; return 0; }
 +  switch (ExtraRamUfsPower(INHERITED_DMA_READ(EXTRA_GCC + 0x77004), INHERITED_DMA_READ(EXTRA_GCC + 0x77018),
-+                           INHERITED_DMA_READ(EXTRA_GCC + 0x77024))) {
++                           INHERITED_DMA_READ(EXTRA_GCC + 0x77028))) {
 +  case EXTRA_STOPPED: *Verdict = EXTRA_QV_UNPOWERED; return 1;
 +  case EXTRA_RUNNING: break;
 +  default: *Verdict = EXTRA_QV_CLOCK_PARTIAL; return 0;
@@ -1960,8 +1960,8 @@ index 0000000..11082cf
 +    }
 +  }
 +
-+  // UFS: the PHY GDSC and its AXI and AHB branches.
-+  Gdsc = INHERITED_DMA_READ(EXTRA_GCC + 0x77004); Axi = INHERITED_DMA_READ(EXTRA_GCC + 0x77018); Ahb = INHERITED_DMA_READ(EXTRA_GCC + 0x77024);
++  // UFS: the PHY GDSC (0x77004) and its AXI (0x77018) and AHB (0x77028) branches, SM8750's (gcc-sm8750.c; 0x77024 is SM8550's AHB).
++  Gdsc = INHERITED_DMA_READ(EXTRA_GCC + 0x77004); Axi = INHERITED_DMA_READ(EXTRA_GCC + 0x77018); Ahb = INHERITED_DMA_READ(EXTRA_GCC + 0x77028);
 +  switch (ExtraRamUfsPower(Gdsc, Axi, Ahb)) {
 +  case EXTRA_STOPPED:
 +    break;
@@ -3579,10 +3579,10 @@ index e67f623..e69de29 100644
 -}
 diff --git a/Test/inherited-dma-why.c b/Test/inherited-dma-why.c
 new file mode 100644
-index 0000000..b1488e6
+index 0000000..4f9d322
 --- /dev/null
 +++ b/Test/inherited-dma-why.c
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,290 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// The inherited-DMA diagnostic record (InheritedDma.h: ExtraRamInheritedDmaWhy, ExtraRamQuiesceWhy, ExtraRamWhyEncode), on the
 +// fixture of Test/inherited-dma.c: every gate that answers -1 names itself (reason, controller, the deciding registers), the
@@ -3652,6 +3652,48 @@ index 0000000..b1488e6
 +  unit_state(); for (unsigned int i = 1; i < 5; ++i) { put(EXTRA_GCC + kBranch[i], OFF); }
 +  expect(0, PUBLISHED, EXTRA_WHY_CLOCK_PARTIAL, EXTRA_CTRL_GCC_USB, 0xfa22f800u, 0x01u);
 +  unit_state(); put(AHB_UFS, OFF); expect(0, PUBLISHED, EXTRA_WHY_CLOCK_PARTIAL, EXTRA_CTRL_GCC_UFS, 0x82000010u, 0x1u);
++}
++
++// The gap16d pad1 RAM boot (2026-12-09 22:28) answered "clock-partial gcc-ufs a 0xFA22F800 b 0x1" before ExitBootServices: the UFS PHY
++// GDSC on, AXI enabled, and the AHB branch read at 0x77024, SM8550's AHB CBCR. SM8750's gcc_ufs_phy_ahb_clk is 0x77028
++// (gcc-sm8750.c:2599-2611; the kit's GccUfs.h under NATIVE_UFS_SM8750); 0x77024 is no branch there and read bit0 = 0. The
++// addresses are literal, not AHB_UFS, so this state does not follow the reader's own offset. Only bit0 (ENABLE) decides:
++// enabled with CLK_OFF set (HWCG, idle) is running, a disabled branch at 0x77028 stays clock-partial, 0x77024 is never read.
++#define SM8750_UFS_AHB  (EXTRA_GCC + 0x77028)
++#define SM8550_UFS_AHB  (EXTRA_GCC + 0x77024)
++static void pad1_ufs_state(unsigned int ahb) {
++  unit_state(); put(GDSC_UFS, 0xfa22f800u); put(EXTRA_GCC + 0x77018, ON); put(SM8750_UFS_AHB, ahb); put(SM8550_UFS_AHB, 0);
++}
++
++static void forget(unsigned long long address) {   // the register reads as never written: a read of it aborts
++  for (unsigned int i = 0; i < g_reg_count; ++i) {
++    if (g_reg[i].address == address) { g_reg[i] = g_reg[--g_reg_count]; return; }
++  }
++}
++
++static void reader_pad1_sm8750_ahb(void) {
++  static const unsigned int enabled[] = { ON, IDLE, 0x00000001u, 0x00000003u };
++  EXTRA_DMA_WHY why;
++  for (unsigned int i = 0; i < sizeof(enabled) / sizeof(enabled[0]); ++i) {
++    for (int final = 0; final < 2; ++final) {
++      pad1_ufs_state(enabled[i]);
++      int got = why_read(0, !final, final, &why);
++      if (got != 3 || why.reason != EXTRA_WHY_KNOWN) {
++        fprintf(stderr, "pad1 AHB %#x %s: got %d reason %u (%s) controller %u (%s) a %#x b %#x; want count 3 known\n", enabled[i],
++                final ? "final" : "before", got, why.reason, ExtraRamWhyName(why.reason), why.controller,
++                ExtraRamCtrlName(why.controller), why.a, why.b);
++        abort();
++      }
++      known_lists(got);
++    }
++    pad1_ufs_state(enabled[i]); assert(ExtraRamQuiesce(0) == 0 && g_writes == 0 && g_pauses == 0);   // ufs idle, usb halted
++  }
++  pad1_ufs_state(OFF); expect(0, BEFORE_EBS, EXTRA_WHY_CLOCK_PARTIAL, EXTRA_CTRL_GCC_UFS, 0xfa22f800u, 0x1u);
++  pad1_ufs_state(0x80000002u); expect(0, PUBLISHED, EXTRA_WHY_CLOCK_PARTIAL, EXTRA_CTRL_GCC_UFS, 0xfa22f800u, 0x1u);   // HWCG, disabled
++  pad1_ufs_state(0); assert(ExtraRamQuiesce(0) == -1);
++  pad1_ufs_state(ON); forget(SM8550_UFS_AHB);
++  known_lists(read_dma(BEFORE_EBS)); known_lists(read_dma(PUBLISHED)); assert(ExtraRamQuiesce(0) == 0);
++  g_checks += 2;
 +}
 +
 +static void reader_no_role(void) {
@@ -3819,7 +3861,7 @@ index 0000000..b1488e6
 +int main(void) {
 +  static const struct { const char *name; void (*run)(void); } cases[] = {
 +    SCENARIO(reader_known), SCENARIO(reader_sticky), SCENARIO(reader_unmapped), SCENARIO(reader_clock_partial),
-+    SCENARIO(reader_no_role), SCENARIO(reader_device_running), SCENARIO(reader_xhci), SCENARIO(reader_ufs),
++    SCENARIO(reader_pad1_sm8750_ahb), SCENARIO(reader_no_role), SCENARIO(reader_device_running), SCENARIO(reader_xhci), SCENARIO(reader_ufs),
 +    SCENARIO(reader_table_full), SCENARIO(quiesce_verdicts), SCENARIO(codes_and_names), SCENARIO(encoded_words),
 +  };
 +  for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -3833,7 +3875,7 @@ index 0000000..b1488e6
 +}
 diff --git a/Test/inherited-dma.c b/Test/inherited-dma.c
 new file mode 100644
-index 0000000..c7a6aac
+index 0000000..b018e49
 --- /dev/null
 +++ b/Test/inherited-dma.c
 @@ -0,0 +1,375 @@
@@ -3893,7 +3935,7 @@ index 0000000..c7a6aac
 +#define GDSC_USB  (EXTRA_GCC + 0x39004)
 +#define GDSC_UFS  (EXTRA_GCC + 0x77004)
 +#define AXI_UFS   (EXTRA_GCC + 0x77018)
-+#define AHB_UFS   (EXTRA_GCC + 0x77024)
++#define AHB_UFS   (EXTRA_GCC + 0x77028)   // SM8750 gcc_ufs_phy_ahb_clk (0x77024 is SM8550's)
 +#define GCTL      (EXTRA_DWC3_PAGE + 0x110)
 +#define GSTS      (EXTRA_DWC3_PAGE + 0x118)
 +#define DCTL      (EXTRA_DWC3_PAGE + 0x704)
