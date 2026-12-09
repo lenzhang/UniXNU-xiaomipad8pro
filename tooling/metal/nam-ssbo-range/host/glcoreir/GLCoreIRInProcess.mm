@@ -215,12 +215,14 @@ static NSData *convert(NSData *ir, dispatch_data_t inputs, NSData *variant, NSUI
 
     struct Cleanup {
         void *ctx = nullptr, *module = nullptr, *builtins = nullptr, *pm = nullptr, *buffer = nullptr;
+        void *bitcode = nullptr;  // GLDBuiltins.bc: LLVMParseBitcodeInContext2 does not take ownership.
         ~Cleanup() {
             if (buffer) a.LLVMDisposeMemoryBuffer(buffer);
             if (pm) a.LLVMDisposePassManager(pm);
             if (builtins) a.LLVMDisposeModule(builtins);
             if (module) a.LLVMDisposeModule(module);
             if (ctx) a.LLVMContextDispose(ctx);
+            if (bitcode) a.LLVMDisposeMemoryBuffer(bitcode);
         }
     } cleanup;
     cleanup.ctx = a.LLVMContextCreate();
@@ -259,8 +261,9 @@ static NSData *convert(NSData *ir, dispatch_data_t inputs, NSData *variant, NSUI
             NSData *bc = [NSData dataWithContentsOfFile:
                 @"/System/Library/Extensions/AppleMetalOpenGLRenderer.bundle/Contents/Resources/GLDBuiltins.bc"];
             if (!bc || bc.length > nbGLLimit) return refuse(reason, @"GLDBuiltins unavailable");
-            void *buffer = a.LLVMCreateMemoryBufferWithMemoryRangeCopy((const char *)bc.bytes, bc.length, "GLDBuiltins");
-            if (a.LLVMParseBitcodeInContext2(cleanup.ctx, buffer, &cleanup.builtins) || !cleanup.builtins)
+            cleanup.bitcode =
+                a.LLVMCreateMemoryBufferWithMemoryRangeCopy((const char *)bc.bytes, bc.length, "GLDBuiltins");
+            if (a.LLVMParseBitcodeInContext2(cleanup.ctx, cleanup.bitcode, &cleanup.builtins) || !cleanup.builtins)
                 return refuse(reason, @"invalid system GLDBuiltins");
         }
         std::string symbol(name, n);

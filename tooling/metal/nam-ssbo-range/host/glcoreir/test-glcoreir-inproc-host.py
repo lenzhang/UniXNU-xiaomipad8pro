@@ -162,6 +162,7 @@ def main():
         first = True
         serial = 0
         first_request = None
+        built = []
 
         def paired_run(command, **kwargs):
             nonlocal requests, first, serial, first_request
@@ -199,6 +200,8 @@ def main():
                               if 'input description differs from the AIR' in line]
                 for line in difference:
                     assert line in error, f'request {requests}: missing input-description line: {line}'
+            if not reference.returncode:
+                built.append((request, reference.stdout))
             malformed = int.from_bytes(request[12:16], 'little') > 2 + 2 * 65535
             if not malformed:
                 assert spawn_count(count_path) == 1, f'request {requests}: sandbox spawn attempts != 1'
@@ -226,6 +229,20 @@ def main():
             subprocess.run = real_run
             sys.argv = argv
         assert requests == 17, f'expected the original test\'s 17 protocol requests, got {requests}'
+        # The in-process lane lives as long as the client (Firefox's GPU process): repeated compiles must not grow it.
+        # The GLDBuiltins buffer (574 KB) leaked once per linking compile before it was disposed.
+        def peak_rss(rounds):
+            stream = b''.join(request for request, _ in built) * rounds
+            env = protocol(os.environ, work / f'spawns-rss-{rounds}')
+            got = real_run(['/usr/bin/time', '-l'] + boxed, input=stream, capture_output=True, timeout=300, env=env)
+            assert got.returncode == 0, got.stderr.decode()[-2000:]
+            assert got.stdout == b''.join(reply for _, reply in built) * rounds, 'repeated in-process replies differ'
+            line = [l for l in got.stderr.decode().splitlines() if 'maximum resident set size' in l]
+            return int(line[0].split()[0])
+        small, large = peak_rss(2), peak_rss(42)
+        growth = (large - small) / 1048576
+        assert growth < 6, f'peak RSS grew {growth:.1f} MB over 40 extra rounds of {len(built)} compiles'
+        print(f'PASS {40 * len(built)} extra in-process compiles in one sandboxed process: peak RSS +{growth:.1f} MB (< 6)')
         count_path = work / 'spawns-missing-worker'
         env = protocol(os.environ, count_path)
         worker.rename(work / 'nam-gl-compiler-hidden')

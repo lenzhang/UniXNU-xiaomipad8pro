@@ -10,11 +10,15 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
+
+// sandbox-exec drops DYLD_* for its child, so an injected NAM cannot be tested under it. PROBE_SBPL applies the
+// same SBPL profile to this process after dyld has loaded the injection, the way Firefox sandboxes itself.
+int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
 
 static int failures;
 static int savedStderr = -1;
-static int captureWrite = -1;
 
 static void problem(const char *what) {
     fprintf(stderr, "PROBE-FAIL %s (GL error 0x%x)\n", what, glGetError());
@@ -59,12 +63,19 @@ int main(void) {
     @autoreleasepool {
         // Capture refusals even when the caller does not redirect stderr. NMB_LOG_STDERR makes NAM's NBLOG visible here.
         setenv("NMB_LOG_STDERR", "1", 0);
-        int captureRead = -1, fds[2];
+        const char *sbpl = getenv("PROBE_SBPL");
+        if (sbpl && *sbpl) {
+            char *error = NULL;
+            if (sandbox_init(sbpl, 0, &error)) { printf("PROBE sandbox_init failed: %s\n", error ?: "?"); return 2; }
+            printf("PROBE sandbox applied\n");
+        }
+        // A file, not a pipe: NAM may log more than a pipe holds before the probe reads it back.
+        char capturePath[] = "/tmp/gl-sandbox-probe.XXXXXX";
+        int captureRead = mkstemp(capturePath);
         savedStderr = dup(STDERR_FILENO);
-        if (savedStderr < 0 || pipe(fds)) return 2;
-        captureRead = fds[0]; captureWrite = fds[1];
-        if (dup2(captureWrite, STDERR_FILENO) < 0) return 2;
-        close(captureWrite); captureWrite = -1;
+        if (captureRead < 0 || savedStderr < 0) return 2;
+        unlink(capturePath);
+        if (dup2(captureRead, STDERR_FILENO) < 0) return 2;
 
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         Dl_info image = {};
@@ -119,7 +130,8 @@ int main(void) {
 
         fflush(stderr);
         dup2(savedStderr, STDERR_FILENO);
-        char log[65536]; ssize_t used = 0, got;
+        static char log[1 << 22]; ssize_t used = 0, got;
+        lseek(captureRead, 0, SEEK_SET);
         while (used < (ssize_t)sizeof log && (got = read(captureRead, log + used, sizeof log - used)) > 0) used += got;
         close(captureRead); close(savedStderr);
         int refusals = 0;
