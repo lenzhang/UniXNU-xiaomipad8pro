@@ -11,7 +11,15 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
 
 --- a/src/freedreno/vulkan/tu_knl_darwin.cc
 +++ b/src/freedreno/vulkan/tu_knl_darwin.cc
-@@ -170,6 +170,7 @@
+@@ -110,6 +110,7 @@
+    uint32_t token;
+    bool read_only;
+    uint64_t cached_ns;   /* os_time_get_nano() when it was cached (0009) */
++   bool evicting = false;   /* unlocked native release owns this reserved slot */
+ };
+ struct darwin_bo_cache_stats {
+    uint64_t lookups, hits, inserts, evictions, flushes, bytes_peak;
+@@ -170,6 +171,7 @@
     dispatch_queue_t trim_queue;
     dispatch_source_t trim_timer;
     bool trim_armed;
@@ -19,7 +27,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     struct tu_device *dev;
     /* 0013: the last BOs finished (struct, kernel handle, size), to name a submit entry whose BO was cleared under it. */
     struct darwin_finished_bo { const struct tu_bo *bo; uint64_t handle, size; } finished[64];
-@@ -691,22 +692,22 @@
+@@ -691,22 +693,22 @@
     mtx_unlock(&dev->vma_mutex);
  }
  
@@ -46,7 +54,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     *token = 0;
     return VK_SUCCESS;
  }
-@@ -726,12 +727,13 @@
+@@ -726,12 +728,13 @@
     return kr;
  }
  
@@ -63,7 +71,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     if (result != VK_SUCCESS)
        return result;
     NativeAdrenoAbiBoFree release = {.handle = handle};
-@@ -739,7 +741,7 @@
+@@ -739,7 +742,7 @@
     if (kr == kIOReturnBusy)
        return VK_NOT_READY;
     if (kr != KERN_SUCCESS)
@@ -72,7 +80,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     darwin_free_iova(dev, iova, size);
     return VK_SUCCESS;
  }
-@@ -823,9 +825,14 @@
+@@ -823,9 +826,14 @@
  darwin_cache_evict(struct tu_device *dev, struct darwin_retire_state *retire, unsigned at)
  {
     struct darwin_cached_bo *e = &retire->cache[at];
@@ -89,48 +97,44 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     retire->cache_bytes -= e->size;
     if (darwin_small(e->size))
        retire->small_bytes -= e->size;
-@@ -834,6 +841,48 @@
+@@ -834,6 +842,44 @@
     return VK_SUCCESS;
  }
  
-+/* PR #116: Detaches retire->cache[at] under retire->lock and drops the lock across IOConnectUnmapMemory64
-+ * / BoCpuUnmap / BoFree so other threads do not stall on retire->lock during VM unmaps. Callers
-+ * must not hold pointers or indices into retire->entries or retire->cache across the call.
-+ * On VK_NOT_READY the entry is reinserted with a fresh stamp (> caller cutoff) so flush/age loops
-+ * can skip it and continue releasing remaining eligible BOs without re-picking the busy entry. */
++/* PR #116: Marks retire->cache[at] in flight under retire->lock and drops the lock across IOConnectUnmapMemory64
++ * / BoCpuUnmap / BoFree so other threads do not stall on retire->lock during VM unmaps. The reserved slot is not
++ * eligible for lookup, trim or another eviction; find it again by handle because other evictions can move it.
++ * On VK_NOT_READY restore that slot with a fresh stamp (> caller cutoff), with no allocation and no device-lost
++ * failure if another thread filled the cache meanwhile. Callers must not hold cache indices across the call. */
 +static VkResult
 +darwin_cache_evict_unlocked(struct tu_device *dev, struct darwin_retire_state *retire, unsigned at)
 +{
 +   struct darwin_cached_bo e = retire->cache[at];
++   retire->cache[at].evicting = true;
 +   retire->cache_bytes -= e.size;
 +   if (darwin_small(e.size))
 +      retire->small_bytes -= e.size;
-+   retire->cache[at] = retire->cache[--retire->cache_count];
 +   pthread_mutex_unlock(&retire->lock);
 +   VkResult result = darwin_release_native(dev, e.handle, e.iova, e.size, &e.mapping, &e.token);
 +   pthread_mutex_lock(&retire->lock);
-+   if (result == VK_SUCCESS) {
-+      ++retire->cache_stats.evictions;
-+   } else if (result == VK_NOT_READY) {
-+      if (retire->cache_count == retire->cache_capacity) {
-+         const unsigned cap = retire->cache_capacity ? retire->cache_capacity * 2 : 64;
-+         struct darwin_cached_bo *grown = (struct darwin_cached_bo *)realloc(retire->cache, cap * sizeof(*grown));
-+         if (grown) {
-+            retire->cache = grown;
-+            retire->cache_capacity = cap;
-+         }
-+      }
-+      if (retire->cache_count < retire->cache_capacity) {
-+         e.stamp = ++retire->cache_stamp;
-+         retire->cache[retire->cache_count++] = e;
-+         retire->cache_bytes += e.size;
-+         if (darwin_small(e.size))
-+            retire->small_bytes += e.size;
-+      } else if (retire->failure == VK_SUCCESS) {
-+         retire->failure = vk_device_set_lost(&dev->vk, "BO cache cannot grow to retain busy eviction");
-+      }
-+   } else if (retire->failure == VK_SUCCESS) {
-+      retire->failure = result;
++   for (at = 0; at < retire->cache_count; ++at) {
++      const struct darwin_cached_bo *slot = &retire->cache[at];
++      if (slot->evicting && slot->handle == e.handle && slot->iova == e.iova)
++         break;
++   }
++   assert(at < retire->cache_count);
++   if (result == VK_NOT_READY) {
++      retire->cache[at].evicting = false;
++      retire->cache[at].stamp = ++retire->cache_stamp;
++      retire->cache_bytes += e.size;
++      if (darwin_small(e.size))
++         retire->small_bytes += e.size;
++   } else {
++      retire->cache[at] = retire->cache[--retire->cache_count];
++      if (result == VK_SUCCESS)
++         ++retire->cache_stats.evictions;
++      else if (retire->failure == VK_SUCCESS)
++         retire->failure = result;
 +   }
 +   return result;
 +}
@@ -138,7 +142,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
  /* The most bytes the cache keeps (TU_DARWIN_BO_CACHE_MB, 96 by default; 0: no limit, as before): past it the least recently cached BOs
   * go as one is put. On a virtual GPU every cached BO is wired guest memory, and memory pressure alone never reached the cache there: the
   * iPadOS 27 render server's cache grew to 434 MiB over a minute of page swipes at 2048x2732 (BOs of every size a frame frees, the
-@@ -867,8 +916,12 @@
+@@ -867,8 +913,12 @@
     if (bo->size > (darwin_small(bo->size) ? darwin_cache_small_budget() : darwin_cache_budget()))
        return false;
     if (tu_darwin_purgeable_available()) {
@@ -152,7 +156,16 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
        uint32_t previous;
        // A busy connection defers or frees the BO through the regular retirement path.
        if (darwin_bo_purgeable(bo->handle, NativeAdrenoPurgeableVolatile, &previous) != KERN_SUCCESS)
-@@ -958,8 +1011,12 @@
+@@ -889,7 +939,7 @@
+       int oldest = -1;
+       for (unsigned i = 0; i < retire->cache_count; ++i) {
+          const struct darwin_cached_bo *e = &retire->cache[i];
+-         if (e->stamp != retire->cache_stamp && darwin_small(e->size) == small &&
++         if (!e->evicting && e->stamp != retire->cache_stamp && darwin_small(e->size) == small &&
+              (oldest < 0 || e->stamp < retire->cache[oldest].stamp))
+             oldest = (int)i;
+       }
+@@ -958,8 +1008,12 @@
           if (retire->cs_reserve[i].stamp < retire->cs_reserve[oldest].stamp)
              oldest = i;
        struct darwin_cached_bo *e = &retire->cs_reserve[oldest];
@@ -166,7 +179,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
        retire->cs_bytes -= e->size;
        *e = retire->cs_reserve[--retire->cs_count];
        ++retire->cs_stats.evictions;
-@@ -994,8 +1051,12 @@
+@@ -994,8 +1048,12 @@
  {
     for (unsigned i = retire->cs_count; i-- > 0;) {
        struct darwin_cached_bo *e = &retire->cs_reserve[i];
@@ -180,7 +193,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
        retire->cs_bytes -= e->size;
        *e = retire->cs_reserve[--retire->cs_count];
        ++retire->cs_stats.drained;
-@@ -1030,10 +1091,13 @@
+@@ -1030,10 +1088,13 @@
            (unsigned long long)st->reclaims_asked, retire->count);
  }
  
@@ -196,7 +209,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     ++retire->cache_stats.lookups;
     const bool small = darwin_small(size);
     if (small)
-@@ -1041,11 +1105,18 @@
+@@ -1041,11 +1102,18 @@
     int best = -1;
     for (unsigned i = 0; i < retire->cache_count; ++i) {
        const struct darwin_cached_bo *e = &retire->cache[i];
@@ -206,7 +219,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
 -           (e->size == retire->cache[best].size && e->stamp > retire->cache[best].stamp)))
 -         best = (int)i;
 +      /* The class asked for, or a BO up to a quarter larger (the smallest such, then the most recent). A zero stamp is stale. */
-+      if (!e->stamp || e->size < size || e->size - size > size / 4 || e->read_only != read_only ||
++      if (e->evicting || !e->stamp || e->size < size || e->size - size > size / 4 || e->read_only != read_only ||
 +          (need_mapping && !e->mapping))
 +         continue;
 +      if (best >= 0) {
@@ -220,7 +233,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     }
     if (best >= 0 && tu_darwin_purgeable_available()) {
        uint32_t previous;
-@@ -1071,13 +1142,31 @@
+@@ -1071,13 +1139,31 @@
     return best >= 0;
  }
  
@@ -236,7 +249,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
 +   for (;;) {
 +      int victim = -1;
 +      for (unsigned i = 0; i < retire->cache_count; ++i) {
-+         if (retire->cache[i].stamp <= cutoff) {
++         if (!retire->cache[i].evicting && retire->cache[i].stamp <= cutoff) {
 +            victim = (int)i;
 +            break;
 +         }
@@ -255,7 +268,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     if (any)
        ++retire->cache_stats.flushes;
     return any;
-@@ -1106,7 +1195,11 @@
+@@ -1106,7 +1192,11 @@
     return age;
  }
  
@@ -268,7 +281,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
  static void
  darwin_cache_age(struct tu_device *dev, struct darwin_retire_state *retire)
  {
-@@ -1114,10 +1207,30 @@
+@@ -1114,10 +1204,30 @@
     if (!age || !retire->cache_count)
        return;
     const uint64_t now = os_time_get_nano();
@@ -283,7 +296,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
 +      int victim = -1;
 +      for (unsigned i = 0; i < retire->cache_count; ++i) {
 +         const struct darwin_cached_bo *e = &retire->cache[i];
-+         if (e->stamp <= cutoff && !(active && darwin_small(e->size)) &&
++         if (!e->evicting && e->stamp <= cutoff && !(active && darwin_small(e->size)) &&
 +             now >= e->cached_ns && now - e->cached_ns >= age) {
 +            victim = (int)i;
 +            break;
@@ -303,7 +316,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     }
  }
  
-@@ -1253,11 +1366,14 @@
+@@ -1253,11 +1363,14 @@
        if (ready && !(bo->cacheable && (darwin_cs_put(dev, retire, bo) || darwin_cache_put(dev, retire, bo)))) {
           if (retire->failure != VK_SUCCESS)
              return retire->failure;
@@ -321,7 +334,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
        }
        if (ready) {
           ++retire->reaped;
-@@ -1281,7 +1397,8 @@
+@@ -1281,7 +1394,8 @@
     VkResult result = darwin_reap_locked(dev, retire);
     if (result == VK_SUCCESS) {
        darwin_cache_trim(dev, retire);
@@ -331,7 +344,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
        if (retire->cs_count && !darwin_cs_enabled())
           darwin_cs_drain(dev, retire);   /* 0014: switched off: the old path exactly */
        darwin_cs_report(retire);
-@@ -1349,11 +1466,13 @@
+@@ -1349,11 +1463,13 @@
     const uint64_t before_va = retire->va.used;
     mtx_unlock(&dev->vma_mutex);
     const uint64_t before_heap = p_atomic_read(&dev->physical_device->heap.used);
@@ -346,7 +359,7 @@ purgeable entries and stale-entry invalidation from the ABI v3 lane.
     mtx_unlock(&dev->vma_mutex);
     if (collected != VK_SUCCESS)
        retire->failure = collected;
-@@ -1763,15 +1882,17 @@
+@@ -1763,15 +1879,17 @@
           if (darwin_cs_get(retire, alloc_size, &hit)) {
              reused = true;
              ++retire->cs_stats.reserve_hits;

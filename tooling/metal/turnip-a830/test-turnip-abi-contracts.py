@@ -261,6 +261,16 @@ class TurnipContracts(unittest.TestCase):
         self.assertIn('getenv("TU_DARWIN_BO_CACHE_MB")', idle)
         self.assertIn('getenv("TU_DARWIN_BO_CACHE_SMALL_MB")', idle)
 
+    def test_async_eviction_retains_busy_bo_without_realloc(self):
+        backend = self.patch("mesa", 27)["src/freedreno/vulkan/tu_knl_darwin.cc"]
+        unlocked = self.capture(r"(darwin_cache_evict_unlocked\([\s\S]*?^\})", backend)
+        self.assertIn("retire->cache[at].evicting = true;", unlocked)
+        self.assertIn("slot->evicting && slot->handle == e.handle && slot->iova == e.iova", unlocked)
+        self.assertIn("retire->cache[at].evicting = false;", unlocked)
+        self.assertNotIn("realloc(", unlocked)
+        self.assertNotIn("cannot grow", unlocked)
+        self.assertIn("!e->evicting && e->stamp <= cutoff", backend)
+
     def test_feedback_flag_contract(self):
         prefix = "src/freedreno/vulkan/"
         patch = self.patch("mesa", 17)
