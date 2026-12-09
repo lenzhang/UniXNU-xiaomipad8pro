@@ -141,7 +141,7 @@ stack check bounds the filter's own frames (928 bytes, limit 3 KiB).
 |---|---|---|---|
 | DRIVER_VERSION 43, HARDWARE_VERSION 44 | get | "PianoWifi 1.0 (apple80211 M1)", "Qualcomm WCN7860" | 384 bytes, a NUL-terminated string from offset 0, no version word |
 | STATUS_DEV_NAME 23 | get | "PianoWifi" | not asked by 27.3's bind; a string from 0 |
-| CARD_CAPABILITIES 12 | get | bits AES, AES-CCM, power management, short slot, short preamble, WPA2, short GI 20 MHz, TSN; not 46 (wait for scan-done events) nor 73 (directed scans as SCAN_REQ_MULTIPLE) | a raw 23-byte bitmap from 0; `req_len` set to 23 |
+| CARD_CAPABILITIES 12 | get | bits AES, AES-CCM, power management, short slot, short preamble, WPA2, short GI 20 MHz, TSN, and — only while `piano-wifi-sae` is on — 48 / 52 (MFP capable / required, Associate2's `__getMFPCaps`) and 75 (WPA3-SAE, airportd's menu gate; §8.2); not 46 (wait for scan-done events) nor 73 (directed scans as SCAN_REQ_MULTIPLE) | a raw 23-byte bitmap from 0; a bit's number is its index; `req_len` set to 23 |
 | POWER 19 | get / set | {1, 1 radio, on/off}; a set records it and posts POWER_CHANGED; off makes SCAN_REQ and SCAN_RESULT answer `EPWROFF` (82). The chip stays up (M1) | 24 bytes; airportd's set first gets the radio count |
 | STATE 13, OP_MODE 15 | get | INIT (0); station (1) | STATE {1, value} in 8 bytes; OP_MODE in `req_val` |
 | PHY_MODE 14 | get | supported auto/a/b/g/n/ac, active none | 12 bytes |
@@ -542,6 +542,16 @@ SHA256_PSK stay the WPA2-PSK profile (with the lane on, a SHA256_PSK network is 
 one logs `PianoWifiMenuJoinProfile: menu join profile set (generation G): a network name of N byte(s), WPA3-SAE, with a passphrase,
 ...` (`tests/apple80211_host.cpp`, the SET 20 block). The legacy 592-byte record's word is another encoding (its WPA2-Personal is
 `0x10`): `0x02`, `0x08` and `0x10` are its keyed requests and nothing else is.
+Before SET 20 is sent at all, airportd ends a WPA3-only network's menu join with `WPA3-SAE security not supported for this
+platform` unless the interface's capability set holds **75** (`-[__CWXPCInterfaceContext __allowJoinCandidate:trigger:reply:]`,
+0x1000a1940-0x1000a1978). That set is our CARD_CAPABILITIES answer (§5.4): CoreWiFi's `-[CWFApple80211 capabilities:]`
+(0x19be4e810) is `Apple80211Get(.., 12, .., array, 0)`, the answer as the numbers of its set bits, and IO80211's own Associate2
+reads byte 9 bit 3 for the same decision (0x1c4647c54, `AUTH override set to WPA3 SAE but SAE is not supported`). So the answer
+carries 75 and Associate2's two MFP bits 48 and 52 exactly while `piano-wifi-sae` is on — the lane behind the profile — and the
+rollback `piano-wifi-sae=0` also takes the WPA3 join out of the menu. One line at start names the advertised set:
+`capabilities (get 12) 1 TKIP, 2 AES, ... 75 WPA3-SAE [SAE lane on]`; the first request after a flip of
+`machdep.piano_wifi_sae` logs the three bits going or coming (REA ledger 18, 2026-12-09). Which `h0c` word one real menu join
+carries, and the join itself, are the tablet gate's to read.
 
 The other sizes: **AUTH_TYPE** 16 bytes (version, lower, upper, reserved, all 32-bit words; a 12-byte legacy set form is accepted
 as a compatibility convenience; lower 1 = open system, upper `0x10` = WPA2-Personal in our working binding). **RSN_IE** 264 bytes

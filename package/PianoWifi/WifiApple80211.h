@@ -395,21 +395,70 @@ constexpr uint32_t kPhySupported = kPhyAuto | kPhy11a | kPhy11b | kPhy11g | kPhy
 // 40/80 bytes below (kChannelsInfo40At/80At). A wide link no longer reads /20 because we never say it is 20 MHz wide.
 enum : uint32_t { kChan20MHz = 0x2, kChan40MHz = 0x4, kChan2GHz = 0x8, kChan5GHz = 0x10, kChan80MHz = 0x20,
                   kChan160MHz = 0x40, kChanActive = 0x80 };
-// Card capabilities, the bit numbers of the bitmap: AES, AES-CCM, power management, short slot, short preamble, WPA2, short
-// guard interval at 20 MHz, TSN — sheng's set (what this station does: WPA2-PSK with CCMP, power save, 11n). 27.3 (host analysis
-// 2026-11-14, docs/drivers/wifi-menu.md section 5.2): a raw 23-byte bitmap from offset 0, no version word, asked by
-// the bind (the only sanity request of the ioctl path: any error fails the bind); bit 46 would make airportd wait for a scan's
-// completion event and bit 73 choose SCAN_REQ_MULTIPLE for directed scans: neither is set.
-// Apple80211Associate2 also consumes these bytes directly.  Its RSN/TKIP branch at
-// 0x1c4648bf8 tests handle[0x58] bit 1 and returns -3903 at 0x1c4648c00 when that
-// bit is absent.  The WPA fallback at 0x1c4647bec tests handle[0x59] bit 5; bit 6
-// of that byte is the existing WPA2 gate.  Keep all three advertised for the
-// mixed WPA/WPA2 networks accepted by the native supplicant.
+// Card capabilities (GET 12), one table: a bit's number is its index in the bitmap — bit b is bit b % 8 of byte b / 8 of the
+// 23-byte answer. Sheng's set is what this station does (WPA2-PSK with CCMP, power save, 11n): AES, AES-CCM, power management,
+// short slot, short preamble, WPA2, short guard interval at 20 MHz, TSN. 27.3 (host analysis 2026-11-14,
+// docs/drivers/wifi-menu.md section 5.2): a raw 23-byte bitmap from offset 0, no version word, asked by the bind (the only
+// sanity request of the ioctl path: any error fails the bind); bit 46 would make airportd wait for a scan's completion event and
+// bit 73 choose SCAN_REQ_MULTIPLE for directed scans: neither is set.
+// Apple80211Associate2 consumes these bytes directly (its handle keeps the bitmap from 0x58). Its RSN/TKIP branch at
+// 0x1c4648bf8 tests handle[0x58] bit 1 and returns -3903 at 0x1c4648c00 when that bit is absent. The WPA fallback at
+// 0x1c4647bec tests handle[0x59] bit 5; bit 6 of that byte is the existing WPA2 gate. Keep all three advertised for the mixed
+// WPA/WPA2 networks accepted by the native supplicant.
+// The number airportd holds is the same index (REA ledger 18, 2026-12-09): CoreWiFi's -[CWFApple80211 capabilities:]
+// (0x19be4e774, the call at 0x19be4e810) is Apple80211Get(.., 12, .., array, 0), this answer as a set of numbers. airportd ends
+// a WPA3-only menu join with "WPA3-SAE security not supported for this platform" unless that set holds 75
+// (-[__CWXPCInterfaceContext __allowJoinCandidate:trigger:reply:], 0x1000a1940-0x1000a1978), and Associate2 reads byte 9 bit 3
+// for the same decision (0x1c4647c54-0x1c4647c58, "AUTH override set to WPA3 SAE but SAE is not supported"): 9 * 8 + 3 = 75.
+// 48 and 52 are byte 6's bits 0 and 4, the two __getMFPCaps (0x1c4649340, tst #0x11) needs to derive an association's MFP from
+// the access point's RSN capabilities (0x80 capable, 0xc0 required: 0x1c4648dd0-0x1c4648de0); Apple's own names for them were
+// not read. The three are marked `sae`: they are advertised exactly while the SAE lane is on (State::sae, piano-wifi-sae), so
+// piano-wifi-sae=0 also takes the WPA3 join out of the menu. Our kext builds its own RSN element (WifiSta.h) and does not depend
+// on what Associate2 derives from them; Apple's own drivers would.
+struct CapBit { uint8_t bit; const char *name; bool sae; };
 constexpr uint8_t kCapTkip = 1;  // RSN group cipher 2 (TKIP), confirmed in Associate2.
 constexpr uint8_t kCapWpa = 13;   // WPA fallback gate, inferred from handle+0x59 bit 5.
-constexpr uint8_t kCapWpa2 = 14;  // RSN/WPA2 gate, confirmed from handle+0x59 bit 6.
-constexpr uint8_t kCapBits[] = {kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19};
+constexpr uint8_t kCapWpa2 = 14;  // RSN/WPA2 gate, confirmed from handle[0x59] bit 6.
+constexpr CapBit kCapBits[] = {
+    {kCapTkip, "TKIP", false}, {2, "AES", false}, {3, "AES-CCM", false}, {6, "power management", false},
+    {9, "short slot", false}, {10, "short preamble", false}, {kCapWpa, "WPA", false}, {kCapWpa2, "WPA2", false},
+    {17, "short guard interval at 20 MHz", false}, {19, "TSN", false}, {48, "MFP capable", true}, {52, "MFP required", true},
+    {75, "WPA3-SAE", true}};
 constexpr uint32_t kCapBytes = 23;
+static_assert(kCapBytes * 8 > 75 && kCapWpa / 8 == 1 && kCapWpa2 / 8 == 1 && 48 / 8 == 6 && 52 / 8 == 6 && 75 / 8 == 9,
+              "a capability's number is its index in the bitmap");
+
+// The advertised bitmap: every bit of the table, the SAE lane's three only while `sae` (the lane's switch). Returns kCapBytes.
+inline uint32_t fillCapabilities(uint8_t *out, bool sae)
+{
+  for (uint32_t i = 0; i < kCapBytes; ++i) out[i] = 0;
+  for (const CapBit &c : kCapBits)
+    if (!c.sae || sae) out[c.bit / 8] |= uint8_t(1u << (c.bit % 8));
+  return kCapBytes;
+}
+
+// The same set for one log line, "1 TKIP, 2 AES, ... 75 WPA3-SAE" (the lane's bits are named only while they are advertised);
+// with `laneOnly`, the lane's own bits alone, "48 MFP capable, 52 MFP required, 75 WPA3-SAE" (the flip's log line).
+inline void capabilityLine(char *out, uint32_t capacity, bool sae, bool laneOnly = false)
+{
+  uint32_t n = 0;
+  if (!capacity) return;
+  auto put = [&](const char *text, uint32_t length) {
+    for (uint32_t i = 0; i < length && n + 1 < capacity; ++i) out[n++] = text[i];
+  };
+  out[0] = 0;
+  for (const CapBit &c : kCapBits) {
+    if (laneOnly ? !c.sae : (c.sae && !sae)) continue;
+    put(n ? ", " : "", n ? 2 : 0);
+    const char tens[2] = {char('0' + c.bit / 10), 0}, ones[2] = {char('0' + c.bit % 10), 0};
+    if (c.bit >= 10) put(tens, 1);
+    put(ones, 1);
+    put(" ", 1);
+    for (uint32_t i = 0; c.name[i]; ++i) put(c.name + i, 1);
+  }
+  out[n] = 0;
+}
+
 constexpr int kErrPowerOff = 82;      // EPWROFF on Darwin: "device power is off"
 constexpr int kErrNotAssociated = 2;  // ENOENT (sheng's answer for what needs an association)
 // EIO after the last scan result (sheng's; the cursor starts again). 27.3's synchronous scan ends its result loop well only on a
@@ -880,6 +929,8 @@ struct State {
   uint32_t accept = kAcceptDefault;   // kAccept*: how requests without a layout of ours are answered (a runtime switch, M1b)
   uint32_t acceptedUnknown = 0;   // requests answered only because of `accept`
   uint32_t sheng = 0;             // kSheng*: the UniXNU-sheng binding bits above (a runtime switch)
+  bool sae = false;              // the SAE lane's switch (piano-wifi-sae), read before each request: the three capability bits
+                                 // marked for the lane (kCapBits) are advertised exactly while it is on
   uint64_t nowNs = 0;             // the request's time (mach_continuous_time in ns): the scan records' TIMESTAMP
 };
 
@@ -1339,7 +1390,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     return a;
   }
   case kCardCapabilities: {
-    for (uint8_t b : kCapBits) scratch[b / 8] |= uint8_t(1u << (b % 8));
+    fillCapabilities(scratch, s.sae);   // the table kCapBits; its three SAE-lane bits follow the lane
     // sheng bit 0x4: their bitmap adds 46 — "the end of a scan is reported by the scan-done event. The framework's scan
     // (IO80211 26C5035r, Apple80211Scan) waits for that event, up to 20 s, only with this bit; without it the results are
     // read the moment the request returns, before the radio scanned" (WifiNet.cpp:646-651). Our scan-done is posted after

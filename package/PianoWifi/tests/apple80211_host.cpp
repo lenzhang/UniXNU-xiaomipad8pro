@@ -746,13 +746,63 @@ int main()
     std::memset(r.user.mem.data(), 0xa5, 64);
     a = r.ask(false, kCardCapabilities, 23);
     CHECK(a.error == 0 && a.wrote == 23 && r.rq.length == 23 && r.at(23)[0] == 0xa5);
-    for (uint8_t b : kCapBits) CHECK(r.at(0)[b / 8] & (1u << (b % 8)));
+    // sheng's ten bits and nothing else, byte for byte: the image is written out here (1 2 3 6 | 9 10 13 14 | 17 19)
+    const uint8_t plain[23] = {0x4e, 0x66, 0x0a};
+    CHECK(std::memcmp(r.at(0), plain, sizeof plain) == 0);
     CHECK(r.at(0)[kCapTkip / 8] & (1u << (kCapTkip % 8)));
     CHECK(r.at(0)[kCapWpa / 8] & (1u << (kCapWpa % 8)));
     CHECK(r.at(0)[kCapWpa2 / 8] & (1u << (kCapWpa2 % 8)));
     CHECK((r.at(0)[0] & 0x1) == 0);                          // no WEP
     CHECK((r.at(0)[46 / 8] & (1u << (46 % 8))) == 0);        // no wait for a scan-done event (sheng bit 0x4 adds it)
     CHECK((r.at(0)[73 / 8] & (1u << (73 % 8))) == 0);        // directed scans as SCAN_REQ
+    // The SAE lane's three bits follow the lane (REA ledger 18): 75 is airportd's WPA3-SAE gate (CoreWiFi
+    // -[CWFApple80211 capabilities:] reads this answer as a set of numbers; -[__CWXPCInterfaceContext __allowJoinCandidate]
+    // wants 75), 48 and 52 are Associate2's MFP pair (__getMFPCaps). A fresh interface has the lane off: none of the three.
+    for (uint32_t b : {48u, 52u, 75u}) CHECK((r.at(0)[b / 8] & (1u << (b % 8))) == 0);
+    // the lane on: + byte 6 bit 0 (48), + byte 6 bit 4 (52), + byte 9 bit 3 (75), and nothing else
+    r.st.sae = true;
+    a = r.ask(false, kCardCapabilities, 23);
+    uint8_t withLane[23] = {};
+    std::memcpy(withLane, plain, sizeof plain);
+    withLane[6] = 0x11;
+    withLane[9] = 0x08;
+    CHECK(a.error == 0 && a.wrote == 23 && std::memcmp(r.at(0), withLane, sizeof withLane) == 0);
+    uint8_t built[24];
+    std::memset(built, 0xa5, sizeof built);
+    CHECK(fillCapabilities(built, true) == kCapBytes && std::memcmp(built, withLane, 23) == 0 && built[23] == 0xa5);
+    CHECK(fillCapabilities(built, false) == kCapBytes && std::memcmp(built, plain, 23) == 0);
+    // the numbers are the indices IO80211 reads: 14 is handle[0x59] bit 6 (the WPA2 gate, confirmed on the tablet), 48 / 52
+    // are byte 6 bit 0 / bit 4 (__getMFPCaps, tst #0x11), 75 is byte 9 bit 3 (Associate2's own "SAE is not supported")
+    CHECK(kCapWpa2 / 8 == 1 && kCapWpa2 % 8 == 6 && 48 / 8 == 6 && 52 / 8 == 6 && 52 % 8 == 4 && 75 / 8 == 9 && 75 % 8 == 3);
+    unsigned tableBits = 0, laneBits = 0;
+    for (const CapBit &c : kCapBits) {
+      ++tableBits;
+      laneBits += c.sae;
+      CHECK(c.bit < kCapBytes * 8);
+    }
+    CHECK(tableBits == 13 && laneBits == 3);
+    // the lane's flip is seen by the next request, both ways
+    r.st.sae = false;
+    CHECK(r.ask(false, kCardCapabilities, 23).error == 0 && std::memcmp(r.at(0), plain, sizeof plain) == 0);
+    // the attach log's line: the whole advertised set, the lane's bits named only while they are advertised
+    char line[200] = {};
+    capabilityLine(line, sizeof line, true);
+    CHECK(std::strcmp(line, "1 TKIP, 2 AES, 3 AES-CCM, 6 power management, 9 short slot, 10 short preamble, 13 WPA, 14 WPA2, "
+                            "17 short guard interval at 20 MHz, 19 TSN, 48 MFP capable, 52 MFP required, 75 WPA3-SAE") == 0);
+    capabilityLine(line, sizeof line, false);
+    CHECK(std::strcmp(line, "1 TKIP, 2 AES, 3 AES-CCM, 6 power management, 9 short slot, 10 short preamble, 13 WPA, 14 WPA2, "
+                            "17 short guard interval at 20 MHz, 19 TSN") == 0);
+    capabilityLine(line, sizeof line, false, true);
+    CHECK(std::strcmp(line, "48 MFP capable, 52 MFP required, 75 WPA3-SAE") == 0);
+    // a short buffer is cut and terminated inside it; nothing beyond it is written
+    std::memset(line, 0xee, sizeof line);
+    capabilityLine(line, 16, true);
+    CHECK(std::strcmp(line, "1 TKIP, 2 AES, ") == 0 && static_cast<unsigned char>(line[16]) == 0xee &&
+          static_cast<unsigned char>(line[17]) == 0xee);
+    std::memset(line, 0xee, sizeof line);
+    capabilityLine(line, 1, true);
+    CHECK(line[0] == 0 && static_cast<unsigned char>(line[1]) == 0xee);
+    r.st.sae = true;   // (the sheng checks below read bits 45 to 47 and 73)
     // sheng bit 0x4: their bitmap adds 46 — "the framework's scan waits for the scan-done event only with this bit"
     r.st.sheng = kShengCaps46;
     std::memset(r.user.mem.data(), 0xa5, 64);

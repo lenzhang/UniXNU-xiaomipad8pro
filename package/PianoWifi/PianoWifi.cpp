@@ -6157,6 +6157,13 @@ extern "C" int piano_wifi_assoc_he_capability_v1(uint32_t *out)
   return 1;
 }
 
+// The SAE lane's switch for the front end's capability bitmap (WifiAssocSnapshot.h, WifiApple80211.h kCapBits): the word the
+// station's options and the three SAE profile entries read, so the menu is offered WPA3 exactly while the lane can join it.
+extern "C" int piano_wifi_assoc_sae_enabled(void)
+{
+  return __atomic_load_n(&gWifiSaeWanted, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
 // The published snapshot's change counter and the wake on it (k11 #3): the front end's association-outcome wait sleeps
 // here instead of stepping 20 ms. The counter moves only when the stored record (or its active flag) changed, and the
 // wake happens under the same lock the record is stored under.

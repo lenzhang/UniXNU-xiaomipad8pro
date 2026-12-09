@@ -55,6 +55,11 @@ int piano_wifi_assoc_snapshot_v5(struct piano_wifi_assoc_snapshot *out);
 #define PIANO_WIFI_ASSOC_HE_CAP_WORDS 8u
 int piano_wifi_assoc_he_capability_v1(uint32_t *out);   // out has room for PIANO_WIFI_ASSOC_HE_CAP_WORDS
 
+// 1 while the SAE lane is on (piano-wifi-sae, machdep.piano_wifi_sae): the apple80211 front end advertises capability 75 and
+// the two MFP bits of its CARD_CAPABILITIES answer exactly then (WifiApple80211.h kCapBits), so the rollback piano-wifi-sae=0
+// also takes the WPA3 join out of the menu. The same word the station's options and the SAE profile entries read.
+int piano_wifi_assoc_sae_enabled(void);
+
 // How many times the published snapshot has changed (a publish whose record differs from the stored one; the radio kext's
 // publish runs on its ladder's thread). A waiter takes the serial, sleeps on piano_wifi_assoc_snapshot_wait, and knows a
 // change happened without polling the record.

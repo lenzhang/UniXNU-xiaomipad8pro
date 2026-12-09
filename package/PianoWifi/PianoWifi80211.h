@@ -450,6 +450,14 @@ bool PianoWifi80211::start(IOService *provider)
   note80211("sheng mode %#x (machdep.piano_wifi_sheng changes it at run time: 0x1 medium, 0x2 SSID/BSSID events, 0x4 caps 46, "
             "0x8 kernel-buffer user-client copies, 0x10 grant, 0x20 filter media, 0x40 interface binding/user-client A/B)",
             unsigned(fState->sheng));
+  {
+    // What airportd reads as the interface's capabilities (CoreWiFi -[CWFApple80211 capabilities:] is our GET 12), once per
+    // start: the table of WifiApple80211.h kCapBits, its three SAE-lane bits only while the lane is on.
+    char caps[200] = {};
+    fState->sae = piano_wifi_assoc_sae_enabled() != 0;
+    capabilityLine(caps, sizeof caps, fState->sae);
+    note80211("capabilities (get 12) %s [%s]", caps, fState->sae ? "SAE lane on" : "SAE lane off");
+  }
   arm(fAttachCall, kAttachTickMs);
   armAssociation();
   fAssociationDark.start(pianodark::kSlotWifi80211, associationDarkChanged, this);
@@ -669,6 +677,11 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     refreshScanLocked();
   }
   fState->nowNs = nowNs;
+  // The SAE lane's switch, read before the request (an atomic load): CARD_CAPABILITIES advertises its three bits exactly while
+  // the lane is on, and a flip at run time (machdep.piano_wifi_sae) is logged by the first request after it.
+  const bool sae = piano_wifi_assoc_sae_enabled() != 0;
+  const bool saeFlipped = sae != fState->sae;
+  fState->sae = sae;
   Answer a = handle(*fState, kIdentity, set, rq, io, fScratch, haveRegulatory ? &regulatory : nullptr, countrySet);
   if (!set && type == kScanResult && !a.error && piano_wifi_assoc_scan_epoch() != fScanEpoch) {
     fState->scan.count = fState->cursor = 0;
@@ -691,6 +704,12 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   }
   const uint32_t networks = fState->scan.count, cursor = fState->cursor;
   IOLockUnlock(fLock);
+  if (saeFlipped) {
+    char lane[64] = {};
+    capabilityLine(lane, sizeof lane, sae, true);
+    note80211("%s: capabilities (get 12) %s %s (machdep.piano_wifi_sae turned %s)", fIfName,
+              sae ? "now advertise" : "no longer advertise", lane, sae ? "on" : "off");
+  }
   if (a.requestedCountry) a.error = piano_wifi_assoc_set_country(a.requestedCountry);
   if (traceJoin) note80211("PianoWifiAppleJoinV1 GET21 generation %u result %u", generation, result);
   if (set && type == kAssociate) {
