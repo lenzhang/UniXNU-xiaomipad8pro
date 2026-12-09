@@ -1071,6 +1071,10 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
             liveRun(a);
         } else {
             piano_audio_log("levels 8-%u: not run: %s", a->level, !gShared ? "no dsp transport" : "levels 4, 5 and 6 must pass in the same boot");
+            // A failed or abandoned bring-up must never block system sleep: the readiness gate held since start() gets the same
+            // probe-and-release a healthy boot gets below liveRun (pad1 r5u9z, 2026-12-10 02:31: level 6 failed, this branch
+            // ran, nothing released the gate, and the root domain cancelled every sleep of the boot).
+            piano_audio_power_ready();
         }
         if (n < size) n += size_t(snprintf(summary + n, size - n, ", 8-%u %s", a->level, gSession.kept ? "ran" : "not run"));
         failed |= !gSession.kept;

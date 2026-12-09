@@ -10,7 +10,9 @@
 //   - at a refused or unanswered command, a fatal report, a new link generation, quiet, a refused or late period, an amplifier whose
 //     status changes, the watchdog: the amplifiers go down at once, nothing new goes to the DSP that should not, what was done is
 //     undone, the levels after are skipped;
-//   - level 5 without the DSP, a missing amplifier, a preset that is not the stock file.
+//   - level 5 without the DSP, a missing amplifier, a preset that is not the stock file;
+//   - the sleep readiness gate of a boot whose levels 8-10 did not run: released (the kext glue's text, which the host does
+//     not compile).
 //   cc -std=c11 -Wall -Wextra -Werror session_host.c ../AudioSession.c ../AudioAmps.c ../Fs19xx.c ../AudioSha256.c \
 //      ../AudioSequence.c ../PianoAudioReach.c ../PianoGpr.c ../AudioSafety.c ../AudioDspLink.c && ./a.out
 #include <stdarg.h>
@@ -713,6 +715,99 @@ static void testKeep(void)
     CHECK(!s->kept && logged("guard OFF"));
 }
 
+// --------------------------------------------------------------------------- the sleep gate once the levels are over
+// What follows the session on a boot of level 8 or up is kext glue the host does not compile: piano_audio_levels (AudioDsp.cpp)
+// and the readiness gate it releases (PianoAudio.cpp), so their text is read. The gate is a CPU assertion held from start() on
+// every piano-audio-sleep=1 boot of level 8 or up ("com.unixnu.audio.sleep-not-ready"); until it is released the root domain
+// cancels every sleep. A failed or abandoned bring-up must never block system sleep: on pad1 (r5u9z, 2026-12-10 02:31) level 6
+// failed, the levels 8-10 were "not run", nothing released the gate, and no sleep of that boot reached the suspend driver.
+static char gGlue[128 * 1024];
+
+static const char *glue(const char *file)
+{
+    char path[1024];
+    const char *slash = strrchr(__FILE__, '/');
+    if (slash) snprintf(path, sizeof path, "%.*s/%s", (int)(slash - __FILE__), __FILE__, file);
+    else snprintf(path, sizeof path, "%s", file);   // compiled by hand from this directory, as the line at the top says
+    FILE *f = fopen(path, "rb");
+    CHECK(f);
+    const size_t n = fread(gGlue, 1, sizeof gGlue - 1, f);
+    const int bad = ferror(f);
+    fclose(f);
+    CHECK(!bad && n < sizeof gGlue - 1);
+    gGlue[n] = 0;
+    return gGlue;
+}
+
+// Just past the brace that closes the one `open` points at (strings, characters and comments are skipped).
+static const char *blockEnd(const char *open)
+{
+    int depth = 0;
+    for (const char *p = open; *p;) {
+        if (p[0] == '/' && p[1] == '/') {p = strchr(p, '\n'); CHECK(p); continue;}
+        if (p[0] == '/' && p[1] == '*') {p = strstr(p + 2, "*/"); CHECK(p); p += 2; continue;}
+        if (*p == '"' || *p == '\'') {
+            const char quote = *p++;
+            while (*p && *p != quote) p += *p == '\\' && p[1] ? 2 : 1;
+            CHECK(*p == quote);
+            ++p;
+            continue;
+        }
+        if (*p == '{') ++depth;
+        else if (*p == '}' && !--depth) return p + 1;
+        ++p;
+    }
+    CHECK(!"a brace is never closed");
+    return 0;
+}
+static int inBlock(const char *from, const char *to, const char *text)
+{
+    const char *hit = strstr(from, text);
+    return hit && hit < to;
+}
+
+static void testSleepGateAfterFailedLevels(void)
+{
+    // the boots of level 8 or up whose session keeps nothing (testKeep's cases): level 5 failed, no DSP link, the guard off
+    struct Scenario sc = {6, 1, AudioPortsUbuntu, 0, 1, 1, 1000, 60000, 0};
+    g_trip_ms = 0;
+    unsigned notKept = !run(&sc, keep_missing)->kept;
+    sc.dsp = 0;
+    notKept += !run(&sc, keep)->kept;
+    sc = (struct Scenario){6, 1, AudioPortsUbuntu, 0, 1, 1, 1000, 60000, link_in_silence};
+    notKept += !run(&sc, keep)->kept;
+    CHECK(notKept == 3);
+    // piano_audio_levels: "if (gSession.kept) { ... liveRun(a); } else { ... }", and liveRun releases the gate where it ends
+    const char *text = glue("../AudioDsp.cpp");
+    const char *levels = strstr(text, "int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)");
+    CHECK(levels);
+    const char *end = blockEnd(strchr(levels, '{'));
+    const char *kept = strstr(levels, "if (gSession.kept) {");
+    CHECK(kept && kept < end);
+    const char *keptEnd = blockEnd(kept);
+    CHECK(inBlock(kept, keptEnd, "liveRun(a);"));
+    const char *live = strstr(text, "void liveRun(const PianoAudioLevelArgs *a)");
+    CHECK(live && inBlock(live, blockEnd(strchr(live, '{')), "piano_audio_power_ready();"));
+    // the other branch: the "not run" line, then the same release
+    const char *elseAt = keptEnd + strspn(keptEnd, " \t\r\n");
+    CHECK(!strncmp(elseAt, "else", 4));
+    const char *notRun = strchr(elseAt, '{'), *notRunEnd = blockEnd(notRun);
+    CHECK(notRunEnd <= end && !inBlock(notRun, notRunEnd, "liveRun("));
+    CHECK(inBlock(notRun, notRunEnd, "not run"));
+    // the gate, as the pad reads it in pmset -g assertions: held since start(), released only where that function is called
+    const int released = inBlock(notRun, notRunEnd, "piano_audio_power_ready();");
+    if (!released)
+        fprintf(stderr, "levels 8-N: not run, and for the rest of the boot every sleep is cancelled: the branch that logs it never calls "
+                        "piano_audio_power_ready()\n");
+    CHECK(released);
+    // and the release is the one a healthy boot gets: the assertion off, the registry's "piano-audio-sleep-ready", the ready note
+    const char *ready = strstr(glue("../PianoAudio.cpp"), "void piano_audio_power_ready(void)");
+    CHECK(ready);
+    const char *readyEnd = blockEnd(strchr(ready, '{'));
+    CHECK(inBlock(ready, readyEnd, "kIOPMDriverAssertionLevelOff") && inBlock(ready, readyEnd, "piano-audio-sleep-ready") &&
+          inBlock(ready, readyEnd, "sleep-contract1: ready"));
+}
+
 int main(void)
 {
     preset_bytes = sfsm_build(preset, sizeof preset, 0);
@@ -734,6 +829,7 @@ int main(void)
     testQueueFull();
     testLinkInSilence();
     testKeep();
+    testSleepGateAfterFailedLevels();
     printf("PASS session: %u checks\n", checks);
     return 0;
 }
