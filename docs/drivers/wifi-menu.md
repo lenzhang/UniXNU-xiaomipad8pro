@@ -542,9 +542,11 @@ selector when the access point offers one, and the lane's security check refuses
 SHA256_PSK stay the WPA2-PSK profile (with the lane on, a SHA256_PSK network is joined by the PSK-SHA256 key management it asks for).
 `0x40` is **8021X**: a keyed `0x40` is refused with `authentication selector/flags are inconsistent` (it was taken for SAE from
 2026-12-08 to 2026-12-09), as is every other value and any two together (for example `0x1008`, WPA2_PSK and WPA3_SAE). An accepted
-one logs `PianoWifiMenuJoinProfile: menu join profile set (generation G): a network name of N byte(s), WPA3-SAE, with a passphrase,
-...` (`tests/apple80211_host.cpp`, the SET 20 block). The legacy 592-byte record's word is another encoding (its WPA2-Personal is
-`0x10`): `0x02`, `0x08` and `0x10` are its keyed requests and nothing else is.
+one logs `$I: ASSOCIATE accepted: layout 656; h08 00000001 h0c 00001000; upper auth WPA3_SAE; credential length N cipher 10;
+profile WPA3-SAE` and then `PianoWifiMenuJoinProfile: menu join profile set (generation G): a network name of N byte(s), WPA3-SAE
+with a passphrase, ...` (`tests/apple80211_host.cpp`, the SET 20 block). The accepted line is new with the decode: until then only
+a refusal named the request's `h0c`, so a successful join could not show its word. The legacy 592-byte record's word is another
+encoding (its WPA2-Personal is `0x10`): `0x02`, `0x08` and `0x10` are its keyed requests and nothing else is.
 Before SET 20 is sent at all, airportd ends a WPA3-only network's menu join with `WPA3-SAE security not supported for this
 platform` unless the interface's capability set holds **75** (`-[__CWXPCInterfaceContext __allowJoinCandidate:trigger:reply:]`,
 0x1000a1940-0x1000a1978). That set is our CARD_CAPABILITIES answer (§5.4): CoreWiFi's `-[CWFApple80211 capabilities:]`

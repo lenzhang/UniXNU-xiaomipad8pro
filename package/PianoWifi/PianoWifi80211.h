@@ -716,6 +716,7 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     if (a.associationProfile) {
       uint32_t acceptedGeneration = 0;
       const int e = piano_wifi_net_menu_join_profile_v2(&a.associationProfileData, &acceptedGeneration);
+      const char *profileName = piano_wifi_security_name(a.associationProfileData.security);
       piano_wifi_profile_wipe(&a.associationProfileData);
       if (e) {
         a.error = e;
@@ -723,6 +724,14 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
       } else {
         char caller[32] = {};
         proc_selfname(caller, sizeof caller);
+        // The request's own words for the tablet's capture (ledger 18): no byte of the network or of the credential — the
+        // layout, the selector, the upper-auth word with IO80211's name for it, the credential's length and cipher, the profile.
+        if (a.associationHeaderValid)
+          note80211("%s: ASSOCIATE accepted: layout %u; h08 %08x h0c %08x; upper auth %s; credential length %u cipher %u; "
+                    "profile %s",
+                    fIfName, unsigned(a.associationLayout), unsigned(a.associationHeader8), unsigned(a.associationHeaderC),
+                    a.associationLayout == sizeof(AssociateRequest27) ? authUpperName(a.associationHeaderC) : "legacy",
+                    unsigned(a.associationCredentialLength), unsigned(a.associationCredentialCipher), profileName);
         note80211("PianoWifiSET20SourceV1 accepted caller=%s", !strcmp(caller, "airportd") ? "airportd" : "other");
         waitAssociationOutcome(acceptedGeneration);
       }
