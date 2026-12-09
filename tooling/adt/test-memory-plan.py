@@ -365,6 +365,19 @@ class PilAdoptionFixtures(unittest.TestCase):
         p = self.plan(status='okay')
         self.assertEqual((p.pil_mpss_count, p.pil_mpss_unproven), (0, 0), 'plain mpss@ + okay never takes the survey route')
 
+    def test_stock_tree_rows_through_the_legacy_wrapper_fail_closed(self):
+        """MemoryPlanFinalizePil (no MPSS verdict) must never adopt unproven stock-name rows, even with the ADSP stopped and the
+        DMA list known; the disabled route through the same wrapper is unchanged (a56c review 12-10: it passed STOPPED)."""
+        p = self.plan(status=None, name='mpss_region@8ba00000')
+        today = self.plan(status='okay')
+        self.assertTrue(self.mp.finalize(today, self.final_map(), []))
+        self.assertTrue(self.mp.finalize(p, self.final_map(), [], ADSP_STOPPED))
+        self.assertEqual((p.pil_pages, p.pil_gate & (PIL_MPSS | PIL_ADOPTED)), (0, 0))
+        self.assertEqual(ranges(p, 'outside'), ranges(today, 'outside'))
+        d = self.plan()
+        self.assertTrue(self.mp.finalize(d, self.final_map(), [], ADSP_STOPPED))
+        self.assertEqual(d.pil_pages, PIL_PAGES, 'the disabled route through the wrapper still adopts')
+
     def test_stock_tree_bad_rows_and_two_candidates_stay_held(self):
         for reg in ((PIL_MODEM[1], 0x80000), (MPSS[0], 0x20000000), (0x8000000, 0x1000)):
             with self.subTest(reg=hex(reg[0])):

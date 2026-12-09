@@ -2095,7 +2095,7 @@ new file mode 100644
 index 0000000..8c89f6b
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/MemoryPlan.h
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,916 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_MEMORY_PLAN_H
 +#define DARWINBOOT_MEMORY_PLAN_H
@@ -2571,12 +2571,7 @@ index 0000000..8c89f6b
 +      }
 +      off = (off + len + 3) & ~3u;
 +    } else if (token == 4) { // FDT_NOP
-+    } else if (token == 9) { // FDT_END (stock vendor_boot omits the root's FDT_END_NODE)
-+      if (depth == 1) {
-+        MP_FDT_NODE *n = &stack[0];
-+        if (!n->have_address || !n->have_size || n->address_cells != 2 || n->size_cells != 2) { return 0; }
-+        depth = 0;
-+      }
++    } else if (token == 9) { // FDT_END
 +      if (depth != 0 || off != struct_end) { return 0; }
 +      ended = 1;
 +      break;
@@ -2882,10 +2877,10 @@ index 0000000..8c89f6b
 +  return 0;
 +}
 +
-+// The established disabled-node route needs no MPSS survey. Keep its caller and its result unchanged.
++// The established disabled-node route needs no MPSS survey (it ignores the verdict). Stock-name rows through this wrapper fail closed.
 +static inline int MemoryPlanFinalizePil(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
 +                                        const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp) {
-+  return MemoryPlanFinalizePilMpss(plan, map, map_count, dma, dma_count, adsp, MEMORY_PLAN_ADSP_STOPPED);
++  return MemoryPlanFinalizePilMpss(plan, map, map_count, dma, dma_count, adsp, MEMORY_PLAN_ADSP_UNKNOWN);
 +}
 +
 +// Without an ADSP read (the caller has none): the PIL spans stay out, as before the adoption existed.
