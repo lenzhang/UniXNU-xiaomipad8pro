@@ -8,14 +8,15 @@ the kernel's VM (PianoRam.h over k27 0136). So the numbers that were a per-SKU t
 each the input the probe reads and the plan it must give (MemoryPlan's host tests, test-memory-plan.py and
 test-check-memory-plan.py, build from these files).
 
-  fixture          DDR top       MAIN (probed)     /pram        legacy L2 line (an FD before 0006)   evidence
-  16g-measured     0xc00000000   14 GiB            0xbffe00000  13308 MiB                           measured (pad1's running DT)
-  24g-inferred     0xe00000000   22 GiB            0xdffe00000  none: it boots the 16g line         inferred (pad1's low map + 8 GiB)
-  12g-inferred     0xb00000000   10 GiB            0xaffe00000  9212 MiB                            inferred (the 12 GB maps on disk)
-  8g-inferred      0xa00000000    6 GiB            0x9ffe00000  5116 MiB                            inferred (arithmetic only)
+  fixture            DDR top       MAIN (probed)  /pram        legacy L2 line (an FD before 0006)  evidence
+  16g-measured       0xc00000000   14 GiB         0xbffe00000  13308 MiB                          measured (pad1's running DT)
+  24g-pad2-measured  0xe00000000   22 GiB         0xdffe00000  none: it boots the 16g line        measured (pad2's probed plan)
+  12g-inferred       0xb00000000   10 GiB         0xaffe00000  9212 MiB                           inferred (the 12 GB maps on disk)
+  8g-inferred        0xa00000000   6 GiB          0x9ffe00000  5116 MiB                           inferred (arithmetic only)
 
 Schema `memory-plan-fixture/1`: ddr_regions and memory are (base, size) pairs in hex, as /ddr-regions and /memory reg carry them
-(the low rows and the three holes below 0x8c0000000 are pad1's measured ones on every capacity; the inferred ones change MAIN only);
+(the inferred fixtures take pad1's measured low rows and holes and change MAIN only; 24g-pad2-measured is the 24 GB unit's own
+plan: banks 2 + 6 + 16 GiB, holes 13.02 + 2 + 203 MiB, and `adopted`, the outside runs of its step-3 RAM console);
 reserved_memory is /reserved-memory; holes are the holes inside MAIN (the probed plan's excluded list); expected is the L0 plan
 MemoryPlan must build; legacy is the static line a `make-piano-adt.py --ram NAME` ADT carries for an FD before 0006, which ignores the
 memory-plan placeholders and uses the ADT's own values. A 24 GB unit has no such line (its request would exceed DarwinBoot's 13 GiB
@@ -91,6 +92,8 @@ def fixture_files():
         data = json.loads(path.read_text())
         if data.get('schema') != SCHEMA:
             raise ValueError(f'{path.name}: schema {data.get("schema")!r}, not {SCHEMA}')
+        if data['name'] in rows:
+            raise ValueError(f'{path.name} and {rows[data["name"]][0].name} are both fixture {data["name"]!r}: one capacity, one file')
         rows[data['name']] = (path, data)
     return dict(sorted(rows.items(), key=lambda item: item[1][1]['gib']))
 
@@ -100,13 +103,15 @@ FIXTURE_FILES = fixture_files()
 
 def fixture(name):
     """Fixture NAME as numbers: ddr_regions, memory, reserved_memory and holes as ((base, size) ints); expected as the L0 plan
-    MemoryPlan must build (excluded as pairs, the rest as ints). What the MemoryPlan host tests build an FDT from."""
+    MemoryPlan must build (excluded as pairs, the rest as ints); `adopted`, the outside runs a measured unit's console listed
+    (() where none was captured). What the MemoryPlan host tests build an FDT from."""
     try:
         _, data = FIXTURE_FILES[name]
     except KeyError:
         raise Unknown(f'fixture {name!r}: unknown (known: {", ".join(FIXTURE_FILES)})') from None
     out = {key: _pairs(data[key]) for key in PAIR_KEYS}
     out.update(name=data['name'], gib=data['gib'], evidence=data['evidence'], source=data['source'],
+               adopted=_pairs(data.get('adopted') or ()),
                expected={key: _pairs(value) if key == 'excluded' else _number(value) for key, value in data['expected'].items()})
     return out
 

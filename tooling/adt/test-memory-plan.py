@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MemoryPlan host fixtures: measured 16g, inferred 24/12/8g and adversarial FDT/EFI maps."""
+"""MemoryPlan host fixtures: the measured 16g and 24g units, the inferred 12g/8g maps, and adversarial FDT/EFI maps."""
 import importlib.util
 import struct
 import sys
@@ -17,7 +17,9 @@ PAGE = 4096
 RUNTIME = 1 << 63
 FDT_PA = 0x81a00000
 # The capacities come from tooling/adt/fixtures/*.json (IMPL-WP8: one fixture per capacity, the probe's input and the plan it
-# must give). The low rows, the held rows and the three holes are pad1's measured 16g map on every one of them.
+# must give). The low rows and the held rows are pad1's measured 16g map on every one of them (the low bank is the same on
+# every unit); the holes are each capacity's own where a unit gave them (16g: pad1, 9 + 2 + 139 MiB; 24g: pad2, 13 + 2 +
+# 203 MiB) and pad1's on the two nobody measured.
 MEASURED = ram_profiles.fixture('16g')
 LOW_BANK = MEASURED['ddr_regions'][0]
 LOW_GRANTS = [row for row in MEASURED['memory'] if row[0] < (1 << 32)]
@@ -115,10 +117,13 @@ class MemoryPlanFixtures(unittest.TestCase):
 
     def test_four_skus(self):
         """Each capacity's fixture is the probe's input, and the plan MemoryPlan builds from it is the fixture's `expected`
-        (IMPL-WP8: the fixtures drive these tests; no SKU geometry is written here)."""
+        (IMPL-WP8: the fixtures drive these tests; no SKU geometry is written here). The 24g row is the 24 GB unit's own
+        plan since 2026-12-10 (24g-pad2-measured): its holes are 218 MiB where the inferred map had pad1's 150 MiB."""
         self.assertEqual(SKUS, ('8g', '12g', '16g', '24g'))
         for name in SKUS:
-            want = ram_profiles.fixture(name)['expected']
+            fixture = ram_profiles.fixture(name)
+            want = fixture['expected']
+            holes = [(base, base + size) for base, size in fixture['holes']]
             with self.subTest(sku=name):
                 p = self.build(name)
                 self.assertEqual((p.level, p.reason), (want['level'], 0))
@@ -130,14 +135,34 @@ class MemoryPlanFixtures(unittest.TestCase):
                 self.assertEqual(p.pram_base, want['pram_base'])
                 self.assertEqual((p.dram_base, p.dram_size), (want['dram_base'], want['dram_size']))
                 self.assertEqual(p.dram_size, int(name[:-1]) * GiB)
-                self.assertEqual(ranges(p, 'excluded'), [(a, b - a) for a, b in HIGH_HOLES])
-                self.assertEqual([(base, base + size) for base, size in want['excluded']], HIGH_HOLES)
-                self.assertEqual(p.usable, p.window_size - sum(b - a for a, b in HIGH_HOLES))
+                self.assertEqual(ranges(p, 'excluded'), [(a, b - a) for a, b in holes])
+                self.assertEqual([(base, base + size) for base, size in want['excluded']], holes)
+                self.assertEqual(p.usable, p.window_size - sum(b - a for a, b in holes))
+                if 'usable' in want:                      # the unit's own /chosen piano-memory-plan (usable)
+                    self.assertEqual(p.usable, want['usable'])
                 self.assertGreater(p.low_count, 0)
                 self.assertEqual(p.outside_bytes, sum(size for _, size in ranges(p, 'low')))
         self.assertGreaterEqual(self.build('16g').usable, 13 * GiB - 4 * MiB,
                                 '16g never regresses below today\'s 13308 MiB window')
         self.assertEqual(self.build('16g').pram_base, 0xbffe00000)
+
+    def test_24g_is_the_measured_units_plan(self):
+        """H3's 24g row is the 24 GB unit's own plan (24g-pad2-measured, STATUS-20261210 F1): banks 2 + 6 + 16 GiB and
+        holes 13.02 + 2 + 203 MiB, usable 22,306.0 MiB; the inferred map it replaces (2 + 6 + 8 + 8 GiB, pad1's holes)
+        gave 22,374 MiB, 68 MiB the unit does not have."""
+        fixture = ram_profiles.fixture('24g')
+        self.assertEqual((fixture['evidence'], Path(ram_profiles.get('24g').path).name), ('measured', '24g-pad2-measured.json'))
+        self.assertEqual([size for _, size in fixture['ddr_regions']], [2 * GiB, 6 * GiB, 16 * GiB])
+        p = self.build('24g')
+        self.assertEqual([(base, base + size) for base, size in ranges(p, 'banks')],
+                         [(0x80000000, 0x100000000), (0x880000000, 0xa00000000), (0xa00000000, 0xe00000000)])
+        self.assertEqual((p.window_base, p.window_size, p.main_end, p.pram_base, p.usable),
+                         (0x880000000, 0x57fc00000, 0xe00000000, 0xdffe00000, 0x5721fc000))
+        self.assertEqual(round(p.usable / MiB, 1), 22306.0)
+        self.assertEqual(sum(size for _, size in ranges(p, 'excluded')) / MiB, 218.015625)
+        self.assertEqual(round((22 * GiB - 4 * MiB - sum(b - a for a, b in HIGH_HOLES)) / MiB), 22374, 'what the inferred row gave')
+        self.assertEqual(p.low_count, 11, 'pad1\'s measured low rows: the low bank is the same on every unit')
+        self.assertEqual([row for row in ranges(p, 'low')], ranges(self.build('16g'), 'low'))
 
     def test_no_fdt_is_l1(self):
         banks, _ = sku('16g')
@@ -705,6 +730,62 @@ class HeldListFixtures(unittest.TestCase):
         before = bytes(p)
         self.assertEqual(len(self.mp.held(p, efi)[0]), 3)
         self.assertEqual(bytes(p), before, 'the plan is read, never written')
+
+    def test_the_measured_units_console_against_its_plan(self):
+        """The 24 GB unit (24g-pad2-measured): the 22 outside runs of its step-3 RAM console each lie inside a low candidate
+        of its own DT, and with those runs as the final map the held list is their complement in the low bank: 22 runs of
+        0x2f6d3000 bytes (758.8 MiB), the number STATUS-20261210 derived on the host. With the PIL gate closed (the unit's
+        installed boot) 20 runs of 945.2 MiB are adopted - the captured outside_bytes - and 21 runs of 1,102.8 MiB are held.
+        The model carries a type for the adopted pages only: every held run reads NONE here, none is invented."""
+        fixture = ram_profiles.fixture('24g')
+        want = fixture['expected']
+        banks, grants = sku('24g')
+        stock = ('mpss_region@8ba00000', MPSS[0], MPSS[1], None)     # ABL's stock tree: unproven, the stopped survey adopts
+        adopted = fixture['adopted']
+        spans = (PIL_MODEM[0], PIL_TAIL[0])
+        efi = ([(base, size, 7) for base, size in banks if base >= (1 << 32)] +
+               [(base, size, 0, 0x400) if base in spans else (base, size, 7) for base, size in adopted])
+        dma = [(0xd2e1f000, PAGE), (0xd64d2000, 2 * PAGE)]           # the unit's kept pairs (darwinboot-memory-outside-kept)
+        self.assertEqual((len(adopted), sum(size for _, size in adopted)), (22, want['adopted_bytes']))
+
+        def plan():
+            return self.mp.build(Fdt().build(banks, grants, list(fixture['reserved_memory']), nodes=[stock]),
+                                 FDT_PA, conventional(banks), 120 * MiB)
+
+        def closes(pil):
+            """label = hw.memsize + holes + headroom + held, with hw.memsize = (usable + adopted) in pages: the tablet gate."""
+            held, total = self.mp.held(pil, efi)
+            memsize = (pil.usable // PAGE) * PAGE + pil.outside_bytes
+            holes = sum(size for _, size in ranges(pil, 'excluded'))
+            self.assertEqual(memsize + holes + (pil.main_end - pil.window_base - pil.window_size) + sum(size for _, size, _ in held),
+                             24 * GiB)
+            return held, total
+
+        ram = plan()
+        self.assertTrue(self.mp.finalize(ram, efi, dma, ADSP_STOPPED, ADSP_STOPPED))
+        self.assertEqual((ram.pil_gate, ram.pil_pages), (PIL_MPSS | PIL_ADSP | PIL_DMA | PIL_ADOPTED, PIL_PAGES))
+        self.assertEqual(ranges(ram, 'outside'), list(adopted))     # every run of the console is what its DT admits
+        self.assertEqual(ranges(ram, 'kept'), dma)
+        held, total = closes(ram)
+        self.assertEqual((total, len(held), sum(size for _, size, _ in held)), (22, 22, 0x2f6d3000))
+        self.assertEqual((held[0][:2], held[7][:2], held[-1][:2]),
+                         ((0x80000000, 0x81a40000 - 0x80000000), (0xa7601000, PAGE), (0xf3800000, 0x100000000 - 0xf3800000)))
+        self.assertEqual({kind for _, _, kind in held}, {HELD_NONE})
+        self.assertEqual(sum(size for _, size, _ in held) / MiB, 758.82421875)
+        # Held and adopted tile the low bank: sorted together they start at its base, end at its end and never overlap.
+        both = sorted([(base, size) for base, size, _ in held] + list(adopted))
+        self.assertEqual((both[0][0], both[-1][0] + both[-1][1]), (BANK0[0], BANK0[0] + BANK0[1]))
+        self.assertTrue(all(a[0] + a[1] <= b[0] for a, b in zip(both, both[1:])))
+        installed = plan()
+        # The installed boot's gate word, 0x6 (mpss n, adsp y, dma y, adopted n): the span stays out.
+        self.assertTrue(self.mp.finalize(installed, efi, [], ADSP_STOPPED, ADSP_RUNNING))
+        self.assertEqual((installed.pil_gate, installed.pil_pages), (PIL_ADSP | PIL_DMA, 0))
+        self.assertEqual((len(ranges(installed, 'outside')), installed.outside_bytes), (want['outside_count'], want['outside_bytes']))
+        self.assertEqual(ranges(installed, 'outside'), [row for row in adopted if row[0] not in spans])
+        self.assertEqual(installed.outside_bytes / MiB, 945.17578125)
+        held, total = closes(installed)
+        self.assertEqual((total, sum(size for _, size, _ in held)), (21, 0x44ed3000))
+        self.assertEqual(sum(size for _, size, _ in held) / MiB, 1102.82421875)
 
     def test_the_property_round_trips_through_the_adt(self):
         """The placeholder adt_memory_plan adds (544 zeroed bytes) takes the encoded list unchanged; the six-name set does

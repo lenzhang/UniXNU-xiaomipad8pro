@@ -140,8 +140,9 @@ class Table(unittest.TestCase):
         self.assertEqual(int(re.search(r'^RAM_WINDOW = (\d+) \* MIB', installer, re.M)[1]) * MIB, row.owned)
 
     def test_12g_8g_and_24g_fixtures(self):
-        """The inferred capacities: 12g and 8g carry a legacy static line (the values of the old table), 24g none: its own
-        request would exceed DarwinBoot's 13 GiB bound, so an FD before 0006 boots a 24 GB unit with the 16g line."""
+        """12g and 8g are inferred and carry a legacy static line (the values of the old table); 24g carries none (its own
+        request would exceed DarwinBoot's 13 GiB bound, so an FD before 0006 boots a 24 GB unit with the 16g line) and is
+        MEASURED since 2026-12-10: pad2's probed plan, 2 + 6 + 16 GiB banks and its own three holes."""
         twelve, eight, twentyfour = ram.get('12g'), ram.get('8g'), ram.get('24g')
         self.assertEqual((twelve.gib, twelve.run_top, twelve.run, twelve.owned, twelve.window_mib, twelve.pram_base),
                          (12, 0xb00000000, 0x240000000, 0x23fc00000, 9212, 0xaffe00000))
@@ -151,11 +152,23 @@ class Table(unittest.TestCase):
                          (24, 0xe00000000, 0x580000000, 0xdffe00000))
         self.assertEqual((twentyfour.legacy, twentyfour.boots, twentyfour.owned, twentyfour.window_mib), (None, '16g', None, None))
         for row in (twelve, eight, twentyfour):
-            self.assertFalse(row.measured, f'{row.name}: inferred, no unit gave its map')
-            self.assertEqual(row.evidence, 'inferred')
             self.assertEqual(row.run_top, ram.HIGH_DRAM_BASE + row.gib * GIB, 'DDR top = 0x800000000 + the nominal class')
             self.assertEqual(row.run_top - ram.MAIN_BASE, row.main_span, 'MAIN is MAIN_BASE to the DDR top')
-            self.assertIn(Path(row.path).name, ('12g-inferred.json', '8g-inferred.json', '24g-inferred.json'))
+        for row in (twelve, eight):
+            self.assertFalse(row.measured, f'{row.name}: inferred, no unit gave its map')
+            self.assertEqual(row.evidence, 'inferred')
+            self.assertIn(Path(row.path).name, ('12g-inferred.json', '8g-inferred.json'))
+        self.assertTrue(twentyfour.measured, '24g: the 24 GB unit gave its own plan')
+        self.assertEqual(twentyfour.evidence, 'measured')
+        self.assertEqual(Path(twentyfour.path).name, '24g-pad2-measured.json')
+        self.assertEqual(ram.status(twentyfour), 'measured on a unit')
+        self.assertNotIn('24g-inferred.json', [Path(row.path).name for row in ram.PROFILES],
+                         'the inferred 24 GB map (2 + 6 + 8 + 8 GiB, pad1\'s holes) is gone: the unit contradicted it')
+        fixture = ram.fixture('24g')
+        self.assertEqual([size for _, size in fixture['ddr_regions']], [2 * GIB, 6 * GIB, 16 * GIB])
+        self.assertEqual([(size + MIB - 1) // MIB for _, size in fixture['holes']], [14, 2, 203])   # 13.02, 2 and 203 MiB
+        self.assertEqual(sum(size for _, size in fixture['holes']), 218 * MIB + 0x4000)
+        self.assertEqual((len(fixture['adopted']), ram.fixture('16g').get('adopted', ())), (22, ()))
         self.assertEqual(ram.names(), ('8g', '12g', '16g', '24g'))
         self.assertEqual(ram.legacy_names(), ('8g', '12g', '16g'), 'no --ram 24g: no static line of its own')
         self.assertEqual(ram.DEFAULT, '16g')
@@ -163,7 +176,8 @@ class Table(unittest.TestCase):
 
     def test_every_fixture_is_a_plan_memoryplan_builds(self):
         """The fixtures drive WP2's tests (IMPL-WP8): what test-memory-plan.py builds from a fixture is the fixture's
-        `expected`, and its low rows, held rows and holes are the measured 16g ones."""
+        `expected`; its low rows and held rows are the measured 16g ones on every capacity, and its holes its own where a
+        unit gave them (the inferred ones take the measured 16g holes)."""
         plans = load('memory_plan_tests', TOOLS / 'test-memory-plan.py')
         mp = plans.MemoryPlan()
         measured = ram.fixture('16g')
@@ -178,10 +192,15 @@ class Table(unittest.TestCase):
                                  (want['window_base'], want['main_end'], want['window_bytes'], want['pram_base']))
                 self.assertEqual((plan.dram_base, plan.dram_size), (want['dram_base'], want['dram_size']))
                 self.assertEqual(plans.ranges(plan, 'excluded'), [(base, size) for base, size in want['excluded']])
-                self.assertEqual([(base, size) for base, size in want['excluded']],
-                                 [(a, b - a) for a, b in plans.HIGH_HOLES])
-                self.assertGreaterEqual(plan.usable, (want['main_span'] - 4 * MIB) - sum(size for _, size in want['excluded']))
-                for key in ('memory', 'reserved_memory', 'holes'):
+                holes = list(fixture['holes'])            # (base, size), as the probed plan excludes them
+                self.assertEqual([(base, size) for base, size in want['excluded']], holes, 'the probed plan excludes its holes')
+                self.assertEqual(plan.usable, (want['main_span'] - 4 * MIB) - sum(size for _, size in holes))
+                if name == '24g':
+                    self.assertNotEqual(holes, [(a, b - a) for a, b in plans.HIGH_HOLES], 'the 24 GB unit\'s own holes')
+                    self.assertEqual(plan.usable, want['usable'], 'the usable size of the unit\'s /chosen piano-memory-plan')
+                else:
+                    self.assertEqual(holes, [(a, b - a) for a, b in plans.HIGH_HOLES], f'{name}: the measured 16g holes')
+                for key in ('memory', 'reserved_memory'):
                     low = [row for row in fixture[key] if row[0] < (1 << 32)] if key == 'memory' else list(fixture[key])
                     self.assertEqual(low, [row for row in measured[key] if row[0] < (1 << 32)] if key == 'memory'
                                      else list(measured[key]), f'{key}: pad1\'s measured rows on every capacity')
