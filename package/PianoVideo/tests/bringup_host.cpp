@@ -2166,8 +2166,10 @@ static void testSmmuPieces()
 // lies below the VM window; vm_last_phys is the window's end. (The other names are the kernel half's, unused by the case.)
 extern "C" {
 uint64_t gDramBase = 0x80000000ull, gDramSize = 0x600000000ull, vm_last_phys = 0xe00000000ull, vm_outside_last_phys = 0x100000000ull;
-bool piano_ram_page_managed(ppnum_t pn) { return pianovideo::testram::pageManaged(uint64_t(pn) << 12); }
-int arm_aperture_contains_pa(unsigned long long pa) { return pianovideo::testram::pageManaged(pa); }
+bool (*gKernelModel)(uint64_t pa) = nullptr;   // the case below swaps in pad1's gap16 answers; null = the testram unit
+static bool kernelManaged(uint64_t pa) { return gKernelModel ? gKernelModel(pa) : pianovideo::testram::pageManaged(pa); }
+bool piano_ram_page_managed(ppnum_t pn) { return kernelManaged(uint64_t(pn) << 12); }
+int arm_aperture_contains_pa(unsigned long long pa) { return kernelManaged(pa); }
 int arm_is_dram_address(uint64_t pa) { return pa >= gDramBase && pa < gDramBase + gDramSize; }
 }
 
@@ -2198,6 +2200,76 @@ static void testTableStorageUnderBankSumTop()
   CHECK(!vsmmu::validTableStorage(t));
   t.pa = 0x9c300000ull;
   CHECK(!vsmmu::validTableStorage(t));
+  testram::bind();
+}
+
+// The same check on pad1's gap16 shape under kernel A (16 GiB: banks 2 + 6 + 8): dram-size = 0x400000000, so base + size =
+// 0x480000000; the window is the high bank [0x880000000, 0xc00000000) and the adopted runs sit inside the low outside span
+// [0x89d80000, 0xd7e00000) (vm_outside_last_phys), a bitmap: the kept-DMA hole at 0xd4e00000 and the gaps between runs are not RAM.
+static bool gap16Managed(uint64_t pa)
+{
+  if (pa >= 0x880000000ull && pa < 0xc00000000ull) return true;
+  static const uint64_t runs[][2] = {{0x89d80000ull, 0x89e00000ull}, {0x89e00000ull, 0x9b000000ull}, {0x9ee00000ull, 0xa3400000ull},
+                                     {0xbd980000ull, 0xd4e00000ull}, {0xd5200000ull, 0xd7e00000ull}};
+  for (const auto &r : runs)
+    if (pa >= r[0] && pa < r[1]) return true;
+  return false;
+}
+
+static void testTableStorageUnderGap16Top()
+{
+  using namespace pianovideo;
+  const uint64_t savedBase = gDramBase, savedSize = gDramSize, savedLast = vm_last_phys, savedOutside = vm_outside_last_phys;
+  gDramBase = 0x80000000ull;
+  gDramSize = 0x400000000ull;
+  vm_last_phys = 0xc00000000ull;
+  vm_outside_last_phys = 0xd7e00000ull;
+  gKernelModel = gap16Managed;
+  pageManagedHook = [](uint64_t pa) { return gap16Managed(pa); };
+  std::vector<uint64_t> mem(vsmmu::kMaxSessionTablePages * 512);
+  vsmmu::Tables t;
+  t.cpu = mem.data();
+  const uint64_t top = 0xc00000000ull, tableBytes = uint64_t(vsmmu::kTablePages) * 4096;
+  // The old top (base + size = 0x480000000) is below the whole window: every window table is refused.
+  dramTopHook = []() { return gDramBase + gDramSize; };
+  t.pa = 0xbff000000ull;
+  CHECK(dramTop() == 0x480000000ull && arenaPagePa(t.pa) && !vsmmu::validTableStorage(t));
+  // The gate's top is the window end: the highest managed PA + 1.
+  dramTopHook = []() { return pianoram::gate().top; };
+  CHECK(dramTop() == top && !pianoram::gateWhy(pianoram::PaGate{dramTop()}, 36));
+  // A table 16 MiB short of the top fits, and so does one that ends exactly at the top.
+  CHECK(vsmmu::validTableStorage(t));
+  t.pa = top - tableBytes;
+  CHECK(vsmmu::validTableStorage(t));
+  // One that starts below the top and crosses it is refused, as are one at the top and one past it.
+  for (uint64_t pa : {top - tableBytes + 4096, top - 4096, top, top + 4096}) {
+    t.pa = pa;
+    CHECK(!vsmmu::validTableStorage(t));
+  }
+  // The largest session table ending at the top fits; one page later does not.
+  t.pageCount = vsmmu::kMaxSessionTablePages;
+  t.pa = top - uint64_t(t.pageCount) * 4096;
+  CHECK(vsmmu::validTableStorage(t));
+  t.pa += 4096;
+  CHECK(!vsmmu::validTableStorage(t));
+  t.pageCount = vsmmu::kTablePages;
+  // An adopted low run is RAM below the top (a table inside it passes); a table that reaches the kept-DMA hole or a gap between
+  // runs does not, though it starts below the top.
+  t.pa = 0x9ee00000ull;
+  CHECK(vsmmu::validTableStorage(t));
+  t.pa = 0xd4e00000ull - tableBytes;
+  CHECK(vsmmu::validTableStorage(t));
+  t.pa = 0xd4e00000ull - 4096;
+  CHECK(!vsmmu::validTableStorage(t));
+  t.pa = 0x9b000000ull - 4096;
+  CHECK(!vsmmu::validTableStorage(t));
+  t.pa = 0x1c00000ull;   // a device page
+  CHECK(!vsmmu::validTableStorage(t));
+  gKernelModel = nullptr;
+  gDramBase = savedBase;
+  gDramSize = savedSize;
+  vm_last_phys = savedLast;
+  vm_outside_last_phys = savedOutside;
   testram::bind();
 }
 
@@ -2506,6 +2578,7 @@ int main()
   testRpmhPieces();
   testSmmuPieces();
   testTableStorageUnderBankSumTop();
+  testTableStorageUnderGap16Top();
   testPoweredVerdict();
   testIdleClock();
   testRealFirmware();
