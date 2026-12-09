@@ -5,6 +5,7 @@ The command buffer has an open render encoder. pushDebugGroup:/popDebugGroup and
 insertDebugSignpost must succeed without a refusal or a transient blit encoder.
 The pre-fix series is the known-positive: EncoderOpen and marker refusals.
 """
+import json
 import os
 from pathlib import Path
 import pwd
@@ -76,6 +77,14 @@ def bridge(work, fixed):
 
 
 def rustc():
+    # The self-test runner empties HOME: bypass the rustup shim, which then has no default.
+    toolchain = json.loads((NAM / "source/bridge-inputs/bridge-manifest.json").read_text())["rust_toolchain"]
+    homes = [os.environ.get("RUSTUP_HOME"), Path.home() / ".rustup",
+             Path(pwd.getpwuid(os.getuid()).pw_dir) / ".rustup"]
+    for home in homes:
+        found = sorted(Path(home).glob(f"toolchains/{toolchain}*/bin/rustc")) if home and Path(home).is_dir() else []
+        if found:
+            return str(found[0])
     found = shutil.which("rustc")
     if found:
         return found
