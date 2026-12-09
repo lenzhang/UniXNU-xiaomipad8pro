@@ -89,6 +89,7 @@ struct SessionState {
   uint32_t base = kArenaBase, bytes = 0;       // this session's placed IOVA range, bound after the core prepares it
   volatile uint8_t *arena = nullptr;           // its real CPU alias (the AU copy is read back here)
   uint32_t depth = 10, firmwareMinimum = 6, hevcPicture = 1;
+  uint32_t startRefusal = 0;                   // the firmware flag word START port 1 is answered with (0: accepted)
   HevcGeometry hg;                             // the geometry the session's PSC adopts: the FBD/DPB sizes it proves
   std::vector<uint8_t> expectedInput = std::vector<uint8_t>(kAccessUnit, kAccessUnit + sizeof kAccessUnit);
   std::vector<std::vector<uint32_t>> raws, pendingReleases;
@@ -170,6 +171,10 @@ struct DualPeer {
     CHECK(st && st->opened);
     if (type == 0x01000005) {
       CHECK(flags == 3 && payload == 0);
+      if (port == 1 && st->startRefusal) {   // REA-av1-start-refused: the command echo and the 0x00001009 sub-packet, both flagged
+        reply({packet(type, st->startRefusal, 1, 0), packet(0x00001009, st->startRefusal, 1, 0)}, st->sid);
+        return 0;
+      }
       if (port == 1)
         st->input = true;
       else
@@ -648,6 +653,62 @@ static void sessionRefusalTests()
   CHECK(txA.shutdown() == 0 && txA.r.closed);
   dispatcher.detach(txA);
 }
+// REA-av1-start-refused B on the shared core: B's START is answered with SESSION_ERROR (flags 4, payload 0). It is B's
+// refusal alone: the close chain takes the fence branch, the lease returns to Idle, the core stays ready, a fresh session id
+// follows, and A decodes on. The same START answered with SYSTEM_ERROR fails B with kErrSysError, which is not a refusal.
+static void startRefusalTests()
+{
+  for (const uint32_t flags : {kHfiFwSessionError, kHfiFwSystemError}) {
+    Core core;
+    Session A(3840, 2176, true, 10), B(3840, 2176, true, 10);
+    CHECK(core.core.prepareResidentSession(A.mem) == kOk && core.core.prepareResidentSession(B.mem) == kOk);
+    Slots slots;
+    unsigned phase = 0;
+    uint32_t sidA = 0, sidB = 0;
+    CHECK(slots.acquire(&sidA, &phase) == 0 && slots.acquire(&sidB, &phase) == 0);
+    const int slotA = slots.find(sidA), slotB = slots.find(sidB);
+    slots.owner[slotA] = &A;
+    slots.owner[slotB] = &B;
+    DualPeer peer(core.core.mem, core.core.plan);
+    peer.bind(peer.a, sidA, A.mem);
+    peer.bind(peer.b, sidB, B.mem);
+    peer.b.startRefusal = flags;
+    SelfTest<DualPeer> txA(peer, A.mem.layout), txB(peer, B.mem.layout);
+    configure4K(txA, sidA, A);
+    configure4K(txB, sidB, B);
+    CHECK(slots.lease[slotA].start(sidA) && slots.lease[slotB].start(sidB));
+    ResponseDispatcher<DualPeer> dispatcher;
+    unsigned wakes = 0;
+    dispatcher.wake = [](void *c) { ++*static_cast<unsigned *>(c); };
+    dispatcher.wakeContext = &wakes;
+    CHECK(dispatcher.attach(slotA, txA) && dispatcher.attach(slotB, txB));
+    CHECK(txA.prepareInput() == 0);
+    const int rcB = txB.prepareInput();
+    const int pumpA = txA.pump();
+    CHECK(pumpA == 0 && txA.r.error == 0);   // the sibling is untouched either way
+    if (flags == kHfiFwSystemError) {
+      CHECK(rcB == kErrSysError && txB.r.error == kErrSysError && !txB.sessionRefusal() && txB.closeRejectedStage() == kErrArgument);
+      continue;   // a core failure: the quarantine path of systemErrorTests
+    }
+    CHECK(rcB == kErrHfi && txB.r.errorType == 0x01000005u && txB.r.errorFlags == kHfiFwSessionError && txB.sessionRefusal());
+    CHECK(!core.core.watchdogSeen && !core.core.rep.fsr && !core.core.rep.error && core.core.coreFault == kOk);
+    CHECK(slots.closing(sidB, false) == 0);
+    const int rc = txB.closeRejectedStage();
+    CHECK(rc == 0 && txB.r.closed && peer.b.closes == 1 && txB.r.error == kErrHfi);
+    dispatcher.detach(txB);
+    CHECK(core.core.retireArena(B.mem) == kOk);
+    slots.closed(slotB, rc != 0, rc);
+    CHECK(slots.lease[slotB].phase == Phase::Idle && !slots.quarantined() && slots.live() == 1);
+    CHECK(!core.core.quarantineReason && core.core.coreFault == kOk);
+    uint32_t sidC = 0;
+    CHECK(slots.acquire(&sidC, &phase) == 0 && sidC != sidB && sidC != sidA);
+    // A decodes on: its first picture goes through the ordinary open/start/PSC path.
+    CHECK(txA.nativeInput(sidA, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+    CHECK(txA.transaction() == 0 && txA.pump() == 0 && txA.r.decoded == 1 && txA.r.error == 0);
+    CHECK(txA.shutdown(true) == 0 && txA.r.closed);
+    dispatcher.detach(txA);
+  }
+}
 // ---------------------------------------------------------------------------- firmware system error: the core still quarantines
 // A core-global failure routed through the dispatcher is returned to the reader as well: every live session fails, the
 // fail-closed cleanup of the owner that recorded it aborts, a healthy sibling still confirms STOP/CLOSE, the core's fault
@@ -913,6 +974,7 @@ int main()
   testram::bind();
   twoSessionTests();
   sessionRefusalTests();
+  startRefusalTests();
   systemErrorTests();
   loadRefusalTests();
   admissionTests();

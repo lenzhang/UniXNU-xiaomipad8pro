@@ -68,6 +68,28 @@ static void layoutTests()
   p.crop[1] = 1;
   CHECK(!p.supported());
 }
+// The four subscriptions a prepared session sends, in TX order: port-1 change-param, port-1 properties, port-2 change-param,
+// port-2 properties — the payload words as the scripted firmware receives them, pinned independently of the builder. A
+// change-param list is HFI_MODE_PORT_SETTINGS_CHANGE (1) followed by a codec's input-config property ids (the reference's
+// set per codec, iris_hfi_gen2.c sm8550_vdec_input_config_param_*); a property list is HFI_MODE_PROPERTY (2) first.
+using Words = std::vector<uint32_t>;
+static Words inputConfig(Words ids) { ids.insert(ids.begin(), 1u); return ids; }
+static Words modeProperties(Words ids) { ids.insert(ids.begin(), 2u); return ids; }
+static std::vector<Words> subscriptionSet(const Words &change, const Words &output) {
+  return {change, modeProperties({0x0300016a}), change, output};   // port 1 subscribes NO_OUTPUT for every codec
+}
+// AV1 port 1: the nine generic ids it shares (no CODED_FRAMES 0x03000120, no POC 0x03000128; TIER 0x03000109 and
+// SIGNAL_COLOR_INFO 0x03000155 added) and the two volatile caps, FILM_GRAIN_PRESENT and SUPER_BLOCK_ENABLED.
+static Words av1InputConfig() {
+  return inputConfig({0x0300015b, 0x03000103, 0x03000105, 0x0300010f, 0x03000124, 0x03000107, 0x03000108, 0x03000155,
+                      0x03000109, 0x03000180, 0x03000181});
+}
+// AVC: the ten generic input-config ids, CODED_FRAMES and POC among them; PICTURE_TYPE and CABAC_SESSION on port 2.
+static std::vector<Words> avcSubscriptions() {
+  return subscriptionSet(inputConfig({0x0300015b, 0x03000103, 0x03000105, 0x0300010f, 0x03000120, 0x03000124,
+                                      0x03000128, 0x03000107, 0x03000108, 0x03000155}),
+                         modeProperties({0x03000162, 0x03000121}));
+}
 static void happy(unsigned n)
 {
   Peer p;
@@ -82,6 +104,7 @@ static void happy(unsigned n)
   CHECK(p.partial == 2 && p.dpbs == n && p.inputCount == 1 && p.stops == 2 && p.closes == 1 && p.hw.clock < 5000000);
   CHECK(p.comvCounts == std::vector<uint32_t>({4, n}));
   CHECK(p.comvSizes == std::vector<uint32_t>({172544, 43008 * n + 512}));
+  CHECK(p.subscriptions == avcSubscriptions());
   CHECK(l.find(Raw, n < 2 ? 1 : n - 1)->readonly);
   CHECK(l.find(Bin, 0)->released && l.find(Bin, 1)->queued);
   CHECK(l.find(Bin, 0)->iova() != l.find(Bin, 1)->iova());
@@ -526,6 +549,10 @@ static void vp9ProtocolTests(unsigned w=1280, unsigned h=736, bool hidden=false)
     }
   }
   CHECK(pictureType);
+  // VP9: its seven generic input-config ids on both ports; port 2 subscribes PICTURE_TYPE only.
+  CHECK(p.subscriptions == subscriptionSet(inputConfig({0x0300015b, 0x03000103, 0x03000105, 0x0300010f, 0x03000124,
+                                                        0x03000107, 0x03000108}),
+                                           modeProperties({0x03000162})));
   SelfTest<Peer>::OutputFrame output;
   CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == (hidden ? 0 : p.vg.raw));
   CHECK(tx.releaseOutput(output.index, output.token) == 0 && tx.ledger.loansEmpty());
@@ -557,6 +584,46 @@ static void vp9RefusalTests() {
   CHECK(tx.nativeInput(0x5639abce, p.expectedInput.data(), uint32_t(p.expectedInput.size()), kTimestamp));
   CHECK(tx.transaction() == kErrHfi && tx.r.errorType == 0x0100000cu && tx.sessionRefusal() && !tx.r.decoded);
   CHECK(tx.closeRejectedStage() == 0 && tx.r.closed && tx.r.error == kErrHfi);
+}
+// REA-av1-start-refused B (pad2 r5u9x): the AV1 START on port 1 answered with a SESSION_ERROR flag word (4, payload 0, plus the
+// second 0x00001009 sub-packet of the capture) is the session's refusal: recorded as the command echo, sessionRefusal() true,
+// the fence close answers STOP/CLOSE. A SYSTEM_ERROR-flagged answer is a core failure (kErrSysError) and is not a refusal.
+static void av1StartRefusalTests() {
+  struct Case { uint32_t flags; bool watchdog, fault; };
+  for (const Case c : {Case{kHfiFwSessionError, false, false}, Case{kHfiFwSystemError, false, false},
+                       Case{kHfiFwSessionError | kHfiFwSystemError, false, false}, Case{kHfiFwSessionError, true, false},
+                       Case{kHfiFwSessionError, false, true}}) {
+    Peer p;
+    p.av1 = true; p.depth = 8; p.firmwareMinimum = 11; p.av1Level = 12;
+    p.startRefusal = c.flags; p.watchdogWithStart = c.watchdog; p.faultWithStart = c.fault;
+    CHECK(p.ag.configure(1920, 1088, 8));
+    Layout layout;
+    CHECK(layout.initAv1(1920, 1088, 8));
+    p.arena.resize(layout.arenaBytes()); p.dma.arena = p.arena.data();
+    SelfTest<Peer> tx(p, layout);
+    tx.streaming = true;
+    tx.activeWidth = 1920; tx.activeHeight = 1080;
+    tx.expectedProfile = 0; tx.expectedLevel = 12; tx.expectedDepth = 8; tx.expectedTier = 0;
+    tx.psc.resolution = (1920u << 16) | 1088; tx.psc.crop[0] = 0; tx.psc.crop[1] = 8; tx.psc.depth = 0x00080008;
+    tx.psc.profile = 0; tx.psc.level = 12; tx.psc.tier = 0; tx.psc.n = 11; tx.initialPsc = tx.psc;
+    tx.sessionId = 0x5631abcd; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+    const int rc = tx.prepareInput();
+    CHECK(rc != 0 && rc == tx.r.error && !tx.r.psc && !tx.r.decoded);
+    CHECK(p.subscriptions.size() >= 1 && p.subscriptions[0] == av1InputConfig());   // the refused START followed the 12-word subscription
+    if (c.flags == kHfiFwSessionError) {
+      CHECK(rc == kErrHfi && tx.r.errorType == 0x01000005u && tx.r.errorFlags == kHfiFwSessionError && tx.r.errorPort == 1);
+      CHECK(tx.sessionRefusal());
+      if (c.watchdog || c.fault) {
+        // The refusal is recorded either way; the close chain declines the fence branch on a core sign (PianoVideo.cpp:
+        // `!watchdogSeen && !rep.fsr`), so the core still quarantines.
+        CHECK(c.watchdog ? p.ops.watchdog : p.ops.fault);   // the sign was raised with the refusal
+        continue;
+      }
+      CHECK(tx.closeRejectedStage() == 0 && tx.r.closed && tx.r.error == kErrHfi && p.stops == 1 && p.closes == 1);
+    } else {
+      CHECK(rc == kErrSysError && !tx.sessionRefusal() && tx.closeRejectedStage() == kErrArgument && p.closes == 0);
+    }
+  }
 }
 // The VP9 PSC gate: every mandatory field returned and agreeing with the vpcC-configured session; anything
 // missing or disagreeing refuses before adoption, and adoption may only shrink payloads inside the capacities.
@@ -691,6 +758,18 @@ static void av1ProtocolTests(uint32_t width, uint32_t height, unsigned firmwareM
     if (v[0] == 2 && v.size() == 2 && v[1] == 0x0300016a) inputProps = true;
   }
   CHECK(pictureWorst && inputProps);
+  // REA-av1-start-refused A (pad2 r5u9x): port 1 subscribes the reference's eleven AV1 input-config ids — the nine PSC
+  // fields it shares (no CODED_FRAMES, no POC) and the two volatile caps FILM_GRAIN_PRESENT (0x03000180) and
+  // SUPER_BLOCK_ENABLED (0x03000181) — twelve words with the mode, no zero padding (iris_hfi_gen2.c
+  // sm8550_vdec_input_config_param_av1, the same list in the reference port; iris_hfi_gen2_defines.h:151-152).
+  // Port 2's two subscriptions are as before.
+  CHECK(p.subscriptions.size() == 4);
+  CHECK(p.subscriptions[0].size() == 12 && p.subscriptions[0] == av1InputConfig());
+  CHECK(p.subscriptions[0][10] == kAv1FilmGrain && p.subscriptions[0][11] == kAv1SuperBlock);
+  CHECK(p.subscriptions[1] == modeProperties({0x0300016a}));
+  CHECK(p.subscriptions[2] == inputConfig({0x0300015b, 0x03000103, 0x03000105, 0x0300010f, 0x03000124, 0x03000107,
+                                           0x03000108, 0x03000155, 0x03000109}));
+  CHECK(p.subscriptions[3] == modeProperties({0x03000162, kAv1WorstCompression, kAv1WorstComplexity}));
   SelfTest<Peer>::OutputFrame output;
   CHECK(tx.popOutput(output) && output.token == kTimestamp && output.bytes == p.ag.raw);
   CHECK(tx.releaseOutput(output.index, output.token) == 0 && tx.ledger.loansEmpty());
@@ -836,6 +915,7 @@ int main()
   vp9ProtocolTests(4096,2176,true);
   vp9GeometryTests();
   vp9RefusalTests();
+  av1StartRefusalTests();
   // Fixed Iris COMV-per-picture and IBC sizes at the two coded resolutions.
   av1ProtocolTests(1280, 720, 11, 337920, 1998848);
   av1ProtocolTests(1920, 1080, 11, 760320, 4628480);

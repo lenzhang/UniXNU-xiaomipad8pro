@@ -102,6 +102,10 @@ struct Peer {
   bool av1 = false, drc = false;   // drc marks Resume after a midstream SETTINGS_CHANGE
   bool noOutputNotify = false;   // answer the bitstream commit with a payload-less 32-byte NO_OUTPUT (0x0300016a) beside the echo
   bool deferFbd = false;   // hold the FBD replies for IrqModel's scheduled completion (K11 #32)
+  // pad2 r5u9x (2026-12-09, REA-av1-start-refused): START on port 1 is answered with this firmware flag word (0: accepted),
+  // payload NONE, plus a second payload-less 32-byte sub-packet of type startRefusalExtra; both echo packet 4308 of the capture.
+  uint32_t startRefusal = 0, startRefusalExtra = 0x00001009;
+  bool watchdogWithStart = false, faultWithStart = false;   // the core's sign is raised as that answer is posted
   uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1;
   uint32_t vp9Level = 3, av1Level = 0, av1CropBottom = 16, filmGrain = 0, superBlock = 0, drcResumes = 0;
   HevcGeometry hg;
@@ -177,6 +181,14 @@ struct Peer {
     CHECK(opened && data[1] == activeSid);
     if (type == 0x01000005) {
       CHECK(flags == 3 && payload == 0);
+      if (port == 1 && startRefusal) {
+        ops.watchdog = ops.watchdog || watchdogWithStart;
+        ops.fault = ops.fault || faultWithStart;
+        auto echo = packet(type, startRefusal, 1, 0), extra = packet(startRefusalExtra, startRefusal, 1, 0);
+        echo[5] = extra[5] = 4308;
+        reply({echo, extra});
+        return 0;
+      }
       if (port == 1)
         input = true;
       else
