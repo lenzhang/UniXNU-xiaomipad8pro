@@ -306,6 +306,26 @@ class TurnipContracts(unittest.TestCase):
             "options.withheld_extensions.insert(metal2vulkan::device::VkExtension::KhrAccelerationStructure);",
         ])
 
+    def test_installed_lineage_native_purgeability_contract(self):
+        """The installed lineage's build carries the native Metal purgeability port as the LAST translator patch (it
+        rebases the release lineage's runtime 0001 onto the installed translator): exclusive native placements forward to
+        vkPianoSetMemoryPurgeable and the runtime exports nmb_piano_purgeable_abi_3, as the KC's ABI v3 expects."""
+        build = read(NAM / "build-installed-lineage.sh")
+        block = build[build.index("\npatches=(") + len("\npatches=("):build.index("\nmarker=")]
+        names = re.findall(r"patches/([\w.-]+\.patch)", block)
+        self.assertEqual(names[-1], "piano-native-bo-purgeability-installed.patch")
+        self.assertEqual(names.count("piano-native-bo-purgeability-installed.patch"), 1)
+        patch = read(NAM / "source/bridge-inputs/patches/piano-native-bo-purgeability-installed.patch")
+        self.assertEqual(patch.count("pub static nmb_piano_purgeable_abi_3: u8 = 3;"), 1)
+        self.assertIn('c"vkPianoSetMemoryPurgeable"', patch)
+        for target in ("memory.rs", "device/mod.rs", "buffer.rs", "texture.rs", "attributes.rs", "texture/attributes.rs", "heap.rs"):
+            self.assertIn(f"--- a/crates/metal2vulkan-runtime/src/{target}\n", patch)
+        # Pooled, imported and CPU-addressable placements keep the attribute fallback.
+        self.assertIn("pool.pooled(index) || block.imported || placement.mapped.is_some()", patch)
+        # The release lineage's own patch (the release translator's build) is not the installed one.
+        release = read(HERE / "frontend/runtime/0001-piano-native-bo-purgeability.patch")
+        self.assertEqual(release.count("pub static nmb_piano_purgeable_abi_3: u8 = 3;"), 1)
+
     def test_bo_cache_panel_budget_contract(self):
         prefix = "src/freedreno/vulkan/"
         backend = self.patch("mesa", 18)[prefix + "tu_knl_darwin.cc"]
