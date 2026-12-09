@@ -455,6 +455,7 @@ class Install:
         self.resume_previous = None
         self.resume_from_maintenance = False
         self.ws_report_baseline = None
+        self.preflight_ws_baseline = None
         self.release_launcher = None
         self.deployment_stage = None
         self.check_resume_stage = False
@@ -1342,6 +1343,26 @@ class Install:
         if path.is_file():
             self.ws_report_baseline = frozenset(json.loads(path.read_text())["reports"])
 
+    def preflight_ws_reports(self):
+        """List the WindowServer crash reports while the installed macOS is up, before the maintenance reboot.
+        The install's first boot judges new reports against this set (r5u9w-K2 pad1 12-09 07:23: with no listing the
+        first boot fell back to creation times, and the early pad clock made an old report look new)."""
+        log = self.run / "ws-reports-preflight.log"
+        try:
+            identity = self.boot_identity(log)
+            if identity is None:
+                raise pad_gui_alive.GuiUnverified("no macOS boot identity")
+            names = pad_gui_alive.snapshot_reports(self, identity, log)
+        except (pad_gui_alive.GuiUnverified, OSError, subprocess.SubprocessError) as error:
+            self.ws_report_baseline = None
+            self.log(f"Could not list WindowServer crash reports before the maintenance reboot ({error}). "
+                     "The first boot judges new reports by creation time")
+            return
+        self.preflight_ws_baseline = self.ws_report_baseline
+        pad_resume.save(self.run / "ws-reports-preflight.json", {"reports": sorted(names)})
+        self.log(f"{len(names)} WindowServer crash report(s) present before the maintenance reboot; "
+                 "the first boot judges new ones by name")
+
     def snapshot_ws_reports(self, previous, log):
         """Record the WindowServer crash reports present before an orderly reboot."""
         if previous is None:
@@ -1383,8 +1404,12 @@ class Install:
                     require(self.boot_identity(folder / "ssh.log") == retry_session,
                             "Stopped boot session changed before qualification")
                 elif number == 1 or (self.resume_from_maintenance and number == self.resume_number):
-                    # No macOS listing precedes a maintenance reboot: fall back to report creation times.
-                    self.ws_report_baseline = None
+                    # The install's own first boot keeps the preflight listing (macOS was up before the maintenance
+                    # reboot, which runs no WindowServer). A rollback or a resume has no listing of the boot it
+                    # follows: fall back to report creation times there.
+                    self.ws_report_baseline = (self.preflight_ws_baseline
+                                               if root == self.run and number == 1 and not self.resume_from_maintenance
+                                               else None)
                     self.reboot_maintenance()
                 else:
                     self.snapshot_ws_reports(previous, root / "ws-reports.log")
@@ -1889,6 +1914,7 @@ class Install:
             text = self.read_ssh_manifest(self.run / "preflight-ssh.log")
             if text is not None:
                 self.log("macOS manifest read over SSH.")
+                self.preflight_ws_reports()
             else:
                 self.log("macOS manifest unavailable over SSH. Using the maintenance manifest.")
                 self.maintenance_active = self.maintenance_ready(verify_serial=True)

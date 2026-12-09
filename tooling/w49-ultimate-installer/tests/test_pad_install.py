@@ -1177,6 +1177,39 @@ finally:
         self.assertIn("Boot 1: FAIL gui-dead (new WindowServer crash report WindowServer-", output)
         self.assertIn("Rollback verified", output)
 
+    def test_r5u9w_k2_pad1_boot_1_keeps_a_preflight_listed_crash_expected(self):
+        # 20261209-071636-pad1-i2n0ebio: the kernel-only install's boot 1 (no deployment, so no pre-deploy listing)
+        # judged WindowServer-2026-12-08-163940.ips new: the maintenance reboot cleared the baseline and the boot's
+        # clock (kern.boottime 1796693061, the kernel build-time floor) predated the old report. The installer now lists
+        # the reports while macOS is up in preflight and boot 1 judges by name.
+        self.pad = "pad1"
+        self.state.update(serial=self.units[self.pad].serial, mode="macos", boot=0)
+        self.setup_image()
+        record = self.write("prior.json", '{"files":{"prior":"fixture"}}')
+        floor, real = 1796693061, 1796771800
+        old = "WindowServer-2026-12-08-163940.ips"
+        self.state.update(boot_epochs={"1": floor}, boot_real={"1": real}, crash_reports=[[old, floor + 26179]])
+        rc, output = self.run_tool("--rollback-on-fail", "--expect-record", record)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("1 WindowServer crash report(s) present before the maintenance reboot", output)
+        self.assertIn("Boot 1: PASS", output)
+        self.assertNotIn("gui-dead", output)
+        self.assertEqual(json.loads((self.run_folder() / "ws-reports-preflight.json").read_text())["reports"], [old])
+
+    def test_preflight_listed_reports_do_not_hide_a_real_first_boot_crash(self):
+        self.pad = "pad1"
+        self.state.update(serial=self.units[self.pad].serial, mode="macos", boot=0)
+        self.setup_image()
+        record = self.write("prior.json", '{"files":{"prior":"fixture"}}')
+        floor, real = 1796693061, 1796771800
+        self.state.update(boot_epochs={"1": floor}, boot_real={"1": real, "2": real + 600},
+                          crash_reports=[["WindowServer-2026-12-08-163940.ips", floor + 26179],
+                                         ["WindowServer-2026-12-09-072300.ips", real + 40]])
+        rc, output = self.run_tool("--rollback-on-fail", "--expect-record", record)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("Boot 1: FAIL gui-dead (new WindowServer crash report WindowServer-2026-12-09-072300.ips)", output)
+        self.assertIn("Rollback verified", output)
+
     def test_gui_confirmed_missing_windowserver_fails_after_window(self):
         self.setup_image()
         self.state["gui_by_boot"] = {"1": "missing"}
