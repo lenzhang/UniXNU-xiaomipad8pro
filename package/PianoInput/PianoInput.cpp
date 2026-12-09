@@ -886,6 +886,10 @@ void PianoInput::send(uint8_t keys)
          keys & kKeyVolumeUp ? 1 : 0, keys & kKeyVolumeDown ? 1 : 0, rc);
 }
 
+// This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h declares it: under -fapple-kext the header's `inline`
+// variable was a private copy in every translation unit, so the kext's counts would have been split between them).
+constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
+
 // Bring-up: is the thread alive, and who is attached to the buttons' IOHIDInterface (IOHIDEventDriver, and its user clients).
 void PianoInput::describe(uint64_t seconds)
 {

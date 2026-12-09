@@ -2696,6 +2696,11 @@ void usbThread(void *, wait_result_t)
 
 }  // namespace
 
+// This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h declares it: under -fapple-kext the header's `inline`
+// variable was a private copy in every translation unit, so the kext's counts would have been split between them). At file scope,
+// after the anonymous namespace the SPMI helpers above live in.
+constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
+
 // UsbNet.h: PianoUsbNet.cpp's queues wake the USB thread.
 void pianonet::usbKick() { gWake.kick(); }
 

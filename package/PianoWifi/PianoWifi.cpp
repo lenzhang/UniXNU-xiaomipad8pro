@@ -4677,6 +4677,11 @@ struct sysctl_oid gOidMacMode;
 
 }  // namespace
 
+// This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h declares it: under -fapple-kext the header's `inline`
+// variable was a private copy in every translation unit, so the kext's counts would have been split between them). At file scope:
+// the SPMI helpers above live in an anonymous namespace, which would make this another variable.
+constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
+
 // The Apple80211 front end lives in PianoWifiEthernet.cpp.  SET 20 is parsed there
 // under its own lock and calls this narrow C boundary after releasing that lock; the
 // profile is copied into the level-7 store and the caller wipes its temporary bytes.

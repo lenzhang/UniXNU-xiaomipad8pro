@@ -1772,6 +1772,10 @@ void PianoBluetooth::pump()
   }
 }
 
+// This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h declares it: under -fapple-kext the header's `inline`
+// variable was a private copy in every translation unit, so the kext's counts would have been split between them).
+constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
+
 void PianoBluetooth::survey()
 {
   char line[300];

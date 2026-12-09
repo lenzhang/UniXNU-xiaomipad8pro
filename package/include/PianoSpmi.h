@@ -288,8 +288,8 @@ constexpr uint32_t piano_spmi_tag_of(const char *name)
 
 #if defined(KERNEL)
 // ------------------------------------------------------------------------------------------------- the kernel side
-// Every kext that includes this file uses its own PianoSpmiLock (one per kext: an inline variable, merged inside the kext) on the
-// shared words. Nothing to declare: the primitives below take it.
+// Every kext that includes this file uses its own PianoSpmiLock (one per kext) on the shared words. Nothing to declare: the
+// primitives below take it.
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -313,8 +313,19 @@ inline uint64_t piano_spmi_kernel_now(void *)
 }
 inline constexpr PianoSpmiLockOps piano_spmi_kernel_ops = {nullptr, piano_spmi_kernel_mask, piano_spmi_kernel_unmask,
                                                            piano_spmi_kernel_self, piano_spmi_kernel_spin, piano_spmi_kernel_now};
-constinit inline PianoSpmiLock piano_spmi_kext_lock = {&piano_spmi_words, piano_spmi_tag_of(PIANO_KEXT_NAME), 0,
-                                                       &piano_spmi_kernel_ops, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+// A kext's lock on the shared words, with its tag: what the kext's one definition of piano_spmi_kext_lock is initialised with. The
+// storage is the kext's, in its .cpp:  constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
+// Shared between translation units: under -fapple-kext (the kexts' compile flags) an `inline` variable is NOT merged at link time,
+// every translation unit keeps a private copy. Until 2026-12-09 this was one ("merged inside the kext"): the lock itself is the
+// shared words, so taking it was right, but a kext whose transactions ran in two translation units would have counted and
+// reported one of them's. So the declaration is extern and each kext defines it once (the pattern of PianoDpu/DpuHw.h and
+// PianoVideo/VideoHw.h; tooling/k27/check-kext-header-linkage.py refuses the inline variable in a kext header).
+constexpr PianoSpmiLock piano_spmi_kext_lock_init()
+{
+    return {&piano_spmi_words, piano_spmi_tag_of(PIANO_KEXT_NAME), 0,
+           &piano_spmi_kernel_ops, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+}
+extern PianoSpmiLock piano_spmi_kext_lock;
 namespace pianospmi {
 inline PianoSpmiLock *lock() { return &piano_spmi_kext_lock; }
 }  // namespace pianospmi

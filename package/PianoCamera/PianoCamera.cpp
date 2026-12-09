@@ -1510,6 +1510,10 @@ void PianoCamera::thread(void *self, wait_result_t)
   reportStack();
 }
 
+// This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h declares it: under -fapple-kext the header's `inline`
+// variable was a private copy in every translation unit, so the kext's counts would have been split between them).
+constinit PianoSpmiLock piano_spmi_kext_lock = piano_spmi_kext_lock_init();
+
 // Everything of size in gWork (the camera thread's stack is 16 KiB; c3rp of 2026-11-13 overflowed it).
 void PianoCamera::run()
 {
