@@ -213,24 +213,67 @@ struct Tables {
   uint64_t pa = 0;           // of page 0; 4 KiB aligned, all table pages contiguous
   unsigned pageCount = kTablePages;
 };
-inline bool validTableStorage(const Tables &t)
+// Why validTableStorage()/build() refused (diagnostics only: the verdicts do not depend on it). reason names the check that refused:
+//   Cpu        the table has no CPU mapping
+//   PageCount  pageCount below kTablePages or above kMaxSessionTablePages (index = pageCount)
+//   TopBound   t.pa >= the probed DRAM top
+//   TopFit     the table pages run past the probed DRAM top (index = pageCount)
+//   TablePage  index = table page, pa = its PA (not a managed 4 KiB page)
+//   UcPage     index = UC region page, pa = its PA (not a managed 4 KiB page)
+//   Scratch    pa = the scratch page (not a managed 4 KiB page)
+//   Count      build(): no pages array, or count != kUcPages (index = count)
+// pa is the table's PA and top the DRAM top for the first four; top is always the value the check used.
+struct BuildFail {
+  enum Reason : unsigned { None, Cpu, PageCount, TopBound, TopFit, TablePage, UcPage, Scratch, Count };
+  Reason reason = None;
+  unsigned index = 0;
+  uint64_t pa = 0;
+  uint64_t top = 0;
+};
+inline const char *buildFailName(BuildFail::Reason r)
+{
+  switch (r) {
+    case BuildFail::Cpu: return "cpu";
+    case BuildFail::PageCount: return "page-count";
+    case BuildFail::TopBound: return "top-bound";
+    case BuildFail::TopFit: return "top-fit";
+    case BuildFail::TablePage: return "table-page";
+    case BuildFail::UcPage: return "uc-page";
+    case BuildFail::Scratch: return "scratch";
+    case BuildFail::Count: return "count";
+    default: return "none";
+  }
+}
+inline bool validTableStorage(const Tables &t, BuildFail *why = nullptr)
 {
   // The walker needs physically contiguous managed table pages within the probed DRAM.
   const uint64_t top = dramTop();
-  if (!t.cpu || t.pageCount < kTablePages || t.pageCount > kMaxSessionTablePages || t.pa >= top ||
-      uint64_t(t.pageCount) * 4096 > top - t.pa) return false;
+  const auto refuse = [why, top](BuildFail::Reason r, unsigned index, uint64_t pa) {
+    if (why) *why = BuildFail{r, index, pa, top};
+    return false;
+  };
+  if (why) *why = BuildFail{};
+  if (!t.cpu) return refuse(BuildFail::Cpu, 0, t.pa);
+  if (t.pageCount < kTablePages || t.pageCount > kMaxSessionTablePages) return refuse(BuildFail::PageCount, t.pageCount, t.pa);
+  if (t.pa >= top) return refuse(BuildFail::TopBound, t.pageCount, t.pa);
+  if (uint64_t(t.pageCount) * 4096 > top - t.pa) return refuse(BuildFail::TopFit, t.pageCount, t.pa);
   for (unsigned i = 0; i < t.pageCount; ++i)
-    if (!arenaPagePa(t.pa + uint64_t(i) * 4096)) return false;
+    if (!arenaPagePa(t.pa + uint64_t(i) * 4096)) return refuse(BuildFail::TablePage, i, t.pa + uint64_t(i) * 4096);
   return true;
 }
 // pages: the UC region's kUcPages physical 4 KiB pages; scratch: a zeroed 4 KiB page for the rest of the window. False when a page
 // is not a 4 KiB-aligned page of XNU's RAM.
-inline bool build(Tables &t, const uint64_t *pages, unsigned count, uint64_t scratch)
+inline bool build(Tables &t, const uint64_t *pages, unsigned count, uint64_t scratch, BuildFail *why = nullptr)
 {
-  if (!validTableStorage(t) || !pages || count != kUcPages) return false;
+  if (!validTableStorage(t, why)) return false;
+  const auto refuse = [why](BuildFail::Reason r, unsigned index, uint64_t pa) {
+    if (why) *why = BuildFail{r, index, pa, dramTop()};
+    return false;
+  };
+  if (!pages || count != kUcPages) return refuse(BuildFail::Count, count, t.pa);
   for (unsigned i = 0; i < count; ++i)
-    if (!arenaPagePa(pages[i])) return false;
-  if (!arenaPagePa(scratch)) return false;
+    if (!arenaPagePa(pages[i])) return refuse(BuildFail::UcPage, i, pages[i]);
+  if (!arenaPagePa(scratch)) return refuse(BuildFail::Scratch, 0, scratch);
   for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
   uint64_t *l1 = t.cpu, *l2 = t.cpu + 512, *l3 = t.cpu + 1024;
   for (unsigned i = 0; i < 4; ++i)   // each L1 entry links its L2 table once that page is allocated (LOW's two come last)
