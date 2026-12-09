@@ -208,6 +208,10 @@ HEALTHY = [
     ["ASSOCIATE accepted", MENU_WPA2, 0, 0, None],   # the menu join of this boot took the WPA2 path
     ["piano-lw-quiet.plist", "lw-quiet=absent /Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist\n"
      "lw-quiet=absent /usr/local/libexec/piano-lw-quiet", 0, 0, None],
+    # the step-3.1 rows (2026-12-10): the PIL span adopted (pad2's fdms-pad2-0411 capture), the stage byte, the PON FIFO snapshot
+    ["piano-inherited-dma-why", '    | |   "piano-inherited-dma-why" = <574859310300000003000000000001010000000000000000000000001f000000>', 0, 0, None],
+    ["machdep.piano_sdam_survey", "sdam 0x7100 0x40..0xbf: 80 bytes read (hex count)\n40: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n50: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n60: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n70: 00 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n90: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\na0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nb0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nflag 0x49 = 00 (baseline)\n", 0, 0, None],
+    ["pon-history-v1:", LOG + "2026-12-10 05:00:01.000 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: begin banks=2 sid=0 read-only=1\n2026-12-10 05:00:01.010 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: entry=00 offset=000 raw=07010000 state=WARM(01) event=07 data=0001 reset-type=WARM\n", 0, 0, None],
 ]
 
 
@@ -320,6 +324,9 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["piano-lw-quiet.plist", "lw-quiet=present /Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist\n"
      "lw-quiet=absent /usr/local/libexec/piano-lw-quiet"],
     ["ASSOCIATE accepted", MENU_NONE],   # no SET 20 reached the front end: the join is gone
+    ["piano-inherited-dma-why", '    | |   "piano-inherited-dma-why" = <5748593103000000030000000000010100000000000000000000000006000000>'],   # installed step 3 with fd-Guc: pil gate 0x6, mpss n
+    ["machdep.piano_sdam_survey", "sdam 0x7100 0x40..0xbf: 80 bytes read (hex count)\n40: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n50: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n60: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n70: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n90: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\na0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nb0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nflag 0x49 = 00 (baseline)\n"],   # an FD without the stage byte: the cell stays 0x00
+    ["pon-history-v1:", LOG + "2026-12-10 05:00:01.000 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: begin banks=2 sid=0 read-only=1\n2026-12-10 05:00:01.001 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: end valid=0 reason=not-v7\n"],   # the snapshot ran but read nothing
 ]
 
 
@@ -331,7 +338,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=25 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=28 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -350,10 +357,11 @@ class RunnerTests(unittest.TestCase):
                                             "hid-login-console-session",
                                             "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled",
                                             "lock-screen-setting-untouched", "spotlight-flags-not-rewritten",
-                                            "lw-quiet-unit-gone", "wifi-menu-join-600-ping"})
+                                            "lw-quiet-unit-gone", "wifi-menu-join-600-ping",
+                                            "memplan-pil-gate-adopted", "prexnu-stage-byte-handoff", "pon-history-snapshot"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=22 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=25 SKIP=4", result.stdout)
         self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
@@ -447,10 +455,12 @@ class RunnerTests(unittest.TestCase):
     def test_the_sudo_credential_travels_on_standard_input_only(self):
         self.assertEqual(self.rig.run().returncode, 0)
         root = [call for call in self.rig.calls if call["command"].startswith("/usr/bin/sudo -S -p '' sh -c ")]
-        self.assertEqual(len(root), 2)   # the two root rows this boot ran: flips-over-copies-while-lit, pmset-defaults-no-override
+        self.assertEqual(len(root), 3)   # the root rows this boot ran: flips-over-copies-while-lit, pmset-defaults-no-override,
+        # prexnu-stage-byte-handoff
         self.assertTrue(all(call["stdin"] == CREDENTIAL + "\n" for call in root))
         self.assertTrue(any("log show --last 3m" in call["command"] and "flip mode:" in call["command"] for call in root))
         self.assertTrue(any("/private/var/db/piano-userland/pmset-defaults" in call["command"] for call in root))
+        self.assertTrue(any("machdep.piano_sdam_survey" in call["command"] for call in root))
         self.assertTrue(all(call["command"].endswith("echo \"REGRESS-RC=$?\"'") for call in root))
         self.assertTrue(all(call["stdin"] == "" for call in self.rig.calls if call not in root))
         self.assertTrue(all(CREDENTIAL not in call["command"] for call in self.rig.calls))   # never in argv
@@ -568,6 +578,7 @@ class ChecksFileTests(unittest.TestCase):
         "machdep.piano_cpuidle": ("patches/k27/0061-*.patch", "OID_AUTO, piano_cpuidle,"),
         "machdep.piano_sleep": ("patches/k27/0062-*.patch", "OID_AUTO, piano_sleep,"),
         "machdep.piano_dpu_idle_state": ("package/PianoDpu/DpuSlices.cpp", '"piano_dpu_idle_state"'),
+        "machdep.piano_sdam_survey": ("package/PianoDwc3/PianoDwc3.cpp", '"piano_sdam_survey"'),
         "machdep.piano_video_direct_state": ("package/PianoVideo/PianoVideoSysctl.cpp", '"piano_video_direct_state"'),
         "machdep.piano_video_vt_state": ("package/PianoVideo/PianoVideoSysctl.cpp", '"piano_video_vt_state"'),
         "machdep.piano_wifi_ps": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_ps"'),

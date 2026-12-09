@@ -108,6 +108,13 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
   lost ping FAILs: a WPA2/WPA3 transition access point is not read as WPA2-PSK, the word says which path it took (review
   P1-1, 2026-12-09). It takes about two minutes, it is `UNVERIFIED` on the pad until a boot prints the accepted line, and a pad
   out of range of its network FAILs it: run it where the pad joins.
+* The step-3.1 rows (2026-12-10). `memplan-pil-gate-adopted` reads word 7 of `/chosen/piano-inherited-dma-why`: its low
+  nibble is the PIL gate, and `f` means the modem and ADSP spans were adopted. Its known-positive is pad2's 12-10 capture
+  with the stock-tree MPSS FD. `prexnu-stage-byte-handoff` reads SDAM `0x7100[0x71]` through the survey. It must hold
+  `0x30`: this boot's DarwinBoot stamped the XNU jump, and nothing clears the cell before the next FD. A boot from an FD
+  without the stage byte leaves `00` and FAILs. `pon-history-snapshot` counts the PMIC PON FIFO entries that
+  `piano-pon-history=1` logs. The last two rows are `UNVERIFIED` on the pad until an installed boot prints them. The
+  memory size itself is judged per unit by the installer, not here.
 * A need that an install flow never meets (`slept`, `vp09`) leaves its row SKIP. Run with `--sleep-once` after an install,
   and after a VP9 clip, to judge them.
 
