@@ -545,8 +545,8 @@ void verbatimRun(uint32_t profile,unsigned *runs)
     /* S3 up to the aperture grant (step 0x40), then the note of the aperture the GPU context built (4 GiB, 2053 table pages, in
      * both profiles), then the grant. */
     for(;at<script.size() && script[at].stage==A830SSmmu && script[at].step!=A830S3StepAperture;++at)linesOf(script[at],&want);
-#ifdef ADRENO830_MACOS   /* macOS starts with the root of the 256 GiB paged aperture. */
-    want.push_back("g3."+hex(A830S3StepContext+A830S3Cb0)+" note gpu aperture GiB, table pages 100 1");
+#ifdef ADRENO830_MACOS   /* macOS starts with the root of the 512 GiB paged aperture (gpu/va512; 256 GiB before: "100 1"). */
+    want.push_back("g3."+hex(A830S3StepContext+A830S3Cb0)+" note gpu aperture GiB, table pages 200 1");
 #else
     want.push_back("g3."+hex(A830S3StepContext+A830S3Cb0)+" note gpu aperture GiB, table pages 10 2011");
 #endif

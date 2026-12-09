@@ -689,10 +689,12 @@ static uint8_t buffers[GpuBufferCount][0x1c000];
 /* pagani-gpu-va=16 as the real context answers on an SMMU without a 34-bit IAS or the 32 MiB of tables: the 4 GiB aperture.
  * UniXNU-piano (GPU-SLOTS): the macOS default is pagani-gpu-va=64 (DeviceInfo 0x20000000 + 0xFE0000000, a 36-bit input).
  * gpu/slots2: the macOS default is pagani-gpu-va=256, which is the 64 GiB request without paged mode (these runs' pool mode) and the
- * 256 GiB aperture (0x20000000 + 0x3FE0000000, a 38-bit input) with piano-gpu-mem=paged. */
+ * 256 GiB aperture (0x20000000 + 0x3FE0000000, a 38-bit input) with piano-gpu-mem=paged.
+ * gpu/va512: the macOS default is pagani-gpu-va=512: the 64 GiB request without paged mode and the 512 GiB aperture (0x20000000 +
+ * 0x7FE0000000, a 39-bit input) with piano-gpu-mem=paged; 256 stays the A/B switch. */
 static bool wideFallback;
 #ifdef ADRENO830_MACOS
-static constexpr uint32_t kDefaultVa=256;static constexpr uint64_t kDefaultVaSize=0x3FE0000000ull;static constexpr uint32_t kDefaultInputBits=38;
+static constexpr uint32_t kDefaultVa=512;static constexpr uint64_t kDefaultVaSize=0x7FE0000000ull;static constexpr uint32_t kDefaultInputBits=39;
 #else
 static constexpr uint32_t kDefaultVa=16;static constexpr uint64_t kDefaultVaSize=0x3E0000000ull;static constexpr uint32_t kDefaultInputBits=34;
 #endif
@@ -701,13 +703,13 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
 {
     CHECK(config.bank==0 && config.asid==1 && config.slot==0 && config.lpac_slot==3 && config.sid==0 && config.lpac_sid==1);
     CHECK((config.aperture_gib==4 || config.aperture_gib==2 || config.aperture_gib==16 || config.aperture_gib==64 ||
-           config.aperture_gib==256));
+           config.aperture_gib==256 || config.aperture_gib==512));
     if(ioScript.smmu)ioScript.smmu(smmuIoSeen,"context",config.bank);
     *report={};report->step=Ready;
     uint16_t step=0,reason=0;
     if(IOReturn r=hit("NativeAdrenoGpuContext::bringUp",&step,&reason)) {report->step=step;return r;}
     ready_=true;used_=true;output_bits_=36;
-    const uint32_t gib=config.aperture_gib==256 && !config.paged?64u:config.aperture_gib;   /* gpu/slots2: 256 GiB only paged */
+    const uint32_t gib=config.aperture_gib>=256 && !config.paged?64u:config.aperture_gib;   /* gpu/slots2, gpu/va512: 256 and 512 GiB only paged */
     aperture_=uint64_t(gib>=16 && wideFallback?4:gib)<<30;
     report->table_pages=config.paged?1u:aperture_>GpuApertureBytes16G?uint32_t(TablePages64G):aperture_>GpuApertureBytes?uint32_t(TablePages16G):
         aperture_<GpuApertureBytes?uint32_t(TablePages2G):uint32_t(TablePages);
@@ -1108,9 +1110,10 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     const NativeAdrenoRingClock *clock,const NativeAdrenoTimer *timer,const NativeAdrenoAbiDeviceInfo *info,uint32_t input_bits,
     uint32_t output_bits)
 {
-    /* The input size follows the aperture the context built: 34 bits for the 16 GiB one, else 32 (UniXNU-piano: 36 for 64 GiB). */
+    /* The input size follows the aperture the context built: 34 bits for the 16 GiB one, else 32 (UniXNU-piano: 36 for 64 GiB, 38 for 256, gpu/va512: 39 for 512). */
     CHECK(vm && submit && ring && clock && clock->now_us && timer && info &&
-          input_bits==(info->va_start+info->va_size>0x1000000000ull?38u:info->va_start+info->va_size>0x400000000ull?36u:
+          input_bits==(info->va_start+info->va_size>0x4000000000ull?39u:info->va_start+info->va_size>0x1000000000ull?38u:
+                       info->va_start+info->va_size>0x400000000ull?36u:
                        info->va_start+info->va_size>0x100000000ull?34u:32u));
     publishedInfo=*info;publishedOutputBits=output_bits;publishedInputBits=input_bits;
     return hit("native_adreno_publish");
@@ -2111,6 +2114,21 @@ int main()
 #ifdef ADRENO830_MACOS
     CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==0x3FE0000000ull && publishedInputBits==38);
 #else
+    CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==0xFE0000000ull && publishedInputBits==36);
+#endif
+#ifdef ADRENO830_MACOS
+    /* gpu/va512: pagani-gpu-va=512 is the 512 GiB aperture, a 39-bit input, DeviceInfo va_size = 512 GiB - A830_GPU_VA_CLIENT_BASE. */
+    b=board13t();b.knobs.va=512;
+    CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==A830_GPU_VA_CLIENT_END_512G-A830_GPU_VA_CLIENT_BASE &&
+          publishedInfo.va_size==0x7FE0000000ull && publishedInputBits==39);
+    b=board13t();b.knobs.va=256;   /* the previous default stays selectable: 38 bits */
+    CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==A830_GPU_VA_CLIENT_END_256G-A830_GPU_VA_CLIENT_BASE &&
+          publishedInputBits==38);
+    b=board13t();b.knobs.va=512;wideFallback=true;
+    CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==0xE0000000ull && publishedInputBits==32);
+    wideFallback=false;
+#else
+    b=board13t();b.knobs.va=512;   /* accepted by S0; without paged mode it is the 64 GiB request */
     CHECK(run(&b)==kIOReturnSuccess && publishedInfo.va_size==0xFE0000000ull && publishedInputBits==36);
 #endif
     b=board13t();b.knobs.va=256;wideFallback=true;
