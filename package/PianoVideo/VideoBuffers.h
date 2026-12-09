@@ -44,6 +44,9 @@ constexpr bool arenaRange(uint32_t base, uint32_t bytes)
   return bytes && (bytes % kArenaGranule == 0) && (base % kArenaGranule == 0) && (highRange(base, bytes) || lowRange(base, bytes));
 }
 constexpr unsigned kMaxN = 64, kSlots = 141;
+// The kernel views an arena on physical pages takes (VideoArena.h PageArena): one per Bitstream slot (a decoder layout has two,
+// an encoder layout's are four) and one per RAW slot a session reads back, so never more than these.
+constexpr unsigned kViews = kMaxN + 4;
 // Size of each native DMA input slot. The VT host separately caps one AU,
 // including the normalized parameter prefix, at auCapBytes() (1 MiB, 4 MiB with
 // piano-video-au-4m); the wide cap must always fit this slot (VideoSession.h).
@@ -246,6 +249,13 @@ struct Layout {
     return used == 3 + 2 * scratchCount() + 2 * maxN();
   }
   Buffer *find(uint32_t type, uint32_t index)
+  {
+    for (unsigned i = 0; i < used; ++i)
+      if (buf[i].type == type && buf[i].index == index)
+        return &buf[i];
+    return nullptr;
+  }
+  const Buffer *find(uint32_t type, uint32_t index) const
   {
     for (unsigned i = 0; i < used; ++i)
       if (buf[i].type == type && buf[i].index == index)

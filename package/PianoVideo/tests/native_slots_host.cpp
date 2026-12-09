@@ -179,7 +179,7 @@ struct SlotHw {
   uint32_t refusedIova = 0;   // k27 0139: the address-space refusals prepareSession counts
   void noteRefusedIova(uint32_t bytes) { refusedIova += bytes; }
   // Each session gets its own page list (window pages of a range of its own, 768 MiB apart) and its own backing owner.
-  bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes) {
+  bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes, const session::Layout &) {
     assert(!a.arena && !a.arenaPages && !a.arenaBytes);
     auto *pages = new std::vector<uint64_t>(bytes / 4096);
     for (unsigned i = 0; i < pages->size(); ++i) (*pages)[i] = kXnuDramBase + 0x10000000ull + arenaAllocs * 0x30000000ull + i * 4096ull;

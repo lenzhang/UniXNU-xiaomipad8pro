@@ -308,7 +308,7 @@ struct TwoHw {
   void noteRefusedIova(uint32_t bytes) { refusedIova += bytes; }
   // Each session gets its own page list (window pages of a range of its own, 768 MiB apart) and its own real CPU backing:
   // the arena alias is the bytes the session writes and the scripted firmware reads back through the same address.
-  bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes) {
+  bool arenaAlloc(SessionArena &a, const Dma &, uint32_t bytes, const session::Layout &) {
     assert(!a.arena && !a.arenaPages && !a.arenaBytes);
     auto *backing = new Backing();
     backing->pages.resize(bytes / 4096);

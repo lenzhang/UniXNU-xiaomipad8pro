@@ -445,6 +445,118 @@ static void settingsAndReopenTests()
   CHECK(peer.arpPackets.size() == epochs.size() && peer.arpPackets[0][1] == epochs[0] && peer.arpPackets[1][1] == epochs[1]);
 }
 
+// The encoder reaches its session's arena one buffer at a time (VideoEncodeSession.h sessionCpu): with a view per buffer and
+// no alias of the arena, the bounded transaction puts each frame's pattern where the scripted firmware reads it and reads the
+// stream back from the Bitstream slots, and it asks for RAW and BITSTREAM slots alone; without a view of either, the session
+// fails before a byte of it is written there.
+static void arenaViewTests()
+{
+  struct Views {
+    void *bytes;
+    std::vector<std::pair<uint32_t, uint32_t>> asked;   // (type, index) of every view requested
+    uint32_t refuse = 0;   // a buffer type that gets none
+    static volatile uint8_t *give(void *owner, const session::Buffer &b)
+    {
+      auto &v = *static_cast<Views *>(owner);
+      v.asked.emplace_back(b.type, b.index);
+      return b.type == v.refuse ? nullptr : static_cast<volatile uint8_t *>(v.bytes) + b.off;
+    }
+  };
+  Geometry g;
+  session::Layout layout;
+  CHECK(g.configure(320, 240));
+  const Settings settings{.fps = 30, .bitrate = 1000000, .gop = 30, .frames = 6};
+  CHECK(admitted(settings));
+  std::vector<uint8_t> stream(128 * 1024);
+  for (const uint32_t missing : {0u, uint32_t(BufRaw), uint32_t(BufBitstream)}) {
+    Peer peer;
+    CHECK(buildLayout(layout, g));
+    peer.bind(g, layout);
+    peer.fps = settings.fps;
+    Views views{peer.arena.data(), {}, missing};
+    SessionArena arena;
+    arena.owner = &views;
+    arena.arenaBytes = layout.arenaBytes();
+    arena.view = Views::give;
+    CHECK(!arena.arena && bool(arena));
+    EncodeSelfTest<Peer> t(peer, layout);
+    t.backing = &arena;
+    t.g = g;
+    t.set = settings;
+    t.stream = stream.data();
+    t.streamCap = uint32_t(stream.size());
+    const int rc = t.run();
+    for (const auto &[type, index] : views.asked) CHECK((type == BufRaw || type == BufBitstream) && layout.find(type, index));
+    const auto asked = [&](uint32_t type, uint32_t index) {
+      return views.asked.end() != std::find(views.asked.begin(), views.asked.end(), std::make_pair(type, index));
+    };
+    if (!missing) {
+      CHECK(rc == 0 && t.r.pass() && t.r.etb == settings.frames && peer.patternOk == settings.frames && !peer.patternBad);
+      for (unsigned i = 0; i < kRaws; ++i) CHECK(asked(BufRaw, i));
+      for (unsigned i = 0; i < kBitstreams; ++i) CHECK(asked(BufBitstream, i));
+    } else {
+      CHECK(rc == kErrNoMemory && t.r.error == kErrNoMemory && t.r.close == 0 && peer.closedSessions.size() == 1);
+      CHECK(missing == BufRaw ? !t.r.etb : !t.r.streamBytes);   // nothing written into, nothing read back
+    }
+  }
+  // The VT encoder's streaming path (submitStream, takeStream) through the views: each frame's pattern lands in a RAW slot
+  // and the stream comes back out of a Bitstream slot; without a view of either the session fails there.
+  Geometry wide;
+  CHECK(wide.configure(1920, 1080));
+  for (const uint32_t missing : {0u, uint32_t(BufRaw), uint32_t(BufBitstream)}) {
+    Peer peer;
+    session::Layout layout;
+    CHECK(buildLayout(layout, wide));
+    peer.bind(wide, layout);
+    peer.streaming = true;
+    peer.outputOffset = 3;
+    peer.rawBatch = 3;
+    Views views{peer.arena.data(), {}, missing};
+    SessionArena arena;
+    arena.owner = &views;
+    arena.arenaBytes = layout.arenaBytes();
+    arena.view = Views::give;
+    EncodeSelfTest<Peer> t(peer, layout);
+    t.backing = &arena;
+    t.streaming = true;
+    t.g = wide;
+    t.stream = stream.data();
+    t.streamCap = uint32_t(stream.size());
+    std::vector<uint8_t> raw(t.g.rawBytes), out(t.g.bitstreamBytes);
+    uint32_t bytes = 0;
+    uint64_t timestamp = 0;
+    CHECK(!t.startSession());
+    pattern(t.g, 0, [&](uint32_t at, uint8_t v) { raw[at] = v; });
+    const int submitted = t.submitStream(raw.data(), uint32_t(raw.size()), 0);
+    if (missing == BufRaw) {
+      CHECK(submitted == kErrNoMemory && t.r.error == kErrNoMemory && !t.r.etb && !peer.patternOk && !peer.patternBad);
+      CHECK(!t.shutdown() && t.r.closed && t.r.close == 0);
+      continue;
+    }
+    CHECK(!submitted && peer.patternOk == 1 && !peer.patternBad);
+    // The second frame, the first still in flight, goes into the second RAW slot (not at offset 0): its pattern lands there
+    // through that slot's own view.
+    pattern(t.g, 1, [&](uint32_t at, uint8_t v) { raw[at] = v; });
+    CHECK(!t.submitStream(raw.data(), uint32_t(raw.size()), frameNs(1, 30), true) && t.r.etb == 2);
+    CHECK(peer.patternOk == 2 && !peer.patternBad);
+    CHECK(!t.pump());
+    CHECK(t.takeStream(out.data(), uint32_t(out.size()), bytes, timestamp) == 1);   // nothing before DRAIN
+    CHECK(!t.drainStream());
+    for (unsigned n = 0; n < 4 && !t.streamDrained(); ++n) CHECK(!t.pump());
+    CHECK(t.streamDrained() && t.r.fbd == 2);
+    for (unsigned i = 0; i < 2; ++i) {
+      const int taken = t.takeStream(out.data(), uint32_t(out.size()), bytes, timestamp);
+      if (missing == BufBitstream) {
+        CHECK(taken == kErrNoMemory && t.r.error == kErrNoMemory && !bytes && !i);
+        CHECK(!t.shutdown() && t.r.closed && t.r.close == 0);
+        break;
+      }
+      CHECK(taken == 0 && bytes > 4 && timestamp == frameNs(i, 30) && out[3] == 1 && out[4] == (i ? 0x61 : 0x67));
+    }
+    if (missing != BufBitstream) CHECK(!t.shutdown() && t.r.closed);
+  }
+}
+
 static void timestampTests()
 {
   CHECK(frameNs(0, 30) == 0 && frameNs(1, 30) == 33333333 && frameNs(2, 30) == 66666666 && frameNs(3, 30) == 100000000);
@@ -841,6 +953,7 @@ int main(int argc, char **argv)
   patternTests();
   timestampTests();
   settingsAndReopenTests();
+  arenaViewTests();
   outputBoundsTests();
   cacheHandoffTests();
   sessionTests();

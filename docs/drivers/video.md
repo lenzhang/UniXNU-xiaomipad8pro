@@ -1041,11 +1041,11 @@ Tablet read-back for this change. None of it has run on a pad: the branch is hel
   after them.
 - `V4 mapping arena ... full-walk PASS` on every session, and `V9j3 native first-input` on every started session with no
   `first-error stage 30`.
-- Proposed regress row `video-arena-kva`, *kmem shared range use per live session <= 32 MiB*. With the aerial (direct 4K
-  Main10) playing on pad1, `sudo dmesg | grep -a "session arena a"` gives every arena's `kernel-va-bytes` <= 33554432 with
-  `views 2`. A session that copies out (VP9 or AV1, or `machdep.piano_video_direct=0`) is judged by the same line instead:
-  `kernel-va-bytes` is twice its Bitstream slot plus its RAW slots times its picture bytes. The row is a proposal for the
-  tablet gate; no tooling grades it yet.
+- The regress row `video-arena-kva`, *kmem shared range use per live session <= 32 MiB*, is in `tooling/regress/checks.tsv` (ledger
+  row 1, the aerial). With the aerial (direct 4K Main10) playing on pad1, `/usr/bin/log show --last boot` gives every arena line
+  with `kernel-va-bytes` under 33,554,432 at `views 2`, and no `session arena allocation refused`. A session that copies out (VP9
+  or AV1, or `machdep.piano_video_direct=0`) is not judged by the 32 MiB: its line names its RAW views. The row's healthy line is
+  the host's form; no pad has printed it, so it is UNVERIFIED on the pad until a run does.
 
 ### 18. E1 bounded native H.264 encode self-test
 

@@ -97,6 +97,10 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
   a read-back that runs as another account FAILs on the header count, it never passes). The table's form was read on the
   build Mac only, so the row is `UNVERIFIED` on the pad until a run prints it. A label the owner had disabled before the
   unit (the receipt's original `true`) stays disabled by design and reads FAIL here, naming the label.
+* `video-arena-kva` reads the page-list backing's arena line (`kernel-va-bytes`, a direct session's two views under 32 MiB), a
+  line no pad has printed yet: its healthy form is the host's. On an image whose arenas still hold two kernel mappings each it
+  FAILs, as it should (no line carries a kernel VA, and the third 4K arena's refusal is in the log); a session that copies its
+  pictures out is not judged by the 32 MiB (its line names its RAW views).
 * `wifi-menu-join-600-ping` never SKIPs. It judges the boot's last accepted menu join by the path airportd chose for it, read
   from the accepted SET 20's `h0c` word: `0x00001000` is the SAE lane (`machdep.piano_wifi_sae_state` joins and verified at
   least 1, and every SAE join this boot accepted was verified), `0x00000008` the WPA2-PSK path; both carry the 600-ping soak to
