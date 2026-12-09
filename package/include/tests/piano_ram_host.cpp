@@ -206,6 +206,59 @@ static void testKernelTop()
               "non-RAM unmanaged, overflow refused\n");
 }
 
+// pad1's gap16 shape (k27 0131, kernel A): the adopted outside runs sit INSIDE one low span [vm_outside_first_phys,
+// vm_outside_last_phys) = [0x89d80000, 0xd7e00000), below vm_first_phys; they are a bitmap, so a kept-DMA hole inside the span and
+// the gaps between the runs are not adopted. The window is the high bank [0x880000000, 0xc00000000). The bank SUM (16 GiB) puts
+// base + size at 0x480000000, below every window page.
+static Unit gap16()
+{
+  Unit u;
+  u.dramBase = 0x80000000ull;
+  u.dramSize = 0x400000000ull;
+  u.windowBase = 0x880000000ull;
+  u.windowSize = 0x380000000ull;
+  u.adopted = {{0x89d80000ull, 0x80000ull},   {0x89e00000ull, 0x11200000ull}, {0x9ee00000ull, 0x4600000ull},
+               {0xbd980000ull, 0x17480000ull}, {0xd5200000ull, 0x2c00000ull}};
+  return u;
+}
+
+static void testGap16Top()
+{
+  const uint64_t spanFirst = 0x89d80000ull, spanLast = 0xd7e00000ull, windowEnd = 0xc00000000ull;
+  const Unit u = gap16();
+  // The runs are exactly the ones of the capture and all lie inside the span, in order, with the gaps between them unadopted.
+  CHECK(u.adopted.size() == 5 && u.adopted.front().base == spanFirst && u.adopted.back().end() == spanLast);
+  CHECK(u.adopted[0].end() == 0x89e00000ull && u.adopted[1].end() == 0x9b000000ull && u.adopted[2].end() == 0xa3400000ull &&
+        u.adopted[3].end() == 0xd4e00000ull);
+  for (const Range &r : u.adopted) CHECK(r.base >= spanFirst && r.end() <= spanLast && r.base % kPage == 0 && r.bytes % kPage == 0);
+  kernelState(&u, 0x80000000ull, 0x400000000ull, windowEnd, spanLast);
+  CHECK(gDramBase + gDramSize == 0x480000000ull && gDramBase + gDramSize < u.windowBase);
+  // The top is the highest managed PA + 1: the window end (the span ends below it).
+  CHECK(gate().top == windowEnd && gate().top > spanLast && gate().covers(36) && !gateWhy(gate(), 36));
+  // An adopted page answers managed and lies below the top; so does every page edge of every run.
+  CHECK(pageManaged(0x9ee00000ull) && belowTop(gate(), 0x9ee00000ull));
+  for (const Range &r : u.adopted) CHECK(pageManaged(r.base) && pageManaged(r.end() - kPage) && belowTop(gate(), r.end() - kPage));
+  // The kept-DMA hole inside the span (not adopted), the gap between two runs, the pages just outside a run: unmanaged.
+  CHECK(!pageManaged(0xd4e00000ull) && !rangeManaged(0xd4e00000ull, kPage) && !bytesManaged(0xd4e00000ull, 1));
+  CHECK(!pageManaged(0xd51ff000ull) && !pageManaged(0x9b000000ull) && !pageManaged(0x9ee00000ull - kPage) && !pageManaged(0xa3400000ull));
+  CHECK(!pageManaged(spanLast) && !pageManaged(spanFirst - kPage));
+  // A device page and a page below the first run: unmanaged, though below the top.
+  CHECK(!pageManaged(0x1c00000ull) && belowTop(gate(), 0x1c00000ull) && !rangeManaged(0x1c00000ull, kPage));
+  // The window's pages are managed up to its last page; the page at the top and past it are refused by the gate and unmanaged.
+  CHECK(pageManaged(0x880000000ull) && pageManaged(windowEnd - kPage) && belowTop(gate(), windowEnd - kPage));
+  CHECK(!belowTop(gate(), windowEnd) && !pageManaged(windowEnd) && !belowTop(gate(), windowEnd + kPage) && !pageManaged(windowEnd + kPage));
+  // With base + size as the top (before the fix) no window page and no run above 0x480000000 passes the gate.
+  const PaGate old{gDramBase + gDramSize};
+  CHECK(!belowTop(old, 0x880000000ull) && !belowTop(old, windowEnd - kPage) && belowTop(old, 0x9ee00000ull));
+  // The window's pages and the adopted runs below it all lie under the new top.
+  for (uint64_t pa = u.windowBase; pa < windowEnd; pa += 0x1000000ull) CHECK(pageManaged(pa) && belowTop(gate(), pa));
+  // vm_outside_last_phys alone (no window end exported) is lower than the window; the top is then the larger of it and base + size.
+  kernelState(&u, 0x80000000ull, 0x400000000ull, 0, spanLast);
+  CHECK(gate().top == 0x480000000ull);
+  kernelState(nullptr, 0, 0, 0, 0);
+  std::printf("gap16 top: pad1 adopted runs inside the low span + high window: top = window end, adopted managed below it, holes and gaps unmanaged\n");
+}
+
 // unified: the three fixture addresses of the WP3 host-test row are pages the kernel manages (region0 adopted, region1 below
 // the old window base, the 24 GB top); the firmware's are never managed.
 static void testManaged(const char *name, const Unit &u, bool unified)
@@ -450,6 +503,7 @@ int main()
   testTableShape();
   testPilAdoption();
   testKernelTop();
+  testGap16Top();
   if (failures) {
     std::fprintf(stderr, "piano_ram_host: %d failures\n", failures);
     return 1;
