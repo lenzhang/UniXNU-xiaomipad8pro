@@ -76,6 +76,13 @@ bool va16()
     static const int chosen=[] {const char *va=std::getenv("HOSTSIM_VA");return va && !std::strcmp(va,"16")?1:0;}();
     return a830() && chosen!=0;
 }
+/* UniXNU-piano: HOSTSIM_RT=1 (a830 only): the device facts carry NativeAdrenoDeviceRaytracing, as Adreno830Start.cpp publishes it
+ * when the saved SW fuse's raytracing bit is set. Unset, the bit is clear: the fuse-set and the fused-out A830 are both the host's. */
+bool raytracing()
+{
+    static const int chosen=[] {const char *rt=std::getenv("HOSTSIM_RT");return rt && !std::strcmp(rt,"1")?1:0;}();
+    return a830() && chosen!=0;
+}
 
 /* Software CP: a write of the ring write pointer retires everything up to it
  * unless a test holds completions. The fence can start near a sequence boundary. */
@@ -128,7 +135,15 @@ const NativeAdrenoAbiDeviceInfo infoA830={0x44050001u,12u<<20,0x4000000ull,0x1ff
 /* UniXNU-piano: the same facts with the 16 GiB aperture's client VA (HOSTSIM_VA=16). */
 const NativeAdrenoAbiDeviceInfo infoA830Va16={0x44050001u,12u<<20,0x4000000ull,0x1fffffffff000ull,0x20000000ull,0x3E0000000ull,
     16,6,1,5,NativeAdrenoDeviceClientIova,0};
-const NativeAdrenoAbiDeviceInfo &deviceInfoA830() {return va16()?infoA830Va16:infoA830;}
+/* UniXNU-piano: the same two facts with the raytracing flag (HOSTSIM_RT=1): the fuse bit the kernel saved, nothing else changes. */
+const NativeAdrenoAbiDeviceInfo infoA830Rt={0x44050001u,12u<<20,0x4000000ull,0x1fffffffff000ull,0x20000000ull,0xE0000000ull,
+    16,6,1,5,NativeAdrenoDeviceClientIova|NativeAdrenoDeviceRaytracing,0};
+const NativeAdrenoAbiDeviceInfo infoA830Va16Rt={0x44050001u,12u<<20,0x4000000ull,0x1fffffffff000ull,0x20000000ull,0x3E0000000ull,
+    16,6,1,5,NativeAdrenoDeviceClientIova|NativeAdrenoDeviceRaytracing,0};
+const NativeAdrenoAbiDeviceInfo &deviceInfoA830() {
+    if(raytracing())return va16()?infoA830Va16Rt:infoA830Rt;
+    return va16()?infoA830Va16:infoA830;
+}
 /* UniXNU-piano: the successful BoAllocs' and BoImports' bytes, all and the largest, for the plugin's host checks of large resources. */
 uint64_t allocBytes=0,allocLargest=0,importLargest=0;
 const NativeAdrenoRingIo ringio{nullptr,cwrite,cread,cbarrier,nullptr,nullptr,nullptr};
