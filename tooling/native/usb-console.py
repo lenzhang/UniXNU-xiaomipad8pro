@@ -9,6 +9,9 @@
   usb-console.py --serial HEX    which tablet, when two are plugged in at once (their gadget serial is "PIANO<HEX>",
                                  PianoDwc3's per-unit identity); one tablet attached: not needed. "PIANODBG" is the legacy
                                  serial of a kernel without the per-unit identity (the VM, an older ADT).
+  usb-console.py --serial HEX --wait-seconds 120
+                                 the tablet is not attached yet (the run starts while it still sits in ABL): poll the USB list
+                                 every 0.5 s until its gadget shows up, or 120 s pass and the run ends with exit 1
 
 Every byte received is also written to logs/usb-console/<time>-port<N>.txt (gitignored), and every complete line once more to
 <time>-port<N>.times.txt behind the Mac's clock when it arrived (UTC seconds, 3 decimals, a tab): the reference for the PMIC
@@ -16,7 +19,8 @@ RTC's offset (tooling/native/rtc-offset.py, docs/drivers/rtc.md). Only the Pytho
 no root needed (the cu.* nodes are world-accessible). The device is found by its USB product string ("piano macOS debug",
 via ioreg) and the interface names "piano kernel console" / "piano user pipe"; --device overrides. Two gadgets with the same
 product string need --serial: the choice is by the gadget's USB serial string (case-insensitive); more than one attached
-without --serial is refused with their list instead of silently taking one.
+without --serial is refused with their list instead of silently taking one. Without --wait-seconds a wait for a tablet is for
+ever — except that a --serial matching nothing attached ends the run at once (exit 1).
 """
 import argparse
 import datetime
@@ -113,14 +117,28 @@ def find_gadgets():
             if node.get('IOObjectClass') == 'IOUSBHostDevice' and node.get('kUSBProductString', node.get('USB Product Name')) == PRODUCT]
 
 
-def find_ports(serial=None):
-    """{port: /dev/cu.*} of the attached piano gadget, from the IOService plane (ioreg -a); None when the choice needs --serial."""
+def find_ports(serial=None, wait=False):
+    """{port: /dev/cu.*} of the attached piano gadget, from the IOService plane (ioreg -a); {} when nothing is attached.
+
+    A --serial that matches nothing attached ends the run (message, exit 1) — unless wait (--wait-seconds): the tablet may
+    still be in ABL, so {} and the caller keeps polling."""
     gadgets = find_gadgets()
     gadget, message, code = select_gadget(gadgets, serial)
-    if message:
+    if message and not (wait and code == 1):   # exit 1 is the --serial miss, the one refusal that waiting can cure
         print(f'[usb-console] {message}', file=sys.stderr)
         sys.exit(code)
     return ports_of(gadget) if gadget else {}
+
+
+def describe_miss(serial, port, device=None):
+    """Why a --wait-seconds spell ended with nothing to open: the --serial miss with what is attached, no piano gadget at all,
+    or a gadget without the port's /dev/cu.* node."""
+    if device:
+        return f'{device} does not exist'
+    gadget, message, _ = select_gadget(find_gadgets(), serial)
+    if gadget:
+        return f'gadget {gadget_serial(gadget) or "without a serial"} is attached, but macOS made no serial port {port} of it'
+    return message or 'no piano gadget attached'
 
 
 def describe_gadgets():
@@ -228,6 +246,10 @@ def main():
     a.add_argument('--port', type=int, default=0, choices=(0, 1, 2))
     a.add_argument('--serial', help='which tablet, when two are attached at once (the gadget serial "PIANO<HEX>", or "PIANODBG" '
                                     'for a legacy kernel); one tablet: not needed')
+    a.add_argument('--wait-seconds', type=float, metavar='SECONDS',
+                   help='the tablet may not be attached yet (still in ABL): keep polling the USB list this many seconds whenever '
+                        'there is nothing to open, at the start and after every disconnect, then exit 1; default: for ever, and '
+                        'a --serial that matches nothing attached exits at once')
     a.add_argument('--device', help='a /dev/cu.* node instead of the ioreg lookup')
     a.add_argument('--capture', type=float, metavar='SECONDS', help='save for this long, no keyboard')
     a.add_argument('--send', action='append', default=[], help='a line to send once the port is open')
@@ -266,12 +288,18 @@ def main():
             attrs[3] &= ~(termios.ISIG | termios.ECHO)
             termios.tcsetattr(sys.stdin, termios.TCSANOW, attrs)
         waiting = False
+        wait_until = None   # --wait-seconds: the end of the current spell without a port to open (time.monotonic() seconds)
         while deadline is None or time.monotonic() < deadline:
-            path = args.device or find_ports(args.serial).get(args.port)
+            path = args.device or find_ports(args.serial, wait=args.wait_seconds is not None).get(args.port)
             if not path or not os.path.exists(path):
                 if not waiting:
                     print('[usb-console] waiting for the tablet ...', file=sys.stderr)
                     waiting = True
+                    wait_until = time.monotonic() + args.wait_seconds if args.wait_seconds is not None else None
+                if wait_until is not None and time.monotonic() >= wait_until:
+                    print(f'[usb-console] waited {args.wait_seconds:g} s (--wait-seconds): '
+                          f'{describe_miss(args.serial, args.port, args.device)}', file=sys.stderr)
+                    return 1
                 time.sleep(0.5)
                 continue
             waiting = False
