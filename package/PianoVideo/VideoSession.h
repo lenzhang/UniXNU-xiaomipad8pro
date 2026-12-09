@@ -17,17 +17,27 @@
 #include "vt/PianoVideoVTContract.h"   // auCapBytes: the stream submit's one-AU bound moves with piano-video-au-4m
 namespace pianovideo
 {
-// One session's arena backing: the owner that frees it (PianoVideo.cpp's ArenaBacking, or whatever a host model uses), the
-// copyback CPU alias and its page list. VideoBringup.h allocates it per session and maps it through the core's tables
+// One session's arena backing: the owner that frees it (PianoVideo.cpp's ArenaBacking, or whatever a host model uses), its page
+// list and the CPU views of its buffers. VideoBringup.h allocates it per session and maps it through the core's tables
 // (VideoArena.h). It belongs to the session that opened it (PianoVideo.cpp's NativeOwner or encoder transaction), never to
 // the core: the core keeps the UC region, the queues and the tables, and two live sessions have two of these.
 struct SessionArena {
   void *owner = nullptr;
-  bool mixed = false;   // the arena as VM pages behind a copyback CPU alias (cache-maintained by SelfTest)
+  bool mixed = false;   // the arena as VM pages behind copyback CPU views (cache-maintained by SelfTest)
   uint32_t arenaBytes = 0;
+  // The CPU views are one of two kinds. A backing with one alias of the whole arena names it in `arena` (the host models). An
+  // arena on physical pages has none (REA-arena-kernel-va §3: PianoVideo.cpp's page-list backing): its owner answers the view
+  // of one CPU-touched buffer through `view`, the buffer's kernel mapping taken on request, null for any other buffer and when
+  // the kernel map has no room for it.
   volatile uint8_t *arena = nullptr;
+  volatile uint8_t *(*view)(void *owner, const session::Buffer &b) = nullptr;
+  // The session reads its pictures back through the CPU (copy-out), so every RAW slot of its layout is CPU-touched. False only
+  // for a direct-output session, and decided before its arena is leased.
+  bool copyOut = true;
   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
-  explicit operator bool() const { return arena != nullptr; }
+  explicit operator bool() const { return arena || view; }
+  // The CPU view of one buffer's first byte, or null when the backing gave it none: nothing may be read or written there.
+  volatile uint8_t *cpu(const session::Buffer &b) const { return arena ? arena + b.off : view ? view(owner, b) : nullptr; }
 };
 // A session's memory: its IOVA-placed buffer layout and the arena behind it, allocated together and retired together.
 struct SessionMemory {
@@ -362,7 +372,14 @@ public:
   static volatile uint8_t *peerArena(...) { return nullptr; }
   template <class T> static auto peerMixed(const T &owner) -> decltype(owner.dma.mixedArena) { return owner.dma.mixedArena; }
   static bool peerMixed(...) { return false; }
-  volatile uint8_t *sessionArena() const { return backing ? backing->arena : peerArena(o); }
+  // The CPU view of one buffer of the session's arena, its first byte (SessionArena::cpu): the bytes an AU goes into, a RAW
+  // slot is read back through. Null when nothing of the kind was ever given for this buffer: the caller fails the session.
+  volatile uint8_t *sessionCpu(const session::Buffer &b) const
+  {
+    if (backing) return backing->cpu(b);
+    volatile uint8_t *base = peerArena(o);
+    return base ? base + b.off : nullptr;
+  }
   bool sessionMixedArena() const { return backing ? backing->mixed : peerMixed(o); }
   // The owner of a fault address, as the core (Bringup) can tell it from its live arenas; a peer without the word logs none.
   // A pointer, never the object: a host peer takes the trivial fallback, no non-trivial class through a variadic call.
@@ -997,10 +1014,12 @@ public:
       return;
     }
     o.hw.barrier();
+    volatile uint8_t *raw = sessionCpu(*b);
+    if (!raw) { fail(kErrNoMemory, Buffers); return; }
     if (sessionMixedArena())
-      o.hw.invalidateFromPoc(const_cast<const uint8_t *>(sessionArena() + b->off), v[7]);
+      o.hw.invalidateFromPoc(const_cast<const uint8_t *>(raw), v[7]);
     char hash[65];
-    o.hw.hashActive(sessionArena() + b->off, hash);
+    o.hw.hashActive(raw, hash);
     o.hw.note("V4 active SHA256 %s", hash);
     r.checksum = sameText(hash, kGolden);
     o.hw.note("V4 RAW FBD decoded %u active 115200 checksum %s readonly %u", r.decoded, r.checksum ? "PASS" : "FAIL",
@@ -1226,9 +1245,11 @@ public:
     } else if (!openSent || r.stage != Input) return kErrArgument;
     deadline = o.hw.nowUs() + 5000000;
     Buffer &input = *layout.find(Bitstream, 0);
+    volatile uint8_t *dst = sessionCpu(input);
+    if (!dst) return fail(kErrNoMemory);
     for (unsigned i = 0; i < accessUnitBytes; ++i)
-      sessionArena()[input.off + i] = accessUnit[i];
-    if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(sessionArena() + input.off), accessUnitBytes);
+      dst[i] = accessUnit[i];
+    if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(dst), accessUnitBytes);
     else o.hw.barrier();
     if (streaming && (!ledger.accept(token) || !ledger.submit(token,0))) return fail(kErrHfi);
     ++r.etb;
@@ -1288,13 +1309,15 @@ public:
       // owns and writes RAW after queueing; do not overwrite it just to discard
       // the check. Preserve the barrier and the exact descriptor/queue order.
       if (streaming && layout.general) { o.hw.barrier(); if (buffer(b)) return r.error; continue; }
+      volatile uint8_t *raw = sessionCpu(b);
+      if (!raw) return fail(kErrNoMemory);
       for (unsigned j = 0; j < layout.rawBytes(); ++j)
-        sessionArena()[b.off + j] = 0xa5;
+        raw[j] = 0xa5;
       if (sessionMixedArena())
-        o.hw.cleanToPoc(const_cast<const uint8_t *>(sessionArena() + b.off), layout.rawBytes());
+        o.hw.cleanToPoc(const_cast<const uint8_t *>(raw), layout.rawBytes());
       char hash[65];
       if(layout.general){o.hw.barrier();if(buffer(b))return r.error;continue;}
-      o.hw.hashActive(sessionArena() + b.off, hash);
+      o.hw.hashActive(raw, hash);
       if (sameText(hash, kGolden))
         return fail(kErrHfi);
       o.hw.note("V4 sentinel RAW index %u active SHA256 %s differs-golden 1", i, hash);
@@ -1332,8 +1355,10 @@ public:
     if(!ledger.accept(t)||!ledger.submit(t,unsigned(index)))return fail(kErrHfi);
     Buffer &b=*layout.find(Bitstream,unsigned(index));
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
-    for(unsigned i=0;i<size;++i)sessionArena()[b.off+i]=bytes[i];
-    if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(sessionArena() + b.off), size);
+    volatile uint8_t *dst=sessionCpu(b);
+    if(!dst)return fail(kErrNoMemory);
+    for(unsigned i=0;i<size;++i)dst[i]=bytes[i];
+    if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(dst), size);
     else o.hw.barrier();
     token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
     if (frameLogging())

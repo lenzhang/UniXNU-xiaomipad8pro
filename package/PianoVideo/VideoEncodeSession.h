@@ -68,7 +68,14 @@ public:
   static volatile uint8_t *peerArena(...) { return nullptr; }
   template <class T> static auto peerMixed(const T &owner) -> decltype(owner.dma.mixedArena) { return owner.dma.mixedArena; }
   static bool peerMixed(...) { return false; }
-  volatile uint8_t *sessionArena() const { return backing ? backing->arena : peerArena(o); }
+  // The CPU view of one buffer of the session's arena, its first byte (VideoSession.h SessionArena::cpu): a RAW slot the next
+  // frame is written into, a Bitstream slot the stream is read back through. Null when none was given for it.
+  volatile uint8_t *sessionCpu(const session::Buffer &b) const
+  {
+    if (backing) return backing->cpu(b);
+    volatile uint8_t *base = peerArena(o);
+    return base ? base + b.off : nullptr;
+  }
   bool sessionMixedArena() const { return backing ? backing->mixed : peerMixed(o); }
   EncodeSelfTest(Owner &owner, session::Layout &l) : o(owner), layout(l) {}
 
@@ -195,7 +202,9 @@ public:
     b->queued = false;
     ++r.fbd;
     FrameRecord &rec = frames[f];
-    const volatile uint8_t *data = sessionArena() + b->off + v[6];
+    const volatile uint8_t *base = sessionCpu(*b);
+    if (!base) { fail(kErrNoMemory, Buffers); return; }
+    const volatile uint8_t *data = base + v[6];
     // The firmware owned this slot through FBD. No CPU writes are allowed while it is queued.
     if (sessionMixedArena()) o.hw.invalidateFromPoc(const_cast<const uint8_t *>(data), v[7]);
     else o.hw.barrier();
@@ -410,7 +419,8 @@ public:
     if (!streaming || !outputStarted || drainSent || size != g.rawBytes || !raw) return kErrArgument;
     auto *slot = freeRaw(0);
     if (!slot) return 1;
-    volatile uint8_t *base = sessionArena() + slot->off;
+    volatile uint8_t *base = sessionCpu(*slot);
+    if (!base) return fail(kErrNoMemory);
     // RAW slots are page aligned and NV12 capacity is a multiple of a word.
     // Aligned stores also work on the extra-RAM write-combined mapping.
     using Word = uint64_t __attribute__((may_alias));
@@ -440,7 +450,9 @@ public:
     auto *slot = layout.find(BufBitstream, index);
     if (!slot || slot->queued || !out || ready.size > cap ||
         ready.offset > slot->size || ready.size > slot->size - ready.offset) return fail(kErrHfi, Buffers);
-    const volatile uint8_t *data = sessionArena() + slot->off + ready.offset;
+    const volatile uint8_t *base = sessionCpu(*slot);
+    if (!base) return fail(kErrNoMemory, Buffers);
+    const volatile uint8_t *data = base + ready.offset;
     if (sessionMixedArena()) o.hw.invalidateFromPoc(const_cast<const uint8_t *>(data), ready.size);
     else o.hw.barrier();
     using Word = uint64_t __attribute__((may_alias));
@@ -489,7 +501,8 @@ public:
     for (unsigned f = 0; f < set.frames; ++f) {
       session::Buffer *raw = nullptr;
       if (wait([this, f, &raw] { return (raw = freeRaw(f % kRaws)) != nullptr; }, 2000)) return r.error;
-      volatile uint8_t *base = sessionArena() + raw->off;
+      volatile uint8_t *base = sessionCpu(*raw);
+      if (!base) return fail(kErrNoMemory);
       pattern(g, f, [base](uint32_t at, uint8_t v) { base[at] = v; });
       // Publish the payload before ETB gives Iris permission to read it.
       if (sessionMixedArena()) o.hw.cleanToPoc(const_cast<const uint8_t *>(base), g.rawBytes);

@@ -1095,7 +1095,7 @@ struct KernelHw {
   // live core memory: its pages join the uniqueness ledger, and its tables are the ones the arena is mapped through.
   // The log line carries the backing's physically contiguous runs (pa-runs; 1 was the contiguous arena) and the time the
   // backing took to get (alloc-us), for CK8: how close a 684 MiB open is to failing after hours of use.
-  bool arenaAlloc(SessionArena &a, const Dma &core, uint32_t bytes)
+  bool arenaAlloc(SessionArena &a, const Dma &core, uint32_t bytes, const session::Layout &)
   {
     const uint64_t started = nowUs();
     auto *backing = takeIdleArena();

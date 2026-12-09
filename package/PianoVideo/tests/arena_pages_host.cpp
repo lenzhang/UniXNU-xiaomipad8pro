@@ -4,6 +4,8 @@
 // kernel mapping; kernel VA goes to the CPU-touched buffers alone; every page is zeroed and clean before the SMMU reaches it;
 // the views are gone before any page is freed, and not one page leaks over a hundred open/close cycles; 4K and 8K layouts
 // place exactly as before. The kernel's primitives are a counting double (below), so every rule is asserted on its ledger.
+// The decoder reaches an arena through its buffers' views alone (VideoSession.h SessionArena::cpu): the scripted V4 and AV1
+// streaming transactions run over per-buffer views, ask for Bitstream and RAW slots only, and fail closed without one.
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include arena_pages_host.cpp -o /tmp/arena_pages_host && /tmp/arena_pages_host
 #include <algorithm>
 #include <cstdio>
@@ -17,9 +19,13 @@
 using namespace pianovideo;
 using namespace pianovideo::session;
 
-namespace {
 unsigned checks;
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); std::exit(1); } ++checks; } while (0)
+#include "SessionPeer.h"   // the scripted decoder firmware; it fails through this file's CHECK
+
+extern "C" volatile uint32_t piano_video_au_4m = 0;   // Host stand-in for the native streamSubmit cap.
+
+namespace {
 constexpr uint64_t kMiB = 1024 * 1024;
 constexpr uint64_t kWindow = testram::kWindowStretch;   // a hole-free stretch of the model's window: every page of it managed
 
@@ -418,6 +424,136 @@ void placing()
   Layout refused;
   CHECK(!refused.initHevc(7680, 4320, 10));
 }
+// The decoder reaches its session's arena one buffer at a time (VideoSession.h SessionArena::cpu). With a view per buffer and
+// no alias of the arena, the V4 transaction puts the AU and the sentinel where the scripted firmware reads them, and it asks
+// for Bitstream and RAW slots alone; a buffer without a view fails the session before a byte is written.
+struct Views {
+  void *bytes;   // the arena the scripted firmware reads
+  std::vector<std::pair<uint32_t, uint32_t>> asked;   // (type, index) of every view requested
+  uint32_t refuse = 0;   // a buffer type that gets none
+  static volatile uint8_t *give(void *owner, const session::Buffer &b)
+  {
+    auto &v = *static_cast<Views *>(owner);
+    v.asked.emplace_back(b.type, b.index);
+    return b.type == v.refuse ? nullptr : static_cast<volatile uint8_t *>(v.bytes) + b.off;
+  }
+};
+void sessionViews()
+{
+  Peer peer;
+  session::Layout l;
+  CHECK(l.init());
+  Views views{peer.arena.data(), {}, 0};
+  SessionArena arena;
+  arena.owner = &views;
+  arena.mixed = peer.dma.mixedArena;
+  arena.arenaBytes = l.arenaBytes();
+  arena.view = Views::give;
+  CHECK(!arena.arena && bool(arena));
+  SelfTest<Peer> s(peer, l);
+  s.backing = &arena;
+  CHECK(s.run() == 0 && !s.r.error && s.r.checksum && s.r.decoded == 1 && peer.closes == 1 && peer.inputCount == 1);
+  CHECK(!views.asked.empty() && views.asked.front() == std::make_pair(uint32_t(Bitstream), 0u));
+  bool sentinel = false;
+  for (const auto &[type, index] : views.asked) {
+    CHECK((type == Bitstream || type == Raw) && l.find(type, index));   // never PERSIST, the DPB or a scratch buffer
+    sentinel |= type == Raw;
+  }
+  CHECK(sentinel);
+  // The AU is in the first Bitstream slot and the sentinel in the first RAW slots the transaction queues (the last of them
+  // took the picture): each through its own view.
+  CHECK(std::memcmp(peer.arena.data() + l.find(Bitstream, 0)->off, peer.expectedInput.data(), peer.expectedInput.size()) == 0);
+  CHECK(peer.raws.size() >= 2);
+  for (unsigned i = 0; i + 1 < peer.raws.size(); ++i) {
+    const session::Buffer &b = *l.find(Raw, i);
+    for (uint64_t at = 0; at < b.capacity; at += 997) CHECK(peer.arena[b.off + at] == 0xa5);
+  }
+  // No view for a RAW slot: the sentinel is refused before a byte of it is written, and the session fails closed.
+  for (const uint32_t missing : {uint32_t(Raw), uint32_t(Bitstream)}) {
+    Peer q;
+    session::Layout fresh;
+    CHECK(fresh.init());
+    Views harsh{q.arena.data(), {}, missing};
+    SessionArena none;
+    none.owner = &harsh;
+    none.mixed = q.dma.mixedArena;
+    none.arenaBytes = fresh.arenaBytes();
+    none.view = Views::give;
+    SelfTest<Peer> t(q, fresh);
+    t.backing = &none;
+    CHECK(t.run() == kErrNoMemory && t.r.error == kErrNoMemory && !t.r.decoded && q.closes == 1);
+    for (const session::Buffer &b : {*(fresh.find(Bitstream, 0)), *(fresh.find(Raw, 0))})
+      for (uint64_t i = 0; i < b.capacity; i += 4096) CHECK(q.arena[b.off + i] == 0 && q.arena[b.off + i + 4095] == 0);
+  }
+  // An arena with neither an alias nor a view gives nothing, and is not an arena (VideoBringup.h's retireArena reads it so).
+  const SessionArena none;
+  SelfTest<Peer> plain(peer, l);
+  plain.backing = &none;
+  CHECK(!none.cpu(*l.find(Raw, 2)) && !bool(none) && !plain.sessionCpu(*l.find(Raw, 2)) && !plain.sessionMixedArena());
+  // The streaming path: an AV1 session's key frame, then two whole TUs in flight beside each other. The second goes into the
+  // second Bitstream slot through that slot's own view, and the scripted firmware reads it where the slot is.
+  Peer p;
+  p.av1 = true;
+  p.depth = 8;
+  p.firmwareMinimum = 11;
+  p.av1Level = 12;
+  CHECK(p.ag.configure(1280, 736, 8));
+  session::Layout av1;
+  CHECK(av1.initAv1(1280, 736, 8) && av1.find(Bitstream, 1)->off);
+  Views streaming{p.arena.data(), {}, 0};
+  SessionArena inFlight;
+  inFlight.owner = &streaming;
+  inFlight.mixed = p.dma.mixedArena;
+  inFlight.arenaBytes = av1.arenaBytes();
+  inFlight.view = Views::give;
+  SelfTest<Peer> tx(p, av1);
+  tx.backing = &inFlight;
+  tx.streaming = true;
+  tx.activeWidth = 1280;
+  tx.activeHeight = 720;
+  tx.expectedProfile = 0;
+  tx.expectedLevel = 12;
+  tx.expectedDepth = 8;
+  tx.expectedTier = 0;
+  tx.psc.resolution = (1280u << 16) | 736;
+  tx.psc.crop[0] = 0;
+  tx.psc.crop[1] = 16;
+  tx.psc.depth = 0x00080008;
+  tx.psc.profile = 0;
+  tx.psc.level = 12;
+  tx.psc.tier = 0;
+  tx.psc.n = 11;
+  tx.initialPsc = tx.psc;
+  tx.sessionId = 0x5632abcd;
+  tx.checkGolden = false;
+  tx.accessUnit = nullptr;
+  tx.accessUnitBytes = 0;
+  CHECK(tx.prepareInput() == 0);
+  p.hw.clock += 10000000;
+  CHECK(tx.pump() == 0);
+  const std::vector<uint8_t> key = {0x12, 0x00, 0x0a, 0x03, 0x00, 1, 2, 0x32, 0x02, 0x00, 9};
+  p.expectedInput = key;
+  CHECK(tx.nativeInput(0x5632abcd, key.data(), uint32_t(key.size()), kTimestamp));
+  CHECK(tx.transaction() == 0 && tx.pump() == 0 && tx.r.decoded == 1);
+  // The ledger's next input is its least-used slot: the key frame's own comes back only after its EBD, so these two TUs
+  // alternate the two Bitstream slots while both are in flight.
+  const std::vector<uint8_t> inter = {0x12, 0x00, 0x32, 0x02, 0x40, 0x21};
+  const session::Buffer &first = *av1.find(Bitstream, 0), &second = *av1.find(Bitstream, 1);
+  p.expectedToken = kTimestamp + 1;
+  CHECK(tx.streamSubmit(key.data(), uint32_t(key.size()), kTimestamp + 1) == 0 && tx.r.etb == 2);
+  CHECK(std::memcmp(p.arena.data() + second.off, key.data(), key.size()) == 0);
+  p.expectedInput = inter;
+  p.expectedToken = kTimestamp + 2;
+  CHECK(tx.streamSubmit(inter.data(), uint32_t(inter.size()), kTimestamp + 2) == 0 && tx.r.etb == 3);   // the other slot
+  CHECK(std::memcmp(p.arena.data() + first.off, inter.data(), inter.size()) == 0);
+  CHECK(std::memcmp(p.arena.data() + second.off, key.data(), key.size()) == 0 && p.arena[second.off - 1] == 0);
+  const auto asked = [&](uint32_t type, uint32_t index) {
+    return streaming.asked.end() != std::find(streaming.asked.begin(), streaming.asked.end(), std::make_pair(type, index));
+  };
+  CHECK(asked(Bitstream, 0) && asked(Bitstream, 1) && !asked(Raw, 0) && !asked(Persist, 0));   // a streaming AV1 session never CPU-touches RAW
+  for (const auto &[type, index] : streaming.asked) CHECK((type == Bitstream || type == Raw) && av1.find(type, index));
+}
+
 } // namespace
 
 int main()
@@ -427,5 +563,6 @@ int main()
   refusals();
   cycles();
   placing();
-  std::printf("arena pages PASS: no whole-arena kernel mapping, views for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed (%u checks)\n", checks);
+  sessionViews();
+  std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);
 }
