@@ -2149,6 +2149,151 @@ static void testSaQueryCodec()
   }
 }
 
+// ======================================================================= SA Query: the receive rule of the joined machine
+// A settled SAE association with the IGTK armed (the same drive as testPmfJoinReceive's), then the access point's protected
+// frames in the firmware's shape: nothing but a request that passes every check queues one response.
+static void joinSaeAssociated(Model &m, const StaOptions &o)
+{
+  static const uint8_t igtk[16] = {0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f};
+  m.saeNetworks();
+  m.begin(o, PianoWifiSecSae, kStaFlagSae);
+  const std::vector<uint8_t> commit = commitPayload(0x70);
+  const std::vector<uint8_t> confirm = confirmPayload(1);
+  for (unsigned t = 0; t < 800 && m.sta.step != kStaAuth; ++t) m.turn();
+  CHECK(m.portAuth(kDot11AuthTransactionCommit, commit, nullptr) == uint32_t(kSaePortSend));
+  m.turn();
+  m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionCommit, 0, commit)), m.startFreq);
+  CHECK(m.portAuth(kDot11AuthTransactionConfirm, confirm, kPmkid) == uint32_t(kSaePortSend));
+  m.turn();
+  m.deliver(apFrame(kDot11Auth, saeBody(kDot11AuthTransactionConfirm, 0, confirm)), m.startFreq);
+  CHECK(m.portAuth(PIANO_WIFI_8021X_AUTH_TX_VERIFIED, {}, nullptr) == kSaePortVerdict);
+  for (unsigned t = 0; t < 800 && m.sta.step != kStaAssociated; ++t) m.turn();
+  CHECK(m.sta.step == kStaAssociated);
+  m.sta.pmf.have = true;
+  m.sta.pmf.keyId = 4;
+  std::memcpy(m.sta.pmf.key, igtk, 16);
+  m.sta.pmf.ipn[0] = 1;
+  m.sta.authorized = true;   // the owner's hand at the 802.1X client's authorization (an RSN join waits for it)
+}
+
+static StaOptions saqOptions()
+{
+  StaOptions o;
+  o.profileWaitMs = 2000;
+  o.holdMs = 30000;
+  o.stepMs = 500;
+  o.scanWaitMs = 1000;
+  return o;
+}
+
+static void testSaQueryReceive()
+{
+  const StaOptions o = saqOptions();
+  {
+    Model m;
+    joinSaeAssociated(m, o);
+    CHECK(m.sta.authorized && m.sta.vdevUp);
+    // a valid request: queued once, the identifier kept
+    m.deliver(saQueryRequestFrame(1, 0x12, 0x34), m.startFreq);
+    CHECK(m.sta.saq.pending && m.sta.saq.requests == 1 && m.sta.saq.queued == 1);
+    CHECK(m.sta.saq.txId[0] == 0x12 && m.sta.saq.txId[1] == 0x34 && m.sta.saq.rxPn == 1);
+    // the same packet number again: a replay, refused before anything reads it (not even counted as a request)
+    m.deliver(saQueryRequestFrame(1, 0x99, 0x99), m.startFreq);
+    CHECK(m.sta.saq.replays == 1 && m.sta.saq.requests == 1 && m.sta.saq.txId[0] == 0x12);
+    // an older one too, though the machine has accepted newer ones since
+    m.deliver(saQueryRequestFrame(5, 0x21, 0x43), m.startFreq);
+    CHECK(m.sta.saq.requests == 2 && m.sta.saq.busy == 1 && m.sta.saq.queued == 1 && m.sta.saq.txId[0] == 0x12);   // newer, busy
+    m.deliver(saQueryRequestFrame(4, 0x77, 0x77), m.startFreq);
+    CHECK(m.sta.saq.replays == 2 && m.sta.saq.requests == 2 && m.sta.saq.rxPn == 5);
+    CHECK(m.sta.disconnect == kStaDiscNone && m.sta.step == kStaAssociated);
+  }
+  {
+    // an association not yet authorized (the four-way handshake still running): the request is read, nothing is queued
+    Model m;
+    joinSaeAssociated(m, o);
+    m.sta.authorized = false;
+    m.deliver(saQueryRequestFrame(1), m.startFreq);
+    CHECK(!m.sta.saq.pending && m.sta.saq.requests == 1 && m.sta.saq.notReady == 1 && m.sta.saq.queued == 0);
+  }
+  struct Case {
+    const char *what;
+    std::vector<uint8_t> frame;
+    uint32_t malformed;   // counted by the receive rule (a frame that is none of its shape)
+  };
+  std::vector<Case> refused;
+  refused.push_back({"wrong DA", protectedWmiFrame(kDot11SubtypeActionFrame, {8, 0, 1, 2}, 9, kAp5), 0});
+  refused.push_back({"wrong SA", protectedWmiFrame(kDot11SubtypeActionFrame, {8, 0, 1, 2}, 9, kOwn, kAp2), 0});
+  refused.push_back({"wrong BSSID", protectedWmiFrame(kDot11SubtypeActionFrame, {8, 0, 1, 2}, 9, kOwn, kAp5, kAp2), 0});
+  {
+    std::vector<uint8_t> f = saQueryRequestFrame(9);
+    f[1] = 0;
+    refused.push_back({"unprotected", f, 0});
+  }
+  {
+    std::vector<uint8_t> f = saQueryRequestFrame(9);
+    f.resize(24 + 8 + 4 + 8 - 1);   // the MIC cut, then the body re-read at 3 bytes: not a request
+    refused.push_back({"truncated body", f, 0});
+  }
+  {
+    std::vector<uint8_t> f = saQueryRequestFrame(9);
+    f.resize(24 + 8 + 8);          // below header + CCMP + 2-byte body + MIC
+    refused.push_back({"truncated frame", f, 1});
+  }
+  {
+    std::vector<uint8_t> f = saQueryRequestFrame(9);
+    f[27] = 0x00;                  // no Ext IV
+    refused.push_back({"bad CCMP header", f, 1});
+  }
+  refused.push_back({"action 1 (a response)", protectedWmiFrame(kDot11SubtypeActionFrame, {8, 1, 1, 2}, 9), 0});
+  refused.push_back({"another category", protectedWmiFrame(kDot11SubtypeActionFrame, {3, 0, 1, 2}, 9), 0});
+  refused.push_back({"action 2", protectedWmiFrame(kDot11SubtypeActionFrame, {8, 2, 1, 2}, 9), 0});
+  for (const Case &c : refused) {
+    Model m;
+    joinSaeAssociated(m, o);
+    m.deliver(c.frame, m.startFreq);
+    if (std::strcmp(c.what, "action 1 (a response)") == 0) CHECK(m.sta.saq.responsesSeen == 1);
+    if (!(!m.sta.saq.pending && m.sta.saq.queued == 0 && m.sta.saq.sent == 0 && m.sta.saq.malformed == c.malformed)) {
+      std::printf("case: %s\n", c.what);
+      CHECK(false);
+    }
+    CHECK(m.sta.disconnect == kStaDiscNone && m.sta.step == kStaAssociated);
+  }
+  // an unprotected deauthentication is refused (the PMF rule); a protected one in the firmware's shape tears the link down
+  // with the reason read after the CCMP header is gone, and the same packet number again is refused
+  {
+    Model m;
+    joinSaeAssociated(m, o);
+    m.deliver(apFrame(kDot11Deauth, {3, 0}), m.startFreq);
+    CHECK(m.sta.disconnect == kStaDiscNone && m.sta.pmfDrops == 1);
+    m.deliver(protectedWmiFrame(kDot11Deauth, {3, 0}, 8), m.startFreq);
+    CHECK(m.sta.disconnect == kStaDiscDeauth && m.sta.disconnectReason == 3 && m.sta.pmfDrops == 1);
+  }
+  {
+    Model m;
+    joinSaeAssociated(m, o);
+    m.deliver(saQueryRequestFrame(8), m.startFreq);       // PN 8 accepted
+    m.deliver(protectedWmiFrame(kDot11Disassoc, {8, 0}, 8), m.startFreq);   // a replay of PN 8: refused
+    CHECK(m.sta.disconnect == kStaDiscNone && m.sta.pmfDrops == 1 && m.sta.saq.replays == 1);
+    m.deliver(protectedWmiFrame(kDot11Disassoc, {8, 0}, 9), m.startFreq);
+    CHECK(m.sta.disconnect == kStaDiscDisassoc && m.sta.disconnectReason == 8);
+  }
+  // the WPA2 association: the same protected-looking frames change nothing (no PN state, no queue), and its first
+  // deauthentication ends it as ever
+  {
+    Model m;
+    m.wpa2Networks();
+    m.begin(o, PianoWifiSecWpa2Psk, kStaFlagSae);
+    for (unsigned t = 0; t < 800 && m.sta.step != kStaAssociated; ++t) m.turn();
+    CHECK(m.sta.step == kStaAssociated && !m.sta.saeActive);
+    m.deliver(saQueryRequestFrame(1), m.startFreq);
+    CHECK(!m.sta.saq.pending && m.sta.saq.requests == 0 && m.sta.saq.rxPn == 0 && m.sta.saq.malformed == 0 &&
+          m.sta.saq.replays == 0);
+    CHECK(staSaQueryBuild(m.sta, nullptr, 0) == 0);
+    m.deliver(apFrame(kDot11Deauth, {3, 0}), m.startFreq);
+    CHECK(m.sta.disconnect == kStaDiscDeauth && m.sta.pmfDrops == 0);
+  }
+}
+
 int main()
 {
   printf("piano-wifi SAE host tests\n");
@@ -2167,6 +2312,7 @@ int main()
   testSaeJoin(true);
   testSaeRefusals();
   testPmfJoinReceive();
+  testSaQueryReceive();
   testSaeExchangeRestartDrain();
   testWireCompatB1();
   testDefaultOffJoin();

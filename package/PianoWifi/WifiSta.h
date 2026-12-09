@@ -280,6 +280,22 @@ struct StaPmf {
   uint8_t ipn[kBipIpnBytes] = {};
 };
 
+// wifi-sa-query: the packet-number and SA Query state of a PMF association's robust unicast management frames. Everything
+// here is the association's own: reset with the join (resetJoin) and with the pairwise key's install (staSaQueryNewKey).
+//   rxPn      the newest packet number of a protected unicast robust frame the machine accepted (replay window of one: only
+//             a larger one passes; the firmware has already decrypted and MIC-checked the frame, as ath12k's receive path
+//             leaves PN validation to mac80211)
+//   txPn      the packet number of our newest protected management frame on the air (the next one is txPn + 1)
+//   pending   one SA Query request waits for its response (txId); a second one before it is sent is counted, not queued
+struct StaSaQuery {
+  uint64_t rxPn = 0, txPn = 0;
+  bool pending = false;
+  uint8_t txId[2] = {};
+  uint32_t requests = 0, queued = 0, busy = 0, notReady = 0, replays = 0, malformed = 0, responsesSeen = 0, sent = 0, failed = 0;
+};
+
+constexpr uint32_t kStaRobustNormBytes = 128;   // the normalized protected frame's bound (a deauthentication or an SA Query is far less)
+
 struct Sta {
   StaOptions options;
   PhyChoice phy;                       // boot 10r: this candidate's HT/VHT (postVdevStart)
@@ -303,6 +319,7 @@ struct Sta {
   SaeRelay sae;
   StaPmf pmf;                           // the IGTK of this PMF association (the receive rule below), the owner fills it
   uint32_t pmfDrops = 0;                // the ends of the association refused by the receive rule (the log's)
+  StaSaQuery saq;                       // wifi-sa-query: the association's management PN and its SA Query answer
   // the outbox: one command waiting to be sent, and what it is
   uint8_t out[kStaOutBytes] = {};
   uint32_t outLength = 0;
@@ -914,6 +931,8 @@ inline void resetJoin(Sta &s)
   s.tdPhase = 0;
   s.teardownWait = 0;
   saeRelayReset(s.sae);   // wifi-sae: the candidate's exchange is over with the join that carried it (its counters stay)
+  s.saq.rxPn = s.saq.txPn = 0;   // wifi-sa-query: the packet numbers and the waiting request belong to the association
+  s.saq.pending = false;
 }
 
 // The next candidate after one that failed (its teardown done): the join again from its peer.
@@ -1163,6 +1182,71 @@ inline bool staPmfEndAllowed(Sta &s, const uint8_t *f, uint32_t length, bool bro
   return true;
 }
 
+// wifi-sa-query: the PMF association is settled — the access point answered the association with success. Only then are the
+// protected unicast robust frames taken apart and their packet numbers checked; before it (and on every association
+// without PMF) nothing below runs and a frame is read exactly as it always was.
+inline bool staPmfSettled(const Sta &s)
+{
+  return stadetail::staPmfActive(s) && s.assocAnswered && s.assocStatus == kDot11StatusSuccess;
+}
+
+// The access point's SA Query request (normalized frame, packet number already accepted) asks for a response. One response
+// at a time: a request that finds one waiting is counted as busy (the access point asks again with a new identifier and
+// accepts the response to any it sent). Nothing waits for a station that is not yet or no longer authorized.
+inline void staSaQueryRequest(Sta &s, const uint8_t *txId)
+{
+  ++s.saq.requests;
+  if (s.step != kStaAssociated || !s.vdevUp || !s.authorized || s.disconnect) {
+    ++s.saq.notReady;
+    return;
+  }
+  if (s.saq.pending) {
+    ++s.saq.busy;
+    return;
+  }
+  s.saq.pending = true;
+  s.saq.txId[0] = txId[0];
+  s.saq.txId[1] = txId[1];
+  ++s.saq.queued;
+}
+
+// A waiting response still stands: the association it answers within is the one that is up.
+inline bool staSaQueryReady(const Sta &s)
+{
+  return s.saq.pending && staPmfSettled(s) && s.step == kStaAssociated && s.vdevUp && s.authorized && !s.disconnect &&
+         s.saq.txPn < kDot11PnMask;
+}
+
+// The waiting response as the firmware takes it (protected, the CCMP header's key id 0 and packet number txPn + 1, the
+// frame's sequence number s.seq + 1). Nothing is consumed: the owner commits with staSaQuerySent once the command is on the
+// ring (a full ring retries the very same frame later), or drops the request with staSaQueryFailed. 0: nothing to send.
+inline uint32_t staSaQueryBuild(const Sta &s, uint8_t *f, uint32_t capacity)
+{
+  if (!staSaQueryReady(s)) return 0;
+  return dot11BuildSaQueryResponse(f, capacity, s.env.ownMac, s.bssid, uint16_t(s.seq + 1), s.saq.txId, s.saq.txPn + 1);
+}
+
+inline void staSaQuerySent(Sta &s)
+{
+  ++s.seq;
+  ++s.saq.txPn;
+  ++s.saq.sent;
+  s.saq.pending = false;
+}
+
+inline void staSaQueryFailed(Sta &s)
+{
+  ++s.saq.failed;
+  s.saq.pending = false;
+}
+
+// The pairwise key's install begins a new key generation: the packet numbers of both directions start again.
+inline void staSaQueryNewKey(Sta &s)
+{
+  s.saq.rxPn = s.saq.txPn = 0;
+  s.saq.pending = false;
+}
+
 // An event of the firmware's message interface: true when it was the join's (the owner then gives it to nobody else).
 // Management frames that are not the join's (beacons, other networks' frames) are left to the owner's scan list.
 inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t length, uint64_t nowMs)
@@ -1209,7 +1293,37 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
     if (!wmiParseMgmtRx(rx, payload, length) || (rx.status & kWmiRxStatusBad)) return false;
     ++s.mgmtSeen;
     if (!s.choice.found) return false;
-    const Dot11Answer a = dot11Classify(rx.frame, rx.bytes, s.env.ownMac, s.bssid);
+    // wifi-sa-query: on a settled PMF association a protected unicast robust frame of the access point's (a deauthentication,
+    // a disassociation, an action) comes up in the firmware's shape, the CCMP header and MIC still on it. It is taken apart
+    // here — a malformed one or one whose packet number is not newer than the last accepted is refused — and everything
+    // below reads the normalized frame. No other association takes this branch.
+    const uint8_t *air = rx.frame;
+    uint32_t airBytes = rx.bytes;
+    uint8_t normalized[kStaRobustNormBytes];
+    if (staPmfSettled(s) && dot11IsProtectedUnicastRobust(rx.frame, rx.bytes, s.env.ownMac, s.bssid)) {
+      const bool end = (rx.frame[0] & kDot11FcSubtypeMask) != kDot11SubtypeActionFrame;
+      Dot11Ccmp ccmp;
+      const uint32_t n = dot11DecapProtectedMgmt(rx.frame, rx.bytes, normalized, sizeof normalized, ccmp);
+      if (!n || ccmp.pn <= s.saq.rxPn) {
+        n ? ++s.saq.replays : ++s.saq.malformed;
+        if (end) ++s.pmfDrops;
+        return true;
+      }
+      s.saq.rxPn = ccmp.pn;
+      air = normalized;
+      airBytes = n;
+    }
+    const Dot11Answer a = dot11Classify(air, airBytes, s.env.ownMac, s.bssid);
+    if (air != rx.frame && a.kind == kDot11AnsOther && a.toUs && a.fromBssid) {
+      uint8_t txId[2] = {};
+      const uint32_t q = dot11SaQueryParse(air, airBytes, s.env.ownMac, s.bssid, txId);
+      if (q == kDot11SaQueryIsRequest || q == kDot11SaQueryIsResponse) {
+        ++s.mgmtOurs;
+        if (q == kDot11SaQueryIsRequest) staSaQueryRequest(s, txId);
+        else ++s.saq.responsesSeen;   // the access point's answer to a request of ours: we send none, nothing answers it
+        return true;
+      }
+    }
     if (!a.fromBssid || a.kind == kDot11AnsNone || a.kind == kDot11AnsOther) {
       ++s.mgmtOthers;
       return false;   // a beacon or someone else's: the scan list's
@@ -1272,7 +1386,7 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       // (the retry rule below), and the enforcement waits for the association like the access point does: it protects
       // only the frames of stations it has associated.
       if (staPmfActive(s) && s.assocAnswered && s.assocStatus == kDot11StatusSuccess &&
-          !staPmfEndAllowed(s, rx.frame, rx.bytes, a.broadcast)) {
+          !staPmfEndAllowed(s, air, airBytes, a.broadcast)) {
         ++s.pmfDrops;
         return true;
       }
