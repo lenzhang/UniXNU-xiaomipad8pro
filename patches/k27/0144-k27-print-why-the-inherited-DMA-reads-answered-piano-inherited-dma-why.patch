@@ -29,7 +29,7 @@ kernel it checks the strings are in it).
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -3830,6 +3830,93 @@ ml_outside_kept_report(void)
+@@ -3830,6 +3830,94 @@ ml_outside_kept_report(void)
  	    state, value, value, pairs, (unsigned long long)bytes);
  }
  
@@ -124,7 +124,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  __startup_func
  static void
  ml_adopt_outside_memory(void)
-@@ -3838,6 +3925,7 @@ ml_adopt_outside_memory(void)
+@@ -3838,6 +3926,7 @@ ml_adopt_outside_memory(void)
  	uint32_t adopted = 0, refused = 0;
  
  	ml_outside_kept_report();
