@@ -13,7 +13,7 @@
 +            .as_ref()
 +            .is_some_and(|name| name.to_string() == "metal::rasterization_rate_map_data")
 +}
- 
+
  /// Whose answer a reflection gives. They differ in one measured respect: an argument buffer's
  /// array of textures, samplers, pointers or structs has its element size as its stride in a
 @@ -282,6 +291,8 @@
