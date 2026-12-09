@@ -30,6 +30,7 @@ package/PianoAudio/tests/spkprot_host.c                # SUITE: package/PianoAud
 package/PianoAudio/tests/tap_host.c                    # SUITE: package/PianoAudio/tests/run-audio-host.sh
 package/PianoAudio/tests/timing_host.c                 # SUITE: package/PianoAudio/tests/run-audio-host.sh
 package/PianoAudio/tests/va_host.c                     # SUITE: package/PianoAudio/tests/run-audio-host.sh
+package/PianoAudio/tests/audio_glink_spkprot_stress_host.cpp  # HEADER: AudioAmps.c includes the generated PianoFwSets.h (see duplex_timing_model_host.cpp); run by package/PianoAudio/tests/run-audio-host.sh
 package/PianoAudio/tests/duplex_timing_model_host.cpp  # HEADER: AudioAmps.c includes the generated PianoFwSets.h (tooling/firmware/make-fwset-header.py over firmware/known-sets); run by package/PianoAudio/tests/run-audio-host.sh
 package/PianoBluetooth/tests/firmware_host.c           # SUITE: package/PianoBluetooth/tests/run-firmware-host.py prepares the host headers
 package/PianoCamera/tests/camera_host.cpp              # SUITE: package/PianoCamera/tests/run-camera-host.sh

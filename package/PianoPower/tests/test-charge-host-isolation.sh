@@ -9,6 +9,12 @@ mkdir -p "$work/repo/package/PianoPower/tests" "$work/repo/scripts/ci"
 suite="$work/repo/package/PianoPower/tests/run-charge-host.sh"
 cp "$here/run-charge-host.sh" "$suite"
 cp "$here/../../../scripts/ci/host-test-jobs.sh" "$work/repo/scripts/ci/host-test-jobs.sh"
+# The suite generates the firmware known-set tables before it compiles (PianoMca.c includes PianoFwSets.h): the generator
+# and the two sets it reads, the committed one and the fixtures beside this test.
+mkdir -p "$work/repo/tooling/firmware" "$work/repo/firmware" "$work/repo/package/PianoPower/tests/fixtures"
+cp "$here/../../../tooling/firmware/make-fwset-header.py" "$work/repo/tooling/firmware/"
+cp -R "$here/../../../firmware/known-sets" "$work/repo/firmware/known-sets"
+cp -R "$here/fixtures/fwsets" "$work/repo/package/PianoPower/tests/fixtures/fwsets"
 
 cat > "$work/cc" <<'EOF'
 #!/bin/bash
