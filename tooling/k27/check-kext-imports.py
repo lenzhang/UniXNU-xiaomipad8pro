@@ -16,16 +16,20 @@ import sys
 from pathlib import Path
 
 N_STAB, N_TYPE, N_EXT, N_SECT, N_UNDF = 0xe0, 0x0e, 0x01, 0x0e, 0x00
+MH_FILESET, LC_SYMTAB, LC_FILESET_ENTRY = 12, 2, 0x80000035
 
 
-def symbols(data):
-    magic, cpu, _, _, count, _, _, _ = struct.unpack_from('<8I', data)
+def symbols(data, base=0):
+    magic, cpu, _, filetype, count, _, _, _ = struct.unpack_from('<8I', data, base)
     if magic != 0xfeedfacf:
         raise SystemExit('check-kext-imports: not a 64-bit Mach-O')
-    offset = 32
+    offset = base + 32
     for _ in range(count):
         cmd, size = struct.unpack_from('<II', data, offset)
-        if cmd == 2:
+        if filetype == MH_FILESET and cmd == LC_FILESET_ENTRY:
+            fileoff = struct.unpack_from('<Q', data, offset + 16)[0]
+            yield from symbols(data, fileoff)
+        elif cmd == LC_SYMTAB:
             symoff, nsyms, stroff, strsize = struct.unpack_from('<4I', data, offset + 8)
             strings = data[stroff:stroff + strsize]
             for i in range(nsyms):
