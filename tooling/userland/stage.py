@@ -1608,7 +1608,7 @@ def stage_seed(a, plan):
               f'{rel(trust_out)} unchanged')
         return record
 
-    trust_new, added = add_trust(trust_bytes, trusted_cdhashes, a.trust_rekey_release)
+    trust_new, added = add_trust(trust_bytes, trusted_cdhashes, getattr(a, 'trust_rekey_release', False))
     tmp = trust_out.with_name(trust_out.name + '.new')
     tmp.write_bytes(trust_new)
     os.replace(tmp, trust_out)
@@ -1802,7 +1802,7 @@ def stage_live(a, plan):
         for dest in carried_untrusted:
             print(f'  {dest}: carried, CDHash not in the installed trust cache (as installed; not added)')
         if new:
-            trust_new, added = add_trust(installed_bytes, [h for _, h in new], a.trust_rekey_release)
+            trust_new, added = add_trust(installed_bytes, [h for _, h in new], getattr(a, 'trust_rekey_release', False))
             report['trust'] = {'path': rel(out / 'kernel.macho.trustcache'), 'sha256': sha(trust_new), 'added_cdhashes': added}
             print(f'{rel(out / "kernel.macho.trustcache")}: the installed trust cache + {len(added)} CDHash(es). An ESP with it '
                   'and the INSTALLED seed (the store\'s base: the same identity, the store resumes) makes them trusted from its first '
