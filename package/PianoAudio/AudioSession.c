@@ -6,6 +6,7 @@
 #include "PianoFwSets.h"
 
 #define LOG(s, ...) do {if ((s)->ops.log) (s)->ops.log((s)->ops.ctx, __VA_ARGS__);} while (0)
+#define AUDIO_STATUS_RETRY_MS 5u     /* a status read that failed on the bus is read again this long after (AudioSession.c's poll) */
 
 enum {PhBegin = 0, PhClock, PhVa, PhAmps, PhSpeaker, PhSpeakerStream, PhSpeakerDown, PhMic, PhTone, PhToneStream, PhToneDown, PhAbort,
       PhEnd, PhDone};
@@ -333,11 +334,52 @@ static void stream_begin(AudioSession *s, int tone, uint32_t now)
         (unsigned long long)base, s->seq.handle, limit);
 }
 
-/* Every 100 ms: the amplifiers' status. Level 6: they must all stay down; level 7, once unmuted: the group check. */
+/* The slots whose amplifier answered powered up in the last status read (PWDN clear): while level 6 runs, that ends the
+ * stream whatever else the poll saw. */
+static unsigned answered_up(const AudioAmps *g)
+{
+    unsigned up = 0;
+    for (unsigned i = 0; i < AUDIO_AMPS; ++i)
+        if ((g->present >> i & 1u) && g->status[i].ok && !fs19xx_status_down(&g->status[i])) up |= 1u << i;
+    return up;
+}
+
+/* The amplifiers in `slots` (the ones audio_amps_read could not read) once more, AUDIO_STATUS_RETRY_MS later. The first reading
+ * after an unmute is taken here as audio_amps_read takes it, and the burst ends for the owner as every one does. Returns the
+ * slots that failed again. */
+static unsigned status_reread(AudioSession *s, unsigned slots)
+{
+    const Fs19xxBus *bus = s->amps.io.bus;
+    if (bus->sleep_us) bus->sleep_us(bus->context, AUDIO_STATUS_RETRY_MS * 1000u);
+    unsigned failed = 0;
+    for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
+        if (!(slots >> i & 1u)) continue;
+        if (fs19xx_read_status(&s->amps.amp[i], &s->amps.status[i])) failed |= 1u << i;
+    }
+    if (s->amps.started && !s->amps.have_first && !failed) {
+        for (unsigned i = 0; i < AUDIO_AMPS; ++i) s->amps.first[i] = s->amps.status[i];
+        s->amps.have_first = 1;
+    }
+    if (s->amps.io.done) s->amps.io.done(s->amps.io.owner);
+    return failed;
+}
+
+/* Every 100 ms: the amplifiers' status. Level 6: they must all stay down; level 7, once unmuted: the group check.
+ * A read that fails on the bus is read again once, a few milliseconds later, before it counts: the bit-banged bus gets no
+ * acknowledge now and then while the amplifier is in no other state (the live path reads a failed field again once too), and
+ * one such read in a level-6 poll failed the level (pad1 r5u9z 2026-12-10 02:31; pad2 step2 22:26 and gap16 21:46). A second
+ * failure stops the stream as the first one did. An amplifier that answered powered up while level 6 runs is not waited for. */
 static void status_sample(AudioSession *s, uint32_t now)
 {
     if (!s->amps.present) return;
-    const unsigned failed = audio_amps_read(&s->amps);
+    unsigned failed = audio_amps_read(&s->amps);
+    if (failed && (s->tone_stream || !answered_up(&s->amps))) {
+        LOG(s, "amp: a status read failed (slots %#x): reading those again", failed);
+        failed = status_reread(s, failed);
+        if (failed) LOG(s, "amp: a status read failed again (slots %#x): no more retries", failed);
+        else LOG(s, "amp: the status read answered on the retry (a transient bus error): the stream goes on");
+    }
+    if (failed) s->amp_bad |= failed;
     for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
         if (!(s->amps.present >> i & 1u)) continue;
         const Fs19xxStatus *st = &s->amps.status[i];
@@ -350,10 +392,6 @@ static void status_sample(AudioSession *s, uint32_t now)
         s->last_status[i] = bits;
     }
     s->have_last = 1;
-    if (failed) {
-        s->amp_bad |= failed;
-        LOG(s, "amp: a status read failed (slots %#x)", failed);
-    }
     if (!s->tone_stream) {
         if (!audio_amps_all_down(&s->amps)) {
             s->amp_bad |= 0xfu;

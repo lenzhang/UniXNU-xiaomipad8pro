@@ -11,6 +11,8 @@
 //     status changes, the watchdog: the amplifiers go down at once, nothing new goes to the DSP that should not, what was done is
 //     undone, the levels after are skipped;
 //   - level 5 without the DSP, a missing amplifier, a preset that is not the stock file;
+//   - a status poll that gets no acknowledge from an amplifier: read again once a few milliseconds later (level 6 survives one,
+//     a second failure stops the stream, an amplifier that answered powered up stops it at once);
 //   - the sleep readiness gate of a boot whose levels 8-10 did not run: released, and the boot's sleep requests answered
 //     (the kext glue's text, which the host does not compile).
 //   cc -std=c11 -Wall -Wextra -Werror session_host.c ../AudioSession.c ../AudioAmps.c ../Fs19xx.c ../AudioSha256.c \
@@ -56,6 +58,10 @@ struct World {
     // ---- the amplifiers, the pins, the SMMU, the LPASS reads
     struct Amp amp[4];
     unsigned power_ups, unmutes, transfers;
+    unsigned nack_count;               // the next so many transfers get no acknowledge ...
+    uint8_t nack_address;              // ... to this address (0: to any)
+    unsigned nacks, status_reads;      // the failures injected; the STATUS reads (one per amplifier per poll)
+    uint64_t nack_us, answer_us;       // when the last one got no acknowledge, when that amplifier's STATUS was read again
     int need_swap, swapped;           // the bus answers only once SDA and SCL are swapped
     int lpass_reads, pins_on, pins_calls, smmu_calls;
     // ---- the buffer handed to the DSP
@@ -100,6 +106,12 @@ static int logged(const char *needle)
     for (unsigned i = 0; i < w.nlines; ++i) if (strstr(w.lines[i], needle)) return 1;
     return 0;
 }
+static unsigned count_logged(const char *needle)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < w.nlines; ++i) n += strstr(w.lines[i], needle) != 0;
+    return n;
+}
 
 // ------------------------------------------------------------------------------------------------------- the amplifiers
 static int any_powered(void)
@@ -138,8 +150,17 @@ static int transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t out
     (void)ctx;
     w.transfers++;
     w.now_us += 400;   // a byte-banged transfer takes its time
+    const int status = out_len == 1 && in_len == 2 && out[0] == FS19XX_REG_STATUS;
+    if (status) w.status_reads++;
+    if (w.nack_count && (!w.nack_address || w.nack_address == address)) {   // no acknowledge: the lines are left as they are
+        w.nack_count--;
+        w.nacks++;
+        w.nack_us = w.now_us;
+        return -1;
+    }
     struct Amp *a = amp_at(address);
     if (!a || (w.need_swap && !w.swapped)) return -1;
+    if (status && w.nacks && !w.answer_us && address == w.nack_address) w.answer_us = w.now_us;   // its status read again
     amp_derive(a);
     if (out_len == 3 && !in_len) {
         const uint8_t reg = out[0];
@@ -715,6 +736,130 @@ static void testKeep(void)
     CHECK(!s->kept && logged("guard OFF"));
 }
 
+// ---- the amplifiers' status poll and the bus. A bit-banged transfer gets no acknowledge now and then while the amplifier is in
+// no other state (pad1 r5u9z 2026-12-10 02:31; pad2 step2 22:26 and gap16 21:46: one in a level-6 poll failed the level).
+static int g_up_slot, g_nack_slot;   // at the trouble: the amplifier that powers itself up; the one whose bus transfers get no
+                                     // acknowledge (-1: neither)
+static unsigned g_nack_count;        // how many of its transfers in a row
+static uint32_t g_into, g_again;     // the trouble this long into level 6's silence; a second one, or level 7's flagging
+static unsigned g_armed, g_reads_then;
+static void amp_trouble(AudioSession *s, uint32_t now)
+{
+    if (strcmp(audio_session_phase(s->phase), "level 6 silent stream") || g_armed || now - s->stream_at < g_into) return;
+    g_armed = 1;
+    g_reads_then = w.status_reads;
+    if (g_up_slot >= 0) w.amp[g_up_slot].reg[FS19XX_REG_PWRCTRL] &= (uint16_t)~FS19XX_PWRCTRL_PWDN;   // it answers: powered up
+    if (g_nack_slot >= 0) {w.nack_address = w.amp[g_nack_slot].address; w.nack_count = g_nack_count;}
+}
+// Two single transfers with no acknowledge, the first at the silence's first poll, the bottom right amplifier both times.
+static void nack_twice(AudioSession *s, uint32_t now)
+{
+    if (strcmp(audio_session_phase(s->phase), "level 6 silent stream")) return;
+    const uint32_t into = now - s->stream_at;
+    if (!g_armed && into >= g_into) {
+        g_armed = 1;
+        w.nack_address = w.amp[3].address;
+        w.nack_count = 1;
+    } else if (g_armed == 1 && w.nacks == 1 && !w.nack_count && into >= g_again) {
+        g_armed = 2;
+        w.nack_count = 1;
+    }
+}
+// Level 7's walk: the first poll after the unmute gets no acknowledge from the bottom right amplifier; from g_again ms on every
+// amplifier flags the same STATUS bit (OTWDS), all equal to each other, so only the first reading can tell them apart.
+static void nack_in_walk(AudioSession *s, uint32_t now)
+{
+    if (strcmp(audio_session_phase(s->phase), "level 7 tone stream") || !s->unmuted) return;
+    const uint32_t into = now - s->unmuted_at;
+    if (!g_armed && into >= 50) {   // the poll comes at +100
+        g_armed = 1;
+        w.nack_address = w.amp[3].address;
+        w.nack_count = 1;
+    } else if (g_armed == 1 && w.nacks == 1 && !w.nack_count && g_again && into >= g_again) {
+        g_armed = 2;
+        for (int i = 0; i < 4; ++i) w.amp[i].inject = 0x0100;
+    }
+}
+static void trouble_reset(void)
+{
+    g_up_slot = g_nack_slot = -1;
+    g_nack_count = 0;
+    g_into = g_again = 0;
+    g_armed = 0;
+}
+static void testStatusReadRetry(void)
+{
+    const struct Scenario silence = {6, 1, AudioPortsUbuntu, 0, 1, 1, 1000, 60000, amp_trouble};
+    const struct Scenario walk = {7, 1, AudioPortsUbuntu, 1, 1, 0, 300, 60000, nack_in_walk};
+    // One transfer with no acknowledge (pad2's step2: the bottom left amplifier, +203 ms): read again a few milliseconds later,
+    // it answers, and level 6 passes
+    trouble_reset();
+    (void)run(&silence, 0);   // the same silence with nothing wrong on the bus
+    const unsigned clean_transfers = w.transfers;
+    trouble_reset();
+    g_nack_slot = 2; g_nack_count = 1; g_into = 300;
+    const AudioSession *s = run(&silence, 0);
+    CHECK(!w.violations && w.nacks == 1 && s->result[6] == AudioLevelPassed && !s->amp_bad);
+    CHECK(logged("a status read failed (slots 0x4): reading those again") && logged("answered on the retry"));
+    CHECK(!logged("a status read failed again") && !logged("an amplifier is NOT powered down") && !logged("STOPPED: amplifier status"));
+    CHECK(w.answer_us - w.nack_us >= 5000 && w.answer_us - w.nack_us < 50000);   // a few milliseconds, as the live path's next tick
+    CHECK(w.transfers == clean_transfers + 6);   // that amplifier alone is read again: its six registers, once
+    // The stream's first poll is not special, and two separate ones (not consecutive) are each read again
+    trouble_reset();
+    g_nack_slot = 3; g_nack_count = 1; g_into = 0;
+    s = run(&silence, 0);
+    CHECK(!w.violations && s->result[6] == AudioLevelPassed && logged("amp Top Left: first STATUS") && !logged("STOPPED"));
+    struct Scenario sc = silence;
+    sc.hook = nack_twice;
+    trouble_reset();
+    g_into = 0; g_again = 500;
+    s = run(&sc, 0);
+    CHECK(!w.violations && w.nacks == 2 && s->result[6] == AudioLevelPassed);
+    CHECK(count_logged("reading those again") == 2 && count_logged("answered on the retry") == 2);
+    // The read and its second reading both fail (the live path's latch after one retry): the level fails, after exactly one
+    trouble_reset();
+    g_nack_slot = 2; g_nack_count = 12; g_into = 300;
+    s = run(&silence, 0);
+    CHECK(!w.violations && w.nacks == 12 && s->result[6] == AudioLevelFailed && s->why[6] && !strcmp(s->why[6], "amplifier status"));
+    CHECK(logged("a status read failed (slots 0x4): reading those again") && logged("a status read failed again (slots 0x4)"));
+    CHECK(!logged("answered on the retry") && logged("STOPPED: amplifier status") && count_logged("reading those again") == 1);
+    // A bus that stays dead: still one reading again, never more
+    trouble_reset();
+    g_nack_slot = 2; g_nack_count = 100000; g_into = 300;
+    s = run(&silence, 0);
+    CHECK(!w.violations && s->result[6] == AudioLevelFailed && logged("a status read failed again (slots 0x4)"));
+    CHECK(count_logged("reading those again") == 1 && !logged("answered on the retry"));
+    // An amplifier that answers powered up during the silence (PWDN clear): the stream stops on that poll, nothing is read again
+    trouble_reset();
+    g_up_slot = 1; g_into = 300;
+    s = run(&silence, 0);
+    CHECK(!w.violations && w.nacks == 0 && s->result[6] == AudioLevelFailed && !strcmp(s->why[6], "amplifier status"));
+    CHECK(logged("an amplifier is NOT powered down while level 6 runs") && logged("STOPPED: amplifier status"));
+    CHECK(!logged("reading those again") && !logged("answered on the retry") && !logged("a status read failed again"));
+    CHECK(w.status_reads == g_reads_then + 4);   // one poll of the four, and no next one
+    // ... even when another amplifier's bus is dead in the same poll: that poll is the last
+    trouble_reset();
+    g_up_slot = 1; g_nack_slot = 2; g_nack_count = 100000; g_into = 300;
+    s = run(&silence, 0);
+    CHECK(!w.violations && s->result[6] == AudioLevelFailed && logged("an amplifier is NOT powered down while level 6 runs"));
+    CHECK(!logged("reading those again") && !logged("answered on the retry") && w.status_reads == g_reads_then + 4);
+    // Level 7's walk survives one too ...
+    trouble_reset();
+    s = run(&walk, 0);
+    CHECK(!w.violations && w.nacks == 1 && w.power_ups == 4 && s->result[7] == AudioLevelPassed && !s->amp_bad);
+    CHECK(logged("answered on the retry") && !logged("STOPPED: amplifier status"));
+    // ... and the first reading after the unmute is taken through it: the poll it was read in is the baseline. Every amplifier
+    // flagging the same bit before the next poll (all equal to each other, so only that reading can tell them apart) still
+    // stops the walk instead of becoming the baseline itself
+    trouble_reset();
+    g_again = 150;
+    s = run(&walk, 0);
+    CHECK(!w.violations && w.power_ups == 4 && s->result[7] == AudioLevelFailed && !strcmp(s->why[7], "amplifier status"));
+    CHECK(logged("answered on the retry") && logged("the group check flags slots 0xf") && logged("STOPPED: amplifier status"));
+    for (int i = 0; i < 4; ++i) w.amp[i].inject = 0;
+    trouble_reset();
+}
+
 // --------------------------------------------------------------------------- the sleep gate once the levels are over
 // What follows the session on a boot of level 8 or up is kext glue the host does not compile: piano_audio_levels (AudioDsp.cpp)
 // and the readiness gate it releases (PianoAudio.cpp), so their text is read. The gate is a CPU assertion held from start() on
@@ -843,6 +988,7 @@ int main(void)
     testQueueFull();
     testLinkInSilence();
     testKeep();
+    testStatusReadRetry();
     testSleepGateAfterFailedLevels();
     printf("PASS session: %u checks\n", checks);
     return 0;
