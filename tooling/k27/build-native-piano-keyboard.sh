@@ -59,7 +59,7 @@ PY
     "__asm__(\".section __DATA,__const\\n.p2align 3\\n.globl _piano_keyboard_firmware\\n_piano_keyboard_firmware:\\n.incbin \\\"$O/firmware/MCU_Upgrade.bin\\\"\\n.p2align 3\\n.globl _piano_keyboard_firmware_size\\n_piano_keyboard_firmware_size:\\n.quad $FW_BYTES\\n\");" > "$GEN"
 fi
 "$D/package/common/tests/run.sh"   # PianoIrq.h: the TLMM interrupt encoding and the guards the serving loop uses
-"$D/package/include/tests/run-hid-activity-host.sh" >&2   # the user-activity tickle after a report macOS took (ledger 25): send, compiled out of this source
+"$D/package/include/tests/run-hid-activity-host.sh" >&2   # the user-activity tickle after a report macOS took (ledger 25): send and sendMt, compiled out of this source
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/keyboard_host.cpp" -o "$O/host-tests/keyboard_host"
 "$O/host-tests/keyboard_host" ${PIANO_KEYBOARD_NO_FIRMWARE:+--no-firmware} "$O/firmware/MCU_Upgrade.bin" \
   || { echo "Error: PianoKeyboard host tests failed" >&2; exit 1; }

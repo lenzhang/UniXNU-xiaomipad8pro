@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Take the three HID report delivery points out of their kext sources for package/include/tests/hid_delivery_host.cpp.
+"""Take the HID report delivery points out of their kext sources for package/include/tests/hid_delivery_host.cpp.
 
     hid_delivery_sources.py OUT_DIR
 
-Writes OUT_DIR/piano_touch_send_native.inc, piano_keyboard_send.inc and piano_dwc3_hid_send.inc: each function's own text, from its
-head line to its closing brace, so the host test compiles what its kext compiles (the whole source needs the kernel's headers).
-A head that is not in its file exactly once, or a body that does not close, fails: the test must never run on a copy that drifted
-from the source it claims to test.
+Writes OUT_DIR/piano_touch_send_native.inc, piano_keyboard_send.inc, piano_keyboard_send_mt.inc and piano_dwc3_hid_send.inc: each
+function's own text, from its head line to its closing brace, so the host test compiles what its kext compiles (the whole source
+needs the kernel's headers). A head that is not in its file exactly once, or a body that does not close, fails: the test must never
+run on a copy that drifted from the source it claims to test.
 """
 import re
 import sys
@@ -19,6 +19,9 @@ FUNCTIONS = (
      'bool PianoTouch::sendNative(const uint8_t *bytes)'),
     ('piano_keyboard_send.inc', 'PianoKeyboard/PianoKeyboard.cpp',
      'IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)'),
+    # The cover trackpad's multitouch frames (piano-keyboard-mt=1): the second device a trackpad touch leaves by.
+    ('piano_keyboard_send_mt.inc', 'PianoKeyboard/PianoKeyboard.cpp',
+     'void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)'),
     ('piano_dwc3_hid_send.inc', 'PianoDwc3/PianoDwc3.cpp',
      'bool hidSend(uint8_t kind, const uint8_t *bytes, unsigned length)'),
 )

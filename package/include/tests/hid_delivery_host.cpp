@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// Host test of the three HID report delivery points that tell IOHIDSystem the user is active (package/include/PianoHidActivity.h,
+// Host test of the HID report delivery points that tell IOHIDSystem the user is active (package/include/PianoHidActivity.h,
 // ledger 25): PianoTouch.cpp sendNative (the native touch screen), PianoKeyboard.cpp send (the cover's keys and its trackpad's
-// pointer reports) and PianoDwc3.cpp hidSend (the debug-HID pointer). Each is the kext's own function: hid_delivery_sources.py takes
-// it out of its source by name and this file compiles it over a model of what it calls (the whole source needs the kernel's
-// headers): a device whose handleReport answers as told, the clock, a counting tickle. The model's device holds the real limiter
-// the kext's device holds.
+// pointer reports), PianoKeyboard.cpp sendMt (the cover trackpad's multitouch frames) and PianoDwc3.cpp hidSend (the debug-HID
+// pointer). Each is the kext's own function: hid_delivery_sources.py takes it out of its source by name and this file compiles it
+// over a model of what it calls (the whole source needs the kernel's headers): a device whose handleReport answers as told, the
+// clock, a counting tickle. The model's device holds the real limiter the kext's device holds; a multitouch frame and its builder
+// are the kexts' own (Wn8030Piano.h, MtHid.h).
 //   a report macOS took tickles once: the device is the sender, the type NX_NULLEVENT;
 //   a report macOS refused, a missing device or a report that could not be built never tickles;
-//   a second report inside 100 ms does not tickle, one after it does; another device's report follows its own gap.
-// Built by run-hid-activity-host.sh with the three PIANO_HID_DELIVERY_* paths; not standalone (scripts/ci/self-tests.skip).
+//   a second report inside 100 ms does not tickle, one after it does; another device's report follows its own gap;
+//   the cover trackpad's multitouch frames count through the multitouch device, whose limiter is its own beside the pointer's.
+// Built by run-hid-activity-host.sh with the four PIANO_HID_DELIVERY_* paths; not standalone (scripts/ci/self-tests.skip).
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include "PianoHidActivity.h"
 #include "HidDescriptors.h"
+#include "Wn8030Piano.h"
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { ++failures; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -37,6 +40,7 @@ static void countTickle(int32_t type, void *sender) { ++gTickles; gLastType = ty
 static void advance(unsigned ms) { gNowNs += uint64_t(ms) * 1000000ull; }
 
 static bool gNoMemory;                       // withBytes answers null: the report is not built
+static unsigned gReportLength;               // the bytes of the report last built
 struct IOBufferMemoryDescriptor {
   unsigned length;
   static IOBufferMemoryDescriptor *withBytes(const void *, unsigned length, int)
@@ -44,6 +48,7 @@ struct IOBufferMemoryDescriptor {
     if (gNoMemory) return nullptr;
     static IOBufferMemoryDescriptor report;
     report.length = length;
+    gReportLength = length;
     return &report;
   }
   void release() {}
@@ -77,12 +82,17 @@ struct PianoTouch {
 // ------------------------------------------------------------------------------------------------------------- PianoKeyboard.cpp
 using namespace pianokeyboard;   // as the kext's source has it: send's parameter is Kind, unqualified
 using PianoKeyboardHID = FakeHid;
+using PianoKeyboardMT = FakeHid;   // the cover trackpad's multitouch device (piano-keyboard-mt=1): a second device beside the pointer's
 struct PianoKeyboard {
   PianoKeyboardHID *fHid[2] = {nullptr, nullptr};
-  uint32_t fSent = 0, fSendErrors = 0;
+  PianoKeyboardMT *fMtHid = nullptr;
+  uint64_t fMtEpochMs = 0, fMtLastMs = 0;
+  uint32_t fSent = 0, fSendErrors = 0, fMtSent = 0, fMtErrors = 0;
   IOReturn send(pianokeyboard::Kind kind, const uint8_t *bytes, unsigned length);
+  void sendMt(const pianokeyboard::CoverMtFrame &frame, uint64_t now);
 };
 #include PIANO_HID_DELIVERY_KEYBOARD
+#include PIANO_HID_DELIVERY_KEYBOARD_MT
 
 // --------------------------------------------------------------------------------------------------------------- PianoDwc3.cpp
 using PianoUsbHID = FakeHid;
@@ -192,6 +202,106 @@ static void coverKeyboard()
   CHECK(driver.fSent == 29 && driver.fSendErrors == 3);
 }
 
+// A frame of the cover trackpad's multitouch route as CoverMt hands it to sendMt: two fingers touching (a scroll), the button's bit.
+static pianokeyboard::CoverMtFrame twoFingers()
+{
+  pianokeyboard::CoverMtFrame frame = {};
+  for (unsigned i = 0; i < 2; ++i) {
+    frame.f[i].id = uint8_t(i + 1);
+    frame.f[i].x = i ? pianotouch::kMtMaxX : pianotouch::kMtMinX;
+    frame.f[i].y = i ? pianotouch::kMtMaxY : pianotouch::kMtMinY;
+    frame.f[i].type = uint8_t(pianotouch::kMtTypeIndex + i);
+    frame.f[i].state = pianotouch::kMtStateTouching;
+  }
+  frame.n = 2;
+  frame.button = 1;
+  return frame;
+}
+
+static uint64_t gNowMs = 5000;   // the kexts' own millisecond clock (nowMs), which stamps a frame; it moves with the nanosecond one
+static void advanceMs(unsigned ms)
+{
+  advance(ms);
+  gNowMs += ms;
+}
+
+// The cover trackpad's multitouch route (the default piano-keyboard-mt=1): a touch of two or more counted fingers leaves by sendMt,
+// by the multitouch device, not by the pointer device's reports, so it has to count by itself (Wn8030Piano.h: the claim silences
+// the plain pointer).
+static void coverTrackpadMultitouch()
+{
+  using pianokeyboard::Kind;
+  reset();
+  gNowMs = 5000;
+  PianoKeyboard driver;
+  const pianokeyboard::CoverMtFrame frame = twoFingers();
+  const uint8_t pointer[7] = {};
+  // no multitouch device (piano-keyboard-mt=0, or it failed to publish): nothing delivered, nothing tickled
+  driver.sendMt(frame, gNowMs);
+  CHECK(gTickles == 0 && driver.fMtSent == 0);
+  PianoKeyboardHID keys, pad;
+  PianoKeyboardMT mt;
+  driver.fHid[0] = &keys;
+  driver.fHid[1] = &pad;
+  driver.fMtHid = &mt;
+  driver.fMtEpochMs = 1000;
+  // a two-finger frame macOS took: once, the multitouch device as the sender, NX_NULLEVENT as the type; the frame is the kexts' own
+  // builder's (MtHid.h: a 12-byte header and 9 bytes a finger); by this device only, the counters as before
+  driver.sendMt(frame, gNowMs);
+  CHECK(gTickles == 1 && gLastSender == &mt && gLastType == 0 && mt.reports == 1 && gReportLength == 12 + 9 * 2);
+  CHECK(driver.fMtSent == 1 && driver.fMtErrors == 0 && keys.reports == 0 && pad.reports == 0);
+  // a two-finger scroll at the pad's rate (a frame every 8 ms): the frames at 8 ms ... 96 ms do not tickle again
+  for (unsigned i = 0; i < 12; ++i) {
+    advanceMs(8);
+    driver.sendMt(frame, gNowMs);
+  }
+  CHECK(mt.reports == 13 && driver.fMtSent == 13 && gTickles == 1);
+  // the frame at 104 ms does
+  advanceMs(8);
+  driver.sendMt(frame, gNowMs);
+  CHECK(gTickles == 2 && gLastSender == &mt && mt.reports == 14);
+  // macOS has the device offline: taken as refused, counted as an error, never a tickle, however long since the last
+  mt.answer = kIOReturnOffline;
+  advanceMs(1000);
+  driver.sendMt(frame, gNowMs);
+  CHECK(gTickles == 2 && mt.reports == 15 && driver.fMtSent == 15 && driver.fMtErrors == 1);
+  // another refusal
+  mt.answer = kIOReturnNotReady;
+  driver.sendMt(frame, gNowMs);
+  CHECK(gTickles == 2 && mt.reports == 16 && driver.fMtSent == 16 && driver.fMtErrors == 2);
+  // the report could not be built: handleReport is never reached
+  mt.answer = kIOReturnSuccess;
+  gNoMemory = true;
+  driver.sendMt(frame, gNowMs);
+  CHECK(gTickles == 2 && mt.reports == 16 && driver.fMtSent == 17 && driver.fMtErrors == 3);
+  gNoMemory = false;
+  // taken again: the gap is long over, so at once
+  driver.sendMt(frame, gNowMs);
+  CHECK(gTickles == 3 && gLastSender == &mt && mt.reports == 17);
+  // the end sequence's empty frame (no fingers, 20 ms after the lift) is a report too: inside the gap, taken, no tickle
+  pianokeyboard::CoverMtFrame empty = {};
+  empty.dtMs = 20;
+  advanceMs(8);
+  driver.sendMt(empty, gNowMs);
+  CHECK(gTickles == 3 && mt.reports == 18 && driver.fMtSent == 19 && gReportLength == 12);
+  // The pointer device has a limiter of its own (the multitouch device is a second device: one cover trackpad, two HID devices):
+  // its report 8 ms after that frame tickles too, on its own gap.
+  advanceMs(8);
+  driver.send(Kind::touchpad, pointer, sizeof pointer);
+  CHECK(gTickles == 4 && gLastSender == &pad && pad.reports == 1 && keys.reports == 0);
+  // at 1128 ms neither gap is over: the multitouch device's runs from 1104 ms, the pointer device's from 1120 ms
+  advanceMs(8);
+  driver.sendMt(frame, gNowMs);
+  driver.send(Kind::touchpad, pointer, sizeof pointer);
+  CHECK(gTickles == 4 && mt.reports == 19 && pad.reports == 2);
+  // at 1220 ms both gaps are over (1204 and 1220): each device tickles
+  advanceMs(92);
+  driver.sendMt(frame, gNowMs);
+  CHECK(gTickles == 5 && gLastSender == &mt);
+  driver.send(Kind::touchpad, pointer, sizeof pointer);
+  CHECK(gTickles == 6 && gLastSender == &pad && mt.reports == 20 && pad.reports == 3);
+}
+
 static void usbPointer()
 {
   reset();
@@ -232,6 +342,7 @@ int main()
 {
   touchScreen();
   coverKeyboard();
+  coverTrackpadMultitouch();
   usbPointer();
   if (failures) {
     fprintf(stderr, "hid_delivery_host: %d failure(s)\n", failures);

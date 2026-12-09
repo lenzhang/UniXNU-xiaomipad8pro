@@ -12,11 +12,15 @@
 //
 // So each delivery point of the three real input paths calls the device's tickle right after IOHIDDevice::handleReport returned
 // kIOReturnSuccess: PianoTouch.cpp sendNative (the native touch screen), PianoKeyboard.cpp send (the cover's keys and its trackpad's
-// pointer reports) and PianoDwc3.cpp hidSend (the debug-HID pointer). At most one tickle per device per kMinGapNs: a touch stream runs
-// at 120-240 Hz. Not reached by this: under the default piano-keyboard-mt=1 a cover-trackpad touch of two or more fingers is the
-// multitouch route's and leaves by sendMt, as do the level-2 panel devices (PianoTouch.cpp sendBytes and sendMt).
+// pointer reports), PianoKeyboard.cpp sendMt (the cover trackpad's multitouch frames: under the default piano-keyboard-mt=1 a touch
+// of two or more fingers leaves by them, through the multitouch device) and PianoDwc3.cpp hidSend (the debug-HID pointer). At most
+// one tickle per device per kMinGapNs: a touch stream runs at 120-240 Hz. The cover trackpad is two devices, a pointer device and a
+// multitouch one, each with its own gap: nothing is shared between send and sendMt.
+// Every taken report tickles, whatever it carries: the release reports of releaseAll (a blank, a detach, a closed cover, a system
+// sleep) included.
+// Not reached by this: the level-2 panel devices (PianoTouch.cpp sendBytes and sendMt).
 // The report forms do not change. Host tests: package/include/tests/hid_activity_host.cpp (this class) and hid_delivery_host.cpp
-// (the three delivery points, each compiled out of its kext's own source).
+// (the four delivery points, each compiled out of its kext's own source).
 #ifndef PIANO_HID_ACTIVITY_H
 #define PIANO_HID_ACTIVITY_H
 

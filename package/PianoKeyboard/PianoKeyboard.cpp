@@ -574,7 +574,7 @@ public:
   Kind fKind = Kind::keyboard;
   void (*fLeds)(void *, uint8_t) = nullptr;
   void *fLedsContext = nullptr;
-  // A report macOS took was the user's doing: send tickles IOHIDSystem through this, keys and trackpad reports alike (PianoHidActivity.h).
+  // A report macOS took was the user's doing: send tickles IOHIDSystem through this, keys and trackpad pointer reports alike (PianoHidActivity.h).
   pianohid::SystemUserActivity fActivity;
 
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
@@ -627,6 +627,9 @@ public:
   pianotouch::MtSurface fSurface = {kMtCoverSurfaceWidth, kMtCoverSurfaceHeight};   // the cover's, not MtHid.h's square family
   volatile uint8_t fAsked = 0;          // the report a setReport 0x01 asked about
   volatile uint32_t fGets = 0, fSets = 0, fUnknown = 0, fLogged = 0;
+  // A frame macOS took was the user's doing: sendMt tickles IOHIDSystem through this (PianoHidActivity.h). Its own limiter: this is a
+  // second device beside the trackpad's pointer device, which send tickles through its own.
+  pianohid::SystemUserActivity fActivity;
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
   IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
   IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
@@ -1438,7 +1441,8 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)
 }
 
 // One multitouch frame to macOS (MtHid.h's report 0x02), its timestamp in ms since the device's publish epoch (24-bit,
-// wrapping ~35 min; PianoTouch's sendMt pattern, the stamp monotonic over the dtMs of an end sequence).
+// wrapping ~35 min; PianoTouch's sendMt pattern, the stamp monotonic over the dtMs of an end sequence). A frame macOS took was
+// the user's doing: under the default piano-keyboard-mt=1 a touch of two or more fingers leaves by here, not by send.
 void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
 {
   if (!fMtHid) return;
@@ -1451,6 +1455,7 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
   const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
   ++fMtSent;
+  if (rc == kIOReturnSuccess) fMtHid->fActivity.tickle(fMtHid);   // IOHIDSystem counts the cover trackpad's multitouch frame as user activity (ledger 25)
   if (rc != kIOReturnSuccess && (++fMtErrors <= 5 || fMtErrors % 1000 == 0))
     note("mt: handleReport %#x (%u failures)", rc, fMtErrors);
   if (fMtSent <= 40) {
