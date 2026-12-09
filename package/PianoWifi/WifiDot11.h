@@ -355,12 +355,14 @@ inline uint32_t dot11BuildDeauth(uint8_t *f, uint32_t capacity, const uint8_t *o
 // the MAC header, the 8-byte MIC after the body). Category 8 is "protected dual of public action": a robust action frame, so
 // with PMF it travels protected. The firmware decrypts and MIC-checks the access point's frames and hands them up with the
 // Protected bit still set and the CCMP header and MIC still in place (that is the shape the mac80211 receive path expects from
-// ath12k); on the way out it takes the host's Protected + CCMP-header form and appends the MIC itself.
+// ath12k); on the way out it takes the host's Protected + CCMP-header form with the MIC's 8 bytes already reserved at the end
+// (ath12k skb_put()s mic_len before the DMA map; the firmware encrypts in place and writes the MIC there, it never grows the buffer).
 constexpr uint8_t kDot11CategorySaQuery = 8, kDot11SaQueryRequest = 0, kDot11SaQueryResponse = 1;
 constexpr uint8_t kDot11SubtypeActionFrame = 0xd0, kDot11FcProtectedBit = 0x40, kDot11FcOrderBit = 0x80;
 constexpr uint32_t kDot11CcmpHeaderBytes = 8, kDot11CcmpMicBytes = 8;
 constexpr uint32_t kDot11SaQueryBodyBytes = 4;                      // category, action, the two-byte transaction identifier
-constexpr uint32_t kDot11SaQueryTxBytes = kDot11HeaderBytes + kDot11CcmpHeaderBytes + kDot11SaQueryBodyBytes;   // 36
+constexpr uint32_t kDot11SaQueryTxBytes =
+    kDot11HeaderBytes + kDot11CcmpHeaderBytes + kDot11SaQueryBodyBytes + kDot11CcmpMicBytes;   // 44, MIC room included
 constexpr uint8_t kDot11CcmpExtIv = 0x20;                           // the key-identifier octet's Ext IV bit
 constexpr uint64_t kDot11PnMask = 0xffffffffffffull;                // a CCMP packet number has 48 bits
 
@@ -446,7 +448,7 @@ inline uint32_t dot11SaQueryParse(const uint8_t *f, uint32_t length, const uint8
 }
 
 // Our SA Query response: the request's identifier, address 1 and 3 the access point, address 2 us, the Protected bit set and
-// the CCMP header (key id 0, `pn`) in place for the firmware to encrypt (no MIC: the firmware appends it). 36 bytes, or 0 when
+// the CCMP header (key id 0, `pn`) in place for the firmware to encrypt, and 8 zero bytes of MIC room it fills. 44 bytes, or 0 when
 // it does not fit, an address is missing, or the packet number is 0 or beyond 48 bits.
 inline uint32_t dot11BuildSaQueryResponse(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
                                           const uint8_t *txId, uint64_t pn)
@@ -461,6 +463,7 @@ inline uint32_t dot11BuildSaQueryResponse(uint8_t *f, uint32_t capacity, const u
   b[1] = kDot11SaQueryResponse;
   b[2] = txId[0];
   b[3] = txId[1];
+  for (uint32_t i = 0; i < kDot11CcmpMicBytes; ++i) b[kDot11SaQueryBodyBytes + i] = 0;   // MIC room, filled by the firmware
   return kDot11SaQueryTxBytes;
 }
 

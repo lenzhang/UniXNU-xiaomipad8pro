@@ -2125,21 +2125,22 @@ static void testSaQueryCodec()
   {
     uint8_t out[kDot11SaQueryTxBytes];
     const uint8_t txId[2] = {0xab, 0xcd};
-    CHECK(dot11BuildSaQueryResponse(out, sizeof out, kOwn, kAp5, 9, txId, 0x0100000002ull) == 36);
+    std::memset(out, 0xee, sizeof out);
+    CHECK(dot11BuildSaQueryResponse(out, sizeof out, kOwn, kAp5, 9, txId, 0x0100000002ull) == 44);
+    for (unsigned i = 0; i < kDot11CcmpMicBytes; ++i) CHECK(out[44 - 1 - i] == 0);   // MIC room reserved, zeroed
     CHECK(out[0] == 0xd0 && out[1] == 0x40);
     CHECK(std::memcmp(out + 4, kAp5, 6) == 0 && std::memcmp(out + 10, kOwn, 6) == 0 && std::memcmp(out + 16, kAp5, 6) == 0);
     CHECK(out[22] == uint8_t(9u << kStaFrameSeqShift) && out[23] == uint8_t((9u << kStaFrameSeqShift) >> 8));
     static const uint8_t wantCcmp[8] = {0x02, 0x00, 0x00, 0x20, 0x00, 0x00, 0x01, 0x00};
     CHECK(std::memcmp(out + 24, wantCcmp, 8) == 0);
     CHECK(out[32] == 8 && out[33] == 1 && out[34] == 0xab && out[35] == 0xcd);
-    CHECK(dot11BuildSaQueryResponse(out, 35, kOwn, kAp5, 9, txId, 1) == 0);
+    CHECK(dot11BuildSaQueryResponse(out, 43, kOwn, kAp5, 9, txId, 1) == 0);   // no room for the MIC: refused
     CHECK(dot11BuildSaQueryResponse(out, sizeof out, kOwn, kAp5, 9, txId, 0) == 0);
     CHECK(dot11BuildSaQueryResponse(out, sizeof out, kOwn, kAp5, 9, txId, kDot11PnMask + 1) == 0);
     CHECK(dot11BuildSaQueryResponse(out, sizeof out, nullptr, kAp5, 9, txId, 1) == 0);
     CHECK(dot11BuildSaQueryResponse(out, sizeof out, kOwn, kAp5, 9, nullptr, 1) == 0);
     // our own response is, read back through the receive path's shape, a response (the parser's other arm)
-    std::vector<uint8_t> wire(out, out + 36);
-    wire.resize(36 + 8, 0);
+    std::vector<uint8_t> wire(out, out + 44);   // the builder's frame already carries the MIC room
     dot11CcmpWrite(wire.data() + 24, 2, 0);
     uint8_t back[64];
     const uint32_t m = dot11DecapProtectedMgmt(wire.data(), uint32_t(wire.size()), back, sizeof back, c);
@@ -2333,14 +2334,14 @@ static void testSaQueryResponse()
   // the ring is full twice: the same frame stands in the slot, no packet number or sequence number consumed, nothing sent
   ring.answer = 0;
   CHECK(saqTurn(m, fl, slot, ring, now) == kSaQueryRetry);
-  const std::vector<uint8_t> first(slot.begin(), slot.begin() + 36);
+  const std::vector<uint8_t> first(slot.begin(), slot.begin() + 44);
   CHECK(saqTurn(m, fl, slot, ring, now + 2) == kSaQueryRetry);
-  CHECK(std::vector<uint8_t>(slot.begin(), slot.begin() + 36) == first);
+  CHECK(std::vector<uint8_t>(slot.begin(), slot.begin() + 44) == first);
   CHECK(ring.frames.empty() && m.sta.saq.txPn == 0 && m.sta.seq == seq0 && m.sta.saq.pending && fl.ringFull == 2 && fl.descId == 0);
   // the ring takes it: exactly one response, the same identifier, the packet number 1, the access point's addresses
   ring.answer = 1;
   CHECK(saqTurn(m, fl, slot, ring, now + 4) == kSaQuerySentNow);
-  CHECK(ring.frames.size() == 1 && ring.frames[0].size() == 36 && ring.frames[0] == first);
+  CHECK(ring.frames.size() == 1 && ring.frames[0].size() == 44 && ring.frames[0] == first);
   {
     const std::vector<uint8_t> &r = ring.frames[0];
     Dot11Ccmp c;
