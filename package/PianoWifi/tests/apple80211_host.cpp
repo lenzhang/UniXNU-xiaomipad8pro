@@ -557,7 +557,8 @@ static void testWifiGapWidthsAndPhy()
   r.st.association.associated = false;
   CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == 0);
 
-  // A scan record never inherits the associated link's width: fillScanResult passes widthMhz=0, so it stays a 20 MHz channel.
+  // A record of a network that is not the joined one never inherits the associated link's width: the two-argument fillScanResult
+  // passes widthMhz=0, so it stays a 20 MHz channel (the joined one's record carries the link: testJoinedRecordCarriesTheLink).
   Bss bss = {};
   bss.freq = 5180;
   bss.channel = 36;
@@ -627,9 +628,309 @@ static void testSleepAwareScanResults()
   result(4, 0, r.st.nowNs);
 }
 
+// ---- the joined network's scan record carries the negotiated link (the Wi-Fi PHY report, REA r2) ----
+// The system report's "Current Network Information" is read from the dictionary IO80211 builds from a scan record's elements:
+// 27.3's __parseIEs takes the HT element (45) only at exactly 26 bytes (HT_CAPS_IE), the VHT one (191) only at exactly 12
+// (VHT_CAPS), the HE one (255) by its element-ID extension 35 (HE_CAP), and the report names n, ac and ax by their presence
+// alone; the width is the record's channel flags (0x2, 0x4, 0x400, 0x800). Both were read statically from the 27.3 shared cache
+// and the host's reporter; `reportCaps` is what they take, element for element.
+struct CapsSeen { bool ht = false, vht = false, he = false; uint32_t htAt = 0, vhtAt = 0, heAt = 0; };
+
+static CapsSeen reportCaps(const ScanResult &r)
+{
+  CapsSeen s;
+  for (uint32_t at = 0; at + 2 <= r.elementsLength;) {
+    const uint8_t *e = r.elements + at;
+    const uint32_t bytes = 2u + e[1];
+    if (bytes > r.elementsLength - at) break;
+    if (e[0] == 45 && e[1] == 26) { s.ht = true; s.htAt = at; }
+    if (e[0] == 191 && e[1] == 12) { s.vht = true; s.vhtAt = at; }
+    if (e[0] == 255 && e[1] >= 1 && e[2] == 35) { s.he = true; s.heAt = at; }
+    at += bytes;
+  }
+  return s;
+}
+
+static bool elementIs(const ScanResult &r, uint32_t at, std::initializer_list<uint8_t> bytes)
+{
+  return at + bytes.size() <= r.elementsLength && std::memcmp(r.elements + at, bytes.begin(), bytes.size()) == 0;
+}
+
+// Four networks around the joined one (index 1); the association is the snapshot's, as the front end takes it. `kind` is the
+// PHY the join negotiated (WifiHtVht.h PhyKind: 0 legacy, 1 HT, 2 VHT, 3 HE), `widthMhz` the width it chose.
+struct JoinedRig : Rig {
+  JoinedRig(uint8_t kind, uint16_t widthMhz, uint32_t freq = 5180)
+  {
+    st.scan.bss[0] = network(1, "two-four", 2437, -61, true);
+    st.scan.bss[1] = network(2, "joined", freq, -48, true);
+    st.scan.bss[2] = network(3, "other-five", 5240, -55, true);
+    const uint8_t h2e[] = {244, 2, 0x20, 0x00};
+    std::memcpy(st.scan.bss[2].rsnxe, h2e, sizeof h2e);
+    st.scan.bss[2].rsnxeLength = sizeof h2e;
+    st.scan.bss[3] = network(4, "open", 5180, -70, false);
+    st.scan.count = 4;
+    piano_wifi_assoc_snapshot raw = {};
+    raw.version = PIANO_WIFI_ASSOC_SNAPSHOT_VERSION;
+    raw.power = raw.associated = raw.authorized = 1;
+    raw.state = kStateRun;
+    raw.ssid_length = st.scan.bss[1].ssidLength;
+    std::memcpy(raw.ssid, st.scan.bss[1].ssid, raw.ssid_length);
+    std::memcpy(raw.bssid, st.scan.bss[1].bssid, sizeof raw.bssid);
+    raw.channel = st.scan.bss[1].channel;
+    raw.frequency_mhz = st.scan.bss[1].freq;
+    raw.rssi_dbm = st.scan.bss[1].rssi;
+    raw.reserved = kind;
+    raw.channel_width_mhz = widthMhz;
+    st.association = associationFromSnapshot(raw);
+  }
+  // The next SCAN_RESULT is exactly the entry's own record: what the two-argument fillScanResult writes, the timestamp
+  // included, and not one byte more (the whole 27.3 record against a zeroed one).
+  bool nextIsOwnRecord()
+  {
+    const uint32_t i = st.cursor;
+    std::memset(user.mem.data(), 0xa5, user.mem.size());
+    if (ask(false, kScanResult, kScanResultBytes27).error) return false;
+    std::vector<uint8_t> want(kScanResultBytes27, 0);
+    ScanResult own = {};
+    fillScanResult(own, st.scan.bss[i]);
+    std::memcpy(want.data(), &own, sizeof own);
+    stampScanResult(want.data(), st.nowNs);
+    return std::memcmp(user.mem.data(), want.data(), kScanResultBytes27) == 0 && user.mem[kScanResultBytes27] == 0xa5;
+  }
+  // SCAN_RESULT into `out`: false when the list ended
+  bool next(ScanResult &out)
+  {
+    if (ask(false, kScanResult, kScanResultBytes27).error) return false;
+    std::memcpy(&out, at(0), sizeof out);
+    return true;
+  }
+};
+
+// HT Capabilities as the joined record carries it: 20 MHz (0x0c) or 20/40 (0x0e) in the capability information, SM power save
+// off; then the same 24 bytes for every width.
+static const uint8_t kLinkHtBody[] = {0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static bool linkHtIs(const ScanResult &r, uint32_t at, bool forty)
+{
+  return r.elements[at] == 45 && r.elements[at + 1] == 26 && r.elements[at + 2] == (forty ? 0x0e : 0x0c) &&
+         std::memcmp(r.elements + at + 4, kLinkHtBody, sizeof kLinkHtBody) == 0;
+}
+
+// SCAN_RESULT and CURRENT_NETWORK records of the joined network: the negotiated link's three elements and its width flag; the
+// other networks' records exactly what they were.
+static void testJoinedRecordCarriesTheLink()
+{
+  constexpr uint32_t kWidths = kChan20MHz | kChan40MHz | kChan80MHz | kChan160MHz;
+  // ---- (a) an HE join at 80 MHz: the joined record carries the three elements and the 80 MHz flag
+  {
+    JoinedRig r(3, 80);
+    CHECK(r.st.association.he && !r.st.association.vht && r.st.association.channelWidthMhz == 80);
+    ScanResult got = {};
+    CHECK(r.nextIsOwnRecord());   // (d) the 2.4 GHz network before it: the entry's own record
+    CHECK(r.next(got) && got.bssid[5] == 2);
+    const CapsSeen seen = reportCaps(got);
+    CHECK(seen.ht && seen.vht && seen.he);
+    CHECK(got.channel.flags == (kChan80MHz | kChan5GHz) && (got.channel.flags & kWidths) == kChan80MHz);
+    // the entry's own elements stay in front of the three, in their old order and place: the SSID, the rates, the RSN element
+    CHECK(seen.htAt == 8 + 10 + 6 + 22 && elementIs(got, 0, {0, 6, 'j', 'o', 'i', 'n', 'e', 'd'}));
+    CHECK(elementIs(got, 8, {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24}));
+    CHECK(elementIs(got, 18, {50, 4, 0x30, 0x48, 0x60, 0x6c}) && got.elements[24] == 48);
+    // HT Capabilities (45): the link's 20/40 bit (set: an 80 MHz channel is built on a 40 MHz one) and SM power save off in the
+    // capability information, A-MPDU parameters 0, the receive MCS set every HT access point has (0-7 on one stream) with the
+    // transmit set defined by it, nothing else
+    CHECK(linkHtIs(got, seen.htAt, true));
+    // VHT Capabilities (191): 160 MHz not in the width set; receive, then transmit: MCS 0-7 on one stream, no highest rate
+    CHECK(seen.vhtAt == seen.htAt + 28 &&
+          elementIs(got, seen.vhtAt, {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0}));
+    // HE Capabilities (255, extension 35): no MAC capability, the 40/80 MHz bit of 5 GHz in PHY byte 0, the 80 MHz MCS-NSS pair
+    CHECK(seen.heAt == seen.vhtAt + 14 &&
+          elementIs(got, seen.heAt, {255, 22, 35, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfc, 0xff, 0xfc, 0xff}));
+    CHECK(got.elementsLength == seen.heAt + 24);
+    // CURRENT_NETWORK (the other lane that builds a record of the joined network): the same link
+    CHECK(!r.ask(false, kCurrentNetwork, kScanResultBytes27).error);
+    ScanResult now = {};
+    std::memcpy(&now, r.at(0), sizeof now);
+    CHECK(now.channel.flags == (kChan80MHz | kChan5GHz) && now.elementsLength == got.elementsLength &&
+          std::memcmp(now.elements, got.elements, got.elementsLength) == 0);
+    // (d) the two behind it: the one with the RSNXE spelled as before the change, then the open one
+    CHECK(r.next(got) && got.bssid[5] == 3);
+    const uint8_t own[] = {0, 10, 'o', 't', 'h', 'e', 'r', '-', 'f', 'i', 'v', 'e', 1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12,
+                           0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6c,
+                           48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
+                           244, 2, 0x20, 0};
+    CHECK(got.elementsLength == sizeof own && std::memcmp(got.elements, own, sizeof own) == 0);
+    CHECK(got.channel.flags == (kChan20MHz | kChan5GHz));
+    CHECK(r.nextIsOwnRecord() && r.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
+  }
+
+  // ---- (b) an n join at 20 MHz: HT alone and the 20 MHz flag; a 40 MHz one on 2.4 GHz sets the HT element's 20/40 bit
+  {
+    JoinedRig r(1, 20);
+    CHECK(!r.st.association.vht && !r.st.association.he && r.st.association.channelWidthMhz == 20);
+    ScanResult got = {};
+    CHECK(r.nextIsOwnRecord() && r.next(got) && got.bssid[5] == 2);
+    const CapsSeen seen = reportCaps(got);
+    CHECK(seen.ht && !seen.vht && !seen.he);
+    CHECK(got.channel.flags == (kChan20MHz | kChan5GHz) && (got.channel.flags & kWidths) == kChan20MHz);
+    CHECK(seen.htAt == 46 && linkHtIs(got, seen.htAt, false) && got.elementsLength == seen.htAt + 28);
+    CHECK(!r.ask(false, kCurrentNetwork, kScanResultBytes27).error);
+    ScanResult now = {};
+    std::memcpy(&now, r.at(0), sizeof now);
+    CHECK(now.channel.flags == (kChan20MHz | kChan5GHz) && now.elementsLength == got.elementsLength &&
+          std::memcmp(now.elements, got.elements, got.elementsLength) == 0);
+    JoinedRig wide(1, 40, 2437);
+    CHECK(wide.nextIsOwnRecord() && wide.next(got) && got.bssid[5] == 2);
+    const CapsSeen s40 = reportCaps(got);
+    CHECK(s40.ht && !s40.vht && !s40.he && got.channel.flags == (kChan40MHz | kChan2GHz));
+    CHECK(linkHtIs(got, s40.htAt, true));
+  }
+
+  // ---- an ac join at 80 MHz: HT and VHT, no HE; a legacy join: no element, the record is the entry's own
+  {
+    JoinedRig r(2, 80);
+    ScanResult got = {};
+    CHECK(r.nextIsOwnRecord() && r.next(got));
+    const CapsSeen seen = reportCaps(got);
+    CHECK(seen.ht && seen.vht && !seen.he && got.channel.flags == (kChan80MHz | kChan5GHz));
+    CHECK(seen.vhtAt == seen.htAt + 28 && got.elementsLength == seen.vhtAt + 14);
+    JoinedRig legacy(0, 20);
+    for (unsigned i = 0; i < 4; ++i) CHECK(legacy.nextIsOwnRecord());
+    CHECK(legacy.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
+  }
+
+  // ---- (c) not associated: the entry that carries the idle association's address is the entry's own record and
+  // CURRENT_NETWORK is refused; so is every record while the associated address is not in the list
+  {
+    JoinedRig r(3, 80);
+    r.st.association.associated = false;
+    for (unsigned i = 0; i < 4; ++i) CHECK(r.nextIsOwnRecord());
+    CHECK(r.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
+    CHECK(r.ask(false, kCurrentNetwork, kScanResultBytes27).error == kErrNotAssociated);
+    JoinedRig away(3, 160);
+    away.st.association.bssid[0] ^= 0xff;
+    for (unsigned i = 0; i < 4; ++i) CHECK(away.nextIsOwnRecord());
+  }
+
+  // ---- 160 MHz: both width sets name it and the HE element carries the 160 MHz MCS-NSS pair; 20 MHz names no width;
+  // 2.4 GHz's 40 MHz is the HE 2.4 GHz bit
+  {
+    JoinedRig r(3, 160);
+    ScanResult got = {};
+    CHECK(r.nextIsOwnRecord() && r.next(got));
+    const CapsSeen seen = reportCaps(got);
+    CHECK(seen.ht && seen.vht && seen.he && got.channel.flags == (kChan160MHz | kChan5GHz));
+    CHECK(linkHtIs(got, seen.htAt, true));
+    CHECK(elementIs(got, seen.vhtAt, {191, 12, 0x04, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0}));
+    CHECK(elementIs(got, seen.heAt, {255, 26, 35, 0, 0, 0, 0, 0, 0, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                     0xfc, 0xff, 0xfc, 0xff, 0xfc, 0xff, 0xfc, 0xff}));
+    CHECK(got.elementsLength == seen.heAt + 28);
+    JoinedRig narrow(3, 20);
+    CHECK(narrow.nextIsOwnRecord() && narrow.next(got));
+    const CapsSeen twenty = reportCaps(got);
+    CHECK(twenty.ht && twenty.vht && twenty.he && got.channel.flags == (kChan20MHz | kChan5GHz));
+    CHECK(linkHtIs(got, twenty.htAt, false));
+    CHECK(elementIs(got, twenty.vhtAt, {191, 12, 0, 0, 0, 0}));
+    CHECK(elementIs(got, twenty.heAt, {255, 22, 35, 0, 0, 0, 0, 0, 0, 0, 0}));
+    JoinedRig two(3, 40, 2437);
+    CHECK(two.nextIsOwnRecord() && two.next(got));
+    const CapsSeen forty = reportCaps(got);
+    CHECK(forty.he && got.channel.flags == (kChan40MHz | kChan2GHz) && linkHtIs(got, forty.htAt, true));
+    CHECK(elementIs(got, forty.heAt, {255, 22, 35, 0, 0, 0, 0, 0, 0, 0x02, 0}));
+  }
+
+  // ---- (e) the elements stay inside the record's element area: the widest entry the list keeps (a 32-byte name, 16 rates, an
+  // RSN element of 64 bytes, an RSNXE of 18) on an HE 160 MHz link
+  {
+    JoinedRig r(3, 160);
+    Bss &full = r.st.scan.bss[1];
+    std::memset(full.ssid, 'x', kSsidMax);
+    full.ssidLength = kSsidMax;
+    std::memset(full.rates, 0x82, sizeof full.rates);
+    full.rateCount = sizeof full.rates;
+    uint8_t *rsn = full.rsn;
+    std::memset(rsn, 0, sizeof full.rsn);
+    rsn[0] = 48;
+    rsn[1] = sizeof full.rsn - 2;
+    rsn[2] = 1;
+    rsn[5] = 0x0f; rsn[6] = 0xac; rsn[7] = 4;    // the group suite: CCMP
+    rsn[8] = 4;                                  // four pairwise suites
+    for (unsigned i = 0; i < 4; ++i) { rsn[10 + 4 * i + 1] = 0x0f; rsn[10 + 4 * i + 2] = 0xac; rsn[10 + 4 * i + 3] = 4; }
+    rsn[26] = 3;                                 // three AKMs
+    for (unsigned i = 0; i < 3; ++i) { rsn[28 + 4 * i + 1] = 0x0f; rsn[28 + 4 * i + 2] = 0xac; rsn[28 + 4 * i + 3] = 2; }
+    rsn[42] = 1;                                 // one PMKID
+    std::memset(rsn + 44, 0x5a, 16);
+    rsn[61] = 0x0f; rsn[62] = 0xac; rsn[63] = 6; // the group-management suite: BIP
+    full.rsnLength = sizeof full.rsn;
+    std::memset(full.rsnxe, 0x33, sizeof full.rsnxe);
+    full.rsnxe[0] = 244;
+    full.rsnxe[1] = sizeof full.rsnxe - 2;
+    full.rsnxeLength = sizeof full.rsnxe;
+    r.st.association.ssidLength = kSsidMax;   // the joined network's name in the association, the same 32 bytes
+    std::memset(r.st.association.ssid, 'x', kSsidMax);
+    CHECK(rsnElementBytes(full) == sizeof full.rsn && rsnxeElementBytes(full) == sizeof full.rsnxe);
+    CHECK(r.nextIsOwnRecord());
+    std::memset(r.user.mem.data(), 0, r.user.mem.size());
+    ScanResult got = {};
+    CHECK(r.next(got) && got.bssid[5] == 2);
+    // the name, 8 + 8 rates, the RSN and the RSNXE elements whole (64 and 18 bytes), then the three elements: 206 bytes of the
+    // 1024 the record has
+    CHECK(got.elementsLength == (2 + kSsidMax) + 10 + 10 + 64 + 18 + 28 + 14 + 28);
+    CHECK(got.elementsLength < sizeof got.elements && got.elementsLength < 0x801);   // IO80211's bound: at most 2048
+    const CapsSeen seen = reportCaps(got);
+    CHECK(seen.ht && seen.vht && seen.he && got.channel.flags == (kChan160MHz | kChan5GHz));
+    // every element whole, and the walk ending exactly at the length
+    for (uint32_t at = 0; at < got.elementsLength; at += 2u + got.elements[at + 1])
+      CHECK(at + 2 + got.elements[at + 1] <= got.elementsLength);
+    // past the elements to the end of the 27.3 record: zeros but the timestamp, and nothing after the record
+    bool clean = true;
+    for (uint32_t i = 0x8c + got.elementsLength; i < kScanResultBytes27; ++i) {
+      const bool stamp = i >= kScanResultTimestampAt && i < kScanResultTimestampAt + 8;
+      if (!stamp && r.at(i)[0] != 0) clean = false;
+    }
+    CHECK(clean && r.at(kScanResultBytes27)[0] == 0);
+    CHECK(!r.ask(false, kCurrentNetwork, kScanResultBytes27).error);
+    ScanResult now = {};
+    std::memcpy(&now, r.at(0), sizeof now);
+    CHECK(now.elementsLength == got.elementsLength && std::memcmp(now.elements, got.elements, got.elementsLength) == 0);
+    CHECK(r.nextIsOwnRecord() && r.nextIsOwnRecord());   // (d) the two behind the widest one
+    // the same elements given less room (buildElements itself): an element that does not fit whole is left out and nothing is
+    // written past what fits — the last one (HE, 28 bytes), then the VHT one (14), the HT one (28: the VHT one still fits
+    // behind it), then the entry's own RSNXE (18)
+    const LinkCaps link = linkCaps(r.st.association);
+    CHECK(link.ht && link.vht && link.he && link.widthMhz == 160 && link.band5);
+    uint8_t out[256];
+    std::memset(out, 0xee, sizeof out);
+    const uint32_t all = buildElements(full, out, sizeof out, nullptr, &link);
+    CHECK(all == got.elementsLength && std::memcmp(out, got.elements, all) == 0);
+    const uint32_t base = all - 28 - 14 - 28;
+    struct Room { uint32_t capacity, kept; };
+    const Room rooms[] = {{all - 1, base + 28 + 14}, {base + 28 + 13, base + 28}, {base + 27, base + 14}, {base - 1, base - 18 + 14}};
+    // every element kept is one of the record's, whole (a later element may sit where a skipped one would have been)
+    auto keptAreTheRecords = [&](uint32_t kept) {
+      bool ok = true;
+      for (uint32_t at = 0; at < kept; at += 2u + out[at + 1]) {
+        const uint32_t bytes = 2u + out[at + 1];
+        const bool whole = at + bytes <= kept;
+        bool found = false;
+        for (uint32_t g = 0; whole && g + bytes <= got.elementsLength; g += 2u + got.elements[g + 1])
+          found = found || std::memcmp(got.elements + g, out + at, bytes) == 0;
+        ok = ok && whole && found;
+      }
+      return ok;
+    };
+    for (const Room &room : rooms) {
+      std::memset(out, 0xee, sizeof out);
+      const uint32_t kept = buildElements(full, out, room.capacity, nullptr, &link);
+      bool untouched = true;
+      for (uint32_t i = kept; i < sizeof out; ++i) untouched = untouched && out[i] == 0xee;
+      CHECK(kept == room.kept && keptAreTheRecords(kept) && untouched);
+    }
+  }
+}
+
 int main()
 {
   testSleepAwareScanResults();
+  testJoinedRecordCarriesTheLink();
   testMediaDefault();
   testWifiGapWidthsAndPhy();
   testPhyTelemetryAndLqmShapes();
@@ -1376,12 +1677,13 @@ int main()
     r.st.association.channelWidthMhz = 0;   // not stated: 20 MHz, today's answer
     CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan20MHz | kChan5GHz));
     r.st.association.channelWidthMhz = 80;
+    // CURRENT_NETWORK's record carries the link's width in its channel flags (the system report's width lane): 80 MHz here
     Answer a = r.ask(false, kCurrentNetwork, kScanResultBytes27);
     CHECK(a.error == 0 && a.wrote >= offsetof(ScanResult, elements) && r.u32(8) == 36);
     ScanResult joined;
     std::memcpy(&joined, r.at(0), sizeof joined);
     CHECK(joined.ssidLength == 4 && std::memcmp(joined.ssid, "test", 4) == 0 && joined.bssid[5] == 0x55 &&
-          joined.rssi == -47 && (joined.capability & 0x11) == 0x11 && joined.channel.flags == (kChan20MHz | kChan5GHz));
+          joined.rssi == -47 && (joined.capability & 0x11) == 0x11 && joined.channel.flags == (kChan80MHz | kChan5GHz));
     auto &candidate = r.st.scan.bss[0];
     std::memcpy(candidate.bssid, bssid, sizeof bssid);
     candidate.rsnLength = 4;

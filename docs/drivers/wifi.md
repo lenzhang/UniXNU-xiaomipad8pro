@@ -11,6 +11,11 @@ Remaining checks cover clicking a network row in the Wi-Fi menu, automatic rejoi
 network with multiple access points. A longer off/on sequence stalled on v13.1y12l and remains under analysis.
 [Wi-Fi menu](wifi-menu.md) · [Long-off rejoin analysis](wifi-toggle-rejoin.md)
 
+**2026-12-10:** the joined network's scan record (SCAN_RESULT and CURRENT_NETWORK) carries the negotiated link — HT, VHT and HE capability
+elements behind the entry's own, and the link's width in the channel flags — so the system report's "Current Network Information" can name
+802.11ax and 80 MHz (`package/PianoWifi/WifiApple80211.h` `buildLinkCaps`, host-tested in `apple80211_host`; every other network's record is
+byte-identical to before). Host-proven only: no pad has run it yet.
+
 ## The station's address is the unit's (2026-12-05)
 
 Until this change en0's address was one source constant, `02:50:49:41:4e:01`, on every tablet: PianoNullEthernet published

@@ -664,9 +664,10 @@ inline uint32_t rsnElementBytes(const Bss &b)
   return security.truncated ? 0 : b.rsnLength;
 }
 
-// `widthMhz` is the negotiated link's width, 0 when the caller does not state one: scan results and supported-channel entries
-// stay 20 MHz (their callers pass 0), while GET 4's CHANNEL answer carries the associated link's own width. Exactly one width
-// bit is set: these flags name the channel's operating width, not what it could do.
+// `widthMhz` is the negotiated link's width, 0 when the caller does not state one: a network's own scan record and the
+// supported-channel entries stay 20 MHz (their callers pass 0), while GET 4's CHANNEL answer and the joined network's scan
+// record carry the associated link's width. Exactly one width bit is set: these flags name the channel's operating width, not
+// what it could do.
 inline void fillChannel(Channel &c, uint32_t mhz, uint32_t channel, uint32_t widthMhz = 0)
 {
   c.version = 1;
@@ -675,11 +676,78 @@ inline void fillChannel(Channel &c, uint32_t mhz, uint32_t channel, uint32_t wid
              widthMhz >= 40 ? kChan40MHz : kChan20MHz) | (mhz >= 4900 ? kChan5GHz : kChan2GHz);
 }
 
+// The joined network's negotiated link, as the association snapshot states it (PianoWifi.cpp publishStationState: the PHY kind
+// and the width the join chose): what the joined network's scan record carries beside the entry's own elements.
+struct LinkCaps {
+  bool ht = false, vht = false, he = false;   // the PHY the link negotiated (WifiHtVht.h PhyKind 1, 2, 3); HE carries VHT
+  uint32_t widthMhz = 0;                      // the width the join chose (0: not stated, read as 20 MHz)
+  bool band5 = false;                         // 5 GHz: the HE width bits are the band's
+};
+
+// The link's capability elements — HT (45), VHT (191), HE (255 with element-ID extension 35) — for the joined network's scan
+// record. The dictionary IO80211 builds from a record's elements is what the system report's current network is printed from:
+// 27.3's __parseIEs takes the HT element only at exactly 26 bytes (HT_CAPS_IE), the VHT one only at exactly 12 (VHT_CAPS), the
+// HE one by its extension (HE_CAP), and the report prints 802.11n, ac and ax from their presence alone. (The REA r2 text's "192"
+// and "197" are not these elements: 192 is the VHT operation and 197 a draft-era number, WifiHw.h.) The bodies state what the
+// link proves — its PHY and its width — and otherwise the least every access point of that PHY has: one stream at MCS 0-7 and
+// no optional feature. The access point's own elements do not reach the front end (the scan list keeps the rates, the RSN and
+// the RSNXE), and a bit the link does not prove would be a claim about the access point. Returns the bytes written; an
+// element that does not fit whole is left out, as buildElements leaves the entry's own.
+inline uint32_t buildLinkCaps(const LinkCaps &link, uint8_t *out, uint32_t capacity)
+{
+  uint32_t n = 0;
+  auto put = [&](uint8_t id, const uint8_t *body, uint32_t length) {
+    if (n + 2 + length > capacity) return;
+    out[n++] = id;
+    out[n++] = uint8_t(length);
+    for (uint32_t i = 0; i < length; ++i) out[n++] = body[i];
+  };
+  const bool forty = link.widthMhz >= 40;
+  if (link.ht) {
+    uint8_t ht[kDot11HtCapBytes] = {};
+    // HT Capability Information: SM power save off (an access point's beacon always says so) and 20/40 MHz by the link's width
+    // (an 80 or 160 MHz channel is built on a 40 MHz one, so those links set the bit too).
+    ht[0] = uint8_t(kDot11HtCapSmPsDisabled | (forty ? kDot11HtCap40 : 0));
+    // HT Supported MCS Set: receive MCS 0-7 on one stream (bit n is MCS n), the transmit set defined by it (bit 77).
+    ht[3] = 0xff;
+    ht[12] = 0x20;
+    put(uint8_t(kDot11ElementHtCap), ht, sizeof ht);
+  }
+  if (link.vht) {
+    uint8_t vht[kDot11VhtCapBytes] = {};
+    // VHT Capabilities Info: the supported channel width set names 160 MHz by a 160 MHz link only (never 80+80); nothing else.
+    vht[0] = uint8_t((link.widthMhz >= 160 ? 1u : 0u) << kDot11VhtCapWidthShift);
+    // VHT Supported MCS Set: receive, then transmit: each a 16-bit map (MCS 0-7 on one stream, streams 2-8 not supported)
+    // and the highest supported rate behind it (none).
+    vht[4] = vht[8] = 0xfc;
+    vht[5] = vht[9] = 0xff;
+    put(uint8_t(kDot11ElementVhtCap), vht, sizeof vht);
+  }
+  if (link.he) {
+    uint8_t he[1 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2 * kDot11HeMcsNssBytes] = {};
+    const bool wide160 = link.band5 && link.widthMhz >= 160;
+    he[0] = kDot11ExtIdHeCap;
+    // HE PHY Capabilities byte 0: the link's width in its band. The 5 GHz bit names 40 and 80 MHz together, so a link of 40 MHz
+    // or wider sets it; the 160 MHz bit stands by itself. No PPE thresholds (byte 6 stays 0): the body ends with the MCS-NSS set.
+    he[1 + kDot11HeCapMacBytes] = link.band5 ? uint8_t((forty ? kDot11HeWidth4080In5G : 0) | (wide160 ? kDot11HeWidth160In5G : 0))
+                                            : uint8_t(forty ? kDot11HeWidth40In2G : 0);
+    // HE Supported HE-MCS And NSS Set: the 80 MHz pair (receive, then transmit: a 16-bit map each), MCS 0-7 on one stream; a
+    // 160 MHz link names the 160 bit, so the set carries the 160 MHz pair behind it.
+    uint32_t at = 1 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes;
+    for (uint32_t pair = 0; pair < (wide160 ? 2u : 1u); ++pair, at += kDot11HeMcsNssBytes)
+      for (uint32_t i = 0; i < kDot11HeMcsNssBytes; i += 2) { he[at + i] = 0xfc; he[at + i + 1] = 0xff; }
+    put(uint8_t(kDot11ElementExtension), he, at);
+  }
+  return n;
+}
+
 // The elements of a scan result, rebuilt from what the list keeps (the list does not keep the frame's elements): SSID (0), the
 // supported rates (1, at most 8), the DS parameter set (3, 2.4 GHz), the extended rates (50, the rest), the RSN element (48) and
 // the RSNXE (244) as the frame carried them. Enough for the menu: the name, the band, the security, and — from the RSNXE — an
-// H2E-only or SAE-PK access point (IO80211 has a parser for it, _Apple80211ParseRSNXE; REA ledger 18). Returns the bytes written.
-inline uint32_t buildElements(const Bss &b, uint8_t *out, uint32_t capacity, bool *hasRsn = nullptr)
+// H2E-only or SAE-PK access point (IO80211 has a parser for it, _Apple80211ParseRSNXE; REA ledger 18). With `link` (the joined
+// network's record only) the negotiated link's capability elements follow them (buildLinkCaps). Returns the bytes written.
+inline uint32_t buildElements(const Bss &b, uint8_t *out, uint32_t capacity, bool *hasRsn = nullptr,
+                              const LinkCaps *link = nullptr)
 {
   uint32_t n = 0;
   auto put = [&](uint8_t id, const uint8_t *body, uint32_t length) {
@@ -701,6 +769,8 @@ inline uint32_t buildElements(const Bss &b, uint8_t *out, uint32_t capacity, boo
   if (rsnBytes) put(kDot11ElementRsn, b.rsn + 2, rsnBytes - 2);
   const uint32_t rsnxeBytes = rsnxeElementBytes(b);
   if (rsnxeBytes) put(uint8_t(PIANO_WIFI_RSNXE_ID), b.rsnxe + 2, rsnxeBytes - 2);
+  // the joined network's record: the negotiated link's capability elements behind the entry's own
+  if (link) n += buildLinkCaps(*link, out + n, capacity - n);
   return n;
 }
 
@@ -714,12 +784,21 @@ inline void stampScanResult(uint8_t *record, uint64_t stamp)
   for (unsigned i = 0; i < 8; ++i) record[kScanResultTimestampAt + i] = uint8_t(stamp >> (8 * i));
 }
 
-inline void fillScanResult(ScanResult &r, const Bss &b)
+inline void fillScanResult(ScanResult &r, const Bss &b, const LinkCaps *link);
+
+// The record of one network. Without `link` — every network but the joined one, and the joined one while not associated — it
+// is the entry's own record: a 20 MHz channel and the entry's elements, as before the negotiated link was carried.
+inline void fillScanResult(ScanResult &r, const Bss &b) { fillScanResult(r, b, nullptr); }
+
+// With `link` (the association's negotiated link, for the joined network's record in SCAN_RESULT and CURRENT_NETWORK) the
+// channel flags carry the link's width and the elements its capability elements. The system report's current network is read
+// from this record alone (its dictionary's CHANNEL_FLAGS and HT_CAPS_IE / VHT_CAPS / HE_CAP), never from GET 14 or GET 4.
+inline void fillScanResult(ScanResult &r, const Bss &b, const LinkCaps *link)
 {
   uint8_t *raw = reinterpret_cast<uint8_t *>(&r);
   for (uint32_t i = 0; i < sizeof r; ++i) raw[i] = 0;
   r.version = 1;
-  fillChannel(r.channel, b.freq, b.channel);
+  fillChannel(r.channel, b.freq, b.channel, link ? link->widthMhz : 0);
   r.noiseKnown = 1;
   r.noise = -95;
   r.rssi = int16_t(b.rssi);
@@ -733,7 +812,7 @@ inline void fillScanResult(ScanResult &r, const Bss &b)
   for (uint32_t i = 0; i < r.ssidLength; ++i) r.ssid[i] = b.ssid[i];
   r.ageMs = 0;
   bool hasRsn = false;
-  r.elementsLength = uint16_t(buildElements(b, r.elements, sizeof r.elements, &hasRsn));
+  r.elementsLength = uint16_t(buildElements(b, r.elements, sizeof r.elements, &hasRsn, link));
   // Legacy scan entries omit capabilities. Infer ESS and privacy from the RSN.
   r.capability = uint16_t(b.capability ? b.capability : (0x1 | (hasRsn ? 0x10 : 0)));
 }
@@ -809,6 +888,7 @@ struct Association {
   bool authorized = false;
   bool vht = false;                // wifi-gap: the association's PHY is VHT (the snapshot's reserved byte, PhyKind 2)
   bool he = false;                 // wifi6-he: the association's PHY is HE (PhyKind 3, opt-in piano-wifi-he)
+  bool ht = false;                 // the association's PHY is HT (PhyKind 1) or a lane above it: its scan record carries HT
   uint8_t ssid[kSsidMax] = {};
   uint8_t ssidLength = 0;
   uint8_t bssid[6] = {};
@@ -834,6 +914,7 @@ inline Association associationFromSnapshot(const struct piano_wifi_assoc_snapsho
   next.authorized = raw.authorized != 0;
   next.vht = raw.reserved == 2;   // the association's PHY kind (WifiHtVht.h PhyKind); 2 is VHT
   next.he = raw.reserved == 3;    // wifi6-he: 3 is HE (kPhyHe), the opt-in lane's kind
+  next.ht = raw.reserved == 1 || next.vht || next.he;   // 1 is HT; the VHT and HE lanes are entered through the HT one
   next.ssidLength = raw.ssid_length <= kSsidMax ? raw.ssid_length : kSsidMax;
   for (unsigned i = 0; i < next.ssidLength; ++i) next.ssid[i] = raw.ssid[i];
   for (unsigned i = 0; i < sizeof next.bssid; ++i) next.bssid[i] = raw.bssid[i];
@@ -850,6 +931,13 @@ inline Association associationFromSnapshot(const struct piano_wifi_assoc_snapsho
   next.generation = raw.join_generation;
   next.state = raw.state;
   return next;
+}
+
+// The association's negotiated link for its network's scan record (LinkCaps). An HE link carries VHT as well as HT: that lane
+// is entered through the VHT one (WifiHtVht.h phyChoose), and the record then holds the three elements of an HE network.
+inline LinkCaps linkCaps(const Association &a)
+{
+  return {a.ht || a.vht || a.he, a.vht || a.he, a.he, a.channelWidthMhz, a.frequency >= 4900};
 }
 
 inline LinkEvent associationLinkEvent(const Association &next, const struct piano_wifi_assoc_snapshot &raw)
@@ -960,6 +1048,16 @@ struct State {
                                  // marked for the lane (kCapBits) are advertised exactly while it is on
   uint64_t nowNs = 0;             // the request's time (mach_continuous_time in ns): the scan records' TIMESTAMP
 };
+
+// The entry is the associated network's: its scan record carries the negotiated link. False while not associated, whatever
+// address the association still holds, and for every other entry of the list while one is.
+inline bool joinedBss(const State &s, const Bss &b)
+{
+  if (!s.association.associated) return false;
+  for (unsigned i = 0; i < 6; ++i)
+    if (b.bssid[i] != s.association.bssid[i]) return false;
+  return true;
+}
 
 // A successful SET19 must notify even when it repeats the boot-on state:
 // airportd's event consumer initializes its cached power and scan clients.
@@ -1528,7 +1626,9 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
         b.rateCount = 1;
         b.rates[0] = uint8_t(s.association.rate > 63 ? 126 : s.association.rate * 2);
       }
-      ScanResult *r = reinterpret_cast<ScanResult *>(scratch); fillScanResult(*r, b);
+      // the joined network's record: the negotiated link's width and capability elements
+      const LinkCaps link = linkCaps(s.association);
+      ScanResult *r = reinterpret_cast<ScanResult *>(scratch); fillScanResult(*r, b, &link);
       stampScanResult(scratch, s.nowNs);
       a.error = copyOut(rq, io, r, resultBytes(*r), a); }
     return a;
@@ -1597,7 +1697,10 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       return a;
     }
     ScanResult *r = reinterpret_cast<ScanResult *>(scratch);
-    fillScanResult(*r, s.scan.bss[s.cursor]);
+    // the joined network's entry carries the negotiated link (its width and PHY); every other record is the entry's own
+    const Bss &b = s.scan.bss[s.cursor];
+    const LinkCaps link = linkCaps(s.association);
+    fillScanResult(*r, b, joinedBss(s, b) ? &link : nullptr);
     const uint64_t stamp = heardNs && heardNs < s.nowNs ? heardNs : s.nowNs;
     r->ageMs = uint32_t((s.nowNs - stamp) / 1000000);
     stampScanResult(scratch, stamp);
