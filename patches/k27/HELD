@@ -4,12 +4,12 @@
 # them out again last: only their own added lines go (they add and never remove), a later patch's lines next to or
 # inside them stay. The plan lists them under "held". PIANO_K27_HELD_PATCHES=1 keeps them in the kernel.
 #
-# 0071-k27-independent-retained-reset-reason.patch
+# 0071 (retained reset reason) LEFT this list 2026-12-10 (lead: next daily carries it; default on, needs the ADT's
+#   /chosen/piano-retained-ram reservation, which the step-3.1 ADTs carry). History of the hold:
 #   Retained CVP reset reason before panic and reset (boot-argument gated). On main since 2026-11-18, but no
 #   daily kernel was ever built from it: the installed daily kernel of 2026-12-06 (r5u9g 63e7dcc5) and its
 #   source tree have no piano_reset_reason_* symbol and no piano-reset-reason string.
 # 0073-k27-panic-text-on-linear-scanout.patch
 #   Boot-gated panic text on the retained linear scanout; requires 0069's panic hold and 0071. On main since
 #   2026-11-19, likewise absent from every daily kernel (no piano_panic_text_* symbol, no piano-panic-text).
-0071-k27-independent-retained-reset-reason.patch
 0073-k27-panic-text-on-linear-scanout.patch

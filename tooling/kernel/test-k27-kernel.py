@@ -65,7 +65,7 @@ class KernelTests(unittest.TestCase):
         env.update(K27_BUILD_ROOT=str(root), PIANO_K27_TREE=str(root / 'missing'), HOME=str(self.root),
                    PIANO_K27_GPU_TIER_WC='1')
         held = source.inputs.held_patches()
-        self.assertEqual([name[:4] for name in held], ['0071', '0073'])
+        self.assertEqual([name[:4] for name in held], ['0073'])  # 0071 left HELD 2026-12-10 (next daily)
         self.assertTrue(all((REPO / 'patches/k27' / name).is_file() for name in held))
         plans = {opt_in: json.loads(subprocess.check_output(
             ['bash', REPO / 'tooling/ci/k27-kernel.sh', '--dry-run'], text=True,
