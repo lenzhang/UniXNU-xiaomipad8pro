@@ -112,6 +112,27 @@ A test holds the pad awake with `caffeinate -dimsu -t RUN_S` or `-w PID`; a line
 carries the marker `pmset-restore`. `tests/test_pmset_guard.py` runs it over `tooling/` and `scripts/`; run it over the
 host harness folders too: `python3 tooling/regress/pmset_guard.py DIR ...`.
 
+## The defaults-audit rows (2026-12-09)
+
+Four rows whose `ledger` is `new 2026-12-09` guard that no unit of ours overrides the owner's own macOS setting again. They have no
+tablet capture of their own: the `known-positive` of a `nore` row names the line the removed code printed, read from its source,
+and `verified` says what the host test guards. The two owner-free ones run on every install:
+
+| id | what it reads | the line it must not find |
+|---|---|---|
+| `lock-screen-setting-untouched` | the owner's two Lock Screen values, then this boot's log of `piano-power-settings` | a Lock Screen write: `askForPassword 0 -> 1, askForPasswordDelay 300 -> 0` (written at every start before 2026-12-09, so "after 5 minutes" was "immediately" again after a reboot) |
+| `spotlight-flags-not-rewritten` | `mdutil -s` of `/` and Data, then this boot's log of the two Spotlight units | `volumes: indexing on ... (mdutil -i on)` and `spotlight: indexing paused on ... (mdutil -i off)`: the owner's `mdutil -i off` turned back on |
+
+The first two read FAIL on the old units only on a boot where the owner's value was actually being overwritten (the old daemon
+wrote nothing when the values already were 1 and 0): that is the boot where the row matters. A `nore` pattern is never spelled in
+its row's own predicate. The one-time put-back of an earlier battery-saver pause (`spotlight: an earlier version had paused
+indexing on ...`) does not match the Spotlight row.
+
+Two are attended (`owner-free = no`): `passd-owner-state-recorded`, read after the owner ran
+`launchctl enable gui/501/com.apple.passd` and logged in again (`policy=owner`), and `installer-hold-ended`, read after an install
+exited (`caffeinate=none`): during an install the installer's own hold is in force by design, so this one can never be an
+owner-free row of a run the installer itself starts.
+
 ## Tests
 
 `python3 scripts/ci/self-tests.py --only tooling/regress` runs [tests/test_run_regress.py](tests/test_run_regress.py) with no
