@@ -146,6 +146,40 @@ constexpr unsigned NativeAdrenoClientWindowCount256G()
     for(unsigned s=0;s<NativeAdrenoMaxClients;++s)if(NativeAdrenoClientTable256.w[s].bytes)++count;
     return count;
 }
+/* UniXNU-piano (2026-12-10, gpu/va512, private 20261210-gpu-mem/ANALYSIS-E2-headroom-purgeable.md): the 512 GiB aperture's table
+ * (pagani-gpu-va=512, the macOS default, paged mode only: a 39-bit input, tables on demand; the context falls back to the 256 GiB table
+ * above). E2 on pad2 held 63 chunks of 64 MiB (3.94 GiB) and no more: Turnip sizes its VMA heap, its Vulkan memory heap and so Metal's
+ * recommendedMaxWorkingSetSize from the connection's window, and every ordinary window was 4 GiB. Slots 1-3 keep their 2/1/1 GiB windows
+ * (4-8 GiB); slots 4-51 are the 48 ordinary ones, 10 GiB each from 8 to 488 GiB (10 GiB is the owner's piano-gpu-mem-cap-mib=10240: the
+ * memory cap, not the VA, binds); slots 52-62 are 11 overflow windows of 1 GiB from 488 to 499 GiB, which the picker (lowest free
+ * ordinary slot first) reaches only past 48 ordinary clients; slot 0 (WindowServer) takes 500-510.5 GiB; slot 63 keeps the decoder's
+ * 1536 MiB minus the 8 KiB aperture guard at the top. The ordinary 10 GiB windows cross 4 GiB lines (so does WindowServer's), the 1/2 GiB
+ * and overflow windows and the decoder do not. The per-object limits remain 3.5 GiB in slot 0 and 1 GiB in slots 1-63. */
+inline constexpr unsigned NativeAdrenoDecoderSlot512G=63,NativeAdrenoOrdinarySlots512G=48;
+inline constexpr uint64_t NativeAdrenoOrdinaryWindow512G=UINT64_C(10)<<30,NativeAdrenoOverflowWindow512G=UINT64_C(1)<<30;
+inline constexpr unsigned NativeAdrenoFirstOverflowSlot512G=NativeAdrenoLargeSlots+1+NativeAdrenoOrdinarySlots512G;
+constexpr NativeAdrenoClientTable64G NativeAdrenoMakeClientWindows512G()
+{
+    NativeAdrenoClientTable64G t{};
+    t.w[0]={0x7D00000000ull,0x2A0000000ull};
+    t.w[1]={0x100000000ull,0x80000000ull};
+    t.w[2]={0x180000000ull,0x40000000ull};
+    t.w[3]={0x1C0000000ull,0x40000000ull};
+    for(unsigned s=NativeAdrenoLargeSlots+1;s<NativeAdrenoFirstOverflowSlot512G;++s)
+        t.w[s]={0x200000000ull+uint64_t(s-NativeAdrenoLargeSlots-1)*NativeAdrenoOrdinaryWindow512G,NativeAdrenoOrdinaryWindow512G};
+    for(unsigned s=NativeAdrenoFirstOverflowSlot512G;s<NativeAdrenoDecoderSlot512G;++s)
+        t.w[s]={0x7A00000000ull+uint64_t(s-NativeAdrenoFirstOverflowSlot512G)*NativeAdrenoOverflowWindow512G,NativeAdrenoOverflowWindow512G};
+    t.w[NativeAdrenoDecoderSlot512G]={0x7FA0000000ull,0x5FFFE000ull};
+    return t;
+}
+inline constexpr NativeAdrenoClientTable64G NativeAdrenoClientTable512=NativeAdrenoMakeClientWindows512G();
+inline constexpr const NativeAdrenoClientWindow *NativeAdrenoClientWindows512G=NativeAdrenoClientTable512.w;
+constexpr unsigned NativeAdrenoClientWindowCount512G()
+{
+    unsigned count=0;
+    for(unsigned s=0;s<NativeAdrenoMaxClients;++s)if(NativeAdrenoClientTable512.w[s].bytes)++count;
+    return count;
+}
 #else
 inline constexpr NativeAdrenoClientWindow NativeAdrenoClientWindows16G[NativeAdrenoMaxClients]={
     {0x20000000ull,0x60000000ull},
@@ -210,6 +244,26 @@ static_assert(NativeAdrenoClientWindowsValid(NativeAdrenoClientWindows4G,0x20000
               NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].bytes==(1536ull<<20)-8192 &&
               NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].start+NativeAdrenoClientWindows256G[NativeAdrenoDecoderSlot256G].bytes==
               0x3FFFFFE000ull && NativeAdrenoDecoderSlot256G==NativeAdrenoMaxClients-1 &&
+              /* gpu/va512: 1-3 as in the 256 GiB table, 48 ordinary 10 GiB windows from 8 GiB, 11 overflow 1 GiB windows from 488 GiB,
+               * WindowServer 10.5 GiB in slot 0, the decoder in slot 63 up to 8 KiB below the 512 GiB end */
+              NativeAdrenoClientWindowsValid(NativeAdrenoClientWindows512G,0x20000000ull,0x7FFFFFE000ull) &&
+              NativeAdrenoClientWindowCount512G()==NativeAdrenoMaxClients &&
+              NativeAdrenoClientWindows512G[NativeAdrenoLargeSlots].start+NativeAdrenoClientWindows512G[NativeAdrenoLargeSlots].bytes==
+              0x200000000ull &&
+              NativeAdrenoClientWindows512G[NativeAdrenoLargeSlots+1].start==0x200000000ull &&
+              NativeAdrenoClientWindows512G[NativeAdrenoFirstOverflowSlot512G-1].start+
+              NativeAdrenoClientWindows512G[NativeAdrenoFirstOverflowSlot512G-1].bytes==0x7A00000000ull &&
+              NativeAdrenoClientWindows512G[NativeAdrenoFirstOverflowSlot512G-1].bytes==NativeAdrenoOrdinaryWindow512G &&
+              NativeAdrenoClientWindows512G[NativeAdrenoFirstOverflowSlot512G].start==0x7A00000000ull &&
+              NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G-1].bytes==NativeAdrenoOverflowWindow512G &&
+              NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G-1].start+NativeAdrenoOverflowWindow512G<=
+              NativeAdrenoClientWindows512G[0].start &&
+              NativeAdrenoClientWindows512G[0].start==0x7D00000000ull && NativeAdrenoClientWindows512G[0].bytes==0x2A0000000ull &&
+              NativeAdrenoClientWindows512G[0].start+NativeAdrenoClientWindows512G[0].bytes==
+              NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G].start &&
+              NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G].bytes==(1536ull<<20)-8192 &&
+              NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G].start+NativeAdrenoClientWindows512G[NativeAdrenoDecoderSlot512G].bytes==
+              0x7FFFFFE000ull && NativeAdrenoDecoderSlot512G==NativeAdrenoMaxClients-1 &&
 #else
               NativeAdrenoClientWindows16G[NativeAdrenoMaxClients-1].start+NativeAdrenoClientWindows16G[NativeAdrenoMaxClients-1].bytes==
               0x3FFFFE000ull &&
@@ -217,7 +271,7 @@ static_assert(NativeAdrenoClientWindowsValid(NativeAdrenoClientWindows4G,0x20000
 #endif
               NativeAdrenoLargeSlots<NativeAdrenoMaxClients && NativeAdrenoMaxClients<=sizeof(NativeAdrenoRangeMask)*8,"client windows");
 #ifdef ADRENO830_MACOS
-/* Only the 256 GiB WindowServer window may cross a 4 GiB boundary. */
+/* Only the 256 GiB WindowServer window may cross a 4 GiB boundary (the 512 GiB table: also its 48 ordinary 10 GiB windows). */
 constexpr bool NativeAdrenoClientWindowsStayBelowLines(const NativeAdrenoClientWindow *windows,
                                                        unsigned exempt=NativeAdrenoMaxClients)
 {
@@ -225,23 +279,36 @@ constexpr bool NativeAdrenoClientWindowsStayBelowLines(const NativeAdrenoClientW
         if(s!=exempt && windows[s].bytes && windows[s].start>>32!=(windows[s].start+windows[s].bytes-1)>>32)return false;
     return true;
 }
+/* gpu/va512: the windows of the 512 GiB table that stay inside one 4 GiB line: the large ones (slots 1-3), the overflow ones and the decoder. */
+constexpr bool NativeAdrenoClientWindows512GStayBelowLines()
+{
+    for(unsigned s=1;s<NativeAdrenoMaxClients;++s) {
+        const auto &w=NativeAdrenoClientTable512.w[s];
+        const bool ordinary=s>NativeAdrenoLargeSlots && s<NativeAdrenoFirstOverflowSlot512G;
+        if(!ordinary && w.bytes && w.start>>32!=(w.start+w.bytes-1)>>32)return false;
+    }
+    return true;
+}
 static_assert(NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows16G) &&
               NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows4G) &&
               NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows64G) &&
-              NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows256G,0),"client windows across 4 GiB");
-/* Retain Query's max_bo_bytes (Metal's maxBufferLength) as the 256 GiB windows grow. The other tables derive the limit from the window. */
+              NativeAdrenoClientWindowsStayBelowLines(NativeAdrenoClientWindows256G,0) &&
+              NativeAdrenoClientWindows512GStayBelowLines(),"client windows across 4 GiB");
+/* Retain Query's max_bo_bytes (Metal's maxBufferLength) as the 256 and 512 GiB windows grow. The other tables derive the limit from the window. */
 static inline uint64_t NativeAdrenoClientObjectLimit(const NativeAdrenoClientWindow *windows,unsigned slot)
 {
-    if(windows!=NativeAdrenoClientWindows256G || slot>=NativeAdrenoMaxClients)return 0;
-    return slot?NativeAdrenoClientObjectLimit256G:NativeAdrenoClientWindows64G[0].bytes;
+    if((windows!=NativeAdrenoClientWindows256G && windows!=NativeAdrenoClientWindows512G) || slot>=NativeAdrenoMaxClients)return 0;
+    return slot?NativeAdrenoClientObjectLimit256G:NativeAdrenoClientWindows64G[0].bytes;   /* the 512 GiB table's are the same */
 }
 #endif
 /* The table for the aperture the published DeviceInfo describes (va_start + va_size; 0 = none: the 4 GiB one): above 4 GiB the 16 GiB
- * table, above 2 GiB the 4 GiB one, else the 2 GiB one. UniXNU-piano: above 16 GiB the 64 GiB table, above 64 GiB the 256 GiB one. */
+ * table, above 2 GiB the 4 GiB one, else the 2 GiB one. UniXNU-piano: above 16 GiB the 64 GiB table, above 64 GiB the 256 GiB one, above
+ * 256 GiB the 512 GiB one (gpu/va512). */
 static inline const NativeAdrenoClientWindow *NativeAdrenoClientWindowsFor(uint64_t va_end)
 {
     if(!va_end)return NativeAdrenoClientWindows4G;
 #ifdef ADRENO830_MACOS
+    if(va_end>0x4000000000ull)return NativeAdrenoClientWindows512G;   /* gpu/va512 */
     if(va_end>0x1000000000ull)return NativeAdrenoClientWindows256G;   /* gpu/slots2 */
     if(va_end>0x400000000ull)return NativeAdrenoClientWindows64G;
 #endif
@@ -382,8 +449,9 @@ static inline bool NativeAdrenoListNamesProcess(const char *list,const char *nam
 static inline unsigned NativeAdrenoListedSmallKeep(const NativeAdrenoClientWindow *windows)
 {
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano: 2 on macOS's 16 and 64 GiB tables (the listed processes are the session's system UI, which opens at login). */
-    if(windows==NativeAdrenoClientWindows16G || windows==NativeAdrenoClientWindows64G || windows==NativeAdrenoClientWindows256G)
+    /* UniXNU-piano: 2 on macOS's 16, 64, 256 and 512 GiB tables (the listed processes are the session's system UI, which opens at login). */
+    if(windows==NativeAdrenoClientWindows16G || windows==NativeAdrenoClientWindows64G || windows==NativeAdrenoClientWindows256G ||
+       windows==NativeAdrenoClientWindows512G)
         return NativeAdrenoListedSmallKeepMacOS;
 #endif
     return windows==NativeAdrenoClientWindows16G?unsigned(NativeAdrenoListedSmallKeep16G):unsigned(NativeAdrenoListedSmallKeep4G);
@@ -393,7 +461,8 @@ static inline bool NativeAdrenoIsDecoderSlot(const NativeAdrenoClientWindow *win
 #ifdef ADRENO830_MACOS
     return (windows==NativeAdrenoClientWindows16G && slot==NativeAdrenoDecoderSlot) ||
            (windows==NativeAdrenoClientWindows64G && slot==NativeAdrenoDecoderSlot64G) ||
-           (windows==NativeAdrenoClientWindows256G && slot==NativeAdrenoDecoderSlot256G);
+           (windows==NativeAdrenoClientWindows256G && slot==NativeAdrenoDecoderSlot256G) ||
+           (windows==NativeAdrenoClientWindows512G && slot==NativeAdrenoDecoderSlot512G);
 #else
     (void)windows;(void)slot;
     return false;
@@ -421,8 +490,8 @@ static inline unsigned NativeAdrenoClientSlotFor(bool render_server,bool large,b
     if(listed)return first_small<NativeAdrenoMaxClients?first_small:first_large;
     if(small_free>NativeAdrenoListedSmallKeep(windows))return first_small;
 #ifdef ADRENO830_MACOS
-    if((windows==NativeAdrenoClientWindows16G || windows==NativeAdrenoClientWindows64G || windows==NativeAdrenoClientWindows256G) &&
-       large_free>NativeAdrenoLargeKeepForList)
+    if((windows==NativeAdrenoClientWindows16G || windows==NativeAdrenoClientWindows64G || windows==NativeAdrenoClientWindows256G ||
+        windows==NativeAdrenoClientWindows512G) && large_free>NativeAdrenoLargeKeepForList)
         return first_large;
 #else
     (void)large_free;

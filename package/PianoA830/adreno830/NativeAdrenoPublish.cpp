@@ -1231,9 +1231,10 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
     const bool listed=!kernel && NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList,name_,sizeof name_);
     bool decoder=false;
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano (gpu/slots2): also on the 256 GiB table, whose decoder slot 63 nobody else takes (the 64 GiB table's slot 58 stays as
+    /* UniXNU-piano (gpu/slots2; gpu/va512 too): also on the 256 and 512 GiB tables, whose decoder slot 63 nobody else takes (the 64 GiB table's slot 58 stays as
      * it was: never handed out, the decoder takes an ordinary slot there). */
-    if(!kernel && (g.windows==NativeAdrenoClientWindows16G || g.windows==NativeAdrenoClientWindows256G)) {
+    if(!kernel && (g.windows==NativeAdrenoClientWindows16G || g.windows==NativeAdrenoClientWindows256G ||
+                   g.windows==NativeAdrenoClientWindows512G)) {
         proc_t process=current_proc();
         if(process && csproc_get_platform_binary(process))
             decoder=NativeAdrenoDecoderClient(true,cs_identity_get(process));

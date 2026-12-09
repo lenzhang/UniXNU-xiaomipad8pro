@@ -569,6 +569,40 @@ int main(int argc,char **argv)
             macosChecks+=10;
         }
         {
+            /* gpu/va512: an ordinary 10 GiB window of the 512 GiB table (slot 4 at 0x200000000, which crosses 4 GiB lines; a 39-bit input):
+             * the per-object limit stays 1 GiB (Query's max_bo_bytes) whatever the window; the connection's DeviceInfo is its window; the
+             * overflow slot 52 is a 1 GiB window; WindowServer's slot 0 keeps its 3.5 GiB limit. */
+            const auto *windows=NativeAdrenoClientWindows512G;
+            NativeAdrenoUserClient wide;
+            CHECK(wide.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,39,36)==kIOReturnSuccess);
+            CHECK(wide.setScope(4*NativeAdrenoAbiMaxQueues,windows[4].start,windows[4].bytes)==kIOReturnSuccess &&
+                  wide.windowBytes()==UINT64_C(10)<<30);
+            NativeAdrenoAbiParams wp{};
+            CHECK(wide.query(&wp)==kIOReturnSuccess && wp.input_bits==39 && wp.max_bo_bytes==NativeAdrenoMemoryMaxBytes);
+            CHECK(wide.setObjectLimit(NativeAdrenoClientObjectLimit(windows,4))==kIOReturnSuccess);
+            CHECK(wide.query(&wp)==kIOReturnSuccess && wp.max_bo_bytes==UINT64_C(1)<<30 && wide.maxObjectBytes()==UINT64_C(1)<<30);
+            NativeAdrenoAbiDeviceInfo info{};
+            info.chip_id=0x44050001u;info.va_start=0x20000000ull;
+            info.va_size=(UINT64_C(512)<<30)-info.va_start;   /* what Adreno830Start publishes for the 512 GiB aperture */
+            CHECK(!wide.attachDeviceInfo(&info));
+            NativeAdrenoAbiDeviceInfo reported{};
+            CHECK(!wide.dispatch(NativeAdrenoMethodGetDeviceInfo,nullptr,0,&reported,sizeof reported,&ringclock) &&
+                  reported.va_start==windows[4].start && reported.va_size==UINT64_C(10)<<30);
+            CHECK(wide.close()==kIOReturnSuccess);
+            CHECK(wide.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,39,36)==kIOReturnSuccess &&
+                  wide.setScope(52*NativeAdrenoAbiMaxQueues,windows[52].start,windows[52].bytes)==kIOReturnSuccess &&
+                  wide.windowBytes()==UINT64_C(1)<<30 && wide.setObjectLimit(NativeAdrenoClientObjectLimit(windows,52))==kIOReturnSuccess &&
+                  wide.maxObjectBytes()==UINT64_C(1)<<30 && wide.close()==kIOReturnSuccess);
+            CHECK(wide.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,39,36)==kIOReturnSuccess &&
+                  wide.setScope(0,windows[0].start,windows[0].bytes)==kIOReturnSuccess &&
+                  wide.setObjectLimit(NativeAdrenoClientObjectLimit(windows,0))==kIOReturnSuccess && wide.maxObjectBytes()==0xE0000000ull &&
+                  wide.close()==kIOReturnSuccess);
+            /* a 38-bit input cannot hold the table's windows: the connection is scoped past its input range */
+            CHECK(wide.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,38,36)==kIOReturnSuccess &&
+                  wide.setScope(0,windows[0].start,windows[0].bytes)==kIOReturnBadArgument && wide.close()==kIOReturnSuccess);
+            macosChecks+=12;
+        }
+        {
             const auto *windows=NativeAdrenoClientWindows256G;
             const auto &window=windows[0];
             const uint64_t end=window.start+window.bytes;
