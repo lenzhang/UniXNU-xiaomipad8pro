@@ -76,14 +76,16 @@ wifi-menu-join-600-ping	18	L=$(/usr/bin/log show --last boot --style compact --p
 # A proposal, commented out until a pad has read it: the fix (PianoHidActivity.h: the three report delivery points call
 # IOHIDFamily's IOHIDSystemActivityTickle after a report macOS took) is built, tested and linked on the host, not yet on a tablet.
 # Attended (owner-free no): the pad left untouched until HIDIdleTime is a few seconds, the row started, then within two seconds a
-# finger dragged on the screen; on other runs the cover trackpad swiped, and piano-input.py P 0 50 0 sent from the Mac. The command
-# reads HIDIdleTime sixteen times over about three seconds (it is IOHIDSystem's property, the clock the display sleeps by) and prints
-# the count, the first value and the least one. PASS: twelve samples or more, the first at 2 s or more of idle (nobody was touching
-# when the read began) and the least below 1 s: the touch, the swipe or the move was counted as user activity. On the row 25 form
-# (pad1 r5u9x: a pointer move left the idle time counting, 82.9 s to 84.7 s) the least stays above 1 s and the row FAILs naming what
-# it saw. It never SKIPs. It does not say which route counted the event, the kernel call of the fix or one of macOS's own that the
-# analysis could not pin: an image without the fix that already passes has macOS counting the touch by its own route, and what the
-# fix adds there is the pointer's move, the one row 25 saw uncounted. The rule was graded with run-regress.py's grade() on six shapes,
-# the passing one and five that FAIL: the row 25 one, a pad touched when the read began, 1 s exactly, too few samples, nothing read.
+# finger dragged on the screen. On other runs: one finger swiped on the cover trackpad (its reports are the plain pointer's, which
+# the fix tickles; two or more fingers are the multitouch device's frames, delivered by sendMt, which the fix does not tickle: a
+# two-finger scroll is not this row's to pass), and piano-input.py P 0 50 0 sent from the Mac. The command reads HIDIdleTime
+# sixteen times over about three seconds (it is IOHIDSystem's property, the clock the display sleeps by) and prints the count, the
+# first value and the least one. PASS: twelve samples or more, the first at 2 s or more of idle (nobody was touching when the read
+# began) and the least below 1 s: the touch, the one-finger swipe or the move was counted as user activity. On the row 25 form (pad1
+# r5u9x: a pointer move left the idle time counting, 82.9 s to 84.7 s) the least stays above 1 s and the row FAILs naming what it saw.
+# It never SKIPs. It does not say which route counted the event, the kernel call of the fix or one of macOS's own that the analysis
+# could not pin: an image without the fix that already passes has macOS counting the touch by its own route, and what the fix adds
+# there is the pointer's move, the one row 25 saw uncounted. The rule was graded with run-regress.py's grade() on six shapes, the
+# passing one and five that FAIL: the row 25 one, a pad touched when the read began, 1 s exactly, too few samples, nothing read.
 # awk compares the samples as numbers: a longer idle time never reads least, as text would sort it.
 #hid-user-activity	25	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do /usr/sbin/ioreg -c IOHIDSystem -r -d 1 | /usr/bin/grep -oE '"HIDIdleTime" = [0-9]+' | /usr/bin/grep -oE '[0-9]+$'; /bin/sleep 0.1; done | /usr/bin/awk 'NR==1{s=$1} {if(m==""||$1+0<m+0)m=$1; n++} END{print "samples " n; print "start " s; print "least " m}'	num ^samples (?P<n>\d+)\nstart (?P<start>\d+)\nleast (?P<least>\d+)\s*$ -> n >= 12 and start >= 2000000000 and least < 1000000000	samples 16 | start 82900000000 | least 430000000, the passing form with the row 25 capture's numbers (0.43 s was read after a key press): no pad has printed it; the build Mac's own ioreg (27.2.1), nobody touching, printed samples 16 | start 23741212735458 | least 23741212735458		no	UNVERIFIED on the pad until a run prints it: the call is package/include/PianoHidActivity.h (tickle, sent after handleReport) and HIDIdleTime is IOHIDSystem's own property, read through ioreg	timeout=30
