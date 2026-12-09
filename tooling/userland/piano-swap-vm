@@ -46,12 +46,14 @@ wait_s=${PIANO_SWAPVM_WAIT:-$def_wait} period=${PIANO_SWAPVM_PERIOD:-2}
 case "${wait_s}${period}" in *[!0-9]*) wait_s=$def_wait period=2 ;; esac
 note= boot= cont= ceiling= pool_rows= vm_dev= vm_uuid= vm_roles= vm_change= vm_mounted= quota= w=0 st= p=
 
-# say TEXT: the result line of a run: stdout, the system log and, except from --check, the status file (the boot's identity
-# first, so a record of another boot is never taken for this one's)
+# say TEXT: the result line of a run: stdout, the system log and, from the job's pass only, the status file (the boot's
+# identity first, so a record of another boot is never taken for this one's). The installer's --install and --rollback lines
+# ("volume:", "deferred:", "nothing:") are no record of this boot's mount: written there they replaced the job's vm-volume
+# line and --check read them as a failure (r5u9z rehearsal), so --check reads only what the job did.
 say() {
   printf 'piano-swap-vm: %.230s\n' "$1"   # the console's copy is bounded (the boot job's stdout is the kernel log)
   logger -t piano-swap-vm "$1" 2> /dev/null || :
-  [ "$MODE" != --check ] || return 0
+  [ -z "$MODE" ] || return 0
   temp=$(mktemp "$STATUS.XXXXXX") || return 0
   if printf '%s\n%s\n' "$(boot_now)" "$1" > "$temp" && chmod 644 "$temp" && [ ! -d "$STATUS" ] && mv -f "$temp" "$STATUS"; then :
   else rm -f "$temp"; fi

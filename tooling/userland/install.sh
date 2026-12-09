@@ -627,6 +627,8 @@ retire_legacy_aqua_agents() {
     legacy_label=com.unixnu.piano-$suffix
     legacy_dest=/Library/LaunchAgents/$legacy_label.plist
     [ -e "$R$legacy_dest" ] || [ -L "$R$legacy_dest" ] || continue
+    # A loose job this manifest installs itself is managed, not legacy (stage.py --keep-loose-agents: the r5u3 coexistence layout).
+    cut -f9 "$S/manifest.tsv" | grep -qxF "$legacy_dest" && continue
     if [ "$suffix" != monitor ]; then
       cut -f9 "$S/manifest.tsv" | grep -qxF "$LOGIN_JOB_DIR/$legacy_label.plist" || continue
     fi

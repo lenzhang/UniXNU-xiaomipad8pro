@@ -395,6 +395,7 @@ class Rig:
         write(tmp / 'bin/launchctl', LAUNCHCTL, 0o755)
         write(tmp / 'bin/logger', '#!/bin/sh\nexit 0\n', 0o755)
         write(tmp / 'root/dev/console', '')
+        (tmp / 'root/private/var/run').mkdir(parents=True, exist_ok=True)   # every macOS root has it (piano-swap-vm writes its status there)
         self.env = {**os.environ, 'PATH': f'{tmp / "bin"}:{os.environ["PATH"]}', 'LAUNCHD': str(tmp / 'launchd'),
                     'PIANO_USERLAND_ROOT': str(tmp / 'root'), 'PIANO_USERLAND_NOCHOWN': '1'}
         self.uid = os.getuid()
