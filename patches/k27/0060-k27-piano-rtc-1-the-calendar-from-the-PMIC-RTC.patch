@@ -15,12 +15,20 @@ value with an ok status", SpmiObserver.h) and the boot calendar was 18-23 h behi
 itself is right: PianoPower reads it through the shared lock). A cell that never agrees, or a sum outside [2026-01-01,
 2100-01-01), takes the ADT's clock floor (piano_rtc_pick). piano_rtc.h stays = PmicRtc.h; host-tested in tests/power_host.cpp.
 
+Amended 2026-12-09 (round 2): the calendar at bsd_init was never the RTC. ArmDTPlatform::getGMTTimeOfDay answers the kernel version
+string's build date (as UTC, less a day: 16 h behind the real build time) unless a board clock is registered with
+armdt_platform_clock_register, and nothing registered one; so the platform never answered 0, the "*secs == 0" hook never fired and
+piano_rtc_calendar (the RTC, the SDAM cell, the piano-rtc: lines) never ran. With piano-rtc=1 a STARTUP(EARLY_BOOT) hook now registers
+piano_rtc_clock_read, a wrapper over piano_rtc_calendar (0 and the date, else -1), as the read function (set is NULL: read only);
+getGMTTimeOfDay then answers count + the SDAM cell unless it is older than the floor. The "*secs == 0" hook stays for a platform that
+answers 0; the ADT-floor line is said once.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  iokit/Kernel/IOPlatformExpert.cpp |  11 ++
- osfmk/arm64/machine_routines.c    | 189 ++
+ osfmk/arm64/machine_routines.c    | 232 ++
  osfmk/arm64/piano_rtc.h           | 138 ++
- 3 files changed, 338 insertions(+)
+ 3 files changed, 381 insertions(+)
  create mode 100644 osfmk/arm64/piano_rtc.h
 
 diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
@@ -56,7 +64,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 index b839b2e..77739ff 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1113,6 +1113,195 @@ piano_reset_init(void)
+@@ -1113,6 +1113,238 @@ piano_reset_init(void)
  	piano_reset_tick(NULL, NULL);
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_init);
@@ -82,6 +90,7 @@ index b839b2e..77739ff 100644
 +static uint32_t piano_rtc_offset;
 +static bool piano_rtc_offset_ok;           /* the offset was given or the SDAM cell read the same twice */
 +static bool piano_rtc_logged;
++static bool piano_rtc_floor_logged;
 +
 +/* The APID of a PPID; one owned by EE 0 wins over another (observer reads need no ownership). */
 +static int
@@ -181,6 +190,47 @@ index b839b2e..77739ff 100644
 +
 +int piano_rtc_calendar(clock_sec_t *secs);
 +
++/*
++ * Round 2 (2026-12-09): the PMIC RTC as the DT platform's board clock. The comment at the top of this block is wrong about the platform: ArmDTPlatform
++ * (drivers/ArmDTPlatform, force-loaded into the kernel collection) does not answer 0. Its getGMTTimeOfDay() answers the kernel
++ * version string's build date (read as UTC, less one day) unless a board clock is registered with armdt_platform_clock_register,
++ * and then answers the clock when it gives a date not before that floor. Nothing registered one, so the calendar at bsd_init was
++ * the floor on every boot (16 h behind the real build time), the "*secs == 0" hook in PEGetUTCTimeOfDay never fired, and
++ * piano_rtc_calendar() (the RTC, the SDAM cell, the piano-rtc: lines) never ran. With piano-rtc=1 the RTC now registers as that
++ * clock at EARLY_BOOT: clock_initialize_calendar() -> PEGetUTCTimeOfDay -> getGMTTimeOfDay -> piano_rtc_clock_read, so the first
++ * call of piano_rtc_calendar() (and its piano-rtc: console lines) is the calendar's own, before any process runs.
++ *
++ * The prototype is ArmDTPlatform.cpp's (extern "C", linked from libArmDTPlatform.a): the read function returns 0 and stores seconds
++ * since 1970, any other value is "no answer" (the platform then keeps the floor, as it does for a sum older than the floor, a
++ * stale cell); the set function is the system's time as it is set, NULL here: the kernel stays read-only, nothing is written to
++ * the PMIC. Without piano-rtc=1 nothing is registered and the boot is as before.
++ */
++extern void armdt_platform_clock_register(int (*read)(uint64_t *seconds), void (*set)(uint64_t seconds));
++
++/* 0 and *seconds = count + the SDAM cell (piano_rtc_calendar's date, or the ADT floor when the RTC gives none); -1, *seconds untouched,
++ * when there is no answer: piano_rtc_calendar() says -1 (piano-rtc off, the RTC unreadable or stopped, no floor either). */
++static int
++piano_rtc_clock_read(uint64_t *seconds)
++{
++	clock_sec_t utc = 0;
++	if (seconds == NULL || piano_rtc_calendar(&utc) != 0) {
++		return -1;
++	}
++	*seconds = (uint64_t)utc;
++	return 0;
++}
++
++static void
++piano_rtc_clock_init(void)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("piano-rtc", &on, sizeof(on)) || on != 1) {
++		return;
++	}
++	armdt_platform_clock_register(piano_rtc_clock_read, NULL);
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_rtc_clock_init);
++
 +/* Args governance 2026-12-01 (droidvm-utc off the command line): the RTC-invalid floor is /chosen/piano-clock-floor
 + * (u32 seconds, the boot image's build time, make-piano-adt --clock-floor). A count+offset outside [2026, 2100) —
 + * a drained battery cleared the SDAM cell — falls back to it, so settime.sh (which would have set droidvm-utc)
@@ -240,7 +290,8 @@ index b839b2e..77739ff 100644
 +	if (pick < 0) {
 +		return -1;
 +	}
-+	if (pick == 1) {
++	if (pick == 1 && !piano_rtc_floor_logged) {
++		piano_rtc_floor_logged = true;   /* the registered reader asks at every PEGetUTCTimeOfDay: say it once */
 +		struct piano_rtc_date f;
 +		piano_rtc_civil(utc, &f);
 +		printf("piano-rtc: the ADT's clock floor %u, %04u-%02u-%02u %02u:%02u:%02u UTC: the calendar starts there until timed\n",
