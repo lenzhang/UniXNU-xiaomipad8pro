@@ -13,10 +13,11 @@ namespace pianovideo { namespace codec {
 constexpr uint32_t kHevcMaxLevel = 120, kHevcMaxWidth = 1920, kHevcMaxHeight = 1080, kHevcMaxCodedHeight = 1088;
 // The 1080p envelope retains profile 2. The wider envelope is profile 0 only.
 constexpr uint32_t kVp9MinSize = 96, kVp9MaxWidth = 1920, kVp9MaxHeight = 1080, kVp9MaxCodedHeight = 1088;
-constexpr uint32_t kVp9WideWidth = 4096, kVp9WideHeight = 2160, kVp9WideCodedHeight = 2176;
-// AV1 wide admission allows 3840x2160 (coded 2176) when the layout fits the IOVA aperture.
+// The 8K envelope (session::kWideHevc*): active 7680x4320, coded 7680x4352.
+constexpr uint32_t kVp9WideWidth = 7680, kVp9WideHeight = 4320, kVp9WideCodedHeight = 4352;
+// AV1 wide admission allows 7680x4320 (coded 4352) when the layout fits the IOVA aperture.
 constexpr uint32_t kAv1MinSize = 96, kAv1MaxWidth = 1920, kAv1MaxHeight = 1080, kAv1MaxCodedHeight = 1088;
-constexpr uint32_t kAv1WideWidth = 3840, kAv1WideHeight = 2160, kAv1WideCodedHeight = 2176;
+constexpr uint32_t kAv1WideWidth = 7680, kAv1WideHeight = 4320, kAv1WideCodedHeight = 4352;
 inline bool hevcNarrow(const avc::Sps &s) {
   return s.width <= kHevcMaxWidth && s.height <= kHevcMaxHeight && s.codedWidth <= kHevcMaxWidth &&
          s.codedHeight <= kHevcMaxCodedHeight && s.level <= kHevcMaxLevel;
@@ -247,8 +248,9 @@ inline bool nativeAdmitted(const Config &c, bool wide = false) {
 }
 inline bool parseAvc(const uint8_t *p, uint32_t n, Config &c, bool wide = false) {
   memset(&c, 0, sizeof(c)); c.depth = 8;
-  constexpr avc::Limits syntax{avc::kWide.mbWidth, avc::kWide.mbHeight, avc::kWide.width, avc::kWide.height, 62, avc::kWide.refs};
-  if (!avc::config(p, n, c.avc, wide ? syntax : avc::kNarrow)) return false; c.s = c.avc.s; return true;
+  // The widest AVC syntax (avc::kEightK: 7680x4320, levels to 6.2), so that a stream outside the envelope in force is
+  // reported as such; the narrow one is V8's.
+  if (!avc::config(p, n, c.avc, wide ? avc::kEightK : avc::kNarrow)) return false; c.s = c.avc.s; return true;
 }
 inline bool parseVp9(const uint8_t *p, uint32_t n, Config &c) {
   memset(&c, 0, sizeof(c)); c.vp9Mode = true; c.depth = 8;

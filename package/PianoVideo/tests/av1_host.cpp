@@ -88,13 +88,13 @@ int main() {
   CHECK(codec::nativeAdmitted(admitted(17, 96, 96)));
   for (auto [w, h] : {std::pair<uint32_t, uint32_t>{1921u, 1080u}, {1920u, 1081u}, {95u, 720u}, {1280u, 95u}, {3840u, 2160u}})
     CHECK(!codec::nativeAdmitted(admitted(0, w, h)));
-  // The wide reservation extends the envelope to 3840x2160 (coded 2176) only while the whole
+  // The wide reservation extends the envelope to 7680x4320 (coded 4352) only while the whole
   // reserved layout (two scratch generations, MaxN DPB/RAW pairs and their guards) fits the arena.
   CHECK(!codec::nativeAdmitted(admitted(0, 3840, 2160)));
   CHECK(codec::nativeAdmitted(admitted(0, 3840, 2160), true));
   CHECK(codec::nativeAdmitted(admitted(0, 2560, 1440), true));
-  CHECK(!codec::nativeAdmitted(admitted(0, 4000, 2160), true));
-  CHECK(!codec::nativeAdmitted(admitted(0, 3840, 2200), true));
+  CHECK(!codec::nativeAdmitted(admitted(0, 8000, 2160), true));
+  CHECK(!codec::nativeAdmitted(admitted(0, 7680, 4360), true));
   // The bounded temporal-unit walk. A key frame TU: TD, SEQ (profile byte 0), FRAME (show_existing 0, frame_type 0).
   const std::vector<uint8_t> td = obu(2, {}), seq = obu(1, {0x00, 1, 2, 3}), frameKey = obu(6, {0x00, 9, 9});
   const std::vector<uint8_t> keyTu = join({td, seq, frameKey});

@@ -13,7 +13,8 @@ constexpr uint32_t kMaxAuBytesWide = 4u << 20;   // G16: piano-video-au-4m
 // Bound snapshots independently of the native AU limit. Rejected frames still
 // need completion; a dfrm error reply alone does not retire a VT frame.
 constexpr uint32_t kMaxMessageBytes = 4u << 20;
-constexpr uint32_t kMaxSurfaceBytes = 64u << 20; // bounded NV12/P010 task wiring
+// Bounded NV12/P010 task wiring. 8K NV12 is 47.5 MiB and 8K P010 94.9 MiB; a 4K layout stays far below.
+constexpr uint32_t kMaxSurfaceBytes = 128u << 20;
 constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
 constexpr unsigned kMaxSidebandSurfaces = 5;
 
@@ -243,6 +244,7 @@ inline bool av1Configuration(const uint8_t *p,uint32_t n,codec::Config &incoming
   return found;
 }
 inline bool exceedsWideHevcSize(uint32_t width, uint32_t height) {
+  // The 8K envelope's active picture (7680x4320); the same bound as the format request's dimension test.
   return width && height && !((width | height) & 1) &&
          (width > session::kWideHevcWidth || height > session::kWideHevcHeight);
 }
@@ -433,10 +435,11 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
   if (d.codec != cc("avc1") && !hevc && !vp9 && !av1) return false;
   const bool envelope=(hevc || vp9 || av1) ? wide : wideAvc;
   r.decision = "dimensions";
+  // The 8K envelope: 7680x4320 for every codec (session::kWideHevcWidth is also AVC's bound).
   // VP9/AV1 have no parameter sets, so their widest syntax bound is the hardware's
   // coded area, not the envelope: the envelope itself is the decline decision below.
-  const uint32_t maxWidth=(vp9||av1)?4096u:hevc?3840u:session::kWideAvcWidth,
-    maxHeight=(vp9||av1)?2176u:hevc?2160u:session::kWideAvcHeight;
+  const uint32_t maxWidth=vp9?codec::kVp9WideWidth:av1?codec::kAv1WideWidth:session::kWideHevcWidth,
+    maxHeight=vp9?codec::kVp9WideCodedHeight:av1?codec::kAv1WideCodedHeight:session::kWideHevcHeight;
   if (!d.width || !d.height || d.width > maxWidth || d.height > maxHeight || ((d.width | d.height) & 1)) return false;
   r.decision = av1?"av1C-missing-or-duplicate":vp9?"vpcC-missing-or-duplicate":hevc?"hvcC-missing-or-duplicate":"avcC-missing-or-duplicate";
   Atom parameter;
@@ -533,12 +536,14 @@ inline bool layout(const native::Layout &l, uint64_t length) {
   const uint32_t vp9Height=ten?codec::kVp9MaxHeight:codec::kVp9WideHeight;
   const uint32_t vp9CodedHeight=ten?codec::kVp9MaxCodedHeight:codec::kVp9WideCodedHeight;
   const uint32_t sampleBytes=ten?2:1,
-    maxWidth=av1?codec::kAv1WideWidth:vp9?vp9Width:hevc?3840:session::kWideAvcWidth,
-    maxHeight=av1?codec::kAv1WideHeight:vp9?vp9Height:hevc?2160:session::kWideAvcHeight;
+    maxWidth=av1?codec::kAv1WideWidth:vp9?vp9Width:session::kWideHevcWidth,
+    maxHeight=av1?codec::kAv1WideHeight:vp9?vp9Height:session::kWideHevcHeight;
+  // AVC's coded height here is its widest syntax (480 macroblock rows): the native side only reports admitted geometries.
+  const uint32_t maxCodedHeight=av1?codec::kAv1WideCodedHeight:vp9?vp9CodedHeight:session::kWideHevcCodedHeight;
   const uint32_t expectedStride=((l.codedWidth*sampleBytes+(ten?255:127))&~(ten?255u:127u));
   return (hevc||vp9||av1||l.codec==vtwire::cc("avc1")) && (!ten||hevc||vp9) && (l.bitdepth==8||ten) &&
     l.width >= 96 && l.height >= 96 && l.width <= maxWidth && l.height <= maxHeight && !((l.width|l.height)&1) &&
-    l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= (av1?codec::kAv1WideCodedHeight:vp9?vp9CodedHeight:hevc?2176u:session::kWideAvcCodedHeight) &&
+    l.codedWidth >= l.width && l.codedWidth <= maxWidth && l.codedHeight >= l.height && l.codedHeight <= maxCodedHeight &&
     !((l.codedWidth|l.codedHeight|l.cropLeft|l.cropTop)&1) &&
     l.cropLeft <= l.codedWidth-l.width && l.cropTop <= l.codedHeight-l.height &&
     l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
@@ -556,8 +561,9 @@ struct Surface {
 };
 inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
   const bool ten=format==vtwire::cc("x420");const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
-  return (ten||format==vtwire::cc("420v")) && width >= 96 && height >= 96 && width <= (ten?3840u:session::kWideAvcWidth) &&
-    height <= 2160 && !((width|height)&1) &&
+  // The 8K envelope's active picture for both depths (session::kWideHevcWidth/Height; AVC's are the same).
+  return (ten||format==vtwire::cc("420v")) && width >= 96 && height >= 96 && width <= session::kWideHevcWidth &&
+    height <= session::kWideHevcHeight && !((width|height)&1) &&
     s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX-s.size && s.format == format && s.planes == 2 &&
     s.plane[0].width == width && s.plane[0].height == height && s.plane[1].width == width/2 && s.plane[1].height == height/2 &&
     !s.plane[0].nonlinear && !s.plane[1].nonlinear &&

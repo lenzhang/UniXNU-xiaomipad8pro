@@ -270,11 +270,12 @@ inline bool sps(const uint8_t *p, uint32_t n, const Vps &v, Sps &s) {
   s.vpsId = b.read(4); s.subLayers = b.read(3) + 1; s.nested = b.read(1);
   if (s.vpsId != v.id || s.subLayers != v.subLayers || s.nested != v.nested || !ptl(b, s.subLayers, s.pt) || !s.pt.same(v.pt)) return false;
   s.id = b.ue(15); if (b.ue() != 1) return false; // 4:2:0, no separate color plane
-  s.codedWidth = b.ue(3840); s.codedHeight = b.ue(2176);
+  // The 8K envelope's coded picture (session::kWideHevcWidth / kWideHevcCodedHeight); the active one below it.
+  s.codedWidth = b.ue(7680); s.codedHeight = b.ue(4352);
   if (b.read(1)) { s.left = b.ue(1920) * 2; s.right = b.ue(1920) * 2; s.top = b.ue(1088) * 2; s.bottom = b.ue(1088) * 2; }
   if (!b.good || s.left + s.right >= s.codedWidth || s.top + s.bottom >= s.codedHeight) return false;
   s.width = s.codedWidth - s.left - s.right; s.height = s.codedHeight - s.top - s.bottom;
-  if (s.width < 96 || s.height < 96 || s.width > 3840 || s.height > 2160) return false;
+  if (s.width < 96 || s.height < 96 || s.width > 7680 || s.height > 4320) return false;
   s.depth = b.ue(2) + 8; if ((s.depth != 8 && s.depth != 10) || b.ue() + 8 != s.depth || (s.pt.profile != 2 && s.depth != 8)) return false;
   s.pocBits = b.ue(12) + 4;
   if (!ordering(b, s.subLayers, s.maxDpb, s.maxReorder) || s.maxDpb > v.maxDpb || s.maxReorder > v.maxReorder) return false;

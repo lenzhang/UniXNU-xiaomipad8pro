@@ -181,7 +181,8 @@ static void unit() {
       bad = au; append(bad, Bytes{80, 1, 5, 10, 0, 0x80}); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
     }
   }
-  for (auto size : {std::pair<unsigned, unsigned>{3848, 2160}, {3840, 2184}, {3840, 2176}, {1920, 1081}}) {
+  // Above the envelope's coded picture (7680x4352) and its active height (4320) is not syntax; an odd height never was.
+  for (auto size : {std::pair<unsigned, unsigned>{7688, 2160}, {7680, 4360}, {7680, 4352}, {1920, 1081}}) {
     Fixture f(10, true, size.first, size.second); c::Config cfg; assert(!c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
   }
   Fixture f; c::Config cfg; assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));

@@ -265,8 +265,10 @@ static void hevcLevel61Tests() {
   for (bool enabled : {false, true})
     check(Fixture(10,true,3840,2160,186).hvcc, 3840, 2160, true, enabled, "hvcC-configuration");
   check(Fixture(10,true,1920,1080,183).hvcc, 1920, 1080, false, true, "hevc-native-envelope");
-  check(Fixture(10,true,4096,2160,183).hvcc, 4096, 2160, true, true, "dimensions");
-  check(Fixture(10,true,3840,2184,183,24).hvcc, 3840, 2160, true, true, "hvcC-configuration");
+  // Above the envelope's picture: 8192 wide is a dimension refusal; a coded height above 4352 is not syntax.
+  check(Fixture(10,true,8192,4320,183).hvcc, 8192, 4320, true, true, "dimensions");
+  check(Fixture(10,true,3840,2184,183,24).hvcc, 3840, 2160, true, true, "accept");   // inside the 8K envelope (coded 2184, crop 24)
+  check(Fixture(10,true,3840,4360,183,24).hvcc, 3840, 2160, true, true, "hvcC-configuration");
   check(Fixture(10,true,3840,2176,183,16,2,&rate60).hvcc, 3840, 2160, true, true, "accept");
   check(Fixture(10,true,3840,2160,183,0,2,&rate60,nullptr,0,false,7).hvcc,
         3840, 2160, true, true, "level-workload");

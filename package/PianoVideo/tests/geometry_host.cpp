@@ -623,7 +623,7 @@ static void hevcTests() {
     CHECK(full.initHevc(3840,2176,depth) && full.init() && !full.hevc && !full.hevcGeometry.width);
   }
   const uint32_t invalid[][3] = {
-    {0,96,8},{160,0,8},{161,96,8},{160,95,10},{3842,2176,10},{3840,2178,10},
+    {0,96,8},{160,0,8},{161,96,8},{160,95,10},{7682,4352,10},{7680,4354,10},
     {160,96,0},{160,96,9},{160,96,12},{UINT32_MAX,UINT32_MAX,10},{3840,2176,UINT32_MAX},
   };
   for (const auto &v : invalid) {
@@ -709,7 +709,7 @@ static void vp9Tests() {
     CHECK(l.initHevc(1920, 1088, 10) && !l.vp9);
   }
   const uint32_t invalid[][3] = {
-    {0, 96, 8}, {160, 0, 8}, {161, 96, 8}, {160, 95, 10}, {4098, 2176, 10}, {4096, 2178, 10},
+    {0, 96, 8}, {160, 0, 8}, {161, 96, 8}, {160, 95, 10}, {7682, 4352, 10}, {7680, 4354, 10},
     {160, 96, 0}, {160, 96, 9}, {160, 96, 12},
   };
   for (const auto &v : invalid) {
@@ -782,7 +782,7 @@ static void av1Tests() {
     CHECK(l.initVp9(1920, 1088, 8) && !l.av1);
   }
   const uint32_t invalid[][3] = {
-    {0, 96, 8}, {160, 0, 8}, {161, 96, 8}, {4098, 2176, 8}, {4096, 2178, 8},
+    {0, 96, 8}, {160, 0, 8}, {161, 96, 8}, {7682, 4352, 8}, {7680, 4354, 8},
     {160, 96, 10}, {160, 96, 9}, {160, 96, 12}, {160, 96, 0},
   };
   for (const auto &v : invalid) {
@@ -1043,7 +1043,7 @@ int main() {
   CHECK(legacy.rawBytes() == 147456 && legacy.dpbBytes() == 155648 && legacy.uvOffset() == 98304);
   verifyLayout(legacy);
   verifyArena(legacy);
-  const uint32_t invalid[][2] = {{0,96},{160,0},{161,96},{160,95},{4098,2176},{4096,2178},{UINT32_MAX,UINT32_MAX}};
+  const uint32_t invalid[][2] = {{0,96},{160,0},{161,96},{160,95},{7682,4352},{7680,4354},{UINT32_MAX,UINT32_MAX}};
   for (const auto &v : invalid) {
     CHECK(!legacy.init(v[0],v[1]));
     CHECK(!legacy.general && !legacy.used && !legacy.bytes && !legacy.geometry.width);

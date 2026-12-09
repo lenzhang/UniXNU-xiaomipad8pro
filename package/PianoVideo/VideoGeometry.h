@@ -6,12 +6,14 @@
 #include <stdint.h>
 
 namespace pianovideo { namespace session {
-constexpr uint32_t kWideHevcWidth = 3840, kWideHevcHeight = 2160, kWideHevcCodedHeight = 2176, kWideHevcLevel = 153;
+// The 8K envelope: active 7680x4320, coded 7680x4352 for HEVC, VP9 and AV1 (the firmware's frame bound is 8192x8192; 8192-wide is
+// not this envelope). Every dimension cap below is the picture bound only: the buffer counts (MaxN) and the size formulas are unchanged.
+constexpr uint32_t kWideHevcWidth = 7680, kWideHevcHeight = 4320, kWideHevcCodedHeight = 4352, kWideHevcLevel = 153;
 constexpr uint32_t kWideHevcLevelMax = 183;
-// AVC above the 1920x1088 layout (AVC-4K.md): coded up to 4096x2176, active 4096x2160,
-// levels 5.0-5.2, at most kWideAvcMaxN DPB/RAW pairs (a conforming 4K stream needs MaxDpbFrames 5, the firmware asks 5 + 2).
+// AVC above the 1920x1088 layout (AVC-4K.md): coded up to 7680x4352 (480x272 macroblocks), active 7680x4320,
+// levels 5.0-6.2, at most kWideAvcMaxN DPB/RAW pairs (a conforming 4K stream needs MaxDpbFrames 5, an 8K one the same 5; the firmware asks 5 + 2).
 constexpr uint32_t kAvcWidth = 1920, kAvcHeight = 1080, kAvcCodedHeight = 1088, kAvcLevel = 42;
-constexpr uint32_t kWideAvcWidth = 4096, kWideAvcHeight = 2160, kWideAvcCodedHeight = 2176, kWideAvcLevel = 52;
+constexpr uint32_t kWideAvcWidth = 7680, kWideAvcHeight = 4320, kWideAvcCodedHeight = 4352, kWideAvcLevel = 52;
 constexpr unsigned kWideAvcMaxN = 10;
 struct AvcGeometry {
   static constexpr unsigned MaxN = 16, ScratchCount = 4;
@@ -99,7 +101,7 @@ struct HevcGeometry {
   }
   bool configure(uint32_t w, uint32_t h, uint32_t depth) {
     *this = HevcGeometry{};
-    if (!w || !h || (w & 1) || (h & 1) || w > 3840 || h > 2176 || (depth != 8 && depth != 10)) return false;
+    if (!w || !h || (w & 1) || (h & 1) || w > kWideHevcWidth || h > kWideHevcCodedHeight || (depth != 8 && depth != 10)) return false;
     if (!pictureLayout(w, h, depth)) return false;
     const uint64_t pixels = align(w, 16) * align(h, 16);
     const uint64_t binPixels = pixels < 1280 * 736 ? 1280 * 736 : pixels;
@@ -154,7 +156,7 @@ struct Vp9Geometry {
   static constexpr uint32_t ceilDiv(uint32_t x, uint32_t n) { return (x + n - 1) / n; }
   bool configure(uint32_t w, uint32_t h, uint32_t depth) {
     *this = Vp9Geometry{};
-    if (!w || !h || (w & 1) || (h & 1) || w > 4096 || h > 2176 || (depth != 8 && depth != 10)) return false;
+    if (!w || !h || (w & 1) || (h & 1) || w > 7680 || h > 4352 || (depth != 8 && depth != 10)) return false;   // codec::kVp9WideWidth / kVp9WideCodedHeight
     HevcGeometry base;
     if (!base.pictureLayout(w, h, depth)) return false;
     stride = base.stride; scanlines = base.scanlines; uvOffset = base.uvOffset;
@@ -224,7 +226,7 @@ struct Av1Geometry {
   static constexpr uint32_t ceilDiv(uint32_t x, uint32_t n) { return (x + n - 1) / n; }
   bool configure(uint32_t w, uint32_t h, uint32_t depth) {
     *this = Av1Geometry{};
-    if (!w || !h || (w & 1) || (h & 1) || w > 4096 || h > 2176 || depth != 8) return false;
+    if (!w || !h || (w & 1) || (h & 1) || w > 7680 || h > 4352 || depth != 8) return false;   // codec::kAv1WideWidth / kAv1WideCodedHeight
     HevcGeometry base;
     if (!base.configure(w, h, depth)) return false;
     stride = base.stride; scanlines = base.scanlines; uvOffset = base.uvOffset;

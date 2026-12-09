@@ -126,11 +126,12 @@ void admission() {
     {Stream(1920, 1080, 41, 5, 5), false, false, "avc-native-envelope"},
     // 4K labelled with a 1080p level.
     {Stream(3840, 2160, 42, 4, 4), false, false, "avc-native-envelope"},
-    // Beyond the syntax: six references, 8K, 4112 wide, 2192 high.
+    // Beyond the syntax: six references. The 8K picture at a level whose MaxFS cannot hold it; beyond the envelope:
+    // 7688 wide, a display height above 4320.
     {Stream(3840, 2160, 51, 6, 6), false, false, "avcC-configuration"},
-    {Stream(7680, 4320, 52, 4, 4, 100, 0, 120, 1), false, false, "dimensions"},
-    {Stream(4112, 2160, 52, 4, 4), false, false, "dimensions"},
-    {Stream(4096, 2176, 52, 4, 4, 100, 2192), false, false, "dimensions"},
+    {Stream(7680, 4320, 52, 4, 4, 100, 0, 120, 1), false, false, "avc-native-envelope"},
+    {Stream(7688, 2160, 52, 4, 4), false, false, "dimensions"},
+    {Stream(4096, 4322, 52, 4, 4, 100, 4336), false, false, "dimensions"},
   };
   for (const auto &c : cases) {
     codec::Config cfg;
