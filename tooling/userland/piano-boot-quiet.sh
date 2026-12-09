@@ -80,12 +80,10 @@ com.apple.fairplayd
 '
 
 # Tier 2A: pure telemetry / periodic reporting bloat (system domain)
+# 2026-12-09 (the boot-quiet phase 2 REA, restore batch R1): the four one-shot calendar jobs
+# usbctelemetryd, csrutil.report, logkextloadsd and systemstats.daily left this list (R1_SYS).
 SYS_TELEMETRY='
 com.apple.SubmitDiagInfo
-com.apple.usbctelemetryd
-com.apple.csrutil.report
-com.apple.logkextloadsd
-com.apple.systemstats.daily
 com.apple.powerdatad
 '
 
@@ -106,11 +104,10 @@ com.apple.mediaanalysisd
 '
 
 # Tier 2A: pure telemetry / ad-attribution bloat (gui/<uid> domain)
+# 2026-12-09 (R1): the three one-shot calendar jobs pluginkit.pkreporter, appleseed.seedusaged
+# and loginwindow.LWWeeklyMessageTracer left this list (R1_GUI).
 GUI_TELEMETRY='
 com.apple.ap.adprivacyd
-com.apple.pluginkit.pkreporter
-com.apple.appleseed.seedusaged
-com.apple.loginwindow.LWWeeklyMessageTracer
 com.apple.parsec-fbf
 '
 
@@ -121,6 +118,7 @@ com.apple.parsec-fbf
 # control (WindowManagerControlsExtension) cannot serialize StageManagerToggleIntent and
 # dies in WidgetKit/ControlAction.swift:70 at every login. retire_stale() gives an
 # installed system its recorded state back.
+# com.apple.speech.speechdatainstallerd left this list on 2026-12-09 (R1_GUI): a weekly one-shot.
 GUI_BLOAT='
 com.apple.duetexpertd
 com.apple.amsengagementd
@@ -128,7 +126,6 @@ com.apple.tipsd
 com.apple.newsd
 com.apple.gamed
 com.apple.peopled
-com.apple.speech.speechdatainstallerd
 com.apple.assistantd
 com.apple.siriinferenced
 com.apple.siriknowledged
