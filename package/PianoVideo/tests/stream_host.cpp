@@ -71,6 +71,7 @@ struct Peer {
   bool rejectFallback=false, staleStageAck=false, dropStageAck=false, bundleFatal=false, capturedStage=false;
   uint32_t rejectFlags=kHfiFwSessionError;
   bool omitOptional=false;
+  std::vector<Words> pscTail;   // extra packets appended to the first PSC message
   unsigned decodeOrderProperties=0;
   bool watchdogOnStop=false,watchdogOnClose=false;
   bool autoEbd=true,autoDrainAck=true,autoDrainLast=true,dropStop=false,dropClose=false,lateClose=false;
@@ -92,7 +93,9 @@ struct Peer {
     if(!omitOptional){parts.push_back(packet(0x03000128,0,1,1,{pscPoc}));parts.push_back(packet(0x03000107,0,1,1,{pscProfile}));
       parts.push_back(packet(0x03000108,0,1,1,{pscLevel}));}
     if(pscTier)parts.push_back(packet(kHevcTier,0,1,9,{pscTier}));
-    parts.push_back(packet(0x03000155,0,1,1,{0x14000003}));reply(parts);
+    parts.push_back(packet(0x03000155,0,1,1,{0x14000003}));
+    for(const auto &x:pscTail)parts.push_back(x);
+    reply(parts);
   }
   void ebd(unsigned index,bool duplicate=false) {
     CHECK(index<inputs.size()&&!inputs[index].empty());
@@ -1024,6 +1027,38 @@ static void capacityTests() {
   CHECK(f.tx.ledger.inputsEmpty());f.peer.hw.clock+=5000001;CHECK(f.tx.pump()==kErrHfiTimeout);
   CHECK(f.peer.dma.arena==f.peer.arena.data());CHECK(f.tx.shutdown()==0);
 }
+static void payloadlessNotifyTests() {
+  // A payload-less (payload_info NONE) 32-byte notification is legal firmware traffic: Linux's property handler
+  // accepts NO_OUTPUT (0x0300016a) without reading a payload. It never fabricates a session error and never
+  // reaches a handler that reads p[8] (a 32-byte packet has no p[8]).
+  for(unsigned port:{1u,2u}){ // streaming: NO_OUTPUT beside and between pictures
+    Fixture f;f.start(0x300000001ull);
+    f.peer.reply({Peer::packet(0x0300016a,0,port,0)});
+    CHECK(f.tx.pump()==0&&f.tx.r.error==0);
+    f.peer.output(0x300000001ull,2);f.peer.reply({Peer::packet(0x0300016a,0,2,0)});
+    CHECK(f.tx.pump()==0&&f.tx.r.error==0&&f.tx.r.decoded==1&&f.tx.outputCount==1);
+    f.releaseAll();f.drain();f.close();
+    CHECK(f.tx.r.error==0&&f.peer.hw.log.find("V4 first-error")==std::string::npos);
+  }
+  { // during PSC: a payload-less packet whose type is an optional PSC id (POC) leaves psc.returned unchanged ...
+    Fixture f;f.peer.omitOptional=true;f.peer.pscTail={Peer::packet(0x03000128,0,1,0)};
+    f.start(0x300000002ull);
+    CHECK(f.tx.r.error==0&&!(f.tx.psc.returned&(1u<<6))&&f.tx.psc.poc==0);
+    f.peer.output(0x300000002ull,2);f.pump();f.releaseAll();f.drain();f.close();
+  }
+  { // ... and so does one carrying the resolution id, last in the message: the real value stays, no read past the packet
+    Fixture f;f.peer.pscTail={Peer::packet(0x03000103,0,1,0)};
+    f.start(0x300000003ull);
+    CHECK(f.tx.r.error==0&&f.tx.psc.resolution==0x014000f0u&&(f.tx.psc.returned&2));
+    f.peer.output(0x300000003ull,2);f.pump();f.releaseAll();f.drain();f.close();
+  }
+  { // a 32-byte packet that CLAIMS a payload is still a session failure (the parser refuses it before pass 2)
+    Fixture f;f.start(0x300000004ull);
+    f.peer.reply({Words{32,0x0300016a,0,1,2,0x1234,0,0}});
+    CHECK(f.tx.pump()==kErrHfi&&f.tx.r.error==kErrHfi);
+    f.tx.shutdown();
+  }
+}
 static void negativeTests(unsigned kind) {
   Fixture f;f.start(0x123456789ull);f.pump();
   switch(kind){
@@ -1217,7 +1252,7 @@ int main() {
   finishDispositionTests();
   admissionPublication();
   profileAbiTests();
-  ledgerTests();guestTests();ownerTests();leaseCloseTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();corruptInfoTests();aerialCorruptReturn();capacityTests();
+  ledgerTests();guestTests();ownerTests();leaseCloseTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();corruptInfoTests();aerialCorruptReturn();capacityTests();payloadlessNotifyTests();
   for(unsigned i=0;i<16;++i)negativeTests(i);
   staleRetiredTests();outputCleanupTests();completionExtentTest();timeoutTests(true);timeoutTests(false);cancelTests();idleTests();
   std::printf("V6 persistent host: %s (real HFI parser/ledger; scripted peer, never hardware evidence)\n",failures?"FAIL":"PASS");return failures?1:0;

@@ -165,6 +165,22 @@ static void negative(unsigned kind)
   if (kind == 5)
     CHECK(!s.r.closed && s.r.close != 0);
 }
+// A payload-less NO_OUTPUT (0x0300016a, 32 B, payload_info NONE) is legal firmware traffic (Linux's property handler
+// accepts it); it must not fabricate a session error, and STOP/CLOSE must still run to success.
+static void noOutputNotify()
+{
+  Peer p;
+  p.noOutputNotify = true;
+  Layout l;
+  CHECK(l.init());
+  SelfTest<Peer> s(p, l);
+  CHECK(s.run() == 0);
+  CHECK(!s.r.error && s.r.closed && !s.r.close);
+  CHECK(p.hw.log.find("V4 first-error") == std::string::npos);
+  CHECK(p.hw.log.find("V4 STOP port 1 success 1") != std::string::npos);
+  CHECK(p.hw.log.find("V4 CLOSE success 1") != std::string::npos);
+  CHECK(p.stops == 2 && p.closes == 1);
+}
 static void malformed()
 {
   Peer p;
@@ -837,6 +853,7 @@ int main()
     happy(n);
   for (unsigned i = 0; i < 17; ++i)
     negative(i);
+  noOutputNotify();
   malformed();
   std::printf("V4 host: %s (scripted firmware, never hardware evidence)\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;

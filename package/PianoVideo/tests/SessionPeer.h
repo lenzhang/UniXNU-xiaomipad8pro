@@ -100,6 +100,7 @@ struct Peer {
   bool hevc = false, everyRaw = false;   // everyRaw: an FBD for each queued RAW (direct output queues one at a time)
   bool vp9 = false;
   bool av1 = false, drc = false;   // drc marks Resume after a midstream SETTINGS_CHANGE
+  bool noOutputNotify = false;   // answer the bitstream commit with a payload-less 32-byte NO_OUTPUT (0x0300016a) beside the echo
   bool deferFbd = false;   // hold the FBD replies for IrqModel's scheduled completion (K11 #32)
   uint32_t depth = 8, firmwareMinimum = 4, hevcPicture = 1;
   uint32_t vp9Level = 3, av1Level = 0, av1CropBottom = 16, filmGrain = 0, superBlock = 0, drcResumes = 0;
@@ -247,7 +248,10 @@ struct Peer {
         ++inputCount;
         b[7] = 0;
         b[8] = b[9] = 0; // input completion metadata is not an echoed-timestamp contract; RAW is correlated strictly
-        reply({packet(type, 0, 1, 5, b)});
+        if (noOutputNotify)
+          reply({packet(type, 0, 1, 5, b), packet(0x0300016a, 0, 1, 0)});
+        else
+          reply({packet(type, 0, 1, 5, b)});
         if (!dropPsc && av1)
           // AV1 reports TIER and SIGNAL_COLOR_INFO with its volatile caps.
           reply({packet(0x0100000c,0,1,0),packet(0x03000103,0,1,1,{(ag.width<<16)|ag.height}),
