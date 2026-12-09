@@ -1,5 +1,5 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index e9c6300..c68b5f1 100644
+index 4f7af63..1625c08 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -16,6 +16,7 @@
@@ -10,7 +10,7 @@ index e9c6300..c68b5f1 100644
  #include "PrelinkXml.h"
  #include "BootVideo.h"
  #include "PackedRamdisk.h"
-@@ -1100,6 +1101,8 @@ Boot (
+@@ -1135,6 +1136,8 @@ Boot (
        goto Fail;
      }
    }
@@ -19,8 +19,8 @@ index e9c6300..c68b5f1 100644
    Length = StrSize (Request->KernelPath);
    TreePath = AllocatePool (Length + 11 * sizeof (CHAR16));
    if (TreePath == NULL) { Status = EFI_OUT_OF_RESOURCES; goto Fail; }
-@@ -1124,6 +1127,8 @@ Boot (
-   }
+@@ -1162,6 +1165,8 @@ Boot (
+   if (Memory.Held < MEMORY_ADT_HELD_NONE) { ZeroMem (Tree + Memory.Held, MEMORY_PLAN_HELD_BYTES); }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
 +  PianoGhWdtPing ();   // stage: the boot plan is read from the ADT
@@ -28,7 +28,7 @@ index e9c6300..c68b5f1 100644
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
    if (Request->Ramdisk != NULL) {
      if ((RamdiskOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + RamdiskOffset) != 0) ||
-@@ -1216,6 +1221,8 @@ Boot (
+@@ -1254,6 +1259,8 @@ Boot (
      Status = AllocateWindowLegacy (&Kernel, &WindowSize, &Address);
      if (EFI_ERROR (Status)) { goto Fail; }
    }
@@ -37,7 +37,7 @@ index e9c6300..c68b5f1 100644
    ArgsAddress = ALIGN_VALUE (Address + Kernel.End - VirtualBase, SIZE_16KB);
    TreeAddress = ArgsAddress + EFI_PAGE_SIZE;
    RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, EFI_PAGE_SIZE);
-@@ -1233,6 +1240,8 @@ Boot (
+@@ -1271,6 +1278,8 @@ Boot (
      CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - VirtualBase),
               (UINT8 *)Image + Kernel.Segments[Index].FileOffset, (UINTN)Kernel.Segments[Index].FileSize);
    }
@@ -46,7 +46,7 @@ index e9c6300..c68b5f1 100644
    Args = (DARWIN_BOOT_ARGS *)(UINTN)ArgsAddress;
    Args->Revision = 2;
    Args->Version = 2;
-@@ -1252,6 +1261,8 @@ Boot (
+@@ -1290,6 +1299,8 @@ Boot (
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RamdiskOffset), RamdiskAddress);
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RamdiskOffset + 8), KeepPacked ? Request->RamdiskSize : RamdiskBytes);
    }
@@ -55,7 +55,7 @@ index e9c6300..c68b5f1 100644
    if (TrustCaches != NULL) {
      CopyMem ((VOID *)(UINTN)TrustCacheAddress, TrustCaches, TrustCacheSize);
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + TrustCacheOffset), TrustCacheAddress);
-@@ -1270,6 +1281,8 @@ Boot (
+@@ -1308,6 +1319,8 @@ Boot (
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + PolicyOffset + 8), PolicySize);
      FreePool (Policies); Policies = NULL;
    }
@@ -64,7 +64,7 @@ index e9c6300..c68b5f1 100644
    FreePool (Image); Image = NULL;
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
-@@ -1349,6 +1362,14 @@ Boot (
+@@ -1398,6 +1411,14 @@ Boot (
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
    DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
    DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
@@ -79,7 +79,7 @@ index e9c6300..c68b5f1 100644
    for (Attempt = 0; Attempt < 3; Attempt++) {
      MapSize = Capacity;
      Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
-@@ -1358,6 +1379,7 @@ Boot (
+@@ -1407,6 +1428,7 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
