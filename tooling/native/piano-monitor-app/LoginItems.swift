@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 import ServiceManagement
+import os
 
 enum LoginItems {
   static let commands = ["--run-agent", "--configure-login-items", "--revert-login-items", "--verify-login-items", "--login-status"]
@@ -41,8 +42,24 @@ enum LoginItems {
     let desired = Set(arguments)
     guard desired.isSubset(of: available) else { throw Failure("unknown login item") }
     func service(_ name: String) -> SMAppService { name == main ? .mainApp : .agent(plistName: name) }
+    let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "PianoMonitor", category: "LoginItems")
+    func status(_ name: String) -> SMAppService.Status {
+      let value = service(name).status
+      log.log("status \(name, privacy: .public): \(value.rawValue, privacy: .public)")
+      return value
+    }
+    func register(_ name: String) throws {
+      do {
+        try service(name).register()
+        log.log("register \(name, privacy: .public): ok")
+      } catch {
+        let nsError = error as NSError
+        log.error("register \(name, privacy: .public): error \(nsError.domain, privacy: .public) \(nsError.code, privacy: .public)")
+        throw error
+      }
+    }
     if command == "--login-status" {
-      for name in available.sorted() { print("\(name) status=\(service(name).status.rawValue)") }
+      for name in available.sorted() { print("\(name) status=\(status(name).rawValue)") }
       return
     }
     let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -53,20 +70,20 @@ enum LoginItems {
       let receipt = try PropertyListDecoder().decode(Receipt.self, from: Data(contentsOf: url))
       guard receipt.configured == desired else { throw Failure("installed login-item profile differs") }
       for name in desired {
-        let status = service(name).status
+        let current = status(name)
         // The in-app toggle unregisters mainApp. A system-settings opt-out of a
         // bundled agent is represented by requiresApproval.
-        guard status == .enabled || status == .requiresApproval || (name == main && status == .notRegistered) else {
-          throw Failure("\(name) registration status \(status.rawValue)")
+        guard current == .enabled || current == .requiresApproval || (name == main && current == .notRegistered) else {
+          throw Failure("\(name) registration status \(current.rawValue)")
         }
       }
       return
     }
     guard command != "--revert-login-items" || desired.isEmpty else { throw Failure("unexpected revert arguments") }
     try configure(desired, receiptURL: url, removing: command == "--revert-login-items",
-                  status: { service($0).status }, register: { try service($0).register() },
+                  status: status, register: register,
                   unregister: { try service($0).unregister() })
-    if desired.contains(main) && SMAppService.mainApp.status == .enabled { print("main-enabled") }
+    if desired.contains(main) && status(main) == .enabled { print("main-enabled") }
   }
 
   static func configure(_ desired: Set<String>, receiptURL url: URL, removing: Bool,
