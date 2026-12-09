@@ -11,6 +11,7 @@ An existing legacy build can still be selected explicitly. [Deprecated overrides
 | Result | git tree `544f9468b660aabbc73ee24638adabd14c274671` (recorded for the original reconstruction) |
 | 0001 | build entry points (`build-k27-piano.sh`, `build-metal-plugin-piano.sh`, `scripts/piano-frontend-patch.py`), `k27/kc-build27-piano.py`, `k27/build-native-display-piano.sh`, the KC keep list, overlay edits (DroidVMDisplay, NativeAdrenoMetalPlugin), `overlay-piano/`, droidvm-audio 0004, droidvm-video 0013-0017, `patches/xnu-12377` 0050-0052 |
 | 0002 | the native variant (`K27_VARIANT=native`, `XNU_VM_GUEST=0`), `patches/xnu-12377` 0053-0054 (the same diffs as `patches/k27/0053-0054`) |
+| 0003 | the link address of k27 0142 (`build-k27-piano.sh` ARM64_LINK_ADDR/PLKSEG, `k27/segaddrs.sh` KB = 0xffffffe001004000): a repository change, not the maintainer's checkout; for an explicit legacy build only |
 
 ## Provenance
 

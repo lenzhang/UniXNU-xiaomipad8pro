@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Wed, 9 Dec 2026 21:30:00 +0800
+Subject: [PATCH 1/1] k27 0142: relink the static kernel at the bottom of the
+ kernel window
+
+The 23.1 GB pad2 memKC-L0 boot panicked in kmem_range_init (vm_kern.c:3274,
+"hole 0x216768000 < size 0x55555554e41cc000"): the kernel linked at -64 GiB
+(ARM64_LINK_ADDR 0xfffffff007004000, a CTRR-era habit on a build without
+KTRR/CTRR) put the static region and the DRAM aperture (inside the kernel map,
+!ARM_LARGE_MEMORY) above the low globals, so the one free kmem hole was what
+the aperture left of [-64 GiB, VREGION1): ~18.3 GiB at 23.1 GB of RAM against
+~23.6 GiB of claims; free_size = hole - claims is unsigned and wrapped
+(REA-kmem-range-23g.md; tooling/k27/kmem-window-check.c reproduces the claim
+bit for bit).
+
+The kernel now links at VM_MIN_KERNEL_ADDRESS + 16 MiB + 0x4000
+(0xffffffe001004000: the same offset inside its 2 MiB block as before, so the
+loader's L0 VirtualBase is VM_MIN + 16 MiB exactly and the memory plan's
+kernel offset is unchanged). The kernel image, the aperture and the aperture of
+the memory outside the span (0131) all lie below LOW_GLOBAL_BASE_ADDRESS; the
+kmem hole is [LOW_GLOBAL_BASE_ADDRESS + 8 MiB, VREGION1_START), ~47 GiB,
+whatever the RAM (+23.4 GiB free at 23.1 GB, both slides). The heap still
+starts at KERNEL_PMAP_HEAP_RANGE_START = LOW_GLOBAL_BASE_ADDRESS, so the packed
+pointer bases (zones, compressor slots) are unchanged and nothing is ever
+handed out below -64 GiB. The KASLR slide math (slide = mach header -
+VM_KERNEL_LINK_ADDRESS) is untouched.
+
+- makedefs/MakeInc.def: the small memory config's ARM64_LINK_ADDR
+  0xffffffe001004000 and ARM64_PLKSEG_ADDR 0xffffffe000004000 (the old
+  LINK - 0x3000000 would fall below VM_MIN_KERNEL_ADDRESS; PLKSEG is not
+  passed to the linker when XNU_KC_SEGADDRS lays the collection out).
+- osfmk/arm/pmap/pmap.c pmap_virtual_region (non-CTRR, !ARM_LARGE_MEMORY):
+  region 3 was [VM_MIN, LOW_GLOBAL_BASE), which now contains region 0 (kernel
+  image + aperture) and kmem_init cannot enter overlapping permanent entries:
+  region 3 is the part above region 0, region 4 the part below, each when not
+  empty. With region 0 above the low globals (the -64 GiB link) region 3 is
+  [VM_MIN, LOW_GLOBAL_BASE) as before.
+- osfmk/arm64/arm_vm_init.c:
+  - the outside aperture goes 4 GiB above the static region's last L1 entry
+    when the kernel lies below the low globals (0131 put it 4 GiB below
+    gVirtBase and panicked "no addresses below the static region" there);
+  - panic "arm_vm_init: kernel image and physical aperture reach ..., above
+    the kernel heap base" when the static region, the early dynamic VA and the
+    outside aperture would reach LOW_GLOBAL_BASE_ADDRESS (a ~59 GiB aperture);
+  - the low globals' L1 entry gets its L2 page before the low globals are
+    mapped: start.s filled it only because the kernel shared it (init_ptpages,
+    a no-op with the -64 GiB link).
+
+Every change keys on the layout (gVirtBase vs LOW_GLOBAL_BASE_ADDRESS), so a
+kernel linked at -64 GiB behaves as before.
+---
+ makedefs/MakeInc.def      | 10 +++++++--
+ osfmk/arm/pmap/pmap.c     | 43 +++++++++++++++++++++++++++++++++----
+ osfmk/arm64/arm_vm_init.c | 45 ++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 91 insertions(+), 7 deletions(-)
+
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index c3969ff..21cfcf0 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -436,9 +436,13 @@ CFLAGS_X86_64	= -Dx86_64 -DX86_64 -D__X86_64__ -DLP64 \
+ CFLAGS_X86_64H = $(CFLAGS_X86_64)
+ 
+ # By default, all ARM64 targets use the small memory config
++# piano (k27 0142): the small memory config without KTRR/CTRR links the kernel at the bottom of the kernel window
++# (VM_MIN_KERNEL_ADDRESS + 16 MiB, 0x4000 into its 2 MiB block as before), not at -64 GiB: the kernel image and the
++# DRAM aperture then lie below the low globals and the whole window above them is the kernel map's (kmem_range_init
++# panicked at 23 GB of RAM with the -64 GiB link). PLKSEG (only used without XNU_KC_SEGADDRS) keeps the first page.
+ ARM64_LARGE_MEMORY = 0
+-ARM64_PLKSEG_ADDR  = 0xfffffff004004000
+-ARM64_LINK_ADDR    = 0xfffffff007004000
++ARM64_PLKSEG_ADDR  = 0xffffffe000004000
++ARM64_LINK_ADDR    = 0xffffffe001004000
+ 
+ # Use ARM_LARGE_MEMORY config for all MacOSX targets.
+ ifneq ($(filter $(PLATFORM),MacOSX),)
+@@ -1033,6 +1037,8 @@ LDFLAGS_KERNEL_PROFILEX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
+ # 0xfffffff004000000 (16KB range to reserve the first available page)
+ # 0xfffffff004004000 (48MB range for kexts)
+ # 0xfffffff007004000 (Start of xnu proper).
++# piano (k27 0142), small memory config: 0xffffffe000000000 (VM_MIN_KERNEL_ADDRESS), 0xffffffe000004000 (kexts without
++# XNU_KC_SEGADDRS), 0xffffffe001004000 (xnu proper); 0xfffffff000000000 (low globals) and above is the kernel map's.
+ LDFLAGS_KERNEL_GENARM64 = \
+ 	-Wl,-pie \
+ 	-Wl,-static \
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index f2e942e..f47ee73 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2781,13 +2781,48 @@ pmap_virtual_region(
+ 		ret = TRUE;
+ 	}
+ 
+-	if (region_select == 3) {
++	if (region_select >= 3) {
+ 		/* In this config, we allow the bootstrap mappings to occupy the same
+ 		 * page table pages as the heap.
++		 *
++		 * piano (k27 0142): everything below the low globals is reserved and never handed out: the heap starts
++		 * above them (KERNEL_PMAP_HEAP_RANGE_START), so the packed pointers based there hold. With the kernel
++		 * linked at -64 GiB that is one region, [VM_MIN_KERNEL_ADDRESS, LOW_GLOBAL_BASE_ADDRESS). Linked at the
++		 * bottom of the window, region 0 (the kernel image and the physical aperture) lies inside it, and kmem_init
++		 * cannot enter two overlapping permanent entries: region 3 is what lies above region 0, region 4 what lies
++		 * below it, each only when it is not empty.
+ 		 */
+-		*startp = VM_MIN_KERNEL_ADDRESS;
+-		*size = LOW_GLOBAL_BASE_ADDRESS - *startp;
+-		ret = TRUE;
++		vm_map_offset_t r0_start = 0, ranges[2][2];
++		vm_map_size_t r0_size = 0;
++		unsigned int count = 0;
++
++		if (!TEST_PAGE_SIZE_4K) {
++			r0_start = gVirtBase & 0xFFFFFFFFFE000000;
++			r0_size = ((virtual_space_start - r0_start) + ~0xFFFFFFFFFE000000) & 0xFFFFFFFFFE000000;
++		} else {
++			r0_start = gVirtBase & 0xFFFFFFFFFF800000;
++			r0_size = ((virtual_space_start - r0_start) + ~0xFFFFFFFFFF800000) & 0xFFFFFFFFFF800000;
++		}
++		const vm_map_offset_t r0_end = r0_start + r0_size;
++
++		if (r0_start >= LOW_GLOBAL_BASE_ADDRESS || r0_end <= VM_MIN_KERNEL_ADDRESS) {
++			ranges[count][0] = VM_MIN_KERNEL_ADDRESS;
++			ranges[count++][1] = LOW_GLOBAL_BASE_ADDRESS;
++		} else {
++			if (r0_end < LOW_GLOBAL_BASE_ADDRESS) {
++				ranges[count][0] = r0_end;
++				ranges[count++][1] = LOW_GLOBAL_BASE_ADDRESS;
++			}
++			if (r0_start > VM_MIN_KERNEL_ADDRESS) {
++				ranges[count][0] = VM_MIN_KERNEL_ADDRESS;
++				ranges[count++][1] = r0_start;
++			}
++		}
++		if (region_select - 3 < count) {
++			*startp = ranges[region_select - 3][0];
++			*size = ranges[region_select - 3][1] - *startp;
++			ret = TRUE;
++		}
+ 	}
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index c4994f3..98ca0f4 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -407,6 +407,12 @@ SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_outside_va;
+ SECURITY_READ_ONLY_LATE(vm_map_address_t)               arm_vm_outside_va_end;
+ SECURITY_READ_ONLY_LATE(static arm_vm_excluded_range_t) arm_vm_outside_table[ARM_VM_OUTSIDE_RANGES];
+ SECURITY_READ_ONLY_LATE(static unsigned int)            arm_vm_outside_count;
++/*
++ * k27 0142: with the kernel linked at the bottom of the window, the dynamic addresses the boot takes before the kernel
++ * map exists (from dynamic_memory_begin: the L3 tables of the early mappings, the frame buffer, I/O) and the aperture
++ * of the memory outside the span lie above the static region, this far past its last L1 entry, under the low globals.
++ */
++#define ARM_VM_EARLY_DYNAMIC_VA ((vm_map_address_t)4 << 30)
+ 
+ /*
+  * Bounds of the kernelcache; used for accounting.
+@@ -2244,7 +2250,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+ 	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
+ 	arm_vm_outside_init();
+-	if (arm_vm_outside_end != 0) {
++	if (arm_vm_outside_end != 0 && gVirtBase < LOW_GLOBAL_BASE_ADDRESS) {
++		/*
++		 * The kernel linked at the bottom of the window (k27 0142): nothing lies below the static region. The
++		 * aperture's addresses for the memory outside the span go above it instead, ARM_VM_EARLY_DYNAMIC_VA past the
++		 * static region's last L1 entry (the dynamic addresses the boot takes before the kernel map exists stay
++		 * below), still under the low globals: the kernel map reserves all of it (pmap_virtual_region 3).
++		 */
++		const vm_map_size_t length = arm_vm_outside_end - arm_vm_outside_base;
++
++		arm_vm_outside_va = ROUND_L1(MAX(static_memory_end, physmap_end)) + ARM_VM_EARLY_DYNAMIC_VA;
++		arm_vm_outside_va_end = arm_vm_outside_va + length;
++	} else if (arm_vm_outside_end != 0) {
+ 		/*
+ 		 * The aperture's addresses for the memory outside the span: below the static region, 4 GiB and the
+ 		 * span's own length (to a whole L1 entry) under it, far above the low globals' alias at the bottom.
+@@ -2258,6 +2275,23 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 			panic("%s: no addresses below the static region for the memory outside the span", __func__);
+ 		}
+ 	}
++	if (gVirtBase < LOW_GLOBAL_BASE_ADDRESS) {
++		/*
++		 * k27 0142: the kernel image, the DRAM aperture and the memory outside the span all lie below the low globals,
++		 * so that the kernel map's free window (kmem_range_init) is [LOW_GLOBAL_BASE_ADDRESS + 8 MiB, VREGION1) whatever
++		 * the RAM. A unit whose aperture reaches the heap's base would otherwise fail later in kmem_init or hand out
++		 * heap addresses that the packed pointers (KERNEL_PMAP_HEAP_RANGE_START) cannot express: stop here, plainly.
++		 */
++		const vm_map_address_t top = (arm_vm_outside_end != 0) ? arm_vm_outside_va_end :
++		    ROUND_L1(MAX(static_memory_end, physmap_end)) + ARM_VM_EARLY_DYNAMIC_VA;
++
++		if (top > LOW_GLOBAL_BASE_ADDRESS || top < static_memory_end) {
++			panic("arm_vm_init: kernel image and physical aperture reach 0x%llx, above the kernel heap base 0x%llx "
++			    "(gVirtBase 0x%llx, mem_size 0x%llx, outside 0x%llx)", (unsigned long long)top,
++			    (unsigned long long)LOW_GLOBAL_BASE_ADDRESS, (unsigned long long)gVirtBase, (unsigned long long)mem_size,
++			    (unsigned long long)(arm_vm_outside_end - arm_vm_outside_base));
++		}
++	}
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+@@ -2508,6 +2542,15 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 *     LOW_GLOBAL_BASE_ADDRESS + 2MB
+ 	 */
+ 	va_l1 = va_l2 = LOW_GLOBAL_BASE_ADDRESS;
++#if !defined(ARM_LARGE_MEMORY)
++	/*
++	 * k27 0142: the kernel linked at the bottom of the window no longer shares the low globals' L1 entry, so start.s
++	 * left it empty. Give it its L2 page here, as the dynamic range's init_ptpages below would (a no-op when the
++	 * kernel's bootstrap mapping already covers it).
++	 */
++	init_ptpages(cpu_tte, LOW_GLOBAL_BASE_ADDRESS, LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L1_SIZE, TRUE,
++	    ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++#endif
+ 	cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(va_l1, TCR_EL1_BOOT);
+ 	cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+ 	ptpage_vaddr = alloc_ptpage(TRUE);

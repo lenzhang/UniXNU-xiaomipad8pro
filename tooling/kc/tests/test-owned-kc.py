@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 
 from fileset_kc import Kernelcache, load_commands
-from kc_layout import BASE, PAGE, prelink_info
+from kc_layout import BASE, LEGACY_LINK_BASE, LINK_BASE, PAGE, prelink_info
 from kc_native import LinkError
 from ptrauth_disc import discriminator, siphash24
 
@@ -29,10 +29,15 @@ STOCK = 0xfffffe0007004000
 AMFI = 'com.apple.driver.AppleMobileFileIntegrity'
 KERNEL = 'com.apple.kernel'
 IMPORT, SHIFT, REPLACEMENT = '_fixture_import', '_PAGE_SHIFT_CONST', '_k27_amfi_page_shift'
+# kc-build.py links the collection at the base of the kernel it is given (its __TEXT less a page): a kernel linked at the
+# -64 GiB base of before k27 0142 still gives the collections of before, byte for byte; one at LINK_BASE gives these.
 EXPECTED_SHA256 = {
-    ('first-fit', '0'): '60924c781a8c50e7a1163a5a52060c06608298f588ea77d073ea47ff596b39c3',
-    ('best-fit', '0'): 'd96bf10a1751f3e08477ece5c49ba1c8d4243441b157b9519337c8698d1556df',
-    ('best-fit', '1'): '5c4a56930c3afe97dd4c91b922ddf903826a4327192bc664a702d0c05e6457cd',
+    (LEGACY_LINK_BASE, 'first-fit', '0'): '60924c781a8c50e7a1163a5a52060c06608298f588ea77d073ea47ff596b39c3',
+    (LEGACY_LINK_BASE, 'best-fit', '0'): 'd96bf10a1751f3e08477ece5c49ba1c8d4243441b157b9519337c8698d1556df',
+    (LEGACY_LINK_BASE, 'best-fit', '1'): '5c4a56930c3afe97dd4c91b922ddf903826a4327192bc664a702d0c05e6457cd',
+    (LINK_BASE, 'first-fit', '0'): 'c7048928bd6df71377dbac56db3432978e9c3de528e228cd166c4f1c11da2139',
+    (LINK_BASE, 'best-fit', '0'): '6271308f07e471065ab8de3ac80d49ebfd27fa89e0aac809423ae067faa41cd5',
+    (LINK_BASE, 'best-fit', '1'): '5ded1f0c13fdb1fbf9d52e497b495e323cef15a822b6c4f9210a6dadb200c9ac',
 }
 
 
@@ -116,7 +121,7 @@ def collection(two_pages=False, overlap=False):
     return data
 
 
-def replacement_kernel(text=(0xe0000, PAGE)):
+def replacement_kernel(text=(0xe0000, PAGE), base=BASE):
     data = bytearray(0x40000)
     layout = [
         ('__TEXT', 0x4000, PAGE), ('__DATA_CONST', 0x40000, PAGE), ('__LASTDATA_CONST', 0x54000, PAGE),
@@ -127,10 +132,10 @@ def replacement_kernel(text=(0xe0000, PAGE)):
     commands = []
     for i, (name, start, size) in enumerate(layout):
         fileoff = i * PAGE
-        sections = [('__thread_starts', BASE + start + 0x800, 8, 0x800)] if name == '__TEXT' else []
-        commands.append(segment(BASE + start, name, size, sections, fileoff))
+        sections = [('__thread_starts', base + start + 0x800, 8, 0x800)] if name == '__TEXT' else []
+        commands.append(segment(base + start, name, size, sections, fileoff))
     commands.append(symbols(data, 0x3c000, [
-        (IMPORT, 0xf, 1, BASE + 0xe0000), (SHIFT, 0xf, 1, BASE + 0x40100), (REPLACEMENT, 0xf, 1, BASE + 0x40108),
+        (IMPORT, 0xf, 1, base + 0xe0000), (SHIFT, 0xf, 1, base + 0x40100), (REPLACEMENT, 0xf, 1, base + 0x40108),
     ]))
     put(data, 0, header(2, commands))
     put(data, 0x800, pack('<2I', 0, 0xffffffff))
@@ -216,12 +221,30 @@ class OwnedKCTests(unittest.TestCase):
             result = self.run_tool('kc_layout.py', self.base, self.kernel, '--check-linked')
             self.assertEqual(result.returncode == 0, fits, result.stdout + result.stderr)
             self.assertEqual('overlap __TEXT_EXEC / __KLD' in result.stdout, not fits, result.stdout)
+        # --check-linked reads the base from the kernel: the same layout linked at the -64 GiB base checks the same.
+        self.kernel.write_bytes(replacement_kernel(text=(0xb0000, 0x18000), base=LEGACY_LINK_BASE))
+        result = self.run_tool('kc_layout.py', self.base, self.kernel, '--check-linked')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # --write plans at LINK_BASE unless --base names another.
+        result = self.run_tool('kc_layout.py', self.base, self.kernel, '--write', shell, '--base', hex(LEGACY_LINK_BASE))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f'-Wl,-segaddr,__TEXT,{LEGACY_LINK_BASE + PAGE:#x}', subprocess.check_output(['bash', shell], text=True))
+
+    def test_the_link_base_is_the_build_s(self):
+        import kc_fixture
+        self.assertEqual(BASE, LINK_BASE)
+        self.assertEqual(kc_fixture.BASE, LINK_BASE)
+        repo = HERE.parents[1]
+        self.assertIn(f'ARM64_LINK_ADDR={LINK_BASE:#x} ', (repo / 'tooling/kernel/native-make.sh').read_text())
+        self.assertIn(f'base={LINK_BASE:#x} ', (repo / 'tooling/kernel/vma2-segaddrs.sh').read_text())
+        self.assertNotIn(f'{LEGACY_LINK_BASE:#x}', (repo / 'tooling/kernel/native-make.sh').read_text())
 
     def test_xml_fixups_imports_and_native_placement(self):
         for two_pages in (False, True):
             self.base.write_bytes(collection(two_pages))
-            for mode, const in EXPECTED_SHA256:
-                with self.subTest(two_pages=two_pages, mode=mode, const=const):
+            for base, mode, const in EXPECTED_SHA256:
+                self.kernel.write_bytes(replacement_kernel(base=base))
+                with self.subTest(two_pages=two_pages, base=hex(base), mode=mode, const=const):
                     output = self.root / 'owned.bin'
                     result = self.run_tool('kc-build.py', self.base, self.kernel, output, '--keep', AMFI, '--native',
                                            *self.descriptors, KC_NATIVE_PLACEMENT=mode, KC_NATIVE_CONST_TO_TEXT=const)
@@ -229,8 +252,10 @@ class OwnedKCTests(unittest.TestCase):
                     checked = self.run_tool('check-kc-output.py', output, *self.descriptors)
                     self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
                     data = output.read_bytes()
-                    self.assertEqual(hashlib.sha256(data).hexdigest(), EXPECTED_SHA256[mode, const])
+                    self.assertEqual(hashlib.sha256(data).hexdigest(), EXPECTED_SHA256[base, mode, const])
                     kc = Kernelcache(data)
+                    self.assertEqual(kc.base, base)
+                    self.assertIn(f'base {base:#x}', result.stdout)
                     rows = {row['CFBundleIdentifier']: row for row in prelink_info(kc)['_PrelinkInfoDictionary']}
                     meta = next(seg for seg in kc.segments if seg['name'] == '__PRELINK_INFO')
                     self.assertTrue(kc.section_data(meta['sections'][0]).startswith(b'<?xml '))
@@ -238,14 +263,14 @@ class OwnedKCTests(unittest.TestCase):
                     self.assertNotIn('_PrelinkExecutableLoadAddr', rows['com.unixnu.driver.Codeless'])
                     self.assertNotIn('__DATA_SPTM', {seg['name'] for seg in kc.segments})
                     chains = {site: (target, auth, diversity) for site, _, target, auth, diversity, *_ in kc.chained_sites()}
-                    self.assertEqual(chains[BASE + 0x58000], (BASE + 0x40108, True, 0x1234))
+                    self.assertEqual(chains[base + 0x58000], (base + 0x40108, True, 0x1234))
                     for name in ('Small', 'Large'):
                         macho = kc.macho(f'com.unixnu.driver.{name}')
                         segs = {seg['name']: seg for seg in macho['segments']}
                         expected = '__TEXT' if const == '1' else '__DATA_CONST'
                         self.assertIn('__const', {sec['name'] for sec in segs[expected]['sections']})
                         data_address = segs['__DATA']['va']
-                        self.assertEqual(chains[data_address + 0xd0], (BASE + 0xe0000, False, 0))
+                        self.assertEqual(chains[data_address + 0xd0], (base + 0xe0000, False, 0))
                         self.assertEqual(chains[data_address + 180], (segs['__TEXT_EXEC']['va'], True, 0xe4fe))
 
     def test_kext_uuid_tracks_log_string_changes(self):

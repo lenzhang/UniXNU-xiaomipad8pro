@@ -6,7 +6,8 @@ from collections import defaultdict
 from struct import pack, pack_into, unpack_from
 
 from fileset_kc import MACH_HEADER, SECTION, SEGMENT, SYMBOL, load_commands
-from kc_layout import BASE, PAGE
+import kc_layout
+from kc_layout import PAGE
 from kc_native import ZERO_FILL, align
 
 LC_SEGMENT_64 = 0x19
@@ -35,10 +36,10 @@ def put_chains(image, top, sites):
     per_segment = defaultdict(dict)
     targets = dict((va, (target, auth, diversity, addr_div, key)) for va, target, auth, diversity, addr_div, key in sites)
     for va, fields in targets.items():
-        target = fields[0] - BASE
+        target = fields[0] - kc_layout.BASE
         if not 0 <= target < 1 << 30:
             raise ValueError(f'pointer at {va:#x} targets {fields[0]:#x}, outside the 1 GiB collection window')
-        offset = va - BASE
+        offset = va - kc_layout.BASE
         for name in ('__DATA_CONST', '__DATA'):
             start, size = top[name]
             if start <= offset < start + size:
@@ -85,15 +86,15 @@ def put_chains(image, top, sites):
 
 def fileset_entry(identifier, va):
     size = align(33 + len(identifier.encode()), 8)
-    return pack('<IIQQII', LC_FILESET_ENTRY, size, va, va - BASE, 32, 0) + identifier.encode().ljust(size - 32, b'\0')
+    return pack('<IIQQII', LC_FILESET_ENTRY, size, va, va - kc_layout.BASE, 32, 0) + identifier.encode().ljust(size - 32, b'\0')
 
 
 def set_extent(data, command, start, end):
-    pack_into('<4Q', data, command + 24, BASE + start, end - start, start, end - start)
+    pack_into('<4Q', data, command + 24, kc_layout.BASE + start, end - start, start, end - start)
 
 
 def move_kept_entry(image, kc, entry, shared, end, kmod):
-    shift = BASE - kc.base
+    shift = kc_layout.BASE - kc.base
     for cmd, pos, _ in load_commands(kc.data, entry['header_at']):
         if cmd == LC_SEGMENT_64:
             va, = unpack_from('<Q', kc.data, pos + 24)
@@ -132,13 +133,13 @@ def kernel_header(kernel, segments, shared, end, symtab):
             else:
                 seg = segments[name]
                 va = seg['va']
-                pack_into('<4Q', raw, 24, va, seg['size'], va - BASE, seg['size'])
+                pack_into('<4Q', raw, 24, va, seg['size'], va - kc_layout.BASE, seg['size'])
                 for sec in seg['sections']:
                     sect = sec['command_offset']
                     at = sect - pos
                     fields = SECTION.unpack_from(kernel, sect)
                     address = sec['va']
-                    fileoff = 0 if fields[8] & 0xff in ZERO_FILL else address - BASE
+                    fileoff = 0 if fields[8] & 0xff in ZERO_FILL else address - kc_layout.BASE
                     pack_into('<Q', raw, at + 32, address)
                     pack_into('<I', raw, at + 48, fileoff)
                     pack_into('<2I', raw, at + 56, 0, 0)
@@ -159,12 +160,12 @@ def native_header(segments, uuid, shared, end):
         va, size = seg['va'], len(seg['data'])
         sections = bytearray()
         for section, address, length, flags in seg['sections']:
-            offset = 0 if flags & 0xff in ZERO_FILL else address - BASE
+            offset = 0 if flags & 0xff in ZERO_FILL else address - kc_layout.BASE
             sections += SECTION.pack(section.encode(), name.encode(), address, length, offset, 4, 0, 0, flags, 0, 0, 0)
         commands.append(SEGMENT.pack(LC_SEGMENT_64, SEGMENT.size + len(sections), name.encode(),
-                                     va, size, va - BASE, size, prot, prot, len(seg['sections']), 0) + sections)
+                                     va, size, va - kc_layout.BASE, size, prot, prot, len(seg['sections']), 0) + sections)
     commands.extend((
-        SEGMENT.pack(LC_SEGMENT_64, SEGMENT.size, b'__LINKEDIT', BASE + shared, end - shared,
+        SEGMENT.pack(LC_SEGMENT_64, SEGMENT.size, b'__LINKEDIT', kc_layout.BASE + shared, end - shared,
                      shared, end - shared, 1, 1, 0, 0),
         pack('<6I', LC_SYMTAB, 24, shared, 0, shared, 0),
         pack('<II16s', 0x1b, 24, uuid),
@@ -200,7 +201,7 @@ def collection_header(kc, top, entries, natives, thread, fixups, occupied):
             for sec in source['sections']:
                 at = sec['command_offset'] - pos
                 length = top[name][1] if name == '__PRELINK_INFO' else sec['size']
-                pack_into('<QQ', raw, at + 32, BASE + sec['va'] - kc.base, length)
+                pack_into('<QQ', raw, at + 32, kc_layout.BASE + sec['va'] - kc.base, length)
         elif cmd == LC_UNIXTHREAD:
             if thread is None:
                 raise ValueError('linked kernel has no LC_UNIXTHREAD')

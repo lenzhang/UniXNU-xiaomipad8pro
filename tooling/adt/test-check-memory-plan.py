@@ -15,6 +15,8 @@ TOOLS = Path(__file__).resolve().parent
 DEVICE = TOOLS.parents[1]
 sys.path.insert(0, str(TOOLS))
 import adt_memory_plan
+sys.path.insert(0, str(DEVICE / 'tooling/kc'))
+import kc_layout  # noqa: E402
 
 
 def load(name, path):
@@ -28,8 +30,8 @@ fixtures = load('memory_fixtures', TOOLS / 'test-memory-plan.py')
 adt_fixtures = load('adt_fixtures', TOOLS / 'test-adt-memory-plan.py')
 
 
-def kc(path, span_mib=120):
-    base = 0xfffffff007004000
+def kc(path, span_mib=120, base=None):
+    base = kc_layout.LINK_BASE if base is None else base
     header = struct.pack('<8I', 0xfeedfacf, 0x0100000c, 0, 12, 1, 72, 0, 0)
     segment = struct.pack('<II16sQQQQiiII', 0x19, 72, b'__TEXT', base, span_mib << 20, 0, 0, 5, 5, 0, 0)
     path.write_bytes(header + segment)

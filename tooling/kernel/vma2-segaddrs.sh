@@ -3,7 +3,7 @@
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # Fixed vma2 layout from the maintainer's k27-tree overlay. See UPSTREAM.
 set -euo pipefail
-base=0xfffffff007004000
+base=0xffffffe001004000    # tooling/kc/kc_layout.py LINK_BASE (k27 0142); the offsets are relative to it
 addr() { printf -- ' -Wl,-segaddr,%s,0x%x' "$1" "$((base + $2))"; }
 printf '%s' '-Wl,-rename_section,__TEXT,__cstring,__TEXT_EXEC,__cstring'
 addr __TEXT 0x4000

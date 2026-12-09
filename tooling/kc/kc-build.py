@@ -17,7 +17,8 @@ from tempfile import TemporaryDirectory
 
 import kc_emit
 from fileset_kc import Kernelcache, MACH_HEADER, SYMBOL, load_commands
-from kc_layout import BASE, PAGE, dependency_closure, kernel_segments, prelink_info, round_page
+import kc_layout
+from kc_layout import PAGE, dependency_closure, kernel_segments, prelink_info, round_page
 from kc_native import NativeKext, SEGMENTS, LinkError, align, branch, signed
 from kc_prelink import bundle_uuid, normalize_bluetooth, rebuild
 
@@ -71,20 +72,20 @@ def threaded_rebases(image, kernel, text):
     for first, in locations:
         if first == 0xffffffff:
             break
-        at = text['va'] - BASE + first
+        at = text['va'] - kc_layout.BASE + first
         while True:
             word, = unpack_from('<Q', image, at)
             if word & (1 << 62):
-                raise LinkError(f'threaded bind at {BASE + at:#x} is unsupported')
+                raise LinkError(f'threaded bind at {kc_layout.BASE + at:#x} is unsupported')
             if word >> 63:
-                yield (BASE + at, text['va'] + (word & 0xffffffff), True, (word >> 32) & 0xffff,
+                yield (kc_layout.BASE + at, text['va'] + (word & 0xffffffff), True, (word >> 32) & 0xffff,
                        bool(word & (1 << 48)), (word >> 49) & 3)
             else:
                 low = signed(word & ((1 << 43) - 1), 43) & ((1 << 56) - 1)
                 top = (word >> 43) & 0xff
                 if top != 0xff:
-                    raise LinkError(f'plain threaded pointer at {BASE + at:#x} has top-byte flags')
-                yield BASE + at, top << 56 | low, False, 0, False, 0
+                    raise LinkError(f'plain threaded pointer at {kc_layout.BASE + at:#x} has top-byte flags')
+                yield kc_layout.BASE + at, top << 56 | low, False, 0, False, 0
             delta = (word >> 51) & 0x7ff
             if not delta:
                 break
@@ -94,7 +95,7 @@ def threaded_rebases(image, kernel, text):
 class StockBindings:
     def __init__(self, kc, kernel_symbols, entries, retained):
         self.kc = kc
-        self.shift = BASE - kc.base
+        self.shift = kc_layout.BASE - kc.base
         self.kernel_symbols = kernel_symbols
         self.old_symbols = defaultdict(list)
         for name, kind, _, _, value in kc.symbols(entries[KERNEL]):
@@ -200,7 +201,7 @@ class NativePlacement:
                 address = align(end, NativeKext.ALIGNMENT)
             if address + size <= high:
                 self.occupied.append((address, address + size))
-                return address + BASE
+                return address + kc_layout.BASE
             raise LinkError(f'{label}: no room for its {size:#x}-byte native {segment} ({self.room(segment)})')
         options = []
         for low, high in self.gaps(segment):
@@ -212,7 +213,7 @@ class NativePlacement:
         else:
             raise LinkError(f'{label}: no room for its {size:#x}-byte native {segment} ({self.room(segment)})')
         self.occupied.append((address, address + size))
-        return address + BASE
+        return address + kc_layout.BASE
 
     def plan(self, kexts):
         result = [{} for _ in kexts]
@@ -234,7 +235,7 @@ def check_vtable(kc, spec, definitions, sites, segments, stock):
     base_symbol = f'__ZTV{len(base_name)}{base_name}'
     native_symbol = f'__ZTV{len(native_name)}{native_name}'
     symbols = kc.symbols(kc.macho(spec['base_kext']))
-    base = next((value + BASE - kc.base for name, _, _, _, value in reversed(symbols) if name == base_symbol), None)
+    base = next((value + kc_layout.BASE - kc.base for name, _, _, _, value in reversed(symbols) if name == base_symbol), None)
     if base is None or native_symbol not in definitions:
         raise LinkError(f'vtable check: cannot find {base_symbol} / {native_symbol}')
     ours = definitions[native_symbol]
@@ -266,9 +267,10 @@ class CollectionLink:
         self.kc = kc
         self.source = kernel
         self.image = bytearray(kc.data)
-        self.shift = BASE - kc.base
-        self.top = segment_map({'segments': kc.segments})
         self.kernel = kernel_segments(kernel)
+        kc_layout.use_kernel_base(self.kernel)    # the collection links at the base the kernel was linked for
+        self.shift = kc_layout.BASE - kc.base
+        self.top = segment_map({'segments': kc.segments})
         self.entries = {name: kc.macho(name) for name in kc.entries}
         self.info = prelink_info(kc)
         normalize_bluetooth(self.info, kc.entries)
@@ -310,7 +312,7 @@ class CollectionLink:
             size = segment['size']
             if not size or name == '__LINKEDIT':
                 continue
-            start = segment['va'] - BASE
+            start = segment['va'] - kc_layout.BASE
             if not 0 <= start <= start + size <= len(self.image):
                 raise LinkError(f'kernel {name} is outside the collection')
             self.occupied.append((start, start + size, name))
@@ -352,9 +354,9 @@ class CollectionLink:
         last = self.kernel['__LASTDATA_CONST']
         regions = {
             '__TEXT': (PAGE, end('__PRELINK_TEXT')),
-            '__TEXT_EXEC': (self.top['__TEXT_EXEC']['va'] - self.kc.base, self.kernel['__TEXT_EXEC']['va'] - BASE),
-            '__DATA_CONST': (last['va'] - BASE + last['size'], end('__DATA_CONST')),
-            '__DATA': (self.kernel['__PRELINK_DATA']['va'] - BASE, end('__DATA')),
+            '__TEXT_EXEC': (self.top['__TEXT_EXEC']['va'] - self.kc.base, self.kernel['__TEXT_EXEC']['va'] - kc_layout.BASE),
+            '__DATA_CONST': (last['va'] - kc_layout.BASE + last['size'], end('__DATA_CONST')),
+            '__DATA': (self.kernel['__PRELINK_DATA']['va'] - kc_layout.BASE, end('__DATA')),
         }
         allocator = NativePlacement(regions, [(lo, hi) for lo, hi, _ in self.occupied], placement)
         kexts = []
@@ -378,7 +380,7 @@ class CollectionLink:
                 raise LinkError(f'{name}: {error}') from None
             text, data = segments['__TEXT'], segments['__DATA']
             for segment in segments.values():
-                at = segment['va'] - BASE
+                at = segment['va'] - kc_layout.BASE
                 length = len(segment['data'])
                 self.image[at:at + length] = segment['data']
                 if length:
@@ -386,7 +388,7 @@ class CollectionLink:
             # Darwin's packed kmod_info_t prefix ends at the start and stop pointers.
             kmod = pack('<QiI64s64si4Q', 0, 1, 0xffffffff, name.encode(), spec.get('version', '1.0.0').encode(),
                         -1, 0, text['va'], len(text['data']), 0)
-            at = data['va'] - BASE
+            at = data['va'] - kc_layout.BASE
             self.image[at:at + len(kmod)] = kmod
             for offset, fn in ((180, spec['start']), (188, spec['stop'])):
                 pointers.append((data['va'] + offset, definitions[fn], True, 0xe4fe, False, 0))
@@ -431,7 +433,7 @@ class CollectionLink:
             text = segment_map(self.entries[name])['__TEXT_EXEC']
             start = text['va'] - self.kc.base
             for i, (word,) in enumerate(iter_unpack('<I', self.image[start:start + text['size']])):
-                pc = BASE + start + i * 4
+                pc = kc_layout.BASE + start + i * 4
                 target = branch_destination(word, pc)
                 if target in names:
                     address = translate(target)
@@ -460,7 +462,7 @@ class CollectionLink:
         self.rebind_stand_ins(sites, kext_targets, definitions)
 
         const_start = self.top['__DATA_CONST']['va'] - self.kc.base
-        data_start = self.kernel['__KLDDATA']['va'] - BASE
+        data_start = self.kernel['__KLDDATA']['va'] - kc_layout.BASE
         if layout_json:
             layout = json.loads(layout_json.read_text())
             if (layout['DATA_CONST_START'], layout['DATA_START']) != (const_start, data_start):
@@ -499,7 +501,7 @@ class CollectionLink:
         limit = kernel_text['sections'][0]['fileoff']
         if len(kernel_header) > limit:
             raise LinkError('kernel header outgrew the space before its first section')
-        at = kernel_text['va'] - BASE
+        at = kernel_text['va'] - kc_layout.BASE
         self.image[at:at + limit] = kernel_header.ljust(limit, b'\0')
         native_entries, native_symbols = [], {}
         for spec, segments, image_uuid in linked:
@@ -508,7 +510,7 @@ class CollectionLink:
             hdr = kc_emit.native_header(segments, image_uuid, shared, end)
             if len(hdr) > NativeKext.HEADER_RESERVE:
                 raise LinkError(f'{name}: header outgrew its reserve')
-            at = va - BASE
+            at = va - kc_layout.BASE
             self.image[at:at + len(hdr)] = hdr
             native_entries.append((name, va))
             native_symbols.update(definitions[name])
@@ -541,7 +543,7 @@ def main():
             staged.with_suffix('.natives.json').write_text(json.dumps(symbols))
             staged.replace(args.output)
             staged.with_suffix('.natives.json').replace(args.output.with_suffix('.natives.json'))
-        print(f'wrote {args.output}: {len(link.image):#x} bytes, base {BASE:#x}, {pointers} chained pointers')
+        print(f'wrote {args.output}: {len(link.image):#x} bytes, base {kc_layout.BASE:#x}, {pointers} chained pointers')
     except (OSError, ValueError, KeyError, StopIteration, StructError) as error:
         print(f'KC link: {error}', file=sys.stderr)
         return 1

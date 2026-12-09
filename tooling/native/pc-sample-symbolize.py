@@ -20,6 +20,20 @@ import sys
 from pathlib import Path
 
 LC_SEGMENT_64, LC_FILESET_ENTRY = 0x19, 0x80000035
+# Where tooling/kernel/native-make.sh links the kernel today (tooling/kc/kc_layout.py LINK_BASE, k27 0142).
+LINK_BASE = 0xffffffe001004000
+
+
+def text_base(path):
+    """The collection base a linked kernel ran at: its __TEXT vmaddr less the collection header's page."""
+    data = path.read_bytes()
+    ncmds, p = struct.unpack_from('<I', data, 16)[0], 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from('<II', data, p)
+        if cmd == LC_SEGMENT_64 and data[p + 8:p + 24].rstrip(b'\0') == b'__TEXT':
+            return struct.unpack_from('<Q', data, p + 24)[0] - 0x4000
+        p += size
+    raise ValueError(f'{path}: no __TEXT segment')
 
 
 def fileset(path):
@@ -111,11 +125,14 @@ def main():
     ap.add_argument('--kernel', type=Path)
     ap.add_argument('--natives', type=Path)
     ap.add_argument('--period', type=int)
-    ap.add_argument('--apple-kc', action='store_true', help="KC is Apple's collection: map 0xfffffff0... onto its 0xfffffe00...")
+    ap.add_argument('--apple-kc', action='store_true', help="KC is Apple's collection: map the log's kernel addresses onto its own")
+    ap.add_argument('--base', type=lambda value: int(value, 0),
+                    help=f"with --apple-kc: the collection base the log's kernel ran at (default: --kernel's, else {LINK_BASE:#x})")
     a = ap.parse_args()
     names = Names(a.kc, a.kernel, a.natives)
     if a.apple_kc:
-        names.shift = 0xfffffff000000000 - 0xfffffe0000000000
+        base = a.base if a.base is not None else text_base(a.kernel) if a.kernel else LINK_BASE
+        names.shift = base - min(names.starts)
     period, hot = 0, {}
 
     def flush():

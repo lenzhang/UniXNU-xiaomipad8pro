@@ -39,9 +39,12 @@ GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 GIT_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_NO_REPLACE_OBJECTS='1')
 
 # The probed window (the span from 0x880000000 to the DDR top, less 4 MiB) of each unit class, and what the kernel
-# links at today (the collection's __TEXT, 0xfffffff007004000): start.s maps from the mach header to the window's end.
+# links at today (the collection's base, tooling/kc/kc_layout.py LINK_BASE: k27 0142 moved it from -64 GiB to the bottom
+# of the kernel window): start.s maps from the mach header to the window's end. A --kernel's own base is read from it.
+sys.path.insert(0, str(REPO / 'tooling/kc'))
+import kc_layout  # noqa: E402
 WINDOWS = {8: 0x180000000, 12: 0x280000000, 16: 0x380000000, 24: 0x580000000}
-KERNEL_VA = 0xfffffff007004000
+KERNEL_VA = kc_layout.LINK_BASE
 
 WC77 = SERIES / '0077-k27-gpu-tier-normal-write-combining.patch'
 WC89 = next(iter(sorted(SERIES.glob('0089-*.patch'))))
@@ -694,7 +697,7 @@ class BootstrapTableTests(unittest.TestCase):
             with self.subTest(gb=gb):
                 self.assertLessEqual(worst_pages(window), self.pages)
                 for offset in (0, 0x1000, 0x4000, (1 << 21) - 0x1000, (1 << 30) - 0x1000, (1 << 30) + 0x4000):
-                    for kva in (KERNEL_VA, 0xfffffff004004000, 0xfffffe800000001 + 0x4000):
+                    for kva in (KERNEL_VA, kc_layout.LEGACY_LINK_BASE, 0xfffffff004004000, 0xfffffe800000001 + 0x4000):
                         self.assertLessEqual(bootstrap_pages(window, offset, kva), self.pages)
 
     def test_the_bound_is_29_gib_and_was_21(self):
@@ -1086,6 +1089,15 @@ class KernelImportTests(unittest.TestCase):
         result = self.check(self.importer('bogus', IMPORTER.replace('piano_ram_page_managed', 'piano_ram_page_unmanaged')))
         self.assertEqual(result.returncode, 1)
         self.assertIn('unresolved _piano_ram_page_unmanaged', result.stdout)      # the check still sees a missing KPI
+
+
+    def test_the_pool_holds_every_window_at_the_kernel_s_own_base(self):
+        """start.s maps from the collection's base, which is the kernel's own (its __TEXT less a page), not a constant."""
+        base = kc_layout.kernel_base(kc_layout.kernel_segments(self.kernel.read_bytes()))
+        self.assertEqual(base & 0x1fffff, 0x4000)
+        for gb, span in WINDOWS.items():
+            with self.subTest(gb=gb):
+                self.assertLessEqual(bootstrap_pages(span - 4 * MIB, 0x4000, base), BootstrapTableTests.pages)
 
 
 def apply_series(xnu, destination):

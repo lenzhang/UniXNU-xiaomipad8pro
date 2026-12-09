@@ -16,7 +16,14 @@ from fileset_kc import Kernelcache, load_commands, segment_at
 
 HERE = Path(__file__).resolve().parent
 PAGE = 0x4000
-BASE = 0xfffffff007004000
+# Where tooling/kernel/native-make.sh links the kernel (ARM64_LINK_ADDR, k27 0142): the collection's mach header, the
+# kernel's __TEXT one page above it. VM_MIN_KERNEL_ADDRESS + 16 MiB + 0x4000, the same offset inside its 2 MiB block
+# as the -64 GiB link before it (LEGACY_LINK_BASE). Only the planner (--write) uses it as such; a linked kernel's base
+# is read from the kernel (kernel_base), and kc-build.py links the collection at the base of the kernel it is given.
+LINK_BASE = 0xffffffe001004000
+LEGACY_LINK_BASE = 0xfffffff007004000
+# The collection base of the current run: LINK_BASE until use_kernel_base() reads a kernel's.
+BASE = LINK_BASE
 GROWTH = 0x10000
 GROWABLE = ('__TEXT', '__TEXT_EXEC', '__DATA_CONST', '__DATA', '__BOOTDATA')
 DATA_PARTS = ('__KLDDATA', '__DATA', '__BOOTDATA')
@@ -36,6 +43,18 @@ def round_page(size):
 def kernel_segments(data):
     segments = [segment_at(data, pos, length) for cmd, pos, length in load_commands(data) if cmd == 0x19]
     return {seg['name']: seg for seg in segments}
+
+
+def kernel_base(segments):
+    """The collection base a linked kernel was laid out for: its __TEXT starts one page above the mach header."""
+    return segments['__TEXT']['va'] - PAGE
+
+
+def use_kernel_base(segments):
+    """Make BASE the kernel's own base for this run (kc-build.py, kc_emit.py read kc_layout.BASE)."""
+    global BASE
+    BASE = kernel_base(segments)
+    return BASE
 
 
 def prelink_info(kc):
@@ -111,7 +130,8 @@ class Layout:
 
     def linked(self, segments):
         sizes = {name: seg['size'] for name, seg in segments.items()}
-        starts = {name: seg['va'] - BASE for name, seg in segments.items()}
+        base = kernel_base(segments)
+        starts = {name: seg['va'] - base for name, seg in segments.items()}
         self.check(starts, sizes, sizes)
         if starts['__TEXT'] != PAGE or starts['__DATA_CONST'] != self.top['__DATA_CONST'][0]:
             raise ValueError('linked kernel has incompatible __TEXT or __DATA_CONST start')
@@ -181,9 +201,13 @@ def main():
     mode.add_argument('--write', type=Path, metavar='SEGADDRS.sh')
     parser.add_argument('--natives', type=Path, help='directory of native descriptors')
     parser.add_argument('--native', type=Path, nargs='*', default=(), help='individual native descriptors')
+    parser.add_argument('--base', type=lambda value: int(value, 0), default=LINK_BASE,
+                        help=f'collection base the --write plan links at (default {LINK_BASE:#x})')
     args = parser.parse_args()
     if args.write and args.write.suffix != '.sh':
         parser.error('--write needs a .sh path for the shell and JSON pair')
+    global BASE
+    BASE = args.base
     descriptors = list(args.native)
     if args.natives:
         descriptors.extend(sorted(args.natives.glob('*.json')))

@@ -25,10 +25,12 @@ if [ "$mode" = link ]; then archives="$dt $cpu"; fi
 owner="-DXNU_NATIVE_RAM_BLOCK=1 -DXNU_OWNER_DATA_MOUNT=1 -DXNU_OWNER_CACHE_MOUNT=1 -DXNU_OWNER_UNION_SYSTEMOS=1 -DXNU_OWNER_BOOT_MANIFEST=1 -DXNU_OWNER_CACHE_STARTUP=1"
 warnings="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
 cflags="$warnings -DXNU_VM_GUEST=0 -DXNU_NATIVE_CS_HASH_CACHE=1 $owner -DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1 -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=0 -DXNU_NATIVE_TRUST_CACHE=1"
+# The link address (k27 0142: the bottom of the kernel window) is tooling/kc/kc_layout.py's LINK_BASE; the layout's
+# -segaddr list is absolute and planned at the same base.
 segments=$(bash "$layout")
 make -C "$xnu" build SDKROOT=iphoneos ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
   ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \
-  ARM64_LINK_ADDR=0xfffffff007004000 ARM64_PLKSEG_ADDR=0xfffffff004004000 \
+  ARM64_LINK_ADDR=0xffffffe001004000 ARM64_PLKSEG_ADDR=0xffffffe000004000 \
   DEPLOYMENT_TARGET_FLAGS="-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX" \
   DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,26.0" \
   RC_DARWIN_KERNEL_VERSION=27.0.0 RC_ProjectSourceVersion=12377.121.6 \

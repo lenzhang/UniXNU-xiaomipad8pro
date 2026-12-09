@@ -4,7 +4,7 @@ import plistlib
 import struct
 
 PAGE = 0x4000
-BASE = 0xfffffff007004000
+BASE = 0xffffffe001004000          # tooling/kc/kc_layout.py LINK_BASE (k27 0142); this file is copied standalone
 
 
 def prelink_plist(*bundles, fmt=plistlib.FMT_XML):
