@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Wed, 9 Dec 2026 23:00:00 +0800
+Subject: [PATCH 1/1] k27 0144: print why the inherited-DMA reads answered (piano-inherited-dma-why)
+
+The gap16 pad1 RAM boot (2026-12-09) printed 0143's "piano-inherited-dma: unknown 4294967295" and nothing
+said which gate answered -1: DarwinBoot discarded the hand-off stop's verdict and its reader returned a bare -1.
+DarwinBoot 0006 now records both in /chosen/piano-inherited-dma-why (8 u32, written after the Final read when
+the ADT carries the zeroed 32-byte placeholder; firmware InheritedDma.h ExtraRamWhyEncode). Right after 0143's
+lines, ml_adopt_outside_memory prints it decoded, read only, no boot argument:
+
+  piano-inherited-dma-why: before <count|unknown> <n> <reason> <controller>; final <count|unknown> <n> <reason> <controller> a 0x<a> b 0x<b>
+  piano-inherited-dma-why: final dwc3 DCTL 0x.. RUN_STOP <0|1> CSFTRST <0|1>, DSTS 0x.. DEVCTRLHLT <0|1>   (only for device-running;
+                           xhci-running and ufs-doorbell have their own line)
+  piano-inherited-dma-why: stop <stopped|not stopped>, ufs <verdict> (<n> pauses), usb <verdict> (<n> pauses)
+  piano-inherited-dma-why: pil gate 0x<g> (mpss y|n, adsp y|n, dma y|n, adopted y|n), finalize <n>; adsp before <v> (why <w>), hand-off <v> (why <w>)
+  piano-inherited-dma-why: words <the 8 words in hex>
+
+or one line "absent" (an ADT without the placeholder), "malformed N bytes", "not written (0x..)" (a zeroed
+placeholder: an FD before this record, or no L0 hand-off), "no /chosen". Reasons, controllers and stop verdicts
+are the firmware's names. Nothing else changes.
+Host test: tooling/kernel/test-outside-kept-print.py (compiles both functions out of 0143 + 0144 against stub
+device-tree calls, pins every line and every name against the firmware header in DarwinBoot 0006; with a built
+kernel it checks the strings are in it).
+---
+ osfmk/arm64/machine_routines.c | 88 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 88 insertions(+)
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3830,6 +3830,93 @@ ml_outside_kept_report(void)
+ 	    state, value, value, pairs, (unsigned long long)bytes);
+ }
+ 
++/*
++ * k27 0144: why the loader's inherited-DMA reads answered as they did. DarwinBoot 0006 writes /chosen/piano-inherited-dma-why
++ * (8 u32, firmware InheritedDma.h ExtraRamWhyEncode) after its Final read when the ADT carries the zeroed 32-byte placeholder:
++ * the read before ExitBootServices and the Final read (count, the first gate that answered -1, its controller, the two
++ * register words that decided the Final one), the hand-off's stop (each controller's verdict and the pauses it waited, about
++ * 100 us each) and the PIL gates. Read only, no boot argument; printed right after 0143's lines. Lines
++ * (tooling/kernel/test-outside-kept-print.py pins them):
++ *   piano-inherited-dma-why: <no /chosen|absent|malformed N bytes|not written (0x<word 0>)>
++ * or, when written:
++ *   piano-inherited-dma-why: before <count|unknown> <n> <reason> <controller>; final <count|unknown> <n> <reason> <controller> a 0x<a> b 0x<b>
++ *   piano-inherited-dma-why: final dwc3 DCTL 0x<a> RUN_STOP <0|1> CSFTRST <0|1>, DSTS 0x<b> DEVCTRLHLT <0|1>   (device-running)
++ *   piano-inherited-dma-why: final xhci USBCMD 0x<a> RS <0|1>, USBSTS 0x<b> HCHalted <0|1>                     (xhci-running)
++ *   piano-inherited-dma-why: final ufs UTRLDBR 0x<a> UTMRLDBR 0x<b>                                              (ufs-doorbell)
++ *   piano-inherited-dma-why: stop <stopped|not stopped>, ufs <verdict> (<n> pauses), usb <verdict> (<n> pauses)
++ *   piano-inherited-dma-why: pil gate 0x<g> (mpss <y|n>, adsp <y|n>, dma <y|n>, adopted <y|n>), finalize <n>; adsp before
++ *       <stopped|running|unknown> (why <name>), hand-off <...> (why <name>)                                       (one line)
++ *   piano-inherited-dma-why: words <w0> <w1> <w2> <w3> <w4> <w5> <w6> <w7>
++ * The names are the firmware's (InheritedDma.h ExtraRamWhyName / ExtraRamCtrlName / ExtraRamQvName, AdspState.h ADSP_WHY_*).
++ */
++static const char *const ml_why_reason[] = { "known", "sticky", "unmapped", "clock-partial", "no-role", "device-running",
++	                                     "xhci-caplength", "xhci-running", "ufs-mcq", "ufs-doorbell", "table-full" };
++static const char *const ml_why_ctrl[] = { "none", "gcc-usb", "dwc3", "xhci", "gcc-ufs", "ufs" };
++static const char *const ml_why_stop[] = { "not-run", "idle", "halted", "timeout", "unpowered", "clock-partial", "unmapped",
++	                                   "host-role", "no-role", "soft-reset" };
++static const char *const ml_why_adsp[] = { "stopped", "running", "unknown" };
++static const char *const ml_why_adsp_why[] = { "stopped", "smem-map", "toc", "partition", "walk", "item-in", "item-rx", "aoss",
++	                                       "rsc", "budget" };
++#define ML_WHY_NAME(table, i) ((size_t)(i) < sizeof(table) / sizeof((table)[0]) ? (table)[(i)] : "?")
++#define ML_WHY_YN(word, bit) (((word) & (bit)) ? "y" : "n")
++
++static void
++ml_inherited_dma_why_report(void)
++{
++	DTEntry chosen;
++	void const *prop = NULL;
++	unsigned int size = 0;
++	uint32_t w[8];
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess) {
++		printf("piano-inherited-dma-why: no /chosen\n");
++		return;
++	}
++	if (SecureDTGetProperty(chosen, "piano-inherited-dma-why", &prop, &size) != kSuccess) {
++		printf("piano-inherited-dma-why: absent\n");
++		return;
++	}
++	if (prop == NULL || size != sizeof(w)) {
++		printf("piano-inherited-dma-why: malformed %u bytes\n", size);
++		return;
++	}
++	memcpy(w, prop, sizeof(w));
++	if (w[0] != 0x31594857u) {      /* "WHY1": a zeroed placeholder = an FD that does not write it, or no L0 hand-off */
++		printf("piano-inherited-dma-why: not written (0x%08x)\n", w[0]);
++		return;
++	}
++	printf("piano-inherited-dma-why: before %s %d %s %s; final %s %d %s %s a 0x%08x b 0x%08x\n",
++	    (w[1] & 0xffffu) == 0xffffu ? "unknown" : "count", (int)(int16_t)(w[1] & 0xffffu),
++	    ML_WHY_NAME(ml_why_reason, w[1] >> 24), ML_WHY_NAME(ml_why_ctrl, (w[1] >> 16) & 0xffu),
++	    (w[2] & 0xffffu) == 0xffffu ? "unknown" : "count", (int)(int16_t)(w[2] & 0xffffu),
++	    ML_WHY_NAME(ml_why_reason, w[2] >> 24), ML_WHY_NAME(ml_why_ctrl, (w[2] >> 16) & 0xffu), w[5], w[6]);
++	switch (w[2] >> 24) {
++	case 5u:                        /* device-running: DCTL bit 31 RUN_STOP, bit 30 CSFTRST; DSTS bit 22 DEVCTRLHLT */
++		printf("piano-inherited-dma-why: final dwc3 DCTL 0x%08x RUN_STOP %u CSFTRST %u, DSTS 0x%08x DEVCTRLHLT %u\n",
++		    w[5], w[5] >> 31, (w[5] >> 30) & 1u, w[6], (w[6] >> 22) & 1u);
++		break;
++	case 7u:                        /* xhci-running: USBCMD bit 0 RS, USBSTS bit 0 HCHalted */
++		printf("piano-inherited-dma-why: final xhci USBCMD 0x%08x RS %u, USBSTS 0x%08x HCHalted %u\n",
++		    w[5], w[5] & 1u, w[6], w[6] & 1u);
++		break;
++	case 9u:                        /* ufs-doorbell: UTMRLDBR is read only when UTRLDBR is 0 */
++		printf("piano-inherited-dma-why: final ufs UTRLDBR 0x%08x UTMRLDBR 0x%08x\n", w[5], w[6]);
++		break;
++	default:
++		break;
++	}
++	printf("piano-inherited-dma-why: stop %s, ufs %s (%u pauses), usb %s (%u pauses)\n",
++	    (w[3] & 0xffffu) == 0 ? "stopped" : "not stopped", ML_WHY_NAME(ml_why_stop, w[3] >> 24), w[4] >> 16,
++	    ML_WHY_NAME(ml_why_stop, (w[3] >> 16) & 0xffu), w[4] & 0xffffu);
++	printf("piano-inherited-dma-why: pil gate 0x%x (mpss %s, adsp %s, dma %s, adopted %s), finalize %u; "
++	    "adsp before %s (why %s), hand-off %s (why %s)\n",
++	    w[7] & 0xfu, ML_WHY_YN(w[7], 1u), ML_WHY_YN(w[7], 2u), ML_WHY_YN(w[7], 4u), ML_WHY_YN(w[7], 8u), (w[7] >> 4) & 0xfu,
++	    ML_WHY_NAME(ml_why_adsp, w[7] >> 28), ML_WHY_NAME(ml_why_adsp_why, (w[7] >> 8) & 0xffu),
++	    ML_WHY_NAME(ml_why_adsp, (w[7] >> 24) & 0xfu), ML_WHY_NAME(ml_why_adsp_why, (w[7] >> 16) & 0xffu));
++	printf("piano-inherited-dma-why: words %08x %08x %08x %08x %08x %08x %08x %08x\n",
++	    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++}
++
+ __startup_func
+ static void
+ ml_adopt_outside_memory(void)
+@@ -3838,6 +3925,7 @@ ml_adopt_outside_memory(void)
+ 	uint32_t adopted = 0, refused = 0;
+ 
+ 	ml_outside_kept_report();
++	ml_inherited_dma_why_report();
+ 	for (unsigned int i = 0; arm_vm_outside_range(i, &base, &end); i++) {
+ 		const uint32_t before = adopted, errors = refused;
+ 		for (pmap_paddr_t pa = base; pa < end; pa += PAGE_SIZE) {
+-- 
+2.39.5
