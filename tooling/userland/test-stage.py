@@ -36,6 +36,7 @@ import io
 import json
 import os
 import plistlib
+import pwd
 import re
 import shutil
 import struct
@@ -519,6 +520,74 @@ def bundle_seal_tests(tmp):
     installed_seal.unlink(missing_ok=True)
     missing = sh(command, timeout=60, capture_output=True, text=True)
     check(missing.returncode != 0, 'strict codesign verification refuses the same app without CodeResources')
+
+
+def stale_user_app_tests(tmp):
+    print('2a. stale per-user Piano Monitor retirement')
+    name = 'com.unixnu.piano-aerial-idle-still.plist'
+    source = tmp / 'source/PianoMonitor.app'
+    files = {
+        'Contents/Info.plist': (D / 'tooling/native/piano-monitor-app/Info-app.plist').read_bytes(),
+        'Contents/PkgInfo': b'APPL????',
+        'Contents/MacOS/PianoMonitor': build_c(tmp / 'build', 'monitor', 'int main(void) { return 0; }\n').read_bytes(),
+        'Contents/Library/LaunchAgents/' + name: (D / 'tooling/native/piano-monitor-app/LaunchAgents' / name).read_bytes(),
+    }
+    for path, data in files.items():
+        write(source / path, data, 0o755 if '/MacOS/' in path else 0o644)
+    sh(['codesign', '--force', '--sign', '-', str(source)], timeout=60, check=True)
+    seal = 'Contents/_CodeSignature/CodeResources'
+    files['Contents/MacOS/PianoMonitor'] = (source / 'Contents/MacOS/PianoMonitor').read_bytes()
+    files[seal] = (source / seal).read_bytes()
+    worker = '/usr/local/libexec/piano-first-login'
+    launch_job = (HERE / 'login-items/com.unixnu.piano-first-login.plist').read_bytes()
+    for shell in SHELLS:
+        tag = Path(shell).name
+        rig = Rig(tmp / tag, shell)
+        rig.files([
+            ('piano-monitor-app', True, [('/Applications/PianoMonitor.app/' + p, '0755' if '/MacOS/' in p else '0644', data)
+                                         for p, data in files.items()]),
+            ('piano-first-login', True, [(worker, '0755', (HERE / 'login-items/piano-first-login.sh').read_bytes()),
+                                        ('/Library/LaunchDaemons/com.unixnu.piano-first-login.plist', '0644', launch_job)]),
+        ])
+        user = pwd.getpwuid(rig.uid).pw_name
+        code, output = rig.run('--live')
+        check(code == 0, f'{tag}: the sealed app and first-login worker install before the stale-copy check'
+              + (f'\n{output}' if code else ''))
+        original = f'/Users/{user}/Applications/PianoMonitor.app'
+        stale = rig.root(original)
+        info = plistlib.loads((D / 'tooling/native/piano-monitor-app/Info-app.plist').read_bytes())
+        write(stale / 'Contents/Info.plist', plistlib.dumps(info))
+        write(stale / 'Contents/old-copy', b'keep me for revert')
+        code, output = rig.run('--check')
+        check(code != 0 and 'stale per-user Piano Monitor copy still present' in output and stale.is_dir()
+              and not rig.root('/private/var/piano').exists(), f'{tag}: --check reports but never moves the stale copy')
+        code, output = rig.run('--live')
+        backups = list(rig.root('/private/var/piano').glob(f'PianoMonitor.app.{user}.*'))
+        check(code == 0 and not stale.exists() and len(backups) == 1
+              and re.fullmatch(rf'PianoMonitor\.app\.{re.escape(user)}\.\d{{8}}T\d{{6}}Z', backups[0].name)
+              and (backups[0] / 'Contents/old-copy').read_bytes() == b'keep me for revert',
+              f'{tag}: our stale copy moves intact to one dated backup' + (f'\n{output}' if code else ''))
+        backup = f'/private/var/piano/{backups[0].name}'
+        receipt = rig.root('/private/var/db/piano-userland/retired-user-apps.tsv')
+        rows = [line.split('\t') for line in receipt.read_text().splitlines()]
+        check(rows == [[original, backup, f'mv {backup} {original}']],
+              f'{tag}: the receipt names the original, dated backup and exact revert')
+        before = receipt.read_bytes()
+        code, output = rig.run('--live')
+        check(code == 0 and receipt.read_bytes() == before
+              and list(rig.root('/private/var/piano').glob(f'PianoMonitor.app.{user}.*')) == backups,
+              f'{tag}: a second install neither moves nor receipts anything again')
+        write(stale / 'Contents/Info.plist', plistlib.dumps({**info, 'CFBundleIdentifier': 'com.example.not-piano'}))
+        write(stale / 'Contents/owner-file', b'not ours')
+        code, output = rig.run('--live')
+        check(code == 0 and (stale / 'Contents/owner-file').read_bytes() == b'not ours'
+              and receipt.read_bytes() == before and list(rig.root('/private/var/piano').glob(f'PianoMonitor.app.{user}.*')) == backups,
+              f'{tag}: another bundle id at the same path is left alone')
+        stale.rename(rig.root(original + '.foreign'))
+        shutil.move(str(backups[0]), str(stale))
+        check((stale / 'Contents/old-copy').read_bytes() == b'keep me for revert',
+              f'{tag}: moving the receipt backup back restores the original copy')
+
 
 
 def legacy_aqua_overlay_tests(tmp):
@@ -1872,6 +1941,7 @@ def main():
         if sys.platform == 'darwin':
             bundle_seal_tests(tmp / 'bundle-seal')
             legacy_aqua_overlay_tests(tmp / 'legacy-aqua')
+            stale_user_app_tests(tmp / 'stale-user-app')
             en0_wifi_service_tests(tmp / 'en0')
         boot_quiet_install_tests(tmp / 'boot-quiet')
         pmset_tests(tmp / 'p')

@@ -66,6 +66,8 @@ PASSD=/usr/local/libexec/piano-passd-policy
 LOGIN_JOB_DIR=/Applications/PianoMonitor.app/Contents/Library/LaunchAgents
 PASSD_AGENT=$LOGIN_JOB_DIR/com.unixnu.piano-passd-policy.plist
 FIRST_LOGIN=/usr/local/libexec/piano-first-login
+MONITOR_BUNDLE_ID=com.unixnu.piano-monitor
+USER_APP_RECEIPT=$STATE/retired-user-apps.tsv
 BOOT_QUIET_KEEP=0
 BOOT_QUIET_LABEL=com.unixnu.piano-boot-quiet
 BOOT_QUIET=/usr/local/libexec/piano-boot-quiet.sh
@@ -674,10 +676,48 @@ slim-session f6c3b904e8d50b1f703ae534714c0c91202302669df28fa217bde0cd582d495e
 EOF
 }
 
+# LaunchServices can attribute the bundled agents to an old per-user copy instead of the sealed
+# /Applications app. Retire only our bundle id, and keep a rootless-path receipt for a manual revert.
+retire_stale_user_app() {
+  console_uid=$(stat -f %u "$R/dev/console" 2>/dev/null) || return 0
+  console_user=$(stat -f %Su "$R/dev/console" 2>/dev/null) || return 0
+  [ "$console_uid" -ge 501 ] 2>/dev/null || return 0
+  case "$console_user" in
+    ''|*[!A-Za-z0-9._-]*) say 'Piano Monitor: invalid console user; stale per-user app kept'; return 1 ;;
+  esac
+  user_app=/Users/$console_user/Applications/PianoMonitor.app
+  [ -d "$R$user_app" ] && [ ! -L "$R$user_app" ] || return 0
+  user_id=$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$R$user_app/Contents/Info.plist" 2>/dev/null) || return 0
+  [ "$user_id" = "$MONITOR_BUNDLE_ID" ] || return 0
+  if [ "$MODE" = --check ]; then
+    say "$user_app: stale per-user Piano Monitor copy still present"
+    return 1
+  fi
+  stamp=$(date -u '+%Y%m%dT%H%M%SZ') || return 1
+  backup=/private/var/piano/PianoMonitor.app.$console_user.$stamp
+  if [ -e "$R$backup" ] || [ -L "$R$backup" ]; then
+    say "$backup: dated Piano Monitor backup already exists; per-user app kept"
+    return 1
+  fi
+  if ! safe_parents "$user_app" || ! safe_parents "$backup" || ! mkdirs "$R/private/var/piano"; then
+    say "$user_app: unsafe backup path; per-user app kept"
+    return 1
+  fi
+  if ! mv "$R$user_app" "$R$backup"; then
+    say "$user_app: could not move the stale per-user copy"
+    return 1
+  fi
+  if ! printf '%s\n' "$user_app$TAB$backup$TAB""mv $backup $user_app" >> "$USER_APP_RECEIPT"; then
+    mv "$R$backup" "$R$user_app" || say "$backup: receipt failed and automatic restore failed"
+    return 1
+  fi
+  say "$user_app: stale per-user copy moved to $backup (revert in $USER_APP_RECEIPT)"
+}
+
 if [ "$FAILED" = 0 ] && awk -F '\t' -v file="$FIRST_LOGIN" '$9 == file && $3 == 1 {seen=1} END {exit !seen}' "$S/manifest.tsv"; then
   if [ "$MODE" = --check ]; then first_mode=--check; else first_mode=--queue; fi
   if /usr/bin/codesign --verify --strict "$R/Applications/PianoMonitor.app"; then
-    retire_legacy_aqua_agents && "$R$FIRST_LOGIN" "$first_mode" "$S/manifest.tsv" || FAILED=1
+    retire_stale_user_app && retire_legacy_aqua_agents && "$R$FIRST_LOGIN" "$first_mode" "$S/manifest.tsv" || FAILED=1
   else say 'Piano Monitor seal failed; first-login registration refused'; FAILED=1; fi
 fi
 
