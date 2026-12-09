@@ -50,3 +50,41 @@
          }
          ran += 1;
      }
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -42,6 +42,7 @@
+ mod completion_seen;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod compute;
++mod compute_imageblock_guard;
+ mod contexts;
+ mod copied;
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+--- a/crates/metal2vulkan-runtime/src/tests/compute_imageblock_guard.rs
++++ b/crates/metal2vulkan-runtime/src/tests/compute_imageblock_guard.rs
+@@ -0,0 +1,25 @@
++//! Host-only guard of the public compute setter's documented input rules.
++
++use super::super::compute::imageblock_size;
++use super::super::error::Problem;
++use metal2vulkan::bind::ImageblockSize;
++
++#[test]
++fn set_imageblock_size_follows_metal_rules() {
++    for ((width, height), (w, h)) in [
++        ((32, 32), (32, 32)),
++        ((16, 32), (16, 32)),
++        ((0, 5), (1, 1)),
++        ((17, 32), (32, 32)),
++        ((3, 5), (4, 8)),
++        ((2048, 1), (1, 1)),
++    ] {
++        assert_eq!(imageblock_size(width, height), Ok(ImageblockSize::new(w, h)));
++    }
++    for (width, height) in [(64, 64), (65537, 1)] {
++        assert_eq!(
++            imageblock_size(width, height),
++            Err(Problem::ImageblockSize { width, height })
++        );
++    }
++}

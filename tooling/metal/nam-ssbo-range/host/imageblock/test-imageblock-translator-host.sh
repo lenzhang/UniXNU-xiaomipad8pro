@@ -45,9 +45,11 @@ LC_ALL=C /usr/bin/patch -f -s -F 0 -V never -r /dev/null -p1 -d "$work/translato
 run() {
     (cd "$work/translator" && cargo test --offline -p "$1" --lib "$2" -- --exact --nocapture) \
         > "$work/output" 2>&1 || { cat "$work/output"; return 1; }
-    grep -E '^test result: ok\.' "$work/output" | tail -1
+    grep -E '^test result: ok\. 1 passed;' "$work/output" | tail -1 || {
+        echo "FAIL: $1 $2 did not run exactly one test" >&2; cat "$work/output"; return 1;
+    }
 }
-run metal2vulkan-runtime tests::compute::an_imageblock_size_is_what_plain_metal_sets
+run metal2vulkan-runtime tests::compute_imageblock_guard::set_imageblock_size_follows_metal_rules
 echo 'PASS runtime rules: 32x32, 16x32, 0x5->1x1, non-power-of-two roundup and Invalid refusal'
 run metal2vulkan tests::engine_imageblock::compute_dispatch_specializes_set_imageblock_and_defaults_to_one_cell
 grep -E 'dispatch extent (1x1|32x32), neighbour reference PASS' "$work/output" | tail -6

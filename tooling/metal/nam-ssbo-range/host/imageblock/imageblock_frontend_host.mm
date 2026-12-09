@@ -10,7 +10,7 @@ extern "C" void host_extent(NmbEncoder *, uint32_t *, uint32_t *);
 extern "C" const char *host_last_error();
 
 static int logs;
-#define ENCODE(code) do { code; } while (0)
+#define ENCODE(...) do { __VA_ARGS__; } while (0)
 
 @interface NBComputeEncoder : NSObject {
 @public
