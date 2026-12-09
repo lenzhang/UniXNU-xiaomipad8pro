@@ -155,6 +155,19 @@ class InstallTests(unittest.TestCase):
             path.chmod(0o700)
             self.env[key] = str(path)
         self.write("repo/tooling/persist/common.py", COMMON)
+        # The regress read-back after the final boot (tooling/regress/INTEGRATION.md): a stub that records its argv and answers
+        # with the RESULT line run-regress.py prints; FAKE_REGRESS=FAIL makes it report one broken row (exit 1).
+        self.write("repo/tooling/regress/run-regress.py", '''import json, os, pathlib, sys
+calls = pathlib.Path(os.environ["FAKE_REGRESS_CALLS"])
+with calls.open("a") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + "\\n")
+if os.environ.get("FAKE_REGRESS") == "FAIL":
+    print("FAIL    cpus-8-online                  row 35: 'active == ncpu and ncpu == 8' is false")
+    print("RESULT FAIL (PASS=17 FAIL=1 SKIP=4 TIMEOUT=0 ERROR=0; 1 attended rows not run; TSV fixture)")
+    sys.exit(1)
+print("RESULT PASS (PASS=18 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 1 attended rows not run; TSV fixture)")
+''')
+        self.env["FAKE_REGRESS_CALLS"] = str(self.root / "regress-calls.jsonl")
         self.write("repo/tooling/native/xnu-log.py", '''import pathlib, struct, sys
 assert sys.argv[1] == "decode"
 raw = pathlib.Path(sys.argv[2]).read_bytes()
@@ -1675,6 +1688,33 @@ finally:
         self.assertIn("Aqua READY for console user leo in gui/501", output)
         self.assertNotIn("Attempting keyboard login", output)
 
+    def run_regress_fixture(self, result):
+        self.prepare_userland_overlay()
+        self.state["auto_user"] = "leo"
+        self.env["FAKE_REGRESS"] = result
+        secret = self.write("login.secret", "fixture-keyboard-password")
+        self.write("repo/tooling/native/piano-input.py", "raise AssertionError('unexpected input')\n")
+        return self.run_tool("--userland", self.root / "userland", "--login-secret", secret, "--input-device", "/fixture/input")
+
+    def test_final_boot_pass_runs_the_regress_readback_once(self):
+        rc, output = self.run_regress_fixture("PASS")
+        self.assertEqual(rc, 0, output)
+        self.assertEqual((self.run_folder() / "boot-02/outcome").read_text(), "PASS\n")
+        self.assertIn("Regress read-back: RESULT PASS (PASS=18 FAIL=0", output)
+        calls = [json.loads(line) for line in (self.root / "regress-calls.jsonl").read_text().splitlines()]
+        self.assertEqual(calls, [[self.pad, "--out", str(self.run_folder() / "regress")]])
+        self.assertIn("RESULT PASS", (self.run_folder() / "regress.log").read_text())
+
+    def test_regress_fail_is_a_readback_fail_and_the_install_stays(self):
+        rc, output = self.run_regress_fixture("FAIL")
+        self.assertNotEqual(rc, 0, output)
+        self.assertEqual((self.run_folder() / "boot-02/outcome").read_text(), "PASS\n")
+        self.assertIn("Regress read-back: RESULT FAIL (PASS=17 FAIL=1", output)
+        self.assertIn("STOP: FAIL read-back: a fixed tablet bug is back", output)
+        self.assertFalse((self.run_folder() / "rollback-started.json").exists())
+        self.assertNotIn("Rollback verified", output)
+        self.assertEqual(len((self.root / "regress-calls.jsonl").read_text().splitlines()), 1)
+
     def run_keyboard_fixture(self, *, deploy, success_on=1, helper_error=False, ax_trusted=True, ax_front_unavailable=False):
         self.prepare_manual_login(deploy=deploy)
         self.state.update(login_window_on_boots=[2], login_on_submit=success_on, keyboard_error=helper_error,
@@ -1723,6 +1763,8 @@ finally:
             self.assertIn("After login run: sudo sh /private/var/piano/userland/install.sh --check", output)
             self.assertNotIn("STOP:", output)
             self.assertNotIn("FAIL", output)
+            self.assertIn("Regress read-back: not run (login pending)", output)
+            self.assertFalse((self.root / "regress-calls.jsonl").exists())
         if attempts == 2:
             self.assertEqual(sum(seconds for n, seconds in delays if n == 4), 45 + 20)
         if not success:

@@ -1552,6 +1552,11 @@ class Install:
                     self.log("Retry command: " + self.resume_command())
                 raise Stop(f"Boot {number}: {outcome}")
             if deployed or number == self.args.boots:
+                if outcome == PENDING_LOGIN:   # the pad waits at the login window: the session rows cannot be read yet
+                    self.log("Regress read-back: not run (login pending); after the login: "
+                             f"tooling/regress/run-regress.py {self.args.pad}")
+                else:
+                    require(self.readback_regress() == 0, f"FAIL read-back: a fixed tablet bug is back ({self.run / 'regress'})")
                 return
 
     def resume_command(self):
@@ -1957,6 +1962,15 @@ class Install:
                     raise
             self.boot_series(esp, rows, manifest_matches)
             pad_resume.save(self.run / "install-complete.json", {"sha": esp.sha})
+
+    def readback_regress(self):
+        """The fixed-bug read-backs (tooling/regress/README.md): every owner-free row of checks.tsv on the installed system."""
+        log = self.run / "regress.log"
+        result = self.command([os.environ.get("PAD_INSTALL_PYTHON") or "python3", "-B", self.repo / "tooling/regress/run-regress.py",
+                               self.args.pad, "--out", self.run / "regress"], log, float(os.environ.get("PAD_INSTALL_REGRESS_TIMEOUT", "1800")))
+        summary = [line for line in result.stdout.splitlines() if line.startswith("RESULT")]
+        self.log(f"Regress read-back: {summary[-1] if summary else f'no RESULT line (exit {result.returncode})'}")
+        return result.returncode
 
     def verify_current_gui(self):
         self.log(f"Run folder: {self.run}")
