@@ -97,6 +97,10 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
   a read-back that runs as another account FAILs on the header count, it never passes). The table's form was read on the
   build Mac only, so the row is `UNVERIFIED` on the pad until a run prints it. A label the owner had disabled before the
   unit (the receipt's original `true`) stays disabled by design and reads FAIL here, naming the label.
+* `video-arena-kva` reads the page-list backing's arena line (`kernel-va-bytes`, a direct session's two views under 32 MiB), a
+  line no pad has printed yet: its healthy form is the host's. On an image whose arenas still hold two kernel mappings each it
+  FAILs, as it should (no line carries a kernel VA, and the third 4K arena's refusal is in the log); a session that copies its
+  pictures out is not judged by the 32 MiB (its line names its RAW views).
 * A need that an install flow never meets (`slept`, `vp09`) leaves its row SKIP. Run with `--sleep-once` after an install,
   and after a VP9 clip, to judge them.
 

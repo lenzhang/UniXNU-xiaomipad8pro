@@ -54,6 +54,14 @@ AERIAL = ("2026-12-08 09:24:36.646 Df kernel.development[0:c1e] (PianoVideo) Pia
           "hardware-decode 1")
 BESIDE = ("2026-12-08 09:24:40.001 Df kernel.development[0:c1e] (PianoVideo) PianoVideoVT row66 v4: +dec pid {pid} admitted beside "
           "a live decoder (live 2, client limit 16, native limit 16): both decode in hardware, each closes alone")
+# The page-list backing's arena line (VideoArena.h PageArena): read in the code, printed by no pad yet. Before it each arena
+# held two kernel mappings of itself and the third concurrent 4K arena was refused (REA-ledger1's gate B).
+ARENA = ("2026-12-09 10:01:02.003 Df kernel.development[0:1e] (PianoVideo) PianoVideo: session arena allocated bytes 717225984 "
+         "pages 175104 pa-runs 175104 alloc-us 183442 kernel-va-bytes 14155776 views 2")
+ARENA_REFUSED = ("2026-12-09 10:01:02.003 Df kernel.development[0:1e] (PianoVideo) PianoVideo: session arena allocated bytes "
+                 "717225984 pages 175104 pa-runs 175104 alloc-us 183442\n"
+                 "2026-12-09 10:01:03.500 Df kernel.development[0:1e] (PianoVideo) PianoVideo: session arena allocation refused "
+                 "bytes 717225984")
 VT = ("park-ms 500 created 30 refused-client-busy 0 refused-other 0 started 0 declined-envelope 8 rejected-format 0 native-busy 0 "
       "prepare-failed 0 closed 0 parked 0 parked-frames 0 retired 0 frames-in 0 frames-out 0 {errors} last-refused pid 0 idle-ms 0 "
       "pending 0 last-declined 3840x2160 last-native-busy pid 0 rc 0 au-cap 4194304 largest-au 0")
@@ -106,6 +114,7 @@ HEALTHY = [
     ["machdep.piano_video_direct_state", DIRECT.format(wide=1), 0, 0, None],
     ["row66 sync-completion", LOG + AERIAL, 0, 0, None],
     ["length(a)", "aerial-pids 1 beside-admits 0\n", 0, 0, None],
+    ["PianoVideo: session arena a", LOG + ARENA, 0, 0, None],
     ["-stats pid,mem", "170   1903M\n170   1905M+\n", 0, 0, None],
     ["machdep.piano_sleep", SLEEP.format(suspends=1, last=90091, who="rtc"), 0, 0, None],
     ["console-uid=", "console-uid=501\nfinder=up", 0, 0, None],
@@ -208,6 +217,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
      "has not completed the NTB IN armed 2 s ago on a live link: ended so that TX goes on (1 so far)\n"],
     ["machdep.piano_video_direct_state", DIRECT.format(wide=0)],
     ["length(a)", "aerial-pids 1 beside-admits 1\n"],
+    ["PianoVideo: session arena a", LOG + ARENA_REFUSED],
     ["-stats pid,mem", "170   1903M\n170   1990M+\n"],
     ["console-uid=", "console-uid=0\nfinder=down"],
     ["piano-userland/pmset-defaults", PMSET_SKIPPED + PMSET_SET_BATTERY],
@@ -224,7 +234,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=19 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 1 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=20 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 1 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -239,15 +249,16 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.rig.failed(), {"cpus-8-online", "cpuidle-8-cpus-idle", "clock-boot-calendar", "clock-wall-after-sync",
                                             "display-state-consistent", "backlight-auto", "flips-over-copies-while-lit",
                                             "smmu-translation-on", "ncm-no-ntb-in-timeouts", "video-core-not-quarantined",
-                                            "aerial-one-session", "ws-mem-flat-idle", "hid-login-console-session",
+                                            "aerial-one-session", "video-arena-kva", "ws-mem-flat-idle", "hid-login-console-session",
                                             "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=16 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=17 SKIP=4", result.stdout)
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
         self.assertIn("has not completed the NTB IN", self.rig.rows["ncm-no-ntb-in-timeouts"][1])
         self.assertIn("f1=0, c1=1255, f2=0, c2=1863", self.rig.rows["flips-over-copies-while-lit"][1])
+        self.assertIn("'n >= 1' is false", self.rig.rows["video-arena-kva"][1])   # no arena line carries its kernel VA
 
     def test_the_rows_a_need_holds_back_run_once_the_boot_shows_it(self):
         # 45 s into a boot whose kernel clock is 60330 s behind, a VP9 clip asked and answered with -19, a spurious wake
@@ -436,7 +447,7 @@ class ChecksFileTests(unittest.TestCase):
                        "clock-wall-after-sync", "clock-early-boot", "backlight-auto", "flips-over-copies-while-lit",
                        "ncm-no-ntb-in-timeouts", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake", "smmu-translation-on",
                        "ws-mem-flat-idle", "hid-login-console-session", "video-core-not-quarantined", "vp9-first-psc-no-quarantine",
-                       "aerial-hw-decode", "aerial-one-session", "boot-quiet-r1-not-disabled"):
+                       "aerial-hw-decode", "aerial-one-session", "boot-quiet-r1-not-disabled", "video-arena-kva"):
             self.assertIn(wanted, ids)
 
     def test_every_oid_a_command_names_is_registered_in_the_tree(self):
