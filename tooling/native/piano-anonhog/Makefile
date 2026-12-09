@@ -17,4 +17,5 @@ $(OUT)/piano-anonhog: piano-anonhog.c Makefile
 SMOKE_OUT ?= ../../../out/swap-pressure-smoke
 smoke: all
 	bash ../swap-pressure-run.sh --anonhog "$(OUT)/piano-anonhog" --cap-mib 512 --step-mib 128 --hold-seconds 3 \
-	    --grace-seconds 5 --out "$(SMOKE_OUT)"
+	    --grace-seconds 5 --out "$(SMOKE_OUT)"; rc=$$?; \
+	  test $$rc -eq 2 && grep -q '^SWAPRUN VERDICT VOID-no-swap' "$(SMOKE_OUT)/report.txt" && echo "smoke: VOID-no-swap as expected"
