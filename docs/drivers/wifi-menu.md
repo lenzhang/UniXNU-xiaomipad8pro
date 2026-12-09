@@ -556,7 +556,15 @@ carries 75 and Associate2's two MFP bits 48 and 52 exactly while `piano-wifi-sae
 rollback `piano-wifi-sae=0` also takes the WPA3 join out of the menu. One line at start names the advertised set:
 `capabilities (get 12) 1 TKIP, 2 AES, ... 75 WPA3-SAE [SAE lane on]`; the first request after a flip of
 `machdep.piano_wifi_sae` logs the three bits going or coming (REA ledger 18, 2026-12-09). Which `h0c` word one real menu join
-carries, and the join itself, are the tablet gate's to read.
+carries, and the join itself, are the tablet gate's to read, and the gate judges a join by the word it read (review P1-1,
+2026-12-09): a WPA2/WPA3 transition access point is **not** assumed to join through the WPA2-PSK path any more. With 75
+advertised, Apple's documented choice on WPA3-capable hardware is WPA3 Personal (inferred; not confirmed in the airportd
+listing), so the accepted line's word decides. `h0c 0x1000` makes that join part of the **SAE** gate (`machdep.piano_wifi_sae_state`
+joins and verified at least 1, the SHA-256 four-way, the 600-ping soak); `h0c 0x08` keeps it on the **WPA2** gate, which then
+needs a WPA2-only access point or network name of its own. The read-back row `wifi-menu-join-600-ping`
+(tooling/regress/checks.tsv) judges every install this way and never SKIPs: it FAILs on a word that is neither, on a boot with no
+accepted line, and on an accepted SAE join that was never verified. The rollback stays consistent: `piano-wifi-sae=0` takes the
+three bits away and the transition network goes back to `0x08`.
 
 The other sizes: **AUTH_TYPE** 16 bytes (version, lower, upper, reserved, all 32-bit words; a 12-byte legacy set form is accepted
 as a compatibility convenience; lower 1 = open system, upper `0x10` = WPA2-Personal in our working binding). **RSN_IE** 264 bytes
