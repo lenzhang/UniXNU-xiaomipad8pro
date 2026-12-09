@@ -17,6 +17,8 @@
 #     best-effort runtime bootout for com.apple.mobileactivationd only, which is
 #     already disabled in disabled.plist yet loaded due to launchd force-enabled).
 #   - Preserves Weather, desktop widgets, and core OS and hardware services.
+#   - Gives back what a list no longer names: the receipt entry is retired, and the eight R1
+#     calendar jobs (2026-12-09) are each enabled again once (launchctl enable, no bootstrap).
 #
 # Usage:
 #   piano-boot-quiet.sh [--profile recommended|minimal] [--include-home] [--uid 501]
@@ -32,6 +34,7 @@ umask 077
 R=${PIANO_USERLAND_ROOT:-}
 STATE=$R/private/var/db/piano-userland/boot-quiet
 RECEIPT=$STATE/receipt.tsv
+R1_RECEIPT=$STATE/r1-restore.tsv
 POWERNAP_ORIG=$STATE/powernap.orig
 LOCK=$STATE/policy.lock
 POLICY_VER=bootquiet1
@@ -142,6 +145,32 @@ com.apple.knowledgeconstructiond
 com.apple.spotlightknowledged
 com.apple.spotlightknowledged.importer
 com.apple.spotlightknowledged.updater
+'
+
+# ---------------------------------------------------------------------------
+# Restore batch R1 (2026-12-09, the boot-quiet phase 2 REA): the eight one-shot calendar jobs
+# that left the lists above. launchctl disable persists in launchd's override database, so
+# taking a label out of a list does not by itself give the job back.
+# Each of the eight is enabled again once, by reenable_r1() below, in the domain it was disabled
+# in: disabled -> launchctl enable; not disabled -> nothing; no bootstrap (launchd loads and
+# schedules a calendar job itself, at its next boot or login). r1-restore.tsv is the receipt that
+# makes it once: one line per label (DOMAIN LABEL state), written when the label is settled, so
+# the step never looks at that label again and the owner's own later choice stands. A label the
+# unit's receipt names leaves that receipt with the step; one the owner had disabled before the
+# unit (original true) is recorded "kept" and stays disabled.
+# ---------------------------------------------------------------------------
+R1_SYS='
+com.apple.usbctelemetryd
+com.apple.csrutil.report
+com.apple.logkextloadsd
+com.apple.systemstats.daily
+'
+
+R1_GUI='
+com.apple.pluginkit.pkreporter
+com.apple.appleseed.seedusaged
+com.apple.loginwindow.LWWeeklyMessageTracer
+com.apple.speech.speechdatainstallerd
 '
 
 say() {
@@ -297,6 +326,18 @@ receipt_add() {
   } > "$RECEIPT.new" && mv -f "$RECEIPT.new" "$RECEIPT"
 }
 
+# DOM LABEL: the original the receipt recorded (true|false|default), or nothing.
+receipt_orig() {
+  [ -f "$RECEIPT" ] || return 0
+  awk -v d="$1" -v l="$2" '$1 == d && $2 == l { print $3; exit }' "$RECEIPT"
+}
+
+# DOM LABEL: take that entry out of the receipt (atomic rewrite; nothing to do without an entry).
+receipt_drop() {
+  [ -f "$RECEIPT" ] || return 0
+  awk -v d="$1" -v l="$2" '!($1 == d && $2 == l)' "$RECEIPT" > "$RECEIPT.drop" && mv -f "$RECEIPT.drop" "$RECEIPT"
+}
+
 write_status() {
   printf '%s\n' "$*" > "$STATE/status.new" && mv -f "$STATE/status.new" "$STATE/status"
 }
@@ -330,6 +371,7 @@ do_dry_run() {
         printf '  RETIRE %-9s %-48s no list names it -> back to %s\n' "$dom" "$label" "$orig"
     done < "$RECEIPT"
   fi
+  printf '  R1     one-time enable: %s of 8 label(s) still to look at (launchctl enable only; no bootstrap)\n' "$(r1_open)"
   pn=$(read_ac_powernap)
   printf '  PMSET AC powernap=%s -> 0\n' "$pn"
   say "DRY-RUN complete (zero changes made)"
@@ -349,6 +391,12 @@ do_apply() {
   fi
 
   domain_present "$GUI_DOMAIN" && gui_up=1
+
+  # The one-time enable of the R1 labels comes first: each is looked at once, then never again.
+  reenable_r1 || { say "FAIL cannot write $R1_RECEIPT"; exit 1; }
+  errs=$((errs + R1_ERRS))
+  pending=$((pending + R1_WAIT))
+  [ "$R1_GIVEN" -gt 0 ] && fe_note="$fe_note r1=$R1_GIVEN"
 
   retire_stale || { say "FAIL cannot rewrite the receipt for retired labels"; exit 1; }
   errs=$((errs + RETIRE_ERRS))
@@ -492,7 +540,7 @@ do_boot() {
 # --status
 # ---------------------------------------------------------------------------
 do_status() {
-  local dom label cur ld ok=0 drift=0 pending=0 pn last=''
+  local dom label cur ld ok=0 drift=0 pending=0 pn last='' r1_wait
   if [ ! -f "$RECEIPT" ]; then
     say "NOT_APPLIED no receipt at $RECEIPT"
     exit 1
@@ -531,7 +579,9 @@ do_status() {
     say "FAIL last policy run failed; inspect $STATE/status"
     exit 1
   fi
-  if [ "$pending" -gt 0 ] || [ "$last" = PENDING ]; then
+  r1_wait=$(r1_open)
+  [ "$r1_wait" -eq 0 ] || say "R1 pending: the one-time enable of $r1_wait label(s) waits for the next apply or login pass"
+  if [ "$pending" -gt 0 ] || [ "$r1_wait" -gt 0 ] || [ "$last" = PENDING ]; then
     say "PENDING ok=$ok ac_powernap=$pn (GUI policy waiting for login or apply)"
     exit 0
   fi
@@ -592,7 +642,9 @@ restore_entry() {
 # A receipt entry whose label no list names any more (taken out of this script, as
 # com.apple.siriactionsd on 2026-12-01) is given its recorded original back and leaves
 # the receipt, so removing a label from a list undoes it on installed systems too. An
-# entry whose user domain does not exist yet waits for the login pass (RETIRE_WAIT).
+# entry whose user domain does not exist yet waits for the login pass (RETIRE_WAIT). The
+# R1 labels are the one-time enable's (reenable_r1 below): an entry it has not settled
+# stays in the receipt untouched, and is never bootstrapped by hand.
 RETIRED=0
 RETIRE_WAIT=0
 RETIRE_ERRS=0
@@ -604,6 +656,10 @@ retire_stale() {
   while IFS='	' read -r dom label orig; do
     [ -n "$dom" ] || continue
     if is_listed "$dom" "$label"; then
+      printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
+      continue
+    fi
+    if r1_is_open "$dom" "$label"; then
       printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
       continue
     fi
@@ -621,6 +677,98 @@ retire_stale() {
     printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
   done < "$RECEIPT"
   mv -f "$RECEIPT.keep" "$RECEIPT"
+}
+
+# r1-restore.tsv names DOM LABEL, whatever its state; "open" (an empty state) is a label the
+# one-time enable has not settled yet.
+r1_has() {
+  [ -f "$R1_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l { f=1; exit 0 } END { exit !f }' "$R1_RECEIPT"
+}
+
+r1_is_open() {
+  [ -f "$R1_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l && $3 == "" { f=1; exit 0 } END { exit !f }' "$R1_RECEIPT"
+}
+
+# The R1 labels the one-time enable still has to settle: the open lines of r1-restore.tsv, or all
+# of them before that receipt exists.
+r1_open() {
+  local n=0 dom label state
+  if [ -f "$R1_RECEIPT" ]; then
+    while IFS='	' read -r dom label state; do
+      [ -n "$dom" ] && [ -z "$state" ] && n=$((n + 1))
+    done < "$R1_RECEIPT"
+  else
+    for label in $R1_SYS $R1_GUI; do n=$((n + 1)); done
+  fi
+  printf '%s\n' "$n"
+}
+
+# R1_GIVEN labels enabled again this run; R1_WAIT labels waiting for the login pass; R1_ERRS failures.
+R1_GIVEN=0
+R1_WAIT=0
+R1_ERRS=0
+reenable_r1() {
+  local dom label list state eff cur after
+  R1_GIVEN=0; R1_WAIT=0; R1_ERRS=0
+  # Every label of the lists gets its line once. "kept": the unit's receipt says the owner had the
+  # job disabled before the unit; it stays disabled and retire_stale() handles that entry.
+  : > "$R1_RECEIPT.new" || return 1
+  [ ! -f "$R1_RECEIPT" ] || cat "$R1_RECEIPT" >> "$R1_RECEIPT.new"
+  for dom in system "$GUI_DOMAIN"; do
+    case "$dom" in system) list=$R1_SYS ;; *) list=$R1_GUI ;; esac
+    for label in $list; do
+      r1_has "$dom" "$label" && continue
+      if [ "$(receipt_orig "$dom" "$label")" = true ]; then state=kept; else state=''; fi
+      printf '%s\t%s\t%s\n' "$dom" "$label" "$state" >> "$R1_RECEIPT.new" || return 1
+    done
+  done
+  mv -f "$R1_RECEIPT.new" "$R1_RECEIPT" || return 1
+  : > "$R1_RECEIPT.keep" || return 1
+  while IFS='	' read -r dom label state; do
+    [ -n "$dom" ] || continue
+    if [ -n "$state" ]; then
+      printf '%s\t%s\t%s\n' "$dom" "$label" "$state" >> "$R1_RECEIPT.keep"
+      continue
+    fi
+    eff=$dom
+    if [ "$dom" != system ] && ! domain_present "$dom"; then
+      # gui/<uid> and user/<uid> share the per-UID override table; with neither, the login pass.
+      eff=user/${dom#gui/}
+      if ! domain_present "$eff"; then
+        R1_WAIT=$((R1_WAIT + 1))
+        printf '%s\t%s\t\n' "$dom" "$label" >> "$R1_RECEIPT.keep"
+        continue
+      fi
+    fi
+    cur=$(read_override "$eff" "$label") || cur=err
+    case "$cur" in
+      false|default) ;;
+      true)
+        after=err
+        if launchctl enable "$eff/$label" >/dev/null 2>&1; then
+          after=$(read_override "$eff" "$label" 2>/dev/null) || after=err
+        fi
+        if [ "$after" != false ]; then
+          say "FAIL $eff/$label: the one-time enable did not take (got '$after')"
+          R1_ERRS=$((R1_ERRS + 1))
+          printf '%s\t%s\t\n' "$dom" "$label" >> "$R1_RECEIPT.keep"
+          continue
+        fi
+        R1_GIVEN=$((R1_GIVEN + 1))
+        say "restored $eff/$label: disabled before; enabled again, launchd schedules it"
+        ;;
+      *)
+        say "FAIL $eff/$label: unrecognized override '$cur' (one-time enable)"
+        R1_ERRS=$((R1_ERRS + 1))
+        printf '%s\t%s\t\n' "$dom" "$label" >> "$R1_RECEIPT.keep"
+        continue
+        ;;
+    esac
+    # Settled: the line records what the override was, and the unit's own receipt entry leaves.
+    receipt_drop "$dom" "$label"
+    printf '%s\t%s\t%s\n' "$dom" "$label" "$cur" >> "$R1_RECEIPT.keep"
+  done < "$R1_RECEIPT"
+  mv -f "$R1_RECEIPT.keep" "$R1_RECEIPT"
 }
 
 # ---------------------------------------------------------------------------
