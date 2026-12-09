@@ -11,7 +11,7 @@
  *   B  no layout change: the zones VA claim 12 -> 8 GiB (ZONE_MAP_MAX 8 -> 5 GiB) and the compressor pool capped.
  *
  * Every row at the physmap slide the boot drew and at the worst slide (ARM64_PHYSMAP_SLIDE_RANGE, 1 GiB). The model
- * and its constants are the ones private/host-checks/20261207-memory/kmem_range_23g_check.c (REA-kmem-range-23g.md)
+ * and its constants are the ones the maintainer's kmem_range_23g host check (REA kmem-range-23g, 2026-12-07)
  * read off the pinned tree: kmem_add_extra_claims (vm_kern.c:3055-3179: free = hole - claims, UNSIGNED, /3 with
  * KERNEL_PTR_SPLIT off), the claim sizes (zalloc.c, vm_compressor.c, bsd_init.c, unix_startup.c, uipc_mbuf.c,
  * ipc_init.c), VM_MIN/VM_MAX (mach/arm/vm_param.h non-CTRR), VREGION1 (pmap.c), the aperture (arm_vm_init.c).
