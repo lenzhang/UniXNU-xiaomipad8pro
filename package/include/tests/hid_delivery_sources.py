@@ -21,10 +21,10 @@ FUNCTIONS = (
     ('piano_touch_send_native.inc', 'PianoTouch/PianoTouch.cpp',
      'bool PianoTouch::sendNative(const uint8_t *bytes)'),
     ('piano_keyboard_send.inc', 'PianoKeyboard/PianoKeyboard.cpp',
-     'IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)'),
+     'IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length, Origin origin)'),
     # The cover trackpad's multitouch frames (piano-keyboard-mt=1): the second device a trackpad touch leaves by.
     ('piano_keyboard_send_mt.inc', 'PianoKeyboard/PianoKeyboard.cpp',
-     'void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)'),
+     'void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now, Origin origin)'),
     # The power changes (CoverPower.h steps) and the reports releaseAll makes for them.
     ('piano_keyboard_apply_cover.inc', 'PianoKeyboard/PianoKeyboard.cpp',
      'void PianoKeyboard::applyCover(CoverPower::Step step, const char *why)'),
@@ -34,6 +34,10 @@ FUNCTIONS = (
      'bool hidSend(uint8_t kind, const uint8_t *bytes, unsigned length)'),
 )
 STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+# The origin of a report releaseAll made: the only reports that skip the user-activity tickle (HidDescriptors.h Origin).
+QUIET_ORIGIN = 'Origin::driver'
+RELEASE_ALL = 'void PianoKeyboard::releaseAll()'
+COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
 
 
 def function(source, head):
@@ -54,6 +58,16 @@ def function(source, head):
     raise SystemExit(f'hid_delivery_sources: "{head}" does not close')
 
 
+def quiet_route(source):
+    """The origin that skips the user-activity tickle is releaseAll's alone: no report of the cover's is silenced with it."""
+    code = COMMENT.sub('', source)
+    written = code.count(QUIET_ORIGIN)
+    inside = COMMENT.sub('', function(source, RELEASE_ALL)).count(QUIET_ORIGIN)
+    if not inside or written != inside:
+        raise SystemExit(f'hid_delivery_sources: "{QUIET_ORIGIN}" is written {written} times in the source, {inside} of them in '
+                         'releaseAll: the reports that skip the user-activity tickle must be releaseAll\'s alone')
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
@@ -61,6 +75,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     for name, path, head in FUNCTIONS:
         (out / name).write_text(function((PACKAGE / path).read_text(), head))
+    quiet_route((PACKAGE / 'PianoKeyboard/PianoKeyboard.cpp').read_text())
 
 
 if __name__ == '__main__':

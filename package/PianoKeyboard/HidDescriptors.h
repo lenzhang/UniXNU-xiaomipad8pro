@@ -25,6 +25,11 @@ constexpr uint32_t kVendorId = 0x1af4, kProductId = 0x504b;
 
 enum class Kind : uint8_t { keyboard, pointer, touchpad };
 
+// Who a report is from, for the user-activity tickle after macOS took it (PianoHidActivity.h; PianoKeyboard.cpp send and sendMt).
+// cover: the cover sent it (a key, a button, a finger): the user's doing, IOHIDSystem counts it. driver: releaseAll made it (a
+// display off, a system sleep, a detach, a closing cover): nobody pressed it, and a dark display must stay dark.
+enum class Origin : uint8_t { cover, driver };
+
 constexpr uint8_t kKeyboardDescriptor[] = {
   0x05, 0x01,         // Usage Page (Generic Desktop)
   0x09, 0x06,         // Usage (Keyboard)

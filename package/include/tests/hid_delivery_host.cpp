@@ -125,8 +125,9 @@ struct PianoKeyboard {
     ++unblanks;
     if (!retry && gDrained) gDrained(*this);
   }
-  IOReturn send(pianokeyboard::Kind kind, const uint8_t *bytes, unsigned length);
-  void sendMt(const pianokeyboard::CoverMtFrame &frame, uint64_t now);
+  IOReturn send(pianokeyboard::Kind kind, const uint8_t *bytes, unsigned length,
+                pianokeyboard::Origin origin = pianokeyboard::Origin::cover);
+  void sendMt(const pianokeyboard::CoverMtFrame &frame, uint64_t now, pianokeyboard::Origin origin = pianokeyboard::Origin::cover);
   void releaseAll();
   void applyCover(CoverPower::Step step, const char *why);
 };

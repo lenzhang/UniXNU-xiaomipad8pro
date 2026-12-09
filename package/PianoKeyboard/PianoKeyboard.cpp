@@ -89,7 +89,9 @@
 //                               the sleep line asserted, no keep-alive, no frame read; on -> the sleep line released, gpio97
 //                               awaited, frames drained, 0x25 = 1, LEDs and backlight; gpio95 rising while blanked wakes the MCU
 //                               early when the display may wake now (PianoPolicy's answer, else cover open and attached). A system
-//                               sleep blanks too; its wake unblanks only with the display on or not known. Default 1
+//                               sleep blanks too; its wake unblanks only with the display on or not known. At the off, and at a system
+//                               sleep, a detach or a closing cover, everything held is released to macOS as Origin::driver: delivered,
+//                               never a user-activity tickle (releaseAll; 2026-12-10, a dark display must stay dark). Default 1
 //   With PianoPolicy, piano-keyboard-lid stays 0 (PianoPolicy tells IOPMrootDomain the clamshell; this driver keeps publishing the
 //   hall, the attach bit and gpio95 with a message per change).
 // System sleep: in the power tree; off parks the serving thread (no I2C; with piano-keyboard-blank=1 the MCU blanked first), masks
@@ -574,7 +576,8 @@ public:
   Kind fKind = Kind::keyboard;
   void (*fLeds)(void *, uint8_t) = nullptr;
   void *fLedsContext = nullptr;
-  // A report macOS took was the user's doing: send tickles IOHIDSystem through this, keys and trackpad pointer reports alike (PianoHidActivity.h).
+  // A report of the cover's that macOS took was the user's doing: send tickles IOHIDSystem through this, keys and trackpad pointer
+  // reports alike (PianoHidActivity.h). releaseAll's reports are delivered through the same device without the tickle.
   pianohid::SystemUserActivity fActivity;
 
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
@@ -627,8 +630,8 @@ public:
   pianotouch::MtSurface fSurface = {kMtCoverSurfaceWidth, kMtCoverSurfaceHeight};   // the cover's, not MtHid.h's square family
   volatile uint8_t fAsked = 0;          // the report a setReport 0x01 asked about
   volatile uint32_t fGets = 0, fSets = 0, fUnknown = 0, fLogged = 0;
-  // A frame macOS took was the user's doing: sendMt tickles IOHIDSystem through this (PianoHidActivity.h). Its own limiter: this is a
-  // second device beside the trackpad's pointer device, which send tickles through its own.
+  // A frame of the cover's that macOS took was the user's doing: sendMt tickles IOHIDSystem through this (PianoHidActivity.h). Its own
+  // limiter: this is a second device beside the trackpad's pointer device, which send tickles through its own.
   pianohid::SystemUserActivity fActivity;
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
   IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
@@ -772,8 +775,8 @@ class PianoKeyboard : public IOService {
   bool sendCommand(const Command &cmd, bool log = false);
   bool sendCommand(uint8_t cmd, uint8_t value, const char *what) { return sendCommand({cmd, value, what}); }
   void authAnswer(const Report &r);
-  IOReturn send(Kind kind, const uint8_t *bytes, unsigned length);
-  void sendMt(const CoverMtFrame &frame, uint64_t now);
+  IOReturn send(Kind kind, const uint8_t *bytes, unsigned length, Origin origin = Origin::cover);
+  void sendMt(const CoverMtFrame &frame, uint64_t now, Origin origin = Origin::cover);
   void backlight(int value, const char *why);
   void published(const char *what);
   bool waitForEdge(uint32_t ms, bool detached = false);
@@ -1422,7 +1425,11 @@ void PianoKeyboard::ledRequest(void *self, uint8_t leds)
 
 static pianogpuboost::InputBoostSender gGpuBoost;   // zero-initialised: PianoA830's piano-gpu-boost (PianoGpuBoost.h)
 
-IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)
+// One report to macOS. origin says whose it is. A report the cover sent is the user's doing: once macOS took it, IOHIDSystem counts
+// it as user activity (PianoHidActivity.h). A report releaseAll made (Origin::driver) is delivered the same way and is not counted:
+// live on pad2 (2026-12-10, no cover), with every release counted, each display off woke the display again 60-90 ms later and
+// `pmset sleepnow` never slept (releaseAll runs at the off, and a device's first report always tickles).
+IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length, Origin origin)
 {
   PianoKeyboardHID *hid = fHid[kind == Kind::keyboard ? 0 : 1];
   if (!hid) return kIOReturnNotReady;
@@ -1433,7 +1440,7 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)
   ++fSent;
   if (rc == kIOReturnSuccess) {
     gGpuBoost.note();
-    hid->fActivity.tickle(hid);   // IOHIDSystem counts the key or the trackpad report as user activity (ledger 25)
+    if (origin == Origin::cover) hid->fActivity.tickle(hid);   // IOHIDSystem counts the key or the trackpad report as user activity (ledger 25)
   }
   if (rc != kIOReturnSuccess && (++fSendErrors <= 5 || fSendErrors % 1000 == 0))
     note("%s: handleReport %#x (%u failures)", deviceInfo(kind).product, rc, fSendErrors);
@@ -1442,8 +1449,9 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)
 
 // One multitouch frame to macOS (MtHid.h's report 0x02), its timestamp in ms since the device's publish epoch (24-bit,
 // wrapping ~35 min; PianoTouch's sendMt pattern, the stamp monotonic over the dtMs of an end sequence). A frame macOS took was
-// the user's doing: under the default piano-keyboard-mt=1 a touch of two or more fingers leaves by here, not by send.
-void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
+// the user's doing: under the default piano-keyboard-mt=1 a touch of two or more fingers leaves by here, not by send. releaseAll's
+// end sequence leaves by here too, as Origin::driver: delivered, not counted (send).
+void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now, Origin origin)
 {
   if (!fMtHid) return;
   const uint64_t stamp = now + frame.dtMs;
@@ -1455,7 +1463,7 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
   const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
   ++fMtSent;
-  if (rc == kIOReturnSuccess) fMtHid->fActivity.tickle(fMtHid);   // IOHIDSystem counts the cover trackpad's multitouch frame as user activity (ledger 25)
+  if (rc == kIOReturnSuccess && origin == Origin::cover) fMtHid->fActivity.tickle(fMtHid);   // IOHIDSystem counts the cover trackpad's multitouch frame as user activity (ledger 25)
   if (rc != kIOReturnSuccess && (++fMtErrors <= 5 || fMtErrors % 1000 == 0))
     note("mt: handleReport %#x (%u failures)", rc, fMtErrors);
   if (fMtSent <= 40) {
@@ -1471,20 +1479,24 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
   }
 }
 
+// Everything down is released to macOS: at a display off (piano-keyboard-blank=1), a system sleep, a detach, a closing cover
+// (piano-keyboard-lid-drop=1). The reports are this driver's, not the cover's: nobody pressed them, so they go out as Origin::driver,
+// delivered and never a user-activity tickle. A key or a touch the cover sends meanwhile goes by send as always and does tickle.
+// Host-tested as the kext's own text: package/include/tests/hid_delivery_host.cpp.
 void PianoKeyboard::releaseAll()
 {
   const uint8_t keyboard[kKeyboardBytes] = {kIdKeyboard}, consumer[kConsumerBytes] = {kIdConsumer};
   uint8_t pointer[kPointerBytes];
   Pointer::release(pointer);
-  send(Kind::keyboard, keyboard, sizeof keyboard);
-  send(Kind::keyboard, consumer, sizeof consumer);
-  send(Kind::touchpad, pointer, sizeof pointer);
+  send(Kind::keyboard, keyboard, sizeof keyboard, Origin::driver);
+  send(Kind::keyboard, consumer, sizeof consumer, Origin::driver);
+  send(Kind::touchpad, pointer, sizeof pointer, Origin::driver);
   // The multitouch device's end sequence for whatever a detach or a blank leaves tracked (lift, gone, empty).
   if (fMtHid) {
     CoverMtOut mo;
     fPointer.mtRelease(&mo);
     const uint64_t now = nowMs();
-    for (unsigned i = 0; i < mo.frameCount; ++i) sendMt(mo.frames[i], now);
+    for (unsigned i = 0; i < mo.frameCount; ++i) sendMt(mo.frames[i], now, Origin::driver);
   }
   fPointer.reset();
   fKeyFilter.reset();
