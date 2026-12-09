@@ -276,6 +276,73 @@ void levels() {
   });
 }
 
+// AV1: the parser, then the av1C itself - the four header bytes plus the configOBUs every real MP4 carries (a
+// SEQUENCE_HEADER OBU, with or without a temporal delimiter or a metadata OBU). The record's profile, seq_level_idx and
+// bit depth must agree with that sequence header; anything else in the tail is refused.
+void av1Record() {
+  using Record = std::vector<uint8_t>;
+  const auto record = [](const uint8_t *bytes, uint32_t n) { return Record(bytes, bytes + n); };
+  const auto tail = [](const Record &r) { return Record(r.begin() + 4, r.end()); };
+  const auto parses = [](const Record &r) { codec::Config c; return codec::parseAv1(r.data(), uint32_t(r.size()), c); };
+  GROUP("AV1_PARSER", {
+    codec::Config cfg;
+    // av1-4320p30.mp4: Main 8-bit, seq_level_idx 16 (6.0), a 19-byte av1C carrying its sequence header.
+    CHECK(codec::parseAv1(kAv1C8K, sizeof kAv1C8K, cfg));
+    CHECK(cfg.av1.profile == 0 && cfg.av1.level == 16 && cfg.av1.bitDepth == 8 && cfg.hfiLevel() == 16);
+  });
+  GROUP("AV1C_RECORD", {
+    codec::Config cfg;
+    // The 1080p record (18 bytes) and the 10-bit one, refused by its header byte.
+    CHECK(codec::parseAv1(kAv1C1080, sizeof kAv1C1080, cfg) && cfg.av1.level == 8);
+    CHECK(!codec::parseAv1(kAv1C1080Ten, sizeof kAv1C1080Ten, cfg));
+    // The four header bytes alone stay admitted, and the 18-byte record starts a 1080p session.
+    CHECK(codec::parseAv1(kAv1C1080, 4, cfg) && cfg.av1.level == 8 && codec::parseAv1(kAv1C8K, 4, cfg) && cfg.av1.level == 16);
+    CHECK(decision(formatMessage(cc("av01"), 1920, 1080, kAv1C1080, sizeof kAv1C1080), "accept", false, false, false));
+    CHECK(decision(formatMessage(cc("av01"), 1920, 1080, kAv1C1080Ten, sizeof kAv1C1080Ten), "av1C-configuration", false, false, false));
+    // A record whose header disagrees with its sequence header: bit depth, profile, seq_level_idx, monochrome.
+    Record lie = record(kAv1C1080Ten, sizeof kAv1C1080Ten);
+    lie[2] = 0x0c;
+    CHECK(!parses(lie));
+    lie = record(kAv1C1080, sizeof kAv1C1080); lie[6] |= 0x20;
+    CHECK(!parses(lie));
+    lie = record(kAv1C1080, sizeof kAv1C1080); lie[9] |= 0x08;   // seq_level_idx 9 against the record's 8
+    CHECK(!parses(lie));
+    lie = record(kAv1C1080, sizeof kAv1C1080); lie[16] |= 0x04;  // a monochrome sequence header
+    CHECK(!parses(lie));
+    // A temporal delimiter and a metadata OBU may accompany the sequence header; metadata alone may not stand in for it.
+    Record withTd = record(kAv1C1080, 4), withMeta = record(kAv1C1080, 4), meta = record(kAv1C1080, 4);
+    const Record seq = tail(record(kAv1C1080, sizeof kAv1C1080));
+    const uint8_t td[] = {0x12, 0x00}, metadata[] = {0x2a, 0x01, 0x00}, frame[] = {0x32, 0x02, 0x00, 0x00};
+    withTd.insert(withTd.end(), std::begin(td), std::end(td)); withTd.insert(withTd.end(), seq.begin(), seq.end());
+    withMeta.insert(withMeta.end(), seq.begin(), seq.end()); withMeta.insert(withMeta.end(), std::begin(metadata), std::end(metadata));
+    meta.insert(meta.end(), std::begin(metadata), std::end(metadata));
+    CHECK(parses(withTd) && parses(withMeta) && !parses(meta));
+    // Frame data, a trailing byte, a dirty padding bit, a wrong or truncated size, a reserved OBU bit: all refused.
+    Record bad = record(kAv1C1080, sizeof kAv1C1080);
+    bad.insert(bad.end(), std::begin(frame), std::end(frame));
+    CHECK(!parses(bad));                                   // frame data
+    bad = record(kAv1C1080, sizeof kAv1C1080); bad.push_back(0);
+    CHECK(!parses(bad));                                   // a trailing byte
+    bad = record(kAv1C1080, sizeof kAv1C1080); bad[17] |= 0x04;
+    CHECK(!parses(bad));                                   // a dirty padding bit
+    bad = record(kAv1C1080, sizeof kAv1C1080); bad[5] = 4;
+    CHECK(!parses(bad));                                   // obu_size short of its payload
+    bad = record(kAv1C1080, sizeof kAv1C1080); bad[4] = 0x08;
+    CHECK(!parses(bad));                                   // an OBU without a size field
+    bad = record(kAv1C1080, sizeof kAv1C1080); bad[4] = 0x0b;
+    CHECK(!parses(bad));                                   // the reserved OBU bit
+    const uint8_t five[] = {0x81, 0x08, 0x0c, 0x00, 0x00};
+    CHECK(!parses(record(five, sizeof five)));             // one tail byte is never a header plus a size
+    // The 8K record through dsta: the av1C is accepted; what then answers is the arena test (VideoArena.h).
+    const bool arenaFits = session::roundedArenaBytes(session::Av1Geometry::arenaBytes(Width, CodedHeight, session::Av1Geometry::MaxN)) != 0;
+    std::printf("  av1 8K layout arena %s one IOVA range\n", arenaFits ? "fits" : "exceeds");
+    vtcontract::FormatReport report;
+    codec::Config config;
+    const auto av1 = formatMessage(cc("av01"), Width, Height, kAv1C8K, sizeof kAv1C8K);
+    CHECK(ask(av1, report, config, true, false, false) == arenaFits);
+    CHECK(!std::strcmp(report.decision, arenaFits ? "accept" : "av1-native-envelope") && config.av1.level == 16);
+  });
+}
 } // namespace
 
 int main() {
@@ -283,6 +350,7 @@ int main() {
   boundaryDimensions();
   boundaryAdmit();
   levels();
+  av1Record();
   std::printf("PianoVideo 8K envelope: %s (%u checks, %u failures)\n", failures ? "FAIL" : "PASS", checks, failures);
   return failures ? 1 : 0;
 }

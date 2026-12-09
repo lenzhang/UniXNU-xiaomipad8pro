@@ -226,7 +226,7 @@ inline bool vp9Configuration(const uint8_t *p,uint32_t n,codec::Config &incoming
 }
 // The av01 shape of the same walk (the SampleDescriptionExtensionAtoms dictionary carries no
 // pinned av1C index either): the one datv entry whose bplist payload parses as an admitted
-// av1C (four header bytes, Main 8-bit 4:2:0, level <= 6.1). A second parseable entry is refused.
+// av1C (its four header bytes plus the configOBUs tail, Main 8-bit 4:2:0, level <= 6.1). A second parseable entry is refused.
 inline bool av1Configuration(const uint8_t *p,uint32_t n,codec::Config &incoming,
                              const uint8_t *&bytes,uint32_t &count) {
   if (!atoms(p,n)) return false;
