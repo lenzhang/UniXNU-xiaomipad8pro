@@ -132,6 +132,7 @@
 #include <PianoPowerContract.h>
 #include <PianoDisplayFollow.h>
 #include <PianoPerfInput.h>   // the input boost's event to PianoThermal (2026-11-22)
+#include <PianoHidActivity.h>   // the user-activity tickle after a report macOS took: HIDIdleTime, the display's sleep clock (ledger 25)
 namespace { pianoperf::InputNotifier gPerfInput; }   // PianoThermal's input boost (PianoPerfInput.h)
 
 using namespace pianokeyboard;
@@ -573,6 +574,8 @@ public:
   Kind fKind = Kind::keyboard;
   void (*fLeds)(void *, uint8_t) = nullptr;
   void *fLedsContext = nullptr;
+  // A report macOS took was the user's doing: send tickles IOHIDSystem through this, keys and trackpad reports alike (PianoHidActivity.h).
+  pianohid::SystemUserActivity fActivity;
 
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
   OSString *newTransportString() const override { return OSString::withCString("I2C"); }
@@ -1425,7 +1428,10 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)
   const IOReturn rc = report ? hid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
   ++fSent;
-  if (rc == kIOReturnSuccess) gGpuBoost.note();
+  if (rc == kIOReturnSuccess) {
+    gGpuBoost.note();
+    hid->fActivity.tickle(hid);   // IOHIDSystem counts the key or the trackpad report as user activity (ledger 25)
+  }
   if (rc != kIOReturnSuccess && (++fSendErrors <= 5 || fSendErrors % 1000 == 0))
     note("%s: handleReport %#x (%u failures)", deviceInfo(kind).product, rc, fSendErrors);
   return rc;

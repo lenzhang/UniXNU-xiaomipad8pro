@@ -59,6 +59,7 @@ PY
     "__asm__(\".section __DATA,__const\\n.p2align 3\\n.globl _piano_keyboard_firmware\\n_piano_keyboard_firmware:\\n.incbin \\\"$O/firmware/MCU_Upgrade.bin\\\"\\n.p2align 3\\n.globl _piano_keyboard_firmware_size\\n_piano_keyboard_firmware_size:\\n.quad $FW_BYTES\\n\");" > "$GEN"
 fi
 "$D/package/common/tests/run.sh"   # PianoIrq.h: the TLMM interrupt encoding and the guards the serving loop uses
+"$D/package/include/tests/run-hid-activity-host.sh" >&2   # the user-activity tickle after a report macOS took (ledger 25): send, compiled out of this source
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/keyboard_host.cpp" -o "$O/host-tests/keyboard_host"
 "$O/host-tests/keyboard_host" ${PIANO_KEYBOARD_NO_FIRMWARE:+--no-firmware} "$O/firmware/MCU_Upgrade.bin" \
   || { echo "Error: PianoKeyboard host tests failed" >&2; exit 1; }
@@ -66,9 +67,10 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoKeyboard "$P/PianoKeyboard.cp
   -I "$P" -I "$HID" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 \
   --obj "${K27_OBJ:-k27-native-obj}" >&2
 KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
-# IOHIDDevice's symbols come from IOHIDFamily, the DRV-2 owner word from PianoA830 (both libraries of the descriptor; PianoA830 is
-# in the kext list, which links before PIANO_EXTRA_KEXTS), resolved by the KC link.
+# IOHIDDevice's symbols and IOHIDSystemActivityTickle (PianoHidActivity.h) come from IOHIDFamily, the DRV-2 owner word from PianoA830
+# (both libraries of the descriptor; PianoA830 is in the kext list, which links before PIANO_EXTRA_KEXTS), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \
-  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ | cut -c1-160 >&2
+  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _IOHIDSystemActivityTickle \
+  --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ | cut -c1-160 >&2
 sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoKeyboard.json" > "$D/out/k27/kext/PianoKeyboard.json"
 echo "$D/out/k27/kext/PianoKeyboard.json"

@@ -17,6 +17,7 @@ HID=$K27_HEADER_ROOT/inc-hid NET=$K27_HEADER_ROOT/inc-net-piano
 [ -f "$NET/IOKit/network/IOEthernetController.h" ] || { echo "Error: no IOKit/network headers at $NET" >&2; exit 1; }
 "$D/package/common/tests/run.sh"      # PianoIrq.h: the interrupt helpers' facts and state machines
 "$D/package/PianoDwc3/tests/run.sh"   # host tests: gadget core (+ NCM), NTB16, TX FIFO plan, SMMU planner, input parser, wait tiers
+"$D/package/include/tests/run-hid-activity-host.sh" >&2   # the user-activity tickle after a report macOS took (ledger 25): hidSend, compiled out of this source
 python3 "$D/tooling/k27/build-native-kext.py" PianoDwc3 "$D/package/PianoDwc3/PianoDwc3.cpp" "$D/package/PianoDwc3/PianoUsbNet.cpp" \
   "$D/package/PianoDwc3/UsbIdentity.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" \
@@ -39,10 +40,11 @@ nm "$D/out/native-kexts/PianoDwc3/UsbIdentity.o" 2> /dev/null | grep -q "T __ZN8
 nm "$D/out/native-kexts/PianoDwc3/PianoUsbNet.o" 2> /dev/null | grep -q "U __ZN8pianousb19unitIdentityMutableEv" ||
   { echo "Error: PianoUsbNet.o does not call the unit identity (a folded constant? UsbDescriptors.h changed?)" >&2; exit 1; }
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
-# IOHIDDevice's and IONetworkingFamily's symbols come from IOHIDFamily and IONetworkingFamily (libraries of the descriptor), PianoA830's
-# lock words from PianoA830 (a library too), resolved by the KC link.
+# IOHIDDevice's and IOHIDSystemActivityTickle's (PianoHidActivity.h) symbols come from IOHIDFamily and IONetworkingFamily's from
+# IONetworkingFamily (libraries of the descriptor), PianoA830's lock words from PianoA830 (a library too), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoDwc3/objects.json" "$KERNEL" \
   --library-prefix __ZN11IOHIDDevice --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice \
+  --library-prefix _IOHIDSystemActivityTickle \
   --library-prefix __ZN20IOEthernetController --library-prefix __ZNK20IOEthernetController --library-prefix __ZTV20IOEthernetController \
   --library-prefix __ZN19IONetworkController --library-prefix __ZNK19IONetworkController --library-prefix __ZN15IONetworkMedium \
   --library-prefix __ZN18IONetworkInterface --library-prefix __ZN19IOEthernetInterface \

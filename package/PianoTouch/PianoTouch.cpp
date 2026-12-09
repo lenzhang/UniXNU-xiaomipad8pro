@@ -146,6 +146,7 @@
 #include <PianoPowerContract.h>
 #include <PianoDisplayFollow.h>
 #include <PianoPerfInput.h>   // the input boost's event to PianoThermal (2026-11-22)
+#include <PianoHidActivity.h>   // the user-activity tickle after a report macOS took: HIDIdleTime, the display's sleep clock (ledger 25)
 namespace { pianoperf::InputNotifier gPerfInput; }   // PianoThermal's input boost (PianoPerfInput.h)
 #ifndef PIANO_TOUCH_LATENCY_HOLD
 #define PIANO_TOUCH_LATENCY_HOLD 0
@@ -623,6 +624,9 @@ class PianoTouchScreen : public IOHIDDevice {
   OSDeclareDefaultStructors(PianoTouchScreen)
 
 public:
+  // A report macOS took was the user's doing, and nothing on macOS's side says so for a Digitizer-page device: sendNative tickles
+  // IOHIDSystem through this (PianoHidActivity.h).
+  pianohid::SystemUserActivity fActivity;
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
   OSString *newTransportString() const override { return OSString::withCString("SPI"); }
   OSString *newManufacturerString() const override { return OSString::withCString("UniXNU"); }
@@ -1991,8 +1995,10 @@ bool PianoTouch::sendNative(const uint8_t *bytes)
   OSSafeReleaseNULL(report);
   if (rc == kIOReturnOffline) __atomic_add_fetch(&fNativeDropped, 1, __ATOMIC_RELAXED);
   else __atomic_add_fetch(&fNativeSent, 1, __ATOMIC_RELAXED);
-  if (rc == kIOReturnSuccess) gGpuBoost.note();
-  else if (__atomic_add_fetch(&fNativeErrors, 1, __ATOMIC_RELAXED) <= 5) note("native: handleReport %#x", rc);
+  if (rc == kIOReturnSuccess) {
+    gGpuBoost.note();
+    fScreen->fActivity.tickle(fScreen);   // IOHIDSystem counts the touch as user activity (ledger 25)
+  } else if (__atomic_add_fetch(&fNativeErrors, 1, __ATOMIC_RELAXED) <= 5) note("native: handleReport %#x", rc);
   return rc == kIOReturnSuccess;
 }
 

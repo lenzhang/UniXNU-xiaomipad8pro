@@ -2,18 +2,19 @@
 // User activity for IOHIDSystem (2026-12-09, ledger 25; the private analysis is host-checks/20261207-known/REA-ledger25-touch-idle.md).
 //
 // HIDIdleTime, the clock the display sleeps by, is stamped only where something calls IOHIDFamily's export
-// IOHIDSystemActivityTickle(SInt32 nxEventType, IOService *sender). In the 27.3 IOHIDFamily the three callers are IOHIDDevice::message
-// (a wake signal), IOHIDEventSystemUserClient::tickle (user space) and IOHIDDevice::handleReportWithTime, whose per-report tickle needs a
-// changed tickle-flagged element (GenericDesktop-page collections only: a Digitizer-page touch screen never has one) and a device no
-// IOHIDEventService has opened. Nothing in the event path from a report to an app calls it. So our reports are delivered, the cursor
-// moves and the touch lands, and are not counted: on pad1 r5u9x a debug-HID pointer move left HIDIdleTime counting (82.9 s to 84.7 s
-// across a move) and the display asleep, where a key press is counted by a route the analysis could not pin. Which of the two gates
-// above keeps our pointer reports out is that document's open half (a live check); the call here needs neither: it lands on the same
-// function.
+// IOHIDSystemActivityTickle(SInt32 nxEventType, IOService *sender). In the 27.3 IOHIDFamily three places call it: IOHIDDevice::message
+// (a wake signal), IOHIDEventSystemUserClient::tickle (a user process's route) and IOHIDDevice::handleReportWithTime, whose per-report
+// tickle needs a changed tickle-flagged element (GenericDesktop-page collections only: a Digitizer-page touch screen never has one)
+// and a device no IOHIDEventService has opened. Nothing in the event path from a report to an app calls it. So a report of ours is
+// delivered and need not be counted: on pad1 r5u9x a debug-HID pointer move left HIDIdleTime counting (82.9 s to 84.7 s across a
+// move) with the display asleep, where a key press is counted, by a route the analysis could not pin. Touch and the cover trackpad
+// were not measured; the call here lands on the same function whichever gate applies.
 //
-// So a device's report delivery point calls its tickle right after IOHIDDevice::handleReport returned kIOReturnSuccess. At most one
-// tickle per device per kMinGapNs: a touch stream runs at 120-240 Hz. A report's form is not this header's to touch.
-// Host test of this class: package/include/tests/hid_activity_host.cpp.
+// So each delivery point of the three real input paths calls the device's tickle right after IOHIDDevice::handleReport returned
+// kIOReturnSuccess: PianoTouch.cpp sendNative (the native touch screen), PianoKeyboard.cpp send (the cover's keys and its trackpad)
+// and PianoDwc3.cpp hidSend (the debug-HID pointer). At most one tickle per device per kMinGapNs: a touch stream runs at 120-240 Hz.
+// The report forms do not change. Host tests: package/include/tests/hid_activity_host.cpp (this class) and hid_delivery_host.cpp
+// (the three delivery points, each compiled out of its kext's own source).
 #ifndef PIANO_HID_ACTIVITY_H
 #define PIANO_HID_ACTIVITY_H
 

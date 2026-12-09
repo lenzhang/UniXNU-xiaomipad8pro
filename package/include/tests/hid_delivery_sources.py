@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Take the three HID report delivery points out of their kext sources for package/include/tests/hid_delivery_host.cpp.
+
+    hid_delivery_sources.py OUT_DIR
+
+Writes OUT_DIR/piano_touch_send_native.inc, piano_keyboard_send.inc and piano_dwc3_hid_send.inc: each function's own text, from its
+head line to its closing brace, so the host test compiles what its kext compiles (the whole source needs the kernel's headers).
+A head that is not in its file exactly once, or a body that does not close, fails: the test must never run on a copy that drifted
+from the source it claims to test.
+"""
+import re
+import sys
+from pathlib import Path
+
+PACKAGE = Path(__file__).resolve().parents[2]
+FUNCTIONS = (
+    ('piano_touch_send_native.inc', 'PianoTouch/PianoTouch.cpp',
+     'bool PianoTouch::sendNative(const uint8_t *bytes)'),
+    ('piano_keyboard_send.inc', 'PianoKeyboard/PianoKeyboard.cpp',
+     'IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)'),
+    ('piano_dwc3_hid_send.inc', 'PianoDwc3/PianoDwc3.cpp',
+     'bool hidSend(uint8_t kind, const uint8_t *bytes, unsigned length)'),
+)
+STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+
+
+def function(source, head):
+    """The function whose head line is `head`: from that line to the line closing its body."""
+    lines = source.split('\n')
+    starts = [i for i, line in enumerate(lines) if line == head]
+    if len(starts) != 1:
+        raise SystemExit(f'hid_delivery_sources: "{head}" is on {len(starts)} lines, expected exactly 1')
+    first = starts[0]
+    if first + 1 >= len(lines) or lines[first + 1] != '{':
+        raise SystemExit(f'hid_delivery_sources: "{head}" is not followed by a brace on the next line')
+    depth = 0
+    for last in range(first + 1, len(lines)):
+        bare = STRING.sub('""', lines[last]).split('//')[0]   # no string literal, no comment: braces count, nothing else does
+        depth += bare.count('{') - bare.count('}')
+        if last > first + 1 and depth == 0:
+            return '\n'.join(lines[first:last + 1]) + '\n'
+    raise SystemExit(f'hid_delivery_sources: "{head}" does not close')
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit(__doc__)
+    out = Path(sys.argv[1])
+    out.mkdir(parents=True, exist_ok=True)
+    for name, path, head in FUNCTIONS:
+        (out / name).write_text(function((PACKAGE / path).read_text(), head))
+
+
+if __name__ == '__main__':
+    main()

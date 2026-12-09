@@ -86,6 +86,7 @@
 #include "../common/PianoIrq.h"
 #include <PianoPowerContract.h>
 #include <PianoPerfInput.h>   // the input boost's event to PianoThermal (2026-11-22)
+#include <PianoHidActivity.h>   // the user-activity tickle after a report macOS took: HIDIdleTime, the display's sleep clock (ledger 25)
 namespace { pianoperf::InputNotifier gPerfInput; }   // PianoThermal's input boost (PianoPerfInput.h)
 #include <PianoHaltTrace.h>
 #include <PianoSpmi.h>   // the SPMI lock and the transactions every kext shares
@@ -2720,6 +2721,8 @@ class PianoUsbHID : public IOHIDDevice {
 
 public:
   uint8_t fKind = 0;
+  // A pointer report macOS took was the user's doing: hidSend tickles IOHIDSystem through this (PianoHidActivity.h).
+  pianohid::SystemUserActivity fActivity;
 
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override
   {
@@ -2756,7 +2759,11 @@ bool hidSend(uint8_t kind, const uint8_t *bytes, unsigned length)
   IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
   const IOReturn rc = report ? hid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
-  if (rc == kIOReturnSuccess) gGpuBoost.note();
+  if (rc == kIOReturnSuccess) {
+    gGpuBoost.note();
+    // The pointer's report is user activity for IOHIDSystem (ledger 25): a move is not counted without this, a key is.
+    if (kind != 0) hid->fActivity.tickle(hid);
+  }
   if (rc != kIOReturnSuccess && ++gHid.sendErrors <= 5) {
     char line[96];
     snprintf(line, sizeof line, "hid: %s handleReport %#x", kHidProducts[kind], rc);

@@ -86,6 +86,7 @@ package/common/tests/irq_host.cpp                      # SUITE: package/common/t
 package/common/tests/shared_addon_host.c               # SUITE: package/common/tests/run-firmware-tests.py generates the shared addon
 package/include/tests/gpu_preset_host.cpp              # SUITE: package/include/tests/run.sh
 package/include/tests/hid_activity_host.cpp            # SUITE: package/include/tests/run-hid-activity-host.sh (ASan/UBSan)
+package/include/tests/hid_delivery_host.cpp            # SUITE: package/include/tests/run-hid-activity-host.sh (ASan/UBSan; the three delivery functions are taken out of the kexts' sources first)
 package/include/tests/mm_votes_host.cpp                # SUITE: package/include/tests/run.sh
 package/include/tests/scm_lock_host.cpp                # SUITE: package/include/tests/run.sh
 package/include/tests/spmi_lock_host.cpp               # SUITE: package/include/tests/run.sh
