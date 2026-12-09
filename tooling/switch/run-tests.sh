@@ -18,4 +18,8 @@ python3 -IB tooling/switch/test-check-fd-patch.py
 c++ -std=c++20 -Wall -Wextra -Werror -Wno-unused-parameter -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I package/PianoDwc3 package/PianoDwc3/tests/bootflag_sdam_host.cpp -o "$out/bootflag_sdam_host"
 "$out/bootflag_sdam_host"
+# The pre-XNU guard header (FD 0009, UniXNU 0013, DarwinBoot 0007 share it): fake-HVC/fake-SPMI harness, incl. the stage byte
+cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -DPIANO_GH_WDT_HOST \
+  -I firmware/bootmenu firmware/bootmenu/test/piano_gh_wdt_test.c -o "$out/piano_gh_wdt_test"
+"$out/piano_gh_wdt_test"
 echo "ALL SWITCH HOST TESTS PASS"
