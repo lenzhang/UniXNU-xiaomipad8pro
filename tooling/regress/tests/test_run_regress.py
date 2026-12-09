@@ -318,7 +318,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=23 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 3 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=23 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -571,13 +571,24 @@ class ChecksFileTests(unittest.TestCase):
                        "ws-mem-flat-idle", "hid-login-console-session", "video-core-not-quarantined", "vp9-first-psc-no-quarantine",
                        "aerial-hw-decode", "aerial-one-session", "boot-quiet-r1-not-disabled", "video-arena-kva",
                        "lock-screen-setting-untouched", "spotlight-flags-not-rewritten", "passd-owner-state-recorded",
-                       "installer-hold-ended", "wifi-menu-join-600-ping"):
+                       "installer-hold-ended", "wifi-menu-join-600-ping", "wifi-phy-report-he-80"):
             self.assertIn(wanted, ids)
 
     def test_the_attended_rows_are_never_owner_free(self):
         """The two rows that need the owner's own act or a finished install are listed, never run on an install."""
         attended = {check.id for check in self.checks if not check.owner_free}
         self.assertLessEqual({"sleep-key-press-wake", "passd-owner-state-recorded", "installer-hold-ended"}, attended)
+
+    def test_wifi_phy_report_requires_the_he_80_join_on_an_attended_run(self):
+        row = next(check for check in self.checks if check.id == "wifi-phy-report-he-80")
+        self.assertFalse(row.owner_free)
+        self.assertEqual(row.ledger, "26")
+        self.assertIn("system_profiler SPAirPortDataType", row.command)
+        self.assertEqual(regress.grade(row, "      PHY Mode: 802.11ax\n      Channel: 36 (5GHz, 80MHz)\n", 0)[0], "PASS")
+        for old_or_partial in ("      PHY Mode: 802.11n\n      Channel: 36 (5GHz, 20MHz)\n",
+                               "      PHY Mode: 802.11ax\n      Channel: 36 (5GHz, 20MHz)\n",
+                               "      PHY Mode: 802.11n\n      Channel: 36 (5GHz, 80MHz)\n"):
+            self.assertEqual(regress.grade(row, old_or_partial, 0)[0], "FAIL")
 
     def test_the_audit_rows_name_the_removed_line_in_their_known_positive(self):
         """A `nore` row of the defaults audit says in its known-positive what it must not return."""
