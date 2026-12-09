@@ -4,6 +4,10 @@
 Run against a real NAM and the A830 hostsim with NAM_TRUTH_PLUGIN, NAM_TRUTH_TURNIP
 and NAM_TRUTH_SHIM, or the equivalent command-line options. --phase before records
 which guards fail on claude/next; the default after phase requires every guard.
+
+The ray-tracing row runs twice: on the fused-out device, and with HOSTSIM_RT=1 on a
+fuse-set A830, where Turnip lists ray query and the bridge must still refuse the
+intersector pipeline (the same requirement: pipeline nil, one RayTracing refusal).
 """
 import argparse
 import os
@@ -65,10 +69,11 @@ def main():
         env.update(DYLD_INSERT_LIBRARIES=str(Path(args.shim).resolve()), HOSTSIM_GPU="a830", HOSTSIM_PAGE_SIZE="4096",
                    HOSTSIM_VA="16", MESA_LOG="", NMB_LOG_STDERR="1")
 
-        def probe_run(mode):
-            cache = work / ("cache-" + mode)
+        def probe_run(mode, extra=None):
+            cache = work / ("cache-" + mode + ("-" + "-".join(extra) if extra else ""))
             cache.mkdir()
-            result = run([str(probe), str(Path(args.plugin).resolve()), str(Path(args.turnip).resolve()), str(cache), mode], env=env)
+            result = run([str(probe), str(Path(args.plugin).resolve()), str(Path(args.turnip).resolve()), str(cache), mode],
+                         env=dict(env, **(extra or {})))
             if os.environ.get("NAM_TRUTH_VERBOSE"):
                 print(f"--- {mode} stdout ---\n{result.stdout}--- {mode} stderr ---\n{result.stderr}", end="")
             return result
@@ -88,10 +93,16 @@ def main():
                 label = "FAIL-AFTER"
             print(f"{label} selector {selector}: want {expected}; {match or 'no result'}")
 
-        for row_name, tokens in ROWS.items():
-            result = probe_run(row_name)
+        # Every waived row on the fused-out device, then the ray-tracing row again on a fuse-set A830 (HOSTSIM_RT=1: the hostsim
+        # publishes NativeAdrenoDeviceRaytracing, so Turnip lists VK_KHR_ray_query and VK_KHR_acceleration_structure). The NAM
+        # bridge withholds both from its Vulkan device until an acceleration-structure runtime exists, so the intersector's
+        # pipeline is still refused at its creation; without that withhold it is created and fails later, at the dispatch.
+        rows = [(name, name, {}) for name in ROWS] + [("ray-tracing-fuse-set", "ray-tracing", {"HOSTSIM_RT": "1"})]
+        for row_name, mode, extra in rows:
+            tokens = ROWS[mode]
+            result = probe_run(mode, extra)
             output = result.stdout + result.stderr
-            line = next((line for line in result.stdout.splitlines() if line.startswith(f"ROW {row_name} ")), "")
+            line = next((line for line in result.stdout.splitlines() if line.startswith(f"ROW {mode} ")), "")
             domain = re.search(r" domain=([^ ]+)", line)
             message = re.search(r" error=(.*)", line)
             refusals = [entry for entry in output.splitlines()
