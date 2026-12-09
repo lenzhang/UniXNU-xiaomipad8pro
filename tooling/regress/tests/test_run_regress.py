@@ -64,6 +64,13 @@ ARENA_REFUSED = ("2026-12-09 10:01:02.003 Df kernel.development[0:1e] (PianoVide
                  "717225984 pages 175104 pa-runs 175104 alloc-us 183442\n"
                  "2026-12-09 10:01:03.500 Df kernel.development[0:1e] (PianoVideo) PianoVideo: session arena allocation refused "
                  "bytes 717225984")
+VBRING = ("2026-12-09 23:28:26.388 Df kernel.development[0:b7e] (PianoVideo) PianoVideo: V5 native reserve result 0 session "
+          "56360001 firmware-open 0\n2026-12-09 23:28:26.388 Df kernel.development[0:b7e] (PianoVideo) PianoVideo: V9g native open "
+          "session 56360001 uptime-us 13305961")
+VBRING_QUARANTINE = VBRING + ("\n2026-12-09 23:28:26.560 Df kernel.development[0:b7e] (PianoVideo) PianoVideo: V3: the SMMU bank "
+                              "could not be set up at step 41: retaining native backing, watchdog 0 fault-bits 00000000\n"
+                              "2026-12-09 23:28:26.561 Df kernel.development[0:b7e] (PianoVideo) PianoVideo: V9c quarantine reason -17 "
+                              "watchdog 0 fault 00000000 dma-held 1 power-held 0 no-cleanup-MMIO 1 reboot-required 1")
 VT = ("park-ms 500 created 30 refused-client-busy 0 refused-other 0 started 0 declined-envelope 8 rejected-format 0 native-busy 0 "
       "prepare-failed 0 closed 0 parked 0 parked-frames 0 retired 0 frames-in 0 frames-out 0 {errors} last-refused pid 0 idle-ms 0 "
       "pending 0 last-declined 3840x2160 last-native-busy pid 0 rc 0 au-cap 4194304 largest-au 0")
@@ -188,6 +195,7 @@ HEALTHY = [
     ["row66 sync-completion", LOG + AERIAL, 0, 0, None],
     ["length(a)", "aerial-pids 1 beside-admits 0\n", 0, 0, None],
     ["PianoVideo: session arena a", LOG + ARENA, 0, 0, None],
+    ['BEGINSWITH "PianoVideo: V"', LOG + VBRING, 0, 0, None],
     ["-stats pid,mem", "170   1903M\n170   1905M+\n", 0, 0, None],
     ["machdep.piano_sleep", SLEEP.format(suspends=1, last=90091, who="rtc"), 0, 0, None],
     ["console-uid=", "console-uid=501\nfinder=up", 0, 0, None],
@@ -297,6 +305,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["machdep.piano_video_direct_state", DIRECT.format(wide=0)],
     ["length(a)", "aerial-pids 1 beside-admits 1\n"],
     ["PianoVideo: session arena a", LOG + ARENA_REFUSED],
+    ['BEGINSWITH "PianoVideo: V"', LOG + VBRING_QUARANTINE],   # pad2 step-2 KC e09b37ed: the SMMU bank failed, the core quarantined
     ["-stats pid,mem", "170   1903M\n170   1990M+\n"],
     ["console-uid=", "console-uid=0\nfinder=down"],
     ["piano-userland/pmset-defaults", PMSET_SKIPPED + PMSET_SET_BATTERY],
@@ -322,7 +331,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=24 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=25 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -337,19 +346,21 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.rig.failed(), {"cpus-8-online", "cpuidle-8-cpus-idle", "clock-boot-calendar", "clock-wall-after-sync",
                                             "display-state-consistent", "backlight-auto", "flips-over-copies-while-lit",
                                             "smmu-translation-on", "ncm-no-ntb-in-timeouts", "video-core-not-quarantined",
-                                            "aerial-one-session", "video-arena-kva", "ws-mem-flat-idle", "hid-login-console-session",
+                                            "aerial-one-session", "video-arena-kva", "video-bring-up-no-quarantine", "ws-mem-flat-idle",
+                                            "hid-login-console-session",
                                             "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled",
                                             "lock-screen-setting-untouched", "spotlight-flags-not-rewritten",
                                             "lw-quiet-unit-gone", "wifi-menu-join-600-ping"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=21 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=22 SKIP=4", result.stdout)
         self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
         self.assertIn("has not completed the NTB IN", self.rig.rows["ncm-no-ntb-in-timeouts"][1])
         self.assertIn("f1=0, c1=1255, f2=0, c2=1863", self.rig.rows["flips-over-copies-while-lit"][1])
-        self.assertIn("'n >= 1' is false", self.rig.rows["video-arena-kva"][1])   # no arena line carries its kernel VA
+        self.assertIn("'n >= 1' is false", self.rig.rows["video-arena-kva"][1])
+        self.assertIn("V9c quarantine", self.rig.rows["video-bring-up-no-quarantine"][1])   # no arena line carries its kernel VA
         self.assertIn("a line the fix must remove: 'askForPassword'", self.rig.rows["lock-screen-setting-untouched"][1])
         self.assertIn("a line the fix must remove: 'mdutil -i on'", self.rig.rows["spotlight-flags-not-rewritten"][1])
         self.assertIn("n=1", self.rig.rows["lw-quiet-unit-gone"][1])
@@ -364,7 +375,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.rig.failed(), {"clock-early-boot", "vp9-first-psc-no-quarantine",
                                             "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
-                         {"video-core-not-quarantined", "backlight-auto", "clock-wall-after-sync"})   # bound to a later uptime
+                         {"video-core-not-quarantined", "video-bring-up-no-quarantine", "backlight-auto",
+                          "clock-wall-after-sync"})   # bound to a later uptime
         self.assertIn("value=-19", self.rig.rows["vp9-first-psc-no-quarantine"][1])
         self.assertIn("who='keyboard'", self.rig.rows["sleep-no-spurious-keyboard-wake"][1])
         # the same uptime, every fix in place: the rows it held back pass
@@ -575,6 +587,7 @@ class ChecksFileTests(unittest.TestCase):
                        "ncm-no-ntb-in-timeouts", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake", "smmu-translation-on",
                        "ws-mem-flat-idle", "hid-login-console-session", "video-core-not-quarantined", "vp9-first-psc-no-quarantine",
                        "aerial-hw-decode", "aerial-one-session", "boot-quiet-r1-not-disabled", "video-arena-kva",
+                       "video-bring-up-no-quarantine",
                        "lock-screen-setting-untouched", "spotlight-flags-not-rewritten", "lw-quiet-unit-gone", "passd-owner-state-recorded",
                        "installer-hold-ended", "wifi-menu-join-600-ping", "wifi-phy-report-he-80"):
             self.assertIn(wanted, ids)
