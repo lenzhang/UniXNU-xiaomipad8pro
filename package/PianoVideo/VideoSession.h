@@ -174,7 +174,7 @@ public:
   unsigned stageCount = 0, retryIndex = 0;
   bool stageLinuxFlags = false, stageFallback = false, stageRetryNeeded = false;
 
-  uint32_t stopPending = 0, picture = 0, errorSerial = 0;
+  uint32_t stopPending = 0, picture = 0, errorSerial = 0, payloadlessSkipped = 0;
   bool frameError = false;
   uint64_t deadline = 0;
   uint32_t sessionId = kSessionId;
@@ -714,7 +714,14 @@ public:
           if (flags & 2)
             continue;
           if (p[0] < 36) {
-            fail(kErrHfi, type);
+            // hfi_packet = {size, type, flags, payload_info, port, packet_id, reserved[2], payload[]}; a 32-byte packet
+            // with payload_info NONE (e.g. NO_OUTPUT) carries no payload, and Linux never errors on it
+            // (iris_hfi_gen2_response.c: property/buffer handlers accept HFI_PAYLOAD_NONE). Skip it before any
+            // handler below reads p[8]; only a short packet that claims a payload still fails.
+            if (p[3])
+              fail(kErrHfi, type);
+            else if (!payloadlessSkipped++)
+              o.hw.note("V4 payload-less notification type %08x port %u skipped (further ones are silent)", type, port);
             continue;
           }
           if (hasPsc && port == 1) {
