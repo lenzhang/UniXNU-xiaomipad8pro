@@ -1140,3 +1140,27 @@ threadgroup tiles, 8x8 floating/bfloat matrices and bfloat lowering are the rows
 frontend's unconditional Apple6/Apple7/Metal3 NO, which made ggml reject every MUL_MAT before pipeline creation. The post-change
 question is therefore not "did the family number change" but "did the GPU pipelines translate and run without taking any waived
 row"; the application/refusal checklist is part of the change's acceptance gate.
+
+#### Owner-approved known gaps (owner decision 2026-12-09 22:4x)
+
+The owner chose to answer Apple7 + Metal3 for every caller, with exactly the rows below waived as known gaps. Each one is
+impossible on A830 with the Turnip we ship, or not yet implemented. Everything else that a family YES promises and that real
+callers use must be true. Every individual capability selector answers truthfully, and every waived feature refuses cleanly at
+creation: nil plus an `NSError` naming the feature, one refusal line, never a pipeline that draws garbage.
+
+| waived row | why | how it fails |
+| --- | --- | --- |
+| Fragment imageblocks (`[[imageblock_data]]` in fragment functions) | needs fragment pixel interlock; Turnip has none (base and upstream) | pipeline creation refuses with NSError |
+| Raster order groups | no pixel/sample interlock; `supportsRasterOrderGroups` = NO | pipeline creation refuses with NSError |
+| Tile shaders through tile memory (`VK_EXT_shader_tile_image`, `VK_QCOM_tile_shading`) | not implemented in Turnip upstream; `supportsTileShaders` = NO (a compute-emulated tile path exists in the translator, unwired until a caller needs it) | tile render pipeline creation refuses with NSError |
+| Mesh / object shaders | Turnip exposes no mesh shading on A830 | mesh pipeline creation refuses with NSError |
+| Hardware ray tracing | the silicon has ray intersection, but Turnip gates it behind the SW fuse; `supportsRaytracing*` = NO | acceleration-structure / intersector pipelines refuse with NSError |
+
+Made true in the same change, because QuartzCore uses it once it sees Apple4+:
+- compute imageblocks: `-[MTLComputeCommandEncoder setImageblockWidth:height:]` (frontend 0153 + bridge export into the runtime's
+  `set_imageblock_size`). Without this, QuartzCore's backdrop blur ran a 32x32 imageblock kernel on Metal's default 1x1 extent, and
+  WindowServer materials rendered magenta (bisected on pad1, 2026-12-09).
+- truthful answers for the capability selectors that Metal's feature-query init and RenderBox read (frontend/bridge 0154).
+
+Separate, not family-gated (present on the installed line too): SwiftUI stitchable shaders (`colorEffect`/`layerEffect`) refuse
+with `Unsupported(Linking)`. Function linking is a later item.
