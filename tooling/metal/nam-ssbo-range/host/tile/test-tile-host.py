@@ -26,6 +26,8 @@ ADAPTER = NAM / "source/work/adapter"
 FIX = NAM / "source/bridge-inputs/patches/tile-functions-installed.patch"
 FRONTEND_FIX = "0156-frontend-tile-functions.patch"
 FACTORY_END = "- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:"
+# 0155 (stitch signature dump) follows the tile factories in the series; whichever comes first ends the factory block.
+FACTORY_NEXT = "// UniXNU-piano (0155): keep the inputs of a stitching Signature refusal."
 ENCODER_END = "- (void)setStencilReferenceValue:(uint32_t)v {"
 # (start marker, end marker) of each production block of the patched bridge source.
 BRIDGE_BLOCKS = (
@@ -57,9 +59,19 @@ def apply(patch, target):
                 stdin=source, env={**os.environ, "LC_ALL": "C"})
 
 
-def block(text, start, end):
+def block(text, start, end, *also):
     begin = text.index(start)
-    return text[begin:text.index(end, begin)]
+    return text[begin:until(text, begin, end, *also)]
+
+
+def until(text, begin, *markers):
+    # the first of the markers that follows `begin`
+    return min(text.index(marker, begin) for marker in markers if marker in text[begin:])
+
+
+def factory_block(text, start):
+    begin = text.rindex(start) if start.startswith("- (") else text.index(start)
+    return text[begin:until(text, begin, FACTORY_END, FACTORY_NEXT)]
 
 
 def frontend(work, fixed):
@@ -72,16 +84,19 @@ def frontend(work, fixed):
     source = target.read_text()
     if fixed:
         declarations = block(source, "struct NmbFunctionArray {NmbFunction *const *functions;uint64_t count;};", "struct NmbMeshStage {")
-        declarations += block(source, "// UniXNU-piano (0156): tile pipelines. The bridge's record",
-                              'extern "C" NmbRenderPipeline *nmb_render_pipeline_new_with_binaries(')
+        # 0155's own declarations follow this block in the series: the block ends at its last line, not at the next extern.
+        last = 'extern "C" bool nmb_render_dispatch_threads_per_tile_in_region(NmbEncoder *,const uint64_t threads[3],const uint64_t region[6]);\n'
+        start = source.index("// UniXNU-piano (0156): tile pipelines. The bridge's record")
+        declarations += source[start:source.index(last, start) + len(last)]
         state = block(source, "// UniXNU-piano (0156): a pipeline made from an MTLTileRenderPipelineDescriptor",
                       "// SPDX-License-Identifier: MIT\n// NativeMetal PR #5.")
-        factory = block(source, "// UniXNU-piano (0156): MTLTileRenderPipelineDescriptor into the bridge's record.", FACTORY_END)
+        factory = factory_block(source, "// UniXNU-piano (0156): MTLTileRenderPipelineDescriptor into the bridge's record.")
         encoder = block(source, "- (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {[self bytes:", ENCODER_END)
         passing = block(source, "static NmbEncoder *renderEncoderWithTile(NmbCommandBuffer *commandBuffer,", "// Adapted from UniXNU/AdrenoMetal")
     else:
         declarations = state = ""
-        factory = block(source, "- (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:", FACTORY_END)
+        # 0155's own code follows the base's tile factories: the block ends where 0155 begins.
+        factory = factory_block(source, "- (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:")
         encoder = block(source, "// Tile pipeline creation signals clients to use their ordinary render/compute path.", ENCODER_END)
         passing = ""
     fixture = (HERE / "tile_frontend_host.mm").read_text()

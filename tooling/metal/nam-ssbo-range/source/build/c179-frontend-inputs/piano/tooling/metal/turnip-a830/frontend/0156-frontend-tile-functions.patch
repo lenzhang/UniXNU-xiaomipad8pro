@@ -300,5 +300,5 @@ unimplemented. The capability-truth probe's tile row (a descriptor without a til
 +  completeCompilation(^{handler(state,reflection,error);});
 + });
  }
- - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
-  return [(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
+ // UniXNU-piano (0155): keep the inputs of a stitching Signature refusal. This is always on, bounded and best effort: no dump
+ // changes the pipeline answer, and only a completed index puts its directory and stem in the refusal text.
