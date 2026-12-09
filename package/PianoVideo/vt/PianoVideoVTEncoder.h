@@ -618,8 +618,17 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     const auto *token = m.fixed(cc(",frm"), cc("=s64"), 8);
     const auto *pixel = m.fixed(cc(",uui"), cc("=uui"), 16);
     const bool options = m.has(cc(",fpr"));
+    // The guest's AppendPixelBufferAndIOSurfaceAttachments trails the core atoms with the pixel buffer's attachments
+    // (REA-vt-encode-12902): ,pat (the CV buffer attachments), the bulk block ,bat and the IOSurface data properties
+    // ,dp0..,dp4. The encoder never reads them: each known atom counts once and must carry its type, and an atom
+    // outside this set still fails the count. The transport's duplicate-key rule refuses a repeated one before this.
+    constexpr uint32_t Attachments[][2] = {{cc(",pat"), cc("=pls")}, {cc(",bat"), cc("=dat")},
+                                           {cc(",dp0"), cc("=dat")}, {cc(",dp1"), cc("=dat")}, {cc(",dp2"), cc("=dat")},
+                                           {cc(",dp3"), cc("=dat")}, {cc(",dp4"), cc("=dat")}};
+    unsigned expected = 4 + unsigned(options);
+    for (const auto &attachment : Attachments) expected += unsigned(m.get(attachment[0], attachment[1]).value != nullptr);
     Time pts, duration;
-    if (!token || !pixel || zeroUuid(pixel) || surfaces != 1 || !ids || !ids[0] || m.fields != (options ? 5u : 4u) ||
+    if (!token || !pixel || zeroUuid(pixel) || surfaces != 1 || !ids || !ids[0] || m.fields != expected ||
         !pts.read(m, cc(",pts")) || !pts.numeric() ||
         !duration.read(m, cc(",dur")) || !duration.validDuration()) return answer(Parameter);
     bool forceKeyFrame = false;
