@@ -384,9 +384,11 @@ inline const char *associateProblemName(uint32_t problem)
 // ------------------------------------------------------------------------------------------------------------- the values
 enum : uint32_t { kStateInit = 0, kStateScan = 1, kStateAuth = 2, kStateAssoc = 3, kStateRun = 4 };
 constexpr uint32_t kOpModeStation = 1;
-// PHY modes (bit masks): auto, 11a, 11b, 11g, 11n, 11ac.
-enum : uint32_t { kPhyAuto = 0x1, kPhy11a = 0x2, kPhy11b = 0x4, kPhy11g = 0x8, kPhy11n = 0x10, kPhy11ac = 0x80 };
-constexpr uint32_t kPhySupported = kPhyAuto | kPhy11a | kPhy11b | kPhy11g | kPhy11n | kPhy11ac;
+// PHY modes (bit masks): auto, 11a, 11b, 11g, 11n, 11ac, 11ax/HE, 11be. 27.3's _CWFDescriptionForPHYMode names bit 8
+// "ax" and bit 9 "be" (REA ledger 26); HE joins must not fall back to the 11n bit in the active word.
+enum : uint32_t { kPhyAuto = 0x1, kPhy11a = 0x2, kPhy11b = 0x4, kPhy11g = 0x8, kPhy11n = 0x10, kPhy11ac = 0x80,
+                  kPhyHe = 0x100, kPhyBe = 0x200 };
+constexpr uint32_t kPhySupported = kPhyAuto | kPhy11a | kPhy11b | kPhy11g | kPhy11n | kPhy11ac | kPhyHe;
 // Channel flags: 20 MHz, 2.4 GHz, 5 GHz, active (not passive-only). sheng's conservative set (REPORT.md 5: Ventura's menu wanted
 // conservative scan-channel flags). 20261201-wifi-160 (rank 5): the wider-width bits continue the width family — 20 MHz is bit 1,
 // so 40 MHz is bit 2, 80 MHz bit 5 and 160 MHz bit 6 (bit 7 stays Apple's active gate, the one the RE parser discusses:
@@ -1432,9 +1434,8 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     PhyMode *p = reinterpret_cast<PhyMode *>(scratch);
     p->version = 1;
     p->supported = kPhySupported;
-    // wifi-gap: the active mode follows the association's PHY (11ac on a VHT association, 11n otherwise); it read 11n for
-    // every association before.
-    p->active = s.association.associated ? (s.association.vht ? kPhy11ac : kPhy11n) : 0;
+    // The active mode follows the association's PHY kind (REA ledger 26): HE is ax (bit 8), VHT is ac, HT/legacy is n.
+    p->active = s.association.associated ? (s.association.he ? kPhyHe : s.association.vht ? kPhy11ac : kPhy11n) : 0;
     a.error = copyOut(rq, io, p, sizeof *p, a);
     return a;
   }
