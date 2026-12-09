@@ -104,7 +104,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-passd-policy"
-about = "UID 501 passd disable + bootout, with original override restored when the unit is removed; native lacks the AppleKeyStore unlock contract (docs/userland.md)"
+about = "UID 501 passd disable + bootout, applied once and never over the owner's own launchctl enable (receipt passd-policy/applied; defaults audit A8); original override restored when the unit is removed; native lacks the AppleKeyStore unlock contract (docs/userland.md)"
 default_on = true
 
 [[unit.file]]

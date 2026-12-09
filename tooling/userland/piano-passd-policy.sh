@@ -5,6 +5,15 @@
 # payment query before its coordinator exists and never reply. Disable that job
 # for UID 501, preserving its prior effective override for removal. No Apple files
 # or launchd databases are edited. See docs/userland.md, passd policy.
+#
+# The policy is applied once per install and never re-applied over the owner (defaults
+# audit A8, 2026-12-09). Its receipt is $STATE/applied. Once it exists, a passd that is
+# enabled again means somebody ran `launchctl enable gui/501/com.apple.passd`: the owner's
+# switch. That state stands; --apply only records it ("policy=owner") and --check passes on
+# it. Until this change every boot (through the installer's --install) and every login (the
+# Aqua agent) ran `launchctl disable` again, so the owner's enable lasted until the next one.
+# While the policy is in force launchd's override database is written only when the state
+# differs: once to apply, once to restore.
 set -u
 umask 077
 R=${PIANO_USERLAND_ROOT:-}
@@ -63,6 +72,11 @@ fi
 if [ "$MODE" = --check ]; then
   if ! gui; then say 'PENDING gui/501 absent; check again after login'; exit 0; fi
   current=$(override) || { say 'FAIL cannot read disabled state'; exit 1; }
+  if [ -f "$STATE/applied" ] && [ "$current" != true ] && [ "$current" != disabled ]; then
+    # The policy was applied here and passd is enabled again: the owner's doing. Their state stands.
+    if loaded; then l=true; else l=false; fi
+    say "PASS disabled=false loaded=$l uid=501 policy=owner"; exit 0
+  fi
   [ "$current" = true ] || [ "$current" = disabled ] || { say 'FAIL passd is not disabled'; exit 1; }
   ! loaded || { say 'FAIL passd remains loaded'; exit 1; }
   grep -qx 'PASS disabled=true loaded=false uid=501 policy=passd1' "$STATE/status" || exit 1
@@ -99,17 +113,29 @@ if [ "$MODE" = --remove ]; then
     status "RESTORED original=$prior uid=501" || exit 1
     rm -f "$STATE/original" || exit 1
   else status 'RESTORED policy never applied' || exit 1; fi
+  rm -f "$STATE/applied" || fail 'cannot drop the applied record; state kept'
   exit 0
 fi
 if ! gui; then status 'PENDING gui/501 absent; Aqua agent applies at login'; exit $?; fi
+current=$(override) || fail 'cannot read disabled state'
+if [ -f "$STATE/applied" ] && [ "$current" != true ] && [ "$current" != disabled ]; then
+  # Applied here, and enabled again since: only an explicit `launchctl enable` does that, which is the owner's switch.
+  if loaded; then l=true; else l=false; fi
+  status "PASS disabled=false loaded=$l uid=501 policy=owner"
+  exit 0
+fi
 if [ ! -f "$STATE/original" ]; then
   prior=$(override) || fail 'cannot read original disabled state'
   case "$prior" in true|disabled) prior=true ;; false|enabled) prior=false ;; default) ;; *) fail 'unrecognized original state' ;; esac
   printf '%s\n' "$prior" > "$STATE/original.new" && mv -f "$STATE/original.new" "$STATE/original" || fail 'cannot save original state'
 fi
-launchctl disable "$TARGET" || fail 'disable failed; no bootout attempted'
-current=$(override) || fail 'cannot verify disable; no bootout attempted'
-[ "$current" = true ] || [ "$current" = disabled ] || fail 'disable not persisted; no bootout attempted'
+if [ "$current" != true ] && [ "$current" != disabled ]; then
+  launchctl disable "$TARGET" || fail 'disable failed; no bootout attempted'
+  current=$(override) || fail 'cannot verify disable; no bootout attempted'
+  [ "$current" = true ] || [ "$current" = disabled ] || fail 'disable not persisted; no bootout attempted'
+fi
 if loaded; then launchctl bootout "$TARGET" || fail 'passd bootout failed'; fi
 ! loaded || fail 'passd still loaded after bootout'
+# The receipt that the policy is in force here. From now on an enabled passd is the owner's doing.
+: > "$STATE/applied.new" && mv -f "$STATE/applied.new" "$STATE/applied" || fail 'cannot record the applied policy'
 status 'PASS disabled=true loaded=false uid=501 policy=passd1'

@@ -154,6 +154,87 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(rc, 0, out)
                 self.assertFalse(rig.root('/usr/local/libexec/piano-passd-policy').exists())
 
+    def launchctl_calls(self, rig):
+        """Every launchctl call the stub has logged so far (rig.run() resets its own list; a direct --apply does not)."""
+        path = rig.tmp / 'launchd/calls'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_owner_enable_stands(self):
+        # A8 (defaults audit, 2026-12-09): once the policy is applied, `launchctl enable gui/501/com.apple.passd` is the owner's
+        # switch. Until then the next boot (the installer's --install) and the next login (the Aqua agent's --apply) disabled passd
+        # again, so the enable lasted only until the next one.
+        for shell in base.SHELLS:
+            for prior in (None, False):
+                with self.subTest(shell=shell, prior=prior), tempfile.TemporaryDirectory() as d:
+                    rig = self.rig(Path(d), shell, prior=prior)
+                    rc, out = rig.run('--live')
+                    self.assertEqual(rc, 0, out)
+                    self.assertTrue(self.state(rig, 'applied').is_file())
+                    # the owner runs launchctl enable, and passd is loaded again
+                    self.model(rig, overrides={'com.apple.passd': False}, loaded=['gui/501/com.apple.passd'])
+                    p = self.policy(rig, '--apply')                 # the Aqua agent at the next login
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertIn('policy=owner', p.stdout)
+                    self.assertEqual(self.model(rig)['overrides']['com.apple.passd'], False)
+                    self.assertIn('gui/501/com.apple.passd', self.model(rig)['loaded'])
+                    rc, out = rig.run('--live')                     # the next boot: the installer's --install runs --apply
+                    self.assertEqual(rc, 0, out)
+                    self.assertEqual(self.model(rig)['overrides']['com.apple.passd'], False)
+                    self.assertIn('gui/501/com.apple.passd', self.model(rig)['loaded'])
+                    self.assertFalse([c for c in rig.calls if c.startswith('disable ')], rig.calls)
+                    rc, out = rig.run('--check')
+                    self.assertEqual(rc, 0, out)
+                    self.assertIn('policy=owner', self.state(rig, 'status').read_text())
+                    rc, out = rig.run('--live')                     # a later install changes nothing either
+                    self.assertEqual(rc, 0, out)
+                    self.assertFalse([c for c in rig.calls if c.startswith('disable ')], rig.calls)
+                    self.assertEqual(self.state(rig, 'original').read_text().strip(), 'default' if prior is None else 'false')
+                    # the unit removed from the owner's state: passd stays enabled and loaded, both receipts are gone
+                    rig.files([])
+                    rc, out = rig.run('--live')
+                    self.assertEqual(rc, 0, out)
+                    self.assertEqual(self.model(rig)['overrides']['com.apple.passd'], False)
+                    self.assertIn('gui/501/com.apple.passd', self.model(rig)['loaded'])
+                    self.assertFalse(self.state(rig, 'applied').exists())
+                    self.assertFalse(self.state(rig, 'original').exists())
+
+    def test_a_policy_in_force_writes_nothing_again(self):
+        # launchd's override database is written once to apply: neither a login nor a boot runs launchctl disable a second time.
+        for shell in base.SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as d:
+                rig = self.rig(Path(d), shell)
+                self.assertEqual(rig.run('--live')[0], 0)
+                self.assertEqual([c for c in rig.calls if c.startswith('disable ')], ['disable gui/501/com.apple.passd'])
+                self.assertEqual(self.policy(rig, '--apply').returncode, 0)   # the next login
+                self.assertEqual(self.policy(rig, '--apply').returncode, 0)   # and the one after
+                self.assertEqual([c for c in self.launchctl_calls(rig) if c.startswith('disable ')], ['disable gui/501/com.apple.passd'])
+                self.assertEqual(self.policy(rig, '--check').returncode, 0)
+                self.assertIn('policy=passd1', self.state(rig, 'status').read_text())
+
+    def test_a_policy_of_an_earlier_version_is_adopted(self):
+        # A tablet updated from an earlier layer: the receipt of the original state is there and the policy is in force, but the
+        # "applied" receipt is new. The first run of this version adopts the policy without writing launchd's override database.
+        for shell in base.SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as d:
+                rig = self.rig(Path(d), shell)
+                self.assertEqual(rig.run('--live')[0], 0)
+                self.state(rig, 'applied').unlink()             # what the earlier version left
+                self.assertEqual(self.policy(rig, '--apply').returncode, 0)
+                self.assertTrue(self.state(rig, 'applied').is_file())
+                self.assertTrue(self.model(rig)['overrides']['com.apple.passd'])
+                self.assertEqual(self.policy(rig, '--check').returncode, 0)
+                self.assertEqual([c for c in self.launchctl_calls(rig) if c.startswith('disable ')], ['disable gui/501/com.apple.passd'])
+
+    def test_before_the_policy_was_applied_an_enabled_passd_is_no_choice(self):
+        # No "applied" receipt: this unit has not acted on the system yet, so an enabled passd is not the owner's answer to it.
+        for shell in base.SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as d:
+                rig = self.rig(Path(d), shell, prior=False)
+                self.assertEqual(rig.run('--live')[0], 0)
+                self.assertTrue(self.model(rig)['overrides']['com.apple.passd'])
+                self.assertIn('policy=passd1', self.state(rig, 'status').read_text())
+                self.assertEqual(self.policy(rig, '--check').returncode, 0)
+
     def test_failures_do_not_claim_success_or_lose_receipt(self):
         for failure in ('print-disabled', 'disable', 'bootout'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as d:
