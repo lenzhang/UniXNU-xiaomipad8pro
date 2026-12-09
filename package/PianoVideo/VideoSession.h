@@ -1441,7 +1441,9 @@ public:
   {
     const bool commandRefused = (r.errorFlags & kHfiFwSessionError) && !(r.errorFlags & kHfiFwSystemError) &&
                                 r.errorType > 0x01000000u && r.errorType < 0x01ffffffu;
-    return r.error == kErrHfi && (r.errorType == Settings || commandRefused ||
+    // A refused BUFFER answer (0x01000009: the firmware's registration check failed for one buffer of this session) is the same
+    // session-scoped refusal on a healthy core (REA-vp9-two-session-buffer; Linux fails that instance only), whatever the flags.
+    return r.error == kErrHfi && (r.errorType == Settings || r.errorType == Buffers || commandRefused ||
                                   (r.errorType > 0x04000000u && r.errorType <= 0x0400000fu));
   }
   // The fence close of a session the firmware refused (a rejected stage, or a session refusal above): STOP and CLOSE in their
