@@ -1,0 +1,278 @@
+--- a/crates/metal2vulkan-air/src/canon/link/stitching_tests.rs
++++ b/crates/metal2vulkan-air/src/canon/link/stitching_tests.rs
+@@ -1,6 +1,11 @@
+ //! Linkage-signature gates: stitched modules are closed; linked-constants modules stay refused.
+ 
+ use std::collections::BTreeMap;
++use std::env;
++use std::fs;
++use std::path::{Path, PathBuf};
++
++use sha2::{Digest, Sha256};
+ 
+ use super::*;
+ use crate::abi::{AbiInt, ArgTypeInfo, OutputBinding, OutputRole};
+@@ -9,7 +14,7 @@
+     VisibleFunction, VisibleFunctionRef, VisibleOutput, VisibleSymbol, VisibleTarget,
+ };
+ use crate::budget::Budget;
+-use crate::canon::{specialize_linked, Entry, SpecRequest};
++use crate::canon::{Entry, SpecRequest, specialize_linked};
+ use crate::ir::build::{FunctionBuilder, ModuleBuilder};
+ use crate::ir::{AddrSpace, ArgIdx, Call, FastMath, InstId, TailKind, Type, Value};
+ 
+@@ -456,5 +461,254 @@
+     match error {
+         Error::Unsupported(u) => assert_call_refusal(&u, "air.stitching_arguments"),
+         other => panic!("expected stitching argument-mapping refusal, got {other:?}"),
++    }
++}
++
++/// The frontend-0155 colorEffect capture: the definition takes the declaration's first four
++/// parameters, including the argument-buffer pointer itself, and drops the remaining resources.
++fn linked_code_real_four_params() -> LinkedCode {
++    let mut m = ModuleBuilder::new();
++    let half = m.ty(Type::Half);
++    let float = m.float();
++    let float2 = m.vector(float, 2);
++    let half4 = m.vector(half, 4);
++    let constant = m.ptr(AddrSpace::Constant);
++    let device = m.ptr(AddrSpace::Device);
++    let zero = Value::Const(m.constant(half4, Const::Null));
++    let fty = m.fn_ty(half4, &[float2, half4, constant, device]);
++    let mut f = m.define("custom_fn", fty);
++    f.ret(Some(zero));
++    let func = f.finish();
++    let module = m.finish().unwrap();
++    let mut abi = abi();
++    abi.visible_functions = vec![VisibleFunction {
++        func,
++        params: Vec::new(),
++        outputs: vec![VisibleOutput { type_name: None }],
++        stitching: None,
++        name: DiagName::new("custom_fn"),
++    }];
++    abi.linkage_signature = Some(LinkageSignature {
++        kind: LinkageSignatureKind::StitchingModules,
++        operands: 0,
++    });
++    LinkedCode { module, abi }
++}
++
++#[test]
++fn stitched_real_four_param_shape_passes_args_0_through_3() {
++    let linked = [LinkedModule {
++        functions: vec![linked_name()],
++        code: Ok(linked_code_real_four_params()),
++    }];
++    let (module, abi, stub) = client_seven_param_stub();
++    let (parts, stubs, _, _) = link(
++        module.into_parts(),
++        &abi,
++        (&linked, &DynamicLinks::default()),
++        false,
++        &mut meter(),
++    )
++    .unwrap();
++    assert!(matches!(stubs.get(stub), Some(Stub::Resolved(def)) if *def == stub));
++    let body = parts.funcs.get(stub).and_then(|f| f.body.as_ref()).unwrap();
++    assert_eq!(
++        body.insts.len(),
++        2,
++        "the direct adapter needs only call + ret"
++    );
++    let InstKind::Call(call) = &body.insts.get(InstId::new(0)).unwrap().kind else {
++        panic!("adapter's first instruction is not its call");
++    };
++    let Callee::Direct(def) = call.callee else {
++        panic!("adapter does not call the stitched definition directly");
++    };
++    assert_ne!(def, stub);
++    assert_eq!(
++        call.args.as_ref(),
++        &[
++            Value::Arg(ArgIdx::new(0)),
++            Value::Arg(ArgIdx::new(1)),
++            Value::Arg(ArgIdx::new(2)),
++            Value::Arg(ArgIdx::new(3)),
++        ]
++    );
++    let def_ty = parts.funcs.get(def).map(|f| f.ty).unwrap();
++    assert!(matches!(
++        parts.types.get(def_ty),
++        Some(Type::Function { params, .. }) if params.len() == 4
++    ));
++    assert!(
++        !body
++            .insts
++            .iter()
++            .any(|(_, inst)| matches!(&inst.kind, InstKind::Load { .. }))
++    );
++}
++
++const REAL_STITCHED_SHA256: &str =
++    "733db93a488cbc7c558f74ec786e69e7e9d645abae3210160ee2a2d2e5533cbe";
++const REAL_RENDERBOX_SHA256: &str =
++    "4330073f03f82dd849a2e248c896f692a716a1798a073f0523715d5ef64c218a";
++const REAL_FRAGMENT: &str = "ffgea5ba3ca4fipa4";
++
++fn real_pair_paths() -> (PathBuf, PathBuf) {
++    let dir = env::var_os("M2V_STITCH_REALPAIR_DIR")
++        .map(PathBuf::from)
++        .unwrap_or_else(|| PathBuf::from("$HOME/scratch/sol-runs/work/w49-ws-bisect/rb-air"));
++    (
++        dir.join("stitched-colorEffect-733db93a.metallib"),
++        dir.join("RenderBox-27.3-default.metallib"),
++    )
++}
++
++fn read_real_pair_file(path: &Path, expected_sha256: &str) -> Vec<u8> {
++    let bytes = fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
++    let actual: String = Sha256::digest(&bytes)
++        .iter()
++        .map(|b| format!("{b:02x}"))
++        .collect();
++    assert_eq!(
++        actual,
++        expected_sha256,
++        "unexpected captured input: {}",
++        path.display()
++    );
++    bytes
++}
++
++fn real_library<'a>(bytes: &'a [u8], what: &str) -> crate::container::Metallib<'a> {
++    match crate::container::parse(bytes).unwrap_or_else(|e| panic!("cannot parse {what}: {e}")) {
++        crate::container::Library::Metallib(lib) => lib,
++        other => panic!("{what} is not a metallib: {other:?}"),
++    }
++}
++
++fn has_real_seven_param_custom_fn(decoded: &crate::Decoded) -> bool {
++    decoded.abi.visible_function_refs.iter().any(|r| {
++        if &*r.symbol.0 != b"custom_fn" {
++            return false;
++        }
++        let VisibleTarget::Function(id) = r.target else {
++            return false;
++        };
++        let Some(f) = decoded.module.func(id) else {
++            return false;
++        };
++        decoded.module.symbols().as_str(f.name) == Some("custom_fn.MTL_VISIBLE_FN_REF")
++            && matches!(
++                decoded.module.types().get(f.ty),
++                Some(Type::Function { params, .. }) if params.len() == 7
++            )
++    })
++}
++
++fn decode_real_renderbox_fragment(bytes: &[u8]) -> (crate::Decoded, String) {
++    let lib = real_library(bytes, "RenderBox");
++    let mut functions: Vec<_> = lib
++        .functions
++        .iter()
++        .filter(|f| f.stage == crate::container::FunctionStage::Fragment)
++        .collect();
++    let preferred_at = functions
++        .iter()
++        .position(|f| f.name == REAL_FRAGMENT)
++        .or_else(|| {
++            functions
++                .iter()
++                .position(|f| f.name == "custom_effect_fragment")
++        });
++    if let Some(at) = preferred_at {
++        let preferred = functions.remove(at);
++        functions.insert(0, preferred);
+     }
++    for f in functions {
++        let decoded = match crate::bitcode::decode(f.bitcode, &mut meter()) {
++            Ok(decoded) => decoded,
++            Err(e) if f.name == REAL_FRAGMENT => panic!("cannot decode {REAL_FRAGMENT}: {e}"),
++            Err(_) => continue,
++        };
++        if has_real_seven_param_custom_fn(&decoded) {
++            return (decoded, f.name.to_owned());
++        }
++    }
++    panic!("RenderBox has no fragment module with the seven-parameter custom_fn declaration")
+ }
++
++fn decode_real_stitched_custom_fn(bytes: &[u8]) -> crate::Decoded {
++    let lib = real_library(bytes, "stitched custom_fn");
++    let f = lib
++        .functions
++        .iter()
++        .find(|f| f.name == "custom_fn")
++        .expect("stitched metallib has no custom_fn");
++    let decoded = crate::bitcode::decode(f.bitcode, &mut meter())
++        .unwrap_or_else(|e| panic!("cannot decode stitched custom_fn: {e}"));
++    assert!(matches!(
++        decoded.abi.linkage_signature,
++        Some(LinkageSignature {
++            kind: LinkageSignatureKind::StitchingModules,
++            ..
++        })
++    ));
++    let export = decoded
++        .abi
++        .visible_functions
++        .iter()
++        .find(|f| f.name == DiagName::new("custom_fn"))
++        .expect("stitched module does not export custom_fn");
++    let function = decoded
++        .module
++        .func(export.func)
++        .expect("stitched export disappeared");
++    assert!(matches!(
++        decoded.module.types().get(function.ty),
++        Some(Type::Function { params, .. }) if params.len() == 4
++    ));
++    decoded
++}
++
++#[test]
++fn stitched_real_captured_color_effect_pair_specializes() {
++    let (stitched_path, renderbox_path) = real_pair_paths();
++    if !stitched_path.is_file() || !renderbox_path.is_file() {
++        println!(
++            "SKIP stitched real pair: both captured files are required ({} and {})",
++            stitched_path.display(),
++            renderbox_path.display()
++        );
++        return;
++    }
++    let stitched_bytes = read_real_pair_file(&stitched_path, REAL_STITCHED_SHA256);
++    let renderbox_bytes = read_real_pair_file(&renderbox_path, REAL_RENDERBOX_SHA256);
++    let (client, fragment_name) = decode_real_renderbox_fragment(&renderbox_bytes);
++    println!("REALPAIR fragment function: {fragment_name}");
++    let stitched = decode_real_stitched_custom_fn(&stitched_bytes);
++    let linked = [LinkedModule {
++        functions: vec![linked_name()],
++        code: Ok(LinkedCode {
++            module: stitched.module,
++            abi: stitched.abi,
++        }),
++    }];
++    // The captured container name is custom_effect_fragment (the runtime's specialized name is
++    // REAL_FRAGMENT). Its uint4 shader-state constant must be bound; zero selects the plain path
++    // that reaches custom_fn without depending on unrelated RenderBox features.
++    let request = SpecRequest {
++        entry: fragment_name.clone(),
++        constants: BTreeMap::from([(
++            0,
++            crate::ConstValue {
++                ty: crate::metal::DataType::UInt4,
++                bytes: Box::new([0; 16]),
++            },
++        )]),
++        ..request()
++    };
++    let result = specialize_linked(client.module, &client.abi, &request, &linked, &mut meter());
++    assert!(
++        result.is_ok(),
++        "real stitched pair ({fragment_name} + custom_fn) refused: {result:?}"
++    );
++    println!("REALPAIR specialize_linked: Ok (fragment {fragment_name}, private custom_fn)");
++}
