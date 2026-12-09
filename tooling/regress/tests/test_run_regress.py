@@ -81,6 +81,13 @@ PMSET_APPLIED = ("battery applied sleep 5 displaysleep 5 hibernatemode 0 powerna
                  "ac applied sleep 0 displaysleep 15\nprefs 0f0f\n")
 PMSET_SET_BATTERY = ("Timestamp               Ty Process[PID:TID]\n"
                      "2026-12-09 11:40:02.118 Df logger[412:1f03] Battery Power: set displaysleep 5\n")
+# launchctl print-disabled (system, then gui/<uid>) as the build Mac prints the tables: a blank line, the header,
+# quoted labels. An R1 label that is back reads enabled (or has no line); one the helper still lists reads disabled.
+DISABLED = ('\n\tdisabled services = {\n\t\t"com.apple.prngseedd" => disabled\n\t\t"com.apple.fairplayd" => disabled\n'
+            '\t\t"com.apple.usbctelemetryd" => enabled\n\t}\n'
+            '\n\tdisabled services = {\n\t\t"com.apple.mediaanalysisd" => disabled\n'
+            '\t\t"com.apple.pluginkit.pkreporter" => enabled\n\t}\n')
+DISABLED_OFF = DISABLED.replace('"com.apple.usbctelemetryd" => enabled', '"com.apple.usbctelemetryd" => disabled')
 
 HEALTHY = [
     ["uuid=$(", probe(), 0, 0, None],
@@ -104,6 +111,7 @@ HEALTHY = [
     ["console-uid=", "console-uid=501\nfinder=up", 0, 0, None],
     ["piano-userland/pmset-defaults", PMSET_SKIPPED, 0, 0, None],
     ["machdep.piano_wifi_ps", "1\n1", 0, 0, None],
+    ["print-disabled", DISABLED, 0, 0, None],
 ]
 
 
@@ -204,6 +212,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["console-uid=", "console-uid=0\nfinder=down"],
     ["piano-userland/pmset-defaults", PMSET_SKIPPED + PMSET_SET_BATTERY],
     ["machdep.piano_wifi_ps", "0\n1"],
+    ["print-disabled", DISABLED_OFF],
 ]
 
 
@@ -215,7 +224,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=18 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 1 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=19 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 1 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -231,10 +240,10 @@ class RunnerTests(unittest.TestCase):
                                             "display-state-consistent", "backlight-auto", "flips-over-copies-while-lit",
                                             "smmu-translation-on", "ncm-no-ntb-in-timeouts", "video-core-not-quarantined",
                                             "aerial-one-session", "ws-mem-flat-idle", "hid-login-console-session",
-                                            "pmset-defaults-no-override", "wifi-ps-sae-defaults"})
+                                            "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=15 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=16 SKIP=4", result.stdout)
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
         self.assertIn("has not completed the NTB IN", self.rig.rows["ncm-no-ntb-in-timeouts"][1])
@@ -380,6 +389,28 @@ class RunnerTests(unittest.TestCase):
             self.rig.run(swap(HEALTHY, "piano-userland/pmset-defaults", out))
             self.assertEqual(self.rig.rows["pmset-defaults-no-override"][0], want, out)
 
+    def test_the_r1_row_reads_both_override_tables(self):
+        """boot-quiet-r1-not-disabled: the eight R1 labels enabled or absent in both tables; one still disabled, or a
+        table that did not answer, never passes."""
+        row = "boot-quiet-r1-not-disabled"
+        header = "\n\tdisabled services = {\n\t}\n"
+        system_only = DISABLED.rsplit("\n\tdisabled services = {", 1)[0]   # the gui table did not answer
+        gui_off = DISABLED.replace('"com.apple.pluginkit.pkreporter" => enabled',
+                                   '"com.apple.pluginkit.pkreporter" => disabled')
+        for out, want, detail in ((DISABLED, "PASS", None),
+                                  (header * 2, "PASS", None),   # never overridden: no line at all is not disabled
+                                  (DISABLED_OFF, "FAIL", '"com.apple.usbctelemetryd" => disabled'),
+                                  (gui_off, "FAIL", '"com.apple.pluginkit.pkreporter" => disabled'),
+                                  (system_only, "FAIL", "n=1")):
+            self.rig.run(swap(HEALTHY, "print-disabled", out))
+            self.assertEqual(self.rig.rows[row][0], want, out)
+            if detail:
+                self.assertIn(detail, self.rig.rows[row][1])
+        reads = [call for call in self.rig.calls if "print-disabled" in call["command"]]
+        self.assertEqual(len(reads), 1)   # the row's one read, as the console user (no credential)
+        self.assertEqual(reads[0]["stdin"], "")
+        self.assertIn("/bin/launchctl print-disabled system 2>&1; /bin/launchctl print-disabled gui/501 2>&1", reads[0]["command"])
+
 
 class ChecksFileTests(unittest.TestCase):
     """checks.tsv against this tree: every OID a command names is registered where the file says it is."""
@@ -405,7 +436,7 @@ class ChecksFileTests(unittest.TestCase):
                        "clock-wall-after-sync", "clock-early-boot", "backlight-auto", "flips-over-copies-while-lit",
                        "ncm-no-ntb-in-timeouts", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake", "smmu-translation-on",
                        "ws-mem-flat-idle", "hid-login-console-session", "video-core-not-quarantined", "vp9-first-psc-no-quarantine",
-                       "aerial-hw-decode", "aerial-one-session"):
+                       "aerial-hw-decode", "aerial-one-session", "boot-quiet-r1-not-disabled"):
             self.assertIn(wanted, ids)
 
     def test_every_oid_a_command_names_is_registered_in_the_tree(self):
@@ -450,6 +481,16 @@ class ChecksFileTests(unittest.TestCase):
                 regress.Check("\t".join(["x", "1", command, "re .", "known", "", "yes", "UNVERIFIED", ""]), 1)
         self.assertEqual(regress.Check("\t".join(["x", "1", "/usr/bin/log show 2>&1 | /usr/bin/true >/dev/null", "re .",
                                                   "known", "", "yes", "UNVERIFIED", ""]), 1).id, "x")
+        # the one launchctl a row may hold is the override table, read (system, gui/<uid> or user/<uid>); nothing beside it
+        row = lambda command: "\t".join(["x", "1", command, "re .", "known", "", "yes", "UNVERIFIED", ""])   # noqa: E731
+        for command in ("/bin/launchctl print-disabled system; /bin/launchctl print-disabled gui/501",
+                        "sudo launchctl print-disabled user/501 2>&1"):
+            self.assertEqual(regress.Check(row(command), 1).id, "x")
+        for command in ("launchctl print-disabled system; launchctl disable system/x", "launchctl print-disabled system/x",
+                        "launchctl print-disabled", "launchctl print-disabled system >/tmp/x", "launchctl print-disabledx system",
+                        "launchctl print-disabled gui/$(pmset sleepnow)"):
+            with self.assertRaisesRegex(regress.ConfigError, "not read-only"):
+                regress.Check(row(command), 1)
 
     def test_a_malformed_row_is_a_config_error(self):
         row = "\t".join(["x", "1", "true", "num (\\d+) -> n > 1", "known", "", "yes", "UNVERIFIED", ""])

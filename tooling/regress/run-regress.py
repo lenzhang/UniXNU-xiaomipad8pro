@@ -7,10 +7,10 @@
 PAD is a unit label of the installer (pad1, pad2, or a registry label). The SSH target, the interface and the identity
 come from the installer's own helpers (tooling/w49-ultimate-installer/pad_install.py: PAD_INSTALL_<PAD>_SSH_TARGET,
 PAD_INSTALL_<PAD>_SSH_IFACE, PAD_INSTALL_SSH_KEY, PAD_INSTALL_UNITS), so nothing here names an address, a serial or a
-host path. A row's command runs on the tablet through `sh -c` as the console user and is read-only. A command that
-begins with `sudo ` runs through the installer's sudo transport instead: everything after that word goes to
-`sudo -S -p '' sh -c` with the credential (PAD_INSTALL_SUDO_SECRET) on standard input, never in argv and never in a
-file this tool writes.
+host path. A row's command runs on the tablet through `sh -c` as the console user and is read-only (the one launchctl it
+may hold is `launchctl print-disabled <domain>`). A command that begins with `sudo ` runs through the installer's sudo
+transport instead: everything after that word goes to `sudo -S -p '' sh -c` with the credential (PAD_INSTALL_SUDO_SECRET)
+on standard input, never in argv and never in a file this tool writes.
 
 Result of a row: PASS, FAIL, TIMEOUT (the command did not answer in its time; a failure), ERROR (the remote shell never
 ran: SSH lost or sudo refused; a failure) or SKIP (a need of the row is not met on this boot, so nothing was judged).
@@ -53,6 +53,8 @@ NEED = re.compile(r"(display-on|content|slept|aerial|vp09|(?:uptime|idle)(?:<=|>
 # A read-back changes nothing: no redirect but the three harmless ones, none of these words.
 MUTATING = re.compile(r">|\btee\b|\brm\b|\bkill\w*|\breboot\b|\bsleepnow\b|sysctl\s+-w\b|\bdefaults\s+write\b|\blaunchctl\b")
 HARMLESS = ("2>/dev/null", "2>&1", ">/dev/null")
+# The one launchctl a row may run: launchd's override table, which print-disabled only reads.
+READONLY_LAUNCHCTL = re.compile(r"\blaunchctl print-disabled (?:system|gui/[0-9]+|user/[0-9]+)(?![\w./-])")
 ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 # The one SSH command that reads every need (key=value lines).
 PROBE = (
@@ -136,7 +138,7 @@ class Check:
         self.timeout = float(self.opts.pop("timeout", 60))
         self.slow = "slow" in self.opts   # a row that waits minutes: --quick leaves it out
         self.line = number
-        body = self.command
+        body = READONLY_LAUNCHCTL.sub(" ", self.command)
         for harmless in HARMLESS:
             body = body.replace(harmless, "")
         found = MUTATING.search(body)

@@ -42,7 +42,9 @@ row failed, 1 when any row FAILed, timed out or errored, 2 when the checks file,
 A FAIL is the truth about the image, not a harness fault. On 2026-12-09: `clock-boot-calendar` (ledger row 24, open) FAILs on
 every kernel that takes its calendar from the build time instead of the RTC (the K2 line) and passes from the kernel that
 reads the RTC first. `flips-over-copies-while-lit` (rows 14 and 28) FAILed on pad1's r5u9u-K2 (every swap copied) and
-passes from r5u9w on. `smmu-translation-on` FAILs on the same KCs. The installer integration is in [INTEGRATION.md](INTEGRATION.md).
+passes from r5u9w on. `smmu-translation-on` FAILs on the same KCs. `boot-quiet-r1-not-disabled` (new, 2026-12-09) FAILs on
+every system whose `piano-boot-quiet` helper still lists the eight R1 jobs, and PASSes from the first boot of the helper
+that re-enables them. The installer integration is in [INTEGRATION.md](INTEGRATION.md).
 
 ## Add a row
 
@@ -52,7 +54,7 @@ One tab-separated line, nine columns, no tab or newline inside a field:
 |---|---|
 | `id` | `kebab-case`, unique; the name the summary prints |
 | `ledger row` | the row of the ledger (several as `14, 28`), or `new` with the date |
-| `command` | read-only, absolute paths, one `sh -c` line; `sudo ` first only for what needs root |
+| `command` | read-only, absolute paths, one `sh -c` line; `sudo ` first only for what needs root; `launchctl` only as `launchctl print-disabled <domain>` (the override table, a read) |
 | `expected` | the rule, below |
 | `known-positive` | a real line from a capture, as the text that passes; for a `nore`, the failing line the fix removes |
 | `needs` | the needs of the row, space separated, or empty |
@@ -90,6 +92,11 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
   piano-pmset-defaults has a state line per source (applied, or skipped because timers were there first) and no source it
   skipped was written this boot (no "<Source> Power: set" logger line after a skipped line).
 * `ncm-no-ntb-in-timeouts` counts a line no tablet has printed yet; the row SKIPs until the NCM link is up this boot.
+* `boot-quiet-r1-not-disabled` judges the first restore batch of `piano-boot-quiet` (docs/userland.md, "Boot quiet policy"):
+  the eight one-shot calendar jobs read `enabled`, or have no line at all, in `system` and in `gui/501` (the tablet account;
+  a read-back that runs as another account FAILs on the header count, it never passes). The table's form was read on the
+  build Mac only, so the row is `UNVERIFIED` on the pad until a run prints it. A label the owner had disabled before the
+  unit (the receipt's original `true`) stays disabled by design and reads FAIL here, naming the label.
 * A need that an install flow never meets (`slept`, `vp09`) leaves its row SKIP. Run with `--sleep-once` after an install,
   and after a VP9 clip, to judge them.
 
