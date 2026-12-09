@@ -6,19 +6,19 @@ Args governance (private evidence notes, owner 2026-12-01): a boot argument that
 qualified on the installed c17.x line becomes its reader's compiled default and leaves the ESP line. This is
 the CI gate for that: tooling/k27/args-governed-defaults.txt carries one row per governed token,
 
-    name|class|installed-value|reader[:line]|needle[|note]
+    name|class|installed-value|reader|needle[|note]
 
 - class A (compiled default replaces the token), E (the installed value already was the default; the row
   pins it), P (the value comes from the GPU Android-curve preset, PianoGpuAndroidPreset.h; the row pins
   the preset entry), or V (args governance step 2, 2026-12-01: the token is DERIVED at boot - the store
   partition by its GPT name, the window binding, the shared_data partition, the RTC-invalid clock floor
-  in the ADT - and the row pins the derivation site), with the reader file (optionally :line of the parse
-  or the initializer) and NEEDLE, a regex that must match within a window around the named reader line
-  and whose FIRST GROUP is the default: a numeric (decimal or hex) or string literal, or an identifier
+  in the ADT - and the row pins the derivation site), with the READER (the file of the parse site or the
+  initializer) and NEEDLE, a regex that must match at exactly ONE place in the reader file and whose
+  FIRST GROUP is the default: a numeric (decimal or hex) or string literal, or an identifier
   the checker resolves one hop (`#define ID n` / `constexpr ... ID = n` / `enum { ... ID = n ... }`) and
   compares against the installed value (numerically when both sides parse as integers). Class A and V
-  rows must additionally carry the argument's name literal near the reader (the parse site moved -> fix
-  the row); E/P rows pin values at initializers and preset tables, so only their needle must hold;
+  rows must additionally carry the argument's name literal within WINDOW lines of the needle's match;
+  E/P rows pin values at initializers and preset tables, so only their needle must hold;
 - a V row with value "-" is a SITE-PIN row: the derived value is computed (the store window's LBA) or is
   a property name; only the needle must match;
 - other rows (B/C/D/X: the token stays on the line) carry reader "-" and are not checked here.
@@ -27,8 +27,16 @@ the CI gate for that: tooling/k27/args-governed-defaults.txt carries one row per
   check-args-defaults.py --self-test
 
 The needle sits AT the default: the PE_parse_boot_argn fallback argument, the field initializer, or the
-`?:` fallback that replaces absence. When a reader moves, the row moves with it: a stale row fails here,
-not on the tablet. The builders consume classes and matching values in the same file: build-k273-esp.py --drop-args-file.
+`?:` fallback that replaces absence. It is also the row's anchor - the argument's name literal and the
+reader call - so the row names its reader by text, never by line: a reader that only moves (lines added
+or removed above it) needs no row change, while one whose text changes, or that is removed, fails here,
+not on the tablet. Where one file reads a token at several sites the needle carries the text that
+identifies its site. The builders consume classes and matching values in the same file: build-k273-esp.py --drop-args-file.
+
+A row may still name a line (`reader:line`): it is checked as every row was before 2026-12-09, by the
+first match within WINDOW lines of that one. Only archived revisions carry such rows (prove-args-defaults.py
+--base reads the governed file of the installed line's revision); the checked-in file has none, and
+tooling/k27/test-args-defaults-bytext.py holds it to that.
 """
 import argparse
 from functools import lru_cache
@@ -38,7 +46,7 @@ import tempfile
 from pathlib import Path
 
 GOVERNED = Path(__file__).resolve().parents[1] / 'k27/args-governed-defaults.txt'
-WINDOW = 8              # lines of context around the reader line the needle may match in
+WINDOW = 8              # lines around the needle's match (a line-numbered row: around its line) searched for an A/V row's name literal
 IDENT = r'[A-Za-z_][A-Za-z0-9_]*'
 
 
@@ -62,7 +70,7 @@ def rows(text):
             if reader in ('', '-'):
                 # a documented V row (droidvm-tz: the OS image's own /etc/localtime) has no repo reader to pin
                 if not (cls == 'V' and needle in ('', '-')):
-                    raise SystemExit(f'{GOVERNED.name}:{n}: class {cls} needs reader:line')
+                    raise SystemExit(f'{GOVERNED.name}:{n}: class {cls} needs a reader file')
             try:
                 re.compile(needle)
             except re.error as error:
@@ -99,6 +107,11 @@ def resolve_ident(repo, ident):
     return None, None
 
 
+def locate(text, needle):
+    """[(line, match)] where NEEDLE matches TEXT, a file as splitlines() joined with '\\n'; LINE is the match's first."""
+    return [(text[:m.start()].count('\n') + 1, m) for m in re.finditer(needle, text)]
+
+
 def check_row(repo, n, name, cls, value, reader, needle):
     path_text = reader.split(':')
     path = repo / path_text[0]
@@ -106,14 +119,26 @@ def check_row(repo, n, name, cls, value, reader, needle):
         return f'{GOVERNED.name}:{n}: {name}: reader {reader} does not exist'
     at = int(path_text[1]) if len(path_text) > 1 and path_text[1].isdigit() else 0
     lines = path.read_text(errors='replace').splitlines()
-    lo, hi = max(0, at - 1 - WINDOW), min(len(lines), at + WINDOW)
-    window_text = '\n'.join(lines[lo:hi])
+    if at:
+        # A line-numbered row (a revision archived before readers were located by text): the first match in the window.
+        lo, hi = max(0, at - 1 - WINDOW), min(len(lines), at + WINDOW)
+        window_text = '\n'.join(lines[lo:hi])
+        m = re.search(needle, window_text)
+        if not m:
+            return (f'{GOVERNED.name}:{n}: {name}: needle {needle!r} does not match near {reader} '
+                    '(the compiled default moved: update the row, or the default is wrong)')
+    else:
+        hits = locate('\n'.join(lines), needle)
+        if not hits:
+            return (f'{GOVERNED.name}:{n}: {name}: needle {needle!r} does not match in {reader} '
+                    '(the reader changed or was removed: update the row, or the default is wrong)')
+        if len(hits) > 1:
+            return (f'{GOVERNED.name}:{n}: {name}: needle {needle!r} matches {len(hits)} places in {reader} '
+                    f'(lines {", ".join(str(line) for line, _ in hits)}): add the text that identifies this reader')
+        at, m = hits[0]
+        window_text = '\n'.join(lines[max(0, at - 1 - WINDOW):min(len(lines), at + WINDOW)])
     if at and cls in ('A', 'V') and not re.search(rf'["\']?{re.escape(name)}["\']?', window_text):
         return f'{GOVERNED.name}:{n}: {name}: no "{name}" literal within {WINDOW} lines of {reader}'
-    m = re.search(needle, window_text)
-    if not m:
-        return (f'{GOVERNED.name}:{n}: {name}: needle {needle!r} does not match near {reader} '
-                '(the compiled default moved: update the row, or the default is wrong)')
     if value == '-':
         return None   # a site-pin row: the default is symbolic (e.g. kGapDefault = kGapAll); the inventory carries the chain
     got = m.group(1)
@@ -136,23 +161,42 @@ def check_row(repo, n, name, cls, value, reader, needle):
     return None
 
 
+SOURCE = (
+    '// a header comment that grows and shrinks with every pick\n'
+    '\n'
+    '\n'
+    'bool on = PE_parse_boot_argn("piano-x", &v, sizeof v) ? v : 1;\n'          # line 4: default literal 1
+    'uint32_t gain = bootArg("piano-gain", kFallback);\n'                       # line 5: ident default
+    'int s = PE_parse_boot_argn("piano-s", &v, sizeof v) && v <= 1 ? v : -1;\n'  # line 6: a site pin
+    '\n'
+    'uint64_t b = pick("piano-b", kBase);\n'                                    # line 8: hex ident default
+    'uint32_t alsoGain = bootArg("piano-gain", kFallback);\n'                   # line 9: the token's second reader
+    'PE_parse_boot_arg_str("data-store-part", part, sizeof part); strlcpy(part, "macos_data", sizeof part);\n'  # line 10: derived
+    'l.flag = piano_audio_boot_enabled(PE_boot_args(), "piano-flag", true);\n'  # line 11
+    'uint32_t orphan = kMissing;   // piano-gone\n'                              # line 12: an identifier nothing defines
+)
+
+
 def self_test():
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
         (repo / 'drv.h').write_text('#define kFallback 243\nconstexpr uint64_t kBase = 0x9cb00000;\n')
-        (repo / 'drv.cpp').write_text(
-            'bool on = PE_parse_boot_argn("piano-x", &v, sizeof v) ? v : 1;\n'     # line 1: default literal 1
-            'uint32_t gain = bootArg("piano-gain", kFallback);\n'                  # line 2: ident default
-            'int s = PE_parse_boot_argn("piano-s", &v, sizeof v) && v <= 1 ? v : -1;\n'   # line 3: sentinel
-            'uint64_t b = pick("piano-b", kBase);\n'                               # line 4: hex ident default
-            'PE_parse_boot_arg_str("data-store-part", part, sizeof part); strlcpy(part, "macos_data", sizeof part);\n')  # line 5: derived
+        (repo / 'drv.cpp').write_text(SOURCE)
         rows_txt = ('\n# comment\n'
-                    'piano-x|A|1|drv.cpp:1|"piano-x", &v, sizeof v\\) \\? v : (\\d+)\n'
-                    'piano-gain|A|243|drv.cpp:2|(kFallback)|\n'
-                    'piano-bad|A|7|drv.cpp:2|bootArg\\("piano-bad", (\\d+)\\)|\n'
-                    'piano-b|A|0x9cb00000|drv.cpp:4|pick\\("piano-b", (kBase)\\)|\n'
-                    'data-store-part|V|macos_data|drv.cpp:5|strlcpy\\(part, "(macos_data)"|\n'
+                    'piano-x|A|1|drv.cpp|"piano-x", &v, sizeof v\\) \\? v : (\\d+)\n'
+                    'piano-gain|A|243|drv.cpp|gain = bootArg\\("piano-gain", (kFallback)\\)\n'
+                    'piano-bad|A|7|drv.cpp|bootArg\\("piano-bad", (\\d+)\\)|\n'
+                    'piano-b|A|0x9cb00000|drv.cpp|pick\\("piano-b", (kBase)\\)|\n'
+                    'data-store-part|V|macos_data|drv.cpp|strlcpy\\(part, "(macos_data)"|\n'
                     'droidvm-tz|V|-|-|-|documented: no repo reader\n')
+
+        def verdict(text):
+            return check_row(repo, *rows(text)[0][:-1])
+
+        def one(name, cls, value, reader, needle):
+            """The verdict of one ad-hoc row."""
+            return verdict(f'{name}|{cls}|{value}|{reader}|{needle}')
+
         rows_out = rows(rows_txt)
         assert [r[1] for r in rows_out] == ['piano-x', 'piano-gain', 'piano-bad', 'piano-b', 'data-store-part', 'droidvm-tz']
         assert check_row(repo, *rows_out[0][:-1]) is None
@@ -160,11 +204,28 @@ def self_test():
         assert check_row(repo, *rows_out[3][:-1]) is None   # hex ident resolves and compares numerically
         assert check_row(repo, *rows_out[4][:-1]) is None   # a derived string compares as a string
         bad = check_row(repo, *rows_out[2][:-1])
-        assert bad and ('does not match' in bad or 'literal' in bad), bad
-        for broken in ('piano-x|Z|1|drv.cpp:1|x|',
+        assert bad and 'does not match in drv.cpp' in bad, bad
+        verdicts = [check_row(repo, *row[:-1]) for row in rows_out]
+        twice = verdict(r'piano-gain|A|243|drv.cpp|bootArg\("piano-gain", (kFallback)\)|')
+        assert twice and 'matches 2 places in drv.cpp (lines 5, 9)' in twice, twice   # a needle must name one reader
+        assert verdict(r'piano-s|E|-|drv.cpp|v <= 1 \? v : -1|') is None              # a site-pin row
+        assert verdict(r'piano-flag|A|1|drv.cpp|"piano-flag", (true)\)|') is None     # true is 1
+        assert 'compiled default 1' in verdict(r'piano-flag|A|0|drv.cpp|"piano-flag", (true)\)|')
+        assert 'compiled default 1' in one('piano-x', 'A', '2', 'drv.cpp', r'"piano-x", &v, sizeof v\) \? v : (\d+)')
+        assert 'compiled default 243' in one('piano-gain', 'A', '9', 'drv.cpp', r'gain = bootArg\("piano-gain", (kFallback)\)')
+        ghost = one('piano-ghost', 'A', '0x9cb00000', 'drv.cpp', r'pick\("piano-b", (kBase)\)')
+        assert ghost and 'no "piano-ghost" literal within 8 lines' in ghost, ghost    # an A row's name literal must be near
+        gone = verdict(r'piano-gone|A|5|drv.cpp|orphan = (kMissing);|')
+        assert gone and "'kMissing' not resolvable to a number" in gone, gone
+        x_needle = r'"piano-x", &v, sizeof v\) \? v : (\d+)'
+        assert verdict(f'piano-x|A|1|drv.cpp:4|{x_needle}') is None        # a line-numbered row
+        assert verdict(f'piano-x|A|1|drv.cpp:9|{x_needle}') is None        # stale, inside its window
+        stale = verdict(f'piano-x|A|1|drv.cpp:14|{x_needle}')
+        assert stale and 'does not match near drv.cpp:14' in stale, stale
+        for broken in ('piano-x|Z|1|drv.cpp|x|',
                        'piano-x|A|1|-|-|',
-                       'piano-x|A|1|drv.cpp:1|no-group-here',
-                       'piano-x|B|0|drv.cpp:1|x|',
+                       'piano-x|A|1|drv.cpp|no-group-here',
+                       'piano-x|B|0|drv.cpp|x|',
                        'piano-b|A|0x9cb00000|-|-|'):
             try:
                 rows(' '.join([broken]) + '\n')
@@ -175,11 +236,16 @@ def self_test():
         header.parent.mkdir(parents=True)
         header.write_text('namespace pianoboot {\nconstexpr unsigned kDefaultWifiLevel = 8;\n}\n')
         (repo / 'level.cpp').write_text('auto level = bootArg("piano-wifi", pianoboot::kDefaultWifiLevel);\n')
-        level = rows(r'piano-wifi|A|8|level.cpp:1|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)\)|driver level')[0]
+        level = rows(r'piano-wifi|A|8|level.cpp|bootArg\("piano-wifi", pianoboot::(kDefaultWifiLevel)\)|driver level')[0]
         assert check_row(repo, *level[:-1]) is None
         wrong_level = (*level[:3], '2', *level[4:])
         assert 'compiled default 8' in check_row(repo, *wrong_level[:-1])
         assert rows('native_legacy|C|1|-|-\npiano-exp|X|1|-|-')[1][2] == 'X'
+        # the readers move 30 lines down (more than the window): every by-text row keeps its verdict, the line-numbered one is lost
+        (repo / 'drv.cpp').write_text('// added above every reader\n' * 30 + SOURCE)
+        assert [check_row(repo, *row[:-1]) for row in rows_out[:5]] == verdicts[:5]   # (the reader-less V row is main()'s to skip)
+        assert 'matches 2 places' in verdict(r'piano-gain|A|243|drv.cpp|bootArg\("piano-gain", (kFallback)\)|')
+        assert 'does not match near' in verdict(f'piano-x|A|1|drv.cpp:4|{x_needle}')
     print('check-args-defaults.py: self-test passed')
 
 
