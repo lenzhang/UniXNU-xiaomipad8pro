@@ -177,6 +177,14 @@ def build_tests(tmp):
     check(record['trust']['removed'] == [], 'the trust cache drops no CDHash')
     check(record['trust']['final']['modules'] == record['trust']['installed']['modules'], 'the module count is unchanged')
     check(record['rows'] == sorted(record['rows'], key=lambda r: r['dest'].casefold()), 'the record lists rows sorted by destination')
+    # the update, rehearsed with the real install.sh on a scratch root: old stage installed, then the full stage --live
+    tspec = importlib.util.spec_from_file_location('rehearse_transition', HERE / 'rehearse-transition.py')
+    rt = importlib.util.module_from_spec(tspec)
+    tspec.loader.exec_module(rt)
+    (tmp / 'rig').mkdir()
+    result = rt.rehearse(Path(carry).resolve(), staging, tmp / 'rig')
+    check(not result['problems'], 'install.sh --live: the installed stage becomes the full stage on a scratch root (state = manifest, dropped rows gone, '
+          'a second run a no-op, --check passes)' + ('' if not result['problems'] else ': ' + '; '.join(result['problems'])[:300]))
     # a second diff against itself is empty
     rep = fu.diff(argparse_ns(old=staging, new=tmp / 'v/a', old_trust=None, installed_trust=Path(trust), old_label='self', old_commit=None))
     check(not rep['changes'], 'a build diffed against its own staging has no change')
