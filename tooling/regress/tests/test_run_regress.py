@@ -323,7 +323,7 @@ class RunnerTests(unittest.TestCase):
         root = [call for call in self.rig.calls if call["command"].startswith("/usr/bin/sudo -S -p '' sh -c ")]
         self.assertEqual(len(root), 2)   # the two root rows this boot ran: flips-over-copies-while-lit, pmset-defaults-no-override
         self.assertTrue(all(call["stdin"] == CREDENTIAL + "\n" for call in root))
-        self.assertTrue(any("/sbin/dmesg | /usr/bin/grep -a" in call["command"] for call in root))
+        self.assertTrue(any("log show --last 3m" in call["command"] and "flip mode:" in call["command"] for call in root))
         self.assertTrue(any("/private/var/db/piano-userland/pmset-defaults" in call["command"] for call in root))
         self.assertTrue(all(call["command"].endswith("echo \"REGRESS-RC=$?\"'") for call in root))
         self.assertTrue(all(call["stdin"] == "" for call in self.rig.calls if call not in root))
