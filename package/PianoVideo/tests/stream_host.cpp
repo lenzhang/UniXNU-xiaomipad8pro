@@ -1082,6 +1082,57 @@ static void negativeTests(unsigned kind) {
   CHECK(f.tx.pump()!=0&&f.tx.r.error!=0&&f.peer.dma.arena==f.peer.arena.data());
   f.tx.shutdown();CHECK(f.peer.stops==2&&f.peer.closes==1);
 }
+// REA-vp9-two-session-buffer: a BUFFER answer that breaks the registration (the iova it echoes is not the registered one, or the
+// size it reports exceeds the buffer) during streaming is the firmware refusing this session's buffer, on a core that still answers.
+// It is a session refusal: the close chain takes the fence branch (STOP/CLOSE acked), the lease returns to Idle with a fresh id,
+// and nothing is quarantined. The error report keeps the first failure (type 0x01000009) for the tablet run.
+static void bufferRefusalTests() {
+  for(unsigned kind=0;kind<3;++kind){
+    Fixture f;f.start(0x123456789ull);f.pump();
+    const unsigned index=f.peer.freeRaw();CHECK(index<f.peer.raws.size());
+    auto b=f.peer.raws[index];
+    if(kind==0)b[2]+=4096;                       // v[2] != the registered iova
+    else if(kind==1){b[5]=kRawBytes+4096;b[7]=0;}   // v[5] > the registered size
+    else{b[3]=1;}                                // a non-zero reserved word
+    f.peer.reply({Peer::packet(Buffers,0,2,5,b),Peer::packet(0x03000162,0,2,1,{2})});
+    CHECK(f.tx.pump()==kErrHfi&&f.tx.r.error==kErrHfi&&f.tx.r.errorType==Buffers&&f.tx.sessionRefusal());
+    CHECK(f.peer.hw.log.find("completion payload invariant violated session")!=std::string::npos);
+    stream::Owner lease;uint32_t sid=0,next=0;
+    CHECK(!lease.acquire(&sid)&&lease.start(sid)&&!lease.closing(sid,false));
+    const int rc=f.tx.closeRejectedStage();lease.closed(rc!=0,rc);
+    CHECK(!rc&&f.tx.r.closed&&f.peer.stops==2&&f.peer.closes==1&&f.tx.r.error==kErrHfi&&f.tx.r.errorType==Buffers);
+    CHECK(lease.phase==stream::Owner::Idle&&!lease.acquire(&next)&&next!=sid);
+  }
+  { // A Buffers refusal needs no flag: the type alone classifies it; a core-global error never does.
+    Fixture f;
+    f.tx.r.error=kErrHfi;
+    for(const uint32_t flags:{0u,uint32_t(kHfiFwSuccess),uint32_t(kHfiFwSessionError)}){
+      f.tx.r.errorType=Buffers;f.tx.r.errorFlags=flags;CHECK(f.tx.sessionRefusal());
+    }
+    f.tx.r.errorType=Buffers;f.tx.r.errorFlags=kHfiFwSystemError;CHECK(f.tx.sessionRefusal());   // the type decides, as in Linux
+    f.tx.r.error=kErrSysError;CHECK(!f.tx.sessionRefusal());
+    f.tx.r.error=kErrHfiTimeout;CHECK(!f.tx.sessionRefusal());
+    f.tx.r.error=kErrWatchdog;CHECK(!f.tx.sessionRefusal());
+    f.tx.r.error=kErrFault;CHECK(!f.tx.sessionRefusal());
+    f.tx.r.error=kErrHfi;f.tx.r.errorType=0x05000001u;CHECK(!f.tx.sessionRefusal());
+    f.tx.r.errorType=0x0100000au;f.tx.r.errorFlags=0;CHECK(!f.tx.sessionRefusal());   // a neighbouring command type is not
+    f.tx.r.error=0;f.tx.r.errorType=0;f.tx.r.errorFlags=0;
+  }
+  { // Quarantine rows stay: the lease decision never recovers a Buffers error by itself, and a refused buffer whose close is
+    // not answered, or a watchdog during the fence close, still poisons the lease.
+    constexpr int hfi=-19;
+    CHECK(!stream::leaseRecoverable(hfi,hfi,Buffers,false,false,0,false,0));
+    Fixture f;f.start(0x123456789ull);f.pump();
+    f.peer.dropClose=true;
+    f.peer.reply({Peer::packet(Buffers,0,2,5,[&]{auto b=f.peer.raws[f.peer.freeRaw()];b[2]+=4096;return b;}()),Peer::packet(0x03000162,0,2,1,{2})});
+    CHECK(f.tx.pump()==kErrHfi&&f.tx.sessionRefusal());
+    stream::Owner lease;uint32_t sid=0;
+    CHECK(!lease.acquire(&sid)&&lease.start(sid)&&!lease.closing(sid,false));
+    const int rc=f.tx.closeRejectedStage();lease.closed(rc!=0,rc);
+    CHECK(rc!=0&&!f.tx.r.closed&&lease.phase==stream::Owner::Poisoned);
+    f.tx.shutdown();
+  }
+}
 static void staleRetiredTests() {
   Fixture f;f.start(73);f.peer.output(73,2);f.pump();SelfTest<Peer>::OutputFrame out;CHECK(f.tx.popOutput(out));
   CHECK(f.tx.releaseOutput(out.index,out.token)==0&&f.tx.ledger.pending==0);
@@ -1254,6 +1305,6 @@ int main() {
   profileAbiTests();
   ledgerTests();guestTests();ownerTests();leaseCloseTests();persistentTests();firstPscTests();omittedPscTests();delayedGuestTests();drainPictureTests();noOutputTests();corruptInfoTests();aerialCorruptReturn();capacityTests();payloadlessNotifyTests();
   for(unsigned i=0;i<16;++i)negativeTests(i);
-  staleRetiredTests();outputCleanupTests();completionExtentTest();timeoutTests(true);timeoutTests(false);cancelTests();idleTests();
+  staleRetiredTests();outputCleanupTests();completionExtentTest();bufferRefusalTests();timeoutTests(true);timeoutTests(false);cancelTests();idleTests();
   std::printf("V6 persistent host: %s (real HFI parser/ledger; scripted peer, never hardware evidence)\n",failures?"FAIL":"PASS");return failures?1:0;
 }

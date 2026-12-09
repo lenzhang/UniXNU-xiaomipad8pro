@@ -90,6 +90,7 @@ struct SessionState {
   volatile uint8_t *arena = nullptr;           // its real CPU alias (the AU copy is read back here)
   uint32_t depth = 10, firmwareMinimum = 6, hevcPicture = 1;
   uint32_t startRefusal = 0;                   // the firmware flag word START port 1 is answered with (0: accepted)
+  uint32_t fbdIovaSkew = 0;                    // added to the iova every FBD of this session echoes (0: the registered one)
   HevcGeometry hg;                             // the geometry the session's PSC adopts: the FBD/DPB sizes it proves
   std::vector<uint8_t> expectedInput = std::vector<uint8_t>(kAccessUnit, kAccessUnit + sizeof kAccessUnit);
   std::vector<std::vector<uint32_t>> raws, pendingReleases;
@@ -143,6 +144,7 @@ struct DualPeer {
     raw[8] = uint32_t(token);
     raw[9] = uint32_t(token >> 32);
     raw[10] = 0;
+    raw[2] += st.fbdIovaSkew;   // REA-vp9-two-session-buffer: a buffer answer that is not the registered buffer
     reply({packet(0x01000009, 0, 2, 5, raw), packet(0x03000162, 0, 2, 1, {st.hevcPicture})}, st.sid);
   }
   // A complete picture completion posted for a session that has closed: the stale evidence the dispatcher must drop.
@@ -709,6 +711,71 @@ static void startRefusalTests()
     dispatcher.detach(txA);
   }
 }
+// REA-vp9-two-session-buffer on the shared core: A's BUFFER answer breaks its registration (the echoed iova is not the
+// registered one: the firmware's refusal of that buffer, header 21733 on the pad2 capture). It is A's refusal alone: the close
+// chain takes the fence branch, A's slot and arena go back, the lease is Idle, the core is not latched (sessionLimit() > 0),
+// a fresh id acquires, and B decodes its first frame on the same core with no -45. SYSTEM_ERROR / unanswered CLOSE paths are
+// pinned by systemErrorTests and the stream_host truth table.
+static void bufferRefusalTests()
+{
+  Core core;
+  Session A(3840, 2176, true, 10), B(3840, 2176, true, 10);
+  CHECK(core.core.prepareResidentSession(A.mem) == kOk && core.core.prepareResidentSession(B.mem) == kOk);
+  Slots slots;
+  unsigned phase = 0;
+  uint32_t sidA = 0, sidB = 0;
+  CHECK(slots.acquire(&sidA, &phase) == 0 && slots.acquire(&sidB, &phase) == 0);
+  const int slotA = slots.find(sidA), slotB = slots.find(sidB);
+  slots.owner[slotA] = &A;
+  slots.owner[slotB] = &B;
+  DualPeer peer(core.core.mem, core.core.plan);
+  peer.bind(peer.a, sidA, A.mem);
+  peer.bind(peer.b, sidB, B.mem);
+  peer.a.fbdIovaSkew = 4096;
+  SelfTest<DualPeer> txA(peer, A.mem.layout), txB(peer, B.mem.layout);
+  configure4K(txA, sidA, A);
+  configure4K(txB, sidB, B);
+  CHECK(slots.lease[slotA].start(sidA) && slots.lease[slotB].start(sidB));
+  ResponseDispatcher<DualPeer> dispatcher;
+  unsigned wakes = 0;
+  dispatcher.wake = [](void *c) { ++*static_cast<unsigned *>(c); };
+  dispatcher.wakeContext = &wakes;
+  CHECK(dispatcher.attach(slotA, txA) && dispatcher.attach(slotB, txB));
+  CHECK(txA.prepareInput() == 0 && txB.prepareInput() == 0);
+  CHECK(txA.pump() == 0 && txB.pump() == 0);
+  peer.hw.clock += 10000000;
+  CHECK(txA.pump() == 0 && txB.pump() == 0);
+  CHECK(txA.nativeInput(sidA, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+  CHECK(txB.nativeInput(sidB, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+  // A's transaction ends with its picture still queued in the firmware's answer; the refusal lands when A reads it.
+  CHECK(txA.transaction() == 0);
+  CHECK(txA.pump() == kErrHfi && txA.r.error == kErrHfi && txA.r.errorType == 0x01000009u && txA.sessionRefusal());
+  CHECK(txB.transaction() == 0 && txB.r.error == 0);   // B is untouched
+  CHECK(!core.core.watchdogSeen && !core.core.rep.fsr && !core.core.rep.error && core.core.coreFault == kOk);
+  CHECK(core.core.arenasLive() == 2);
+  CHECK(slots.closing(sidA, false) == 0);
+  const int rc = txA.closeRejectedStage();
+  CHECK(rc == 0 && txA.r.closed && peer.a.stops != 0 && peer.a.closes == 1 && txA.r.error == kErrHfi);
+  dispatcher.detach(txA);
+  const uint32_t baseA = A.mem.layout.base;
+  const unsigned pagesA = A.mem.arena.arenaBytes / 4096;
+  CHECK(core.core.retireArena(A.mem) == kOk && core.hw.arenaFrees == 1 && core.core.arenasLive() == 1);
+  for (unsigned i = 0; i < pagesA; ++i) CHECK(vsmmu::walk(core.core.tables, baseA + 4096 * i) == 0);   // A's pages are back
+  slots.closed(slotA, rc != 0, rc);
+  CHECK(slots.lease[slotA].phase == Phase::Idle && !slots.ownerOf(sidA) && !slots.quarantined() && slots.sessionLimit() > 0 &&
+        slots.live() == 1);
+  CHECK(!core.core.quarantineReason && core.core.coreFault == kOk);
+  uint32_t sidC = 0;
+  CHECK(slots.acquire(&sidC, &phase) == 0 && sidC != sidA && sidC != sidB);   // a fresh id on the same boot: no -45
+  // B decodes: its first picture out, released, a second AU through.
+  SelfTest<DualPeer>::OutputFrame out;
+  CHECK(txB.pump() == 0 && txB.popOutput(out) && out.token == kTimestamp && txB.releaseOutput(out.index, out.token) == 0);
+  CHECK(txB.streamSubmit(kAccessUnit, sizeof kAccessUnit, kTimestamp + 1000000) == 0 && txB.pump() == 0);
+  CHECK(txB.r.decoded == 2 && txB.r.error == 0);
+  CHECK(txB.popOutput(out) && txB.releaseOutput(out.index, out.token) == 0);
+  CHECK(txB.shutdown() == 0 && txB.r.closed);
+  dispatcher.detach(txB);
+}
 // ---------------------------------------------------------------------------- firmware system error: the core still quarantines
 // A core-global failure routed through the dispatcher is returned to the reader as well: every live session fails, the
 // fail-closed cleanup of the owner that recorded it aborts, a healthy sibling still confirms STOP/CLOSE, the core's fault
@@ -975,6 +1042,7 @@ int main()
   twoSessionTests();
   sessionRefusalTests();
   startRefusalTests();
+  bufferRefusalTests();
   systemErrorTests();
   loadRefusalTests();
   admissionTests();
