@@ -30,7 +30,9 @@ echo "== libggml-hexagon.dylib (host side) against $L"
 # backend links (llama.cpp's install_name is @rpath/libggml-base.0.dylib)
 ln -sf libggml-hexagon.dylib "$O/libggml-htp.dylib"
 ln -sf ../libcdsprpc.dylib "$O/libcdsprpc.so"
-ln -sf "$L/build/bin/libggml-base.0.dylib" "$O/libggml-base.0.dylib"
+# Dereference the build output so the backend directory can be copied to another host.
+cp -L "$L/build/bin/libggml-base.0.dylib" "$O/libggml-base.0.dylib.new"
+mv -f "$O/libggml-base.0.dylib.new" "$O/libggml-base.0.dylib"
 
 echo "== the smoke: the backend's dlopen/dlsym surface and the CPU-fallback chain"
 "$CXX_BIN" -std=c++20 -Wall -Wextra -Werror -O2 -I "$F/include" "$F/tests/llama_hexagon_smoke.cpp" -o "$O/llama_hexagon_smoke"
