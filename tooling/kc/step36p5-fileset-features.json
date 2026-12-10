@@ -6,7 +6,7 @@
   },
   "Guest ARM ISA register reporting": {
     "entry": "com.apple.kernel",
-    "section": ["__TEXT", "__cstring"],
+    "section": ["__TEXT_EXEC", "__cstring"],
     "strings": [
       "piano-arm-isa-report",
       "piano-arm-isa: cpu=%d midr=%llx mpidr=%llx cpacr=%llx isar0=%llx isar1=%llx isar2=%llx",
@@ -16,6 +16,6 @@
   "PianoA830 NativeAdrenoMapWhyVmAccess diagnostic": {
     "entry": "com.unixnu.driver.PianoA830",
     "section": ["__TEXT", "__cstring"],
-    "strings": ["BoMap refused: VM access unavailable, handle %#llx iova %#llx"]
+    "strings": ["reason=NativeAdrenoMapWhyVmAccess"]
   }
 }

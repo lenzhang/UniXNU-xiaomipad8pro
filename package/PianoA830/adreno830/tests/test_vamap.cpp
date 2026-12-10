@@ -33,6 +33,12 @@ static void failureSnapshots()
             const int n=NativeAdrenoFailureLine(line,sizeof line,row,s,31,2147483647,method,kIOReturnNoMemory);
             CHECK(n>0 && size_t(n)<sizeof line && std::strstr(line,"refusal n=18446744073709551615"));
         }
+    s.map.why=NativeAdrenoMapWhyVmAccess;
+    const int map_length=NativeAdrenoFailureLine(line,sizeof line,1,s,31,2147483647,NativeAdrenoMethodBoMap,kIOReturnNotReady);
+    CHECK(map_length>0 && size_t(map_length)<sizeof line && std::strstr(line,"reason=NativeAdrenoMapWhyVmAccess"));
+    s.map.why=NativeAdrenoMapWhyResumeConnection;
+    CHECK(NativeAdrenoFailureLine(line,sizeof line,1,s,31,2147483647,NativeAdrenoMethodBoMap,kIOReturnNotReady)>0 &&
+        !std::strstr(line,"reason=NativeAdrenoMapWhyVmAccess"));
     NativeAdrenoFailureRecord first{};
     CHECK(!first.line(line,sizeof line,0) && !line[0]);
     CHECK(!first.remember(s,2,2399,NativeAdrenoMethodBoImport,kIOReturnBadArgument));

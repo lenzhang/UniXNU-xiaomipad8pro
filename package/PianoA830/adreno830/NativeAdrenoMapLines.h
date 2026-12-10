@@ -70,8 +70,9 @@ static inline int NativeAdrenoFailureLine(char *line,size_t size,unsigned row,co
     case 0:return snprintf(line,size,"refusal n=%llu pid=%d slot=%u method=%u status=%#x",n,pid,slot,method,unsigned(status));
     case 1:
         if(method==NativeAdrenoMethodBoMap)
-            return snprintf(line,size,"refusal n=%llu map-why=%u vm-why=%u own=%u map-b=%llu map-c=%llu",n,s.map.why,s.map.vm.why,
-                unsigned(s.map.vm_captured),u64(s.map.b),u64(s.map.c));
+            return snprintf(line,size,"refusal n=%llu map-why=%u vm-why=%u own=%u map-b=%llu map-c=%llu%s",n,s.map.why,s.map.vm.why,
+                unsigned(s.map.vm_captured),u64(s.map.b),u64(s.map.c),
+                s.map.why==NativeAdrenoMapWhyVmAccess?" reason=NativeAdrenoMapWhyVmAccess":"");
         return snprintf(line,size,"refusal n=%llu alloc-why=%u stage=%s alloc-a=%llu driver-status=%#x",n,s.alloc.why,
             s.alloc.failure.stage,u64(s.alloc.a),unsigned(s.alloc.failure.status));
     case 2:
