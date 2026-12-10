@@ -18,6 +18,21 @@ namespace pianovideo
 {
 namespace enc
 {
+constexpr uint32_t k420v = 0x34323076, k420f = 0x34323066, kBgra = 0x42475241;
+constexpr uint32_t kX420 = 0x78343230;   // kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+
+constexpr bool valid420Dimensions(uint32_t width, uint32_t height)
+{
+  return width && height && !((width | height) & 1);
+}
+
+// Check the last active row without multiplying untrusted strides by heights.
+constexpr bool planeFits(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t rowBytes, uint64_t size)
+{
+  return rows && rowBytes && stride >= rowBytes && offset <= size && rowBytes <= size - offset &&
+         rows - 1 <= (size - offset - rowBytes) / stride;
+}
+
 // Require one explicit enable token on the merged boot line. Bare or conflicting keys leave E1 off.
 template <unsigned N> inline bool bootEnabled(const char *args, const char (&key)[N])
 {

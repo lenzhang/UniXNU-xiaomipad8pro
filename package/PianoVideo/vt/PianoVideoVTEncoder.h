@@ -136,6 +136,29 @@ struct EncoderSession {
     hevc = nullptr;
   }
 
+  __attribute__((noinline)) bool copyMappedSource(const vtcontract::Surface &view) {
+    bool copied = false;
+    IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionOut, client->task);
+    if (mem && !mem->prepare()) {
+      IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
+      if (map && map->getLength() >= view.size) {
+        const enc::InputPlane planes[] = {
+          {view.plane[0].offset, view.plane[0].stride},
+          view.planes == 2 ? enc::InputPlane{view.plane[1].offset, view.plane[1].stride} : enc::InputPlane{}
+        };
+        // The read lock requests producer/cache synchronization. The map
+        // is held throughout the checked copy and never exported to Iris.
+        copied = enc::copyEncoderInput({reinterpret_cast<const uint8_t *>(map->getVirtualAddress()), size_t(view.size),
+                                       view.format, geometry.width, geometry.height, planes, view.planes ? view.planes : 1},
+                                      raw, geometry.rawBytes, geometry);
+      }
+      OSSafeReleaseNULL(map);
+      if (mem->complete()) copied = false;
+    }
+    OSSafeReleaseNULL(mem);
+    return copied;
+  }
+
   bool copySource(uint32_t id) {
     // Use only a client created for the transport's owning task. Lookup
     // applies IOSurfaceRoot's authorization and pins the mapping on this
@@ -148,35 +171,16 @@ struct EncoderSession {
     if (clientMethod(surfaces, 4, id, surfaceResult, &bytes)) return false;
     vtsurface::Lease lease;
     lease.acquire(id);
-    const uint32_t format = settings.tenBit ? enc::kX420 : enc::k420v;
-    vtcontract::Surface before, view;
-    const bool found = vtcontract::surfaceResult(surfaceResult, bytes, id, before, geometry.width, geometry.height, format);
-    bool locked = false;
-    if (found) {
+    vtcontract::Surface view;
+    bool locked = false, copied = false;
+    if (vtcontract::encoderSurfaceResult(surfaceResult, bytes, id, view, geometry.width, geometry.height, settings.tenBit)) {
+      const vtcontract::EncoderSurfaceMapping before(view);
       memset(surfaceResult, 0, SurfaceBytes);
       bytes = SurfaceBytes;
       locked = !surfaceLockMethod(surfaces, vtsurface::WriteLock, id, vtsurface::LockReadOnly, surfaceResult, bytes);
-    }
-    bool copied = false;
-    if (locked && vtcontract::surfaceResult(surfaceResult, bytes, id, view, geometry.width, geometry.height, format) &&
-        before.base == view.base && before.size == view.size &&
-        before.plane[0].offset == view.plane[0].offset && before.plane[0].stride == view.plane[0].stride &&
-        before.plane[1].offset == view.plane[1].offset && before.plane[1].stride == view.plane[1].stride) {
-      IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionOut, client->task);
-      if (mem && !mem->prepare()) {
-        IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
-        if (map && map->getLength() >= view.size) {
-          const enc::Nv12Plane planes[] = {{view.plane[0].offset, view.plane[0].stride},
-                                          {view.plane[1].offset, view.plane[1].stride}};
-          // The read lock requests producer/cache synchronization. The map
-          // is held throughout the checked copy and never exported to Iris.
-          copied = enc::copy420v({reinterpret_cast<const uint8_t *>(map->getVirtualAddress()), size_t(view.size),
-                                 view.format, geometry.width, geometry.height, planes, view.planes}, raw, geometry.rawBytes, geometry);
-        }
-        OSSafeReleaseNULL(map);
-        if (mem->complete()) copied = false;
-      }
-      OSSafeReleaseNULL(mem);
+      copied = locked &&
+        vtcontract::encoderSurfaceResult(surfaceResult, bytes, id, view, geometry.width, geometry.height, settings.tenBit) &&
+        before.matches(view) && copyMappedSource(view);
     }
     uint32_t seed = 0;
     bytes = sizeof seed;
@@ -560,7 +564,7 @@ bool pixelAttributes(EncoderSession &s)
 {
   Plist *p = new Plist();
   if (!p) return false;
-  uint8_t bytes[512];
+  uint8_t bytes[PixelAttributesMessageLimit];
   Writer w(bytes, sizeof bytes);
   w.header(cc("Epba"), 0, s.uuid, 0);
   w.plist(cc(",pba"), *p, attributes(*p, s.width, s.height, s.settings.tenBit));
@@ -681,6 +685,18 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
   return 0;
 }
 
+__attribute__((noinline)) bool sendCreated(EncoderSession &s, const Header &h, Plist &p)
+{
+  uint8_t out[256];
+  Writer w(out, sizeof out);
+  const int key = p.string("VTHostBuildVersion"), value = p.string(s.isHevc() ? "PianoVideo VT HEVC" : "PianoVideo VT AVC");
+  w.header(h.type, FlagReply, h.uuid, h.request);
+  w.s32(cc(",err"), 0);
+  w.u32(cc(",ver"), Version);
+  w.plist(cc(",hin"), p, p.dict(&key, &value, 1));
+  return s.send(w, out);
+}
+
 int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, const uint32_t *ids, unsigned surfaces)
 {
   Message m{h, bytes, size};
@@ -709,14 +725,17 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
       entries[count++] = inventoryEntry(*p);
       if (piano_video_native_encoder_hevc_enabled()) entries[count++] = inventoryEntry(*p, true);
     }
-    // The inventory reply carries the full VTSupportedProfileArray (33 AVC names + the HEVC
-    // set); it stays well under the 4096-byte wire bound.
-    uint8_t out[2048];
-    Writer w(out, sizeof out);
+    // The full profile inventory fits in 2048 bytes. Keep that scratch
+    // space on the heap alongside the plist.
+    constexpr uint32_t inventoryCapacity = 2048;
+    auto *out = static_cast<uint8_t *>(IOMalloc(inventoryCapacity));
+    if (!out) { delete p; return answer(Allocation); }
+    Writer w(out, inventoryCapacity);
     w.header(h.type, FlagReply, h.uuid, h.request);
     w.plist(cc(",enc"), *p, p->array(entries, count));
     w.u32(cc(",ver"), Version);
     const bool sent = w.ok() && c->send(c->transport, out, w.size());
+    IOFree(out, inventoryCapacity);
     delete p;
     return sent ? 0 : Malfunction;
   }
@@ -757,14 +776,7 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
       s->settings.level = enc::LevelHevc50;
     }
     memcpy(s->uuid, h.uuid, sizeof s->uuid);
-    uint8_t out[320];
-    Writer w(out, sizeof out);
-    const int key = p->string("VTHostBuildVersion"), value = p->string(hevc ? "PianoVideo VT HEVC" : "PianoVideo VT AVC");
-    w.header(h.type, FlagReply, h.uuid, h.request);
-    w.s32(cc(",err"), 0);
-    w.u32(cc(",ver"), Version);
-    w.plist(cc(",hin"), *p, p->dict(&key, &value, 1));
-    const bool sent = s->send(w, out);
+    const bool sent = sendCreated(*s, h, *p);
     delete p;
     if (!sent) { destroy(s); return Malfunction; }
     c->encoderSession = s;

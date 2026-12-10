@@ -9,18 +9,15 @@
 
 namespace pianovideo::enc {
 
-constexpr uint32_t k420v = 0x34323076;
-constexpr uint32_t kX420 = 0x78343230;   // kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange (the 10-bit lane)
-
-struct Nv12Plane {
+struct InputPlane {
   size_t offset, stride;
 };
 
-struct Nv12View {
+struct InputView {
   const uint8_t *data;
   size_t bytes;
   uint32_t format, width, height;
-  const Nv12Plane *planes;
+  const InputPlane *planes;
   size_t planeCount;
 };
 
@@ -29,11 +26,11 @@ inline bool overlaps(uintptr_t a, size_t aBytes, uintptr_t b, size_t bBytes)
   return a <= b ? b - a < aBytes : a - b < bBytes;
 }
 
-inline bool valid420v(const Nv12View &src)
+inline bool valid420v(const InputView &src)
 {
   const unsigned sample = src.format == kX420 ? 2u : 1u;
   if (!src.data || src.bytes > UINTPTR_MAX - uintptr_t(src.data) || (src.format != k420v && src.format != kX420) ||
-      !src.width || !src.height || (src.width & 1) || (src.height & 1) || !src.planes || src.planeCount != 2) return false;
+      !valid420Dimensions(src.width, src.height) || !src.planes || src.planeCount != 2) return false;
   size_t extent[2];
   for (unsigned i = 0; i < 2; ++i) {
     const auto [offset, stride] = src.planes[i];
@@ -45,14 +42,14 @@ inline bool valid420v(const Nv12View &src)
 }
 
 // Validate the complete mapped plane extents before touching RAW, and initialize all Iris padding.
-inline bool copy420v(Nv12View src, uint8_t *raw, size_t rawCapacity, const Geometry &g)
+inline bool copy420v(InputView src, uint8_t *raw, size_t rawCapacity, const Geometry &g)
 {
   const unsigned sample = src.format == kX420 ? 2u : 1u;
   if (!raw || src.width != g.width || src.height != g.height || bool(sample == 2) != g.tenBit ||
       rawCapacity < g.rawBytes || !valid420v(src) ||
       overlaps(uintptr_t(src.data), src.bytes, uintptr_t(raw), g.rawBytes)) return false;
   // Snapshot the descriptors before writing the destination.
-  const Nv12Plane planes[2] = {src.planes[0], src.planes[1]};
+  const InputPlane planes[2] = {src.planes[0], src.planes[1]};
   memset(raw, 0, g.rawBytes);
   for (unsigned i = 0; i < 2; ++i) {
     const auto [offset, stride] = planes[i];
@@ -64,11 +61,103 @@ inline bool copy420v(Nv12View src, uint8_t *raw, size_t rawCapacity, const Geome
   return true;
 }
 
-inline bool copy420v(Nv12View src, uint8_t *raw, size_t rawCapacity)
+inline bool copy420v(InputView src, uint8_t *raw, size_t rawCapacity)
 {
   Geometry g;
   return g.configure(src.width, src.height, CodecEncodeAvc, RcVbrCfr, src.format == kX420) &&
          copy420v(src, raw, rawCapacity, g);
+}
+
+inline void scaleFullRange420(const InputView &src, uint8_t *raw, const Geometry &g)
+{
+  for (unsigned row = 0; row < g.height; ++row) {
+    const auto *in = src.data + src.planes[0].offset + row * src.planes[0].stride;
+    auto *out = raw + row * g.stride;
+    for (unsigned x = 0; x < g.width; ++x)
+      out[x] = uint8_t(16 + (in[x] * 219 + 127) / 255);
+  }
+  for (unsigned row = 0; row < g.height / 2; ++row) {
+    const auto *in = src.data + src.planes[1].offset + row * src.planes[1].stride;
+    auto *out = raw + g.uvOffset + row * g.stride;
+    // CoreVideo's 420f chroma is [1,255], centered on 128. Map 0 to
+    // the same lower endpoint as 1 to keep out-of-range input bounded.
+    for (unsigned x = 0; x < g.width; ++x)
+      out[x] = uint8_t(16 + ((in[x] ? in[x] - 1 : 0) * 224 + 127) / 254);
+  }
+}
+
+inline uint8_t bt709Luma(const uint8_t *bgra)
+{
+  // BT.709 R'G'B' weights in Q16, scaled by 219/255 for video range.
+  return uint8_t(16 + ((11966 * bgra[2] + 40254 * bgra[1] + 4064 * bgra[0] + 32768) >> 16));
+}
+
+inline void convertBgra420(const InputView &src, uint8_t *raw, const Geometry &g)
+{
+  const auto [offset, stride] = src.planes[0];
+  for (unsigned row = 0; row < g.height; row += 2) {
+    const auto *top = src.data + offset + row * stride;
+    const auto *bottom = top + stride;
+    auto *yTop = raw + row * g.stride;
+    auto *yBottom = yTop + g.stride;
+    auto *uv = raw + g.uvOffset + row / 2 * g.stride;
+    for (unsigned x = 0; x < g.width; x += 2) {
+      const auto *a = top + size_t(x) * 4;
+      const auto *b = bottom + size_t(x) * 4;
+      yTop[x] = bt709Luma(a);
+      yTop[x + 1] = bt709Luma(a + 4);
+      yBottom[x] = bt709Luma(b);
+      yBottom[x + 1] = bt709Luma(b + 4);
+      const int blue = a[0] + a[4] + b[0] + b[4];
+      const int green = a[1] + a[5] + b[1] + b[5];
+      const int red = a[2] + a[6] + b[2] + b[6];
+      // Average the four unrounded Cb/Cr values. Q16 weights include
+      // 224/255, and two extra bits divide the channel sums by four.
+      constexpr int midpointAndRounding = (128 << 18) + (1 << 17);
+      uv[x] = uint8_t((midpointAndRounding - 6596 * red - 22188 * green + 28784 * blue) >> 18);
+      uv[x + 1] = uint8_t((midpointAndRounding + 28784 * red - 26145 * green - 2639 * blue) >> 18);
+    }
+  }
+}
+
+inline bool validEncoderInput(const InputView &src, bool tenBit)
+{
+  if (tenBit) return src.format == kX420 && valid420v(src);
+  if (src.format == k420v) return valid420v(src);
+  const bool bgra = src.format == kBgra;
+  if ((!bgra && src.format != k420f) || !valid420Dimensions(src.width, src.height) ||
+      !src.data || src.bytes > UINTPTR_MAX - uintptr_t(src.data) || !src.planes ||
+      src.planeCount != (bgra ? 1u : 2u)) return false;
+  const auto [offset, stride] = src.planes[0];
+  const uint64_t rowBytes = uint64_t(src.width) * (bgra ? 4 : 1);
+  if (!planeFits(offset, stride, src.height, rowBytes, src.bytes)) return false;
+  if (bgra) return true;
+  const auto [uvOffset, uvStride] = src.planes[1];
+  return planeFits(uvOffset, uvStride, src.height / 2, rowBytes, src.bytes) &&
+         uvOffset >= offset + uint64_t(src.height - 1) * stride + rowBytes;
+}
+
+// Convert directly into Iris RAW. Even active dimensions guarantee whole
+// 2x2 chroma samples, including at the right and bottom edges.
+inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapacity, const Geometry &g)
+{
+  if (src.format == k420v || src.format == kX420) return copy420v(src, raw, rawCapacity, g);
+  if (src.width != g.width || src.height != g.height || !validEncoderInput(src, g.tenBit) ||
+      !raw || rawCapacity < g.rawBytes || g.rawBytes > UINTPTR_MAX - uintptr_t(raw) ||
+      overlaps(uintptr_t(src.data), src.bytes, uintptr_t(raw), g.rawBytes) ||
+      !planeFits(0, g.stride, g.height, g.width, g.uvOffset) ||
+      !planeFits(g.uvOffset, g.stride, g.height / 2, g.width, g.rawBytes)) return false;
+
+  // Snapshot plane metadata before clearing the output. A padded source
+  // needs only its active bytes on the final row of each plane.
+  const bool bgra = src.format == kBgra;
+  const InputPlane planes[] = {src.planes[0], bgra ? InputPlane{} : src.planes[1]};
+  InputView input = src;
+  input.planes = planes;
+  memset(raw, 0, g.rawBytes);
+  if (bgra) convertBgra420(input, raw, g);
+  else scaleFullRange420(input, raw, g);
+  return true;
 }
 
 struct FramedSample {

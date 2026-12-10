@@ -12,6 +12,7 @@ constexpr char HevcHostID[] = "com.unixnu.pianovideo.encoder.hevc";
 constexpr int Unsupported = -12900, ReadOnly = -12901, Parameter = -12902, InvalidSession = -12903,
               Allocation = -12904, Malfunction = -12912, Busy = -12915;
 constexpr uint32_t Version = 6, MessageLimit = 0x4000, Continuation = 0x10;
+constexpr uint32_t PixelAttributesMessageLimit = 256;
 
 // The live 10-bit lane (machdep.piano_video_enc_10bit, default 0): HEVC Main10 with P010 input.
 // Defined by PianoVideoVTHost.cpp (kernel) and by each host test. Until a tablet run proves the
@@ -321,13 +322,15 @@ inline int inventoryEntry(Plist &p, bool hevc = false)
   unsigned count = 0;
   for (; count < profileLevelCount(codecSetting) && count < 40; ++count)
     profiles[count] = p.string(profileLevel(codecSetting, count).name);
+  const int hostID = p.string(hevc ? HevcHostID : HostID);
   const int keys[] = {p.string("VTCodecType"), p.string("VTRating"), p.string("VTSupportedProfileArray"),
-                      p.string("VTCodecName"), p.string("CMClassImplementationName"), p.string("CMClassImplementationID")};
+                      p.string("VTCodecName"), p.string("CMClassImplementationName"), p.string("CMClassImplementationID"),
+                      p.string("VTHostEncoderID")};
   const int values[] = {p.integer(hevc ? cc("hvc1") : cc("avc1")), p.integer(400), p.array(profiles, count),
                         p.string(hevc ? (tenBitLane() ? "HEVC Main (8/10-bit)" : "HEVC Main (8-bit)") : "H.264"),
                         p.string(hevc ? "PianoVideo native HEVC encoder" : "PianoVideo native AVC encoder"),
-                        p.string(hevc ? HevcHostID : HostID)};
-  return p.dict(keys, values, 6);
+                        hostID, hostID};
+  return p.dict(keys, values, sizeof keys / sizeof *keys);
 }
 
 // Application property contract. VideoToolbox sets these after StartSession,
@@ -649,8 +652,15 @@ inline int admitDimensions(uint32_t codec, uint32_t w, uint32_t h, bool wide, en
 
 inline int attributes(Plist &p, uint32_t width, uint32_t height, bool tenBit = false)
 {
+  int formats;
+  if (tenBit) formats = p.integer(kX420);
+  else {
+    // CoreVideo accepts a format list and prefers 420v when unconstrained.
+    const int supported[] = {p.integer(k420v), p.integer(k420f), p.integer(kBgra)};
+    formats = p.array(supported, sizeof supported / sizeof *supported);
+  }
   const int keys[] = {p.string("PixelFormatType"), p.string("Width"), p.string("Height"), p.string("IOSurfaceProperties")};
-  const int values[] = {p.integer(tenBit ? kX420 : k420v), p.integer(width), p.integer(height), p.dict(nullptr, nullptr, 0)};
+  const int values[] = {formats, p.integer(width), p.integer(height), p.dict(nullptr, nullptr, 0)};
   return p.dict(keys, values, 4);
 }
 

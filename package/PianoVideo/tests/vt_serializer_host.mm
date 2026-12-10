@@ -14,8 +14,53 @@
 #include "HEVCFixture.h"
 #include "../VideoEncodeHEVC.h"
 #include "../vt/PianoVideoVTContract.h"
+#include "../vt/PianoVideoVTEncodeWire.h"
 using namespace vtwire;
 namespace contract=pianovideo::vtcontract;
+
+static void encoderPixelBufferPool()
+{
+  vtwire::Plist plist;
+  uint8_t bytes[256];
+  const int root = pianovideo::vtencode::attributes(plist, 320, 240);
+  const auto size = plist.write(root, bytes, sizeof bytes);
+  assert(size && size + HeaderBytes + 16 <= pianovideo::vtencode::PixelAttributesMessageLimit);
+  const auto data = CFDataCreate(kCFAllocatorDefault, bytes, size);
+  const auto decoded = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable, nullptr, nullptr);
+  assert(decoded && CFGetTypeID(decoded) == CFDictionaryGetTypeID());
+  const auto attrs = static_cast<CFDictionaryRef>(decoded);
+  const auto formats = static_cast<CFArrayRef>(CFDictionaryGetValue(attrs, kCVPixelBufferPixelFormatTypeKey));
+  assert(formats && CFGetTypeID(formats) == CFArrayGetTypeID() && CFArrayGetCount(formats) == 3);
+
+  const auto checkPool = [](CFDictionaryRef attributes, OSType expected) {
+    CVPixelBufferPoolRef pool = nullptr;
+    CVPixelBufferRef pixel = nullptr;
+    assert(CVPixelBufferPoolCreate(kCFAllocatorDefault, nullptr, attributes, &pool) == kCVReturnSuccess);
+    assert(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixel) == kCVReturnSuccess);
+    assert(CVPixelBufferGetWidth(pixel) == 320 && CVPixelBufferGetHeight(pixel) == 240);
+    assert(CVPixelBufferGetPixelFormatType(pixel) == expected && CVPixelBufferGetIOSurface(pixel));
+    CFRelease(pixel);
+    CFRelease(pool);
+  };
+  const OSType expected[] = {kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_32BGRA};
+  checkPool(attrs, expected[0]);
+  for (CFIndex i = 0; i < 3; ++i) {
+    auto request = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(request, kCVPixelBufferPixelFormatTypeKey, CFArrayGetValueAtIndex(formats, i));
+    const void *inputs[] = {attrs, request};
+    const auto array = CFArrayCreate(kCFAllocatorDefault, inputs, 2, &kCFTypeArrayCallBacks);
+    CFDictionaryRef resolved = nullptr;
+    assert(CVPixelBufferCreateResolvedAttributesDictionary(kCFAllocatorDefault, array, &resolved) == kCVReturnSuccess);
+    checkPool(resolved, expected[i]);
+    CFRelease(resolved);
+    CFRelease(array);
+    CFRelease(request);
+  }
+  CFRelease(decoded);
+  CFRelease(data);
+  std::puts("VT Epba CoreVideo pool PASS: 420v default plus resolved 420v, 420f and BGRA IOSurfaces");
+}
 
 static void checkEncodeFormat(uint32_t codec, CFStringRef configKey, const uint8_t *config, uint32_t configBytes,
                               const uint8_t *sample, uint32_t sampleBytes,
@@ -199,6 +244,7 @@ static void chromeVp9Format() {
 }
 
 int main(){
+  encoderPixelBufferPool();
   encodeFormats();
   chromeVp9Format();
   using Create=OSStatus(*)(uint32_t,uint32_t,const uint8_t*,uint64_t,CMBlockBufferRef*,CFTypeRef*);

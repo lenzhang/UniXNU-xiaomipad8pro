@@ -36,13 +36,23 @@ constexpr Time Pts{-1001, 30000, 3, 2}, Duration{1001, 30000, 1, 0};
 constexpr int64_t Token = INT64_MIN;
 constexpr uint32_t SurfaceID = 19;
 static int task;
-const auto &geometry = enc::kAvc1080p;
+constexpr auto &geometry = enc::kAvc1080p;
 const size_t YOffset = 32, YPitch = 2048, UVPitch = 2112, UVOffset = YOffset + YPitch * geometry.height + 16;
 Bytes source(UVOffset + UVPitch * (geometry.height / 2), 0xca);
+constexpr size_t BgraPitch = geometry.width * 4 + 13;
+constexpr size_t BgraOffset = 128;
+Bytes bgraSource(BgraOffset + BgraPitch * (geometry.height - 1) + geometry.width * 4, 0xca);
+Bytes fullRangeSource(source.size(), 0xca);
 std::atomic<bool> foreign{false}, shortLayout{false}, changedLayout{false};
+std::atomic<bool> bgraPlaneRecord{false}, changedFormat{false}, changedPlaneCount{false};
 std::atomic<uint32_t> sourceFormat{cc("420v")};
 std::atomic<unsigned> maps{0}, locks{0}, unlocks{0}, leases{0}, releases{0}, surfaceCloses{0};
 bool sourceLocked = false;
+
+const Bytes &currentSource(uint32_t format) {
+  if (format == enc::kBgra) return bgraSource;
+  return format == enc::k420f ? fullRangeSource : source;
+}
 
 class SurfaceClient : public IOUserClient {
   bool held = false, invalidated = false;
@@ -51,10 +61,29 @@ class SurfaceClient : public IOUserClient {
     auto *p = static_cast<uint8_t *>(a->structureOutput);
     memset(p, 0, a->structureOutputSize);
     auto put = [&](unsigned offset, uint64_t value, unsigned size = 8) { memcpy(p + offset, &value, size); };
-    put(0, uintptr_t(source.data()));
+    const uint32_t format = sourceFormat;
+    const auto &buffer = currentSource(format);
+    put(0, uintptr_t(buffer.data()));
     put(0x18, SurfaceID, 4);
-    put(0x20, shortLayout ? source.size() - UVPitch : source.size());
-    put(0x48, sourceFormat, 4);
+    put(0x20, shortLayout ? buffer.size() - 1 - (format == enc::kBgra ? 0 : UVPitch) : buffer.size());
+    put(0x48, sourceLocked && changedFormat ? enc::k420f : format, 4);
+    if (format == enc::kBgra) {
+      const bool planeRecord = bgraPlaneRecord != (sourceLocked && changedPlaneCount);
+      const size_t stride = BgraPitch - (sourceLocked && changedLayout ? 1 : 0);
+      put(0x58, planeRecord, 4);
+      if (planeRecord) {
+        put(0x88, geometry.width);
+        put(0x90, geometry.height);
+        put(0xa0, BgraOffset);
+        put(0xa8, stride);
+      } else {
+        put(0x28, geometry.width);
+        put(0x30, geometry.height);
+        put(0x38, stride);
+        put(0x40, BgraOffset);
+      }
+      return;
+    }
     put(0x58, 2, 4);
     put(0x88, geometry.width);
     put(0x90, geometry.height);
@@ -250,10 +279,23 @@ int piano_video_native_encoder_submit(uint32_t sid,const uint8_t *raw,uint32_t s
   std::lock_guard guard(iris.lock);
   iris.check(sid);
   assert(!sourceLocked && !iris.paused && timestamp && size == geometry.rawBytes);
-  for (unsigned row = 0; row < geometry.height; ++row)
-    assert(!memcmp(raw + row * geometry.stride, source.data() + YOffset + row * YPitch, geometry.width));
-  for (unsigned row = 0; row < geometry.height / 2; ++row)
-    assert(!memcmp(raw + geometry.uvOffset + row * geometry.stride, source.data() + UVOffset + row * UVPitch, geometry.width));
+  if (sourceFormat == enc::kBgra || sourceFormat == enc::k420f) {
+    const uint8_t bgraY[2][2] = {{63,173},{32,235}};
+    const uint8_t fullY[] = {16,235}, bgraUV[] = {128,128}, fullUV[] = {16,240};
+    const bool bgra = sourceFormat == enc::kBgra;
+    for (unsigned row = 0; row < geometry.height; ++row)
+      for (unsigned x = 0; x < geometry.width; ++x)
+        assert(raw[row * geometry.stride + x] == (bgra ? bgraY[row % 2][x % 2] : fullY[x % 2]));
+    const auto *expectedUV = bgra ? bgraUV : fullUV;
+    for (unsigned row = 0; row < geometry.height / 2; ++row)
+      for (unsigned x = 0; x < geometry.width; ++x)
+        assert(raw[geometry.uvOffset + row * geometry.stride + x] == expectedUV[x % 2]);
+  } else {
+    for (unsigned row = 0; row < geometry.height; ++row)
+      assert(!memcmp(raw + row * geometry.stride, source.data() + YOffset + row * YPitch, geometry.width));
+    for (unsigned row = 0; row < geometry.height / 2; ++row)
+      assert(!memcmp(raw + geometry.uvOffset + row * geometry.stride, source.data() + UVOffset + row * UVPitch, geometry.width));
+  }
   assert(raw[geometry.height * geometry.stride] == 0 && raw[size - 1] == 0);
   iris.inputs.push_back({timestamp, forceKeyFrame});
   ++iris.submits;
@@ -423,8 +465,8 @@ struct Harness {
     parameter(b, cc(",cid"), cc("=pls"), plistBytes(p, p.string(id)));
     return b;
   }
-  void create(bool hevc = false) {
-    auto b = hevc ? createRequest(cc("hvc1"), vtencode::HevcHostID) : createRequest();
+  void create(bool hevc = false, const char *hostID = nullptr) {
+    auto b = createRequest(hevc ? cc("hvc1") : cc("avc1"), hostID ? hostID : hevc ? vtencode::HevcHostID : vtencode::HostID);
     assert(!send(b));
     expect(cc("+enc"), 0);
     b = request(cc("esta"));
@@ -439,7 +481,11 @@ struct Harness {
     const auto pb = m.get(cc(",pba"), cc("=pls"));
     assert(pb);
     const e2host::PlistView p(*pb);
-    assert(p.integer(p.key(p.top, "PixelFormatType").value()) == cc("420v"));
+    const auto formats = p.references(p.key(p.top, "PixelFormatType").value(), false);
+    assert(formats && formats->size() == 3);
+    assert(p.integer((*formats)[0]) == enc::k420v);
+    assert(p.integer((*formats)[1]) == enc::k420f);
+    assert(p.integer((*formats)[2]) == enc::kBgra);
     assert(p.integer(p.key(p.top, "Width").value()) == 1920);
     assert(p.integer(p.key(p.top, "Height").value()) == 1080);
     expect(cc("esta"), 0);
@@ -520,6 +566,7 @@ Bytes inventory(Harness &h, unsigned count)
     const auto entry = list->front();
     assert(p.integer(p.key(entry, "VTCodecType").value()) == cc("avc1"));
     assert(p.string(p.key(entry, "CMClassImplementationID").value()) == vtencode::HostID);
+    assert(p.string(p.key(entry, "VTHostEncoderID").value()) == vtencode::HostID);
     // E2 row 4: the truthful profile array, so VideoToolbox filters before selection.
     const auto profiles = p.references(p.key(entry, "VTSupportedProfileArray").value(), false);
     assert(profiles && profiles->size() == vtencode::AvcProfileLevelCount);
@@ -535,6 +582,7 @@ Bytes inventory(Harness &h, unsigned count)
     const auto entry = (*list)[1];
     assert(p.integer(p.key(entry, "VTCodecType").value()) == cc("hvc1"));
     assert(p.string(p.key(entry, "CMClassImplementationID").value()) == vtencode::HevcHostID);
+    assert(p.string(p.key(entry, "VTHostEncoderID").value()) == vtencode::HevcHostID);
     assert(p.string(p.key(entry, "VTCodecName").value()) == "HEVC Main (8-bit)");
     const auto profiles = p.references(p.key(entry, "VTSupportedProfileArray").value(), false);
     assert(profiles && profiles->size() == 2);
@@ -850,7 +898,7 @@ void rateControlAndTenBit()
     h.waitWorker();
   }
   // Gate open: the HEVC inventory names Main10, a live HEVC session negotiates x420 and
-  // defaults to Main10; AVC stays 420v and refuses the HDR transfers.
+  // defaults to Main10; AVC stays on the 8-bit lane and refuses the HDR transfers.
   piano_video_enc_10bit = 1;
   {
     iris.args = HevcEnabled;
@@ -994,7 +1042,7 @@ void encodeAndFlush()
   assert(!h.send(h.frame(), SurfaceID));
   h.expect(cc("efrm"), vtencode::Parameter);
   shortLayout = false;
-  sourceFormat = cc("420f");
+  sourceFormat = cc("RGBA");
   assert(!h.send(h.frame(), SurfaceID));
   h.expect(cc("efrm"), vtencode::Parameter);
   sourceFormat = cc("420v");
@@ -1250,6 +1298,55 @@ void forcedKeyFrames()
   }
 }
 
+void convertedInput() {
+  iris.args = HevcEnabled;
+  for (bool hevc : {false, true}) {
+    Harness h;
+    const auto reply = inventory(h, 2);
+    Message m;
+    assert(m.read(reply));
+    const e2host::PlistView p(*m.get(cc(",enc"), cc("=pls")));
+    const auto entries = p.references(p.top, false);
+    const auto hostID = p.string(p.key((*entries)[hevc], "VTHostEncoderID").value());
+    assert(hostID);
+    h.create(hevc, std::string(*hostID).c_str());
+    h.control(cc("epfr"), 0);
+
+    const auto rejected = [&] {
+      const auto mappedBefore = maps.load(), submittedBefore = iris.submits.load();
+      assert(!h.send(h.frame(), SurfaceID));
+      h.expect(cc("efrm"), vtencode::Parameter);
+      assert(maps == mappedBefore && iris.submits == submittedBefore && locks == unlocks && leases == releases);
+    };
+    changedFormat = true;
+    rejected(); // 420v lookup followed by a valid but different 420f record
+    changedFormat = false;
+    sourceFormat = enc::kBgra;
+    shortLayout = true;
+    rejected(); // one byte missing from the final active BGRA row
+    shortLayout = false;
+    changedPlaneCount = true;
+    rejected(); // equivalent packed/explicit layouts still disagree on the raw plane count
+    changedPlaneCount = false;
+    changedLayout = true;
+    rejected();
+    changedLayout = false;
+
+    for (unsigned frame = 0; frame < 3; ++frame) {
+      sourceFormat = frame < 2 ? enc::kBgra : enc::k420f;
+      bgraPlaneRecord = frame == 1;
+      assert(!h.send(h.frame(), SurfaceID));
+      h.expect(cc("efrm"), 0);
+      const auto [id, sample] = h.emission(0, frame == 0);
+      assert(!sample.empty() && !h.ack(id));
+    }
+    bgraPlaneRecord = false;
+    sourceFormat = enc::k420v;
+    h.control(cc("einv"), 0);
+    h.destroySession();
+  }
+}
+
 // The guest's per-frame token (the VTVideoEncoderFrame token of the efrm) comes back unchanged on that frame's Eemt, in
 // submit order, including the failed frame's own error emission. Never a host counter: VideoToolbox claims the frame by it
 // (live pad2 15:52: "Unrecognised VTVideoEncoderFrame token 0x1" for a host-side count).
@@ -1491,14 +1588,27 @@ int main()
   auto *root = new SurfaceRoot;
   IOService::matchingService = root;
   IOMemoryDescriptor::readSource = [](uint64_t address, uint64_t bytes, task_t owner) {
-    assert(sourceLocked && address == uintptr_t(source.data()) && bytes == source.size() && owner == &task);
+    const auto &buffer = currentSource(sourceFormat);
+    assert(sourceLocked && address == uintptr_t(buffer.data()) && bytes == buffer.size() && owner == &task);
     ++maps;
     return true;
   };
-  for (unsigned row = 0; row < geometry.height; ++row)
+  const uint8_t pixels[2][8] = {{0,0,255,0, 0,255,0,255}, {255,0,0,31, 255,255,255,127}};
+  for (unsigned row = 0; row < geometry.height; ++row) {
     memset(source.data() + YOffset + row * YPitch, uint8_t(row), geometry.width);
-  for (unsigned row = 0; row < geometry.height / 2; ++row)
+    for (unsigned x = 0; x < geometry.width; x += 2) {
+      memcpy(bgraSource.data() + BgraOffset + row * BgraPitch + x * 4, pixels[row % 2], sizeof pixels[0]);
+      fullRangeSource[YOffset + row * YPitch + x] = 0;
+      fullRangeSource[YOffset + row * YPitch + x + 1] = 255;
+    }
+  }
+  for (unsigned row = 0; row < geometry.height / 2; ++row) {
     memset(source.data() + UVOffset + row * UVPitch, uint8_t(row + 128), geometry.width);
+    for (unsigned x = 0; x < geometry.width; x += 2) {
+      fullRangeSource[UVOffset + row * UVPitch + x] = 1;
+      fullRangeSource[UVOffset + row * UVPitch + x + 1] = 255;
+    }
+  }
 
   defaultOff();
   encodeAndFlush();
@@ -1511,6 +1621,7 @@ int main()
   frameAttachmentAtoms();
   invalidateBeforeEmission();
   concurrentDecodeAndEncode();
+  convertedInput();
   abortAndQuarantine();
   assert(unlocks == locks && releases == leases && !sourceLocked);
   IOService::matchingService = nullptr;

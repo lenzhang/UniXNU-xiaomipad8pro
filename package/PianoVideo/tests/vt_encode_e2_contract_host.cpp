@@ -5,11 +5,13 @@
 // Iris, IOSurface, the VT guest and the worker scheduler are scripted.
 #include "../VideoEncodeContract.h"
 #include "../VideoStreamState.h"
+#include "../vt/PianoVideoVTEncodeWire.h"
 #include "VTEncodeE2Wire.h"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <deque>
 #include <list>
@@ -31,7 +33,7 @@ constexpr size_t kFrameCredits = 8;
 
 constexpr char kOptIn[] = "piano-video-enc=1 piano-video-vt-enc=1";
 constexpr std::string_view kVtOptIn = "piano-video-vt-enc=1";
-constexpr char kHostID[] = "com.unixnu.pianovideo.encoder";
+constexpr auto &kHostID = vtencode::HostID;
 constexpr uint64_t kDefaultReplyMs = 1100, kCodecReplyMs = 10000;
 constexpr int32_t kUnsupported = -12900, kReadOnly = -12901, kParameter = -12902, kInvalidSession = -12903;
 constexpr int32_t kMalfunction = -12912, kBusy = -12915;
@@ -39,23 +41,24 @@ constexpr int32_t kMalfunction = -12912, kBusy = -12915;
 
 struct Surface {
   uint32_t task = kTask, format = kNv12, width = 0, height = 0;
-  std::vector<enc::Nv12Plane> planes;
+  std::vector<enc::InputPlane> planes;
   Bytes bytes;
   unsigned pins = 0;
   bool readLocked = false;
 
-  enc::Nv12View view() const {
+  enc::InputView view() const {
     return {bytes.data(), bytes.size(), format, width, height, planes.data(), planes.size()};
   }
 
   bool valid(uint32_t client, const enc::Geometry &geometry) const {
-    return task == client && width == geometry.width && height == geometry.height && !readLocked && enc::valid420v(view());
+    return task == client && width == geometry.width && height == geometry.height &&
+           !readLocked && enc::validEncoderInput(view(), geometry.tenBit);
   }
 
   void copyToRaw(const enc::Geometry &g, std::span<uint8_t> raw) {
     assert(pins && !readLocked && raw.size() == g.rawBytes);
     readLocked = true;
-    assert(enc::copy420v(view(), raw.data(), raw.size()));
+    assert(enc::copyEncoderInput(view(), raw.data(), raw.size(), g));
     readLocked = false;
   }
 };
@@ -760,11 +763,7 @@ std::optional<Bytes> Encoder::dispatch(std::span<const uint8_t> bytes, std::span
     if (type == cc("encs")) {
       if (message.fields != 1) return reply(kParameter);
       int entry = 0;
-      if (core.published())
-        entry = stringDict(plist, {"VTCodecType", "VTRating", "VTCodecName", "CMClassImplementationName",
-                                   "CMClassImplementationID", "Hide"},
-                           {plist.integer(kAvc), plist.integer(400), plist.string("H.264"),
-                            plist.string("PianoVideo native AVC encoder"), plist.string(kHostID), plist.boolean(false)});
+      if (core.published()) entry = vtencode::inventoryEntry(plist);
       auto inventory = messageBytes(type, FlagReply, message.uuid, request);
       word(inventory, cc(",ver"), cc("=u32"), kVersion);
       parameter(inventory, cc(",enc"), cc("=pls"), plistBytes(plist, plist.array(&entry, core.published() ? 1 : 0)));
@@ -1056,7 +1055,7 @@ void frameAndFlushCase() {
   };
   rejected([](Surface &s) { s.task = 8; });
   rejected([](Surface &s) { s.format = cc("BGRA"); });
-  rejected([](Surface &s) { s.format = cc("420f"); });
+  rejected([](Surface &s) { s.format = enc::k420f; s.bytes.resize(s.planes[1].offset); });
   rejected([](Surface &s) { ++s.width; });
   rejected([](Surface &s) { s.planes.pop_back(); });
   rejected([](Surface &s) { s.planes[0].stride = s.width - 1; });
@@ -1307,14 +1306,14 @@ void checkInventory(Encoder &e, bool expected) {
   assert(entries && entries->size() == size_t(expected));
   if (!expected) return;
   const auto record = entries->front();
-  const auto fields = records.references(record, true);
-  assert(fields && fields->size() == 12);
   assert(records.integer(records.key(record, "VTCodecType").value()) == kAvc);
   assert(records.integer(records.key(record, "VTRating").value()) == 400);
   assert(records.string(records.key(record, "VTCodecName").value()) == "H.264");
   assert(records.string(records.key(record, "CMClassImplementationName").value()) == "PianoVideo native AVC encoder");
   assert(records.string(records.key(record, "CMClassImplementationID").value()) == kHostID);
-  assert(records.boolean(records.key(record, "Hide").value()) == false);
+  assert(records.string(records.key(record, "VTHostEncoderID").value()) == kHostID);
+  const auto profiles = records.references(records.key(record, "VTSupportedProfileArray").value(), false);
+  assert(profiles && profiles->size() == vtencode::AvcProfileLevelCount);
 }
 
 void publicationAndProperties() {
@@ -1826,6 +1825,112 @@ void sharedOwner() {
   assert(core.decode(kAvc) && core.decode(kHevc));
 }
 
+void convertedInputContract() {
+  enc::Geometry g;
+  assert(g.configure(258, 130));
+  const size_t width = g.width, height = g.height;
+  Bytes raw(g.rawBytes + 2, 0xa5);
+  uint8_t *dst = raw.data() + 1;
+  const auto checkPadding = [&] {
+    assert(raw.front() == 0xa5 && raw.back() == 0xa5);
+    for (size_t row = 0; row < height; ++row)
+      assert(std::all_of(dst + row * g.stride + width, dst + (row + 1) * g.stride, [](uint8_t byte) { return !byte; }));
+    for (size_t row = 0; row < height / 2; ++row)
+      assert(std::all_of(dst + g.uvOffset + row * g.stride + width, dst + g.uvOffset + (row + 1) * g.stride,
+                         [](uint8_t byte) { return !byte; }));
+    assert(std::all_of(dst + height * g.stride, dst + g.uvOffset, [](uint8_t byte) { return !byte; }));
+    assert(std::all_of(dst + g.uvOffset + height / 2 * g.stride, dst + g.rawBytes, [](uint8_t byte) { return !byte; }));
+  };
+
+  enc::InputPlane packed{3, width * 4 + 5};
+  Bytes bgra(packed.offset + (height - 1) * packed.stride + width * 4, 0xcd);
+  enc::InputView input{bgra.data(), bgra.size(), enc::kBgra, g.width, g.height, &packed, 1};
+  struct Color { uint8_t blue, green, red, y, cb, cr; };
+  const Color colors[] = {
+    {0,0,255,63,102,240}, {0,255,0,173,42,26}, {255,0,0,32,240,118},
+    {0,0,0,16,128,128}, {255,255,255,235,128,128},
+  };
+  const auto pixel = [&](size_t row, size_t x, const Color &c) {
+    auto *p = bgra.data() + packed.offset + row * packed.stride + x * 4;
+    p[0] = c.blue;
+    p[1] = c.green;
+    p[2] = c.red;
+    p[3] = uint8_t(x + row); // varying alpha must not affect Y or UV
+  };
+  for (const auto &c : colors) {
+    for (size_t row = 0; row < height; ++row)
+      for (size_t x = 0; x < width; ++x) pixel(row, x, c);
+    assert(enc::copyEncoderInput(input, dst, g.rawBytes, g));
+    for (size_t row = 0; row < height; ++row)
+      for (size_t x = 0; x < width; ++x) assert(dst[row * g.stride + x] == c.y);
+    for (size_t row = 0; row < height / 2; ++row)
+      for (size_t x = 0; x < width; x += 2) {
+        const auto uv = dst + g.uvOffset + row * g.stride + x;
+        assert(uv[0] == c.cb && uv[1] == c.cr);
+      }
+    checkPadding();
+  }
+  // Three red pixels and one blue at the bottom-right 2x2 tile.
+  for (size_t row = height - 2; row < height; ++row)
+    for (size_t x = width - 2; x < width; ++x) pixel(row, x, colors[0]);
+  pixel(height - 1, width - 1, colors[2]);
+  assert(enc::copyEncoderInput(input, dst, g.rawBytes, g));
+  const auto uv = dst + g.uvOffset + (height / 2 - 1) * g.stride + width - 2;
+  assert(uv[0] == 137 && uv[1] == 209);
+  assert(dst[(height - 2) * g.stride + width - 2] == 63 && dst[(height - 1) * g.stride + width - 1] == 32);
+
+  const auto unchanged = raw;
+  auto truncated = input;
+  --truncated.bytes;
+  assert(!enc::copyEncoderInput(truncated, dst, g.rawBytes, g));
+  auto odd = g;
+  assert(odd.configure(g.width - 1, g.height));
+  auto oddInput = input;
+  oddInput.width = odd.width;
+  assert(!enc::copyEncoderInput(oddInput, dst, g.rawBytes, odd));
+  assert(odd.configure(g.width, g.height - 1));
+  oddInput.width = odd.width;
+  oddInput.height = odd.height;
+  assert(!enc::copyEncoderInput(oddInput, dst, g.rawBytes, odd));
+  auto tenBit = g;
+  assert(tenBit.configure(g.width, g.height, enc::CodecEncodeHevc, enc::RcVbrCfr, true));
+  assert(!enc::validEncoderInput(input, tenBit.tenBit));
+  packed.stride = SIZE_MAX;
+  assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
+  packed.stride = width * 4 - 1;
+  assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
+  packed.stride = width * 4 + 5;
+  input.planeCount = 2;
+  assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
+  input.planeCount = 1;
+  const auto original = bgra;
+  assert(!enc::copyEncoderInput(input, bgra.data() + 1, bgra.size() - 1, g) && bgra == original);
+  assert(!enc::copyEncoderInput(input, dst, g.rawBytes - 1, g) && raw == unchanged);
+
+  enc::InputPlane full[] = {{5, width + 3}, {5 + height * (width + 3) + 7, width + 5}};
+  Bytes nv12(full[1].offset + (height / 2 - 1) * full[1].stride + width, 0xcd);
+  for (size_t p = 0; p < 2; ++p)
+    for (size_t row = 0; row < (p ? height / 2 : height); ++row)
+      for (size_t x = 0; x < width; ++x) nv12[full[p].offset + row * full[p].stride + x] = uint8_t(x + row);
+  input = {nv12.data(), nv12.size(), enc::k420f, g.width, g.height, full, 2};
+  assert(!enc::validEncoderInput(input, true));
+  assert(enc::copyEncoderInput(input, dst, g.rawBytes, g));
+  for (size_t row = 0; row < height; ++row)
+    for (size_t x = 0; x < width; ++x)
+      assert(dst[row * g.stride + x] == 16 + std::lround(uint8_t(x + row) * (219.0 / 255)));
+  for (size_t row = 0; row < height / 2; ++row)
+    for (size_t x = 0; x < width; ++x) {
+      const int sample = std::max(1, int(uint8_t(x + row)));
+      assert(dst[g.uvOffset + row * g.stride + x] == 16 + std::lround((sample - 1) * (224.0 / 254)));
+    }
+  checkPadding();
+  --input.bytes;
+  assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
+  ++input.bytes;
+  full[1].offset = full[0].offset;
+  assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
+}
+
 } // namespace
 
 int main() {
@@ -1840,9 +1945,10 @@ int main() {
   sharedOwner();
   allocationCases();
   frameAndFlushCase();
+  convertedInputContract();
   teardownCase(Status::Cancelled, false);
   teardownCase(Status::Cancelled, true);
   teardownCase(Status::SessionError, false);
   teardownCase(Status::Watchdog, false);
-  std::puts("VT E2 host contract PASS (ASan/UBSan): G1 inventory/properties, G3 AVC samples, G4 fragments/credits, G5 lifecycle/deadlines, G6 shared owner");
+  std::puts("VT E2 host contract PASS (ASan/UBSan): inventory/properties, BGRA and 420f conversion, AVC samples, fragments/credits, lifecycle and shared owner");
 }

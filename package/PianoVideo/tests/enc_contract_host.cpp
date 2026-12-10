@@ -153,11 +153,12 @@ void framing()
   reject(many);
 }
 
-void nv12(uint32_t width, uint32_t height, bool uvFirst)
+void copyBiPlanar(uint32_t width, uint32_t height, bool uvFirst, bool tenBit = false)
 {
   Geometry g;
-  assert(g.configure(width, height));
-  Nv12Plane planes[2]{{13, width + 59}, {19, width + 131}};
+  assert(g.configure(width, height, tenBit ? CodecEncodeHevc : CodecEncodeAvc, RcVbrCfr, tenBit));
+  const size_t rowBytes = width * (tenBit ? 2 : 1);
+  InputPlane planes[2]{{14, rowBytes + 60}, {20, rowBytes + 132}};
   const size_t yExtent = planes[0].stride * height, uvExtent = planes[1].stride * (height / 2);
   if (uvFirst) planes[0].offset = planes[1].offset + uvExtent;
   else planes[1].offset = planes[0].offset + yExtent + 29;
@@ -165,27 +166,27 @@ void nv12(uint32_t width, uint32_t height, bool uvFirst)
   auto sample = [](unsigned plane, size_t row, size_t col) { return uint8_t(17 * plane + 11 * row + 7 * col); };
   for (unsigned plane = 0; plane < 2; ++plane)
     for (size_t row = 0; row < (plane ? height / 2 : height); ++row)
-      for (size_t col = 0; col < width; ++col)
+      for (size_t col = 0; col < rowBytes; ++col)
         src[planes[plane].offset + row * planes[plane].stride + col] = sample(plane, row, col);
 
   Bytes out(g.rawBytes + 2, 0xa5);
-  const Nv12View input{src.data(), src.size(), k420v, width, height, planes, 2};
-  assert(valid420v(input) && copy420v(input, out.data() + 1, g.rawBytes));
+  const InputView input{src.data(), src.size(), tenBit ? kX420 : k420v, width, height, planes, 2};
+  assert(valid420v(input) && copyEncoderInput(input, out.data() + 1, g.rawBytes, g));
   Bytes expected(g.rawBytes, 0);
   for (size_t row = 0; row < height; ++row)
-    for (size_t col = 0; col < width; ++col) expected[row * g.stride + col] = sample(0, row, col);
+    for (size_t col = 0; col < rowBytes; ++col) expected[row * g.stride + col] = sample(0, row, col);
   for (size_t row = 0; row < height / 2; ++row)
-    for (size_t col = 0; col < width; ++col) expected[g.uvOffset + row * g.stride + col] = sample(1, row, col);
+    for (size_t col = 0; col < rowBytes; ++col) expected[g.uvOffset + row * g.stride + col] = sample(1, row, col);
   assert(out.front() == 0xa5 && out.back() == 0xa5);
   assert(std::equal(expected.begin(), expected.end(), out.begin() + 1));
 
   const auto unchanged = out;
   auto invalid = [&](auto corrupt) {
     auto view = input;
-    Nv12Plane badPlanes[2]{planes[0], planes[1]};
+    InputPlane badPlanes[2]{planes[0], planes[1]};
     view.planes = badPlanes;
     corrupt(view, badPlanes);
-    assert(!copy420v(view, out.data() + 1, g.rawBytes) && out == unchanged);
+    assert(!copy420v(view, out.data() + 1, g.rawBytes, g) && out == unchanged);
   };
   invalid([](auto &v, auto &) { v.format = 0x34323066; });   // 420f
   invalid([](auto &v, auto &) { v.format = 0x42475241; });   // BGRA
@@ -204,17 +205,18 @@ void nv12(uint32_t width, uint32_t height, bool uvFirst)
   invalid([](auto &v, auto &p) { p[0].stride = v.width - 1; });
   invalid([](auto &v, auto &p) { p[1].stride = SIZE_MAX / (v.height / 2) + 1; });
   invalid([](auto &, auto &p) { p[1].offset = p[0].offset; });
-  assert(!copy420v(input, out.data() + 1, g.rawBytes - 1) && out == unchanged);
-  assert(!copy420v(input, nullptr, g.rawBytes));
+  assert(!copy420v(input, out.data() + 1, g.rawBytes - 1, g) && out == unchanged);
+  assert(!copy420v(input, nullptr, g.rawBytes, g));
   const auto original = src;
-  assert(!copy420v(input, src.data() + 1, src.size() - 1) && src == original);
+  assert(!copy420v(input, src.data() + 1, src.size() - 1, g) && src == original);
 }
 } // namespace
 
 int main()
 {
   framing();
-  nv12(1920, 1080, false);
-  nv12(320, 240, true);
-  std::puts("Encoder host contract PASS: AVC High/5.0 AVCC and stride-aware 420v copy");
+  copyBiPlanar(1920, 1080, false);
+  copyBiPlanar(320, 240, true);
+  copyBiPlanar(320, 240, false, true);
+  std::puts("Encoder host contract PASS: AVC High/5.0 AVCC and stride-aware 420v and x420 copies");
 }

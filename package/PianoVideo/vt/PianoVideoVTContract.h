@@ -5,6 +5,7 @@
 #include "PianoVideoCadence.h"
 #include "PianoVideoVTWire.h"
 #include "PianoVideoNative.h"
+#include "../VideoEncode.h"
 #include "../VideoFixture.h"
 #include "PianoVideoCodec.h"
 namespace pianovideo { namespace vtcontract {
@@ -507,7 +508,7 @@ inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::
   return format(d, &r, config, wide, wideAvc, hevcL61);
 }
 inline bool extent(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t width, uint64_t size) {
-  return rows && width && stride >= width && offset <= size && width <= size-offset && rows-1 <= (size-offset-width)/stride;
+  return enc::planeFits(offset, stride, rows, width, size);
 }
 inline bool layout(const native::Layout &l, uint64_t length) {
   const bool hevc=l.codec==vtwire::cc("hvc1"), vp9=l.codec==vtwire::cc("vp09"), av1=l.codec==vtwire::cc("av01"), ten=l.bitdepth==10;
@@ -539,12 +540,13 @@ struct Plane { uint64_t width = 0, height = 0, offset = 0, stride = 0; uint32_t 
 struct Surface {
   uint64_t base = 0, size = 0; uint32_t id = 0, format = 0, planes = 0; Plane plane[2];
 };
-inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
-  const bool ten=format==vtwire::cc("x420");const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
-  // The 8K envelope's active picture for both depths (session::kWideHevcWidth/Height; AVC's are the same).
-  return (ten||format==vtwire::cc("420v")) && width >= 96 && height >= 96 && width <= session::kWideHevcWidth &&
-    height <= session::kWideHevcHeight && !((width|height)&1) &&
-    s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX-s.size && s.format == format && s.planes == 2 &&
+inline bool surfaceBounds(const Surface &s, uint32_t width, uint32_t height) {
+  return width >= 96 && height >= 96 && width <= session::kWideHevcWidth && height <= session::kWideHevcHeight &&
+    enc::valid420Dimensions(width, height) && s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX-s.size;
+}
+inline bool biPlanarSurface(const Surface &s, uint32_t width, uint32_t height, bool ten) {
+  const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
+  return surfaceBounds(s,width,height) && s.planes == 2 &&
     s.plane[0].width == width && s.plane[0].height == height && s.plane[1].width == width/2 && s.plane[1].height == height/2 &&
     !s.plane[0].nonlinear && !s.plane[1].nonlinear &&
     !(s.plane[0].offset&(ten?1u:0u)) && !(s.plane[1].offset&(ten?1u:0u)) &&
@@ -552,20 +554,55 @@ inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 24
     extent(s.plane[0].offset,s.plane[0].stride,height,rowBytes,s.size) && extent(s.plane[1].offset,s.plane[1].stride,height/2,rowBytes,s.size) &&
     s.plane[1].offset >= s.plane[0].offset + uint64_t(height-1)*s.plane[0].stride + rowBytes;
 }
+inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = enc::k420v) {
+  return s.format == format && (format == enc::k420v || format == enc::kX420) &&
+    biPlanarSurface(s,width,height,format == enc::kX420);
+}
 // Native 27.3 IOSurface lookup lock result. Plane+0x6c is a byte:
 // IOSurfaceClientGetBytesPerRowOfPlane 0x1876b7978 uses ldrb, as does
 // GetBaseAddressOfPlane 0x1876b7c2c. Neighbouring bytes are not this flag.
-inline bool surfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v, uint32_t width = 320, uint32_t height = 240, uint32_t format = vtwire::cc("420v")) {
+inline bool parseSurfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v) {
   if (!b || n != 0xc68) return false;
   auto u64 = [&](uint32_t at) { uint64_t x; memcpy(&x,b+at,8); return x; };
   auto u32 = [&](uint32_t at) { uint32_t x; memcpy(&x,b+at,4); return x; };
   v.base=u64(0); v.id=u32(0x18); v.size=u64(0x20); v.format=u32(0x48); v.planes=u32(0x58);
-  for (unsigned p=0;p<2;++p) {
+  for (unsigned p=0;p<2 && p<v.planes;++p) {
     const uint32_t at=0x88+p*0x98;
     v.plane[p]={u64(at),u64(at+8),u64(at+0x18),u64(at+0x20),b[at+0x6c]};
   }
-  return v.id==id && surface(v,width,height,format);
+  // Packed IOSurfaces have no plane records. The main record has their
+  // width, height, stride and pixel offset within the allocation.
+  if (v.format == enc::kBgra && !v.planes) v.plane[0]={u64(0x28),u64(0x30),u64(0x40),u64(0x38),0};
+  return v.id==id;
 }
+inline bool surfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v, uint32_t width = 320, uint32_t height = 240, uint32_t format = enc::k420v) {
+  return parseSurfaceResult(b,n,id,v) && surface(v,width,height,format);
+}
+inline bool encoderSurfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v,
+                                 uint32_t width, uint32_t height, bool tenBit) {
+  if (!parseSurfaceResult(b,n,id,v)) return false;
+  if (tenBit || v.format == enc::k420v) return surface(v,width,height,tenBit ? enc::kX420 : enc::k420v);
+  if (v.format == enc::k420f) return biPlanarSurface(v,width,height,false);
+  const auto &plane = v.plane[0];
+  return v.format == enc::kBgra && v.planes <= 1 && surfaceBounds(v,width,height) &&
+    plane.width == width && plane.height == height && !plane.nonlinear &&
+    extent(plane.offset,plane.stride,height,uint64_t(width)*4,v.size);
+}
+// Geometry and linearity have already been checked in both records. Keep
+// only the mapping fields from lookup while reusing its storage for lock.
+struct EncoderSurfaceMapping {
+  uint64_t base, size, offset, stride, uvOffset, uvStride;
+  uint32_t format, planes;
+  explicit EncoderSurfaceMapping(const Surface &s)
+    : base(s.base), size(s.size), offset(s.plane[0].offset), stride(s.plane[0].stride),
+      uvOffset(s.planes == 2 ? s.plane[1].offset : 0), uvStride(s.planes == 2 ? s.plane[1].stride : 0),
+      format(s.format), planes(s.planes) {}
+  bool matches(const Surface &s) const {
+    return base == s.base && size == s.size && format == s.format && planes == s.planes &&
+      offset == s.plane[0].offset && stride == s.plane[0].stride &&
+      (planes != 2 || (uvOffset == s.plane[1].offset && uvStride == s.plane[1].stride));
+  }
+};
 // All calls under the session lock. Invalid input does not consume the one-AU
 // budget. Cancellation suppresses success, settles an accepted frame once.
 struct RejectedFrame { int64_t token = 0; int error = 0; };
