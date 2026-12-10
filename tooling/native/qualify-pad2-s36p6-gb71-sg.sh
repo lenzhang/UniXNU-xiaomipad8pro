@@ -272,7 +272,7 @@ proxy_state() {
 }
 
 prepare_direct_wifi() {
-    local web secure
+    local web secure interface
     web=$(proxy_state -getwebproxy) || return 1
     secure=$(proxy_state -getsecurewebproxy) || return 1
     printf '%s %s\n' "$web" "$secure" > "$spool/proxy.saved"
@@ -281,7 +281,13 @@ prepare_direct_wifi() {
     "$NET" -setwebproxystate Wi-Fi off || return 1
     "$NET" -setsecurewebproxystate Wi-Fi off || return 1
     [[ $(proxy_state -getwebproxy) == off && $(proxy_state -getsecurewebproxy) == off ]] || return 1
-    /sbin/route -n get default > "$evidence/route.txt" 2>&1 || :
+    interface=$("$NET" -listallhardwareports | awk '
+        /^Hardware Port: / {wifi = ($0 == "Hardware Port: Wi-Fi")}
+        wifi && /^Device: / {print $2; exit}
+    ') || return 1
+    [[ -n $interface ]] || return 1
+    /sbin/route -n get default > "$evidence/route.txt" 2>&1 || return 1
+    [[ $(awk '$1 == "interface:" {print $2}' "$evidence/route.txt") == "$interface" ]]
 }
 
 restore_proxy() {
@@ -401,6 +407,20 @@ run_cli() {
     return "$status"
 }
 
+verify_metal_workloads() {
+    local log=$1 workload
+    local expected=('Background Blur' 'Face Tracking' 'Super Resolution' 'Horizon Detection'
+                    'Photo Filter' 'Video Filter' 'RAW' 'Feature Matching' 'Path Tracer'
+                    'Particle Physics' 'Fluid Simulation')
+    if grep -Ei 'workload [0-9]+ failed validation' "$log"; then return 1; fi
+    for workload in "${expected[@]}"; do
+        if ! grep -Eq "^[[:space:]]*Running $workload[[:space:]]*$" "$log"; then
+            printf 'Missing Metal workload: %s\n' "$workload" >&2
+            return 1
+        fi
+    done
+}
+
 bench_phase() {
     local phase=$1 pro=$2 rc=0 url=''
     shift 2
@@ -422,6 +442,9 @@ bench_phase() {
         printf '%s url=%s\n' "$phase" "$url"
     fi
     printf '%s exit=%s\n' "$phase" "$rc"
+    if [[ $phase == metal ]]; then
+        verify_metal_workloads "$evidence/$phase.console.txt" || return 1
+    fi
     if (( pro == 1 )); then
         (( rc == 0 )) && [[ -s $evidence/$phase.gb7 ]]
     else
@@ -460,7 +483,10 @@ bench() {
         pro=1
     fi
     printf 'geekbench7 pro_mode=%s\n' "$pro"
-    if [[ $upload == upload ]] || (( pro == 0 )); then
+    if [[ $upload == offline ]] && (( pro == 0 )); then
+        fail 'This Geekbench session does not support offline runs.'
+    fi
+    if [[ $upload == upload ]]; then
         prepare_direct_wifi || fail 'Could not verify direct Wi-Fi with both local proxies disabled.'
         if /usr/bin/curl -fsS --max-time 8 https://www.cloudflare.com/cdn-cgi/trace > "$evidence/sg-trace.txt" 2>/dev/null; then
             grep -E '^(ip|colo|loc)=' "$evidence/sg-trace.txt" || :
