@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../AudioMicNs.h"
 #include "../PianoGpr.h"
 
 static unsigned checks;
@@ -20,8 +21,122 @@ static uint32_t reply(uint8_t *out, const uint8_t *query, uint32_t opcode, const
     return gpr_encode(out, GPR_MAX_PACKET, &p, words, 4 * n);
 }
 
-int main(void)
+static void hex(const uint8_t *body, uint32_t bytes)
 {
+    for (uint32_t i = 0; i < bytes; ++i) printf("%02x", body[i]);
+}
+
+static void transaction(const uint8_t *body, uint32_t bytes, const uint8_t *staged, uint32_t staged_bytes)
+{
+    GprPacket pkt;
+    CHECK(bytes && gpr_decode(body, bytes, &pkt) == GprOk);
+    if (pkt.token != 1) puts(",");
+    printf("{\"packet_hex\":\"");
+    hex(body, bytes);
+    if (staged_bytes) {
+        printf("\",\"oob_hex\":\"");
+        hex(staged, staged_bytes);
+    }
+    printf("\",\"ack\":{\"token\":%u,\"opcode\":%u,\"status\":0", pkt.token, pkt.opcode);
+    if (pkt.opcode == GPR_OP_APM_GET_SPF_STATE) printf(",\"state\":1");
+    if (pkt.opcode == AR_OP_MEM_MAP) printf(",\"map_handle\":5");
+    printf("}}");
+}
+
+/* A fake host transcript from the production builders, with no vendor data.
+ * The 36-bit window is synthetic. Its high word selects the bypass stream. */
+static void graph_fixture(void)
+{
+    uint8_t pkt[GPR_MAX_PACKET], staged[8192];
+    unsigned t = 2;
+    const uint32_t apm = AR_PORT_APM, data = AR_PORT_DATA, cap = sizeof pkt;
+    const uint64_t base = UINT64_C(0x190000000);
+    const ArFormat device = {48000, 32, 4}, stereo = {48000, 16, 2}, quad = {48000, 16, 4};
+    ArTdm tdm;
+    ar_piano_tdm(&tdm);
+    GprSpfProbe probe;
+    gpr_spf_init(&probe, apm, 1);
+    puts("{\"dma_windows\":[[2415919104,1,524288]],\"transactions\":[");
+    transaction(pkt, gpr_spf_next(&probe, pkt), NULL, 0);
+#define SEND(builder) transaction(pkt, (builder), NULL, 0)
+#define CONTROL(op, sg) SEND(ar_graph_command(pkt, cap, apm, t++, (op), (sg)))
+#define OOB(op, bytes) transaction(pkt, spk_oob(pkt, cap, apm, t++, (op), base + 0x70000, 5, (bytes)), staged, (bytes))
+    SEND(ar_prm_clock(pkt, cap, AR_PORT_PRM, t++, AR_CLK_SEC_TDM_IBIT, AR_TDM_BIT_CLOCK));
+    SEND(ar_map(pkt, cap, apm, t++, base, 0x80000));
+    SEND(ar_open_speaker_device(pkt, cap, apm, t++));
+    SEND(ar_config_speaker_logger(pkt, cap, apm, t++));
+    SEND(ar_config_speaker_mfc(pkt, cap, apm, t++, &device));
+    SEND(ar_config_speaker_tdm(pkt, cap, apm, t++, &tdm, &device));
+    SEND(ar_open_playback_stream(pkt, cap, apm, t++));
+    SEND(ar_config_playback_shmem(pkt, cap, apm, t++, &quad));
+    SEND(ar_config_playback_stream(pkt, cap, apm, t++, &quad));
+    SEND(ar_config_playback_logger(pkt, cap, apm, t++));
+    CONTROL(AR_OP_GRAPH_PREPARE, AR_SG_SPEAKER);
+    CONTROL(AR_OP_GRAPH_PREPARE, AR_SG_PLAY);
+    CONTROL(AR_OP_GRAPH_START, AR_SG_SPEAKER);
+    CONTROL(AR_OP_GRAPH_START, AR_SG_PLAY);
+    SEND(ar_write(pkt, cap, data, t++, base + 0x20000, 5, 3840));
+    CONTROL(AR_OP_GRAPH_STOP, AR_SG_PLAY);
+    CONTROL(AR_OP_GRAPH_STOP, AR_SG_SPEAKER);
+    CONTROL(AR_OP_GRAPH_CLOSE, AR_SG_PLAY);
+    CONTROL(AR_OP_GRAPH_CLOSE, AR_SG_SPEAKER);
+    SEND(ar_prm_clock(pkt, cap, AR_PORT_PRM, t++, AR_CLK_SEC_TDM_IBIT, 0));
+    SEND(ar_prm_vote(pkt, cap, AR_PORT_PRM, t++, AR_HW_MACRO, 1));
+    SEND(ar_open_mic_device(pkt, cap, apm, t++));
+    SEND(ar_config_mic_device_intf(pkt, cap, apm, t++, &quad, 0xf, AR_LPAIF_RXTX));
+    SEND(ar_config_mic_logger(pkt, cap, apm, t++));
+    SEND(ar_open_capture_stream(pkt, cap, apm, t++));
+    SEND(ar_config_capture_stream(pkt, cap, apm, t++, &quad));
+    SEND(ar_config_capture_logger(pkt, cap, apm, t++));
+    CONTROL(AR_OP_GRAPH_PREPARE, AR_SG_MIC);
+    CONTROL(AR_OP_GRAPH_PREPARE, AR_SG_CAPTURE);
+    CONTROL(AR_OP_GRAPH_START, AR_SG_MIC);
+    CONTROL(AR_OP_GRAPH_START, AR_SG_CAPTURE);
+    SEND(ar_read(pkt, cap, data, t++, base + 0x10000, 5, 3840));
+    CONTROL(AR_OP_GRAPH_STOP, AR_SG_CAPTURE);
+    CONTROL(AR_OP_GRAPH_STOP, AR_SG_MIC);
+    CONTROL(AR_OP_GRAPH_CLOSE, AR_SG_CAPTURE);
+    CONTROL(AR_OP_GRAPH_CLOSE, AR_SG_MIC);
+    SEND(ar_prm_vote(pkt, cap, AR_PORT_PRM, t++, AR_HW_MACRO, 0));
+    uint32_t bytes = spk_open_payload(staged, sizeof staged, 0);
+    OOB(AR_OP_GRAPH_OPEN, bytes);
+    SEND(spk_endpoint_config(pkt, cap, apm, t++, 0, &tdm, &device));
+    static const uint8_t synthetic_calibration[6180] = {0};
+    bytes = spk_param_block(staged, sizeof staged, SPK_IID_SP_RX, 0x10001fb0u,
+                            synthetic_calibration, sizeof synthetic_calibration);
+    OOB(AR_OP_SET_CFG, bytes);
+    bytes = spk_open_payload(staged, sizeof staged, 1);
+    OOB(AR_OP_GRAPH_OPEN, bytes);
+    SEND(spk_endpoint_config(pkt, cap, apm, t++, 1, &tdm, &device));
+    bytes = spk_mip_open_payload(staged, sizeof staged, 1);
+    OOB(AR_OP_GRAPH_OPEN, bytes);
+    SEND(ar_open_playback_stream_to_port(pkt, cap, apm, t++, SPK_IID_MIP_SYNC, SPK_MIP_STREAM_PORT));
+    SEND(spk_vbat(pkt, cap, apm, t++, 3700000));
+    spk_live_stage(staged);
+    OOB(AR_OP_GET_CFG, SPK_LIVE_SLOT);
+    CONTROL(AR_OP_GRAPH_CLOSE, AR_SG_PLAY);
+    CONTROL(AR_OP_GRAPH_CLOSE, SPK_SG_MIP);
+    CONTROL(AR_OP_GRAPH_CLOSE, SPK_SG_VI);
+    CONTROL(AR_OP_GRAPH_CLOSE, SPK_SG_DEV);
+    SEND(ar_open_mic_device(pkt, cap, apm, t++));
+    bytes = mic_ns_open_payload(staged, sizeof staged);
+    OOB(AR_OP_GRAPH_OPEN, bytes);
+    SEND(ar_open_capture_stream_direct(pkt, cap, apm, t++));
+    SEND(ar_config_capture_stream(pkt, cap, apm, t++, &stereo));
+    CONTROL(AR_OP_GRAPH_CLOSE, AR_SG_CAPTURE);
+    CONTROL(AR_OP_GRAPH_CLOSE, MIC_NS_SG);
+    CONTROL(AR_OP_GRAPH_CLOSE, AR_SG_MIC);
+    SEND(ar_unmap(pkt, cap, apm, t++, 5));
+#undef OOB
+#undef CONTROL
+#undef SEND
+    puts("]}");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--fixture")) {graph_fixture(); return 0;}
+    CHECK(argc == 1);
     uint8_t buffer[GPR_MAX_PACKET], query[GPR_HEADER_BYTES], answer[GPR_MAX_PACKET];
     GprPacket p, d;
 

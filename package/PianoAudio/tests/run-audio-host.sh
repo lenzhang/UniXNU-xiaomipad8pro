@@ -48,7 +48,10 @@ session=("$P/AudioSession.c" "${amps[@]}" "${sequence[@]}" "$P/AudioSafety.c" "$
 live=("$P/AudioSpkProt.c" "$P/AudioMicNs.c" "${session[@]}")
 micns=("$P/AudioMicNs.c" "$P/AudioSpkProt.c" "${sequence[@]}")
 
-run_test gpr_host "$P/PianoGpr.c"
+run_test gpr_host "${micns[@]}"
+"$build_dir/gpr_host" --fixture > "$build_dir/gpr-transcript.json"
+python3 -B "$P/../../tooling/audio/gpr-validate.py" "$build_dir/gpr-transcript.json"
+python3 -B "$P/../../tooling/audio/test-gpr-validator.py" "$build_dir/gpr-transcript.json"
 run_test audioreach_host "${reach[@]}"
 run_test sequence_host "${sequence[@]}"
 run_test micns_dsp_host "${micns[@]}"
