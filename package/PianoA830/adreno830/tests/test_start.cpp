@@ -1338,6 +1338,11 @@ static void test_ddr_floor_preserves_gpu_demand()
     constexpr uint64_t start=1000000000ull,second=1000000000ull;
     CHECK(tick && host->ddr_want_kbps==lit);
     CHECK(adreno830_pcie_ddr_floor(wlan)==0 && host->ddr_kbps==wlan);
+    constexpr uint32_t video=6030000;
+    CHECK(adreno830_video_ddr_floor(video)==0 && host->ddr_kbps==wlan+video);
+    CHECK(adreno830_pcie_ddr_floor(0)==0 && host->ddr_floor_kbps==video);
+    CHECK(adreno830_pcie_ddr_floor(wlan)==0 && host->ddr_kbps==wlan+video);
+    CHECK(adreno830_video_ddr_floor(0)==0 && host->ddr_kbps==wlan);
     ddrVotes.clear();
     darkOp=A830DarkEnter;darkHz=10;
     tick(nullptr,start,true,start);

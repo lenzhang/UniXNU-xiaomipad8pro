@@ -350,6 +350,7 @@ void adreno830_dark_kick(void);
 int adreno830_dark_scanout_raise(uint32_t hz);
 /* A live PCIe link's DDR floor (PianoWifi, the board's piano-ddr-floor): folded into every host DDR vote while set. */
 int adreno830_pcie_ddr_floor(uint32_t kbps);
+int adreno830_video_ddr_floor(uint32_t kbps);
 /* Board hooks (board/PianoA830Board.cpp, PianoA830.cpp); weak defaults in Adreno830Start.cpp: mode 0 and no line. */
 void adreno830_board_idle(A830IdleConfig *config);
 void adreno830_board_idle_event(const A830IdleEvent *event);

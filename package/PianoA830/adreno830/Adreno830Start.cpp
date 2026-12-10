@@ -1510,7 +1510,12 @@ struct HostVotes {
     HostVotes(const HostVotes &)=delete;
     HostVotes &operator=(const HostVotes &)=delete;
 };
-uint32_t gPcieDdrFloorKbps;   /* Protected by HostVotes and kept across HostInit. */
+uint32_t gPcieDdrFloorKbps, gVideoDdrFloorKbps;  /* Protected by HostVotes and kept across HostInit. */
+static uint32_t sharedDdrFloorKbps()
+{
+    const uint64_t kbps=uint64_t(gPcieDdrFloorKbps)+gVideoDdrFloorKbps;
+    return kbps>UINT32_MAX?UINT32_MAX:uint32_t(kbps);
+}
 #endif
 IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
 {
@@ -1560,7 +1565,7 @@ IOReturn stagePower(Adreno830Device *d,Adreno830Failure *f)
         d->drv2_io={reinterpret_cast<void *>(uintptr_t(A830WinRscDrv2)),rpmhRead,rpmhWrite,rpmhDelay};
         Sm8750RpmhHostInit(&d->host,&d->drv2_io,&d->rpmh);
 #ifdef ADRENO830_MACOS
-        d->host.ddr_floor_kbps=gPcieDdrFloorKbps;
+        d->host.ddr_floor_kbps=sharedDdrFloorKbps();
 #endif
         const int rc=Sm8750RpmhHostRails(&d->host,int(b->knobs.rails));
         recordTcs(d->host.last);
@@ -4020,7 +4025,7 @@ extern "C" void adreno830_start_reset(void)
     gQualificationInjectAt=0;gQualificationInjectionScheduled=false;gQualificationExitTest=0;
 #ifdef ADRENO830_MACOS
     gSaved=SuspendSaved{};   /* UniXNU-piano */
-    gPcieDdrFloorKbps=0;
+    gPcieDdrFloorKbps=gVideoDdrFloorKbps=0;
 #endif
 
     memset(&cmdDbSnapshot,0,sizeof cmdDbSnapshot);
@@ -4150,14 +4155,22 @@ extern "C" int adreno830_dark_scanout_raise(uint32_t hz)
     const int rc=Sm8750RpmhHostDdr(&g830.host,want>demand?want:demand);
     return rc==Sm8750RpmhOk?0:-1;
 }
-/* Before the first host DDR vote, queue the floor under the host mutex and tell PianoWifi to retry before training. */
-extern "C" int adreno830_pcie_ddr_floor(uint32_t kbps)
+/* Preserve both DMA clients' floors across each other's changes and GPU idle transitions. */
+static int setDdrFloor(uint32_t &floor,uint32_t kbps)
 {
     HostVotes votes;
     if(!votes.mutex)return kbps?kIOReturnNotReady:kIOReturnSuccess;
-    gPcieDdrFloorKbps=kbps;
-    if(g830.host.res && Sm8750RpmhHostDdrFloor(&g830.host,kbps)!=Sm8750RpmhOk)return kIOReturnIOError;
+    floor=kbps;
+    if(g830.host.res && Sm8750RpmhHostDdrFloor(&g830.host,sharedDdrFloorKbps())!=Sm8750RpmhOk)return kIOReturnIOError;
     return kbps && !(g830.host.held&Sm8750RpmhHeldDdr)?kIOReturnNotReady:kIOReturnSuccess;
+}
+extern "C" int adreno830_pcie_ddr_floor(uint32_t kbps)
+{
+    return setDdrFloor(gPcieDdrFloorKbps,kbps);
+}
+extern "C" int adreno830_video_ddr_floor(uint32_t kbps)
+{
+    return setDdrFloor(gVideoDdrFloorKbps,kbps);
 }
 extern "C" void adreno830_idle_p1_state(A830IdleP1State *state)
 {

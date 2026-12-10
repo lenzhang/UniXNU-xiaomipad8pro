@@ -3157,6 +3157,8 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
   // cnss holds memnoc_to_ddr for the same span; here the GPU's host words are the apps DRV's only DDR votes. Thread context.
   if (functionName && functionName->isEqualTo("piano-ddr-floor"))
     return adreno830_pcie_ddr_floor(uint32_t(uintptr_t(param1)));
+  if (functionName && functionName->isEqualTo("piano-video-ddr-floor"))
+    return adreno830_video_ddr_floor(uint32_t(uintptr_t(param1)));
   // The LLCC island (PianoPowerContract.h pianopower::llccIslandReady): param1 = bool *, the two words read again. Any thread.
   if (functionName && functionName->isEqualTo("piano-llcc-island-ready")) {
     if (!param1) return kIOReturnBadArgument;
