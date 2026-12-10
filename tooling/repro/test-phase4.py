@@ -84,13 +84,7 @@ class StandaloneInputs(unittest.TestCase):
         bridge, binder = self.work / 'bridge.a', self.work / 'scripts/macho-weak-self-binds.py'
         binder.parent.mkdir()
         binder.write_bytes(b'synthetic helper')
-        # --check-inputs reads the ABI v3 runtime symbol out of the bridge with nm (WP5's --piano-purgeable), so the
-        # fixture is a real archive: a global named as Rust's `pub static nmb_piano_purgeable_abi_3` gives that symbol.
-        source, object = self.work / 'purgeable-abi3.c', self.work / 'purgeable-abi3.o'
-        source.write_text('long nmb_piano_purgeable_abi_3;\n')
-        for step in (('cc', '-c', source, '-o', object), ('ar', 'rc', bridge, object)):
-            result = self.command(*step)
-            self.assertEqual(result.returncode, 0, result.stderr)
+        bridge.write_bytes(b'synthetic bridge without optional native purgeable runtime')
         env = dict(TURNIP_BUILD_DIR=str(self.work / 'build'), PIANO_METAL_BRIDGE=str(bridge),
                    PIANO_METAL_BRIDGE_SHA256=sha(bridge), TURNIP_BIND_HELPER_SHA256=sha(binder))
         for name, path in (('TURNIP_MESA_DIR', mesa), ('TURNIP_FRONTEND_DIR', frontend)):

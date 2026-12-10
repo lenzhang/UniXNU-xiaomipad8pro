@@ -55,10 +55,6 @@ if [ -n "$ABI_OVERRIDE" ]; then
   require_digest "$(sha "$ABI")" "${PIANO_A830_ABI_SHA256:-$ABI_PIN}" PIANO_A830_ABI
 fi
 grep -Eq 'NativeAdrenoAbiVersion *= *3,' "$ABI" || { echo "$ABI is not ABI version 3" >&2; exit 1; }
-if ! xcrun nm --no-llvm-bc -gjU "$BRIDGE" | awk '$0 == "_nmb_piano_purgeable_abi_3" { found = 1 } END { exit !found }'; then
-  echo 'PIANO_METAL_BRIDGE must include the native ABI v3 runtime (build-metal-bridge.py --piano-purgeable)' >&2
-  exit 1
-fi
 if [ "${1:-}" = --check-inputs ]; then echo 'Metal inputs verified'; exit 0; fi
 
 # Source and build directories must be disjoint before rsync stages Mesa.

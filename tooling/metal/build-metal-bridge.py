@@ -144,7 +144,7 @@ def main():
     parser.add_argument('output', type=Path, nargs='?')
     parser.add_argument('--check-inputs', action='store_true', help='verify the manifest files without compiling')
     parser.add_argument('--piano-purgeable', action='store_true',
-                        help='apply the native ABI v3 Metal runtime patch to a staged c179 translator')
+                        help='apply the native A830 allocation-safety patch to a staged c179 translator')
     args = parser.parse_args()
     if args.check_inputs == bool(args.output):
         parser.error('specify either --check-inputs or an output archive path')

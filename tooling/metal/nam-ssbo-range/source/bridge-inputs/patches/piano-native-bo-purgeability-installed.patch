@@ -1,257 +1,219 @@
-metal2vulkan runtime (installed lineage): forward exclusive Metal storage purgeability to native Turnip
+metal2vulkan runtime: keep live Metal backings resident across purgeable states
 
-Use the existing upstream Metal attribute eligibility rules. Keep the
-Vulkan/Metal fallback for pooled, imported and CPU-addressable placements.
-Native private resources use exclusive blocks and return them to Turnip
-instead of recycling native purgeable state between unrelated resources.
+The native v3 purge ioctl parks and unmaps volatile BOs. Metal resources can
+still be referenced through descriptors, ICBs and device addresses after a
+state change. Keep the regular attribute implementation and pool placement.
+Turnip can still purge retired cache entries with no GPU references.
+
+Back the observed A830 tail access in the same owned BO without extending the
+Vulkan binding, resource, or usable pool range.
 
 SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -1090,9 +1090,16 @@
-         }
-     }
- }
-+
-+#[used]
-+#[unsafe(no_mangle)]
-+pub static nmb_piano_purgeable_abi_3: u8 = 3;
- 
-+pub(super) type PianoPurge = unsafe extern "system" fn(vk::Device, vk::DeviceMemory, u32) -> u32;
-+
- /// The device's memory: one [`Pool`] per memory type for buffers, and one for images.
- pub(super) struct Memory {
-+    piano_purge: Option<PianoPurge>,
-     types: Vec<vk::MemoryType>,
+@@ -776,6 +776,8 @@
+     memory: vk::DeviceMemory,
+     /// The bytes its placements take.
+     size: u64,
++    /// The Vulkan allocation size, which may include a tail outside the placement range.
++    backing_bytes: u64,
+     mapped: Option<Mapped>,
+     /// Its buffer of addresses, from the first placement that needs an address (the module
+     /// docs).
+@@ -1097,6 +1099,8 @@
      /// The buffers' pools by memory type, then the images' ([`Memory::pool`]).
      pools: Vec<Pool<Block>>,
-@@ -1197,6 +1204,7 @@
-         let count = properties.memory_type_count as usize;
-         let types = properties.memory_types[..count.min(vk::MAX_MEMORY_TYPES)].to_vec();
-         Memory {
-+            piano_purge: None,
-             pools: (types.iter().chain(&types))
-                 .map(|_| Pool::default())
+     block_bytes: u64,
++    /// The largest allocation for device-only blocks with a Turnip tail on macOS.
++    turnip_tail_limit: Option<u64>,
+     /// The most room [`keep_room`] keeps in a pool ([`keep_room_cap`]).
+     keep_room_cap: u64,
+     /// Blocks are allocated with `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`: the device enabled
+@@ -1202,6 +1206,8 @@
                  .collect(),
-@@ -1239,6 +1247,24 @@
-         });
+             types,
+             block_bytes: block_bytes().min(max_allocation.max(1)),
++            turnip_tail_limit: (cfg!(target_os = "macos") && driver == Some(DriverId::MESA_TURNIP))
++                .then_some(max_allocation),
+             keep_room_cap: keep_room_cap(),
+             device_address,
+             address_types: None,
+@@ -1425,7 +1431,7 @@
+             };
+             self.say_block(what, &block);
+         }
+-        self.allocated += size;
++        self.allocated += block.backing_bytes;
+         self.pool(holds, type_index)
+             .add(size, dedicated, block, used)
      }
- 
-+    pub(super) fn enable_piano_purge(&mut self, purge: Option<PianoPurge>) {
-+        self.piano_purge = purge;
-+    }
-+
-+    /// One exclusive native BO which no CPU address or peer placement can still use.
-+    pub(super) fn piano_purge_for(&self, placement: &Placement) -> Option<PianoPurge> {
-+        let purge = self.piano_purge?;
-+        let pool = self.pool_ref(placement.holds, placement.type_index);
-+        let index = placement.block?;
-+        let block = pool.payload(index)?;
-+        if pool.pooled(index) || block.imported || placement.mapped.is_some()
-+            || placement.offset != 0 || placement.size != block.size
-+        {
-+            return None;
-+        }
-+        Some(purge)
-+    }
-+
-     /// Log each `VkDeviceMemory` allocated, imported or freed from now on to `log`
-     /// (`memory_log.rs`).
-     pub(super) fn log_to(&mut self, log: Option<MemoryLog>) {
-@@ -1593,6 +1619,7 @@
-                 if holds == Holds::Images
-                     && block.plain()
-                     && !self.held_back
-+                    && !(self.piano_purge.is_some() && block.mapped.is_none())
-                     && block.size <= self.spare_limit =>
-             {
-                 self.say_block("kept a dedicated block of an image spare", &block);
-@@ -2355,18 +2382,22 @@
- ) -> Result<Placement, Error> {
-     let size = requirements.size.max(1);
-     let align = requirements.alignment.max(1);
--    let (candidates, maker) = {
-+    let (candidates, maker, piano) = {
-         let memory = lock(memory);
-         let bits = requirements.memory_type_bits;
-         (
-             candidates(&memory.types, bits, class, memory.unified),
-             memory.maker(),
-+            memory.piano_purge.is_some(),
-         )
-     };
-     if candidates.is_empty() {
-         return Err(Error::OutOfMemory(MemoryKind::Device));
-     }
--    let dedicated = fit == Fit::Apart || size > maker.block_bytes / 2;
-+    // Isolate Metal-private storage where Metal gives a resource its own purgeable state.
-+    let piano_private = piano && class == MemoryClass::Private
-+        && size >= super::attributes::PURGEABLE_ALLOCATION;
-+    let dedicated = piano_private || fit == Fit::Apart || size > maker.block_bytes / 2;
-     let mut failure = Error::OutOfMemory(MemoryKind::Device);
-     for type_index in candidates {
-         let pool = (holds, type_index);
-@@ -2374,7 +2405,7 @@
-             true => size,
-             false => lock(memory).next_block_bytes(pool, size),
+@@ -1449,6 +1455,7 @@
+             .fold(0, |bits, (index, _)| bits | 1 << index);
+         BlockMaker {
+             block_bytes: self.block_bytes,
++            turnip_tail_limit: self.turnip_tail_limit,
+             host_visible,
+             device_address: self.device_address,
+             families: self.families.clone(),
+@@ -1822,6 +1829,7 @@
+         let block = Block {
+             memory,
+             size,
++            backing_bytes: size,
+             mapped: Some(Mapped(pointer)),
+             addresses: None,
+             imported: true,
+@@ -2008,6 +2016,8 @@
+ struct BlockMaker {
+     /// A pooled block's size ([`BLOCK_BYTES`], or the device's largest allocation).
+     block_bytes: u64,
++    /// As [`Memory`]'s.
++    turnip_tail_limit: Option<u64>,
+     /// The host-visible memory types, as bits: a block of one is mapped whole.
+     host_visible: u32,
+     /// As [`Memory`]'s.
+@@ -2040,8 +2050,21 @@
          };
--        if fit == Fit::Pooled {
-+        if !piano_private && fit == Fit::Pooled {
-             if let Some(placement) =
-                 lock(memory).place_pooled(device, pool, (size, align), addressed, class)?
-             {
-@@ -2383,7 +2414,7 @@
-         }
-         // A dedicated image takes a spare block of its pool where one fits ([`SPARE_FOR`]); one
-         // placed apart takes memory no submission has used ([`Fit`]).
--        if dedicated && fit == Fit::Pooled && holds == Holds::Images && addressed.is_none() {
-+        if !piano_private && dedicated && fit == Fit::Pooled && holds == Holds::Images && addressed.is_none() {
-             let mut memory = lock(memory);
-             if let Some(block) = memory.take_spare(device, pool, size) {
-                 let bytes = block.size;
---- a/crates/metal2vulkan-runtime/src/device/mod.rs
-+++ b/crates/metal2vulkan-runtime/src/device/mod.rs
-@@ -1089,8 +1089,28 @@
- 
-     pub(super) fn shared(&self) -> &DeviceShared {
-         &self.0
-+    }
-+
-+    pub(super) fn piano_purgeable(
-+        &self,
-+        placement: &super::memory::Placement,
-+        state: super::attributes::PurgeableState,
-+    ) -> Result<Option<super::attributes::PurgeableState>, Error> {
-+        let shared = self.shared();
-+        let purge = { lock(&shared.memory).piano_purge_for(placement) };
-+        let Some(purge) = purge else { return Ok(None) };
-+        // The allocation lock is free before invoking the driver, which may wait for a fence.
-+        // SAFETY: the caller holds the exclusive placement and the device and its loader live.
-+        let previous = unsafe { purge(shared.vk().handle(), placement.memory, state.raw() as u32) };
-+        if previous == 0 {
-+            return Ok(None);
-+        }
-+        super::attributes::PurgeableState::from_raw(previous.into())
-+            .map(Some)
-+            .map_err(|_| super::error::internal("native BO purgeable transition refused"))
-     }
- 
-+
-     /// Keep room in the memory pools the runtime's encodings and commits place their own
-     /// resources in (`memory::keep_room`): called by the creation calls that may wait (a queue's,
-     /// a pipeline state's, a buffer's, a texture's, a heap's), so that no encoding or commit makes
-@@ -1682,6 +1702,18 @@
-             parking.clone(),
-             properties.description.driver_id,
-         );
-+        // SAFETY: the instance still owns this loader. This private proc is served by
-+        // the directly loaded native Darwin Turnip, only after a v3 kernel handshake.
-+        let purge = unsafe {
-+            instance.entry.get_instance_proc_addr(
-+                instance.raw.handle(),
-+                c"vkPianoSetMemoryPurgeable".as_ptr(),
-+            )
-+        };
-+        // SAFETY: that proc has the PianoPurge signature, and the instance keeps it live.
-+        memory.enable_piano_purge(purge.map(|f| unsafe {
-+            std::mem::transmute::<unsafe extern "system" fn(), super::memory::PianoPurge>(f)
-+        }));
-         memory.log_to(MemoryLog::new(instance.sink()));
-         // SAFETY: as above.
-         let physical_properties = unsafe { instance.raw.get_physical_device_properties(physical) };
---- a/crates/metal2vulkan-runtime/src/buffer.rs
-+++ b/crates/metal2vulkan-runtime/src/buffer.rs
-@@ -21,7 +21,7 @@
- //! ([`Bytes::Heap`]), so it has no `VkBuffer`, memory or address range of its own.
- 
- use super::address::{AddressPlacement, GpuAddress, Held, KeptToken, Place, RangeToken};
--use super::attributes::ResourceAttributes;
-+use super::attributes::{PurgeableState, ResourceAttributes};
- use super::buffer_texture::TexelViews;
- use super::churn_counts::Recycled;
- use super::degradation::Degradation;
-@@ -587,7 +587,8 @@
-         // No pending command buffer uses the pages: one whose commands used the buffer holds it,
-         // and one whose resident set lists them holds them, until it completed.
-         let placement = &self.pages.memory.placement;
--        let parked = match self.owned {
-+        let piano = lock(&shared.memory).piano_purge_for(placement).is_some();
-+        let parked = match self.owned && !piano {
-             true => (lock(&shared.recycled_buffers))
-                 .park(self.pages.raw, placement.handed_over(), Instant::now())
-                 .ok(),
-@@ -3089,6 +3090,17 @@
-     /// A handle that does not keep the buffer (`WeakBuffer`).
-     pub(super) fn downgrade(&self) -> WeakBuffer {
-         WeakBuffer(Arc::downgrade(&self.0))
-+    }
-+
-+
-+    pub(super) fn piano_purgeable(&self, state: PurgeableState) -> Result<Option<PurgeableState>, Error> {
-+        let Bytes::Own(OwnBytes { lie: Lie::Fixed(fixed), .. }) = &self.0.bytes else {
-+            return Ok(None);
-+        };
-+        if !fixed.owned || self.storage_mode() != StorageMode::Private {
-+            return Ok(None);
-+        }
-+        self.device().piano_purgeable(&fixed.pages.memory.placement, state)
-     }
- 
-     /// The buffer's label and purgeable state.
---- a/crates/metal2vulkan-runtime/src/texture.rs
-+++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -1254,9 +1254,10 @@
-         let own = raw.filter(|_| image);
-         let parked = match (own, memory) {
-             (Some(raw), Some(placement)) => {
-+                let piano = lock(&shared.memory).piano_purge_for(placement).is_some();
-                 let mut recycled = lock(&shared.textures.recycled);
-                 match recycled.holds(raw) {
--                    true if !detached && !shareable && self.form.placement().is_none() => {
-+                    true if !piano && !detached && !shareable && self.form.placement().is_none() => {
-                         let now = Instant::now();
-                         recycled.park(raw, placement.handed_over(), now).ok()
-                     }
---- a/crates/metal2vulkan-runtime/src/attributes.rs
-+++ b/crates/metal2vulkan-runtime/src/attributes.rs
-@@ -193,6 +193,9 @@
-         if self.caller_memory().is_some() || self.length() < PURGEABLE_ALLOCATION {
-             return Ok(PurgeableState::NonVolatile);
-         }
-+        if let Some(previous) = self.piano_purgeable(state)? {
-+            return Ok(previous);
-+        }
-         let answer = self.attributes().set_purgeable_state(state);
-         if state == PurgeableState::Empty && self.storage_mode() != StorageMode::Private {
-             self.clear()?;
---- a/crates/metal2vulkan-runtime/src/texture/attributes.rs
-+++ b/crates/metal2vulkan-runtime/src/texture/attributes.rs
-@@ -72,6 +72,13 @@
-         }
-         Ok(match self.kept() {
-             Some(Kept::Image(cell)) => {
-+                if let Storage::Image(image) = &self.0.storage {
-+                    if let Owner::Runtime { placement, .. } = &image.owner {
-+                        if let Some(previous) = self.device().piano_purgeable(placement, state)? {
-+                            return Ok(previous);
-+                        }
-+                    }
-+                }
-                 let mut current = lock(cell);
-                 let (answer, next) = set_purgeable(*current, state);
-                 *current = next;
---- a/crates/metal2vulkan-runtime/src/heap.rs
-+++ b/crates/metal2vulkan-runtime/src/heap.rs
-@@ -918,6 +918,11 @@
-         {
-             return Ok(PurgeableState::NonVolatile);
-         }
-+        if let Some(bytes) = self.bytes() {
-+            if let Some(previous) = bytes.piano_purgeable(state)? {
-+                return Ok(previous);
+         let mut flags =
+             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
++        let host_visible = self.host_visible & 1 << type_index != 0;
++        let mut bytes = addresses.map_or(size, |(_, required)| size.max(required));
++        if let Some(limit) = self.turnip_tail_limit.filter(|_| !host_visible) {
++            // A830 faults were seen up to 0x1a80 past a 4 MiB mapping. Back two extra
++            // SMMU pages in the same owned BO without changing any buffer, bind range,
++            // or pool placement. Preserve allocations at the driver's hard size limit.
++            if let Some(padded) = bytes
++                .checked_add(2 * 4096)
++                .filter(|&padded| padded <= limit)
++            {
++                bytes = padded;
 +            }
 +        }
-         let answer = self.attributes().set_purgeable_state(state);
-         if let (PurgeableState::Empty, Some(bytes)) = (state, self.bytes()) {
-             if self.storage_mode() == StorageMode::Shared && !self.0.used.load(Ordering::Relaxed) {
+         let mut info = vk::MemoryAllocateInfo::default()
+-            .allocation_size(addresses.map_or(size, |(_, required)| size.max(required)))
++            .allocation_size(bytes)
+             .memory_type_index(type_index);
+         if self.device_address {
+             info = info.push_next(&mut flags);
+@@ -2054,7 +2077,6 @@
+                 return Err(vulkan(error));
+             }
+         };
+-        let host_visible = self.host_visible & 1 << type_index != 0;
+         let mapped = if host_visible {
+             // SAFETY: the memory is host-visible, unmapped, and mapped whole once.
+             match unsafe {
+@@ -2092,6 +2114,7 @@
+         Ok(Block {
+             memory,
+             size,
++            backing_bytes: bytes,
+             mapped,
+             addresses,
+             imported: false,
+@@ -2172,6 +2195,7 @@
+     let block = Block {
+         memory: raw,
+         size,
++        backing_bytes: size,
+         mapped: Some(Mapped(pointer)),
+         addresses: None,
+         imported: false,
+--- a/crates/metal2vulkan-runtime/src/tests/memory.rs
++++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
+@@ -682,3 +682,94 @@
+         "one candidate's pooled ask and its dedicated retry, the second type never asked"
+     );
+ }
++
++/// The fake device records each Vulkan allocation in its handle, and maps shared memory as
++/// the capped driver does. Neither Vulkan calls nor live SMMU access are needed for this check.
++#[cfg(target_os = "macos")]
++#[test]
++fn turnip_backs_the_a830_tail_without_changing_private_placements() {
++    use crate::memory::{Memory, allocate_image, allocate_image_while_queued};
++
++    unsafe extern "system" fn allocate_memory(
++        _: vk::Device,
++        info: *const vk::MemoryAllocateInfo,
++        _: *const vk::AllocationCallbacks<'_>,
++        memory: *mut vk::DeviceMemory,
++    ) -> vk::Result {
++        // SAFETY: the fake is called through ash with live info and output records.
++        unsafe { *memory = vk::DeviceMemory::from_raw((*info).allocation_size) };
++        vk::Result::SUCCESS
++    }
++
++    // SAFETY: only these three calls are used.
++    let device = unsafe {
++        ash::Device::load_with(
++            |name| match name.to_bytes() {
++                b"vkAllocateMemory" => allocate_memory as vk::PFN_vkAllocateMemory as *const c_void,
++                b"vkMapMemory" => map_memory as vk::PFN_vkMapMemory as *const c_void,
++                b"vkFreeMemory" => free_memory as vk::PFN_vkFreeMemory as *const c_void,
++                _ => std::ptr::null(),
++            },
++            vk::Device::from_raw(1),
++        )
++    };
++    const BLOCK: u64 = 4 << 20;
++    const ALIGNMENT: u64 = 16 << 10;
++    let mut properties = vk::PhysicalDeviceMemoryProperties {
++        memory_type_count: 2,
++        memory_heap_count: 1,
++        ..Default::default()
++    };
++    properties.memory_types[0] = ty(vk::MemoryPropertyFlags::DEVICE_LOCAL);
++    properties.memory_types[1] =
++        ty(vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT);
++    properties.memory_heaps[0] = vk::MemoryHeap {
++        size: 64 << 20,
++        flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
++    };
++    let memory = |limit, driver| {
++        Mutex::new(Memory::new(
++            &properties,
++            limit,
++            false,
++            true,
++            vec![0],
++            None,
++            driver,
++        ))
++    };
++    let req = |size, memory_type_bits| vk::MemoryRequirements {
++        size,
++        alignment: ALIGNMENT,
++        memory_type_bits,
++    };
++    let turnip = Some(metal2vulkan::vk::DriverId::MESA_TURNIP);
++    let pools = memory(64 << 20, turnip);
++    for offset in [0, BLOCK / 2] {
++        let placement = allocate_image(&pools, &device, &req(BLOCK / 2, 1), MemoryClass::Private)
++            .expect("an aligned private image can use pooled storage");
++        assert_eq!((placement.offset, placement.size()), (offset, BLOCK / 2));
++        assert_eq!(placement.memory.as_raw(), BLOCK + 8192);
++    }
++    assert_eq!(pools.lock().unwrap().allocated(), BLOCK + 8192);
++
++    for (limit, driver, class, types, tail) in [
++        (64 << 20, turnip, MemoryClass::Private, 1, 8192),
++        (64 << 20, None, MemoryClass::Private, 1, 0),
++        (64 << 20, turnip, MemoryClass::Shared, 2, 0),
++        (BLOCK, turnip, MemoryClass::Private, 1, 0),
++    ] {
++        let dedicated = memory(limit, driver);
++        let placement = allocate_image_while_queued(&dedicated, &device, &req(BLOCK, types), class)
++            .expect("a dedicated block is made with its original binding size");
++        assert_eq!((placement.offset, placement.size()), (0, BLOCK));
++        let backed = placement.memory.as_raw();
++        assert_eq!(backed, BLOCK + tail);
++        if tail > 0 {
++            for gap in [0x400, 0x1280, 0x1a80] {
++                assert!(BLOCK + gap < backed);
++            }
++        }
++        assert_eq!(dedicated.lock().unwrap().allocated(), backed);
++    }
++}

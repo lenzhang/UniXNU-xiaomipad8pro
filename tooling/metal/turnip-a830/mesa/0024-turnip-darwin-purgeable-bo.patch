@@ -1,10 +1,11 @@
-turnip: make native cached BOs volatile and expose exclusive memory purgeability
+turnip: make retired native cached BOs volatile
 
 Drop the CPU lease after the retirement fence, then make the BO volatile before
 inserting it in the native cache. Reuse waits for NonVolatile; Empty falls back
 to a fresh BO. Native device-only memory lets the Metal runtime own purgeable
 backings without a permanent CPU lease. Virtgpu retains its versioned transport
-and cache behavior. Native mapped-memory admission follows the kernel.
+and cache behavior. Keep the purge ioctl private to the retirement cache: a
+live resource can be reached indirectly after its mapping has been parked.
 
 SPDX-License-Identifier: MIT
 
@@ -22,18 +23,7 @@ SPDX-License-Identifier: MIT
     device->memory.non_lazy_type_count = device->memory.type_count;
     if (device->has_lazy_bos) {
        device->memory.types[device->memory.type_count] =
-@@ -3603,6 +3608,10 @@
- tu_GetInstanceProcAddr(VkInstance _instance, const char *pName)
- {
-    VK_FROM_HANDLE(tu_instance, instance, _instance);
-+#ifdef TU_HAS_DARWIN
-+   if (instance && tu_darwin_purgeable_available() && strcmp(pName, "vkPianoSetMemoryPurgeable") == 0)
-+      return reinterpret_cast<PFN_vkVoidFunction>(tu_piano_set_memory_purgeable);
-+#endif
-    return vk_instance_get_proc_addr(instance != NULL ? &instance->vk : NULL,
-                                     &tu_instance_entrypoints,
-                                     pName);
-@@ -3636,7 +3645,11 @@
+@@ -3636,7 +3641,11 @@
     unsigned retries = 0;
     for (;;) {
        const uint64_t used = p_atomic_add_return(&mem_heap->used, bo->size);
@@ -48,12 +38,11 @@ SPDX-License-Identifier: MIT
              tu_darwin_capacity_done(dev, retries, true);
 --- a/src/freedreno/vulkan/tu_knl.h
 +++ b/src/freedreno/vulkan/tu_knl.h
-@@ -312,6 +312,9 @@
+@@ -312,6 +312,8 @@
  tu_drm_device_finish(struct tu_device *dev);
 
  #ifdef TU_HAS_DARWIN
 +bool tu_darwin_purgeable_available();
-+VKAPI_ATTR uint32_t VKAPI_CALL tu_piano_set_memory_purgeable(VkDevice, VkDeviceMemory, uint32_t);
 +
  /* Capacity recovery is called only after the failed operation releases its locks.
   * It never evicts live resources or bypasses a native retirement/lease gate. */
@@ -248,29 +237,3 @@ SPDX-License-Identifier: MIT
           if (cs) {
              ++retire->cs_stats.allocs;
              if (!reused)
-@@ -2051,6 +2103,25 @@
-    return VK_SUCCESS;
- }
-
-+/* Private entry point used by the Metal runtime for an exclusive, un-CPU-mapped VkDeviceMemory. */
-+VKAPI_ATTR uint32_t VKAPI_CALL
-+tu_piano_set_memory_purgeable(VkDevice device_handle, VkDeviceMemory memory_handle, uint32_t state)
-+{
-+   VK_FROM_HANDLE(tu_device, dev, device_handle);
-+   VK_FROM_HANDLE(tu_device_memory, mem, memory_handle);
-+   if (!tu_darwin_purgeable_available() || !dev || !dev->darwin_retire || !mem ||
-+       mem->vk.base.device != &dev->vk || mem->lazy || !mem->bo ||
-+       mem->vk.import_handle_type || mem->vk.export_handle_types ||
-+       !mem->bo->darwin_handle || mem->bo->map || mem->bo->darwin_token)
-+      return 0;
-+   uint32_t previous = 0;
-+   kern_return_t kr = darwin_bo_purgeable(mem->bo->darwin_handle, state, &previous);
-+   if (kr == kIOReturnBusy && state >= NativeAdrenoPurgeableVolatile &&
-+       darwin_wait_idle(dev) == VK_SUCCESS)
-+      kr = darwin_bo_purgeable(mem->bo->darwin_handle, state, &previous);
-+   return kr == KERN_SUCCESS ? previous : UINT32_MAX;
-+}
-+
- static void
- darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
- {
