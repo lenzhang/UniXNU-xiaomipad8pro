@@ -6,7 +6,7 @@
 //   profile: 1785.6 / 1958.4 MHz) and <= its sustained level; only the thermal limit moves it. The A/B "battery level" against
 //   PianoPower's 30 s battery current.
 // piano-cpufreq=3 (governor), one load decision per tick (piano-cpufreq-tick-ms, 100 ms):
-//   busy    the busiest core of the cluster over the tick, per mille (XNU's per-processor idle time, PianoThermal.cpp);
+//   busy    the busiest core of the cluster, per mille (XNU's per-processor active time, PianoThermal.cpp);
 //   want    the slowest level >= current kHz x busy / target (target 80 %: schedutil's 1.25 margin); at >= 90 % busy at least the
 //           hispeed level (piano-cpufreq-hispeed0/1) so a burst does not climb 1.25x per tick from the floor; an idle cluster
 //           (busy ~0) gets the slowest level;
@@ -22,7 +22,7 @@
 //   held; at the critical threshold (125 C - piano-thermal-margin), without a reading, or in PianoThermal's critical state ->
 //   the slowest level at once. The ceiling holds at every piano-thermal level (piano-cpufreq implies the level 1 readout).
 // busy is the active ticks without PianoThermal's own work (busyPermilleActive), averaged over CoreLoad's trailing 50 ms at the 5 ms
-// poll (a 20 ms >=90 % burst still ramps at once); a window with the per-core clock measurement in it is dropped.
+// poll (30 ms for a sustained heavy burst); a window with the per-core clock measurement in it is dropped.
 #ifndef PIANO_THERMAL_GOVERNOR_H
 #define PIANO_THERMAL_GOVERNOR_H
 #include <stdint.h>
@@ -505,15 +505,14 @@ inline uint32_t busyPermilleActive(uint64_t wall, uint64_t active, uint64_t self
 }
 
 // One core's load window (PianoThermal.cpp domainBusy): its active time and PianoThermal's own time on it, both cumulative, in ns.
-// A 5 ms performance poll is shorter than the hz=100 active-tick quantum, so a single 10 ms increment must not be divided by that
-// one poll: it would clamp to 1000 permille at a real light load, fire hispeed and clear the down hold. Keep a trailing >=50 ms
-// (five quanta, ten default polls) and decide from that on every poll. A sustained burst still ramps at once: when the trailing
-// >=20 ms is >=90 % busy, that short window takes precedence over the average, so two active ticks in 20 ms retain the fast ramp.
-// read() returns busy per mille with own time left out, or -1 when there is no decision: the first <50 ms (unless the burst path
-// applies), a failure or counter discontinuity, a zero/backwards wall clock, or a rebase after wake or a clock measurement.
+// XNU truncates cumulative USER and SYSTEM separately at hz=100, so light load can advance both 10 ms counters in one poll.
+// Decide from the trailing >=50 ms average. A trailing >=30 ms window at >=80 % takes precedence for a sustained burst:
+// two ticks contribute at most 666 permille there, so they cannot fire hispeed or clear the down hold through the short path.
+// read() returns busy per mille with own time left out, or -1 while filling the window or after a failure, counter or clock
+// discontinuity, or rebase after wake or a clock measurement.
 struct CoreLoad {
-  static constexpr uint64_t kWindowNs = 50000000ull, kBurstWindowNs = 20000000ull;
-  static constexpr uint32_t kBurstPermille = 900;
+  static constexpr uint64_t kWindowNs = 50000000ull, kBurstWindowNs = 30000000ull;
+  static constexpr uint32_t kBurstPermille = 800;
   uint64_t activeNs = 0, selfNs = 0, atNs = 0;
   bool ok = false;
 
@@ -545,23 +544,17 @@ struct CoreLoad {
   void clearSamples() { next_ = count_ = 0; }
   int32_t aggregate() const
   {
-    uint64_t wall = 0, active = 0, self = 0, recentWall = 0, recentActive = 0, recentSelf = 0;
-    for (unsigned age = 0; age < count_ && (wall < kWindowNs || recentWall < kBurstWindowNs); ++age) {
+    uint64_t wall = 0, active = 0, self = 0;
+    for (unsigned age = 0; age < count_ && wall < kWindowNs; ++age) {
       const Sample &v = samples_[(next_ + kSlots - 1 - age) % kSlots];
-      if (wall < kWindowNs) {
-        wall += v.wallNs;
-        active += v.activeNs;
-        self += v.selfNs;
+      const bool fillingBurst = wall < kBurstWindowNs;
+      wall += v.wallNs;
+      active += v.activeNs;
+      self += v.selfNs;
+      if (fillingBurst && wall >= kBurstWindowNs && wall < kWindowNs) {
+        const uint32_t burst = busyPermilleActive(wall, active, self);
+        if (burst >= kBurstPermille) return int32_t(burst);
       }
-      if (recentWall < kBurstWindowNs) {
-        recentWall += v.wallNs;
-        recentActive += v.activeNs;
-        recentSelf += v.selfNs;
-      }
-    }
-    if (recentWall >= kBurstWindowNs) {
-      const uint32_t burst = busyPermilleActive(recentWall, recentActive, recentSelf);
-      if (burst >= kBurstPermille) return int32_t(burst);
     }
     return wall >= kWindowNs ? int32_t(busyPermilleActive(wall, active, self)) : -1;
   }

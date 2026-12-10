@@ -196,19 +196,20 @@ PianoA830 is inert. The GPU's own caps stay PianoA830's (its default 342 MHz = P
 wake as unsustainable), `shutdownSystem()` (kIOReturnUnsupported in k27); macOS thermal pressure is a userspace notification: no
 clean KPI. The shutdown is the kernel's own halt path `reboot_kernel(RB_HALT)`: processes signalled, disks synced and unmounted,
 IOKit's shutdown notifications (IOPMrootDomain `handlePlatformHaltRestart`), PSCI SYSTEM_OFF (k27 0053).
-CPU load: XNU's per-processor active time from `processor_info(cpu_to_processor(i), PROCESSOR_CPU_LOAD_INFO)` (recount, 1/hz s ticks:
-±10 ms per 100 ms tick; `cpu_ticks[USER] + [SYSTEM] + [NICE]`, times 1e9/hz), busy = (active - PianoThermal's own time on that core,
-at least 0, at most the wall time) / wall, the busiest core per cluster (`Governor.h` `busyPermilleActive`, `CoreLoad`; since
+CPU load: XNU's per-processor active time from `processor_info(cpu_to_processor(i), PROCESSOR_CPU_LOAD_INFO)` (recount with USER and
+SYSTEM independently truncated to 1/hz s ticks, NICE zero on k27; `cpu_ticks[USER] + [SYSTEM] + [NICE]`, times 1e9/hz),
+busy = (active - PianoThermal's own time on that core, at least 0, at most the wall time) / wall, the busiest core per cluster
+(`Governor.h` `busyPermilleActive`, `CoreLoad`; since
 2026-11-12: the thread's polls, SCMI waits and load reads are timed and left out, the window that holds the per-core clock measurement
 makes no decision, and a tick without a busy figure is no decision instead of a 0 % one). Since 2026-12-10 the idle ticks are not read:
 `wall - idle` read 96-100 % busy on near-idle cores at the display-on desktop, so under High Power's ceiling (the table top) the
 down-step (3 low ticks) never fired and both clusters sat at 3532 / 4320 MHz (about 2.5-3 W). Nor is active / (sum of the ticks) used: it
 inflates where idle undercounts. A counter that goes backwards, a zero or backwards wall clock, or a rebase gives no figure (-1).
-At the 5 ms performance poll, `CoreLoad` averages the deltas over a trailing >=50 ms window (five 10 ms quanta): one active tick at
-2-20 % load is 0-200 permille there, not a 1000-permille one-poll spike that fires hispeed and clears the 100 ms down hold. A trailing
->=20 ms window at >=90 % takes precedence, so two active ticks in 20 ms still ramp at once. The launch / input boost floors are enforced
-on every 5 ms poll, including one with no load decision. `downTicks` 3, the adaptive 100 ms down hold, hispeed and the High Power ceiling
-are unchanged (`thermal_host.cpp` testActiveTicks and testQuantized5msPolling; the latter fails on the unaggregated 5 ms version).
+At the 5 ms performance poll, `CoreLoad` averages the deltas over a trailing >=50 ms window. A trailing >=30 ms window at >=80 %
+takes precedence for a sustained heavy burst. With 10 ms ticks, a pair of USER and SYSTEM increments contributes at most 666 permille
+to the short window and 400 permille to the 50 ms average. The aggregate lets the 100 ms down hold accumulate through paired ticks at
+light load. The launch / input boost floors apply on every 5 ms poll, including one with no load decision (`thermal_host.cpp`
+`testQuantized5msPolling` and `testIndependentActiveTicks`).
 Power source: the `IOPMPowerSource`'s `ExternalConnected` (PianoPower with `piano-power-ps=1`), unknown = battery caps. Polling
 tiers (`Cluster.h` pollTier): base 1 s (the governor's 100 ms tick when it runs); 250 ms once the hottest sensor reaches 70 C;
 10 ms (Linux's passive polling) while any sensor is within 10 C of its trip (cpu-* zones: of the 90 C ceiling, so from 80 C), a
@@ -404,10 +405,10 @@ clusters stay at the level the boot stages left (open question 1).
 6. The PMIC NTCs: B6, §12 (`piano-thermal-adc=1`; its own open questions in §12.9). The PMICs' temp-alarm stages (their
    temp-alarm@a00 peripherals) are still unread.
 7. Does `reboot_kernel(RB_HALT)` power the tablet off natively (PSCI SYSTEM_OFF under Gunyah)? (one deliberate test, owner present.)
-8. Is ±10 ms active accounting enough for the governor, or does it need recount's mach-time counters (a k27 helper)? (the `gov` session's
+8. Is quantized active accounting enough for the governor, or does it need recount's mach-time counters (a k27 helper)? (the `gov` session's
    residency and the touch feel.) 2026-11-12: the 94-99 % readings of P9 were not this (§8 item 8: a real spinner). On 2026-12-10 busy
-   came from the active ticks (§ CPU load), but a 10 ms increment in one 5 ms poll still read 100 %; the trailing 50 ms aggregate fixes
-   that quantization spike in the host regression, with a 20 ms heavy-burst path. Real-hardware residency and touch feel remain to be checked.
+   came from the active ticks (§ CPU load). The 50 ms average and 30 ms heavy-burst path handle paired USER and SYSTEM ticks in the
+   host regression. Real-hardware residency and touch feel remain to be checked.
 
 ### 11. Licence note
 

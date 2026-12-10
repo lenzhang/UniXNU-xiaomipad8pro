@@ -1077,10 +1077,10 @@ static void testQuantized5msPolling()
     CHECK(light.finalLevel == 0);
     CHECK(light.maxAfter150Ms < 15);   // no quantized light-load spike may reach hispeed / the High Power ceiling
   }
-  // A real burst is not delayed by the 50 ms average: two quantized active ticks in 20 ms take the short heavy-load path.
-  for (uint32_t permille : {900u, 950u, 1000u}) {
-    const QuantizedRun heavy = runQuantized5ms({permille, 5000}, 0);
-    CHECK(heavy.firstCeilingMs >= 0 && heavy.firstCeilingMs <= 20);
+  // Three quantized active ticks in 30 ms take the short heavy-load path. These phases give all four rates a third tick by 30 ms.
+  for (uint32_t permille : {800u, 900u, 950u, 1000u}) {
+    const QuantizedRun heavy = runQuantized5ms({permille, 6000}, 0);
+    CHECK(heavy.firstCeilingMs == 30);
     CHECK(heavy.finalLevel == 15);
   }
   // Boost floors do not wait for a load window: even the initial 5 ms poll, whose CoreLoad read has no decision, enforces one.
@@ -1092,6 +1092,7 @@ static void testQuantized5msPolling()
   for (uint64_t atMs = 5; atMs <= 250; atMs += 5) {
     if (atMs == 100) boost.setBoostFloor(0);
     const int32_t busy = idle.read(atMs * 1000000ull, 0, 0, false);
+    if (atMs == 5) CHECK(busy == -1);
     if (busy >= 0)
       boost.tick({uint32_t(busy), PowerSource::external, 0, 5 * 1000000ull, 100 * 1000000ull});
     else
@@ -1104,16 +1105,23 @@ static void testQuantized5msPolling()
 static void testIndependentActiveTicks()
 {
   // 10% USER + 10% SYSTEM truncates to a pair of ticks every 100 ms. Offset SYSTEM far enough to move its tick one
-  // poll earlier or half a period earlier. Cover 25% total load as well (two ticks every 80 ms when aligned).
+  // poll or 40 ms earlier. Cover 25% total load as well (two ticks every 80 ms when aligned).
   for (uint32_t permille : {100u, 125u}) {
     for (uint32_t systemLeadMs : {0u, 5u, 40u}) {
       const QuantizedRun light = runQuantized5ms({permille}, 15, {permille, systemLeadMs * permille});
-      CHECK(light.peakBusy <= 400);        // a pair contributes at most 20 ms in the 50 ms window
+      CHECK(light.peakBusy == 400);        // a pair contributes 20 ms in the 50 ms window
       CHECK(light.firstBelowCeilingMs == 145);   // 50 ms to fill, then twenty 5 ms decisions including that poll
       CHECK(light.maxAfter150Ms < 15);
       CHECK(light.finalLevel == 0);
     }
   }
+  // Heavy load can also be split across both counters. With aligned empty remainders at 80%, the first pair arrives at 25 ms
+  // and is indistinguishable from a light-load pair. The next pair supplies the evidence at 50 ms.
+  const QuantizedRun aligned = runQuantized5ms({400}, 0, {400});
+  CHECK(aligned.firstCeilingMs == 50 && aligned.finalLevel == 15);
+  // Offset 50% + 50% supplies a third tick at 25 ms, so the ceiling is reached as soon as the 30 ms window is ready.
+  const QuantizedRun offset = runQuantized5ms({500}, 0, {500, 7500});
+  CHECK(offset.firstCeilingMs == 30 && offset.finalLevel == 15);
 }
 
 static void testGovernor()
