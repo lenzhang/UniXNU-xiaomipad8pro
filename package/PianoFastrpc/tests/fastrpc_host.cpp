@@ -19,6 +19,8 @@
 #include "../PianoFastrpcWire.h"
 #include "../PianoFastrpcPool.h"
 #include "../PianoFastrpcFiles.h"
+#include "../PianoFastrpcVfs.h"
+#include "vfs_shim.h"
 #include "SmmuStream.h"
 #include <map>
 #include <vector>
@@ -452,7 +454,7 @@ static void pool(void)
 
 // ---- the reverse file service against a memory backend ----
 struct MemFile {const char *name; const uint8_t *bytes; uint64_t size;};
-// Mock the staged fixture's size and ELF magic while exercising byte-for-byte transfer through NEXT2.
+// A short file for exercising EOF and reopening across client connections.
 static const uint8_t gCalculator[1520] = {0x7f, 'E', 'L', 'F', 1, 1, 1};
 static const MemFile gMemFiles[] = {
     {"libc++.so.1", (const uint8_t *)"CXXCONTENT", 10},
@@ -550,10 +552,11 @@ static void serve(void)
     // the next2 framing: the prim-in values and the four mapped args over the arena
     {
         uint8_t arena[PF_SERVE_BYTES] = {0};
+        const uint8_t answer[16] = {};
         PfWireArg args[4];
-        pf_next2_prepare(arena, pf_dsp_addr(1, 0x9d200000), 0x55, -2, 0x10, args);
+        pf_next2_prepare(arena, pf_dsp_addr(1, 0x9d200000), 0x55, PF_OK, answer, sizeof answer, args);
         CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN), 0x55);
-        CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), (uint32_t)-2);
+        CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), PF_OK);
         CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 8), 0x10);
         CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 12), PF_SERVE_IN_CAPACITY);
         CHECK_EQ(args[0].dsp_addr, pf_dsp_addr(1, 0x9d200000));
@@ -887,7 +890,8 @@ static void rtld_reopen(void)
         pf_next2_reply(arena, &c.rctx, &copiedHandle, &copiedSc, &length);
         CHECK_S(serve1(&c, copiedHandle, copiedSc, length, blob, view.shadow, &call), expected);
         PfWireArg reply[4];
-        pf_next2_prepare(arena, pf_dsp_addr(1, 0x9d200000), c.rctx, c.result, c.out_length, reply);
+        pf_next2_prepare(arena, pf_dsp_addr(1, 0x9d200000), c.rctx, c.result,
+                         view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, reply);
         CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN), ctx);
         CHECK_S((int32_t)pf_get32(arena + PF_SERVE_PRIM_IN + 4), expected);
         CHECK_EQ(reply[1].length, c.out_length);
@@ -964,6 +968,209 @@ static void rtld_reopen(void)
     CHECK_EQ(c.unknown, 1);
     pf_serve_close(&c);
     CHECK_EQ(mem.closes, 3);
+}
+
+struct TestVnode {
+    const uint8_t *data;
+    size_t size;
+    unsigned refs, opens, closes;
+    bool nonregular, failSize, failRead;
+};
+
+static TestVnode gVnode;
+static const char kStreamPath[] = "/npu/libcalculator_skel.so";
+
+vfs_context_t vfs_context_kernel() {return &gVnode;}
+void *vfs_context_ucred(vfs_context_t ctx) {return ctx;}
+void *vfs_context_proc(vfs_context_t ctx) {return ctx;}
+
+int vnode_open(const char *path, int flags, int, int, vnode_t *out, vfs_context_t ctx)
+{
+    CHECK_EQ(flags, FREAD);
+    CHECK(ctx == &gVnode);
+    if (strcmp(path, kStreamPath)) return ENOENT;
+    CHECK_EQ(gVnode.refs, 0);
+    ++gVnode.refs;
+    ++gVnode.opens;
+    *out = &gVnode;
+    return 0;
+}
+
+int vnode_close(vnode_t vp, int flags, vfs_context_t ctx)
+{
+    CHECK_EQ(flags, FREAD);
+    CHECK(ctx == vp);
+    CHECK_EQ(vp->refs, 1);
+    --vp->refs;
+    ++vp->closes;
+    return 0;
+}
+
+int vnode_isreg(vnode_t vp) {return !vp->nonregular;}
+
+int vnode_size(vnode_t vp, off_t *size, vfs_context_t)
+{
+    CHECK_EQ(vp->refs, 1);
+    if (vp->failSize) return EIO;
+    *size = (off_t)vp->size;
+    return 0;
+}
+
+int vn_rdwr(int rw, vnode_t vp, void *dst, int length, off_t offset, int seg, int flags,
+            void *, int *resid, void *)
+{
+    CHECK_EQ(rw, UIO_READ);
+    CHECK_EQ(seg, UIO_SYSSPACE);
+    CHECK_EQ(flags, IO_NOAUTH);
+    CHECK_EQ(vp->refs, 1);
+    if (vp->failRead) return EIO;
+    size_t available = offset >= (off_t)vp->size ? 0 : vp->size - (size_t)offset;
+    size_t n = available < (size_t)length ? available : (size_t)length;
+    if (n) memcpy(dst, vp->data + offset, n);
+    *resid = length - (int)n;
+    return 0;
+}
+
+static void loader_stream(const char *fixture)
+{
+    constexpr unsigned firstPage = 4096, tail = 784;
+    uint8_t elf[firstPage + tail];
+    if (fixture) {
+        FILE *f = fopen(fixture, "rb");
+        CHECK(f);
+        if (!f) return;
+        const size_t got = fread(elf, 1, sizeof elf, f);
+        CHECK_EQ(got, sizeof elf);
+        CHECK_EQ(fgetc(f), EOF);
+        CHECK_EQ(fclose(f), 0);
+        if (got != sizeof elf) return;
+        CHECK(!memcmp(elf, "\x7f" "ELF\x01\x01\x01", 7));
+        CHECK_EQ(pf_get32(elf + 16), 0xa40003); // ET_DYN, EM_HEXAGON
+        const uint32_t phoff = pf_get32(elf + 28);
+        CHECK(phoff <= firstPage - 32);
+        if (phoff > firstPage - 32) return;
+        CHECK_EQ(pf_get32(elf + phoff), 1);
+        CHECK_EQ(pf_get32(elf + phoff + 4), 0);
+        printf("    stream fixture: %zu-byte Hexagon ELF\n", sizeof elf);
+    } else {
+        for (unsigned i = 0; i < sizeof elf; ++i) elf[i] = (uint8_t)(i ^ (i >> 7));
+    }
+    gVnode = {elf, sizeof elf, 0, 0, 0, false, false, false};
+    unsigned streamCloses = 0;
+    const PfFs fs = {
+        &streamCloses,
+        [](void *, const char *path, void **fh, uint64_t *size) {
+            const int rc = pf_vfs_size(path, size);
+            if (!rc) *fh = nullptr; // the file service needs only the path and cursor
+            return rc;
+        },
+        [](void *, void *, uint64_t off, uint8_t *to, uint32_t n) {
+            return pf_vfs_read(kStreamPath, off, to, n);
+        },
+        [](void *ctx, void *) {++*static_cast<unsigned *>(ctx);},
+        memGetenv, nullptr, nullptr
+    };
+    PfServe c;
+    pf_serve_init(&c, &fs, "/npu");
+    ServeView view{};
+    PfCall call{};
+    uint8_t arena[PF_SERVE_BYTES]{}, payload[4096]{};
+    uint8_t *const request = arena + PF_SERVE_IN_BLOB;
+    const uint64_t arenaDsp = pf_dsp_addr(PF_BANK, 0x9d200000);
+    const uint64_t payloadDsp = arenaDsp + sizeof arena;
+    const auto reverse = [&](uint32_t method, std::initializer_list<PfBuf> inputs,
+                             std::initializer_list<uint32_t> outputs, int expected = PF_OK) {
+        uint32_t length = 0;
+        for (const auto &in : inputs)
+            length = blobData(request, blobLen(request, length, in.n), in.p, in.n);
+        for (const uint32_t n : outputs) length = blobOutLen(request, length, n);
+        const uint32_t sc = pf_sc(method, (uint32_t)inputs.size(), (uint32_t)outputs.size());
+        CHECK_S(serve1(&c, PF_LOCAL_STD, sc, length, request, view.shadow, &call), expected);
+        CHECK_EQ(gVnode.refs, 0);
+
+        PfWireArg args[4];
+        pf_next2_prepare(arena, arenaDsp, 0x385, c.result, view.shadow + PF_SERVE_IN_CAPACITY,
+                         c.out_length, args);
+        CHECK_S(pf_wire_build(payload, sizeof payload, payloadDsp, args, 4, PF_NEXT2_SC), 640);
+        CHECK_EQ(pf_get64(payload + 16), arenaDsp + PF_SERVE_OUT_BLOB);
+        CHECK_EQ(pf_get64(payload + 24), c.out_length);
+        CHECK_EQ(pf_get32(arena + 8), c.out_length);
+        return arena + (pf_get64(payload + 16) - arenaDsp);
+    };
+    const auto string = [](const char *str) -> PfBuf {
+        return {reinterpret_cast<const uint8_t *>(str), (uint32_t)strlen(str) + 1};
+    };
+    const PfBuf env = string("ADSP_LIBRARY_PATH"), delim = string(";"),
+                name = string("libcalculator_skel.so"), mode = string("rb");
+    uint8_t in[16];
+    pf_put32(in, env.n);
+    pf_put32(in + 4, delim.n);
+    pf_put32(in + 8, name.n);
+    pf_put32(in + 12, mode.n);
+    const uint8_t *reply = reverse(19, {{in, 16}, env, delim, name, mode}, {4});
+    CHECK_EQ(gVnode.opens, 1);
+    CHECK_EQ(gVnode.closes, 1);
+    const uint32_t fd = pf_get32(reply + 8);
+    CHECK_EQ(fd, PF_SERVE_FD_BASE);
+    pf_put32(in, fd);
+    pf_put32(in + 4, 0);
+    pf_put32(in + 8, 0);
+    reverse(9, {{in, 12}}, {});
+    pf_put32(in + 4, firstPage);
+    reply = reverse(4, {{in, 8}}, {8, firstPage});
+    CHECK_EQ(c.out_length, 4120);
+    CHECK_EQ(pf_get64(payload + 96 + 16), arenaDsp + PF_SERVE_OUT_BLOB);
+    CHECK_EQ(pf_get64(payload + 96 + 24), 8192);
+    CHECK_EQ(pf_get32(reply), 8);
+    CHECK_EQ(pf_get32(reply + 8), firstPage);
+    CHECK_EQ(pf_get32(reply + 12), 0);
+    CHECK_EQ(pf_get32(reply + 16), firstPage);
+    CHECK(!memcmp(reply + 24, elf, firstPage));
+    CHECK_EQ(gVnode.opens, 2);
+    CHECK_EQ(gVnode.closes, 2);
+
+    // The observed mmap restores its starting offset. Then exercise a seek to
+    // the next page and read the remaining bytes through the same listener.
+    pf_put32(in + 4, 0);
+    reverse(9, {{in, 12}}, {});
+    CHECK(c.file[0].used);  // the session may stop making calls here
+    CHECK_EQ(gVnode.refs, 0);
+    pf_put32(in + 4, firstPage);
+    reverse(9, {{in, 12}}, {});
+    pf_put32(in + 4, tail);
+    reply = reverse(4, {{in, 8}}, {8, tail});
+    CHECK_EQ(pf_get32(reply + 8), tail);
+    CHECK_EQ(pf_get32(reply + 12), 0);
+    CHECK(!memcmp(reply + 24, elf + firstPage, tail));
+    CHECK_EQ(gVnode.opens, 3);
+    CHECK_EQ(gVnode.closes, 3);
+    pf_serve_close(&c);
+    CHECK_EQ(streamCloses, 1);
+    CHECK_EQ(gVnode.refs, 0);
+
+    uint64_t size = 0;
+    gVnode.nonregular = true;
+    CHECK_S(pf_vfs_size(kStreamPath, &size), EFTYPE);
+    gVnode.nonregular = false;
+    gVnode.failSize = true;
+    CHECK_S(pf_vfs_size(kStreamPath, &size), EIO);
+    uint8_t bytes[2]{};
+    gVnode.failRead = true;
+    CHECK_S(pf_vfs_read(kStreamPath, 0, bytes, sizeof bytes), EIO);
+    gVnode.failRead = false;
+    CHECK_S(pf_vfs_read(kStreamPath, sizeof elf - 1, bytes, sizeof bytes), EIO);
+    CHECK_S(pf_vfs_read("/npu/missing", 0, bytes, sizeof bytes), ENOENT);
+    CHECK_EQ(gVnode.opens, gVnode.closes);
+    CHECK_EQ(gVnode.refs, 0);
+
+    // NEXT2 must never expose an out-of-range span or carry bytes on errors.
+    PfWireArg args[4];
+    pf_next2_prepare(arena, arenaDsp, 0x385, PF_OK, elf, PF_SERVE_OUT_CAPACITY + 1, args);
+    CHECK_EQ(args[1].length, 0);
+    CHECK_EQ(pf_get32(arena + 4), PF_EBADSIZE);
+    pf_next2_prepare(arena, arenaDsp, 0x385, PF_EFAILED, elf, sizeof elf, args);
+    CHECK_EQ(args[1].length, 0);
+    CHECK_EQ(pf_get32(arena + 4), PF_EFAILED);
 }
 
 static void late_inline_reply(void)
@@ -1163,7 +1370,7 @@ static void shell_sources(void)
     CHECK(!pf_park_retry_pending(park, generation, second));
 }
 
-int main()
+int main(int argc, char **argv)
 {
     gate();
     bank();
@@ -1175,6 +1382,7 @@ int main()
     dma_pool();
     serve();
     rtld_reopen();
+    loader_stream(argc > 1 ? argv[1] : nullptr);
     late_inline_reply();
     shell_sources();
     printf("PianoFastrpc host tests: %u checks, %u failures\n", checks, failures);

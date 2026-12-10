@@ -27,18 +27,20 @@ FRAME='-Wframe-larger-than=384 -Werror'
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcWire.c" -o "$T/Wire.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcPool.c" -o "$T/Pool.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcFiles.c" -o "$T/Files.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -DPF_VFS_HOST_TEST -c "$P/PianoFastrpcVfs.c" -o "$T/Vfs.o"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$S" "$P/tests/fastrpc_host.cpp" \
-  "$T/Plan.o" "$T/Wire.o" "$T/Pool.o" "$T/Files.o" -o "$T/fastrpc_host"
-"$T/fastrpc_host" || { echo "Error: PianoFastrpc host tests failed" >&2; exit 1; }
+  "$T/Plan.o" "$T/Wire.o" "$T/Pool.o" "$T/Files.o" "$T/Vfs.o" -o "$T/fastrpc_host"
+"$T/fastrpc_host" ${PIANO_FASTRPC_CALCULATOR_ELF:+"$PIANO_FASTRPC_CALCULATOR_ELF"} \
+  || { echo "Error: PianoFastrpc host tests failed" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" PianoFastrpc \
   "$P/PianoFastrpc.cpp" "$P/PianoFastrpcUserClient.cpp" "$P/PianoFastrpcPlan.c" "$P/PianoFastrpcWire.c" \
-  "$P/PianoFastrpcPool.c" "$P/PianoFastrpcFiles.c" "$W/FatVolume.c" "$D/tooling/k27/NativeKextGlue.cpp" \
+  "$P/PianoFastrpcPool.c" "$P/PianoFastrpcFiles.c" "$P/PianoFastrpcVfs.c" "$W/FatVolume.c" "$D/tooling/k27/NativeKextGlue.cpp" \
   -I "$P" -I "$W" -I "$C" -I "$S" -I "$I" --obj "${K27_OBJ:-k27-native-obj}" \
   --extra-flag-for "PianoFastrpc*" -Wframe-larger-than=384
 # Compile the shared FAT reader locally. NativeUfs and PianoPower both define its C symbols.
-# Imports are the NativeUfs partition API, PianoPower VFS reads and PianoCdsp GLINK bridge.
+# Imports are the NativeUfs partition API and the PianoCdsp GLINK bridge.
 . "$D/tooling/k27/kext-inputs.sh"
 KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoFastrpc/objects.json" "$KERNEL" \
-  --library-prefix _native_ufs_part_ --library-prefix _piano_fw_ --library-prefix _piano_cdsp_glink_ \
+  --library-prefix _native_ufs_part_ --library-prefix _piano_cdsp_glink_ \
   | cut -c1-160 >&2

@@ -3,6 +3,7 @@
  * The serving loop's shape is the sensors' (SensorsRpc.c): pull with next2, unpack, dispatch, answer, pull again.
  * The apps_std method ids are the QuRT base's (data: 0 fopen, 4 fread, 9 fseek, 15 fputs, 16 getenv, ...). */
 #include "PianoFastrpcFiles.h"
+#include "PianoFastrpcPool.h"
 #include "PianoFastrpcWire.h"
 #include <string.h>
 
@@ -33,8 +34,11 @@ void pf_serve_close(PfServe *c) {
     }
 }
 
-void pf_next2_prepare(uint8_t *arena, uint64_t arena_dsp, uint32_t rctx, int32_t result, uint32_t out_length,
-                      PfWireArg args[4]) {
+void pf_next2_prepare(uint8_t *arena, uint64_t arena_dsp, uint32_t rctx, int32_t result,
+                      const uint8_t *out, uint32_t out_length, PfWireArg args[4]) {
+    if (!result && (out_length > PF_SERVE_OUT_CAPACITY || (out_length && !out))) result = PF_EBADSIZE;
+    if (result) out_length = 0;
+    if (out_length) pf_dma_write(arena + PF_SERVE_OUT_BLOB, out, out_length);
     p32(arena + PF_SERVE_PRIM_IN, rctx);
     p32(arena + PF_SERVE_PRIM_IN + 4, (uint32_t)result);
     p32(arena + PF_SERVE_PRIM_IN + 8, out_length);
@@ -87,11 +91,11 @@ int32_t pf_serve_unpack(PfServe *c, uint32_t sc, uint32_t length, uint8_t *shado
         call->out[i].n = n;
         call->out[i].p = out;
         if (!n) continue;
-        written = (written + 7) & ~7u;
-        if (written > PF_SERVE_OUT_CAPACITY || n > PF_SERVE_OUT_CAPACITY - written) return PF_ENOMEMORY;
-        call->out[i].p = out + written;
-        memset(out + written, 0, n);
-        written += n;
+        const uint32_t aligned = (written + 7) & ~7u;
+        if (aligned > PF_SERVE_OUT_CAPACITY || n > PF_SERVE_OUT_CAPACITY - aligned) return PF_ENOMEMORY;
+        call->out[i].p = out + aligned;
+        memset(out + written, 0, aligned - written + n);
+        written = aligned + n;
     }
     c->out_length = written;
     if (call->method == 31) {                            /* the extended method: the id is in in[0]'s first word */
@@ -258,7 +262,7 @@ static int32_t std_fseek(PfServe *c, const PfCall *k) {
     const int64_t offset = (int32_t)g32(k->in[0].p + 4);
     const uint32_t whence = g32(k->in[0].p + 8);
     const int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)f->position : whence == 2 ? (int64_t)f->size : -1;
-    if (base < 0 || base + offset < 0) return PF_EFAILED;
+    if (base < 0 || offset < -base || (offset > 0 && base > INT64_MAX - offset)) return PF_EFAILED;
     f->position = (uint64_t)(base + offset);
     return PF_OK;
 }

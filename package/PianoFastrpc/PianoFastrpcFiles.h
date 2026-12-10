@@ -10,9 +10,8 @@
 //   0x00010 the primary out block  { u32 rctx; u32 handle; u32 sc; u32 length; } (+ the error text room)
 //   0x00400 the in blob (0xf000)   the DSP's call bytes land here
 //   0x10000 the out blob (0x10000) our answer's bytes
-// Every access goes through the byte helpers on a NORMAL-memory shadow (the sensors' rule: nothing wide loads from
-// the arena window); the call blob is copied into the shadow, served there, and its answer copied back before the
-// next next2 - all done by the kernel shell, not here.
+// Calls are dispatched on a normal-memory shadow. NEXT2 copies the previous answer into the mapped arena;
+// the invoke payload contains only descriptors. The arena receives the next request in a separate buffer.
 #ifndef PIANO_FASTRPC_FILES_H
 #define PIANO_FASTRPC_FILES_H
 #include <stddef.h>
@@ -109,11 +108,11 @@ typedef struct {
 void pf_serve_init(PfServe *c, const PfFs *fs, const char *library_path);
 void pf_serve_close(PfServe *c);
 
-/* The next2 invoke, as data: the sc, the four mapped args over the arena (arena_dsp: the arena's DSP address),
- * the prim-in values before, and what the response left in the prim-out after. */
+/* NEXT2 sends the whole previous reply as mapped in[1]. Qualcomm's method 5 (get_in_bufs2)
+ * retrieves excess incoming request bytes when a listener offers a smaller receive window. */
 #define PF_NEXT2_SC pf_sc(4, 2, 2)   /* (next2, 2 in, 2 out); pf_sc comes from PianoFastrpcPlan.h */
-void pf_next2_prepare(uint8_t *arena, uint64_t arena_dsp, uint32_t rctx, int32_t result, uint32_t out_length,
-                      PfWireArg args[4]);
+void pf_next2_prepare(uint8_t *arena, uint64_t arena_dsp, uint32_t rctx, int32_t result,
+                      const uint8_t *out, uint32_t out_length, PfWireArg args[4]);
 void pf_next2_reply(const uint8_t *arena, uint32_t *rctx, uint32_t *handle, uint32_t *sc, uint32_t *length);
 
 /* Reads the DSP's call out of the in blob into the shadow and lays the call out (the out buffers zeroed in the
