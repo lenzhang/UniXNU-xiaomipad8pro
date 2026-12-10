@@ -207,7 +207,8 @@ for n in $NAMES; do
   R=$RESET P=
   env PIANO_FAST_BOOT=1 PIANO_MENU_TIMEOUT=0 PIANO_RESET_AFTER="$R" PIANO_DENY_EXEC="$DENY" PIANO_EXTRA_ARGS="$PROFILE $A" \
     ${P:+PIANO_DATA_PERSIST=$P} python3 tooling/bootimg/build-ram-images.py "${COMMON[@]}" --out "out/ram-$n$SUFFIX" | tail -1
-  python3 tooling/bootimg/verify-ram-images.py "out/ram-$n$SUFFIX/build-A-bundled.json" | tail -1
+  python3 tooling/bootimg/verify-ram-images.py "out/ram-$n$SUFFIX/build-A-bundled.json" \
+    --desktop-stage "$(dirname "$SEED")" | tail -1
 done
 COMMON=(--fd "$FD" --fd-name A-bundled --kc "$KC" --trust "$TRUST_IN" --seed "$SEED_IN" --adt "$ADT_BASE" --utc "$(date +%s)")
 PIANO_FAST_BOOT=1 PIANO_RESET_AFTER=1 PIANO_DATA_PERSIST=0 python3 tooling/bootimg/build-ram-images.py "${COMMON[@]}" \

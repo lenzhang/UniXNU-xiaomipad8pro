@@ -1718,6 +1718,35 @@ def seed_tests(tmp):
     check(code == 0 and onoff.get('helper') is True and onoff.get('tool') is False, '--on/--off override the profile for one build')
 
 
+def derived_desktop_seed_tests(tmp, trust):
+    seed = make_seed(tmp / 'input')
+    staged = tmp / 'desktop'
+    code, output = stage_run('--desktop-apps', '--seed', seed, '--trust', trust, '--out', staged)
+    check(code == 0, 'desktop seed stages all mandatory bundles' + ('' if code == 0 else ':\n' + output[-1500:]))
+    if code:
+        return
+    original = json.loads((staged / 'userland.json').read_text())
+    agent = next(f for f in original['files'] if '/PianoMonitor.app/Contents/Library/LaunchAgents/' in f['dest'])
+    payload = write(tmp / 'fixture', 'derived desktop seed fixture\n')
+    command = [sys.executable, str(D / 'tooling/k27/stage-boot-run.py'), '--seed', str(staged / 'scratch-data.img'),
+               '--trust', str(staged / 'kernel.macho.trustcache')]
+    derived = tmp / 'derived'
+    result = sh([*command, '--out', str(derived), '--file', f'{payload}:private/var/fixture'],
+                capture_output=True, text=True)
+    if result.returncode == 0:
+        packed = derived / 'scratch-data.img'
+        receipt = stage.common.desktop_seed_stage(packed, stage.common.sha(packed))
+    else:
+        receipt = None
+    check(receipt is not None and receipt['manifest_sha256'] == original['desktop_manifest_sha256'],
+          'derived desktop seed carries a receipt for its own packed bytes')
+    edited = tmp / 'edited'
+    result = sh([*command, '--out', str(edited), '--file', f'{payload}:{original["staging"]}/{agent["staged"]}'],
+                capture_output=True, text=True)
+    check(result.returncode != 0 and 'staged file differs from manifest SHA-256' in result.stderr and
+          not (edited / 'scratch-data.img').exists(), 'derived seed refuses an altered embedded LaunchAgent')
+
+
 def live_tests(tmp):
     print('7. live update bundle')
     manifest = test_manifest(tmp / 'l')
@@ -1829,6 +1858,7 @@ def live_tests(tmp):
               'the still picture in /usr/local/share/piano/wallpaper')
         code, out = rig.run('--check')
         check(code == 0, 'and --check passes on it')
+        derived_desktop_seed_tests(tmp / 'real/seed', installed)
         # The owner's Data: the base's Metal plugin in place; the real layer with --gpu-bundle over it, then the empty layer
         # (configs/userland-none.toml) takes it all out again (docs/persistent-boot.md section 11.6, the layer's rollback).
         b = tmp / 'real/T.bundle'

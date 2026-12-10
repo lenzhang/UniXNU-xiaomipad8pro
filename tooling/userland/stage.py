@@ -1406,7 +1406,7 @@ def check_camera_seed_directories(mount, apps):
             raise SystemExit(f'{directory.relative_to(mount)}: expected root:wheel camera directory with mode {expected}')
 
 
-def seed_ownership(raw, mount, *, camera, bootstrap):
+def seed_ownership(raw, mount, *, camera, bootstrap, bootstrap_dirs=()):
     """Reopen only the temporary seed with ownership enabled; persist real root IDs.
 
     A noowners mount stores new files as uid 99. sysextd checks its staging
@@ -1424,12 +1424,17 @@ def seed_ownership(raw, mount, *, camera, bootstrap):
             job = mount / bootstrap
             if not stat.S_ISREG(job.lstat().st_mode) or not job.parent.resolve().is_relative_to(mount.resolve()):
                 raise SystemExit('desktop seed bootstrap: unsafe LaunchDaemon path')
-            if sh(['sudo', '-n', 'chown', '-h', '0:0', str(job)], timeout=60).returncode:
+            directories = [mount / name for name in bootstrap_dirs]
+            if sh(['sudo', '-n', 'chown', '-h', '0:0', *map(str, [job, *directories])], timeout=60).returncode:
                 raise SystemExit('Noninteractive sudo is required to install the root:wheel Piano userland '
                                  'bootstrap on the copied seed')
             st = job.lstat()
             if not stat.S_ISREG(st.st_mode) or (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (0, 0, 0o644):
                 raise SystemExit('desktop seed bootstrap must be a root:wheel LaunchDaemon with mode 0644')
+            for directory in directories:
+                st = directory.lstat()
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+                    raise SystemExit('desktop seed bootstrap directory must be owned by root and writable only by root')
         if camera:
             paths = [mount / p for p in ('Library/SystemExtensions', 'Applications/PianoCamera.app',
                                          'Applications/PianoCameraCapture.app')]
@@ -1463,13 +1468,19 @@ def seed_boot_job(mount, legacy, command, settime, *, desktop, record):
         previous = plistlib.loads(job.read_bytes())
         if previous.get('Label') != job.stem:
             raise SystemExit('desktop seed bootstrap: existing LaunchDaemon has a different label')
-    job.parent.mkdir(parents=True, exist_ok=True)
+    directories = []
+    for directory in (job.parent.parent, job.parent):
+        if not directory.exists():
+            directory.mkdir()
+            directory.chmod(0o755)
+            directories.append(directory.relative_to(mount).as_posix())
     data = plistlib.dumps({'Label': job.stem, 'ProgramArguments': ['/bin/sh', '-c', command], 'RunAtLoad': True})
     with job.open('wb') as handle:
         handle.write(data)
         os.fchmod(handle.fileno(), 0o644)
     sh(['xattr', '-c', str(job)], timeout=60, check=False)
     record['bootstrap_ownership'] = SEED_BOOTSTRAP
+    record['bootstrap_directories'] = directories
     return command, True
 
 
@@ -1586,7 +1597,8 @@ def mounted_seed(seed, out, result):
             if not detached:   # the refusal above, or a detach that failed: force the image off so nothing is left attached
                 sh(['hdiutil', 'detach', '-force', '/dev/' + whole], timeout=120, check=False, stdout=subprocess.DEVNULL)
         if result.get('camera_ownership') or result.get('bootstrap_ownership'):
-            seed_ownership(raw, mount, camera=result.get('camera_ownership'), bootstrap=result.get('bootstrap_ownership'))
+            seed_ownership(raw, mount, camera=result.get('camera_ownership'), bootstrap=result.get('bootstrap_ownership'),
+                           bootstrap_dirs=result.get('bootstrap_directories', ()))
         if compact:
             result['zero_sparsified_bytes'] = sparsify_zero_ranges(raw)
         packed = out / 'scratch-data.img.new'

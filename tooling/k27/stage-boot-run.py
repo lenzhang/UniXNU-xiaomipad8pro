@@ -6,8 +6,8 @@ changed: no bundle is copied again and the trust cache is copied byte for byte. 
     stage-boot-run.py --out DIR [--seed SEED] [--trust TRUST] [--file SOURCE:DEST]... [--boot-run COMMAND]... [--disable-job LABEL]...
 
 --file SOURCE:DEST   a file of this Mac to DEST on the Data volume (relative to its root), mode 644 (stage-soft-metal.py's --file).
---boot-run COMMAND   appended to the seed's one boot job (Library/LaunchDaemons/org.droidvm.run.0.plist, which runs settime.sh),
-                     after what it runs already; refused when the job already ends in a loop that never returns (--log-errors).
+--boot-run COMMAND   appended to the seed's legacy boot job or Piano userland bootstrap, after its existing commands.
+                     Refused when the job already ends in a loop that never returns (--log-errors).
 --disable-job LABEL  LABEL => true in launchd's override database of the volume (private/var/db/com.apple.xpc.launchd/disabled.plist,
                      the file the seed already has, edited in place in its own format): launchd never loads that job, so it
                      neither runs nor answers its Mach services (clients get an invalid connection at once). The VM-era
@@ -36,6 +36,9 @@ import tempfile
 from pathlib import Path
 
 D = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(D / 'tooling/persist'))
+import common
+
 spec = importlib.util.spec_from_file_location('stage_soft_metal', D / 'tooling/k27/stage-soft-metal.py')
 ssm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ssm)
@@ -48,13 +51,15 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def append_boot_commands(job, commands):
+def append_boot_commands(job, commands, *, bootstrap=False):
     """The boot job's script with COMMANDS after what it runs (the file rewritten in place: same inode, same owner)."""
     if not job.is_file():
         raise SystemExit(f'{job}: the seed has no boot job; a new plist would not be root\'s and launchd would refuse it')
     record = plistlib.loads(job.read_bytes())
     arguments = record.get('ProgramArguments', [])
-    if len(arguments) != 3 or arguments[0] != '/bin/sh' or ssm.SETTIME not in arguments[2]:
+    if len(arguments) != 3 or arguments[:2] != ['/bin/sh', '-c'] or (
+            bootstrap and (record.get('Label') != job.stem or not record.get('RunAtLoad'))) or (
+            not bootstrap and ssm.SETTIME not in arguments[2]):
         raise SystemExit(f'{job}: not the expected boot job ({arguments}); check it by hand')
     if 'while :' in arguments[2]:
         raise SystemExit(f'{job}: its script ends in a loop that never returns ({arguments[2][:120]}...): a command after it never runs')
@@ -117,6 +122,8 @@ def main():
     shutil.copyfile(a.trust, trust)
     record = {'inputs': {'seed': str(a.seed), 'seed_sha256': sha(a.seed), 'trust': str(a.trust), 'trust_sha256': sha(a.trust)},
               'files': [], 'boot_job': None, 'disabled': None}
+    desktop = common.desktop_seed_stage(a.seed, record['inputs']['seed_sha256'])
+    desktop_record = json.loads(a.seed.with_name('userland.json').read_text()) if desktop else None
     logical, extents = packed_ramdisk.regions(a.seed.read_bytes())
     with tempfile.TemporaryDirectory(prefix='seed-', dir=str(a.out)) as scratch:
         raw = Path(scratch) / 'seed.raw'
@@ -145,11 +152,21 @@ def main():
                 record['files'].append({'dest': '/' + dest, 'source': str(source), 'sha256': sha(source)})
                 print(f'{volume}: /{dest} <- {source} ({target.stat().st_size} bytes)')
             if a.boot_run:
-                record['boot_job'] = append_boot_commands(mount / ssm.BOOT_JOB, a.boot_run)
-                print(f'/{ssm.BOOT_JOB} runs: {record["boot_job"]}')
+                bootstrap = desktop_record.get('seed_bootstrap') if desktop_record else None
+                job = mount / (bootstrap or ssm.BOOT_JOB)
+                if job.is_symlink() or job.parent.resolve() != mount.resolve() / 'Library/LaunchDaemons':
+                    raise SystemExit('seed boot job: unsafe LaunchDaemons path')
+                record['boot_job'] = append_boot_commands(job, a.boot_run, bootstrap=bool(bootstrap))
+                print(f'/{job.relative_to(mount)} runs: {record["boot_job"]}')
             if a.disable_job:
                 record['disabled'] = disable_jobs(mount / OVERRIDES, a.disable_job)
                 print(f'/{OVERRIDES}: disabled {", ".join(record["disabled"])}')
+            if desktop:
+                staged = (mount / desktop_record['staging'].lstrip('/')).resolve()
+                if not staged.is_relative_to(mount.resolve()):
+                    raise SystemExit(f'{staged}: desktop stage is outside the copied seed')
+                common.desktop_stage_receipt(staged, trust, a.out, manifest_sha=desktop['manifest_sha256'])
+                shutil.copytree(staged, a.out / 'staging', symlinks=True, dirs_exist_ok=True)
         finally:
             subprocess.run(['hdiutil', 'detach', '/dev/' + whole], check=True, stdout=subprocess.DEVNULL, timeout=120)
         seed = a.out / 'scratch-data.img'
@@ -157,6 +174,14 @@ def main():
         meta = packed_ramdisk.pack(raw, seed)
     record['output'] = {'seed_sha256': sha(seed), 'identity': meta['sha256'], 'trust_sha256': sha(trust)}
     (a.out / 'stage.json').write_text(json.dumps(record, indent=1) + '\n')
+    if desktop_record:
+        desktop_record['outputs']['seed'] = {'path': str(seed), 'file_sha256': record['output']['seed_sha256'],
+                                             'identity_sha256': meta['sha256'], 'logical_bytes': meta['bytes'],
+                                             'bytes': meta['encoded_bytes']}
+        desktop_record['outputs']['trust'] = {'path': str(trust), 'sha256': record['output']['trust_sha256']}
+        if record['boot_job']:
+            desktop_record['boot_command'] = record['boot_job']
+        (a.out / 'userland.json').write_text(json.dumps(desktop_record, indent=1) + '\n')
     print(f'{seed}: {meta["encoded_bytes"]} bytes packed, identity {meta["sha256"][:16]} '
           f'(input {packed_ramdisk.inspect(a.seed)[0]["sha256"][:16]}); trust cache unchanged')
 
