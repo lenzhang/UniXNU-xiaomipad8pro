@@ -5,6 +5,10 @@
 // send/queue buffers,1/2 UUID register/deregister,3 copied vtpv message plus up
 // to5 IOSurface IDs,4 queue-drained; notification type0. Replies are enqueued
 // asynchronously; no guest-dependent wait is allowed inside selector3.
+// The kernel API surface. The host test (tests/vt_contract_host.cpp) defines
+// PIANO_VIDEO_VT_PARAVIRT_HOST_TEST and includes tests/vt_cancel_kernel_shim.h first, exactly as
+// the VTHost translation unit is built with its own guard.
+#ifndef PIANO_VIDEO_VT_PARAVIRT_HOST_TEST
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -20,6 +24,8 @@
 #include <sys/ubc.h>
 #include <sys/vnode.h>
 #include <kern/task.h>
+#include <kern/clock.h>   // clock_get_uptime/absolutetime_to_nanoseconds: the refused-note 60 s window
+#endif
 #include "PianoVideoVTContract.h"
 #include "PianoVideoVTEncodeWire.h"
 
@@ -48,6 +54,46 @@ constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting
 constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
 constexpr unsigned MaxSurfaces = contract::kMaxSidebandSurfaces;
 constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
+
+// Row 66 R1 (the wallpaper that yielded to a player): a parked/lease-pending session keeps asking
+// and the transport keeps refusing it, which used to cost one full line per refused message. The
+// first refusal of a pid keeps today's line; after that at most one summary line per pid every
+// 60 s carries the pid and the refusals since the previous line behind the same leading words, so
+// a grep still finds the family. Unconditional: no boot argument and no sysctl. A fixed table,
+// nothing allocated in this path; the round-robin next pointer reuses the oldest entry when all
+// are claimed. Relaxed atomics like the arena counters: two user clients of one pid can race here,
+// at worst a torn count on a diagnostic.
+constexpr unsigned RefusedNoteEntries = 16;
+constexpr uint64_t RefusedNoteWindowNs = 60ull * 1000 * 1000 * 1000;
+enum RefusedNoteKind { RefusedNoteQuiet, RefusedNoteFirst, RefusedNoteSummary };
+struct RefusedNote { uint32_t pid; uint32_t count; uint64_t lastNs; };
+RefusedNote refusedNotes[RefusedNoteEntries];
+unsigned refusedNoteNext;
+RefusedNoteKind refusedNote(int pid, uint32_t *since) {
+    uint64_t now = 0, nowNs = 0;
+    clock_get_uptime(&now);
+    absolutetime_to_nanoseconds(now, &nowNs);
+    RefusedNote *entry = nullptr, *unused = nullptr;
+    for (unsigned i = 0; i < RefusedNoteEntries; ++i) {
+        const uint32_t known = __atomic_load_n(&refusedNotes[i].pid, __ATOMIC_ACQUIRE);
+        if (known && known == uint32_t(pid)) { entry = refusedNotes + i; break; }
+        if (!known && !unused) unused = refusedNotes + i;
+    }
+    if (!entry) {   // this pid's first refusal of the boot, or the table reclaimed its oldest slot
+        entry = unused ? unused : refusedNotes + (refusedNoteNext++ % RefusedNoteEntries);
+        __atomic_store_n(&entry->pid, uint32_t(pid), __ATOMIC_RELEASE);
+        __atomic_store_n(&entry->count, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&entry->lastNs, nowNs, __ATOMIC_RELAXED);
+        return RefusedNoteFirst;
+    }
+    if (nowNs - __atomic_load_n(&entry->lastNs, __ATOMIC_RELAXED) < RefusedNoteWindowNs) {
+        __atomic_fetch_add(&entry->count, 1, __ATOMIC_RELAXED);
+        return RefusedNoteQuiet;
+    }
+    *since = __atomic_exchange_n(&entry->count, 0, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&entry->lastNs, nowNs, __ATOMIC_RELAXED);
+    return RefusedNoteSummary;
+}
 
 uint32_t big32(const uint8_t *p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
 uint64_t big64(const uint8_t *p) { return uint64_t(big32(p)) << 32 | big32(p + 4); }
@@ -314,7 +360,14 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
         return kIOReturnBadArgument;
     }
     const uint32_t seq = droidvm_vtpv_messages;
-    if (trace) {
+    droidvm_vtpv_messages = seq + 1;
+    const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, surfaceCount) : -1;
+    // Row 66 R1: the refused-message note and its trace snapshot. A refused message snapshots only
+    // on this pid's first refusal and on each summary line, never per message; an accepted message
+    // keeps its per-message snapshot under the frame log, as before.
+    uint32_t since = 0;
+    const RefusedNoteKind note = rc ? refusedNote(ownerPid, &since) : RefusedNoteQuiet;
+    if (rc ? note != RefusedNoteQuiet : trace) {
         droidvm_vtpv_record &r = droidvm_vtpv_log[seq % LogEntries];
         r.seq = seq;
         r.pid = uint32_t(ownerPid);
@@ -329,11 +382,13 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
         memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
         captureMessage(bytes, uint32_t(length), 0);
     }
-    droidvm_vtpv_messages = seq + 1;
     if (trace)
         IOLog("PianoVideo: vt message %c%c%c%c received count %u\n", char(checked.type >> 24), char(checked.type >> 16), char(checked.type >> 8), char(checked.type), droidvm_vtpv_messages);
-    const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, surfaceCount) : -1;
-    if (rc || trace)
+    if (note == RefusedNoteFirst)
+        IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
+    else if (note == RefusedNoteSummary)
+        IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision host-transport-rejected status %d summary pid %d refusals %u\n",checked.request,checked.flags,rc,ownerPid,since);
+    else if (trace)
         IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
     IOFree(bytes, length);
     *status = uint64_t(int64_t(rc));
