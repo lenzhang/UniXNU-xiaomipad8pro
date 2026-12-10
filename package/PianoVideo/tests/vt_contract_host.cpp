@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Leo Zhang.
 // c++ -std=c++20 -O2 -Wall -Wextra -Werror -I ../vt vt_contract_host.cpp -o /tmp/vt_contract_host && /tmp/vt_contract_host
 #include "PianoVideoVTContract.h"
+#include "PianoVideoVTClient.h"
 #include "HEVCFixture.h"
 #include "VTFrameFixture.h"
 using namespace vtfixture;
@@ -864,7 +865,33 @@ static void refusedNoteTests() {
   }
 }
 
+static bool kernelGrantListNames(const char *name) {
+  if (!name) return false;
+  const size_t nameLength = strlen(name);
+  const char *member = vtclient::GrantList;
+  while (*member) {
+    const char *comma = strchr(member, ',');
+    const size_t memberLength = comma ? size_t(comma - member) : strlen(member);
+    if (memberLength == nameLength && !memcmp(name, member, nameLength)) return true;
+    if (!comma) break;
+    member = comma + 1;
+  }
+  return false;
+}
+static void grantListTests() {
+  using namespace vtclient;
+  CHECK(!strcmp(GrantList,"com.apple.WebKit,Google Chrome He"));
+  CHECK(sizeof GrantName == 17 && sizeof ChromeGrantName == 17); // 16 characters plus NUL, MAXCOMLEN's limit
+  for (const char *name : {"com.apple.WebKit", "Google Chrome He"}) CHECK(kernelGrantListNames(name));
+  for (const char *name : {"", "com.apple.WebKi", "com.apple.WebKitX", "com.apple.WebKit.GPU",
+                           "Google Chrome H", "Google Chrome Hex", "Google Chrome Helper", "Google Chrome Helper (GPU)",
+                           "XGoogle Chrome He", "Google Chrome He ", "com.apple.WebKit,Google Chrome He", "VTDecoderXPCService"})
+    CHECK(!kernelGrantListNames(name));
+  CHECK(!kernelGrantListNames(nullptr));
+}
+
 int main() {
+  grantListTests();
   refusedNoteTests();
   streamTests();hevcContractTests();hevcConfigSeiTests();capabilitiesTests(false);capabilitiesTests(true);
   hevcLevel61Tests();capabilitiesTests(false,true);capabilitiesTests(true,true);

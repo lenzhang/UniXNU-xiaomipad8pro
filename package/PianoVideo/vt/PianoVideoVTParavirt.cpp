@@ -178,8 +178,9 @@ static void captureMessage(const uint8_t *bytes, uint32_t length, uint32_t direc
     IOLockUnlock(captureLock);
 }
 
-// The PV service publishes one WebKit family name. initWithTask authenticates
-// its GPU process before allocating any transport resources.
+// The PV service publishes the exact 16-character kernel names of the WebKit
+// and Chrome GPU helpers. initWithTask retains the WebKit credential check and
+// Chrome's existing signing/team/executable attribution.
 static bool pianoVtGrant() {
     static int grant = -1;
     // default ON since y12i (Safari hardware decode qualified: v131y12i-qual1/qual3); piano-video-vt-grant=0 turns it off
@@ -197,9 +198,9 @@ public:
         // registry records exactly what this service implements; IOUserClientClass is consumed by IOServiceOpen.
         setProperty("piano-video-vt-guest-gate", "IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0)");
         if (pianoVtGrant()) {
-            setProperty("NativeSandboxGrantProcess", vtclient::GrantName);
-            IOLog("PianoVideoVT G1: sandbox grant %s (16-char kernel match), admitted only with %s\n", vtclient::GrantName,
-                  vtclient::GpuEntitlement);
+            setProperty("NativeSandboxGrantProcess", vtclient::GrantList);
+            IOLog("PianoVideoVT G1: sandbox grant %s (exact 16-char kernel names; WebKit GPU entitlement still required)\n",
+                  vtclient::GrantList);
         }
         IOLog("PianoVideo: vt guest property published: gate=IOServiceMatching(AppleVideoToolboxParavirtualizationDriver)+IOServiceOpen(type=0), kern.hv_vmm_present untouched\n");
         // Synchronously: a process that writes kern.piano_video_vt finds the service as soon as the write returns.

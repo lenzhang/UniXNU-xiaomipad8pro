@@ -5,10 +5,13 @@
 namespace pianovideo { namespace vtclient {
 enum class Kind { WebKitGpu, ChromeGpu, VtXpc, Other };
 constexpr char GrantName[] = "com.apple.WebKit";
+constexpr char ChromeGrantName[] = "Google Chrome He";
+constexpr char GrantList[] = "com.apple.WebKit,Google Chrome He";
 constexpr char GpuEntitlement[] = "com.apple.rootless.storage.WebKitGPUSandbox";
 
-// 0090 compares whole list members to a 16-character kernel name. Only WebKit
-// supplies a GPU-specific credential for the second check in initWithTask.
+// 0090 compares whole GrantList members to a 16-character kernel name. GrantName
+// remains the WebKit family prefix for initWithTask's credential check. Chrome's
+// signing identifier, team and executable supply attribution, not a second gate.
 inline bool grantName(const char *name) {
   return name && !strncmp(name, GrantName, sizeof GrantName - 1);
 }
