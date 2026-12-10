@@ -3,8 +3,10 @@
 """Check the shipped diffs and the A830 wire ABI using only the checkout and a host C++ compiler."""
 
 import json
+import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -229,10 +231,10 @@ class TurnipContracts(unittest.TestCase):
         names = re.findall(r"\b\d{4}-[\w-]+\.patch\b", provenance)
         # Staged series: Mesa is 0001-0019 plus 0021-0028 -- the builder keeps 0020 (the CB
         # continuation) out of the lineage and counts 27 patches before applying. The frontend
-        # series runs 0001-0024; the plugin keeps its single qualified 0012.
+        # series runs 0001-0025; the plugin keeps its single qualified 0012.
         for series, expected in (
             ("mesa", list(range(1, 20)) + list(range(21, 29))),
-            ("frontend", list(range(1, 25))),
+            ("frontend", list(range(1, 26))),
             ("plugin", [12]),
             ("frontend/runtime", [1]),
         ):
@@ -719,6 +721,82 @@ int main() {{
                 if producer == 12:
                     self.assertIn("out[13] = 1;", darwin)
                     self.assertEqual(re.findall(r"\bbc\[(\d+)\]", frontend), ["14", *map(str, range(14))])
+
+
+class DeviceExecutionWidth(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "requires the macOS Objective-C runtime")
+    def test_frontend_selectors(self):
+        lineage = NAM / "source/build/c179-frontend-inputs"
+        public_patches = HERE / "frontend"
+        lineage_patches = lineage / "piano/tooling/metal/turnip-a830/frontend"
+        suffix = "-frontend-device-execution-width.patch"
+        self.assertEqual((public_patches / ("0025" + suffix)).read_bytes(),
+                         (lineage_patches / ("0158" + suffix)).read_bytes())
+        selectors = ("maxThreadExecutionWidth", "maxTotalThreadExecutionWidth")
+        env = {key: value for key, value in os.environ.items() if key != "NMB_FRAME_ROWS"}
+        for base, patches in ((HERE.parent / "c179/adapter", public_patches), (lineage / "AdrenoMetal", lineage_patches)):
+            with self.subTest(base=base), tempfile.TemporaryDirectory(prefix="turnip-width-") as directory:
+                work = Path(directory)
+                frontend = work / "frontend.mm"
+                subprocess.run([sys.executable, "-B", patches / "piano-frontend-patch.py",
+                                base / "NativeBridgeMetalFrontend.mm", frontend], env=env, check=True, capture_output=True)
+                for patch in sorted(patches.glob("*.patch")):
+                    with patch.open("rb") as source:
+                        subprocess.run(["/usr/bin/patch", "-f", "-s", "-F", "0", "-V", "never", "-r", "/dev/null", frontend],
+                                       stdin=source, env={**env, "LC_ALL": "C"}, check=True)
+                source = frontend.read_text()
+                _, _, methods = source.partition("@implementation NBDeviceMethods\n")
+                methods = methods.partition("\n@end")[0]
+                answers = []
+                for selector in selectors:
+                    lookup = re.search(rf"^(- \([^\n]+?\){selector}\s*\{{[^\n]+\}})$", methods, re.MULTILINE)
+                    self.assertIsNotNone(lookup, f"{base.name} is missing {selector}")
+                    answers.append(lookup[1])
+                # Exercise the real method-copy loop on a disposable NSObject
+                # subclass. The unrelated lineage option gates are both off.
+                start = source.index('Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice"')
+                copy_methods = source[start:source.index("free(methods);", start) + len("free(methods);")]
+                probe = work / "probe.mm"
+                probe.write_text(f"""
+#import <Foundation/Foundation.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#include <cassert>
+#include <cstring>
+@interface NBDeviceMethods : NSObject
+@end
+@implementation NBDeviceMethods
+{chr(10).join(answers)}
+@end
+[[maybe_unused]] static constexpr struct {{ bool glCoreIR, libraryDescriptor; }} options{{false, false}};
+[[maybe_unused]] static const auto &namRuntimeOptions() {{ return options; }}
+static id openProbe() {{
+    Class base = [NSObject class];
+    {copy_methods}
+    objc_registerClassPair(cls);
+    return [cls new];
+}}
+int main() {{
+    @autoreleasepool {{
+        id device = openProbe();
+        assert(device);
+        const char *names[] = {{"{selectors[0]}", "{selectors[1]}"}};
+        for (const char *name : names) {{
+            SEL selector = sel_registerName(name);
+            assert([device respondsToSelector:selector]);
+            Method method = class_getInstanceMethod(object_getClass(device), selector);
+            char type[16];
+            method_getReturnType(method, type, sizeof type);
+            assert(!strcmp(type, @encode(NSUInteger)));
+            assert(((NSUInteger (*)(id, SEL))objc_msgSend)(device, selector) == 64);
+        }}
+    }}
+}}
+""")
+                executable = work / "probe"
+                subprocess.run(["xcrun", "clang++", "-std=c++17", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+                                "-Wno-undeclared-selector", probe, "-framework", "Foundation", "-o", executable], check=True)
+                subprocess.run([executable], check=True)
 
 
 if __name__ == "__main__":
