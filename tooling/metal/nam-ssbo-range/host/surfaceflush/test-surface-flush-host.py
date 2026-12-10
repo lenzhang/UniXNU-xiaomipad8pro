@@ -12,15 +12,15 @@ the property on it, macOS 27 stages no IOAcceleratorES, and its AGXAccelerator p
 that (class, name, the setProperty call), so a kernel that moves the answer fails here.
 
 Checked, each in a process of its own (the decision is taken once per process):
-  * at NativeAdrenoCoherentImports 1, 2 and 3 the new block resolves and flushes nothing at a commit or a completion, while the
+  * at NativeAdrenoCoherentImports 2 and 3 the new block resolves and flushes nothing at a commit or a completion, while the
     previous block, over the same four textures, resolves six times and flushes two sorted ranges a phase (the fail-before proof);
-  * level 0, no service, no property, a property that is a string and the number -1 keep the maintenance, counted as the previous
+  * levels 0 and 1, no service, no property, a property that is a string and the number -1 keep the calls, counted as the previous
     block's; the property value the registry answers is released as many times as it is made, and the service handle once per ask;
   * PIANO_METAL_SURFACE_FLUSH=1 or 0 forces it on or off without asking the registry; another value, the empty one too, is left to
     the registry;
   * the diagnostic file turns it off before the registry is asked, and the switch comes before the file;
   * eight threads asking at once get one answer from one ask; an empty set resolves nothing and asks nothing;
-  * two mutants of the block are caught (the threshold at 2; no service answering 1) and a third (the level asked at every flush,
+  * two mutants of the block are caught (the threshold at 1; no service answering 2) and a third (the level asked at every flush,
     not once);
   * both whole patched frontends compile for arm64e-apple-macos14.0 with the production flags.
 """
@@ -67,7 +67,7 @@ KERNEL_SAYS = ("class NativeAdrenoGpuPublished : public IOService {", 'service->
 # set), whether the surfaces are maintained, how often the registry is asked and the property read. The default registry is a service
 # whose property is the number 1.
 CASES = (
-    ("level 1", {"LEVEL": "1"}, None, False, 1, 1),
+    ("level 1", {"LEVEL": "1"}, None, True, 1, 1),
     ("level 2", {"LEVEL": "2"}, None, False, 1, 1),
     ("level 3, above the kernel's ceiling", {"LEVEL": "3"}, None, False, 1, 1),
     ("level 0", {"LEVEL": "0"}, None, True, 1, 1),
@@ -75,21 +75,21 @@ CASES = (
     ("no property", {"KIND": "2"}, None, True, 1, 1),            # KIND 2: the service has no such property
     ("a property that is a string", {"KIND": "1"}, None, True, 1, 1),   # KIND 1: a CFString
     ("the number -1", {"LEVEL": "-1"}, None, True, 1, 1),
-    (SWITCH + "=1 at level 1", {"LEVEL": "1"}, "1", True, 0, 0),
+    (SWITCH + "=1 at level 2", {"LEVEL": "2"}, "1", True, 0, 0),
     (SWITCH + "=0 with no service", {"SERVICE": "0"}, "0", False, 0, 0),
-    (SWITCH + "=maybe at level 1", {"LEVEL": "1"}, "maybe", False, 1, 1),
+    (SWITCH + "=maybe at level 2", {"LEVEL": "2"}, "maybe", False, 1, 1),
     (SWITCH + "=maybe at level 0", {"LEVEL": "0"}, "maybe", True, 1, 1),
-    (SWITCH + " empty at level 1", {"LEVEL": "1"}, "", False, 1, 1),
+    (SWITCH + " empty at level 2", {"LEVEL": "2"}, "", False, 1, 1),
     (SWITCH + " empty at level 0", {"LEVEL": "0"}, "", True, 1, 1),
     ("the diagnostic file at level 1", {"LEVEL": "1", "FILE": "1"}, None, False, 0, 0),
     ("the diagnostic file and " + SWITCH + "=1", {"LEVEL": "1", "FILE": "1"}, "1", True, 0, 0),
 )
-THREADS = (("threads at level 1", {"LEVEL": "1"}, False, 1, 1), ("threads at level 0", {"LEVEL": "0"}, True, 1, 1))
+THREADS = (("threads at level 2", {"LEVEL": "2"}, False, 1, 1), ("threads at level 1", {"LEVEL": "1"}, True, 1, 1))
 EMPTY = ("level 0, an empty set", {"LEVEL": "0"})
 # what is replaced, by what, and the case that must then fail
 MUTANTS = (
-    ("the threshold at 2", "if(level>=1){", "if(level>=2){", CASES[0]),
-    ("no service answering 1", "if(!gpu)return -1;", "if(!gpu)return 1;", CASES[4]),
+    ("the threshold at 1", "if(level>=2){", "if(level>=1){", CASES[0]),
+    ("no service answering 2", "if(!gpu)return -1;", "if(!gpu)return 2;", CASES[4]),
     ("the level asked at every flush", "static const bool flush=[]{", "const bool flush=[]{", CASES[0]),
 )
 
@@ -167,7 +167,7 @@ def part_a(work):
     for name in TREES:
         after = patched_frontend(work, name, True).read_text()
         before = patched_frontend(work, name, False).read_text()
-        # The new comment names the iOS macro; no code may use it any more.
+        # The former deployment-target guard is absent in both patched frontends.
         code = [line for line in lines_with(after, "__IPHONE_OS_VERSION_MIN_REQUIRED") if not line.lstrip().startswith("//")]
         check("kSurfaceFlush" not in after and OLD_GUARD not in after and not code,
               f"the {name} series still carries the iOS-only guard")
@@ -446,7 +446,7 @@ def part_b(work, arch, blocks, diagnostic):
 
 
 def part_c(work, arch, blocks, diagnostic):
-    """Two mutants of the block, each in a translation unit of its own: each must fail its case."""
+    """Compile each policy mutant and check that its targeted case fails."""
     for index, (name, old, new, case) in enumerate(MUTANTS):
         check(blocks[0].count(old) == 1, f"the block does not contain exactly once: {old}")
         unit, executable = work / f"mutant{index}.mm", work / f"mutant{index}"

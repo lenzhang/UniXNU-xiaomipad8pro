@@ -175,10 +175,10 @@ Frontend (MIT): UniXNU-turnip drivers/AdrenoMetal (NativeMetal fb063de per the V
   clients' images alone (MPS, MPSGraph, CoreML/Espresso, MetalFX, Vision, matched by framework directory), with the
   six SPI answers in family_host (test-family-host.sh).
   0023-frontend-unified-memory-working-set.patch (MIT): recommends the device-open hw.memsize less the current wired pages.
-  0024-frontend-surface-flush-coherence.patch (2026-12-11, MIT as the file): the surface cache maintenance follows the kernel's
-  NativeAdrenoCoherentImports answer, asked once per process at the first commit or completion that uses a surface (of the published
-  NativeAdrenoGpu service, not the accelerator); from level 1 on nothing is resolved or flushed, and PIANO_METAL_SURFACE_FLUSH=1|0
-  forces it on or off. Host check: tooling/metal/nam-ssbo-range/host/surfaceflush/test-surface-flush-host.py.
+  0024-frontend-surface-flush-coherence.patch (2026-12-11, MIT): reads NativeAdrenoCoherentImports from the published
+  NativeAdrenoGpu service once, when a commit or completion first uses a surface. Effective level 2 or higher skips
+  the flush calls for writable imports. PIANO_METAL_SURFACE_FLUSH=1|0 overrides the policy.
+  Host check: tooling/metal/nam-ssbo-range/host/surfaceflush/test-surface-flush-host.py.
   0025-frontend-device-execution-width.patch (MIT as the file): both device execution-width selectors return Turnip's
   Adreno 830 subgroup size before pipeline creation. Host check: tooling/metal/turnip-a830/test-turnip-abi-contracts.py.
   RenderStateCache.h (MIT, UniXNU/AdrenoMetal PR #78; community PR #20) has a standalone ASan/UBSan test in

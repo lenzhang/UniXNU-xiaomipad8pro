@@ -818,9 +818,9 @@ uint32_t native_adreno_coherent_imports(void);
 IOReturn native_adreno_fence_event_wait(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
 IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
 /* The promise behind the plugin's seed rule (AdrenoMetal SurfaceMaintenance.h, METAL2VULKAN_SURFACE_CLEAN=seed), a property of the accelerator and
- * the published service, value 1: NativeAdrenoVm::mapLocked cleans and invalidates an import's pages through their physical addresses, once,
- * after the pin and before the GPU can see them, so lines the zero fill or the pages' last owner left dirty are gone before the first GPU
- * write (ARCHITECTURE 4.14.1). A change of that order must take this property away. */
+ * the published service, value 1: NativeAdrenoVm's map path cleans a non-coherent import through its physical pages, invalidating
+ * writable imports too, after the pin and before the GPU can see them (ARCHITECTURE 4.14.1). This describes the initial mapping.
+ * Coherence for subsequent CPU and GPU accesses is advertised separately through NativeAdrenoCoherentImports. */
 #define NativeAdrenoImportCleanKey "NativeAdrenoImportClean"
 /* Immutable first capacity refusal for each slot and method (BoAlloc/BoImport/BoMap), independent of unified-log decoding.
  * entry is slot*3 + method index, row is 0..9. Returns 0 for an empty entry; no driver locks are taken by the reader. */
