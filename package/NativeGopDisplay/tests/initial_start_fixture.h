@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "../GopModes.h"
+#include "../GopPanelPower.h"
 #include "../GopDpHead.h"
 #include "../GopFrameInfo.h"
 #include "../GopCompose.h"
@@ -20,13 +21,13 @@
 // ones the family needs to register the internal display. No macOS frameworks run in this test.
 using IOReturn = int;
 enum {
-  kIOReturnSuccess,
-  kIOReturnUnsupported,
-  kIOReturnNotReady,
-  kIOReturnAborted,
-  kIOReturnOffline,
-  kIOReturnNoResources,
-  kIOReturnBadArgument
+  kIOReturnSuccess = 0,
+  kIOReturnUnsupported = static_cast<int>(0xe00002c7u),
+  kIOReturnNotReady = static_cast<int>(0xe00002d8u),
+  kIOReturnAborted = static_cast<int>(0xe00002ebu),
+  kIOReturnOffline = static_cast<int>(0xe00002d7u),
+  kIOReturnNoResources = static_cast<int>(0xe00002beu),
+  kIOReturnBadArgument = static_cast<int>(0xe00002c2u)
 };
 constexpr unsigned kColorID = gopmodes::kColorID, kTimingID = gopmodes::kTimingID;
 enum {
@@ -135,6 +136,11 @@ bool appendTiming(OSArray *array, OSArray *, unsigned id, unsigned width, unsign
   return array->setObject(nullptr);
 }
 enum { vblFired, vblankIrqFired, jobDoneAction, plugFired, gPowerStates };
+constexpr unsigned kMillisecondScale = 1000000;
+enum { THREAD_UNINT, THREAD_TIMED_OUT };
+void clock_interval_to_deadline(unsigned interval, unsigned scale, uint64_t *deadline) { *deadline = uint64_t(interval) * scale; }
+void IOLockLock(void *) {}
+void IOLockUnlock(void *) {}
 bool rejectJobDone;
 struct Event {
   static Event *source()
@@ -147,19 +153,43 @@ struct Event {
   {
     return action == jobDoneAction && rejectJobDone ? nullptr : source();
   }
-  static Event *commandGate(void *) { return source(); }
+  static Event *commandGate(OSObject *owner)
+  {
+    static Event gate;
+    gate = {};
+    gate.owner = owner;
+    return &gate;
+  }
   void enable() {}
   void retain() {}
   int addEventSource(Event *) { return kIOReturnSuccess; }
+  OSObject *owner = nullptr;
   bool inGate = false;
-  template <class Action> IOReturn runAction(Action action, OSObject *owner)
+  unsigned powerWaits = 0;
+  template <class Action> IOReturn runAction(Action action, OSObject *target)
+  {
+    return runActionOn(action, target, nullptr, nullptr);
+  }
+  template <class Action> IOReturn runAction(Action action, void *arg, void *reply)
+  {
+    return runActionOn(action, owner, arg, reply);
+  }
+  template <class Action> IOReturn runActionOn(Action action, OSObject *target, void *arg, void *reply)
   {
     assert(!inGate);
     inGate = true;
-    const auto result = action(owner, nullptr, nullptr, nullptr, nullptr);
+    const auto result = action(target, arg, reply, nullptr, nullptr);
     inGate = false;
     return result;
   }
+  void commandSleep(void *, int) { assert(false && "no concurrent selector in the startup fixture"); }
+  int commandSleep(void *, uint64_t deadline, int)
+  {
+    assert(inGate && deadline == uint64_t(pianodpu::modes::kModeWaitMs) * kMillisecondScale);
+    ++powerWaits;
+    return THREAD_TIMED_OUT;
+  }
+  void commandWakeup(void *, bool) { assert(inGate); }
   void setTimeoutMS(unsigned) {}
   void PMRegisterDevice(void *, void *) {}
 };
@@ -191,6 +221,10 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool nativeReady = false;
   bool fRefreshContract = true, fFlipMode = true, fDirectEnabled = false, fScalerEnabled = true, fFirmwareMode = false;
   bool fModeGateAttached = false, fDpuPanel = false, fPlugged = false, fDpuNightShift = false;
+  bool fModeActive = false, fModeClosing = false, inactive = false;
+  bool fPowerPublished = false, fPowerPublishedOn = false, fVblankArmed = false;
+  gopcompose::PanelPower fPanelPower;
+  void *fCopyLock = nullptr;
   bool fRelbufInfo = false;
   bool hardwarePair() const { return fDynamicRefresh && !fBuiltin; }
   unsigned fWidthMM = 239, fHeightMM = 163, fRefreshHz = 120, fDpuModeHz = 120, fFrameInfoMode = 0, fVblankArg = 1,
@@ -223,7 +257,23 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     ++pauses;
     return canRetire;
   }
-  void resumePresentation() { assert(getWorkLoop()->inGate && pauses); ++resumes; }
+  bool pausePresentation(bool)
+  {
+    assert(fModeGate->inGate);
+    ++pauses;
+    return canRetire;
+  }
+  void resumePresentation() { assert((getWorkLoop()->inGate || (fModeGate && fModeGate->inGate)) && pauses); ++resumes; }
+  bool isInactive() const { return inactive; }
+  void disconnectMode(gopmodes::Presentation) { online = false; }
+  bool vblankReady() const { return true; }
+  void vblankArm(bool armed) { fVblankArmed = armed; }
+  void commitDynamicMode(unsigned index)
+  {
+    assert(fModeGate->inGate);
+    timing = gopmodes::kTimings[index].id;
+    fRefreshHz = gopmodes::kTimings[index].hz;
+  }
   void releaseStartupOwners() { ++cleanups; }
   void releaseDisplayResources() { ++cleanups; }
   bool prepareRefreshPair() { return (fModeIDs = OSArray::withCapacity(1)) != nullptr; }
@@ -285,6 +335,14 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     }
     return true;
   }
+  bool setProperty(const char *key, OSObject *value)
+  {
+    if (!strcmp(key, "DPTimingModeId")) {
+      assert(value == fModeIDs->getObject(0));
+      timing = gopmodes::kTimings[0].id;
+    }
+    return true;
+  }
   template <class T> bool setProperty(const char *, T) { return true; }
   bool setProperty(const char *key, uint64_t value, unsigned)
   {
@@ -306,7 +364,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   {
     ++calls;
     if (call) {
-      ++hardwarePreflights;
+      if (!call->runtime) ++hardwarePreflights;
       call->nativeReady = nativeReady;
     }
     if (notReady) {
@@ -327,6 +385,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool createDisplayAttributes();
   bool publishLayerLimit(unsigned);
   IOReturn publishInitialMode();
+  IOReturn set_digital_out_mode(unsigned colorID, unsigned timingID);
+  IOReturn setDynamicMode(unsigned index);
   IOReturn set_notify_tag_mask_gated(IOMFB_NotificationType, IOMFBNotifyRequest *, unsigned);
   IOReturn supported_frame_info(unsigned, unsigned *, char (*)[64], unsigned *);
   bool finfo_support_io_shared_queue();
@@ -690,6 +750,64 @@ void testGpliteFollowsLayers()
 }
 
 #ifndef GOP_FIXTURE_NO_MAIN
+void testInternalDisplayOpen()
+{
+  IOService nub;
+  NativeGopDisplay d;
+  elements.clear();
+  d.fPairRequested = d.fDirectEnabled = d.nativeReady = true;
+  d.status = kIOReturnSuccess;
+  d.reportedHz = 120;
+  assert(d.start(&nub) && d.registered && d.connected && d.fNativeModes);
+
+  // At open, the API power request is off and dark idle can lower the physical
+  // cadence. QuartzCore sees the hotplug and timings, then its current-mode
+  // query (get-parameter 0x41) returns Unsupported. The preferred timing is
+  // the already verified 120 Hz selection. The kernel transport sends the
+  // color and timing as two scalars to selector 0x17 before API power-on.
+  d.fPowerPublished = true;
+  assert(d.fPanelPower.request(false));
+  const auto iomfb = [&d](unsigned selector, uint64_t color, uint64_t timing) {
+    if (selector == 0x41) return IOReturn(kIOReturnUnsupported);  // family get-parameter stub
+    assert(selector == 0x17);
+    return d.set_digital_out_mode(unsigned(color), unsigned(timing));
+  };
+  assert(d.connected && d.timingCount == 3 && d.gplite && d.fDirectEnabled);
+  assert(uint32_t(iomfb(0x41, 0, 0)) == 0xe00002c7u);
+  assert(d.timing == 1000 && elements.front().id == 1000 && elements.front().hz == 120);
+  const IOReturn opened = iomfb(0x17, 100, 1000);
+  if (opened != kIOReturnSuccess)
+    std::fprintf(stderr, "Internal display open selector 0x17 [100 1000]: %#x after %u power wait(s)\n",
+                 unsigned(opened), d.fModeGate->powerWaits);
+  assert(opened == kIOReturnSuccess);
+  assert(d.fModeGate->powerWaits == 0 && d.calls == 1 && !d.pauses && !d.resumes);
+  assert(d.timing == 1000 && d.fRefreshHz == 120 && !d.fPowerPublishedOn && !d.fPanelPower.canPresent());
+
+  // A different selection still needs power and a verified hardware commit.
+  assert(uint32_t(iomfb(0x17, 100, 1002)) == 0xe00002d8u);
+  assert(d.fModeGate->powerWaits == 1 && d.calls == 1 && d.timing == 1000);
+  assert(d.fPanelPower.request(true));
+  bool on = false;
+  assert(d.fPanelPower.begin(on) && on);
+  d.fPanelPower.finish(on);
+  d.fPowerPublishedOn = true;
+  for (const auto mode : {gopmodes::kTimings[2], gopmodes::kTimings[1], gopmodes::kTimings[0]}) {
+    d.reportedHz = mode.hz;
+    assert(iomfb(0x17, 100, mode.id) == kIOReturnSuccess);
+    assert(d.timing == mode.id && d.fRefreshHz == mode.hz);
+  }
+  assert(d.calls == 4 && d.pauses == 3 && d.resumes == 3);
+  assert(iomfb(0x17, 101, 1000) == kIOReturnBadArgument);
+  d.fModeClosing = true;
+  assert(iomfb(0x17, 100, 1000) == kIOReturnOffline);
+  d.fModeClosing = false;
+  d.inactive = true;
+  assert(iomfb(0x17, 100, 1000) == kIOReturnOffline);
+  d.inactive = false;
+  d.online = false;
+  assert(iomfb(0x17, 100, 1000) == kIOReturnOffline && d.calls == 4);
+}
+
 int main()
 {
   for (unsigned i = 0; i < 6; ++i) {
@@ -812,6 +930,8 @@ int main()
   }
   testCursorLayerPolicy();
   testGpliteFollowsLayers();
+  testInternalDisplayOpen();
   std::puts("NativeGopDisplay: 22 startup paths, release-buffer/selector 74 retirement, four display closes and cursor layer policy passed");
+  std::puts("NativeGopDisplay: internal open 0x41 then 0x17 [100 1000] before API power-on, real mode changes and offline guards passed");
 }
 #endif

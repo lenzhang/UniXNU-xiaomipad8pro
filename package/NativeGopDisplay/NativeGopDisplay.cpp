@@ -6799,6 +6799,10 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
     uint64_t deadline;
     clock_interval_to_deadline(pianodpu::modes::kModeWaitMs, kMillisecondScale, &deadline);
     while (!fModeClosing && !isInactive() && presentationOnline()) {
+        // WindowServer can reselect the verified mode before turning on API power.
+        // The selected mode survives dark idle; the power path restores scanout cadence.
+        if (fNativeModes && gopmodes::kTimings[index].hz == fRefreshHz)
+            return kIOReturnSuccess;
         // Before the first power notification, the verified boot scanout is
         // ready for saved-mode selection. Later, wait out any real power edge.
         IOLockLock(fCopyLock);
@@ -6812,9 +6816,6 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
     }
     if (fModeClosing || isInactive() || !presentationOnline())
         return kIOReturnOffline;
-
-    if (fNativeModes && gopmodes::kTimings[index].hz == fRefreshHz)
-        return kIOReturnSuccess;
 
     // Drain the worker without asking it to run a family completion. Keep it
     // parked from the first timing store until the result has been published.
