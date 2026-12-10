@@ -36,7 +36,7 @@ TOOLS = {'/usr/bin/pgrep': 'pgrep', '/usr/bin/open': 'open', '/usr/bin/logger': 
 ALLOWED_PATHS = set(TOOLS) | {'/usr/bin/grep'}
 # What may stand outside quotes in the script: shell keywords, the command words, and these operands of them.
 KEYWORDS = {'if', 'then', 'else', 'elif', 'fi', 'while', 'do', 'done', 'case', 'esac', 'in', 'exit', 'sleep'}
-OPERANDS = {'Finder', 'InstallerProgress', 'piano-login-front'}
+OPERANDS = {'Finder', 'InstallerProgress', 'piano-login-front', 'front'}
 STATE = ('clock', 'calls', 'bad', 'log', 'live', 'front')   # the stand-ins' own files; nothing else may change
 HEADER = '#!/bin/sh\n# A stand-in: it uses the host tools it reads with, never the command it stands for.\nPATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH\n'
 STUBS = {
@@ -172,7 +172,7 @@ def static(text):
     words = set(re.findall(r'(?<![\w.$-])[A-Za-z_][\w-]*', re.sub(r'(?<![\w.$-])/(?:[\w.+-]+/)*[\w.+-]+', ' ', bare)))
     report(not paths - ALLOWED_PATHS, f'(e) the tools are {sorted(TOOLS)} and grep: no other path',
            sorted(paths - ALLOWED_PATHS))
-    report(not words - KEYWORDS - OPERANDS - functions, '(e) the words outside quotes are shell keywords, three operands and the functions',
+    report(not words - KEYWORDS - OPERANDS - functions, '(e) the words outside quotes are shell keywords, four operands and the functions',
            sorted(words - KEYWORDS - OPERANDS - functions))
     report('>' not in code, '(e) no redirect: the shell itself writes no file')
     report(not any('$(' in part or '`' in part for part in quoted), '(e) no command substitution inside quotes: every command is scanned')
@@ -210,7 +210,9 @@ def scenarios(shell):
     common(f'c2 {label}: the progress UI exits at the limit itself', run(shell, progress=(0, 90)), [90])
     seen = run(shell, front=('com.apple.loginwindow', 'com.apple.VisualStudio', 'com.apple.finder'))
     common(f'd  {label}: another application in front twice', seen, [6, 11, 16])
-    report([message.split(':')[0] for _, message in seen['log']] == ['attempt 1', 'attempt 2', 'attempt 3']
+    attempts = [match[1] if (match := re.match(r'piano-login-front: \d\d:\d\d:\d\d (attempt \d):', message)) else message
+                for _, message in seen['log']]
+    report(attempts == ['attempt 1', 'attempt 2', 'attempt 3']
            and 'bundleID="com.apple.loginwindow"' in seen['log'][0][1] and 'not the Finder' in seen['log'][0][1]
            and 'the Finder is the front application' in seen['log'][2][1],
            f'd  {label}: three attempts 5 s apart, each with the application read in front', summary(seen))
