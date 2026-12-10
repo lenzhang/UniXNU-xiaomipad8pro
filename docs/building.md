@@ -51,6 +51,12 @@ With the root, seed, trust cache and IPSW-derived inputs in place, the main buil
    is exit 0 and `PASS: 0 failure(s)`. Keep the default **250,000,000-byte** image cap used by both builder and verifier.
    [RAM image verifier](../tooling/bootimg/verify-ram-images.py)
 
+For another 27.3 build, set `K273_PINS` to its pins document and `K273_INPUTS` to a separate directory. The directory holds
+the IPSW members under their build number, the decoded KC at `kc/kc273-mac17j.bin`, and the matching root under `root/`.
+`tooling/k273/ipsw-members.py fetch --archive VERIFIED.ipsw --out DIR` stages members from a local IPSW after its whole-file
+SHA-256 has been checked. The xHCI build takes a fixture for the selected collection through `PIANO_XHCI_ABI`.
+Set `PIANO_KC_ONLY=1` to build the collection before the matching root and Data seed are ready.
+
 ## Kernel collection and staged userland
 
 The default collection lists **27 native kexts**, including `PianoIR`. Wrapper scripts compile the sources under `package/`
