@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PMK8550 SID 0, PPID 0x071. Single-byte atomic records. Neither selector
-// byte (49/4a), ABL's reason (48), nor the RTC offset (72..75) overlaps.
+// PMK8550 SID 0, PPID 0x071. Single-byte atomic records in the free tail 0xa4..0xbf (past the Android
+// BT-FMD cells that stop at 0xa2): the reason (48), selector (49/4a), firmware 70/71, RTC 72..75 stay clear.
 #ifndef PIANO_HALT_RECORD_H
 #define PIANO_HALT_RECORD_H
 #include <stdint.h>
 #include "piano_halt_trace.h"
-enum { PH_FIRST = 0x50, PH_BYTES = 32, PH_FIRST_EVENT = 2, PH_LAST_EVENT = 29, PH_WDT = 30,
-       PH_SITE = 31, PH_MAGIC = 0xd7, PH_VERSION = 0x31, PH_CLEARING = 0xd6 };
+enum { PH_FIRST = 0xA4, PH_BYTES = 28, PH_FIRST_EVENT = 2, PH_LAST_EVENT = 25, PH_WDT = 26,
+       PH_SITE = 27, PH_MAGIC = 0xd7, PH_VERSION = 0x31, PH_CLEARING = 0xd6 };
 static inline const char *piano_event_name(unsigned e)
 {
     static const char *const names[] = {"idle","reboot","pass1-start","pass1-end","pass2-start","pass2-end",

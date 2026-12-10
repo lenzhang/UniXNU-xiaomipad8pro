@@ -12,7 +12,7 @@ parked. k27 0145 gives an installed boot a bounded second chance, and nothing el
   agree; 0: off, today's course). Only an installed boot retries: the discriminator is data-persist=2 (every
   installed ESP macos entry carries it, every RAM image is 0), so a RAM image never retries and G1-G6 stand.
 - The count of consecutive guard resets is one PMIC SDAM byte, 0x7100[0x4B] (0057's reason is 0x48, the pre-XNU
-  guard's count 0x4A, 0097's halt trace 0x50..0x6F, the firmware 0x70/0x71): 0x00 clean, 0x50 | count ours,
+  guard's count 0x4A, 0097's halt trace 0xA4..0xBF, the firmware 0x70/0x71): 0x00 clean, 0x50 | count ours,
   anything else foreign and never written (the 0x4A discipline, without its flag bits: 0x54..0xff are foreign
   here). Read and written under 0097's SPMI bus word with the same read-back; it survives the warm PSCI reset the
   way the reason byte demonstrably does.
@@ -61,7 +61,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
 +/*
 + * k27 0145: the boot guard's retry count cell (SDAM_RETRY, 0x7100[0x4B]; 0057's reason is 0x48, the pre-XNU anti-bootloop
-+ * guard's count is 0x4A, the 0097 halt trace owns 0x50..0x6F and the firmware 0x70/0x71): 0x00 clean, 0x50 | count ours,
++ * guard's count is 0x4A, the 0097 halt trace owns 0xA4..0xBF and the firmware 0x70/0x71): 0x00 clean, 0x50 | count ours,
 + * anything else foreign and never written (piano_guard_retry_count, piano_guard_policy.h). Read and written under the same
 + * SPMI bus word and with the same read-back as every other halt-record byte (0097). -5: the bus word could not be taken;
 + * -7: the byte did not read or the write's read-back said otherwise.

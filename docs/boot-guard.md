@@ -362,7 +362,7 @@ its own reason) and a cell that does not read. The healthy decision clears the c
 `sysctl machdep.piano_boot_guard` gains `; retry 2/1, resets 1` on an installed boot.
 
 **The count cell.** One byte of the PMIC SDAM next to 0057's reason: `0x7100[0x4B]` (the pre-XNU anti-bootloop guard's count is
-0x4A, 0097's halt trace 0x50..0x6F, the firmware's site and stage 0x70/0x71, the RTC offset 0x72..0x75). `0x00` clean,
+0x4A, 0097's halt trace 0xA4..0xBF, the firmware's site and stage 0x70/0x71, the RTC offset 0x72..0x75). `0x00` clean,
 `0x50 | count` ours, anything else foreign and never written — the 0x4A discipline without its flag bits, so 0x54..0xff are
 foreign here. The cell survives the warm PSCI reset the way the reason byte demonstrably does (`0x04 -> 0x04` across the 10:29
 miss) and is read and written under 0097's SPMI bus word with the same read-back. **The live `sysctl
