@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import subprocess
 
 from installer_paths import load_records, release_description, required_record_path
 from pad_userland import (
@@ -16,6 +15,7 @@ from pad_userland import (
 
 from packaged_desktop import AGENT_DIR, desktop_destination, directory_entries, signatures, verify_bundles
 
+CDHASH = re.compile(r"[0-9a-f]{40}")
 LEGACY_RECORDS = Path(__file__).with_name("userland-records.json")
 # Receipts name their deployment.tsv under the maintainer's scratch root as "${PIANO_SCRATCH_ROOT}/..." (the volume name
 # stays private); the root comes from the environment, else the repository's out/scratch.
