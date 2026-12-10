@@ -7,7 +7,8 @@
 # Inert without piano-cdsp=1 AND piano-fastrpc=1; PianoCdsp's own build (tooling/k27/build-native-piano-cdsp.sh)
 # must run first (the S3 client bridge in PianoCdsp.cpp).
 #   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj),
-#                CC/CXX (host compilers for the tests, default cc/c++)
+#                CC/CXX (host compilers for the tests, default cc/c++),
+#                PIANO_FASTRPC_CALCULATOR_ELF (optional 4880-byte stream test fixture)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoFastrpc

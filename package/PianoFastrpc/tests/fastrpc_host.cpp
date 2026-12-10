@@ -1146,6 +1146,18 @@ static void loader_stream(const char *fixture)
     CHECK(!memcmp(reply + 24, elf + firstPage, tail));
     CHECK_EQ(gVnode.opens, 3);
     CHECK_EQ(gVnode.closes, 3);
+
+    // A page-sized transfer at the same offset returns the tail and marks EOF.
+    pf_put32(in + 4, firstPage);
+    reverse(9, {{in, 12}}, {});
+    reply = reverse(4, {{in, 8}}, {8, firstPage});
+    CHECK_EQ(pf_get32(reply + 8), tail);
+    CHECK_EQ(pf_get32(reply + 12), 1);
+    CHECK(!memcmp(reply + 24, elf + firstPage, tail));
+    const uint8_t zeros[firstPage - tail] = {};
+    CHECK(!memcmp(reply + 24 + tail, zeros, sizeof zeros));
+    CHECK_EQ(gVnode.opens, 4);
+    CHECK_EQ(gVnode.closes, 4);
     pf_serve_close(&c);
     CHECK_EQ(streamCloses, 1);
     CHECK_EQ(gVnode.refs, 0);
