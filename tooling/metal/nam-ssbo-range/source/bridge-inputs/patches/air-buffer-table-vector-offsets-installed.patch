@@ -36,12 +36,16 @@ SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
      let value = match value {
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -60,4 +60,4 @@
+@@ -60,7 +60,7 @@
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 1935;
+-
 +pub const SEMANTICS_VERSION: u32 = 1936;
++
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
 --- a/crates/metal2vulkan/src/tests/engine_buffer_table.rs
 +++ b/crates/metal2vulkan/src/tests/engine_buffer_table.rs
 @@ -639,3 +639,70 @@
