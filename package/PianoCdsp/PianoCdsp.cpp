@@ -740,8 +740,12 @@ void bridgeDrain() {
             b->context = s.client_context;
             QcomGlinkChannel *ch = qcom_glink_channel(&gGlink, s.name, s.intent_size, s.intent_count, s.storage,
                                                       &gBridgeClient, b, 1);
-            if (ch) gBridgeByIndex[ch - gGlink.channel] = b;
-            else IOFreeType(b, Bridge);
+            if (ch) {
+                gBridgeByIndex[ch - gGlink.channel] = b;
+                if (ch->ack_due) say("GLINK: %s adopted a pending OPEN (remote %#x, local %#x)", s.name, ch->rcid, ch->lcid);
+            } else {
+                IOFreeType(b, Bridge);
+            }
         }
         s.used = 0;
     }
@@ -1153,13 +1157,13 @@ extern "C" void piano_cdsp_status_text(char *out, size_t capacity) {
     readCrashReason(crash, sizeof crash);
     snprintf(out, capacity,
              "piano-cdsp version=1 enabled=%u stage=%d (%s) error=%d up=%u bringing_up=%u handed_over=%u stops=%u\n"
-             "slave=%d ready_ms=%u fatal_reports=%u glink agreed=%u broken=%u rx=%u tx=%u unknown_opens=%u\n"
+             "slave=%d ready_ms=%u fatal_reports=%u glink agreed=%u broken=%u rx=%u tx=%u unknown_opens=%u late_opens=%u\n"
              "votes cx=%u mxc=%u nsp=%u co0=%u xo=%u mxc_idx=%u nsp_idx=%u bcm=%#x bcm_addr=%#x rpmh_irq_only=%u\n"
              "scm x0=%lld x1=%#llx crash=\"%s\" text=\"%s\"\n",
              gKnobs.enabled, (int)gStage, piano_cdsp_stage_name((int)gStage), (int)gError, __atomic_load_n(&gUp, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE), gStops,
              __atomic_load_n(&gSlaveBits, __ATOMIC_ACQUIRE), gReadyMs, gRestarts, gGlink.version_agreed,
-             gGlink.broken, gGlink.rx_messages, gGlink.tx_messages, gGlink.unknown_opens, gCxHeld ? 1u : 0u, gMxcHeld ? 1u : 0u, gNspHeld ? 1u : 0u, gBcmHeld ? 1u : 0u, gXoHeld ? 1u : 0u, gMxcIdx,
+             gGlink.broken, gGlink.rx_messages, gGlink.tx_messages, gGlink.unknown_opens, gGlink.late_opens, gCxHeld ? 1u : 0u, gMxcHeld ? 1u : 0u, gNspHeld ? 1u : 0u, gBcmHeld ? 1u : 0u, gXoHeld ? 1u : 0u, gMxcIdx,
              gNspIdx, gCo0Address ? PIANO_CDSP_CO0_ON : 0, gCo0Address, gRpmhIrqOnly,
              (long long)gScmX0, (unsigned long long)gScmX1, crash, (const char *)gText);
 }

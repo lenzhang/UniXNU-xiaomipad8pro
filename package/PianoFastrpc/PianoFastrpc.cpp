@@ -779,7 +779,11 @@ void runSession() {
             IOSleep(1000);
             rc = fileOpen(base, PF_DSPA_SHELL, shell);
         }
-        if (rc) {fail(PF_SHELL, rc); return;}
+        if (rc) {
+            say("shell: could not open %s on dsp_a, dsp_b or under %s", base, gLibDir);
+            fail(PF_SHELL, rc);
+            return;
+        }
         if (!shell.size || shell.size > PF_INIT_FILELEN_MAX) {
             fileClose(shell);
             fail(PF_SHELL, EFBIG);
@@ -789,10 +793,10 @@ void runSession() {
         if (shell_off < 0) {fileClose(shell); fail(PF_SHELL, ENOMEM); return;}
         gShellOff = (uint64_t)shell_off;
         for (uint64_t done = 0; done < shell.size;) {
-            uint8_t bounce[8192];
-            const uint32_t take = shell.size - done < sizeof bounce ? (uint32_t)(shell.size - done) : sizeof bounce;
-            if (fileRead(shell, done, bounce, take)) {fileClose(shell); fail(PF_SHELL, EIO); return;}
-            pf_dma_write(poolVa((uint64_t)shell_off) + done, bounce, take);
+            constexpr uint32_t kChunk = 8192;
+            const uint32_t take = shell.size - done < kChunk ? (uint32_t)(shell.size - done) : kChunk;
+            if (fileRead(shell, done, gShadow, take)) {fileClose(shell); fail(PF_SHELL, EIO); return;}
+            pf_dma_write(poolVa((uint64_t)shell_off) + done, gShadow, take);
             done += take;
         }
         fileClose(shell);
