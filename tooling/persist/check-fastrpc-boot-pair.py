@@ -15,7 +15,7 @@ def main():
                         help='also verify that this image contains the same firmware volume')
     args = parser.parse_args()
     maint = common.by_path('maint_session', Path(__file__).with_name('maint-session.py'))
-    memory, firmware = maint.plan_tools()
+    memory, _ = maint.plan_tools()
     try:
         adt = args.adt.read_bytes()
         if memory.ensure_memory_plan_placeholders(adt) != adt:
@@ -25,10 +25,12 @@ def main():
         if missing := required - optional.keys():
             raise ValueError(f'ADT lacks {", ".join(sorted(missing))}')
         fd = args.fd.read_bytes()
-        volume = firmware.piano_firmware_volume(fd)
-        if args.boot_image and firmware.piano_firmware_volume(args.boot_image.read_bytes()) != volume:
-            raise ValueError('boot image contains a different firmware volume')
-        if missing := maint.adt_plan_names(adt) - maint.fd_plan_names(fd):
+        names = maint.fd_plan_names(fd)
+        if names is None:
+            raise ValueError('FD firmware volume is unreadable')
+        if args.boot_image and fd not in args.boot_image.read_bytes():
+            raise ValueError('boot image does not contain the specified FD')
+        if missing := maint.adt_plan_names(adt) - names:
             raise ValueError(f'DarwinBoot cannot write {", ".join(sorted(missing))}')
     except (OSError, ValueError) as error:
         parser.exit(1, f'FastRPC boot pair: {error}\n')
