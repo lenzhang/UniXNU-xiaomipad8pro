@@ -4,6 +4,8 @@ changed collection or a drifted vtable (docs/drivers/usb-host.md §5.4, path A2)
 
     xhci-abi.py header   [--abi DATA.json] --out DIR            write OriginalUsbXhciABI.h (a build output, never committed)
     xhci-abi.py check-kc [--abi DATA.json] KC.bin               the collection is the one the data file was made from
+    xhci-abi.py derive   [--abi DATA.json] KC.bin --sha256 PIN --out FILE.json
+                                                              carry declarations to a pinned collection with the same ABI
     xhci-abi.py check-object [--abi DATA.json] OBJECT.o         the compiled subclass's vtable: 427 slots, every PAC diversity the
                                                                 collection's, only the three intended slots ours
     xhci-abi.py self-test                                       the gates refuse a changed collection, a changed diversity, an
@@ -33,6 +35,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tooling/kc'))
 from fileset_kc import Kernelcache
+from kc_vtable import Vtables
 
 DEFAULT_ABI = REPO / 'data/usb-xhci/abi-26C5035r-mac17j.json'
 SUBCLASS = 'PianoXhciHost'
@@ -223,6 +226,10 @@ def check_kc(abi, kc, abi_path=DEFAULT_ABI):
     if digest != pinned:
         raise Refused(f'{kc}: sha256 {digest}, the data file pins {pinned}: rebuild the ABI data for this collection '
                       f'(data/usb-xhci/README.md) — slot numbers never carry across seeds')
+    return check_layout(abi, kc, abi_path)
+
+
+def check_layout(abi, kc, abi_path):
     rows = kc_vtable(kc, abi)
     for slot, (row, want) in enumerate(zip(rows, abi['slots'])):
         target, auth, diversity, addr_div, key, symbol = row
@@ -238,6 +245,27 @@ def check_kc(abi, kc, abi_path=DEFAULT_ABI):
     if size != int(abi['instance_size'], 16):
         raise Refused(f'instance size {size:#x}, the data file says {abi["instance_size"]}')
     return f'{len(rows)} slots and instance size {size:#x} as {Path(abi_path).name} records them'
+
+
+def derive_abi(reference, kc, expected_sha256, output):
+    data = Path(kc).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != expected_sha256:
+        raise Refused(f'{kc}: sha256 {digest}, expected {expected_sha256}')
+    old = reference['provenance']
+    collection = Kernelcache(data)
+    tables = Vtables(collection)
+    start, slots = tables.raw(old['class'])
+    if tables.owners[start] != old['fileset'] or len(slots) != len(reference['slots']):
+        raise Refused(f'{kc}: {old["class"]} has {len(slots)} slots in {tables.owners[start]}')
+    abi = {key: reference[key] for key in ('instance_size', 'base_slots', 'macros', 'methods')}
+    abi['vtable'] = hex(start + 8 * VTABLE_PREFIX_WORDS)
+    abi['slots'] = [[hex(address or 0), diversity, symbol]
+                    for (address, _), (_, diversity, symbol) in zip(slots, reference['slots'])]
+    abi['provenance'] = {**old, 'kernelcache': Path(kc).name, 'kernelcache_sha256': digest,
+                         'checked': f'Inherited declarations verified against {len(slots)} target slots and the instance size.'}
+    check_layout(abi, kc, output)
+    Path(output).write_text(json.dumps(abi, indent=2) + '\n')
 
 
 # --------------------------------------------------------------------------- gate 2: the compiled subclass's own vtable (pre-link)
@@ -609,12 +637,13 @@ def self_test(abi):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('header', 'thunks', 'check-kc', 'check-object', 'check-imports', 'self-test', 'show'))
+    parser.add_argument('command', choices=('header', 'thunks', 'check-kc', 'derive', 'check-object', 'check-imports', 'self-test', 'show'))
     parser.add_argument('path', nargs='?')
     parser.add_argument('--objects', type=Path, nargs='*', default=(), help='check-imports: the kext\'s objects')
     parser.add_argument('--descriptor', type=Path, help='check-imports: tooling/k27/kext/PianoXhciHost.json (its libraries)')
     parser.add_argument('--abi', type=Path, default=DEFAULT_ABI)
     parser.add_argument('--out', type=Path)
+    parser.add_argument('--sha256', help='derive: verified SHA-256 of the target collection')
     parser.add_argument('--thunks', type=Path, help='check-object: the assembled xhci-thunks.o that binds the inherited slots')
     args = parser.parse_args()
     try:
@@ -635,6 +664,13 @@ def main():
                   f'collection\'s symbols)')
         elif args.command == 'check-kc':
             print(f'xHCI ABI: {Path(args.path).name}: {check_kc(abi, args.path, args.abi)}')
+        elif args.command == 'derive':
+            if not args.path or not args.sha256 or not args.out:
+                parser.error('derive needs KC.bin, --sha256 PIN and --out FILE.json')
+            if args.out.resolve() in (args.abi.resolve(), Path(args.path).resolve()):
+                parser.error('derive output must differ from the reference fixture and collection')
+            derive_abi(abi, args.path, args.sha256, args.out)
+            print(f'xHCI ABI: {args.out} ({len(abi["slots"])} slots checked)')
         elif args.command == 'check-object':
             print(f'xHCI ABI: {Path(args.path).name}: {check_object(abi, args.path, thunks=args.thunks)}')
         elif args.command == 'check-imports':
@@ -652,7 +688,7 @@ def main():
                 m = abi['methods'][slot]
                 print(f'  slot {slot:>3} diversity {abi["slots"][int(slot)][1]}  {macro} = '
                       f'{m["returns"]} {m["name"]}({m["parameters"]})  [{abi["slots"][int(slot)][2]}]')
-    except Refused as e:
+    except (OSError, ValueError, Refused) as e:
         sys.exit(f'xHCI ABI gate: {e}')
 
 

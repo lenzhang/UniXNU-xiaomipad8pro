@@ -42,5 +42,7 @@ constructor passes. The `slots` column with the symbol names is ours, from that 
   virtual method, a stolen slot, a missing slot, another signing key, an unsigned pointer, a foreign binding, and a changed
   collection.
 
-**Never carry the slot numbers to another collection.** A new seed or a new macOS build needs a fixture rebuilt for it; the gate
-exists to make that failure loud.
+Use `xhci-abi.py derive TARGET.bin --sha256 PIN --out FILE.json` when the target is a new pinned collection with the same ABI.
+Derivation checks the fileset owner, slot count, every target symbol and PAC setting, and the instance size before writing the target's
+addresses to a generated fixture. Use `PIANO_XHCI_ABI=FILE.json` for the build. The 26C60 collection passes this check against the
+26C5035r declarations with all 427 target addresses relocated. A change in the ABI requires its own reviewed fixture.
