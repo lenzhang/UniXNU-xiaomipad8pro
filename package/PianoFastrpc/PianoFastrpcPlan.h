@@ -95,6 +95,9 @@ enum { PF_PARK_NONE = 0, PF_PARK_PARKED = 1, PF_PARK_RETRY = 2 };
  * PF_PARK_RETRY); 0 when there is nothing to release: the worker is not parked, or another open's retry is asked for
  * or running (that open waits for the same one). */
 int pf_park_request(int32_t *state);
+static inline int pf_park_retry_pending(int32_t state, uint32_t generation, uint32_t ticket) {
+    return state == PF_PARK_RETRY && generation == ticket;
+}
 
 /* ---- the FastRPC wire constants (the ABI Linux's driver and the DSP shell agree on; data, not text) ---- */
 #define PF_INIT_HANDLE 1u

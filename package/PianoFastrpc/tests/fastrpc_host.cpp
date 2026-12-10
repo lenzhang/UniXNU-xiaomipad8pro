@@ -992,12 +992,13 @@ static void shell_sources(void)
     CHECK_S(answer, EACCES);
     CHECK_EQ(s.opens, 1);
     CHECK_EQ(s.pauses, 0);
-    // a stop ends the wait: the answer is the open's, with fewer opens
-    s = {{ENOENT}};
+    // A stop during the pause returns the last open's answer without reopening.
+    s = {{ENOENT, ENXIO, 0}};
     s.stopAfter = 2;
     answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
-    CHECK_S(answer, ENOENT);
-    CHECK_EQ(s.opens, 3);
+    CHECK_S(answer, ENXIO);
+    CHECK_EQ(s.opens, 2);
+    CHECK_EQ(opens, 2);
     CHECK_EQ(s.pauses, 2);
     // the retry an open released: exactly one open, no pause; its spent verdict is that open's answer again
     s = {{ENOENT}};
@@ -1020,19 +1021,26 @@ static void shell_sources(void)
     // open while the first one's retry is asked for or running (it waits for the same one); a retry that is again "not
     // there yet" parks again, and the next open is admitted.
     int32_t park = PF_PARK_NONE;
+    uint32_t generation = 0;
     CHECK_EQ(pf_park_request(&park), 0);
     CHECK_EQ(park, PF_PARK_NONE);
     park = PF_PARK_PARKED;
     CHECK_EQ(pf_park_request(&park), 1);
+    const uint32_t first = ++generation;
     CHECK_EQ(park, PF_PARK_RETRY);
     CHECK_EQ(pf_park_request(&park), 0);
-    CHECK_EQ(park, PF_PARK_RETRY);
+    CHECK(pf_park_retry_pending(park, generation, first));
     park = PF_PARK_PARKED;
+    CHECK(!pf_park_retry_pending(park, generation, first));
+    // A second open requests a new retry before the first waiter can reacquire the lock.
     CHECK_EQ(pf_park_request(&park), 1);
-    CHECK_EQ(park, PF_PARK_RETRY);
+    const uint32_t second = ++generation;
+    CHECK(!pf_park_retry_pending(park, generation, first));
+    CHECK(pf_park_retry_pending(park, generation, second));
     park = PF_PARK_NONE;            // serving, or failed for good at a later stage
     CHECK_EQ(pf_park_request(&park), 0);
     CHECK_EQ(park, PF_PARK_NONE);
+    CHECK(!pf_park_retry_pending(park, generation, second));
 }
 
 int main()

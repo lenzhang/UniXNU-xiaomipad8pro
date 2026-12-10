@@ -71,6 +71,7 @@ int pf_shell_open_loop(PfOpenFn open, PfPauseFn pause, PfStopFn stop, void *ctx,
     while (pf_shell_retryable(rc) && pauses < waits && !stop(ctx)) {
         pause(ctx);
         ++pauses;
+        if (stop(ctx)) break;
         ++calls;
         rc = open(ctx);
     }
