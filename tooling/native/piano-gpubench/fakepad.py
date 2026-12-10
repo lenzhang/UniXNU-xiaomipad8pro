@@ -17,7 +17,8 @@ cache step purges only CACHE_LATE_S after the level: the background step is seen
 when the level is 0 again, after the climb's window), hog-blind (the hog neither sees its parent die nor hears its alarm: only the
 session's timer ends it), refused (the climb is refused once 2 GiB are held), no-shortage, deadlock (the wire allocator ignores
 TERM), wired-stays (wired never comes back), ws-restart (WindowServer has another pid at the end), callfailed (a `call failed`
-line after the resume), no-ledger. FAKEPAD_OLD makes the shim an old binary without the headless modes. The readers run under the
+line after the resume), no-ledger. FAKEPAD_OLD makes the shim an old binary without the headless modes; FAKEPAD_NO_LEVEL hides
+the pressure ledger's OIDs. The readers run under the
 state's lock: a reading is where the kernel's notes are made (the level against the hogs' bytes; the wired bytes of the real
 allocator are what notes the shortage, as the wiring thread itself would)."""
 import fcntl
@@ -192,6 +193,8 @@ def sysctl_value(s, name):
     if name == "hw.memsize":
         return str(15 * GIB)
     if name.startswith("machdep.piano_vm_pressure_"):
+        if os.environ.get("FAKEPAD_NO_LEVEL"):   # a kernel without the pressure ledger's OIDs
+            return None
         figures(s)   # a reading is where the real allocator's shortage is noted
         column = name[len("machdep.piano_vm_pressure_"):]
         return str(s[column]) if column in ("level", "changes", "shortages", "passes", "calls") else None

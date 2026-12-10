@@ -500,7 +500,9 @@ elif "$PGREP" -x piano-anonhog >/dev/null 2>&1; then
     hog_ok=0; hog_why="a piano-anonhog already runs on this pad (pid $("$PGREP" -x piano-anonhog | head -n 1)): the climb would not be this session's"
 else
     memsize=$(read_int hw.memsize)
-    if [ "$memsize" = na ] || [ "$memsize" -le 0 ]; then
+    if [ "$(read_int machdep.piano_vm_pressure_level)" = na ]; then
+        hog_ok=0; hog_why="no machdep.piano_vm_pressure_level here: the climb's readings cannot be made"
+    elif [ "$memsize" = na ] || [ "$memsize" -le 0 ]; then
         hog_ok=0; hog_why="hw.memsize is unreadable here: the hog's cap (hw.memsize + 4096 MiB) cannot be made"
     else
         cap_mib=$(( memsize / MIB + 4096 ))

@@ -257,13 +257,15 @@ def case_purge_after():
     return ok, 'rc=%d not pass: %s purgeable-empty: %s' % (r.returncode, sorted(not_pass(checks).items()), detail.get('purgeable-empty', '')[:170])
 
 
-def no_hog_case(hog, why):
-    """The session without a climb: d's checks and e's texture are NA with the reason; the rest runs and passes."""
+def no_hog_case(hog, why, extra=None, exact=True):
+    """The session without a climb: d's checks and e's texture are NA with the reason; the rest runs and passes (exact: nothing
+    else is not PASS; a kernel without the pressure OIDs has phase f's counters NA as well)."""
     pad = Pad('good')
-    r = run(pad, pad.bin, FAST + GOOD, hog=hog)
+    r = run(pad, pad.bin, FAST + GOOD, hog=hog, extra=extra)
     checks, final, line, detail = parse(r)
     wanted = set(D_CHECKS) | {'purgeable-empty'}
-    ok = (r.returncode == 0 and final.get('verdict') == 'PASS' and set(not_pass(checks)) == wanted
+    ok = (r.returncode == 0 and final.get('verdict') == 'PASS' and 'FAIL' not in not_pass(checks).values()
+          and (not exact or set(not_pass(checks)) == wanted)
           and all(checks.get(c) == 'NA' and why in detail.get(c, '') for c in wanted)
           and 'HEADROOM_LEVEL t=' not in r.stdout and pad.cleared())
     return ok, 'rc=%d %s warn-level: %s' % (r.returncode, line[:90], detail.get('warn-level', '')[:130])
@@ -286,6 +288,11 @@ def case_dead_hog():
         f.write('#!/bin/sh\nexit 1\n')
     os.chmod(hog, 0o755)
     return no_hog_case(hog, 'did not start')
+
+
+def case_no_level():
+    """A kernel without machdep.piano_vm_pressure_level: the climb's readings cannot be made, so d is NA before any hog runs."""
+    return no_hog_case(True, 'no machdep.piano_vm_pressure_level', extra={'FAKEPAD_NO_LEVEL': '1'}, exact=False)
 
 
 def case_hog_running():
@@ -433,7 +440,7 @@ def main():
             print('FAIL %s: %s' % (name, result[1]))
 
     plain = [case_good, case_jump, case_refused, case_broken, case_level_stuck, case_order_late, case_order_none, case_purge_after,
-             case_no_hog, case_default_hog, case_dead_hog, case_hog_running, case_void]
+             case_no_hog, case_default_hog, case_dead_hog, case_no_level, case_hog_running, case_void]
     slow = [case_deadlock, case_hog_timer]
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futures = [(f.__name__, pool.submit(f)) for f in plain + slow]
