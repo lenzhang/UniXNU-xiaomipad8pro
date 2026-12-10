@@ -55,6 +55,7 @@ extern "C" {
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
+#include "Sm8750Rpmh.h"
 #include "PianoAdsp.h"   // the firmware partition reader PianoAdspFirmware.c provides (piano_fw_*)
 #include "PianoCdspPlan.h"
 #include "PianoCdspGlink.h"
@@ -69,9 +70,6 @@ public:
     IOReturn setPowerState(unsigned long state, IOService *provider) override;
 };
 
-// PianoA830's DRV-2 owner word (adreno830/platform/sm8750): one 32-bit word, 0 free. PianoCdsp.json names PianoA830 as
-// a library, so the KC linker resolves this to the single copy; the protocol is A830's (compare-exchange, 10 us steps).
-extern "C" volatile uint32_t sm8750_rpmh_drv2_owner;
 extern "C" volatile uint32_t piano_mm_votes_owner;
 extern "C" volatile uint32_t piano_mm_votes[PIANO_MM_WORDS];
 
@@ -82,7 +80,7 @@ constexpr uint32_t kClientAop = 0, kClientCdsp = PIANO_CDSP_IPCC_CLIENT, kSignal
 constexpr uint32_t ipccId(uint32_t client, uint32_t signal) { return client << 16 | (signal & 0xffff); }
 
 constexpr uint64_t kSmem = 0x81d00000, kSmemSize = 0x200000, kMutex = 0x1f40000 + 3 * 0x1000, kIpcc = 0x406000, kAoss = 0xc300000;
-constexpr uint64_t kRscDrv = 0x16520000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
+constexpr uint64_t kRscDrv = 0x16520000, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
 constexpr uint32_t kRemotePid = PIANO_CDSP_REMOTE_PID, kItemIn = PIANO_CDSP_SMP2P_IN, kItemOut = PIANO_CDSP_SMP2P_OUT;
 constexpr uint32_t kItemCrash = PIANO_CDSP_CRASH_ITEM;
 constexpr uint32_t kItemGlinkDesc = PIANO_CDSP_GLINK_DESC, kItemGlinkTx = PIANO_CDSP_GLINK_TX, kItemGlinkRx = PIANO_CDSP_GLINK_RX;
@@ -90,7 +88,6 @@ constexpr uint32_t kGlinkFifo = PIANO_CDSP_GLINK_FIFO;
 constexpr uint32_t kFatal = PIANO_CDSP_SLAVE_FATAL, kReady = PIANO_CDSP_SLAVE_READY, kHandover = PIANO_CDSP_SLAVE_HANDOVER;
 constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvSend = 8, kEvStop = 16, kEvRestart = 32;
 constexpr uint32_t kDrv2Tag = 0x43445350;  // "CDSP"
-constexpr unsigned kDrv2Steps = 200000, kDrv2StepUs = 10;
 
 PianoCdspKnobs gKnobs = piano_cdsp_knobs_default();
 
@@ -164,7 +161,6 @@ int gStopEntry = -1;
 QcomQmp gQmp;
 QcomGlink gGlink;
 bool gGlinkStarted;
-QcomRscLayout gLayout;
 volatile uint32_t gPending;
 bool gPollEdge;
 
@@ -246,7 +242,6 @@ bool mapAll() {
     else if (!mapWindow(gRsc, kRscDrv, 0x10000)) which = 5;
     if (which) {gError = which; return false;}
     gSmem = {gSmemW.va, (uint32_t)kSmemSize};
-    gLayout = qcom_rsc_layout(rd(gRsc, 0));
     return true;
 }
 
@@ -285,98 +280,25 @@ QcomRpmhResource gMxc, gNsp, gBcm;
 uint32_t gMxcIdx, gNspIdx;
 bool gMxcHeld, gNspHeld, gBcmHeld;
 
-// The DRV-2 owner word, PianoA830's protocol with our own tag: one holder programs the TCS at a time.
-bool drv2Acquire(uint32_t *waits) {
-    for (uint32_t n = 0;; ++n) {
-        uint32_t expected = 0;
-        if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, kDrv2Tag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            *waits = n;
-            return true;
-        }
-        if (n == kDrv2Steps) {*waits = n; return false;}
-        IODelay(kDrv2StepUs);
-    }
+// PianoA830 owns the DRV-2 transport, including IRQ setup before trigger and
+// reclamation under the shared owner lock. Use the same entry point as PianoDpu.
+uint32_t rscRead(void *, uint32_t offset) {return rd(gRsc, offset);}
+void rscWrite(void *, uint32_t offset, uint32_t value) {
+    if (gKnobs.trace) say("rsc: write +%#x = %#x", offset, value);
+    wr(gRsc, offset, value);
 }
-void drv2Release() {__atomic_store_n(&sm8750_rpmh_drv2_owner, 0, __ATOMIC_RELEASE);}
-
-uint32_t rscRead(uint64_t at) {return rd(gRsc, kRscTcs + at);}
-void rscWrite(uint64_t at, uint32_t value, const char *what) {
-    if (gKnobs.trace) say("rsc: write %s (+%#llx) = %#x", what, (unsigned long long)(kRscTcs + at), value);
-    wr(gRsc, kRscTcs + at, value);
-    if (gKnobs.trace) say("rsc: written %s, reads %#x", what, rd(gRsc, kRscTcs + at));
-}
-
-// One active-only request with the plan's commands in an idle active TCS, completed by the TCS's own IRQ_STATUS bit
-// (PianoRpmhIrqOnly.h; piano-rpmh-irq-only=0 keeps the old OR with the CMD_STATUS words, as the ADSP driver's A/B).
-// A completed TCS is reclaimed (qcom_rpmh_finish); one that did not complete is left in flight and never used again.
-constexpr unsigned kActiveTcs = 3;
-constexpr uint32_t kCmdCompleted = 1u << 16;
-bool gTcsStuck[kActiveTcs];
+void rscDelay(void *, uint32_t us) {if (us >= 1000) IOSleep(us / 1000); else IODelay(us);}
+const Sm8750RpmhIo kRscIo = {nullptr, rscRead, rscWrite, rscDelay};
 uint32_t gRpmhIrqOnly = 1;
 
-int voteLocked(const uint32_t *addresses, const uint32_t *values, unsigned count, const char *why) {
-    const QcomRscLayout &l = gLayout;
-    const uint32_t id = rd(gRsc, 0), major = (id >> 16) & 0xff;
-    say("rsc: %s: %u commands; DRV id %#x (version %u.%u: %s register layout)", why, count,
-        id, major, (id >> 8) & 0xff, major >= 3 ? "v3" : "v2");
-    static const unsigned kOrder[kActiveTcs] = {1, 2, 0};
-    int tcs = -1;
-    for (unsigned t = 0; t < kActiveTcs; ++t) {
-        const uint64_t base = (uint64_t)l.tcs_stride * t;
-        const uint32_t status = rscRead(base + l.status), control = rscRead(base + l.control), enable = rscRead(base + l.cmd_enable);
-        say("rsc: TCS %u: DRV_STATUS %#x (%s), CONTROL %#x, CMD_ENABLE %#x%s", t, status, status ? "idle" : "busy", control, enable,
-            gTcsStuck[t] ? ", left in flight earlier" : "");
-    }
-    for (unsigned k = 0; k < kActiveTcs && tcs < 0; ++k) {
-        const unsigned t = kOrder[k];
-        if (!gTcsStuck[t] && rscRead((uint64_t)l.tcs_stride * t + l.status)) tcs = (int)t;
-    }
-    if (tcs < 0) {say("rsc: no idle active TCS: no vote sent"); return -16;}
-    const uint64_t base = (uint64_t)l.tcs_stride * (unsigned)tcs;
-    const uint32_t bit = 1u << tcs, irqEnable = rscRead(0), irqStatus = rscRead(l.irq_status);
-    if (irqStatus & bit) rscWrite(l.irq_clear, bit, "IRQ_CLEAR (stale completion)");
-    QcomRpmhWrite writes[3 * 4 + 6];
-    const unsigned n = qcom_rpmh_active_request(&l, (unsigned)tcs, addresses, values, count, writes, sizeof writes / sizeof writes[0]);
-    if (!n) {say("rsc: the request's writes did not fit (%u commands)", count); return -2;}
-    for (unsigned i = 0; i < n; ++i)
-        rscWrite(writes[i].offset, writes[i].value,
-                 i == 0 ? "CONTROL (clear)" : i == 1 ? "IRQ_CLEAR" : i + 1 >= n ? "CONTROL (mode/trigger)" : "command");
-    rscWrite(0, irqEnable | bit, "IRQ_ENABLE");
-    uint32_t irq = 0, all = kCmdCompleted;
-    unsigned waited = 0;
-    for (;; ++waited) {
-        irq = rscRead(l.irq_status) & bit;
-        all = kCmdCompleted;
-        for (unsigned c = 0; c < count; ++c) all &= rscRead(base + (uint64_t)l.cmd_stride * c + l.cmd_data + 4);
-        if (pianoRpmhDone(gRpmhIrqOnly, irq, all, kCmdCompleted) || waited >= 100) break;
-        IOSleep(1);
-    }
-    const bool completed = pianoRpmhDone(gRpmhIrqOnly, irq, all, kCmdCompleted);
-    say("rsc: %s after %u ms: IRQ_STATUS bit %s, commands' CMD_STATUS %#x", completed ? "completed" : "NOT completed", waited,
-        irq ? "set" : "clear", all);
-    if (completed) {
-        QcomRpmhWrite fin[3];
-        const unsigned f = qcom_rpmh_finish(&l, (unsigned)tcs, fin, 3);
-        for (unsigned i = 0; i < f; ++i) rscWrite(fin[i].offset, fin[i].value, "reclaim");
-    } else {
-        gTcsStuck[tcs] = true;
-        say("rsc: TCS %d left as it is (in flight); not used again", tcs);
-    }
-    rscWrite(0, irqEnable, "IRQ_ENABLE (as it was)");
-    return completed ? 0 : -60;
-}
-
-int vote(const uint32_t *addresses, const uint32_t *values, unsigned count, const char *why) {
-    uint32_t waits = 0;
-    const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-    if (held) say("rsc: the DRV-2 lock is held by %#x; waiting", held);
-    if (!drv2Acquire(&waits)) {
-        say("rsc: the DRV-2 lock stayed held by %#x for 2 s: no vote sent", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE));
-        return -16;
-    }
-    if (waits) say("rsc: DRV-2 lock taken after %u waits of %u us", waits, kDrv2StepUs);
-    const int rc = voteLocked(addresses, values, count, why);
-    drv2Release();
+int vote(uint32_t address, uint32_t value, const char *why) {
+    const Sm8750RpmhCmd cmd = {address, value};
+    Sm8750RpmhResult result = {};
+    const int rc = Sm8750RpmhWriteActive(&kRscIo, &cmd, 1, 1, &result);
+    say("rsc: %s: addr %#x word %#x, DRV id %#x TCS %d step %u rc %d, "
+        "IRQ_ENABLE %#x IRQ_STATUS %#x DRV_STATUS %#x CMD_STATUS %#x (%u polls)",
+        why, address, value, result.hardware, (int)result.tcs, result.step, rc,
+        result.irq_enable, result.irq_status, result.status, result.command[0], result.polls);
     return rc;
 }
 
@@ -388,7 +310,7 @@ int mxcLevel(void *, unsigned resource, uint32_t vlvl, uint32_t *level) {
 }
 int mxcSend(void *, const PianoMmCmd *cmds, unsigned count) {
     if (count != 1) return PianoMmArgument;
-    return vote(&cmds[0].addr, &cmds[0].data, count, "shared MXC proxy");
+    return vote(cmds[0].addr, cmds[0].data, "shared MXC proxy");
 }
 void mxcSleep(void *, uint32_t ms) {IOSleep(ms);}
 const PianoMmVotesOps gMmOps = {nullptr, mxcAddress, mxcLevel, mxcSend, mxcSleep, nullptr};
@@ -407,7 +329,7 @@ int setMxcProxy(uint32_t level) {
 int voteNsp(bool on) {
     if (on) gNspHeld = true; // an incomplete request may still take effect
     const uint32_t level = on ? gNspIdx : 0;
-    const int rc = vote(&gNsp.address, &level, 1, "NSP proxy");
+    const int rc = vote(gNsp.address, level, "NSP proxy");
     if (!rc) gNspHeld = on;
     return rc;
 }
@@ -416,7 +338,7 @@ int voteBcm(bool on) {
     const uint32_t word = piano_cdsp_bcm_word(on ? PIANO_CDSP_BCM_KBPS : 0, &gBcm);
     if (!word || !gBcm.address) return -EINVAL;
     if (on) gBcmHeld = true;
-    const int rc = vote(&gBcm.address, &word, 1, "CO0 bandwidth");
+    const int rc = vote(gBcm.address, word, "CO0 bandwidth");
     if (!rc) gBcmHeld = on;
     return rc;
 }

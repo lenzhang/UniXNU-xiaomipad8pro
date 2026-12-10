@@ -11,6 +11,7 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoCdsp
 W=$D/package/PianoPower
+A=$D/package/PianoA830/adreno830/platform/sm8750
 T=$D/out/native-kexts/PianoCdsp/host-tests; mkdir -p "$T"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -I "$W" -c "$P/PianoCdspPlan.c" -o "$T/PianoCdspPlan.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$D/package/include" -c "$W/QcomRpmh.c" -o "$T/QcomRpmh.o"
@@ -21,12 +22,12 @@ T=$D/out/native-kexts/PianoCdsp/host-tests; mkdir -p "$T"
 "$T/cdsp_plan_host" || { echo "Error: PianoCdsp plan host tests failed" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" PianoCdsp "$P/PianoCdsp.cpp" "$P/PianoCdspPlan.c" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$W/Sm8750Scm.c" "$W/QcomSmem.c" "$W/QcomSmp2p.c" "$W/QcomGlink.c" "$W/QcomQmp.c" "$W/QcomRpmh.c" "$W/QcomMdt.c" \
-  -I "$P" -I "$W" --obj "${K27_OBJ:-k27-native-obj}"
+  -I "$P" -I "$W" -I "$A" --obj "${K27_OBJ:-k27-native-obj}"
 # Compile the shared codecs into this bundle. Several earlier kexts define the same
 # symbols, so resolving these names across bundles would be ambiguous in the KC.
 # The shared firmware reader, mailbox and regulator/SCM locks still have one owner.
 . "$D/tooling/k27/kext-inputs.sh"
 KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoCdsp/objects.json" "$KERNEL" \
-  --library-prefix _piano_fw_ --library-prefix _sm8750_rpmh_drv2_owner \
+  --library-prefix _piano_fw_ --library-prefix _Sm8750RpmhWriteActive \
   --library-prefix _piano_mm_votes --library-prefix _piano_aoss_ --library-prefix _sm8750_scm_owner | cut -c1-160 >&2
