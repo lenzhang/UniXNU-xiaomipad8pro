@@ -1805,6 +1805,9 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
     static uint32_t sampled;
     const bool sample=!(__atomic_fetch_add(&sampled,1,__ATOMIC_RELAXED)&255);
     const uint64_t t0=sample?nowUs():0;
+    /* The whole Submit, the ring-space retries of a full ring included, is one submission in progress: the core's frees take no
+     * snapshot meanwhile (NativeAdrenoUserClient::submitting_), since this connection's lock is dropped between two tries. */
+    box_->core.submitBegin();
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {
 #ifdef ADRENO830_MACOS
@@ -1853,6 +1856,7 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
                 IOSleep(1);
         },
         []{return nowUs();});
+    box_->core.submitEnd();
     if(status==kIOReturnSuccess) {
         adreno830_status_add64(&adreno830_status.submits,1);
         adreno830_dcvs_submit();

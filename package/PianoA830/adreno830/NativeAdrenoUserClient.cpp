@@ -581,8 +581,9 @@ IOReturn NativeAdrenoUserClient::parkEntries(Entry *only)
     if(!access.allowed())return kIOReturnBusy;
     /* The window must be idle here, unlike freeBo: a refused park leaves the object mapped and its user free to use it, so a
      * later request cannot be told from a retry of this one, and a job submitted in between may still name it. Only a free
-     * carries a promise (the user is done with the object), so only a free remembers a snapshot. */
-    if(submit_->retireCompleted() || ownRangeOutstanding())return kIOReturnBusy;
+     * carries a promise (the user is done with the object), so only a free remembers a snapshot. A Submit in progress counts as
+     * work: its job may land before this pass ends. */
+    if(submit_->retireCompleted() || ownRangeOutstanding() || __atomic_load_n(&submitting_,__ATOMIC_ACQUIRE))return kIOReturnBusy;
 
     struct Candidates {Entry *entries;size_t count;};
     Candidates candidates{only?only:entries_,only?1:fresh_};
@@ -792,12 +793,15 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
             bool outstanding=false;uint32_t newest=0;
             const IOReturn swept=submit_->retireRangeSince(queue_base_,NativeAdrenoAbiMaxQueues,context_,entry->retire_fence,
                 &outstanding,&newest);
+            /* A Submit of this connection in progress may still land a job that began before this free: until it ended, "nothing
+             * outstanding" says nothing, so no snapshot is taken. */
+            const bool submitting=__atomic_load_n(&submitting_,__ATOMIC_ACQUIRE);
             if(swept)blocked=kIOReturnBusy;
-            else if(outstanding) {
+            else if(outstanding || (submitting && !entry->retire_fence)) {
                 /* Bounded retirement: the first refusal remembers the newest fence in flight, the jobs that may reach this BO. The
                  * user is done with the object, so a job submitted later cannot name it: once the CP passed that fence the free
                  * goes through although the connection kept submitting. */
-                if(!entry->retire_fence)entry->retire_fence=newest;
+                if(outstanding && !submitting && !entry->retire_fence)entry->retire_fence=newest;
                 blocked=kIOReturnBusy;
             } else entry->retire_fence=0;
         } else

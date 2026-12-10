@@ -524,8 +524,11 @@ BOs outside the pool; WindowServer 1061 MiB of own BOs and 92 of imports). What 
   back-to-back submissions never left: under sustained load every free stayed Busy and each retired BO kept its backing and its
   IOVA. Parking keeps the idle rule: a refused park leaves the BO mapped and its user's, so a later Volatile request or reclaim
   sweep could not be told from a retry, and a job submitted in between may still name the BO. Turnip releases a BO whose purge
-  answered Busy (Mesa 0028) instead of caching it, and that free is bounded. `test_p1vm` runs 1000 turns each of a free, a purge
-  and the reclaim sweep with two jobs always in flight.
+  answered Busy (Mesa 0028) instead of caching it, and that free is bounded. No snapshot is taken, and no park made, while a
+  Submit of the connection is in progress (`NativeAdrenoUserClient::submitBegin`/`submitEnd`, around the wrapper's whole retry
+  loop): the connection's lock is dropped between two tries of a full ring, and the job such a Submit is about to land began
+  before a free that ran in between. `test_p1vm` runs 1000 turns each of a free, a purge and the reclaim sweep with two jobs
+  always in flight.
 
 The new lines: after a refused BoMap's `call failed` line, why: `gpu BoMap refused by the VM: table ranges full, 16384 needed, 11200
 free of 524288 (iova 0x..., 65536 KiB in 16384 ranges)`, `... mapping records full, N of 32768`, `... the render server's reserve,

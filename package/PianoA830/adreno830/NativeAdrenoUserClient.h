@@ -188,6 +188,11 @@ class NativeAdrenoUserClient final {
     bool open_=false;
     size_t suspended_maps_=0,resume_maps_=0;
     bool residency_failed_=false;
+    /* UniXNU-piano (2026-12-11): Submit calls of this connection in progress, the wrapper's ring-space retries included. The
+     * wrapper brackets each with submitBegin/submitEnd. The connection's own lock already keeps a free off a Submit in progress,
+     * but that lock is dropped between two tries of a full ring, and a job landing from such a try began before a free that ran
+     * in between: no free takes its snapshot while one is in progress. Any thread (atomic). */
+    uint32_t submitting_=0;
     void suspendMapping(Entry &);
     IOReturn resumeEntry(Entry &);
     IOReturn resumeConnection();
@@ -238,6 +243,9 @@ public:
     bool ownRangeOutstanding() const;
     /* Refuses while any object is live or any of this client's jobs is unobserved. */
     IOReturn close();
+    /* A Submit of this connection began and ended (the IOKit wrapper, around its whole retry loop). */
+    void submitBegin() {__atomic_add_fetch(&submitting_,1u,__ATOMIC_ACQ_REL);}
+    void submitEnd() {__atomic_sub_fetch(&submitting_,1u,__ATOMIC_ACQ_REL);}
     /* Connection teardown: waits for every outstanding job, then unmaps and frees every object, closes every queue and
      * closes the client. An object that refuses (never released objects, a release that failed) stays live and the call answers the
      * first refusal, but every other object is still freed: one refusal no longer keeps every later object of the connection for

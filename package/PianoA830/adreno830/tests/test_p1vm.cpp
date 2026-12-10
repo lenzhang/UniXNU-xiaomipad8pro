@@ -738,6 +738,46 @@ static void purgeNeedsTheWindowIdle()
     q.client.reclaim(false);
     OK(!q.p.vm.pagedLeaf(at));
     OK(q.free(q.client,y)==kIOReturnSuccess);
+    /* Nothing outstanding but a Submit in progress: a park waits too, its job may land first. */
+    const uint64_t z=q.make(q.client,at);
+    q.client.submitBegin();
+    OK(q.purge(z,NativeAdrenoPurgeableVolatile,&previous)==kIOReturnBusy && q.p.vm.pagedLeaf(at));
+    q.client.submitEnd();
+    OK(!q.purge(z,NativeAdrenoPurgeableVolatile,&previous) && !q.p.vm.pagedLeaf(at));
+    OK(q.free(q.client,z)==kIOReturnSuccess);
+    CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
+    down(q.p);
+}
+
+/* A Submit in progress: the wrapper drops the connection's lock between two tries of a full ring, so the job it is about to land
+ * began before a free that runs in between and may name the BO. No snapshot is taken until the Submit ended, so that job is in
+ * the snapshot. */
+static void freeDuringASubmission()
+{
+    Pipeline q(UINT64_C(0x7d20000000),4*Pipeline::page);
+    const uint64_t base=UINT64_C(0x7d20000000),at=base+Pipeline::page;
+    const uint64_t cmd=q.make(q.client,base),x=q.make(q.client,at);
+    q.client.submitBegin();
+    const Pipeline::Job a=q.job(q.client,cmd,base);
+    OK(q.free(q.client,x)==kIOReturnBusy && q.p.vm.pagedLeaf(at));   /* work in flight and a Submit in progress: no snapshot yet */
+    const Pipeline::Job b=q.job(q.client,cmd,base);                  /* it lands: it began before this free */
+    q.client.submitEnd();
+    OK(q.free(q.client,x)==kIOReturnBusy && q.p.vm.pagedLeaf(at));   /* its fence is in the snapshot now */
+    q.complete(a);
+    OK(q.free(q.client,x)==kIOReturnBusy && q.p.vm.pagedLeaf(at));   /* b still executes */
+    q.complete(b);
+    OK(q.free(q.client,x)==kIOReturnSuccess && !q.p.vm.pagedLeaf(at));
+    /* Nothing outstanding and no Submit in progress: at once. Nothing outstanding but a Submit in progress: it waits. */
+    const uint64_t y=q.make(q.client,at);
+    OK(q.free(q.client,y)==kIOReturnSuccess && !q.p.vm.pagedLeaf(at));
+    const uint64_t z=q.make(q.client,at);
+    q.client.submitBegin();
+    OK(q.free(q.client,z)==kIOReturnBusy && q.p.vm.pagedLeaf(at));
+    const Pipeline::Job c=q.job(q.client,cmd,base);
+    q.client.submitEnd();
+    OK(q.free(q.client,z)==kIOReturnBusy && q.p.vm.pagedLeaf(at));
+    q.complete(c);
+    OK(q.free(q.client,z)==kIOReturnSuccess && !q.p.vm.pagedLeaf(at));
     CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
     down(q.p);
 }
@@ -996,6 +1036,7 @@ int main(int argc,char **argv)
     publishFailure();
     retireSnapshot();
     purgeNeedsTheWindowIdle();
+    freeDuringASubmission();
     pipelinedRetirement();
     const unsigned replayed=replay(false);
     std::printf("PASS: paged GPU VM (GPU-PAGED P1): %u checks: the paged root encodes the live pool's image but TTBR0; leaves from each BO's "
@@ -1003,7 +1044,8 @@ int main(int argc,char **argv)
         "(TLBIVAL <= 512 pages, else TLBIASID); the tick's trim: one TLBIASID + TLBSYNC, pages freed only after it; reserve-then-"
         "commit refusals (table cap, a list that cannot grow), 8 GiB of cap-free admission; a failed "
         "sync or publish poisons and keeps every page; bounded indirect retirement: retireRangeSince's snapshot cut, a refused park keeps "
-        "no snapshot (a Volatile request still needs the window idle, its BO going through the free), then a connection "
+        "no snapshot (a Volatile request still needs the window idle, its BO going through the free), no snapshot while a Submit of the "
+        "connection is in progress either (the job it lands began before the free), then a connection "
         "that never goes idle frees an unlisted BO one snapshot later 1000 turns each as a free, as a purge and as a reclaim sweep "
         "(%u refusals, %u released, 2 live objects, never a release while a job of the snapshot was in flight); replay of the "
         "gpu-paged0c H-on peak at 1/16 bytes: %u objects, 0 refused\n",
