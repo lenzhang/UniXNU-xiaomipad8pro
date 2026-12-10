@@ -41,11 +41,17 @@ regression boot, B2 PAS and GLINK, and B3 calculator round trip require a tablet
 
 ### PAS completes and ready times out
 
-The piano boot DT and the SM8750 Linux DTSI both assign CDSP SMP2P item 94
-to `master-kernel` and item 432 to `slave-kernel`. PianoCdsp publishes and
-polls these in the APPS/CDSP private SMEM partition (PIDs 0 and 5). It reads
-the separate failure-reason item 601 from the global partition. The firmware's
-initial failure-reason text can be present before CDSP publishes ready.
+The piano boot DT and the SM8750 Linux DTSI list CDSP SMP2P items `<94 432>`
+in **inbound, outbound** order from the APPS host's perspective. The CDSP
+firmware writes `slave-kernel` to item 94 and reads `master-kernel` from
+item 432. The step3.6.1 driver uses the inverse directions in the APPS/CDSP
+private SMEM partition (PIDs 0 and 5). It publishes item 94 and then waits on
+item 432, which the host itself should have published. This accounts for the
+item-discovery timeout at step 18. The DSP writes its initial failure-reason
+text to separate global item 601 before the SMP2P handshake.
+
+The analysis selects a single correction to the CDSP item directions.
+The corrected handshake still needs silicon qualification.
 
 The boot DT has consecutive `no-map` carveouts for the PAS 18 image
 (`0x9d200000 + 0x1900000`) and PAS 0x25 DTB (`0x9eb00000 + 0x80000`).
