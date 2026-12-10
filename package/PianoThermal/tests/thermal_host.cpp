@@ -1030,19 +1030,20 @@ static void testActiveTicks()
   CHECK(busyPermilleActive(1, UINT64_MAX, 0) == 1000 && busyPermilleActive(UINT64_MAX, UINT64_MAX, 1) == 1000);
 }
 
-// The performance governor polls every 5 ms while PROCESSOR_CPU_LOAD_INFO advances in 10 ms ticks. Round the cumulative active time
-// to the nearest tick: the averages are exact over each second, and a 90-100 % burst has two active ticks by 20 ms.
-static uint64_t quantizedActiveTicks(uint64_t atMs, uint32_t permille)
-{
-  return (atMs * permille + 5000) / 10000;
-}
+// XNU truncates cumulative USER and SYSTEM time independently at the 10 ms tick boundary. The initial remainder (in
+// thousandths of a millisecond) represents active time carried over at the start of the test.
+struct QuantizedCounter {
+  uint32_t permille = 0, initialRemainder = 0;
+  uint64_t ticksAt(uint64_t atMs) const { return (atMs * permille + initialRemainder) / 10000; }
+};
 
 struct QuantizedRun {
-  int firstCeilingMs = -1;
+  int firstCeilingMs = -1, firstBelowCeilingMs = -1;
+  int32_t peakBusy = -1;
   unsigned maxAfter150Ms = 0, finalLevel = 0;
 };
 
-static QuantizedRun runQuantized5ms(uint32_t permille, unsigned boot)
+static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, QuantizedCounter system = {})
 {
   Governor g;
   g.init(CpuMode::govern, highPower(), kNcc1, 16, 15, boot);
@@ -1050,8 +1051,9 @@ static QuantizedRun runQuantized5ms(uint32_t permille, unsigned boot)
   CHECK(load.read(0, 0, 0, false) == -1);
   QuantizedRun run;
   for (uint64_t atMs = 5; atMs <= 1000; atMs += 5) {
-    const uint64_t active = quantizedActiveTicks(atMs, permille) * kTickNs;
+    const uint64_t active = (user.ticksAt(atMs) + system.ticksAt(atMs)) * kTickNs;
     const int32_t busy = load.read(atMs * 1000000ull, active, 0, false);
+    if (busy > run.peakBusy) run.peakBusy = busy;
     if (busy >= 0) {
       // The adaptive performance governor's real 5 ms poll and 100 ms down hold (PianoThermal.cpp cpuTick).
       g.tick({uint32_t(busy), PowerSource::external, 0, 5 * 1000000ull, 100 * 1000000ull});
@@ -1059,6 +1061,7 @@ static QuantizedRun runQuantized5ms(uint32_t permille, unsigned boot)
       g.enforce(PowerSource::external);
     }
     if (g.level() == 15 && run.firstCeilingMs < 0) run.firstCeilingMs = int(atMs);
+    if (g.level() < 15 && run.firstBelowCeilingMs < 0) run.firstBelowCeilingMs = int(atMs);
     if (atMs >= 150 && g.level() > run.maxAfter150Ms) run.maxAfter150Ms = g.level();
   }
   run.finalLevel = g.level();
@@ -1070,13 +1073,13 @@ static void testQuantized5msPolling()
   // Fail-before on r1: one 10 ms tick in a 5 ms sample clamps to 1000 permille, hits hispeed and clears the 100 ms down hold.
   // At 2 % it reaches the ceiling on every tick; at 15 % the ticks arrive often enough to pin the governor there.
   for (uint32_t permille : {20u, 150u, 200u}) {
-    const QuantizedRun light = runQuantized5ms(permille, 15);
+    const QuantizedRun light = runQuantized5ms({permille, 5000}, 15);
     CHECK(light.finalLevel == 0);
     CHECK(light.maxAfter150Ms < 15);   // no quantized light-load spike may reach hispeed / the High Power ceiling
   }
   // A real burst is not delayed by the 50 ms average: two quantized active ticks in 20 ms take the short heavy-load path.
   for (uint32_t permille : {900u, 950u, 1000u}) {
-    const QuantizedRun heavy = runQuantized5ms(permille, 0);
+    const QuantizedRun heavy = runQuantized5ms({permille, 5000}, 0);
     CHECK(heavy.firstCeilingMs >= 0 && heavy.firstCeilingMs <= 20);
     CHECK(heavy.finalLevel == 15);
   }
@@ -1096,6 +1099,21 @@ static void testQuantized5msPolling()
     if (atMs == 5 || atMs == 95) CHECK(boost.khz(boost.level()) >= 1958400);
   }
   CHECK(boost.level() == 0);   // releasing the floor still uses the ordinary 100 ms down hold
+}
+
+static void testIndependentActiveTicks()
+{
+  // 10% USER + 10% SYSTEM truncates to a pair of ticks every 100 ms. Offset SYSTEM far enough to move its tick one
+  // poll earlier or half a period earlier. Cover 25% total load as well (two ticks every 80 ms when aligned).
+  for (uint32_t permille : {100u, 125u}) {
+    for (uint32_t systemLeadMs : {0u, 5u, 40u}) {
+      const QuantizedRun light = runQuantized5ms({permille}, 15, {permille, systemLeadMs * permille});
+      CHECK(light.peakBusy <= 400);        // a pair contributes at most 20 ms in the 50 ms window
+      CHECK(light.firstBelowCeilingMs == 145);   // 50 ms to fill, then twenty 5 ms decisions including that poll
+      CHECK(light.maxAfter150Ms < 15);
+      CHECK(light.finalLevel == 0);
+    }
+  }
 }
 
 static void testGovernor()
@@ -2949,6 +2967,7 @@ int main(int argc, char **argv)
   testLoadWindow();
   testActiveTicks();
   testQuantized5msPolling();
+  testIndependentActiveTicks();
   testGovernor();
   testScmiRetry();
   testThermalBoostHandoffs();
