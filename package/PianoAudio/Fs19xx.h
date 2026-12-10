@@ -86,6 +86,16 @@ typedef struct {
 enum {Fs19xxAbsent = 0, Fs19xxIdentified, Fs19xxReady, Fs19xxPlaying, Fs19xxFailed};
 enum {Fs19xxOk = 0, Fs19xxErrBus = -1, Fs19xxErrId = -2, Fs19xxErrTimeout = -3, Fs19xxErrState = -4, Fs19xxErrArg = -5};
 
+/* An amplifier's block in the preset container (fs19xx.fsm, below): what fs19xx_configure writes. */
+typedef struct {
+    const uint8_t *common;        /* common_count units of 4 bytes */
+    uint32_t common_count;
+    const uint8_t *scenes;        /* scene_count units of 6 bytes */
+    uint32_t scene_count;
+    uint16_t tcoef;               /* speaker info word 1, 0 when absent */
+    uint16_t version, type;
+} Fs19xxPreset;
+
 typedef struct {
     const Fs19xxBus *bus;
     uint8_t address;
@@ -99,6 +109,11 @@ typedef struct {
     uint32_t waits_missed;        /* preset waits whose condition never came */
     uint32_t otp_unlocks;         /* preset writes of the OTP access key (logged) */
     int last_error;
+    /* The read-back after fs19xx_configure: the block it wrote, and that no status read has seen the amplifier since. Set by a
+     * configure that succeeded; ended by the first fs19xx_read_status or by a start. preset is valid only while unchecked (its lists
+     * point into the owner's preset data). */
+    Fs19xxPreset preset;
+    int unchecked;
 } Fs19xx;
 
 void fs19xx_init_amp(Fs19xx *a, const Fs19xxBus *bus, uint8_t address);
@@ -122,14 +137,6 @@ int fs19xx_probe(Fs19xx *a);
 #define FSM_SCENE_MUSIC 0x0001u
 enum {FsmOk = 0, FsmShort = -1, FsmBadSize = -2, FsmBadCrc = -3, FsmBadIndex = -4, FsmNoBlock = -5, FsmInvalid = -6,
       FsmWrongDevice = -7, FsmBadList = -8};
-typedef struct {
-    const uint8_t *common;        /* common_count units of 4 bytes */
-    uint32_t common_count;
-    const uint8_t *scenes;        /* scene_count units of 6 bytes */
-    uint32_t scene_count;
-    uint16_t tcoef;               /* speaker info word 1, 0 when absent */
-    uint16_t version, type;
-} Fs19xxPreset;
 /* CRC-16 (polynomial 0x8005 reflected, initial value 0), the container's checksum. */
 uint16_t fsm_crc16(const uint8_t *data, uint32_t length);
 /* The container's header: FsmOk and the number of descriptors, or an error. */
@@ -148,14 +155,16 @@ uint16_t fs19xx_filter(uint8_t reg, uint16_t value, int *changed);
 
 /* Configure an identified amplifier from its preset block, powered down: soft reset (until CHIPINI reads 0x0003 or 0x0300, 5 tries),
  * the speaker coefficient, the common table, the music scene, then shut down. The coefficient write and the units' reads and writes
- * take the bounded retry of fs19xx_unit. State Ready. */
+ * take the bounded retry of fs19xx_unit. State Ready, then unchecked until its first fs19xx_read_status (the read-back): the block is
+ * kept for that read's second attempt, so the preset data must stay valid until then. */
 int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p);
 /* Power up a Ready amplifier with the bit clock running: 48 kHz / 6.144 MHz only; the gain is capped. muted: leave the DAC muted
  * (fs19xx_mute(a, 0) later). State Playing; on an error the amplifier is shut down again and the state is Failed. */
 int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, int muted);
 /* Bus-only phases used by the synchronous wrapper and the live worker. Finish
  * start after at least FS19XX_START_WAIT_US from the end of power-up. On error
- * or cancellation the caller must shut down or reset the amp. */
+ * or cancellation the caller must shut down or reset the amp. fs19xx_start_prepare
+ * takes the amplifier as its configure left it: the read-back after it is over. */
 #define FS19XX_START_WAIT_US 10000u
 int fs19xx_start_prepare(Fs19xx *a);
 int fs19xx_start_power(Fs19xx *a, unsigned gain, int muted);
@@ -172,6 +181,12 @@ typedef struct {
     int ok;                       /* every read answered */
     uint16_t status, digstat, pwrctrl, sysctrl, volctrl, dacctrl;
 } Fs19xxStatus;
+/* The six status registers, each read once, all six even after one fails: Fs19xxOk and ok = 1 when every read answered, else Fs19xxErrBus
+ * and ok = 0. The first read after fs19xx_configure is level 5's read-back: each register takes the preset's bounded retry (the first
+ * try, then at most 3 more, 10 ms apart, every try counted), and a budget spent resets, probes and configures the amplifier once more
+ * (its second and last configure) before it is read again the same way. Not answering then: Fs19xxErrBus, the amplifier Failed (Absent
+ * when it did not answer that probe), nothing left to start; last_error is the cause (ErrBus: a read, otherwise the reset's or the
+ * probe's own error). Every later read is one transfer per register. */
 int fs19xx_read_status(Fs19xx *a, Fs19xxStatus *s);
 /* One of the six status registers, for a monitor that yields between bus transactions.
  * The caller owns validity and publishes the snapshot only after all six succeed. */

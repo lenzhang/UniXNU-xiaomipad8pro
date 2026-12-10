@@ -297,11 +297,11 @@ int fs19xx_shutdown(Fs19xx *a)
     return fs19xx_shutdown_finish(a, r);
 }
 
-int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p)
+/* The preset once the reset is over: the speaker coefficient, the common table, the music scene, then shut down. error: the reset's own
+ * (then nothing is written and the amplifier is still shut down, as a failed configure leaves it). State Ready, or Failed. */
+static int write_preset(Fs19xx *a, const Fs19xxPreset *p, int error)
 {
-    if (a->state != Fs19xxIdentified && a->state != Fs19xxReady) return Fs19xxErrState;
-    if (!p || (p->common_count && !p->common) || (p->scene_count && !p->scenes)) return Fs19xxErrArg;
-    int r = soft_reset(a);
+    int r = error;
     if (!r) r = retried_write(a, FS19XX_REG_SPKCOEF, (uint16_t)(p->tcoef << 1));
     for (uint32_t i = 0; !r && i < p->common_count; ++i)
         r = fs19xx_unit(a, le16(p->common + 4 * i), le16(p->common + 4 * i + 2));
@@ -313,9 +313,22 @@ int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p)
     return Fs19xxOk;
 }
 
+int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p)
+{
+    if (a->state != Fs19xxIdentified && a->state != Fs19xxReady) return Fs19xxErrState;
+    if (!p || (p->common_count && !p->common) || (p->scene_count && !p->scenes)) return Fs19xxErrArg;
+    a->unchecked = 0;
+    const int r = write_preset(a, p, soft_reset(a));
+    if (r) return r;
+    a->preset = *p;
+    a->unchecked = 1;
+    return Fs19xxOk;
+}
+
 int fs19xx_start_prepare(Fs19xx *a)
 {
     if (a->state != Fs19xxReady) return Fs19xxErrState;
+    a->unchecked = 0;   /* the owner starts the amplifier: the read-back after its configure is over */
     uint16_t i2s;
     int r = fs19xx_read(a, FS19XX_REG_I2SCTRL, &i2s);
     if (!r) r = fs19xx_write(a, FS19XX_REG_I2SCTRL, (uint16_t)((i2s & ~(FS19XX_I2SCTRL_SR_MASK | FS19XX_I2SCTRL_DOE)) |
@@ -378,23 +391,60 @@ int fs19xx_mute(Fs19xx *a, int mute)
 }
 
 /* --------------------------------------------------------------------------------------------------------------- status */
-int fs19xx_read_status_field(Fs19xx *a, Fs19xxStatus *s, unsigned field)
+/* One status register into its field of the snapshot: one transfer, or the boot path's bounded retry. */
+static int status_field(Fs19xx *a, Fs19xxStatus *s, unsigned field, int retried)
 {
+    uint8_t reg;
+    uint16_t *value;
     switch (field) {
-    case 0: return fs19xx_read(a, FS19XX_REG_STATUS, &s->status);
-    case 1: return fs19xx_read(a, FS19XX_REG_DIGSTAT, &s->digstat);
-    case 2: return fs19xx_read(a, FS19XX_REG_PWRCTRL, &s->pwrctrl);
-    case 3: return fs19xx_read(a, FS19XX_REG_SYSCTRL, &s->sysctrl);
-    case 4: return fs19xx_read(a, FS19XX_REG_VOLCTRL, &s->volctrl);
-    case 5: return fs19xx_read(a, FS19XX_REG_DACCTRL, &s->dacctrl);
+    case 0: reg = FS19XX_REG_STATUS; value = &s->status; break;
+    case 1: reg = FS19XX_REG_DIGSTAT; value = &s->digstat; break;
+    case 2: reg = FS19XX_REG_PWRCTRL; value = &s->pwrctrl; break;
+    case 3: reg = FS19XX_REG_SYSCTRL; value = &s->sysctrl; break;
+    case 4: reg = FS19XX_REG_VOLCTRL; value = &s->volctrl; break;
+    case 5: reg = FS19XX_REG_DACCTRL; value = &s->dacctrl; break;
     default: return Fs19xxErrBus;
     }
+    return retried ? retried_read(a, reg, value) : fs19xx_read(a, reg, value);
 }
 
+int fs19xx_read_status_field(Fs19xx *a, Fs19xxStatus *s, unsigned field) {return status_field(a, s, field, 0);}
+
+/* The read-back's budget spent: the amplifier is reset again, probed and configured once more. The reset is the amplifier's own request
+ * (soft_reset, the reference's: not acknowledged, 15 ms, CHIPINI), since the reset lines are the owner's; then DEVID and REVID are polled
+ * as they are after the reset line, and the block is written again without another reset. Its errors are a first configure's: a reset that
+ * never completes, an amplifier that does not answer (Absent), a write that stays unanswered (shut down). */
+static int configure_again(Fs19xx *a)
+{
+    const int reset = soft_reset(a);
+    if (reset) return write_preset(a, &a->preset, reset);
+    const int probe = fs19xx_probe(a);
+    if (probe) return probe;
+    return write_preset(a, &a->preset, Fs19xxOk);
+}
+
+/* The read-back after a configure: level 5 reads the six registers of each amplifier once all four are configured, to see that each is
+ * powered down. That read met the same flap the probe and the preset meet (pad2, 2026-12-10 11:17: the top left amplifier, configured
+ * and powered down, did not answer status reads; "level 5 FAILED: a status read failed", all four held in reset, no speakers that boot;
+ * a later boot of the same image passed, 13:05). So the first status read after fs19xx_configure takes each register again within the preset's
+ * budget (the first try, then at most BUS_RETRIES more, BUS_RETRY_US apart, every try counted), and a budget spent is not the verdict at
+ * once: the amplifier is reset again, probed and configured once more (configure_again: the second and last configure attempt), then read
+ * again the same way. Still not answering, the amplifier is Failed, nothing can start it, and level 5 holds all four in reset as before.
+ * Any other status read (the level-6 poll, the live path, a read after a start) is one transfer per register, as it was. */
 int fs19xx_read_status(Fs19xx *a, Fs19xxStatus *s)
 {
     int r = 0;
-    for (unsigned field = 0; field < FS19XX_STATUS_FIELDS; ++field) r |= fs19xx_read_status_field(a, s, field);
+    if (!a->unchecked) {
+        for (unsigned field = 0; field < FS19XX_STATUS_FIELDS; ++field) r |= status_field(a, s, field, 0);
+    } else {
+        a->unchecked = 0;
+        for (unsigned field = 0; field < FS19XX_STATUS_FIELDS; ++field) r |= status_field(a, s, field, 1);
+        if (r) {
+            r = configure_again(a);
+            if (!r) for (unsigned field = 0; field < FS19XX_STATUS_FIELDS; ++field) r |= status_field(a, s, field, 1);
+            if (r && a->state == Fs19xxReady) a->state = Fs19xxFailed;   /* configured, but not seen down: nothing starts it */
+        }
+    }
     s->ok = !r;
     return r ? Fs19xxErrBus : Fs19xxOk;
 }
