@@ -5528,8 +5528,8 @@ void NativeGopDisplay::copyLoop()
         }
         if (!settled) {
             fDpCursorYield |= yieldCursor;
-            if (recoverNative && fSlot.busy) {
-                // The newer job can complete the native copy and covers the
+            if ((recoverNative || yieldCursor) && fSlot.busy) {
+                // The newer job can complete the shadow copy and covers the
                 // outstanding serial once it finishes.
                 fBusy = {};
                 IOLockUnlock(fCopyLock);
