@@ -27,6 +27,14 @@ struct ClusterTrips {
 constexpr int32_t kNearDeci = 100;          // fast polling within 10 C of a trip
 constexpr int32_t kCeilingDeci = 900;       // PianoThermal.cpp's default piano-cpufreq-hot (90 C)
 constexpr int32_t kCeilingHystDeci = 50;    // its default release: 5 C under it
+constexpr int32_t kMaxCpuTripDeci = 950, kCoolRecoveryDeci = 920;
+
+// A boot argument may set a more conservative trip. Zero requests the zone
+// default, still subject to the platform's junction ceiling.
+inline int32_t boundedCpuTripDeci(int32_t requested)
+{
+  return requested && requested < kMaxCpuTripDeci ? requested : kMaxCpuTripDeci;
+}
 
 // One sensor's trip and release point under the trips T: the ceiling (never above the zone's stock passive trip) or the stock
 // trip; the release point always under the trip.

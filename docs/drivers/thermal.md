@@ -1025,7 +1025,14 @@ The owner's direction of 2026-11-29 13:3x: macOS draws more power than Android, 
 comfort limits as long as the hardware temperatures stay safe. `Envelope.h` (portable, host tests `envelope_host`) replaces the
 stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay as they are.
 
-- **Junction**: unchanged (the 95 C step rule with its 87 C release, the 105 / 115 C emergency rules).
+- **Junction**: the CPU governor steps down at 95 °C or an earlier configured trip. In High Power with `perf=1`, full OPP,
+  the safety-envelope policy, valid skin under 40.5 °C and a normal battery, it recovers one OPP per configured recovery
+  interval under 92 °C. The full-OPP default elsewhere is 87 °C. An explicit `piano-cpufreq-fullopp-release` takes priority.
+  Losing the cool recovery conditions resets the recovery timer. Emergency trips remain in force.
+- **Hard CPU skin cap**: the governor limits c0/c1 to 748.8/1017.6 MHz from 42.5 °C using either skin policy, including
+  fixed frequencies, launch and boot boosts, and pins. It clears below 41.5 °C and holds through missing readings. It
+  composes with the other limits, including the 47 °C emergency rung. `machdep.piano_cpufreq_state` reports
+  `cool_recovery` and `skin_safety_mhz`.
 - **Skin touch safety** (`machdep.piano_cpufreq_skin_policy`, root 0/1, boot default `piano-cpufreq-skin-policy`, 1; 0 = the
   stock comfort scenes exactly as before), on the same virtual skin, in every Energy Mode:
 
@@ -1059,7 +1066,7 @@ stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay
   the GPU skin policy does not consider handheld use, so the cover no longer selects anything. The handheld envelope (table 2) stays
   reachable by root for tests only (`machdep.piano_gpu_skin_profile=1`). Skin policy 0 retains the manual tables. The 45 °C pack threshold still removes the performance floor.
   The GPU pack cap steps at 50/52/54/56/58 °C and composes with the skin cap in every Energy Mode.
-  The CPU and charging limits above retain their original thresholds. [Profile selection, GPU rungs and stock comparison](gpu-dvfs-thermal.md#docked-and-mobile-skin-bands)
+  [Profile selection, GPU rungs and stock comparison](gpu-dvfs-thermal.md#docked-and-mobile-skin-bands)
 
 ## Fix-image gate
 

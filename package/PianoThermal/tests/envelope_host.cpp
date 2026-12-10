@@ -116,6 +116,89 @@ static void testHysteresis()
   CHECK(n.stepKhz == 0 && n.boostLimitMilli == 51000 && n.boostClearMilli == 49000);
 }
 
+static void testHardSkin()
+{
+  for (unsigned c = 0; c < 2; ++c) {
+    const uint32_t *levels = c ? kNcc1 : kNcc0;
+    const uint32_t hardCap = c ? 1017600u : 748800u;
+    EnvelopeCap skin;
+    skin.update(c, true, 42499);
+    CHECK(skin.safetyCapKhz(c, true) == 0);
+    skin.update(c, true, 42500);
+    CHECK(skin.safetyCapKhz(c, false) == hardCap);
+    skin.update(c, false, 0);
+    CHECK(skin.safetyCapKhz(c, false) == hardCap);
+    skin.update(c, true, 41500);
+    CHECK(skin.safetyCapKhz(c, false) == hardCap);
+    skin.update(c, true, 41499);
+    CHECK(skin.safetyCapKhz(c, false) == 0);
+    skin.update(c, false, 0);
+    CHECK(skin.safetyCapKhz(c, true) == hardCap);
+    CHECK(skin.safetyCapKhz(c, false) == 0);
+    skin.update(c, true, 47000);
+    CHECK(skin.safetyCapKhz(c, false) == levels[0]);
+    skin.update(c, false, 0);
+    CHECK(skin.safetyCapKhz(c, false) == levels[0]);
+
+    for (CpuMode mode : {CpuMode::fixed, CpuMode::govern, CpuMode::report}) {
+      GovernorConfig config;
+      config.capKhz = kTop[c];
+      Governor g;
+      g.init(mode, config, levels, 16, 15, 15);
+      g.setBoostFloor(kTop[c]);
+      g.setRuntimeCaps(true, kTop[c], kTop[c], true);
+      g.setSkinSafetyCap(hardCap);
+      CHECK(g.khz(g.ceiling(PowerSource::external)) == hardCap);
+      CHECK(g.khz(g.boostLevel(kTop[c])) == hardCap);
+      CHECK(g.khz(g.boostRestoreLevel(15)) == hardCap);
+      if (mode != CpuMode::report) CHECK(g.khz(g.enforce(PowerSource::external)) == hardCap);
+      g.thermal({true, 0, 0, true}, 100);
+      CHECK(g.ceiling(PowerSource::external) == 0);
+      CHECK(g.boostLevel(kTop[c]) == 0 && g.boostRestoreLevel(15) == 0);
+      g.setSkinSafetyCap(0);
+      CHECK(g.ceiling(PowerSource::external) == 0);
+    }
+  }
+}
+
+static void testCoolJunctionRecovery()
+{
+  const Skin cool{true, 40499, kSkinMask};
+  CHECK(coolJunctionRecovery(true, cool, BatteryHeat::normal));
+  CHECK(!coolJunctionRecovery(false, cool, BatteryHeat::normal));
+  CHECK(!coolJunctionRecovery(true, {true, 40500, kSkinMask}, BatteryHeat::normal));
+  CHECK(!coolJunctionRecovery(true, {false, 0, 0}, BatteryHeat::normal));
+  for (auto heat : {BatteryHeat::warm, BatteryHeat::hot, BatteryHeat::critical}) {
+    CHECK(!coolJunctionRecovery(true, cool, heat));
+  }
+  CHECK(boundedCpuTripDeci(0) == 950 && boundedCpuTripDeci(1180) == 950);
+  CHECK(boundedCpuTripDeci(950) == 950 && boundedCpuTripDeci(900) == 900);
+  for (unsigned c = 0; c < 2; ++c) {
+    const Sensor &sensor = kMap[c].sensors[kMap[c].cpuFirst];
+    for (int32_t release : {870, kCoolRecoveryDeci}) {
+      const ClusterTrips trips{boundedCpuTripDeci(950), release};
+      CHECK(sensorHot(sensor, trips) == 950 && sensorRelease(sensor, trips) == release);
+      const uint32_t *levels = c ? kNcc1 : kNcc0;
+      Governor g;
+      GovernorConfig config;
+      config.stepMs = 5;
+      config.riseMs = 100;
+      g.init(CpuMode::govern, config, levels, 16, 15, 15);
+      const auto sample = [&](int32_t junction, uint64_t ms, bool valid = true) {
+        return g.thermal({valid, junction - sensorHot(sensor, trips), junction - sensorRelease(sensor, trips), false}, ms);
+      };
+      CHECK(!sample(849, 5) && !sample(949, 10) && g.limit() == 15);
+      CHECK(sample(950, 15) && g.limit() == 14);
+      CHECK(sample(951, 20) && g.limit() == 13);
+      CHECK(!sample(920, 25) && !sample(920, 125) && g.limit() == 13);
+      CHECK(!sample(905, 130));
+      CHECK(sample(905, 230) == (release == kCoolRecoveryDeci));
+      CHECK(g.limit() == (release == kCoolRecoveryDeci ? 14u : 13u));
+      CHECK(sample(850, 235, false) && g.limit() == 0);
+    }
+  }
+}
+
 static void testBatteryGuard()
 {
   int32_t t = 0;
@@ -217,16 +300,16 @@ inline Result run(unsigned c, const Scenario &p)
     g.setBoostFloor(fb.floorKhz > floorKhz ? fb.floorKhz : floorKhz);
     g.setDownTicks(downTicksFor(100, 20));
     g.setRuntimeCaps(false, 0, perfKhz, true);
-    // the tail of cpuTick: a skin fault (Perf.h skinFaultCap), the envelope's ceiling, the battery guard's cap
-    if (!sv) g.setRuntimeCaps(false, 0, fullCapKhz(g.perfKhz(), skinFaultCap(c)));
-    if (p.envelope && env.atCeiling()) g.setRuntimeCaps(false, 0, fullCapKhz(g.perfKhz(), env.khz()));
+    // The hard skin limit is independent of the selected curve and the battery cap.
+    const uint32_t skinSafety = env.safetyCapKhz(c, true);
+    g.setSkinSafetyCap(skinSafety);
     const uint32_t bcap = capKhz(batteryCapMhz(c, heat, 1958, 1555, 1958, 1785));
     if (bcap) g.setRuntimeCaps(false, 0, fullCapKhz(g.perfKhz(), bcap));
     const unsigned level = ms % 20 == 0 ? g.tick({1000, PowerSource::external}) : g.enforce(PowerSource::external);
     const uint32_t khz = g.khz(level);
     ++r.polls;
     r.aboveLimit += level > g.limit();
-    if (p.envelope && env.atCeiling() && khz > env.khz()) ++r.aboveCeiling;
+    if (skinSafety && khz > skinSafety) ++r.aboveCeiling;
     if (bcap && khz > bcap) ++r.aboveBattery;
     if (heat >= BatteryHeat::warm && floorKhz) ++r.floorWhileWarm;
     if (heat >= BatteryHeat::hot && fb.floorKhz) ++r.boostWhileHot;
@@ -294,12 +377,12 @@ static void testModel()
     h.highPower = true;
     const Result rh = run(c, h);
     CHECK(rh.aboveCeiling == 0 && rh.aboveLimit == 0);
-    // policy 0 (the stock comfort scenes) keeps its behaviour: the model's comfort run is allowed above 45 C's caps (nolimits)
+    // The stock comfort scenes and their launch hints also obey the hard skin limit.
     Scenario k{rampSkin, nullptr, nullptr, nullptr};
     k.envelope = false;
     k.highPower = true;
     const Result rk = run(c, k);
-    CHECK(rk.aboveLimit == 0);
+    CHECK(rk.aboveLimit == 0 && rk.aboveCeiling == 0);
   }
 }
 
@@ -383,6 +466,8 @@ int main()
   testShape();
   testRisingAgainstComfort();
   testHysteresis();
+  testHardSkin();
+  testCoolJunctionRecovery();
   testBatteryGuard();
   testModel();
   testGpuPowerState();

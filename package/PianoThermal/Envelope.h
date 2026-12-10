@@ -3,14 +3,16 @@
 // released beyond Android's comfort limits as long as the hardware temperatures stay safe). Portable; host-tested by
 // tests/envelope_host.cpp. Three limits, each one only ever lowering a ceiling:
 //
-//   1. the SoC junction: unchanged (the 95 C step rule with its 87 C release, the 105 / 115 C emergency rules: Cluster.h, Policy.h);
+//   1. the SoC junction: step down at or below 95 C. High Power may recover sooner with cool skin and battery (Cluster.h).
 //   2. the skin's touch safety (machdep.piano_cpufreq_skin_policy, root 0/1; boot default piano-cpufreq-skin-policy, 1): 1 = the curve
 //      below as the limiting skin curve in every Energy Mode, instead of the stock comfort scenes (Perf.h SceneCaps: normal steps
 //      from 37 C, nolimits at 51 C); 0 = those scenes exactly as before;
 //   3. the battery (machdep.piano_cpufreq_battery_guard, root 0/1; boot default piano-cpufreq-battery-guard, 1): BatteryGuard below,
 //      after PianoPower's charge-current warm band (ChargePolicy.c piano_charge_fcc_warm: 1000 mA from 42 C, 500 mA from 45 C).
 //
-// The skin curve, on PianoThermal's virtual skin (Perf.h virtualSkin, the stock weights and offset):
+// A separate hard CPU skin limit starts at 42.5 C under either skin policy, and holds through a missing sample.
+// The selectable skin curve below still defines the approach, fault fallback and emergency rung.
+// The curve uses PianoThermal's virtual skin (Perf.h virtualSkin, the stock weights and offset):
 //   below 42 C: no skin cap (the whole table: 3532.8 / 4320 MHz, the silicon rule on top);
 //   42 / 43 / 44 / 44.5 C (each left 1 C under its trigger): cpu0-5 2745.6 / 2400 / 1996.8 / 1555.2, cpu6-7 3072 / 2438.4 / 1958.4 /
 //   1401.6 MHz, the approach;
@@ -32,6 +34,8 @@ enum class SkinPolicy : uint8_t { comfort = 0, envelope = 1 };
 inline const char *skinPolicyName(uint32_t p) { return p == 1 ? "safety envelope" : "stock comfort scenes"; }
 
 constexpr int32_t kTouchLimitMilli = 48000;            // IEC 62368-1 TS1, held in normal use 1 min .. 8 h, every material
+constexpr int32_t kCoolRecoverySkinMilli = 40500;
+constexpr int32_t kHardSkinMilli = 42500, kHardSkinClearMilli = 41500;
 constexpr int32_t kEnvelopeCeilingMilli = 45000;       // the hard ceiling on our reading (TS1 - 3 C)
 constexpr int32_t kEnvelopeBoostLimitMilli = 45000, kEnvelopeBoostClearMilli = 43000;
 constexpr Step kEnvelope0[] = {{42000, 41000, 2745600}, {43000, 42000, 2400000}, {44000, 43000, 1996800},
@@ -55,6 +59,7 @@ class EnvelopeCap {
     const Step *t = envelopeTable(cluster);
     fault_ = !valid;
     if (!valid) return khz_ = step_ > int(kEnvelopeCeiling) ? t[step_].khz : t[kEnvelopeCeiling].khz;
+    hardSkin_ = milliC >= (hardSkin_ ? kHardSkinClearMilli : kHardSkinMilli);
     while (step_ + 1 < int(kEnvelopeSteps) && milliC >= t[step_ + 1].trigMilli) ++step_;
     while (step_ >= 0 && milliC < t[step_].clrMilli) --step_;
     return khz_ = step_ < 0 ? 0 : t[step_].khz;
@@ -64,11 +69,16 @@ class EnvelopeCap {
   bool fault() const { return fault_; }
   // the ceiling or the emergency rung (or a fault) holds: nothing (a pin, a burst, a floor) may lift the cluster above khz()
   bool atCeiling() const { return fault_ || step_ >= int(kEnvelopeCeiling); }
+  uint32_t safetyCapKhz(unsigned cluster, bool requireSkin) const
+  {
+    if (hardSkin_) return envelopeTable(cluster)[step_ > int(kEnvelopeCeiling) ? step_ : kEnvelopeCeiling].khz;
+    return fault_ && requireSkin ? skinFaultCap(cluster) : 0;
+  }
 
  private:
   int step_ = -1;
   uint32_t khz_ = 0;
-  bool fault_ = false;
+  bool fault_ = false, hardSkin_ = false;
 };
 
 // ------------------------------------------------------------------------------------------------- the battery guard
@@ -85,6 +95,10 @@ class EnvelopeCap {
 //   - critical 55 C (left under 50 C): the slowest levels 384 / 1017.6 MHz, no bursts or boosts (the charger stops at 55 C).
 // No reading at all is never cool: the guard holds at least warm (no release) and keeps a higher level.
 enum class BatteryHeat : uint8_t { normal = 0, warm = 1, hot = 2, critical = 3 };
+inline bool coolJunctionRecovery(bool highPower, const Skin &skin, BatteryHeat battery)
+{
+  return highPower && skin.valid && skin.milliC < kCoolRecoverySkinMilli && battery == BatteryHeat::normal;
+}
 inline const char *batteryHeatName(BatteryHeat h)
 {
   return h == BatteryHeat::critical ? "critical" : h == BatteryHeat::hot ? "hot" : h == BatteryHeat::warm ? "warm" : "normal";
