@@ -5,8 +5,8 @@
 
 // data-store-split=N: one large request served with up to N store commands in flight instead of a serial chain.
 //
-// directDiskIOWithPolicy issues one run, waits for it, copies, and only then issues the next, so a single 4 MiB request is 32
-// consecutive 128 KiB commands however many transport slots are free. Here the request is cut into the same runs, but each run has
+// directDiskIOWithPolicy issues one run, waits for it, copies, and only then issues the next. Here the request is cut into runs
+// bounded by the staging buffers, but each run has
 // its own stage (a lane) and its command is started without waiting for the previous one. Runs are retired in the order they were
 // started. A read copies its stage into the request buffer when it retires; a write copies from the buffer before it starts.
 //
@@ -27,6 +27,14 @@ struct DirectSplit {
   // UniXNU-piano 2026-11-29 (ufs-slots): was 8. A lane past the first takes a UFS slot only while more than native-ufs-slot-reserve
   // are free (the store passes it as a spare command), so many lanes never crowd out the other requests' commands.
   static constexpr unsigned kMaxLanes = 31;
+
+  // Bound a run by the storage in the lanes that can actually serve it.
+  template<class Stage>
+  static uint32_t lanePages(const Stage *stages, unsigned count, uint32_t pages) {
+    for (unsigned k = 0; k < count; ++k)
+      if (stages[k].pages < pages) pages = stages[k].pages;
+    return pages;
+  }
 
   // Whole pages and at least two runs: anything else has nothing to overlap.
   static bool worthwhile(uint64_t offset, uint64_t length, uint32_t stagePages, unsigned lanes) {

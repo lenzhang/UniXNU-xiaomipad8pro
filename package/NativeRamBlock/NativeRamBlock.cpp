@@ -943,18 +943,17 @@ void NativeRamBlock::configureDirect()
     PE_parse_boot_argn("data-store-split-streams", &streams, sizeof streams);
     if (streams < 1 || streams > kMaxSplitSets) streams = 1;
     unsigned extra = 0, sets = 0;
-    uint32_t pages = stages[0].pages;
-    for (unsigned k = 1; k < count; ++k) if (stages[k].pages < pages) pages = stages[k].pages;
+    uint32_t pages = kDirectLargeStagePages;
     for (; sets < streams; ++sets) {
       unsigned got = 0;
       if (!(splitSet[sets] = static_cast<SplitSet *>(IOMallocZero(sizeof(SplitSet))))) break;
       for (unsigned k = 0; k < DirectSplit::kMaxLanes - 1; ++k) splitSet[sets]->stages[k] = Stage();
-      for (; got < splitRequest - 1; ++got) {
+      const unsigned wanted = sets ? extra : splitRequest - 1;
+      for (; got < wanted; ++got) {
         Stage &next = splitSet[sets]->stages[got];
         if (largeIO && got + 1 < DirectAdmission::kDepth) next = Stage::allocate(true);   // 1 MiB lanes for the first eight only
         if (!next.data) next = Stage::allocate(false);
         if (!next.data) break;
-        if (next.pages < pages) pages = next.pages;
       }
       if (!sets) extra = got;
       if (got < extra || !got) {   // a short set is not used (every set has the first set's lanes)
@@ -963,6 +962,7 @@ void NativeRamBlock::configureDirect()
         splitSet[sets] = nullptr;
         break;
       }
+      pages = DirectSplit::lanePages(splitSet[sets]->stages, extra, pages);
     }
     splitLanes = extra ? extra + 1 : 0;
     splitSets = splitLanes ? sets : 0;
@@ -971,7 +971,7 @@ void NativeRamBlock::configureDirect()
     PE_parse_boot_argn("data-store-zero-copy", &zero, sizeof zero);
     zeroCopyOn = splitLanes && (zero == 1 || zero == 2) ? zero : 0;
     splitPages = pages;
-    IOLog("NativeRamBlock: Data split armed: up to %u commands of %u KiB in flight for one request at a time, %u such requests at once\n",
+    IOLog("NativeRamBlock: Data split armed: up to %u commands of at most %u KiB in flight per request, %u such requests at once\n",
           splitLanes, pages * 4, splitSets);
   }
   // Default off. The pipeline needs concurrent admission (a request with its own stage and range), the write-back fences, and
@@ -1799,7 +1799,9 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
     // One request at a time may run several commands in flight: reads, cached overwrites and batch-mode first touches of
     // whole pages. The write-through path (data FUA, then bitmap FUA) never splits.
     uint8_t *lanes[DirectSplit::kMaxLanes] = {scratch.data};
-    const uint32_t lanePages = scratch.pages < splitPages ? scratch.pages : splitPages;
+    // Only this request's admission stage joins the extra lanes. The other
+    // admission stages can be smaller without limiting this request.
+    const uint32_t lanePages = DirectSplit::lanePages(&scratch, 1, splitPages);
     int splitIndex = -1;
     const bool split = splitLanes > 1 && slot >= 0 && !request.exclusive && (!write || cachedWrite || batchWrite) &&
                        !asyncEnabled && DirectSplit::worthwhile(offset, bytes, lanePages, splitLanes) &&

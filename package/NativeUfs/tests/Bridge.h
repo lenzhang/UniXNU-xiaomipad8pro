@@ -34,11 +34,13 @@ static uint32_t read32 (uintptr_t, unsigned offset) { return uint32_t (callback 
 static void hostWrite (unsigned offset, uint32_t value) { callback (1, offset, value, nullptr); }
 static void cacheCivac (const void *start, size_t length)
 {
-  callback (2, gHost.phys + uint64_t (static_cast<const uint8_t *> (start) - memory), length, const_cast<void *> (start));
+  callback (2, gHost.phys + reinterpret_cast<uintptr_t> (start) - reinterpret_cast<uintptr_t> (memory),
+            length, const_cast<void *> (start));
 }
 static void cacheInvalidate (const void *start, size_t length)
 {
-  callback (3, gHost.phys + uint64_t (static_cast<const uint8_t *> (start) - memory), length, const_cast<void *> (start));
+  callback (3, gHost.phys + reinterpret_cast<uintptr_t> (start) - reinterpret_cast<uintptr_t> (memory),
+            length, const_cast<void *> (start));
 }
 static uint64_t mach_absolute_time () { return callback (4, 0, 0, nullptr); }
 static void clock_interval_to_deadline (uint32_t interval, unsigned scale, uint64_t *deadline)

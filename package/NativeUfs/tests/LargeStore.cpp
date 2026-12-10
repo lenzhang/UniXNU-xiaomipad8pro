@@ -19,15 +19,24 @@ static_assert (kLargeBytes == kXferMax && kDirectStagePages * kBlock == kDataMax
 constexpr uintptr_t kStageOffset = 512 * 1024;
 static_assert (kStageOffset + kLargeBytes + 1 < sizeof (memory));
 uint8_t *const stage = memory + kStageOffset;
+constexpr unsigned kLargeSplitLanes = 4;
+alignas (16384) uint8_t largeSplit[kLargeSplitLanes][kLargeBytes];
+constexpr size_t kStageDmaBytes = 2 * kLargeBytes;
 unsigned dmaRunPages = 0, unreachablePage = UINT32_MAX;
 
 uint64_t mapStage (const uint8_t *address)
 {
-  const uintptr_t offset = reinterpret_cast<uintptr_t> (address) - reinterpret_cast<uintptr_t> (stage);
-  if (offset >= kLargeBytes || offset % kBlock) return 0;
+  uintptr_t offset = reinterpret_cast<uintptr_t> (address) - reinterpret_cast<uintptr_t> (stage);
+  uint64_t dmaBase = gHost.phys + kDmaBytes;
+  if (offset >= kLargeBytes) {
+    offset = reinterpret_cast<uintptr_t> (address) - reinterpret_cast<uintptr_t> (largeSplit);
+    if (offset >= sizeof (largeSplit)) return 0;
+    dmaBase += kStageDmaBytes;
+  }
+  if (offset % kBlock) return 0;
   const unsigned page = static_cast<unsigned> (offset / kBlock);
   if (page == unreachablePage) return 0;
-  return gHost.phys + kDmaBytes + uint64_t (page + page / dmaRunPages) * kBlock;
+  return dmaBase + uint64_t (page + page / dmaRunPages) * kBlock;
 }
 
 void setupDma (unsigned runPages, unsigned unreachable = UINT32_MAX)
@@ -35,7 +44,7 @@ void setupDma (unsigned runPages, unsigned unreachable = UINT32_MAX)
   dmaRunPages = runPages;
   unreachablePage = unreachable;
   gTestDmaMap = mapStage;
-  m.stageDevice.resize (2 * kLargeBytes, 0xcc);
+  m.stageDevice.resize (kStageDmaBytes, 0xcc);
 }
 
 struct Medium {
@@ -614,12 +623,13 @@ void checkPages ()
           "lendable / no slot / BUSY retry / never-completing command\n");
 }
 
-// The Data consumer's split and batch code over the real command path: a 4 MiB first touch and its read back with eight commands
+// The Data consumer's split and batch code over the real command path: a 4 MiB first touch and its read back with several commands
 // in flight, bits published only by the fence, and the medium's own view (cached, then stable) checked at each stage.
-void checkSplitOverTransport ()
+void checkSplitOverTransport (bool large, bool smallAdmission = false, bool smallExtra = false)
 {
   Medium medium;
   medium.connect ();
+  if (large) m.stageDevice.resize (kStageDmaBytes + sizeof (largeSplit) * 2, 0xcc);
   struct SplitStore : Store {
     UfsStoreOp ops[DirectSplit::kMaxLanes];
     unsigned started = 0;
@@ -647,17 +657,31 @@ void checkSplitOverTransport ()
   DirectBatch batch;
   batch.configure (dirty.data (), persist::bitmapBlocks (kPages), 0);
   Seed seed;
+  const unsigned laneCount = large ? kLargeSplitLanes : 8;
   uint8_t *lanes[DirectSplit::kMaxLanes];
-  for (unsigned k = 0; k < DirectSplit::kMaxLanes; ++k) lanes[k] = stage + k * kDirectStagePages * kBlock;
+  struct Stage { uint32_t pages; } buffers[DirectSplit::kMaxLanes];
+  for (unsigned k = 0; k < laneCount; ++k) {
+    lanes[k] = large ? largeSplit[k] : stage + k * kDirectStagePages * kBlock;
+    buffers[k].pages = large ? kDirectLargeStagePages : kDirectStagePages;
+  }
+  if (smallAdmission) buffers[0].pages = kDirectStagePages;
+  if (smallExtra) buffers[1].pages = kDirectStagePages;
+  const uint32_t extraPages = DirectSplit::lanePages (buffers + 1, laneCount - 1, kDirectLargeStagePages);
+  const uint32_t pages = DirectSplit::lanePages (buffers, 1, extraPages);
+  const unsigned commands = large && !smallAdmission && !smallExtra ? 4 : 32;
+  assert (pages * commands == 1024);
   BatchFirstTouch<SplitStore> touched{overlay, batch, store.state, store};
   Buffer source (4 * kLargeBytes);
   source.fill (0x3c);
   bool error = true;
   const uint64_t start = (kBitmapPages - 300) * uint64_t (kBlock);   // across the bitmap block boundary
   const unsigned writesBefore = medium.writes;
-  assert (DirectSplit::run (seed, overlay, store, lanes, 8, kDirectStagePages, true, start, source.data.size (), source, &error, touched) ==
+  gSlotsPeak = gSlotsBusy;
+  assert (DirectSplit::run (seed, overlay, store, lanes, laneCount, pages, true, start, source.data.size (), source, &error, touched) ==
           source.data.size () && !error && !store.live);
-  assert (store.started == 32 && medium.writes == writesBefore + 32 && gSlotsPeak == 8 && !gSlotsBusy);
+  assert (store.started == commands);
+  assert (medium.writes == writesBefore + commands);
+  assert (gSlotsPeak == laneCount && !gSlotsBusy);
   assert (batch.pendingPages () == 1024 && medium.cached.size () == 1024 && store.state.unpublishedBits ());
   // Live at once, nothing on the medium yet: the bitmap blocks there are still empty.
   static const Block empty{};
@@ -665,8 +689,8 @@ void checkSplitOverTransport ()
   Buffer back (source.data.size ());
   CachedOverwrite<SplitStore> view{overlay, store};
   store.started = 0;
-  assert (DirectSplit::run (seed, overlay, store, lanes, 8, kDirectStagePages, false, start, back.data.size (), back, &error, view) ==
-          back.data.size () && !error && store.started == 32 && back.data == source.data);
+  assert (DirectSplit::run (seed, overlay, store, lanes, laneCount, pages, false, start, back.data.size (), back, &error, view) ==
+          back.data.size () && !error && store.started == commands && back.data == source.data);
   // The fence: one cache sync, then the two bitmap blocks with FUA.
   const unsigned writes = medium.writes;
   assert (store.state.flush (store, [&] { return batch.publish (overlay, store, snapshot); }));
@@ -675,8 +699,8 @@ void checkSplitOverTransport ()
           !memcmp (medium.stable.at (kFirst + 2).data (), bits.data () + kBlock, kBlock));
   // An overwrite of the same range: cached, split, no bitmap traffic.
   source.fill (0x77);
-  assert (DirectSplit::run (seed, overlay, store, lanes, 8, kDirectStagePages, true, start, source.data.size (), source, &error, view) ==
-          source.data.size () && !error && medium.writes == writes + 2 + 32 && !store.state.unpublishedBits ());
+  assert (DirectSplit::run (seed, overlay, store, lanes, laneCount, pages, true, start, source.data.size (), source, &error, view) ==
+          source.data.size () && !error && medium.writes == writes + 2 + commands && !store.state.unpublishedBits ());
   medium.checkGuards ();
 }
 
@@ -691,7 +715,10 @@ int main ()
   checkSplitFailures ();
   checkTwoPhase ();
   checkPages ();
-  checkSplitOverTransport ();
+  checkSplitOverTransport (false);
+  checkSplitOverTransport (true);
+  checkSplitOverTransport (true, true);
+  checkSplitOverTransport (true, false, true);
   puts ("PASS: PRDT 4/64 entries and fallbacks, 4 MiB 32-to-4 data commands, byte oracle, 9 cuts and 26 transport failures; "
-        "two-phase commands on 8 slots, exhaustion, BUSY retry and quarantine; split and batch publication over the transport");
+        "two-phase commands on 8 slots, exhaustion, BUSY retry and quarantine; 4 MiB split and batch publication with large and fallback stages");
 }

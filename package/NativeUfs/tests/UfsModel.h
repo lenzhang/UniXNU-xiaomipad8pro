@@ -412,10 +412,10 @@ static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *bytes)
     return 0;
   }
   if (op == 2 || op == 3) {
-    assert (address >= gHost.phys && address - gHost.phys + value <= m.device.size ());
-    if (m.onCache) m.onCache (op == 2, address, value);
     auto *cpu = static_cast<uint8_t *> (bytes);
     const uint64_t stage = gTestDmaMap ? gTestDmaMap (cpu) : 0;
+    if (!stage) assert (address >= gHost.phys && address - gHost.phys + value <= m.device.size ());
+    if (m.onCache) m.onCache (op == 2, address, value);
     if (op == 2) { ++m.releases; m.released = true; }
     if (stage) {
       assert (!(value & 4095));
