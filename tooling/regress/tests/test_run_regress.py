@@ -579,6 +579,7 @@ class ChecksFileTests(unittest.TestCase):
     """checks.tsv against this tree: every OID a command names is registered where the file says it is."""
 
     OID_SOURCES = {
+        "kern.piano_bootargs": ("patches/k27/0076-*.patch", "OID_AUTO, piano_bootargs,"),
         "machdep.piano_cpuidle": ("patches/k27/0061-*.patch", "OID_AUTO, piano_cpuidle,"),
         "machdep.piano_sleep": ("patches/k27/0062-*.patch", "OID_AUTO, piano_sleep,"),
         "machdep.piano_dpu_idle_state": ("package/PianoDpu/DpuSlices.cpp", '"piano_dpu_idle_state"'),
@@ -589,8 +590,8 @@ class ChecksFileTests(unittest.TestCase):
         "machdep.piano_wifi_sae": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_sae"'),
         "machdep.piano_wifi_sae_state": ("package/PianoWifi/PianoWifi.cpp", '"piano_wifi_sae_state"'),
     }
-    # XNU's own, of the k27 tree (bsd/kern/kern_mib.c: hw.ncpu, hw.activecpu; bsd/kern/kern_sysctl.c: the three kern ones).
-    STOCK = {"hw.ncpu", "hw.activecpu", "kern.uuid", "kern.boottime", "kern.bootsessionuuid"}
+    # Stock XNU sysctls in the k27 tree.
+    STOCK = {"hw.ncpu", "hw.activecpu", "kern.bootargs", "kern.uuid", "kern.boottime", "kern.bootsessionuuid"}
 
     def setUp(self):
         self.checks = regress.load_checks(CHECKS)
