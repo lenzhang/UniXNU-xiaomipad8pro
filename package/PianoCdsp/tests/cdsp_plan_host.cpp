@@ -309,18 +309,55 @@ static void glink_edge(void)
     for (unsigned i = 0; i < 8; ++i) rxf[i] = msg[i];
     CHECK(qcom_glink_poll(&g) >= 1);
     CHECK(g.version_agreed);
-    // An open of a channel nobody registered (the DSP's fastrpcglink-apps-dsp, as S3 will meet it) is kept pending.
-    const char *name = "fastrpcglink-apps-dsp";
-    uint8_t open[64] = {};
-    open[0] = (uint8_t)QCOM_GLINK_OPEN;
-    open[4] = (uint8_t)(strlen(name) + 1);
-    memcpy(open + 8, name, strlen(name) + 1);
-    const uint32_t at = desc[3];
-    for (unsigned i = 0; i < 8 + strlen(name) + 1; ++i) rxf[(at + i) % sizeof rxf] = open[i];
-    desc[3] = (at + ((8 + strlen(name) + 1 + 7) & ~7u)) % sizeof rxf;
-    CHECK(qcom_glink_poll(&g) >= 1);
-    CHECK(g.unknown_opens == 1);
-    CHECK(strstr(g.unknown_names, name) != nullptr || g.late_opens == 1);
+    // Replay the startup burst before the client registers. Put FastRPC first
+    // in the burst to also catch eviction by the remaining four services.
+    const char *const names[] = {"fastrpcglink-apps-dsp", "LOOPBACK_CTL_CDSP", "IPCRTR",
+                                 "cdsprmglink-apps-dsp", "cvp-glink-apps-dsp"};
+    auto push = [&](const uint8_t *packet, unsigned bytes) {
+        const uint32_t at = desc[3];
+        for (unsigned i = 0; i < bytes; ++i) rxf[(at + i) % sizeof rxf] = packet[i];
+        desc[3] = (at + ((bytes + 7) & ~7u)) % sizeof rxf;
+    };
+    constexpr unsigned remoteId = 0x1234;
+    auto remoteOpen = [&](const char *name, unsigned id) {
+        uint8_t open[64] = {QCOM_GLINK_OPEN, 0, uint8_t(id), uint8_t(id >> 8), uint8_t(strlen(name) + 1)};
+        memcpy(open + 8, name, strlen(name) + 1);
+        push(open, 8 + (unsigned)strlen(name) + 1);
+    };
+    for (unsigned i = 0; i < (sizeof names / sizeof names[0]); ++i) remoteOpen(names[i], remoteId + i);
+    CHECK_EQ(qcom_glink_poll(&g), (sizeof names / sizeof names[0]));
+    CHECK_EQ(g.unknown_opens, (sizeof names / sizeof names[0]));
+    CHECK(strstr(g.unknown_names, names[0]) != nullptr);
+
+    unsigned up = 0;
+    QcomGlinkClient client = {
+        [](void *context, QcomGlinkChannel *, int ready) {*static_cast<unsigned *>(context) = ready;},
+        nullptr,
+    };
+    uint8_t storage[64];
+    auto *channel = qcom_glink_channel(&g, names[0], sizeof storage, 1, storage, &client, &up, 1);
+    CHECK(channel);
+    if (!channel) return;
+    CHECK_EQ(channel->rcid, remoteId);
+    CHECK_EQ(g.late_opens, 1);
+    const uint32_t ackAt = *tx.head;
+    CHECK_EQ(qcom_glink_poll(&g), 0);
+    CHECK_EQ(txf[ackAt], QCOM_GLINK_OPEN_ACK);
+    CHECK_EQ(txf[ackAt + 2] | (unsigned(txf[ackAt + 3]) << 8), remoteId);
+    CHECK_EQ(txf[ackAt + 8], QCOM_GLINK_OPEN);
+    CHECK_EQ(txf[ackAt + 10] | (unsigned(txf[ackAt + 11]) << 8), channel->lcid);
+    CHECK_EQ(up, 0);
+    uint8_t ack[8] = {QCOM_GLINK_OPEN_ACK, 0, uint8_t(channel->lcid), uint8_t(channel->lcid >> 8)};
+    push(ack, sizeof ack);
+    uint8_t intent[16] = {QCOM_GLINK_INTENT, 0, uint8_t(remoteId & 0xff), uint8_t(remoteId >> 8), 1, 0, 0, 0,
+                          64, 0, 0, 0, 7};
+    push(intent, sizeof intent);
+    CHECK_EQ(qcom_glink_poll(&g), 2);
+    CHECK_EQ(up, 1);
+    remoteOpen(names[0], remoteId);
+    CHECK_EQ(qcom_glink_poll(&g), 1);
+    CHECK_EQ(up, 1);
+    CHECK_EQ(qcom_glink_send(&g, channel, "rpc", 3), QcomGlinkOk);
 }
 
 // Publish and discover the SMP2P items by ID in the modeled APPS/CDSP SMEM partition.

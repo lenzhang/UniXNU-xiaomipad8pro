@@ -454,9 +454,13 @@ static int receive_one(QcomGlink *g)
             g->pending[slot].rcid = (uint16_t)param1;
             for (unsigned b = 0; b < QCOM_GLINK_NAME; ++b) g->pending[slot].name[b] = name[b];
         } else {
-            if (c->remote_open && c->up && c->client.state) c->client.state(c->context, c, 0);
-            if (c->remote_open) reset_channel(g, c);
+            /* Keep the live state while the ACK waits for TX room. A repeated OPEN
+             * for the same peer ID is a retry of that half of the handshake. */
             if (command(g, QCOM_GLINK_OPEN_ACK, param1, 0)) return 0;
+            if (c->remote_open && c->rcid != param1) {
+                if (c->up && c->client.state) c->client.state(c->context, c, 0);
+                reset_channel(g, c);
+            }
             c->rcid = param1;
             c->remote_open = 1;
         }

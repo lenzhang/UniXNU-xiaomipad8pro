@@ -16,7 +16,7 @@ extern "C" {
 #define QCOM_GLINK_MAX_LOCAL_INTENTS 24u
 #define QCOM_GLINK_NAME 32u
 #define QCOM_GLINK_FEATURE_INTENT_REUSE 1u
-#define QCOM_GLINK_MAX_PENDING_OPENS 4u     /* the remote's opens of channels nobody registered yet (UniXNU-piano addition) */
+#define QCOM_GLINK_MAX_PENDING_OPENS 8u     /* pending registrations, including the CDSP's five startup channels */
 #define QCOM_GLINK_DYNAMIC_INTENT_MAX (64u * 1024u)
 #define QCOM_GLINK_DYNAMIC_TOTAL_MAX (256u * 1024u)
 
