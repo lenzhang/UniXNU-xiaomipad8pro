@@ -1276,12 +1276,17 @@ static bool adtNumber(IORegistryEntry *node, const char *key, uint64_t *value)
 
 // D6's boot arguments as one configuration (package/PianoDp/DpFake.h): armed only with piano-dp >= 1 and piano-dp-fake=S or
 // piano-dp-fake-boot=1.
-static bool physicalDpFromBootArgs()
+static pianodpd::Stream dpStreamFromBootArgs()
 {
-    return NATIVE_GOP_IOMFB_ABI == 2 && pianodpd::streamProfile([](const char *key, uint32_t fallback) {
+    return pianodpd::streamProfile([](const char *key, uint32_t fallback) {
         uint32_t value = fallback;
         return PE_parse_boot_argn(key, &value, sizeof(value)) ? value : fallback;
-    }) == pianodpd::Stream::desktop;
+    });
+}
+
+static bool physicalDpFromBootArgs()
+{
+    return NATIVE_GOP_IOMFB_ABI == 2 && dpStreamFromBootArgs() == pianodpd::Stream::desktop;
 }
 
 static pianodp::FakeConfig fakeFromBootArgs()
@@ -1825,9 +1830,9 @@ bool NativeGopDisplay::startOnce(IOService *provider)
     PE_parse_boot_argn("piano-dpu-flip", &dpuFlip, sizeof(dpuFlip));
     unsigned flip = dpuLevel >= 2 && dpuFlip >= 4 ? 1 : 0;
     PE_parse_boot_argn("native-gop-display-flip", &flip, sizeof(flip));
-    unsigned directScanout = kPianoDpuDirectDefault, dpStream = 0;
+    unsigned directScanout = kPianoDpuDirectDefault;
     PE_parse_boot_argn("piano-dpu-direct-scanout", &directScanout, sizeof(directScanout));
-    PE_parse_boot_argn("piano-dp-stream", &dpStream, sizeof(dpStream));
+    const auto dpStream = unsigned(dpStreamFromBootArgs());
     fDirectEnabled = flip && !fExternal && pianoDpuDirectEnabled(directScanout, fDpuSwaps, !fBuiltin && dynamicRefresh == 1, dpStream);
     fPairRequested = gopmodes::wantsPair(dynamicRefresh, NATIVE_GOP_IOMFB_ABI, fExternal, fDpuModeHz, fBuiltin, fDirectEnabled);
     if (dynamicRefresh == 1 && !fExternal && !fPairRequested)

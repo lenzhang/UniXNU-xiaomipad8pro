@@ -2020,7 +2020,11 @@ static void testDirectScanout()
   CHECK(r.f.requestDirect(qa) == kPianoDpuFlipOff);
   CHECK(!r.f.directBusy() && !a.refs && r.dpu.writes.size() == bootWrites && r.smmu.writes.size() == bootMaps);
 
-  const auto startup = slices::readStartupArgs([](auto...) { return false; }, [](auto...) { return false; });
+  const auto startup = slices::readStartupArgs([](const char *arg, uint32_t *value, size_t) {
+    if (std::strcmp(arg, pianodpd::kStreamArg) != 0) return false;
+    *value = 0;
+    return true;
+  }, [](auto...) { return false; });
   CHECK(startup.presentationRefresh && startup.directScanout);
   r.f.cfg.directScanout = startup.directScanout;
   const auto reject = [&](PianoDpuDirectRequest invalid, uint32_t reason) {

@@ -52,6 +52,7 @@
 #include "DpuFlip.h"
 #include "DpuFlipKernel.h"
 #include "DpuDpKernel.h"
+#include "../include/PianoDpDisplay.h"
 #include "../common/PianoIrq.h"
 
 extern "C" task_t kernel_task;
@@ -1447,7 +1448,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   const bool autonomousRefresh = PE_parse_boot_arg_str("piano-dpu-refresh", refresh, sizeof refresh) && !strcmp(refresh, "auto");
   const bool hardwarePair = bootArg("native-gop-display-builtin", 1) != 1 && bootArg("piano-dpu-dyn-refresh", 0) == 1;
   cfg.directScanout = pianoDpuDirectEnabled(bootArg("piano-dpu-direct-scanout", kPianoDpuDirectDefault), autonomousRefresh,
-                                           hardwarePair, bootArg("piano-dp-stream", 0));
+                                           hardwarePair, unsigned(pianodpd::streamProfile(bootArg)));
   cfg.dpHoldsPipe = dp::dpScanoutHoldsPipe;
   // piano-dpu-yuv (default 0): the fullscreen 420v on the base VIG pair and its MM0 vote. Without it requestVideo answers Off.
   cfg.yuv = pianoDpuYuvEnabled(bootArg(kPianoDpuYuvSwitch, kPianoDpuYuvDefault));

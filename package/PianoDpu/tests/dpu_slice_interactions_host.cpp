@@ -124,7 +124,7 @@ void testStartup()
     CHECK(args.modesEnabled() == qualified && args.ahbVote == unsigned(qualified));
   }
 
-  boot = BootArgs{{{"piano-dpu", 2}, {"piano-dpu-clean-skip", 1}}};
+  boot = BootArgs{{{"piano-dpu", 2}, {"piano-dpu-clean-skip", 1}, {"piano-dp-stream", 0}}};
   CHECK(boot.slices().directScanout);
   for (unsigned option : {0u, 1u, 2u, UINT32_MAX}) {
     boot.numbers["piano-dpu-direct-scanout"] = option;
@@ -179,14 +179,16 @@ void testDynamicStartup()
 {
   BootArgs boot{{{"piano-dpu", 2}}};
   const auto panel = boot.slices();
-  CHECK(panel.presentationRefresh && !panel.dynamicRefresh && panel.modesEnabled() && panel.nativeRefresh);
-  CHECK(panel.fixedPanel() && panel.directScanout);
+  CHECK(panel.presentationRefresh && !panel.dynamicRefresh && panel.modesEnabled() && !panel.nativeRefresh);
+  CHECK(panel.fixedPanel() && !panel.directScanout);
   CHECK(panel.idle.bits == idle::kBitDark && panel.allowsIdleBits(idle::kBitDark) && !panel.allowsIdleBits(idle::kBitContent));
   CHECK(!panel.idleRefusal());
   boot.numbers["piano-dp-stream"] = 1;
   CHECK(!boot.slices().nativeRefresh && boot.slices().fixedPanel());
   boot.numbers["piano-dp-stream"] = 2;
   CHECK(!boot.slices().nativeRefresh && boot.slices().fixedPanel());
+  boot.numbers["piano-dp-stream"] = 0;
+  CHECK(boot.slices().nativeRefresh && boot.slices().directScanout);
   boot.numbers.erase("piano-dp-stream");
 
   boot.numbers["piano-dpu-idle-refresh"] = idle::kBitsAll;

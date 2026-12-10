@@ -156,11 +156,17 @@ struct Live {
   bool dmaPinned = false, streamAttempted = false, haltRequested = false, haltAcknowledged = false;
   Bandwidth bandwidth;
 
+  bool dispBusOn() const
+  {
+    const uint32_t ahb = gcc ? rd32(gcc) : UINT32_MAX;
+    return branchOn(ahb) || branchHwGated(ahb);
+  }
+
   uint32_t clocks(uint64_t reg) const
   {
     if (reg == kGcc + kGccDispAhb) return rd32(gcc);
     if (reg == kGcc + kGccDispHfAxi) return rd32(gcc + kGccDispHfAxi - kGccDispAhb);
-    if (reg >= kDispCc && reg < kDispCc + 0xa000) return rd32(disp + reg - kDispCc);
+    if (disp && reg >= kDispCc && reg < kDispCc + 0xa000 && dispBusOn()) return rd32(disp + reg - kDispCc);
     return UINT32_MAX;
   }
 
@@ -283,9 +289,8 @@ struct Live {
     haltMask = 0;
     for (unsigned i = 0; i < plan.path.count; ++i)
       haltMask |= 1u << (kFirstDpXin + kPipes[plan.path.pipe[i]].id - 4);
-    if (!vbifReady()) return false;
-    const auto halt = rd32(vbif + kVbifHaltRequest), status = rd32(vbif + kVbifHaltStatus);
-    if ((halt | status) & haltMask || !acquireDisplayResources(plan.vote)) return false;
+    const auto halt = readVbif(kVbifHaltRequest), status = readVbif(kVbifHaltStatus);
+    if (halt == UINT32_MAX || status == UINT32_MAX || ((halt | status) & haltMask) || !acquireDisplayResources(plan.vote)) return false;
     streamAttempted = true;
     if (!source.configure(source.context, plan.vote.dpPixelHz, plan.stream)) return false;
     dmaPinned = true;
@@ -319,24 +324,36 @@ struct Live {
 
   bool vbifReady() const
   {
+    if (!vbif || !gcc) return false;
     const uint32_t branch = clocks(kGcc + kGccDispHfAxi);
     return (branchOn(branch) || branchHwGated(branch)) && gate().readable;
   }
 
-  bool retire()
+  uint32_t readVbif(uint32_t offset) const
+  {
+    return vbifReady() ? rd32(vbif + offset) : UINT32_MAX;
+  }
+
+  bool writeVbif(uint32_t offset, uint32_t value) const
   {
     if (!vbifReady()) return false;
-    const auto reg = vbif + kVbifHaltRequest;
-    const auto before = rd32(reg);
+    wr32(vbif + offset, value);
+    dsb();
+    return true;
+  }
+
+  bool retire()
+  {
+    const auto before = readVbif(kVbifHaltRequest);
     if (before == UINT32_MAX) return false;
     haltRequested = true;
-    wr32(reg, before | haltMask);
-    dsb();
-    const uint32_t requested = rd32(reg);
+    if (!writeVbif(kVbifHaltRequest, before | haltMask)) return false;
+    const uint32_t requested = readVbif(kVbifHaltRequest);
     if (requested == UINT32_MAX || (requested & haltMask) != haltMask) return false;
     for (unsigned i = 0; i < 100; ++i) {
-      const auto status = rd32(vbif + kVbifHaltStatus);
-      if (status != UINT32_MAX && (status & haltMask) == haltMask) {
+      const auto status = readVbif(kVbifHaltStatus);
+      if (status == UINT32_MAX) return false;
+      if ((status & haltMask) == haltMask) {
         haltAcknowledged = true;
         return true;
       }
@@ -349,8 +366,8 @@ struct Live {
   {
     if (dmaPinned) {
       bool quiescent = !wasStaged;
-      if (wasStaged && haltAcknowledged && vbifReady()) {
-        const auto request = rd32(vbif + kVbifHaltRequest), status = rd32(vbif + kVbifHaltStatus);
+      if (wasStaged && haltAcknowledged) {
+        const auto request = readVbif(kVbifHaltRequest), status = readVbif(kVbifHaltStatus);
         quiescent = request != UINT32_MAX && status != UINT32_MAX && (request & status & haltMask) == haltMask;
       }
       if (!retireDpDma(quiescent)) return false;
@@ -361,13 +378,10 @@ struct Live {
     streamAttempted = false;
     if (!releaseDisplayResources()) return false;
     if (haltRequested) {
-      if (!vbifReady()) return false;
-      const auto reg = vbif + kVbifHaltRequest;
-      const auto before = rd32(reg);
+      const auto before = readVbif(kVbifHaltRequest);
       if (before == UINT32_MAX) return false;
-      wr32(reg, before & ~haltMask);
-      dsb();
-      if ((rd32(reg) | rd32(vbif + kVbifHaltStatus)) & haltMask) return false;
+      if (!writeVbif(kVbifHaltRequest, before & ~haltMask) ||
+          ((readVbif(kVbifHaltRequest) | readVbif(kVbifHaltStatus)) & haltMask)) return false;
       haltRequested = false;
       haltAcknowledged = false;
     }

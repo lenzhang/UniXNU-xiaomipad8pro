@@ -78,7 +78,7 @@ constexpr uint64_t kGcc = 0x00100000;
 constexpr uint32_t kGccDispAhb = 0x27004, kGccDispHfAxi = 0x27008;   // msm gcc-sm8750: gcc_disp_ahb_clk (kept on), gcc_disp_hf_axi_clk
 constexpr uint32_t kCcNonGdscAhb = 0xc004;                          // msm dispcc-sm8750: disp_cc_mdss_non_gdsc_ahb_clk
 inline bool branchOn(uint32_t cbcr) { return !(cbcr >> 31); }       // CBCR bit 31: CLK_OFF
-inline bool gdscOn(uint32_t gdscr) { return (gdscr >> 31) & 1u; }   // GDSCR bit 31: PWR_ON
+inline bool gdscOn(uint32_t gdscr) { return (gdscr & 0x80000001u) == 0x80000000u; } // PWR_ON and no SW_COLLAPSE
 // CBCR bit 0 CLK_ENABLE (the software vote), bit 1 HW_CTL (dynamic hardware clock gating: msm gcc-sm8750's hwcg_bit). A branch
 // with both set is enabled and gated by the hardware while idle, so CLK_OFF reads 1 between accesses; Linux's halt check skips
 // CLK_OFF for such a branch (clk-branch.c, the specification only). The tablet's GCC display AHB read 0x88000003 so (2026-11-12).
