@@ -422,8 +422,11 @@ static void capFreeAdmission()
 static void connectionResidency()
 {
     Paged p;
-    CHECK(!up(p,config()));
+    auto aperture=config(UINT64_C(512)<<30);
+    aperture.input_bits=39;
+    CHECK(!up(p,aperture));
     NativeAdrenoUserClient client;
+    NativeAdrenoUserClient peer;
     NativeAdrenoRing ring;
     NativeAdrenoSubmit submit;
     uint32_t regs[0x1000]{},ringmem[8192]{},fences[1024]{};
@@ -437,19 +440,24 @@ static void connectionResidency()
     CHECK(!ring.attach(&io,&cache,ringmem,sizeof ringmem,0x100000,fences,sizeof fences,0x108000));
     p.vm.setFenceSource(&fences[1]);
     CHECK(!submit.attach(&p.vm,&ring));
-    CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,36,36,NativeAdrenoClientMinObjects));
-    constexpr uint64_t base=0x20000000,page=4096;
+    CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,NativeAdrenoClientMinObjects));
+    CHECK(!peer.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,NativeAdrenoClientMinObjects));
+    constexpr uint64_t base=UINT64_C(0x7d00000000),page=4096;
     CHECK(!client.setScope(0,base,16*page));
-    auto make=[&](uint64_t iova) {
+    constexpr uint64_t peerBase=base+16*page;
+    CHECK(!peer.setScope(NativeAdrenoAbiMaxQueues,peerBase,16*page));
+    auto make=[&](NativeAdrenoUserClient &owner,uint64_t iova) {
         NativeAdrenoAbiBoAlloc request{page,12,0};
         NativeAdrenoAbiBoAllocReply reply{};
-        CHECK(!client.allocBo(&request,&reply,&clock));
+        CHECK(!owner.allocBo(&request,&reply,&clock));
         NativeAdrenoAbiBoMap map{reply.handle,iova,3,0,2,0};
         NativeAdrenoAbiBoMapReply result{};
-        CHECK(!client.mapBo(&map,&result) && result.iova==iova);
+        CHECK(!owner.mapBo(&map,&result) && result.iova==iova);
         return reply.handle;
     };
-    const uint64_t gpu=make(base),cpu=make(base+page),display=make(base+2*page),idle=make(base+3*page);
+    const uint64_t gpu=make(client,base),cpu=make(client,base+page);
+    const uint64_t display=make(client,base+2*page),idle=make(client,base+3*page);
+    const uint64_t peerBo=make(peer,peerBase);
     auto *gpuMemory=client.memoryOf(gpu);
     auto *gpuDescriptor=gpuMemory->retainVmCpuDescriptor();
     CHECK(gpuDescriptor);
@@ -482,11 +490,14 @@ static void connectionResidency()
     CHECK(!client.allocBo(&unpublishedRequest,&unpublished,&clock));
     NativeAdrenoAbiBoFree rollback{unpublished.handle};
     OK(!client.freeBo(&rollback));
+    NativeAdrenoAbiBoFree peerFree{peerBo};
+    OK(!peer.freeBo(&peerFree) && !p.vm.pagedLeaf(peerBase) && p.vm.pagedLeaf(base+3*page));
     const unsigned afterRollback=fixture.completed;
+    const unsigned afterPeerSyncs=model.tlbsync;
     fences[1]=jr.fence;
     fences[0]=ring.writeIndex();
     client.reclaim(false);
-    OK(fixture.completed==afterRollback+2 && model.tlbsync==syncs+1 && model.tlbiasid==asids+1);
+    OK(fixture.completed==afterRollback+2 && model.tlbsync==afterPeerSyncs+1 && model.tlbiasid==asids+1);
     OK(!p.vm.pagedLeaf(base) && !p.vm.pagedLeaf(base+3*page));
     OK(p.vm.pagedLeaf(base+page) && p.vm.pagedLeaf(base+2*page));
     OK(!p.vm.auditTables());
@@ -526,7 +537,7 @@ static void connectionResidency()
     NativeAdrenoAbiBoCpuUnmap cpuUnmap{cpu,cpuView.token,0};
     CHECK(!client.cpuUnmap(&cpuUnmap));
     client.memoryOf(display)->displayLease().end();
-    CHECK(!client.releaseAll(&clock,0) && !submit.detach());
+    CHECK(!client.releaseAll(&clock,0) && !peer.releaseAll(&clock,0) && !submit.detach());
     down(p);
 }
 /* A failed parking invalidation faults the streams and keeps the BO wired. */
