@@ -1,0 +1,84 @@
+SPDX-License-Identifier: MIT
+Copyright (c) 2026, Leo Zhang.
+
+frontend: the surface cache maintenance follows the kernel's coherence answer
+
+The public series' 0024 and the installed lineage's 0157 are this same file. Its hunk carries the public tree's line numbers (after
+0023); the lineage's series (after 0156) applies it further down the file.
+
+flushSurfaces() decided with __IPHONE_OS_VERSION_MIN_REQUIRED alone, which a macOS target never defines, so the plugin built for
+arm64e-apple-macos14.0 resolved, sorted and flushed the used IOSurfaces at every commit and completion: the render server's 120 a
+second, on a macOS whose sys_dcache_flush is a barrier alone (dsb ish; ret) and beside a kernel that answers
+NativeAdrenoCoherentImports (1: GPU-read-only imports coherent, 2: also GPU-written ones; 1 on both pads).
+
+shouldFlushSurfaces() asks that level once per process, at the first commit or completion that uses a surface, of the service that
+carries it (NativeAdrenoPublish.cpp: native_adreno_publish sets the property on the NativeAdrenoGpuPublished service, the registry's
+NativeAdrenoGpu, before it registers): IOServiceGetMatchingService / IORegistryEntryCreateCFProperty. macOS 27 stages no
+IOAcceleratorES and its AGXAccelerator, an IOAccelerator, publishes no such key, so the accelerator is not where it is asked. From
+level 1 on nothing is resolved or flushed. No service, no property, a value that is not a number and level 0 keep the maintenance.
+PIANO_METAL_SURFACE_FLUSH=1|0 forces it on or off (the A/B switch; another value is ignored with a line) and comes before the
+diagnostic file /private/var/ngpu/debug/no-surface-flush, which still turns it off.
+
+Host check: tooling/metal/nam-ssbo-range/host/surfaceflush/test-surface-flush-host.py (both series, the previous block beside, three mutants).
+
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1981,15 +1981,52 @@
+ // (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit and completion. The
+ // kernel keeps imports right without it: read-only ones are mapped coherent, GPU-written ones are cleaned and invalidated when mapped and
+ // unmapped, and write-combined surfaces hold no line at all.
+-#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED >= 270000
+-static constexpr bool kSurfaceFlush=false;
+-#else
+-static constexpr bool kSurfaceFlush=true;
+-#endif
++// UniXNU-piano: that stood on __IPHONE_OS_VERSION_MIN_REQUIRED alone, which a macOS target never defines, so the plugin built for
++// arm64e-apple-macos14.0 maintained its surfaces through every commit and completion (the render server's 120 a second, each resolving
++// and sorting the surfaces it used) on a macOS whose sys_dcache_flush is the same barrier (dsb ish; ret), beside a kernel that answers
++// for the imports: NativeAdrenoCoherentImports (package/PianoA830/adreno830/NativeAdrenoPublish.cpp; 1 GPU-read-only imports coherent,
++// 2 also GPU-written ones), level 1 on both pads. Upstream bfb49d4e7's answer is compile-time as well
++// (__MAC_OS_X_VERSION_MIN_REQUIRED >= 270000), which this target never meets. The level is asked once per process, at the first commit
++// or completion that uses a surface, of the published GPU service (class NativeAdrenoGpuPublished, the registry's NativeAdrenoGpu),
++// which the kernel sets the property on before it registers: macOS 27 stages no IOAcceleratorES, and its AGXAccelerator (an
++// IOAccelerator) publishes no such key (Adreno830Start.cpp, board/PianoA830.cpp). From level 1 on there is no maintenance here. No
++// service or property (another kernel, a process that may not read it) and level 0 keep it. PIANO_METAL_SURFACE_FLUSH=1 or 0 forces
++// it on or off (the A/B switch; another value is ignored, with a line) and comes before the diagnostic file below it.
++#include <IOKit/IOKitLib.h>
++// The published GPU service's NativeAdrenoCoherentImports, or -1 when there is no such service, no such property or no number in it.
++static int coherentImports() {
++ io_service_t gpu=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("NativeAdrenoGpuPublished"));
++ if(!gpu)return -1;
++ CFTypeRef value=IORegistryEntryCreateCFProperty(gpu,CFSTR("NativeAdrenoCoherentImports"),kCFAllocatorDefault,0);
++ IOObjectRelease(gpu);
++ if(!value || CFGetTypeID(value)!=CFNumberGetTypeID()){if(value)CFRelease(value);return -1;}
++ long long level=-1;
++ const bool read=CFNumberGetValue((CFNumberRef)value,kCFNumberLongLongType,&level);
++ CFRelease(value);
++ return read && level>=0 && level<=0x7fffffff?(int)level:-1;
++}
+ // Diagnostic: while /private/var/ngpu/debug/no-surface-flush exists when the process starts, no surface is flushed here either.
+ static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
++// Whether this process maintains the CPU ranges of the surfaces a command buffer used, at commit and at completion. Asked once.
++static bool shouldFlushSurfaces() {
++ static const bool flush=[]{
++  if(const char *force=getenv("PIANO_METAL_SURFACE_FLUSH")) {
++   if(!strcmp(force,"0") || !strcmp(force,"1")) {
++    NSLog(@"native-metal: surface cache maintenance %s (PIANO_METAL_SURFACE_FLUSH=%s)",strcmp(force,"0")?"on":"off",force);
++    return strcmp(force,"0")!=0;
++   }
++   NSLog(@"native-metal: PIANO_METAL_SURFACE_FLUSH=\"%s\" is neither 0 nor 1: the kernel's coherence answer decides",force);
++  }
++  if(gSkipSurfaceFlush){NSLog(@"native-metal: surface cache maintenance off (no-surface-flush file)");return false;}
++  const int level=coherentImports();
++  if(level>=1){NSLog(@"native-metal: surface cache maintenance off (NativeAdrenoCoherentImports=%d)",level);return false;}
++  NSLog(@"native-metal: surface cache maintenance on (NativeAdrenoCoherentImports %s)",level<0?"not published":"0");
++  return true;
++ }();
++ return flush;
++}
+ static void flushSurfaces(NSMutableSet *surfaces) {
+- if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return;
++ if(!surfaces.count || !shouldFlushSurfaces())return;
+  std::vector<std::pair<uintptr_t,size_t>> ranges;
+  ranges.reserve(surfaces.count);
+  for(NBTexture *texture in surfaces)if(texture.surface)
