@@ -11,6 +11,10 @@
 #include <cstdlib>
 #include <vector>
 
+using IOReturn = int;
+static constexpr IOReturn kIOReturnSuccess = 0;
+#define IOLog(...) ((void)0)
+
 struct FakeGate {
     void commandWakeup(void *, bool) {}
 };
@@ -33,6 +37,9 @@ struct NativeGopDisplay {
         idle.display(on, nowMs);
         if (on) idle.applied(pianodpu::idle::kHighHz);
     }
+    int restoreDynamicMode() { calls.push_back("restoreDynamicMode"); return kIOReturnSuccess; }
+    bool presentationOnline() const { return true; }
+    const char *logTag() const { return ""; }
     void publishDisplayPower(bool on) { calls.push_back(on ? "publishDisplayPower(true)" : "publishDisplayPower(false)"); }
     void backlightCallout(bool on) { calls.push_back(on ? "backlightCallout(true)" : "backlightCallout(false)"); }
     void swap_begin_gated() { calls.push_back("swap_begin_gated"); }

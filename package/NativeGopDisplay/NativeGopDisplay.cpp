@@ -439,6 +439,9 @@ private:
     bool prepareRefreshPair();
     IOReturn publishInitialMode();
     IOReturn setDynamicMode(unsigned index);
+    IOReturn applyDynamicMode(unsigned index);
+    IOReturn restoreDynamicMode();
+    unsigned fPendingDynamicMode = gopmodes::kMaxTimings;   // family work loop: latest selection while API power is off
     void commitDynamicMode(unsigned index);
     void disconnectMode(gopmodes::Presentation);
     void closeModes();
@@ -4287,13 +4290,18 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
     if (wake) {
         display->darkIdleLit();   // piano-dark-idle: the drivers back at their lit state before the backlight
         display->dpuIdleDisplay(true);   // PianoDpu's idle refresh learns the display is on: the panel back at 120 Hz before the backlight
-        display->publishDisplayPower(true);
-        if (display->fModeGateAttached)
-            display->fModeGate->commandWakeup(&display->fPanelPower, false);
-        if (display->fBacklightCallout)
-            display->backlightCallout(true);
-        if (!done)
-            display->swap_begin_gated();
+        const IOReturn restored = display->restoreDynamicMode();
+        if (restored != kIOReturnSuccess)
+            IOLog("NativeGopDisplay%s: deferred display mode restore failed (%#x)\n", display->logTag(), restored);
+        if (display->presentationOnline()) {
+            display->publishDisplayPower(true);
+            if (display->fModeGateAttached)
+                display->fModeGate->commandWakeup(&display->fPanelPower, false);
+            if (display->fBacklightCallout)
+                display->backlightCallout(true);
+            if (!done)
+                display->swap_begin_gated();
+        }
     }
     // An expired client may have already queued DMA into the splash. After
     // it acknowledges retirement, rebuild the splash from the current layers.
@@ -6799,10 +6807,12 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
     uint64_t deadline;
     clock_interval_to_deadline(pianodpu::modes::kModeWaitMs, kMillisecondScale, &deadline);
     while (!fModeClosing && !isInactive() && presentationOnline()) {
-        // WindowServer can reselect the verified mode before turning on API power.
-        // The selected mode survives dark idle; the power path restores scanout cadence.
-        if (fNativeModes && gopmodes::kTimings[index].hz == fRefreshHz)
+        // WindowServer restores its saved mode before API power-on. Selecting
+        // the already verified rate also cancels an older deferred selection.
+        if (fNativeModes && gopmodes::kTimings[index].hz == fRefreshHz) {
+            fPendingDynamicMode = gopmodes::kMaxTimings;
             return kIOReturnSuccess;
+        }
         // Before the first power notification, the verified boot scanout is
         // ready for saved-mode selection. Later, wait out any real power edge.
         IOLockLock(fCopyLock);
@@ -6810,6 +6820,14 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
         IOLockUnlock(fCopyLock);
         if (ready)
             break;
+        // AppleInternalDisplay::open restores any saved timing before API
+        // power-on. Acknowledge the valid selection now, and let the wake
+        // completion commit the latest request before lighting the backlight.
+        // Waiting here returns NotReady after 5 s, which WindowServer aborts on.
+        if (fNativeModes) {
+            fPendingDynamicMode = index;
+            return kIOReturnSuccess;
+        }
         if (fModeGate->commandSleep(&fPanelPower, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
             return fModeClosing || isInactive() || !presentationOnline() ? kIOReturnOffline : kIOReturnNotReady;
         }
@@ -6817,6 +6835,14 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
     if (fModeClosing || isInactive() || !presentationOnline())
         return kIOReturnOffline;
 
+    return applyDynamicMode(index);
+}
+
+// The powered selector and the wake completion share the hardware transaction.
+// In particular, deferred 60/144 Hz requests keep the same verification,
+// rollback, property publication and error semantics as an online request.
+IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
+{
     // Drain the worker without asking it to run a family completion. Keep it
     // parked from the first timing store until the result has been published.
     if (!pausePresentation(true)) {
@@ -6837,6 +6863,19 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
         resumePresentation();
     }
     return result;
+}
+
+// jobDoneAction and fModeGate share the family work loop, so the latest
+// deferred selection is serialized with every selector without another wait.
+IOReturn NativeGopDisplay::restoreDynamicMode()
+{
+    if (fPendingDynamicMode == gopmodes::kMaxTimings)
+        return kIOReturnSuccess;
+    const unsigned index = fPendingDynamicMode;
+    fPendingDynamicMode = gopmodes::kMaxTimings;
+    if (fModeClosing || isInactive() || !presentationOnline())
+        return kIOReturnOffline;
+    return applyDynamicMode(index);
 }
 
 void NativeGopDisplay::closeModes()

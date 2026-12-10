@@ -223,6 +223,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool fModeGateAttached = false, fDpuPanel = false, fPlugged = false, fDpuNightShift = false;
   bool fModeActive = false, fModeClosing = false, inactive = false;
   bool fPowerPublished = false, fPowerPublishedOn = false, fVblankArmed = false;
+  unsigned fPendingDynamicMode = gopmodes::kMaxTimings;
   gopcompose::PanelPower fPanelPower;
   void *fCopyLock = nullptr;
   bool fRelbufInfo = false;
@@ -259,7 +260,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   }
   bool pausePresentation(bool)
   {
-    assert(fModeGate->inGate);
+    assert(fModeGate->inGate || getWorkLoop()->inGate);
     ++pauses;
     return canRetire;
   }
@@ -270,7 +271,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   void vblankArm(bool armed) { fVblankArmed = armed; }
   void commitDynamicMode(unsigned index)
   {
-    assert(fModeGate->inGate);
+    assert(fModeGate->inGate || getWorkLoop()->inGate);
     timing = gopmodes::kTimings[index].id;
     fRefreshHz = gopmodes::kTimings[index].hz;
   }
@@ -387,6 +388,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   IOReturn publishInitialMode();
   IOReturn set_digital_out_mode(unsigned colorID, unsigned timingID);
   IOReturn setDynamicMode(unsigned index);
+  IOReturn applyDynamicMode(unsigned index);
+  IOReturn restoreDynamicMode();
   IOReturn set_notify_tag_mask_gated(IOMFB_NotificationType, IOMFBNotifyRequest *, unsigned);
   IOReturn supported_frame_info(unsigned, unsigned *, char (*)[64], unsigned *);
   bool finfo_support_io_shared_queue();
@@ -752,60 +755,118 @@ void testGpliteFollowsLayers()
 #ifndef GOP_FIXTURE_NO_MAIN
 void testInternalDisplayOpen()
 {
-  IOService nub;
-  NativeGopDisplay d;
-  elements.clear();
-  d.fPairRequested = d.fDirectEnabled = d.nativeReady = true;
-  d.status = kIOReturnSuccess;
-  d.reportedHz = 120;
-  assert(d.start(&nub) && d.registered && d.connected && d.fNativeModes);
+  for (const auto saved : gopmodes::kTimings) {
+    IOService nub;
+    NativeGopDisplay d;
+    elements.clear();
+    d.fPairRequested = d.fDirectEnabled = d.nativeReady = true;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    assert(d.start(&nub) && d.registered && d.connected && d.fNativeModes);
 
-  // At open, the API power request is off and dark idle can lower the physical
-  // cadence. QuartzCore sees the hotplug and timings, then its current-mode
-  // query (get-parameter 0x41) returns Unsupported. The preferred timing is
-  // the already verified 120 Hz selection. The kernel transport sends the
-  // color and timing as two scalars to selector 0x17 before API power-on.
-  d.fPowerPublished = true;
-  assert(d.fPanelPower.request(false));
-  const auto iomfb = [&d](unsigned selector, uint64_t color, uint64_t timing) {
-    if (selector == 0x41) return IOReturn(kIOReturnUnsupported);  // family get-parameter stub
-    assert(selector == 0x17);
-    return d.set_digital_out_mode(unsigned(color), unsigned(timing));
-  };
-  assert(d.connected && d.timingCount == 3 && d.gplite && d.fDirectEnabled);
-  assert(uint32_t(iomfb(0x41, 0, 0)) == 0xe00002c7u);
-  assert(d.timing == 1000 && elements.front().id == 1000 && elements.front().hz == 120);
-  const IOReturn opened = iomfb(0x17, 100, 1000);
-  if (opened != kIOReturnSuccess)
-    std::fprintf(stderr, "Internal display open selector 0x17 [100 1000]: %#x after %u power wait(s)\n",
-                 unsigned(opened), d.fModeGate->powerWaits);
-  assert(opened == kIOReturnSuccess);
-  assert(d.fModeGate->powerWaits == 0 && d.calls == 1 && !d.pauses && !d.resumes);
-  assert(d.timing == 1000 && d.fRefreshHz == 120 && !d.fPowerPublishedOn && !d.fPanelPower.canPresent());
+    // AppleInternalDisplay::open runs before API power-on. The family answers
+    // get-parameter 0x41 as Unsupported, then selector 0x17 receives the saved
+    // color/timing pair. Every valid saved timing must succeed without the 5 s
+    // power wait that makes WindowServer abort.
+    d.fPowerPublished = true;
+    assert(d.fPanelPower.request(false));
+    const auto iomfb = [&d](unsigned selector, uint64_t color, uint64_t timing) {
+      if (selector == 0x41) return IOReturn(kIOReturnUnsupported);
+      assert(selector == 0x17);
+      return d.set_digital_out_mode(unsigned(color), unsigned(timing));
+    };
+    assert(d.connected && d.timingCount == 3 && d.gplite && d.fDirectEnabled);
+    assert(uint32_t(iomfb(0x41, 0, 0)) == 0xe00002c7u);
+    assert(d.timing == 1000 && elements.front().id == 1000 && elements.front().hz == 120);
+    const IOReturn opened = iomfb(0x17, 100, saved.id);
+    if (opened != kIOReturnSuccess)
+      std::fprintf(stderr, "Internal display open selector 0x17 [100 %u]: %#x after %u power wait(s)\n",
+                   saved.id, unsigned(opened), d.fModeGate->powerWaits);
+    assert(opened == kIOReturnSuccess);
+    assert(d.fModeGate->powerWaits == 0 && d.calls == 1 && !d.pauses && !d.resumes);
+    assert(!d.fPowerPublishedOn && !d.fPanelPower.canPresent());
+    const unsigned savedIndex = saved.id - gopmodes::kTimingID;
+    assert(d.fPendingDynamicMode == (saved.hz == 120 ? gopmodes::kMaxTimings : savedIndex));
+    assert(d.timing == 1000 && d.fRefreshHz == 120);
 
-  // A different selection still needs power and a verified hardware commit.
-  assert(uint32_t(iomfb(0x17, 100, 1002)) == 0xe00002d8u);
-  assert(d.fModeGate->powerWaits == 1 && d.calls == 1 && d.timing == 1000);
-  assert(d.fPanelPower.request(true));
-  bool on = false;
-  assert(d.fPanelPower.begin(on) && on);
-  d.fPanelPower.finish(on);
-  d.fPowerPublishedOn = true;
-  for (const auto mode : {gopmodes::kTimings[2], gopmodes::kTimings[1], gopmodes::kTimings[0]}) {
-    d.reportedHz = mode.hz;
-    assert(iomfb(0x17, 100, mode.id) == kIOReturnSuccess);
-    assert(d.timing == mode.id && d.fRefreshHz == mode.hz);
+    // Bad requests do not overwrite a valid deferred selection. A newer
+    // selection wins, and selecting the active 120 Hz cancels the deferral.
+    assert(iomfb(0x17, 101, saved.id) == kIOReturnBadArgument);
+    assert(uint32_t(iomfb(0x17, 100, 1003)) == 0xe00002c7u);
+    assert(d.fPendingDynamicMode == (saved.hz == 120 ? gopmodes::kMaxTimings : savedIndex));
+    if (saved.hz != 120) {
+      const unsigned other = saved.id == 1002 ? 1001 : 1002;
+      assert(iomfb(0x17, 100, other) == kIOReturnSuccess);
+      assert(d.fPendingDynamicMode == other - gopmodes::kTimingID);
+      assert(iomfb(0x17, 100, 1000) == kIOReturnSuccess);
+      assert(d.fPendingDynamicMode == gopmodes::kMaxTimings);
+      assert(iomfb(0x17, 100, saved.id) == kIOReturnSuccess);
+      assert(d.fPendingDynamicMode == savedIndex && d.calls == 1 && !d.fModeGate->powerWaits);
+    }
+
+    // This is the wake-completion step in jobDoneAction: PianoDpu verifies the
+    // latest deferred rate before the published mode changes and the backlight
+    // is allowed on. No request remains staged after the transaction.
+    d.reportedHz = saved.hz;
+    assert(d.fPanelPower.request(true));
+    bool on = false;
+    assert(d.fPanelPower.begin(on) && on);
+    d.fPanelPower.finish(on);
+    assert(d.fPanelPower.canPresent());
+    const IOReturn restored = d.getWorkLoop()->runAction([](OSObject *owner, void *, void *, void *, void *) {
+      return static_cast<NativeGopDisplay *>(owner)->restoreDynamicMode();
+    }, &d);
+    assert(restored == kIOReturnSuccess);
+    d.fPowerPublishedOn = true;
+    assert(d.fPendingDynamicMode == gopmodes::kMaxTimings);
+    assert(d.timing == saved.id && d.fRefreshHz == saved.hz);
+    unsigned restoredCalls = saved.hz == 120 ? 1 : 2;
+    assert(d.calls == restoredCalls && d.pauses == restoredCalls - 1 && d.resumes == restoredCalls - 1);
+    assert(!d.fModeGate->powerWaits);
+
+    // Once API power is on, unchanged selections stay cheap and each real
+    // change still executes and verifies the ordinary hardware transaction.
+    for (const auto mode : {gopmodes::kTimings[2], gopmodes::kTimings[1], gopmodes::kTimings[0]}) {
+      const bool change = mode.hz != d.fRefreshHz;
+      d.reportedHz = mode.hz;
+      assert(iomfb(0x17, 100, mode.id) == kIOReturnSuccess);
+      assert(d.timing == mode.id && d.fRefreshHz == mode.hz);
+      assert(d.calls == restoredCalls + unsigned(change));
+      if (change) {
+        assert(d.pauses == d.resumes);
+        assert(d.pauses == restoredCalls);
+      }
+      assert(d.fPendingDynamicMode == gopmodes::kMaxTimings && !d.fModeGate->powerWaits);
+      if (change)
+        ++restoredCalls;
+    }
+    assert(d.calls == restoredCalls && d.pauses == restoredCalls - 1 && d.resumes == restoredCalls - 1);
+    d.fModeClosing = true;
+    assert(iomfb(0x17, 100, 1000) == kIOReturnOffline);
+    d.fModeClosing = false;
+    d.inactive = true;
+    assert(iomfb(0x17, 100, 1000) == kIOReturnOffline);
+    d.inactive = false;
+    d.online = false;
+    assert(iomfb(0x17, 100, 1000) == kIOReturnOffline && d.calls == restoredCalls);
   }
-  assert(d.calls == 4 && d.pauses == 3 && d.resumes == 3);
-  assert(iomfb(0x17, 101, 1000) == kIOReturnBadArgument);
-  d.fModeClosing = true;
-  assert(iomfb(0x17, 100, 1000) == kIOReturnOffline);
-  d.fModeClosing = false;
-  d.inactive = true;
-  assert(iomfb(0x17, 100, 1000) == kIOReturnOffline);
-  d.inactive = false;
-  d.online = false;
-  assert(iomfb(0x17, 100, 1000) == kIOReturnOffline && d.calls == 4);
+
+  // Powered hardware failures are never converted into deferred success.
+  NativeGopDisplay d;
+  d.fPairRequested = d.fDirectEnabled = d.nativeReady = true;
+  d.fDynamicRefresh = d.fNativeModes = true;
+  d.fPowerPublished = d.fPowerPublishedOn = true;
+  assert((d.fModeIDs = OSArray::withCapacity(3)) != nullptr);
+  for (unsigned i = 0; i < gopmodes::kMaxTimings; ++i)
+    assert(d.fModeIDs->setObject(nullptr));
+  d.fModeGate = Event::commandGate(&d);
+  d.status = kIOReturnNotReady;
+  assert(d.set_digital_out_mode(100, 1002) == kIOReturnNotReady);
+  assert(d.fRefreshHz == 120 && d.fPendingDynamicMode == gopmodes::kMaxTimings && d.online);
+  d.status = kIOReturnAborted;
+  d.reportedHz = 120;
+  assert(d.set_digital_out_mode(100, 1002) == kIOReturnAborted);
+  assert(d.fRefreshHz == 120 && d.fPendingDynamicMode == gopmodes::kMaxTimings && d.online);
 }
 
 int main()
@@ -932,6 +993,6 @@ int main()
   testGpliteFollowsLayers();
   testInternalDisplayOpen();
   std::puts("NativeGopDisplay: 22 startup paths, release-buffer/selector 74 retirement, four display closes and cursor layer policy passed");
-  std::puts("NativeGopDisplay: internal open 0x41 then 0x17 [100 1000] before API power-on, real mode changes and offline guards passed");
+  std::puts("NativeGopDisplay: internal open 0x41 then 0x17 [100 1000/1001/1002] before API power-on, deferred wake commits, real mode changes, error propagation and offline guards passed");
 }
 #endif

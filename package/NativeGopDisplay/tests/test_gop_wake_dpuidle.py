@@ -58,6 +58,9 @@ int main()
     CHECK(c.hz() == 120);
     const int dpu = indexOf(obj, "dpuIdleDisplay(true)");
     CHECK(dpu >= 0 && dpu > indexOf(obj, "darkIdleLit"));
+    const int restore = indexOf(obj, "restoreDynamicMode");
+    CHECK(restore > dpu && restore < indexOf(obj, "publishDisplayPower(true)"));
+    CHECK(restore < indexOf(obj, "backlightCallout(true)"));
     CHECK(dpu < indexOf(obj, "publishDisplayPower(true)") && dpu < indexOf(obj, "backlightCallout(true)"));
     // After the idle window the decision stays in the 120 Hz family: vtotal 2310, not the dark 9240.
     for (uint64_t t : {60000ull, 60500ull, 61200ull, 90000ull}) {
