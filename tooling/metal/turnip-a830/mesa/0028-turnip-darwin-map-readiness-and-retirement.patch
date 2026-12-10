@@ -16,7 +16,7 @@ back-to-back submissions that purge would have stayed Busy for as long
 as the workload ran, each retired BO keeping its backing and its IOVA.
 The kernel now lets the free go once those jobs completed, whether or
 not the connection kept submitting. The queue that waits for those
-frees has two caps, DARWIN_RETIRE_CAP records and
+frees has two caps, DARWIN_RETIRE_CAP records (1024 by default) and
 DARWIN_RETIRE_PENDING_BYTES of BOs (TU_DARWIN_RETIRE_CAP,
 TU_DARWIN_RETIRE_PENDING_MB; 0: no cap). Past either, a free waits for
 the fence the oldest record is held behind, eight slices of 250 ms at
@@ -39,7 +39,7 @@ holds. Close still never waits.
     uint32_t token, fence;
     bool cacheable, read_only;
     bool cs;   /* 0014: a command stream's BO */
-+   uint32_t held = 0;   /* 0028: the kernel kept the BO although `fence` completed: the newest fence submitted when it first did */
++   uint32_t held = 0;   /* 0028: fence hint for the kernel's refusal after the BO's original fence completed */
  };
 
  /* A freed BO whose fence completed stays whole (kernel handle, GPU mapping, CPU lease) in a size-class cache and is handed to the next
@@ -221,7 +221,28 @@ holds. Close still never waits.
           darwin_cache_evict(dev, retire, best);
           return false;
        }
-@@ -1361,9 +1445,10 @@
+@@ -1353,44 +1437,67 @@
+ {
+    if (retire->failure != VK_SUCCESS)
+       return retire->failure;
+-   /* Cache only within this sweep. Persisting a bare 32-bit fence across sweeps
+-    * could mistake a later wrapped value for an old observed completion. */
++   /* Remember completion polls only for this sweep, including polls of a kernel refusal's fence hint. */
+    uint32_t completed_fence = 0, pending_fence = 0;
+-   bool have_completed_fence = false, have_pending_fence = false;
++   auto poll_fence = [&](uint32_t fence) {
++      if (!fence || fence == completed_fence)
++         return VK_SUCCESS;
++      if (fence == pending_fence)
++         return VK_TIMEOUT;
++      const VkResult result = dw_wait_fence_raw(dev, fence, 0);
++      if (result == VK_SUCCESS)
++         completed_fence = fence;
++      else if (result == VK_TIMEOUT)
++         pending_fence = fence;
++      return result;
++   };
+    /* Every entry is looked at, not only the oldest: one BO behind a fence still in flight must not hold back the completed ones queued
      * after it (they would miss the cache). Entries that are not done yet keep their order at the front of the ring. */
     const unsigned total = retire->count;
     unsigned kept = 0;
@@ -229,15 +250,28 @@ holds. Close still never waits.
     for (unsigned i = 0; i < total; ++i) {
        struct darwin_retired_bo *bo = &retire->entries[(retire->head + i) % retire->capacity];
 -      bool ready = true;
-+      bool ready = true, kept_by_kernel = false;
-       if (bo->fence) {
-          if (have_pending_fence && bo->fence == pending_fence) {
-             ready = false;
-@@ -1381,30 +1466,136 @@
-             }
-          }
-       }
+-      if (bo->fence) {
+-         if (have_pending_fence && bo->fence == pending_fence) {
+-            ready = false;
+-         } else if (!have_completed_fence || bo->fence != completed_fence) {
+-            VkResult result = dw_wait_fence_raw(dev, bo->fence, 0);
+-            if (result == VK_TIMEOUT) {
+-               ready = false;
+-               have_pending_fence = true;
+-               pending_fence = bo->fence;
+-            } else if (result != VK_SUCCESS) {
+-               return retire->failure = result;
+-            } else {
+-               have_completed_fence = true;
+-               completed_fence = bo->fence;
+-            }
+-         }
+-      }
 -      if (ready && !(bo->cacheable && (darwin_cs_put(dev, retire, bo) || darwin_cache_put(dev, retire, bo)))) {
++      const VkResult polled = poll_fence(bo->fence);
++      if (polled != VK_SUCCESS && polled != VK_TIMEOUT)
++         return retire->failure = polled;
++      bool ready = polled == VK_SUCCESS, kept_by_kernel = false;
 +      if (ready) {
 +         auto cached = darwin_cache_put_result::Skipped;
 +         if (bo->cacheable)
@@ -261,14 +295,30 @@ holds. Close still never waits.
 +               kept_by_kernel = true;
 +            } else if (released != VK_SUCCESS)
 +               return retire->failure = released;
++         }
++      }
++      /* A free refused during Submit can precede the kernel's retirement snapshot. If the old hint passed, pick up a newer
++       * pending fence published by that submission. Keep the old hint when the newest fence already passed so backpressure
++       * can stop after a successful wait if a non-fence hold persists. */
++      if (kept_by_kernel) {
++         const uint32_t latest = darwin_last_fence();
++         if (!bo->held) {
++            bo->held = latest;
++         } else if (latest && latest != bo->held) {
++            const VkResult held = poll_fence(bo->held);
++            if (held != VK_SUCCESS && held != VK_TIMEOUT)
++               return retire->failure = held;
++            if (held == VK_SUCCESS) {
++               const VkResult pending = poll_fence(latest);
++               if (pending == VK_TIMEOUT)
++                  bo->held = latest;
++               else if (pending != VK_SUCCESS)
++                  return retire->failure = pending;
++            }
           }
        }
-+      /* The fence passed and the kernel kept the BO anyway: a job in flight can still reach it. Remember the newest submission of
-+       * that moment: once it completed the kernel lets the BO go (0028), so a free at a cap knows what to wait for. */
-+      if (kept_by_kernel && !bo->held)
-+         bo->held = darwin_last_fence();
        if (ready) {
-          ++retire->reaped;
+@@ -1398,13 +1505,109 @@
        } else {
           retire->entries[(retire->head + kept) % retire->capacity] = *bo;
           ++kept;
@@ -378,7 +428,7 @@ holds. Close still never waits.
  }
 
  static VkResult
-@@ -1485,12 +1676,19 @@
+@@ -1485,12 +1688,19 @@
     mtx_unlock(&dev->vma_mutex);
     const uint64_t before_heap = p_atomic_read(&dev->physical_device->heap.used);
     const uint64_t before_evictions = retire->cache_stats.evictions;
@@ -399,7 +449,7 @@ holds. Close still never waits.
     mtx_unlock(&dev->vma_mutex);
     if (collected != VK_SUCCESS)
        retire->failure = collected;
-@@ -1610,6 +1808,20 @@
+@@ -1610,6 +1820,20 @@
                  n == 1 ? "" : "s");
  }
 
@@ -420,7 +470,7 @@ holds. Close still never waits.
  static VkResult
  darwin_map_failure(struct tu_device *dev, uint64_t handle, uint64_t iova,
                     uint64_t size, kern_return_t map_error, bool owns_iova = true)
-@@ -1621,6 +1833,8 @@
+@@ -1621,6 +1845,8 @@
           darwin_free_iova(dev, iova, size);
        if (dw_connection_failed(map_error))
           return vk_device_set_lost(&dev->vk, "BoMap failed: 0x%x", map_error);
@@ -429,7 +479,7 @@ holds. Close still never waits.
        return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoMap failed: 0x%x", map_error);
     }
     /* A failed map may have modified tables. Unknown cleanup never authorizes
-@@ -1977,12 +2191,11 @@
+@@ -1977,12 +2203,11 @@
           .writeback = 0,
           .shareability = 2,
        };
@@ -444,7 +494,7 @@ holds. Close still never waits.
               tu_darwin_capacity_retry(dev, "map", alloc_size, retries)) {
              ++retries;
              continue;
-@@ -2080,8 +2293,7 @@
+@@ -2080,8 +2305,7 @@
                                 "BoImport failed: 0x%x", kr);
           } else {
              NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = 3u, .writeback = 0, .shareability = 2};
@@ -454,7 +504,7 @@ holds. Close still never waits.
              if (kr == KERN_SUCCESS) {
                 tu_darwin_capacity_done(dev, retries, true);
                 break;
-@@ -2275,32 +2487,17 @@
+@@ -2275,32 +2499,17 @@
     if (!late)
        memset(bo, 0, sizeof(*bo));
     darwin_reap_locked(dev, retire);
@@ -498,7 +548,7 @@ holds. Close still never waits.
     }
     pthread_mutex_unlock(&retire->lock);
 
-@@ -3056,9 +3253,10 @@
+@@ -3056,9 +3265,10 @@
        /* Some CreateDevice failure paths already destroyed the VMA heap/mutex.
         * Never return ranges here: they are either gone or about to be destroyed. */
        if (debug_get_bool_option("TU_DARWIN_RETIRE_TRACE", false))
