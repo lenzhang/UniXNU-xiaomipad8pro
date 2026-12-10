@@ -79,6 +79,8 @@ template<class Hw> struct Bringup {
   WriteLog writes;
   Ops<Hw> ops{hw,writes};
   struct { uint32_t cb() { return 0x10000; } } plan;
+  struct { uint32_t cb() { return 0x20000; } } pixelPlan;
+  struct { vsmmu::Tables pixel; } dma;
   vsmmu::Tables tables;
 };
 Bringup<KernelHw> gBringup;
@@ -101,7 +103,7 @@ template<class Core> struct SelfTest {
   SelfTest(Core &, Layout &) {}
   int fail(int code) { return r.error=code; }
   bool qualificationTrace() const { return false; }
-  int armOutput(unsigned i) { armed=i;return 0; }
+  int armOutput(unsigned i, bool) { armed=i;return 0; }
 };
 }
 }
@@ -111,22 +113,28 @@ stream::NativeSlots<NativeOwner> gNative;
 ''' + section(source, 'namespace {\nuint64_t directKey', 'extern "C" void piano_video_direct_report')
     + section(source, 'extern "C" int piano_video_native_output_arm', 'extern "C" void piano_video_native_cancel')
     + '''
-static void run(bool oldMapping, bool restoreTimeout)
+static void run(bool oldMapping, bool restoreTimeout, bool pixelBank)
 {
   auto &core=gBringup;
   NativeOwner owner;
   auto &layout=owner.mem.layout;
   assert(layout.init(320,240));
-  const auto arenaBytes=layout.arenaBytes();
-  const unsigned count=vsmmu::sessionTablePages(arenaBytes);
-  std::vector<uint64_t> words(count*512), arena(arenaBytes/4096), uc(vsmmu::kUcPages);
+  ArenaIova iova;
+  if(pixelBank)assert(layout.splitBanks(true)&&iova.placeLayout(layout));
+  const unsigned count=vsmmu::sessionTablePages(layout.runBytes(0));
+  std::vector<uint64_t> words(count*512), arena(layout.backedBytes()/4096), uc(vsmmu::kUcPages);
+  std::vector<uint64_t> pixelWords(pixelBank ? vsmmu::kPixelTablePages*512 : 0);
   for(unsigned i=0;i<arena.size();++i)arena[i]=0x900000000ull+4096ull*i;
   for(unsigned i=0;i<uc.size();++i)uc[i]=0x8d0000000ull+4096ull*i;
   core.tables={words.data(),0x8e0000000ull,count};
+  core.dma.pixel={pixelWords.data(),0x8e2000000ull,vsmmu::kPixelTablePages,true};
+  core.hw.cb=pixelBank?core.pixelPlan.cb():core.plan.cb();
   owner.mem.arena.arenaPages=arena.data();
   assert(vsmmu::build(core.tables,uc.data(),unsigned(uc.size()),0x8e1000000ull));
-  assert(buildArena(core.tables,layout,arena.data()));
+  if(pixelBank)assert(vsmmu::build(core.dma.pixel,nullptr,0,0));
+  assert(buildArena(core.tables,layout,arena.data(),nullptr,nullptr,&core.dma.pixel));
   const auto pristine=words;
+  const auto pixelPristine=pixelWords;
   const Buffer &slot0=*layout.find(Raw,0),&slot1=*layout.find(Raw,1);
   gNative={};gDirectStats={};
   uint32_t sid;
@@ -147,13 +155,14 @@ static void run(bool oldMapping, bool restoreTimeout)
   const int failed=piano_video_native_output_arm(sid,2,&next,42);
   assert(failed==kErrSmmu&&owner.tx.r.error==kErrSmmu&&owner.tx.armed==previousArm);
   assert(next.wires==1&&next.refs==2&&old.wires==unsigned(oldMapping));
-  assert(vsmmu::walk(core.tables,slot0.iova())==arena[slot0.off/4096]);
-  assert(vsmmu::walk(core.tables,slot1.iova())==next.page);
+  const auto &table=pixelBank?core.dma.pixel:core.tables;
+  assert(vsmmu::walk(table,slot0.iova())==arena[slot0.off/4096]);
+  assert(vsmmu::walk(table,slot1.iova())==next.page);
   assert(piano_video_native_output_arm(sid,3,&later,43)==kErrSmmu&&owner.tx.armed==previousArm&&!later.wires);
   assert(next.wires==1&&gDirectStats.tlbFailures==1);
   core.hw.timeout=restoreTimeout;
   const int rc=directRelease(owner); // native close has confirmed the HFI fence
-  assert(words==pristine);
+  assert(words==pristine&&pixelWords==pixelPristine);
   if(restoreTimeout){
     assert(rc==kErrSmmu&&next.wires==1&&old.wires==unsigned(oldMapping));
     assert(gDirectStats.leaked==1&&!gDirectStats.restored);
@@ -166,8 +175,10 @@ static void run(bool oldMapping, bool restoreTimeout)
 int main()
 {
   testram::bind();
-  for(bool oldMapping:{false,true})for(bool restoreTimeout:{false,true})run(oldMapping,restoreTimeout);
-  std::puts("direct retarget failure PASS: four install/eviction and restore-timeout combinations");
+  for(bool pixelBank:{false,true})
+    for(bool oldMapping:{false,true})
+      for(bool restoreTimeout:{false,true})run(oldMapping,restoreTimeout,pixelBank);
+  std::puts("direct retarget failure PASS: eight install/eviction and restore-timeout combinations across both banks");
 }
 ''')
 binary = build / 'direct_fallback_host'

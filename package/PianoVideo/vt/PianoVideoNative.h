@@ -39,7 +39,7 @@ bool piano_video_native_wide_avc(void);
 // kMaxNativeSessions), bounded per session by the load and IOVA admission in prepare. The encoder stays exclusive with all.
 unsigned piano_video_native_session_limit(void);
 // The admission outcome for machdep.piano_video_vt_state (video-multi c): refusals by the core load sum (MBPF/MBPS) and by
-// the IOVA/backing fit, routed packets dropped as stale, the slot count and each slot's lease phase (Idle is 0).
+// the IOVA fit, routed packets dropped as stale, the slot count and each slot's lease phase (Idle is 0).
 unsigned long long piano_video_native_refused_load(void);
 unsigned long long piano_video_native_refused_iova(void);
 unsigned long long piano_video_native_hfi_stale(void);

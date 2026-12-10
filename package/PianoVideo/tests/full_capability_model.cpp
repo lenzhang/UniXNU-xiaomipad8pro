@@ -15,9 +15,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include "VideoBuffers.h"
 #include "VideoSmmu.h"
 #include "VideoEncode.h"
+#include "VideoArena.h"
+#include "VideoSurvey.h"
+#include "vt/PianoVideoCodec.h"
 
 using namespace pianovideo;
 using namespace pianovideo::session;
@@ -69,6 +73,46 @@ unsigned fit(uint64_t each, const uint64_t *ranges, unsigned count)
   return n;
 }
 unsigned min3(unsigned a, unsigned b, unsigned c) { return a < b ? (a < c ? a : c) : (b < c ? b : c); }
+
+void checkPixelCapacity(const char *name, const Layout *const *source, unsigned types, bool direct)
+{
+  ArenaIova iova;
+  Layout sessions[8];
+  codec::Config config;
+  config.s.width = 3840;
+  config.s.height = 2160;
+  const uint64_t mbpf = codec::sessionMbpf(config), mbps = codec::sessionMbps(config);
+  uint64_t reserved = 0, backed = 0, hz = 0;
+  for (unsigned i = 0; i < 8; ++i) {
+    auto &l = sessions[i];
+    l = *source[i % types];
+    CHECK(l.splitBanks(direct) && iova.placeLayout(l));
+    CHECK(l.runBytes(0) + l.runBytes(1) == l.arenaBytes());
+    CHECK((direct && l.backedBytes() < l.arenaBytes()) || (!direct && l.backedBytes() == l.arenaBytes()));
+    reserved += l.arenaBytes();
+    backed += l.backedBytes();
+    LoadStream load;
+    load.codec = l.hevc ? LoadCodec::Hevc : l.vp9 ? LoadCodec::Vp9 : l.av1 ? LoadCodec::Av1 : LoadCodec::Avc;
+    load.mbColumns = 240;
+    load.mbRows = 135;
+    load.fps = 30;
+    load.stage2 = true;
+    hz += loadStreamHz(load);
+    if (i == 5) CHECK(oppForLoad(hz) == 2);
+  }
+  CHECK(8 * mbpf <= codec::kCoreMbpf && 8 * mbps == codec::kCoreMbps && 9 * mbps > codec::kCoreMbps);
+  CHECK(oppForLoad(hz) == 4);
+  std::printf("pixel capacity %s %s: 8x 4K30 HIGH %u LOW %u pixel %u MiB, reserved %.1f MiB backed %.1f MiB\n",
+              name, direct ? "direct" : "copy", iova.usedMib(false), iova.usedMib(true), iova.pixelUsedMib(),
+              reserved / double(MiB), backed / double(MiB));
+  const unsigned pixelUsed = iova.pixelUsedMib();
+  auto &reusable = sessions[4];
+  const uint32_t b1 = reusable.base, b2 = reusable.base2;
+  CHECK(iova.releaseLayout(reusable) && iova.placeLayout(reusable));
+  CHECK(reusable.base == b1 && reusable.base2 == b2 && iova.pixelUsedMib() == pixelUsed);
+  for (const auto &l : sessions) CHECK(iova.releaseLayout(l));
+  CHECK(!iova.usedMib(true) && !iova.usedMib(false) && !iova.pixelUsedMib());
+}
 } // namespace
 
 int main()
@@ -123,6 +167,14 @@ int main()
   CHECK(m10.mbpf == 32400 && kCoreMbpf / m10.mbpf == 8 && kCoreMbps / (m10.mbpf * 60) == 4 && kCoreMbps / (m10.mbpf * 30) == 8);
   CHECK(fit(g2(m10.nonPixel), w2, 2) >= 8 && fit(g2(m10.pixel), px, 1) == 8);   // W3 holds eight aerial-shape sessions unchanged
 
+  CHECK(vp9Wide && av1Wide);
+  const Layout *decode[] = {&h10, &h8, &avc, &vp9, &av1};
+  const char *codecs[] = {"Main10", "HEVC8", "AVC", "VP9", "AV1"};
+  for (bool direct : {false, true}) {
+    for (unsigned i = 0; i < 5; ++i) checkPixelCapacity(codecs[i], &decode[i], 1, direct);
+    checkPixelCapacity("mixed", decode, 5, direct);
+  }
+
   // Table RAM, eager (as built at boot today) against lazy (a session carries its own level-3 pages).
   const unsigned eagerHigh = vsmmu::kHighOnlyTablePages, eagerRung = vsmmu::kMaxSessionTablePages;
   const unsigned eagerPixel = 1 + 4 + unsigned(kPixelSpace / kArenaGranule);
@@ -153,6 +205,11 @@ int main()
     const uint32_t mbpf = ((e.w + 15) / 16) * ((e.h + 15) / 16);
     std::printf("%-20s %7.1f  (W1 %u, W2 %u; mbpf %u)\n", e.name, l.arenaBytes() / double(MiB), fit(l.arenaBytes(), w1, 1),
                 fit(l.arenaBytes(), w2, 2), mbpf);
+    ArenaIova iova;
+    CHECK(l.splitBanks(false) && iova.placeLayout(l));
+    for (unsigned n = 0; n < l.used; ++n)
+      CHECK((l.buf[n].port == enc::PortRaw) == (l.runOf(l.buf[n].off) == 1) && !l.buf[n].surfaceOnly);
+    CHECK(iova.releaseLayout(l));
   }
   std::puts("\nfull capability model PASS");
   return 0;

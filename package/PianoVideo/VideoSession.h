@@ -60,6 +60,18 @@ namespace session
 static_assert(vtcontract::kMaxAuBytesWide <= kInputBytes, "wide AU cap must fit a Bitstream slot");
 constexpr uint32_t Open = 0x01000003, Close = 0x01000004, Start = 0x01000005, Stop = 0x01000006, Drain = 0x01000007, Resume = 0x01000008,
                    Buffers = 0x01000009, Subscribe = 0x0100000b, Settings = 0x0100000c;
+// Transactions also run against single-bank peers in host tests. The resident
+// core owns the two context routes and the attribution of faults to their IOVAs.
+template <class Core>
+int pollFault(Core &core, uint32_t sid)
+{
+  if constexpr (requires { core.checkFault(false, sid); }) {
+    return core.checkFault(false, sid);
+  } else {
+    core.rep.fsr |= core.ops.rd(kSmmu + core.plan.cb() + vsmmu::kFsr) & vsmmu::kFsrFaults;
+    return core.rep.fsr ? kErrFault : kOk;
+  }
+}
 constexpr uint32_t kSessionId = 0x56340001, kTimestamp = 1000000;
 constexpr uint32_t kPscIds[10] = {0x0300015b, 0x03000103, 0x03000105, 0x0300010f, 0x03000120,
                                   0x03000124, 0x03000128, 0x03000107, 0x03000108, 0x03000155};
@@ -386,8 +398,6 @@ public:
   bool sessionMixedArena() const { return backing ? backing->mixed : peerMixed(o); }
   // The owner of a fault address, as the core (Bringup) can tell it from its live arenas; a peer without the word logs none.
   // A pointer, never the object: a host peer takes the trivial fallback, no non-trivial class through a variadic call.
-  template <class T> static auto faultArenaNote(T *owner, uint64_t far) -> decltype(owner->faultArenaNote(far)) { owner->faultArenaNote(far); }
-  static void faultArenaNote(const volatile void *, uint64_t) {}
   explicit SelfTest(Owner &owner, Layout &l) : o(owner), layout(l) {}
   Observation observation() const {
     Observation s; s.r=r;s.psc=psc;s.ledger=ledger;s.sid=sessionId;s.token=token;s.deadline=deadline;s.outputCount=outputCount;
@@ -1132,18 +1142,7 @@ public:
       rc = fail(kErrWatchdog);
       if (failClosedCleanup) return rc;
     }
-    const vsmmu::Fault fault = vsmmu::fault(o.plan, o.ops);
-    const uint32_t fresh = fault.fsr & vsmmu::kFsrFaults & ~o.rep.fsr;
-    o.rep.fsr |= fault.fsr & vsmmu::kFsrFaults;
-    if (fault.fsr & vsmmu::kFsrFaults) {
-      // A context fault stays the core's (every live session fails on its next pump); the address says whose IOVA it was
-      // in, once, as evidence. A core with live-arena ranges knows (Bringup::faultArenaNote); a host peer has none.
-      if (fresh) {
-        o.hw.note("smmu: FAULT seen by session %08x: fsr %08x far %08x%08x fsynr0 %08x", sessionId, fault.fsr, fault.farHi, fault.farLo, fault.fsynr0);
-        faultArenaNote(&o, (uint64_t(fault.farHi) << 32) | fault.farLo);
-      }
-      rc = fail(kErrFault);
-    }
+    if (const int fault = pollFault(o, sessionId)) rc = fail(fault);
     if (streaming) {
       ledger.ack = r.drainAck; ledger.last = r.last;
       // The consumer's own retire (releaseOutput) can be what makes a owed drop attributable; complete it

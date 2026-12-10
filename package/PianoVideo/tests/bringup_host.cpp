@@ -30,6 +30,7 @@ using ppnum_t = unsigned int;
 #include <vector>
 #include <CommonCrypto/CommonDigest.h>
 #include "VideoBringup.h"
+#include "VideoDirect.h"
 #include "RamModel.h"
 #include "Wide8k.h"
 
@@ -649,7 +650,8 @@ struct Model {
   // ------------------------------------------------------------------------------------------ physical memory, DMA, the core's view
   std::map<uint64_t, uint8_t *> phys;   // 4 KiB page -> host bytes
   std::vector<uint8_t> uc, scratchPage, sessionArena;
-  std::vector<uint64_t> tableMem, sessionPa;
+  std::vector<uint64_t> tableMem, pixelTableMem, sessionPa;
+  bool pixelTableAvailable = false;
   unsigned dmaAllocs = 0, dmaFrees = 0, arenaAttempts = 0, arenaFailures = 0, arenaFrees = 0, reclaims = 0;
   uint8_t *physPtr(uint64_t pa)
   {
@@ -689,6 +691,12 @@ struct Model {
     d.tablesPa = 0x8e1000000ull;
     for (unsigned i = 0; i < tablePages; ++i) phys[d.tablesPa + 4096 * i] = reinterpret_cast<uint8_t *>(tableMem.data()) + 4096 * i;
     d.tables = tableMem.data();
+    if (d.wantPixel && pixelTableAvailable) {
+      pixelTableMem.resize(vsmmu::kPixelTablePages * 512);
+      d.pixel = {pixelTableMem.data(), 0x8e2000000ull, vsmmu::kPixelTablePages, true};
+      for (unsigned i = 0; i < d.pixel.pageCount; ++i)
+        phys[d.pixel.pa + 4096 * i] = reinterpret_cast<uint8_t *>(d.pixel.cpu + 512 * i);
+    }
     d.uc = reinterpret_cast<volatile uint32_t *>(uc.data());
     return true;
   }
@@ -737,6 +745,7 @@ struct Model {
     phys.clear();
     d.uc = nullptr;
     d.tables = nullptr;
+    d.pixel = vsmmu::Tables{};
   }
   bool dmaRd(uint16_t sid, uint32_t iova, uint32_t *v)
   {
@@ -1818,7 +1827,8 @@ static void testSessionArenaPressure()
     CHECK(x.b->sessionRefused && !x.mem.arena.arena && !x.b->quarantineReason && x.b->dmaHeld == resident);
     CHECK(x.m->arenaAttempts == attempts + 2 && x.m->reclaims == 1);
     CHECK(x.m->reclaimWant == x.mem.layout.arenaBytes());   // the kernel's reclaim is asked for the arena's bytes
-    CHECK(x.m->writes == writes && x.b->ops.reads == reads && x.m->fw.session == 0);
+    CHECK(x.m->writes == writes && x.m->fw.session == 0);
+    if (resident) CHECK(x.b->ops.reads == reads);
     CHECK(lease.closing(sid, false) == 0);
     lease.closed(false);
     CHECK(lease.phase == Owner::Idle);
@@ -1937,6 +1947,83 @@ static void testV3SepFault()
   m.R(kSmmu + cb + vsmmu::kTcr) = 32;
   m.R(kSmmu + cb + vsmmu::kTcr2) = 2;   // SEP 0
   CHECK(!m.translate(kStreamFirst, kIovaBase, &pa) && (m.R(kSmmu + cb + vsmmu::kFsr) & 2));
+}
+
+static void testPixelBank()
+{
+  using namespace session;
+  Run x(6);
+  x.m->pixelTableAvailable = true;
+  x.m->sparseArena = true;
+  x.mem.selection = {3840, 2176, true, false, false, 10};
+  x.mem.arena.copyOut = false;
+  CHECK(x.go() == kOk);
+  auto &core = *x.b;
+  auto &l = x.mem.layout;
+  auto &p = core.dma.pixel;
+  CHECK(core.routed.bank && core.pixelRouted.bank && core.plan.bank != core.pixelPlan.bank);
+  CHECK(core.routed.group[0] && !core.routed.group[1] && !core.pixelRouted.group[0] && core.pixelRouted.group[1]);
+  CHECK(l.pixelBank && l.base2 == kPixelIovaBase && l.backedBytes() == x.mem.arena.arenaBytes);
+  CHECK(l.arenaBytes() - l.backedBytes() >= 215u * 1024 * 1024);
+  CHECK(core.arenaIova.pixelUsedMib() == l.runBytes(1) >> 20);
+  CHECK(vsmmu::walk(core.tables, kIovaBase) == core.dma.pages[0] && !vsmmu::walk(p, kIovaBase));
+  CHECK(!vsmmu::walk(p, kPixelIovaBase - 4096) && !vsmmu::walk(p, kIovaLimit));
+  for (unsigned i = 0; i < l.used; ++i) {
+    const auto &buffer = l.buf[i];
+    const bool pixel = buffer.port == 2;
+    const auto &table = pixel ? p : core.tables;
+    CHECK(!vsmmu::walk(pixel ? core.tables : p, buffer.iova()));
+    CHECK(!vsmmu::walk(table, buffer.iova() + ((buffer.capacity + 4095) & ~4095u)));
+    if (buffer.surfaceOnly) {
+      CHECK(buffer.type == Raw && buffer.index && !vsmmu::walk(table, buffer.iova()) && !x.mem.arena.cpu(buffer));
+      continue;
+    }
+    uint64_t pa = 0;
+    CHECK(x.m->translate(pixel ? kStreamSecond : kStreamFirst, buffer.iova(), &pa));
+    CHECK(pa == x.mem.arena.arenaPages[buffer.off / 4096]);
+  }
+  auto &raw = *l.find(Raw, 1);
+  const unsigned count = unsigned(viewLength(raw) / 4096);
+  std::vector<uint64_t> frames(count);
+  for (unsigned i = 0; i < count; ++i) frames[i] = 0xa00000000ull + 4096ull * i;
+  CHECK(!retargetRaw(p, l, raw, nullptr, frames.data(), count - 1));
+  CHECK(!retargetRaw(core.tables, l, raw, nullptr, frames.data(), count));
+  CHECK(retargetRaw(p, l, raw, nullptr, frames.data(), count));
+  uint64_t pa = 0;
+  CHECK(x.m->translate(kStreamSecond, raw.iova(), &pa) && pa == frames.front());
+  CHECK(x.m->translate(kStreamSecond, raw.iova() + (count - 1) * 4096, &pa) && pa == frames.back());
+  CHECK(retargetRaw(p, l, raw, nullptr, nullptr, 0) && !vsmmu::walk(p, raw.iova()));
+  const uint32_t rawIova = raw.iova(), firstIova = l.base;
+  CHECK(core.retireArena(x.mem) == kOk && !core.arenasLive() && !core.arenaIova.pixelUsedMib());
+  CHECK(!vsmmu::walk(p, l.base2) && !vsmmu::walk(core.tables, firstIova));
+  x.mem.arena.copyOut = false;
+  CHECK(core.prepareResidentSession(x.mem) == kOk && l.base == firstIova);
+  CHECK(!x.m->translate(kStreamSecond, rawIova, &pa));  // invalid again after reuse
+  SelfTest<Bringup<Model>> tx(core, l);
+  CHECK(tx.pump() == kErrFault && core.rep.pixelFsr && !core.rep.primaryFsr);
+  CHECK(core.arenaAt(rawIova, true) && !core.arenaAt(rawIova));
+  CHECK(core.retireArena(x.mem) == kErrSmmu && x.mem.arena && core.arenaIova.pixelUsedMib());
+  const unsigned writes = x.m->writes;
+  CHECK(core.teardown(&x.mem) == kErrFault && core.dmaHeld && x.mem.arena);
+  CHECK(core.routed.bank && core.pixelRouted.bank && core.arenaIova.pixelUsedMib() && x.m->writes == writes);
+  quiet(*x.m, "pixel bank");
+
+  Run clean(6);
+  clean.m->pixelTableAvailable = true;
+  CHECK(clean.go() == kOk && clean.b->pixelRouted.bank);
+  CHECK(clean.b->teardown(&clean.mem) == kOk && !clean.b->dmaHeld && !clean.mem.arena);
+  CHECK(!clean.b->routed.bank && !clean.b->pixelRouted.bank && !clean.b->arenaIova.pixelUsedMib() && clean.m->allOff());
+  quiet(*clean.m, "pixel bank teardown");
+
+  // A core with just one free bank retains both routes in its original aperture.
+  Run single(6);
+  single.m->pixelTableAvailable = true;
+  for (unsigned b = 0; b < 80; ++b) single.m->R(kSmmu + (128 + b) * 4096 + vsmmu::kSctlr) = 1;
+  CHECK(single.go() == kOk && !single.b->dma.wantPixel && !single.mem.layout.pixelBank);
+  CHECK(single.b->routed.group[0] && single.b->routed.group[1] && !single.b->pixelRouted.bank);
+  CHECK(single.b->teardown(&single.mem) == kOk && !single.b->dmaHeld);
+  quiet(*single.m, "no spare pixel bank");
+  std::puts("PianoVideo pixel bank: routes, guards, sparse retarget, fault attribution, retire, teardown and one-bank fallback PASS");
 }
 
 // ============================================================================================================ the pieces alone
@@ -2570,6 +2657,7 @@ int main()
   testV5DemandLifetime();
   testSessionArenaPressure();
   testIovaRungFallback();
+  testPixelBank();
   testTwoRunSession();
   testArenaMapRefusalNotes();
   testNativeQuarantine();

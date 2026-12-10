@@ -420,7 +420,8 @@ inline Script capabilities(const Settings &c)
 constexpr unsigned kRaws = 4, kBitstreams = 4;
 inline bool buildLayout(session::Layout &l, const Geometry &g)
 {
-  l.used = l.bytes = 0;
+  l.used = l.bytes = l.split = l.base2 = l.surfaceStart = 0;
+  l.pixelBank = false;
   l.base = session::kArenaBase;
   l.general = l.hevc = l.vp9 = l.av1 = l.avcWide = false;
   if (!g.width) return false;

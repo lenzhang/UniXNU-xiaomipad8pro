@@ -403,7 +403,7 @@ struct PageArena {
   // after: done, or refused.
   volatile uint8_t *view(const Buffer &b)
   {
-    if (!held() || !b.capacity || !cpuTouched(b.type, true)) return nullptr;
+    if (!held() || !b.capacity || b.surfaceOnly || !cpuTouched(b.type, true)) return nullptr;
     for (unsigned i = 0; i < viewCount; ++i) {
       if (views[i].type != b.type || views[i].index != b.index) continue;
       if (views[i].off == b.off && views[i].bytes == viewLength(b)) return views[i].va;

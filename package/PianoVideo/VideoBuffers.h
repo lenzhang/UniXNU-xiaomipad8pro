@@ -297,7 +297,8 @@ struct Layout {
       b.runOff = split;
       b.base = base;
       const uint64_t end = bytes + ((uint64_t(b.capacity) + 16383) & ~16383ull) + 16384;
-      if (end - split > (split ? kPixelIovaBytes : kArenaIovaBytes)) return false;
+      if (end - split > (split ? kPixelIovaBytes : kArenaIovaBytes) || end > UINT32_MAX - (kArenaGranule - 1))
+        return false;
       bytes = uint32_t(end);
     }
     return split != 0;

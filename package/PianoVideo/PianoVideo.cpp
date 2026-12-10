@@ -979,7 +979,7 @@ struct KernelHw {
                   [&](Sm8750SmcResult *r) { return Sm8750ScmPasSetRemoteState(&gScm, state, 0, r); });
   }
 
-  IOBufferMemoryDescriptor *ucMem = nullptr, *tableMem = nullptr;
+  IOBufferMemoryDescriptor *ucMem = nullptr, *tableMem = nullptr, *pixelTableMem = nullptr;
   IOMemoryMap *ucMap = nullptr;
   bool ucPrepared = false, tablePrepared = false;
 
@@ -1004,12 +1004,13 @@ struct KernelHw {
   session::ArenaCache<ArenaBacking> arenaCache;
   IOLock *arenaCacheLock = nullptr;
   thread_call_t arenaDecay = nullptr;
-  uint32_t activeArenaBytes = 0, idleArenaBytes = 0;
+  uint64_t activeArenaBytes = 0;
+  uint32_t idleArenaBytes = 0;
   bool pressureRegistered = false;
   // The driver's row of machdep.piano_mem (k27 0139; package/include/PianoMem.h), and the counters syncLedger() fills it from.
   pianomem::Row ledger;
   uint64_t reclaimedArenaBytes = 0, refusedArenaBytes = 0, refusedIovaBytes = 0, peakArenaBytes = 0;
-  uint32_t heldTableBytes = 0;
+  uint32_t heldTableBytes = 0, pixelWindowMib = 0;
 
   static void freeArena(ArenaBacking *backing)
   {
@@ -1051,7 +1052,7 @@ struct KernelHw {
     ledger.bytes[size_t(pianomem::State::Active)] = active;
     ledger.bytes[size_t(pianomem::State::Backed)] = __atomic_load_n(&idleArenaBytes, __ATOMIC_RELAXED);
     ledger.tables = heldTableBytes;
-    ledger.contiguous = active + ledger.bytes[size_t(pianomem::State::Backed)] + heldTableBytes;
+    ledger.contiguous = heldTableBytes;
     ledger.peakActive = peakArenaBytes;
     ledger.refusedIova = refusedIovaBytes;
     ledger.refusedMemory = refusedArenaBytes;
@@ -1146,7 +1147,29 @@ struct KernelHw {
     if (!rememberPage(d.scratch, ledger, slots)) return false;
     for (unsigned i = 0; i < tableBytes(d.tablePages) / 4096; ++i)
       if (!rememberPage(d.tablesPa + 4096ull * i, ledger, slots)) return false;
+    if (d.pixel.cpu)
+      for (unsigned i = 0; i < tableBytes(d.pixel.pageCount) / 4096; ++i)
+        if (!rememberPage(d.pixel.pa + 4096ull * i, ledger, slots)) return false;
     return true;
+  }
+  void allocPixelTable(Dma &d)
+  {
+    const uint64_t bytes = tableBytes(vsmmu::kPixelTablePages);
+    auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+        IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes, 0x0000000fffffc000ull);
+    if (memory && memory->prepare() == kIOReturnSuccess) {
+      IOByteCount segment = 0;
+      const auto pa = memory->getPhysicalSegment(0, &segment, kIOMemoryMapperNone);
+      vsmmu::Tables pixel{static_cast<uint64_t *>(memory->getBytesNoCopy()), pa, vsmmu::kPixelTablePages, true};
+      if (segment >= bytes && vsmmu::validTableStorage(pixel)) {
+        d.pixel = pixel;
+        pixelTableMem = memory;
+        return;
+      }
+      memory->complete();
+    }
+    if (memory) memory->release();
+    ::note("smmu: pixel table allocation refused; both streams share the primary bank");
   }
   bool dmaAlloc(Dma &d)
   {
@@ -1180,8 +1203,9 @@ struct KernelHw {
       if (segment < 4096) { dmaFree(d); return false; }
     }
     d.scratch = ucMem->getPhysicalSegment(kUcBytes, &segment, kIOMemoryMapperNone);
+    if (d.wantPixel) allocPixelTable(d);
     constexpr unsigned slots = 8192;
-    static_assert(vsmmu::kUcPages + 1 + vsmmu::kMaxSessionTablePages + 3 < slots / 2);
+    static_assert(vsmmu::kUcPages + 1 + vsmmu::kMaxSessionTablePages + vsmmu::kPixelTablePages + 6 < slots / 2);
     auto *ledger = static_cast<uint64_t *>(IOMallocZeroData(slots * sizeof(uint64_t)));
     const bool ok = segment >= 4096 && ledger && rememberCore(d, ledger, slots);
     if (ledger) IOFreeData(ledger, slots * sizeof(uint64_t));
@@ -1191,7 +1215,8 @@ struct KernelHw {
     ucMap = ucMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
     d.uc = ucMap ? reinterpret_cast<volatile uint32_t *>(ucMap->getVirtualAddress()) : nullptr;
     if (!d.uc) { dmaFree(d); return false; }
-    heldTableBytes = uint32_t(tableBytes(d.tablePages));
+    heldTableBytes = uint32_t(tableBytes(d.tablePages) + (d.pixel.cpu ? tableBytes(d.pixel.pageCount) : 0));
+    __atomic_store_n(&pixelWindowMib, d.pixel.cpu ? session::kPixelIovaBytes >> 20 : 0, __ATOMIC_RELAXED);
     syncLedger();
     ::note("dma: UC region %u bytes, contiguous SMMU tables %llu bytes (%u pages)", kUcBytes,
            (unsigned long long)tableBytes(d.tablePages), d.tablePages);
@@ -1209,7 +1234,8 @@ struct KernelHw {
     if (!backing.pages) return false;
     if (!backing.arena.attach(backing.pages, backing.bytes)) return false;
     unsigned slots = 4096;
-    const unsigned needed = count + vsmmu::kUcPages + 1 + unsigned(tableBytes(d.tablePages) / 4096);
+    const unsigned needed = count + vsmmu::kUcPages + 1 +
+                            unsigned((tableBytes(d.tablePages) + (d.pixel.cpu ? tableBytes(d.pixel.pageCount) : 0)) / 4096);
     while (slots / 2 < needed) slots *= 2;
     auto *ledger = static_cast<uint64_t *>(IOMallocZeroData(uint64_t(slots) * sizeof(uint64_t)));
     if (!ledger) return false;
@@ -1272,7 +1298,7 @@ struct KernelHw {
     a.arenaBytes = bytes;
     a.owner = backing;
     a.mixed = true;
-    __atomic_store_n(&activeArenaBytes, bytes, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&activeArenaBytes, bytes, __ATOMIC_RELAXED);
     syncLedger();
     ::note("session arena %s bytes %u pages %u pa-runs %u alloc-us %llu kernel-va-bytes %llu views %u", reused ? "reused" : "allocated",
            bytes, bytes / 4096, session::paRuns(backing->pages, bytes / 4096), (unsigned long long)allocUs,
@@ -1287,9 +1313,9 @@ struct KernelHw {
     a.arenaPages = nullptr;
     a.arena = nullptr;
     a.view = nullptr;
+    __atomic_fetch_sub(&activeArenaBytes, a.arenaBytes, __ATOMIC_RELAXED);
     a.arenaBytes = 0;
     a.mixed = false;
-    __atomic_store_n(&activeArenaBytes, 0, __ATOMIC_RELAXED);
     // The KPI does not replay pressure transitions from before registration. The decision is VideoArena.h arenaPark's (the
     // host test runs the same code): it samples the current level outside the cache lock, parks under it, and names on the
     // console why a backing it was asked to keep was not parked (REA-arena-reuse).
@@ -1314,6 +1340,7 @@ struct KernelHw {
   IOMemoryDescriptor *loanArena(const SessionArena &a, const session::Buffer &b)
   {
     // A sub-range of the physical descriptor: its mapping, when the consumer takes one, lands in its own task.
+    if (b.surfaceOnly || uint64_t(b.off) + b.size > a.arenaBytes) return nullptr;
     auto *backing = static_cast<ArenaBacking *>(a.owner);
     IOMemoryDescriptor *memory = backing ? backing->arena.api.memory : nullptr;
     return memory ? IOSubMemoryDescriptor::withSubRange(memory, b.off, b.size, kIODirectionInOut) : nullptr;
@@ -1329,12 +1356,15 @@ struct KernelHw {
     if (ucMap) ucMap->release();
     if (ucMem) { if (ucPrepared) ucMem->complete(); ucMem->release(); }
     if (tableMem) { if (tablePrepared) tableMem->complete(); tableMem->release(); }
+    if (pixelTableMem) { pixelTableMem->complete(); pixelTableMem->release(); }
     ucMap = nullptr;
-    ucMem = tableMem = nullptr;
+    ucMem = tableMem = pixelTableMem = nullptr;
     ucPrepared = tablePrepared = false;
     d.uc = nullptr;
     d.tables = nullptr;
     d.tablesPa = 0;
+    d.pixel = vsmmu::Tables{};
+    __atomic_store_n(&pixelWindowMib, 0, __ATOMIC_RELAXED);
     heldTableBytes = 0;
     syncLedger();
   }
@@ -1387,7 +1417,10 @@ struct NativeOwner {
   unsigned slot = 0;   // this session's native slot (gNative.lease[slot]: its phase and serial in the first-error snapshot)
   NativeOwner() : core(gBringup), tx(core, mem.layout) { tx.backing = &mem.arena; }
   // Detach before the memory goes: a sibling's pump must never route into a deleted owner.
-  ~NativeOwner() { gNativeDispatcher.detach(tx); }
+  ~NativeOwner() {
+    gNativeDispatcher.detach(tx);
+    if (directPages) IOFreeData(directPages, directPageCap * sizeof(uint64_t));
+  }
 };
 // The bring-up ladder's own level 5 transaction (piano-video=5: the kernel AVC self-test) is a session too: its layout and
 // arena live here for that run, as a native session's live in its NativeOwner.
@@ -2098,11 +2131,16 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   // The selection the layout is built from is this session's own input (never a field of the shared core).
   mem.selection.avcWidth=codedWidth;mem.selection.avcHeight=codedHeight;
   mem.selection.hevc=format->isHevc();mem.selection.vp9=format->isVp9();mem.selection.av1=format->isAv1();mem.selection.bitdepth=format->depth;
-  // Whether this session reads its pictures back through the CPU (SessionArena::copyOut, VideoSession.h): every RAW slot of
-  // one that copies takes a kernel view when its arena is leased. Direct output needs a sized layout (general, as directPages
-  // below requires); the legacy layout always copies. A session that loses direct output after the lease (no page list for its
-  // destinations) takes each RAW slot's view when it first copies out of it.
-  mem.arena.copyOut=!owner->directMode||!codedWidth;
+  // Secure the retarget page list before leasing surface-only RAW slots. A resource
+  // refusal here selects the fully backed copy path at the same geometry.
+  if (owner->directMode) {
+    if (codedWidth && core.prepareLayout(mem) && mem.layout.general) {
+      owner->directPageCap = (mem.layout.rawBytes() + 4095) / 4096;
+      owner->directPages = static_cast<uint64_t *>(IOMallocData(owner->directPageCap * sizeof(uint64_t)));
+    }
+    if (!owner->directPages) owner->directMode = 0;
+  }
+  mem.arena.copyOut = !owner->directMode;
   const bool resident=core.firstHfi;
   if (resident) {
     rc=core.prepareResidentSession(mem);
@@ -2111,7 +2149,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
     rc=core.run(options, &mem);
   }
   if (core.sessionRefused) {
-    __atomic_add_fetch(&gNativeRefusedIova, 1ull, __ATOMIC_RELAXED);   // WP4 backing/IOVA refusal, reported in vt_state
+    if (core.iovaRefused) __atomic_add_fetch(&gNativeRefusedIova, 1ull, __ATOMIC_RELAXED);
     delete owner;
     gNative.owner[slot] = nullptr;
     note("session arena refused session %08x status %d before firmware OPEN", sid, rc);
@@ -2156,15 +2194,6 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
       mem.layout.arenaBytes(),mem.layout.bytes,mem.layout.maxN());
     else note("V8 native bounded AVC %ux%u coded %ux%u profile %u level %u Ncap16 scratch4",format->s.width,format->s.height,
       format->s.codedWidth,format->s.codedHeight,format->hfiProfile(),format->hfiLevel());
-    if(owner->directMode){
-      // One frame list for the largest RAW slot; without it the session copies as before.
-      owner->directPageCap=(mem.layout.rawBytes()+4095)/4096;
-      owner->directPages=static_cast<uint64_t *>(IOMallocData(owner->directPageCap*sizeof(uint64_t)));
-      if(!owner->directPages||!mem.layout.general){
-        if(owner->directPages)IOFreeData(owner->directPages,owner->directPageCap*sizeof(uint64_t));
-        owner->directPages=nullptr;owner->directMode=0;
-      }
-    }
     owner->tx.directOutput=owner->directMode!=0;
     if(owner->directMode){
       ++gDirectStats.sessions;
@@ -2252,17 +2281,17 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
   auto *b=o.mem.layout.find(session::Raw,next->index);
   if(!b||b->queued||b->pendingRelease||b->readonly||!o.tx.ledger.ownsRaw(next->index,next->token)||o.loans[next->index])
     return o.tx.fail(kErrHfi);
-  auto *loan=o.core.hw.loanArena(o.mem.arena,*b);
+  const bool inPlace = o.directMode && o.armed == int(next->index) && o.armedDirect;
+  if (b->surfaceOnly && !inPlace) return o.tx.fail(kErrHfi);
+  // A direct slot loans its wired destination, including when firmware reports NOSHOW.
+  auto *loan = inPlace ? o.targets[next->index].memory : o.core.hw.loanArena(o.mem.arena, *b);
   if(!loan)return kErrNoMemory;
+  if (inPlace) loan->retain();
   session::SelfTest<Bringup<KernelHw>>::OutputFrame f;
   if(!o.tx.popOutput(f)){loan->release();return o.tx.fail(kErrHfi);}
-  // Direct output: the armed slot's leaves name the destination, so the picture is already there and the arena's own
-  // pages under this slot hold nothing. The loan stays the ledger's handle; there is no CPU view to copy from. Without a
-  // destination the same session copies out of its arena slot (VideoDirect.h kDirectArenaSlot) like any other: through that
-  // slot's kernel view (SessionArena::cpu), taken the first time here, and a kernel map with no room for it ends the session.
-  const bool direct=o.directMode&&o.armed==int(f.index)&&o.armedDirect&&f.bytes;
-  volatile uint8_t *raw=direct?nullptr:o.mem.arena.cpu(*b);
-  if(!raw&&!direct){loan->release();return o.tx.fail(kErrNoMemory);}
+  const bool direct = inPlace && f.bytes;
+  volatile uint8_t *raw = f.bytes && !direct ? o.mem.arena.cpu(*b) : nullptr;
+  if (f.bytes && !raw && !direct) { loan->release(); return o.tx.fail(kErrNoMemory); }
   if(o.directMode&&o.armed==int(f.index)){
     if(direct)++gDirectStats.pictures;else if(f.bytes)++gDirectStats.copied;
     o.armed=-1;o.armedDirect=false;
@@ -2333,10 +2362,12 @@ void directDrop(DirectTarget &t)
 }
 // Clean the changed leaves for the SMMU's uncached walk, then drop every cached translation of the bank. The bank only: a
 // global invalidation would also empty the display's and the GPU's entries at the picture rate.
+vsmmu::Tables &directTable(NativeOwner &o) { return o.mem.layout.pixelBank ? o.core.dma.pixel : o.core.tables; }
+uint32_t directBank(NativeOwner &o) { return o.mem.layout.pixelBank ? o.core.pixelPlan.cb() : o.core.plan.cb(); }
 bool directSync(NativeOwner &o, unsigned firstLeaf, unsigned leaves)
 {
-  o.core.hw.cleanToPoc(o.core.tables.cpu + firstLeaf, uint64_t(leaves) * sizeof(uint64_t));
-  if (vsmmu::tlbSync(o.core.ops, o.core.plan.cb(), frameLogging())) return true;
+  o.core.hw.cleanToPoc(directTable(o).cpu + firstLeaf, uint64_t(leaves) * sizeof(uint64_t));
+  if (vsmmu::tlbSync(o.core.ops, directBank(o), frameLogging())) return true;
   ++gDirectStats.tlbFailures;
   return false;
 }
@@ -2350,21 +2381,22 @@ unsigned directMappedCount(const NativeOwner &o)
   for (unsigned i = 0; i < session::DirectSlots::Max; ++i) mapped += directMapped(o, i);
   return mapped;
 }
-// After a confirmed CLOSE: every slot back on the arena's pages and the TLB synchronized, and only then the destinations
-// given up. A failed synchronization keeps every descriptor wired and quarantines the native lease.
+// After CLOSE: remove client pages from every slot and synchronize the TLB before
+// unwiring destinations. A failed synchronization quarantines the native lease.
 int directRelease(NativeOwner &o)
 {
   if (!o.directMode) return 0;
   bool ok = true;
+  auto &table = directTable(o);
   const unsigned mapped = directMappedCount(o);
   for (unsigned i = 0; i < session::DirectSlots::Max; ++i) {
     if (!directMapped(o, i)) continue;
     session::Buffer *b = o.mem.layout.find(session::Raw, i);
     unsigned first = 0, leaves = 0;
-    if (!b || !session::retargetRaw(o.core.tables, o.mem.layout, *b, o.mem.arena.arenaPages, nullptr, 0, &first, &leaves)) { ok = false; continue; }
-    o.core.hw.cleanToPoc(o.core.tables.cpu + first, uint64_t(leaves) * sizeof(uint64_t));
+    if (!b || !session::retargetRaw(table, o.mem.layout, *b, o.mem.arena.arenaPages, nullptr, 0, &first, &leaves)) { ok = false; continue; }
+    o.core.hw.cleanToPoc(table.cpu + first, uint64_t(leaves) * sizeof(uint64_t));
   }
-  if (mapped && ok && !vsmmu::tlbSync(o.core.ops, o.core.plan.cb())) { ++gDirectStats.tlbFailures; ok = false; }
+  if (mapped && ok && !vsmmu::tlbSync(o.core.ops, directBank(o))) { ++gDirectStats.tlbFailures; ok = false; }
   if (ok) {
     for (auto &t : o.targets) directDrop(t);
     if (o.uncertainMemory) {
@@ -2396,8 +2428,9 @@ extern "C" void piano_video_direct_report(char *text, unsigned long size)
            "mode %u wide %u sessions %llu direct %llu copied %llu no-destination %llu installs %llu reuses %llu refused-layout %llu "
            "refused-memory %llu sync-us %llu sync-max-us %llu install-max-us %llu restored %llu leaked %llu tlb-failures %llu "
            "last-refusal %s surface size %llu p0 %llu/%llu p1 %llu/%llu want stride %u scanlines %u "
-           "arena-active-bytes %u arena-idle-bytes %u refused-lock %llu "
+           "arena-active-bytes %llu arena-idle-bytes %u refused-lock %llu "
            "iova-window-mib %u iova-low-used-mib %u iova-high-used-mib %u "
+           "iova-pixel-window-mib %u iova-pixel-used-mib %u "
            "retarget-fallbacks %llu mapped-slots %llu source %s latched-mode %u latched-source %s "
            "pool-pressure %llu dbuf-unavailable %llu missing-destination %llu\n",
            directSettingValue(setting), unsigned(piano_video_native_wide_hevc()),
@@ -2408,9 +2441,11 @@ extern "C" void piano_video_direct_report(char *text, unsigned long size)
            (unsigned long long)d.leaked, (unsigned long long)d.tlbFailures, d.lastRefusal, (unsigned long long)d.lastSize,
            (unsigned long long)d.lastOffset[0], (unsigned long long)d.lastStride[0], (unsigned long long)d.lastOffset[1],
            (unsigned long long)d.lastStride[1], d.wantStride, d.wantScanlines,
-           __atomic_load_n(&gHw.activeArenaBytes, __ATOMIC_RELAXED), __atomic_load_n(&gHw.idleArenaBytes, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gHw.activeArenaBytes, __ATOMIC_RELAXED),
+           __atomic_load_n(&gHw.idleArenaBytes, __ATOMIC_RELAXED),
            (unsigned long long)__atomic_load_n(&piano_video_direct_lock_refusals,__ATOMIC_RELAXED),
            windowMib, gBringup.arenaIova.usedMib(true), gBringup.arenaIova.usedMib(false),
+           __atomic_load_n(&gHw.pixelWindowMib, __ATOMIC_RELAXED), gBringup.arenaIova.pixelUsedMib(),
            (unsigned long long)d.retargetFallbacks, (unsigned long long)d.mappedSlots,
            setting == kDirectAuto ? "default" : "explicit", unsigned(last.mode), last.sourceName(),
            (unsigned long long)__atomic_load_n(&piano_video_direct_pool_pressure,__ATOMIC_RELAXED),
@@ -2518,7 +2553,7 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
         ++gDirectStats.refusedMemory;
         break;
       }
-      const bool retargeted = session::retargetRaw(o.core.tables, l, *b, o.mem.arena.arenaPages, o.directPages, pages, &first, &leaves);
+      const bool retargeted = session::retargetRaw(directTable(o), l, *b, o.mem.arena.arenaPages, o.directPages, pages, &first, &leaves);
       if (!leaves) {
         // Validation failed before touching the table. The old mapping is still valid.
         map->release(); memory->complete(); memory->release();
@@ -2561,7 +2596,7 @@ extern "C" int piano_video_native_output_arm(uint32_t sid, uint64_t token, IOMem
     slot = chosen;
     direct = true;
   } while (false);
-  const int rc = o.tx.armOutput(unsigned(slot));
+  const int rc = o.tx.armOutput(unsigned(slot), direct);
   if (rc) return rc < 0 ? rc : o.tx.fail(kErrHfi);
   o.armed = slot; o.armedDirect = direct;
   if (frameLogging() && (o.tx.qualificationTrace() || !direct))

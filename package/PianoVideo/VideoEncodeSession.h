@@ -301,9 +301,7 @@ public:
     o.watchdogSeen |= irq & (1u << 3);
     o.watchdogSeen |= vidirq::watchdog(o.hw);   // the ISR's A2H-watchdog sticky (0 on polled Hw models)
     if (o.watchdogSeen) return deviceError = fail(kErrWatchdog);
-    const vsmmu::Fault fault = vsmmu::fault(o.plan, o.ops);
-    o.rep.fsr |= fault.fsr & vsmmu::kFsrFaults;
-    if (o.rep.fsr) return deviceError = fail(kErrFault);
+    if (const int fault = session::pollFault(o, sessionId)) return deviceError = fail(fault);
     int rc = 0;
     for (unsigned n = 0; n < 64; ++n) {
       uint32_t bytes = 0;
