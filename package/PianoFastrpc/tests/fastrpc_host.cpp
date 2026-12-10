@@ -1,0 +1,809 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
+// PianoFastrpc's host tests (the NPU lane's S3): the boot-argument gate (nothing without piano-cdsp=1 AND
+// piano-fastrpc=1), the stage table, the compute context bank's facts (the streams and the bank<<32|physical
+// arithmetic), the INIT_CREATE message of the unsigned PD (the inbuf, the pages entry, the sc with and without
+// attrs, the init memory's size formula), the wire marshalling byte-exact (the metadata layout: remote args,
+// invoke bufs, phy pages, the fd and crc lists, the poll word; inline args 128-aligned and copied back for
+// outputs; mapped args carrying their DSP addresses; every rejection), the invoke message and the response
+// (the 40/16-byte layouts, the context word's id/seq/pd fields and the PD-exit sentinel), the pool's lifetime
+// (first-fit, alignment, coalescing, holds, exhaustion, high water), and the reverse file service against a
+// memory backend (fopen/fread/fseek/fgets/getenv/stat/fexists through every error path, remotectl's answers,
+// apps_mem's map64, the next2 framing, the unpack's bounds), and — S4 — the user client's invoke-return ABI
+// (pf_uc_invoke_result: small positives are transport errnos, the DSP's retval passes through as data).
+#include "../PianoFastrpcPlan.h"
+#include "../PianoFastrpcUser.h"
+#include "../PianoFastrpcWire.h"
+#include "../PianoFastrpcPool.h"
+#include "../PianoFastrpcFiles.h"
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+static unsigned checks, failures;
+#define CHECK(x) do { ++checks; if (!(x)) { ++failures; printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
+#define CHECK_EQ(a, b) do { const unsigned long long va_ = (unsigned long long)(a), vb_ = (unsigned long long)(b); \
+    ++checks; if (va_ != vb_) { ++failures; printf("FAIL line %d: %s == %s (%#llx != %#llx)\n", __LINE__, #a, #b, va_, vb_); } } while (0)
+#define CHECK_S(a, b) do { ++checks; if (!((a) == (b))) { ++failures; printf("FAIL line %d: %s == %s (%lld != %lld)\n", \
+    __LINE__, #a, #b, (long long)(a), (long long)(b)); } } while (0)
+
+// ---- the gate and the stage table ----
+static void gate(void)
+{
+    PfKnobs k = pf_knobs_default();
+    CHECK_EQ(k.enabled, 0);
+    CHECK_EQ(k.delay, 3);
+    CHECK_EQ(k.smmu, 1);
+    CHECK_EQ(k.trace, 1);
+    CHECK_EQ(k.selfpd, 1);
+    CHECK(!pf_requested(&k));
+    CHECK(!pf_requested(nullptr));
+    k.enabled = 2; CHECK(!pf_requested(&k));
+    // piano-cdsp=0 with piano-fastrpc=1: the shell checks both; pf_requested sees only its own knob, the
+    // combination is the personality's and start's job (PianoFastrpc.cpp reads both boot arguments).
+    k.enabled = 1; CHECK(pf_requested(&k));
+    const PfKnobs off = pf_knobs_default();
+    for (int stage = 0; stage <= 12; ++stage) CHECK(!pf_stage_allowed(&off, stage));
+    PfKnobs on = pf_knobs_default(); on.enabled = 1;
+    for (int stage = PF_WAIT_DSP; stage <= PF_SERVE; ++stage) CHECK(pf_stage_allowed(&on, stage));
+    on.smmu = 0;                                   // the streams must bypass already: the stage still runs
+    CHECK(pf_stage_allowed(&on, PF_SMMU));
+    on.selfpd = 0;
+    CHECK(pf_stage_allowed(&on, PF_SHELL));        // selfpd skips inside the stage, not ahead of it
+    // piano-fastrpc-stop=N truncates before stage N.
+    on.stop = PF_SHELL;
+    CHECK(pf_stage_allowed(&on, PF_POOL));
+    CHECK(!pf_stage_allowed(&on, PF_SHELL));
+    CHECK(!pf_stage_allowed(&on, PF_SERVE));
+    on.stop = 1;
+    CHECK(!pf_stage_allowed(&on, PF_WAIT_DSP));
+    // The facts as data.
+    CHECK_EQ(PF_BANK, 1);
+    CHECK_EQ(PF_STREAM_PRIMARY, 0x19c1);
+    CHECK_EQ(PF_STREAM_ALT1, 0x0c21);
+    CHECK_EQ(PF_STREAM_ALT2, 0x0c01);
+    CHECK_EQ(PF_POOL_BYTES, 0x1900000ull);
+    CHECK(!strcmp(pf_stage_name(PF_WAIT_DSP), "waiting for the CDSP"));
+    CHECK(!strcmp(pf_stage_name(PF_INIT_CREATE), "INIT_CREATE"));
+    CHECK(!strcmp(pf_stage_name(PF_STOPPED), "stopped"));
+    CHECK(!strcmp(pf_stage_name(-3), "buffer pool"));
+    CHECK(!strcmp(pf_stage_name(99), "?"));
+}
+
+// ---- the DSP address arithmetic (the context bank decision, as executed) ----
+static void bank(void)
+{
+    // bank << 32 | physical, masked to 32 bits below; the carve-out's own address round-trips.
+    CHECK_EQ(pf_dsp_addr(1, 0x9d201000), 0x19d201000ull);
+    CHECK_EQ(pf_dsp_addr(3, 0x12345678), 0x312345678ull);
+    CHECK_EQ(pf_dsp_addr(1, 0x100001000ull), 0x100001000ull);   // a sub-4 GiB mask is the caller's duty
+    CHECK_EQ(pf_page_floor(0x19d20abc), 0x19d20000ull);
+    CHECK_EQ(pf_page_floor(0x1000), 0x1000ull);
+    CHECK_EQ(pf_page_span(0x19d20abc, 1), 0x1000ull);
+    CHECK_EQ(pf_page_span(0x19d20000, 0x1000), 0x1000ull);
+    CHECK_EQ(pf_page_span(0x19d20001, 0x2000), 0x3000ull);
+    CHECK_EQ(pf_page_span(0x19d20000, 0), 0);
+    // the scalar word's fields
+    CHECK_EQ(pf_sc(6, 4, 0), 0x06040000u);
+    CHECK_EQ(pf_sc(4, 2, 1), 0x04020100u);
+    CHECK_EQ(pf_sc(0, 1, 1), 0x00010100u);
+    CHECK_EQ(pf_sc_inbufs(pf_sc(6, 4, 0)), 4);
+    CHECK_EQ(pf_sc_outbufs(pf_sc(6, 4, 0)), 0);
+    CHECK_EQ(pf_sc_length(pf_sc(6, 4, 0)), 4);
+    CHECK_EQ(pf_sc_method(pf_sc(6, 4, 0)), 6);
+    CHECK_EQ(pf_sc_inhandles(pf_sc(1, 2, 1) | 0x30), 3);
+    CHECK_EQ(pf_sc_outhandles(pf_sc(1, 2, 1) | 0x05), 5);
+    // the context word: bits 7:0 pd, 15:8 id, 63:16 seq
+    CHECK_EQ(pf_ctx_make(7, 0xdeadbeef, 1), 0xdeadbeef0701ull);
+    CHECK_EQ(pf_ctx_id(pf_ctx_make(7, 0xdeadbeef, 1)), 7);
+    CHECK_EQ(pf_ctx_seq(pf_ctx_make(7, 0xdeadbeef, 1)), 0xdeadbeefu);
+    CHECK_EQ(pf_ctx_pd(pf_ctx_make(7, 0xdeadbeef, 1)), 1);
+    CHECK_EQ(pf_ctx_id(PF_CTX_SENTINEL), 0xab);   // the sentinel never decodes to a real id/pd shape we use
+    CHECK_EQ(PF_MSG_BYTES, 40);
+    CHECK_EQ(PF_RSP_BYTES, 16);
+    // the wire constants
+    CHECK_EQ(PF_INIT_HANDLE, 1);
+    CHECK_EQ(PF_DSP_UTILITIES_HANDLE, 2);
+    CHECK_EQ(PF_LISTENER_HANDLE, 3);
+    CHECK_EQ(PF_RMID_INIT_MMAP, 4);
+    CHECK_EQ(PF_RMID_INIT_MUNMAP, 5);
+    CHECK_EQ(PF_RMID_INIT_CREATE, 6);
+    CHECK_EQ(PF_RMID_INIT_CREATE_ATTR, 7);
+    CHECK_EQ(PF_RMID_INIT_MEM_MAP, 10);
+    CHECK_EQ(PF_RMID_INIT_MEM_UNMAP, 11);
+    CHECK_EQ(PF_USER_PD, 1);
+    CHECK_EQ(PF_MODE_UNSIGNED_MODULE, 8);
+    CHECK_EQ(PF_MMAP_ADD_PAGES, 0x1000);
+    CHECK(!strcmp(PF_CHANNEL_NAME, "fastrpcglink-apps-dsp"));
+}
+
+// ---- the INIT_CREATE message of the unsigned PD ----
+static void init_create(void)
+{
+    // the init memory's size: ALIGN(max(2 MiB, 4 * filelen), 1 MiB)
+    CHECK_EQ(pf_init_mem_bytes(0), 2ull * 1024 * 1024);
+    CHECK_EQ(pf_init_mem_bytes(1334884), 6ull * 1024 * 1024);   // 4 * 1334884 = 5.1 MiB -> 6 MiB
+    CHECK_EQ(pf_init_mem_bytes(524288), 2ull * 1024 * 1024);
+    CHECK_EQ(pf_init_mem_bytes(1024 * 1024), 4ull * 1024 * 1024);
+
+    // attrs = 0: RMID 6, plain CREATE; attrs = unsigned: RMID 7 (the ATTR variant)
+    PfInitCreate in = {};
+    uint32_t sc = 0, rmid = 0;
+    uint64_t addr[1] = {0}, size[1] = {0};
+    uint8_t inbuf[24];
+    in = {2, 8, 0, "piano-fastrpc", 0x100001000ull, 1334884, 0x100700000ull, 6ull * 1024 * 1024};
+    CHECK_S(pf_init_create_plan(&in, &sc, addr, size, inbuf, &rmid), 0);
+    CHECK_EQ(rmid, PF_RMID_INIT_CREATE_ATTR);
+    CHECK_EQ(sc, pf_sc(7, 4, 0));
+    CHECK_EQ(addr[0], 0x100700000ull);
+    CHECK_EQ(size[0], 6ull * 1024 * 1024);
+    // the 24-byte inbuf: client_id, namelen, filelen, pageslen, attrs, siglen
+    CHECK_EQ(pf_get32(inbuf), 2);
+    CHECK_EQ(pf_get32(inbuf + 4), 14);              // strlen("piano-fastrpc") + 1
+    CHECK_EQ(pf_get32(inbuf + 8), 1334884);
+    CHECK_EQ(pf_get32(inbuf + 12), 1);
+    CHECK_EQ(pf_get32(inbuf + 16), 8);
+    CHECK_EQ(pf_get32(inbuf + 20), 0);
+    for (unsigned i = 20; i < 24; ++i) CHECK_EQ(inbuf[i], 0);
+
+    in.attrs = 0;
+    CHECK_S(pf_init_create_plan(&in, &sc, addr, size, inbuf, &rmid), 0);
+    CHECK_EQ(rmid, PF_RMID_INIT_CREATE);
+    CHECK_EQ(sc, pf_sc(6, 4, 0));
+
+    // the error paths
+    PfInitCreate bad_no_imem = in; bad_no_imem.imem_dsp = 0;
+    CHECK_S(pf_init_create_plan(&bad_no_imem, &sc, addr, size, inbuf, &rmid), -2);
+    PfInitCreate bad_no_name = in; bad_no_name.name = "";
+    CHECK_S(pf_init_create_plan(&bad_no_name, &sc, addr, size, inbuf, &rmid), -3);
+    char longname[PF_INIT_NAME_MAX + 2];
+    memset(longname, 'x', sizeof longname - 1);
+    longname[sizeof longname - 1] = 0;
+    PfInitCreate bad_long = in; bad_long.name = longname;
+    CHECK_S(pf_init_create_plan(&bad_long, &sc, addr, size, inbuf, &rmid), -3);
+    PfInitCreate bad_file = in; bad_file.file_len = PF_INIT_FILELEN_MAX + 1;
+    CHECK_S(pf_init_create_plan(&bad_file, &sc, addr, size, inbuf, &rmid), -4);
+    PfInitCreate bad_nofile = in; bad_nofile.file_dsp = 0;
+    CHECK_S(pf_init_create_plan(&bad_nofile, &sc, addr, size, inbuf, &rmid), -4);
+    CHECK_S(pf_init_create_plan(nullptr, &sc, addr, size, inbuf, &rmid), -1);
+}
+
+// ---- the wire marshalling, byte-exact ----
+static void wire(void)
+{
+    // one inline input arg of 5 bytes: metadata 1 x 40 + fdlist 128 + crclist 256 + poll 4 = 388 -> 512 aligned;
+    // the arg's bytes at 512; used = 517.
+    uint8_t payload[2048];
+    const uint64_t dsp = pf_dsp_addr(1, 0x9d200000);
+    uint8_t text[5] = {'h', 'e', 'l', 'l', 'o'};
+    PfWireArg args[1] = {{0, text, 5, 0, 0}};
+    const int64_t used = pf_wire_build(payload, sizeof payload, dsp, args, 1, pf_sc(6, 1, 0));
+    CHECK_S(used, 512 + 5);
+    // the remote arg: pv = dsp + 512, len 5
+    CHECK_EQ(pf_get64(payload), dsp + 512);
+    CHECK_EQ(pf_get64(payload + 8), 5);
+    // the invoke buf: num 1, pgidx 0
+    CHECK_EQ(pf_get32(payload + 16), 1);
+    CHECK_EQ(pf_get32(payload + 20), 0);
+    // the phy page: the page floor of pv, the page span
+    CHECK_EQ(pf_get64(payload + 24), dsp);          // the page floor of the pv
+    CHECK_EQ(pf_get64(payload + 32), 0x1000);
+    // the fd list, the crc list and the poll word are zeros
+    int zeros = 1;
+    for (uint64_t at = 40; at < 512; ++at) zeros = zeros && !payload[at];
+    CHECK(zeros);
+    // the bytes where they belong
+    CHECK(!memcmp(payload + 512, "hello", 5));
+
+    // an inline output: zeroed in the payload, read back into the caller's buffer
+    uint8_t out[8];
+    PfWireArg outargs[1] = {{0, out, 8, 0, 1}};
+    const int64_t used2 = pf_wire_build(payload, sizeof payload, dsp, outargs, 1, pf_sc(0, 0, 1));
+    CHECK_S(used2, 512 + 8);
+    zeros = 1;
+    for (unsigned at = 512; at < 520; ++at) zeros = zeros && !payload[at];
+    CHECK(zeros);
+    memset(out, 0xa5, sizeof out);
+    memset(payload + 512, 0x42, 8);
+    CHECK_S(pf_wire_read_outputs(payload, outargs, 1), 0);
+    CHECK(!memcmp(out, "\x42\x42\x42\x42\x42\x42\x42\x42", 8));
+
+    // two args: an input and an output, each aligned to 128
+    PfWireArg two[2] = {{0, text, 5, 0, 0}, {0, out, 8, 0, 1}};
+    const int64_t used3 = pf_wire_build(payload, sizeof payload, dsp, two, 2, pf_sc(6, 1, 1));
+    CHECK_S(used3, 512 + 128 + 8);   // arg 1 starts at the next 128 boundary after 517
+    CHECK(!memcmp(payload + 512, "hello", 5));
+    CHECK_EQ(pf_get64(payload + 16), dsp + 512 + 128);   // rpra[1].pv: the second arg's slot
+    CHECK_EQ(pf_get64(payload + 48 + 16), dsp);   // pages[1].addr: the pv's page floor
+
+    // a mapped arg: the buffer's DSP address in pv and pages, nothing copied
+    PfWireArg mapped[1] = {{pf_dsp_addr(1, 0x9d210000), nullptr, 0x2000, 1, 0}};
+    const int64_t used4 = pf_wire_build(payload, sizeof payload, dsp, mapped, 1, pf_sc(6, 1, 0));
+    CHECK_S(used4, 512);   // no body bytes
+    CHECK_EQ(pf_get64(payload), pf_dsp_addr(1, 0x9d210000));
+    CHECK_EQ(pf_get64(payload + 24), pf_dsp_addr(1, 0x9d210000));       // page floor of it
+    CHECK_EQ(pf_get64(payload + 32), 0x2000);
+
+    // an empty arg: num 0, pv 0
+    PfWireArg empty[1] = {{0, text, 0, 0, 0}};
+    CHECK_S(pf_wire_build(payload, sizeof payload, dsp, empty, 1, pf_sc(6, 1, 0)), 512);
+    CHECK_EQ(pf_get64(payload), 0);
+    CHECK_EQ(pf_get32(payload + 16), 0);
+    CHECK_EQ(pf_get32(payload + 20), 0);
+
+    // the rejections: counts disagree with sc, handles requested, overlaps, capacity, bank mismatch, nulls
+    CHECK_S(pf_wire_build(payload, sizeof payload, dsp, args, 2, pf_sc(6, 1, 0)), -1);
+    CHECK_S(pf_wire_build(payload, sizeof payload, dsp, args, 1, pf_sc(6, 1, 1)), -1);
+    CHECK_S(pf_wire_build(payload, sizeof payload, dsp, args, 1, pf_sc(1, 1, 0) | 0x40), -5);
+    CHECK_S(pf_wire_build(payload, sizeof payload, dsp, nullptr, 1, pf_sc(6, 1, 0)), -1);
+    PfWireArg ov[2] = {{0, text, 200, 0, 0}, {0, text, 200, 0, 0}};   // consecutive slots never overlap
+    CHECK(pf_wire_build(payload, sizeof payload, dsp, ov, 2, pf_sc(6, 2, 0)) > 512);
+    PfWireArg big[1] = {{0, text, 2048, 0, 0}};
+    CHECK_S(pf_wire_build(payload, 512, dsp, big, 1, pf_sc(6, 1, 0)), -2);
+    big[0].length = UINT64_MAX;
+    CHECK_S(pf_wire_build(payload, sizeof payload, dsp, big, 1, pf_sc(6, 1, 0)), -2);
+    PfWireArg wrongbank[1] = {{pf_dsp_addr(2, 0x1000), nullptr, 16, 1, 0}};
+    CHECK_S(pf_wire_build(payload, sizeof payload, dsp, wrongbank, 1, pf_sc(6, 1, 0)), -4);
+    PfWireArg nodsp[1] = {{0, nullptr, 16, 1, 0}};
+    CHECK_S(pf_wire_build(payload, sizeof payload, dsp, nodsp, 1, pf_sc(6, 1, 0)), -4);
+    PfWireArg noinput[1] = {{0, nullptr, 16, 0, 0}};
+    CHECK_S(pf_wire_build(payload, sizeof payload, dsp, noinput, 1, pf_sc(6, 1, 0)), -1);
+
+    // the 40-byte message and the 16-byte response
+    uint8_t msg[40];
+    pf_msg_pack(msg, 1, 1042, pf_ctx_make(3, 5, 1), 6, pf_sc(6, 4, 0), pf_dsp_addr(1, 0x9d200000), 4096);
+    CHECK_EQ(pf_get32(msg), 1);
+    CHECK_EQ(pf_get32(msg + 4), 1042);
+    CHECK_EQ(pf_get64(msg + 8), pf_ctx_make(3, 5, 1));
+    CHECK_EQ(pf_get32(msg + 16), 6);
+    CHECK_EQ(pf_get32(msg + 20), pf_sc(6, 4, 0));
+    CHECK_EQ(pf_get64(msg + 24), pf_dsp_addr(1, 0x9d200000));
+    CHECK_EQ(pf_get64(msg + 32), 4096);
+    uint8_t rsp[16] = {};
+    pf_put64(rsp, pf_ctx_make(3, 5, 1));
+    pf_put32(rsp + 8, (uint32_t)-14);
+    uint64_t ctx = 0;
+    int32_t retval = 0;
+    pf_rsp_parse(rsp, &ctx, &retval);
+    CHECK_EQ(ctx, pf_ctx_make(3, 5, 1));
+    CHECK_S(retval, -14);
+}
+
+// ---- the request builders ----
+static void builders(void)
+{
+    uint8_t req[32], pages[16], rsp[8];
+    PfWireArg args[4];
+    // attach (RMID 0) and release (RMID 1): one 4-byte in arg, the client id
+    uint32_t sc = pf_attach_build(req, args, 3);
+    CHECK_EQ(sc, pf_sc(0, 1, 0));
+    CHECK_EQ(pf_get32(req), 3);
+    sc = pf_release_build(req, args, 1);
+    CHECK_EQ(sc, pf_sc(1, 1, 0));
+    // mmap (RMID 4): req {client, flags, vaddr=0, num=16}, pages, out rsp
+    sc = pf_mmap_build(req, pages, rsp, args, 1, PF_MMAP_ADD_PAGES, pf_dsp_addr(1, 0x9d20abc), 0x2001);
+    CHECK_EQ(sc, pf_sc(4, 2, 1));
+    CHECK_EQ(pf_get32(req), 1);
+    CHECK_EQ(pf_get32(req + 4), 0x1000);
+    CHECK_EQ(pf_get64(req + 8), 0);
+    CHECK_EQ(pf_get32(req + 16), 16);
+    CHECK_EQ(pf_get64(pages), pf_dsp_addr(1, 0x9d20000));
+    CHECK_EQ(pf_get64(pages + 8), 0x3000);   // the page span of [0x...abc, +0x2001)
+    CHECK_EQ(args[0].length, 24);
+    CHECK_EQ(args[1].length, 16);
+    CHECK_EQ(args[2].length, 8);
+    CHECK_EQ(args[2].output, 1);
+    // munmap (RMID 5): req {client, vaddr, size}
+    sc = pf_munmap_build(req, args, 1, 0x12345678, 0x2000);
+    CHECK_EQ(sc, pf_sc(5, 1, 0));
+    CHECK_EQ(pf_get32(req), 1);
+    CHECK_EQ(pf_get64(req + 4), 0x12345678);
+    CHECK_EQ(pf_get64(req + 12), 0x2000);
+    // mem map (RMID 10) and mem unmap (RMID 11)
+    sc = pf_memmap_build(req, pages, rsp, args, 1, 4, 0, 0, 0x1000, pf_dsp_addr(1, 0x9d210000), 0x800);
+    CHECK_EQ(sc, pf_sc(10, 3, 1));
+    CHECK_EQ(pf_get32(req), 1);
+    CHECK_EQ(pf_get32(req + 4), 4);
+    CHECK_EQ(pf_get32(req + 8), 0);
+    CHECK_EQ(pf_get32(req + 12), 0);
+    CHECK_EQ(pf_get64(req + 16), 0x1000);
+    CHECK_EQ(pf_get32(req + 24), 16);
+    CHECK_EQ(pf_get32(req + 28), 0);
+    CHECK_EQ(args[2].length, 0);      // the empty pages arg
+    CHECK_EQ(args[3].output, 1);
+    sc = pf_memunmap_build(req, args, 1, 4, 0x12345678, 0x800);
+    CHECK_EQ(sc, pf_sc(11, 1, 0));
+    CHECK_EQ(pf_get32(req + 4), 4);
+    CHECK_EQ(pf_get64(req + 8), 0x12345678);
+    CHECK_EQ(pf_get64(req + 16), 0x800);
+    // the DSP capability query on the utilities handle
+    uint32_t attrs[4] = {0xa, 0, 0, 0};
+    uint8_t lenreq[4];
+    sc = pf_getinfo_build(lenreq, args, attrs, 4);
+    CHECK_EQ(sc, pf_sc(0, 1, 1));
+    CHECK_EQ(pf_get32(lenreq), 3);
+    CHECK_EQ(args[0].length, 4);
+    CHECK_EQ(args[1].length, 12);
+    CHECK_EQ(args[1].output, 1);
+    CHECK_EQ(args[1].bytes, attrs + 1);
+}
+
+// ---- the pool's lifetime ----
+static void pool(void)
+{
+    PfPool p;
+    pf_pool_init(&p, 0x9d200000, 0x1900000);
+    CHECK_EQ(p.free[0].len, 0x1900000ull);
+    // two allocations: the serve arena 128 KiB, then 4 KiB; page-rounded sizes
+    uint64_t b1 = 0, b2 = 0;
+    const int64_t a1 = pf_pool_alloc(&p, PF_SERVE_BYTES, &b1);
+    CHECK(a1 >= 0);
+    CHECK_EQ(b1, 0x20000ull);
+    CHECK_EQ(a1, 0);
+    const int64_t a2 = pf_pool_alloc(&p, 100, &b2);
+    CHECK(a2 >= 0);
+    CHECK_EQ(b2, 0x1000ull);
+    CHECK_EQ(a2, 0x20000);
+    CHECK(pf_pool_holds(&p, (uint64_t)a2, 0x1000));
+    CHECK(pf_pool_holds(&p, (uint64_t)a1, 0x1000));       // the arena's first page is allocated
+    CHECK(pf_pool_holds(&p, (uint64_t)a1, PF_SERVE_BYTES));
+    CHECK(pf_pool_holds(&p, (uint64_t)a2, 0x1000));
+    CHECK(!pf_pool_holds(&p, (uint64_t)a2, b2 * 2));
+    CHECK_S(pf_pool_free(&p, (uint64_t)a2, b2 * 2), -1);
+    CHECK_S(pf_pool_free(&p, (uint64_t)a2, UINT64_MAX), -1);
+    CHECK(pf_pool_holds(&p, (uint64_t)a2, b2));
+    // free both, then one big allocation takes the whole pool back
+    CHECK_S(pf_pool_free(&p, (uint64_t)a2, b2), 0);
+    CHECK_S(pf_pool_free(&p, (uint64_t)a1, b1), 0);
+    CHECK_EQ(p.blocks, 1);
+    uint64_t whole = 0;
+    const int64_t a3 = pf_pool_alloc(&p, 0x1900000, &whole);
+    CHECK(a3 >= 0);
+    CHECK_EQ(whole, 0x1900000ull);
+    CHECK(pf_pool_free(&p, (uint64_t)a3, whole) == 0);
+    // exhaustion and the error paths
+    CHECK_S(pf_pool_alloc(&p, 0x1900001, &whole), -3);
+    CHECK_S(pf_pool_alloc(&p, 0, &whole), -2);
+    pf_pool_init(&p, 0x1000, 0x1000);
+    CHECK_S(pf_pool_alloc(&p, 0x2000, &whole), -3);
+    CHECK_S(pf_pool_alloc(&p, 0x1000, &whole), 0);
+    CHECK_S(pf_pool_alloc(&p, 0x1000, &whole), -1);
+    CHECK_EQ(p.failed, 1);
+    CHECK_S(pf_pool_free(&p, 0, 0x1000), 0);
+    CHECK_S(pf_pool_free(&p, 0, 0x1000), -1);             // double free refused
+    CHECK_S(pf_pool_free(&p, 0x500, 0x1000), -1);         // misaligned/unknown refused
+    // the free-list's capacity
+    pf_pool_init(&p, 0, 0x400000);
+    uint64_t off[PF_POOL_MAX_BLOCKS];
+    unsigned made;
+    for (made = 0; made < PF_POOL_MAX_BLOCKS; ++made) {
+        const int64_t a = pf_pool_alloc(&p, 0x10000, nullptr);
+        if (a < 0) break;
+        off[made] = (uint64_t)a;
+    }
+    CHECK_EQ(made, PF_POOL_MAX_BLOCKS);
+    for (unsigned i = 0; i < made; ++i) CHECK(pf_pool_free(&p, off[i], 0x10000) == 0);
+    CHECK_EQ(p.blocks, 1);                                 // full coalescing back to one block
+    CHECK_EQ(p.used_bytes, 0);
+    // the high water mark
+    pf_pool_init(&p, 0, 0x100000);
+    const int64_t x = pf_pool_alloc(&p, 0x80000, nullptr);
+    CHECK(x >= 0);
+    CHECK_EQ(p.high_water, 0x80000ull);
+}
+
+// ---- the reverse file service against a memory backend ----
+struct MemFile {const char *name; const uint8_t *bytes; uint64_t size;};
+static const MemFile gMemFiles[] = {
+    {"libc++.so.1", (const uint8_t *)"CXXCONTENT", 10},
+    {"hello_skel.so", (const uint8_t *)"HELLOSKEL", 9},
+};
+struct MemState {int opens, reads, closes, fail_next;};
+
+static int memOpen(void *ctx, const char *path, void **fh, uint64_t *size) {
+    MemState *s = static_cast<MemState *>(ctx);
+    s->opens++;
+    if (s->fail_next) {s->fail_next = 0; return 2;}
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    for (const MemFile &f : gMemFiles) {
+        if (!strcmp(base, f.name)) {
+            *fh = (void *)&f;
+            *size = f.size;
+            return 0;
+        }
+    }
+    return 1;
+}
+static int memRead(void *ctx, void *fh, uint64_t offset, uint8_t *to, uint32_t n) {
+    MemState *s = static_cast<MemState *>(ctx);
+    s->reads++;
+    const MemFile *f = static_cast<const MemFile *>(fh);
+    if (!f || offset + n > f->size) return 5;
+    memcpy(to, f->bytes + offset, n);
+    return 0;
+}
+static void memClose(void *ctx, void *fh) {
+    MemState *s = static_cast<MemState *>(ctx);
+    s->closes++;
+    (void)fh;
+}
+static const char *memGetenv(void *, const char *name) {
+    return !strcmp(name, "ADSP_LIBRARY_PATH") ? "/npu" : nullptr;
+}
+static void memPrint(void *ctx, const char *bytes, uint32_t n) {
+    MemState *s = static_cast<MemState *>(ctx);
+    (void)n;
+    printf("    dsp prints: %s\n", bytes);
+    s->opens += 100;   // a marker: the print reached us
+}
+static int memMemmap(void *ctx, uint64_t len, uint64_t *pa, uint64_t *dsp) {
+    MemState *s = static_cast<MemState *>(ctx);
+    static uint64_t next_pa = 0x9d230000;
+    if (len > 0x100000) return 12;
+    s->reads += 1000;
+    *pa = next_pa;
+    *dsp = (1ull << 32) | next_pa;
+    next_pa += (len + 0xfff) & ~0xfffull;
+    return 0;
+}
+
+/* The DSP's call blob: one in buffer = [u32 len][pad to 8][the len bytes], then the out lengths (4 bytes each).
+ * These helpers are the builder side of exactly what pf_serve_unpack reads. */
+static uint32_t blobLen(uint8_t *blob, uint32_t ba, uint32_t len) {
+    pf_put32(blob + ba, len);
+    return (ba + 4 + 7) & ~7u;              // the data start (the unpack's own alignment)
+}
+static uint32_t blobData(uint8_t *blob, uint32_t ba, const void *bytes, uint32_t n) {
+    memcpy(blob + ba, bytes, n);            // ba is a data start
+    return ba + n;
+}
+static uint32_t blobZeros(uint8_t *blob, uint32_t ba, uint32_t n) {
+    memset(blob + ba, 0, n);
+    return ba + n;
+}
+static uint32_t blobOutLen(uint8_t *blob, uint32_t ba, uint32_t out_len) {
+    pf_put32(blob + ba, out_len);
+    return ba + 4;
+}
+/* One serve call through a fresh shadow: staged like the kernel stages it. */
+struct ServeView {uint8_t shadow[PF_SERVE_SHADOW_BYTES];};
+static int32_t serve1(PfServe *c, uint32_t handle, uint32_t sc, uint32_t length, const uint8_t *blob,
+                      uint8_t *shadow, PfCall *call) {
+    for (uint32_t i = 0; i < length; ++i) shadow[i] = blob[i];
+    return pf_serve_call(c, handle, sc, length, shadow, call);
+}
+
+static void serve(void)
+{
+    struct Named {const char *text;};
+    MemState mem = {0, 0, 0, 0};
+    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap};
+    PfServe c;
+    pf_serve_init(&c, &fs, "/npu");
+    CHECK_EQ(c.result, PF_EFAILED);
+    PfCall call;
+    ServeView view;
+    uint8_t blob[256];
+
+    // the next2 framing: the prim-in values and the four mapped args over the arena
+    {
+        uint8_t arena[PF_SERVE_BYTES] = {0};
+        PfWireArg args[4];
+        pf_next2_prepare(arena, pf_dsp_addr(1, 0x9d200000), 0x55, -2, 0x10, args);
+        CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN), 0x55);
+        CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), (uint32_t)-2);
+        CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 8), 0x10);
+        CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 12), PF_SERVE_IN_CAPACITY);
+        CHECK_EQ(args[0].dsp_addr, pf_dsp_addr(1, 0x9d200000));
+        CHECK_EQ(args[1].dsp_addr, pf_dsp_addr(1, 0x9d200000 + PF_SERVE_OUT_BLOB));
+        CHECK_EQ(args[1].length, 0x10);
+        CHECK_EQ(args[2].dsp_addr, pf_dsp_addr(1, 0x9d200000 + PF_SERVE_PRIM_OUT));
+        CHECK_EQ(args[2].output, 1);
+        CHECK_EQ(args[3].length, PF_SERVE_IN_CAPACITY);
+        CHECK_EQ(args[3].output, 1);
+        pf_put32(arena + PF_SERVE_PRIM_OUT, 0x66);
+        pf_put32(arena + PF_SERVE_PRIM_OUT + 4, PF_LOCAL_STD);
+        pf_put32(arena + PF_SERVE_PRIM_OUT + 8, pf_sc(4, 1, 1));
+        pf_put32(arena + PF_SERVE_PRIM_OUT + 12, 12);
+        uint32_t rctx = 0, handle = 0, sc = 0, length = 0;
+        pf_next2_reply(arena, &rctx, &handle, &sc, &length);
+        CHECK_EQ(rctx, 0x66);
+        CHECK_EQ(handle, PF_LOCAL_STD);
+        CHECK_EQ(sc, pf_sc(4, 1, 1));
+        CHECK_EQ(length, 12);
+        CHECK_EQ(PF_NEXT2_SC, pf_sc(4, 2, 2));
+    }
+
+    // fopen("libc++.so.1", "rb"): a leading 4-byte in[0], then the name, then the mode; one out (an fd word).
+    {
+        uint8_t name[] = "libc++.so.1";
+        uint8_t mode[] = "rb";
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof name); ba = blobData(blob, ba, name, (uint32_t)sizeof name);
+        ba = blobLen(blob, ba, (uint32_t)sizeof mode); ba = blobData(blob, ba, mode, (uint32_t)sizeof mode);
+        ba = blobOutLen(blob, ba, 4);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(0, 3, 1), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(call.in_count, 3);
+        CHECK_EQ(call.out_count, 1);
+        CHECK(!memcmp(call.in[1].p, name, sizeof name));
+        CHECK(!memcmp(call.in[2].p, mode, sizeof mode));
+        CHECK_EQ(pf_get32(call.out[0].p), PF_SERVE_FD_BASE);
+        CHECK_EQ(mem.opens, 1);
+    }
+    // fread(fd, 10): the content, then EOF on the second read
+    {
+        uint8_t req[8];
+        pf_put32(req, PF_SERVE_FD_BASE);
+        pf_put32(req + 4, 10);
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 8); ba = blobData(blob, ba, req, 8);
+        ba = blobOutLen(blob, ba, 8);
+        ba = blobOutLen(blob, ba, 10);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(4, 1, 2), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), 10);
+        CHECK_EQ(pf_get32(call.out[0].p + 4), 0);
+        CHECK(!memcmp(call.out[1].p, "CXXCONTENT", 10));
+        pf_put32(req + 4, 4);
+        ba = 0;
+        ba = blobLen(blob, ba, 8); ba = blobData(blob, ba, req, 8);
+        ba = blobOutLen(blob, ba, 8);       // out[0]: [n, eof]
+        ba = blobOutLen(blob, ba, 4);       // out[1]: the data
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(4, 1, 2), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), 0);
+        CHECK_EQ(pf_get32(call.out[0].p + 4), 1);
+    }
+    // fseek(fd, 2, SEEK_SET), ftell, feof, flen, rewind
+    {
+        uint8_t req[12];
+        pf_put32(req, PF_SERVE_FD_BASE);
+        pf_put32(req + 4, 2);
+        pf_put32(req + 8, 0);
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 12); ba = blobData(blob, ba, req, 12);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(9, 1, 0), ba, blob, view.shadow, &call), PF_OK);
+        ba = 0;
+        pf_put32(req, PF_SERVE_FD_BASE);
+        ba = blobLen(blob, ba, 4); ba = blobData(blob, ba, req, 4);
+        ba = blobOutLen(blob, ba, 4);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(8, 1, 1), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), 2);
+        ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobData(blob, ba, req, 4);
+        ba = blobOutLen(blob, ba, 4);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(12, 1, 1), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), 0);
+        ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobData(blob, ba, req, 4);
+        ba = blobOutLen(blob, ba, 8);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(10, 1, 1), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get64(call.out[0].p), 10);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(11, 1, 0), ba, blob, view.shadow, &call), PF_OK);
+        ba = blobOutLen(blob, ba, 4);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(8, 1, 1), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), 0);
+    }
+    // fclose frees the slot; the fd is dead afterwards
+    {
+        uint8_t req[4];
+        pf_put32(req, PF_SERVE_FD_BASE);
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobData(blob, ba, req, 4);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(3, 1, 0), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(mem.closes, 1);
+        ba = blobOutLen(blob, ba, 4);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(8, 1, 1), ba, blob, view.shadow, &call), PF_EBADPARM);
+    }
+    // fopen_with_env(ADSP_LIBRARY_PATH, ";", "hello_skel.so", "rb"): in[0] + the four strings
+    {
+        uint8_t env[] = "ADSP_LIBRARY_PATH", name[] = "hello_skel.so", mode[] = "rb", delim[] = ";";
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof env); ba = blobData(blob, ba, env, (uint32_t)sizeof env);
+        ba = blobLen(blob, ba, (uint32_t)sizeof delim); ba = blobData(blob, ba, delim, (uint32_t)sizeof delim);
+        ba = blobLen(blob, ba, (uint32_t)sizeof name); ba = blobData(blob, ba, name, (uint32_t)sizeof name);
+        ba = blobLen(blob, ba, (uint32_t)sizeof mode); ba = blobData(blob, ba, mode, (uint32_t)sizeof mode);
+        ba = blobOutLen(blob, ba, 4);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(19, 5, 1), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), PF_SERVE_FD_BASE);   // the fclose freed its slot: reused
+        uint8_t req[4];
+        pf_put32(req, PF_SERVE_FD_BASE);
+        ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobData(blob, ba, req, 4);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(3, 1, 0), ba, blob, view.shadow, &call), PF_OK);
+    }
+    // getenv: ADSP_LIBRARY_PATH answers the library path, an unknown name fails
+    {
+        uint8_t name[] = "ADSP_LIBRARY_PATH";
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof name); ba = blobData(blob, ba, name, (uint32_t)sizeof name);
+        ba = blobOutLen(blob, ba, 4);
+        ba = blobOutLen(blob, ba, 16);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(16, 2, 2), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), 5);   // strlen("/npu") + 1
+        CHECK(!memcmp(call.out[1].p, "/npu", 5));
+        uint8_t unknown[] = "NOT_SET";
+        ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof unknown); ba = blobData(blob, ba, unknown, (uint32_t)sizeof unknown);
+        ba = blobOutLen(blob, ba, 4);
+        ba = blobOutLen(blob, ba, 16);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(16, 2, 2), ba, blob, view.shadow, &call), PF_EFAILED);
+    }
+    // stat and fexists of a dsp_a name, then a missing one (the note keeps the first missing path)
+    {
+        uint8_t name[] = "libc++.so.1";
+        uint8_t ext[4];                      // method 31 is the extended form: in[0] carries the real id
+        pf_put32(ext, 31);
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobData(blob, ba, ext, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof name); ba = blobData(blob, ba, name, (uint32_t)sizeof name);
+        ba = blobOutLen(blob, ba, 96);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(31, 2, 1), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p + 24), 0100444);
+        CHECK_EQ(pf_get64(call.out[0].p + 40), 10);
+        uint8_t missing[] = "nope.so";
+        ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobData(blob, ba, ext, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof missing); ba = blobData(blob, ba, missing, (uint32_t)sizeof missing);
+        ba = blobOutLen(blob, ba, 96);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(31, 2, 1), ba, blob, view.shadow, &call), PF_EFAILED);
+        CHECK(!strcmp(c.note, "nope.so"));
+        ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);   // 22 is a plain method: no extension
+        ba = blobLen(blob, ba, (uint32_t)sizeof missing); ba = blobData(blob, ba, missing, (uint32_t)sizeof missing);
+        ba = blobOutLen(blob, ba, 1);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(22, 2, 1), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(call.out[0].p[0], 0);
+    }
+    // the DSP's stdout (fputs)
+    {
+        const char *text = "hello from the dsp\n";
+        const uint32_t n = (uint32_t)strlen(text) + 1;
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 2); ba = blobZeros(blob, ba, 2);
+        ba = blobLen(blob, ba, n); ba = blobData(blob, ba, text, n);
+        const unsigned opens_before = mem.opens;
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(15, 2, 0), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(mem.opens, opens_before + 100);
+    }
+    // remotectl: apps_std and apps_mem are named, an unknown name answers 5, close answers
+    {
+        uint8_t name[] = "apps_std";
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof name); ba = blobData(blob, ba, name, (uint32_t)sizeof name);
+        ba = blobOutLen(blob, ba, 8);
+        ba = blobOutLen(blob, ba, PF_SERVE_ERROR_BYTES);
+        CHECK_S(serve1(&c, PF_LOCAL_REMOTECTL, pf_sc(0, 2, 2), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), PF_LOCAL_STD);
+        CHECK_EQ(pf_get32(call.out[1].p), 0);
+        uint8_t unknown[] = "apps_strange";
+        ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof unknown); ba = blobData(blob, ba, unknown, (uint32_t)sizeof unknown);
+        ba = blobOutLen(blob, ba, 8);
+        ba = blobOutLen(blob, ba, PF_SERVE_ERROR_BYTES);
+        CHECK_S(serve1(&c, PF_LOCAL_REMOTECTL, pf_sc(0, 2, 2), ba, blob, view.shadow, &call), 5);
+        CHECK_EQ(c.unknown, 1);
+        uint8_t memname[] = "apps_mem";
+        ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof memname); ba = blobData(blob, ba, memname, (uint32_t)sizeof memname);
+        ba = blobOutLen(blob, ba, 8);
+        ba = blobOutLen(blob, ba, PF_SERVE_ERROR_BYTES);
+        CHECK_S(serve1(&c, PF_LOCAL_REMOTECTL, pf_sc(0, 2, 2), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), PF_LOCAL_MEM);
+    }
+    // apps_mem's map64: rflags must carry the apps' pages bit, the size is page-rounded, the answer is the DSP's
+    {
+        uint8_t m[32] = {0};
+        pf_put32(m + 8, 0x1000);            // rflags: the application processor gives the pages
+        pf_put64(m + 24, 100);              // 100 bytes -> one page
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 32); ba = blobData(blob, ba, m, 32);
+        ba = blobOutLen(blob, ba, 16);
+        const unsigned reads_before = mem.reads;
+        CHECK_S(serve1(&c, PF_LOCAL_MEM, pf_sc(2, 1, 1), ba, blob, view.shadow, &call), PF_OK);
+        CHECK_EQ(pf_get64(call.out[0].p), 0);
+        CHECK_EQ(pf_get64(call.out[0].p + 8), 0x9d230000);   // the DSP vaddr's low half
+        CHECK_EQ(mem.reads, reads_before + 1000);
+        pf_put32(m + 8, 0);
+        ba = 0;
+        ba = blobLen(blob, ba, 32); ba = blobData(blob, ba, m, 32);
+        ba = blobOutLen(blob, ba, 16);
+        CHECK_S(serve1(&c, PF_LOCAL_MEM, pf_sc(2, 1, 1), ba, blob, view.shadow, &call), PF_ENOMEMORY);
+        pf_put32(m + 8, 0x1000);
+        ba = 0;
+        ba = blobLen(blob, ba, 32); ba = blobData(blob, ba, m, 32);
+        ba = blobOutLen(blob, ba, 16);
+        CHECK_S(serve1(&c, PF_LOCAL_MEM, pf_sc(3, 1, 1), ba, blob, view.shadow, &call), PF_OK);   // unmap64: kept
+    }
+    // the write-mode refusals
+    {
+        uint8_t name[] = "libc++.so.1";
+        uint8_t mode[] = "wb";
+        uint32_t ba = 0;
+        ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof name); ba = blobData(blob, ba, name, (uint32_t)sizeof name);
+        ba = blobLen(blob, ba, (uint32_t)sizeof mode); ba = blobData(blob, ba, mode, (uint32_t)sizeof mode);
+        ba = blobOutLen(blob, ba, 4);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(0, 3, 1), ba, blob, view.shadow, &call), PF_EUNSUPPORTED);
+        CHECK_EQ(c.refused, 1);   // fopen(wb); the rflags refusal is ENOMEMORY, not a refusal
+    }
+    // the unpack's error paths: over the in capacity, bad buffer counts, handle scalars, truncation
+    {
+        CHECK_S(pf_serve_call(&c, PF_LOCAL_STD, pf_sc(0, 1, 0), PF_SERVE_IN_CAPACITY + 1, view.shadow, &call), PF_EBADSIZE);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(0, 9, 0), 4, blob, view.shadow, &call), PF_EBADPARM);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(0, 1, 0) | 0x50, 4, blob, view.shadow, &call), PF_EBADPARM);
+        // a truncated in blob: the length field says more than the blob has
+        memset(blob, 0, 16);
+        pf_put32(blob, 999);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(0, 1, 0), 4, blob, view.shadow, &call), PF_EBADPARM);
+        // an unknown handle
+        memset(blob, 0, 16);
+        pf_put32(blob, 4);
+        CHECK_S(serve1(&c, 9, pf_sc(0, 1, 0), 12, blob, view.shadow, &call), PF_EUNSUPPORTED);
+        // the extended method: 31 reads the real method from in[0] (zeros: method 0, refused as fopen's arity)
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(31, 1, 0), 12, blob, view.shadow, &call), PF_EBADPARM);
+        // a huge out length refuses with ENOMEMORY
+        uint8_t b3[8];
+        pf_put32(b3, 0x20000);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(0, 0, 1), 4, b3, view.shadow, &call), PF_ENOMEMORY);
+    }
+    // a backend open failure becomes PF_EFAILED and lands in the note
+    {
+        uint8_t name[] = "libc++.so.1";
+        uint8_t mode[] = "rb";
+        uint32_t ba = 0;
+        mem.fail_next = 1;
+        ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);
+        ba = blobLen(blob, ba, (uint32_t)sizeof name); ba = blobData(blob, ba, name, (uint32_t)sizeof name);
+        ba = blobLen(blob, ba, (uint32_t)sizeof mode); ba = blobData(blob, ba, mode, (uint32_t)sizeof mode);
+        ba = blobOutLen(blob, ba, 4);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(0, 3, 1), ba, blob, view.shadow, &call), PF_EFAILED);
+    }
+    // the counters
+    CHECK(c.calls > 0);
+    CHECK_EQ(c.opens, 2);        // fopen + fopen_with_env (the stats open through the backend directly)
+    CHECK(c.reads >= 2);
+    CHECK(c.missing >= 1);
+    CHECK_EQ(c.bytes, 10);       // the one successful fread of 10 bytes
+}
+
+// ---- the user client's invoke-return ABI (the S4 userland's error paths) ----
+static void uc_result(void)
+{
+    int32_t rv = 0x5a5a;
+    CHECK_EQ(pf_uc_invoke_result(0, &rv), 0);
+    CHECK_EQ(rv, 0);                                   // success: retval 0 as data
+    CHECK_EQ(pf_uc_invoke_result(-3, &rv), 0);
+    CHECK_S(rv, -3);                                   // a negative AEE code passes through
+    CHECK_EQ(pf_uc_invoke_result((int)0x80000414u, &rv), 0);
+    CHECK_S(rv, (int32_t)0x80000414u);                 // the DSP-shaped AEE group passes through
+    CHECK_EQ(pf_uc_invoke_result(EPIPE, &rv), EPIPE);  // small positives: transport errnos, negated in retval
+    CHECK_S(rv, -EPIPE);
+    CHECK_EQ(pf_uc_invoke_result(ETIMEDOUT, &rv), ETIMEDOUT);
+    CHECK_S(rv, -ETIMEDOUT);
+    CHECK_EQ(pf_uc_invoke_result(22, &rv), 22);
+    CHECK_S(rv, -22);
+    CHECK_EQ(pf_uc_invoke_result(99, nullptr), 99);    // the null retval pointer is refused-free
+    CHECK_EQ(pf_uc_invoke_result(0, nullptr), 0);
+    CHECK_EQ(pf_uc_invoke_result(-1, nullptr), 0);
+}
+
+int main()
+{
+    gate();
+    bank();
+    init_create();
+    wire();
+    builders();
+    pool();
+    serve();
+    uc_result();
+    printf("PianoFastrpc host tests: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}

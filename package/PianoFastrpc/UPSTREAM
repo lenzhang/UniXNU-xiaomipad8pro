@@ -1,0 +1,10 @@
+PianoFastrpc is UniXNU-piano code under BSD-2-Clause-Patent (LICENSE).
+It uses this repository's PianoSensors reverse FastRPC service and SMMU
+bypass planner as references, builds the FAT reader from PianoPower and
+imports the GLINK bridge from PianoCdsp. See package/PianoSensors/UPSTREAM and
+package/PianoPower/UPSTREAM for their provenance.
+
+linux-sm8750-piano at 51d2821 (piano-v1.6.4) and qualcomm/fastrpc at
+8f59273 supply FastRPC wire, device-tree and userspace ABI facts.
+They supply data only. The separate Darwin port records the Qualcomm
+headers it carries in tooling/native/fastrpc/UPSTREAM.

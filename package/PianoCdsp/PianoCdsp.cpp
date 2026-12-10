@@ -57,6 +57,7 @@ extern "C" {
 #include "Sm8750Scm.h"
 #include "PianoAdsp.h"   // the firmware partition reader PianoAdspFirmware.c provides (piano_fw_*)
 #include "PianoCdspPlan.h"
+#include "PianoCdspGlink.h"
 }
 
 class PianoCdsp : public IOService {
@@ -664,8 +665,122 @@ void serviceSmp2p() {
         say("handover raised again (%u; a DSP power collapse): ignored, it is one-shot per DSP boot", gHandoverAgain);
 }
 
+// ---- the client bridge (PianoCdspGlink.h, the NPU lane's S3): a client kext's channel on this edge ----
+// Requests queue under gBridgeLock and are drained by the DSP thread in serviceGlink (QcomGlink has one owner);
+// a send that the DSP cannot take yet is retried on its polls until the slot's deadline, then reported as -1.
+constexpr unsigned kBridgeSlots = 8, kBridgeSendMs = 2000;
+struct BridgeSlot {
+    uint32_t cmd;             // 0 open, 1 send, 2 close
+    char name[QCOM_GLINK_NAME];
+    uint32_t intent_size, intent_count;
+    uint8_t *storage;
+    PianoCdspGlinkClient client;
+    void *client_context;
+    const void *data;
+    uint32_t length;
+    uint64_t deadline;        // mach_absolute_time when the send retries stop
+    uint32_t done, status;    // send only: done under gBridgeLock, the sender is woken
+    uint8_t used;
+};
+BridgeSlot gBridge[kBridgeSlots];
+IOLock *gBridgeLock;
+struct Bridge {PianoCdspGlinkClient client; void *context;};
+Bridge *gBridgeByIndex[QCOM_GLINK_MAX_CHANNELS];  // live bridges, by QcomGlink channel index (freed at close/stop)
+
+void bridgeState(void *context, QcomGlinkChannel *, int up) {
+    Bridge *b = static_cast<Bridge *>(context);
+    if (b->client.state) b->client.state(b->context, up);
+}
+void bridgeReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    Bridge *b = static_cast<Bridge *>(context);
+    if (b->client.receive) b->client.receive(b->context, data, length);
+}
+const QcomGlinkClient gBridgeClient = {bridgeState, bridgeReceive};
+
+// Called with the bridge lock held. Publish the complete command before unlocking.
+BridgeSlot *bridgeSlot(uint32_t cmd, const char *name) {
+    if (!piano_cdsp_glink_up() || !name) return nullptr;
+    const size_t length = strnlen(name, QCOM_GLINK_NAME);
+    if (length == QCOM_GLINK_NAME) return nullptr;
+    for (auto &slot : gBridge) {
+        if (slot.used) continue;
+        slot = {};
+        memcpy(slot.name, name, length + 1);
+        slot.cmd = cmd;
+        slot.used = 1;
+        return &slot;
+    }
+    return nullptr;
+}
+
+// The DSP thread's drain: opens first, then the pending sends (oldest first).
+void bridgeDrain() {
+    if (!gBridgeLock) return;
+    IOLockLock(gBridgeLock);
+    for (unsigned i = 0; i < kBridgeSlots; ++i) {
+        BridgeSlot &s = gBridge[i];
+        if (!s.used || s.done) continue;
+        if (s.cmd == 0) {  // open: no completion; the client learns it from state(up)
+            Bridge *b = static_cast<Bridge *>(IOMallocType(Bridge));
+            if (!b) {s.used = 0; continue;}
+            b->client = s.client;
+            b->context = s.client_context;
+            QcomGlinkChannel *ch = qcom_glink_channel(&gGlink, s.name, s.intent_size, s.intent_count, s.storage,
+                                                      &gBridgeClient, b, 1);
+            if (!ch) {IOFreeType(b, Bridge); s.used = 0; continue;}
+            for (unsigned k = 0; k < QCOM_GLINK_MAX_CHANNELS; ++k)
+                if (&gGlink.channel[k] == ch) gBridgeByIndex[k] = b;
+            s.used = 0;
+            continue;
+        }
+        if (s.cmd == 2) {  // close: the client is told it is down, its channel slot is freed (the DSP may keep its side)
+            for (unsigned k = 0; k < QCOM_GLINK_MAX_CHANNELS; ++k) {
+                if (!gGlink.channel[k].used || strncmp(gGlink.channel[k].name, s.name, QCOM_GLINK_NAME)) continue;
+                gGlink.channel[k].used = 0;
+                if (gBridgeByIndex[k]) {IOFreeType(gBridgeByIndex[k], Bridge); gBridgeByIndex[k] = nullptr;}
+                break;
+            }
+            s.used = 0;
+            continue;
+        }
+        // send: retry while QcomGlinkAgain and the deadline holds (the sender polls s.done)
+        QcomGlinkChannel *ch = nullptr;
+        for (unsigned k = 0; k < QCOM_GLINK_MAX_CHANNELS && !ch; ++k)
+            if (gGlink.channel[k].used && !strncmp(gGlink.channel[k].name, s.name, QCOM_GLINK_NAME)) ch = &gGlink.channel[k];
+        const int rc = ch ? qcom_glink_send(&gGlink, ch, s.data, s.length) : QcomGlinkNotOpen;
+        if (rc == QcomGlinkAgain && mach_absolute_time() < s.deadline) continue;  // stays queued
+        s.done = 1;
+        s.status = rc == QcomGlinkOk ? 0u : rc == QcomGlinkAgain ? -1u : -2u;
+    }
+    IOLockUnlock(gBridgeLock);
+}
+
+// The DSP is going down: every live bridge's client is told, and the bridges are freed (the channels go with the
+// next bring-up's qcom_glink_init). On the DSP thread.
+void bridgeTeardown() {
+    if (!gBridgeLock) return;
+    IOLockLock(gBridgeLock);
+    for (unsigned k = 0; k < QCOM_GLINK_MAX_CHANNELS; ++k) {
+        if (gGlink.channel[k].used && gGlink.channel[k].client.state)
+            gGlink.channel[k].client.state(gGlink.channel[k].context, &gGlink.channel[k], 0);
+        if (gBridgeByIndex[k]) {IOFreeType(gBridgeByIndex[k], Bridge); gBridgeByIndex[k] = nullptr;}
+        gGlink.channel[k].used = 0;
+    }
+    for (unsigned i = 0; i < kBridgeSlots; ++i)
+        if (gBridge[i].used && !gBridge[i].done) {
+            if (gBridge[i].cmd == 1) {
+                gBridge[i].done = 1;
+                gBridge[i].status = -2u;
+            } else {
+                gBridge[i].used = 0;
+            }
+        }
+    IOLockUnlock(gBridgeLock);
+}
+
 void serviceGlink() {
     if (!gGlinkStarted) return;
+    bridgeDrain();
     if (!gGlink.rx.data) {
         uint32_t size = 0;
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) {
@@ -888,6 +1003,7 @@ void stopHandshake() {
     if (gBcmHeld) voteBcm(false);
     if (gStopEntry >= 0 && qcom_smp2p_update(&gP2p, gStopEntry, PIANO_CDSP_STOP_SET, 0)) kickSmp2p();
     __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
+    bridgeTeardown();
     __atomic_store_n(&gHandedOver, 0u, __ATOMIC_RELEASE);
     gGlinkStarted = false;
     gSlave = 0;
@@ -973,6 +1089,8 @@ extern "C" void piano_cdsp_start(void) {
         gKnobs.trace ? "on" : "off", carveoutCacheName(), gKnobs.loadFirst ? "before init_image (load-first)" : "after mem_setup");
     gScmLock = IOLockAlloc();
     if (!gScmLock) {fail(PIANO_CDSP_MAPPED, -12); return;}
+    gBridgeLock = IOLockAlloc();  // the client bridge (PianoCdspGlink.h); its absence only disables the S3 clients
+    if (!gBridgeLock) say("bridge lock: not allocated; no client kext channel");
     Sm8750ScmInit(&gScm, &gScmOps);
     gScm.budget_us = 30u * 1000u * 1000u;  // a large image's authentication takes longer than the default second
     thread_t thread = nullptr;
@@ -997,6 +1115,56 @@ extern "C" void piano_cdsp_status_text(char *out, size_t capacity) {
              (long long)gScmX0, (unsigned long long)gScmX1, crash, (const char *)gText);
 }
 }  // namespace
+
+int piano_cdsp_glink_open(const char *name, uint32_t intentSize, uint32_t intentCount, uint8_t *storage,
+                         const PianoCdspGlinkClient *client, void *context) {
+    if (!gBridgeLock || !client || !client->receive || !storage) return -2;
+    IOLockLock(gBridgeLock);
+    BridgeSlot *slot = bridgeSlot(0, name);
+    if (slot) {
+        slot->intent_size = intentSize;
+        slot->intent_count = intentCount;
+        slot->storage = storage;
+        slot->client = *client;
+        slot->client_context = context;
+    }
+    IOLockUnlock(gBridgeLock);
+    if (slot) wake(kEvSend);
+    return slot ? 0 : -2;
+}
+
+int piano_cdsp_glink_send(const char *name, const void *data, uint32_t length) {
+    if (!gBridgeLock || !data) return -2;
+    IOLockLock(gBridgeLock);
+    BridgeSlot *slot = bridgeSlot(1, name);
+    if (!slot) {IOLockUnlock(gBridgeLock); return -2;}
+    slot->data = data;
+    slot->length = length;
+    clock_interval_to_deadline(kBridgeSendMs, kMillisecondScale, &slot->deadline);
+    wake(kEvSend);
+    while (!slot->done && mach_absolute_time() < slot->deadline && piano_cdsp_glink_up()) {
+        IOLockUnlock(gBridgeLock);
+        IOSleep(5);
+        IOLockLock(gBridgeLock);
+    }
+    const int status = slot->done ? (int32_t)slot->status : piano_cdsp_glink_up() ? -1 : -2;
+    slot->used = 0;
+    IOLockUnlock(gBridgeLock);
+    return status;
+}
+
+int piano_cdsp_glink_up(void) {
+    return __atomic_load_n(&gUp, __ATOMIC_ACQUIRE);
+}
+
+int piano_cdsp_glink_close(const char *name) {
+    if (!gBridgeLock) return -2;
+    IOLockLock(gBridgeLock);
+    const bool queued = bridgeSlot(2, name) != nullptr;
+    IOLockUnlock(gBridgeLock);
+    if (queued) wake(kEvSend);
+    return queued ? 0 : -2;
+}
 
 IOService *PianoCdsp::probe(IOService *provider, SInt32 *score)
 {

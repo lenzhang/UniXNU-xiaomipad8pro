@@ -1,0 +1,81 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* PianoFastrpcPool.c: the pool's pure functions; see PianoFastrpcPool.h. */
+#include "PianoFastrpcPool.h"
+
+void pf_pool_init(PfPool *p, uint64_t base, uint64_t bytes) {
+    for (uint32_t i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;
+    p->base = base;
+    p->bytes = bytes;
+    if (!bytes) return;
+    p->free[0].off = 0;
+    p->free[0].len = bytes;
+    p->blocks = 1;
+}
+
+int64_t pf_pool_alloc(PfPool *p, uint64_t bytes, uint64_t *bytes_out) {
+    if (!p || !bytes) return -2;
+    const uint64_t want = (bytes + PF_POOL_ALIGN - 1) & ~(PF_POOL_ALIGN - 1);
+    if (want < bytes || want > p->bytes) return -3;
+    for (uint32_t i = 0; i < p->blocks; ++i) {
+        if (p->free[i].len < want) continue;
+        const uint64_t off = p->free[i].off;
+        p->free[i].off += want;
+        p->free[i].len -= want;
+        if (!p->free[i].len) {
+            for (uint32_t k = i; k + 1 < p->blocks; ++k) p->free[k] = p->free[k + 1];
+            p->blocks--;
+        }
+        p->allocs++;
+        p->used_bytes += want;
+        if (p->used_bytes > p->high_water) p->high_water = p->used_bytes;
+        if (bytes_out) *bytes_out = want;
+        return (int64_t)off;
+    }
+    p->failed++;
+    return -1;
+}
+
+int pf_pool_free(PfPool *p, uint64_t off, uint64_t bytes) {
+    if (!p || !bytes) return -1;
+    const uint64_t len = (bytes + PF_POOL_ALIGN - 1) & ~(PF_POOL_ALIGN - 1);
+    if (len < bytes || off + len > p->bytes || off + len < off) return -1;
+    if (off & (PF_POOL_ALIGN - 1)) return -1;             /* allocations live at page-aligned offsets */
+    /* A freed interval cannot overlap any available bytes. */
+    for (uint32_t i = 0; i < p->blocks; ++i) {
+        if (off < p->free[i].off + p->free[i].len && p->free[i].off < off + len) return -1;
+    }
+    /* find the insertion point (the list stays sorted by offset) */
+    uint32_t at = p->blocks;
+    for (uint32_t i = 0; i < p->blocks; ++i) {
+        if (p->free[i].off > off) {at = i; break;}
+    }
+    if (p->blocks >= PF_POOL_MAX_BLOCKS) return -1;
+    for (uint32_t k = p->blocks; k > at; --k) p->free[k] = p->free[k - 1];
+    p->free[at].off = off;
+    p->free[at].len = len;
+    p->blocks++;
+    /* coalesce right, then left */
+    if (at + 1 < p->blocks && p->free[at].off + p->free[at].len == p->free[at + 1].off) {
+        p->free[at].len += p->free[at + 1].len;
+        for (uint32_t k = at + 1; k + 1 < p->blocks; ++k) p->free[k] = p->free[k + 1];
+        p->blocks--;
+    }
+    if (at && p->free[at - 1].off + p->free[at - 1].len == p->free[at].off) {
+        p->free[at - 1].len += p->free[at].len;
+        for (uint32_t k = at; k + 1 < p->blocks; ++k) p->free[k] = p->free[k + 1];
+        p->blocks--;
+    }
+    p->frees++;
+    p->used_bytes -= len;
+    return 0;
+}
+
+int pf_pool_holds(const PfPool *p, uint64_t off, uint64_t bytes) {
+    if (!p || !bytes) return 0;
+    if (off + bytes > p->bytes || off + bytes < off) return 0;
+    /* Any overlap with a free block means the interval is not wholly allocated. */
+    for (uint32_t i = 0; i < p->blocks; ++i) {
+        if (off < p->free[i].off + p->free[i].len && p->free[i].off < off + bytes) return 0;
+    }
+    return 1;
+}

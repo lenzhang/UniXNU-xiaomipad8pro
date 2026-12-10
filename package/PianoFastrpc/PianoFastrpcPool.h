@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The FastRPC buffer pool: a first-fit sub-allocator over one contiguous, sub-4 GiB region (the S0-freed CDSP
+// carve-out). Every allocation is page-aligned and kept whole (no splitting of live blocks); frees coalesce with
+// their neighbours. The kernel maps the whole region once and hands out offsets; the DSP addresses are
+// (bank << 32) | (base + offset). Everything here is pure so the host tests drive the lifetime decisions the
+// kernel shell executes: the shell ELF and the PD's init memory, the invoke payloads, the rpcmem buffers and the
+// serve arena all live here.
+#ifndef PIANO_FASTRPC_POOL_H
+#define PIANO_FASTRPC_POOL_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PF_POOL_MAX_BLOCKS 64u
+#define PF_POOL_ALIGN 0x1000ull
+
+typedef struct {
+    uint64_t base, bytes;                  /* the region (physical) */
+    uint32_t blocks;                       /* free-block count in the list below (sorted by offset) */
+    struct {uint64_t off, len;} free[PF_POOL_MAX_BLOCKS];
+    uint64_t used_bytes, high_water;
+    uint32_t allocs, frees, failed;
+} PfPool;
+
+/* Resets the pool to one free block covering the whole region. */
+void pf_pool_init(PfPool *p, uint64_t base, uint64_t bytes);
+/* First-fit allocation of bytes (page-aligned up). Returns the offset into the region, or -1 (no fit), -2 (bytes
+ * 0), -3 (bytes over the region). bytes_out receives the rounded size when not null. */
+int64_t pf_pool_alloc(PfPool *p, uint64_t bytes, uint64_t *bytes_out);
+/* Frees an allocation (offset, rounded size as returned). 0 ok, -1 not found (never allocated, or a wrong size). */
+int pf_pool_free(PfPool *p, uint64_t off, uint64_t bytes);
+/* 1 when [off, off+bytes) lies inside the currently allocated area (a sanity check for unmapping). */
+int pf_pool_holds(const PfPool *p, uint64_t off, uint64_t bytes);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

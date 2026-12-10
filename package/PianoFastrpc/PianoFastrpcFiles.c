@@ -1,0 +1,414 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* PianoFastrpcFiles.c: the reverse file service's pure core; see PianoFastrpcFiles.h.
+ * The serving loop's shape is the sensors' (SensorsRpc.c): pull with next2, unpack, dispatch, answer, pull again.
+ * The apps_std method ids are the QuRT base's (data: 0 fopen, 4 fread, 9 fseek, 15 fputs, 16 getenv, ...). */
+#include "PianoFastrpcFiles.h"
+#include "PianoFastrpcWire.h"
+#include <string.h>
+
+static uint32_t g32(const uint8_t *p) {return pf_get32(p);}
+static uint64_t g64(const uint8_t *p) {return pf_get64(p);}
+static void p32(uint8_t *p, uint32_t v) {pf_put32(p, v);}
+static void p64(uint8_t *p, uint64_t v) {pf_put64(p, v);}
+
+static int same(const char *a, const char *b) {
+    for (uint32_t i = 0;; ++i) {
+        if (a[i] != b[i]) return 0;
+        if (!a[i]) return 1;
+    }
+}
+
+void pf_serve_init(PfServe *c, const PfFs *fs, const char *library_path) {
+    for (uint32_t i = 0; i < sizeof *c; ++i) ((uint8_t *)c)[i] = 0;
+    c->fs = *fs;
+    c->library_path = library_path;
+    c->result = PF_EFAILED;
+}
+
+void pf_next2_prepare(uint8_t *arena, uint64_t arena_dsp, uint32_t rctx, int32_t result, uint32_t out_length,
+                      PfWireArg args[4]) {
+    p32(arena + PF_SERVE_PRIM_IN, rctx);
+    p32(arena + PF_SERVE_PRIM_IN + 4, (uint32_t)result);
+    p32(arena + PF_SERVE_PRIM_IN + 8, out_length);
+    p32(arena + PF_SERVE_PRIM_IN + 12, PF_SERVE_IN_CAPACITY);
+    args[0] = (PfWireArg){arena_dsp + PF_SERVE_PRIM_IN, 0, 16, 1, 0};
+    args[1] = (PfWireArg){arena_dsp + PF_SERVE_OUT_BLOB, 0, out_length, 1, 0};
+    args[2] = (PfWireArg){arena_dsp + PF_SERVE_PRIM_OUT, 0, 16, 1, 1};
+    args[3] = (PfWireArg){arena_dsp + PF_SERVE_IN_BLOB, 0, PF_SERVE_IN_CAPACITY, 1, 1};
+}
+
+void pf_next2_reply(const uint8_t *arena, uint32_t *rctx, uint32_t *handle, uint32_t *sc, uint32_t *length) {
+    const uint8_t *p = arena + PF_SERVE_PRIM_OUT;
+    if (rctx) *rctx = g32(p);
+    if (handle) *handle = g32(p + 4);
+    if (sc) *sc = g32(p + 8);
+    if (length) *length = g32(p + 12);
+}
+
+int32_t pf_serve_unpack(PfServe *c, uint32_t sc, uint32_t length, uint8_t *shadow, PfCall *call) {
+    const uint8_t *blob = shadow;                       /* the in blob copied here by the caller */
+    uint8_t *out = shadow + PF_SERVE_IN_CAPACITY;
+    uint32_t at = 0, written = 0;
+    c->out_length = 0;
+    if (length > PF_SERVE_IN_CAPACITY) return PF_EBADSIZE;
+    call->in_count = pf_sc_inbufs(sc);
+    call->out_count = pf_sc_outbufs(sc);
+    call->method = pf_sc_method(sc);
+    if (call->in_count > PF_SERVE_MAX_BUFFERS || call->out_count > PF_SERVE_MAX_BUFFERS ||
+        (pf_sc_inhandles(sc) || pf_sc_outhandles(sc)))
+        return PF_EBADPARM;
+    for (unsigned i = 0; i < call->in_count; ++i) {
+        if (length - at < 4 || at > length) return PF_EBADPARM;
+        const uint32_t n = g32(blob + at);
+        at += 4;
+        call->in[i].n = n;
+        call->in[i].p = blob;
+        if (!n) continue;
+        at = (at + 7) & ~7u;
+        if (at > length || n > length - at) return PF_EBADPARM;
+        call->in[i].p = blob + at;
+        at += n;
+    }
+    for (unsigned i = 0; i < call->out_count; ++i) {
+        if (at > length || length - at < 4) return PF_EBADPARM;
+        const uint32_t n = g32(blob + at);
+        at += 4;
+        if (written > PF_SERVE_OUT_CAPACITY || PF_SERVE_OUT_CAPACITY - written < 4) return PF_ENOMEMORY;
+        p32(out + written, n);
+        written += 4;
+        call->out[i].n = n;
+        call->out[i].p = out;
+        if (!n) continue;
+        written = (written + 7) & ~7u;
+        if (written > PF_SERVE_OUT_CAPACITY || n > PF_SERVE_OUT_CAPACITY - written) return PF_ENOMEMORY;
+        call->out[i].p = out + written;
+        memset(out + written, 0, n);
+        written += n;
+    }
+    c->out_length = written;
+    if (call->method == 31) {                            /* the extended method: the id is in in[0]'s first word */
+        if (!call->in_count || call->in[0].n < 4) return PF_EBADPARM;
+        call->method = g32(call->in[0].p);
+    }
+    return PF_OK;
+}
+
+/* ---- the files ---- */
+static PfServeFile *file_of(PfServe *c, uint32_t fd) {
+    const uint32_t i = fd - PF_SERVE_FD_BASE;
+    return i < PF_SERVE_FILES && c->file[i].used ? &c->file[i] : 0;
+}
+
+static int text_arg(const PfBuf *b) {
+    return b->n > 0 && b->n < PF_SERVE_PATH_MAX && b->p[b->n - 1] == 0;
+}
+
+static void missing(PfServe *c, const char *path) {
+    c->missing++;
+    if (!c->note[0]) {
+        uint32_t n = 0;
+        for (; path[n] && n < sizeof c->note - 1; ++n) c->note[n] = path[n];
+        c->note[n] = 0;
+    }
+}
+
+static void print(PfServe *c, const uint8_t *p, uint32_t n) {
+    if (!c->fs.print) return;
+    char line[180];
+    uint32_t m = n < sizeof line - 1 ? n : (uint32_t)sizeof line - 1;
+    for (uint32_t i = 0; i < m; ++i) line[i] = p[i] >= 32 && p[i] < 127 ? (char)p[i] : '.';
+    line[m] = 0;
+    c->fs.print(c->fs.ctx, line, m);
+}
+
+static int32_t open_file(PfServe *c, const char *path, uint32_t *fd) {
+    void *fh = 0;
+    uint64_t size = 0;
+    const int rc = c->fs.open(c->fs.ctx, path, &fh, &size);
+    if (rc) {
+        missing(c, path);
+        return PF_EFAILED;
+    }
+    for (uint32_t i = 0; i < PF_SERVE_FILES; ++i) {
+        if (c->file[i].used) continue;
+        c->file[i].used = 1;
+        c->file[i].fh = fh;
+        c->file[i].position = 0;
+        c->file[i].size = size;
+        *fd = i + PF_SERVE_FD_BASE;
+        c->opens++;
+        return PF_OK;
+    }
+    c->fs.close(c->fs.ctx, fh);
+    return PF_ENOMEMORY;
+}
+
+static int write_mode(const PfBuf *mode) {
+    for (uint32_t i = 0; i + 1 < mode->n; ++i)
+        if (mode->p[i] == 'w' || mode->p[i] == 'a' || mode->p[i] == '+') return 1;
+    return 0;
+}
+
+static int32_t std_fopen(PfServe *c, const PfCall *k, uint32_t *fd) {
+    if (k->in_count < 3 || k->out_count < 1 || k->out[0].n < 4) return PF_EBADPARM;
+    if (!text_arg(&k->in[1]) || !text_arg(&k->in[2])) return PF_EBADPARM;
+    if (write_mode(&k->in[2])) {
+        c->refused++;
+        return PF_EUNSUPPORTED;
+    }
+    return open_file(c, (const char *)k->in[1].p, fd);
+}
+
+static int32_t std_fopen_env(PfServe *c, const PfCall *k, uint32_t *fd) {
+    if (k->in_count < 5 || k->out_count < 1 || k->out[0].n < 4) return PF_EBADPARM;
+    if (!text_arg(&k->in[1]) || !text_arg(&k->in[3]) || !text_arg(&k->in[4])) return PF_EBADPARM;
+    if (k->in[3].p[0] == '/') return std_fopen(c, k, fd);   /* an absolute name: fopen(name, mode) again */
+    if (write_mode(&k->in[4])) {
+        c->refused++;
+        return PF_EUNSUPPORTED;
+    }
+    /* env's value (our library path) + "/" + name; one candidate, no list */
+    const char *list = c->fs.getenv ? c->fs.getenv(c->fs.ctx, (const char *)k->in[1].p) : 0;
+    if (!list) return PF_EFAILED;
+    char path[PF_SERVE_PATH_MAX];
+    uint32_t n = 0;
+    for (; list[n] && n + 1 < sizeof path; ++n) path[n] = list[n];
+    if (n && path[n - 1] != '/') path[n++] = '/';
+    const uint32_t rest = k->in[3].n;                       /* name's bytes, NUL included */
+    if (n + rest > sizeof path) return PF_EFAILED;
+    memcpy(path + n, k->in[3].p, rest);
+    return open_file(c, path, fd);
+}
+
+static int32_t read_bytes(PfServe *c, PfServeFile *f, uint8_t *to, uint32_t n) {
+    return c->fs.read(c->fs.ctx, f->fh, f->position, to, n) ? PF_EFAILED : PF_OK;
+}
+
+static int32_t std_fread(PfServe *c, const PfCall *k) {
+    if (k->in_count < 1 || k->in[0].n < 8 || k->out_count < 2 || k->out[0].n < 8) return PF_EBADPARM;
+    PfServeFile *f = file_of(c, g32(k->in[0].p));
+    const uint32_t asked = g32(k->in[0].p + 4);
+    if (!f || asked > k->out[1].n) return PF_EBADPARM;
+    const uint64_t left = f->position < f->size ? f->size - f->position : 0;
+    const uint32_t n = left < asked ? (uint32_t)left : asked;
+    const int32_t rc = read_bytes(c, f, k->out[1].p, n);
+    if (rc) return rc;
+    f->position += n;
+    c->reads++;
+    c->bytes += n;
+    p32(k->out[0].p, n);
+    p32(k->out[0].p + 4, n < asked);
+    return PF_OK;
+}
+
+static int32_t std_fgets(PfServe *c, const PfCall *k) {
+    if (k->in_count < 1 || k->in[0].n < 8 || k->out_count < 2 || k->out[0].n < 4) return PF_EBADPARM;
+    PfServeFile *f = file_of(c, g32(k->in[0].p));
+    uint32_t asked = g32(k->in[0].p + 4);
+    if (!f || asked > k->out[1].n) return PF_EBADPARM;
+    if (!asked || f->position >= f->size) {
+        p32(k->out[0].p, 1);
+        return PF_OK;
+    }
+    if (asked > PF_SERVE_IN_CAPACITY) asked = PF_SERVE_IN_CAPACITY;
+    const uint64_t left = f->size - f->position;
+    uint32_t n = left < asked - 1 ? (uint32_t)left : asked - 1;
+    uint8_t bounce[256];
+    /* read through a small bounce so the byte loop never runs over the backend's buffer contract */
+    for (uint32_t done = 0; done < n; done += 128) {
+        const uint32_t take = n - done < 128 ? n - done : 128;
+        if (read_bytes(c, f, bounce, take)) return PF_EFAILED;
+        memcpy(k->out[1].p + done, bounce, take);
+    }
+    for (uint32_t i = 0; i < n; ++i)
+        if (k->out[1].p[i] == '\n') {n = i + 1; break;}
+    k->out[1].p[n] = 0;
+    f->position += n;
+    p32(k->out[0].p, 0);
+    return PF_OK;
+}
+
+static int32_t std_fseek(PfServe *c, const PfCall *k) {
+    if (k->in_count < 1 || k->in[0].n < 12) return PF_EBADPARM;
+    PfServeFile *f = file_of(c, g32(k->in[0].p));
+    if (!f) return PF_EBADPARM;
+    const int64_t offset = (int32_t)g32(k->in[0].p + 4);
+    const uint32_t whence = g32(k->in[0].p + 8);
+    const int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)f->position : whence == 2 ? (int64_t)f->size : -1;
+    if (base < 0 || base + offset < 0) return PF_EFAILED;
+    f->position = (uint64_t)(base + offset);
+    return PF_OK;
+}
+
+static int32_t std_position(PfServe *c, const PfCall *k) {
+    PfServeFile *f = k->in_count >= 1 && k->in[0].n >= 4 ? file_of(c, g32(k->in[0].p)) : 0;
+    if (!f) return PF_EBADPARM;
+    switch (k->method) {
+    case 8:                                       /* ftell */
+        if (k->out_count < 1 || k->out[0].n < 4) return PF_EBADPARM;
+        p32(k->out[0].p, (uint32_t)f->position);
+        return PF_OK;
+    case 10:                                      /* flen */
+        if (k->out_count < 1 || k->out[0].n < 8) return PF_EBADPARM;
+        p64(k->out[0].p, f->size);
+        return PF_OK;
+    case 11:                                      /* rewind */
+        f->position = 0;
+        return PF_OK;
+    case 12:                                      /* feof */
+        if (k->out_count < 1 || k->out[0].n < 4) return PF_EBADPARM;
+        p32(k->out[0].p, f->position >= f->size);
+        return PF_OK;
+    default:                                      /* ferror (13): none of ours */
+        if (k->out_count < 1 || k->out[0].n < 4) return PF_EBADPARM;
+        p32(k->out[0].p, 0);
+        return PF_OK;
+    }
+}
+
+static int32_t std_fclose(PfServe *c, const PfCall *k) {
+    if (k->in_count < 1 || k->in[0].n < 4) return PF_EBADPARM;
+    PfServeFile *f = file_of(c, g32(k->in[0].p));
+    if (!f) return PF_EBADPARM;
+    c->fs.close(c->fs.ctx, f->fh);
+    f->used = 0;
+    return PF_OK;
+}
+
+static int32_t std_getenv(PfServe *c, const PfCall *k) {
+    if (k->in_count < 2 || !text_arg(&k->in[1]) || k->out_count < 2 || k->out[0].n < 4) return PF_EBADPARM;
+    const char *value = c->fs.getenv ? c->fs.getenv(c->fs.ctx, (const char *)k->in[1].p) : 0;
+    if (!value) return PF_EFAILED;                  /* as a libc getenv failure reads on the DSP */
+    uint32_t n = 0;
+    while (value[n]) n++;
+    p32(k->out[0].p, n + 1);
+    if (k->out[1].n) {
+        const uint32_t room = n + 1 < k->out[1].n ? n + 1 : k->out[1].n;
+        memcpy(k->out[1].p, value, room - 1);
+        k->out[1].p[room - 1] = 0;
+    }
+    return PF_OK;
+}
+
+static int32_t std_stat(PfServe *c, const PfCall *k) {
+    if (k->in_count < 2 || !text_arg(&k->in[1]) || k->out_count < 1 || k->out[0].n < 96) return PF_EBADPARM;
+    void *fh = 0;
+    uint64_t size = 0;
+    if (c->fs.open(c->fs.ctx, (const char *)k->in[1].p, &fh, &size)) {
+        missing(c, (const char *)k->in[1].p);
+        return PF_EFAILED;
+    }
+    c->fs.close(c->fs.ctx, fh);
+    p32(k->out[0].p + 24, 0100444);                 /* mode: a read-only regular file */
+    p32(k->out[0].p + 28, 1);                       /* nlink */
+    p64(k->out[0].p + 40, size);                    /* size (after dev/ino) */
+    return PF_OK;
+}
+
+static int32_t std_fexists(PfServe *c, const PfCall *k) {
+    if (k->in_count < 2 || !text_arg(&k->in[1]) || k->out_count < 1 || k->out[0].n < 1) return PF_EBADPARM;
+    void *fh = 0;
+    uint64_t size = 0;
+    const int rc = c->fs.open(c->fs.ctx, (const char *)k->in[1].p, &fh, &size);
+    if (!rc) c->fs.close(c->fs.ctx, fh);
+    else missing(c, (const char *)k->in[1].p);
+    k->out[0].p[0] = !rc;
+    return PF_OK;
+}
+
+static int32_t std_fprint(PfServe *c, const PfCall *k) {
+    if (k->in_count < 2 || !k->in[1].n) return PF_EBADPARM;
+    print(c, k->in[1].p, k->in[1].n);
+    return PF_OK;
+}
+
+static int32_t apps_std(PfServe *c, const PfCall *k) {
+    uint32_t fd = 0;
+    int32_t rc;
+    switch (k->method) {
+    case 0:                                         /* fopen(name, mode) */
+        rc = std_fopen(c, k, &fd);
+        if (!rc) p32(k->out[0].p, fd);
+        return rc;
+    case 2: case 14: case 17: case 18: case 23:     /* fflush, clearerr, setenv, unsetenv, fsync: no-ops */
+        return PF_OK;
+    case 3: return std_fclose(c, k);
+    case 4: return std_fread(c, k);
+    case 5: c->refused++; return PF_EUNSUPPORTED;   /* fwrite: read-only */
+    case 8: case 10: case 11: case 12: case 13: return std_position(c, k);
+    case 9: return std_fseek(c, k);
+    case 15: return std_fprint(c, k);
+    case 16: return std_getenv(c, k);
+    case 19:                                        /* fopen_with_env(env, delimiter, name, mode) */
+        rc = std_fopen_env(c, k, &fd);
+        if (!rc) p32(k->out[0].p, fd);
+        return rc;
+    case 20: return std_fgets(c, k);
+    case 22: return std_fexists(c, k);
+    case 24: c->refused++; return PF_EUNSUPPORTED;  /* fremove */
+    case 29: case 30: case 32: case 33:             /* mkdir, rmdir, ftrunc, frename: read-only */
+        c->refused++;
+        return PF_EUNSUPPORTED;
+    case 31: return std_stat(c, k);
+    default:
+        c->unknown++;
+        return PF_EUNSUPPORTED;
+    }
+}
+
+static int32_t apps_remotectl(PfServe *c, const PfCall *k) {
+    if (k->out_count < 2) return PF_EBADPARM;
+    if (k->method == 0) {                           /* open */
+        if (k->in_count < 2 || !text_arg(&k->in[1]) || k->out[0].n < 8) return PF_EBADPARM;
+        const char *name = (const char *)k->in[1].p;
+        const uint32_t handle = same(name, "apps_std") ? PF_LOCAL_STD :
+                                same(name, "apps_mem") ? PF_LOCAL_MEM : 0;
+        if (!handle) {
+            c->unknown++;
+            print(c, k->in[1].p, k->in[1].n);
+            return 5;                               /* Android's answer for an unknown name */
+        }
+        p32(k->out[0].p, handle);
+        return PF_OK;
+    }
+    if (k->method == 1) return PF_OK;               /* close */
+    return PF_EUNSUPPORTED;
+}
+
+/* apps_mem's map64: pool bytes at an address the ops callback picked, made known with the init handle's mmap. */
+static int32_t apps_mem(PfServe *c, const PfCall *k) {
+    if (k->method == 3) return PF_OK;               /* unmap64: the pages stay the DSP's until the session ends */
+    if (k->method != 2 || k->in_count < 1 || k->in[0].n < 32 || k->out_count < 1 || k->out[0].n < 16)
+        return PF_EUNSUPPORTED;
+    const uint32_t rflags = g32(k->in[0].p + 8);
+    const uint64_t asked = g64(k->in[0].p + 24);
+    const uint64_t length = (asked + 0xfffull) & ~0xfffull;
+    if (!(rflags & PF_MMAP_ADD_PAGES) || !length) return PF_ENOMEMORY;
+    uint64_t dsp = 0, pa = 0;
+    if (c->fs.memmap(c->fs.ctx, length, &pa, &dsp)) return PF_ENOMEMORY;
+    c->heap_used += length;
+    p64(k->out[0].p, 0);
+    p64(k->out[0].p + 8, dsp & 0xffffffffu);
+    return PF_OK;
+}
+
+int32_t pf_serve_call(PfServe *c, uint32_t handle, uint32_t sc, uint32_t length, uint8_t *shadow, PfCall *call) {
+    int32_t rc = pf_serve_unpack(c, sc, length, shadow, call);
+    if (rc) {
+        c->out_length = 0;
+        return rc;
+    }
+    c->calls++;
+    switch (handle) {
+    case PF_LOCAL_REMOTECTL: rc = apps_remotectl(c, call); break;
+    case PF_LOCAL_STD: rc = apps_std(c, call); break;
+    case PF_LOCAL_MEM: rc = apps_mem(c, call); break;
+    default:
+        c->unknown++;
+        rc = PF_EUNSUPPORTED;
+        break;
+    }
+    if (rc) c->out_length = 0;
+    c->result = rc;
+    return rc;
+}

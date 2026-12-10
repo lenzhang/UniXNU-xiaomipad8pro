@@ -1,0 +1,36 @@
+#!/bin/bash
+# Build package/PianoFastrpc (the NPU lane's S3: the FastRPC forward driver, RESEARCH.md row S3) as a k27 native
+# kext: the host tests first (tests/fastrpc_host.cpp: the gate and stage table, the compute-cb@1 facts and the
+# bank<<32|physical arithmetic, the INIT_CREATE message of the unsigned PD, the wire marshalling byte-exact, the
+# request builders, the DMA pool's lifetime, and the reverse file service against a memory backend through
+# every error path), then the objects in out/native-kexts/PianoFastrpc for tooling/k27/kext/PianoFastrpc.json.
+# Inert without piano-cdsp=1 AND piano-fastrpc=1; PianoCdsp's own build (tooling/k27/build-native-piano-cdsp.sh)
+# must run first (the S3 client bridge in PianoCdsp.cpp).
+#   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj),
+#                CC/CXX (host compilers for the tests, default cc/c++)
+set -euo pipefail
+D=$(cd "$(dirname "$0")/../.." && pwd)
+P=$D/package/PianoFastrpc
+W=$D/package/PianoPower
+C=$D/package/PianoCdsp
+S=$D/package/PianoSensors
+I=$D/package/include
+T=$D/out/native-kexts/PianoFastrpc/host-tests; mkdir -p "$T"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcPlan.c" -o "$T/Plan.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcWire.c" -o "$T/Wire.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcPool.c" -o "$T/Pool.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcFiles.c" -o "$T/Files.o"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/fastrpc_host.cpp" \
+  "$T/Plan.o" "$T/Wire.o" "$T/Pool.o" "$T/Files.o" -o "$T/fastrpc_host"
+"$T/fastrpc_host" || { echo "Error: PianoFastrpc host tests failed" >&2; exit 1; }
+python3 "$D/tooling/k27/build-native-kext.py" PianoFastrpc \
+  "$P/PianoFastrpc.cpp" "$P/PianoFastrpcUserClient.cpp" "$P/PianoFastrpcPlan.c" "$P/PianoFastrpcWire.c" \
+  "$P/PianoFastrpcPool.c" "$P/PianoFastrpcFiles.c" "$W/FatVolume.c" "$D/tooling/k27/NativeKextGlue.cpp" \
+  -I "$P" -I "$W" -I "$C" -I "$S" -I "$I" --obj "${K27_OBJ:-k27-native-obj}"
+# Compile the shared FAT reader locally. NativeUfs and PianoPower both define its C symbols.
+# Imports are the NativeUfs partition API, PianoPower VFS reads and PianoCdsp GLINK bridge.
+. "$D/tooling/k27/kext-inputs.sh"
+KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
+[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoFastrpc/objects.json" "$KERNEL" \
+  --library-prefix _native_ufs_part_ --library-prefix _piano_fw_ --library-prefix _piano_cdsp_glink_ \
+  | cut -c1-160 >&2
