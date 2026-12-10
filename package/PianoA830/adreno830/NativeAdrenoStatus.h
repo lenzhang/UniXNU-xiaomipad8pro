@@ -2,7 +2,11 @@
 #ifndef NATIVE_ADRENO_STATUS_H
 #define NATIVE_ADRENO_STATUS_H
 #include <IOKit/IOTypes.h>
+#include <stddef.h>
 #include <stdint.h>
+
+/* Maximum live BO handles in one connection, shared by the publish policy and the user-client core. */
+inline constexpr size_t NativeAdrenoClientMaxObjects=16384;
 
 /* IOReturn values the shared (host-tested) code returns beyond the host fixture's set. They carry the kernel's own values
  * (IOKit/IOReturn.h); host tests compare against these names, the kernel build checks them against IOReturn.h below. */

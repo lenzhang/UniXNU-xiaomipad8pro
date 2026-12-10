@@ -313,7 +313,7 @@ static void testRenderServerBootOrder()
             [&] {++sleeps;return false;},why,orphanBusy));
         const unsigned slot=NativeAdrenoClientSlotFor(true,false,true,NativeAdrenoClientWindows4G,taken);
         CHECK(slot==0);
-        const auto terms=NativeAdrenoClientTermsFor(false,true,false,slot);
+        const auto terms=NativeAdrenoClientTermsFor(false,true,false,slot,NativeAdrenoClientWindows4G,p.vm.paged());
         CHECK(terms.mailbox);
         CHECK(!p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36,terms.objects));
         CHECK(!p.client.setScope(slot*NativeAdrenoAbiMaxQueues,Base,4096));
@@ -983,20 +983,29 @@ int main(int argc,char **argv)
               NativeAdrenoSlotLogDue(&slotLog,5001000) && slotLog.lines==2 && slotLog.skipped==2);
         for(uint64_t now=20000000;slotLog.lines<NativeAdrenoSlotLogLines;now+=NativeAdrenoSlotLogUs)CHECK(NativeAdrenoSlotLogDue(&slotLog,now));
         CHECK(!NativeAdrenoSlotLogDue(&slotLog,UINT64_C(1)<<40));
-        /* Objects per connection: the render server's (and the kernel client's) 16384, a large client's 8192, everyone else's 4096. */
-        CHECK(NativeAdrenoClientObjectsFor(true,false)==16384 && NativeAdrenoClientObjectsFor(true,true)==16384 &&
-              NativeAdrenoClientObjectsFor(false,true)==8192 && NativeAdrenoClientObjectsFor(false,false)==4096);
-        /* What mount() gives besides the slot: the render server's connections 16384 objects and no reserve in any slot (a backboardd
-         * restarted while its predecessor's orphan held slot 0 lands in a large one and must map as the render server), the mailbox
-         * only in slot 0; the kernel client 16384 and no reserve; a large client 8192 and the reserve; everyone else 4096 and it. */
-        for(unsigned slot:{0u,1u,5u}) {
-            const NativeAdrenoClientTerms render=NativeAdrenoClientTermsFor(false,true,false,slot);
-            CHECK(render.objects==16384 && render.mailbox==(slot==0));
+        /* The kernel and render server keep their maximum. On flat VMs, large and ordinary apps retain their smaller tiers. */
+        for(const auto *windows:{w4,w16}) {
+            for(unsigned slot:{0u,1u,5u}) {
+                const auto render=NativeAdrenoClientTermsFor(false,true,false,slot,windows,false);
+                CHECK(render.objects==NativeAdrenoClientMaxObjects && render.mailbox==(slot==0));
+            }
+            const auto kernel=NativeAdrenoClientTermsFor(true,false,false,0,windows,false);
+            const auto large=NativeAdrenoClientTermsFor(false,false,true,1,windows,false);
+            const auto small=NativeAdrenoClientTermsFor(false,false,false,7,windows,false);
+            CHECK(kernel.objects==NativeAdrenoClientMaxObjects && !kernel.mailbox && large.objects==8192 &&
+                  !large.mailbox && small.objects==4096 && !small.mailbox);
         }
-        const NativeAdrenoClientTerms kernelTerms=NativeAdrenoClientTermsFor(true,false,false,0),
-            largeTerms=NativeAdrenoClientTermsFor(false,false,true,1),smallTerms=NativeAdrenoClientTermsFor(false,false,false,7);
-        CHECK(kernelTerms.objects==16384 && !kernelTerms.mailbox && largeTerms.objects==8192 &&
-              !largeTerms.mailbox && smallTerms.objects==4096 && !smallTerms.mailbox);
+#ifdef ADRENO830_MACOS
+        const auto *w512=NativeAdrenoClientWindows512G;
+        const auto ordinary=NativeAdrenoClientTermsFor(false,false,false,20,w512,true);
+        CHECK(w512[20].bytes==NativeAdrenoOrdinaryWindow512G && ordinary.objects==NativeAdrenoClientMaxObjects && !ordinary.mailbox);
+        CHECK(NativeAdrenoClientTermsFor(false,false,true,20,w512,true).objects==ordinary.objects);
+        CHECK(NativeAdrenoClientTermsFor(false,false,false,20,w512,false).objects==4096);
+        CHECK(NativeAdrenoClientTermsFor(false,false,false,20,NativeAdrenoClientWindows256G,true).objects==ordinary.objects);
+        CHECK(NativeAdrenoClientTermsFor(false,false,false,NativeAdrenoDecoderSlot512G,w512,true).objects==4096);
+        CHECK(NativeAdrenoClientTermsFor(false,false,false,NativeAdrenoFirstOverflowSlot512G,w512,true).objects==4096);
+        CHECK(NativeAdrenoClientTermsFor(false,false,false,NativeAdrenoMaxClients,w512,true).objects==4096);
+#endif
         /* The per-name rows (64 in the shell): a name finds its own row, a new one the first unused row; with every row used, the
          * row of a name with no live connection and no hang (the fewest opens first) is cleared for it. Rows charged with hangs and
          * rows of live names are never given up, so a name refused for its hangs stays refused however many apps opened since.

@@ -16,9 +16,8 @@ class IOMemoryDescriptor;
  * the submit object's Memory lock (a BO outside the pool takes no lock: its pages are its own), the submit object under its Ring
  * lock (NativeAdrenoSubmitLocks), the VM under its own lock.
  * Up to NativeAdrenoClientMaxObjects live objects; the submit object's job-slot policy applies (ARCHITECTURE 5.4). */
-/* The most objects one connection can hold (i567: backboardd crashed twice at 4096); open() takes a smaller power of two for a client
- * that is not the render server (NativeAdrenoClientObjectsFor, NativeAdrenoPublish.h), so 32 connections do not each pin 4 MiB. */
-enum : size_t {NativeAdrenoClientMaxObjects=16384,NativeAdrenoClientMinObjects=256,NativeAdrenoClientContiguousFirstBytes=65536};
+/* open() sizes the connection tables with the power of two selected by NativeAdrenoClientObjectsFor. */
+enum : size_t {NativeAdrenoClientMinObjects=256,NativeAdrenoClientContiguousFirstBytes=65536};
 /* A BO outside the pool asks for one contiguous run from NativeAdrenoClientContiguousFirstBytes (scattered pages cost a span each) up to
  * NativeAdrenoClientContiguousMaxBytes, and after a failure no request of that size or larger asks for NativeAdrenoClientContiguousBackoffUs,
  * whichever connection failed (pagani-gpu-kopt bit 1; allocBoInner). Without the bit every size asks, every time. */

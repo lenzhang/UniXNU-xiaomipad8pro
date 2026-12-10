@@ -215,7 +215,9 @@ int host_gpu_open() {
     if(const char *s=std::getenv("HOSTSIM_SLOT_REOPEN");s && opens)slot=unsigned(std::strtoul(s,nullptr,0));
     ++opens;
     const bool large=slot>=1 && slot<=NativeAdrenoLargeSlots;
-    const NativeAdrenoClientTerms terms=NativeAdrenoClientTermsFor(false,slot==0,large,slot);
+    const auto &info=deviceInfoA830();
+    const auto *windows=NativeAdrenoClientWindowsFor(info.va_start+info.va_size);
+    const NativeAdrenoClientTerms terms=NativeAdrenoClientTermsFor(false,slot==0,large,slot,windows,context->vm()->paged());
     IOReturn st=client.open(NativeAdrenoAbiVersion,context->vm(),&execbuf,&ring,input_bits,context->outputBits(),
         a830()?terms.objects:NativeAdrenoClientMaxObjects);
     if(st) {std::fprintf(stderr,"host gpu: client open failed %d\n",st);return kIOReturnNotReady;}
@@ -224,8 +226,6 @@ int host_gpu_open() {
     client.attachTimer(&timer);
     if(a830()) {
         /* The render server's slot of the kernel (ARCHITECTURE 6.2): its window is the VA GetDeviceInfo reports. */
-        const NativeAdrenoAbiDeviceInfo &info=deviceInfoA830();
-        const NativeAdrenoClientWindow *windows=NativeAdrenoClientWindowsFor(info.va_start+info.va_size);
         client.attachDeviceInfo(&info);
         if(slot>=NativeAdrenoMaxClients || !windows[slot].bytes) {
             std::fprintf(stderr,"host gpu: slot %u has no window\n",slot);client.releaseAll(&clock_,0);return kIOReturnNotReady;

@@ -640,7 +640,7 @@ struct Pipeline {
     uint32_t done=0;   /* the CP's completed fence */
     unsigned pending=0;   /* jobs submitted and not completed: those executing */
     struct Job {uint32_t fence,end;};
-    explicit Pipeline(uint64_t base,uint64_t window) {
+    explicit Pipeline(uint64_t base,uint64_t window,size_t objects=NativeAdrenoClientMinObjects) {
         auto aperture=config(UINT64_C(512)<<30);
         aperture.input_bits=39;
         CHECK(!up(p,aperture));
@@ -653,7 +653,7 @@ struct Pipeline {
         CHECK(!ring.attach(&io,&cache,ringmem,sizeof ringmem,0x100000,fences,sizeof fences,0x108000));
         p.vm.setFenceSource(&fences[1]);
         CHECK(!submit.attach(&p.vm,&ring));
-        CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,NativeAdrenoClientMinObjects));
+        CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,objects));
         CHECK(!peer.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,NativeAdrenoClientMinObjects));
         CHECK(!client.setScope(0,base,window) && !peer.setScope(0,base+span-page,page));
     }
@@ -685,6 +685,31 @@ struct Pipeline {
         return status;
     }
 };
+
+#ifdef ADRENO830_MACOS
+static void wideClientCapacity()
+{
+    constexpr unsigned slot=20;
+    const auto *windows=NativeAdrenoClientWindows512G;
+    const auto &window=windows[slot];
+    const auto terms=NativeAdrenoClientTermsFor(false,false,false,slot,windows,true);
+    Pipeline q(window.start,window.bytes,terms.objects);
+    const auto peerBase=windows[slot+1].start;
+    CHECK(!q.peer.setScope((slot+1)*NativeAdrenoAbiMaxQueues,peerBase,windows[slot+1].bytes));
+    CHECK(q.make(q.peer,peerBase));
+    CHECK(q.client.capacity()==NativeAdrenoClientMaxObjects);
+    for(size_t i=0;i<q.client.capacity();++i)
+        CHECK(q.make(q.client,window.start+i*Pipeline::page));
+    OK(q.client.liveObjects()==NativeAdrenoClientMaxObjects && q.p.vm.objectCount()==NativeAdrenoClientMaxObjects+1);
+    const NativeAdrenoAbiBoAlloc request{Pipeline::page,12,0};
+    NativeAdrenoAbiBoAllocReply reply{};
+    OK(q.client.allocBo(&request,&reply,&q.clock)==kIOReturnNoResources && !reply.handle &&
+       q.client.lastAllocRefusal().why==NativeAdrenoAllocWhyObjects);
+    CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
+    down(q.p);
+    std::puts("PASS: 512 GiB paged VM maps 16,384 BOs in one 10 GiB client's window alongside a peer");
+}
+#endif
 
 /* NativeAdrenoSubmit::retireRangeSince itself: the sweep in the same pass, the cut at the snapshot (a job at it counts, a job after
  * it does not) and only the asking client's own jobs of the range. */
@@ -1031,6 +1056,7 @@ int main(int argc,char **argv)
     if(full) {replay(true);return 0;}
 #ifdef ADRENO830_MACOS
     windowServerVa();
+    wideClientCapacity();
 #endif
     image();
     importPreflight();

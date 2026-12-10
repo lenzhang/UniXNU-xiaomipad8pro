@@ -578,19 +578,19 @@ static inline void NativeAdrenoPast4GLine(char *line,const char *name,unsigned s
     text(" end ",5);hex(end);
     line[at]=0;
 }
-/* The objects a connection can hold (NativeAdrenoUserClient::open's capacity, a power of two): the render server's (and the kernel
- * client's) 16384, a large client's 8192, everyone else's 4096. Each object costs its connection 200 bytes of record, 32 of index
- * and 16 of CPU-view cache up front: 32 connections at 16384 would pin 128 MiB. */
-static inline size_t NativeAdrenoClientObjectsFor(bool render_server,bool large)
+/* Wide paged windows can hold as many objects as the render server. Keep the smaller table tiers for shared flat VMs and narrow windows. */
+static inline size_t NativeAdrenoClientObjectsFor(bool own,bool large,bool paged,uint64_t window_bytes)
 {
-    return render_server?16384u:large?8192u:4096u;
+    if(own || (paged && window_bytes>=(UINT64_C(4)<<30)))return NativeAdrenoClientMaxObjects;
+    return large?8192u:4096u;
 }
-/* Connection record capacity follows the role. The render server's slot zero serves the mailbox. */
+/* The render server's slot zero serves the mailbox. */
 struct NativeAdrenoClientTerms {size_t objects;bool mailbox;};
-static inline NativeAdrenoClientTerms NativeAdrenoClientTermsFor(bool kernel,bool render_server,bool large,unsigned slot)
+static inline NativeAdrenoClientTerms NativeAdrenoClientTermsFor(bool kernel,bool render_server,bool large,unsigned slot,
+    const NativeAdrenoClientWindow *windows,bool paged)
 {
-    const bool own=kernel || render_server;
-    return {NativeAdrenoClientObjectsFor(own,large),!kernel && render_server && slot==0};
+    const uint64_t bytes=!kernel && slot<NativeAdrenoMaxClients?windows[slot].bytes:0;
+    return {NativeAdrenoClientObjectsFor(kernel || render_server,large,paged,bytes),!kernel && render_server && slot==0};
 }
 /* Called under the registry lock. With zero recoveries this is the kext12 mount order:
  * wait out an active close/reset, check admission, then sweep once and refuse a pinned slot 0.
