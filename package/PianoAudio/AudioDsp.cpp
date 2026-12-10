@@ -191,7 +191,7 @@ bool gIoWarm;
 uint32_t gTickMaxUs, gSliceMaxUs;
 uint32_t gPmRequest, gPmAck, gPmSleep, gPmGeneration;
 int gPmResult, gPmFailed, gPmOwnerReady;
-int gPmNotRun;   // levels 8-10 did not run in this boot (piano_audio_levels): no plan and no DMA, so a sleep request is answered at once
+int gPmInactive; // no owner will acquire hardware again, and no DSP DMA ownership remains
 
 uint32_t gMicHalReportAt, gMicHalControls;
 
@@ -852,7 +852,7 @@ void liveRun(const PianoAudioLevelArgs *a)
     }
     gLive->ledger=static_cast<AudioLedger *>(IOMallocData(sizeof(AudioLedger)));
     if (gLive->ledger) {bzero(gLive->ledger,sizeof(AudioLedger)); registerLedger();}
-    else {piano_audio_log("sleep-contract1: ledger allocation failed; readiness gate held"); return;}
+    else piano_audio_log("sleep-contract1: no memory for the diagnostic ledger");
     if (lc.level >= 9) registerGain();
     registerFloor();
     registerSpk();
@@ -959,15 +959,14 @@ extern "C" void piano_audio_producer_trace(uint32_t frames, uint32_t late, uint6
 
 extern "C" int piano_audio_power_request(int sleep)
 {
-    // A boot whose levels 8-10 did not run has nothing to drain or to rearm: answered at once, so that its kOff neither fails
-    // (PianoAudio.cpp then cancels the suspend and asserts the readiness gate again) nor waits for an owner that never comes.
-    if (__atomic_load_n(&gPmNotRun, __ATOMIC_ACQUIRE)) return 0;
+    if (piano_audio_power_inactive()) return 0;
     if (!__atomic_load_n(&gPmOwnerReady, __ATOMIC_ACQUIRE) || __atomic_load_n(&gPmFailed, __ATOMIC_ACQUIRE)) return -1;
     __atomic_store_n(&gPmSleep,sleep?1u:0u,__ATOMIC_RELEASE);
     const uint32_t n=__atomic_add_fetch(&gPmRequest,1u,__ATOMIC_ACQ_REL);
     liveWake();
     const uint32_t start=nowMs();
     while (nowMs()-start<8000) {
+        if (piano_audio_power_inactive()) return 0;
         if (__atomic_load_n(&gPmAck,__ATOMIC_ACQUIRE)==n) return __atomic_load_n(&gPmResult,__ATOMIC_ACQUIRE);
         if (!__atomic_load_n(&gPmOwnerReady, __ATOMIC_ACQUIRE)) return -1;
         IOSleep(10);
@@ -975,6 +974,17 @@ extern "C" int piano_audio_power_request(int sleep)
     __atomic_store_n(&gPmFailed,1,__ATOMIC_RELEASE);
     liveWake();
     return -1;
+}
+
+extern "C" int piano_audio_power_inactive(void)
+{
+    return __atomic_load_n(&gPmInactive, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void piano_audio_power_finish(void)
+{
+    __atomic_store_n(&gPmInactive, 1, __ATOMIC_RELEASE);
+    piano_audio_power_release();
 }
 
 extern "C" const PianoPcmTransport *piano_pcm_dsp(void) {return gShared ? &kDsp : nullptr;}
@@ -1075,18 +1085,18 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
             liveRun(a);
         } else {
             piano_audio_log("levels 8-%u: not run: %s", a->level, !gShared ? "no dsp transport" : "levels 4, 5 and 6 must pass in the same boot");
-            // A failed or abandoned bring-up must never block system sleep: the readiness gate held since start() gets the same
-            // probe-and-release a healthy boot gets below liveRun (pad1 r5u9z, 2026-12-10 02:31: level 6 failed, this branch
-            // ran, nothing released the gate, and the root domain cancelled every sleep of the boot). The boot's sleep requests
-            // are answered at once too: with only the release, the first of them failed for want of a live owner, and PianoAudio
-            // cancelled that suspend and asserted the gate again.
-            __atomic_store_n(&gPmNotRun, 1, __ATOMIC_RELEASE);
-            piano_audio_log("sleep-contract1: levels 8-%u did not run: nothing to drain or to rearm; sleep requests acknowledged at once", a->level);
-            piano_audio_power_ready();
         }
         if (n < size) n += size_t(snprintf(summary + n, size - n, ", 8-%u %s", a->level, gSession.kept ? "ran" : "not run"));
         failed |= !gSession.kept;
     }
-    pianoaudio::boardTeardown();
+    const bool dmaUncertain = gSession.seq.mapping_uncertain ||
+        (gLive && (gLive->sleep_failed || gLive->splan.seq.mapping_uncertain || gLive->mplan.seq.mapping_uncertain));
+    pianoaudio::boardTeardown(dmaUncertain);
+    if (dmaUncertain) {
+        piano_audio_log("sleep-contract1: owner exited with uncertain DMA ownership; backing retained");
+    } else if (a->level >= 8) {
+        piano_audio_power_finish();
+        piano_audio_log("sleep-contract1: owner done; sleep requests acknowledged at once");
+    }
     return failed ? -1 : 0;
 }

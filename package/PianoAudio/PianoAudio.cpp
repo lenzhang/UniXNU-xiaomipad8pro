@@ -380,7 +380,6 @@ bool PianoAudio::start(IOService *provider)
     note("levels 8-%u: the Speaker%s on the DSP for the rest of the boot (SOUND from the speakers once levels 4-6 passed); %s", gArgs.levels.level,
          gArgs.level >= 10 ? " and the Mic" : "", piano_audio_live_prepare(gArgs.volume, gArgs.levels.micDual, gArgs.levels.micQuad) ? "no memory for the dsp transport: the devices stay silent" : "the dsp transport");
   setProperty("piano-audio", gArgs.level, 32);
-  gService = this;
   if (gArgs.sleep == 1 && gArgs.level >= 8) {
     auto *root = getPMRootDomain();
     if (root) readyGate = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOn, this,
@@ -389,13 +388,19 @@ bool PianoAudio::start(IOService *provider)
     fJoined = true;
     if (pianopower::join(this) != kIOReturnSuccess) {
       fJoined = false;
-      note("sleep-contract1: PM join failed; CPU readiness gate stays held");
+      PMstop();
+      root->releasePMAssertion(readyGate);
+      readyGate = kIOPMUndefinedDriverAssertionID;
+      note("sleep-contract1: PM join failed; refusing Audio start");
+      return false;
     }
     note("sleep-contract1: Audio sole power-tree owner, bounded drain 8s; readiness gate held");
   }
+  gService = this;
   thread_t t = nullptr;
   if (kernel_thread_start(&PianoAudio::thread, this, &t) != KERN_SUCCESS) {
     stage(-1, "no thread");
+    piano_audio_power_finish();
     return true;
   }
   thread_deallocate(t);
@@ -406,21 +411,32 @@ bool PianoAudio::start(IOService *provider)
   return true;
 }
 
+extern "C" void piano_audio_power_release(void)
+{
+  auto *driver = static_cast<PianoAudio *>(gService);
+  if (!driver || !driver->readyGate) return;
+  auto *root = IOService::getPMRootDomain();
+  if (!root || root->setPMAssertionLevel(driver->readyGate, kIOPMDriverAssertionLevelOff) != kIOReturnSuccess) {
+    note("sleep-contract1: readiness gate release failed");
+    return;
+  }
+  driver->setProperty("piano-audio-sleep-ready", true);
+}
+
 extern "C" void piano_audio_power_ready(void)
 {
   auto *driver = static_cast<PianoAudio *>(gService);
   if (!driver || !driver->readyGate || !driver->powerJoined()) return;
   const IOReturn cancel = pianopower::cancelSystemSleep("PianoAudio", "capability check outside sleep");
   if (cancel == kIOReturnNotReady) {
-    if (IOService::getPMRootDomain()->setPMAssertionLevel(driver->readyGate, kIOPMDriverAssertionLevelOff)!=kIOReturnSuccess) {note("sleep-contract1: readiness gate release failed"); return;}
-    driver->setProperty("piano-audio-sleep-ready", true);
+    piano_audio_power_release();
     note("sleep-contract1: ready; 0064 cancellation confirmed enabled");
   } else note("sleep-contract1: cancellation unavailable (%#x); CPU readiness gate held", cancel);
 }
 
 IOReturn PianoAudio::setPowerState(unsigned long state, IOService *)
 {
-  if (!fJoined) return kIOPMAckImplied;
+  if (!fJoined || piano_audio_power_inactive()) return kIOPMAckImplied;
   if (state == pianopower::kOn && !fSeenOn) {fSeenOn=true; return kIOPMAckImplied;}
   if (!fSeenOn) return kIOPMAckImplied;
   const bool sleep=state==pianopower::kOff;
@@ -433,6 +449,10 @@ IOReturn PianoAudio::setPowerState(unsigned long state, IOService *)
     return 12000000; // includes reader barrier, 8s drain and cancellation; below PM watchdog
   }
   if (readyGate) getPMRootDomain()->setPMAssertionLevel(readyGate,kIOPMDriverAssertionLevelOn);
+  if (piano_audio_power_inactive()) {
+    piano_audio_power_release();
+    return kIOPMAckImplied;
+  }
   if (state==pianopower::kOff) (void)pianopower::cancelSystemSleep("PianoAudio","no PM worker");
   note("sleep-contract1: no PM worker; readiness gate held");
   return kIOPMAckImplied;
@@ -445,8 +465,12 @@ void PianoAudio::powerThread(void *self, wait_result_t)
   if (piano_audio_power_request(sleep)) {
     getPMRootDomain()->setPMAssertionLevel(d->readyGate,kIOPMDriverAssertionLevelOn);
     d->setProperty("piano-audio-sleep-ready",false);
-    const IOReturn cancel=sleep ? pianopower::cancelSystemSleep("PianoAudio","unsafe or timed-out Audio drain; DMA retained") : kIOReturnNotReady;
-    note("sleep-contract1: %s FAILED; cancel %#x; readiness gate held, no forced unmap or rearm",sleep?"off":"on",cancel);
+    if (piano_audio_power_inactive()) {
+      piano_audio_power_release();
+    } else {
+      const IOReturn cancel=sleep ? pianopower::cancelSystemSleep("PianoAudio","unsafe or timed-out Audio drain; DMA retained") : kIOReturnNotReady;
+      note("sleep-contract1: %s FAILED; cancel %#x; readiness gate held, no forced unmap or rearm",sleep?"off":"on",cancel);
+    }
   }
   d->acknowledgeSetPowerState();
 }

@@ -34,7 +34,7 @@ uint32_t boardMicGainRequest();
 void boardMicGainState(char *line, size_t size);
 // After the session finished: the bus pins back as found, the DMA slice zeroed and unmapped, every mapping released. The reset lines
 // stay driven low (the amplifiers in hardware shutdown) and the SMMU entries stay (bypass: harmless).
-void boardTeardown();
+void boardTeardown(bool dmaUncertain);
 // One line for ioreg: the bus, the preset, the SMMU, the slice.
 void boardSummary(char *line, size_t size);
 

@@ -6,7 +6,10 @@ extern "C" {
 #endif
 /* Called only by the PM worker. Hardware work stays on the live owner. */
 int piano_audio_power_request(int sleep);
+int piano_audio_power_inactive(void);
+void piano_audio_power_finish(void);
 void piano_audio_power_ready(void);
+void piano_audio_power_release(void);
 /* Park/reanchor existing HAL readers without changing client running intent,
  * UIDs, controls, mappings or services. Bounded and safe with StopIO/StartIO. */
 int piano_audio_devices_power(int sleep);

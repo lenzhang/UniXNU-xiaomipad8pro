@@ -913,58 +913,47 @@ static int inBlock(const char *from, const char *to, const char *text)
 
 static void testSleepGateAfterFailedLevels(void)
 {
-    // the boots of level 8 or up whose session keeps nothing (testKeep's cases): level 5 failed, no DSP link, the guard off
-    struct Scenario sc = {6, 1, AudioPortsUbuntu, 0, 1, 1, 1000, 60000, 0};
-    g_trip_ms = 0;
-    unsigned notKept = !run(&sc, keep_missing)->kept;
-    sc.dsp = 0;
-    notKept += !run(&sc, keep)->kept;
-    sc = (struct Scenario){6, 1, AudioPortsUbuntu, 0, 1, 1, 1000, 60000, link_in_silence};
-    notKept += !run(&sc, keep)->kept;
-    CHECK(notKept == 3);
-    // piano_audio_levels: "if (gSession.kept) { ... liveRun(a); } else { ... }", and liveRun releases the gate where it ends
-    const char *text = glue("../AudioDsp.cpp");
-    const char *levels = strstr(text, "int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)");
+    struct Scenario sc = {6, 1, AudioPortsUbuntu, 0, 1, 1, 1000, 60000, amp_trouble};
+    trouble_reset();
+    g_nack_slot = 2; g_nack_count = 12; g_into = 300;
+    const AudioSession *session = run(&sc, keep);
+    CHECK(session->result[6] == AudioLevelFailed && !session->kept && !session->seq.mapping_uncertain);
+    CHECK(logged("STOPPED: amplifier status"));
+    sc.hook = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        g_fail = i ? "START 0x4001" : "OPEN 0x4001";
+        g_status = 1; g_drop = 0;
+        session = run(&sc, arm_failure);
+        CHECK(session->result[6] == AudioLevelFailed && !session->kept && !session->seq.mapping_uncertain);
+    }
+    g_fail = 0;
+
+    // Both the session refusal and a live-initialization failure reach the common release after board cleanup.
+    const char *dsp = glue("../AudioDsp.cpp");
+    const char *levels = strstr(dsp, "int piano_audio_levels(");
     CHECK(levels);
-    const char *end = blockEnd(strchr(levels, '{'));
-    const char *kept = strstr(levels, "if (gSession.kept) {");
-    CHECK(kept && kept < end);
-    const char *keptEnd = blockEnd(kept);
-    CHECK(inBlock(kept, keptEnd, "liveRun(a);"));
-    const char *live = strstr(text, "void liveRun(const PianoAudioLevelArgs *a)");
-    CHECK(live && inBlock(live, blockEnd(strchr(live, '{')), "piano_audio_power_ready();"));
-    // the other branch: the "not run" line, then the same release
-    const char *elseAt = keptEnd + strspn(keptEnd, " \t\r\n");
-    CHECK(!strncmp(elseAt, "else", 4));
-    const char *notRun = strchr(elseAt, '{'), *notRunEnd = blockEnd(notRun);
-    CHECK(notRunEnd <= end && !inBlock(notRun, notRunEnd, "liveRun("));
-    CHECK(inBlock(notRun, notRunEnd, "not run"));
-    // the gate, as the pad reads it in pmset -g assertions: held since start(), released only where that function is called
-    const int released = inBlock(notRun, notRunEnd, "piano_audio_power_ready();");
-    if (!released)
-        fprintf(stderr, "levels 8-N: not run, and for the rest of the boot every sleep is cancelled: the branch that logs it never calls "
-                        "piano_audio_power_ready()\n");
-    CHECK(released);
-    // A sleep of that boot must not be cancelled either. PianoAudio.cpp's powerThread runs piano_audio_power_request() at the
-    // driver's kOff and, when it fails, re-asserts the gate and cancels the suspend; the request failed whenever no live owner is
-    // ready (gPmOwnerReady: liveRun's alone), which is every not-run boot. So the branch marks the boot and the request answers
-    // at once for it, before the owner is asked for.
-    const char *power = strstr(text, "extern \"C\" int piano_audio_power_request(int sleep)");
-    CHECK(power);
-    const char *powerEnd = blockEnd(strchr(power, '{'));
-    const char *marked = strstr(power, "gPmNotRun"), *owner = strstr(power, "gPmOwnerReady");
-    const int answered = inBlock(notRun, notRunEnd, "__atomic_store_n(&gPmNotRun, 1, __ATOMIC_RELEASE);") && marked && owner &&
-                         marked < owner && owner < powerEnd && inBlock(marked, owner, "return 0");
-    if (!answered)
-        fprintf(stderr, "the first sleep of a not-run boot is cancelled by its own kOff: no live owner answers the request, the gate "
-                        "is asserted again and the suspend cancelled\n");
-    CHECK(answered);
-    // and the release is the one a healthy boot gets: the assertion off, the registry's "piano-audio-sleep-ready", the ready note
-    const char *ready = strstr(glue("../PianoAudio.cpp"), "void piano_audio_power_ready(void)");
-    CHECK(ready);
-    const char *readyEnd = blockEnd(strchr(ready, '{'));
-    CHECK(inBlock(ready, readyEnd, "kIOPMDriverAssertionLevelOff") && inBlock(ready, readyEnd, "piano-audio-sleep-ready") &&
-          inBlock(ready, readyEnd, "sleep-contract1: ready"));
+    const char *levelsEnd = blockEnd(strchr(levels, '{'));
+    const char *runLive = strstr(levels, "liveRun(a);");
+    const char *cleanup = strstr(levels, "pianoaudio::boardTeardown(");
+    CHECK(runLive && cleanup && runLive < cleanup && inBlock(cleanup, levelsEnd, "piano_audio_power_finish();"));
+    const char *finish = strstr(dsp, "void piano_audio_power_finish(void)");
+    CHECK(finish);
+    const char *finishEnd = blockEnd(strchr(finish, '{'));
+    CHECK(inBlock(finish, finishEnd, "__atomic_store_n(&gPmInactive, 1, __ATOMIC_RELEASE);"));
+    CHECK(inBlock(finish, finishEnd, "piano_audio_power_release();"));
+    const char *request = strstr(dsp, "int piano_audio_power_request(int sleep)");
+    CHECK(request && inBlock(request, blockEnd(strchr(request, '{')), "if (piano_audio_power_inactive()) return 0;"));
+
+    const char *service = glue("../PianoAudio.cpp");
+    const char *start = strstr(service, "bool PianoAudio::start(");
+    CHECK(start);
+    const char *noThread = strstr(start, "if (kernel_thread_start(&PianoAudio::thread");
+    CHECK(noThread && inBlock(noThread, blockEnd(strchr(noThread, '{')), "piano_audio_power_finish();"));
+    const char *join = strstr(start, "if (pianopower::join(this) != kIOReturnSuccess)");
+    CHECK(join && inBlock(join, blockEnd(strchr(join, '{')), "root->releasePMAssertion(readyGate);"));
+    const char *release = strstr(service, "void piano_audio_power_release(void)");
+    CHECK(release && inBlock(release, blockEnd(strchr(release, '{')), "kIOPMDriverAssertionLevelOff"));
+
 }
 
 int main(void)

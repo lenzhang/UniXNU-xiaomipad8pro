@@ -917,7 +917,7 @@ int boardSetMicQuad(int on)
   return 0;
 }
 
-void boardTeardown()
+void boardTeardown(bool dmaUncertain)
 {
   // The VA macro and the LPI pins are not touched here: the live paths turned the DMIC path off while the votes held; if they ended
   // with the DSP gone (its votes, which clock both blocks, with it), an access could stall the bus.
@@ -926,7 +926,7 @@ void boardTeardown()
   gMicPath = AUDIO_MIC_PATH_INIT;   // a capture that never stopped leaves nothing latched behind
   if (gBus.muxed) restoreBus();
   if (gTdmOn) tdmPins(nullptr, 0);
-  if (gDma.va) {
+  if (gDma.va && !dmaUncertain) {
     volatile uint64_t *z = reinterpret_cast<volatile uint64_t *>(gDma.va);
     for (uint32_t i = 0; i < AUDIO_DMA_BYTES / 8; ++i) z[i] = 0;
     dsb();

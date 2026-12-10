@@ -710,7 +710,8 @@ static void go_off(AudioSession *s, uint32_t now)
     LOG(s, "dsp: guard OFF: %s: no DSP command goes out any more in this boot; the amplifiers muted, powered down and held in reset",
         adg_reason(s->guard ? s->guard->reason : AdgReasonOwner));
     if (s->amps.io.bus && (s->amps.present || s->amps.released)) audio_amps_hold(&s->amps);
-    if (s->in_flight && s->seq.pending_opcode == AR_OP_MEM_MAP) s->seq.mapping_uncertain = 1;
+    if (s->seq_active && (s->seq.handle || (s->in_flight && s->seq.pending_opcode == AR_OP_MEM_MAP)))
+        s->seq.mapping_uncertain = 1;
     if (s->smmu_done && !s->seq.mapping_uncertain) dma_zero(s, 0, AUDIO_DMA_BYTES);
     if (s->seq_active) {
         ar_seq_abort(&s->seq, ArSeqErrDspDown, 1);
@@ -812,6 +813,8 @@ void audio_session_abort(AudioSession *s, int hard, uint32_t now_ms)
     if (s->finished) return;
     LOG(s, "stopped by the owner%s: the amplifiers muted and powered down, the plan undone", hard ? " (without DSP commands)" : "");
     if (s->amps.io.bus && s->amps.present) (void)audio_amps_off(&s->amps);
+    if (hard && s->seq_active && (s->seq.handle || (s->in_flight && s->seq.pending_opcode == AR_OP_MEM_MAP)))
+        s->seq.mapping_uncertain = 1;
     if (s->smmu_done && !s->seq.mapping_uncertain && !(s->in_flight && s->seq.pending_opcode == AR_OP_MEM_MAP))
         dma_zero(s, 0, AUDIO_DMA_BYTES);
     const unsigned level = level_of(s->phase);

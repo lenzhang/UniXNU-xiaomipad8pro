@@ -2741,18 +2741,18 @@ void audio_live_sleep(AudioLive *l, uint32_t generation)
 
 int audio_live_parked(AudioLive *l)
 {
-    if (!l->sleeping || l->sleep_failed || l->finished || l->off || l->spk_state==LiveOff || l->mic_state==LiveOff ||
-        l->splan.seq.undo_errors || l->mplan.seq.undo_errors || l->hold_failed == 2) return -1;
+    if (!l->sleeping || l->sleep_failed || l->finished || l->off || l->splan.seq.mapping_uncertain ||
+        l->mplan.seq.mapping_uncertain || l->splan.seq.undo_errors || l->mplan.seq.undo_errors || l->hold_failed == 2) return -1;
     if (l->parked) return 1;
     /* A prior quiet-stop may have already ACKed STOP/UNMAP. Its old pump
      * bookkeeping is no longer ownership; never clear an active plan. */
-    if (l->spk_state==LiveDown && !l->splan.active && (l->splan.seq.state==ArSeqDown || l->splan.seq.state==ArSeqFailed) && !l->splan.in_flight && !l->splan.unsent) {
+    if (path_idle(l->spk_state) && !l->splan.active && plan_settled(&l->splan) && l->splan.seq.state != ArSeqUp) {
         l->stream_unsent=0; l->pump.in_flight=0;
     }
-    if (l->mic_state==LiveDown && !l->mplan.active && (l->mplan.seq.state==ArSeqDown || l->mplan.seq.state==ArSeqFailed) && !l->mplan.in_flight && !l->mplan.unsent) {
+    if (path_idle(l->mic_state) && !l->mplan.active && plan_settled(&l->mplan) && l->mplan.seq.state != ArSeqUp) {
         l->cap_unsent=0; l->cap.in_flight=0;
     }
-    if (l->spk_state!=LiveDown || l->mic_state!=LiveDown || l->splan.in_flight || l->mplan.in_flight || plan_busy(&l->xplan) ||
+    if (!path_idle(l->spk_state) || !path_idle(l->mic_state) || l->splan.in_flight || l->mplan.in_flight || plan_busy(&l->xplan) ||
         l->splan.unsent || l->mplan.unsent || l->stream_unsent || l->cap_unsent || l->pump.in_flight || l->cap.in_flight ||
         l->hold_mask || plan_busy(&l->hplan) || l->amp_transition.phase) return 0;
     /* Graph stops, UNMAPs, and plan-owned TDM/VA releases have all ACKed.
