@@ -843,8 +843,10 @@ The 27.3 PV codec and decompression duct do not synthesize a callback for that c
 then waits for the outstanding frame. The valid AU has not been submitted. V5c completes rejected tokens through the same
 worker-owned Demt/ack path, independently of the single accepted AU. An empty finish remains nonterminal because public
 WaitForAsynchronousFrames calls FinishDelayedFrames even after a rejection. Bounded rejection backpressure fails the transport,
-whose guest error path emits its original frame. Every shared-send event and outbound queue decision is logged. No firmware,
-pixel format, capability or native decode sequence changes; the same qualification tool and acceptance criteria remain.
+whose guest error path emits its original frame. Every shared-send event and outbound queue decision is logged, but a refused
+message keeps only its first full line per pid and then one summary line per 60 s carrying the pid and the refusals since the
+previous line (the same leading words, so a grep still finds the family): a parked wallpaper that keeps asking cannot storm the log.
+No firmware, pixel format, capability or native decode sequence changes; the same qualification tool and acceptance criteria remain.
 
 `piano-video=6 piano-video-vt=1` publishes version6 avc1 only, with the explicit qualification name
 `PianoVideo native AVC V5a qualification`. Apple's built-in ParavirtualizedVideoDecoder opens our type0 Apple-named
