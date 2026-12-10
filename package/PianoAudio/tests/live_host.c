@@ -86,8 +86,10 @@ struct World {
     int32_t mip_preg, preg_last;
     uint32_t vbat_uv;
     unsigned stream_dones;
-    uint8_t slot_copy[AUDIO_SPK_SLOTS][AUDIO_SPK_PERIOD_BYTES];
-    int slot_busy[AUDIO_SPK_SLOTS];
+    uint8_t slot_copy[AUDIO_LPI_SPK_SLOTS][AUDIO_SPK_PERIOD_BYTES];
+    int slot_busy[AUDIO_LPI_SPK_SLOTS];
+    uint32_t slot_offset[AUDIO_LPI_SPK_SLOTS];
+    unsigned max_depth, max_owner_delay, long_waits;
     int capture_short;
     uint64_t cap_bytes;
     uint64_t cap_k;                   // the capture signal's sample counter
@@ -128,13 +130,13 @@ struct World {
 static struct World w;
 static int16_t hal_ring[PIANO_AUDIO_RING_FRAMES * 2u];
 static AudioLiveShared sh;
-static int16_t g_out_ring[AUDIO_LIVE_RING * 2], g_in_ring[AUDIO_LIVE_MIC_RING * AUDIO_LIVE_MIC_MAX_CHANNELS];
+static int16_t g_out_ring[AUDIO_LPI_RING * 2], g_in_ring[AUDIO_LIVE_MIC_RING * AUDIO_LIVE_MIC_MAX_CHANNELS];
 static AudioSession session;
 static AudioLive live;
 static AudioLedger live_ledger;
 static AudioDspGuard guard;
 static uint8_t preset[4096];
-static uint8_t g_dma[AUDIO_DMA_BYTES];   // the audio slice the kernel maps
+static uint8_t g_dma[AUDIO_DMA_LPI_BYTES];
 static unsigned preset_bytes;
 static uint32_t g_t0;                // the live paths' start (ms)
 static double g_ppm;                 // the next run's device clock against the DSP's
@@ -412,13 +414,18 @@ static void dsp_write(const GprPacket *p)
     if (!w.str_started || !w.dev_started || !speaker_clock()) violate("a WRITE without the running graphs");
     const uint64_t address = le32(d) | (uint64_t)le32(d + 4) << 32;
     const uint64_t offset = (address & 0xffffffffu) - DMA_PHYS;
-    const unsigned slot = (unsigned)(offset / AUDIO_SPK_PERIOD_BYTES);
-    if (address >> 32 != 1 || offset % AUDIO_SPK_PERIOD_BYTES || slot >= AUDIO_SPK_SLOTS || le32(d + 8) != H_SPK || le32(d + 12) != AUDIO_SPK_PERIOD_BYTES) {
+    const int lpi = offset >= AUDIO_DMA_LPI_SPEAKER;
+    const uint64_t relative = offset - (lpi ? AUDIO_DMA_LPI_SPEAKER : AUDIO_DMA_SPEAKER);
+    const unsigned slot = (unsigned)(relative / AUDIO_SPK_PERIOD_BYTES);
+    if (address >> 32 != 1 || relative % AUDIO_SPK_PERIOD_BYTES || relative >=
+        (lpi ? AUDIO_LPI_SPK_SLOTS : AUDIO_SPK_SLOTS) * AUDIO_SPK_PERIOD_BYTES ||
+        le32(d + 8) != H_SPK || le32(d + 12) != AUDIO_SPK_PERIOD_BYTES) {
         violate("a WRITE of another buffer");
         return;
     }
     if (w.slot_busy[slot]) violate("a WRITE of a slot the DSP still has");
     w.slot_busy[slot] = 1;
+    w.slot_offset[slot] = (uint32_t)offset;
     memcpy(w.slot_copy[slot], g_dma + offset, AUDIO_SPK_PERIOD_BYTES);
     if (fixture_write) fixture_write();
     const int k = (int)w.writes;
@@ -426,7 +433,7 @@ static void dsp_write(const GprPacket *p)
     GprPacket r = {.dst_domain = GPR_DOMAIN_APPS, .src_domain = GPR_DOMAIN_ADSP, .src_port = p->dst_port, .dst_port = p->src_port,
                    .token = p->token, .opcode = AR_OP_WRITE_DONE};
     const uint32_t words[4] = {le32(d), le32(d + 4), le32(d + 8), k == w.write_error_at ? 5u : 0u};
-    if (g_status_read_us && live.unmuted && w.out_running && w.play_until_us < w.now_us) ++w.queue_gaps;
+    if ((g_status_read_us || lpi) && live.unmuted && w.out_running && w.play_until_us < w.now_us) ++w.queue_gaps;
     uint64_t at = w.play_until_us > w.now_us ? w.play_until_us : w.now_us;
     at += dsp_period_us();
     w.play_until_us = at;
@@ -440,7 +447,7 @@ static void play_slot(unsigned slot, uint64_t due_us)
     w.slot_busy[slot] = 0;
     const int16_t *pcm = (const int16_t *)(const void *)w.slot_copy[slot];
     // a slot the kernel changed while the DSP had it, but for zeros (a stop for trouble zeroes the buffer at once)
-    const uint8_t *now = g_dma + slot * AUDIO_SPK_PERIOD_BYTES;
+    const uint8_t *now = g_dma + w.slot_offset[slot];
     if (memcmp(w.slot_copy[slot], now, AUDIO_SPK_PERIOD_BYTES)) {
         int zeros = 1;
         for (unsigned i = 0; i < AUDIO_SPK_PERIOD_BYTES; ++i) zeros &= !now[i];
@@ -693,7 +700,19 @@ static int dsp_send(void *ctx, const uint8_t *b, uint32_t n)
         }
         if (!strcmp(line, "STOP 0x4001") || !strcmp(line, "STOP 0x4005")) {
             if (any_powered()) violate("a speaker graph stopped with an amplifier powered up");
-            if (line[10] == '1') w.str_started = 0; else w.dev_started = 0;
+            if (line[10] == '1') {
+                w.str_started = 0;
+                if (live.spk_dma_offset == AUDIO_DMA_LPI_SPEAKER) {
+                    // STOP returns ownership of remaining buffers. Deliver their old tokens without playing the PCM.
+                    for (unsigned i = 0; i < w.nq; ++i) {
+                        if (w.q[i].read_slot > -2) continue;
+                        w.slot_busy[-2 - w.q[i].read_slot] = 0;
+                        w.q[i].read_slot = -1;
+                        w.q[i].due_us = w.now_us + 2000;
+                    }
+                    w.play_until_us = w.now_us;
+                }
+            } else w.dev_started = 0;
         }
         if (!strcmp(line, "PREPARE 0x4008")) w.mic_prepared = 1;
         if (!strcmp(line, "PREPARE 0x4003")) w.cap_prepared = 1;
@@ -712,7 +731,9 @@ static int dsp_send(void *ctx, const uint8_t *b, uint32_t n)
         r.opcode = AR_OP_MEM_MAP_DONE;
         // three maps from DMA_PHYS exist: the speaker periods (0x8000), the protection region (0x10000) — both H_SPK — and
         // mic-ns1's slice map of the whole mapped slice (AUDIO_DMA_BYTES): H_MIC (payload: address lo/hi, then the bytes)
-        const uint32_t h = le32(p.payload + 8) == (uint32_t)DMA_PHYS && le32(p.payload + 16) != AUDIO_DMA_BYTES ? H_SPK : H_MIC;
+        const uint32_t at = le32(p.payload + 8);
+        const uint32_t h = (at == (uint32_t)DMA_PHYS && le32(p.payload + 16) != AUDIO_DMA_BYTES) ||
+            at == (uint32_t)DMA_PHYS + AUDIO_DMA_LPI_SPEAKER ? H_SPK : H_MIC;
         if (h == H_SPK) w.map_spk++; else w.map_mic++;
         queue(due, &r, &h, 1)->plan = 1;
         return 0;
@@ -1001,6 +1022,7 @@ static void run(const struct Scenario *sc)
     }
     if (g_setup) g_setup(&lc);
     audio_live_shared_init(&sh, g_out_ring, g_in_ring, AUDIO_Q15_ONE);
+    if (lc.lpi_playback) CHECK(audio_ring_init(&sh.out, g_out_ring, AUDIO_LPI_RING, 2) == 0);
     CHECK(sh.mic_dual == 1);   /* mic-array1: the governed default (the Ubuntu endfire pair) is on from the shared state's init */
     CHECK(audio_live_mic_dual_select(&sh, g_dual_default ? 1 : 0) == 0);   /* the scenario's mode: 1 the pair, 0 the mono rollback */
     CHECK(audio_live_init(&live, &lc, &session, &sh) == 0);
@@ -1025,9 +1047,16 @@ static void run(const struct Scenario *sc)
             if (fixture_worker_poll) deliver(1);
             const unsigned reads = g_loaded_reads;
             const uint32_t d = audio_live_tick(&live, &w.o, now_ms());
+            if (lc.lpi_playback && live.unmuted) {
+                const unsigned depth = live.pump.in_flight - (unsigned)live.stream_unsent;
+                if (depth > w.max_depth) w.max_depth = depth;
+                if (d > w.max_owner_delay) w.max_owner_delay = d;
+                w.long_waits += d >= 100;
+                if (live.mic_state == LiveRunning) CHECK(d <= 5);
+            }
             if (g_loaded_reads - reads > w.max_monitor_reads) w.max_monitor_reads = g_loaded_reads - reads;
             const int amp_work = amp_pending || live.splan.seq.local_pending || live.amp_transition.phase;
-            const uint64_t from = fixture_worker_poll && amp_work ? loop_start : w.now_us;
+            const uint64_t from = (fixture_worker_poll && amp_work) || lc.lpi_playback ? loop_start : w.now_us;
             next = from + (d ? d : 1) * 1000u;
         }
         w.now_us += fixture_worker_poll && w.now_us < next && next - w.now_us < 500 ? next - w.now_us : 500;
@@ -3848,6 +3877,61 @@ static void testOwnerSleepCadence(void)
     CHECK(piano_audio_owner_delay(0, 1, 0, 1) == 0);     /* owner exiting */
 }
 
+static void lpi_config(AudioLiveConfig *c) {c->lpi_playback = 1;}
+static unsigned lpi_boundary, lpi_test_ms;
+static void lpi_engine(uint32_t t)
+{
+    if (t == lpi_test_ms) return;
+    lpi_test_ms = t;
+    w.sound_on = 1;
+    w.amplitude = 16000;
+    if (t == 100) device(1, 0);
+    if (t == 2500) {
+        CHECK(live.unmuted && live.pump.in_flight > AUDIO_LIVE_DEPTH);
+        audio_live_control(&sh, 50, -1);
+        w.wake = 1;
+    }
+    if (t == 3300) {CHECK(live.unmuted && live.gain_now == audio_volume_q15(50)); device(1, 1);}
+    if (t == 4100) {CHECK(live.mic_state == LiveRunning); device(1, 0);}
+    if (t == 4700) {
+        CHECK(live.unmuted && live.pump.in_flight > AUDIO_LIVE_DEPTH);
+        audio_live_control(&sh, -1, 1);
+        w.wake = 1;
+    }
+    if (t == 4701) CHECK(!live.unmuted && live.spk_state == LiveStopping);
+    if (t == 5000) {
+        CHECK(live.spk_state == LiveDown && !w.map_spk && !any_powered());
+        audio_live_control(&sh, -1, 0);
+        w.wake = 1;
+    }
+    if (t == 6600) {CHECK(live.unmuted); device(0, 0); lpi_boundary = w.nperiods;}
+    if (t == 6601) CHECK(!live.unmuted && live.spk_state == LiveStopping);
+    if (t == 6950) {
+        CHECK(lpi_boundary && live.spk_state == LiveDown && !w.map_spk && !any_powered());
+        CHECK(w.nperiods - lpi_boundary <= 1);
+    }
+}
+
+static void testLpiPlayback(void)
+{
+    const struct Scenario sc = {10, 160, 20, 3000, 7000, AudioPortsUbuntu, 0, lpi_engine};
+    g_setup = lpi_config;
+    fixture_worker_poll = 1;
+    g_queue_full = 11;
+    lpi_boundary = 0;
+    lpi_test_ms = UINT32_MAX;
+    run(&sc);
+    CHECK(!w.violations && live.spk_starts == 2 && live.mic_starts == 1);
+    CHECK(w.max_depth >= 50 && w.max_depth <= AUDIO_LPI_SPK_DEPTH);
+    CHECK(w.max_owner_delay >= 200 && w.max_owner_delay <= AUDIO_LPI_BURST_MS - AUDIO_LPI_MARGIN_MS);
+    CHECK(w.long_waits >= 6 && !live.underruns && !w.queue_gaps && live.queue_full);
+    printf("LPI: %u pending writes, %u ms longest owner wait, %u waits >=100 ms, %u underruns, %u DSP gaps\n",
+           w.max_depth, w.max_owner_delay, w.long_waits, live.underruns, w.queue_gaps);
+    g_setup = 0;
+    fixture_worker_poll = 0;
+    g_queue_full = 0;
+}
+
 static void testWarmCaptureBoundary(void)
 {
     AudioLiveShared shared;
@@ -3911,6 +3995,7 @@ int main(void)
     testWarmCaptureBoundary();
     testMicOnlySleepAndStartCancellation();
     testOwnerSleepCadence();
+    testLpiPlayback();
     testRetiredCaptureCompletion();
     testPdrDuringDuplex();
     testLoadedMonitor();

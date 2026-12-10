@@ -17,6 +17,7 @@ struct BoardArgs {
   int micRoute;        // level 10: initial signed capture route
   uint32_t micGain;     // level 10: the VA decimators' gain (AudioVa.h: 0..124, 84 = 0 dB; 0 means the default 124)
   uint32_t micQuad;     // level 10: mic-quad1's initial flag (piano-audio-mic-quad, default 0 = the VA path)
+  bool lpiPlayback;
 };
 
 // Fills the hardware half of ops (what the level needs; the rest stays null and the session reports it).

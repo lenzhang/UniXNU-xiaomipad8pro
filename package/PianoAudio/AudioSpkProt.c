@@ -685,10 +685,16 @@ static const SpkParam *entry(const SpkPlan *p, int g, unsigned i) {return g == 3
 
 int spk_plan_init(SpkPlan *p, const SpkProt *prot, uint8_t *area, uint32_t area_bytes, const char **why)
 {
+    return spk_plan_init_at(p, prot, area, area_bytes, AUDIO_DMA_PARAM, why);
+}
+
+int spk_plan_init_at(SpkPlan *p, const SpkProt *prot, uint8_t *area, uint32_t area_bytes, uint32_t offset, const char **why)
+{
     p->prot = prot;
     p->skipped = 0;
-    p->region_bytes = AUDIO_DMA_PARAM + AUDIO_DMA_PARAM_BYTES;
-    p->param_offset = AUDIO_DMA_PARAM;
+    if (offset % 4096u || offset > UINT32_MAX - AUDIO_DMA_PARAM_BYTES) return fail(why, "invalid parameter placement");
+    p->region_bytes = offset + AUDIO_DMA_PARAM_BYTES;
+    p->param_offset = offset;
     p->chunks = p->vi_chunks = p->oob_chunks = p->mip_chunks = p->count = 0;
     p->mip_open = p->mip_open_bytes = 0;
     uint64_t address;

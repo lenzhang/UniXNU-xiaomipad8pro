@@ -77,6 +77,12 @@ extern "C" {
 #define AUDIO_LIVE_IDLE_TICK_MS 2000u    /* the tick with both paths down (the transport wakes the owner sooner) */
 /* The latency the transport adds, for the devices' registry (AudioPcm.h output_latency/input_latency). */
 #define AUDIO_LIVE_OUTPUT_LATENCY (AUDIO_LIVE_DEPTH * AUDIO_PERIOD_FRAMES + AUDIO_LIVE_TARGET)
+#define AUDIO_LPI_RING 32768u
+#define AUDIO_LPI_OUTPUT_LATENCY (AUDIO_LPI_SPK_DEPTH * AUDIO_PERIOD_FRAMES + AUDIO_LIVE_TARGET)
+#define AUDIO_LPI_RING_BYTES (AUDIO_LPI_RING * 2u * 2u)
+#define AUDIO_LPI_PERIOD_MS 10u
+#define AUDIO_LPI_MARGIN_MS 200u         /* 16 transport-queued periods plus 40 ms refill reserve */
+#define AUDIO_LPI_BURST_MS (AUDIO_LPI_SPK_DEPTH * AUDIO_LPI_PERIOD_MS)
 #define AUDIO_LIVE_START_FRAMES AUDIO_LIVE_OUTPUT_LATENCY /* four-slot burst plus the 960-frame reserve */
 #define AUDIO_LIVE_INPUT_LATENCY (AUDIO_PERIOD_FRAMES + AUDIO_LIVE_MIC_TARGET)
 #define AUDIO_LIVE_MIC_MAX_CHANNELS 4u   /* the widest capture the ring and the HAL delivery carry (mic-quad1) */
@@ -244,6 +250,7 @@ typedef struct {
     AudioLiveSpk *spk_state;             /* its state, the owner's (zeroed, kept for the boot); null: passthrough only */
     int duplex_hold;                     /* piano-audio-duplex-hold: audio_live_hold_select's mask from the first start (0 off) */
     int async_amps;                      /* piano-audio-async-amps=1: step live amp power transitions */
+    int lpi_playback;                    /* piano-audio-lpi=1: use the deeper speaker region */
     int age_old;                         /* piano-audio-age=0: the old unsigned sound-age test (A/B control); default the signed one */
     int miplay;                          /* piano-audio-miplay: audio_live_miplay_select's request from the first start (0 off) */
     int spk_probe;                       /* piano-audio-spk-probe=1: audio_live_spk_probe's requests are taken (0: ignored) */
@@ -313,7 +320,9 @@ typedef struct {
     uint32_t prime_left;                 /* exclude the first four PCM periods from drift calibration */
     unsigned amp_bad, late_stops;
     uint32_t late_clean_periods;          /* consecutive audible periods returned on time, capped at recovery */
-    uint32_t late_clean_slots;            /* outstanding writes eligible for the recovery count */
+    uint64_t late_clean_slots;            /* outstanding writes eligible for the recovery count */
+    uint32_t spk_dma_offset, lpi_drain, lpi_interrupts;
+    int lpi_refilling;
     uint32_t late_recovery_interrupts;    /* last observed playback_interrupts */
     int late_recovery_poll;              /* this amp sweep started with enough clean playback */
     uint32_t stream_at, next_status, quiet_at, stream_len, mute_after;

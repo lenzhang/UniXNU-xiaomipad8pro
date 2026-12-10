@@ -47,11 +47,25 @@ extern "C" {
 /* mic-ns1 (AudioMicNs.h): its out-of-band payloads (the device-pp GRAPH_OPEN, the Endfire model parameters too big for a packet) in
  * their own 32 KiB at +96 KiB, after the capture periods (they end at +80 KiB, so nothing between). Speaker protection and the
  * device-pp stage their payloads before their plans' first command names them: two disjoint areas, so a speaker start and a Mic
- * start in the same tick can never overwrite the other's pending payload. The capture plan maps [+0, +128 KiB) as one region.
+ * start in the same tick can never overwrite the other's pending payload. The device-pp capture plan maps only the capture half
+ * [+64 KiB, +128 KiB) as one region, never the speaker half [+0, +64 KiB): the ADSP refuses a MEM_MAP that overlaps a live map
+ * (status 0x1), so the two directions' maps stay disjoint whichever starts first (2026-12-13).
  * mic-quad1 widens the capture periods to 3840 B (8 slots = 24 KiB, ending at +88 KiB): still below the device-pp area. */
 #define AUDIO_DMA_MIC_NS_PARAM 0x18000u
 #define AUDIO_DMA_MIC_NS_PARAM_BYTES 0x08000u
+/* Stage 1 maps a separate playback region when enabled. The capture and diagnostic maps keep their legacy extents. */
+#define AUDIO_LPI_SPK_SLOTS 56u
+#define AUDIO_LPI_SPK_DEPTH 52u
+#define AUDIO_DMA_LPI_SPEAKER AUDIO_DMA_BYTES
+#define AUDIO_LPI_PARAM_OFFSET ((AUDIO_LPI_SPK_SLOTS * AUDIO_SPK_PERIOD_BYTES + 4095u) & ~4095u)
+#define AUDIO_DMA_LPI_BYTES (AUDIO_DMA_LPI_SPEAKER + AUDIO_LPI_PARAM_OFFSET + AUDIO_DMA_PARAM_BYTES)
 #ifndef __cplusplus
+/* The speaker half (its periods and the protection's parameter area, mapped by the speaker plans) ends where the capture half
+ * (mapped by the Mic plans) begins: the two directions' maps never overlap. */
+_Static_assert(AUDIO_DMA_SPEAKER + AUDIO_SPK_SLOTS * AUDIO_SPK_PERIOD_BYTES <= AUDIO_DMA_PARAM &&
+               AUDIO_DMA_PARAM + AUDIO_DMA_PARAM_BYTES <= AUDIO_DMA_MIC, "the speaker half ends below the capture half");
+_Static_assert(AUDIO_DMA_MIC % 4096u == 0 && AUDIO_DMA_MIC_NS_PARAM >= AUDIO_DMA_MIC &&
+               AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES <= AUDIO_DMA_BYTES, "the capture half holds the mic-ns area");
 /* Both period widths keep the capture region disjoint from the mic-ns staging area, statically. */
 _Static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES <= AUDIO_DMA_MIC_NS_PARAM,
                "the two-channel capture periods end below the mic-ns parameter area");
@@ -62,6 +76,10 @@ _Static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES <= AUDIO
 _Static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES_QUAD <= AUDIO_DMA_BYTES,
                "the quad capture periods stay inside the mapped slice");
 #else
+static_assert(AUDIO_DMA_SPEAKER + AUDIO_SPK_SLOTS * AUDIO_SPK_PERIOD_BYTES <= AUDIO_DMA_PARAM &&
+              AUDIO_DMA_PARAM + AUDIO_DMA_PARAM_BYTES <= AUDIO_DMA_MIC, "the speaker half ends below the capture half");
+static_assert(AUDIO_DMA_MIC % 4096u == 0 && AUDIO_DMA_MIC_NS_PARAM >= AUDIO_DMA_MIC &&
+              AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES <= AUDIO_DMA_BYTES, "the capture half holds the mic-ns area");
 static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES <= AUDIO_DMA_MIC_NS_PARAM,
               "the two-channel capture periods end below the mic-ns parameter area");
 static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES_QUAD <= AUDIO_DMA_MIC_NS_PARAM,
@@ -78,7 +96,7 @@ static_assert(AUDIO_DMA_MIC + AUDIO_MIC_SLOTS * AUDIO_MIC_PERIOD_BYTES_QUAD <= A
 #define AUDIO_UNMUTE_PERIODS 4u            /* silent periods returned before the amplifiers are unmuted */
 
 typedef struct {
-    uint32_t level;          /* the highest level to run, 4..7 */
+    uint32_t level;          /* 4..7 diagnostics, 8+ prepare for live use */
     int dsp;                 /* level 2 reached "APM ready" in this boot: levels 4, 6 and 7 need it */
     int ports;               /* the GPR port set (audio_ports) the link answered on */
     int lpass_read;          /* level 4: the VA macro's and the LPI pins' registers read while the votes hold */
@@ -89,10 +107,12 @@ typedef struct {
     uint32_t tone_mask, tone_ms, gap_ms;   /* the walk: slots, each slot's tone, the silence between (AudioWalk's limits) */
     unsigned tone_gain;      /* the amplifiers' gain for the walk, at most AUDIO_AMPS_TEST_GAIN (160) */
     uint32_t answer_ms;      /* each DSP command's answer */
-    int keep;                /* levels 8-10 follow (AudioLive.h): when levels 4, 5 and 6 pass, the end leaves the amplifiers configured
-                              * and powered down (not held in reset), the TDM pins muxed and the slice mapped (zeroed): `kept` */
+    int keep;                /* levels 8-10 follow (AudioLive.h): after preparation the end leaves usable amplifiers
+                              * configured and powered down (not held in reset), the TDM pins muxed and the slice mapped (zeroed): `kept` */
 } AudioSessionConfig;
 void audio_session_defaults(AudioSessionConfig *c);
+
+enum {AudioMicStop, AudioMicStart, AudioMicAbandon};
 
 typedef struct {
     void *ctx;
@@ -103,8 +123,6 @@ typedef struct {
     void (*lpass_read)(void *ctx);
     /* Level 5: the amplifiers' bus and reset lines (amps.bus null: no bus), and the preset as read from the ESP (null: none, why). */
     AudioAmpsIo amps;
-    /* When no amplifier answered at all: swap SDA and SCL once and return 1 (the probe runs again), or 0. May be null. */
-    int (*bus_swap)(void *ctx);
     const uint8_t *preset;
     uint32_t preset_bytes;
     const char *preset_why;
@@ -121,9 +139,10 @@ typedef struct {
     /* Level 10 (AudioLive.h): the VA macro's DMIC path (on 1: the LPI DMIC pins muxed, the macro's clocks, DMIC0 -> DEC0 and DMIC2 ->
      * DEC1 at 48 kHz from 2.4 MHz DMIC clocks; on 0: all of it undone), called only while the PRM votes and the VA mclk hold. 0 or an
      * error. May be null (the mic path then fails at that step). */
-    int (*va_mic)(void *ctx, int on);
+    /* Local capture action. ArLocalPending supplies an absolute µs deadline. */
+    int (*va_mic)(void *ctx, int action, int quad, uint64_t *ready_us);
     uint32_t (*clock_ms)(void *ctx);  /* optional diagnostic clock; same domain as tick */
-    uint64_t (*clock_us)(void *ctx);  /* monotonic; required for live async amplifier deadlines */
+    uint64_t (*clock_us)(void *ctx);  /* monotonic; required for live hardware deadlines */
     /* Levels 8-10, speaker protection (AudioSpkProt.h, piano-audio-spk): the two private files as the firmware loader checked them
      * against their pins (null: not there, spk_why says why), kept for the boot; the battery's voltage in microvolts (0: unknown).
      * All may be null: the speaker then plays through the passthrough graph. */
@@ -143,7 +162,29 @@ typedef struct {
     const uint8_t *mic_ns;
     uint32_t mic_ns_bytes;
     const char *mic_ns_why;
+    struct AudioCalibration *late; /* optional, owned by the board until teardown */
+    const int *mic_ns_listener;  /* optional dynamic loader: 0 pending, 1 listening, negative failed (atomic) */
 } AudioSessionOps;
+
+/* One storage reader, one live owner. Only the reader touches files in
+ * AudioReading. Each successful file stays immutable until teardown. */
+enum {AudioPresetFile = 1, AudioProtectionFiles = 2, AudioDolbyFile = 4, AudioNsFile = 8, AudioPdFile = 16};
+enum {AudioWaiting, AudioReading, AudioDelivered};
+typedef struct AudioCalibration {
+    unsigned state, paused;             /* atomic */
+    unsigned missing, delivered, pending;
+    uint32_t tried_at, delay_ms, epoch;
+    int input, preset_any, stock;
+    AudioSessionOps files;              /* separate from the owner's callbacks and DMA */
+    void (*wake)(void);
+    void (*fluence)(void);
+} AudioCalibration;
+
+/* Called after the guard and PM observation. A fresh stream can bring a
+ * retry forward. Only the worker does storage I/O and container validation. */
+void audio_calibration_tick(AudioCalibration *c, uint32_t now, uint32_t epoch, int input, int paused);
+int audio_calibration_preset(AudioCalibration *c, const uint8_t *data, uint32_t bytes);
+void audio_calibration_attach(AudioCalibration *c, AudioAmps *amps);
 
 enum {AudioLevelNotRun = 0, AudioLevelPassed = 1, AudioLevelFailed = 2, AudioLevelSkipped = 3};
 
@@ -164,17 +205,19 @@ typedef struct {
     ArMicPlan mic;
     /* the amplifiers */
     AudioAmps amps;
-    int amps_ready;                      /* level 5 passed: configured, down */
     uint16_t last_status[AUDIO_AMPS];
     int have_last;
     int pins_on, smmu_done, speaker_ok;
+    int amp_reset_unconfirmed;           /* terminal: keep the speaker graphs, clock, pins and DMA */
     /* the stream */
     ArPump pump;
     AudioChain chain;
     AudioWalk walk;
     AudioGuard sguard;
     int pump_live, streaming, stopping, ending, tone_stream, unmuted, dsp_error;
+    int tone_bus_failed;
     unsigned amp_bad, tail;
+    unsigned amp_notes;                  /* status reads taken again that were logged (the first AUDIO_AMP_NOTES of a boot) */
     uint32_t stream_at, next_status, unmuted_at, tone_frames, periods_sent, stop_reason;
     int stream_unsent;
     uint32_t stream_len;
@@ -187,7 +230,7 @@ typedef struct {
     const char *failed_step[8];
     uint32_t failed_status[8];
     uint32_t sends, queue_full, received, stray, timeouts;
-    int kept;                            /* keep was asked and levels 4-6 passed: the hardware is left for AudioLive */
+    int kept;                            /* local hardware prepared for AudioLive */
 } AudioSession;
 
 /* guard: level 2's (AudioLink.guard), null without the DSP. */

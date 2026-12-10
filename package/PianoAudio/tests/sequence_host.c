@@ -325,7 +325,7 @@ static void testPump(void)
 {
     ArPump p;
     CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 1, 7680, 1, 50) == -1);    // one slot
-    CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 17, 7680, 4, 50) == -1);   // too many
+    CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, AR_PUMP_MAX_SLOTS + 1, 7680, 4, 50) == -1);   // too many
     CHECK(ar_pump_init(&p, 0x19f000000ull, 0x77, AR_PORT_DATA, 8, 7680, 9, 50) == -1);    // depth > slots
     CHECK(ar_pump_init(&p, 0x1fffff000ull, 0x77, AR_PORT_DATA, 8, 7680, 4, 50) == -1);    // past 4 GiB
     CHECK(ar_pump_init(&p, 0x19f000000ull, 0, AR_PORT_DATA, 8, 7680, 4, 50) == -1);       // no handle

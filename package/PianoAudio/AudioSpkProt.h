@@ -268,6 +268,7 @@ typedef struct {
  * out-of-band payload into area (the parameter area as the CPU sees it, area_bytes long; the owner publishes it to the DSP before
  * the plan runs). 0, or -1 with *why. */
 int spk_plan_init(SpkPlan *p, const SpkProt *prot, uint8_t *area, uint32_t area_bytes, const char **why);
+int spk_plan_init_at(SpkPlan *p, const SpkProt *prot, uint8_t *area, uint32_t area_bytes, uint32_t offset, const char **why);
 /* The DSP address of the parameter area's byte at offset (the region's DSP address plus param_offset). */
 uint64_t spk_plan_address(const SpkPlan *p, uint32_t offset);
 

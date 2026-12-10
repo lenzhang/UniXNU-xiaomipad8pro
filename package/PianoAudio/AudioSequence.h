@@ -148,7 +148,7 @@ void ar_mic_defaults_quad(ArMicPlan *p);
  * longer than late_ms is an error: the owner then zeroes, aborts the sequence and powers the amplifiers down.
  * The capture pump (level 10) is the same with READs of empty slots to the capture stream's RD_SH module, answered by READ_DONE with
  * the bytes the DSP filled (data_bytes from offset into the slot); the owner copies them out before the slot goes out again. */
-#define AR_PUMP_MAX_SLOTS 16u
+#define AR_PUMP_MAX_SLOTS 64u
 typedef struct {
     uint64_t base;           /* the buffer's DSP address */
     uint32_t handle, port, token_base;
@@ -164,7 +164,7 @@ typedef struct {
     uint32_t min_bytes, max_bytes, min_offset, max_offset;
     uint64_t returned_bytes;
 } ArPump;
-/* 0, or -1 for a geometry that does not fit (slots 2..16, depth 1..slots, period > 0). */
+/* 0, or -1 for a geometry that does not fit (slots 2..AR_PUMP_MAX_SLOTS, depth 1..slots, period > 0). */
 int ar_pump_init(ArPump *p, uint64_t base, uint32_t handle, uint32_t port, uint32_t slots, uint32_t period_bytes, uint32_t depth,
                  uint32_t late_ms);
 /* The capture pump: the same geometry, READs (tokens from 0x5000). */

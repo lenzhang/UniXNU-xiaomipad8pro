@@ -46,9 +46,9 @@ extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
 }
 
-static_assert(AUDIO_DMA_BYTES <= PIANO_DSP_MEMORY_AUDIO_BYTES, "the buffers fit PianoAudio's slice");
+static_assert(AUDIO_DMA_LPI_BYTES <= PIANO_DSP_MEMORY_AUDIO_BYTES, "the buffers fit PianoAudio's slice");
 // The bypassed DSP stream takes 32-bit physical addresses.
-static_assert(PIANO_DSP_MEMORY_AUDIO % 4096 == 0 && PIANO_DSP_MEMORY_AUDIO + AUDIO_DMA_BYTES <= 0x100000000ull, "DSP-addressable");
+static_assert(PIANO_DSP_MEMORY_AUDIO % 4096 == 0 && PIANO_DSP_MEMORY_AUDIO + AUDIO_DMA_LPI_BYTES <= 0x100000000ull, "DSP-addressable");
 
 namespace pianoaudio {
 namespace {
@@ -317,12 +317,13 @@ int smmuSetup(void *)
 
 // ---------------------------------------------------------------------------------- the DMA slice (PianoDspMemory.h)
 Region gDma;
+uint32_t gDmaBytes;
 char gDmaText[100] = "not mapped";
 void publish(void *) { dsb(); }
 
 bool dmaSetup(AudioSessionOps &ops)
 {
-  const uint64_t pa = PIANO_DSP_MEMORY_AUDIO, bytes = AUDIO_DMA_BYTES;
+  const uint64_t pa = PIANO_DSP_MEMORY_AUDIO, bytes = gArgs.lpiPlayback ? AUDIO_DMA_LPI_BYTES : AUDIO_DMA_BYTES;
   // The PCM buffers belong to the fixed Audio slice of the CDSP reservation.
   const char *why = nullptr;
   if (!pianoram::firmwareReserved(pa, bytes, pianoram::managedPageNumber, nullptr, &why)) {
@@ -340,7 +341,7 @@ bool dmaSetup(AudioSessionOps &ops)
   dsb();
   ops.dma = reinterpret_cast<uint8_t *>(gDma.va);
   ops.dma_phys = pa;
-  ops.dma_bytes = uint32_t(bytes);
+  ops.dma_bytes = gDmaBytes = uint32_t(bytes);
   ops.publish = publish;
   snprintf(gDmaText, sizeof gDmaText, "%#llx + %#llx (the audio slice), write-combined", (unsigned long long)pa, (unsigned long long)bytes);
   piano_audio_log("DMA: %s, zeroed; speaker periods at +%#x, capture at +%#x", gDmaText, AUDIO_DMA_SPEAKER, AUDIO_DMA_MIC);
@@ -928,7 +929,7 @@ void boardTeardown(bool dmaUncertain)
   if (gTdmOn) tdmPins(nullptr, 0);
   if (gDma.va && !dmaUncertain) {
     volatile uint64_t *z = reinterpret_cast<volatile uint64_t *>(gDma.va);
-    for (uint32_t i = 0; i < AUDIO_DMA_BYTES / 8; ++i) z[i] = 0;
+    for (uint32_t i = 0; i < gDmaBytes / 8; ++i) z[i] = 0;
     dsb();
     unmapRegion(gDma);
     strlcpy(gDmaText, "zeroed and unmapped", sizeof gDmaText);

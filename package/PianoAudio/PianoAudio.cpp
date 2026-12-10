@@ -136,6 +136,7 @@ void readArgs()
   l.duplexHold = bootArg("piano-audio-duplex-hold", 0);   // duplex-hold1 A/B: 0 off, 1 the two LPASS votes, 3 also the VA mclk
   if (!ar_hold_valid(int(l.duplexHold))) l.duplexHold = 0;   // level 10 (machdep.piano_audio_duplex_hold at run time)
   l.asyncAmps = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-async-amps");
+  l.lpiPlayback = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-lpi");
   l.spkProbe = l.level >= 9 && piano_audio_spk_probe_enabled(PE_boot_args());
   l.micLateRecovery = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-late-recovery", true);   // mic-late1 (governed default on; =0/bare token off)
   l.micGainRt = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-gain-rt", true);   // mic-gain1 (governed default on: sysctl; =0/bare token off)
@@ -378,7 +379,9 @@ bool PianoAudio::start(IOService *provider)
          gArgs.level >= 7 ? (gArgs.levels.tone == 1 ? ", 7 the TONE WALK (piano-audio-tone=1: attended)" : ", 7 not without piano-audio-tone=1") : "");
   if (gArgs.level >= 8)
     note("levels 8-%u: the Speaker%s on the DSP for the rest of the boot (SOUND from the speakers once levels 4-6 passed); %s", gArgs.levels.level,
-         gArgs.level >= 10 ? " and the Mic" : "", piano_audio_live_prepare(gArgs.volume, gArgs.levels.micDual, gArgs.levels.micQuad) ? "no memory for the dsp transport: the devices stay silent" : "the dsp transport");
+         gArgs.level >= 10 ? " and the Mic" : "", piano_audio_live_prepare(gArgs.volume, gArgs.levels.micDual, gArgs.levels.micQuad,
+                                                                         gArgs.levels.lpiPlayback) ?
+             "no memory for the dsp transport: the devices stay silent" : "the dsp transport");
   setProperty("piano-audio", gArgs.level, 32);
   if (gArgs.sleep == 1 && gArgs.level >= 8) {
     auto *root = getPMRootDomain();

@@ -48,7 +48,7 @@ void adg_trip(AudioDspGuard *g, int reason);
 const char *adg_reason(int reason);
 
 /* ---- the inbox: single producer (the DSP thread's callback), single consumer (the audio thread); a full inbox drops, counted */
-#define AUDIO_INBOX_SLOTS 16u
+#define AUDIO_INBOX_SLOTS 64u             /* one parked playback burst, plus control and capture completions */
 #define AUDIO_INBOX_BYTES 512u           /* the receive intents offered for adsp_apps are 512 bytes (the DT's qcom,intents) */
 typedef struct {
     uint8_t data[AUDIO_INBOX_SLOTS][AUDIO_INBOX_BYTES];
