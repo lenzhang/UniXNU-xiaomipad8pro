@@ -227,6 +227,16 @@ static void faults(void)
     r = pn_recover(m.bytes, binding);
     CHECK(r.active == 0 && r.sequence == 3);
     m.inactive = 1;
+    pn8 tainted[PN_BANK];
+    memcpy(tainted, fresh, PN_BANK);
+    PnChrp chrp;
+    CHECK(pn_chrp(tainted, &chrp));
+    at = 0;
+    PnRecord old;
+    while (pn_record(tainted + chrp.common, chrp.commonBytes, &at, &old) > 0) {}
+    text(tainted, &at, "boot-args", "invalid-for-storage");
+    unsigned priorWrites = m.writes;
+    CHECK(!pn_commit(io, &r, tainted, binding, staged, check) && m.writes == priorWrites);
     CHECK(pn_commit(io, &r, prior, binding, staged, check));
     r = pn_recover(m.bytes, binding);
     CHECK(r.active == 1 && r.sequence == 4);

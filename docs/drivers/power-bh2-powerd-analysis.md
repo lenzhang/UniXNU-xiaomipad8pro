@@ -652,6 +652,8 @@ The 2026-12-10 owner directive promotes Path B for the installed line. The imple
 uses the Data tail reserve, early CHRP proxy restore and a NativeUfs controller.
 [Persistent NVRAM Path B](../nvram-path-b.md)
 
+The analysis below records the original 2026-11-27 design review.
+
 **Storage choice.** Prefer a separately allocated 32 KiB region in the unused
 part of the owner `linux_data` tail reserve, with a versioned layout record and
 two 16 KiB slots. This is a proposed allocation, not permission to use an
