@@ -47,7 +47,7 @@ RAM image never retries even with the argument.
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1163,6 +1163,7 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1166,6 +1166,7 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  #define SPMI_CHNL       0x0C500000ULL
  #define SDAM_PPID       0x071u
  #define SDAM_REASON     0x48u
@@ -55,7 +55,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  static bool
  piano_spmi_wait(volatile uint32_t *status)
-@@ -1383,6 +1384,44 @@ piano_set_restart_reason(uint8_t reason, const char *who)
+@@ -1386,6 +1387,44 @@ piano_set_restart_reason(uint8_t reason, const char *who)
  	return ok ? 0 : -7;
  }
  
@@ -100,7 +100,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  static void
  piano_reset_init(void)
-@@ -1423,7 +1462,11 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_init);
+@@ -1426,7 +1465,11 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_init);
   *     without it: the guard runs and keeps the reason at bootloader when healthy;
   *   - tests: piano-boot-guard-ping=0 arms and never pings (the bite about 32 s later must land in ABL fastboot);
   *     piano-boot-guard-test=hang-at=N masks interrupts on every CPU at N s of uptime (before SECS: ABL fastboot; after: the
@@ -113,7 +113,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
   * The decisions are piano_guard_policy.h (UniXNU-piano tooling/k27/piano-guard, host-tested); machdep.piano_boot_guard shows the
   * state. While 0062's suspend freezes the thread calls, its loop pings the watchdog.
   */
-@@ -1444,6 +1487,9 @@ static uint8_t piano_guard_quiet[MAX_CPUS];
+@@ -1447,6 +1490,9 @@ static uint8_t piano_guard_quiet[MAX_CPUS];
  static bool piano_guard_poked[MAX_CPUS];
  static thread_call_t piano_guard_call, piano_guard_test_call;
  static uint32_t piano_guard_spin_sync;
@@ -123,7 +123,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  
  static uint64_t
  piano_guard_uptime_ns(void)
-@@ -1696,7 +1742,9 @@ piano_boot_guard_format(char *buf, size_t len)
+@@ -1702,7 +1748,9 @@ piano_boot_guard_format(char *buf, size_t len)
  		.reason_err = piano_guard_reason_err, .keep_reason = piano_guard_keep_reason, .wdt_on = piano_watchdog_enabled(),
  		.holders = piano_watchdog_holders(), .pinging = piano_guard_ping && !piano_guard_silent, .pings = piano_guard_pings,
  		.max_gap_ms = piano_guard_max_gap_ns / NSEC_PER_MSEC, .cpu_check = piano_guard_cpus, .stuck_cpu = piano_guard_stuck,
@@ -134,7 +134,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	};
  	if (v.milestone_ms == 0 && os_atomic_load(&piano_guard_milestone_ns, relaxed) != 0) {
  		v.milestone_ms = 1;
-@@ -1947,6 +1995,94 @@ piano_guard_check_cpus(void)
+@@ -1953,6 +2001,94 @@ piano_guard_check_cpus(void)
  	return stuck;
  }
  
@@ -229,7 +229,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  static void
  piano_guard_healthy(uint64_t now)
  {
-@@ -1970,6 +2106,7 @@ piano_guard_healthy(uint64_t now)
+@@ -1976,6 +2112,7 @@ piano_guard_healthy(uint64_t now)
  			    piano_guard_secs, err, piano_guard_reason_name(piano_guard_reason));
  		}
  	}
@@ -237,7 +237,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	piano_guard_log();
  }
  
-@@ -1977,7 +2114,6 @@ static void
+@@ -1983,7 +2120,6 @@ static void
  piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
  {
  	const uint64_t now = piano_guard_uptime_ns(), deadline = (uint64_t)piano_guard_secs * NSEC_PER_SEC;
@@ -245,7 +245,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (piano_guard_last_ns != 0 && now - piano_guard_last_ns > piano_guard_max_gap_ns) {
  		piano_guard_max_gap_ns = now - piano_guard_last_ns;
  	}
-@@ -1988,8 +2124,10 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1994,8 +2130,10 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  			piano_reset_reason_record(PRR_GUARD, "CPU failed boot-guard interrupt liveness check");
  			piano_guard_stuck = stuck;
  			piano_guard_silent = true;
@@ -257,7 +257,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  			piano_guard_dump(stuck, now / NSEC_PER_MSEC);   /* k27 0141: what every CPU was doing, before the reset */
  			delay(200000);
  			piano_psci_reset(PR_GUARD_CPU);
-@@ -2010,8 +2148,9 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -2016,8 +2154,9 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		piano_guard_decided_ns = now;
  		piano_guard_state = PIANO_GUARD_FAILED;
  		piano_guard_silent = true;
@@ -268,7 +268,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  		piano_guard_log();
  		delay(200000);
  		piano_psci_reset(PR_GUARD_EXEC);
-@@ -2052,6 +2191,7 @@ piano_guard_hang(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -2058,6 +2197,7 @@ piano_guard_hang(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  	if (!piano_halt_claim(PH_EMERGENCY)) return;
  	piano_reset_reason_record(PRR_WATCHDOG, "boot-guard test: all CPUs stop; pings stopped");
  	piano_guard_silent = true;
@@ -276,7 +276,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	printf("piano-boot-guard: test: every CPU stops now with interrupts masked (piano-boot-guard-test=hang-at=%u): the watchdog "
  	    "resets into %s within 32 s\n", piano_guard_hang_at, piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
  	delay(300000);
-@@ -2064,6 +2204,7 @@ static void
+@@ -2070,6 +2210,7 @@ static void
  piano_boot_guard_init(void)
  {
  	uint32_t secs = 0, ping = 1, cpus = 1, reset_after = 0;
@@ -284,7 +284,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	if (!PE_parse_boot_argn("piano-boot-guard", &secs, sizeof(secs)) || secs == 0) {
  		return;
  	}
-@@ -2092,6 +2233,17 @@ piano_boot_guard_init(void)
+@@ -2098,6 +2239,17 @@ piano_boot_guard_init(void)
  	}
  	char to[16] = "";
  	piano_guard_keep_reason = PE_parse_boot_arg_str("piano-reset-to", to, (int)sizeof(to)) && strcmp(to, "bootloader") == 0;
@@ -302,7 +302,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
  	char test[32] = "";
  	if (PE_parse_boot_arg_str("piano-boot-guard-test", test, (int)sizeof(test)) &&
  	    piano_guard_parse_test(test, &piano_guard_hang_at) != 0) {
-@@ -2104,6 +2256,22 @@ piano_boot_guard_init(void)
+@@ -2110,6 +2262,22 @@ piano_boot_guard_init(void)
  	} else {
  		printf("piano-boot-guard: the restart reason write failed (%d): a hang in the boot restarts the installed system\n", err);
  	}
