@@ -531,7 +531,10 @@ if args[0] == "bootstrap":
     label = Path(args[1]) / Path(args[2]).stem
     (state / "loaded").write_text(" ".join(sorted(loaded | {str(label)})) + "\n")
     sys.exit(0)
-sys.exit(0 if args[0] in ("bootout", "kickstart") else 2)
+if args[0] == "bootout":
+    (state / "loaded").write_text(" ".join(sorted(loaded - {args[1]})) + "\n")
+    sys.exit(0)
+sys.exit(0 if args[0] == "kickstart" else 2)
 '''
 
 
