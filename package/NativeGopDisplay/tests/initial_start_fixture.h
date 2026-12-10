@@ -106,6 +106,7 @@ struct OSArray : OSObject {
     return true;
   }
   unsigned getCount() const { return count; }
+  OSObject *getObject(unsigned) { static OSObject object; return &object; }
 };
 OSDictionary *point(unsigned, unsigned) { return OSDictionary::withCapacity(2); }
 bool appendNumber(OSDictionary *dictionary, const char *key, uint64_t value, unsigned bits = 32)
@@ -201,7 +202,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   pianodpd::Head fDpMode{};
   pianodp::FakeConfig fFake{};
   const char *fModeIDKey = "DPTimingModeId";
-  unsigned fModeIDs[1] = {kTimingID};
+  OSArray *fModeIDs = nullptr;
   Event *fVBL = nullptr, *fVblankIrq = nullptr, *fModeGate = nullptr, *fModeWorkLoop = nullptr, *fJobDone = nullptr,
         *fPlugTimer = nullptr;
   Event *getWorkLoop() { return Event::source(); }
@@ -225,7 +226,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   void resumePresentation() { assert(getWorkLoop()->inGate && pauses); ++resumes; }
   void releaseStartupOwners() { ++cleanups; }
   void releaseDisplayResources() { ++cleanups; }
-  bool prepareRefreshPair() { return true; }
+  bool prepareRefreshPair() { return (fModeIDs = OSArray::withCapacity(1)) != nullptr; }
   void get_timing_attributes_gated(IOMFB::RefreshTimingAttributes *, bool) {}
   void nightShiftCall(const char *) {}
   bool setProperty(const char *key, OSArray *array)

@@ -429,8 +429,7 @@ private:
     bool softwarePaced() const { return fDynamicRefresh && !fNativeModes && fBuiltin && fRefreshHz != fDpuModeHz; }
     bool fModeActive = false, fModeClosing = false;   // family gate
     uint8_t fPresentation = uint8_t(gopmodes::Presentation::online);
-    OSNumber *fModeIDs[gopmodes::kMaxTimings] = {};
-    OSDictionary *fModeRefresh[gopmodes::kMaxTimings] = {};
+    OSArray *fModeIDs = nullptr, *fModeRefresh = nullptr;
     const OSSymbol *fModeIDKey = nullptr, *fModeRefreshKey = nullptr, *fDpuModeSymbol = nullptr;
     const OSSymbol *fDpuQuarantineSymbol = nullptr;
     IOCommandGate *fModeGate = nullptr;
@@ -2241,10 +2240,8 @@ void NativeGopDisplay::free()
     OSSafeReleaseNULL(fModeRefreshKey);
     OSSafeReleaseNULL(fDpuModeSymbol);
     OSSafeReleaseNULL(fDpuQuarantineSymbol);
-    for (unsigned i = 0; i < gopmodes::kMaxTimings; ++i) {
-        OSSafeReleaseNULL(fModeIDs[i]);
-        OSSafeReleaseNULL(fModeRefresh[i]);
-    }
+    OSSafeReleaseNULL(fModeIDs);
+    OSSafeReleaseNULL(fModeRefresh);
     IOMobileFramebufferLegacy::free();
 }
 
@@ -6453,23 +6450,29 @@ bool NativeGopDisplay::prepareRefreshPair()
     }
     fModeIDKey = OSSymbol::withCString("DPTimingModeId");
     fModeRefreshKey = OSSymbol::withCString("IOMFBDisplayRefresh");
-    if (!fModeIDKey || !fModeRefreshKey)
+    const unsigned count = gopmodes::count(true, fNativeModes);
+    fModeIDs = OSArray::withCapacity(count);
+    fModeRefresh = OSArray::withCapacity(count);
+    if (!fModeIDKey || !fModeRefreshKey || !fModeIDs || !fModeRefresh)
         return false;
 
-    for (unsigned i = 0; i < gopmodes::count(true, fNativeModes); ++i) {
+    for (unsigned i = 0; i < count; ++i) {
         const auto timing = gopmodes::kTimings[i];
-        fModeIDs[i] = OSNumber::withNumber(timing.id, 32);
-        fModeRefresh[i] = OSDictionary::withCapacity(goprefresh::kWords);
+        auto *id = OSNumber::withNumber(timing.id, 32);
+        auto *refresh = OSDictionary::withCapacity(goprefresh::kWords);
         uint64_t words[goprefresh::kWords];
-        if (!fModeIDs[i] || !fModeRefresh[i] ||
-            !goprefresh::fixedAttributes(timing.hz, refreshAbsoluteTime, words) || !words[goprefresh::kMinAbs])
-            return false;
-        for (unsigned j = 0; j < goprefresh::kWords; ++j)
-            if (!appendNumber(fModeRefresh[i], keys[j], words[j], 64))
-                return false;
-        fModeRefresh[i]->setOptions(OSCollection::kImmutable, OSCollection::kImmutable);
+        bool ready = id && refresh && goprefresh::fixedAttributes(timing.hz, refreshAbsoluteTime, words) && words[goprefresh::kMinAbs];
+        for (unsigned j = 0; ready && j < goprefresh::kWords; ++j)
+            ready = appendNumber(refresh, keys[j], words[j], 64);
+        if (ready) {
+            refresh->setOptions(OSCollection::kImmutable, OSCollection::kImmutable);
+            ready = fModeIDs->setObject(id) && fModeRefresh->setObject(refresh);
+        }
+        OSSafeReleaseNULL(id);
+        OSSafeReleaseNULL(refresh);
+        if (!ready) return false;
     }
-    return setProperty(fModeRefreshKey, fModeRefresh[0]);
+    return setProperty(fModeRefreshKey, fModeRefresh->getObject(0));
 }
 
 // All timings share one 8-bit SDR sRGB color element.
@@ -6738,7 +6741,7 @@ IOReturn NativeGopDisplay::publishInitialMode()
     at<uint32_t>(this, kDisplayHeight) = static_cast<uint32_t>(fVideo.v_height);
     setProperty("DisplayWidth", fVideo.v_width, 32);
     setProperty("DisplayHeight", fVideo.v_height, 32);
-    const bool modePublished = fDynamicRefresh ? setProperty(fModeIDKey, fModeIDs[0]) :
+    const bool modePublished = fDynamicRefresh ? setProperty(fModeIDKey, fModeIDs->getObject(0)) :
         setProperty("DPTimingModeId", fPhysical ? pianodp::kFirstExternalTimingId : kTimingID, 32);
     if (!modePublished && (fDpuModeHz || fPhysical))
         return kIOReturnNoResources;
@@ -6872,8 +6875,8 @@ void NativeGopDisplay::commitDynamicMode(unsigned index)
         auto *display = static_cast<NativeGopDisplay *>(owner);
         const unsigned selected = unsigned(uintptr_t(value));
         auto *properties = display->getPropertyTable();
-        properties->setObject(display->fModeIDKey, display->fModeIDs[selected]);
-        properties->setObject(display->fModeRefreshKey, display->fModeRefresh[selected]);
+        properties->setObject(display->fModeIDKey, display->fModeIDs->getObject(selected));
+        properties->setObject(display->fModeRefreshKey, display->fModeRefresh->getObject(selected));
         __atomic_store_n(&display->fRefreshHz, gopmodes::kTimings[selected].hz, __ATOMIC_RELAXED);
         return IOReturn(kIOReturnSuccess);
     }, this, reinterpret_cast<void *>(uintptr_t(index)));
