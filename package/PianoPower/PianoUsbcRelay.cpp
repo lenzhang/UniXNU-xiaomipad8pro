@@ -179,6 +179,12 @@ extern "C" void piano_usbc_dp_revoke(void)
   if (h.l) gDpObservation.revoke();
 }
 
+extern "C" void piano_usbc_dp_hold_for_sleep(void)
+{
+  Held h(false);
+  if (h.l) gDpObservation.holdForSleep();
+}
+
 // ---------------------------------------------------------------------------------------------------- the connector arbiter
 extern "C" void piano_usbc_plan(PianoUsbcPlan *out)
 {

@@ -838,6 +838,7 @@ class PianoPower : public IOService {
   bool fDpLinkLost = false, fDpOverflow = false; // under fRingLock
   UsbcDpPanGate fDpPan;
   uint64_t fDpStatusRequest = 0, fDpStatusCommitted = 0; // charger worker only
+  DpResumeFence fDpResume;
   bool fWasUp = false;
   // the charger_pd gate (serviceMca): the channel's state, since when, whether the 60 s fallback was taken, the generation linked
   bool fChannelUp = false, fGateTimedOut = false;
@@ -1502,7 +1503,11 @@ IOReturn PianoPower::setPowerState(unsigned long state, IOService *)
       return kIOPMAckImplied;
   }
   if (!fHandover.request(off)) return kIOPMAckImplied;
-  if (off && gArgs.dpLive) revokeDpUsbc();
+  if (off && gArgs.dpLive && fRingLock) {
+    IOSimpleLockLock(fRingLock);
+    piano_usbc_dp_hold_for_sleep();
+    IOSimpleLockUnlock(fRingLock);
+  }
   thread_wakeup((event_t)this);
   return off ? 3000 * 1000 : kIOPMAckImplied;
 }
@@ -3484,13 +3489,20 @@ void PianoPower::pumpMca(uint64_t now)
 
 void PianoPower::publishDpUsbc(uint64_t deliveredPan)
 {
+  const auto power = fHandover.snapshot();
+  if (fDpResume.transition(power, fDpStatusRequest) && !(power & 1u)) piano_contract_refresh(&fContract);
+  const bool waitForWakeStatus = fDpResume.blocks(fDpStatusCommitted);
   auto observed = piano_usbc_observe(&fContract, fPolicyOn,
                                     gArgs.ucsi && fWasUp && !fQuiet.raised && fMca.pan_enabled == 1, nowMs());
   IOSimpleLockLock(fRingLock);
   fDpPan.delivered(deliveredPan);
   if (!__atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE) || fDpLinkLost || fDpOverflow || fDpPan.pending() ||
-      (fHandover.snapshot() & 1u) || __atomic_load_n(&fShutdownAsk, __ATOMIC_ACQUIRE))
+      __atomic_load_n(&fShutdownAsk, __ATOMIC_ACQUIRE))
     observed.ready = observed.valid = 0;
+  else if (waitForWakeStatus || fHandover.snapshot() != power) {
+    observed.valid = 0;
+    observed.host_flags |= PIANO_USBC_DP_RESAMPLE;
+  }
   piano_usbc_dp_publish(&observed, fDpStatusRequest, fDpStatusCommitted);
   IOSimpleLockUnlock(fRingLock);
 }

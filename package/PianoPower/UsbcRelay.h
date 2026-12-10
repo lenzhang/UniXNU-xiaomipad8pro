@@ -73,6 +73,7 @@ void usbc_source_observe(const PianoUsbcSourceRequest *request, PianoUsbcObserva
 int piano_usbc_dp_init(void);
 void piano_usbc_dp_publish(const PianoUsbcObservation *snapshot, uint64_t request, uint64_t committed);
 void piano_usbc_dp_revoke(void);
+void piano_usbc_dp_hold_for_sleep(void);
 
 /* The connector arbiter (package/include/PianoUsbcArbiter.h), PianoPower's side. start: register machdep.piano_usbc.* once (level 2).
  * pan: every message the worker takes from its ring (nonzero: a port notification the plan took; it still goes to PianoMca and the port

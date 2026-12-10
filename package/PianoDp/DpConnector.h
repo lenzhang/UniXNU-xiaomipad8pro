@@ -55,7 +55,7 @@ class DpConnector {
       invalidate();
       return;
     }
-    if (!sample.ucsi.ready) return;
+    if (!sample.ucsi.ready || (sample.ucsi.host_flags & PIANO_USBC_DP_RESAMPLE)) return;
     // The request itself must follow the PAN. A later commit can contain
     // MessageIn from a transaction already in flight at delivery.
     if (!admitted_ && sample.committed_status_request <= minRequest_) return;

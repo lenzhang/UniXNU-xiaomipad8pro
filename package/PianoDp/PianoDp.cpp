@@ -129,6 +129,13 @@ bool liveWitness(uint64_t epoch, uint8_t orientation)
   return sample.epoch == epoch && dpWitness(sample, nowMs(), gpio, orientation);
 }
 
+bool waitingForWakeSample()
+{
+  PianoUsbcDpObservation sample{};
+  piano_usbc_dp_observation(&sample);
+  return sample.ucsi.host_flags & PIANO_USBC_DP_RESAMPLE;
+}
+
 // Explicit ldr, as PianoDpu does. This file has no store helper.
 inline uint32_t rd32(uintptr_t a)
 {
@@ -473,7 +480,11 @@ class PianoDp : public IOService {
   void connectStream();
   bool drainStream();
   bool serviceStream();
-  bool lastRouteCurrent() { return fSleep.beginWork() && !fSleep.blockLive() && fLastTicket.current(); }
+  bool lastRouteCurrent()
+  {
+    auto ticket = fLastTicket;
+    return fSleep.beginWork() && !fSleep.blockLive() && ticket.current();
+  }
   IOReturn scanout(pianodpd::Request &, const void *connection = nullptr, const void *data = nullptr);
 
  public:
@@ -888,6 +899,10 @@ unsigned PianoDp::liveLevel()
     fLevelWhy = "asleep (system suspend)";
     return 0;
   }
+  if (waitingForWakeSample()) {
+    fLevelWhy = "awaiting connector status after resume";
+    return 0;
+  }
   PianoUsbcPolicy policy{};
   piano_usbc_policy(&policy);
   const int32_t boot = fStream != pianodpd::Stream::off ? 3 : 2;
@@ -1099,7 +1114,7 @@ void PianoDp::run()
       if (fHaveLast && pinInfo(fLastRoute.pin).usb3 && piano_usbc_combo_lease.usb3Changing() && lastRouteCurrent()) {
         fRouteRetries = routeRetries(fLastRoute.pin);
         fRouteRetryDue = nowMs() + kRouteRetryMs;
-      } else {
+      } else if (!waitingForWakeSample()) {
         IOSimpleLockLock(fLock);
         fConnector.invalidateIfCurrent(lostGeneration);
         IOSimpleLockUnlock(fLock);

@@ -53,7 +53,14 @@ class UsbcDpObservation {
         ++sample_.epoch;
         ++sample_.pending_epoch;
         sample_.ucsi.ready = sample_.ucsi.valid = 0;
+        sample_.ucsi.host_flags &= ~PIANO_USBC_DP_RESAMPLE;
         identity_ = 0;
+    }
+
+    void holdForSleep()
+    {
+        sample_.ucsi.valid = 0;
+        sample_.ucsi.host_flags |= PIANO_USBC_DP_RESAMPLE;
     }
 
     void publish(PianoUsbcObservation s, uint64_t request, uint64_t committed)
@@ -75,6 +82,31 @@ class UsbcDpObservation {
  private:
     PianoUsbcDpObservation sample_{};
     uint32_t identity_ = 0;
+};
+
+// The charger worker requires a GET initiated after the wake, even if an
+// in-flight GET that predated sleep commits while the system is coming up.
+class DpResumeFence {
+ public:
+    bool transition(uint64_t power, uint64_t request)
+    {
+        if (power == power_) return false;
+        power_ = power;
+        after_ = request;
+        waiting_ = true;
+        return true;
+    }
+
+    bool blocks(uint64_t committed)
+    {
+        if (power_ & 1u) return true;
+        if (waiting_ && committed > after_) waiting_ = false;
+        return waiting_;
+    }
+
+ private:
+    uint64_t power_ = 0, after_ = 0;
+    bool waiting_ = false;
 };
 
 // Under the receive-ring lock. A route edge blocks the live witness as soon

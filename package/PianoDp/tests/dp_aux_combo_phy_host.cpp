@@ -2203,6 +2203,54 @@ void earlyPlugAndSleepReplay()
   port.retire();
 }
 
+void resumeAttached(bool hub)
+{
+  PortBench port(hub, 120);
+  port.charging.hub = hub;
+  if (hub) {
+    CHECK(port.charging.untilOn());
+    port.startUsb3();
+    CHECK(port.lease.publishUsb3(hub));
+  }
+  const auto up = event(hub ? 4 : 3, hub);
+  CHECK(port.pan(up) == DpDiscoveryStatus::Trained);
+  port.connect(hub ? 297000000 : 594000000);
+  const auto old = port.display.session.generation();
+  const auto route = port.ticket;
+  const auto epoch = port.published.get().epoch;
+
+  DpResumeFence fence;
+  CHECK(port.sleep.suspend() && fence.transition(1, port.requested));
+  port.published.holdForSleep();
+  CHECK(!port.ticket.current());
+  if (hub) CHECK(!port.lease.retireUsb3(hub));
+  port.retire();
+  if (hub) port.finishUsb3();
+  CHECK(port.sleep.takeAck() && !port.sleep.takeAck() && fence.blocks(port.requested + 1));
+  CHECK(!port.sleep.beginWork());
+
+  port.sleep.resume();
+  CHECK(fence.transition(2, port.requested) && fence.blocks(port.requested));
+  port.connector.poll(port.published.get(), port.charging.now, hub);
+  PortEvent work;
+  DpTrainingTicket pending;
+  CHECK(!port.connector.take(work, pending, PortBench::current) && port.connector.needsSample());
+  CHECK(fence.blocks(port.requested) && !fence.blocks(port.requested + 1));
+  port.publishStatus();
+  CHECK(port.published.get().epoch == epoch);
+  if (hub) {
+    port.startUsb3();
+    CHECK(port.lease.publishUsb3(hub));
+  }
+  port.ticket = route;
+  port.aux.forget();
+  CHECK(port.pan(up, false) == DpDiscoveryStatus::Trained);
+  port.connect(hub ? 297000000 : 594000000);
+  CHECK(port.display.session.generation() > old);
+  port.retire();
+  if (hub) port.finishUsb3();
+}
+
 } // namespace
 
 int main()
@@ -2239,6 +2287,8 @@ int main()
     hotDp4(flip);
   }
   earlyPlugAndSleepReplay();
-  std::printf("USB-C cable matrix: 24 sequences, %u checks, 0 failures\n", checks - matrix);
+  resumeAttached(false);
+  resumeAttached(true);
+  std::printf("USB-C cable matrix: 26 sequences, %u checks, 0 failures\n", checks - matrix);
   std::printf("PianoDp AUX, combo PHY and live connector interlock host tests: %u checks, 0 failures\n", checks);
 }
