@@ -34,6 +34,7 @@ static_assert(qbase(3) <= kSfrOffset, "the SFR after the queues");
 struct Mem {
   volatile uint32_t *uc = nullptr;   // kUcBytes, the CPU's write-combined view
   uint32_t iova = kIovaBase;         // the core's view of byte 0
+  uint64_t commandWordsWritten = 0; // the host cursor across wraps, under the same lock as writes
   uint32_t ld(uint32_t off) const { return uc[off / 4]; }
   void st(uint32_t off, uint32_t v) { uc[off / 4] = v; }
 };
@@ -41,6 +42,7 @@ struct Mem {
 // iris_hfi_queues_init: the table header, the three queue headers, the SFR's size word. The memory was zeroed by its owner.
 inline void initQueues(Mem &m)
 {
+  m.commandWordsWritten = 0;
   m.st(kTblVersion, 0);
   m.st(kTblSize, kQueueTableBytes);
   m.st(kTblQhdr0Offset, kTblQhdr);
@@ -94,7 +96,19 @@ int write(Mem &m, unsigned q, const uint32_t *packet, uint32_t bytes, Barrier ba
   barrier();
   m.st(h + kQWrite, at / 4);
   barrier();
+  if (q == kCmdq) m.commandWordsWritten += bytes / 4;
   return 0;
+}
+
+// The firmware may consume another session's commands before the waiting owner wakes. The unread
+// distance is unique because the ring leaves one word free. Subtract it from the host cursor.
+inline bool commandConsumed(const Mem &m, uint64_t fence)
+{
+  constexpr uint32_t words = kHfiQueueBytes / 4;
+  const uint32_t read = m.ld(qhdr(kCmdq) + kQRead);
+  if (read >= words || fence > m.commandWordsWritten) return false;
+  const uint32_t unread = (m.commandWordsWritten % words + words - read) % words;
+  return unread <= m.commandWordsWritten - fence;
 }
 
 // iris_hfi_queue_read: one packet (its first word is its size in bytes) into out. 1 when the queue is empty, 0 with *bytes set, -1

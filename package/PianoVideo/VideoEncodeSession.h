@@ -341,8 +341,8 @@ public:
   }
   int consumed()
   {
-    const uint32_t target = o.mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQWrite);
-    return wait([this, target] { return o.mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead) == target; });
+    const uint64_t fence = o.mem.commandWordsWritten;
+    return wait([this, fence] { return hfi::commandConsumed(o.mem, fence); });
   }
   session::Buffer *freeRaw(unsigned first)
   {

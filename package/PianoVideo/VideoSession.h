@@ -1233,9 +1233,8 @@ public:
   }
   int consumed()
   {
-    // pump() may append a fallback while this single writer waits for the command queue to drain.
-    const auto q = hfi::qhdr(hfi::kCmdq);
-    return wait([this] { return o.mem.ld(q + hfi::kQRead) == o.mem.ld(q + hfi::kQWrite); });
+    const uint64_t fence = o.mem.commandWordsWritten;
+    return wait([this, fence] { return hfi::commandConsumed(o.mem, fence); });
   }
   int scratch(unsigned set, unsigned n)
   {

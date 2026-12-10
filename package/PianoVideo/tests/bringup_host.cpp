@@ -2054,6 +2054,18 @@ static void testQueues()
   uint32_t out[1024], bytes = 0;
   CHECK(hfi::read(m, 1, out, sizeof out, &bytes, bar) == 0 && bytes == 64 && std::memcmp(out, pkt, 64) == 0);
   CHECK(m.ld(hfi::qhdr(1) + hfi::kQRead) == 13 && hfi::read(m, 1, out, sizeof out, &bytes, bar) == 1);
+  // An earlier command is consumed even if the read cursor passed its fence and a later command remains queued.
+  const uint32_t command = hfi::qhdr(hfi::kCmdq);
+  m.commandWordsWritten = end - 4;
+  m.st(command + hfi::kQRead, end - 4);
+  m.st(command + hfi::kQWrite, end - 4);
+  CHECK(hfi::write(m, hfi::kCmdq, pkt, 64, bar) == 0);
+  const uint64_t fence = m.commandWordsWritten;
+  CHECK(m.ld(command + hfi::kQWrite) == 12 && !hfi::commandConsumed(m, fence));
+  CHECK(hfi::write(m, hfi::kCmdq, pkt, 64, bar) == 0 && hfi::write(m, hfi::kCmdq, pkt, 64, bar) == 0);
+  CHECK(hfi::read(m, hfi::kCmdq, out, sizeof out, &bytes, bar) == 0);
+  CHECK(hfi::read(m, hfi::kCmdq, out, sizeof out, &bytes, bar) == 0);
+  CHECK(hfi::commandConsumed(m, fence) && !hfi::commandConsumed(m, m.commandWordsWritten));
   // A full queue refuses; an oversized packet is dropped; a zero size is an error; indices outside the queue are refused.
   m.st(hfi::qhdr(0) + hfi::kQWrite, 0);
   m.st(hfi::qhdr(0) + hfi::kQRead, 16);
