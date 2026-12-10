@@ -509,23 +509,14 @@ void PianoDp::thread(void *self, wait_result_t)
   service->release();
 }
 
-// X6 (DpSleepGate.h): the sleep lane. kOff blocks live admissions at once, wakes the worker and waits bounded for the worker's
-// closed confirmation (its own ladder closes the route and drains the stream); an unconfirmed quiesce cancels the suspend instead
-// of freezing a live DP route (piano-sleep-cancel, PianoPowerContract.h). asleep stays set through a refused cancellation, so no
-// NEW admission can start; kOn clears it either way. Nothing here touches MMIO.
+// kOff blocks admission and delegates the outstanding acknowledgement to the
+// worker. The IOKit deadline is a backstop for a stalled worker.
 IOReturn PianoDp::setPowerState(unsigned long state, IOService *)
 {
   if (state == pianopower::kOff) {
-    fSleep.suspend();
+    const bool pending = fSleep.suspend();
     thread_wakeup((event_t)this);
-    const uint64_t deadline = nowMs() + 700;
-    while (!fSleep.mayFreeze() && nowMs() < deadline) IOSleep(20);
-    if (!fSleep.mayFreeze()) {
-      const IOReturn result = pianopower::cancelSystemSleep("PianoDp", "the DP route did not close for the suspend");
-      if (result == kIOReturnSuccess) note("DP suspend cancelled: the route closes while awake (piano-sleep-cancel)");
-      else note("DP suspend cancellation refused (%#x): asleep keeps new admissions off until kOn", result);
-    }
-    return pianopower::kAckNow;
+    return pending ? 25 * 1000 * 1000 : pianopower::kAckNow;
   }
   fSleep.resume();
   thread_wakeup((event_t)this);
@@ -647,13 +638,13 @@ void PianoDp::connectStream()
       return dpBoard().startStream(static_cast<PianoDp *>(p)->fLink, hz, msa);
     },
     [](void *p) { return static_cast<PianoDp *>(p)->fAux->sendVideo(); },
-    [](void *p) { return static_cast<PianoDp *>(p)->fAux->pushIdle(); },
+    [](void *p) { return static_cast<PianoDp *>(p)->fAux->quiesceVideo(); },
     [](void *) { return dpBoard().stopStream(); },
   };
   Result reason = Result::busy;
   if (fDpu) {
     reason = Result::mode;
-    for (size_t i = 0; i < fModes.count && fTicket.current(); ++i) {
+    for (size_t i = 0; i < fModes.count && fTicket.current() && fAux->trained(); ++i) {
       const auto &timing = fModes.modes[i];
       if (fStream == Stream::pattern && timing != kTest1080p60) continue;
       fSession.begin(fTicket);
@@ -714,6 +705,7 @@ bool PianoDp::serviceStream()
 {
   using namespace pianodpd;
   if (fNextConnect && nowMs() >= fNextConnect) connectStream();
+  if (fAppliedLevel >= 3 && fAux->active() && !fAux->trained()) return fAux->close();
   if (!fSession.generation()) return true;
   if (fStreamOnline) {
     Request request;
@@ -932,6 +924,7 @@ void PianoDp::run()
   constexpr unsigned kRestoreRetries = 3, kRestoreRetryMs = 100;
   unsigned restoreRetries = 0;
   uint64_t restoreDue = 0;
+  uint64_t cancelDue = 0;
   for (;;) {
     const bool asleepAtStart = fSleep.blockLive();
     bool needSample = false;
@@ -1055,9 +1048,32 @@ void PianoDp::run()
       else if (!restoreRetries) note("D3: shared route restore retry limit reached, lease retained");
       restoreDue = !restored && restoreRetries ? nowMs() + kRestoreRetryMs : 0;
     }
+    // Sleep may arrive after ordinary restore retries were exhausted. Retry
+    // while PM is waiting, including after a transient cancellation refusal.
+    if (fSleep.awaitingAck() && !restoreDue && aux.restorePending() && !aux.close()) {
+      restoreRetries = kRestoreRetries;
+      restoreDue = nowMs() + kRestoreRetryMs;
+    }
     if (!aux.active() && !aux.restorePending() && !fSession.generation() && !fNextConnect) fSleep.releaseWork();
     const bool streamPolling = fStreamOnline || fNextConnect;
     if (fStreamLock) IOLockUnlock(fStreamLock);
+    if (fSleep.takeAck()) {
+      acknowledgeSetPowerState();
+      cancelDue = 0;
+    } else if (!fSleep.awaitingAck()) {
+      cancelDue = 0;
+    } else if (!cancelDue) {
+      cancelDue = nowMs() + 700;
+    } else if (nowMs() >= cancelDue) {
+      const IOReturn result = pianopower::cancelSystemSleep("PianoDp", "the DP route did not close for suspend");
+      if (result == kIOReturnSuccess) {
+        if (fSleep.takeAck(true)) acknowledgeSetPowerState();
+        note("DP suspend cancelled: the route is still being retired");
+      } else {
+        note("DP suspend cancellation refused (%#x), still awaiting route retirement", result);
+        cancelDue = nowMs() + 1000;
+      }
+    }
     // One status line 3 minutes in when nothing came.
     if (statusDue && nowMs() >= statusDue) {
       statusDue = 0;
@@ -1069,6 +1085,7 @@ void PianoDp::run()
       }
     }
     uint64_t wakeDue = restoreDue && (!statusDue || restoreDue < statusDue) ? restoreDue : statusDue;
+    if (fSleep.awaitingAck() && cancelDue && (!wakeDue || cancelDue < wakeDue)) wakeDue = cancelDue;
     if (needSample || streamPolling) {
       const uint64_t sampleDue = nowMs() + 50;
       if (!wakeDue || sampleDue < wakeDue) wakeDue = sampleDue;

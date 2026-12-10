@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
-// X6 (2026-12-02, docs/drivers/sleep-wake-audit.md, docs/power.md §4): PianoDp's power-tree sleep model. The power thread's
-// setPowerState(kOff) refuses live admissions at once, wakes the worker and waits bounded for any in-flight work or route to close. An
-// unconfirmed quiesce must not freeze a live DP route, so the suspend is cancelled instead (pianopower::cancelSystemSleep,
-// piano-sleep-cancel=1). No MMIO runs in the power callback: the DP AUX/PHY blocks may already be clock-gated by another
-// driver's kOff. The C0 run-time rule (dpSleepBlocked in PianoDp.cpp, sleepGateRefuses below) refuses a live admission on a boot where
-// a suspend can happen unless the service is in the power tree with this lane and a suspend can be cancelled (2026-12-07: the rule
-// used to refuse on every piano-sleep=1 boot, which kept DP inert on the daily line although the feature ships on).
+// Admission and the deferred PM acknowledgement share a word. Only the worker
+// completes an outstanding acknowledgement, after retirement or a confirmed
+// platform veto. The power callback never touches hardware.
 namespace pianodp {
 
 // Whether a boot with system sleep (piano-sleep=1) refuses live DP admissions: never with sleep disabled at run time (pmset
@@ -19,9 +15,18 @@ constexpr bool sleepGateRefuses(bool sleepBoot, bool joined, bool cancelBoot, bo
 }
 
 struct SleepGate {
-  void suspend() { __atomic_fetch_or(&state, kAsleep, __ATOMIC_ACQ_REL); }
-  void resume() { __atomic_fetch_and(&state, ~kAsleep, __ATOMIC_ACQ_REL); }
+  bool suspend()
+  {
+    unsigned before = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    for (;;) {
+      const unsigned after = before | kAsleep | ((before & kBusy) ? kPending : 0u);
+      if (__atomic_compare_exchange_n(&state, &before, after, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return after & kPending;
+    }
+  }
+  void resume() { __atomic_fetch_and(&state, ~(kAsleep | kPending), __ATOMIC_ACQ_REL); }
   bool blockLive() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) & kAsleep; }
+  bool awaitingAck() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) & kPending; }
 
   // The worker claims the live path before touching the provider. Admission and kOff share one atomic word,
   // so an idle suspend can acknowledge immediately and a concurrent admission must either stop or be drained.
@@ -36,8 +41,17 @@ struct SleepGate {
   void releaseWork() { __atomic_fetch_and(&state, ~kBusy, __ATOMIC_RELEASE); }
   bool mayFreeze() const { return !(__atomic_load_n(&state, __ATOMIC_ACQUIRE) & kBusy); }
 
+  bool takeAck(bool cancelled = false)
+  {
+    unsigned before = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    while ((before & kPending) && (cancelled || !(before & kBusy)))
+      if (__atomic_compare_exchange_n(&state, &before, before & ~kPending, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return true;
+    return false;
+  }
+
  private:
-  static constexpr unsigned kAsleep = 1u, kBusy = 2u;
+  static constexpr unsigned kAsleep = 1u, kBusy = 2u, kPending = 4u;
   unsigned state = 0;
 };
 

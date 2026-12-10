@@ -437,17 +437,26 @@ bool DpAuxEngine::pushIdle()
     return false;
   }
   io().write(kLinkState, kMainlinkPushIdle);
-  const bool idle = io().waitSet(kLinkIrq, kMainlinkIdleSent, 1000, 10);
+  const bool idle = io().waitSet(kLinkIrq, kMainlinkIdleSent, 1000, 10, &activeTicket_);
   io().write(kLinkIrq, masks | ack);
   if (idle) videoOn_ = false;
   return idle;
+}
+
+bool DpAuxEngine::quiesceVideo()
+{
+  if (!mainlinkOn_) return true;
+  if (connected() && pushIdle()) return true;
+  // With fetch halted, the local enable readback can retire an unplugged or
+  // nonresponsive sink even when it cannot complete a graceful idle.
+  return stopMainlink();
 }
 
 bool DpAuxEngine::stopMainlink()
 {
   if (mainlinkOn_) {
     if (!combo_->ops_.ready(io().context, DpResource::LinkClocks)) return false;
-    if (videoOn_) pushIdle();
+    if (videoOn_ && connected()) pushIdle();
     io().write(kLinkState, 0);
     io().update(kMainlink, kMainlinkEnable, 0);
     const uint32_t control = io().read(kMainlink);

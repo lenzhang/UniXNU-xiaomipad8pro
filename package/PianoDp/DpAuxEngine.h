@@ -53,6 +53,7 @@ class DpAuxEngine {
   void setStage(unsigned stage) { stage_ = stage; }
   // The engine holds the shared route (from a route's acquisition to its verified restoration).
   bool active() const { return owns_; }
+  bool trained() const { return trained_; }
   // After a policy close: the next event of the same generation is discovered afresh, not taken as a repeat.
   void forget()
   {
@@ -72,6 +73,7 @@ class DpAuxEngine {
                                    DpDiscovery &result);
   bool sendVideo(); // The caller has already configured stream timing and pixel clocks.
   bool pushIdle();
+  bool quiesceVideo(); // DPU has acknowledged the external fetch halt.
 
   uint32_t lastAuxStatus() const { return lastAuxStatus_; }
 

@@ -507,7 +507,7 @@ void testSleepGate()
   SleepGate g;
   CHECK(!g.blockLive() && g.mayFreeze());
   // A suspend with no sink can acknowledge before the worker runs.
-  g.suspend();
+  CHECK(!g.suspend() && !g.takeAck());
   CHECK(g.blockLive() && g.mayFreeze() && !g.beginWork());
   g.resume();
   CHECK(!g.blockLive() && g.beginWork());
@@ -515,16 +515,22 @@ void testSleepGate()
   ticket.sleep = &g;
   CHECK(ticket.current());
   // In-flight training observes suspend before its next operation. A cancelled sleep retains the outstanding work.
-  g.suspend();
+  CHECK(g.suspend() && g.awaitingAck() && !g.takeAck());
   CHECK(g.blockLive() && !g.mayFreeze() && !g.beginWork() && !ticket.current());
   g.resume();
   CHECK(!g.blockLive() && !g.mayFreeze() && ticket.current());
-  g.suspend();
+  CHECK(g.suspend() && !g.takeAck(false));  // PM cancellation was refused.
   CHECK(g.blockLive() && !g.mayFreeze());
   g.releaseWork();
   CHECK(g.blockLive() && g.mayFreeze() && !g.beginWork());
+  CHECK(g.takeAck() && !g.takeAck() && !g.awaitingAck());
   g.resume();
   CHECK(!g.blockLive() && g.mayFreeze() && g.beginWork());
+  CHECK(g.suspend() && g.takeAck(true) && !g.takeAck(true) && !g.mayFreeze());
+  g.resume();
+  CHECK(g.suspend());
+  g.resume();
+  CHECK(!g.takeAck() && !g.awaitingAck());
 }
 
 void testSleepRule()
