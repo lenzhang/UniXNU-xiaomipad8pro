@@ -35,5 +35,6 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoCdsp "$P/PianoCdsp.cpp" "$P/P
 KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoCdsp/objects.json" "$KERNEL" \
   --library-prefix _piano_fw_ --library-prefix _Sm8750RpmhWriteActive --library-prefix _Sm8750RpmhReadActive \
+  --library-prefix _Sm8750RpmhSetIrqOnly \
   --library-prefix _adreno830_cdsp_cx_proxy \
   --library-prefix _piano_mm_votes --library-prefix _piano_aoss_ --library-prefix _sm8750_scm_owner | cut -c1-160 >&2

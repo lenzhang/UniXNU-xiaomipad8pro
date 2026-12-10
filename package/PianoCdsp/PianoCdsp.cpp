@@ -1132,6 +1132,7 @@ extern "C" void piano_cdsp_start(void) {
     PE_parse_boot_argn("piano-cdsp-map", &gKnobs.map, sizeof gKnobs.map);
     PE_parse_boot_argn("piano-cdsp-load-first", &gKnobs.loadFirst, sizeof gKnobs.loadFirst);
     PE_parse_boot_argn(PIANO_RPMH_IRQ_ONLY_ARG, &gRpmhIrqOnly, sizeof gRpmhIrqOnly);
+    Sm8750RpmhSetIrqOnly(gRpmhIrqOnly);  // same board-wide setting, including when the GPU is inactive
     if (gKnobs.delay > 600) gKnobs.delay = 600;
     if (gKnobs.map > 2) gKnobs.map = 0;
     gKnobs.loadFirst = gKnobs.loadFirst == 1;
