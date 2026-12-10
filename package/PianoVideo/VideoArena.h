@@ -403,7 +403,8 @@ struct PageArena {
   // after: done, or refused.
   volatile uint8_t *view(const Buffer &b)
   {
-    if (!held() || !b.capacity || b.surfaceOnly || !cpuTouched(b.type, true)) return nullptr;
+    if (!held() || !b.capacity || b.surfaceOnly || !cpuTouched(b.type, true) ||
+        (b.off & 4095) || b.off + viewLength(b) > uint64_t(count) * 4096) return nullptr;
     for (unsigned i = 0; i < viewCount; ++i) {
       if (views[i].type != b.type || views[i].index != b.index) continue;
       if (views[i].off == b.off && views[i].bytes == viewLength(b)) return views[i].va;
@@ -435,6 +436,18 @@ struct PageArena {
     arenaStage<Notes>(6, "view %llu done pages %llu", index, pages, Notes::nowUs() - began);
     return v.va;
   }
+  void dropView(uint32_t type, unsigned index)
+  {
+    for (unsigned i = 0; i < viewCount; ++i)
+      if (views[i].type == type && views[i].index == index) {
+        drop(i);
+        return;
+      }
+  }
+  void dropViews()
+  {
+    while (viewCount) drop(viewCount - 1);
+  }
   // Make the views exactly the CPU-touched buffers of a layout: one this session never touches goes (a parked arena's previous
   // session may have copied out where this one writes in place), a missing one is mapped. False when the kernel map refused
   // one; the views taken until then stay for the release.
@@ -455,7 +468,7 @@ struct PageArena {
   // empty afterwards, and nothing is held.
   void release()
   {
-    while (viewCount) drop(viewCount - 1);
+    dropViews();
     if (described) {
       api.undescribe();
       described = false;

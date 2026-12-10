@@ -34,6 +34,7 @@ struct SessionArena {
   // The session reads its pictures back through the CPU (copy-out), so every RAW slot of its layout is CPU-touched. False only
   // for a direct-output session, and decided before its arena is leased.
   bool copyOut = true;
+  bool loanRawViews = false; // Map decoder RAW on loan and drop the view when the consumer returns it.
   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
   explicit operator bool() const { return arena || view; }
   // The CPU view of one buffer's first byte, or null when the backing gave it none: nothing may be read or written there.

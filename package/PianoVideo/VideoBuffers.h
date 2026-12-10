@@ -107,7 +107,7 @@ struct Layout {
   // Ncap DPB/RAW pairs and guards, rounded to one L3 table's coverage.
   uint32_t arenaBytes() const {
     if (pixelBank) return (bytes + kArenaGranule - 1) & ~(kArenaGranule - 1);
-    return split ? roundedSpanBytes(bytes) : roundedArenaBytes(bytes);
+    return split ? uint32_t((uint64_t(bytes) + kArenaGranule - 1) & ~(uint64_t(kArenaGranule) - 1)) : roundedArenaBytes(bytes);
   }
   uint32_t backedBytes() const { return surfaceStart ? surfaceStart : arenaBytes(); }
   unsigned runs() const { return split ? 2 : 1; }
@@ -151,7 +151,7 @@ struct Layout {
   uint32_t dpbBytes() const { return av1 ? av1Geometry.dpb : vp9 ? vp9Geometry.dpb : hevc ? hevcGeometry.dpb : general ? geometry.dpb : kDpbBytes; }
   uint32_t uvOffset() const { return av1 ? av1Geometry.uvOffset : vp9 ? vp9Geometry.uvOffset : hevc ? hevcGeometry.uvOffset : general ? geometry.uvOffset : kUvOffset; }
   // The bitstream slot of this layout (E4): Linux's above-4K slot for a picture wider than 4096, else today's.
-  bool wide() const { return picWidth() > kWideLayoutWidth; }
+  bool wide() const { return picWidth() > kWideLayoutWidth || picHeight() > 2176; }
   uint32_t inputBytes() const
   {
     const uint32_t today = vp9 ? kInputBytesVp9 : kInputBytes;
@@ -167,8 +167,8 @@ struct Layout {
   {
     const uint64_t off = (uint64_t(bytes) + 16383) & ~16383ull;
     const uint64_t end = off + ((uint64_t(capacity) + 16383) & ~16383ull) + 16384; // invalid guard, including XNU page boundary
-    // Each run is one range at most; two runs together are the window at most.
-    if (!capacity || used >= kSlots || end - split > kArenaIovaBytes || end > kIovaWindowBytes)
+    // Before bank selection, the first run must fit the primary bank. A split pixel run may use the independent aperture.
+    if (!capacity || used >= kSlots || end - split > (split ? kPixelIovaBytes : kArenaIovaBytes))
       return false;
     Buffer &b = buf[used++];
     b = Buffer{};

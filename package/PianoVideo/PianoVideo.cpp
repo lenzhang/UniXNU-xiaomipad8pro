@@ -1287,7 +1287,7 @@ struct KernelHw {
         return refuseArena(bytes, "pages");
       }
     }
-    if (!backing->arena.takeViews(layout, a.copyOut)) {
+    if (!backing->arena.takeViews(layout, a.copyOut && !a.loanRawViews)) {
       delete backing;
       return refuseArena(bytes, "CPU views");
     }
@@ -1309,6 +1309,7 @@ struct KernelHw {
   void arenaFree(SessionArena &a, bool decay)
   {
     auto *backing = static_cast<ArenaBacking *>(a.owner);
+    if (backing) backing->arena.dropViews();
     a.owner = nullptr;
     a.arenaPages = nullptr;
     a.arena = nullptr;
@@ -1336,6 +1337,10 @@ struct KernelHw {
     if (session::arenaPark(env, arenaCache, backing, decay)) backing = nullptr;
     freeArena(backing);
     syncLedger();
+  }
+  void dropRawView(const SessionArena &a, unsigned index)
+  {
+    if (a.owner) static_cast<ArenaBacking *>(a.owner)->arena.dropView(session::Raw, index);
   }
   IOMemoryDescriptor *loanArena(const SessionArena &a, const session::Buffer &b)
   {
@@ -2141,6 +2146,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
     if (!owner->directPages) owner->directMode = 0;
   }
   mem.arena.copyOut = !owner->directMode;
+  mem.arena.loanRawViews = true;
   const bool resident=core.firstHfi;
   if (resident) {
     rc=core.prepareResidentSession(mem);
@@ -2348,6 +2354,7 @@ extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *fram
   NativeOwner &o=*owner;
   if(o.loans[frame->index]!=frame->memory||!o.tx.ledger.ownsRaw(frame->index,frame->token))return -22;
   const auto index=frame->index;const auto token=frame->token;
+  if (frame->cpu) o.core.hw.dropRawView(o.mem.arena, index);
   o.loans[index]->release();o.loans[index]=nullptr;*frame=native::Frame{};
   return o.tx.releaseOutput(index,token);
 }
