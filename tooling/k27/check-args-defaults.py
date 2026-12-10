@@ -107,7 +107,7 @@ def resolve_ident(repo, ident):
     header = repo / 'package/include/PianoDriverDefaults.h'
     paths = [header] if ident.startswith('kDefault') and ident.endswith('Level') and header.is_file() else sorted(repo.rglob('*'))
     for path in paths:
-        if path.suffix not in ('.h', '.hpp', '.c', '.cpp'):
+        if path.suffix not in ('.h', '.hpp', '.c', '.cpp') or not path.is_file():
             continue
         m = definition(ident).search(path.read_text(errors='replace'))
         if m:
@@ -203,6 +203,7 @@ SOURCE = (
 def self_test():
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
+        (repo / 'checkout.cpp').mkdir()
         (repo / 'drv.h').write_text('#define kFallback 243\nconstexpr uint64_t kBase = 0x9cb00000;\n')
         (repo / 'drv.cpp').write_text(SOURCE)
         rows_txt = ('\n# comment\n'
