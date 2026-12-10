@@ -109,7 +109,7 @@ boot_quiet_revert() {
     return 1
   fi
   # Stop the waiter before reverting its policy, including a pre-login apply.
-  if ! quiet_unload=$(bootout_if_loaded "system/$BOOT_QUIET_LABEL"); then
+  if ! quiet_unload=$(bootout_if_loaded "system/$BOOT_QUIET_LABEL" 2>&1); then
     say "boot quiet: could not unload the job; policy and files kept: $quiet_unload"
     return 1
   fi
@@ -207,11 +207,25 @@ retirement_gui_domains() {
   } | awk 'NF && !seen[$0]++'
 }
 
+launchctl_print_absent() {
+  case "$1:$2" in
+    3:*|113:*|*"Could not find service "*|*"Could not find domain "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # bootout_if_loaded SERVICE [PLIST]: the optional path identifies a loose Aqua job.
 bootout_if_loaded() {
-  bootout_info=$(launchctl print "$1" 2>/dev/null) || return 0
+  local out rc bootout_path bootout_error bootout_wait
+  rc=0
+  out=$(LC_ALL=C launchctl print "$1" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    launchctl_print_absent "$rc" "$out" && return 0
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
   if [ "$#" -eq 2 ]; then
-    bootout_path=$(printf '%s\n' "$bootout_info" | awk '$1 == "path" && $2 == "=" {print $3; exit}')
+    bootout_path=$(printf '%s\n' "$out" | awk '$1 == "path" && $2 == "=" {print $3; exit}')
     [ "$bootout_path" = "$2" ] || return 0
   fi
   # A one-shot job may exit between print and bootout. Verify the final state
@@ -233,14 +247,26 @@ wait_for_bootout() {
       fi
     else
       status=$?
-      case "$status:$detail" in
-        3:*|113:*|*"Could not find service "*) return 0 ;;
-      esac
+      launchctl_print_absent "$status" "$detail" && return 0
       printf 'could not confirm the previous instance exited (launchctl print exit %s%s)\n' "$status" "${detail:+: $detail}"
       return 1
     fi
     sleep 1
     elapsed=$((elapsed + 1))
+  done
+}
+
+# Check every candidate domain before retiring a receipt-tracked agent.
+bootout_receipt_agent() {
+  local accounts domains gui detail
+  accounts=$(local_login_accounts) ||
+    { say "$1: could not enumerate local login accounts"; return 1; }
+  domains=$(retirement_gui_domains "$2" "$accounts")
+  for gui in $domains; do
+    if ! detail=$(bootout_if_loaded "$gui/$2" 2>&1); then
+      say "$1: rollback bootout in $gui failed: $detail"
+      return 1
+    fi
   done
 }
 
@@ -590,22 +616,18 @@ if [ "$MODE" != --check ]; then
       old_label=
       case "$dest" in /Library/LaunchAgents/com.unixnu.piano-*.plist)
         old_label=${dest##*/}; old_label=${old_label%.plist}
-        domains=$(retirement_gui_domains "$old_label" "$(local_login_accounts)")
-        for gui in $domains; do
-          if ! detail=$(bootout_if_loaded "$gui/$old_label"); then
-            say "$dest: rollback bootout in $gui failed: $detail"
-            receipt_row >> "$STATE/receipt.tsv.new" || exit 1
-            FAILED=1
-            continue 2
-          fi
-        done ;;
+        if ! bootout_receipt_agent "$dest" "$old_label"; then
+          receipt_row >> "$STATE/receipt.tsv.new" || exit 1
+          FAILED=1
+          continue
+        fi ;;
       esac
       d=
       case "$kind" in
         daemon) d=system ;;
         agent) [ "$label" = "$old_label" ] || d=$(domain_of "$kind" "$label") ;;
       esac
-      if [ -n "$d" ] && ! detail=$(bootout_if_loaded "$d/$label"); then
+      if [ -n "$d" ] && ! detail=$(bootout_if_loaded "$d/$label" 2>&1); then
         say "$dest: rollback bootout in $d failed: $detail"
       elif restore_original; then continue; fi
       say "$dest: rollback failed; receipt and saved original kept"
@@ -696,7 +718,7 @@ retire_legacy_aqua_agents() {
     fi
     for legacy_gui in $legacy_domains; do
       # The same label can already be loaded from the bundle in another session.
-      if ! detail=$(bootout_if_loaded "$legacy_gui/$legacy_label" "$legacy_dest"); then
+      if ! detail=$(bootout_if_loaded "$legacy_gui/$legacy_label" "$legacy_dest" 2>&1); then
         say "$legacy_dest: bootout failed in $legacy_gui; will retry: $detail"
         return 1
       fi

@@ -607,7 +607,9 @@ exec /usr/bin/stat "$@"
     write(rig.tmp / 'bin/dscl', '''#!/bin/sh
 [ "$*" = '. -list /Users UniqueID' ] || exit 64
 echo dscl >> "$LAUNCHD/calls"
-printf '%s\\n' 'owner 501' 'secondary 502' 'secondary-alias 502'
+printf '%s\\n' 'owner 501'
+[ "${DSCL_FAIL:-0}" = 0 ] || { echo 'dscl: directory service unavailable' >&2; exit 1; }
+printf '%s\\n' 'secondary 502' 'secondary-alias 502'
 ''', 0o755)
     write(rig.tmp / 'bin/sleep', '#!/bin/sh\nexit 0\n', 0o755)
     # Keep all filesystem operations under the scratch root while exercising account discovery via PATH.
@@ -619,7 +621,7 @@ printf '%s\\n' 'owner 501' 'secondary 502' 'secondary-alias 502'
 
 def receipt_bootout_tests(tmp):
     print('2a. receipt rollback with duplicate GUI domains and asynchronous bootout')
-    label = 'com.unixnu.piano-receipt-test'
+    label = 'com.unixnu.piano-aerial-idle-still'
     service = f'gui/501/{label}'
     secondary = f'gui/502/{label}'
     dest = f'/Library/LaunchAgents/{label}.plist'
@@ -640,13 +642,15 @@ def receipt_bootout_tests(tmp):
     fi
     ''')
     for shell in SHELLS:
-        for row_kind, mode in (('agent', 'normal'), ('file', 'gone'), ('agent', 'stuck')):
-            tag = f'{Path(shell).name} {row_kind}/{mode}'
-            rig = Rig(tmp / Path(shell).name / mode, shell)
+        for row_kind, mode, install_mode in (
+                ('agent', 'normal', '--live'), ('file', 'gone', '--live'),
+                ('agent', 'stuck', '--live'), ('file', 'normal', '--boot')):
+            tag = f'{Path(shell).name} {install_mode} {row_kind}/{mode}'
+            rig = Rig(tmp / Path(shell).name / install_mode / mode, shell)
             installer = retirement_installer(rig)
             write(rig.tmp / 'bin/launchctl', shim, 0o755)
             rig.env['BOOTOUT_MODE'] = mode
-            job = job_plist(label, ['/usr/bin/true'], LaunchOnlyOnce=True)
+            job = job_plist(label, ['/usr/bin/true'], LimitLoadToSessionType='Aqua', LaunchOnlyOnce=True)
             tree = rig.files([('receipt-test', True, [(dest, '0644', job)])])
             row = tree['manifest.tsv'][0].splitlines(keepends=True)[-1]
             if row_kind == 'file':
@@ -655,7 +659,7 @@ def receipt_bootout_tests(tmp):
             path = write(rig.root(dest), job)
             write(rig.tmp / 'launchd/loaded', f'{service}\n{secondary}\n')
             rig.files([])
-            code, output = rig.run('--live', installer=installer)
+            code, output = rig.run(install_mode, installer=installer)
             check(rig.calls.count('dscl') == 1 and rig.calls.count(f'bootout {service}') == 1,
                   f'{tag}: the default, console and dscl domains produce one bootout')
             if mode == 'stuck':
@@ -664,13 +668,68 @@ def receipt_bootout_tests(tmp):
                 check(kept, f'{tag}: a stuck job leaves its plist and receipt for retry' + (f'\n{output}' if not kept else ''))
                 rig.env['BOOTOUT_MODE'] = 'gone'
                 code, output = rig.run('--live', installer=installer)
-            check(code == 0 and '--live done: ok' in output and not path.exists() and not receipt.read_bytes()
+            check(code == 0 and f'{install_mode} done: ok' in output and not path.exists() and not receipt.read_bytes()
                   and not rig.loaded() and 'Boot-out failed' not in output,
                   f'{tag}: confirmed absence permits receipt rollback' + (f'\n{output}' if code else ''))
             print_count = 3 if mode == 'normal' else 2
             check(rig.calls.count(f'print {service}') == print_count and rig.calls.count(f'print {secondary}') == 2
                   and rig.calls.count(f'print gui/0/{label}') == 1 and rig.calls.count(f'bootout {secondary}') == 1,
                   f'{tag}: each domain is checked once, plus unload verification for the loaded jobs')
+
+
+def receipt_query_tests(tmp):
+    print('2a. receipt rollback when launchd or account discovery cannot be queried')
+    label = 'com.unixnu.piano-receipt-test'
+    dest = f'/Library/LaunchAgents/{label}.plist'
+    first_service = f'gui/0/{label}'
+    loaded = {f'gui/501/{label}', f'gui/502/{label}'}
+    shim = LAUNCHCTL.replace('  print) ', f'''  print)
+    if [ "$2" = '{first_service}' ]; then
+      printf '%s\\n' "$PRINT_DETAIL" >&2; exit "$PRINT_RC"
+    fi
+    ''')
+    cases = (
+        ('esrch', 3, '3: No such process', 0),
+        ('enoent', 113, '113: Could not find service', 0),
+        ('missing-service', 1, f'Could not find service "{label}" in domain', 0),
+        ('missing-domain', 1, 'Could not find domain for system', 0),
+        ('eio', 5, '5: Input/output error', 0),
+        ('dscl', 113, '113: Could not find service', 1),
+    )
+    for shell in SHELLS:
+        for name, rc, detail, dscl_fail in cases:
+            tag = f'{Path(shell).name} {name}'
+            rig = Rig(tmp / Path(shell).name / name, shell)
+            installer = retirement_installer(rig)
+            original = job_plist(label, ['/usr/bin/false'])
+            job = job_plist(label, ['/usr/bin/true'])
+            path = write(rig.root(dest), original)
+            rig.files([('receipt-test', True, [(dest, '0644', job)])])
+            code, output = rig.run('--boot', installer=installer)
+            if code:
+                check(False, f'{tag}: earlier install records the job\n{output}')
+                continue
+            receipt = rig.root('/private/var/db/piano-userland/receipt.tsv')
+            saved = rig.root('/private/var/db/piano-userland/prev' + dest)
+            row = receipt.read_bytes()
+            services = loaded | {first_service} if rc == 5 else loaded
+            write(rig.tmp / 'launchd/loaded', '\n'.join(sorted(services)) + '\n')
+            write(rig.tmp / 'bin/launchctl', shim, 0o755)
+            rig.env.update(PRINT_RC=str(rc), PRINT_DETAIL=detail, DSCL_FAIL=str(dscl_fail))
+            rig.files([])
+            code, output = rig.run('--boot', installer=installer)
+            if rc == 5 or dscl_fail:
+                diagnostic = 'could not enumerate local login accounts' if dscl_fail else detail
+                kept = (code == 1 and '--boot done: failed' in output and diagnostic in output
+                        and rig.loaded() == services and not any(c.startswith('bootout ') for c in rig.calls)
+                        and path.is_file() and path.read_bytes() == job and receipt.read_bytes() == row
+                        and saved.read_bytes() == original)
+                check(kept, f'{tag}: query failure leaves jobs, plist, receipt and saved original for retry'
+                      + ('' if kept else f'\n{output}'))
+            else:
+                check(code == 0 and '--boot done: ok' in output and not path.exists() and not receipt.read_bytes()
+                      and not rig.loaded() and f'bootout {first_service}' not in rig.calls and detail not in output,
+                      f'{tag}: an absent service or domain permits quiet retirement' + (f'\n{output}' if code else ''))
 
 
 def legacy_aqua_overlay_tests(tmp):
@@ -2281,6 +2340,7 @@ def main():
         installer_tests(tmp / 'i')
         reload_tests(tmp / 'reload')
         receipt_bootout_tests(tmp / 'receipt-bootout')
+        receipt_query_tests(tmp / 'receipt-query')
         charge_default_tests(tmp / 'charge')
         if sys.platform == 'darwin':
             bundle_seal_tests(tmp / 'bundle-seal')

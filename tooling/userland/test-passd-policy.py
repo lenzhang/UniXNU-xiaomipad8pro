@@ -26,6 +26,9 @@ with (p / 'calls').open('a') as f: f.write(' '.join(a) + '\\n')
 if s.get('fail') == a[0]: sys.exit(5)
 rc = 0
 if a[0] == 'print':
+    if a[1] == s.get('print_error'):
+        print('5: Input/output error', file=sys.stderr)
+        sys.exit(5)
     rc = 0 if (a[1] == 'gui/501' and s['gui']) or a[1] in s['loaded'] else 113
 elif a[0] == 'print-disabled':
     if a[1] == 'gui/501' and not s['gui']: sys.exit(113)
@@ -269,6 +272,42 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertIn('PASS disabled=true loaded=false', out)
             self.assertNotIn(target, self.model(rig)['loaded'])
+
+    def test_initial_print_errors_keep_policy_state(self):
+        target = 'gui/501/com.apple.passd'
+        agent = 'gui/501/com.unixnu.piano-passd-policy'
+        for shell in base.SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as d:
+                rig = self.rig(Path(d), shell)
+                self.model(rig, print_error=target)
+                rc, out = rig.run('--live')
+                self.assertEqual(rc, 1, out)
+                self.assertIn('5: Input/output error', out)
+                self.assertIn(target, self.model(rig)['loaded'])
+                self.assertNotIn(f'bootout {target}', rig.calls)
+                self.assertFalse(self.state(rig, 'applied').exists())
+                self.assertEqual(self.state(rig, 'original').read_text(), 'default\n')
+
+                self.model(rig, print_error=None)
+                rc, out = rig.run('--live')
+                self.assertEqual(rc, 0, out)
+                receipt = rig.root('/private/var/db/piano-userland/receipt.tsv')
+                rows = receipt.read_bytes()
+                self.model(rig, loaded=[agent], print_error=agent)
+                rig.files([])
+                rc, out = rig.run('--live')
+                self.assertEqual(rc, 1, out)
+                self.assertIn('5: Input/output error', out)
+                self.assertIn(agent, self.model(rig)['loaded'])
+                self.assertNotIn(f'bootout {agent}', rig.calls)
+                self.assertEqual(receipt.read_bytes(), rows)
+                self.assertTrue(self.state(rig, 'applied').is_file())
+                self.assertEqual(self.state(rig, 'original').read_text(), 'default\n')
+
+                self.model(rig, print_error=None)
+                rc, out = rig.run('--live')
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(receipt.read_bytes(), b'')
 
     def test_remove_tolerates_agent_and_passd_disappearing_during_bootout(self):
         target = 'gui/501/com.apple.passd'

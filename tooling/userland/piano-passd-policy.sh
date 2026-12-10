@@ -30,8 +30,21 @@ status() {
 fail() { status "FAIL $*"; exit 1; }
 gui() { launchctl print "$DOMAIN" >/dev/null 2>&1; }
 loaded() { launchctl print "$TARGET" >/dev/null 2>&1; }
+launchctl_print_absent() {
+  case "$1:$2" in
+    3:*|113:*|*"Could not find service "*|*"Could not find domain "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 bootout_if_loaded() {
-  launchctl print "$1" >/dev/null 2>&1 || return 0
+  local out rc elapsed detail
+  rc=0
+  out=$(LC_ALL=C launchctl print "$1" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    launchctl_print_absent "$rc" "$out" && return 0
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
   # A service can exit on its own, or remain registered briefly after bootout.
   launchctl bootout "$1" >/dev/null 2>&1
   elapsed=0
@@ -39,10 +52,8 @@ bootout_if_loaded() {
     if detail=$(LC_ALL=C launchctl print "$1" 2>&1 >/dev/null); then
       [ "$elapsed" -lt 10 ] || return 1
     else
-      case "$?:$detail" in
-        3:*|113:*|*"Could not find service "*) return 0 ;;
-      esac
-      return 1
+      launchctl_print_absent "$?" "$detail"
+      return $?
     fi
     sleep 1
     elapsed=$((elapsed + 1))
