@@ -2287,8 +2287,13 @@ bool liveUp(LiveHost &h, HostStartWitness &witness)
     const unsigned count = h.x.maxPorts < 16 ? h.x.maxPorts : 16;
     for (unsigned i = 1; i <= count; ++i) h.last[i - 1] = gHal.rd(portscAt(h.x, i)) & ~kPortChangeBits;
   }
+  if (!witness.current() || (h.qmp.locked && !piano_usbc_combo_lease.publishUsb3(h.qmp.flipped))) {
+    loanFailure("role-witness-before-publication");
+    source.revoke();
+    gReturnSafe = gArgs.handoff == 6 ? appleDown(h.x) && liveHostEnd(h) : liveHostEnd(h, &h.pr);
+    return false;
+  }
   h.active = true;
-  if (h.qmp.locked) piano_usbc_combo_lease.publishUsb3(h.qmp.flipped);
   gLoan.started();
   note("usb-a2b loan HOST deadline-ms %llu root-port-up", (unsigned long long)gLoan.deadline);
   h.start = nowMs();
@@ -2693,6 +2698,7 @@ void portManager(IOService *self)
         powerReady && (!gSw.strict || liveStrictGate(ucsiFresh, w, sinkHost, portGeneration, panAfter, &route, gLive.active,
                                                      &noPanAdmit, ownLeaseBits(lease)));
     const bool detached = ucsiFresh && !w.ucsi.connected; // only a confirmed detach rearms a loan
+    if (sleeping || !hostWitness || !wantsUsb3 || !rs.enabled) lease.cancelRequest(piano_usbc_combo_lease);
     // A UFP partner the gate keeps in device mode (we sink without piano-usbhost-sinkhost=1, or an unknown direction): once per change.
     const int gateWhy = gArgs.handoff != 6 || !ready || !v.connected || v.role.role != Role::host ? 0 :
         hostWitness ? 1 : !powerReady ? 5 : needsSource && !gSw.source ? 6 : legacyWitness ? 4 : v.vbus == 0 ? 2 : 3;

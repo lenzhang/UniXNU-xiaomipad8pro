@@ -2032,13 +2032,24 @@ void hubSequence(unsigned pin, bool flip, bool unplugMonitorFirst)
     port.display.mdssOn = port.display.mdpClock = port.display.vbifClock = true;
     CHECK(port.display.gated >= 2);
   }
-  setCable(port.charging, false);
-  port.published.revoke();
+  if (!unplugMonitorFirst) {
+    setCable(port.charging, false);
+    port.published.revoke();
+  }
   port.retire();
   CHECK(port.sleep.takeAck() == !unplugMonitorFirst && !port.sleep.takeAck());
   CHECK(port.usbPhy.started && port.usbPhy.stores.size() == ssStores);
   port.finishUsb3();
   port.loan.parked(true);
+  if (unplugMonitorFirst) {
+    port.usbPhy.glue = port.display.mdssOn = port.display.mdpClock = port.display.vbifClock = false;
+    const auto usbStores = port.usbPhy.stores.size();
+    const auto dpStores = port.wire.stores.size();
+    setCable(port.charging, false);
+    port.published.revoke();
+    CHECK(port.sleep.blockLive() && port.usbPhy.stores.size() == usbStores && port.wire.stores.size() == dpStores);
+    port.usbPhy.glue = port.display.mdssOn = port.display.mdpClock = port.display.vbifClock = true;
+  }
   port.sleep.resume();
   port.charging.sleeping = false;
   ++port.charging.wakes;

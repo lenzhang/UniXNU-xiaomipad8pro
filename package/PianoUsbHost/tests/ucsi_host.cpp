@@ -919,10 +919,10 @@ static void testSharedVbusHandoff()
   // A confirmed connector change withdraws that witness even with an attached port notification.
   w.panSeen = true;
   w.pan.mux = kMuxUsb3;
-  contract.connector_event = 1;
+  piano_contract_revoke_port(&contract);
   piano_contract_invalidate(&contract, PIANO_CONTRACT_CHANGED, 1);
   CHECK(!gate(now, true) && pianousbhost::portView(w).connected && !w.ucsi.valid);
-  contract.connector_event = 0;
+  contract.port_revoked = 0;
   contract.status_valid = 1;
   contract.sink = 1;
   put32(contract.status_raw, ufp);
@@ -1004,7 +1004,15 @@ static void testSharedLoanNotify()
     } else {
       exchange(owner, wire, at + 40);
       CHECK(owner.connector_event && !owner.status_valid);
-      CHECK(sample(interrupted, piano_usbc_observe(&owner, 1, 1, at + 40), at + 40) == LoanEnd::relay);
+      const auto held = piano_usbc_observe(&owner, 1, 1, at + 40);
+      CHECK((held.host_flags & PIANO_USBC_HOST_STATUS_HELD) && sample(interrupted, held, at + 40) == LoanEnd::none);
+      uint64_t checked = at + 60;
+      while (!owner.port_revoked && checked < held.expires_ms) {
+        exchange(owner, wire, checked);
+        checked += 20;
+      }
+      CHECK(owner.port_revoked && owner.port_generation != last.generation);
+      CHECK(sample(interrupted, piano_usbc_observe(&owner, 1, 1, checked), checked) == LoanEnd::relay);
     }
     CHECK(interrupted.returning());
     interrupted.returned(true, true, true);

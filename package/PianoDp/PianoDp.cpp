@@ -446,7 +446,12 @@ class PianoDp : public IOService {
   DpTrainingTicket fLastTicket;
   uint64_t fRouteRetryDue = 0;
   unsigned fRouteRetries = 0;
-  static constexpr unsigned kRouteRetries = 60, kRouteRetryMs = 250;
+  static constexpr unsigned kRouteRetryMs = 250;
+  static unsigned routeRetries(uint8_t pin)
+  {
+    // USB may still be in a 25 s Apple start or one of its bounded retries.
+    return pinInfo(pin).usb3 ? 400 : 60;
+  }
   bool fHaveLast = false, fKeepUsb2 = true, fRefused = false;
   unsigned fAppliedLevel = 0;
   uint32_t fAppliedKey = ~0u;
@@ -686,10 +691,10 @@ void PianoDp::connectStream()
       fSession.begin(fTicket);
       Request request{.action = pianodpd::Action::connect, .generation = fSession.generation()};
       const Connection connection{fSink, timing, fLink};
-      ++fConnectTries;
       const IOReturn status = scanout(request, &connection, &source);
       reason = status == kIOReturnBusy ? Result::busy :
                status == kIOReturnSuccess ? request.result : Result::backend;
+      if (reason != Result::busy) ++fConnectTries;
       if (reason != Result::ok && reason != Result::busy)
         note("D5: %ux%u@%u refused (try %u of %u): %s", timing.horizontal.active, timing.vertical.active,
              (timing.refresh16_16 + 32768) >> 16, fConnectTries, kConnectTries, scanoutResultName(reason));
@@ -1023,7 +1028,7 @@ void PianoDp::run()
         // the event is kept so a later switch change re-admits it without a new PAN.
         const bool route = activeDpRoute(training) != 0;
         fRouteRetryDue = 0;
-        fRouteRetries = route ? kRouteRetries : 0;
+        fRouteRetries = route ? routeRetries(training.pin) : 0;
         fHaveLast = route;
         if (route) {
           fLastRoute = training;
@@ -1080,7 +1085,7 @@ void PianoDp::run()
         if (level && !aux.active() && !aux.restorePending() && fHaveLast && pianousbc::lanesAllowed(fLanes, fLastRoute.pin) &&
             lastRouteCurrent()) {
           fRefused = false;
-          fRouteRetries = kRouteRetries;
+          fRouteRetries = routeRetries(fLastRoute.pin);
           restoreRetries = trainLink(fLastRoute, aux, fLastTicket) ? kRestoreRetries : 0;
           restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
         }
@@ -1092,7 +1097,7 @@ void PianoDp::run()
     uint32_t lostGeneration;
     if (!fSleep.blockLive() && aux.routeLost(lostGeneration)) {
       if (fHaveLast && pinInfo(fLastRoute.pin).usb3 && piano_usbc_combo_lease.usb3Changing() && lastRouteCurrent()) {
-        fRouteRetries = kRouteRetries;
+        fRouteRetries = routeRetries(fLastRoute.pin);
         fRouteRetryDue = nowMs() + kRouteRetryMs;
       } else {
         IOSimpleLockLock(fLock);
@@ -1127,7 +1132,7 @@ void PianoDp::run()
       restoreDue = nowMs() + kRestoreRetryMs;
     }
     if (!aux.active() && !aux.restorePending() && !fSession.generation() && !fNextConnect) fSleep.releaseWork();
-    const bool streamPolling = fStreamOnline || fNextConnect;
+    const bool streamPolling = fStreamOnline;
     if (fStreamLock) IOLockUnlock(fStreamLock);
     if (fSleep.takeAck()) {
       acknowledgeSetPowerState();
@@ -1158,6 +1163,7 @@ void PianoDp::run()
     }
     uint64_t wakeDue = restoreDue && (!statusDue || restoreDue < statusDue) ? restoreDue : statusDue;
     if (fRouteRetryDue && !aux.active() && (!wakeDue || fRouteRetryDue < wakeDue)) wakeDue = fRouteRetryDue;
+    if (fNextConnect && (!wakeDue || fNextConnect < wakeDue)) wakeDue = fNextConnect;
     if (fSleep.awaitingAck() && cancelDue && (!wakeDue || cancelDue < wakeDue)) wakeDue = cancelDue;
     if ((needSample && !fSleep.blockLive()) || streamPolling) {
       const uint64_t sampleDue = nowMs() + 50;

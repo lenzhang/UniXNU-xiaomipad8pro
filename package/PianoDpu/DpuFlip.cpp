@@ -963,10 +963,12 @@ bool mapDpDma(unsigned slot, uint32_t bytes, void *&pixels)
       if (!mapped && !gDpArena.owns(slot)) completeDpFrame(slot);
     }
     const uint32_t frameAfter = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
+    const uint32_t irqAfter = gHw.rd(kMdp + kTopIntrStatus);
+    const uint32_t underruns = irqAfter == UINT32_MAX ? irqAfter : (irqAfter | flipPendingUnderruns(false)) & flip::kUnderrunBits;
     const uint64_t elapsed = nowUs() - started;
     IOLockUnlock(lock);
-    note("DP DMA map slot %u pages %u, flip lock %llu us, INTF1 %08x -> %08x: %s", slot, count,
-         (unsigned long long)elapsed, frameBefore, frameAfter, mapped ? "mapped" : "failed");
+    note("DP DMA map slot %u pages %u, flip lock %llu us, INTF1 %08x -> %08x, underruns %#x: %s", slot, count,
+         (unsigned long long)elapsed, frameBefore, frameAfter, underruns, mapped ? "mapped" : "failed");
   }
   if (memory) {
     if (pinned) memory->complete(kIODirectionOut);
@@ -993,10 +995,12 @@ bool retireDpDma(bool fetchRetired)
     for (unsigned slot = 0; slot < kSlotCount; ++slot)
       ok &= completeDpFrame(slot);
   const uint32_t frameAfter = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
+  const uint32_t irqAfter = gHw.rd(kMdp + kTopIntrStatus);
+  const uint32_t underruns = irqAfter == UINT32_MAX ? irqAfter : (irqAfter | flipPendingUnderruns(false)) & flip::kUnderrunBits;
   const uint64_t elapsed = nowUs() - started;
   IOLockUnlock(lock);
-  if (mapped) note("DP DMA retire: flip lock %llu us, INTF1 %08x -> %08x: %s", (unsigned long long)elapsed,
-                   frameBefore, frameAfter, ok ? "retired" : "held");
+  if (mapped) note("DP DMA retire: flip lock %llu us, INTF1 %08x -> %08x, underruns %#x: %s", (unsigned long long)elapsed,
+                   frameBefore, frameAfter, underruns, ok ? "retired" : "held");
   return ok;
 }
 

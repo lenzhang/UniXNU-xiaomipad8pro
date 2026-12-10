@@ -273,6 +273,24 @@ void testLeaseCoexistence()
 void testSingleLeaseClaim()
 {
   for (bool flipped : {false, true}) {
+    PianoUsbComboLease borrowed;
+    QmpLoanLease waiter;
+    CHECK(borrowed.borrowUsb3ForDp(flipped));
+    CHECK(!borrowed.publishUsb3(flipped) && !borrowed.retireUsb3(flipped));
+    CHECK(!waiter.claimUsb3(borrowed, flipped) && waiter.requested && borrowed.usb3Changing());
+    CHECK(!borrowed.claimUsb2Host() && !borrowed.claimDp(false, flipped));
+    borrowed.releaseDp(true);
+    CHECK(!borrowed.borrowUsb3ForDp(flipped) && waiter.claimUsb3(borrowed, flipped));
+    CHECK(waiter.usb3 && !waiter.requested && borrowed.publishUsb3(flipped));
+    CHECK(borrowed.claimDp(true, flipped));
+    borrowed.releaseDp();
+    CHECK(waiter.releaseUsb3(borrowed) && !borrowed.word());
+    CHECK(borrowed.borrowUsb3ForDp(flipped) && !waiter.claimUsb3(borrowed, flipped));
+    waiter.cancelRequest(borrowed);
+    CHECK(!borrowed.usb3Changing());
+    borrowed.releaseDp(true);
+    CHECK(!borrowed.word());
+
     PianoUsbComboLease word;
     QmpLoanLease hold;
     CHECK(hold.claimUsb3(word, flipped));
@@ -430,6 +448,16 @@ void testXhciGate()
 // before the access, a drop mid-poll stops the poll at once (no unwind attempted, no further QMP read).
 void testGatedReads()
 {
+  {
+    QmpModel m = fresh();
+    Hal h{m};
+    m.unreadable = pianohw::kGcc + kGccUsb3PhyGdsc;
+    CHECK(!qmpUp(h, false).tried && m.stores.empty());
+    m.unreadable = kQmp + kDpComPowerDown;
+    auto up = qmpUp(h, false);
+    CHECK(!up.ok && up.tried && !up.phyTouched);
+    CHECK(qmpDown(h, &up).ok && !m.phyGdsc && !m.aux && !m.comAux && !m.ref);
+  }
   {
     // The drop fires on the BCR read: the read is gated, the store never happens.
     QmpModel m = fresh();

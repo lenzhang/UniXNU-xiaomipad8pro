@@ -68,13 +68,13 @@ template <class Hal> bool qmpClocked(Hal &h)
 }
 
 // One MMIO read behind the same gate as a store (every read of the QMP sequence is gated too: a read with the clocks dropped
-// would latch stale bus zeroes - or stall the bus - exactly like a store). False: nothing was read, *v untouched.
+// would latch stale bus zeroes or stall). An unavailable readback cannot feed an RMW.
 template <class Hal> bool qmpGatedRead(Hal &h, uint64_t pa, uint32_t &v, bool phyWindow)
 {
   if (!h.glueClocked()) return false;
   if (phyWindow && !qmpClocked(h)) return false;
   v = h.rd(pa);
-  return true;
+  return v != UINT32_MAX;
 }
 
 namespace detail {
@@ -88,11 +88,12 @@ template <class Hal> Poll gatedPoll(Hal &h, uint64_t pa, uint32_t mask, uint32_t
 {
   uint32_t t = 0;
   for (;;) {
-    if (!h.glueClocked() || (phyWindow && !qmpClocked(h))) {
+    uint32_t found;
+    if (!qmpGatedRead(h, pa, found, phyWindow)) {
       if (waited) *waited = t;
       return Poll::clockLost;
     }
-    if ((h.rd(pa) & mask) == want) {
+    if ((found & mask) == want) {
       if (waited) *waited = t;
       return Poll::matched;
     }
@@ -193,6 +194,10 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
   uint32_t gdsc = 0;
   if (!qmpGatedRead(h, kGcc + kGccUsb3PhyGdsc, gdsc, false)) {
     r.why = "the clocks read off before the GDSC read";
+    return r;
+  }
+  if ((gdsc & (kGdscPwrOn | kGdscSwCollapse)) == (kGdscPwrOn | kGdscSwCollapse)) {
+    r.why = "the QMP domain is collapsing";
     return r;
   }
   if (!(gdsc & kGdscPwrOn)) {
@@ -325,6 +330,10 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
     }
     r.pipeVote = !(pipe & kCbcrClkEnable);
   }
+  if (detail::gatedPoll(h, kGcc + kGccUsb3PhyPipe, kCbcrClkOff, 0, 10000, 100, nullptr, false) != detail::Poll::matched) {
+    r.why = "the SuperSpeed PIPE clock did not come on";
+    return r;
+  }
   unsigned stores = 0, glueStores = 0;
   if (!selectRealPipe(h, stores, glueStores)) {
     r.why = "the clocks read off before a QSCRATCH store: the real PIPE not selected";
@@ -344,8 +353,9 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
     return r;
   }
   r.pipeMux &= 3u;
-  if (r.pipeMux != kPipeMuxPhy || (r.extraInp & kQscratchSsDisable)) {
-    r.why = "the pipe mux or EXTRA_INP did not read back";
+  if (r.pipeMux != kPipeMuxPhy || !branchOn(r.pipeBranch) || (r.extraInp & kQscratchSsDisable) ||
+      (r.qsGeneral & (kQsPipeUtmiClkDis | kQsPipeUtmiClkSel | kQsPipe3PhystatusSw))) {
+    r.why = "the SuperSpeed PIPE route did not read back";
     return r;
   }
   r.ok = true;
@@ -423,7 +433,7 @@ template <class Hal> QmpDownResult qmpDown(Hal &h, QmpUpResult *up)
   const auto restore = [&](uint64_t addr, uint32_t mask, uint32_t saved, bool &owed) {
     if (!owed) return true;
     uint32_t word = 0;
-    if (!qmpGatedRead(h, addr, word, false) || word == ~0u) return false;
+    if (!qmpGatedRead(h, addr, word, false)) return false;
     if ((word & mask) != (saved & mask)) {
       if (!h.glueClocked()) return false;
       h.wr(addr, (word & ~mask) | (saved & mask));
@@ -443,6 +453,7 @@ template <class Hal> QmpDownResult qmpDown(Hal &h, QmpUpResult *up)
          restore(kGcc + kGccUsb3PhyGdsc, kGdscSwCollapse | kGdscWaitMask | kGdscRetainFf,
                  up->gdscFound, up->gdscWasOff);
   if (!r.ok) r.why = "a QMP clock, domain or reset vote could not be restored";
+  else up->ok = up->tried = false;
   return r;
 }
 
@@ -472,13 +483,20 @@ inline QmpDownAdmission qmpDownAdmission(bool stopped, uint32_t word)
 // USB3 route answers the UTMI host's question without touching the word). A release the word refuses (a DP2 dock still pins
 // the route) keeps the local claim: the next pass retries, nothing leaks.
 struct QmpLoanLease {
-  bool usb3 = false, usb2 = false;
+  bool usb3 = false, usb2 = false, requested = false;
   unsigned flipped = 0;   // the claimed USB3 route's orientation witness (1 normal, 2 reverse), recorded at claim time
   bool claimUsb3(PianoUsbComboLease &l, bool flip)
   {
     if (usb3) return true;
     flipped = flip ? 2 : 1;
-    return usb3 = l.claimUsb3(flip);
+    usb3 = l.claimUsb3(flip);
+    requested = !usb3 && l.requestBorrowedUsb3();
+    return usb3;
+  }
+  void cancelRequest(PianoUsbComboLease &l)
+  {
+    if (requested) l.cancelUsb3Request();
+    requested = false;
   }
   bool claimUsb2Host(PianoUsbComboLease &l)
   {

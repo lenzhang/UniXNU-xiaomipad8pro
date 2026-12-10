@@ -123,7 +123,7 @@ static void testLease()
   CHECK(lease.claimDp(true, true) && !lease.releaseUsb3(true) && !lease.claimUsb2Host());
   lease.releaseDp();
   CHECK(lease.releaseUsb3(true) && !lease.word());
-  CHECK(lease.borrowUsb3ForDp(false) && lease.word() == (1u | PianoUsbComboLease::kDp) && !lease.claimUsb2Host());
+  CHECK(lease.borrowUsb3ForDp(false) && (lease.word() & 7u) == (1u | PianoUsbComboLease::kDp) && !lease.claimUsb2Host());
   lease.releaseDp(true);
   CHECK(!lease.word());
 }

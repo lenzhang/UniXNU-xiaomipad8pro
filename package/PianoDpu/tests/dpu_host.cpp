@@ -205,7 +205,7 @@ static void testRegisterClockLoss()
   const Fault faults[] = {
     {kGcc + kGccDispAhb, 0x80000000, kDispCc + kCcAhb},
     {kGcc + kGccDispAhb, UINT32_MAX, kMdss + kMdssIntrStatus},
-    {kDispCc + kCcMdssGdsc, 0x80000001, kMdp + kTopIntrClear},
+    {kDispCc + kCcMdssGdsc, 0x80000001, kMdp + kTopIntrStatus},
     {kDispCc + kCcMdssGdsc, 0, kMdp + kCtlBase + kCtlFlush},
     {kDispCc + kCcAhb, 0x80000000, kMdp + kLmBase + kLmOutSize},
     {kDispCc + kCcMdp, UINT32_MAX, kMdp + kIntfBase + kIntfEn},

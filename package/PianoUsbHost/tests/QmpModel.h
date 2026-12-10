@@ -31,6 +31,7 @@ struct QmpModel {
   std::vector<std::string> violations;
   std::map<uint64_t, unsigned> reads;            // every MMIO read, per address (the gated reads are visible here)
   std::function<bool(uint64_t)> dropOnRead;      // the clocks drop right after this read returns (the value is still delivered)
+  uint64_t unreadable = 0;
   unsigned stores_ = 0;
   uint64_t timeUs = 0;
   bool started = false;          // the PCS start bits were written
@@ -55,8 +56,8 @@ struct QmpModel {
     uint32_t v = 0;
     if (pa == kTcsrUsb3ClkRef) v = ref ? 1u : 0u;
     else if (pa >= kGcc && pa < kGcc + 0x100000) v = glue ? gccWord(uint32_t(pa - kGcc)) : (kCbcrClkOff);
-    else if (pa == kQscratch + kQsGeneralCfg) v = qsGeneral;
-    else if (pa == kQscratch + kQscratchExtraInp) v = extraInp;
+    else if (pa == kQscratch + kQsGeneralCfg) { CHECK(glue); v = qsGeneral; }
+    else if (pa == kQscratch + kQscratchExtraInp) { CHECK(glue); v = extraInp; }
     else if (pa >= kQmp && pa < kQmp + kQmpBytes) {
       CHECK(glue && phyGdsc && aux && comAux && ref && !bcrUsb3 && !bcrDp);
       const uint64_t off = pa - kQmp;
@@ -73,7 +74,7 @@ struct QmpModel {
       dropOnRead = nullptr;
       glue = false;
     }
-    return v;
+    return pa == unreadable ? UINT32_MAX : v;
   }
   void wr(uint64_t pa, uint32_t v)
   {

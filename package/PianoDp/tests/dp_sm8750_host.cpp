@@ -556,6 +556,20 @@ void testUsb2HostBeside()
     CHECK(hw.regs[kXhci + 0x20] == 1 && hw.regs[kPipe] == 0x4020);
     CHECK(aux.close() && lease.retireUsb3(flip) && lease.releaseUsb3(flip) && !lease.word());
   }
+  for (bool flip : {false, true}) {
+    PianoUsbComboLease lease;
+    Board hw;
+    hw.deviceHalted();
+    hw.usb3(flip);
+    DpSm8750 board(hw.io(), lease);
+    DpComboPhy combo(board.ops());
+    DpAuxEngine aux(2, combo);
+    CHECK(aux.hpd(route(4, flip)));
+    CHECK(!lease.claimUsb3(flip) && lease.requestBorrowedUsb3() && lease.usb3Changing());
+    CHECK(aux.close() && !lease.borrowUsb3ForDp(flip) && lease.claimUsb3(flip));
+    CHECK(lease.publishUsb3(flip) && aux.hpd(route(4, flip)));
+    CHECK(aux.close() && lease.retireUsb3(flip) && lease.releaseUsb3(flip) && !lease.word());
+  }
   // dioRoute: only C/E change; D/F already carry USB; A/B stay unsupported.
   for (uint8_t pin = 0; pin != 8; ++pin) {
     const PinInfo p = pinInfo(pin), on = dioRoute(p, true), off = dioRoute(p, false);
