@@ -23,7 +23,22 @@ using proc_t=void *;
 using IOReturn=int;
 using wait_result_t=int;
 using thread_t=std::thread *;
+// The paravirt user client's host build (tests/vt_contract_host.cpp builds the real
+// PianoVideoVTParavirt.cpp over this shim) needs these kernel names too. mach_port_t is the
+// SDK's own typedef; it needs no substitute here.
+using vnode_t=void *;
+using io_user_reference_t=uint64_t;
+using UInt32=uint32_t;
+using IOByteCount=uint64_t;
+using IOOptionBits=uint32_t;
 constexpr int kIOReturnNotFound=-1,kIOReturnNotPermitted=-2,kIOReturnNoMemory=-3;
+constexpr int kIOReturnSuccess=0,kIOReturnBadArgument=-4,kIOReturnUnsupported=-5,kIOReturnNotOpen=-6,
+              kIOReturnNoResources=-7,kIOReturnNotReady=-8;
+constexpr IOOptionBits kIOMemoryKernelUserShared=IOOptionBits(0x02000000),kIOMemoryPhysicallyContiguous=IOOptionBits(0x01000000),
+                        kIOMemoryMapperNone=IOOptionBits(0xffffffff);
+constexpr unsigned kIOServiceSynchronous=1;
+constexpr unsigned long page_size=16384;
+struct IOExternalMethodDispatch;
 constexpr int kIOMapAnywhere=0,kIODirectionInOut=0,kIOExternalMethodArgumentsCurrentVersion=0,KERN_SUCCESS=0,THREAD_UNINT=0;
 constexpr int kIOMapReadOnly=1,kIODirectionOut=2;
 inline task_t kernel_task=nullptr;
@@ -85,6 +100,8 @@ class OSObject {
   std::atomic<unsigned> refs{1};
 public:
   virtual ~OSObject()=default;
+  virtual bool init(){return true;}
+  virtual void free(){}
   void retain(){++refs;}
   void release(){if(!--refs)delete this;}
 };
@@ -98,22 +115,15 @@ public:
 };
 class OSIterator:public OSObject {public:OSObject *getNextObject(){return nullptr;}};
 struct IOExternalMethodArguments {
-  unsigned version=0,selector=0,scalarInputCount=0;
+  unsigned version=0,selector=0,scalarInputCount=0,scalarOutputCount=0;
   const uint64_t *scalarInput=nullptr;
+  uint64_t *scalarOutput=nullptr;
   const void *structureInput=nullptr;
   void *structureOutput=nullptr;
   size_t structureInputSize=0,structureOutputSize=0;
 };
 using IOExternalMethodArgumentsOpaque=IOExternalMethodArguments;
-class IOUserClient:public OSObject {
-public:
-  virtual IOReturn callExternalMethod(uint32_t,IOExternalMethodArguments *){std::abort();}
-  virtual IOReturn clientClose(){return 0;}
-  OSObject *copyProperty(const char *){return nullptr;}
-};
-class IOUserClient2022:public IOUserClient {
-public:virtual IOReturn externalMethod(uint32_t s,IOExternalMethodArgumentsOpaque *a){return callExternalMethod(s,a);}
-};
+class IOUserClient;
 class IOService:public OSObject {
 public:
   inline static IOService *matchingService=nullptr;
@@ -123,9 +133,34 @@ public:
     return matchingService;
   }
   static IOService *copyMatchingService(OSDictionary *){return nullptr;}
+  static IOService *getResourceService(){static IOService resources;return &resources;}
+  virtual bool start(IOService *){return true;}
   virtual IOReturn newUserClient(task_t,task_t,unsigned,void *,IOUserClient **){return -1;}
-  OSIterator *getClientIterator(){return nullptr;}
+  bool attach(IOService *){return true;}
+  void detach(IOService *){}
+  void registerService(unsigned){}
   void setProperty(const char *,const char *){}
+  void setProperty(const char *,uint64_t,unsigned){}
+  OSIterator *getClientIterator(){return nullptr;}
+};
+
+class IOUserClient:public IOService {
+public:
+  virtual bool initWithTask(task_t,void *,UInt32,OSDictionary *){return true;}
+  virtual IOReturn callExternalMethod(uint32_t,IOExternalMethodArguments *){std::abort();}
+  virtual IOReturn clientClose(){return 0;}
+  virtual IOReturn externalMethod(uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,
+                                  OSObject *,void *){return -9;}
+  virtual IOReturn registerNotificationPort(mach_port_t,UInt32,io_user_reference_t){return 0;}
+  virtual void terminate(){}
+  bool isInactive(){return false;}
+  static OSObject *copyClientEntitlement(task_t,const char *){return nullptr;}
+  OSObject *copyProperty(const char *){return nullptr;}
+};
+class IOUserClient2022:public IOUserClient {
+public:
+  using IOUserClient::externalMethod;
+  virtual IOReturn externalMethod(uint32_t s,IOExternalMethodArgumentsOpaque *a){return callExternalMethod(s,a);}
 };
 class IOMemoryMap:public OSObject {
   uintptr_t base;
@@ -133,9 +168,11 @@ class IOMemoryMap:public OSObject {
 public:
   IOMemoryMap(uintptr_t b,uint64_t n):base(b),length(n){}
   uintptr_t getVirtualAddress(){return base;}
+  uintptr_t getAddress(){return base;}
   uint64_t getLength(){return length;}
 };
 class IOMemoryDescriptor:public OSObject {
+protected:
   uintptr_t base=0;
   uint64_t length=0;
 public:
@@ -156,7 +193,7 @@ public:
   uint64_t getLength()const{return length;}
   int prepare(){assert(base);return 0;}
   int complete(){assert(base);return 0;}
-  IOMemoryMap *createMappingInTask(task_t task,uint64_t,int flags,uint64_t=0,uint64_t=0){
+  virtual IOMemoryMap *createMappingInTask(task_t task,uint64_t,int flags,uint64_t=0,uint64_t=0){
     assert(task==kernel_task&&(flags==(kIOMapAnywhere|kIOMapReadOnly)||(allowInOut&&flags==kIOMapAnywhere))&&base);
     return new IOMemoryMap(base,length);
   }
@@ -199,4 +236,94 @@ inline int piano_video_native_encoder_close(uint32_t){std::abort();}
 struct SurfacePublisher {
   void clean(const uint8_t *p,uint64_t bytes){assert(p&&bytes);}
   void finish(){}
+};
+
+// ---------------------------------------------------------------------------
+// The paravirtualization user client's host surface. tests/vt_contract_host.cpp defines
+// PIANO_VIDEO_VT_PARAVIRT_HOST_TEST and builds the real PianoVideoVTParavirt.cpp over this
+// shim; only what that translation unit uses, under the same names the kernel headers
+// carry, so the source itself needs no test branch of its own.
+struct kmod_info_t { char name[64]; };
+inline kmod_info_t g_kernel_kmod_info{{"PianoVideo"}};
+struct OSMetaClass {
+  static void *preModLoad(const char *){return (void *)1;}
+  static bool postModLoad(void *){return true;}
+};
+#define OSTypeAlloc(type) new type
+#define OSDeclareDefaultStructors(name)
+#define OSDefineMetaClassAndStructors(name, superclass)
+#define kOSBooleanTrue ((OSObject *)8)   // never null: a missing entitlement must not compare equal
+
+// The sysctl_oid the registration writes. Only the fields it touches, and only the
+// pieces the host needs of the handlers: registerService/sysctl never run in the tests.
+#include <cerrno>
+constexpr int CTLTYPE_INT=1,CTLFLAG_RW=(1<<30),CTLFLAG_LOCKED=0x20000000,CTLFLAG_OID2=(1<<26),OID_AUTO=-1;
+constexpr uint32_t SYSCTL_OID_VERSION=1;
+struct sysctl_req { int newptr=0; };
+struct sysctl_oid {
+  struct sysctl_oid *oid_parent; int oid_number; uint32_t oid_kind; const char *oid_name;
+  int (*oid_handler)(struct sysctl_oid *,void *,int,struct sysctl_req *);
+  const char *oid_fmt; const char *oid_descr; uint32_t oid_version;
+};
+inline sysctl_oid sysctl__kern_children;
+inline int sysctl_handle_int(struct sysctl_oid *,int *,int,struct sysctl_req *){return 0;}
+inline void sysctl_register_oid(struct sysctl_oid *){}
+
+// The owning task as the paravirt client reads it. The test's task struct names its pid through
+// the hook; every other call is the quiet "not a WebKit GPU process" path.
+inline int (*proc_pid_hook)(proc_t)=nullptr;
+inline int proc_pid(proc_t p){return proc_pid_hook?proc_pid_hook(p):1;}
+inline proc_t get_bsdtask_info(task_t t){return reinterpret_cast<proc_t>(t);}
+inline const char *proc_best_name(proc_t){return "vt-xpc";}
+inline const char *cs_identity_get(proc_t){return nullptr;}
+inline bool csproc_get_platform_binary(proc_t){return false;}
+inline const char *csproc_get_teamid(proc_t){return nullptr;}
+inline const char *vnode_getname(vnode_t){return nullptr;}
+inline void vnode_putname(const char *){}
+inline void vnode_put(vnode_t){}
+extern "C" inline vnode_t proc_getexecutablevnode(proc_t){return nullptr;}
+
+// The send-buffer and capture-region descriptor. The host map is the same allocation: which
+// task it lands in never matters to a test, only that the client's message survives to be
+// parsed out of it. `allocated` lets a case find its send buffer by the order selector0 built
+// it in, so it can place its message bytes exactly where the kernel reads them.
+class IOBufferMemoryDescriptor:public OSObject {
+public:
+  std::vector<uint8_t> data;
+  inline static std::vector<IOBufferMemoryDescriptor *> allocated;
+  explicit IOBufferMemoryDescriptor(uint64_t bytes):data(size_t(bytes)){allocated.push_back(this);}
+  ~IOBufferMemoryDescriptor(){
+    for(unsigned i=0;i<allocated.size();++i) if(allocated[i]==this) {allocated.erase(allocated.begin()+i);break;}
+  }
+  static IOBufferMemoryDescriptor *inTaskWithOptions(task_t,IOOptionBits,uint64_t bytes,uint64_t){
+    return new IOBufferMemoryDescriptor(bytes);
+  }
+  static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t,IOOptionBits,uint64_t bytes,uint64_t){
+    return new IOBufferMemoryDescriptor(bytes);
+  }
+  void *getBytesNoCopy(){return data.data();}
+  uint64_t getPhysicalSegment(uint64_t at,uint64_t *left,IOOptionBits){
+    if(left)*left=data.size()-at;
+    return 0x900000+at;
+  }
+  IOMemoryMap *createMappingInTask(task_t,uint64_t,int,uint64_t=0,uint64_t=0){
+    return new IOMemoryMap(uintptr_t(data.data()),data.size());
+  }
+};
+
+// The reply queue selector0 builds: exists, maps and accepts an enqueue. No test drains it;
+// the paravirt's own sendToGuest never runs (the scripted host transport answers inline).
+class QueueMemoryDescriptor:public IOMemoryDescriptor {
+public:
+  QueueMemoryDescriptor(){base=1;length=256*1024;}
+  IOMemoryMap *createMappingInTask(task_t,uint64_t,int,uint64_t=0,uint64_t=0) override{
+    return new IOMemoryMap(base,length);
+  }
+};
+class IOSharedDataQueue:public OSObject {
+public:
+  static IOSharedDataQueue *withCapacity(uint64_t){return new IOSharedDataQueue;}
+  IOMemoryDescriptor *getMemoryDescriptor(){return new QueueMemoryDescriptor;}
+  void setNotificationPort(mach_port_t){}
+  bool enqueue(void *bytes,uint32_t size){(void)bytes;(void)size;return true;}
 };

@@ -431,7 +431,142 @@ static void capabilitiesTests(bool wide,bool hevcL61=false){
     }
   }
 }
+// ---------------------------------------------------------------------------
+// Row 66 R1: the refused-message note of the paravirtualization user client. A wallpaper that
+// yielded to a player stays parked/lease-pending and keeps asking; the transport keeps refusing
+// its dfrm, and the paravirt selector used to log one full line per refused message (plus a
+// snapshot under the frame log). This builds the real user-client translation unit over the
+// kernel shim with a scripted host transport, so a burst of refusals lands on exactly the
+// boundary the bound lives on. The busy/lease answer itself stays the VTHost tests' business
+// (tests/vt_cancel_host.cpp parkCases and friends).
+#include "vt_cancel_kernel_shim.h"
+#define PIANO_VIDEO_VT_PARAVIRT_HOST_TEST
+#include "../vt/PianoVideoVTParavirt.cpp"
+
+static std::atomic<int> stubHostRc{0};   // every message's transport answer, chosen by the case
+extern "C" {
+bool droidvm_vthost_available() {return true;}
+void *droidvm_vthost_client_open(void *, bool (*)(void *, const uint8_t *, uint32_t), void *, int, vtclient::Identity) {return (void *)1;}
+void droidvm_vthost_client_close(void *) {}
+void droidvm_vthost_uuid_removed(void *, const uint8_t *) {}
+int droidvm_vthost_message(void *, const uint8_t *, uint32_t, const uint32_t *, unsigned) {return stubHostRc.load();}
+void piano_video_late_init_PianoVideoVTParavirt() {}   // the class registration the real module load runs
+}
+
+struct StubTask { int pid; };
+static int stubTaskPid(proc_t process) { return static_cast<StubTask *>(process)->pid; }
+
+// One opened paravirt user client: the real initWithTask/start/selectors with the scripted
+// transport behind selector 3. Selector 0 built exactly one send buffer, the last one in the
+// shim's list, so a case writes its message bytes straight into the place the kernel reads them.
+static const uint8_t kSession[16] = {0x5e,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};   // the UUID it registers and sends under
+struct ParavirtClient {
+  AppleVideoToolboxParavirtualizationUserClient *uc = nullptr;
+  IOBufferMemoryDescriptor *send = nullptr;
+  StubTask task;
+  explicit ParavirtClient(int pid) : task{pid} {
+    proc_pid_hook = stubTaskPid;
+    uc = new AppleVideoToolboxParavirtualizationUserClient();   // the kernel's OSTypeAlloc zeroes the object first
+    CHECK(uc->initWithTask(&task, nullptr, 0, nullptr));
+    CHECK(uc->start(nullptr));
+    uint64_t bytes = 0x4000, out[4];
+    IOExternalMethodArguments a{};
+    a.scalarInputCount = 1; a.scalarInput = &bytes; a.scalarOutputCount = 4; a.scalarOutput = out;
+    CHECK(uc->externalMethod(0, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess && a.scalarOutputCount == 3);
+    send = IOBufferMemoryDescriptor::allocated.back();
+    CHECK(send && send->data.size() >= vtwire::HeaderBytes);
+    IOExternalMethodArguments u{};
+    u.structureInput = kSession; u.structureInputSize = sizeof kSession;
+    CHECK(uc->externalMethod(1, &u, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+  }
+  ~ParavirtClient() { uc->clientClose(); uc->free(); uc->release(); }
+};
+
+// A refused (or accepted) dfrm through the real selector 3: the session UUID the client
+// registered and one request id, answered by whatever the scripted transport was set to.
+static void sendDfrm(ParavirtClient &c, uint64_t request) {
+  vtwire::Writer w(static_cast<uint8_t *>(c.send->getBytesNoCopy()), uint32_t(c.send->data.size()));
+  w.header(vtwire::cc("dfrm"), vtwire::FlagRequest, kSession, request);
+  CHECK(w.ok() && w.size() == vtwire::HeaderBytes);
+  uint64_t length = vtwire::HeaderBytes, status = 0;
+  IOExternalMethodArguments a{};
+  a.scalarInputCount = 1; a.scalarInput = &length; a.scalarOutputCount = 1; a.scalarOutput = &status;
+  CHECK(c.uc->externalMethod(3, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+  CHECK(status == uint64_t(int64_t(stubHostRc.load())));
+}
+
+// The trace snapshots this pid's messages took: ring records written under its pid.
+static unsigned countSnapshots(uint32_t pid) {
+  unsigned found = 0;
+  for (const auto &r : droidvm_vtpv_log) if (r.pid == pid) ++found;
+  return found;
+}
+
+static void refusedNoteTests() {
+  const int parkStatus = -12903;   // kBadState: the parked/lease-pending dfrm answer
+  {
+    // The burst a parked wallpaper drives: 1000 refused messages from one pid give today's
+    // full line once, then one summary line per 60 s carrying the refusals since it.
+    ParavirtClient wallpaper(101);
+    std::vector<std::string> log;
+    ioLogCapture = &log;
+    stubHostRc = parkStatus;
+    testClockMs = 1;   // the test clock's own epoch, off the real steady clock
+    for (unsigned i = 0; i < 1000; ++i) sendDfrm(wallpaper, 109);
+    CHECK(log.size() == 1);   // the first refusal keeps today's line, byte for byte, and nothing else
+    CHECK(log.front() == "PianoVideoVT V5c: send-event request 109 flags 1 decision host-transport-rejected status -12903\n");
+    CHECK(countSnapshots(101) == 1);
+    testClockMs = 61000;   // one window later the next refused message earns the summary line
+    sendDfrm(wallpaper, 109);
+    CHECK(log.size() == 2);   // at most two lines out of the burst: the first and the summary
+    CHECK(log.back() == "PianoVideoVT V5c: send-event request 109 flags 1 decision host-transport-rejected status -12903 summary pid 101 refusals 1000\n");
+    CHECK(countSnapshots(101) == 2);   // the snapshot follows the note events, not the messages
+    testClockMs = 0;
+    ioLogCapture = nullptr;
+  }
+  {
+    // Two pids each get their own first line; a pid's later refusals stay quiet.
+    ParavirtClient first(102), second(103);
+    std::vector<std::string> log;
+    ioLogCapture = &log;
+    stubHostRc = parkStatus;
+    sendDfrm(first, 201);
+    sendDfrm(second, 202);
+    CHECK(log.size() == 2);
+    CHECK(log.front() == "PianoVideoVT V5c: send-event request 201 flags 1 decision host-transport-rejected status -12903\n");
+    CHECK(log.back() == "PianoVideoVT V5c: send-event request 202 flags 1 decision host-transport-rejected status -12903\n");
+    sendDfrm(first, 203);
+    CHECK(log.size() == 2);
+    ioLogCapture = nullptr;
+  }
+  {
+    // Under the frame log an accepted message still logs and samples per message, and a
+    // refused one keeps the full first line: nothing else about the logging changed.
+    ParavirtClient player(104);
+    std::vector<std::string> log;
+    ioLogCapture = &log;
+    pianovideo::decodeQuiet = 0;
+    stubHostRc = 0;
+    sendDfrm(player, 301);
+    stubHostRc = parkStatus;
+    sendDfrm(player, 302);
+    unsigned perMessage = 0, dispatched = 0, refusedFull = 0;
+    for (const auto &line : log) {
+      if (line.find("received count ") != std::string::npos) ++perMessage;
+      if (line.find("decision host-dispatched status 0") != std::string::npos) ++dispatched;
+      if (line.find("decision host-transport-rejected status -12903") != std::string::npos) ++refusedFull;
+    }
+    CHECK(perMessage == 2);      // both messages keep their per-message trace line
+    CHECK(dispatched == 1);     // the accepted one's own decision line
+    CHECK(refusedFull == 1);    // the refused one keeps today's full line
+    CHECK(countSnapshots(104) == 2);   // the accepted message (every one) and the refused first
+    pianovideo::decodeQuiet = 1;
+    ioLogCapture = nullptr;
+  }
+}
+
 int main() {
+  refusedNoteTests();
   streamTests();hevcContractTests();hevcConfigSeiTests();capabilitiesTests(false);capabilitiesTests(true);
   hevcLevel61Tests();capabilitiesTests(false,true);capabilitiesTests(true,true);
   uint8_t sample[252], au[287];
@@ -565,5 +700,5 @@ int main() {
     CHECK(!vtcontract::jpegReply(jh,reply,67)); // a reply that does not fit is refused whole, never truncated
   }
   formatScratchTests();
-  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PV-JPEG-no-hardware PASS; format scratch 9/9");return 0;
+  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PV-JPEG-no-hardware PASS; refused-note 3/3; format scratch 9/9");return 0;
 }
