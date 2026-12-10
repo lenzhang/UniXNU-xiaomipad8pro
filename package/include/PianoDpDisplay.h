@@ -9,7 +9,6 @@ constexpr char kBootArg[] = "piano-dpu-dp";
 constexpr char kScanoutFunction[] = "PianoDpuDpScanout";
 constexpr char kHeadFunction[] = "NativeGopDisplayDpHead";
 constexpr char kSubmitFunction[] = "PianoDpSubmit";
-constexpr char kStreamArg[] = "piano-dp-stream";
 constexpr uint32_t kVersion = 3;
 
 constexpr bool enabled(uint32_t arg) { return arg == 1; }
@@ -27,10 +26,13 @@ constexpr bool streamRequested(uint32_t arg)
 // (native-gop-display-flip, panel-only, NativeGopDisplay.cpp) stay on; the DP pipes are disjoint (INTF_0/CTL1/LM4+/DMA4-5) and the
 // panel's fixed 120 Hz owns the inherited MDP clock (DpuDpKernel's budget). Still off next to any panel-route reprogram:
 // piano-dpu-refresh and the external-presentation M3 pair reprogram the panel rate. Direct scanout claims DMA4/5.
+constexpr char kStreamArg[] = "piano-dp-stream";
+constexpr uint32_t kDefaultDpStream = 2;
+
 template <class Read>
 Stream streamProfile(Read arg)
 {
-  const unsigned stream = arg(kStreamArg, 0);
+  const unsigned stream = arg(kStreamArg, kDefaultDpStream);
   const bool hardwarePair = arg("piano-dpu-dyn-refresh", 0) && arg("native-gop-display-builtin", 1) != 1;
   if (!streamRequested(stream) || !enabled(arg(kBootArg, 1)) || arg("piano-dpu", pianoboot::kDefaultDpuLevel) != 2 || arg("piano-dpu-flip", 4) != 4 ||
       arg("piano-dpu-smmu", 3) != 3 || arg("piano-dp", pianoboot::kDefaultDpLevel) != 2 || arg("piano-dp-train", 1) != 1 ||

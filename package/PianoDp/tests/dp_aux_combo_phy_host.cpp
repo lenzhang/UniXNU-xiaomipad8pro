@@ -1593,7 +1593,7 @@ void testStreamLifecycle()
   // the DP stream structure now coexists with the live 120 Hz panel and the panel's GOP flip.
   const auto boot = [&](const char *key, uint32_t fallback) { return args.contains(key) ? args.at(key) : fallback; };
   CHECK(!streamRequested(0) && streamRequested(1) && streamRequested(2) && !streamRequested(3));
-  CHECK(streamProfile(boot) == Stream::off);
+  CHECK(streamProfile(boot) == Stream::desktop);
   args[kStreamArg] = 1;
   CHECK(streamProfile(boot) == Stream::pattern);
   args[kStreamArg] = 2;

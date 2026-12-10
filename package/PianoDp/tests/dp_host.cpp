@@ -506,31 +506,25 @@ void testSleepGate()
   // Awake at rest: the live path is open and the freeze needs nothing.
   SleepGate g;
   CHECK(!g.blockLive() && g.mayFreeze());
-  // The power thread's kOff: admissions blocked at once, the worker owes a confirmation.
+  // A suspend with no sink can acknowledge before the worker runs.
   g.suspend();
-  CHECK(g.blockLive() && !g.mayFreeze());
-  // The ladder still holds the route: the bounded wait must keep refusing the freeze.
-  g.confirm(true, false);
-  CHECK(g.blockLive() && !g.mayFreeze());
-  // A pending restore ladder may still touch the PHY: still not freezable.
-  g.confirm(false, true);
-  CHECK(!g.mayFreeze());
-  // The route and the stream are down, nothing pending: the quiesce is confirmed.
-  g.confirm(false, false);
-  CHECK(g.blockLive() && g.mayFreeze());
-  // A late port event that finds work again re-opens the debt: the worker reports honestly and the freeze waits.
-  g.confirm(true, true);
-  CHECK(g.blockLive() && !g.mayFreeze());
-  g.confirm(false, false);
-  CHECK(g.blockLive() && g.mayFreeze());
-  // kOn (also after a cancelled suspend): the ladder re-admits on its next pass.
+  CHECK(g.blockLive() && g.mayFreeze() && !g.beginWork());
   g.resume();
-  CHECK(!g.blockLive() && g.mayFreeze());
-  // A fresh suspend after a resume owes its confirmation again.
+  CHECK(!g.blockLive() && g.beginWork());
+  pianodp::DpTrainingTicket ticket;
+  ticket.sleep = &g;
+  CHECK(ticket.current());
+  // In-flight training observes suspend before its next operation. A cancelled sleep retains the outstanding work.
   g.suspend();
-  CHECK(!g.mayFreeze());
-  g.confirm(false, false);
-  CHECK(g.mayFreeze());
+  CHECK(g.blockLive() && !g.mayFreeze() && !g.beginWork() && !ticket.current());
+  g.resume();
+  CHECK(!g.blockLive() && !g.mayFreeze() && ticket.current());
+  g.suspend();
+  CHECK(g.blockLive() && !g.mayFreeze());
+  g.releaseWork();
+  CHECK(g.blockLive() && g.mayFreeze() && !g.beginWork());
+  g.resume();
+  CHECK(!g.blockLive() && g.mayFreeze() && g.beginWork());
 }
 
 void testSleepRule()

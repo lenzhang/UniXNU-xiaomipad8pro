@@ -6,6 +6,7 @@
 // notification is PianoPower's (PianoMca.c), and the switch, PHY and controller writes a plug would need are levels >= 2 (docs
 // section 6); the "plan" below only names them for the log. Facts: DpHw.h (glink, fsa, qmp, DT).
 #pragma once
+#include "DpSleepGate.h"
 #include <stdint.h>
 #include "DpHw.h"
 
@@ -146,11 +147,13 @@ struct DpTrainingTicket {
   Witness witness = nullptr;
   uint64_t epoch = 0;
   uint8_t orientation = 0;
+  const SleepGate *sleep = nullptr;
 
   DpTrainingTicket() = default;
   DpTrainingTicket(const DpTrainingHpd &source, uint32_t gen) : hpd(&source), generation(gen) {}
   bool current() const
   {
+    if (sleep && sleep->blockLive()) return false;
     if (!revoked_)
       revoked_ = (hpd && !hpd->current(generation)) || (witness && !witness(epoch, orientation)) ||
                  (hpd && !hpd->current(generation));
