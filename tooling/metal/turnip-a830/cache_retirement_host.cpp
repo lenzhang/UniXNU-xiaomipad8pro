@@ -456,7 +456,7 @@ int main(int argc, char **argv)
                "0 waits, 0 releases while a job of the snapshot executed\n", sustained ? "PASS" : "FAIL");
    std::printf("%s the reviewed kernel's rule under the same 1000 turns: 0 let go, the queue grew to 1000 records (the growth "
                "P1.1 names)\n", reviewed ? "PASS" : "FAIL");
-   std::puts("PASS count cap 4096 under a stalled CP: 8 slices of 250 ms, then one record more; CP moving: 2 waits let all go");
+   std::printf("PASS count cap %u under a stalled CP: 8 slices of 250 ms, then one record more; CP moving: 2 waits let all go\n", DARWIN_RETIRE_CAP);
    std::puts("PASS byte cap 256 MiB: 300 MiB waits the budget stalled, one record more; 2 waits let all go; the first record always fits");
    std::puts("PASS kept for another reason: one wait per free at the cap, one record more; a lost fence wait fails the push; the "
              "capacity retry's drain waits once behind the held fence");
