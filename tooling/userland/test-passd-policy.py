@@ -40,6 +40,9 @@ elif a[0] in ('enable', 'disable'):
     s['overrides'][a[1].rsplit('/', 1)[1]] = a[0] == 'disable'
 elif a[0] == 'bootout':
     s['loaded'] = [x for x in s['loaded'] if x != a[1]]
+    if a[1] in s.get('bootout_races', []):
+        print('Boot-out failed: 3: No such process', file=sys.stderr)
+        rc = 3
 elif a[0] == 'bootstrap':
     label = pathlib.Path(a[2]).stem
     if s['overrides'].get(label): sys.exit(119)
@@ -55,6 +58,7 @@ class PolicyTests(unittest.TestCase):
         rig = base.Rig(tmp, shell)
         base.write(tmp / 'bin/launchctl', LAUNCHCTL, 0o755)
         base.write(tmp / 'bin/id', '#!/bin/sh\necho "${TEST_UID:-0}"\n', 0o755)
+        base.write(tmp / 'bin/sleep', '#!/bin/sh\nexit 0\n', 0o755)
         rig.env['TEST_UID'] = '0'
         state = {'gui': gui, 'overrides': {} if prior is None else {'com.apple.passd': prior},
                  'loaded': ['gui/501/com.apple.passd'] if gui and loaded else []}
@@ -255,6 +259,32 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(rc, 1, out)
                 self.assertTrue(self.state(rig, 'original').is_file())
                 self.assertTrue(rig.root('/usr/local/libexec/piano-passd-policy').is_file())
+
+    def test_apply_tolerates_passd_disappearing_during_bootout(self):
+        target = 'gui/501/com.apple.passd'
+        with tempfile.TemporaryDirectory() as d:
+            rig = self.rig(Path(d), '/bin/sh')
+            self.model(rig, bootout_races=[target])
+            rc, out = rig.run('--live')
+            self.assertEqual(rc, 0, out)
+            self.assertIn('PASS disabled=true loaded=false', out)
+            self.assertNotIn(target, self.model(rig)['loaded'])
+
+    def test_remove_tolerates_agent_and_passd_disappearing_during_bootout(self):
+        target = 'gui/501/com.apple.passd'
+        agent = 'gui/501/com.unixnu.piano-passd-policy'
+        with tempfile.TemporaryDirectory() as d:
+            rig = self.rig(Path(d), '/bin/sh', prior=True)
+            rc, out = rig.run('--live')
+            self.assertEqual(rc, 0, out)
+            self.model(rig, loaded=[target, agent], bootout_races=[target, agent])
+            rig.files([])
+            rc, out = rig.run('--live')
+            self.assertEqual(rc, 0, out)
+            self.assertIn('RESTORED original=true', out)
+            self.assertEqual([c for c in rig.calls if c.startswith('bootout ')], [f'bootout {agent}', f'bootout {target}'])
+            self.assertEqual(self.model(rig)['loaded'], [])
+            self.assertFalse(self.state(rig, 'original').exists())
 
     def test_removal_before_first_login_and_off_profile(self):
         for shell in base.SHELLS:

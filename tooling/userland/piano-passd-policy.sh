@@ -30,6 +30,24 @@ status() {
 fail() { status "FAIL $*"; exit 1; }
 gui() { launchctl print "$DOMAIN" >/dev/null 2>&1; }
 loaded() { launchctl print "$TARGET" >/dev/null 2>&1; }
+bootout_if_loaded() {
+  launchctl print "$1" >/dev/null 2>&1 || return 0
+  # A service can exit on its own, or remain registered briefly after bootout.
+  launchctl bootout "$1" >/dev/null 2>&1
+  elapsed=0
+  while :; do
+    if detail=$(LC_ALL=C launchctl print "$1" 2>&1 >/dev/null); then
+      [ "$elapsed" -lt 10 ] || return 1
+    else
+      case "$?:$detail" in
+        3:*|113:*|*"Could not find service "*) return 0 ;;
+      esac
+      return 1
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+}
 override() {
   # A failed print is an error, never an absent/default override. Match the
   # complete label, not a regexp in which dots would match arbitrary characters.
@@ -65,9 +83,9 @@ if [ "$MODE" = --remove ] && [ "$uid" = 0 ] && [ "${PIANO_USERLAND_NOCHOWN:-0}" 
   exec /usr/bin/sudo -u '#501' /bin/sh "$0" --remove
 fi
 # Removal stops the agent before taking the lock, so it cannot re-disable passd
-# after rollback. A failed bootout is checked rather than silently ignored.
-if [ "$MODE" = --remove ] && launchctl print "$AGENT" >/dev/null 2>&1; then
-  launchctl bootout "$AGENT" >/dev/null 2>&1 || fail 'cannot unload policy agent'
+# after rollback.
+if [ "$MODE" = --remove ]; then
+  bootout_if_loaded "$AGENT" || fail 'cannot unload policy agent'
 fi
 if [ "$MODE" = --check ]; then
   if ! gui; then say 'PENDING gui/501 absent; check again after login'; exit 0; fi
@@ -101,7 +119,7 @@ if [ "$MODE" = --remove ]; then
       launchctl disable "$TARGET" || fail 'restoring original disable failed'
       current=$(override) || fail 'cannot verify original disable'
       [ "$current" = true ] || [ "$current" = disabled ] || fail 'original disable not restored'
-      if loaded; then launchctl bootout "$TARGET" || fail 'original disabled job remains loaded'; fi
+      bootout_if_loaded "$TARGET" || fail 'original disabled job remains loaded'
     else
       launchctl enable "$TARGET" || fail 'enable failed; receipt kept'
       current=$(override) || fail 'cannot verify restored override'
@@ -134,8 +152,7 @@ if [ "$current" != true ] && [ "$current" != disabled ]; then
   current=$(override) || fail 'cannot verify disable; no bootout attempted'
   [ "$current" = true ] || [ "$current" = disabled ] || fail 'disable not persisted; no bootout attempted'
 fi
-if loaded; then launchctl bootout "$TARGET" || fail 'passd bootout failed'; fi
-! loaded || fail 'passd still loaded after bootout'
+bootout_if_loaded "$TARGET" || fail 'passd still loaded after bootout'
 # The receipt that the policy is in force here. From now on an enabled passd is the owner's doing.
 : > "$STATE/applied.new" && mv -f "$STATE/applied.new" "$STATE/applied" || fail 'cannot record the applied policy'
 status 'PASS disabled=true loaded=false uid=501 policy=passd1'
