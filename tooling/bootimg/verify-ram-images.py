@@ -280,7 +280,7 @@ def check_entries(config, macos, adt, ramdisk, info, kc_name, windowed_root=Fals
             for setting in required_boot_args:
                 key = ba.name_of(setting)
                 found = [word for word in merged.split() if ba.name_of(word) == key]
-                check(found == [setting], f'default XNU entry sets {setting} exactly once')
+                check(bool(found) and found[-1] == setting, f'default XNU entry sets {setting} after the ADT merge')
         settings = store_arguments(merged)
         # Pool-only (the installed pool layout: the root lives in the resumed store, package/NativeUfs NativeUfs.cpp:4427,
         # package/NativeRamBlock NativeRamBlock.cpp:499): any other line has no root and no Data disk on the tablet, XNU waits for

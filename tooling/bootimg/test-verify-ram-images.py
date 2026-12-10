@@ -130,6 +130,23 @@ class VerifyRamImages(unittest.TestCase):
                 self.files['EFI/UniXNU/unixnu.toml'] = settings + menu
                 self.check_result(result, 'boot menu automatically starts the default XNU entry', '--require-auto-boot')
 
+    def test_required_default_boot_arg_uses_adt_precedence(self):
+        flag = 'piano-dpu-dyn-refresh'
+        for loader, tail, expected in (
+            (f'{flag}=0', f'{flag}=1 vendor-optional=enabled', 0),
+            (f'{flag}=1', f'{flag}=1', 0),
+            (f'{flag}=1', f'{flag}=0', 1),
+            ('', 'vendor-optional=enabled', 1),
+        ):
+            with self.subTest(loader=loader, tail=tail):
+                self.macos(f'piano-boot-args=ram {loader}', tail=tail)
+                key = 'EFI/UniXNU/unixnu.toml'
+                self.files[key] = (b'[boot]\ntimeout = 0\ndefault = "macos"\n'
+                                   + self.files[key].replace(b'type = "xnu"', b'id = "macos"\ntype = "xnu"'))
+                self.check_result(expected, f'default XNU entry sets {flag}=1 after the ADT merge',
+                                  '--require-boot-arg', f'{flag}=1')
+
+
     def test_bad_record(self):
         self.record.write_text('{')
         self.check_result(1, 'FAIL: 1 failure(s)', write_record=False)
