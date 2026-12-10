@@ -25,6 +25,9 @@ hand-off fills after ExitBootServices with the held list (DarwinBoot 0006 Memory
 a placeholder of exactly that size, an ADT without it boots exactly as before, never part of the six-name set. The pair rule
 (tooling/persist/maint-session.py) reads the optional names too, so an ESP that carries it is installed only with a DarwinBoot
 that writes it: the FD and its ESP move together.
+
+piano-fastrpc-dma is an image opt-in. The patched FD removes the arena from the final outside runs and writes its base
+and size here and in the kept list. Use --fastrpc-dma on the command line to add it to a qualification ADT.
 """
 import struct
 from pathlib import Path
@@ -41,6 +44,7 @@ NAMES = frozenset(name for name, _ in PLACEHOLDERS)
 OPTIONAL_PLACEHOLDERS = (
     ('piano-inherited-dma-why', 32),
     ('darwinboot-memory-held', 32 * 17),
+    ('piano-fastrpc-dma', 16),
 )
 OPTIONAL_NAMES = frozenset(name for name, _ in OPTIONAL_PLACEHOLDERS)
 
@@ -165,12 +169,20 @@ def add_optional_placeholders(tree, names=None):
 
 
 if __name__ == '__main__':
-    import sys
-    if len(sys.argv) != 3:
-        sys.exit(__doc__)
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('input', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--fastrpc-dma', action='store_true', help='opt into the FastRPC low-DMA reservation')
+    args = parser.parse_args()
     try:
-        data = add_memory_plan_placeholders(Path(sys.argv[1]).read_bytes())
+        data = args.input.read_bytes()
+        if args.fastrpc_dma:
+            data = ensure_memory_plan_placeholders(data)
+            data = add_optional_placeholders(data, ['piano-fastrpc-dma'])
+        else:
+            data = add_memory_plan_placeholders(data)
+        args.output.write_bytes(data)
     except (OSError, ValueError) as error:
-        sys.exit(str(error))
-    Path(sys.argv[2]).write_bytes(data)
-    print(f'{sys.argv[2]}: universal memory-plan placeholders added')
+        parser.exit(1, f'{error}\n')
+    print(f'{args.output}: memory-plan placeholders written')

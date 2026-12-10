@@ -113,7 +113,7 @@ class OptionalWhy(unittest.TestCase):
         """/chosen/piano-inherited-dma-why (32 zeroed bytes, DarwinBoot 0006's diagnostic record): never part of the six-name
         set, added only on request to a complete set, and its presence changes no answer of the set's readers."""
         six = x.add_memory_plan_placeholders(old_tree())
-        self.assertEqual(x.OPTIONAL_PLACEHOLDERS, (('piano-inherited-dma-why', 32), ('darwinboot-memory-held', 544)))
+        self.assertIn(('piano-inherited-dma-why', 32), x.OPTIONAL_PLACEHOLDERS)
         self.assertNotIn('piano-inherited-dma-why', x.NAMES)
         self.assertNotIn('darwinboot-memory-held', x.NAMES)
         self.assertEqual(len(x.NAMES), 6)
@@ -158,11 +158,11 @@ class OptionalWhy(unittest.TestCase):
         zeroed bytes): the second optional placeholder, the record's rules exactly. Never part of the six-name set; added on
         request or with all the optional ones, after the record; a hand-written byte in it is not a universal ADT."""
         six = x.add_memory_plan_placeholders(old_tree())
-        self.assertEqual(x.OPTIONAL_PLACEHOLDERS, (('piano-inherited-dma-why', 32), ('darwinboot-memory-held', 32 * 17)))
+        self.assertIn(('darwinboot-memory-held', 32 * 17), x.OPTIONAL_PLACEHOLDERS)
         held = x.add_optional_placeholders(six, ['darwinboot-memory-held'])
         self.assertEqual(len(held), len(six) + 36 + 544)
         self.assertEqual(x.optional_properties(held), {'darwinboot-memory-held': bytes(544)})
-        both = x.add_optional_placeholders(six)
+        both = x.add_optional_placeholders(six, ['piano-inherited-dma-why', 'darwinboot-memory-held'])
         self.assertEqual(len(both), len(six) + 2 * 36 + 32 + 544)
         self.assertEqual(x.optional_properties(both), {'piano-inherited-dma-why': bytes(32), 'darwinboot-memory-held': bytes(544)})
         self.assertEqual(x.add_optional_placeholders(x.add_optional_placeholders(six, ['piano-inherited-dma-why']),
@@ -186,6 +186,15 @@ class OptionalWhy(unittest.TestCase):
         dirty[dirty.index(b'darwinboot-memory-held\0') + 36 + 17 * 3] = 0x57
         with self.assertRaisesRegex(ValueError, 'darwinboot-memory-held must be a 544-byte zeroed placeholder'):
             x.ensure_memory_plan_placeholders(bytes(dirty))
+
+    def test_fastrpc_dma_is_an_image_opt_in(self):
+        six = x.add_memory_plan_placeholders(old_tree())
+        self.assertNotIn('piano-fastrpc-dma', x.NAMES)
+        self.assertNotIn('piano-fastrpc-dma', x.optional_properties(six))
+        arena = x.add_optional_placeholders(six, ['piano-fastrpc-dma'])
+        self.assertEqual(x.optional_properties(arena), {'piano-fastrpc-dma': bytes(16)})
+        self.assertEqual(x.memory_plan_properties(arena), x.memory_plan_properties(six))
+        self.assertEqual(x.ensure_memory_plan_placeholders(arena), arena)
 
 
 class GeneratedAdt(unittest.TestCase):

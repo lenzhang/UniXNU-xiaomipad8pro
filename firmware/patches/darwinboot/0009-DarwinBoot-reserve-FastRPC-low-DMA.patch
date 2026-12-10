@@ -1,0 +1,339 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index b37dd93..2a8fb11 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -55,7 +55,7 @@ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size,
+ // DarwinEnter, plus a clean + invalidate to PoC of every adopted outside run (Records: Count 16-byte base/size pairs in
+ // /chosen/darwinboot-memory-outside), done by PA after the MMU and data cache are off (Entry.S).
+ VOID EFIAPI DarwinEnterExtra (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes,
+-                              UINT64 Records, UINT64 Count);
++                              UINT64 Records, UINT64 Count, UINT64 PoolBase, UINT64 PoolSize);
+
+ #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
+
+@@ -282,7 +282,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+ }
+
+ typedef struct {
+-  UINTN Window, DramBase, DramSize, Banks, Excluded, Outside, Kept, Summary, Pram, Dma, Why, Held;
++  UINTN Window, DramBase, DramSize, Banks, Excluded, Outside, Kept, Summary, Pram, Dma, Why, Held, FastrpcDma;
+   BOOLEAN Present;
+   UINTN NvramChosen;
+ } MEMORY_ADT_OFFSETS;
+@@ -300,20 +300,20 @@ VOID
+ MemoryAdtOffsetsInit (MEMORY_ADT_OFFSETS *M)
+ {
+   M->Window = M->DramBase = M->DramSize = M->Banks = M->Excluded = M->Outside = M->Kept = M->Summary = M->Pram = M->Dma = MAX_UINTN;
+-  M->Why = M->Held = M->NvramChosen = MAX_UINTN;
++  M->Why = M->Held = M->NvramChosen = M->FastrpcDma = MAX_UINTN;
+   M->Present = FALSE;
+ }
+
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset,
++AdtNode (UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset,
+          UINTN *TrustCacheOffset, UINTN *AddonOffset, UINTN *PolicyOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked,
+          MEMORY_ADT_OFFSETS *Memory)
+ {
+   UINT32 Properties, Children, Length;
+   UINTN Index, Path, Candidate, TrustCandidate, AddonCandidate, PolicyCandidate, MemoryCandidate;
+   UINTN DramBaseCandidate, DramSizeCandidate, BanksCandidate, ExcludedCandidate, OutsideCandidate, KeptCandidate;
+-  UINTN SummaryCandidate, PramCandidate, DmaCandidate, WhyCandidate, HeldCandidate;
++  UINTN SummaryCandidate, PramCandidate, DmaCandidate, WhyCandidate, HeldCandidate, FastrpcCandidate;
+   UINT32 PramLength;
+   CONST UINT8 *Name;
+   UINTN NameLength;
+@@ -322,7 +322,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   Name = NULL; NameLength = 0;
+   Candidate = TrustCandidate = AddonCandidate = PolicyCandidate = MemoryCandidate = MAX_UINTN;
+   DramBaseCandidate = DramSizeCandidate = BanksCandidate = ExcludedCandidate = OutsideCandidate = KeptCandidate = MAX_UINTN;
+-  SummaryCandidate = PramCandidate = DmaCandidate = WhyCandidate = HeldCandidate = MAX_UINTN;
++  SummaryCandidate = PramCandidate = DmaCandidate = WhyCandidate = HeldCandidate = FastrpcCandidate = MAX_UINTN;
+   PramLength = 0;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+   Properties = U32 (Data + *Offset); Children = U32 (Data + *Offset + 4); *Offset += 8;
+@@ -400,6 +400,13 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+     if (AsciiStrCmp (Key, "darwinboot-memory-held") == 0) {
+       HeldCandidate = ((HeldCandidate == MAX_UINTN) && (Length == MEMORY_PLAN_HELD_BYTES)) ? *Offset : MEMORY_ADT_HELD_NONE;
+     }
++    if (AsciiStrCmp (Key, MEMORY_PLAN_FASTRPC_DMA_PROPERTY) == 0) {
++      if ((FastrpcCandidate == MAX_UINTN) && (Length >= 16)) { FastrpcCandidate = *Offset; }
++      else { FastrpcCandidate = MAX_UINTN - 1; }
++      // The trusted hand-off publishes this pair. Clear any supplied value,
++      // including duplicate or oversized properties, before XNU sees it.
++      ZeroMem (Data + *Offset, Length);
++    }
+     if (AsciiStrCmp (Key, "reg") == 0) {
+       if (PramCandidate != MAX_UINTN) { return FALSE; }
+       PramCandidate = *Offset; PramLength = Length;
+@@ -470,6 +477,9 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+     // The held list (/chosen/darwinboot-memory-held); optional, never part of the set, never a refusal.
+     Memory->Held = (Memory->Held == MAX_UINTN) ? HeldCandidate : MEMORY_ADT_HELD_NONE;
+   }
++  if ((FastrpcCandidate != MAX_UINTN) && (Path == 1)) {
++    Memory->FastrpcDma = (Memory->FastrpcDma == MAX_UINTN) ? FastrpcCandidate : MAX_UINTN - 1;
++  }
+   if (PramCandidate != MAX_UINTN) {
+     // "reg" is special only on the root /pram node; every other node's reg remains an ordinary property.
+     if (Path == 4) {
+@@ -1440,6 +1450,7 @@ Boot (
+     }
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
++      MEMORY_PLAN_RANGE FastrpcDma = {0, 0};
+       (VOID)PianoGhWdtStage (0x30);   // ExitBootServices returned; the XNU jump follows
+       // No boot service or console output below (DEBUG writes the Piano_Log RAM ring only): filter the map this successful
+       // call took, publish outside/kept, then enter XNU.
+@@ -1473,6 +1484,12 @@ Boot (
+         UefiCount = MemoryPlanMap (Map, MapSize, Stride, Uefi);
+         PilStatus = MemoryPlanFinalizePilMpss (&Plan, Uefi, (unsigned int)UefiCount, (CONST MEMORY_PLAN_RANGE *)ExtraDma,
+                                                (int)ExtraDmaCount, AdspVerdict, MpssVerdict);
++        // The optional placeholder opts this image into a dedicated pool.
++        if (PilStatus && (Memory.FastrpcDma < MAX_UINTN - 1)) {
++          FastrpcDma = MemoryPlanReserveFastrpc (&Plan, (int)ExtraDmaCount);
++          UINT8 *DmaRecord = (UINT8 *)(UINTN)TreeAddress + Memory.FastrpcDma;
++          MemoryPlanEncodeRanges (&FastrpcDma, 1, 1, DmaRecord);
++        }
+         MemoryPlanAdtFinalize ((UINT8 *)(UINTN)TreeAddress, &Memory, &Plan, (INT32)ExtraDmaCount);
+         MemoryPlanAdtHeld ((UINT8 *)(UINTN)TreeAddress, &Memory, &Plan, Uefi, UefiCount);
+         ExtraRamWhyEncode (DmaWhyWords, (int)ExtraDmaBefore, &DmaWhyBefore, (int)ExtraDmaCount, &DmaWhyFinal, QuiesceStatus, &QuiesceWhy,
+@@ -1490,9 +1507,9 @@ Boot (
+           WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)CleanRuns[Index].base, (UINTN)CleanRuns[Index].size);
+         }
+       }
+-      if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0) && (Plan.outside_count != 0)) {
++      if (Memory.Present && (Plan.level == MEMORY_PLAN_LEVEL_L0) && ((Plan.outside_count != 0) || (FastrpcDma.size != 0))) {
+         DarwinEnterExtra (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, Used, Video[0], Video[2] * Video[4],
+-                          TreeAddress + Memory.Outside, Plan.outside_count);
++                          TreeAddress + Memory.Outside, Plan.outside_count, FastrpcDma.base, FastrpcDma.size);
+       }
+       DarwinEnter (ArgsAddress, Address + Kernel.Entry - VirtualBase, Address, Used, Video[0], Video[2] * Video[4]);
+       CpuDeadLoop ();
+diff --git a/DarwinBootPkg/Driver/Entry.S b/DarwinBootPkg/Driver/Entry.S
+index 9d06a8c..091755e 100644
+--- a/DarwinBootPkg/Driver/Entry.S
++++ b/DarwinBootPkg/Driver/Entry.S
+@@ -55,7 +55,9 @@ ASM_FUNC(DarwinEnter)
+ // UEFI used these pages cacheable (and ABL loaded the boot image into the Kernel area); XNU adopts them as ordinary VM
+ // pages, so no dirty firmware line may be evicted later. The runs are done by PA after the MMU and data cache are off.
+ // The records are read with 32-bit Device loads (the window was cleaned first). The instruction cache stays on for the loop.
++// The two stack arguments hold the optional FastRPC arena's base and size.
+ ASM_FUNC(DarwinEnterExtra)
++  ldp x14, x15, [sp]
+   msr daifset, #15
+   cbz x4, 2f
+   bic x9, x5, #7
+@@ -88,7 +90,7 @@ ASM_FUNC(DarwinEnterExtra)
+   msr sctlr_el1, x4
+   isb
+ 4:
+-  cbz x7, 6f
++  cbz x7, 7f
+   ldr w8, [x6]
+   ldr w9, [x6, #4]
+   orr x8, x8, x9, lsl #32
+@@ -97,6 +99,7 @@ ASM_FUNC(DarwinEnterExtra)
+   orr x9, x9, x10, lsl #32
+   add x6, x6, #16
+   sub x7, x7, #1
++8:
+   adds x9, x8, x9
+   b.cs 4b
+   bic x8, x8, x13
+@@ -106,6 +109,12 @@ ASM_FUNC(DarwinEnterExtra)
+   dc civac, x8
+   add x8, x8, x12
+   b 5b
++7:
++  cbz x15, 6f
++  mov x8, x14
++  mov x9, x15
++  mov x15, xzr
++  b 8b
+ 6:
+   dsb sy
+   mrs x4, sctlr_el1
+diff --git a/DarwinBootPkg/Driver/MemoryPlan.h b/DarwinBootPkg/Driver/MemoryPlan.h
+index eccb7d3..3a64d58 100644
+--- a/DarwinBootPkg/Driver/MemoryPlan.h
++++ b/DarwinBootPkg/Driver/MemoryPlan.h
+@@ -783,6 +783,42 @@ fail:
+   return 0;
+ }
+
++// Carve FastRPC's DMA arena from the finalized, DMA-safe low runs. Keep
++// the published ranges and their accounting in sync. The dedicated record
++// identifies the owner, and the kept list also excludes the range in XNU.
++#define MEMORY_PLAN_FASTRPC_DMA_SIZE 0x1900000ULL
++#define MEMORY_PLAN_FASTRPC_DMA_PROPERTY "piano-fastrpc-dma"
++
++static inline MEMORY_PLAN_RANGE MemoryPlanReserveFastrpc(MEMORY_PLAN *plan, int dma_count) {
++  MEMORY_PLAN_RANGE range = {0, 0};
++  if (plan->level != MEMORY_PLAN_LEVEL_L0 || dma_count < 0 || plan->kept_count >= MEMORY_PLAN_MAX_KEPT) { return range; }
++  unsigned int best = plan->outside_count;
++  for (unsigned int i = 0; i < plan->outside_count; ++i) {
++    const MEMORY_PLAN_RANGE *candidate = &plan->outside[i];
++    const MEMORY_PLAN_U64 end = candidate->base + candidate->size;
++    if (candidate->size < MEMORY_PLAN_FASTRPC_DMA_SIZE || end > 0x100000000ULL) { continue; }
++    // Leave conditionally adopted PIL ranges and their accounting intact.
++    if ((candidate->base < MEMORY_PLAN_PIL_MODEM_END && end > MEMORY_PLAN_PIL_MODEM_BASE) ||
++        (candidate->base < MEMORY_PLAN_PIL_TAIL_END && end > MEMORY_PLAN_PIL_TAIL_BASE)) { continue; }
++    if (best == plan->outside_count || candidate->size > plan->outside[best].size) { best = i; }
++  }
++  if (best == plan->outside_count) { return range; }
++  MEMORY_PLAN_RANGE *run = &plan->outside[best];
++  run->size -= MEMORY_PLAN_FASTRPC_DMA_SIZE;
++  range.base = run->base + run->size;
++  range.size = MEMORY_PLAN_FASTRPC_DMA_SIZE;
++  if (!run->size) {
++    for (unsigned int i = best + 1; i < plan->outside_count; ++i) { plan->outside[i - 1] = plan->outside[i]; }
++    --plan->outside_count;
++  }
++  plan->outside_bytes -= range.size;
++  // Preserve sort order for the kernel's kept-range walker and diagnostics.
++  unsigned int at = plan->kept_count++;
++  while (at && plan->kept[at - 1].base > range.base) { plan->kept[at] = plan->kept[at - 1]; --at; }
++  plan->kept[at] = range;
++  return range;
++}
++
+ // The established disabled-node route needs no MPSS survey (it ignores the verdict). Stock-name rows through this wrapper fail closed.
+ static inline int MemoryPlanFinalizePil(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
+                                         const MEMORY_PLAN_RANGE *dma, int dma_count, unsigned int adsp) {
+diff --git a/Test/fastrpc-dma.c b/Test/fastrpc-dma.c
+new file mode 100644
+index 0000000..9a76623
+--- /dev/null
++++ b/Test/fastrpc-dma.c
+@@ -0,0 +1,59 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "../DarwinBootPkg/Driver/MemoryPlan.h"
++
++static void plan_low_dma(int pil_ready)
++{
++  MEMORY_PLAN p = {0};
++  p.level = MEMORY_PLAN_LEVEL_L0;
++  // Sampled low-bank geometry. The secure/firmware holes are already removed
++  // by the time the finalized EFI map is intersected with these runs.
++  p.low[p.low_count++] = (MEMORY_PLAN_RANGE){0x89e00000, 0x11200000};
++  p.low[p.low_count++] = (MEMORY_PLAN_RANGE){0xbd980000, 0x16680000};
++  p.pil_mpss[0] = p.low[0];
++  p.pil_mpss_count = 1;
++  const MEMORY_PLAN_EFI_RANGE map[] = {
++    {0x89e00000, 0x11200000, 0, 0, 0},
++    {0xbd980000, 0x16680000, 0, 4, 0},
++  };
++  const MEMORY_PLAN_RANGE dma[] = {{0xd2e1f000, 0x1000}, {0xd2e20000, 0x2000}};
++  assert(MemoryPlanFinalizePil(&p, map, 2, dma, 2, pil_ready ? MEMORY_PLAN_ADSP_STOPPED : MEMORY_PLAN_ADSP_RUNNING));
++  const MEMORY_PLAN_U64 previous_bytes = p.outside_bytes, pil_pages = p.pil_pages;
++  assert((pil_pages != 0) == pil_ready);
++  const MEMORY_PLAN_RANGE reserve = MemoryPlanReserveFastrpc(&p, 2);
++  assert(reserve.size == MEMORY_PLAN_FASTRPC_DMA_SIZE);
++  assert(reserve.base + reserve.size == dma[0].base);
++  assert(p.outside_bytes + reserve.size == previous_bytes && p.pil_pages == pil_pages);
++  assert(p.kept_count == 2 && p.kept[0].base == reserve.base && p.kept[0].size == reserve.size);
++  for (unsigned int i = 0; i < p.outside_count; ++i) {
++    assert(p.outside[i].base >= reserve.base + reserve.size ||
++           p.outside[i].base + p.outside[i].size <= reserve.base);
++  }
++}
++
++int main(void)
++{
++  plan_low_dma(0);
++  plan_low_dma(1);
++  MEMORY_PLAN p = {0};
++  p.level = MEMORY_PLAN_LEVEL_L0;
++  p.outside_count = 1;
++  p.outside[0] = (MEMORY_PLAN_RANGE){0xc0000000, MEMORY_PLAN_FASTRPC_DMA_SIZE};
++  p.outside_bytes = p.outside[0].size;
++  assert(!MemoryPlanReserveFastrpc(&p, -1).size && p.outside_count == 1 && !p.kept_count);
++  p.level = MEMORY_PLAN_LEVEL_L1;
++  assert(!MemoryPlanReserveFastrpc(&p, 0).size && p.outside_count == 1);
++  p.level = MEMORY_PLAN_LEVEL_L0;
++  p.kept_count = MEMORY_PLAN_MAX_KEPT;
++  assert(!MemoryPlanReserveFastrpc(&p, 0).size && p.outside_count == 1);
++  p.kept_count = 0;
++  p.outside[0].base = 0xfff00000;
++  assert(!MemoryPlanReserveFastrpc(&p, 0).size && p.outside_count == 1);
++  p.outside[0].base = 0xc0000000;
++  assert(MemoryPlanReserveFastrpc(&p, 0).size == MEMORY_PLAN_FASTRPC_DMA_SIZE);
++  assert(!p.outside_count && !p.outside_bytes && p.kept_count == 1);
++  puts("PASS: FastRPC DMA carve-out (PIL on/off, DMA validity, range and accounting)");
++  return 0;
++}
+diff --git a/Test/test-memory-plan-adt.py b/Test/test-memory-plan-adt.py
+index ff72964..eb9f900 100644
+--- a/Test/test-memory-plan-adt.py
++++ b/Test/test-memory-plan-adt.py
+@@ -38,7 +38,7 @@ static UINT64 U64(const void *p) { UINT64 v; memcpy(&v,p,8); return v; }
+ #include "MemoryPlan.h"
+ '''
+ glue = r'''
+-int check(const UINT8 *p, UINTN n) {
++int check(UINT8 *p, UINTN n) {
+   UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN;
+   UINT64 w = 0; BOOLEAN kp = 0; MEMORY_ADT_OFFSETS m;
+   MemoryAdtOffsetsInit(&m);
+@@ -46,7 +46,7 @@ int check(const UINT8 *p, UINTN n) {
+   if (!m.Present) { return -1; }
+   return MemoryPlanAdtValidate(p, &m) ? 1 : 0;
+ }
+-long long why(const UINT8 *p, UINTN n) {
++long long why(UINT8 *p, UINTN n) {
+   UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN;
+   UINT64 w = 0; BOOLEAN kp = 0; MEMORY_ADT_OFFSETS m;
+   MemoryAdtOffsetsInit(&m);
+@@ -55,7 +55,7 @@ long long why(const UINT8 *p, UINTN n) {
+   if (m.Why == MEMORY_ADT_WHY_NONE) { return -2; }
+   return (long long)m.Why;
+ }
+-long long held(const UINT8 *p, UINTN n) {
++long long held(UINT8 *p, UINTN n) {
+   UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN;
+   UINT64 w = 0; BOOLEAN kp = 0; MEMORY_ADT_OFFSETS m;
+   MemoryAdtOffsetsInit(&m);
+@@ -65,6 +65,16 @@ long long held(const UINT8 *p, UINTN n) {
+   return (long long)m.Held;
+ }
+
++long long clear_fastrpc_dma(UINT8 *p, UINTN n) {
++  UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN;
++  UINT64 w = 0; BOOLEAN kp = 0; MEMORY_ADT_OFFSETS m;
++  MemoryAdtOffsetsInit(&m);
++  if (!AdtNode(p, n, &off, 0, 3, &r, &t, &a, &pol, &w, &kp, &m) || off != n) { return -3; }
++  if (m.FastrpcDma == MAX_UINTN) { return -1; }
++  if (m.FastrpcDma == MAX_UINTN - 1) { return -2; }
++  return (long long)m.FastrpcDma;
++}
++
+ // Boot's clear of the held placeholder, on a tree Boot has just parsed (the production line, unchanged).
+ int clear_held(UINT8 *Tree, UINTN n) {
+   UINTN off = 0, r = MAX_UINTN, t = MAX_UINTN, a = MAX_UINTN, pol = MAX_UINTN;
+@@ -136,6 +146,22 @@ with tempfile.TemporaryDirectory() as tmp:
+         assert lib.clear_held(buf, len(blob)) == 0
+         return buf.raw
+
++    lib.clear_fastrpc_dma.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
++    lib.clear_fastrpc_dma.restype = ctypes.c_longlong
++    key = 'piano-fastrpc-dma'
++    trial = bytes(range(1, 21))
++    for records, outcome in (([], -1), ([trial[:8]], -2), ([trial], 0), ([trial, trial], -2)):
++        blob = tree(chosen(PLACEHOLDERS + [prop(key, record) for record in records]))
++        buf = ctypes.create_string_buffer(blob, len(blob))
++        offset = lib.clear_fastrpc_dma(buf, len(blob))
++        if outcome == 0:
++            assert offset == blob.index(key.encode() + b'\0') + 36
++            assert buf.raw[offset:offset + len(trial)] == bytes(len(trial))
++        else:
++            assert offset == outcome
++            assert all(record not in buf.raw for record in records)
++    print('PASS: FastRPC ADT property is optional, and stale/duplicate values are cleared')
++
+     universal = tree(chosen(PLACEHOLDERS))
+     assert check(universal) == 1
+     assert check(tree(chosen([]))) == -1                         # old ADT: L2

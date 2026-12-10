@@ -106,7 +106,11 @@ else
   git apply --include=DarwinBootPkg/Driver/MemoryPlan.h --include=DarwinBootPkg/Driver/InheritedDma.h --include=DarwinBootPkg/Driver/AdspState.h \
     --include=Test/memory-plan.c --include=Test/inherited-dma.c --include=Test/inherited-dma-why.c --include=Test/clean-runs.c --include=Test/adsp-state.c \
     "$D"/firmware/patches/darwinboot/0006-*.patch
+  git apply --include=DarwinBootPkg/Driver/MemoryPlan.h --include=Test/fastrpc-dma.c \
+    "$D"/firmware/patches/darwinboot/0009-*.patch
 fi
+cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/fastrpc-dma.c -o fastrpc-dma
+./fastrpc-dma
 cc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined Test/memory-plan.c -o memory-plan
 # Real reserved-memory bytes, not a vendor blob: stock vendor_boot_a sha256 99ef425b..., FDT offset 0x1b85400 (actual
 # totalsize 515284), and the step3 UniXNU image sha256 5d3bc3f1..., FDT offset 0x3010c0. The minimised fixtures keep the root
