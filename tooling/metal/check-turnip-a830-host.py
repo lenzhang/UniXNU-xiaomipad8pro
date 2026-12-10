@@ -376,6 +376,12 @@ def main():
         check(f'deferred_bo-{mode}', [deferred, library, mode], {'TU_DARWIN_RETIRE_TRACE': '1', 'TU_DARWIN_BO_CACHE': '0'},
               deferred_verdict)
     if a.bridge_regressions:
+        def map_readiness_verdict(result):
+            passed, reason = deferred_verdict(result)
+            pressure = "capacity recovery requested" in result.stderr
+            return passed and not pressure, "map readiness incorrectly requested capacity recovery" if pressure else reason
+        check('deferred_bo-map-readiness', [deferred, library, 'map-readiness'],
+              {'TU_DARWIN_BO_CACHE': '0'}, map_readiness_verdict)
         for label, start in [('upper-half', '0x7ffffff0'), ('rollover', '0xffffff80')]:
             check(f'deferred_bo-sustained-reset-{label}', [deferred, library, 'sustained-reset'],
                   {'TU_DARWIN_BO_CACHE': '0', 'HOSTSIM_FENCE_START': start}, deferred_verdict)

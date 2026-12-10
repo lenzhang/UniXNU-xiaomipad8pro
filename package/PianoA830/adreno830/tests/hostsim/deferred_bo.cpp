@@ -78,6 +78,30 @@ int main(int argc,char **argv) {
     VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi};
     VkDevice device;OK(vkCreateDevice(physical,&di,nullptr,&device));
     VkQueue queue;vkGetDeviceQueue(device,(uint32_t)family,0,&queue);
+    if (!std::strcmp(argv[2],"map-readiness")) {
+        const VkMemoryAllocateInfo memoryInfo{.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize=5*1024*1024,.memoryTypeIndex=static_cast<uint32_t>(type)};
+        const unsigned before=live(), allocated=successes(NativeAdrenoMethodBoAlloc);
+        const unsigned freed=successes(NativeAdrenoMethodBoFree), mapped=successes(NativeAdrenoMethodBoMap);
+        VkDeviceMemory allocation=VK_NULL_HANDLE;
+        inject(NativeAdrenoMethodBoMap,6,1); // fixture kIOReturnNotReady
+        OK(vkAllocateMemory(device,&memoryInfo,nullptr,&allocation));
+        REQUIRE(live()==before+1 && successes(NativeAdrenoMethodBoAlloc)==allocated+1);
+        REQUIRE(successes(NativeAdrenoMethodBoFree)==freed && successes(NativeAdrenoMethodBoMap)==mapped+1);
+        vkFreeMemory(device,allocation,nullptr);
+        REQUIRE(live()==before && successes(NativeAdrenoMethodBoFree)==freed+1);
+
+        allocation=VK_NULL_HANDLE;
+        inject(NativeAdrenoMethodBoMap,6,6);
+        REQUIRE(vkAllocateMemory(device,&memoryInfo,nullptr,&allocation)==VK_ERROR_UNKNOWN);
+        REQUIRE(allocation==VK_NULL_HANDLE && live()==before);
+        REQUIRE(successes(NativeAdrenoMethodBoAlloc)==allocated+2 &&
+                successes(NativeAdrenoMethodBoFree)==freed+2 && successes(NativeAdrenoMethodBoMap)==mapped+1);
+        vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
+        REQUIRE(live()==0);
+        std::puts("PASS: native 5 MiB BoMap reused one allocation through readiness retry and rolled back terminal NotReady once");
+        return 0;
+    }
     if (shortView || shortReply) {
         VkMemoryAllocateInfo mi={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize=65536,.memoryTypeIndex=(uint32_t)type};
