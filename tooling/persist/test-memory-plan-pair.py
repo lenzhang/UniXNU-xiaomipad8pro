@@ -225,7 +225,8 @@ def rule(tmp, fixtures_dir, pins):
               and 'not proven' in s.dry_failures[0],
               'a session that has not read boot_a yet (a dry run with a fresh state) is told the pair is not proven')
         # The two callers whose window check never reached a pair rule: rollback esp (esp_back) and the RAM boot (ram-boot-a).
-        backed = Mock(execute=True, state={'esp_rollback': {'image': 'esp-step3.img', 'sha256': esps['esp-step3']['sha256']}},
+        backed = Mock(execute=True, a=argparse.Namespace(rollback_esp=None),
+                      state={'esp_rollback': {'image': 'esp-step3.img', 'sha256': esps['esp-step3']['sha256']}},
                       preflight_esp=Mock(return_value=esps['esp-step3']), tablet_boot_a=Mock(return_value=boots['old']))
         backed.esp_window, backed.esp_markers, backed.pair_plan, backed.need, backed.log = (
             s.esp_window, s.esp_markers, s.pair_plan, s.need, s.log)
