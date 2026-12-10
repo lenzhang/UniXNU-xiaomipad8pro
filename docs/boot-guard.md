@@ -332,3 +332,61 @@ LC_ALL=C strings -n 6 "$D/piano-log-1.bin" | grep -a 'piano-guard: previous boot
 The line is in the reader FD's own `AfterConsole` output, before its UniXNU/DarwinBoot portion, not in the easily overwritten
 stale tail. The soak-boot/install-runner MISS branches that automate this capture live in the external harness, not this
 repository; no runner change is claimed here.
+
+## 11. The installed boot's retry (k27 0145, host-tested only)
+
+The two installed-miss parks of 2026-12-10 (04:02 at T+64 s and 10:29 at about 54 s, both a stuck-CPU verdict; the hang itself
+is ledger row 2 and stays open) left the pads black until hands and a USB host came: every guard reset inside the undecided
+window left the restart reason bootloader (written at EARLY_BOOT), so one early hang always parked. k27 0145 gives an installed
+boot a bounded second chance, and nothing else changes.
+
+**The rule.** `piano-boot-guard-retry=N` (default 2; clamped to 2, the pre-XNU 0x4A guard's `MAX_FAILS`, so the two boot-loop
+bounds agree; 0: off, today's course) and `data-persist=2` (every installed ESP `macos` entry carries it, every RAM image and
+the ESP `fastboot` entry are 0: the same discriminator the pre-XNU guard uses) gate the retry. On a guard reset inside the
+undecided window — a stuck CPU, the no-milestone verdict, and the `hang-at` test before it stops the CPUs (no XNU code runs at
+the bite, so the reason and the count are decided while they can still be written) — with the count below N, one line goes out
+before anything is written, then the count advances and the reason goes normal, so the next boot is macOS:
+
+```
+piano-boot-guard: retry 2 (installed boot, data-persist=2); previous guard resets 1 (SDAM 0x4b 0x51)
+piano-boot-guard: reset 1 of 2, reason normal, next boot: macOS
+piano-boot-guard: reset 3 of 2, reason bootloader, next boot: fastboot
+piano-boot-guard: retry count cleared (0x4b 0x52 -> 0x00)
+```
+
+From the (N+1)-th reset on, and on every RAM image, the reason stays bootloader and the park in ABL fastboot keeps its USB
+recoverability (`fastboot reboot` goes on to macOS, which boots healthy and clears). The refusals have their own lines: a
+foreign cell (`retry count cell foreign (0x4b 0x..): no retry, next boot: fastboot`), a count or reason write that failed
+(`reset N of M: the count write failed (-d): parking, next boot: fastboot`), a restart that already began (0069's word keeps
+its own reason) and a cell that does not read. The healthy decision clears the cell (ours only, never a foreign byte), and
+`sysctl machdep.piano_boot_guard` gains `; retry 2/1, resets 1` on an installed boot.
+
+**The count cell.** One byte of the PMIC SDAM next to 0057's reason: `0x7100[0x4B]` (the pre-XNU anti-bootloop guard's count is
+0x4A, 0097's halt trace 0x50..0x6F, the firmware's site and stage 0x70/0x71, the RTC offset 0x72..0x75). `0x00` clean,
+`0x50 | count` ours, anything else foreign and never written — the 0x4A discipline without its flag bits, so 0x54..0xff are
+foreign here. The cell survives the warm PSCI reset the way the reason byte demonstrably does (`0x04 -> 0x04` across the 10:29
+miss) and is read and written under 0097's SPMI bus word with the same read-back. **The live `sysctl
+machdep.piano_sdam_survey` read that qualifies 0x4B as free has not been taken**; if 0x4B turns out claimed, the count moves
+to the 0x4A cell and the sequence becomes the pre-XNU guard's primary -> rollback -> park.
+
+**What retries and what parks** (§3's table, class by class):
+
+| Class | With the retry |
+|---|---|
+| One CPU stuck (the guard's own reset) | retries while the count is below N; the (N+1)-th parks |
+| No milestone by SECS (the guard's own reset) | the same |
+| `piano-boot-guard-test=hang-at` (the bite) | the same: the decision is written before the CPUs stop |
+| Whole-system hang (the bite with the reason still bootloader) | parks on the first occurrence (no XNU code runs: nothing to write) |
+| Panic (`halt_all_cpus` -> PSCI) | parks on the first occurrence, as before |
+| The count cell foreign or unreadable, a write that fails | parks, never a retry forever |
+| A RAM image (`data-persist != 2`), `piano-boot-guard-retry=0` | today's course exactly: no line, no write |
+| `piano-reset-after` (deferred), `piano-reset-to=bootloader` | their promises stand; no retry |
+| Android (the 0x49 switch byte) | untouched: a retried macOS reset leaves reason 0, so a pending Android switch boots Android; the rollback pair is not written |
+
+**The tablet gate** (none of it run): the `machdep.piano_sdam_survey` read above; `out/ram-guard-hang` and `out/ram-guard-retry`
+(the retry argument present) still park on the first guard reset (G2 unchanged, the count cell untouched); then the ESP entry
+with `piano-boot-guard=60 piano-boot-guard-retry=2 piano-boot-guard-test=hang-at=40`: boot 1 `reset 1 of 2, ... next boot:
+macOS`, boot 2 `reset 2 of 2`, boot 3 `reset 3 of 2, reason bootloader, next boot: fastboot` and the park; then remove the
+injected argument and boot clean: `retry count cleared`, and `sysctl machdep.piano_boot_guard` and the survey read say 0x4b is
+0x00. Host test: `tooling/k27/test-piano-guard.sh` (the retry policy under `-Werror` and the sanitizers, and 0063 + 0145 give
+the host header byte for byte).
