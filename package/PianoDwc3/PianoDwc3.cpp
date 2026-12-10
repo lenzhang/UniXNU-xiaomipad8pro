@@ -904,6 +904,7 @@ void execute(const char *line)
             "  uptime         time since boot\n"
             "  reset          restart through PSCI (with piano-reset-to, back to ABL fastboot)\n"
             "  reset fastboot restart into ABL fastboot (sets the PMIC restart reason first)\n"
+            "  reset [fastboot] force  restart immediately, bypassing orderly shutdown\n"
             "  panic          panic on purpose\n");
   } else if (word(s, "log")) {
     gRewindRequest = 1;
@@ -966,19 +967,41 @@ void execute(const char *line)
     // never writes the restart reason again, even if it falls in the restart (on 2026-11-14 one at 180 s set normal under a
     // "reset fastboot" sent at 170 s). The kernel waits for a guard write already in flight. Older kernels: ENOENT, as before.
     const bool fastboot = word(s, "fastboot");
+    const bool force = word(s, "force");
     const unsigned owner = fastboot ? PH_CONSOLE_FASTBOOT : PH_CONSOLE;
-    if (!piano_halt_claim(owner)) { cprintf("shutdown already in progress\n"); return; }
+    const bool claimed = piano_halt_claim(owner);
+    if (!claimed) {
+      if (!force) { cprintf("shutdown already in progress\n"); return; }
+      cprintf("reset force: overriding active shutdown\n");
+    }
     piano_halt_stage(fastboot ? PH_USB_FASTBOOT : PH_USB);
     int one = 1;
     const int marked = kernel_sysctlbyname("machdep.piano_restart_started", nullptr, nullptr, &one, sizeof one);
     if (marked) cprintf("reset: no machdep.piano_restart_started (%d): the boot guard may still rewrite the restart reason\n", marked);
     if (fastboot) {
       const int err = setRestartReason(2);
-      if (err) { piano_halt_release(owner); cprintf("reset fastboot: SDAM write failed (%d); not restarting\n", err); return; }
+      if (err) {
+        if (claimed) piano_halt_release(owner);
+        cprintf("reset fastboot: SDAM write failed (%d); not restarting\n", err);
+        return;
+      }
       cprintf("restart reason: bootloader (ABL fastboot after this reset)\n");
     }
     cprintf("restarting\n");
     IOSleep(200);
+    if (force) {
+      // PEHaltRestart still runs IOKit shutdown notifications during an orderly shutdown.
+      // Go straight to the platform's PSCI handler and keep any pre-existing halt owner.
+      if (PE_halt_restart) {
+        piano_halt_stage(PH_FINAL);
+        const int rc = PE_halt_restart(kPERestartCPU);
+        cprintf("reset force: PE_halt_restart returned %d without resetting\n", rc);
+      } else {
+        cprintf("reset force: no platform restart handler\n");
+      }
+      if (claimed) piano_halt_release(owner);
+      return;
+    }
     // Every reboot of the 27.3 line ends in IOPlatformExpert's "Halt/Restart Timed Out" panic 30 s later, and PianoWifi's halt
     // watch saw no driver and no power change holding it: whether PEHaltRestart returns at all (the notifications done and the
     // platform's restart not taken) or stays inside them is what this line tells.
