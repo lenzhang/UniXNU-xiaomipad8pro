@@ -7,10 +7,9 @@ namespace pianovideo { namespace stream {
 // Credits 11: the AV1 decoder's firmware minimum (11 outputs, DPB 11 always) — decode-order
 // output on an 11-picture DPB deadlocks an 8-picture ledger. The staging allocation is per
 // accepted frame, so AVC/HEVC/VP9 only gain headroom (their sessions never fill it).
-constexpr unsigned Credits = 11, Inputs = 2, Raws = 64;
-// Linux iris feeds each VB2 QBUF to firmware. EBD frees either of our two
-// input DMA slots independently of picture delivery. Four published AUs fit
-// the 11 frame credits and the 64-slot RAW ledger without enlarging the arena.
+constexpr unsigned Credits = 11, Inputs = 4, DefaultInputs = 2, Raws = 64;
+// EBD frees an input slot independently of picture delivery. Four published
+// AUs fit the frame credits and RAW ledger.
 // The next request can reserve a credit but stays Admitting until its reply;
 // selector3 must return so the earlier frames' guest replies remain routable.
 constexpr unsigned PublishedWindow = 4;
@@ -68,6 +67,7 @@ struct Ledger {
   bool inputOwned[Inputs] = {}, rawHeld[Raws] = {};
   uint64_t inputToken[Inputs] = {}, rawToken[Raws] = {};
   unsigned inputUses[Inputs] = {}, rawUses[Raws] = {};
+  unsigned inputLimit = DefaultInputs;
   unsigned pending = 0, highWater = 0, inputReuse = 0, rawReuse = 0, retired = 0, cancelled = 0;
   uint64_t accepted = 0, barrier = 0;
   bool draining = false, ack = false, last = false, paused = false, stopped = false;
@@ -95,14 +95,14 @@ struct Ledger {
   bool publish(uint64_t t) {auto *f=find(t);if(!f||f->phase!=Phase::Admitting||stopped)return false;f->phase=Phase::Queued;return true;}
   int freeInput() const {
     int chosen=-1;
-    for(unsigned i=0;i<Inputs;++i)if(!inputOwned[i]&&(chosen<0||inputUses[i]<inputUses[chosen]))chosen=int(i);
+    for(unsigned i=0;i<inputLimit;++i)if(!inputOwned[i]&&(chosen<0||inputUses[i]<inputUses[chosen]))chosen=int(i);
     return chosen;
   }
   bool submit(uint64_t t,unsigned i) {
-    Record *f=find(t);if(stopped||!f||(f->phase!=Phase::Queued&&f->phase!=Phase::SyncQueued)||i>=Inputs||inputOwned[i])return false;
+    Record *f=find(t);if(stopped||!f||(f->phase!=Phase::Queued&&f->phase!=Phase::SyncQueued)||i>=inputLimit||inputOwned[i])return false;
     inputOwned[i]=true;inputToken[i]=t;if(inputUses[i]++)++inputReuse;f->phase=Phase::Submitted;return true;
   }
-  bool ebd(unsigned i) {if(i>=Inputs||!inputOwned[i])return false;inputOwned[i]=false;return true;}
+  bool ebd(unsigned i) {if(i>=inputLimit||!inputOwned[i])return false;inputOwned[i]=false;return true;}
   bool picture(uint64_t t,unsigned i) {
     Record *f=find(t);if(!f||f->phase!=Phase::Submitted||i>=Raws||rawHeld[i])return false;
     f->phase=Phase::Picture;rawHeld[i]=true;rawToken[i]=t;if(rawUses[i]++)++rawReuse;return true;

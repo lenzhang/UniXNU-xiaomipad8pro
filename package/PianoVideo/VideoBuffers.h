@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include "VideoHw.h"
 #include "VideoGeometry.h"
+#include "VideoStreamState.h"
 
 namespace pianovideo
 {
@@ -51,7 +52,7 @@ constexpr bool pixelRange(uint32_t base, uint32_t bytes)
   return bytes && !(bytes % kArenaGranule) && !(base % kArenaGranule) &&
          base >= kPixelIovaBase && base < kIovaLimit && bytes <= kIovaLimit - base;
 }
-constexpr unsigned kMaxN = 64, kSlots = 141;
+constexpr unsigned kMaxN = 64, kSlots = stream::Inputs + 1 + 2 * 5 + 2 * kMaxN;
 // The kernel views an arena on physical pages takes (VideoArena.h PageArena): one per Bitstream slot (a decoder layout has two,
 // an encoder layout's are four) and one per RAW slot a session reads back, so never more than these.
 constexpr unsigned kViews = kMaxN + 4;
@@ -92,6 +93,7 @@ struct Layout {
   uint32_t split = 0, base2 = 0;
   uint32_t surfaceStart = 0;
   bool pixelBank = false;
+  unsigned decoderInputs = stream::DefaultInputs;
   bool general = false;
   bool hevc = false;
   bool vp9 = false;
@@ -249,8 +251,10 @@ struct Layout {
     surfaceStart = 0;
     pixelBank = false;
     const uint32_t input = inputBytes();
-    if (!add(Bitstream, 0, input, 1) || !add(Bitstream, 1, input, 1) || !add(Persist, 0, persistBytes(), 0))
-      return false;
+    if (!decoderInputs || decoderInputs > stream::Inputs) return false;
+    for (unsigned i = 0; i < decoderInputs; ++i)
+      if (!add(Bitstream, i, input, 1)) return false;
+    if (!add(Persist, 0, persistBytes(), 0)) return false;
     for (unsigned set = 0; set < 2; ++set)
       for (unsigned i = 0; i < scratchCount(); ++i) {
         const uint32_t type = scratchBufType(i);
@@ -265,7 +269,7 @@ struct Layout {
     for (unsigned i = 0; i < maxN(); ++i)
       if (!add(Dpb, i, dpbBytes(), 2) || !add(Raw, i, rawBytes(), 2))
         return false;
-    return used == 3 + 2 * scratchCount() + 2 * maxN();
+    return used == decoderInputs + 1 + 2 * scratchCount() + 2 * maxN();
   }
   // HFI RAW-port buffers belong to the pixel context, including encoder RAW/VPSS.
   // Keep surface-only RAW slots at the end so the backing descriptor ends before them.

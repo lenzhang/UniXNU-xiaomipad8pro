@@ -4,6 +4,7 @@
 // Parameter sets are immutable for a session. The caller must start at IDR;
 // CRA/BLA are admitted only within an already established reference history.
 #pragma once
+#include "../VideoGeometry.h"
 #include <stdint.h>
 #include <string.h>
 namespace pianovideo { namespace hevc {
@@ -82,7 +83,7 @@ inline uint32_t level(uint32_t value) {
   switch (value) {
     case 30: return 0; case 60: return 1; case 63: return 2; case 90: return 3; case 93: return 4;
     case 120: return 5; case 123: return 6; case 150: return 7; case 153: return 8; case 156: return 9;
-    case 180: return 10; case 183: return 11; default: return UINT32_MAX;
+    case 180: return 10; case 183: return 11; case 186: return 12; default: return UINT32_MAX;
   }
 }
 inline bool profile(Bits &b, Ptl &p) {
@@ -270,12 +271,12 @@ inline bool sps(const uint8_t *p, uint32_t n, const Vps &v, Sps &s) {
   s.vpsId = b.read(4); s.subLayers = b.read(3) + 1; s.nested = b.read(1);
   if (s.vpsId != v.id || s.subLayers != v.subLayers || s.nested != v.nested || !ptl(b, s.subLayers, s.pt) || !s.pt.same(v.pt)) return false;
   s.id = b.ue(15); if (b.ue() != 1) return false; // 4:2:0, no separate color plane
-  // The 8K envelope's coded picture (session::kWideHevcWidth / kWideHevcCodedHeight); the active one below it.
-  s.codedWidth = b.ue(7680); s.codedHeight = b.ue(4352);
-  if (b.read(1)) { s.left = b.ue(1920) * 2; s.right = b.ue(1920) * 2; s.top = b.ue(1088) * 2; s.bottom = b.ue(1088) * 2; }
+  // Bound the coded picture before parsing its conformance crop.
+  s.codedWidth = b.ue(session::kMaxDecodeWidth); s.codedHeight = b.ue(session::kMaxDecodeHeight);
+  if (b.read(1)) { s.left = b.ue(session::kMaxDecodeWidth / 2) * 2; s.right = b.ue(session::kMaxDecodeWidth / 2) * 2; s.top = b.ue(session::kMaxDecodeHeight / 2) * 2; s.bottom = b.ue(session::kMaxDecodeHeight / 2) * 2; }
   if (!b.good || s.left + s.right >= s.codedWidth || s.top + s.bottom >= s.codedHeight) return false;
   s.width = s.codedWidth - s.left - s.right; s.height = s.codedHeight - s.top - s.bottom;
-  if (s.width < 96 || s.height < 96 || s.width > 7680 || s.height > 4320) return false;
+  if (s.width < 96 || s.height < 96 || s.width > session::kMaxDecodeWidth || s.height > session::kMaxDecodeHeight) return false;
   s.depth = b.ue(2) + 8; if ((s.depth != 8 && s.depth != 10) || b.ue() + 8 != s.depth || (s.pt.profile != 2 && s.depth != 8)) return false;
   s.pocBits = b.ue(12) + 4;
   if (!ordering(b, s.subLayers, s.maxDpb, s.maxReorder) || s.maxDpb > v.maxDpb || s.maxReorder > v.maxReorder) return false;
@@ -341,7 +342,6 @@ inline bool pps(const uint8_t *p, uint32_t n, const Sps &s, Pps &v) {
 struct Config {
   uint8_t vps[MaxParameter] = {}, sps[MaxParameter] = {}, pps[MaxParameter] = {};
   uint32_t vpsBytes = 0, spsBytes = 0, ppsBytes = 0; Vps v; Sps s; Pps p;
-  uint16_t constantRate256 = 0; // hvcC mean rate when the entire stream declares constantFrameRate
   bool valid() const { return vpsBytes && spsBytes && ppsBytes; }
   bool same(const Config &c) const { return valid() && c.valid() && vpsBytes == c.vpsBytes && spsBytes == c.spsBytes && ppsBytes == c.ppsBytes &&
     !memcmp(vps, c.vps, vpsBytes) && !memcmp(sps, c.sps, spsBytes) && !memcmp(pps, c.pps, ppsBytes); }
@@ -375,7 +375,6 @@ inline bool config(const uint8_t *p, uint32_t n, Config &c) {
   if (!p || n < 23 || n > 3 * MaxParameter + 38 || p[0] != 1 || (p[13] & 0xf0) != 0xf0 ||
       (p[15] & 0xfc) != 0xfc || (p[16] & 0xfc) != 0xfc || (p[17] & 0xf8) != 0xf8 ||
       (p[18] & 0xf8) != 0xf8 || (p[21] & 3) != 3 || (p[22] != 3 && p[22] != 4)) return false;
-  if ((p[21] >> 6) == 1) c.constantRate256 = (uint16_t(p[19]) << 8) | p[20];
   uint32_t at = 23; const uint8_t *sets[3] = {}; uint32_t lengths[3] = {};
   bool haveSei = false;
   for (uint32_t i = 0; i < p[22]; ++i) {

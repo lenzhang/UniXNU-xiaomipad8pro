@@ -70,10 +70,14 @@ static void ladderTests()
   // The table's edges: exactly an entry is that entry, one Hz more the next; the top holds everything above it.
   CHECK(oppForLoad(0) == 0 && oppForLoad(240000000ull) == 0 && oppForLoad(240000001ull) == 1 && oppForLoad(338000000ull) == 1);
   CHECK(oppForLoad(630000000ull) == 6 && oppForLoad(~0ull) == 6);
-  // The video-mem bandwidth table (bw_tbl_dec, voted at 30 fps): a 4K stream 826 MB/s, 1080p 567, the 4096x2160 at 60 the top row.
-  CHECK(videoMemKbps(hevc4k30) == 826000 && videoMemKbps(stream(Avc, 3840, 2160, 60)) == 826000 && videoMemKbps(p1080p60) == 567000);
-  CHECK(videoMemKbps(stream(Avc, 4096, 2160, 60)) == 826000 && videoMemKbps(stream(Avc, 7680, 4320, 60)) == 1608000);
+  // Use actual macroblocks/s for the DDR vote and extrapolate beyond the final Iris table entry.
+  CHECK(videoMemKbps(hevc4k30) == 826000 && videoMemKbps(stream(Avc, 3840, 2160, 60)) == 1608000 && videoMemKbps(p1080p60) == 826000);
+  CHECK(videoMemKbps(stream(Avc, 4096, 2160, 60)) == 1608000 && videoMemKbps(stream(Avc, 7680, 4320, 60)) == 6030000);
   CHECK(videoMemKbps(stream(Avc, 1280, 720, 30)) == 294000);
+  const auto uhd240 = stream(Hevc, 3840, 2160, 240), uhd8k60 = stream(Hevc, 7680, 4320, 60);
+  CHECK(loadStreamHz(uhd240) == loadStreamHz(uhd8k60) && kOppMHz[oppForLoad(loadStreamHz(uhd240))] == 533);
+  CHECK(videoMemKbps(uhd240) == 6030000 && videoMemKbps(uhd8k60) == 6030000);
+  CHECK(kOppMHz[oppForLoad(loadStreamHz(stream(Hevc, 3840, 2160, 240, 700000)))] == 630);
 }
 
 // A 60-AU maximum tracks a sustained bitstream load without relocking for per-AU jitter.

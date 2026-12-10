@@ -155,8 +155,13 @@ struct LoadStream {
   uint32_t mbColumns = 0, mbRows = 0, fps = 0;
   uint32_t auBytes = 0;
   bool stage2 = true;
+  uint32_t mbps = 0;  // exact declared load or a measured media-clock estimate
 };
 constexpr uint32_t kLoadDefaultFps = 30;
+inline uint64_t macroblocksPerSecond(const LoadStream &s)
+{
+  return s.mbps ? s.mbps : uint64_t(s.mbColumns) * s.mbRows * (s.fps ? s.fps : kLoadDefaultFps);
+}
 constexpr uint64_t kMbCyclesVpp = 200, kMbCyclesFwVpp = 66234, kMbCyclesFw = 489583;   // the pipes: kVppPipes (VideoHw.h)
 inline const char *loadCodecName(LoadCodec c)
 {
@@ -176,7 +181,7 @@ inline const char *loadCodecName(LoadCodec c)
 inline uint64_t loadStreamHz(const LoadStream &s)
 {
   const uint64_t fps = s.fps ? s.fps : kLoadDefaultFps;
-  uint64_t vpp = uint64_t(s.mbColumns) * s.mbRows * fps * kMbCyclesVpp / kVppPipes;
+  uint64_t vpp = macroblocksPerSecond(s) * kMbCyclesVpp / kVppPipes;
   const uint64_t fifth = vpp / 20, fwVpp = fps * kMbCyclesFwVpp;
   vpp += fifth > fwVpp ? fifth : fwVpp;
   vpp += vpp * 59 / 1000;
@@ -235,16 +240,17 @@ struct AuSizeWindow {
   }
   void clear() { *this = AuSizeWindow{}; }
 };
-// The video-mem bandwidth a stream votes, in kbps (Linux iris_platform_vpu3x.c bw_tbl_dec through iris_calc_bw: the table runs from
-// the largest load down, the vote is the last row whose macroblocks/s the stream does not exceed; it is made at DEFAULT_FPS whatever
-// the stream's own rate, as iris does).
+// Linux's vpu3x bandwidth table gives the upper vote for each load row.
+// Scale the top row for rates above the last tabulated load.
 constexpr uint32_t kVideoMemRows = 4;
-constexpr uint64_t kVideoMemMbs[kVideoMemRows] = {2073600, 1036800, 486000, 243000};   // descending
+constexpr uint64_t kVideoMemMbs[kVideoMemRows] = {2073600, 1036800, 486000, 243000};
 constexpr uint32_t kVideoMemKbps[kVideoMemRows] = {1608000, 826000, 567000, 294000};
 inline uint32_t videoMemKbps(const LoadStream &s)
 {
-  const uint64_t mbs = uint64_t(s.mbColumns) * s.mbRows * kLoadDefaultFps;
-  uint32_t kbps = kVideoMemKbps[0];   // the first row whatever the load
+  const uint64_t mbs = macroblocksPerSecond(s);
+  if (mbs > kVideoMemMbs[0])
+    return uint32_t((mbs * kVideoMemKbps[0] + kVideoMemMbs[0] - 1) / kVideoMemMbs[0]);
+  uint32_t kbps = kVideoMemKbps[0];
   for (unsigned i = 1; i < kVideoMemRows && mbs <= kVideoMemMbs[i]; ++i) kbps = kVideoMemKbps[i];
   return kbps;
 }

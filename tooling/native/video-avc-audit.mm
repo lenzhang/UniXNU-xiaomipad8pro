@@ -16,7 +16,7 @@ static std::string digest(const std::vector<uint8_t> &b) {
   uint8_t d[32];CC_SHA256(b.data(),CC_LONG(b.size()),d);char text[65];
   for(unsigned i=0;i<32;++i)snprintf(text+2*i,3,"%02x",d[i]);return text;
 }
-// wide: the 4K envelopes (AVC-4K.md: HEVC 3840x2160 and AVC 4096x2160), as with the wide boot reservation.
+// Wide uses the same AVC and HEVC envelope as the native decoder.
 static bool audit(NSString *path, bool allSamples, bool wide, bool measure) {
   AVURLAsset *asset=[AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:@{AVURLAssetPreferPreciseDurationAndTimingKey:@YES}];
   NSArray<AVAssetTrack *> *tracks=[asset tracksWithMediaType:AVMediaTypeVideo];if(tracks.count!=1)return false;
@@ -39,7 +39,7 @@ static bool audit(NSString *path, bool allSamples, bool wide, bool measure) {
     auto *p=message.data()+w::HeaderBytes;w::put32(p,uint32_t(bytes+16));w::put32(p+4,w::cc("para"));w::put32(p+8,w::cc(",fds"));w::put32(p+12,w::cc("=fds"));
     rc=CMBlockBufferCopyDataBytes(description,0,bytes,p+16);CFRelease(description);
     c::FormatReport report;pianovideo::codec::Config incoming;
-    if(rc||!c::formatRequest(message.data(),uint32_t(message.size()),report,&incoming,wide,wide)){
+    if(rc||!c::formatRequest(message.data(),uint32_t(message.size()),report,&incoming,wide,wide,wide)){
       printf("V8_AUDIT_REJECT stage=%s dimensions=%ux%u\n",report.decision,report.width,report.height);CFRelease(sample);return false;
     }
     if(!count){config=incoming;
@@ -60,7 +60,7 @@ static bool audit(NSString *path, bool allSamples, bool wide, bool measure) {
       static_assert(sizeof(CMTime)==24);
       if (!clock.read(reinterpret_cast<const uint8_t *>(&dts),pianovideo::FrameClock::Decode)) return false;
       uint32_t fps;
-      if(cadence.observe(clock,fps)){
+      if(cadence.observe(clock,fps,0,pianovideo::codec::frameMacroblocks(config),pianovideo::codec::kCoreMbps)){
         printf("V8_AUDIT_REJECT stage=declined-rate-measured frame=%u millifps=%u\n",count+1,fps);
         CFRelease(sample);return false;
       }

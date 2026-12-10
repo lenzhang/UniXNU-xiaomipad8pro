@@ -20,6 +20,8 @@ struct Layout {
 struct Frame {
   IOMemoryDescriptor *memory = nullptr; // retained until frameRelease
   const volatile uint8_t *cpu = nullptr; // borrowed CPU mapping, valid until release
+  const uint64_t *pages = nullptr; // RAW arena pages, borrowed until frameRelease
+  const uint8_t *(*pageAddress)(uint64_t pa) = nullptr;
   uint32_t length = 0, iova = 0;
   uint64_t token = 0, fbdUs = 0;
   uint32_t index = ~0u;

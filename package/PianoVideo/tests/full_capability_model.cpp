@@ -86,6 +86,8 @@ void checkPixelCapacity(const char *name, const Layout *const *source, unsigned 
   for (unsigned i = 0; i < 8; ++i) {
     auto &l = sessions[i];
     l = *source[i % types];
+    l.decoderInputs = stream::Inputs;
+    CHECK(l.populate() && l.find(Bitstream, 3));
     CHECK(l.splitBanks(direct) && iova.placeLayout(l));
     CHECK(l.runBytes(0) + l.runBytes(1) == l.arenaBytes());
     CHECK((direct && l.backedBytes() < l.arenaBytes()) || (!direct && l.backedBytes() == l.arenaBytes()));
@@ -112,6 +114,18 @@ void checkPixelCapacity(const char *name, const Layout *const *source, unsigned 
   CHECK(reusable.base == b1 && reusable.base2 == b2 && iova.pixelUsedMib() == pixelUsed);
   for (const auto &l : sessions) CHECK(iova.releaseLayout(l));
   CHECK(!iova.usedMib(true) && !iova.usedMib(false) && !iova.pixelUsedMib());
+}
+void check1080pSlots(const Layout &source)
+{
+  ArenaIova iova;
+  Layout layouts[stream::kMaxNativeSessions];
+  for (auto &layout : layouts) {
+    layout = source;
+    layout.decoderInputs = stream::Inputs;
+    CHECK(layout.populate() && layout.splitBanks(false) && iova.placeLayout(layout));
+  }
+  for (const auto &layout : layouts) CHECK(iova.releaseLayout(layout));
+  CHECK(!iova.usedMib(false) && !iova.usedMib(true) && !iova.pixelUsedMib());
 }
 } // namespace
 
@@ -175,6 +189,8 @@ int main()
     checkPixelCapacity("mixed", decode, 5, direct);
   }
 
+  for (const auto *layout : {&h10hd, &h8hd, &avchd, &vp9hd, &av1hd}) check1080pSlots(*layout);
+  std::puts("pixel capacity 16x1080p30: all five codec/depth rows fit with four inputs each");
   // Table RAM, eager (as built at boot today) against lazy (a session carries its own level-3 pages).
   const unsigned eagerHigh = vsmmu::kHighOnlyTablePages, eagerRung = vsmmu::kMaxSessionTablePages;
   const unsigned eagerPixel = 1 + 4 + unsigned(kPixelSpace / kArenaGranule);

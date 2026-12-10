@@ -93,7 +93,7 @@ int main() {
   CHECK(!codec::nativeAdmitted(admitted(0, 3840, 2160)));
   CHECK(codec::nativeAdmitted(admitted(0, 3840, 2160), true));
   CHECK(codec::nativeAdmitted(admitted(0, 2560, 1440), true));
-  CHECK(!codec::nativeAdmitted(admitted(0, 8000, 2160), true));
+  CHECK(!codec::nativeAdmitted(admitted(0, 8194, 2160), true));
   CHECK(!codec::nativeAdmitted(admitted(0, 7680, 4360), true));
   // The bounded temporal-unit walk. A key frame TU: TD, SEQ (profile byte 0), FRAME (show_existing 0, frame_type 0).
   const std::vector<uint8_t> td = obu(2, {}), seq = obu(1, {0x00, 1, 2, 3}), frameKey = obu(6, {0x00, 9, 9});

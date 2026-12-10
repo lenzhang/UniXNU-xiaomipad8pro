@@ -35,7 +35,6 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IODeviceMemory.h>
-#include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/libkern.h>
 #include <libkern/c++/OSData.h>
@@ -527,6 +526,8 @@ extern void vm_page_wire(PianoVideoPage *page, unsigned short tag, int check_mem
 extern void vm_page_free_unlocked(PianoVideoPage *page);
 extern void vm_page_free_list(PianoVideoPage *freeq, bool prepare_object);   // vm_resident.c:6011; pops and zeroes each link
 extern void pmap_zero_page(unsigned int page);
+extern vm_offset_t phystokv(uint64_t pa);
+extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 }
 constexpr unsigned int kPageListZero = 0x80;   // KMA_ZERO
 constexpr unsigned int kPageListNoPageWait = 0x2;   // KMA_NOPAGEWAIT (KMEM_NOPAGEWAIT, vm_kern_xnu.h:275)
@@ -537,8 +538,7 @@ constexpr unsigned int kPageListNoPageWait = 0x2;   // KMA_NOPAGEWAIT (KMEM_NOPA
 struct KernelPageApi {
   using Page = PianoVideoPage;
   using Map = IOMemoryMap;
-  IOMemoryDescriptor *memory = nullptr;   // the physical descriptor over the page list, by reference
-  IOAddressRange *ranges = nullptr;       // its ranges: one {PA, 4096} a page
+  const uint64_t *pagesByOffset = nullptr;
   unsigned count = 0;
   // The list comes out newest page first (the entry prepends each page it grabs); the arena numbers its pages in walk order.
   // This grab can never sleep (REA-arena-alloc-list-stall). The session-open thread is not VM-privileged, so with KMA_ZERO
@@ -577,43 +577,54 @@ struct KernelPageApi {
   static void free(Page *page) { vm_page_free_unlocked(page); }   // an unlinked wired page: unwinds the wiring, then the free list
   static void zero(uint64_t address) { pmap_zero_page(unsigned(address >> 12)); }
   static void clean(uint64_t address) { flush_dcache64(address, 4096, 1); }
-  // A physical descriptor is wired by definition: no prepare, and no kernel VA until something maps it. The ranges stay
-  // ours (kIOMemoryAsReference): the backing outlives the descriptor, and frees the array only after it.
   bool describe(uint64_t *pas, unsigned n)
   {
-    ranges = IONew(IOAddressRange, n);
-    if (!ranges) return false;
-    for (unsigned i = 0; i < n; ++i) {
-      ranges[i].address = pas[i];
-      ranges[i].length = 4096;
-    }
+    // Arena offsets are assigned here, before the SMMU has any leaves.
+    // Coalescing adjacent pages keeps device-pager walks short when memory
+    // is less fragmented. The handles still own exactly the same pages.
+    qsort(pas, n, sizeof(*pas), [](const void *left, const void *right) {
+      const auto a = *static_cast<const uint64_t *>(left), b = *static_cast<const uint64_t *>(right);
+      return (a > b) - (a < b);
+    });
+    pagesByOffset = pas;
     count = n;
-    memory = IOMemoryDescriptor::withOptions(ranges, n, 0, nullptr,
-        kIOMemoryTypePhysical | kIOMemoryAsReference | kIOMemoryMapperNone | kIODirectionInOut, kIOMapperSystem);
-    if (memory && memory->getLength() == uint64_t(n) * 4096) return true;
-    if (memory) memory->release();
-    memory = nullptr;
-    IODelete(ranges, IOAddressRange, count);
-    ranges = nullptr;
-    count = 0;
-    return false;
+    return true;
   }
-  // One CPU-touched buffer's kernel view, in the kernel's shared data range and only as large as the buffer. No kIOMapPrefault:
-  // it needs a descriptor prepared with a UPL, which a physical one never has.
+  IOMemoryDescriptor *slice(uint64_t offset, uint64_t bytes) const
+  {
+    const uint64_t first = offset / 4096;
+    const uint64_t pages = (bytes + 4095) / 4096;
+    if (!bytes || (offset & 4095) || first >= count || pages > count - first) return nullptr;
+    auto *ranges = IONew(IOAddressRange, pages);
+    if (!ranges) return nullptr;
+    unsigned used = 0;
+    uint64_t remaining = bytes;
+    for (unsigned i = 0; i < pages; ++i) {
+      const uint64_t pa = pagesByOffset[first + i];
+      const uint64_t length = remaining < 4096 ? remaining : 4096;
+      if (used && ranges[used - 1].address + ranges[used - 1].length == pa)
+        ranges[used - 1].length += length;
+      else
+        ranges[used++] = {pa, length};
+      remaining -= length;
+    }
+    // XNU copies the range vector. Its pager covers this buffer alone, and
+    // has no preceding scratch or pixel ranges to traverse on each lookup.
+    auto *memory = IOMemoryDescriptor::withOptions(ranges, used, 0, nullptr,
+        kIOMemoryTypePhysical | kIOMemoryMapperNone | kIODirectionInOut, kIOMapperSystem);
+    IODelete(ranges, IOAddressRange, pages);
+    return memory;
+  }
   Map *map(uint64_t off, uint64_t bytes)
   {
-    return memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache, off, bytes);
+    auto *memory = slice(off, bytes);
+    Map *view = memory ? memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache) : nullptr;
+    if (memory) memory->release();   // retained by the map
+    return view;
   }
   static volatile uint8_t *address(Map *map) { return reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()); }
   static void unmap(Map *map) { map->release(); }
-  void undescribe()
-  {
-    if (memory) memory->release();   // the completion a physical descriptor implies
-    memory = nullptr;
-    if (ranges) IODelete(ranges, IOAddressRange, count);
-    ranges = nullptr;
-    count = 0;
-  }
+  void undescribe() { pagesByOffset = nullptr; count = 0; }
 };
 // The kernel's page counters, for the first stage line's free-pool counts (VideoArena.h arenaStagePool; REA-arena-alloc-list-stall
 // Q3): each is one definition in the k27 kernel (vm_resident.c), externed by name as NativeUfs externs them (NativeUfs.cpp).
@@ -983,8 +994,7 @@ struct KernelHw {
   IOMemoryMap *ucMap = nullptr;
   bool ucPrepared = false, tablePrepared = false;
 
-  // One session's arena on physical pages (VideoArena.h PageArena over the page-list API above): the pages, the physical
-  // descriptor, the kernel views of the CPU-touched buffers, and their PA list. No whole-arena kernel mapping. A fresh
+  // Wired pages, their PA list, and descriptors and kernel views for the CPU-touched slices. A fresh
   // backing's steps are noted on the console as they run (KernelStageNotes).
   struct ArenaBacking {
     session::PageArena<KernelPageApi, KernelStageNotes> arena;
@@ -1223,7 +1233,7 @@ struct KernelHw {
     return true;
   }
   // A fresh backing: `bytes` of ordinary pages from the page-list entry (M0: the kernel page size, so the table maps each its
-  // own leaf), every page zeroed by the allocator and cleaned to the Point of Coherence, behind one physical descriptor. No
+  // own leaf), every page zeroed by the allocator and cleaned to the Point of Coherence, with descriptors made only for CPU-visible slices. No
   // IOBufferMemoryDescriptor and no kernel mapping of the arena: the pages, their PA list and the descriptor take no kernel VA
   // (REA-arena-kernel-va §3, REA-arena-kva-linkcheck §3). Every page must be one the VM manages and none may repeat a page of
   // the core, of another arena or its own.
@@ -1287,7 +1297,7 @@ struct KernelHw {
         return refuseArena(bytes, "pages");
       }
     }
-    if (!backing->arena.takeViews(layout, a.copyOut && !a.loanRawViews)) {
+    if (!backing->arena.takeViews(layout, a.copyOut && !a.scatterRaw)) {
       delete backing;
       return refuseArena(bytes, "CPU views");
     }
@@ -1344,11 +1354,10 @@ struct KernelHw {
   }
   IOMemoryDescriptor *loanArena(const SessionArena &a, const session::Buffer &b)
   {
-    // A sub-range of the physical descriptor: its mapping, when the consumer takes one, lands in its own task.
+    // The loan descriptor covers just the firmware buffer. Pages stay wired until the loan returns.
     if (b.surfaceOnly || uint64_t(b.off) + b.size > a.arenaBytes) return nullptr;
     auto *backing = static_cast<ArenaBacking *>(a.owner);
-    IOMemoryDescriptor *memory = backing ? backing->arena.api.memory : nullptr;
-    return memory ? IOSubMemoryDescriptor::withSubRange(memory, b.off, b.size, kIODirectionInOut) : nullptr;
+    return backing ? backing->arena.api.slice(b.off, b.size) : nullptr;
   }
   void hashActive(const volatile uint8_t *base, char text[65])
   {
@@ -1404,6 +1413,10 @@ struct NativeOwner {
   // Raw fields, not AuSizeWindow: direct_fallback_host.py extracts this owner without VideoSurvey.h.
   uint32_t auSizes[60] = {}, auLargest = 0;
   unsigned auNext = 0, auCount = 0, auLastOpp = 0;
+  uint32_t mbps = 0;
+  unsigned overloadWindows = 0;
+  uint64_t measuredToken = 0;
+  bool measuredTokenValid = false;
   diagnostic::History history;
   int error = 0;
   bool prepared = false, attempted = false;
@@ -1529,9 +1542,6 @@ int gVTEncoderError;
 // PLL0 (VideoPower.h Power::setOpp). Evaluated under the core-op lock, between a session's HFI exchanges: at prepare before its
 // SESSION_OPEN, at a healthy close after its CLOSE_DONE, the same for the encoder, and on an accepted decoder AU whose bounded
 // 60-AU-maximum VSP contribution crosses an OPP boundary (VideoSurvey.h AuSizeWindow). The thermal cap still applies to every trigger.
-// The video-mem bandwidth the same sessions need (Linux bw_tbl_dec) is summed and reported with the clock; its DRV-2 vote is not
-// made here: the DDR BCMs (SH0, MC0, ACV) are PianoA830's host vote from this DRV, so a vote of ours would replace the GPU's
-// 16.5 GB/s with video's 0.8 GB/s, not add to it (the shared MM votes carry MXC, MMCX and MM1 only).
 // On top of the load, the thermal cap (below): while PianoThermal's protection would cap the GPU, the core stays at OPP 0.
 struct ClockLoad {
   uint64_t hz = 0;
@@ -1539,22 +1549,28 @@ struct ClockLoad {
   unsigned sessions = 0;
 };
 uint64_t gVideoMemKbps = 0;
-// The admitted rate as Linux's integer frames per second (the nearest); 0 when the stream has no fixed clock (30 for the load).
-static uint32_t admittedFps(const codec::Config &c)
+unsigned gVideoClockWanted = 0;
+static LoadStream streamLoad(const NativeOwner &owner)
 {
-  const codec::Rate rate = codec::admittedRate(c);
-  if (!rate.den || !rate.num || rate.num > 1000000u) return rate.num ? codec::kDefaultFps : 0;
-  return uint32_t((2 * uint64_t(rate.num) + rate.den) / (2 * rate.den));
-}
-static LoadStream streamLoad(const codec::Config &c)
-{
+  const auto &c = owner.config;
   LoadStream s;
   s.codec = c.isAv1() ? LoadCodec::Av1 : c.isVp9() ? LoadCodec::Vp9 : c.isHevc() ? LoadCodec::Hevc : LoadCodec::Avc;
   s.mbColumns = (c.s.width + 15) / 16;
   s.mbRows = (c.s.height + 15) / 16;
-  s.fps = admittedFps(c);
+  const uint32_t frame = codec::frameMacroblocks(c);
+  s.mbps = owner.mbps;
+  // Round overhead terms up. The VPP and DDR terms use macroblocks/s directly.
+  s.fps = (owner.mbps + frame - 1) / frame;
   s.stage2 = session::decoderStage(c.s.width, c.s.height) == 2;
   return s;
+}
+
+static uint64_t liveDecodeMbps(const NativeOwner *except = nullptr)
+{
+  uint64_t mbps = 0;
+  for (const auto *o : gNative.owner)
+    if (o && o != except) mbps += o->mbps;
+  return mbps;
 }
 // What the live sessions need: the decoder owners of the slots and the encoder's transaction. A closing session is gone from
 // both before this is called for it.
@@ -1564,7 +1580,7 @@ static ClockLoad coreLoad()
   for (unsigned i = 0; i < stream::kMaxNativeSessions; ++i) {
     const NativeOwner *o = gNative.owner[i];
     if (!o) continue;
-    LoadStream s = streamLoad(o->config);
+    LoadStream s = streamLoad(*o);
     s.auBytes = o->auLargest;
     l.hz += loadStreamHz(s);
     l.kbps += videoMemKbps(s);
@@ -1673,6 +1689,28 @@ static ThermalCap thermalCapNow()
   return t;
 }
 
+// PianoA830 owns the host DDR BCMs and folds this floor into its GPU and
+// PCIe votes. Preserve a pending update until the service and DRV acknowledge it.
+uint32_t gVideoDdrHeld = 0;
+bool gVideoDdrPending = false;
+bool videoDdrEvaluate(uint32_t kbps)
+{
+  if (!gVideoDdrPending && kbps == gVideoDdrHeld) return true;
+  gVideoDdrPending = true;
+  OSDictionary *match = IOService::serviceMatching("PianoA830");
+  if (!match) return false;
+  IOService *gpu = IOService::copyMatchingService(match);
+  match->release();
+  if (!gpu) return false;
+  const IOReturn rc = gpu->callPlatformFunction("piano-video-ddr-floor", false,
+      reinterpret_cast<void *>(uintptr_t(kbps)), nullptr, nullptr, nullptr);
+  gpu->release();
+  if (rc != kIOReturnSuccess) return false;
+  __atomic_store_n(&gVideoDdrHeld, kbps, __ATOMIC_RELAXED);
+  gVideoDdrPending = false;
+  return true;
+}
+
 // One evaluation (the thread call's body below and the open/close paths call it): the core must be up with its firmware and not
 // quarantined (a failed core is not touched). A change that fails (a corner vote, a latch) is counted and noted by setOpp; the
 // sessions run on at the operating point the core keeps. On top of the load, the thermal cap (thermalCapNow above). `thermal`
@@ -1683,11 +1721,13 @@ static void videoClockEvaluate(bool thermal = false)
   if (!core.firstHfi || core.quarantineReason || !core.domainPowerReady()) return;
   const ClockLoad l = coreLoad();
   __atomic_store_n(&gVideoMemKbps, uint64_t(l.kbps), __ATOMIC_RELAXED);
+  const bool ddrReady = videoDdrEvaluate(l.kbps);
   if (thermal) __atomic_add_fetch(&gVideoClockThermalEvals, 1ull, __ATOMIC_RELAXED);
-  (void)core.power.setOpp(oppForLoad(l.hz), l.sessions, l.hz, thermalCapNow());
+  gVideoClockWanted = oppForLoad(l.hz);
+  (void)core.power.setOpp(gVideoClockWanted, l.sessions, l.hz, thermalCapNow());
   // The 5 s tick: the evaluation that ran last arms it while a point could come down or a cap could lift (VideoSurvey.h
   // thermalTickAgain); at OPP 0 with no cap nothing arms it and it dies out.
-  if (gVideoClockThermalCall && thermalTickAgain(core.pst.opp, core.pst.thermalCap)) {
+  if (gVideoClockThermalCall && (!ddrReady || thermalTickAgain(core.pst.opp, core.pst.thermalCap))) {
     uint64_t deadline = 0;
     clock_interval_to_deadline(kVideoClockThermalMs, kMillisecondScale, &deadline);
     thread_call_enter_delayed(gVideoClockThermalCall, deadline);
@@ -1704,11 +1744,12 @@ extern "C" void piano_video_clock_report(char *text, unsigned long size)
   const auto word = [](const uint32_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); };
   snprintf(text + used, size - used,
            "clock-opp %d opp-raises %u opp-lowers %u latch-failed %u corner-failed %u load-khz %u video-mem-kbps %llu "
-           "thermal-cap %d thermal-lowers %u thermal-evals %llu\n",
+           "thermal-cap %d thermal-lowers %u thermal-evals %llu video-ddr-held-kbps %u\n",
            __atomic_load_n(&p.opp, __ATOMIC_RELAXED), word(p.oppRaises), word(p.oppLowers), word(p.latchFailed), word(p.cornerFailed),
            word(p.loadKhz), (unsigned long long)__atomic_load_n(&gVideoMemKbps, __ATOMIC_RELAXED),
            __atomic_load_n(&p.thermalCap, __ATOMIC_RELAXED), word(p.thermalLowers),
-           (unsigned long long)__atomic_load_n(&gVideoClockThermalEvals, __ATOMIC_RELAXED));
+           (unsigned long long)__atomic_load_n(&gVideoClockThermalEvals, __ATOMIC_RELAXED),
+           __atomic_load_n(&gVideoDdrHeld, __ATOMIC_RELAXED));
 }
 
 // PianoThermal's "ThermalState" (a protection state change) and "TemperaturesDeciC" (its report): one kick each. Nothing of the
@@ -1896,7 +1937,7 @@ extern "C" bool piano_video_native_wide_hevc(void)
   return piano_video_native_ready();
 }
 
-// The AVC switch still controls whether VT offers 4096x2160 level 5.2.
+// The AVC rollback switch selects the narrow or wide decode envelope.
 extern "C" bool piano_video_native_wide_avc(void)
 {
   return piano_video_native_wide_hevc() && __atomic_load_n(&piano_video_avc_wide, __ATOMIC_ACQUIRE) != 0;
@@ -2102,9 +2143,10 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   // live sessions plus this format, and the sum per second at each one's admitted rate (an unknown rate is DEFAULT_FPS).
   // The check is under the core-op lock, before any hardware: a refusal opens nothing and leaves every other session -
   // its slot, queues and arena - exactly as it was, and the lease stays as open() left it for the guest to close.
-  uint64_t mbpf = codec::sessionMbpf(*format), mbps = codec::sessionMbps(*format);
-  for (unsigned i = 0; i < stream::kMaxNativeSessions; ++i)
-    if (gNative.owner[i]) { mbpf += codec::sessionMbpf(gNative.owner[i]->config); mbps += codec::sessionMbps(gNative.owner[i]->config); }
+  uint64_t mbpf = codec::sessionMbpf(*format);
+  const uint64_t sessionMbps = codec::sessionMbps(*format), mbps = liveDecodeMbps() + sessionMbps;
+  for (const auto *o : gNative.owner)
+    if (o) mbpf += codec::sessionMbpf(o->config);
   if (mbpf > codec::kCoreMbpf || mbps > codec::kCoreMbps) {
     __atomic_add_fetch(&gNativeRefusedLoad, 1ull, __ATOMIC_RELAXED);
     note("V9c cycle refused reason load mbpf %llu/%u mbps %llu/%u session %08x",
@@ -2114,7 +2156,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   auto *owner=new NativeOwner;
   if (!owner) return kErrNoMemory;
   const uint64_t prepareUs=nowUs();
-  owner->slot=slot;gNative.owner[slot]=owner;owner->config=*format;
+  owner->slot=slot;gNative.owner[slot]=owner;owner->config=*format;owner->mbps=uint32_t(sessionMbps);
   note("V9c cycle begin reason session-format session %08x previous %08x previous-close %d previous-teardown %d",
        sid,gPreviousNative.sid,gPreviousNative.closeRc,gPreviousNative.teardownRc);
   owner->tx.timeoutObserver=nativeTimeoutSnapshot;owner->tx.observerContext=owner;
@@ -2135,6 +2177,9 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   auto &mem=owner->mem;
   // The selection the layout is built from is this session's own input (never a field of the shared core).
   mem.selection.avcWidth=codedWidth;mem.selection.avcHeight=codedHeight;
+  // Native streams can queue four AUs. The one-shot qualification keeps
+  // its original layout and only ever submits a single AU.
+  mem.selection.inputs=stream::Inputs;
   mem.selection.hevc=format->isHevc();mem.selection.vp9=format->isVp9();mem.selection.av1=format->isAv1();mem.selection.bitdepth=format->depth;
   // Secure the retarget page list before leasing surface-only RAW slots. A resource
   // refusal here selects the fully backed copy path at the same geometry.
@@ -2146,7 +2191,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
     if (!owner->directPages) owner->directMode = 0;
   }
   mem.arena.copyOut = !owner->directMode;
-  mem.arena.loanRawViews = true;
+  mem.arena.scatterRaw = true;
   const bool resident=core.firstHfi;
   if (resident) {
     rc=core.prepareResidentSession(mem);
@@ -2240,6 +2285,28 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
   IOLockUnlock(gNativeLock);
   NativeOwner *owner=slot<0?nullptr:gNative.owner[slot];
   if(!owner || !owner->prepared || owner->error || !owner->config.same(*format))return -22;
+  // Each media-clock window updates the reservation under the core-op lock.
+  // A retry of the same AU after EBD backpressure is still the same window.
+  if (timing.mediaMbps && (!owner->measuredTokenValid || owner->measuredToken != token)) {
+    owner->measuredTokenValid = true;
+    owner->measuredToken = token;
+    const auto coded = codec::admittedRate(owner->config);
+    const uint32_t baseline = coded.num && coded.den ? uint32_t(codec::sessionMbps(owner->config)) : 0;
+    const uint32_t demand = timing.mediaMbps > baseline ? timing.mediaMbps : baseline;
+    const uint64_t aggregate = liveDecodeMbps(owner) + demand;
+    if (aggregate <= codec::kCoreMbps) {
+      owner->overloadWindows = 0;
+      if (owner->mbps != demand) {
+        owner->mbps = demand;
+        videoClockEvaluate();
+      }
+    } else if (++owner->overloadWindows == 2) {
+      __atomic_add_fetch(&gNativeRefusedLoad, 1ull, __ATOMIC_RELAXED);
+      note("V9c measured load refused mbps %llu/%u session %08x",
+           (unsigned long long)aggregate, codec::kCoreMbps, sid);
+      return -16;
+    }
+  }
   int rc=0;
   owner->tx.submission = timing;
   if(!owner->tx.r.etb){
@@ -2252,14 +2319,40 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
     if(!rc){IOLockLock(gNativeLock);gNative.lease[slot].start(sid);IOLockUnlock(gNativeLock);}
     if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
   }else rc=owner->tx.streamSubmit(bytes,size,token);
-  // A successfully submitted AU joins this session's bounded VSP statistic. Re-evaluate only when its
-  // own max(vpp, vsp, fw) contribution crosses an OPP boundary; ordinary per-AU jitter touches no clock.
-  if(!rc && observeAuSize(streamLoad(owner->config),size,owner->auSizes,owner->auNext,owner->auCount,
-                          owner->auLargest,owner->auLastOpp))videoClockEvaluate();
+  // A per-session AU maximum can move the core across an OPP even when
+  // that session by itself stays below 240 MHz.
+  if (!rc) {
+    const uint32_t before = owner->auLargest;
+    (void)observeAuSize(streamLoad(*owner),size,owner->auSizes,owner->auNext,owner->auCount,
+                       owner->auLargest,owner->auLastOpp);
+    if (before != owner->auLargest && oppForLoad(coreLoad().hz) != gVideoClockWanted) videoClockEvaluate();
+  }
   if(!rc && frameLogging()){char digest[65];hashBytes(bytes,size,digest);
     note("V6 native submit session %08x token %llu bytes %u SHA256 %s persistent 1",sid,(unsigned long long)token,size,digest);}
   return rc;
 }
+static const uint8_t *rawPageAddress(uint64_t pa)
+{
+  return reinterpret_cast<const uint8_t *>(phystokv(pa));
+}
+
+static bool invalidateRawPages(const uint64_t *pages, unsigned count)
+{
+  const uintptr_t line = dataCacheLineBytes();
+  for (unsigned i = 0; i < count; ++i)
+    if (!pianoram::linearMapped(pages[i])) return false;
+  dsb();
+  for (unsigned i = 0; i < count; ++i) {
+    const uintptr_t start = uintptr_t(rawPageAddress(pages[i]));
+    // This alias is read-only to the consumer. Invalidate without writing
+    // stale CPU lines back over the completed firmware output.
+    for (uintptr_t offset = 0; offset < 4096; offset += line)
+      __asm__ volatile("dc ivac, %0" :: "r"(start + offset) : "memory");
+  }
+  dsb();
+  return true;
+}
+
 extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
 {
   NativeOp op;   // the pump reads the shared message queue; a packet of another session is routed to it under this lock
@@ -2296,20 +2389,31 @@ extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
   session::SelfTest<Bringup<KernelHw>>::OutputFrame f;
   if(!o.tx.popOutput(f)){loan->release();return o.tx.fail(kErrHfi);}
   const bool direct = inPlace && f.bytes;
-  volatile uint8_t *raw = f.bytes && !direct ? o.mem.arena.cpu(*b) : nullptr;
-  if (f.bytes && !raw && !direct) { loan->release(); return o.tx.fail(kErrNoMemory); }
+  const uint64_t *rawPages = nullptr;
+  volatile uint8_t *raw = nullptr;
+  if (f.bytes && !direct) {
+    rawPages = o.mem.arena.arenaPages + b->off / 4096;
+    if (!invalidateRawPages(rawPages, (b->size + 4095) / 4096)) {
+      // Adopted pages may be managed without a linear alias. Map the one
+      // completed buffer for this loan in that case.
+      rawPages = nullptr;
+      raw = o.mem.arena.cpu(*b);
+      if (!raw) {
+        loan->release();
+        return o.tx.fail(kErrNoMemory);
+      }
+      ::invalidateFromPoc(const_cast<const uint8_t *>(raw), b->size);
+    }
+  }
   if(o.directMode&&o.armed==int(f.index)){
     if(direct)++gDirectStats.pictures;else if(f.bytes)++gDirectStats.copied;
     o.armed=-1;o.armedDirect=false;
   }
-  if (o.mem.arena.mixed && f.bytes && !direct) {
-    // RAW DMA completed before the loan. The CPU only reads this aligned buffer.
-    ::cleanToPoc(const_cast<const uint8_t *>(raw), b->size);
-  }
   o.loans[f.index]=loan;
   frame->memory=loan;frame->cpu=raw;frame->length=b->size;
   frame->direct=direct;
-  frame->deviceMemory=false;   // the slot's view is a copyback kernel mapping: ordinary loads
+  frame->pages=rawPages;
+  frame->pageAddress=rawPages ? rawPageAddress : nullptr;
   frame->fbdUs=f.fbdUs;frame->iova=b->iova();frame->token=f.token;frame->index=f.index;
   const auto &l=o.mem.layout;const auto &psc=o.tx.psc;
   const uint32_t width=l.picWidth();
@@ -2801,10 +2905,10 @@ bool PianoVideo::start(IOService *provider)
     const auto setting = __atomic_load_n(&piano_video_direct_mode, __ATOMIC_ACQUIRE);
     note("direct output: setting %u source %s (machdep.piano_video_direct, latched per session)",
          directSettingValue(setting), setting == kDirectAuto ? "default" : "explicit");
-    note("HEVC wide admission 3840x2160 level %u",
+    note("HEVC wide admission %ux%u level %u", session::kMaxDecodeWidth, session::kMaxDecodeHeight,
          codec::hevcMaxLevel(true, __atomic_load_n(&decodeHevcL61, __ATOMIC_RELAXED) != 0));
     note("AVC-4K admission %s: piano-video-avc-wide=%u (machdep.piano_video_avc_wide)",
-         piano_video_native_wide_avc() ? "4096x2160" : "1920x1080",
+         piano_video_native_wide_avc() ? "8192x4352" : "1920x1080",
          __atomic_load_n(&piano_video_avc_wide, __ATOMIC_ACQUIRE));
   }
   if (gArgs.vt) {
@@ -2813,11 +2917,11 @@ bool PianoVideo::start(IOService *provider)
   }
   if (__atomic_load_n(&piano_video_vp9_native, __ATOMIC_ACQUIRE))
     note("vp09 native lane: piano-video-vp9-native=1 (machdep.piano_video_vp9_native) profile0 wide %u "
-         "up to 4096x2160 coded 2176 level 5.1; vp9-offer publishes the decoder", unsigned(piano_video_native_wide_hevc()));
+         "up to 8192x4352; vp9-offer publishes the decoder", unsigned(piano_video_native_wide_hevc()));
   if (__atomic_load_n(&piano_video_av1_native, __ATOMIC_ACQUIRE))
     note("av01 native lane: piano-video-av1-native=1 (machdep.piano_video_av1_native) Main8bit active 96..1920x96..1080 "
          "coded<=1088 level<=6.1%s; piano-video-codecs bit1 routes Safari's av01 to the bounded AV1 session",
-         piano_video_native_wide_hevc() ? " / wide 3840x2160 while the computed layout fits the arena" : "");
+         piano_video_native_wide_hevc() ? " / wide up to 8192x4352 while the computed layout fits the arena" : "");
   if (gEnc.vt && piano_video_native_ready()) {
     note("VT AVC encode enabled, E1 diagnostic suppressed");
   } else if (gEnc.enabled && piano_video_native_ready()) {

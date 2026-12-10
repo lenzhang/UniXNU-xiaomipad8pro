@@ -34,7 +34,7 @@ struct SessionArena {
   // The session reads its pictures back through the CPU (copy-out), so every RAW slot of its layout is CPU-touched. False only
   // for a direct-output session, and decided before its arena is leased.
   bool copyOut = true;
-  bool loanRawViews = false; // Map decoder RAW on loan and drop the view when the consumer returns it.
+  bool scatterRaw = false; // Native decode reads RAW through the wired pages' linear aliases.
   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
   explicit operator bool() const { return arena || view; }
   // The CPU view of one buffer's first byte, or null when the backing gave it none: nothing may be read or written there.
@@ -51,6 +51,7 @@ struct SessionMemory {
     uint32_t avcWidth = 0, avcHeight = 0;   // the coded size; zero preserves the legacy qualification
     bool hevc = false, vp9 = false, av1 = false;
     uint32_t bitdepth = 8;
+    unsigned inputs = stream::DefaultInputs;
   } selection;
   session::Layout layout;
   SessionArena arena;
@@ -1268,6 +1269,7 @@ public:
       if (const int rc = prepareInput()) return rc;
     } else if (!openSent || r.stage != Input) return kErrArgument;
     deadline = o.hw.nowUs() + 5000000;
+    ledger.inputLimit = layout.decoderInputs;
     Buffer &input = *layout.find(Bitstream, 0);
     volatile uint8_t *dst = sessionCpu(input);
     if (!dst) return fail(kErrNoMemory);

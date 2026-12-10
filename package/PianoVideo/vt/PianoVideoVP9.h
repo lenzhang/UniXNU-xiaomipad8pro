@@ -12,8 +12,7 @@
 namespace pianovideo { namespace vp9 {
 constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // the AU caps in force, like AVC/HEVC
 constexpr uint32_t MaxAu = kAuNarrow;
-// SM8750 uses the SM8550 decoder level table (iris_hfi_gen2.c:1018-1033): levels 1.0 to 6.0, so the
-// wide lane ends at L6.0; 6.1 and 6.2 are declined as level-high.
+// SM8750 uses the SM8550 HFI decoder menu, which ends at 6.0.
 constexpr uint32_t kMaxLevelByte = 60;
 struct Config {
   uint32_t profile = 0, levelByte = 0, bitDepth = 8, chromaSubsampling = 0;
@@ -31,9 +30,11 @@ struct Config {
     // placeholder or unspecified level, configure the tested L5.1 envelope;
     // above 4096 wide, level 6.0 - the firmware's top VP9 level and the
     // first row that holds an 8K picture.
-    if ((width > 1920 || height > 1080) && (levelByte == 0 || levelByte == 10)) return width > 4096 ? 11 : 9;
+    if ((width > 1920 || height > 1080) && (levelByte == 0 || levelByte == 10))
+      return uint64_t(width) * height > 8912896 ? 11 : 9;
     if (!levelByte) return 0;
-    return (levelByte / 10 - 1) * 2 + levelByte % 10 + (levelByte >= 60);
+    const uint32_t level = levelByte > kMaxLevelByte ? kMaxLevelByte : levelByte;
+    return (level / 10 - 1) * 2 + level % 10 + (level >= 60);
   }
 };
 // The MP4 FullBox body or one of the older unpacked VT transport records.

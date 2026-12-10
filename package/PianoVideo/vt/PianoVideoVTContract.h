@@ -244,7 +244,7 @@ inline bool av1Configuration(const uint8_t *p,uint32_t n,codec::Config &incoming
   return found;
 }
 inline bool exceedsWideHevcSize(uint32_t width, uint32_t height) {
-  // The 8K envelope's active picture (7680x4320); the same bound as the format request's dimension test.
+  // The same hardware dimensions as the format request.
   return width && height && !((width | height) & 1) &&
          (width > session::kWideHevcWidth || height > session::kWideHevcHeight);
 }
@@ -304,7 +304,6 @@ __attribute__((noinline)) inline bool sampleFormat(const vtwire::Atom &fdsc,cons
 }
 struct InputReport {
   FrameClock clock;
-  codec::Rate vp9Duration;
   int64_t token = 0;
   bool hasToken = false, transportReject = false;
   uint32_t flags = 0;
@@ -317,13 +316,6 @@ struct InputReport {
   // once-per-session note; the byte-exact rules are unchanged when either atom is present.
   bool sampleTableAbsent = false, overEnvelope = false;
 };
-inline FrameClock decodeCadenceClock(const codec::Config &cfg, FrameClock media, int64_t arrivalUs) {
-  // Slow motion can retain the source's media clock while scheduling fewer
-  // decode requests per second. For paced HEVC, report the arrival cadence.
-  if (cfg.hevcHighLevel || media.source == FrameClock::None)
-    return {FrameClock::Arrival, arrivalUs, 0};
-  return media;
-}
 inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr,
                          codec::Config *scratch = nullptr, uint32_t cap = kMaxAuBytes) {
   r = InputReport{};
@@ -356,7 +348,7 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
     // and PV scalar parameters (decoded 27.3 AppendNumSamples/SizeArray).
     // Apple writes ssiz and stia only when the caller supplied sample-size and sample-timing
     // entries (27.3 serializer, IINA.md §1); FFmpeg/mpv samples carry neither. When absent the
-    // sample size is the AU data length (already r.bytes). The optional media clock feeds the wide workload guard.
+    // sample size is the AU data length (already r.bytes). The optional media clock supplies the measured workload.
     const bool sizesPresent = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes);
     const bool timingPresent = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("stia"),timing);
     r.sampleTableAbsent = !sizesPresent && !timingPresent;
@@ -369,13 +361,6 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
       return (flags & 1) && !(flags & ~3u) && scale && scale <= 0x7fffffffu;
     };
     if (timingPresent && (!finiteTime(timing.body,false) || !finiteTime(timing.body+24,true) || !finiteTime(timing.body+48,false))) return false;
-    // vpcC supplies no rate. A serialized sample may supply an exact
-    // CMTime duration even when its clock is synthetic or discontinuous.
-    if (cfg->isVp9() && timingPresent && le32(timing.body+12) == 1) {
-      int64_t ticks;
-      memcpy(&ticks,timing.body,sizeof ticks);
-      if (ticks > 0) r.vp9Duration.add(le32(timing.body+8),uint64_t(ticks),"sample-duration");
-    }
     const bool hasOutputPts = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts);
     if (hasOutputPts &&
         (!unique(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts) || outputPts.size != 24 || !finiteTime(outputPts.body,true))) return false;
@@ -435,12 +420,8 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
   if (d.codec != cc("avc1") && !hevc && !vp9 && !av1) return false;
   const bool envelope=(hevc || vp9 || av1) ? wide : wideAvc;
   r.decision = "dimensions";
-  // The 8K envelope: 7680x4320 for every codec (session::kWideHevcWidth is also AVC's bound).
-  // VP9/AV1 have no parameter sets, so their widest syntax bound is the hardware's
-  // coded area, not the envelope: the envelope itself is the decline decision below.
-  const uint32_t maxWidth=vp9?codec::kVp9WideWidth:av1?codec::kAv1WideWidth:session::kWideHevcWidth,
-    maxHeight=vp9?codec::kVp9WideCodedHeight:av1?codec::kAv1WideCodedHeight:session::kWideHevcHeight;
-  if (!d.width || !d.height || d.width > maxWidth || d.height > maxHeight || ((d.width | d.height) & 1)) return false;
+  if (!d.width || !d.height || d.width > session::kMaxDecodeWidth || d.height > session::kMaxDecodeHeight ||
+      ((d.width | d.height) & 1)) return false;
   r.decision = av1?"av1C-missing-or-duplicate":vp9?"vpcC-missing-or-duplicate":hevc?"hvcC-missing-or-duplicate":"avcC-missing-or-duplicate";
   Atom parameter;
   if (!unique(d.extensions, r.atomBytes, av1?cc("av1C"):vp9?cc("vpcC"):hevc?cc("hvcC"):cc("avcC"), parameter)) return false;
@@ -468,7 +449,6 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
     r.admission = vp9 ? codec::vp9Admission(parsed.vp9,envelope,r.rate) : codec::avcHevcAdmission(parsed,envelope,r.rate,hevcL61);
     switch (r.admission) {
       case codec::Admission::Timing: r.decision = "coded-rate-unknown"; break;
-      case codec::Admission::RateLimit: r.decision = "coded-rate-high"; break;
       case codec::Admission::Level: r.decision = "level-high"; break;
       case codec::Admission::Workload: r.decision = "level-workload"; break;
       default: break;

@@ -5,6 +5,7 @@
 // use is codec::nativeAdmitted's; this parser only bounds the syntax it accepts. It validates geometry, parameter sets and
 // picture identity before any caller bytes can reach the Iris DMA buffers.
 #pragma once
+#include "../VideoGeometry.h"
 #include <stdint.h>
 #include <string.h>
 namespace pianovideo { namespace avc {
@@ -82,10 +83,10 @@ inline bool hrd(Bits &b) {
   b.read(5); b.read(5); b.read(5); b.read(5); return b.good;
 }
 // The syntax bounds: 1920x1080 (120x68 macroblocks), level 4.2, four references; wide: 4096x2160 (256x136), 5.2, five.
-// kEightK is the decoder's widest syntax (codec::parseAvc): 7680x4320 (480x272 macroblocks, coded 4352), levels to
-// 6.2, five references. kWide is also the encoder contract's bound (VideoEncodeContract.h) and keeps its 4K limits.
+// kEightK is the decoder syntax bound. kWide also bounds the encoder contract.
 struct Limits { uint32_t mbWidth, mbHeight, width, height, level, refs; };
-constexpr Limits kNarrow{120, 68, 1920, 1080, 42, 4}, kWide{256, 136, 4096, 2160, 52, 5}, kEightK{480, 272, 7680, 4320, 62, 5};
+constexpr Limits kNarrow{120, 68, 1920, 1080, 42, 4}, kWide{256, 136, 4096, 2160, 52, 5}, kEightK{session::kMaxDecodeWidth / 16, session::kMaxDecodeHeight / 16, session::kMaxDecodeWidth,
+  session::kMaxDecodeHeight, 62, session::kWideAvcMaxN - 2};
 inline bool sps(const uint8_t *p, uint32_t n, Sps &s, const Limits &limits, bool anyBaselineConstraints = false) {
   if (n > MaxParameter || !ebsp(p, n) || (p[0] & 31) != 7) return false;
   Bits b{p + 1, n - 1}; s = Sps{};

@@ -264,30 +264,30 @@ static void hevcLevel61Tests() {
       CHECK(config.s.level == level && config.hfiLevel() == (level == 156 ? 9u : level == 180 ? 10u : 11u));
     }
   }
-  for (bool enabled : {false, true})
-    check(Fixture(10,true,3840,2160,186).hvcc, 3840, 2160, true, enabled, "hvcC-configuration");
+  check(Fixture(10,true,3840,2160,186).hvcc, 3840, 2160, true, false, "level-high");
+  check(Fixture(10,true,3840,2160,186).hvcc, 3840, 2160, true, true, "accept");
   check(Fixture(10,true,1920,1080,183).hvcc, 1920, 1080, false, true, "hevc-native-envelope");
-  // Above the envelope's picture: 8192 wide is a dimension refusal; a coded height above 4352 is not syntax.
-  check(Fixture(10,true,8192,4320,183).hvcc, 8192, 4320, true, true, "dimensions");
+  check(Fixture(10,true,8192,4352,183).hvcc, 8192, 4352, true, true, "accept");
+  check(Fixture(10,true,8194,4320,183).hvcc, 8194, 4320, true, true, "dimensions");
   check(Fixture(10,true,3840,2184,183,24).hvcc, 3840, 2160, true, true, "accept");   // inside the 8K envelope (coded 2184, crop 24)
   check(Fixture(10,true,3840,4360,183,24).hvcc, 3840, 2160, true, true, "hvcC-configuration");
   check(Fixture(10,true,3840,2176,183,16,2,&rate60).hvcc, 3840, 2160, true, true, "accept");
   check(Fixture(10,true,3840,2160,183,0,2,&rate60,nullptr,0,false,7).hvcc,
-        3840, 2160, true, true, "level-workload");
+        3840, 2160, true, true, "accept");
   check(Fixture(8,true,3840,2160,183,0,2,&rate60,nullptr,3).hvcc, 3840, 2160, true, true, "hevc-native-envelope");
   check(Fixture(9,true,3840,2160,183).hvcc, 3840, 2160, true, true, "hvcC-configuration");
   check(Fixture(10,true,3840,2160,183,0,2,&rate240,&rate60).hvcc,
         3840, 2160, true, true, "coded-rate-unknown");
-  check(Fixture(10,true,3840,2160,150,0,2,&rate60).hvcc, 3840, 2160, true, true, "level-workload");
-  check(Fixture(10,true,3840,2160,153,0,2,&rate240).hvcc, 3840, 2160, true, true, "coded-rate-high");
+  check(Fixture(10,true,3840,2160,150,0,2,&rate60).hvcc, 3840, 2160, true, true, "accept");
+  check(Fixture(10,true,3840,2160,153,0,2,&rate240).hvcc, 3840, 2160, true, true, "accept");
 
   const Fixture f(10,true,3840,2160,183,0,2,&rate240);
   auto hvcc = f.hvcc;
   hvcc[19] = 240;
   hvcc[21] |= 0x40; // constantFrameRate with avgFrameRate = 240 * 256
-  check(hvcc, 3840, 2160, true, false, "coded-rate-high");
+  check(hvcc, 3840, 2160, true, false, "level-high");
   check(hvcc, 3840, 2160, true, true, "accept");
-  CHECK(report.rate.num == 240 && report.rate.den == 1 && report.rate.workload == 3840ull * 2160 * 60);
+  CHECK(report.rate.num == 240 && report.rate.den == 1 && report.rate.workload == codec::kCoreMbps);
   const auto description = sampleFormatBody(hvcc, false, false, cc("hvc1"), 3840, 2160);
   Bytes sample;
   append(sample, f.slice());
@@ -296,29 +296,24 @@ static void hevcLevel61Tests() {
   CHECK(vtcontract::inputRequest(frame.data(), frame.size(), input, &config) && input.clock.source == FrameClock::Decode);
   CHECK(!vtcontract::inputRequest(frame.data(), frame.size(), input, &config, nullptr, sample.size()-1));
   CHECK(vtcontract::inputRequest(frame.data(), frame.size(), input, &config));
-  // SM8750 at 240 MHz: 4K Stage 2 is VPP-limited for small AUs and
-  // VSP-limited at the largest Golden Gate AU. Both fit 79/s.
-  CHECK(HevcPacer::intervalUs(3840,2160,307307) == 7881);
-  CHECK(HevcPacer::intervalUs(3840,2176,307307) == 7940);
-  CHECK(HevcPacer::intervalUs(3840,2160,542920) == 9502);
-  CHECK(HevcPacer::intervalUs(3840,2160,4194304) == 73401);
   unsigned sequences = 0;
-  for (unsigned requested : {79u, 240u}) {
+  for (unsigned requested : {120u, 240u, 241u}) {
     Cadence cadence;
-    uint32_t measured = 0;
+    uint32_t measured = 0, mbps = 0;
+    bool tripped = false;
     for (unsigned i = 0; i <= 192; ++i) {
-      FrameClock source = input.clock;
-      source.us += int64_t(i) * 1000000 / 240;
-      const auto stamp = vtcontract::decodeCadenceClock(config, source, int64_t(i) * 1000000 / requested);
-      CHECK(stamp.source == FrameClock::Arrival);
-      uint32_t window;
-      cadence.observe(stamp, window, config.s.maxReorder);
-      if (window) measured = window;
+      FrameClock stamp = input.clock;
+      stamp.us += int64_t(i) * 1000000 / requested;
+      uint32_t window, demand;
+      tripped |= cadence.observe(stamp, window, config.s.maxReorder, 32400, codec::kCoreMbps, &demand);
+      if (window) { measured = window; mbps = demand; }
     }
     CHECK(measured >= requested * 1000 - 5 && measured <= requested * 1000 + 5);
+    CHECK(tripped == (requested > 240));
+    CHECK((mbps <= codec::kCoreMbps) == (requested <= 240));
     ++sequences;
   }
-  if (!failures) std::printf("VT_HEVC_L61_PASS %u admission rows, %u request cadence sequences, four pacing intervals, AU cap\n", rows, sequences);
+  if (!failures) std::printf("VT_HEVC_L61_PASS %u admission rows, %u media-clock sequences and AU cap\n", rows, sequences);
 }
 static void hevcConfigSeiTests() {
   using namespace vtwire;
@@ -427,7 +422,7 @@ static void capabilitiesTests(bool wide,bool hevcL61=false){
     const auto per=view.key(cap,"VTPerProfileSupport");
     for(const char *profile:hevc?std::vector<const char *>{"1","2"}:std::vector<const char *>{"66","77","100"}){
       const auto support=view.key(per,profile);CHECK(bytes[view.offset(view.key(support,"VTIsHardwareAccelerated"))]==9);
-      const int level=hevc?(wide?(hevcL61?183:153):120):(wide?62:42);   // AVC advertises its admission ceiling, 6.2, with the 8K envelope
+      const int level=hevc?(wide?(hevcL61?186:153):120):(wide?62:42);   // AVC advertises its admission ceiling, 6.2, with the 8K envelope
       CHECK(view.integer(view.key(support,"VTMaxDecodeLevel"))==level);
       CHECK(view.integer(view.key(support,"VTMaxPlaybackLevel"))==level);
     }

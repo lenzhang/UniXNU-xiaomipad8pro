@@ -105,19 +105,18 @@ int main() {
         codec::Rate rate;
         rate.add(num,den,"matrix");
         // Above 4096 wide the envelope holds the picture, but level 5.1 (the row this stream declares) cannot: Workload.
-        const A want = w==1920 ? A::Narrow : !wide || profile ? A::Envelope : w>4096 ? A::Workload :
-                       num>60*den ? A::RateLimit : A::Wide;
+        const A want = w==1920 ? A::Narrow : !wide || profile ? A::Envelope : w>4096 ? A::Workload : A::Wide;
         CHECK(codec::vp9Admission(stream.vp9,wide,rate)==want);
         CHECK(codec::nativeAdmitted(stream,wide)==(w==1920 || (wide && !profile && w<=4096)));
         ++matrix;
       }
   codec::Rate sixty;
   sixty.add(60,1,"matrix");
-  CHECK(codec::vp9Admission(admitted(0,50,8,3840,2160).vp9,true,sixty)==codec::Admission::Workload);
+  CHECK(codec::vp9Admission(admitted(0,50,8,3840,2160).vp9,true,sixty)==codec::Admission::Wide);
   CHECK(!codec::nativeAdmitted(admitted(0,41,8,3840,2160),true));
   // The firmware's level menu ends at 6.0: 5.2 is inside it, 6.1 is declined as level-high.
   CHECK(codec::vp9Admission(admitted(0,52,8,3840,2160).vp9,true,sixty)==codec::Admission::Wide);
-  CHECK(codec::vp9Admission(admitted(0,61,8,3840,2160).vp9,true,sixty)==codec::Admission::Level);
+  CHECK(codec::vp9Admission(admitted(0,61,8,3840,2160).vp9,true,sixty)==codec::Admission::Wide);
   CHECK(!codec::nativeAdmitted(admitted(0,51,8,4095,2160),true));
   CHECK(!codec::nativeAdmitted(admitted(0,51,8,4096,4352),true));   // the coded height as a display height is outside the envelope
   for (unsigned placeholder : {0u,10u}) {
@@ -141,7 +140,7 @@ int main() {
     out.bitdepth=10; out.format=cc("x420");
     CHECK(!vtcontract::layout(out,g.raw));
   }
-  CHECK(!session::Vp9Geometry::arenaBytes(7682,4352,11) && !session::Vp9Geometry::arenaBytes(7680,4352,12));
+  CHECK(!session::Vp9Geometry::arenaBytes(8194,4352,11) && !session::Vp9Geometry::arenaBytes(7680,4352,12));
   std::printf("VP9 admission matrix: %u rows, 2 wide layouts passed through VT output checks\n",matrix);
   // Published key/inter frame prefixes and the one-byte show-existing header.
   const codec::Config cfg = admitted(0, 21, 8, 1280, 720);

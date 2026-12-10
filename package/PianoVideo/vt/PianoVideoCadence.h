@@ -30,30 +30,6 @@ struct FrameClock {
   }
 };
 
-struct HevcPacer {
-  uint64_t readyUs = 0;
-
-  // SM8750's four-pipe Stage 2 decoder vote (iris_platform_vpu3x.c,
-  // iris_platform_sm8550.h, iris_vpu3x_vpu4x_calculate_frequency).
-  static constexpr uint64_t intervalUs(uint32_t width, uint32_t height, uint32_t bytes) {
-    const uint64_t macroblocks = ((width + 15) / 16) * ((height + 15) / 16);
-    constexpr uint64_t fwVppCycles = 66234, fwCycles = 489583;
-    uint64_t vppCycles = macroblocks * 200 / kVppPipes;
-    const uint64_t overhead = vppCycles / 20;
-    vppCycles += overhead > fwVppCycles ? overhead : fwVppCycles;
-    vppCycles += vppCycles * 59 / 1000; // Multi-pipe overhead.
-    vppCycles += vppCycles / 20;        // Stage 2 overhead.
-    const uint64_t vspCycles = uint64_t(bytes) * 21 / 5;
-    const uint64_t pixelCycles = vppCycles > fwCycles ? vppCycles : fwCycles;
-    const uint64_t cycles = pixelCycles > vspCycles ? pixelCycles : vspCycles;
-    return (cycles + kOppMHz[0] - 1) / kOppMHz[0];
-  }
-
-  void admitted(uint64_t nowUs, uint32_t width, uint32_t height, uint32_t bytes) {
-    readyUs = nowUs + intervalUs(width,height,bytes);
-  }
-};
-
 struct Cadence {
   static constexpr unsigned intervals = 16;
   FrameClock::Source source = FrameClock::None;
@@ -63,9 +39,10 @@ struct Cadence {
   uint64_t windowUnits = 0;
   unsigned queued = 0, samples = 0, hot = 0;
 
-  bool observe(FrameClock stamp, uint32_t &milliFps, unsigned reorder = 0,
-               uint32_t units = 1, uint32_t unitsPerSecond = 60) {
+  bool observe(FrameClock stamp, uint32_t &milliFps, unsigned reorder,
+               uint32_t units, uint32_t unitsPerSecond, uint32_t *load = nullptr) {
     milliFps = 0;
+    if (load) *load = 0;
     if (source != stamp.source || epoch != stamp.epoch) {
       queued = samples = hot = 0;
       excess = 0;
@@ -108,8 +85,13 @@ struct Cadence {
     first = last;
     samples = 1;
     milliFps = uint32_t((intervals*1000000000ull + span/2) / span);
-    // Carry unresolved fractions across windows. For example, 60.001 fps in
-    // a 1 kHz clock often advances by exactly as many ticks as 60 fps.
+    // Measure a lower bound across timestamp rounding at both window ends.
+    // A quantized frame clock at the hardware limit must fit the budget.
+    if (load) {
+      const uint64_t mbps = windowUnits * 1000000 / (span + stamp.tickUs + 2);
+      *load = mbps > UINT32_MAX ? UINT32_MAX : uint32_t(mbps);
+    }
+    // Carry fractions across windows so sustained excess eventually trips.
     excess += int64_t(windowUnits)*1000000 - int64_t(span)*unitsPerSecond;
     windowUnits = 0;
     const int64_t tolerance = (int64_t(stamp.tickUs)+2)*unitsPerSecond;

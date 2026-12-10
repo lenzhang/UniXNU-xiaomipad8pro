@@ -56,12 +56,9 @@ fixtures = sorted((folder.parent / 'untimed-uhd').glob('*.mp4'))
 assert {m.stem for m in fixtures} == {'avc-30', 'avc-60', 'hevc10-30', 'hevc10-60', 'hevc10-240', 'hevc10-240-known'}
 for movie in fixtures:
     result = subprocess.run([audit, '--all', '--wide', '--cadence', movie.resolve()], capture_output=True, text=True)
+    assert result.returncode == 0 and 'AUDIT_PASS samples=48' in result.stdout, result.stdout
     if movie.stem.endswith('known'):
-        assert result.returncode == 1 and 'stage=coded-rate-high' in result.stdout
+        assert 'START_RATE 240/1' in result.stdout, result.stdout
     else:
         assert 'START_RATE 0/0 none' in result.stdout, result.stdout
-        if movie.stem.endswith('240'):
-            assert result.returncode == 1 and 'stage=declined-rate-measured frame=33' in result.stdout
-        else:
-            assert result.returncode == 0 and 'AUDIT_PASS samples=48' in result.stdout
     print('UHD_CADENCE_FIXTURE_PASS', movie.stem)

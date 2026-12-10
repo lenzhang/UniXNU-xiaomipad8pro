@@ -560,9 +560,22 @@ void placing()
   CHECK(geometry.configure(1920, 1080) && enc::buildLayout(enc, geometry) && enc.find(Bitstream, 3) && !enc.find(Bitstream, 4));
   CHECK(viewBytes(enc, true) == 4 * (viewLength(*enc.find(Raw, 0)) + viewLength(*enc.find(Bitstream, 0))));
   placed(g, enc, false);
-  // The IOVA gate is not this change's: HEVC Main10 at 8K (a pixel run over one range) has no layout, as before.
-  Layout refused;
-  CHECK(!refused.initHevc(7680, 4320, 10));
+  Layout wide;
+  wide.decoderInputs = stream::Inputs;
+  ArenaIova bank;
+  CHECK(wide.initHevc(7680, 4352, 10) && wide.splitBanks(false) && bank.placeLayout(wide));
+  Ledger large;
+  large.room = 4ull * kInputBytesWide;
+  PageArena<Api> pages;
+  pages.api.g = &large;
+  std::vector<uint64_t> pas(wide.backedBytes() / 4096);
+  CHECK(wide.backedBytes() > 2000u * 1024 * 1024 && pages.attach(pas.data(), wide.backedBytes()));
+  CHECK(pages.takeViews(wide, false) && pages.mappedBytes() == 4ull * kInputBytesWide);
+  CHECK(!pages.view(*wide.find(Dpb, 0)));
+  CHECK(pages.viewCount == 4);
+  pages.release();
+  CHECK(!large.live && !large.liveBytes && large.freed == pas.size());
+  CHECK(bank.releaseLayout(wide));
 }
 
 // (e) The stage notes (REA-arena-boot-hang §5 item 3): a fresh backing names each of its steps as it finishes it, from the one

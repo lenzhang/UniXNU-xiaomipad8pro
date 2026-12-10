@@ -111,27 +111,27 @@ void admission() {
     {Stream(3840, 2160, 51, 1, 1, 66), false, true, "accept"},           // Baseline
     // Level 5.0's MaxFS (22080) is below a 4K frame (32400): not a conforming stream.
     {Stream(3840, 2160, 50, 4), false, false, "avc-native-envelope"},
-    // 1440p: 5.1 allows a DPB of 12 (+2 > 10), 5.0 one of 7.
-    {Stream(2560, 1440, 51, 4, 4), false, false, "avc-native-envelope"},
+    // 1440p with an SPS DPB that fits the reserved pictures.
+    {Stream(2560, 1440, 51, 4, 4), false, true, "accept"},
     {Stream(2560, 1440, 50, 4, 4), false, true, "accept"},
     // The stream's own DPB above the level's.
     {Stream(3840, 2160, 51, 4, 6, 100, 0, 120, 1), false, false, "avc-native-envelope"},
-    // The rate ceiling still refuses both 61 fps and a workload above twice 4K60.
-    {Stream(3840, 2160, 51, 4, 4, 100, 0, 122, 1), false, false, "coded-rate-high"},
-    {Stream(3840, 2160, 51, 4, 4, 100, 0, 242, 1), false, false, "coded-rate-high"},
-    // 1080p keeps V8's envelope exactly: 4.2 accepted in both, 5.x declined in both (a DPB of 16 at 1080p).
+    {Stream(3840, 2160, 61, 4, 4, 100, 0, 240, 1), false, true, "accept"},
+    {Stream(3840, 2160, 61, 4, 4, 100, 0, 480, 1), false, true, "accept"},
+    {Stream(3840, 2160, 61, 4, 4, 100, 0, 482, 1), false, false, "level-workload"},
+    // 1080p keeps its 4.2 narrow path. Wide uses the actual SPS DPB.
     {Stream(1920, 1080, 41, 4, 4), true, true, "accept"},
     {Stream(1920, 1080, 42, 4), true, true, "accept"},
-    {Stream(1920, 1080, 51, 4, 4), false, false, "avc-native-envelope"},
+    {Stream(1920, 1080, 51, 4, 4), false, true, "accept"},
     {Stream(1920, 1080, 41, 5, 5), false, false, "avc-native-envelope"},
     // 4K labelled with a 1080p level.
     {Stream(3840, 2160, 42, 4, 4), false, false, "avc-native-envelope"},
     // Beyond the syntax: six references. The 8K picture at a level whose MaxFS cannot hold it; beyond the envelope:
     // 7688 wide, a display height above 4320.
-    {Stream(3840, 2160, 51, 6, 6), false, false, "avcC-configuration"},
+    {Stream(3840, 2160, 51, 6, 6), false, false, "avc-native-envelope"},
     {Stream(7680, 4320, 52, 4, 4, 100, 0, 120, 1), false, false, "avc-native-envelope"},
-    {Stream(7688, 2160, 52, 4, 4), false, false, "dimensions"},
-    {Stream(4096, 4322, 52, 4, 4, 100, 4336), false, false, "dimensions"},
+    {Stream(8194, 2160, 52, 4, 4), false, false, "dimensions"},
+    {Stream(4096, 4354, 52, 4, 4, 100, 4368), false, false, "dimensions"},
   };
   for (const auto &c : cases) {
     codec::Config cfg;

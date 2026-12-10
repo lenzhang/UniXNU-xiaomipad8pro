@@ -99,6 +99,26 @@ static void copyTest(bool ten,bool deviceMemory=false) {
     assert(vtsurface::copyAndPublish(l,src.size(),src.data(),s,dst.data(),device,deviceMemory));
     for(size_t i=0;i<dst.size();++i)if(touched[i])assert(device.ram[i]==dst[i]);
   }
+  // A native RAW loan carries independently addressed wired pages.
+  // Reverse page placement to catch any assumption about adjacent aliases.
+  const size_t leaves = (src.size() + 4095) / 4096;
+  std::vector<uint8_t> physical(leaves * 4096, 0xcd);
+  std::vector<uint64_t> pages(leaves);
+  for (size_t i = 0; i < leaves; ++i) {
+    auto *page = physical.data() + (leaves - 1 - i) * 4096;
+    const size_t count = src.size() - i * 4096;
+    memcpy(page, src.data() + i * 4096, count < 4096 ? count : 4096);
+    pages[i] = uintptr_t(page);
+  }
+  native::Frame scattered;
+  scattered.layout = l;
+  scattered.length = l.bytes;
+  scattered.pages = pages.data();
+  scattered.pageAddress = [](uint64_t address) { return reinterpret_cast<const uint8_t *>(uintptr_t(address)); };
+  auto scatterDest = std::vector<uint8_t>(s.size, 0xa5);
+  Device scatterDevice(scatterDest);
+  assert(vtsurface::copyAndPublish(scattered,s,scatterDest.data(),scatterDevice));
+  assert(scatterDest==dst && scatterDevice.cleans==2 && scatterDevice.completions==1);
   const auto cleanCalls=device.cleans;
   assert(!vtsurface::copyAndPublish(l,l.bytes-1,src.data(),s,dst.data(),device));
   assert(device.cleans==cleanCalls && device.completions==2);

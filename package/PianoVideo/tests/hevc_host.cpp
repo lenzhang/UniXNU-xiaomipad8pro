@@ -181,8 +181,8 @@ static void unit() {
       bad = au; append(bad, Bytes{80, 1, 5, 10, 0, 0x80}); assert(!c::accessUnit(bad.data(), bad.size(), cfg));
     }
   }
-  // Above the envelope's coded picture (7680x4352) and its active height (4320) is not syntax; an odd height never was.
-  for (auto size : {std::pair<unsigned, unsigned>{7688, 2160}, {7680, 4360}, {7680, 4352}, {1920, 1081}}) {
+  // The parser bounds both axes and requires even 4:2:0 dimensions.
+  for (auto size : {std::pair<unsigned, unsigned>{8194, 2160}, {7680, 4360}, {1920, 1081}}) {
     Fixture f(10, true, size.first, size.second); c::Config cfg; assert(!c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
   }
   Fixture f; c::Config cfg; assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
@@ -203,7 +203,7 @@ static void unit() {
     Bytes bytes = f.hvcc; bytes[bit / 8] ^= 1u << (bit & 7); c::Config candidate;
     if (c::parseHevc(bytes.data(), bytes.size(), candidate)) {
       assert(candidate.valid() && (candidate.depth == 8 || candidate.depth == 10));
-      assert(candidate.s.width <= 3840 && candidate.s.height <= 2160 && candidate.s.codedHeight <= 2176 && candidate.s.maxDpb <= h::MaxDpb);
+      assert(candidate.s.width <= pianovideo::session::kMaxDecodeWidth && candidate.s.height <= pianovideo::session::kMaxDecodeHeight && candidate.s.codedHeight <= pianovideo::session::kMaxDecodeHeight && candidate.s.maxDpb <= h::MaxDpb);
     } else assert(!candidate.valid());
   }
   Bytes original; append(original, f.slice(1, 0));
@@ -219,7 +219,7 @@ static void unit() {
   for (const auto &nal : illegal) assert(!h::ebsp(nal, sizeof(nal)));
   const uint8_t valid[] = {2,1,0,0,3,0,0x80}; assert(h::ebsp(valid, sizeof(valid)));
   const uint8_t overflow[] = {0,0,3,0,0,3,0,0,3,0}; h::Bits bits{overflow, sizeof(overflow)}; bits.ue(); assert(!bits.good);
-  assert(h::level(183) == 11 && h::level(186) == UINT32_MAX);
+  assert(h::level(183) == 11 && h::level(186) == 12 && h::level(189) == UINT32_MAX);
   std::cout << "HEVC_UNIT_PASS main8=1 main10=1 WPP_B_RPS=1 malformed_rejected=1 config_bytes=" << sizeof(c::Config) << "\n";
 }
 static void corpus(const char *configPath, const char *samplesPath) {

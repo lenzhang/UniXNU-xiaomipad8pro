@@ -623,7 +623,7 @@ static void hevcTests() {
     CHECK(full.initHevc(3840,2176,depth) && full.init() && !full.hevc && !full.hevcGeometry.width);
   }
   const uint32_t invalid[][3] = {
-    {0,96,8},{160,0,8},{161,96,8},{160,95,10},{7682,4352,10},{7680,4354,10},
+    {0,96,8},{160,0,8},{161,96,8},{160,95,10},{8194,4352,10},{7680,4354,10},
     {160,96,0},{160,96,9},{160,96,12},{UINT32_MAX,UINT32_MAX,10},{3840,2176,UINT32_MAX},
   };
   for (const auto &v : invalid) {
@@ -709,7 +709,7 @@ static void vp9Tests() {
     CHECK(l.initHevc(1920, 1088, 10) && !l.vp9);
   }
   const uint32_t invalid[][3] = {
-    {0, 96, 8}, {160, 0, 8}, {161, 96, 8}, {160, 95, 10}, {7682, 4352, 10}, {7680, 4354, 10},
+    {0, 96, 8}, {160, 0, 8}, {161, 96, 8}, {160, 95, 10}, {8194, 4352, 10}, {7680, 4354, 10},
     {160, 96, 0}, {160, 96, 9}, {160, 96, 12},
   };
   for (const auto &v : invalid) {
@@ -782,7 +782,7 @@ static void av1Tests() {
     CHECK(l.initVp9(1920, 1088, 8) && !l.av1);
   }
   const uint32_t invalid[][3] = {
-    {0, 96, 8}, {160, 0, 8}, {161, 96, 8}, {7682, 4352, 8}, {7680, 4354, 8},
+    {0, 96, 8}, {160, 0, 8}, {161, 96, 8}, {8194, 4352, 8}, {7680, 4354, 8},
     {160, 96, 10}, {160, 96, 9}, {160, 96, 12}, {160, 96, 0},
   };
   for (const auto &v : invalid) {
@@ -809,9 +809,14 @@ static void wideRunsTest() {
     {kVp9p0, true, 1, 1470, 0, 11}, {kVp9p2, false, 0, 0, 0, 11}, {kAv1, true, 2, 802, 1050, 11}};
   for (const Row &r : rows) {
     Layout l;
-    CHECK(build(l, r.k) == r.fits && l.maxN() == r.n && l.wide());
-    std::printf("8K %-15s N %2u: %s", name(r.k), r.n, r.fits ? "" : "refused (a pixel run over one range)\n");
-    if (!r.fits) continue;
+    CHECK(build(l, r.k) && l.maxN() == r.n && l.wide());
+    std::printf("8K %-15s N %2u: %s", name(r.k), r.n, r.fits ? "" : "requires pixel bank\n");
+    if (!r.fits) {
+      ArenaIova banks;
+      CHECK(!banks.placeLayout(l));
+      CHECK(l.splitBanks(false) && banks.placeLayout(l) && banks.releaseLayout(l));
+      continue;
+    }
     const Parts p = parts(l);
     CHECK(l.runs() == r.runs && l.runBytes(0) == r.run0 * kMiB);
     // The bitstream slot: Linux's 12.75 MiB above 4K (VP9 keeps its larger own slot), the AU cap does not move.
@@ -1043,7 +1048,7 @@ int main() {
   CHECK(legacy.rawBytes() == 147456 && legacy.dpbBytes() == 155648 && legacy.uvOffset() == 98304);
   verifyLayout(legacy);
   verifyArena(legacy);
-  const uint32_t invalid[][2] = {{0,96},{160,0},{161,96},{160,95},{7682,4352},{7680,4354},{UINT32_MAX,UINT32_MAX}};
+  const uint32_t invalid[][2] = {{0,96},{160,0},{161,96},{160,95},{8194,4352},{7680,4354},{UINT32_MAX,UINT32_MAX}};
   for (const auto &v : invalid) {
     CHECK(!legacy.init(v[0],v[1]));
     CHECK(!legacy.general && !legacy.used && !legacy.bytes && !legacy.geometry.width);

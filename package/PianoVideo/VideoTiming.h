@@ -31,5 +31,6 @@ struct Histogram {
 struct Submission {
   Histogram *histogram = nullptr;
   uint64_t acceptedUs = 0;
+  uint32_t mediaMbps = 0;
 };
 }
