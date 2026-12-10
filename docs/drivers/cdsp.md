@@ -38,3 +38,17 @@ time. Vendor firmware and DSP binaries are outside the repository.
 
 Host tests exercise the protocol and build paths. The B1 audio and sensor
 regression boot, B2 PAS and GLINK, and B3 calculator round trip require a tablet.
+
+### PAS completes and ready times out
+
+The piano boot DT and the SM8750 Linux DTSI both assign CDSP SMP2P item 94
+to `master-kernel` and item 432 to `slave-kernel`. PianoCdsp publishes and
+polls these in the APPS/CDSP private SMEM partition (PIDs 0 and 5). It reads
+the separate failure-reason item 601 from the global partition. The firmware's
+initial failure-reason text can be present before CDSP publishes ready.
+
+The boot DT has consecutive `no-map` carveouts for the PAS 18 image
+(`0x9d200000 + 0x1900000`) and PAS 0x25 DTB (`0x9eb00000 + 0x80000`).
+The CDSP node also references the `0x82600000 + 0x100000` global-sync region.
+PianoCdsp uses these exact reservations and gates GLINK and FastRPC on
+SMP2P readiness.
