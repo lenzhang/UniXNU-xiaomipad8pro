@@ -7,9 +7,9 @@ index 1625c08..b37dd93 100644
  #include "WindowSize.h"
  #include "MemoryPlan.h"
 +#include "PianoNvramEfi.h"
- 
+
  extern EFI_GUID gSiliciumEntryArgHobGuid;
- 
+
 @@ -283,6 +284,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
  typedef struct {
    UINTN Window, DramBase, DramSize, Banks, Excluded, Outside, Kept, Summary, Pram, Dma, Why, Held;
@@ -26,13 +26,13 @@ index 1625c08..b37dd93 100644
 +  M->Why = M->Held = M->NvramChosen = MAX_UINTN;
    M->Present = FALSE;
  }
- 
+
 @@ -315,6 +317,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
    UINT32 PramLength;
    CONST UINT8 *Name;
    UINTN NameLength;
 +  UINTN NodeStart = *Offset;
- 
+
    Name = NULL; NameLength = 0;
    Candidate = TrustCandidate = AddonCandidate = PolicyCandidate = MemoryCandidate = MAX_UINTN;
 @@ -408,6 +411,9 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
@@ -75,6 +75,6 @@ index c88c208..357d23e 100644
    gEfiLoadedImageProtocolGuid ## CONSUMES
    gEfiGraphicsOutputProtocolGuid ## CONSUMES
 +  gEfiBlockIoProtocolGuid ## CONSUMES
- 
+
  [Guids]
    gEfiFileInfoGuid
