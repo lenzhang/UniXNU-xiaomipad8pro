@@ -554,6 +554,7 @@ static void testWifiGapWidthsAndPhy()
   r.st.association = associationFromSnapshot(raw);
   CHECK(r.st.association.he && !r.st.association.vht);
   CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(4) == kPhySupported && r.u32(8) == a80211::kPhyHe);
+  CHECK(r.ask(false, 14, 4).wrote == 4 && r.u32(0) == 0x100);
   r.st.association.associated = false;
   CHECK(r.ask(false, kPhyMode, 12).error == 0 && r.u32(8) == 0);
 
@@ -570,15 +571,38 @@ static void testWifiGapWidthsAndPhy()
 static void testPhyTelemetryAndLqmShapes()
 {
   Rig r;
-  r.st.association.associated = true;
-  // Snapshot v5 has no MCS/GI/NSS fields. These ids must be real value() answers, not the unknown-GET fallback, and must not
-  // manufacture NSS=2 (or any other value) from the station's join log. Both the req_val and {version,value} forms are pinned.
-  for (int32_t type : {kGuardInterval, kMcs, kMcsVht, kTxNss, kMaxNssForAp, kLqmConfig}) {
+  piano_wifi_assoc_snapshot raw = {};
+  raw.associated = 1;
+  raw.reserved = 3;
+  raw.phy_mode = 18;
+  raw.rate_mbps = 54;
+  raw.spatial_streams = 2;
+  r.st.association = associationFromSnapshot(raw);
+  CHECK(r.ask(false, 8, 4).wrote == 4 && r.u32(0) == 54);
+  CHECK(r.ask(false, 8, 0, false).error == 0 && r.rq.value == 54);
+  for (int32_t type : {kTxNss, kMaxNssForAp, kLqmConfig}) {
     Answer a = r.ask(false, type, 0, false);
     CHECK(a.error == 0 && !a.accepted && r.rq.value == 0 && r.st.acceptedUnknown == 0);
     a = r.ask(false, type, 8);
     CHECK(a.error == 0 && a.wrote == 8 && !a.accepted && r.u32(0) == 1 && r.u32(4) == 0 && r.st.acceptedUnknown == 0);
   }
+  for (int32_t type : {55, 57, 353}) {
+    const uint32_t expected = type == 353 ? 2 : 0;
+    Answer a = r.ask(false, type, 0, false);
+    CHECK(a.error == 0 && !a.accepted && uint32_t(r.rq.value) == expected);
+    a = r.ask(false, type, 4);
+    CHECK(a.error == 0 && a.wrote == 4 && !a.accepted && r.u32(0) == expected);
+  }
+  Answer vht = r.ask(false, 195, 20);
+  CHECK(vht.error == 0 && vht.wrote == 20 && !vht.accepted && r.u32(0) == 1 && r.u32(4) == 0 &&
+        r.u32(8) == 2 && r.u32(16) == 0 && r.at(20)[0] == 0xa5);
+  raw.spatial_streams = 1;
+  r.st.association = associationFromSnapshot(raw);
+  CHECK(r.ask(false, 353, 4).error == 0 && r.u32(0) == 1);
+  r.st.association.associated = false;
+  CHECK(r.ask(false, 8, 4).error == kErrNotAssociated);
+  CHECK(r.ask(false, 353, 4).error == 0 && r.u32(0) == 0);
+  CHECK(r.ask(false, 195, 20).error == 0 && r.u32(8) == 0);
   CHECK(kLqmSummaryBytes == 5536);
   Answer a = r.ask(false, kLqmSummary, kLqmSummaryBytes);
   CHECK(a.error == 0 && a.wrote == kLqmSummaryBytes && !a.accepted && r.st.acceptedUnknown == 0);
@@ -659,7 +683,7 @@ static bool elementIs(const ScanResult &r, uint32_t at, std::initializer_list<ui
 // Four networks around the joined one (index 1); the association is the snapshot's, as the front end takes it. `kind` is the
 // PHY the join negotiated (WifiHtVht.h PhyKind: 0 legacy, 1 HT, 2 VHT, 3 HE), `widthMhz` the width it chose.
 struct JoinedRig : Rig {
-  JoinedRig(uint8_t kind, uint16_t widthMhz, uint32_t freq = 5180)
+  JoinedRig(uint8_t kind, uint16_t widthMhz, uint32_t freq = 5180, uint16_t phyMode = 0, uint16_t centerMhz = 0)
   {
     st.scan.bss[0] = network(1, "two-four", 2437, -61, true);
     st.scan.bss[1] = network(2, "joined", freq, -48, true);
@@ -681,6 +705,8 @@ struct JoinedRig : Rig {
     raw.rssi_dbm = st.scan.bss[1].rssi;
     raw.reserved = kind;
     raw.channel_width_mhz = widthMhz;
+    raw.phy_mode = phyMode;
+    raw.center_frequency_mhz = centerMhz;
     st.association = associationFromSnapshot(raw);
   }
   // The next SCAN_RESULT is exactly the entry's own record: what the two-argument fillScanResult writes, the timestamp
@@ -720,17 +746,20 @@ static bool linkHtIs(const ScanResult &r, uint32_t at, bool forty)
 static void testJoinedRecordCarriesTheLink()
 {
   constexpr uint32_t kWidths = kChan20MHz | kChan40MHz | kChan80MHz | kChan160MHz;
-  // ---- (a) an HE join at 80 MHz: the joined record carries the three elements and the 80 MHz flag
+  // HE80 with no explicit width: GET 4 and the joined record use the radio's PHY mode.
   {
-    JoinedRig r(3, 80);
-    CHECK(r.st.association.he && !r.st.association.vht && r.st.association.channelWidthMhz == 80);
+    JoinedRig r(3, 0, 5180, 18, 5210);
+    CHECK(r.st.association.he && !r.st.association.vht && r.st.association.channelWidthMhz == 0);
+    CHECK(r.ask(false, 4, 12).wrote == 12 && r.u32(0) == 1 && r.u32(4) == 36 && r.u32(8) == 0x410 &&
+          r.at(12)[0] == 0xa5);
+    CHECK(r.ask(false, 4, 16).wrote == 16 && r.u32(0) == 1 && r.u32(4) == 1 && r.u32(8) == 36 && r.u32(12) == 0x410);
     ScanResult got = {};
     CHECK(r.nextIsOwnRecord());   // (d) the 2.4 GHz network before it: the entry's own record
     CHECK(r.next(got) && got.bssid[5] == 2);
     const CapsSeen seen = reportCaps(got);
     CHECK(seen.ht && seen.vht && seen.he);
     CHECK(got.channel.flags == (kChan80MHz | kChan5GHz) && (got.channel.flags & kWidths) == kChan80MHz);
-    // the entry's own elements stay in front of the three, in their old order and place: the SSID, the rates, the RSN element
+    // The entry's SSID, rates and RSN element precede the link elements.
     CHECK(seen.htAt == 8 + 10 + 6 + 22 && elementIs(got, 0, {0, 6, 'j', 'o', 'i', 'n', 'e', 'd'}));
     CHECK(elementIs(got, 8, {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24}));
     CHECK(elementIs(got, 18, {50, 4, 0x30, 0x48, 0x60, 0x6c}) && got.elements[24] == 48);
@@ -741,8 +770,9 @@ static void testJoinedRecordCarriesTheLink()
     // VHT Capabilities (191): 160 MHz not in the width set; receive, then transmit: MCS 0-7 on one stream, no highest rate
     CHECK(seen.vhtAt == seen.htAt + 28 &&
           elementIs(got, seen.vhtAt, {191, 12, 0, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0}));
+    CHECK(elementIs(got, seen.vhtAt + 14, {192, 5, 1, 42, 0, 0xfc, 0xff}));
     // HE Capabilities (255, extension 35): no MAC capability, the 40/80 MHz bit of 5 GHz in PHY byte 0, the 80 MHz MCS-NSS pair
-    CHECK(seen.heAt == seen.vhtAt + 14 &&
+    CHECK(seen.heAt == seen.vhtAt + 21 &&
           elementIs(got, seen.heAt, {255, 22, 35, 0, 0, 0, 0, 0, 0, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xfc, 0xff, 0xfc, 0xff}));
     CHECK(got.elementsLength == seen.heAt + 24);
     // CURRENT_NETWORK (the other lane that builds a record of the joined network): the same link
@@ -786,12 +816,13 @@ static void testJoinedRecordCarriesTheLink()
 
   // ---- an ac join at 80 MHz: HT and VHT, no HE; a legacy join: no element, the record is the entry's own
   {
-    JoinedRig r(2, 80);
+    JoinedRig r(2, 80, 5180, kWmiModeVht80, 5210);
     ScanResult got = {};
     CHECK(r.nextIsOwnRecord() && r.next(got));
     const CapsSeen seen = reportCaps(got);
     CHECK(seen.ht && seen.vht && !seen.he && got.channel.flags == (kChan80MHz | kChan5GHz));
-    CHECK(seen.vhtAt == seen.htAt + 28 && got.elementsLength == seen.vhtAt + 14);
+    CHECK(seen.vhtAt == seen.htAt + 28 && got.elementsLength == seen.vhtAt + 21);
+    CHECK(elementIs(got, seen.vhtAt + 14, {192, 5, 1, 42, 0, 0xfc, 0xff}));
     JoinedRig legacy(0, 20);
     for (unsigned i = 0; i < 4; ++i) CHECK(legacy.nextIsOwnRecord());
     CHECK(legacy.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
@@ -813,13 +844,14 @@ static void testJoinedRecordCarriesTheLink()
   // ---- 160 MHz: both width sets name it and the HE element carries the 160 MHz MCS-NSS pair; 20 MHz names no width;
   // 2.4 GHz's 40 MHz is the HE 2.4 GHz bit
   {
-    JoinedRig r(3, 160);
+    JoinedRig r(3, 160, 5180, kWmiModeHe160, 5250);
     ScanResult got = {};
     CHECK(r.nextIsOwnRecord() && r.next(got));
     const CapsSeen seen = reportCaps(got);
     CHECK(seen.ht && seen.vht && seen.he && got.channel.flags == (kChan160MHz | kChan5GHz));
     CHECK(linkHtIs(got, seen.htAt, true));
     CHECK(elementIs(got, seen.vhtAt, {191, 12, 0x04, 0, 0, 0, 0xfc, 0xff, 0, 0, 0xfc, 0xff, 0, 0}));
+    CHECK(elementIs(got, seen.vhtAt + 14, {192, 5, 2, 50, 0, 0xfc, 0xff}));
     CHECK(elementIs(got, seen.heAt, {255, 26, 35, 0, 0, 0, 0, 0, 0, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                                      0xfc, 0xff, 0xfc, 0xff, 0xfc, 0xff, 0xfc, 0xff}));
     CHECK(got.elementsLength == seen.heAt + 28);
@@ -840,7 +872,7 @@ static void testJoinedRecordCarriesTheLink()
   // ---- (e) the elements stay inside the record's element area: the widest entry the list keeps (a 32-byte name, 16 rates, an
   // RSN element of 64 bytes, an RSNXE of 18) on an HE 160 MHz link
   {
-    JoinedRig r(3, 160);
+    JoinedRig r(3, 160, 5180, kWmiModeHe160, 5250);
     Bss &full = r.st.scan.bss[1];
     std::memset(full.ssid, 'x', kSsidMax);
     full.ssidLength = kSsidMax;
@@ -871,9 +903,8 @@ static void testJoinedRecordCarriesTheLink()
     std::memset(r.user.mem.data(), 0, r.user.mem.size());
     ScanResult got = {};
     CHECK(r.next(got) && got.bssid[5] == 2);
-    // the name, 8 + 8 rates, the RSN and the RSNXE elements whole (64 and 18 bytes), then the three elements: 206 bytes of the
-    // 1024 the record has
-    CHECK(got.elementsLength == (2 + kSsidMax) + 10 + 10 + 64 + 18 + 28 + 14 + 28);
+    // The name, rates, RSN and RSNXE precede HT, VHT Capabilities, VHT Operation and HE.
+    CHECK(got.elementsLength == (2 + kSsidMax) + 10 + 10 + 64 + 18 + 28 + 14 + 7 + 28);
     CHECK(got.elementsLength < sizeof got.elements && got.elementsLength < 0x801);   // IO80211's bound: at most 2048
     const CapsSeen seen = reportCaps(got);
     CHECK(seen.ht && seen.vht && seen.he && got.channel.flags == (kChan160MHz | kChan5GHz));
@@ -892,18 +923,17 @@ static void testJoinedRecordCarriesTheLink()
     std::memcpy(&now, r.at(0), sizeof now);
     CHECK(now.elementsLength == got.elementsLength && std::memcmp(now.elements, got.elements, got.elementsLength) == 0);
     CHECK(r.nextIsOwnRecord() && r.nextIsOwnRecord());   // (d) the two behind the widest one
-    // the same elements given less room (buildElements itself): an element that does not fit whole is left out and nothing is
-    // written past what fits — the last one (HE, 28 bytes), then the VHT one (14), the HT one (28: the VHT one still fits
-    // behind it), then the entry's own RSNXE (18)
+    // Smaller buffers omit each element that does not fit intact.
     const LinkCaps link = linkCaps(r.st.association);
     CHECK(link.ht && link.vht && link.he && link.widthMhz == 160 && link.band5);
     uint8_t out[256];
     std::memset(out, 0xee, sizeof out);
     const uint32_t all = buildElements(full, out, sizeof out, nullptr, &link);
     CHECK(all == got.elementsLength && std::memcmp(out, got.elements, all) == 0);
-    const uint32_t base = all - 28 - 14 - 28;
+    const uint32_t base = all - 28 - 14 - 7 - 28;
     struct Room { uint32_t capacity, kept; };
-    const Room rooms[] = {{all - 1, base + 28 + 14}, {base + 28 + 13, base + 28}, {base + 27, base + 14}, {base - 1, base - 18 + 14}};
+    const Room rooms[] = {{all - 1, base + 28 + 14 + 7}, {base + 28 + 14 + 6, base + 28 + 14},
+                          {base + 28 + 13, base + 28 + 7}, {base + 27, base + 14 + 7}, {base - 1, base - 18 + 14}};
     // every element kept is one of the record's, whole (a later element may sit where a skipped one would have been)
     auto keptAreTheRecords = [&](uint32_t kept) {
       bool ok = true;
@@ -1661,21 +1691,24 @@ int main()
     CHECK(r.ask(false, kBssid, 6).error == 0 && std::memcmp(r.at(0), bssid, 6) == 0);
     CHECK(r.ask(false, kChannel, 0, false).error == 0 && r.rq.value == 36);
     CHECK(r.ask(false, kRate, 0, false).error == 0 && r.rq.value == 433);
+    CHECK(r.ask(false, kRate, 4).wrote == 4 && r.u32(0) == 433);
     CHECK(r.ask(false, kRssi, 52).error == 0 && int32_t(r.u32(28)) == -47);
     CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(4) == 1 && r.u32(8) == 0x10);
     CHECK(r.ask(false, kNoise, 52).error == 0 && int32_t(r.u32(28)) == -95);
     CHECK(r.ask(false, kAssociateResult, 0, false).error == 0 && r.rq.value == 1);
     CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(0) == 1 && r.u32(4) == 1 && r.u32(8) == 36 &&
           r.u32(12) == (kChan20MHz | kChan5GHz));
-    // 20261201-wifi-160 (rank 5): the CHANNEL answer carries the link's negotiated width, not always 20 MHz.
+    CHECK(r.ask(false, 4, 12).wrote == 12 && r.u32(0) == 1 && r.u32(4) == 36 && r.u32(8) == (kChan20MHz | kChan5GHz));
+    // An explicit width takes precedence over the PHY mode.
+    r.st.association.phyMode = kWmiModeHe80;
     r.st.association.channelWidthMhz = 40;
-    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan40MHz | kChan5GHz));
+    CHECK(r.ask(false, kChannel, 12).error == 0 && r.u32(8) == (kChan40MHz | kChan5GHz));
     r.st.association.channelWidthMhz = 80;
-    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan80MHz | kChan5GHz));
+    CHECK(r.ask(false, kChannel, 12).error == 0 && r.u32(8) == (kChan80MHz | kChan5GHz));
     r.st.association.channelWidthMhz = 160;
-    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan160MHz | kChan5GHz));
-    r.st.association.channelWidthMhz = 0;   // not stated: 20 MHz, today's answer
-    CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(12) == (kChan20MHz | kChan5GHz));
+    CHECK(r.ask(false, kChannel, 12).error == 0 && r.u32(8) == (kChan160MHz | kChan5GHz));
+    r.st.association.channelWidthMhz = 0;
+    CHECK(r.ask(false, kChannel, 12).error == 0 && r.u32(8) == (kChan80MHz | kChan5GHz));
     r.st.association.channelWidthMhz = 80;
     // CURRENT_NETWORK's record carries the link's width in its channel flags (the system report's width lane): 80 MHz here
     Answer a = r.ask(false, kCurrentNetwork, kScanResultBytes27);
@@ -1779,8 +1812,6 @@ int main()
     std::memset(r.user.mem.data(), 0xa5, 4096);
     a = r.ask(false, 115, 2600);
     CHECK(a.error == 0 && a.accepted && a.wrote == 2600 && r.at(0)[0] == 0 && r.at(2599)[0] == 0 && r.at(2600)[0] == 0xa5);
-    a = r.ask(false, 353, 0, false);
-    CHECK(a.error == 0 && r.rq.value == 0);
     CHECK(r.ask(false, kVirtualIfRole, 0, false).error == kErrUnsupported);   // not by kAcceptUnknownGets
     r.st.accept |= kAcceptVirtualRole;
     a = r.ask(false, kVirtualIfRole, 0, false);

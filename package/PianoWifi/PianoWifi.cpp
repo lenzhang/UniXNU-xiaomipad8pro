@@ -4492,7 +4492,7 @@ int sysctlLinkDrop(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   if (gArgs.level < 8 || !gArgs.rejoin) return ENOTSUP;
   if (incoming) {
     struct piano_wifi_assoc_snapshot snapshot = {};
-    if (piano_wifi_assoc_snapshot_v5(&snapshot) || !snapshot.authorized) return ENOTCONN;
+    if (piano_wifi_assoc_snapshot_v6(&snapshot) || !snapshot.authorized) return ENOTCONN;
     uint32_t empty = 0;
     if (!__atomic_compare_exchange_n(&gLinkDropRequested, &empty, uint32_t(incoming), false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
@@ -5978,9 +5978,12 @@ void publishStationState(bool clear = false)
     // 20261201-wifi-160 (rank 5): the width the join chose, so macOS is told it (the Apple80211 CHANNEL answer reads it;
     // before, the display was always 20 MHz because the driver never stated a width).
     sample.channel_width_mhz = uint16_t(gSta.phy.bw160 ? 160 : gSta.phy.bw80 ? 80 : gSta.phy.bw40 ? 40 : 20);
+    sample.phy_mode = uint16_t(gSta.phy.phyMode);
+    sample.center_frequency_mhz = uint16_t(gSta.phy.centerFreq);
+    sample.spatial_streams = uint8_t(gSta.phy.nss);
     // 20261201-wifi-160 (rank 5): the real link rate once the firmware's own counters carry it — the last transmit rate in
     // the WMI rate unit of 100 kb/s (reference wmi.h:6152 tx_rate_history, wmi_vdev_stats_params). Until the counters have
-    // answered, the access point's last legacy supported rate stands (today's value, which is what made wdutil read 1.0 Mbps).
+    // answered, use the access point's last legacy supported rate.
     sample.rate_mbps = gVdevCounters.seen && gVdevCounters.txRate ? gVdevCounters.txRate / 10u
                      : (net.rateCount ? uint32_t(net.rates[net.rateCount - 1] & 0x7f) / 2u : 6u);
     sample.auth_type = gSta.rsn ? 2 : 1;
@@ -6126,7 +6129,7 @@ extern "C" void piano_wifi_assoc_availability_end(void)
   IOLockUnlock(gProfileLock);
 }
 
-extern "C" int piano_wifi_assoc_snapshot_v5(struct piano_wifi_assoc_snapshot *out)
+extern "C" int piano_wifi_assoc_snapshot_v6(struct piano_wifi_assoc_snapshot *out)
 {
   if (!out) return EINVAL;
   WifiJoinRequest request;

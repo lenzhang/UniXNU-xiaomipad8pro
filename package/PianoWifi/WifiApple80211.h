@@ -49,7 +49,8 @@ enum : int32_t {
   kGuardInterval = 55, kMcs = 57, kRsnConf = 77,
   kPmkCache = 83, kScanReqMultiple = 86, kVirtualIfRole = 96, kScanCacheClear = 90, kCurrentNetwork = 103, kLinkChangedEventData = 156, kOffloadRsn = 177,
   kMcsVht = 195, kTxNss = 196, kChannelsInfo = 207,
-  kHwSupportedChannels = 254, kMaxNssForAp = 259, kLqmConfig = 337, kScanControl = 360, kCurPmk = 376, kLqmSummary = 386,
+  kHwSupportedChannels = 254, kMaxNssForAp = 259, kLqmConfig = 337, kNss = 353, kScanControl = 360, kCurPmk = 376,
+  kLqmSummary = 386,
   kRsnXe = 457, kInfraEnumerated = 512, kHeCapability = 570,
   kSuspendInterface = 606, kAggressiveEdca = 607,
 };
@@ -103,6 +104,7 @@ inline const char *requestName(int32_t type)
   case kHwSupportedChannels: return "HW_SUPPORTED_CHANNELS";
   case kMaxNssForAp: return "MAX_NSS_FOR_AP";
   case kLqmConfig: return "LQM_CONFIG";
+  case kNss: return "NSS";
   case kScanControl: return "SCAN_CONTROL";
   case kCurPmk: return "CUR_PMK";
   case kLqmSummary: return "LQM_SUMMARY";
@@ -483,6 +485,7 @@ constexpr int kErrInval = 22, kErrFault = 14;
 struct Channel {
   uint32_t version, channel, flags;
 };
+// CoreWiFi 26C5035r requests the nested form with length 16 and reads channel/flags at +8/+12.
 struct ChannelAnswer {
   uint32_t version;
   Channel channel;
@@ -559,6 +562,11 @@ static_assert(sizeof(ScanResult) == 1164 && __builtin_offsetof(ScanResult, rssi)
 struct PhyMode {
   uint32_t version, supported, active;
 };
+// CoreWiFi's 27.3 VHT MCS, NSS and guard-interval getters use one versioned record.
+struct VhtMcs {
+  uint32_t version, index, spatialStreams, bandwidth, guardInterval;
+};
+static_assert(sizeof(VhtMcs) == 20, "VHT MCS layout");
 // RSSI and NOISE: {version, radios (0 is an error), unit (0 dBm), per chain[4], aggregate, extension per chain[4], its aggregate}:
 // 52 bytes on 27.3 as in sheng's.
 struct Rssi {
@@ -570,8 +578,7 @@ static_assert(sizeof(Rssi) == 52, "rssi");
 // DRIVER_VERSION / HARDWARE_VERSION: 27.3 asks with a 384-byte buffer and reads a NUL-terminated UTF-8 string from offset 0 (no
 // version word, no number checked; sheng's layout). airportd's interface set-up fails without a DRIVER_VERSION answer.
 constexpr uint32_t kVersionBytes = 384;
-// LQM_SUMMARY: CoreWiFi's 27.3 getter allocates and zero-fills a 0x15a0-byte reply (REA ledger 26). Its field vocabulary and
-// the source of WiFiVelocity's displayed transmit rate remain open; this change supplies only that fixed, zeroed reply shape.
+// LQM_SUMMARY: CoreWiFi's 27.3 raw getter allocates a 0x15a0-byte reply.
 constexpr uint32_t kLqmSummaryBytes = 0x15a0;
 // STATUS_DEV_NAME: not asked by 27.3's bind; answered like the versions (a string from offset 0), its layout not re-read.
 // COUNTRY_CODE: 3 bytes, a C string (27.3, as sheng's).
@@ -682,6 +689,7 @@ struct LinkCaps {
   bool ht = false, vht = false, he = false;   // the PHY the link negotiated (WifiHtVht.h PhyKind 1, 2, 3); HE carries VHT
   uint32_t widthMhz = 0;                      // the width the join chose (0: not stated, read as 20 MHz)
   bool band5 = false;                         // 5 GHz: the HE width bits are the band's
+  uint8_t centerChannel = 0;
 };
 
 // The link's capability elements — HT (45), VHT (191), HE (255 with element-ID extension 35) — for the joined network's scan
@@ -690,7 +698,8 @@ struct LinkCaps {
 // HE one by its extension (HE_CAP), and the report prints 802.11n, ac and ax from their presence alone. (The REA r2 text's "192"
 // and "197" are not these elements: 192 is the VHT operation and 197 a draft-era number, WifiHw.h.) The bodies state what the
 // link proves — its PHY and its width — and otherwise the least every access point of that PHY has: one stream at MCS 0-7 and
-// no optional feature. The access point's own elements do not reach the front end (the scan list keeps the rates, the RSN and
+// no optional feature. The VHT Operation element (192) carries the operating width and center segment of wide 5 GHz links.
+// The access point's own capability elements do not reach the front end (the scan list keeps the rates, the RSN and
 // the RSNXE), and a bit the link does not prove would be a claim about the access point. Returns the bytes written; an
 // element that does not fit whole is left out, as buildElements leaves the entry's own.
 inline uint32_t buildLinkCaps(const LinkCaps &link, uint8_t *out, uint32_t capacity)
@@ -722,6 +731,11 @@ inline uint32_t buildLinkCaps(const LinkCaps &link, uint8_t *out, uint32_t capac
     vht[4] = vht[8] = 0xfc;
     vht[5] = vht[9] = 0xff;
     put(uint8_t(kDot11ElementVhtCap), vht, sizeof vht);
+    if (link.band5 && link.widthMhz >= 80 && link.centerChannel) {
+      // Width 1 denotes 80 MHz, width 2 contiguous 160 MHz. The basic MCS map requires one stream at MCS 0–7.
+      const uint8_t operation[] = {uint8_t(link.widthMhz >= 160 ? 2 : 1), link.centerChannel, 0, 0xfc, 0xff};
+      put(uint8_t(kDot11ElementVhtOperation), operation, sizeof operation);
+    }
   }
   if (link.he) {
     uint8_t he[1 + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + 2 * kDot11HeMcsNssBytes] = {};
@@ -894,8 +908,10 @@ struct Association {
   uint8_t bssid[6] = {};
   uint16_t channel = 0;
   uint32_t frequency = 0;
-  uint32_t channelWidthMhz = 0;      // 20261201-wifi-160: the link's negotiated width (0: not stated, read as 20 MHz);
-                                     // the CHANNEL answer's width bit and the counters' width follow it, not the display
+  uint32_t channelWidthMhz = 0;
+  uint16_t phyMode = 0;
+  uint16_t centerFrequencyMhz = 0;
+  uint8_t spatialStreams = 0;
   int32_t rssi = -95;
   int32_t noise = -95;
   uint32_t rate = 0;
@@ -920,7 +936,10 @@ inline Association associationFromSnapshot(const struct piano_wifi_assoc_snapsho
   for (unsigned i = 0; i < sizeof next.bssid; ++i) next.bssid[i] = raw.bssid[i];
   next.channel = raw.channel;
   next.frequency = raw.frequency_mhz;
-  next.channelWidthMhz = raw.channel_width_mhz;   // 20261201-wifi-160: the width the join chose (snapshot v4)
+  next.channelWidthMhz = raw.channel_width_mhz;
+  next.phyMode = raw.phy_mode;
+  next.centerFrequencyMhz = raw.center_frequency_mhz;
+  next.spatialStreams = raw.spatial_streams;
   next.rssi = raw.rssi_dbm;
   next.noise = raw.noise_dbm;
   next.rate = raw.rate_mbps;
@@ -933,11 +952,29 @@ inline Association associationFromSnapshot(const struct piano_wifi_assoc_snapsho
   return next;
 }
 
-// The association's negotiated link for its network's scan record (LinkCaps). An HE link carries VHT as well as HT: that lane
-// is entered through the VHT one (WifiHtVht.h phyChoose), and the record then holds the three elements of an HE network.
+inline uint32_t operatingWidth(const Association &a)
+{
+  if (a.channelWidthMhz) return a.channelWidthMhz;
+  switch (a.phyMode) {
+  case kWmiModeVht160:
+  case kWmiModeHe160: return 160;
+  case kWmiModeVht80:
+  case kWmiModeHe80:
+  case kWmiModeHe80G: return 80;
+  case kWmiModeHt40:
+  case kWmiModeHt40G:
+  case kWmiModeVht40:
+  case kWmiModeHe40:
+  case kWmiModeHe40G: return 40;
+  default: return 20;
+  }
+}
+
+// An HE join carries HT and VHT capabilities in addition to HE.
 inline LinkCaps linkCaps(const Association &a)
 {
-  return {a.ht || a.vht || a.he, a.vht || a.he, a.he, a.channelWidthMhz, a.frequency >= 4900};
+  return {a.ht || a.vht || a.he, a.vht || a.he, a.he, operatingWidth(a), a.frequency >= 4900,
+          uint8_t(channelOfFreq(a.centerFrequencyMhz))};
 }
 
 inline LinkEvent associationLinkEvent(const Association &next, const struct piano_wifi_assoc_snapshot &raw)
@@ -1175,6 +1212,12 @@ inline int value(Req &rq, const UserIo &io, uint32_t v, Answer &a)
   }
   const uint32_t w[2] = {1, v};
   return copyOut(rq, io, w, sizeof w, a);
+}
+inline int scalar(Req &rq, const UserIo &io, uint32_t v, Answer &a)
+{
+  rq.value = int32_t(v);
+  if (!rq.length || !rq.data) return 0;
+  return copyOut(rq, io, &v, sizeof v, a);
 }
 // Raw bytes, their own length put in req_len (sheng's answer_bytes).
 inline int bytes(Req &rq, const UserIo &io, const void *src, uint32_t size, Answer &a)
@@ -1539,12 +1582,10 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     a.error = value(rq, io, s.association.opMode, a);
     return a;
   case kPhyMode: {
-    PhyMode *p = reinterpret_cast<PhyMode *>(scratch);
-    p->version = 1;
-    p->supported = kPhySupported;
-    // The active mode follows the association's PHY kind (REA ledger 26): HE is ax (bit 8), VHT is ac, HT/legacy is n.
-    p->active = s.association.associated ? (s.association.he ? kPhyHe : s.association.vht ? kPhy11ac : kPhy11n) : 0;
-    a.error = copyOut(rq, io, p, sizeof *p, a);
+    const uint32_t active = s.association.associated ? (s.association.he ? kPhyHe : s.association.vht ? kPhy11ac : kPhy11n) : 0;
+    // CoreWiFi requests 12 bytes and uses PHYMODE_ACTIVE from +8. Scalar callers read the mask directly.
+    const PhyMode reply = {1, kPhySupported, active};
+    a.error = rq.length == sizeof reply && rq.data ? copyOut(rq, io, &reply, sizeof reply, a) : scalar(rq, io, active, a);
     return a;
   }
   case kNoise: {
@@ -1563,32 +1604,41 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       r->aggregate = r->extAggregate = s.association.rssi;
       a.error = copyOut(rq, io, r, sizeof *r, a); }
     return a;
-  case kChannel:
+  case kChannel: {
     if (!s.association.associated) { a.error = kErrNotAssociated; return a; }
+    ChannelAnswer reply = {1, {}};
+    fillChannel(reply.channel, s.association.frequency, s.association.channel, operatingWidth(s.association));
     if (rq.length == 0 || !rq.data) a.error = value(rq, io, s.association.channel, a);
-    else { ChannelAnswer *c = reinterpret_cast<ChannelAnswer *>(scratch); c->version = 1;
-      // 20261201-wifi-160 (rank 5): the answer carries the link's negotiated width, not always 20 MHz
-      fillChannel(c->channel, s.association.frequency, s.association.channel, s.association.channelWidthMhz);
-      a.error = copyOut(rq, io, c, sizeof *c, a); }
+    else if (rq.length == sizeof reply) a.error = copyOut(rq, io, &reply, sizeof reply, a);
+    else a.error = copyOut(rq, io, &reply.channel, sizeof reply.channel, a);
     return a;
+  }
   case kRate:
-    a.error = s.association.associated ? value(rq, io, s.association.rate, a) : kErrNotAssociated;
+    a.error = s.association.associated ? scalar(rq, io, s.association.rate, a) : kErrNotAssociated;
+    return a;
+  case kNss:
+    a.error = scalar(rq, io, s.association.associated ? s.association.spatialStreams : 0, a);
     return a;
   case kGuardInterval:
   case kMcs:
-  case kMcsVht:   // CoreWiFi uses 195 for both VHT MCS and VHT guard interval.
+    // The station snapshot does not carry a per-transmission MCS or guard interval.
+    a.error = scalar(rq, io, 0, a);
+    return a;
+  case kMcsVht: {
+    const VhtMcs reply = {1, 0, s.association.associated ? uint32_t(s.association.spatialStreams) : 0, 0, 0};
+    a.error = rq.length >= sizeof reply && rq.data ? copyOut(rq, io, &reply, sizeof reply, a) : scalar(rq, io, 0, a);
+    return a;
+  }
   case kTxNss:
   case kMaxNssForAp:
-    // Shape-only, per REA ledger 26: snapshot v5 carries no MCS, guard-interval or NSS field. Do not invent driver state or
-    // hard-code the two-stream join log's value; a future snapshot extension can replace these zero values at this one site.
+    // Per-transmission NSS and the AP's maximum NSS are distinct from the negotiated stream count in GET 353.
     a.error = value(rq, io, 0, a);
     return a;
   case kLqmConfig:
     a.error = value(rq, io, 0, a);
     return a;
   case kLqmSummary:
-    // handle() zeroed the scratch buffer. The 5536-byte reply is deliberately shape-only; GET 8 still answers rate_mbps and
-    // must not be changed to chase WiFiVelocity's separate, not-yet-established link-quality display source (REA ledger 26).
+    // The offsets and units for transmit telemetry in this raw reply are unverified.
     a.error = copyOut(rq, io, scratch, kLqmSummaryBytes, a);
     return a;
   case kSsid:

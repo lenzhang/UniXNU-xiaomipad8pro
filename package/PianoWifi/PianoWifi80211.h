@@ -989,7 +989,7 @@ void PianoWifi80211::waitAssociationOutcome(uint32_t generation)
   while (!outcome) {
     const bool moved = piano_wifi_assoc_snapshot_wait(serial, kAssociateWaitStepMs);
     bzero(&raw, sizeof raw);
-    if (piano_wifi_assoc_snapshot_v5(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) { outcome = "no snapshot"; break; }
+    if (piano_wifi_assoc_snapshot_v6(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) { outcome = "no snapshot"; break; }
     serial = piano_wifi_assoc_snapshot_serial();
     clock_get_uptime(&now);
     absolutetime_to_nanoseconds(now - start, &elapsedNs);
@@ -1214,7 +1214,7 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   if (!fState || !fSyncLock) return;
   IOLockLock(fSyncLock);
   struct piano_wifi_assoc_snapshot raw = {};
-  if (piano_wifi_assoc_snapshot_v5(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) {
+  if (piano_wifi_assoc_snapshot_v6(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) {
     IOLockUnlock(fSyncLock);
     return;
   }

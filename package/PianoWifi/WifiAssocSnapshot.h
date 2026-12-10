@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define PIANO_WIFI_ASSOC_SNAPSHOT_VERSION 5u
+#define PIANO_WIFI_ASSOC_SNAPSHOT_VERSION 6u
 #define PIANO_WIFI_ASSOC_SSID_MAX 32u
 #define PIANO_WIFI_ASSOC_RSN_MAX 64u
 
@@ -30,7 +30,7 @@ struct piano_wifi_assoc_snapshot {
   uint8_t auth_type;  // 1=open, 2=WPA2-PSK
   uint8_t cipher;     // 0=open, 4=CCMP-128
   uint8_t op_mode;    // 1=station
-  uint8_t reserved;   // wifi-gap: the association's PHY kind (WifiHtVht.h PhyKind: 0 legacy, 1 HT, 2 VHT); zero before wifi-gap
+  uint8_t reserved;   // the association's PHY kind (WifiHtVht.h PhyKind)
   uint32_t associate_result;
   uint32_t user_stop;  // public link hidden during user stop/replacement; local leave is voluntary
   uint32_t join_generation;  // accepted SET20 serial, zero for kernel-only diagnostic joins
@@ -40,13 +40,16 @@ struct piano_wifi_assoc_snapshot {
   uint8_t rsn_length;
   uint8_t rsn[PIANO_WIFI_ASSOC_RSN_MAX]; // whole RSN IE of the selected BSS
   uint16_t disconnect_reason; // IEEE 802.11 reason for an involuntary loss, zero when absent
+  uint16_t phy_mode; // WMI PHY mode, which encodes the operating width
+  uint16_t center_frequency_mhz;
+  uint8_t spatial_streams; // negotiated stream count
 };
 
 // Returns 0 and fills a current-version snapshot. The function is safe before the
 // station starts and reports power off/idle in that case.
 // Version the symbol as well as the record so a mixed kext pair cannot write
 // the larger snapshot into an older front end's buffer.
-int piano_wifi_assoc_snapshot_v5(struct piano_wifi_assoc_snapshot *out);
+int piano_wifi_assoc_snapshot_v6(struct piano_wifi_assoc_snapshot *out);
 
 // wifi6-he (opt-in piano-wifi-he): the radio's own HE capability as eight words — the MAC capability word and its extension,
 // the three PHY capability words, then the MCS supports of the 2.4 and 5 GHz bands (the service-ready-ext event's MAC/PHY
