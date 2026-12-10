@@ -74,7 +74,7 @@ def main(argv=None):
     sysos = json.loads((r / 'systemos.img.json').read_text())
     osw, sw = pins['os_window'], pins['systemos']
     if sysos.get('size') != sw['size']:
-        fail(f'systemos.img.json size {sysos.get("size")}, the pin {sw["size"]} (make-systemos.sh SIZE_MIB must stay 6144)')
+        fail(f'systemos.img.json size {sysos.get("size")}, the pin {sw["size"]} (make-systemos.sh SIZE_MIB={sw["size"] // MIB})')
     windows = [{'name': 'OS', 'offset': osw['offset'], 'size': osw['size'], 'sha256': osw['sha256']},
                {'name': 'SystemOS', 'offset': sw['offset'], 'size': sw['size'], 'sha256': sysos['sha256']}]
     if osw['offset'] < 4096 or osw['size'] <= 0 or sw['size'] <= 0 or osw['offset'] + osw['size'] > sw['offset']:

@@ -17,7 +17,7 @@ closed (the first mismatch stops the run and names the file):
   fetch-ipsw.py --check   [--inputs DIR]                              no network, no writes: every pinned file present and equal
   fetch-ipsw.py --dry-run [--inputs DIR]                              no network, no writes: the plan, the tools, the disk space
 
-DIR defaults to out/inputs/k273 (the members in DIR/26C5035r, the KC in DIR/kc), where tooling/k273/* read them.
+DIR defaults to out/inputs/k273. Members go in DIR/<build> and the KC in DIR/kc. The default pins select 26C5035r.
 --remove-aea deletes each AEA archive once its plain image is written and checked (keeps 13.9 GB less; a rerun then skips it).
 Disk: about 32 GB at the peak (14 GB downloaded, 17.4 GB decrypted, the 125 MB KC); --dry-run prints the numbers and the free space.
 """
