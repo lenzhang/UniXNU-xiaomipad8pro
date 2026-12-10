@@ -43,6 +43,7 @@ int main(int argc,char **argv) {
     const bool cleanupError=!std::strcmp(argv[2],"map-cleanup-error");
     const bool bounded=!std::strcmp(argv[2],"bounded"),boundedBytes=!std::strcmp(argv[2],"bounded-bytes");
     const bool sustainedReset=!std::strcmp(argv[2],"sustained-reset");
+    const bool subStreamGrowth=!std::strcmp(argv[2],"sub-stream-growth");
     const bool shortView=!std::strcmp(argv[2],"short-view"),shortReply=!std::strcmp(argv[2],"short-reply");
     const bool fatal=fenceError||freeError||leaseError||viewError||cleanupError;
     void *library=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);REQUIRE(library);
@@ -77,8 +78,55 @@ int main(int argc,char **argv) {
     float priority=1;
     VkDeviceQueueCreateInfo qi={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=(uint32_t)family,.queueCount=1,.pQueuePriorities=&priority};
     VkDeviceCreateInfo di={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.pQueueCreateInfos=&qi};
+    const char *pushDescriptor=VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+    if (subStreamGrowth) {
+        di.enabledExtensionCount=1;
+        di.ppEnabledExtensionNames=&pushDescriptor;
+    }
     VkDevice device;OK(vkCreateDevice(physical,&di,nullptr,&device));
     VkQueue queue;vkGetDeviceQueue(device,(uint32_t)family,0,&queue);
+    if (subStreamGrowth) {
+        LOAD(vkCreateDescriptorSetLayout);LOAD(vkDestroyDescriptorSetLayout);
+        LOAD(vkCreatePipelineLayout);LOAD(vkDestroyPipelineLayout);LOAD(vkGetDeviceProcAddr);
+        auto push=reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(device,"vkCmdPushDescriptorSetKHR"));
+        REQUIRE(push);
+        VkBufferCreateInfo bi{.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=4096,
+            .usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,.sharingMode=VK_SHARING_MODE_EXCLUSIVE};
+        VkBuffer buffer;OK(vkCreateBuffer(device,&bi,nullptr,&buffer));
+        VkMemoryRequirements req{};vkGetBufferMemoryRequirements(device,buffer,&req);
+        VkMemoryAllocateInfo ai{.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req.size,.memoryTypeIndex=uint32_t(type)};
+        VkDeviceMemory storage;OK(vkAllocateMemory(device,&ai,nullptr,&storage));OK(vkBindBufferMemory(device,buffer,storage,0));
+        VkDescriptorSetLayoutBinding binding{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+        VkDescriptorSetLayoutCreateInfo si{.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .flags=VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,.bindingCount=1,.pBindings=&binding};
+        VkDescriptorSetLayout set;OK(vkCreateDescriptorSetLayout(device,&si,nullptr,&set));
+        VkPipelineLayoutCreateInfo li{.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&set};
+        VkPipelineLayout layout;OK(vkCreatePipelineLayout(device,&li,nullptr,&layout));
+        VkCommandPoolCreateInfo pi{.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=uint32_t(family)};
+        VkCommandPool pool;OK(vkCreateCommandPool(device,&pi,nullptr,&pool));
+        VkCommandBufferAllocateInfo ci{.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,
+            .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
+        VkCommandBuffer cmd;OK(vkAllocateCommandBuffers(device,&ci,&cmd));
+        VkCommandBufferBeginInfo begin{.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        OK(vkBeginCommandBuffer(cmd,&begin));
+        const VkDescriptorBufferInfo descriptor{buffer,0,4096};
+        const VkWriteDescriptorSet write{.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,.descriptorCount=1,
+            .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=&descriptor};
+        std::fputs("start sub-stream\n",stderr);
+        for(unsigned i=0;i<6500;++i)push(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&write);
+        std::fputs("end sub-stream\n",stderr);
+        OK(vkEndCommandBuffer(cmd));
+        vkDestroyCommandPool(device,pool,nullptr);
+        vkDestroyPipelineLayout(device,layout,nullptr);
+        vkDestroyDescriptorSetLayout(device,set,nullptr);
+        vkDestroyBuffer(device,buffer,nullptr);
+        vkFreeMemory(device,storage,nullptr);
+        vkDestroyDevice(device,nullptr);
+        vkDestroyInstance(instance,nullptr);
+        REQUIRE(!live());
+        std::puts("PASS: recorded 6500 push descriptor updates");
+        return 0;
+    }
     if (!std::strcmp(argv[2],"map-readiness")) {
         const VkMemoryAllocateInfo memoryInfo{.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize=5*1024*1024,.memoryTypeIndex=static_cast<uint32_t>(type)};

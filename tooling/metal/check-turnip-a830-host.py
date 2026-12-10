@@ -374,6 +374,15 @@ def main():
         lines = [l for l in result.stdout.splitlines() if l.startswith('PASS:')]
         return result.returncode == 0 and bool(lines), lines[0] if lines else 'no PASS line'
 
+    def sub_stream_verdict(result):
+        _, start, recording = result.stderr.partition('start sub-stream\n')
+        recording, end, _ = recording.partition('end sub-stream\n')
+        kib = [int(size) // 1024 for size in re.findall(r'^hostgpu alloc (\d+) -> 0 ', recording, re.M)]
+        return result.returncode == 0 and bool(start and end) and kib == [8, 32, 64, 128, 256, 512], f'BO sizes in KiB {kib}'
+
+    check('sub-stream-growth', [deferred, library, 'sub-stream-growth'],
+          {'HOSTSIM_PAGE_SIZE': '4096', 'HOSTSIM_TRACE': '1', 'TU_DARWIN_BO_CACHE': '0'}, sub_stream_verdict)
+
     for mode in deferred_modes:
         check(f'deferred_bo-{mode}', [deferred, library, mode], {'TU_DARWIN_RETIRE_TRACE': '1', 'TU_DARWIN_BO_CACHE': '0'},
               deferred_verdict)

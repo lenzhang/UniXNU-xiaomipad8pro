@@ -96,8 +96,8 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   0028-turnip-darwin-map-readiness-and-retirement.patch (MIT): native BoMap retries VM readiness on the same unpublished
   allocation and VA. A temporary purge refusal keeps the retired BO pending. Cache lookup excludes discarded backing even
   when asynchronous eviction advances its retry stamp.
-  0029-turnip-darwin-sub-stream-chunks.patch (MIT): command sub-streams keep their initial BO size and grow subsequent chunks
-  from the active BO count up to 128 KiB. Larger reservations retain their requested size.
+  0029-turnip-darwin-sub-stream-chunks.patch (MIT): command sub-streams keep their initial BO size and reach 32, 64 and 128 KiB
+  sooner. Larger streams continue growing within Mesa's IB limit, using the active BO count.
   Mesa's MIT license template is preserved in turnip-a830/mesa/MIT-LICENSE.
   Build options: UniXNU-turnip build-turnip-macos-piano.py's, with -Dtu-darwin-abi-dir pointing at the ABI below.
 Kernel ABI (MIT): https://github.com/Shad0w23333/Adreno830 1a1321056ffc5428ae925f4680093718b46ca7c2, NativeAdrenoABI.h
