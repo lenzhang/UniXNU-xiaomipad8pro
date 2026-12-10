@@ -58,6 +58,8 @@ static void ladderTests()
   CHECK(oppForLoad(sum(hevc4k30, 3)) == 0 && sum(hevc4k30, 4) == 226971232ull && oppForLoad(sum(hevc4k30, 4)) == 0 &&
         oppForLoad(sum(hevc4k30, 5)) == 1 && kOppMHz[oppForLoad(sum(hevc4k30, 5))] == 338);
   CHECK(oppForLoad(sum(hevc4k30, 6)) == 2 && oppForLoad(sum(hevc4k30, 7)) == 2 && kOppMHz[oppForLoad(sum(hevc4k30, 7))] == 420);
+  const auto largeAu4k30 = stream(Hevc, 3840, 2160, 30, 800000);
+  CHECK(oppForLoad(sum(largeAu4k30, 6)) == 6 && kOppMHz[6] == 630);
   CHECK(oppForLoad(sum(stream(Avc, 3840, 2160, 30), 7)) == 2 && oppForLoad(sum(stream(Avc, 3840, 2160, 30), 8)) == 4);
   CHECK(oppForLoad(sum(avc4k60, 2)) == 0 && oppForLoad(sum(avc4k60, 3)) == 2 && oppForLoad(sum(avc4k60, 4)) == 4 &&
         kOppMHz[oppForLoad(sum(avc4k60, 4))] == 533);
