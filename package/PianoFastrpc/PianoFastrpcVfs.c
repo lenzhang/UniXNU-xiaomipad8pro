@@ -48,10 +48,22 @@ int pf_vfs_read(const char *path, uint64_t offset, void *dst, uint32_t length)
     int error = open_regular(path, &vp, ctx);
     if (error) return error;
 
-    int resid = (int)length;
-    error = vn_rdwr(UIO_READ, vp, dst, (int)length, (off_t)offset, UIO_SYSSPACE, IO_NOAUTH,
-                    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+    uint8_t *out = dst;
+    while (length) {
+        const int want = (int)length;
+        int resid = want;
+        error = vn_rdwr(UIO_READ, vp, (void *)out, want, (off_t)offset, UIO_SYSSPACE, IO_NOAUTH,
+                        vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+        if (error) break;
+        if (resid < 0 || resid >= want) {
+            error = EIO;
+            break;
+        }
+        const uint32_t done = (uint32_t)(want - resid);
+        out += done;
+        offset += done;
+        length -= done;
+    }
     const int close_error = vnode_close(vp, FREAD, ctx);
-    if (error) return error;
-    return resid ? EIO : close_error;
+    return error ? error : close_error;
 }

@@ -973,6 +973,7 @@ static void rtld_reopen(void)
 struct TestVnode {
     const uint8_t *data;
     size_t size;
+    size_t transferLimit;
     unsigned refs, opens, closes;
     bool nonregular, failSize, failRead;
 };
@@ -1026,6 +1027,7 @@ int vn_rdwr(int rw, vnode_t vp, void *dst, int length, off_t offset, int seg, in
     if (vp->failRead) return EIO;
     size_t available = offset >= (off_t)vp->size ? 0 : vp->size - (size_t)offset;
     size_t n = available < (size_t)length ? available : (size_t)length;
+    if (vp->transferLimit && n > vp->transferLimit) n = vp->transferLimit;
     if (n) memcpy(dst, vp->data + offset, n);
     *resid = length - (int)n;
     return 0;
@@ -1055,7 +1057,7 @@ static void loader_stream(const char *fixture)
     } else {
         for (unsigned i = 0; i < sizeof elf; ++i) elf[i] = (uint8_t)(i ^ (i >> 7));
     }
-    gVnode = {elf, sizeof elf, 0, 0, 0, false, false, false};
+    gVnode = {elf, sizeof elf, 2048, 0, 0, 0, false, false, false};
     unsigned streamCloses = 0;
     const PfFs fs = {
         &streamCloses,
