@@ -1,0 +1,421 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Thu, 10 Dec 2026 15:40:00 +0800
+Subject: [PATCH 1/1] k27 0145: an installed boot retries a guard reset (piano-boot-guard-retry) before it parks in fastboot
+
+The two installed-miss parks of 2026-12-10 (04:02 at T+64 s, 10:29 at about 54 s, both a stuck-CPU verdict; the hang
+itself is ledger row 2 and stays open) left the pads black in ABL fastboot until hands and a USB host came: every guard
+reset inside the undecided window left the restart reason bootloader (written at EARLY_BOOT), so one early hang always
+parked. k27 0145 gives an installed boot a bounded second chance, and nothing else changes:
+
+- piano-boot-guard-retry=N (default 2, at most 2: the pre-XNU 0x4A guard's MAX_FAILS, so the two boot-loop bounds
+  agree; 0: off, today's course). Only an installed boot retries: the discriminator is data-persist=2 (every
+  installed ESP macos entry carries it, every RAM image is 0), so a RAM image never retries and G1-G6 stand.
+- The count of consecutive guard resets is one PMIC SDAM byte, 0x7100[0x4B] (0057's reason is 0x48, the pre-XNU
+  guard's count 0x4A, 0097's halt trace 0x50..0x6F, the firmware 0x70/0x71): 0x00 clean, 0x50 | count ours,
+  anything else foreign and never written (the 0x4A discipline, without its flag bits: 0x54..0xff are foreign
+  here). Read and written under 0097's SPMI bus word with the same read-back; it survives the warm PSCI reset the
+  way the reason byte demonstrably does.
+- On a guard reset inside the undecided window (a stuck CPU, no milestone by SECS, and the hang-at test before it
+  stops the CPUs: no XNU code runs at the bite, so the reason and the count are decided while they can still be
+  written) with the count below N, one line goes out before anything is written, then the count advances and the
+  reason goes normal, so the next boot is macOS:
+    piano-boot-guard: reset 1 of 2, reason normal, next boot: macOS
+  From the (N+1)-th reset on the same line says bootloader / fastboot, and the park keeps its USB recoverability.
+  A foreign cell, a cell or a reason that cannot be written, and a restart that already began (0069's word: its own
+  reason must survive) all park, with their own lines.
+- The healthy decision clears the count (ours only): "retry count cleared (0x4b 0x52 -> 0x00)"; a foreign cell is
+  never written. machdep.piano_boot_guard gains "retry 2/1, resets 1" on an installed boot.
+- A whole-system hang, a watchdog bite with the reason still bootloader and a panic never come through the retry
+  (no XNU code runs at the bite): they park on the first occurrence, as before. The 0x49 OS-switch byte is never
+  touched, so a pending Android switch still boots Android; piano-reset-after (deferred) and
+  piano-reset-to=bootloader (the reason kept) keep their promises.
+- The decisions are piano_guard_policy.h = UniXNU-piano tooling/k27/piano-guard/piano_guard_policy.h (host-tested:
+  tooling/k27/test-piano-guard.sh compiles the retry cases with -Werror and the sanitizers, and 0063 + this patch
+  give that header byte for byte).
+
+Not run on a tablet. The gate (docs/boot-guard.md "The installed boot's retry") needs the sysctl
+machdep.piano_sdam_survey read that qualifies 0x4B as free on the up pad, then the ESP entry with
+piano-boot-guard=60 piano-boot-guard-retry=2 piano-boot-guard-test=hang-at=40 (reset 1 of 2 and reset 2 of 2 with
+next boot: macOS, the third reset parking), the clean boot that clears the count, and out/ram-guard-retry to show a
+RAM image never retries even with the argument.
+---
+ osfmk/arm64/machine_routines.c   | 178 ++++++++++++++++++++++++++++++-
+ osfmk/arm64/piano_guard_policy.h |  67 ++++++++++++
+ 2 files changed, 240 insertions(+), 5 deletions(-)
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1163,6 +1163,7 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ #define SPMI_CHNL       0x0C500000ULL
+ #define SDAM_PPID       0x071u
+ #define SDAM_REASON     0x48u
++#define SDAM_RETRY      0x4Bu    /* k27 0145: the boot guard's consecutive-reset count (0x00 clean, 0x50 | count; piano_guard_policy.h) */
+ 
+ static bool
+ piano_spmi_wait(volatile uint32_t *status)
+@@ -1383,6 +1384,44 @@ piano_set_restart_reason(uint8_t reason, const char *who)
+ 	return ok ? 0 : -7;
+ }
+ 
++/*
++ * k27 0145: the boot guard's retry count cell (SDAM_RETRY, 0x7100[0x4B]; 0057's reason is 0x48, the pre-XNU anti-bootloop
++ * guard's count is 0x4A, the 0097 halt trace owns 0x50..0x6F and the firmware 0x70/0x71): 0x00 clean, 0x50 | count ours,
++ * anything else foreign and never written (piano_guard_retry_count, piano_guard_policy.h). Read and written under the same
++ * SPMI bus word and with the same read-back as every other halt-record byte (0097). -5: the bus word could not be taken;
++ * -7: the byte did not read or the write's read-back said otherwise.
++ */
++static int
++piano_guard_retry_read(uint8_t *byte)
++{
++	if (!halt_chnl) {
++		int err = piano_map_sdam();
++		if (err) return err;
++	}
++	boolean_t irq;
++	if (!halt_bus_take(&irq)) return -5;
++	bool ok = halt_read(SDAM_RETRY, byte);
++	halt_bus_give(irq);
++	return ok ? 0 : -7;
++}
++
++/* Stores BYTE into the count cell, but only over a cell that reads ours: a byte that turned foreign between the decision and
++ * this write is left as it is (0: written, the write read itself back). */
++static int
++piano_guard_retry_store(uint8_t byte)
++{
++	if (!halt_chnl) {
++		int err = piano_map_sdam();
++		if (err) return err;
++	}
++	boolean_t irq;
++	if (!halt_bus_take(&irq)) return -5;
++	uint8_t old = 0;
++	bool ok = halt_read(SDAM_RETRY, &old) && piano_guard_retry_count(old) >= 0 && halt_write(SDAM_RETRY, byte);
++	halt_bus_give(irq);
++	return ok ? 0 : -7;
++}
++
+ 
+ static void
+ piano_reset_init(void)
+@@ -1423,7 +1462,11 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_init);
+  *     without it: the guard runs and keeps the reason at bootloader when healthy;
+  *   - tests: piano-boot-guard-ping=0 arms and never pings (the bite about 32 s later must land in ABL fastboot);
+  *     piano-boot-guard-test=hang-at=N masks interrupts on every CPU at N s of uptime (before SECS: ABL fastboot; after: the
+- *     installed system).
++ *     installed system);
++ *   - k27 0145: an installed boot (data-persist=2) retries its guard resets (piano-boot-guard-retry, default 2) by writing the
++ *     reason normal before the reset, bounded by the consecutive-reset count in SDAM 0x4B (cleared at the healthy decision);
++ *     from the (N+1)-th reset on, and always on a RAM image, the park in ABL fastboot stands (piano_guard_retry_reset below,
++ *     UniXNU-piano docs/boot-guard.md "The installed boot's retry").
+  * The decisions are piano_guard_policy.h (UniXNU-piano tooling/k27/piano-guard, host-tested); machdep.piano_boot_guard shows the
+  * state. While 0062's suspend freezes the thread calls, its loop pings the watchdog.
+  */
+@@ -1444,6 +1487,9 @@ static uint8_t piano_guard_quiet[MAX_CPUS];
+ static bool piano_guard_poked[MAX_CPUS];
+ static thread_call_t piano_guard_call, piano_guard_test_call;
+ static uint32_t piano_guard_spin_sync;
++static uint32_t piano_guard_retry_n;          /* k27 0145: piano-boot-guard-retry, 0 off (a RAM image never retries) */
++static int piano_guard_retry_prev;            /* the count cell at EARLY_BOOT, -1 foreign or unreadable; after this boot's write, what it wrote */
++static bool piano_guard_retry_installed;      /* data-persist = 2 (the installed ESP entries carry it; every RAM image is 0) */
+ 
+ static uint64_t
+ piano_guard_uptime_ns(void)
+@@ -1696,7 +1742,9 @@ piano_boot_guard_format(char *buf, size_t len)
+ 		.reason_err = piano_guard_reason_err, .keep_reason = piano_guard_keep_reason, .wdt_on = piano_watchdog_enabled(),
+ 		.holders = piano_watchdog_holders(), .pinging = piano_guard_ping && !piano_guard_silent, .pings = piano_guard_pings,
+ 		.max_gap_ms = piano_guard_max_gap_ns / NSEC_PER_MSEC, .cpu_check = piano_guard_cpus, .stuck_cpu = piano_guard_stuck,
+-		.hang_at = piano_guard_hang_at,
++		.hang_at = piano_guard_hang_at, .retry_n = piano_guard_retry_n,
++		.retry_prev = piano_guard_retry_prev > 0 ? (uint32_t)piano_guard_retry_prev : 0,
++		.retry_installed = piano_guard_retry_installed,
+ 	};
+ 	if (v.milestone_ms == 0 && os_atomic_load(&piano_guard_milestone_ns, relaxed) != 0) {
+ 		v.milestone_ms = 1;
+@@ -1947,6 +1995,94 @@ piano_guard_check_cpus(void)
+ 	return stuck;
+ }
+ 
++/*
++ * k27 0145: what a guard reset does with the restart reason, decided, logged and written before the PSCI reset (and before the
++ * hang test stops the CPUs: the bite then lands where this decided). An installed boot (data-persist=2) with a budget
++ * (piano-boot-guard-retry, default 2; 0: off) writes the reason normal while the count of consecutive guard resets (SDAM_RETRY)
++ * is below N: the next boot is macOS, not ABL fastboot, so one early hang does not leave the owner with a black tablet. From
++ * the (N+1)-th reset on, and on a foreign count cell, a cell or reason that cannot be written, a restart that already began
++ * (0069's word: its own reason must survive) and every RAM image: the reason stays bootloader, so the park in ABL fastboot
++ * keeps its USB recoverability. Every path prints its line before anything is written. A whole-system hang, a watchdog bite
++ * with the reason still bootloader and a panic never come through here: they park on the first occurrence, as before.
++ */
++static void
++piano_guard_retry_reset(void)
++{
++	if (!piano_guard_retry_installed || piano_guard_retry_n == 0) {
++		return;   /* a RAM image, piano-boot-guard-retry=0: today's course, no line, no write */
++	}
++	uint8_t prev = 0;
++	const int rd = piano_guard_retry_read(&prev);
++	const int next = rd == 0 ? piano_guard_retry_next(prev, true, piano_guard_keep_reason, piano_guard_retry_n) :
++	    PIANO_GUARD_RETRY_FOREIGN;
++	if (next == PIANO_GUARD_RETRY_FOREIGN) {
++		printf("piano-boot-guard: retry count cell foreign (0x4b 0x%02x): no retry, next boot: fastboot\n", rd == 0 ? prev : 0xff);
++		return;
++	}
++	const unsigned count = (unsigned)(piano_guard_retry_count(prev) + 1);
++	char line[96];
++	if (next == PIANO_GUARD_RETRY_PARK) {
++		(void)piano_guard_retry_format(line, sizeof(line), count, piano_guard_retry_n, false);
++		printf("piano-boot-guard: %s\n", line);
++		return;
++	}
++	if (!piano_restart_guard_enter(&piano_restart_word)) {
++		printf("piano-boot-guard: reset %u of %u: a restart began (%s): the reason is left as it is, next boot: fastboot\n",
++		    count, piano_guard_retry_n, piano_restart_who);
++		return;
++	}
++	(void)piano_guard_retry_format(line, sizeof(line), count, piano_guard_retry_n, true);
++	printf("piano-boot-guard: %s\n", line);
++	int err = piano_guard_retry_store(piano_guard_retry_encode(count));
++	if (err != 0) {
++		printf("piano-boot-guard: reset %u of %u: the count write failed (%d): parking, next boot: fastboot\n", count,
++		    piano_guard_retry_n, err);
++		piano_restart_guard_leave(&piano_restart_word);
++		return;   /* the reason stays bootloader: this reset parks */
++	}
++	piano_guard_retry_prev = (int)count;
++	err = piano_set_restart_reason(0, "piano-boot-guard");
++	if (err == 0) {
++		piano_guard_reason = 0;
++	} else {
++		printf("piano-boot-guard: reset %u of %u: the restart reason write failed (%d): parking, next boot: fastboot\n",
++		    count, piano_guard_retry_n, err);
++	}
++	piano_restart_guard_leave(&piano_restart_word);
++}
++
++/* The boot reached its milestone: the consecutive-guard-reset count goes back to 0x00 (a foreign cell is never written; the
++ * reset-time line names it), so the next failure finds the full budget again. */
++static void
++piano_guard_retry_clear(void)
++{
++	if (!piano_guard_retry_installed || piano_guard_retry_n == 0) {
++		return;
++	}
++	uint8_t prev = 0;
++	const int rd = piano_guard_retry_read(&prev);
++	if (rd != 0) {
++		piano_guard_retry_prev = -1;
++		printf("piano-boot-guard: the retry count cell does not read (%d): left as it is\n", rd);
++		return;
++	}
++	if (piano_guard_retry_count(prev) < 0) {
++		piano_guard_retry_prev = -1;
++		return;   /* foreign: never written */
++	}
++	if (prev == 0x00) {
++		piano_guard_retry_prev = 0;
++		return;
++	}
++	const int err = piano_guard_retry_store(0x00);
++	if (err != 0) {
++		printf("piano-boot-guard: the retry count clear failed (%d): the next guard reset counts on\n", err);
++		return;
++	}
++	piano_guard_retry_prev = 0;
++	printf("piano-boot-guard: retry count cleared (0x4b 0x%02x -> 0x00)\n", prev);
++}
++
+ static void
+ piano_guard_healthy(uint64_t now)
+ {
+@@ -1970,6 +2106,7 @@ piano_guard_healthy(uint64_t now)
+ 			    piano_guard_secs, err, piano_guard_reason_name(piano_guard_reason));
+ 		}
+ 	}
++	piano_guard_retry_clear();   /* k27 0145: a healthy installed boot hands the next failure the full budget again */
+ 	piano_guard_log();
+ }
+ 
+@@ -1977,7 +2114,6 @@ static void
+ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+ {
+ 	const uint64_t now = piano_guard_uptime_ns(), deadline = (uint64_t)piano_guard_secs * NSEC_PER_SEC;
+-	const char *into = piano_guard_reason == 2 ? "ABL fastboot" : "the installed system";
+ 	if (piano_guard_last_ns != 0 && now - piano_guard_last_ns > piano_guard_max_gap_ns) {
+ 		piano_guard_max_gap_ns = now - piano_guard_last_ns;
+ 	}
+@@ -1988,8 +2124,10 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 			piano_reset_reason_record(PRR_GUARD, "CPU failed boot-guard interrupt liveness check");
+ 			piano_guard_stuck = stuck;
+ 			piano_guard_silent = true;
++			piano_guard_retry_reset();   /* k27 0145: the reason for this reset is decided before the verdict names where it lands */
+ 			printf("piano-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
+-			    "into %s\n", stuck, PIANO_GUARD_QUIET_TICKS, into);
++			    "into %s\n", stuck, PIANO_GUARD_QUIET_TICKS,
++			    piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
+ 			piano_guard_dump(stuck, now / NSEC_PER_MSEC);   /* k27 0141: what every CPU was doing, before the reset */
+ 			delay(200000);
+ 			piano_psci_reset(PR_GUARD_CPU);
+@@ -2010,8 +2148,9 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		piano_guard_decided_ns = now;
+ 		piano_guard_state = PIANO_GUARD_FAILED;
+ 		piano_guard_silent = true;
++		piano_guard_retry_reset();   /* k27 0145: the reason for this reset is decided before the verdict names where it lands */
+ 		printf("piano-boot-guard: not healthy after %u s (no exec of %s yet): PSCI reset into %s\n", piano_guard_secs,
+-		    piano_guard_exec_name, into);
++		    piano_guard_exec_name, piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
+ 		piano_guard_log();
+ 		delay(200000);
+ 		piano_psci_reset(PR_GUARD_EXEC);
+@@ -2052,6 +2191,7 @@ piano_guard_hang(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 	if (!piano_halt_claim(PH_EMERGENCY)) return;
+ 	piano_reset_reason_record(PRR_WATCHDOG, "boot-guard test: all CPUs stop; pings stopped");
+ 	piano_guard_silent = true;
++	piano_guard_retry_reset();   /* k27 0145: the bite cannot write anything: the reason and the count are decided here, before the CPUs stop */
+ 	printf("piano-boot-guard: test: every CPU stops now with interrupts masked (piano-boot-guard-test=hang-at=%u): the watchdog "
+ 	    "resets into %s within 32 s\n", piano_guard_hang_at, piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
+ 	delay(300000);
+@@ -2064,6 +2204,7 @@ static void
+ piano_boot_guard_init(void)
+ {
+ 	uint32_t secs = 0, ping = 1, cpus = 1, reset_after = 0;
++	uint32_t retry = PIANO_GUARD_RETRY_DEFAULT, data_persist = 0;
+ 	if (!PE_parse_boot_argn("piano-boot-guard", &secs, sizeof(secs)) || secs == 0) {
+ 		return;
+ 	}
+@@ -2092,6 +2233,17 @@ piano_boot_guard_init(void)
+ 	}
+ 	char to[16] = "";
+ 	piano_guard_keep_reason = PE_parse_boot_arg_str("piano-reset-to", to, (int)sizeof(to)) && strcmp(to, "bootloader") == 0;
++	/* k27 0145: an installed boot retries a guard reset before it parks. The budget is piano-boot-guard-retry (default 2, at
++	 * most the pre-XNU 0x4A guard's MAX_FAILS so the two boot-loop bounds agree; 0: off, today's course), and only a
++	 * persistent boot retries: the installed ESP's macos entries carry data-persist=2, every RAM image data-persist=0. */
++	PE_parse_boot_argn("piano-boot-guard-retry", &retry, sizeof(retry));
++	if (retry > PIANO_GUARD_RETRY_DEFAULT) {
++		printf("piano-boot-guard: piano-boot-guard-retry=%u is above %u: the budget is %u (the pre-XNU guard's MAX_FAILS)\n",
++		    retry, PIANO_GUARD_RETRY_DEFAULT, PIANO_GUARD_RETRY_DEFAULT);
++	}
++	piano_guard_retry_n = piano_guard_retry_budget(retry);
++	PE_parse_boot_argn("data-persist", &data_persist, sizeof(data_persist));
++	piano_guard_retry_installed = data_persist == 2;
+ 	char test[32] = "";
+ 	if (PE_parse_boot_arg_str("piano-boot-guard-test", test, (int)sizeof(test)) &&
+ 	    piano_guard_parse_test(test, &piano_guard_hang_at) != 0) {
+@@ -2104,6 +2256,22 @@ piano_boot_guard_init(void)
+ 	} else {
+ 		printf("piano-boot-guard: the restart reason write failed (%d): a hang in the boot restarts the installed system\n", err);
+ 	}
++	if (piano_guard_retry_installed && piano_guard_retry_n != 0) {
++		/* k27 0145: the previous consecutive guard resets, read once here for the line; the reset itself reads the cell again. */
++		uint8_t prev = 0;
++		const int rd = piano_guard_retry_read(&prev);
++		if (rd != 0) {
++			piano_guard_retry_prev = -1;
++			printf("piano-boot-guard: the retry count cell does not read (%d): no retry, next boot: fastboot\n", rd);
++		} else if (piano_guard_retry_count(prev) < 0) {
++			piano_guard_retry_prev = -1;
++			printf("piano-boot-guard: retry count cell foreign (0x4b 0x%02x): no retry, next boot: fastboot\n", prev);
++		} else {
++			piano_guard_retry_prev = piano_guard_retry_count(prev);
++			printf("piano-boot-guard: retry %u (installed boot, data-persist=2); previous guard resets %u (SDAM 0x4b 0x%02x)\n",
++			    piano_guard_retry_n, piano_guard_retry_prev, prev);
++		}
++	}
+ 	const bool wdt = piano_watchdog_hold(PIANO_WDT_GUARD);
+ 	piano_guard_call = thread_call_allocate_with_options(piano_guard_tick, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
+ 	    THREAD_CALL_OPTIONS_ONCE);
+diff --git a/osfmk/arm64/piano_guard_policy.h b/osfmk/arm64/piano_guard_policy.h
+--- a/osfmk/arm64/piano_guard_policy.h
++++ b/osfmk/arm64/piano_guard_policy.h
+@@ -135,6 +135,67 @@ piano_guard_reason_name(int reason)
+ 	return reason == 0 ? "normal" : reason == 2 ? "bootloader" : "not written";
+ }
+ 
++/*
++ * k27 0145: piano-boot-guard-retry, an installed boot's bounded second chance (UniXNU-piano docs/boot-guard.md "The installed
++ * boot's retry"). The count of consecutive guard resets is one byte of the PMIC SDAM next to 0057's reason (0x7100[0x4B], the
++ * same PPID): 0x00 clean, 0x50 | count ours, anything else foreign and never written -- the 0x4A pre-XNU guard's discipline
++ * (bootguard_sdam.h), without its flag bits: 0x4B is a pure count, so 0x54..0xff are foreign here. A foreign or unreadable cell,
++ * a RAM image (data-persist != 2), piano-reset-to=bootloader and a budget of 0 all mean park: today's course, never a retry
++ * forever.
++ */
++#define PIANO_GUARD_RETRY_DEFAULT   2u  /* an installed boot retries twice; the pre-XNU 0x4A guard's MAX_FAILS (2) bounds the loop too */
++#define PIANO_GUARD_RETRY_MAX_COUNT 3u  /* the count's two bits: 0x50 | count, count 0..3 */
++
++/* The consecutive-guard-resets count in BYTE (SDAM 0x4B): -1 foreign, 0..3 ours (0x00 and 0x50..0x53). */
++static inline int
++piano_guard_retry_count(uint8_t byte)
++{
++	return byte == 0x00u || (byte & 0xfcu) == 0x50u ? (int)(byte & 0x03u) : -1;
++}
++
++/* The cell for COUNT (0..3): 0x00 clean, else 0x50 | count. */
++static inline uint8_t
++piano_guard_retry_encode(unsigned count)
++{
++	return count == 0 ? 0x00u : (uint8_t)(0x50u | (count & 0x03u));
++}
++
++/* The budget the argument gives: above 2 it is clamped to the pre-XNU 0x4A guard's MAX_FAILS, so the two bounds agree. */
++static inline uint32_t
++piano_guard_retry_budget(uint32_t n)
++{
++	return n > PIANO_GUARD_RETRY_DEFAULT ? PIANO_GUARD_RETRY_DEFAULT : n;
++}
++
++#define PIANO_GUARD_RETRY_PARK    0   /* the reason stays bootloader: ABL fastboot (N = 0, a RAM image, the budget spent) */
++#define PIANO_GUARD_RETRY_RETRY   1   /* the count advances and the reason goes normal: the next boot is macOS */
++#define PIANO_GUARD_RETRY_FOREIGN 2   /* the count cell is not ours: it is never written, no retry */
++
++/* What a guard reset does with the restart reason on a boot with the budget N, INSTALLED (data-persist = 2) and KEEP_REASON
++ * (piano-reset-to=bootloader): RETRY while PREV_BYTE decodes to a count below N, else PARK; FOREIGN is never written. */
++static inline int
++piano_guard_retry_next(uint8_t prev_byte, bool installed, bool keep_reason, uint32_t n)
++{
++	if (!installed || keep_reason || n == 0) {
++		return PIANO_GUARD_RETRY_PARK;
++	}
++	int prev = piano_guard_retry_count(prev_byte);
++	if (prev < 0) {
++		return PIANO_GUARD_RETRY_FOREIGN;
++	}
++	return (unsigned)prev < n && (unsigned)prev < PIANO_GUARD_RETRY_MAX_COUNT ? PIANO_GUARD_RETRY_RETRY :
++	    PIANO_GUARD_RETRY_PARK;
++}
++
++/* The line a guard reset prints before anything is written (COUNT is the reset being made, the previous count plus one):
++ * "reset 1 of 2, reason normal, next boot: macOS" (RETRY), or the same with bootloader / fastboot (the budget spent). */
++static inline int
++piano_guard_retry_format(char *buf, size_t len, unsigned count, unsigned n, bool retry)
++{
++	return snprintf(buf, len, "reset %u of %u, reason %s, next boot: %s", count, n,
++	    retry ? "normal" : "bootloader", retry ? "macOS" : "fastboot");
++}
++
+ /* What machdep.piano_boot_guard shows. Times are uptimes in ms (decided 0: not yet; milestone 0: not seen). */
+ struct piano_guard_view {
+ 	int         state;              /* PIANO_GUARD_* */
+@@ -152,6 +213,9 @@ struct piano_guard_view {
+ 	bool        cpu_check;          /* piano-boot-guard-cpus (default 1): every CPU must keep taking interrupts */
+ 	int         stuck_cpu;          /* the CPU found stuck, -1 none */
+ 	uint32_t    hang_at;            /* piano-boot-guard-test=hang-at, 0 none */
++	uint32_t    retry_n;            /* k27 0145: piano-boot-guard-retry, 0 off */
++	uint32_t    retry_prev;         /* the consecutive guard resets the count cell held (at EARLY_BOOT, or after this boot's write) */
++	bool        retry_installed;    /* data-persist = 2: the boot retries its guard resets (a RAM image never does) */
+ };
+ 
+ /* One line, NUL-terminated; the length without the NUL (at most LEN - 1). */
+@@ -223,6 +287,9 @@ piano_guard_format(char *buf, size_t len, const struct piano_guard_view *v)
+ 		if (v->hang_at != 0) {
+ 			PIANO_GUARD_PUT("; test: every CPU stops at %u s", v->hang_at);
+ 		}
++		if (v->retry_installed && v->retry_n != 0) {
++			PIANO_GUARD_PUT("; retry %u/%u, resets %u", v->retry_n, v->retry_prev, v->retry_prev);
++		}
+ 		PIANO_GUARD_PUT("\n");
+ 		break;
+ 	}
+-- 
+2.54.0 (Apple Git-157)
+
