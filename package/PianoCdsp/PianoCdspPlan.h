@@ -9,7 +9,7 @@
 //     through the AOSS QMP, wdog GIC SPI 578 (we poll instead, as the ADSP driver does);
 //   - carve-outs cdsp@9d200000 + 25 MiB and q6-cdsp-dtb@9eb00000 + 512 KiB (the first is the one the NPU lane's S0 freed;
 //     PianoDspMemory.h no longer puts anything inside it);
-//   - smp2p-cdsp: SMEM items 94 (out, our "master-kernel") and 432 (in, the DSP's "slave-kernel"), remote pid 5; the
+//   - smp2p-cdsp: SMEM items 94 (in, the DSP's "slave-kernel") and 432 (out, our "master-kernel"), remote pid 5; the
 //     slave's bits are fatal 0, ready 1, handover 2, stop-ack 3, shutdown-ack 7; our stop is master-kernel bit 0;
 //   - glink edge "cdsp": IPCC client 6 (IPCC_CLIENT_CDSP), signals GLINK_QMP 0 and SMP2P 2; SMEM items 478 (descriptor,
 //     32 bytes), 479 (our FIFO, 16 KiB), 480 (the DSP's FIFO) - the native-GLINK item ids every edge uses, allocated in
@@ -34,8 +34,8 @@ extern "C" {
 #define PIANO_CDSP_DTB_MEM 0x9eb00000ull  /* q6-cdsp-dtb@9eb00000, 512 KiB */
 #define PIANO_CDSP_DTB_MEM_BYTES 0x80000ull
 #define PIANO_CDSP_REMOTE_PID 5u      /* SMEM host id 5 */
-#define PIANO_CDSP_SMP2P_OUT 94u      /* smp2p-cdsp out item, our "master-kernel" */
-#define PIANO_CDSP_SMP2P_IN 432u      /* smp2p-cdsp in item, the DSP's "slave-kernel" */
+#define PIANO_CDSP_SMP2P_OUT 432u     /* smp2p-cdsp out item, our "master-kernel" */
+#define PIANO_CDSP_SMP2P_IN 94u       /* smp2p-cdsp in item, the DSP's "slave-kernel" */
 #define PIANO_CDSP_GLINK_DESC 478u    /* SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR */
 #define PIANO_CDSP_GLINK_TX 479u      /* SMEM_GLINK_NATIVE_XPRT_FIFO_0 (ours) */
 #define PIANO_CDSP_GLINK_RX 480u      /* SMEM_GLINK_NATIVE_XPRT_FIFO_1 (the DSP's) */
@@ -44,13 +44,13 @@ extern "C" {
 #define PIANO_CDSP_CRASH_ITEM 601u    /* crash_reason_smem (global partition) */
 #define PIANO_CDSP_LOAD_STATE_NAME "cdsp"
 
-/* slave-kernel (the DSP's item 432) bits */
+/* slave-kernel (the DSP's item 94) bits */
 #define PIANO_CDSP_SLAVE_FATAL (1u << 0)
 #define PIANO_CDSP_SLAVE_READY (1u << 1)
 #define PIANO_CDSP_SLAVE_HANDOVER (1u << 2)
 #define PIANO_CDSP_SLAVE_STOP_ACK (1u << 3)
 #define PIANO_CDSP_SLAVE_SHUTDOWN_ACK (1u << 7)
-/* master-kernel (our item 94) bits */
+/* master-kernel (our item 432) bits */
 #define PIANO_CDSP_MASTER_STOP (1u << 0)
 
 /* sm8750.c bcm_co0 uses enable_mask BIT(0) in the Y field. */

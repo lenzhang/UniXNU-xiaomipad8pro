@@ -3,13 +3,16 @@
 // PianoCdsp's plan host tests (the NPU lane's S2): the boot-argument gate (nothing without piano-cdsp=1), the step
 // table under the knobs, the two PAS images' order and their exact SCM words, MXC vote sharing and the NSP
 // and nsp_noc BCM "CO0" votes, the GLINK edge "cdsp"'s descriptor wiring and its
-// version handshake against a model DSP, and the stop handshake's SMP2P bits. PianoCdspPlan.c plus the shared protocol
+// version handshake against a model DSP, and the SMP2P item ownership, ready and stop handshakes.
+// PianoCdspPlan.c plus the shared protocol
 // code it drives in the kernel (QcomRpmh.c, QcomGlink.c, QcomSmp2p.c from package/PianoPower).
 #include "../PianoCdspPlan.h"
 #include "QcomRpmh.h"
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
 #include <PianoMmVotes.h>
+#include <array>
+#include <map>
 #include <stdio.h>
 #include <string.h>
 
@@ -320,8 +323,8 @@ static void glink_edge(void)
     CHECK(strstr(g.unknown_names, name) != nullptr || g.late_opens == 1);
 }
 
-// The stop handshake's bits over a real SMP2P item pair: we set master-kernel stop, the model DSP answers stop-ack.
-static void stop_bits(void)
+// Publish and discover the SMP2P items by ID in the modeled APPS/CDSP SMEM partition.
+static void smp2p_handshake(void)
 {
     CHECK_EQ(PIANO_CDSP_STOP_SET, PIANO_CDSP_MASTER_STOP);
     CHECK_EQ(PIANO_CDSP_MASTER_STOP, 1u << 0);
@@ -331,44 +334,61 @@ static void stop_bits(void)
     CHECK_EQ(PIANO_CDSP_SLAVE_READY, 1u << 1);
     CHECK_EQ(PIANO_CDSP_SLAVE_HANDOVER, 1u << 2);
     CHECK_EQ(PIANO_CDSP_SLAVE_SHUTDOWN_ACK, 1u << 7);
-    // The item pair the CDSP edge uses (smp2p-cdsp in sm8750.dtsi: 94 out, 432 in, remote pid 5).
-    CHECK_EQ(PIANO_CDSP_SMP2P_OUT, 94);
-    CHECK_EQ(PIANO_CDSP_SMP2P_IN, 432);
+    // Firmware computes each item as table[source] + destination, independently of the APPS plan.
+    constexpr unsigned dsp_rx = 427 + 5;
+    constexpr unsigned dsp_tx = 94 + 0;
+    CHECK_EQ(PIANO_CDSP_SMP2P_OUT, dsp_rx);
+    CHECK_EQ(PIANO_CDSP_SMP2P_IN, dsp_tx);
     CHECK_EQ(PIANO_CDSP_REMOTE_PID, 5);
     CHECK_EQ(PIANO_CDSP_IPCC_CLIENT, 6);
     CHECK_EQ(PIANO_CDSP_PAS, 18);
     CHECK_EQ(PIANO_CDSP_PAS_DTB, 0x25);
     CHECK_EQ(PIANO_CDSP_CRASH_ITEM, 601);
 
-    static volatile uint32_t out[QCOM_SMP2P_ITEM_BYTES / 4], in[QCOM_SMP2P_ITEM_BYTES / 4];
-    memset((void *)out, 0, sizeof out);
-    memset((void *)in, 0, sizeof in);
+    std::map<unsigned, std::array<uint32_t, QCOM_SMP2P_ITEM_BYTES / 4>> smem;
+    auto lookup = [&smem](unsigned id) -> volatile uint32_t * {
+        const auto item = smem.find(id);
+        return item == smem.end() ? nullptr : item->second.data();
+    };
     QcomSmp2p mine = {}, theirs = {};
-    qcom_smp2p_init_out(&mine, out, 0, PIANO_CDSP_REMOTE_PID);
+    qcom_smp2p_init_out(&mine, smem[PIANO_CDSP_SMP2P_OUT].data(), 0, PIANO_CDSP_REMOTE_PID);
     const int entry = qcom_smp2p_add_entry(&mine, "master-kernel");
     CHECK(entry >= 0);
-    qcom_smp2p_init_out(&theirs, in, PIANO_CDSP_REMOTE_PID, 0);
+    const int master_header = qcom_smp2p_check_in(lookup(dsp_rx), 5, 0);
+    CHECK_EQ(master_header, 0);
+    CHECK(lookup(dsp_tx) == nullptr);
+    if (master_header || entry < 0) return;
+
+    qcom_smp2p_init_out(&theirs, smem[dsp_tx].data(), 5, 0);
     const int slave_entry = qcom_smp2p_add_entry(&theirs, "slave-kernel");
     CHECK(slave_entry >= 0);
-    // The DSP's side reads our item the way the kernel shell does (check_in + find_in).
-    theirs.in = out;
-    CHECK(!qcom_smp2p_check_in(out, PIANO_CDSP_REMOTE_PID, 0));
+    theirs.in = lookup(dsp_rx);
     const int seen = qcom_smp2p_find_in(&theirs, "master-kernel");
     CHECK(seen >= 0);
-    // We set the stop bit; the DSP's view of master-kernel moves.
-    CHECK(qcom_smp2p_update(&mine, entry, PIANO_CDSP_STOP_SET, PIANO_CDSP_STOP_SET) == 1);
-    CHECK_EQ(qcom_smp2p_in_value(&theirs, seen), PIANO_CDSP_STOP_SET);
-    // The DSP raises stop-ack in its own item; our service() reports the bit (and rings it back for the feature word).
-    mine.in = in;
-    CHECK(!qcom_smp2p_check_in(in, 0, PIANO_CDSP_REMOTE_PID));
-    const int seen_slave = qcom_smp2p_find_in(&mine, "slave-kernel");
-    CHECK(seen_slave >= 0);
+    mine.in = lookup(PIANO_CDSP_SMP2P_IN);
+    const int slave_header = qcom_smp2p_check_in(mine.in, 0, PIANO_CDSP_REMOTE_PID);
+    CHECK_EQ(slave_header, 0);
+    if (slave_header || seen < 0 || slave_entry < 0) return;
+    CHECK_EQ(qcom_smp2p_in_value(&theirs, seen), 0);
+
     uint32_t value = 0, changed = 0;
     (void)qcom_smp2p_service(&mine, "slave-kernel", &value, &changed);
-    uint32_t *bits = (uint32_t *)(void *)(in + 9 + slave_entry * 5);  // the entry's value word (5 words per entry, the 5th)
-    *bits = PIANO_CDSP_STOP_WAIT;
-    CHECK(qcom_smp2p_service(&mine, "slave-kernel", &value, &changed) >= 0);
-    CHECK((value & PIANO_CDSP_STOP_WAIT) && (changed & PIANO_CDSP_STOP_WAIT));
+    CHECK_EQ(value, 0);
+    CHECK_EQ(changed, 0);
+    CHECK_EQ(qcom_smp2p_update(&theirs, slave_entry, 1u << 1, 1u << 1), 1);
+    (void)qcom_smp2p_service(&mine, "slave-kernel", &value, &changed);
+    CHECK_EQ(changed & value, PIANO_CDSP_SLAVE_READY);
+    (void)qcom_smp2p_service(&mine, "slave-kernel", &value, &changed);
+    CHECK_EQ(value, PIANO_CDSP_SLAVE_READY);
+    CHECK_EQ(changed, 0);
+
+    // We set the stop bit; the DSP's view of master-kernel moves.
+    CHECK(qcom_smp2p_update(&mine, entry, PIANO_CDSP_STOP_SET, PIANO_CDSP_STOP_SET) == 1);
+    CHECK_EQ(qcom_smp2p_in_value(&theirs, seen), 1u << 0);
+    // The DSP raises stop-ack without clearing ready.
+    CHECK_EQ(qcom_smp2p_update(&theirs, slave_entry, 1u << 3, 1u << 3), 1);
+    (void)qcom_smp2p_service(&mine, "slave-kernel", &value, &changed);
+    CHECK_EQ(changed & value, PIANO_CDSP_STOP_WAIT);
     // The stop is taken back after the shutdowns (the item returns to its cleared state).
     CHECK(qcom_smp2p_update(&mine, entry, PIANO_CDSP_STOP_SET, 0) == 1);
     CHECK_EQ(qcom_smp2p_in_value(&theirs, seen), 0);
@@ -381,7 +401,7 @@ int main()
     global_sync();
     votes();
     glink_edge();
-    stop_bits();
+    smp2p_handshake();
     printf("PianoCdsp plan host tests: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

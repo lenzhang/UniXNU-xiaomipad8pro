@@ -11,8 +11,8 @@
 // data in PianoCdspPlan.h and pinned by its host tests): remoteproc@32300000, PAS 18 (cdsp.mdt) and 0x25
 // (cdsp_dtb.mdt) from modem_a image/ in place (modem:cdsp, modem:cdsp_dtb through PianoAdspFirmware's reader), the
 // carve-outs cdsp@9d200000 + 25 MiB (the one the NPU lane's S0 freed: PianoDspMemory.h no longer puts anything inside
-// it) and q6-cdsp-dtb@9eb00000 + 512 KiB, SMEM 0x81d00000 + 0x200000 (TCSR mutex 3), smp2p-cdsp items 94 (out,
-// "master-kernel", bit 0 stop) and 432 (in, "slave-kernel": fatal 0, ready 1, handover 2, stop-ack 3, shutdown-ack 7),
+// it) and q6-cdsp-dtb@9eb00000 + 512 KiB, SMEM 0x81d00000 + 0x200000 (TCSR mutex 3), smp2p-cdsp items 432 (out,
+// "master-kernel", bit 0 stop) and 94 (in, "slave-kernel": fatal 0, ready 1, handover 2, stop-ack 3, shutdown-ack 7),
 // remote pid 5, crash reason SMEM item 601 (global), IPCC mailbox@406000 client 6 (IPCC_CLIENT_CDSP) with signal 0
 // GLINK and 2 SMP2P, AOP client 0 signal 0, AOSS message RAM 0xc300000 + 0x400 with the load_state "cdsp", apps RSC
 // drv-2 at 0x16520000 (tcs-offset 0xd00), cmd-db 0x81c60000 + 0x20000; proxy power domains cx/mxc/nsp (each the
@@ -935,7 +935,7 @@ bool bringUp() {
     }
 
     // Our SMP2P item, before the DSP starts (it looks for it at boot).
-    if (!begin(PIANO_CDSP_SMP2P, "SMEM item 94 under TCSR mutex 3 (0x1f43000)")) {release(gDtbImage); release(gDspImage); return false;}
+    if (!begin(PIANO_CDSP_SMP2P, "SMEM item 432 (master-kernel outbound) under TCSR mutex 3 (0x1f43000)")) {release(gDtbImage); release(gDspImage); return false;}
     if ((rc = allocItem(kItemOut, QCOM_SMP2P_ITEM_BYTES))) {fail(PIANO_CDSP_SMP2P, rc); release(gDtbImage); release(gDspImage); return false;}
     uint32_t outBytes = 0;
     volatile uint8_t *out = item(kItemOut, &outBytes);
@@ -991,7 +991,7 @@ bool bringUp() {
 
     if (!startImage(gDtbImage, images[0], PIANO_CDSP_DTB_META) ||
         !startImage(gDspImage, images[1], PIANO_CDSP_DSP_META)) return false;
-    if (!begin(PIANO_CDSP_READY, "SMP2P slave-kernel ready (bit 1) or fatal (bit 0), at most 5 s")) {release(gDtbImage); release(gDspImage); return false;}
+    if (!begin(PIANO_CDSP_READY, "SMP2P item 94 slave-kernel ready (bit 1) or fatal (bit 0), at most 5 s")) {release(gDtbImage); release(gDspImage); return false;}
     const uint64_t began = mach_absolute_time();
     const bool ready = waitUntil(5000, [] {return (gSmp2pEvents & (kReady | kFatal)) != 0;});
     uint64_t ns = 0;
