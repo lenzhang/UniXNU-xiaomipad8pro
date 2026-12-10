@@ -24,6 +24,7 @@ import re
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 from uuid import UUID
@@ -233,15 +234,23 @@ def boot_args_module():
     return module
 
 
-def check_entries(config, macos, adt, ramdisk, info, kc_name, windowed_root=False):
+def check_entries(config, macos, adt, ramdisk, info, kc_name, windowed_root=False, require_auto_boot=False):
     spec = importlib.util.spec_from_file_location('persist_common', ROOT / 'tooling/persist/common.py')
     common = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(common)
-    entries = common.toml_loads(config).get('entry', [])
+    menu = common.toml_loads(config)
+    entries = menu.get('entry', [])
     if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
         raise ValueError('expected boot menu entry tables')
     xnu = [entry for entry in entries if entry.get('type') == 'xnu']
     check(bool(xnu) == macos, 'XNU boot entries match the presence of a macOS payload')
+    if macos and require_auto_boot:
+        boot = obj(menu.get('boot', {}), 'boot menu settings')
+        timeout, default = boot.get('timeout'), boot.get('default')
+        selected = [entry for entry in entries if entry.get('id') == default]
+        check(type(timeout) is int and timeout == 0 and isinstance(default, str)
+              and len(selected) == 1 and selected[0].get('type') == 'xnu',
+              'boot menu automatically starts the default XNU entry (timeout = 0)')
     if not xnu or adt is None:
         return
     ba = boot_args_module()
@@ -362,13 +371,17 @@ def main(argv=None):
     p.add_argument('--root-record', type=Path, help='root.json for the exact windowed OS and SystemOS volume UUIDs')
     p.add_argument('--desktop-stage', type=Path, metavar='DIR',
                    help='verify the desktop staging sidecar for the packed seed in the macOS image')
+    p.add_argument('--desktop-archive', type=Path, metavar='TAR',
+                   help='verify the resumed live desktop archive against the macOS image trust cache')
+    p.add_argument('--require-auto-boot', action='store_true',
+                   help='require the macOS menu to start its default XNU entry with no picker timeout')
     p.add_argument('--avbtool', type=Path)
     p.add_argument('--pubkey', type=Path)
     a = p.parse_intermixed_args(argv)
     failures.clear()
     try:
         verify(a)
-    except (OSError, ValueError, KeyError, struct.error, subprocess.SubprocessError) as exc:
+    except (OSError, ValueError, KeyError, struct.error, subprocess.SubprocessError, tarfile.TarError) as exc:
         check(False, str(exc))
     print(f'\n{"PASS" if not failures else "FAIL"}: {len(failures)} failure(s)')
     return 1 if failures else 0
@@ -432,6 +445,14 @@ def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash, expected
                 raise ValueError(f'{a.desktop_stage}: no receipt for a verified desktop seed')
             common.carry_desktop_stage(receipt, a.desktop_stage, fat_file(ramdisk, trust_name), a.desktop_stage)
             check(True, 'the packaged desktop bundles verify against the image trust cache')
+        if a.desktop_archive:
+            spec = importlib.util.spec_from_file_location('piano_persist_common', ROOT / 'tooling/persist/common.py')
+            common = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(common)
+            desktop = common.by_path('packaged_desktop', ROOT / 'tooling/w49-ultimate-installer/packaged_desktop.py')
+            trust = fat_file(ramdisk, 'EFI/UniXNU/Payloads/kernel.macho.trustcache')
+            desktop.verify_archive(a.desktop_archive, {cd.hex() for cd in common.trust_hashes(trust)})
+            check(True, 'the live desktop archive seals verify against the image trust cache')
         if all(name in files for name in (kc_name, adt_name)):
             raw_adt = fat_file(ramdisk, adt_name)
             check_firmware(ramdisk, files, info, raw_adt)
@@ -465,7 +486,8 @@ def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash, expected
     check(bool(config), 'EFI/UniXNU/unixnu.toml present and nonempty')
     if config:
         print('  unixnu.toml:\n' + '\n'.join('    | ' + line for line in config.splitlines()))
-        check_entries(config, macos, raw_adt, ramdisk, info, kc_name, windowed_root=expected_root is not None)
+        check_entries(config, macos, raw_adt, ramdisk, info, kc_name, windowed_root=expected_root is not None,
+                      require_auto_boot=a.require_auto_boot)
     rest = data[end:]
     if rest.strip(b'\0'):
         if a.avbtool and a.pubkey:

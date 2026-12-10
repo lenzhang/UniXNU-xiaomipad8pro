@@ -115,6 +115,21 @@ class VerifyRamImages(unittest.TestCase):
         unrecorded.write_bytes(self.data)
         self.check_result(1, 'image record for other.img', unrecorded)
 
+    def test_auto_boot_requires_zero_timeout_and_an_xnu_default(self):
+        self.macos('')
+        menu = self.files['EFI/UniXNU/unixnu.toml'].replace(b'type = "xnu"', b'id = "macos"\ntype = "xnu"')
+        cases = (
+            (0, 'macos', 0),
+            (5, 'macos', 1),
+            (-1, 'macos', 1),
+            (0, 'reset', 1),
+        )
+        for timeout, default, result in cases:
+            with self.subTest(timeout=timeout, default=default):
+                settings = f'[boot]\ntimeout = {timeout}\ndefault = "{default}"\n'.encode()
+                self.files['EFI/UniXNU/unixnu.toml'] = settings + menu
+                self.check_result(result, 'boot menu automatically starts the default XNU entry', '--require-auto-boot')
+
     def test_bad_record(self):
         self.record.write_text('{')
         self.check_result(1, 'FAIL: 1 failure(s)', write_record=False)
