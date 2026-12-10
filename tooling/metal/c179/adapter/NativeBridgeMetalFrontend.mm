@@ -1736,13 +1736,26 @@ static NSData *functionBitcode(NBFunction *function) {
    t+=6+n;
   }
   if(name==wanted) {
-   if(!sized || !placed || offset>bitcodeSize || bytes>bitcodeSize-offset)return nil;
+   if(!sized || !placed || !bytes || offset>bitcodeSize || bytes>bitcodeSize-offset)return nil;
    return [NSData dataWithBytes:file+bitcodeAt+offset length:(NSUInteger)bytes];
   }
   at=end;
  }
  return nil;
 }
+// MetalTools function wrappers expose the same bitcode accessor as the functions they wrap.
+@protocol NBStitchingFunction
+- (id)bitcodeData;
+@end
+@protocol NBStitchingDevice
+- (id<MTLLibrary>)newLibraryWithDAG:(NSString *)dag functions:(NSArray<id<MTLFunction>> *)functions error:(NSError **)error;
+@end
+@implementation NBFunction (NBStitchingBitcode)
+- (dispatch_data_t)bitcodeData {
+ NSData *bitcode=functionBitcode(self);
+ return bitcode.length?dispatch_data_create(bitcode.bytes,bitcode.length,nullptr,^{(void)bitcode;}):nil;
+}
+@end
 // Each entry of a metallib's function list, in file order, as its name and TYPE (-1: none); false for a list that is not well formed.
 static bool forEachLibraryEntry(NBLibrary *library,const std::function<bool(const std::string &,int)> &visit) {
  const uint8_t *file=library.bytes;const size_t length=library.length;
@@ -4733,16 +4746,43 @@ static void journalLibrary(NmbLibrary *handle,const char *source,const void *byt
  if(!graphs.count || !functions.count){if(error)*error=nbError(@"a stitched library needs graphs and functions");return nil;}
  NSString *dag=[(id<NBOriginalStitching>)self newDagStringWithGraphs:graphs];
  if(!dag.length){if(error)*error=nbError(@"the stitching graphs have no DAG text");return nil;}
+ return [(id<NBStitchingDevice>)self newLibraryWithDAG:dag functions:functions error:error];
+}
+- (id<MTLLibrary>)newLibraryWithDAG:(NSString *)dag functions:(NSArray<id<MTLFunction>> *)functions error:(NSError **)error {
+ if(!dag.length || !functions.count) {
+  if(error)*error=nbError(@"a stitched library needs DAG text and functions");
+  return nil;
+ }
+ const char *text=dag.UTF8String;
+ const NSUInteger textLength=[dag lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+ if(!text || strlen(text)!=textLength || functions.count>UINT32_MAX) {
+  if(error)*error=nbError(@"DAG text or function count cannot be encoded in a stitch request");
+  return nil;
+ }
  std::vector<uint8_t> request;
  auto word=[&](uint32_t v){const uint8_t *b=(const uint8_t *)&v;request.insert(request.end(),b,b+4);};
- const char *text=dag.UTF8String;
- word(0x64616720 /* 'dag ' */);request.insert(request.end(),text,text+strlen(text)+1);
+ word(0x64616720 /* 'dag ' */);request.insert(request.end(),text,text+textLength+1);
  word(0x6e756d66 /* 'numf' */);word((uint32_t)functions.count);
  for(id function in functions) {
-  NSData *bitcode=[function isKindOfClass:[NBFunction class]]?functionBitcode((NBFunction *)function):nil;
-  if(!bitcode){if(error)*error=nbError([NSString stringWithFormat:@"stitched function %@ has no bitcode here",[function name]]);return nil;}
-  word(0x62697463 /* 'bitc' */);word((uint32_t)bitcode.length);
-  const uint8_t *b=(const uint8_t *)bitcode.bytes;request.insert(request.end(),b,b+bitcode.length);
+  __attribute__((objc_precise_lifetime))
+  id bitcode=[function respondsToSelector:@selector(bitcodeData)]?[(id<NBStitchingFunction>)function bitcodeData]:nil;
+  const void *bytes=nullptr;
+  size_t length=0;
+  __attribute__((objc_precise_lifetime)) dispatch_data_t mapped=nil;
+  if([bitcode isKindOfClass:object_getClass(dispatch_data_empty)]) {
+   mapped=dispatch_data_create_map((dispatch_data_t)bitcode,&bytes,&length);
+  } else if([bitcode isKindOfClass:[NSData class]]) {
+   NSData *data=bitcode;
+   bytes=data.bytes;
+   length=data.length;
+  }
+  if(!bytes || !length || length>UINT32_MAX) {
+   NSString *name=[function respondsToSelector:@selector(name)]?[function name]:nil;
+   if(error)*error=nbError([NSString stringWithFormat:@"stitched function %@ has no usable bitcode",name?:@"(unnamed)"]);
+   return nil;
+  }
+  word(0x62697463 /* 'bitc' */);word((uint32_t)length);
+  const uint8_t *b=(const uint8_t *)bytes;request.insert(request.end(),b,b+length);
  }
  // macOS 27's compiler (MTLCompilerObject::stitchFunctionDag) reads three more tagged slots after the functions, each a tag that
  // is consumed whether or not it matches, and aborts when the request ends before them: 'nums' and the count of scripts, 'ptfm'
@@ -4750,16 +4790,37 @@ static void journalLibrary(NmbLibrary *handle,const char *source,const void *byt
  word(0x6e756d73 /* 'nums' */);word(0);word(0x7074666d /* 'ptfm' */);word(0);word(0x61726964 /* 'arid' */);word(0);
  NSString *warnings=nil,*failure=nil;
  NSData *metallib=codeGenRequest(14,request,&warnings,&failure);
- if(!metallib) {
+ if(!metallib.length) {
   gStitchFailed++;
+  if(!failure.length)failure=@"the stitch compiler returned no metallib";
   NBLOG(@"native-metal: stitched library: %@",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)]);
   noteProblem([@"stitched library: " stringByAppendingString:[failure substringToIndex:MIN(failure.length,(NSUInteger)120)]]);
   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];
   return nil;
  }
- gStitchMade++;
  dispatch_data_t data=dispatch_data_create(metallib.bytes,metallib.length,nullptr,^{(void)metallib;});
- return [(id<MTLDevice>)self newLibraryWithData:data error:error];
+ NSError *loadError=nil;
+ id<MTLLibrary> library=data?[(id<MTLDevice>)self newLibraryWithData:data error:&loadError]:nil;
+ if(!library) {
+  gStitchFailed++;
+  if(error)*error=loadError?:nbError(@"could not load the stitched metallib");
+  return nil;
+ }
+ gStitchMade++;
+ if(error)*error=nil;
+ return library;
+}
+- (void)newLibraryWithDAG:(NSString *)dag functions:(NSArray<id<MTLFunction>> *)functions completionHandler:(MTLNewLibraryCompletionHandler)handler {
+ NSString *text=[dag copy];
+ NSArray<id<MTLFunction>> *inputs=[functions copy];
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+  NSError *error=nil;
+  id<MTLLibrary> library=[self newLibraryWithDAG:text functions:inputs error:&error];
+  if(handler)handler(library,error);
+ });
+}
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptorSPI:(MTLStitchedLibraryDescriptor *)d error:(NSError **)error {
+ return [(id<MTLDevice>)self newLibraryWithStitchedDescriptor:d error:error];
 }
 - (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)d destinationBinaryArchive:(id<MTLBinaryArchive>)archive error:(NSError **)error {
  (void)archive;return [(id<MTLDevice>)self newLibraryWithStitchedDescriptor:d error:error];
