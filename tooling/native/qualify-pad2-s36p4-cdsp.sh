@@ -72,6 +72,8 @@ check_host() {
     (cd "$out" && /usr/bin/shasum -a 256 -c qualification.SHA256SUMS)
     /usr/bin/codesign --verify --strict "$out/tools/fastrpc-probe"
     /usr/bin/codesign --verify --strict "$out/tools/libcdsprpc.dylib"
+    python3 -I "$repo/tooling/persist/check-fastrpc-boot-pair.py" \
+        --adt "$out/ram-inputs/pad2.adt" --fd "$out/fd-s36p4/fd-s36p4.fd" --boot-image "$image"
     echo 'Host-only CDSP qualification preflight passed.'
 }
 
@@ -193,5 +195,23 @@ remote 120 "cd '$spool' && ./fastrpc-probe calculator" </dev/null 2>&1 | tee "$r
 grep -Fxq 'calculator_add(2, 3) = 5' "$run/probe.log"
 record_drivers > "$run/after-probe.log"
 remote 20 '/usr/sbin/ioreg -p IODeviceTree -n chosen -d1 -w0' </dev/null |
-    awk '/"piano-fastrpc-dma" = </ { print; if ($0 !~ / = <0+>/) have = 1 } END { exit !have }' > "$run/loader-dma.log"
+    grep '"piano-fastrpc-dma"' > "$run/loader-dma.log"
+python3 -I - "$run/loader-dma.log" "$run/after-probe.log" <<'PYTHON'
+from pathlib import Path
+import re
+import struct
+import sys
+
+loader, state = (Path(path).read_text() for path in sys.argv[1:])
+region = re.search(r'"piano-fastrpc-dma"\s*=\s*<([\da-f]{32})', loader, re.I)
+pool = re.search(r'^pool base=(0x[\da-f]+) bytes=(0x[\da-f]+)\b', state, re.I | re.M)
+if not region or not pool:
+    sys.exit('FastRPC loader reservation or driver pool was absent.')
+base, size = struct.unpack('<QQ', bytes.fromhex(region[1]))
+if (base, size) != tuple(int(field, 16) for field in pool.groups()) or not (
+    0 < base and size == 25 * 1024**2 and base + size <= 1 << 32
+):
+    sys.exit('FastRPC driver pool did not use the loader-owned 25 MiB region below 4 GiB.')
+print(f'FastRPC driver used the loader reservation at {base:#x} ({size >> 20} MiB).')
+PYTHON
 echo 'Pad2 CDSP and FastRPC are up and calculator returned 5.'
