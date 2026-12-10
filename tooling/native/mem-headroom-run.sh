@@ -4,17 +4,23 @@
 # memory status's E2 (Q9 and Q10 of DESIGN-unified-memory.md 3.1) over the headless modes of piano-gpubench:
 #
 #   bash mem-headroom-run.sh [--bin PATH] [--out DIR] [--step-gb 1] [--max-gb 10] [--target-gb 8] [--hold-at-gb 8] [--quiet-s 60]
-#                            [--level-s 20] [--purgeable-s 150] [--wire-max-gb 12] [--budget-s 1800]
-#                            [--step-delay 3] [--ledger-wait 1.5]
+#                            [--level-s 120] [--purgeable-s 150] [--wire-max-gb 12] [--budget-s 1800]
+#                            [--step-delay 3] [--ledger-wait 1.5] [--anonhog PATH] [--hog-step-mib 512]
 #
 #   a  idle: machdep.piano_mem, machdep.piano_gpu_paged, the pressure counters, vm_stat's wired and free pages
 #   b  the climb (--alloc-climb, --step-gb a step up to --max-gb), the ledger read after every step line: the step the target
 #      (--target-gb) was reached at, 10 G, and every refusal counter at that point
 #   c  at --hold-at-gb a hold (SIGUSR1) for --quiet-s, then the resume (the next SIGUSR1): parked rose, wired fell by as much, the
 #      write after it completed, no `call failed` in the kernel's log since
-#   d  memory_pressure -l warn, then -l critical, the ledger read after each (the working set is written before each, so there is
-#      something to park); CACHE's mark at the warn reading (reclaimed rose: the volatile texture was discarded), then parked
-#   e  a purgeable texture is volatile from before d: the state it reads while the levels run
+#   d  ONE real-pressure climb (memory_pressure -l only allocates: with headroom the kernel never raises the level, 12-10):
+#      piano-anonhog (--anonhog, default beside this script; tooling/native/piano-anonhog) fills the pad with random pages in
+#      --hog-step-mib steps up to hw.memsize + 4096 MiB, a reading every 2 s, until the kernel itself raises the level. The first
+#      level >= 1 is the warn reading (SIGUSR1: the hog holds what it has; 6 s of readings there), the first level >= 2 the
+#      critical reading (a second hog climbs under the first when the level does not go on by itself; 6 s of readings after it).
+#      --level-s per stage, or the cap, without the level change is the ceiling: FAIL with the last reading. Then the hogs are
+#      ended and the time until the level is 0 again is taken.
+#      Without the hog, or with a piano-anonhog already running, d is NA
+#   e  a purgeable texture is volatile from before d: the state it reads inside the climb's window, while the hog still holds
 #   f  a wired shortage (--wire-hold), stopped at the first shortage the kernel notes: the handlers ran, reclaimed rose, no deadlock
 #   g  the release: wired back within the idle value, WindowServer the same process
 #
@@ -23,9 +29,10 @@
 # raw sysctls) and every process's own output. The last line printed is HEADROOM PASS|FAIL|VOID with the ceiling in bytes (never a
 # constant); exit 0, 1, 2. A check is PASS, FAIL or NA (not read on this system; NA does not fail the session).
 #
-# Timers: every pressure level and every allocator runs under a timer of its own that lives apart from this script (nohup: it
-# survives the ssh session and this script being killed or jetsammed): it ends the allocator and restores memory_pressure -l normal.
-# --budget-s for the climb, --level-s + 60 s for a level, 300 s for the wired allocator, the purgeable test's wait + 60 s.
+# Timers: every allocator and every hog runs under a timer of its own that lives apart from this script (nohup: it survives the
+# ssh session and this script being killed or jetsammed): it ends the allocator. A hog also has its own alarm (--max-seconds)
+# and leaves when this script, its parent, is gone. --budget-s for the climb; twice --level-s + 30 s for the first hog and
+# --level-s + 30 s for the second, each + HOG_GRACE for its timer; 300 s for the wired allocator; the purgeable test's wait + 60 s.
 set -u
 
 GIB=1073741824
@@ -33,12 +40,16 @@ MIB=1048576
 STEP_DELAY=3       # piano-gpubench's quiet time after a step line (the hold is taken in it): --step-delay
 LEDGER_WAIT=1.5    # machdep.piano_mem is filled once a second: a reading waits this long after the line it follows: --ledger-wait
 WIRED_BACK_MB=256  # g: wired is back within this of the idle value
-LEVEL_GRACE=60     # a level's timer: --level-s plus this
+LEVEL_GRACE=60     # a timer's grace: the purgeable test's wait plus this, and how long the level is given to be 0 again
+HOG_GRACE=20       # a hog's timer: its own --max-seconds plus this
+WARN_DWELL_S=6     # d: how long the level is watched at the warn reading before the second hog climbs under the first
+TOUCH_S=3          # d: the working set is written every this many seconds while the level is 0 (the kernel parks 10 s of quiet)
 WIRE_S=300         # f: the wired allocator's timer
 
 here=$(cd "$(dirname "$0")" && pwd)
 bin=$here/piano-gpubench/out/piano-gpubench
-out= step_gb=1 max_gb=10 target_gb=8 hold_gb= quiet_s=60 level_s=20 purgeable_s=150 wire_max_gb=12 budget_s=1800 ledger_wait=$LEDGER_WAIT step_delay=$STEP_DELAY
+out= step_gb=1 max_gb=10 target_gb=8 hold_gb= quiet_s=60 level_s=120 purgeable_s=150 wire_max_gb=12 budget_s=1800 ledger_wait=$LEDGER_WAIT step_delay=$STEP_DELAY
+anonhog=$here/piano-anonhog hog_step_mib=512
 while [ $# -gt 0 ]; do
     case $1 in
         --bin) bin=${2:?--bin needs a path}; shift 2 ;;
@@ -54,7 +65,9 @@ while [ $# -gt 0 ]; do
         --budget-s) budget_s=${2:?}; shift 2 ;;
         --step-delay) step_delay=${2:?}; shift 2 ;;
         --ledger-wait) ledger_wait=${2:?}; shift 2 ;;
-        --help|-h) sed -n '3,32p' "$0"; exit 0 ;;
+        --anonhog) anonhog=${2:?--anonhog needs a path}; shift 2 ;;
+        --hog-step-mib) hog_step_mib=${2:?}; shift 2 ;;
+        --help|-h) sed -n '3,35p' "$0"; exit 0 ;;
         *) echo "mem-headroom-run: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -64,15 +77,17 @@ done
 for v in "$quiet_s" "$level_s" "$purgeable_s" "$budget_s"; do
     case $v in ''|*[!0-9]*) echo "mem-headroom-run: $v is not a number of seconds" >&2; exit 2 ;; esac
 done
+case $hog_step_mib in ''|*[!0-9]*) echo "mem-headroom-run: --hog-step-mib must be a whole number of MiB" >&2; exit 2 ;; esac
+[ "$hog_step_mib" -gt 0 ] && [ "$level_s" -gt 0 ] || { echo "mem-headroom-run: --hog-step-mib and --level-s must be above 0" >&2; exit 2; }
 hold_gb=${hold_gb:-$target_gb}
 [ -x "$bin" ] || { echo "mem-headroom-run: no executable $bin (tooling/native/piano-gpubench/build.sh builds it)" >&2; exit 2; }
 [ -n "$out" ] || out=/tmp/mem-headroom-$(date +%Y%m%d-%H%M%S)
 mkdir -p "$out/samples" || exit 2
 out=$(cd "$out" && pwd)
-for c in sysctl vm_stat memory_pressure log pgrep nohup ps grep awk sed date sleep; do
+for c in sysctl vm_stat log pgrep nohup ps grep awk sed date sleep; do
     command -v "$c" >/dev/null 2>&1 || { echo "mem-headroom-run: no $c on this system" >&2; exit 2; }
 done
-SYSCTL=$(command -v sysctl); VM_STAT=$(command -v vm_stat); MP=$(command -v memory_pressure); LOGCMD=$(command -v log); PGREP=$(command -v pgrep)
+SYSCTL=$(command -v sysctl); VM_STAT=$(command -v vm_stat); LOGCMD=$(command -v log); PGREP=$(command -v pgrep)
 
 gb_bytes() { awk -v g="$1" 'BEGIN { printf "%d", g * 1073741824 }'; }
 target_bytes=$(gb_bytes "$target_gb")
@@ -144,7 +159,7 @@ s_level= s_changes= s_shortages= s_passes= s_calls= s_wired= s_free= s_ws=
 
 # sample TAG PHASE [STEP] [HELD] : every figure once, saved under samples/TAG (.txt raw, .kv figures) and as a CSV row; the s_* hold it
 sample() {
-    local tag=$1 phase=$2 step=${3:-} held=${4:-} pm gp vs w f
+    local tag=$1 phase=$2 step=${3:-} held=${4:-} pm gp vs w f c
     pm=$(read_sysctl machdep.piano_mem)
     gp=$(read_sysctl machdep.piano_gpu_paged)
     vs=$("$VM_STAT" 2>/dev/null)
@@ -173,10 +188,37 @@ sample() {
         "$s_active" "$s_parked" "$s_volatile" "$s_reclaimed" "$s_refused_memory" "$s_refused_iova" "$s_peak" "$s_owned_parked" "$s_purged" > "$out/samples/$tag.kv"
     printf 'boalloc_fails=%s\nlevel=%s\nchanges=%s\nshortages=%s\npasses=%s\ncalls=%s\nwired=%s\nfree=%s\nws=%s\n' \
         "$s_boalloc_fails" "$s_level" "$s_changes" "$s_shortages" "$s_passes" "$s_calls" "$s_wired" "$s_free" "$s_ws" >> "$out/samples/$tag.kv"
+    # the classes' own columns: reclaimed and parked of every client row of the ledger (a CACHE handler moves its row's reclaimed,
+    # a BACKGROUND handler its parked), then their sums
+    while read -r line; do
+        case $line in *client=*) ;; *) continue ;; esac
+        c=$(field "$line" client)
+        printf 'reclaimed_%s=%s\nparked_%s=%s\n' "$c" "$(num_or_na "$(field "$line" reclaimed)")" "$c" "$(num_or_na "$(field "$line" parked)")" \
+            >> "$out/samples/$tag.kv"
+    done <<<"$pm"
+    printf 'class_reclaimed=%s\nclass_parked=%s\n' "$(class_sum "$pm" reclaimed)" "$(class_sum "$pm" parked)" >> "$out/samples/$tag.kv"
+    put_row "$tag" "$phase" "$step" "$held" "$(date '+%H:%M:%S')"
+}
+
+# class_sum TEXT COLUMN : the sum of COLUMN over every client row of TEXT (na without a row, or when a row lacks the column)
+class_sum() {
+    local line v sum=0 seen=0
+    while read -r line; do
+        case $line in *client=*) ;; *) continue ;; esac
+        v=$(field "$line" "$2") || { printf na; return; }
+        case $v in ''|*[!0-9]*) printf na; return ;; esac
+        sum=$((sum + v)); seen=1
+    done <<<"$1"
+    if [ "$seen" = 1 ]; then printf '%s' "$sum"; else printf na; fi
+}
+
+# put_row TAG PHASE STEP HELD AT : a reading's row of steps.csv from the s_* figures (sample writes it; d writes a milestone
+# reading again under its own tag, d-warn or d-critical)
+put_row() {
     row=$((row + 1))
-    csv_put "$row" "$phase" "$tag" "$step" "$held" "$s_active" "$s_parked" "$s_volatile" "$s_reclaimed" "$s_refused_memory" "$s_refused_iova" \
+    csv_put "$row" "$2" "$1" "$3" "$4" "$s_active" "$s_parked" "$s_volatile" "$s_reclaimed" "$s_refused_memory" "$s_refused_iova" \
         "$s_peak" "$s_owned_parked" "$s_purged" "$s_boalloc_fails" "$s_level" "$s_changes" "$s_shortages" "$s_passes" "$s_calls" "$s_wired" \
-        "$s_free" "$s_ws" sample "$(csv_safe "$(date '+%H:%M:%S')")" >> "$out/steps.csv"
+        "$s_free" "$s_ws" sample "$(csv_safe "$5")" >> "$out/steps.csv"
 }
 
 kvget() { sed -n "s/^$2=//p" "$out/samples/$1.kv" 2>/dev/null | head -n 1; }
@@ -190,7 +232,7 @@ delta() {
 
 # ------------------------------------------------------------------------------ processes, timers
 
-ALLOC= PURGE= WIRE= MPID= TIMERS=
+ALLOC= PURGE= WIRE= HOG= HOG2= TIMERS=
 alive() { local s; s=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' '); [ -n "$s" ] && [ "${s#Z}" = "$s" ]; }
 
 # wait_line FILE REGEX TICKS [PID] [STOP] [FROM] : 0 once a line matching the extended regex is in FILE (every 0.2 s); 1 after
@@ -226,29 +268,12 @@ stop_proc() {
 # detach CMD... : runs CMD apart from this script (no HUP when the session ends; it outlives this script); LAST_TIMER is its pid
 detach() { nohup "$@" >/dev/null 2>&1 & TIMERS="$TIMERS $!"; LAST_TIMER=$!; disown; }
 
-# timer_cancel PID : ends a timer that is no longer needed (its level is over) and forgets it
-timer_cancel() {
-    local p keep=
-    kill -TERM "$1" 2>/dev/null
-    for p in $TIMERS; do [ "$p" != "$1" ] && keep="$keep $p"; done
-    TIMERS=$keep
-}
-
 # kill_after SECONDS PID FLAG : a timer apart from this script: after SECONDS, TERM then KILL to the process PID if its command
 # line still carries FLAG (the mode it was started in; a pid that was reused is never signalled)
 kill_after() {
     detach bash -c 'sleep "$1" & w=$!; trap "kill $w 2>/dev/null; exit 0" TERM INT HUP; wait $w
         if ps -o command= -p "$2" 2>/dev/null | grep -qF -- "$3"; then kill -TERM "$2" 2>/dev/null; sleep 10; kill -KILL "$2" 2>/dev/null; fi' \
         _ "$1" "$2" "$3"
-}
-
-# restore_after SECONDS PIDFILE : a timer apart from this script: after SECONDS the pressure holder named in PIDFILE is ended, and
-# the level is normal again. The file is this level's own: a timer never ends a later level's holder.
-restore_after() {
-    detach bash -c 'sleep "$1" & w=$!; trap "kill $w 2>/dev/null; exit 0" TERM INT HUP; wait $w
-        pkill -TERM -x memory_pressure 2>/dev/null; if [ -s "$2" ]; then kill -TERM "$(cat "$2")" 2>/dev/null; fi
-        "$3" -l normal >/dev/null 2>&1 & m=$!; sleep 10 & w=$!; wait $w; kill $m 2>/dev/null' \
-        _ "$1" "$2" "$MP"
 }
 
 timers_stop() { local p; for p in $TIMERS; do kill -TERM "$p" 2>/dev/null; done; TIMERS=; }
@@ -268,11 +293,12 @@ on_signal() { say "HEADROOM_NOTE what=signal detail=\"the session was interrupte
 
 # finish VERDICT NOTE : the session's processes and timers are ended first, then the line every reader starts from; this exits
 finish() {
+    stop_proc "${HOG:-0}" 20 hog
+    stop_proc "${HOG2:-0}" 20 hog2
     stop_proc "${PURGE:-0}" 10 purgeable
     stop_proc "${WIRE:-0}" 10 wire
     stop_proc "${ALLOC:-0}" 30 climb
     timers_stop
-    "$MP" -l normal >/dev/null 2>&1 & sleep 3; kill $! 2>/dev/null   # the level is normal when the session ends, whatever happened
     say "HEADROOM $1 ceiling_bytes=$ceiling target_bytes=$target_bytes reached_step=$target_step step_at_10g=$step_10 refused_step=$refused_step refused_memory_at_target=$ref_at_target wired_back_bytes=$wired_back checks=$pass_n/$fail_n/$na_n failed=\"${failed# }\" note=\"$2\""
     case $1 in PASS) exit 0 ;; FAIL) exit 1 ;; esac
     exit 2
@@ -331,8 +357,7 @@ trap on_signal INT TERM HUP
 csv_put row phase tag step held_bytes active parked volatile reclaimed refused_memory refused_iova peak_active owned_parked purged \
     boalloc_fails pressure_level pressure_changes shortages passes calls wired_bytes free_bytes ws_pid verdict detail > "$out/steps.csv"
 : > "$out/verdict.txt"
-: > "$out/mp.pid"
-say "HEADROOM_BEGIN out=$out bin=$bin step_gb=$step_gb max_gb=$max_gb target_gb=$target_gb hold_gb=$hold_gb quiet_s=$quiet_s level_s=$level_s purgeable_s=$purgeable_s wire_max_gb=$wire_max_gb budget_s=$budget_s"
+say "HEADROOM_BEGIN out=$out bin=$bin step_gb=$step_gb max_gb=$max_gb target_gb=$target_gb hold_gb=$hold_gb quiet_s=$quiet_s level_s=$level_s purgeable_s=$purgeable_s wire_max_gb=$wire_max_gb budget_s=$budget_s anonhog=$anonhog hog_step_mib=$hog_step_mib"
 
 # ---- a: idle
 
@@ -426,90 +451,310 @@ held_bytes=$(field "$top_line" held_bytes)
 klog "$T0" 'eventMessage CONTAINS "clients"'
 printf '%s\n' "$KLOG_TEXT" > "$out/clients-before.txt"   # the kernel's per-client MiB lines before the levels (WindowServer's)
 
-# ---- e, then d: a purgeable texture is volatile before the levels; the levels are what empty it
+# ---- e, then d: a purgeable texture is volatile before the climb; the real pressure is what empties it, and its state is read
+# inside the climb's window, while the hog still holds
 
-: > "$out/purgeable.txt"
-nohup "$bin" --purgeable-test --wait "$purgeable_s" --out "$out/purgeable.txt" > "$out/purgeable.log" 2>&1 &
-PURGE=$!
-disown
-kill_after $((purgeable_s + LEVEL_GRACE)) "$PURGE" --purgeable-test
-if wait_line "$out/purgeable.txt" 'GPUBENCH_PURGEABLE phase=marked' 150 "$PURGE" 'GPUBENCH_END|GPUBENCH_ERROR'; then
-    verdict e marked PASS "$(last_line "$out/purgeable.txt" 'GPUBENCH_PURGEABLE phase=marked')"
-else
-    verdict e marked FAIL "the texture was not marked volatile: $(last_line "$out/purgeable.txt" 'GPUBENCH_(ERROR|PURGEABLE|END)|.')"
-fi
-
-# level_phase LEVEL PRE READ POST : the working set is written first (everything held is active again, so there is something to
-# park), then memory_pressure holds LEVEL for --level-s under a timer of its own; a reading before, at the level and after the restore
-level_phase() {
-    local level=$1 pre=$2 read_tag=$3 post=$4 n0 timer
-    n0=$(wc -l < "$out/allocator.txt" | tr -d ' ')
-    kill -USR1 "$ALLOC" 2>/dev/null
-    if wait_line "$out/allocator.txt" 'GPUBENCH_ALLOC_TOUCH' 100 "$ALLOC" 'GPUBENCH_ALLOC_CUT|GPUBENCH_END|GPUBENCH_GPU_ERROR' "$n0"; then
-        say "HEADROOM_NOTE what=resume-write line=\"$(last_line "$out/allocator.txt" 'GPUBENCH_ALLOC_TOUCH')\""
-    else
-        verdict d level-resume FAIL "no write of the working set before the $level level"
-    fi
-    sleep 2
-    sample "$pre" d "" "$held_bytes"
-    restore_after $((level_s + LEVEL_GRACE)) "$out/mp-$level.pid"
-    timer=$LAST_TIMER
-    nohup "$MP" -l "$level" > "$out/mp-$level.log" 2>&1 &
-    MPID=$!
-    disown
-    echo "$MPID" > "$out/mp.pid"
-    echo "$MPID" > "$out/mp-$level.pid"
-    kill_after $((level_s + LEVEL_GRACE)) "$MPID" "-l $level"
-    say "HEADROOM_PHASE d level=$level pid=$MPID seconds=$level_s"
-    sleep "$level_s"
-    sample "$read_tag" d "" "$held_bytes"
-    stop_proc "$MPID" 20 "memory_pressure -l $level"
-    "$MP" -l normal >/dev/null 2>&1 & sleep 3; kill $! 2>/dev/null   # restored now: the level's own timer is not needed any more
-    timer_cancel "$timer"
-    sleep 2
-    sample "$post" d "" "$held_bytes"
+# hog_holds FILE : the bytes the hog whose output is FILE holds now (0 once it ended; else the bytes of its last line carrying them)
+hog_holds() {
+    local b
+    [ -s "$1" ] || { printf 0; return; }
+    if grep -q '^ANONHOG_END' "$1"; then printf 0; return; fi
+    b=$(grep -E '^ANONHOG [a-z0-9]+(=[0-9]+)? bytes=' "$1" | tail -n 1)   # step=K, usr1, cap: the lines that carry bytes
+    field "${b:-ANONHOG bytes=0}" bytes
 }
 
-level_phase warn d-pre-warn d-warn d-after-warn
-level_phase critical d-pre-critical d-critical d-after-critical
+# hog_bytes : what the climb's hogs hold together
+hog_bytes() { printf '%d' $(( $(hog_holds "$out/hog.txt") + $(hog_holds "$out/hog2.txt") )); }
+
+# write_working_set : SIGUSR1 to the climb at its top (everything held is active again, so there is something to park at the
+# level); 0 once its TOUCH line is there
+write_working_set() {
+    local n0
+    n0=$(wc -l < "$out/allocator.txt" | tr -d ' ')
+    kill -USR1 "$ALLOC" 2>/dev/null
+    wait_line "$out/allocator.txt" 'GPUBENCH_ALLOC_TOUCH' 100 "$ALLOC" 'GPUBENCH_ALLOC_CUT|GPUBENCH_END|GPUBENCH_GPU_ERROR' "$n0"
+}
+
+# start_hog NAME ALARM HOLD : the hog NAME (hog: the climb's first leg, hog2: its second): steps of --hog-step-mib up to the pad's
+# cap, its own alarm at ALARM seconds, under a timer of its own apart from this script (kill_after: ALARM + HOG_GRACE). Its pid is
+# HOG or HOG2; 0 once its start line is there
+start_hog() {
+    local pid
+    : > "$out/$1.txt"
+    nohup "$anonhog" --step-mib "$hog_step_mib" --cap-mib "$cap_mib" --hold-seconds "$3" --max-seconds "$2" > "$out/$1.txt" 2>&1 &
+    pid=$!
+    disown
+    case $1 in hog) HOG=$pid ;; hog2) HOG2=$pid ;; esac
+    kill_after $(($2 + HOG_GRACE)) "$pid" "--max-seconds $2"
+    say "HEADROOM_NOTE what=hog name=$1 pid=$pid alarm_s=$2 hold_s=$3"
+    wait_line "$out/$1.txt" 'ANONHOG start' 150 "$pid" 'ANONHOG_END|ANONHOG_ERROR'
+}
+
+# Without the hog phase d cannot run: NA with the reason, never FAIL (with a hog already running the climb would not be this
+# session's). The default path is what the pad has (the hog copied beside this script; in a checkout it is the source directory,
+# and tooling/native/piano-anonhog/Makefile builds out/native-tools/piano-anonhog). The cap is swap-pressure-run.sh's rule.
+hog_ok=1 hog_why= cap_mib=na
+if [ ! -f "$anonhog" ] || [ ! -x "$anonhog" ]; then
+    hog_ok=0; hog_why="no piano-anonhog at $anonhog (tooling/native/piano-anonhog/Makefile builds it: --anonhog PATH)"
+elif "$PGREP" -x piano-anonhog >/dev/null 2>&1; then
+    hog_ok=0; hog_why="a piano-anonhog already runs on this pad (pid $("$PGREP" -x piano-anonhog | head -n 1)): the climb would not be this session's"
+else
+    memsize=$(read_int hw.memsize)
+    if [ "$memsize" = na ] || [ "$memsize" -le 0 ]; then
+        hog_ok=0; hog_why="hw.memsize is unreadable here: the hog's cap (hw.memsize + 4096 MiB) cannot be made"
+    else
+        cap_mib=$(( memsize / MIB + 4096 ))
+    fi
+fi
+
+climb_n=0 warn_seen=0 crit_seen=0 warn_n=0 warn_lv=na warn_t=na warn_bytes=na warn_ch=na crit_lv=na crit_t=na crit_bytes=na crit_ch=na
+last_lv=na last_bytes=na level_back_s=na lv_after=na end_t=na end_why= purge_in=0 purge_line= purge_t=na base_rec=na base_par=na
+d_jetsam=na
+climb_at=() climb_lv=()
+
+# milestone TAG : the reading just taken (the climb's last sample) is kept again under TAG (d-warn, d-critical): the read back's
+# tag for that same reading
+milestone() {
+    cp "$out/samples/d-climb-$climb_n.txt" "$out/samples/$1.txt" && cp "$out/samples/d-climb-$climb_n.kv" "$out/samples/$1.kv"
+    put_row "$1" d "" "$held_bytes" "$(date '+%H:%M:%S')"
+}
+
+# pressure_climb : d's real-pressure climb. The working set is written first and every TOUCH_S seconds while the level is 0 (the
+# kernel parks a connection 10 s after its last call at that level: at the level there must still be something to park). A reading
+# every 2 s. The first level >= 1 is the warn reading: SIGUSR1 stops the hog (it holds what it has). WARN_DWELL_S later without a
+# level >= 2 a second hog climbs under the first. The first level >= 2 is the critical reading, followed by as many readings at
+# that level. --level-s for a stage without its level change, or the cap, is the ceiling. The texture's state is read once more
+# while the hogs still hold, the hogs are ended, and the time until the level reads 0 again is taken.
+pressure_climb() {
+    local n=0 now last_touch since i lv hb tag base_ch
+    if write_working_set; then
+        say "HEADROOM_NOTE what=resume-write line=\"$(last_line "$out/allocator.txt" 'GPUBENCH_ALLOC_TOUCH')\""
+    else
+        verdict d climb-write FAIL "no write of the working set before the climb: $(last_line "$out/allocator.txt" 'GPUBENCH_(ALLOC_CUT|END|GPU_ERROR)|.')"
+    fi
+    last_touch=$(date +%s)   # the kernel's quiet time counts from this write
+    sleep 2
+    sample d-pre-warn d "" "$held_bytes"
+    base_ch=$s_changes base_rec=$(kvget d-pre-warn class_reclaimed) base_par=$(kvget d-pre-warn class_parked)
+    d_e0=$(date +%s); d_t0=$(date '+%Y-%m-%d %H:%M:%S')
+    say "HEADROOM_PHASE d step_mib=$hog_step_mib cap_mib=$cap_mib level_s=$level_s"
+    if ! start_hog hog "$((2 * level_s + 30))" "$((level_s + 60))"; then
+        end_why="the hog did not start: $(last_line "$out/hog.txt" '.')"
+        stop_proc "$HOG" 20 hog
+        klog "$d_t0" 'eventMessage CONTAINS "memorystatus"'
+        printf '%s\n' "$KLOG_TEXT" > "$out/jetsam-d.txt"
+        d_jetsam=$(count_lines memorystatus)
+        return
+    fi
+    since=$d_e0
+    while :; do
+        n=$((n + 1)); climb_n=$n
+        now=$(date +%s)
+        if [ "$warn_seen" = 0 ] && [ $((now - last_touch)) -ge $TOUCH_S ]; then
+            last_touch=$now
+            if write_working_set; then
+                say "HEADROOM_NOTE what=keep-write line=\"$(last_line "$out/allocator.txt" 'GPUBENCH_ALLOC_TOUCH')\""
+            else
+                last_touch=$((now + 3600))   # the climb is gone: not asked again
+                say "HEADROOM_NOTE what=no-keep-write detail=\"the working set was not written during the climb: $(last_line "$out/allocator.txt" 'GPUBENCH_(ALLOC_CUT|END|GPU_ERROR)|.')\""
+            fi
+        fi
+        tag=d-climb-$n
+        sample "$tag" d "" "$held_bytes"
+        now=$(date +%s)
+        hb=$(hog_bytes)
+        echo "hog_bytes=$hb" >> "$out/samples/$tag.kv"
+        climb_at[$n]=$((now - d_e0)); climb_lv[$n]=$s_level
+        say "HEADROOM_LEVEL t=+${climb_at[$n]}s level=$s_level changes=$s_changes passes=$s_passes calls=$s_calls hog_bytes=$hb cache_reclaimed=$(kvget "$tag" class_reclaimed) background_parked=$(kvget "$tag" class_parked)"
+        if [ "$s_level" != na ]; then last_lv=$s_level; fi
+        last_bytes=$hb
+        if [ "$purge_in" = 0 ]; then
+            purge_line=$(last_line "$out/purgeable.txt" 'GPUBENCH_PURGEABLE state=')
+            if [ -n "$purge_line" ]; then
+                purge_in=1; purge_t=$((now - d_e0))
+                say "HEADROOM_NOTE what=purgeable-in-window t=+$purge_t s level=$s_level hog_bytes=$hb line=\"$purge_line\""
+            fi
+        fi
+        if [ "$warn_seen" = 0 ]; then
+            if [ "$s_level" != na ] && [ "$s_level" -ge 1 ]; then
+                warn_seen=1; warn_n=$n; warn_lv=$s_level; warn_t=${climb_at[$n]}; warn_bytes=$hb
+                if [ "$s_changes" != na ] && [ "$base_ch" != na ]; then warn_ch=$((s_changes - base_ch)); fi
+                milestone d-warn
+                kill -USR1 "$HOG" 2>/dev/null
+                since=$now
+                say "HEADROOM_LEVEL event=warn t=+$warn_t s level=$warn_lv hog_bytes=$hb changes=+$warn_ch"
+            elif [ $((now - d_e0)) -ge "$level_s" ]; then
+                end_why="+$((now - d_e0)) s is --level-s and the level did not change (the hog holds $hb B)"; break
+            elif ! alive "$HOG" || grep -q '^ANONHOG_END' "$out/hog.txt" 2>/dev/null; then
+                end_why="the hog ended before the level rose (it held $hb B): $(last_line "$out/hog.txt" 'ANONHOG_END|ANONHOG_(term|timeout|orphan|hold-end)|ANONHOG_ERROR|.')"
+                break
+            elif grep -q '^ANONHOG cap ' "$out/hog.txt" 2>/dev/null; then
+                end_why="the cap ($cap_mib MiB) is reached and the level did not change (the hog holds $hb B)"; break
+            fi
+        elif [ "$crit_seen" = 0 ]; then
+            if [ "$s_level" != na ] && [ "$s_level" -ge 2 ]; then
+                crit_seen=1; crit_lv=$s_level; crit_t=${climb_at[$n]}; crit_bytes=$hb
+                if [ "$s_changes" != na ] && [ "$warn_ch" != na ]; then crit_ch=$((s_changes - base_ch - warn_ch)); fi
+                milestone d-critical
+                if [ -n "$HOG2" ] && alive "$HOG2"; then kill -USR1 "$HOG2" 2>/dev/null; fi
+                since=$now   # the critical dwell: WARN_DWELL_S of readings at that level (the background step parks a second after the last write)
+                say "HEADROOM_LEVEL event=critical t=+$crit_t s level=$crit_lv hog_bytes=$hb changes=+$crit_ch since the warn reading"
+            elif [ $((now - since)) -ge "$level_s" ]; then
+                end_why="+$((now - since)) s after the warn reading is --level-s and the level did not reach 2 (the hogs hold $hb B)"; break
+            elif [ -n "$HOG2" ] && { ! alive "$HOG2" || grep -q '^ANONHOG_END' "$out/hog2.txt" 2>/dev/null; }; then
+                end_why="the second hog ended before the level reached 2 (the hogs held $hb B): $(last_line "$out/hog2.txt" 'ANONHOG_END|ANONHOG_(term|timeout|orphan|hold-end)|ANONHOG_ERROR|.')"
+                break
+            elif [ -n "$HOG2" ] && grep -q '^ANONHOG cap ' "$out/hog2.txt" 2>/dev/null; then
+                end_why="the second hog reached the cap ($cap_mib MiB) and the level did not reach 2 (the hogs hold $hb B)"; break
+            elif [ -z "$HOG2" ] && [ $((now - since)) -ge "$WARN_DWELL_S" ]; then
+                if ! alive "$HOG" || grep -q '^ANONHOG_END' "$out/hog.txt" 2>/dev/null; then
+                    end_why="the hog's hold ended before the level reached 2 (it held $hb B): $(last_line "$out/hog.txt" 'ANONHOG_END|ANONHOG_(term|timeout|orphan|hold-end)|ANONHOG_ERROR|.')"
+                    break
+                fi
+                if ! start_hog hog2 "$((level_s + 30))" 30; then
+                    end_why="the second hog did not start: $(last_line "$out/hog2.txt" '.')"; break
+                fi
+                say "HEADROOM_NOTE what=second-hog pid=$HOG2 detail=\"the level stayed below 2 for $WARN_DWELL_S s of the first hog's hold: a second hog climbs under it\""
+            fi
+        elif [ $((now - since)) -ge "$WARN_DWELL_S" ]; then
+            break   # the critical reading is taken: its dwell is over
+        fi
+        # a first reading already of 2 or more is the warn and the critical reading at once
+        if [ "$warn_seen" = 1 ] && [ "$crit_seen" = 0 ] && [ "$n" = "$warn_n" ] && [ "$warn_lv" -ge 2 ]; then
+            crit_seen=1; crit_lv=$warn_lv; crit_t=$warn_t; crit_bytes=$warn_bytes; crit_ch=0
+            milestone d-critical
+            say "HEADROOM_LEVEL event=critical t=+$crit_t s level=$crit_lv hog_bytes=$crit_bytes changes=+0 since the warn reading (the same reading)"
+        fi
+        sleep 2
+    done
+    # the window's end: the second hog's climb stops; the texture is looked at once more while the hogs still hold; then they end
+    if [ -n "$HOG2" ] && alive "$HOG2"; then kill -USR1 "$HOG2" 2>/dev/null; fi
+    since=$(date +%s)
+    while [ "$purge_in" = 0 ] && [ $(( $(date +%s) - since )) -lt 3 ]; do
+        purge_line=$(last_line "$out/purgeable.txt" 'GPUBENCH_PURGEABLE state=')
+        if [ -n "$purge_line" ]; then
+            purge_in=1; purge_t=$(( $(date +%s) - d_e0 ))
+            say "HEADROOM_NOTE what=purgeable-in-window t=+$purge_t s level=${last_lv:-na} hog_bytes=$last_bytes line=\"$purge_line\""
+        else
+            sleep 0.5
+        fi
+    done
+    stop_proc "$HOG" 20 hog
+    stop_proc "${HOG2:-0}" 20 hog2
+    end_t=$(( $(date +%s) - d_e0 ))
+    say "HEADROOM_NOTE what=window-end t=+$end_t s level=${last_lv:-na} hog_bytes=${last_bytes:-na} hog1=\"$(last_line "$out/hog.txt" 'ANONHOG_END')\" hog2=\"$(last_line "$out/hog2.txt" 'ANONHOG_END')\" detail=\"${end_why:-the critical reading}\""
+    since=$(date +%s); lv_after=$last_lv
+    for ((i = 0; i < LEVEL_GRACE / 2; i++)); do
+        lv=$(read_int machdep.piano_vm_pressure_level)
+        if [ "$lv" != na ] && [ "$lv" -eq 0 ]; then level_back_s=$(( $(date +%s) - since )); break; fi
+        if [ "$lv" != na ]; then lv_after=$lv; fi
+        sleep 2
+    done
+    sleep 2
+    sample d-after-critical d "" "$held_bytes"
+    klog "$d_t0" 'eventMessage CONTAINS "memorystatus"'
+    printf '%s\n' "$KLOG_TEXT" > "$out/jetsam-d.txt"   # the jetsam lines of the window; counted here: a later klog replaces the text
+    d_jetsam=$(count_lines memorystatus)
+}
+
+if [ "$hog_ok" = 1 ]; then
+    # the texture's wait covers the whole window (the climb's two ceilings): it must still be watching when the level rises
+    d_wait=$((purgeable_s + 2 * level_s + WARN_DWELL_S + 30))
+    : > "$out/purgeable.txt"
+    nohup "$bin" --purgeable-test --wait "$d_wait" --out "$out/purgeable.txt" > "$out/purgeable.log" 2>&1 &
+    PURGE=$!
+    disown
+    kill_after $((d_wait + LEVEL_GRACE)) "$PURGE" --purgeable-test
+    if wait_line "$out/purgeable.txt" 'GPUBENCH_PURGEABLE phase=marked' 150 "$PURGE" 'GPUBENCH_END|GPUBENCH_ERROR'; then
+        verdict e marked PASS "$(last_line "$out/purgeable.txt" 'GPUBENCH_PURGEABLE phase=marked')"
+    else
+        verdict e marked FAIL "the texture was not marked volatile: $(last_line "$out/purgeable.txt" 'GPUBENCH_(ERROR|PURGEABLE|END)|.')"
+    fi
+    pressure_climb
+else
+    for c in warn-level critical-level reclaimed class-order level-back jetsam; do verdict d $c NA "$hog_why"; done
+    verdict e purgeable-empty NA "$hog_why"
+fi
 klog "$T0" 'eventMessage CONTAINS "clients"'
 printf '%s\n' "$KLOG_TEXT" > "$out/clients-after.txt"
 
-# ---- d read back: the level followed, the pressure was counted, reclaimed rose, CACHE's mark at warn then parked
+# ---- d read back: the kernel raised the level by the hog's bytes, the classes ran in order, the level is 0 again
 
-lv=$(kvget d-warn level)
-if [ "$lv" = na ]; then verdict d warn-level NA "no machdep.piano_vm_pressure_level here"
-elif [ "$lv" -ge 1 ]; then verdict d warn-level PASS "level $lv at the warn reading (changes +$(delta d-pre-warn d-warn changes))"
-else verdict d warn-level FAIL "level $lv at the warn reading: memory_pressure -l warn did not raise it"; fi
-lv=$(kvget d-critical level)
-if [ "$lv" = na ]; then verdict d critical-level NA "no machdep.piano_vm_pressure_level here"
-elif [ "$lv" -ge 3 ]; then verdict d critical-level PASS "level $lv at the critical reading (changes +$(delta d-after-warn d-critical changes))"
-else verdict d critical-level FAIL "level $lv at the critical reading (memory_pressure -l critical; mp-critical.log)"; fi
+# rose BASE VALUE : yes when VALUE is a number above BASE
+rose() { case $1$2 in ''|*na*) printf no ;; *) if [ "$2" -gt "$1" ]; then printf yes; else printf no; fi ;; esac; }
+# reading_at N : climb reading N for a detail: its time and its level
+reading_at() { printf '+%s s at d-climb-%s (level %s)' "${climb_at[$1]}" "$1" "${climb_lv[$1]}"; }
+
+if [ "$hog_ok" = 1 ]; then
+# the level over the readings: each level and the first and last reading it was read at
+lv_seq= i=1
+while [ "$i" -le "$climb_n" ]; do
+    j=$i
+    while [ $((j + 1)) -le "$climb_n" ] && [ "${climb_lv[$((j + 1))]}" = "${climb_lv[$i]}" ]; do j=$((j + 1)); done
+    if [ "$i" = "$j" ]; then lv_seq="$lv_seq ${climb_lv[$i]}@+${climb_at[$i]}s"; else lv_seq="$lv_seq ${climb_lv[$i]}@+${climb_at[$i]}..${climb_at[$j]}s"; fi
+    i=$((j + 1))
+done
+lv_seq="the level over the readings:${lv_seq:- none}"
+if [ "$climb_n" -gt 0 ]; then last_show="level $last_lv at the last reading"; else last_show="no reading"; fi
+if [ "$warn_seen" = 1 ]; then
+    verdict d warn-level PASS "level $warn_lv at +$warn_t s with the hog holding $warn_bytes B (changes +$warn_ch; $lv_seq)"
+else
+    verdict d warn-level FAIL "$last_show: $end_why ($lv_seq)"
+fi
+if [ "$crit_seen" = 1 ]; then
+    verdict d critical-level PASS "level $crit_lv at +$crit_t s with the hogs holding $crit_bytes B (changes +$crit_ch since the warn reading; $lv_seq)"
+else
+    verdict d critical-level FAIL "$last_show: ${end_why:-the window ended without a reading of 2} ($lv_seq)"
+fi
 d_rec=$(delta d-pre-warn d-after-critical reclaimed)
 if [ "$d_rec" = na ]; then verdict d reclaimed NA "no reclaimed column here"
-elif [ "$d_rec" -gt 0 ]; then verdict d reclaimed PASS "reclaimed rose $d_rec B over the two levels"
-else verdict d reclaimed FAIL "reclaimed moved $d_rec B over the two levels"; fi
-d_cache=$(delta d-pre-warn d-warn reclaimed)
-d_back1=$(delta d-pre-warn d-warn parked)
-d_back2=$(delta d-pre-critical d-critical parked)
-if [ "$d_cache" = na ] || [ "$d_back1" = na ]; then verdict d class-order NA "no ledger columns to read the classes from"
-elif [ "$d_cache" -gt 0 ] && { [ "$d_back1" -gt 0 ] || [ "$d_back2" -gt 0 ]; }; then
-    verdict d class-order PASS "CACHE at warn: reclaimed +$d_cache B; BACKGROUND: parked +$d_back1 B at warn, +$d_back2 B at critical (RENDER_SERVER: clients-before.txt, clients-after.txt)"
+elif [ "$d_rec" -gt 0 ]; then verdict d reclaimed PASS "reclaimed rose $d_rec B over the climb ($(delta d-pre-warn d-after-critical class_reclaimed) B over every row)"
+else verdict d reclaimed FAIL "reclaimed moved $d_rec B over the climb"; fi
+
+# the classes over the whole window, from the 2 s readings: CACHE's mark is reclaimed risen, BACKGROUND's parked risen; the
+# first reading of each decides the order
+cache_i=0 back_i=0 i=1
+while [ "$i" -le "$climb_n" ]; do
+    if [ "$cache_i" = 0 ] && [ "$(rose "$base_rec" "$(kvget "d-climb-$i" class_reclaimed)")" = yes ]; then cache_i=$i; fi
+    if [ "$back_i" = 0 ] && [ "$(rose "$base_par" "$(kvget "d-climb-$i" class_parked)")" = yes ]; then back_i=$i; fi
+    i=$((i + 1))
+done
+d_cache=$(delta d-pre-warn d-after-critical class_reclaimed); d_back=$(delta d-pre-warn d-after-critical class_parked)
+if [ "$base_rec" = na ] || [ "$base_par" = na ]; then verdict d class-order NA "no ledger rows to read the classes from"
+elif [ "$cache_i" -eq 0 ] && [ "$back_i" -eq 0 ]; then
+    verdict d class-order FAIL "neither class moved over the window ($climb_n readings): CACHE reclaimed $d_cache B, BACKGROUND parked $d_back B"
+elif [ "$cache_i" -eq 0 ]; then
+    verdict d class-order FAIL "BACKGROUND parked rose $(reading_at "$back_i") before any CACHE reclaim ($d_cache B over the window)"
+elif [ "$back_i" -eq 0 ]; then
+    verdict d class-order FAIL "CACHE reclaimed rose $(reading_at "$cache_i"); BACKGROUND parked did not rise after it ($d_back B over the window)"
+elif [ "$cache_i" -le "$back_i" ]; then
+    verdict d class-order PASS "CACHE reclaimed rose $(reading_at "$cache_i"); BACKGROUND parked rose $(reading_at "$back_i"): CACHE first ($climb_n readings)"
 else
-    verdict d class-order FAIL "CACHE at warn: reclaimed +$d_cache B; BACKGROUND: parked +$d_back1 B at warn, +$d_back2 B at critical"
+    if [ "${climb_lv[$back_i]}" = 0 ]; then order_note="; the park came at level 0 (the normal level's 10 s quiet rule), before any pressure pass"
+    else order_note=": CACHE was not first"; fi
+    verdict d class-order FAIL "BACKGROUND parked rose $(reading_at "$back_i") before CACHE reclaimed rose $(reading_at "$cache_i")$order_note"
 fi
+if [ "$warn_seen" = 0 ]; then verdict d level-back NA "the level never rose: nothing to come back"
+elif [ "$level_back_s" = na ]; then verdict d level-back FAIL "the level still reads $lv_after $LEVEL_GRACE s after the hogs were ended (hog.txt, hog2.txt)"
+else verdict d level-back PASS "the level is 0 again $level_back_s s after the hogs were ended (it read $last_lv at +$end_t s)"; fi
+if [ "$d_jetsam" = na ]; then verdict d jetsam NA "the kernel's log is not readable here"
+else verdict d jetsam PASS "$d_jetsam memorystatus lines in the climb window (jetsam-d.txt; recorded, not graded)"; fi
 
-# ---- e read back
+# ---- e read back: the texture's state is the one read inside the window, while the hog still held
 
-kill -TERM "$PURGE" 2>/dev/null   # the levels are over: the texture is read as it is
+kill -TERM "$PURGE" 2>/dev/null   # the window is over: what the texture reads at its end is the record, not the verdict
 wait_line "$out/purgeable.txt" 'GPUBENCH_END' 150 "$PURGE"
 pstate=$(field "$(last_line "$out/purgeable.txt" 'GPUBENCH_PURGEABLE state=')" state)
 prefill=$(field "$(last_line "$out/purgeable.txt" 'GPUBENCH_PURGEABLE refill=')" refill)
 prc=$(field "$(last_line "$out/purgeable.txt" 'GPUBENCH_END')" rc)
-if [ "$pstate" = empty ] && [ "$prefill" = ok ] && [ "$prc" = 0 ]; then
-    verdict e purgeable-empty PASS "$(last_line "$out/purgeable.txt" 'GPUBENCH_PURGEABLE state='); refilled"
+pin_state=$(field "${purge_line:-state=none}" state)
+if [ "$purge_in" = 1 ] && [ "$pin_state" = empty ] && [ "$prefill" = ok ] && [ "$prc" = 0 ]; then
+    verdict e purgeable-empty PASS "$purge_line; read inside the window at +$purge_t s; refilled"
+elif [ "$purge_in" = 1 ]; then
+    verdict e purgeable-empty FAIL "state=$pin_state read inside the window at +$purge_t s ($purge_line): the texture was not discarded; refill=${prefill:-none} rc=${prc:-none} (purgeable.txt)"
 else
-    verdict e purgeable-empty FAIL "state=${pstate:-none} refill=${prefill:-none} rc=${prc:-none} (purgeable.txt)"
+    verdict e purgeable-empty FAIL "state=${pstate:-none} read after the window (the hogs were ended at +${end_t:-na} s, the window's last level ${last_lv:-na}): the texture was not discarded while the pressure held; refill=${prefill:-none} rc=${prc:-none} (purgeable.txt)"
+fi
 fi
 
 # ---- f: a wired shortage, with a fresh volatile texture for the shortage to discard
