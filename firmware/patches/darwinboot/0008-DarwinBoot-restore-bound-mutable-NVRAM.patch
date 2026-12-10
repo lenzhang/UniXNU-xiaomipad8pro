@@ -1,0 +1,80 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index 1625c08..b37dd93 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -22,6 +22,7 @@
+ #include "PackedRamdisk.h"
+ #include "WindowSize.h"
+ #include "MemoryPlan.h"
++#include "PianoNvramEfi.h"
+ 
+ extern EFI_GUID gSiliciumEntryArgHobGuid;
+ 
+@@ -283,6 +284,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
+ typedef struct {
+   UINTN Window, DramBase, DramSize, Banks, Excluded, Outside, Kept, Summary, Pram, Dma, Why, Held;
+   BOOLEAN Present;
++  UINTN NvramChosen;
+ } MEMORY_ADT_OFFSETS;
+ // /chosen/piano-inherited-dma-why: the diagnostic record of the inherited-DMA reads (InheritedDma.h EXTRA_WHY_WORDS u32). Taken
+ // only at exactly this size and only once; anything else is ignored, never a refusal: it decides nothing.
+@@ -298,7 +300,7 @@ VOID
+ MemoryAdtOffsetsInit (MEMORY_ADT_OFFSETS *M)
+ {
+   M->Window = M->DramBase = M->DramSize = M->Banks = M->Excluded = M->Outside = M->Kept = M->Summary = M->Pram = M->Dma = MAX_UINTN;
+-  M->Why = M->Held = MAX_UINTN;
++  M->Why = M->Held = M->NvramChosen = MAX_UINTN;
+   M->Present = FALSE;
+ }
+ 
+@@ -315,6 +317,7 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   UINT32 PramLength;
+   CONST UINT8 *Name;
+   UINTN NameLength;
++  UINTN NodeStart = *Offset;
+ 
+   Name = NULL; NameLength = 0;
+   Candidate = TrustCandidate = AddonCandidate = PolicyCandidate = MemoryCandidate = MAX_UINTN;
+@@ -408,6 +411,9 @@ AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN Parent
+   Path = 3;
+   if (Depth == 0) { Path = 0; }
+   if ((Depth == 1) && (ParentPath == 0) && (NameLength == 7) && (CompareMem (Name, "chosen", 7) == 0)) { Path = 1; }
++  if (Path == 1) {
++    Memory->NvramChosen = Memory->NvramChosen == MAX_UINTN ? NodeStart : MAX_UINTN - 1;
++  }
+   if ((Depth == 2) && (ParentPath == 1) && (NameLength == 11) && (CompareMem (Name, "memory-map", 11) == 0)) { Path = 2; }
+   if ((Depth == 1) && (ParentPath == 0) && (NameLength == 5) && (CompareMem (Name, "pram", 5) == 0)) { Path = 4; }
+   if ((Path == 2) && (Candidate != MAX_UINTN)) {
+@@ -1165,6 +1171,12 @@ Boot (
+   if (Memory.Held < MEMORY_ADT_HELD_NONE) { ZeroMem (Tree + Memory.Held, MEMORY_PLAN_HELD_BYTES); }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
++  // IODTNVRAM reads the proxy once during kernel initialization. A failed
++  // optional restore leaves the configured proxy as it was.
++  if (Memory.NvramChosen < TreeSize) {
++    PianoNvramRestore (Request->Volume, (UINT8 *)Tree + Memory.NvramChosen, TreeSize - Memory.NvramChosen,
++                       CommandLine, sizeof (CommandLine));
++  }
+   PianoGhWdtPing ();   // stage: the boot plan is read from the ADT
+   (VOID)PianoGhWdtStage (0x22);
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+index c88c208..357d23e 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -26,6 +26,7 @@
+ [LibraryClasses]
+   BaseLib
+   BaseMemoryLib
++  DevicePathLib
+   CacheMaintenanceLib
+   DebugLib
+   DxeServicesTableLib
+@@ -41,6 +42,7 @@
+   gEfiSimpleFileSystemProtocolGuid ## CONSUMES
+   gEfiLoadedImageProtocolGuid ## CONSUMES
+   gEfiGraphicsOutputProtocolGuid ## CONSUMES
++  gEfiBlockIoProtocolGuid ## CONSUMES
+ 
+ [Guids]
+   gEfiFileInfoGuid
