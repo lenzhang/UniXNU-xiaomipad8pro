@@ -14,9 +14,9 @@
     "section": ["__DATA_CONST", "__const"],
     "symbols": ["_sysctl__machdep_piano_prime_spill_picks"]
   },
-  "PianoThermal c1 4320 MHz hispeed immediate": {
+  "PianoThermal c1 4320 MHz hispeed default": {
     "entry": "com.unixnu.driver.PianoThermal",
     "section": ["__TEXT_EXEC", "__text"],
-    "hex": ["1a1c8252fa3f00b9"]
+    "arm64_boot_arg_defaults": {"piano-cpufreq-hispeed1": 4320}
   }
 }

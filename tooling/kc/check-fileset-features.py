@@ -5,7 +5,9 @@
 Each input JSON maps check names to objects with an "entry" bundle ID and
 "section" as [segment, section]. A check can specify "strings" (UTF-8
 substrings), "hex" (byte sequences), "symbols" (exact Mach-O names) and
-"branches" (direct ARM64 branch targets named by Mach-O symbol).
+"branches" (direct ARM64 branch targets named by Mach-O symbol), and
+"arm64_boot_arg_defaults" (linked integer fallback values at a
+PE_parse_boot_argn call site).
 Pass the linker's --native symbol map for native entries with no symbol
 table. Symbol addresses must be inside the named section.
 """
@@ -28,6 +30,57 @@ def direct_branches(data, start):
         pc = start + offset * 4
         sites.setdefault(pc + delta * 4, []).append(hex(pc))
     return sites
+
+
+def arm64_signed(value, bits):
+    high = 1 << (bits - 1)
+    return (value ^ high) - high
+
+
+def arm64_boot_arg_default(kc, entry, data, start, name, value):
+    """Find the u32 fallback selected by an inlined bootArg call."""
+    cstring = next(sec for seg in entry['segments'] for sec in seg['sections']
+                   if sec['name'] == '__cstring' and sec['fileoff'])
+    key = kc.section_data(cstring).find(name.encode() + b'\0')
+    if key < 0:
+        raise ValueError(f'boot argument {name!r} is absent from the owning cstrings')
+    key_address = cstring['va'] + key
+    parser = next((addr for sym, _, index, _, addr in kc.symbols(kc.macho('com.apple.kernel'))
+                   if index and sym == '_PE_parse_boot_argn'), None)
+    code = [word for (word,) in struct.iter_unpack('<I', data)]
+    for i in range(len(code) - 8):
+        store, adrp, add, stack, size, call, load, compare, select = code[i:i + 9]
+        if store & 0xffc003e0 != 0xb90003e0 or call >> 26 != 0b100101:
+            continue
+        if adrp & 0x9f00001f != 0x90000000 or add & 0xffc003ff != 0x91000000:
+            continue
+        frame_offset = (store >> 10) & 0xfff
+        if (stack, size, compare) != (0x910003e1 | (frame_offset << 12), 0x52800082, 0x7100001f):
+            continue
+        register, result = store & 31, load & 31
+        if load != (0xb94003e0 | (frame_offset << 10) | result):
+            continue
+        if select != (0x1a800000 | (result << 16) | (register << 5) | (select & 31)):
+            continue
+        address = start + i * 4
+        immediate = ((adrp >> 5) & 0x7ffff) << 2 | ((adrp >> 29) & 3)
+        string = ((address + 4) & ~0xfff) + (arm64_signed(immediate, 21) << 12) + ((add >> 10) & 0xfff)
+        target = address + 20 + arm64_signed(call & 0x03ffffff, 26) * 4
+        if string != key_address or target != parser:
+            continue
+        # The release compiler keeps this constant in a callee-saved word
+        # register and can reuse it for multiple boot arguments (ac1 and hispeed1).
+        if not 19 <= register <= 28:
+            continue
+        for prior in range(i - 1, max(-1, i - 65), -1):
+            word = code[prior]
+            if word & 0xffe0001f == 0x52800000 | register:
+                actual = (word >> 5) & 0xffff
+                if actual == value:
+                    return {'value': actual, 'call_site': hex(address + 20),
+                            'default_load': hex(start + prior * 4), 'key_address': hex(key_address)}
+                break
+    raise ValueError(f'no linked {name}={value} fallback to PE_parse_boot_argn')
 
 
 def check_features(kc, checks, native_symbols):
@@ -77,6 +130,13 @@ def check_features(kc, checks, native_symbols):
                 if not sites:
                     raise ValueError(f'{name}: no direct branch to {symbol} from {segment},{section}')
                 found['branches'][symbol] = sites
+        if check.get('arm64_boot_arg_defaults'):
+            if section != '__text':
+                raise ValueError(f'{name}: boot argument checks require a __text section')
+            found['arm64_boot_arg_defaults'] = {
+                arg: arm64_boot_arg_default(kc, entry, data, start, arg, value)
+                for arg, value in check['arm64_boot_arg_defaults'].items()
+            }
         if not found:
             raise ValueError(f'{name}: no feature markers specified')
         evidence[name] = {'entry': check['entry'], 'section': check['section'], **found}
