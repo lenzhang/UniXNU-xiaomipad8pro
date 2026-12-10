@@ -835,17 +835,19 @@ struct Model {
     if (!dmaRd(kStreamFirst, h + hfi::kQWrite, &w) || !dmaRd(kStreamFirst, h + hfi::kQRead, &rd) || w == rd) return false;
     if (!dmaRd(kStreamFirst, base + 4 * rd, &size) || !size || size > 4096) return false;
     out.assign(size / 4, 0);
-    for (uint32_t i = 0; i < size / 4; ++i) dmaRd(kStreamFirst, base + 4 * ((rd + i) % (kHfiQueueBytes / 4)), &out[i]);
-    dmaWr(kStreamSecond, h + hfi::kQRead, (rd + size / 4) % (kHfiQueueBytes / 4));
-    return true;
+    for (uint32_t i = 0; i < size / 4; ++i)
+      if (!dmaRd(kStreamFirst, base + 4 * ((rd + i) % (kHfiQueueBytes / 4)), &out[i])) return false;
+    // The firmware queue table and rings use the non-pixel context for both reads and writes.
+    return dmaWr(kStreamFirst, h + hfi::kQRead, (rd + size / 4) % (kHfiQueueBytes / 4));
   }
   void qWrite(unsigned q, const std::vector<uint32_t> &msg)
   {
     const uint32_t h = qtbl() + hfi::qhdr(q), base = qtbl() + hfi::qbase(q);
     uint32_t w = 0;
     if (!dmaRd(kStreamFirst, h + hfi::kQWrite, &w)) return;
-    for (size_t i = 0; i < msg.size(); ++i) dmaWr(kStreamSecond, base + 4 * ((w + i) % (kHfiQueueBytes / 4)), msg[i]);
-    dmaWr(kStreamSecond, h + hfi::kQWrite, uint32_t((w + msg.size()) % (kHfiQueueBytes / 4)));
+    for (size_t i = 0; i < msg.size(); ++i)
+      if (!dmaWr(kStreamFirst, base + 4 * ((w + i) % (kHfiQueueBytes / 4)), msg[i])) return;
+    dmaWr(kStreamFirst, h + hfi::kQWrite, uint32_t((w + msg.size()) % (kHfiQueueBytes / 4)));
   }
   void reply(uint32_t type, uint32_t flags, const std::vector<uint32_t> &payload)
   {
