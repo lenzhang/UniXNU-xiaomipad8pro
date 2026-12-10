@@ -230,12 +230,17 @@ class NativePlacement:
         return result
 
 
-def check_vtable(kc, spec, definitions, sites, segments, stock):
+def check_vtable(kc, spec, definitions, sites, segments, base_sites, kernel_symbols):
     base_name, native_name = spec['base'], spec['class']
     base_symbol = f'__ZTV{len(base_name)}{base_name}'
     native_symbol = f'__ZTV{len(native_name)}{native_name}'
-    symbols = kc.symbols(kc.macho(spec['base_kext']))
-    base = next((value + kc_layout.BASE - kc.base for name, _, _, _, value in reversed(symbols) if name == base_symbol), None)
+    if spec['base_kext'] == KERNEL:
+        matches = kernel_symbols.get(base_symbol, ())
+        base = matches[0] if len(matches) == 1 else None
+    else:
+        symbols = kc.symbols(kc.macho(spec['base_kext']))
+        base = next((value + kc_layout.BASE - kc.base for name, _, _, _, value in reversed(symbols)
+                     if name == base_symbol), None)
     if base is None or native_symbol not in definitions:
         raise LinkError(f'vtable check: cannot find {base_symbol} / {native_symbol}')
     ours = definitions[native_symbol]
@@ -247,7 +252,7 @@ def check_vtable(kc, spec, definitions, sites, segments, stock):
         if slot in spec.get('ignore_slots', ()):
             continue
         offset = 16 + slot * 8
-        original, proposed = stock.get(base + offset), targets.get(ours + offset)
+        original, proposed = base_sites.get(base + offset), targets.get(ours + offset)
         original_target = original[0] if original else None
         proposed_target = proposed[0] if proposed else None
         if proposed_target is None or (proposed_target != original_target and not code_start <= proposed_target < code_end):
@@ -337,7 +342,7 @@ class CollectionLink:
                 return group[0]
         return None
 
-    def install_natives(self, sites, placement, const_to_text):
+    def install_natives(self, sites, placement, const_to_text, kernel_sites):
         if not self.natives:
             return [], {}
         for name in sorted(self.keep):
@@ -370,7 +375,9 @@ class CollectionLink:
         layout = allocator.plan(kexts)
         linked = []
         definitions_by_bundle = {}
-        stock = {site: (target, *auth) for site, target, *auth in sites}
+        # Kernel classes come from the replacement kernel, while kext bases use rebased stock pointers.
+        base_sites = {site: (target, *auth) for source in (sites, kernel_sites)
+                      for site, target, *auth in source}
         for (spec, kext), addresses in zip(kexts, layout):
             name = spec['bundle']
             try:
@@ -392,8 +399,9 @@ class CollectionLink:
             self.image[at:at + len(kmod)] = kmod
             for offset, fn in ((180, spec['start']), (188, spec['stop'])):
                 pointers.append((data['va'] + offset, definitions[fn], True, 0xe4fe, False, 0))
-            if spec.get('vtable'):
-                check_vtable(self.kc, spec['vtable'], definitions, pointers, segments, stock)
+            vtables = [spec['vtable']] if spec.get('vtable') else []
+            for vtable in vtables + spec.get('extra_vtables', []):
+                check_vtable(self.kc, vtable, definitions, pointers, segments, base_sites, self.symbols)
             for symbol, value in definitions.items():
                 self.native_exports[symbol].append(value)
             definitions_by_bundle[name] = definitions
@@ -458,7 +466,7 @@ class CollectionLink:
             bindings.retarget_branches(self.image, name, segment_map(self.entries[name]))
         sites, kext_targets = bindings.rebase()
         print(f'kexts: {len(sites)} chained pointers')
-        linked, definitions = self.install_natives(sites, placement, const_to_text)
+        linked, definitions = self.install_natives(sites, placement, const_to_text, kernel_sites)
         self.rebind_stand_ins(sites, kext_targets, definitions)
 
         const_start = self.top['__DATA_CONST']['va'] - self.kc.base

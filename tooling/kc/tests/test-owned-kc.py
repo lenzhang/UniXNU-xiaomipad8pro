@@ -362,11 +362,29 @@ class OwnedKCTests(unittest.TestCase):
         stock = {BASE + 0x110: (BASE + 0x300, True, 0x6497, True, 0)}
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            check(kc, spec, definitions, [(BASE + 0x210, BASE + 0x400, True, 0x6497, True, 0)], segments, stock)
+            check(kc, spec, definitions, [(BASE + 0x210, BASE + 0x400, True, 0x6497, True, 0)], segments, stock, {})
             with self.assertRaisesRegex(LinkError, 'Demo: strict vtable check failed'):
-                check(kc, spec, definitions, [(BASE + 0x210, BASE + 0x400, True, 0xa9a3, True, 0)], segments, stock)
+                check(kc, spec, definitions, [(BASE + 0x210, BASE + 0x400, True, 0xa9a3, True, 0)], segments, stock, {})
         self.assertIn('0 problem slots', output.getvalue())
         self.assertIn('vtable slot 0: driver PAC', output.getvalue())
+
+    def test_kernel_vtable_uses_linked_symbols_and_threaded_pointers(self):
+        check = runpy.run_path(str(HERE / 'kc-build.py'))['check_vtable']
+        spec = {'base': 'Base', 'base_kext': 'com.apple.kernel', 'class': 'Demo',
+                'slots': 1, 'check_pac': True}
+        definitions = {'__ZTV4Demo': BASE + 0x200}
+        kernel_symbols = {'__ZTV4Base': [BASE + 0x100]}
+        segments = {'__TEXT_EXEC': {'va': BASE + 0x400, 'data': b'\0' * 32}}
+        base_sites = {BASE + 0x110: (BASE + 0x300, True, 0x6497, True, 0)}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            check(None, spec, definitions, [(BASE + 0x210, *base_sites[BASE + 0x110])],
+                  segments, base_sites, kernel_symbols)
+            with self.assertRaisesRegex(LinkError, 'Demo: strict vtable check failed'):
+                check(None, spec, definitions, [(BASE + 0x210, BASE + 0x308, True, 0x6497, True, 0)],
+                      segments, base_sites, kernel_symbols)
+        self.assertIn('0 problem slots', output.getvalue())
+        self.assertIn('1 problem slots', output.getvalue())
 
 
 if __name__ == '__main__':

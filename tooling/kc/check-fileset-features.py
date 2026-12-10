@@ -7,7 +7,8 @@ Each input JSON maps check names to objects with an "entry" bundle ID and
 substrings), "hex" (byte sequences), "symbols" (exact Mach-O names) and
 "branches" (direct ARM64 branch targets named by Mach-O symbol), and
 "arm64_boot_arg_defaults" (linked integer fallback values at a
-PE_parse_boot_argn call site).
+PE_parse_boot_argn call site). "vtable_slots" maps a Mach-O vtable symbol to
+byte offsets from its address point and the expected target symbol at each offset.
 Pass the linker's --native symbol map for native entries with no symbol
 table. Symbol addresses must be inside the named section.
 """
@@ -83,8 +84,28 @@ def arm64_boot_arg_default(kc, entry, data, start, name, value):
     raise ValueError(f'no linked {name}={value} fallback to PE_parse_boot_argn')
 
 
+def check_vtable_slots(tables, symbols, targets, start, end):
+    evidence = {}
+    for table, slots in tables.items():
+        address = symbols.get(table, 0)
+        if not start <= address < end:
+            raise ValueError(f'{table} is outside the owning section')
+        evidence[table] = {}
+        for offset, symbol in slots.items():
+            displacement = int(offset, 0)
+            site = address + 16 + displacement  # Skip offset-to-top and RTTI.
+            if displacement < 0 or displacement % 8 or site + 8 > end:
+                raise ValueError(f'{table}+{offset} is outside the owning section or unaligned')
+            target = targets.get(site)
+            if target is None or target != symbols.get(symbol):
+                raise ValueError(f'{table}+{offset} does not resolve to {symbol}')
+            evidence[table][offset] = {'site': hex(site), 'target': hex(target), 'symbol': symbol}
+    return evidence
+
+
 def check_features(kc, checks, native_symbols):
     evidence = {}
+    targets = None
     for name, check in checks.items():
         entry = kc.macho(check['entry'])
         segment, section = check['section']
@@ -110,7 +131,7 @@ def check_features(kc, checks, native_symbols):
                     raise ValueError(f'{name}: {key} marker {needle!r} absent from {segment},{section}')
                 found[key][needle] = hex(start + offset)
 
-        if check.get('symbols') or check.get('branches'):
+        if check.get('symbols') or check.get('branches') or check.get('vtable_slots'):
             symbols = dict(native_symbols)
             symbols.update((sym, va) for sym, _, index, _, va in kc.symbols(entry) if index and va)
         if check.get('symbols'):
@@ -137,6 +158,13 @@ def check_features(kc, checks, native_symbols):
                 arg: arm64_boot_arg_default(kc, entry, data, start, arg, value)
                 for arg, value in check['arm64_boot_arg_defaults'].items()
             }
+        if check.get('vtable_slots'):
+            if targets is None:
+                targets = {site: target for site, _, target, *_ in kc.chained_sites()}
+                kernel_symbols = {sym: va for sym, _, index, _, va in kc.symbols(kc.macho('com.apple.kernel'))
+                                  if index and va}
+            found['vtable_slots'] = check_vtable_slots(check['vtable_slots'], kernel_symbols | symbols,
+                                                      targets, start, end)
         if not found:
             raise ValueError(f'{name}: no feature markers specified')
         evidence[name] = {'entry': check['entry'], 'section': check['section'], **found}

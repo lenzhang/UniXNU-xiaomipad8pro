@@ -24,5 +24,21 @@
       "IOProbeScore": 40,
       "IOMatchCategory": "PianoFastrpc"
     }
-  }
+  },
+  "vtable": {
+    "class": "PianoFastrpc",
+    "base": "IOService",
+    "base_kext": "com.apple.kernel",
+    "slots": 272,
+    "check_pac": true
+  },
+  "extra_vtables": [
+    {
+      "class": "PianoFastrpcUserClient",
+      "base": "IOUserClient",
+      "base_kext": "com.apple.kernel",
+      "slots": 306,
+      "check_pac": true
+    }
+  ]
 }

@@ -1,0 +1,17 @@
+{
+  "FastRPC service and user-client vtable entries": {
+    "entry": "com.unixnu.driver.PianoFastrpc",
+    "section": ["__DATA_CONST", "__const"],
+    "vtable_slots": {
+      "__ZTV12PianoFastrpc": {
+        "0x2c8": "__ZNK15IORegistryEntry11getPropertyEPK8OSSymbol"
+      },
+      "__ZTV22PianoFastrpcUserClient": {
+        "0x2c8": "__ZNK15IORegistryEntry11getPropertyEPK8OSSymbol",
+        "0x910": "__ZN12IOUserClient12initWithTaskEP4taskPvjP12OSDictionary",
+        "0x918": "__ZN22PianoFastrpcUserClient12initWithTaskEP4taskPvj",
+        "0x920": "__ZN22PianoFastrpcUserClient11clientCloseEv"
+      }
+    }
+  }
+}
