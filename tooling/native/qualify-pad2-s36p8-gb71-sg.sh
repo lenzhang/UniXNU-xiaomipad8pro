@@ -359,10 +359,13 @@ driver_evidence() {
 }
 
 kernel_evidence() {
-    local label=$1
+    local label=$1 filter='eventMessage CONTAINS "piano-arm-isa:" OR eventMessage CONTAINS "PianoA830"'
+    if [[ $lane == cdsp ]]; then
+        filter='eventMessage CONTAINS "PianoCdsp" OR eventMessage CONTAINS "PianoFastrpc"'
+    fi
     /sbin/dmesg > "$evidence/$label-dmesg.txt" 2>&1 || :
     /usr/bin/log show --last boot --style compact \
-        --predicate 'process == "kernel" AND (eventMessage CONTAINS "piano-arm-isa:" OR eventMessage CONTAINS "PianoA830")' \
+        --predicate "process == \"kernel\" AND ($filter)" \
         > "$evidence/$label-kernel-log.txt" 2>&1 || :
     grep -h 'piano-arm-isa: cpu=' "$evidence/"{*-dmesg.txt,*-kernel-log.txt,boot-console-isa.txt} 2>/dev/null |
         tr -d '\r' | sort -u > "$evidence/piano-arm-isa.txt" || :
@@ -551,7 +554,7 @@ probe_cdsp() {
             state=$(record_cdsp)
             printf '%s\n' "$state" > "$evidence/after-probe.log"
             grep -Eq '^piano-cdsp .* up=1([[:space:]]|$)' <<< "$state"
-            grep -Eq '^piano-fastrpc .* up=1([[:space:]]|$)' <<< "$state"
+            grep -Eq '^piano-fastrpc .* stage=8 .* up=1([[:space:]]|$)' <<< "$state"
             /usr/sbin/ioreg -p IODeviceTree -n chosen -d1 -w0 | grep '"piano-fastrpc-dma"' > "$evidence/loader-dma.log"
             cat "$evidence/probe.log" "$evidence/probe-reopen.log"
             return
@@ -571,7 +574,7 @@ tablet_main() {
     case "$action" in
         apply)
             ram_gate > "$evidence/ram-gate.txt"
-            if [[ $lane == gb71 ]]; then kernel_evidence boot; fi
+            kernel_evidence boot
             [[ $(sha "$STAGE/SHA256SUMS") == "$S3_SUMS" ]] || fail 'Expected the s3 userland on the resumed store.'
             touch "$spool/apply-attempted"
             apply_stage "$spool/s36p8" "$stage_sums"
@@ -581,7 +584,7 @@ tablet_main() {
             desktop_gate
             ;;
         bench) bench "$upload" "$phases" ;;
-        cdsp) probe_cdsp ;;
+        cdsp) (trap 'kernel_evidence after' EXIT; probe_cdsp) ;;
         restore)
             local settings_rc=0
             if [[ -e $spool/calculator-install-attempted ]]; then
