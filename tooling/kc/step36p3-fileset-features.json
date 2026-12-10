@@ -1,0 +1,7 @@
+{
+  "PianoCdsp outbound SMP2P item 432": {
+    "entry": "com.unixnu.driver.PianoCdsp",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["SMEM item 432 (master-kernel outbound) under TCSR mutex 3 (0x1f43000)"]
+  }
+}
