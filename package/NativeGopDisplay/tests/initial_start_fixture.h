@@ -23,6 +23,7 @@ using IOReturn = int;
 enum {
   kIOReturnSuccess = 0,
   kIOReturnUnsupported = static_cast<int>(0xe00002c7u),
+  kIOReturnBusy = static_cast<int>(0xe00002d5u),
   kIOReturnNotReady = static_cast<int>(0xe00002d8u),
   kIOReturnAborted = static_cast<int>(0xe00002ebu),
   kIOReturnOffline = static_cast<int>(0xe00002d7u),
@@ -860,9 +861,11 @@ void testInternalDisplayOpen()
   for (unsigned i = 0; i < gopmodes::kMaxTimings; ++i)
     assert(d.fModeIDs->setObject(nullptr));
   d.fModeGate = Event::commandGate(&d);
-  d.status = kIOReturnNotReady;
-  assert(d.set_digital_out_mode(100, 1002) == kIOReturnNotReady);
-  assert(d.fRefreshHz == 120 && d.fPendingDynamicMode == gopmodes::kMaxTimings && d.online);
+  for (int status : {kIOReturnBusy, kIOReturnNotReady}) {
+    d.status = status;
+    assert(d.set_digital_out_mode(100, 1002) == kIOReturnNotReady);
+    assert(d.fRefreshHz == 120 && d.fPendingDynamicMode == gopmodes::kMaxTimings && d.online);
+  }
   d.status = kIOReturnAborted;
   d.reportedHz = 120;
   assert(d.set_digital_out_mode(100, 1002) == kIOReturnAborted);
