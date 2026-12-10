@@ -2379,10 +2379,10 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const unsigned packSource = perf::batteryTemp(adcBatt, skinIn_[perf::kSkinBattery], battChargeValid_, battChargeMilli_, battMilli);
   const bool battValid = packSource != 0;
   batteryGuard_.update(battValid, battMilli);
-  // Keep the full-OPP release point when an explicit trip is at or below the cool recovery threshold.
+  // Keep the full-OPP release point when the trip is the stock one or leaves at least 3 C above the cool recovery threshold.
   const bool coolRecovery = perf::coolJunctionRecovery(fullNow && perfNow == 1 && highNow && envOn &&
                                                        !gArgs.fullReleaseGiven &&
-                                                       (!trips.hotDeci || trips.hotDeci > kCoolRecoveryDeci),
+                                                       coolRecoveryUnderTrip(trips.hotDeci),
                                                        skin_, batteryGuard_.level());
   if (coolRecovery) trips.releaseDeci = kCoolRecoveryDeci;
   if (coolRecovery != coolRecovery_) {

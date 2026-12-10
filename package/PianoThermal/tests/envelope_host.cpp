@@ -10,6 +10,7 @@
 #include "../../include/PianoDarkIdle.h"
 #include <cstdio>
 #include <initializer_list>
+#include <string>
 
 using namespace pianothermal;
 using namespace pianothermal::perf;
@@ -204,6 +205,95 @@ static void testCoolJunctionRecovery()
       CHECK(sample(850, 235, false) && g.limit() == 0);
     }
   }
+}
+
+// The automatic full-OPP release point against the ceiling piano-cpufreq-hot: it serves the stock trips (0) or a ceiling at least
+// kCoolRecoveryMarginDeci above 92 C (95 C, the default); 93 or 94 C would recover one degree under their step-down point.
+static void testCoolRecoveryUnderTrip()
+{
+  CHECK(kCoolRecoveryDeci + kCoolRecoveryMarginDeci == 950);   // the default 95 C ceiling keeps the 92 C point: unchanged
+  CHECK(coolRecoveryUnderTrip(0));                             // the stock trips
+  for (int32_t hot = 400; hot <= 1180; hot += 10)              // every reachable ceiling (piano-cpufreq-hot clamps 40..118 C)
+    CHECK(coolRecoveryUnderTrip(hot) == (hot >= 950));
+}
+
+// A model of the limit cycle an explicit 93 C trip with the 92 C automatic release would trade: sustained load at the top OPP
+// heats the cpu zone past the trip, the thermally limited cluster falls under the release point; the real Governor (step 5 ms,
+// rise 100 ms) polls the real sensorHot()/sensorRelease() numbers with a small deterministic noise on every sample.
+struct CycleResult {
+  unsigned polls = 0, flips = 0, stepDowns = 0, recoveries = 0;   // limited/unlimited flips; step down / level up
+};
+static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
+{
+  const Sensor &sensor = kMap[1].sensors[kMap[1].cpuFirst];
+  Governor g;
+  GovernorConfig config;
+  config.stepMs = 5;
+  config.riseMs = 100;
+  g.init(CpuMode::govern, config, kNcc1, 16, 15, 15);
+  const int32_t hot = sensorHot(sensor, trips);
+  const int32_t release = sensorRelease(sensor, trips);
+  const unsigned top = g.count() - 1u;
+  CycleResult r;
+  uint32_t lcg = 1;
+  for (uint64_t ms = 0; ms < 240 * 5ull; ms += 5) {
+    lcg = lcg * 1103515245u + 12345u;
+    const int32_t noise = int32_t((lcg >> 16) % 10u);   // 0..9 deci-C, the same sequence every run
+    // At the top OPP the load crosses the step-down point; limited, the zone hovers under the release point.
+    const int32_t junction = (g.limit() == top ? hot + 10 : 910) + noise;
+    const unsigned before = g.limit();
+    g.thermal({true, junction - hot, junction - release, false}, ms);
+    const unsigned after = g.limit();
+    ++r.polls;
+    r.stepDowns += after < before;
+    r.recoveries += after > before;
+    r.flips += (before == top) != (after == top);
+  }
+  return r;
+}
+
+static void testCoolRecoveryLimitCycle()
+{
+  const Sensor &sensor = kMap[1].sensors[kMap[1].cpuFirst];
+  // The old rule at 93 C: step down at 93, full-OPP recovery under 92: 1 C of hysteresis with noise and the load that follows
+  // every recovery; the model flips the limited/unlimited state 21 times over the 240 polls.
+  const ClusterTrips oldTrips{930, kCoolRecoveryDeci};
+  CHECK(sensorHot(sensor, oldTrips) == 930 && sensorRelease(sensor, oldTrips) == 920);
+  const CycleResult old = runCoolRecoveryCycle(oldTrips);
+  CHECK(old.polls == 240 && old.flips == 21 && old.stepDowns == 11 && old.recoveries == 10);
+  // The new rule at 93 C: the ordinary release point, 88 C, at least 3 C under the trip; the same samples settle after the
+  // first step-down: no limit cycle, no recovery.
+  const ClusterTrips newTrips{930, 0};
+  const int32_t newRelease = sensorRelease(sensor, newTrips);
+  CHECK(newRelease == 880 && newRelease <= 930 - kCoolRecoveryMarginDeci);
+  const CycleResult settled = runCoolRecoveryCycle(newTrips);
+  CHECK(settled.flips == 1 && settled.stepDowns == 1 && settled.recoveries == 0);
+  // 94 C: the ordinary release is 89 C. The default 95 C keeps the 92 C point with a margin of exactly 3 C: unchanged.
+  CHECK(sensorRelease(sensor, ClusterTrips{940, 0}) == 890);
+  const ClusterTrips def{950, kCoolRecoveryDeci};
+  CHECK(sensorRelease(sensor, def) == kCoolRecoveryDeci && 950 - kCoolRecoveryDeci == kCoolRecoveryMarginDeci);
+}
+
+// PianoThermal.cpp is the kext's, not compiled here: pin its text. cpuTick selects the automatic release through the helper, and
+// the rule's old expression is gone (a scratch copy with it put back is the mutant this kills). The source is found from the
+// tests directory (the build line above) or the repository's root (the CI's entry).
+static void testCoolRecoveryCallSite()
+{
+  const char *candidates[] = {"../PianoThermal.cpp", "package/PianoThermal/PianoThermal.cpp"};
+  std::string text;
+  for (const char *path : candidates) {
+    if (FILE *file = std::fopen(path, "r")) {
+      char buffer[4096];
+      size_t n;
+      while ((n = std::fread(buffer, 1, sizeof buffer, file)) > 0)
+        text.append(buffer, n);
+      std::fclose(file);
+      break;
+    }
+  }
+  CHECK(!text.empty());
+  CHECK(text.find("coolRecoveryUnderTrip(trips.hotDeci)") != std::string::npos);
+  CHECK(text.find("trips.hotDeci > kCoolRecoveryDeci") == std::string::npos);
 }
 
 static void testBatteryGuard()
@@ -479,6 +569,9 @@ int main()
   testSkinApproach();
   testJunctionTrips();
   testCoolJunctionRecovery();
+  testCoolRecoveryUnderTrip();
+  testCoolRecoveryLimitCycle();
+  testCoolRecoveryCallSite();
   testBatteryGuard();
   testModel();
   testGpuPowerState();

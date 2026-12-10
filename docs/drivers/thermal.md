@@ -1027,8 +1027,9 @@ stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay
 
 - **Junction**. `piano-cpufreq-hot` defaults to 95 °C, accepts explicit 40–105 °C settings, and uses the stock 105/118 °C DT
   passive trips when set to `0`. In High Power with `perf=1`, `fullopp=1`, the safety-envelope policy, valid skin under 40.5 °C
-  and a normal battery, the governor recovers one OPP per configured recovery interval below 92 °C. A configured passive trip
-  at or below 92 °C keeps the ordinary full-OPP release (87 °C by default, bounded by the trip). An explicit
+  and a normal battery, the governor recovers one OPP per configured recovery interval below 92 °C. That 92 °C release applies
+  with the stock trips or a `piano-cpufreq-hot` ceiling of at least 95 °C, 3 °C above it; an explicit 93 or 94 °C ceiling keeps the
+  ordinary release (5 °C under the ceiling, or `piano-cpufreq-release`), never recovering under its own step-down point. An explicit
   `piano-cpufreq-fullopp-release` also takes priority. `machdep.piano_cpufreq_state` reports whether the 92 °C release is
   selected as `cool_recovery`. Changing the selection resets the recovery timer. Emergency trips remain in force.
 - **Skin touch safety** (`machdep.piano_cpufreq_skin_policy`, root 0/1, boot default `piano-cpufreq-skin-policy`, 1; 0 = the
