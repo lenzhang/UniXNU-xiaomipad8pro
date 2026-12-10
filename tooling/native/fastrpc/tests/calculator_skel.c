@@ -14,11 +14,16 @@ typedef union {
 
 int calculator_skel_invoke(uint32_t scalars, CalculatorArg *args)
 {
-    /* Method 0 takes two u32 inputs and one u32 output. */
-    if ((scalars & 0x1fffffffu) != 0x00020100u || !args)
+    const unsigned method = (scalars >> 24) & 0x1f;
+    const unsigned inputs = (scalars >> 16) & 0xff;
+    const unsigned outputs = (scalars >> 8) & 0xff;
+    if (method != 0 || inputs < 2 || outputs == 0 || !args)
         return 2;
-    for (size_t i = 0; i < 3; ++i) {
-        if (!args[i].buf.pv || args[i].buf.len < sizeof(uint32_t))
+
+    /* The output follows the input buffers in FastRPC's argument array. */
+    const unsigned used[] = { 0, 1, inputs };
+    for (size_t i = 0; i < sizeof used / sizeof used[0]; ++i) {
+        if (!args[used[i]].buf.pv || args[used[i]].buf.len < sizeof(uint32_t))
             return 2;
     }
 
@@ -26,6 +31,6 @@ int calculator_skel_invoke(uint32_t scalars, CalculatorArg *args)
     __builtin_memcpy(&lhs, args[0].buf.pv, sizeof lhs);
     __builtin_memcpy(&rhs, args[1].buf.pv, sizeof rhs);
     const uint32_t sum = lhs + rhs;
-    __builtin_memcpy(args[2].buf.pv, &sum, sizeof sum);
+    __builtin_memcpy(args[inputs].buf.pv, &sum, sizeof sum);
     return 0;
 }
