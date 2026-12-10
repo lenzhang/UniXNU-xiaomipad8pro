@@ -88,7 +88,7 @@ struct Bench {
   uint64_t now = 1000, control = 0;
   uint32_t rdo = fixedRdo(1, 3000), bus = 5000, icl = 100, fcc = 500, enable = 1, fv = 4400;
   bool connected = true, fwReady = true, ignoreFixed5 = false, cpOff = true, packsFresh = true;
-  bool hub = false, sleeping = false;
+  bool hub = false, provider = false, sleeping = false;
   uint32_t wakes = 0;
   int measuredIbusMa = 0, hwAicl = -1;
   unsigned overridePpsMa = 0, overridePpsMv = 0;
@@ -138,7 +138,7 @@ struct Bench {
            (w.property == PIANO_CHG_QC_VOLT && w.value == 9000);
   }
   void decide() {
-    ChargeLink::fill(link.in, m, view(), false, m.pd_buck || opt.hv == 2);
+    ChargeLink::fill(link.in, m, view(), link.cfg.own_bus || link.cfg.hv_caps, m.pd_buck || opt.hv == 2);
     piano_charge_decide(&link.cfg, &link.in, &link.st, &link.plan);
     for (unsigned i = 0; i < link.plan.writes; ++i) {
       const auto w = link.plan.write[i];
@@ -206,7 +206,7 @@ struct Bench {
         if (command == 6) {cci |= 16u << 8; piano_contract_put32(msg, 0x4046); msg[4] = 1; msg[5] = 0;}
         else if (command == 0x12) {
           cci |= 9u << 8;
-          const uint32_t partner = hub && connected ? (1u << 21) | (2u << 29) : 0;
+          const uint32_t partner = hub && connected ? (1u << 21) | (2u << 29) | (uint32_t(provider) << 20) : 0;
           piano_contract_put32(msg, partner | (connected ? 1u << 19 : 0) | (ch.pd && connected ? 3u : 1u) << 16);
           piano_contract_put32(msg + 4, ch.pd && connected ? rdo : 0);
         }

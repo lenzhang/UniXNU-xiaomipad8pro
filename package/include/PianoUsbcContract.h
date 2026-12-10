@@ -81,6 +81,7 @@ void piano_usbc_status(PianoUsbcStatus *out);
  * authentication or cleanup is pending and no codec write is in flight — the same condition PianoPower
  * requires before it grants a source lease (PianoPower/FirmwareSource.h). Published while the source lease is on. */
 #define PIANO_USBC_HOST_POWER_SETTLED 8u
+#define PIANO_USBC_HOST_STATUS_HELD 16u /* prior connector status, bounded while the indication resolves */
 typedef struct {
     uint32_t version, owned, ready, valid, generation, seq;
     uint64_t updated_ms, expires_ms;

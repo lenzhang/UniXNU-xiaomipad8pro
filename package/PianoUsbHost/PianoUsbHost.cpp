@@ -1471,10 +1471,9 @@ int appleUpBounded(uint64_t deadline, bool (*keep)(void *) = nullptr, void *cont
   thread_deallocate(t);
   const uint64_t local = nowMs() + 25000;
   const uint64_t end = deadline < local ? deadline : local;
-  uint64_t stoppingAt = end;
-  while (!__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE) && nowMs() < stoppingAt) {
-    const uint64_t stop = nowMs() + 2000;
-    if ((hostSleeping() || (keep && !keep(context))) && stop < stoppingAt) stoppingAt = stop;
+  AppleStartWait wait{end};
+  while (!__atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE) && nowMs() < wait.until) {
+    if (!wait.pending(nowMs(), !hostSleeping() && (!keep || keep(context)))) break;
     IOSleep(10);
   }
   const uint32_t result = __atomic_load_n(&gAppleStarted, __ATOMIC_ACQUIRE);
@@ -1829,11 +1828,8 @@ bool liveStrictGate(bool fresh, PortWitnesses w, bool sinkHost, uint32_t generat
   PianoUsbcPlan plan{};
   piano_usbc_plan(&plan);
   plan = planWithoutOwnLease(plan, ownLease);
-  if (planDiscardsPan(plan, generation) ||
-      (!plan.pan && (pan.generation != generation || pan.receivedMs < panAfter))) {
-    pan = {};
-    w.panSeen = false;
-  }
+  pan = selectHostPan(plan, pan, generation, panAfter);
+  if (!pan.port.full) w.panSeen = false;
   const bool committed = planCommitsPan(plan, pan, generation);
   return strictHostGate(fresh, w, sinkHost, pan, generation, nowMs(), panAfter, route, loanActive, committed,
                         plan.version == PIANO_USBC_PLAN_VERSION ? plan.epoch : 0, gSw.nopan, &plan, noPanAdmit);
@@ -2565,7 +2561,10 @@ void portManager(IOService *self)
         const auto reclaim = gSw.strict && gArgs.smmu == 2 ? pianousb::kAskReclaimFault : pianousb::kAskReclaim;
         const bool reclaimed = safe && dwc3Ask(reclaim, 5000) == pianousb::kHoDevice;
         gLoan.returned(safe, safe, reclaimed);
-        if (reclaimed && !rs.failedThisConnection) gLoan.retryAdmission();
+        if (reclaimed) {
+          piano_usbc_plan_report(PIANO_USBC_FN_USB2HOST, planEpoch, PIANO_USBC_HOLDER_WAITING, gSw.host);
+          if (!rs.failedThisConnection) gLoan.retryAdmission();
+        }
       }
       note("usb-a2b late Apple start retired: %s", safe ? "controller safe to return" : "controller held");
     }
@@ -2688,6 +2687,7 @@ void portManager(IOService *self)
     // stack stands down for the loan and the reverse gate may arm the boost. Until then the role decision stands but
     // the ticket waits — charging is never refused, it finishes its stand-down first.
     const bool powerSettled = !needsSource || !shared || sourcePowerSettled(previous, nowMs());
+    const bool holdingStatus = shared && (previous.host_flags & PIANO_USBC_HOST_STATUS_HELD);
     bool noPanAdmit = false;
     const bool hostWitness = legacyWitness && (!needsSource || gSw.source) &&
         powerReady && (!gSw.strict || liveStrictGate(ucsiFresh, w, sinkHost, portGeneration, panAfter, &route, gLive.active,
@@ -2773,7 +2773,7 @@ void portManager(IOService *self)
         a = SwitchAction::toDevice;
       } else a = SwitchAction::none;
     }
-    if (a == SwitchAction::toHost && gLoan.canBegin()) {
+    if (a == SwitchAction::toHost && gLoan.canBegin() && !holdingStatus) {
       __atomic_store_n(&gSleepWork, true, __ATOMIC_SEQ_CST);
       if (hostSleeping()) {
         a = SwitchAction::none;
@@ -2831,6 +2831,7 @@ void portManager(IOService *self)
           PortWitnesses witness;
           const uint64_t checkedAt = nowMs();
           stillEligible = latest.generation == previous.generation && observePort(witness, latest, checkedAt) &&
+                          !(latest.host_flags & PIANO_USBC_HOST_STATUS_HELD) &&
                           (!realAppleLoan || observedHostPowerReady(latest, checkedAt)) &&
                           (!needsSource || source.valid(latest, checkedAt)) &&
                           (!needsSource || sourcePowerSettled(latest, checkedAt));
@@ -2950,7 +2951,7 @@ void portManager(IOService *self)
     // Sleep until woken or the next deadline (none: no timer at all).
     uint64_t deadline = shared ? nowMs() + 1000 : ucsiOn ? c.deadline() : 0;
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
-    if (gLoan.canBegin() && !testLoan) earliest(rs.deadline());
+    if (gLoan.canBegin() && !testLoan && !holdingStatus) earliest(rs.deadline());
     if (gLive.active) {
       earliest(gLive.nextPoll);
       if (gLoan.deadline > nowMs()) earliest(gLoan.deadline);

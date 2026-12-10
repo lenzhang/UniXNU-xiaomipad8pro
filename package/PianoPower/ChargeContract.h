@@ -118,6 +118,9 @@ typedef struct {
     /* Published snapshot. valid means PD sink + complete source list + decoded
      * RDO, status_valid also covers an observed non-PD/disconnected source. */
     uint32_t generation, seq;
+    uint32_t port_generation;      /* link and connector identity, independent of the charging contract */
+    uint64_t port_probe_ms;        /* first unresolved connector indication */
+    uint8_t port_revoked;
     uint8_t valid, status_valid, connector, connected, sink, pd, protocol, object, pdos;
     uint16_t version, status_change;
     uint32_t cci, rdo, source_pdo[7], mv, ma, source_ma;
@@ -250,11 +253,26 @@ static inline void piano_contract_invalidate(PianoChargeContract *c, int error, 
     if (new_generation) ++c->generation;
 }
 static inline void piano_contract_link(PianoChargeContract *c, int up) {
-    uint32_t generation = c->generation + 1, seq = c->seq;
+    uint32_t generation = c->generation + 1, port_generation = c->port_generation + 1, seq = c->seq;
     uint8_t fallback = c->pdo_fallback, canon = c->pdo_canon;
-    piano_contract_init(c); c->generation = generation; c->seq = seq; c->pdo_fallback = fallback; c->pdo_canon = canon;
+    piano_contract_init(c); c->generation = generation; c->port_generation = port_generation;
+    c->seq = seq; c->pdo_fallback = fallback; c->pdo_canon = canon;
     c->linked = (uint8_t)(up != 0); c->wanted = 0;
     c->stage = up ? PianoContractProbe : PianoContractIdle;
+}
+static inline void piano_contract_revoke_port(PianoChargeContract *c) {
+    if (!c->port_revoked) ++c->port_generation;
+    c->port_revoked = 1;
+}
+
+static inline void piano_contract_check_port(PianoChargeContract *c, uint32_t flags, uint8_t bytes,
+                                             const uint8_t *status) {
+    const uint32_t connected = 1u << 19, identity = connected | (1u << 20) | (7u << 29);
+    if (c->status_bytes < 9 || !(c->status_flags & connected)) return;
+    const int flipped = c->version >= 0x200 && c->status_bytes >= 11 && bytes >= 11 &&
+                        ((status[10] ^ c->status_raw[10]) & (1u << 6));
+    if (((flags ^ c->status_flags) & identity) || flipped || (c->connector_event && (flags & (1u << 14))))
+        piano_contract_revoke_port(c);
 }
 static inline void piano_contract_refresh(PianoChargeContract *c) { c->wanted = 1; }
 static inline void piano_contract_allow_firmware_pdos(PianoChargeContract *c, int allow) {
@@ -462,6 +480,9 @@ static inline void piano_contract_publish(PianoChargeContract *c, uint64_t now_m
               c->pd != c->stage_pd || c->rdo != c->stage_rdo || c->pdos != c->stage_pdos);
     for (i = 0; i != c->stage_pdos; ++i) if (c->status_valid && c->source_pdo[i] != c->stage_pdo[i]) changed = 1;
     if (changed) ++c->generation;
+    piano_contract_check_port(c, c->stage_flags, c->stage_status_bytes, c->stage_status_raw);
+    c->port_revoked = 0;
+    c->port_probe_ms = 0;
     c->status_valid = 1; c->valid = (uint8_t)valid;
     c->connected = c->stage_connected; c->sink = c->stage_sink; c->pd = c->stage_pd;
     c->status_flags = c->stage_flags; c->status_change = c->stage_change;
@@ -555,6 +576,10 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
         piano_contract_fail(c, PIANO_CONTRACT_CCI, 0); return -1;
     }
     if (((cci >> 1) & 127u) && !c->connector_event) {
+        if (!c->port_probe_ms) {
+            const uint64_t first = c->notify_pending ? c->notify_ms : now_ms;
+            c->port_probe_ms = first ? first : 1;
+        }
         c->connector_event = 1; piano_contract_invalidate(c, PIANO_CONTRACT_CHANGED, 1);
     }
     notify_resolved = c->notify_pending;
@@ -633,6 +658,8 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
     } else if (c->stage == PianoContractStatus || c->stage == PianoContractVerify) {
         if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { piano_contract_fail(c, PIANO_CONTRACT_PAYLOAD, 0); return -1; }
         flags = piano_contract_u32(message); rdo = piano_contract_u32(message + 4);
+        piano_contract_check_port(c, flags, (uint8_t)payload, message);
+        if (!c->port_revoked) c->port_probe_ms = 0;  /* identity confirmed while the PDO reads continue */
         if (c->stage == PianoContractVerify) {
             if ((flags & 0xffff0000u) != (c->stage_flags & 0xffff0000u) || rdo != c->stage_rdo) {
                 piano_contract_invalidate(c, PIANO_CONTRACT_CHANGED, 1);

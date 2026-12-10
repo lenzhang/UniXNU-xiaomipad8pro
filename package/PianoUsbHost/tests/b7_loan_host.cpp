@@ -605,6 +605,44 @@ static void testOwnLeaseAndRetry()
   assert(loan.phase == LoanPhase::held && !loan.begin(10000, 3600000, false));   // a held controller never retries
 }
 
+static void testStartDetachAndReadmission()
+{
+  AppleStartWait starting{25000};
+  assert(starting.pending(100, true) && starting.until == 25000);
+  assert(starting.pending(150, false) && starting.until == 2150);
+  assert(starting.pending(1000, true) && starting.until == 2150);
+  assert(!starting.pending(2150, true));
+  ControllerLoan loan;
+  assert(loan.begin(100, 25000, false) && loan.returning());
+  loan.returned(false, false, false);
+  assert(!loan.canBegin());
+  loan.returned(true, true, true);   // the Apple worker completed and could finally be stopped
+  loan.retryAdmission();
+  assert(loan.canBegin());
+
+  RoleSwitch rs;
+  rs.enabled = true;
+  assert(rs.step(Role::host, true, 100) == SwitchAction::none);
+  assert(rs.step(Role::host, true, 1100) == SwitchAction::toHost);
+  rs.rearm(1200);
+  assert(rs.step(Role::host, true, 2199) == SwitchAction::none);
+  assert(rs.step(Role::host, true, 2200) == SwitchAction::toHost);
+
+  PianoUsbcPlan plan{};
+  plan.version = PIANO_USBC_PLAN_VERSION;
+  plan.valid = plan.connected = 1;
+  plan.generation = 5;
+  plan.epoch = 12;
+  PanWitness old;
+  old.generation = 5;
+  old.receivedMs = 125;
+  old.port.full = true;
+  old.port.mux = kMuxDp4;
+  assert(!selectHostPan(plan, old, 5, 0).port.full); // same DSP generation, previous connector epoch
+  plan.pan = 1;
+  assert(selectHostPan(plan, old, 5, 0).port.full);
+}
+
 int main()
 {
   testActiveEndpoints();
@@ -614,5 +652,6 @@ int main()
   testRepeater();
   testSourceSettleAndDfp();
   testOwnLeaseAndRetry();
+  testStartDetachAndReadmission();
   std::puts("b7_loan_host: PASS");
 }

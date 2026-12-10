@@ -108,8 +108,8 @@ typedef struct {
 /* Implemented by PianoPower (PianoUsbcRelay.cpp). Thread context, never blocks. */
 void piano_usbc_plan(PianoUsbcPlan *out);
 void piano_usbc_policy(PianoUsbcPolicy *out);
-/* A holder reports its state for the epoch it acted on (a report of an older epoch is ignored). HELD marks the function held until
- * the epoch changes. level = the holder's effective switch level. */
+/* A holder reports its state for the epoch it acted on (an older report is ignored).
+ * A verified return to WAITING clears a previous HELD mark in that epoch. */
 void piano_usbc_plan_report(uint32_t function, uint64_t epoch, uint32_t state, uint32_t level);
 
 #ifdef __cplusplus
@@ -238,9 +238,9 @@ class Arbiter {
     {
         const bool fresh = piano_usbc_observation_fresh(&s, now);
         const uint32_t identity = fresh ? ((uint32_t(s.status[3]) << 8 | s.status[2]) & 0xe018u) : 0;
-        bool bump = s.generation != plan_.generation || (ready_ && !s.ready);
-        if (identity_ && fresh && identity != identity_) bump = true;
-        if (bump) newEpoch();
+        const bool reset = s.generation != plan_.generation || (ready_ && !s.ready);
+        if (reset || (identity_ && fresh && identity != identity_)) newEpoch();
+        if (reset) identity_ = 0;
         ready_ = s.ready != 0;
         if (fresh) identity_ = identity & 8 ? identity : 0;
         PianoUsbcPlan n = plan_;
@@ -300,7 +300,8 @@ class Arbiter {
         else return;
         if (epoch == plan_.epoch) {
             if (state == PIANO_USBC_HOLDER_HELD) n.held = uint8_t(n.held | function);
-            else if (state == PIANO_USBC_HOLDER_RUNNING || state == PIANO_USBC_HOLDER_OFF) n.held = uint8_t(n.held & ~function);
+            else if (state == PIANO_USBC_HOLDER_RUNNING || state == PIANO_USBC_HOLDER_OFF || state == PIANO_USBC_HOLDER_WAITING)
+                n.held = uint8_t(n.held & ~function);
         }
         commit(n);
     }

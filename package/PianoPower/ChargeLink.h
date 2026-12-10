@@ -113,7 +113,7 @@ inline bool ownBus(const PianoChargeContract *c, const PortState *p, uint64_t no
 {
   if (p && p->ok) {
     if (p->sourceSeen) return false;
-    if (p->attached && p->sinkSeen) return true;
+    if (p->sinkSeen) return true;
   }
   if (c && piano_contract_status_fresh(c, nowMs)) return c->connected && !c->sink;
   return false;
@@ -657,7 +657,8 @@ class ChargeLink {
 
   void revokeSinkContract(PianoMca &m, PianoChargeContract &c, const PortState *p)
   {
-    if (!p || !p->ok || !p->attached || !p->sinkSeen || p->sourceSeen || !c.status_valid || !c.connected || !c.sink) return;
+    if (!p || !p->ok || !p->sinkSeen || p->sourceSeen || !c.status_valid || !c.connected || !c.sink) return;
+    piano_contract_revoke_port(&c);
     piano_contract_invalidate(&c, PIANO_CONTRACT_CHANGED, 1);
     piano_contract_refresh(&c);
     cancelQueued(m);

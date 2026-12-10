@@ -328,6 +328,37 @@ static void ppsThermals() {
   CHECK(b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 1600), start) && b.icl == 1600);
 }
 
+static void thermalDerateAcrossTransitions() {
+  auto options = ppsOptions();
+  options.hv = 1;
+  Bench b(xiaomi67(), options);
+  CHECK(b.untilOn());
+  b.skin.virtual_milli_c = 43500;
+  b.ticks(8);
+  const unsigned retained = b.link.st.hv_derate_steps;
+  CHECK(retained >= 3 && b.bus == 9000 && b.icl < 2500);
+  b.skin.virtual_valid = 0;
+  b.sleeping = true;
+  b.ticks(4);
+  CHECK(b.bus == 5000 && b.link.st.hv_derate_steps == retained);
+  b.sleeping = false;
+  ++b.wakes;
+  ++b.m.links;
+  piano_contract_link(&b.contract, 1);
+  b.tick();
+  CHECK(b.link.st.hv_derate_steps == retained);
+  b.connected = b.port.attached = b.port.sourceSeen = false;
+  b.bus = 0;
+  b.tick();
+  CHECK(!b.link.st.attached && b.link.st.hv_derate_steps == retained);
+  b.connected = b.port.attached = b.port.sourceSeen = true;
+  b.bus = 5000;
+  b.rdo = fixedRdo(1, 3000);
+  b.skin.virtual_valid = 1;
+  CHECK(b.untilOn() && b.link.st.hv_derate_steps >= retained);
+  CHECK(b.icl < 2500);
+}
+
 static void batteryDrivenBudget() {
   for (unsigned mode : {1u, 2u}) {
     auto opt = ppsOptions();
@@ -794,6 +825,7 @@ int main() {
   ppsLifecycle();
   ppsThermals();
   batteryDrivenBudget();
+  thermalDerateAcrossTransitions();
   qcPath();
   pdFallbacks();
   warmFloat();

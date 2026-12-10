@@ -228,6 +228,11 @@ static void testEpochsAndPan()
   CHECK(!(b.plan().held & PIANO_USBC_FN_USB2HOST));
   b.report(PIANO_USBC_FN_USB2HOST, e, PIANO_USBC_HOLDER_RUNNING, 2);
   CHECK(b.plan().host_state == PIANO_USBC_HOLDER_RUNNING && b.plan().host_level == 2 && b.plan().held == PIANO_USBC_FN_DP);
+  b.report(PIANO_USBC_FN_USB2HOST, e, PIANO_USBC_HOLDER_HELD, 2);
+  b.report(PIANO_USBC_FN_USB2HOST, e - 1, PIANO_USBC_HOLDER_WAITING, 2);
+  CHECK(b.plan().held == (PIANO_USBC_FN_USB2HOST | PIANO_USBC_FN_DP));
+  b.report(PIANO_USBC_FN_USB2HOST, e, PIANO_USBC_HOLDER_WAITING, 2);
+  CHECK(b.plan().held == PIANO_USBC_FN_DP && (b.plan().admitted & PIANO_USBC_FN_USB2HOST));
   now += 1; b.ucsi(sample(1, now, false), now);
   CHECK(!b.plan().held && b.epoch() == e + 1);
   // The state line prints without overflow.

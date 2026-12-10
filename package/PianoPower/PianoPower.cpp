@@ -3824,7 +3824,7 @@ void PianoPower::serviceSource(uint64_t now)
   s.permit = 0;
   s.outstanding = false;
   const bool requested = req.ticket && req.ticket != s.retired && now < req.expires_ms &&
-                         req.generation == fContract.generation && fWasUp;
+                         req.generation == fContract.port_generation && fWasUp;
   const bool sleeping = (fHandover.snapshot() & 1u) != 0;
   const bool shutdown = __atomic_load_n(&fShutdownAsk, __ATOMIC_ACQUIRE) != 0;
   if (fHandover.acked()) return;

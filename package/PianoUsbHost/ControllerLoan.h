@@ -26,6 +26,16 @@ inline bool loanMustDefer(LoanEnd reason, bool mediaOpen)
   return mediaOpen && (reason == LoanEnd::timeout || reason == LoanEnd::release || reason == LoanEnd::suspend);
 }
 
+struct AppleStartWait {
+  uint64_t until;
+
+  bool pending(uint64_t now, bool current)
+  {
+    if (!current && now < until && until - now > 2000) until = now + 2000;
+    return now < until;
+  }
+};
+
 struct ControllerLoan {
   LoanPhase phase=LoanPhase::idle;
   uint64_t deadline=0;

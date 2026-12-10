@@ -162,10 +162,13 @@ inline bool planCommitsPan(const PianoUsbcPlan &plan, const PanWitness &pan, uin
          plan.orientation == orientation;
 }
 
-inline bool planDiscardsPan(const PianoUsbcPlan &plan, uint32_t generation)
+inline PanWitness selectHostPan(const PianoUsbcPlan &plan, const PanWitness &pan,
+                                uint32_t generation, uint64_t panAfter)
 {
-  return plan.version == PIANO_USBC_PLAN_VERSION && plan.valid && plan.epoch &&
-         plan.generation == generation && !plan.pan;
+  const bool noPanThisEpoch = plan.version == PIANO_USBC_PLAN_VERSION && plan.valid && plan.epoch &&
+                             plan.generation == generation && !plan.pan;
+  if (noPanThisEpoch || (!plan.pan && (pan.generation != generation || pan.receivedMs < panAfter))) return {};
+  return pan;
 }
 
 // The UTMI host's mux values: USB3 only, DP 4 lanes (pin C/E: the SS lanes go to DP, D+/D- stay), USB3 + DP 2 lanes (C0, G5).

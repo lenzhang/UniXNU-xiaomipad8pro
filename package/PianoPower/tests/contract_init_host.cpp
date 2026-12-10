@@ -16,7 +16,7 @@ struct ColdPpm {
     unsigned droppedGets = 0, resets = 0, ackErrors = 0, snapshots = 0;
     unsigned attributes = 4, connectors = 1, features = 16, capLength = 16, statusLength = 9;
     bool pd = false;
-    uint32_t statusFlags = 1u<<19;
+    uint32_t statusFlags = 1u<<19, rdo = 2u<<28 | 160u<<10 | 160u;
     uint8_t orientationByte = 0;
     bool stuckReset = false, stuckEnable = false, stuckAck = false, dropRead = false, rejectEnable = false;
     bool stuckCapabilityAck = false;
@@ -59,7 +59,7 @@ struct ColdPpm {
             const unsigned powerMode = (statusFlags & (1u << 19)) ? (pd ? 3u : 1u) : 0;
             piano_contract_put32(payload, statusFlags | powerMode << 16);
             payload[10] = orientationByte;
-            if (pd) piano_contract_put32(payload+4, 2u<<28 | 160u<<10 | 160u);
+            if (pd) piano_contract_put32(payload+4, rdo);
         } else if (cmd == 0x10) {
             const unsigned offset = unsigned(pending>>24)&255u;
             CHECK(pd && (features&16) && (offset==0 || offset==4));
@@ -226,7 +226,7 @@ static void sharedNotifyGrace() {
     CHECK(!piano_usbc_observe(&unavailable, 1, 1, notified).valid);
     unavailable = p.c; unavailable.quarantined = 1;
     CHECK(!piano_usbc_observe(&unavailable, 1, 1, notified).valid);
-    unavailable = p.c; unavailable.connector_event = 1;
+    unavailable = p.c; piano_contract_revoke_port(&unavailable);
     CHECK(!piano_usbc_observe(&unavailable, 1, 1, notified).valid);
 
     ColdPpm stalled = p;
@@ -254,8 +254,35 @@ static void sharedNotifyGrace() {
     CHECK(p.c.notify_pending && piano_usbc_observe(&p.c, 1, 1, p.now).valid);
     p.step(); // CCI READ invalidates the old snapshot immediately
     CHECK(p.c.connector_event && !p.c.status_valid && !p.c.valid && !p.c.notify_pending);
+    const auto held = piano_usbc_observe(&p.c, 1, 1, p.now);
+    CHECK(held.valid && (held.host_flags & PIANO_USBC_HOST_STATUS_HELD));
+    p.statusFlags = 0;
+    while (p.c.seq == held.seq && p.now <= held.expires_ms) p.step();
     const auto changed = piano_usbc_observe(&p.c, 1, 1, p.now);
-    CHECK(!changed.valid && !piano_usbc_observation_fresh(&changed, p.now));
+    CHECK(changed.valid && changed.generation != held.generation && !(changed.status[2] & 8));
+}
+
+static void chargingRenegotiationKeepsConnector()
+{
+    ColdPpm p;
+    p.statusFlags |= (1u << 21) | (2u << 29);  // hub, we remain a sink and DFP
+    p.pd = true;
+    p.rdo = 1u << 28 | 160u << 10 | 160u;
+    p.run();
+    CHECK(p.c.valid && p.c.mv == 5000);
+    const auto before = piano_usbc_observe(&p.c, 1, 1, p.now);
+    const auto chargeGeneration = p.c.generation;
+    p.commandDelay = 0;
+    p.rdo = 2u << 28 | 160u << 10 | 160u;
+    p.cci = 1u << 1;
+    p.indication();
+    const uint64_t until = p.now + 5000;
+    while (p.c.seq == before.seq && p.now <= until) {
+        p.step();
+        const auto during = piano_usbc_observe(&p.c, 1, 1, p.now);
+        CHECK(during.valid && during.generation == before.generation);
+    }
+    CHECK(p.c.valid && p.c.mv == 9000 && p.c.generation != chargeGeneration && p.c.seq > before.seq);
 }
 static void sharedObservationDeadlines() {
     ColdPpm p;
@@ -307,6 +334,7 @@ int main() {
     emptyPortObservation();
     sharedObservation();
     sharedNotifyGrace();
+    chargingRenegotiationKeepsConnector();
     sharedObservationDeadlines();
     capabilityVariants();
     for (unsigned version : {0x100u,0x110u,0x120u,0x200u,0x210u}) {
