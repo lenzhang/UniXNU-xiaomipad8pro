@@ -1,0 +1,22 @@
+{
+  "Oryon Prime-first boot tunable": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": ["_piano_oryon_prime_first"]
+  },
+  "Oryon Prime pset picks sysctl": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": ["_sysctl__machdep_piano_prime_pset_picks"]
+  },
+  "Oryon Prime spill picks sysctl": {
+    "entry": "com.apple.kernel",
+    "section": ["__DATA_CONST", "__const"],
+    "symbols": ["_sysctl__machdep_piano_prime_spill_picks"]
+  },
+  "PianoThermal c1 4320 MHz hispeed immediate": {
+    "entry": "com.unixnu.driver.PianoThermal",
+    "section": ["__TEXT_EXEC", "__text"],
+    "hex": ["1a1c8252fa3f00b9"]
+  }
+}

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Check release feature markers in the section that owns each marker.
 
-The input JSON maps check names to objects with an "entry" bundle ID and
+Each input JSON maps check names to objects with an "entry" bundle ID and
 "section" as [segment, section]. A check can specify "strings" (UTF-8
 substrings), "hex" (byte sequences), "symbols" (exact Mach-O names) and
 "branches" (direct ARM64 branch targets named by Mach-O symbol).
@@ -86,12 +86,19 @@ def check_features(kc, checks, native_symbols):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kc', type=Path)
-    parser.add_argument('checks', type=Path)
+    parser.add_argument('checks', nargs='+', type=Path, help='one or more JSON feature sets')
     parser.add_argument('--natives', type=Path, help='KC link map of native symbols')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     try:
-        evidence = check_features(Kernelcache(args.kc.read_bytes()), json.loads(args.checks.read_text()),
+        checks = {}
+        for path in args.checks:
+            more = json.loads(path.read_text())
+            duplicate = checks.keys() & more.keys()
+            if duplicate:
+                raise ValueError(f'{path}: duplicate feature checks: {", ".join(sorted(duplicate))}')
+            checks.update(more)
+        evidence = check_features(Kernelcache(args.kc.read_bytes()), checks,
                                   json.loads(args.natives.read_text()) if args.natives else {})
     except (KeyError, ValueError) as exc:
         parser.exit(1, f'{args.kc.name}: {exc}\n')
