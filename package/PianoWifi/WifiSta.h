@@ -842,6 +842,7 @@ inline bool postPeerAssoc(Sta &s)
     a.heCapPhy[2] = s.phy.heCapPhy[2];
     a.heOps = s.phy.heOps;
     a.heMcsCount = s.phy.heMcsCount;
+    a.nss160 = s.phy.nss160;
     for (unsigned i = 0; i < kWmiHeRateSetsMax; ++i) {
       a.heMcsRx[i] = s.phy.heMcsRx[i];
       a.heMcsTx[i] = s.phy.heMcsTx[i];

@@ -5980,12 +5980,10 @@ void publishStationState(bool clear = false)
     sample.channel_width_mhz = uint16_t(gSta.phy.bw160 ? 160 : gSta.phy.bw80 ? 80 : gSta.phy.bw40 ? 40 : 20);
     sample.phy_mode = uint16_t(gSta.phy.phyMode);
     sample.center_frequency_mhz = uint16_t(gSta.phy.centerFreq);
-    sample.spatial_streams = uint8_t(gSta.phy.nss);
-    // 20261201-wifi-160 (rank 5): the real link rate once the firmware's own counters carry it — the last transmit rate in
-    // the WMI rate unit of 100 kb/s (reference wmi.h:6152 tx_rate_history, wmi_vdev_stats_params). Until the counters have
-    // answered, use the access point's last legacy supported rate.
-    sample.rate_mbps = gVdevCounters.seen && gVdevCounters.txRate ? gVdevCounters.txRate / 10u
-                     : (net.rateCount ? uint32_t(net.rates[net.rateCount - 1] & 0x7f) / 2u : 6u);
+    sample.spatial_streams = uint8_t(gSta.phy.nss160 ? gSta.phy.nss160 : gSta.phy.nss);
+    // The firmware history is in units of 100 kbit/s. Zero is unknown until this association has a sample.
+    if (gL8.live && gVdevCounters.seen && gVdevCounters.beaconGeneration == gNetLink.generation)
+      sample.rate_mbps = gVdevCounters.txRate / 10u;
     sample.auth_type = gSta.rsn ? 2 : 1;
     sample.cipher = gSta.rsn ? (gSta.pairwise ? uint8_t(gSta.pairwise) : 4) : 0;
     sample.reserved = uint8_t(gSta.phy.kind);   // wifi-gap: the association's PHY kind (the Apple80211 PHY_MODE reads it)

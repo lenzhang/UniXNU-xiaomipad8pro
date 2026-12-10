@@ -936,7 +936,7 @@ constexpr uint32_t kDot11VhtCapRxLdpc = 0x10, kDot11VhtCapSgi80 = 0x20, kDot11Vh
 // 20261201-wifi-160 (root cause rank 2): the supported-channel-width set is the standard's field, read from the reference
 // include/linux/ieee80211-vht.h:169-172 — value 1 is 80 MHz, value 2 (SUPP_CHAN_WIDTH_160_80PLUS80MHZ, 0x8) is 160 MHz and
 // 80+80. The old constant claimed value 1 and labelled it 160 MHz, which the access point reads as 80 MHz.
-constexpr uint32_t kDot11VhtCapWidthShift = 2, kDot11VhtCapWidth160 = 2u << kDot11VhtCapWidthShift;   // width set 2: 160 and 80+80 MHz
+constexpr uint32_t kDot11VhtCapWidthShift = 2, kDot11VhtCapWidth160 = 1u << kDot11VhtCapWidthShift;
 // The channels level 7 may put in that list, as centre frequencies: the 2.4 GHz band's 13 and the 5 GHz band's 25 (36-64,
 // 100-144, 149-165); the regulatory event's rules decide which go out and which are passive or radar channels.
 constexpr uint32_t kAssocChannels24[] = {2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472};

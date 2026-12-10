@@ -205,25 +205,33 @@ inline uint32_t regMaxBwMerged(const RegDomain &reg, uint32_t freq)
   return high - low;
 }
 
-// A 160 MHz operation the domain allows, in the kernel's terms (_cfg80211_chandef_usable at d9d5ae10: every 20 MHz subchannel
-// of the span a channel the domain allows, none of them flagged "no 160", which reg_rule_to_chan_bw_flags decides from the
-// AUTO-BW merged width). Checked here: the domain's own 5 GHz maximum at least 160 (the event's "5 GHz 2-160 MHz"), every one
-// of the span's eight subchannels a rule allows, and the merged rule width at the primary's rule at least 160. `spanRadar`
-// says whether any subchannel is a radar one (52-64 for CN): the started device then goes out passive and transmits only once
-// the network is heard, as the 80 MHz path does for a radar channel.
-inline bool vht160Allowed(const RegDomain &reg, uint32_t primaryFreq, uint32_t centerFreq, bool validated, bool &spanRadar)
+// A primary channel is one of the actual 20 MHz slots inside the span.
+inline bool widePrimary(uint32_t primary, uint32_t center, uint32_t width)
 {
-  spanRadar = false;
-  if (!reg.seen || !reg.ruleCount || !primaryFreq || centerFreq < 4980) return false;
-  if (primaryFreq < centerFreq - 80 || primaryFreq > centerFreq + 80) return false;
-  if (reg.maxBw5 < 160) return false;
-  if (regMaxBwMerged(reg, primaryFreq) < 160) return false;
-  for (uint32_t k = 0; k < 8; ++k) {
+  if (center < 4980 || center >= 5925) return false;
+  const uint32_t first = center - width / 2 + 10;
+  return primary >= first && primary < center + width / 2 && (primary - first) % 20 == 0;
+}
+
+inline bool wideAllowed(const RegDomain &reg, uint32_t primary, uint32_t center, uint32_t width,
+                        bool validated, bool &passive)
+{
+  passive = false;
+  if (!reg.seen || !reg.ruleCount || !widePrimary(primary, center, width) ||
+      ((width == 160 || reg.maxBw5) && reg.maxBw5 < width) || regMaxBwMerged(reg, primary) < width) return false;
+  bool spanPassive = false;
+  for (uint32_t subFreq = center - width / 2 + 10; subFreq < center + width / 2; subFreq += 20) {
     RegChannel sub;
-    if (!regChannel(reg, centerFreq - 70 + 20 * k, sub, validated) || !sub.allowed) return false;
-    spanRadar = spanRadar || sub.radar;
+    if (!regChannel(reg, subFreq, sub, validated) || sub.maxBwMhz < (width == 160 ? 80u : width)) return false;
+    spanPassive |= sub.passive;
   }
+  passive = spanPassive;
   return true;
+}
+
+inline bool vht160Allowed(const RegDomain &reg, uint32_t primary, uint32_t center, bool validated, bool &passive)
+{
+  return wideAllowed(reg, primary, center, 160, validated, passive);
 }
 
 // ------------------------------------------------------------------------------------------------- 702: the channel list
@@ -445,8 +453,11 @@ inline uint32_t assocBuildVdevStart(WmiWriter &w, uint8_t *buffer, uint32_t capa
     if (start.ht40Above && (start.mode == kWmiModeHt40 || start.mode == kWmiModeHt40G)) info |= kWmiChanInfoHt40Plus;
     const uint32_t power = uint32_t(uint8_t(start.maxPowerDbm));
     wmiPut(channel, 0, start.freq);
-    wmiPut(channel, 1, start.centerFreq ? start.centerFreq : start.freq);
-    wmiPut(channel, 2, 0);
+    const uint32_t center = start.centerFreq ? start.centerFreq : start.freq;
+    const bool he160 = start.mode == kWmiModeHe160;
+    // WCN7850 WMI uses the primary 80 MHz centre in cfreq1 and the full span in cfreq2 for HE160.
+    wmiPut(channel, 1, he160 ? (start.freq < center ? center - 40 : center + 40) : center);
+    wmiPut(channel, 2, he160 ? center : 0);
     wmiPut(channel, 3, info);
     wmiPut(channel, 4, power << 8 | power << 16);   // a started device's powers are whole dBm
     wmiPut(channel, 5, power << 8);
@@ -686,7 +697,7 @@ struct PeerAssoc {
   uint32_t heCapInfo = 0, heCapInfoExt = 0, heCapInfoInternal = 0;
   uint32_t heCapPhy[3] = {};
   uint32_t heOps = 0;
-  uint32_t heMcsCount = 0;
+  uint32_t nss160 = 0, heMcsCount = 0;
   uint32_t heMcsRx[kWmiHeRateSetsMax] = {}, heMcsTx[kWmiHeRateSetsMax] = {};
   WmiHePpe hePpe;
 };
@@ -725,6 +736,8 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
     wmiPut(cmd, 14, assoc.phyMode);
     wmiPut(cmd, 17, assoc.legacyRateCount);
     wmiPut(cmd, 18, assoc.htRateCount);
+    if (assoc.phyMode == kWmiModeHe160 && assoc.nss160)
+      wmiPut(cmd, 19, (1u << 31) | (assoc.nss160 - 1));  // WMI bandwidth NSS override, bits 2:0 for 160 MHz
     // wifi6-he: the peer's HE capability words and its PPE thresholds (the block at 20-29: NSS-1, the RU mask, then the
     // per-stream thresholds; all zero for a peer without them). The words at 30-39 stay zero without the HE lane.
     if (assoc.he) {

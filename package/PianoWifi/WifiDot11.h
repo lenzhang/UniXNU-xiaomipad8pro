@@ -236,8 +236,6 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = kDot11ElementVhtCap;
     f[at++] = kDot11VhtCapBytes;
     uint8_t *body = f + at;
-    // 20261201-wifi-160: the whole capability is kOwnVhtCap's, width set 2 (160 and 80+80 MHz) included — the join-dependent
-    // OR (wifi-gap's vht160) is dropped: it pushed the field to 3, the standard's 80+80 reading, and only ever claimed value 1.
     put16(body, uint16_t(kOwnVhtCap & 0xffff));
     put16(body + 2, uint16_t(kOwnVhtCap >> 16));
     put16(body + 4, kOwnVhtMcsMap);      // receive MCS map, the highest rate left to the map

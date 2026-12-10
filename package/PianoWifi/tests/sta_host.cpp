@@ -474,7 +474,8 @@ struct Model {
   std::vector<uint32_t> checks;                   // every frame check's bits
   uint32_t psMode = 0xffffffff, routing = 0, nonQosTidBus = 0;
   std::vector<uint32_t> tids;
-  uint32_t startFreq = 0, startMode = 0xff, startInfo = 0, startBi = 0, startDtim = 0, startCenterFreq = 0;
+  uint32_t peerAssocNss160 = 0;
+  uint32_t startFreq = 0, startMode = 0xff, startInfo = 0, startBi = 0, startDtim = 0, startCenterFreq = 0, startCenterFreq2 = 0;
   uint32_t peerAssocAid = 0, peerAssocFlags = 0, peerAssocMode = 0xff, peerAssocRates = 0;
   uint32_t peerAssocVhtCaps = 0, peerAssocHeCapInfoExt = 0;
   uint32_t vhtRateSet[4] = {}, vhtRateSetWords = 0;   // the peer association's VHT rate set structure, when it is filled
@@ -650,6 +651,7 @@ struct Model {
       startDtim = wmiGet(c, 3);
       startFreq = wmiGet(ch, 0);
       startCenterFreq = wmiGet(ch, 1);
+      startCenterFreq2 = wmiGet(ch, 2);
       startInfo = wmiGet(ch, 3);
       startMode = startInfo & kWmiChanInfoModeMask;
       std::vector<uint8_t> resp = fixed(kWmiTagVdevStartRespEvent, {0, 0, 0, startStatus, 3, 0});
@@ -699,6 +701,7 @@ struct Model {
       peerAssocFlags = wmiGet(c, 5);
       peerAssocMode = wmiGet(c, 14);
       peerAssocRates = wmiGet(c, 17);
+      peerAssocNss160 = wmiGet(c, 19);
       peerAssocVhtCaps = wmiGet(c, 13);
       peerAssocHeCapInfoExt = wmiGet(c, kWmiPeerAssocHeCapInfoExtAt);
       const uint8_t *vhtSet = wmiFind(tlvs, left, kWmiTagVhtRateSet, &size);
@@ -1577,26 +1580,24 @@ static void testWifiGap()
     CHECK(m.startMode == kWmiModeVht160 && m.startCenterFreq == 5250);
     CHECK((m.startInfo & kWmiChanInfoPassive) && !(m.startInfo & kWmiChanInfoDfs));
     CHECK(m.peerAssocMode == kWmiModeVht160);
-    // 20261201-wifi-160: the association's own VHT capability carries the supported-channel-width set 2 (160 MHz and 80+80)
-    // unconditionally — the join-dependent bit of wifi-gap is gone (root cause: the element said "20 and 40 MHz only").
+    // VHT width set 1 advertises contiguous 160 MHz.
     uint32_t at = 0;
     while (at + 1 < m.assocFrame.size() && m.assocFrame[at] != kDot11ElementVhtCap) ++at;
-    CHECK(m.assocFrame[at] == kDot11ElementVhtCap && ((m.assocFrame[at + 2] >> 2) & 3) == 2);
+    CHECK(m.assocFrame[at] == kDot11ElementVhtCap && ((m.assocFrame[at + 2] >> 2) & 3) == 1);
   }
-  {   // with the switch off, today's join exactly: the mode of 80 at the 160 centre, never passive
+  {   // With the switch off, the join uses the primary 80 MHz.
     Model m = gapModel();
     StaOptions o = fastOptions();
     o.phy = kPhyVht;
     o.flags &= ~kStaFlag160Mhz;
     m.begin(o);
     CHECK(m.run() == kStaDone && m.startFreq == 5200);
-    CHECK(m.startMode == kWmiModeVht80 && m.startCenterFreq == 5250 && !(m.startInfo & kWmiChanInfoPassive));
+    CHECK(m.startMode == kWmiModeVht80 && m.startCenterFreq == 5210 && !(m.startInfo & kWmiChanInfoPassive));
     CHECK(m.peerAssocMode == kWmiModeVht80);
-    // the A/B half: the same network joined as 80 MHz — the VHT capability element reads width set 2 as well, so the
-    // access point sees the same station capability in both halves of the comparison (macOS shows the width difference)
+    // Station capability and the operating bandwidth are independent.
     uint32_t at = 0;
     while (at + 1 < m.assocFrame.size() && m.assocFrame[at] != kDot11ElementVhtCap) ++at;
-    CHECK(m.assocFrame[at] == kDot11ElementVhtCap && ((m.assocFrame[at + 2] >> 2) & 3) == 2);
+    CHECK(m.assocFrame[at] == kDot11ElementVhtCap && ((m.assocFrame[at + 2] >> 2) & 3) == 1);
   }
 }
 
@@ -1609,7 +1610,7 @@ static void wr16(uint8_t *at, uint32_t v)
 
 // An HE access point of 5 GHz: HT, WMM, VHT and the two HE extension elements — capability with the width set whole (160
 // named, the set then 8 bytes) and a six-byte operation. `width`/`seg` are the VHT operation's (2 at 50 = a 160 MHz claim).
-static std::vector<uint8_t> heApElements(uint8_t width = 1, uint8_t seg = 42, uint8_t htSecondary = 0x04)
+static std::vector<uint8_t> heApElements(uint8_t width = 1, uint8_t seg = 42, uint8_t htSecondary = 0x04, uint8_t seg2 = 0)
 {
   std::vector<uint8_t> e;
   auto ie = [&](uint8_t id, std::initializer_list<uint8_t> body) {
@@ -1627,7 +1628,7 @@ static std::vector<uint8_t> heApElements(uint8_t width = 1, uint8_t seg = 42, ui
   ie(kDot11ElementVendor, {0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00});
   // the VHT capability: some bits, MCS 0-9 on two streams both ways, the highest rate 2 each way (the rate set is asserted)
   ie(kDot11ElementVhtCap, {0x32, 0, 0, 0, 0xfa, 0xff, 0x02, 0, 0xf4, 0xff, 0x02, 0});
-  ie(kDot11ElementVhtOperation, {width, seg, 0});
+  ie(kDot11ElementVhtOperation, {width, seg, seg2});
   uint8_t cap[25] = {};   // MAC 6 + PHY 11 + the 8-byte set (160 named)
   cap[0] = 0x06;
   cap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G | kDot11HeWidth160In5G);
@@ -1720,20 +1721,19 @@ static void testWifi6HeKeepsVht()
     m.reg.rule[2] = RegRule{5250, 5330, 160, 23, kRegRuleFlagRadar | kRegRuleFlagNo20Mhz};
     m.heCaps = &own;
     m.regSnap = snap;
-    addToList(m.list, beacon(kAp5, kName, sizeof kName, true, true, kDot11CapEss | kDot11CapPrivacy, {}, heApElements(2, 50)),
+    addToList(m.list, beacon(kAp5, kName, sizeof kName, true, true, kDot11CapEss | kDot11CapPrivacy, {}, heApElements(1, 42, 0x04, 50)),
               5200, -50);
     return m;
   };
-  {   // the snapshot validated: the 160 MHz lane refused, the join at the channel's own width, its flags and centre clean
+  {   // The validated domain refuses 160 MHz, leaving the primary 80 MHz.
     Model m = gap160Model(true);
     StaOptions o = fastOptions();
     o.phy = kPhyVht;
     o.flags |= kStaFlag160Mhz | kStaFlagHe;
     m.begin(o);
     CHECK(m.run() == kStaDone && m.sta.error == kStaErrNone);
-    CHECK(m.startMode == kWmiModeHe20);
-    CHECK(m.startCenterFreq == 5200);   // the 20 MHz channel is its own centre (the builder's zero-centre convention)
-    CHECK(!(m.peerAssocFlags & kWmiPeerFlag160) && !(m.peerAssocFlags & kWmiPeerFlag80));
+    CHECK(m.startMode == kWmiModeHe80 && m.startCenterFreq == 5210);
+    CHECK(!(m.peerAssocFlags & kWmiPeerFlag160) && (m.peerAssocFlags & kWmiPeerFlag80));
   }
   {   // no snapshot: the unvalidated read lets the span through — HE160 at its centre, passive (the span holds radar)
     Model m = gap160Model(false);
@@ -1742,7 +1742,8 @@ static void testWifi6HeKeepsVht()
     o.flags |= kStaFlag160Mhz | kStaFlagHe;
     m.begin(o);
     CHECK(m.run() == kStaDone && m.sta.error == kStaErrNone);
-    CHECK(m.startMode == kWmiModeHe160 && m.startCenterFreq == 5250);
+    CHECK(m.startMode == kWmiModeHe160 && m.startCenterFreq == 5210 && m.startCenterFreq2 == 5250);
+    CHECK(m.peerAssocNss160 == 0x80000001u);
     CHECK((m.startInfo & kWmiChanInfoPassive) && (m.peerAssocFlags & kWmiPeerFlag160));
   }
   {   // the same halves with the HE switch off: the snapshot's flag reaches the VHT160 wish just the same

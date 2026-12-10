@@ -70,13 +70,13 @@ static RegDomain cnRules()
 
 int main()
 {
-  // ---- the VHT capability element: width set 2 (160 and 80+80 MHz) in every VHT association (root cause, analysis §4)
+  // ---- the VHT capability element: width set 1 (contiguous 160 MHz) in every VHT association (root cause, analysis §4)
   {
     const uint32_t width = (kOwnVhtCap >> kDot11VhtCapWidthShift) & 3;
-    CHECK(width == 2);   // 802.11's "160 MHz and 80+80 supported" (reference ieee80211-vht.h:170)
+    CHECK(width == 1);   // VHT 160 MHz without 80+80
     CHECK((kOwnVhtCap & kDot11VhtCapSgi80) != 0);   // the 80 MHz short guard interval stands with 80 MHz advertised
     // the constant kOwnVhtCap, read as the element carries it: low half then high half
-    CHECK((kOwnVhtCap & 0xffff) == 0x0138 && (kOwnVhtCap >> 16) == 0x0180);
+    CHECK((kOwnVhtCap & 0xffff) == 0x0134 && (kOwnVhtCap >> 16) == 0x0180);
 
     ScanEntry ap = wideAp();
     ap.capability = 0x0111;   // ESS, privacy, spectrum management
@@ -106,7 +106,7 @@ int main()
     CHECK(at != nullptr);
     if (at) {
       const uint8_t *body = at + 2;
-      CHECK(((body[0] >> 2) & 3) == 2);   // bits 2:3: the supported-channel-width set, value 2
+      CHECK(((body[0] >> 2) & 3) == 1);   // bits 2:3: the supported-channel-width set, value 1
       CHECK((body[0] | body[1] << 8) == uint16_t(kOwnVhtCap & 0xffff));
       CHECK((body[2] | body[3] << 8) == uint16_t(kOwnVhtCap >> 16));
     }
@@ -181,23 +181,45 @@ int main()
     const PhyChoice he = phyChoose(ap, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, false, &own, nullptr});
     CHECK(he.kind == pianowifi::kPhyHe && he.he && he.bw80 && !he.bw160);
     CHECK(he.phyMode == kWmiModeHe80 && kWmiModeHe80 == 18u);
-    CHECK(he.centerFreq == 5210);   // the VHT operation's segment centre, kept
+    CHECK(he.centerFreq == 5210);
+    CHECK(he.heAdvPhy[0] == kDot11HeWidth4080In5G && he.heAdvMcsBytes == 4);
     CHECK((he.peerFlags & kWmiPeerFlagHe) && (he.peerFlags & kWmiPeerFlag80) && (he.peerFlags & kWmiPeerFlagVht));
-    // the intersection still decides 160 MHz: the chip's word names it (0x1a has 0x08), so a width 2 network the
-    // intersection allows joins HE160; one whose HE capability names no 160 is refused, and the P1-review downgrade
-    // to the width below it is unchanged (nothing of the VHT lane's attempt survives).
+    // Revised signalling names both the primary 80 MHz segment and the full 160 MHz segment.
     ScanEntry wide = ap;
-    wide.vhtOp[0] = 2;
-    wide.vhtOp[1] = 50;
+    wide.vhtOp[2] = 50;
     const RegDomain reg = cnRules();
-    const PhyChoice he160 = phyChoose(wide, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, true, &own, &reg});
+    own.nssRatio160 = 1;  // enabled, half the 80 MHz stream count
+    const HeWish heWish{true, false, true, &own, &reg};
+    const PhyChoice he160 = phyChoose(wide, kPhyVht, 2, true, 5180, PhyWish160{true, &reg}, heWish);
     CHECK(he160.kind == pianowifi::kPhyHe && he160.bw160 && he160.phyMode == kWmiModeHe160);
+    CHECK(he160.centerFreq == 5250 && he160.spanRadar);
+    CHECK(he160.heAdvPhy[0] == (kDot11HeWidth4080In5G | kDot11HeWidth160In5G));
+    CHECK(he160.heAdvMcsBytes == 8 && phydetail::get16(he160.heAdvMcs + 4) == 0xfffe);
+    CHECK(he160.heMcsCount == 2 && he160.nss160 == 1);
+    CHECK(he160.heMcsRx[1] == 0xfffe && he160.heMcsTx[1] == 0xfffc);
+    CHECK((he160.peerFlags & kWmiPeerFlag160) && !(he160.peerFlags & kWmiPeerFlag80));
+
+    ScanEntry upperPrimary = wide;
+    upperPrimary.vhtOp[1] = 58;
+    const PhyChoice upper = phyChoose(upperPrimary, kPhyVht, 2, true, 5300, PhyWish160{true, &reg}, heWish);
+    CHECK(upper.bw160 && upper.centerFreq == 5250);
+    const PhyChoice upper80 = phyChoose(upperPrimary, kPhyVht, 2, true, 5300, PhyWish160{false, &reg});
+    CHECK(upper80.bw80 && upper80.centerFreq == 5290 && upper80.spanRadar);
+    const PhyChoice wrongPrimary = phyChoose(wide, kPhyVht, 2, true, 5300, PhyWish160{true, &reg}, heWish);
+    CHECK(!wrongPrimary.bw160 && !wrongPrimary.bw80);
+
+    ScanEntry empty160 = wide;
+    wr16(empty160.heCap + kDot11HeCapMinBytes + 2, 0xffff);
+    const PhyChoice noTxMap = phyChoose(empty160, kPhyVht, 2, true, 5180, PhyWish160{true, &reg}, heWish);
+    CHECK(noTxMap.bw80 && !noTxMap.bw160 && noTxMap.heMcsCount == 1);
+    CHECK((noTxMap.peerFlags & kWmiPeerFlag80) && !(noTxMap.peerFlags & kWmiPeerFlag160));
+    CHECK((noTxMap.heCapPhy[0] & kDot11HeWidth160In5G) == 0);
     ScanEntry noName = wide;
     noName.heCap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G);   // the network names no 160
     const PhyChoice refused = phyChoose(noName, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, true, &own, &reg});
-    CHECK(refused.kind == pianowifi::kPhyHe && !refused.bw160 && !refused.bw80);
-    CHECK(!(refused.peerFlags & kWmiPeerFlag160) && !(refused.peerFlags & kWmiPeerFlag80));
-    CHECK(refused.bw40 && refused.phyMode == kWmiModeHe40);   // the 40 MHz below it (the fixture's HT operation names it)
+    CHECK(refused.kind == pianowifi::kPhyHe && !refused.bw160 && refused.bw80);
+    CHECK(!(refused.peerFlags & kWmiPeerFlag160) && (refused.peerFlags & kWmiPeerFlag80));
+    CHECK(refused.phyMode == kWmiModeHe80 && refused.centerFreq == 5210);
   }
   // ---- the scan channel list: the allowances and the centres (rank 4)
   {

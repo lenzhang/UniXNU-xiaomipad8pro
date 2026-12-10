@@ -115,6 +115,7 @@ struct ExtEvent {
     put(kWmiMacPhyHeCap2gExtAt, 0x00000005);
     put(kWmiMacPhyHeCap5gExtAt, 0x00000009);
     put(kWmiMacPhyHeCapInternalAt, 0x000000aa);
+    put(58, 1);
     payload.insert(payload.end(), ev.begin(), ev.end());
     payload.insert(payload.end(), caps.begin(), caps.end());
   }
@@ -134,10 +135,20 @@ static void testHeCapsParse()
   CHECK(he.ppet2g.numssM1 == 1 && he.ppet2g.ruMask == 0xf && he.ppet2g.word[0] == 0x492492u);
   CHECK(he.ppet5g.numssM1 == 1 && he.ppet5g.ruMask == 0xf && he.ppet5g.word[0] == 0x492492u);
   CHECK(he.cap2gExt == 0x00000005 && he.cap5gExt == 0x00000009 && he.capInternal == 0x000000aa);
+  CHECK(he.nssRatio160 == 1);
+  {
+    const unsigned bodyBytes = (kWmiMacPhyHeCapInternalAt + 1) * 4;
+    const unsigned tlvAt = 4 + 19 * 4;
+    std::vector<uint8_t> noRatio(ev.payload.begin(), ev.payload.begin() + tlvAt + 4 + bodyBytes);
+    putTlv(noRatio.data() + tlvAt, kMacPhyTag, bodyBytes);
+    WmiHeCaps prefix;
+    CHECK(wmiParseHeCaps(prefix, noRatio.data(), uint32_t(noRatio.size())) && prefix.seen);
+    CHECK(prefix.phy5g[0] == he.phy5g[0] && prefix.nssRatio160 == 0);
+  }
   // a short entry (or the whole array missing) is no HE: the lane stays off
   {
     std::vector<uint8_t> shortCaps(ev.payload);
-    shortCaps.resize(shortCaps.size() - 4);   // one word short of the 59
+    shortCaps.resize(shortCaps.size() - 7 * 4);   // one word short of the required HE fields
     WmiHeCaps cut;
     CHECK(!wmiParseHeCaps(cut, shortCaps.data(), uint32_t(shortCaps.size())) && !cut.seen);
   }
@@ -334,7 +345,7 @@ static void testPhyChooseHe()
   // the peer's words: the MAC and PHY capabilities as the frame carried them, the operation's low 24 bits (the colour's top
   // byte gone), the rate sets of the 80 MHz pair
   CHECK(c.heCapInfo == rd32(cap) && c.heCapInfoExt == uint32_t(cap[4] | cap[5] << 8));   // the MAC extension: 16 bits only
-  CHECK(c.heCapPhy[0] == rd32(cap + 6) && c.heCapPhy[1] == rd32(cap + 10) && c.heCapPhy[2] == (rd32(cap + 14) & 0x00ffffffu));
+  CHECK(c.heCapPhy[0] == (rd32(cap + 6) & ~(kDot11HeWidth160In5G | kDot11HeWidth80p80In5G)) && c.heCapPhy[1] == rd32(cap + 10) && c.heCapPhy[2] == (rd32(cap + 14) & 0x00ffffffu));
   CHECK(c.heOps == (rd32(op) & 0xffffffu));
   CHECK(c.heMcsCount == 1);
   CHECK(c.heMcsRx[0] == 0xfffa);   // the network's 0xffaa cut to this station's two chains (its third stream goes)
@@ -342,12 +353,11 @@ static void testPhyChooseHe()
   // our own advertisement: TWT ask, the width set without 80+80, the sound dimensions of two chains, the MCS maps of the
   // intersection, and the PPE bytes of the chip's own thresholds
   CHECK(c.heAdvMac[0] == 0x02 && c.heAdvMac[1] == uint8_t(own.cap5g >> 8));
-  CHECK((c.heAdvPhy[0] & kDot11HeWidthMask) == (kDot11HeWidth40In2G | kDot11HeWidth4080In5G | kDot11HeWidth160In5G));
+  CHECK((c.heAdvPhy[0] & kDot11HeWidthMask) == kDot11HeWidth4080In5G);
   CHECK(!(c.heAdvPhy[0] & kDot11HeWidth80p80In5G));
   CHECK((c.heAdvPhy[5] & kDot11HePhyCap5SndDimMask) == 1);
-  CHECK(c.heAdvMcsBytes == 8);   // our masked width set keeps the 160 bit, so our set is 8 bytes
+  CHECK(c.heAdvMcsBytes == 4);   // the 160 MHz request is disabled
   CHECK(c.heAdvMcs[0] == 0xfa && c.heAdvMcs[1] == 0xff);   // our own map under 80 MHz (0-11 on two chains)
-  CHECK(c.heAdvMcs[4] == 0xfa && c.heAdvMcs[5] == 0xff);   // and the 160 pair, kept
   CHECK(c.heAdvPpeBytes >= 1);
   // the PPE round trip: the chip's words packed into the IE bytes read back into words
   const WmiHePpe back = hePpeUnpack(c.heAdvPpe, c.heAdvPpeBytes);
@@ -395,19 +405,19 @@ static void testPhyChooseHe160()
   const PhyChoice ok = phyChoose(n, kPhyVht, 2, true, n.freq, PhyWish160{}, HeWish{true, false, true, &own, &reg});
   CHECK(ok.kind == kPhyHe && ok.bw160 && ok.phyMode == kWmiModeHe160 && ok.centerFreq == 5000 + 5 * 50);
   CHECK(ok.heMcsCount == 2);
-  CHECK(ok.heMcsRx[1] == 0xfffa && ok.heMcsTx[1] == 0xfff4);   // the 160 pair behind the 80 one
-  // the rules that refuse it: the 40 MHz below it (the HT lane's fallback), one rate-set pair
+  CHECK(ok.heMcsRx[1] == 0xfffe && ok.heMcsTx[1] == 0xfffc);   // the 160 pair behind the 80 one
+  // A narrower domain keeps the primary 80 MHz and one MCS pair.
   RegDomain narrow = reg;
   narrow.maxBw5 = 80;
   narrow.rule[0].maxBwMhz = 80;
   narrow.rule[1].maxBwMhz = 80;
   const PhyChoice refused = phyChoose(n, kPhyVht, 2, true, n.freq, PhyWish160{},
                                       HeWish{true, false, true, &own, &narrow});
-  CHECK(refused.kind == kPhyHe && !refused.bw160 && !refused.bw80 && refused.phyMode == kWmiModeHe20);
+  CHECK(refused.kind == kPhyHe && !refused.bw160 && refused.bw80 && refused.phyMode == kWmiModeHe80);
   CHECK(refused.heMcsCount == 1 && refused.why[0]);
-  // without the 160 wish the width-2 network joins at 80 MHz of the segment's centre, as the VHT lane always has
+  // The 160 MHz switch off also uses the primary 80 MHz centre.
   const PhyChoice no160 = phyChoose(n, kPhyVht, 2, true, n.freq, PhyWish160{}, HeWish{true, false, false, &own, &reg});
-  CHECK(no160.kind == kPhyHe && no160.bw80 && !no160.bw160 && no160.centerFreq == 5000 + 5 * 50);
+  CHECK(no160.kind == kPhyHe && no160.bw80 && !no160.bw160 && no160.centerFreq == 5210);
   // a 2.4 GHz network that speaks HE: HE20 or HE40 of the HT operation's secondary channel
   uint8_t cap24[21] = {};   // 6 + 11 + 4 (the 2.4 GHz network names no 160)
   cap24[6] = kDot11HeWidth40In2G;
@@ -924,9 +934,9 @@ static void testHeWidthIntersection()
   n.vhtOp[0] = 2;
   n.vhtOp[1] = 50;
   const PhyChoice noAp160 = phyChoose(n, kPhyVht, 2, true, n.freq, PhyWish160{}, HeWish{true, false, true, &own, &reg});
-  CHECK(noAp160.kind == kPhyHe && !noAp160.bw160 && !noAp160.bw80);
-  CHECK(!(noAp160.peerFlags & kWmiPeerFlag160) && !(noAp160.peerFlags & kWmiPeerFlag80));
-  CHECK(noAp160.centerFreq == 0 && noAp160.phyMode == kWmiModeHe20);
+  CHECK(noAp160.kind == kPhyHe && !noAp160.bw160 && noAp160.bw80);
+  CHECK(!(noAp160.peerFlags & kWmiPeerFlag160) && (noAp160.peerFlags & kWmiPeerFlag80));
+  CHECK(noAp160.centerFreq == 5210 && noAp160.phyMode == kWmiModeHe80);
   // the chip without its own 160 bit: the same refusal (the intersection's other half)
   WmiHeCaps own80 = ownCaps();
   own80.phy5g[0] &= ~uint32_t(kDot11HeWidth160In5G);
@@ -940,13 +950,13 @@ static void testHeWidthIntersection()
   wide.vhtOp[0] = 2;
   wide.vhtOp[1] = 50;
   const PhyChoice noOwn160 = phyChoose(wide, kPhyVht, 2, true, wide.freq, PhyWish160{}, HeWish{true, false, true, &own80, &reg});
-  CHECK(noOwn160.kind == kPhyHe && !noOwn160.bw160 && noOwn160.centerFreq == 0 && !(noOwn160.peerFlags & kWmiPeerFlag160));
+  CHECK(noOwn160.kind == kPhyHe && !noOwn160.bw160 && noOwn160.centerFreq == 5210 && !(noOwn160.peerFlags & kWmiPeerFlag160));
   // the downgrade rebuild: the VHT lane tried the width-2 network as 80 MHz at the 160 centre (the wish's 160 was on and
   // the rules refuse) — the HE join keeps neither that flag nor that centre
   const PhyChoice refused = phyChoose(wide, kPhyVht, 2, true, wide.freq, PhyWish160{}, HeWish{true, false, true, &own, &narrow});
-  CHECK(refused.kind == kPhyHe && !refused.bw160 && !refused.bw80);
-  CHECK(!(refused.peerFlags & kWmiPeerFlag80) && !(refused.peerFlags & kWmiPeerFlag160));
-  CHECK(refused.centerFreq == 0 && refused.phyMode == kWmiModeHe20 && refused.why[0]);
+  CHECK(refused.kind == kPhyHe && !refused.bw160 && refused.bw80);
+  CHECK((refused.peerFlags & kWmiPeerFlag80) && !(refused.peerFlags & kWmiPeerFlag160));
+  CHECK(refused.centerFreq == 5210 && refused.phyMode == kWmiModeHe80 && refused.why[0]);
   // 2.4 GHz: the HT lane's 40 MHz stands only when both HE width sets name 40 there too; without one, the HE join is 20
   // MHz with its flag dropped and its centre rebuilt
   uint8_t cap24[21] = {};
@@ -1034,9 +1044,9 @@ static void testHeWidthKeepsVht80()
     noName.vhtOp[0] = 2;
     noName.vhtOp[1] = 50;
     const PhyChoice refused = phyChoose(noName, kPhyVht, 2, true, noName.freq, PhyWish160{}, HeWish{true, false, true, &real, &reg});
-    CHECK(refused.kind == kPhyHe && !refused.bw160 && !refused.bw80);
-    CHECK(!(refused.peerFlags & kWmiPeerFlag160) && !(refused.peerFlags & kWmiPeerFlag80));
-    CHECK(refused.phyMode == kWmiModeHe20 && refused.centerFreq == 0);   // the intersection's refusal says nothing (P1-4)
+    CHECK(refused.kind == kPhyHe && !refused.bw160 && refused.bw80);
+    CHECK(!(refused.peerFlags & kWmiPeerFlag160) && (refused.peerFlags & kWmiPeerFlag80));
+    CHECK(refused.phyMode == kWmiModeHe80 && refused.centerFreq == 5210);   // the intersection's refusal says nothing (P1-4)
   }
 }
 

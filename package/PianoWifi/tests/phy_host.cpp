@@ -122,10 +122,10 @@ int main()
           wmm[6] == 0 && wmm[7] == 1);
     // too small a buffer: refused, not cut
     CHECK(dot11BuildAssocRequest(f, len - 1, r) == 0);
-    // 20261201-wifi-160 (root cause, analysis §4): the VHT capability carries kOwnVhtCap's supported-channel-width set 2
+    // 20261201-wifi-160 (root cause, analysis §4): the VHT capability carries kOwnVhtCap's supported-channel-width set 1
     // ("160 MHz and 80+80", reference ieee80211-vht.h:170) in every VHT association, whatever the join chose — the old
     // wifi-gap bit set value 1, which the access point reads as 80 MHz only, and never set it for this 80 MHz join.
-    CHECK(((vht[2] >> 2) & 3) == 2);                        // the supported-channel-width set (bits 2:3) = 2
+    CHECK(((vht[2] >> 2) & 3) == 1);                        // the supported-channel-width set (bits 2:3) = 1
     CHECK((vht[2] | vht[3] << 8) == uint16_t(kOwnVhtCap & 0xffff));
     CHECK((vht[4] | vht[5] << 8) == uint16_t(kOwnVhtCap >> 16));
     // the same frame with a switch-off (80 MHz) join choice: the bytes are identical (the element left the join's wish)
@@ -234,12 +234,12 @@ int main()
       // 20261201-wifi-160 (rank 3): the firmware is told 160 MHz with its own flag, not the 80 MHz one re-used
       CHECK((c.peerFlags & kWmiPeerFlag160) && !(c.peerFlags & kWmiPeerFlag80));
     }
-    // the switch off (the default wish): today's claim, a width 2 joined at the mode of 80 with the 160 centre
+    // With the 160 MHz switch off, use the primary 80 MHz of the span.
     ScanEntry ap160 = vhtAp();
     ap160.vhtOp[0] = 2;
     ap160.vhtOp[1] = 50;
     const PhyChoice off = phyChoose(ap160, kPhyVht, 2, true, 5180);
-    CHECK(off.bw80 && !off.bw160 && off.phyMode == kWmiModeVht80 && off.centerFreq == 5250 && !off.spanRadar);
+    CHECK(off.bw80 && !off.bw160 && off.phyMode == kWmiModeVht80 && off.centerFreq == 5210 && !off.spanRadar);
     // the switch off (the A/B half): the peer keeps the 80 MHz flag and never gets the 160 one
     CHECK((off.peerFlags & kWmiPeerFlag80) && !(off.peerFlags & kWmiPeerFlag160));
     // and a width 0 (a 20 MHz VHT operation that names its own segment) stays off the 80 MHz claim, as today: the fixture's
@@ -249,22 +249,22 @@ int main()
     ap20.vhtOp[1] = 36;
     const PhyChoice off20 = phyChoose(ap20, kPhyVht, 2, true, 5180);
     CHECK(!off20.bw80 && !off20.bw160 && off20.bw40 && off20.phyMode == kWmiModeVht40 && off20.centerFreq == 5190);
-    // with the switch on and no domain to ask: the 40 MHz below it (the fixture's HT operation names a secondary above)
+    // The primary 80 MHz is usable while the domain is unknown.
     const PhyWish160 noReg = {true, nullptr, false};
     const PhyChoice fb = phyChoose(ap160, kPhyVht, 2, true, 5180, noReg);
-    CHECK(fb.bw40 && !fb.bw160 && !fb.bw80 && fb.phyMode == kWmiModeVht40 && fb.centerFreq == 5190);
+    CHECK(!fb.bw160 && fb.bw80 && fb.phyMode == kWmiModeVht80 && fb.centerFreq == 5210);
     // the same when the rules refuse it (here: the domain's own maximum)
     const PhyWish160 narrowWish = {true, &narrow, false};
     const PhyChoice refused = phyChoose(ap160, kPhyVht, 2, true, 5180, narrowWish);
-    CHECK(refused.bw40 && !refused.bw160 && !refused.bw80 && refused.phyMode == kWmiModeVht40);
+    CHECK(!refused.bw160 && refused.bw80 && refused.phyMode == kWmiModeVht80 && refused.centerFreq == 5210);
     CHECK(std::strstr(refused.why, "160") != nullptr);
-    // 80+80 (width 3): the width below it with the switch on, today's 80 at the first segment with it off
+    // 80+80 uses only the primary 80 MHz.
     ScanEntry ap8080 = vhtAp();
     ap8080.vhtOp[0] = 3;
     ap8080.vhtOp[1] = 42;
     ap8080.vhtOp[2] = 106;
     const PhyChoice w8080 = phyChoose(ap8080, kPhyVht, 2, true, 5180, on);
-    CHECK(w8080.bw40 && !w8080.bw80 && !w8080.bw160 && w8080.phyMode == kWmiModeVht40);
+    CHECK(w8080.bw80 && !w8080.bw160 && w8080.phyMode == kWmiModeVht80 && w8080.centerFreq == 5210);
     const PhyChoice o8080 = phyChoose(ap8080, kPhyVht, 2, true, 5180);
     CHECK(o8080.bw80 && o8080.phyMode == kWmiModeVht80 && o8080.centerFreq == 5210);
     // an 80-only network is untouched by the switch

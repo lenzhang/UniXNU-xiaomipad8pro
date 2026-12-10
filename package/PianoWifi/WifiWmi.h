@@ -230,6 +230,7 @@ struct WmiHeCaps {
   uint32_t capInternal = 0;                 // he_cap_info_internal
   uint32_t suppMcs2g = 0, suppMcs5g = 0;    // he_supp_mcs_2g/5g
   uint32_t phy2g[3] = {}, phy5g[3] = {};    // he_cap_phy_info_2g/5g: the 11 PHY-capability bytes in three words
+  uint32_t nssRatio160 = 0;         // optional MAC/PHY capability word, enable bit 0 and ratio bits 4:1
   WmiHePpe ppet2g, ppet5g;
 };
 
@@ -246,8 +247,10 @@ inline bool wmiParseHeCaps(WmiHeCaps &out, const uint8_t *payload, uint32_t leng
   // top-level look (this repository's model form) the array containers are walked: each entry its own TLV header inside
   // the container's value, the walk strict about the lengths. Of several entries the one whose HE words are not silent
   // stands for the chip (a band-less MAC's entry is all zeros); entries are read whole or not at all.
+  constexpr uint32_t minBytes = (kWmiMacPhyHeCapInternalAt + 1) * 4;
   const uint8_t *caps = wmiFind(payload, length, kWmiTagMacPhyCapabilities, &size);
-  if (!caps || size < kWmiMacPhyCapsWords * 4) {
+  if (!caps || size < minBytes) {
+    caps = nullptr;
     const uint8_t *at = payload;
     uint32_t left = length;
     WmiTlvRef container;
@@ -257,17 +260,17 @@ inline bool wmiParseHeCaps(WmiHeCaps &out, const uint8_t *payload, uint32_t leng
       uint32_t inLeft = container.length;
       WmiTlvRef entry;
       while (wmiNext(in, inLeft, entry)) {
-        if (entry.tag != kWmiTagMacPhyCapabilities || entry.length < kWmiMacPhyCapsWords * 4) continue;
-        if (!caps) caps = entry.value;   // the first whole entry: the fallback
+        if (entry.tag != kWmiTagMacPhyCapabilities || entry.length < minBytes) continue;
+        if (!caps) { caps = entry.value; size = entry.length; }
         if (wmiGet(entry.value, kWmiMacPhyHeCap2gAt) || wmiGet(entry.value, kWmiMacPhyHeCap5gAt)) {
-          caps = entry.value;            // the first entry that actually speaks HE: the chip's
+          caps = entry.value;
+          size = entry.length;            // the first entry that actually speaks HE: the chip's
           break;
         }
       }
     }
-    if (caps) size = kWmiMacPhyCapsWords * 4;   // every accepted entry was length-checked above
   }
-  if (!caps || size < kWmiMacPhyCapsWords * 4) return false;
+  if (!caps || size < minBytes) return false;
   out.seen = true;
   out.cap2g = wmiGet(caps, kWmiMacPhyHeCap2gAt);
   out.suppMcs2g = wmiGet(caps, kWmiMacPhyHeMcs2gAt);
@@ -287,6 +290,8 @@ inline bool wmiParseHeCaps(WmiHeCaps &out, const uint8_t *payload, uint32_t leng
   out.cap2gExt = wmiGet(caps, kWmiMacPhyHeCap2gExtAt);
   out.cap5gExt = wmiGet(caps, kWmiMacPhyHeCap5gExtAt);
   out.capInternal = wmiGet(caps, kWmiMacPhyHeCapInternalAt);
+  constexpr uint32_t nssRatioAt = 58;
+  out.nssRatio160 = size >= (nssRatioAt + 1) * 4 ? wmiGet(caps, nssRatioAt) : 0;
   return true;
 }
 

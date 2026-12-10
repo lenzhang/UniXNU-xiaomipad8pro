@@ -18,18 +18,13 @@
 
 namespace pianowifi {
 
-// What this station offers (the association request's elements): HT with LDPC, both short guard intervals, 20/40 MHz, SM power
-// save off, one receive STBC stream, MCS 0-15 (two streams), A-MPDUs up to 64 KiB; VHT with receive LDPC, the 80 MHz short guard
-// interval, one receive STBC stream, MCS 0-9 on two streams, A-MPDUs up to 64 KiB, and the supported-channel-width set 2 —
-// 160 MHz and 80+80 MHz — advertised unconditionally from the chip's own capability (20261201-wifi-160: the root cause was the
-// element's width set 0, "20 and 40 MHz only", which made the access point serve 20 MHz although the join asked 80 MHz;
-// the reference ath12k_create_vht_cap carries the firmware's width set verbatim, mac.c:8566-8574 + util.c:2571-2588 — this
-// station says what the chip can do, whatever the join chose).
+// Station capabilities for the association request. VHT width set 0 already includes 80 MHz;
+// width set 1 adds contiguous 160 MHz.
 constexpr uint16_t kOwnHtCap = kDot11HtCapLdpc | kDot11HtCap40 | kDot11HtCapSmPsDisabled | kDot11HtCapSgi20 | kDot11HtCapSgi40 |
                                (1u << kDot11HtCapRxStbcShift);
 constexpr uint8_t kOwnAmpduParams = 0x03;   // the largest A-MPDU 2^(13+3)-1 bytes, no minimum spacing
 constexpr uint32_t kOwnVhtCap = kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapRxStbc1 | (3u << kDot11VhtCapAmpduShift) |
-                               (2u << kDot11VhtCapWidthShift);
+                               kDot11VhtCapWidth160;
 constexpr uint16_t kOwnVhtMcsMap = 0xfffa;  // streams 1 and 2: MCS 0-9; 3-8: none
 
 enum PhyKind : uint32_t { kPhyLegacy = 0, kPhyHt = 1, kPhyVht = 2, kPhyHe = 3 };   // wifi6-he: 3 is HE
@@ -37,7 +32,7 @@ enum PhyKind : uint32_t { kPhyLegacy = 0, kPhyHt = 1, kPhyVht = 2, kPhyHe = 3 };
 struct PhyChoice {
   uint32_t kind = kPhyLegacy;       // what is used (the wish limited by the network and the band)
   bool qos = false, bw40 = false, bw80 = false, bw160 = false, ht40Above = false;
-  bool spanRadar = false;           // the 160 MHz's span holds radar subchannels (WifiAssoc.h vht160Allowed): start passive
+  bool spanRadar = false;           // the wide span has a radar or other passive-only subchannel
   uint32_t phyMode = kWmiModeLegacy5;
   uint32_t centerFreq = 0;          // the operating width's centre (0: the channel's own)
   uint32_t peerFlags = 0, htCaps = 0, maxMpdu = 0, mpduDensity = 0, rateCaps = 0, nss = 1, vhtCaps = 0;
@@ -53,7 +48,7 @@ struct PhyChoice {
   uint32_t heCapInfo = 0, heCapInfoExt = 0, heCapInfoInternal = 0;
   uint32_t heCapPhy[3] = {};
   uint32_t heOps = 0;
-  uint32_t heMcsCount = 0;                                  // the HE rate-set entries (1: 80 MHz, 2: 160 behind it)
+  uint32_t nss160 = 0, heMcsCount = 0;                                  // the HE rate-set entries (1: 80 MHz, 2: 160 behind it)
   uint32_t heMcsRx[kWmiHeRateSetsMax] = {}, heMcsTx[kWmiHeRateSetsMax] = {};
   WmiHePpe hePeerPpe;                                       // the network's PPE thresholds, from its capability element
   // our own capability, read for the association request: MAC 6 bytes, PHY 11, the MCS-NSS set 4, PPE when present
@@ -73,10 +68,7 @@ struct HeWish {
   const RegDomain *reg = nullptr;
 };
 
-// The 160 MHz wish (wifi-gap, 20261130-gap-wifi-bands; owner 11-30 18:0x "160 MHz 频宽可以打开"): piano-wifi-160mhz /
-// machdep.piano_wifi_160mhz, default on. With it off the choice is exactly the one before it (any VHT width joins as 80 MHz at
-// its segment's centre); with it on, width 2 joins as VHT160 (mode 15) at its segment's centre when the domain's rules allow
-// it, and a width 2 the rules refuse and a width 3 (80+80) take the 40 MHz below it instead of today's wrong 80 MHz claim.
+// Permit contiguous 160 MHz where the regulatory domain allows the full channel.
 struct PhyWish160 {
   bool enabled = false;
   const RegDomain *reg = nullptr;
@@ -103,6 +95,65 @@ inline uint16_t vhtLimit(uint16_t theirs, uint16_t ours)
   }
   return out;
 }
+inline unsigned mapStreams(uint16_t map)
+{
+  for (unsigned n = 8; n; --n)
+    if (((map >> (2 * (n - 1))) & 3u) != 3u) return n;
+  return 0;
+}
+
+struct WideChannel {
+  uint32_t primary80 = 0, contiguous160 = 0;
+};
+
+inline WideChannel wideChannel(const uint8_t *op, uint32_t primary)
+{
+  if (!op || !op[1]) return {};
+  const uint32_t seg0 = 5000 + 5u * op[1], seg1 = 5000 + 5u * op[2];
+  WideChannel width;
+  if (op[0] == 2) {  // Original VHT encoding: segment 0 is the 160 MHz centre.
+    width.contiguous160 = seg0;
+    width.primary80 = primary < seg0 ? seg0 - 40 : seg0 + 40;
+  } else if (op[0] == 1 || op[0] == 3) {
+    width.primary80 = seg0;
+    // Revised VHT encoding: segment 0 is the primary 80; an adjacent segment 1 is the 160 MHz centre.
+    if (op[0] == 1 && (seg0 + 40 == seg1 || seg1 + 40 == seg0) && op[2])
+      width.contiguous160 = seg1;
+  }
+  if (!widePrimary(primary, width.primary80, 80)) return {};
+  return width;
+}
+
+struct OperatingChannel {
+  uint32_t center = 0, mhz = 20;
+  bool passive = false;
+};
+
+inline OperatingChannel pickWide(WideChannel wide, uint32_t freq, bool allow160, bool allow80,
+                                 const RegDomain *reg, bool validated)
+{
+  bool passive = false;
+  if (allow160 && wide.contiguous160 && reg &&
+      vht160Allowed(*reg, freq, wide.contiguous160, validated, passive))
+    return {wide.contiguous160, 160, passive};
+  if (allow80 && wide.primary80 &&
+      (!reg || !reg->seen || wideAllowed(*reg, freq, wide.primary80, 80, validated, passive)))
+    return {wide.primary80, 80, passive};
+  return {};
+}
+
+inline void setWide(PhyChoice &choice, OperatingChannel wide, uint32_t primary)
+{
+  choice.bw80 = wide.mhz == 80;
+  choice.bw160 = wide.mhz == 160;
+  choice.spanRadar = wide.passive;  // includes a subchannel with no initiating radiation
+  choice.peerFlags &= ~(kWmiPeerFlag40 | kWmiPeerFlag80 | kWmiPeerFlag160);
+  choice.peerFlags |= choice.bw160 ? kWmiPeerFlag160 : choice.bw80 ? kWmiPeerFlag80 : 0u;
+  if (choice.bw40) choice.peerFlags |= kWmiPeerFlag40;
+  else choice.rateCaps &= ~kWmiRcCw40;
+  choice.centerFreq = wide.center ? wide.center : choice.bw40 ? (choice.ht40Above ? primary + 10 : primary - 10) : 0;
+}
+
 // The MCS-NSS set's length from the width bits of PHY capability 0 and the PPE thresholds' length from their header byte
 // (the standard's rules): heMcsNssSetBytes and hePpeFieldBytes of WifiWmi.h, shared with the beacon parse's completeness
 // check — one copy of each formula, so the read side and the write side can never drift.
@@ -263,38 +314,10 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   c.vhtRxMcs = vhtLimit(apTxMap, kOwnVhtMcsMap);
   c.vhtTxMaxRate = apRxHighest;
   c.vhtTxMcs = rxLimited;
-  // The VHT operation's width: 1 = 80 MHz with its first centre segment (a channel number); 2 = 160 MHz, whose segment is the
-  // 160 MHz's own centre (802.11ac); 3 = 80+80 (both segments named, which this station does not do). Without the 160 MHz wish
-  // (the switch off) every width with a segment joins as 80 MHz at the segment's centre, exactly as before — a width 2 network
-  // then gets the mode of an 80 MHz channel with its 160 MHz centre (the study's latent wrong-centre claim), which is what the
-  // switch on replaces: width 2 becomes VHT160 where the rules allow it, else the 40 MHz below it; width 3 the same 40 MHz.
-  const uint32_t width = net.vhtOp[0], seg0 = net.vhtOp[1];
-  bool join80 = false, join160 = false;
-  if (seg0 && width >= 1 && (width == 1 || !w160.enabled)) {
-    join80 = true;
-  } else if (w160.enabled && width == 2 && seg0) {
-    bool spanRadar = false;
-    if (w160.reg && vht160Allowed(*w160.reg, freq, 5000 + 5 * seg0, w160.validated, spanRadar)) {
-      join160 = true;
-      c.spanRadar = spanRadar;
-    } else {
-      c.why = "the network is 160 MHz wide and the domain's rules do not allow it here";
-    }
-  } else if (w160.enabled && width == 3) {
-    c.why = "the network is 80+80 wide; this station takes the width below it";
-  }
-  if (join80) {
-    c.bw80 = true;
-    c.peerFlags |= kWmiPeerFlag80;
-    c.centerFreq = 5000 + 5 * seg0;
-    c.ht40Above = c.bw40 && c.ht40Above;
-  } else if (join160) {
-    c.bw160 = true;
-    c.peerFlags |= kWmiPeerFlag160;   // 20261201-wifi-160: the firmware's WMI_PEER_160MHZ for the 160 MHz join, as the
-                                      // reference sets it for bw_160 (wmi.c:2167-2168); the old code re-used the 80 MHz flag (rank 3).
-    c.centerFreq = 5000 + 5 * seg0;
-    c.ht40Above = c.bw40 && c.ht40Above;
-  }
+  const WideChannel wide = wideChannel(net.vhtOp, freq);
+  const auto operating = pickWide(wide, freq, w160.enabled, true, w160.reg, w160.validated);
+  setWide(c, operating, freq);
+  if (wide.contiguous160 && w160.enabled && !c.bw160) c.why = "the domain does not allow this 160 MHz span";
   c.phyMode = c.bw160 ? kWmiModeVht160 : c.bw80 ? kWmiModeVht80 : c.bw40 ? kWmiModeVht40 : kWmiModeVht20;
   } else {
     // what the VHT lane always said when it did not apply (the HT choice above stands)
@@ -319,89 +342,48 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.why = "the chip's own HE words are silent on this band";
     return c;
   }
-  // ---- the intersection of the network's MCS maps with ours (the VHT rule's, on the same 2-bit codes)
-  const uint16_t ownMap = heOwnMap(chains >= 2 ? 2 : 1);
-  const uint32_t apMcsAt = kDot11HeCapMacBytes + kDot11HeCapPhyBytes;
-  const uint16_t apRx80 = get16(net.heCap + apMcsAt), apTx80 = get16(net.heCap + apMcsAt + 2);
-  const uint16_t rx80 = vhtLimit(apRx80, ownMap), tx80 = vhtLimit(apTx80, ownMap);
-  // the 160 MHz pair counts only when the network's PHY capability names 160 in 5 GHz (the first PHY byte); its maps sit
-  // behind the pair under 80 MHz, and the set is 8 bytes only because the bit says so
-  const bool ap160 = (net.heCap[kDot11HeCapMacBytes] & kDot11HeWidth160In5G) != 0;
-  const uint16_t apRx160 = ap160 ? get16(net.heCap + apMcsAt + 4) : uint16_t(0xffffu);
-  const uint16_t apTx160 = ap160 ? get16(net.heCap + apMcsAt + 6) : uint16_t(0xffffu);
-  uint32_t heStreams = 0;
-  for (unsigned s = 0; s < 8; ++s)
-    if (((rx80 >> (2 * s)) & 3) != kDot11HeMcsNotSupported) heStreams = s + 1;
-  if (!heStreams) {
+  const unsigned ownStreams = chains >= 2 ? 2 : 1;
+  const uint16_t ownMap = heOwnMap(ownStreams);
+  unsigned ownStreams160 = ownStreams;
+  if (whe.own->nssRatio160 & 1u) {
+    const unsigned ratio = (whe.own->nssRatio160 >> 1) & 0xfu;
+    if (ratio == 0) ownStreams160 /= 2;
+    if (ratio == 1) ownStreams160 = ownStreams * 3 / 4;
+  }
+  const uint16_t ownMap160 = heOwnMap(ownStreams160);
+  const uint8_t *apMcs = net.heCap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes;
+  const uint8_t apWidths = net.heCap[kDot11HeCapMacBytes];
+  const uint16_t rx80 = vhtLimit(get16(apMcs), ownMap), tx80 = vhtLimit(get16(apMcs + 2), ownMap);
+  const unsigned heStreams = mapStreams(rx80);
+  if (!heStreams || tx80 == 0xffffu) {
     c.why = "the network and this station share no HE MCS";
     return c;
   }
-  // ---- the width: the VHT operation's (a HE network of 5 GHz usually sends it), else the HE operation's own VHT-operation
-  // information (P1 review: its body is the 6 fixed bytes then, when the parameters' bit 14 says so, 3 bytes — width, the
-  // centre segment, the second segment's — so the **9**-byte form carries it; the old 11-byte gate refused a perfectly good
-  // element. The co-hosted and 6 GHz informations sit behind it and are not this read's business). Bytes 6 and 7 are read
-  // only behind that bound; a shorter body (or the bit clear) leaves the width unnamed.
-  c.why = "";   // the HE lane starts clean: a VHT-era note ("the rules do not allow 160 here") says nothing about the HE join
-  uint32_t heWidth = 0, heSeg0 = 0;
-  if (net.vhtOpSeen && net.vhtOp[1]) {
-    heWidth = net.vhtOp[0];
-    heSeg0 = net.vhtOp[1];
-  } else if (net.heOpLength >= kDot11HeOpVhtInfoBytes && (get32(net.heOp) & (1u << 14))) {
-    heWidth = net.heOp[6];
-    heSeg0 = net.heOp[7];
-  } else if (five) {
-    c.why = "the network names no operating width: HE joins at 20 MHz";
-  }
-  // ---- the width (P1 review): the selection reads the **intersection** of this chip's width bits and the network's — the
-  // standard names them in PHY capability 0 of each side's capability element, and a width either side does not name is a
-  // width the join does not take (the 160 branch asked the chip's bit alone; the network's own element said nothing).
-  const uint8_t heWidths = uint8_t(uint8_t(phy[0]) & kDot11HeWidthMask & net.heCap[kDot11HeCapMacBytes]);
-  bool heJoin80 = false, heJoin160 = false;
-  // ledger 18 (2026-12-07): the reference never gates 80 MHz on this chip's HE PHY capability 0 — ath12k and mac80211 compose
-  // the 80 MHz chandef from the network's VHT operation (its width and segment), and the HE width words decide only 160 MHz
-  // and 80+80. This firmware's service-ready-ext word does not name 40/80 MHz in 5 GHz, so the intersection's 80 MHz bit can
-  // be absent for every network; the HE join keeps the VHT lane's standing 80 MHz (`c.bw80`: that lane's width 1 or, with the
-  // 160 wish off, its width 2, at the segment read above) instead of dropping the join to 20 MHz.
-  if (five && heSeg0 && heWidth >= 1 && (heWidth == 1 || !whe.he160) && ((heWidths & kDot11HeWidth4080In5G) || c.bw80)) {
-    heJoin80 = true;
-  } else if (five && whe.he160 && heWidth == 2 && heSeg0 && (heWidths & kDot11HeWidth160In5G)) {
-    bool spanRadar = false;
-    if (whe.reg && vht160Allowed(*whe.reg, freq, 5000 + 5 * heSeg0, whe.validated, spanRadar)) {
-      heJoin160 = true;
-      c.spanRadar = spanRadar;
-    } else {
-      c.why = "the network is 160 MHz wide and the domain's rules do not allow it here";
-    }
-  } else if (five && whe.he160 && heWidth == 3) {
-    c.why = "the network is 80+80 wide; this station takes the width below it";
-  }
-  // 2.4 GHz's 40 MHz: the HT lane's choice stands only when both HE width sets name 40 there too. And a width the bits
-  // refuse is a downgrade: nothing of the VHT lane's width survives into the HE join — its 80/160 peer flag and its centre
-  // are dropped and the standing width's own rebuilt (P1 review: a refused 160 kept the stale 80 MHz flag and centre the
-  // VHT lane had claimed while trying the network's width 2).
-  if (!five && c.bw40 && !(heWidths & kDot11HeWidth40In2G)) {
-    c.bw40 = false;
-    c.why = c.why[0] ? c.why : "the network and this station do not both name 40 MHz in HE on this band";
-  }
+  const bool own160 = five && whe.he160 && (phy[0] & kDot11HeWidth160In5G) && ownStreams160;
+  const bool ap160 = (apWidths & kDot11HeWidth160In5G) && net.heCapLength >= kDot11HeCapMinBytes + 4;
+  const uint16_t rx160 = ap160 ? vhtLimit(get16(apMcs + 4), ownMap160) : uint16_t(0xffffu);
+  const uint16_t tx160 = ap160 ? vhtLimit(get16(apMcs + 6), ownMap160) : uint16_t(0xffffu);
+
+  // Both VHT Operation and the optional HE Operation subfield carry the same channel encoding.
+  const uint8_t *operation = net.vhtOpSeen && net.vhtOp[1] ? net.vhtOp : nullptr;
+  if (!operation && net.heOpLength >= kDot11HeOpVhtInfoBytes && (get32(net.heOp) & (1u << 14)))
+    operation = net.heOp + 6;
+  c.why = "";
+  const WideChannel wide = five ? wideChannel(operation, freq) : WideChannel{};
+  // The WCN7850 firmware can omit 40/80 from its HE word. A valid operating channel
+  // and the AP's HE 40/80 or 160 capability establish the usable primary 80 MHz.
+  const bool ap80 = apWidths & (kDot11HeWidth4080In5G | kDot11HeWidth160In5G | kDot11HeWidth80p80In5G);
+  const OperatingChannel operating = pickWide(wide, freq, own160 && rx160 != 0xffffu && tx160 != 0xffffu,
+                                             ap80, whe.reg, whe.validated);
+  if (five && !operation) c.why = "the network names no operating width";
+  else if (wide.contiguous160 && whe.he160 && operating.mhz < 160)
+    c.why = "160 MHz unavailable for this HE peer or domain";
+  if (!five && c.bw40 && !(phy[0] & apWidths & kDot11HeWidth40In2G)) c.bw40 = false;
+  setWide(c, operating, freq);
   c.kind = kPhyHe;
   c.he = true;
-  c.bw80 = five && heJoin80;
-  c.bw160 = five && heJoin160;
-  if (heJoin80) {
-    c.peerFlags |= kWmiPeerFlag80;
-    c.centerFreq = 5000 + 5 * heSeg0;
-    c.ht40Above = c.bw40 && c.ht40Above;
-  } else if (heJoin160) {
-    c.peerFlags |= kWmiPeerFlag160;
-    c.centerFreq = 5000 + 5 * heSeg0;
-    c.ht40Above = c.bw40 && c.ht40Above;
-  } else {
-    c.peerFlags &= ~(kWmiPeerFlag80 | kWmiPeerFlag160);
-    if (!c.bw40) c.peerFlags &= ~kWmiPeerFlag40;
-    c.centerFreq = c.bw40 ? (c.ht40Above ? freq + 10 : freq - 10) : 0;   // the 40 MHz below it, else the channel's own
-  }
   c.peerFlags |= kWmiPeerFlagHe;
-  c.phyMode = !five ? (c.bw80 ? kWmiModeHe80G : c.bw40 ? kWmiModeHe40G : kWmiModeHe20G)
+  c.phyMode = !five ? (c.bw40 ? kWmiModeHe40G : kWmiModeHe20G)
                     : c.bw160 ? kWmiModeHe160 : c.bw80 ? kWmiModeHe80 : c.bw40 ? kWmiModeHe40 : kWmiModeHe20;
   // ---- the peer association's words (the reference's: the MAC and PHY capabilities as the frame carried them, the HE
   // operation's low 24 bits — its top byte is the BSS colour — and the rate sets, 80 MHz first, 160 behind it when both speak
@@ -412,20 +394,24 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   // first two PHY bytes into the upper half of the word the firmware takes as `peer_he_cap_info_ext`.
   c.heCapInfoExt = get16(net.heCap + 4);
   for (unsigned i = 0; i < 3; ++i) c.heCapPhy[i] = get32(net.heCap + 6 + 4 * i) & (i == 2 ? 0x00ffffffu : 0xffffffffu);
+  // The peer's effective HE width set matches the MCS arrays sent to WMI.
+  c.heCapPhy[0] &= ~(kDot11HeWidth160In5G | kDot11HeWidth80p80In5G);
+  if (c.bw160) c.heCapPhy[0] |= kDot11HeWidth160In5G;
   c.heOps = get32(net.heOp) & 0xffffffu;
   c.heMcsCount = 1;
   c.heMcsRx[0] = rx80;
   c.heMcsTx[0] = tx80;
-  if (heJoin160 && ap160) {
+  if (c.bw160) {
     c.heMcsCount = 2;
-    c.heMcsRx[1] = vhtLimit(apRx160, ownMap);
-    c.heMcsTx[1] = vhtLimit(apTx160, ownMap);
+    c.heMcsRx[1] = rx160;
+    c.heMcsTx[1] = tx160;
+    c.nss160 = mapStreams(rx160);
   }
-  const uint32_t apMcs = heMcsNssSetBytes(net.heCap[kDot11HeCapMacBytes]);
+  const uint32_t apMcsBytes = heMcsNssSetBytes(apWidths);
   if ((net.heCap[kDot11HeCapMacBytes + 6] & kDot11HePhyCap6PpePresent) &&
-      net.heCapLength > kDot11HeCapMacBytes + kDot11HeCapPhyBytes + apMcs)
-    c.hePeerPpe = hePpeUnpack(net.heCap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + apMcs,
-                              net.heCapLength - kDot11HeCapMacBytes - kDot11HeCapPhyBytes - apMcs);
+      net.heCapLength > kDot11HeCapMacBytes + kDot11HeCapPhyBytes + apMcsBytes)
+    c.hePeerPpe = hePpeUnpack(net.heCap + kDot11HeCapMacBytes + kDot11HeCapPhyBytes + apMcsBytes,
+                              net.heCapLength - kDot11HeCapMacBytes - kDot11HeCapPhyBytes - apMcsBytes);
   // ---- our own capability, masked for the association request as the reference masks a station's: TWT ask, the width set
   // without 80+80, the beamformee sound dimensions to this radio's chains
   for (unsigned i = 0; i < 4; ++i) c.heAdvMac[i] = uint8_t(macA >> (8 * i));
@@ -434,8 +420,8 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   c.heAdvMac[0] = uint8_t((c.heAdvMac[0] & ~kDot11HeMacCap0TwtRes) | kDot11HeMacCap0TwtReq);
   uint32_t phyWords[3] = {phy[0], phy[1], phy[2]};
   for (unsigned i = 0; i < 11; ++i) c.heAdvPhy[i] = uint8_t(phyWords[i / 4] >> (8 * (i % 4)));
-  const uint32_t widths = kDot11HeWidth40In2G | kDot11HeWidth4080In5G | kDot11HeWidth160In5G;
-  c.heAdvPhy[0] = uint8_t(c.heAdvPhy[0] & widths & ~kDot11HeWidth80p80In5G);
+  c.heAdvPhy[0] = five ? uint8_t(kDot11HeWidth4080In5G | (own160 ? kDot11HeWidth160In5G : 0u))
+                        : uint8_t(c.heAdvPhy[0] & kDot11HeWidth40In2G);
   c.heAdvPhy[5] = uint8_t((c.heAdvPhy[5] & ~kDot11HePhyCap5SndDimMask) | (chains >= 2 ? 1u : 0u));
   // this station's own MCS-NSS set (its own maps, as the reference builds its advertisement from its chains): the pair under
   // 80 MHz, then the 160 pair only when the masked width set kept the 160 bit — the set is 4 or 8 bytes with it.
@@ -444,8 +430,8 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   for (unsigned i = 0; i < 2; ++i) {
     c.heAdvMcs[i] = uint8_t(ownMap >> (8 * i));
     c.heAdvMcs[2 + i] = uint8_t(ownMap >> (8 * i));
-    c.heAdvMcs[4 + i] = ownKeeps160 ? uint8_t(ownMap >> (8 * i)) : uint8_t(0xffu);
-    c.heAdvMcs[6 + i] = ownKeeps160 ? uint8_t(ownMap >> (8 * i)) : uint8_t(0xffu);
+    c.heAdvMcs[4 + i] = ownKeeps160 ? uint8_t(ownMap160 >> (8 * i)) : uint8_t(0xffu);
+    c.heAdvMcs[6 + i] = ownKeeps160 ? uint8_t(ownMap160 >> (8 * i)) : uint8_t(0xffu);
   }
   if (c.heAdvPhy[6] & kDot11HePhyCap6PpePresent) c.heAdvPpeBytes = hePpePack(ppet, c.heAdvPpe);
   return c;
