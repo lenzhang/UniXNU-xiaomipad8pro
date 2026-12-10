@@ -1,0 +1,228 @@
+{
+ "schema": 1,
+ "comment": "macOS 27.3 RC mac17j inputs selected by K273_PINS. Only names, sizes, UUIDs and digests are recorded.",
+ "ipsw": {
+  "product_version": "27.3",
+  "build": "26C60",
+  "identity": "k114cap",
+  "url": "https://updates.cdn-apple.com/2026FallFCS/1952b6a6-a97f-474e-882d-26dd7e2b32a8/UniversalMac_27.3_26C60_Restore.ipsw",
+  "size": 25970289534,
+  "server_sha256": "607bfa81fdb8879ce7ce4ce434bbf150ae3a5c6807e06c40c1ee2cf1d54cc5a2",
+  "build_manifest_sha256": "d0efe2ea55340cb7338f7615e88b6f0234abc78d5bd0c0ab297d165ea268c82a"
+ },
+ "members": [
+  {
+   "component": "KernelCache",
+   "path": "kernelcache.release.mac17j",
+   "file": "kernelcache.release.mac17j",
+   "size": 32747292,
+   "crc32": "6a6cedc6",
+   "sha256": "05a8017b5cdc690daa491593dcd1bc8097126402cdfd1e3aad91c768b89a545e"
+  },
+  {
+   "component": "DeviceTree",
+   "path": "Firmware/all_flash/DeviceTree.k114cap.im4p",
+   "file": "DeviceTree.k114cap.im4p",
+   "size": 106627,
+   "crc32": "232d2bb6",
+   "sha256": "0b222bf170e47e5ca415c5fea244e524e9a427cd2a4436d50e4ba75b18f16c57"
+  },
+  {
+   "component": "StaticTrustCache",
+   "path": "Firmware/141-78788-084.dmg.aea.trustcache",
+   "file": "141-78788-084.dmg.aea.trustcache",
+   "size": 445897,
+   "crc32": "9397ec7b",
+   "sha256": "6d4c643131f61df719f2bc089123097e78c716f7b0d01e8c2b50b636d276b8a6"
+  },
+  {
+   "component": "Cryptex1,SystemTrustCache",
+   "path": "Firmware/141-78703-086.dmg.aea.trustcache",
+   "file": "141-78703-086.dmg.aea.trustcache",
+   "size": 3503,
+   "crc32": "daf7a142",
+   "sha256": "b6f4cfc7d4cc82fd5b7f8101cf2507517a2a802b2de84ff6b53bdf0f5b71ef8e"
+  },
+  {
+   "component": "Cryptex1,AppTrustCache",
+   "path": "Firmware/141-78526-087.dmg.trustcache",
+   "file": "141-78526-087.dmg.trustcache",
+   "size": 2135,
+   "crc32": "02c89aef",
+   "sha256": "a7668baa4602a3aa9209b0341e5df82207b81d56b24f412e36b9a48c76dd58f9"
+  },
+  {
+   "component": "SystemVolume",
+   "path": "Firmware/141-78788-084.dmg.aea.root_hash",
+   "file": "141-78788-084.dmg.aea.root_hash",
+   "size": 229,
+   "crc32": "59974876",
+   "sha256": "1d82afb2dfd8a48b09b0f60bc7d1e9d8444f60a005c90a66a541013f3e3e22fa"
+  },
+  {
+   "component": "Cryptex1,SystemVolume",
+   "path": "Firmware/141-78703-086.dmg.aea.root_hash",
+   "file": "141-78703-086.dmg.aea.root_hash",
+   "size": 229,
+   "crc32": "5f6afa4f",
+   "sha256": "cbef68d0248721498c2f1fce339af6f0718c307e41d2da531215e7f3f83e55f4"
+  },
+  {
+   "component": "Cryptex1,AppVolume",
+   "path": "Firmware/141-78526-087.dmg.root_hash",
+   "file": "141-78526-087.dmg.root_hash",
+   "size": 229,
+   "crc32": "a9e6d0be",
+   "sha256": "7b0f519717bf19a1722721307310c4fcf9a507e119060f84c88e8e4069bfbbdb"
+  },
+  {
+   "component": "Cryptex1,AppOS",
+   "path": "141-78526-087.dmg",
+   "file": "141-78526-087.dmg",
+   "size": 54525952,
+   "crc32": "78ca700d",
+   "sha256": "01cfcf05b3ac99bfca33852aa58d9959565f4bb9a1236c381dc468c3cea6d0ef"
+  },
+  {
+   "component": "Cryptex1,SystemOS",
+   "path": "141-78703-086.dmg.aea",
+   "file": "141-78703-086.dmg.aea",
+   "size": 2483027968,
+   "crc32": "d266f876",
+   "sha256": "f6706df2a7dafb5f67f43b2aa565e85f30ccf8f3cec0f4c1e2eedf03c8014fd7",
+   "decrypted": {
+    "file": "141-78703-086.dmg",
+    "size": 2929721344,
+    "sha256": "b38899666f4664a584877c546fe3b9f83815995a0b70a6f23f971a6add582b76"
+   }
+  },
+  {
+   "component": "OS",
+   "path": "141-78788-084.dmg.aea",
+   "file": "141-78788-084.dmg.aea",
+   "size": 11274289152,
+   "crc32": "ef6fe445",
+   "sha256": "278b45dd1ed868f970cf2af03a501736d92ad3c3270c88b4d5201bcc70ff5afb",
+   "decrypted": {
+    "file": "141-78788-084.dmg",
+    "size": 14384365568,
+    "sha256": "9856fe30c4c38d6352c0321e112524a981afdf05e721e40d1dde942fecfb1a89"
+   }
+  }
+ ],
+ "kernelcache": {
+  "from": "kernelcache.release.mac17j",
+  "file": "kc/kc273-mac17j.bin",
+  "size": 124583936,
+  "sha256": "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
+ },
+ "root": {
+  "os_window": {
+   "from": "141-78788-084.dmg",
+   "offset": 1048576,
+   "size": 14384365568,
+   "sha256": "9856fe30c4c38d6352c0321e112524a981afdf05e721e40d1dde942fecfb1a89",
+   "volume_uuid": "BA0D84FE-8545-4FF3-826D-693757117D70",
+   "reproducible": true
+  },
+  "systemos": {
+   "size": 6442450944,
+   "offset": 14385414144,
+   "reproducible": false,
+   "why": "make-systemos.sh runs newfs_apfs (a random container and volume UUID) and ditto into the new volume (creation times, allocation order, compression choices of the host): no two runs give the same bytes. Check the file-level manifest instead (tooling/repro/volume-manifest.py). The volume UUID of a local rebuild is its own: it flows into root.json and from there into the ADT and ESP arguments (PIANO_SYSTEMOS_UUID), so it never has to equal ours.",
+   "file_manifest": {
+    "digest": "50aad00bc50cb9984caf1e024e8d9a7d13426378643e7851518f4e3de0743ba2",
+    "entries": 27410,
+    "counts": {
+     "d": 6665,
+     "f": 20606,
+     "l": 139,
+     "o": 0
+    },
+    "file_bytes": 8839664978,
+    "groups": {
+     "Applications": "dd9aa465be1dd84c154cb50680eedc3a6781d2fb822af6fc678b3e60754fe015",
+     "Library": "e5fc1de1b5bd702753f9412504a9fca2d93c4a7712c16f31f45a7580a9f4e354",
+     "System": "f36e73569e54abc9f665380e30926a2ef9ce4b6394be7f8c396333934b92ba87",
+     "System/DriverKit": "5a1169b1170e23538294aadcf08314853db735be5c7414ed16b52253a79205cc",
+     "System/DriverKit/System": "eae5c5f33e797a85be632704e9566f852de731b619c2b86565ada98eee8d3114",
+     "System/Library": "554a4ef7d804ec91a41ef74537d1ee1e76ad1bcb5ae5ac5ea49c0de517da3a06",
+     "System/Library/Assets": "c028a2d9a846948735d43c7dcef747164a2adc16871d96ba1596c8e23982a602",
+     "System/Library/AssetsV2": "64eb7eab6f0f4e6d56e6287459fe412ab5856382e97b0b108bcc6dab0108bc37",
+     "System/Library/Caches": "15b1927cb669a86920c21decbca7fdfbbbbb53b533b397a12a9c07d5f07d7ba3",
+     "System/Library/CoreServices": "56624d385c02dd9522e7cc0b6d3ee0e798c6f89654879ed6623b7ec87a6f6cf2",
+     "System/Library/DroidVMData": "2420c5da734cd2421834a9f4fe0b0b830fb34bea5fcebce6630e9c5e0933d642",
+     "System/Library/Extensions": "0b325138d5714ccf37b755d422430f2b45a205b088f9e5979cbea65601924a58",
+     "System/Library/Frameworks": "04435a9c9a3798624435ab36c5f2ce20c95b84366a1029597f9cbedeb90beb40",
+     "System/Library/PreinstalledAssets": "ee57814fa67331635c77428ac3711abb0d93c951dc33bd77755bbef828d818f7",
+     "System/Library/PreinstalledAssetsV2": "2860b31d9e251402ffe91079a63a0adca3001f9953d15bfb7cc8d37a5fbcda59",
+     "System/Library/PrivateFrameworks": "9d14a0431fa5e509e6fe06d332c8e2fe2db6ade345d3d114f2e44f4796ee7c6a",
+     "System/Library/Speech": "32d13194206dac3140bf2d8c29f29afa651952e115c4b4667cfcea462f53158e",
+     "System/Library/dyld": "f98154950dec61f0bfe03d6d86d5608448f21aa00219058e7208614dfa0eb6e5",
+     "System/Volumes": "8067e00694b16929fba1454e56e729e45a961db6cb7ddfc84bdf4316d794a94d",
+     "System/Volumes/Data": "231d53e8d9be4fa8ca8859f85ba792e30e23d203eaac0e9d2a9f7a656a566c0a",
+     "System/Volumes/Hardware": "c2fbab260a8e6bc7cbf151864864467883c6cfc5b639c43539b703ba0a8562bc",
+     "System/Volumes/Preboot": "1d0e39f6f0af1fd88b6165c28a33e7528a4e7dc6ca1b9fa2eaead8ec88c2dfd2",
+     "System/iOSSupport": "e1cc386d079c8cf07f8f4746f841a0b1138d5187c7f32c61793e0ac0027cd16a",
+     "System/iOSSupport/Helpers": "3597729cb9c4e546d92df4afb72ce6b2d5c7935acdd533a9017996b51254b63f",
+     "System/iOSSupport/System": "54cfd3ae68539a36e98a2b070209fc420cc9447986e47dbbbe2c460cff75420b",
+     "System/iOSSupport/usr": "4fc618f6b2416364f19fe415bb7371944a805477a91000685f9d456a771f0ef9",
+     "Users": "2c87fbc5fb81e1e17047d91047a0952b3d3decb00a025c7f44da0024401c2f6e",
+     "Volumes": "d742036b70d777851177f945b004aa7bf03449e4482420749148283528237b85",
+     "cores": "72008c7d9494cd22f61112df3071a50dadd5e67b9e735cc8e0c0e8c0a0211d9e",
+     "etc": "9a966824263b2169c578bee327ce99ec730a7a58aebe1409cd4cc20858716c7d",
+     "opt": "95738850a508026f545756a04e5171aed9c7a28607a0df5762bf5ff5e8c2d57e",
+     "pkg": "808712d23c0cffddf7e3f104534d7af84af9433651e1621ef946008b5a501152",
+     "private": "47848ba25f31ba12251e65088ef4ea5677d8d285cce54eeb5d90508bb3002ce3",
+     "private/etc": "9d084beb1364357b71859a98ba3ff7aa547fdb2fdd4178d8eba113fe9c25b2fb",
+     "private/tmp": "23e37007f63aa8e221a13f3597c10f418890eb7ad330089fb3b20b97ec8ff9db",
+     "private/var": "6476fb3bd17093022dff820489952619d6b9d01ab91824388dc843e98adccae9",
+     "sbin": "860e5b9be0ca060499f170e2b4ae945eb7b0c67183f746002ec2c7024e0fd992",
+     "sbin/fsck": "4e2fc613b6ddc7d19c8f35b5a1cc1e22adc324be7906fac0583b905b62413851",
+     "sbin/mount": "f70efcee1568de89f3836450cbbf0e0178d90b85654eb89dd8ccfb2d763c383a",
+     "sbin/mount.real": "142f5a2d407d3b80bc79fe7e6eeb18efaf9fc9cad4f882f10204e7e18a97818b",
+     "tmp": "2842585976ce2829b7d2174e9b2074f892b04407b5e1f34dae9e0045f7f45ca8",
+     "usr": "14729fa7a88a5a0e6bd1eadd26f1efeb930030d7e15041d236a80b283fac9f7b",
+     "usr/lib": "118b00ca879cdec69836e25c57eaa8c34e94d69df2b029e20e2e0b810ceb2398",
+     "usr/lib/libBacktraceRecording.dylib": "c4ad1217639ec2e43ec26d4b739dd9c08fb6e7955720347bd5b7cfdc898a43f0",
+     "usr/lib/libBasebandServicesRestResources.dylib": "cd226fe8db8b69df97b6c41ccd989b662628220ec4a5b0935991253ee783b1c0",
+     "usr/lib/libLaunchServicesSupport.dylib": "2e0f09f7479ab4b96437a5440b8c42106570b84612ad4bc8d27d4e49180381f3",
+     "usr/lib/libLogRedirect.dylib": "7da8ad1f1670422f14597d60e5dc02e86736262d7019b59189f248a33df228e6",
+     "usr/lib/libMTLHud.dylib": "75ab403cc71d666601ab3ea9c48e518a00c780d9240cf5ef95baef5bac079879",
+     "usr/lib/libMainThreadChecker.dylib": "ff834c7c30801f6dd1a2aa9be198478c7de390b9820926de762f06c6fd948bf9",
+     "usr/lib/libMetalMetricsInterpose.dylib": "d5089eb051e091ccf34666bb77afdbf7c24068d1ae2c4d6500d233d604a15b4e",
+     "usr/lib/libhunspell-1.2.0.dylib": "66b3f7e26028e39bdbed99a284e80d1578704f06fb6722dc88db0f7294b4cb2c",
+     "usr/lib/libhunspell-1.2.dylib": "43f03e8ee8cb91e1087e100ea9300829754529e82afc2e9058b2a38b73ad1390",
+     "usr/lib/libruby.dylib": "3ac58ee61d588d31d6ef553a4e59c91358052b3d763c3c019719771776e736e4",
+     "usr/lib/libstdc++.6.dylib": "110dc8cd1bbc872aa75ce59bd3f8b4464cd94fed21bfca79e81656d628c7ba5c",
+     "usr/lib/libstdc++.dylib": "2540b115e95a9e81fd8a07b501cb0ec030ced1c06c8561beb25b15335a9daef0",
+     "usr/lib/objc": "fb702b5b373cfd18226691dec8d19ab64fc0edb7354f918b09effd7467c5391f",
+     "usr/lib/swift": "504c2e1054e99978bfd06bb03c32abba084dea9c9aaa9af6da21bc78f44214a8",
+     "usr/lib/system": "4f05f5811cb98b0b7308c4573a26f5c4c246aaedf75d7e16ae5828a21c54bf79",
+     "usr/libexec": "b770efe1c1387896a3cc25b4a36645de2ee03b52febd63c26dff71be83f71427",
+     "usr/libexec/cups": "38b06add3cae050cc2fc16350b5429c0aa1f781420b015fbfda976629f27340e",
+     "usr/local": "e06f6000e7b32bd772c2dd58ef5403d87d48c913ac76b67d77c152555769caae",
+     "usr/share": "5ce87f433ba9903f2a951caf3532699e36a0e6f3efcf373bf05386e1eab4d5ec",
+     "usr/share/snmp": "1432613ad3cd426d03d3e7d0a3faa1a1db318cca296383e7209dd2aecadcde8a",
+     "var": "97ff3aada6cd07875d97a6fea199b705a0860cda0d098b2d052867d07ecc74f5"
+    }
+   },
+   "reference_build": {
+    "sha256": "cb1af55d93075c492fa3680e6f9d2c89c1efb0c79c37b155cc5812bd730a825d",
+    "volume_uuid": "2DBF09B1-E579-41B2-85BC-9FB4C1DF467C",
+    "date": "2026-12-10"
+   }
+  },
+  "image": {
+   "size": 20827865088,
+   "reference_build": {
+    "sha256": "c7d6a630eeee3ff9fe3bcf01265c6d125beb04b2265133d84c4e85b9c6d037ef",
+    "manifest_sha256": "f502a73c8571db59a8c080b957767dbb52119bfcdd82f2148b14166ca7910877",
+    "date": "2026-12-10"
+   }
+  },
+  "trust": {
+   "base_bundle_sha256": "2b87b2241090c90508f26c8ca33129f7540922481a102359e99cf0adf00d10d6"
+  }
+ }
+}
