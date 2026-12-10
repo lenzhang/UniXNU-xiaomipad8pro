@@ -32,8 +32,8 @@ int piano_cdsp_glink_send(const char *name, const void *data, uint32_t length);
 /* 1 while the DSP session and the GLINK edge are up (the bring-up's gUp, not a per-channel fact). */
 int piano_cdsp_glink_up(void);
 
-/* Queues CLOSE and local unregister. Keep storage valid until the DSP thread
- * calls state(0). A stalled FIFO can delay CLOSE by up to two seconds. */
+/* From a client thread, queues CLOSE and waits until local callbacks are
+ * detached. A stalled FIFO can delay local detach by up to two seconds. */
 int piano_cdsp_glink_close(const char *name);
 
 #ifdef __cplusplus
