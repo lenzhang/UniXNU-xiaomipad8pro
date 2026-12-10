@@ -14,8 +14,8 @@
 // framebuffer's MMCX stays at NOM_L1 (ABL left it so, and nothing natively lowers it): the display's standing need is the MMCX floor
 // every client declares (PianoVideo's piano-video-mmcx-floor, PianoCamera's piano-camera-mmcx-floor, both 0x140 by default); the
 // floor word keeps the highest floor any client declared, so no client's vote ever goes below another's floor. PianoA830 votes CX,
-// MX, the DDR BCMs (SH0, MC0, ACV) and CN0 from DRV-2, none of these three: it only defines the words. A client slot is reserved for
-// the GPU, for when it votes one of these resources.
+// MX, the DDR BCMs (SH0, MC0, ACV) and CN0 from DRV-2, none of these three. It defines the words.
+// PianoCdsp records its PAS proxy need on MXC here until CDSP handover.
 //
 // The words (defined by PianoA830 in board/PianoA830.cpp next to sm8750_scm_owner and the WCN rails' words, for the same reason:
 // PianoA830 links before every user, whose descriptors name com.unixnu.driver.PianoA830 as a library, so the KC resolves every import
@@ -58,7 +58,8 @@ enum {
     PIANO_MM_VIDEO = 0,                       // clients
     PIANO_MM_CAMERA = 1,
     PIANO_MM_DISPLAY = 2,                     // reserved
-    PIANO_MM_GPU = 3,                         // reserved
+    PIANO_MM_GPU = 3,                         // legacy name used by A830 to check this slot before sleep
+    PIANO_MM_CDSP = PIANO_MM_GPU,              // CDSP PAS proxy need on MXC
     PIANO_MM_CLIENTS = 4,
     PIANO_MM_WORDS = 32,
 };

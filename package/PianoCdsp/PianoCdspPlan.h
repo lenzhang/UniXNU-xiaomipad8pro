@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The CDSP's bring-up plan as data and pure functions, so the host tests drive every decision the kernel shell executes:
+// the boot-argument gate (nothing is mapped or written without piano-cdsp=1), the step table (which step runs under which
+// knobs, where piano-cdsp-stop truncates), the two PAS images and their SCM words, the nsp_noc BCM "CO0" vote, the SMP2P/GLINK facts of the CDSP edge, and the stop handshake's bits.
+//
+// Hardware facts as data (the Linux reference tree linux-sm8750-piano@51d2821, tag piano-v1.6.4; the CDSP node is the
+// upstream sm8750.dtsi one, status "disabled", which Ubuntu enables and boots through the sm8650-cdsp-pas resource data):
+//   - remoteproc@32300000: PAS 18 (cdsp.mdt) and 0x25 (cdsp_dtb.mdt), crash SMEM item 601 (global), load_state "cdsp"
+//     through the AOSS QMP, wdog GIC SPI 578 (we poll instead, as the ADSP driver does);
+//   - carve-outs cdsp@9d200000 + 25 MiB and q6-cdsp-dtb@9eb00000 + 512 KiB (the first is the one the NPU lane's S0 freed;
+//     PianoDspMemory.h no longer puts anything inside it);
+//   - smp2p-cdsp: SMEM items 94 (out, our "master-kernel") and 432 (in, the DSP's "slave-kernel"), remote pid 5; the
+//     slave's bits are fatal 0, ready 1, handover 2, stop-ack 3, shutdown-ack 7; our stop is master-kernel bit 0;
+//   - glink edge "cdsp": IPCC client 6 (IPCC_CLIENT_CDSP), signals GLINK_QMP 0 and SMP2P 2; SMEM items 478 (descriptor,
+//     32 bytes), 479 (our FIFO, 16 KiB), 480 (the DSP's FIFO) - the native-GLINK item ids every edge uses, allocated in
+//     the remote pid's partition (drivers/rpmsg/qcom_glink_smem.c);
+//   - proxy power domains cx, mxc, nsp: Linux votes each to INT_MAX until the DSP's handover (qcom_pas_pds_enable), i.e.
+//     the highest cmd-db level, exactly the ADSP's lcx/lmx proxy votes;
+//   - interconnect nsp_noc MASTER_CDSP_PROC -> SLAVE_EBI1 through the BCM "CO0" (sm8750.c bcm_co0; the node qnm_nsp has
+//     2 channels of 32-bit width, vote_scale 1). Linux itself casts no CDSP ICC vote (the driver's boot_bus_vote is the
+//     SM8750 SoCCP's, 1200 kBps); we take that value as data and keep the vote for the whole DSP session - a new kind of
+//     vote for us, so it is computed by pure functions and pinned by the host tests.
+#ifndef PIANO_CDSP_PLAN_H
+#define PIANO_CDSP_PLAN_H
+#include <stddef.h>
+#include <stdint.h>
+#include "QcomRpmh.h"
+#include "QcomGlink.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PIANO_CDSP_PAS 18u            /* cdsp.mdt */
+#define PIANO_CDSP_PAS_DTB 0x25u      /* cdsp_dtb.mdt */
+#define PIANO_CDSP_MEM 0x9d200000ull  /* cdsp@9d200000, 25 MiB no-map (the S0-freed carve-out) */
+#define PIANO_CDSP_MEM_BYTES 0x1900000ull
+#define PIANO_CDSP_DTB_MEM 0x9eb00000ull  /* q6-cdsp-dtb@9eb00000, 512 KiB */
+#define PIANO_CDSP_DTB_MEM_BYTES 0x80000ull
+#define PIANO_CDSP_REMOTE_PID 5u      /* SMEM host id 5 */
+#define PIANO_CDSP_SMP2P_OUT 94u      /* smp2p-cdsp out item, our "master-kernel" */
+#define PIANO_CDSP_SMP2P_IN 432u      /* smp2p-cdsp in item, the DSP's "slave-kernel" */
+#define PIANO_CDSP_GLINK_DESC 478u    /* SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR */
+#define PIANO_CDSP_GLINK_TX 479u      /* SMEM_GLINK_NATIVE_XPRT_FIFO_0 (ours) */
+#define PIANO_CDSP_GLINK_RX 480u      /* SMEM_GLINK_NATIVE_XPRT_FIFO_1 (the DSP's) */
+#define PIANO_CDSP_GLINK_FIFO 0x4000u /* qcom_glink_smem allocates SZ_16K for FIFO_0 */
+#define PIANO_CDSP_IPCC_CLIENT 6u     /* IPCC_CLIENT_CDSP; the AOP's QMP doorbell stays client 0 */
+#define PIANO_CDSP_CRASH_ITEM 601u    /* crash_reason_smem (global partition) */
+#define PIANO_CDSP_LOAD_STATE_NAME "cdsp"
+
+/* slave-kernel (the DSP's item 432) bits */
+#define PIANO_CDSP_SLAVE_FATAL (1u << 0)
+#define PIANO_CDSP_SLAVE_READY (1u << 1)
+#define PIANO_CDSP_SLAVE_HANDOVER (1u << 2)
+#define PIANO_CDSP_SLAVE_STOP_ACK (1u << 3)
+#define PIANO_CDSP_SLAVE_SHUTDOWN_ACK (1u << 7)
+/* master-kernel (our item 94) bits */
+#define PIANO_CDSP_MASTER_STOP (1u << 0)
+
+/* The BCM of the nsp_noc path and the numbers the vote is computed from (sm8750.c: bcm_co0, qnm_nsp). */
+#define PIANO_CDSP_BCM_NAME "CO0"
+#define PIANO_CDSP_BCM_KBPS 1200u        /* the Linux boot vote's bandwidth (SOCCP_BOOT_KBPS), avg = peak */
+#define PIANO_CDSP_BCM_CHANNELS 2u
+#define PIANO_CDSP_BCM_BUSWIDTH 32u
+#define PIANO_CDSP_BCM_VOTE_SCALE 1u
+
+/* The steps of a bring-up (the numbers the sysctl and the log use; piano-cdsp-stop=N ends before step N). */
+enum {
+    PIANO_CDSP_MAPPED = 1,
+    PIANO_CDSP_SURVEYED = 2,
+    PIANO_CDSP_FIRMWARE = 3,
+    PIANO_CDSP_SMP2P = 4,
+    PIANO_CDSP_DOORBELLS = 5,
+    PIANO_CDSP_LOAD_STATE = 6,
+    PIANO_CDSP_RAILS = 7,
+    PIANO_CDSP_DTB_META = 8,
+    PIANO_CDSP_DTB_INIT = 9,
+    PIANO_CDSP_DTB_MEMSETUP = 10,
+    PIANO_CDSP_DTB_SEGMENTS = 11,
+    PIANO_CDSP_DTB_AUTH = 12,
+    PIANO_CDSP_DSP_META = 13,
+    PIANO_CDSP_DSP_INIT = 14,
+    PIANO_CDSP_DSP_MEMSETUP = 15,
+    PIANO_CDSP_DSP_SEGMENTS = 16,
+    PIANO_CDSP_DSP_AUTH = 17,
+    PIANO_CDSP_READY = 18,
+    PIANO_CDSP_GLINK = 19,
+    PIANO_CDSP_HANDOVER = 20,
+    PIANO_CDSP_STOPPED = 21,
+};
+const char *piano_cdsp_stage_name(int stage);
+
+/* The boot-argument knobs (piano-cdsp=N and its sub-knobs; the shell reads them, these are their meanings). */
+typedef struct {
+    uint32_t enabled;   /* piano-cdsp=1: the only value that lets the driver touch anything */
+    uint32_t delay;     /* seconds before the bring-up (piano-cdsp-delay, default 15) */
+    uint32_t stop;      /* stop before step N (piano-cdsp-stop; 0: none) */
+    uint32_t qmp;       /* the AOSS load_state (piano-cdsp-qmp, default on) */
+    uint32_t rpmh;      /* the cx/mxc/nsp + CO0 votes (piano-cdsp-rpmh, default on) */
+    uint32_t trace;     /* announce every RSC/IPCC write (piano-cdsp-trace, default on) */
+    uint32_t map;       /* carve-out mapping 0 write-combined, 1 Device-nGnRE, 2 Device-nGnRnE (piano-cdsp-map) */
+    uint32_t loadFirst; /* an image's segments before init_image and mem_setup (piano-cdsp-load-first) */
+} PianoCdspKnobs;
+
+PianoCdspKnobs piano_cdsp_knobs_default(void);
+/* 1 when the bring-up may map a window or write anything at all (piano-cdsp=1). Without it the driver is inert. */
+int piano_cdsp_requested(const PianoCdspKnobs *k);
+/* 1 when step may run under these knobs: the gate (nothing without enabled), the skip rules (load_state without qmp,
+ * rails without rpmh), and piano-cdsp-stop (every step from stop on refuses; the earlier ones stay as they are). */
+int piano_cdsp_step_allowed(const PianoCdspKnobs *k, int step);
+
+/* The two images in bring-up order: the DTB first (its own authenticated image), then the DSP. */
+typedef struct {
+    const char *name;
+    uint32_t pas;
+    uint64_t base, size; /* the carve-out the segments go into */
+} PianoCdspImage;
+void piano_cdsp_images(PianoCdspImage out[2]);
+
+/* One secure call of a PAS sequence. op 0/1/2 are an image's init_image, mem_setup, auth_and_reset; op 3 is a
+ * shutdown. memsetup's span is the image's relocatable span (the kernel passes qcom_mdt_span's value). */
+enum { PIANO_CDSP_OP_INIT = 0, PIANO_CDSP_OP_MEMSETUP = 1, PIANO_CDSP_OP_AUTH = 2, PIANO_CDSP_OP_SHUTDOWN = 3 };
+typedef struct {
+    int op;
+    uint32_t pas;
+    uint64_t a0, a1; /* INIT: metadata physical; MEMSETUP: base, span; others 0 */
+} PianoCdspOp;
+int piano_cdsp_image_op(const PianoCdspImage *img, int step, uint64_t meta_phys, uint64_t span, PianoCdspOp *out);
+/* The shutdowns in the stop's order: the DSP first, then its DTB. Returns the count written (0..2). */
+int piano_cdsp_shutdown_ops(int dsp, int dtb, PianoCdspOp out[2]);
+
+/* The SCM words an op takes (the fids and ARGINFO of Sm8750Scm's PAS helpers, as data so the host tests pin them:
+ * INIT SM8750_SCM_PAS_INIT_IMAGE ARGS(2, Val, Rw), MEMSETUP SM8750_SCM_PAS_MEM_SETUP ARGS(3),
+ * AUTH SM8750_SCM_PAS_AUTH_AND_RESET ARGS(1), SHUTDOWN the PIL service's cmd 6, ARGS(1)). */
+int piano_cdsp_op_words(const PianoCdspOp *op, uint32_t *fid, uint32_t *arginfo, uint64_t args[4]);
+
+/* The nsp_noc BCM's TCS command data word for bw_kbps (avg = peak) through a BCM resource whose cmd-db aux data gave
+ * unit (levels[0]) and width (levels[1]), exactly icc-rpmh's arithmetic: agg = bw * width / (channels * buswidth)
+ * (at least 1 when there is a vote), vote = agg * vote_scale / unit (at least 1), each clamped to 14 bits, and the
+ * word = commit (bit 30) | valid (bit 29) | vote_x [27:14] | vote_y [13:0] (a zero-both vote is not valid). 0 when
+ * the BCM resource has no aux words. */
+uint32_t piano_cdsp_bcm_word(uint64_t bw_kbps, const QcomRpmhResource *bcm);
+
+/* The GLINK descriptor's four words to the two FIFOs (the native transport's layout: our tail/head, then the
+ * remote's; our FIFO's bytes are txf). */
+void piano_cdsp_glink_wire(const volatile uint32_t *desc, volatile uint8_t *txf, uint32_t txf_bytes, QcomGlinkFifo *tx,
+                           QcomGlinkFifo *rx);
+
+/* The stop handshake, as data: what we set (master-kernel stop bit) and what we wait for (slave-kernel stop-ack). */
+#define PIANO_CDSP_STOP_SET PIANO_CDSP_MASTER_STOP
+#define PIANO_CDSP_STOP_WAIT PIANO_CDSP_SLAVE_STOP_ACK
+
+#ifdef __cplusplus
+}
+#endif
+#endif

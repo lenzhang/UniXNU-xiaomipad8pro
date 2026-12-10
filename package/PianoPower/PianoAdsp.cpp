@@ -52,6 +52,9 @@
 #include <PianoIrq.h>
 #include "AdspIcc.h"
 #include "AdspIpcc.h"
+#include <PianoAossMailbox.h>
+
+extern "C" { uint32_t piano_aoss_mailbox_owner; }
 #include "AdspObserve.h"
 #include "AdspTrace.h"
 #define PIANO_SCM_LOCK_KERNEL 1
@@ -1153,7 +1156,6 @@ void serviceGlink() {
 }
 void service(uint32_t bits) {
     ObserveWrite observing;
-    if (bits & kEvAop) qcom_qmp_step(&gQmp);
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
     piano_qrtr_poll();   // server changes a client's open asked for (PianoQrtr.c)
@@ -1353,6 +1355,11 @@ bool start() {
         if (!begin(PianoAdspLoadState, "AOSS QMP 0xc300000 (polled): open, then {class: image, res: load_state, name: adsp, val: on}")) {
             release(dtb); release(adsp); return false;
         }
+        PianoAossMailboxGuard mailbox;
+        if (!mailbox.take()) {
+            fail(PianoAdspLoadState, -16);
+            release(dtb); release(adsp); return false;
+        }
         qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
         for (int phase = 0; phase < 4 && qcom_qmp_step(&gQmp) > 0 && gQmp.state != QcomQmpOpen; ++phase) {
             waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;});
@@ -1360,7 +1367,10 @@ bool start() {
         }
         if (gQmp.state != QcomQmpOpen) {fail(PianoAdspLoadState, gQmp.state); release(dtb); release(adsp); return false;}
         say("qmp: open; sending load_state");
-        qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
+        if (qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}") != QcomQmpSending) {
+            fail(PianoAdspLoadState, -16);
+            release(dtb); release(adsp); return false;
+        }
         if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
             qcom_qmp_abandon(&gQmp);
             fail(PianoAdspLoadState, -60); release(dtb); release(adsp); return false;

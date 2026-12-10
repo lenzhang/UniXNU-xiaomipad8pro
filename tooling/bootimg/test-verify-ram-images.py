@@ -383,6 +383,7 @@ class PoolOnlyPreflight(unittest.TestCase):
         self.builds = 0
 
     def payload(self, stage, image, label, size_mib):
+        self.adt = (stage / 'EFI/UniXNU/Payloads/kernel.macho.adt').read_bytes()
         self.menu = (stage / 'EFI/UniXNU/unixnu.toml').read_text()
         image.write_bytes(b'fixture FAT')
 
@@ -422,6 +423,23 @@ class PoolOnlyPreflight(unittest.TestCase):
         self.assertIn('launchd never runs', text)
         self.assertIsNone(self.menu, 'refused before the menu is written')
         return text
+
+    def test_cdsp_ab_menu_resolves_both_settings_from_one_adt(self):
+        with patch.dict(os.environ, {'PIANO_CDSP_AB': '1'}):
+            record, menu = self.build(extra='piano-cdsp=1 piano-fastrpc=1 piano-cdsp-delay=30',
+                                      persist='0', long_line=True)
+        ba = builder.boot_args_module()
+        entries = {e['id']: e for e in builder.persist_common().toml_loads(menu)['entry']}
+        off = ba.merged(entries['macos-8cpu']['args'], self.adt)[0].split()
+        on = ba.merged(entries['macos-cdsp']['args'], self.adt)[0].split()
+        self.assertIn('piano-cdsp=0', off)
+        self.assertIn('piano-cdsp=1', on)
+        self.assertIn('piano-cdsp-delay=30', on)
+        self.assertNotIn('piano-fastrpc=1', on)
+        self.assertEqual(sorted(a for a in off if ba.name_of(a) not in {'piano-cdsp', ba.PROP}),
+                         sorted(a for a in on if ba.name_of(a) not in {'piano-cdsp', ba.PROP}))
+        self.assertEqual(entries['macos-cdsp']['path'], entries['macos-8cpu']['path'])
+        self.assertEqual(record['cdsp_ab']['boot_args'].split(), on)
 
     def test_the_rule_is_nativeufs_gate(self):
         for line in POOL_REFUSED:

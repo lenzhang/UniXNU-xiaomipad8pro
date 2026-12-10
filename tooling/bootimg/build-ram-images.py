@@ -18,6 +18,7 @@ the FAT payload (UniXNU payload layout, written with UniXNU's payload.write_volu
 Add piano-efi-map-audit=1 to PIANO_EXTRA_ARGS to stage an EFI audit slot and enable capture with audit firmware.
 Use piano-efi-map-audit=0 to stage the same blank slot for a control.
 Add piano-long-boot-args=1 to PIANO_EXTRA_ARGS for the loader/ADT layout in docs/boot-args-length.md.
+Set PIANO_CDSP_AB=1 for two 8-CPU menu entries sharing the same payload, with CDSP off and on.
 
 The Data store (docs/data-store.md): a macOS image opens the tablet's store (data-persist=2) only when its seed is the installed one
 (PIANO_INSTALLED_SEED in ~/.config/piano/env, or out/persistent/installed.json), else it runs Data volatile (data-persist=0), with a
@@ -302,9 +303,9 @@ EXTRA_TAIL_KEYS = ('native-gop-display-night-shift', 'data-store-write-back', 'n
                    'gop-relbufinfo', 'ufs-rpmb', 'native-gop-display-late-boost')
 
 
-def boot_entry_args(ba, base, *, force=False):
+def boot_entry_args(ba, base, *, force=False, set_name=BOOT_ARGS_SET):
     """Two loader lines sharing one ADT tail. Reserve the longer CPU suffix when sizing the prefix."""
-    base, tail = ba.fit(base, BOOT_ARGS_SET, reserve=len(' ' + ' '.join(ba.SMP_ARGS)), force=force, extra_tail_keys=EXTRA_TAIL_KEYS)
+    base, tail = ba.fit(base, set_name, reserve=len(' ' + ' '.join(ba.SMP_ARGS)), force=force, extra_tail_keys=EXTRA_TAIL_KEYS)
     one = ' '.join(base + ['cpus=1'])
     smp = ' '.join(base + list(ba.SMP_ARGS))
     limit = ba.line_max(base)
@@ -608,10 +609,23 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
         base = deny_exec(fast_boot(K27_ARGS, extra), extra, deny_exec_env())
         base = [x for x in base if not x.startswith('data-persist=')] + persist + extra
         base += ba.diagnostic_driver_args(base, feature_controls=True)
+    cdsp_ab = os.environ.get('PIANO_CDSP_AB') == '1'
+    if cdsp_ab:
+        base = [arg for arg in base if ba.name_of(arg) not in {'piano-cdsp', 'piano-fastrpc'}]
+        base += ['piano-cdsp=0']
     one, smp, tail = boot_entry_args(ba, base, force=os.environ.get('PIANO_BOOT_ARGS_SPLIT', '0') == '1')
     if any(ba.name_of(arg) == ba.EFI_MAP_AUDIT for arg in base):
         adt_file.write_bytes(ba.with_efi_map_audit_slot(adt_file.read_bytes()))
     adt_file.write_bytes(ba.with_clock_floor(adt_file.read_bytes(), utc))   # the RTC-invalid floor (no droidvm-utc on the line)
+    lines = {'macos-1cpu': one, 'macos-8cpu': smp}
+    cdsp_record = None
+    if cdsp_ab:
+        if not ba.kc_has_boot_args(kc):
+            raise SystemExit('PIANO_CDSP_AB=1 needs an ADT boot-args capable collection')
+        _, cdsp_line, cdsp_tail = boot_entry_args(ba, [*base[:-1], 'piano-cdsp=1'], force=True, set_name='cdsp')
+        adt_file.write_bytes(ba.with_set(adt_file.read_bytes(), 'cdsp', cdsp_tail))
+        lines['macos-cdsp'] = cdsp_line
+        cdsp_record = {'cmdline': cdsp_line, 'boot_args': ba.merged(cdsp_line, adt_file.read_bytes())[0]}
     boot_args = None
     if tail:
         if not ba.kc_has_boot_args(kc):
@@ -633,14 +647,14 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
         print(f'piano-boot-args: {len(tail)} argument(s), {boot_args["tail_bytes"]} bytes in /chosen/{boot_args["property"]}; lines '
               f'{len(one)}/{len(smp)} bytes, boot-args {len(merged)} bytes (8 CPUs)', file=sys.stderr)
     # The arguments as the kernel reads them (loader line + ADT tail) against NativeUfs's pool-only gate, before the menu is written.
-    pool_only_preflight({entry: ba.merged(line, adt_file.read_bytes())[0] for entry, line in (('macos-1cpu', one), ('macos-8cpu', smp))})
+    pool_only_preflight({entry: ba.merged(line, adt_file.read_bytes())[0] for entry, line in lines.items()})
     resumes = store_record['data_persist'] == 2
     seed_reader_source = seed if not resumes or not store_record['same_seed'] else None
     # a scratch store (PIANO_SCRATCH_PLAN) holds only its own seed's userland: no installed layer is ever applied to it, so the
     # seed's record alone tells which boot-argument readers run (the owner store's live layer is not on this boot)
     live = resumes and not store_record.get('scratch')
-    ba.check_renamed_args(kc, {'macos-1cpu': one, 'macos-8cpu': smp}, adt_file.read_bytes())
-    ba.check_userland({'macos-1cpu': one, 'macos-8cpu': smp}, adt_file.read_bytes(), kc, seed=seed_reader_source, live=live)
+    ba.check_renamed_args(kc, lines, adt_file.read_bytes())
+    ba.check_userland(lines, adt_file.read_bytes(), kc, seed=seed_reader_source, live=live)
     entry = ('[[entry]]\nid = "{id}"\ntitle = "{title}"\ntype = "xnu"\npath = "Payloads/kernel.macho"\n'
              'initrd = "Payloads/scratch-data.img"\nargs = "{args}"\n')
     (stage / 'EFI/UniXNU/unixnu.toml').write_text(
@@ -648,7 +662,9 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
         '# and a wait for the root volume. The menu boots the default entry after MENU_TIMEOUT s (-1: wait for a key).\n'
         'version = 1\n[boot]\ntimeout = ' + str(MENU_TIMEOUT) + '\ndefault = "' + MENU_DEFAULT + '"\n[kits]\nautoload = false\n'
         + entry.format(id='macos-1cpu', title='macOS k27 native, 1 CPU', args=one)
-        + entry.format(id='macos-8cpu', title='macOS k27 native, 8 CPUs (PSCI CPU_ON)', args=smp)
+        + entry.format(id='macos-8cpu', title='macOS k27 native, 8 CPUs' + (' (CDSP off)' if cdsp_ab else ' (PSCI CPU_ON)'), args=smp)
+        + (entry.format(id='macos-cdsp', title='macOS k27 native, 8 CPUs (CDSP on)', args=lines['macos-cdsp'])
+           if cdsp_ab else '')
         + menu_actions())
     content = sum(p.stat().st_size for p in stage.rglob('*') if p.is_file())
     size_mib = max(64, -(-int(content * 1.08) // (1 << 20)) + 8)
@@ -664,7 +680,8 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False):
     return image, {'cmdline_1cpu': one, 'cmdline_8cpu': smp, 'boot_args': boot_args, 'payload_mib': size_mib, 'fast_boot': fast_boot_level(),
                    'deny_exec': deny_exec_env(),
                    'data_store': store_record, 'sensor_pack': sensor_pack, 'firmware': firmware,
-                   'extra_ram': extra_ram, 'adt_sha256': sha(adt_file)}
+                   'extra_ram': extra_ram, 'adt_sha256': sha(adt_file),
+                   **({'cdsp_ab': cdsp_record} if cdsp_ab else {})}
 
 
 def kernel_field(fd, dtb, work, name):

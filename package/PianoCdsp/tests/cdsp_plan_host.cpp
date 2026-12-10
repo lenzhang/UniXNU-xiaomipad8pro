@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
+// PianoCdsp's plan host tests (the NPU lane's S2): the boot-argument gate (nothing without piano-cdsp=1), the step
+// table under the knobs, the two PAS images' order and their exact SCM words, MXC vote sharing and the NSP
+// and nsp_noc BCM "CO0" votes, the GLINK edge "cdsp"'s descriptor wiring and its
+// version handshake against a model DSP, and the stop handshake's SMP2P bits. PianoCdspPlan.c plus the shared protocol
+// code it drives in the kernel (QcomRpmh.c, QcomGlink.c, QcomSmp2p.c from package/PianoPower).
+#include "../PianoCdspPlan.h"
+#include "QcomSmp2p.h"
+#include "Sm8750Scm.h"
+#include <PianoMmVotes.h>
+#include <stdio.h>
+#include <string.h>
+
+static unsigned checks, failures;
+#define CHECK(x) do { ++checks; if (!(x)) { ++failures; printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
+#define CHECK_EQ(a, b) do { const unsigned long long va_ = (unsigned long long)(a), vb_ = (unsigned long long)(b); \
+    ++checks; if (va_ != vb_) { ++failures; printf("FAIL line %d: %s == %s (%#llx != %#llx)\n", __LINE__, #a, #b, va_, vb_); } } while (0)
+
+static void gate(void)
+{
+    // Inert without the boot argument: the default knobs are off, and any piano-cdsp value but 1 stays off.
+    PianoCdspKnobs k = piano_cdsp_knobs_default();
+    CHECK_EQ(k.enabled, 0);
+    CHECK_EQ(k.delay, 15);
+    CHECK_EQ(k.qmp, 1);
+    CHECK_EQ(k.rpmh, 1);
+    CHECK_EQ(k.trace, 1);
+    CHECK(!piano_cdsp_requested(&k));
+    CHECK(!piano_cdsp_requested(nullptr));
+    k.enabled = 2; CHECK(!piano_cdsp_requested(&k));   // 2 is not the gate; nothing may map
+    k.enabled = 1; CHECK(piano_cdsp_requested(&k));
+    // The gated-off path: with enabled 0 no step runs at all (no window mapped, no doorbell, no vote, no PAS call).
+    const PianoCdspKnobs off = piano_cdsp_knobs_default();
+    for (int step = 0; step <= 40; ++step) CHECK(!piano_cdsp_step_allowed(&off, step));
+    // The skip rules: load_state needs piano-cdsp-qmp, the rails need piano-cdsp-rpmh.
+    PianoCdspKnobs on = piano_cdsp_knobs_default(); on.enabled = 1;
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_MAPPED));
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_SURVEYED));
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_FIRMWARE));
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_SMP2P));
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_DOORBELLS));
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_LOAD_STATE));
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_RAILS));
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_READY));
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_GLINK));
+    on.qmp = 0;
+    CHECK(!piano_cdsp_step_allowed(&on, PIANO_CDSP_LOAD_STATE));
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_RAILS));
+    on.qmp = 1; on.rpmh = 0;
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_LOAD_STATE));
+    CHECK(!piano_cdsp_step_allowed(&on, PIANO_CDSP_RAILS));
+    CHECK(piano_cdsp_step_allowed(&on, PIANO_CDSP_DTB_META));
+    // piano-cdsp-stop=N truncates before step N; the earlier steps stay.
+    PianoCdspKnobs stop = on; stop.rpmh = 1; stop.stop = PIANO_CDSP_LOAD_STATE;
+    CHECK(piano_cdsp_step_allowed(&stop, PIANO_CDSP_DOORBELLS));
+    CHECK(!piano_cdsp_step_allowed(&stop, PIANO_CDSP_LOAD_STATE));
+    CHECK(!piano_cdsp_step_allowed(&stop, PIANO_CDSP_STOPPED));
+    stop.stop = 1;
+    CHECK(!piano_cdsp_step_allowed(&stop, PIANO_CDSP_MAPPED));
+    // Out-of-range steps are never allowed.
+    stop.stop = 0;
+    CHECK(!piano_cdsp_step_allowed(&stop, 0));
+    CHECK(!piano_cdsp_step_allowed(&stop, PIANO_CDSP_STOPPED + 1));
+    // The names the console and the sysctl print.
+    CHECK(!strcmp(piano_cdsp_stage_name(PIANO_CDSP_READY), "DSP ready"));
+    CHECK(!strcmp(piano_cdsp_stage_name(-PIANO_CDSP_RAILS), piano_cdsp_stage_name(PIANO_CDSP_RAILS)));
+    CHECK(!strcmp(piano_cdsp_stage_name(PIANO_CDSP_STOPPED), "stopped"));
+    CHECK(!strcmp(piano_cdsp_stage_name(9999), "?"));
+}
+
+static void images_and_scm_words(void)
+{
+    // The two images in bring-up order: the DTB first, then the DSP; the S0-freed carve-out whole.
+    PianoCdspImage img[2];
+    piano_cdsp_images(img);
+    CHECK_EQ((uintptr_t)img[0].pas, PIANO_CDSP_PAS_DTB);
+    CHECK_EQ((uintptr_t)img[1].pas, PIANO_CDSP_PAS);
+    CHECK_EQ(img[0].base, 0x9eb00000ull);
+    CHECK_EQ(img[0].size, 0x80000ull);
+    CHECK_EQ(img[1].base, PIANO_CDSP_MEM);
+    CHECK_EQ(img[1].size, PIANO_CDSP_MEM_BYTES);
+    CHECK(!strcmp(img[0].name, "DTB"));
+    CHECK(!strcmp(img[1].name, "DSP"));
+    CHECK_EQ(img[1].base + img[1].size, img[0].base);  // the DTB memory starts where the DSP carve-out ends
+
+    // One image's three PAS ops in order, with the plan's arguments.
+    PianoCdspOp op;
+    CHECK(!piano_cdsp_image_op(&img[1], 0, 0xabcdef000ull, 0, &op));
+    CHECK_EQ((uintptr_t)op.op, (uintptr_t)PIANO_CDSP_OP_INIT);
+    CHECK_EQ((uintptr_t)op.pas, PIANO_CDSP_PAS);
+    CHECK_EQ(op.a0, 0xabcdef000ull);
+    CHECK(!piano_cdsp_image_op(&img[1], 1, 0, 0x300000ull, &op));
+    CHECK_EQ((uintptr_t)op.op, (uintptr_t)PIANO_CDSP_OP_MEMSETUP);
+    CHECK_EQ(op.a0, PIANO_CDSP_MEM);
+    CHECK_EQ(op.a1, 0x300000ull);
+    CHECK(!piano_cdsp_image_op(&img[1], 2, 0, 0, &op));
+    CHECK_EQ((uintptr_t)op.op, (uintptr_t)PIANO_CDSP_OP_AUTH);
+    CHECK(piano_cdsp_image_op(&img[1], 3, 0, 0, &op) == -1);
+    CHECK(piano_cdsp_image_op(nullptr, 0, 0, 0, &op) == -1);
+
+    // The exact SCM words (the fids and ARGINFO of Sm8750Scm's PAS helpers, as Sm8750Scm.h pins them).
+    uint32_t fid = 0, arginfo = 0;
+    uint64_t args[4] = {0, 0, 0, 0};
+    CHECK(!piano_cdsp_image_op(&img[1], 0, 0xabcde000ull, 0, &op) && !piano_cdsp_op_words(&op, &fid, &arginfo, args));
+    CHECK_EQ(fid, SM8750_SCM_PAS_INIT_IMAGE);
+    CHECK_EQ(fid, 0x42000201ull);
+    CHECK_EQ(arginfo, SM8750_SCM_ARGS(2, Sm8750ScmVal, Sm8750ScmRw, 0, 0));
+    CHECK_EQ(args[0], PIANO_CDSP_PAS);
+    CHECK_EQ(args[1], 0xabcde000ull);
+    // The metadata must be 4 KiB aligned; the plan refuses what the secure world would refuse.
+    CHECK(!piano_cdsp_image_op(&img[1], 0, 0xabcde123ull, 0, &op) && piano_cdsp_op_words(&op, &fid, &arginfo, args) == -2);
+    CHECK(!piano_cdsp_image_op(&img[1], 1, 0, 0x300000ull, &op) && !piano_cdsp_op_words(&op, &fid, &arginfo, args));
+    CHECK_EQ(fid, SM8750_SCM_PAS_MEM_SETUP);
+    CHECK_EQ(fid, 0x42000202ull);
+    CHECK_EQ(arginfo, SM8750_SCM_ARGS(3, 0, 0, 0, 0));
+    CHECK_EQ(args[0], PIANO_CDSP_PAS);
+    CHECK_EQ(args[1], PIANO_CDSP_MEM);
+    CHECK_EQ(args[2], 0x300000ull);
+    CHECK(!piano_cdsp_image_op(&img[1], 1, 0, 0x300001ull, &op) && piano_cdsp_op_words(&op, &fid, &arginfo, args) == -2);
+    CHECK(!piano_cdsp_image_op(&img[1], 2, 0, 0, &op) && !piano_cdsp_op_words(&op, &fid, &arginfo, args));
+    CHECK_EQ(fid, SM8750_SCM_PAS_AUTH_AND_RESET);
+    CHECK_EQ(fid, 0x42000205ull);
+    CHECK_EQ(arginfo, SM8750_SCM_ARGS(1, 0, 0, 0, 0));
+    CHECK_EQ(args[0], PIANO_CDSP_PAS);
+
+    // The stop's shutdowns: the DSP first, then its DTB; the words the ADSP driver's shutdownPas uses.
+    PianoCdspOp off[2];
+    CHECK_EQ((uintptr_t)piano_cdsp_shutdown_ops(1, 1, off), 2);
+    CHECK_EQ((uintptr_t)off[0].op, (uintptr_t)PIANO_CDSP_OP_SHUTDOWN);
+    CHECK_EQ((uintptr_t)off[0].pas, PIANO_CDSP_PAS);
+    CHECK_EQ((uintptr_t)off[1].pas, PIANO_CDSP_PAS_DTB);
+    CHECK_EQ((uintptr_t)piano_cdsp_shutdown_ops(1, 0, off), 1);
+    CHECK_EQ((uintptr_t)piano_cdsp_shutdown_ops(0, 1, off), 1);
+    CHECK_EQ((uintptr_t)off[0].pas, PIANO_CDSP_PAS_DTB);
+    CHECK_EQ((uintptr_t)piano_cdsp_shutdown_ops(0, 0, off), 0);
+    CHECK(!piano_cdsp_op_words(&off[0], &fid, &arginfo, args));
+    CHECK_EQ(fid, SM8750_SCM_FID(0, Sm8750ScmSvcPil, 0x06));
+    CHECK_EQ(fid, 0x42000206ull);
+    CHECK_EQ(arginfo, SM8750_SCM_ARGS(1, 0, 0, 0, 0));
+    CHECK_EQ(args[0], off[0].pas);
+    CHECK_EQ(args[1], 0);
+    CHECK(piano_cdsp_op_words(nullptr, &fid, &arginfo, args) == -1);
+}
+
+// A cmd-db resource the way qcom_cmd_db_find would fill it: address and the aux words (levels) as LE u16s.
+static QcomRpmhResource rail(uint32_t address, const uint16_t *levels, unsigned n)
+{
+    QcomRpmhResource r = {};
+    r.address = address;
+    r.level_count = n;
+    for (unsigned i = 0; i < n && i < QCOM_RPMH_MAX_LEVELS; ++i) r.levels[i] = levels[i];
+    return r;
+}
+
+static void votes(void)
+{
+    const uint16_t mxcLevels[] = {0, 192, 448}, nspLevels[] = {0, 512};
+    QcomRpmhResource mxc = rail(0x18210, mxcLevels, 3), nsp = rail(0x18320, nspLevels, 2);
+    const uint16_t bcmAux[] = {100, 32};
+    QcomRpmhResource bcm = rail(0x20e00, bcmAux, 2);
+    uint32_t mxcIndex = 99, nspIndex = 99;
+    CHECK(!qcom_rpmh_level_index(&mxc, UINT32_MAX, &mxcIndex));
+    CHECK(!qcom_rpmh_level_index(&nsp, UINT32_MAX, &nspIndex));
+    CHECK_EQ(mxcIndex, 2);
+    CHECK_EQ(nspIndex, 1);
+
+    struct Bus {
+        QcomRpmhResource mxc;
+        uint32_t address;
+        uint32_t data;
+        unsigned writes;
+    } bus = {mxc, 0, 0, 0};
+    const PianoMmVotesOps ops = {
+        &bus,
+        [](void *ctx, unsigned) {return static_cast<Bus *>(ctx)->mxc.address;},
+        [](void *ctx, unsigned, uint32_t vlvl, uint32_t *level) {
+            return qcom_rpmh_level_index(&static_cast<Bus *>(ctx)->mxc, vlvl, level);
+        },
+        [](void *ctx, const PianoMmCmd *commands, unsigned count) {
+            CHECK_EQ(count, 1);
+            Bus &b = *static_cast<Bus *>(ctx);
+            b.address = commands[0].addr;
+            b.data = commands[0].data;
+            ++b.writes;
+            return 0;
+        },
+        [](void *, uint32_t) {}, nullptr,
+    };
+    volatile uint32_t words[PIANO_MM_WORDS] = {}, owner = 0;
+    PianoMmVotes video = {}, cdsp = {};
+    video.words = cdsp.words = words;
+    video.lock = cdsp.lock = &owner;
+    video.ops = cdsp.ops = &ops;
+    video.client = PIANO_MM_VIDEO;
+    video.tag = PianoMmTagVideo;
+    cdsp.client = PIANO_MM_CDSP;
+    cdsp.tag = 0x43445350u;
+    const uint32_t videoNeed[PIANO_MM_RESOURCES] = {192, 0, 0};
+    const uint32_t proxyNeed[PIANO_MM_RESOURCES] = {mxc.levels[mxcIndex], 0, 0};
+    const uint32_t off[PIANO_MM_RESOURCES] = {};
+    const uint32_t mask = 1u << PIANO_MM_MXC;
+    CHECK_EQ(piano_mm_votes_update(&video, mask, videoNeed), 0);
+    CHECK_EQ(bus.address, mxc.address);
+    CHECK_EQ(bus.data, 1);
+    CHECK_EQ(piano_mm_votes_update(&cdsp, mask, proxyNeed), 0);
+    CHECK_EQ(bus.data, mxcIndex);
+    CHECK_EQ(piano_mm_holders(&cdsp, PIANO_MM_MXC), (1u << PIANO_MM_CDSP) | (1u << PIANO_MM_VIDEO));
+    CHECK_EQ(piano_mm_votes_update(&cdsp, mask, off), 0);
+    CHECK_EQ(bus.data, 1);
+    CHECK_EQ(piano_mm_votes_update(&video, mask, off), 0);
+    CHECK_EQ(bus.data, 0);
+    CHECK_EQ(bus.writes, 4);
+    CHECK_EQ(owner, 0);
+
+    // CDSP retains CO0 at handover. Its stop needs a real zero-bandwidth command.
+    const QcomRscLayout layout = qcom_rsc_layout(3u << 16);
+    const uint32_t on = piano_cdsp_bcm_word(PIANO_CDSP_BCM_KBPS, &bcm);
+    const uint32_t stopped = piano_cdsp_bcm_word(0, &bcm);
+    CHECK_EQ(on, 0x60018006u);
+    CHECK_EQ(stopped, 1u << 30);
+    const uint32_t levels[] = {on, stopped};
+    for (uint32_t level : levels) {
+        QcomRpmhWrite writes[16];
+        const unsigned count = qcom_rpmh_active_request(&layout, 0, &bcm.address, &level, 1, writes, 16);
+        bool address = false, data = false;
+        for (unsigned i = 0; i < count; ++i) {
+            if (writes[i].offset == layout.cmd_addr && writes[i].value == bcm.address) address = true;
+            if (writes[i].offset == layout.cmd_data && writes[i].value == level) data = true;
+        }
+        CHECK(count > 0);
+        CHECK(address);
+        CHECK(data);
+    }
+
+    // The BCM word's arithmetic edges (icc-rpmh's qcom_bw_div and tcs_cmd_gen's clamps).
+    CHECK_EQ(piano_cdsp_bcm_word(1200, &bcm), 0x60018006u);
+    const uint16_t aux64[2] = {100, 64};
+    QcomRpmhResource wide = rail(0x20e00, aux64, 2);
+    CHECK_EQ(piano_cdsp_bcm_word(1200, &wide), (1u << 30) | (1u << 29) | (12u << 14) | 12u);  // agg = 1200, vote = 12
+    const uint16_t aux_unit1[2] = {1, 32};
+    QcomRpmhResource fine = rail(0x20e00, aux_unit1, 2);
+    // vote 600000 clamps to the 14-bit mask on both axes.
+    CHECK_EQ(piano_cdsp_bcm_word(1200000, &fine), (1u << 30) | (1u << 29) | (0x3fffu << 14) | 0x3fffu);
+    // A tiny vote still counts (qcom_bw_div's "at least 1").
+    CHECK_EQ(piano_cdsp_bcm_word(1, &bcm), (1u << 30) | (1u << 29) | (1u << 14) | 1u);
+    // No aux words or a zero unit: no word can be computed (the kernel refuses the command).
+    const uint16_t noaux[1] = {100};
+    QcomRpmhResource empty = rail(0x20e00, noaux, 1);
+    CHECK(!piano_cdsp_bcm_word(1200, &empty));
+    const uint16_t zero_unit[2] = {0, 32};
+    QcomRpmhResource zeroed = rail(0x20e00, zero_unit, 2);
+    CHECK(!piano_cdsp_bcm_word(1200, &zeroed));
+    CHECK(!piano_cdsp_bcm_word(1200, nullptr));
+}
+
+// The GLINK edge: the descriptor wiring, then the version handshake against a model DSP (QcomGlink.c drives it, as the
+// kernel shell does once the DSP is up).
+static unsigned kicks;
+static void kick(void *) { ++kicks; }
+static void glink_edge(void)
+{
+    // The native transport's items: the descriptor's words 0-1 are our tail/head, 2-3 the remote's; FIFO_0 is ours.
+    static volatile uint32_t desc[4];
+    static volatile uint8_t txf[PIANO_CDSP_GLINK_FIFO], rxf[4096];
+    memset((void *)desc, 0, sizeof desc);
+    memset((void *)txf, 0, sizeof txf);
+    QcomGlinkFifo tx = {}, rx = {};
+    piano_cdsp_glink_wire(desc, txf, PIANO_CDSP_GLINK_FIFO, &tx, &rx);
+    CHECK(tx.head == &desc[1] && tx.tail == &desc[0]);
+    CHECK(tx.data == txf && tx.length == PIANO_CDSP_GLINK_FIFO);
+    CHECK(rx.head == &desc[3] && rx.tail == &desc[2]);
+    CHECK(rx.data == nullptr && rx.length == 0);
+    // The sizes the SMEM allocation makes once the edge opens (qcom_glink_smem: 32-byte descriptor, 16 KiB FIFO_0).
+    CHECK_EQ(PIANO_CDSP_GLINK_TX, 479);
+    CHECK_EQ(PIANO_CDSP_GLINK_RX, 480);
+    CHECK_EQ(PIANO_CDSP_GLINK_FIFO, 0x4000);
+
+    QcomGlink g;
+    qcom_glink_init(&g, tx, rx, kick, nullptr);
+    // First poll: the VERSION goes out on our FIFO (and the remote's FIFO is not there yet).
+    CHECK(qcom_glink_poll(&g) >= 0);
+    CHECK(g.version_sent);
+    CHECK(!g.version_agreed);
+    CHECK(desc[0] != desc[1]);  // our tail moved: something was written
+
+    // The model DSP answers VERSION_ACK and makes its own FIFO; the edge agrees.
+    desc[2] = 0;
+    desc[3] = 8;
+    enum { GLINK_VERSION_1 = 1 };  // QcomGlink.c's
+    uint8_t msg[8] = {(uint8_t)QCOM_GLINK_VERSION_ACK, 0, (uint8_t)GLINK_VERSION_1, 0, 0, 0, 0, 0};
+    qcom_glink_set_rx(&g, rxf, sizeof rxf);
+    for (unsigned i = 0; i < 8; ++i) rxf[i] = msg[i];
+    CHECK(qcom_glink_poll(&g) >= 1);
+    CHECK(g.version_agreed);
+    // An open of a channel nobody registered (the DSP's fastrpcglink-apps-dsp, as S3 will meet it) is kept pending.
+    const char *name = "fastrpcglink-apps-dsp";
+    uint8_t open[64] = {};
+    open[0] = (uint8_t)QCOM_GLINK_OPEN;
+    open[4] = (uint8_t)(strlen(name) + 1);
+    memcpy(open + 8, name, strlen(name) + 1);
+    const uint32_t at = desc[3];
+    for (unsigned i = 0; i < 8 + strlen(name) + 1; ++i) rxf[(at + i) % sizeof rxf] = open[i];
+    desc[3] = (at + ((8 + strlen(name) + 1 + 7) & ~7u)) % sizeof rxf;
+    CHECK(qcom_glink_poll(&g) >= 1);
+    CHECK(g.unknown_opens == 1);
+    CHECK(strstr(g.unknown_names, name) != nullptr || g.late_opens == 1);
+}
+
+// The stop handshake's bits over a real SMP2P item pair: we set master-kernel stop, the model DSP answers stop-ack.
+static void stop_bits(void)
+{
+    CHECK_EQ(PIANO_CDSP_STOP_SET, PIANO_CDSP_MASTER_STOP);
+    CHECK_EQ(PIANO_CDSP_MASTER_STOP, 1u << 0);
+    CHECK_EQ(PIANO_CDSP_STOP_WAIT, PIANO_CDSP_SLAVE_STOP_ACK);
+    CHECK_EQ(PIANO_CDSP_SLAVE_STOP_ACK, 1u << 3);
+    CHECK_EQ(PIANO_CDSP_SLAVE_FATAL, 1u << 0);
+    CHECK_EQ(PIANO_CDSP_SLAVE_READY, 1u << 1);
+    CHECK_EQ(PIANO_CDSP_SLAVE_HANDOVER, 1u << 2);
+    CHECK_EQ(PIANO_CDSP_SLAVE_SHUTDOWN_ACK, 1u << 7);
+    // The item pair the CDSP edge uses (smp2p-cdsp in sm8750.dtsi: 94 out, 432 in, remote pid 5).
+    CHECK_EQ(PIANO_CDSP_SMP2P_OUT, 94);
+    CHECK_EQ(PIANO_CDSP_SMP2P_IN, 432);
+    CHECK_EQ(PIANO_CDSP_REMOTE_PID, 5);
+    CHECK_EQ(PIANO_CDSP_IPCC_CLIENT, 6);
+    CHECK_EQ(PIANO_CDSP_PAS, 18);
+    CHECK_EQ(PIANO_CDSP_PAS_DTB, 0x25);
+    CHECK_EQ(PIANO_CDSP_CRASH_ITEM, 601);
+
+    static volatile uint32_t out[QCOM_SMP2P_ITEM_BYTES / 4], in[QCOM_SMP2P_ITEM_BYTES / 4];
+    memset((void *)out, 0, sizeof out);
+    memset((void *)in, 0, sizeof in);
+    QcomSmp2p mine = {}, theirs = {};
+    qcom_smp2p_init_out(&mine, out, 0, PIANO_CDSP_REMOTE_PID);
+    const int entry = qcom_smp2p_add_entry(&mine, "master-kernel");
+    CHECK(entry >= 0);
+    qcom_smp2p_init_out(&theirs, in, PIANO_CDSP_REMOTE_PID, 0);
+    const int slave_entry = qcom_smp2p_add_entry(&theirs, "slave-kernel");
+    CHECK(slave_entry >= 0);
+    // The DSP's side reads our item the way the kernel shell does (check_in + find_in).
+    theirs.in = out;
+    CHECK(!qcom_smp2p_check_in(out, PIANO_CDSP_REMOTE_PID, 0));
+    const int seen = qcom_smp2p_find_in(&theirs, "master-kernel");
+    CHECK(seen >= 0);
+    // We set the stop bit; the DSP's view of master-kernel moves.
+    CHECK(qcom_smp2p_update(&mine, entry, PIANO_CDSP_STOP_SET, PIANO_CDSP_STOP_SET) == 1);
+    CHECK_EQ(qcom_smp2p_in_value(&theirs, seen), PIANO_CDSP_STOP_SET);
+    // The DSP raises stop-ack in its own item; our service() reports the bit (and rings it back for the feature word).
+    mine.in = in;
+    CHECK(!qcom_smp2p_check_in(in, 0, PIANO_CDSP_REMOTE_PID));
+    const int seen_slave = qcom_smp2p_find_in(&mine, "slave-kernel");
+    CHECK(seen_slave >= 0);
+    uint32_t value = 0, changed = 0;
+    (void)qcom_smp2p_service(&mine, "slave-kernel", &value, &changed);
+    uint32_t *bits = (uint32_t *)(void *)(in + 9 + slave_entry * 5);  // the entry's value word (5 words per entry, the 5th)
+    *bits = PIANO_CDSP_STOP_WAIT;
+    CHECK(qcom_smp2p_service(&mine, "slave-kernel", &value, &changed) >= 0);
+    CHECK((value & PIANO_CDSP_STOP_WAIT) && (changed & PIANO_CDSP_STOP_WAIT));
+    // The stop is taken back after the shutdowns (the item returns to its cleared state).
+    CHECK(qcom_smp2p_update(&mine, entry, PIANO_CDSP_STOP_SET, 0) == 1);
+    CHECK_EQ(qcom_smp2p_in_value(&theirs, seen), 0);
+}
+
+int main()
+{
+    gate();
+    images_and_scm_words();
+    votes();
+    glink_edge();
+    stop_bits();
+    printf("PianoCdsp plan host tests: %u checks, %u failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
