@@ -370,7 +370,7 @@ kernel_evidence() {
         --predicate "process == \"kernel\" AND ($filter)" \
         > "$evidence/$label-kernel-log.txt" 2>&1 || status=1
     if [[ $lane == cdsp ]]; then
-        grep -hE 'PianoFastrpc.*reverse call .*method (34|35|36) ' \
+        grep -hE 'PianoFastrpc.*reverse call .*handle 0x1 method (34|35|36) ' \
             "$evidence/$label-dmesg.txt" "$evidence/$label-kernel-log.txt" |
             sort -u > "$evidence/$label-fd-map-trace.txt" || :
     fi
