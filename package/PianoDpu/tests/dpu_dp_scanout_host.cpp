@@ -520,7 +520,16 @@ void failures()
 
   Board parked;
   parked.regs[kCtlBase + kCtlIntfActive] = 4;
-  CHECK(parked.engine.connect(1, hd, parked.backend()) == Result::resources && parked.events.empty());
+  parked.regs[kCtlBase + kCtlIntfMaster] = 0;
+  CHECK(parked.engine.connect(1, hd, parked.backend()) == Result::busy && parked.events.empty());
+  parked.regs[kCtlBase + kCtlIntfActive] = 6;
+  parked.regs[kCtlBase + kCtlIntfMaster] = 2;
+  const auto panelMaster = kIntfBase + kIntfStride;
+  parked.regs[panelMaster + kIntfEn] = parked.regs[panelMaster + kIntfStatus] = 0;
+  CHECK(parked.engine.connect(1, hd, parked.backend()) == Result::busy && parked.events.empty());
+  parked.regs[panelMaster + kIntfEn] = parked.regs[panelMaster + kIntfStatus] = 1;
+  CHECK(parked.engine.connect(1, hd, parked.backend()) == Result::ok);
+  CHECK(parked.engine.disconnect(1) == Result::ok);
   Board moved;
   moved.regs[kIntfBase + kIntfStride + kIntfMux] = 4;
   CHECK(moved.engine.connect(1, hd, moved.backend()) == Result::resources && moved.events.empty());

@@ -76,7 +76,7 @@ uintptr_t pageVa(uint64_t pa)
   return gPages[gPageCount++].va;
 }
 
-uint32_t load(uint64_t pa)
+uint32_t loadMapped(uint64_t pa)
 {
   const uintptr_t va = pa & 3u ? 0 : pageVa(pa);
   if (!va) {
@@ -84,6 +84,11 @@ uint32_t load(uint64_t pa)
     return 0xffffffffu;   // the survey's convention: an unmapped word reads all ones (no geometry, no mode)
   }
   return rd32(va + uintptr_t(pa & 0xfff));
+}
+
+uint32_t load(uint64_t pa)
+{
+  return displayWindowReady(pa, loadMapped, gHwGatedAhb) ? loadMapped(pa) : UINT32_MAX;
 }
 
 uint64_t nowUs()

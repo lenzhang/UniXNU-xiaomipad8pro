@@ -49,5 +49,6 @@ uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the in
 // The panel worker calls these as a pair after the flip ladder has finished.
 bool flipPanelBegin(bool requireShadow = false);
 void flipPanelEnd(bool paused);
+bool flipPanelPaused();  // Caller holds the flip transaction lock.
 
 }  // namespace pianodpu

@@ -329,6 +329,8 @@ class KernelHw {
  public:
   // The MDSS block (0xae00000) and the DPU behind it, one mapping: kMdss .. kMdp + kMdpBytes.
   uintptr_t mdss = 0;
+  uintptr_t gccAhb = 0, dispcc = 0;
+  bool hwGatedAhb = false;
   // The apps SMMU: page 0 (IDR0/IDR2) and the DPU bank's page (the only page ever stored to).
   uintptr_t smmu0 = 0, smmu1 = 0, bank = 0;
   uint32_t bankOff = 0;
@@ -345,14 +347,21 @@ class KernelHw {
   uint32_t seen = 0;
   bool attached = false;
 
+  bool clocksReady() const
+  {
+    if (!gccAhb || !dispcc) return false;
+    return displayCoreReady([this](uint64_t pa) {
+      return pa == kGcc + kGccDispAhb ? rd32(gccAhb) : rd32(dispcc + uintptr_t(pa - kDispCc));
+    }, hwGatedAhb);
+  }
   uint32_t rd(uint64_t pa)
   {
-    if (!mdss || (pa & 3u) || pa < kMdss || pa > kMdp + kMdpBytes - 4) return 0xffffffffu;
+    if (!mdss || (pa & 3u) || pa < kMdss || pa > kMdp + kMdpBytes - 4 || !clocksReady()) return UINT32_MAX;
     return rd32(mdss + uintptr_t(pa - kMdss));
   }
   void wr(uint64_t pa, uint32_t v)
   {
-    if (!mdss || (pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4) {   // MDSS top is read only here; nothing outside the DPU
+    if (!mdss || (pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4 || !clocksReady()) {
       ++refusedStores;
       return;
     }
@@ -395,8 +404,11 @@ class KernelHw {
   static void handler(void *context)
   {
     KernelHw *h = static_cast<KernelHw *>(context);
+    if (!h->clocksReady()) return;
     const uint32_t bits = flip::serviceIrq([h](uint64_t pa) { return h->rd(pa); },
-                                           [h](uint64_t pa, uint32_t v) { wr32(h->mdss + uintptr_t(pa - kMdss), v); });
+                                           [h](uint64_t pa, uint32_t v) {
+                                             if (h->clocksReady()) wr32(h->mdss + uintptr_t(pa - kMdss), v);
+                                           });
     dsb();
     if (bits) {
       __atomic_fetch_or(&h->sticky, bits, __ATOMIC_RELEASE);
@@ -940,6 +952,8 @@ bool mapDpDma(unsigned slot, uint32_t bytes, void *&pixels)
     const bool listed = listPages(memory, list, pages, &count, &why);
     bzero(cpu, pages * kDmaPage);
     IOLockLock(lock);
+    const uint64_t started = nowUs();
+    const uint32_t frameBefore = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
     DpSmmuIo io;
     if (!gDpFrames[slot]) {
       gDpFrames[slot] = memory;
@@ -948,7 +962,11 @@ bool mapDpDma(unsigned slot, uint32_t bytes, void *&pixels)
       mapped = listed && count == pages && dpBankHealthy(io) && gDpArena.map(slot, list, count, gFlipper.plan, asid, io);
       if (!mapped && !gDpArena.owns(slot)) completeDpFrame(slot);
     }
+    const uint32_t frameAfter = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
+    const uint64_t elapsed = nowUs() - started;
     IOLockUnlock(lock);
+    note("DP DMA map slot %u pages %u, flip lock %llu us, INTF1 %08x -> %08x: %s", slot, count,
+         (unsigned long long)elapsed, frameBefore, frameAfter, mapped ? "mapped" : "failed");
   }
   if (memory) {
     if (pinned) memory->complete(kIODirectionOut);
@@ -964,6 +982,8 @@ bool retireDpDma(bool fetchRetired)
   IOLock *lock = flipTransactionLock();
   if (!lock || !fetchRetired) return false;
   IOLockLock(lock);
+  const uint64_t started = nowUs();
+  const uint32_t frameBefore = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
   DpSmmuIo io;
   bool mapped = false;
   for (unsigned slot = 0; slot < kSlotCount; ++slot) mapped |= gDpArena.owns(slot);
@@ -972,7 +992,11 @@ bool retireDpDma(bool fetchRetired)
   if (ok)
     for (unsigned slot = 0; slot < kSlotCount; ++slot)
       ok &= completeDpFrame(slot);
+  const uint32_t frameAfter = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
+  const uint64_t elapsed = nowUs() - started;
   IOLockUnlock(lock);
+  if (mapped) note("DP DMA retire: flip lock %llu us, INTF1 %08x -> %08x: %s", (unsigned long long)elapsed,
+                   frameBefore, frameAfter, ok ? "retired" : "held");
   return ok;
 }
 
@@ -1038,6 +1062,8 @@ bool flipPanelBegin(bool requireShadow)
   IOLockUnlock(lock);
   return true;
 }
+
+bool flipPanelPaused() { return gPanelPaused; }
 
 void flipPanelEnd(bool paused)
 {
@@ -1479,12 +1505,20 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
        cfg.irq, cfg.clean, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel,
        __atomic_load_n(&cfg.cleanThreads, __ATOMIC_ACQUIRE), cfg.cadenceS);
   IOMemoryMap *mdss = mapIo(kMdss, kMdp + kMdpBytes - kMdss);
-  if (!mdss) {
-    stage(-6, "B1b: the MDSS/DPU block does not map");
+  IOMemoryMap *gcc = mapIo(kGcc + (kGccDispAhb & ~4095u), 4096);
+  IOMemoryMap *dispcc = mapIo(kDispCc, 0xa000);
+  if (!mdss || !gcc || !dispcc) {
+    OSSafeReleaseNULL(mdss);
+    OSSafeReleaseNULL(gcc);
+    OSSafeReleaseNULL(dispcc);
+    stage(-6, "B1b: the MDSS/DPU or clock registers do not map");
     publish("failed: no mapping");
     return;
   }
   gHw.mdss = uintptr_t(mdss->getVirtualAddress());
+  gHw.gccAhb = uintptr_t(gcc->getVirtualAddress()) + (kGccDispAhb & 4095u);
+  gHw.dispcc = uintptr_t(dispcc->getVirtualAddress());
+  gHw.hwGatedAhb = bootArg("piano-dpu-ahb-vote", 1) == 1;
   // The SMMU pages: page 0, and the bank the survey found for stream 0x800 (its page is the only one ever stored to).
   bool identity = false;
   const SmmuEntry *e = nullptr;

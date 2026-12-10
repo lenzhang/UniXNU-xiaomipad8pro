@@ -546,6 +546,14 @@ void fixed144Boot()
                 m::mm0Vote(kModes[1], 2000000, 32, videoCleared.kbpsAt(120)).average == mm0At120.average &&
                 m::mm0Vote(kModes[1], 2000000, 32, videoCleared.kbpsAt(120)).peak == mm0At120.peak);   // none staged: the base word exactly
   static_assert(m::VideoVote{}.kbpsAt(144) == 0);
+  constexpr m::Mm0Vote dp{113, 3000};
+  const auto panelVote = [](uint32_t width, uint32_t height) {
+    return m::mm0Vote(kModes[1], 2000000, 32, m::videoFetchKBps(width, height, 120));
+  };
+  for (const auto panel : {panelVote(0, 0), panelVote(1920, 1080), panelVote(3200, 2136), panelVote(0, 0)}) {
+    const auto both = m::mergeDpMm0(panel, dp, mm0At120.average);
+    CHECK(both.average == panel.average + dp.average && both.peak >= panel.peak && both.peak >= dp.peak);
+  }
 
   const m::Options options{.fixedHz = m::kHighModeHz};
   for (unsigned from : {60u, 120u}) {

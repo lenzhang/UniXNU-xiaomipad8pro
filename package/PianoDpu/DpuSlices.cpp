@@ -304,7 +304,7 @@ struct KernelIo {
   bool mmcxAtNomL1() { return readMmcxAtNomL1(); }
   // The verified MDP clock step, including whether a failed retune restored PLL0.
   mdpclock::Step stepMdpClock(uint64_t mdpHz) { return kernelStepMdpClock(mdpHz); }
-  uint32_t rd(uint64_t pa)
+  uint32_t loadMapped(uint64_t pa)
   {
     const uintptr_t va = pa & 3u ? 0 : pageVa(pa);
     if (!va) {
@@ -313,6 +313,11 @@ struct KernelIo {
     }
     ++gLoads;
     return rd32(va + uintptr_t(pa & 0xfff));
+  }
+  uint32_t rd(uint64_t pa)
+  {
+    return displayWindowReady(pa, [this](uint64_t reg) { return loadMapped(reg); }, gA.ahbVote == 1) ?
+           loadMapped(pa) : UINT32_MAX;
   }
   bool wr(uint64_t pa, uint32_t v, int panelCtl = -1)
   {
@@ -325,6 +330,7 @@ struct KernelIo {
       ++gMapFailures;
       return false;
     }
+    if (!displayWindowReady(pa, [this](uint64_t reg) { return loadMapped(reg); }, gA.ahbVote == 1)) return false;
     ++gStores;
     wr32(va + uintptr_t(pa & 0xfff), v);
     return true;
@@ -384,6 +390,7 @@ struct MdpClockHal {
       ++gMapFailures;
       return false;
     }
+    if (!displayCoreReady([this](uint64_t reg) { return io.loadMapped(reg); }, gA.ahbVote == 1)) return false;
     ++gStores;
     wr32(va + uintptr_t(pa & 0xfff), v);
     return true;

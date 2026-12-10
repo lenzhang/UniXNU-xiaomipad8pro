@@ -11,6 +11,7 @@
 #include "DpuSurvey.h"
 #include "DpuAhbVote.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <vector>
@@ -195,6 +196,35 @@ static void testGate()
     Survey s2;
     survey(s2, [&](uint64_t pa) { return soc.load(pa); });
     CHECK(!s2.dsiRead[0] && soc.in(kDsi[0], kDsiBytes) == 0);
+  }
+}
+
+static void testRegisterClockLoss()
+{
+  struct Fault { uint64_t gate; uint32_t value; uint64_t access; };
+  const Fault faults[] = {
+    {kGcc + kGccDispAhb, 0x80000000, kDispCc + kCcAhb},
+    {kGcc + kGccDispAhb, UINT32_MAX, kMdss + kMdssIntrStatus},
+    {kDispCc + kCcMdssGdsc, 0x80000001, kMdp + kTopIntrClear},
+    {kDispCc + kCcMdssGdsc, 0, kMdp + kCtlBase + kCtlFlush},
+    {kDispCc + kCcAhb, 0x80000000, kMdp + kLmBase + kLmOutSize},
+    {kDispCc + kCcMdp, UINT32_MAX, kMdp + kIntfBase + kIntfEn},
+    {kDispCc + kCcByte0, 0x80000000, kDsi[0] + kDsiTotal},
+    {kDispCc + kCcPclk1, 0x80000000, kDsi[1] + kDsiCtrl},
+  };
+  for (const auto &fault : faults) {
+    Soc soc;
+    soc.clocksOn();
+    for (const auto branch : {kCcByte0, kCcByte1, kCcPclk0, kCcPclk1}) soc.set(kDispCc + branch, 1);
+    const uint32_t before = soc.regs[fault.gate];
+    const auto raw = [&](uint64_t pa) { return soc.load(pa); };
+    CHECK(displayWindowReady(fault.access, raw, true));
+    soc.loads.clear();
+    soc.set(fault.gate, fault.value);
+    if (displayWindowReady(fault.access, raw, true)) std::abort(); // raw access would hit a closed gate
+    if (fault.gate == kGcc + kGccDispAhb) CHECK(soc.in(kDispCc, 0x20000) == 0);
+    soc.set(fault.gate, before);
+    CHECK(displayWindowReady(fault.access, raw, true));
   }
 }
 
@@ -646,6 +676,7 @@ static void testWalk()
 int main()
 {
   testGate();
+  testRegisterClockLoss();
   testAhbVote();
   testFormat();
   testPipes();

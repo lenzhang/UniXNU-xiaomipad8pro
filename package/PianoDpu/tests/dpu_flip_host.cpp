@@ -1487,6 +1487,11 @@ static void testIrq()
   CHECK(serviceIrq(rd, wr) == kVsyncIntf1 && d.status == 1u << 29);   // ours cleared, the rest kept
   d.mdssOther = 1u << 4;
   CHECK(serviceIrq(rd, wr) == 0);                         // DSI0's: not the DPU's
+  for (const uint64_t closedAt : {kMdss + kMdssIntrStatus, kMdp + kTopIntrStatus, kMdp + kTopIntrEn}) {
+    d.status = d.en = kVsyncIntf1;
+    CHECK(serviceIrq([&](uint64_t pa) { return pa == closedAt ? UINT32_MAX : rd(pa); }, wr) == 0);
+    CHECK(d.status == kVsyncIntf1);
+  }
   // Interrupts that never come: three misses, then polled; the flips still latch.
   Rig r;
   CHECK(r.ready());

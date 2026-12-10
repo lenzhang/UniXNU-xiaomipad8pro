@@ -156,7 +156,7 @@ uintptr_t pageVa(uint64_t pa)
   return gPages[gPageCount++].va;
 }
 
-uint32_t load(uint64_t pa)
+uint32_t loadMapped(uint64_t pa)
 {
   const uintptr_t va = pageVa(pa);
   if (!va) {
@@ -165,6 +165,11 @@ uint32_t load(uint64_t pa)
   }
   ++gLoads;
   return rd32(va + uintptr_t(pa & 0xfff));
+}
+
+uint32_t load(uint64_t pa)
+{
+  return displayWindowReady(pa, loadMapped, gArgs.ahbVote == 1) ? loadMapped(pa) : UINT32_MAX;
 }
 
 uint64_t load64(uint64_t pa) { return uint64_t(load(pa)) | uint64_t(load(pa + 4)) << 32; }

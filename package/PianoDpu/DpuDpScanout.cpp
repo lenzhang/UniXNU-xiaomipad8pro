@@ -182,8 +182,11 @@ Result Scanout::inspect(Occupancy &busy) const
         pipes == UINT32_MAX || pending == UINT32_MAX || wb == UINT32_MAX || cwb == UINT32_MAX ||
         dsc == UINT32_MAX || cdm == UINT32_MAX || reset == UINT32_MAX)
       return Result::backend;
-    // Require the firmware's bonded CTL0 and LM0/1 route before leasing any
-    // resources. A parked or unrecognised panel route may be restored later.
+    // The primary may temporarily park its master while retaining the slave
+    // and LM0/1. Keep the DP connector eligible while that route comes back.
+    if (i == 0 && interfaces == bit(2) && !master && layers == kPanelMixers && !reset)
+      return Result::busy;
+    // Require the firmware's bonded CTL0 and LM0/1 route before leasing anything.
     if ((i == 0 && (interfaces != kPanelInterfaces || master != bit(1) || layers != kPanelMixers ||
                     reset || (read(b + kCtlTop) & bit(17)))) ||
         (i != 0 && ((interfaces | master) & kPanelInterfaces)))
@@ -227,7 +230,8 @@ Result Scanout::inspect(Occupancy &busy) const
     const uint32_t b = intf(i);
     const uint32_t en = read(b + kIntfEn), status = read(b + kIntfStatus), mux = read(b + kIntfMux);
     if (en == UINT32_MAX || status == UINT32_MAX || mux == UINT32_MAX) return Result::backend;
-    if ((kPanelInterfaces & bit(i)) && (!(en & status & 1u) || (mux & 0xf) != i - 1)) return Result::resources;
+    if ((kPanelInterfaces & bit(i)) && (mux & 0xf) != i - 1) return Result::resources;
+    if ((kPanelInterfaces & bit(i)) && !(en & status & 1u)) return Result::busy;
     if ((en | status) & 1u) busy.intf |= bit(i);
     if ((busy.intf & bit(i)) && (mux & 0xf) < kLmCount) busy.pp |= bit(mux & 0xf);
   }
@@ -241,8 +245,7 @@ void Scanout::saveMixers()
   for (unsigned i = 0; i < active.path.count; ++i) {
     const uint32_t m = lm(active.path.firstLm + i);
     for (unsigned w = 0; w < kMixerWords; ++w) {
-      const uint32_t found = read(m + kMixerSavedRegs[w]);
-      // An unavailable word stays marked: the connect fails before anything is staged, the unwind neither writes nor checks it.
+      const uint32_t found = read(m + mixerReg(w));
       mixer[i][w] = found;
       writeFailed |= found == UINT32_MAX;
     }
@@ -274,8 +277,8 @@ void Scanout::stage()
     write(s + kOutSize, size);
     write(s + kOutXy, 0);
     // The right mixer of a pair keeps every other op-mode bit as found.
-    const uint32_t opMode = mixer[i][kMixerWords - 1];
-    write(m + kLmOpMode, (opMode == UINT32_MAX ? 0 : opMode & ~bit(31)) | (i ? bit(31) : 0));
+    const uint32_t opMode = mixer[i][0];
+    write(m + kLmOpMode, (opMode & ~bit(31)) | (i ? bit(31) : 0));
     write(m + kLmOutSize, size);
     // The base stage blends nothing. The pipe sits on the first numbered stage, opaque; the stages above it carry nothing.
     write(m + kLmBgSrcSel, kNoSource);
@@ -310,15 +313,10 @@ void Scanout::stage()
 
 void Scanout::restoreMixers()
 {
-  // The two source selects end at "none" (never a stale staging: the pipe's address is cleared with them); the blend op, the
-  // constant alpha and the op mode return word for word as they were found.
-  static_assert(kMixerWords == 5, "the saved mixer words: base select, stage select, blend op, constant alpha, op mode");
+  // The exclusive CTL has been reset and the mixer is no longer routed.
   for (unsigned i = 0; i < active.path.count; ++i) {
     const uint32_t m = lm(active.path.firstLm + i);
-    write(m + kLmBgSrcSel, kNoSource);
-    write(m + lmStage(0) + kLmFgSrcSel, kNoSource);
-    for (unsigned w = 2; w < kMixerWords; ++w)
-      if (mixer[i][w] != UINT32_MAX) write(m + kMixerSavedRegs[w], mixer[i][w]);
+    for (unsigned w = 0; w < kMixerWords; ++w) write(m + mixerReg(w), mixer[i][w]);
   }
 }
 
@@ -455,11 +453,9 @@ Result Scanout::unwind(Result error)
       return Result::held;
     for (unsigned i = 0; i < active.path.count; ++i) {
       const uint32_t m = lm(active.path.firstLm + i);
-      if (read(m + kLmBgSrcSel) != kNoSource || read(m + lmStage(0) + kLmFgSrcSel) != kNoSource ||
-          read(kPipes[active.path.pipe[i]].base + kSrc0Addr))
-        return Result::held;
-      for (unsigned w = 2; w < kMixerWords; ++w)
-        if (mixer[i][w] != UINT32_MAX && read(m + kMixerSavedRegs[w]) != mixer[i][w]) return Result::held;
+      if (read(kPipes[active.path.pipe[i]].base + kSrc0Addr)) return Result::held;
+      for (unsigned w = 0; w < kMixerWords; ++w)
+        if (read(m + mixerReg(w)) != mixer[i][w]) return Result::held;
     }
     state = State::unbound;
   }
@@ -523,11 +519,11 @@ Result Scanout::connect(uint64_t generation, const Connection &c, const Backend 
   if (!current()) return unwind(Result::stale);
 
   muxFlags = mux & ~0xfu;
-  state = State::staged;
   writeFailed = false;
   saveMixers();
   // A mixer word the lease cannot read is one it could not put back: refuse before anything is staged.
   if (writeFailed) return unwind(Result::backend);
+  state = State::staged;
   stage();
   stageFrame(0, first);
   if (!flush(true) || !current()) return unwind(current() ? Result::backend : Result::stale);

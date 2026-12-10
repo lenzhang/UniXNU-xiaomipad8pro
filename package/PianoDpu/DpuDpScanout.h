@@ -13,9 +13,13 @@ constexpr unsigned kMaxMixerWidth = 2560;
 // A DP pipe is staged on a mixer's first numbered stage under an opaque blend; the base stage blends nothing. The reference never
 // blends at a base stage (its stage offset refuses DPU_STAGE_BASE; maxblendstages excludes the base layer) and the panel's live
 // paths stage their pipes the same way. The lease saves these mixer words before staging and restores them on the unwind.
-constexpr uint32_t kMixerSavedRegs[] = {kLmBgSrcSel, lmStage(0) + kLmFgSrcSel, lmStage(0) + kLmBlendOp, lmStage(0) + kLmConstAlpha,
-                                        kLmOpMode};
-constexpr unsigned kMixerWords = sizeof kMixerSavedRegs / sizeof kMixerSavedRegs[0];
+constexpr uint32_t kMixerSavedRegs[] = {kLmOpMode, kLmOutSize, kLmBgSrcSel, lmStage(0) + kLmBlendOp, lmStage(0) + kLmConstAlpha};
+constexpr unsigned kMixerCoreWords = sizeof kMixerSavedRegs / sizeof kMixerSavedRegs[0];
+constexpr unsigned kMixerWords = kMixerCoreWords + kLmStages;
+constexpr uint32_t mixerReg(unsigned word)
+{
+  return word < kMixerCoreWords ? kMixerSavedRegs[word] : lmStage(word - kMixerCoreWords) + kLmFgSrcSel;
+}
 // A DMA pipe's linear opaque RGB words: SRC_FORMAT (8 bits per component, four unpacked elements, 32 bpp, linear), the B,G,R,X
 // unpack pattern, SRC_OP_MODE's pixel-extension override, and the three SW pixel-extension groups (left/right, top/bottom, requested
 // pixels). The same words run the panel's cursor on DMA4 (DpuCursorPlan.h); the reference sets the override in every format setup
@@ -138,9 +142,7 @@ class Scanout {
   Backend io;
   Plan active;
   pianodpd::Head info;
-  // Each mixer's base source select, first numbered stage (source, blend op, constant alpha) and op mode as found before the
-  // lease staged the pipe (UINT32_MAX: the word could not be read, which refuses the connect before anything is staged). The
-  // unwind ends the two selects at "none" and writes the other three back word for word.
+  // Mixer size, op mode, blending and every source select touched by the lease.
   uint32_t mixer[2][kMixerWords]{};
 
   bool current() const { return io.current(io.context, epoch); }

@@ -75,8 +75,11 @@ constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiple
 template <class Rd, class Wr>
 uint32_t serviceIrq(Rd rd, Wr wr)
 {
-  if (!(rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) return 0;
-  const uint32_t mine = rd(kMdp + kTopIntrStatus) & rd(kMdp + kTopIntrEn);
+  const uint32_t top = rd(kMdss + kMdssIntrStatus);
+  if (top == UINT32_MAX || !(top & kMdssIntrMdp)) return 0;
+  const uint32_t status = rd(kMdp + kTopIntrStatus), enable = rd(kMdp + kTopIntrEn);
+  if (status == UINT32_MAX || enable == UINT32_MAX) return 0;
+  const uint32_t mine = status & enable;
   if (mine) wr(kMdp + kTopIntrClear, mine);
   return mine;
 }

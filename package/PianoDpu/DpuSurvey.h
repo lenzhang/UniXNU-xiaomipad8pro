@@ -87,6 +87,30 @@ inline bool branchHwGated(uint32_t cbcr)   // all ones: no reading (an unmapped 
 {
   return cbcr != 0xffffffffu && (cbcr & (kCbcrEnable | kCbcrHwCtl)) == (kCbcrEnable | kCbcrHwCtl);
 }
+
+template <class Load> bool displayBusReady(Load load, bool hwGatedAhb)
+{
+  const uint32_t branch = load(kGcc + kGccDispAhb);
+  return branchOn(branch) || (hwGatedAhb && branchHwGated(branch));
+}
+
+template <class Load> bool displayCoreReady(Load load, bool hwGatedAhb)
+{
+  return displayBusReady(load, hwGatedAhb) && gdscOn(load(kDispCc + kCcMdssGdsc)) &&
+         branchOn(load(kDispCc + kCcAhb)) && branchOn(load(kDispCc + kCcMdp));
+}
+
+template <class Load> bool displayWindowReady(uint64_t pa, Load raw, bool hwGatedAhb)
+{
+  if (pa >= kDispCc && pa - kDispCc < 0x20000) return displayBusReady(raw, hwGatedAhb);
+  if (pa >= kMdss && pa < kMdp + kMdpBytes) return displayCoreReady(raw, hwGatedAhb);
+  for (unsigned i = 0; i < 2; ++i) {
+    if (pa < kDsi[i] || pa - kDsi[i] >= kDsiBytes) continue;
+    return displayCoreReady(raw, hwGatedAhb) && branchOn(raw(kDispCc + (i ? kCcByte1 : kCcByte0))) &&
+           branchOn(raw(kDispCc + (i ? kCcPclk1 : kCcPclk0)));
+  }
+  return true;
+}
 // The INTFs read: INTF1 and INTF2 (the panel's). INTF0/INTF3 drive DP, which nothing runs: not read.
 constexpr bool intfSurveyed(unsigned i) { return i == 1 || i == 2; }
 

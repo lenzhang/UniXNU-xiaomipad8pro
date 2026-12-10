@@ -164,8 +164,8 @@ struct Live {
 
   uint32_t clocks(uint64_t reg) const
   {
-    if (reg == kGcc + kGccDispAhb) return rd32(gcc);
-    if (reg == kGcc + kGccDispHfAxi) return rd32(gcc + kGccDispHfAxi - kGccDispAhb);
+    if (reg == kGcc + kGccDispAhb) return gcc ? rd32(gcc) : UINT32_MAX;
+    if (reg == kGcc + kGccDispHfAxi) return gcc ? rd32(gcc + kGccDispHfAxi - kGccDispAhb) : UINT32_MAX;
     if (disp && reg >= kDispCc && reg < kDispCc + 0xa000 && dispBusOn()) return rd32(disp + reg - kDispCc);
     return UINT32_MAX;
   }
@@ -467,6 +467,17 @@ IOReturn dpScanoutRequest(void *request, const void *connection, const void *sou
       break;
     }
     if (!__atomic_load_n(&gPanelReady, __ATOMIC_ACQUIRE)) {
+      r->result = Result::busy;
+      break;
+    }
+    auto *flipLock = flipTransactionLock();
+    if (!flipLock || !IOLockTryLock(flipLock)) {
+      r->result = Result::busy;
+      break;
+    }
+    const bool panelPaused = flipPanelPaused();
+    IOLockUnlock(flipLock);
+    if (panelPaused) {
       r->result = Result::busy;
       break;
     }
