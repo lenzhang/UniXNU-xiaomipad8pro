@@ -2368,6 +2368,77 @@ inline bool sameTrace(const Run &a, const Run &b)
 }
 }  // namespace launchsim
 
+static void testPrimeBusyRamp()
+{
+  using launchsim::kNcc1;
+  const auto external = PowerSource::external;
+  constexpr uint64_t ms = 1000000;
+  GovernorConfig config = highPower();
+  config.stepMs = 5;
+  config.riseMs = 100;
+  config.batteryKhz = capKhz(1958);
+
+  for (unsigned busyCore = 0; busyCore < 2; ++busyCore) {
+    CoreLoad cores[2];
+    int32_t busy[2];
+    for (unsigned i = 0; i < 2; ++i) {
+      CHECK(cores[i].read(0, 0, 0, false) == -1);
+      busy[i] = cores[i].read(50 * ms, i == busyCore ? 50 * ms : 0, 0, false);
+    }
+    CHECK(busy[busyCore] == 1000 && busy[1 - busyCore] == 0);
+    const auto load = uint32_t(std::max(busy[0], busy[1]));
+    Governor g;
+    g.init(CpuMode::govern, config, kNcc1, 16, 13, 0);
+    g.setRuntimeCaps(false, 0, capKhz(4320), true);
+    CHECK(g.khz(g.tick({load, external})) == 4320000);
+    CHECK(g.khz(g.tick({load, PowerSource::battery})) == 1958400);
+    g.setRuntimeCaps(false, 0, 0);
+    CHECK(g.khz(g.tick({load, external})) == 4089600);
+
+    GovernorConfig oldConfig = config;
+    oldConfig.hispeedKhz = 1800000;
+    Governor old;
+    old.init(CpuMode::govern, oldConfig, kNcc1, 16, 13, 0);
+    old.setRuntimeCaps(false, 0, capKhz(4320), true);
+    perf::WaltCore walt;
+    const uint32_t demand = walt.push(perf::workKhz(load, kNcc1[0]));
+    CHECK(demand == 1017600);
+    CHECK(old.khz(old.tick({load, external, demand})) == 1958400);
+  }
+
+  TsensModel model;
+  Monitor monitor;
+  const ClusterTrips trips{950, 870};
+  Governor g;
+  g.init(CpuMode::govern, config, kNcc1, 16, 13, 0);
+  g.setRuntimeCaps(false, 0, capKhz(4320), true);
+  model.all(600);
+  model.status[1][1] = statusWord(949, true);
+  monitor.poll(model.io());
+  CHECK(!g.thermal(clusterThermal(monitor, 1, trips, false), 50));
+  CHECK(g.khz(g.tick({1000, external})) == 4320000);
+  model.status[1][1] = statusWord(950, true);
+  monitor.poll(model.io());
+  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 55));
+  CHECK(g.khz(g.enforce(external)) == 4204800);
+  CHECK(g.khz(g.tick({1000, external})) == 4204800);
+  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 60));
+  CHECK(g.khz(g.tick({1000, external})) == 4089600);
+  model.status[1][1] = statusWord(870, true);
+  monitor.poll(model.io());
+  CHECK(!g.thermal(clusterThermal(monitor, 1, trips, false), 200) && g.limit() == 13);
+  model.status[1][1] = statusWord(869, true);
+  monitor.poll(model.io());
+  CHECK(!g.thermal(clusterThermal(monitor, 1, trips, false), 205));
+  CHECK(!g.thermal(clusterThermal(monitor, 1, trips, false), 304));
+  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 305));
+  CHECK(g.khz(g.tick({1000, external})) == 4204800);
+  model.status[1][1] = statusWord(0, false);
+  monitor.poll(model.io());
+  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 310));
+  CHECK(g.khz(g.tick({1000, external})) == 1017600);
+}
+
 // The launch clamp (Perf.h, 2026-11-29 skin-bands): the boost_limit's clear points and latch, the pin held under the thermal limit
 // instead of cancelled at its first step, the pin never above the silicon limit, the switch off = the rule before, the appex launch.
 static void testLaunchClamp()
@@ -2989,6 +3060,7 @@ int main(int argc, char **argv)
   testPerf();
   testBoosts();
   testFullopp();
+  testPrimeBusyRamp();
   testLaunchClamp();
   testPowerStates();
   if (failures) {

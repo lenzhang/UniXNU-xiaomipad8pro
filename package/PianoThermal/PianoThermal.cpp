@@ -232,7 +232,9 @@ void readArgs()
   gArgs.minMhz[0] = bootArg("piano-cpufreq-min0", 0);
   gArgs.minMhz[1] = bootArg("piano-cpufreq-min1", 0);
   gArgs.hispeed[0] = bootArg("piano-cpufreq-hispeed0", 1500);
-  gArgs.hispeed[1] = bootArg("piano-cpufreq-hispeed1", 1800);
+  // One saturated Prime core requests the top OPP on the first usable load sample.
+  // Governor::ceiling still applies the power, profile and junction-temperature limits.
+  gArgs.hispeed[1] = bootArg("piano-cpufreq-hispeed1", 4320);
   gArgs.tickMs = clampU(bootArg("piano-cpufreq-tick-ms", 100), 20, 1000);
   gArgs.perf = clampU(bootArg("piano-cpufreq-perf", 1), 0, 2);   // c17.2 governance: absent = profile-based caps; =0 keeps the legacy source-based policy
   gArgs.perfTickMs = clampU(bootArg("piano-cpufreq-perf-tick-ms", kPerfTickDefaultMs), kPerfTickMinMs, kPerfTickMaxMs);

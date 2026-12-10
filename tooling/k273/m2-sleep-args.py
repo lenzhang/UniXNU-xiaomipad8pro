@@ -121,6 +121,7 @@ BASE_TAIL = (
     'piano-gpu-dcvs-max=1100 piano-gpu-dcvs-min=222 piano-gpu-acd=1 piano-gpu-hfi=0 piano-gpu-rails=1 '
     'piano-gpu-ddr=11 piano-gpu-ddr-floor=11 piano-gpu-idle=1 piano-cpufreq-gpu-launch-cap-mhz=967 '
     'piano-thermal=2 piano-thermal-shutdown=1 piano-thermal-adc-s=5 piano-cpufreq-fullopp=1 '
+    # Prime hispeed comes from PianoThermal's compiled default and uses the busiest core's busy ratio.
     'piano-cpufreq-walt=0 piano-cpufreq-burst-ms=400 piano-thermal-fast-ms=5 piano-touch-native=1 '
     'piano-gpu-mem=paged piano-gpu-wire-workers=3 piano-power-hv=1 piano-power-pdo-mca=1 '
     'piano-power-hv-order=1 piano-power-hv-caps=1 piano-power-qc=1 piano-power-fv-hot=1 '

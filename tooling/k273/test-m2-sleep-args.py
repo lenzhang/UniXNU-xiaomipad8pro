@@ -122,6 +122,22 @@ class M2SleepArgs(unittest.TestCase):
         dups = sorted(n for n in self.names if len(self.names[n]) > 1)
         self.assertEqual(dups, [], 'a duplicated argument name')
 
+    def test_prime_profile_uses_compiled_defaults_and_busy_ratio(self):
+        defaults = {
+            'piano-oryon-topology': '1',
+            'piano-oryon-prime-first': '1',
+            'edge-prime-cpu': '7',
+            'piano-cpufreq-hispeed1': '4320',
+            'piano-cpufreq-hot': '95',
+        }
+        rows = [row.split('|', 4) for row in m2.GOVERNED.read_text().splitlines() if not row.startswith('#')]
+        for name, value in defaults.items():
+            with self.subTest(name=name):
+                self.assertIn([name, 'A' if name == 'piano-cpufreq-hot' else 'E', value],
+                              [row[:3] for row in rows])
+                self.assertNotIn(name, self.names, 'the daily profile must use this compiled default')
+        self.assertEqual(self.names.get('piano-cpufreq-walt'), ['0'])
+
     def test_preset_coupled_gpu_tokens_retained(self):
         base = {boot_args.name_of(x): x.partition('=')[2] for x in self.base}
         self.assertEqual(self.names.get('piano-gpu-fullopp'), ['1'], 'the retained fullopp disables the preset')
