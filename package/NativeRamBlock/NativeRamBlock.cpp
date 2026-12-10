@@ -72,6 +72,7 @@ void native_ufs_slot_stats(uint32_t *, uint32_t *, uint64_t *);
 // UniXNU-piano 2026-11-29 (ufs-slots): 1 while NativeUfs's completion waits sleep on its proven interrupt (native-ufs-irq=1).
 int native_ufs_irq_active(void);
 unsigned native_ufs_store_gpt_check(void);
+void native_ufs_nvram_attach(void);
 // NativeUfs's store window commands (count, mach ticks, the longest single call), reported in machdep.piano_data_io
 // (UniXNU-piano 2026-11-25, disk-speed lane: the device side of a Data request, without the gate/stage wait above it).
 extern volatile uint64_t native_ufs_store_rd_ops, native_ufs_store_rd_ticks, native_ufs_store_wr_ops, native_ufs_store_wr_ticks,
@@ -734,6 +735,8 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
     ram->release();
     return;
   }
+  if (native_data_persist_state == 2 && native_data_persist_gpt_after == 0)
+    native_ufs_nvram_attach();
   ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing
   if (NativeRamBlock::poolOnlyRequested()) native_ram_block_ready = 1;
   storeTrace("registering the disk");

@@ -3,7 +3,10 @@
 // native-ufs-probe=1 is present. This is a register probe, not a storage driver.
 #include <IOKit/IOService.h>
 #include <IOKit/IOKitKeys.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/nvram/IONVRAMController.h>
+#include <PianoNvramDisk.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <libkern/crypto/sha2.h>
 #include <vm/vm_kern.h>
@@ -4256,11 +4259,11 @@ bool NativeUfs::orderShutdown (void *target, void *, IOService *store, IONotifie
 
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
 static constexpr const char *kBeforeTimedReset = "PianoUfsBeforeTimedReset";
+#endif
 static bool shutdownContextSafe ()
 {
   return !panic_active () && !ml_at_interrupt_context () && ml_get_interrupts_enabled () && preemption_enabled ();
 }
-#endif
 
 IOReturn NativeUfs::callPlatformFunction (const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d)
 {
@@ -4794,6 +4797,8 @@ bool NativeUfs::startRoot (IOService *provider)
   return true;
 }
 
+#include "NvramController.h"
+
 void NativeUfs::finishRootStart (uint64_t espFirst, uint64_t espBlocks, StoreWindow shared)
 {
   joinPower ();
@@ -4805,6 +4810,7 @@ void NativeUfs::finishRootStart (uint64_t espFirst, uint64_t espBlocks, StoreWin
   }
 #endif
   nativeUfsRegisterEsp (espFirst, espBlocks);
+  if (storeMode () == 2 && !gNvramLifecycle) gNvramLifecycle = IOLockAlloc ();
   gStoreGeometryValid = true;
   runtimeQueryStart ();
   if (!gWantShared) return;
@@ -4842,6 +4848,11 @@ void NativeUfs::stop (IOService *provider)
 #endif
   nativeUfsUnregisterEsp ();
   gStoreGeometryValid = false;
+  if (gNvramLifecycle) {
+    IOLockLock (gNvramLifecycle);
+    if (gNvramController) gNvramController->quiesce ();
+    IOLockUnlock (gNvramLifecycle);
+  }
   gSharedOpen = false;
   gHost.ready = false;
   gPowerJoin = -1;

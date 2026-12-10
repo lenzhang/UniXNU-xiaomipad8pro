@@ -90,11 +90,14 @@ PianoNvramRestore (EFI_HANDLE Volume, UINT8 *Chosen, UINTN Size, CHAR8 *CommandL
     }
     PnRecovery Found = pn_recover (Region, Map.bytes);
     pn64 Excluded;
-    if (Found.active >= 0 && pn_merge (Proxy.bytes, Region + Found.active * PN_SLOT + PN_BLOCK, Scratch, &Excluded)) {
+    pn32 MutableBytes;
+    if (Found.active >= 0 && pn_merge (Proxy.bytes, Region + Found.active * PN_SLOT + PN_BLOCK,
+                                     Found.sequence <= 2, Scratch, &Excluded, &MutableBytes)) {
       CopyMem (Proxy.bytes, Scratch, PN_BANK);
       pn_put64 (Map.bytes + 96, Found.sequence);
       pn_put64 (Map.bytes + 104, Excluded);
       pn_put32 (Map.bytes + 112, Found.digest);
+      pn_put32 (Map.bytes + 116, MutableBytes);
     }
   }
   FreeAlignedPages (Scratch, Pages);

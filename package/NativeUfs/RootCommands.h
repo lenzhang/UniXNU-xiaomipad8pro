@@ -443,7 +443,7 @@ static IOReturn hostNopOn (const UfsSlot &slot, uint32_t timeoutUs = 200000)
 static IOReturn hostNop (void) { return hostNopOn (ufsSlot (0)); }
 
 // Run a SCSI command. direction 0: no data, 1: host -> device from the DMA data area (already filled by the caller), 2: device
-// -> host into the DMA data area. Callers other than hostWrite4k never pass direction 1.
+// -> host into the DMA data area. Each writer must prove its own allowed aperture before passing direction 1.
 // The task tag is the slot's request list entry, unique among the commands in flight. hostScsiIssue builds and rings the command,
 // hostScsiAwait waits for it and checks its response; hostScsiDir runs both.
 static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,

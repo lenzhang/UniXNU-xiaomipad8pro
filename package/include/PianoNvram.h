@@ -26,7 +26,7 @@ typedef size_t pnsize;
 enum {
     PN_BLOCK = 4096, PN_BANK = 8192, PN_SLOT = 16384, PN_REGION = 32768,
     PN_BIND = 96, PN_HANDOFF = 120, PN_SLOTS = 2, PN_BLOCKS = 8,
-    PN_ATTEMPTS_BOOT = 64, PN_ATTEMPTS_LIFE = 100000, PN_INTERVAL_SEC = 900,
+    PN_ATTEMPTS_BOOT = 64, PN_ATTEMPTS_LIFE = 100000, PN_ATTEMPT_CHARGE = 4, PN_INTERVAL_SEC = 900,
     // These blocks end where the existing 256 MiB export and 32 MiB log start.
     PN_TAIL_GUARD = (256 + 32) * 256
 };
@@ -229,7 +229,7 @@ static inline int pn_variables(const pn8 *bank, const PnChrp *chrp, PnVariables 
         int status;
         while ((status = pn_record(part, size, &at, &r)) > 0) {
             int key = region ? -1 : pn_key(&r);
-            if (key >= 0) {
+            if (key >= 0 && (key != PN_TARGET || pn_value(key, &r))) {
                 if (vars->record[key].name || !pn_value(key, &r)) return 0;
                 vars->record[key] = r;
             } else if (region || r.valueBytes || !pn_str(r.name, r.nameBytes, "boot-args")) {
@@ -284,7 +284,7 @@ static inline void pn_empty_bank(pn8 *bank)
 
 // Rebuild the disk bank from the reviewed subset. Disk never receives a
 // copy of the authoritative boot config or arbitrary runtime variables.
-static inline int pn_project(const pn8 *input, pn8 *out, pn64 *excluded)
+static inline int pn_project(const pn8 *input, pn8 *out, pn64 *excluded, pn32 *used)
 {
     PnChrp chrp;
     PnVariables vars;
@@ -296,12 +296,14 @@ static inline int pn_project(const pn8 *input, pn8 *out, pn64 *excluded)
             return 0;
     pn_put32(out + 16, pn_adler(out));
     *excluded = vars.excluded;
+    *used = at;
     return 1;
 }
 
 // Build the new proxy in separate scratch storage. On error the original
 // proxy is untouched. Keep the configured layout and other partitions.
-static inline int pn_merge(const pn8 *base, const pn8 *disk, pn8 *out, pn64 *excluded)
+static inline int pn_merge(const pn8 *base, const pn8 *disk, int defaults, pn8 *out,
+                           pn64 *excluded, pn32 *mutableBytes)
 {
     PnChrp target, saved;
     PnVariables vars, boot;
@@ -311,15 +313,24 @@ static inline int pn_merge(const pn8 *base, const pn8 *disk, pn8 *out, pn64 *exc
     pn8 *dest = out + target.common;
     PN_ZERO(dest, target.commonBytes);
     unsigned read = 0, written = 0;
+    int bootArgs = 0;
     PnRecord r;
     while (pn_record(base + target.common, target.commonBytes, &read, &r) > 0) {
-        int key = pn_key(&r);
-        if (key >= 0 && vars.record[key].name) continue;
+        if (pn_key(&r) >= 0) continue;
+        if (pn_str(r.name, r.nameBytes, "boot-args")) bootArgs = 1;
         if (!pn_append(dest, target.commonBytes, &written, (const char *)r.name, r.nameBytes, r.value, r.valueBytes)) return 0;
     }
-    for (unsigned key = 0; key < PN_KEYS; ++key)
-        if (vars.record[key].name && !pn_append_key(dest, target.commonBytes, &written, key, &vars.record[key]))
-            return 0;
+    // CHRP always creates an empty boot-args variable when the configured
+    // bank has none. Leave room for its serialization.
+    unsigned spare = bootArgs ? 0 : sizeof("boot-args=");
+    if (target.commonBytes - written < spare) return 0;
+    unsigned limit = target.commonBytes - spare;
+    *mutableBytes = limit - written;
+    for (unsigned key = 0; key < PN_KEYS; ++key) {
+        const PnRecord *value = &vars.record[key];
+        if (!value->name && defaults) value = &boot.record[key];
+        if (value->name && !pn_append_key(dest, limit, &written, key, value)) return 0;
+    }
     pn_put32(out + 16, pn_adler(out));
     *excluded = boot.excluded;
     return 1;
@@ -419,7 +430,7 @@ typedef struct {
 static inline int pn_budget_allows(const PnRecovery *r, unsigned bootAttempts)
 {
     return r->active >= 0 && r->safeBudget && r->sequence < ~(pn64)0 &&
-           r->budget < PN_ATTEMPTS_LIFE && bootAttempts < PN_ATTEMPTS_BOOT;
+           r->budget <= PN_ATTEMPTS_LIFE - PN_ATTEMPT_CHARGE && bootAttempts < PN_ATTEMPTS_BOOT;
 }
 static inline int pn_start_due(pn64 now, pn64 last, pn64 interval)
 {
@@ -432,7 +443,7 @@ static inline int pn_commit(PnIo io, const PnRecovery *r, const pn8 *bank,
     if (!pn_budget_allows(r, 0)) return 0;
     unsigned block = (unsigned)(1 - r->active) * 4;
     pn8 *t = staged + 3 * PN_BLOCK;
-    pn_prepare(staged, bank, bind, r->sequence + 1, r->budget + 1);
+    pn_prepare(staged, bank, bind, r->sequence + 1, r->budget + PN_ATTEMPT_CHARGE);
     if (!io.write(io.context, block + 3, 1, t) || !io.sync(io.context) ||
         !io.read(io.context, block + 3, 1, check) || !PN_EQUAL(t, check, PN_BLOCK)) return 0;
     if (!io.write(io.context, block, 3, staged) || !io.sync(io.context) ||
