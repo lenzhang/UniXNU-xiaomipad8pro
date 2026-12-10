@@ -44,12 +44,13 @@ def write_at(path, lba, content):
 
 
 def disk_image(path, *, type_guid=LINUX, overlap=False, disk_id=TEST_UUID, generation=7,
-               backup_disagrees=False, no_bind=False, partition=36):
+               backup_disagrees=False, no_bind=False, partition=36, esp_first=4000, esp_last=16000,
+               disk_blocks=DISK_BLOCKS):
     with path.open('wb') as stream:
-        stream.truncate(DISK_BLOCKS * BLOCK)
+        stream.truncate(disk_blocks * BLOCK)
     entries = bytearray(128 * 128)
     rows = [(1, LINUX, 100, 150, 'boot_a'), (2, APFS, 155, 192, 'apfs'),
-            (35, ESP, 4000, 16000, 'esp'), (partition, type_guid, DATA_FIRST, DATA_LAST, 'macos_data')]
+            (35, ESP, esp_first, esp_last, 'esp'), (partition, type_guid, DATA_FIRST, DATA_LAST, 'macos_data')]
     if overlap:
         rows.append((39, LINUX, NVRAM_FIRST + 2, NVRAM_FIRST + 5, 'foreign'))
     for number, kind, first, last, label in rows:
@@ -58,13 +59,13 @@ def disk_image(path, *, type_guid=LINUX, overlap=False, disk_id=TEST_UUID, gener
         struct.pack_into('<16s16sQQQ', entries, off, kind.bytes_le, ident.bytes_le, first, last, 0)
         entries[off+56:off+56+2*len(label)] = label.encode('utf-16-le')
 
-    for at, other, array in ((1, DISK_BLOCKS - 1, 2), (DISK_BLOCKS - 1, 1, DISK_BLOCKS - 5)):
+    for at, other, array in ((1, disk_blocks - 1, 2), (disk_blocks - 1, 1, disk_blocks - 5)):
         table = bytearray(entries)
         if backup_disagrees and at != 1:
             table[127] = 1
         header = bytearray(BLOCK)
         struct.pack_into('<8sIIIIQQQQ16sQIII', header, 0, b'EFI PART', 0x10000, 92, 0, 0, at, other, 6,
-                         DISK_BLOCKS - 6, disk_id.bytes_le, array, 128, 128, zlib.crc32(table))
+                         disk_blocks - 6, disk_id.bytes_le, array, 128, 128, zlib.crc32(table))
         struct.pack_into('<I', header, 16, zlib.crc32(header[:92]))
         write_at(path, at, header)
         write_at(path, array, table)

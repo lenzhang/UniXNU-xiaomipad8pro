@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Host-only fixtures. All maintenance and installed commands are intercepted."""
+import contextlib
+import io
+import json
+import lzma
+import os
+from pathlib import Path
+import plistlib
+import shlex
+import shutil
+import struct
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+import uuid
+
+import qualify_nvram_pathb as q
+
+C = q.common.by_path('path_b_fixtures', q.HERE / 'test-nvram-path-b.py')
+ESP_START, ESP_BLOCKS, DISK_BLOCKS = 325000, 66000, 400000
+BOOT1 = str(uuid.UUID(int=1))
+BOOT2 = str(uuid.UUID(int=2))
+KEY = q.KEY.encode()
+KC_PATH = 'EFI/UniXNU/Payloads/kernel.macho'
+KC = b'\0'.join((q.nvram_path_b.KC_MARKER, KEY, q.RECEIPT.encode(), b''))
+ARGS = 'data-persist=2 native-ufs-root=1 native-ufs-pool-only=1 piano-boot-args=macos'
+
+
+def gpt_esp(path):
+    C.disk_image(path, disk_blocks=DISK_BLOCKS, esp_first=ESP_START, esp_last=ESP_START + ESP_BLOCKS - 1)
+
+
+def nxsb(blocks):
+    block = bytearray(q.B)
+    struct.pack_into('<4sIQ', block, 32, b'NXSB', q.B, blocks)
+    return block
+
+
+def record():
+    seed = b'DBRDISK1' + struct.pack('<IIQQ', 1, q.B, C.PAGES * q.B, 0)
+    seed_info = q.common.seed_info(seed)
+    return seed, {'default': 'main', 'image': 'base.img', 'partition': {'first_lba': ESP_START, 'blocks': ESP_BLOCKS},
+                  'seed': seed_info, 'store': {
+                      'partition': 'macos_data', 'partition_first_lba': C.DATA_FIRST, 'partition_last_lba': C.DATA_LAST,
+                      'first_lba': C.STORE_FIRST, 'last_lba': C.STORE_FIRST + seed_info['store_blocks'] - 1,
+                      'reserve_blocks': 262144, 'blocks': seed_info['store_blocks']}}
+
+
+def adt(proxy, tail=b'', binding=None):
+    props = [('name', b'chosen\0'), ('nvram-proxy-data', proxy),
+             ('nvram-bank-size', struct.pack('<I', 8192)), ('nvram-bank-count', struct.pack('<I', 1))]
+    if tail:
+        props.append(('piano-boot-args-macos', tail))
+    if binding:
+        props.append((q.nvram_path_b.PROP, binding))
+    chosen = [[[name, len(value), value, None] for name, value in props], []]
+    return q.BOOT_ARGS.serialize([[['name', 1, b'\0', None]], [chosen]])
+
+
+def proxy(nonce=None):
+    bank = bytearray(8192)
+    struct.pack_into('<H', bank, 2, 2)
+    bank[4:9] = b'nvram'
+    struct.pack_into('<H', bank, 34, (8192 - 32) // 16)
+    bank[36:42] = b'common'
+    if nonce:
+        row = KEY + b'=' + nonce.encode() + b'\0'
+        bank[48:48 + len(row)] = row
+    return bytes(bank)
+
+
+def fake_firmware(path, content):
+    packed = lzma.compress(content, format=lzma.FORMAT_ALONE)
+    path.write_bytes((24 + len(packed)).to_bytes(3, 'little') + b'\x02' + q.FD_TOOLS.LZMA_GUID +
+                     struct.pack('<HH', 24, 1) + packed)
+
+
+def make_fat(path, files):
+    env = dict(os.environ, LC_ALL='en_US.UTF-8', MTOOLS_SKIP_CHECK='1')
+
+    def run(*cmd):
+        return subprocess.run(cmd, check=True, capture_output=True, env=env)
+
+    run('mformat', '-C', '-F', '-S', '5', '-M', '4096', '-T', str(ESP_BLOCKS), '-h', '1', '-s', '1',
+        '-c', '1', '-H', str(ESP_START), '-i', str(path), '::')
+    run('mmd', '-i', str(path), '::/EFI', '::/EFI/UniXNU', '::/EFI/UniXNU/Payloads')
+    for i, (target, content) in enumerate(files.items()):
+        src = path.parent / f'file-{i}'
+        src.write_bytes(content)
+        run('mcopy', '-i', str(path), str(src), f'::/{target}')
+
+
+class GeometryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='qualify-nvram-assets-')
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.root = Path(cls.tmp.name)
+        cls.seed, cls.rec = record()
+        cls.menu = ('[boot]\ndefault = "main"\n[[entry]]\nid = "main"\ntype = "xnu"\n'
+                    'path = "Payloads/kernel.macho"\ninitrd = "Payloads/seed.img"\n'
+                    f'args = "{ARGS}"\n').encode()
+        cls.files = {KC_PATH: KC, KC_PATH + '.adt': adt(proxy()), KC_PATH + '.trustcache': b'trust',
+                     'EFI/UniXNU/Payloads/seed.img': cls.seed, 'EFI/UniXNU/unixnu.toml': cls.menu,
+                     'EFI/UniXNU/unrelated': b'rollback-payload'}
+        make_fat(cls.root / 'base.img', cls.files)
+        cls.rec['sha256'] = q.common.sha(cls.root / 'base.img')
+        cls.record_file = cls.root / 'base.json'
+        cls.record_file.write_text(json.dumps(cls.rec))
+        cls.fd = cls.root / 'mock.fd'
+        fake_firmware(cls.fd, q.nvram_path_b.PROP.encode() + b'\0' + KEY + b'\0')
+
+    def setUp(self):
+        self.tmp_disk = tempfile.TemporaryDirectory(prefix='qualify-nvram-disk-')
+        self.addCleanup(self.tmp_disk.cleanup)
+        self.work = Path(self.tmp_disk.name)
+        self.disk = self.work / 'lun0.img'
+        gpt_esp(self.disk)
+        header = q.common.store_header_block(C.PAGES, self.rec['seed']['identity_sha256'], 7, flags=q.common.SELF_CONTAINED,
+                                             bound_lba=C.STORE_FIRST)
+        C.write_at(self.disk, C.STORE_FIRST, header)
+        C.write_at(self.disk, C.STORE_FIRST + 1, b'\x01' + bytes(q.B - 1))
+        C.write_at(self.disk, C.STORE_FIRST + 2, nxsb(C.PAGES))
+
+    def geometry(self, guid=C.TEST_UUID):
+        return q.geometry(lambda at, count: C.read_at(self.disk, at, count), DISK_BLOCKS, self.rec, guid)
+
+    def test_exact_tail_and_production_initial_pair(self):
+        layout = self.geometry()
+        binding, region, action = q.build_slots(layout, self.rec, self.work)
+        self.assertEqual((layout['tail'], layout['apfs_bytes'], action), (C.NVRAM_FIRST, C.PAGES * q.B, 'prepare'))
+        self.assertEqual(binding.read_bytes()[8:24], C.TEST_UUID.bytes_le)
+        self.assertEqual(len(region.read_bytes()), 32768)
+        self.assertEqual(C.read_at(self.disk, C.NVRAM_FIRST, 8), bytes(32768))
+
+    def test_occupied_unrecognized_region_is_refused(self):
+        C.write_at(self.disk, C.NVRAM_FIRST + 7, b'occupied')
+        with self.assertRaisesRegex(q.Stop, 'no committed slot'):
+            q.build_slots(self.geometry(), self.rec, self.work)
+
+    def test_wrong_unit_and_apfs_collision_are_refused(self):
+        with self.assertRaisesRegex(q.Stop, 'GUID differs'):
+            self.geometry(uuid.UUID(int=2))
+        C.write_at(self.disk, C.DATA_FIRST, nxsb(C.DATA_LAST - C.DATA_FIRST + 1))
+        with self.assertRaisesRegex(q.Stop, 'raw APFS container.*overlaps'):
+            self.geometry()
+
+    def test_logical_apfs_extent_and_gpt_bounds_are_refused(self):
+        C.write_at(self.disk, C.STORE_FIRST + 2, nxsb(C.PAGES + 1))
+        with self.assertRaisesRegex(q.Stop, 'APFS container exceeds'):
+            self.geometry()
+        self.rec['store']['partition_last_lba'] -= 1
+        try:
+            with self.assertRaisesRegex(q.Stop, 'GPT entry differs'):
+                self.geometry()
+        finally:
+            self.rec['store']['partition_last_lba'] += 1
+
+    def test_both_tables_must_pass_production_crc(self):
+        header = bytearray(C.read_at(self.disk, DISK_BLOCKS - 1, 1))
+        header[16] ^= 1
+        C.write_at(self.disk, DISK_BLOCKS - 1, header)
+        with self.assertRaisesRegex(q.Stop, 'GPT or Data binding'):
+            q.build_slots(self.geometry(), self.rec, self.work)
+
+    def test_missing_binary_markers_and_admitted_args(self):
+        with self.assertRaisesRegex(q.Stop, 'KC marker and receipt=False'):
+            q.compatible_esp(self.files | {KC_PATH: q.nvram_path_b.KC_MARKER}, self.rec, self.fd)
+        stale = self.work / 'stale.fd'
+        fake_firmware(stale, q.nvram_path_b.PROP.encode() + b'\0')
+        with self.assertRaisesRegex(q.Stop, 'restore and marker=False'):
+            q.compatible_esp(self.files, self.rec, stale)
+        for tail in (b'data-persist=1\0', b'data-store-lba=17\0', b'log-reserve=1023\0',
+                     b'data-store-replace=1\0', b'native-ufs-root-part=macos_data\0'):
+            with self.subTest(tail=tail), self.assertRaisesRegex(q.Stop, 'safely resume'):
+                q.compatible_esp(self.files | {KC_PATH + '.adt': adt(proxy(), tail)}, self.rec, self.fd)
+        q.compatible_esp(self.files | {KC_PATH + '.adt': adt(proxy(), b'optional-future=5\0')},
+                         self.rec | {'new_optional_field': 1}, self.fd)
+
+    def test_full_offline_cli_stages_only_adt(self):
+        out = self.work / 'checked'
+        result = subprocess.run([str(q.HERE / 'qualify-nvram-pathb.sh'), '--check', '--unit', 'pad2', '--record',
+                                 str(self.record_file), '--firmware', str(self.fd), '--lun-image', str(self.disk),
+                                 '--evidence', str(out), '--runner', '/invalid/never-run', '--maint-host', 'invalid'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('offline check only', result.stdout)
+        staged = q.read_esp(out / 'path-b-esp.img', q.read_json(out / 'path-b-esp.json'))
+        values = {p[0]: p[2] for p in q.BOOT_ARGS.chosen(q.BOOT_ARGS.load(staged[KC_PATH + '.adt']))[0]}
+        self.assertEqual(values[q.nvram_path_b.PROP], (out / 'nvram-binding.bin').read_bytes() + bytes(24))
+        self.assertEqual(staged | {KC_PATH + '.adt': self.files[KC_PATH + '.adt']}, self.files)
+        self.assertEqual(q.common.sha(self.root / 'base.img'), self.rec['sha256'])
+        self.assertEqual(C.read_at(self.disk, C.NVRAM_FIRST, 8), bytes(32768))
+
+    def test_provision_and_repeat_preserve_all_other_bytes(self):
+        class MockMaintenance:
+            def __init__(self, outer):
+                self.outer = outer
+                self.esp = outer.work / 'live-esp.img'
+                shutil.copyfile(outer.root / 'base.img', self.esp)
+                self.data_writes, self.esp_writes = [], []
+                self.boots = 0
+
+            def locate(self):
+                return DISK_BLOCKS, {'lun0': 'sda', 'esp': f'sda35 {ESP_START * 8} {ESP_BLOCKS * 8}',
+                                     'macos_data': f'sda36 {C.DATA_FIRST * 8} {(C.DATA_LAST - C.DATA_FIRST + 1) * 8}'}
+
+            def read(self, at, count):
+                if ESP_START <= at < ESP_START + ESP_BLOCKS:
+                    return C.read_at(self.esp, at - ESP_START, count)
+                return C.read_at(self.outer.disk, at, count)
+
+            def esp_sha(self, node, first, count):
+                self.outer.assertEqual((node, first, count), ('sda35', ESP_START, ESP_BLOCKS))
+                return q.common.sha(self.esp)
+
+            def write_blocks(self, layout, node, number, start, size, rel, before, payload, _host):
+                self.outer.assertEqual(self.read(start + rel, len(before) // q.B), before)
+                if number == layout['data_number']:
+                    self.outer.assertEqual((node, start, size), ('sda36', C.DATA_FIRST, C.DATA_LAST - C.DATA_FIRST + 1))
+                    self.outer.assertEqual((start + rel, len(payload)), (C.NVRAM_FIRST, 8 * q.B))
+                    self.data_writes.append(start + rel)
+                    C.write_at(self.outer.disk, start + rel, payload)
+                else:
+                    self.outer.assertEqual((node, number, start, size), ('sda35', 35, ESP_START, ESP_BLOCKS))
+                    self.esp_writes.append(rel)
+                    C.write_at(self.esp, rel, payload)
+
+            def boot_installed(self, _layout):
+                self.boots += 1
+
+        maint = MockMaintenance(self)
+        files = self.files
+        rec = self.rec
+        a = SimpleNamespace(esp=self.root / 'base.img', disk_guid=C.TEST_UUID, unit='pad1', serve_host='fixture')
+        before = self.geometry()['captures']
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            first = q.Evidence(self.work / 'first')
+            raw = q.provision(a, rec, files, q.compatible_esp(files, rec, self.fd), first, maint)
+            a.esp = first.path / 'path-b-esp.img'
+            rec = q.read_json(first.path / 'path-b-esp.json')
+            first_esp_writes = list(maint.esp_writes)
+            files = q.read_esp(a.esp, rec)
+            second = q.Evidence(self.work / 'second')
+            self.assertEqual(q.provision(a, rec, files, q.compatible_esp(files, rec, self.fd), second, maint), raw)
+        self.assertEqual(maint.data_writes, [C.NVRAM_FIRST])
+        self.assertTrue(first_esp_writes)
+        self.assertEqual(maint.esp_writes, first_esp_writes)
+        self.assertEqual(maint.boots, 2)
+        after = self.geometry()['captures']
+        self.assertEqual(before | {(C.NVRAM_FIRST, 8): after[C.NVRAM_FIRST, 8]}, after)
+
+    def test_interrupted_esp_delta_reverses_known_sectors(self):
+        before, after = bytes(q.B), b'x' * q.B
+        medium = [before] * 2
+        ev = q.Evidence(self.work / 'interruption')
+
+        def write(_layout, node, num, start, size, rel, old, new, _host):
+            self.assertEqual((node, num, start, size, old), ('sda35', 35, 900, 2, medium[rel]))
+            medium[rel] = new
+            if rel == 1 and new == after:
+                raise q.Stop('simulated link drop after write')
+
+        maint = SimpleNamespace(write_blocks=write, read=lambda at, count: medium[at - 900],
+                                esp_sha=lambda *_: 'old' if medium == [before, before] else 'partial')
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(q.Stop, 'simulated link drop'):
+            q.replace_esp(maint, {'esp_number': 35}, 'sda35', {'first_lba': 900, 'blocks': 2},
+                          [(0, before, after), (1, before, after)], 'old', 'new', 'fixture', ev)
+        self.assertEqual(medium, [before, before])
+        self.assertIn('original ESP restored and verified', ev.log.read_text())
+
+    def test_raw_maintenance_write_guard_and_shell_syntax(self):
+        maint = q.Maintenance('fixture')
+        maint.disk = 'sda'
+        layout = self.geometry()
+        commands = []
+
+        def command(args, timeout=120):
+            words = shlex.split(args)
+            self.assertEqual(words[:2], ['sh', '-c'])
+            subprocess.run(['sh', '-n', '-c', words[2]], check=True)
+            commands.append(words[2])
+            return 'verified=1\n'
+
+        with mock.patch.object(q.http.server, 'HTTPServer') as server, mock.patch.object(maint, 'tool') as transfer, \
+             mock.patch.object(maint, 'run', side_effect=command):
+            server.return_value.__enter__.return_value.server_port = 1234
+            payload = bytes([7]) * q.B * 8
+            maint.write_blocks(layout, 'sda36', 36, C.DATA_FIRST, C.DATA_LAST - C.DATA_FIRST + 1,
+                               C.NVRAM_FIRST - C.DATA_FIRST, bytes(len(payload)), payload, 'fixture')
+            transfer.assert_called_once()
+            with self.assertRaisesRegex(q.Stop, 'unexpected geometry'):
+                maint.write_blocks(layout, 'sda36', 36, C.DATA_FIRST, 4, 0, bytes(len(payload)), payload, 'fixture')
+        self.assertEqual(len(commands), 1)
+        self.assertIn(f'of=/dev/sda36 bs=4096 seek={C.NVRAM_FIRST - C.DATA_FIRST} count=8 conv=notrunc,fsync',
+                      commands[0])
+        self.assertIn(f'h /dev/sda {C.NVRAM_FIRST} 8', commands[0])
+        self.assertIn(q.digest(layout['captures'][1, 1]), commands[0])
+
+
+class FakeBoot(q.Runtime):
+    def __init__(self, binding, fault=None):
+        self.binding = binding
+        self.fault = fault
+        self.boot = BOOT1
+        self.memory = None
+        self.saved = None
+        self.early = None
+        self.early_seq = 2
+        self.seq = 2
+        self.commands = []
+        self.pending = False
+
+    def run(self, command):
+        self.commands.append(command)
+        if '|| exit 77; ' in command:
+            prefix, command = command.split('|| exit 77; ', 1)
+            assert self.boot in prefix
+        if command == q.SESSION:
+            return self.out(self.boot.upper() + '\n')
+        if command == q.CHOSEN:
+            raw = self.binding if self.fault != 'foreign' else bytes(96)
+            return self.out(plistlib.dumps([{q.nvram_path_b.PROP: raw + struct.pack('<QQII', self.early_seq, 0, 17, 0),
+                                           'nvram-proxy-data': proxy(self.early)}]))
+        if command == q.OPTIONS:
+            return self.out('+-o options  <class IODTNVRAM, id 0x42>')
+        if command == q.CONTROLLER:
+            if self.pending:
+                self.pending = False
+                self.seq += 1
+                if self.fault != 'unrelated_commit':
+                    self.saved = self.memory
+            receipt = struct.pack('<Q', self.seq) + (self.saved or '').encode()
+            return self.out(plistlib.dumps([{q.RECEIPT: receipt, 'PianoNvramCommittedSequence': self.seq,
+                                            'PianoNvramLifetimeCharges': (self.seq - 2) * 4, 'PianoNvramBootAttempts': 1,
+                                            'PianoNvramStatus': 0}]))
+        if command == f'{q.NVRAM} {q.KEY}':
+            if self.memory is None:
+                return self.out(b'', 1, b"nvram: Error getting variable - '" + KEY + b"': (iokit/common) data was not found")
+            return self.out(f'{q.KEY}\t{self.memory}\n')
+        if command.startswith(f'{q.NVRAM} {q.KEY}='):
+            self.memory = command.split('=', 1)[1]
+            return self.out()
+        if command == f'{q.NVRAM} -s':
+            self.pending = True
+            return self.out()
+        if command == f'{q.NVRAM} -d {q.KEY}':
+            self.memory = None
+            return self.out()
+        if command == '/sbin/shutdown -r now':
+            if self.fault != 'same_session':
+                self.boot = BOOT2
+                self.memory = self.saved
+                self.early = self.saved if self.fault != 'volatile_impostor' else None
+                self.early_seq = self.seq
+            return self.out(code=255)
+        raise AssertionError(f'unexpected fixture command {command}')
+
+    @staticmethod
+    def out(content=b'', code=0, stderr=b''):
+        return subprocess.CompletedProcess([], code, content.encode() if isinstance(content, str) else content, stderr)
+
+
+class RuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='qualify-nvram-runtime-')
+        self.addCleanup(self.tmp.cleanup)
+        self.work = Path(self.tmp.name)
+        self.binding = q.nvram_path_b.MAGIC + b'x' * 88
+        self.a = SimpleNamespace(boot_timeout=0.005, commit_timeout=0.005, poll=0.001)
+        self.ev = q.Evidence(self.work / 'evidence')
+
+    def run_fake(self, fault=None):
+        self.fake = FakeBoot(self.binding, fault)
+        with contextlib.redirect_stdout(io.StringIO()):
+            q.qualify(self.a, self.ev, self.fake, self.binding)
+
+    def test_exact_nonce_sequence_reboot_and_durable_delete(self):
+        self.run_fake()
+        events = [json.loads(line) for line in self.ev.log.read_text().splitlines()]
+        self.assertTrue(events[-1]['event'].startswith('PASS'))
+        self.assertEqual((events[-1]['bootsessionuuid_before'], events[-1]['bootsessionuuid_after']), (BOOT1, BOOT2))
+        self.assertEqual(events[-1]['controller']['sequence'], 4)
+        self.assertIsNone(self.fake.saved)
+
+    def test_unrelated_commit_does_not_authorize_shutdown(self):
+        with self.assertRaisesRegex(q.Stop, 'durable NVRAM receipt'):
+            self.run_fake('unrelated_commit')
+        self.assertFalse(any('shutdown -r' in command for command in self.fake.commands))
+
+    def test_reconnect_to_same_session_does_not_delete(self):
+        with self.assertRaisesRegex(q.Stop, 'different kern.bootsessionuuid'):
+            self.run_fake('same_session')
+        self.assertFalse(any(f'{q.NVRAM} -d {q.KEY}' in command for command in self.fake.commands))
+
+    def test_runtime_key_alone_does_not_prove_early_restore(self):
+        with self.assertRaisesRegex(q.Stop, 'did not restore the exact nonce'):
+            self.run_fake('volatile_impostor')
+        self.assertFalse(any(f'{q.NVRAM} -d {q.KEY}' in command for command in self.fake.commands))
+
+    def test_foreign_binding_refuses_before_mutation(self):
+        with self.assertRaisesRegex(q.Stop, 'another Data store'):
+            self.run_fake('foreign')
+        self.assertFalse(any(f'{q.KEY}=' in command for command in self.fake.commands))
+
+    def test_mkdir_lock_exclusion_release_and_failure_retention(self):
+        with q.unit_lock('pad2', self.work) as owner:
+            self.assertTrue(owner.is_file())
+            with self.assertRaisesRegex(q.Stop, 'is held'), q.unit_lock('pad2', self.work):
+                self.fail('second lock acquired')
+            with q.unit_lock('pad1', self.work):
+                pass
+        self.assertFalse(owner.parent.exists())
+        with self.assertRaises(q.Stop), q.unit_lock('pad2', self.work) as owner:
+            owner.with_name('in-progress').write_text('fixture')
+            raise q.Stop('simulated interruption after a write')
+        self.assertTrue(owner.parent.is_dir())
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
