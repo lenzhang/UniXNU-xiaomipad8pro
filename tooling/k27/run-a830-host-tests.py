@@ -156,19 +156,33 @@ int main()
 """
 
 
-def macos_lists(root, out, name='macos_lists', text=MACOS_LISTS):
-    """A check of NativeAdrenoPublish.h's macOS parts (the client lists; the event lines with board/PianoA830Rows.h), built with
-    -DADRENO830_MACOS over the runner's host doubles."""
+def publish_test(root, out, name, text):
+    """Compile the publish code under test over the runner's host doubles."""
     source, binary = out / f'{name}.cpp', out / name
     source.write_text(text)
     command = ['xcrun', 'clang++', '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-DADRENO830_MACOS',
                '-DADRENO830_HOST_TEST', '-I', str(out / 'macos/host-include'), '-I', str(root / 'tests'), '-I', str(root),
+               '-I', str(PACKAGE / 'kits/ArmSmmu4K'), '-I', str(PACKAGE / 'kits/AdrenoPM4'),
                '-I', str(PACKAGE / 'board'), str(source), '-o', str(binary)]
     built = subprocess.run(command, capture_output=True, text=True)
     if built.returncode:
         return False, built.stderr[-2000:]
-    ran = subprocess.run([str(binary)], capture_output=True, text=True)
-    return ran.returncode == 0, ran.stdout.strip()
+    try:
+        ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        return False, 'timed out'
+    return ran.returncode == 0, (ran.stdout + ran.stderr).strip()
+
+
+def submit_close_test(root, out):
+    source = (root / 'NativeAdrenoPublish.cpp').read_text()
+    methods = []
+    for name in ('clientClose', 'submit'):
+        start = source.index(f'IOReturn AGXDeviceUserClient::{name}(')
+        end = source.index('\n}\n', start) + 3
+        methods.append(source[start:end])
+    (out / 'submit_close_methods.inc').write_text('\n'.join(methods))
+    return publish_test(root, out, 'submit_close', (root / 'tests/test_submit_close.cpp').read_text())
 
 
 def board_tests(out):
@@ -273,11 +287,14 @@ def main():
               f'{len(real)} failed{": " + ", ".join(real) if real else ""}')
         bad += len(real)
         if macos and not args.names:
-            ok, text = macos_lists(root, args.out)
+            ok, text = publish_test(root, args.out, 'macos_lists', MACOS_LISTS)
             print(f'macos_lists: {text}')
             bad += 0 if ok else 1
-            ok, text = macos_lists(root, args.out, 'macos_events', MACOS_EVENTS)
+            ok, text = publish_test(root, args.out, 'macos_events', MACOS_EVENTS)
             print(f'macos_events: {text}')
+            bad += 0 if ok else 1
+            ok, text = submit_close_test(root, args.out)
+            print(f'submit_close: {text}')
             bad += 0 if ok else 1
     if not args.names and not board_tests(args.out):
         bad += 1

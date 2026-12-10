@@ -832,8 +832,9 @@ class AGXDeviceUserClient : public IOUserClient {
 #ifdef ADRENO830_MACOS
     bool displayProducer_=false;  /* under g.lock once mounted */
 #endif
-    CoreBox *box_=nullptr;   /* own core and counters; deleted in free(), so a call that raced the close sees live_ false, never freed memory */
+    CoreBox *box_=nullptr;   /* own core and counters; deleted in free() or handed off to the orphan slot by closeCore() */
     IOLock *lock_=nullptr;   /* this connection's own lock (M10): the core, its views and live_ */
+    unsigned active_submits_=0;   /* admitted Submit wrappers, including retries outside lock_ */
     unsigned slot_=NativeAdrenoMaxClients;
     char name_[20]{};
     uint64_t opened_us_=0;   /* when mount() succeeded: a connection that lived NativeAdrenoHealthyUs ends its name's open streak */
@@ -1430,6 +1431,7 @@ IOReturn AGXDeviceUserClient::clientClose()
         }
 #endif
         while(closing_views_)IOLockSleep(lock_,&closing_views_,THREAD_UNINT);
+        while(active_submits_)IOLockSleep(lock_,&active_submits_,THREAD_UNINT);
         IOLockUnlock(lock_);
     }
     dropViews();
@@ -1799,15 +1801,22 @@ IOReturn AGXDeviceUserClient::waitFence(const void *input,size_t input_size,void
 IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,
     NativeAdrenoSubmitRefusal *refusal)
 {
+    if(!lock_)return kIOReturnNotReady;
 #ifndef ADRENO830_MACOS
     (void)refusal;
 #endif
     static uint32_t sampled;
     const bool sample=!(__atomic_fetch_add(&sampled,1,__ATOMIC_RELAXED)&255);
     const uint64_t t0=sample?nowUs():0;
-    /* The whole Submit, the ring-space retries of a full ring included, is one submission in progress: the core's frees take no
-     * snapshot meanwhile (NativeAdrenoUserClient::submitting_), since this connection's lock is dropped between two tries. */
+    IOLockLock(lock_);
+    if(!live_ || closing() || !box_) {
+        IOLockUnlock(lock_);
+        return closing()?NativeAdrenoReturnAborted:kIOReturnNotReady;
+    }
+    /* Pin the core through ring-space retries with lock_ dropped. The core's frees take no retirement snapshot in that window. */
+    ++active_submits_;
     box_->core.submitBegin();
+    IOLockUnlock(lock_);
     const IOReturn status=NativeAdrenoSubmitWithRetry(
         [&](uint32_t *retry_fence)->IOReturn {
 #ifdef ADRENO830_MACOS
@@ -1815,7 +1824,6 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
 #endif
             if(lost())return NativeAdrenoReturnNotResponding;
             if(closing())return NativeAdrenoReturnAborted;
-            if(!lock_)return kIOReturnNotReady;
             if(recovering()) {*retry_fence=0;return NativeAdrenoSubmitRetry;}
             /* M13 (ARCHITECTURE 4.17): a submission holds the GPU awake; under P1/P2 acquire() wakes it from slumber, under
              * the default P0 it is two atomics. A transition or a recovery in progress is waited out like a full ring. */
@@ -1827,12 +1835,12 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
                 return NativeAdrenoSubmitRetry;
             }
             lockMetered(lock_,Adreno830WaitConnection);
-            IOReturn result=live_ && !closing()?box_->core.dispatch(method,input,input_size,output,output_size,&g.clock):
-                kIOReturnNotReady;
+            const bool closed=closing();
+            IOReturn result=closed?NativeAdrenoReturnAborted:box_->core.dispatch(method,input,input_size,output,output_size,&g.clock);
             if(result==NativeAdrenoSubmitRetry)*retry_fence=box_->core.retryFence();
 #ifdef ADRENO830_MACOS
             /* Call-owned, under the lock: another thread's Submit on this connection replaces the core's record. */
-            if(refusal)*refusal=result && live_ && !closing()?box_->core.lastSubmitRefusal():NativeAdrenoSubmitRefusal{};
+            if(refusal)*refusal=result && !closed?box_->core.lastSubmitRefusal():NativeAdrenoSubmitRefusal{};
 #endif
             IOLockUnlock(lock_);
             if(power)power->release();
@@ -1856,7 +1864,10 @@ IOReturn AGXDeviceUserClient::submit(uint32_t method,const void *input,size_t in
                 IOSleep(1);
         },
         []{return nowUs();});
+    IOLockLock(lock_);
     box_->core.submitEnd();
+    if(!--active_submits_ && closing())IOLockWakeup(lock_,&active_submits_,false);
+    IOLockUnlock(lock_);
     if(status==kIOReturnSuccess) {
         adreno830_status_add64(&adreno830_status.submits,1);
         adreno830_dcvs_submit();
