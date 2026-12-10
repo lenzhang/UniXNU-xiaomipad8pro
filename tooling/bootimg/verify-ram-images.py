@@ -360,13 +360,15 @@ def main(argv=None):
     p.add_argument('--fd', type=Path)
     p.add_argument('--dtb', type=Path)
     p.add_argument('--root-record', type=Path, help='root.json for the exact windowed OS and SystemOS volume UUIDs')
+    p.add_argument('--desktop-stage', type=Path, metavar='DIR',
+                   help='verify the desktop staging sidecar for the packed seed in the macOS image')
     p.add_argument('--avbtool', type=Path)
     p.add_argument('--pubkey', type=Path)
     a = p.parse_intermixed_args(argv)
     failures.clear()
     try:
         verify(a)
-    except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, KeyError, struct.error, subprocess.SubprocessError) as exc:
         check(False, str(exc))
     print(f'\n{"PASS" if not failures else "FAIL"}: {len(failures)} failure(s)')
     return 1 if failures else 0
@@ -417,6 +419,19 @@ def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash, expected
         for name, key in PAYLOADS.items():
             digest = required_hash(info, key)
             check(files.get(name, (0, None))[1] == digest, f'{name} is the input the build recorded')
+        if a.desktop_stage:
+            spec = importlib.util.spec_from_file_location('piano_persist_common', ROOT / 'tooling/persist/common.py')
+            common = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(common)
+            seed_name = 'EFI/UniXNU/Payloads/scratch-data.img'
+            trust_name = 'EFI/UniXNU/Payloads/kernel.macho.trustcache'
+            if seed_name not in files or trust_name not in files:
+                raise ValueError(f'{path.name}: desktop stage needs the packed seed and its trust cache')
+            receipt = common.desktop_seed_stage(a.desktop_stage / 'scratch-data.img', files[seed_name][1])
+            if receipt is None:
+                raise ValueError(f'{a.desktop_stage}: no receipt for a verified desktop seed')
+            common.carry_desktop_stage(receipt, a.desktop_stage, fat_file(ramdisk, trust_name), a.desktop_stage)
+            check(True, 'the packaged desktop bundles verify against the image trust cache')
         if all(name in files for name in (kc_name, adt_name)):
             raw_adt = fat_file(ramdisk, adt_name)
             check_firmware(ramdisk, files, info, raw_adt)

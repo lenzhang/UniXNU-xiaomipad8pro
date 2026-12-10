@@ -134,6 +134,7 @@ for s; do
         [ -f out/ram/build-A-bundled.json ] || die "no out/ram/build-A-bundled.json"
         image_args=(out/ram/build-A-bundled.json)
         if [ "$P" != "$D/tooling/repro/pins.json" ]; then image_args+=(--root-record "$R/root.json"); fi
+        if [ "${PIANO_DESKTOP_USERLAND:-1}" = 1 ]; then image_args+=(--desktop-stage out/k27/desktop-userland); fi
         "${PY[@]}" tooling/bootimg/verify-ram-images.py "${image_args[@]}"
       else
         image_env=(K273_ROOT=k273)
