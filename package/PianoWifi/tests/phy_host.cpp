@@ -122,14 +122,10 @@ int main()
           wmm[6] == 0 && wmm[7] == 1);
     // too small a buffer: refused, not cut
     CHECK(dot11BuildAssocRequest(f, len - 1, r) == 0);
-    // 20261201-wifi-160 (root cause, analysis §4): the VHT capability carries kOwnVhtCap's supported-channel-width set 1
-    // ("160 MHz and 80+80", reference ieee80211-vht.h:170) in every VHT association, whatever the join chose — the old
-    // wifi-gap bit set value 1, which the access point reads as 80 MHz only, and never set it for this 80 MHz join.
-    CHECK(((vht[2] >> 2) & 3) == 1);                        // the supported-channel-width set (bits 2:3) = 1
+    // Width set 0 includes 80 MHz. Only the 160 MHz station adds width set 1.
+    CHECK(((vht[2] >> 2) & 3) == 0);
     CHECK((vht[2] | vht[3] << 8) == uint16_t(kOwnVhtCap & 0xffff));
     CHECK((vht[4] | vht[5] << 8) == uint16_t(kOwnVhtCap >> 16));
-    // the same frame with a switch-off (80 MHz) join choice: the bytes are identical (the element left the join's wish)
-    CHECK(dot11BuildAssocRequest(f, sizeof f, r) == len && std::memcmp(vht, f + legacyLen + 2 + kDot11HtCapBytes, 2 + kDot11VhtCapBytes) == 0);
   }
   // ---- the peer's association and the started channel, read back
   {

@@ -771,6 +771,7 @@ inline bool postAssoc(Sta &s)
   // P1 review: a 5 GHz HE station is still a VHT one (the standard's backwards compatibility, and the reference carries
   // its VHT capability beside the HE one) — the VHT element rides an HE choice on the band that has VHT.
   r.vht = s.phy.kind == kPhyVht || (s.phy.he && s.choice.band5);
+  r.vht160 = s.phy.bw160;
   r.wmm = s.phy.qos;
   // wifi6-he: the HE capability element rides only an HE choice (the switch on, the chip's words in, the network's HE in).
   r.he = s.phy.he;
@@ -780,8 +781,6 @@ inline bool postAssoc(Sta &s)
   r.heAdvPpe = s.phy.heAdvPpe;
   r.heAdvPpeBytes = s.phy.heAdvPpeBytes;
   r.heAdvMcsBytes = s.phy.heAdvMcsBytes;
-  // 20261201-wifi-160: no vht160 bit here — the VHT capability element carries kOwnVhtCap's width set 2 unconditionally,
-  // so the join's choice no longer feeds the element (the old r.vht160 was dead once the OR in WifiDot11.h went).
   const uint32_t length = dot11BuildAssocRequest(d.va, d.bytes, r);
   return length && postFrame(s, kStaFrameAssoc, length, kDot11AssocRequest);
 }

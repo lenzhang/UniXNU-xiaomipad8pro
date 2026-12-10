@@ -70,13 +70,13 @@ static RegDomain cnRules()
 
 int main()
 {
-  // ---- the VHT capability element: width set 1 (contiguous 160 MHz) in every VHT association (root cause, analysis §4)
+  // The VHT request advertises 80 MHz at width set 0, adding contiguous 160 MHz with width set 1.
   {
     const uint32_t width = (kOwnVhtCap >> kDot11VhtCapWidthShift) & 3;
-    CHECK(width == 1);   // VHT 160 MHz without 80+80
+    CHECK(width == 0);
     CHECK((kOwnVhtCap & kDot11VhtCapSgi80) != 0);   // the 80 MHz short guard interval stands with 80 MHz advertised
     // the constant kOwnVhtCap, read as the element carries it: low half then high half
-    CHECK((kOwnVhtCap & 0xffff) == 0x0134 && (kOwnVhtCap >> 16) == 0x0180);
+    CHECK((kOwnVhtCap & 0xffff) == 0x0130 && (kOwnVhtCap >> 16) == 0x0180);
 
     ScanEntry ap = wideAp();
     ap.capability = 0x0111;   // ESS, privacy, spectrum management
@@ -106,14 +106,14 @@ int main()
     CHECK(at != nullptr);
     if (at) {
       const uint8_t *body = at + 2;
-      CHECK(((body[0] >> 2) & 3) == 1);   // bits 2:3: the supported-channel-width set, value 1
+      CHECK(((body[0] >> 2) & 3) == 0);
       CHECK((body[0] | body[1] << 8) == uint16_t(kOwnVhtCap & 0xffff));
       CHECK((body[2] | body[3] << 8) == uint16_t(kOwnVhtCap >> 16));
     }
-    // A/B: the same frame built again (the join's wish, whichever width the switch chose, is no longer in it) — identical bytes
     uint8_t f2[512] = {};
+    r.vht160 = true;
     const uint32_t len2 = dot11BuildAssocRequest(f2, sizeof f2, r);
-    CHECK(len2 == len && std::memcmp(f, f2, len) == 0);
+    CHECK(len2 == len && at && (f2[at - f + 2] ^ f[at - f + 2]) == kDot11VhtCapWidth160);
   }
   // ---- the peer's 160 MHz flag: the firmware's own, not the 80 MHz one re-used (rank 3)
   {
@@ -196,6 +196,7 @@ int main()
     CHECK(he160.heAdvPhy[0] == (kDot11HeWidth4080In5G | kDot11HeWidth160In5G));
     CHECK(he160.heAdvMcsBytes == 8 && phydetail::get16(he160.heAdvMcs + 4) == 0xfffe);
     CHECK(he160.heMcsCount == 2 && he160.nss160 == 1);
+    CHECK((he160.peerFlags & kWmiPeerFlag40) && (he160.rateCaps & kWmiRcCw40));
     CHECK(he160.heMcsRx[1] == 0xfffe && he160.heMcsTx[1] == 0xfffc);
     CHECK((he160.peerFlags & kWmiPeerFlag160) && !(he160.peerFlags & kWmiPeerFlag80));
 
@@ -211,9 +212,20 @@ int main()
     ScanEntry empty160 = wide;
     wr16(empty160.heCap + kDot11HeCapMinBytes + 2, 0xffff);
     const PhyChoice noTxMap = phyChoose(empty160, kPhyVht, 2, true, 5180, PhyWish160{true, &reg}, heWish);
-    CHECK(noTxMap.bw80 && !noTxMap.bw160 && noTxMap.heMcsCount == 1);
+    CHECK(noTxMap.bw80 && !noTxMap.bw160 && noTxMap.heMcsCount == 1 && noTxMap.heAdvMcsBytes == 4);
+    CHECK(noTxMap.heAdvPhy[0] == kDot11HeWidth4080In5G);
+    CHECK(!(noTxMap.heAdvPhy[5] & kDot11HePhyCap5SndDimAbove80Mask));
+    CHECK(!(noTxMap.heAdvPhy[7] & kDot11HePhyCap7StbcAbove80Mask));
+    CHECK(!(noTxMap.heAdvPhy[8] & kDot11HePhyCap8PpduIn160Mask));
     CHECK((noTxMap.peerFlags & kWmiPeerFlag80) && !(noTxMap.peerFlags & kWmiPeerFlag160));
     CHECK((noTxMap.heCapPhy[0] & kDot11HeWidth160In5G) == 0);
+
+    RegDomain primaryOnly = reg;
+    primaryOnly.rule[1].endKhz = 5190;
+    const PhyChoice narrow = phyChoose(wide, kPhyVht, 2, true, 5180, PhyWish160{true, &primaryOnly},
+                                       HeWish{true, false, true, &own, &primaryOnly});
+    CHECK(narrow.phyMode == kWmiModeHe20 && !narrow.bw40 && !narrow.bw80 && !narrow.bw160);
+    CHECK(!(narrow.peerFlags & (kWmiPeerFlag40 | kWmiPeerFlag80 | kWmiPeerFlag160)));
     ScanEntry noName = wide;
     noName.heCap[6] = uint8_t(kDot11HeWidth40In2G | kDot11HeWidth4080In5G);   // the network names no 160
     const PhyChoice refused = phyChoose(noName, kPhyVht, 2, true, 5180, PhyWish160{}, HeWish{true, false, true, &own, &reg});

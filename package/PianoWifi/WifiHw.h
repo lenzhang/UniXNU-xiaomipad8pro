@@ -926,7 +926,8 @@ constexpr uint8_t kDot11HeWidth40In2G = 0x02, kDot11HeWidth4080In5G = 0x04, kDot
 constexpr uint8_t kDot11HeMcsSupport0_7 = 0, kDot11HeMcsSupport0_11 = 2, kDot11HeMcsNotSupported = 3;
 constexpr uint8_t kDot11HePpeNssMask = 0x07, kDot11HePpeRuMask = 0x78, kDot11HePpeRuShift = 3;
 constexpr uint8_t kDot11HeMacCap0TwtReq = 0x02, kDot11HeMacCap0TwtRes = 0x04;   // ieee80211-he.h 196-197
-constexpr uint8_t kDot11HePhyCap5SndDimMask = 0x07, kDot11HePhyCap6PpePresent = 0x80;   // 372, 394
+constexpr uint8_t kDot11HePhyCap5SndDimMask = 0x07, kDot11HePhyCap5SndDimAbove80Mask = 0x38;
+constexpr uint8_t kDot11HePhyCap6PpePresent = 0x80, kDot11HePhyCap7StbcAbove80Mask = 0xc0, kDot11HePhyCap8PpduIn160Mask = 0x0c;
 constexpr uint16_t kDot11HtCapLdpc = 0x0001, kDot11HtCap40 = 0x0002, kDot11HtCapSmPsMask = 0x000c, kDot11HtCapSmPsDisabled = 0x000c,
                    kDot11HtCapSmPsStatic = 0x0000, kDot11HtCapSmPsDynamic = 0x0004, kDot11HtCapSgi20 = 0x0020,
                    kDot11HtCapSgi40 = 0x0040, kDot11HtCapTxStbc = 0x0080, kDot11HtCapRxStbcMask = 0x0300;

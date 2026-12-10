@@ -118,10 +118,8 @@ struct AssocRequest {
   // the spectrum-management pair (5 GHz, when the network sets capability bit 8): our power range and the channels we have
   int8_t minPowerDbm = 0, maxPowerDbm = 20;
   uint8_t firstChannel = 36, channelCount = 0;
-  // boot 10r: this station's HT and VHT capability elements and WMM's information element (what WifiHtVht.h chose). The VHT
-  // capability's supported-channel-width set comes from kOwnVhtCap alone (20261201-wifi-160): the join-dependent vht160 bit
-  // is gone — the element says what the chip can do (160 and 80+80 MHz), not what this join chose.
-  bool ht = false, vht = false, wmm = false;
+  // Station capabilities limited to the bandwidth available for this association.
+  bool ht = false, vht = false, wmm = false, vht160 = false;
   // wifi6-he (opt-in): `he` adds the HE Capabilities element (255's extension 35) after the VHT one, from WifiHtVht.h's
   // masked advertising words (heAdvMac/Phy/Mcs/Ppe of the choice). Nothing here without it.
   bool he = false;
@@ -236,8 +234,9 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = kDot11ElementVhtCap;
     f[at++] = kDot11VhtCapBytes;
     uint8_t *body = f + at;
-    put16(body, uint16_t(kOwnVhtCap & 0xffff));
-    put16(body + 2, uint16_t(kOwnVhtCap >> 16));
+    const uint32_t cap = kOwnVhtCap | (r.vht160 ? kDot11VhtCapWidth160 : 0u);
+    put16(body, uint16_t(cap));
+    put16(body + 2, uint16_t(cap >> 16));
     put16(body + 4, kOwnVhtMcsMap);      // receive MCS map, the highest rate left to the map
     put16(body + 6, 0);
     put16(body + 8, kOwnVhtMcsMap);      // transmit

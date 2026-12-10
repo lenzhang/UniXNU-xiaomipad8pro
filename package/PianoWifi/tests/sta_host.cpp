@@ -1594,10 +1594,10 @@ static void testWifiGap()
     CHECK(m.run() == kStaDone && m.startFreq == 5200);
     CHECK(m.startMode == kWmiModeVht80 && m.startCenterFreq == 5210 && !(m.startInfo & kWmiChanInfoPassive));
     CHECK(m.peerAssocMode == kWmiModeVht80);
-    // Station capability and the operating bandwidth are independent.
+    // The VHT element keeps 80 MHz available while the 160 MHz bit is off.
     uint32_t at = 0;
     while (at + 1 < m.assocFrame.size() && m.assocFrame[at] != kDot11ElementVhtCap) ++at;
-    CHECK(m.assocFrame[at] == kDot11ElementVhtCap && ((m.assocFrame[at + 2] >> 2) & 3) == 1);
+    CHECK(m.assocFrame[at] == kDot11ElementVhtCap && ((m.assocFrame[at + 2] >> 2) & 3) == 0);
   }
 }
 
