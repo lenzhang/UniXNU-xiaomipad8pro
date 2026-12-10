@@ -10,7 +10,10 @@
 // (first-fit, alignment, coalescing, holds, exhaustion, high water), and the reverse file service against a
 // memory backend (fopen/fread/fseek/fgets/getenv/stat/fexists through every error path, remotectl's answers,
 // apps_mem's map64, the next2 framing, the unpack's bounds), and — S4 — the user client's invoke-return ABI
-// (pf_uc_invoke_result: small positives are transport errnos, the DSP's retval passes through as data).
+// (pf_uc_invoke_result: small positives are transport errnos, the DSP's retval passes through as data), and — the installed
+// system, where dsp_a is no FAT volume and the staged copy of its files arrives after the driver started — the shell's
+// sources and its lazy retry (the "not there yet" answers, the staged copy's rule, the bring-up's bounded wait with the open's
+// own answer as its verdict, and the park that lets one client's open ask for one more run of stages 4..8).
 #include "../PianoFastrpcPlan.h"
 #include "../PianoFastrpcUser.h"
 #include "../PianoFastrpcWire.h"
@@ -18,6 +21,7 @@
 #include "../PianoFastrpcFiles.h"
 #include "SmmuStream.h"
 #include <map>
+#include <vector>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -906,6 +910,130 @@ static void dma_pool()
     const uint8_t zeros[sizeof input] = {};
     CHECK(!memcmp(dma + 1, zeros, sizeof zeros));
 }
+// ---- the shell's sources and its lazy retry (the installed system: no FAT dsp_a, the staged copy arrives later) ----
+// A scripted shell: each open answers the next entry of the script (the last one repeats), its calls and the pauses are
+// counted, and a loop that lost its bound answers EPERM at the 1000th open: the count fails, the test never hangs.
+struct ScriptedShell {
+    std::vector<int> answers;
+    unsigned opens = 0, pauses = 0, stopAfter = UINT_MAX;
+};
+static int scriptedOpen(void *ctx) {
+    ScriptedShell &s = *static_cast<ScriptedShell *>(ctx);
+    if (s.opens >= 1000) return EPERM;
+    const int answer = s.opens < s.answers.size() ? s.answers[s.opens] : s.answers.back();
+    ++s.opens;
+    return answer;
+}
+static void scriptedPause(void *ctx) {++static_cast<ScriptedShell *>(ctx)->pauses;}
+static int scriptedStop(void *ctx) {
+    const ScriptedShell &s = *static_cast<ScriptedShell *>(ctx);
+    return s.pauses >= s.stopAfter;
+}
+
+static void shell_sources(void)
+{
+    // The answers that mean "not there yet" are Darwin's ENOENT and ENXIO; every other answer is final.
+    CHECK_EQ(PF_SHELL_ENOENT, ENOENT);
+    CHECK_EQ(PF_SHELL_ENXIO, ENXIO);
+    CHECK(pf_shell_retryable(ENOENT));
+    CHECK(pf_shell_retryable(ENXIO));
+    CHECK(!pf_shell_retryable(0));
+    CHECK(!pf_shell_retryable(EIO));
+    CHECK(!pf_shell_retryable(EACCES));
+    CHECK(!pf_shell_retryable(EFBIG));
+    CHECK(!pf_shell_retryable(ENAMETOOLONG));
+    CHECK(!pf_shell_retryable(-60));
+
+    // The staged copy answers only a missing file of another library directory.
+    CHECK(!strcmp(PF_LIBDIR_DEFAULT, "/usr/lib/npu-dsp"));
+    CHECK(!strcmp(PF_LIBDIR_STAGED, "/private/var/piano/npu-dsp"));
+    CHECK_EQ(pf_libdir_fallback(ENOENT, PF_LIBDIR_DEFAULT), 1);
+    CHECK_EQ(pf_libdir_fallback(ENOENT, "/usr/local/share/npu"), 1);   // piano-fastrpc-libdir names its own
+    CHECK_EQ(pf_libdir_fallback(ENOENT, PF_LIBDIR_STAGED), 0);        // the library directory is the staged copy: not twice
+    CHECK_EQ(pf_libdir_fallback(ENXIO, PF_LIBDIR_DEFAULT), 0);        // only a missing file is looked up again
+    CHECK_EQ(pf_libdir_fallback(EIO, PF_LIBDIR_DEFAULT), 0);
+    CHECK_EQ(pf_libdir_fallback(EACCES, PF_LIBDIR_DEFAULT), 0);
+    CHECK_EQ(pf_libdir_fallback(ENAMETOOLONG, PF_LIBDIR_DEFAULT), 0);
+    CHECK_EQ(pf_libdir_fallback(0, PF_LIBDIR_DEFAULT), 0);
+    CHECK_EQ(pf_libdir_fallback(ENOENT, nullptr), 0);
+
+    // The waits: the bring-up's PF_SHELL_WAITS seconds; a retry a client's open released waits for nothing.
+    CHECK_EQ(PF_SHELL_WAITS, 30);
+    CHECK_EQ(pf_shell_wait(0), PF_SHELL_WAITS);
+    CHECK_EQ(pf_shell_wait(1), 0);
+    CHECK_EQ(pf_shell_wait(1000), 0);
+
+    // The open loop: the bring-up's budget spent is the open's own answer (what the code said before any retry
+    // existed), after exactly PF_SHELL_WAITS pauses and PF_SHELL_WAITS + 1 opens. (CHECK_S evaluates its first
+    // argument twice when it fails: every call goes through ANSWER, never through the macro.)
+    ScriptedShell s = {{ENOENT}};
+    unsigned opens = 0;
+    int answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
+    CHECK_S(answer, ENOENT);
+    CHECK_EQ(s.opens, PF_SHELL_WAITS + 1);
+    CHECK_EQ(s.pauses, PF_SHELL_WAITS);
+    CHECK_EQ(opens, PF_SHELL_WAITS + 1);
+    // ENXIO is waited for the same way; the shell arriving on the third open ends the loop there
+    s = {{ENOENT, ENXIO, 0}};
+    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
+    CHECK_S(answer, 0);
+    CHECK_EQ(s.opens, 3);
+    CHECK_EQ(s.pauses, 2);
+    CHECK_EQ(opens, 3);
+    // a final answer on the fifth open is final at once: no sixth open, the budget is not spent
+    s = {{ENOENT, ENOENT, ENOENT, ENOENT, EIO}};
+    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
+    CHECK_S(answer, EIO);
+    CHECK_EQ(s.opens, 5);
+    CHECK_EQ(s.pauses, 4);
+    CHECK_EQ(opens, 5);
+    s = {{EACCES}};
+    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
+    CHECK_S(answer, EACCES);
+    CHECK_EQ(s.opens, 1);
+    CHECK_EQ(s.pauses, 0);
+    // a stop ends the wait: the answer is the open's, with fewer opens
+    s = {{ENOENT}};
+    s.stopAfter = 2;
+    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(0), &opens);
+    CHECK_S(answer, ENOENT);
+    CHECK_EQ(s.opens, 3);
+    CHECK_EQ(s.pauses, 2);
+    // the retry an open released: exactly one open, no pause; its spent verdict is that open's answer again
+    s = {{ENOENT}};
+    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(1), &opens);
+    CHECK_S(answer, ENOENT);
+    CHECK_EQ(s.opens, 1);
+    CHECK_EQ(s.pauses, 0);
+    s = {{0}};
+    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, pf_shell_wait(1), &opens);
+    CHECK_S(answer, 0);
+    CHECK_EQ(s.opens, 1);
+    CHECK_EQ(s.pauses, 0);
+    // no count asked for
+    s = {{ENOENT}};
+    answer = pf_shell_open_loop(scriptedOpen, scriptedPause, scriptedStop, &s, 0, nullptr);
+    CHECK_S(answer, ENOENT);
+    CHECK_EQ(s.opens, 1);
+
+    // The park: one request per park. None while the worker brings up, serves or has failed for good; none for a second
+    // open while the first one's retry is asked for or running (it waits for the same one); a retry that is again "not
+    // there yet" parks again, and the next open is admitted.
+    int32_t park = PF_PARK_NONE;
+    CHECK_EQ(pf_park_request(&park), 0);
+    CHECK_EQ(park, PF_PARK_NONE);
+    park = PF_PARK_PARKED;
+    CHECK_EQ(pf_park_request(&park), 1);
+    CHECK_EQ(park, PF_PARK_RETRY);
+    CHECK_EQ(pf_park_request(&park), 0);
+    CHECK_EQ(park, PF_PARK_RETRY);
+    park = PF_PARK_PARKED;
+    CHECK_EQ(pf_park_request(&park), 1);
+    CHECK_EQ(park, PF_PARK_RETRY);
+    park = PF_PARK_NONE;            // serving, or failed for good at a later stage
+    CHECK_EQ(pf_park_request(&park), 0);
+    CHECK_EQ(park, PF_PARK_NONE);
+}
 
 int main()
 {
@@ -919,6 +1047,7 @@ int main()
     dma_pool();
     serve();
     uc_result();
+    shell_sources();
     printf("PianoFastrpc host tests: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

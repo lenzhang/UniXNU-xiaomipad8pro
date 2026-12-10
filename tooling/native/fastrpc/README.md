@@ -33,8 +33,10 @@ the fake and the CLI answers "driver is absent" (exit 2).
 ## On the tablet (the RAM image)
 
 1. Put the DSP-side `libcalculator.so` into the kernel's libdir (`piano-fastrpc-libdir=`, default
-   `/usr/lib/npu-dsp`) — fetched at run time from qualcomm/fastrpc's `test/linux/` (a Hexagon binary,
-   never committed here).
+   `/usr/lib/npu-dsp`), or into `/private/var/piano/npu-dsp`, the directory the driver tries when
+   the libdir answers `ENOENT` (`tooling/userland/stage.py` fills it with the shell and the libc++
+   pair; `docs/userland.md` section 3). It is fetched at run time from qualcomm/fastrpc's
+   `test/linux/` (a Hexagon binary, never committed here).
 2. Ship `libcdsprpc.dylib` + `piano-fastrpc-hello` in the image's tooling layer; run with the dylib's
    directory on `DYLD_LIBRARY_PATH` (or install both into a rpath'd location).
 3. Boot with `piano-cdsp=1 piano-fastrpc=1` (S2+S3's boot; the PD must be at stage 8/serving first).

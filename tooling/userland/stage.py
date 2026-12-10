@@ -129,6 +129,15 @@ HAL_BUNDLE_FILE = re.compile(r'/Library/Audio/Plug-Ins/HAL/[A-Za-z0-9_-]+\.drive
 BT_ROOT = '/private/var/piano/bluetooth-path1'
 BT_DATA = frozenset(f'{BT_ROOT}/{name}' for name in ('bin/bluetoothd', 'bin/BlueTool',
                     'bin/PianoBluetooth.runtime', 'lib/QcaBTType0.dylib', 'runtime.sha256'))
+# The device's own CDSP files PianoFastrpc opens (package/PianoFastrpc/PianoFastrpcPlan.h, PF_LIBDIR_STAGED: the unsigned PD's
+# shell and the libc++ pair, the driver's second library directory when piano-fastrpc-libdir's has none). Only the owner's
+# local copy of the stock dsp_a set may use these Data destinations (add_npu_runtime): the bytes are never in this checkout,
+# including its ignored out/.
+NPU_ROOT = '/private/var/piano/npu-dsp'
+NPU_UNIT = 'piano-npu-dsp'
+NPU_FILES = ('fastrpc_shell_unsigned_3', 'libc++.so.1', 'libc++abi.so.1')
+NPU_DATA = frozenset(f'{NPU_ROOT}/{name}' for name in NPU_FILES)
+NPU_SOURCE = Path('xiaomipad-8pro-mainline/firmware/npu')   # the Ubuntu port's clone: source.json and the stock dsp_a files
 # piano-power-settings' settings UI (docs/policy.md section 13): the legacy preference pane (System Settings hosts it through
 # legacyLoader) and, if 27.3 does not host it, the same view as a small app. Contents/Info.plist, MacOS/<file>, Resources/<file>, and the
 # bundle's _CodeSignature/CodeResources seal.
@@ -322,7 +331,7 @@ def dest_kind(dest):
     return DIRS.get(parent) or ('file' if GPU_BUNDLE_FILE.fullmatch(dest) or HAL_BUNDLE_FILE.fullmatch(dest) or
                                 CAMERA_BUNDLE_FILE.fullmatch(dest) or PREFPANE_FILE.fullmatch(dest) or SETTINGS_APP_FILE.fullmatch(dest) or
                                 REMOTE_APP_FILE.fullmatch(dest) or BUNDLED_AGENT.fullmatch(dest) or
-                                dest in BT_DATA else None)
+                                dest in BT_DATA or dest in NPU_DATA else None)
 
 
 # cc arch for a bundle code that must load in an arm64e host (System Settings' legacy loader) and in an arm64 one: both slices, one
@@ -544,6 +553,98 @@ def add_bluetooth_runtime(plan):
     if problems:
         raise SystemExit('Bluetooth runtime:\n  ' + '\n  '.join(problems))
     plan['units'].append(unit)
+    return plan
+
+
+def npu_runtime_defaults():
+    """Where the Ubuntu port's firmware/npu is looked for when nothing names it: the clone next to this checkout, then the one
+    under $HOME/Downloads/XiaomiPad8Pro-Ubuntu (a worktree's checkout has no such neighbour)."""
+    return (D.parent / NPU_SOURCE, Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu' / NPU_SOURCE)
+
+
+def npu_runtime_root(a):
+    """The directory add_npu_runtime stages from: --npu-runtime [DIR] (alone: the default place), else PIANO_NPU_RUNTIME (off or
+    empty: none), else the first of npu_runtime_defaults() that exists. None when there is none or the step is off."""
+    if getattr(a, 'no_npu_runtime', False):
+        return None
+    requested = getattr(a, 'npu_runtime', None)
+    if requested is None:
+        requested = os.environ.get('PIANO_NPU_RUNTIME')
+    if requested not in (None, 'default'):
+        if requested in ('off', ''):
+            return None
+        try:
+            root = Path(requested).resolve(strict=True)
+        except OSError:
+            raise SystemExit(f'NPU DSP runtime: {requested}: no such directory (--npu-runtime DIR, PIANO_NPU_RUNTIME=DIR)') from None
+        if not root.is_dir():
+            raise SystemExit(f'NPU DSP runtime: {requested}: not a directory')
+        return root
+    found = next((root for root in npu_runtime_defaults() if root.is_dir()), None)
+    if found is None and requested == 'default':
+        raise SystemExit(f'--npu-runtime: no {NPU_SOURCE.as_posix()} next to this checkout and none under $HOME/Downloads/'
+                         'XiaomiPad8Pro-Ubuntu; name the directory')
+    return found.resolve() if found else None
+
+
+def add_npu_runtime(plan, root):
+    """The NPU DSP runtime as one more unit (NPU_UNIT): the device's own CDSP files PianoFastrpc opens, root:wheel 0644 under
+    NPU_ROOT. ROOT is the owner's local copy of the stock dsp_a set, the Ubuntu port's firmware/npu: its source.json names each
+    file with its device path, size and sha256; every row is checked (fastrpc_shell_3, the signed shell, too: it is not
+    staged), and the three files are staged byte for byte. Nothing of it is ever in this checkout. ROOT None: no unit."""
+    if root is None:
+        return plan
+    root = Path(root).resolve()
+    where = f'NPU DSP runtime ({NPU_SOURCE.as_posix()})'
+    if root.is_relative_to(D):
+        raise SystemExit(f'{where}: the directory is inside this checkout; the DSP files are never in git')
+    if NPU_UNIT in {u['name'] for u in plan['units']}:
+        raise SystemExit(f'NPU DSP runtime: unit {NPU_UNIT} twice')
+    try:
+        source = json.loads((root / 'source.json').read_text())
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f'{where}: no readable source.json ({exc})') from None
+    rows = source.get('files') if isinstance(source, dict) else None
+    if not isinstance(source, dict) or source.get('schema') != 1 or not isinstance(rows, list) or not rows:
+        raise SystemExit(f'{where}: source.json is not schema 1 with a files list')
+    problems, digests = [], {}
+    for row in rows:
+        name = row.get('name') if isinstance(row, dict) else None
+        if not isinstance(name, str) or not WORD.fullmatch(name) or name.startswith('.'):
+            problems.append(f'source.json: a file row without a plain name: {name!r}')
+            continue
+        if name in digests:
+            problems.append(f'{name}: listed twice')
+            continue
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            problems.append(f'{name}: not a regular file')
+            continue
+        data = path.read_bytes()
+        if len(data) != row.get('bytes'):
+            problems.append(f'{name}: {len(data)} bytes, source.json says {row.get("bytes")}')
+        if sha(data) != row.get('sha256'):
+            problems.append(f'{name}: sha256 differs from source.json')
+        if row.get('source') != f'dsp_a:/cdsp/{name}':
+            problems.append(f'{name}: source.json names {row.get("source")!r}, not dsp_a:/cdsp/{name}')
+        digests[name] = row.get('sha256')
+    unit = {'name': NPU_UNIT, 'about': "the device's own CDSP files for PianoFastrpc: the unsigned PD's shell and the libc++ pair",
+            'on': True, 'default_on': True, 'planned': False, 'files': []}
+    for name in NPU_FILES:
+        if name not in digests:
+            problems.append(f'{name}: not in source.json (a file PianoFastrpc opens)')
+            continue
+        f = check_file({'source': str(root / name), 'dest': f'{NPU_ROOT}/{name}', 'build': 'copy', 'mode': '0644',
+                        'staged': f'files/{NPU_UNIT}/{name}'}, unit, problems)
+        f['record_from'] = f'{NPU_SOURCE.as_posix()}/{name}'
+        unit['files'].append(f)
+    if problems:
+        raise SystemExit(f'{where}:\n  ' + '\n  '.join(problems))
+    plan['units'].append(unit)
+    plan['npu_runtime'] = {'source': f'{NPU_SOURCE.as_posix()}/source.json', 'stock_build': source.get('stock_build'),
+                           'files': {name: digests[name] for name in NPU_FILES}}
+    print(f'{NPU_UNIT}: {len(unit["files"])} files from {NPU_SOURCE.as_posix()} (stock build {source.get("stock_build")}), every '
+          f'file of source.json checked, staged root:wheel 0644 under {NPU_ROOT}')
     return plan
 
 
@@ -1667,7 +1768,8 @@ def add_trust(trust_bytes, cdhashes, rekey_release=False):
 def files_record(built):
     merged_readers = merged_reader_destinations({f['dest']: data for f, data in built})
     return [{'unit': f['unit'], 'dest': f['dest'], 'kind': f['kind'], 'label': f.get('label', '-'), 'on': f['on'],
-             'owner': f['owner'], 'mode': f['mode'], 'build': f['build'], 'from': rel(f['path']), 'sha256': f['sha256'],
+             'owner': f['owner'], 'mode': f['mode'], 'build': f['build'], 'from': f.get('record_from') or rel(f['path']),
+             'sha256': f['sha256'],
              'cdhash': f['cdhash'],
              **({'slice_cdhashes': f['slice_cdhashes']} if f.get('slice_cdhashes') else {}),
              **({'carried': True, 'carried_cdhash': f['carried_cdhash'], 'from': 'carry:' + f['staged']} if f['build'] == 'carry' else {}),
@@ -1812,6 +1914,7 @@ def stage_seed(a, plan):
         'seed_gpu_files': gpu_files,
         **({'seed_gpu_addon': addon} if addon else {}),
         'seed_camera_files': camera_files,
+        **({'npu_runtime': plan['npu_runtime']} if plan.get('npu_runtime') else {}),
         'camera_approval': bake['record'] if bake else None,
         'compaction': {key: packed[key] for key in ('zero_filled_bytes', 'zero_sparsified_bytes') if key in packed},
         'planned': [u['name'] for u in plan['units'] if u['planned']],
@@ -1943,7 +2046,8 @@ def stage_live(a, plan):
               'files': files_record(built), 'installed_trust': rel(installed) if installed else None,
               'installed_trust_sha256': sha(installed_bytes) if installed_bytes is not None else None,
               **plan.get('runtime_record', {}),
-              **({'carry': carry_report} if carry_report else {})}
+              **({'carry': carry_report} if carry_report else {}),
+              **({'npu_runtime': plan['npu_runtime']} if plan.get('npu_runtime') else {})}
     trust_new = None
     # (file, CDHash) per trusted thin Mach-O and per slice of a trusted fat one: every hash the bundle must carry
     machos = [(f, h) for f, _ in built
@@ -2052,6 +2156,12 @@ def main():
                    help='the installed trust cache is full and its first module is a Piano release module re-keyed by an earlier set '
                         '(r5u9r-b, v3nam): merge the new CDHashes into that module only (modules 1..39 byte for byte, deterministic identity)')
     p.add_argument('--no-carry', action='store_true', help='live: build without the manifest\'s addons (they get pruned)')
+    p.add_argument('--npu-runtime', nargs='?', const='default', default=None, metavar='DIR',
+                   help='stage the device\'s own CDSP files for PianoFastrpc under /private/var/piano/npu-dsp from DIR, the Ubuntu '
+                        'port\'s firmware/npu (source.json checks every file). Unset, the first of the clone next to this '
+                        'checkout and $HOME/Downloads/XiaomiPad8Pro-Ubuntu\'s that exists is used; alone, that default place is required')
+    p.add_argument('--no-npu-runtime', action='store_true',
+                   help='leave the NPU DSP runtime out, also when the Ubuntu port\'s firmware/npu is on this Mac (PIANO_NPU_RUNTIME=off)')
     p.add_argument('--exclude', action='append', default=[], metavar='UNIT', help='leave this manifest unit out of the build')
     a = p.parse_args()
     if os.geteuid() == 0 and os.environ.get('SUDO_UID', '0') != '0':
@@ -2101,7 +2211,8 @@ def main():
     if a.board_runtime is not None:
         plan['runtime_record'] = {'runtime_profile': a.board_runtime}
         set_job_environment(plan, environment)
-    plan = add_camera_package(add_bluetooth_runtime(add_hal_bundles(add_gpu_bundles(plan, a.gpu_bundle), a.hal_bundle)))
+    plan = add_npu_runtime(add_camera_package(add_bluetooth_runtime(
+        add_hal_bundles(add_gpu_bundles(plan, a.gpu_bundle), a.hal_bundle))), npu_runtime_root(a))
     if a.plan:
         show_plan(plan)
     elif a.live:

@@ -27,8 +27,13 @@
               archive's determinism and its SHA256SUMS) and on configs/userland.toml itself (every real unit builds and checks)
 7b. carry    stage.py --live --carry: the installed addon units carried byte for byte (--carry-file: one replaced), the refusals (no --carry, a unit it
               would prune, a torn staging, seed mode), idempotence, and install.sh --live on a scratch root leaving them untouched
+7c. npu      the NPU DSP runtime (stage.py's piano-npu-dsp unit): the owner's local copy of the stock dsp_a set, every file checked
+              against source.json, the three files PianoFastrpc opens staged under /private/var/piano/npu-dsp by --live and
+              install.sh, the same bytes with --npu-runtime and PIANO_NPU_RUNTIME, off with --no-npu-runtime, and every refusal
 
-  python3 tooling/userland/test-stage.py [--quick]      (--quick: parts 1-3 only)
+  python3 tooling/userland/test-stage.py [--quick]      (--quick: parts 1-3 only; PIANO_NPU_RUNTIME is off for every stage.py
+                                                       run of this suite unless a test sets it: a host's own firmware/npu never
+                                                       changes another part's archive)
 """
 import contextlib
 import hashlib
@@ -1512,6 +1517,7 @@ def test_manifest(tmp):
 
 def stage_run(*args, env=None):
     environment = {k: v for k, v in os.environ.items() if not k.startswith('PIANO_GPU_ADDON')}
+    environment['PIANO_NPU_RUNTIME'] = 'off'   # a firmware/npu on this host is part 7c's business, never another part's
     environment.update(env or {})
     r = sh([sys.executable, str(HERE / 'stage.py'), *map(str, args)], timeout=720, capture_output=True, text=True, env=environment)
     return r.returncode, r.stdout + r.stderr
@@ -2016,6 +2022,168 @@ def carry_tests(tmp):
         check(code == 0, f'{tag}: and install.sh --check passes on the result')
 
 
+def npu_runtime_tests(tmp):
+    """7c. The NPU DSP runtime: stage.py's piano-npu-dsp unit, the device's own CDSP files PianoFastrpc opens (the unsigned PD's
+    shell and the libc++ pair; package/PianoFastrpc/PianoFastrpcPlan.h, PF_LIBDIR_STAGED) under /private/var/piano/npu-dsp.
+    The set is a stand-in made here (four synthetic files and their source.json): the real stock dsp_a files are never in this
+    repository."""
+    print('7c. NPU DSP runtime (piano-npu-dsp; a stand-in firmware/npu, never the real bytes)')
+    names = ('fastrpc_shell_3', *stage.NPU_FILES)
+    contents = {name: b'\x7fELF' + bytes([0x40 + i]) * (1000 + 700 * i) for i, name in enumerate(names)}
+    rows = [{'name': name, 'source': f'dsp_a:/cdsp/{name}', 'bytes': len(data), 'sha256': sha(data)}
+            for name, data in contents.items()]
+    root = tmp / 'firmware/npu'
+
+    def write_set(source=None):
+        """The stand-in set under ROOT: the four files and their source.json (SOURCE replaces that document)."""
+        shutil.rmtree(root, ignore_errors=True)
+        for name, data in contents.items():
+            write(root / name, data)
+        write(root / 'source.json', json.dumps(source if source is not None else {
+            'schema': 1, 'device': 'piano', 'stock_build': 'OS3.0.303.0.WPYCNXM', 'files': rows}))
+
+    def refused_plan(match, directory=None):
+        """add_npu_runtime on a fresh test manifest refuses with MATCH in its message."""
+        return refused(stage.add_npu_runtime, stage.load_manifest(test_manifest(tmp)), directory or root, match=match)
+
+    write_set()
+    dests = [f'{stage.NPU_ROOT}/{name}' for name in stage.NPU_FILES]
+    check(all(stage.dest_kind(d) == 'file' for d in dests) and not any(
+        stage.dest_kind(d) for d in (f'{stage.NPU_ROOT}/fastrpc_shell_3', f'{stage.NPU_ROOT}/libother.so', f'{stage.NPU_ROOT}/sub/x')),
+        'the staged directory takes the three files PianoFastrpc opens, and nothing else')
+    plan = stage.add_npu_runtime(stage.load_manifest(test_manifest(tmp)), root)
+    unit = plan['units'][-1]
+    check(unit['name'] == stage.NPU_UNIT and unit['on'] and not unit['planned'] and [f['dest'] for f in unit['files']] == dests and
+          all(f['mode'] == '0644' and f['owner'] == 'root:wheel' and f['build'] == 'copy' and f['kind'] == 'file' for f in unit['files']),
+          'the unit: the three files, root:wheel 0644, copied byte for byte')
+    check(plan['npu_runtime'] == {'source': 'xiaomipad-8pro-mainline/firmware/npu/source.json', 'stock_build': 'OS3.0.303.0.WPYCNXM',
+                                  'files': {name: sha(contents[name]) for name in stage.NPU_FILES}},
+          'the record: the stock build and the three digests (the signed shell is checked, not staged)')
+    check(stage.NPU_UNIT not in {u['name'] for u in stage.add_npu_runtime(stage.load_manifest(test_manifest(tmp)), None)['units']},
+          'no directory on the host: no unit')
+
+    # every refusal
+    changed = bytearray(contents['libc++.so.1'])
+    changed[5] ^= 1
+    write(root / 'libc++.so.1', bytes(changed))
+    check(refused_plan('libc++.so.1: sha256 differs'), 'a file whose bytes differ from the digest in source.json')
+    write_set()
+    write(root / 'libc++abi.so.1', contents['libc++abi.so.1'][:-1])
+    check(refused_plan('libc++abi.so.1:'), 'a file shorter than source.json says')
+    write_set()
+    (root / 'fastrpc_shell_3').unlink()
+    check(refused_plan('fastrpc_shell_3: not a regular file'), 'a missing file of source.json (one this unit does not stage)')
+    write_set()
+    (root / 'libc++.so.1').unlink()
+    (root / 'libc++.so.1').symlink_to('fastrpc_shell_3')
+    check(refused_plan('libc++.so.1: not a regular file'), 'a symbolic link')
+    write_set(source={'schema': 1, 'files': [r for r in rows if r['name'] != 'libc++abi.so.1']})
+    check(refused_plan('libc++abi.so.1: not in source.json'), 'a file PianoFastrpc opens that source.json does not list')
+    write_set(source={'schema': 1, 'files': [dict(r, source=f'dsp_a:/cdsp/other/{r["name"]}') if r['name'] == stage.NPU_FILES[0] else r
+                                             for r in rows]})
+    check(refused_plan("not dsp_a:/cdsp/fastrpc_shell_unsigned_3"), 'a device path that is not the one the driver names')
+    write_set(source={'schema': 2, 'files': rows})
+    check(refused_plan('not schema 1'), 'source.json schema 2')
+    write_set(source={'schema': 1, 'files': []})
+    check(refused_plan('not schema 1'), 'source.json without rows')
+    write_set(source={'schema': 1, 'files': [dict(rows[0], name='../escape'), *rows[1:]]})
+    check(refused_plan('without a plain name'), 'a name with a path in it')
+    write_set(source={'schema': 1, 'files': [*rows, rows[0]]})
+    check(refused_plan('listed twice'), 'a file listed twice')
+    write_set()
+    (root / 'source.json').unlink()
+    check(refused_plan('no readable source.json'), 'no source.json')
+    write_set()
+    check(refused_plan('inside this checkout', stage.D), 'a directory inside this checkout')
+    check(refused(stage.add_npu_runtime, plan, root, match='twice'), 'the unit twice in one plan')
+
+    # which directory: the flag, the environment, the default places, off
+    class Args:
+        npu_runtime = None
+        no_npu_runtime = False
+    a = Args()
+    with patch.object(stage, 'npu_runtime_defaults', return_value=(tmp / 'no-clone', root)):
+        check(stage.npu_runtime_root(a) == root.resolve(), 'nothing given: the first default place that exists')
+        a.npu_runtime = 'default'
+        check(stage.npu_runtime_root(a) == root.resolve(), '--npu-runtime alone: the default place')
+        with patch.dict(os.environ, {'PIANO_NPU_RUNTIME': 'off'}):
+            check(stage.npu_runtime_root(a) == root.resolve(), 'the flag wins over the environment')
+        with patch.dict(os.environ, {'PIANO_NPU_RUNTIME': 'off'}):
+            a.npu_runtime = None
+            check(stage.npu_runtime_root(a) is None, 'PIANO_NPU_RUNTIME=off')
+        with patch.dict(os.environ, {'PIANO_NPU_RUNTIME': ''}):
+            check(stage.npu_runtime_root(a) is None, 'PIANO_NPU_RUNTIME empty: off')
+        with patch.dict(os.environ, {'PIANO_NPU_RUNTIME': str(root)}):
+            check(stage.npu_runtime_root(a) == root.resolve(), 'PIANO_NPU_RUNTIME=DIR')
+    a.npu_runtime, a.no_npu_runtime = str(root), True
+    check(stage.npu_runtime_root(a) is None, '--no-npu-runtime wins over --npu-runtime')
+    a.no_npu_runtime, a.npu_runtime = False, str(tmp / 'nowhere')
+    check(refused(stage.npu_runtime_root, a, match='no such directory'), '--npu-runtime DIR: a directory that does not exist')
+    a.npu_runtime = 'default'
+    with patch.object(stage, 'npu_runtime_defaults', return_value=(tmp / 'no-clone', tmp / 'no-home')):
+        check(refused(stage.npu_runtime_root, a, match='name the directory'), '--npu-runtime alone with no default place')
+
+    # the live bundle, and what the installer does with it
+    write_set()
+    manifest = test_manifest(tmp)
+    installed = write(tmp / 'installed.trustcache', trust_cache([[bytes([0x22]) * 20]]))
+    out = tmp / 'live'
+    code, text = stage_run('--manifest', manifest, '--live', out, '--installed-trust', installed, env={'PIANO_NPU_RUNTIME': str(root)})
+    check(code == 0 and f'{stage.NPU_UNIT}: 3 files from xiaomipad-8pro-mainline/firmware/npu (stock build OS3.0.303.0.WPYCNXM)'
+          in text, 'stage.py --live with PIANO_NPU_RUNTIME' + ('' if code == 0 else ':\n' + text[-1500:]))
+    if code:
+        return
+    report = json.loads((out / 'live.json').read_text())
+    files = {f['dest']: f for f in report['files']}
+    check(all(files[d]['unit'] == stage.NPU_UNIT and files[d]['sha256'] == sha(contents[Path(d).name]) and
+              files[d]['from'] == f'xiaomipad-8pro-mainline/firmware/npu/{Path(d).name}' for d in dests) and
+          f'{stage.NPU_ROOT}/fastrpc_shell_3' not in files and report['npu_runtime']['stock_build'] == 'OS3.0.303.0.WPYCNXM',
+          'live.json: the three rows with their digests, named by their place in the Ubuntu clone (no path of this host); the '
+          'signed shell is not staged')
+    first = (out / 'userland-update.tar').read_bytes()
+    with tarfile.open(out / 'userland-update.tar') as tar:
+        members = {m.name: m for m in tar.getmembers()}
+        staged = [f'userland/files/{stage.NPU_UNIT}/{name}' for name in stage.NPU_FILES]
+        check(all(members[m].mode == 0o644 and tar.extractfile(members[m]).read() == contents[name] for m, name in zip(staged, stage.NPU_FILES))
+              and f'userland/files/{stage.NPU_UNIT}/fastrpc_shell_3' not in members,
+              'the archive: the three files byte for byte, 0644; the signed shell is not in it')
+        table = [line.split('\t') for line in tar.extractfile('userland/manifest.tsv').read().decode().splitlines()]
+    mine = [r for r in table if not r[0].startswith('#') and r[0] == stage.NPU_UNIT]
+    check([r[8] for r in mine] == dests and all(r[1] == 'file' and r[3] == '0644' and r[4] == 'root' and r[5] == 'wheel' and
+                                                 r[6] == sha(contents[Path(r[8]).name]) and
+                                                 r[7] == f'files/{stage.NPU_UNIT}/{Path(r[8]).name}' and r[9] == '-' for r in mine),
+          'manifest.tsv: the three rows, file, root:wheel 0644, their digests and staged paths')
+    out_flag = tmp / 'live-flag'
+    code, text = stage_run('--manifest', manifest, '--live', out_flag, '--installed-trust', installed, '--npu-runtime', root)
+    check(code == 0 and (out_flag / 'userland-update.tar').read_bytes() == first,
+          '--npu-runtime DIR: the same archive byte for byte' + ('' if code == 0 else ':\n' + text[-1500:]))
+    out_off = tmp / 'live-off'
+    code, text = stage_run('--manifest', manifest, '--live', out_off, '--installed-trust', installed, '--no-npu-runtime',
+                           env={'PIANO_NPU_RUNTIME': str(root)})
+    check(code == 0 and 'npu_runtime' not in json.loads((out_off / 'live.json').read_text()) and
+          not (out_off / 'staging/files' / stage.NPU_UNIT).exists(),
+          '--no-npu-runtime: the unit left out, also with PIANO_NPU_RUNTIME set' + ('' if code == 0 else ':\n' + text[-1500:]))
+    rig = Rig(tmp / 'rig', SHELLS[0])
+    shutil.rmtree(rig.tmp / 'stage')
+    shutil.copytree(out / 'staging', rig.tmp / 'stage')
+    code, out_text = rig.run()
+    check(code == 0 and all(rig.root(d).is_file() and rig.root(d).read_bytes() == contents[Path(d).name] and
+                            oct(rig.root(d).stat().st_mode & 0o7777) == '0o644' for d in dests),
+          'install.sh installs the three files under /private/var/piano/npu-dsp, 0644' + ('' if code == 0 else ':\n' + out_text[-1200:]))
+    code, out_text = rig.run('--check')
+    check(code == 0, 'and --check passes on the result')
+    rig.root(dests[0]).write_bytes(b'changed by hand\n')
+    code, out_text = rig.run('--check')
+    check(code == 1 and f'{dests[0]}: sha256' in out_text, '--check finds a changed DSP file')
+    shutil.copyfile(out / 'staging/files' / stage.NPU_UNIT / stage.NPU_FILES[0], rig.root(dests[0]))
+    shutil.rmtree(rig.tmp / 'stage')
+    shutil.copytree(out_off / 'staging', rig.tmp / 'stage')
+    code, out_text = rig.run('--live')
+    check(code == 0 and not any(rig.root(d).exists() for d in dests) and rig.root('/usr/local/bin/tool2').is_file(),
+          'a later layer built without the unit removes the three files (install.sh --live), the rest installed'
+          + ('' if code == 0 else ':\n' + out_text[-1200:]))
+
+
 def main():
     quick = '--quick' in sys.argv
     with tempfile.TemporaryDirectory(prefix='userland-test-') as tmp:
@@ -2045,6 +2213,7 @@ def main():
             addon_tests(tmp / 'a')
             live_tests(tmp / 'v')
             carry_tests(tmp / 'cy')
+            npu_runtime_tests(tmp / 'n')
     print(f'\n{"PASS" if not failures else "FAIL"}: {len(failures)} failure(s)')
     return 1 if failures else 0
 

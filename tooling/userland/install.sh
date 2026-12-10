@@ -162,7 +162,7 @@ valid_rows() {
       length($7) != 64 || $7 ~ /[^0-9a-f]/ || !path($8) || (index($8, "files/" $1 "/") != 1 &&
         !(($2 == "agent" || $2 == "daemon") && $8 == "files/pad-install" $9 &&
           $9 == "/Library/" ($2 == "agent" ? "LaunchAgents/" : "LaunchDaemons/") $10 ".plist")) ||
-      !path($9) || $9 !~ /^\/(usr\/local\/|Library\/|Applications\/|private\/var\/(piano\/bluetooth-path1|ngpu\/(addons|app-library))\/)/ ||
+      !path($9) || $9 !~ /^\/(usr\/local\/|Library\/|Applications\/|private\/var\/(piano\/(bluetooth-path1|npu-dsp)|ngpu\/(addons|app-library))\/)/ ||
       $10 !~ /^[A-Za-z0-9._+-]+$/ || seen[tolower($9)]++ { bad = 1 }
     END { exit bad }' "$1"
 }

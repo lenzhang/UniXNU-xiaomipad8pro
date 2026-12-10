@@ -31,6 +31,27 @@ FastRPC keeps those pages wired and stops serving user requests for that boot.
 Wake restarts PianoCdsp. FastRPC currently requires a fresh boot after losing
 the CDSP edge.
 
+The unsigned PD's shell (`fastrpc_shell_unsigned_3`) and the libc++ pair come
+from `dsp_a` and `dsp_b` through the FAT reader. The stock OS3.0.303.0 `dsp_a`
+is not a FAT volume (pad2, 2026-12-11: `stage=-4`, error 2), so on a mounted
+system the driver opens the same files from a directory: the one
+`piano-fastrpc-libdir` names (default `/usr/lib/npu-dsp`) and, when that
+answers `ENOENT`, `/private/var/piano/npu-dsp`. `tooling/userland/stage.py`
+fills that directory from the owner's local copy of the set
+(`../userland.md` section 3, unit `piano-npu-dsp`).
+
+That copy is installed after the driver has started. A shell that is still
+missing after the bring-up's 30 tries no longer ends the driver for the rest
+of the boot: the worker keeps stages 1-3 (the edge, the bypass streams, the
+pool) and parks. `machdep.piano_fastrpc_state` then shows `stage=-4 (unsigned
+PD shell) error=2 up=0 retries=0`, and its text says that a client's open
+retries. Each open of the user client asks for one more run of stages 4-8 and
+waits for its outcome (`retries` counts them). A shell that is there brings
+the PD up and the open succeeds. A shell that is still missing parks again
+and the open answers not-ready. Any other failure is final, as before. Host
+tests: `shell_sources` in `package/PianoFastrpc/tests/fastrpc_host.cpp`.
+Tablet gate: open.
+
 The user client offers selectors 0 through 6 for invoke, allocate, free, mmap,
 munmap, set option and DSP info. DMA buffer handles belong to the opening
 connection. The reverse file service reads the DSP shell and libraries at run

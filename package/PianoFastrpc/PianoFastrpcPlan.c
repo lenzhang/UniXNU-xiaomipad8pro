@@ -58,6 +58,32 @@ int pf_init_create_plan(const PfInitCreate *in, uint32_t *sc, uint64_t pages_add
     return 0;
 }
 
+int pf_libdir_fallback(int error, const char *libdir) {
+    /* A missing file of another library directory is tried in the staged copy. The staged copy itself is not tried
+     * twice, and any other answer (an unreadable or empty file, a name that does not fit) stays final. */
+    return error == PF_SHELL_ENOENT && libdir && strcmp(libdir, PF_LIBDIR_STAGED) != 0;
+}
+
+int pf_shell_open_loop(PfOpenFn open, PfPauseFn pause, PfStopFn stop, void *ctx, unsigned waits, unsigned *opens) {
+    unsigned calls = 1, pauses = 0;
+    int rc = open(ctx);
+    /* The loop's only exit with a result is OPEN's own answer: a wait spent, a final answer or a stop all return it. */
+    while (pf_shell_retryable(rc) && pauses < waits && !stop(ctx)) {
+        pause(ctx);
+        ++pauses;
+        ++calls;
+        rc = open(ctx);
+    }
+    if (opens) *opens = calls;
+    return rc;
+}
+
+int pf_park_request(int32_t *state) {
+    if (*state != PF_PARK_PARKED) return 0;
+    *state = PF_PARK_RETRY;
+    return 1;
+}
+
 /* The invoke return's ABI across the user client (the contract lives in PianoFastrpcUser.h; the S4 userland reads
  * the DSP's retval so a remote error names itself): small positives are transport errnos, everything else is the
  * remote retval passed through as data. */
