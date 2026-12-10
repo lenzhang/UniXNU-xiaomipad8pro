@@ -109,7 +109,7 @@ volatile int32_t gStage, gError, gSlaveBits = -1;
 volatile uint32_t gReadyMs, gRestarts, gStops;
 int64_t gScmX0;
 uint64_t gScmX1;
-volatile uint32_t gUp, gBringingUp, gStopRequested, gRestartRequested, gPowerAckPending, gHandedOver, gStarted;
+volatile uint32_t gUp, gEdgeUp, gBringingUp, gStopRequested, gRestartRequested, gPowerAckPending, gHandedOver, gStarted;
 char gText[96];
 
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -158,6 +158,7 @@ bool gHavePart;
 QcomSmp2p gP2p;
 int gStopEntry = -1;
 QcomQmp gQmp;
+bool gLoadStateSent;
 QcomGlink gGlink;
 bool gGlinkStarted;
 volatile uint32_t gPending;
@@ -254,7 +255,8 @@ void survey() {
         for (unsigned i = 0; i < 5; ++i) if (item(ids[i], nullptr)) items |= 1u << i;
     }
     int32_t slave = -1;
-    if (volatile uint8_t *in = item(kItemIn, nullptr)) {
+    uint32_t inBytes = 0;
+    if (volatile uint8_t *in = item(kItemIn, &inBytes); in && inBytes >= QCOM_SMP2P_ITEM_BYTES) {
         QcomSmp2p view = {};
         view.in = reinterpret_cast<volatile uint32_t *>(in);
         view.local_pid = 0; view.remote_pid = kRemotePid;
@@ -371,12 +373,14 @@ template <typename F> bool secure(const char *what, F call) {
         r.waitq, r.busy, (unsigned long long)us);
     return status == Sm8750ScmOk;
 }
-void shutdownPas(uint32_t pas) {
+bool shutdownPas(uint32_t pas) {
     const uint64_t args[4] = {pas, 0, 0, 0};
     char what[32];
     snprintf(what, sizeof what, "PAS %u shutdown", pas);
-    secure(what, [&](Sm8750SmcResult *out) {
-        return Sm8750ScmCall(&gScm, SM8750_SCM_FID(0, Sm8750ScmSvcPil, 0x06), SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out);
+    return secure(what, [&](Sm8750SmcResult *out) {
+        const auto status = Sm8750ScmCall(&gScm, SM8750_SCM_FID(0, Sm8750ScmSvcPil, 0x06), SM8750_SCM_ARGS(1, 0, 0, 0, 0),
+                                          args, out);
+        return status == Sm8750ScmOk && (uint32_t)out->x1 ? Sm8750ScmResultError : status;
     });
 }
 
@@ -419,7 +423,7 @@ int openImage(Image &image, const char *path) {
 int prepareMetadata(Image &image, uint64_t *phys) {
     const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
     image.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone | kIOMapWriteCombineCache,
+        kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone | kIOMapWriteCombineCache,
         bytes, 0xfffffffffffff000ull);
     if (!image.meta || image.meta->prepare() != kIOReturnSuccess) return -12;
     image.metaPrepared = true;
@@ -491,6 +495,9 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 
 // One image: metadata, init_image, mem_setup (relocatable), segments, auth_and_reset - the PAS sequence the plan
 // computes and the host tests pin, held across by the kernel-wide secure-call lock.
+void serviceSmp2p();
+uint32_t gSmp2pEvents;
+
 template <typename F> bool imageStep(int step, const PianoCdspImage &plan, F run) {
     if (!begin(step, plan.name)) return false;
     const int rc = run();
@@ -539,6 +546,10 @@ bool startImageHeld(Image &image, const PianoCdspImage &plan, int firstStep) {
 
     if (!gKnobs.loadFirst && !segments()) return false;
     return imageStep(firstStep + 4, plan, [&] {
+        if (plan.pas == PIANO_CDSP_PAS) {
+            serviceSmp2p();
+            gSmp2pEvents = 0;  // ready/fatal from the new reset, after sampling any stale state
+        }
         snprintf(what, sizeof what, "PAS auth_and_reset (%s, PAS %u)", plan.name, plan.pas);
         return secure(what, [&](Sm8750SmcResult *r) {
             return Sm8750ScmPasAuthAndReset(&gScm, plan.pas, r);
@@ -558,13 +569,16 @@ uint32_t gSlave;
 uint32_t gSlaveChanges, gHandoverAgain;
 void serviceSmp2p() {
     if (!gP2p.in) {
-        if (volatile uint8_t *in = item(kItemIn, nullptr)) gP2p.in = reinterpret_cast<volatile uint32_t *>(in);
-        else return;
+        uint32_t bytes = 0;
+        volatile uint8_t *in = item(kItemIn, &bytes);
+        if (!in || bytes < QCOM_SMP2P_ITEM_BYTES) return;
+        gP2p.in = reinterpret_cast<volatile uint32_t *>(in);
     }
     uint32_t value = 0, changed = 0;
     if (qcom_smp2p_service(&gP2p, "slave-kernel", &value, &changed)) kickSmp2p();
     if (value != gSlave && (++gSlaveChanges <= 16 || gSlaveChanges % 64 == 0)) say("slave-kernel bits %#x (change %u)", value, gSlaveChanges);
     gSlave = value;
+    gSmp2pEvents |= changed & value;
     __atomic_store_n(&gSlaveBits, (int32_t)value, __ATOMIC_RELEASE);
     if ((changed & value & kFatal)) {
         gRestarts = gRestarts + 1;
@@ -572,7 +586,7 @@ void serviceSmp2p() {
         noteCrash();
     }
     if ((changed & ~value & kReady) && gStage >= PIANO_CDSP_READY) say("the DSP is no longer ready (slave-kernel %#x)", value);
-    if (gDspImage.pasInitialized && gStage >= PIANO_CDSP_DSP_AUTH && (value & kHandover) &&
+    if (gDspImage.pasInitialized && gStage >= PIANO_CDSP_DSP_AUTH && (gSmp2pEvents & (kHandover | kFatal)) == kHandover &&
         !__atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gHandedOver, 1u, __ATOMIC_RELEASE);
         say("handover: the DSP holds its own votes now (the nsp_noc vote stays)");
@@ -697,20 +711,24 @@ void bridgeTeardown() {
 
 void serviceGlink() {
     if (!gGlinkStarted) return;
-    bridgeDrain();
     if (!gGlink.rx.data) {
         uint32_t size = 0;
-        if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) {
+        if (volatile uint8_t *rx = item(kItemGlinkRx, &size); rx && size >= 8 && !(size & 7)) {
             qcom_glink_set_rx(&gGlink, rx, size);
             say("GLINK: the DSP's FIFO is there (%u bytes)", size);
         }
     }
     const bool agreed = gGlink.version_agreed;
     qcom_glink_poll(&gGlink);
-    if (gGlink.broken) {static bool said; if (!said) {said = true; say("GLINK: the transport is broken");}}
+    if (gGlink.broken) {
+        __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (gGlink.version_agreed) bridgeDrain();
     if (!agreed && gGlink.version_agreed) say("GLINK: version agreed (features %#x)", gGlink.features);
     if (gGlink.unknown_opens) {static uint32_t seen; if (gGlink.unknown_opens != seen) {seen = gGlink.unknown_opens; note("open: ", gGlink.unknown_names);}}
     if (gGlink.version_agreed && gStage == PIANO_CDSP_READY) {
+        __atomic_store_n(&gEdgeUp, 1u, __ATOMIC_RELEASE);
         stage(PIANO_CDSP_GLINK);
         if (__atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE)) stage(PIANO_CDSP_HANDOVER);
     }
@@ -722,7 +740,7 @@ void service(uint32_t bits) {
 }
 
 // Runs events until done() holds or ms pass; returns done(). A stop asked meanwhile ends the wait.
-template <typename F> bool waitUntil(uint32_t ms, F done) {
+template <typename F> bool waitUntil(uint32_t ms, F done, bool interruptible = true) {
     uint64_t deadline;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     while (!done()) {
@@ -731,7 +749,7 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
         uint64_t left = 0;
         absolutetime_to_nanoseconds(deadline - now, &left);
         service(waitEvents((uint32_t)(left / 1000000) + 1));
-        if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) return done();
+        if (interruptible && __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) return done();
     }
     return true;
 }
@@ -760,23 +778,60 @@ int openFirmware(Image &dtb, Image &dsp, char *path, size_t size) {
     }
 }
 
-void shutdownDsp() {
-    PianoCdspOp ops[2];
-    const int n = piano_cdsp_shutdown_ops(gDspImage.pasInitialized, gDtbImage.pasInitialized, ops);
-    for (int i = 0; i < n; ++i) shutdownPas(ops[i].pas);
-    gDspImage.pasInitialized = gDtbImage.pasInitialized = false;
+bool setLoadState(bool on) {
+    PianoAossMailboxGuard mailbox;
+    if (!mailbox.take()) return false;
+    qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
+    if (!waitUntil(4000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;}, on) ||
+        gQmp.state != QcomQmpOpen) return false;
+
+    const char *msg = on ? "{class: image, res: load_state, name: cdsp, val: on}"
+                         : "{class: image, res: load_state, name: cdsp, val: off}";
+    if (qcom_qmp_send(&gQmp, msg) != QcomQmpSending) return false;
+    if (on) gLoadStateSent = true;  // the AOP can consume the request even if we miss the acknowledgment
+    if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;}, on)) {
+        qcom_qmp_abandon(&gQmp);
+        return false;
+    }
+    gLoadStateSent = on;
+    say("qmp: the AOP took load_state %s", on ? "on" : "off");
+    return true;
 }
 
-void bringUpAbort() {
-    shutdownDsp();
-    dropProxyVotes();
-    if (gBcmHeld) voteBcm(false);
+bool shutdownDsp() {
+    if (gDspImage.pasInitialized && shutdownPas(PIANO_CDSP_PAS)) gDspImage.pasInitialized = false;
+    if (!gDspImage.pasInitialized && gDtbImage.pasInitialized && shutdownPas(PIANO_CDSP_PAS_DTB))
+        gDtbImage.pasInitialized = false;
+    return !gDspImage.pasInitialized && !gDtbImage.pasInitialized;
+}
+
+void tearDown() {
+    __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
+    bridgeTeardown();
+    gGlinkStarted = false;
+    if (shutdownDsp()) {
+        dropProxyVotes();
+        if (gBcmHeld) voteBcm(false);
+        if (gLoadStateSent && !setLoadState(false)) say("qmp: load_state off was not acknowledged");
+        release(gDtbImage);
+        release(gDspImage);
+    } else {
+        say("shutdown incomplete: keeping PAS state, metadata and votes for cleanup retry");
+    }
     __atomic_store_n(&gHandedOver, 0u, __ATOMIC_RELEASE);
-    release(gDtbImage);
-    release(gDspImage);
 }
 
 bool bringUp() {
+    gText[0] = 0;
+    gError = 0;
+    if (gDspImage.pasInitialized || gDtbImage.pasInitialized) {
+        tearDown();
+        if (gDspImage.pasInitialized || gDtbImage.pasInitialized) {
+            fail(PIANO_CDSP_STOPPED, -EIO);
+            return false;
+        }
+    }
     char path[80];
     PianoCdspImage images[2];
     piano_cdsp_images(images);
@@ -798,7 +853,10 @@ bool bringUp() {
     // Our SMP2P item, before the DSP starts (it looks for it at boot).
     if (!begin(PIANO_CDSP_SMP2P, "SMEM item 94 under TCSR mutex 3 (0x1f43000)")) {release(gDtbImage); release(gDspImage); return false;}
     if ((rc = allocItem(kItemOut, QCOM_SMP2P_ITEM_BYTES))) {fail(PIANO_CDSP_SMP2P, rc); release(gDtbImage); release(gDspImage); return false;}
-    qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(item(kItemOut, nullptr)), 0, kRemotePid);
+    uint32_t outBytes = 0;
+    volatile uint8_t *out = item(kItemOut, &outBytes);
+    if (!out || outBytes < QCOM_SMP2P_ITEM_BYTES) {fail(PIANO_CDSP_SMP2P, -EIO); return false;}
+    qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(out), 0, kRemotePid);
     gStopEntry = qcom_smp2p_add_entry(&gP2p, "master-kernel");
     stage(PIANO_CDSP_SMP2P);
     if (!begin(PIANO_CDSP_DOORBELLS, "IPCC 0x406000: ring CDSP SMP2P, poll the CDSP SMEM edge")) {release(gDtbImage); release(gDspImage); return false;}
@@ -810,27 +868,7 @@ bool bringUp() {
         if (!begin(PIANO_CDSP_LOAD_STATE, "AOSS QMP 0xc300000 (polled): open, then {class: image, res: load_state, name: cdsp, val: on}")) {
             release(gDtbImage); release(gDspImage); return false;
         }
-        PianoAossMailboxGuard mailbox;
-        if (!mailbox.take()) {
-            fail(PIANO_CDSP_LOAD_STATE, -16);
-            release(gDtbImage); release(gDspImage); return false;
-        }
-        qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
-        for (int phase = 0; phase < 4 && qcom_qmp_step(&gQmp) > 0 && gQmp.state != QcomQmpOpen; ++phase) {
-            waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;});
-            say("qmp: state %d after phase %d", gQmp.state, phase);
-        }
-        if (gQmp.state != QcomQmpOpen) {fail(PIANO_CDSP_LOAD_STATE, gQmp.state); release(gDtbImage); release(gDspImage); return false;}
-        say("qmp: open; sending load_state");
-        if (qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: " PIANO_CDSP_LOAD_STATE_NAME ", val: on}") != QcomQmpSending) {
-            fail(PIANO_CDSP_LOAD_STATE, -16);
-            release(gDtbImage); release(gDspImage); return false;
-        }
-        if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
-            qcom_qmp_abandon(&gQmp);
-            fail(PIANO_CDSP_LOAD_STATE, -60); release(gDtbImage); release(gDspImage); return false;
-        }
-        say("qmp: the AOP took the message");
+        if (!setLoadState(true)) {fail(PIANO_CDSP_LOAD_STATE, -EIO); return false;}
         stage(PIANO_CDSP_LOAD_STATE);
     } else {
         say("step %d (%s) skipped: piano-cdsp-qmp=0", PIANO_CDSP_LOAD_STATE, piano_cdsp_stage_name(PIANO_CDSP_LOAD_STATE));
@@ -866,13 +904,13 @@ bool bringUp() {
         !startImage(gDspImage, images[1], PIANO_CDSP_DSP_META)) return false;
     if (!begin(PIANO_CDSP_READY, "SMP2P slave-kernel ready (bit 1) or fatal (bit 0), at most 5 s")) {release(gDtbImage); release(gDspImage); return false;}
     const uint64_t began = mach_absolute_time();
-    const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0;});
+    const bool ready = waitUntil(5000, [] {return (gSmp2pEvents & (kReady | kFatal)) != 0;});
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     gReadyMs = (uint32_t)(ns / 1000000);
     release(gDtbImage);
     release(gDspImage);  // the metadata may go once the images are authenticated
-    if (!ready || (gSlave & kFatal)) {
+    if (!ready || (gSmp2pEvents & kFatal)) {
         noteCrash();
         fail(PIANO_CDSP_READY, ready ? -5 : -60);
         return false;
@@ -883,18 +921,22 @@ bool bringUp() {
 }
 
 bool startGlink() {
+    if (!begin(PIANO_CDSP_GLINK, "CDSP SMEM edge and version exchange")) return false;
     say("GLINK: SMEM items %u (descriptor) and %u (our FIFO, %u bytes); the DSP's FIFO is item %u", kItemGlinkDesc, kItemGlinkTx,
         kGlinkFifo, kItemGlinkRx);
     int rc = allocItem(kItemGlinkDesc, 32);
     if (!rc) rc = allocItem(kItemGlinkTx, kGlinkFifo);
-    uint32_t size = 0;
-    volatile uint8_t *desc = item(kItemGlinkDesc, nullptr), *txf = item(kItemGlinkTx, &size);
-    if (rc || !desc || !txf) {fail(PIANO_CDSP_GLINK, rc ? rc : -2); return false;}
+    uint32_t size = 0, descBytes = 0;
+    volatile uint8_t *desc = item(kItemGlinkDesc, &descBytes), *txf = item(kItemGlinkTx, &size);
+    if (rc || !desc || descBytes < 4 * sizeof(uint32_t) || !txf || size < 32 || (size & 7)) {
+        fail(PIANO_CDSP_GLINK, rc ? rc : -EIO);
+        return false;
+    }
     QcomGlinkFifo tx, rx;
     piano_cdsp_glink_wire(reinterpret_cast<const volatile uint32_t *>(desc), txf, size, &tx, &rx);
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
     gGlinkStarted = true;
-    say("GLINK: our FIFO %u bytes, version sent", size);
+    say("GLINK: our FIFO %u bytes, starting version exchange", size);
     serviceGlink();
     return true;
 }
@@ -902,25 +944,29 @@ bool startGlink() {
 // The stop handshake: master-kernel stop bit, wait for the slave's stop-ack, then the PAS shutdowns and the BCM vote
 // off. Bounded (2 s for the ack); a DSP that does not answer is left to the shutdown calls.
 void stopHandshake() {
-    if (gStopEntry >= 0 && __atomic_load_n(&gUp, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
+    gGlinkStarted = false;
+    bridgeTeardown();
+    const bool running = __atomic_load_n(&gUp, __ATOMIC_ACQUIRE);
+    if (gStopEntry >= 0 && running) {
+        serviceSmp2p();
+        gSmp2pEvents &= ~PIANO_CDSP_STOP_WAIT;
         say("stop: master-kernel stop bit, waiting for stop-ack (at most 2 s)");
         if (qcom_smp2p_update(&gP2p, gStopEntry, PIANO_CDSP_STOP_SET, PIANO_CDSP_STOP_SET)) kickSmp2p();
-        const bool acked = waitUntil(2000, [] {return (gSlave & PIANO_CDSP_STOP_WAIT) != 0;});
-        say("stop: stop-ack %s", acked ? "seen" : "NOT seen in 2 s (the PAS shutdowns go on)");
+        const bool acked = waitUntil(2000, [] {return (gSmp2pEvents & (PIANO_CDSP_STOP_WAIT | kFatal)) != 0;});
+        say("stop: stop-ack %s", acked && (gSmp2pEvents & PIANO_CDSP_STOP_WAIT) ? "seen" : "absent, proceeding to PAS shutdown");
     }
-    shutdownDsp();
-    dropProxyVotes();
-    if (gBcmHeld) voteBcm(false);
     if (gStopEntry >= 0 && qcom_smp2p_update(&gP2p, gStopEntry, PIANO_CDSP_STOP_SET, 0)) kickSmp2p();
-    __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
-    bridgeTeardown();
-    __atomic_store_n(&gHandedOver, 0u, __ATOMIC_RELEASE);
-    gGlinkStarted = false;
+    tearDown();
     gSlave = 0;
     gP2p = {};
-    gStage = PIANO_CDSP_STOPPED;
-    gStops = gStops + 1;
-    say("stop: the CDSP is down (PAS 18 and 0x25 shut down, votes dropped)");
+    gStopEntry = -1;
+    if (gDspImage.pasInitialized || gDtbImage.pasInitialized) fail(PIANO_CDSP_STOPPED, -EIO);
+    else {
+        gStage = PIANO_CDSP_STOPPED;
+        gStops = gStops + 1;
+        say("stop: the CDSP is down");
+    }
 }
 
 void powerAck() {
@@ -956,12 +1002,17 @@ void cdspThread(void *, wait_result_t) {
         first = false;
         __atomic_store_n(&gRestartRequested, 0u, __ATOMIC_RELEASE);
         if (bringUp() && startGlink()) __atomic_store_n(&gUp, 1u, __ATOMIC_RELEASE);
-        else bringUpAbort();
+        else tearDown();
         __atomic_store_n(&gBringingUp, 0u, __ATOMIC_RELEASE);
         // Poll SMP2P and GLINK until a stop is requested.
         while (__atomic_load_n(&gUp, __ATOMIC_ACQUIRE)) {
             service(waitEvents(1000));
             if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) break;
+            if ((gSmp2pEvents & kFatal) || gGlink.broken) {
+                fail((gSmp2pEvents & kFatal) ? PIANO_CDSP_READY : PIANO_CDSP_GLINK, -EIO);
+                tearDown();
+                break;
+            }
         }
         if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE);
@@ -1031,7 +1082,7 @@ int piano_cdsp_glink_open(const char *name, uint32_t intentSize, uint32_t intent
                          const PianoCdspGlinkClient *client, void *context) {
     if (!gBridgeLock || !client || !client->receive || !storage) return -2;
     IOLockLock(gBridgeLock);
-    BridgeSlot *slot = bridgeSlot(0, name);
+    BridgeSlot *slot = piano_cdsp_glink_up() ? bridgeSlot(0, name) : nullptr;
     if (slot) {
         slot->intent_size = intentSize;
         slot->intent_count = intentCount;
@@ -1047,7 +1098,7 @@ int piano_cdsp_glink_open(const char *name, uint32_t intentSize, uint32_t intent
 int piano_cdsp_glink_send(const char *name, const void *data, uint32_t length) {
     if (!gBridgeLock || !data) return -2;
     IOLockLock(gBridgeLock);
-    BridgeSlot *slot = bridgeSlot(1, name);
+    BridgeSlot *slot = piano_cdsp_glink_up() ? bridgeSlot(1, name) : nullptr;
     if (!slot) {IOLockUnlock(gBridgeLock); return -2;}
     slot->data = data;
     slot->length = length;
@@ -1065,13 +1116,13 @@ int piano_cdsp_glink_send(const char *name, const void *data, uint32_t length) {
 }
 
 int piano_cdsp_glink_up(void) {
-    return __atomic_load_n(&gUp, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&gEdgeUp, __ATOMIC_ACQUIRE) != 0;
 }
 
 int piano_cdsp_glink_close(const char *name) {
     if (!gBridgeLock) return -2;
     IOLockLock(gBridgeLock);
-    const bool queued = bridgeSlot(2, name) != nullptr;
+    const bool queued = piano_cdsp_glink_up() && bridgeSlot(2, name) != nullptr;
     IOLockUnlock(gBridgeLock);
     if (queued) wake(kEvSend);
     return queued ? 0 : -2;

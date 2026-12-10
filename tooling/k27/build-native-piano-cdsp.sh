@@ -20,6 +20,10 @@ T=$D/out/native-kexts/PianoCdsp/host-tests; mkdir -p "$T"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$W" -I "$D/package/include" "$P/tests/cdsp_plan_host.cpp" \
   "$T/PianoCdspPlan.o" "$T/QcomRpmh.o" "$T/QcomGlink.o" "$T/QcomSmp2p.o" -o "$T/cdsp_plan_host"
 "$T/cdsp_plan_host" || { echo "Error: PianoCdsp plan host tests failed" >&2; exit 1; }
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$D/package/include" -c "$A/Sm8750Rpmh.c" -o "$T/Sm8750Rpmh.o"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$A" -I "$W" -I "$D/package/include" "$P/tests/rpmh_host.cpp" \
+  "$T/Sm8750Rpmh.o" "$T/QcomRpmh.o" -o "$T/rpmh_host"
+"$T/rpmh_host"
 python3 "$D/tooling/k27/build-native-kext.py" PianoCdsp "$P/PianoCdsp.cpp" "$P/PianoCdspPlan.c" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$W/Sm8750Scm.c" "$W/QcomSmem.c" "$W/QcomSmp2p.c" "$W/QcomGlink.c" "$W/QcomQmp.c" "$W/QcomRpmh.c" "$W/QcomMdt.c" \
   -I "$P" -I "$W" -I "$A" --obj "${K27_OBJ:-k27-native-obj}"
