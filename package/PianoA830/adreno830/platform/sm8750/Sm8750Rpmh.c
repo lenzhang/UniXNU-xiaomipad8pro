@@ -1136,8 +1136,6 @@ static uint32_t idle_level(const Sm8750RpmhArc *arc, uint32_t held, uint32_t vlv
 
 int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host, uint32_t vlvl)
 {
-    Sm8750RpmhRequest request;
-    int rc;
     if (!host || !host->res)
         return Sm8750RpmhArgument;
     if (!(host->held & Sm8750RpmhHeldRails) || !vlvl)
