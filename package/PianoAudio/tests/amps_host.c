@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of the four-amplifier group (AudioAmps.c) against a register model of piano's amplifiers with their reset lines:
-// the reset sequence, all four or none, the preset verdicts, the test gain cap at start, the mute-first way down, the group check.
+// the reset sequence, all four or none, the preset verdicts, the test gain cap at start, the mute-first way down, the group check;
+// level 5's read-back on a slot whose I2C interface is gone (its own reset line brings it back), and no start before the read-back.
 //   cc -std=c11 -Wall -Wextra -Werror amps_host.c ../AudioAmps.c ../Fs19xx.c ../AudioSha256.c && ./a.out
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,12 +12,13 @@
 static unsigned checks;
 #define CHECK(x) do {if (!(x)) {fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1);} ++checks;} while (0)
 
-struct Amp {uint8_t address; int present, released; uint16_t devid; uint16_t reg[256];};
+// wedged: the amplifier's I2C interface is gone; nothing answers it until its reset line is asserted.
+struct Amp {uint8_t address; int present, released, wedged; uint16_t devid; uint16_t reg[256];};
 struct Event {char kind; uint8_t slot, reg; uint16_t value; uint64_t at;};   // 'W' write, 'R' reset line
 static struct {
     struct Amp amp[4];
     struct Event ev[8192];
-    unsigned events, dones;
+    unsigned events, dones, notes, long_notes;   // notes: the owner's retry lines; long_notes: 200 bytes or more
     uint64_t now_us;
     int fail_after;   // transfers after this many fail (-1 none)
     int fail_once;
@@ -44,7 +46,7 @@ static int transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t out
 {
     (void)ctx;
     const int s = slot_of(address);
-    if (s < 0 || !m.amp[s].present || !m.amp[s].released) return -1;
+    if (s < 0 || !m.amp[s].present || !m.amp[s].released || m.amp[s].wedged) return -1;
     if (m.fail_after >= 0 && m.transfers++ >= (unsigned)m.fail_after) {
         if (m.fail_once) m.fail_after = -1;
         return -1;
@@ -62,15 +64,20 @@ static int transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t out
     return -1;
 }
 static void sleep_us(void *ctx, uint32_t us) {(void)ctx; m.now_us += us;}
-static const Fs19xxBus bus = {0, transfer, sleep_us};
 static int reset(void *owner, unsigned slot, int release)
 {
     (void)owner;
     event('R', (int)slot, 0, (uint16_t)release);
-    if (!release || !m.amp[slot].released) defaults(&m.amp[slot]);
+    if (!release || !m.amp[slot].released) {defaults(&m.amp[slot]); m.amp[slot].wedged = 0;}
     m.amp[slot].released = release;
     return 0;
 }
+// The same line by its bus address (Fs19xxBus reset_line): what the read-back's second attempt drives for one amplifier.
+static int line(void *ctx, uint8_t address, int release) {(void)ctx; const int s = slot_of(address); return s < 0 ? -1 : reset(0, (unsigned)s, release);}
+// The owner's note line (Fs19xxBus note): one per retry, never 200 bytes or more.
+static void note(void *ctx, const char *text) {(void)ctx; m.notes++; m.long_notes += strlen(text) >= 200;}
+static const Fs19xxBus bus = {0, transfer, sleep_us, line, note};
+static uint64_t clock_us(void *ctx) {(void)ctx; return m.now_us;}
 static void done(void *owner) {(void)owner; m.dones++;}
 static const AudioAmpsIo io = {0, &bus, reset, done};
 
@@ -165,6 +172,7 @@ int main(void)
     audio_amps_init(&g, &io);
     audio_amps_probe(&g);
     CHECK(audio_amps_configure(&g, fsm, fsm_bytes, 1) == AudioAmpsOk);
+    CHECK(audio_amps_read(&g) == 0);   // read back first: a start needs it
     m.fail_after = 20;
     m.transfers = 0;
     CHECK(audio_amps_start(&g, 160) == AudioAmpsErrStart && !g.started);
@@ -176,6 +184,7 @@ int main(void)
     audio_amps_init(&g, &io);
     audio_amps_probe(&g);
     CHECK(audio_amps_configure(&g, fsm, fsm_bytes, 1) == AudioAmpsOk);
+    CHECK(audio_amps_read(&g) == 0);
     CHECK(audio_amps_start_capped(&g, 255, UINT32_MAX) == AudioAmpsOk);
     for (int i = 0; i < 4; ++i) CHECK(m.amp[i].reg[FS19XX_REG_VOLCTRL] >> 8 == FS19XX_GAIN_HARD_LIMIT && m.amp[i].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE);
     CHECK(audio_amps_unmute(&g) == AudioAmpsOk);
@@ -218,6 +227,51 @@ int main(void)
     }
     audio_amps_hold(&g);
     CHECK(audio_amps_mute(&g) == 0 && audio_amps_start_capped(&g, 160, 160) == AudioAmpsErrState);
+
+    // level 5's read-back on a slot whose I2C interface is gone (wedged: nothing answers it, and a soft reset over I2C cannot reach
+    // it): the slot is brought up again on its OWN reset line (asserted 10 ms, released, 5 ms: the group's probe timings), probed,
+    // configured once more and read: the group passes, all four down and released, and the slot starts with the others
+    model();
+    audio_amps_init(&g, &io);
+    audio_amps_probe(&g);
+    CHECK(audio_amps_configure(&g, fsm, fsm_bytes, 1) == AudioAmpsOk);
+    m.amp[2].wedged = 1;
+    const unsigned wedged = m.events, notes = m.notes;
+    CHECK(audio_amps_read(&g) == 0 && audio_amps_all_down(&g) && g.configured == 0xf && g.released && g.amp[2].state == Fs19xxReady);
+    CHECK(m.ev[wedged].kind == 'R' && m.ev[wedged].slot == 2 && m.ev[wedged].value == 0);
+    CHECK(m.ev[wedged + 1].kind == 'R' && m.ev[wedged + 1].slot == 2 && m.ev[wedged + 1].value == 1);
+    CHECK(m.ev[wedged + 1].at - m.ev[wedged].at == FS19XX_RESET_HOLD_US && !m.amp[2].wedged);
+    for (int i = 0; i < 4; ++i) CHECK(m.amp[i].released);   // the other three lines were not touched
+    unsigned lines = 0, others = 0;
+    for (unsigned i = wedged; i < m.events; ++i) {   // its line alone, once: then this slot's configure again and nothing of the others
+        if (m.ev[i].kind == 'R') lines++;
+        else others += m.ev[i].slot != 2;
+    }
+    CHECK(lines == 2 && others == 0);
+    CHECK(m.notes == notes + 19);   // the first reading's six budgets, one line per retry, and the budget's own: logged through the bus's note
+    CHECK(audio_amps_start(&g, 160) == AudioAmpsOk && g.started == 0xf);
+    audio_amps_hold(&g);
+
+    // a start before the read-back: refused (the amplifiers are still unchecked), nothing powered up; the amplifier asked first
+    // is Failed until the next level 5, and all four are left down
+    model();
+    audio_amps_init(&g, &io);
+    audio_amps_probe(&g);
+    CHECK(audio_amps_configure(&g, fsm, fsm_bytes, 1) == AudioAmpsOk);
+    CHECK(audio_amps_start(&g, 160) == AudioAmpsErrStart && !g.started && g.amp[0].state == Fs19xxFailed);
+    for (int i = 0; i < 4; ++i) CHECK(m.amp[i].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN);
+    // the stepped start refuses the same way: the transition fails at its prepare, nothing written
+    model();
+    audio_amps_init(&g, &io);
+    audio_amps_probe(&g);
+    CHECK(audio_amps_configure(&g, fsm, fsm_bytes, 1) == AudioAmpsOk);
+    const unsigned quiet = m.events;
+    AudioAmpsTransition t;
+    audio_amps_begin_start(&g, &t, 160, 160);
+    CHECK(t.phase == AudioAmpsStartPrepare);
+    audio_amps_step(&g, &t, clock_us, 0);
+    CHECK(t.result == AudioAmpsErrStart && t.phase == AudioAmpsIdle && g.amp[0].state == Fs19xxFailed && m.events == quiet);
+    CHECK(m.long_notes == 0);
     printf("PASS amps: %u checks\n", checks);
     return 0;
 }
