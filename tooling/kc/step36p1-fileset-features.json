@@ -18,5 +18,15 @@
     "entry": "com.unixnu.driver.PianoCdsp",
     "section": ["__TEXT", "__cstring"],
     "strings": ["share reserved global-sync with CDSP and HLOS", "XO proxy", "CO0 enable mask"]
+  },
+  "PianoCdsp global-sync reservation": {
+    "entry": "com.unixnu.driver.PianoCdsp",
+    "section": ["__TEXT", "__literal16"],
+    "hex": ["00006082000000000000100000000000"]
+  },
+  "PianoFastrpc masked compute stream table": {
+    "entry": "com.unixnu.driver.PianoFastrpc",
+    "section": ["__TEXT", "__const"],
+    "hex": ["c1190000210c0000010c4000410c4000"]
   }
 }
