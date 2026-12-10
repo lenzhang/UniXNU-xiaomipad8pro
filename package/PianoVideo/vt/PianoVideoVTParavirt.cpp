@@ -54,6 +54,7 @@ constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting
 constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
 constexpr unsigned MaxSurfaces = contract::kMaxSidebandSurfaces;
 constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
+constexpr unsigned InFlightEntries = 16;         // one in-flight request record per open user client
 
 // Row 66 R1 (the wallpaper that yielded to a player): a parked/lease-pending session keeps asking
 // and the transport keeps refusing it, which used to cost one full line per refused message. The
@@ -118,8 +119,29 @@ volatile uint32_t droidvm_vtpv_selectors[8];
 volatile uint32_t droidvm_vtpv_notify_calls, droidvm_vtpv_notify_type, droidvm_vtpv_notify_result, droidvm_vtpv_buffer_fail;
 volatile uint32_t droidvm_vtpv_closes;
 struct droidvm_vtpv_record droidvm_vtpv_log[LogEntries];
+// Each open user client is handed one of these slots for the request that is inside its transport call:
+// written before the call and dropped after it, unless the call makes the copy a kept record in the ring
+// above. A call that never returns leaves its request here. The slots are handed out round-robin at open.
+struct droidvm_vtpv_record droidvm_vtpv_inflight[InFlightEntries];
+volatile uint32_t droidvm_vtpv_inflight_next;
 volatile uint64_t droidvm_vtpv_capture_pa;
 int piano_video_vt_attach(void);
+}
+
+// One request's bounded copy for the rings: who sent it, its header, its IOSurfaces and its first payload bytes.
+static void noteRecord(droidvm_vtpv_record &r, uint32_t seq, int pid, uint64_t length, const uint8_t *bytes,
+                       const uint32_t *ids, unsigned surfaceCount) {
+    r.seq = seq;
+    r.pid = uint32_t(pid);
+    r.length = uint32_t(length);
+    r.type = big32(bytes + 8);
+    r.flags = big32(bytes + 12);
+    memcpy(r.uuid, bytes + 16, sizeof r.uuid);
+    r.request = big64(bytes + 32);
+    r.surface_count = surfaceCount;
+    for (unsigned i = 0; i < surfaceCount; ++i) r.surfaces[i] = ids[i];
+    memset(r.payload, 0, sizeof r.payload);
+    memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
 }
 
 // The first message of each type and direction, whole, into the capture region.
@@ -193,6 +215,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     uint64_t capacity;
     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
     void *host;
+    unsigned inflight;   // this client's slot in droidvm_vtpv_inflight
     uint8_t uuids[32][16];
     unsigned uuidCount;
     static bool sendToGuest(void *transport, const uint8_t *bytes, uint32_t size);
@@ -215,6 +238,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
     owner = task;
     // start()/worker context need not be the process that opened the IOUC.
     ownerPid = -1;
+    inflight = uint32_t(__atomic_fetch_add(&droidvm_vtpv_inflight_next, 1u, __ATOMIC_RELAXED)) % InFlightEntries;
     strlcpy(ownerName,"?",sizeof ownerName);
     proc_t process = task ? (proc_t)get_bsdtask_info(task) : nullptr;
     if (process) {
@@ -361,30 +385,27 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     }
     const uint32_t seq = droidvm_vtpv_messages;
     droidvm_vtpv_messages = seq + 1;
+    // Before the transport call, where the diagnostics here always were: the request's copy goes to this
+    // client's in-flight slot and the frame log has its received count. A call that never returns (the
+    // transport waiting on a session lock whose holder is stuck) leaves the request in that slot, where
+    // no other client's message can displace it; a call that comes back keeps the copy as a ring record
+    // or drops it below.
+    droidvm_vtpv_record &pending = droidvm_vtpv_inflight[inflight];
+    noteRecord(pending, seq, ownerPid, length, bytes, ids, surfaceCount);
+    if (trace)
+        IOLog("PianoVideo: vt message %c%c%c%c received count %u\n", char(checked.type >> 24), char(checked.type >> 16), char(checked.type >> 8), char(checked.type), droidvm_vtpv_messages);
     const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, surfaceCount) : -1;
-    // Row 66 R1: the refused-message note and its trace snapshot. A refused message is noted and
-    // snapshots only on this pid's first refusal and on each summary line, never per message, the
-    // frame log or not; an accepted message keeps its per-message snapshot and decision line under
-    // the frame log, as before.
+    // Row 66 R1: the refused-message note, its record and its capture. A refused message keeps a record
+    // and is captured only on this pid's first refusal and on each summary line, never per message, the
+    // frame log or not; an accepted message is kept under the frame log, as before. So the ring never
+    // fills with a parked wallpaper's refusals.
     uint32_t since = 0;
     const RefusedNoteKind note = rc ? refusedNote(ownerPid, &since) : RefusedNoteQuiet;
     if (rc ? note != RefusedNoteQuiet : trace) {
-        droidvm_vtpv_record &r = droidvm_vtpv_log[seq % LogEntries];
-        r.seq = seq;
-        r.pid = uint32_t(ownerPid);
-        r.length = uint32_t(length);
-        r.type = big32(bytes + 8);
-        r.flags = big32(bytes + 12);
-        memcpy(r.uuid, bytes + 16, sizeof r.uuid);
-        r.request = big64(bytes + 32);
-        r.surface_count = surfaceCount;
-        for (unsigned i = 0; i < surfaceCount; ++i) r.surfaces[i] = ids[i];
-        memset(r.payload, 0, sizeof r.payload);
-        memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
+        droidvm_vtpv_log[seq % LogEntries] = pending;
         captureMessage(bytes, uint32_t(length), 0);
     }
-    if (trace)
-        IOLog("PianoVideo: vt message %c%c%c%c received count %u\n", char(checked.type >> 24), char(checked.type >> 16), char(checked.type >> 8), char(checked.type), droidvm_vtpv_messages);
+    memset(&pending, 0, sizeof pending);   // the call is over: the in-flight copy is dropped, kept or not
     if (note == RefusedNoteFirst)
         IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
     else if (note == RefusedNoteSummary)

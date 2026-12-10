@@ -245,9 +245,11 @@ struct SurfacePublisher {
 // carry, so the source itself needs no test branch of its own.
 struct kmod_info_t { char name[64]; };
 inline kmod_info_t g_kernel_kmod_info{{"PianoVideo"}};
+// The kernel's answers to the module load piano_video_vt_attach() runs before it publishes anything: a
+// module handle, then kIOReturnSuccess (an IOReturn, as in the kernel).
 struct OSMetaClass {
   static void *preModLoad(const char *){return (void *)1;}
-  static bool postModLoad(void *){return true;}
+  static IOReturn postModLoad(void *){return 0;}
 };
 #define OSTypeAlloc(type) new type
 #define OSDeclareDefaultStructors(name)

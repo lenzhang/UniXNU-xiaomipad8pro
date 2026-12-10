@@ -444,12 +444,20 @@ static void capabilitiesTests(bool wide,bool hevcL61=false){
 #include "../vt/PianoVideoVTParavirt.cpp"
 
 static std::atomic<int> stubHostRc{0};   // every message's transport answer, chosen by the case
+// What the scripted transport does with a message. Unset, it answers at once with the case's status; a
+// concurrency case installs a script that parks the calling thread inside the call, or holds the threads of
+// one round at a barrier.
+struct TransportScript { virtual ~TransportScript() = default; virtual int answer() = 0; };
+static std::atomic<TransportScript *> transportScript{nullptr};
 extern "C" {
 bool droidvm_vthost_available() {return true;}
 void *droidvm_vthost_client_open(void *, bool (*)(void *, const uint8_t *, uint32_t), void *, int, vtclient::Identity) {return (void *)1;}
 void droidvm_vthost_client_close(void *) {}
 void droidvm_vthost_uuid_removed(void *, const uint8_t *) {}
-int droidvm_vthost_message(void *, const uint8_t *, uint32_t, const uint32_t *, unsigned) {return stubHostRc.load();}
+int droidvm_vthost_message(void *, const uint8_t *, uint32_t, const uint32_t *, unsigned) {
+  if (TransportScript *script = transportScript.load()) return script->answer();
+  return stubHostRc.load();
+}
 void piano_video_late_init_PianoVideoVTParavirt() {}   // the class registration the real module load runs
 }
 
@@ -482,17 +490,30 @@ struct ParavirtClient {
   ~ParavirtClient() { uc->clientClose(); uc->free(); uc->release(); }
 };
 
-// A refused (or accepted) dfrm through the real selector 3: the session UUID the client
-// registered and one request id, answered by whatever the scripted transport was set to.
-static void sendDfrm(ParavirtClient &c, uint64_t request) {
+// One request through the real selector 3 without a CHECK, so a case can send from its own thread and read
+// the result afterwards: the session UUID the client registered and one request id, answered by whatever the
+// scripted transport does. Any type passes under that UUID; dfrm is the wallpaper's.
+struct Sent { bool posted = false, matched = false; uint64_t status = 0; };
+static Sent postMessage(ParavirtClient &c, uint64_t request, uint32_t type = vtwire::cc("dfrm")) {
   vtwire::Writer w(static_cast<uint8_t *>(c.send->getBytesNoCopy()), uint32_t(c.send->data.size()));
-  w.header(vtwire::cc("dfrm"), vtwire::FlagRequest, kSession, request);
-  CHECK(w.ok() && w.size() == vtwire::HeaderBytes);
-  uint64_t length = vtwire::HeaderBytes, status = 0;
+  w.header(type, vtwire::FlagRequest, kSession, request);
+  Sent s;
+  s.posted = w.ok() && w.size() == vtwire::HeaderBytes;
+  uint64_t length = vtwire::HeaderBytes;
   IOExternalMethodArguments a{};
-  a.scalarInputCount = 1; a.scalarInput = &length; a.scalarOutputCount = 1; a.scalarOutput = &status;
-  CHECK(c.uc->externalMethod(3, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess);
-  CHECK(status == uint64_t(int64_t(stubHostRc.load())));
+  a.scalarInputCount = 1; a.scalarInput = &length; a.scalarOutputCount = 1; a.scalarOutput = &s.status;
+  s.posted = s.posted && c.uc->externalMethod(3, &a, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+  s.matched = s.status == uint64_t(int64_t(stubHostRc.load()));
+  return s;
+}
+static void sendDfrm(ParavirtClient &c, uint64_t request) {
+  const Sent s = postMessage(c, request);
+  CHECK(s.posted && s.matched);
+}
+// The same with a request type of the case's choosing.
+static void sendTyped(ParavirtClient &c, uint64_t request, uint32_t type) {
+  const Sent s = postMessage(c, request, type);
+  CHECK(s.posted && s.matched);
 }
 
 // The trace snapshots this pid's messages took: ring records written under its pid.
@@ -501,6 +522,75 @@ static unsigned countSnapshots(uint32_t pid) {
   for (const auto &r : droidvm_vtpv_log) if (r.pid == pid) ++found;
   return found;
 }
+
+// The record of one of a pid's requests in a ring, or null (a dropped record is all zero, as a never-used slot).
+static const droidvm_vtpv_record *recordIn(const droidvm_vtpv_record *ring, unsigned entries, uint32_t pid, uint64_t request) {
+  for (unsigned i = 0; i < entries; ++i) if (ring[i].pid == pid && ring[i].request == request) return ring + i;
+  return nullptr;
+}
+// The kept records of the trace ring, and the copies that are inside their transport call right now.
+static const droidvm_vtpv_record *keptRecord(uint32_t pid, uint64_t request) {
+  return recordIn(droidvm_vtpv_log, LogEntries, pid, request);
+}
+static const droidvm_vtpv_record *inFlightRecord(uint32_t pid, uint64_t request) {
+  return recordIn(droidvm_vtpv_inflight, InFlightEntries, pid, request);
+}
+
+// The capture region publish() allocates: one slot per kept message, its length at +0, its direction at +4
+// and the message itself at +8. Whether a request is the captured message of its type and direction.
+static bool captured(uint32_t direction, uint32_t type, uint64_t request) {
+  if (!capture) return false;
+  IOLockLock(captureLock);
+  const auto *region = static_cast<const uint8_t *>(capture->getBytesNoCopy());
+  bool found = false;
+  for (unsigned i = 0; i < CaptureEntries; ++i) {
+    const uint8_t *slot = region + i * CaptureBytes;
+    uint32_t used = 0, dir = 0;
+    memcpy(&used, slot, 4);
+    memcpy(&dir, slot + 4, 4);
+    if (used && dir == direction && big32(slot + 8 + 8) == type && big64(slot + 8 + 32) == request) found = true;
+  }
+  IOLockUnlock(captureLock);
+  return found;
+}
+
+// A transport call that never returns: the sending thread is parked inside droidvm_vthost_message(), as the
+// real transport parks on a session lock whose holder is stuck, until the case lets it go. `parked()` is
+// true once the thread is in there, and everything it wrote before the call is visible to the case then.
+struct BlockedTransport : TransportScript {
+  std::mutex mutex;
+  std::condition_variable signal;
+  unsigned arrived = 0;   // the threads parked inside the call
+  bool go = false;
+  int answer() override {
+    std::unique_lock<std::mutex> held(mutex);
+    ++arrived;
+    signal.notify_all();
+    signal.wait(held, [this] { return go; });
+    return stubHostRc.load();
+  }
+  // True once that many senders are parked: everything they wrote before their call is visible to the case then.
+  bool parked(unsigned parties = 1) {
+    std::unique_lock<std::mutex> held(mutex);
+    return signal.wait_for(held, std::chrono::seconds(20), [this, parties] { return arrived >= parties; });
+  }
+  void release() {
+    std::lock_guard<std::mutex> held(mutex);
+    go = true;
+    signal.notify_all();
+  }
+};
+// One message sent on its own thread, with that thread's kernel log kept for the case. The destructor lets a
+// parked call return and joins, so a failed CHECK cannot leave the thread behind.
+struct ParkedSender {
+  BlockedTransport &transport;
+  std::vector<std::string> log;
+  Sent sent;
+  std::thread thread;
+  ParkedSender(BlockedTransport &t, ParavirtClient &c, uint64_t request) : transport(t),
+      thread([this, &c, request] { ioLogCapture = &log; sent = postMessage(c, request); }) {}
+  ~ParkedSender() { if (thread.joinable()) { transport.release(); thread.join(); } }
+};
 
 // The decision lines of a captured log by kind: the refused first lines (the summary line carries the same
 // decision words, so it is told apart first), the summary lines, the per-message trace lines ("received count")
@@ -520,6 +610,8 @@ static NoteLines noteLines(const std::vector<std::string> &log) {
 
 static void refusedNoteTests() {
   const int parkStatus = -12903;   // kBadState: the parked/lease-pending dfrm answer
+  // The kernel's own attach: the service is published with its capture region, as a client finds it.
+  CHECK(piano_video_vt_attach() == 0 && capture && captureLock);
   {
     // The burst a parked wallpaper drives: 1000 refused messages from one pid give today's
     // full line once, then one summary line per 60 s carrying the refusals since it.
@@ -607,6 +699,95 @@ static void refusedNoteTests() {
     pianovideo::decodeQuiet = 1;
     ioLogCapture = nullptr;
   }
+  {
+    // What the transport's answer decides: the real capture takes a refused message on this pid's first
+    // refusal and on each summary line only, never per message, the frame log or not; an accepted message
+    // is captured under the frame log only. Each type is fresh here, so the capture keeps exactly that request.
+    ParavirtClient picker(107);
+    stubHostRc = parkStatus;
+    testClockMs = 1;
+    sendTyped(picker, 501, vtwire::cc("dcan"));   // the first refusal
+    CHECK(captured(0, vtwire::cc("dcan"), 501));
+    sendTyped(picker, 502, vtwire::cc("dsta"));   // a quiet refusal
+    CHECK(!captured(0, vtwire::cc("dsta"), 502));
+    testClockMs = 61000;   // one window later
+    sendTyped(picker, 503, vtwire::cc("dsta"));   // the summary line
+    CHECK(captured(0, vtwire::cc("dsta"), 503) && !captured(0, vtwire::cc("dsta"), 502));
+    stubHostRc = 0;
+    sendTyped(picker, 504, vtwire::cc("decs"));   // accepted, the frame log off
+    CHECK(!captured(0, vtwire::cc("decs"), 504));
+    pianovideo::decodeQuiet = 0;
+    sendTyped(picker, 505, vtwire::cc("decs"));   // accepted under the frame log
+    CHECK(captured(0, vtwire::cc("decs"), 505));
+    pianovideo::decodeQuiet = 1;
+    testClockMs = 0;
+  }
+  {
+    // A transport call that never returns. The request's record and the received count exist before the
+    // call, and under the frame log the received-count line is logged already: the evidence of what went
+    // into the stuck call does not wait for the call to come back.
+    ParavirtClient stuck(106);
+    stubHostRc = parkStatus;
+    testClockMs = 1;
+    const uint32_t before = droidvm_vtpv_messages;
+    BlockedTransport blocked;
+    transportScript = &blocked;
+    pianovideo::decodeQuiet = 0;
+    ParkedSender sender(blocked, stuck, 401);
+    CHECK(blocked.parked());
+    CHECK(droidvm_vtpv_messages == before + 1);
+    const droidvm_vtpv_record *inFlight = inFlightRecord(106, 401);
+    CHECK(inFlight && inFlight->seq == before && inFlight->type == vtwire::cc("dfrm") && inFlight->flags == vtwire::FlagRequest);
+    CHECK(noteLines(sender.log).perMessage == 1);   // logged before the call, not after it
+    pianovideo::decodeQuiet = 1;
+    blocked.release();
+    sender.thread.join();
+    transportScript = nullptr;
+    CHECK(sender.sent.posted && sender.sent.matched);
+    CHECK(!inFlightRecord(106, 401));   // the call is over: the in-flight copy is dropped
+    CHECK(keptRecord(106, 401) && countSnapshots(106) == 1);   // a first refusal keeps a ring record
+    // The next refusal is in its slot while its call runs too; it comes back quiet and leaves nothing.
+    {
+      BlockedTransport again;
+      transportScript = &again;
+      ParkedSender next(again, stuck, 402);
+      CHECK(again.parked() && inFlightRecord(106, 402));
+      again.release();
+      next.thread.join();
+    }
+    transportScript = nullptr;
+    CHECK(!inFlightRecord(106, 402) && !keptRecord(106, 402) && keptRecord(106, 401) && countSnapshots(106) == 1);
+    // An accepted message is in its slot while its call runs as well; without the frame log it leaves nothing.
+    stubHostRc = 0;
+    {
+      BlockedTransport again;
+      transportScript = &again;
+      ParkedSender next(again, stuck, 403);
+      CHECK(again.parked() && inFlightRecord(106, 403));
+      again.release();
+      next.thread.join();
+    }
+    transportScript = nullptr;
+    CHECK(!inFlightRecord(106, 403) && !keptRecord(106, 403));
+    // One window after its first refusal the pid's next refusal is the summary event, and it stays.
+    stubHostRc = parkStatus;
+    testClockMs = 61000;
+    sendDfrm(stuck, 404);
+    CHECK(keptRecord(106, 404) && countSnapshots(106) == 2);
+    testClockMs = 0;
+  }
+  {
+    // Two clients inside their transport call at once, a player and a parked wallpaper: each request sits in
+    // its own client's in-flight slot, so neither can displace the other.
+    ParavirtClient player(108), wallpaper(109);
+    BlockedTransport blocked;
+    transportScript = &blocked;
+    ParkedSender first(blocked, player, 601), second(blocked, wallpaper, 602);
+    CHECK(blocked.parked(2));
+    CHECK(inFlightRecord(108, 601) && inFlightRecord(109, 602));
+  }
+  transportScript = nullptr;
+  CHECK(!inFlightRecord(108, 601) && !inFlightRecord(109, 602));
 }
 
 int main() {
@@ -744,5 +925,5 @@ int main() {
     CHECK(!vtcontract::jpegReply(jh,reply,67)); // a reply that does not fit is refused whole, never truncated
   }
   formatScratchTests();
-  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PV-JPEG-no-hardware PASS; refused-note 4/4; format scratch 9/9");return 0;
+  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PV-JPEG-no-hardware PASS; refused-note 7/7; format scratch 9/9");return 0;
 }
