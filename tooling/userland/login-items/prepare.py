@@ -39,6 +39,8 @@ def prepare(source, output, trust):
     monitor_files = [f for f in all_files if f['unit'] == 'piano-monitor-app' or stage.BUNDLED_AGENT.fullmatch(f['dest'])]
     loose = {f['dest']: '/Library/LaunchAgents/' + f['name'] for f in monitor_files if stage.BUNDLED_AGENT.fullmatch(f['dest'])}
     loose[stage.MONITOR] = '/Library/LaunchAgents/com.unixnu.piano-monitor.plist'
+    companions = stage.DESKTOP_UNITS - {'piano-first-login', 'piano-monitor-app'} | {'piano-power-settings'}
+    rebuild = {f['unit'] for f in all_files if f['unit'] in companions and f['dest'] not in by_dest}
     legacy = set(loose.values())
     if not (legacy <= by_dest.keys() or all(f['dest'] in by_dest for f in monitor_files)):
         raise SystemExit('expected the legacy Piano login layer or a complete Piano Monitor app')
@@ -60,7 +62,7 @@ def prepare(source, output, trust):
     selected = {}
     for f in all_files:
         dest, unit = f['dest'], f['unit']
-        if f not in monitor_files and unit != 'piano-first-login' and not dest.endswith('-loginwindow.plist'):
+        if f not in monitor_files and unit not in rebuild and unit != 'piano-first-login' and not dest.endswith('-loginwindow.plist'):
             continue
         data = sealed[dest] if dest in sealed else stage.build_file(f, output.parent / 'build').read_bytes()
         info = dict(f, on=flags[unit])
@@ -96,6 +98,12 @@ def prepare(source, output, trust):
         built.append((dict(unit=unit, kind=kind, on=on == '1', mode=mode, owner=f'{user}:{group}', staged=staged,
                            dest=dest, name=Path(dest).name, label=label, sha256=stage.sha(data)), data))
     built.extend(selected.values())
+    hashes = stage.seal_desktop(plan, built)
+    cdhashes = {h for archs in hashes.values() for h in archs.values()}
+    cdhashes.update(stage.macho_cdhash(data) for f, data in selected.values()
+                    if f['trust'] and data[:4] == stage.MACHO)
+    packed, added = stage.add_trust(trust.read_bytes(), cdhashes, rekey_release=True)
+    stage.check_desktop_trust(hashes, packed)
     tree = stage.staging_tree(plan, built)
     output.mkdir(parents=True, exist_ok=True)
     stage.sync_tree(output / 'staging', tree)
@@ -120,19 +128,15 @@ def prepare(source, output, trust):
         stage.sha((source / 'SHA256SUMS').read_bytes()), stage.sha(tree['SHA256SUMS'][0]), stage.sha(archive), stage.sha(rollback_sums)]) + '\n')
     for name in ('live-apply-item.sh', 'live-revert-item.sh', 'migrate.sh'):
         shutil.copy2(HERE / name, output / name)
-    binary = selected[stage.MONITOR][1]
-    cdhash = stage.macho_cdhash(binary)
-    print(f'{stage.MONITOR} CDHash={cdhash}')
-    if trust:
-        packed, added = stage.add_trust(trust.read_bytes(), [cdhash])
-        (output / 'kernel.macho.trustcache').write_bytes(packed)
-        print(f'release trust cache: {len(added)} added, {int.from_bytes(packed[:4], "little")} modules')
+    (output / 'kernel.macho.trustcache').write_bytes(packed)
+    print(f'{stage.MONITOR} CDHash={next(iter(hashes[stage.MONITOR].values()))}')
+    print(f'release trust cache: {len(added)} added, {int.from_bytes(packed[:4], "little")} modules')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('installed_stage', type=Path)
     parser.add_argument('output', type=Path)
-    parser.add_argument('--installed-trust', type=Path)
+    parser.add_argument('--installed-trust', type=Path, required=True)
     args = parser.parse_args()
     prepare(args.installed_stage.resolve(), args.output.resolve(), args.installed_trust)

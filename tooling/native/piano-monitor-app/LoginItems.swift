@@ -7,6 +7,13 @@ enum LoginItems {
   static let commands = ["--run-agent", "--configure-login-items", "--revert-login-items", "--verify-login-items", "--login-status"]
   static let directory = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents")
   static let main = "main"
+  static let mainOptOutKey = "MonitorLaunchAtLoginOptOut"
+
+  static func setMainEnabled(_ enabled: Bool) throws {
+    if enabled { try SMAppService.mainApp.register() }
+    else { try SMAppService.mainApp.unregister() }
+    UserDefaults.standard.set(!enabled, forKey: mainOptOutKey)
+  }
 
   struct Failure: Error, CustomStringConvertible {
     let description: String
@@ -66,6 +73,7 @@ enum LoginItems {
                                               appropriateFor: nil, create: true).appendingPathComponent("PianoMonitor")
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let url = folder.appendingPathComponent("login-items-v1.plist")
+    let mainOptOut = UserDefaults.standard.bool(forKey: mainOptOutKey)
     if command == "--verify-login-items" {
       let receipt = try PropertyListDecoder().decode(Receipt.self, from: Data(contentsOf: url))
       guard receipt.configured == desired else { throw Failure("installed login-item profile differs") }
@@ -73,7 +81,8 @@ enum LoginItems {
         let current = status(name)
         // The in-app toggle unregisters mainApp. A system-settings opt-out of a
         // bundled agent is represented by requiresApproval.
-        guard current == .enabled || current == .requiresApproval || (name == main && current == .notRegistered) else {
+        let ownerOptOut = name == main && (current == .notRegistered || (mainOptOut && current == .notFound))
+        guard current == .enabled || current == .requiresApproval || ownerOptOut else {
           throw Failure("\(name) registration status \(current.rawValue)")
         }
       }
@@ -81,13 +90,13 @@ enum LoginItems {
     }
     guard command != "--revert-login-items" || desired.isEmpty else { throw Failure("unexpected revert arguments") }
     try configure(desired, receiptURL: url, removing: command == "--revert-login-items",
-                  status: status, register: register,
+                  mainOptOut: mainOptOut, status: status, register: register,
                   unregister: { try service($0).unregister() })
     if desired.contains(main) && status(main) == .enabled { print("main-enabled") }
   }
 
   static func configure(_ desired: Set<String>, receiptURL url: URL, removing: Bool,
-                        status: (String) -> SMAppService.Status, register: (String) throws -> Void,
+                        mainOptOut: Bool = false, status: (String) -> SMAppService.Status, register: (String) throws -> Void,
                         unregister: (String) throws -> Void) throws {
     var receipt = try FileManager.default.fileExists(atPath: url.path)
       ? PropertyListDecoder().decode(Receipt.self, from: Data(contentsOf: url)) : Receipt()
@@ -102,10 +111,19 @@ enum LoginItems {
       receipt.configured.remove(name)
       try save()
     }
-    for name in desired.subtracting(receipt.configured).sorted() {
-      // One status read per query point. A never-registered service has no BTM record and reads
-      // .notFound, not .notRegistered; register() is what creates the record.
+    for name in desired.sorted() {
+      let configured = receipt.configured.contains(name)
       let current = status(name)
+      // An upgrade can lose a BTM record while the installer journal survives.
+      // Leave owner-disabled services alone and repair missing records.
+      if configured && current != .notFound { continue }
+      if name == main && mainOptOut && (current == .notFound || current == .notRegistered) {
+        if !configured {
+          receipt.configured.insert(name)
+          try save()
+        }
+        continue
+      }
       var final = current
       if current == .notRegistered || current == .notFound {
         receipt.added.insert(name)

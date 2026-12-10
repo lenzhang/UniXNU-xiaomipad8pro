@@ -63,6 +63,16 @@ import ServiceManagement
     } catch is LoginItems.Failure {}
     try configure([])
     precondition(calls == ["add missing"] && states["missing"] == .notFound)
-    print("12 login-item checks passed (journal, retry, partial replay, owner opt-out, profile change, rollback, prior state, replay, empty profile, notFound registers once, notFound never unregisters)")
+    states = ["main": .enabled]
+    calls = []
+    try configure(["main"])
+    states["main"] = .notFound
+    try configure(["main"])
+    precondition(calls == ["add main"] && states["main"] == .enabled)
+    states["main"] = .notFound
+    try LoginItems.configure(["main"], receiptURL: url, removing: false, mainOptOut: true,
+      status: { states[$0] ?? .notFound }, register: { _ in fatalError("owner opt-out was ignored") },
+      unregister: { _ in fatalError("owner opt-out was ignored") })
+    print("14 login-item checks passed (journal, retry, partial replay, owner opt-out, profile change, rollback, prior state, replay, empty profile, notFound registers once, notFound never unregisters, lost record repair, persistent opt-out)")
   }
 }

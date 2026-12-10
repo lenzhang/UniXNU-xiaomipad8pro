@@ -200,6 +200,7 @@ HEALTHY = [
     ["-stats pid,mem", "170   1903M\n170   1905M+\n", 0, 0, None],
     ["machdep.piano_sleep", SLEEP.format(suspends=1, last=90091, who="rtc"), 0, 0, None],
     ["console-uid=", "console-uid=501\nfinder=up", 0, 0, None],
+    ["codesign --verify --strict", "PianoMonitor: sealed and running in the console session", 0, 0, None],
     ["piano-userland/pmset-defaults", PMSET_SKIPPED, 0, 0, None],
     ["machdep.piano_wifi_ps", "1\n1", 0, 0, None],
     ["print-disabled", DISABLED, 0, 0, None],
@@ -314,6 +315,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ['BEGINSWITH "PianoVideo: V"', LOG + VBRING_QUARANTINE],   # pad2 step-2 KC e09b37ed: the SMMU bank failed, the core quarantined
     ["-stats pid,mem", "170   1903M\n170   1990M+\n"],
     ["console-uid=", "console-uid=0\nfinder=down"],
+    ["codesign --verify --strict", "PianoMonitor.app: a sealed resource is missing or invalid"],
     ["piano-userland/pmset-defaults", PMSET_SKIPPED + PMSET_SET_BATTERY],
     ["machdep.piano_wifi_ps", "0\n1"],
     ["print-disabled", DISABLED_OFF],
@@ -340,7 +342,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=29 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=30 FAIL=0 SKIP=4 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"clock-early-boot", "vp9-first-psc-no-quarantine", "sleep-no-selfwake", "sleep-no-spurious-keyboard-wake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -356,7 +358,7 @@ class RunnerTests(unittest.TestCase):
                                             "display-state-consistent", "backlight-auto", "flips-over-copies-while-lit",
                                             "smmu-translation-on", "ncm-no-ntb-in-timeouts", "video-core-not-quarantined",
                                             "aerial-one-session", "video-arena-kva", "video-bring-up-no-quarantine", "ws-mem-flat-idle",
-                                            "hid-login-console-session",
+                                            "hid-login-console-session", "piano-monitor-desktop",
                                             "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled",
                                             "lock-screen-setting-untouched", "spotlight-flags-not-rewritten",
                                             "lw-quiet-active-resumed-at-login", "wifi-menu-join-600-ping",
@@ -364,7 +366,7 @@ class RunnerTests(unittest.TestCase):
                                             "pon-history-snapshot"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=26 SKIP=4", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=27 SKIP=4", result.stdout)
         self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])

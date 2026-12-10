@@ -65,11 +65,7 @@ apply)
         mv "$work/userland" "$stage"
     fi
     retire_unreceipted
-    sh "$stage/install.sh" --live
-    # Run synchronously when already logged in. The queued launchd instance
-    # shares this helper's lock, so it can observe only a pending or a done request.
-    "$R/usr/local/libexec/piano-first-login"
-    sh "$stage/install.sh" --check
+    run_installer
     ;;
 revert)
     if [ ! -e "$before" ] && verify "$stage" "$old" 2>/dev/null; then

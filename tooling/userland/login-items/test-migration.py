@@ -60,6 +60,7 @@ def exercise(source, update, temp):
     shim = fixtures.LAUNCHCTL.replace('  print)', '''  asuser) shift; uid=$1; shift
     [ "$1 $2 $3 $4" = "sudo -H -u #$uid" ] || exit 70
     shift 4
+    case "$1" in /usr/bin/pkill) exit 0 ;; /usr/bin/pgrep) exit 1 ;; esac
     if [ "$1" = /usr/bin/open ]; then
         [ "$2" = -g ] && [ "$3" = "$PIANO_USERLAND_ROOT/Applications/PianoMonitor.app" ] || exit 70
         echo open >> "$L/opens"
@@ -224,5 +225,7 @@ if __name__ == '__main__':
             from prepare import prepare
             args.before, args.prepared = Path(tmp) / 'legacy', Path(tmp) / 'prepared'
             legacy_layer(args.before)
-            prepare(args.before, args.prepared, None)
+            trust = Path(tmp) / 'installed.trustcache'
+            trust.write_bytes(bytes(4))
+            prepare(args.before, args.prepared, trust)
         exercise(args.before.resolve(), args.prepared.resolve(), Path(tmp))

@@ -14,17 +14,17 @@ bin=$app/Contents/MacOS/PianoMonitor
 jobs=$app/Contents/Library/LaunchAgents
 fail() { echo "piano-first-login: $*" >&2; exit 1; }
 mode=${1:---run}
-case "$mode" in --queue|--run|--check|--revert) ;; *) fail 'unknown operation' ;; esac
+case "$mode" in --queue|--run|--run-live|--check|--revert) ;; *) fail 'unknown operation' ;; esac
 if [ "$mode" = --revert ] && [ ! -d "$state" ]; then exit 0; fi
 if [ "$mode" = --check ]; then
     [ -d "$state/pending" ] || fail 'first-login queue missing'
 else
-    mkdir -p "$state/pending" "$state/done" "$state/started" "$state/failed"
+    mkdir -p "$state/pending" "$state/done" "$state/started" "$state/failed" "$state/applied"
 fi
 # Serialize a launchd activation with a live layer swap. The synchronous installer
 # path already holds fd 9 and calls us with the same lock identity.
 install_lock=${state%/*}/install.lock
-if [ "$mode" = --run ] && [ "${PIANO_USERLAND_LOCK_HELD:-}" != "$install_lock" ]; then
+if { [ "$mode" = --run ] || [ "$mode" = --run-live ]; } && [ "${PIANO_USERLAND_LOCK_HELD:-}" != "$install_lock" ]; then
     exec 9>>"$install_lock"
     lockf -s -t 30 9 || fail 'installer busy'
 fi
@@ -39,6 +39,24 @@ accounts() {
 }
 user_app() {
     launchctl asuser "$uid" sudo -H -u "#$uid" "$bin" "$@"
+}
+# Use the Aqua account's authority and the full GUI command, excluding this
+# bundle's CLI invocations and any same-named binary at an unrelated path.
+menu_command='(/System/Volumes/Data)?/Applications/PianoMonitor[.]app/Contents/MacOS/PianoMonitor( -psn_[0-9_]+)?'
+in_aqua() { launchctl asuser "$uid" sudo -H -u "#$uid" "$@"; }
+stop_menu_bar() {
+    in_aqua /usr/bin/pkill -TERM -f -x -u "$uid" "$menu_command" || [ "$?" = 1 ] || return 1
+    tries=0
+    while :; do
+        if in_aqua /usr/bin/pgrep -q -f -x -u "$uid" "$menu_command"; then
+            [ "$tries" -lt 5 ] || return 1
+        else
+            [ "$?" = 1 ]
+            return
+        fi
+        tries=$((tries + 1))
+        sleep 1
+    done
 }
 ready() { launchctl print "gui/$uid" >/dev/null 2>&1; }
 # park FILE UID WHAT CODE: launchd reruns this job while the queue directory is
@@ -69,13 +87,18 @@ case "$mode" in
     done
     desired=$(awk -F '\t' '$3 == 1 && $9 == "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor" {print "main"}
       $3 == 1 && $9 ~ /^\/Applications\/PianoMonitor\.app\/Contents\/Library\/LaunchAgents\// {n=split($9,p,"/"); print p[n]}' "$manifest" | sort)
+    # Hash only bundle contents, so job flags and changes elsewhere do not
+    # restart a menu-bar app whose installed bytes are already current.
+    bundle=$(awk -F '\t' '$9 ~ /^\/Applications\/PianoMonitor\.app\/Contents\// {print $9, $7}' "$manifest" |
+             LC_ALL=C sort | shasum -a 256) || fail 'cannot fingerprint installed bundle'
+    bundle=${bundle%% *}
     if [ "$mode" = --check ]; then
         for f in "$state/pending"/* "$state/failed"/* "$state/done"/*; do
             [ -f "$f" ] || continue
-            # A queued request outranks a done registration, which outranks a parked failure.
+            # An unfinished update outranks the last completed registration.
             case "$f" in
-                "$state/done/"*) [ ! -f "$state/pending/${f##*/}" ] || continue ;;
-                "$state/failed/"*) [ ! -f "$state/done/${f##*/}" ] || continue ;;
+                "$state/done/"*) [ ! -f "$state/pending/${f##*/}" ] && [ ! -f "$state/failed/${f##*/}" ] || continue ;;
+                "$state/failed/"*) [ ! -f "$state/pending/${f##*/}" ] || continue ;;
             esac
             # failed/<uid> starts with its "failed <time> exit <code>" line.
             case "$f" in "$state/failed/"*) queued=$(tail -n +2 "$f") ;; *) queued=$(cat "$f") ;; esac
@@ -100,8 +123,12 @@ case "$mode" in
         exit 0
     fi
     uids=$(accounts) || fail 'cannot enumerate login accounts'
+    printf '%s\n' "$bundle" > "$state/bundle.new"
+    mv -f "$state/bundle.new" "$state/bundle"
     for uid in $uids; do
-        if [ -f "$state/done/$uid" ] && [ "$(cat "$state/done/$uid")" = "$desired" ] && [ ! -f "$state/started/$uid" ]; then
+        if [ -f "$state/done/$uid" ] && [ "$(cat "$state/done/$uid")" = "$desired" ] &&
+           [ "$(cat "$state/applied/$uid" 2>/dev/null)" = "$bundle" ] &&
+           [ ! -f "$state/started/$uid" ] && [ ! -f "$state/failed/$uid" ]; then
             rm -f "$state/pending/$uid"
             continue
         fi
@@ -109,7 +136,9 @@ case "$mode" in
         mv -f "$state/request.new" "$state/pending/$uid"
         rm -f "$state/failed/$uid"
     done ;;
---run)
+--run|--run-live)
+    bundle=$(cat "$state/bundle" 2>/dev/null) || bundle=
+    failed=0
     for f in "$state/pending"/*; do
         [ -f "$f" ] || continue
         uid=${f##*/}
@@ -117,24 +146,32 @@ case "$mode" in
         set -- --configure-login-items
         while IFS= read -r name; do [ -z "$name" ] || set -- "$@" "$name"; done < "$f"
         : > "$state/started/$uid"
-        result=$(user_app "$@") || { park "$f" "$uid" 'registration failed' $?; continue; }
-        # The bundle CLI has exited before Launch Services looks for a running
-        # instance. A failed first open is parked with the request and retried
-        # at the next install or boot.
-        if [ "$result" = main-enabled ] && ! grep -qx main "$state/done/$uid" 2>/dev/null; then
-            launchctl asuser "$uid" sudo -H -u "#$uid" /usr/bin/open -g "$app" ||
-                { park "$f" "$uid" 'first open failed' $?; continue; }
+        result=$(user_app "$@") || { park "$f" "$uid" 'registration failed' $?; failed=1; continue; }
+        applied=$(cat "$state/applied/$uid" 2>/dev/null) || applied=
+        # Wait until the configuration CLI exits before Launch Services looks
+        # for a running app. Stop any old menu-bar instance before reopening.
+        if [ "$result" = main-enabled ] &&
+           { [ "$applied" != "$bundle" ] || ! grep -qx main "$state/done/$uid" 2>/dev/null; }; then
+            if [ "$applied" != "$bundle" ]; then
+                stop_menu_bar ||
+                    { park "$f" "$uid" 'menu-bar reload failed' $?; failed=1; continue; }
+            fi
+            in_aqua /usr/bin/open -g "$app" ||
+                { park "$f" "$uid" 'first open failed' $?; failed=1; continue; }
         fi
+        printf '%s\n' "$bundle" > "$state/applied/$uid.new"
+        mv -f "$state/applied/$uid.new" "$state/applied/$uid"
         mv -f "$f" "$state/done/$uid"
         rm -f "$state/started/$uid"
-    done ;;
+    done
+    if [ "$mode" = --run-live ]; then exit "$failed"; fi ;;
 --revert)
     for f in "$state/started"/* "$state/done"/*; do
         [ -f "$f" ] || continue
         uid=${f##*/}
         ready || fail "log in as uid $uid before reverting its registrations"
         user_app --revert-login-items || fail "unregister failed for uid $uid"
-        rm -f "$state/done/$uid" "$state/started/$uid"
+        rm -f "$state/done/$uid" "$state/started/$uid" "$state/applied/$uid"
     done
     rm -f "$state/pending/"* "$state/failed/"* ;;
 esac

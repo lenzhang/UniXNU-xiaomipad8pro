@@ -157,7 +157,7 @@ struct PopoverView: View {
         Toggle("Launch at login", isOn: Binding(
           get: { SMAppService.mainApp.status == .enabled },
           set: { on in
-            do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+            do { try LoginItems.setMainEnabled(on) }
             catch {}
           }))
         Spacer()

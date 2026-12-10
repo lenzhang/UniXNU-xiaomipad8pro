@@ -42,7 +42,9 @@ class PrepareOverlay(unittest.TestCase):
         before = tmp / 'before'
         stage.sync_tree(before, stage.staging_tree({}, staged))
 
-        prepare(before, tmp / 'prepared', None)
+        trust = tmp / 'installed.trustcache'
+        trust.write_bytes(bytes(4))
+        prepare(before, tmp / 'prepared', trust)
         rows, files = stage.read_staging(tmp / 'prepared/staging')
         by_dest = {r[8]: r for r in rows}
         self.assertNotIn(legacy, by_dest)

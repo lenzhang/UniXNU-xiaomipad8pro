@@ -36,6 +36,8 @@ case "$1" in
     shift 4
     echo "$uid ${*#"$PIANO_USERLAND_ROOT"}" >> "$L/calls"
     case "$1" in
+      /usr/bin/pkill) exit 0 ;;
+      /usr/bin/pgrep) exit 1 ;;
       /usr/bin/open) key=open ;;
       "$PIANO_USERLAND_ROOT''' + MONITOR + r'''") key=monitor ;;
       *) exit 70 ;;
@@ -174,6 +176,34 @@ class FirstLogin(unittest.TestCase):
                 for folder in ('pending', 'started', 'failed'):
                     self.assertEqual(self.entries(folder), [])
                 self.assertEqual(self.logged(), [])
+
+    def test_live_update_refreshes_an_initialized_gui_and_retries_failed_open(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                tmp = self.fixture(Path(shell).name)
+                self.run_worker(shell, '--run')
+                changed = MANIFEST.replace("0" * 64, "a" * 64, 1)
+                write(tmp / 'new.tsv', changed)
+                write(self.launchd / 'calls', '')
+                self.run_worker(shell, '--queue', str(tmp / 'new.tsv'))
+                self.exit_code('open', 1)
+                self.run_worker(shell, '--run-live', status=1)
+                proc = self.run_worker(shell, '--check', str(tmp / 'new.tsv'), status=1)
+                self.assertIn('registration pending for uid 501', proc.stderr)
+                self.assertEqual(self.entries('failed'), ['501'])
+                self.assertEqual(self.entries('pending'), [])
+                self.exit_code('open', 0)
+                self.run_worker(shell, '--queue', str(tmp / 'new.tsv'))
+                self.run_worker(shell, '--run-live')
+                pattern = '(/System/Volumes/Data)?/Applications/PianoMonitor[.]app/Contents/MacOS/PianoMonitor( -psn_[0-9_]+)?'
+                cycle = [f'501 {MONITOR} --configure-login-items {AGENT} main',
+                         f'501 /usr/bin/pkill -TERM -f -x -u 501 {pattern}',
+                         f'501 /usr/bin/pgrep -q -f -x -u 501 {pattern}',
+                         f'501 /usr/bin/open -g {BUNDLE}']
+                self.assertEqual(self.calls(), cycle * 2)
+                self.run_worker(shell, '--queue', str(tmp / 'new.tsv'))
+                self.run_worker(shell, '--run-live')
+                self.assertEqual(self.calls(), cycle * 2)
 
     def test_queue_accepts_a_plain_agent_for_a_bundled_job_the_manifest_turns_off(self):
         # r5u9r 12-08 21:37: the installed lineage ships the nine Aqua jobs as /Library/LaunchAgents agents with their bundled

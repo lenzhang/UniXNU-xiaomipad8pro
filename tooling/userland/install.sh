@@ -726,10 +726,13 @@ retire_stale_user_app() {
   say "$user_app: stale per-user copy moved to $backup (revert in $USER_APP_RECEIPT)"
 }
 
+first_login_queued=0
 if [ "$FAILED" = 0 ] && awk -F '\t' -v file="$FIRST_LOGIN" '$9 == file && $3 == 1 {seen=1} END {exit !seen}' "$S/manifest.tsv"; then
   if [ "$MODE" = --check ]; then first_mode=--check; else first_mode=--queue; fi
   if /usr/bin/codesign --verify --strict "$R/Applications/PianoMonitor.app"; then
-    retire_stale_user_app && retire_legacy_aqua_agents && "$R$FIRST_LOGIN" "$first_mode" "$S/manifest.tsv" || FAILED=1
+    if retire_stale_user_app && retire_legacy_aqua_agents && "$R$FIRST_LOGIN" "$first_mode" "$S/manifest.tsv"; then
+      first_login_queued=1
+    else FAILED=1; fi
   else say 'Piano Monitor seal failed; first-login registration refused'; FAILED=1; fi
 fi
 
@@ -795,6 +798,13 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   if launchctl bootstrap "$d" "$R$dest" 2> /dev/null; then say "$label: loaded in $d"
   else say "$label: launchctl bootstrap $d failed"; FAILED=1; fi
 done < "$S/manifest.tsv"
+
+# Complete registration for an existing Aqua session before returning from a
+# live install. Accounts without a GUI domain stay queued for the launchd job.
+if [ "$MODE" = --live ] && [ "$FAILED" = 0 ] && [ "$first_login_queued" = 1 ]; then
+  PIANO_USERLAND_LOCK_HELD="$STATE/install.lock" "$R$FIRST_LOGIN" --run-live ||
+    { say 'Piano Monitor live registration or launch failed'; FAILED=1; }
+fi
 
 result=ok
 [ "$FAILED" = 0 ] || result=failed
