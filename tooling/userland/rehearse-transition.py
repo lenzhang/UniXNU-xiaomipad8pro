@@ -3,7 +3,7 @@
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 """Rehearse an installed-stage -> full-stage update with the real on-tablet installer on a scratch root (no tablet, no root, no launchd).
 
-  rehearse-transition.py --old STAGE --new STAGING [--work DIR] [--json FILE]
+  rehearse-transition.py --old STAGE --new STAGING [--installer INSTALL.SH] [--work DIR] [--json FILE]
 
 STAGE is a copy of the installed staging directory, STAGING a `stage.py --live` output's staging directory (full-userland.py's
 DIR/live/staging). install.sh --boot installs the old stage into a scratch root (test-stage.py's Rig: a root directory, launchctl and
@@ -60,7 +60,7 @@ def launchd_calls(rig):
     return [c for c in rig.calls if c.split()[0] in ('bootout', 'bootstrap', 'kickstart')]
 
 
-def rehearse(old, new, work):
+def rehearse(old, new, work, installer=None):
     problems = []
     rig = ts.Rig(work, '/bin/sh')
 
@@ -75,7 +75,7 @@ def rehearse(old, new, work):
     problems += [f'after the old install: {d}: {w}' for d, w in bad]
     loaded_before = rig.loaded()
     put(new)
-    code, out = rig.run('--live')
+    code, out = rig.run('--live', installer)
     updates = launchd_calls(rig)
     if code:
         problems.append(f'--live of the new stage failed (rc {code}): {out[-400:]}')
@@ -84,10 +84,10 @@ def rehearse(old, new, work):
     dropped = sorted(d for d in old_rows if d not in new_rows)
     problems += [f'dropped row still on the root: {d}' for d in dropped if rig.root(d).exists() or rig.root(d).is_symlink()]
     loaded_after = rig.loaded()
-    code, out = rig.run('--live')
+    code, out = rig.run('--live', installer)
     if code or launchd_calls(rig):
         problems.append(f'a second --live is not a no-op (rc {code}, calls {launchd_calls(rig)})')
-    code, out = rig.run('--check')
+    code, out = rig.run('--check', installer)
     if code:
         problems.append(f'--check after the update fails: {out[-300:]}')
     return {'problems': problems, 'old_rows': len(old_rows), 'new_rows': len(new_rows), 'dropped_rows': dropped,
@@ -99,13 +99,15 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--old', type=Path, required=True)
     p.add_argument('--new', type=Path, required=True)
+    p.add_argument('--installer', type=Path,
+                   help='installer used on the target stage, for rolling back across a receipt-format change')
     p.add_argument('--work', type=Path)
     p.add_argument('--json', type=Path)
     a = p.parse_args()
     with tempfile.TemporaryDirectory(prefix='transition-') as tmp:
         work = a.work or Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
-        result = rehearse(a.old.resolve(), a.new.resolve(), work)
+        result = rehearse(a.old.resolve(), a.new.resolve(), work, a.installer.resolve() if a.installer else None)
     print(f'old stage {result["old_rows"]} rows -> new stage {result["new_rows"]} rows; {len(result["dropped_rows"])} dropped, '
           f'{len(result["launchd_calls"])} launchd calls, {result["still_loaded"]} jobs stay loaded')
     for title, key in (('dropped rows', 'dropped_rows'), ('launchd calls', 'launchd_calls'), ('jobs unloaded', 'unloaded'), ('jobs newly loaded', 'newly_loaded')):

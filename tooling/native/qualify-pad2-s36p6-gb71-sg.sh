@@ -780,9 +780,9 @@ host_main() {
         cp -c "$out/tools/"{fastrpc-probe,libcdsprpc.dylib,libcalculator_skel.so} "$transfer/tools/"
         inputs+=(tools/fastrpc-probe tools/libcdsprpc.dylib tools/libcalculator_skel.so)
     fi
-    cp -c "$kit/rollback-userland/pad2/"{apply-update.sh,userland-update.tar} "$transfer/s3/"
+    cp -c "$kit/rollback-userland/pad2/"{apply-update.sh,userland-update.tar,install-rollback.sh} "$transfer/s3/"
     cp -c "$out/ul-s36p6/live/"{apply-update.sh,userland-update.tar} "$transfer/s36p6/"
-    (cd "$transfer" && shasum -a 256 "${inputs[@]}" {s3,s36p6}/{apply-update.sh,userland-update.tar} > SHA256SUMS)
+    (cd "$transfer" && shasum -a 256 "${inputs[@]}" {s3,s36p6}/{apply-update.sh,userland-update.tar} s3/install-rollback.sh > SHA256SUMS)
     tar -cf - -C "$transfer" . | remote 600 "tar -xpf - -C '$spool'"
     remote 120 "cd '$spool' && shasum -a 256 -c SHA256SUMS"
     rm -rf -- "$transfer"

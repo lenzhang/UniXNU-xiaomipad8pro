@@ -424,9 +424,12 @@ class Rig:
         stage.sync_tree(self.tmp / 'stage', tree)
         return tree
 
-    def run(self, mode='--boot'):
+    def run(self, mode='--boot', installer=None):
         (self.tmp / 'launchd/calls').write_text('')
-        r = sh([self.shell, str(self.tmp / 'stage/install.sh'), mode], timeout=120, env=self.env, capture_output=True, text=True)
+        stage_path = self.tmp / 'stage'
+        script = installer if installer is not None else stage_path / 'install.sh'
+        env = self.env if installer is None else dict(self.env, PIANO_USERLAND_STAGE=str(stage_path))
+        r = sh([self.shell, str(script), mode], timeout=120, env=env, capture_output=True, text=True)
         self.calls = (self.tmp / 'launchd/calls').read_text().splitlines()
         return r.returncode, r.stdout + r.stderr
 
