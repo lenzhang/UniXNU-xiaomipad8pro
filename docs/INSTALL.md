@@ -59,8 +59,9 @@
   区间内（旧 FD 会原样使用它）；每次确认启动后，它读取这次启动探测到的规划（`/chosen` 的 `dram-base`、`dram-size`、
   `piano-memory-plan`），把探测到的 DRAM 顶端和这台设备自己的顶端一起写进运行日志。这是一行日志，不会中止安装。
 - **随固定配置一起退出的启动参数：** `piano-gpu-mem-cap-mib`、`piano-extra-ram*`、`piano-video-4k`、`piano-gpu-tier`（kext 不再读），
-  以及 `vm_compression_limit=1572864`（压缩池的 6 GiB 定值；k27 0137 在没有该参数时按内核管理的内存定池的大小，显式给出时仍然
-  生效）。`data-volatile-mib` / `data-volatile-reserve-mib` 仍由 NativeRamBlock 读取，保留。
+  以及 `vm_compression_limit=1572864`（压缩池的 6 GiB 定值；显式给出时仍把池定在 N × 4096 字节）。k27 0146 起池是 XNU 自己的阶梯，
+  但它放不进本内核映射的 48 GiB 窗口（8/12/16/24 GB 每一行都如此）：带 0146 的内核在这些机器上必须带着该参数才能启动。
+  `data-volatile-mib` / `data-volatile-reserve-mib` 仍由 NativeRamBlock 读取，保留。
 
 ### 电脑与输入
 

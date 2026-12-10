@@ -31,8 +31,8 @@ what a builder, an installer and a user meet. The pages from [History](#history)
   `package/include/PianoRam.h` (`rangeUnmanaged`); an FD without 0006 has no plan to adopt them. The gate outcomes are on the panel
   before anything is adopted (`memory-plan pil gate (a)/(b)/(c)`).
 - **The kernel manages it all.** Excluded ranges inside the window and the DRAM outside it adopted (k27 0130 to 0134); every
-  budget a share of the memory the kernel manages (k27 0137): the compressor pool is `6144/13308` of it, at least 2 GiB, which is
-  the 6 GiB the old line pinned on the 16 GB unit's window.
+  budget a share of the memory the kernel manages (k27 0137), except the compressor pool, which is XNU's own ladder again (k27 0146): its
+  reservation does not fit this kernel's 48 GiB kmem window on any unit of the 8/12/16/24 GB line, so a booting kernel still pins the pool.
 - **The drivers are clients of the VM.** Each asks which pages are memory (`package/include/PianoRam.h` over the k27 0136 KPI)
   and takes pages only while it needs them: a video arena per session (IMPL-WP4), GPU connections that park and purgeable BOs
   (IMPL-WP5), a camera lease on demand and a Wi-Fi window sized from its rings (IMPL-WP6), a Data store budget by managed memory.
@@ -65,7 +65,7 @@ what a builder, an installer and a user meet. The pages from [History](#history)
 | `piano-gpu-tier` | Retired with the GPU tier (IMPL-WP3). The kernel's write-combining runs (k27 0077/0089) are inert under the probed window and are still removed |
 | `piano-video-4k` | Retired with the 4K reservation (IMPL-WP4): the arena is per session |
 | `piano-gpu-mem-cap-mib`, `piano-gpu-user-vm` | Retired with the GPU cap and its fallback (IMPL-WP5) |
-| `vm_compression_limit` | Off every profile (IMPL-WP8): k27 0137 sizes the pool; given, the argument still pins it |
+| `vm_compression_limit` | Pins the pool when given (pages). Off every profile while k27 0137 sized it (IMPL-WP8); with k27 0146 the pool is XNU's ladder, which this kernel's kernel map cannot hold on the 8/12/16/24 GB units: a booting kernel of this line needs the argument again |
 | `data-volatile-mib`, `data-volatile-reserve-mib` | Kept: NativeRamBlock still reads them (a `max_mem` default, no prefill) |
 
 ## History

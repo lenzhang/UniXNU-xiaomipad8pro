@@ -68,8 +68,9 @@ probe's input and the plan it must give; the MemoryPlan host tests build from th
   plan that boot probed (`/chosen` `dram-base`, `dram-size`, `piano-memory-plan`) and logs the probed DRAM top against the unit's
   own. A log line; it never stops an install.
 - **Boot arguments retired with the fixed profiles:** `piano-gpu-mem-cap-mib`, `piano-extra-ram*`, `piano-video-4k`,
-  `piano-gpu-tier` (no kext reads them), and `vm_compression_limit=1572864` (the compressor pool's 6 GiB pin: k27 0137 sizes the
-  pool from the memory the kernel manages when the argument is absent; given, it still pins it). `data-volatile-mib` /
+  `piano-gpu-tier` (no kext reads them), and `vm_compression_limit=1572864` (the compressor pool's 6 GiB pin: given, it pins the
+  pool to N * 4096 bytes). Since k27 0146 the pool is XNU's own ladder, which does not fit this kernel's 48 GiB kmem window on the
+  8/12/16/24 GB units: a booting kernel needs the argument again. `data-volatile-mib` /
   `data-volatile-reserve-mib` are still read by NativeRamBlock and stay.
 
 ### Computers and inputs
