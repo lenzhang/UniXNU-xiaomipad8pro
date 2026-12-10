@@ -60,6 +60,7 @@ fi
 # PIANO_KC_ONLY=1: stop after the collection and its checks (out/k27/kc-k27-native.bin, build-kc.log); no seed staging, no image. For
 # host checks of a kext list (e.g. a profile) without a boot image.
 KC_ONLY=${PIANO_KC_ONLY:-0}
+KC_OUT=${PIANO_KC_OUT:-out/k27/kc-k27-native.bin}
 if [ "${PIANO_USBHOST_A2:-1}" = 1 ]; then
   export PIANO_USBHOST_A2
   PIANO_USBHOST_STACK=1
@@ -234,23 +235,23 @@ if p.is_file():
     p.write_text(json.dumps(d, indent=2) + '\n')
 PY
 fi
-NATIVE='' tooling/kc/build-kc-k27.sh "${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}" out/k27/kc-k27-native.bin \
+NATIVE='' tooling/kc/build-kc-k27.sh "${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}" "$KC_OUT" \
   ${DESCRIPTORS[@]+"${DESCRIPTORS[@]}"} ${EXTRA_NATIVE[@]+"${EXTRA_NATIVE[@]}"} > out/k27/build-kc.log 2>&1 || { tail -5 out/k27/build-kc.log; exit 1; }
 # The Bluetooth daemon requires the real consumer UC, while its hardware dependencies
 # must stay inert on this board. Check the linked metadata, not just the descriptor.
 if [ "$BT_STACK_CHECK" = 1 ]; then
-  python3 tooling/k27/check-bluetooth-stack.py out/k27/kc-k27-native.bin >&2 || exit 1
+  python3 tooling/k27/check-bluetooth-stack.py "$KC_OUT" >&2 || exit 1
 fi
 # Check the opt-in USB host stack's resource gates and single nub client.
 if [ "${PIANO_USBHOST_STACK:-0}" = 1 ]; then
-  python3 tooling/k27/check-usbhost-stack.py out/k27/kc-k27-native.bin >&2 || { rm -f out/k27/kc-k27-native.bin; exit 1; }
+  python3 tooling/k27/check-usbhost-stack.py "$KC_OUT" >&2 || { rm -f "$KC_OUT"; exit 1; }
 fi
-if [ "$KC_ONLY" = 1 ]; then echo "PIANO_KC_ONLY=1: out/k27/kc-k27-native.bin ($(wc -c < out/k27/kc-k27-native.bin | tr -d ' ') bytes), no image" >&2; exit 0; fi
+if [ "$KC_ONLY" = 1 ]; then echo "PIANO_KC_ONLY=1: $KC_OUT ($(wc -c < "$KC_OUT" | tr -d ' ') bytes), no image" >&2; exit 0; fi
 # PIANO_TRUST / PIANO_SEED: another trust cache and Data seed for a test (e.g. tooling/k27/stage-soft-metal.py's, with a staged plugin).
 # The Data store (docs/data-store.md): out/ram opens it (data-persist=2) only when its seed is the installed one (PIANO_INSTALLED_SEED in
 # ~/.config/piano/env), else Data is volatile; build-ram-images.py prints which on stderr. PIANO_DATA_PERSIST=0|1|2 overrides it,
 # PIANO_DATA_STORE_REPLACE=1|<8 hex> and PIANO_DATA_STORE_FLATTEN=1 add data-store-replace / data-store-flatten=1.
-COMMON=(--fd out/fd/piano-uefi-A-bundled.fd --fd-name A-bundled --kc out/k27/kc-k27-native.bin --trust "${PIANO_TRUST:-$BASE_TRUST}"
+COMMON=(--fd out/fd/piano-uefi-A-bundled.fd --fd-name A-bundled --kc "$KC_OUT" --trust "${PIANO_TRUST:-$BASE_TRUST}"
         --seed "${PIANO_SEED:-$BASE_SEED}" --adt "${PIANO_ADT:-$ADT_OUT}" --utc "$(date +%s)")
 # The dump image only lets our UEFI read the previous run's log; its XNU never touches the Data store (data-persist=0), so a dump
 # image with another seed cannot reset the store of the installed system (docs/persistent-boot.md).

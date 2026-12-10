@@ -55,7 +55,8 @@ For another 27.3 build, set `K273_PINS` to its pins document and `K273_INPUTS` t
 the IPSW members under their build number, the decoded KC at `kc/kc273-mac17j.bin`, and the matching root under `root/`.
 `tooling/k273/ipsw-members.py fetch --archive VERIFIED.ipsw --out DIR` stages members from a local IPSW after its whole-file
 SHA-256 has been checked. The xHCI build takes a fixture for the selected collection through `PIANO_XHCI_ABI`.
-Set `PIANO_KC_ONLY=1` to build the collection before the matching root and Data seed are ready.
+Set `PIANO_KC_ONLY=1` to build the collection before the matching root and Data seed are ready, and `PIANO_KC_OUT` to place the
+collection and its link records on a separate volume.
 
 ## Kernel collection and staged userland
 

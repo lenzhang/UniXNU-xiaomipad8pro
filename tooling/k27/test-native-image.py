@@ -195,6 +195,12 @@ class ImageBuildTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(json.loads((repo / 'descriptors').read_text()),
                              [str(output / f'{name}.json') for name in names])
+            alternate = Path(temp) / 'artifact output/alternate.bin'
+            result = subprocess.run(cmd, cwd=temp, env=dict(k273_env, PIANO_KC_OUT=str(alternate)),
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(alternate.is_file())
+            self.assertTrue(alternate.with_suffix('.sha256').is_file())
             # A direct link with explicit inputs needs neither tree nor legacy tools.
             direct_env = {key: value for key, value in k273_env.items() if key != 'PIANO_K27_TREE'}
             direct_env['HOME'] = temp
