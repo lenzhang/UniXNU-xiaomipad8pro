@@ -271,7 +271,7 @@ once); the fixed level (mode 2) has no power caps and ignores it. One line per c
 | `piano-cpufreq-boost=S` | 0 | (2026-11-14, `docs/boot-time.md` §11) the boot boost: every cluster that allows LEVEL_SET at its sustained level (3532.8 / 4089.6 MHz) from the start until S s of uptime (0..3600), the cluster thermal limit (`piano-cpufreq-hot`, 90 C) on top in every mode, then the mode's own level; implies `piano-cpufreq=1` (whose clusters then go back to the level the boot stages left: ~2.0 / ~1.0 GHz on 2026-11-14's boots). Ran on the tablet 2026-11-15 (probe ufs5): the clocks were the boot-time lever, but the 120-s boost peaked 97.3 C against the 92 C line (the cluster limit's ladder traded levels against an all-core ramp and its release let the peaks re-climb), so the boost now carries its own back-off (`-step` / `-end` below). Lines: `cpufreq: boot boost: ...` and `cpufreq: boot boost back-off: ...` at the start, `domain N: boot boost at M MHz (uptime T ms)`, `domain N: boost: capped at N C: M MHz` per step, `boost: N C ends the boot boost (the thermal back-off, ...)`, `domain N: boot boost over at S s of uptime / at N C: ...`. Host test `thermal_host` testBoost |
 | `piano-cpufreq-boost-cap=<MHz>` | 0 | the boost no faster than that (both clusters) |
 | `piano-cpufreq-boost-step=<C>` / `-end=<C>` | 88 / 90 | (2026-11-15, ufs5r3) the boost's own thermal back-off, absolute C on the hottest CPU sensor of both clusters (Cluster.h `cpuHottest`): at `-step` the boost's own cap steps one level down per `piano-thermal-fast-ms` — never up again in that boot, unlike the cluster limit, which releases — and at `-end` the boost is over at once (every domain takes its boost-over transition on that poll). `-step=0`: the end alone. Host test `thermal_host` testBoost |
-| `piano-cpufreq-hot` / `-release` / `-cut` | 90 / hot - 5 / 125 - margin | cluster thermal limit (modes 2, 3), absolute C for every cpu-* zone; since 2026-11-12 a 90 C ceiling by default, at every `piano-thermal` level (P9: §8 item 8), never above a zone's stock passive trip (105 / 118 C: a higher value is that trip); `-hot=0`: the stock trips with their hysteresis (the old default) |
+| `piano-cpufreq-hot` / `-release` / `-cut` | 95 / hot - 5 / 125 - margin | Cluster thermal limit at every `piano-thermal` level. Explicit trips from 40 to 105 °C apply to both clusters. Higher values remain bounded by each zone's stock DT passive trip (105 or 118 °C). `piano-cpufreq-hot=0` uses the stock DT trips and, for the ordinary governor release, their 5 or 8 °C hysteresis. See §15 for full OPP. |
 | `piano-thermal-adc=N` | 0 | B6 (§12): 0 off (no SPMI access); 1 the eleven board thermistors on the PMIC ADC (writes: the ADC SDAM's conversion bytes); 2 the same with each round's raw codes. Implies `piano-thermal=1` |
 | `piano-thermal-adc-s` | `-log-s` (30) | the ADC round period, 5..3600 s (the first round right after the start survey, after `-delay`) |
 | `piano-thermal-sleep-mask=1` | 0 | a system sleep also masks the threshold interrupts (the suspend hooks, §5); 0: the thread is parked only |
@@ -948,8 +948,8 @@ boot default `piano-cpufreq-fullopp`, 1 since 2026-11-24 gpu/throttle1), acting 
   cap is the table's top (`piano-cpufreq-hpm0/1`).
 - **Battery limit** (every stock scene): at or under 3 % 1785.6 / 1401.6 MHz, at or under 1 % 1363.2 / 1401.6 MHz, cleared at 4 %
   / 2 % (PianoPower's `CurrentCapacity`, read every 10 s); no burst or boost while it holds.
-- **Silicon rule**: the cpu zones' stock passive trip 95 C (`piano-cpufreq-hot=95`), released under `piano-cpufreq-fullopp-release`
-  (87 C: the stock 8 C hysteresis) one level per `piano-cpufreq-fullopp-rise-ms` (100; §14's policies keep `piano-cpufreq-rise-ms`,
+- **Silicon rule**: the configured passive trip (95 °C by default), normally released under `piano-cpufreq-fullopp-release`
+  (87 °C by default, with earlier recovery in §16) one level per `piano-cpufreq-fullopp-rise-ms` (100; §14's policies keep `piano-cpufreq-rise-ms`,
   1000); no temperature gate on bursts and boosts beyond the thermal limit itself (`piano-cpufreq-fullopp-gate=1` keeps §14's). The
   critical cut (125 C - margin) and the protection policy stay as they are.
 - **Launch clamp** (2026-11-29, `machdep.piano_cpufreq_launch_clamp`, root 0/1, boot default `piano-cpufreq-launch-clamp`, 1; host
@@ -1025,21 +1025,19 @@ The owner's direction of 2026-11-29 13:3x: macOS draws more power than Android, 
 comfort limits as long as the hardware temperatures stay safe. `Envelope.h` (portable, host tests `envelope_host`) replaces the
 stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay as they are.
 
-- **Junction**: the CPU governor steps down at 95 °C or an earlier configured trip. In High Power with `perf=1`, full OPP,
-  the safety-envelope policy, valid skin under 40.5 °C and a normal battery, it recovers one OPP per configured recovery
-  interval under 92 °C. The full-OPP default elsewhere is 87 °C. An explicit `piano-cpufreq-fullopp-release` takes priority.
-  Losing the cool recovery conditions resets the recovery timer. Emergency trips remain in force.
-- **Hard CPU skin cap**: the governor limits c0/c1 to 748.8/1017.6 MHz from 42.5 °C using either skin policy, including
-  fixed frequencies, launch and boot boosts, and pins. It clears below 41.5 °C and holds through missing readings. It
-  composes with the other limits, including the 47 °C emergency rung. `machdep.piano_cpufreq_state` reports
-  `cool_recovery` and `skin_safety_mhz`.
+- **Junction**. `piano-cpufreq-hot` defaults to 95 °C, accepts explicit 40–105 °C settings, and uses the stock 105/118 °C DT
+  passive trips when set to `0`. In High Power with `perf=1`, `fullopp=1`, the safety-envelope policy, valid skin under 40.5 °C
+  and a normal battery, the governor recovers one OPP per configured recovery interval below 92 °C. A configured passive trip
+  at or below 92 °C keeps the ordinary full-OPP release (87 °C by default, bounded by the trip). An explicit
+  `piano-cpufreq-fullopp-release` also takes priority. `machdep.piano_cpufreq_state` reports whether the 92 °C release is
+  selected as `cool_recovery`. Changing the selection resets the recovery timer. Emergency trips remain in force.
 - **Skin touch safety** (`machdep.piano_cpufreq_skin_policy`, root 0/1, boot default `piano-cpufreq-skin-policy`, 1; 0 = the
   stock comfort scenes exactly as before), on the same virtual skin, in every Energy Mode:
 
   | virtual skin (rising; left 1 C under each trigger) | cpu0-5 | cpu6-7 | stock normal scene there (cpu0-5 / cpu6-7) |
   |---|---:|---:|---|
   | under 42 C | no cap (3532.8) | no cap (4320) | 2745.6 down to 1555.2 / 3072 down to 1401.6 (steps from 34-41 C) |
-  | 42 C | 2745.6 | 3072 | 1555.2 / 1401.6 |
+  | 42 C to below 43 C | 2745.6 | 3072 | 1555.2 / 1401.6 |
   | 43 C | 2400 | 2438.4 | 1555.2 / 1401.6 |
   | 44 C | 1996.8 | 1958.4 | 1555.2 / 1017.6 |
   | 44.5 C | 1555.2 | 1401.6 | 1555.2 / 1017.6 |

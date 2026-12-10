@@ -4,8 +4,7 @@
 //
 // The cluster's sensors are the zones with a CPU cooling map in the stock DT: cpu-0-* (tsens0 sensors 1..12) cool cpu0's policy,
 // cpu-1-* (tsens1 sensors 1..4) cpu6's (cpuss-* are monitoring only). Each sensor counts against the CPU ceiling (piano-cpufreq-hot,
-// default 90 C since 2026-11-12: P9, a governor image held cluster 0 at 3532 MHz and 102-105 C for 15 minutes with the stock 105 C
-// trip as the only limit) but never above its own zone's stock passive trip (105 C or 118 C), with the release point
+// default 95 C) but never above its own zone's stock passive trip (105 C or 118 C), with the release point
 // piano-cpufreq-release (default 5 C under the ceiling; with the stock trips each zone's hysteresis, 5 or 8 C), and against the
 // critical threshold (125 C - piano-thermal-margin, or piano-cpufreq-cut). hotDeci 0 is the stock trips (the old behaviour).
 // Ubuntu's history: one prime-core load heats a zone at ~200 C/s, so Linux polls these zones every 10 ms while passive;
@@ -25,16 +24,9 @@ struct ClusterTrips {
 };
 
 constexpr int32_t kNearDeci = 100;          // fast polling within 10 C of a trip
-constexpr int32_t kCeilingDeci = 900;       // PianoThermal.cpp's default piano-cpufreq-hot (90 C)
+constexpr int32_t kCeilingDeci = 900;       // the original P9 90 C ceiling used in host tests
 constexpr int32_t kCeilingHystDeci = 50;    // its default release: 5 C under it
-constexpr int32_t kMaxCpuTripDeci = 950, kCoolRecoveryDeci = 920;
-
-// A boot argument may set a more conservative trip. Zero requests the zone
-// default, still subject to the platform's junction ceiling.
-inline int32_t boundedCpuTripDeci(int32_t requested)
-{
-  return requested && requested < kMaxCpuTripDeci ? requested : kMaxCpuTripDeci;
-}
+constexpr int32_t kCoolRecoveryDeci = 920;  // full-OPP recovery in the cool High Power envelope
 
 // One sensor's trip and release point under the trips T: the ceiling (never above the zone's stock passive trip) or the stock
 // trip; the release point always under the trip.
@@ -66,6 +58,7 @@ inline ThermalInput clusterThermal(const Monitor &m, unsigned cluster, const Clu
     const int32_t hot = sensorHot(sn, t);
     const int32_t release = sensorRelease(sn, t);
     const int32_t cut = t.cutDeci ? t.cutDeci : sn.criticalDeci - t.marginDeci;
+    if (d > in.hottestDeci) in.hottestDeci = d;
     if (d - hot > in.hotExcessDeci) in.hotExcessDeci = d - hot;
     if (d - release > in.releaseExcessDeci) in.releaseExcessDeci = d - release;
     if (d >= cut) in.cut = true;

@@ -328,16 +328,17 @@ void readArgs()
   gArgs.clockMs = clampU(bootArg("piano-thermal-clock-ms", 100), 5, 100);
   gArgs.gpuMhz = clampU(bootArg("piano-thermal-gpu-mhz", 160), 100, 1100);   // the GPU ceiling at passive (160: the A830's floor)
   // The cluster thermal limit's thresholds (Cluster.h): the ceiling piano-cpufreq-hot, absolute degrees C for every cpu-* zone,
-  // default and highest 95 C, or the zone's passive trip if lower. The release point is piano-cpufreq-release (default:
-  // 5 C under the effective ceiling). The critical point is 125 C - margin unless piano-cpufreq-cut.
+  // default 95 C, with each zone's DT passive trip (105 C or 118 C) as its upper bound. Zero uses the DT trips and hysteresis.
+  // The release point is piano-cpufreq-release (default: 5 C under a configured ceiling). The critical point is 125 C - margin
+  // unless piano-cpufreq-cut is given.
   gArgs.hotC = clampU(bootArg("piano-cpufreq-hot", 95), 0, 118);   // c17.2 governance
   if (gArgs.hotC && gArgs.hotC < 40) gArgs.hotC = 40;
   gArgs.releaseC = clampU(bootArg("piano-cpufreq-release", 0), 0, 118);
   gArgs.cutC = clampU(bootArg("piano-cpufreq-cut", 0), 0, 125);
   // The silicon gate of bursts and boosts follows the ceiling unless given (perf-cpu2): open below ceiling - 15 C, end at ceiling - 5 C
-  // (90 C: 75 / 85; a 95 C trip: 80 / 90).
+  // (90 C: 75 / 85; a 95 C trip: 80 / 90); with the stock trips (hot 0) 90 / 100.
   {
-    const uint32_t ceil = uint32_t(boundedCpuTripDeci(int32_t(gArgs.hotC) * 10)) / 10;
+    const uint32_t ceil = gArgs.hotC ? gArgs.hotC : 105;
     if (!gArgs.gateOpenC) gArgs.gateOpenC = ceil - 15;
     if (!gArgs.gateEndC) gArgs.gateEndC = ceil - 5;
   }
@@ -351,15 +352,19 @@ char gTripsText[160];
 
 void buildTrips()
 {
-  gTrips.hotDeci = boundedCpuTripDeci(int32_t(gArgs.hotC) * 10);
+  gTrips.hotDeci = int32_t(gArgs.hotC) * 10;
   gTrips.releaseDeci = int32_t(gArgs.releaseC) * 10;
   gTrips.cutDeci = int32_t(gArgs.cutC) * 10;
   gTrips.marginDeci = int32_t(gArgs.marginC) * 10;
   gTripsFull = gTrips;
   gTripsFull.releaseDeci = int32_t(gArgs.fullReleaseC) * 10;
-  snprintf(gTripsText, sizeof gTripsText, "one level down per %u ms at %d C, up per 1 s under %d C, slowest at %u C",
-           gArgs.fastMs, gTrips.hotDeci / 10, sensorRelease(kMap[0].sensors[kMap[0].cpuFirst], gTrips) / 10,
-           gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
+  if (gTrips.hotDeci)
+    snprintf(gTripsText, sizeof gTripsText, "one level down per %u ms at %u C (the stock 105/118 C if lower), up per 1 s under %u C, "
+             "slowest at %u C", gArgs.fastMs, gArgs.hotC, gArgs.releaseC ? gArgs.releaseC : gArgs.hotC - 5,
+             gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
+  else
+    snprintf(gTripsText, sizeof gTripsText, "stock trips (cpu-* passive 105/118 C, hysteresis 5/8 C): one level down per %u ms, up "
+             "per 1 s, slowest at %u C", gArgs.fastMs, gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
 }
 const char *tripsText() { return gTripsText; }
 
@@ -685,7 +690,7 @@ struct PerfDomain {
   uint64_t totalNs[scmi::kMaxLevels];
 };
 PerfDomain gPd[kDomains];
-uint32_t gSkinSafetyKhz[kDomains], gCoolRecovery;
+uint32_t gCoolRecovery;
 // the boosts' shared state (written by the launch listener, the input platform function and the thread; section below)
 uint32_t gBoost = 1;
 uint64_t gLaunchNs, gInputNs;
@@ -817,7 +822,7 @@ char gBoardLine[480], gTransitionLine[192];
 int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  char buf[2804 + sizeof gBoardLine + sizeof gTransitionLine + 8];
+  char buf[2764 + sizeof gBoardLine + sizeof gTransitionLine + 8];
   if (!req->oldptr) return SYSCTL_OUT(req, nullptr, sizeof buf);
   const uint64_t now = nowNs();
   int at = snprintf(buf, sizeof buf, "perf=%u profile=%u above_refused=%u/%u tick_ms=%u skin_mC=%d skin_valid=%u skin_inputs=%#x "
@@ -890,10 +895,7 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   const auto bus = cpuBus::status();
   at = catf(buf, sizeof buf, at, " | cpu_bcm=%u ready=%u want_kBps=%u applied_kBps=%u changes=%u failures=%u park_failures=%u error=%d",
             unsigned(cpuIccEnabled()), bus.ready, bus.requestedKBps, bus.appliedKBps, bus.changes, bus.failures, bus.parkFailures, bus.error);
-  at = catf(buf, sizeof buf, at, " | cool_recovery=%u skin_safety_mhz=%u/%u",
-            __atomic_load_n(&gCoolRecovery, __ATOMIC_RELAXED),
-            __atomic_load_n(&gSkinSafetyKhz[0], __ATOMIC_RELAXED) / 1000,
-            __atomic_load_n(&gSkinSafetyKhz[1], __ATOMIC_RELAXED) / 1000);
+  at = catf(buf, sizeof buf, at, " | cool_recovery=%u", __atomic_load_n(&gCoolRecovery, __ATOMIC_RELAXED));
   if (gThermalLogLock) {
     IOLockLock(gThermalLogLock);
     if (gBoardLine[0]) at = catf(buf, sizeof buf, at, " | %s", gBoardLine);
@@ -1926,10 +1928,10 @@ void PianoThermal::cpuStart()
     __atomic_store_n(&gWalt, gArgs.walt, __ATOMIC_RELEASE);
     note("fullopp: machdep.piano_cpufreq_fullopp now %u (piano-cpufreq-fullopp): with perf policy >= 1 the whole table (tops %u / %u "
          "MHz, over sustained unless refused), the stock scenes by Energy Mode (Automatic / Low Power: normal, High Power: nolimits "
-         "51 C), the battery limit (<= 3 %%: 1785 / 1401, <= 1 %%: 1363 / 1401 MHz), the thermal limit at %d C normally released under %u C one "
+         "51 C), the battery limit (<= 3 %%: 1785 / 1401, <= 1 %%: 1363 / 1401 MHz), the thermal limit normally released under %u C one "
          "level per %u ms, %s; walt: machdep.piano_cpufreq_walt now %u (max of the latest window and the mean of %u, frequency-"
          "invariant); %s",
-         gArgs.fullopp, gArgs.hpmTop[0], gArgs.hpmTop[1], gTrips.hotDeci / 10, gArgs.fullReleaseC, gArgs.fullRiseMs,
+         gArgs.fullopp, gArgs.hpmTop[0], gArgs.hpmTop[1], gArgs.fullReleaseC, gArgs.fullRiseMs,
          gArgs.fullGate ? "the temperature gate of bursts and boosts kept (piano-cpufreq-fullopp-gate=1)"
                         : "no temperature gate of bursts and boosts beyond the thermal limit",
          gArgs.walt, perf::kWaltHist,
@@ -2243,7 +2245,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const int32_t boostLimitMilli = envOn ? perf::kEnvelopeBoostLimitMilli
                                   : fullNow ? perf::sceneTable(scene).boostLimitMilli : int32_t(gArgs.skinLimitC) * 1000;
   const PowerSource power = selection.power;
-  {
+  if (perfMode) {
     int32_t in5[perf::kSkinInputs] = {};
     uint32_t mask = 0;
     skin_ = adc::hookSkin(in5, mask);
@@ -2252,7 +2254,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     gSkinMilli = skin_.milliC;
     gSkinValid = skin_.valid;
     gSkinUsed = skin_.used;
-    if (perfMode && gArgs.skin)
+    if (gArgs.skin)
       for (unsigned d = 0; d < kDomains; ++d) skinCaps_[d].update(d, skin_);
     for (unsigned d = 0; d < kDomains; ++d) {   // the envelope's rungs, tracked whatever the policy (a switch starts from them)
       envCaps_[d].update(d, skin_.valid, skin_.milliC);
@@ -2377,8 +2379,10 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const unsigned packSource = perf::batteryTemp(adcBatt, skinIn_[perf::kSkinBattery], battChargeValid_, battChargeMilli_, battMilli);
   const bool battValid = packSource != 0;
   batteryGuard_.update(battValid, battMilli);
+  // Keep the full-OPP release point when an explicit trip is at or below the cool recovery threshold.
   const bool coolRecovery = perf::coolJunctionRecovery(fullNow && perfNow == 1 && highNow && envOn &&
-                                                       trips.hotDeci == kMaxCpuTripDeci && !gArgs.fullReleaseGiven,
+                                                       !gArgs.fullReleaseGiven &&
+                                                       (!trips.hotDeci || trips.hotDeci > kCoolRecoveryDeci),
                                                        skin_, batteryGuard_.level());
   if (coolRecovery) trips.releaseDeci = kCoolRecoveryDeci;
   if (coolRecovery != coolRecovery_) {
@@ -2444,9 +2448,6 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     if (gArgs.androidArmed) governor_[d].selectAndroidCap(selection.enabled ? kAndroidNextKhz[d] : kAndroidBaseKhz[d]);
     if (!domainOk_[d]) continue;
     Governor &g = governor_[d];
-    const uint32_t skinSafetyKhz = envCaps_[d].safetyCapKhz(d, perfMode && gArgs.skin);
-    g.setSkinSafetyCap(skinSafetyKhz);
-    __atomic_store_n(&gSkinSafetyKhz[d], skinSafetyKhz, __ATOMIC_RELAXED);
     // piano-cpufreq-boost: the sustained level (the thermal limit and the boost's own sticky thermal cap on top, in every mode)
     // until its end — its seconds, or the back-off's heat end, whichever is first — then once the mode's own
     const BoostStep step = domain_[d].canSet
@@ -2497,7 +2498,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
       // The silicon gate of bursts and boosts (perf-cpu1: a burst from the skin cap straight to 4089.6 MHz on a zone already at
       // 78-87 C read 101.9 C one poll later): none opens while the cluster's hottest cpu zone is at piano-cpufreq-gate-open (75 C)
       // or its thermal limit holds, an open one ends at piano-cpufreq-gate-end (85 C).
-      const int32_t hottest = thermal[d].valid ? thermal[d].hotExcessDeci + trips.hotDeci : 9999;
+      const int32_t hottest = thermal[d].valid ? thermal[d].hottestDeci : 9999;
       const bool gateOpen = boostOn_[d] || burst_[d].open();
       // the full table: Android has no temperature gate on its boosts, only the thermal limit (the first term) holds them; with the
       // launch clamp (Perf.h fullBoost, 2026-11-29) not the launch pin, which the Governor keeps under the thermal limit instead
@@ -2591,8 +2592,12 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
         g.setDownTicks(3);
         g.setRuntimeCaps(true, capKhz(gArgs.legacyCap[d]), 0);
       }
-      // The independent skin safety cap is applied by Governor in all
-      // frequency modes. Battery heat can further lower the requested level.
+      if (perfMode && gArgs.skin && !skin_.valid)
+        g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), perf::skinFaultCap(d)));
+      // the hardware safety envelope (Envelope.h), last: at the skin ceiling (or a fault) nothing lifts the cluster above the rung;
+      // the battery guard's cap from hot up (both are at or under the sustained level)
+      if (envOn && envCaps_[d].atCeiling())
+        g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), envCaps_[d].khz()));
       if (battHeat >= perf::BatteryHeat::hot)
         g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), capKhz(perf::batteryCapMhz(d, battHeat, lpmCapMhz, gArgs.lpmCap0,
                                                                                             gArgs.bat[1], gArgs.bat[0]))));
@@ -2623,7 +2628,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     gPd[d].ceilKhz = g.khz(ceiling[d]);
     gPd[d].perfKhz = g.perfKhz();
     gPd[d].limitKhz = g.khz(g.limit());
-    gPd[d].hotDeci = thermal[d].valid ? thermal[d].hotExcessDeci + trips.hotDeci : -9999;
+    gPd[d].hotDeci = thermal[d].valid ? thermal[d].hottestDeci : -9999;
     gPd[d].step = envOn ? envCaps_[d].step() : skinCaps_[d].step(scene);
     gPd[d].bursts = burst_[d].windows();
     gPd[d].burstMs = burst_[d].openMs(nowMs);
@@ -2798,7 +2803,7 @@ void PianoThermal::hotAccount(uint64_t now)
   for (unsigned d = 0; d < kDomains; ++d) {
     const ThermalInput in = clusterThermal(monitor_, d, gTrips, false);
     if (!in.valid) continue;
-    const int32_t hottest = in.hotExcessDeci + gTrips.hotDeci;
+    const int32_t hottest = in.hottestDeci;
     if (hottest > hotMax_[d]) hotMax_[d] = hottest;
     if (hottest >= int32_t(gArgs.gateOpenC) * 10) hotSeenNs_[d] = now;
     static const int32_t kLines[3] = {900, 950, 1050};
@@ -2911,7 +2916,7 @@ void PianoThermal::run()
   const bool timedWait = adaptive || irqIdleSweep;
   int32_t maxUpperDeci = int32_t(gArgs.warmC) * 10;
   if (irqIdleSweep) {
-    const uint32_t ceilings[] = {uint32_t(gTrips.hotDeci / 10), gArgs.cutC, gArgs.gateEndC};
+    const uint32_t ceilings[] = {gArgs.hotC, gArgs.cutC, gArgs.gateEndC};
     for (const uint32_t ceiling : ceilings)
       if (ceiling && int32_t(ceiling) * 10 < maxUpperDeci) maxUpperDeci = int32_t(ceiling) * 10;
     for (const auto &ctl : kMap)

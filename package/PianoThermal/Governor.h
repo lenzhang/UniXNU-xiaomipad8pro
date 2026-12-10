@@ -16,7 +16,7 @@
 //           4089.6 MHz), the thermal limit); floor piano-cpufreq-min0/1. A ceiling that drops applies at once.
 // thermal limit (both modes; thermal() is called on every sensor poll, 10 ms apart while a sensor is near its trip): Linux's
 //   step_wise (Cluster.h), since 2026-11-12 on a hard ceiling under the stock trips: any of the cluster's cpu-* sensors at or over
-//   piano-cpufreq-hot (default 90 C; never above the zone's stock passive trip, 105 C or 118 C; 0 = the stock trips)
+//   piano-cpufreq-hot (default 95 C; never above the zone's stock passive trip, 105 C or 118 C; 0 = the stock trips)
 //   -> one level down per stepMs (10 ms, Linux's passive polling); all under the release point (piano-cpufreq-release, default
 //   5 C under the ceiling) -> one level up per riseMs (1 s); in between
 //   held; at the critical threshold (125 C - piano-thermal-margin), without a reading, or in PianoThermal's critical state ->
@@ -195,6 +195,7 @@ struct ThermalInput {
   int32_t hotExcessDeci;     // max over the sensors of reading - passive trip: >= 0 is at or over the trip
   int32_t releaseExcessDeci; // max over the sensors of reading - (passive trip - hysteresis): < 0 is under the release point
   bool cut;                  // a sensor at the critical threshold, or PianoThermal's critical state
+  int32_t hottestDeci = -100000;  // max absolute reading, independent of the sensors' individual trips
 };
 
 // Back off after consecutive firmware refusals. A limit violation always gets an immediate request.
@@ -254,7 +255,7 @@ class Governor {
     for (unsigned i = 0; i < count_; ++i) khz_[i] = khz[i];
     sustained_ = uint8_t(sustained < count_ ? sustained : count_ - 1u);
     level_ = uint8_t(boot < count_ ? boot : 0);
-    skinLimit_ = limit_ = uint8_t(count_ - 1);
+    limit_ = uint8_t(count_ - 1);
     clearDown();
     downAtMs_ = upAtMs_ = 0;
     coolSinceMs_ = 0;
@@ -361,7 +362,8 @@ class Governor {
     if (androidCapKhz_ && hardSet_ && hardKhz_ < config_.capKhz) clampTo(hardKhz_);
     if (mode_ == CpuMode::govern) clampTo(power == PowerSource::external ? config_.externalKhz : config_.batteryKhz);
     if (mode_ == CpuMode::govern) clampTo(perfKhz);
-    return safeLevel(top);
+    if (limit_ < top) top = limit_;
+    return top;
   }
   // machdep.piano_cpufreq_perf (PianoThermal.cpp): hardSet replaces the boot cap with hardKhz (0: none); perfKhz the perf cap.
   // aboveSustained: the perf cap may lift the ceiling over the firmware's sustained level (machdep.piano_cpufreq_perf=2's burst).
@@ -375,7 +377,6 @@ class Governor {
   void setDownTicks(uint32_t n) { config_.downTicks = n ? n : 1; }
   // the thermal limit's release rate (one level up per riseMs under the release point; the full table's Android rule: faster)
   void setRiseMs(uint32_t ms) { config_.riseMs = ms ? ms : 1; }
-  void setSkinSafetyCap(uint32_t khz) { skinLimit_ = khz ? fastestAtMost(khz) : count_ - 1u; }
   void resetCooling() { cooling_ = false; }
   void resetLoadHistory() { rawWant_ = 0; clearDown(); }
   unsigned rawWant() const { return rawWant_; }
@@ -400,10 +401,10 @@ class Governor {
       if (l < top) top = l;
     }
     if (maxLevel < top) top = maxLevel;
-    return safeLevel(top);
+    return limit_ < top ? limit_ : top;
   }
   unsigned boostLevel(uint32_t capKhz) const { return boostLevel(capKhz, count_ - 1u); }
-  unsigned boostRestoreLevel(unsigned boot) const { return safeLevel(boot); }
+  unsigned boostRestoreLevel(unsigned boot) const { return boot < limit_ ? boot : limit_; }
   unsigned sustained() const { return sustained_; }
   unsigned level() const { return level_; }
   unsigned limit() const { return limit_; }
@@ -441,14 +442,9 @@ class Governor {
   bool hardSet_ = false, above_ = false;
   uint32_t hardKhz_ = 0, perfKhz_ = 0, boostFloorKhz_ = 0;
   uint32_t khz_[kMax] = {};
-  uint8_t count_ = 1, sustained_ = 0, level_ = 0, limit_ = 0, skinLimit_ = 0, pending_ = 0, rawWant_ = 0;
+  uint8_t count_ = 1, sustained_ = 0, level_ = 0, limit_ = 0, pending_ = 0, rawWant_ = 0;
   uint32_t lowTicks_ = 0;
   uint64_t lowTimeNs_ = 0;
-  unsigned safeLevel(unsigned level) const
-  {
-    if (limit_ < level) level = limit_;
-    return skinLimit_ < level ? skinLimit_ : level;
-  }
   void clearDown() { lowTicks_ = pending_ = 0; lowTimeNs_ = 0; }
   uint64_t downAtMs_ = 0, upAtMs_ = 0, coolSinceMs_ = 0;
   bool cooling_ = false;
