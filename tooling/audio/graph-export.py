@@ -381,14 +381,41 @@ def markdown(export):
             text = ', '.join(f'`{sg:#x}/{iid:#x}`' for sg, iid in sorted(pairs))
             lines.append(f'| `{Path(db["name"]).name}` | {name} | `{mid:#010x}` | {text} |')
     lines += ['', '## Speaker protection and echo-reference links', '',
-              'In the Mi graph, SP_TX and SP_RX share a control link on port `0x80000000`. '
-              'The selected EC subgraph determines the internal reference wiring. The JSON records every data and control link, '
-              'including the second input on dual-input EC graphs.', '',
-              '## Compressed stream decoder', '',
-              'The PAL compressed RX stream profile selects the `STREAM_RX=0xA100000A` graph family. In both captures, the '
-              'WR_SH path feeds the logger, then placeholder `0x4082`, then PCM_CNV `0x407A` on port 2 in `0xB0000012`. '
-              'The placeholder’s implementation is selected at runtime.', '',
-              '| Module | MID | Captured library | CAPI entry points | Firmware AMDB records |', '|---|---|---|---:|---:|']
+              'The selected EC subgraph determines the internal reference wiring. The JSON records each data and control link, '
+              'including additional inputs on multi-input EC graphs.', '']
+    for db in export['databases']:
+        definitions = db['definitions'].values()
+        peers = {module['iid']: module['name'] for definition in definitions for module in definition['modules']
+                 if module['name'] in ('SP_TX', 'SP_RX')}
+        links = sorted({(link['source'], link['source_port'], link['destination'], link['destination_port'])
+                        for definition in definitions for link in definition['control_links']
+                        if {peers.get(link['source']), peers.get(link['destination'])} == {'SP_TX', 'SP_RX'}})
+        for source, source_port, dest, dest_port in links:
+            lines.append(f'- `{Path(db["name"]).name}` links {peers[source]} `{source:#x}:{source_port:#x}` '
+                         f'to {peers[dest]} `{dest:#x}:{dest_port:#x}` on control ports.')
+    lines += ['', '## Compressed stream decoder', '',
+              'The PAL compressed RX stream profile selects key vectors that include the compressed playback stream. '
+              'The placeholder decoder implementation is selected at runtime.', '',
+              '| ACDB | Subgraph | Upstream IID and port | Decoder IID | PCM_CNV IID and port |', '|---|---|---|---|---|']
+    for db in export['databases']:
+        refs = {ref for graph in db['graphs'] if 'compressed-playback' in graph['classes'] for ref in graph['definitions']}
+        rows = set()
+        for ref in refs:
+            definition = db['definitions'][ref]
+            for module in definition['modules']:
+                if module['name'] != 'PLACEHOLDER_DECODER':
+                    continue
+                iid = module['iid']
+                cnv = {m['iid'] for m in definition['modules'] if m['name'] == 'PCM_CNV'}
+                inputs = {(edge['source'], edge['source_port']) for edge in definition['data_links'] if edge['destination'] == iid}
+                outputs = {(edge['destination'], edge['destination_port']) for edge in definition['data_links']
+                           if edge['source'] == iid and edge['destination'] in cnv}
+                rows.update((definition['id'], source, source_port, iid, dest, dest_port)
+                            for source, source_port in inputs for dest, dest_port in outputs)
+        for sg, source, source_port, iid, dest, dest_port in sorted(rows):
+            lines.append(f'| `{Path(db["name"]).name}` | `{sg:#x}` | `{source:#x}:{source_port:#x}` | `{iid:#x}` | '
+                         f'`{dest:#x}:{dest_port:#x}` |')
+    lines += ['', '| Module | MID | Captured library | CAPI entry points | Firmware AMDB records |', '|---|---|---|---:|---:|']
     for name, module in export['libraries'].items():
         mid = f'`{module["mid"]:#010x}`' if module['mid'] is not None else 'unverified'
         present = f'`{module["library"]}`' if module['file_present'] else 'unavailable'
@@ -479,7 +506,7 @@ def main():
         args.out.mkdir(parents=True, exist_ok=True)
         (args.out / 'GRAPH-EXPORT.json').write_text(json.dumps(exported, indent=2) + '\n')
         (args.out / 'GRAPH-EXPORT.md').write_text(markdown(exported))
-    except (OSError, KeyError, ValueError, SPE.AcdbError, tarfile.TarError, ET.ParseError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, SPE.AcdbError, tarfile.TarError, ET.ParseError) as exc:
         print(f'Error: {exc}', file=sys.stderr)
         return 1
     return 0
