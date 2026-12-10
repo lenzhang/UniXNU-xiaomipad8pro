@@ -45,6 +45,7 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 D = HERE.parents[1]
@@ -1602,6 +1603,29 @@ def addon_tests(tmp):
     check(code == 0 and 'seed_gpu_addon' not in rec and 'seed GPU addon' not in text, 'unset: no addon, no record entry')
 
 
+def seed_bootstrap_tests(tmp):
+    ssm = stage.soft_metal()
+    tmp.mkdir()
+    job = tmp / stage.SEED_BOOTSTRAP
+    command = 'sh /private/var/piano/userland/install.sh --boot'
+    state = {}
+
+    with patch.object(stage, 'sh', return_value=subprocess.CompletedProcess([], 0)):
+        script, changed = stage.seed_boot_job(tmp, ssm.BOOT_JOB, command, ssm.SETTIME, desktop=True, record=state)
+    spec = plistlib.loads(job.read_bytes())
+    check(changed and script == command and spec['RunAtLoad'] and spec['Label'] == job.stem and
+          spec['ProgramArguments'] == ['/bin/sh', '-c', command] and job.stat().st_mode & 0o777 == 0o644 and
+          state.get('bootstrap_ownership') == stage.SEED_BOOTSTRAP, 'blank desktop seed stages a bootstrap for root ownership')
+    entities = plistlib.dumps({'system-entities': [{'dev-entry': '/dev/testseed', 'mount-point': str(tmp.resolve())}]})
+    with patch.object(stage, 'sh', side_effect=[subprocess.CompletedProcess([], 0, stdout=entities),
+                                             subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]) as calls:
+        denied = refused(lambda: stage.seed_ownership(tmp / 'copy.raw', tmp, camera=False, bootstrap=state['bootstrap_ownership']),
+                         match='Noninteractive sudo is required')
+    check(denied and [call.args[0][:2] for call in calls.call_args_list]
+          == [['hdiutil', 'attach'], ['sudo', '-n'], ['hdiutil', 'detach']],
+          'seed bootstrap permission failure detaches the copy')
+
+
 def seed_tests(tmp):
     print('6. seed (hdiutil, a 64 MiB APFS image)')
     ssm = stage.soft_metal()
@@ -1985,6 +2009,7 @@ def main():
             trust_tests(tmp / 't')
             cdhash_tests(tmp / 'c')
             fat_cdhash_tests(tmp / 'cf')
+            seed_bootstrap_tests(tmp / 'empty-seed')
             seed_tests(tmp / 's')
             addon_tests(tmp / 'a')
             live_tests(tmp / 'v')

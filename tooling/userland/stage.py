@@ -61,8 +61,8 @@ The seed mechanics are tooling/k27/stage-soft-metal.py's (imported, not changed:
 the packed DBRDISK1 disk unpacked to a sparse raw file in OUT, attached and its APFS volume mounted in one hdiutil step (no
 diskutil: this Mac's diskutil mount hangs some days; no sudo: ownership is ignored, the copies are stored as uid/gid 99 with their
 modes), the files written, the disk detached and packed again. Every external command runs under a timeout (sh). The owners and
-modes of configs/userland.toml are applied on the tablet by install.sh, as root,
-from the boot job (launchd refuses a job file that is not root's, and this Mac cannot make one on the seed's volume).
+modes of configs/userland.toml are applied by install.sh, as root, from the boot job. A desktop seed without the legacy job
+gets a new job, installed as root:wheel on the copied seed with noninteractive sudo.
 
 Every run that changes the staging makes a new seed identity (APFS writes times and transaction ids): docs/data-store.md applies.
 An ESP with this seed meets the installed store as another seed's (the store guard keeps it, Data runs volatile) unless the store is
@@ -1406,12 +1406,12 @@ def check_camera_seed_directories(mount, apps):
             raise SystemExit(f'{directory.relative_to(mount)}: expected root:wheel camera directory with mode {expected}')
 
 
-def camera_seed_ownership(raw, mount):
+def seed_ownership(raw, mount, *, camera, bootstrap):
     """Reopen only the temporary seed with ownership enabled; persist real root IDs.
 
     A noowners mount stores new files as uid 99. sysextd checks its staging
     area's owner/mode before serving requests, so a late boot chown is a race.
-    The host already supports sudo -n (also used by warm-seed.py); never prompt.
+    launchd likewise checks the seed's bootstrap plist before running it.
     """
     entities = sh(['hdiutil', 'attach', '-imagekey', 'diskimage-class=CRawDiskImage', '-owners', 'on', '-nobrowse',
                    '-mountpoint', str(mount), '-plist', str(raw)], timeout=120, check=True, capture_output=True).stdout
@@ -1419,21 +1419,58 @@ def camera_seed_ownership(raw, mount):
     whole = min((e['dev-entry'] for e in attached), key=lambda d: (len(d), d))
     try:
         if not any(e.get('mount-point') == str(mount.resolve()) for e in attached):
-            raise SystemExit('camera seed ownership: wrong mounted volume')
-        paths = [mount / p for p in ('Library/SystemExtensions', 'Applications/PianoCamera.app',
-                                     'Applications/PianoCameraCapture.app')]
-        # /Applications can also be newly created on a sparse Data seed.
-        sh(['sudo', '-n', 'chown', '0:0', str(mount / 'Applications')], timeout=60, check=True)
-        sh(['sudo', '-n', 'chown', '-R', '0:0', *map(str, paths)], timeout=60, check=True)
-        sh(['sudo', '-n', 'xattr', '-cr', *map(str, paths)], timeout=60, check=True)
-        for root in paths:
-            for path in (root, *root.rglob('*')):
-                st = path.lstat()
-                if path.is_symlink() or (st.st_uid, st.st_gid) != (0, 0):
-                    raise SystemExit('camera seed ownership did not persist as root:wheel')
-        check_camera_seed_directories(mount, paths[1:])
+            raise SystemExit('seed ownership: wrong mounted volume')
+        if bootstrap:
+            job = mount / bootstrap
+            if not stat.S_ISREG(job.lstat().st_mode) or not job.parent.resolve().is_relative_to(mount.resolve()):
+                raise SystemExit('desktop seed bootstrap: unsafe LaunchDaemon path')
+            if sh(['sudo', '-n', 'chown', '-h', '0:0', str(job)], timeout=60).returncode:
+                raise SystemExit('Noninteractive sudo is required to install the root:wheel Piano userland '
+                                 'bootstrap on the copied seed')
+            st = job.lstat()
+            if not stat.S_ISREG(st.st_mode) or (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (0, 0, 0o644):
+                raise SystemExit('desktop seed bootstrap must be a root:wheel LaunchDaemon with mode 0644')
+        if camera:
+            paths = [mount / p for p in ('Library/SystemExtensions', 'Applications/PianoCamera.app',
+                                         'Applications/PianoCameraCapture.app')]
+            # /Applications can also be newly created on a sparse Data seed.
+            sh(['sudo', '-n', 'chown', '0:0', str(mount / 'Applications')], timeout=60, check=True)
+            sh(['sudo', '-n', 'chown', '-R', '0:0', *map(str, paths)], timeout=60, check=True)
+            sh(['sudo', '-n', 'xattr', '-cr', *map(str, paths)], timeout=60, check=True)
+            for root in paths:
+                for path in (root, *root.rglob('*')):
+                    st = path.lstat()
+                    if path.is_symlink() or (st.st_uid, st.st_gid) != (0, 0):
+                        raise SystemExit('camera seed ownership did not persist as root:wheel')
+            check_camera_seed_directories(mount, paths[1:])
     finally:
         sh(['hdiutil', 'detach', whole], timeout=120, check=True, stdout=subprocess.DEVNULL)
+
+
+SEED_BOOTSTRAP = 'Library/LaunchDaemons/com.unixnu.piano-userland-bootstrap.plist'
+
+
+def seed_boot_job(mount, legacy, command, settime, *, desktop, record):
+    legacy_job = mount / legacy
+    job = mount / SEED_BOOTSTRAP
+    if job.parent.resolve() != mount.resolve() / 'Library/LaunchDaemons' or legacy_job.is_symlink():
+        raise SystemExit('seed boot job: unsafe LaunchDaemons path')
+    if legacy_job.is_file() or not desktop:
+        return add_boot_command(legacy_job, command, settime)
+    if job.exists() or job.is_symlink():
+        if job.is_symlink() or not job.is_file():
+            raise SystemExit('desktop seed bootstrap: expected a regular LaunchDaemon plist')
+        previous = plistlib.loads(job.read_bytes())
+        if previous.get('Label') != job.stem:
+            raise SystemExit('desktop seed bootstrap: existing LaunchDaemon has a different label')
+    job.parent.mkdir(parents=True, exist_ok=True)
+    data = plistlib.dumps({'Label': job.stem, 'ProgramArguments': ['/bin/sh', '-c', command], 'RunAtLoad': True})
+    with job.open('wb') as handle:
+        handle.write(data)
+        os.fchmod(handle.fileno(), 0o644)
+    sh(['xattr', '-c', str(job)], timeout=60, check=False)
+    record['bootstrap_ownership'] = SEED_BOOTSTRAP
+    return command, True
 
 
 def add_boot_command(job, command, settime):
@@ -1548,8 +1585,8 @@ def mounted_seed(seed, out, result):
         finally:
             if not detached:   # the refusal above, or a detach that failed: force the image off so nothing is left attached
                 sh(['hdiutil', 'detach', '-force', '/dev/' + whole], timeout=120, check=False, stdout=subprocess.DEVNULL)
-        if result.get('camera_ownership'):
-            camera_seed_ownership(raw, mount)
+        if result.get('camera_ownership') or result.get('bootstrap_ownership'):
+            seed_ownership(raw, mount, camera=result.get('camera_ownership'), bootstrap=result.get('bootstrap_ownership'))
         if compact:
             result['zero_sparsified_bytes'] = sparsify_zero_ranges(raw)
         packed = out / 'scratch-data.img.new'
@@ -1703,15 +1740,9 @@ def stage_seed(a, plan):
 
     trust_new, added = add_trust(trust_bytes, trusted_cdhashes, getattr(a, 'trust_rekey_release', False))
     check_desktop_trust(desktop_hashes, trust_new)
-    tmp = trust_out.with_name(trust_out.name + '.new')
-    tmp.write_bytes(trust_new)
-    os.replace(tmp, trust_out)
-    print(f'{rel(trust_out)}: ' + (f'+ {len(added)} CDHash(es) {" ".join(added)}' if added else 'the input\'s CDHashes already '
-                                     'cover every Mach-O: unchanged'))
-
     camera_files = [f for f, _ in built if f['unit'] == 'piano-camera-apps']
     if camera_files:
-        have = common.trust_hashes(trust_out)
+        have = common.trust_hashes(trust_new)
         for f in camera_files:
             cdhash = f['verified_cdhash']
             if cdhash and (bytes.fromhex(cdhash) in have) != f['trust']:
@@ -1721,6 +1752,8 @@ def stage_seed(a, plan):
     packed, staging = {}, plan['staging'].lstrip('/')
     (out / 'stamp').unlink(missing_ok=True)   # a run cut short below leaves no stamp: the next one restages
     with mounted_seed(seed_in, out, packed) as (mount, volume):
+        script, changed = seed_boot_job(mount, ssm.BOOT_JOB, command, ssm.SETTIME,
+                                        desktop=plan.get('desktop'), record=packed)
         written, removed = sync_tree(mount / staging, tree)
         if desktop_hashes:
             verify_bundles(directory_entries((mount / staging).resolve(), sha(tree['manifest.tsv'][0])),
@@ -1733,12 +1766,11 @@ def stage_seed(a, plan):
         if charge_default:
             seed_charge_limit(mount)
         gpu_files = seed_gpu_files(mount, staging, built)
-        addon = seed_gpu_addon(mount, addon_mode, addon_name, trust_out, built) if addon_mode else None
+        addon = seed_gpu_addon(mount, addon_mode, addon_name, trust_new, built) if addon_mode else None
         camera_files = seed_camera_apps(mount, staging, built) if bake else []
         if bake:
             plan['camera_bake_module'].seed(mount, bake)
             packed['camera_ownership'] = True
-        script, changed = add_boot_command(mount / ssm.BOOT_JOB, command, ssm.SETTIME)
         listing = sh(['ls', '-lnR', str(mount / staging)], timeout=60, capture_output=True, text=True).stdout
         listing = listing.replace(str(mount), '')
         print(f'{volume}: /{staging}: {len(written)} written, {len(removed)} removed{": " + " ".join(removed) if removed else ""}\n'
@@ -1748,6 +1780,11 @@ def stage_seed(a, plan):
             print(f'seed GPU addon ({addon["mode"]}): {addon["dest"]}, {len(addon["files"])} files; boot with '
                   f'{addon["boot_arg"]}' + ('' if addon['gpu_bundles_copy_kept'] else f'; {GPU_BUNDLES}/{addon_name}.bundle removed'))
         print(f'the boot job {"now runs" if changed else "already ran"}: {script}')
+    tmp = trust_out.with_name(trust_out.name + '.new')
+    tmp.write_bytes(trust_new)
+    os.replace(tmp, trust_out)
+    print(f'{rel(trust_out)}: ' + (f'+ {len(added)} CDHash(es) {" ".join(added)}' if added else 'the input\'s CDHashes already '
+                                     'cover every Mach-O: unchanged'))
     seed_info_out = common.seed_info(seed_out)
     if plan.get('desktop'):
         sync_tree(out / 'staging', tree)
@@ -1759,6 +1796,7 @@ def stage_seed(a, plan):
         'files': files_record(built),
         **({'desktop_bundle_cdhashes': desktop_hashes, 'desktop_manifest_sha256': sha(tree['manifest.tsv'][0])}
            if plan.get('desktop') else {}),
+        **({'seed_bootstrap': packed['bootstrap_ownership']} if packed.get('bootstrap_ownership') else {}),
         'seed_gpu_files': gpu_files,
         **({'seed_gpu_addon': addon} if addon else {}),
         'seed_camera_files': camera_files,
