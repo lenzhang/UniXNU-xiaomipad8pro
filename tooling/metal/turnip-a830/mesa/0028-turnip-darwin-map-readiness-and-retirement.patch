@@ -70,7 +70,7 @@ holds. Close still never waits.
 + * DARWIN_RETIRE_PENDING_BYTES of BOs (TU_DARWIN_RETIRE_PENDING_MB, 0: none). Each wait is DARWIN_RETIRE_WAIT_SLICE_NS and a free
 + * takes at most DARWIN_RETIRE_WAIT_SLICES of them. Past the caps the ring takes one record per free that saw no progress, never less
 + * than before (a lost record is a leaked kernel BO and IOVA). */
-+#define DARWIN_RETIRE_CAP 4096u
++#define DARWIN_RETIRE_CAP 1024u
 +#define DARWIN_RETIRE_PENDING_BYTES (256ull << 20)
 +#define DARWIN_RETIRE_WAIT_SLICES 8u
 +#define DARWIN_RETIRE_WAIT_SLICE_NS 250000000ull

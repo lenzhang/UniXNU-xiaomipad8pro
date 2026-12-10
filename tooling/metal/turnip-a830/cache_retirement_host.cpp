@@ -336,7 +336,7 @@ static void byteCap()
    p.stalled = true;
    peer = &p;
    constexpr uint64_t mib = 1ull << 20, big = 100 * mib;
-   assert(DARWIN_RETIRE_PENDING_BYTES == 256 * mib && DARWIN_RETIRE_CAP == 4096 && DARWIN_RETIRE_WAIT_SLICES == 8 &&
+   assert(DARWIN_RETIRE_PENDING_BYTES == 256 * mib && DARWIN_RETIRE_CAP == 1024 && DARWIN_RETIRE_WAIT_SLICES == 8 &&
           DARWIN_RETIRE_WAIT_SLICE_NS == 250000000ull);
    for (uint64_t i = 1; i <= 2; ++i) {
       p.submit();

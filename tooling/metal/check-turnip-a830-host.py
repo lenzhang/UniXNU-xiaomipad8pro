@@ -28,7 +28,7 @@ Runs, each must pass:
      fence, free, lease, view and map-cleanup errors), with the BO cache off so that every free reaches the kernel. Two of the
      test's expectations are the 13T Turnip's policies, not the ABI's, and this Turnip (the VM-era build's, proven in the VM) has others:
      - its BO cache keeps a freed small BO (TU_DARWIN_BO_CACHE_SMALL_MB) instead of freeing it, so mode "normal" runs cache off;
-     - its deferred-free queue grows without waiting for the GPU up to Mesa 0028's caps (4096 records, 256 MiB), where the 13T's
+     - its deferred-free queue grows without waiting for the GPU up to Mesa 0028's caps (1024 records, 256 MiB), where the 13T's
        waits at 256 entries: mode "pressure" must stop exactly at the test's "peer.forced" requirement (the 257th free did not wait),
        which is checked as such; modes "bounded" (TU_DARWIN_RETIRE_CAP=8) and "bounded-bytes" (TU_DARWIN_RETIRE_PENDING_MB=1) queue
        that many frees behind a pending fence without a wait, and the next free waits for the oldest record's fence.
