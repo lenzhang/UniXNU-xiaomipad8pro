@@ -87,6 +87,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'adt'))
 import common  # noqa: E402
 import firmware  # noqa: E402
+import nvram_path_b  # noqa: E402
 import boot_args  # noqa: E402   # with_clock_floor: the ADT's RTC-invalid floor (args governance 2026-12-01)
 # the daily profile's Category A flags (the 2026-12-02 hidden-features audit's Fix-image gate), by path like build-ram-images.py
 daily_cat_a = common.by_path('daily_cat_a', Path(__file__).resolve().parents[1] / 'k273/daily-cat-a-args.py')  # noqa: E402
@@ -667,6 +668,7 @@ def main():
     p.add_argument('--audio-preset', type=Path, metavar='FSM',
                    help="the owner's own stock amplifier preset (fs19xx.fsm from odm_a) -> EFI/UniXNU/piano-fs19xx.fsm (vendor data)")
     p.add_argument('--audio-preset-any', action='store_true', help='take a valid preset that is not the stock file')
+    p.add_argument('--nvram-binding', type=Path, help='provisioned Path B binding from a verified owner disk image')
     p.add_argument('--firmware-dir', type=Path, help='the staged firmware copies (default <--from>/out/firmware)')
     p.add_argument('--allow-missing-firmware', action='store_true',
                    help='build even when a pinned firmware file is missing or different (its kext then reports it)')
@@ -770,6 +772,7 @@ def main():
     readers = {'live': True, 'layer': a.layer, 'seed': None if data_store['same_seed'] else inputs['seed']}
     adt = boot_args.with_clock_floor(inputs['adt'].read_bytes(), a.utc)
     lines, adt = fit_entry_args(lines, adt, inputs['kc'])
+    adt, nvram = nvram_path_b.stage(boot_args, adt, a.nvram_binding, seed, store, macos_args, inputs['kc'])
     boot_args.check_renamed_args(inputs['kc'], lines, adt)
     ba.check_userland({k: lines[k] for k in ('macos', 'macos-diag')}, adt, inputs['kc'], **readers)
     if prev:
@@ -857,6 +860,7 @@ def main():
                              'vendor_data': 'the owner\'s own copy: never committed'} if preset else None,
             'firmware': {'dir': str(fw_dir), 'files': firmware.record(fw_pins, fw_found, fw_problems)},
             'seed': seed, 'data_store': data_store,
+            **({'nvram_path_b': nvram} if nvram else {}),
             'store': store,
             # the Category A flags that landed on the macos entry (the promoted ones and the --arg overrides alike)
             'cat_a': [x for x in macos_args if boot_args.name_of(x) in set(daily_cat_a.names(daily_cat_a.CAT_A_FLAGS))],

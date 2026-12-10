@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Provision or capture a Path B extent using a regular offline LUN 0 image.
+#define _FILE_OFFSET_BITS 64
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "PianoNvramDisk.h"
+
+static void fail(const char *why)
+{
+    fprintf(stderr, "NVRAM image: %s\n", why);
+    exit(1);
+}
+
+static uint32_t number(const char *text)
+{
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull(text, &end, 10);
+    if (errno || end == text || *end || value > UINT32_MAX) fail("invalid LBA or partition number");
+    return (uint32_t)value;
+}
+
+typedef struct {
+    FILE *file;
+    uint64_t blocks;
+} Image;
+
+static int read_blocks(void *context, pn64 lba, unsigned count, void *data)
+{
+    Image *image = context;
+    return lba < image->blocks && count <= image->blocks - lba &&
+           fseeko(image->file, (off_t)(lba * PN_BLOCK), SEEK_SET) == 0 &&
+           fread(data, PN_BLOCK, count, image->file) == count;
+}
+
+static void output(const char *path, const void *bytes, size_t length)
+{
+    FILE *file = fopen(path, "wbx");
+    if (!file) fail("output already exists or could not be created");
+    if (fwrite(bytes, 1, length, file) != length || fclose(file)) fail("could not write output");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 7 || (strcmp(argv[1], "prepare") && strcmp(argv[1], "install") && strcmp(argv[1], "capture"))) {
+        fprintf(stderr, "usage: %s prepare|install|capture LUN0.img DATA_PARTITION_NUMBER DATA_LBA BINDING.bin REGION.bin\n", argv[0]);
+        return 2;
+    }
+    int install = !strcmp(argv[1], "install");
+    int capture = !strcmp(argv[1], "capture");
+    FILE *file = fopen(argv[2], install ? "r+b" : "rb");
+    struct stat st;
+    if (!file || fstat(fileno(file), &st) || !S_ISREG(st.st_mode) || st.st_size < 4096 * 6 ||
+        st.st_size % PN_BLOCK || (uint64_t)st.st_size / PN_BLOCK > UINT32_MAX + UINT64_C(1))
+        fail("a regular 4 KiB LBA disk image is required");
+    Image image = {file, (uint64_t)st.st_size / PN_BLOCK};
+    uint32_t index = number(argv[3]), data = number(argv[4]);
+    if (index < 34 || index > 512 || data < 2) fail("invalid owner Data partition or store LBA");
+    --index;
+
+    uint8_t scratch[PN_BLOCK], bind[PN_BIND] = {0};
+    if (!read_blocks(&image, 1, 1, scratch) || memcmp(scratch, "EFI PART", 8)) fail("no primary GPT");
+    memcpy(bind, PN_MAP_MAGIC, 8);
+    memcpy(bind + 8, scratch + 56, 16);
+    unsigned stride = pn_get32(scratch + 84);
+    if (stride < 128 || stride > PN_BLOCK || (stride & (stride - 1)) || index >= pn_get32(scratch + 80))
+        fail("invalid GPT entry geometry");
+    if (!read_blocks(&image, pn_get64(scratch + 72) + index / (PN_BLOCK / stride), 1, scratch))
+        fail("cannot read owner partition entry");
+    memcpy(bind + 24, scratch + index % (PN_BLOCK / stride) * stride + 16, 16);
+    if (!read_blocks(&image, data, 1, scratch)) fail("cannot read Data header");
+    memcpy(bind + 40, scratch + 24, 32);
+    pn_put64(bind + 72, data);
+    pn_put64(bind + 80, pn_get64(scratch + 16));
+    pn_put32(bind + 88, pn_get32(scratch + 56));
+    PnExtent extent;
+    if (!pn_find_extent(read_blocks, &image, bind, NULL, image.blocks - 1, scratch, &extent))
+        fail("GPT or Data binding does not qualify the reserved extent");
+    uint8_t actual[PN_REGION], initial[PN_REGION], bank[PN_BANK];
+    if (!read_blocks(&image, extent.nvram, PN_BLOCKS, actual)) fail("could not read old extent");
+    if (capture) {
+        if (pn_recover(actual, bind).active < 0) fail("no committed slot for this binding");
+        output(argv[5], bind, sizeof(bind));
+        output(argv[6], actual, sizeof(actual));
+    } else {
+        pn_empty_bank(bank);
+        for (unsigned i = 0; i < PN_SLOTS; ++i) {
+            pn_prepare(initial + i * PN_SLOT, bank, bind, i + 1, 0);
+            pn_seal(initial + i * PN_SLOT);
+        }
+        if (install) {
+            FILE *binding = fopen(argv[5], "rb"), *payload = fopen(argv[6], "rb");
+            uint8_t got[PN_REGION], gotBind[PN_BIND];
+            if (!binding || !payload || fread(gotBind, 1, sizeof(gotBind), binding) != sizeof(gotBind) ||
+                getc(binding) != EOF || memcmp(gotBind, bind, sizeof(bind)) ||
+                fread(got, 1, sizeof(got), payload) != sizeof(got) || getc(payload) != EOF ||
+                memcmp(got, initial, sizeof(initial))) fail("provisioning files differ from this verified image's empty slots");
+            fclose(binding);
+            fclose(payload);
+        }
+        if (install && !memcmp(actual, initial, sizeof(actual))) {
+            puts("Already provisioned");
+        } else if (!pn_zero(actual, sizeof(actual))) {
+            fail("the reserved extent is occupied");
+        } else if (install) {
+            if (fseeko(file, (off_t)(extent.nvram * PN_BLOCK), SEEK_SET) ||
+                fwrite(initial, 1, sizeof(initial), file) != sizeof(initial) || fflush(file) || fsync(fileno(file)) ||
+                !read_blocks(&image, extent.nvram, PN_BLOCKS, actual) || memcmp(initial, actual, sizeof(initial)))
+                fail("could not write and verify the eight reserved blocks");
+        } else {
+            output(argv[5], bind, sizeof(bind));
+            output(argv[6], initial, sizeof(initial));
+        }
+    }
+    if (fclose(file)) fail("could not close disk image");
+    printf("Owner NVRAM extent: LBA %llu, %u blocks\n", (unsigned long long)extent.nvram, PN_BLOCKS);
+    return 0;
+}

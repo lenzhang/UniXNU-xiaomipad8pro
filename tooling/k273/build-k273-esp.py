@@ -58,6 +58,7 @@ D = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(D / 'tooling/persist'))
 import common  # noqa: E402
 import firmware  # noqa: E402
+import nvram_path_b  # noqa: E402
 
 spec = importlib.util.spec_from_file_location('boot_args', D / 'tooling/adt/boot_args.py')
 boot_args = importlib.util.module_from_spec(spec)
@@ -256,6 +257,7 @@ def main():
     p.add_argument('--split', action='store_true', help='move the piano-* arguments into the ADT (k27 0066) even when the line fits')
     p.add_argument('--diag-reset-after', type=int, default=240, metavar='SECS',
                    help='the -diag entry\'s reset (included when its loader line fits the selected layout)')
+    p.add_argument('--nvram-binding', type=Path, help='provisioned Path B binding from a verified owner disk image')
     p.add_argument('--firmware-dir', type=Path, metavar='DIR',
                    help='pinned firmware the base lacks, added from DIR/<pin path> (out/firmware\'s layout), size and SHA-256 '
                         'checked against the pin (a private pin\'s hash checked, never shown or recorded)')
@@ -520,7 +522,10 @@ def build(a, base_json, base, base_img, image):
         line = kept
         # args governance 2026-12-01: the build time as the ADT's RTC-invalid clock floor (/chosen/piano-clock-floor,
         # k27 0060 reads it when the PMIC RTC gives no date; no droidvm-utc on the line any more)
-        adt.write_bytes(boot_args.with_clock_floor(adt.read_bytes(), clock_floor))
+        staged_adt = boot_args.with_clock_floor(adt.read_bytes(), clock_floor)
+        staged_adt, nvram = nvram_path_b.stage(boot_args, staged_adt, a.nvram_binding, seed, store, args, kc,
+                                            prior=files[payload['adt']])
+        adt.write_bytes(staged_adt)
 
         # -- firmware the 27.3 collection pins; other non-payload files stay; the 27.0.1 payload goes --------------------------
         # non-payload files only: the payload is staged above (with --kc/--adt/--trust/--seed and the ADT tail) and must not be
@@ -847,7 +852,10 @@ def build(a, base_json, base, base_img, image):
             problems.append(f'{payload[role]} is not the given {role} ({given["from"]})')
     if 'adt' in overrides:
         expected = boot_args.with_set(a.adt.read_bytes(), 'macos', split['tail']) if split else a.adt.read_bytes()
-        if h(new['files'].get(payload['adt'], b'')) != h(boot_args.with_clock_floor(expected, clock_floor)):
+        expected = boot_args.with_clock_floor(expected, clock_floor)
+        expected, _ = nvram_path_b.stage(boot_args, expected, a.nvram_binding, seed, store, args, new['files'][payload['kc']],
+                                         prior=files[payload['adt']])
+        if new['files'].get(payload['adt']) != expected:
             problems.append(f'{payload["adt"]} is not the given adt with the tail and clock floor ({overrides["adt"]["from"]})')
     if split:
         tails = boot_args.sets(new['files'].get(payload['adt'], b''))
@@ -897,6 +905,7 @@ def build(a, base_json, base, base_img, image):
                      **({'added_from_firmware_dir': sorted(added)} if added else {})},
         'seed': seed,
         'store': store,
+        **({'nvram_path_b': nvram} if nvram else {}),
         'root_partition': root_part,
         'data_store': {'seed': seed['identity_sha256'], 'partition': part, 'first_lba': lba, 'bound': True, 'replace': None,
                        'kc_has_store_guard': store_guard},
