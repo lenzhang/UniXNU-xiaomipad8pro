@@ -50,12 +50,18 @@ class KernelTests(unittest.TestCase):
                         self.assertEqual(any(path.startswith('k27/0078-') for path in paths), line == 'k273')
                         self.assertEqual(paths[-1].startswith('armdtplatform/'), options)
                         self.assertIn('armcpu/0001-piano-runtime-spi-affinity.patch', paths)
+                        topology = paths.index('k27/0100-k27-piano-oryon-topology.patch')
+                        idle = paths.index('k27/0101-k27-edge-prime-cpu.patch')
+                        prime = paths.index('k27/0147-k27-piano-oryon-prime-first.patch')
+                        self.assertLess(topology, idle)
+                        self.assertLess(idle, prime)
                         if line == 'k273':
                             relink = paths.index('k273/0001-darwin26-syscalls.patch')
                             self.assertTrue(paths[relink - 1].startswith('k27/0066-'))
                             self.assertEqual(paths[relink + 1], 'k273/0002-k273-pipe2-retval-abi.patch')
                             self.assertEqual(paths[relink + 2], 'k273/0003-k273-pipe2-clofork.patch')
-                            self.assertTrue(paths[relink + 3].startswith('k27/0067-'))
+                            self.assertEqual(paths[relink + 3], 'k273/0004-amfi-launch-constraint-data.patch')
+                            self.assertTrue(paths[relink + 4].startswith('k27/0067-'))
                         self.assertFalse(root.exists())
 
     def test_the_held_patches_are_part_of_both_plans_and_come_out_unless_opted_in(self):

@@ -1,8 +1,16 @@
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index 117ab4778..44237db9a 100644
+index 117ab4778..0164633a1 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
-@@ -216,6 +216,15 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_level,
+@@ -6,6 +6,7 @@
+ #include <sys/sysctl.h>
+ #include <sys/errno.h>
+ #include <kern/debug.h>
++#include <kern/sched.h>
+ #if defined(XNU_VM_GUEST)
+ #include <console/piano_reset_reason.h>
+ #endif
+@@ -216,6 +217,15 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_level,
  extern uint64_t piano_prime_idle_picks;
  SYSCTL_QUAD(_machdep, OID_AUTO, piano_prime_idle_picks, CTLFLAG_RD | CTLFLAG_LOCKED,
      &piano_prime_idle_picks, "Times edge-prime-cpu selected an eligible idle Prime core");
