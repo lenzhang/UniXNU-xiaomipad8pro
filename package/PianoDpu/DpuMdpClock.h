@@ -111,6 +111,7 @@ struct Step {
   Words from, to;                  // PLL0's words before the step, and the target's
   unsigned writes = 0;             // stores this step made (0: PLL0 already ran at the target, nothing was written)
   unsigned lockUs = 0;             // the lock wait after the latch
+  bool retuneStarted = false;
   bool restored = false;           // a failed step wrote the previous L and ALPHA back and found them locked
 };
 
@@ -177,6 +178,7 @@ Step step(Hal &hal, uint64_t mdpHz)
     s.why = text(Fail::none, false);
     return s;   // already there
   }
+  s.retuneStarted = true;
   Fail f = retune(hal, s.to, s.writes, s.lockUs);
   const clkread::Clocks after = clkread::capture(gate, load);
   if (f == Fail::none && (after.pllHz != clkread::pllRate(s.to.l, s.to.alpha) || after.mdpHz != mdpHz)) f = Fail::readBack;

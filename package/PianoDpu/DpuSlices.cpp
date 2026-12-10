@@ -228,8 +228,8 @@ bool voteDisplayBandwidth(const Mode &mode, uint32_t videoKBps = 0)
   note("mode: MM0 AB/IB %u/%u kB/s (video %u kB/s), aux %u/%u vcd %u, cmd %#x=%#x, RPMh %d step %u slot %u status %#x",
        modes::scanoutAvgKBps(mode) + videoKBps, modes::kMm0PeakKBps + videoKBps, videoKBps, unit, unsigned(width), unsigned(vcd), addr, cmd.data,
        rc, result.step, result.tcs, result.command[0]);
-  // Keep an acknowledged vote until reboot, including after a timing rollback.
-  // This transaction does not save the inherited DRV-2 vote.
+  // Keep the last acknowledged DRV-2 vote through sleep. A native modeset
+  // replaces it with the lower mode's vote after a verified transition.
   return rc == Sm8750RpmhOk;
 }
 
@@ -285,7 +285,7 @@ bool readMmcxAtNomL1()
   return ok;
 }
 
-const char *kernelStepMdpClock(uint64_t mdpHz);   // defined below over MdpClockHal, after gIo
+mdpclock::Step kernelStepMdpClock(uint64_t mdpHz);   // defined below over MdpClockHal, after gIo
 
 struct KernelIo {
   // A switch while a video is staged keeps the video's bytes per frame in the vote, scaled to the new mode's rate.
@@ -300,9 +300,8 @@ struct KernelIo {
   }
   // The live MMCX level against NOM_L1, read only (the mode-switch transaction refuses 144 when false): no vote is written.
   bool mmcxAtNomL1() { return readMmcxAtNomL1(); }
-  // The MDP core clock through PLL0 (DpuMdpClock.h): nullptr once the RCG decodes mdpHz, else the step's failure line (its L and
-  // ALPHA already written back). The transaction fails closed on it: the current mode stays and nothing was staged.
-  const char *stepMdpClock(uint64_t mdpHz) { return kernelStepMdpClock(mdpHz); }
+  // The verified MDP clock step, including whether a failed retune restored PLL0.
+  mdpclock::Step stepMdpClock(uint64_t mdpHz) { return kernelStepMdpClock(mdpHz); }
   uint32_t rd(uint64_t pa)
   {
     const uintptr_t va = pa & 3u ? 0 : pageVa(pa);
@@ -391,7 +390,7 @@ struct MdpClockHal {
   uint64_t nowUs() { return ::nowUs(); }
 };
 
-const char *kernelStepMdpClock(uint64_t mdpHz)
+mdpclock::Step kernelStepMdpClock(uint64_t mdpHz)
 {
   MdpClockHal hal{gIo};
   const mdpclock::Step s = mdpclock::step(hal, mdpHz);
@@ -399,10 +398,10 @@ const char *kernelStepMdpClock(uint64_t mdpHz)
     if (s.writes)
       note("mode: MDP clock %llu MHz through PLL0: %u stores, lock %u us, locked read back (L %u ALPHA %u)",
            (unsigned long long)(mdpHz / 1000000), s.writes, s.lockUs, s.to.l, s.to.alpha);
-    return nullptr;
+  } else {
+    note("mode: MDP clock step to %llu MHz failed: %s", (unsigned long long)(mdpHz / 1000000), s.why);
   }
-  note("mode: MDP clock step to %llu MHz failed: %s", (unsigned long long)(mdpHz / 1000000), s.why);
-  return s.why;
+  return s;
 }
 
 // Every page the slices load from or store to, mapped once before anything is written.
@@ -444,7 +443,7 @@ struct Shared {
   IOReturn panelResult = kIOReturnNotReady;
   SliceOwner owner = SliceOwner::idle;
   unsigned modeWaiters = 0;
-  bool modeReady = false, dynamicReady = false;
+  bool modeReady = false, dynamicReady = false, nativeReady = false;
   // The idle refresh (DpuIdle.h): its decisions, clock and statistics; the worker owns the transactions.
   idle::Controller idle;
   idle::RateClock rateClock;
@@ -820,14 +819,15 @@ void nightShiftUpdate(bool replay, const char *why)
   IOLockUnlock(flipLock);
 }
 
-IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair)
+IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool nativeModes)
 {
   const bool runtime = previousHz != 0;
   if (flipPresentationQuarantined()) return kIOReturnOffline;
   if (gModeFailure != kIOReturnSuccess) return gModeFailure;
   const bool panelUnavailable = gAsleep || gEnginesStopped || gPanelUnsafe || gDisplayOff;
   const bool colorDeferred = gA.nightShift && !gNightShiftVerified && gNightShiftReplay.pending && !gPccBroken;
-  if (runtime && !gPanelUnsafe && (panelUnavailable || colorDeferred)) return kIOReturnNotReady;
+  if (runtime && gPanelUnsafe) return kIOReturnOffline;
+  if (runtime && (panelUnavailable || colorDeferred)) return kIOReturnNotReady;
   IOLock *flipLock = flipTransactionLock();
   if (!flipLock) return kIOReturnNoResources;
   IOLockLock(flipLock);
@@ -837,7 +837,7 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair)
   }
   if (gA.directScanout && flipDirectBusy()) {
     IOLockUnlock(flipLock);
-    return kIOReturnBusy;
+    return nativeModes ? kIOReturnNotReady : kIOReturnBusy;
   }
   if (!flipClearCursor()) {
     IOLockUnlock(flipLock);
@@ -845,7 +845,8 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair)
   }
   const uint64_t lockedAt = runtime ? nowUs() : 0;
   const modes::Options options{.db = refresh::Db(gA.refreshDb), .boe = gBoe, .hwGatedAhb = gA.ahbVote == 1,
-                               .panelUnavailable = panelUnavailable, .fixedHz = gA.modeHz, .runtime = runtime, .previousHz = previousHz};
+                               .panelUnavailable = panelUnavailable, .fixedHz = gA.modeHz, .runtime = runtime,
+                               .nativeModes = nativeModes, .previousHz = previousHz};
   const auto replay = [] {
     if (!gA.nightShift) return modes::ColorReplay::verified;
     return modes::replayModePcc(gIo, readPath(gIo, gA.ahbVote == 1), gNightShiftLast, modes::frameBudgetUs(60));
@@ -865,9 +866,17 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair)
            (unsigned long long)sample.rate.milliHz, sample.cadenceAttempts, decision, sample.why ? sample.why : sample.timingOnly ? modes::kCadenceRefused : "ok");
     });
   }
-  if ((runtime && modes::outcome(r) == modes::ModeOutcome::unverified) ||
+  const auto outcome = modes::outcome(r);
+  const bool storeFreeRefusal = nativeModes && runtime && r.why && !r.timingTouched &&
+                                !r.clockUnsafe && r.from == previousHz;
+  if ((runtime && outcome == modes::ModeOutcome::unverified && !storeFreeRefusal) ||
       (preparePair && r.reverted && r.restoreWhy))
     flipQuarantinePresentation();
+  if (outcome == modes::ModeOutcome::committed || outcome == modes::ModeOutcome::rolledBack) {
+    gHz = outcome == modes::ModeOutcome::committed ? hz : r.from;
+    flipSetFramePeriodUs(gHz == modes::kInheritedModeHz ? 0 : (1000000u + gHz - 1) / gHz);
+    gDarkIdle.value(gHz);
+  }
   const uint64_t heldUs = runtime ? nowUs() - lockedAt : 0;
   IOLockUnlock(flipLock);
   if (runtime && r.timingTouched) {
@@ -878,6 +887,7 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair)
     else
       note("mode: runtime flip exclusion %llu us, no complete target period observed", (unsigned long long)heldUs);
   }
+  if (r.clockWhy) note("mode: %u -> %u Hz: resource release: %s", r.from, hz, r.clockWhy);
   if (r.why) {
     if (!runtime && panelUnavailable) {
       note("mode: %u Hz refused: %s", hz, r.why);
@@ -895,19 +905,15 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair)
       publish();
       return kIOReturnUnsupported;
     }
+    if (storeFreeRefusal) return kIOReturnNotReady;
+    if (nativeModes && outcome == modes::ModeOutcome::rolledBack) return kIOReturnAborted;
     if (runtime || r.reverted) {
-      gModeFailure = modes::outcome(r) == modes::ModeOutcome::rolledBack ? kIOReturnAborted : kIOReturnOffline;
-      if (gModeFailure == kIOReturnAborted) gHz = r.from;
+      gModeFailure = outcome == modes::ModeOutcome::rolledBack ? kIOReturnAborted : kIOReturnOffline;
       return gModeFailure;
     }
     return kIOReturnUnsupported;
   }
   if (runtime && !r.timingTouched) return kIOReturnSuccess;
-  gHz = hz;
-  // Leaving 144: the core clock stepped back inside the transaction (DpuModeSwitch.h). 575 MHz on the committed mode is
-  // Linux's own pick for 120/60, so a failed step back only names itself here.
-  if (r.clockWhy)
-    note("mode: %u -> %u Hz: MDP clock did not step back to the inherited 532 MHz: %s", r.from, hz, r.clockWhy);
   if (r.timingTouched) {
     reread("M3");
     ++gSwitches;
@@ -1446,15 +1452,16 @@ void registerIdleSysctls()
 IOReturn requestMode(uintptr_t hz, unsigned *verified, modes::ModeCall *call)
 {
   const bool runtime = call && call->runtime;
-  if (call) call->dynamicReady = false;
+  if (call) call->dynamicReady = call->nativeReady = false;
   if (verified) *verified = 0;
-  if (!gA.modesEnabled() || (runtime && (!gA.dynamicRefresh || gA.directScanout || !modes::dynamicRate(call->previousHz))) ||
-      !modes::admitsRate(hz, gA.modeHz, runtime))
+  if (!gA.modesEnabled() || (runtime && !modes::selectableRate(call->previousHz, gA.nativeRefresh)) ||
+      !modes::admitsRate(hz, gA.modeHz, runtime, gA.nativeRefresh))
     return kIOReturnUnsupported;
   if (!gLock) return kIOReturnNotReady;
   IOLockLock(gLock);
   IOReturn status = kIOReturnSuccess;
-  if (!gS.modeReady || (runtime && !gS.dynamicReady)) {
+  const bool native = runtime && gS.nativeReady;
+  if (!gS.modeReady || (runtime && !(native || gS.dynamicReady))) {
     status = kIOReturnNotReady;
   } else {
     // Bound waiting for the worker to relinquish the slice state. No hardware
@@ -1477,35 +1484,49 @@ IOReturn requestMode(uintptr_t hz, unsigned *verified, modes::ModeCall *call)
       status = kIOReturnOffline;
     else if (gS.owner != SliceOwner::idle)
       status = kIOReturnBusy;
-    else if (!runtime && gS.dynamicReady && gHz != gA.modeHz)
-      status = kIOReturnBusy;  // an established 60 Hz contract uses the runtime selector to get back to 120
+    else if (!runtime && (gS.dynamicReady || gS.nativeReady) && !gS.idle.armed() && gHz != gA.modeHz)
+      status = kIOReturnBusy;  // an established mode contract changes through the runtime selector
   }
   if (status != kIOReturnSuccess) {
     IOLockWakeup(gLock, &gS, false);
     IOLockUnlock(gLock);
-    return status;
+    return native && (status == kIOReturnBusy || status == kIOReturnTimeout) ? kIOReturnNotReady : status;
   }
   gS.owner = SliceOwner::modeCaller;
   IOLockUnlock(gLock);
 
-  if (!runtime) idleRestoreForModeCall();   // the mode call verifies the published rate: never below it
-  const bool preparePair = !runtime && call && gA.dynamicRefresh && !gA.directScanout;
-  status = doModeSwitch(unsigned(hz), runtime ? call->previousHz : 0, preparePair);
+  // A selected 120 Hz mode may have stretched its vertical blank for idle.
+  // Return to the selected rate before using it as the rollback target.
+  const unsigned previous = runtime ? call->previousHz : 0;
+  if (!runtime || (native && previous == idle::kHighHz)) idleRestoreForModeCall();
+  const bool preparePair = !runtime && call && (gA.dynamicRefresh || gA.nativeRefresh);
+  status = native && previous == idle::kHighHz && gHz != previous && !flipPresentationQuarantined() ?
+      kIOReturnNotReady : doModeSwitch(unsigned(hz), previous, preparePair, native);
 
   IOLockLock(gLock);
-  if (!runtime && (status != kIOReturnSuccess || gHz != idle::kHighHz)) {
-    gS.dynamicReady = false;
-    gS.idle.holdFixed(gHz);
+  if (!runtime || (native && status == kIOReturnSuccess)) {
+    if (!gIdleRefusal && status == kIOReturnSuccess && gHz == idle::kHighHz) {
+      const uint64_t now = nowMs();
+      if (!gS.idle.armed()) {
+        gS.idle.arm(now);
+        if (!gS.rateClock.current()) gS.rateClock.start(gHz, now);
+      }
+      idleAppliedLocked(gHz, now);
+    } else {
+      gS.idle.holdFixed(gHz);
+      idleAppliedLocked(gHz, nowMs());
+    }
   }
-  if (!runtime && status == kIOReturnSuccess && !gIdleRefusal && !gS.idle.armed() && gHz == idle::kHighHz) {
-    // The macOS contract is established at 120 Hz: from here the idle refresh may lower the rate.
-    const uint64_t now = nowMs();
-    gS.idle.arm(now);
-    gS.rateClock.start(gHz, now);
-    gS.idle.applied(gHz);
+  if (!runtime) {
+    const bool ready = preparePair && gHz == modes::kInheritedModeHz &&
+                       (!gA.nightShift || gNightShiftVerified) && status == kIOReturnSuccess;
+    gS.dynamicReady = ready && gA.dynamicRefresh;
+    gS.nativeReady = ready && gA.nativeRefresh;
   }
-  if (preparePair && gHz == modes::kInheritedModeHz && (!gA.nightShift || gNightShiftVerified) && status == kIOReturnSuccess) gS.dynamicReady = true;
-  if (call) call->dynamicReady = gS.dynamicReady && gModeFailure == kIOReturnSuccess && !flipPresentationQuarantined();
+  if (call && gModeFailure == kIOReturnSuccess && !flipPresentationQuarantined()) {
+    call->dynamicReady = gS.dynamicReady;
+    call->nativeReady = gS.nativeReady;
+  }
   if (verified && (status == kIOReturnSuccess || status == kIOReturnAborted)) *verified = gHz;
   gS.owner = SliceOwner::idle;
   IOLockWakeup(gLock, &gS, false);
@@ -1856,7 +1877,7 @@ void serve()
     if (autoRefresh && d0.hz != gHz && gRefreshRetryMs > now && gRefreshRetryMs < due) due = gRefreshRetryMs;
     if (colorRetry && gNightShiftReplay.due && gNightShiftReplay.due < due) due = gNightShiftReplay.due;
     bool idleNow = false;   // the idle refresh wants another rate now (idleStep below), or at its next decision time
-    if (!gIdleRefusal) {
+    if (!gIdleRefusal && gS.idle.armed()) {
       const idle::Controller::Decision di = gS.idle.decide(now);
       const unsigned want = gS.idle.broken() ? (gIdleRecover ? idle::kHighHz : gHz) : di.hz;
       if (want != gHz) {
@@ -2157,7 +2178,7 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     return true;
   }
   if (!name) return false;
-  if (gA.dynamicRefresh && name->isEqualTo(modes::kModeQuarantine)) {
+  if ((gA.dynamicRefresh || gA.nativeRefresh) && name->isEqualTo(modes::kModeQuarantine)) {
     IOLock *lock = flipTransactionLock();
     if (!lock) {
       *result = kIOReturnNoResources;

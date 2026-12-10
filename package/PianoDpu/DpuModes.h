@@ -72,9 +72,14 @@ static_assert(familyMode(60).vfp == kModes[3].vfp && familyMode(60).hfp == kMode
 static_assert(familyVtotal(10) == 27720 && familyVtotal(30) == 9240 && !vfpRate(90) && !vfpRate(144) && !vfpRate(9) && !vfpRate(29),
               "family rates");
 
-constexpr bool admitsRate(uintptr_t hz, unsigned fixedHz, bool runtime)
+constexpr bool selectableRate(uintptr_t hz, bool nativeModes)
 {
-  return runtime ? fixedHz == kInheritedModeHz && dynamicRate(hz) : hz == fixedHz;
+  return dynamicRate(hz) || (nativeModes && hz == kHighModeHz);
+}
+
+constexpr bool admitsRate(uintptr_t hz, unsigned fixedHz, bool runtime, bool nativeModes = false)
+{
+  return runtime ? fixedHz == kInheritedModeHz && selectableRate(hz, nativeModes) : hz == fixedHz;
 }
 
 // Optional PianoDpuMode p3. The startup verifier reports whether this boot can
@@ -82,8 +87,10 @@ constexpr bool admitsRate(uintptr_t hz, unsigned fixedHz, bool runtime)
 struct ModeCall {
   bool runtime = false;
   bool dynamicReady = false;
+  bool nativeReady = false; // 60/120/144 are live hardware modes
   unsigned previousHz = 0;  // runtime caller's last published rate
 };
+static_assert(sizeof(ModeCall) == 8 && __builtin_offsetof(ModeCall, previousHz) == 4, "PianoDpuMode call layout");
 
 constexpr uint32_t kModeWaitMs = 5000;
 constexpr char kModeQuarantine[] = "PianoDpuModeQuarantine";

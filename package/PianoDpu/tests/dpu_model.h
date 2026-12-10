@@ -329,12 +329,11 @@ struct Dpu {
     void delayUs(uint32_t us) { io.delayUs(us); }
     uint64_t nowUs() { return io.nowUs(); }
   };
-  const char *stepMdpClock(uint64_t mdpHz)
+  mdpclock::Step stepMdpClock(uint64_t mdpHz)
   {
     MdpHal hal{*this};
     clockSteps.push_back(mdpclock::step(hal, mdpHz));
-    const mdpclock::Step &s = clockSteps.back();
-    return s.ok ? nullptr : s.why;
+    return clockSteps.back();
   }
 
   // ---- the DSI command DMA

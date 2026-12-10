@@ -62,6 +62,31 @@ void unarmedAndOff()
   CHECK(c.decide(2100).hz == 120 && c.decide(2100).nextMs == 0);
 }
 
+void idleAfterNativeMode()
+{
+  idle::Controller policy;
+  idle::Settings settings;
+  settings.bits = idle::kBitStatic | idle::kBitDark;
+  policy.configure(settings);
+  policy.arm(100);
+  CHECK(policy.decide(100 + settings.idleMs).hz == 60);
+  policy.applied(60);
+  policy.holdFixed(144);
+  policy.display(false, 1300);
+  CHECK(policy.decide(1400).hz == 144);
+  policy.display(true, 1500);
+  CHECK(!policy.armed() && policy.decide(2700).hz == 144);
+  policy.holdFixed(60);
+  policy.input(2800);
+  CHECK(policy.decide(2810).hz == 60);
+  policy.arm(3000);
+  policy.applied(120);
+  CHECK(policy.decide(3000).hz == 120);
+  CHECK(policy.decide(3000 + settings.idleMs).hz == 60);
+  policy.applied(60);
+  CHECK(policy.input(4200) && policy.decide(4200).hz == 120);
+}
+
 void idleLowBurstHigh()
 {
   Controller c;
@@ -861,6 +886,7 @@ int main()
   family();
   unarmedAndOff();
   idleLowBurstHigh();
+  idleAfterNativeMode();
   burstRule();
   displayActivityBurst();
   deepIdle();

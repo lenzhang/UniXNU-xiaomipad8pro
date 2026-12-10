@@ -179,10 +179,15 @@ void testDynamicStartup()
 {
   BootArgs boot{{{"piano-dpu", 2}}};
   const auto panel = boot.slices();
-  CHECK(panel.presentationRefresh && !panel.dynamicRefresh && panel.modesEnabled());
+  CHECK(panel.presentationRefresh && !panel.dynamicRefresh && panel.modesEnabled() && panel.nativeRefresh);
   CHECK(panel.fixedPanel() && panel.directScanout);
   CHECK(panel.idle.bits == idle::kBitDark && panel.allowsIdleBits(idle::kBitDark) && !panel.allowsIdleBits(idle::kBitContent));
   CHECK(!panel.idleRefusal());
+  boot.numbers["piano-dp-stream"] = 1;
+  CHECK(!boot.slices().nativeRefresh && boot.slices().fixedPanel());
+  boot.numbers["piano-dp-stream"] = 2;
+  CHECK(!boot.slices().nativeRefresh && boot.slices().fixedPanel());
+  boot.numbers.erase("piano-dp-stream");
 
   boot.numbers["piano-dpu-idle-refresh"] = idle::kBitsAll;
   CHECK(boot.slices().idle.bits == idle::kBitDark);
@@ -191,7 +196,7 @@ void testDynamicStartup()
   boot.numbers.erase("piano-dpu-idle-refresh");
   boot.numbers["piano-dpu-dyn-refresh"] = 0;
   const auto fixed = boot.slices();
-  CHECK(fixed.idle.bits == 0 && fixed.idleRefusal());
+  CHECK(fixed.idle.bits == 0 && fixed.idleRefusal() && !fixed.nativeRefresh);
   boot.numbers.erase("piano-dpu-dyn-refresh");
   boot.numbers["piano-dpu-direct-scanout"] = 0;
   CHECK(!boot.slices().idleRefusal());   // dark-idle can still run when the flip path permits it
@@ -208,9 +213,12 @@ void testDynamicStartup()
           const auto args = boot.slices();
           CHECK(args.dynamicRefresh == (option == 1 && hz == 120 && (db == 1 || db == 2) && (!legacy || !std::strcmp(legacy, "0"))));
           CHECK(!args.presentationRefresh && args.allowsIdleBits(idle::kBitsAll));
+          CHECK(args.nativeRefresh == args.dynamicRefresh);
           for (uintptr_t target : {uintptr_t(60), uintptr_t(90), uintptr_t(120), uintptr_t(144), UINTPTR_MAX}) {
             CHECK(modes::admitsRate(target, args.modeHz, false) == (target == args.modeHz));
             CHECK(modes::admitsRate(target, args.modeHz, true) == (hz == 120 && (target == 60 || target == 120)));
+            CHECK(modes::admitsRate(target, args.modeHz, true, args.nativeRefresh) ==
+                  (hz == 120 && (target == 60 || target == 120 || (args.nativeRefresh && target == 144))));
           }
         }
       }

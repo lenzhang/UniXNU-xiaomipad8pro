@@ -2,7 +2,7 @@
 // M3: the verified mode transaction shared by the kernel slice and the timed host model. Beyond the Io of DpuSlices.h the
 // transaction also asks the Io for the MDP core clock and the rail around it (DpuMdpClock.h):
 //   bool mmcxAtNomL1()                            the live MMCX level read, true only when it stands at NOM_L1 (vlvl 0x140); no vote is written
-//   const char *stepMdpClock(uint64_t mdpHz)     nullptr once PLL0 runs so the RCG decodes that rate, else the failure line
+//   mdpclock::Step stepMdpClock(uint64_t mdpHz)  the verified PLL0 step and, on error, the state of the restored clock
 #pragma once
 #include "DpuNightShift.h"
 #include "DpuModes.h"
@@ -63,7 +63,8 @@ struct Options {
   bool panelUnavailable = false;
   bool allowUnqualified = false;  // host model exercise of all hardware timings
   unsigned fixedHz = kBootModeHz;
-  bool runtime = false;           // verified 120 Hz boot profile, 60/120 only
+  bool runtime = false;           // verified 120 Hz boot profile
+  bool nativeModes = false;       // 144 Hz is admitted through the runtime handshake
   unsigned previousHz = 0;
   // The idle refresh's internal caller (DpuIdle.h, runtime only): any rate of the 120 Hz VFP family (vfpRate) as source and target,
   // the same verified transaction (no rate-group command: the family shares B2/B3).
@@ -88,7 +89,8 @@ struct Result {
   unsigned from = 0;
   const char *why = nullptr;
   const char *restoreWhy = nullptr;
-  const char *clockWhy = nullptr;  // a leaving-144 step back to the inherited MDP rate failed: reported, not a switch failure
+  const char *clockWhy = nullptr;
+  bool clockUnsafe = false;       // the retune and PLL0 restore could not establish a locked clock
   bool reverted = false;
   bool timingTouched = false;
   bool timingOnly = false;  // timing readback and bonded motion passed despite a cadence mismatch
@@ -528,7 +530,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
 {
   Result r;
   if (o.vfpFamily ? !(o.runtime && o.fixedHz == kInheritedModeHz && vfpRate(hz))
-                  : (o.runtime || !o.allowUnqualified) && !admitsRate(hz, o.fixedHz, o.runtime)) {
+                  : (o.runtime || !o.allowUnqualified) && !admitsRate(hz, o.fixedHz, o.runtime, o.nativeModes)) {
     r.why = "the requested mode is not qualified";
     return r;
   }
@@ -573,17 +575,17 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
       r.why = "live timing or programmable fetch is outside the panel's mode family";
       return r;
     }
-    if (io.rd(dsiReg(l, db.mode)) != 0) {
-      r.why = "DSI timing DB mode is already in use";
-      return r;
-    }
   }
   r.from = before[0].hz;
+  if (io.rd(dsiReg(0, db.mode)) != 0 || io.rd(dsiReg(1, db.mode)) != 0) {
+    r.why = "DSI timing DB mode is already in use";
+    return r;
+  }
   if (o.previousHz && r.from != o.previousHz) {
     r.why = "live rate differs from the published mode";
     return r;
   }
-  if (o.vfpFamily ? !vfpRate(r.from) : (o.runtime || !o.allowUnqualified) && !dynamicRate(r.from)) {
+  if (o.vfpFamily ? !vfpRate(r.from) : (o.runtime || !o.allowUnqualified) && !selectableRate(r.from, o.runtime && o.nativeModes)) {
     r.why = "the inherited mode is not qualified for the boot switch";
     return r;
   }
@@ -640,16 +642,36 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   // the timing staging (DpuMdpClock.h, docs/drivers/dpu-m3-144.md "MDP clock ownership"). PianoDpu writes no rail vote (PianoDp owns
   // the PIANO_MM_DISPLAY slot): it reads the live level and fails closed when that read fails or reads below NOM_L1. A step that
   // cannot lock writes PLL0's previous L and ALPHA back and refuses the switch too: the current mode is kept, nothing was staged.
+  const bool restoreLowerVote = o.runtime && o.nativeModes && hz == kHighModeHz && r.from != kHighModeHz;
+  const auto releaseHighVote = [&](const Mode &mode) {
+    // Keep a safe vote for the restored or newly committed scanout. If the clock
+    // could not be lowered, keep the high vote until another verified transition.
+    if (!r.clockWhy && !io.voteModeBandwidth(mode))
+      r.clockWhy = "the lower mode's MM0 bandwidth vote did not complete";
+  };
   if (hz == kHighModeHz) {
     if (!io.mmcxAtNomL1()) {
       r.why = "MMCX is below NOM_L1 (vlvl 0x140) for the 575 MHz MDP corner";
+      if (restoreLowerVote) releaseHighVote(previous);
       return r;
     }
-    if (const char *clockFail = io.stepMdpClock(mdpclock::kHighMdpHz)) {
-      r.why = clockFail;
+    const auto step = io.stepMdpClock(mdpclock::kHighMdpHz);
+    if (!step.ok) {
+      r.why = step.why;
+      r.clockUnsafe = step.retuneStarted && !step.restored;
+      if (restoreLowerVote && !r.clockUnsafe) releaseHighVote(previous);
       return r;
     }
   }
+  const auto stepDown = [&](const Mode &mode) {
+    const auto step = io.stepMdpClock(mdpclock::kInheritedMdpHz);
+    if (!step.ok) {
+      r.clockWhy = step.why;
+      r.clockUnsafe = step.retuneStarted && !step.restored;
+      if (o.nativeModes && r.clockUnsafe) r.why = "the MDP clock could not be restored";
+    }
+    if (o.runtime && o.nativeModes) releaseHighVote(mode);
+  };
   if (r.from == hz) {
     r.why = verifyRate(io, before[0], r.rate, nullptr, &r.underruns, o.initialCadence ? &r.cadenceAttempts : nullptr, &r.bondedMotion);
     return r;
@@ -691,12 +713,12 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
     if (!r.why && color == ColorReplay::restored) r.why = "PCC replay failed; previous PCC verified";
   }
   if (!r.why || !r.timingTouched) {
-    // Leaving 144 for good: the new timing latched and verified, so step the core back to the inherited 532 MHz through
-    // PLL0. A committed 120/60 mode also runs
-    // on 575 MHz — it is Linux's own pick for those rates — so a failed step down is reported through clockWhy and does
-    // not undo the mode; only the switch into 144 is fail-closed.
+    // After a verified lower timing, reduce the core clock. A restored 575 MHz
+    // clock can continue driving the lower mode if the step to 532 MHz fails.
     if (!r.why && r.from == kHighModeHz && hz != kHighModeHz) {
-      r.clockWhy = io.stepMdpClock(mdpclock::kInheritedMdpHz);
+      stepDown(*target);
+    } else if (r.why && restoreLowerVote) {
+      stepDown(previous);
     }
     return r;
   }
@@ -758,6 +780,10 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
       r.restoreWhy = "PCC could not be verified after timing rollback";
     else
       r.restoreWhy = verifyCombined(before);
+  }
+  if (!r.restoreWhy && restoreLowerVote) {
+    stepDown(previous);
+    if (r.clockUnsafe) r.restoreWhy = r.clockWhy;
   }
   return r;
 }

@@ -34,7 +34,7 @@ struct Display {
     bool active = false, closing = false, parked = false;
     bool pendingCompletion = true;
     bool connected = true, timingKnown = true, dpuQuarantined = false;
-    bool colorBusy = false;
+    bool colorBusy = false, native = false;
     unsigned activeHz = 120, id = 1000, hardwareHz = 120, waits = 0, powerWaits = 0, colorWaits = 0;
     uint64_t due = 42;
     Presentation presentation = Presentation::online;
@@ -44,7 +44,7 @@ struct Display {
 
     Status request(unsigned id, Caller &caller, unsigned color = kColorID)
     {
-        const auto selection = select(true, 0, color, id);
+        const auto selection = select(true, 0, color, id, native);
         if (selection.action == Action::badColor || selection.action == Action::badTiming) return invalid;
         std::unique_lock lock(gate);
         const auto result = serialize(active, closing, offline, [&] {
@@ -72,9 +72,9 @@ struct Display {
                     verified = replyHz ? replyHz : injected == success ? hz : 0;
                     return injected;
                 }, [&](unsigned index) {
-                    assert(hardwareHz == kPair[index].hz && parked);
-                    activeHz = kPair[index].hz;
-                    this->id = kPair[index].id;
+                    assert(hardwareHz == kTimings[index].hz && parked);
+                    activeHz = kTimings[index].hz;
+                    this->id = kTimings[index].id;
                     due = modeDeadline(due, 500, 1000000 / activeHz);
                 }, [&](Presentation state) {
                     assert(parked && pendingCompletion);
@@ -83,11 +83,11 @@ struct Display {
                     timingKnown = state != Presentation::quarantined;
                     dpuQuarantined = !timingKnown;
                     due = 0;
-                });
-            if (reply == success || reply == notReady) parked = false;
+                }, native);
+            if (connected) parked = false;
             return reply;
         });
-        if (result != success && result != notReady && !closing) assert(!connected && due == 0);
+        if (!native && result != success && result != notReady && !closing) assert(!connected && due == 0);
         caller.complete(result);
         return result;
     }
@@ -171,9 +171,9 @@ void builtInPacing()
     assert(wantsPair(1, 2, false, 120, true, false));
     assert(wantsPair(1, 2, false, 120, true, true));
     assert(!wantsPair(0, 2, false, 120, true, true));
-    const auto saved = select(true, 120, kColorID, kPair[1].id);
-    assert(saved.action == Action::change && kPair[saved.index].hz == 60);
-    const uint64_t period = goprefresh::periodNs(kPair[saved.index].hz);
+    const auto saved = select(true, 120, kColorID, kTimings[1].id);
+    assert(saved.action == Action::change && kTimings[saved.index].hz == 60);
+    const uint64_t period = goprefresh::periodNs(kTimings[saved.index].hz);
     PresentationPace pace;
     const uint64_t start = 100;
     assert(!pace.deferUntil(start));
@@ -187,10 +187,38 @@ void builtInPacing()
     assert(!pace.deferUntil(late));
     pace.didProgram(late, period);
     assert(pace.deferUntil(late + 1) == late + period);
-    assert(select(true, 60, kColorID, kPair[1].id).action == Action::unchanged);
-    assert(select(true, 60, kColorID, kPair[0].id).action == Action::change);
+    assert(select(true, 60, kColorID, kTimings[1].id).action == Action::unchanged);
+    assert(select(true, 60, kColorID, kTimings[0].id).action == Action::change);
     assert(!modeDeadline(0, late, period));   // an idle display keeps its timer parked
     assert(modeDeadline(start + period, late, period) == late + period);
+}
+
+void nativePanelModes()
+{
+    Display display;
+    display.native = true;
+    Caller internal{.builtin = true};
+    assert(count(true, true) == 3 && kTimings[2].id == 1002 && kTimings[2].hz == 144);
+    for (const Timing timing : {kTimings[2], kTimings[1], kTimings[0]}) {
+        assert(display.request(timing.id, internal) == success);
+        assert(display.activeHz == timing.hz && display.hardwareHz == timing.hz && display.id == timing.id);
+        assert(display.due == 500 + 1000000 / timing.hz && !display.parked);
+    }
+    assert(!internal.aborts && (display.hardwareRequests == std::vector<unsigned>{144, 60, 120}));
+
+    // A verified rollback leaves the old timing ID and both refresh clocks intact.
+    Caller caller;
+    const auto due = display.due;
+    display.injected = aborted;
+    display.replyHz = 120;
+    assert(display.request(1002, caller) == aborted);
+    assert(display.connected && !display.parked && display.due == due && display.id == 1000);
+    display.injected = success;
+    display.replyHz = 0;
+    assert(display.request(1002, caller) == success && display.id == 1002);
+    display.injected = aborted;
+    display.replyHz = 0;
+    assert(display.request(1000, caller) == offline && display.dpuQuarantined && !display.connected);
 }
 
 void stopWhileWaiting()
@@ -236,8 +264,9 @@ int main()
 {
     savedModeAndContention();
     builtInPacing();
+    nativePanelModes();
     terminalResults();
     deferredModeKeepsPresentationOnline();
     stopWhileWaiting();
-    std::puts("NativeGopDisplay modes: built-in pacing, saved modes, serialized power/color, terminal results and stop passed");
+    std::puts("NativeGopDisplay modes: native 60/120/144, built-in pacing, saved modes, serialized power/color, terminal results and stop passed");
 }

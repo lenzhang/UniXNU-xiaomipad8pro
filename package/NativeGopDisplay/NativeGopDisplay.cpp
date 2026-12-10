@@ -424,13 +424,13 @@ private:
     bool fFirmwareMode = false;
     bool fRefreshContract = false;
     unsigned fDpuModeHz = 0;
-    bool fPairRequested = false, fDynamicRefresh = false;
+    bool fPairRequested = false, fDynamicRefresh = false, fNativeModes = false;
     bool hardwarePair() const { return fDynamicRefresh && !fBuiltin; }
-    bool softwarePaced() const { return fDynamicRefresh && fBuiltin && fRefreshHz != fDpuModeHz; }
+    bool softwarePaced() const { return fDynamicRefresh && !fNativeModes && fBuiltin && fRefreshHz != fDpuModeHz; }
     bool fModeActive = false, fModeClosing = false;   // family gate
     uint8_t fPresentation = uint8_t(gopmodes::Presentation::online);
-    OSNumber *fModeIDs[2] = {};
-    OSDictionary *fModeRefresh[2] = {};
+    OSNumber *fModeIDs[gopmodes::kMaxTimings] = {};
+    OSDictionary *fModeRefresh[gopmodes::kMaxTimings] = {};
     const OSSymbol *fModeIDKey = nullptr, *fModeRefreshKey = nullptr, *fDpuModeSymbol = nullptr;
     const OSSymbol *fDpuQuarantineSymbol = nullptr;
     IOCommandGate *fModeGate = nullptr;
@@ -2241,7 +2241,7 @@ void NativeGopDisplay::free()
     OSSafeReleaseNULL(fModeRefreshKey);
     OSSafeReleaseNULL(fDpuModeSymbol);
     OSSafeReleaseNULL(fDpuQuarantineSymbol);
-    for (unsigned i = 0; i < gopmodes::count(true); ++i) {
+    for (unsigned i = 0; i < gopmodes::kMaxTimings; ++i) {
         OSSafeReleaseNULL(fModeIDs[i]);
         OSSafeReleaseNULL(fModeRefresh[i]);
     }
@@ -2275,7 +2275,9 @@ bool NativeGopDisplay::start_hardware()
                    on ? "on" : "off: needs the 27.3 layout, 120 Hz panel scanout and completion at the latch",
                    frameInfo == gopframeinfo::kAbsolute ? "absolute" : "continuous", phaseUs, send);
     }
-    if (fDynamicRefresh)
+    if (fNativeModes)
+        GOPLOG("M3: display attributes published (60, 120 and 144 Hz native timings, 8-bit SDR sRGB)\n");
+    else if (fDynamicRefresh)
         GOPLOG("M3: display attributes published (120 and 60 Hz, 8-bit SDR sRGB, %s)\n",
                hardwarePair() ? "hardware timing pair" : "software pacing over 120 Hz scanout");
     else if (fDpuModeHz)
@@ -6443,7 +6445,7 @@ bool NativeGopDisplay::prepareRefreshPair()
         "displayMaxRefreshInterval", "displayMaxRefreshIntervalMachTime",
         "displayRefreshStep", "displayRefreshStepMachTime",
     };
-    if (hardwarePair()) {
+    if (hardwarePair() || fNativeModes) {
         fDpuModeSymbol = OSSymbol::withCString("PianoDpuMode");
         fDpuQuarantineSymbol = OSSymbol::withCString(pianodpu::modes::kModeQuarantine);
         if (!fDpuModeSymbol || !fDpuQuarantineSymbol)
@@ -6454,8 +6456,8 @@ bool NativeGopDisplay::prepareRefreshPair()
     if (!fModeIDKey || !fModeRefreshKey)
         return false;
 
-    for (unsigned i = 0; i < gopmodes::count(true); ++i) {
-        const auto timing = gopmodes::kPair[i];
+    for (unsigned i = 0; i < gopmodes::count(true, fNativeModes); ++i) {
+        const auto timing = gopmodes::kTimings[i];
         fModeIDs[i] = OSNumber::withNumber(timing.id, 32);
         fModeRefresh[i] = OSDictionary::withCapacity(goprefresh::kWords);
         uint64_t words[goprefresh::kWords];
@@ -6481,7 +6483,7 @@ bool NativeGopDisplay::createDisplayAttributes()
         if (fVideo.v_width == pianodpu::kPanelWidth && fVideo.v_height == pianodpu::kPanelHeight) {
             // The survey and flip ladder run on separate threads. Verify scanout before the family registers us.
             for (unsigned attempt = 0; attempt < 80; ++attempt) {
-                status = setPianoDpuMode(fDpuModeHz, verifiedHz, fPairRequested && !fBuiltin ? &call : nullptr);
+                status = setPianoDpuMode(fDpuModeHz, verifiedHz, fPairRequested ? &call : nullptr);
                 if (status != kIOReturnNotReady)
                     break;
                 IOSleep(50);
@@ -6497,6 +6499,7 @@ bool NativeGopDisplay::createDisplayAttributes()
             fRefreshHz = fDpuModeHz = verifiedHz;
             fRefreshContract = true;
             fDynamicRefresh = gopmodes::readyPair(fPairRequested, status == kIOReturnSuccess && (fBuiltin || call.dynamicReady), verifiedHz);
+            fNativeModes = fDynamicRefresh && call.nativeReady;
             if (fallback) GOPLOG("M3 initial mode decision=fallback active timing %u Hz\n", verifiedHz);
         } else {
             // No transaction owns the panel. The PE framebuffer still scans out.
@@ -6506,7 +6509,7 @@ bool NativeGopDisplay::createDisplayAttributes()
             fRefreshHz = kBootModeHz;
             fDpuModeHz = 0;
             fFirmwareMode = true;
-            fRefreshContract = fDynamicRefresh = false;
+            fRefreshContract = fDynamicRefresh = fNativeModes = false;
             fFlipMode = fDirectEnabled = fScalerEnabled = false;
         }
         if (fRefreshHz != kInheritedModeHz) fFrameInfoMode = gopframeinfo::kOff;
@@ -6542,7 +6545,7 @@ bool NativeGopDisplay::createDisplayAttributes()
     OSDictionary *chromaticity = OSDictionary::withCapacity(3), *whitePoint = point(20493, 21561);
     OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
     OSDictionary *scalingLimits = OSDictionary::withCapacity(2), *numLayers = OSDictionary::withCapacity(1);
-    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(gopmodes::count(fDynamicRefresh));
+    OSArray *colors = OSArray::withCapacity(1), *timings = OSArray::withCapacity(gopmodes::count(fDynamicRefresh, fNativeModes));
     OSArray *timingColors = OSArray::withCapacity(1);
     OSObject *color = ioavColorWithCapabilities(2, 8, 0, 0, 0, 16, false, nullptr, nullptr, nullptr, nullptr);
     do {
@@ -6553,7 +6556,7 @@ bool NativeGopDisplay::createDisplayAttributes()
         at<uint32_t>(color, kElementScore) = kColorID;
         if (!colors->setObject(color) || !timingColors->setObject(color))
             break;
-        for (unsigned i = 0; i < gopmodes::count(fDynamicRefresh); ++i) {
+        for (unsigned i = 0; i < gopmodes::count(fDynamicRefresh, fNativeModes); ++i) {
             const auto timing = gopmodes::timing(fDynamicRefresh, fRefreshHz, i);
             const auto *mode = fDpuModeHz ? pianodpu::modes::modeByHz(timing.hz) : nullptr;
             const auto *dp = fPhysical ? (fDpMode.generation ? &fDpMode.mode : &pianodp::kTest1080p60) : nullptr;
@@ -6561,7 +6564,7 @@ bool NativeGopDisplay::createDisplayAttributes()
             if (!appendTiming(timings, timingColors, id, width, height, timing.hz, mode, dp))
                 break;
         }
-        if (timings->getCount() != gopmodes::count(fDynamicRefresh))
+        if (timings->getCount() != gopmodes::count(fDynamicRefresh, fNativeModes))
             break;
         // The serial number is the size: WindowServer keeps the chosen mode per display identity. LegacyManufacturerID is the EDID
         // vendor code of the three letters ("XMI": 24 << 10 | 13 << 5 | 9 = 0x61a9), what a panel's EDID gives IOMFB and what
@@ -6752,7 +6755,7 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
         return colorID == kColorID && timingID == pianodp::kFirstExternalTimingId ?
             kIOReturnSuccess : kIOReturnBadArgument;
     }
-    const auto selection = gopmodes::select(fDynamicRefresh, 0, colorID, timingID);
+    const auto selection = gopmodes::select(fDynamicRefresh, 0, colorID, timingID, fNativeModes);
     if (selection.action == gopmodes::Action::badColor)
         return kIOReturnBadArgument;
     if (selection.action == gopmodes::Action::badTiming)
@@ -6775,12 +6778,12 @@ IOReturn NativeGopDisplay::set_digital_out_mode(unsigned int colorID, unsigned i
 
 IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
 {
-    if (fBuiltin) {
-        // The published IDs only change pacing. The family gate also covers
+    if (fBuiltin && !fNativeModes) {
+        // The fallback pair only changes pacing. The family gate also covers
         // saved selections before panel wake and mode changes with a swap in flight.
         if (fModeClosing || isInactive() || !presentationOnline())
             return kIOReturnOffline;
-        if (gopmodes::kPair[index].hz != fRefreshHz)
+        if (gopmodes::kTimings[index].hz != fRefreshHz)
             commitDynamicMode(index);
         return kIOReturnSuccess;
     }
@@ -6802,21 +6805,28 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
     if (fModeClosing || isInactive() || !presentationOnline())
         return kIOReturnOffline;
 
+    if (fNativeModes && gopmodes::kTimings[index].hz == fRefreshHz)
+        return kIOReturnSuccess;
+
     // Drain the worker without asking it to run a family completion. Keep it
     // parked from the first timing store until the result has been published.
     if (!pausePresentation(true)) {
         disconnectMode(gopmodes::Presentation::quarantined);
         return kIOReturnOffline;
     }
+    const bool rearmVblank = fNativeModes && fVblankArmed;
+    if (rearmVblank) vblankArm(false);
     const unsigned previousHz = __atomic_load_n(&fRefreshHz, __ATOMIC_RELAXED);
     const IOReturn result = gopmodes::switchMode(index, previousHz, IOReturn(kIOReturnSuccess), IOReturn(kIOReturnAborted),
         IOReturn(kIOReturnOffline), IOReturn(kIOReturnNotReady), [this, previousHz](unsigned hz, unsigned &verified) {
             pianodpu::modes::ModeCall call{.runtime = true, .previousHz = previousHz};
             return setPianoDpuMode(hz, verified, &call);
         }, [this](unsigned selected) { commitDynamicMode(selected); },
-        [this](gopmodes::Presentation state) { disconnectMode(state); });
-    if (result == kIOReturnSuccess || result == kIOReturnNotReady)
+        [this](gopmodes::Presentation state) { disconnectMode(state); }, fNativeModes);
+    if (presentationOnline()) {
+        if (rearmVblank && vblankReady()) vblankArm(true);
         resumePresentation();
+    }
     return result;
 }
 
@@ -6857,14 +6867,14 @@ void NativeGopDisplay::commitDynamicMode(unsigned index)
     // Both keys were installed before registration. OSDictionary replaces
     // existing values without growing its table. The registry lock covers
     // both replacements and the work-loop gate covers the timer and slot 423.
-    const unsigned hz = gopmodes::kPair[index].hz;
+    const unsigned hz = gopmodes::kTimings[index].hz;
     runPropertyAction([](OSObject *owner, void *value, void *, void *, void *) {
         auto *display = static_cast<NativeGopDisplay *>(owner);
         const unsigned selected = unsigned(uintptr_t(value));
         auto *properties = display->getPropertyTable();
         properties->setObject(display->fModeIDKey, display->fModeIDs[selected]);
         properties->setObject(display->fModeRefreshKey, display->fModeRefresh[selected]);
-        __atomic_store_n(&display->fRefreshHz, gopmodes::kPair[selected].hz, __ATOMIC_RELAXED);
+        __atomic_store_n(&display->fRefreshHz, gopmodes::kTimings[selected].hz, __ATOMIC_RELAXED);
         return IOReturn(kIOReturnSuccess);
     }, this, reinterpret_cast<void *>(uintptr_t(index)));
     if (fBuiltin) {

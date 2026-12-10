@@ -2128,12 +2128,12 @@ static void testDigitalModes()
         CHECK(select(false, hz, 101, 1000).action == Action::badColor);
     }
     CHECK(count(true) == 2 && timing(true, 60, 0).hz == 120 && timing(true, 120, 1).hz == 60);
-    CHECK(kPair[0].id == 1000 && kPair[1].id == 1001);
+    CHECK(kTimings[0].id == 1000 && kTimings[1].id == 1001);
 
     uint64_t properties[2][kWords];
     const auto toAbs = [](uint64_t ns) { return ns * 24 / 1000; };
     for (unsigned i = 0; i < count(true); ++i) {
-        CHECK(fixedAttributes(kPair[i].hz, toAbs, properties[i]));
+        CHECK(fixedAttributes(kTimings[i].hz, toAbs, properties[i]));
         CHECK(properties[i][kMinFixed] == properties[i][kMaxFixed]);
         CHECK(properties[i][kMinAbs] == properties[i][kMaxAbs]);
         CHECK(!properties[i][kStepFixed] && !properties[i][kStepAbs]);

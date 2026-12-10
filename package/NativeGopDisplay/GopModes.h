@@ -18,12 +18,13 @@ constexpr bool readyPair(bool requested, bool dpuReady, unsigned verifiedHz)
 struct Timing {
     unsigned id, hz;
 };
-constexpr Timing kPair[] = {{kTimingID, 120}, {kTimingID + 1, 60}};
+constexpr Timing kTimings[] = {{kTimingID, 120}, {kTimingID + 1, 60}, {kTimingID + 2, 144}};
+constexpr unsigned kMaxTimings = sizeof kTimings / sizeof kTimings[0];
 
-constexpr unsigned count(bool paired) { return paired ? 2 : 1; }
+constexpr unsigned count(bool paired, bool native = false) { return paired ? (native ? kMaxTimings : 2) : 1; }
 constexpr Timing timing(bool paired, unsigned fixedHz, unsigned index)
 {
-    return paired ? kPair[index] : Timing{kTimingID, fixedHz};
+    return paired ? kTimings[index] : Timing{kTimingID, fixedHz};
 }
 
 enum class Action { badColor, badTiming, unchanged, change };
@@ -32,11 +33,11 @@ struct Selection {
     unsigned index = 0;
 };
 
-constexpr Selection select(bool paired, unsigned activeHz, unsigned color, unsigned id)
+constexpr Selection select(bool paired, unsigned activeHz, unsigned color, unsigned id, bool native = false)
 {
     if (color != kColorID)
         return {Action::badColor};
-    for (unsigned i = 0; i < count(paired); ++i) {
+    for (unsigned i = 0; i < count(paired, native); ++i) {
         const Timing candidate = timing(paired, activeHz, i);
         if (candidate.id == id)
             return {candidate.hz == activeHz ? Action::unchanged : Action::change, i};
@@ -64,9 +65,9 @@ Status serialize(bool &active, const bool &closing, Status offline, Wait wait, W
 
 template <class Status, class Latch, class Commit, class Disconnect>
 Status switchMode(unsigned index, unsigned previousHz, Status success, Status aborted, Status offline,
-                  Status notReady, Latch latch, Commit commit, Disconnect disconnect)
+                  Status notReady, Latch latch, Commit commit, Disconnect disconnect, bool keepVerifiedRollback = false)
 {
-    const unsigned hz = kPair[index].hz;
+    const unsigned hz = kTimings[index].hz;
     unsigned verified = 0;
     const Status result = latch(hz, verified);
     if (result == notReady)   // power or colour deferred the request before any timing store
@@ -77,7 +78,8 @@ Status switchMode(unsigned index, unsigned previousHz, Status success, Status ab
         return success;
     }
     const bool rolledBack = result == aborted && verified == previousHz;
-    disconnect(rolledBack ? Presentation::disconnected : Presentation::quarantined);
+    if (!rolledBack || !keepVerifiedRollback)
+        disconnect(rolledBack ? Presentation::disconnected : Presentation::quarantined);
     return rolledBack ? aborted : offline;
 }
 

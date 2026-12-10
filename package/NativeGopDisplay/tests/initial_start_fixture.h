@@ -124,13 +124,13 @@ template <class... Args> OSObject *ioavColorWithCapabilities(Args...)
   return &color;
 }
 struct Element {
-  unsigned width, height, hz;
+  unsigned width, height, hz, id, hfp;
 };
 std::vector<Element> elements;
-bool appendTiming(OSArray *array, OSArray *, unsigned, unsigned width, unsigned height, unsigned hz,
-                  const pianodpu::Mode *, const pianodp::DpExternalTiming *)
+bool appendTiming(OSArray *array, OSArray *, unsigned id, unsigned width, unsigned height, unsigned hz,
+                  const pianodpu::Mode *mode, const pianodp::DpExternalTiming *)
 {
-  elements.push_back({width, height, hz});
+  elements.push_back({width, height, hz, id, mode ? mode->hfp : 0});
   return array->setObject(nullptr);
 }
 enum { vblFired, vblankIrqFired, jobDoneAction, plugFired, gPowerStates };
@@ -186,7 +186,8 @@ struct IOMobileFramebufferLegacy : OSObject {
 };
 struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool fExternal = false, fPhysical = false, fPairRequested = false, fBuiltin = true, fDynamicRefresh = false,
-       fHardwareAttached = false;
+       fNativeModes = false, fHardwareAttached = false;
+  bool nativeReady = false;
   bool fRefreshContract = true, fFlipMode = true, fDirectEnabled = false, fScalerEnabled = true, fFirmwareMode = false;
   bool fModeGateAttached = false, fDpuPanel = false, fPlugged = false, fDpuNightShift = false;
   bool fRelbufInfo = false;
@@ -303,7 +304,10 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   int setPianoDpuMode(unsigned, unsigned &verified, pianodpu::modes::ModeCall *call)
   {
     ++calls;
-    if (call) ++hardwarePreflights;
+    if (call) {
+      ++hardwarePreflights;
+      call->nativeReady = nativeReady;
+    }
     if (notReady) {
       --notReady;
       return kIOReturnNotReady;
@@ -771,11 +775,26 @@ int main()
     d.reportedHz = 120;
     frameInfoArg = gopframeinfo::kContinuous;
     assert(d.start(&nub) && d.registered && d.connected);
-    assert(d.hardwarePreflights == unsigned(!builtin));
+    assert(d.hardwarePreflights == 1);
     assert(d.fDynamicRefresh == builtin && d.timingCount == (builtin ? 2 : 1));
     assert(d.fRefreshHz == 120);
     assert(d.registeredFrameInfoMode == (builtin ? gopframeinfo::kContinuous : gopframeinfo::kOff));
     if (builtin) assert(elements.size() == 2 && elements.back().hz == 60);
+  }
+  {
+    IOService nub;
+    NativeGopDisplay d;
+    elements.clear();
+    d.fPairRequested = d.fDirectEnabled = d.nativeReady = true;
+    d.status = kIOReturnSuccess;
+    d.reportedHz = 120;
+    assert(d.start(&nub) && d.registered && d.connected);
+    assert(d.fNativeModes && d.timingCount == 3 && elements.size() == 3 && d.fRefreshHz == 120);
+    assert(elements[0].hz == 120 && elements[0].id == 1000 && elements[0].hfp == 234);
+    assert(elements[1].hz == 60 && elements[1].id == 1001 && elements[1].hfp == 234);
+    assert(elements[2].hz == 144 && elements[2].id == 1002 && elements[2].hfp == 42);
+    for (const auto &element : elements)
+      assert(element.width == 3200 && element.height == 2136);
   }
   testFrameInfoNotifications();
   for (bool enabled : {false, true}) {
@@ -792,6 +811,6 @@ int main()
   }
   testCursorLayerPolicy();
   testGpliteFollowsLayers();
-  std::puts("NativeGopDisplay: 21 startup paths, release-buffer/selector 74 retirement, four display closes and cursor layer policy passed");
+  std::puts("NativeGopDisplay: 22 startup paths, release-buffer/selector 74 retirement, four display closes and cursor layer policy passed");
 }
 #endif

@@ -17,6 +17,7 @@ struct SliceArgs {
   unsigned refresh = kRefreshOff, refreshDb = 1, refreshTest = 0;
   unsigned modeHz = 0;
   bool dynamicRefresh = false;
+  bool nativeRefresh = false;
   bool presentationRefresh = false;
   bool directScanout = false;
   refresh::PolicyConfig policy;
@@ -80,8 +81,10 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   const bool pair = dynamic == 1 && args.modeHz == modes::kInheritedModeHz && args.modesEnabled();
   args.dynamicRefresh = pair && !builtin && !legacyRefresh && refreshDb <= 2;
   args.presentationRefresh = pair && builtin;
-  args.directScanout = pianoDpuDirectEnabled(direct, args.refresh == kRefreshAuto, !builtin && dynamic == 1,
-                                            argNumber("piano-dp-stream", 0, 0, UINT32_MAX));
+  const unsigned dpStream = argNumber("piano-dp-stream", 0, 0, UINT32_MAX);
+  // The physical DP stream leases a fixed panel path and shares the MDP clock.
+  args.nativeRefresh = pair && !legacyRefresh && refreshDb <= 2 && dpStream != 1 && dpStream != 2;
+  args.directScanout = pianoDpuDirectEnabled(direct, args.refresh == kRefreshAuto, !builtin && dynamic == 1, dpStream);
   args.refreshTest = argNumber("piano-dpu-refresh-test", 0, 0, 1000);
   args.policy.idleMs = argNumber("piano-dpu-refresh-idle", 1000, 100, 60000);
   args.policy.burstSwaps = argNumber("piano-dpu-refresh-burst", 2, 1, 8);

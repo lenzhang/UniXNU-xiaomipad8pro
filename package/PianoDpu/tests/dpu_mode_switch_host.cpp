@@ -781,6 +781,85 @@ void runtimeRoundTrips()
   }
 }
 
+void runtimeNativeModes()
+{
+  auto options = kRuntime;
+  options.nativeModes = true;
+  options.previousHz = 120;
+  for (bool boe : {true, false}) {
+    RuntimeIo io;
+    options.boe = boe;
+    options.db = boe ? refresh::Db::sunuefi : refresh::Db::downstream;
+    if (!boe) io.dbHw = model::DbHw::downstream;
+    io.minFetchLineNs = 3300;
+    io.votedMinFetchLineNs = 2900;
+    options.previousHz = 120;
+    unsigned invalidations = 0, replays = 0;
+    for (unsigned hz : {144u, 60u, 144u, 120u, 60u, 120u}) {
+      const size_t start = io.stores.size();
+      const auto r = m::switchRuntime(io, hz, options, [&] { ++invalidations; }, [&] {
+        ++replays;
+        return m::ColorReplay::verified;
+      });
+      if (r.why)
+        std::printf("native %u -> %u: %s (restore: %s)\n", r.from, hz, r.why, r.restoreWhy ? r.restoreWhy : "ok");
+      CHECK(m::outcome(r) == m::ModeOutcome::committed && r.timingTouched && !r.clockWhy);
+      CHECK(r.from == options.previousHz && r.rate.lockstep && !r.underruns && !io.modeUnderruns());
+      CHECK(r.rate.milliHz > hz * 980 && r.rate.milliHz < hz * 1020);
+      checkMode(io, hz);
+      if (hz == 144) {
+        CHECK(io.bandwidthVotes.back() == start);
+        CHECK(io.mmcxReads.back() >= start);
+        CHECK(io.regs[mdpclock::kL] == mdpclock::kHigh.l && io.regs[mdpclock::kAlpha] == mdpclock::kHigh.alpha);
+      } else if (options.previousHz == 144) {
+        CHECK(io.bandwidthVotes.back() == io.stores.size());
+        CHECK(io.regs[mdpclock::kL] == mdpclock::kInherited.l && io.regs[mdpclock::kAlpha] == mdpclock::kInherited.alpha);
+      }
+      options.previousHz = hz;
+    }
+    CHECK(invalidations == 6 && replays == 6 && io.bandwidthVotes.size() == 4 && io.clockSteps.size() == 4);
+    CHECK(io.glitches == 0 && io.refused.empty());
+  }
+
+  options.boe = true;
+  options.db = refresh::Db::sunuefi;
+  options.previousHz = 120;
+  for (unsigned fault = 0; fault < 5; ++fault) {
+    RuntimeIo io;
+    if (fault == 0) io.bandwidthVoteFails = true;
+    if (fault == 1) io.mmcxVlvl = 0x100;
+    if (fault == 2) io.pllLockFailures = 1;
+    if (fault == 3) io.pllLockFailures = 2;
+    if (fault == 4) {
+      io.minFetchLineNs = 3300;
+      io.votedMinFetchLineNs = 3200;  // MM0 succeeds but the 144 Hz line still underruns
+    }
+    const auto r = m::switchRuntime(io, 144, options, [] {}, m::noColorReplay);
+    CHECK(r.why && r.from == 120);
+    CHECK(r.clockUnsafe == (fault == 3));
+    CHECK(r.timingTouched == (fault == 4));
+    CHECK(m::outcome(r) == (fault == 4 ? m::ModeOutcome::rolledBack : m::ModeOutcome::unverified));
+    CHECK(io.bandwidthVotes.size() == (fault == 0 || fault == 3 ? 1u : 2u));
+    if (fault != 3) {
+      checkMode(io, 120);
+      CHECK(io.regs[mdpclock::kL] == mdpclock::kInherited.l);
+    }
+    if (fault == 4) CHECK(r.underruns && !io.modeUnderruns());
+  }
+  for (unsigned lockFailures : {1u, 2u}) {
+    RuntimeIo io;
+    options.previousHz = 120;
+    CHECK(m::outcome(m::switchRuntime(io, 144, options, [] {}, m::noColorReplay)) == m::ModeOutcome::committed);
+    io.pllLockFailures = lockFailures;
+    options.previousHz = 144;
+    const auto r = m::switchRuntime(io, 120, options, [] {}, m::noColorReplay);
+    CHECK(r.clockWhy && r.clockUnsafe == (lockFailures == 2));
+    CHECK(m::outcome(r) == (lockFailures == 1 ? m::ModeOutcome::committed : m::ModeOutcome::unverified));
+    CHECK(io.bandwidthVotes.size() == 1);   // the high vote is retained until the clock is safe
+    if (lockFailures == 1) checkMode(io, 120);
+  }
+}
+
 void runtimeRefusalsAndRollback()
 {
   const auto unexpected = [] { CHECK(false); };
@@ -929,6 +1008,7 @@ int main()
   sleepAndFetch();
   nightShiftAndCleanEpochs();
   runtimeRoundTrips();
+  runtimeNativeModes();
   runtimeRefusalsAndRollback();
   runtimeSettlesPendingFlush();
   runtimePccProof();
