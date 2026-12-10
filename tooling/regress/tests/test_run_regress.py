@@ -639,15 +639,51 @@ class ChecksFileTests(unittest.TestCase):
             self.assertIn(text, check.known_positive, name)
             self.assertTrue(check.verified.startswith("tooling/"), name)
 
-    def test_lw_quiet_requires_both_active_and_resumed_at_desktop_login(self):
+    def test_lw_quiet_honors_the_opt_out_and_checks_enabled_audio_at_desktop_login(self):
         row = next(check for check in self.checks if check.id == "lw-quiet-active-resumed-at-login")
         self.assertTrue(row.root)   # the runner strips its leading sudo and runs the whole read-back as root
-        for output, expected in (("lw-quiet=active\nlw-quiet=resumed-at-login\n", "PASS"),
-                                 ("lw-quiet=active\nlw-quiet=not-resumed-at-login\n", "FAIL"),
-                                 ("lw-quiet=inactive\nlw-quiet=resumed-at-login\n", "FAIL"),
-                                 ("lw-quiet=active\n", "FAIL")):
-            with self.subTest(output=output):
-                self.assertEqual(regress.grade(row, output, 0)[0], expected)
+        with tempfile.TemporaryDirectory(prefix="regress-lw-quiet-") as tmp:
+            command = row.command.removeprefix("sudo ")
+            stubs = {
+                "/usr/sbin/sysctl": '''case "$2" in
+    kern.piano_bootargs) [ "$MERGED" != unavailable ] || exit 1; printf '%s\n' "$MERGED";;
+    kern.bootargs) printf '%s\n' "$LEGACY";;
+esac''',
+                "/bin/launchctl": 'printf "state = %s\n" "$JOB"',
+                "/usr/bin/stat": 'printf "%s\n" "$CONSOLE"',
+                "/usr/bin/pgrep": '[ -n "$AUDIO" ] && echo 123',
+                "/bin/ps": '[ -n "$4" ] && printf "%s\n" "$AUDIO"',
+            }
+            for tool, body in stubs.items():
+                self.assertIn(tool + " ", command)
+                stub = Path(tmp) / Path(tool).name
+                stub.write_text("#!/bin/sh\n" + body + "\n")
+                stub.chmod(0o700)
+                command = command.replace(tool + " ", shlex.quote(str(stub)) + " ")
+
+            defaults = dict(MERGED="", LEGACY="", JOB="running", CONSOLE="owner", AUDIO="Ss")
+            cases = (
+                ({}, "PASS", "lw-quiet=active\nlw-quiet=resumed-at-login"),
+                (dict(MERGED="foo=1 piano-lw-quiet=0 bar=1", JOB="inactive", AUDIO=""), "PASS", "lw-quiet=opted-out"),
+                (dict(MERGED="unavailable", LEGACY="piano-lw-quiet=0", JOB="inactive"), "PASS", "lw-quiet=opted-out"),
+                (dict(LEGACY="piano-lw-quiet=0", JOB="inactive"), "FAIL", "lw-quiet=inactive"),
+                (dict(MERGED="other-piano-lw-quiet=0 piano-lw-quiet=00", JOB="inactive"), "FAIL", "lw-quiet=inactive"),
+                (dict(AUDIO="Ts"), "FAIL", "lw-quiet=not-resumed-at-login"),
+                (dict(AUDIO="Z"), "FAIL", "lw-quiet=not-resumed-at-login"),
+                (dict(AUDIO=""), "FAIL", "lw-quiet=not-resumed-at-login"),
+                (dict(CONSOLE="loginwindow"), "FAIL", "lw-quiet=not-resumed-at-login"),
+            )
+            for overrides, expected, marker in cases:
+                with self.subTest(overrides=overrides):
+                    result = subprocess.run(["/bin/sh", "-c", command + '; echo "REGRESS-RC=$?"'],
+                                            env={**os.environ, **defaults, **overrides},
+                                            capture_output=True, text=True, check=True, timeout=5)
+                    output, anchor, _ = result.stdout.rsplit("\n", 2)
+                    self.assertEqual((anchor, result.stderr), ("REGRESS-RC=0", ""))
+                    self.assertIn(marker, output)
+                    self.assertEqual(regress.grade(row, output + "\n", 0)[0], expected)
+                    if marker == "lw-quiet=opted-out":
+                        self.assertEqual(output, marker)
 
     def test_a_nore_pattern_never_appears_in_its_own_predicate(self):
         """A `log show` row of the defaults audit does not spell its own `nore` pattern in its predicate: log's "Filtering the
