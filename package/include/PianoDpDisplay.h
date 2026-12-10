@@ -20,12 +20,8 @@ constexpr bool streamRequested(uint32_t arg)
   return arg == uint32_t(Stream::pattern) || arg == uint32_t(Stream::desktop);
 }
 
-// The stream's boot structure (the IOMFB personality registers at boot). The USB/host-loan/UOR/sleep terms are run-time admissions
-// since stage C0 (PianoDp: the lease word, the live sleep gate, machdep.piano_usbc.dp). G4 (2026-12-02): the DP arena coexists with
-// the daily primary path — the live 120 Hz panel (piano-dpu-panel=1, piano-dpu-modes=120) and the panel's GOP flip
-// (native-gop-display-flip, panel-only, NativeGopDisplay.cpp) stay on; the DP pipes are disjoint (INTF_0/CTL1/LM4+/DMA4-5) and the
-// panel's fixed 120 Hz owns the inherited MDP clock (DpuDpKernel's budget). Still off next to any panel-route reprogram:
-// piano-dpu-refresh and the external-presentation M3 pair reprogram the panel rate. Direct scanout claims DMA4/5.
+// The IOMFB personality registers at boot. Desktop DP coordinates the shared DMA4 cursor, MDP clock and MM0 vote at plug time.
+// Legacy panel refresh and the external-presentation hardware pair retain their own boot profiles.
 constexpr char kStreamArg[] = "piano-dp-stream";
 constexpr uint32_t kDefaultDpStream = 2;
 
@@ -37,7 +33,7 @@ Stream streamProfile(Read arg)
   if (!streamRequested(stream) || !enabled(arg(kBootArg, 1)) || arg("piano-dpu", pianoboot::kDefaultDpuLevel) != 2 || arg("piano-dpu-flip", 4) != 4 ||
       arg("piano-dpu-smmu", 3) != 3 || arg("piano-dp", pianoboot::kDefaultDpLevel) != 2 || arg("piano-dp-train", 1) != 1 ||
       arg("piano-dp-live", 1) != 1 || arg("piano-dp-fake", 0) || arg("piano-dp-fake-boot", 0) ||
-      arg("piano-dpu-refresh", 0) || hardwarePair || arg("piano-dpu-direct-scanout", 0))
+      arg("piano-dpu-refresh", 0) || hardwarePair)
     return Stream::off;
   return Stream(stream);
 }

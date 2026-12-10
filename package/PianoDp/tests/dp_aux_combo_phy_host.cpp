@@ -1638,13 +1638,13 @@ void testStreamLifecycle()
     CHECK(streamProfile(boot) == Stream::desktop);
     args.erase(key);
   }
-  for (auto key : {"piano-dp-fake", "piano-dp-fake-boot", "piano-dpu-refresh",
-                   "piano-dpu-direct-scanout"}) {
+  for (auto key : {"piano-dp-fake", "piano-dp-fake-boot", "piano-dpu-refresh"}) {
     args[key] = 1;
     CHECK(streamProfile(boot) == Stream::off);
     args[key] = 0;
   }
   args["piano-dpu-dyn-refresh"] = 1;
+  args["piano-dpu-direct-scanout"] = 1;
   CHECK(streamProfile(boot) == Stream::desktop);
   args["native-gop-display-builtin"] = 0;
   CHECK(streamProfile(boot) == Stream::off);

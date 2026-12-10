@@ -76,7 +76,7 @@ constexpr uint32_t kPianoDpuDirectVersion = 2;
 constexpr unsigned kPianoDpuDirectDefault = 1;
 constexpr bool pianoDpuDirectEnabled(uint32_t arg, bool autonomousRefresh, bool dynamicRefresh, unsigned dpStream)
 {
-  return arg == 1 && !autonomousRefresh && !dynamicRefresh && dpStream != 1 && dpStream != 2;
+  return arg == 1 && !autonomousRefresh && !dynamicRefresh && dpStream != 1;
 }
 
 // K11 #6: the DPU's vsync as the display tick (NativeGopDisplay's GOP vblank timer and DP head poll, audit #37/#38).

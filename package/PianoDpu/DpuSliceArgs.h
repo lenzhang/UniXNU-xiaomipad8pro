@@ -85,8 +85,7 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   const auto dpStream = pianodpd::streamProfile([&](const char *name, uint32_t fallback) {
     return argNumber(name, fallback, 0, UINT32_MAX);
   });
-  // The physical DP stream leases a fixed panel path and shares the MDP clock.
-  args.nativeRefresh = pair && !legacyRefresh && refreshDb <= 2 && dpStream == pianodpd::Stream::off;
+  args.nativeRefresh = pair && !legacyRefresh && refreshDb <= 2 && dpStream != pianodpd::Stream::pattern;
   args.directScanout = pianoDpuDirectEnabled(direct, args.refresh == kRefreshAuto, !builtin && dynamic == 1, unsigned(dpStream));
   args.refreshTest = argNumber("piano-dpu-refresh-test", 0, 0, 1000);
   args.policy.idleMs = argNumber("piano-dpu-refresh-idle", 1000, 100, 60000);
