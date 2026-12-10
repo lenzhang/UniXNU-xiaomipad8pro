@@ -880,17 +880,29 @@ static void health_arena(void)
     d = sensors_dsp_of(&h);
     CHECK(sg_observe(&g, &d, 80001) == SG_OFF && g.reason == SG_REASON_FATAL);
     const char *why = NULL;
-    // the default: the sensors' slice of the CDSP carveout, exactly the arena's size, the whole of it
-    CHECK(PS_ARENA_DEFAULT == 0x9d200000ull && PIANO_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
+    // the default: the sensors' slice, exactly the arena's size, the whole of it (PianoDspMemory.h's split)
+    CHECK(PS_ARENA_DEFAULT == PIANO_DSP_MEMORY_SENSORS && PIANO_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
+    CHECK(PIANO_DSP_MEMORY_SENSORS == (PIANO_DSP_MEMORY_CDSP_CARVEOUT ? 0x9d200000ull : 0x9b300000ull));
     CHECK(ps_arena_check(PS_ARENA_DEFAULT, SSR_ARENA_BYTES, &why) == 0 && !why);
     CHECK(PIANO_DSP_MEMORY_SENSORS + PIANO_DSP_MEMORY_SENSORS_BYTES == PIANO_DSP_MEMORY_AUDIO);
+#if PIANO_DSP_MEMORY_SPARE_BYTES
     CHECK(PIANO_DSP_MEMORY_AUDIO + PIANO_DSP_MEMORY_AUDIO_BYTES == PIANO_DSP_MEMORY_SPARE);
     CHECK(PIANO_DSP_MEMORY_SPARE + PIANO_DSP_MEMORY_SPARE_BYTES == PIANO_DSP_MEMORY_BASE + PIANO_DSP_MEMORY_BYTES);
+#else
+    CHECK(PIANO_DSP_MEMORY_AUDIO + PIANO_DSP_MEMORY_AUDIO_BYTES == PIANO_DSP_MEMORY_BASE + PIANO_DSP_MEMORY_BYTES);
+#endif
     CHECK(ps_arena_check(PS_ARENA_DEFAULT + 0x1000, SSR_ARENA_BYTES, &why) && strstr(why, "audio slice"));
+    CHECK(ps_arena_check(PIANO_DSP_MEMORY_AUDIO, 0x1000, &why) && strstr(why, "audio slice"));
+#if PIANO_DSP_MEMORY_SPARE_BYTES
     CHECK(ps_arena_check(PIANO_DSP_MEMORY_SPARE, 0x1000, &why) && strstr(why, "spare slice"));
+#endif
+#if !PIANO_DSP_MEMORY_CDSP_CARVEOUT
+    CHECK(ps_arena_check(0x9d200000ull, SSR_ARENA_BYTES, &why) && strstr(why, "PAS loader"));
+#endif
     // the users named in the task: the console mailbox, the GPU's ZAP, PianoVideo, the ADSP's carveouts
     CHECK(ps_arena_check(0x9cb00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "console mailbox"));
-    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "console mailbox"));   // the page below the default
+    CHECK(ps_arena_check(PIANO_DSP_MEMORY_SENSORS - 0x1000, 0x2000, &why)
+          && strstr(why, PIANO_DSP_MEMORY_CDSP_CARVEOUT ? "console mailbox" : "spu-modem-shared"));   // the page below the default
     CHECK(ps_arena_check(0x9b09a000ull, 0x1000, &why) && strstr(why, "ZAP"));
     CHECK(ps_arena_check(0x9c300000ull, SSR_ARENA_BYTES, &why) && strstr(why, "PianoVideo"));
     CHECK(ps_arena_check(0xb9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
@@ -907,9 +919,13 @@ static void health_arena(void)
     CHECK(ps_arena_check(0xfd000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "splash"));
     CHECK(ps_arena_check(0xa7000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "firmware volume"));
     CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "Kernel area"));
-    CHECK(ps_arena_check(0x9b300000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "camera"));
+    CHECK(ps_arena_check(0x9b300000ull, SSR_ARENA_BYTES, &why)
+          == (PIANO_DSP_MEMORY_CDSP_CARVEOUT ? -1 : 0));                                       // the camera carveout: refused in the old split, the arena's own slice now
+    if (PIANO_DSP_MEMORY_CDSP_CARVEOUT) CHECK(!strcmp(why, "camera"));
+    else CHECK(!why);
+    CHECK(ps_arena_check(PIANO_DSP_MEMORY_AUDIO + 0x1000, 0x1000, &why) && strstr(why, "audio slice"));
     CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "firmware hole"));
-    CHECK(ps_arena_check(0x9ee00000ull, SSR_ARENA_BYTES, &why) == 0);   // Geometry passes. The CDSP ownership check refuses this range.
+    CHECK(ps_arena_check(0x9ee00000ull, SSR_ARENA_BYTES, &why) == 0);   // Geometry passes. The firmware ownership check refuses this range.
     for (unsigned i = 0; i < ps_reserved_count; ++i) {          // each entry refuses its own first page, and none touches the default
         CHECK(ps_arena_check(ps_reserved[i].base & ~0xfffull, 0x1000, &why) && why);
         CHECK(ps_reserved[i].base + ps_reserved[i].bytes <= PS_ARENA_DEFAULT || ps_reserved[i].base >= PS_ARENA_DEFAULT + SSR_ARENA_BYTES);

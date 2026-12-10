@@ -3,11 +3,11 @@
 /* Piano's sensor policies: see SensorsPolicy.h. */
 #include "SensorsPolicy.h"
 
-/* The users of low DRAM: every reserved-memory region of the live DT below 4 GiB but the CDSP carveout
- * (docs/hyp-evidence/memory-map-running-dt.txt), the firmware's holes in it, the UEFI regions natively still in use (pianoPkg
+/* The users of low DRAM: every reserved-memory region of the live DT below 4 GiB but the split of PianoDspMemory.h (its sensors
+ * slice is the arena this check serves), the firmware's holes in it, the UEFI regions natively still in use (pianoPkg
  * MemoryMapLib.c: the firmware volume with its stacks and heaps, the boot image's "Kernel" area, the DXE heap, Piano_Log,
- * Display_Demura), and the CDSP carveout's slices that are not the sensors' (PianoDspMemory.h). Ranges may overlap; the first match
- * names the user. */
+ * Display_Demura), and the split's other slices. Ranges may overlap; the first match names the user. With the rollback constant
+ * PIANO_DSP_MEMORY_CDSP_CARVEOUT=1 the split sits in the CDSP carveout and the two camera carveouts are someone else's again. */
 const PsRange ps_reserved[] = {
     {0x80000000ull, 0x1200000ull, "gunyah-hyp"},
     {0x81200000ull, 0x200000ull, "cpucp"},
@@ -39,12 +39,19 @@ const PsRange ps_reserved[] = {
     {0x9b0a0000ull, 0x1e0000ull, "spss"},
     {0x9b280000ull, 0x40000ull, "spu-tz-shared"},
     {0x9b2c0000ull, 0x40000ull, "spu-modem-shared"},
+#if PIANO_DSP_MEMORY_CDSP_CARVEOUT
     {0x9b300000ull, 0x800000ull, "camera"},
     {0x9bb00000ull, 0x800000ull, "camera-2"},
+#endif
     {0x9c300000ull, 0x800000ull, "video (PianoVideo's firmware)"},
     {0x9cb00000ull, 0x700000ull, "cvp (the native console mailbox)"},
-    {PIANO_DSP_MEMORY_AUDIO, PIANO_DSP_MEMORY_AUDIO_BYTES, "the CDSP carveout's audio slice (PianoDspMemory.h)"},
-    {PIANO_DSP_MEMORY_SPARE, PIANO_DSP_MEMORY_SPARE_BYTES, "the CDSP carveout's spare slice (PianoDspMemory.h)"},
+    {PIANO_DSP_MEMORY_AUDIO, PIANO_DSP_MEMORY_AUDIO_BYTES, "the audio slice (PianoDspMemory.h)"},
+#if PIANO_DSP_MEMORY_SPARE_BYTES
+    {PIANO_DSP_MEMORY_SPARE, PIANO_DSP_MEMORY_SPARE_BYTES, "the spare slice (PianoDspMemory.h)"},
+#endif
+#if !PIANO_DSP_MEMORY_CDSP_CARVEOUT
+    {0x9d200000ull, 0x1900000ull, "cdsp (the PAS loader reservation)"},
+#endif
     {0x9eb00000ull, 0x80000ull, "q6-cdsp-dtb"},
     {0x9eb80000ull, 0x80000ull, "reserved@9eb80000"},
     {0x9ec00000ull, 0x180000ull, "soccp"},

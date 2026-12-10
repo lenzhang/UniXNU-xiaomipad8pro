@@ -315,7 +315,7 @@ static void testFirmwareReserved(const char *name, const Unit &u)
   auto managed = [&](uint64_t pn) { return u.managedPage(pn); };
   const char *which = nullptr, *why = nullptr;
   // The cdsp carve-out's slices (PianoDspMemory.h): the sensors' arena and the audio DMA slice are deliberate mappings.
-  CHECK(firmwareReserved(0x9d200000ull, 0x800000ull, managed, &which, &why) && which && std::string_view(which) == "cdsp (the DSP carve-out, PianoDspMemory.h)"sv);
+  CHECK(firmwareReserved(0x9d200000ull, 0x800000ull, managed, &which, &why) && which && std::string_view(which) == "cdsp (reserved for its PAS loader at remoteproc@32300000)"sv);
   CHECK(firmwareReserved(0x9da00000ull, 0x1000000ull, managed, &which));
   // The splash framebuffer NativeGopDisplay maps.
   CHECK(firmwareReserved(0xfc800000ull, 0x2b00000ull, managed, &which, &why));
@@ -562,7 +562,7 @@ static void testHeldNames()
   CHECK(heldParts(0xa3900000ull, 0x3700000ull).inRows == 0 && heldName(0xa7601000ull, kPage) == "unnamed"sv && heldName(0xd2e1f000ull, kPage) == "unnamed"sv);
   // A run inside one row carries its name; one that rows cover whole through several carries theirs; an empty or a wrapping
   // range is all unnamed.
-  CHECK(heldName(0x9d201000ull, kPage) == "cdsp (the DSP carve-out, PianoDspMemory.h)"sv);
+  CHECK(heldName(0x9d201000ull, kPage) == "cdsp (reserved for its PAS loader at remoteproc@32300000)"sv);
   CHECK(heldParts(0x9d201000ull, kPage).row == firmwareRange(0x9d200000ull));
   CHECK(heldName(0x9d200000ull, 0x1c00000ull) == "firmware rows"sv && heldParts(0x9d200000ull, 0x1c00000ull).rows == 5);
   CHECK(heldName(0x9d200000ull, 0) == "unnamed"sv && heldName(UINT64_MAX - 4095, 8192) == "unnamed"sv && heldName(0x9d200000ull, 0) == "unnamed"sv);

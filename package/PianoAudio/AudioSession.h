@@ -34,8 +34,9 @@ extern "C" {
 #define AUDIO_MIC_PERIOD_BYTES (AUDIO_PERIOD_FRAMES * 2u * 2u)     /* two channels of S16: 1920 */
 #define AUDIO_MIC_PERIOD_BYTES_QUAD (AUDIO_PERIOD_FRAMES * 4u * 2u) /* mic-quad1: four channels of S16: 3840 */
 #define AUDIO_MIC_SLOTS 8u
-/* The buffers in PianoAudio's slice of the DSP-addressable memory (PianoDspMemory.h PIANO_DSP_MEMORY_AUDIO, 16 MiB at 0x9da00000):
- * the speaker periods at +0, the capture periods at +64 KiB; the kext maps the first AUDIO_DMA_BYTES of the slice. */
+/* The buffers in PianoAudio's slice of the DSP-addressable memory (PianoDspMemory.h PIANO_DSP_MEMORY_AUDIO, 8 MiB at 0x9bb00000,
+ * the camera-2 carveout; PIANO_DSP_MEMORY_CDSP_CARVEOUT=1 rolls the split back into the CDSP carveout): the speaker periods at +0,
+ * the capture periods at +64 KiB; the kext maps the first AUDIO_DMA_BYTES of the slice. */
 #define AUDIO_DMA_SPEAKER 0x00000u
 #define AUDIO_DMA_MIC 0x10000u
 #define AUDIO_DMA_BYTES 0x20000u

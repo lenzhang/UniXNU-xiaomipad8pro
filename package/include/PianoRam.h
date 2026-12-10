@@ -166,7 +166,7 @@ inline constexpr FirmwareRange kFirmwareRanges[] = {
     {0x9bb00000ull, 0x9c300000ull, FwLoader, "camera-2"},
     {0x9c300000ull, 0x9cb00000ull, FwLoader, "video (PianoVideo's firmware)"},
     {0x9cb00000ull, 0x9d200000ull, FwLoader, "cvp (the native console mailbox)"},
-    {0x9d200000ull, 0x9eb00000ull, FwDsp, "cdsp (the DSP carve-out, PianoDspMemory.h)"},
+    {0x9d200000ull, 0x9eb00000ull, FwDsp, "cdsp (reserved for its PAS loader at remoteproc@32300000)"},
     {0x9eb00000ull, 0x9eb80000ull, FwOther, "q6-cdsp-dtb"},
     {0x9eb80000ull, 0x9ec00000ull, FwOther, "reserved@9eb80000"},
     {0x9ec00000ull, 0x9ed80000ull, FwOther, "soccp"},

@@ -6,7 +6,7 @@ namespace piano_ram_fixture {
 
 // Each representative address starts a managed 2 MiB run on this model.
 inline constexpr uint64_t managed[] = {0x9ee00000ull, 0x880000000ull, 0xdff000000ull};
-inline constexpr uint64_t firmware[] = {0x9c300000ull, 0x9cb00000ull, 0x9d200000ull, 0xfc800000ull};
+inline constexpr uint64_t firmware[] = {0x9b300000ull, 0x9bb00000ull, 0x9c300000ull, 0x9cb00000ull, 0x9d200000ull, 0xfc800000ull};
 inline constexpr uint64_t blockBytes = 2u << 20;
 
 inline bool managedPage(uint64_t page)

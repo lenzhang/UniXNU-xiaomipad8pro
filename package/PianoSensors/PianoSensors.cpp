@@ -17,8 +17,8 @@
 //                    automatic mode, the display on, the lid open; the accelerometer: piano-rotated, the display on, the cover
 //                    detached); piano-sensors-lux, -light-target, -edge, -seq published; joins the power tree: a system sleep
 //                    disables both first (a port closed if the hub does not answer in time); the guard's strike ends them.
-// Other arguments: piano-sensors-delay=S, -settle=S (20), -rpc-pa=ADDR (the arena; default the sensors' slice of the CDSP carveout,
-// PianoDspMemory.h; 0: no file service), -bank=N (3),
+// Other arguments: piano-sensors-delay=S, -settle=S (20), -rpc-pa=ADDR (the arena; default the sensors' slice of
+// PianoDspMemory.h's split; 0: no file service), -bank=N (3),
 // -smmu=0 (leave the SMMU alone), -nopack=1 (level 2 without a pack: every open fails, the paths are logged), -channel=0 (level 1
 // does not register the channel), -log=0..2 (1), -rpc-frame=N (1: the file service's framing, SensorsRpc.h's SSR_FRAME_* bits: 1 Linux's
 // metadata page with every invoke, 2 Linux's ctx numbering, 4 a thread id of its own; 0 PaganiSensors' framing, the 2026-11-14 control),
@@ -706,7 +706,7 @@ bool mapArena()
     snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx refused: %s", (unsigned long long)pa, (unsigned long long)bytes, why);
     return false;
   }
-  const char *which = "the CDSP carveout's sensors slice";
+  const char *which = "the reserved sensors slice";
   if (gArgs.level < 2) {
     snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx (%s) acceptable, not mapped at level 1", (unsigned long long)pa,
              (unsigned long long)bytes, which);

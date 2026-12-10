@@ -157,21 +157,22 @@ pool for the audio PD's static process), so the default comes from the live DT's
 
 | Fact | Source | State |
 |---|---|---|
-| `cdsp@9d200000`, 25 MiB, `no-map`, in reserved-memory | `docs/hyp-evidence/memory-map-running-dt.txt`, `out/inputs/piano-boot.dtb` | verified (DT) |
-| its only user, `remoteproc@32300000` (`qcom,sm8750-cdsp-pas`), is `status = "disabled"` on piano: Ubuntu never ran the CDSP, nothing native maps the range (repository search) | the same DT | verified (DT, source) |
-| piano's UEFI keeps it inside `PIL_Reserved` (0x89e00000 + 0x19700000): neither UEFI nor DarwinBoot allocates there | pianoPkg `MemoryMapLib.c` | verified (source) |
+| `camera@9b300000` and `camera-2@9bb00000`, 8 MiB each, `no-map`, in reserved-memory and home to the default split | `docs/hyp-evidence/memory-map-running-dt.txt`, `out/inputs/piano-boot.dtb` | verified (DT) |
+| natively nothing uses the two camera carveouts: PianoCamera's frame and table backing comes from XNU, Iris sits in its own `video@9c300000`, the extra-RAM pool refuses the whole subsystem range (`PianoRam.h` firmware ranges) | repository search | verified (source) |
+| piano's UEFI keeps them inside `PIL_Reserved` (0x89e00000 + 0x19700000), as the old home `cdsp@9d200000`: neither UEFI nor DarwinBoot allocates there | pianoPkg `MemoryMapLib.c` | verified (source) |
+| `cdsp@9d200000` + 25 MiB is now reserved whole for its PAS loader at `remoteproc@32300000` (`qcom,sm8750-cdsp-pas`) | the same DT, the move above | verified (DT, source) |
 | its neighbour `cvp@9cb00000`, the same kind of carveout, is the native console mailbox (written from XNU, read back by UEFI) | `bringup-debugging.md` | verified (hardware) |
-| the DSP reaches it through the bypassed stream | stage 2 is the HLOS VM's; no assignment, as the CDSP never authenticates | inferred; the first attach shows it (S2) |
+| the DSP reaches the split through the bypassed stream; the old arena was proven reachable at the first attach, and a carveout in the same `PIL_Reserved` range is the same kind of memory | stage 2 is the HLOS VM's; no assignment, as the CDSP never authenticates | verified (the attach, S2); carried over by the move |
 
-The split has one owner, `package/include/PianoDspMemory.h`; a driver uses its own slice only and changes the split only there:
+The split has one owner, `package/include/PianoDspMemory.h`; a driver uses its own slice only and changes the split only there.
+`PIANO_DSP_MEMORY_CDSP_CARVEOUT=1` is the single rollback constant back to the old split in the CDSP carveout:
 
 | Slice | Range | User |
 |---|---|---|
-| sensors | 0x9d200000 + 8 MiB | PianoSensors' FastRPC arena: the `piano-sensors-rpc-pa` default (2 MiB of calls, up to 6 MiB of `apps_mem` heap pages, PAG's split) |
-| audio | 0x9da00000 + 16 MiB | PianoAudio's DMA buffers when it needs them (`audio.md` §10.4), unused until then |
-| spare | 0x9ea00000 + 1 MiB | unassigned |
+| sensors | 0x9b300000 + 8 MiB | PianoSensors' FastRPC arena: the `piano-sensors-rpc-pa` default (2 MiB of calls, up to 6 MiB of `apps_mem` heap pages, PAG's split) |
+| audio | 0x9bb00000 + 8 MiB | PianoAudio's DMA buffers when it needs them (`audio.md` §10.4 — the first 128 KiB are mapped), unused until then |
 
-The bypassed 32-bit DSP stream uses the reserved CDSP sensors slice. The driver verifies that the whole arena fits that slice
+The bypassed 32-bit DSP stream uses the reserved sensors slice. The driver verifies that the whole arena fits that slice
 and XNU manages none of its pages. `piano-sensors-rpc-pa=0` disables the arena. The driver maps the arena write-combined and
 publishes it with a barrier before each send.
 
@@ -646,7 +647,7 @@ and the stream is turned off for the rest of the boot ("burst logged"), never re
 | Argument | Default | Values |
 |---|---|---|
 | `piano-sensors=N` | 0 | 0 nothing (probe declines); 1 read-only survey; 2 + the FastRPC file service; 3 + the SNS sensor list; 4 + the streams (§5c); all built |
-| `piano-sensors-rpc-pa=ADDR` | 0x9d200000 | use the 8 MiB CDSP sensors slice in `PianoDspMemory.h`, or set 0 to disable the arena and file service |
+| `piano-sensors-rpc-pa=ADDR` | 0x9b300000 | use the 8 MiB sensors slice in `PianoDspMemory.h`, or set 0 to disable the arena and file service |
 | `piano-sensors-bank=N` | 3 | the context bank (3..8); its streams 0x1000+N, +0x80, +0x40, +0x60 |
 | `piano-sensors-smmu=0` | 1 | leave the SMMU alone at level 2 (the streams must bypass already) |
 | `piano-sensors-settle=S` | 20 | seconds of the charger's newest generation before the first request |
@@ -712,7 +713,7 @@ Every run with `piano-power=2` (PianoPower starts the DSP; the sensors never do)
 | Level | What runs | Pass | State, effort |
 |---|---|---|---|
 | S1 survey | `piano-sensors=1`: health through the guard, the channel registered, the SNS port, the pack loaded and checked, the SMMU entries of 0x1003/0x1083/0x1043/0x1063 planned (loads only), the arena address checked (not mapped); no message to the DSP | `piano-sensors-dsp` up with `charger_pd 0x1fffffff`; `-guard run` 20 s after; `-channel 1` (the DSP's open answered); `-sns` announced; `-pack ok` with all four items; `-smmu` and `-arena` listed; no fatal and the charger generation unchanged for 10 min | built; 1 boot |
-| S2 files | `=2`: the arena (0x9d200000 by default) mapped, the streams bypassed, attach (bank 3, then `-bank=4`), listener, every DSP call answered from the pack, writes declined | `rpc: attached to the sensors PD`, `listening frame=...` (§8.2), `first call of the DSP`, `rpc open` lines for sns_reg_config, json.lst and the registry; `-rpc` declined 0; the refused writes counted; no fatal for 15 min, charger unchanged | built; 2-4 boots |
+| S2 files | `=2`: the arena (0x9b300000 by default since the S0 move; 0x9d200000 in the runs below) mapped, the streams bypassed, attach (bank 3, then `-bank=4`), listener, every DSP call answered from the pack, writes declined | `rpc: attached to the sensors PD`, `listening frame=...` (§8.2), `first call of the DSP`, `rpc open` lines for sns_reg_config, json.lst and the registry; `-rpc` declined 0; the refused writes counted; no fatal for 15 min, charger unchanged | built; 2-4 boots |
 | S3 sensor list | `=3`: + SUID lookups and attributes, no stream | `-types`: registry, accel, gyro, ambient_light, proximity, mag found with names and rates (without the file service, as SUN saw: accel none); guard `run` all along | built; 1-2 boots |
 | S4 streams | `=4`: light on change -> `piano-sensors-light-target` / PianoBacklight; accel 10 Hz while the cover is detached -> `piano-sensors-edge`; 20 light off/on cycles; the streams off before a system sleep (§5c, §8.1) | lux follows a lamp, the backlight within 2 s; readings after every cycle (v1.1.1); the four edges named right (fix `-axes` if not); `ready for the sleep` before each sleep | built and host-tested; 3 boots (§8.1) |
 | S5 rotation | the agent (staged and signed like the GPU plugin), the cover lock, touch rotation (the consumers' work) | each edge upright with touch at the four corners (Ubuntu's table); attached -> normal | 3-5 days, 2-3 boots |
@@ -832,8 +833,9 @@ entry, if it exists for this display) or none. Ubuntu keeps its own sensor stack
 Delivered (2026-11-11): A-C as PianoPower's client contract (`package/include/PianoAdspContract.h`, `charging.md` §9: 6 GLINK slots,
 8 QRTR client ports with callbacks, 2048-byte IPCRTR receive buffers, `piano_adsp_health` with the fatal bit and count, its own crash
 string and the link and charger generations, `piano_adsp_quiet`, and GLINK keeping a DSP-side open that precedes the registration);
-PianoKeyboard publishes `piano-keyboard-attached`. PianoSensors uses one channel and one port. D is decided: the CDSP carveout, split
-in `package/include/PianoDspMemory.h` (section 5). Delivered too (2026-11-11, off by default): PianoBacklight's automatic mode reading
+PianoKeyboard publishes `piano-keyboard-attached`. PianoSensors uses one channel and one port. D is decided: split
+in `package/include/PianoDspMemory.h` (section 5) — the CDSP carveout first, moved to the camera carveouts by the NPU lane's
+S0 (2026-11-30) to free the CDSP carveout whole. Delivered too (2026-11-11, off by default): PianoBacklight's automatic mode reading
 `piano-sensors-light-target` (`piano-backlight-auto=1`, §5a.4), PianoTouch's rotation input (`piano-touch-rotate=1`, §5a.3), and
 PianoSensors' own `registerService()` in `start()` (§5a.5). Level 4 uses three of the eight QRTR ports (the list and one per stream)
 and `piano_qrtr_close` (§5c). Still open: NativeGopDisplay's transform (R2 only). The original request, for the record:
@@ -861,7 +863,8 @@ and `piano_qrtr_close` (§5c). Still open: NativeGopDisplay's transform (R2 only
 1. Does the sensor PD stay quiet for hours with nobody attached (215 s seen)? (S1, a long charging run)
 2. Which bank the DSP accepts for PD 2 (3 is Linux's first session on piano, 4 the 13T's) and whether 0x1003 is in bypass, fault or
    translation when the boot hands over. (S1, S2)
-3. The arena: decided (section 5, the CDSP carveout's sensors slice); whether the DSP's accesses reach it shows at the first attach. (S2)
+3. The arena: decided (section 5, the split's sensors slice); the first attach showed the DSP reaching the old home (S2 done), and the
+   S0 move keeps the same route into the camera carveout. (S1 boot re-confirms)
 4. Whether the PD asks for `apps_mem` pages, socinfo, DSP libraries (`/usr/lib/qcom/adsp`, empty on Ubuntu) or files outside the pack. (S2 log)
 5. Whether declined writes are harmless (Ubuntu's V4 says yes) or the PD loops (then the RAM overlay). (S2)
 6. One QMI client for the lookups and attributes (level 3 uses one) is enough; whether streams want one each (libssc, Android) at S4.

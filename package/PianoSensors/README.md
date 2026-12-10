@@ -14,7 +14,8 @@ hangs off the audio DSP's sensor hub (the SSC in `msm/adsp/sensor_pd`), so this 
 
 **Status: levels 1-4 built and linked into the KC, not run.** `piano-sensors=1` a read-only survey (PianoPower's health through the
 guard, the FastRPC channel, the SNS service, the pack on the ESP, the SMMU entries, the arena address), `=2` the file service serving the
-pack (its arena by default the CDSP carveout's sensors slice, `package/include/PianoDspMemory.h`), `=3` the SNS sensor list, `=4` the
+pack (its arena by default the sensors slice of `package/include/PianoDspMemory.h`'s split, the `camera@9b300000` carveout), `=3` the SNS
+sensor list, `=4` the
 streams: the ambient light on change and the accelerometer at 10 Hz, each on a QMI client of its own and only while a consumer needs it,
 published as `piano-sensors-lux`, `-light-target`, `-edge`, `-seq`; without `piano-sensors` the driver declines in probe(). Design,
 facts, the ladder, the properties and the pack's commands: `docs/drivers/sensors.md` (level 4: section 5c).

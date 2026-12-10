@@ -20,5 +20,5 @@ int main()
   assert(ps_rpc_arena_problem(PS_ARENA_DEFAULT, bytes, [](uint64_t page) {
     return page == pianoram::pageOf(PS_ARENA_DEFAULT + 4096);
   }));
-  std::puts("PASS sensors addon backing pages and CDSP arena ownership");
+  std::puts("PASS sensors addon backing pages and DSP arena ownership");
 }
