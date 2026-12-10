@@ -35,7 +35,8 @@ extern "C" {
 #define PF_BANK 1u
 #define PF_STREAM_PRIMARY 0x19c1u
 #define PF_STREAM_ALT1 0x0c21u
-#define PF_STREAM_ALT2 0x0c01u   /* the dtsi marks this one with mask 0x40; we take it as an exact id too */
+#define PF_STREAM_ALT2 0x0c01u
+#define PF_STREAM_ALT2_MASK 0x0040u  /* covers 0x0c01 and 0x0c41 */
 #define PF_DSP_ADDR_BITS 32u     /* the dma width of the CDSP's compute banks (Linux's dma_addr_bits_cdsp) */
 
 /* The internal pool capacity. Its physical base comes from the DMA allocator. */

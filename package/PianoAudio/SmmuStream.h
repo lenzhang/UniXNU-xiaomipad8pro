@@ -15,14 +15,14 @@ namespace pianoaudio {
 
 struct SmmuPlan {
   unsigned groups = 0, banks = 0, pages = 0, slot = ~0u, bank = ~0u;
-  bool reuse = false;      // the stream already has its own exact stream-match entry (slot)
+  bool reuse = false;      // use the existing stream-match entry (slot)
   bool keep = false;       // that entry already bypasses (S2CR bypass, or a bank with M = 0 and VA64): nothing to write
   uint32_t smr = 0, s2cr = 0, sctlr = 0, cbar = 0, cba2r = 0;   // what the existing entry / its bank held
   const char *error = nullptr;
 };
 
 template <class Read>
-SmmuPlan planSmmuStream(uint16_t stream, uint64_t windowBytes, Read rd)
+SmmuPlan planSmmuStream(uint16_t stream, uint64_t windowBytes, Read rd, uint16_t allowedMask = 0)
 {
   SmmuPlan p;
   const uint32_t idr0 = rd(0x20), idr1 = rd(0x24), idr2 = rd(0x28);
@@ -54,7 +54,10 @@ SmmuPlan planSmmuStream(uint16_t stream, uint64_t windowBytes, Read rd)
   }
   if (matches > 1) { p.error = "the stream matches several stream-match groups"; return p; }
   if (matches == 1) {
-    if ((p.smr >> 16) & 0x7fffu) { p.error = "the stream sits in a masked stream-match group"; return p; }
+    const uint32_t mask = (p.smr >> 16) & 0x7fffu;
+    // A caller that owns every SID covered by this exact mask can preserve
+    // the group's match and retarget it as a unit.
+    if (mask && mask != allowedMask) { p.error = "the stream sits in a wider stream-match group"; return p; }
     p.reuse = true;
     const uint32_t type = (p.s2cr >> 16) & 3u;
     if (type == 1) { p.keep = true; return p; }
@@ -94,8 +97,9 @@ const char *applySmmuStream(const SmmuPlan &p, uint16_t stream, Read rd, Write w
   if (rd(cb) & 1u || rd(0x1800 + 4 * p.bank) != 1 || rd(0x1000 + 4 * p.bank) != 0x10000) return "bypass bank readback";
   wr(0xc00 + 4 * p.slot, p.bank);           // S2CR: translate through the bypass bank
   if ((rd(0xc00 + 4 * p.slot) & 0x300ffu) != p.bank) return "stream context readback";
-  if (!p.reuse) wr(0x800 + 4 * p.slot, 0x80000000u | stream);
-  if (rd(0x800 + 4 * p.slot) != (0x80000000u | stream)) return "stream match readback";
+  const uint32_t match = p.reuse ? p.smr : 0x80000000u | stream;
+  if (!p.reuse) wr(0x800 + 4 * p.slot, match);
+  if (rd(0x800 + 4 * p.slot) != match) return "stream match readback";
   wr(0x68, 0xffffffffu);                    // TLBIALLNSNH (mappings and tables kept)
   wr(0x70, 0xffffffffu);                    // sTLBGSYNC
   while (rd(0x74) & 1u)                     // sTLBGSTATUS.GSACTIVE

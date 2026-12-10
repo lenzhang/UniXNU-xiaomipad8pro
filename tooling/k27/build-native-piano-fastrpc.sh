@@ -20,7 +20,7 @@ T=$D/out/native-kexts/PianoFastrpc/host-tests; mkdir -p "$T"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcWire.c" -o "$T/Wire.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcPool.c" -o "$T/Pool.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcFiles.c" -o "$T/Files.o"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/fastrpc_host.cpp" \
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$S" "$P/tests/fastrpc_host.cpp" \
   "$T/Plan.o" "$T/Wire.o" "$T/Pool.o" "$T/Files.o" -o "$T/fastrpc_host"
 "$T/fastrpc_host" || { echo "Error: PianoFastrpc host tests failed" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" PianoFastrpc \

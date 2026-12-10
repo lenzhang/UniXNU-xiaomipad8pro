@@ -16,6 +16,8 @@
 #include "../PianoFastrpcWire.h"
 #include "../PianoFastrpcPool.h"
 #include "../PianoFastrpcFiles.h"
+#include "SmmuStream.h"
+#include <map>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -62,12 +64,58 @@ static void gate(void)
     CHECK_EQ(PF_STREAM_PRIMARY, 0x19c1);
     CHECK_EQ(PF_STREAM_ALT1, 0x0c21);
     CHECK_EQ(PF_STREAM_ALT2, 0x0c01);
+    CHECK_EQ(PF_STREAM_ALT2 | PF_STREAM_ALT2_MASK, 0x0c41);
     CHECK_EQ(PF_POOL_BYTES, 0x1900000ull);
     CHECK(!strcmp(pf_stage_name(PF_WAIT_DSP), "waiting for the CDSP"));
     CHECK(!strcmp(pf_stage_name(PF_INIT_CREATE), "INIT_CREATE"));
     CHECK(!strcmp(pf_stage_name(PF_STOPPED), "stopped"));
     CHECK(!strcmp(pf_stage_name(-3), "buffer pool"));
     CHECK(!strcmp(pf_stage_name(99), "?"));
+}
+
+// The owner of compute-cb@1 can retarget its existing masked group without
+// disturbing its match. An empty SMMU can use exact entries for the same SIDs.
+static void smmu(void)
+{
+    constexpr uint32_t kWindow = 0x100000, kSmr = 0x800, kS2cr = 0xc00;
+    constexpr uint32_t kMaskedMatch = 0x80000000u | (PF_STREAM_ALT2_MASK << 16) | PF_STREAM_ALT2;
+    constexpr uint16_t kAlias = PF_STREAM_ALT2 | PF_STREAM_ALT2_MASK;
+    std::map<uint32_t, uint32_t> reg = {{0x20, (1u << 30) | 16}, {0x24, 8}, {0x28, 1u << 12}};
+    auto read = [&](uint32_t at) {return reg[at];};
+    unsigned writes = 0;
+    auto write = [&](uint32_t at, uint32_t word) {reg[at] = word; ++writes;};
+    auto expired = [] {return true;};
+    reg[kSmr] = kMaskedMatch;
+    reg[kS2cr] = 0;        // translating through another context bank
+    reg[0x2000] = 1;
+
+    auto plan = pianosensors::planSmmuStream(PF_STREAM_ALT2, kWindow, read, PF_STREAM_ALT2_MASK);
+    CHECK(!plan.error && plan.reuse && !plan.keep && plan.slot == 0);
+    CHECK(!pianosensors::applySmmuStream(plan, PF_STREAM_ALT2, read, write, expired));
+    CHECK_EQ(reg[kSmr], kMaskedMatch);
+    CHECK_EQ(reg[kS2cr], plan.bank);
+    CHECK_EQ(reg[0x2000], 1);
+    plan = pianosensors::planSmmuStream(kAlias, kWindow, read, PF_STREAM_ALT2_MASK);
+    CHECK(!plan.error && plan.keep);
+    writes = 0;
+    CHECK(!pianosensors::applySmmuStream(plan, kAlias, read, write, expired));
+    CHECK_EQ(writes, 0);
+
+    reg[kSmr] = kMaskedMatch | (1u << 21);
+    plan = pianosensors::planSmmuStream(kAlias, kWindow, read, PF_STREAM_ALT2_MASK);
+    CHECK(plan.error);
+    CHECK(pianosensors::applySmmuStream(plan, kAlias, read, write, expired));
+    CHECK_EQ(writes, 0);
+
+    reg[kSmr] = 0;
+    plan = pianosensors::planSmmuStream(PF_STREAM_ALT2, kWindow, read, PF_STREAM_ALT2_MASK);
+    CHECK(!plan.error && !plan.reuse);
+    CHECK(!pianosensors::applySmmuStream(plan, PF_STREAM_ALT2, read, write, expired));
+    CHECK_EQ(reg[kSmr], 0x80000000u | PF_STREAM_ALT2);
+    plan = pianosensors::planSmmuStream(kAlias, kWindow, read, PF_STREAM_ALT2_MASK);
+    CHECK(!plan.error && !plan.reuse && plan.slot != 0);
+    CHECK(!pianosensors::applySmmuStream(plan, kAlias, read, write, expired));
+    CHECK_EQ(reg[kSmr + 4 * plan.slot], 0x80000000u | kAlias);
 }
 
 // ---- the DSP address arithmetic (the context bank decision, as executed) ----
@@ -798,6 +846,7 @@ int main()
 {
     gate();
     bank();
+    smmu();
     init_create();
     wire();
     builders();

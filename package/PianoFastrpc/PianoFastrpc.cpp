@@ -134,7 +134,9 @@ IOMemoryMap *gSmmuMap;
 volatile uint8_t *gSmmuVa;
 uint32_t smmuRead(uint32_t off) {return *reinterpret_cast<volatile uint32_t *>(gSmmuVa + off);}
 void smmuWrite(uint32_t off, uint32_t v) {
-    *reinterpret_cast<volatile uint32_t *>(gSmmuVa + off) = v;
+    // Gunyah traps these stores. Use a general register even for SCTLR = 0,
+    // as in PianoSensors' working bypass setup.
+    __asm__ volatile("str %w0, [%1]" :: "r"(v), "r"(gSmmuVa + off) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
 }
 bool mapSmmu() {
@@ -148,17 +150,21 @@ bool mapSmmu() {
 }
 int applySmmu() {
     if (!mapSmmu()) return -12;
-    const uint16_t sids[3] = {PF_STREAM_PRIMARY, PF_STREAM_ALT1, PF_STREAM_ALT2};
+    const struct {uint16_t sid, mask;} streams[] = {
+        {PF_STREAM_PRIMARY, 0}, {PF_STREAM_ALT1, 0}, {PF_STREAM_ALT2, PF_STREAM_ALT2_MASK},
+        {PF_STREAM_ALT2 | PF_STREAM_ALT2_MASK, PF_STREAM_ALT2_MASK},
+    };
     int rc = 0;
-    for (unsigned i = 0; i < 3; ++i) {
-        const pianosensors::SmmuPlan p = pianosensors::planSmmuStream(sids[i], kSmmuBytes, smmuRead);
+    for (const auto &stream : streams) {
+        const pianosensors::SmmuPlan plan = pianosensors::planSmmuStream(stream.sid, kSmmuBytes, smmuRead, stream.mask);
         uint64_t deadline;
         clock_interval_to_deadline(100, kMillisecondScale, &deadline);
-        const char *error = !gKnobs.smmu && !p.keep ? "stream does not already bypass" :
-            pianosensors::applySmmuStream(p, sids[i], smmuRead, smmuWrite,
-                                          [deadline] {return mach_absolute_time() >= deadline;});
-        say("SMMU stream %#x: %s (slot %u bank %u)", sids[i], error ? error : p.keep ? "already bypasses" : "bypass set",
-            p.slot, p.bank);
+        const char *error = plan.error;
+        if (!error && !gKnobs.smmu && !plan.keep) error = "stream does not already bypass";
+        if (!error) error = pianosensors::applySmmuStream(plan, stream.sid, smmuRead, smmuWrite,
+                                                        [deadline] {return mach_absolute_time() >= deadline;});
+        say("SMMU stream %#x: %s (slot %u bank %u)", stream.sid,
+            error ? error : plan.keep ? "already bypasses" : "bypass set", plan.slot, plan.bank);
         if (error) rc = -16;
     }
     return rc;
