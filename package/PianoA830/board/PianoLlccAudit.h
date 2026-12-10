@@ -5,6 +5,15 @@
 
 namespace pianollcc {
 
+constexpr char kGpuReadbackArg[] = "piano-gpu-llcc";
+
+// Mode 4 owns the island transaction. The GPU diagnostic is available only after that owner has verified the result.
+enum class GpuReadback : int { off = 0, armed = 1, passed = 2, failed = -1 };
+constexpr GpuReadback armGpuReadback(uint32_t request, bool mode4Verified)
+{
+  return request == 1 && mode4Verified ? GpuReadback::armed : GpuReadback::off;
+}
+
 struct AuditRead {
   Block view;
   uint32_t offset;

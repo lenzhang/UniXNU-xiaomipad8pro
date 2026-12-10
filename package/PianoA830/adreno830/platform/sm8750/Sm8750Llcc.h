@@ -120,6 +120,9 @@ typedef struct {
     void (*surveyed)(void *cookie, const Sm8750Llcc *llcc);  /* optional, before any mutation */
 } Sm8750LlccIo;
 
+/* Read-only first-use evidence. Uses the same offsets and admission checks as EnableGpu and never grants routing. */
+Sm8750LlccStatus Sm8750LlccInspectGpu(const Sm8750LlccIo *, Sm8750Llcc *);
+
 /* Keep one zero-initialized record across starts. Recheck hardware and policy on every start. A successful enable
  * remains provisional until GBIF is verified. Abort restores its changes. Disable drops driver-owned votes after
  * the GPU is quiesced and leaves the validated SCT configuration available for the next start. */

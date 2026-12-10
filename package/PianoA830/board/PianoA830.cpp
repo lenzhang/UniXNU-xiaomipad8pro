@@ -76,6 +76,7 @@
 #include "A830PowerState.h"
 #include "PianoLlccAudit.h"
 #include "PianoLlccIsland.h"
+#include "Sm8750Llcc.h"
 #include "PianoGpuCeiling.h"
 #include "A830QualificationTop.h"
 #include "PianoGpuIdle.h"
@@ -1025,6 +1026,85 @@ struct LlccIslandReadback {
 LlccIslandReadback gLlccIsland3Readback;
 const char *gLlccIsland3Result;
 
+IOLock *gGpuLlccReadbackLock;
+pianollcc::GpuReadback gGpuLlccReadback;
+
+int gpuLlccRead(void *cookie, unsigned block, uint32_t offset, uint32_t *value)
+{
+  auto &stopped = *static_cast<bool *>(cookie);
+  if (stopped) return 1;
+  constexpr uint64_t bases[] = {Sm8750LlccChannel0Phys, Sm8750LlccBroadcastOrPhys, Sm8750LlccBroadcastAndPhys};
+  if (block >= Sm8750LlccBlocks || offset >= Sm8750LlccWindowBytes || (offset & 3)) return 1;
+  const uint64_t pa = bases[block] + offset;
+  const uint64_t page = pa & ~0xfffull;
+  IODeviceMemory *memory = IODeviceMemory::withRange(page, 0x1000);
+  IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+  OSSafeReleaseNULL(memory);
+  const uintptr_t va = map ? uintptr_t(map->getVirtualAddress()) : 0;
+  if (!va) {
+    OSSafeReleaseNULL(map);
+    stopped = true;
+    return 1;
+  }
+  // Stage-2 access can fault before the load returns. Keep the last attempted word in the console.
+  IOLog("PianoA830: GPU LLCC readback PRE pa=%#llx\n", (unsigned long long)pa);
+  const uintptr_t word = va + (pa - page);
+  __asm__ volatile("ldr %w0, [%1]" : "=r"(*value) : "r"(word) : "memory");
+  map->release();
+  IOLog("PianoA830: GPU LLCC readback POST pa=%#llx value=%08x\n", (unsigned long long)pa, *value);
+  return 0;
+}
+
+int sysctlGpuLlccReadback(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  using pianollcc::GpuReadback;
+  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  IOLockLock(gGpuLlccReadbackLock);
+  int command = int(gGpuLlccReadback);
+  int error = sysctl_handle_int(oid, &command, 0, req);
+  if (!error && req->newptr) {
+    if (command != 1) error = EINVAL;
+    else if (gGpuLlccReadback != GpuReadback::armed) error = EALREADY;
+    else {
+      bool stopped = false;
+      const Sm8750LlccIo io{&stopped, gpuLlccRead, nullptr, nullptr, nullptr};
+      Sm8750Llcc evidence{};
+      const auto status = Sm8750LlccInspectGpu(&io, &evidence);
+      gGpuLlccReadback = status == Sm8750LlccOk ? GpuReadback::passed : GpuReadback::failed;
+      const auto &t = evidence.trace;
+      IOLog("PianoA830: GPU LLCC readback result=%u version=%#x banks=%u active=%#x unknown=%#x "
+            "step=%u slice=%u view=%u offset=%#x found=%#x expected=%#x\n",
+            unsigned(status), evidence.version, evidence.banks, evidence.active, evidence.unknown,
+            t.step, t.slice, t.block, t.offset, t.value, t.expect);
+      if (status != Sm8750LlccOk) error = EIO;
+    }
+  }
+  IOLockUnlock(gGpuLlccReadbackLock);
+  return error;
+}
+
+void armGpuLlccReadback(bool mode4Verified)
+{
+  const auto request = bootArg(pianollcc::kGpuReadbackArg, 0);
+  gGpuLlccReadback = pianollcc::armGpuReadback(request, mode4Verified);
+  if (request != 1) return;
+  if (gGpuLlccReadback != pianollcc::GpuReadback::armed || !(gGpuLlccReadbackLock = IOLockAlloc())) {
+    IOLog("PianoA830: GPU LLCC readback unavailable (mode 4 not verified or diagnostic lock unavailable)\n");
+    return;
+  }
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_gpu_llcc_readback";
+  oid.oid_handler = sysctlGpuLlccReadback;
+  oid.oid_fmt = "I";
+  oid.oid_descr = "Root-only, read-once GPU LLCC SCT and activation-status audit";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+  IOLog("PianoA830: GPU LLCC readback armed after mode 4; SCID 9/11 routing off\n");
+}
+
 void finishLlccAudit(LlccAuditState state)
 {
   gLlccAuditState = state;
@@ -1243,6 +1323,7 @@ extern "C" void piano_a830_llcc_island4_run(bool ownsStart)
     result = llccIslandAccess(index, readback, value);
   }
   llccIslandSummary("sens-island4", ownsStart ? llccIslandResultName(result) : "ownership-unproven", readback);
+  armGpuLlccReadback(ownsStart && result == LlccIslandResult::ok);
 }
 
 // Called once by the normal shared ADSP owner before firmware/PAS. Only the

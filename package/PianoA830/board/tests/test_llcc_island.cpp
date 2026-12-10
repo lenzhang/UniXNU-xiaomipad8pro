@@ -7,7 +7,7 @@
 // the hypervisor ignores or masks (read-back failure, the values found put back), no bank count when ATTR3 is needed (refused), a
 // failed read, and ready() before and after.
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. test_llcc_island.cpp -o /tmp/test_llcc_island && /tmp/test_llcc_island
-#include "PianoLlccIsland.h"
+#include "PianoLlccAudit.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -84,6 +84,9 @@ static void reset() {m = Model();}
 
 int main()
 {
+  CHECK(armGpuReadback(0, true) == GpuReadback::off);
+  CHECK(armGpuReadback(1, false) == GpuReadback::off);
+  CHECK(armGpuReadback(1, true) == GpuReadback::armed);
   // The read-only line's reading and verdicts.
   reset();
   m.bankFill(1, 0x7fffffffu);m.bankFill(2, kAttr2Want);m.bankFill(3, 31744);

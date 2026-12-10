@@ -116,7 +116,7 @@ static Sm8750LlccStatus validate(Sm8750Llcc *llcc, const Sm8750LlccSnapshot *sna
         for (unsigned a = 0; a < 4; a++) {
             const Sm8750LlccWord *word = &snapshot->attr[i][a];
             const uint32_t want = attrs[i][a];
-            if (word->any != word->all || (word->any != want && (word->any || active)))
+            if (word->valid != 3 || word->any != word->all || (word->any != want && (word->any || active)))
                 return fail(&llcc->trace, status, Sm8750LlccStepAttributes, slices[i], Sm8750LlccBroadcastOr,
                             attr_offset(i, a), word->any, want);
         }
@@ -127,7 +127,8 @@ static Sm8750LlccStatus validate(Sm8750Llcc *llcc, const Sm8750LlccSnapshot *sna
         const int wrs = i <= Sm8750LlccSharedWrsCacheable;
         const uint32_t allowed = wrs ? GpuBit : 0;
         const uint32_t required = wrs && (llcc->active & GpuBit) ? GpuBit : 0;
-        if (word->any != word->all || (word->any & (Sm8750LlccGpuMask & ~allowed)) ||
+        if (word->valid != 3 || (word->any & (Sm8750LlccGpuMask & ~allowed)) ||
+            ((word->any ^ word->all) & (wrs && !(word->any & GpuBit) ? UINT32_MAX : Sm8750LlccGpuMask)) ||
             (word->any & required) != required)
             return fail(&llcc->trace, status, Sm8750LlccStepShared, 0, Sm8750LlccBroadcastOr, shared_offsets[i],
                         word->any, required);
@@ -295,6 +296,36 @@ void Sm8750LlccAbortGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
     restore_words(io, llcc);
 }
 
+static Sm8750LlccStatus probe(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
+{
+    if (io->read32(io->cookie, Sm8750LlccBroadcastOr, Sm8750LlccCommonHwInfo, &llcc->version))
+        return fail(&llcc->trace, Sm8750LlccIoError, Sm8750LlccStepVersion, 0, Sm8750LlccBroadcastOr,
+                    Sm8750LlccCommonHwInfo, 0, Sm8750LlccVersion6);
+    if ((llcc->version & 0xff000000u) != Sm8750LlccVersion6)
+        return fail(&llcc->trace, Sm8750LlccUnsupported, Sm8750LlccStepVersion, 0, Sm8750LlccBroadcastOr,
+                    Sm8750LlccCommonHwInfo, llcc->version, Sm8750LlccVersion6);
+    if (io->read32(io->cookie, Sm8750LlccChannel0, Sm8750LlccCommonStatus0, &llcc->status0))
+        return fail(&llcc->trace, Sm8750LlccIoError, Sm8750LlccStepBanks, 0, Sm8750LlccChannel0, Sm8750LlccCommonStatus0, 0, 4);
+    llcc->banks = llcc->status0 >> 28;
+    if (llcc->banks != Sm8750LlccBankCount)
+        return fail(&llcc->trace, Sm8750LlccUnsupported, Sm8750LlccStepBanks, 0, Sm8750LlccChannel0, Sm8750LlccCommonStatus0,
+                    llcc->banks, Sm8750LlccBankCount);
+    llcc->identified = 1;
+    return Sm8750LlccOk;
+}
+
+Sm8750LlccStatus Sm8750LlccInspectGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
+{
+    if (!llcc || !io || !io->read32)
+        return Sm8750LlccArgument;
+    *llcc = (Sm8750Llcc){0};
+    const Sm8750LlccStatus status = probe(io, llcc);
+    if (status != Sm8750LlccOk)
+        return status;
+    survey(io, llcc, &llcc->pre);
+    return llcc->trace.status != Sm8750LlccOk ? llcc->trace.status : validate(llcc, &llcc->pre, 0);
+}
+
 Sm8750LlccStatus Sm8750LlccEnableGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
 {
     if (!llcc || !io_valid(io))
@@ -307,26 +338,15 @@ Sm8750LlccStatus Sm8750LlccEnableGpu(const Sm8750LlccIo *io, Sm8750Llcc *llcc)
     llcc->rollback_slices = 0;
     llcc->rollback_status[0] = llcc->rollback_status[1] = Sm8750LlccOk;
     llcc->pre = llcc->post = (Sm8750LlccSnapshot){0};
-    if (io->read32(io->cookie, Sm8750LlccBroadcastOr, Sm8750LlccCommonHwInfo, &llcc->version))
-        return fail(&llcc->trace, Sm8750LlccIoError, Sm8750LlccStepVersion, 0, Sm8750LlccBroadcastOr,
-                    Sm8750LlccCommonHwInfo, 0, Sm8750LlccVersion6);
-    if (llcc->version != Sm8750LlccVersion6)
-        return fail(&llcc->trace, Sm8750LlccUnsupported, Sm8750LlccStepVersion, 0, Sm8750LlccBroadcastOr,
-                    Sm8750LlccCommonHwInfo, llcc->version, Sm8750LlccVersion6);
-    if (io->read32(io->cookie, Sm8750LlccChannel0, Sm8750LlccCommonStatus0, &llcc->status0))
-        return fail(&llcc->trace, Sm8750LlccIoError, Sm8750LlccStepBanks, 0, Sm8750LlccChannel0, Sm8750LlccCommonStatus0, 0, 4);
-    llcc->banks = llcc->status0 >> 28;
-    if (llcc->banks != Sm8750LlccBankCount)
-        return fail(&llcc->trace, Sm8750LlccUnsupported, Sm8750LlccStepBanks, 0, Sm8750LlccChannel0, Sm8750LlccCommonStatus0,
-                    llcc->banks, Sm8750LlccBankCount);
-    llcc->identified = 1;
-
+    Sm8750LlccStatus status = probe(io, llcc);
+    if (status != Sm8750LlccOk)
+        return status;
     survey(io, llcc, &llcc->pre);
     llcc->post = llcc->pre;
     if (io->surveyed)
         io->surveyed(io->cookie, llcc);
     llcc->owned &= llcc->active | llcc->unknown;
-    Sm8750LlccStatus status = llcc->trace.status;
+    status = llcc->trace.status;
     if (status == Sm8750LlccOk)
         status = validate(llcc, &llcc->pre, 0);
     if (status != Sm8750LlccOk)

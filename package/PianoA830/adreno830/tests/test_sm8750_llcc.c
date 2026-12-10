@@ -309,13 +309,49 @@ int main(void)
           Sm8750LlccAttr3Base + 64u * 11 == SM8750_LLCC_V6_ATTR3(11) && Sm8750LlccWrsEn == SM8750_LLCC_V6_WRS_EN &&
           Sm8750LlccWrsCacheableEn == SM8750_LLCC_V6_WRS_CACHEABLE_EN, "SM8750 LLCC offsets");
 
-    const uint32_t wrong_versions[] = {0u, 0x05000000, 0x06000001, 0x06010000, 0x07000000, 0xffffffffu};
+    const uint32_t wrong_versions[] = {0u, 0x05000000, 0x07000000, 0xffffffffu};
     for (unsigned i = 0; i < sizeof(wrong_versions) / sizeof(wrong_versions[0]); i++) {
         reset_model();
         g.version = wrong_versions[i];
         CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccUnsupported && llcc.version == g.version &&
-              llcc.trace.step == Sm8750LlccStepVersion && g.count == 1, "exact version gate");
+              llcc.trace.step == Sm8750LlccStepVersion && g.count == 1, "unsupported register layout");
     }
+
+    const Sm8750LlccIo read_only = {0, model_read, 0, 0, 0};
+    reset_model();
+    g.version = 0x06010001;
+    CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccOk && llcc.banks == Banks &&
+          llcc.version == g.version && g.count == 42 && !g.delays && !llcc.owned && !llcc.ready &&
+          Sm8750LlccGpuScid(&llcc) == -1, "v6 readback is evidence only");
+    check_no_writes();
+    for (unsigned i = 2; i < g.count; i += 2) {
+        CHECK(g.log[i].block == Sm8750LlccBroadcastOr && g.log[i+1].block == Sm8750LlccBroadcastAnd &&
+              g.log[i].offset == g.log[i+1].offset, "both aliases at each candidate word");
+        uint32_t slice;
+        const int kind = decode(g.log[i].offset, &slice);
+        CHECK(kind == 4 || kind == 5 || kind == 10 || ((kind < 4 || kind == 7) && (slice == 9 || slice == 11)),
+              "no SCID12, ACT_CTRL or ACT_CLEAR access");
+    }
+    reset_model();
+    for (unsigned b = 0; b < Banks; b++)
+        g.algo[b][7] = 0xffffefffu;  /* Mode 4 clears only SCID12. GPU bits remain unqualified. */
+    CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccPolicy && llcc.trace.offset == Sm8750LlccAlloc3 &&
+          llcc.pre.shared[Sm8750LlccSharedAlloc3].all == 0xffffefffu && !llcc.ready, "mode-4 ALLOC3 witness");
+    check_no_writes();
+    reset_model();
+    g.fail_read_block = Sm8750LlccBroadcastAnd;
+    g.fail_read_offset = ctrl11 + Sm8750LlccStatusOffset;
+    CHECK(Sm8750LlccInspectGpu(&read_only, &llcc) == Sm8750LlccIoError && llcc.trace.block == Sm8750LlccBroadcastAnd &&
+          llcc.trace.offset == g.fail_read_offset && llcc.pre.trp[1].valid == 1 && !llcc.ready, "exact failed readback");
+    check_no_writes();
+
+    reset_model();
+    for (unsigned b = 0; b < Banks; b++)
+        g.wrs[b][0] = gpu_bit;
+    g.wrs[0][0] |= island_bit;
+    g.algo[0][7] = 1u << 30;
+    CHECK(Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && !writes_to(Sm8750LlccWrsEn) && !writes_to(Sm8750LlccAlloc3),
+          "unrelated skew is safe when the shared registers do not need writes");
     for (unsigned banks = 0; banks <= 15; banks++) {
         if (banks == Banks)
             continue;
