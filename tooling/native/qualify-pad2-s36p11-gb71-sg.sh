@@ -780,7 +780,7 @@ host_main() {
     parent=$(cd "$(dirname "$0")/.." && pwd -P)
     if [[ ${parent##*/} == tooling ]]; then
         repo=$(cd "$parent/.." && pwd -P)
-        out="$repo/out/step36p10"
+        out="$repo/out/step36p11"
     else
         out=$parent
         repo=$(cd "$out/../.." && pwd -P)
