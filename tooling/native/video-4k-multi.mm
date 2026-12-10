@@ -5,11 +5,11 @@
 #include <mach/mach.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
-#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +23,9 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+constexpr auto kProgressTimeout = 15s;
+constexpr unsigned kCredits = 8;
+constexpr unsigned kMaxStreams = 8;
 
 struct Clip {
   std::vector<CMSampleBufferRef> samples;
@@ -104,26 +107,60 @@ NSDictionary *specification(bool tablet)
   return spec;
 }
 
+enum class Phase { Create, Property, Ready, Decode, Finish, Drain, Drained, Invalidate, Closed };
+
+const char *phaseName(Phase phase)
+{
+  constexpr const char *names[] = {"create", "hardware-property", "ready", "decode", "finish", "callbacks",
+                                   "drained", "invalidate", "closed"};
+  return names[unsigned(phase)];
+}
+
 struct Result {
   std::mutex lock;
   std::condition_variable changed;
+  std::array<uintptr_t, kCredits> tokens{};
   unsigned pending = 0, submitted = 0, frames = 0, errors = 0;
   OSStatus firstError = 0;
-  bool hardware = false;
+  Phase phase = Phase::Create, errorPhase = Phase::Create, timeoutPhase = Phase::Create;
+  Clock::time_point progress = Clock::now();
+  bool hardware = false, timedOut = false;
   double elapsed = 0;
+
+  // All mutable result fields, including the per-frame callback ledger, are
+  // protected by lock. Never hold it across a VideoToolbox call.
   void fail(OSStatus status) {
-    if (!errors) firstError = status;
+    if (!errors) { firstError = status; errorPhase = phase; }
     ++errors;
+  }
+  void advance(Phase next) {
+    phase = next;
+    progress = Clock::now();
+  }
+  uintptr_t beginFrame() {
+    const auto token = uintptr_t(++submitted);
+    *std::find(tokens.begin(), tokens.end(), 0) = token;
+    ++pending;
+    progress = Clock::now();
+    return token;
+  }
+  bool endFrame(uintptr_t token) {
+    const auto entry = std::find(tokens.begin(), tokens.end(), token);
+    if (!token || entry == tokens.end()) return false;
+    *entry = 0;
+    --pending;
+    progress = Clock::now();
+    return true;
   }
 };
 
-void output(void *ref, void *, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime, CMTime)
+void output(void *ref, void *source, OSStatus status, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime, CMTime)
 {
   auto &result = *static_cast<Result *>(ref);
   std::lock_guard guard(result.lock);
-  if (result.pending) --result.pending;
-  else result.fail(kVTVideoDecoderBadDataErr);
-  if (status || !image || (flags & kVTDecodeInfo_FrameDropped)) result.fail(status ? status : kVTVideoDecoderBadDataErr);
+  const bool tracked = result.endFrame(reinterpret_cast<uintptr_t>(source));
+  if (!tracked || status || !image || (flags & kVTDecodeInfo_FrameDropped))
+    result.fail(status ? status : kVTVideoDecoderBadDataErr);
   else ++result.frames;
   result.changed.notify_one();
 }
@@ -131,10 +168,30 @@ void output(void *ref, void *, OSStatus status, VTDecodeInfoFlags flags, CVImage
 struct Run {
   std::mutex lock;
   std::condition_variable changed;
-  unsigned ready = 0, finished = 0;
   bool start = false, close = false;
   Clock::time_point began;
 };
+
+// A worker can stall inside VT with no public cancellation or timeout. Its
+// result remains readable even if it never reaches the next barrier.
+bool allReached(std::array<Result, kMaxStreams> &results, unsigned streams, Phase target, Clock::time_point now,
+                Clock::time_point since = {})
+{
+  bool reached = true;
+  for (unsigned i = 0; i < streams; ++i) {
+    auto &r = results[i];
+    std::lock_guard guard(r.lock);
+    if (r.phase >= target || r.timedOut) continue;
+    if (now - std::max(r.progress, since) >= kProgressTimeout) {
+      r.timedOut = true;
+      r.timeoutPhase = r.phase;
+      r.fail(kVTVideoDecoderMalfunctionErr);
+      if (target == Phase::Drained) r.elapsed = std::chrono::duration<double>(now - since).count();
+      r.changed.notify_one();
+    } else reached = false;
+  }
+  return reached;
+}
 
 bool submit(VTDecompressionSessionRef session, CMSampleBufferRef sample, CMTime offset, Result &result)
 {
@@ -147,21 +204,39 @@ bool submit(VTDecompressionSessionRef session, CMSampleBufferRef sample, CMTime 
     rc = CMSampleBufferCreateCopyWithNewTiming(kCFAllocatorDefault, sample, 1, &timing, &timed);
   }
   std::unique_lock lock(result.lock);
-  if (rc || !timed) { result.fail(rc ? rc : kVTVideoDecoderBadDataErr); return false; }
-  constexpr unsigned credits = 8;
-  if (!result.changed.wait_for(lock, 10s, [&] { return result.pending < credits || result.errors; }))
-    result.fail(kVTVideoDecoderMalfunctionErr);
+  if (rc || !timed) {
+    if (timed) CFRelease(timed);
+    result.fail(rc ? rc : kVTVideoDecoderBadDataErr);
+    return false;
+  }
+  result.changed.wait(lock, [&] { return result.pending < kCredits || result.errors; });
   if (result.errors) { CFRelease(timed); return false; }
-  ++result.pending;
-  ++result.submitted;
+  const uintptr_t token = result.beginFrame();
   lock.unlock();
-  VTDecodeInfoFlags info = 0;
-  rc = VTDecompressionSessionDecodeFrame(session, timed, kVTDecodeFrame_EnableAsynchronousDecompression, nullptr, &info);
+  rc = VTDecompressionSessionDecodeFrame(session, timed, kVTDecodeFrame_EnableAsynchronousDecompression,
+                                         reinterpret_cast<void *>(token), nullptr);
   CFRelease(timed);
-  if (!rc && !(info & kVTDecodeInfo_FrameDropped)) return true;
   lock.lock();
-  result.fail(rc ? rc : kVTVideoDecoderBadDataErr);
-  return false;
+  result.progress = Clock::now();
+  if (rc && result.endFrame(token)) result.fail(rc);
+  return result.errors == 0;
+}
+
+void drain(VTDecompressionSessionRef session, Result &result)
+{
+  std::unique_lock lock(result.lock);
+  if (!result.errors) {
+    result.advance(Phase::Finish);
+    lock.unlock();
+    const auto finish = VTDecompressionSessionFinishDelayedFrames(session);
+    lock.lock();
+    if (finish) result.fail(finish);
+  }
+  if (result.timedOut) return;
+  // Public WaitForAsynchronousFrames can wait forever after a failed Finish.
+  // Join our own accepted callbacks, with the same progress bound as Decode.
+  result.advance(Phase::Drain);
+  result.changed.wait(lock, [&] { return !result.pending || result.timedOut; });
 }
 
 void decode(const Clip &clip, NSDictionary *spec, unsigned loops, Result &result, Run &run)
@@ -173,43 +248,56 @@ void decode(const Clip &clip, NSDictionary *spec, unsigned loops, Result &result
     VTDecompressionSessionRef session = nullptr;
     const auto create = VTDecompressionSessionCreate(kCFAllocatorDefault, clip.format, (__bridge CFDictionaryRef)spec,
                                                       (__bridge CFDictionaryRef)attrs, &callback, &session);
+    std::unique_lock resultLock(result.lock);
     CFTypeRef hardware = nullptr;
-    if (!create && session) {
+    if (!create && session && !result.timedOut) {
+      result.advance(Phase::Property);
+      resultLock.unlock();
       const auto rc = VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
                                             kCFAllocatorDefault, &hardware);
+      resultLock.lock();
       result.hardware = !rc && hardware && CFEqual(hardware, kCFBooleanTrue);
       if (hardware) CFRelease(hardware);
     }
     if (!result.hardware) result.fail(create ? create : kVTCouldNotFindVideoDecoderErr);
+    result.advance(Phase::Ready);
+    resultLock.unlock();
     {
       std::unique_lock lock(run.lock);
-      ++run.ready;
-      run.changed.notify_all();
       run.changed.wait(lock, [&] { return run.start; });
     }
-    if (result.hardware) {
+    resultLock.lock();
+    const bool active = result.hardware && !result.errors;
+    if (active) result.advance(Phase::Decode);
+    resultLock.unlock();
+    if (active) {
       bool ok = true;
       for (unsigned i = 0; i < loops && ok; ++i) {
         const CMTime offset = CMTimeMultiply(clip.period, int32_t(i));
         for (auto sample : clip.samples)
           if (!(ok = submit(session, sample, offset, result))) break;
       }
-      const auto finish = VTDecompressionSessionFinishDelayedFrames(session);
-      const auto wait = VTDecompressionSessionWaitForAsynchronousFrames(session);
-      std::lock_guard guard(result.lock);
-      if (finish) result.fail(finish);
-      if (wait) result.fail(wait);
-      if (result.pending && !result.errors) result.fail(kVTVideoDecoderBadDataErr);
+      drain(session, result);
     }
-    result.elapsed = std::chrono::duration<double>(Clock::now() - run.began).count();
+    resultLock.lock();
+    if (!result.timedOut) result.elapsed = std::chrono::duration<double>(Clock::now() - run.began).count();
+    result.advance(Phase::Drained);
+    resultLock.unlock();
     {
       // Keep every session open through the last load sample.
       std::unique_lock lock(run.lock);
-      ++run.finished;
-      run.changed.notify_all();
       run.changed.wait(lock, [&] { return run.close; });
     }
-    if (session) { VTDecompressionSessionInvalidate(session); CFRelease(session); }
+    resultLock.lock();
+    if (result.timedOut) return; // Coordinator exits the process with these callbacks still live.
+    if (session) {
+      result.advance(Phase::Invalidate);
+      resultLock.unlock();
+      VTDecompressionSessionInvalidate(session);
+      CFRelease(session);
+      resultLock.lock();
+    }
+    result.advance(Phase::Closed);
   }
 }
 
@@ -239,7 +327,6 @@ constexpr const char *kLoad[] = {"native-live", "concurrent-high-water", "clock-
 constexpr unsigned kVtLoadFields = 3;
 constexpr const char *kVtState = "machdep.piano_video_vt_state";
 constexpr const char *kDirectState = "machdep.piano_video_direct_state";
-constexpr unsigned kMaxStreams = 8;
 
 double cpuTime()
 {
@@ -290,48 +377,49 @@ int runBenchmark(const std::vector<const char *> &paths, unsigned streams, unsig
 
   long long peak[std::size(kLoad)];
   std::fill(std::begin(peak), std::end(peak), -1);
-  double cpuBefore;
-  host_cpu_load_info_data_t loadBefore;
+  while (!allReached(results, streams, Phase::Ready, Clock::now())) std::this_thread::sleep_for(100ms);
+  const double cpuBefore = cpuTime();
+  const auto loadBefore = cpuLoad();
   {
-    std::unique_lock lock(run.lock);
-    run.changed.wait(lock, [&] { return run.ready == streams; });
-    cpuBefore = cpuTime();
-    loadBefore = cpuLoad();
+    std::lock_guard lock(run.lock);
     run.began = Clock::now();
     run.start = true;
     run.changed.notify_all();
   }
-  double cpuAfter;
-  host_cpu_load_info_data_t loadAfter;
   for (;;) {
-    std::unique_lock lock(run.lock);
-    const bool done = run.changed.wait_for(lock, 100ms, [&] { return run.finished == streams; });
-    if (done) { cpuAfter = cpuTime(); loadAfter = cpuLoad(); }
-    lock.unlock();
+    const bool done = allReached(results, streams, Phase::Drained, Clock::now(), run.began);
     if (tablet) {
       const auto vt = readState(kVtState), direct = readState(kDirectState);
       for (unsigned i = 0; i < std::size(kLoad); ++i)
         peak[i] = std::max(peak[i], field(i < kVtLoadFields ? vt : direct, kLoad[i]));
     }
     if (done) break;
+    std::this_thread::sleep_for(100ms);
   }
+  const double cpuAfter = cpuTime();
+  const auto loadAfter = cpuLoad();
+  const auto closeBegan = Clock::now();
   {
     std::lock_guard lock(run.lock);
     run.close = true;
     run.changed.notify_all();
   }
-  for (auto &thread : threads) thread.join();
+  while (!allReached(results, streams, Phase::Closed, Clock::now(), closeBegan)) std::this_thread::sleep_for(100ms);
 
-  bool ok = true;
+  bool ok = true, timedOut = false;
   unsigned frames = 0, errors = 0;
   double elapsed = 0;
   for (unsigned i = 0; i < streams; ++i) {
-    const auto &r = results[i];
+    auto &r = results[i];
+    std::lock_guard guard(r.lock);
     const auto &clip = clips[i % clips.size()];
     const double fps = r.elapsed > 0 ? r.frames / r.elapsed : 0;
-    std::printf("stream %u %s hardware %u submitted %u frames %u errors %u first-status %d fps %.2f\n",
-                i + 1, clip.codec, unsigned(r.hardware), r.submitted, r.frames, r.errors, int(r.firstError), fps);
+    std::printf("stream %u %s hardware %u submitted %u frames %u errors %u first-status %d fps %.2f pending %u "
+                "error-phase %s timeout-phase %s\n",
+                i + 1, clip.codec, unsigned(r.hardware), r.submitted, r.frames, r.errors, int(r.firstError), fps, r.pending,
+                r.errors ? phaseName(r.errorPhase) : "-", r.timedOut ? phaseName(r.timeoutPhase) : "-");
     ok = ok && r.hardware && !r.errors && r.frames == clip.samples.size() * loops && fps >= 29.7;
+    timedOut |= r.timedOut;
     frames += r.frames;
     errors += r.errors;
     elapsed = std::max(elapsed, r.elapsed);
@@ -361,6 +449,13 @@ int runBenchmark(const std::vector<const char *> &paths, unsigned streams, unsig
   std::printf("streams %u aggregate-fps %.2f decode-errors %u client-cpu-pct %.2f system-cpu-pct %.2f elapsed %.3f %s\n",
               streams, aggregate, errors, cpu, systemCpu(loadBefore, loadAfter), elapsed,
               ok ? "PASS" : "FAIL");
+  if (timedOut) {
+    // A blocked VT call may still use the stack-owned inputs and callback
+    // context. End the process after printing the results without unwinding it.
+    std::fflush(stdout);
+    std::_Exit(1);
+  }
+  for (auto &thread : threads) thread.join();
   return ok ? 0 : 1;
 }
 } // namespace
@@ -386,7 +481,6 @@ int main(int argc, char **argv)
       std::fprintf(stderr, "usage: %s [--tablet] [--streams 6|8] [--loops N] 4K30.mov [4K30.mp4 ...]\n", argv[0]);
       return 2;
     }
-    alarm(180);
     return runBenchmark(paths, streams, loops, tablet);
   }
 }

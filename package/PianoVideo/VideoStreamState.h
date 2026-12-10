@@ -15,11 +15,12 @@ constexpr unsigned Credits = 11, Inputs = 4, DefaultInputs = 2, Raws = 64;
 constexpr unsigned PublishedWindow = 4;
 enum class FinishDecision { Schedule, Failed, BadState };
 inline FinishDecision finishDecision(bool started, bool invalidating, bool failed, bool running, bool stopping, bool pending) {
-  // A decoder error ends native work, but the PV session still owns its error
-  // until explicit invalidation. Repeated finish must report that same error.
+  // During failure the worker still owns accepted frames. A finish that
+  // arrives during that cleanup joins it before it returns the saved error.
   if(!started||invalidating)return FinishDecision::BadState;
+  if(running&&!pending&&(!stopping||failed))return FinishDecision::Schedule;
   if(failed)return FinishDecision::Failed;
-  return running&&!stopping&&!pending?FinishDecision::Schedule:FinishDecision::BadState;
+  return FinishDecision::BadState;
 }
 // IRIS-LEASE (2026-11-30): the close decision for a session that ended with an error. A picture-level
 // firmware error (one 0x06 per-picture event: kErrHfi = -19 as errorType 0x06000001/2/4) on a healthy

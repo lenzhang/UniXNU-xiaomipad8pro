@@ -830,7 +830,8 @@ static void finishDispositionTests() {
   CHECK(stream::finishDecision(true,false,false,true,false,false)==D::Schedule);
   // Exact error lifetime: firstError is saved before stopping, remains during
   // cleanup with an outstanding finish, then survives native/worker close.
-  CHECK(stream::finishDecision(true,false,true,true,false,false)==D::Failed);
+  CHECK(stream::finishDecision(true,false,true,true,false,false)==D::Schedule);
+  CHECK(stream::finishDecision(true,false,true,true,true,false)==D::Schedule);
   CHECK(stream::finishDecision(true,false,true,true,true,true)==D::Failed);
   CHECK(stream::finishDecision(true,false,true,false,true,false)==D::Failed);
   CHECK(stream::finishDecision(true,false,true,false,true,false)==D::Failed);

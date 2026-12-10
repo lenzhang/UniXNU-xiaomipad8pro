@@ -49,6 +49,12 @@ run_video_test() {
         -framework CoreVideo -framework VideoToolbox -o "$build_dir/vt_serializer_host"
       "$build_dir/vt_serializer_host"
       ;;
+    video_4k_multi_host)
+      "${CXX:-c++}" -std=c++20 "${checks[@]}" -Wno-deprecated-declarations -fobjc-arc -I package/PianoVideo \
+        package/PianoVideo/tests/video_4k_multi_host.mm -framework Foundation -framework AVFoundation \
+        -framework CoreMedia -framework CoreVideo -framework VideoToolbox -o "$build_dir/$test"
+      "$build_dir/$test"
+      ;;
     *)
       "${CXX:-c++}" -std=c++20 "${checks[@]}" -I package/PianoVideo -I package/PianoVideo/vt -I package/include -I "$build_dir/gen" \
         "package/PianoVideo/tests/$test.cpp" "$build_dir/PianoFwSets.o" -o "$build_dir/$test"
@@ -74,6 +80,6 @@ tests=(bringup_host smmu_build_why_host stream_host session_host native_slots_ho
        vt_cancel_host video_vt_cancel_e1_handoff_host hevc_random_access_host main8_4k_contract_host avc_4k_host au_4m_host
        hevc_mixed_verdict_host irq_mmio_host decode_controls_host full_capability_model eightk_envelope_host)
 if [ "$(uname -s)" = Darwin ]; then
-  tests+=(vt_serializer_host avc_4k_files_host)
+  tests+=(vt_serializer_host avc_4k_files_host video_4k_multi_host)
 fi
 run_host_jobs "$build_dir" run_video_test "${tests[@]}"

@@ -981,8 +981,8 @@ int main()
   unlinking();
   cycles();
   placing();
-  eightFourKPageLists();
   stageNotes();
   sessionViews();
+  eightFourKPageLists();
   std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, each step of a fresh backing noted on the console in order with the free pool on the first line, every grab KMA_ZERO | KMA_NOPAGEWAIT and a pool too small for it a refusal holding nothing, every page off the list (one link field with the queue links, zero at wire and free) before it is wired and freed from a handle array, an unlink that does not take refused with the list freed whole, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);
 }
