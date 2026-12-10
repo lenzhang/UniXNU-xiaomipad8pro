@@ -1041,9 +1041,11 @@ void encodeAndFlush()
   h.empty();
   assert(!h.ack(dropped));
   h.expect(cc("einv"), 0);
-  assert(surfaceCloses == 1 && maps == 4);
+  assert(surfaceCloses == 0 && maps == 4);
   h.destroySession();
   assert(iris.closes == 1 && iris.legacySlot().phase == stream::Owner::Idle);
+  h.close();
+  assert(surfaceCloses == 1);
 }
 
 void badOutputAndDeath()

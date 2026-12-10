@@ -595,6 +595,58 @@ void placing()
   CHECK(bank.releaseLayout(wide));
 }
 
+void eightFourKPageLists()
+{
+  struct Session {
+    Layout layout;
+    std::vector<uint64_t> pa;
+    PageArena<Api> arena;
+  };
+  Ledger memory;
+  ArenaIova iova;
+  Session sessions[8];
+  std::vector<uint64_t> primaryWords(vsmmu::kMaxSessionTablePages * 512), pixelWords(vsmmu::kPixelTablePages * 512);
+  std::vector<uint64_t> uc(vsmmu::kUcPages);
+  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = testram::kRegion0Page + uint64_t(i) * 4096;
+  vsmmu::Tables primary{primaryWords.data(), testram::kRegion1Page + 0x1000000, vsmmu::kMaxSessionTablePages};
+  vsmmu::Tables pixel{pixelWords.data(), testram::kRegion1Page + 0x2000000, vsmmu::kPixelTablePages, true};
+  CHECK(vsmmu::build(primary, uc.data(), uc.size(), testram::kRegion1Page + 0x3000000));
+  CHECK(vsmmu::build(pixel, nullptr, 0, 0));
+  // pad2's eight-stream mix. Back it entirely with scattered pages above 4 GiB.
+  const unsigned depths[] = {0, 8, 10, 8, 10, 8, 10, 0};
+  for (unsigned i = 0; i < 8; ++i) {
+    auto &[layout, pa, arena] = sessions[i];
+    layout.decoderInputs = stream::Inputs;
+    CHECK(depths[i] ? layout.initHevc(3840, 2176, depths[i]) : layout.init(3840, 2176));
+    CHECK(layout.splitBanks(true) && iova.placeLayout(layout));
+    pa.resize(layout.backedBytes() / 4096);
+    arena.api.g = &memory;
+    CHECK(arena.attach(pa.data(), layout.backedBytes()) && paRuns(pa.data(), pa.size()) == pa.size());
+    CHECK(arena.takeViews(layout, false) && arena.viewCount == stream::Inputs);
+    arena.api.dmaMap();
+    CHECK(buildArena(primary, layout, pa.data(), nullptr, nullptr, &pixel));
+  }
+  CHECK(uint64_t(memory.allocated) * 4096 > 3ull * 1024 * kMiB && memory.live == 8 * stream::Inputs);
+  for (auto &[layout, pa, arena] : sessions) {
+    for (unsigned at = 0; at < layout.arenaBytes(); at += 4096) {
+      const auto &table = layout.runOf(at) ? pixel : primary;
+      const unsigned index = at / 4096;
+      const bool mapped = layout.mapped(index);
+      CHECK(!mapped || (index < pa.size() && pa[index] > UINT32_MAX));
+      CHECK(vsmmu::walk(table, layout.iovaAt(at)) == (mapped ? pa[index] : 0));
+    }
+  }
+  for (auto &[layout, pa, arena] : sessions) {
+    CHECK(unmapLayout(primary, layout, &pixel));
+    arena.api.dmaUnmap();
+    arena.release();
+    CHECK(iova.releaseLayout(layout));
+  }
+  CHECK(!iova.usedMib(false) && !iova.usedMib(true) && !iova.pixelUsedMib() && memory.allocated == memory.freed);
+  settled(memory);
+  std::puts("eight concurrent mixed 4K page lists PASS above 4 GiB, both SMMU banks, guarded IOVAs and full unwind");
+}
+
 // (e) The stage notes (REA-arena-boot-hang §5 item 3): a fresh backing names each of its steps as it finishes it, from the one
 // function the kext's console runs (VideoArena.h arenaStage), in the order the steps run and in no other: the beginning, the
 // pages, the wiring every kStageStride pages and its end, the clean, the descriptor, then each view's beginning and its end.
@@ -929,6 +981,7 @@ int main()
   unlinking();
   cycles();
   placing();
+  eightFourKPageLists();
   stageNotes();
   sessionViews();
   std::printf("arena pages PASS: no whole-arena kernel mapping, kernel VA for the CPU-touched buffers alone, zero and clean before the SMMU map, views then descriptor then pages, no leak over 100 cycles, 4K and 8K layouts placed, each step of a fresh backing noted on the console in order with the free pool on the first line, every grab KMA_ZERO | KMA_NOPAGEWAIT and a pool too small for it a refusal holding nothing, every page off the list (one link field with the queue links, zero at wire and free) before it is wired and freed from a handle array, an unlink that does not take refused with the list freed whole, the decoder's V4 and streaming paths and their sentinel through per-buffer views (%u checks)\n", checks);

@@ -27,6 +27,7 @@ struct EncoderSession {
   enc::AvcFraming avc;
   enc::HevcFraming *hevc = nullptr;
   IOUserClient *surfaces = nullptr;
+  SurfaceConnection *surfaceConnection = nullptr;
   uint8_t *surfaceResult = nullptr;
   static constexpr uint32_t SurfaceBytes = 0xc68;
   static constexpr uint64_t QueueMs = 900, InvalidateMs = 1100, ProgressMs = 5000, ControlMs = 8000;
@@ -112,8 +113,12 @@ struct EncoderSession {
     } else avc.expect(settings.profile, settings.level, geometry);
     return raw && annexB && sampleData && fragmentData && surfaceResult && samplePlist && (!isHevc() || hevc);
   }
-  void closeSurfaces() {
+  void closeSurfaces(bool clean = true) {
     if (!surfaces) return;
+    if (surfaceConnection) {
+      returnSurfaceConnection(client, surfaceConnection, surfaces, clean);
+      return;
+    }
     surfaces->clientClose();
     OSSafeReleaseNULL(surfaces);
   }
@@ -136,10 +141,7 @@ struct EncoderSession {
     // applies IOSurfaceRoot's authorization and pins the mapping on this
     // client. The writable decoder's borrowing path is deliberately separate.
     if (!surfaces) {
-      IOService *root = surfaceRoot();
-      const IOReturn rc = root ? root->newUserClient(client->task, client->task, 0, nullptr, &surfaces) : kIOReturnNotFound;
-      OSSafeReleaseNULL(root);
-      if (rc || !surfaces) { closeSurfaces(); return false; }
+      if (takeSurfaceConnection(client, surfaceConnection, surfaces)) return false;
     }
     uint32_t bytes = SurfaceBytes;
     memset(surfaceResult, 0, SurfaceBytes);
@@ -179,14 +181,14 @@ struct EncoderSession {
     uint32_t seed = 0;
     bytes = sizeof seed;
     if (locked && surfaceLockMethod(surfaces, vtsurface::WriteUnlock, id, vtsurface::LockReadOnly, &seed, bytes)) {
-      closeSurfaces();
+      closeSurfaces(false);
       return false;
     }
     struct Methods {
       IOUserClient *client;
       int call(uint32_t selector, uint32_t surface) { return clientMethod(client, selector, surface, nullptr, nullptr); }
     } methods{surfaces};
-    if (!lease.dispose(methods)) { closeSurfaces(); return false; }
+    if (!lease.dispose(methods)) { closeSurfaces(false); return false; }
     return copied && bytes == sizeof seed;
   }
 
