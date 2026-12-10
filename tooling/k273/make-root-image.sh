@@ -3,7 +3,7 @@
 # The 27.3 line's root image for linux_data (docs/k273-line.md), and the seed and trust cache its RAM images take:
 #
 #   OUT/root.img                 SHNGROOT manifest (tooling/native/make-root-manifest.py, as linux_rootfs's) at byte 0, then the
-#                                windows OS (27.3's System volume container, the IPSW's 141-22233-021.dmg decrypted, unchanged)
+#                                windows OS (27.3's System volume container, the IPSW's OS image decrypted, unchanged)
 #                                and SystemOS (tooling/k273/make-systemos.sh), 1 MiB aligned; written from the first block of
 #                                linux_data, nothing else of the partition changes
 #   OUT/root.json                volumes, windows, sizes, sha256s and the write plan (partition, LBAs)
@@ -11,13 +11,14 @@
 #   OUT/scratch-data.img         the Data seed (default: the 27.0.1 line's out/inputs/scratch-data.img, the installed system's
 #                                Data as it was before the update; K273_SEED names another)
 #
-#   make-root-image.sh [OUT]      (default out/inputs/k273/root; inputs in out/inputs/k273/26C5035r)
+#   make-root-image.sh [OUT]      (default out/inputs/k273/root; K273_PINS selects the build's input members)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
 I=${K273_INPUTS:-$D/out/inputs/k273}
 O=${1:-$I/root}
-M=$I/26C5035r
-OS=$M/141-22233-021.dmg
+P=${K273_PINS:-$D/tooling/repro/pins.json}
+. "$D/tooling/k273/root-inputs.sh"
+k273_root_inputs
 SYS=$O/systemos.img
 TRUST=${K273_BASE_TRUST:-out/inputs/kernel.macho.trustcache}
 SEED=${K273_SEED:-out/inputs/scratch-data.img}
@@ -25,18 +26,29 @@ SEED=${K273_SEED:-out/inputs/scratch-data.img}
 # Explicit digest overrides bind a custom seed and trust bundle to the
 # producer's manifest. The existing locally generated default files also work.
 if [ -n "${K273_BASE_TRUST:-}" ] || [ -n "${K273_BASE_TRUST_SHA256:-}" ]; then
-  TRUST_PIN=${K273_BASE_TRUST_SHA256:-$(python3 -c 'import json; print(json.load(open("tooling/repro/pins.json"))["root"]["trust"]["base_bundle_sha256"])')}
+  TRUST_PIN=${K273_BASE_TRUST_SHA256:-$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["root"]["trust"]["base_bundle_sha256"])' "$P")}
   [ "$(shasum -a 256 "$TRUST" | cut -d' ' -f1)" = "$TRUST_PIN" ] || { echo 'K273_BASE_TRUST SHA-256 mismatch' >&2; exit 1; }
 fi
 if [ -n "${K273_SEED_SHA256:-}" ]; then
   [ "$(shasum -a 256 "$SEED" | cut -d' ' -f1)" = "$K273_SEED_SHA256" ] || { echo 'K273_SEED SHA-256 mismatch' >&2; exit 1; }
 fi
-for f in "$OS" "$SYS" "$SYS.json" "$M/141-22233-021.dmg.aea.trustcache" "$M/141-22145-021.dmg.aea.trustcache" "$M/141-22106-021.dmg.trustcache"; do
+for f in "$OS" "$SYS" "$SYS.json" "$OS_TRUST" "$CX_TRUST" "$APP_TRUST"; do
   [ -f "$f" ] || { echo "missing $f (tooling/k273/ipsw-members.py, decrypt-aea.py, make-systemos.sh)" >&2; exit 1; }
 done
-# The OS image as the profile pins it (UniXNU macos-27.3-26C5035r [root] os_image_sha256).
-OS_SHA=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$OS.json")
-[ "$OS_SHA" = 40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70 ] || { echo "$OS: sha256 $OS_SHA is not the profile's" >&2; exit 1; }
+python3 - "$D/tooling/repro" "$P" "$OS" "$OS_TRUST" "$CX_TRUST" "$APP_TRUST" <<'PY'
+import importlib, sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+fetch = importlib.import_module('fetch-ipsw')
+pins = fetch.load_pins(sys.argv[2])
+window = pins['root']['os_window']
+fetch.check_file(Path(sys.argv[3]), window['size'], window['sha256'], 'OS window')
+members = {member['component']: member for member in pins['members']}
+for key, path in zip(('StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache'), sys.argv[4:]):
+    member = members[key]
+    fetch.check_file(Path(path), member['size'], member['sha256'], key)
+PY
 mkdir -p "$O/manifest"
 # An image assembled from the same windows (the manifest's layout names their sha256s) is kept: a later run only redoes the rest.
 if [ -f "$O/root.img.sha256" ] && [ -f "$O/manifest/layout.json" ] && [ "$O/root.img.sha256" -nt "$SYS" ] && [ "$O/root.img.sha256" -nt "$OS" ] \
@@ -64,22 +76,23 @@ EOF
 ROOT_SHA=$(shasum -a 256 "$O/root.img" | cut -d' ' -f1)
 echo "$ROOT_SHA" > "$O/root.img.sha256"
 fi
-python3 tooling/k273/make-trust.py "$TRUST" "$M/141-22233-021.dmg.aea.trustcache" \
-  "$M/141-22145-021.dmg.aea.trustcache" "$M/141-22106-021.dmg.trustcache" "$O/kernel.macho.trustcache"
+python3 tooling/k273/make-trust.py "$TRUST" "$OS_TRUST" "$CX_TRUST" "$APP_TRUST" "$O/kernel.macho.trustcache"
 if [ ! "$SEED" -ef "$O/scratch-data.img" ]; then cp "$SEED" "$O/scratch-data.img"; fi
-python3 - "$O" "$IMAGE_BYTES" "$ROOT_SHA" <<'EOF'
+python3 - "$O" "$IMAGE_BYTES" "$ROOT_SHA" "$P" <<'EOF'
 import hashlib, json, sys
 from pathlib import Path
 o, size, sha = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 layout = json.loads((o / 'manifest/layout.json').read_text())
 sysos = json.loads((o / 'systemos.img.json').read_text())
+pins = json.loads(Path(sys.argv[4]).read_text())
 # linux_data on this unit's LUN 0 (4096-byte LBAs): tooling/persist/common.py DATA_FIRST, its size from the GPT (test-persist.py: sda36
 # 574316544+422100952 512-byte sectors).
 first, blocks = 71789568, 422100952 // 8
 need = (size + 4095) // 4096
 assert need <= blocks
 record = {
-    'os_volume_uuid': '84581E99-85BE-4957-AC53-2947E887B3E4', 'systemos_volume_uuid': sysos['volume_uuid'],
+    'os_build': pins['ipsw']['build'],
+    'os_volume_uuid': pins['root']['os_window']['volume_uuid'], 'systemos_volume_uuid': sysos['volume_uuid'],
     'image_bytes': size, 'image_sha256': sha, 'manifest_sha256': hashlib.sha256((o / 'manifest/manifest.bin').read_bytes()).hexdigest(),
     'windows': [{k: w[k] for k in ('name', 'offset', 'size', 'sha256')} for w in layout['windows']],
     'write': {'partition': 'linux_data', 'lun': 0, 'lba_bytes': 4096, 'partition_first_lba': first, 'partition_blocks': blocks,

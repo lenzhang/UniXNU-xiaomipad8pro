@@ -21,7 +21,7 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 SHIMS=$D/tooling/k273/systemos-shims
 for f in fsck mount; do [ -f "$SHIMS/sbin/$f" ] || { echo "missing SystemOS shim $f" >&2; exit 1; }; done
 [ -e "$OUT" ] && { echo "$OUT exists" >&2; exit 1; }
-WORK=$(mktemp -d /tmp/k273-systemos.XXXXXX)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/k273-systemos.XXXXXX")
 DISKS=()
 cleanup() {
   for m in "$WORK"/mnt "$WORK"/os "$WORK"/cx "$WORK"/app; do

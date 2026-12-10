@@ -22,14 +22,16 @@
 #             K273_ROOT_PART (default linux_data: a second unit's first root write keeps Ubuntu's root) and PIANO_* as documented there
 # Environment: SUDO (default sudo; e.g. 'sudo -A' with SUDO_ASKPASS; make-systemos.sh itself calls sudo: run in a Terminal where sudo
 # can ask), REMOVE_AEA=1 (delete the AEA archives once decrypted), QUICK=1 (--check: the root image's structure only).
+# K273_PINS selects a different pinned 27.3 build. Use a separate K273_INPUTS directory for each build's KC and root outputs.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
 MODE=run
 case ${1:-} in --dry-run) MODE=dry; shift ;; --check) MODE=check; shift ;; esac
 if [ "$#" -eq 0 ]; then set -- host inputs systemos root kernel fd image; fi
 I=${K273_INPUTS:-$D/out/inputs/k273}
-M=$I/26C5035r
+P=${K273_PINS:-$D/tooling/repro/pins.json}
 R=$I/root
+. "$D/tooling/k273/root-inputs.sh"
 export K27_BUILD_ROOT=${K27_BUILD_ROOT:-$D/out/kernel-build}
 export K273_KC=${K273_KC:-$I/kc/kc273-mac17j.bin}
 export K27_KC=${K27_KC:-$D/out/inputs/k27/kc27.bin}
@@ -59,11 +61,11 @@ for s; do
       ;;
     inputs)
       say "inputs: the pinned IPSW members from Apple's CDN"
-      input_args=(--inputs "$I")
+      input_args=(--inputs "$I" --pins "$P")
       if [ "${REMOVE_AEA:-0}" = 1 ]; then input_args+=(--remove-aea); fi
       case $MODE in
         dry) "${PY[@]}" tooling/repro/fetch-ipsw.py --dry-run "${input_args[@]}" ;;
-        check) "${PY[@]}" tooling/repro/fetch-ipsw.py --check --inputs "$I"; "${PY[@]}" tooling/repro/boot-dtb.py --check ;;
+        check) "${PY[@]}" tooling/repro/fetch-ipsw.py --check --inputs "$I" --pins "$P"; "${PY[@]}" tooling/repro/boot-dtb.py --check ;;
         run) "${PY[@]}" tooling/repro/fetch-ipsw.py "${input_args[@]}"
              if [ -f out/inputs/piano-boot.dtb ] && "${PY[@]}" tooling/repro/boot-dtb.py --check > /dev/null; then echo "ok    out/inputs/piano-boot.dtb"
              else MI=$(maint_img) || die "no maintenance image: set PIANO_V110 (the unpacked Ubuntu v1.1.0 release) or MAINT_IMG"
@@ -72,20 +74,21 @@ for s; do
       ;;
     systemos)
       say "systemos: the SystemOS window, then its file-level manifest against the pin"
+      k273_root_inputs
       if [ "$MODE" = check ]; then
         [ -f "$R/systemos.img" ] && [ -f "$R/systemos.img.json" ] || die "no $R/systemos.img(.json)"
-        echo "the manifest check needs root: ${SUDO_CMD[*]} ${PY[*]} tooling/repro/volume-manifest.py --image $R/systemos.img --compare tooling/repro/pins.json"
-        "${SUDO_CMD[@]}" "${PY[@]}" tooling/repro/volume-manifest.py --image "$R/systemos.img" --compare tooling/repro/pins.json
+        echo "the manifest check needs root: ${SUDO_CMD[*]} ${PY[*]} tooling/repro/volume-manifest.py --image $R/systemos.img --compare $P"
+        "${SUDO_CMD[@]}" "${PY[@]}" tooling/repro/volume-manifest.py --image "$R/systemos.img" --compare "$P"
       else
         if [ -f "$R/systemos.img" ] && [ -f "$R/systemos.img.json" ]; then echo "kept: $R/systemos.img (remove it and its .json to rebuild)"
         else run mkdir -p "$R"
-             run bash tooling/k273/make-systemos.sh "$M/141-22233-021.dmg" "$M/141-22145-021.dmg" "$M/141-22106-021.dmg" "$R/systemos.img"; fi
-        run "${SUDO_CMD[@]}" "${PY[@]}" tooling/repro/volume-manifest.py --image "$R/systemos.img" --json "$R/systemos.manifest.json" --compare tooling/repro/pins.json
+             run bash tooling/k273/make-systemos.sh "$OS" "$CX" "$APP" "$R/systemos.img" "$SYSTEMOS_SIZE_MIB"; fi
+        run "${SUDO_CMD[@]}" "${PY[@]}" tooling/repro/volume-manifest.py --image "$R/systemos.img" --json "$R/systemos.manifest.json" --compare "$P"
       fi
       ;;
     root)
       say "root: the root image (OS + SystemOS windows), trust bundle and seed"
-      root_args=("$R")
+      root_args=("$R" --pins "$P")
       if [ "$MODE" = check ] && [ "${QUICK:-0}" = 1 ]; then root_args+=(--quick); fi
       if [ -f "$R/systemos.manifest.json" ]; then root_args+=(--manifest-json "$R/systemos.manifest.json"); fi
       if [ "$MODE" = check ]; then "${PY[@]}" tooling/repro/verify-root.py "${root_args[@]}"

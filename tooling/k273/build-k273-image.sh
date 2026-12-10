@@ -62,8 +62,19 @@ case ${K273_ROOT:-k273} in
     for f in root.json scratch-data.img kernel.macho.trustcache; do
       [ -f "$R/$f" ] || { echo "no $R/$f: tooling/k273/make-root-image.sh (the root image, its seed and trust cache)" >&2; exit 1; }
     done
-    export PIANO_ROOT_VOLUME_UUID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["os_volume_uuid"])' "$R/root.json")
-    export PIANO_SYSTEMOS_UUID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["systemos_volume_uuid"])' "$R/root.json")
+    uuids=$(python3 - "$R/root.json" "${K273_PINS:-}" <<'PY'
+import json, sys
+
+root = json.load(open(sys.argv[1]))
+if sys.argv[2]:
+    pins = json.load(open(sys.argv[2]))
+    if (root.get('os_build'), root['os_volume_uuid']) != (pins['ipsw']['build'], pins['root']['os_window']['volume_uuid']):
+        sys.exit(f'{sys.argv[1]}: root does not match the selected 27.3 pins')
+print(root['os_volume_uuid'], root['systemos_volume_uuid'])
+PY
+)
+    read -r PIANO_ROOT_VOLUME_UUID PIANO_SYSTEMOS_UUID <<< "$uuids"
+    export PIANO_ROOT_VOLUME_UUID PIANO_SYSTEMOS_UUID
     export PIANO_BASE_SEED=$R/scratch-data.img PIANO_BASE_TRUST=$R/kernel.macho.trustcache
     case ${K273_ROOT_PART:=linux_data} in
       linux_data|linux_rootfs) ;;

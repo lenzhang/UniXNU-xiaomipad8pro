@@ -2,7 +2,7 @@
 """Host tests of tooling/repro (no network, no tablet, no sudo; nothing from Apple needed):
 
   - pins.json is complete and agrees with the constants the build tools carry (ipsw-members.py's URL and components,
-    decompress-kernelcache.py's PIN, make-root-image.sh's OS sha256, maint-session.py's maintenance image, make-systemos.sh's size);
+    decompress-kernelcache.py's PIN, maint-session.py's maintenance image, make-systemos.sh's size);
   - the pinned root layout and the reference manifest recompute to the recorded manifest sha256;
   - fetch-ipsw.py: --dry-run opens no socket; --check passes on matching files, fails closed on a changed byte, reports missing files;
     a real run stops before any download when the CDN's size or sha256 differ from the pins;
@@ -97,7 +97,6 @@ class Pins(unittest.TestCase):
         self.assertEqual(sorted(re.findall(r"'([^']+)'", default)), sorted(m['component'] for m in PINS['members']))
         self.assertIn(f"PIN = '{PINS['kernelcache']['sha256']}'", (D / 'tooling/k273/decompress-kernelcache.py').read_text())
         os_sha = PINS['root']['os_window']['sha256']
-        self.assertIn(f'[ "$OS_SHA" = {os_sha} ]', (D / 'tooling/k273/make-root-image.sh').read_text())
         self.assertEqual(os_sha, next(m for m in PINS['members'] if m['component'] == 'OS')['decrypted']['sha256'])
         self.assertIn(f"MAINT_IMAGE_SHA256 = '{PINS['maintenance_image']['sha256']}'",
                       (D / 'tooling/persist/maint-session.py').read_text())
@@ -405,9 +404,31 @@ class Scripts(unittest.TestCase):
             self.assertEqual(list(root.iterdir()), [manifest])
         commands = [shlex.split(line[len('would run: '):]) for line in got.stdout.splitlines()
                     if line.startswith('would run: ')]
-        self.assertIn(['python3', '-I', 'tooling/repro/verify-root.py', str(root), '--manifest-json', str(manifest)], commands)
+        self.assertIn(['python3', '-I', 'tooling/repro/verify-root.py', str(root), '--pins', str(R / 'pins.json'),
+                       '--manifest-json', str(manifest)], commands)
         self.assertTrue(any(cmd[:4] == ['sudo', '-A', 'python3', '-I'] for cmd in commands))
         self.assertNotIn('AEA archives removed after decryption', got.stdout)
+
+    def test_entry_selects_the_alternate_builds_root_inputs(self):
+        with tempfile.TemporaryDirectory() as t:
+            inputs = Path(t) / 'input files'
+            pins = json.loads(json.dumps(PINS))
+            pins['ipsw']['build'] = '26CTEST'
+            pins['root']['systemos']['size'] = 7168 << 20
+            pins['root']['os_window']['from'] = 'alternate-os.dmg'
+            next(m for m in pins['members'] if m['component'] == 'OS')['decrypted']['file'] = 'alternate-os.dmg'
+            pins_path = Path(t) / 'alternate pins.json'
+            pins_path.write_text(json.dumps(pins))
+            env = dict(os.environ, K273_INPUTS=str(inputs), K273_PINS=str(pins_path))
+            got = subprocess.run(['bash', str(R / 'fetch-and-build.sh'), '--dry-run', 'inputs', 'systemos', 'root'],
+                                 capture_output=True, text=True, env=env, timeout=30, check=True)
+            self.assertFalse(inputs.exists())
+        commands = [shlex.split(line[len('would run: '):]) for line in got.stdout.splitlines()
+                    if line.startswith('would run: ')]
+        systemos = next(cmd for cmd in commands if 'tooling/k273/make-systemos.sh' in cmd)
+        self.assertEqual(systemos[2], str(inputs / '26CTEST/alternate-os.dmg'))
+        self.assertEqual(systemos[-1], '7168')
+        self.assertTrue(any(cmd[-2:] == ['--compare', str(pins_path)] for cmd in commands))
 
     def test_fetch_pins_refuses_conflicting_modes(self):
         for option in ('--verify', '--outdated'):
