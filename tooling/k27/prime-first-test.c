@@ -69,9 +69,9 @@ static int piano_prime_cpu = 7;
 static uint64_t piano_prime_idle_picks;
 static bool piano_oryon_topology = true;
 
-static uint32_t ml_get_cpu_number_type(int type, bool physical, bool online_only)
+static uint32_t ml_get_cpu_number_type(int type, bool logical, bool available)
 {
-	assert(type == CLUSTER_TYPE_P && physical && !online_only);
+	assert(type == CLUSTER_TYPE_P && logical && !available);
 	return sizeof(processors) / sizeof(processors[0]);
 }
 
