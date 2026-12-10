@@ -6,17 +6,17 @@
 // calculator_add(2, 3) = 5 is the call the kernel trace and the counters are read against.
 // Usage: piano-fastrpc-hello [library-name]     (default libcalculator.so)
 #include <remote.h>
-#include <rpcmem.h>
 #include <AEEStdErr.h>
+#include <IOKit/IOKitLib.h>
+#include <cdsprpc_darwin.h>
 #include <stdio.h>
-#include <string.h>
+#include <stdlib.h>
 
 static int aeeCode(int rc, char *out, size_t bytes) {
     return snprintf(out, bytes, "%d (0x%x)", rc, (unsigned)rc) > 0;
 }
 
-int main(int argc, char **argv) {
-    const char *lib = argc > 1 ? argv[1] : "libcalculator.so";
+static int calculator(const char *lib) {
     remote_handle h = INVALID_HANDLE;
     int rc = remote_handle_open(lib, &h);
     if (rc == AEE_ECONNREFUSED) {
@@ -57,6 +57,26 @@ int main(int argc, char **argv) {
         fprintf(stderr, "piano-fastrpc-hello: the round trip answered %d, expected 5\n", c);
         return 1;
     }
-    printf("piano-fastrpc-hello: the round trip is green\n");
     return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *lib = argc > 1 ? argv[1] : "libcalculator.so";
+    PfTransport *transport = pf_darwin_open();
+    if (!transport) {
+        fprintf(stderr, "piano-fastrpc-hello: the PianoFastrpc driver is absent (no CDSP user client)\n");
+        return 2;
+    }
+    pf_transport_override = transport;
+    const int rc = calculator(lib);
+    pf_transport_override = NULL;
+    const kern_return_t closed = IOServiceClose((io_connect_t)transport->ctx);
+    free(transport);
+    if (closed != KERN_SUCCESS) {
+        fprintf(stderr, "piano-fastrpc-hello: IOServiceClose failed: 0x%x\n", (unsigned)closed);
+        return rc ? rc : 1;
+    }
+    printf("IOServiceClose succeeded\n");
+    if (rc == 0) printf("piano-fastrpc-hello: the round trip is green\n");
+    return rc;
 }

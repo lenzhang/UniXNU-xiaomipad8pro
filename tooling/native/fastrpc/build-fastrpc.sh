@@ -25,7 +25,7 @@ echo "== piano-fastrpc-hello"
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -O2 \
     -I "$F/include" \
     -o "$O/piano-fastrpc-hello" "$D/tooling/native/piano-fastrpc-hello/piano-fastrpc-hello.c" \
-    -L "$O" -lcdsprpc -rpath @loader_path
+    -L "$O" -lcdsprpc -rpath @loader_path -framework IOKit
 
 echo "== host tests"
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -O2 -I "$F/include" -c "$F/src/remote_darwin.c" -o "$O/remote_darwin.o"

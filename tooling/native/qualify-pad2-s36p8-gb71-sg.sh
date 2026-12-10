@@ -538,11 +538,13 @@ probe_cdsp() {
     # Opening the module also wakes a FastRPC worker parked on a missing shell.
     for attempt in {1..6}; do
         if /usr/bin/sudo -H -u "#$AQUA_UID" "$tool" calculator > "$evidence/probe-$attempt.log" 2>&1 &&
-           grep -Fxq 'calculator_add(2, 3) = 5' "$evidence/probe-$attempt.log"; then
+           grep -Fxq 'calculator_add(2, 3) = 5' "$evidence/probe-$attempt.log" &&
+           grep -Fxq 'IOServiceClose succeeded' "$evidence/probe-$attempt.log"; then
             cp "$evidence/probe-$attempt.log" "$evidence/probe.log"
             # A second process opens and invokes after the first process has closed its client.
             if ! /usr/bin/sudo -H -u "#$AQUA_UID" "$tool" calculator > "$evidence/probe-reopen.log" 2>&1 ||
-               ! grep -Fxq 'calculator_add(2, 3) = 5' "$evidence/probe-reopen.log"; then
+               ! grep -Fxq 'calculator_add(2, 3) = 5' "$evidence/probe-reopen.log" ||
+               ! grep -Fxq 'IOServiceClose succeeded' "$evidence/probe-reopen.log"; then
                 cat "$evidence/probe.log" "$evidence/probe-reopen.log"
                 fail 'CDSP calculator did not return 5 after reopening FastRPC.'
             fi
