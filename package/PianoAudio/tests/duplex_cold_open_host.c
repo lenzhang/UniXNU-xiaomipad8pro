@@ -109,7 +109,7 @@ static void cold_sleep(void *ctx, uint32_t us)
     cold.blocked_us = w.now_us - cold.blocked_at;
 }
 
-static const Fs19xxBus cold_bus = {0, cold_transfer, cold_sleep};
+static const Fs19xxBus cold_bus = {0, cold_transfer, cold_sleep, 0, 0};
 
 static void cold_config(AudioLiveConfig *c)
 {
@@ -241,7 +241,7 @@ static void ab_sleep(void *ctx, uint32_t us)
     cold_advance(us);
 }
 
-static const Fs19xxBus ab_bus = {0, ab_transfer, ab_sleep};
+static const Fs19xxBus ab_bus = {0, ab_transfer, ab_sleep, 0, 0};
 
 static void ab_config(AudioLiveConfig *c)
 {

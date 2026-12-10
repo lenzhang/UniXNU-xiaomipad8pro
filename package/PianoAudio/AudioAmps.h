@@ -73,7 +73,8 @@ unsigned audio_amps_probe(AudioAmps *g);
  * AudioAmpsOk when all four are configured; otherwise all four are held in reset again and the first error is returned. */
 int audio_amps_configure(AudioAmps *g, const uint8_t *preset, uint32_t size, int any);
 /* The status of the amplifiers that answered (into g->status; the first reading after an unmute also into g->first). Returns the
- * slots whose reads failed. */
+ * slots whose reads failed. The first read after audio_amps_configure is the read-back (Fs19xx.h fs19xx_read_status): an amplifier
+ * that stays silent is brought up again on its reset line (the bus's reset_line: the owner's GPIO) and read once more. */
 unsigned audio_amps_read(AudioAmps *g);
 /* Private snapshot, one transaction per call (pins returned each time). 0: more,
  * 1: complete and published, -1: read failure (an amplifier not present; failed names it),

@@ -325,7 +325,7 @@ static int transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t out
     return -1;
 }
 static void sleep_us(void *ctx, uint32_t us) {(void)ctx; w.now_us += us;}
-static const Fs19xxBus bus = {0, transfer, sleep_us};
+static const Fs19xxBus bus = {0, transfer, sleep_us, 0, 0};   // no reset line, no note: a read-back that stays silent fails closed
 static int reset_line(void *owner, unsigned slot, int release)
 {
     (void)owner;

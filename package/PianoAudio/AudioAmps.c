@@ -100,10 +100,10 @@ const char *audio_amps_error(int error)
 unsigned audio_amps_probe(AudioAmps *g)
 {
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) reset_line(g, s, 0);
-    sleep_ms(g, 10);
+    sleep_ms(g, FS19XX_RESET_HOLD_US / 1000u);
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) reset_line(g, s, 1);
     g->released = 1;
-    sleep_ms(g, 5);
+    sleep_ms(g, FS19XX_RESET_SETTLE_US / 1000u);
     g->present = g->configured = g->started = 0;
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
         fs19xx_init_amp(&g->amp[s], g->io.bus, kAddress[s]);

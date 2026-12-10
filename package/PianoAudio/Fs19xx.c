@@ -79,18 +79,91 @@ static int poll_register(Fs19xx *a, uint8_t reg, uint16_t *value)
     return r;
 }
 
+/* ---- the owner's note line. Every retry taken is one line through Fs19xxBus note: the bus error line of the owner stops after its
+ * first few errors of a boot, so without this a retry that is answered on the next try (pad2's 11:17 shape, after a boot's earlier
+ * errors) leaves no trace. A step (a configure, or each of the read-back's readings) passes its first RETRY_NOTES lines, then one
+ * closing line: a bus that fails every transfer cannot flood the log. The read-back's own worst case is 18 lines per reading, under
+ * the cap. */
+#define RETRY_NOTES 32u
+
+/* What a retried transfer belongs to, in the note line. */
+enum {StepPreset = 0, StepReadBack, StepAgain, StepReadBackAgain};
+static const char *const kStep[] = {"the preset", "the status read-back", "the configure again", "the second status read-back"};
+
+static void note_step(Fs19xx *a, uint8_t step) {a->step = step; a->notes = 0;}
+
+/* Text into a fixed line, as fs19xx_status_names builds its names (the core has no libc): a string, then an unsigned in decimal, or
+ * in hexadecimal with its 0x and at least two digits. The line is terminated and never longer than its buffer. */
+struct Text {char *line; unsigned size, n;};
+
+static void put_text(struct Text *t, const char *s)
+{
+    for (; *s; ++s) if (t->n + 1 < t->size) t->line[t->n++] = *s;
+    t->line[t->n] = 0;
+}
+
+static void put_unsigned(struct Text *t, uint32_t v, unsigned base, unsigned width)
+{
+    if (base == 16) put_text(t, "0x");
+    char digits[10];
+    unsigned k = 0;
+    do {const unsigned d = v % base; digits[k++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v /= base;} while (v);
+    for (; k < width && k < sizeof digits; ++k) digits[k] = '0';
+    char one[2] = {0, 0};
+    while (k) {one[0] = digits[--k]; put_text(t, one);}
+}
+
+/* A line of the note buffer: under NOTE_LINE bytes with its terminator, so under Fs19xxBus note's 200. */
+#define NOTE_LINE 160u
+#define put_decimal(t, v) put_unsigned((t), (v), 10u, 1u)
+#define put_hex(t, v) put_unsigned((t), (v), 16u, 2u)
+
+/* A transfer that got no acknowledge and is taken again: the address, the register, the try (of BUS_RETRIES) and the step. */
+static void note_retry(Fs19xx *a, uint8_t reg, int write, unsigned retry)
+{
+    if (!a->bus->note || a->notes > RETRY_NOTES) return;
+    char line[NOTE_LINE];
+    struct Text t = {line, NOTE_LINE, 0};
+    if (a->notes == RETRY_NOTES) {
+        a->notes++;
+        put_text(&t, "retry: "); put_hex(&t, a->address);
+        put_text(&t, ": "); put_decimal(&t, RETRY_NOTES); put_text(&t, " retries of this step logged: no more until the next step");
+    } else {
+        a->notes++;
+        put_text(&t, "retry: "); put_hex(&t, a->address);
+        put_text(&t, write ? " write" : " read"); put_text(&t, " of register "); put_hex(&t, reg);
+        put_text(&t, " unanswered: taken again in "); put_decimal(&t, BUS_RETRY_US / 1000u);
+        put_text(&t, " ms (try "); put_decimal(&t, retry); put_text(&t, " of "); put_decimal(&t, BUS_RETRIES);
+        put_text(&t, ", "); put_text(&t, kStep[a->step]); put_text(&t, ")");
+    }
+    a->bus->note(a->bus->context, line);
+}
+
+/* The read-back's budget spent: the second attempt that follows. */
+static void note_spent(Fs19xx *a)
+{
+    if (!a->bus->note) return;
+    char line[NOTE_LINE];
+    struct Text t = {line, NOTE_LINE, 0};
+    put_text(&t, "retry: "); put_hex(&t, a->address);
+    put_text(&t, ": the status read-back spent its budget: reset line "); put_decimal(&t, FS19XX_RESET_HOLD_US / 1000u);
+    put_text(&t, " ms, probe, configure again");
+    a->bus->note(a->bus->context, line);
+}
+
 /* A read or a write of the preset (the boot path only: the live path keeps its own handling): its first try, then while it fails at
  * most BUS_RETRIES more, BUS_RETRY_US apart. Every try is one transfer of the owner's bus (which checks the lines and frees a held
  * one before each) and is counted like any other: reads or writes, and bus_errors for a failed one. The one exit with a result is the
  * transfer's own: 0 when it was answered, or its error once the budget is spent, which the caller takes exactly as it took a single
  * failure before (Fs19xxErrBus: the configure stops and the amplifier is shut down). An amplifier that stays silent is not rescued.
- * A retried write sends the same bytes: the value is computed once, before the first try. */
+ * A retried write sends the same bytes: the value is computed once, before the first try. Each retry is one note line. */
 static int retried_read(Fs19xx *a, uint8_t reg, uint16_t *value)
 {
     int r;
     for (unsigned retry = 0; ; ++retry) {
         r = fs19xx_read(a, reg, value);
         if (!r || retry == BUS_RETRIES) return r;
+        note_retry(a, reg, 0, retry + 1);
         sleep_us(a, BUS_RETRY_US);
     }
 }
@@ -101,6 +174,7 @@ static int retried_write(Fs19xx *a, uint8_t reg, uint16_t value)
     for (unsigned retry = 0; ; ++retry) {
         r = fs19xx_write(a, reg, value);
         if (!r || retry == BUS_RETRIES) return r;
+        note_retry(a, reg, 1, retry + 1);
         sleep_us(a, BUS_RETRY_US);
     }
 }
@@ -317,6 +391,7 @@ int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p)
 {
     if (a->state != Fs19xxIdentified && a->state != Fs19xxReady) return Fs19xxErrState;
     if (!p || (p->common_count && !p->common) || (p->scene_count && !p->scenes)) return Fs19xxErrArg;
+    note_step(a, StepPreset);
     a->unchecked = 0;
     const int r = write_preset(a, p, soft_reset(a));
     if (r) return r;
@@ -328,7 +403,9 @@ int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p)
 int fs19xx_start_prepare(Fs19xx *a)
 {
     if (a->state != Fs19xxReady) return Fs19xxErrState;
-    a->unchecked = 0;   /* the owner starts the amplifier: the read-back after its configure is over */
+    /* Configured and not read back: never powered up. The read-back is what shows an amplifier down with its configuration; a caller
+     * that starts without it loses this bring-up's amplifier (Failed, as a failed start leaves it), still as its configure left it. */
+    if (a->unchecked) {a->unchecked = 0; a->state = Fs19xxFailed; return a->last_error = Fs19xxErrState;}
     uint16_t i2s;
     int r = fs19xx_read(a, FS19XX_REG_I2SCTRL, &i2s);
     if (!r) r = fs19xx_write(a, FS19XX_REG_I2SCTRL, (uint16_t)((i2s & ~(FS19XX_I2SCTRL_SR_MASK | FS19XX_I2SCTRL_DOE)) |
@@ -410,17 +487,25 @@ static int status_field(Fs19xx *a, Fs19xxStatus *s, unsigned field, int retried)
 
 int fs19xx_read_status_field(Fs19xx *a, Fs19xxStatus *s, unsigned field) {return status_field(a, s, field, 0);}
 
-/* The read-back's budget spent: the amplifier is reset again, probed and configured once more. The reset is the amplifier's own request
- * (soft_reset, the reference's: not acknowledged, 15 ms, CHIPINI), since the reset lines are the owner's; then DEVID and REVID are polled
- * as they are after the reset line, and the block is written again without another reset. Its errors are a first configure's: a reset that
- * never completes, an amplifier that does not answer (Absent), a write that stays unanswered (shut down). */
+/* The read-back's budget spent: the amplifier is brought up again, as the group's probe brings the four up after their reset lines
+ * (AudioAmps.c audio_amps_probe, the reference's order): its reset line asserted FS19XX_RESET_HOLD_US, released, then
+ * FS19XX_RESET_SETTLE_US before the first access; probed (DEVID and REVID polled); configured once more with the block it wrote (the
+ * core's whole configure, its own soft reset included). The line is what recovers an amplifier whose I2C interface is gone: a soft
+ * reset is a request over that same interface and cannot stand in for it. Its errors are a first configure's: a reset that never
+ * completes, an amplifier that does not answer (Absent), a write that stays unanswered (shut down); with no line to drive, or one
+ * that cannot be driven, nothing is tried and the amplifier stays as it was. */
 static int configure_again(Fs19xx *a)
 {
-    const int reset = soft_reset(a);
-    if (reset) return write_preset(a, &a->preset, reset);
+    note_step(a, StepAgain);
+    if (!a->bus->reset_line) return a->last_error = Fs19xxErrState;
+    const int held = a->bus->reset_line(a->bus->context, a->address, 0);
+    sleep_us(a, FS19XX_RESET_HOLD_US);
+    const int released = a->bus->reset_line(a->bus->context, a->address, 1);
+    sleep_us(a, FS19XX_RESET_SETTLE_US);
+    if (held || released) return a->last_error = Fs19xxErrBus;
     const int probe = fs19xx_probe(a);
     if (probe) return probe;
-    return write_preset(a, &a->preset, Fs19xxOk);
+    return write_preset(a, &a->preset, soft_reset(a));
 }
 
 /* The read-back after a configure: level 5 reads the six registers of each amplifier once all four are configured, to see that each is
@@ -428,22 +513,29 @@ static int configure_again(Fs19xx *a)
  * and powered down, did not answer status reads; "level 5 FAILED: a status read failed", all four held in reset, no speakers that boot;
  * a later boot of the same image passed, 13:05). So the first status read after fs19xx_configure takes each register again within the preset's
  * budget (the first try, then at most BUS_RETRIES more, BUS_RETRY_US apart, every try counted), and a budget spent is not the verdict at
- * once: the amplifier is reset again, probed and configured once more (configure_again: the second and last configure attempt), then read
- * again the same way. Still not answering, the amplifier is Failed, nothing can start it, and level 5 holds all four in reset as before.
- * Any other status read (the level-6 poll, the live path, a read after a start) is one transfer per register, as it was. */
+ * once: the amplifier comes up again on its reset line, is probed and configured once more (configure_again: the second and last
+ * configure attempt), then the six registers are read again the same way. Still not answering, the amplifier is Failed, nothing can
+ * start it, and level 5 holds all four in reset as before. Any other status read (the level-6 poll, the live path, a read after a
+ * start) is one transfer per register, as it was. The window (unchecked) closes with this read whatever it found: no third attempt. */
 int fs19xx_read_status(Fs19xx *a, Fs19xxStatus *s)
 {
     int r = 0;
     if (!a->unchecked) {
         for (unsigned field = 0; field < FS19XX_STATUS_FIELDS; ++field) r |= status_field(a, s, field, 0);
     } else {
-        a->unchecked = 0;
+        note_step(a, StepReadBack);
         for (unsigned field = 0; field < FS19XX_STATUS_FIELDS; ++field) r |= status_field(a, s, field, 1);
         if (r) {
+            note_spent(a);
             r = configure_again(a);
-            if (!r) for (unsigned field = 0; field < FS19XX_STATUS_FIELDS; ++field) r |= status_field(a, s, field, 1);
+            if (!r) {
+                note_step(a, StepReadBackAgain);
+                for (unsigned field = 0; field < FS19XX_STATUS_FIELDS; ++field) r |= status_field(a, s, field, 1);
+            }
             if (r && a->state == Fs19xxReady) a->state = Fs19xxFailed;   /* configured, but not seen down: nothing starts it */
         }
+        a->unchecked = 0;
+        note_step(a, StepPreset);
     }
     s->ok = !r;
     return r ? Fs19xxErrBus : Fs19xxOk;

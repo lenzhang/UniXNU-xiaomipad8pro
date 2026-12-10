@@ -220,7 +220,21 @@ int busSwap(void *)
   return 1;
 }
 
-const Fs19xxBus kBus = {nullptr, busTransfer, busSleep};
+// One amplifier's reset line by its bus address: the read-back's second attempt (Fs19xx.c configure_again) brings back an amplifier
+// whose status reads stayed silent, with the drive the group's probe uses (ampReset). An address that is not one of the four: an
+// error, nothing driven.
+int busResetLine(void *, uint8_t address, int release)
+{
+  for (unsigned slot = 0; slot < kAmpCount; ++slot)
+    if (kAmps[slot].address == address) return ampReset(nullptr, slot, release);
+  return -1;
+}
+
+// One line per retry of the boot path (Fs19xx.c's bounded retry: the address, the register and the try), and one when the read-back
+// spends its budget. Not behind the bus error line's limit of eight: a boot with earlier errors still shows each retry.
+void busNote(void *, const char *line) { piano_audio_log("%s", line); }
+
+const Fs19xxBus kBus = {nullptr, busTransfer, busSleep, busResetLine, busNote};
 
 bool busSetup()
 {
