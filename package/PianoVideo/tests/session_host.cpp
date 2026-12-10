@@ -389,6 +389,32 @@ static void hevcProtocolTests() {
     for(const auto &v:p.subscriptions)for(unsigned i=1;i<v.size();++i)CHECK(v[i]!=0x03000120 && v[i]!=0x03000128);
     CHECK(tx.shutdown()==0 && tx.r.stopRaw && tx.r.stopInput && tx.r.closed);
   }
+  // The two 4K HEVC shapes from pad2. Iris reports profile 2 for both.
+  // Replay the first input PSC before output setup, including its bit-depth
+  // word and firmware minimum. Main must still allocate and export NV12.
+  for (uint32_t depth : {8u, 10u}) {
+    Peer iris;
+    Layout fourK;
+    CHECK(fourK.initHevc(3840, 2176, depth));
+    SelfTest<Peer> replay(iris, fourK);
+    replay.streaming = true;
+    replay.activeWidth = 3840;
+    replay.activeHeight = 2160;
+    replay.expectedDepth = depth;
+    replay.expectedProfile = depth == 8 ? 0 : 2;
+    replay.expectedLevel = 7;
+    replay.r.stage = FirstPsc;
+    replay.deadline = UINT64_MAX;
+    iris.reply({Peer::packet(Settings,0,1,0), Peer::packet(0x03000103,0,1,10,{0x0f000870}),
+      Peer::packet(0x03000105,0,1,3,{0,0}), Peer::packet(0x0300010f,0,1,10,{depth << 16 | depth}),
+      Peer::packet(0x03000124,0,1,1,{7}), Peer::packet(0x03000107,0,1,9,{2}),
+      Peer::packet(0x03000108,0,1,9,{7}), Peer::packet(0x03000155,0,1,10,{0x35020202}),
+      Peer::packet(kHevcTier,0,1,9,{0})}, replay.sessionId);
+    CHECK(replay.pump() == 0 && replay.r.psc == 1 && replay.psc.returned == 0x7ae);
+    CHECK(replay.adoptPscGeometry() && replay.rawStride() == (depth == 8 ? 3840u : 7680u));
+    replay.psc.depth = depth == 8 ? 0x000a000a : 0x00080008;
+    CHECK(!replay.pscSupported());
+  }
   // A 4K10 returned PSC may shrink coded2176 to2160 only if all capacities
   // still fit. Missing profile/tier/level/crop/minimum is never a seeded pass.
   Peer p;Layout layout;CHECK(layout.initHevc(3840,2176,10));SelfTest<Peer> tx(p,layout);

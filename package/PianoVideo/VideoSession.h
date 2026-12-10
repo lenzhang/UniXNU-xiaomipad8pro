@@ -461,8 +461,12 @@ public:
       // HEVC has no CODED_FRAMES/AVC POC subscription. Never promote seeded
       // profile/tier/level or buffer minimum to firmware-confirmed values.
       constexpr uint32_t required = (1u<<1)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<7)|(1u<<8)|(1u<<10);
+      // Iris can report its Main10 profile for validated Main input. The
+      // returned luma/chroma depth still has to match the allocated format.
+      const bool profile = psc.profile == expectedProfile ||
+        (expectedDepth == 8 && expectedProfile == 0 && psc.profile == 2);
       return (psc.returned & required) == required && pscGeometry() && psc.n && psc.n <= layout.maxN() &&
-        psc.depth == ((expectedDepth<<16)|expectedDepth) && psc.profile == expectedProfile &&
+        psc.depth == ((expectedDepth<<16)|expectedDepth) && profile &&
         psc.level == expectedLevel && psc.tier == expectedTier;
     }
     return pscGeometry() && psc.depth == 0x00080008 && psc.coded == 1 &&
