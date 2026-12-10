@@ -40,6 +40,10 @@ struct QmpUpResult {
   bool fallback = false;      // the PHY did not lock: unwound to the UTMI loan (the session may go on as plain high speed)
   bool flipped = false;
   bool gdscWasOff = false, auxWasOff = false, comAuxWasOff = false, refWasOff = false, bcrPulsed = false;
+  bool pipeVote = false, phyTouched = false, pcsRetired = false;
+  uint32_t gdscFound = 0;
+  bool usbResetOwed = false, dpResetOwed = false;
+  uint32_t usbResetFound = 0, dpResetFound = 0;
   uint32_t typec = 0, phyMode = 0, pipeMux = 0, pipeBranch = 0, extraInp = 0, qsGeneral = 0, pcsStatus1 = 0;
   unsigned stores = 0, glueStores = 0, tableWords = 0, lockUs = 0;
 };
@@ -51,11 +55,16 @@ struct QmpDownResult {
   uint32_t pipeMux = 0, extraInp = 0, qsGeneral = 0, pcsStart = 0, pcsPowerDown = 0;
 };
 
+template <class Hal> QmpDownResult qmpDown(Hal &h, QmpUpResult *up = nullptr);
+
 // The PHY's power/clock gate, re-read now (the survey's phyOn rule, from the Hal): true when the GDSC and aux/com_aux read on.
 template <class Hal> bool qmpClocked(Hal &h)
 {
   const auto gcc = [&](uint32_t off) { return h.rd(pianohw::kGcc + off); };
-  return gdscOn(gcc(pianohw::kGccUsb3PhyGdsc)) && branchOn(gcc(pianohw::kGccUsb3PhyAux)) && branchOn(gcc(pianohw::kGccUsb3PhyComAux));
+  const uint32_t ref = h.rd(pianohw::kTcsrUsb3ClkRef);
+  return gdscOn(gcc(pianohw::kGccUsb3PhyGdsc)) && branchOn(gcc(pianohw::kGccUsb3PhyAux)) &&
+         branchOn(gcc(pianohw::kGccUsb3PhyComAux)) && ref != ~0u && (ref & 1u) &&
+         !(gcc(kGccUsb3PhyPrimBcr) & kBcrReset) && !(gcc(kGccUsb3DpPhyPrimBcr) & kBcrReset);
 }
 
 // One MMIO read behind the same gate as a store (every read of the QMP sequence is gated too: a read with the clocks dropped
@@ -105,6 +114,8 @@ template <class Hal> bool qmpStore(Hal &h, uint64_t pa, uint32_t v, QmpUpResult 
   if (!h.glueClocked()) return false;
   if (phyWindow && !qmpClocked(h)) return false;
   h.wr(pa, v);
+  r.tried = true;
+  r.phyTouched |= phyWindow;
   ++r.stores;
   return true;
 }
@@ -173,48 +184,10 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
     r.why = "the core is not powered/clocked: nothing written";
     return r;
   }
-  r.tried = true;
-  // What a failed lock has to put back (the core's window is already the switch's to restore). The reads are gated like the
-  // stores: a clock that dropped between the entry check and here reads nothing.
-  uint32_t foundMux = 0, foundExtraInp = 0;
-  if (!qmpGatedRead(h, kGcc + kGccUsb3PhyPipeMux, foundMux, false) ||
-      !qmpGatedRead(h, kQscratch + kQscratchExtraInp, foundExtraInp, false)) {
-    r.why = "the clocks read off before the found-word reads";
-    return r;
-  }
   // A read-modify-write with the read behind the same gates as the store: no read, no transform, no store.
   const auto modify = [&](uint64_t pa, auto f, bool phyWindow) {
     uint32_t v = 0;
     return qmpGatedRead(h, pa, v, phyWindow) && qmpStore(h, pa, f(v), r, phyWindow);
-  };
-  // Linux's usb_power_off, the pipe back to TCXO, UTMI-as-PIPE and SS_DISABLE - the plain UTMI loan's footing. Every step is
-  // checked (each attempted even when an earlier one was refused) and the recovery is verified on the registers: only then is
-  // the UTMI fallback declared and tried cleared; an unverified unwind leaves tried set (the caller owes qmpDown and holds).
-  const auto unwind = [&]() {
-    uint32_t v = 0;
-    const bool s1 = qmpGatedRead(h, kQmp + kPcs + kPcsSwReset, v, true) &&
-                    qmpStore(h, kQmp + kPcs + kPcsSwReset, v | 1u, r, true);
-    v = 0;
-    const bool s2 = qmpGatedRead(h, kQmp + kPcs + kPcsStart, v, true) &&
-                    qmpStore(h, kQmp + kPcs + kPcsStart, v & ~(kPcsSerdesStart | kPcsStartBit), r, true);
-    v = 0;
-    const bool s3 = qmpGatedRead(h, kQmp + kPcs + kPcsPowerDown, v, true) &&
-                    qmpStore(h, kQmp + kPcs + kPcsPowerDown, v & ~kSwPwrdn, r, true);
-    const bool s4 = qmpStore(h, kGcc + kGccUsb3PhyPipeMux, (foundMux & ~3u) | kPipeMuxTcxo, r, false);
-    unsigned stores = 0, glueStores = 0;
-    const bool s5 = selectUtmiAsPipe(h, stores, glueStores);
-    r.stores += stores;
-    r.glueStores += glueStores;
-    v = 0;
-    const bool s6 = qmpGatedRead(h, kQscratch + kQscratchExtraInp, v, false) &&
-                    qmpStore(h, kQscratch + kQscratchExtraInp, foundExtraInp | kQscratchSsDisable, r, false);
-    uint32_t mux = 0, general = 0, extra = 0, start = 0;
-    const bool readBack = qmpGatedRead(h, kGcc + kGccUsb3PhyPipeMux, mux, false) &&
-                          qmpGatedRead(h, kQscratch + kQsGeneralCfg, general, false) &&
-                          qmpGatedRead(h, kQscratch + kQscratchExtraInp, extra, false) &&
-                          qmpGatedRead(h, kQmp + kPcs + kPcsStart, start, true);
-    return s1 && s2 && s3 && s4 && s5 && s6 && readBack && (mux & 3u) == kPipeMuxTcxo && utmiAsPipeBits(general) &&
-           (extra & kQscratchSsDisable) && !(start & (kPcsSerdesStart | kPcsStartBit));
   };
   // c1: the power domain, the branches, the reference clock.
   uint32_t gdsc = 0;
@@ -223,11 +196,12 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
     return r;
   }
   if (!(gdsc & kGdscPwrOn)) {
-    r.gdscWasOff = true;
+    r.gdscFound = gdsc;
     if (!qmpStore(h, kGcc + kGccUsb3PhyGdsc, (gdsc & ~(kGdscSwCollapse | kGdscWaitMask)) | kGdscWaits | kGdscRetainFf, r, false)) {
       r.why = "the clocks read off before the GDSC store";
       return r;
     }
+    r.gdscWasOff = true;
     const detail::Poll p = detail::gatedPoll(h, kGcc + kGccUsb3PhyGdsc, kGdscPwrOn, kGdscPwrOn, 10000, 100, nullptr, false);
     if (p != detail::Poll::matched) {
       r.why = p == detail::Poll::clockLost ? "the clocks read off during the GDSC wait" : "the USB3 PHY GDSC does not power on within 10 ms";
@@ -238,9 +212,9 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
     uint32_t v = 0;
     if (!qmpGatedRead(h, kGcc + off, v, false)) return false;
     if (!(v & kCbcrClkOff)) return true;
-    wasOff = true;
-    return qmpStore(h, kGcc + off, v | kCbcrClkEnable, r, false) &&
-           detail::gatedPoll(h, kGcc + off, kCbcrClkOff, 0, 10000, 100, nullptr, false) == detail::Poll::matched;
+    if (!qmpStore(h, kGcc + off, v | kCbcrClkEnable, r, false)) return false;
+    wasOff = !(v & kCbcrClkEnable);
+    return detail::gatedPoll(h, kGcc + off, kCbcrClkOff, 0, 10000, 100, nullptr, false) == detail::Poll::matched;
   };
   if (!branch(kGccUsb3PhyAux, r.auxWasOff) || !branch(kGccUsb3PhyComAux, r.comAuxWasOff)) {
     r.why = "a QMP branch clock does not come on";
@@ -252,11 +226,11 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
     return r;
   }
   if (!(ref & 1u)) {
-    r.refWasOff = true;
     if (!qmpStore(h, kTcsrUsb3ClkRef, ref | 1u, r, false)) {
       r.why = "the clocks read off before the clkref store";
       return r;
     }
+    r.refWasOff = true;
   }
   // Both block resets pulsed (assert, 20 us, deassert).
   uint32_t bcr1 = 0, bcr2 = 0;
@@ -264,8 +238,11 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
     r.why = "the clocks read off before a BCR read";
     return r;
   }
-  if (!qmpStore(h, kGcc + kGccUsb3PhyPrimBcr, bcr1 | kBcrReset, r, false) ||
-      !qmpStore(h, kGcc + kGccUsb3DpPhyPrimBcr, bcr2 | kBcrReset, r, false)) {
+  r.usbResetFound = bcr1;
+  r.dpResetFound = bcr2;
+  r.usbResetOwed = qmpStore(h, kGcc + kGccUsb3PhyPrimBcr, bcr1 | kBcrReset, r, false);
+  r.dpResetOwed = r.usbResetOwed && qmpStore(h, kGcc + kGccUsb3DpPhyPrimBcr, bcr2 | kBcrReset, r, false);
+  if (!r.dpResetOwed) {
     r.why = "the clocks read off before a BCR store";
     return r;
   }
@@ -323,7 +300,10 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
       return r;
     }
     r.why = "PCS_STATUS1.PHYSTATUS stays set: the PHY did not lock";
-    if (!unwind()) return r;   // the recovery did not verify: tried stays, the caller owes qmpDown and holds
+    const QmpDownResult down = qmpDown(h, &r);
+    r.stores += down.stores;
+    r.glueStores += down.glueStores;
+    if (!down.ok) { r.why = down.why; return r; }
     r.fallback = true;
     r.tried = false;   // verified unwound: the core reads back on the UTMI loan's footing, nothing left for qmpDown
     return r;
@@ -343,6 +323,7 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
       r.why = "the clocks read off before the pipe branch store";
       return r;
     }
+    r.pipeVote = !(pipe & kCbcrClkEnable);
   }
   unsigned stores = 0, glueStores = 0;
   if (!selectRealPipe(h, stores, glueStores)) {
@@ -373,7 +354,7 @@ template <class Hal> QmpUpResult qmpUp(Hal &h, bool flipped)
 
 // The session's end, before backToDevice (the xHCI already stopped): the PCS off, the pipe back to TCXO, UTMI-as-PIPE and
 // SS_DISABLE restored. False: the clocks read off somewhere - the caller holds the controller for its boot guard.
-template <class Hal> QmpDownResult qmpDown(Hal &h)
+template <class Hal> QmpDownResult qmpPark(Hal &h)
 {
   using namespace pianohw;
   using pianohw::kGcc;
@@ -429,6 +410,42 @@ template <class Hal> QmpDownResult qmpDown(Hal &h)
   return r;
 }
 
+template <class Hal> QmpDownResult qmpDown(Hal &h, QmpUpResult *up)
+{
+  if (!up) return qmpPark(h);
+  using namespace pianohw;
+  QmpDownResult r;
+  if (up->phyTouched && !up->pcsRetired) {
+    r = qmpPark(h);
+    if (!r.ok) return r;
+    up->pcsRetired = true;
+  }
+  const auto restore = [&](uint64_t addr, uint32_t mask, uint32_t saved, bool &owed) {
+    if (!owed) return true;
+    uint32_t word = 0;
+    if (!qmpGatedRead(h, addr, word, false) || word == ~0u) return false;
+    if ((word & mask) != (saved & mask)) {
+      if (!h.glueClocked()) return false;
+      h.wr(addr, (word & ~mask) | (saved & mask));
+      ++r.stores;
+    }
+    if (detail::gatedPoll(h, addr, mask, saved & mask, 10000, 100, nullptr, false) != detail::Poll::matched)
+      return false;
+    owed = false;
+    return true;
+  };
+  r.ok = restore(kGcc + kGccUsb3PhyPipe, kCbcrClkEnable, 0, up->pipeVote) &&
+         restore(kGcc + kGccUsb3DpPhyPrimBcr, kBcrReset, up->dpResetFound, up->dpResetOwed) &&
+         restore(kGcc + kGccUsb3PhyPrimBcr, kBcrReset, up->usbResetFound, up->usbResetOwed) &&
+         restore(kTcsrUsb3ClkRef, 1u, 0, up->refWasOff) &&
+         restore(kGcc + kGccUsb3PhyComAux, kCbcrClkEnable, 0, up->comAuxWasOff) &&
+         restore(kGcc + kGccUsb3PhyAux, kCbcrClkEnable, 0, up->auxWasOff) &&
+         restore(kGcc + kGccUsb3PhyGdsc, kGdscSwCollapse | kGdscWaitMask | kGdscRetainFf,
+                 up->gdscFound, up->gdscWasOff);
+  if (!r.ok) r.why = "a QMP clock, domain or reset vote could not be restored";
+  return r;
+}
+
 // ----------------------------------------------------------------------------------------------- the caller's safety gates
 // The xHCI (our probe or Apple's driver) starts only on a locked PHY or a verified UTMI unwind: a refused bring-up left the
 // switch's UTMI loan (a session may still abort cleanly), anything programmed-but-unconfirmed must not run a probe against a
@@ -473,6 +490,13 @@ struct QmpLoanLease {
     if (!usb3) return true;
     if (!l.releaseUsb3(flipped == 2)) return false;   // the word refuses: the claim stays ours for the next pass
     usb3 = false;
+    return true;
+  }
+  bool fallbackToUsb2(PianoUsbComboLease &l)
+  {
+    if (!usb3 || !l.fallbackToUsb2(flipped == 2)) return false;
+    usb3 = false;
+    usb2 = true;
     return true;
   }
   void releaseUsb2Host(PianoUsbComboLease &l)

@@ -162,6 +162,12 @@ inline bool planCommitsPan(const PianoUsbcPlan &plan, const PanWitness &pan, uin
          plan.orientation == orientation;
 }
 
+inline bool planDiscardsPan(const PianoUsbcPlan &plan, uint32_t generation)
+{
+  return plan.version == PIANO_USBC_PLAN_VERSION && plan.valid && plan.epoch &&
+         plan.generation == generation && !plan.pan;
+}
+
 // The UTMI host's mux values: USB3 only, DP 4 lanes (pin C/E: the SS lanes go to DP, D+/D- stay), USB3 + DP 2 lanes (C0, G5).
 inline bool hostMuxAllowed(uint8_t mux)
 {
@@ -311,6 +317,13 @@ struct RoleSwitch {
   {
     deferred = true;
     deferUntil = until;
+  }
+  void rearm(uint64_t now)
+  {
+    wantedSince = now;
+    failedThisConnection = false;
+    connectionFailures = 0;
+    deferred = false;
   }
   // When step() must run again on its own (the debounce's end, a deferred retry); 0 none.
   uint64_t deadline() const

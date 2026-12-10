@@ -84,6 +84,7 @@ struct QmpModel {
     else if (pa == kQscratch + kQsGeneralCfg) v = qsGeneral;
     else if (pa == kQscratch + kQscratchExtraInp) v = extraInp;
     else if (pa >= kQmp && pa < kQmp + kQmpBytes) {
+      CHECK(glue && phyGdsc && aux && comAux && ref && !bcrUsb3 && !bcrDp);
       const uint64_t off = pa - kQmp;
       if (off == kPcs + kPcsStatus1) {
         const bool ready = started && timeUs - startedAt >= lockAfterUs;
@@ -140,7 +141,7 @@ struct QmpModel {
       return;
     }
     if (pa >= kQmp && pa < kQmp + kQmpBytes) {
-      if (!phyGdsc || !aux || !comAux) violations.push_back("a QMP store with the PHY unpowered/unclocked");
+      CHECK(phyGdsc && aux && comAux && ref && !bcrUsb3 && !bcrDp);
       qmp[pa] = v;
       if (dropGlueAfterStores > 0 && --dropGlueAfterStores == 0) glue = false;
       if (dropPhyAfterStores > 0 && --dropPhyAfterStores == 0) comAux = false;
@@ -261,9 +262,10 @@ void testTeardown()
 {
   QmpModel m = fresh();
   Hal h{m};
-  CHECK(qmpUp(h, false).ok);
+  QmpUpResult up = qmpUp(h, false);
+  CHECK(up.ok);
   m.stores.clear();
-  const QmpDownResult d = qmpDown(h);
+  const QmpDownResult d = qmpDown(h, &up);
   CHECK(d.ok && m.violations.empty());
   // Linux's usb_power_off: SW_RESET set, the start bits cleared, the PCS power-down released.
   CHECK(stored(m.stores, kQmp + kPcs + kPcsSwReset) & 1u);
@@ -273,6 +275,7 @@ void testTeardown()
   CHECK(d.pipeMux == kPipeMuxTcxo && m.pipeMux == kPipeMuxTcxo);
   CHECK(utmiAsPipeBits(d.qsGeneral) && (m.qsGeneral & kQsPipeUtmiClkSel) && (m.qsGeneral & kQsPipe3PhystatusSw));
   CHECK((d.extraInp & kQscratchSsDisable) != 0 && (m.extraInp & kQscratchSsDisable) != 0);
+  CHECK(!m.phyGdsc && !m.aux && !m.comAux && !m.ref && !m.pipe);
 }
 
 void testTimeoutFallback()
@@ -280,7 +283,7 @@ void testTimeoutFallback()
   QmpModel m = fresh();
   m.lockAfterUs = 0xffffffffu;   // the PHY never locks
   Hal h{m};
-  const QmpUpResult r = qmpUp(h, false);
+  QmpUpResult r = qmpUp(h, false);
   CHECK(!r.ok && r.fallback && !r.tried);   // unwound: the caller owes nothing
   CHECK(r.lockUs == kQmpLockTimeoutUs);     // the poll stayed inside its bound
   // The unwind put the core back on the UTMI loan's footing and left no live SuperSpeed state.
@@ -292,9 +295,28 @@ void testTimeoutFallback()
   CHECK((m.qmp[kQmp + kPcs + kPcsSwReset] & 1u) != 0);
   CHECK(m.violations.empty());
   // A down after the unwind (a defensive caller) is harmless: idempotent stores, the UTMI footing preserved.
-  const QmpDownResult d = qmpDown(h);
-  CHECK(d.ok && m.pipeMux == kPipeMuxTcxo && utmiAsPipeBits(m.qsGeneral) && (m.extraInp & kQscratchSsDisable));
+  const auto reads = m.reads[kQmp + kPcs + kPcsSwReset];
+  const QmpDownResult d = qmpDown(h, &r);
+  CHECK(d.ok && !m.phyGdsc && !m.aux && !m.comAux && !m.ref && !m.pipe);
+  CHECK(m.reads[kQmp + kPcs + kPcsSwReset] == reads);
+  CHECK(m.pipeMux == kPipeMuxTcxo && utmiAsPipeBits(m.qsGeneral) && (m.extraInp & kQscratchSsDisable));
   CHECK(m.violations.empty());
+}
+
+void testPartialResourceRestore()
+{
+  QmpModel m = fresh();
+  m.aux = true;
+  Hal h{m};
+  QmpUpResult up = qmpUp(h, true);
+  CHECK(up.ok && !up.auxWasOff);
+  // Interrupt after PCS parking by dropping the glue on the first restore read.
+  m.dropOnRead = [](uint64_t pa) { return pa == pianohw::kGcc + kGccUsb3PhyPipe; };
+  CHECK(!qmpDown(h, &up).ok && up.pcsRetired && !m.started);
+  m.glue = true;
+  const auto reads = m.reads[kQmp + kPcs + kPcsSwReset];
+  CHECK(qmpDown(h, &up).ok && m.aux && !m.phyGdsc && !m.comAux && !m.ref && !m.pipe);
+  CHECK(m.reads[kQmp + kPcs + kPcsSwReset] == reads);
 }
 
 void testClockDrop()
@@ -379,6 +401,18 @@ void testLeaseCoexistence()
 // lands, a refused release keeps the claim.
 void testSingleLeaseClaim()
 {
+  for (bool flipped : {false, true}) {
+    PianoUsbComboLease word;
+    QmpLoanLease hold;
+    CHECK(hold.claimUsb3(word, flipped));
+    CHECK(!word.fallbackToUsb2(!flipped));
+    CHECK(hold.fallbackToUsb2(word) && hold.usb2 && !hold.usb3);
+    CHECK(word.word() == PianoUsbComboLease::kUsb2Host);
+    CHECK(word.claimDp(false, flipped) && !word.lockDpPipe());
+    word.releaseDp();
+    hold.releaseUsb2Host(word);
+    CHECK(!word.word());
+  }
   {
     // A successful USB3 claim is never followed by a second claim on the word, and the recorded (normal) orientation releases.
     PianoUsbComboLease word;
@@ -584,6 +618,7 @@ int main()
   testFlippedOrientation();
   testTeardown();
   testTimeoutFallback();
+  testPartialResourceRestore();
   testClockDrop();
   testLeaseCoexistence();
   testSingleLeaseClaim();

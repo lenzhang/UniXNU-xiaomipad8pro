@@ -18,6 +18,11 @@ class PianoUsbComboLease {
     return !(word() & kDp);
   }
   bool releaseUsb3(bool flipped) { return update(kUsb3Mask | kDp, usb(flipped), 0, usb(flipped) | kUsb3Changing); }
+  bool fallbackToUsb2(bool flipped)
+  {
+    return update(kUsb3Mask | kDp | kUsb2Host | kUsb3Changing, usb(flipped) | kUsb3Changing,
+                  kUsb2Host, usb(flipped) | kUsb3Changing);
+  }
   bool usb3Changing() const { return word() & kUsb3Changing; }
 
   bool claimDp(bool shareUsb3, bool flipped)
