@@ -1,6 +1,7 @@
 """Run the live shell against host files and inject incomplete SSH evidence."""
 
 import hashlib
+import plistlib
 from pathlib import Path
 import shlex
 import shutil
@@ -14,6 +15,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pad_userland_gate import Expected, expected_userland, signatures, verify_live
+from packaged_desktop import AGENT_DIR, DESKTOP_BUNDLES, MONITOR, MONITOR_APP, SEAL, verify_bundles
 
 
 ADDON = "/private/var/ngpu/addons/NativeAdrenoMetal.bundle/Contents/MacOS/"
@@ -32,6 +34,71 @@ ADRENO = (
      "75d637379be337901f476ae95b3f1022490b5292f4665389f5e459fca6448005",
      "b411cc6b2fa2fbde2b15d620ce0631f7072188b2b4c19a8e0fcd9b7045f5037b"),
 )
+
+
+class DesktopBundleTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.agent = AGENT_DIR + "com.unixnu.piano-fixture.plist"
+        self.entries = {}
+        for bundle, exe in DESKTOP_BUNDLES.items():
+            app = self.root / bundle[1:]
+            binary = self.root / exe[1:]
+            binary.parent.mkdir(parents=True)
+            shutil.copyfile("/bin/echo", binary)
+            binary.chmod(0o755)
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleExecutable": binary.name, "CFBundleIdentifier": "com.unixnu." + binary.name.lower()
+            }))
+            if bundle == MONITOR_APP:
+                agent = self.root / self.agent[1:]
+                agent.parent.mkdir(parents=True)
+                agent.write_bytes(plistlib.dumps({"Label": "com.unixnu.piano-fixture"}))
+            subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", app], check=True, capture_output=True)
+            for file in app.rglob("*"):
+                if file.is_file():
+                    dest = "/" + str(file.relative_to(self.root))
+                    self.entries[dest] = ("0755" if file == binary else "0644", file.read_bytes())
+        self.trusted = {h for exe in DESKTOP_BUNDLES.values() for h in signatures(self.root / exe[1:]).values()}
+
+    def verify(self, *, reseal=False):
+        return verify_bundles(((dest, *value) for dest, value in self.entries.items()), required=True,
+                              trusted=None if reseal else self.trusted, reseal_monitor=reseal)
+
+    def test_desktop_preflight_rejects_missing_required_rows(self):
+        self.verify()
+        for dest in (MONITOR, MONITOR_APP + "/Contents/Info.plist", MONITOR_APP + "/" + SEAL,
+                     DESKTOP_BUNDLES["/Applications/PianoTabletSettings.app"]):
+            with self.subTest(dest=dest):
+                row = self.entries.pop(dest)
+                with self.assertRaisesRegex(ValueError, "Desktop userland is missing"):
+                    self.verify()
+                self.entries[dest] = row
+
+    def test_desktop_preflight_rejects_missing_signed_resource_or_cdhash(self):
+        row = self.entries.pop(self.agent)
+        with self.assertRaisesRegex(ValueError, "strict bundle verification failed"):
+            self.verify()
+        self.entries[self.agent] = row
+        self.trusted -= set(signatures(self.root / MONITOR[1:]).values())
+        with self.assertRaisesRegex(ValueError, "absent from kernel.macho.trustcache"):
+            self.verify()
+
+    def test_explicit_carry_reseals_resource_and_requires_new_trust(self):
+        self.entries[self.agent] = ("0644", plistlib.dumps({"Label": "com.unixnu.piano-fixture", "Nice": 1}))
+        with self.assertRaisesRegex(ValueError, "strict bundle verification failed"):
+            self.verify()
+        cdhashes, changes = self.verify(reseal=True)
+        self.assertEqual(set(changes), {MONITOR, MONITOR_APP + "/" + SEAL})
+        for dest, data in changes.items():
+            self.entries[dest] = self.entries[dest][0], data
+        with self.assertRaisesRegex(ValueError, "absent from kernel.macho.trustcache"):
+            self.verify()
+        self.trusted.update(cdhashes[MONITOR].values())
+        self.assertEqual(self.verify()[0], cdhashes)
+        self.assertEqual(self.verify(reseal=True)[1], {})
 
 
 class LiveScanTests(unittest.TestCase):

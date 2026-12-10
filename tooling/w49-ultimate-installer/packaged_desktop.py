@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Verify the desktop bundles using the exact bytes shipped at each destination."""
+from hashlib import sha256
 from pathlib import Path
 import re
 import subprocess
+import tarfile
 import tempfile
 
 MONITOR_APP = "/Applications/PianoMonitor.app"
@@ -40,6 +42,61 @@ def signatures(path):
     return hashes
 
 
+
+def desktop_destination(dest):
+    return any(dest.startswith(bundle + "/") for bundle in DESKTOP_BUNDLES)
+
+
+def manifest_entries(manifest, read_file):
+    """Return bundle members from the manifest and verify their checksums."""
+    for line in manifest.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        row = line.split("\t")
+        if len(row) < 9 or not desktop_destination(row[8]):
+            continue
+        _, kind, _, mode, _, _, digest, staged, dest = row[:9]
+        parts = staged.split("/")
+        if kind != "file" or parts[0] != "files" or any(part in ("", ".", "..") for part in parts):
+            raise ValueError(f"{dest}: invalid staged desktop bundle file {staged}")
+        data = read_file(staged)
+        if sha256(data).hexdigest() != digest:
+            raise ValueError(f"{dest}: staged file differs from manifest SHA-256")
+        yield dest, mode, data
+
+
+def directory_entries(stage, manifest_sha=None):
+    manifest = (stage / "manifest.tsv").read_bytes()
+    if manifest_sha and sha256(manifest).hexdigest() != manifest_sha:
+        raise ValueError(f"{stage}: manifest differs from the release receipt")
+
+    def read_file(name):
+        path = stage / name
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError(f"{path}: missing or linked desktop bundle file")
+        return path.read_bytes()
+
+    return manifest_entries(manifest.decode(), read_file)
+
+
+def verify_archive(path, trusted, *, manifest_sha=None):
+    with tarfile.open(path) as archive:
+        def read_file(name):
+            member = archive.getmember("userland/" + name)
+            if not member.isfile():
+                raise ValueError(f"{path}: {member.name} is not a regular file")
+            with archive.extractfile(member) as stream:
+                return stream.read()
+
+        try:
+            manifest = read_file("manifest.tsv")
+            if manifest_sha and sha256(manifest).hexdigest() != manifest_sha:
+                raise ValueError(f"{path}: manifest differs from the desktop stage")
+            hashes, _ = verify_bundles(manifest_entries(manifest.decode(), read_file), required=True, trusted=trusted)
+        except KeyError as exc:
+            raise ValueError(f"{path}: missing archive member {exc}") from None
+    return hashes
+
 def verify_bundles(entries, *, required=False, trusted=None, reseal_monitor=False):
     """Check (destination, mode, bytes or Path) rows, returning executable hashes and any resealed bytes.
 
@@ -48,7 +105,7 @@ def verify_bundles(entries, *, required=False, trusted=None, reseal_monitor=Fals
     """
     files = {}
     for dest, mode, source in entries:
-        if not any(dest.startswith(bundle + "/") for bundle in DESKTOP_BUNDLES):
+        if not desktop_destination(dest):
             continue
         path = Path(dest)
         if dest in files or ".." in path.parts or path.as_posix() != dest:

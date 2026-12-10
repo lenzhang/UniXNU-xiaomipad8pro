@@ -28,7 +28,8 @@ The Data store's base (docs/data-store.md section 9): --seed base / --trust base
 takes both by default, so an installed ESP keeps the owner's Data whatever else it changes. The files that change (the Metal plugin,
 our userland) are the system layer: --layer DIR (tooling/userland/stage.py --live DIR --gpu-bundle BUNDLE --installed-trust <the
 base's trust cache>) takes DIR's trust cache, the base's with one more module of the layer's CDHashes; the layer's files go onto the
-running system as files (docs/userland.md section 7). An ESP whose seed is the installed one refuses a trust cache that lacks any of
+running system as files (docs/userland.md section 7). The daily profile uses --layer DIR or the desktop layer at
+<--from>/out/userland/live. An ESP whose seed is the installed one refuses a trust cache that lacks any of
 the base's CDHashes: the resumed Data still has the base's plugin, which would no longer load.
 
 The Data store (docs/data-store.md): the macos entries open it read-write (data-persist=2). When the installed seed is known
@@ -80,6 +81,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tarfile
 import time
 from pathlib import Path
 
@@ -93,6 +95,8 @@ import boot_args  # noqa: E402   # with_clock_floor: the ADT's RTC-invalid floor
 daily_cat_a = common.by_path('daily_cat_a', Path(__file__).resolve().parents[1] / 'k273/daily-cat-a-args.py')  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'firmware'))
 import fwsets  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'w49-ultimate-installer'))
+from packaged_desktop import directory_entries, verify_archive, verify_bundles  # noqa: E402
 
 EPOCH = 1262304000
 LABEL, SERIAL = 'PIANOESP', '50494e4f'
@@ -310,9 +314,25 @@ def resolve_inputs(a, profile):
             if not layer_trust.is_file() or common.sha(layer_trust) != report['trust']['sha256']:
                 raise SystemExit(f'--layer {a.layer}: its trust cache is missing or not the one live.json records')
             inputs['trust'] = layer_trust.resolve()
+        desktop = report.get('desktop') or getattr(a, 'profile', None) == 'daily'
+        if desktop:
+            archive = a.layer / 'userland-update.tar'
+            stage = (a.layer / 'staging').resolve()
+            try:
+                if common.sha(archive) != report['archive_sha256']:
+                    raise ValueError('archive SHA-256 differs from live.json')
+                trusted = {h.hex() for h in common.trust_hashes(inputs['trust'])}
+                manifest_sha = common.sha(stage / 'manifest.tsv')
+                verify_archive(archive, trusted, manifest_sha=manifest_sha)
+                # The archive supplies manual live installs. The sidecar stage
+                # supplies installer preflight and must carry the same bytes.
+                verify_bundles(directory_entries(stage, manifest_sha), required=True, trusted=trusted)
+            except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+                raise SystemExit(f'--layer {a.layer}: {exc}') from None
         layer = {'dir': a.layer.name, 'archive_sha256': report['archive_sha256'], 'files': len(report['files']),
                  'units': sorted({f['unit'] for f in report['files']}), 'new_cdhashes': report.get('untrusted', []),
-                 'extends_trust_sha256': extends, 'trust_sha256': common.sha(inputs['trust'])}
+                 'extends_trust_sha256': extends, 'trust_sha256': common.sha(inputs['trust']),
+                 **({'desktop': True, 'manifest_sha256': manifest_sha} if desktop else {})}
     return inputs, base, layer
 
 
@@ -678,6 +698,10 @@ def main():
     a.esp_blocks = esp_blocks_check(a.esp_blocks)
     profile = PROFILES[a.profile]
     a.fast_boot = fast_boot_of(a, profile)
+    if a.profile == 'daily' and a.layer is None:
+        a.layer = a.source / 'out/userland/live'
+        if not (a.layer / 'live.json').is_file():
+            raise SystemExit('daily ESP requires a verified desktop layer: pass --layer DIR or stage --live out/userland/live under --from')
     inputs, base, layer = resolve_inputs(a, profile)
     for n, path in inputs.items():
         if not path.is_file():
@@ -860,6 +884,8 @@ def main():
                              'vendor_data': 'the owner\'s own copy: never committed'} if preset else None,
             'firmware': {'dir': str(fw_dir), 'files': firmware.record(fw_pins, fw_found, fw_problems)},
             'seed': seed, 'data_store': data_store,
+            **({'userland': {'desktop': True, 'directory': os.path.relpath(a.layer.resolve() / 'staging', a.out.resolve()),
+                             'manifest_sha256': layer['manifest_sha256']}} if layer and layer.get('desktop') else {}),
             **({'nvram_path_b': nvram} if nvram else {}),
             'store': store,
             # the Category A flags that landed on the macos entry (the promoted ones and the --arg overrides alike)

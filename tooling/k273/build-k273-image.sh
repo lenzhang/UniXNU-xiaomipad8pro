@@ -20,6 +20,9 @@
 #   K273_ROOT_PART  with K273_ROOT=k273: linux_data (default for the original pins),
 #                linux_rootfs (default for pins without legacy write geometry), or macos_root
 #                (Phase A, with data-store-part=macos_data). A persistent RAM build also needs the bound data-store-lba in PIANO_EXTRA_ARGS.
+#   PIANO_DESKTOP_USERLAND=0 makes a raw kernel diagnostic image. Volatile images
+#                otherwise stage the signed desktop apps; a resumed store uses the
+#                desktop stage in PIANO_BOOTARGS_LIVE_DIR.
 # The rest is build-native-image.sh's (PIANO_GPU, PIANO_EXTRA_ARGS, PIANO_RESET_AFTER, ...). The Data disk is volatile
 # (PIANO_DATA_PERSIST=0) unless set: no 27.3 image opens the owner's store.
 # This writes the same out/ paths as the 27.0.1 line's builds: run it in its own checkout (worktree), or copy the results away
@@ -53,6 +56,7 @@ export KC_COMPACT_LINKEDIT=${KC_COMPACT_LINKEDIT:-1}
 export PIANO_ADT_IDENTITY=configs/k273-adt.toml
 export PIANO_VMM_PRESENT=${PIANO_VMM_PRESENT:-0}
 export PIANO_DATA_PERSIST=${PIANO_DATA_PERSIST:-0}
+export PIANO_DESKTOP_USERLAND=${PIANO_DESKTOP_USERLAND:-1}
 if [ "${PIANO_KC_ONLY:-0}" = 1 ]; then
   exec bash tooling/k27/build-native-image.sh
 fi

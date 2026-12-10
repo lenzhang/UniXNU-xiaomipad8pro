@@ -14,12 +14,8 @@ from pad_userland import (
     parse_manifest, safe_path, sum_file,
 )
 
-CDHASH = re.compile(r"[0-9a-f]{40}")
-MACHO_MAGIC = {
-    bytes.fromhex(value) for value in (
-        "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca"
-    )
-}
+from packaged_desktop import AGENT_DIR, desktop_destination, directory_entries, signatures, verify_bundles
+
 LEGACY_RECORDS = Path(__file__).with_name("userland-records.json")
 # Receipts name their deployment.tsv under the maintainer's scratch root as "${PIANO_SCRATCH_ROOT}/..." (the volume name
 # stays private); the root comes from the environment, else the repository's out/scratch.
@@ -177,17 +173,32 @@ def build_input(esp):
             legacy = {"deployment": prior["deployment"], "deployment_sha256": prior["deployment_sha256"]}
     check(legacy, "ESP has no checksum-bound userland manifest or published deployment receipt")
     path = (esp.directory / legacy["deployment"]).resolve()
-    return deployment_input(release_deployment(path, legacy), links, legacy.get("typed_rows", ()))
+    changes = release_deployment(path, legacy)
+    stage = path.parent / "stage"
+    stage_sha = esp.record.get("deployment_stage", {}).get("manifest_sha256")
+    declared = esp.record.get("c179_userland", {}).get("desktop")
+    check(not declared or stage_sha, "Desktop release has no checksum-bound stage manifest")
+    if declared or (stage_sha and (stage / "manifest.tsv").is_file()):
+        entries = list(directory_entries(stage, stage_sha))
+        if declared or entries:
+            verify_bundles(entries, required=bool(declared), trusted=esp.cdhashes)
+            # The separately checksum-bound overlay must agree with the full stage.
+            # An older overlay may carry only the changed executable or plist.
+            staged_digests = {dest.casefold(): sha256(data).hexdigest() for dest, _, data in entries}
+            for key, file in changes.items():
+                if desktop_destination(file.dest):
+                    check(staged_digests.get(key) == file.sha, f"Published desktop payload differs from the release stage: {file.dest}")
+    return deployment_input(changes, links, legacy.get("typed_rows", ()))
 
 
 def expected_userland(esp, *, pad=None):
     rows, files, owners, links = build_input(esp)
     userland = getattr(esp, "record", {}).get("userland") or {}
     worker = "/usr/local/libexec/piano-first-login"
-    # A full desktop receipt or a login-item stage must supply the entire
-    # desktop payload. Historical loose-agent receipts can be replayed.
+    # A full desktop receipt or login-item manifest must supply the entire
+    # payload. Older deployment overlays are checked with their full stage above.
     desktop = userland.get("desktop") or worker in files or any(dest.startswith(AGENT_DIR) for dest in files)
-    if desktop or any(dest.startswith(bundle + "/") for dest in files for bundle in DESKTOP_BUNDLES):
+    if userland and (desktop or any(map(desktop_destination, files))):
         verify_bundles(((dest, owners[key][0], source) for key, (dest, _, source) in files.items() if key in owners),
                        required=desktop, trusted=esp.cdhashes)
     return expected_paths(esp, rows, files, owners, links, pad=pad)

@@ -248,6 +248,24 @@ if [ "${PIANO_USBHOST_STACK:-0}" = 1 ]; then
 fi
 if [ "$KC_ONLY" = 1 ]; then echo "PIANO_KC_ONLY=1: $KC_OUT ($(wc -c < "$KC_OUT" | tr -d ' ') bytes), no image" >&2; exit 0; fi
 # PIANO_TRUST / PIANO_SEED: another trust cache and Data seed for a test (e.g. tooling/k27/stage-soft-metal.py's, with a staged plugin).
+if [ "${PIANO_DESKTOP_USERLAND:-0}" = 1 ]; then
+  DESKTOP_TRUST=${PIANO_TRUST:-$BASE_TRUST}
+  case ${PIANO_DATA_PERSIST:-0} in
+    0)
+      DESKTOP_SEED=${PIANO_SEED:-$BASE_SEED}
+      python3 tooling/userland/stage.py --desktop-apps --seed "$DESKTOP_SEED" --trust "$DESKTOP_TRUST" --trust-rekey-release \
+        --out out/k27/desktop-userland > out/k27/desktop-userland.log 2>&1 ||
+        { tail -15 out/k27/desktop-userland.log >&2; exit 1; }
+      PIANO_SEED=out/k27/desktop-userland/scratch-data.img
+      PIANO_TRUST=out/k27/desktop-userland/kernel.macho.trustcache ;;
+    *)
+      # A resumed store retains its installed files and seed identity.
+      # Check its checksum-bound stage without rebuilding either.
+      : "${PIANO_BOOTARGS_LIVE_DIR:?desktop store boot requires its installed userland archive (PIANO_BOOTARGS_LIVE_DIR)}"
+      python3 tooling/userland/stage.py --verify-desktop-archive "$PIANO_BOOTARGS_LIVE_DIR/userland-update.tar" \
+        --trust "$DESKTOP_TRUST" ;;
+  esac
+fi
 # The Data store (docs/data-store.md): out/ram opens it (data-persist=2) only when its seed is the installed one (PIANO_INSTALLED_SEED in
 # ~/.config/piano/env), else Data is volatile; build-ram-images.py prints which on stderr. PIANO_DATA_PERSIST=0|1|2 overrides it,
 # PIANO_DATA_STORE_REPLACE=1|<8 hex> and PIANO_DATA_STORE_FLATTEN=1 add data-store-replace / data-store-flatten=1.

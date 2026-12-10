@@ -27,5 +27,6 @@ for f in "$pane/MacOS/PianoTablet" "$app/MacOS/PianoTabletSettings"; do
 done
 codesign --force --sign - "$out/PianoTablet.prefPane" "$out/PianoTabletSettings.app" 2> /dev/null
 for b in PianoTablet.prefPane PianoTabletSettings.app; do
-  codesign --verify --strict "$out/$b" && echo "bundle seal: $b verifies"
+  codesign --verify --strict "$out/$b"
+  echo "bundle seal: $b verifies"
 done

@@ -3,10 +3,11 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import runpy
 
 from release import (
     BASE_ESP, BINDINGS, D, INS, KC_FILE, KC_SHA, NEW_NAM, NAM_COMMIT, PACKAGE, PAD, PROOF, R5_KC, VARIANT, W,
-    check_disk, digest, git, load, save,
+    SOURCE, check_desktop_package, check_disk, digest, git, load, save,
 )
 
 
@@ -61,6 +62,13 @@ def main():
     assert digest(PACKAGE / "SHA256SUMS") == record["c179_userland"]["sums_sha256"]
     assert all(digest(PACKAGE / rel) == checksum
                for checksum, rel in (line.split("  ", 1) for line in (PACKAGE / "SHA256SUMS").read_text().splitlines()))
+    cache = D / "kernel.macho.trustcache"
+    assert digest(cache) == record["trust"]["sha256"]
+    parse_trust = runpy.run_path(str(SOURCE / "tooling/persist/c179/mk-esp-c179.py"))["parse_trust"]
+    _, groups = parse_trust(cache.read_bytes(), str(cache))
+    desktop = check_desktop_package(PACKAGE / "stage", {cd.hex() for group in groups for cd in group},
+                                    record["deployment_stage"]["manifest_sha256"])
+    assert desktop == record["c179_userland"]["desktop_bundle_cdhashes"]
     assert not list(D.glob("backup-before-*"))
     prior = proof["installed"]
     replay, cases = verify_replay(D / "host-preflight.json", image_sha, prior["sha256"])

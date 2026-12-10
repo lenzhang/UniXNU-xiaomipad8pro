@@ -107,7 +107,7 @@ sys.path.insert(0, str(D / 'tooling/adt'))
 from boot_args import merged_reader_destinations  # noqa: E402
 
 sys.path.insert(0, str(D / 'tooling/w49-ultimate-installer'))
-from packaged_desktop import AGENT_DIR, DESKTOP_BUNDLES, MONITOR, MONITOR_APP, verify_bundles  # noqa: E402
+from packaged_desktop import AGENT_DIR, MONITOR, MONITOR_APP, desktop_destination, directory_entries, verify_archive, verify_bundles  # noqa: E402
 
 DESKTOP_UNITS = frozenset(('piano-monitor-app', 'piano-tablet-settings-app', 'piano-tablet-settings-pane', 'piano-first-login'))
 FORMAT = 3   # optional captured camera approval and signed apps exist before launchd
@@ -874,12 +874,12 @@ _TOOLCHAIN = None
 
 
 def toolchain():
-    """What a build depends on beyond its sources: clang, ld and the SDK, as their versions say."""
+    """What a build depends on beyond its sources: clang, Swift, ld and the SDK."""
     global _TOOLCHAIN
     if _TOOLCHAIN is None:
         parts = []
         for command in (['xcrun', 'clang', '--version'], ['xcrun', '--show-sdk-path'], ['xcrun', '--show-sdk-version'],
-                        ['xcrun', 'ld', '-v']):
+                        ['xcrun', 'ld', '-v'], ['xcrun', 'swiftc', '--version']):
             r = sh(command, timeout=60, capture_output=True, text=True)
             parts.append((r.stdout + r.stderr).strip())
         _TOOLCHAIN = '\n'.join(parts)
@@ -913,6 +913,15 @@ def build_file(f, build_dir):
         old = {}
     if old.get('stamp') == stamp and out.is_file() and sha(out.read_bytes()) == old.get('sha256'):
         return out
+    produced = D / f['output'] if f['build'] == 'script' else out
+    if f['build'] == 'script' and desktop_destination(f['dest']):
+        script_output = D / command[-1]
+        if produced.is_relative_to(script_output):
+            # The stock app builders produce several rows in one bundle. Keep
+            # their temporary outputs inside this stage's own build directory.
+            private_output = build_dir / '.desktop-bundles' / script_output.name
+            produced = private_output / produced.relative_to(script_output)
+            command = [*command[:-1], str(private_output)]
     log = out.with_name(out.name + '.log')
     with log.open('w') as handle:
         if f['build'] == 'cc' and f['arch'] == FAT_ARCH:
@@ -939,7 +948,6 @@ def build_file(f, build_dir):
         tail = log.read_text().strip().splitlines()[-15:]
         raise SystemExit(f'{f["dest"]}: the build failed ({shlex.join(command)}); {rel(log)}:\n  ' + '\n  '.join(tail))
     if f['build'] == 'script':
-        produced = D / f['output']
         if not produced.is_file():
             raise SystemExit(f'{f["dest"]}: {shlex.join(command)} made no {f["output"]}')
         shutil.copyfile(produced, out)
@@ -1012,7 +1020,7 @@ def seal_desktop(plan, built, *, reseal=False):
     for i, (f, data) in enumerate(built):
         if f['dest'] in changed:
             data = changed[f['dest']]
-            f['sha256'] = sha(data)
+            f.update(sha256=sha(data), resealed=True)
             built[i] = (f, data)
         if f['dest'] in hashes:
             # The signature over the assembled bundle determines the trust
@@ -1614,6 +1622,7 @@ def files_record(built):
              **({'carried': True, 'carried_cdhash': f['carried_cdhash'], 'from': 'carry:' + f['staged']} if f['build'] == 'carry' else {}),
              **({'carried': True, 'replaced_sha256': f['replaced_sha256'], 'from': 'carry-file:' + f['path'].name}
                 if f['build'] == 'carry-file' else {}),
+             **({'resealed': True} if f.get('resealed') else {}),
              **({'merged_bootargs': True} if f['dest'] in merged_readers else {})} for f, _ in built]
 
 
@@ -1709,6 +1718,9 @@ def stage_seed(a, plan):
     (out / 'stamp').unlink(missing_ok=True)   # a run cut short below leaves no stamp: the next one restages
     with mounted_seed(seed_in, out, packed) as (mount, volume):
         written, removed = sync_tree(mount / staging, tree)
+        if desktop_hashes:
+            verify_bundles(directory_entries((mount / staging).resolve(), sha(tree['manifest.tsv'][0])),
+                           required=plan.get('desktop', False), trusted={h.hex() for h in common.trust_hashes(trust_new)})
         if camera_files:
             for f in camera_files:
                 if common.sha(mount / staging / f['staged']) != f['sha256']:
@@ -1739,6 +1751,7 @@ def stage_seed(a, plan):
         'inputs': {'seed': {'path': rel(seed_in), **{k: seed_info_in[k] for k in ('file_sha256', 'identity_sha256', 'logical_bytes')}},
                    'trust': {'path': rel(trust_in), 'sha256': sha(trust_bytes)}},
         'files': files_record(built),
+        **({'desktop_bundle_cdhashes': desktop_hashes} if plan.get('desktop') else {}),
         'seed_gpu_files': gpu_files,
         **({'seed_gpu_addon': addon} if addon else {}),
         'seed_camera_files': camera_files,
@@ -1855,6 +1868,14 @@ def stage_live(a, plan):
     built = [(f, data) for f, data in built if f['dest'].casefold() not in carried_dests] + carried
     reseal = any(f['dest'].startswith(MONITOR_APP + '/') for f, _ in carried)
     desktop_hashes = seal_desktop(plan, built, reseal=reseal)
+    if reseal:
+        final = {f['dest']: f for f, _ in built}
+        for row in carry_report['files']:
+            f = final[row['dest']]
+            row.update(sha256=f['sha256'], cdhash=f['cdhash'] or f['carried_cdhash'])
+        for row in carry_report.get('replaced_files', ()):
+            f = final[row['dest']]
+            row.update(sha256=f['sha256'], cdhash=f['cdhash'])
     tree = staging_tree(plan, built)
     archive = deterministic_tar(tree, 'userland')
     archive_sha = sha(archive)
@@ -1894,7 +1915,7 @@ def stage_live(a, plan):
                   ' (the daily profile takes the pinned base; docs/data-store.md section 9, docs/userland.md section 7)')
     check_desktop_trust(desktop_hashes, trust_new if trust_new is not None else installed_bytes)
     if plan.get('desktop'):
-        report['desktop'] = True
+        report.update(desktop=True, desktop_bundle_cdhashes=desktop_hashes)
     with tempfile.TemporaryDirectory(prefix='.live-', dir=out) as scratch:
         bundle = Path(scratch)
         (bundle / 'userland-update.tar').write_bytes(archive)
@@ -1944,6 +1965,8 @@ def main():
     p.add_argument('--force', action='store_true', help='restage even when the stamp says the outputs are up to date')
     p.add_argument('--live', type=Path, metavar='DIR', help='write a live update\'s bundle to DIR instead of a seed')
     p.add_argument('--installed-trust', type=Path, help='the trust cache of the installed ESP (default: from its record)')
+    p.add_argument('--verify-desktop-archive', type=Path, metavar='TAR',
+                   help='verify a desktop userland archive against the trust cache given by --trust')
     p.add_argument('--desktop-apps', action='store_true',
                    help='stage the three desktop bundles and their login and power helpers')
     p.add_argument('--plan', action='store_true', help='check the manifest and print it; build nothing')
@@ -1978,6 +2001,14 @@ def main():
         os.setgid(caller.pw_gid)
         os.setuid(uid)
         os.environ['HOME'] = caller.pw_dir
+    if a.verify_desktop_archive:
+        try:
+            hashes = verify_archive(a.verify_desktop_archive, {h.hex() for h in common.trust_hashes(a.trust)})
+        except (ValueError, OSError, subprocess.SubprocessError, tarfile.TarError) as exc:
+            raise SystemExit(str(exc)) from None
+        for dest, architectures in hashes.items():
+            print(f'{dest}: sealed and trusted ({architectures})')
+        return
     manifest, environment = a.manifest or D / 'configs/userland.toml', {}
     if a.board_runtime is not None:
         manifest, environment = load_board_runtime(D / 'board.toml', a.board_runtime)

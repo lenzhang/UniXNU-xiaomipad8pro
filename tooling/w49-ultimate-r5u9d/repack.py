@@ -47,7 +47,7 @@ from release import (
     R5U8_STAGE, SCOPE_PLIST_DEST, SCOPE_PLIST_SHA, SCOPE_PLIST_ROW, SCOPE_SCRIPT_DEST, B2_UNITS, EN0_PLIST_SOURCE,
     EN0_PLIST_DEST, EN0_PLIST_SHA, EN0_PLIST_OLD_SHA, EN0_PLIST_ROW, EN0_BIN_DEST, EN0_BIN_SHA,
     MONITOR_DEST, MONITOR_OLD_SHA, MONITOR_OLD_CDHASH, MONITOR_APP, MONITOR_FILE, MONITOR_SHA, MONITOR_CDHASH,
-    MONITOR_UNCHANGED, BACKLIGHT_KEYS, BACKLIGHT_ARG, SPK_PACK, SPK_FILES, PAD1_RE25_SHA,
+    MONITOR_UNCHANGED, check_desktop_package, BACKLIGHT_KEYS, BACKLIGHT_ARG, SPK_PACK, SPK_FILES, PAD1_RE25_SHA,
     check_disk, diff, digest, git, inventory, load, predecessor, save, sha, verify_esp,
 )
 
@@ -643,6 +643,7 @@ def main():
     cache, modules, hashes = rebuild_trust(c179, old_cache, added)
     allow = {cd.hex() for group in hashes for cd in group}
     assert allow == allow_before | added
+    desktop = check_desktop_package(PACKAGE / "stage", allow)
     for file in user.deployment(PACKAGE).values():
         assert set(gate.signatures(file.source).values()) <= allow, file.dest
     image = D / "esp.img"
@@ -806,7 +807,7 @@ def main():
             shutil.copyfile(PACKAGE / stage / name, D / f"{prefix}-installed-{name}")
     deployment = PACKAGE / "deployment.tsv"
     record["c179_userland"] = {
-        **base["c179_userland"], "deployment": str(deployment), "deployment_rows": len(deployed),
+        **base["c179_userland"], "desktop": True, "desktop_bundle_cdhashes": desktop, "deployment": str(deployment), "deployment_rows": len(deployed),
         "deployment_sha256": digest(deployment), "sums_sha256": digest(PACKAGE / "SHA256SUMS"),
         "checksum_rows": len((PACKAGE / "SHA256SUMS").read_text().splitlines()), "nam_sha256": nam["sha256"],
         "nam_source_commit": NAM_COMMIT if VARIANT == "daily" else "8ec6f3e8",

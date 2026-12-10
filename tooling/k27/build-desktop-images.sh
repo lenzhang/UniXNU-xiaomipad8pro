@@ -29,7 +29,7 @@
 #            (battery). DESK_WALLPAPER=video stages none: the aerial video, drawn since frontend 0003, for testing that path.
 #   quiet  desk + com.apple.audiomxd disabled too (it spins on configd without an audio device: 0.3-0.5 cores, docs/power.md 1.2);
 #          media playback may need it (VM-era note), hence not in desk
-#   plain  desk's profile with the stock seed (no override, no deny, no keyboard type, no wallpaper: the aerial video): the A/B
+#   plain  desk's input seed plus the signed desktop apps (stock wallpaper, keyboard settings and daemon policy): the A/B
 #          partner when desk misbehaves
 #   diag   plain + the keyboard type + the still wallpaper (as desk's) + exec-log=1 + piano-policy=1 (the cover's decisions logged,
 #          nothing acted on) + tooling/k27/desk-reports.sh in the boot job: the failing jobs by name (which job exits 78), xprotectd's own log, the
@@ -156,6 +156,16 @@ NAMES=${*:-$ORDER}
 for n in $NAMES; do
   case " $ALL " in *" $n "*) ;; *) echo "build-desktop-images: no image $n (one of: $ALL)" >&2; exit 2 ;; esac
 done
+# The stock-layout variants still need the signed apps. Development variants
+# use the full legacy desktop stage for their additional debugging helpers.
+case " $NAMES " in
+  *" desk "*|*" quiet "*|*" plain "*|*" diag "*)
+    python3 tooling/userland/stage.py --desktop-apps --seed "$SEED_IN" --trust "$TRUST_IN" --trust-rekey-release \
+      --out out/desk-stage/desktop-apps > out/desk-stage/desktop-apps.log 2>&1 ||
+      { tail -15 out/desk-stage/desktop-apps.log >&2; exit 1; }
+    SEED_IN=out/desk-stage/desktop-apps/scratch-data.img
+    TRUST_IN=out/desk-stage/desktop-apps/kernel.macho.trustcache ;;
+esac
 for n in $NAMES; do
   SEED=$SEED_IN TRUST=$TRUST_IN DENY= A=
   case $n in
@@ -168,7 +178,7 @@ for n in $NAMES; do
     plain) ;;
     desk-dev|chgui6|chgui6-control)
       # the userland stage first (pianousb-shell and its trust cache entry), then desk's additions and the ways in
-      python3 tooling/userland/stage.py --seed "$SEED_IN" --trust "$TRUST_IN" --out out/desk-stage/desk-dev-userland \
+      python3 tooling/userland/stage.py --seed "$SEED_IN" --trust "$TRUST_IN" --trust-rekey-release --out out/desk-stage/desk-dev-userland \
         --off piano-pmset-defaults > out/desk-stage/desk-dev-userland.log 2>&1 || { tail -5 out/desk-stage/desk-dev-userland.log >&2; exit 1; }
       mkdir -p out/desk-dev
       [ -f out/desk-dev/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C desk-dev -f out/desk-dev/id_ed25519
