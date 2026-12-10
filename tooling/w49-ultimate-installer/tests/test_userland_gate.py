@@ -67,6 +67,30 @@ class DesktopBundleTests(unittest.TestCase):
         return verify_bundles(((dest, *value) for dest, value in self.entries.items()), required=True,
                               trusted=None if reseal else self.trusted, reseal_monitor=reseal)
 
+    def test_daily_installer_checks_the_release_manifest(self):
+        staging = self.root / "staging"
+        manifest = staging / "manifest.tsv"
+        rows = []
+        for dest, (mode, data) in self.entries.items():
+            rel = "files/desktop" + dest
+            path = staging / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            rows.append("\t".join(("desktop", "file", "1", mode, "root", "wheel", digest, rel, dest, "-")))
+        esp = SimpleNamespace(directory=self.root, cdhashes=self.trusted, record={
+            "profile": "daily", "userland": {"directory": "staging"}
+        })
+        for keep_monitor in (True, False):
+            payload = [line for line in rows if keep_monitor or MONITOR_APP + "/" not in line]
+            manifest.write_text("\n".join(payload) + "\n")
+            esp.record["userland"]["manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            if keep_monitor:
+                self.assertIn(MONITOR.casefold(), expected_userland(esp))
+            else:
+                with self.assertRaisesRegex(ValueError, "Desktop userland is missing"):
+                    expected_userland(esp)
+
     def test_desktop_preflight_rejects_missing_required_rows(self):
         self.verify()
         for dest in (MONITOR, MONITOR_APP + "/Contents/Info.plist", MONITOR_APP + "/" + SEAL,

@@ -193,11 +193,13 @@ def build_input(esp):
 
 def expected_userland(esp, *, pad=None):
     rows, files, owners, links = build_input(esp)
-    userland = getattr(esp, "record", {}).get("userland") or {}
+    record = getattr(esp, "record", {})
+    userland = record.get("userland") or {}
     worker = "/usr/local/libexec/piano-first-login"
     # A full desktop receipt or login-item manifest must supply the entire
     # payload. Older deployment overlays are checked with their full stage above.
-    desktop = userland.get("desktop") or worker in files or any(dest.startswith(AGENT_DIR) for dest in files)
+    desktop = (userland.get("desktop") or record.get("profile") == "daily" or worker in files
+               or any(dest.startswith(AGENT_DIR) for dest in files))
     if userland and (desktop or any(map(desktop_destination, files))):
         verify_bundles(((dest, owners[key][0], source) for key, (dest, _, source) in files.items() if key in owners),
                        required=desktop, trusted=esp.cdhashes)

@@ -21,9 +21,12 @@ jobs=$app/Contents/Library/LaunchAgents
 mkdir -p "$bin" "$jobs"
 rm -f "$jobs"/com.unixnu.piano-*.plist
 cp tooling/native/piano-monitor-app/LaunchAgents/*.plist "$jobs/"
-xcrun swiftc -O -target arm64-apple-macos14.0 \
+if ! xcrun swiftc -O -target arm64-apple-macos14.0 \
   tooling/native/piano-monitor-app/PianoMonitorApp.swift tooling/native/piano-monitor-app/MonitorCore.swift \
-  tooling/native/piano-monitor-app/LoginItems.swift -o "$bin/PianoMonitor"
+  tooling/native/piano-monitor-app/LoginItems.swift -o "$bin/PianoMonitor"; then
+  echo "PianoMonitor: Swift compilation failed. If SwiftUI or Observation macros are missing, set DEVELOPER_DIR to a full Xcode installation's Contents/Developer." >&2
+  exit 1
+fi
 cp tooling/native/piano-monitor-app/Info-app.plist "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 # Ad hoc, but with a designated requirement pinned to the bundle identifier (not the default
