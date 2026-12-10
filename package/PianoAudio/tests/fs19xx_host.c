@@ -9,6 +9,9 @@
 //   - the boot path's bounded retry (level 5 failed on 7 of pad2's 19 boots, 2026-12-08..10, each on one transfer that got no
 //     acknowledge while its amplifier flapped): a REVID read is polled with DEVID's budget, a preset read or write is tried again
 //     three times 10 ms apart; every try is counted, and a budget spent gives exactly the verdict one failure has today.
+//   - the read-back after a configure (level 5's status read; pad2 2026-12-10 11:17, "a status read failed"): each of the six registers
+//     takes that budget too; a budget spent resets, probes and configures the amplifier once more before a second reading, and a
+//     second spent budget fails closed (Failed, nothing to start). One line per retry with the step, the attempt and the counters.
 //   - the preset's identity: SHA-256 against the FIPS 180-4 vectors, the stock size and digest.
 //   cc -std=c11 -Wall -Wextra -Werror fs19xx_host.c ../Fs19xx.c ../AudioSha256.c && ./a.out
 #include <stdio.h>
@@ -33,6 +36,9 @@ struct Model {
     int fail_read_reg;    // or every read of this register gets no acknowledge, -1 none
     int nack_reg;         // a transient: of this register, the next nack_writes writes and nack_reads reads get no acknowledge, -1 none
     unsigned nack_writes, nack_reads;
+    int fail_list[8];     // or these transfers (by count) get no acknowledge, each once; silent_before: so does every transfer before it
+    unsigned fail_list_n;
+    int silent_before;    // (an amplifier silent for a stretch: -1 none)
     int allow_power;      // the test is inside fs19xx_start / fs19xx_mute(0)
     unsigned violations;
 };
@@ -50,11 +56,16 @@ static void model_init(void)
     memset(&m, 0, sizeof m);
     const uint8_t addresses[4] = {0x35, 0x37, 0x34, 0x36};   // slot order: TL TR BL BR
     for (int i = 0; i < 4; ++i) {m.amp[i].address = addresses[i]; m.amp[i].present = 1; m.amp[i].devid = FS19XX_DEVID; reset_amp(&m.amp[i]);}
-    m.fail_at = -1; m.fail_reg = -1; m.fail_read_reg = -1; m.nack_reg = -1;
+    m.fail_at = -1; m.fail_reg = -1; m.fail_read_reg = -1; m.nack_reg = -1; m.fail_list_n = 0; m.silent_before = -1;
 }
 static struct Amp *find(uint8_t address) {for (int i = 0; i < 4; ++i) if (m.amp[i].address == address && m.amp[i].present) return &m.amp[i]; return 0;}
 // The scripted transient: this transfer gets no acknowledge while the count lasts; then the bus answers again.
 static int nack(uint8_t reg, unsigned *left) {if (reg != m.nack_reg || !*left) return 0; --*left; return 1;}
+static int silent(int k)
+{
+    for (unsigned i = 0; i < m.fail_list_n; ++i) if (m.fail_list[i] == k) return 1;
+    return k < m.silent_before;
+}
 static void derive(struct Amp *a)
 {
     const int on = !(a->reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN) && a->reg[FS19XX_REG_SYSCTRL] == FS19XX_SYSCTRL_ON;
@@ -66,7 +77,7 @@ static int transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t out
     (void)ctx;
     const int k = (int)m.transfers++;
     struct Amp *a = find(address);
-    if (!a || k == m.fail_at) return -1;
+    if (!a || k == m.fail_at || silent(k)) return -1;
     if (out_len == 3 && !in_len) {
         const uint8_t reg = out[0];
         const uint16_t v = (uint16_t)(out[1] << 8 | out[2]);
@@ -518,6 +529,229 @@ static void testBootRetry(void)
     CHECK(m.violations == 0);   // every try passed the safety invariants, like the clean writes
 }
 
+// ---- the read-back after a configure. Level 5 reads the six status registers of each amplifier once all four are configured
+// (AudioSession.c level5 -> audio_amps_read -> fs19xx_read_status) and, on the base, failed closed on the first read that got no
+// acknowledge. pad2, 2026-12-10 11:17: the top left amplifier, configured and powered down, did not answer status reads -> "level 5
+// FAILED: a status read failed", all four held in reset, no speakers that boot; a later boot of the same image passed, 13:05). The
+// read-back now takes each register again within the preset's budget, and a spent budget resets, probes and configures the amplifier
+// once more before the second reading; a second spent budget fails closed. The hold of all four is AudioAmps.c's (amps_host.c); here it
+// is the amplifier's own verdict. Every retry prints one line: the step, the attempt and the bus counters.
+struct Counters {uint32_t reads, writes, errors; unsigned transfers; uint64_t slept;};
+static struct Counters counters(const Fs19xx *a) {return (struct Counters){a->reads, a->writes, a->bus_errors, m.transfers, m.slept_us};}
+// The counters moved by exactly this since `before` (every try is a transfer: transfers = reads + writes).
+static int moved(const Fs19xx *a, struct Counters before, uint32_t reads, uint32_t writes, uint32_t errors, uint64_t slept_us)
+{
+    return a->reads == before.reads + reads && a->writes == before.writes + writes && a->bus_errors == before.errors + errors &&
+           m.transfers == before.transfers + reads + writes && m.slept_us == before.slept + slept_us;
+}
+static unsigned count_resets(void)   // the soft reset requests in the write log
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < m.writes; ++i) n += m.log[i].reg == FS19XX_REG_PWRCTRL && (m.log[i].value & FS19XX_PWRCTRL_I2CR);
+    return n;
+}
+static int reads_the_model(const Fs19xxStatus *st, const struct Amp *a)   // the six registers as the model holds them
+{
+    return st->ok && st->status == a->reg[FS19XX_REG_STATUS] && st->digstat == a->reg[FS19XX_REG_DIGSTAT] &&
+           st->pwrctrl == a->reg[FS19XX_REG_PWRCTRL] && st->sysctrl == a->reg[FS19XX_REG_SYSCTRL] &&
+           st->volctrl == a->reg[FS19XX_REG_VOLCTRL] && st->dacctrl == a->reg[FS19XX_REG_DACCTRL];
+}
+static int left_down(void)   // what a configure leaves: powered down, muted, the blocks off
+{
+    return (m.amp[0].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN) && m.amp[0].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE &&
+           m.amp[0].reg[FS19XX_REG_SYSCTRL] == 0;
+}
+static int nothing_to_start(Fs19xx *a) {return fs19xx_start(a, 48000, 6144000, 160, 0) == Fs19xxErrState && fs19xx_start_prepare(a) == Fs19xxErrState && fs19xx_mute(a, 0) == Fs19xxErrState;}
+// One line per retry, in the order of level 5's own counter lines (writes, then reads): the step, the attempt, and the bus counters with
+// what the step added. Under 200 characters.
+static void retry_line(const Fs19xx *a, struct Counters before, const char *step, unsigned attempt, const char *what)
+{
+    char line[224];
+    const int n = snprintf(line, sizeof line, "RETRY %#x %s %u: %s: writes %u (+%u), reads %u (+%u), bus errors %u (+%u), transfers %u (+%u), "
+                    "slept %llu ms (+%llu)", a->address, step, attempt, what, a->writes, a->writes - before.writes, a->reads,
+                    a->reads - before.reads, a->bus_errors, a->bus_errors - before.errors, m.transfers, m.transfers - before.transfers,
+                    (unsigned long long)(m.slept_us / 1000), (unsigned long long)((m.slept_us - before.slept) / 1000));
+    CHECK(n > 0 && (unsigned)n < 200);
+    puts(line);
+}
+
+static void testReadBack(void)
+{
+    Fs19xx *a = &amps[0];
+    Fs19xxStatus st;
+    static uint16_t clean[256];
+
+    // One clean configure of the top left amplifier for the counts: c.writes writes, c.reads reads (the probe's two among them), one bus
+    // error (the reset request), cs of sleeps. Its read-back is six reads and nothing else: every register answered, the amplifier is down.
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk && a->state == Fs19xxReady);
+    const struct Counters c = counters(a);
+    const uint64_t cs = m.slept_us;
+    const unsigned resets = count_resets();
+    memcpy(clean, m.amp[0].reg, sizeof clean);
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && reads_the_model(&st, &m.amp[0]) && fs19xx_status_down(&st) && !fs19xx_status_running(&st));
+    CHECK(a->state == Fs19xxReady && moved(a, c, 6, 0, 0, 0) && count_resets() == resets);
+    struct Counters b;
+
+    // ---- (a) silent once after a good configure, then answering: level 5 passes on one retry. The failed try is counted, the next
+    // comes 10 ms later, and nothing else moved: no reset, no write
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    b = counters(a);
+    m.nack_reg = FS19XX_REG_STATUS; m.nack_reads = 1;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && st.ok && reads_the_model(&st, &m.amp[0]) && fs19xx_status_down(&st) && a->state == Fs19xxReady);
+    CHECK(moved(a, b, 7, 0, 1, 10000) && count_resets() == resets && m.violations == 0);
+    retry_line(a, b, "read-back", 1, "STATUS unanswered once, taken again 10 ms later: answered");
+    // each of the six registers is read within the budget
+    static const uint8_t regs[FS19XX_STATUS_FIELDS] = {FS19XX_REG_STATUS, FS19XX_REG_DIGSTAT, FS19XX_REG_PWRCTRL, FS19XX_REG_SYSCTRL,
+                                                       FS19XX_REG_VOLCTRL, FS19XX_REG_DACCTRL};
+    for (unsigned i = 0; i < FS19XX_STATUS_FIELDS; ++i) {
+        one_amp();
+        CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+        b = counters(a);
+        m.nack_reg = regs[i]; m.nack_reads = 1;
+        CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && reads_the_model(&st, &m.amp[0]) && fs19xx_status_down(&st));
+        CHECK(moved(a, b, 7, 0, 1, 10000) && count_resets() == resets);
+        char what[80];
+        snprintf(what, sizeof what, "register 0x%02x unanswered once, taken again 10 ms later: answered", regs[i]);
+        retry_line(a, b, "read-back", 1, what);
+    }
+    // the budget's last try answers (three unanswered)
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    b = counters(a);
+    m.nack_reg = FS19XX_REG_STATUS; m.nack_reads = 3;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && reads_the_model(&st, &m.amp[0]) && fs19xx_status_down(&st));
+    CHECK(moved(a, b, 9, 0, 3, 30000) && count_resets() == resets);
+    retry_line(a, b, "read-back", 1, "STATUS unanswered three times: the fourth try answered");
+    // pad2's 11:17 shape: three of the six reads get no acknowledge (STATUS, DIGSTAT and DACCTRL), each is taken again
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    b = counters(a);
+    m.fail_list[0] = (int)m.transfers; m.fail_list[1] = (int)m.transfers + 2; m.fail_list[2] = (int)m.transfers + 7; m.fail_list_n = 3;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && reads_the_model(&st, &m.amp[0]) && fs19xx_status_down(&st) && a->state == Fs19xxReady);
+    CHECK(moved(a, b, 9, 0, 3, 30000) && count_resets() == resets);
+    retry_line(a, b, "read-back", 1, "three of six reads unanswered (pad2 11:17), each taken again: answered");
+
+    // ---- (b) silent for the whole budget. One new reset, probe and configure; answering then: level 5 passes. The second attempt
+    // is a configure's own transfers again (c.writes writes, c.reads reads, its one bus error, cs of sleeps), after a first pass of
+    // four tries and before a second pass of six reads
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    b = counters(a);
+    m.nack_reg = FS19XX_REG_STATUS; m.nack_reads = 4;   // the four tries of the first pass; the read after the second configure answers
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && st.ok && reads_the_model(&st, &m.amp[0]) && fs19xx_status_down(&st) && a->state == Fs19xxReady);
+    CHECK(moved(a, b, 9 + c.reads + 6, c.writes, 4 + c.errors, 30000 + cs) && count_resets() == resets + 1);
+    CHECK(!memcmp(m.amp[0].reg, clean, sizeof clean) && m.violations == 0);   // the same configuration again, every write safe
+    CHECK(m.log[c.writes].reg == FS19XX_REG_PWRCTRL && m.log[c.writes].value == FS19XX_PWRCTRL_I2CR && !m.log[c.writes].acked &&   // the reset request,
+          m.log[c.writes + 1].value == FS19XX_PWRCTRL_PWDN && m.log[c.writes + 2].reg == FS19XX_REG_SPKCOEF);                    // then the configure
+    retry_line(a, b, "configure-again", 2, "STATUS silent through the budget: reset, probe, configure: answered");
+    // the whole first pass silent (six budgets, 180 ms): the same way back
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    b = counters(a);
+    m.silent_before = (int)m.transfers + 4 * FS19XX_STATUS_FIELDS;   // six registers, four tries each: then it answers
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && reads_the_model(&st, &m.amp[0]) && fs19xx_status_down(&st) && a->state == Fs19xxReady);
+    CHECK(moved(a, b, 24 + c.reads + 6, c.writes, 24 + c.errors, 180000 + cs) && count_resets() == resets + 1);
+    CHECK(!memcmp(m.amp[0].reg, clean, sizeof clean) && m.violations == 0);
+    m.silent_before = -1;
+    retry_line(a, b, "configure-again", 2, "silent through six budgets (180 ms): reset, probe, configure: answered");
+    // after the second configure a register gets no acknowledge once more: taken again like any other (the second reading has the
+    // budget too). The first pass is nine transfers, the second configure c.writes + c.reads, then the second reading begins
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    b = counters(a);
+    m.nack_reg = FS19XX_REG_STATUS; m.nack_reads = 4;
+    m.fail_list[0] = (int)m.transfers + 9 + (int)(c.writes + c.reads); m.fail_list_n = 1;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && reads_the_model(&st, &m.amp[0]) && fs19xx_status_down(&st) && a->state == Fs19xxReady);
+    CHECK(moved(a, b, 9 + c.reads + 7, c.writes, 5 + c.errors, 40000 + cs) && count_resets() == resets + 1);
+    retry_line(a, b, "configure-again", 2, "STATUS silent through the budget, then unanswered once more: answered");
+    m.fail_list_n = 0;
+
+    // ---- (c) silent through everything: fails closed. STATUS never answers: both budgets are spent around one reset, probe and
+    // configure (two reset requests in all, no third), the amplifier is Failed with the configuration a configure leaves (powered
+    // down, muted, the blocks off), nothing starts it, and level 5 holds all four as on a failed read before
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    b = counters(a);
+    m.fail_read_reg = FS19XX_REG_STATUS;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxErrBus && !st.ok && a->state == Fs19xxFailed && a->last_error == Fs19xxErrBus);
+    CHECK(moved(a, b, 9 + c.reads + 9, c.writes, 8 + c.errors, 60000 + cs) && count_resets() == resets + 1);
+    CHECK(left_down() && !memcmp(m.amp[0].reg, clean, sizeof clean) && m.violations == 0 && nothing_to_start(a));
+    retry_line(a, b, "configure-again", 2, "STATUS silent through both budgets: FAILED closed");
+    // a later read is an ordinary one: one try per register, no third configure
+    struct Counters d = counters(a);
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxErrBus && !st.ok && a->state == Fs19xxFailed && moved(a, d, 6, 0, 1, 0) && count_resets() == resets + 1);
+    m.fail_read_reg = -1;
+    // the amplifier is gone (nothing answers any more): six budgets, then the reset's five tries (its request, its read and the
+    // power-down: three errors each), the shut-down's three writes: no second reading, Failed
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    b = counters(a);
+    m.amp[0].present = 0;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxErrBus && !st.ok && a->state == Fs19xxFailed);
+    CHECK(moved(a, b, 24 + 5, 10 + 3, 24 + 15 + 3, 180000 + 75000 + FS19XX_STOP_WAIT_US) && nothing_to_start(a));
+    retry_line(a, b, "configure-again", 2, "amplifier gone: the reset never completes: FAILED closed");
+    m.amp[0].present = 1;
+    // the second attempt's probe gets no answer (DEVID): Absent, nothing written past the reset
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    b = counters(a);
+    m.nack_reg = FS19XX_REG_STATUS; m.nack_reads = 4; m.fail_read_reg = FS19XX_REG_DEVID;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxErrBus && !st.ok && a->state == Fs19xxAbsent && a->last_error == Fs19xxErrTimeout);
+    CHECK(moved(a, b, 9 + 2 + 20, 2, 4 + 1 + 20, 30000 + 15000 + 100000) && count_resets() == resets + 1);
+    CHECK(m.amp[0].reg[0x1a] == 0 && m.amp[0].reg[FS19XX_REG_PWRCTRL] == FS19XX_PWRCTRL_PWDN && nothing_to_start(a));   // reset, not configured
+    retry_line(a, b, "configure-again", 2, "no DEVID after the reset (100 ms): FAILED closed");
+    // the second configure's first table write stays unanswered (its four tries): shut down, Failed, no second reading
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    b = counters(a);
+    for (unsigned i = 0; i < 4; ++i) m.fail_list[i] = (int)m.transfers + (int)i;   // the four tries of the first pass's STATUS
+    m.fail_list_n = 4;
+    m.fail_reg = 0x1a;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxErrBus && !st.ok && a->state == Fs19xxFailed && a->last_error == Fs19xxErrBus);
+    CHECK(moved(a, b, 9 + 2 + 2, 2 + 1 + 4 + 3, 4 + 1 + 4, 30000 + 15000 + 30000 + FS19XX_STOP_WAIT_US));
+    CHECK(left_down() && m.amp[0].reg[0x1a] == 0 && m.amp[0].reg[0x1c] == 0 && count_resets() == resets + 1 && m.violations == 0 && nothing_to_start(a));
+    retry_line(a, b, "configure-again", 2, "the second configure's write stays unanswered: FAILED closed");
+    m.fail_reg = -1; m.fail_list_n = 0;
+
+    // ---- (d) the earlier shapes stand (testBootRetry runs them), and a configure that failed on its preset's budget is not read
+    // back: an ordinary read, no second attempt
+    one_amp();
+    m.fail_reg = 0x1a;
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxErrBus && a->state == Fs19xxFailed);
+    b = counters(a);
+    m.fail_reg = -1;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && st.ok && a->state == Fs19xxFailed && moved(a, b, 6, 0, 0, 0) && count_resets() == resets);
+
+    // ---- (e) the read-back is the first status read after a configure, and only that. After one that passed, or after a start, a
+    // read that gets no acknowledge is one transfer as before (the level-6 poll keeps its own retry): no budget, no configure
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk && fs19xx_read_status(a, &st) == Fs19xxOk);
+    b = counters(a);
+    m.nack_reg = FS19XX_REG_STATUS; m.nack_reads = 1;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxErrBus && !st.ok && moved(a, b, 6, 0, 1, 0) && count_resets() == resets && a->state == Fs19xxReady);
+    one_amp();
+    CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
+    m.allow_power = 1;
+    CHECK(fs19xx_start(a, 48000, 6144000, 160, 0) == Fs19xxOk);
+    m.allow_power = 0;
+    b = counters(a);
+    m.nack_reg = FS19XX_REG_STATUS; m.nack_reads = 1;
+    CHECK(fs19xx_read_status(a, &st) == Fs19xxErrBus && moved(a, b, 6, 0, 1, 0) && count_resets() == resets && a->state == Fs19xxPlaying);
+
+    // ---- four amplifiers as level 5 reads them: three answer and are down; the fourth is gone and fails closed on its own
+    CHECK(configure_all(0) == 0);
+    m.amp[3].present = 0;
+    Fs19xxStatus st4[4];
+    unsigned failed = 0;
+    for (int i = 0; i < 4; ++i) if (fs19xx_read_status(&amps[i], &st4[i])) failed |= 1u << i;
+    CHECK(failed == 0x8 && !st4[3].ok && amps[3].state == Fs19xxFailed && nothing_to_start(&amps[3]));
+    for (int i = 0; i < 3; ++i) CHECK(st4[i].ok && fs19xx_status_down(&st4[i]) && amps[i].state == Fs19xxReady);
+    m.amp[3].present = 1;
+    CHECK(m.violations == 0);
+}
+
 
 static int hex_is(const uint8_t d[32], const char *hex)
 {
@@ -570,6 +804,7 @@ int main(void)
     testStartStop();
     testFailures();
     testBootRetry();
+    testReadBack();
     printf("PASS fs19xx: %u checks\n", checks);
     return 0;
 }
