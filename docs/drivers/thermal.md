@@ -196,10 +196,16 @@ PianoA830 is inert. The GPU's own caps stay PianoA830's (its default 342 MHz = P
 wake as unsustainable), `shutdownSystem()` (kIOReturnUnsupported in k27); macOS thermal pressure is a userspace notification: no
 clean KPI. The shutdown is the kernel's own halt path `reboot_kernel(RB_HALT)`: processes signalled, disks synced and unmounted,
 IOKit's shutdown notifications (IOPMrootDomain `handlePlatformHaltRestart`), PSCI SYSTEM_OFF (k27 0053).
-CPU load: XNU's per-processor idle time from `processor_info(cpu_to_processor(i), PROCESSOR_CPU_LOAD_INFO)` (recount, 1/hz s ticks:
-±10 ms per 100 ms tick), busy = (wall - idle - PianoThermal's own time on that core) / wall, the busiest core per cluster
-(`Governor.h` CoreLoad; since 2026-11-12: the thread's polls, SCMI waits and load reads are timed and left out, the window that
-holds the per-core clock measurement makes no decision, and a tick without a busy figure is no decision instead of a 0 % one).
+CPU load: XNU's per-processor active time from `processor_info(cpu_to_processor(i), PROCESSOR_CPU_LOAD_INFO)` (recount, 1/hz s ticks:
+±10 ms per 100 ms tick; `cpu_ticks[USER] + [SYSTEM] + [NICE]`, times 1e9/hz), busy = (active - PianoThermal's own time on that core,
+at least 0, at most the wall time) / wall, the busiest core per cluster (`Governor.h` `busyPermilleActive`, `CoreLoad`; since
+2026-11-12: the thread's polls, SCMI waits and load reads are timed and left out, the window that holds the per-core clock measurement
+makes no decision, and a tick without a busy figure is no decision instead of a 0 % one). Since 2026-12-10 the idle ticks are not read:
+`wall - idle` read 96-100 % busy on near-idle cores at the display-on desktop, so under High Power's ceiling (the table top) the
+down-step (3 low ticks) never fired and both clusters sat at 3532 / 4320 MHz (about 2.5-3 W). Nor is active / (sum of the ticks) used: it
+inflates where idle undercounts. A counter that goes backwards, a zero or backwards wall clock, or a rebase gives no figure (-1).
+The ramp (hispeed, "up at once"), `downTicks` 3, the 5 ms tick, the launch / input boost floors and the High Power ceiling are unchanged
+(`thermal_host.cpp` testActiveTicks).
 Power source: the `IOPMPowerSource`'s `ExternalConnected` (PianoPower with `piano-power-ps=1`), unknown = battery caps. Polling
 tiers (`Cluster.h` pollTier): base 1 s (the governor's 100 ms tick when it runs); 250 ms once the hottest sensor reaches 70 C;
 10 ms (Linux's passive polling) while any sensor is within 10 C of its trip (cpu-* zones: of the 90 C ceiling, so from 80 C), a
@@ -397,7 +403,7 @@ clusters stay at the level the boot stages left (open question 1).
 7. Does `reboot_kernel(RB_HALT)` power the tablet off natively (PSCI SYSTEM_OFF under Gunyah)? (one deliberate test, owner present.)
 8. Is ±10 ms idle accounting enough for the governor, or does it need recount's mach-time idle (a k27 helper)? (the `gov` session's
    residency and the touch feel.) 2026-11-12: the 94-99 % readings of P9 were not this (§8 item 8: a real spinner); an idle core reads
-   up to 10 % from the quantisation (host-tested), harmless with the 80 % target.
+   up to 10 % from the quantisation (host-tested), harmless with the 80 % target. Since 2026-12-10 busy comes from the active ticks (§ CPU load).
 
 ### 11. Licence note
 

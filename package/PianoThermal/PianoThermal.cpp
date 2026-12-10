@@ -486,7 +486,7 @@ struct Cpu {
   uint32_t phys;
   processor_t processor;
   uint64_t selfNs;           // this thread's own time on the core (noteSelf), cumulative
-  CoreLoad load;             // the load window (Governor.h): idle and own time at the last reading
+  CoreLoad load;             // the load window (Governor.h): active and own time at the last reading
   int32_t busy;              // the last window's busy per mille (-1 none): the WALT-like demand's input (Perf.h WaltCore)
   perf::WaltCore walt;
 };
@@ -532,15 +532,17 @@ bool processorRunning(processor_t p)
   return p && processor_info(p, PROCESSOR_BASIC_INFO, &host, processor_info_t(&info), &count) == KERN_SUCCESS && info.running;
 }
 
-// The idle time of one core in ns (XNU's per-processor recount idle time, in scheduler ticks of 1/hz s: processor_info's
-// PROCESSOR_CPU_LOAD_INFO, the same numbers host_processor_info gives top(1)).
-bool idleNs(processor_t p, uint64_t &ns)
+// The active (USER + SYSTEM + NICE) time of one core in ns (XNU's per-processor recount, in scheduler ticks of 1/hz s:
+// processor_info's PROCESSOR_CPU_LOAD_INFO, the same numbers host_processor_info gives top(1)). The idle ticks are not used: the
+// display-on desktop undercounts them and "wall - idle" read ~96-100 % busy there.
+bool activeNs(processor_t p, uint64_t &ns)
 {
   processor_cpu_load_info_data_t info;
   mach_msg_type_number_t count = PROCESSOR_CPU_LOAD_INFO_COUNT;
   host_t host;
   if (!p || processor_info(p, PROCESSOR_CPU_LOAD_INFO, &host, processor_info_t(&info), &count) != KERN_SUCCESS) return false;
-  ns = uint64_t(info.cpu_ticks[CPU_STATE_IDLE]) * (1000000000ull / uint64_t(hz > 0 ? hz : 100));
+  const uint64_t ticks = uint64_t(info.cpu_ticks[CPU_STATE_USER]) + info.cpu_ticks[CPU_STATE_SYSTEM] + info.cpu_ticks[CPU_STATE_NICE];
+  ns = ticks * (1000000000ull / uint64_t(hz > 0 ? hz : 100));
   return true;
 }
 
@@ -552,14 +554,14 @@ void domainBusy(int32_t busy[kDomains])
   const uint64_t now = nowNs();
   for (unsigned i = 0; i < gCpuCount; ++i) {
     Cpu &c = gCpus[i];
-    uint64_t idle = 0;
-    if (c.domain >= kDomains || !idleNs(c.processor, idle)) {
+    uint64_t active = 0;
+    if (c.domain >= kDomains || !activeNs(c.processor, active)) {
       c.load.fail();
       c.walt.reset();
       c.busy = -1;
       continue;
     }
-    const int32_t b = c.load.read(now, idle, c.selfNs, gRebase);
+    const int32_t b = c.load.read(now, active, c.selfNs, gRebase);
     if (b < 0) c.walt.reset();
     c.busy = b;
     if (b > busy[c.domain]) busy[c.domain] = b;

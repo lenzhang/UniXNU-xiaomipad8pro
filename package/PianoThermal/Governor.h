@@ -21,7 +21,7 @@
 //   5 C under the ceiling) -> one level up per riseMs (1 s); in between
 //   held; at the critical threshold (125 C - piano-thermal-margin), without a reading, or in PianoThermal's critical state ->
 //   the slowest level at once. The ceiling holds at every piano-thermal level (piano-cpufreq implies the level 1 readout).
-// busy excludes PianoThermal's own work (busyPermilleExcluding); a window with the per-core clock measurement in it is dropped.
+// busy is the active ticks without PianoThermal's own work (busyPermilleActive); a window with the per-core clock measurement in it is dropped.
 #ifndef PIANO_THERMAL_GOVERNOR_H
 #define PIANO_THERMAL_GOVERNOR_H
 #include <stdint.h>
@@ -488,33 +488,34 @@ inline BoostBackoffEvent boostBackoff(BoostBackoff &b, int32_t hottestDeci, uint
   return BoostBackoffEvent::none;
 }
 
-// Per mille busy of one core over a window: wall time minus its idle time and minus the time PianoThermal's own thread ran on that
-// core in the window (its sensor polls, SCMI waits and load reads: P9 of 2026-11-12, the governor must not count its own work as
-// load), all in the same unit, clamped.
-inline uint32_t busyPermilleExcluding(uint64_t wall, uint64_t idle, uint64_t self)
+// Per mille busy of one core over a window: its active time (the scheduler's USER + SYSTEM + NICE ticks, in ns) minus the time
+// PianoThermal's own thread ran on that core in the window (its sensor polls, SCMI waits and load reads: P9 of 2026-11-12, the
+// governor must not count its own work as load), over the wall time, all in the same unit, clamped to [0, wall]. The idle ticks are
+// not read: where they undercount (the display-on desktop, 2026-12-10) "wall - idle" read ~96-100 % on a near-idle core and the
+// governor never stepped down. Nor is active / (the sum of the ticks) used: that inflates when idle undercounts.
+inline uint32_t busyPermilleActive(uint64_t wall, uint64_t active, uint64_t self)
 {
   if (!wall) return 0;
-  if (idle >= wall) return 0;
-  const uint64_t used = wall - idle;
-  if (self >= used) return 0;
-  const uint64_t busy = used - self;
+  if (self >= active) return 0;
+  uint64_t busy = active - self;
+  if (busy >= wall) return 1000;
   if (busy > UINT64_MAX / 1000) return uint32_t((busy >> 10) * 1000 / (wall >> 10));
   return uint32_t(busy * 1000 / wall);
 }
-inline uint32_t busyPermille(uint64_t wall, uint64_t idle) { return busyPermilleExcluding(wall, idle, 0); }
 
-// One core's load window between two readings (PianoThermal.cpp domainBusy): its idle time and PianoThermal's own time on it, both
+// One core's load window between two readings (PianoThermal.cpp domainBusy): its active time and PianoThermal's own time on it, both
 // cumulative, in ns. read() returns the window's busy per mille with the own time left out, or -1 when there is no window: the
-// first reading, a reading after a failure or counter discontinuity, or one with rebase set after wake or a clock measurement.
+// first reading, a reading after a failure or counter discontinuity (a counter that went backwards, a zero or backwards wall clock),
+// or one with rebase set after wake or a clock measurement.
 struct CoreLoad {
-  uint64_t idleNs = 0, selfNs = 0, atNs = 0;
+  uint64_t activeNs = 0, selfNs = 0, atNs = 0;
   bool ok = false;
-  int32_t read(uint64_t nowNs, uint64_t idleNow, uint64_t selfNow, bool rebase)
+  int32_t read(uint64_t nowNs, uint64_t activeNow, uint64_t selfNow, bool rebase)
   {
     int32_t busy = -1;
-    if (ok && !rebase && nowNs > atNs && idleNow >= idleNs && selfNow >= selfNs)
-      busy = int32_t(busyPermilleExcluding(nowNs - atNs, idleNow - idleNs, selfNow - selfNs));
-    idleNs = idleNow;
+    if (ok && !rebase && nowNs > atNs && activeNow >= activeNs && selfNow >= selfNs)
+      busy = int32_t(busyPermilleActive(nowNs - atNs, activeNow - activeNs, selfNow - selfNs));
+    activeNs = activeNow;
     selfNs = selfNow;
     atNs = nowNs;
     ok = true;

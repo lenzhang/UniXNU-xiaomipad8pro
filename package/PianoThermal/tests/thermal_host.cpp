@@ -878,34 +878,38 @@ static ThermalInput cut() { return {true, 150, 200, true}; }
 // P9 (2026-11-12): the load window leaves PianoThermal's own time out, and the window with the clock measurement makes no decision.
 static void testLoadWindow()
 {
-  CHECK(busyPermilleExcluding(100, 25, 0) == 750 && busyPermilleExcluding(100, 25, 25) == 500);
-  CHECK(busyPermilleExcluding(100, 25, 75) == 0 && busyPermilleExcluding(100, 25, 200) == 0);   // own time >= used: 0, no wrap
-  CHECK(busyPermilleExcluding(100, 100, 5) == 0 && busyPermilleExcluding(0, 0, 0) == 0);
+  CHECK(busyPermilleActive(100, 75, 0) == 750 && busyPermilleActive(100, 75, 25) == 500);
+  CHECK(busyPermilleActive(100, 25, 25) == 0 && busyPermilleActive(100, 25, 200) == 0);   // own time >= active: 0, no wrap
+  CHECK(busyPermilleActive(100, 0, 5) == 0 && busyPermilleActive(0, 0, 0) == 0 && busyPermilleActive(0, 50, 0) == 0);
+  CHECK(busyPermilleActive(100, 100, 0) == 1000 && busyPermilleActive(100, 150, 0) == 1000);   // more active than wall: full, not >1000
   const uint64_t ms = 1000000;
   CoreLoad c;
   CHECK(c.read(0, 0, 0, false) == -1);                               // the first reading only starts the window
-  // a core idle but for the governor's own 10 ms polls (100 us each over 100 ms: 1 ms): 0 busy, not 1 %
-  CHECK(c.read(100 * ms, 99 * ms, 1 * ms, false) == 0);
+  // a core idle but for the governor's own 10 ms polls (100 us each over 100 ms: 1 ms; the scheduler books them as active): 0 busy
+  CHECK(c.read(100 * ms, 1 * ms, 1 * ms, false) == 0);
   // the same core with a spinner for half the window, plus the polls: 50 %, the polls not counted
-  CHECK(c.read(200 * ms, 99 * ms + 49 * ms, 2 * ms, false) == 500);
+  CHECK(c.read(200 * ms, 1 * ms + 51 * ms, 2 * ms, false) == 500);
   // the clock measurement ran on every core (2 ms of adds here, outside the own-time count): the window is dropped
-  CHECK(c.read(300 * ms, 147 * ms + 98 * ms, 2 * ms, true) == -1);
-  CHECK(c.read(400 * ms, 245 * ms + 100 * ms, 2 * ms, false) == 0);   // the next window is a normal one again
+  CHECK(c.read(300 * ms, 52 * ms + 2 * ms, 2 * ms, true) == -1);
+  CHECK(c.read(400 * ms, 54 * ms, 2 * ms, false) == 0);              // the next window is a normal one again
   // a failed reading: the next reading starts a window instead of spanning the gap
   c.fail();
-  CHECK(c.read(500 * ms, 345 * ms + 10 * ms, 2 * ms, false) == -1 && c.read(600 * ms, 355 * ms + 100 * ms, 2 * ms, false) == 0);
-  // the 10 ms scheduler-tick quantisation of the idle time (PianoThermal.cpp idleNs) shows as up to 10 % on an idle core; no wrap when
-  // a later reading's idle exceeds the wall time
-  CHECK(c.read(700 * ms, 455 * ms + 90 * ms, 2 * ms, false) == 100 && c.read(800 * ms, 545 * ms + 110 * ms, 2 * ms, false) == 0);
-  CHECK(c.read(900 * ms, 0, 2 * ms, false) == -1);                   // idle counter wrapped or reset
-  CHECK(c.read(1000 * ms, 99 * ms, 3 * ms, false) == 0);
-  CHECK(c.read(1100 * ms, 199 * ms, 0, false) == -1);                // self-time counter reset
-  CHECK(c.read(1200 * ms, 299 * ms, 0, false) == 0);
-  CHECK(c.read(60000 * ms, 299 * ms, 0, true) == -1);                // first reading after wake
-  CHECK(c.read(60100 * ms, 399 * ms, 0, false) == 0);
-  CHECK(c.read(60000 * ms, 400 * ms, 0, false) == -1);               // backwards wall clock
-  CHECK(c.read(60100 * ms, 500 * ms, 0, false) == 0);
-  CHECK(busyPermille(UINT64_MAX, 0) == 1000);
+  CHECK(c.read(500 * ms, 64 * ms, 2 * ms, false) == -1 && c.read(600 * ms, 64 * ms, 2 * ms, false) == 0);
+  // the 10 ms scheduler-tick quantisation of the active time (PianoThermal.cpp activeNs) shows as up to 10 % on a 100 ms window
+  CHECK(c.read(700 * ms, 74 * ms, 2 * ms, false) == 100);
+  CHECK(c.read(800 * ms, 74 * ms, 2 * ms, false) == 0);
+  CHECK(c.read(900 * ms, 0, 2 * ms, false) == -1);                   // active counter wrapped or reset (a 32-bit tick count wrapping)
+  CHECK(c.read(1000 * ms, 1 * ms, 3 * ms, false) == 0);
+  CHECK(c.read(1100 * ms, 11 * ms, 0, false) == -1);                 // self-time counter reset
+  CHECK(c.read(1200 * ms, 11 * ms, 0, false) == 0);
+  CHECK(c.read(60000 * ms, 11 * ms, 0, true) == -1);                 // first reading after wake
+  CHECK(c.read(60100 * ms, 11 * ms, 0, false) == 0);
+  CHECK(c.read(60000 * ms, 12 * ms, 0, false) == -1);                // backwards wall clock
+  CHECK(c.read(60100 * ms, 12 * ms, 0, false) == 0);
+  CHECK(c.read(60100 * ms, 13 * ms, 0, false) == -1);                // zero-length window: no division
+  CHECK(c.read(60100 * ms + 1, 13 * ms, 0, false) == 0);             // a one-ns window with no new ticks
+  CHECK(c.read(60100 * ms + 2, 13 * ms + 10 * ms, 0, false) == 1000);   // a tick in a tiny window: full, clamped
+  CHECK(busyPermilleActive(UINT64_MAX, UINT64_MAX - 1, 0) == 999 || busyPermilleActive(UINT64_MAX, UINT64_MAX - 1, 0) == 1000);
   // the governor: a tick without a busy figure is no decision (enforce only); the old code made it a 0 % tick, a step down
   GovernorConfig gv;
   gv.externalKhz = capKhz(4089);
@@ -915,9 +919,115 @@ static void testLoadWindow()
   CHECK(g.tick({1000, PowerSource::external}) == 14 && g.level() == 14);
 }
 
+// 2026-12-10: the per-core busy is read from the active (USER + SYSTEM + NICE) ticks, not from wall - idle. The model of one window of
+// the scheduler's tick counts (hz = 100, so 10 ms a tick) through CoreLoad into the governor under the High Power ceiling (the table top).
+struct TickShape { uint64_t user, sys, nice, idle; };
+static const uint64_t kTickNs = 10 * 1000000ull;   // 1e9 / hz, hz = 100
+static const uint64_t kWindowNs = 1000 * 1000000ull;
+// the old busy: wall - idle - self (what PianoThermal.cpp computed before), for the fail-before half
+static uint32_t legacyBusy(uint64_t wall, uint64_t idle, uint64_t self)
+{
+  if (!wall || idle >= wall) return 0;
+  const uint64_t used = wall - idle;
+  return self >= used ? 0 : uint32_t((used - self) * 1000 / wall);
+}
+static GovernorConfig highPower()
+{
+  GovernorConfig gv;
+  gv.externalKhz = capKhz(4320);       // High Power: the cap is the table top
+  gv.hispeedKhz = 4320000;             // the ramp is at once
+  return gv;
+}
+
+static void testActiveTicks()
+{
+  // (a) the captured display-on desktop idle: the idle ticks undercount (4 of the 100 in a second) while the active ticks are 1-3 %.
+  const TickShape shape = {1, 1, 0, 4};
+  const uint64_t activeNs = (shape.user + shape.sys + shape.nice) * kTickNs;
+  CHECK(legacyBusy(kWindowNs, shape.idle * kTickNs, 0) == 960);   // the old formula: ~96 % busy on an idle core
+  Governor oldG, newG;
+  oldG.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 15);
+  newG.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 15);
+  CoreLoad load;
+  CHECK(load.read(0, 0, 0, false) == -1);
+  for (int i = 1; i <= 6; ++i) {
+    const int32_t b = load.read(i * kWindowNs, i * activeNs, 0, false);
+    CHECK(b == 20);                                                     // 2 ticks in 100: 20 per mille
+    oldG.tick(tick(legacyBusy(kWindowNs, shape.idle * kTickNs, 0), PowerSource::external));
+    newG.tick(tick(uint32_t(b), PowerSource::external));
+    if (i < 3) CHECK(newG.level() == 15);                              // downTicks (3): two low ticks hold
+  }
+  CHECK(oldG.level() == 15);                                           // before: pinned at the top for ever
+  CHECK(newG.level() == 0);                                            // after: the slowest after the third tick
+  // the down-step is on the third tick exactly
+  Governor g3;
+  g3.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 15);
+  CHECK(g3.tick(tick(20, PowerSource::external)) == 15 && g3.tick(tick(20, PowerSource::external)) == 15);
+  CHECK(g3.tick(tick(20, PowerSource::external)) == 0);
+  // the pad1 dark-idle shape of the live check (200.77 ticks in 2.007652 s): the active ticks alone give the true 25 / 9 per mille
+  const uint64_t wall = 2007652000ull;
+  CHECK(busyPermilleActive(wall, 5 * kTickNs, 0) == 24 && busyPermilleActive(wall, 2 * kTickNs, 0) == 9);
+  CHECK(busyPermilleActive(wall, 0, 0) == 0);
+  // an idle that undercounts changes nothing: the same active ticks with any idle give the same busy (idle is not an input)
+  CoreLoad l2;
+  l2.read(0, 0, 0, false);
+  CHECK(l2.read(kWindowNs, 3 * kTickNs, 0, false) == 30);
+
+  // (b) own time over the active time: 0, not an unsigned wrap
+  CoreLoad s;
+  s.read(0, 0, 0, false);
+  CHECK(s.read(kWindowNs, 2 * kTickNs, 50 * 1000000ull, false) == 0);          // 20 ms active, 50 ms own
+  CHECK(s.read(2 * kWindowNs, 4 * kTickNs, 100 * 1000000ull, false) == 0);     // 20 ms active, 50 ms own again
+  CHECK(s.read(3 * kWindowNs, 24 * kTickNs, 100 * 1000000ull, false) == 200);  // then 200 ms of real work, no own time
+  CHECK(busyPermilleActive(kWindowNs, 10 * kTickNs, 10 * kTickNs) == 0 && busyPermilleActive(kWindowNs, 0, UINT64_MAX) == 0);
+  CHECK(busyPermilleActive(kWindowNs, 10 * kTickNs, 9 * kTickNs) == 10);       // active just over own: the difference
+
+  // (c) 80-100 % active: the instant ramp, from the bottom to the ceiling on the first tick
+  const uint32_t actives[] = {90, 95, 100};
+  for (uint32_t ticks : actives) {
+    CoreLoad r;
+    r.read(0, 0, 0, false);
+    const int32_t b = r.read(kWindowNs, ticks * kTickNs, 0, false);
+    CHECK(b == int32_t(ticks * 10));
+    Governor up;
+    up.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 0);
+    CHECK(up.tick(tick(uint32_t(b), PowerSource::external)) == 15);
+  }
+  {
+    CoreLoad r;
+    r.read(0, 0, 0, false);
+    const int32_t b = r.read(kWindowNs, 80 * kTickNs, 0, false);
+    CHECK(b == 800);
+    Governor top;
+    top.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 15);
+    CHECK(top.tick(tick(uint32_t(b), PowerSource::external)) == 15 && top.tick(tick(uint32_t(b), PowerSource::external)) == 15 &&
+          top.tick(tick(uint32_t(b), PowerSource::external)) == 15);   // 80 % at the top holds it (no down-step)
+  }
+  // more active ticks than wall time (the 10 ms quantisation): full, never over 1000
+  CoreLoad q;
+  q.read(0, 0, 0, false);
+  CHECK(q.read(kWindowNs / 2, 100 * kTickNs, 0, false) == 1000);
+  // the boost floors are the governor's own (Governor floor): an idle window under a floor stays at the floor
+  GovernorConfig fl = highPower();
+  fl.floorKhz = 1958400;
+  Governor f;
+  f.init(CpuMode::govern, fl, kNcc1, 16, 15, 15);
+  for (int i = 0; i < 4; ++i) f.tick(tick(20, PowerSource::external));
+  CHECK(f.khz(f.level()) >= 1958400);
+
+  // (d) zero or tiny wall, a wrapped counter, a backwards clock: no decision (-1) or 0, never a division by zero
+  CoreLoad z;
+  CHECK(z.read(5 * kWindowNs, 7 * kTickNs, 0, false) == -1);
+  CHECK(z.read(5 * kWindowNs, 9 * kTickNs, 0, false) == -1);       // wall 0
+  CHECK(z.read(5 * kWindowNs + 1, 9 * kTickNs, 0, false) == 0);    // wall 1 ns, no active ticks: 0
+  CHECK(z.read(5 * kWindowNs + 2, 8 * kTickNs, 0, false) == -1);   // active went backwards (counter wrap)
+  CHECK(z.read(5 * kWindowNs + 1, 8 * kTickNs, 0, false) == -1);   // wall went backwards
+  CHECK(busyPermilleActive(0, 1, 0) == 0 && busyPermilleActive(1, 0, 0) == 0 && busyPermilleActive(1, kTickNs, 0) == 1000);
+  CHECK(busyPermilleActive(1, UINT64_MAX, 0) == 1000 && busyPermilleActive(UINT64_MAX, UINT64_MAX, 1) == 1000);
+}
+
 static void testGovernor()
 {
-  CHECK(busyPermille(100, 25) == 750 && busyPermille(100, 100) == 0 && busyPermille(100, 150) == 0 && busyPermille(0, 0) == 0);
   CHECK(capKhz(1785) == 1785999 && capKhz(0) == 0);
   GovernorConfig gc;
   gc.capKhz = capKhz(1958);
@@ -2765,6 +2875,7 @@ int main(int argc, char **argv)
   testScmiSleep();
   testActivityCadence();
   testLoadWindow();
+  testActiveTicks();
   testGovernor();
   testScmiRetry();
   testThermalBoostHandoffs();
