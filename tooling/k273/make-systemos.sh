@@ -98,6 +98,7 @@ UUID=$($DISKOF uuid "$VOLUME")
 sync
 diskutil unmount "$M" > /dev/null
 hdiutil detach "$WHOLE" > /dev/null
+unset "DISKS[$((${#DISKS[@]} - 1))]"
 SHA=$(shasum -a 256 "$OUT" | cut -d' ' -f1)
 printf '{"volume_uuid": "%s", "size": %s, "sha256": "%s"}\n' "$UUID" "$(stat -f %z "$OUT")" "$SHA" > "$OUT.json"
 cat "$OUT.json"
