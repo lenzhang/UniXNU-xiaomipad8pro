@@ -1,0 +1,400 @@
+{
+  "A2 native xHCI": {
+    "entry": "com.unixnu.driver.PianoXhciHost",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "PianoXhciHost"
+    ]
+  },
+  "AMFI launch constraint getters": {
+    "entry": "com.apple.kernel",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_launch_constraint_data_get_is_exec",
+      "_launch_constraint_data_get_caller_is_platform_binary",
+      "_launch_constraint_data_get_caller_is_xpc_launcher"
+    ]
+  },
+  "CDSP PAS and GLINK": {
+    "entry": "com.unixnu.driver.PianoCdsp",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_piano_cdsp_start",
+      "_piano_cdsp_glink_open"
+    ]
+  },
+  "Chrome helper grant entry": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "Google Chrome He"
+    ]
+  },
+  "DMA4 cursor boot switch": {
+    "entry": "com.unixnu.driver.NativeGopDisplay",
+    "section": [
+      "__TEXT",
+      "__const"
+    ],
+    "strings": [
+      "native-gop-display-cursor-plane"
+    ]
+  },
+  "DP desktop handoff and panel MDP clock floor": {
+    "branches": [
+      "__ZN8pianodpu24flipYieldDirectAndCursorEP9lck_mtx_tj",
+      "__ZN8pianodpu2dp16dpPanelMdpTargetEy"
+    ],
+    "entry": "com.unixnu.driver.PianoDpu",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "__ZN8pianodpu24flipYieldDirectAndCursorEP9lck_mtx_tj",
+      "__ZN8pianodpu2dp16dpPanelMdpTargetEy"
+    ]
+  },
+  "DPU verified mode switch": {
+    "entry": "com.unixnu.driver.PianoDpu",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "Hz verified, both links"
+    ]
+  },
+  "Direct scanout and cursor jobs": {
+    "entry": "com.unixnu.driver.NativeGopDisplay",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "__ZN16NativeGopDisplay12runDirectJobERKN10gopcompose3JobEbbRbPb",
+      "__ZN16NativeGopDisplay12runCursorJobERKN10gopcompose3JobEP9IOSurfaceS5_RKNS0_7OverlayERKNS0_4RectEbRb"
+    ]
+  },
+  "DpResumeFence requires a fresh UCSI status after wake": {
+    "branches": [
+      "_piano_usbc_dp_hold_for_sleep"
+    ],
+    "entry": "com.unixnu.driver.PianoPower",
+    "hex": [
+      "696a45f96a7245f93f010aeb8900005416008052"
+    ],
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "__ZN10PianoPower13publishDpUsbcEy",
+      "_piano_usbc_dp_hold_for_sleep"
+    ]
+  },
+  "FS19xx status retry helpers": {
+    "entry": "com.unixnu.driver.PianoAudio",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_fs19xx_configure",
+      "_fs19xx_read_status",
+      "_fs19xx_read_status_field"
+    ]
+  },
+  "FastRPC DMA pool and invoke plan": {
+    "entry": "com.unixnu.driver.PianoFastrpc",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_pf_pool_init",
+      "_pf_init_create_plan"
+    ]
+  },
+  "GOP deferred mode restore failure path": {
+    "entry": "com.unixnu.driver.NativeGopDisplay",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "deferred display mode restore failed"
+    ]
+  },
+  "GOP pre-power native mode restore": {
+    "entry": "com.unixnu.driver.NativeGopDisplay",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "__ZN16NativeGopDisplay18restoreDynamicModeEv"
+    ]
+  },
+  "GPLite and linear direct scanout": {
+    "entry": "com.unixnu.driver.NativeGopDisplay",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "IOMFBSupportsGPLite",
+      "direct scanout format refusal"
+    ]
+  },
+  "GPU LLCC audit with SCID routing disabled": {
+    "entry": "com.unixnu.driver.PianoA830",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "GPU LLCC readback armed after mode 4; SCID 9/11 routing off"
+    ]
+  },
+  "GPU LLCC live register audit": {
+    "branches": [
+      "_Sm8750LlccInspectGpu"
+    ],
+    "entry": "com.unixnu.driver.PianoA830",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_Sm8750LlccInspectGpu"
+    ]
+  },
+  "HEVC Main PSC profile-2 compatibility": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "hex": [
+      "3f0100714009487a0009427ae8179f1a"
+    ],
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ]
+  },
+  "Native timings 1000 at 120 Hz, 1001 at 60 Hz, 1002 at 144 Hz": {
+    "entry": "com.unixnu.driver.NativeGopDisplay",
+    "hex": [
+      "e803000078000000e90300003c000000ea03000090000000"
+    ],
+    "section": [
+      "__TEXT",
+      "__const"
+    ]
+  },
+  "Persistent NVRAM flush": {
+    "entry": "com.unixnu.driver.NativeUfs",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "__ZN20PianoNvramController5flushEv"
+    ]
+  },
+  "PianoAudio LPI playback and Defect B": {
+    "entry": "com.unixnu.driver.PianoAudio",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "piano-audio-lpi",
+      "sleep-contract1: owner done; sleep requests acknowledged at once"
+    ]
+  },
+  "PianoAudio buffered owner and assertion release": {
+    "entry": "com.unixnu.driver.PianoAudio",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_audio_live_tick",
+      "_piano_audio_live_prepare",
+      "_piano_audio_power_inactive",
+      "_piano_audio_power_release"
+    ]
+  },
+  "PianoVideo bounded terminal drain": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "terminal Demt session %u token %llu request %llu unacknowledged"
+    ]
+  },
+  "RAM Data split I/O": {
+    "entry": "com.unixnu.driver.NativeRamBlock",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "depth_live=%u",
+      "split_sets=%u"
+    ]
+  },
+  "SDAM halt trace": {
+    "entry": "com.apple.kernel",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_piano_halt_stage",
+      "_piano_halt_orderly_enter",
+      "_piano_halt_reset_site"
+    ]
+  },
+  "Second aerial decoder": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "beside healthy aerials session",
+      "encoder parks aerials session"
+    ]
+  },
+  "Thermal CPU sampling and ADC": {
+    "entry": "com.unixnu.driver.PianoThermal",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "piano_cpufreq_state",
+      "cpu_therm"
+    ]
+  },
+  "Transport-lifetime IOSurface client checkout": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "hex": [
+      "a83640f9a80000b409414039c9080037080540f9a8ffffb5"
+    ],
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ]
+  },
+  "Video concurrent pixel bank": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "pixel bank %u",
+      "reason load mbpf",
+      "piano-video-wide-decode"
+    ]
+  },
+  "Video encode and decode entry points": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_piano_video_native_encoder_prepare",
+      "_piano_video_native_wide_hevc",
+      "_piano_video_native_slot_count"
+    ]
+  },
+  "Wi-Fi Ethernet peer integration": {
+    "entry": "com.unixnu.driver.PianoWifiEthernet",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "__ZN17PianoWifiEthernet5startEP9IOService"
+    ]
+  },
+  "Wi-Fi HE160 and HE80 span decisions": {
+    "entry": "com.unixnu.driver.PianoWifi",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "160 MHz unavailable for this HE peer or domain",
+      "piano-wifi-160mhz"
+    ]
+  },
+  "Wi-Fi menu HE profile": {
+    "entry": "com.unixnu.driver.PianoWifi",
+    "section": [
+      "__TEXT",
+      "__cstring"
+    ],
+    "strings": [
+      "PianoWifiMenuJoinProfile",
+      "802.11ax"
+    ]
+  },
+  "Wi-Fi menu reporting entry": {
+    "entry": "com.unixnu.driver.PianoWifi",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_piano_wifi_net_menu_join_profile_v2"
+    ]
+  },
+  "XNU compressor pool": {
+    "entry": "com.apple.kernel",
+    "section": [
+      "__TEXT_EXEC",
+      "__text"
+    ],
+    "symbols": [
+      "_vm_compressor_pool_size"
+    ]
+  },
+  "XNU explicit compression limit": {
+    "entry": "com.apple.kernel",
+    "section": [
+      "__KLDDATA",
+      "__const"
+    ],
+    "strings": [
+      "vm_compression_limit"
+    ]
+  },
+  "XNU installed guard retry": {
+    "entry": "com.apple.kernel",
+    "section": [
+      "__TEXT_EXEC",
+      "__cstring"
+    ],
+    "strings": [
+      "piano-boot-guard-retry"
+    ]
+  }
+}
