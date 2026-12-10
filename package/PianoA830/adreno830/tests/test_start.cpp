@@ -319,6 +319,7 @@ int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host,uint32_t vlvl)   /* UniXNU-pian
     (void)host;
     return Sm8750RpmhOk;
 }
+int Sm8750RpmhHostCxProxy(Sm8750RpmhHost *,int) {return Sm8750RpmhOk;}
 /* UniXNU-piano (A830Suspend.h): the suspend's rails, recorded as {mx, cx}. */
 static std::vector<std::pair<uint32_t,uint32_t>> railSets;
 int Sm8750RpmhHostRailsSet(Sm8750RpmhHost *host,uint32_t mx_hlvl,uint32_t cx_hlvl)

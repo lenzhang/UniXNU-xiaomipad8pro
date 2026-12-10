@@ -16,8 +16,8 @@
 // remote pid 5, crash reason SMEM item 601 (global), IPCC mailbox@406000 client 6 (IPCC_CLIENT_CDSP) with signal 0
 // GLINK and 2 SMP2P, AOP client 0 signal 0, AOSS message RAM 0xc300000 + 0x400 with the load_state "cdsp", apps RSC
 // drv-2 at 0x16520000 (tcs-offset 0xd00), cmd-db 0x81c60000 + 0x20000; proxy power domains cx/mxc/nsp (each the
-// highest cmd-db levels for MXC and NSP until handover; PianoA830 owns CX). The nsp_noc ICC path
-// MASTER_CDSP_PROC -> SLAVE_EBI1 uses the CO0 BCM's enable mask for the whole session.
+// highest cmd-db levels until handover, with CX arbitrated by PianoA830); RPMH_CXO_CLK through xo.lvl.
+// The nsp_noc ICC path MASTER_CDSP_PROC -> SLAVE_EBI1 uses the CO0 BCM's enable mask for the whole session.
 //
 // The bring-up order is the ADSP's: firmware, our SMP2P item, the IPCC doorbells, the AOSS load_state, the votes, the
 // DTB image (PAS 0x25) and then the DSP image (PAS 18), "ready" on SMP2P, then the GLINK edge; at handover the proxy
@@ -69,6 +69,7 @@ public:
     IOReturn setPowerState(unsigned long state, IOService *provider) override;
 };
 
+extern "C" int adreno830_cdsp_cx_proxy(int enabled);
 extern "C" volatile uint32_t piano_mm_votes_owner;
 extern "C" volatile uint32_t piano_mm_votes[PIANO_MM_WORDS];
 
@@ -278,8 +279,8 @@ bool readCmdDb(uint8_t *copy) {
     return true;
 }
 QcomRpmhResource gMxc, gNsp;
-uint32_t gMxcIdx, gNspIdx, gCo0Address;
-bool gMxcHeld, gNspHeld, gBcmHeld;
+uint32_t gMxcIdx, gNspIdx, gCo0Address, gXoAddress, gXoPrevious;
+bool gCxHeld, gMxcHeld, gNspHeld, gBcmHeld, gXoHeld;
 
 // PianoA830 owns the DRV-2 transport, including IRQ setup before trigger and
 // reclamation under the shared owner lock. Use the same entry point as PianoDpu.
@@ -343,9 +344,40 @@ int voteBcm(bool on) {
     return rc;
 }
 
+int setCxProxy(bool on) {
+    if (on) gCxHeld = true;
+    const int rc = adreno830_cdsp_cx_proxy(on);
+    if (!rc || rc == Sm8750RpmhNoData) gCxHeld = on && !rc;
+    say("CX proxy %s through PianoA830 (%d)", on ? "acquire" : "release", rc);
+    return rc == Sm8750RpmhNoData ? 0 : rc;  // an inactive GPU leaves CX at its firmware vote
+}
+
+// The PAS DT names RPMH_CXO_CLK, which is the xo.lvl ARC (enable index 3).
+// Restore the standing active vote at handover. A firmware vote that cannot
+// be read remains undisturbed.
+int acquireXo() {
+    if (!gXoAddress) {
+        say("XO proxy: no xo.lvl in cmd-db, using the firmware clock vote");
+        return 0;
+    }
+    if (!gXoHeld) {
+        Sm8750RpmhResult result = {};
+        const int rc = Sm8750RpmhReadActive(&kRscIo, gXoAddress, &gXoPrevious, &result);
+        if (rc || gXoPrevious > 0xff) {
+            say("XO proxy: standing vote unavailable (rc %d, step %u), using the firmware clock vote", rc, result.step);
+            return 0;
+        }
+        if (gXoPrevious >= PIANO_CDSP_XO_ON) return 0;
+        gXoHeld = true;
+    }
+    return vote(gXoAddress, PIANO_CDSP_XO_ON, "XO proxy");
+}
+
 void dropProxyVotes() {
+    if (gXoHeld && !vote(gXoAddress, gXoPrevious, "restore XO")) gXoHeld = false;
     if (gNspHeld) voteNsp(false);
     if (gMxcHeld) setMxcProxy(0);
+    if (gCxHeld) setCxProxy(false);
 }
 
 // ---- secure world calls (Sm8750Scm from PianoPower) ----
@@ -391,6 +423,53 @@ void cleanToPoc(const void *start, size_t length) {
     for (uintptr_t a = reinterpret_cast<uintptr_t>(start) & ~(line - 1); a < reinterpret_cast<uintptr_t>(start) + length; a += line)
         __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+// Linux assigns memory-region[2], independently of the DTB and image PAS
+// carveouts. A shared assignment lives across subsystem stop/start. Firmware
+// may have shared it already, so an SCM rejection remains diagnostic.
+bool gGlobalSyncSent;
+IOBufferMemoryDescriptor *gPendingGlobalSync;
+void shareGlobalSync() {
+    if (gGlobalSyncSent) return;
+    const char *why = nullptr;
+    if (!pianoram::firmwareReserved(PIANO_CDSP_GLOBAL_SYNC, PIANO_CDSP_GLOBAL_SYNC_BYTES,
+                                    pianoram::managedPageNumber, nullptr, &why)) {
+        say("global-sync: reservation unavailable (%s)", why ? why : "unknown");
+        return;
+    }
+    auto *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, IOOptionBits(kIODirectionInOut) | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone | kIOMapWriteCombineCache,
+        sizeof(PianoCdspShare), 0xfffffffffffff000ull);
+    if (!memory || memory->prepare() != kIOReturnSuccess) {
+        if (memory) memory->release();
+        say("global-sync: could not wire the SCM arguments");
+        return;
+    }
+
+    IOByteCount contiguous = 0;
+    const uint64_t phys = memory->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
+    auto *share = static_cast<PianoCdspShare *>(memory->getBytesNoCopy());
+    if (share && phys && !(phys & 0xfff) && contiguous >= sizeof *share) {
+        uint64_t regs[4];
+        piano_cdsp_share(share, phys, regs);
+        cleanToPoc(share, sizeof *share);
+        Sm8750ScmStatus status = Sm8750ScmArgument;
+        gGlobalSyncSent = true;
+        secure("share reserved global-sync with CDSP and HLOS", [&](Sm8750SmcResult *r) {
+            status = Sm8750ScmCallIndirect(&gScm, PIANO_CDSP_SHARE_FID, PIANO_CDSP_SHARE_ARGINFO, regs, r);
+            return status;
+        });
+        if (status == Sm8750ScmTimeout || status == Sm8750ScmWaitqError || status == Sm8750ScmIoError) {
+            // Secure world may still hold the request. Keep the one page wired.
+            gPendingGlobalSync = memory;
+            return;
+        }
+    } else {
+        say("global-sync: the SCM payload has no contiguous physical backing");
+    }
+    memory->complete();
+    memory->release();
 }
 
 // ---- a firmware image: parsed from its file, metadata handed over, segments written into the carve-out ----
@@ -515,6 +594,7 @@ bool startImageHeld(Image &image, const PianoCdspImage &plan, int firstStep) {
             uint64_t offset;
             if (image.mdt.segment[i].load && qcom_mdt_place(&image.mdt, i, plan.base, span, &offset)) return -EINVAL;
         }
+        if (plan.pas == PIANO_CDSP_PAS_DTB) shareGlobalSync();
         return prepareMetadata(image, &phys);
     })) return false;
 
@@ -526,10 +606,13 @@ bool startImageHeld(Image &image, const PianoCdspImage &plan, int firstStep) {
     char what[80];
     if (!imageStep(firstStep + 1, plan, [&] {
         snprintf(what, sizeof what, "PAS init_image (%s, PAS %u)", plan.name, plan.pas);
-        image.pasInitialized = secure(what, [&](Sm8750SmcResult *r) {
-            return Sm8750ScmPasInitImage(&gScm, plan.pas, phys, r);
+        Sm8750ScmStatus status = Sm8750ScmArgument;
+        const bool initialized = secure(what, [&](Sm8750SmcResult *r) {
+            status = Sm8750ScmPasInitImage(&gScm, plan.pas, phys, r);
+            return status;
         });
-        return image.pasInitialized ? 0 : -EIO;
+        image.pasInitialized = initialized || status == Sm8750ScmTimeout || status == Sm8750ScmWaitqError;
+        return initialized ? 0 : -EIO;
     })) return false;
 
     if (image.mdt.relocatable) {
@@ -581,6 +664,7 @@ void serviceSmp2p() {
     gSmp2pEvents |= changed & value;
     __atomic_store_n(&gSlaveBits, (int32_t)value, __ATOMIC_RELEASE);
     if ((changed & value & kFatal)) {
+        __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
         gRestarts = gRestarts + 1;
         say("the DSP reports a FATAL error (%u since the start)", gRestarts);
         noteCrash();
@@ -736,7 +820,7 @@ void serviceGlink() {
 
 void service(uint32_t bits) {
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
-    if (bits & (kEvGlink | kEvSend)) serviceGlink();
+    if ((bits & (kEvGlink | kEvSend)) && !(gSmp2pEvents & kFatal)) serviceGlink();
 }
 
 // Runs events until done() holds or ms pass; returns done(). A stop asked meanwhile ends the wait.
@@ -785,8 +869,8 @@ bool setLoadState(bool on) {
     if (!waitUntil(4000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;}, on) ||
         gQmp.state != QcomQmpOpen) return false;
 
-    const char *msg = on ? "{class: image, res: load_state, name: cdsp, val: on}"
-                         : "{class: image, res: load_state, name: cdsp, val: off}";
+    const char *msg = on ? "{class: image, res: load_state, name: " PIANO_CDSP_LOAD_STATE_NAME ", val: on}"
+                         : "{class: image, res: load_state, name: " PIANO_CDSP_LOAD_STATE_NAME ", val: off}";
     if (qcom_qmp_send(&gQmp, msg) != QcomQmpSending) return false;
     if (on) gLoadStateSent = true;  // the AOP can consume the request even if we miss the acknowledgment
     if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;}, on)) {
@@ -875,7 +959,7 @@ bool bringUp() {
     }
 
     if (gKnobs.rpmh) {
-        if (!begin(PIANO_CDSP_RAILS, "shared MXC, NSP and CO0 through apps RSC DRV-2")) {
+        if (!begin(PIANO_CDSP_RAILS, "shared CX and MXC, NSP and CO0 through apps RSC DRV-2")) {
             release(gDtbImage); release(gDspImage); return false;
         }
         struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
@@ -886,9 +970,14 @@ bool bringUp() {
             qcom_rpmh_level_index(&gMxc, UINT32_MAX, &gMxcIdx) || qcom_rpmh_level_index(&gNsp, UINT32_MAX, &gNspIdx)) {
             fail(PIANO_CDSP_RAILS, -2); release(gDtbImage); release(gDspImage); return false;
         }
+        if (!gXoHeld) {
+            gXoAddress = 0;
+            piano_mm_cmd_db(db, kCmdDbSize, "xo.lvl", PIANO_MM_SLAVE_ARC, &gXoAddress, nullptr, nullptr);
+        }
         say("MXC proxy level %#x through shared votes, NSP proxy index %u, CO0 at %#x (enable word %#x)",
             gMxc.levels[gMxcIdx], gNspIdx, gCo0Address, PIANO_CDSP_CO0_ON);
-        if ((rc = setMxcProxy(gMxc.levels[gMxcIdx])) || (rc = voteNsp(true)) || (rc = voteBcm(true))) {
+        if ((rc = setMxcProxy(gMxc.levels[gMxcIdx])) || (rc = setCxProxy(true)) || (rc = voteNsp(true)) ||
+            (rc = voteBcm(true)) || (rc = acquireXo())) {
             fail(PIANO_CDSP_RAILS, rc);
             dropProxyVotes();
             if (gBcmHeld) voteBcm(false);
@@ -1067,12 +1156,12 @@ extern "C" void piano_cdsp_status_text(char *out, size_t capacity) {
     snprintf(out, capacity,
              "piano-cdsp version=1 enabled=%u stage=%d (%s) error=%d up=%u bringing_up=%u handed_over=%u stops=%u\n"
              "slave=%d ready_ms=%u fatal_reports=%u glink agreed=%u broken=%u rx=%u tx=%u unknown_opens=%u\n"
-             "votes mxc=%u nsp=%u co0=%u mxc_idx=%u nsp_idx=%u bcm=%#x bcm_addr=%#x rpmh_irq_only=%u\n"
+             "votes cx=%u mxc=%u nsp=%u co0=%u xo=%u mxc_idx=%u nsp_idx=%u bcm=%#x bcm_addr=%#x rpmh_irq_only=%u\n"
              "scm x0=%lld x1=%#llx crash=\"%s\" text=\"%s\"\n",
              gKnobs.enabled, (int)gStage, piano_cdsp_stage_name((int)gStage), (int)gError, __atomic_load_n(&gUp, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE), gStops,
              __atomic_load_n(&gSlaveBits, __ATOMIC_ACQUIRE), gReadyMs, gRestarts, gGlink.version_agreed,
-             gGlink.broken, gGlink.rx_messages, gGlink.tx_messages, gGlink.unknown_opens, gMxcHeld ? 1u : 0u, gNspHeld ? 1u : 0u, gBcmHeld ? 1u : 0u, gMxcIdx,
+             gGlink.broken, gGlink.rx_messages, gGlink.tx_messages, gGlink.unknown_opens, gCxHeld ? 1u : 0u, gMxcHeld ? 1u : 0u, gNspHeld ? 1u : 0u, gBcmHeld ? 1u : 0u, gXoHeld ? 1u : 0u, gMxcIdx,
              gNspIdx, gCo0Address ? PIANO_CDSP_CO0_ON : 0, gCo0Address, gRpmhIrqOnly,
              (long long)gScmX0, (unsigned long long)gScmX1, crash, (const char *)gText);
 }

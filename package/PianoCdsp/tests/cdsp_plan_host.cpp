@@ -144,6 +144,54 @@ static void images_and_scm_words(void)
     CHECK(piano_cdsp_op_words(nullptr, &fid, &arginfo, args) == -1);
 }
 
+static void global_sync(void)
+{
+    PianoCdspShare share = {};
+    uint64_t regs[4] = {};
+    constexpr uint64_t phys = 0x1234a000;
+    piano_cdsp_share(&share, phys, regs);
+    CHECK_EQ(share.source, 3);
+    CHECK_EQ(share.base, 0x82600000);
+    CHECK_EQ(share.size, 0x100000);
+    CHECK_EQ(share.dest[0].vmid, 3);
+    CHECK_EQ(share.dest[1].vmid, 0x1e);
+    for (const auto &dest : share.dest) {
+        CHECK_EQ(dest.perm, 6);
+        CHECK_EQ(dest.context, 0);
+        CHECK_EQ(dest.context_size, 0);
+        CHECK_EQ(dest.reserved, 0);
+    }
+    CHECK_EQ(regs[0], phys + 64);
+    CHECK_EQ(regs[1], 16);
+    CHECK_EQ(regs[2], phys);
+    CHECK_EQ(regs[3], phys + 192);
+    CHECK_EQ(share.indirect[0], 4);
+    CHECK_EQ(share.indirect[1], phys + 128);
+    CHECK_EQ(share.indirect[2], 48);
+    for (unsigned i = 3; i < 7; ++i) CHECK_EQ(share.indirect[i], 0);
+
+    struct Model {uint64_t *args; unsigned calls; uint64_t result;} model = {regs, 0, 0};
+    const Sm8750ScmOps ops = {&model, [](void *ctx, uint64_t raw[8]) {
+        auto &m = *static_cast<Model *>(ctx);
+        CHECK_EQ(raw[0], 0x42000c16);
+        CHECK_EQ(raw[1], 7 | (1u << 4) | (1u << 8) | (1u << 12));
+        for (unsigned i = 0; i < 4; ++i) CHECK_EQ(raw[i + 2], m.args[i]);
+        raw[0] = 0;
+        raw[1] = m.result;
+        ++m.calls;
+        return 0;
+    }, [](void *) -> uint64_t {return 0;}, [](void *, uint32_t) {}, nullptr, nullptr, nullptr, nullptr};
+    Sm8750Scm scm = {};
+    Sm8750ScmInit(&scm, &ops);
+    CHECK(Sm8750ScmCallIndirect(&scm, PIANO_CDSP_SHARE_FID, PIANO_CDSP_SHARE_ARGINFO, regs, nullptr) == Sm8750ScmOk);
+    model.result = 1;
+    CHECK(Sm8750ScmCallIndirect(&scm, PIANO_CDSP_SHARE_FID, PIANO_CDSP_SHARE_ARGINFO, regs, nullptr) == Sm8750ScmResultError);
+    CHECK(Sm8750ScmCall(&scm, PIANO_CDSP_SHARE_FID, PIANO_CDSP_SHARE_ARGINFO, regs, nullptr) == Sm8750ScmArgument);
+    ++regs[3];
+    CHECK(Sm8750ScmCallIndirect(&scm, PIANO_CDSP_SHARE_FID, PIANO_CDSP_SHARE_ARGINFO, regs, nullptr) == Sm8750ScmArgument);
+    CHECK_EQ(model.calls, 2);
+}
+
 // A cmd-db resource the way qcom_cmd_db_find would fill it: address and the aux words (levels) as LE u16s.
 static QcomRpmhResource rail(uint32_t address, const uint16_t *levels, unsigned n)
 {
@@ -330,6 +378,7 @@ int main()
 {
     gate();
     images_and_scm_words();
+    global_sync();
     votes();
     glink_edge();
     stop_bits();

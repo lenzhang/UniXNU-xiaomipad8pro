@@ -124,6 +124,22 @@ int piano_cdsp_op_words(const PianoCdspOp *op, uint32_t *fid, uint32_t *arginfo,
     }
 }
 
+void piano_cdsp_share(PianoCdspShare *share, uint64_t phys, uint64_t regs[4])
+{
+    enum { Hlos = 3, Cdsp = 0x1e, ReadWrite = 6 };
+    *share = (PianoCdspShare){
+        .source = Hlos,
+        .base = PIANO_CDSP_GLOBAL_SYNC,
+        .size = PIANO_CDSP_GLOBAL_SYNC_BYTES,
+        .dest = {{.vmid = Hlos, .perm = ReadWrite}, {.vmid = Cdsp, .perm = ReadWrite}},
+        .indirect = {sizeof share->source, phys + offsetof(PianoCdspShare, dest), sizeof share->dest, 0},
+    };
+    regs[0] = phys + offsetof(PianoCdspShare, base);
+    regs[1] = sizeof share->base + sizeof share->size;
+    regs[2] = phys + offsetof(PianoCdspShare, source);
+    regs[3] = phys + offsetof(PianoCdspShare, indirect);
+}
+
 void piano_cdsp_glink_wire(const volatile uint32_t *desc, volatile uint8_t *txf, uint32_t txf_bytes, QcomGlinkFifo *tx,
                            QcomGlinkFifo *rx)
 {

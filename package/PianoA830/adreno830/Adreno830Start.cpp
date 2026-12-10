@@ -3866,7 +3866,8 @@ extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConf
     if(!config || !g830.powerBound() || !h.drv2 || !h.res || !g830.power_state.suspended()) {r->result=kIOReturnNotReady;return r->result;}
     const uint64_t begin=nowUs();
     reportVotes(r,false);
-    gSaved={true,h.held,h.mx_hlvl,h.cx_hlvl,h.ddr_want_kbps};
+    const uint32_t cxWant=h.cx_floor_hlvl?h.cx_want_hlvl:h.cx_hlvl;
+    gSaved={true,h.held,h.mx_hlvl,cxWant,h.ddr_want_kbps};
     int rc=Sm8750RpmhOk;
     if(h.held&Sm8750RpmhHeldDdr) {
         const uint32_t demand=h.ddr_want_kbps<h.ddr_kbps?h.ddr_want_kbps:h.ddr_kbps;
@@ -3876,7 +3877,7 @@ extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConf
     if(!rc && (h.held&Sm8750RpmhHeldRails)) {
         const uint32_t vlvl=A830SuspendRailVlvl(config->railVlvl,scanout);
         const uint32_t mx=A830SuspendRailHlvl(h.res->mx.vlvl,h.res->mx.count,h.mx_hlvl,vlvl);
-        const uint32_t cx=A830SuspendRailHlvl(h.res->cx.vlvl,h.res->cx.count,h.cx_hlvl,vlvl);
+        const uint32_t cx=A830SuspendRailHlvl(h.res->cx.vlvl,h.res->cx.count,cxWant,vlvl);
         rc=Sm8750RpmhHostRailsSet(&h,mx,cx);
     }
     if(rc) {
@@ -4171,6 +4172,13 @@ extern "C" int adreno830_pcie_ddr_floor(uint32_t kbps)
 extern "C" int adreno830_video_ddr_floor(uint32_t kbps)
 {
     return setDdrFloor(gVideoDdrFloorKbps,kbps);
+}
+// The host's CX vote is shared with CDSP during PAS. Serialize the floor
+// with the normal active, idle and system-suspend requests.
+extern "C" int adreno830_cdsp_cx_proxy(int enabled)
+{
+    HostVotes votes;
+    return votes.mutex?Sm8750RpmhHostCxProxy(&g830.host,enabled):Sm8750RpmhNoData;
 }
 extern "C" void adreno830_idle_p1_state(A830IdleP1State *state)
 {

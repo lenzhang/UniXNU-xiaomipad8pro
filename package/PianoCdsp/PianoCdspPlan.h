@@ -57,6 +57,7 @@ extern "C" {
 #define PIANO_CDSP_BCM_NAME "CO0"
 #define PIANO_CDSP_CO0_ON  0x60000001u  /* commit, valid, X = 0, Y = BIT(0) */
 #define PIANO_CDSP_CO0_OFF 0x40000000u  /* commit, both fields zero, valid clear */
+#define PIANO_CDSP_XO_ON 3u            /* RPMH_CXO_CLK active vote to xo.lvl */
 
 /* The steps of a bring-up (the numbers the sysctl and the log use; piano-cdsp-stop=N ends before step N). */
 enum {
@@ -127,6 +128,31 @@ int piano_cdsp_shutdown_ops(int dsp, int dtb, PianoCdspOp out[2]);
  * INIT SM8750_SCM_PAS_INIT_IMAGE ARGS(2, Val, Rw), MEMSETUP SM8750_SCM_PAS_MEM_SETUP ARGS(3),
  * AUTH SM8750_SCM_PAS_AUTH_AND_RESET ARGS(1), SHUTDOWN the PIL service's cmd 6, ARGS(1)). */
 int piano_cdsp_op_words(const PianoCdspOp *op, uint32_t *fid, uint32_t *arginfo, uint64_t args[4]);
+
+/* Linux shares memory-region[2] with CDSP, while retaining HLOS access.
+ * The payload is little-endian, as is the native SM8750 kernel. Each record
+ * starts on its own 64-byte boundary, including the indirect SCM arguments. */
+#define PIANO_CDSP_GLOBAL_SYNC 0x82600000ull
+#define PIANO_CDSP_GLOBAL_SYNC_BYTES 0x100000ull
+#define PIANO_CDSP_SHARE_FID 0x42000c16u
+#define PIANO_CDSP_SHARE_ARGINFO 0x1117u  /* 7 args: RO, VAL, RO, VAL, RO, VAL, VAL */
+typedef struct {
+    uint32_t vmid, perm;
+    uint64_t context;
+    uint32_t context_size, reserved;
+} PianoCdspVmPerm;
+
+typedef struct {
+    uint32_t source;
+    uint8_t pad_source[60];
+    uint64_t base, size;
+    uint8_t pad_map[48];
+    PianoCdspVmPerm dest[2];
+    uint8_t pad_dest[16];
+    uint64_t indirect[7];
+} PianoCdspShare;
+
+void piano_cdsp_share(PianoCdspShare *share, uint64_t phys, uint64_t regs[4]);
 
 /* The GLINK descriptor's four words to the two FIFOs (the native transport's layout: our tail/head, then the
  * remote's; our FIFO's bytes are txf). */

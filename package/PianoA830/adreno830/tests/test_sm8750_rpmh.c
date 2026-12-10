@@ -1637,6 +1637,34 @@ static void test_host_idle(void)
     free(m);
 }
 
+static void test_host_cdsp_cx_proxy(void)
+{
+    Sm8750RpmhResources res;
+    load(&Default);
+    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    Rsc *m = rsc_new(3, 16);
+    Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhHost host;
+    Sm8750RpmhHostInit(&host, &io, &res);
+    CHECK(Sm8750RpmhHostCxProxy(&host, 1) == Sm8750RpmhNoData);
+
+    CHECK(!Sm8750RpmhHostRails(&host, 0));
+    CHECK(!Sm8750RpmhHostCxProxy(&host, 1));
+    CHECK(host.mx_hlvl == 3 && host.cx_hlvl == 15 && host.cx_want_hlvl == 4);
+    CHECK(!Sm8750RpmhHostRails(&host, 1));
+    CHECK(!Sm8750RpmhHostRailsIdle(&host, 0x100));
+    CHECK(host.mx_hlvl == 6 && host.cx_hlvl == 15 && host.cx_want_hlvl == 11);
+    CHECK(!Sm8750RpmhHostCxProxy(&host, 0));
+    CHECK(host.mx_hlvl == 6 && host.cx_hlvl == 11 && host.cx_floor_hlvl == 0);
+
+    CHECK(!Sm8750RpmhHostRails(&host, 1));
+    const unsigned sent = m->nsent;
+    CHECK(!Sm8750RpmhHostCxProxy(&host, 1) && m->nsent == sent);
+    CHECK(!Sm8750RpmhHostRailsSet(&host, 0, 0) && host.cx_hlvl == 15);
+    CHECK(!Sm8750RpmhHostCxProxy(&host, 0) && host.cx_hlvl == 0 && host.mx_hlvl == 0);
+    free(m);
+}
+
 /* UniXNU-piano (A830Suspend.h, piano-gpu-suspend=1): the suspend's rails. From the top to hlvl 0 (the votes gone) cx first, back to
  * the levels found mx first, one TCS waiting on both under the DRV-2 lock; nothing while the rails are not held or unchanged; a
  * level past the table is refused without a TCS; a failed send keeps the levels held; a mixed change goes in the raise order. */
@@ -1831,6 +1859,7 @@ int main(void)
     test_host_ddr_floor();
     test_host_ddr_floor_retries_failed_release();
     test_host_suspend();
+    test_host_cdsp_cx_proxy();
 #endif
     test_cpu_icc();
     puts("PASS: SM8750 RPMh cmd-db lookups, DRV-2 ACTIVE TCS protocol, DRV-2 lock and host vote policy");

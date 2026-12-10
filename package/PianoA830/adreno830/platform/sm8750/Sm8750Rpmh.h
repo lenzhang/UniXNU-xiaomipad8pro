@@ -345,7 +345,9 @@ typedef struct Sm8750RpmhHost {
     const Sm8750RpmhIo *drv2;
     const Sm8750RpmhResources *res;
     uint32_t held;                          /* Sm8750RpmhHeld* voted by us */
-    uint32_t mx_hlvl, cx_hlvl;              /* while Sm8750RpmhHeldRails */
+    uint32_t mx_hlvl, cx_hlvl;              /* delivered levels while Sm8750RpmhHeldRails */
+    uint32_t cx_want_hlvl, cx_floor_hlvl;   /* GPU request and the CDSP PAS proxy floor */
+    uint32_t rails_retry;                  /* a failed write invalidates the no-change shortcut */
     uint32_t ddr_kbps;                      /* while Sm8750RpmhHeldDdr (0 = keepalive minimum) */
     uint32_t ddr_want_kbps;                 /* the GPU side's last request, before the floor */
     uint32_t ddr_floor_kbps;                /* another bus master's standing need (a live PCIe link): never voted below */
@@ -380,6 +382,9 @@ int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host, uint32_t vlvl);
  * for every vote. The system suspend lowers them with it and puts back the levels it found. Sends nothing while the rails are not
  * held or when nothing changes; a failed send leaves the held levels as they were; a level past its table is Argument. */
 int Sm8750RpmhHostRailsSet(Sm8750RpmhHost *host, uint32_t mx_hlvl, uint32_t cx_hlvl);
+/* Hold CX at its highest level during CDSP PAS. The owner's requests still
+ * update while the floor is held. Release reinstates the current GPU request. */
+int Sm8750RpmhHostCxProxy(Sm8750RpmhHost *host, int enabled);
 #endif
 
 #ifdef __cplusplus

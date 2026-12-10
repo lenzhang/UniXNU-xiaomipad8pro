@@ -201,17 +201,18 @@ static Sm8750ScmStatus judge(const Sm8750SmcResult *r, Policy policy)
 }
 
 /* Linux __scm_smc_do: locked attempts; EBUSY sleeps 30 ms outside the lock and retries, 20 times. */
-static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
-                               Sm8750SmcResult *out, Policy policy)
+static Sm8750ScmStatus request_regs(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                               Sm8750SmcResult *out, Policy policy, int indirect)
 {
     Sm8750SmcResult local, *r = out ? out : &local;
     const unsigned count = arginfo & 0xf;
     *r = (Sm8750SmcResult){.fid = fid, .arginfo = arginfo};
-    if (!scm || !ops_valid(scm->ops) || (fid & CALL_FAST) || !(fid & CALL_SMC64) || count > 4 || (count && !args)) {
+    const int count_ok = indirect ? count > 4 && count <= 10 && args && args[3] && !(args[3] & 7) : count <= 4;
+    if (!scm || !ops_valid(scm->ops) || (fid & CALL_FAST) || !(fid & CALL_SMC64) || !count_ok || (count && !args)) {
         r->status = Sm8750ScmArgument;
         return Sm8750ScmArgument;
     }
-    for (unsigned i = 0; i < count; i++)
+    for (unsigned i = 0; i < (indirect ? 4 : count); i++)
         r->args[i] = args[i];
     const Sm8750ScmOps *ops = scm->ops;
     const uint64_t start = ops->now_us(ops->cookie);
@@ -238,6 +239,12 @@ static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, c
     return s;
 }
 
+static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                               Sm8750SmcResult *out, Policy policy)
+{
+    return request_regs(scm, fid, arginfo, args, out, policy, 0);
+}
+
 void Sm8750ScmInit(Sm8750Scm *scm, const Sm8750ScmOps *ops)
 {
     if (!scm)
@@ -257,6 +264,12 @@ Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, co
                               Sm8750SmcResult *out)
 {
     return request(scm, fid, arginfo, args, out, NeedX0);
+}
+
+Sm8750ScmStatus Sm8750ScmCallIndirect(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t regs[4],
+                                      Sm8750SmcResult *out)
+{
+    return request_regs(scm, fid, arginfo, regs, out, NeedX0AndX1, 1);
 }
 
 Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],

@@ -171,6 +171,11 @@ void Sm8750ScmSetIrqAttached(Sm8750Scm *scm, int attached);
  * Busy: x0[31:0] is EBUSY after the retries; Error: any other nonzero x0. */
 Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                               Sm8750SmcResult *out);
+/* SMC64 with 5..10 arguments: regs[0..2] are direct; regs[3] is the
+ * physical address of seven u64 slots holding args[3..9]. The caller keeps
+ * the cleaned, contiguous buffer alive through any WAITQ continuation. */
+Sm8750ScmStatus Sm8750ScmCallIndirect(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t regs[4],
+                                      Sm8750SmcResult *out);
 /* A fast (atomic) call: fid bit 31 set. No lock, no sleep, not recorded in the history. */
 Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                                   Sm8750SmcResult *out);

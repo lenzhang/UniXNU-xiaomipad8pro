@@ -1043,28 +1043,39 @@ static int host_send(Sm8750RpmhHost *host, const Sm8750RpmhRequest *request)
     return result;
 }
 
+static int host_rails(Sm8750RpmhHost *host, uint32_t mx, uint32_t cx_want, uint32_t cx_floor)
+{
+    const uint32_t cx = cx_want > cx_floor ? cx_want : cx_floor;
+    const int held = (host->held & Sm8750RpmhHeldRails) != 0;
+    if (!held || host->rails_retry || mx != host->mx_hlvl || cx != host->cx_hlvl) {
+        Sm8750RpmhRequest request;
+        const int raise = !held || mx > host->mx_hlvl || cx > host->cx_hlvl;
+        int rc = Sm8750RpmhRailRequest(host->res, mx, cx, raise, &request);
+        if (rc)
+            return rc;
+        rc = host_send(host, &request);
+        host->rails_retry = rc != Sm8750RpmhOk;
+        if (rc)
+            return rc;
+        host->mx_hlvl = mx;
+        host->cx_hlvl = cx;
+        host->held |= Sm8750RpmhHeldRails;
+    }
+    host->cx_want_hlvl = cx_want;
+    host->cx_floor_hlvl = cx_floor;
+    return Sm8750RpmhOk;
+}
+
 int Sm8750RpmhHostRails(Sm8750RpmhHost *host, int highest)
 {
     uint32_t mx = 0, cx = 0;
-    Sm8750RpmhRequest request;
     if (!host || !host->res)
         return Sm8750RpmhArgument;
     const Sm8750RpmhResources *res = host->res;
     int rc = highest ? Sm8750RpmhArcTop(&res->mx, &mx) : Sm8750RpmhArcLevel(&res->mx, Sm8750RpmhLowSvs, &mx);
     if (!rc)
         rc = highest ? Sm8750RpmhArcTop(&res->cx, &cx) : Sm8750RpmhArcLevel(&res->cx, Sm8750RpmhLowSvs, &cx);
-    if (rc)
-        return rc;
-    int held = (host->held & Sm8750RpmhHeldRails) != 0;
-    if (held && mx == host->mx_hlvl && cx == host->cx_hlvl)
-        return Sm8750RpmhOk;
-    int raise = !held || mx > host->mx_hlvl || cx > host->cx_hlvl;
-    if ((rc = Sm8750RpmhRailRequest(res, mx, cx, raise, &request)) || (rc = host_send(host, &request)))
-        return rc;
-    host->mx_hlvl = mx;
-    host->cx_hlvl = cx;
-    host->held |= Sm8750RpmhHeldRails;
-    return Sm8750RpmhOk;
+    return rc ? rc : host_rails(host, mx, cx, host->cx_floor_hlvl);
 }
 
 int Sm8750RpmhHostCn0(Sm8750RpmhHost *host)
@@ -1132,34 +1143,28 @@ int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host, uint32_t vlvl)
     if (!(host->held & Sm8750RpmhHeldRails) || !vlvl)
         return Sm8750RpmhOk;
     const uint32_t mx = idle_level(&host->res->mx, host->mx_hlvl, vlvl);
-    const uint32_t cx = idle_level(&host->res->cx, host->cx_hlvl, vlvl);
-    if (mx == host->mx_hlvl && cx == host->cx_hlvl)
-        return Sm8750RpmhOk;
-    if ((rc = Sm8750RpmhRailRequest(host->res, mx, cx, 0, &request)) || (rc = host_send(host, &request)))
-        return rc;
-    host->mx_hlvl = mx;
-    host->cx_hlvl = cx;
-    return Sm8750RpmhOk;
+    const uint32_t cx = idle_level(&host->res->cx, host->cx_want_hlvl, vlvl);
+    return host_rails(host, mx, cx, host->cx_floor_hlvl);
 }
 
-/* UniXNU-piano: the system suspend's rails (A830Suspend.h). */
 int Sm8750RpmhHostRailsSet(Sm8750RpmhHost *host, uint32_t mx_hlvl, uint32_t cx_hlvl)
 {
-    Sm8750RpmhRequest request;
-    int rc;
     if (!host || !host->res)
         return Sm8750RpmhArgument;
     if (!(host->held & Sm8750RpmhHeldRails))
         return Sm8750RpmhOk;
     if (mx_hlvl >= host->res->mx.count || cx_hlvl >= host->res->cx.count)
         return Sm8750RpmhArgument;
-    if (mx_hlvl == host->mx_hlvl && cx_hlvl == host->cx_hlvl)
-        return Sm8750RpmhOk;
-    const int raise = mx_hlvl > host->mx_hlvl || cx_hlvl > host->cx_hlvl;
-    if ((rc = Sm8750RpmhRailRequest(host->res, mx_hlvl, cx_hlvl, raise, &request)) || (rc = host_send(host, &request)))
-        return rc;
-    host->mx_hlvl = mx_hlvl;
-    host->cx_hlvl = cx_hlvl;
-    return Sm8750RpmhOk;
+    return host_rails(host, mx_hlvl, cx_hlvl, host->cx_floor_hlvl);
 }
+
+int Sm8750RpmhHostCxProxy(Sm8750RpmhHost *host, int enabled)
+{
+    uint32_t floor = 0;
+    if (!host || !host->res || !(host->held & Sm8750RpmhHeldRails))
+        return Sm8750RpmhNoData;
+    const int rc = enabled ? Sm8750RpmhArcTop(&host->res->cx, &floor) : Sm8750RpmhOk;
+    return rc ? rc : host_rails(host, host->mx_hlvl, host->cx_want_hlvl, floor);
+}
+
 #endif
