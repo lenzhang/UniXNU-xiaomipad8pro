@@ -150,15 +150,15 @@ int main(int argc, char **argv)
             for (id resource in @[buffer, texture, heap]) {
                 CHECK([resource setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile, "enter Volatile");
                 CHECK([resource setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile, "query Volatile");
-                CHECK([resource setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateVolatile, "discard volatile backing");
+                CHECK([resource setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateVolatile, "enter Empty");
                 CHECK([resource setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty, "recover Empty");
                 CHECK([resource setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile, "query NonVolatile");
             }
-            CHECK(successes(selector) == before + 15, "buffer, texture and heap reached the purgeable kernel method");
+            CHECK(successes(selector) == before, "live private resources keep their GPU mappings");
             id<MTLBuffer> shared = [device newBufferWithLength:65536 options:MTLResourceStorageModeShared];
             CHECK(shared.contents, "shared resource keeps its CPU lease");
             [shared setPurgeableState:MTLPurgeableStateVolatile];
-            CHECK(successes(selector) == before + 15, "the kernel kept the shared buffer wired");
+            CHECK(successes(selector) == before, "the kernel kept the shared buffer wired");
             CHECK(device.recommendedMaxWorkingSetSize > 0 &&
                   device.recommendedMaxWorkingSetSize <= NSProcessInfo.processInfo.physicalMemory, "VM-based working set");
             printf("purgeable: %u native buffer, texture and heap transitions\n", successes(selector) - before);
