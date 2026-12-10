@@ -573,6 +573,23 @@ void placing()
   CHECK(pages.takeViews(wide, false) && pages.mappedBytes() == 4ull * kInputBytesWide);
   CHECK(!pages.view(*wide.find(Dpb, 0)));
   CHECK(pages.viewCount == 4);
+  std::vector<uint64_t> primaryWords(vsmmu::kMaxSessionTablePages * 512), pixelWords(vsmmu::kPixelTablePages * 512),
+                        uc(vsmmu::kUcPages);
+  for (unsigned i = 0; i < uc.size(); ++i) uc[i] = testram::kRegion0Page + uint64_t(i) * 4096;
+  vsmmu::Tables primary{primaryWords.data(), testram::kRegion1Page + 0x1000000, vsmmu::kMaxSessionTablePages};
+  vsmmu::Tables pixel{pixelWords.data(), testram::kRegion1Page + 0x2000000, vsmmu::kPixelTablePages, true};
+  CHECK(vsmmu::build(primary, uc.data(), uc.size(), testram::kRegion1Page + 0x3000000));
+  CHECK(vsmmu::build(pixel, nullptr, 0, 0));
+  pages.api.dmaMap();
+  CHECK(buildArena(primary, wide, pas.data(), nullptr, nullptr, &pixel));
+  for (unsigned n = 0; n < wide.used; ++n) {
+    const auto &b = wide.buf[n];
+    const auto &table = b.port == 2 ? pixel : primary;
+    CHECK(vsmmu::walk(table, b.iova()) == pas[b.off / 4096]);
+    CHECK(!vsmmu::walk(table, b.iova() + uint32_t(viewLength(b))));
+  }
+  CHECK(unmapLayout(primary, wide, &pixel));
+  pages.api.dmaUnmap();
   pages.release();
   CHECK(!large.live && !large.liveBytes && large.freed == pas.size());
   CHECK(bank.releaseLayout(wide));

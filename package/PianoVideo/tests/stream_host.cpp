@@ -570,6 +570,13 @@ static void nativeCleanupFailureTests() {
   }
 }
 static void ledgerTests() {
+  stream::Ledger deep;
+  deep.inputLimit=stream::Inputs;
+  for (unsigned i=0;i<stream::Inputs;++i) {
+    CHECK(deep.accept(i+1) && deep.freeInput()==int(i) && deep.submit(i+1,i));
+  }
+  CHECK(deep.accept(stream::Inputs+1) && deep.freeInput()<0);
+  CHECK(deep.ebd(2) && deep.freeInput()==2 && deep.submit(stream::Inputs+1,2));
   stream::Ledger l;
   CHECK(l.freeInput()==0&&!l.find(1));
   CHECK(!l.submit(1,0)&&!l.ebd(0)&&!l.picture(1,0)&&!l.release(0,1)&&!l.retire(1));
