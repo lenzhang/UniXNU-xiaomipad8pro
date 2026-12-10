@@ -323,7 +323,8 @@ def resolve_inputs(a, profile):
                     raise ValueError('archive SHA-256 differs from live.json')
                 trusted = {h.hex() for h in common.trust_hashes(inputs['trust'])}
                 # Manual live updates and the installer must see the same manifest.
-                manifest_sha = common.desktop_stage_receipt(stage, inputs['trust'], stage)['manifest_sha256']
+                manifest_sha = common.desktop_stage_receipt(stage, inputs['trust'], stage,
+                                                           manifest_sha=report.get('desktop_manifest_sha256'))['manifest_sha256']
                 verify_archive(archive, trusted, manifest_sha=manifest_sha)
             except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
                 raise SystemExit(f'--layer {a.layer}: {exc}') from None

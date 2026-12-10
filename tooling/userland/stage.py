@@ -1970,12 +1970,17 @@ def stage_live(a, plan):
                   'and the INSTALLED seed (the store\'s base: the same identity, the store resumes) makes them trusted from its first '
                   'boot: tooling/persist/build-esp.py --profile daily --layer ' + rel(out) +
                   ' (the daily profile takes the pinned base; docs/data-store.md section 9, docs/userland.md section 7)')
-    check_desktop_trust(desktop_hashes, trust_new if trust_new is not None else installed_bytes)
+    paired_trust = trust_new if trust_new is not None else installed_bytes
+    check_desktop_trust(desktop_hashes, paired_trust)
     if plan.get('desktop'):
-        report.update(desktop=True, desktop_bundle_cdhashes=desktop_hashes)
+        report.update(desktop=True, desktop_bundle_cdhashes=desktop_hashes,
+                      desktop_manifest_sha256=sha(tree['manifest.tsv'][0]))
     with tempfile.TemporaryDirectory(prefix='.live-', dir=out) as scratch:
         bundle = Path(scratch)
         (bundle / 'userland-update.tar').write_bytes(archive)
+        if plan.get('desktop'):
+            verify_archive(bundle / 'userland-update.tar', {cd.hex() for cd in common.trust_hashes(paired_trust)},
+                           manifest_sha=report['desktop_manifest_sha256'])
         (bundle / 'apply-update.sh').write_text(apply)
         (bundle / 'apply-update.sh').chmod(0o755)
         (bundle / 'live.json').write_text(json.dumps(report, indent=1) + '\n')
