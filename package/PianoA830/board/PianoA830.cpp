@@ -143,7 +143,8 @@ static struct sysctl_oid gExitTraceOid;
 static int exitTraceSysctl(struct sysctl_oid *,void *,int,struct sysctl_req *req) {
   if(req->newptr || !kauth_cred_issuser(kauth_cred_get()))return EPERM;
   const uint64_t boot=a830ExitTrace.boot();
-  if(!boot)return EAGAIN;
+  const int bootError=pianogpu::exitTraceReadError(boot);
+  if(bootError)return bootError;
   if(!req->oldptr) {req->oldidx=(A830ExitTrace::Capacity+2)*224;return 0;}
   const uint32_t head=a830ExitTrace.head();
   const uint32_t end=head<A830ExitTrace::Capacity?head:A830ExitTrace::Capacity;
@@ -151,6 +152,9 @@ static int exitTraceSysctl(struct sysctl_oid *,void *,int,struct sysctl_req *req
   const uint32_t terminalSeq=a830ExitTrace.copyTerminal(terminal);
   const bool appendTerminal=terminalSeq>end && terminalSeq<=head;
   // Do not output a successful partial snapshot if a producer reserved a slot but has not committed it.
+  // EAGAIN here is a bounded retry, not a spin: every pass re-reads boot() and head(), each slot is
+  // published exactly once (add() returns before publishing past Capacity, terminal() claims once),
+  // so the reserved-but-uncommitted window closes on the producer's next store.
   for(uint32_t seq=1;seq<=end;++seq)
     if(!a830ExitTrace.copy(seq,row))return EAGAIN;
   char line[224];
@@ -194,7 +198,7 @@ static int qualLogSysctl(struct sysctl_oid *,void *,int,struct sysctl_req *req) 
     irq=IOSimpleLockLockDisableInterrupt(gQualLogLock);
     const bool ok=gQualLog->copy(sequence,record);
     IOSimpleLockUnlockEnableInterrupt(gQualLogLock,irq);
-    if(!ok)return EAGAIN; // snapshot overwritten while reading; never return a successful partial capture
+    if(!ok)return EAGAIN; // snapshot overwritten while reading; never return a successful partial capture. Bounded: the next pass re-reads bounds() under the lock.
     n=snprintf(header,sizeof header,"C5REC seq=%llu bytes=%u\n",sequence,unsigned(record.length));
     bytes=pianogpu::snapshotLength(n,sizeof header);
     if(!bytes)return EIO;
@@ -210,7 +214,7 @@ static int qual607Sysctl(struct sysctl_oid *oidp,void *,int,struct sysctl_req *r
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if(err || !req->newptr)return err;
   if(value<1 || value>4)return EINVAL;
-  return adreno830_qual607_control(value)<0?EAGAIN:0;
+  return pianogpu::qual607WriteError(adreno830_qual607_control(value));
 }
 static void registerQual607(bool record) {
   bzero(&gQual607Oid,sizeof gQual607Oid);
@@ -1416,9 +1420,8 @@ int sysctlGpuInputFloor(struct sysctl_oid *oidp,void *,int,struct sysctl_req *re
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if(err || !req->newptr)return err;
   if(value<0)return EINVAL;
-  const int r=adreno830_dcvs_set_input_floor(uint32_t(value));
-  if(r==-2)return EINVAL;
-  if(r)return EAGAIN;
+  const int error=pianogpu::dcvsInputFloorWriteError(adreno830_dcvs_set_input_floor(uint32_t(value)));
+  if(error)return error;
   gpuLine("input floor %d MHz (machdep.piano_gpu_input_floor; hold 80 ms after each submission)",value);
   return 0;
 }

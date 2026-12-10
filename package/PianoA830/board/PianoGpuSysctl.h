@@ -23,6 +23,35 @@ inline int legacyBoardSysctl(uint32_t &mode, bool write, bool root, HandleInt ha
   return 0;
 }
 
+// XNU's userland_sysctl() re-runs the handler while it returns EAGAIN (its internal retry sentinel).
+// A deterministic refusal returned as EAGAIN pins the caller in an unkillable 100% CPU kernel spin
+// (pad2-s36p5-gb71.aLyKxFa9, 2026-12-11: machdep.piano_gpu_input_floor with kAndroidCurve off, so
+// the S10 DCVS never started and gDcvs stayed null). Deterministic refusals map to a terminal errno
+// here; EAGAIN stays only for the bounded seqlock/ring retries that re-read live state on every pass.
+
+// machdep.piano_gpu_r3b_exit: the trace exists only once a830ExitTrace.start() ran (the R3b
+// exit-test boot arg). Before that a read is deterministically unavailable, never retryable.
+inline int exitTraceReadError(uint64_t boot) { return boot ? 0 : ENXIO; }
+
+// machdep.piano_gpu_qual607 writes: adreno830_qual607_control() verdicts.
+// Success is a flag word >= 1 (the control never returns 0). -1 = qualification not enabled;
+// -2 = the command is refused in the current state (the exit test is running, already
+// armed/scheduled, or the CAS lost). Both refusals are deterministic.
+inline int qual607WriteError(int r) {
+  if (r >= 1) return 0;
+  if (r == -1) return ENXIO;
+  return EINVAL; // -2, and any other non-success word, fail closed
+}
+
+// machdep.piano_gpu_input_floor writes: adreno830_dcvs_set_input_floor() verdicts.
+// 0 = applied; -2 = MHz outside 160..1100; -1 = the DCVS is not running (kAndroidCurve off /
+// the S10 gate). Every refusal is deterministic.
+inline int dcvsInputFloorWriteError(int r) {
+  if (r == 0) return 0;
+  if (r == -2) return EINVAL;
+  return ENXIO; // -1, and any other non-zero word, fail closed
+}
+
 // snprintf returns the required size. A structured snapshot must fit in its entirety.
 inline size_t snapshotLength(int written, size_t capacity, bool withNul = false)
 {

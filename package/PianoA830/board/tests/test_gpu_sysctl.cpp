@@ -4,8 +4,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
+
+static uint64_t hostTraceClock(void *) { return 1000; }
 
 int main()
 {
@@ -25,5 +30,50 @@ int main()
       "failures 4294967295 reports 4294967295 coalesced 4294967295 watchdog 4294967295 last_us 4294967295 "
       "max_us 4294967295 last_cause 255 lost_cause 255 holds 4294967295\n";
   CHECK(bytes == sizeof expected && !std::memcmp(line, expected, bytes));
-  std::puts("PASS: structured GPU sysctl bounds and complete maximum-width recovery counters");
+
+  // pad2-s36p5-gb71.aLyKxFa9 (2026-12-11): XNU's userland_sysctl() re-runs the handler while it
+  // returns EAGAIN, so a deterministic refusal must never use it (an unkillable 100% CPU kernel
+  // spin). Every deterministic verdict maps to a terminal errno instead.
+  CHECK(exitTraceReadError(0) == ENXIO && exitTraceReadError(0) != EAGAIN);
+  CHECK(exitTraceReadError(1000) == 0);
+  CHECK(dcvsInputFloorWriteError(-1) == ENXIO && dcvsInputFloorWriteError(-1) != EAGAIN); // DCVS not running
+  CHECK(dcvsInputFloorWriteError(-2) == EINVAL && dcvsInputFloorWriteError(-2) != EAGAIN); // MHz out of range
+  CHECK(dcvsInputFloorWriteError(0) == 0);
+  CHECK(qual607WriteError(-1) == ENXIO && qual607WriteError(-1) != EAGAIN); // qualification inactive
+  CHECK(qual607WriteError(-2) == EINVAL && qual607WriteError(-2) != EAGAIN); // refused in the current state
+  CHECK(qual607WriteError(1) == 0 && qual607WriteError(15) == 0); // flag words are success
+  CHECK(qual607WriteError(0) == EINVAL);                          // the impossible word fails closed
+  CHECK(dcvsInputFloorWriteError(-3) == ENXIO);                   // ditto for the floor
+
+  // The exit-trace class behind the read path: !boot is the pre-start state, and each slot is
+  // published exactly once — records past Capacity advance head() but never overwrite a slot, so
+  // the handler's EAGAIN retry (which re-reads boot() and head() on every pass) always converges.
+  A830ExitTrace trace;
+  CHECK(exitTraceReadError(trace.boot()) == ENXIO);
+  trace.start(hostTraceClock, nullptr);
+  CHECK(trace.boot() == 1000 && trace.head() == 1); // start() publishes the Ready record
+  A830ExitTrace::Record row;
+  CHECK(trace.copy(1, row) && row.stage == unsigned(A830ExitStage::Ready));
+  for (uint32_t i = 0; i < A830ExitTrace::Capacity + 5; ++i) trace.add(A830ExitStage::Request);
+  CHECK(trace.head() == A830ExitTrace::Capacity + 6);
+  CHECK(trace.copy(1, row) && trace.copy(A830ExitTrace::Capacity, row)); // never overwritten
+  CHECK(!trace.copy(A830ExitTrace::Capacity + 1, row)); // refused past the ring
+
+  // Source guard: the board sysctl file routes its three deterministic refusals through the
+  // mappers above, and keeps EAGAIN only for the three bounded seqlock/ring retries (the two
+  // exit-trace copy loops and the qualification-log copy). A reverted handler would bump the
+  // EAGAIN count or drop a mapper call, and fail here.
+  std::ifstream src("../PianoA830.cpp");
+  const std::string text{std::istreambuf_iterator<char>(src), std::istreambuf_iterator<char>()};
+  CHECK(src.good() && !text.empty());
+  const auto count = [&](const char *needle) {
+    size_t n = 0;
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++n;
+    return n;
+  };
+  CHECK(count("return EAGAIN") == 3);
+  CHECK(count("pianogpu::exitTraceReadError(boot)") == 1);
+  CHECK(count("pianogpu::qual607WriteError(adreno830_qual607_control(value))") == 1);
+  CHECK(count("pianogpu::dcvsInputFloorWriteError(adreno830_dcvs_set_input_floor(uint32_t(value)))") == 1);
+  std::puts("PASS: structured GPU sysctl bounds, recovery counters, and deterministic no-EAGAIN verdicts");
 }
