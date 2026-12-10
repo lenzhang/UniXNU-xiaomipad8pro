@@ -729,8 +729,9 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     NativeAdrenoVmRefusal vm{};
 #endif
     ClientVmAccess access(vm_access_begin_,vm_access_end_);
-    if(!access.allowed())return MAP_REFUSE(NotOpen,kIOReturnNotReady,0,0,0,0);
-    if(const IOReturn status=resumeConnection())return status;
+    if(!access.allowed())return MAP_REFUSE(VmAccess,kIOReturnNotReady,request->handle,request->iova,0,0);
+    if(const IOReturn status=resumeConnection())
+        return MAP_REFUSE(ResumeConnection,status,request->handle,resume_maps_,residency_failed_,0);
     if(suspended_maps_) {
         for(size_t i=0;i<fresh_;++i) {
             const Entry &suspended=entries_[i];
@@ -738,7 +739,9 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
                 suspended.iova<end)return kIOReturnBusy;
         }
     }
-    if(const IOReturn status=resumeEntry(*entry))return status;
+    if(const IOReturn status=resumeEntry(*entry))
+        return MAP_REFUSE(ResumeBacking,status,request->handle,entry->memory.parked(),
+            entry->memory.volatileBacking(),entry->memory.quarantined());
     const IOReturn status=vm_->mapClient(&entry->memory,request->iova,permissions,request->writeback,request->shareability,&handle
 #ifdef ADRENO830_MACOS
         ,&vm
@@ -779,9 +782,13 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     if(entry->mapped) {
         ClientVmAccess access(vm_access_begin_,vm_access_end_);
         if(!access.allowed())return kIOReturnBusy;
-        /* Completed jobs must not pin the buffer: retire what the CP has passed before the unmap decides (one fence read; a
-         * poisoned execbuf refuses and the unmap below stays refused too). */
-        submit_->retireCompleted();
+        /* Jobs list their IBs. An indirect data reference can reach any live
+         * mapping in the scoped window, just as it can when parking a BO. */
+        const IOReturn retired=submit_->retireCompleted();
+        if(window_bytes_ && (retired || ownRangeOutstanding())) {
+            noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);
+            return kIOReturnBusy;
+        }
         const IOReturn unmap=vm_->unmap(entry->mapped);   /* refused while a job holds it or its last use is not complete */
         if(unmap) {noteFreeRefused(entry->imported,entry->handle,unmap);return unmap;}
 #ifdef ADRENO830_MACOS

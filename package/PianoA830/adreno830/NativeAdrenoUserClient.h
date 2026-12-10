@@ -57,6 +57,9 @@ enum NativeAdrenoMapWhy : uint8_t {
     NativeAdrenoMapWhyWindow,    /* a iova, b bytes, c the window's start, d its end */
     NativeAdrenoMapWhyScanout,   /* the scanout asked without write permission (a the permissions) */
     NativeAdrenoMapWhyVm,        /* the VM's refusal (vm); vm.memory is this object's when it was captured, else another call's */
+    NativeAdrenoMapWhyVmAccess,  /* a handle, b requested iova */
+    NativeAdrenoMapWhyResumeConnection, /* a handle, b pending maps, c failed residency */
+    NativeAdrenoMapWhyResumeBacking, /* a handle, b parked, c volatile, d quarantined */
 };
 struct NativeAdrenoMapRefusal {uint8_t why;uint64_t a,b,c,d;NativeAdrenoVmRefusal vm;bool vm_captured;};
 /* The mappings one connection holds: count, table ranges, bytes, its window and the highest end any mapping reached. */

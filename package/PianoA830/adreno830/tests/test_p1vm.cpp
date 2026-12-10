@@ -467,10 +467,26 @@ static void connectionResidency()
     const unsigned before=fixture.completed,syncs=model.tlbsync,asids=model.tlbiasid;
     client.reclaim(false);
     OK(fixture.completed==before && p.vm.pagedLeaf(base+3*page) && model.tlbsync==syncs);
+    NativeAdrenoAbiBoSetPurgeable purgeInFlight{idle,NativeAdrenoPurgeableVolatile,0};
+    NativeAdrenoAbiBoSetPurgeableReply refused{};
+    OK(client.dispatch(NativeAdrenoMethodBoSetPurgeable,&purgeInFlight,sizeof purgeInFlight,
+        &refused,sizeof refused,&clock)==kIOReturnBusy && !refused.previous_state);
+    // An IB can reach another BO by descriptor or device address. The cache's
+    // fallback free must enforce the same fence as the refused purge.
+    NativeAdrenoAbiBoFree freeInFlight{idle};
+    OK(client.freeBo(&freeInFlight)==kIOReturnBusy && client.memoryOf(idle) &&
+        fixture.completed==before && p.vm.pagedLeaf(base+3*page) && model.tlbsync==syncs);
+    // A failed map can still roll back an allocation that never published an IOVA.
+    NativeAdrenoAbiBoAlloc unpublishedRequest{page,12,0};
+    NativeAdrenoAbiBoAllocReply unpublished{};
+    CHECK(!client.allocBo(&unpublishedRequest,&unpublished,&clock));
+    NativeAdrenoAbiBoFree rollback{unpublished.handle};
+    OK(!client.freeBo(&rollback));
+    const unsigned afterRollback=fixture.completed;
     fences[1]=jr.fence;
     fences[0]=ring.writeIndex();
     client.reclaim(false);
-    OK(fixture.completed==before+2 && model.tlbsync==syncs+1 && model.tlbiasid==asids+1);
+    OK(fixture.completed==afterRollback+2 && model.tlbsync==syncs+1 && model.tlbiasid==asids+1);
     OK(!p.vm.pagedLeaf(base) && !p.vm.pagedLeaf(base+3*page));
     OK(p.vm.pagedLeaf(base+page) && p.vm.pagedLeaf(base+2*page));
     OK(!p.vm.auditTables());

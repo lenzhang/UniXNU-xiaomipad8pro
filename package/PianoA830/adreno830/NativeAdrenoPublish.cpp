@@ -1687,8 +1687,15 @@ IOReturn AGXDeviceUserClient::locked(uint32_t method,const void *input,size_t in
     (void)snapshot;
 #endif
     A830PowerState *wake=nullptr;
-    if((method==NativeAdrenoMethodBoMap || method==NativeAdrenoMethodBoFree ||
-        method==NativeAdrenoMethodBoSetPurgeable) && !closing())wake=wakeVmIfSlumber();
+    if(!closing()) {
+        if(method==NativeAdrenoMethodBoMap) {
+            /* Acquire before taking the connection lock. A slumber transition
+             * may begin while the call waits for that lock, even if CX is up now. */
+            A830PowerState *power=adreno830_power_state();
+            if(power && !recovering() && !lost() && power->acquire()==kIOReturnSuccess)wake=power;
+        } else if(method==NativeAdrenoMethodBoFree || method==NativeAdrenoMethodBoSetPurgeable)
+            wake=wakeVmIfSlumber();
+    }
     if(lock_)lockMetered(lock_,Adreno830WaitConnection);
     IOReturn status=lock_?dispatchLocked(method,input,input_size,output,output_size):kIOReturnNotReady;
 #ifdef ADRENO830_MACOS

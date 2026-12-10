@@ -148,6 +148,12 @@ static inline void NativeAdrenoMapRefusalLine(char *line,size_t size,const Nativ
     const u64 a=r.a,b=r.b,c=r.c,d=r.d;
     switch(r.why) {
     case NativeAdrenoMapWhyNotOpen: snprintf(line,size,"BoMap refused: the connection is not open");break;
+    case NativeAdrenoMapWhyVmAccess:
+        snprintf(line,size,"BoMap refused: VM access unavailable, handle %#llx iova %#llx",a,b);break;
+    case NativeAdrenoMapWhyResumeConnection:
+        snprintf(line,size,"BoMap refused: connection resume, handle %#llx pending maps %llu failed residency %llu",a,b,c);break;
+    case NativeAdrenoMapWhyResumeBacking:
+        snprintf(line,size,"BoMap refused: backing resume, handle %#llx parked %llu volatile %llu quarantined %llu",a,b,c,d);break;
     case NativeAdrenoMapWhyRequest:
         snprintf(line,size,"BoMap refused: the request: permissions %#llx writeback %llu shareability %llu, reserved/iova low bits %#llx",
                  a,b,c,d);
