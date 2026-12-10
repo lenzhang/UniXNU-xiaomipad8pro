@@ -8,7 +8,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 
-for name in ("spk-prot-extract.py", "spk-dolby-extract.py", "mic-ns-extract.py"):
+for name in ("spk-prot-extract.py", "spk-dolby-extract.py", "mic-ns-extract.py", "graph-export.py"):
     subprocess.run([sys.executable, HERE / name, "--self-test"], check=True)
 
 with tempfile.TemporaryDirectory() as directory:

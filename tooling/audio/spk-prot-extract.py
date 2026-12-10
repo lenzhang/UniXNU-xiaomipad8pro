@@ -104,8 +104,14 @@ class Acdb:
         return base + off
 
     def find_graph(self, gkv):
-        keys = tuple(sorted(gkv))
-        vals = tuple(gkv[k] for k in keys)
+        for vector, list_offset, data_offset in self.graph_rows(gkv.keys()):
+            if vector == gkv:
+                return list_offset, data_offset
+        raise AcdbError('graph keys ' + ' '.join(f'{k:#x}={v:#x}' for k, v in sorted(gkv.items())) + ' not found')
+
+    def graph_rows(self, only_keys=None):
+        """Yield resolved key vectors and offsets of both graph objects in POOL."""
+        only_keys = None if only_keys is None else set(only_keys)
         o = self.at('GKVT')
         end = self.end('GKVT')
         tables = self.u32(o, end=end)
@@ -115,16 +121,18 @@ class Acdb:
             o += 8
             for e in range(ne):
                 row = self.words(o + e * (nk + 1) * 4, nk + 1, end=end)
-                if nk == len(keys) and tuple(row[:nk]) == keys:
-                    lut = self.at('GKVL', row[nk])
-                    lut_end = self.end('GKVL')
-                    lk, ln = self.u32(lut, 2, end=lut_end)
-                    for r in range(ln):
-                        v = self.words(lut + 8 + r * (lk + 2) * 4, lk + 2, end=lut_end)
-                        if tuple(v[:lk]) == vals:
-                            return v[lk], v[lk + 1]
+                keys = set(row[:nk])
+                if only_keys is not None and keys != only_keys:
+                    continue
+                lut = self.at('GKVL', row[nk])
+                lut_end = self.end('GKVL')
+                lk, ln = self.u32(lut, 2, end=lut_end)
+                if lk != nk or len(keys) != nk or ln > (lut_end - lut - 8) // (4 * (lk + 2)):
+                    raise AcdbError(f'inconsistent graph table at {lut:#x}')
+                for r in range(ln):
+                    v = self.words(lut + 8 + r * (lk + 2) * 4, lk + 2, end=lut_end)
+                    yield dict(zip(row[:nk], v[:lk])), v[lk], v[lk + 1]
             o += ne * (nk + 1) * 4
-        raise AcdbError('graph keys ' + ' '.join(f'{k:#x}={v:#x}' for k, v in sorted(gkv.items())) + ' not found')
 
     def subgraphs(self, list_off):
         o = self.at('POOL', list_off)
