@@ -670,6 +670,32 @@ static void testCodes()
   CHECK(isGlobal(Err::refused) && !isGlobal(Err::convTimeout) && !isGlobal(Err::none) && !isGlobal(Err::implausible));
 }
 
+static void testCpuThermCodes()
+{
+  const ChannelDesc &cpu = kChannels[channelIndex("msm")];
+  CHECK(cpu.reg == 0x144 && cpu.gen == Gen::gen3);
+  CHECK(cpu.decimation == 1360 && cpu.settleUs == 200);
+
+  // PM8550 AMUX1_THM_100K_PU. Use raw-code fixtures so the register
+  // model's inverse temperature calculation cannot mask a scaling error.
+  // Temperatures use the PM7 resistance curve in degrees C (Q10 / 1024).
+  const struct { uint16_t code; uint32_t ohms; int32_t milliC; } fixtures[] = {
+      {0x2000, 100000, 25000}, {0x1a0d, 68646, 33154}, {0x1668, 53869, 38608},
+      {0x0ec0, 29949, 52515}, {0x0d60, 26420, 55623}, {0x0800, 14286, 71647},
+  };
+  Model m;
+  Board b;
+  CHECK(attach(b, m) == Err::none);
+  for (const auto &fixture : fixtures) {
+    m.forcedCode[Model::key(cpu)] = fixture.code;
+    b.round();
+    const auto &sample = b.ch[channelIndex("msm")];
+    CHECK(sample.valid && sample.last.code == fixture.code && sample.last.ohms == fixture.ohms);
+    CHECK(std::abs(sample.last.milliC - fixture.milliC) <= 25);
+  }
+  CHECK(m.auditClean());
+}
+
 // ------------------------------------------------------------------------------------------------------------- the API
 static void testBoardTemps()
 {
@@ -909,6 +935,7 @@ int main(int argc, char **argv)
   testArbiterErrors();
   testAdcErrors();
   testCodes();
+  testCpuThermCodes();
   testBoardTemps();
   testSkinTemps();
   testSnapshotFaults();
