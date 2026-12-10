@@ -58,15 +58,21 @@ The [app bundle](../userland/piano-startup-disk/Makefile) includes the repositor
 
 Use the existing private host-checks directory as `PIANO_HOST_CHECKS_DIR` with an absolute path. Each UEFI scene has a native 3200×2136 PNG and a `-1600x1068.png` companion made by averaging each 2×2 pixel block. The macOS pane uses SwiftUI controls captured from an offscreen AppKit window at 2×, with HyperOS selected in dry-run mode.
 
-`host_preview --icon-dir` accepts a directory containing `v4-logo-macos.png`, `v4-logo-hyperos.png`, `v4-logo-ubuntu.png` and `v4-logo-options.png`. Use the Python environment with Pillow installed. The preview command bakes the PNGs into a temporary sprite header and builds the renderer with ASan and UBSan. A standalone `bake-assets.py --icon-dir` leaves `picker_private_sprites.h` in `out/switch-apple-ui/bootmenu/private-assets/` by default. The normal preview and firmware builds use the bundled geometric icons. [Host preview command](../firmware/bootmenu/host_preview)
+The private asset baker reads `v4-logo-macos.png`, `v4-logo-hyperos.png`, `v4-logo-ubuntu.png`, `v4-logo-windows.png` and `v4-logo-options.png`. A missing master uses the corresponding bundled geometric icon. The baker and `host_preview --icon-dir` use the same file names. [Host preview command](../firmware/bootmenu/host_preview)
 
-For a host-only FD build, point `UNIXNU_RESEARCH` at the pinned firmware checkouts. The default build emits the neutral FD. Use the optional `--icon-dir` with the same local masters and a Python environment with Pillow 13. It passes `-DPICKER_PRIVATE_SPRITES` through a temporary package overlay and prints the resulting FD path. Set `PIANO_PRIVATE_FD_DIR` to place the FD and its temporary package overlay outside the checkout. Point `UNIXNU_RESEARCH` at an isolated private firmware workspace because EDK II also stores intermediate firmware images there.
+For a host-only FD build, point `UNIXNU_RESEARCH` at the pinned firmware checkouts. The default build emits the neutral FD. For a private build, use an isolated `UNIXNU_RESEARCH` outside the checkout because EDK II stores intermediate firmware images there. Set `PIANO_PRIVATE_FD_DIR` to an absolute path outside the checkout for the output FD and its temporary package overlay. With `--icon-dir`, the build enables `-DPICKER_PRIVATE_SPRITES` and prints the resulting FD path. Use the same masters and Pillow 13 environment for the FD and previews.
 
 ```sh
 tooling/firmware/build-fd.sh
 python3 tooling/switch/check-fd-patch.py --require-picker --fd out/fd/piano-uefi-A-bundled.fd
 
-tooling/firmware/build-fd.sh --icon-dir "$PRIVATE_ICON_DIR"
+PRIVATE_OUT="${PIANO_PRIVATE_FD_DIR:?}"
+python3 tooling/bootmenu/bake-assets.py --icon-dir "$PRIVATE_ICON_DIR" --output-dir "$PRIVATE_OUT/assets"
+make -C firmware/bootmenu previews PRIVATE_SPRITE_DIR="$PRIVATE_OUT/assets" \
+  OUT="$PRIVATE_OUT/preview-build" DEST="$PRIVATE_OUT/previews"
+
+PIANO_PRIVATE_FD_DIR="$PRIVATE_OUT" tooling/firmware/build-fd.sh --icon-dir "$PRIVATE_ICON_DIR"
+python3 tooling/switch/check-fd-patch.py --private-picker --fd "$PRIVATE_OUT/piano-uefi-A-bundled.fd"
 ```
 
 | File | State |
