@@ -92,12 +92,17 @@ struct Board {
 
   void guard(uint64_t reg)
   {
+    const auto on = [&](uint64_t branch) { return (regs[branch] & (kOff | 1u)) == 1u; };
+    const auto bus = [&](uint64_t branch) { return on(branch) || (regs[branch] & 3u) == 3u; };
+    const auto mdss = [&] { return bus(kGcc + 0x27004) && (regs[kDisp + 0x9000] & (kOff | 1u)) == kOff && on(kDisp + 0x80b0); };
+    const auto link = [&] { return mdss() && on(kAuxCbcr) && on(kLinkCbcr) && on(kIntfCbcr); };
+    if (reg >= kDisp && reg < kDisp + 0x20000) CHECK(bus(kGcc + 0x27004));
     if (reg >= kQmp && reg < kQmp + 0x4000)
-      CHECK(!(regs[kQmpPower] & 1) && regs[kQmpAux] && regs[kQmpComAux] && regs[kRef] && !noPhyPower);
+      CHECK(!(regs[kQmpPower] & 1) && on(kQmpAux) && on(kQmpComAux) && regs[kRef] && !noPhyPower);
     if (reg >= kGeni && reg < kGeni + 0x4000) CHECK((regs[kQupVote] & (kWrap | kSe3)) == (kWrap | kSe3));
-    if (reg >= 0xaf54000 && reg < 0xaf55000) CHECK(mmcx && regs[kAuxCbcr]);
-    if (reg >= kLink && reg < kLink + 0x770) CHECK(mmcx && regs[kLinkCbcr] && regs[kIntfCbcr]);
-    if (reg >= kDpP0 && reg < kDpP0 + 0x100) CHECK(regs[kDisp + kCcDpPixel0]);
+    if (reg >= 0xaf54000 && reg < 0xaf55000) CHECK(mmcx && mdss() && on(kAuxCbcr));
+    if ((reg >= kLink && reg < kLink + 0x770) || reg == kDpAhb + kAhbIntrStatus2) CHECK(mmcx && link());
+    if (reg >= kDpP0 && reg < kDpP0 + 0x100) CHECK(mmcx && link() && on(kDisp + kCcDpPixel0));
     if (reg == kPipe) CHECK(!(regs[kGcc + 0x39004] & 1));
   }
 
@@ -424,6 +429,37 @@ void testGateAndLease()
   CHECK(lease.claimUsb3(true) && lease.releaseUsb3(true));
 }
 
+void testClockLossDuringRetirement()
+{
+  const DpLink link{540000, 4};
+  const DpTiming mode{148500, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
+  DpMsaTu msa;
+  CHECK(computeDpMsaTu(mode, link, msa));
+  for (const auto gate : {kGcc + 0x27004, kDisp + 0x9000, kDisp + 0x80b0, kAuxCbcr,
+                          kLinkCbcr, kIntfCbcr, kDisp + kCcDpPixel0, kQmpPower, kQmpAux, kQmpComAux}) {
+    PianoUsbComboLease lease;
+    Board hw;
+    hw.deviceHalted();
+    DpSm8750 board(hw.io(), lease);
+    const auto ops = board.ops();
+    DpComboPhy combo(ops);
+    DpAuxEngine aux(2, combo);
+    CHECK(aux.hpd(route(3, true)) && ops.acquire(ops.mmio.context, DpResource::LinkClocks, 540000000));
+    CHECK(board.startStream(link, 74250000, msa));
+    const auto saved = hw.regs[gate];
+    if (gate == kQmpPower) hw.regs[gate] |= 1;
+    else hw.regs[gate] = gate == kDisp + 0x9000 ? 1 : 0;
+    if (gate == kQmpPower || gate == kQmpAux || gate == kQmpComAux) {
+      CHECK(board.stopStream() && !aux.close() && aux.restorePending() && lease.word());
+    } else {
+      CHECK(!board.stopStream() && lease.word());
+    }
+    hw.regs[gate] = saved;
+    CHECK(board.stopStream());
+    CHECK(ops.release(ops.mmio.context, DpResource::LinkClocks) && aux.close() && !lease.word());
+  }
+}
+
 // C0 (G2, G12): 4-lane DP beside a RUNNING controller whose PIPE already selects UTMI (the USB2 host loan or device mode): the claim
 // succeeds without parking it and without a single QSCRATCH store; with the host's USB2HOST bit held a PIPE switch is never made;
 // The DIO4485 keeps its USB pair in C/E when asked (0xf8 / 0x18, | 0x60 reversed) and drops it
@@ -538,5 +574,6 @@ int main()
   testRoutes();
   testFailures();
   testPixelAndStream();
+  testClockLossDuringRetirement();
   std::printf("PianoDp SM8750 board provider host tests: %u checks, 0 failures\n", checks);
 }

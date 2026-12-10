@@ -29,7 +29,9 @@ class DpConnector {
   void ingest(const PortEvent &pan, const PianoUsbcDpObservation &sample, uint64_t now)
   {
     if (pan.valid && pan.port != 0) return;
-    const unsigned route = pan.valid && sample.ucsi.ready ? activeDpRoute(pan) : 0;
+    // A PAN can arrive while the charger is re-enabling UCSI after wake.
+    // Keep it pending for the next committed status of this connector epoch.
+    const unsigned route = pan.valid ? activeDpRoute(pan) : 0;
     if (route != route_ || pendingEpoch_ != sample.pending_epoch || (admitted_ && epoch_ != sample.epoch)) {
       invalidate();
       route_ = route;
@@ -48,11 +50,12 @@ class DpConnector {
   void poll(const PianoUsbcDpObservation &sample, uint64_t now, int gpio)
   {
     if (!route_) return;
-    if (!sample.ucsi.ready || pendingEpoch_ != sample.pending_epoch || (admitted_ && epoch_ != sample.epoch) ||
+    if (pendingEpoch_ != sample.pending_epoch || (admitted_ && (!sample.ucsi.ready || epoch_ != sample.epoch)) ||
         (!admitted_ && (now < panMs_ || now - panMs_ > kPendingPanMs))) {
       invalidate();
       return;
     }
+    if (!sample.ucsi.ready) return;
     // The request itself must follow the PAN. A later commit can contain
     // MessageIn from a transaction already in flight at delivery.
     if (!admitted_ && sample.committed_status_request <= minRequest_) return;

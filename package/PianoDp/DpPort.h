@@ -148,14 +148,14 @@ struct DpTrainingTicket {
   Witness witness = nullptr;
   uint64_t epoch = 0;
   uint8_t orientation = 0;
-  const SleepGate *sleep = nullptr;
   const PianoUsbComboLease *usb3 = nullptr;
 
   DpTrainingTicket() = default;
   DpTrainingTicket(const DpTrainingHpd &source, uint32_t gen) : hpd(&source), generation(gen) {}
+  void armSleep(const SleepGate &gate) { sleep_ = &gate; sleepEpoch_ = gate.epoch(); }
   bool current() const
   {
-    if ((sleep && sleep->blockLive()) || (usb3 && usb3->usb3Changing())) return false;
+    if ((sleep_ && !sleep_->current(sleepEpoch_)) || (usb3 && usb3->usb3Changing())) return false;
     if (!revoked_)
       revoked_ = (hpd && !hpd->current(generation)) || (witness && !witness(epoch, orientation)) ||
                  (hpd && !hpd->current(generation));
@@ -163,6 +163,8 @@ struct DpTrainingTicket {
   }
 
  private:
+  const SleepGate *sleep_ = nullptr;
+  unsigned sleepEpoch_ = 0;
   mutable bool revoked_ = false; // Only the serialized DP worker uses this ticket.
 };
 

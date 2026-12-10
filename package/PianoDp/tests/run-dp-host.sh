@@ -13,7 +13,7 @@ python3 tooling/firmware/make-fwset-header.py --out-dir "$build_dir/gen"
 checks=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
 includes=(-I package/PianoDp -I package/PianoDpu -I package/PianoUsbHost -I package/PianoDwc3
           -I package/PianoPower -I package/include -I "$build_dir/gen")
-for source in PortEvents PianoMca; do
+for source in PortEvents PianoMca ChargePolicy; do
   "${CC:-cc}" -std=c11 "${checks[@]}" "${includes[@]}" -DPIANO_PORT_EVENTS_TEST \
     -c "package/PianoPower/$source.c" -o "$build_dir/$source.o"
 done
@@ -28,6 +28,7 @@ run() {
 run dp_host
 run dp_d0_host
 run dp_edid_aux_stress_host
-run dp_aux_combo_phy_host package/PianoDp/DpAuxEngine.cpp package/PianoDp/DpComboPhy.cpp package/PianoDpu/DpuDpScanout.cpp
+run dp_aux_combo_phy_host package/PianoDp/DpAuxEngine.cpp package/PianoDp/DpComboPhy.cpp package/PianoDpu/DpuDpScanout.cpp \
+  "$build_dir/ChargePolicy.o" "$build_dir/PianoMca.o" "$build_dir/PianoFwSets.o"
 run dp_sm8750_host package/PianoDp/DpSm8750.cpp package/PianoDp/DpAuxEngine.cpp package/PianoDp/DpComboPhy.cpp
 run dp_d6_handoff_host "$build_dir/PortEvents.o" "$build_dir/PianoMca.o" "$build_dir/PianoFwSets.o"

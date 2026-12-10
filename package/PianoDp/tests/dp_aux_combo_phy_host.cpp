@@ -6,6 +6,9 @@
 #include "DpAuxEngine.h"
 #include "DpConnector.h"
 #include "UsbcObservation.h"
+#include "ControllerLoan.h"
+#include "PortRole.h"
+#include "QmpPhy.h"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +23,8 @@ using namespace pianodp;
 
 static unsigned checks;
 #define CHECK(expr) do { ++checks; if (!(expr)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); std::abort(); } } while (0)
+#include "../../PianoPower/tests/ChargeBench.h"
+#include "../../PianoUsbHost/tests/QmpModel.h"
 
 namespace {
 
@@ -79,13 +84,14 @@ struct Fake {
   unsigned statusReads = 0, dropHpdAt = 0, capsDelays = 0, dropCapsAt = 0;
   size_t storesAtDrop = 0, requestsAtDrop = 0;
   DpTrainingHpd *trainingHpd = nullptr;
+  PianoUsbComboLease *boardLease = nullptr;
   void (*replug)(Fake &) = nullptr;
   PortEvent unplug{};
   bool claimed = false, allowClaim = true, failDio = false, failDioRead = false;
   bool txStarted = false, rxReading = false, ddcOpen = false, readingDdc = false;
   bool forceFallback = false, requireAdjust = false, phyIrqSampled = false;
   bool dropDuringPllWait = false;
-  bool ignoreIdleAck = false;
+  bool holdIdle = false, holdMainlink = false;
   bool usb3Running = true;
   uint8_t dioEnable = 0x98, dioSelect = 0x18, originalDioEnable = 0x98, originalDioSelect = 0x18;
   uint8_t segment = 0, offset = 0;
@@ -120,7 +126,7 @@ struct Fake {
       {this, [](void *ctx, uint64_t reg) { return self(ctx).read(reg); },
              [](void *ctx, uint64_t reg, uint32_t value) { self(ctx).write(reg, value); },
              [](void *ctx, unsigned delay) { self(ctx).delay(delay); }},
-      [](void *ctx, DpComboMode mode, bool) { return self(ctx).claim(mode); },
+      [](void *ctx, DpComboMode mode, bool flip) { return self(ctx).claim(mode, flip); },
       [](void *ctx) { self(ctx).unclaim(); },
       [](void *ctx, DpResource resource, uint32_t hz) { return self(ctx).acquire(resource, hz); },
       [](void *ctx, DpResource resource) { return self(ctx).ready(resource); },
@@ -162,11 +168,11 @@ struct Fake {
     dropHpdAt = 0;
   }
 
-  bool claim(DpComboMode mode)
+  bool claim(DpComboMode mode, bool flip)
   {
     CHECK(!claimed);
     ++claimAttempts;
-    if (!allowClaim) return false;
+    if (!allowClaim || (boardLease && !boardLease->claimDp(mode == DpComboMode::Usb3PlusDp2Lane, flip))) return false;
     ++claimCount;
     claimed = true;
     if (mode == DpComboMode::Dp4LaneOnly) usb3Running = false;
@@ -182,6 +188,7 @@ struct Fake {
     CHECK(std::none_of(votes.begin(), votes.end(), [](unsigned v) { return v; }));
     usb3Running = true;
     claimed = false;
+    if (boardLease) boardLease->releaseDp();
     ++unclaimCount;
   }
 
@@ -244,9 +251,9 @@ struct Fake {
   {
     if (reg >= kAux && reg < kLink)
       CHECK(ready(DpResource::AuxClocks));
-    else if (reg == kAhbIrq || reg == kAhbLinkIrq)
+    else if (reg == kAhbIrq)
       CHECK(ready(DpResource::AuxClocks));
-    else if (reg >= kLink && reg < kLink + 0x1000)
+    else if (reg == kAhbLinkIrq || (reg >= kLink && reg < kLink + 0x1000))
       CHECK(ready(DpResource::LinkClocks));
     else if (reg == kPipe)
       CHECK(ready(DpResource::UsbGlue) && !usb3Running);
@@ -290,7 +297,6 @@ struct Fake {
     stores.emplace_back(reg, value);
     if (reg == kAhbIrq || reg == kAhbLinkIrq) {
       const uint32_t acks = (value & (kIrqMasks >> 1)) >> 1;
-      if (reg == kAhbLinkIrq && ignoreIdleAck) return;
       CHECK(reg == kAhbIrq ? !(acks & 0x1000001) : !(acks & 1));
       regs[reg] = (regs[reg] & ~(kIrqMasks | acks)) | (value & kIrqMasks);
       return;
@@ -343,7 +349,7 @@ struct Fake {
     if (reg == kState && value) {
       CHECK(regs[kMain] & 1);
       states.push_back(value);
-      if (value == 0x100) regs[kAhbLinkIrq] |= 8;
+      if (value == 0x100 && !holdIdle) regs[kAhbLinkIrq] |= 8;
     }
     if (reg == kTrans && (value & kGo)) {
       CHECK(regs[kTrans] == 0 && irqClearStep == 3 && (regs[kAux + 0x30] & 1));
@@ -351,6 +357,7 @@ struct Fake {
       irqClearStep = 0;
       complete(value);
     }
+    if (reg == kMain && !(value & 1) && holdMainlink) return;
     regs[reg] = value;
   }
 
@@ -1340,6 +1347,9 @@ void testLiveConnector()
   pending.publish(true, false, 2, false);
   CHECK(!take(pending, work, ticket));
   pending.publish();
+  CHECK(!take(pending, work, ticket)); // the transport changed after the old status; its PAN was retired
+  pending.pan(plug);
+  pending.publish();
   CHECK(take(pending, work, ticket) && ticket.current());
 
   uint8_t pan[32]{0x0c, 0x80, 0, 0, 1, 0, 0, 0, 0x16, 0, 1, 0xff};
@@ -1374,7 +1384,6 @@ void testLiveConnector()
 
 struct StreamFixture {
   static constexpr uint32_t cb = 0x24000;
-  static constexpr unsigned framePages = 7680 * 1080 / 4096;
   static constexpr uint16_t asid = 7;
   using Result = pianodpd::Result;
   using Backend = pianodpu::dp::Backend;
@@ -1392,9 +1401,12 @@ struct StreamFixture {
   pianodpu::smmu::BankPlan bank;
   pianodpu::dp::DmaArena arena;
   unsigned tlbiCount = 0, synced = 0;
+  unsigned framePages = 0, stride = 0, frameBytes = 0;
   // With the cursor plane on (the daily line) its pipe is reserved: the lease stages DMA5 (kPipes 9) instead of DMA4.
   uint32_t reservedFetch = 0, firstPipe = 8;
   bool mapped = false, stream = false, halted = false, holdDrain = false, detachOnLatch = false;
+  bool mdssOn = true, mdpClock = true, vbifClock = true;
+  unsigned gated = 0;
   unsigned flips = 0;
   static constexpr uint32_t intf = 0x34000, flush = 0x16018;
 
@@ -1466,6 +1478,10 @@ struct StreamFixture {
   uint32_t rd(uint32_t reg) { CHECK(reg == cb + pianodpu::smmu::kTlbStatus); return 0; }
   void delayUs(unsigned) { CHECK(false); }
 
+  bool mdpReady() const { return mdssOn && mdpClock; }
+  uint32_t readMdp(uint32_t reg) { CHECK(mdpReady()); return regs[reg]; }
+  void writeMdp(uint32_t reg, uint32_t value) { CHECK(mdpReady()); regs[reg] = value; }
+
   Backend backend()
   {
     using namespace pianodpu;
@@ -1479,23 +1495,30 @@ struct StreamFixture {
         b.reservedFetch = get(p).reservedFetch;
         return true;
       },
-      [](void *p, uint32_t reg, uint32_t &out) { out = get(p).regs[reg]; return true; },
+      [](void *p, uint32_t reg, uint32_t &out) {
+        auto &f = get(p);
+        if (!f.mdpReady()) { ++f.gated; return false; }
+        out = f.readMdp(reg);
+        return true;
+      },
       [](void *p, uint32_t reg, uint32_t value) {
         auto &f = get(p);
         const bool external = (reg >= 0x16000 && reg < 0x17000) ||
                               (reg >= intf && reg < intf + 0x1000) ||
-                              (reg >= 0x48000 && reg < 0x49000) ||
+                              (reg >= 0x48000 && reg < 0x4a000) ||
                               (reg >= kPipes[8].base && reg < kPipes[9].base + 0x400) ||
                               (reg >= 0x50000 && reg <= 0x50004);
         CHECK(external && f.stream);
         if (reg == 0x16000 + kCtlSwReset || (reg == intf + kIntfEn && !value))
           CHECK(f.halted && f.mapped);
-        f.regs[reg] = value;
+        if (!f.mdpReady()) { ++f.gated; return false; }
+        f.writeMdp(reg, value);
         return true;
       },
       [](void *) {},
       [](void *p, unsigned) {
         auto &f = get(p);
+        if (!f.mdpReady()) return;
         f.regs[intf + kIntfStatus] = f.regs[intf + kIntfEn];
         if (f.regs[intf + kIntfStatus]) ++f.regs[intf + kIntfFrameCount];
         f.regs[flush] = 0;
@@ -1509,21 +1532,24 @@ struct StreamFixture {
       [](void *p, uint64_t generation, const Plan &plan) {
         auto &f = get(p);
         CHECK(f.order.empty() || f.order.back() == 'L');
-        CHECK(plan.vote.dpPixelHz == 74250000 && plan.stream.nvid == 0x8000);
+        CHECK(plan.vote.dpPixelHz && plan.stream.nvid == 0x8000);
         f.order.push_back('P');
         f.mapped = f.stream = true;
         f.halted = false;
-        std::vector<uint64_t> pages(framePages);
+        f.stride = (plan.width * 4 + 63u) & ~63u;
+        f.frameBytes = f.stride * plan.height;
+        f.framePages = (f.frameBytes + 4095) / 4096;
+        std::vector<uint64_t> pages(f.framePages);
         for (unsigned slot = 0; slot < kSlotCount; ++slot) {
-          for (unsigned i = 0; i < framePages; ++i)
-            pages[i] = testram::kWindowStretch + (generation * 2 + slot) * 0x800000 + i * 4096;
-          CHECK(f.arena.map(slot, pages.data(), framePages, f.bank, asid, f));
+          for (unsigned i = 0; i < f.framePages; ++i)
+            pages[i] = testram::kWindowStretch + (generation * 2 + slot) * 0x2000000 + i * 4096;
+          CHECK(f.arena.map(slot, pages.data(), f.framePages, f.bank, asid, f));
         }
         return true;
       },
       [](void *p, uint64_t, unsigned slot, Frame &frame) {
         CHECK(get(p).mapped && slot < kSlotCount && get(p).arena.owns(slot));
-        frame = {7680, 7680 * 1080};
+        frame = {get(p).stride, get(p).frameBytes};
         return true;
       },
       [](void *p, uint64_t) {
@@ -1533,14 +1559,14 @@ struct StreamFixture {
       },
       [](void *p, uint64_t) {
         CHECK(get(p).mapped && get(p).halted && get(p).regs[intf + kIntfEn] == 1);
-        if (!get(p).aux.pushIdle()) return false;
+        if (!get(p).aux.quiesceVideo()) return false;
         get(p).order.push_back('I');
         return true;
       },
       [](void *p, uint64_t) {
         auto &f = get(p);
-        CHECK(f.regs[intf + kIntfStatus] && f.regs[intf + kIntfEn]);
-        if (f.holdDrain) return false;
+        if (f.holdDrain || !f.mdpReady() || !f.vbifClock) { ++f.gated; return false; }
+        CHECK(f.readMdp(intf + kIntfStatus) && f.readMdp(intf + kIntfEn));
         f.halted = true;
         f.order.push_back('R');
         return true;
@@ -1548,7 +1574,8 @@ struct StreamFixture {
       [](void *p, uint64_t, bool wasStaged) {
         auto &f = get(p);
         CHECK(wasStaged && f.mapped && f.halted && f.stream);
-        CHECK(!f.regs[intf + kIntfStatus] && !f.regs[0x16000 + kCtlIntfActive]);
+        if (!f.mdpReady() || !f.vbifClock) { ++f.gated; return false; }
+        CHECK(!f.readMdp(intf + kIntfStatus) && !f.readMdp(0x16000 + kCtlIntfActive));
         CHECK(f.arena.retire(f.halted, f.bank, asid, f));
         f.mapped = false;
         f.stream = false;
@@ -1708,11 +1735,10 @@ void testStreamLifecycle()
         CHECK(f.scanout.connect(generation + 1, {sink, modes.modes[0], result.training.link}, f.backend()) == Result::busy);
         f.holdDrain = false;
         if (!cycle) {
-          link.regs[kAhbLinkIrq] |= kMainlinkIdleSent;
-          link.ignoreIdleAck = true;
+          link.holdMainlink = true;
           CHECK(!aux.close() && f.mapped && f.halted && f.stream && link.claimed);
           CHECK(f.regs[StreamFixture::intf + pianodpu::kIntfEn] == 1);
-          link.ignoreIdleAck = false;
+          link.holdMainlink = false;
         }
         CHECK(aux.close() && !f.mapped && !f.stream && !f.scanout.ownsLease());
         const auto n = f.order.size();
@@ -1726,6 +1752,444 @@ void testStreamLifecycle()
       CHECK(f.synced == 16 * 4 && std::all_of(f.dpPtes.begin(), f.dpPtes.end(), [](uint64_t pte) { return pte == 0; }));
     }
   }
+}
+
+using pianopower::test::Bench;
+using pianopower::test::Charger;
+
+void setCable(Bench &charge, bool attached, const Charger &charger = {}, bool hub = false)
+{
+  charge.ch = charger;
+  charge.hub = hub;
+  charge.provider = charge.port.sinkSeen = false;
+  charge.port.attached = charge.port.sourceSeen = charge.connected = attached;
+  charge.bus = attached ? 5000 : 0;
+  charge.rdo = attached ? pianopower::test::fixedRdo(1, 3000) : 0;
+  charge.tick();
+}
+
+pianopower::test::Options stockBuck(unsigned hv = 1)
+{
+  return {.hv = hv, .order = true, .caps = true, .fvHot = true,
+          .installed = true, .canon = true, .stockTable = true};
+}
+
+void chargerSwaps()
+{
+  using namespace pianopower::test;
+  auto wall = fixedOnly();
+  wall.fw[1][2] = wall.fixed9RdoMa = 3000;
+  Bench charge(qc(PIANO_CHG_T_CDP), stockBuck());
+  charge.link.cfg.source_max = 1;
+  charge.port.rpBits = 0;
+  CHECK(!piano_charge_config_limit(&charge.link.cfg, 1, 80, 75));
+  charge.ticks(5);
+  CHECK(charge.bus == 5000 && charge.link.st.attached && !charge.raises);
+  setCable(charge, false);
+  CHECK(!charge.link.st.attached && !charge.contract.valid);
+  charge.port.rpBits = 2;
+  charge.hwAicl = 0;
+  setCable(charge, true, wall);
+  CHECK(charge.untilOn() && charge.bus == 9000 && charge.contract.mv == 9000);
+  CHECK(charge.wrote(PIANO_CHG_FCC, 3200) && charge.icl < 1600);
+  charge.hwAicl = 1;
+  charge.ticks(4);
+  CHECK(charge.icl == 1600 && charge.fcc == 3200);
+  for (auto &gauge : charge.packs) gauge.tempDeciC = 460;
+  charge.ticks(6);
+  CHECK(charge.bus == 5000 && charge.icl <= 1600 && charge.fcc < 3200);
+  for (auto &gauge : charge.packs) gauge.tempDeciC = 300;
+  CHECK(charge.untilOn(30));
+  for (auto &gauge : charge.packs) gauge.socPct = 80;
+  charge.ticks(5);
+  CHECK(charge.bus == 5000 && charge.enable == 0 && charge.link.st.hold);
+  for (auto &gauge : charge.packs) gauge.socPct = 75;
+  CHECK(charge.untilOn(30) && charge.enable == 1);
+  setCable(charge, false);
+  CHECK(!charge.contract.valid && !charge.link.st.attached);
+  CHECK(!piano_charge_config_transaction(&charge.link.cfg, 1, 80, 75, 2, 0));
+  charge.link.syncPpsOption(charge.m);
+  const size_t ppsStart = charge.writes.size();
+  setCable(charge, true, ppsBank());
+  CHECK(charge.untilOn() && charge.contract.protocol == PIANO_CONTRACT_PPS && charge.bus == 9000);
+  CHECK(charge.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 2500), ppsStart));
+  setCable(charge, false);
+  const unsigned raises = charge.raises;
+  setCable(charge, true, qc(PIANO_CHG_T_SDP));
+  charge.ticks(5);
+  CHECK(charge.bus == 5000 && charge.raises == raises && !charge.link.st.volt_want_prop);
+}
+
+struct PortBench {
+  inline static PortBench *live;
+  PianoUsbComboLease lease;
+  pianousbhost::QmpLoanLease usb;
+  pianousbhost::test::QmpModel usbPhy;
+  pianousbhost::test::Hal usbMmio{usbPhy};
+  pianousbhost::QmpUpResult usbSession;
+  pianousbhost::ControllerLoan loan;
+  SleepGate sleep;
+  DpConnector connector;
+  UsbcDpObservation published;
+  Fake wire;
+  DpComboPhy combo{wire.ops()};
+  DpAuxEngine aux{2, combo};
+  StreamFixture display;
+  Bench charging;
+  const bool flip;
+  uint64_t requested = 0;
+  DpDiscovery discovery;
+  DpTrainingTicket ticket;
+  DpExternalTiming timing{};
+
+  PortBench(bool reversed, unsigned panelHz)
+      : display(aux, reversed), charging(pianopower::test::fixedOnly(), stockBuck()), flip(reversed)
+  {
+    using namespace pianodpu;
+    wire.boardLease = &lease;
+    prepareEdid(wire, 2);
+    // A CTA-only monitor with a vendor-specific/empty manufacturer word.
+    // 97 = UHD60, 95 = UHD30, 16 = FHD60.
+    std::fill_n(wire.edid.begin() + 54, 18, 0);
+    wire.edid[8] = wire.edid[9] = 0;
+    const uint8_t cta[] = {2, 3, 8, 0, 0x43, 97, 95, 16};
+    std::copy(std::begin(cta), std::end(cta), wire.edid.begin() + 128);
+    sealEdid(wire.edid.data());
+    sealEdid(wire.edid.data() + 128);
+    for (unsigned i : {1u, 2u}) display.regs[kIntfBase + kIntfStride * i + kIntfVsyncPeriod] = panelHz == 120 ? 11760000 : 9800000;
+  }
+
+  PianoUsbcObservation sample()
+  {
+    auto sample = piano_usbc_observe(&charging.contract, true, true, charging.now);
+    sample.host_flags |= PIANO_USBC_HOST_BOARD_ACKED | PIANO_USBC_HOST_OWN_BUS_GUARD;
+    return sample;
+  }
+
+  void publishStatus()
+  {
+    charging.observe();
+    ++requested;
+    published.publish(sample(), requested, requested);
+    connector.poll(published.get(), charging.now, flip);
+  }
+
+  void startUsb3()
+  {
+    CHECK(usb.claimUsb3(lease, flip));
+    usbSession = pianousbhost::qmpUp(usbMmio, flip);
+    CHECK(usbSession.ok && usbPhy.pipe && usbPhy.started);
+  }
+
+  void finishUsb3()
+  {
+    CHECK(lease.retireUsb3(flip) && pianousbhost::qmpDown(usbMmio, &usbSession).ok);
+    CHECK(!usbPhy.started && !usbPhy.phyGdsc && !usbPhy.aux && !usbPhy.comAux && !usbPhy.ref && !usbPhy.pipe);
+    CHECK(usb.releaseUsb3(lease));
+  }
+
+  static bool current(uint64_t epoch, uint8_t orientation)
+  {
+    return epoch == live->published.get().epoch &&
+           dpWitness(live->published.get(), live->charging.now, live->flip, orientation);
+  }
+
+  DpDiscoveryStatus pan(PortEvent event, bool newPan = true)
+  {
+    live = this;
+    if (newPan) connector.ingest(event, published.get(), charging.now);
+    publishStatus();
+    if (newPan && !connector.take(event, ticket, current)) return DpDiscoveryStatus::Ignored;
+    if (activeDpRoute(event)) {
+      CHECK(sleep.beginWork());
+      ticket.armSleep(sleep);
+      ticket.usb3 = pinInfo(event.pin).usb3 ? &lease : nullptr;
+    }
+    const auto status = aux.trainingEvent(1, event, ticket, discovery);
+    if (!aux.active() && !display.session.generation()) sleep.releaseWork();
+    return status;
+  }
+
+  pianodpd::Result connectAttempt(uint32_t expectedHz, bool providerReady = true)
+  {
+    using pianodpd::Result;
+    const auto &link = discovery.training.link;
+    const auto modes = buildDpExternalModes(discovery.edid, link, DpPixelFormat::Rgb8);
+    CHECK(modes.count && modes.modes[0].pixelHz == expectedHz);
+    timing = modes.modes[0];
+    if (!providerReady) return Result::busy;
+    display.session.begin(ticket);
+    const auto gen = display.session.generation();
+    const auto result = display.scanout.connect(gen, {displaySink(discovery.edid), timing, link}, display.backend());
+    if (result == Result::ok) CHECK(display.scanout.head().generation == gen);
+    else if (!display.scanout.ownsLease()) {
+      display.session.revoke();
+      display.session.drained();
+    }
+    return result;
+  }
+
+  void connect(uint32_t expectedHz) { CHECK(connectAttempt(expectedHz) == pianodpd::Result::ok); }
+
+  void retire()
+  {
+    CHECK(aux.close() && !display.scanout.ownsLease() && !display.session.generation());
+    sleep.releaseWork();
+    checkUsbRestored(wire, combo);
+  }
+};
+
+void directDp(unsigned pin, bool flip, unsigned panelHz)
+{
+  PortBench port(flip, panelHz);
+  const auto panel = port.display.regs;
+  const auto up = event(pin, flip);
+  const auto status = port.pan(up);
+  if (status != DpDiscoveryStatus::Trained)
+    std::fprintf(stderr, "direct pin=%u flip=%u: result=%u attempts=%u link=%u, UCSI %u/%u status=%u len=%u request=%llu epoch=%llu\n",
+                 pin, flip, unsigned(status), port.wire.claimAttempts, port.discovery.training.link.rateKhz,
+                 port.sample().ready, port.sample().valid, unsigned(port.sample().status[2]), unsigned(port.sample().status_bytes),
+                 (unsigned long long)port.requested, (unsigned long long)port.published.get().epoch);
+  CHECK(status == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 4);
+  CHECK(port.discovery.caps.maxRateKhz == kDpHbr3Khz && port.discovery.training.link.rateKhz == kDpHbr2Khz);
+  port.connect(594000000);
+  auto irq = up;
+  irq.irq = true;
+  port.wire.dpcd[0x202] = port.wire.dpcd[0x203] = port.wire.dpcd[0x204] = 0;
+  port.wire.trainingStatus.assign(5, {}); // Fail HBR2 clock recovery, then accept HBR at four lanes.
+  port.wire.holdIdle = true;
+  CHECK(port.pan(irq) == DpDiscoveryStatus::Trained && port.discovery.training.link.rateKhz == kDpHbrKhz);
+  CHECK(port.discovery.training.attempts == 2 && !port.display.scanout.ownsLease());
+  port.connect(297000000);
+  CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Disconnected && port.sleep.mayFreeze());
+
+  for (auto fault : {Fault::Nack, Fault::NoIrq}) {
+    port.wire.statusFaults.assign(4, fault);
+    CHECK(port.pan(up) == DpDiscoveryStatus::TrainError && port.sleep.mayFreeze() && !port.aux.active());
+    CHECK(!port.sleep.suspend() && !port.sleep.takeAck());
+    port.sleep.resume();
+    CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Ignored);
+  }
+  CHECK(!port.lease.word() && !port.display.scanout.ownsLease());
+  for (auto [reg, value] : panel) CHECK(port.display.regs[reg] == value);
+}
+
+void hubSequence(unsigned pin, bool flip, bool unplugMonitorFirst)
+{
+  using namespace pianousbhost;
+  PortBench port(flip, 120);
+  const auto panel = port.display.regs;
+  port.charging.hub = true;
+  CHECK(port.charging.untilOn() && port.charging.bus == 9000);
+  PortWitnesses witnesses;
+  witnesses.gpioRead = true;
+  witnesses.gpioHigh = flip;
+  witnesses.panSeen = true;
+  witnesses.pan = {.ok = true, .full = true, .orientation = uint8_t(flip), .mux = pianoucsi::kMuxUsb3Dp};
+  CHECK(observePort(witnesses, port.sample(), port.charging.now));
+  const auto view = portView(witnesses);
+  CHECK(view.vbus == 0 && !hostGate(true, view, false) && hostGate(true, view, true));
+  CHECK(port.loan.begin(port.charging.now, 60000, false));
+  port.startUsb3();
+  const auto up = event(pin, flip);
+  CHECK(port.pan(up) == DpDiscoveryStatus::Ignored && !port.aux.active());
+  CHECK(port.lease.publishUsb3(flip));
+  port.loan.started();
+  CHECK(port.pan(up, false) == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 2);
+  port.connect(297000000);
+  const size_t ssStores = port.usbPhy.stores.size();
+  CHECK(port.loan.phase == LoanPhase::host && port.charging.bus == 9000);
+  CHECK(port.charging.icl == 1600 && port.charging.fcc == 3200);
+
+  if (unplugMonitorFirst) {
+    CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Disconnected);
+    CHECK(port.pan(up) == DpDiscoveryStatus::Trained);
+    port.connect(297000000);
+    CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Disconnected);
+    CHECK(port.loan.phase == LoanPhase::host && (port.lease.word() & PianoUsbComboLease::kUsb3Mask));
+    port.charging.ticks(2);
+    CHECK(port.charging.bus == 9000 && port.charging.contract.valid);
+  }
+  CHECK(port.sleep.suspend() == !unplugMonitorFirst);
+  CHECK(port.loan.end(port.charging.now, true, true, true, true, false, true, {}, LoanEnd::suspend) == LoanEnd::suspend);
+  CHECK(port.loan.returning());
+  CHECK(port.lease.retireUsb3(flip) == unplugMonitorFirst);
+  port.charging.sleeping = true;
+  port.charging.ticks(4);
+  CHECK(port.charging.bus == 5000 && !port.charging.link.st.hold_awake);
+
+  if (!unplugMonitorFirst) {
+    // Faults outlast the first cancellation request. The worker still owns PM
+    // completion and cannot release the link or USB clocks while VBIF is gated.
+    CHECK(!port.sleep.takeAck(false));
+    for (bool dropMdss : {false, true}) {
+      port.display.mdssOn = !dropMdss;
+      port.display.mdpClock = dropMdss;
+      port.display.vbifClock = false;
+      CHECK(!port.aux.close() && port.aux.restorePending() && port.display.mapped);
+      CHECK(!port.lease.retireUsb3(flip) && !port.sleep.takeAck(false));
+    }
+    port.display.mdssOn = port.display.mdpClock = port.display.vbifClock = true;
+    CHECK(port.display.gated >= 2);
+  }
+  setCable(port.charging, false);
+  port.published.revoke();
+  port.retire();
+  CHECK(port.sleep.takeAck() == !unplugMonitorFirst && !port.sleep.takeAck());
+  CHECK(port.usbPhy.started && port.usbPhy.stores.size() == ssStores);
+  port.finishUsb3();
+  port.loan.parked(true);
+  port.sleep.resume();
+  port.charging.sleeping = false;
+  ++port.charging.wakes;
+  port.charging.tick();
+  port.loan.returned(true, true, true);
+  port.loan.disconnected();
+  CHECK(port.loan.canBegin() && !port.lease.word() && !port.charging.contract.connected && port.sleep.mayFreeze());
+  CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Ignored);
+  for (auto [reg, value] : panel) CHECK(port.display.regs[reg] == value);
+}
+
+void hubPowerRoleSwap(bool flip)
+{
+  using namespace pianousbhost;
+  using namespace pianopower::test;
+  PortBench port(flip, 120);
+  const auto up = event(4, flip);
+  port.charging.hub = true;
+  CHECK(port.charging.untilOn());
+  port.startUsb3();
+  CHECK(port.lease.publishUsb3(flip));
+  CHECK(port.loan.begin(port.charging.now, 60000, false));
+  port.loan.started();
+  CHECK(port.pan(up) == DpDiscoveryStatus::Trained);
+  port.connect(297000000);
+  const auto old = port.published.get().epoch;
+
+  // The dock remains attached, but becomes a sink while its external supply
+  // is absent. A stale 9V charge contract must lose authority immediately.
+  port.charging.port.sourceSeen = false;
+  port.charging.port.sinkSeen = port.charging.provider = true;
+  port.charging.bus = 5000;
+  port.charging.tick();
+  CHECK(port.charging.link.plan.own_bus && !port.charging.link.plan.charge && !port.charging.contract.valid);
+  port.publishStatus();
+  CHECK(port.published.get().epoch != old && !port.ticket.current());
+  CHECK(port.loan.end(port.charging.now, true, true, false, true) == LoanEnd::role);
+  CHECK(port.loan.returning() && !port.lease.retireUsb3(flip));
+  port.retire();
+  port.finishUsb3();
+  port.loan.returned(true, true, true);
+  port.loan.retryAdmission();
+  CHECK(port.loan.canBegin());
+
+  auto wall = fixedOnly();
+  wall.fw[1][2] = wall.fixed9RdoMa = 3000;
+  setCable(port.charging, true, wall, true);
+  port.publishStatus();
+  CHECK(port.charging.untilOn() && port.charging.bus == 9000);
+  port.startUsb3();
+  CHECK(port.lease.publishUsb3(flip));
+  CHECK(port.loan.begin(port.charging.now, 60000, false));
+  port.loan.started();
+  CHECK(port.pan(up) == DpDiscoveryStatus::Trained);
+  port.connect(297000000);
+  CHECK(port.charging.contract.valid && port.charging.link.st.hv == PIANO_CHG_HV_ON);
+  port.retire();
+  port.finishUsb3();
+}
+
+void hubPdRamp(bool flip)
+{
+  using namespace pianopower::test;
+  PortBench port(flip, 120);
+  setCable(port.charging, true, qc(PIANO_CHG_T_DCP), true);
+  port.startUsb3();
+  CHECK(port.lease.publishUsb3(flip));
+  CHECK(port.loan.begin(port.charging.now, 60000, false));
+  port.loan.started();
+  CHECK(port.pan(event(4, flip)) == DpDiscoveryStatus::Trained);
+  port.connect(297000000);
+
+  pianousbc::Arbiter arbiter;
+  arbiter.ucsi(port.sample(), port.charging.now);
+  uint8_t pan[32]{0x0c, 0x80, 0, 0, 1, 0, 0, 0, 0x16, 0, 1, 0xff};
+  pan[13] = flip;
+  pan[14] = 3;
+  pan[20] = 0x44;
+  CHECK(arbiter.pan(pan, sizeof pan, port.charging.now));
+  const auto arbiterEpoch = arbiter.epoch();
+  const auto dpEpoch = port.published.get().epoch;
+  const auto scanout = port.display.session.generation();
+  const auto chargingGeneration = port.charging.contract.generation;
+  port.charging.ch = fixedOnly();
+  for (unsigned i = 0; i < 8 && port.charging.link.st.hv != PIANO_CHG_HV_ON; ++i) {
+    port.charging.tick();
+    port.publishStatus();
+    arbiter.ucsi(port.sample(), port.charging.now);
+    CHECK(arbiter.epoch() == arbiterEpoch && arbiter.plan().pan && arbiter.plan().hpd);
+    CHECK(port.published.get().epoch == dpEpoch && port.ticket.current());
+    CHECK(port.display.scanout.head().generation == scanout && port.usbPhy.started);
+  }
+  CHECK(port.charging.contract.generation != chargingGeneration);
+  CHECK(port.charging.bus == 9000 && port.charging.link.st.hv == PIANO_CHG_HV_ON);
+  port.retire();
+  port.finishUsb3();
+}
+
+void hotDp4(bool flip)
+{
+  PortBench port(flip, 120);
+  port.charging.hub = true;
+  CHECK(port.charging.untilOn());
+  port.startUsb3();
+  CHECK(port.lease.publishUsb3(flip));
+  CHECK(port.pan(event(4, flip)) == DpDiscoveryStatus::Trained);
+  port.connect(297000000);
+  const auto four = event(5, flip);
+  CHECK(port.pan(four) == DpDiscoveryStatus::RouteError && !port.display.scanout.ownsLease());
+  port.finishUsb3();
+  CHECK(port.usb.claimUsb2Host(port.lease));
+  port.aux.forget();
+  CHECK(port.pan(four, false) == DpDiscoveryStatus::Trained);
+  port.connect(594000000);
+  CHECK(port.usb.usb2 && port.charging.bus == 9000);
+  port.retire();
+  port.usb.releaseUsb2Host(port.lease);
+  CHECK(!port.lease.word());
+}
+
+void earlyPlugAndSleepReplay()
+{
+  using namespace pianodpu;
+  using pianodpd::Result;
+  PortBench port(false, 144);
+  const auto up = event(3, false);
+  CHECK(port.pan(up) == DpDiscoveryStatus::Trained);
+  const auto first = port.charging.now;
+  while (port.charging.now - first < 65000) {
+    CHECK(port.connectAttempt(594000000, false) == Result::busy && port.ticket.current());
+    port.charging.now += 500;
+    port.publishStatus();
+  }
+  port.display.regs[kCtlBase + kCtlIntfActive] = 4;
+  port.display.regs[kCtlBase + kCtlIntfMaster] = 0;
+  CHECK(port.connectAttempt(594000000) == Result::busy);
+  CHECK(port.display.order.empty());
+  port.display.regs[kCtlBase + kCtlIntfActive] = 6;
+  port.display.regs[kCtlBase + kCtlIntfMaster] = 2;
+  port.connect(594000000);
+  const auto gen = port.display.session.generation();
+  CHECK(port.sleep.suspend() && !port.sleep.takeAck(false));
+  CHECK(port.sleep.takeAck(true));
+  port.sleep.resume();
+  CHECK(!port.ticket.current() && !port.sleep.takeAck());
+  port.retire();
+  port.aux.forget();
+  CHECK(port.pan(up, false) == DpDiscoveryStatus::Trained);
+  port.connect(594000000);
+  CHECK(port.display.session.generation() > gen);
+  port.retire();
 }
 
 } // namespace
@@ -1752,5 +2216,18 @@ int main()
   const unsigned before = checks;
   testStreamLifecycle();
   std::printf("Phase 2D end-to-end: %u checks, 64 generations, 192 desktop swaps, 0 failures\n", checks - before);
+  const auto matrix = checks;
+  chargerSwaps();
+  for (bool flip : {false, true}) {
+    for (unsigned pin : {3u, 5u})
+      for (unsigned panelHz : {120u, 144u}) directDp(pin, flip, panelHz);
+    for (unsigned pin : {4u, 6u})
+      for (bool monitorFirst : {false, true}) hubSequence(pin, flip, monitorFirst);
+    hubPowerRoleSwap(flip);
+    hubPdRamp(flip);
+    hotDp4(flip);
+  }
+  earlyPlugAndSleepReplay();
+  std::printf("USB-C cable matrix: 24 sequences, %u checks, 0 failures\n", checks - matrix);
   std::printf("PianoDp AUX, combo PHY and live connector interlock host tests: %u checks, 0 failures\n", checks);
 }

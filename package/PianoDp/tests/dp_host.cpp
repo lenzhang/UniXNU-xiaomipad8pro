@@ -512,13 +512,13 @@ void testSleepGate()
   g.resume();
   CHECK(!g.blockLive() && g.beginWork());
   pianodp::DpTrainingTicket ticket;
-  ticket.sleep = &g;
+  ticket.armSleep(g);
   CHECK(ticket.current());
   // In-flight training observes suspend before its next operation. A cancelled sleep retains the outstanding work.
   CHECK(g.suspend() && g.awaitingAck() && !g.takeAck());
   CHECK(g.blockLive() && !g.mayFreeze() && !g.beginWork() && !ticket.current());
   g.resume();
-  CHECK(!g.blockLive() && !g.mayFreeze() && ticket.current());
+  CHECK(!g.blockLive() && !g.mayFreeze() && !ticket.current());
   CHECK(g.suspend() && !g.takeAck(false));  // PM cancellation was refused.
   CHECK(g.blockLive() && !g.mayFreeze());
   g.releaseWork();

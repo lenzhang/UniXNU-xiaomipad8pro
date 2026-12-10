@@ -206,7 +206,6 @@ static void testMalformedEdid()
   };
   mutate(1, 0x00, Edid::BadHeader);
   mutate(19, 2, Edid::UnsupportedVersion);
-  mutate(8, 0xff, Edid::BadManufacturer);
   mutate(126, 255, Edid::InvalidSize);
   mutate(126, 0, Edid::InvalidSize);
   mutate(54 + 9, 0, Edid::BadTiming); // zero sync width
@@ -220,6 +219,11 @@ static void testMalformedEdid()
   zeroClock[54] = zeroClock[55] = 0;
   seal(zeroClock.data());
   CHECK(parseEdid(zeroClock.data(), zeroClock.size(), info) == Edid::BadTiming);
+  auto anonymous = baseBlock(k1080p60);
+  anonymous[8] = 0xff;
+  seal(anonymous.data());
+  CHECK(parseEdid(anonymous.data(), anonymous.size(), info) == Edid::Ok &&
+        !info.manufacturer[0] && info.vendorCode == 0xff74 && info.modeCount == 1);
   zeroClock = baseBlock(k1080p60);
   putDtd(zeroClock, 72, k1440p60);
   zeroClock[72] = zeroClock[73] = 0;

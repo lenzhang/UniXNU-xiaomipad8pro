@@ -111,6 +111,7 @@ void DpAuxEngine::clearPhyIrq()
 void DpAuxEngine::resetAux()
 {
   const uint32_t ctrl = io().read(kDpAux + kAuxCtrl);
+  if (ctrl == UINT32_MAX) return;
   io().write(kDpAux + kAuxCtrl, ctrl | kAuxReset);
   io().delay(1000);
   io().write(kDpAux + kAuxCtrl, ctrl & ~kAuxReset);
@@ -279,7 +280,11 @@ bool DpAuxEngine::configureLink(DpLink link, DpDrive drive, const DpReceiverCaps
   io().write(kMainlink, stopped | kMainlinkEnable | kMainlinkFrameBoundary);
   link_ = link;
   mainlinkOn_ = true;
-  return true;
+  const uint32_t mainlink = io().read(kMainlink), configured = io().read(kDpLink + kLinkConfigCtrl);
+  constexpr uint32_t controlMask = kMainlinkEnable | kMainlinkReset | kMainlinkFrameBoundary;
+  constexpr uint32_t configMask = kLinkConfigRgb8 | (3u << kLinkConfigLanesShift) | kLinkConfigEnhanced | kLinkConfigAssr;
+  return mainlink != UINT32_MAX && configured != UINT32_MAX &&
+         (mainlink & controlMask) == (kMainlinkEnable | kMainlinkFrameBoundary) && (configured & configMask) == (config & configMask);
 }
 
 bool DpAuxEngine::setPattern(DpTrainingPattern pattern)

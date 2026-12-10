@@ -19,7 +19,8 @@ struct SleepGate {
   {
     unsigned before = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
     for (;;) {
-      const unsigned after = before | kAsleep | ((before & kBusy) ? kPending : 0u);
+      if (before & kAsleep) return before & kPending;
+      const unsigned after = (before + kEpochStep) | kAsleep | ((before & kBusy) ? kPending : 0u);
       if (__atomic_compare_exchange_n(&state, &before, after, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return after & kPending;
     }
@@ -27,6 +28,12 @@ struct SleepGate {
   void resume() { __atomic_fetch_and(&state, ~(kAsleep | kPending), __ATOMIC_ACQ_REL); }
   bool blockLive() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) & kAsleep; }
   bool awaitingAck() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) & kPending; }
+  unsigned epoch() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) / kEpochStep; }
+  bool current(unsigned epoch) const
+  {
+    const unsigned sample = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    return !(sample & kAsleep) && sample / kEpochStep == epoch;
+  }
 
   // The worker claims the live path before touching the provider. Admission and kOff share one atomic word,
   // so an idle suspend can acknowledge immediately and a concurrent admission must either stop or be drained.
@@ -52,6 +59,7 @@ struct SleepGate {
 
  private:
   static constexpr unsigned kAsleep = 1u, kBusy = 2u, kPending = 4u;
+  static constexpr unsigned kEpochStep = 8u;
   unsigned state = 0;
 };
 

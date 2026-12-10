@@ -95,7 +95,7 @@ struct EdidInfo {
   bool basicAudio = false, audioDataBlock = false;
   bool underscan = false, ycbcr444 = false, ycbcr422 = false;
   size_t modeCount = 0;
-  EdidMode modes[kMaxModes]{};  // modes[0] is the required base preferred timing
+  EdidMode modes[kMaxModes]{};  // detailed timings in EDID order, then advertised video codes
   uint32_t vicBits[8]{};        // includes advertised SVDs outside the model's timing table
   uint64_t nativeVicBits = 0;   // only VICs 1–64 can carry the SVD native flag
   uint8_t hdmiVicBits = 0;     // HDMI VICs 1–4 from the HDMI VSDB
@@ -110,7 +110,7 @@ struct EdidInfo {
 };
 
 enum class EdidStatus : uint8_t {
-  Ok, InvalidSize, BadHeader, BadChecksum, UnsupportedVersion, BadManufacturer, BadTiming, BadExtension,
+  Ok, InvalidSize, BadHeader, BadChecksum, UnsupportedVersion, BadTiming, BadExtension,
 };
 
 namespace edid_detail {
@@ -364,12 +364,13 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
 
   EdidInfo parsed;
   const unsigned pnp = (unsigned(bytes[8]) << 8) | bytes[9];
-  if (pnp & 0x8000) return EdidStatus::BadManufacturer;
+  bool namedVendor = !(pnp & 0x8000);
   for (unsigned i = 0; i < 3; ++i) {
     const unsigned letter = (pnp >> (10 - 5 * i)) & 31;
-    if (!letter || letter > 26) return EdidStatus::BadManufacturer;
-    parsed.manufacturer[i] = char('A' + letter - 1);
+    namedVendor &= letter >= 1 && letter <= 26;
+    parsed.manufacturer[i] = namedVendor ? char('A' + letter - 1) : 0;
   }
+  if (!namedVendor) for (auto &letter : parsed.manufacturer) letter = 0;
   parsed.vendorCode = uint16_t(pnp);
   parsed.serial = uint32_t(bytes[12]) | uint32_t(bytes[13]) << 8 |
                   uint32_t(bytes[14]) << 16 | uint32_t(bytes[15]) << 24;
@@ -384,7 +385,7 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
   parsed.extensionCount = bytes[126];
   for (size_t i = 0; i < 4; ++i) {
     const uint8_t *descriptor = bytes + 54 + i * kDescriptorBytes;
-    if (i && isDisplayDescriptor(descriptor)) {
+    if (isDisplayDescriptor(descriptor)) {
       if (descriptor[3] == 0xfc) {
         unsigned n = 0;
         for (; n < 13 && descriptor[5 + n] >= 0x20 && descriptor[5 + n] <= 0x7e; ++n)
@@ -418,6 +419,7 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
     if (status != EdidStatus::Ok) return status;
   }
   if (displayIdSectionsLeft) return EdidStatus::BadExtension;
+  if (!parsed.modeCount) return EdidStatus::BadTiming;
   info = parsed;
   return EdidStatus::Ok;
 }
