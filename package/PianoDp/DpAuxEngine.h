@@ -72,7 +72,7 @@ class DpAuxEngine {
   DpDiscoveryStatus trainingEvent(unsigned flag, const PortEvent &event, const DpTrainingTicket &ticket,
                                    DpDiscovery &result);
   bool sendVideo(); // The caller has already configured stream timing and pixel clocks.
-  bool pushIdle();
+  bool pushIdle(const DpTrainingTicket *ticket = nullptr);
   bool quiesceVideo(); // DPU has acknowledged the external fetch halt.
 
   uint32_t lastAuxStatus() const { return lastAuxStatus_; }

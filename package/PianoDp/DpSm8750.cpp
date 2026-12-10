@@ -75,7 +75,7 @@ DpComboOps DpSm8750::ops()
     [](void *p, DpResource r) { return static_cast<DpSm8750 *>(p)->release(r); },
     [](void *p, uint8_t dev, uint8_t reg, uint8_t &val) { return static_cast<DpSm8750 *>(p)->readDio(dev, reg, val); },
     [](void *p, uint8_t dev, uint8_t reg, uint8_t val) { return static_cast<DpSm8750 *>(p)->writeDio(dev, reg, val); },
-    [](void *p) { return static_cast<DpSm8750 *>(p)->pipePresent_; },
+    [](void *p) { return static_cast<DpSm8750 *>(p)->pipeSwitch_; },
   };
 }
 
@@ -143,7 +143,7 @@ bool DpSm8750::usbParked()
              matches(read(kDwc3 + kDsts), kDstsDevCtrlHlt, kDstsDevCtrlHlt);
     case kPrtcapHost: {
       const uint32_t cap = read(kXhci + kCapLength) & 0xff;
-      return cap >= 0x20 && cap < 0x100 && matches(read(kXhci + cap + kOpUsbCmd), kUsbCmdRun | kUsbCmdHcrst, 0) &&
+      return cap >= 0x20 && !(cap & 3u) && matches(read(kXhci + cap + kOpUsbCmd), kUsbCmdRun | kUsbCmdHcrst, 0) &&
              matches(read(kXhci + cap + kOpUsbSts), kUsbStsHalted | kUsbStsCnr, kUsbStsHalted);
     }
     default: return false;
@@ -165,16 +165,29 @@ bool DpSm8750::pipeOnUtmi()
 bool DpSm8750::claim(DpComboMode mode, bool flipped)
 {
   if (mode_ != DpComboMode::UsbOnly) return false;
-  // C0 (G2): a halted controller is needed only for a PIPE switch. With PIPE already on UTMI, 4-lane DP claims beside a running
-  // controller (the USB2 host loan or device mode); under the USB2 host lease a PIPE switch is never allowed.
-  const bool parked = usbParked();
-  const bool utmi = pipeOnUtmi();
-  if (lease_.usb2HostHeld() && !utmi) return false;
-  if (!parked && !(mode == DpComboMode::Dp4LaneOnly && utmi)) return false;
   if (mode == DpComboMode::Dp4LaneOnly) {
     if (!lease_.claimDp(false, flipped)) return false;
-    ownsDp_ = true;
-  } else if (mode != DpComboMode::Usb3PlusDp2Lane) return false;
+    const bool parked = usbParked();
+    const bool utmi = pipeOnUtmi();
+    if (!utmi && (!parked || (pipePresent_ && !lease_.lockDpPipe()))) {
+      lease_.releaseDp();
+      return false;
+    }
+    pipeSwitch_ = pipePresent_ && !utmi;
+  } else if (mode == DpComboMode::Usb3PlusDp2Lane) {
+    if (!lease_.claimDp(true, flipped)) {
+      // A preinitialized firmware route has no USB driver claim. Reserve it
+      // before sampling the PCS, so USB bring-up cannot race those reads.
+      if (!lease_.borrowUsb3ForDp(flipped)) return false;
+      inheritedUsb3_ = true;
+      if (!usbParked()) {
+        inheritedUsb3_ = false;
+        lease_.releaseDp(true);
+        return false;
+      }
+    }
+  } else return false;
+  ownsDp_ = true;
   mode_ = mode;
   flipped_ = flipped;
   return true;
@@ -184,7 +197,7 @@ void DpSm8750::unclaim()
 {
   if (ownsDp_) lease_.releaseDp(inheritedUsb3_);
   mode_ = DpComboMode::UsbOnly;
-  inheritedUsb3_ = ownsDp_ = pipePresent_ = false;
+  inheritedUsb3_ = ownsDp_ = pipePresent_ = pipeSwitch_ = false;
 }
 
 bool DpSm8750::qmpDomain(Journal &j)
@@ -245,11 +258,7 @@ bool DpSm8750::qmpClocks(Journal &j)
   if (mode == UINT32_MAX || pcs == UINT32_MAX || (mode & 7) > kPhyModeUsb3) return false;
   const bool usb3 = (mode & kPhyModeUsb3) && (pcs & 3);
   if (!share) return !usb3;
-  if (!usb3 || !usb3Ready()) return false;
-
-  ownsDp_ = lease_.claimDp(true, flipped_);
-  if (!ownsDp_) ownsDp_ = inheritedUsb3_ = lease_.borrowUsb3ForDp(flipped_);
-  return ownsDp_;
+  return usb3 && usb3Ready();
 }
 
 bool DpSm8750::dioOn() const
@@ -371,17 +380,26 @@ bool DpSm8750::writeDio(uint8_t dev, uint8_t reg, uint8_t value)
   return dioCommand(kI2cWrite, 0, 2, reg | uint32_t(value) << 8);
 }
 
-bool DpSm8750::dispOn() const
+bool DpSm8750::dispBusOn() const
 {
   const uint32_t ahb = read(kGcc + pianodpu::kGccDispAhb);
-  return (clockOn(ahb) || pianodpu::branchHwGated(ahb)) &&
-         matches(read(kDisp + pianodpu::kCcMdssGdsc), kGdscPwrOn | kGdscSwCollapse, kGdscPwrOn) &&
+  return clockOn(ahb) || pianodpu::branchHwGated(ahb);
+}
+
+bool DpSm8750::dispOn() const
+{
+  return matches(read(kDisp + pianodpu::kCcMdssGdsc), kGdscPwrOn | kGdscSwCollapse, kGdscPwrOn) &&
          clockOn(read(kDisp + pianodpu::kCcAhb));
 }
 
 bool DpSm8750::auxClocked() const
 {
   return dispOn() && clockOn(read(kDisp + kCcDpAux));
+}
+
+bool DpSm8750::linkClocked() const
+{
+  return auxClocked() && clockOn(read(kDisp + kCcDpLink)) && clockOn(read(kDisp + kCcDpLinkIntf));
 }
 
 bool DpSm8750::pulseDpReset(Journal &j, uint64_t reg, uint32_t mask)
@@ -480,7 +498,7 @@ bool DpSm8750::acquire(DpResource r, uint32_t hz)
   bool ok = false;
   switch (r) {
     case DpResource::UsbGlue:
-      ok = !pipePresent_ || (clockOn(read(kGcc + kGccUsb30MockUtmi)) &&
+      ok = !pipeSwitch_ || (clockOn(read(kGcc + kGccUsb30MockUtmi)) &&
                            matches(read(kGcc + kGccUsb30MockUtmiRcg + 4), kRcgMask, kRcgXo));
       break;
     case DpResource::QmpDomain: ok = qmpDomain(j); break;
@@ -499,7 +517,7 @@ bool DpSm8750::ready(DpResource r) const
   if (!(enabled_ & bit(r))) return false;
   switch (r) {
     case DpResource::UsbGlue:
-      if (!pipePresent_) return true;
+      if (!pipeSwitch_) return true;
       return surveyClocks([this](uint64_t reg) { return read(reg); }).coreOn &&
              clockOn(read(kGcc + kGccUsb30MockUtmi));
     case DpResource::QmpDomain: return matches(read(kPhyGdsc), kGdscPwrOn, kGdscPwrOn);
@@ -508,7 +526,7 @@ bool DpSm8750::ready(DpResource r) const
     case DpResource::AuxClocks:
       return auxClocked();
     case DpResource::LinkClocks:
-      return ready(DpResource::AuxClocks) && clockOn(read(kDisp + kCcDpLink)) && clockOn(read(kDisp + kCcDpLinkIntf));
+      return linkClocked();
     case DpResource::Count: return false;
   }
   return false;
@@ -538,12 +556,26 @@ bool DpSm8750::release(DpResource r)
 
 bool DpSm8750::accessible(uint64_t address) const
 {
-  if (address == kQscratch + kQsGeneralCfg) return pipePresent_ && ready(DpResource::UsbGlue);
+  if (address == kQscratch + kQsGeneralCfg) return pipeSwitch_ && ready(DpResource::UsbGlue);
   if (address >= kQmp && address < kQmp + kQmpBytes) return ready(DpResource::QmpClocks);
   if ((address >= kDpAhb && address < kDpAhb + kDpAhbBytes) ||
       (address >= kDpAux && address < kDpAux + kDpAuxBytes)) return ready(DpResource::AuxClocks);
   if (address >= kDpLink && address < kDpLink + kDpLinkBytes) return ready(DpResource::LinkClocks);
   return false;
+}
+
+bool DpSm8750::clocked(uint64_t address) const
+{
+  const auto in = [address](uint64_t base, uint32_t bytes) { return address >= base && address - base < bytes; };
+  if (in(kDisp, 0x20000)) return dispBusOn();
+  if (in(kQmp, kQmpBytes)) return qmpOn();
+  if (in(kQup, 0x4000)) return dioOn();
+  if (in(kDwc3, kDwc3Bytes) || address == kQscratch + kQsGeneralCfg)
+    return surveyClocks([this](uint64_t reg) { return read(reg); }).coreOn;
+  if (in(kDpP0, kDpP0Bytes)) return linkClocked() && clockOn(read(kDisp + kCcDpPixel0));
+  if (in(kDpLink, kDpLinkBytes) || address == kDpAhb + kAhbIntrStatus2) return linkClocked();
+  if (in(kDpAhb, kDpAhbBytes) || in(kDpAux, kDpAuxBytes)) return auxClocked();
+  return true;
 }
 
 } // namespace pianodp

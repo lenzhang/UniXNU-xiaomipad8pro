@@ -347,10 +347,13 @@ void testLeaseCoexistence()
   CHECK(!lease.claimDp(false, true));
   CHECK(!lease.claimUsb3(false));        // a second USB3 route
   // A DP2 dock pins the existing same-orientation route and releases it on return.
+  CHECK(lease.usb3Changing() && !lease.claimDp(true, false));
+  CHECK(!lease.publishUsb3(true) && lease.publishUsb3(false));
   CHECK(lease.claimDp(true, false));
   CHECK(!lease.releaseUsb3(false));      // the route is pinned for the whole DP lease
+  CHECK(!lease.retireUsb3(false) && lease.usb3Changing());
   lease.releaseDp(false);                // DP returns without the borrow: the route stays ours
-  CHECK(lease.word() & 3u);
+  CHECK(lease.retireUsb3(false) && !lease.claimDp(true, false));
   CHECK(lease.releaseUsb3(false));
   CHECK(!(lease.word() & 3u));
   // Normal -> flipped routes are distinct words; the release must name its orientation.
@@ -361,6 +364,7 @@ void testLeaseCoexistence()
   // DP4 first: no USB3 at all until the DP lease is gone; then the route is ours and the UTMI host is refused again.
   CHECK(lease.claimDp(false, true));
   CHECK(!lease.claimUsb3(true));
+  CHECK(lease.lockDpPipe() && !lease.claimUsb2Host());
   lease.releaseDp(false);
   CHECK(lease.claimUsb3(true));
   CHECK(!lease.claimUsb2Host());
@@ -380,7 +384,7 @@ void testSingleLeaseClaim()
     PianoUsbComboLease word;
     QmpLoanLease hold;
     CHECK(hold.claimUsb3(word, false));
-    CHECK(word.word() == 1u);
+    CHECK((word.word() & 3u) == 1u && word.usb3Changing());
     CHECK(hold.claimUsb2Host(word));                          // the pass's next question: answered by the held route...
     CHECK(!(word.word() & PianoUsbComboLease::kUsb2Host));    // ...without the word ever gaining the UTMI host bit
     CHECK(hold.releaseUsb3(word));                            // the recorded orientation (normal) releases
@@ -393,7 +397,7 @@ void testSingleLeaseClaim()
     PianoUsbComboLease word;
     QmpLoanLease hold;
     CHECK(hold.claimUsb3(word, true));
-    CHECK(hold.flipped == 2 && hold.usb3 && word.word() == 2u);
+    CHECK(hold.flipped == 2 && hold.usb3 && (word.word() & 3u) == 2u && word.usb3Changing());
     CHECK(hold.releaseUsb3(word));
     CHECK(!word.word());
   }
@@ -413,6 +417,7 @@ void testSingleLeaseClaim()
     PianoUsbComboLease word;
     QmpLoanLease hold;
     CHECK(hold.claimUsb3(word, true));
+    CHECK(word.publishUsb3(true));
     CHECK(word.claimDp(true, true));                          // the dock pins the same-orientation route
     CHECK(!hold.releaseUsb3(word));                           // the word refuses the release
     CHECK(hold.usb3 && (word.word() & 3u) == 2u);             // the local claim is kept, the route still ours

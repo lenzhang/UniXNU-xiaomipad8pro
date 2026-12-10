@@ -199,7 +199,7 @@ void testRoutes()
       const bool share = pin == 4 || pin == 6;
       if (share) hw.usb3(flip);
       // Represent a USB owner keeping its own claim across the DP2 lease.
-      if (share) CHECK(lease.claimUsb3(flip));
+      if (share) CHECK(lease.claimUsb3(flip) && lease.publishUsb3(flip));
       DpSm8750 board(hw.io(), lease);
       const auto ops = board.ops();
       DpComboPhy combo(ops);
@@ -416,6 +416,7 @@ void testGateAndLease()
   PianoUsbComboLease lease;
   CHECK(!lease.claimDp(true, false));
   CHECK(lease.claimUsb3(false) && !lease.claimDp(false, false) && !lease.claimDp(true, true));
+  CHECK(!lease.claimDp(true, false) && lease.publishUsb3(false));
   CHECK(lease.claimDp(true, false) && !lease.releaseUsb3(false) && !lease.claimDp(true, false));
   lease.releaseDp();
   CHECK(lease.releaseUsb3(false) && lease.claimDp(false, true) && !lease.claimUsb3(true));
@@ -425,7 +426,7 @@ void testGateAndLease()
 
 // C0 (G2, G12): 4-lane DP beside a RUNNING controller whose PIPE already selects UTMI (the USB2 host loan or device mode): the claim
 // succeeds without parking it and without a single QSCRATCH store; with the host's USB2HOST bit held a PIPE switch is never made;
-// D/F still needs a parked controller; the DIO4485 keeps its USB pair in C/E when asked (0xf8 / 0x18, | 0x60 reversed) and drops it
+// The DIO4485 keeps its USB pair in C/E when asked (0xf8 / 0x18, | 0x60 reversed) and drops it
 // as Linux's DP-only route otherwise (0xe0 / 0x00).
 void testUsb2HostBeside()
 {
@@ -499,22 +500,25 @@ void testUsb2HostBeside()
     CHECK(aux.close());
     CHECK(lease.word() == (running ? 0u : PianoUsbComboLease::kUsb2Host));
   }
-  // D/F beside a running controller stays refused (it shares the QMP's USB3 route; "DP2 with USB3 dark" is stage C2).
-  {
+  // One USB3 owner can publish either orientation while xHCI is running.
+  for (bool flip : {false, true}) {
     PianoUsbComboLease lease;
     Board hw;
     hw.deviceHalted();
-    hw.usb3(false);
-    hw.regs[kPipe] = 0x4029;
-    hw.regs[kDctl] = 1u << 31;
-    hw.regs[kDsts] = 0;
-    CHECK(lease.claimUsb3(false));
+    hw.usb3(flip);
+    hw.regs[kGctl] = 0x1000;
+    hw.regs[kXhci] = 0x20;
+    hw.regs[kXhci + 0x20] = 1;
+    CHECK(lease.claimUsb3(flip));
     DpSm8750 board(hw.io(), lease);
     DpComboPhy combo(board.ops());
     combo.keepUsb2(true);
     DpAuxEngine aux(2, combo);
-    CHECK(!aux.hpd(route(4, false)));
-    CHECK(aux.close() && lease.releaseUsb3(false) && !lease.word());
+    CHECK(!aux.hpd(route(4, flip)) && !aux.active());
+    CHECK(lease.publishUsb3(flip) && !aux.hpd(route(4, !flip)));
+    CHECK(aux.hpd(route(4, flip)) && !lease.retireUsb3(flip));
+    CHECK(hw.regs[kXhci + 0x20] == 1 && hw.regs[kPipe] == 0x4020);
+    CHECK(aux.close() && lease.retireUsb3(flip) && lease.releaseUsb3(flip) && !lease.word());
   }
   // dioRoute: only C/E change; D/F already carry USB; A/B stay unsupported.
   for (uint8_t pin = 0; pin != 8; ++pin) {

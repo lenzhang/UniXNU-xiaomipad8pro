@@ -38,7 +38,7 @@ class DpSm8750 {
   DpBoardIo io_;
   PianoUsbComboLease &lease_;
   DpComboMode mode_ = DpComboMode::UsbOnly;
-  bool flipped_ = false, pipePresent_ = false, inheritedUsb3_ = false, ownsDp_ = false;
+  bool flipped_ = false, pipePresent_ = false, pipeSwitch_ = false, inheritedUsb3_ = false, ownsDp_ = false;
   bool domainRaised_ = false, mmcxAttempted_ = false, dioTouched_ = false, dioBusHeld_ = false;
   Journal journals_[unsigned(DpResource::Count)]{};
   uint32_t enabled_ = 0;
@@ -63,8 +63,10 @@ class DpSm8750 {
   bool pipeOnUtmi();
   bool usb3Ready() const;
   bool qmpOn() const;
+  bool dispBusOn() const;
   bool dispOn() const;
   bool auxClocked() const;
+  bool linkClocked() const;
   bool pulseDpReset(Journal &journal, uint64_t reg, uint32_t mask);
   bool dioOn() const;
   bool wait(uint64_t reg, uint32_t mask, uint32_t value, unsigned attempts = 100) const;
@@ -72,9 +74,10 @@ class DpSm8750 {
   bool set(Journal &journal, uint64_t reg, uint32_t mask, uint32_t value, uint64_t rcg = 0);
   bool restore(Journal &journal);
   bool accessible(uint64_t address) const;
+  bool clocked(uint64_t address) const;
 
-  uint32_t read(uint64_t reg) const { return io_.mmio.read(reg); }
-  void write(uint64_t reg, uint32_t val) const { io_.mmio.write(reg, val); }
+  uint32_t read(uint64_t reg) const { return clocked(reg) ? io_.mmio.read(reg) : UINT32_MAX; }
+  void write(uint64_t reg, uint32_t val) const { if (clocked(reg)) io_.mmio.write(reg, val); }
   void delay(unsigned us) const { io_.mmio.delay(us); }
 };
 

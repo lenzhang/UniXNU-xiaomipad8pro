@@ -995,6 +995,10 @@ void qmpDownLogged(QmpSession &q)
 bool hostEndWithQmp(QmpSession &q, Probe *pr, const SwitchResult &sw, bool back)
 {
   if (!q.tried || !back) return hostEnd(pr, sw, back);
+  if (!piano_usbc_combo_lease.retireUsb3(q.flipped)) {
+    stage(-20, "QMP retirement pending: a DP claim pins the USB3 route");
+    return false;
+  }
   const bool stopped = pr && pr->x.sane ? hostEnd(pr, sw, false) : true;
   switch (qmpDownAdmission(stopped, piano_usbc_combo_lease.word())) {
   case QmpDownAdmission::holdStop:
@@ -1610,12 +1614,14 @@ void hostSession(char *line, size_t size)
       snprintf(line, size, "switch not started (the lease word refuses the PIPE)");
       return;
     }
+  } else if (!(usb2Lease = piano_usbc_combo_lease.claimUsb2Host())) {
+    snprintf(line, size, "switch not started (the lease word refuses UTMI)");
+    return;
   }
   // The session's claims go back only when the session really ended (a held controller keeps its route for the boot guard;
   // the USB2HOST bit the same).
   const auto giveBack = [&](bool ended) {
-    if (ended && qmp.leased) {
-      piano_usbc_combo_lease.releaseUsb3(qmp.flipped);
+    if (ended && qmp.leased && piano_usbc_combo_lease.releaseUsb3(qmp.flipped)) {
       qmp.leased = false;
     }
     if (ended && usb2Lease) {
@@ -1642,10 +1648,15 @@ void hostSession(char *line, size_t size)
   if (gArgs.level == 5) {
     Probe pr;
     const bool ok = xhciProbe(pr);
+    if (ok && qmp.locked) piano_usbc_combo_lease.publishUsb3(qmp.flipped);
     char ports[96] = "-";
     if (pr.running) {
       portsReport(pr, ports, sizeof ports);
       portWatch(pr, session);
+    }
+    if (qmp.locked && gArgs.back) {
+      const uint64_t until = nowMs() + 2000;
+      while (!piano_usbc_combo_lease.retireUsb3(qmp.flipped) && nowMs() < until) IOSleep(20);
     }
     const char *probe = ok ? "PASS" : pr.running ? "FAIL" : "not reached";
     const bool stopped = hostEndWithQmp(qmp, &pr, sw, gArgs.back != 0);
@@ -1678,13 +1689,19 @@ void hostSession(char *line, size_t size)
       }
     }
   }
+  if (qmp.locked) piano_usbc_combo_lease.publishUsb3(qmp.flipped);
   appleStack(x, session);
   uint32_t vidPid = 0;
   const unsigned devices = usbDevices(&vidPid);
   const bool nubUp = gNub != nullptr, attached = gAppleXhci != nullptr;
   const char *irq = gNubIrq.polled ? "polled" : gNubIrq.line.up ? "SPI 133" : "-";
   bool returned = false;
-  if (gArgs.back && appleDown(x)) returned = hostEndWithQmp(qmp, nullptr, sw, true);
+  if (gArgs.back) {
+    const uint64_t until = nowMs() + 2000;
+    while (qmp.locked && !piano_usbc_combo_lease.retireUsb3(qmp.flipped) && nowMs() < until) IOSleep(20);
+    if ((!qmp.locked || piano_usbc_combo_lease.retireUsb3(qmp.flipped)) && appleDown(x))
+      returned = hostEndWithQmp(qmp, nullptr, sw, true);
+  }
   giveBack(returned);
   const char *qmpField = gArgs.qmpInit ? (qmp.locked ? " | qmp ss" : " | qmp utmi") : "";
   snprintf(line, size, "switch ok | probe %s | nub %s | %s %s | USB devices %u (last %04x:%04x) | interrupt %s%s | %s", probe,
@@ -2093,6 +2110,7 @@ bool liveHostEnd(LiveHost &h, Probe *pr = nullptr)
 // with it (piano-usbhost-qmp-init=1); anything else is the plain UTMI loan, byte-identical to before.
 bool liveUp(LiveHost &h, SourceLease &source, unsigned orientation = 0)
 {
+  h.qmp = {};
   h.sessions++;
   gReturnSafe = true;
   if (hostSleeping() || !gLoan.deadline || nowMs() >= gLoan.deadline) { loanFailure("loan-deadline"); return false; }
@@ -2214,6 +2232,7 @@ bool liveUp(LiveHost &h, SourceLease &source, unsigned orientation = 0)
     for (unsigned i = 1; i <= count; ++i) h.last[i - 1] = gHal.rd(portscAt(h.x, i)) & ~kPortChangeBits;
   }
   h.active = true;
+  if (h.qmp.locked) piano_usbc_combo_lease.publishUsb3(h.qmp.flipped);
   gLoan.started();
   note("usb-a2b loan HOST deadline-ms %llu root-port-up", (unsigned long long)gLoan.deadline);
   h.start = nowMs();
@@ -2259,6 +2278,12 @@ void livePoll(LiveHost &h)
 bool liveDown(LiveHost &h, SourceLease &source, bool force, bool &deferred)
 {
   if (!h.active) return true;
+  // Withdraw DP admission before touching xHCI or the PHY. A display already
+  // using the route observes this request and drains while USB clocks remain on.
+  if (h.qmp.tried && !piano_usbc_combo_lease.retireUsb3(h.qmp.flipped)) {
+    deferred = true;
+    return false;
+  }
   note("hand-off: host session %u ends after %llu s (%u port changes): back to device mode", h.sessions,
        (unsigned long long)((nowMs() - h.start) / 1000), h.changes);
   if (gArgs.handoff == 6) {
@@ -2271,6 +2296,7 @@ bool liveDown(LiveHost &h, SourceLease &source, bool force, bool &deferred)
   } else {
     gReturnSafe = liveHostEnd(h, &h.pr);
   }
+  if (deferred && h.qmp.locked) piano_usbc_combo_lease.publishUsb3(h.qmp.flipped);
   h.active = deferred;
   return gReturnSafe;
 }
@@ -2579,6 +2605,7 @@ void portManager(IOService *self)
     const bool powerReady = !realAppleLoan || (shared && observedHostPowerReady(previous, nowMs()));
     HostRoute route{portGeneration, v.vbus, 0, 0, planEpoch};
     const bool needsSource = realAppleLoan && v.vbus == 1;
+    const bool wantsUsb3 = gArgs.qmpInit && v.orientation && (!plan.pan || plan.mux != pianoucsi::kMuxDp4);
     // G3 (P7): a source loan proceeds only while PianoPower publishes the charging-settled flag: the daily CP/MiPPS
     // stack stands down for the loan and the reverse gate may arm the boost. Until then the role decision stands but
     // the ticket waits — charging is never refused, it finishes its stand-down first.
@@ -2649,7 +2676,8 @@ void portManager(IOService *self)
       // machdep.piano_usbc.host=0 (or the dead-man timer) ends the loan as a voluntary release (open media defers it).
       const LoanEnd requested = sleeping ? LoanEnd::suspend :
           (__atomic_load_n(&gReleaseState, __ATOMIC_ACQUIRE) & 1u) || !gSw.host ? LoanEnd::release : LoanEnd::none;
-      ending = gLoan.end(nowMs(), ucsiFresh, v.connected, hostWitness && loanRoute.matches(route) && sourceOK, present, fault,
+      const bool lanesAvailable = !gLive.qmp.locked || !plan.pan || plan.mux != pianoucsi::kMuxDp4;
+      ending = gLoan.end(nowMs(), ucsiFresh, v.connected, hostWitness && loanRoute.matches(route) && sourceOK && lanesAvailable, present, fault,
                          gSw.strict, liveFaults, requested);
       const bool voluntary = ending == LoanEnd::timeout || ending == LoanEnd::release || ending == LoanEnd::suspend;
       if (voluntary && realAppleLoan && loanMustDefer(ending, loanMediaPresent())) {
@@ -2683,7 +2711,7 @@ void portManager(IOService *self)
         if (!hostSleeping() && (source.ticket ? source.renew(nowMs()) : source.begin(route.generation, nowMs())))
           rs.defer(nowMs() + 100);
         else if (!hostSleeping()) rs.done(a, false, nowMs());
-      } else if (gArgs.qmpInit && route.orientation && !lease.usb3 &&
+      } else if (wantsUsb3 && route.orientation && !lease.usb3 &&
                  !lease.claimUsb3(piano_usbc_combo_lease, route.orientation == 2)) {
         // The SuperSpeed loan's route (piano-usbhost-qmp-init=1): the USB3 claim refuses while DP4 holds the PHY or another USB3
         // route exists (the lease word's contract; a DP2 dock pins this same route, never overlaps it). Try again later. The
@@ -2826,6 +2854,10 @@ void portManager(IOService *self)
     __atomic_store_n(&gSleepWork, gLive.active || source.ticket || gLoan.phase == LoanPhase::held, __ATOMIC_SEQ_CST);
     if (hostSleeping()) {
       if (!sleeping && (gLive.active || source.ticket)) continue; // process a request received during a start
+      if (gLive.active && gLive.qmp.tried && piano_usbc_combo_lease.usb3Changing()) {
+        portWait(seen, nowMs() + 50); // DP is draining. Keep the USB clocks up until it releases its pin.
+        continue;
+      }
       slept = true;
       acknowledgeHostSleep(gLive.active || gLoan.phase == LoanPhase::held);
       portWait(seen, 0);

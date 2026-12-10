@@ -421,6 +421,9 @@ class PianoDp : public IOService {
   bool fPowerJoined = false;
   PortEvent fLastRoute{};
   DpTrainingTicket fLastTicket;
+  uint64_t fRouteRetryDue = 0;
+  unsigned fRouteRetries = 0;
+  static constexpr unsigned kRouteRetries = 60, kRouteRetryMs = 250;
   bool fHaveLast = false, fKeepUsb2 = true, fRefused = false;
   unsigned fAppliedLevel = 0;
   uint32_t fAppliedKey = ~0u;
@@ -738,8 +741,17 @@ bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
       return aux.restorePending();
     }
     ticket.sleep = &fSleep;
+    if (pinInfo(e.pin).usb3) ticket.usb3 = &piano_usbc_combo_lease;
   }
   const auto status = aux.trainingEvent(gArgs.train, e, ticket, fDiscovery);
+  fRouteRetryDue = 0;
+  // PAN can precede the USB driver's publication of a usable 2+2 route.
+  // Retry only route acquisition and only while the connector still agrees.
+  if (fRouteRetries && activeDpRoute(e) && !aux.active() && !fSleep.blockLive() &&
+      (status == DpDiscoveryStatus::RouteError || (ticket.usb3 && ticket.usb3->usb3Changing())) && routeTicket.current()) {
+    --fRouteRetries;
+    fRouteRetryDue = nowMs() + kRouteRetryMs;
+  }
   const auto &result = fDiscovery;
   char caps[48] = "";
   if (result.capsRetries)
@@ -966,6 +978,8 @@ void PianoDp::run()
         // C0: the live admission (machdep.piano_usbc.dp/lanes/dio_usb, the sleep gate). A refused route is closed, never trained;
         // the event is kept so a later switch change re-admits it without a new PAN.
         const bool route = activeDpRoute(training) != 0;
+        fRouteRetryDue = 0;
+        fRouteRetries = route ? kRouteRetries : 0;
         fHaveLast = route;
         if (route) {
           fLastRoute = training;
@@ -1021,6 +1035,7 @@ void PianoDp::run()
         if (level && !aux.active() && !aux.restorePending() && fHaveLast && pianousbc::lanesAllowed(fLanes, fLastRoute.pin) &&
             fLastTicket.current()) {
           fRefused = false;
+          fRouteRetries = kRouteRetries;
           restoreRetries = trainLink(fLastRoute, aux, fLastTicket) ? kRestoreRetries : 0;
           restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
         }
@@ -1031,11 +1046,24 @@ void PianoDp::run()
     if (fStreamLock) IOLockLock(fStreamLock);
     uint32_t lostGeneration;
     if (!fSleep.blockLive() && aux.routeLost(lostGeneration)) {
-      IOSimpleLockLock(fLock);
-      fConnector.invalidateIfCurrent(lostGeneration);
-      IOSimpleLockUnlock(fLock);
+      if (fHaveLast && pinInfo(fLastRoute.pin).usb3 && piano_usbc_combo_lease.usb3Changing() && fLastTicket.current()) {
+        fRouteRetries = kRouteRetries;
+        fRouteRetryDue = nowMs() + kRouteRetryMs;
+      } else {
+        IOSimpleLockLock(fLock);
+        fConnector.invalidateIfCurrent(lostGeneration);
+        IOSimpleLockUnlock(fLock);
+      }
       restoreRetries = aux.close() ? 0 : kRestoreRetries;
       restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
+    }
+    if (fRouteRetryDue && nowMs() >= fRouteRetryDue && !aux.active()) {
+      fRouteRetryDue = 0;
+      if (fAppliedLevel && !fSleep.blockLive() && fHaveLast && !fRefused && fLastTicket.current()) {
+        aux.forget();
+        restoreRetries = trainLink(fLastRoute, aux, fLastTicket) ? kRestoreRetries : 0;
+        restoreDue = restoreRetries ? nowMs() + kRestoreRetryMs : 0;
+      }
     }
     if (!fSleep.blockLive() && fStreamLock && !aux.restorePending() && !serviceStream()) {
       restoreRetries = kRestoreRetries;
@@ -1085,6 +1113,7 @@ void PianoDp::run()
       }
     }
     uint64_t wakeDue = restoreDue && (!statusDue || restoreDue < statusDue) ? restoreDue : statusDue;
+    if (fRouteRetryDue && !aux.active() && (!wakeDue || fRouteRetryDue < wakeDue)) wakeDue = fRouteRetryDue;
     if (fSleep.awaitingAck() && cancelDue && (!wakeDue || cancelDue < wakeDue)) wakeDue = cancelDue;
     if (needSample || streamPolling) {
       const uint64_t sampleDue = nowMs() + 50;

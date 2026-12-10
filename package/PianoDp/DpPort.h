@@ -9,6 +9,7 @@
 #include "DpSleepGate.h"
 #include <stdint.h>
 #include "DpHw.h"
+#include "../include/PianoUsbComboLease.h"
 
 namespace pianodp {
 
@@ -148,12 +149,13 @@ struct DpTrainingTicket {
   uint64_t epoch = 0;
   uint8_t orientation = 0;
   const SleepGate *sleep = nullptr;
+  const PianoUsbComboLease *usb3 = nullptr;
 
   DpTrainingTicket() = default;
   DpTrainingTicket(const DpTrainingHpd &source, uint32_t gen) : hpd(&source), generation(gen) {}
   bool current() const
   {
-    if (sleep && sleep->blockLive()) return false;
+    if ((sleep && sleep->blockLive()) || (usb3 && usb3->usb3Changing())) return false;
     if (!revoked_)
       revoked_ = (hpd && !hpd->current(generation)) || (witness && !witness(epoch, orientation)) ||
                  (hpd && !hpd->current(generation));

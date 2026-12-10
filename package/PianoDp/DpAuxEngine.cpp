@@ -422,7 +422,7 @@ bool DpAuxEngine::sendVideo()
   return videoOn_;
 }
 
-bool DpAuxEngine::pushIdle()
+bool DpAuxEngine::pushIdle(const DpTrainingTicket *ticket)
 {
   if (!mainlinkOn_ || !combo_->ops_.ready(io().context, DpResource::LinkClocks)) return false;
   const uint32_t irq = io().read(kLinkIrq);
@@ -437,7 +437,7 @@ bool DpAuxEngine::pushIdle()
     return false;
   }
   io().write(kLinkState, kMainlinkPushIdle);
-  const bool idle = io().waitSet(kLinkIrq, kMainlinkIdleSent, 1000, 10, &activeTicket_);
+  const bool idle = io().waitSet(kLinkIrq, kMainlinkIdleSent, 1000, 10, ticket);
   io().write(kLinkIrq, masks | ack);
   if (idle) videoOn_ = false;
   return idle;
@@ -446,7 +446,7 @@ bool DpAuxEngine::pushIdle()
 bool DpAuxEngine::quiesceVideo()
 {
   if (!mainlinkOn_) return true;
-  if (connected() && pushIdle()) return true;
+  if (connected() && pushIdle(&activeTicket_)) return true;
   // With fetch halted, the local enable readback can retire an unplugged or
   // nonresponsive sink even when it cannot complete a graceful idle.
   return stopMainlink();
@@ -456,7 +456,7 @@ bool DpAuxEngine::stopMainlink()
 {
   if (mainlinkOn_) {
     if (!combo_->ops_.ready(io().context, DpResource::LinkClocks)) return false;
-    if (videoOn_ && connected()) pushIdle();
+    if (videoOn_ && connected()) pushIdle(&activeTicket_);
     io().write(kLinkState, 0);
     io().update(kMainlink, kMainlinkEnable, 0);
     const uint32_t control = io().read(kMainlink);
