@@ -135,9 +135,9 @@ struct PianoDpuFlipRequest {
   // in (surface == nullptr: back to the boot framebuffer, the rest ignored)
   void *surface;              // the IOSurface (an OSObject): the window cache's key; retained while it has a window
   void *memory;               // its IOMemoryDescriptor (retained and prepared while it has a window)
-  uint64_t offset;            // the pixels' offset in that memory (IOSurface base offset)
+  uint64_t offset;            // the pixels' offset in that memory (base offset or explicit plane offset)
   uint64_t rowBytes, width, height;
-  uint32_t format;            // the IOSurface pixel format, e.g. 'BGRA'
+  uint32_t format;            // the SSPP fetch format, e.g. 'BGRA' for verified linear BGRA storage
   uint32_t planes;            // its plane count (0 or 1 for 'BGRA')
   uint32_t copyUs;            // the caller's mean copy time so far (0: unknown): what a flip saves, for PianoDpu's log
   // out

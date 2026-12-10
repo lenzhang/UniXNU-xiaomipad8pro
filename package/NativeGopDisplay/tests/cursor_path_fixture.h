@@ -12,6 +12,7 @@
 #include <vector>
 
 #define OSSafeReleaseNULL(p) ((p) = nullptr)
+#define GOPLOG(...) ((void)0)
 using gopcompose::Rect;
 // The driver's file-scope table (NativeGopDisplay.cpp, beside gCursorPlane): the route refusals by their named check.
 constexpr unsigned kPlaneRouteRefusals = 8;
@@ -29,15 +30,26 @@ struct IOSurface {
   uint64_t width = 128, height = 128, rowBytes = 512;
   uint32_t seed = 1;
   IOMemoryDescriptor memory;
+  uint64_t offset = 0, element = 4;
+  uint32_t planes = 0, compression = 0;
+  bool tiled = false;
+  struct Plane { uint64_t width, height, offset, rowBytes, element; } plane{};
 };
-uint32_t ioSurfacePlaneCount(const IOSurface *) { return 0; }
+uint32_t ioSurfacePlaneCount(const IOSurface *s) { return s->planes; }
 uint32_t ioSurfacePixelFormat(const IOSurface *s) { return s->format; }
 IOMemoryDescriptor *ioSurfaceMemory(IOSurface *s) { return &s->memory; }
-uint64_t ioSurfacePlaneOffset(const IOSurface *, unsigned) { return 0; }
-uint64_t ioSurfaceBaseOffset(const IOSurface *) { return 0; }
-uint64_t ioSurfacePlaneBytesPerRow(const IOSurface *s, unsigned) { return s->rowBytes; }
+uint64_t ioSurfacePlaneOffset(const IOSurface *s, unsigned n) { assert(n == 0 && s->planes); return s->plane.offset; }
+uint64_t ioSurfaceBaseOffset(const IOSurface *s) { return s->offset; }
+uint64_t ioSurfacePlaneBytesPerRow(const IOSurface *s, unsigned n) { assert(n == 0 && s->planes); return s->plane.rowBytes; }
+uint64_t ioSurfacePlaneBytesPerElement(const IOSurface *s, unsigned n) { assert(n == 0 && s->planes); return s->plane.element; }
+uint64_t ioSurfacePlaneWidth(const IOSurface *s, unsigned n) { assert(n == 0 && s->planes); return s->plane.width; }
+uint64_t ioSurfacePlaneHeight(const IOSurface *s, unsigned n) { assert(n == 0 && s->planes); return s->plane.height; }
+uint64_t ioSurfaceBytesPerElement(const IOSurface *s) { return s->element; }
 uint64_t ioSurfaceBytesPerRow(const IOSurface *s) { return s->rowBytes; }
-bool ioSurfaceLinear(const IOSurface *, uint32_t) { return true; }
+gopdirect::Layout ioSurfaceLayout(const IOSurface *s, uint32_t planes)
+{
+  return gopdirect::storageLayout(s->tiled, planes ? s->compression : 0);
+}
 uint64_t ioSurfaceWidth(const IOSurface *s) { return s->width; }
 uint64_t ioSurfaceHeight(const IOSurface *s) { return s->height; }
 uint32_t ioSurfaceUnlockSeed(const IOSurface *s) { return s->seed; }
@@ -46,6 +58,7 @@ IOLock *gCursorPlaneLock;
 void IOLockLock(IOLock *) {}
 void IOLockUnlock(IOLock *) {}
 bool gEnabled = true;
+uint32_t gFlipLossless = 1;
 bool cursorPlaneEnabled() { return gEnabled; }
 uint64_t mach_absolute_time() { return 1; }
 
@@ -63,22 +76,14 @@ struct NativeGopDisplay {
   using Job = gopcompose::Job;
   unsigned fCursorMode = 1;
   bool fCursorPlaneShown = false, fCursorDisplayOff = false, fRelbufInfo = false;
-  uint64_t fScaledPixels = 0, fRelbufInfoLatch = 0, fLosslessFlips = 0;
+  uint64_t fScaledPixels = 0, fRelbufInfoLatch = 0, fLosslessFlips = 0, fCopies = 0, fCopyNs = 0;
+  bool fLosslessLayoutLogged = false;
   uint64_t fPlaneSwaps = 0, fPlaneMoves = 0, fPlaneSurfaceChanges = 0, fPlaneSeedChanges = 0;
   uint32_t fPlaneCacheMode = 0;
   uint64_t fPlaneRefusals[unsigned(PianoDpuCursorResult::count)] = {};   // the driver's totals per result
   gopcompose::PanelState fPanel;
   DpuModel dpu;
-  IOMemoryDescriptor frameMemory;
-  IOMemoryDescriptor *fillFlip(IOSurface *base, PianoDpuFlipRequest &r, bool &normalized)
-  {
-    normalized = false;
-    r.surface = base;
-    r.width = base->width;
-    r.height = base->height;
-    r.format = base->format;
-    return &frameMemory;
-  }
+  IOMemoryDescriptor *fillFlip(IOSurface *, PianoDpuFlipRequest &, bool &normalized);
   bool callCursor(PianoDpuCursorRequest &c)
   {
     assert(!c.glyph.surface || (c.glyph.width <= 128 && c.glyph.height <= 128 && "a desktop is never sent as the DMA4 glyph"));
@@ -92,9 +97,9 @@ struct NativeGopDisplay {
     c.result = PianoDpuCursorResult::shown;
     c.flushed = true;
     const bool show = c.glyph.surface != nullptr;
-    c.moved = show && dpu.visible && (c.x != dpu.x || c.y != dpu.y);
     c.newSurface = show && c.glyph.surface != dpu.surface;
     c.newSeed = show && !c.newSurface && c.glyphSeed != dpu.seed;
+    c.moved = show && dpu.visible && !c.newSurface && !c.newSeed && (c.x != dpu.x || c.y != dpu.y);
     dpu.visible = show;
     if (show) {
       dpu.surface = c.glyph.surface;

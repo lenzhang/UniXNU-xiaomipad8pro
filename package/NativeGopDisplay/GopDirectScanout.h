@@ -22,7 +22,7 @@ struct SurfaceKey {
 
 enum class Content { unknown, composed, detached, cursor };
 enum class Blend { unknown, opaque, premultiplied };
-enum class Layout { unknown, linear, tiled };
+enum class Layout { unknown, linear, tiled, compressed };
 enum class Color { unknown, matchingSdr, hdr };
 enum class Fence { missing, pending, retired };
 enum class CacheMode { unknown, writeCombined, writeBack };
@@ -53,6 +53,26 @@ struct Surface {
   Visibility visibility;
   uint64_t offset1 = 0, rowBytes1 = 0;  // plane 1 (the interleaved CbCr of a two-plane YUV): offset from the allocation start, pitch
 };
+
+// The VIG base fetch uses little-endian B, G, R, A bytes. The Apple &BGA tag
+// also carries those bytes when its single plane is linear and uncompressed.
+// Packed 10-bit and float RGB require their own fetch and colour handling.
+constexpr uint32_t bgraFetchFormat(const Surface &s, bool losslessEnabled = true)
+{
+  const bool bgra = s.fourcc == gopcompose::kFormatBGRA && s.planes <= 1;
+  const bool bga = losslessEnabled && s.fourcc == gopcompose::kFormatBGRALossless && s.planes == 1;
+  return s.layout == Layout::linear && s.bytesPerElement == 4 && (bgra || bga) ? gopcompose::kFormatBGRA : 0;
+}
+
+inline void fillRgbFlip(PianoDpuFlipRequest &r, const Surface &s, uint32_t fetchFormat)
+{
+  r.offset = s.offset;
+  r.rowBytes = s.rowBytes;
+  r.width = s.width;
+  r.height = s.height;
+  r.format = fetchFormat;
+  r.planes = s.planes;
+}
 
 struct Layer {
   Surface surface;
@@ -170,9 +190,7 @@ constexpr Reason validatePixels(const Layer &l, bool base, bool allowYuv = false
       (base && (!fullPanel(l.src) || s.width != kPanelWidth || s.height != kPanelHeight)))
     return Reason::geometry;
   if (l.color != Color::matchingSdr) return Reason::color;
-  const bool bgra = s.fourcc == gopcompose::kFormatBGRA && s.planes <= 1;
-  const bool linearBga = s.fourcc == gopcompose::kFormatBGRALossless && s.planes == 1;
-  if (s.layout != Layout::linear || s.bytesPerElement != 4 || (!bgra && !linearBga)) return Reason::format;
+  if (!bgraFetchFormat(s)) return Reason::format;
 
   // Same 64-byte pitch/offset policy and guarded 32 MiB window as the current flip.
   constexpr uint64_t guardGranule = 4096;
@@ -248,11 +266,12 @@ inline void fillVideoRequest(PianoDpuVideoRequest &r, const Layer &l)
   r.producerComplete = s.fence == Fence::retired;
 }
 
-// A zero-plane allocation has no plane compression record. IOSurface
-// still tracks the allocation's tiling flag and tile format independently.
-constexpr bool readableLinear(bool queried, bool tiled, uint32_t tileFormat, uint32_t compression)
+// BufferTileMode says whether tiling is active. BufferTileFormat describes
+// the scheme for tiled access. A zero-plane allocation has no plane record.
+constexpr Layout storageLayout(bool tiled, uint32_t compression)
 {
-  return queried && !tiled && tileFormat == 0 && compression == 0;
+  if (tiled) return Layout::tiled;
+  return compression ? Layout::compressed : Layout::linear;
 }
 
 constexpr bool supportedShadow(uint32_t active, bool hasCursor)
@@ -291,12 +310,13 @@ bool settleShadow(Compose compose, Restore restore, Commit commit)
 
 // The live single-layer compositor can prove this handoff independently of
 // the CA detach contract. DPU proves backing and cache visibility after wiring.
-constexpr Reason compositorHandoff(bool enabled, uint32_t active, uint32_t changed, const Layer &base)
+constexpr Reason compositorHandoff(bool enabled, uint32_t active, uint32_t changed, const Layer &base, bool losslessEnabled = true)
 {
   if (!enabled) return Reason::disabled;
   if ((active & ~3u) || (active && !(active & 1u))) return Reason::slotMove;
   if (active & 2u) return Reason::cursor;
   if (!dpu::singleBaseSwap(active, changed)) return Reason::roles;
+  if (!losslessEnabled && base.surface.fourcc == gopcompose::kFormatBGRALossless) return Reason::format;
   return validatePixels(base, true);
 }
 
@@ -307,10 +327,11 @@ struct LeaseOutcome {
 };
 
 template <class Acquire, class Present>
-LeaseOutcome leasedHandoff(uint32_t active, uint32_t changed, const Layer &layer, Acquire acquire, Present present)
+LeaseOutcome leasedHandoff(uint32_t active, uint32_t changed, const Layer &layer, Acquire acquire, Present present,
+                           bool losslessEnabled = true)
 {
   if (!acquire()) return {Reason::lease};
-  const auto reason = compositorHandoff(true, active, changed, layer);
+  const auto reason = compositorHandoff(true, active, changed, layer, losslessEnabled);
   if (reason != Reason::none) return {reason};
   return {reason, present()};
 }

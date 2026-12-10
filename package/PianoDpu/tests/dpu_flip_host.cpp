@@ -1148,6 +1148,10 @@ static void testService()
   q = req(&a);
   q.offset = 32;
   CHECK(r.f.request(q) == kPianoDpuFlipAlign);
+  q = req(&e);
+  q.planes = 1;
+  q.offset = 32768;
+  CHECK(!r.f.cfg.cleanSkip && r.f.request(q) == kPianoDpuFlipSize && e.cleans == 2);
   q = req(&a);
   q.planes = 2;
   CHECK(r.f.request(q) == kPianoDpuFlipPlanes);
@@ -2429,30 +2433,34 @@ static void testCursorFrameOrder()
   FakeSurface b(testram::kRegion0Page, kPanelHeight * kSplashStride);   // adopted region0 page: managed
   FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
   auto show = cursorReq(&glyph, 1560);
+  auto move = cursorReq(&glyph, 1580);
   auto hide = cursorReq(nullptr);
   show.frame = req(&a);
-  hide.frame = req(&b);
-  show.flipFrame = hide.flipFrame = true;
-  for (auto *swap : {&show, &hide}) {
-    const bool visible = swap == &show;
+  move.frame = req(&b);
+  hide.frame = req(&a);
+  show.flipFrame = move.flipFrame = hide.flipFrame = true;
+  for (auto *swap : {&show, &move, &hide}) {
+    const bool moved = swap == &move;
+    const bool visible = swap != &hide;
     const auto previous = r.dpu.act(0, kSrc0Addr);
     unsigned withFlush = 0;
     r.hw.beforeFrame = [&] {
       if (!r.dpu.pendingFlush) return;
       ++withFlush;
-      CHECK(r.dpu.pendingFlush == 0x220c3 && r.dpu.act(0, kSrc0Addr) == previous);
+      CHECK(r.dpu.pendingFlush == (moved ? 0x2003u : 0x220c3u) && r.dpu.act(0, kSrc0Addr) == previous);
       CHECK(r.dpu.rd(kMdp + kPipes[0].base + kSrc0Addr) != previous);
-      checkCursorStage(r, !visible);
+      checkCursorStage(r, swap != &show);
     };
     const unsigned flushes = r.dpu.flushWrites;
     CHECK(r.f.requestCursor(*swap) == R::shown && withFlush == 1 && r.dpu.flushWrites == flushes + 1);
+    CHECK(swap->flushed && swap->moved == moved);
     checkCursorStage(r, visible);
-    CHECK(r.dpu.act(0, kSrc0Addr) != previous && r.dpu.lastFetch.front() == (visible ? a : b).pages.front());
+    CHECK(r.dpu.act(0, kSrc0Addr) != previous && r.dpu.lastFetch.front() == (moved ? b : a).pages.front());
   }
   r.hw.beforeFrame = {};
   r.f.revert("model done");
   CHECK(!a.refs && !b.refs && !glyph.refs && !r.hw.liveCookies);
-  std::puts("PianoDpu DMA4: show and hide share the frame flip's CTL latch");
+  std::puts("PianoDpu DMA4: show, move and hide share the frame flip's CTL latch");
 }
 
 static void testCursorRefusals()

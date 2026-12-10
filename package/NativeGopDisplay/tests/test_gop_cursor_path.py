@@ -8,12 +8,10 @@ import tempfile
 
 tests = Path(__file__).resolve().parent
 driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
-method = 'bool NativeGopDisplay::runCursorJob('
-start = driver.index(method)
-body = driver[start:driver.index('\n}', start) + 2]
-# The refusal accounting the method calls (the total per result, and the route's checks by their name).
-refusal_start = driver.index('void NativeGopDisplay::cursorRefusal(')
-refusal = driver[refusal_start:driver.index('\n}', refusal_start) + 2]
+methods = ['static gopdirect::Surface ioSurfacePackedRgb(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
+           'bool NativeGopDisplay::runCursorJob(', 'void NativeGopDisplay::cursorRefusal(']
+start = [driver.index(method) for method in methods]
+bodies = '\n'.join(driver[at:driver.index('\n}', at) + 2] for at in start)
 main = r'''
 using namespace gopcompose;
 // One swap through the role mapping and the pipeline, then the copy thread's cursor step for it.
@@ -44,7 +42,57 @@ int main()
   Pipeline pipe;
   IOSurface desktop{.format = 'BGRA', .width = 3200, .height = 2136, .rowBytes = 12800}, desktop2 = desktop;
   IOSurface arrow, beam;
-  IOSurface lossless{.format = '&BGA', .width = 3200, .height = 2136, .rowBytes = 12800}, video{.format = '420v', .width = 3200, .height = 2136};
+  IOSurface lossless{.format = '&BGA', .width = 3200, .height = 2136, .rowBytes = 3200, .offset = 64,
+                     .element = 1, .planes = 1, .plane = {3200, 2140, 4096, 12864, 4}};
+  IOSurface video{.format = '420v', .width = 3200, .height = 2136};
+  {
+    PianoDpuFlipRequest r{};
+    bool normalized = false;
+    assert(d.fillFlip(&desktop, r, normalized) == &desktop.memory && !normalized);
+    assert(r.surface == &desktop && r.format == 'BGRA' && !r.planes && r.offset == 0 && r.rowBytes == 12800);
+    assert(d.fillFlip(&lossless, r, normalized) == &lossless.memory && normalized);
+    assert(r.surface == &lossless && r.format == 'BGRA' && r.planes == 1 && r.offset == 4096 && r.rowBytes == 12864);
+    assert(r.width == 3200 && r.height == 2136);
+    auto planar = lossless;
+    planar.format = 'BGRA';
+    assert(d.fillFlip(&planar, r, normalized) == &planar.memory && !normalized);
+    assert(r.format == 'BGRA' && r.offset == 4096 && r.rowBytes == 12864);
+    gFlipLossless = 0;
+    assert(!d.fillFlip(&lossless, r, normalized) && r.result == kPianoDpuFlipFormat);
+    assert(d.fillFlip(&planar, r, normalized) == &planar.memory);
+    gFlipLossless = 1;
+    for (auto bad : {lossless, planar, desktop}) {
+      bad.tiled = true;
+      assert(!d.fillFlip(&bad, r, normalized) && r.result == kPianoDpuFlipFormat);
+    }
+    planar.compression = 1;
+    assert(!d.fillFlip(&planar, r, normalized) && r.result == kPianoDpuFlipFormat);
+    planar.compression = 0;
+    planar.plane.width--;
+    assert(!d.fillFlip(&planar, r, normalized) && r.result == kPianoDpuFlipFormat);
+    for (const uint32_t format : {'XR30', 'w30r', 'b3a8', 'RGhA', 'x420'}) {
+      auto incompatible = lossless;
+      incompatible.format = format;
+      assert(!d.fillFlip(&incompatible, r, normalized) && r.result == kPianoDpuFlipFormat);
+    }
+    for (const unsigned n : {0u, 2u}) {
+      auto incompatible = lossless;
+      incompatible.planes = n;
+      assert(!d.fillFlip(&incompatible, r, normalized) && r.result == kPianoDpuFlipFormat);
+    }
+    auto wideElement = lossless;
+    wideElement.plane.element = 8;
+    assert(!d.fillFlip(&wideElement, r, normalized) && r.result == kPianoDpuFlipFormat);
+    NativeGopDisplay rejected;
+    LayerRoles rejectedRoles;
+    Pipeline rejectedPipe;
+    const SlotKind rejectedKinds[kLayers] = {SlotKind::base, SlotKind::cursor};
+    planar = lossless;
+    planar.tiled = true;
+    assert(!present(rejected, rejectedRoles, rejectedPipe,
+                    {.mask = 3, .surface = {&planar, &arrow}, .x1 = 12, .y1 = 12, .dirty = {}}, rejectedKinds));
+    assert(rejected.dpu.calls.empty() && !rejected.fPlaneSwaps && rejected.fPlaneRefusals[unsigned(PianoDpuCursorResult::frame)] == 1);
+  }
   auto kindsOf = [](const SwapLayers &s, SlotKind *k) {
     for (unsigned i = 0; i < kLayers; ++i) {
       const auto *surface = static_cast<const IOSurface *>(s.surface[i]);
@@ -56,8 +104,7 @@ int main()
     kindsOf(s, k);
     return present(d, roles, pipe, s, k);
   };
-  // The base frame with the cursor (0x3), then 120 pointer moves as cursor-only swaps (0x2): one DMA4 flush each, 119 moves
-  // after the first show, the desktop flipped once and never recomposed for the pointer.
+  // A combined frame followed by 120 position updates shows one new glyph and 120 moves.
   assert(swap({.mask = 0x3, .surface = {&desktop, &arrow}, .x1 = 10, .y1 = 10, .dirty = {}}));
   assert(d.fPlaneSwaps == 1 && d.fPlaneMoves == 0 && d.fPlaneSurfaceChanges == 1 && d.fPanel.flipped && d.dpu.calls[0].flipFrame);
   for (int i = 1; i <= 120; ++i)
@@ -74,11 +121,15 @@ int main()
   const size_t before = d.dpu.calls.size();
   assert(swap({.mask = 0x7, .surface = {nullptr, &lossless, &video}, .dirty = {}}));
   assert(d.dpu.calls.size() == before + 1 && d.dpu.calls.back().flipFrame && d.dpu.calls.back().frame.surface == &lossless &&
+         d.dpu.calls.back().frame.format == 'BGRA' && d.dpu.calls.back().frame.offset == 4096 &&
          !d.dpu.calls.back().glyph.surface && !d.fCursorPlaneShown);
   // The desktop returns to slot 0 with the pointer on slot 1: moves resume.
   assert(swap({.mask = 0x3, .surface = {&desktop2, &arrow}, .x1 = 1, .y1 = 1, .dirty = {}}));
   assert(swap({.mask = 0x2, .surface = {nullptr, &arrow}, .x1 = 2, .y1 = 1, .dirty = {}}));
   assert(d.fPlaneMoves == 121 && d.fCursorPlaneShown);
+  // GPLite can also reposition an already visible glyph in a combined desktop swap.
+  assert(swap({.mask = 0x3, .surface = {&desktop2, &arrow}, .x1 = 3, .y1 = 1, .dirty = {}}));
+  assert(d.dpu.calls.back().flipFrame && d.fPlaneMoves == 122);
   // The runtime switch off: the copy thread draws the pointer itself, the counters stay.
   gEnabled = false;
   const auto swaps = d.fPlaneSwaps;
@@ -236,7 +287,7 @@ int main()
 '''
 with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / 'cursor_path.cpp'
-    source.write_text('#include "cursor_path_fixture.h"\n#include <string>\n#define DRIVER_SOURCE R"DRV(' + driver[driver.index('void NativeGopDisplay::program_hardware_gated()'):driver.index('void NativeGopDisplay::program_hardware_gated()') + 20000] + ')DRV"\n' + body + refusal + main)
+    source.write_text('#include "cursor_path_fixture.h"\n#include <string>\n#define DRIVER_SOURCE R"DRV(' + driver[driver.index('void NativeGopDisplay::program_hardware_gated()'):driver.index('void NativeGopDisplay::program_hardware_gated()') + 20000] + ')DRV"\n' + bodies + main)
     binary = source.with_suffix('')
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', tests,

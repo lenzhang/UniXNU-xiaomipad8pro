@@ -290,23 +290,58 @@ uint64_t ioSurfaceBytesPerElement(const IOSurface *) __asm("__ZNK9IOSurface18get
 uint32_t ioSurfaceUnlockSeed(const IOSurface *) __asm("__ZNK9IOSurface13getUnlockSeedEv");
 #if PIANO_GOP_IOSURFACE_LAYOUT
 bool ioSurfaceIsTiled(IOSurface *) __asm("__ZN9IOSurface7isTiledEv");
-uint32_t ioSurfaceTileFormat(IOSurface *) __asm("__ZN9IOSurface13getTileFormatEv");
 uint32_t ioSurfaceCompressionType(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface25getCompressionTypeOfPlaneEj");
 #endif
-static bool ioSurfaceLinear(IOSurface *surface, uint32_t planes)
+static gopdirect::Layout ioSurfaceLayout(IOSurface *surface, uint32_t planes)
 {
 #if PIANO_GOP_IOSURFACE_LAYOUT
-    return gopdirect::readableLinear(true, ioSurfaceIsTiled(surface), ioSurfaceTileFormat(surface),
-                                     planes ? ioSurfaceCompressionType(surface, 0) : 0);
+    return gopdirect::storageLayout(ioSurfaceIsTiled(surface), planes ? ioSurfaceCompressionType(surface, 0) : 0);
 #else
-    return gopdirect::readableLinear(false, false, 0, 0);
+    return gopdirect::Layout::unknown;
 #endif
+}
+static bool ioSurfaceLinear(IOSurface *surface, uint32_t planes)
+{
+    return ioSurfaceLayout(surface, planes) == gopdirect::Layout::linear;
 }
 uint64_t ioSurfacePlaneOffset(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface14getPlaneOffsetEj");
 uint64_t ioSurfacePlaneBytesPerRow(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface19getPlaneBytesPerRowEj");
 uint64_t ioSurfacePlaneBytesPerElement(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface23getPlaneBytesPerElementEj");
 uint64_t ioSurfacePlaneWidth(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface13getPlaneWidthEj");
 uint64_t ioSurfacePlaneHeight(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface14getPlaneHeightEj");
+
+static gopdirect::Surface ioSurfacePackedRgb(IOSurface *surface)
+{
+    gopdirect::Surface pixels;
+    pixels.fourcc = ioSurfacePixelFormat(surface);
+    pixels.planes = ioSurfacePlaneCount(surface);
+    const uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface);
+    if (width > UINT32_MAX || height > UINT32_MAX)
+        return pixels;
+    pixels.width = static_cast<uint32_t>(width);
+    pixels.height = static_cast<uint32_t>(height);
+    if (pixels.planes > 1)
+        return pixels;
+    uint64_t element;
+    if (pixels.planes) {
+        // An explicit plane describes the pixel storage, including any padding.
+        // The allocation-wide pitch and offset need not describe that plane.
+        if (ioSurfacePlaneWidth(surface, 0) < width || ioSurfacePlaneHeight(surface, 0) < height)
+            return pixels;
+        pixels.offset = ioSurfacePlaneOffset(surface, 0);
+        pixels.rowBytes = ioSurfacePlaneBytesPerRow(surface, 0);
+        element = ioSurfacePlaneBytesPerElement(surface, 0);
+    } else {
+        pixels.offset = ioSurfaceBaseOffset(surface);
+        pixels.rowBytes = ioSurfaceBytesPerRow(surface);
+        element = ioSurfaceBytesPerElement(surface);
+    }
+    if (element <= UINT32_MAX)
+        pixels.bytesPerElement = static_cast<uint32_t>(element);
+    pixels.layout = ioSurfaceLayout(surface, pixels.planes);
+    return pixels;
+}
+
 // A cursor surface's glyph rectangle (x, y, width, height) and hot spot (x, y) as six words, returned through x8: AppleParavirtDisplay
 // zeroes 24 bytes and reads them so (program_hardware_cursor_gated +0xb8..+0x110). GopCompose.h's glyphRect checks them.
 struct IOSurfaceOriginAndExtents {
@@ -756,7 +791,7 @@ private:
     // pushed the diagnostic lines out of the kernel log ring).
     uint64_t fFlipLogNext, fFlipLogged[8];
     // native-gop-display-flip-lossless=1 (default 1 since the 2026-12-01 args governance, =0 turns it off): an '&BGA' frame (WindowServer's framebuffers on 27.3) is offered to PianoDpu as
-    // plain 'BGRA' at its plane 0 (gopcompose::flipLayout); off, PianoDpu refuses it by format and it is copied as before.
+    // plain 'BGRA' at its plane 0 once the layout is verified; off, the copy path handles it.
     // The switch is also machdep.native_gop_flip_lossless (root writes 0/1, flip mode only): one boot compares copied and flipped frames.
     bool fLosslessLayoutLogged;
     uint64_t fLosslessFlips;
@@ -1810,8 +1845,7 @@ bool NativeGopDisplay::startOnce(IOService *provider)
         PE_parse_boot_argn("native-gop-display-flip-lossless", &lossless, sizeof(lossless));
         __atomic_store_n(&gFlipLossless, lossless ? 1u : 0u, __ATOMIC_RELEASE);
         if (lossless)
-            GOPLOG("flip mode: '&BGA' plane-0 flips enabled (native-gop-display-flip-lossless=1): plane 0's offset and row bytes are "
-                  "offered as linear 'BGRA'; other layouts are copied\n");
+            GOPLOG("flip mode: '&BGA' plane-0 flips enabled (native-gop-display-flip-lossless=1) for linear BGRA storage\n");
         if (fFlipMode) {
             registerCursorPlaneSysctl();
             registerYuvSysctl();
@@ -3634,7 +3668,7 @@ void NativeGopDisplay::program_hardware_gated()
         // Another size, format or row length than the frame before (a display mode change): its region is about another picture.
         IOSurface *frame = static_cast<IOSurface *>(const_cast<void *>(layers.surface[0]));
         const uint32_t format = ioSurfacePixelFormat(frame), planes = ioSurfacePlaneCount(frame);
-        const bool plane0 = planes && (format == gopcompose::kFormatBGRALossless || format == gopcompose::kFormatB3A8);
+        const bool plane0 = planes && (gopcompose::baseFormat(format) || format == gopcompose::kFormatBGRALossless);
         const gopcompose::FrameLayout shape{ioSurfaceWidth(frame), ioSurfaceHeight(frame),
             plane0 ? ioSurfacePlaneBytesPerRow(frame, 0) : ioSurfaceBytesPerRow(frame),
             plane0 ? ioSurfacePlaneOffset(frame, 0) : ioSurfaceBaseOffset(frame), format, planes};
@@ -3887,33 +3921,29 @@ bool NativeGopDisplay::findFlipService()
 
 IOMemoryDescriptor *NativeGopDisplay::fillFlip(IOSurface *surface, PianoDpuFlipRequest &request, bool &normalized)
 {
-    IOMemoryDescriptor *memory = nullptr;
-    if (surface) {
-        const uint32_t format = ioSurfacePixelFormat(surface), planes = ioSurfacePlaneCount(surface);
-        // plane 0 is read only for an '&BGA' surface that has one (no plane accessor with a plane count of 0)
-        const bool planar = format == gopcompose::kFormatBGRALossless && planes >= 1;
-        const gopcompose::FlipLayout layout = gopcompose::flipLayout(
-            format, planes, ioSurfaceBaseOffset(surface), ioSurfaceBytesPerRow(surface), planar ? ioSurfacePlaneOffset(surface, 0) : 0,
-            planar ? ioSurfacePlaneBytesPerRow(surface, 0) : 0, planar ? ioSurfacePlaneBytesPerElement(surface, 0) : 0,
-            __atomic_load_n(&gFlipLossless, __ATOMIC_ACQUIRE) != 0);
-        normalized = format == gopcompose::kFormatBGRALossless && layout.format == gopcompose::kFormatBGRA;
-        request.surface = surface;
-        memory = ioSurfaceMemory(surface);
-        if (memory)
-            memory->retain();
-        request.memory = memory;
-        request.offset = layout.offset;
-        request.rowBytes = layout.rowBytes;
-        request.width = ioSurfaceWidth(surface);
-        request.height = ioSurfaceHeight(surface);
-        request.format = layout.format;
-        request.planes = planes;
-        request.copyUs = fCopies ? static_cast<uint32_t>(fCopyNs / fCopies / 1000) : 0;
-        if (normalized && !fLosslessLayoutLogged) {
-            fLosslessLayoutLogged = true;
-            GOPLOG("flip '&BGA': plane 0 offset %llu row %llu, 4-byte pixels -> 'BGRA' request (linear; no decode, no copy)\n",
-                  request.offset, request.rowBytes);
-        }
+    normalized = false;
+    if (!surface)
+        return nullptr;
+    const auto pixels = ioSurfacePackedRgb(surface);
+    const auto format = gopdirect::bgraFetchFormat(pixels, __atomic_load_n(&gFlipLossless, __ATOMIC_ACQUIRE) != 0);
+    gopdirect::fillRgbFlip(request, pixels, format);
+    request.surface = surface;
+    if (!format) {
+        request.result = kPianoDpuFlipFormat;
+        return nullptr;
+    }
+    IOMemoryDescriptor *memory = ioSurfaceMemory(surface);
+    if (!memory) {
+        request.result = kPianoDpuFlipMemory;
+        return nullptr;
+    }
+    memory->retain();
+    request.memory = memory;
+    request.copyUs = fCopies ? static_cast<uint32_t>(fCopyNs / fCopies / 1000) : 0;
+    normalized = pixels.fourcc == gopcompose::kFormatBGRALossless;
+    if (normalized && !fLosslessLayoutLogged) {
+        fLosslessLayoutLogged = true;
+        GOPLOG("flip '&BGA': plane 0 offset %llu row %llu, verified linear BGRA pixels\n", request.offset, request.rowBytes);
     }
     return memory;
 }
@@ -3927,6 +3957,13 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
     request->version = kPianoDpuFlipVersion;
     bool normalized = false;
     IOMemoryDescriptor *memory = fillFlip(surface, *request, normalized);
+    if (surface && !memory) {
+        static unsigned badLayout;
+        if (badLayout++ < 8)
+            GOPLOG("flip refused (%s): %llux%llu row %llu IOSurface format %#x planes %u\n", pianoDpuFlipResultName(request->result),
+                   request->width, request->height, request->rowBytes, ioSurfacePixelFormat(surface), request->planes);
+        return false;
+    }
     void *handoff = producerComplete ? reinterpret_cast<void *>(kPianoDpuFlipProducerComplete) : nullptr;
     const IOReturn result = fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr);
     OSSafeReleaseNULL(memory);
@@ -4502,20 +4539,12 @@ bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *
     cursor.imageChanged = job.overlayChanged;
     IOMemoryDescriptor *glyphMemory = nullptr;
     if (glyph) {
-        const uint32_t planes = ioSurfacePlaneCount(glyph);
-        const uint32_t format = ioSurfacePixelFormat(glyph);
+        const auto pixels = ioSurfacePackedRgb(glyph);
         glyphMemory = ioSurfaceMemory(glyph);
         if (glyphMemory) glyphMemory->retain();
         cursor.glyph.surface = glyph;
         cursor.glyph.memory = glyphMemory;
-        cursor.glyph.planes = planes;
-        const bool onePlane = planes == 1 && ioSurfacePlaneOffset(glyph, 0) == ioSurfaceBaseOffset(glyph) &&
-                              ioSurfacePlaneBytesPerRow(glyph, 0) == ioSurfaceBytesPerRow(glyph);
-        cursor.glyph.format = (planes == 0 || onePlane) && ioSurfaceLinear(glyph, planes) ? format : 0;
-        cursor.glyph.offset = ioSurfaceBaseOffset(glyph);
-        cursor.glyph.rowBytes = ioSurfaceBytesPerRow(glyph);
-        cursor.glyph.width = ioSurfaceWidth(glyph);
-        cursor.glyph.height = ioSurfaceHeight(glyph);
+        gopdirect::fillRgbFlip(cursor.glyph, pixels, gopdirect::bgraFetchFormat(pixels, false));
         cursor.glyphX = o.glyph.x;
         cursor.glyphY = o.glyph.y;
         cursor.glyphW = o.glyph.w;
@@ -4526,6 +4555,11 @@ bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *
     }
     bool normalized = false;
     auto *frameMemory = cursor.flipFrame ? fillFlip(base, cursor.frame, normalized) : nullptr;
+    if (cursor.flipFrame && !frameMemory) {
+        OSSafeReleaseNULL(glyphMemory);
+        cursorRefusal(Result::frame);
+        return false;
+    }
     IOLockLock(gCursorPlaneLock);
     const bool enabled = cursorPlaneEnabled();
     const bool shown = enabled && callCursor(cursor);
@@ -4558,34 +4592,23 @@ bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *
 
 gopgpu::Frame NativeGopDisplay::gpuCopySource(IOSurface *base)
 {
-    const uint64_t width = ioSurfaceWidth(base), height = ioSurfaceHeight(base);
-    if (width != fVideo.v_width || height != fVideo.v_height)
+    const auto pixels = ioSurfacePackedRgb(base);
+    if (pixels.width != fVideo.v_width || pixels.height != fVideo.v_height)
         return {};
-    const uint32_t format = ioSurfacePixelFormat(base), planes = ioSurfacePlaneCount(base);
-    const bool lossless = format == gopcompose::kFormatBGRALossless;
-    if ((lossless ? planes != 1 : planes > 1) || !ioSurfaceLinear(base, planes))
-        return {};
-    uint32_t wire;
-    if (format == gopcompose::kFormatBGRA || lossless)
-        wire = NGP_BGRX8888;
-    else if (format == gopcompose::kFormatRGhA)
-        wire = NGP_RGBA16F_ENCODED; // GOP's CPU path quantizes the stored code without a transfer function.
-    else
-        return {};
-    const uint64_t stride = lossless ? ioSurfacePlaneBytesPerRow(base, 0) : ioSurfaceBytesPerRow(base);
-    const uint64_t offset = lossless ? ioSurfacePlaneOffset(base, 0) : ioSurfaceBaseOffset(base);
-    const uint64_t pixel = gopcompose::bytesPerPixel(format);
-    if (stride > UINT32_MAX || (stride % pixel) ||
-        (planes && (ioSurfacePlaneWidth(base, 0) != width || ioSurfacePlaneHeight(base, 0) != height ||
-                    ioSurfacePlaneBytesPerElement(base, 0) != pixel || ioSurfacePlaneBytesPerRow(base, 0) != stride ||
-                    ioSurfacePlaneOffset(base, 0) != offset)) ||
-        (!planes && ioSurfaceBytesPerElement(base) != pixel))
+    const uint64_t pixel = gopcompose::bytesPerPixel(pixels.fourcc);
+    const bool bgra = gopdirect::bgraFetchFormat(pixels) != 0;
+    const bool half = pixels.fourcc == gopcompose::kFormatRGhA && pixels.layout == gopdirect::Layout::linear &&
+                      pixels.bytesPerElement == pixel;
+    if ((!bgra && !half) || pixels.rowBytes > UINT32_MAX || pixels.rowBytes % pixel)
         return {};
     auto *memory = ioSurfaceMemory(base);
-    const uint64_t bytes = memory ? gopgpu::mappedBytes(memory->getLength(), offset, stride, width * pixel, height, PAGE_MASK) : 0;
+    const uint64_t bytes = memory ? gopgpu::mappedBytes(memory->getLength(), pixels.offset, pixels.rowBytes,
+                                                       pixels.width * pixel, pixels.height, PAGE_MASK) : 0;
     if (!bytes)
         return {};
-    return {reinterpret_cast<OSObject *>(base), memory, offset, bytes, stride, uint32_t(width), uint32_t(height), wire};
+    // GOP's CPU path quantizes half-float code values without a transfer function.
+    return {reinterpret_cast<OSObject *>(base), memory, pixels.offset, bytes, pixels.rowBytes,
+            pixels.width, pixels.height, bgra ? NGP_BGRX8888 : NGP_RGBA16F_ENCODED};
 }
 
 // The copy worker waits for the producer before choosing direct flip or
@@ -4838,69 +4861,53 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
         if (!fScaledPixels && base && job.scanoutActive == 1 && (job.scanoutChanged & 1u) && job.scanoutFullscreen) {
             Layer layer;
             Surface &s = layer.surface;
-            const auto width = ioSurfaceWidth(base), height = ioSurfaceHeight(base);
-            s.width = width == kPanelWidth ? kPanelWidth : 0;
-            s.height = height == kPanelHeight ? kPanelHeight : 0;
-            s.fourcc = ioSurfacePixelFormat(base);
-            s.planes = ioSurfacePlaneCount(base);
-            if (s.planes == 1) {
-                s.rowBytes = ioSurfacePlaneBytesPerRow(base, 0);
-                s.offset = ioSurfacePlaneOffset(base, 0);
-                s.bytesPerElement = ioSurfacePlaneBytesPerElement(base, 0) == 4 ? 4 : 0;
-                const bool topMatches = s.rowBytes == ioSurfaceBytesPerRow(base) && s.offset == ioSurfaceBaseOffset(base);
-                if (ioSurfacePlaneWidth(base, 0) == width && ioSurfacePlaneHeight(base, 0) == height &&
-                    (s.fourcc == gopcompose::kFormatBGRALossless || topMatches) && ioSurfaceLinear(base, 1))
-                    s.layout = Layout::linear;
-            } else if (!s.planes) {
-                s.rowBytes = ioSurfaceBytesPerRow(base);
-                s.offset = ioSurfaceBaseOffset(base);
-                s.bytesPerElement = ioSurfaceBytesPerElement(base) == 4 ? 4 : 0;
-                if (ioSurfaceLinear(base, 0))
-                    s.layout = Layout::linear;
-            }
+            s = ioSurfacePackedRgb(base);
             s.allocation = memory ? memory->getLength() : 0;
             s.fence = ready ? Fence::retired : job.fenced ? Fence::pending : Fence::missing;
+            const bool lossless = __atomic_load_n(&gFlipLossless, __ATOMIC_ACQUIRE) != 0;
+            // program_hardware_gated established full native source and destination rectangles.
+            layer.src = layer.dst = {0, 0, kPanelWidth, kPanelHeight};
+            layer.color = Color::matchingSdr;
+            layer.identityTransform = true;
             if (stale)
                 refusal = Reason::seedChanged;
             else if (!ready)
                 refusal = s.fence == Fence::pending ? Reason::pendingFence : Reason::missingFence;
-            else if (s.layout != Layout::linear)
-                refusal = Reason::format;
-            else if (fDpuSwaps || fVideoPhys != pianodpu::kSplash || fVideo.v_rowBytes != pianodpu::kSplashStride ||
-                     fVideo.v_width != kPanelWidth || fVideo.v_height != kPanelHeight)
-                refusal = Reason::hardware;
             else {
+                refusal = compositorHandoff(true, job.scanoutActive, job.scanoutChanged, layer, lossless);
+                if (refusal == Reason::none &&
+                    (fDpuSwaps || fVideoPhys != pianodpu::kSplash || fVideo.v_rowBytes != pianodpu::kSplashStride ||
+                     fVideo.v_width != kPanelWidth || fVideo.v_height != kPanelHeight))
+                    refusal = Reason::hardware;
+            }
+            if (refusal == Reason::none) {
                 PianoDpuDirectRequest request{};
                 request.flip.size = sizeof request;
                 request.flip.version = kPianoDpuDirectVersion;
                 request.flip.surface = base;
                 request.flip.memory = memory;
-                request.flip.offset = s.offset;
-                request.flip.rowBytes = s.rowBytes;
-                request.flip.width = s.width;
-                request.flip.height = s.height;
-                request.flip.format = gopcompose::kFormatBGRA;
-                request.flip.planes = s.planes;
                 request.activeSlots = job.scanoutActive;
                 request.changedSlots = job.scanoutChanged;
                 request.seed = job.scanout[0].seed;
                 request.producer = job.scanout[0].producer;
                 IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
                 // The producer's retained lease covers this backing, seed and fence.
-                layer.src = layer.dst = {0, 0, kPanelWidth, kPanelHeight};
-                layer.color = Color::matchingSdr;
-                layer.identityTransform = true;
+                const uint64_t allocation = s.allocation;
                 const auto outcome = leasedHandoff(job.scanoutActive, job.scanoutChanged, layer,
                     [&] {
                         const bool acquired = gpu && gpu->callPlatformFunction("native-adreno-display-lease", false, &request,
                             nullptr, nullptr, nullptr) == kIOReturnSuccess && request.lease;
-                        if (acquired && !ioSurfaceLinear(base, s.planes))
-                            s.layout = Layout::unknown;
+                        if (acquired) {
+                            s = ioSurfacePackedRgb(base);
+                            s.allocation = allocation;
+                            s.fence = Fence::retired;
+                        }
                         return acquired;
                     }, [&] {
+                        fillRgbFlip(request.flip, s, bgraFetchFormat(s, lossless));
                         __atomic_store_n(&fDirectMayFetch, true, __ATOMIC_RELEASE);
                         return callDirect(request);
-                    });
+                    }, lossless);
                 refusal = outcome.refusal;
                 const auto result = outcome.result;
                 if (request.lease) {
@@ -4919,6 +4926,8 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                         fPanel.flipped = true;
                         __atomic_add_fetch(&fDirectHits, 1, __ATOMIC_RELAXED);
                         ++fFlips;
+                        if (s.fourcc == gopcompose::kFormatBGRALossless)
+                            ++fLosslessFlips;
                         flipped = true;
                         if (shown) *shown = true;
                         return true;
@@ -4934,6 +4943,12 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                     stale = true;  // The checked revision changed after it left this worker.
                 if (refusal == Reason::lease && !directProducerReady(job))
                     stale = true;
+            }
+            if (refusal == Reason::format && __atomic_load_n(&fDirectRefused[unsigned(refusal)], __ATOMIC_RELAXED) < 8) {
+                const char *layout = s.layout == Layout::linear ? "linear" : s.layout == Layout::tiled ? "tiled" :
+                                     s.layout == Layout::compressed ? "compressed" : "unverified";
+                GOPLOG("direct scanout format refusal: IOSurface %#x %ux%u planes %u, %s, element %u, offset %llu row %llu\n",
+                       ioSurfacePixelFormat(base), s.width, s.height, s.planes, layout, s.bytesPerElement, s.offset, s.rowBytes);
             }
         }
         if (refusal != Reason::none)
@@ -5856,25 +5871,31 @@ bool NativeGopDisplay::openSource(IOSurface *surface, gopcompose::RowSource *sou
     // '&BGA' (gopcompose::kFormatBGRALossless) is read as BGRA from its one plane, for a frame and for the cursor.
     const bool lossless = format == gopcompose::kFormatBGRALossless;
     const uint32_t readFormat = lossless ? gopcompose::kFormatBGRA : format;
+    const uint64_t pixelBytes = gopcompose::bytesPerPixel(readFormat);
     bool usable = lossless || (base ? gopcompose::baseFormat(format) : format == gopcompose::kFormatBGRA);
     const uint32_t planes = ioSurfacePlaneCount(surface);
-    if (usable && fDirectEnabled)
-        usable = ioSurfaceLinear(surface, planes) && (lossless ? planes == 1 : planes <= (format == gopcompose::kFormatB3A8 ? 2u : 1u));
-    if (usable && (format == gopcompose::kFormatB3A8 || lossless)) {   // the colour plane ('b3a8': alpha is not shown)
+#if PIANO_GOP_IOSURFACE_LAYOUT
+    constexpr bool layoutAvailable = true;
+#else
+    constexpr bool layoutAvailable = false;
+#endif
+    const bool packed = usable && (layoutAvailable || fDirectEnabled) && format != gopcompose::kFormatB3A8;
+    if (packed) {
+        const auto pixels = ioSurfacePackedRgb(surface);
+        usable = readFormat == gopcompose::kFormatBGRA ? gopdirect::bgraFetchFormat(pixels) != 0
+                   : pixels.layout == gopdirect::Layout::linear && pixels.bytesPerElement == pixelBytes;
+        offset = pixels.offset;
+        rowBytes = pixels.rowBytes;
+    } else if (usable && fDirectEnabled) {
+        usable = ioSurfaceLinear(surface, planes) && planes <= (format == gopcompose::kFormatB3A8 ? 2u : 1u);
+    }
+    if (usable && !packed && (format == gopcompose::kFormatB3A8 || lossless)) {   // the colour plane ('b3a8': alpha is not shown)
         usable = planes && ioSurfacePlaneBytesPerElement(surface, 0) == 4 &&
                  (!fDirectEnabled || (ioSurfacePlaneWidth(surface, 0) == width && ioSurfacePlaneHeight(surface, 0) == height));
         if (usable) {
             offset = ioSurfacePlaneOffset(surface, 0);
             rowBytes = ioSurfacePlaneBytesPerRow(surface, 0);
         }
-    }
-    const uint64_t pixelBytes = gopcompose::bytesPerPixel(readFormat);
-    if (usable && fDirectEnabled && !lossless && format != gopcompose::kFormatB3A8) {
-        usable = ioSurfaceBytesPerElement(surface) == pixelBytes;
-        if (usable && planes == 1)
-            usable = offset == ioSurfacePlaneOffset(surface, 0) && rowBytes == ioSurfacePlaneBytesPerRow(surface, 0) &&
-                     width == ioSurfacePlaneWidth(surface, 0) && height == ioSurfacePlaneHeight(surface, 0) &&
-                     ioSurfacePlaneBytesPerElement(surface, 0) == pixelBytes;
     }
     if (!memory || !usable || !width || !height || width > 16384 || height > 16384 ||
         !gopcompose::surfaceRowsFit(memory->getLength(), offset, rowBytes, width * pixelBytes, height)) {

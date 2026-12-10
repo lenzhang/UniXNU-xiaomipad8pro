@@ -71,7 +71,7 @@ except (ImportError, OSError, ValueError, KeyError, StructError):
     sys.exit(1)
 defined = [name for name, kind, _, _, value in symbols if kind & 0xef == 0x0f and value]
 sys.exit(any(defined.count(name) != 1 for name in (
-    '__ZN9IOSurface7isTiledEv', '__ZN9IOSurface13getTileFormatEv', '__ZNK9IOSurface25getCompressionTypeOfPlaneEj',
+    '__ZN9IOSurface7isTiledEv', '__ZNK9IOSurface25getCompressionTypeOfPlaneEj',
 )))
 PYTHON
 then

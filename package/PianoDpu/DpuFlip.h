@@ -1155,12 +1155,15 @@ class Flipper {
     }
     const uint64_t c0 = hw.nowUs();
     auto action = CleanEpoch::Action::refused;
+    // A reused descriptor can be offered with a different plane offset or pitch.
+    // The mapped span bounds every fetch, regardless of cache-clean policy.
+    const uint64_t length = hw.surfaceLength(r), end = r.offset + need.bytes;
+    if (end > backingBytes[s] || end > length || (cfg.cleanSkip && length != backingBytes[s])) {
+      cleanEpochs[s] = {};
+      ++st.cleanReasons[unsigned(CleanReason::backing)];
+      return refuse(r, kPianoDpuFlipSize);
+    }
     if (cfg.cleanSkip) {
-      if (hw.surfaceLength(r) != backingBytes[s] || r.offset + need.bytes > backingBytes[s]) {
-        cleanEpochs[s] = {};
-        ++st.cleanReasons[unsigned(CleanReason::backing)];
-        return refuse(r, kPianoDpuFlipSize);
-      }
       action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped ? &before : nullptr);
       if (action == CleanEpoch::Action::refused) return refuse(r, kPianoDpuFlipClean);
       if (!hw.surfaceBackingCurrent(r)) {

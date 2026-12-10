@@ -439,15 +439,44 @@ static void resetDuringShadowCopy()
 
 static void allocationLayout()
 {
-  assert(readableLinear(true, false, 0, 0));
-  assert(!readableLinear(false, false, 0, 0));  // unknown may look numerically linear
-  assert(!readableLinear(true, true, 0, 0));
-  assert(!readableLinear(true, false, 7, 0));   // tiled, even for zero planes / BGRA
-  assert(!readableLinear(true, false, 0, 1));   // compressed &BGA
+  assert(storageLayout(false, 0) == Layout::linear);
+  assert(storageLayout(true, 0) == Layout::tiled);
+  assert(storageLayout(false, 1) == Layout::compressed);
   auto desktop = fullscreen();
-  desktop.surface.planes = 0;
-  desktop.surface.layout = readableLinear(true, false, 7, 0) ? Layout::linear : Layout::unknown;
-  assert(compositorHandoff(true, 1, 1, desktop) == Reason::format);
+  auto &s = desktop.surface;
+  s.fourcc = gopcompose::kFormatBGRALossless;
+  s.planes = 1;
+  s.offset = 4096;
+  s.rowBytes += 64;
+  s.allocation = s.offset + s.rowBytes * s.height;
+  PianoDpuFlipRequest request{};
+  const auto present = [&] {
+    fillRgbFlip(request, s, bgraFetchFormat(s));
+    return kPianoDpuFlipShown;
+  };
+  const auto shown = leasedHandoff(1, 1, desktop, [] { return true; }, present);
+  assert(shown.result == kPianoDpuFlipShown && shown.refusal == Reason::none);
+  assert(request.format == gopcompose::kFormatBGRA && request.planes == 1 &&
+         request.offset == 4096 && request.rowBytes == 12864);
+  const auto disabled = leasedHandoff(1, 1, desktop, [] { return true; },
+                                      [] { assert(false && "&BGA normalization is disabled"); return kPianoDpuFlipOff; }, false);
+  assert(disabled.refusal == Reason::format && !disabled.needsShadow());
+
+  const auto changed = leasedHandoff(1, 1, desktop, [&] {
+    s.layout = Layout::tiled;
+    return true;
+  }, [] { assert(false && "tiled storage changed while taking the lease"); return kPianoDpuFlipOff; });
+  assert(changed.refusal == Reason::format && !changed.needsShadow());
+  s.layout = Layout::linear;
+  desktop.identityTransform = false;
+  assert(compositorHandoff(true, 1, 1, desktop) == Reason::geometry);
+  desktop.identityTransform = true;
+  desktop.color = Color::hdr;
+  assert(compositorHandoff(true, 1, 1, desktop) == Reason::color);
+  desktop.color = Color::matchingSdr;
+  --s.allocation;
+  s.allocation -= s.rowBytes - s.width * 4;
+  assert(compositorHandoff(true, 1, 1, desktop) == Reason::bounds);
 }
 
 static void scaledSwapSnapshots()
