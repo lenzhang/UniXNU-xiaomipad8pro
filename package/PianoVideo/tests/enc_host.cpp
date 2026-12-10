@@ -253,7 +253,7 @@ static void residentArenaTests()
   TestHw hw;
   Bringup<TestHw> core(hw);
   SessionMemory mem;   // each layout built below is this session's, mapped through the core's tables
-  // The decoder layout is built from the session's own selection (SessionMemory::selection); the encoder's stays the core's.
+  // The layout follows the supplied session selection.
   mem.selection.avcWidth = 1920;
   mem.selection.avcHeight = 1088;
   std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), uc(vsmmu::kUcPages);
@@ -270,7 +270,7 @@ static void residentArenaTests()
     CHECK(vsmmu::build(tables, uc.data(), unsigned(uc.size()), kXnuDramBase + 0x3000000));
     mem.selection.hevc = false;
     mem.selection.bitdepth = 8;
-    core.encoder = bootEnabled("piano-video=6 piano-video-enc=0");
+    CHECK(!bootEnabled("piano-video=6 piano-video-enc=0"));
     CHECK(core.prepareLayout(mem) && !mem.layout.hevc && mem.layout.used > 10);
     CHECK(!mem.layout.find(9, 0) && hw.log.find("E1") == std::string::npos);
     CHECK(session::buildArena(tables, mem.layout, pages.data()));
@@ -279,8 +279,10 @@ static void residentArenaTests()
     CHECK(session::unmapArena(tables, mem.layout.base, avcBytes));
 
     for (const auto &size : kE1Sizes) {
-      core.encoder = bootEnabled("piano-video=6 piano-video-enc=1");
-      CHECK(core.encGeometry.configure(size.width, size.height));
+      Geometry geometry;
+      CHECK(bootEnabled("piano-video=6 piano-video-enc=1"));
+      CHECK(geometry.configure(size.width, size.height));
+      mem.encoding = &geometry;
       CHECK(core.prepareLayout(mem) && mem.layout.used == (size.vpssBytes ? 15u : 14u));
       CHECK(session::buildArena(tables, mem.layout, pages.data()));
       const auto *arp = mem.layout.find(9, 0);
@@ -296,7 +298,7 @@ static void residentArenaTests()
       CHECK(words != avcLeaves);
       CHECK(session::unmapArena(tables, mem.layout.base, mem.layout.arenaBytes()));
 
-      core.encoder = false;
+      mem.encoding = nullptr;
       mem.selection.hevc = true;
       mem.selection.bitdepth = 10;
       CHECK(core.prepareLayout(mem) && mem.layout.hevc && mem.layout.arenaBytes() == 188 * 1024 * 1024);

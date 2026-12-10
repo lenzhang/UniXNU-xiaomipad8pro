@@ -17,6 +17,7 @@
 #include "vt/PianoVideoVTContract.h"   // auCapBytes: the stream submit's one-AU bound moves with piano-video-au-4m
 namespace pianovideo
 {
+namespace enc { struct Geometry; }
 // One session's arena backing: the owner that frees it (PianoVideo.cpp's ArenaBacking, or whatever a host model uses), its page
 // list and the CPU views of its buffers. VideoBringup.h allocates it per session and maps it through the core's tables
 // (VideoArena.h). It belongs to the session that opened it (PianoVideo.cpp's NativeOwner or encoder transaction), never to
@@ -53,6 +54,7 @@ struct SessionMemory {
     uint32_t bitdepth = 8;
     unsigned inputs = stream::DefaultInputs;
   } selection;
+  const enc::Geometry *encoding = nullptr;
   session::Layout layout;
   SessionArena arena;
 };
@@ -67,12 +69,20 @@ constexpr uint32_t Open = 0x01000003, Close = 0x01000004, Start = 0x01000005, St
 template <class Core>
 int pollFault(Core &core, uint32_t sid)
 {
+  if constexpr (requires { core.coreFault; })
+    if (core.coreFault) return core.coreFault;
   if constexpr (requires { core.checkFault(false, sid); }) {
     return core.checkFault(false, sid);
   } else {
     core.rep.fsr |= core.ops.rd(kSmmu + core.plan.cb() + vsmmu::kFsr) & vsmmu::kFsrFaults;
     return core.rep.fsr ? kErrFault : kOk;
   }
+}
+template <class Core>
+int systemResponseError(Core &core)
+{
+  if constexpr (requires { core.quarantine(kErrSysError); }) core.quarantine(kErrSysError);
+  return kErrSysError;
 }
 constexpr uint32_t kSessionId = 0x56340001, kTimestamp = 1000000;
 constexpr uint32_t kPscIds[10] = {0x0300015b, 0x03000103, 0x03000105, 0x0300010f, 0x03000120,
@@ -374,7 +384,7 @@ public:
   void *observerContext = nullptr;
   // A shared-core dispatcher (ResponseDispatcher, below) may hand this session a packet another worker read, and lets a
   // worker that read another session's packet consume it there without treating its session id as a protocol error.
-  int (*routeResponse)(void *, SelfTest &, const uint32_t *, uint32_t) = nullptr;
+  bool (*routeResponse)(void *, Owner &, const uint32_t *, uint32_t) = nullptr;
   void *routeContext = nullptr;
   // An error a SIBLING's pump routed into this session (ResponseDispatcher::route sets it when the routed packet
   // records r.error here): only such an error ends a non-cleanup wait early. An error this session recorded itself —
@@ -608,7 +618,7 @@ public:
     }
     return rc;
   }
-  bool validate(const uint32_t *b, uint32_t bytes)
+  static bool validate(const uint32_t *b, uint32_t bytes)
   {
     if (!b || bytes < 64 || bytes > kHfiCorePacketBytes || (bytes & 3) || b[0] != bytes || !b[7] || b[7] > (bytes - 32) / 32)
       return false;
@@ -666,7 +676,7 @@ public:
       const uint32_t *p = b + at / 4;
       const bool sessionStage = b[1] && b[1] == sessionId && !r.closed && p[1] == kStageProperty;
       if (((p[2] & kHfiFwSystemError) && !sessionStage) || (p[1] > 0x05000000 && p[1] < 0x05ffffff))
-        return fail(kErrSysError, p[1], p[2], p[4], p[5], b[2]);
+        return fail(systemResponseError(o), p[1], p[2], p[4], p[5], b[2]);
     }
     if (!b[1]) {
       for (unsigned at = 32; at < bytes; at += b[at / 4]) {
@@ -1106,6 +1116,14 @@ public:
               sessionId,(unsigned long long)drop->token,corruptType,corruptFlags,corruptPort,corruptId,r.corrupt);
     return 1;
   }
+  int receiveRouted(const uint32_t *b, uint32_t bytes)
+  {
+    if (streaming && history && tracePacketHistory()) history->messages.add(b, bytes, o.hw.nowUs());
+    const uint32_t before = errorSerial;
+    const int rc = receive(b, bytes);
+    if (errorSerial != before) routedError = true;
+    return rc;
+  }
   int pump()
   {
     int rc = 0;
@@ -1127,7 +1145,7 @@ public:
       const bool foreign = routeResponse && o.rx[1] && (o.rx[1] != sessionId || r.closed);
       const bool traced = streaming && history && tracePacketHistory() && !foreign;
       if(traced) history->messages.add(o.rx,bytes,o.hw.nowUs());
-      const int got = foreign ? routeResponse(routeContext,*this,o.rx,bytes) : receive(o.rx, bytes);
+      const int got = foreign && routeResponse(routeContext, o, o.rx, bytes) ? 0 : receive(o.rx, bytes);
       if (got) {
         if(!packetTrace) o.packetTrace("RX",seq,o.rx,bytes);
         if(streaming && history && !traced && !foreign) history->messages.add(o.rx,bytes,o.hw.nowUs());
@@ -1560,63 +1578,50 @@ public:
   }
 };
 
-// Several native decoder sessions share the core's message queue, and any worker may be the one that reads a packet: route
-// each message by its header session id to the live owner's receive, never by the worker that happened to run (the Linux
-// iris rule, iris_hfi_gen2_response.c: session_id 0 is the system path, else iris_get_instance(core, id)).
-//   - session id 0 and a firmware system error keep the core path: the reading session's receive fails with kErrSysError,
-//     exactly as with one session, and the core is quarantined;
-//   - a packet for a closed, detached or unknown session is evidence, not an error in the reading session: counted as
-//     stale and dropped;
-//   - a session-local HFI error routed to its owner stays with that owner (its pump, its close); only a system error is
-//     returned to the reader too;
-//   - a packet that lands in another owner calls the wake hook, so that owner's worker re-checks promptly.
-// The caller serializes attach, detach and every pump of an attached session (PianoVideo.cpp's core-operation lock).
+// All native transactions share one message queue. Dispatch foreign responses by session id under the core-op lock.
+// The destination owns its session errors. System errors also reach the reader, and detached ids count as stale.
 template <class Owner> class ResponseDispatcher {
-  using Tx = SelfTest<Owner>;
-  Tx *slots[stream::kMaxNativeSessions] = {};
-  static int route(void *context, Tx &from, const uint32_t *b, uint32_t bytes) {
+  struct Destination {
+    void *tx = nullptr;
+    const uint32_t *id = nullptr;
+    const bool *closed = nullptr;
+    int (*receive)(void *, const uint32_t *, uint32_t) = nullptr;
+  } slots[stream::kMaxNativeSessions] = {};
+  static bool route(void *context, Owner &core, const uint32_t *b, uint32_t bytes) {
     auto &d = *static_cast<ResponseDispatcher *>(context);
-    if (!b || bytes < 8 || !b[1]) return from.receive(b, bytes);   // the system path
-    for (auto *tx : d.slots)
-      if (tx && tx->sessionId == b[1] && !tx->r.closed) {
-        if (tx->streaming && tx->history && tx->tracePacketHistory())
-          tx->history->messages.add(b, bytes, tx->o.hw.nowUs());
-        const uint32_t serial = tx->errorSerial;
-        const int rc = tx->receive(b, bytes);
-        // The target owns a session-local protocol error. Only a core-global system error is also actionable by the reader.
-        if (tx != &from) {
-          // An error recorded here by a sibling's pump ends that owner's own wait (routedError, consumed there);
-          // an error the owner recorded by its own pump never sets it — its wait drains to done as a single session's did.
-          if (tx->errorSerial != serial) tx->routedError = true;
-          if (d.wake) d.wake(d.wakeContext);
-        }
-        return rc == kErrSysError ? rc : 0;
-      }
-    // Unknown, closed or detached: a malformed message, or a system failure, is still the reading session's to report.
-    if (!from.validate(b, bytes)) return from.receive(b, bytes);
+    if (!b || bytes < 8 || !b[1]) return false;
+    for (const auto &slot : d.slots) {
+      if (!slot.tx || *slot.id != b[1] || *slot.closed) continue;
+      const int rc = slot.receive(slot.tx, b, bytes);
+      if (d.wake) d.wake(d.wakeContext);
+      return rc != kErrSysError;
+    }
+    // A malformed packet or a system failure for an unknown or closed id still belongs to the reader.
+    if (!SelfTest<Owner>::validate(b, bytes)) return false;
     for (unsigned at = 32; at < bytes; at += b[at / 4]) {
       const uint32_t *p = b + at / 4;
-      if ((p[2] & kHfiFwSystemError) || (p[1] > 0x05000000 && p[1] < 0x05ffffff))
-        return from.receive(b, bytes);
+      if ((p[2] & kHfiFwSystemError) || (p[1] > 0x05000000 && p[1] < 0x05ffffff)) return false;
     }
-    __atomic_fetch_add(&d.stale, 1u, __ATOMIC_RELAXED);
-    from.o.hw.note("V6 HFI stale response session %08x header %u dropped closed-or-detached 1 stale %llu",
-                   b[1], b[2], (unsigned long long)__atomic_load_n(&d.stale, __ATOMIC_RELAXED));
-    return 0;
+    const auto stale = __atomic_add_fetch(&d.stale, 1u, __ATOMIC_RELAXED);
+    core.hw.note("V6 HFI stale response session %08x header %u dropped closed-or-detached 1 stale %llu",
+                 b[1], b[2], (unsigned long long)stale);
+    return true;
   }
 public:
-  uint64_t stale = 0;                       // hfi-stale in machdep.piano_video_vt_state
-  void (*wake)(void *) = nullptr;           // the IRQ waiter's kick (the kernel's piano_video_native_wake)
+  uint64_t stale = 0;
+  void (*wake)(void *) = nullptr;
   void *wakeContext = nullptr;
-  bool attach(unsigned slot, Tx &tx) {
-    if (slot >= stream::kMaxNativeSessions || slots[slot]) return false;
-    slots[slot] = &tx;
+  template <class Tx> bool attach(unsigned slot, Tx &tx) {
+    if (slot >= stream::kMaxNativeSessions || slots[slot].tx || tx.routeContext) return false;
+    slots[slot] = {&tx, &tx.sessionId, &tx.r.closed, [](void *target, const uint32_t *b, uint32_t bytes) {
+      return static_cast<Tx *>(target)->receiveRouted(b, bytes);
+    }};
     tx.routeResponse = route;
     tx.routeContext = this;
     return true;
   }
-  void detach(Tx &tx) {
-    for (auto *&slot : slots) if (slot == &tx) slot = nullptr;
+  template <class Tx> void detach(Tx &tx) {
+    for (auto &slot : slots) if (slot.tx == &tx) slot = {};
     if (tx.routeContext == this) { tx.routeResponse = nullptr; tx.routeContext = nullptr; }
   }
 };

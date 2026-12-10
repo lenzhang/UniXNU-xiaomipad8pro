@@ -156,7 +156,7 @@ struct Resident {
   }
 
   void prepareDecode(uint32_t sid, const codec::Config &format) {
-    assert(owner.owns(sid) && !core.encoder && pendingDecode.empty() && !loans && !pictures);
+    assert(owner.owns(sid) && !mem.encoding && pendingDecode.empty() && !loans && !pictures);
     submits = 0;
     cancelled = false;
     // The layout is built from this session's own selection (SessionMemory::selection), never a field of the core.
@@ -194,8 +194,9 @@ struct Resident {
     const auto decodeTable = words;
     uint32_t sid = 0;
     assert(!acquire(&sid) && sid && owner.serial == serial + 1);
-    core.encoder = true;
-    assert(core.encGeometry.configure(640, 480));
+    enc::Geometry geometry;
+    assert(geometry.configure(640, 480));
+    mem.encoding = &geometry;
     remap();
     assert(words != decodeTable);
     auto *arp = mem.layout.find(enc::BufArp, 0);
@@ -204,12 +205,12 @@ struct Resident {
     const unsigned syncs = hw.globalSyncs;
 
     encfixture::Peer peer;
-    peer.bind(core.encGeometry, mem.layout, mem.arena.arena, core.mem);
+    peer.bind(geometry, mem.layout, mem.arena.arena, core.mem);
     peer.rawBatch = 4;
     peer.reorderFirstBatch = peer.zeroRawTimestamps = peer.reportArpOnStop = true;
     peer.dropCloseAck = dropClose;
     enc::EncodeSelfTest tx(peer, mem.layout);
-    tx.g = core.encGeometry;
+    tx.g = geometry;
     tx.set.frames = 8;
     tx.sessionId = sid;
     std::array<uint8_t, 16384> output{};
@@ -223,7 +224,7 @@ struct Resident {
     assert(tx.r.stopRaw && tx.r.stopBitstream && tx.r.drainAck && tx.r.last && tx.closeSent);
     assert(words == encodeTable && hw.deviceTable == words && hw.globalSyncs == syncs);
 
-    core.encoder = false;
+    mem.encoding = nullptr;
     assert(!owner.closing(sid, false));
     if (!rc) assert(!core.retireArena(mem));
     owner.closed(rc && core.dmaHeld, rc);
@@ -614,7 +615,7 @@ void handoffs() {
   const unsigned serial = boot.owner.serial, syncs = boot.hw.globalSyncs;
   for (const char *args : {"piano-video=6", "piano-video=6 piano-video-enc=0"}) {
     boot.encode(args);
-    assert(boot.owner.serial == serial && boot.words == snapshot && boot.hw.globalSyncs == syncs && !boot.core.encoder);
+    assert(boot.owner.serial == serial && boot.words == snapshot && boot.hw.globalSyncs == syncs && !boot.mem.encoding);
   }
   boot.encode("piano-video=6 piano-video-enc=1");
   stale = cancelEpoch(vt, main10, 2, 7, true, false, &stale);

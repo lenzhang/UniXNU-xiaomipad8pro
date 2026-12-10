@@ -164,56 +164,45 @@ struct Owner {
   // must never bootstrap a new physical core in this boot.
   void closed(bool held,int error=0) {if(phase!=Closing)return;phase=(held||error)?Poisoned:Idle;id=0;}
 };
-// Native decoder slots (PianoVideo.cpp; tests/native_slots_host.cpp): kMaxNativeSessions leases and one session owner per live
-// lease, every id drawn from ONE serial per boot (0x5636xxxx; the first id of a boot is 0x56360001), so sessions of different
-// slots never share an id. The encoder has its own lease (encoder): exclusive with every slot. A Poisoned lease anywhere is a
-// core quarantine: nothing is granted again and the effective limit reads 0. Not synchronized: the kernel serializes every
-// transition under its lock. SessionOwner is the native owner type; it is opaque here.
-// The sm8750 firmware's max_session_count (Linux iris_vcaps.c): the core admits every session the hardware allows,
-// nothing hard-coded below it. Load (iris_drv.h mbpf/mbps) and the IOVA fit bound what actually runs.
+// The firmware shares 16 instances between decode and encode. One serial issues fresh ids for both.
+// The caller serializes the slot transitions. A poisoned slot disables new sessions for the boot.
 constexpr unsigned kMaxNativeSessions = 16;
-constexpr unsigned kNativeSessionLimit = 16;  // the effective limit when the core is ready; 0 under quarantine
+constexpr unsigned kNativeSessionLimit = 16;
+enum class Kind : uint8_t { Decode, Encode };
 template <class SessionOwner> struct NativeSlots {
   Owner lease[kMaxNativeSessions] = {};
   SessionOwner *owner[kMaxNativeSessions] = {};
-  Owner encoder;
-  uint32_t serial = 0;                   // the boot's one id serial
-  unsigned limit = kNativeSessionLimit;  // the effective limit; host tests lower it to exercise the refusal
+  Kind kind[kMaxNativeSessions] = {};
+  uint32_t serial = 0;
+  unsigned limit = kNativeSessionLimit;
   unsigned live() const { unsigned n=0;for(const auto &s:lease)n+=s.phase!=Owner::Idle;return n; }
   bool quarantined() const {
-    if(encoder.phase==Owner::Poisoned)return true;
     for(const auto &s:lease)if(s.phase==Owner::Poisoned)return true;
     return false;
   }
   unsigned sessionLimit() const { return quarantined()?0:limit; }
-  // The slot whose lease owns sid, else -1; and its owner (none before prepare or after a failed close).
-  int find(uint32_t sid) const { for(unsigned i=0;i<kMaxNativeSessions;++i)if(lease[i].owns(sid))return int(i);return -1; }
+  int find(uint32_t sid, Kind type = Kind::Decode) const {
+    for(unsigned i=0;i<kMaxNativeSessions;++i)if(lease[i].owns(sid)&&kind[i]==type)return int(i);
+    return -1;
+  }
   SessionOwner *ownerOf(uint32_t sid) const { const int i=find(sid);return i<0?nullptr:owner[i]; }
-  // Reserve the first free slot under the effective limit: 0 with its new id in *sid. -45 under quarantine; else -16 with
-  // *phase the refuser's (the encoder's, else the first live slot's; Idle when the limit is reached with no live slot or the
-  // serial is spent). A null sid is -22. Nothing is touched on a refusal.
-  int acquire(uint32_t *sid, unsigned *phase) {
+  // -16 means every available slot is occupied. Exhausting the boot's id serial does not free up on a close.
+  int acquire(uint32_t *sid, unsigned *phase, Kind type = Kind::Decode) {
     *phase=0;
-    if(quarantined())return -45;
+    if(quarantined()||serial==0xffff)return -45;
     if(!sid)return -22;
-    if(encoder.phase!=Owner::Idle){*phase=unsigned(encoder.phase);return -16;}
-    for(const auto &s:lease)if(s.phase!=Owner::Idle){*phase=unsigned(s.phase);break;}
-    if(live()>=limit||serial==0xffff)return -16;
-    for(unsigned i=0;i<kMaxNativeSessions;++i)
-      if(lease[i].phase==Owner::Idle)return lease[i].acquire(sid,&serial);
+    if(live()>=limit){
+      for(const auto &s:lease)if(s.phase!=Owner::Idle){*phase=unsigned(s.phase);break;}
+      return -16;
+    }
+    for(unsigned i=0;i<kMaxNativeSessions;++i)if(lease[i].phase==Owner::Idle){
+      const int rc=lease[i].acquire(sid,&serial);
+      if(!rc)kind[i]=type;
+      return rc;
+    }
     return -16;
   }
-  // The encoder's reservation: -45 under quarantine, -16 while a decoder slot is live (it holds the core) or another
-  // encoder holds the lease. A null sid is -22.
-  int acquireEncoder(uint32_t *sid) {
-    if(quarantined())return -45;
-    if(!sid)return -22;
-    if(live())return -16;
-    return encoder.acquire(sid,&serial);
-  }
-  // closing() needs the lease still Reserved or Running (find(sid) succeeds); the slot index is kept for closed().
   int closing(uint32_t sid, bool loans) { const int i=find(sid);return i<0?-22:lease[i].closing(sid,loans); }
   void closed(int slot, bool held, int error=0) { if(slot>=0&&slot<int(kMaxNativeSessions))lease[slot].closed(held,error); }
-  void encoderClosed(bool held, int error=0) { encoder.closed(held,error); }
 };
 } }

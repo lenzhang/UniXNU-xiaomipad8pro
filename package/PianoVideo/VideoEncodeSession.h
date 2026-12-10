@@ -61,6 +61,8 @@ public:
   bool streaming = false;
   uint32_t commandAck = 0, ackPort = 0;
   uint64_t outputOrder = 0;
+  bool (*routeResponse)(void *, Owner &, const uint32_t *, uint32_t) = nullptr;
+  void *routeContext = nullptr;
   StreamOutput outputs[kBitstreams];
   // The arena behind this session's layout: the encoder session's own (SessionArena), or its owner's `dma.arena` (host peers).
   const SessionArena *backing = nullptr;
@@ -239,7 +241,7 @@ public:
     for (unsigned at = 32; at < bytes; at += b[at / 4]) {
       const uint32_t *p = b + at / 4;
       if ((p[2] & 8) || (p[1] > 0x05000000 && p[1] < 0x05ffffff)) {
-        deviceError = kErrSysError;
+        deviceError = session::systemResponseError(o);
         return fail(deviceError, p[1], p[2], p[4]);
       }
     }
@@ -293,6 +295,7 @@ public:
       }
     return r.error;
   }
+  int receiveRouted(const uint32_t *b, uint32_t bytes) { return receive(b, bytes); }
   int pump()
   {
     if (deviceError) return deviceError;
@@ -309,12 +312,13 @@ public:
       if (read == 1) break;
       if (read) { rc = fail(kErrHfi); break; }
       o.packetTrace("RX", ++o.rxEvents, o.rx, bytes);
-      if (const int got = receive(o.rx, bytes)) rc = got;
+      const bool foreign = routeResponse && o.rx[1] && (o.rx[1] != sessionId || r.closed);
+      if (const int got = foreign && routeResponse(routeContext, o, o.rx, bytes) ? 0 : receive(o.rx, bytes)) rc = got;
       if (deviceError) return deviceError;
     }
     o.drainDebug();
     if (o.hw.nowUs() >= deadline && !cleanup) rc = fail(kErrHfiTimeout);
-    return rc;
+    return rc ? rc : cleanup ? 0 : r.error;
   }
   template <class Done> int wait(Done done, unsigned ms = 1000)
   {
