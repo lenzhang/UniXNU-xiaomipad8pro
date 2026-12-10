@@ -29,11 +29,11 @@ These labels do not claim a successful tablet boot test.
 Discovery starts with `rg -l 'LaunchDaemons|LaunchAgents' tooling/ package/ configs/`, then parses **every**
 `*.plist` in those three trees for a `Label`. The second step matters: several camera and login plists
 have no literal installation-directory string. Cross-check against every job destination in
-[configs/userland.toml](../../configs/userland.toml) finds **21 manifest jobs: 7 agents and 14 daemons**,
+[configs/userland.toml](../../configs/userland.toml) finds **22 manifest jobs: 7 agents and 15 daemons**,
 plus **one opt-in Bluetooth daemon**. No duplicate source labels or manifest job destinations exist.
 App, extension, driver, and probe `Info.plist` files are not launchd jobs.
 
-All 22 manifest jobs live under `/Library/LaunchAgents` or `/Library/LaunchDaemons`, outside an app bundle.
+All 23 manifest jobs live under `/Library/LaunchAgents` or `/Library/LaunchDaemons`, outside an app bundle.
 None supplies `AssociatedBundleIdentifiers` or `BundleProgram`; their `Label` is a service name, not an app
 `CFBundleIdentifier`. Mach-O helpers use the linker's ad-hoc signature; scripts have no developer Team ID.
 The common BTM exposure is legacy job discovery/registration, followed by notification eligibility for
@@ -54,7 +54,7 @@ retired Core Image compatibility agent, which is still installed with `Disabled 
 | [tooling/camera/extension/com.unixnu.piano-camera-default.plist](../../tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-camera-default.plist) | `/Library/LaunchAgents/com.unixnu.piano-camera-default.plist` | `com.unixnu.piano-camera-default` | `/usr/local/bin/piano-camera-default --apply` | W; on |
 | [tooling/userland/com.unixnu.piano-passd-policy.plist](../../tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist) | `/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist` | `com.unixnu.piano-passd-policy` | `/usr/local/libexec/piano-passd-policy --apply` | W; on |
 | [tooling/native/pianousb-shell/com.unixnu.pianousb-shell.plist](../../tooling/native/pianousb-shell/com.unixnu.pianousb-shell.plist) | `/Library/LaunchDaemons/com.unixnu.pianousb-shell.plist` | `com.unixnu.pianousb-shell` | `/usr/local/libexec/pianousb-shell /dev/pianousb /bin/zsh` | W; on |
-| [retired source plist: tooling/native/piano-lw-quiet/com.unixnu.piano-lw-quiet.plist](../userland.md#1-the-pieces-configsuserlandtoml) | `/Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist` | `com.unixnu.piano-lw-quiet` | `/bin/sh /usr/local/libexec/piano-lw-quiet` | S; on |
+| [tooling/native/piano-lw-quiet/com.unixnu.piano-lw-quiet.plist](../../tooling/native/piano-lw-quiet/com.unixnu.piano-lw-quiet.plist) | `/Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist` | `com.unixnu.piano-lw-quiet` | `/bin/sh /usr/local/libexec/piano-lw-quiet` | S; on (temporary macOS 27.3 beta workaround) |
 | [tooling/native/piano-usbnet-address/com.unixnu.piano-usbnet-address.plist](../../tooling/native/piano-usbnet-address/com.unixnu.piano-usbnet-address.plist) | `/Library/LaunchDaemons/com.unixnu.piano-usbnet-address.plist` | `com.unixnu.piano-usbnet-address` | `/bin/sh /usr/local/libexec/piano-usbnet-address` | S; on |
 | [tooling/native/piano-data-concurrent/com.unixnu.piano-data-concurrent.plist](../../tooling/native/piano-data-concurrent/com.unixnu.piano-data-concurrent.plist) | `/Library/LaunchDaemons/com.unixnu.piano-data-concurrent.plist` | `com.unixnu.piano-data-concurrent` | `/bin/sh /usr/local/libexec/piano-data-concurrent` | S; on |
 | [tooling/native/piano-policy-agent/com.unixnu.piano-policy-agent.plist](../../tooling/native/piano-policy-agent/com.unixnu.piano-policy-agent.plist) | `/Library/LaunchDaemons/com.unixnu.piano-policy-agent.plist` | `com.unixnu.piano-policy-agent` | `/bin/sh /usr/local/libexec/piano-policy-agent` | S; on |

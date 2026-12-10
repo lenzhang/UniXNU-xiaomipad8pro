@@ -1790,7 +1790,7 @@ def live_tests(tmp):
                 'system/com.unixnu.piano-wifi-supplicant', 'system/com.unixnu.piano-airportd-kick', 'system/com.unixnu.piano-usbnet-address', 'system/com.unixnu.piano-data-concurrent',
                 'system/com.unixnu.piano-first-login',
                 'system/com.unixnu.piano-brightness-sync', 'system/com.unixnu.piano-keyboard-type', 'system/com.unixnu.piano-osk-first-boot',
-                'system/com.unixnu.piano-wifi-controls', 'system/com.unixnu.piano-boot-quiet',
+                'system/com.unixnu.piano-lw-quiet', 'system/com.unixnu.piano-wifi-controls', 'system/com.unixnu.piano-boot-quiet',
                 'system/com.unixnu.piano-keepawake', 'system/com.unixnu.piano-power-settings',
                 'system/com.unixnu.piano-spotlight-index', 'system/com.unixnu.piano-spotlight-scope', 'system/com.unixnu.piano-desktop-ux',
                 'system/com.unixnu.piano-swap-vm'}

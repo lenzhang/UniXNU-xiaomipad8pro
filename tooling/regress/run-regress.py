@@ -53,8 +53,9 @@ NEED = re.compile(r"(display-on|content|slept|aerial|vp09|(?:uptime|idle)(?:<=|>
 # A read-back changes nothing: no redirect but the three harmless ones, none of these words.
 MUTATING = re.compile(r">|\btee\b|\brm\b|\bkill\w*|\breboot\b|\bsleepnow\b|sysctl\s+-w\b|\bdefaults\s+write\b|\blaunchctl\b")
 HARMLESS = ("2>/dev/null", "2>&1", ">/dev/null")
-# The one launchctl a row may run: launchd's override table, which print-disabled only reads.
-READONLY_LAUNCHCTL = re.compile(r"\blaunchctl print-disabled (?:system|gui/[0-9]+|user/[0-9]+)(?![\w./-])")
+# Read-only launchctl queries a row may run: the override table, or this temporary unit's own service state.
+READONLY_LAUNCHCTL = re.compile(
+    r"\blaunchctl (?:print-disabled (?:system|gui/[0-9]+|user/[0-9]+)|print system/com\.unixnu\.piano-lw-quiet)(?![\w./-])")
 ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 # The one SSH command that reads every need (key=value lines).
 PROBE = (

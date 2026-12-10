@@ -207,8 +207,7 @@ HEALTHY = [
     ["skForPassword", "lock ask=0 delay=300\n" + LOG, 0, 0, None],
     ["mdutil -s", "/:\n\tIndexing enabled. \n/System/Volumes/Data:\n\tIndexing disabled.\n" + LOG, 0, 0, None],
     ["ASSOCIATE accepted", MENU_WPA2, 0, 0, None],   # the menu join of this boot took the WPA2 path
-    ["piano-lw-quiet.plist", "lw-quiet=absent /Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist\n"
-     "lw-quiet=absent /usr/local/libexec/piano-lw-quiet", 0, 0, None],
+    ["print system/com.unixnu.piano-lw-quiet", "lw-quiet=active\nlw-quiet=resumed-at-login", 0, 0, None],
     # the step-3.1 rows (2026-12-10): the PIL span adopted (pad2's fdms-pad2-0411 capture), the stage byte, the PON FIFO snapshot
     ["piano-inherited-dma-why", '    | |   "piano-inherited-dma-why" = <574859310300000003000000000001010000000000000000000000001f000000>', 0, 0, None],
     # pad1's plan under the window-at-/pram rule: window 0x880000000 + 0x37fe00000 = /pram 0xbffe00000, MAIN ends 0xc00000000
@@ -324,8 +323,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["mdutil -s", "/:\n\tIndexing enabled. \n/System/Volumes/Data:\n\tIndexing enabled. \n" + LOG +
      "2026-12-09 05:44:02.000 Df logger[812:2b] volumes: indexing on /System/Volumes/Data (mdutil -i on)\n"
      "2026-12-09 05:47:10.000 Df logger[900:3c] spotlight: indexing paused on /System/Volumes/Data (mdutil -i off)\n"],
-    ["piano-lw-quiet.plist", "lw-quiet=present /Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist\n"
-     "lw-quiet=absent /usr/local/libexec/piano-lw-quiet"],
+    ["print system/com.unixnu.piano-lw-quiet", "lw-quiet=inactive\nlw-quiet=not-resumed-at-login"],
     ["ASSOCIATE accepted", MENU_NONE],   # no SET 20 reached the front end: the join is gone
     ["piano-inherited-dma-why", '    | |   "piano-inherited-dma-why" = <5748593103000000030000000000010100000000000000000000000006000000>'],   # installed step 3 with fd-Guc: pil gate 0x6, mpss n
     ["piano-memory-plan", "window-end 51535413248\npram 51537510400\nmain-end 51539607552\n"],   # the 4 MiB headroom: 2 MiB unmanaged below /pram
@@ -361,7 +359,7 @@ class RunnerTests(unittest.TestCase):
                                             "hid-login-console-session",
                                             "pmset-defaults-no-override", "wifi-ps-sae-defaults", "boot-quiet-r1-not-disabled",
                                             "lock-screen-setting-untouched", "spotlight-flags-not-rewritten",
-                                            "lw-quiet-unit-gone", "wifi-menu-join-600-ping",
+                                            "lw-quiet-active-resumed-at-login", "wifi-menu-join-600-ping",
                                             "memplan-pil-gate-adopted", "memplan-top-headroom-2mib", "prexnu-stage-byte-handoff",
                                             "pon-history-snapshot"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
@@ -376,7 +374,7 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("V9c quarantine", self.rig.rows["video-bring-up-no-quarantine"][1])   # no arena line carries its kernel VA
         self.assertIn("a line the fix must remove: 'askForPassword'", self.rig.rows["lock-screen-setting-untouched"][1])
         self.assertIn("a line the fix must remove: 'mdutil -i on'", self.rig.rows["spotlight-flags-not-rewritten"][1])
-        self.assertIn("n=1", self.rig.rows["lw-quiet-unit-gone"][1])
+        self.assertIn("lw-quiet=active", self.rig.rows["lw-quiet-active-resumed-at-login"][1])
 
     def test_the_rows_a_need_holds_back_run_once_the_boot_shows_it(self):
         # 45 s into a boot whose kernel clock is 60330 s behind, a VP9 clip asked and answered with -19, a spurious wake
@@ -460,11 +458,12 @@ class RunnerTests(unittest.TestCase):
     def test_the_sudo_credential_travels_on_standard_input_only(self):
         self.assertEqual(self.rig.run().returncode, 0)
         root = [call for call in self.rig.calls if call["command"].startswith("/usr/bin/sudo -S -p '' sh -c ")]
-        self.assertEqual(len(root), 3)   # the root rows this boot ran: flips-over-copies-while-lit, pmset-defaults-no-override,
-        # prexnu-stage-byte-handoff
+        self.assertEqual(len(root), 4)   # root rows: flips-over-copies-while-lit, pmset-defaults-no-override,
+        # lw-quiet-active-resumed-at-login and prexnu-stage-byte-handoff
         self.assertTrue(all(call["stdin"] == CREDENTIAL + "\n" for call in root))
         self.assertTrue(any("log show --last 3m" in call["command"] and "flip mode:" in call["command"] for call in root))
         self.assertTrue(any("/private/var/db/piano-userland/pmset-defaults" in call["command"] for call in root))
+        self.assertTrue(any("launchctl print system/com.unixnu.piano-lw-quiet" in call["command"] for call in root))
         self.assertTrue(any("machdep.piano_sdam_survey" in call["command"] for call in root))
         self.assertTrue(all(call["command"].endswith("echo \"REGRESS-RC=$?\"'") for call in root))
         self.assertTrue(all(call["stdin"] == "" for call in self.rig.calls if call not in root))
@@ -604,7 +603,7 @@ class ChecksFileTests(unittest.TestCase):
                        "ws-mem-flat-idle", "hid-login-console-session", "video-core-not-quarantined", "vp9-first-psc-no-quarantine",
                        "aerial-hw-decode", "aerial-one-session", "boot-quiet-r1-not-disabled", "video-arena-kva",
                        "video-bring-up-no-quarantine",
-                       "lock-screen-setting-untouched", "spotlight-flags-not-rewritten", "lw-quiet-unit-gone", "passd-owner-state-recorded",
+                       "lock-screen-setting-untouched", "spotlight-flags-not-rewritten", "lw-quiet-active-resumed-at-login", "passd-owner-state-recorded",
                        "installer-hold-ended", "wifi-menu-join-600-ping", "wifi-phy-report-he-80"):
             self.assertIn(wanted, ids)
 
@@ -632,13 +631,23 @@ class ChecksFileTests(unittest.TestCase):
             self.assertEqual(regress.grade(row, old_or_partial, 0)[0], "FAIL")
 
     def test_the_audit_rows_name_the_removed_line_in_their_known_positive(self):
-        """A `nore` row of the defaults audit says in its known-positive what it must not return."""
+        """Each defaults-audit row's known-positive names the failure form it guards against."""
         for name, text in (("lock-screen-setting-untouched", "askForPassword 0 -> 1"),
                            ("spotlight-flags-not-rewritten", "mdutil -i off"),
-                           ("lw-quiet-unit-gone", "lw-quiet=present")):
+                           ("lw-quiet-active-resumed-at-login", "lw-quiet=not-resumed-at-login")):
             check = next(check for check in self.checks if check.id == name)
             self.assertIn(text, check.known_positive, name)
             self.assertTrue(check.verified.startswith("tooling/"), name)
+
+    def test_lw_quiet_requires_both_active_and_resumed_at_desktop_login(self):
+        row = next(check for check in self.checks if check.id == "lw-quiet-active-resumed-at-login")
+        self.assertTrue(row.root)   # the runner strips its leading sudo and runs the whole read-back as root
+        for output, expected in (("lw-quiet=active\nlw-quiet=resumed-at-login\n", "PASS"),
+                                 ("lw-quiet=active\nlw-quiet=not-resumed-at-login\n", "FAIL"),
+                                 ("lw-quiet=inactive\nlw-quiet=resumed-at-login\n", "FAIL"),
+                                 ("lw-quiet=active\n", "FAIL")):
+            with self.subTest(output=output):
+                self.assertEqual(regress.grade(row, output, 0)[0], expected)
 
     def test_a_nore_pattern_never_appears_in_its_own_predicate(self):
         """A `log show` row of the defaults audit does not spell its own `nore` pattern in its predicate: log's "Filtering the
@@ -693,12 +702,14 @@ class ChecksFileTests(unittest.TestCase):
                 regress.Check("\t".join(["x", "1", command, "re .", "known", "", "yes", "UNVERIFIED", ""]), 1)
         self.assertEqual(regress.Check("\t".join(["x", "1", "/usr/bin/log show 2>&1 | /usr/bin/true >/dev/null", "re .",
                                                   "known", "", "yes", "UNVERIFIED", ""]), 1).id, "x")
-        # the one launchctl a row may hold is the override table, read (system, gui/<uid> or user/<uid>); nothing beside it
+        # launchctl may only read the override table or the temporary lw-quiet unit's own service state.
         row = lambda command: "\t".join(["x", "1", command, "re .", "known", "", "yes", "UNVERIFIED", ""])   # noqa: E731
         for command in ("/bin/launchctl print-disabled system; /bin/launchctl print-disabled gui/501",
-                        "sudo launchctl print-disabled user/501 2>&1"):
+                        "sudo launchctl print-disabled user/501 2>&1",
+                        "sudo /bin/launchctl print system/com.unixnu.piano-lw-quiet 2>/dev/null"):
             self.assertEqual(regress.Check(row(command), 1).id, "x")
         for command in ("launchctl print-disabled system; launchctl disable system/x", "launchctl print-disabled system/x",
+                        "launchctl print system/com.apple.audiomxd", "launchctl print system/com.unixnu.piano-lw-quiet/extra",
                         "launchctl print-disabled", "launchctl print-disabled system >/tmp/x", "launchctl print-disabledx system",
                         "launchctl print-disabled gui/$(pmset sleepnow)"):
             with self.assertRaisesRegex(regress.ConfigError, "not read-only"):

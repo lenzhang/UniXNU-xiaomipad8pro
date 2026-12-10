@@ -72,8 +72,6 @@ MERGED_READERS = {
 # For these readers only the legacy prefix is guaranteed by this build.
 LEGACY_READERS = {
     'piano-camera-grab': ('piano-camera-grab',),
-    # No reader since 2026-12-09 (unit piano-lw-quiet left configs/userland.toml). Kept so a line that still carries the
-    # argument keeps its placement.
     'piano-lw-quiet': ('piano-lw-quiet',),
     'NativeSoftMetal': ('soft-metal', 'soft-metal-report', 'soft-metal-fb8', 'soft-metal-stubs',
                         'soft-metal-all', 'soft-metal-family'),
