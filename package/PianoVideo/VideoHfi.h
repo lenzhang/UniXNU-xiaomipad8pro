@@ -105,9 +105,10 @@ int write(Mem &m, unsigned q, const uint32_t *packet, uint32_t bytes, Barrier ba
 inline bool commandConsumed(const Mem &m, uint64_t fence)
 {
   constexpr uint32_t words = kHfiQueueBytes / 4;
+  const uint32_t write = m.ld(qhdr(kCmdq) + kQWrite);
   const uint32_t read = m.ld(qhdr(kCmdq) + kQRead);
-  if (read >= words || fence > m.commandWordsWritten) return false;
-  const uint32_t unread = (m.commandWordsWritten % words + words - read) % words;
+  if (write >= words || read >= words || fence > m.commandWordsWritten) return false;
+  const uint32_t unread = (write + words - read) % words;
   return unread <= m.commandWordsWritten - fence;
 }
 
