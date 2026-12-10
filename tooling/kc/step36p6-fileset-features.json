@@ -1,0 +1,23 @@
+{
+  "FastRPC parks the shell lookup and retries on client open": {
+    "entry": "com.unixnu.driver.PianoFastrpc",
+    "section": ["__TEXT", "__cstring"],
+    "strings": [
+      "the shell is not there yet: a client's open retries stages 4..8",
+      "retry %u: stages 4..8 once more (a client's open asked)"
+    ]
+  },
+  "A830 retire snapshots and in-progress submissions": {
+    "entry": "com.unixnu.driver.PianoA830",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": [
+      "__ZN18NativeAdrenoSubmit16retireRangeSinceEjjjjPbPj",
+      "__ZN19AGXDeviceUserClient6submitEjPKvmPvmP25NativeAdrenoSubmitRefusal"
+    ]
+  },
+  "VideoToolbox encoder host identity": {
+    "entry": "com.unixnu.driver.PianoVideo",
+    "section": ["__TEXT", "__cstring"],
+    "strings": ["VTHostEncoderID"]
+  }
+}
