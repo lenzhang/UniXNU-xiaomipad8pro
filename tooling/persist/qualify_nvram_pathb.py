@@ -34,6 +34,7 @@ GUARD = 73728
 REGION = 8
 KEY = 'piano-nvram-qual'
 RECEIPT = 'PianoNvramQualification'
+BOOT_RECEIPT = 'PianoNvramBootQualification'
 APFS = uuid.UUID('7c3457ef-0000-11aa-aa11-00306543ecac').bytes_le
 ESP_TYPE = uuid.UUID(common.ESP_TYPE).bytes_le
 ESP_ROOT = 'EFI/UniXNU/'
@@ -265,16 +266,23 @@ def esp_payload(files, record):
 def compatible_esp(files, record, firmware):
     entry, kc, adt, seed = esp_payload(files, record)
     data = files[kc]
-    qualified = (nvram_path_b.KC_MARKER in data and KEY.encode() + b'\0' in data and
-                 RECEIPT.encode() + b'\0' in data)
+    qualified = nvram_path_b.KC_MARKER in data and all(
+        key.encode() + b'\0' in data for key in (KEY, RECEIPT, BOOT_RECEIPT))
     volume = FD_TOOLS.piano_firmware_volume(regular(firmware).read_bytes())
     restore = (nvram_path_b.PROP.encode() + b'\0' in volume and KEY.encode() + b'\0' in volume)
     need(qualified and restore, f'qualification support missing (KC marker and receipt={qualified}, DarwinBoot restore and marker={restore})')
     line, _ = BOOT_ARGS.merged(entry['args'], files[adt])
+    chosen = BOOT_ARGS.chosen(BOOT_ARGS.load(files[adt]))[0]
+    nvram = {p[0]: p[2] for p in chosen if p[0].startswith('nvram-')}
+    proxy = nvram.get('nvram-proxy-data', b'')
+    need(nvram.get('nvram-bank-count') == struct.pack('<I', 1) and
+         nvram.get('nvram-bank-size') == struct.pack('<I', 8192) and len(proxy) == 8192 and
+         KEY.encode() + b'=' not in proxy, 'installed entry requires one CHRP bank with an empty qualification marker')
+
     def named(text):
         return {key: value for word in text.split() for key, _, value in (word.partition('='),)}
 
-    core = named(entry['args'].split('\0', 1)[0])
+    core = named(entry['args'].encode().split(b'\0', 1)[0][:BOOT_ARGS.LEGACY_MAX].decode(errors='ignore'))
     effective = named(line)
     store = record['store']
     partition = effective.get('data-store-part') or (
@@ -294,12 +302,9 @@ def compatible_esp(files, record, firmware):
 
 def stage_esp(esp, files, record, parts, binding, out, ev):
     kc, adt, seed, line = parts
-    chosen = BOOT_ARGS.chosen(BOOT_ARGS.load(files[adt]))[0]
-    proxy = next((p[2] for p in chosen if p[0] == 'nvram-proxy-data'), b'')
-    need(KEY.encode() + b'=' not in proxy, 'configured NVRAM proxy already contains the qualification marker')
     staged, note = nvram_path_b.stage(BOOT_ARGS, files[adt], binding, seed, record['store'], line.split(), files[kc])
     ev.record('validated ESP payload', kc_sha256=digest(files[kc]), seed_sha256=seed['identity_sha256'],
-              adt=adt, binding_sha256=note['binding_sha256'])
+              adt=adt, adt_sha256=digest(staged), binding_sha256=note['binding_sha256'])
     if staged == files[adt]:
         return None
     output = out / 'path-b-esp.img'
@@ -334,7 +339,7 @@ class Maintenance:
         return self.run(shlex.join(['sh', '/run/pp/tablet.sh', *map(str, args)]), timeout)
 
     def locate(self):
-        self.run("grep -qw 'piano.diag=maintenance' /proc/cmdline")
+        self.run("grep -Fqw 'piano.diag=maintenance' /proc/cmdline")
         info = dict(line.split('=', 1) for line in self.tool('map').splitlines() if '=' in line)
         self.disk = info['lun0']
         need(re.fullmatch(r'sd[a-z]+', self.disk) and info['lun0_block_size'] == str(B) and
@@ -359,7 +364,7 @@ class Maintenance:
 
     def boot_installed(self, layout):
         primary = digest(layout['captures'][1, 1])
-        cmd = (f"grep -qw 'piano.diag=maintenance' /proc/cmdline && "
+        cmd = (f"grep -Fqw 'piano.diag=maintenance' /proc/cmdline && "
                f'[ "$(dd if=/dev/{self.disk} bs={B} skip=1 count=1 2>/dev/null | sha256sum | cut -d" " -f1)" = {primary} ]'
                ' && sync && reboot -f')
         self.run(cmd, timeout=15, allowed=(0, 124, 125))
@@ -380,7 +385,7 @@ class Maintenance:
         partition = f'/dev/{node}'
         disksize = layout['blocks'] * B
         commands = [
-            "grep -qw 'piano.diag=maintenance' /proc/cmdline",
+            "grep -Fqw 'piano.diag=maintenance' /proc/cmdline",
             f'[ "$(blockdev --getsize64 /dev/{self.disk})" = {disksize} ]',
             f'[ "$(cat /sys/class/block/{node}/start)" = {start * 8} ]',
             f'[ "$(cat /sys/class/block/{node}/size)" = {size * 8} ]',
@@ -501,7 +506,9 @@ def provision(a, record, files, parts, ev, maint):
     binding, region, action = build_slots(observed, record, ev.path)
     ev.record('validated live GPT, Data overlay and APFS geometry',
               **{k: v for k, v in observed.items() if k != 'captures'},
-              region_sha256=common.sha(region), aperture_blocks=REGION)
+              region_sha256=common.sha(region), aperture_blocks=REGION,
+              source_sha256={f'{at}+{count}': digest(data) for (at, count), data in observed['captures'].items()},
+              firmware_sha256=common.sha(a.firmware))
     stage = stage_esp(a.esp, files, record, parts, binding, ev.path, ev)
     data = record['store']
     blocks = data['partition_last_lba'] + 1 - data['partition_first_lba']
@@ -526,6 +533,7 @@ def provision(a, record, files, parts, ev, maint):
     want = dict(observed['captures'])
     want[observed['tail'], REGION] = region.read_bytes()
     need(updated['captures'] == want, 'post-provision metadata or aperture differs from the expected bytes')
+    ev.record('GPT, Data header, presence and APFS geometry verified after provisioning')
     if runs:
         ev.begin_mutation()
         replace_esp(maint, updated, esp_node, esp, runs, current, target, a.serve_host, ev)
@@ -580,16 +588,16 @@ class Runtime:
              handoff[:nvram_path_b.BIND_BYTES] == binding, 'DarwinBoot handoff is missing or bound to another Data store')
         seq, = struct.unpack_from('<Q', handoff, 96)
         need(seq > 0, 'DarwinBoot did not restore a committed Path B slot')
-        return seq, struct.unpack_from('<I', handoff, 112)[0], item['nvram-proxy-data']
+        return seq, struct.unpack_from('<I', handoff, 112)[0], item.get('nvram-proxy-data')
 
     def controller(self):
         nodes = plistlib.loads(self.output(CONTROLLER))
         matches = [node for node in nodes if RECEIPT in node]
         need(len(matches) == 1, 'no unique native Path B controller with durable receipts')
         node = matches[0]
-        raw = node[RECEIPT]
-        need(isinstance(raw, bytes) and 8 <= len(raw) <= 72, 'invalid controller receipt buffer')
-        return dict(sequence=struct.unpack_from('<Q', raw)[0], nonce=raw[8:].decode('ascii'),
+        sequence, nonce = read_receipt(node[RECEIPT])
+        boot_sequence, boot_nonce = read_receipt(node[BOOT_RECEIPT])
+        return dict(sequence=sequence, nonce=nonce, boot_sequence=boot_sequence, boot_nonce=boot_nonce,
                     committed=node['PianoNvramCommittedSequence'], status=node['PianoNvramStatus'],
                     lifetime_charges=node['PianoNvramLifetimeCharges'], boot_attempts=node['PianoNvramBootAttempts'])
 
@@ -606,6 +614,11 @@ class Runtime:
     def checked_command(self, session, command):
         prefix = f'[ "$({SESSION} | tr \'[:upper:]\' \'[:lower:]\')" = {shlex.quote(session)} ] || exit 77'
         return self.run(f'{prefix}; {command}')
+
+
+def read_receipt(raw):
+    need(isinstance(raw, bytes) and 8 <= len(raw) <= 72, 'invalid controller receipt buffer')
+    return struct.unpack_from('<Q', raw)[0], raw[8:].decode('ascii')
 
 
 def proxy_nonce(bank):
@@ -636,9 +649,11 @@ def qualify(a, ev, runtime, binding):
     need(re.search(rb'<class IODTNVRAM[, >]', runtime.output(OPTIONS)),
          'IODeviceTree:/options does not resolve to IODTNVRAM')
     original = runtime.controller()
-    need(original['sequence'] >= handoff and original['sequence'] == original['committed'] and original['status'] == 0,
+    need(original['boot_sequence'] == handoff and original['sequence'] >= handoff and
+         original['sequence'] == original['committed'] and original['status'] == 0,
          'initial controller receipt is inconsistent with the restored slot')
-    need(not original['nonce'] and proxy_nonce(bank) is None and runtime.marker() is None,
+    need(not original['boot_nonce'] and not original['nonce'] and
+         (bank is None or proxy_nonce(bank) is None) and runtime.marker() is None,
          'qualification key already exists; preserve it and review the preceding evidence')
     need(runtime.session() == before, 'boot changed during initial inspection')
     nonce = now().strftime('%Y%m%dT%H%M%SZ-') + uuid.uuid4().hex
@@ -680,12 +695,14 @@ def qualify(a, ev, runtime, binding):
     after = wait_for(next_boot, time.monotonic() + a.boot_timeout, a.poll, 'a different kern.bootsessionuuid')
     restored, digest_after, restored_proxy = runtime.chosen(binding)
     current = runtime.controller()
-    need(restored >= saved['sequence'] and proxy_nonce(restored_proxy) == nonce and
+    need(restored >= saved['sequence'] and current['boot_sequence'] == restored and current['boot_nonce'] == nonce and
+         (restored_proxy is None or proxy_nonce(restored_proxy) == nonce) and
          runtime.marker() == nonce and current['nonce'] == nonce and current['sequence'] >= restored,
          'new boot did not restore the exact nonce from the durable Path B slot')
     need(runtime.session() == after, 'boot changed during persistence verification')
     ev.record('exact nonce restored from Path B in a new boot', bootsessionuuid=after, nonce=nonce,
-              loader_sequence=restored, loader_digest=digest_after, controller=current)
+              loader_sequence=restored, loader_digest=digest_after, controller=current,
+              checked_early_proxy=restored_proxy is not None)
     ev.record('requesting deletion of the qualification marker', bootsessionuuid=after)
     mutate(after, f'{NVRAM} -d {KEY}')
     need(runtime.marker() is None, 'qualification key is still visible after deletion')

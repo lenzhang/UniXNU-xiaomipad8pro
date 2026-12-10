@@ -93,6 +93,8 @@ sys.exit(0 if 'memory-plan L%u'.encode('utf-16-le') in open(sys.argv[1], 'rb').r
 EOF
 LC_ALL=C grep -aFq 'piano-nvram-path-b' "$B/AARCH64/DarwinBoot.efi" ||
   { echo "DarwinBoot.efi lacks the Path B NVRAM restore" >&2; exit 1; }
+LC_ALL=C grep -aFq 'piano-nvram-qual' "$B/AARCH64/DarwinBoot.efi" ||
+  { echo "DarwinBoot.efi lacks the Path B qualification key" >&2; exit 1; }
 if [ "${PIANO_EFI_MAP_AUDIT_FD:-0}" = 1 ]; then
   LC_ALL=C grep -aFq 'piano-efi-map-audit' "$B/AARCH64/DarwinBoot.efi" ||
     { echo "DarwinBoot.efi lacks the EFI map recorder" >&2; exit 1; }

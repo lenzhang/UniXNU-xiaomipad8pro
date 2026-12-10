@@ -240,6 +240,7 @@ int main(int argc, char **argv)
     at = 0;
     add(saved, &at, "battery-health", "earlier-boots-history");
     add(saved, &at, "UANVRAM", "accessibility");
+    add(saved, &at, PN_QUAL_KEY, "20261210T160000Z-0123456789abcdef");
     add(saved, &at, "boot-args", "tampered");
     add(saved, &at, "csr-active-config", "tampered-csr");
     add(saved, &at, "boot-nonce", "tampered-nonce");
@@ -251,6 +252,7 @@ int main(int argc, char **argv)
     load_proxy(daily);
     CHECK(pn_get64(map + 96) == 3);
     CHECK(has(proxy, "battery-health", "earlier-boots-history") && has(proxy, "UANVRAM", "accessibility"));
+    CHECK(has(proxy, PN_QUAL_KEY, "20261210T160000Z-0123456789abcdef"));
     CHECK(has(proxy, "boot-args", "configured") && has(proxy, "csr-active-config", "configured-csr") &&
           has(proxy, "boot-nonce", "configured-nonce"));
     slot[PN_BLOCK + 47] ^= 1;

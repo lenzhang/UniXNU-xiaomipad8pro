@@ -26,7 +26,7 @@ BOOT1 = str(uuid.UUID(int=1))
 BOOT2 = str(uuid.UUID(int=2))
 KEY = q.KEY.encode()
 KC_PATH = 'EFI/UniXNU/Payloads/kernel.macho'
-KC = b'\0'.join((q.nvram_path_b.KC_MARKER, KEY, q.RECEIPT.encode(), b''))
+KC = b'\0'.join((q.nvram_path_b.KC_MARKER, KEY, q.RECEIPT.encode(), q.BOOT_RECEIPT.encode(), b''))
 ARGS = 'data-persist=2 native-ufs-root=1 native-ufs-pool-only=1 piano-boot-args=macos'
 
 
@@ -236,7 +236,8 @@ class GeometryTests(unittest.TestCase):
         maint = MockMaintenance(self)
         files = self.files
         rec = self.rec
-        a = SimpleNamespace(esp=self.root / 'base.img', disk_guid=C.TEST_UUID, unit='pad1', serve_host='fixture')
+        a = SimpleNamespace(esp=self.root / 'base.img', disk_guid=C.TEST_UUID, unit='pad1', serve_host='fixture',
+                            firmware=self.fd)
         before = self.geometry()['captures']
 
         with contextlib.redirect_stdout(io.StringIO()):
@@ -325,8 +326,10 @@ class FakeBoot(q.Runtime):
             return self.out(self.boot.upper() + '\n')
         if command == q.CHOSEN:
             raw = self.binding if self.fault != 'foreign' else bytes(96)
-            return self.out(plistlib.dumps([{q.nvram_path_b.PROP: raw + struct.pack('<QQII', self.early_seq, 0, 17, 0),
-                                           'nvram-proxy-data': proxy(self.early)}]))
+            chosen = {q.nvram_path_b.PROP: raw + struct.pack('<QQII', self.early_seq, 0, 17, 0)}
+            if self.fault != 'without_proxy':
+                chosen['nvram-proxy-data'] = proxy(self.early)
+            return self.out(plistlib.dumps([chosen]))
         if command == q.OPTIONS:
             return self.out('+-o options  <class IODTNVRAM, id 0x42>')
         if command == q.CONTROLLER:
@@ -336,7 +339,9 @@ class FakeBoot(q.Runtime):
                 if self.fault != 'unrelated_commit':
                     self.saved = self.memory
             receipt = struct.pack('<Q', self.seq) + (self.saved or '').encode()
-            return self.out(plistlib.dumps([{q.RECEIPT: receipt, 'PianoNvramCommittedSequence': self.seq,
+            boot_receipt = struct.pack('<Q', self.early_seq) + (self.early or '').encode()
+            return self.out(plistlib.dumps([{q.RECEIPT: receipt, q.BOOT_RECEIPT: boot_receipt,
+                                            'PianoNvramCommittedSequence': self.seq,
                                             'PianoNvramLifetimeCharges': (self.seq - 2) * 4, 'PianoNvramBootAttempts': 1,
                                             'PianoNvramStatus': 0}]))
         if command == f'{q.NVRAM} {q.KEY}':
@@ -392,6 +397,11 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(q.Stop, 'durable NVRAM receipt'):
             self.run_fake('unrelated_commit')
         self.assertFalse(any('shutdown -r' in command for command in self.fake.commands))
+
+    def test_release_kernel_can_remove_the_proxy_property(self):
+        self.run_fake('without_proxy')
+        self.assertIn('"checked_early_proxy": false', self.ev.log.read_text())
+        self.assertIsNone(self.fake.saved)
 
     def test_reconnect_to_same_session_does_not_delete(self):
         with self.assertRaisesRegex(q.Stop, 'different kern.bootsessionuuid'):

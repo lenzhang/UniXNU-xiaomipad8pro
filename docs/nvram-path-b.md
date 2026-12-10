@@ -23,6 +23,7 @@ A transaction invalidates the inactive trailer with a checked wear reservation, 
 | Battery history | `battery-health`, including normalization of `40A0DDD2-77F8-4392-B4A3-1E7304206516:battery-health` to the common key |
 | Bluetooth controller metadata | `bluetoothActiveControllerInfo`, `bluetoothInternalControllerInfo` |
 | Advisory UI hint | `piano-next-boot-target` with `macos`, `linux`, `android` or `windows`. Existing selector behavior still comes from the boot entry and its boot flag. |
+| Qualification | `piano-nvram-qual`, an inert marker of up to 64 printable non-space ASCII bytes. The dispatcher removes it after measuring persistence. |
 
 The configured boot entry stays authoritative for boot arguments, SIP, nonces and Image4, SEP and AMFI policy. Unknown keys and GUIDs have no disk restore authority. XNU still enforces runtime mutation, entitlement and deletion policy. The checksums detect tears and corruption. A party with direct media access can edit or replay the permitted preference or history values. Restoring `UANVRAM` makes it available to macOS through its early proxy. The UEFI picker runs earlier.
 
@@ -46,6 +47,28 @@ python3 tooling/persist/test-nvram-path-b.py
 Pass `--nvram-binding out/nvram-binding.bin` to the ESP builder for the selected installed entry. The 27.3 ESP builder carries a compatible binding across a rebuild. The pool builder applies it to its new default entry and preserves the rollback payload. The binding file and raw region belong with the unit's private backups. Back up a provisioned region with the same tool's `capture` command when archiving the Data window. Keep the current raw region across ESP updates and ESP rollback. Avoid restoring an older NVRAM archive over a newer usable region because that would roll back the recorded wear counter as well as preferences.
 
 Flatten preserves the extent and the binding. The loader admits another same-size seed only after proving the same overlay is self-contained. A reset, replacement, relocation, reserve shrink that consumes the extent or partition change needs an explicit owner maintenance decision. A changed Data generation or geometry prevents reuse of the old binding. Capture both slots with the old store's backup before changing its binding or reusing any of its space. The host image tool leaves occupied regions intact.
+
+## Installed step3.6.x qualification kit
+
+`tooling/persist/qualify-nvram-pathb.sh --check` runs the host fixtures. Add `--record ESP.json --firmware FD_OR_SIGNED_BOOT` to check the actual default ESP entry and firmware. Add `--lun-image LUN0.img --disk-guid GUID --evidence NEW_DIR` to check an offline 4 KiB-LBA capture and stage the bound copy. The baseline ESP, firmware, and capture are regular files. Store the evidence directory privately.
+
+For an authorized installed unit, use its verified baseline ESP record and the matching, already installed boot firmware. The KC must contain the NativeUfs controller, both qualification receipts, the NativeRamBlock resume hook and the ArmDTPlatform `/options` routing fix. DarwinBoot must contain the Path B restore and the qualification key. The unit's regular disk boot must select the intended macOS entry after a normal restart. The dispatcher starts the unit in the existing Linux RAM maintenance environment with `/run/pp/tablet.sh` available. The local serving address must be the host address that maintenance uses to fetch files over its NCM link.
+
+```sh
+tooling/persist/qualify-nvram-pathb.sh --provision --unit "$UNIT" \
+  --record "$INSTALLED_ESP_RECORD" --firmware "$INSTALLED_SIGNED_BOOT" \
+  --disk-guid "$LUN0_GUID" --maint-host "$MAINT_NCM_ADDRESS" \
+  --serve-host "$HOST_NCM_ADDRESS" --runner "$ROOT_SHELL_RUNNER" \
+  --evidence "$NEW_PRIVATE_EVIDENCE_DIR"
+```
+
+Set `UNIT` to `pad2` or `pad1` and use that unit's own ESP, GPT GUID and endpoints. The dispatcher invokes the kit after the install chain releases its lock. The kit creates and holds the same `/tmp/<unit>.lock` directory throughout provisioning and qualification. The executable root shell runner receives the unit and one command argument, runs that command in the installed macOS, and returns its stdout, stderr and status. Use the dispatcher's unit-pinned transport and preserve connection-loss exit statuses. A unit with an active binding can use `--qualify --unit "$UNIT" --binding "$BINDING" --runner "$ROOT_SHELL_RUNNER" --evidence "$NEW_PRIVATE_EVIDENCE_DIR"` from its installed boot.
+
+The maintenance phase compares both GPTs and checks the selected Data and ESP extents against every occupied entry. It validates the existing Data header, presence bit and APFS container size, and checks for a raw APFS container at the owner partition start. It initializes an empty eight-block aperture or preserves the committed pair it finds. It stages the binding into the default ESP entry's ADT and verifies every file in the staged image. The two release ESPs share that ADT with the diagnostic and fastboot entries. The loader applies its read-write gate to each entry. Only changed ESP sectors are written, against the exact live baseline, with readback through both the partition and LUN 0. The baseline image is the rollback source. Interrupted ESP updates reverse sectors whose bytes still match the staged image and verify the resulting baseline. An unexpected sector stops recovery with the lock and evidence retained.
+
+The installed phase writes a timestamp and random nonce, requests an NVRAM sync, and waits for the exact marker in `PianoNvramQualification` with an advanced committed sequence. It then requests `shutdown -r now` and requires a changed `kern.bootsessionuuid`, the same 96-byte binding, and the exact value from `nvram piano-nvram-qual`. `PianoNvramBootQualification` records the value from the slot that matched DarwinBoot's sequence and digest at registration. When XNU retains the early proxy, the kit checks that value too. It deletes the key and waits for an advanced receipt with an empty marker. The default per-transaction wait is 32 minutes to cover the 15-minute admission interval and a coalesced write already in flight. The two boot UUIDs, receipts, media hashes and exact test value are logged to `evidence.jsonl`.
+
+If a live attempt stops after a mutation, the lock's `in-progress` file points to its evidence. Reconcile the last operation before releasing the lock. Preserve an occupied or torn aperture. For an interrupted test, compare the existing key with the recorded nonce on the verified unit before deleting it and checking durable cleanup. Use the staged ESP record as the next baseline if readback establishes it already landed.
 
 ## Fix-image gate
 

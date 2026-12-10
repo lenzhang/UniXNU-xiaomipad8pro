@@ -142,6 +142,12 @@ bool PianoNvramController::prepare (StoreWindow extent, const uint8_t *map)
       state.digest != pn_get32 (map + 112) ||
       !pn_project (buffers->region + state.active * PN_SLOT + PN_BLOCK, buffers->committed, &ignored, &used) || used > mutableBytes)
     return false;
+  // RELEASE XNU removes the early proxy from /chosen after importing it.
+  // Keep the qualification marker of the exact loader-selected slot for
+  // diagnostics even after subsequent runtime transactions change it.
+  uint8_t receipt[8 + PN_QUAL_MAX];
+  unsigned length = pn_qualification (buffers->committed, state.sequence, receipt);
+  if (length) setProperty ("PianoNvramBootQualification", receipt, length);
   clock_interval_to_absolutetime_interval (PN_INTERVAL_SEC, kSecondScale, &interval);
   last = mach_absolute_time ();
   report (kIOReturnSuccess, true);
