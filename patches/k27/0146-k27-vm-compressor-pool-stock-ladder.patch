@@ -23,8 +23,10 @@ map for the copies of 16 pages, so the pool holds every page of the unit but one
 The E3 climb's 242,435 segments fit in pad2's pool (nearing limit 348,208). The pages limit is
 the segments' 16 pages times the multiplier 2 (6,835,008 and 11,370,080) and no longer bumps to
 max_mem / 4096. vm_compression_limit=N (pages) still pins the pool to N * 4096 bytes, whatever
-piano-vm-budget: the A/B control on one image. piano-vm-budget=0 keeps XNU's own ladder. The
-share's two constants go out of the header: nothing else read them.
+piano-vm-budget: the A/B control on one image. The pool is the memory managed under
+piano-vm-budget=0 as well: the switch keeps only the idle compressor's fixed budgets, and XNU's OSX
+ladder goes out of vm_compressor_set_size() because no argument can boot it (see below). The share's
+two constants go out of the header: nothing else read them.
 
 The pool is one kmem claim at init (compressor_size: the c_segments array, c_buffers at 69,632
 bytes a segment, and one segment), and this one fits the kernel map: 13.85 GiB on pad1 (18.85
@@ -41,18 +43,19 @@ through k27 0136 or on one that already carries this patch);
 test_the_pool_reservation_fits_the_kernel_map passes on every unit. Written on the series through
 k27 0144; 0145 was not in the tree when this was made. Not run on a tablet.
 ---
- osfmk/vm/piano_vm_budget.h | 17 +++++++----------
- osfmk/vm/vm_compressor.c   |  2 +-
- 2 files changed, 8 insertions(+), 11 deletions(-)
+ osfmk/vm/piano_vm_budget.h | 18 +++++++++---------
+ osfmk/vm/vm_compressor.c   | 14 ++------------
+ 2 files changed, 10 insertions(+), 22 deletions(-)
 
 diff --git a/osfmk/vm/piano_vm_budget.h b/osfmk/vm/piano_vm_budget.h
 --- a/osfmk/vm/piano_vm_budget.h
 +++ b/osfmk/vm/piano_vm_budget.h
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,8 @@
   * DRAM outside the window is adopted (k27 0131), so a budget written this way follows a unit's real size and needs
   * no row per unit. Plain inline C with no kernel header: the host test compiles this file as it stands
   * (UniXNU-piano tooling/k27/test-piano-vm-budget.py). piano-vm-budget=0 keeps the numbers before this patch.
-+ * k27 0146: the compressor pool is the memory managed itself, not a share of it (piano_vm_compressor_pool_default).
++ * k27 0146: the compressor pool is the memory managed itself, not a share of it (piano_vm_compressor_pool_default),
++ * whatever piano-vm-budget: =0 keeps only the idle compressor's fixed budgets.
   */
  #ifndef PIANO_VM_BUDGET_H
  #define PIANO_VM_BUDGET_H
@@ -96,15 +99,27 @@ diff --git a/osfmk/vm/piano_vm_budget.h b/osfmk/vm/piano_vm_budget.h
 diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
-@@ -835,7 +835,7 @@
+@@ -834,18 +834,8 @@
+ #if XNU_TARGET_OS_OSX
  
  	if (vm_compression_limit == 0) {
- 		if (piano_vm_budget) {
+-		if (piano_vm_budget) {
 -			/* piano (k27 0137): the 16g pin (6 GiB) as a share of the memory managed, at least 2 GiB (piano_vm_budget.h). */
-+			/* piano (k27 0146): the memory managed (piano_vm_budget.h); XNU's ladder does not fit the kmem window. */
- 			compressor_pool_size = piano_vm_compressor_pool_default(max_mem);
- 		} else if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
- 			compressor_pool_size = 16ULL * max_mem;
+-			compressor_pool_size = piano_vm_compressor_pool_default(max_mem);
+-		} else if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
+-			compressor_pool_size = 16ULL * max_mem;
+-		} else if (max_mem <= (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
+-			compressor_pool_size = 8ULL * max_mem;
+-		} else if (max_mem <= (32ULL * 1024ULL * 1024ULL * 1024ULL)) {
+-			compressor_pool_size = 4ULL * max_mem;
+-		} else {
+-			compressor_pool_size = 2ULL * max_mem;
+-		}
++		/* piano (k27 0146): the memory managed, whatever piano-vm-budget (piano_vm_budget.h); XNU's ladder does not fit the kmem window. */
++		compressor_pool_size = piano_vm_compressor_pool_default(max_mem);
+ 	}
+ 	/*
+ 	 * Cap the compressor pool size to a max of 192G
 -- 
 2.54.0 (Apple Git-157)
 
