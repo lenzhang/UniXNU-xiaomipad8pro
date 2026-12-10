@@ -5,7 +5,8 @@
 # options variants, built from the pinned sources and the tracked patch series (docs/ci.md "Phase 3 standalone kernel
 # build"). Inputs as for build-kernel.py: K27_BUILD_ROOT, K273_KC, K27_REFERENCE_KERNEL and K27_REFERENCE_KERNEL_SHA256,
 # LD_CLASSIC and LD_CLASSIC_SHA256, K27_KDK_HEADERS and K27_KDK_HEADERS_SHA256; optional K27_BASELINE_DIR,
-# K27_SOURCE_REPO, K27_PLATFORM_SOURCE_ROOT, K27_FAKEROOT (+ SHA-256), K27_BUILD_WERROR=1, JOBS, DEVELOPER_DIR.
+# K27_SOURCE_REPO, K27_PLATFORM_SOURCE_ROOT, K27_FAKEROOT (+ SHA-256), K27_BUILD_WERROR=1,
+# K27_BUILD_WARNING_FLAGS (additional compiler warning flags), JOBS, DEVELOPER_DIR.
 #
 #   daily-kernel.sh                 build; prints the kernel path (kernel.build-record.json beside it has the SHA-256)
 #   daily-kernel.sh --dry-run       print the ordered patch plan and the build root

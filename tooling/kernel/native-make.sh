@@ -26,6 +26,7 @@ archives=
 if [ "$mode" = link ]; then archives="$dt $cpu"; fi
 owner="-DXNU_NATIVE_RAM_BLOCK=1 -DXNU_OWNER_DATA_MOUNT=1 -DXNU_OWNER_CACHE_MOUNT=1 -DXNU_OWNER_UNION_SYSTEMOS=1 -DXNU_OWNER_BOOT_MANIFEST=1 -DXNU_OWNER_CACHE_STARTUP=1"
 warnings="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
+warnings+=" ${K27_BUILD_WARNING_FLAGS:-}"
 cflags="$warnings -DXNU_VM_GUEST=0 -DXNU_NATIVE_CS_HASH_CACHE=1 $owner -DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1 -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=0 -DXNU_NATIVE_TRUST_CACHE=1"
 # The link address (k27 0142: the bottom of the kernel window) is tooling/kc/kc_layout.py's LINK_BASE; the layout's
 # -segaddr list is absolute and planned at the same base.

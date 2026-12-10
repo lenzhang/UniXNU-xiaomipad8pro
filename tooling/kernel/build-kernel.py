@@ -88,6 +88,8 @@ def toolchain():
             'clang_sha256': inputs.sha256(compiler)}
     if env['K27_BUILD_WERROR'] == '1':
         info['build_werror'] = True
+    if warning_flags := env.get('K27_BUILD_WARNING_FLAGS'):
+        info['extra_warning_flags'] = warning_flags
     return env, info
 
 
