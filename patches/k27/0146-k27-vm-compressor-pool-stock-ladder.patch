@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: UniXNU-piano <noreply@unixnu-piano.invalid>
 Date: Thu, 10 Dec 2026 13:10:00 +0800
-Subject: [PATCH 1/1] k27 0146: the compressor pool takes XNU's own ladder again (no in-kernel pin)
+Subject: [PATCH 1/1] k27 0146: the compressor pool is the memory managed (XNU's own non-OSX cap)
 
 k27 0137 made the compressor pool's in-kernel default a share of the memory the VM manages
 (osfmk/vm/piano_vm_budget.h: max_mem * 6144 / 13308, at least 2 GiB). That share only generalised
@@ -11,64 +11,52 @@ segments hold 10.0 GiB of ratio-1 copies, the climb carried about 14.8 GiB of in
 (242,435 segments), the compressor refused at 9.26 GiB stored and jetsam took 546 processes,
 WindowServer among them, with 2.56 GiB free (REA-e3-swap-pool-size, round 3).
 
-This patch takes the override out of vm_compressor_set_size(): osfmk/vm/vm_compressor.c is stock
-again, and without a boot argument the pool is XNU's ladder (16x of max_mem up to 4 GiB, 8x to
-8 GiB, 4x to 32 GiB, 2x above, at most 192 GiB). vm_compression_limit=N (pages) still pins the
-pool to N * 4096 bytes, whatever piano-vm-budget: that is the A/B control on one image.
-osfmk/vm/piano_vm_budget.h keeps the idle compressor's two budgets (k27 0124's target and cap,
-3200 and 1024 MiB as shares of max_mem); the pool function and its two constants go: nothing else
-read them.
+This patch makes the pool the memory managed itself when no boot argument pins it, by the one
+pool rule of piano_vm_budget.h: piano_vm_compressor_pool_default(max_mem) returns max_mem. It is
+the pool vm_compressor_set_size() gives a kernel that is not for OSX, and it cannot run short
+before memory itself does: at the 4 KiB page a segment is 65536 + 4096 = 69,632 bytes of kernel
+map for the copies of 16 pages, so the pool holds every page of the unit but one in seventeen:
 
-At the 4 KiB page a segment is 65536 + 4096 = 69,632 bytes and the multiplier is 2:
+  pad1, 14,872,989,696 B managed   14,872,989,696 B   213,594 segments   3,417,504 of 3,631,101 pages
+  pad2, 24,741,318,656 B managed   24,741,318,656 B   355,315 segments   5,685,040 of 6,040,361 pages
 
-  pad1, 14,872,989,696 B managed   4x = 59,491,958,784 B     854,376 segments
-  pad2, 24,741,318,656 B managed   4x = 98,965,274,624 B   1,421,261 segments
-  both, vm_compression_limit=1572864 = 6,442,450,944 B       92,521 segments
-  pad1, pad2 under k27 0137     6,866,520,039 / 11,422,502,391 B   98,611 / 164,040 segments
+The E3 climb's 242,435 segments fit in pad2's pool (nearing limit 348,208). The pages limit is
+the segments' 16 pages times the multiplier 2 (6,835,008 and 11,370,080) and no longer bumps to
+max_mem / 4096. vm_compression_limit=N (pages) still pins the pool to N * 4096 bytes, whatever
+piano-vm-budget: the A/B control on one image. piano-vm-budget=0 keeps XNU's own ladder. The
+share's two constants go out of the header: nothing else read them.
 
-Both limits are inside the 22-bit s_cseg of c_slot_mapping (4,194,303): the overflow branch is not
-reachable below the 192 GiB cap (2,960,685 segments). The pool costs no physical page until a
-segment is used.
-
-It does cost kernel map VA, and this kernel's map has none to spare. The submap is one kmem claim
-at init (compressor_size: the c_segments array, c_buffers at 69,632 bytes a segment, and one
-segment): 55.4 GiB on pad1 (60.4 GiB with the stock freezer reserve of 5 GiB of configured swap)
-and 92.2 GiB on pad2. After k27 0142 the kernel map's kmem window is at most 47.99 GiB (the low
-globals + 8 MiB to VREGION1), and the zones (12 GiB) and kmem_io (1 GiB) are claimed from it too.
-A kernel with this patch stops in kmem_range_init ("failing for claim ...") on every unit of this
-line: the smallest window of the 8/12/16/24 GB table (5116 MiB managed, 8x) already claims 40.0
-GiB for the compressor. XNU's 192 GiB cap goes with the 832 GiB kernel map of ARM_LARGE_MEMORY
-(osfmk/mach/arm/vm_param.h); this kernel has the 112 GiB one (VM_MIN_KERNEL_ADDRESS -128 GiB,
-VM_MAX_KERNEL_ADDRESS top - 16 GiB).
-
-So the patch is the decision as it stands and not a kernel to boot from yet. The host test says
-so: tooling/k27/test-piano-vm-budget.py test_the_pool_reservation_fits_the_kernel_map fails on
-every row of the table, and tooling/k27/kmem-window-check.c with this ladder wraps every row (it
-still models k27 0137's pool). Until the pool is bounded or the kernel map grows, a kernel on this
-series boots only with vm_compression_limit, which the profiles of this line dropped (IMPL-WP8).
+The pool is one kmem claim at init (compressor_size: the c_segments array, c_buffers at 69,632
+bytes a segment, and one segment), and this one fits the kernel map: 13.85 GiB on pad1 (18.85
+GiB with the stock freezer reserve of 5 GiB of configured swap) and 23.04 GiB on pad2, against
+the window of at most 47.99 GiB after k27 0142, with the zones (12 GiB) and kmem_io (1 GiB)
+claimed from it too: 16.14 GiB are left on pad1 and 11.94 GiB on pad2 (k27 0137's pool left
+23.59 and 24.35). XNU's own OSX ladder (16x of max_mem up to 4 GiB, 8x to 8 GiB, 4x to 32 GiB, 2x
+above, at most 192 GiB) claims 60.4 GiB on pad1 and 92.2 GiB on pad2 and would stop the kernel in
+kmem_range_init on every unit of the 8/12/16/24 GB table: its cap goes with the 832 GiB kernel
+map of ARM_LARGE_MEMORY (osfmk/mach/arm/vm_param.h), and this kernel has the 112 GiB one.
 
 Host test: tooling/k27/test-piano-vm-budget.py (the fixture, and --xnu on a read-only source
-through k27 0136 or on one that already carries the pool patches). Written on the series through
-k27 0144; 0145 was not in the tree when this was made. Not run on a tablet: it cannot boot there
-as it is.
+through k27 0136 or on one that already carries this patch);
+test_the_pool_reservation_fits_the_kernel_map passes on every unit. Written on the series through
+k27 0144; 0145 was not in the tree when this was made. Not run on a tablet.
 ---
- osfmk/vm/piano_vm_budget.h | 18 +++---------------
- osfmk/vm/vm_compressor.c   |  7 +------
- 2 files changed, 4 insertions(+), 21 deletions(-)
+ osfmk/vm/piano_vm_budget.h | 17 +++++++----------
+ osfmk/vm/vm_compressor.c   |  2 +-
+ 2 files changed, 8 insertions(+), 11 deletions(-)
 
 diff --git a/osfmk/vm/piano_vm_budget.h b/osfmk/vm/piano_vm_budget.h
 --- a/osfmk/vm/piano_vm_budget.h
 +++ b/osfmk/vm/piano_vm_budget.h
-@@ -4,6 +4,8 @@
+@@ -4,6 +4,7 @@
   * DRAM outside the window is adopted (k27 0131), so a budget written this way follows a unit's real size and needs
   * no row per unit. Plain inline C with no kernel header: the host test compiles this file as it stands
   * (UniXNU-piano tooling/k27/test-piano-vm-budget.py). piano-vm-budget=0 keeps the numbers before this patch.
-+ * The compressor pool was a third budget here until k27 0146: it is XNU's own ladder again (vm_compressor.c), so
-+ * only the idle compressor's two budgets remain.
++ * k27 0146: the compressor pool is the memory managed itself, not a share of it (piano_vm_compressor_pool_default).
   */
  #ifndef PIANO_VM_BUDGET_H
  #define PIANO_VM_BUDGET_H
-@@ -17,15 +19,11 @@
+@@ -17,15 +18,11 @@
  #define PIANO_VM_BUDGET_IDLE_COMPRESS_TARGET_MIB 3200ull
  #define PIANO_VM_BUDGET_IDLE_COMPRESS_CAP_MIB 1024ull
  
@@ -85,45 +73,38 @@ diff --git a/osfmk/vm/piano_vm_budget.h b/osfmk/vm/piano_vm_budget.h
  	return max_mem * mib_at_reference / PIANO_VM_BUDGET_REFERENCE_MIB;
  }
  
-@@ -42,14 +40,4 @@
+@@ -42,14 +39,14 @@
  	return piano_vm_budget_bytes(max_mem, PIANO_VM_BUDGET_IDLE_COMPRESS_CAP_MIB) >> page_shift;
  }
  
 -/* The compressor pool when no boot argument pins it: the reference unit's pool as a share of the memory managed,
 - * and never less than 2 GiB. */
--static inline uint64_t
--piano_vm_compressor_pool_default(uint64_t max_mem)
--{
++/* The compressor pool when no boot argument pins it: the memory managed (k27 0146), the pool XNU gives a kernel that
++ * is not for OSX. A segment is 69,632 bytes of kernel map for the copies of 16 pages of 4 KiB, so the pool holds every
++ * page but one in seventeen as ratio-1 copies: it cannot run short before memory itself does. And its claim fits the
++ * kernel map, where XNU's OSX ladder (4x of the memory managed on these units) does not. */
+ static inline uint64_t
+ piano_vm_compressor_pool_default(uint64_t max_mem)
+ {
 -	const uint64_t scaled = piano_vm_budget_bytes(max_mem, PIANO_VM_BUDGET_COMPRESSOR_POOL_MIB);
 -
 -	return scaled > PIANO_VM_BUDGET_COMPRESSOR_POOL_MIN_BYTES ? scaled : PIANO_VM_BUDGET_COMPRESSOR_POOL_MIN_BYTES;
--}
--
++	return max_mem;
+ }
+ 
  #endif /* PIANO_VM_BUDGET_H */
 diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
 --- a/osfmk/vm/vm_compressor.c
 +++ b/osfmk/vm/vm_compressor.c
-@@ -61,8 +61,6 @@
- #include <vm/vm_log.h>
- #include <pexpert/pexpert.h>
- #include <pexpert/device_tree.h>
--#include <vm/piano_vm_budget.h>
--extern bool piano_vm_budget;       /* k27 0137: vm_pageout.c, piano-vm-budget */
- 
- #if defined(__x86_64__)
- #include <i386/misc_protos.h>
-@@ -834,10 +832,7 @@
- #if XNU_TARGET_OS_OSX
+@@ -835,7 +835,7 @@
  
  	if (vm_compression_limit == 0) {
--		if (piano_vm_budget) {
+ 		if (piano_vm_budget) {
 -			/* piano (k27 0137): the 16g pin (6 GiB) as a share of the memory managed, at least 2 GiB (piano_vm_budget.h). */
--			compressor_pool_size = piano_vm_compressor_pool_default(max_mem);
--		} else if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
-+		if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
++			/* piano (k27 0146): the memory managed (piano_vm_budget.h); XNU's ladder does not fit the kmem window. */
+ 			compressor_pool_size = piano_vm_compressor_pool_default(max_mem);
+ 		} else if (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
  			compressor_pool_size = 16ULL * max_mem;
- 		} else if (max_mem <= (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
- 			compressor_pool_size = 8ULL * max_mem;
 -- 
 2.54.0 (Apple Git-157)
 
