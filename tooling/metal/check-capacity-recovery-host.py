@@ -24,7 +24,8 @@ def run(command, **kwargs):
 
 
 def function(source, name):
-    match = re.search(r'(?m)^(?:static )?(?:VkResult|bool|void)\n' + re.escape(name) + r'\(', source)
+    match = re.search(r'(?m)^(?:static )?(?:VkResult|bool|void|kern_return_t|darwin_cache_put_result)\n'
+                      + re.escape(name) + r'\(', source)
     if not match:
         raise SystemExit(f'missing actual function: {name}')
     end = source.index('\n}\n', match.end()) + 3
@@ -52,6 +53,8 @@ def main():
     generated = 'static uint64_t darwin_retry_failed_ns;\n'
     if '\ndw_connection_failed(' in backend:
         generated += '#define TEST_NATIVE_TRANSPORT_FAILURES\n' + function(backend, 'dw_connection_failed') + '\n'
+    if '\ndarwin_map_bo(' in backend:
+        generated += function(backend, 'darwin_map_bo') + '\n'
     for name in ['tu_darwin_capacity_retry', 'tu_darwin_capacity_result', 'tu_darwin_capacity_done', 'darwin_map_failure',
                  'darwin_bo_init', 'darwin_bo_init_host']:
         generated += function(backend, name) + '\n'
@@ -60,11 +63,37 @@ def main():
     (output / 'capacity_backend.inc').write_text(generated)
     executable = output / 'capacity_recovery_host'
     test = ROOT / 'tooling/metal/turnip-a830/capacity_recovery_host.cpp'
+    executables = [executable]
     flags = ['-DTEST_NATIVE_PURGEABLE'] if '\ntu_darwin_purgeable_available(' in backend else []
+    async_cache = '\ndarwin_cache_evict_unlocked(' in backend
+    if async_cache:
+        flags.append('-DTEST_NATIVE_ASYNC_CACHE')
     run(['xcrun', 'clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', *flags,
          '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
          '-Wno-c99-designator', '-I', str(output), str(test), '-o', str(executable)])
-    print(run([str(executable)]), end='')
+    if async_cache:
+        declarations = [
+            re.search(r'(?m)^struct ' + name + r' \{[\s\S]*?^\};', backend)[0]
+            for name in ('darwin_retired_bo', 'darwin_cached_bo', 'darwin_bo_cache_stats')
+        ]
+        result = re.search(r'(?m)^enum class darwin_cache_put_result \{[^}]*\};', backend)
+        if result:
+            declarations.append(result[0])
+        (output / 'cache_declarations.inc').write_text('\n'.join(declarations) + '\n')
+        names = ['darwin_cache_evict', 'darwin_cache_evict_unlocked', 'darwin_cache_put',
+                 'darwin_cache_get', 'darwin_reap_locked']
+        (output / 'cache_backend.inc').write_text('\n'.join(function(backend, name) for name in names))
+        executable = output / 'cache_retirement_host'
+        executables.append(executable)
+        test = test.with_name('cache_retirement_host.cpp')
+        run(['xcrun', 'clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+             '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+             '-I', str(output), str(test), '-o', str(executable)])
+    failed = False
+    for executable in executables:
+        result = subprocess.run([str(executable)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        print(result.stdout, end='')
+        failed |= result.returncode != 0
     if args.syntax:
         build = args.mesa.parent / 'build'
         commands = json.loads((build / 'compile_commands.json').read_text())
@@ -89,7 +118,8 @@ def main():
                             '-include', str(source / 'tu_knl.h')]
             run(command, cwd=entry['directory'])
             print(f'PASS full translation unit: {name}')
+    return failed
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

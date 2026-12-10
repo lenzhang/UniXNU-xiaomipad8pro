@@ -19,7 +19,7 @@ using VkResult = int;
 using kern_return_t = int;
 using VkMemoryPropertyFlags = unsigned;
 constexpr int VK_SUCCESS=0, VK_ERROR_OUT_OF_DEVICE_MEMORY=-2, VK_ERROR_DEVICE_LOST=-4,
-              VK_ERROR_INVALID_EXTERNAL_HANDLE=-1000072003,VK_ERROR_OUT_OF_HOST_MEMORY=-1;
+              VK_ERROR_INVALID_EXTERNAL_HANDLE=-1000072003,VK_ERROR_OUT_OF_HOST_MEMORY=-1,VK_ERROR_UNKNOWN=-13;
 constexpr int KERN_SUCCESS=0, kIOReturnNoMemory=4, kIOReturnNoResources=5;
 enum {kIOReturnBadArgument=1, kIOReturnNotReady=6, kIOReturnIOError=7, kIOReturnNotResponding=9, kIOReturnNoDevice=10};
 enum tu_bo_alloc_flags {TU_BO_ALLOC_NO_FLAGS=0, TU_BO_ALLOC_ALLOW_DUMP=1<<0,
@@ -63,7 +63,7 @@ struct darwin_retire_state {
    tu_device *dev=nullptr;
    VkResult failure=VK_SUCCESS;
    struct {uint64_t used=0;} va;
-   struct {uint64_t retries=0,retry_wins=0;} cache_stats;
+   struct {uint64_t retries=0,retry_wins=0,evictions=0;} cache_stats;
    struct {uint64_t allocs=0,reserve_hits=0,cache_mapped=0,cache_unmapped=0,fresh=0;} cs_stats;
 };
 static struct {bool virtgpu=false;struct {unsigned flags=NativeAdrenoParamsHostImport;} params;} dw;
@@ -86,7 +86,12 @@ static bool darwin_past_bo_limit(tu_device *,uint64_t,const char *){return false
 #ifdef TEST_NATIVE_PURGEABLE
 static bool purgeable_capable=false;
 static bool tu_darwin_purgeable_available(){return purgeable_capable && !dw.virtgpu;}
+#ifdef TEST_NATIVE_ASYNC_CACHE
+static bool darwin_cache_get(tu_device *,darwin_retire_state *,uint64_t,bool,bool,bool,darwin_cached_bo *){return false;}
+constexpr VkMemoryPropertyFlags VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT=2;
+#else
 static bool darwin_cache_get(tu_device *,darwin_retire_state *,uint64_t,bool,bool,darwin_cached_bo *){return false;}
+#endif
 #else
 static bool darwin_cache_get(darwin_retire_state *,uint64_t,bool,bool,darwin_cached_bo *){return false;}
 #endif
@@ -109,6 +114,7 @@ static uint32_t darwin_memory_pressure=0;
 static std::map<uint64_t,uint64_t> native;
 static std::map<uint64_t,tu_bo> bos;
 static std::vector<std::string> stages;
+static std::vector<std::pair<uint64_t,uint64_t>> mapRequests;
 static uint64_t os_time_get_nano(){return nowNs;}
 static void assertUnlocked(darwin_retire_state *r) {
    assert(pthread_mutex_trylock(&r->lock)==0);
@@ -136,6 +142,10 @@ static VkResult darwin_allocate_iova(tu_device *,uint64_t size,uint64_t,tu_bo_al
 static void darwin_free_iova(tu_device *,uint64_t,uint64_t size){assert(vaUsed>=size);vaUsed-=size;}
 static kern_return_t dw_call(unsigned method,const void *in,size_t,void *out,size_t){
    ++nativeCalls[method];
+   if(method==NativeAdrenoMethodBoMap) {
+      const auto &request=*static_cast<const NativeAdrenoAbiBoMap *>(in);
+      mapRequests.emplace_back(request.handle,request.iova);
+   }
    if(method==NativeAdrenoMethodBoFree && cleanupFails)return 7;
    if(failures[method]){--failures[method];return injectedError;}
    if(method==NativeAdrenoMethodBoAlloc || method==NativeAdrenoMethodBoImport){
@@ -183,6 +193,7 @@ static void reset(){
    retire.failure=VK_SUCCESS;retire.cache_stats={};physical.heap={0,4096};
    nowNs+=2000000000ull;waitUs=0;notifyCount=reapCount=flushCount=0;
    vaFailures=0;std::memset(failures,0,sizeof failures);std::memset(nativeCalls,0,sizeof nativeCalls);
+   mapRequests.clear();
    injectedError=kIOReturnNoMemory;
    cleanupFails=retireFails=freeHeapOnReclaim=false;idleBytes=4096;liveBytes=8192;pendingBytes=16384;stages.clear();
 }
@@ -265,13 +276,23 @@ int main(){
       }
    }
    std::puts("PASS transport loss propagates after allocation/import/map rollback without capacity retry");
-   reset();failures[NativeAdrenoMethodBoMap]=1;injectedError=kIOReturnNotReady;
-   assert(make(false,&bo)==VK_SUCCESS && bo!=nullptr && waitUs>0);
-   tu_bo_finish(&device,bo);bo=nullptr;
-   assert(native.empty() && vaUsed==0);
-   reset();failures[NativeAdrenoMethodBoMap]=10;injectedError=kIOReturnNotReady;
-   assert(make(false,&bo)==VK_ERROR_OUT_OF_DEVICE_MEMORY && native.empty() && vaUsed==0);
-   std::puts("PASS transient NotReady on BoMap retries and recovers; persistent NotReady rolls back without losing the device");
+   for(bool imported:{false,true}) {
+      const unsigned allocation=imported?NativeAdrenoMethodBoImport:NativeAdrenoMethodBoAlloc;
+      reset();failures[NativeAdrenoMethodBoMap]=1;injectedError=kIOReturnNotReady;
+      assert(make(imported,&bo)==VK_SUCCESS && bo!=nullptr && waitUs==4000);
+      assert(notifyCount==0 && flushCount==0 && stages.empty());
+      assert(nativeCalls[allocation]==1 && nativeCalls[NativeAdrenoMethodBoFree]==0);
+      assert(mapRequests.size()==2 && mapRequests[0]==mapRequests[1]);
+      tu_bo_finish(&device,bo);bo=nullptr;
+      assert(native.empty() && vaUsed==0);
+      reset();failures[NativeAdrenoMethodBoMap]=10;injectedError=kIOReturnNotReady;
+      assert(make(imported,&bo)==VK_ERROR_UNKNOWN && native.empty() && vaUsed==0);
+      assert(waitUs==124000 && notifyCount==0 && flushCount==0 && stages.empty());
+      assert(nativeCalls[allocation]==1 && nativeCalls[NativeAdrenoMethodBoFree]==1 && mapRequests.size()==6);
+      for(const auto &request:mapRequests)assert(request==mapRequests.front());
+      std::printf("PASS %s BoMap readiness retries the same reservation without pressure; terminal failure rolls back once\n",
+                  imported?"host-import":"own BO");
+   }
 #endif
    reset();physical.heap={4096,4096};vaUsed=4096;tu_device_memory lazy;
    assert(tu_allocate_lazy_memory(&device,&lazy)==VK_ERROR_OUT_OF_DEVICE_MEMORY);

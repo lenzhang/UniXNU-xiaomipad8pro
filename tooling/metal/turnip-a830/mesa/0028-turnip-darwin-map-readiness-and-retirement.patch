@@ -1,0 +1,189 @@
+SPDX-License-Identifier: MIT
+
+turnip: separate native VM readiness from pressure and defer busy BO retirement
+
+Retry a native BoMap on the same unpublished handle and IOVA. Only
+allocation and mapping capacity errors use the pressure path. Preserve
+the pending retired BO when the kernel refuses a purge, and track stale
+cache entries independently of the stamp advanced by async eviction.
+
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -111,6 +111,7 @@
+    bool read_only;
+    uint64_t cached_ns;   /* os_time_get_nano() when it was cached (0009) */
+    bool evicting = false;   /* unlocked native release owns this reserved slot */
++   bool discard = false;    /* stale backing must never be offered by cache lookup */
+ };
+ struct darwin_bo_cache_stats {
+    uint64_t lookups, hits, inserts, evictions, flushes, bytes_peak;
+@@ -911,35 +912,40 @@
+    return budget;
+ }
+
+-/* Called under retire->lock with a BO whose fence completed. True: the cache took it whole. */
+-static bool
++enum class darwin_cache_put_result { Skipped, Cached, Deferred };
++
++/* Called under retire->lock with a BO whose fence completed. */
++static darwin_cache_put_result
+ darwin_cache_put(struct tu_device *dev, struct darwin_retire_state *retire, struct darwin_retired_bo *bo)
+ {
+    if (retire->cache_flushing)
+-      return false;   /* a pressure flush must not leave BOs cached by another thread during its unlocked evictions */
++      return darwin_cache_put_result::Skipped;   /* a pressure flush must not leave BOs cached by another thread during its unlocked evictions */
+    if (retire->cache_count == retire->cache_capacity) {
+       const unsigned capacity = retire->cache_capacity ? retire->cache_capacity * 2 : 64;
+       struct darwin_cached_bo *cache = (struct darwin_cached_bo *)realloc(retire->cache, capacity * sizeof(*cache));
+       if (!cache)
+-         return false;   /* the BO is released instead */
++         return darwin_cache_put_result::Skipped;   /* the BO is released instead */
+       retire->cache = cache;
+       retire->cache_capacity = capacity;
+    }
+    /* A BO larger than its budget is released instead: cached, it stayed as the one just put however far past the budget it held
+     * the cache (DroidVM: a client's 16 MiB budget kept a freed 32 MiB block of the wallpaper's for good). */
+    if (bo->size > (darwin_small(bo->size) ? darwin_cache_small_budget() : darwin_cache_budget()))
+-      return false;
++      return darwin_cache_put_result::Skipped;
+    if (tu_darwin_purgeable_available()) {
+       VkResult dropped = darwin_drop_cpu_lease(dev, bo->handle, &bo->mapping, &bo->token);
+       if (dropped != VK_SUCCESS) {
+          if (retire->failure == VK_SUCCESS)
+             retire->failure = dropped;
+-         return false;
++         return darwin_cache_put_result::Skipped;
+       }
+       uint32_t previous;
+-      // A busy connection defers or frees the BO through the regular retirement path.
+-      if (darwin_bo_purgeable(bo->handle, NativeAdrenoPurgeableVolatile, &previous) != KERN_SUCCESS)
+-         return false;
++      const kern_return_t kr = darwin_bo_purgeable(bo->handle, NativeAdrenoPurgeableVolatile, &previous);
++      // Busy can mean a newer job on the connection still reaches this BO.
++      if (kr == kIOReturnBusy || kr == kIOReturnNotReady)
++         return darwin_cache_put_result::Deferred;
++      if (kr != KERN_SUCCESS)
++         return darwin_cache_put_result::Skipped;
+    }
+    retire->cache[retire->cache_count++] = {bo->handle, bo->iova, bo->size, ++retire->cache_stamp, bo->mapping, bo->token,
+                                            bo->read_only, os_time_get_nano()};
+@@ -965,7 +971,7 @@
+       if (small)
+          ++retire->cache_stats.small_evictions;
+    }
+-   return true;
++   return darwin_cache_put_result::Cached;
+ }
+
+ /* 0014: the reserve's byte budget: TU_DARWIN_CS_RESERVE_MB, else 32 MiB in the render server and none elsewhere (each process's
+@@ -1119,8 +1125,8 @@
+    int best = -1;
+    for (unsigned i = 0; i < retire->cache_count; ++i) {
+       const struct darwin_cached_bo *e = &retire->cache[i];
+-      /* The class asked for, or a BO up to a quarter larger (the smallest such, then the most recent). A zero stamp is stale. */
+-      if (e->evicting || !e->stamp || e->size < size || e->size - size > size / 4 || e->read_only != read_only ||
++      /* The class asked for, or a BO up to a quarter larger (the smallest such, then the most recent). */
++      if (e->evicting || e->discard || e->size < size || e->size - size > size / 4 || e->read_only != read_only ||
+           (need_mapping && !e->mapping))
+          continue;
+       if (best >= 0) {
+@@ -1134,9 +1140,12 @@
+    }
+    if (best >= 0 && tu_darwin_purgeable_available()) {
+       uint32_t previous;
+-      if (darwin_bo_purgeable(retire->cache[best].handle, NativeAdrenoPurgeableNonVolatile, &previous) != KERN_SUCCESS ||
+-          previous == NativeAdrenoPurgeableEmpty) {
+-         retire->cache[best].stamp = 0; // Do not offer this entry again if BoFree defers.
++      const kern_return_t kr = darwin_bo_purgeable(retire->cache[best].handle, NativeAdrenoPurgeableNonVolatile, &previous);
++      if (kr == kIOReturnBusy || kr == kIOReturnNotReady)
++         return false;
++      if (kr != KERN_SUCCESS || previous == NativeAdrenoPurgeableEmpty) {
++         // Async eviction can advance the stamp when it defers a free.
++         retire->cache[best].discard = true;
+          darwin_cache_evict(dev, retire, best);
+          return false;
+       }
+@@ -1381,16 +1390,20 @@
+             }
+          }
+       }
+-      if (ready && !(bo->cacheable && (darwin_cs_put(dev, retire, bo) || darwin_cache_put(dev, retire, bo)))) {
++      if (ready) {
++         auto cached = darwin_cache_put_result::Skipped;
++         if (bo->cacheable)
++            cached = darwin_cs_put(dev, retire, bo) ? darwin_cache_put_result::Cached : darwin_cache_put(dev, retire, bo);
+          if (retire->failure != VK_SUCCESS)
+             return retire->failure;
+-         VkResult released = darwin_release_native(dev, bo->handle, bo->iova, bo->size, &bo->mapping, &bo->token);
+-         if (released == VK_NOT_READY)
+-            ready = false;   /* the kernel still holds it: try again at the next sweep */
+-         else if (released != VK_SUCCESS) {
+-            if (retire->failure == VK_SUCCESS)
+-               retire->failure = released;
+-            return retire->failure;
++         if (cached == darwin_cache_put_result::Deferred) {
++            ready = false;
++         } else if (cached == darwin_cache_put_result::Skipped) {
++            const VkResult released = darwin_release_native(dev, bo->handle, bo->iova, bo->size, &bo->mapping, &bo->token);
++            if (released == VK_NOT_READY)
++               ready = false;   /* the kernel still holds it: try again at the next sweep */
++            else if (released != VK_SUCCESS)
++               return retire->failure = released;
+          }
+       }
+       if (ready) {
+@@ -1610,6 +1623,20 @@
+                 n == 1 ? "" : "s");
+ }
+
++/* Native BOs stay unpublished while the VM wakes or exits recovery. Retry
++ * the same handle and VA without dispatching pressure, outside retire->lock. */
++static kern_return_t
++darwin_map_bo(const NativeAdrenoAbiBoMap &map)
++{
++   for (unsigned attempt = 0; ; ++attempt) {
++      NativeAdrenoAbiBoMapReply mapped = {};
++      const kern_return_t kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
++      if (dw.virtgpu || kr != kIOReturnNotReady || attempt == 5)
++         return kr;
++      usleep(4000u << attempt);
++   }
++}
++
+ static VkResult
+ darwin_map_failure(struct tu_device *dev, uint64_t handle, uint64_t iova,
+                    uint64_t size, kern_return_t map_error, bool owns_iova = true)
+@@ -1621,6 +1648,8 @@
+          darwin_free_iova(dev, iova, size);
+       if (dw_connection_failed(map_error))
+          return vk_device_set_lost(&dev->vk, "BoMap failed: 0x%x", map_error);
++      if (!dw.virtgpu && map_error == kIOReturnNotReady)
++         return vk_errorf(dev, VK_ERROR_UNKNOWN, "BoMap: GPU VM still unavailable after readiness retry (0x%x)", map_error);
+       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY, "BoMap failed: 0x%x", map_error);
+    }
+    /* A failed map may have modified tables. Unknown cleanup never authorizes
+@@ -1977,12 +2006,11 @@
+          .writeback = 0,
+          .shareability = 2,
+       };
+-      NativeAdrenoAbiBoMapReply mapped = {};
+-      kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
++      kr = darwin_map_bo(map);
+       if (kr != KERN_SUCCESS) {
+          result = darwin_map_failure(dev, reply.handle, iova, alloc_size, kr, !lazy_vma);
+          if (result != VK_ERROR_DEVICE_LOST &&
+-             (kr == kIOReturnNoMemory || kr == kIOReturnNoResources || kr == kIOReturnNotReady) &&
++             (kr == kIOReturnNoMemory || kr == kIOReturnNoResources || (dw.virtgpu && kr == kIOReturnNotReady)) &&
+              tu_darwin_capacity_retry(dev, "map", alloc_size, retries)) {
+             ++retries;
+             continue;
+@@ -2080,8 +2108,7 @@
+                                "BoImport failed: 0x%x", kr);
+          } else {
+             NativeAdrenoAbiBoMap map = {.handle = reply.handle, .iova = iova, .permissions = 3u, .writeback = 0, .shareability = 2};
+-            NativeAdrenoAbiBoMapReply mapped = {};
+-            kr = dw_call(NativeAdrenoMethodBoMap, &map, sizeof(map), &mapped, sizeof(mapped));
++            kr = darwin_map_bo(map);
+             if (kr == KERN_SUCCESS) {
+                tu_darwin_capacity_done(dev, retries, true);
+                break;
