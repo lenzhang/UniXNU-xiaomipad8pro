@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Test the memory budgets of k27 0137 (shares of the memory the VM manages) and the compressor pool of k27 0146
-(XNU's own ladder again) at 8, 12, 16 and 24 GB.
+(the memory managed itself) at 8, 12, 16 and 24 GB.
 
-The patches' own code runs: the header vm/piano_vm_budget.h as the series leaves it, and the two places that used it
+The patches' own code runs: the header vm/piano_vm_budget.h as the series leaves it, and the two places that use it
 (k27 0124's idle compressor budget in vm_pageout.c and the compressor pool in vm_compressor.c) taken from the patched
 source, applied either to a fixture or, with --xnu, to copies from a read-only XNU source tree: one through k27 0136,
 or one that already carries these patches.
@@ -20,7 +20,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k27/0137-k27-memory-budgets-shares-of-managed-memory.patch'
-POOL_PATCHES = sorted((REPO / 'patches/k27').glob('0146-k27-*.patch'))    # the pool back to XNU's own ladder
+POOL_PATCHES = sorted((REPO / 'patches/k27').glob('0146-k27-*.patch'))    # the pool is the memory managed
 HEADER = Path('osfmk/vm/piano_vm_budget.h')
 PAGEOUT = Path('osfmk/vm/vm_pageout.c')
 COMPRESSOR = Path('osfmk/vm/vm_compressor.c')
@@ -40,7 +40,7 @@ PIN_PAGES = 1572864               # the 16g line's vm_compression_limit: 6 GiB i
 
 
 def ladder(max_mem):
-    """XNU's own compressor pool (vm_compressor_set_size, XNU_TARGET_OS_OSX) when no boot argument pins it."""
+    """XNU's own compressor pool (vm_compressor_set_size, XNU_TARGET_OS_OSX): here only under piano-vm-budget=0."""
     if max_mem <= 4 * GiB:
         return 16 * max_mem
     if max_mem <= 8 * GiB:
@@ -54,6 +54,7 @@ def ladder(max_mem):
 # (vm_compressor.c: KMEM_RANGE_REGISTER_DYNAMIC(compressor)). kmem_range_init panics for a claim the window cannot hold.
 C_SEG_BUFSIZE = 65536                       # C_SEG_BUFSIZE_DEFAULT on arm64 OSX (sysctl vm.compressor_segment_buffer_size)
 C_SEG_ALLOC = C_SEG_BUFSIZE + PAGE          # c_seg_allocsize (sysctl vm.compressor_segment_alloc_size: 69632)
+C_SEGU = 8                                  # sizeof(union c_segu), an element of c_segments: a pointer or an index
 S_CSEG_BITS = 22                            # c_slot_mapping.s_cseg: CONFIG_TRACK_UNMODIFIED_ANON_PAGES is not built in
 E3_CLIMB_PAGES = 3878950                    # about 14.8 GiB of incompressible anon at the E3 climb (REA-e3-swap-pool-size)
 
@@ -68,10 +69,21 @@ ZONES_VA = 12 << 30                                   # osfmk/kern/zalloc.c: ZON
 KMEM_IO = 1 << 30                                     # osfmk/vm/vm_kern.c: kmem_add_extra_claims()
 
 
-# The two pads as they boot today (REA-e3-swap-pool-size): max_mem in bytes, and k27 0137's c_segments_limit there.
+# The two pads as they boot today (REA-e3-swap-pool-size): max_mem in bytes, k27 0137's c_segments_limit there and
+# k27 0146's. pad1 gets the stock freezer reserve too (vm_swap_get_max_configured_space / 69,632: 5 GiB of configured
+# swap, +77,101 segments), pad2 none.
 PAD1_MAX_MEM = 3631101 * PAGE             # the live vm.compressor_segment_pages_compressed_limit: max_mem / 4096
 PAD2_MAX_MEM = 24741318656                # hw.memsize of the 24 GB unit
-PADS = (('pad1', PAD1_MAX_MEM, 98611), ('pad2', PAD2_MAX_MEM, 164040))
+PADS = (('pad1', PAD1_MAX_MEM, 98611, 213594), ('pad2', PAD2_MAX_MEM, 164040, 355315))
+FREEZER_RESERVE = {'pad1': 77101}
+PAD_HEADROOM = {'pad1': 16.14, 'pad2': 11.94}
+
+# c_segments_limit of the 8/12/16/24 GB table under k27 0146, and what is left of the kernel map's window once the
+# pool's claim, the zones (12 GiB) and kmem_io (1 GiB) are taken from it (GiB): patches/k27/README.md, the row of 0146.
+SEGMENTS = {5116: 77040, 6664: 100352, 7264: 109387, 9212: 138721, 10760: 162032, 11360: 171068, 13308: 200402,
+            14856: 223713, 15456: 232749, 23048: 347075, 23648: 356111}
+HEADROOM = {5116: 29.99, 6664: 28.48, 7264: 27.89, 9212: 25.99, 10760: 24.48, 11360: 23.89, 13308: 21.99,
+            14856: 20.48, 15456: 19.89, 23048: 12.48, 23648: 11.89}
 
 
 def round_page(size):
@@ -84,9 +96,9 @@ def segments(pool):
 
 
 def claim(pool, reserve=0):
-    """compressor_size, the kmem claim of a pool: the c_segments array (16 bytes a segment), c_buffers, one segment."""
+    """compressor_size, the kmem claim of a pool: the c_segments array, c_buffers, one segment."""
     count = segments(pool) + reserve
-    return round_page(16 * count) + round_page(C_SEG_ALLOC * count) + C_SEG_BUFSIZE
+    return round_page(C_SEGU * count) + round_page(C_SEG_ALLOC * count) + C_SEG_BUFSIZE
 
 
 HARNESS = r'''
@@ -246,8 +258,9 @@ def budgeted(pageout):
     return macros + helpers + budget
 
 
-# How the pool's block opens when no patch overrides XNU's ladder (k27 0146); k27 0137 opened it with `if (piano_vm_budget) {`.
-LADDER_HEAD = '\tif (vm_compression_limit == 0) {\n\t\tif (max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {\n'
+# How the pool's block opens: k27 0137's call site under the switch, which k27 0146 keeps (the header's one pool rule),
+# and XNU's own ladder under `} else if`.
+POOL_HEAD = '\tif (vm_compression_limit == 0) {\n\t\tif (piano_vm_budget) {\n'
 
 
 def pool(compressor):
@@ -297,7 +310,7 @@ class BudgetTests(unittest.TestCase):
         max_mem = REFERENCE_MIB * MIB
         target, cap, pool_size, _ = run(self.executable, max_mem)
         self.assertEqual((target, cap), (TARGET_MIB * MIB >> 12, CAP_MIB * MIB >> 12))
-        self.assertEqual(pool_size, ladder(max_mem))           # and the pool is XNU's there as everywhere (k27 0146)
+        self.assertEqual(pool_size, max_mem)                   # and the pool is the memory managed there as everywhere (k27 0146)
         self.assertEqual(run(self.executable, max_mem, budget=0)[:2], (target, cap))
 
     def test_every_unit_follows_its_managed_memory(self):
@@ -308,26 +321,29 @@ class BudgetTests(unittest.TestCase):
                     target, cap, pool_size, _ = run(self.executable, max_mem)
                     self.assertEqual(target, max_mem * TARGET_MIB // (REFERENCE_MIB * 4096))
                     self.assertEqual(cap, max_mem * CAP_MIB // (REFERENCE_MIB * 4096))
-                    self.assertEqual(pool_size, ladder(max_mem))
+                    self.assertEqual(pool_size, max_mem)
 
-    def test_the_pool_is_xnus_ladder_on_the_8_12_16_and_24_gb_table(self):
-        """patches/k27/README.md's table: above 8 GiB of managed memory the stock ladder gives 4x of it; the switch is mute."""
+    def test_the_pool_is_the_managed_memory_on_the_8_12_16_and_24_gb_table(self):
+        """patches/k27/README.md's table: the pool is the memory managed on every row, in segments at 69,632 bytes."""
         for gb, rows in UNITS.items():
             for max_mem_mib in rows:
                 max_mem = max_mem_mib * MIB
                 with self.subTest(gb=gb, max_mem_mib=max_mem_mib):
                     pool_size = run(self.executable, max_mem)[2]
-                    self.assertEqual(pool_size, ladder(max_mem))
-                    self.assertEqual(run(self.executable, max_mem, budget=0)[2], pool_size)
+                    self.assertEqual(pool_size, max_mem)
+                    self.assertEqual(segments(pool_size), SEGMENTS[max_mem_mib])
 
-    def test_the_ladder_takes_each_branch_at_its_bound(self):
-        """16x up to 4 GiB, 8x up to 8 GiB, 4x up to 32 GiB, 2x above: a bound itself is still the lower branch."""
-        self.assertEqual(run(self.executable, 512 * MIB)[2], 16 * 512 * MIB)       # XNU's ladder has no floor
+    def test_xnus_ladder_stays_under_the_switch(self):
+        """piano-vm-budget=0 is XNU's ladder, each branch at its bound (a bound itself is still the lower branch); with the
+        switch on the pool is the memory managed at the same points."""
+        self.assertEqual(run(self.executable, 512 * MIB, budget=0)[2], 16 * 512 * MIB)       # XNU's ladder has no floor
         for max_mem, times in ((4 * GiB, 16), (4 * GiB + PAGE, 8), (8 * GiB, 8), (8 * GiB + PAGE, 4),
                                (32 * GiB, 4), (32 * GiB + PAGE, 2)):
             with self.subTest(max_mem=max_mem):
-                self.assertEqual(run(self.executable, max_mem)[2], times * max_mem)
-        self.assertEqual(run(self.executable, 1 << 50)[2], 2 << 50)               # no overflow
+                self.assertEqual(run(self.executable, max_mem, budget=0)[2], times * max_mem)
+                self.assertEqual(run(self.executable, max_mem)[2], max_mem)
+        self.assertEqual(run(self.executable, 1 << 50, budget=0)[2], 2 << 50)               # no overflow, either course
+        self.assertEqual(run(self.executable, 1 << 50)[2], 1 << 50)
 
     def test_the_boot_argument_pin_still_wins(self):
         """vm_compression_limit=N (pages) pins the pool to N pages on every unit and with either switch: the A/B control."""
@@ -337,9 +353,9 @@ class BudgetTests(unittest.TestCase):
                     with self.subTest(gb=gb, max_mem_mib=max_mem_mib, budget=budget):
                         self.assertEqual(run(self.executable, max_mem_mib * MIB, budget=budget,
                                              pin_pages=PIN_PAGES)[2], PIN_PAGES * PAGE)
-        self.assertEqual(run(self.executable, 512 * MIB, pin_pages=PIN_PAGES)[2], PIN_PAGES * PAGE)   # under the ladder too
+        self.assertEqual(run(self.executable, 512 * MIB, pin_pages=PIN_PAGES)[2], PIN_PAGES * PAGE)   # a pin above the pool too
         self.assertEqual(run(self.executable, PAD2_MAX_MEM, pin_pages=2796203)[2], 2796203 * PAGE)    # the E3 control arm
-        if self.xnu:                                            # the real file: the pin first, the ladder under `== 0`
+        if self.xnu:                                            # the real file: the pin first, the pool under `== 0`
             self.assertIn(PIN_BLOCK, self.files[COMPRESSOR])
 
     def test_the_idle_compressor_budget_uses_the_scaled_target_and_cap(self):
@@ -358,7 +374,7 @@ class BudgetTests(unittest.TestCase):
             fixed_target, fixed_cap, ladder_pool, _ = run(self.executable, max_mem, budget=0)
             self.assertEqual((fixed_target, fixed_cap), (TARGET_MIB * MIB >> 12, CAP_MIB * MIB >> 12))
             self.assertEqual(ladder_pool, ladder(max_mem))        # XNU's own ladder, as before
-            self.assertEqual(run(self.executable, max_mem)[2], ladder_pool)   # and since k27 0146 with the switch on too
+            self.assertEqual(run(self.executable, max_mem)[2], max_mem)   # and the memory managed with the switch on (k27 0146)
 
     def test_the_patches_replace_only_the_idle_budgets(self):
         pageout = self.files[PAGEOUT]
@@ -367,47 +383,60 @@ class BudgetTests(unittest.TestCase):
         self.assertNotIn('(uint64_t)PIANO_IDLE_COMPRESS_TARGET_MIB << 20) >> PAGE_SHIFT):\n\t\treturn 0;',
                          pageout)
         compressor = self.files[COMPRESSOR]
+        self.assertIn('#include <vm/piano_vm_budget.h>', compressor)
         pool_block = pool(compressor)
-        self.assertTrue(pool_block.startswith(LADDER_HEAD), pool_block)       # no override: the ladder decides
-        self.assertEqual(pool_block.rstrip().endswith('compressor_pool_size = 2ULL * max_mem;\n\t\t}\n\t}'), True)
-        for gone in ('piano_vm_compressor_pool_default', 'piano_vm_budget', 'vm/piano_vm_budget.h'):
-            self.assertNotIn(gone, compressor)                   # k27 0146: vm_compressor.c is stock again
+        self.assertTrue(pool_block.startswith(POOL_HEAD), pool_block)         # the header's one pool rule decides
+        self.assertEqual(pool_block.count('compressor_pool_size = piano_vm_compressor_pool_default(max_mem);'), 1)
+        self.assertTrue(pool_block.rstrip().endswith('compressor_pool_size = 2ULL * max_mem;\n\t\t}\n\t}'))  # XNU's ladder under it
+        for gone in ('6144', '13308'):                             # the share k27 0137 had at the call site
+            self.assertNotIn(gone, compressor)
 
-    def test_the_header_states_the_reference_and_the_idle_shares(self):
+    def test_the_header_states_the_reference_the_idle_shares_and_the_pool(self):
         header = self.files[HEADER]
         self.assertIn('#define PIANO_VM_BUDGET_REFERENCE_MIB 13308ull', header)
         self.assertEqual(REFERENCE_MIB * MIB, 13954449408)
         self.assertEqual(re.findall(r'#include <([^>]+)>', header), ['stdint.h'])   # no kernel header
         for name, value in (('IDLE_COMPRESS_TARGET_MIB', TARGET_MIB), ('IDLE_COMPRESS_CAP_MIB', CAP_MIB)):
             self.assertIn(f'#define PIANO_VM_BUDGET_{name} {value}ull', header)
-        self.assertNotIn('COMPRESSOR_POOL', header)              # the pool's function and constants are gone (k27 0146)
+        self.assertEqual(header.count('piano_vm_compressor_pool_default('), 1)      # the header's one pool rule (k27 0146)
+        self.assertIn('piano_vm_compressor_pool_default(uint64_t max_mem)\n{\n\treturn max_mem;\n}\n', header)
+        for gone in ('COMPRESSOR_POOL', '6144', '2^51'):          # the share and its floor
+            self.assertNotIn(gone, header)
 
     # What the pool costs: segments of the slot mapping's index, and kernel map for the submap.
 
-    def test_the_segments_fit_the_slot_index_and_hold_the_e3_climb(self):
-        """The ladder's c_segments_limit on both pads, in s_cseg, above the climb that met k27 0137's ceiling."""
+    def test_the_segments_fit_the_slot_index_and_hold_every_page(self):
+        """k27 0146's c_segments_limit on both pads: in s_cseg, and a ratio-1 copy of every page but one in seventeen."""
         e3_segments = -(-E3_CLIMB_PAGES // (C_SEG_BUFSIZE // PAGE))      # incompressible: 16 pages of 4 KiB a segment
         self.assertEqual(e3_segments, 242435)
-        for pad, max_mem, under_0137 in PADS:
+        for pad, max_mem, under_0137, count in PADS:
             with self.subTest(pad=pad):
-                count = segments(run(self.executable, max_mem)[2])
-                self.assertLessEqual(count, (1 << S_CSEG_BITS) - 1)
-                self.assertGreaterEqual(count, e3_segments)      # 164,040 was not: the wall of 2026-12-10
-                self.assertLess(under_0137, e3_segments)
-                self.assertEqual(count, {'pad1': 854376, 'pad2': 1421261}[pad])
+                found = segments(run(self.executable, max_mem)[2])
+                self.assertEqual(found, count)
+                self.assertLessEqual(found, (1 << S_CSEG_BITS) - 1)
+                short = max_mem // PAGE - found * (C_SEG_BUFSIZE // PAGE)     # what the pool cannot hold as ratio-1 copies
+                self.assertLessEqual(short, (max_mem // PAGE) // 17 + (C_SEG_BUFSIZE // PAGE))   # a page in seventeen
+                self.assertLess(under_0137, e3_segments)                 # 164,040 was the wall of 2026-12-10
+        self.assertGreaterEqual(PADS[1][3], e3_segments)                 # pad2, where the climb ran: it fits
 
     def test_the_pool_reservation_fits_the_kernel_map(self):
-        """The pool is a kmem claim at init. The claims of the zones and kmem_io come out of the same window."""
-        for gb, rows in UNITS.items():
-            for max_mem_mib in rows:
-                max_mem = max_mem_mib * MIB
-                with self.subTest(gb=gb, max_mem_mib=max_mem_mib):
-                    reserved = claim(run(self.executable, max_mem)[2])
-                    needed, window = reserved + ZONES_VA + KMEM_IO, KMEM_WINDOW
-                    self.assertLessEqual(needed, window,
-                                         f'{max_mem_mib} MiB managed: the pool reserves {reserved / GiB:.2f} GiB'
-                                         f' for the compressor; with the zones and kmem_io {needed / GiB:.2f} GiB'
-                                         f' in a window of at most {window / GiB:.2f} GiB: kmem_range_init would panic')
+        """The pool is a kmem claim at init. The claims of the zones and kmem_io come out of the same window.
+
+        k27 0146 (the pool is the memory managed) leaves of the window's 47.99 GiB 29.99 GiB at the 5116 MiB row down to
+        11.89 GiB at the 23648 MiB row (HEADROOM), 16.14 GiB on pad1 with its freezer reserve and 11.94 GiB on pad2.
+        """
+        units = [(f'{gb} GB row {max_mem_mib} MiB', max_mem_mib * MIB, 0, HEADROOM[max_mem_mib])
+                 for gb, rows in UNITS.items() for max_mem_mib in rows]
+        units += [(pad, max_mem, FREEZER_RESERVE.get(pad, 0), PAD_HEADROOM[pad]) for pad, max_mem, _, _ in PADS]
+        for unit, max_mem, reserve, left in units:
+            with self.subTest(unit=unit):
+                reserved = claim(run(self.executable, max_mem)[2], reserve)
+                needed, window = reserved + ZONES_VA + KMEM_IO, KMEM_WINDOW
+                self.assertLessEqual(needed, window,
+                                     f'{unit}: the pool reserves {reserved / GiB:.2f} GiB for the compressor; with the'
+                                     f' zones and kmem_io {needed / GiB:.2f} GiB in a window of at most {window / GiB:.2f}'
+                                     f' GiB: kmem_range_init would panic')
+                self.assertEqual(round((window - needed) / GiB, 2), left, f'{unit}: {(window - needed) / GiB:.2f} GiB left')
 
 
 def main():
