@@ -204,8 +204,11 @@ makes no decision, and a tick without a busy figure is no decision instead of a 
 `wall - idle` read 96-100 % busy on near-idle cores at the display-on desktop, so under High Power's ceiling (the table top) the
 down-step (3 low ticks) never fired and both clusters sat at 3532 / 4320 MHz (about 2.5-3 W). Nor is active / (sum of the ticks) used: it
 inflates where idle undercounts. A counter that goes backwards, a zero or backwards wall clock, or a rebase gives no figure (-1).
-The ramp (hispeed, "up at once"), `downTicks` 3, the 5 ms tick, the launch / input boost floors and the High Power ceiling are unchanged
-(`thermal_host.cpp` testActiveTicks).
+At the 5 ms performance poll, `CoreLoad` averages the deltas over a trailing >=50 ms window (five 10 ms quanta): one active tick at
+2-20 % load is 0-200 permille there, not a 1000-permille one-poll spike that fires hispeed and clears the 100 ms down hold. A trailing
+>=20 ms window at >=90 % takes precedence, so two active ticks in 20 ms still ramp at once. The launch / input boost floors are enforced
+on every 5 ms poll, including one with no load decision. `downTicks` 3, the adaptive 100 ms down hold, hispeed and the High Power ceiling
+are unchanged (`thermal_host.cpp` testActiveTicks and testQuantized5msPolling; the latter fails on the unaggregated 5 ms version).
 Power source: the `IOPMPowerSource`'s `ExternalConnected` (PianoPower with `piano-power-ps=1`), unknown = battery caps. Polling
 tiers (`Cluster.h` pollTier): base 1 s (the governor's 100 ms tick when it runs); 250 ms once the hottest sensor reaches 70 C;
 10 ms (Linux's passive polling) while any sensor is within 10 C of its trip (cpu-* zones: of the 90 C ceiling, so from 80 C), a
@@ -401,9 +404,10 @@ clusters stay at the level the boot stages left (open question 1).
 6. The PMIC NTCs: B6, §12 (`piano-thermal-adc=1`; its own open questions in §12.9). The PMICs' temp-alarm stages (their
    temp-alarm@a00 peripherals) are still unread.
 7. Does `reboot_kernel(RB_HALT)` power the tablet off natively (PSCI SYSTEM_OFF under Gunyah)? (one deliberate test, owner present.)
-8. Is ±10 ms idle accounting enough for the governor, or does it need recount's mach-time idle (a k27 helper)? (the `gov` session's
-   residency and the touch feel.) 2026-11-12: the 94-99 % readings of P9 were not this (§8 item 8: a real spinner); an idle core reads
-   up to 10 % from the quantisation (host-tested), harmless with the 80 % target. Since 2026-12-10 busy comes from the active ticks (§ CPU load).
+8. Is ±10 ms active accounting enough for the governor, or does it need recount's mach-time counters (a k27 helper)? (the `gov` session's
+   residency and the touch feel.) 2026-11-12: the 94-99 % readings of P9 were not this (§8 item 8: a real spinner). On 2026-12-10 busy
+   came from the active ticks (§ CPU load), but a 10 ms increment in one 5 ms poll still read 100 %; the trailing 50 ms aggregate fixes
+   that quantization spike in the host regression, with a 20 ms heavy-burst path. Real-hardware residency and touch feel remain to be checked.
 
 ### 11. Licence note
 

@@ -883,6 +883,10 @@ static void testLoadWindow()
   CHECK(busyPermilleActive(100, 0, 5) == 0 && busyPermilleActive(0, 0, 0) == 0 && busyPermilleActive(0, 50, 0) == 0);
   CHECK(busyPermilleActive(100, 100, 0) == 1000 && busyPermilleActive(100, 150, 0) == 1000);   // more active than wall: full, not >1000
   const uint64_t ms = 1000000;
+  CoreLoad fastest;
+  CHECK(fastest.read(0, 0, 0, false) == -1);
+  for (unsigned i = 1; i <= 12; ++i) CHECK(fastest.read(i * 4 * ms, 0, 0, false) == -1);
+  CHECK(fastest.read(13 * 4 * ms, 0, 0, false) == 0);   // the supported 4 ms minimum poll still fills 50 ms
   CoreLoad c;
   CHECK(c.read(0, 0, 0, false) == -1);                               // the first reading only starts the window
   // a core idle but for the governor's own 10 ms polls (100 us each over 100 ms: 1 ms; the scheduler books them as active): 0 busy
@@ -907,8 +911,8 @@ static void testLoadWindow()
   CHECK(c.read(60000 * ms, 12 * ms, 0, false) == -1);                // backwards wall clock
   CHECK(c.read(60100 * ms, 12 * ms, 0, false) == 0);
   CHECK(c.read(60100 * ms, 13 * ms, 0, false) == -1);                // zero-length window: no division
-  CHECK(c.read(60100 * ms + 1, 13 * ms, 0, false) == 0);             // a one-ns window with no new ticks
-  CHECK(c.read(60100 * ms + 2, 13 * ms + 10 * ms, 0, false) == 1000);   // a tick in a tiny window: full, clamped
+  CHECK(c.read(60100 * ms + 1, 13 * ms, 0, false) == -1);            // a sub-50 ms window does not decide
+  CHECK(c.read(60100 * ms + 2, 13 * ms + 10 * ms, 0, false) == -1);  // nor does one tick in a tiny heavy sample
   CHECK(busyPermilleActive(UINT64_MAX, UINT64_MAX - 1, 0) == 999 || busyPermilleActive(UINT64_MAX, UINT64_MAX - 1, 0) == 1000);
   // the governor: a tick without a busy figure is no decision (enforce only); the old code made it a 0 % tick, a step down
   GovernorConfig gv;
@@ -1019,11 +1023,79 @@ static void testActiveTicks()
   CoreLoad z;
   CHECK(z.read(5 * kWindowNs, 7 * kTickNs, 0, false) == -1);
   CHECK(z.read(5 * kWindowNs, 9 * kTickNs, 0, false) == -1);       // wall 0
-  CHECK(z.read(5 * kWindowNs + 1, 9 * kTickNs, 0, false) == 0);    // wall 1 ns, no active ticks: 0
+  CHECK(z.read(5 * kWindowNs + 1, 9 * kTickNs, 0, false) == -1);   // wall 1 ns: no decision yet
   CHECK(z.read(5 * kWindowNs + 2, 8 * kTickNs, 0, false) == -1);   // active went backwards (counter wrap)
   CHECK(z.read(5 * kWindowNs + 1, 8 * kTickNs, 0, false) == -1);   // wall went backwards
   CHECK(busyPermilleActive(0, 1, 0) == 0 && busyPermilleActive(1, 0, 0) == 0 && busyPermilleActive(1, kTickNs, 0) == 1000);
   CHECK(busyPermilleActive(1, UINT64_MAX, 0) == 1000 && busyPermilleActive(UINT64_MAX, UINT64_MAX, 1) == 1000);
+}
+
+// The performance governor polls every 5 ms while PROCESSOR_CPU_LOAD_INFO advances in 10 ms ticks. Round the cumulative active time
+// to the nearest tick: the averages are exact over each second, and a 90-100 % burst has two active ticks by 20 ms.
+static uint64_t quantizedActiveTicks(uint64_t atMs, uint32_t permille)
+{
+  return (atMs * permille + 5000) / 10000;
+}
+
+struct QuantizedRun {
+  int firstCeilingMs = -1;
+  unsigned maxAfter150Ms = 0, finalLevel = 0;
+};
+
+static QuantizedRun runQuantized5ms(uint32_t permille, unsigned boot)
+{
+  Governor g;
+  g.init(CpuMode::govern, highPower(), kNcc1, 16, 15, boot);
+  CoreLoad load;
+  CHECK(load.read(0, 0, 0, false) == -1);
+  QuantizedRun run;
+  for (uint64_t atMs = 5; atMs <= 1000; atMs += 5) {
+    const uint64_t active = quantizedActiveTicks(atMs, permille) * kTickNs;
+    const int32_t busy = load.read(atMs * 1000000ull, active, 0, false);
+    if (busy >= 0) {
+      // The adaptive performance governor's real 5 ms poll and 100 ms down hold (PianoThermal.cpp cpuTick).
+      g.tick({uint32_t(busy), PowerSource::external, 0, 5 * 1000000ull, 100 * 1000000ull});
+    } else {
+      g.enforce(PowerSource::external);
+    }
+    if (g.level() == 15 && run.firstCeilingMs < 0) run.firstCeilingMs = int(atMs);
+    if (atMs >= 150 && g.level() > run.maxAfter150Ms) run.maxAfter150Ms = g.level();
+  }
+  run.finalLevel = g.level();
+  return run;
+}
+
+static void testQuantized5msPolling()
+{
+  // Fail-before on r1: one 10 ms tick in a 5 ms sample clamps to 1000 permille, hits hispeed and clears the 100 ms down hold.
+  // At 2 % it reaches the ceiling on every tick; at 15 % the ticks arrive often enough to pin the governor there.
+  for (uint32_t permille : {20u, 150u, 200u}) {
+    const QuantizedRun light = runQuantized5ms(permille, 15);
+    CHECK(light.finalLevel == 0);
+    CHECK(light.maxAfter150Ms < 15);   // no quantized light-load spike may reach hispeed / the High Power ceiling
+  }
+  // A real burst is not delayed by the 50 ms average: two quantized active ticks in 20 ms take the short heavy-load path.
+  for (uint32_t permille : {900u, 950u, 1000u}) {
+    const QuantizedRun heavy = runQuantized5ms(permille, 0);
+    CHECK(heavy.firstCeilingMs >= 0 && heavy.firstCeilingMs <= 20);
+    CHECK(heavy.finalLevel == 15);
+  }
+  // Boost floors do not wait for a load window: even the initial 5 ms poll, whose CoreLoad read has no decision, enforces one.
+  Governor boost;
+  boost.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 0);
+  boost.setBoostFloor(1958400);
+  CoreLoad idle;
+  CHECK(idle.read(0, 0, 0, false) == -1);
+  for (uint64_t atMs = 5; atMs <= 250; atMs += 5) {
+    if (atMs == 100) boost.setBoostFloor(0);
+    const int32_t busy = idle.read(atMs * 1000000ull, 0, 0, false);
+    if (busy >= 0)
+      boost.tick({uint32_t(busy), PowerSource::external, 0, 5 * 1000000ull, 100 * 1000000ull});
+    else
+      boost.enforce(PowerSource::external);
+    if (atMs == 5 || atMs == 95) CHECK(boost.khz(boost.level()) >= 1958400);
+  }
+  CHECK(boost.level() == 0);   // releasing the floor still uses the ordinary 100 ms down hold
 }
 
 static void testGovernor()
@@ -2876,6 +2948,7 @@ int main(int argc, char **argv)
   testActivityCadence();
   testLoadWindow();
   testActiveTicks();
+  testQuantized5msPolling();
   testGovernor();
   testScmiRetry();
   testThermalBoostHandoffs();

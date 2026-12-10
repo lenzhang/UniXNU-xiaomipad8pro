@@ -21,7 +21,8 @@
 //   5 C under the ceiling) -> one level up per riseMs (1 s); in between
 //   held; at the critical threshold (125 C - piano-thermal-margin), without a reading, or in PianoThermal's critical state ->
 //   the slowest level at once. The ceiling holds at every piano-thermal level (piano-cpufreq implies the level 1 readout).
-// busy is the active ticks without PianoThermal's own work (busyPermilleActive); a window with the per-core clock measurement in it is dropped.
+// busy is the active ticks without PianoThermal's own work (busyPermilleActive), averaged over CoreLoad's trailing 50 ms at the 5 ms
+// poll (a 20 ms >=90 % burst still ramps at once); a window with the per-core clock measurement in it is dropped.
 #ifndef PIANO_THERMAL_GOVERNOR_H
 #define PIANO_THERMAL_GOVERNOR_H
 #include <stdint.h>
@@ -503,25 +504,67 @@ inline uint32_t busyPermilleActive(uint64_t wall, uint64_t active, uint64_t self
   return uint32_t(busy * 1000 / wall);
 }
 
-// One core's load window between two readings (PianoThermal.cpp domainBusy): its active time and PianoThermal's own time on it, both
-// cumulative, in ns. read() returns the window's busy per mille with the own time left out, or -1 when there is no window: the
-// first reading, a reading after a failure or counter discontinuity (a counter that went backwards, a zero or backwards wall clock),
-// or one with rebase set after wake or a clock measurement.
+// One core's load window (PianoThermal.cpp domainBusy): its active time and PianoThermal's own time on it, both cumulative, in ns.
+// A 5 ms performance poll is shorter than the hz=100 active-tick quantum, so a single 10 ms increment must not be divided by that
+// one poll: it would clamp to 1000 permille at a real light load, fire hispeed and clear the down hold. Keep a trailing >=50 ms
+// (five quanta, ten default polls) and decide from that on every poll. A sustained burst still ramps at once: when the trailing
+// >=20 ms is >=90 % busy, that short window takes precedence over the average, so two active ticks in 20 ms retain the fast ramp.
+// read() returns busy per mille with own time left out, or -1 when there is no decision: the first <50 ms (unless the burst path
+// applies), a failure or counter discontinuity, a zero/backwards wall clock, or a rebase after wake or a clock measurement.
 struct CoreLoad {
+  static constexpr uint64_t kWindowNs = 50000000ull, kBurstWindowNs = 20000000ull;
+  static constexpr uint32_t kBurstPermille = 900;
   uint64_t activeNs = 0, selfNs = 0, atNs = 0;
   bool ok = false;
+
   int32_t read(uint64_t nowNs, uint64_t activeNow, uint64_t selfNow, bool rebase)
   {
-    int32_t busy = -1;
-    if (ok && !rebase && nowNs > atNs && activeNow >= activeNs && selfNow >= selfNs)
-      busy = int32_t(busyPermilleActive(nowNs - atNs, activeNow - activeNs, selfNow - selfNs));
+    const bool valid = ok && !rebase && nowNs > atNs && activeNow >= activeNs && selfNow >= selfNs;
+    const Sample delta{nowNs - atNs, activeNow - activeNs, selfNow - selfNs};
     activeNs = activeNow;
     selfNs = selfNow;
     atNs = nowNs;
     ok = true;
-    return busy;
+    if (!valid) {
+      clearSamples();
+      return -1;
+    }
+    samples_[next_] = delta;
+    next_ = (next_ + 1) % kSlots;
+    if (count_ < kSlots) ++count_;
+    return aggregate();
   }
-  void fail() { ok = false; }
+  void fail() { ok = false; clearSamples(); }
+
+ private:
+  struct Sample { uint64_t wallNs, activeNs, selfNs; };
+  static constexpr unsigned kSlots = 13;   // enough for >=50 ms even at the minimum 4 ms poll; longer polls need fewer slots
+  Sample samples_[kSlots] = {};
+  unsigned next_ = 0, count_ = 0;
+
+  void clearSamples() { next_ = count_ = 0; }
+  int32_t aggregate() const
+  {
+    uint64_t wall = 0, active = 0, self = 0, recentWall = 0, recentActive = 0, recentSelf = 0;
+    for (unsigned age = 0; age < count_ && (wall < kWindowNs || recentWall < kBurstWindowNs); ++age) {
+      const Sample &v = samples_[(next_ + kSlots - 1 - age) % kSlots];
+      if (wall < kWindowNs) {
+        wall += v.wallNs;
+        active += v.activeNs;
+        self += v.selfNs;
+      }
+      if (recentWall < kBurstWindowNs) {
+        recentWall += v.wallNs;
+        recentActive += v.activeNs;
+        recentSelf += v.selfNs;
+      }
+    }
+    if (recentWall >= kBurstWindowNs) {
+      const uint32_t burst = busyPermilleActive(recentWall, recentActive, recentSelf);
+      if (burst >= kBurstPermille) return int32_t(burst);
+    }
+    return wall >= kWindowNs ? int32_t(busyPermilleActive(wall, active, self)) : -1;
+  }
 };
 
 // A cap in MHz as the kHz it admits: the whole MHz, so "1785" admits the 1785.6 MHz level.

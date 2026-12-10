@@ -486,7 +486,7 @@ struct Cpu {
   uint32_t phys;
   processor_t processor;
   uint64_t selfNs;           // this thread's own time on the core (noteSelf), cumulative
-  CoreLoad load;             // the load window (Governor.h): active and own time at the last reading
+  CoreLoad load;             // trailing load windows (Governor.h): active and own time at the last reading
   int32_t busy;              // the last window's busy per mille (-1 none): the WALT-like demand's input (Perf.h WaltCore)
   perf::WaltCore walt;
 };
@@ -546,8 +546,8 @@ bool activeNs(processor_t p, uint64_t &ns)
   return true;
 }
 
-// Busiest core of each domain since the last call, per mille, this thread's own time on each core left out; -1 where no core of the
-// domain could be read, and for every domain when rebasing after wake or a clock measurement.
+// Busiest core of each domain over CoreLoad's trailing window, per mille, this thread's own time on each core left out; -1 until a
+// window is ready (apart from the sustained-burst path), where no core could be read, and when rebasing after wake or a clock measurement.
 void domainBusy(int32_t busy[kDomains])
 {
   for (unsigned d = 0; d < kDomains; ++d) busy[d] = -1;
