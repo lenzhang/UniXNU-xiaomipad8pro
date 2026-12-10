@@ -18,7 +18,7 @@ PMSET=/usr/bin/pmset
 NET=/usr/sbin/networksetup
 BOOT_ARGS=(data-persist=2 piano-arm-isa-report=1 piano-dpu-dyn-refresh=1 piano-oryon-prime-first=1
            piano-cpufreq-hispeed1=4320 piano-cdsp=0 piano-fastrpc=0)
-lane=${PIANO_S36P8_LANE:-gb71}
+lane=${PIANO_S36P9_LANE:-gb71}
 case "$lane" in
     gb71) ;;
     cdsp)
@@ -654,7 +654,7 @@ rs() {
 
 worker() {
     local limit=$1 action=$2 upload=${3:-} phases=${4:-}
-    rs "$limit" "export PIANO_S36P8_LANE='$lane'; exec /usr/bin/lockf -t 90 '$spool/worker.lock' /bin/bash '$spool/qualify.sh' --tablet '$action' '$spool' '$stage_sums' '$ram_uuid' '$upload' '$phases'"
+    rs "$limit" "export PIANO_S36P9_LANE='$lane'; exec /usr/bin/lockf -t 90 '$spool/worker.lock' /bin/bash '$spool/qualify.sh' --tablet '$action' '$spool' '$stage_sums' '$ram_uuid' '$upload' '$phases'"
 }
 
 wait_for() {
