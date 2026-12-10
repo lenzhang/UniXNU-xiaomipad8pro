@@ -1,0 +1,268 @@
+From: UniXNU-piano <build@piano.invalid>
+Subject: [PATCH] k27: qualify guest SIMD capabilities and report ARM ID registers
+
+The 0092 path decodes four crypto features independently, but their
+commpage aliases share a single bit. Set that bit only when all four
+are present. Keep the Apple board workaround outside the BCM2837
+guest target.
+
+Use effective guest FP/Advanced SIMD ID fields and CPACR_EL1.FPEN
+before publishing the associated flags or commpage capabilities.
+Independent scalar features still use the existing ID fields.
+
+With piano-arm-isa-report=1, record the guest MIDR, MPIDR, CPACR and
+architectural ID registers at each CPU's first startup. The report
+does not affect dispatch. Silicon qualification still requires EL0
+known-answer tests on the affected cores.
+
+---
+ osfmk/arm/commpage/commpage.c | 82 ++++++++++++++++++++++++++++---------------
+ osfmk/arm/cpu_common.c        | 25 +++++++++++++
+ 2 files changed, 79 insertions(+), 28 deletions(-)
+
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index c9af3cd..5b292f2 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -400,7 +400,7 @@ _get_commpage_text_priv_address(void)
+  * Initializes all commpage entries and sysctls for EL0 visible features in ID_AA64ISAR0_EL1
+  */
+ static void
+-commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
++commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits, bool el0_simd)
+ {
+ 	uint64_t bits = 0;
+ 	uint64_t isar0 = __builtin_arm_rsr64("ID_AA64ISAR0_EL1");
+@@ -413,19 +413,19 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 		gARM_FEAT_FlagM2 = 1;
+ 		bits |= kHasFEATFlagM2;
+ 	}
+-	if ((isar0 & ID_AA64ISAR0_EL1_FHM_MASK) >= ID_AA64ISAR0_EL1_FHM_8_2) {
++	if (el0_simd && (isar0 & ID_AA64ISAR0_EL1_FHM_MASK) >= ID_AA64ISAR0_EL1_FHM_8_2) {
+ 		gARM_FEAT_FHM = 1;
+ 		bits |= kHasFeatFHM;
+ 	}
+-	if ((isar0 & ID_AA64ISAR0_EL1_DP_MASK) >= ID_AA64ISAR0_EL1_DP_EN) {
++	if (el0_simd && (isar0 & ID_AA64ISAR0_EL1_DP_MASK) >= ID_AA64ISAR0_EL1_DP_EN) {
+ 		gARM_FEAT_DotProd = 1;
+ 		bits |= kHasFeatDotProd;
+ 	}
+-	if ((isar0 & ID_AA64ISAR0_EL1_SHA3_MASK) >= ID_AA64ISAR0_EL1_SHA3_EN) {
++	if (el0_simd && (isar0 & ID_AA64ISAR0_EL1_SHA3_MASK) >= ID_AA64ISAR0_EL1_SHA3_EN) {
+ 		gARM_FEAT_SHA3 = 1;
+ 		bits |= kHasFeatSHA3;
+ 	}
+-	if ((isar0 & ID_AA64ISAR0_EL1_RDM_MASK) >= ID_AA64ISAR0_EL1_RDM_EN) {
++	if (el0_simd && (isar0 & ID_AA64ISAR0_EL1_RDM_MASK) >= ID_AA64ISAR0_EL1_RDM_EN) {
+ 		gARM_FEAT_RDM = 1;
+ 		bits |= kHasFeatRDM;
+ 	}
+@@ -433,7 +433,7 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 		gARM_FEAT_LSE = 1;
+ 		bits |= kHasFeatLSE;
+ 	}
+-	if ((isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_512_EN) {
++	if (el0_simd && (isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_512_EN) {
+ 		gARM_FEAT_SHA512 = 1;
+ 		bits |= kHasFeatSHA512;
+ 	}
+@@ -442,7 +442,7 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 		bits |= kHasARMv8Crc32;
+ 	}
+ 
+-#if __ARM_V8_CRYPTO_EXTENSIONS__
++#if __ARM_V8_CRYPTO_EXTENSIONS__ && !defined(ARM64_BOARD_CONFIG_BCM2837)
+ 	/**
+ 	 * T7000 has a bug in the ISAR0 register that reports that PMULL is not
+ 	 * supported when it actually is. To work around this, for all of the crypto
+@@ -460,20 +460,23 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 	 * ID_AA64ISAR0_EL1 at runtime: AES[7:4] (1 = AES, 2 = +PMULL),
+ 	 * SHA1[11:8], SHA2[15:12] (1 = SHA256).
+ 	 */
+-	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN) {
++	if (el0_simd && (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN) {
+ 		gARM_FEAT_AES = 1;
+-		bits |= kHasARMv8Crypto;
+ 	}
+-	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN) {
++	if (el0_simd && (isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN) {
+ 		gARM_FEAT_PMULL = 1;
+ 	}
+-	if ((isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN) {
++	if (el0_simd && (isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN) {
+ 		gARM_FEAT_SHA1 = 1;
+ 	}
+-	if ((isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN) {
++	if (el0_simd && (isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN) {
+ 		gARM_FEAT_SHA256 = 1;
+ 	}
+-#endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
++	/* The commpage ABI aliases AES, PMULL, SHA1 and SHA256 to this bit. */
++	if (gARM_FEAT_AES && gARM_FEAT_PMULL && gARM_FEAT_SHA1 && gARM_FEAT_SHA256) {
++		bits |= kHasARMv8Crypto;
++	}
++#endif /* __ARM_V8_CRYPTO_EXTENSIONS__ && !ARM64_BOARD_CONFIG_BCM2837 */
+ 
+ 	*commpage_bits |= bits;
+ }
+@@ -482,7 +485,7 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+  * Initializes all commpage entries and sysctls for EL0 visible features in ID_AA64ISAR1_EL1
+  */
+ static void
+-commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
++commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits, bool el0_simd)
+ {
+ 	uint64_t bits = 0;
+ 	uint64_t isar1 = __builtin_arm_rsr64("ID_AA64ISAR1_EL1");
+@@ -502,7 +505,7 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
+ 		gARM_FEAT_SB = 1;
+ 		bits |= kHasFeatSB;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_FRINTTS_MASK) >= ID_AA64ISAR1_EL1_FRINTTS_EN) {
++	if (el0_simd && (isar1 & ID_AA64ISAR1_EL1_FRINTTS_MASK) >= ID_AA64ISAR1_EL1_FRINTTS_EN) {
+ 		gARM_FEAT_FRINTTS = 1;
+ 		bits |= kHasFeatFRINTTS;
+ 	}
+@@ -518,11 +521,11 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
+ 		gARM_FEAT_LRCPC2 = 1;
+ 		bits |= kHasFeatLRCPC2;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_FCMA_MASK) >= ID_AA64ISAR1_EL1_FCMA_EN) {
++	if (el0_simd && (isar1 & ID_AA64ISAR1_EL1_FCMA_MASK) >= ID_AA64ISAR1_EL1_FCMA_EN) {
+ 		gARM_FEAT_FCMA = 1;
+ 		bits |= kHasFeatFCMA;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_JSCVT_MASK) >= ID_AA64ISAR1_EL1_JSCVT_EN) {
++	if (el0_simd && (isar1 & ID_AA64ISAR1_EL1_JSCVT_MASK) >= ID_AA64ISAR1_EL1_JSCVT_EN) {
+ 		gARM_FEAT_JSCVT = 1;
+ 		bits |= kHasFeatJSCVT;
+ 	}
+@@ -547,13 +550,13 @@ commpage_init_arm_optional_features_isar1(uint64_t *commpage_bits)
+ 		gARM_FEAT_DPB2 = 1;
+ 		bits |= kHasFeatDPB2;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_BF16_MASK) >= ID_AA64ISAR1_EL1_BF16_EN) {
++	if (el0_simd && (isar1 & ID_AA64ISAR1_EL1_BF16_MASK) >= ID_AA64ISAR1_EL1_BF16_EN) {
+ 		gARM_FEAT_BF16 = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_BF16_MASK) >= ID_AA64ISAR1_EL1_EBF16_EN) {
++	if (el0_simd && (isar1 & ID_AA64ISAR1_EL1_BF16_MASK) >= ID_AA64ISAR1_EL1_EBF16_EN) {
+ 		gARM_FEAT_EBF16 = 1;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_I8MM_MASK) >= ID_AA64ISAR1_EL1_I8MM_EN) {
++	if (el0_simd && (isar1 & ID_AA64ISAR1_EL1_I8MM_MASK) >= ID_AA64ISAR1_EL1_I8MM_EN) {
+ 		gARM_FEAT_I8MM = 1;
+ 	}
+ 
+@@ -620,10 +623,9 @@ commpage_init_arm_optional_features_mmfr2(uint64_t *commpage_bits)
+  * Initializes all commpage entries and sysctls for EL0 visible features in ID_AA64PFR0_EL1
+  */
+ static void
+-commpage_init_arm_optional_features_pfr0(uint64_t *commpage_bits)
++commpage_init_arm_optional_features_pfr0(uint64_t *commpage_bits, uint64_t pfr0, bool el0_simd)
+ {
+ 	uint64_t bits = 0;
+-	uint64_t pfr0 = __builtin_arm_rsr64("ID_AA64PFR0_EL1");
+ 
+ 	if ((pfr0 & ID_AA64PFR0_EL1_CSV3_MASK) >= ID_AA64PFR0_EL1_CSV3_EN) {
+ 		gARM_FEAT_CSV3 = 1;
+@@ -637,7 +639,7 @@ commpage_init_arm_optional_features_pfr0(uint64_t *commpage_bits)
+ 		gARM_FEAT_DIT = 1;
+ 		bits |= kHasFeatDIT;
+ 	}
+-	if ((pfr0 & ID_AA64PFR0_EL1_AdvSIMD_MASK) != ID_AA64PFR0_EL1_AdvSIMD_DIS) {
++	if (el0_simd && (pfr0 & ID_AA64PFR0_EL1_AdvSIMD_MASK) != ID_AA64PFR0_EL1_AdvSIMD_DIS) {
+ 		gARM_AdvSIMD = 1;
+ 		bits |= kHasAdvSIMD;
+ 		if ((pfr0 & ID_AA64PFR0_EL1_AdvSIMD_MASK) >= ID_AA64PFR0_EL1_AdvSIMD_HPFPCVT) {
+@@ -865,18 +867,42 @@ commpage_init_arm_optional_features_misc(__unused uint64_t *commpage_bits)
+ static void
+ commpage_init_arm_optional_features(uint64_t *commpage_bits)
+ {
+-	commpage_init_arm_optional_features_isar0(commpage_bits);
+-	commpage_init_arm_optional_features_isar1(commpage_bits);
++	const uint64_t pfr0 = __builtin_arm_rsr64("ID_AA64PFR0_EL1");
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/*
++	 * Use the effective guest ID fields, and qualify the FP/Advanced SIMD
++	 * features with the guest's access control. FP[19:16] == 0xf
++	 * describes an absent FP unit, while 0 describes baseline support.
++	 * EL2 can still virtualize these reads. Keep the existing dispatch
++	 * surface limited to features reported by the guest.
++	 */
++	const uint64_t cpacr = __builtin_arm_rsr64("CPACR_EL1");
++	const bool el0_fp = (cpacr & CPACR_FPEN_ENABLE) == CPACR_FPEN_ENABLE &&
++	    (pfr0 & (0xfull << 16)) != (0xfull << 16);
++	const bool el0_simd = el0_fp &&
++	    (pfr0 & ID_AA64PFR0_EL1_AdvSIMD_MASK) != ID_AA64PFR0_EL1_AdvSIMD_DIS;
++	if (!el0_fp) {
++		*commpage_bits &= ~(uint64_t)(kHasVfp | kHasFMA);
++	}
++#else
++	const bool el0_fp = true, el0_simd = true;
++#endif
++	commpage_init_arm_optional_features_isar0(commpage_bits, el0_simd);
++	commpage_init_arm_optional_features_isar1(commpage_bits, el0_simd);
+ 	commpage_init_arm_optional_features_isar2();
+ 	commpage_init_arm_optional_features_mmfr0(commpage_bits);
+-	commpage_init_arm_optional_features_mmfr1(commpage_bits);
++	if (el0_fp) {
++		commpage_init_arm_optional_features_mmfr1(commpage_bits);
++	}
+ 	commpage_init_arm_optional_features_mmfr2(commpage_bits);
+-	commpage_init_arm_optional_features_pfr0(commpage_bits);
++	commpage_init_arm_optional_features_pfr0(commpage_bits, pfr0, el0_simd);
+ 	commpage_init_arm_optional_features_pfr1(commpage_bits);
+ 	commpage_init_arm_optional_features_pfr2(commpage_bits);
+ 	commpage_init_arm_optional_features_smfr0();
+ 	commpage_init_arm_optional_features_zfr0();
+-	commpage_init_arm_optional_features_fpcr(commpage_bits);
++	if (el0_fp) {
++		commpage_init_arm_optional_features_fpcr(commpage_bits);
++	}
+ 	/*
+ 	 * commpage_init_arm_optional_features_misc handles features flags
+ 	 * derived from other feature flags, so it must run last.
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index ae07038..fbc9f37 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -53,6 +53,7 @@
+ #include <vm/vm_map.h>
+ #include <pexpert/arm/protos.h>
+ #include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
+ #include <arm/machine_routines.h>
+ #include <arm64/proc_reg.h>
+@@ -760,6 +761,30 @@ cpu_machine_init(void)
+ 
+ 	bool started = os_atomic_or_orig(&cpu_data_ptr->cpu_flags, StartedState, relaxed) & StartedState;
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/*
++	 * Capture each CPU's effective guest registers on its first startup.
++	 * These readouts are diagnostic and do not alter commpage policy.
++	 */
++	unsigned isa_report = 0;
++	if (!started && PE_parse_boot_argn("piano-arm-isa-report", &isa_report, sizeof(isa_report)) && isa_report) {
++		printf("piano-arm-isa: cpu=%d midr=%llx mpidr=%llx cpacr=%llx isar0=%llx isar1=%llx isar2=%llx\n",
++		    cpu_data_ptr->cpu_number, (unsigned long long)__builtin_arm_rsr64("MIDR_EL1"),
++		    (unsigned long long)__builtin_arm_rsr64("MPIDR_EL1"),
++		    (unsigned long long)__builtin_arm_rsr64("CPACR_EL1"),
++		    (unsigned long long)__builtin_arm_rsr64("ID_AA64ISAR0_EL1"),
++		    (unsigned long long)__builtin_arm_rsr64("ID_AA64ISAR1_EL1"),
++		    (unsigned long long)__builtin_arm_rsr64("ID_AA64ISAR2_EL1"));
++		printf("piano-arm-isa: cpu=%d pfr0=%llx pfr1=%llx mmfr0=%llx mmfr1=%llx mmfr2=%llx\n",
++		    cpu_data_ptr->cpu_number,
++		    (unsigned long long)__builtin_arm_rsr64("ID_AA64PFR0_EL1"),
++		    (unsigned long long)__builtin_arm_rsr64("ID_AA64PFR1_EL1"),
++		    (unsigned long long)__builtin_arm_rsr64("ID_AA64MMFR0_EL1"),
++		    (unsigned long long)__builtin_arm_rsr64("ID_AA64MMFR1_EL1"),
++		    (unsigned long long)__builtin_arm_rsr64("ID_AA64MMFR2_EL1"));
++	}
++#endif
++
+ 	/* Note: this calls IOCPURunPlatformActiveActions when resuming on boot cpu */
+ 	PE_cpu_machine_init(cpu_data_ptr->cpu_id, !started);
+ 
