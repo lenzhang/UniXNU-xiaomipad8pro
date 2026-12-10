@@ -182,7 +182,7 @@ def submit_close_test(root, out):
         end = source.index('\n}\n', start) + 3
         methods.append(source[start:end])
     (out / 'submit_close_methods.inc').write_text('\n'.join(methods))
-    return publish_test(root, out, 'submit_close', (root / 'tests/test_submit_close.cpp').read_text())
+    return publish_test(root, out, 'submit_close', (root / 'tests/submit_close_fixture.cpp.in').read_text())
 
 
 def board_tests(out):

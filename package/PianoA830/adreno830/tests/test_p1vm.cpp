@@ -467,6 +467,18 @@ static void connectionResidency()
     NativeAdrenoAbiBoCpuMapReply cpuView{};
     CHECK(!client.cpuMap(&cpuMap,&cpuView));
     CHECK(client.memoryOf(display)->displayLease().begin());
+    NativeAdrenoAbiBoSetPurgeable purgeInFlight{idle,NativeAdrenoPurgeableVolatile,0};
+    NativeAdrenoAbiBoSetPurgeableReply refused{};
+    NativeAdrenoAbiBoFree freeInFlight{idle};
+    // An admitted Submit can drop the connection lock for a retry before it publishes any job.
+    client.submitBegin();
+    OK(!submit.outstanding());
+    const unsigned retrySyncs=model.tlbsync;
+    client.reclaim(false);
+    OK(client.dispatch(NativeAdrenoMethodBoSetPurgeable,&purgeInFlight,sizeof purgeInFlight,
+        &refused,sizeof refused,&clock)==kIOReturnBusy && !refused.previous_state);
+    OK(client.freeBo(&freeInFlight)==kIOReturnBusy && p.vm.pagedLeaf(base+3*page) && model.tlbsync==retrySyncs);
+    client.submitEnd();
     NativeAdrenoAbiSubmit job{};
     job.buffer_count=1;
     job.buffers[0]={gpu,base,16}; // idle is an unlisted BO of the same connection.
@@ -475,13 +487,10 @@ static void connectionResidency()
     const unsigned before=fixture.completed,syncs=model.tlbsync,asids=model.tlbiasid;
     client.reclaim(false);
     OK(fixture.completed==before && p.vm.pagedLeaf(base+3*page) && model.tlbsync==syncs);
-    NativeAdrenoAbiBoSetPurgeable purgeInFlight{idle,NativeAdrenoPurgeableVolatile,0};
-    NativeAdrenoAbiBoSetPurgeableReply refused{};
     OK(client.dispatch(NativeAdrenoMethodBoSetPurgeable,&purgeInFlight,sizeof purgeInFlight,
         &refused,sizeof refused,&clock)==kIOReturnBusy && !refused.previous_state);
     // An IB can reach another BO by descriptor or device address. The cache's
     // fallback free must enforce the same fence as the refused purge.
-    NativeAdrenoAbiBoFree freeInFlight{idle};
     OK(client.freeBo(&freeInFlight)==kIOReturnBusy && client.memoryOf(idle) &&
         fixture.completed==before && p.vm.pagedLeaf(base+3*page) && model.tlbsync==syncs);
     // A failed map can still roll back an allocation that never published an IOVA.

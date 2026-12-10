@@ -2,7 +2,6 @@
 # Reason classes: ARGS (a checker called by a build with its inputs, not a standalone test), SUITE (run by another test),
 # INPUT (needs build output, a local checkout or a backup a runner does not have), HEADER (its header's build line names
 # generated inputs), KNOWN-FAIL (fails on main as of the commit named; an open item, to be fixed and taken off this list).
-package/PianoA830/adreno830/tests/test_submit_close.cpp # SUITE: tooling/k27/run-a830-host-tests.py extracts the publish methods (ASan/UBSan)
 package/PianoSensors/tests/sensors_extra_host.cpp      # SUITE: package/PianoSensors/tests/run-host-tests.py --only extra (ASan/UBSan)
 firmware/selector/test/test-selector-bin.py            # ARGS: checks a built selector (OBJ BIN), called by firmware/selector/Makefile
 tooling/switch/test-pack-selector.py                   # ARGS: takes the selector binary built by tooling/switch/run-tests.sh
