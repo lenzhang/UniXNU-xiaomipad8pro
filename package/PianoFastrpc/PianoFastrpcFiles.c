@@ -32,6 +32,19 @@ void pf_serve_close(PfServe *c) {
         c->fs.close(c->fs.ctx, c->file[i].fh);
         c->file[i].used = 0;
     }
+    for (uint32_t i = 0; i < PF_SERVE_MAPS; ++i) c->map[i].used = 0;
+}
+
+int pf_filemap_copy(const PfFs *fs, void *fh, uint64_t size, uint8_t *dma, uint8_t *scratch, uint32_t scratch_bytes) {
+    if (!scratch_bytes) return PF_EBADPARM;
+    for (uint64_t done = 0; done < size;) {
+        const uint32_t take = size - done < scratch_bytes ? (uint32_t)(size - done) : scratch_bytes;
+        const int rc = fs->read(fs->ctx, fh, done, scratch, take);
+        if (rc) return rc;
+        pf_dma_write(dma + done, scratch, take);
+        done += take;
+    }
+    return 0;
 }
 
 void pf_next2_prepare(uint8_t *arena, uint64_t arena_dsp, uint32_t rctx, int32_t result,
@@ -145,14 +158,16 @@ static void print(PfServe *c, const uint8_t *p, uint32_t n) {
     c->fs.print(c->fs.ctx, line, m);
 }
 
+static int32_t open_readonly(PfServe *c, const char *path, void **fh, uint64_t *size) {
+    if (!c->fs.open(c->fs.ctx, path, fh, size)) return PF_OK;
+    missing(c, path);
+    return PF_EFAILED;
+}
+
 static int32_t open_file(PfServe *c, const char *path, uint32_t *fd) {
     void *fh = 0;
     uint64_t size = 0;
-    const int rc = c->fs.open(c->fs.ctx, path, &fh, &size);
-    if (rc) {
-        missing(c, path);
-        return PF_EFAILED;
-    }
+    if (open_readonly(c, path, &fh, &size)) return PF_EFAILED;
     for (uint32_t i = 0; i < PF_SERVE_FILES; ++i) {
         if (c->file[i].used) continue;
         c->file[i].used = 1;
@@ -183,6 +198,16 @@ static int32_t std_fopen(PfServe *c, const PfCall *k, uint32_t *fd) {
     return open_file(c, (const char *)k->in[1].p, fd);
 }
 
+static int env_path(PfServe *c, const char *dir, size_t n, const PfBuf *name) {
+    if (n >= sizeof c->path) return 0;
+    const int slash = n && dir[n - 1] != '/';
+    if (n + slash + name->n > sizeof c->path) return 0;
+    memcpy(c->path, dir, n);
+    if (slash) c->path[n++] = '/';
+    memcpy(c->path + n, name->p, name->n);
+    return 1;
+}
+
 static int32_t std_fopen_env(PfServe *c, const PfCall *k, uint32_t *fd) {
     if (k->in_count < 5 || k->out_count < 1 || k->out[0].n < 4) return PF_EBADPARM;
     if (!text_arg(&k->in[1]) || !text_arg(&k->in[3]) || !text_arg(&k->in[4])) return PF_EBADPARM;
@@ -195,14 +220,83 @@ static int32_t std_fopen_env(PfServe *c, const PfCall *k, uint32_t *fd) {
      * (c->path), not the frame: fopen_with_env runs under the serve thread's deep open chain. */
     const char *list = c->fs.getenv ? c->fs.getenv(c->fs.ctx, (const char *)k->in[1].p) : 0;
     if (!list) return PF_EFAILED;
-    char *const path = c->path;
-    uint32_t n = 0;
-    for (; list[n] && n + 1 < PF_SERVE_PATH_MAX; ++n) path[n] = list[n];
-    if (n && path[n - 1] != '/') path[n++] = '/';
-    const uint32_t rest = k->in[3].n;                       /* name's bytes, NUL included */
-    if (n + rest > PF_SERVE_PATH_MAX) return PF_EFAILED;
-    memcpy(path + n, k->in[3].p, rest);
-    return open_file(c, path, fd);
+    if (!env_path(c, list, strlen(list), &k->in[3])) return PF_EFAILED;
+    return open_file(c, c->path, fd);
+}
+
+static int32_t open_map_env(PfServe *c, const PfCall *k, void **fh, uint64_t *size) {
+    const PfBuf *name = &k->in[3];
+    if (name->p[0] == '/') return open_readonly(c, (const char *)name->p, fh, size);
+    const char *dir = c->fs.getenv ? c->fs.getenv(c->fs.ctx, (const char *)k->in[1].p) : 0;
+    if (!dir) return PF_EFAILED;
+    const PfBuf *delim = &k->in[2];
+    size_t separators = 0;
+    while (separators < delim->n && delim->p[separators]) ++separators;
+    for (;;) {
+        size_t n = 0;
+        while (dir[n] && !memchr(delim->p, (unsigned char)dir[n], separators)) ++n;
+        if (env_path(c, dir, n, name) && !open_readonly(c, c->path, fh, size)) return PF_OK;
+        if (!dir[n]) return PF_EFAILED;
+        dir += n + 1;
+    }
+}
+
+static int32_t std_fopen_fd(PfServe *c, const PfCall *k) {
+    if (!c->fs.filemap) {
+        c->file_map_fallbacks++;
+        return PF_EUNSUPPORTED;
+    }
+    const int env = k->method == 36;
+    const unsigned name = env ? 3 : 1, mode = name + 1;
+    if (k->in_count <= mode || k->in[0].n < (env ? 20u : 12u) || k->out_count < 1 || k->out[0].n < 8)
+        return PF_EBADPARM;
+    if (!text_arg(&k->in[name]) || !text_arg(&k->in[mode]) || (env && !text_arg(&k->in[1]))) return PF_EBADPARM;
+    if (write_mode(&k->in[mode])) {
+        c->refused++;
+        return PF_EUNSUPPORTED;
+    }
+    void *fh = 0;
+    uint64_t size = 0;
+    const int32_t opened = env ? open_map_env(c, k, &fh, &size) : open_readonly(c, (const char *)k->in[name].p, &fh, &size);
+    if (opened) return opened;
+    uint32_t i = 0;
+    while (i < PF_SERVE_MAPS && c->map[i].used) ++i;
+    int32_t rc = PF_EBADSIZE;
+    if (size && size <= PF_INIT_FILELEN_MAX && size <= UINT32_MAX) {
+        rc = PF_ENOMEMORY;
+        if (i < PF_SERVE_MAPS) {
+            PfServeMap *slot = &c->map[i];
+            slot->fd = (int32_t)(PF_SERVE_MAP_FD_BASE + i);
+            rc = c->fs.filemap(c->fs.ctx, slot->fd, fh, size, &slot->pool_off, &slot->aligned_bytes,
+                               &slot->dsp_vaddr) ? PF_EFAILED : PF_OK;
+        }
+    }
+    c->fs.close(c->fs.ctx, fh);
+    if (rc) return rc;
+    PfServeMap *slot = &c->map[i];
+    slot->size = size;
+    slot->used = 1;
+    c->opens++;
+    c->file_maps++;
+    c->reads++;
+    c->bytes += size;
+    p32(k->out[0].p, (uint32_t)slot->fd);
+    p32(k->out[0].p + 4, (uint32_t)size);
+    return PF_OK;
+}
+
+static int32_t std_fclose_fd(PfServe *c, const PfCall *k) {
+    if (k->in_count < 1 || k->in[0].n < 8) return PF_EBADPARM;
+    const int32_t fd = (int32_t)g32(k->in[0].p + 4);
+    for (uint32_t i = 0; i < PF_SERVE_MAPS; ++i) {
+        PfServeMap *slot = &c->map[i];
+        if (!slot->used || slot->fd != fd) continue;
+        const int rc = c->fs.fileunmap ? c->fs.fileunmap(c->fs.ctx, fd, slot->pool_off, slot->aligned_bytes,
+                                                       slot->dsp_vaddr) : 0;
+        slot->used = 0;
+        return rc ? PF_EFAILED : PF_OK;
+    }
+    return PF_EBADPARM;
 }
 
 static int32_t read_bytes(PfServe *c, PfServeFile *f, uint8_t *to, uint32_t n) {
@@ -377,10 +471,8 @@ static int32_t apps_std(PfServe *c, const PfCall *k) {
         c->refused++;
         return PF_EUNSUPPORTED;
     case 31: return std_stat(c, k);
-    case 34: case 35: case 36:                    /* fd-based mmap I/O requires the Linux fd map protocol */
-        // _rtld_map_object recognizes bare 20 from fopen_with_env_fd and retries via the stream ABI.
-        c->file_map_fallbacks++;
-        return PF_EUNSUPPORTED;
+    case 34: case 36: return std_fopen_fd(c, k);
+    case 35: return std_fclose_fd(c, k);
     default: return unknown_call(c, PF_LOCAL_STD, k->method, "apps_std");
     }
 }

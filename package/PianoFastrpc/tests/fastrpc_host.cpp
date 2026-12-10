@@ -541,7 +541,7 @@ static void serve(void)
 {
     struct Named {const char *text;};
     MemState mem = {0, 0, 0, 0};
-    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap};
+    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr};
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");
     CHECK_S(c.result, -1);
@@ -866,7 +866,7 @@ static void serve(void)
 static void rtld_reopen(void)
 {
     MemState mem{};
-    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap};
+    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap, nullptr, nullptr};
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");
     PfCall call{};
@@ -1070,7 +1070,7 @@ static void loader_stream(const char *fixture)
             return pf_vfs_read(kStreamPath, off, to, n);
         },
         [](void *ctx, void *) {++*static_cast<unsigned *>(ctx);},
-        memGetenv, nullptr, nullptr
+        memGetenv, nullptr, nullptr, nullptr, nullptr
     };
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");

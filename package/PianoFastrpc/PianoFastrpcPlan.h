@@ -123,6 +123,7 @@ static inline int pf_park_retry_pending(int32_t state, uint32_t generation, uint
 #define PF_ATTR_SECUREMAP 1u
 /* map flags the mmap request may carry */
 #define PF_MMAP_ADD_PAGES 0x1000u    /* apps_mem rflags: the application processor gives the pages */
+#define PF_MAP_FD 2u                 /* INIT_MEM_MAP: register a file descriptor */
 #define PF_INIT_FILELEN_MAX (2u * 1024u * 1024u)
 #define PF_INIT_NAME_MAX 128u
 
