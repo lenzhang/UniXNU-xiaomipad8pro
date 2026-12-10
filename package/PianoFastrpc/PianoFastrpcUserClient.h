@@ -10,7 +10,7 @@ class PianoFastrpcUserClient : public IOUserClient {
     OSDeclareDefaultStructors(PianoFastrpcUserClient)
 public:
     static PianoFastrpcUserClient *withTask(task_t task);
-    bool initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) override;
+    using IOUserClient::initWithTask;
     bool initWithTask(task_t owningTask, void *securityToken, UInt32 type) override;
     IOReturn clientClose() override;
     bool start(IOService *provider) override;

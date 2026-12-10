@@ -188,23 +188,21 @@ const IOExternalMethodDispatch PianoFastrpcUserClient::sMethods[7] = {
 };
 
 PianoFastrpcUserClient *PianoFastrpcUserClient::withTask(task_t task) {
-    PianoFastrpcUserClient *client = new PianoFastrpcUserClient;
-    if (!client || !client->initWithTask(task, nullptr, 0)) {
+    PianoFastrpcUserClient *client = OSTypeAlloc(PianoFastrpcUserClient);
+    if (!client || !client->initWithTask(task, nullptr, 0, nullptr)) {
         if (client) client->release();
         return nullptr;
     }
     return client;
 }
 
-bool PianoFastrpcUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) {
-    if (!IOUserClient::initWithTask(owningTask, securityToken, type, properties)) return false;
+bool PianoFastrpcUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type) {
+    // The inherited four-argument initializer calls this overload virtually.
+    if (!IOUserClient::initWithTask(owningTask, securityToken, type)) return false;
     fTask = owningTask;
     fScratch = IOMallocData(sizeof(PfUcScratch));
     if (!fScratch) return false;
     return true;
-}
-bool PianoFastrpcUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type) {
-    return initWithTask(owningTask, securityToken, type, nullptr);
 }
 
 IOReturn PianoFastrpcUserClient::clientClose() {
