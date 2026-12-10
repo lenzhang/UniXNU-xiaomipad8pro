@@ -13,6 +13,9 @@
 #   healthy    piano-boot-guard=60                                  healthy at 60 s, restart reason normal; stays up
 #   latehang   piano-boot-guard=60 piano-boot-guard-test=hang-at=100  healthy, then the hang -> the INSTALLED system boots
 #   sleep      piano-boot-guard=60 + three test suspends (k27 0062)  the watchdog stays held across the wake windows
+#   retry      piano-boot-guard=60 piano-boot-guard-retry=2 piano-boot-guard-test=hang-at=40  k27 0145: a RAM image never
+#              retries (data-persist=0): the hang still parks in ABL fastboot on the first reset, the count cell untouched;
+#              the retry itself needs the installed (ESP) boot of docs/boot-guard.md "The installed boot's retry"
 #
 # Inputs (this repository's out/ unless set): GUARD_KC (out/k27/kc-k27-native.bin, built by
 # `K27_KERNEL=<kernel-k27-0063-native.macho> PIANO_GPU=2 PIANO_VMM_PRESENT=0 tooling/k27/build-native-image.sh`), GUARD_ADT
@@ -27,9 +30,10 @@ SEED=${GUARD_SEED:-out/turnip-a830/stage/scratch-data.img}
 TRUST=${GUARD_TRUST:-out/turnip-a830/stage/kernel.macho.trustcache}
 for f in "$KC" "$ADT" "$FD" "$SEED" "$TRUST"; do [ -f "$f" ] || { echo "build-guard-test-images: $f is missing" >&2; exit 1; }; done
 grep -a -q "piano-boot-guard: healthy after" "$KC" || { echo "build-guard-test-images: $KC's kernel has no k27 0063" >&2; exit 1; }
+grep -a -q "piano-boot-guard: retry count cleared" "$KC" || { echo "build-guard-test-images: $KC's kernel has no k27 0145 (the retry)" >&2; exit 1; }
 BASE="piano-gpu=2 piano-gpu-delay=20 panic_on_crash_disabled=1 piano-power=1 piano-usb=2 piano-input=1 ${GUARD_EXTRA:-}"
 G="piano-boot-guard=60"
-ORDER="ping0 hang nohealth healthy latehang sleep"
+ORDER="ping0 hang nohealth healthy latehang sleep retry"
 image() {
   case $1 in
     ping0)    A="$G piano-boot-guard-ping=0" ;;
@@ -38,6 +42,7 @@ image() {
     healthy)  A="$G" ;;
     latehang) A="$G piano-boot-guard-test=hang-at=100" ;;
     sleep)    A="$G piano-sleep=1 piano-sleep-state=1 piano-sleep-test=90 piano-sleep-test-count=3 piano-sleep-max=30" ;;
+    retry)    A="$G piano-boot-guard-retry=2 piano-boot-guard-test=hang-at=40" ;;
     *) return 1 ;;
   esac
 }
