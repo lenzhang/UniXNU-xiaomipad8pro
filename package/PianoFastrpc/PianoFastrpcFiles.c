@@ -200,7 +200,7 @@ static int32_t std_fopen(PfServe *c, const PfCall *k, uint32_t *fd) {
 
 static int env_path(PfServe *c, const char *dir, size_t n, const PfBuf *name) {
     if (n >= sizeof c->path) return 0;
-    const int slash = n && dir[n - 1] != '/';
+    const size_t slash = n && dir[n - 1] != '/';
     if (n + slash + name->n > sizeof c->path) return 0;
     memcpy(c->path, dir, n);
     if (slash) c->path[n++] = '/';
@@ -224,17 +224,21 @@ static int32_t std_fopen_env(PfServe *c, const PfCall *k, uint32_t *fd) {
     return open_file(c, c->path, fd);
 }
 
+static int delimiter_byte(const PfBuf *delim, uint8_t ch) {
+    for (uint32_t i = 0; i < delim->n && delim->p[i]; ++i)
+        if (delim->p[i] == ch) return 1;
+    return 0;
+}
+
 static int32_t open_map_env(PfServe *c, const PfCall *k, void **fh, uint64_t *size) {
     const PfBuf *name = &k->in[3];
     if (name->p[0] == '/') return open_readonly(c, (const char *)name->p, fh, size);
     const char *dir = c->fs.getenv ? c->fs.getenv(c->fs.ctx, (const char *)k->in[1].p) : 0;
     if (!dir) return PF_EFAILED;
     const PfBuf *delim = &k->in[2];
-    size_t separators = 0;
-    while (separators < delim->n && delim->p[separators]) ++separators;
     for (;;) {
         size_t n = 0;
-        while (dir[n] && !memchr(delim->p, (unsigned char)dir[n], separators)) ++n;
+        while (dir[n] && !delimiter_byte(delim, (uint8_t)dir[n])) ++n;
         if (env_path(c, dir, n, name) && !open_readonly(c, c->path, fh, size)) return PF_OK;
         if (!dir[n]) return PF_EFAILED;
         dir += n + 1;
