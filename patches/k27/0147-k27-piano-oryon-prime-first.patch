@@ -1,0 +1,287 @@
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index 117ab4778..44237db9a 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -216,6 +216,15 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_level,
+ extern uint64_t piano_prime_idle_picks;
+ SYSCTL_QUAD(_machdep, OID_AUTO, piano_prime_idle_picks, CTLFLAG_RD | CTLFLAG_LOCKED,
+     &piano_prime_idle_picks, "Times edge-prime-cpu selected an eligible idle Prime core");
++
++#if __AMP__ && !CONFIG_SCHED_EDGE
++extern uint64_t piano_prime_pset_picks;
++extern uint64_t piano_prime_spill_picks;
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_prime_pset_picks, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_prime_pset_picks, "Prime-first dispatches to an idle Prime CPU");
++SYSCTL_QUAD(_machdep, OID_AUTO, piano_prime_spill_picks, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_prime_spill_picks, "Prime-first dispatches that used an idle CPU in the other pset");
++#endif
+ #endif
+ 
+ /* piano (k27 0136): the memory KPI (osfmk/arm64/piano_vm_kpi.c) and what k27 0130/0131 told the VM, readable without
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index 61368d77c..af495c6c5 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -43,6 +43,7 @@
+ #include <kern/sched_common.h>
+ #include <kern/sched_prim.h>
+ #include <kern/sched_rt.h>
++#include <kern/startup.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/thread_group.h>
+@@ -180,6 +181,78 @@ const struct sched_dispatch_table sched_amp_dispatch = {
+ extern processor_set_t ecore_set;
+ extern processor_set_t pcore_set;
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++TUNABLE(int, piano_oryon_prime_first, "piano-oryon-prime-first", 1);
++SECURITY_READ_ONLY_LATE(static processor_set_t) piano_oryon_base_pset;
++SECURITY_READ_ONLY_LATE(static processor_set_t) piano_oryon_prime_pset;
++uint64_t piano_prime_pset_picks;
++uint64_t piano_prime_spill_picks;
++
++static processor_set_t
++piano_oryon_preferred_pset(thread_t thread)
++{
++	if (!piano_oryon_prime_first || !piano_oryon_base_pset || !piano_oryon_prime_pset ||
++	    thread->sched_pri >= BASEPRI_RTQUEUES || (thread->state & TH_IDLE) ||
++	    thread->bound_processor != PROCESSOR_NULL ||
++	    thread->th_bound_pset_id != THREAD_BOUND_PSET_NONE ||
++	    thread->affinity_set != AFFINITY_SET_NULL) {
++		return PROCESSOR_SET_NULL;
++	}
++
++	switch (thread->th_sched_bucket) {
++	case TH_BUCKET_FIXPRI:
++	case TH_BUCKET_SHARE_FG:
++#if CONFIG_SCHED_CLUTCH
++	case TH_BUCKET_SHARE_IN:
++#endif
++	case TH_BUCKET_SHARE_DF:
++		return piano_oryon_prime_pset;
++	case TH_BUCKET_SHARE_UT:
++	case TH_BUCKET_SHARE_BG:
++		return piano_oryon_base_pset;
++	default:
++		return PROCESSOR_SET_NULL;
++	}
++}
++
++/* An unlocked hint. The chooser verifies it under the target pset's lock. */
++static bool
++piano_oryon_pset_has_idle_cpu(processor_set_t pset)
++{
++	return (os_atomic_load(&pset->cpu_state_map[PROCESSOR_IDLE], relaxed) &
++	       os_atomic_load(&pset->recommended_bitmask, relaxed)) != 0;
++}
++
++/*
++ * Check idle CPUs before the usual busy-CPU preemption/run-queue search.
++ * Enter with *locked locked and leave with the selected pset locked.
++ */
++static processor_t
++piano_oryon_choose_idle(processor_set_t *locked, processor_set_t preferred)
++{
++	processor_set_t probe = preferred;
++	do {
++		if (probe == *locked || piano_oryon_pset_has_idle_cpu(probe)) {
++			*locked = change_locked_pset(*locked, probe);
++			processor_t idle = sched_pick_idle_processor(probe);
++			if (idle != PROCESSOR_NULL) {
++				if (preferred == piano_oryon_prime_pset) {
++					if (probe == preferred) {
++						os_atomic_inc(&piano_prime_pset_picks, relaxed);
++					} else {
++						os_atomic_inc(&piano_prime_spill_picks, relaxed);
++					}
++				}
++				return idle;
++			}
++		}
++		probe = next_pset(probe);
++	} while (probe != preferred);
++
++	return PROCESSOR_NULL;
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2837 */
++
+ __attribute__((always_inline))
+ static inline run_queue_t
+ amp_main_runq(processor_t processor)
+@@ -225,6 +298,20 @@ sched_amp_processor_init(processor_t processor)
+ static void
+ sched_amp_pset_init(processor_set_t pset)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (piano_oryon_topology && pset->pset_type == PSET_AMP_P) {
++		/* Topology patch 0100 derives die_cluster_id from MPIDR Aff2. */
++		const ml_topology_info_t *topology = ml_get_topology_info();
++		switch (topology->clusters[pset->cluster_id].die_cluster_id) {
++		case 0:
++			piano_oryon_base_pset = pset;
++			break;
++		case 1:
++			piano_oryon_prime_pset = pset;
++			break;
++		}
++	}
++#endif
+ 	if (pset->pset_type == PSET_AMP_P) {
+ 		pcore_set = pset;
+ 	} else {
+@@ -633,6 +720,14 @@ pcores_recommended(thread_t thread)
+ static bool
+ sched_amp_thread_avoid_processor(processor_t processor, thread_t thread, __unused ast_t reason)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/* Reconsider a previous spill at a normal timeslice boundary. */
++	processor_set_t preferred = piano_oryon_preferred_pset(thread);
++	if (preferred != PROCESSOR_SET_NULL && !processor->first_timeslice &&
++	    preferred != processor->processor_set && piano_oryon_pset_has_idle_cpu(preferred)) {
++		return true;
++	}
++#endif
+ 	if (processor->processor_set->pset_type == PSET_AMP_E) {
+ 		if (pcores_recommended(thread)) {
+ 			return true;
+@@ -670,6 +765,21 @@ sched_amp_choose_processor(processor_set_t pset, processor_t processor, thread_t
+ 		pset_lock(nset);
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	processor_set_t preferred = piano_oryon_preferred_pset(thread);
++	if (preferred != PROCESSOR_SET_NULL && preferred->node == nset->node) {
++		processor_set_t locked = nset;
++		processor_t idle = piano_oryon_choose_idle(&locked, preferred);
++		if (idle != PROCESSOR_NULL) {
++			return idle;
++		}
++		nset = change_locked_pset(locked, nset);
++		if (!pset_is_recommended(nset)) {
++			nset = change_locked_pset(nset, next_pset(nset));
++		}
++	}
++#endif
++
+ 	/* Now that the chosen pset is definitely locked, make sure nothing important has changed */
+ 	if (!pset_is_recommended(nset)) {
+ 		pset_unlock(nset);
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+index 89d56456e..5e6f0ab7c 100644
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5122,6 +5122,44 @@ choose_processor_smt(
+ 	return PROCESSOR_NULL;
+ }
+ #else /* !CONFIG_SCHED_SMT */
++processor_t
++sched_pick_idle_processor(processor_set_t pset)
++{
++	pset_assert_locked(pset);
++	uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
++	uint64_t preferred_idle_map = idle_map & pset->perfcontrol_cpu_preferred_bitmask;
++
++	/* there shouldn't be a pending AST if the processor is idle */
++	assert((idle_map & pset->pending_AST_URGENT_cpu_mask) == 0);
++
++	/*
++	 * Look at the preferred cores first.
++	 */
++	int cpuid = sched_pick_idle_cpu(pset, preferred_idle_map, pset->cpu_preferred_last_chosen, true);
++	if (cpuid >= 0) {
++		pset->cpu_preferred_last_chosen = cpuid;
++		return processor_array[cpuid];
++	}
++
++	/*
++	 * Look at the cores that don't need to be avoided next.
++	 */
++	if (pset->perfcontrol_cpu_migration_bitmask != 0) {
++		uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
++		cpuid = sched_pick_idle_cpu(pset, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true);
++		if (cpuid >= 0) {
++			pset->cpu_preferred_last_chosen = cpuid;
++			return processor_array[cpuid];
++		}
++	}
++
++	/*
++	 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
++	 */
++	cpuid = sched_pick_idle_cpu(pset, idle_map, -1, false);
++	return cpuid >= 0 ? processor_array[cpuid] : PROCESSOR_NULL;
++}
++
+ /*
+  *	choose_processor:
+  *
+@@ -5244,44 +5282,8 @@ choose_processor(
+ 
+ 
+ 	do {
+-		/*
+-		 * Choose an idle processor, in pset traversal order
+-		 */
+-		uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
+-		uint64_t preferred_idle_map = idle_map & pset->perfcontrol_cpu_preferred_bitmask;
+-
+-		/* there shouldn't be a pending AST if the processor is idle */
+-		assert((idle_map & pset->pending_AST_URGENT_cpu_mask) == 0);
+-
+-		/*
+-		 * Look at the preferred cores first.
+-		 */
+-		int cpuid = sched_pick_idle_cpu(pset, preferred_idle_map, pset->cpu_preferred_last_chosen, true);
+-		if (cpuid >= 0) {
+-			processor = processor_array[cpuid];
+-			pset->cpu_preferred_last_chosen = cpuid;
+-			return processor;
+-		}
+-
+-		/*
+-		 * Look at the cores that don't need to be avoided next.
+-		 */
+-		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
+-			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
+-			cpuid = sched_pick_idle_cpu(pset, non_avoided_idle_map, pset->cpu_preferred_last_chosen, true);
+-			if (cpuid >= 0) {
+-				processor = processor_array[cpuid];
+-				pset->cpu_preferred_last_chosen = cpuid;
+-				return processor;
+-			}
+-		}
+-
+-		/*
+-		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+-		 */
+-		cpuid = sched_pick_idle_cpu(pset, idle_map, -1, false);
+-		if (cpuid >= 0) {
+-			processor = processor_array[cpuid];
++		processor = sched_pick_idle_processor(pset);
++		if (processor != PROCESSOR_NULL) {
+ 			return processor;
+ 		}
+ 
+@@ -5298,6 +5300,7 @@ choose_processor(
+ 			active_map &= ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
+ 		}
+ 
++		int cpuid;
+ 		active_map = bit_ror64(active_map, (pset->last_chosen + 1));
+ 		for (int rotid = lsb_first(active_map); rotid >= 0; rotid = lsb_next(active_map, rotid)) {
+ 			cpuid = ((rotid + pset->last_chosen + 1) & 63);
+diff --git a/osfmk/kern/sched_prim.h b/osfmk/kern/sched_prim.h
+index 9bab2da39..27b2c189c 100644
+--- a/osfmk/kern/sched_prim.h
++++ b/osfmk/kern/sched_prim.h
+@@ -316,6 +316,9 @@ extern processor_t      choose_processor_smt(
+ 	thread_t                       thread,
+ 	sched_options_t               *options);
+ #else /* !CONFIG_SCHED_SMT */
++/* Choose an idle CPU within the locked pset. */
++extern processor_t      sched_pick_idle_processor(processor_set_t pset);
++
+ /* Choose the best processor to run a thread */
+ extern processor_t      choose_processor(
+ 	processor_set_t                pset,

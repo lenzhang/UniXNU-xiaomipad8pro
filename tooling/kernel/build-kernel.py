@@ -74,6 +74,7 @@ def toolchain():
     env = dict(os.environ)
     env['DEVELOPER_DIR'] = env.get('DEVELOPER_DIR') or run('xcode-select', '-p', capture=True).strip()
     env.setdefault('JOBS', str(os.cpu_count() or 4))
+    env.setdefault('K27_BUILD_WERROR', '0')
     gsed = Path(env.get('K27_GNU_SED_BIN', '/opt/homebrew/opt/gnu-sed/libexec/gnubin'))
     if not (gsed / 'sed').is_file():
         raise ValueError('set K27_GNU_SED_BIN to the directory containing GNU sed as sed')
@@ -85,6 +86,8 @@ def toolchain():
             'sdk_build': run('xcrun', '-sdk', 'iphoneos', '--show-sdk-build-version', capture=True, env=env).strip(),
             'clang': run(compiler, '--version', capture=True, env=env).strip(),
             'clang_sha256': inputs.sha256(compiler)}
+    if env['K27_BUILD_WERROR'] == '1':
+        info['build_werror'] = True
     return env, info
 
 

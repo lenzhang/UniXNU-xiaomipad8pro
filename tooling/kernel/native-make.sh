@@ -17,7 +17,9 @@ cpu=$platform/ArmCpu/libArmCpu.a
 
 export KERNEL_SDKROOT=$fakeroot
 export XNU_AVAILABILITY_PL=$fakeroot/usr/local/libexec/availability.pl
-export CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers'
+if [ "${K27_BUILD_WERROR:-0}" != 1 ]; then
+  export CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers'
+fi
 ld="-B$root/linker -Wl,-no_fixup_chains -Wl,-threaded_starts_section"
 ld+=" -L$fakeroot/usr/local/lib/kernel -lfirehose_kernel -Wl,-force_load,$dt -Wl,-force_load,$cpu"
 archives=
@@ -34,7 +36,7 @@ make -C "$xnu" build SDKROOT=iphoneos ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=BCM2837
   DEPLOYMENT_TARGET_FLAGS="-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX" \
   DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,26.0" \
   RC_DARWIN_KERNEL_VERSION=27.0.0 RC_ProjectSourceVersion=12377.121.6 \
-  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR=0 MAKEJOBS=-j"${JOBS:-10}" \
+  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${K27_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-10}" \
   KDKROOT="$kdk" CFLAGS_EXTRA="$cflags" LD_KERNEL_ARCHIVES="$ld" XNU_EXTERNAL_KERNEL_ARCHIVES="$archives" \
   "pe_init.o_CFLAGS_ADD=-DXNU_DT_PANIC_REGION=1" "start.o_SFLAGS_ADD=-DXNU_NATIVE_ARCH_TIMER=1" \
   "copyio.o_CFLAGS_ADD=-march=armv8.1-a" "pcb.o_CFLAGS_ADD=-march=armv8.1-a" "platform_tests.o_CFLAGS_ADD=-march=armv8.1-a" \
