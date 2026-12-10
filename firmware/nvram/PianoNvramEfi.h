@@ -58,6 +58,7 @@ PianoNvramRestore (EFI_HANDLE Volume, UINT8 *Chosen, UINTN Size, CHAR8 *CommandL
 {
   PnProperty Map = pn_property (Chosen, Size, PN_MAP_PROPERTY);
   if (Map.length != PN_HANDOFF) { return; }
+  BOOLEAN NeedFlattened = (Map.bytes[PN_NEED_FLATTENED] & 1) != 0;
   ZeroMem (Map.bytes + PN_BIND, PN_HANDOFF - PN_BIND);
   PnProperty Line = {(UINT8 *)CommandLine, (unsigned)LineSize};
   PnProperty Tail = pn_tail (Chosen, Size, Line);
@@ -79,6 +80,7 @@ PianoNvramRestore (EFI_HANDLE Volume, UINT8 *Chosen, UINTN Size, CHAR8 *CommandL
 
   PnExtent Extent;
   if (pn_find_extent (PianoNvramRead, Disk, Map.bytes, &Esp, Disk->Media->LastBlock, Scratch, &Extent) &&
+      (!NeedFlattened || (pn_get32 (Scratch + 72) & 1)) &&
       pn_boot_extent (Line, Tail, Map.bytes, &Extent)) {
     UINT8 *Region = Scratch + PN_SLOT;
     for (unsigned Slot = 0; Slot < PN_SLOTS; ++Slot) {

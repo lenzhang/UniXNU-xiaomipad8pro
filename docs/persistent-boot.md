@@ -16,7 +16,7 @@
   throughput tests have a separately confirmed, disposable scratch window. The owner's Data store stays protected.
   M5 `data-store-write-back=1` remains opt-in. Both write-back and queue mode default to `0`.
 
-[Project hard rules](PROJECT-MAP.md#6-hard-rules) · [Data store and scratch tooling](data-store.md#6-tooling)
+[Project hard rules](PROJECT-MAP.md#6-hard-rules) · [Data store and scratch tooling](data-store.md#6-tooling) · [Persistent NVRAM Path B](nvram-path-b.md)
 
 ## Data-loss risks and the never-copy list
 

@@ -31,7 +31,8 @@ def stage(boot_args, adt, binding, seed, store, args, kc, *, prior=b''):
         lba = pages = 0
     valid = (valid_binding and store.get('partition') in ('linux_data', 'macos_data') and
              store.get('first_lba') == lba and seed['pages'] == pages and
-             seed['identity_sha256'] == raw[40:72].hex() and named.get('data-persist') == '2' and
+             named.get('data-persist') == '2' and
+             named.get('native-ufs-root') == '1' and named.get('native-ufs-probe', '0') == '0' and
              named.get('native-ufs-root-part') != store.get('partition') and
              all(named.get(k, '0') == '0' for k in ('data-store-replace', 'sheng-data-reset')) and
              KC_MARKER in (kc if isinstance(kc, bytes) else kc.read_bytes()))
@@ -43,6 +44,11 @@ def stage(boot_args, adt, binding, seed, store, args, kc, *, prior=b''):
         if binding is not None:
             raise SystemExit('NVRAM binding requires the matching read-write Data store, CHRP proxy and Path B kernel collection')
         return boot_args.serialize(root), None
-    props.append([PROP, HANDOFF_BYTES, raw.ljust(HANDOFF_BYTES, b'\0'), None])
+    needs_flattened = seed['identity_sha256'] != raw[40:72].hex()
+    # An alternate seed may only resume a self-contained store. The loader
+    # checks the live Data header flag before reading the NVRAM slots.
+    payload = raw.ljust(HANDOFF_BYTES - 1, b'\0') + bytes([needs_flattened])
+    props.append([PROP, HANDOFF_BYTES, payload, None])
     return boot_args.serialize(root), {'binding_sha256': hashlib.sha256(raw).hexdigest(),
-                                       'region_blocks': 8, 'data_first_lba': lba}
+                                       'region_blocks': 8, 'data_first_lba': lba,
+                                       'requires_self_contained_data': needs_flattened}

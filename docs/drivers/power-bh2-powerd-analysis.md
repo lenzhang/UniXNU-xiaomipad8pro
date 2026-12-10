@@ -648,6 +648,10 @@ the sync error would obscure that contract and is not recommended.
 
 ### Path B: bounded controller plus owned storage and early restore
 
+The 2026-12-10 owner directive promotes Path B for the installed line. The implementation
+uses the Data tail reserve, early CHRP proxy restore and a NativeUfs controller.
+[Persistent NVRAM Path B](../nvram-path-b.md)
+
 **Storage choice.** Prefer a separately allocated 32 KiB region in the unused
 part of the owner `linux_data` tail reserve, with a versioned layout record and
 two 16 KiB slots. This is a proposed allocation, not permission to use an
@@ -805,11 +809,9 @@ loss window explicit; committed history can lag current telemetry. Budget
 exhaustion leaves the last valid slot readable and reports persistence degraded;
 it never reports a new durable commit or affects battery/charging telemetry.
 
-Path B offers continuity of software capacity history and cycle anchors, at
-the cost of a storage format, early loader changes, transaction/error recovery,
-scope/security review and lifetime maintenance tooling. Those costs outweigh
-the demonstrated live BH-2 need today. Path A is ready for an opt-in promotion
-decision; Path B requires a separate authorization and qualification lane.
+The 2026-11-27 decision kept Path A for the demonstrated live BH-2 need.
+Path B adds continuity of software capacity history and cycle anchors through
+the review and implementation authorized on 2026-12-10.
 
 Host validation for this documentation-only lane (2026-11-27):
 
@@ -821,11 +823,14 @@ Host validation for this documentation-only lane (2026-11-27):
 
 ## Fix-image gate
 
-**Durable `IONVRAMController`: HOLD until explicitly authorized.** The saved
+**Path B promotion was authorized on 2026-12-10.** The active line carries the
+host-tested implementation. Physical activation is subject to the
+[Path B fix-image gate](../nvram-path-b.md#fix-image-gate).
+
+The saved
 `v131y12u-bh2-opt1` RAM PASS clears the live options-routing/healthy-output gate;
 it does not clear durable-storage, reboot, fault/authentication or physical-pack
-replacement gates. Recommend Path A with an explicit volatile-history contract.
-This analysis does not promote a daily profile or enable either publisher flag.
+replacement gates. At the time, Path A was the qualified choice for volatile history.
 
 For a later authorized Path A image, carry the
 [single-site platform patch](../../patches/armdtplatform/0001-exclude-options-from-createNubs.patch)

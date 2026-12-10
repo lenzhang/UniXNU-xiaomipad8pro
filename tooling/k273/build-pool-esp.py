@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """The installed ESP plus one entry, macos-27.3-pool, the new default (T-20, the unified System and Data layout).
-The pool entry boots the base's kernel collection, trust cache and Data seed. Its ADT changes in exactly two places: the System volume's UUID
-inside /chosen/root-matching (the root XNU waits for) and /chosen/owner-systemos-uuid (the SystemOS union): the UUIDs of the two
-copies tooling/pool/pool-device.sh made and verified in the owner's Data container, read from that run's state file, never typed in.
+The pool entry boots the base's kernel collection, trust cache and Data seed. Its ADT patches /chosen/root-matching
+(the root XNU waits for) and /chosen/owner-systemos-uuid (the SystemOS union) with the UUIDs of the two copies tooling/pool/pool-device.sh made and verified in the owner's Data container, read from that run's state file, never typed in.
 Every file of the base stays byte for byte (the base's macos-27.3 entry is the rollback: one menu choice, or the base ESP written
 back), and unixnu.toml gains the pool entry as the default. Use --arg native-ufs-pool-only=1 --drop-arg native-ufs-root-part and
-explicit Data bindings to boot directly from a resumed pool. Boot-argument edits apply to the pool entry.
+explicit Data bindings to boot directly from a resumed pool. Boot-argument edits and an optional --nvram-binding apply to the pool entry.
 
   build-pool-esp.py --base OUT/esp-k273-v131y10.json --state WORK/state.env [--name esp-k273-v131y10-pool] [--out out/persistent]
   build-pool-esp.py --base ... --placeholder OS_UUID SYSTEMOS_UUID --out DIR   (a test artifact: refused under out/persistent, its
@@ -27,6 +26,7 @@ from pathlib import Path
 D = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(D / 'tooling/persist'))
 import common  # noqa: E402
+import nvram_path_b  # noqa: E402
 
 spec = importlib.util.spec_from_file_location('boot_args', D / 'tooling/adt/boot_args.py')
 boot_args = importlib.util.module_from_spec(spec)
@@ -125,6 +125,7 @@ def main():
                    help='the ESP size in 4096-byte blocks (default: the base record\'s partition, else the pad1 1 GiB); the '
                         'triple-os ESP of every capacity class is 2 GiB = 524288 (layout_pad2.ESP_BLOCKS)')
     p.add_argument('--store-bounds', type=int, nargs=2, metavar=('FIRST', 'LAST'), help='inclusive LBAs of the pool Data partition')
+    p.add_argument('--nvram-binding', type=Path, help='provisioned Path B binding from a verified owner disk image')
     p.add_argument('--ubuntu-dir', type=Path, metavar='DIR', help='add the Ubuntu EFI-stub payload when the base has no Ubuntu entry')
     p.add_argument('--state', type=Path, help='pool-device.sh\'s state.env of the verified copies')
     p.add_argument('--placeholder', nargs=2, metavar=('OS_UUID', 'SYSTEMOS_UUID'),
@@ -206,6 +207,12 @@ def build(a, base, base_img, image, state, uuids, state_sha):
             raise SystemExit(str(exc)) from None
     elif a.store_bounds:
         raise SystemExit('--store-bounds requires pool-only')
+    nvram = None
+    if a.nvram_binding is not None or nvram_path_b.PROP.encode() in new_adt:
+        effective, _ = boot_args.merged(line, new_adt)
+        new_adt, nvram = nvram_path_b.stage(boot_args, new_adt, a.nvram_binding,
+                                          seed_info or common.seed_info(files[seed]),
+                                          store or base.get('store') or {}, effective.split(), files[kc])
     ubuntu = None
     ubuntu_files = {}
     if a.ubuntu_dir is not None:
@@ -308,7 +315,9 @@ def build(a, base, base_img, image, state, uuids, state_sha):
         raise SystemExit(f'{image}: ' + '; '.join(problems))
 
     record = dict(base)
+    record.pop('nvram_path_b', None)
     record.update({
+        **({'nvram_path_b': nvram} if nvram else {}),
         **geometry,
         'status': 'OFFLINE_BUILD_NOT_DEVICE_TESTED' if state else 'TEST_PLACEHOLDER_NOT_FOR_INSTALL',
         'kind': 'k273-pool', 'image': image.name, 'bytes': image.stat().st_size, 'sha256': common.sha(image),

@@ -51,8 +51,9 @@ int main(int argc, char **argv)
     }
     int install = !strcmp(argv[1], "install");
     int capture = !strcmp(argv[1], "capture");
-    FILE *file = fopen(argv[2], install ? "r+b" : "rb");
     struct stat st;
+    if (lstat(argv[2], &st) || !S_ISREG(st.st_mode)) fail("a regular offline image is required");
+    FILE *file = fopen(argv[2], install ? "r+b" : "rb");
     if (!file || fstat(fileno(file), &st) || !S_ISREG(st.st_mode) || st.st_size < 4096 * 6 ||
         st.st_size % PN_BLOCK || (uint64_t)st.st_size / PN_BLOCK > UINT32_MAX + UINT64_C(1))
         fail("a regular 4 KiB LBA disk image is required");

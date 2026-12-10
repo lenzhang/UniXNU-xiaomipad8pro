@@ -3,6 +3,7 @@
 // path to WRITE(10) here is a leased slot scoped to the verified eight LBAs.
 
 static_assert (unsigned (kDataMax) >= PN_SLOT, "NVRAM uses the transport's bounded bounce slot");
+static_assert (PN_TAIL_GUARD == kLogReserveBlocks + kExportBlocks, "NVRAM must stay below the log and export");
 // Charge the maximum number of rings even when link recovery has to replay a
 // write. There are no additional SCSI busy retries on this aperture.
 static_assert (PN_ATTEMPT_CHARGE >= kUfsRequeueMax + 1, "NVRAM wear must include link requeues");
@@ -92,7 +93,8 @@ private:
   uint8_t binding[PN_BIND] {};
   uint64_t excluded = 0, interval = 0, last = 0;
   unsigned attempts = 0, mutableBytes = 0;
-  bool stopped = false, pending = false, busy = false, uncertain = false;
+  PnQueue queue {};
+  bool stopped = false;
 
   PnRecovery recover (PnIo io);
   void report (IOReturn status);
@@ -157,6 +159,11 @@ void PianoNvramController::report (IOReturn status)
 IOReturn PianoNvramController::read (IOByteCount offset, UInt8 *buffer, IOByteCount length)
 {
   if (!buffer || offset > PN_BANK || length > PN_BANK - offset) return kIOReturnBadArgument;
+  if (!shutdownContextSafe ()) {
+    // CHRP examines the header even when read fails.
+    memset (buffer, 0, length);
+    return kIOReturnNotReady;
+  }
   IOLockLock (mutex);
   memcpy (buffer, buffers->committed + offset, length);
   IOLockUnlock (mutex);
@@ -178,16 +185,12 @@ IOReturn PianoNvramController::write (IOByteCount offset, UInt8 *buffer, IOByteC
       result = kIOReturnBadArgument;
     } else if (used > mutableBytes) {
       result = kIOReturnNoSpace;
-    } else if (!busy && !uncertain && !memcmp (buffers->incoming, buffers->committed, PN_BANK)) {
-      pending = false;
-      result = rejected == excluded ? kIOReturnSuccess : kIOReturnUnsupported;
-    } else if (pn_budget_allows (&state, attempts)) {
-      memcpy (buffers->pending, buffers->incoming, PN_BANK);
-      pending = true;
-      thread_call_enter_delayed (call, last + interval);
-      result = rejected == excluded ? kIOReturnBusy : kIOReturnUnsupported;
     } else {
-      result = kIOReturnNoSpace;
+      const int action = pn_submit (&queue, buffers->committed, buffers->incoming, buffers->pending,
+                                    pn_budget_allows (&state, attempts));
+      if (action == PN_QUEUED) thread_call_enter_delayed (call, last + interval);
+      result = action == PN_LIMITED ? kIOReturnNoSpace : rejected != excluded ? kIOReturnUnsupported :
+               action == PN_UNCHANGED ? kIOReturnSuccess : kIOReturnBusy;
     }
   }
   IOLockUnlock (mutex);
@@ -197,7 +200,7 @@ IOReturn PianoNvramController::write (IOByteCount offset, UInt8 *buffer, IOByteC
 void PianoNvramController::flush ()
 {
   IOLockLock (mutex);
-  if (stopped || !pending || !pn_budget_allows (&state, attempts) || hostShuttingDown ()) {
+  if (stopped || !queue.pending || !pn_budget_allows (&state, attempts) || hostShuttingDown ()) {
     IOLockUnlock (mutex);
     return;
   }
@@ -207,7 +210,7 @@ void PianoNvramController::flush ()
     IOLockUnlock (mutex);
     return;
   }
-  busy = true;
+  queue.busy = 1;
   memcpy (buffers->work, buffers->pending, PN_BANK);
   PnRecovery next = state;
   const pn32 floor = state.budget;
@@ -245,27 +248,22 @@ void PianoNvramController::flush ()
         }
       }
       if (verified) status = kIOReturnSuccess;
+    } else if (!gHost.ready || gHost.poisoned || !gStoreGeometryValid) {
+      next.safeBudget = 0;
+      status = kIOReturnNotReady;
     }
   }
 
   IOLockLock (mutex);
-  busy = false;
   if (started) ++attempts;
   if (status != kIOReturnBusy) last = mach_absolute_time ();
   // When I/O failed after writing the reservation, keep its in-memory charge
   // until recovery obtains the disk's counter. A bad or foreign trailer
   // subsequently closes write admission, leaving the prior commit readable.
-  if (started && !verified) {
-    next.budget += PN_ATTEMPT_CHARGE;
-    uncertain = true;
-  }
+  if (started && !verified) next.budget += PN_ATTEMPT_CHARGE;
   state = next;
-  if (verified) {
-    uncertain = false;
-    memcpy (buffers->committed, buffers->work, PN_BANK);
-    pending = memcmp (buffers->pending, buffers->committed, PN_BANK) != 0;
-  }
-  if (!stopped && pending && pn_budget_allows (&state, attempts) && !hostShuttingDown ()) {
+  pn_complete (&queue, buffers->committed, buffers->pending, buffers->work, started, verified);
+  if (!stopped && queue.pending && pn_budget_allows (&state, attempts) && !hostShuttingDown ()) {
     uint64_t deadline = last + interval;
     if (status == kIOReturnBusy) clock_interval_to_deadline (1000, kMillisecondScale, &deadline);
     thread_call_enter_delayed (call, deadline);

@@ -107,8 +107,9 @@ static inline int pn_boot_writable(PnProperty line, PnProperty tail)
     // A read-only token on the loader line always wins this admission check,
     // including on kernels that do not implement an ADT argument tail.
     PnArgument raw = pn_argument(line.bytes, line.length, "data-persist");
-    if (pn_decimal(raw) != 2 || pn_decimal(pn_effective(line, tail, "data-persist")) != 2) return 0;
-    const char *const transitions[] = {"sheng-data-reset", "data-store-replace"};
+    if (pn_decimal(raw) != 2 || pn_decimal(pn_effective(line, tail, "data-persist")) != 2 ||
+        pn_decimal(pn_effective(line, tail, "native-ufs-root")) != 1) return 0;
+    const char *const transitions[] = {"sheng-data-reset", "data-store-replace", "native-ufs-probe"};
     for (unsigned i = 0; i < sizeof(transitions) / sizeof(*transitions); ++i) {
         PnArgument arg = pn_effective(line, tail, transitions[i]);
         if (arg.present && pn_decimal(arg) != 0) return 0;
@@ -127,9 +128,10 @@ static inline int pn_boot_extent(PnProperty line, PnProperty tail, const pn8 *bi
     if (root.present && pn_str(root.text, root.size, label)) return 0;
     if (!name.present) {
         PnArgument pool = pn_effective(line, tail, "native-ufs-pool-only");
-        if (pn_decimal(pool) != 1 || part->role != 2) return 0;
+        if (part->role != 2 || (pn_decimal(pool) != 1 &&
+            !pn_str(root.text, root.size, "macos_root"))) return 0;
     }
-    return (!lba.present || pn_decimal(lba) == pn_get64(bind + 72)) &&
+    return (!lba.present || !pn_decimal(lba) || pn_decimal(lba) == pn_get64(bind + 72)) &&
            (reserve.present ? pn_decimal(reserve) : 1024) == pn_reserve(bind, part) / 256 &&
            pn_reserve(bind, part) % 256 == 0;
 }

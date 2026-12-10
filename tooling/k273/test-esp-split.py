@@ -32,6 +32,7 @@ HERE = Path(__file__).resolve().parent
 D = HERE.parents[1]
 sys.path.insert(0, str(D / 'tooling/persist'))
 import common  # noqa: E402
+import nvram_path_b  # noqa: E402
 
 spec = importlib.util.spec_from_file_location('tk', D / 'tooling/persist/test-k273-only.py')
 tk = importlib.util.module_from_spec(spec)
@@ -96,11 +97,11 @@ def tail_of(image):
     return boot_args.sets(common.fat32_read(image)['files'][ADT]).get('piano-boot-args-macos')
 
 
-def pool_build(out, base, name):
+def pool_build(out, base, name, *extra):
     ids = ['10000000-0000-0000-0000-000000000001', '10000000-0000-0000-0000-000000000002']
     return subprocess.run([sys.executable, str(HERE / 'build-pool-esp.py'),
                            '--base', str(out / f'{base}.json'), '--out', str(out), '--name', name,
-                           '--placeholder', *ids], capture_output=True, text=True)
+                           '--placeholder', *ids, *extra], capture_output=True, text=True)
 
 
 def test_base_refusals(out):
@@ -148,6 +149,38 @@ def test_pool_readback(out, inputs):
           'pool readback matches the image size, checksum and file manifest')
     check(all(record['files'].get(name) == digest for name, digest in base['files'].items() if name != TOML) and
           common.sha(out / base['image']) == base['sha256'], 'pool output preserves the rollback payload and base image')
+
+
+def test_pool_path_b(out, inputs):
+    props = [('name', b'chosen\0'), ('darwinboot-memory-size', struct.pack('<Q', tk.WINDOW13)),
+             ('nvram-bank-size', struct.pack('<I', 8192)), ('nvram-bank-count', struct.pack('<I', 1)),
+             ('nvram-proxy-data', bytes(8192))]
+    props += [(name, value.encode() + b'\0') for name, (value, _, _) in pool_esp.PROPS.items()]
+    adt = tk.adt_node([('name', b'device-tree\0')], [tk.adt_node(props)])
+    kc = tk.make_kc([b'com.unixnu.driver.NativeUfs', b'com.unixnu.driver.NativeRamBlock',
+                     b'native-ufs-pool-only\0', b'NativeRamBlock: pool-only refused:',
+                     nvram_path_b.KC_MARKER], [tk.pin('PianoAudio/fs19xx.fsm', inputs['fsm'])])
+    base, _, seed = tk.make_dual(out, 'pool-nvram-base-TEST', tk.line_273(long=False),
+                                 dict(inputs, adt273=adt, kc273=kc))
+    lba = common.store_first(common.DATA_LAST, seed['store_blocks'])
+    binding = out / 'nvram-binding.bin'
+    raw = nvram_path_b.MAGIC + bytes(range(32)) + bytes.fromhex(seed['identity_sha256']) + struct.pack('<QQII', lba, seed['pages'], 1, 0)
+    binding.write_bytes(raw)
+    result = pool_build(out, 'pool-nvram-base-TEST', 'pool-nvram-TEST', '--nvram-binding', str(binding),
+                        '--drop-arg', 'native-ufs-root-part', '--arg', 'native-ufs-pool-only=1',
+                        '--arg', 'data-store-part=macos_data', '--arg', f'data-store-lba={lba}')
+    check(result.returncode == 0, f'pool builder stages a provisioned NVRAM binding ({result.stderr.strip()})')
+    if result.returncode:
+        return
+    image = out / 'pool-nvram-TEST.img'
+    record = json.loads(image.with_suffix('.json').read_text())
+    payload = common.fat32_read(image)['files']
+    new = payload['EFI/UniXNU/Payloads/k273p/kernel.macho.adt']
+    chosen = {p[0]: p[2] for p in boot_args.chosen(boot_args.load(new))[0]}
+    check(chosen.get(nvram_path_b.PROP) == raw + bytes(24) and record['nvram_path_b']['data_first_lba'] == lba,
+          'pool default has the binding and a zero loader handoff in its verified ADT')
+    check(payload[ADT] == adt and common.sha(out / base['image']) == base['sha256'],
+          'pool Path B build preserves the rollback entry and the base ESP bytes')
 
 
 def test_edit_syntax():
@@ -429,6 +462,7 @@ def main():
         test_base_refusals(out)
         test_no_extra_ram(tmp, out, inputs)
         test_pool_readback(out, inputs)
+        test_pool_path_b(out, inputs)
     finally:
         if not a.keep:
             shutil.rmtree(tmp, ignore_errors=True)

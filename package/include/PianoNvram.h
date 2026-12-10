@@ -26,6 +26,7 @@ typedef size_t pnsize;
 enum {
     PN_BLOCK = 4096, PN_BANK = 8192, PN_SLOT = 16384, PN_REGION = 32768,
     PN_BIND = 96, PN_HANDOFF = 120, PN_SLOTS = 2, PN_BLOCKS = 8,
+    PN_NEED_FLATTENED = 119, // preboot input. Replaced by the loader handoff.
     PN_ATTEMPTS_BOOT = 64, PN_ATTEMPTS_LIFE = 100000, PN_ATTEMPT_CHARGE = 4, PN_INTERVAL_SEC = 900,
     // These blocks end where the existing 256 MiB export and 32 MiB log start.
     PN_TAIL_GUARD = (256 + 32) * 256
@@ -122,6 +123,7 @@ static inline int pn_chrp(const pn8 *bank, PnChrp *out)
     for (unsigned offset = 0; offset < PN_BANK;) {
         const pn8 *p = bank + offset;
         unsigned length = pn_partition_bytes(p);
+        if (!length && offset && pn_zero(p, PN_BANK - offset)) break;
         if (length < 16 || length > PN_BANK - offset || p[1] != pn_chrp_sum(p)) return 0;
         if (!offset) {
             offset += length;
@@ -316,7 +318,8 @@ static inline int pn_merge(const pn8 *base, const pn8 *disk, int defaults, pn8 *
     int bootArgs = 0;
     PnRecord r;
     while (pn_record(base + target.common, target.commonBytes, &read, &r) > 0) {
-        if (pn_key(&r) >= 0) continue;
+        int key = pn_key(&r);
+        if (key >= 0 && (key != PN_TARGET || pn_value(key, &r))) continue;
         if (pn_str(r.name, r.nameBytes, "boot-args")) bootArgs = 1;
         if (!pn_append(dest, target.commonBytes, &written, (const char *)r.name, r.nameBytes, r.value, r.valueBytes)) return 0;
     }
@@ -437,10 +440,45 @@ static inline int pn_start_due(pn64 now, pn64 last, pn64 interval)
     return now >= last && now - last >= interval;
 }
 
+// CHRP can submit another snapshot while the worker is in flight. The
+// caller serializes these RAM operations, separate from the media lease.
+typedef struct {
+    int pending, busy, uncertain;
+} PnQueue;
+enum { PN_UNCHANGED, PN_QUEUED, PN_LIMITED };
+
+static inline int pn_submit(PnQueue *queue, const pn8 *committed, const pn8 *incoming, pn8 *pending, int budget)
+{
+    if (!queue->busy && !queue->uncertain && PN_EQUAL(incoming, committed, PN_BANK)) {
+        queue->pending = 0;
+        return PN_UNCHANGED;
+    }
+    if (!budget) return PN_LIMITED;
+    PN_COPY(pending, incoming, PN_BANK);
+    queue->pending = 1;
+    return PN_QUEUED;
+}
+
+static inline void pn_complete(PnQueue *queue, pn8 *committed, const pn8 *pending, const pn8 *work,
+                               int attempted, int verified)
+{
+    queue->busy = 0;
+    if (verified) {
+        queue->uncertain = 0;
+        PN_COPY(committed, work, PN_BANK);
+        queue->pending = !PN_EQUAL(pending, committed, PN_BANK);
+    } else if (attempted) {
+        queue->uncertain = 1;
+    }
+}
+
 static inline int pn_commit(PnIo io, const PnRecovery *r, const pn8 *bank,
                             const pn8 *bind, pn8 *staged, pn8 *check)
 {
-    if (!pn_budget_allows(r, 0)) return 0;
+    PnChrp chrp;
+    PnVariables vars;
+    if (!pn_budget_allows(r, 0) || !pn_chrp(bank, &chrp) || chrp.system ||
+        !pn_variables(bank, &chrp, &vars) || vars.excluded) return 0;
     unsigned block = (unsigned)(1 - r->active) * 4;
     pn8 *t = staged + 3 * PN_BLOCK;
     pn_prepare(staged, bank, bind, r->sequence + 1, r->budget + PN_ATTEMPT_CHARGE);
