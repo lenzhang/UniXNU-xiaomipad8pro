@@ -1033,30 +1033,36 @@ int vn_rdwr(int rw, vnode_t vp, void *dst, int length, off_t offset, int seg, in
     return 0;
 }
 
-static void loader_stream(const char *fixture)
+static constexpr unsigned kCalculatorSize = 4880;
+
+static bool calculator_fixture(const char *fixture, uint8_t (&elf)[kCalculatorSize])
 {
-    constexpr unsigned firstPage = 4096, tail = 784;
-    uint8_t elf[firstPage + tail];
     if (fixture) {
         FILE *f = fopen(fixture, "rb");
         CHECK(f);
-        if (!f) return;
+        if (!f) return false;
         const size_t got = fread(elf, 1, sizeof elf, f);
         CHECK_EQ(got, sizeof elf);
         CHECK_EQ(fgetc(f), EOF);
         CHECK_EQ(fclose(f), 0);
-        if (got != sizeof elf) return;
+        if (got != sizeof elf) return false;
         CHECK(!memcmp(elf, "\x7f" "ELF\x01\x01\x01", 7));
         CHECK_EQ(pf_get32(elf + 16), 0xa40003); // ET_DYN, EM_HEXAGON
         const uint32_t phoff = pf_get32(elf + 28);
-        CHECK(phoff <= firstPage - 32);
-        if (phoff > firstPage - 32) return;
+        CHECK(phoff <= 4096 - 32);
+        if (phoff > 4096 - 32) return false;
         CHECK_EQ(pf_get32(elf + phoff), 1);
         CHECK_EQ(pf_get32(elf + phoff + 4), 0);
-        printf("    stream fixture: %zu-byte Hexagon ELF\n", sizeof elf);
+        printf("    loader fixture: %zu-byte Hexagon ELF\n", sizeof elf);
     } else {
         for (unsigned i = 0; i < sizeof elf; ++i) elf[i] = (uint8_t)(i ^ (i >> 7));
     }
+    return true;
+}
+
+static void loader_stream(const uint8_t (&elf)[kCalculatorSize])
+{
+    constexpr unsigned firstPage = 4096, tail = kCalculatorSize - firstPage;
     gVnode = {elf, sizeof elf, 2048, 0, 0, 0, false, false, false};
     unsigned streamCloses = 0;
     const PfFs fs = {
@@ -1185,6 +1191,280 @@ static void loader_stream(const char *fixture)
     pf_next2_prepare(arena, arenaDsp, 0x385, PF_EFAILED, elf, sizeof elf, args);
     CHECK_EQ(args[1].length, 0);
     CHECK_EQ(pf_get32(arena + 4), PF_EFAILED);
+}
+
+struct FileMapState {
+    PfFs fs{};
+    PfPool pool{};
+    uint8_t dma[PF_SERVE_MAPS * 0x2000];
+    uint8_t scratch[4096];
+    const char *pathList = "/npu";
+    unsigned files = 0, mapCalls = 0, unmapCalls = 0;
+    bool failMap = false, failUnmap = false, quarantined = false;
+};
+
+// The host substitutes a DSP response for each management invoke. The file copy, pool, and wire builders are shared.
+static int testFileMap(void *ctx, int32_t fd, void *fh, uint64_t size, uint64_t *off, uint64_t *bytes,
+                       uint64_t *dsp)
+{
+    auto &state = *static_cast<FileMapState *>(ctx);
+    CHECK_EQ(gVnode.refs, 0);
+    CHECK_EQ(state.files, 1);
+    const int64_t offset = pf_pool_alloc(&state.pool, size, bytes);
+    if (offset < 0) return ENOMEM;
+    *off = (uint64_t)offset;
+    pf_dma_zero(state.dma + *off, *bytes);
+    if (pf_filemap_copy(&state.fs, fh, size, state.dma + *off, state.scratch, sizeof state.scratch)) {
+        CHECK_S(pf_pool_free(&state.pool, *off, *bytes), 0);
+        return EIO;
+    }
+    uint8_t req[32], pages[16], rsp[8]{};
+    PfWireArg args[4];
+    const uint64_t page = pf_dsp_addr(PF_BANK, state.pool.base + *off);
+    const uint32_t sc = pf_memmap_build(req, pages, rsp, args, 1, fd, 0, PF_MAP_FD, 0, page, *bytes);
+    ++state.mapCalls;
+    CHECK_EQ(sc, pf_sc(10, 3, 1));
+    CHECK_EQ(args[0].length, 32);
+    CHECK_EQ(pf_get32(req), 1);
+    CHECK_EQ(pf_get32(req + 4), fd);
+    CHECK_EQ(pf_get32(req + 8), 0);
+    CHECK_EQ(pf_get32(req + 12), 2);
+    CHECK_EQ(pf_get64(req + 16), 0);
+    CHECK_EQ(pf_get32(req + 24), 16);
+    CHECK_EQ(pf_get32(req + 28), 0);
+    CHECK_EQ(args[1].length, 16);
+    CHECK_EQ(pf_get64(pages), page);
+    CHECK_EQ(pf_get64(pages + 8), 0x2000);
+    CHECK_EQ(args[2].length, 0);
+    CHECK_EQ(args[3].length, 8);
+    CHECK(args[3].output);
+    if (state.failMap) {
+        CHECK_S(pf_pool_free(&state.pool, *off, *bytes), 0);
+        return EIO;
+    }
+    pf_put64(rsp, 0x123456780000ull + *off);
+    *dsp = pf_get64(rsp);
+    return 0;
+}
+
+static int testFileUnmap(void *ctx, int32_t fd, uint64_t off, uint64_t bytes, uint64_t dsp)
+{
+    auto &state = *static_cast<FileMapState *>(ctx);
+    ++state.unmapCalls;
+    CHECK_EQ(gVnode.refs, 0);
+    CHECK_EQ(state.files, 0);
+    CHECK(pf_pool_holds(&state.pool, off, bytes));
+    uint8_t req[24];
+    PfWireArg args[1];
+    const uint64_t page = pf_dsp_addr(PF_BANK, state.pool.base + off);
+    CHECK_EQ(pf_memunmap_build(req, args, 1, fd, dsp, pf_page_span(page, bytes)), pf_sc(11, 1, 0));
+    CHECK_EQ(args[0].length, 24);
+    CHECK_EQ(pf_get32(req), 1);
+    CHECK_EQ(pf_get32(req + 4), PF_SERVE_MAP_FD_BASE + off / 0x2000);
+    CHECK_EQ(pf_get64(req + 8), 0x123456780000ull + off);
+    CHECK_EQ(pf_get64(req + 16), 0x2000);
+    if (state.failUnmap) {
+        state.quarantined = true;
+        return EIO;
+    }
+    CHECK_S(pf_pool_free(&state.pool, off, bytes), 0);
+    return 0;
+}
+
+static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize])
+{
+    gVnode = {elf, sizeof elf, 2048, 0, 0, 0, false, false, false};
+    FileMapState state;
+    memset(state.dma, 0xa5, sizeof state.dma);
+    pf_pool_init(&state.pool, 0x9d200000, sizeof state.dma);
+    state.fs = {
+        &state,
+        [](void *ctx, const char *path, void **fh, uint64_t *size) {
+            const int rc = pf_vfs_size(path, size);
+            if (!rc) {
+                ++static_cast<FileMapState *>(ctx)->files;
+                *fh = ctx;
+            }
+            return rc;
+        },
+        [](void *ctx, void *fh, uint64_t off, uint8_t *to, uint32_t n) {
+            CHECK(ctx == fh);
+            return pf_vfs_read(kStreamPath, off, to, n);
+        },
+        [](void *ctx, void *fh) {
+            CHECK(ctx == fh);
+            auto &s = *static_cast<FileMapState *>(ctx);
+            CHECK_EQ(s.files, 1);
+            --s.files;
+        },
+        [](void *ctx, const char *name) -> const char * {
+            return !strcmp(name, "ADSP_LIBRARY_PATH") ? static_cast<FileMapState *>(ctx)->pathList : nullptr;
+        },
+        nullptr, nullptr, testFileMap, testFileUnmap
+    };
+    PfServe c;
+    pf_serve_init(&c, &state.fs, "/npu");
+    ServeView view{};
+    PfCall call{};
+    uint8_t arena[PF_SERVE_BYTES]{};
+    const auto reverse = [&](uint32_t sc, std::initializer_list<PfBuf> inputs,
+                             std::initializer_list<uint32_t> outputs, int expected) {
+        uint8_t request[512]{};
+        uint32_t length = 0;
+        for (const auto &in : inputs)
+            length = blobData(request, blobLen(request, length, in.n), in.p, in.n);
+        for (uint32_t n : outputs) length = blobOutLen(request, length, n);
+        CHECK_S(serve1(&c, PF_LOCAL_STD, sc, length, request, view.shadow, &call), expected);
+        CHECK(!memcmp(request, view.shadow, length));
+        CHECK_EQ(gVnode.refs, 0);
+        CHECK_EQ(state.files, 0);
+        CHECK_EQ(gVnode.opens, gVnode.closes);
+        if (expected != PF_OK) CHECK_EQ(c.out_length, 0);
+    };
+    const auto string = [](const char *str) -> PfBuf {
+        return {reinterpret_cast<const uint8_t *>(str), (uint32_t)strlen(str) + 1};
+    };
+    const PfBuf env = string("ADSP_LIBRARY_PATH"), name = string("libcalculator_skel.so"), read = string("rb");
+    constexpr uint32_t openSc = 0x1f030100, closeSc = 0x1f010000, envSc = 0x1f050100;
+    uint8_t in[24] = {};
+    const auto open = [&](PfBuf path, PfBuf mode, int result = PF_OK) {
+        pf_put32(in, 34);
+        pf_put32(in + 4, path.n);
+        pf_put32(in + 8, mode.n);
+        reverse(openSc, {{in, 12}, path, mode}, {8}, result);
+    };
+    const auto openEnv = [&](PfBuf delim, PfBuf mode, int result = PF_OK) {
+        pf_put32(in, 36);
+        pf_put32(in + 4, env.n);
+        pf_put32(in + 8, delim.n);
+        pf_put32(in + 12, name.n);
+        pf_put32(in + 16, mode.n);
+        reverse(envSc, {{in, 20}, env, delim, name, mode}, {8}, result);
+    };
+    const auto close = [&](uint32_t fd, int result = PF_OK) {
+        pf_put32(in, 35);
+        pf_put32(in + 4, fd);
+        reverse(closeSc, {{in, 8}}, {}, result);
+    };
+    const auto checkReply = [&](unsigned slot) {
+        const uint32_t fd = PF_SERVE_MAP_FD_BASE + slot;
+        CHECK_EQ(c.out_length, 16);
+        if (c.out_length != 16) return;
+        CHECK(c.map[slot].used);
+        CHECK_EQ(c.map[slot].fd, fd);
+        CHECK_EQ(c.map[slot].pool_off, slot * 0x2000);
+        CHECK_EQ(c.map[slot].aligned_bytes, 0x2000);
+        CHECK_EQ(c.map[slot].dsp_vaddr, 0x123456780000ull + slot * 0x2000);
+        CHECK_EQ(c.map[slot].size, sizeof elf);
+        const auto *data = state.dma + slot * 0x2000;
+        CHECK(!memcmp(data, elf, sizeof elf));
+        const uint8_t zeros[0x2000 - sizeof elf] = {};
+        CHECK(!memcmp(data + sizeof elf, zeros, sizeof zeros));
+        CHECK_EQ(pf_get32(call.out[0].p), fd);
+        CHECK_EQ(pf_get32(call.out[0].p + 4), sizeof elf);
+        PfWireArg args[4];
+        pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, 0x9d400000), 0x385, c.result,
+                         view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, args);
+        CHECK_EQ(args[1].length, 16);
+        CHECK_EQ(pf_get32(arena + PF_SERVE_OUT_BLOB), 8);
+        CHECK_EQ(pf_get32(arena + PF_SERVE_OUT_BLOB + 8), fd);
+        CHECK_EQ(pf_get32(arena + PF_SERVE_OUT_BLOB + 12), sizeof elf);
+    };
+
+    openEnv(string(";"), read);
+    checkReply(0);
+    close(PF_SERVE_MAP_FD_BASE);
+    CHECK_EQ(state.pool.used_bytes, 0);
+    state.pathList = "/missing:/also-missing;/absent/";
+    gVnode.transferLimit = 0;
+    openEnv(string(":;"), read, PF_EFAILED);
+    state.pathList = "/missing:/also-missing;/npu/";
+    openEnv(string(":;"), read);
+    checkReply(0);
+    close(PF_SERVE_MAP_FD_BASE);
+    CHECK_EQ(state.pool.used_bytes, 0);
+    open(string(kStreamPath), read);
+    checkReply(0);
+    close(PF_SERVE_MAP_FD_BASE);
+    CHECK_EQ(state.pool.used_bytes, 0);
+    CHECK_EQ(c.opens, 3);
+    CHECK_EQ(c.file_maps, 3);
+    CHECK_EQ(c.reads, 3);
+    CHECK_EQ(c.bytes, 3 * sizeof elf);
+    CHECK_EQ(state.pool.allocs, state.pool.frees);
+    CHECK_EQ(state.pool.high_water, 0x2000);
+    CHECK_EQ(state.mapCalls, 3);
+    CHECK_EQ(state.unmapCalls, 3);
+    CHECK(!strcmp(c.note, "/missing/libcalculator_skel.so"));
+
+    c.fs.filemap = nullptr;
+    open(string(kStreamPath), read, PF_EUNSUPPORTED);
+    openEnv(string(":"), read, PF_EUNSUPPORTED);
+    CHECK_EQ(c.file_map_fallbacks, 2);
+    c.fs.filemap = testFileMap;
+    open(string(kStreamPath), string("r+"), PF_EUNSUPPORTED);
+    openEnv(string(":"), string("wb"), PF_EUNSUPPORTED);
+    CHECK_EQ(c.refused, 2);
+    CHECK_EQ(state.mapCalls, 3);
+    close(PF_SERVE_MAP_FD_BASE, PF_EBADPARM);
+    close(PF_SERVE_FD_BASE, PF_EBADPARM);
+    reverse(closeSc, {{in, 4}}, {}, PF_EBADPARM);
+    pf_put32(in, 34);
+    reverse(openSc, {{in, 8}, string(kStreamPath), read}, {8}, PF_EBADPARM);
+    reverse(openSc, {{in, 12}, string(kStreamPath), read}, {4}, PF_EBADPARM);
+    pf_put32(in, 36);
+    reverse(envSc, {{in, 16}, env, string(":"), name, read}, {8}, PF_EBADPARM);
+    open(string("/npu/missing.so"), read, PF_EFAILED);
+    gVnode.size = 0;
+    open(string(kStreamPath), read, PF_EBADSIZE);
+    gVnode.size = PF_INIT_FILELEN_MAX + 1;
+    open(string(kStreamPath), read, PF_EBADSIZE);
+    gVnode.size = sizeof elf;
+
+    pf_put32(in, 34);
+    reverse(pf_sc(31, 4, 2), {{in, 24}, string(kStreamPath), read, string("extra")}, {16, 0}, PF_OK);
+    CHECK_EQ(pf_get32(call.out[0].p), PF_SERVE_MAP_FD_BASE);
+    CHECK_EQ(pf_get32(call.out[0].p + 4), sizeof elf);
+    for (unsigned slot = 1; slot < PF_SERVE_MAPS; ++slot) {
+        open(string(kStreamPath), read);
+        checkReply(slot);
+    }
+    open(string(kStreamPath), read, PF_ENOMEMORY);
+    CHECK_EQ(state.pool.used_bytes, sizeof state.dma);
+    for (unsigned slot = PF_SERVE_MAPS; slot-- > 0;) close(PF_SERVE_MAP_FD_BASE + slot);
+    CHECK_EQ(state.pool.used_bytes, 0);
+    CHECK_EQ(state.pool.allocs, state.pool.frees);
+
+    gVnode.failRead = true;
+    open(string(kStreamPath), read, PF_EFAILED);
+    gVnode.failRead = false;
+    CHECK_EQ(state.pool.used_bytes, 0);
+    state.failMap = true;
+    open(string(kStreamPath), read, PF_EFAILED);
+    CHECK(!c.map[0].used);
+    CHECK_EQ(state.pool.used_bytes, 0);
+    CHECK_EQ(state.pool.allocs, state.pool.frees);
+    state.failMap = false;
+
+    open(string(kStreamPath), read);
+    checkReply(0);
+    state.failUnmap = true;
+    close(PF_SERVE_MAP_FD_BASE, PF_EFAILED);
+    CHECK(!c.map[0].used);
+    CHECK(state.quarantined);
+    CHECK_EQ(state.pool.used_bytes, 0x2000);
+    CHECK(pf_pool_holds(&state.pool, 0, 0x2000));
+    close(PF_SERVE_MAP_FD_BASE, PF_EBADPARM);
+
+    // Closing the reverse service drops its bookkeeping without invoking a dead DSP.
+    pf_pool_init(&state.pool, 0x9d200000, sizeof state.dma);
+    state.failUnmap = false;
+    open(string(kStreamPath), read);
+    CHECK(c.map[0].used);
+    const unsigned unmaps = state.unmapCalls;
+    pf_serve_close(&c);
+    CHECK(!c.map[0].used);
+    CHECK_EQ(state.unmapCalls, unmaps);
 }
 
 static void late_inline_reply(void)
@@ -1396,7 +1676,11 @@ int main(int argc, char **argv)
     dma_pool();
     serve();
     rtld_reopen();
-    loader_stream(argc > 1 ? argv[1] : nullptr);
+    uint8_t elf[kCalculatorSize];
+    if (calculator_fixture(argc > 1 ? argv[1] : nullptr, elf)) {
+        loader_stream(elf);
+        loader_fd_map(elf);
+    }
     late_inline_reply();
     shell_sources();
     printf("PianoFastrpc host tests: %u checks, %u failures\n", checks, failures);
