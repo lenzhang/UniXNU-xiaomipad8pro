@@ -12,7 +12,7 @@
   "PianoCdsp shareGlobalSync path": {
     "entry": "com.unixnu.driver.PianoCdsp",
     "section": ["__TEXT_EXEC", "__text"],
-    "branches": ["_piano_cdsp_share", "_Sm8750ScmCallIndirect"]
+    "branches": ["_piano_cdsp_share"]
   },
   "PianoCdsp global-sync and proxy vote diagnostics": {
     "entry": "com.unixnu.driver.PianoCdsp",
