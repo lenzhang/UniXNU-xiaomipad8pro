@@ -102,6 +102,7 @@ typedef struct {
 } PfCall;
 
 void pf_serve_init(PfServe *c, const PfFs *fs, const char *library_path);
+void pf_serve_close(PfServe *c);
 
 /* The next2 invoke, as data: the sc, the four mapped args over the arena (arena_dsp: the arena's DSP address),
  * the prim-in values before, and what the response left in the prim-out after. */

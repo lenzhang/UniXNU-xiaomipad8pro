@@ -21,8 +21,7 @@
 //     dma_map on the CB device) would need an SMMU page-table driver with TLB maintenance and fault handling that
 //     this tree has no precedent for, while the DSP side cannot tell the modes apart (the shell receives pages[]
 //     lists either way). Buffers must therefore sit below 4 GiB: Linux's CDSP dma width is 32 bits
-//     (dma_addr_bits_cdsp=32). The VM supplies wired contiguous DMA buffers below that boundary, with write-combined
-//     mappings on both the kernel and user sides.
+//     (dma_addr_bits_cdsp=32). DarwinBoot reserves an arena below that boundary. The host maps it write-combined.
 #ifndef PIANO_FASTRPC_PLAN_H
 #define PIANO_FASTRPC_PLAN_H
 #include <stddef.h>
@@ -39,7 +38,7 @@ extern "C" {
 #define PF_STREAM_ALT2_MASK 0x0040u  /* covers 0x0c01 and 0x0c41 */
 #define PF_DSP_ADDR_BITS 32u     /* the dma width of the CDSP's compute banks (Linux's dma_addr_bits_cdsp) */
 
-/* The internal pool capacity. Its physical base comes from the DMA allocator. */
+/* The arena capacity selected by DarwinBoot and requested from the legacy VM allocator. */
 #define PF_POOL_BYTES 0x1900000ull
 
 /* The dsp_a partition's files (paths inside its FAT volume; the reverse file service maps the DSP's basenames to them). */
@@ -118,8 +117,8 @@ static inline uint64_t pf_page_span(uint64_t addr, uint64_t len) {
 enum {
     PF_WAIT_DSP = 1,   /* the CDSP's GLINK edge up (PianoCdsp's bring-up) */
     PF_SMMU = 2,       /* the compute-cb@1 streams through bypass banks */
-    PF_POOL = 3,       /* the carve-out window mapped, the pool live */
-    PF_SHELL = 4,      /* fastrpc_shell_unsigned_3 read from dsp_a into a pool buffer */
+    PF_POOL = 3,       /* the DMA arena mapped, the pool live */
+    PF_SHELL = 4,      /* fastrpc_shell_unsigned_3 read into a pool buffer */
     PF_CHANNEL = 5,    /* the fastrpcglink-apps-dsp channel opened */
     PF_INIT_CREATE = 6,/* the unsigned PD booted (the shell ELF, its init memory) */
     PF_LISTEN = 7,     /* the default listener registered (remotectl open, register, init2) */

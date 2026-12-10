@@ -1,6 +1,49 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* PianoFastrpcPool.c: the pool's pure functions; see PianoFastrpcPool.h. */
 #include "PianoFastrpcPool.h"
+#include <string.h>
+
+int pf_dma_range_ok(PfDmaRange range) {
+    return range.base && range.bytes && range.base < PF_DMA_LIMIT &&
+           range.bytes <= PF_DMA_LIMIT - range.base &&
+           !((range.base | range.bytes) & (PF_POOL_ALIGN - 1));
+}
+
+PfDmaRange pf_dma_handoff(const void *record, size_t bytes, const void *kept, size_t kept_bytes) {
+    const PfDmaRange none = {0, 0};
+    PfDmaRange range;
+    if (!record || bytes < sizeof range || !kept) return none;
+    memcpy(&range, record, sizeof range);
+    if (!pf_dma_range_ok(range)) return none;
+    const uint8_t *entry = (const uint8_t *)kept;
+    for (; kept_bytes >= sizeof range; entry += sizeof range, kept_bytes -= sizeof range) {
+        PfDmaRange exclusion;
+        memcpy(&exclusion, entry, sizeof exclusion);
+        if (exclusion.base == range.base && exclusion.bytes == range.bytes) return range;
+    }
+    return none;
+}
+
+void pf_dma_write(void *dma, const void *src, size_t bytes) {
+    volatile uint8_t *out = (volatile uint8_t *)dma;
+    const uint8_t *in = (const uint8_t *)src;
+    for (size_t i = 0; i < bytes; ++i) out[i] = in[i];
+}
+
+void pf_dma_read(void *dst, const void *dma, size_t bytes) {
+    uint8_t *out = (uint8_t *)dst;
+    const volatile uint8_t *in = (const volatile uint8_t *)dma;
+    for (size_t i = 0; i < bytes; ++i) out[i] = in[i];
+}
+
+void pf_dma_zero(void *dma, size_t bytes) {
+    volatile uint8_t *out = (volatile uint8_t *)dma;
+    while (bytes && ((uintptr_t)out & 7)) {*out++ = 0; --bytes;}
+    volatile uint64_t *words = (volatile uint64_t *)out;
+    while (bytes >= sizeof *words) {*words++ = 0; bytes -= sizeof *words;}
+    out = (volatile uint8_t *)words;
+    while (bytes--) *out++ = 0;
+}
 
 void pf_pool_init(PfPool *p, uint64_t base, uint64_t bytes) {
     for (uint32_t i = 0; i < sizeof *p; ++i) ((uint8_t *)p)[i] = 0;

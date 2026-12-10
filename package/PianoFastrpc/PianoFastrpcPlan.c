@@ -5,7 +5,7 @@
 
 const char *pf_stage_name(int stage) {
     static const char *const names[] = {
-        "off", "waiting for the CDSP", "SMMU bypass", "buffer pool", "shell from dsp_a",
+        "off", "waiting for the CDSP", "SMMU bypass", "buffer pool", "unsigned PD shell",
         "GLINK channel", "INIT_CREATE", "listener", "serving", "stopped",
     };
     if (stage < 0) stage = -stage;

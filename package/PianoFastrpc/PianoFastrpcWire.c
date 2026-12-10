@@ -2,6 +2,7 @@
 /* PianoFastrpcWire.c: the marshalling's pure functions; see PianoFastrpcWire.h for the layout. */
 #include "PianoFastrpcWire.h"
 #include "PianoFastrpcPlan.h"
+#include "PianoFastrpcPool.h"
 #include <string.h>
 
 void pf_put32(uint8_t *p, uint32_t v) {for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (8 * i));}
@@ -23,7 +24,7 @@ int64_t pf_wire_build(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp,
     if ((uint32_t)pf_sc_inbufs(sc) + (uint32_t)pf_sc_outbufs(sc) != n) return -1;
     const uint64_t meta = (meta_bytes(n) + PF_ALIGN - 1) & ~(uint64_t)(PF_ALIGN - 1);
     if (meta > capacity) return -2;
-    memset(payload, 0, (size_t)meta);
+    pf_dma_zero(payload, (size_t)meta);
     uint8_t *const rpra = payload;
     uint8_t *const list = payload + (size_t)n * 16;
     uint8_t *const pages = list + (size_t)n * 8;
@@ -46,8 +47,8 @@ int64_t pf_wire_build(uint8_t *payload, uint64_t capacity, uint64_t payload_dsp,
             if (!a->output && !a->bytes) return -1;
             const uint64_t start = (at + PF_ALIGN - 1) & ~(uint64_t)(PF_ALIGN - 1);
             if (start > capacity || a->length > capacity - start) return -2;
-            if (a->output) memset(payload + (size_t)start, 0, (size_t)a->length);   /* the DSP's space */
-            else if (a->bytes) memcpy(payload + (size_t)start, a->bytes, (size_t)a->length);
+            if (a->output) pf_dma_zero(payload + (size_t)start, (size_t)a->length);   /* the DSP's space */
+            else if (a->bytes) pf_dma_write(payload + (size_t)start, a->bytes, (size_t)a->length);
             const uint64_t dsp = payload_dsp + start;
             pf_put64(rpra + (size_t)i * 16, dsp);
             pf_put64(rpra + (size_t)i * 16 + 8, a->length);
@@ -72,7 +73,7 @@ int pf_wire_read_outputs(uint8_t *payload, const PfWireArg *args, uint32_t n) {
         const PfWireArg *a = &args[i];
         if (a->mapped || !a->length) continue;
         const uint64_t start = (at + PF_ALIGN - 1) & ~(uint64_t)(PF_ALIGN - 1);
-        if (a->output && a->bytes) memcpy((void *)a->bytes, payload + (size_t)start, (size_t)a->length);
+        if (a->output && a->bytes) pf_dma_read((void *)a->bytes, payload + (size_t)start, (size_t)a->length);
         at = start + a->length;
     }
     return 0;
@@ -112,6 +113,7 @@ uint32_t pf_mmap_build(uint8_t req[24], uint8_t pages[16], uint8_t rsp[8], PfWir
     pf_put32(req + 4, flags);                       /* u32 flags */
     pf_put64(req + 8, 0);                           /* u64 vaddr (a vaddrin is refused by the caller) */
     pf_put32(req + 16, 16);                         /* s32 num = sizeof(phy page) */
+    pf_put32(req + 20, 0);                          /* Arm64 ABI padding */
     pf_put64(pages, pf_page_floor(buf_dsp));
     pf_put64(pages + 8, pf_page_span(buf_dsp, buf_len));
     args[0] = (PfWireArg){0, req, 24, 0, 0};
@@ -120,11 +122,12 @@ uint32_t pf_mmap_build(uint8_t req[24], uint8_t pages[16], uint8_t rsp[8], PfWir
     return pf_sc(PF_RMID_INIT_MMAP, 2, 1);
 }
 
-uint32_t pf_munmap_build(uint8_t req[20], PfWireArg args[1], uint32_t client_id, uint64_t dsp_vaddr, uint64_t size) {
+uint32_t pf_munmap_build(uint8_t req[24], PfWireArg args[1], uint32_t client_id, uint64_t dsp_vaddr, uint64_t size) {
     pf_put32(req, client_id);                       /* s32 client_id */
-    pf_put64(req + 4, dsp_vaddr);                   /* u64 vaddr */
-    pf_put64(req + 12, size);                       /* u64 size */
-    args[0] = (PfWireArg){0, req, 20, 0, 0};
+    pf_put32(req + 4, 0);                           /* Arm64 ABI padding */
+    pf_put64(req + 8, dsp_vaddr);                   /* u64 vaddr */
+    pf_put64(req + 16, size);                       /* u64 size */
+    args[0] = (PfWireArg){0, req, 24, 0, 0};
     return pf_sc(PF_RMID_INIT_MUNMAP, 1, 0);
 }
 

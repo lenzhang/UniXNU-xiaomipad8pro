@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // piano's FastRPC forward driver (the NPU lane's stage S3, RESEARCH.md row S3): the GLINK channel
 // fastrpcglink-apps-dsp on PianoCdsp's edge, the compute-cb@1 streams through bypass context banks, the buffer
-// pool in XNU-owned low DMA memory, INIT_CREATE of the unsigned PD (fastrpc_shell_unsigned_3 read in place
-// from dsp_a), the reverse file service (the libc++ pair from dsp_a, a VFS library directory for the rest), and
+// pool in low DMA memory, INIT_CREATE of the unsigned PD (fastrpc_shell_unsigned_3 read from dsp_a
+// or the staged library directory), the reverse file service (the libc++ pair from dsp_a, a VFS library directory for the rest), and
 // the invoke machinery with the mainline wire semantics behind an IOUserClient (PianoFastrpcUserClient.cpp).
 //
 // Inert unless the boot arguments piano-cdsp=1 AND piano-fastrpc=1: the personality refuses to match and
 // pf_start refuses again, so no SMMU stream is touched, no memory allocated and no channel opened without
-// both. The CDSP loader owns the PAS regions. FastRPC waits for the CDSP GLINK edge before allocating DMA memory.
+// both. The CDSP loader owns the PAS regions. FastRPC activates its pool after the CDSP edge and SMMU are ready.
 //
 // The DSP address arithmetic: every buffer the DSP sees is (bank << 32) | physical with bank = compute-cb@1's
 // reg value 1, through bypass banks (the sensors' proven design; the decision and its evidence live in
@@ -21,6 +21,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -81,7 +82,8 @@ void say(const char *fmt, ...) {
 }
 
 volatile int32_t gStage, gError;
-volatile uint32_t gUp, gStarted, gChannelReady, gDmaUncertain;
+volatile uint32_t gUp, gStarted, gChannelReady, gDmaUncertain, gStopRequested, gThreadRunning;
+bool stopping() {return __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0;}
 char gText[128];
 
 void note(const char *text) {
@@ -96,38 +98,74 @@ void fail(int stage_, int error) {
     say("FAILED at stage %d (%s): error %d%s%s", stage_, pf_stage_name(stage_), error, gText[0] ? ", " : "", gText);
 }
 bool beginStage(int stage_) {
-    if (!pf_stage_allowed(&gKnobs, stage_)) return false;
+    if (stopping() || !pf_stage_allowed(&gKnobs, stage_)) return false;
     say("stage %d (%s): begin", stage_, pf_stage_name(stage_));
     IOSleep(20);
     return true;
 }
 
-// The CDSP PAS image remains resident while FastRPC is running. Obtain wired DMA pages
-// from XNU so the pool and every user buffer are independently owned.
-IOBufferMemoryDescriptor *gPoolMemory;
+// The loader reserves low memory after reconciling the EFI map and inherited DMA.
+IOBufferMemoryDescriptor *gFallbackMemory;
+PfDmaRange gDmaRange;
+IOMemoryMap *gPoolMap;
+uint8_t *gPoolVa;
 PfPool gPool;
 constexpr uint32_t gBank = PF_BANK;
-constexpr uint64_t kDmaLimit = 1ull << PF_DSP_ADDR_BITS;
+static_assert(PF_DMA_LIMIT == (1ull << PF_DSP_ADDR_BITS));
 
-IOBufferMemoryDescriptor *allocateDma(uint64_t bytes, uint64_t &pa) {
+PfDmaRange reservedDmaRange() {
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    if (!chosen) return {};
+    const OSData *record = OSDynamicCast(OSData, chosen->getProperty(PF_DMA_PROPERTY));
+    const OSData *kept = OSDynamicCast(OSData, chosen->getProperty("darwinboot-memory-outside-kept"));
+    PfDmaRange range{};
+    if (record && kept) {
+        range = pf_dma_handoff(record->getBytesNoCopy(), record->getLength(),
+                               kept->getBytesNoCopy(), kept->getLength());
+    }
+    chosen->release();
+    if (!range.bytes || pianoram::firmwareRangeOf(range.base, range.bytes) ||
+        !pianoram::dram(range.base) || !pianoram::dram(range.base + range.bytes - 1) ||
+        !pianoram::rangeUnmanaged(range.base, range.bytes, pianoram::managedPageNumber)) return {};
+    return range;
+}
+
+IOBufferMemoryDescriptor *allocateDma(uint64_t bytes, PfDmaRange &range) {
     IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) |
         IOOptionBits(kIOMemoryMapperNone) | IOOptionBits(kIOMapWriteCombineCache), bytes,
-        (kDmaLimit - 1) & ~(uint64_t)(pianoram::kPage - 1));
+        (PF_DMA_LIMIT - 1) & ~(PF_POOL_ALIGN - 1));
     if (!memory) return nullptr;
     IOByteCount span = 0;
-    pa = memory->getPhysicalSegment(0, &span);
-    if (!pa || pa >= kDmaLimit || bytes > kDmaLimit - pa || span < bytes ||
-        (pa & (pianoram::kPage - 1)) || !pianoram::rangeManaged(pa, bytes)) {
+    const uint64_t pa = memory->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
+    if (!pf_dma_range_ok({pa, bytes}) || span < bytes || !pianoram::rangeManaged(pa, bytes)) {
         memory->release();
         return nullptr;
     }
+    range = {pa, bytes};
     return memory;
 }
 
-uint64_t dspAddress(uint64_t pa) {return (uint64_t)gBank << PF_DSP_ADDR_BITS | pa;}
+bool mapPool() {
+    if (!gDmaRange.bytes) return false;
+    if (gFallbackMemory) {
+        gPoolVa = static_cast<uint8_t *>(gFallbackMemory->getBytesNoCopy());
+    } else {
+        IODeviceMemory *memory = IODeviceMemory::withRange(gDmaRange.base, gDmaRange.bytes);
+        gPoolMap = memory ? memory->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        if (memory) memory->release();
+        if (gPoolMap) gPoolVa = reinterpret_cast<uint8_t *>(gPoolMap->getVirtualAddress());
+    }
+    if (!gPoolVa) return false;
+    pf_pool_init(&gPool, gDmaRange.base, gDmaRange.bytes);
+    say("pool: %s low DMA at %#llx, %llu KiB", gFallbackMemory ? "wired" : "reserved",
+        (unsigned long long)gPool.base, (unsigned long long)(gPool.bytes >> 10));
+    return true;
+}
+
+uint64_t dspAddress(uint64_t pa) {return pf_dsp_addr(gBank, pa);}
 uint64_t poolDsp(uint64_t off) {return dspAddress(gPool.base + off);}
-uint8_t *poolVa(uint64_t off) {return static_cast<uint8_t *>(gPoolMemory->getBytesNoCopy()) + off;}
+uint8_t *poolVa(uint64_t off) {return gPoolVa + off;}
 
 // ---- the apps SMMU (offsets only; the planner is PianoSensors' proven header) ----
 IOMemoryMap *gSmmuMap;
@@ -170,17 +208,20 @@ int applySmmu() {
     return rc;
 }
 
-// ---- dsp_a: the shell and the libc++ pair, read in place (a plain FAT volume, no MDT split) ----
+// ---- Firmware files. Stock piano puts the CDSP user ELFs in dsp_a:/cdsp. ----
 struct DspPartition {
     uint32_t lun;
-    uint64_t first, cached;
+    uint64_t first, blocks, cached;
+    FatVolume volume;
     uint8_t block[4096];
 };
-static DspPartition *gDsp;
-static FatVolume *gDspVolume;
+const char *const kDspPartitions[] = {"dsp_a", "dsp_b"};
+DspPartition *gDsp[sizeof kDspPartitions / sizeof kDspPartitions[0]];
 
 int dspPartitionRead(void *context, uint64_t offset, void *to, size_t length) {
     DspPartition *p = static_cast<DspPartition *>(context);
+    const uint64_t bytes = p->blocks * 4096;
+    if (offset > bytes || length > bytes - offset) return EINVAL;
     uint8_t *out = static_cast<uint8_t *>(to);
     while (length) {
         const uint64_t lba = offset / 4096;
@@ -203,51 +244,60 @@ int dspPartitionRead(void *context, uint64_t offset, void *to, size_t length) {
     return 0;
 }
 
-bool mountDsp() {
-    if (gDspVolume) return true;
+DspPartition *mountDsp(unsigned slot) {
+    if (gDsp[slot]) return gDsp[slot];
     DspPartition *p = static_cast<DspPartition *>(IOMallocType(DspPartition));
-    if (!p) return false;
-    uint64_t blocks = 0;
-    // ENXIO while the UFS driver is not ready: the caller retries
-    if (!native_ufs_part_find("dsp_a", &p->lun, &p->first, &blocks)) {IOFreeType(p, DspPartition); return false;}
-    p->cached = UINT64_MAX;
-    FatVolume *v = static_cast<FatVolume *>(IOMallocType(FatVolume));
-    if (!v) {IOFreeType(p, DspPartition); return false;}
-    if (fat_mount(v, blocks * 4096, dspPartitionRead, p)) {
-        IOFreeType(v, FatVolume);
+    if (!p) return nullptr;
+    if (!native_ufs_part_find(kDspPartitions[slot], &p->lun, &p->first, &p->blocks) ||
+        !p->blocks || p->blocks > UINT64_MAX / 4096 || p->first > UINT64_MAX - p->blocks) {
         IOFreeType(p, DspPartition);
-        return false;
+        return nullptr;
     }
-    gDsp = p;
-    gDspVolume = v;
-    say("dsp_a: LUN %u, %llu blocks of 4 KiB", p->lun, (unsigned long long)blocks);
-    return true;
+    p->cached = UINT64_MAX;
+    if (fat_mount(&p->volume, p->blocks * 4096, dspPartitionRead, p)) {
+        IOFreeType(p, DspPartition);
+        return nullptr;
+    }
+    gDsp[slot] = p;
+    say("%s: LUN %u, %llu blocks of 4 KiB", kDspPartitions[slot], p->lun, (unsigned long long)p->blocks);
+    return p;
 }
 
-// A dsp_a file (its FatFile in normal memory) or a VFS file (its piano_fw handle).
 struct DspFile {
-    FatFile *fat;      // a dsp_a file
-    void *fw;          // a VFS file (piano_fw_*)
+    DspPartition *partition;
+    FatFile fat;
+    void *fw;
     uint64_t size;
+    const char *source;
 };
-int dspOpen(const char *fatpath, DspFile *out) {
-    if (!mountDsp()) return ENXIO;
-    FatFile *f = static_cast<FatFile *>(IOMallocType(FatFile));
-    if (!f) return ENOMEM;
-    const int rc = fat_open(gDspVolume, fatpath, f);
-    if (rc == FatNotFound) {IOFreeType(f, FatFile); return ENOENT;}
-    if (rc) {IOFreeType(f, FatFile); return EIO;}
-    out->fat = f;
-    out->fw = nullptr;
-    out->size = f->size;
-    return 0;
+
+int fileOpen(const char *base, const char *fatpath, DspFile &file) {
+    if (fatpath) {
+        for (unsigned slot = 0; slot < sizeof gDsp / sizeof gDsp[0]; ++slot) {
+            DspPartition *p = mountDsp(slot);
+            if (p && !fat_open(&p->volume, fatpath, &file.fat)) {
+                file.partition = p;
+                file.size = file.fat.size;
+                file.source = kDspPartitions[slot];
+                return 0;
+            }
+        }
+    }
+    char path[192];
+    const int n = snprintf(path, sizeof path, "%s/%s", gLibDir, base);
+    if (n < 0 || (size_t)n >= sizeof path) return ENAMETOOLONG;
+    file.source = gLibDir;
+    return piano_fw_open(path, &file.fw, &file.size);
 }
-int dspRead(DspFile *f, uint64_t offset, void *to, uint32_t n) {
-    return f->fat && !fat_read(gDspVolume, f->fat, offset, to, n) ? 0 : EIO;
+
+int fileRead(DspFile &f, uint64_t offset, void *to, uint32_t n) {
+    if (!n) return 0;
+    if (f.partition) return fat_read(&f.partition->volume, &f.fat, offset, to, n) ? EIO : 0;
+    return piano_fw_read(f.fw, offset, to, n);
 }
-void dspClose(DspFile *f) {
-    if (f->fat) IOFreeType(f->fat, FatFile);
-    f->fat = nullptr;
+
+void fileClose(DspFile &file) {
+    if (file.fw) piano_fw_close(file.fw);
 }
 
 // ---- sessions, buffers, the invoke machinery ----
@@ -270,6 +320,7 @@ int64_t poolAlloc(uint64_t bytes, uint64_t *rounded) {
     IOLockLock(gBigLock);
     const int64_t offset = pf_pool_alloc(&gPool, bytes, rounded);
     IOLockUnlock(gBigLock);
+    if (offset >= 0) pf_dma_zero(poolVa((uint64_t)offset), *rounded);
     return offset;
 }
 
@@ -279,15 +330,49 @@ void poolFree(uint64_t offset, uint64_t bytes) {
     IOLockUnlock(gBigLock);
 }
 
+} // namespace
+
+// A CPU mapping holds this descriptor past FREE_DMA_BUFF. Its last reference is
+// the point when the pool can safely offer the same pages to another client.
+class PfBufferMemory : public IOGeneralMemoryDescriptor {
+    OSDeclareDefaultStructors(PfBufferMemory)
+    uint64_t offset = 0, bytes = 0;
+public:
+    bool initRange(uint64_t off, uint64_t size) {
+        IOAddressRange range{gPool.base + off, size};
+        if (!initWithOptions(&range, 1, 0, nullptr, IOOptionBits(kIODirectionInOut) |
+                             IOOptionBits(kIOMemoryTypePhysical64) | IOOptionBits(kIOMemoryMapperNone))) return false;
+        offset = off;
+        bytes = size;
+        return true;
+    }
+    void free() override {
+        const uint64_t off = offset, size = bytes;
+        IOGeneralMemoryDescriptor::free();
+        if (size) poolFree(off, size);
+    }
+};
+OSDefineMetaClassAndStructors(PfBufferMemory, IOGeneralMemoryDescriptor)
+
+namespace {
 struct PfBuffer {
     const void *owner;
-    IOBufferMemoryDescriptor *memory;
+    IOMemoryDescriptor *memory;
     uint64_t pa, bytes, remoteVa, remoteBytes;
 };
 PfBuffer gBuffers[kBuffers];
 
 // id ownership: which session's invoke holds response id N (0xff: none); under gBigLock.
 uint8_t gIdOwner[256];
+bool gPdLive; // the worker owns PD creation and release
+
+bool releasePdLocked();
+bool dmaUncertain() {return __atomic_load_n(&gDmaUncertain, __ATOMIC_ACQUIRE) != 0;}
+void quarantineDma() {
+    __atomic_store_n(&gDmaUncertain, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gChannelReady, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
+}
 
 void sessionInit(PfSession *s, uint32_t client_id) {
     s->used = 1;
@@ -331,17 +416,29 @@ int invoke(PfSession *s, uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t
 
     uint8_t msg[PF_MSG_BYTES];
     const uint32_t tid = gFrame == 2 ? s->client_id : s->client_id + 1000u + (seq & 0xffffu);
-    pf_msg_pack(msg, s->client_id, tid, ctx, handle, sc, poolDsp((uint64_t)off), (uint64_t)used);
+    const uint32_t wireClient = handle == PF_INIT_HANDLE || handle == PF_DSP_UTILITIES_HANDLE ? 0 : s->client_id;
+    const uint64_t addr = poolDsp((uint64_t)off);
+    pf_msg_pack(msg, wireClient, tid, ctx, handle, sc, addr, pf_page_span(addr, (uint64_t)used));
     if (gKnobs.trace) say("invoke: client %u handle %u sc %#x ctx %llx payload +%#llx/%llu", s->client_id, handle, sc,
                           (unsigned long long)ctx, (unsigned long long)off, (unsigned long long)used);
     __asm__ volatile("dsb sy" ::: "memory");
     const int sent = piano_cdsp_glink_send(PF_CHANNEL_NAME, msg, PF_MSG_BYTES);
     int err = sent ? (sent == -2 ? EPIPE : EIO) : 0;
+    bool cancelledAfterRelease = false;
     if (!sent) {
         uint64_t deadline;
         clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
         while (!__atomic_load_n(&s->resp_id, __ATOMIC_ACQUIRE)) {
             if (!__atomic_load_n(&gChannelReady, __ATOMIC_ACQUIRE)) {err = EPIPE; break;}
+            if (!timeoutMs && stopping()) {
+                // Release the PD through the forward session before abandoning
+                // an outstanding NEXT2 and its DMA payload on the listener.
+                IOLockLock(gUserLock);
+                cancelledAfterRelease = releasePdLocked();
+                IOLockUnlock(gUserLock);
+                err = ECANCELED;
+                break;
+            }
             if (timeoutMs && mach_absolute_time() >= deadline) {err = ETIMEDOUT; break;}
             IOSleep(1);
         }
@@ -353,22 +450,45 @@ int invoke(PfSession *s, uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t
     s->invokes++;
     if (err == ETIMEDOUT) s->timeouts++;
     IOLockUnlock(gBigLock);
-    if (!err) pf_wire_read_outputs(poolVa((uint64_t)off), args, n);
+    if (!err) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        pf_wire_read_outputs(poolVa((uint64_t)off), args, n);
+    }
 
-    if (!sent && err) {
+    if (!sent && err && !cancelledAfterRelease) {
         // A sent request can still reach DMA after the host loses its reply. Keep its
         // allocations wired and stop admitting work on this PD for the rest of the boot.
-        __atomic_store_n(&gDmaUncertain, 1u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gChannelReady, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
+        quarantineDma();
     } else {
         poolFree((uint64_t)off, payloadBytes);
     }
     return err ? err : retval;
 }
 
+// The caller holds gUserLock, so no new DMA buffer mapping or forward invoke
+// can start once INIT_RELEASE has completed.
+bool releasePdLocked() {
+    if (!gPdLive) return !dmaUncertain();
+    uint8_t req[4];
+    PfWireArg args[1];
+    auto &forward = gSessions[kForward];
+    const uint32_t sc = pf_release_build(req, args, forward.client_id);
+    IOLockLock(forward.lock);
+    const int rc = invoke(&forward, PF_INIT_HANDLE, sc, args, 1);
+    IOLockUnlock(forward.lock);
+    if (rc) {
+        say("INIT_RELEASE: error %d, retaining DMA backing", rc);
+        quarantineDma();
+        return false;
+    }
+    say("INIT_RELEASE: acknowledged");
+    gPdLive = false;
+    __atomic_store_n(&gChannelReady, 0u, __ATOMIC_RELEASE);
+    return true;
+}
+
 void channelState(void *, int up) {
-    __atomic_store_n(&gChannelReady, up && !__atomic_load_n(&gDmaUncertain, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&gChannelReady, up && !stopping() && !dmaUncertain(), __ATOMIC_RELEASE);
 }
 
 // Only the full context of a live invoke can complete it, including its sequence.
@@ -398,43 +518,27 @@ const char *const gDspNames[] = {PF_DSPA_LIBCXX, PF_DSPA_LIBCXXABI, PF_DSPA_SHEL
 int fsOpen(void *, const char *path, void **fh, uint64_t *size) {
     const char *base = strrchr(path, '/');
     base = base ? base + 1 : path;
+    if (!*base || !strcmp(base, ".") || !strcmp(base, "..")) return EINVAL;
+    const char *fatpath = nullptr;
     for (const char *name : gDspNames) {
-        const char *dsp_base = strrchr(name, '/');
-        if (strcmp(base, dsp_base ? dsp_base + 1 : name)) continue;
-        DspFile *f = static_cast<DspFile *>(IOMallocType(DspFile));
-        if (!f) return ENOMEM;
-        const int rc = dspOpen(name, f);
-        if (rc) {IOFreeType(f, DspFile); return rc;}
-        *fh = f;
-        *size = f->size;
-        return 0;
+        if (!strcmp(base, strrchr(name, '/') + 1)) {fatpath = name; break;}
     }
-    char joined[192];
-    snprintf(joined, sizeof joined, "%s/%s", gLibDir, base);
-    void *fw = nullptr;
-    uint64_t bytes = 0;
-    const int rc = piano_fw_open(joined, &fw, &bytes);
-    if (rc) return rc;
     DspFile *f = static_cast<DspFile *>(IOMallocType(DspFile));
-    if (!f) {piano_fw_close(fw); return ENOMEM;}
-    f->fat = nullptr;
-    f->fw = fw;
-    f->size = bytes;
+    if (!f) return ENOMEM;
+    *f = {};
+    const int rc = fileOpen(base, fatpath, *f);
+    if (rc) {IOFreeType(f, DspFile); return rc;}
     *fh = f;
-    *size = bytes;
+    *size = f->size;
     return 0;
 }
 int fsRead(void *, void *fh, uint64_t offset, uint8_t *to, uint32_t n) {
-    DspFile *f = static_cast<DspFile *>(fh);
-    if (!f) return EIO;
-    if (f->fat) return dspRead(f, offset, to, n);
-    return piano_fw_read(f->fw, offset, to, n);
+    return fh ? fileRead(*static_cast<DspFile *>(fh), offset, to, n) : EIO;
 }
 void fsClose(void *, void *fh) {
     DspFile *f = static_cast<DspFile *>(fh);
     if (!f) return;
-    if (f->fat) dspClose(f);
-    else if (f->fw) piano_fw_close(f->fw);
+    fileClose(*f);
     IOFreeType(f, DspFile);
 }
 const char *fsGetenv(void *, const char *name) {
@@ -442,10 +546,14 @@ const char *fsGetenv(void *, const char *name) {
     return nullptr;
 }
 void fsPrint(void *, const char *bytes, uint32_t) {say("dsp: %s", bytes);}
+struct PfHeapSpan {PfHeapSpan *next; uint64_t offset, bytes;};
+PfHeapSpan *gHeap;
 int fsMemmap(void *, uint64_t len, uint64_t *pa, uint64_t *dsp) {
+    PfHeapSpan *span = static_cast<PfHeapSpan *>(IOMallocType(PfHeapSpan));
+    if (!span) return ENOMEM;
     uint64_t bytes = 0;
     const int64_t off = poolAlloc(len, &bytes);
-    if (off < 0) return ENOMEM;
+    if (off < 0) {IOFreeType(span, PfHeapSpan); return ENOMEM;}
     *pa = gPool.base + (uint64_t)off;
     *dsp = poolDsp((uint64_t)off);
     uint8_t req[24], pages[16], rsp[8] = {0};
@@ -455,19 +563,24 @@ int fsMemmap(void *, uint64_t len, uint64_t *pa, uint64_t *dsp) {
     const int rc = invoke(&gSessions[kListener], PF_INIT_HANDLE, sc, args, 3);
     IOLockUnlock(gSessions[kListener].lock);
     if (rc) {
-        if (!__atomic_load_n(&gDmaUncertain, __ATOMIC_ACQUIRE)) poolFree((uint64_t)off, bytes);
+        if (!dmaUncertain()) poolFree((uint64_t)off, bytes);
+        IOFreeType(span, PfHeapSpan);
         return EIO;
     }
-    *dsp = pf_get64(rsp);                           // the DSP's own virtual address for the pages
-    return 0;
+    *span = {gHeap, (uint64_t)off, bytes};
+    gHeap = span;
+    *dsp = pf_get64(rsp); // the DSP's virtual address for these pages
+    return *dsp ? 0 : EIO;
 }
 const PfFs gFs = {nullptr, fsOpen, fsRead, fsClose, fsGetenv, fsPrint, fsMemmap};
 
 // ---- the serve thread ----
 PfServe gServe;
 uint8_t *gShadow;                 // normal memory for the calls (the sensors' rule)
-uint64_t gServeOff;
-thread_t gThread;
+uint64_t gServeOff, gServeBytes, gShellOff, gShellBytes;
+bool gChannelQueued;
+// GLINK can still have a queued OPEN/CLOSE when the worker exits.
+uint8_t gChannelStorage[2 * 4096];
 
 int serveInvoke(uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t n, uint32_t timeoutMs = kInvokeMs) {
     IOLockLock(gSessions[kListener].lock);
@@ -485,7 +598,7 @@ int serveOne() {
     pf_next2_prepare(arena, arena_dsp, gServe.rctx, gServe.result, gServe.out_length, args);
     // NEXT2 can stay pending until the DSP has a reverse call to serve.
     const int rc = serveInvoke(PF_LISTENER_HANDLE, PF_NEXT2_SC, args, 4, 0);
-    if (rc == EPIPE) return 0;
+    if (rc == EPIPE || rc == ECANCELED) return 0;
     if (rc) {
         if (++failures > 2) return 0;
         IOSleep(500);
@@ -496,12 +609,12 @@ int serveOne() {
     pf_next2_reply(arena, &rctx, &handle, &sc, &length);
     gServe.rctx = rctx;
     if (length > PF_SERVE_IN_CAPACITY) length = PF_SERVE_IN_CAPACITY;
-    for (uint32_t i = 0; i < length; ++i) gShadow[i] = arena[PF_SERVE_IN_BLOB + i];
+    pf_dma_read(gShadow, arena + PF_SERVE_IN_BLOB, length);
     PfCall call;
     gServe.result = pf_serve_call(&gServe, handle, sc, length, gShadow, &call);
     if (gServe.out_length) {
         const uint8_t *out = gShadow + PF_SERVE_IN_CAPACITY;
-        for (uint32_t i = 0; i < gServe.out_length; ++i) arena[PF_SERVE_OUT_BLOB + i] = out[i];
+        pf_dma_write(arena + PF_SERVE_OUT_BLOB, out, gServe.out_length);
     }
     return 1;
 }
@@ -510,25 +623,25 @@ int serveOne() {
 int bringListener() {
     static const char name[] = "adsp_default_listener";
     uint8_t a0[8], a1[sizeof name];
-    uint8_t o0[4] = {0}, o1[PF_SERVE_ERROR_BYTES] = {0};
+    uint8_t o0[8] = {0}, o1[PF_SERVE_ERROR_BYTES] = {0};
     pf_put32(a0, sizeof name);
     pf_put32(a0 + 4, PF_SERVE_ERROR_BYTES);
     memcpy(a1, name, sizeof name);
     PfWireArg args[4] = {
-        {0, a0, 8, 0, 0}, {0, a1, sizeof name, 0, 0}, {0, o0, 4, 0, 1}, {0, o1, PF_SERVE_ERROR_BYTES, 0, 1},
+        {0, a0, 8, 0, 0}, {0, a1, sizeof name, 0, 0}, {0, o0, sizeof o0, 0, 1}, {0, o1, sizeof o1, 0, 1},
     };
     int rc = serveInvoke(PF_LOCAL_REMOTECTL, pf_sc(0, 2, 2), args, 4);   // method 0 = open
     if (rc) return rc;
-    const uint32_t handle = pf_get32(o0), dlerr = pf_get32(o1);
+    const uint32_t handle = pf_get32(o0), dlerr = pf_get32(o0 + 4);
     if (!handle || dlerr) {say("remotectl open: handle %u dlerr %u", handle, dlerr); return -5;}
     rc = serveInvoke(handle, pf_sc(0, 0, 0), nullptr, 0);                // register
-    if (rc) return rc;
     uint8_t c0[8];
     uint8_t co0[4] = {0};
-    PfWireArg cargs[3] = {{0, c0, 8, 0, 0}, {0, co0, 4, 0, 1}, {0, o1, 0, 0, 0}};
+    PfWireArg cargs[3] = {{0, c0, 8, 0, 0}, {0, co0, 4, 0, 1}, {0, o1, 0, 0, 1}};
     pf_put32(c0, handle);
     pf_put32(c0 + 4, 0);
     serveInvoke(PF_LOCAL_REMOTECTL, pf_sc(1, 1, 2), cargs, 3);           // close (a failure changes nothing)
+    if (rc) return rc;
     // Registration uses a dynamic handle. INIT2 and NEXT2 use the static listener.
     return serveInvoke(PF_LISTENER_HANDLE, pf_sc(3, 0, 0), nullptr, 0);
 }
@@ -567,20 +680,60 @@ int initCreate(PfSession *s, uint64_t file_off, uint64_t file_len) {
 }
 
 void stopServe() {
-    __atomic_store_n(&gChannelReady, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
-    gStage = PF_STOPPED;
-    say("stopped (%u invokes, %u calls, %u opens, %u missing, %u refused, %u unknown)", gSessions[0].invokes,
-        gServe.calls, gServe.opens, gServe.missing, gServe.refused, gServe.unknown);
+    IOLockLock(gUserLock);
+    const bool released = releasePdLocked();
+    __atomic_store_n(&gChannelReady, 0u, __ATOMIC_RELEASE);
+    if (released) {
+        for (auto &buffer : gBuffers) {
+            if (buffer.memory) buffer.memory->release();
+            buffer = {};
+        }
+    }
+    IOLockUnlock(gUserLock);
+    if (gChannelQueued) piano_cdsp_glink_close(PF_CHANNEL_NAME);
+    pf_serve_close(&gServe);
+    for (auto &partition : gDsp) {
+        if (partition) IOFreeType(partition, DspPartition);
+        partition = nullptr;
+    }
+    if (gShadow) {
+        IOFreeData(gShadow, PF_SERVE_SHADOW_BYTES);
+        gShadow = nullptr;
+    }
+    while (gHeap) {
+        auto *span = gHeap;
+        gHeap = span->next;
+        if (released) poolFree(span->offset, span->bytes);
+        IOFreeType(span, PfHeapSpan);
+    }
+    if (released) {
+        if (gShellBytes) poolFree(gShellOff, gShellBytes);
+        if (gServeBytes) poolFree(gServeOff, gServeBytes);
+        auto &forward = gSessions[kForward];
+        if (forward.imem_bytes) poolFree(forward.imem_off, forward.imem_bytes);
+    }
+    if (gPoolMap) {gPoolMap->release(); gPoolMap = nullptr;}
+    if (gFallbackMemory && released) {
+        IOLockLock(gBigLock);
+        const bool idle = gPool.used_bytes == 0;
+        IOLockUnlock(gBigLock);
+        if (idle) {gFallbackMemory->release(); gFallbackMemory = nullptr;}
+    }
+    if (gSmmuMap) {gSmmuMap->release(); gSmmuMap = nullptr; gSmmuVa = nullptr;}
+    if (gStage == PF_SERVE) gStage = PF_STOPPED;
+    say("stopped (%u invokes, %u calls, %u opens, %u missing, %u refused, %u unknown, DMA %s)",
+        gSessions[kForward].invokes, gServe.calls, gServe.opens, gServe.missing, gServe.refused, gServe.unknown,
+        released ? "quiesced" : "retained");
 }
 
-void serveThread(void *, wait_result_t) {
-    thread_set_thread_name(current_thread(), "piano-fastrpc");
+void runSession() {
     // stage 1: the CDSP's edge (PianoCdsp's bring-up; the delay keeps the boot's console readable)
-    for (unsigned s = 0; s < gKnobs.delay; ++s) IOSleep(1000);
+    for (unsigned s = 0; s < gKnobs.delay && !stopping(); ++s) IOSleep(1000);
     if (!beginStage(PF_WAIT_DSP)) return;
     stage(PF_WAIT_DSP);
     for (unsigned waited = 0;; ++waited) {
+        if (stopping()) return;
         if (piano_cdsp_glink_up()) break;
         if (waited >= 120) {fail(PF_WAIT_DSP, -60); return;}
         IOSleep(1000);
@@ -593,12 +746,12 @@ void serveThread(void *, wait_result_t) {
     stage(PF_SMMU);
 
     if (!beginStage(PF_POOL)) return;
-    uint64_t poolBase = 0;
-    gPoolMemory = allocateDma(PF_POOL_BYTES, poolBase);
-    if (!gPoolMemory) {note("no contiguous 32-bit DMA memory available"); fail(PF_POOL, -12); return;}
-    pf_pool_init(&gPool, poolBase, PF_POOL_BYTES);
-    uint64_t serve_bytes = 0;
-    const int64_t serve_alloc = poolAlloc(PF_SERVE_BYTES, &serve_bytes);
+    if (!mapPool()) {
+        note(gDmaRange.bytes ? "could not map the low DMA arena" : "no reserved or wired 32-bit DMA memory available");
+        fail(PF_POOL, -12);
+        return;
+    }
+    const int64_t serve_alloc = poolAlloc(PF_SERVE_BYTES, &gServeBytes);
     if (serve_alloc < 0) {fail(PF_POOL, -2); return;}
     gServeOff = (uint64_t)serve_alloc;
     gShadow = static_cast<uint8_t *>(IOMallocData(PF_SERVE_SHADOW_BYTES));
@@ -606,7 +759,7 @@ void serveThread(void *, wait_result_t) {
     memset(gShadow, 0, PF_SERVE_SHADOW_BYTES);
     stage(PF_POOL);
 
-    // stage 4-6: the shell from dsp_a, the channel, the PD (selfpd=0 skips them: SMMU and pool only)
+    // Stage 4–7: shell, GLINK, unsigned PD and listener (selfpd=0 skips them: SMMU and pool only)
     if (!gKnobs.selfpd) {
         note("selfpd=0: no kernel PD, no channel");
         if (!beginStage(PF_SHELL)) return;
@@ -620,34 +773,42 @@ void serveThread(void *, wait_result_t) {
     } else {
         if (!beginStage(PF_SHELL)) return;
         DspFile shell = {};
-        int rc = dspOpen(PF_DSPA_SHELL, &shell);
-        for (unsigned tries = 0; rc == ENXIO && tries < 30; ++tries) {IOSleep(1000); rc = dspOpen(PF_DSPA_SHELL, &shell);}
+        const char *base = strrchr(PF_DSPA_SHELL, '/') + 1;
+        int rc = fileOpen(base, PF_DSPA_SHELL, shell);
+        for (unsigned tries = 0; (rc == ENXIO || rc == ENOENT) && tries < 30 && !stopping(); ++tries) {
+            IOSleep(1000);
+            rc = fileOpen(base, PF_DSPA_SHELL, shell);
+        }
         if (rc) {fail(PF_SHELL, rc); return;}
-        uint64_t shell_bytes = 0;
-        const int64_t shell_off = poolAlloc(shell.size, &shell_bytes);
-        if (shell_off < 0) {dspClose(&shell); fail(PF_SHELL, ENOMEM); return;}
+        if (!shell.size || shell.size > PF_INIT_FILELEN_MAX) {
+            fileClose(shell);
+            fail(PF_SHELL, EFBIG);
+            return;
+        }
+        const int64_t shell_off = poolAlloc(shell.size, &gShellBytes);
+        if (shell_off < 0) {fileClose(shell); fail(PF_SHELL, ENOMEM); return;}
+        gShellOff = (uint64_t)shell_off;
         for (uint64_t done = 0; done < shell.size;) {
             uint8_t bounce[8192];
             const uint32_t take = shell.size - done < sizeof bounce ? (uint32_t)(shell.size - done) : sizeof bounce;
-            if (dspRead(&shell, done, bounce, take)) {dspClose(&shell); fail(PF_SHELL, EIO); return;}
-            memcpy(poolVa((uint64_t)shell_off) + done, bounce, take);
+            if (fileRead(shell, done, bounce, take)) {fileClose(shell); fail(PF_SHELL, EIO); return;}
+            pf_dma_write(poolVa((uint64_t)shell_off) + done, bounce, take);
             done += take;
         }
-        dspClose(&shell);
-        say("shell: %llu KiB from dsp_a into the pool at +%#llx", (unsigned long long)(shell.size >> 10),
-            (unsigned long long)shell_off);
+        fileClose(shell);
+        say("shell: %llu KiB from %s into the pool at +%#llx", (unsigned long long)(shell.size >> 10),
+            shell.source, (unsigned long long)shell_off);
         stage(PF_SHELL);
 
         if (!beginStage(PF_CHANNEL)) return;
-        uint8_t *storage = static_cast<uint8_t *>(IOMallocData(2 * 4096));
-        if (!storage) {fail(PF_CHANNEL, ENOMEM); return;}
         PianoCdspGlinkClient client = {channelState, receiveResponse};
-        const int rc2 = piano_cdsp_glink_open(PF_CHANNEL_NAME, 4096, 2, storage, &client, nullptr);
-        if (rc2) {IOFreeData(storage, 2 * 4096); fail(PF_CHANNEL, rc2); return;}
+        const int rc2 = piano_cdsp_glink_open(PF_CHANNEL_NAME, 4096, 2, gChannelStorage, &client, nullptr);
+        if (rc2) {fail(PF_CHANNEL, rc2); return;}
+        gChannelQueued = true;
         uint64_t deadline;
         clock_interval_to_deadline(kInvokeMs, kMillisecondScale, &deadline);
         while (!__atomic_load_n(&gChannelReady, __ATOMIC_ACQUIRE) && piano_cdsp_glink_up() &&
-               mach_absolute_time() < deadline) IOSleep(10);
+               mach_absolute_time() < deadline && !stopping()) IOSleep(10);
         if (!__atomic_load_n(&gChannelReady, __ATOMIC_ACQUIRE)) {fail(PF_CHANNEL, ETIMEDOUT); return;}
         stage(PF_CHANNEL);
 
@@ -656,6 +817,7 @@ void serveThread(void *, wait_result_t) {
         sessionInit(&gSessions[kListener], 1);
         rc = initCreate(&gSessions[0], (uint64_t)shell_off, shell.size);
         if (rc) {fail(PF_INIT_CREATE, rc); return;}
+        gPdLive = true;
         stage(PF_INIT_CREATE);
 
         if (!beginStage(PF_LISTEN)) return;
@@ -664,15 +826,22 @@ void serveThread(void *, wait_result_t) {
         stage(PF_LISTEN);
         say("serving: the file service pulls the DSP's calls (listener handle %u)", PF_LISTENER_HANDLE);
     }
+    if (!beginStage(PF_SERVE)) return;
     __atomic_store_n(&gUp, 1u, __ATOMIC_RELEASE);
     stage(PF_SERVE);
     if (gKnobs.selfpd) {
-        while (__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) && piano_cdsp_glink_up())
+        while (!stopping() && __atomic_load_n(&gUp, __ATOMIC_ACQUIRE) && piano_cdsp_glink_up())
             if (!serveOne()) break;
     } else {
-        while (__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) && piano_cdsp_glink_up()) IOSleep(1000);
+        while (!stopping() && __atomic_load_n(&gUp, __ATOMIC_ACQUIRE) && piano_cdsp_glink_up()) IOSleep(1000);
     }
+}
+
+void serveThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "piano-fastrpc");
+    runSession();
     stopServe();
+    __atomic_store_n(&gThreadRunning, 0u, __ATOMIC_RELEASE);
 }
 
 extern "C" void pf_start(void) {
@@ -703,10 +872,23 @@ extern "C" void pf_start(void) {
         gSessions[i].lock = IOLockAlloc();
         if (!gSessions[i].lock) {fail(PF_WAIT_DSP, ENOMEM); return;}
     }
+    // Keep the older VM allocation path available on systems with DMA32 pages
+    // in the bootstrap page array. Reserve it before the delayed bring-up.
+    if (pf_stage_allowed(&gKnobs, PF_POOL)) {
+        gDmaRange = reservedDmaRange();
+        if (!gDmaRange.bytes) gFallbackMemory = allocateDma(PF_POOL_BYTES, gDmaRange);
+    }
     memset(gIdOwner, 0xff, sizeof gIdOwner);
     pf_serve_init(&gServe, &gFs, gLibDir);
-    if (kernel_thread_start(serveThread, nullptr, &gThread) != KERN_SUCCESS) {fail(PF_WAIT_DSP, -7); return;}
-    thread_deallocate(gThread);
+    thread_t thread;
+    __atomic_store_n(&gThreadRunning, 1u, __ATOMIC_RELEASE);
+    if (kernel_thread_start(serveThread, nullptr, &thread) != KERN_SUCCESS) {
+        __atomic_store_n(&gThreadRunning, 0u, __ATOMIC_RELEASE);
+        if (gFallbackMemory) {gFallbackMemory->release(); gFallbackMemory = nullptr;}
+        fail(PF_WAIT_DSP, -7);
+        return;
+    }
+    thread_deallocate(thread);
 }
 
 // ---- the user client's kernel side (PianoFastrpcUser.h) ----
@@ -741,12 +923,17 @@ int pf_uc_alloc_buffer(const void *owner, uint32_t bytes, uint32_t flags, int32_
     if (!__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) || !__atomic_load_n(&gChannelReady, __ATOMIC_ACQUIRE)) return EPIPE;
     for (unsigned i = 0; i < kBuffers; ++i) {
         if (gBuffers[i].memory) continue;
-        const uint64_t size = (bytes + pianoram::kPage - 1) & ~(uint64_t)(pianoram::kPage - 1);
-        uint64_t pa = 0;
-        IOBufferMemoryDescriptor *memory = allocateDma(size, pa);
-        if (!memory) return ENOMEM;
-        bzero(memory->getBytesNoCopy(), size);
-        gBuffers[i] = {owner, memory, pa, size, 0, 0};
+        uint64_t size = 0;
+        const int64_t offset = poolAlloc(bytes, &size);
+        if (offset < 0) return ENOMEM;
+        PfBufferMemory *memory = new PfBufferMemory;
+        if (!memory || !memory->initRange((uint64_t)offset, size)) {
+            if (memory) memory->release();
+            poolFree((uint64_t)offset, size);
+            return ENOMEM;
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        gBuffers[i] = {owner, memory, gPool.base + (uint64_t)offset, size, 0, 0};
         *handle = (int32_t)i + 1;
         return 0;
     }
@@ -808,7 +995,7 @@ int pf_uc_munmap(const void *owner, uint64_t dsp, uint64_t bytes) {
         PfBuffer &buffer = gBuffers[i];
         if (!buffer.memory || buffer.owner != owner || buffer.remoteVa != dsp) continue;
         if (bytes != buffer.remoteBytes && bytes != buffer.bytes) return EINVAL;
-        uint8_t req[20];
+        uint8_t req[24];
         PfWireArg args[1];
         const uint32_t sc = pf_munmap_build(req, args, gSessions[kForward].client_id, dsp, buffer.bytes);
         IOLockLock(gSessions[kForward].lock);
@@ -892,11 +1079,16 @@ bool PianoFastrpc::start(IOService *provider) {
     return true;
 }
 
-void PianoFastrpc::stop(IOService *provider) {IOService::stop(provider);}
+void PianoFastrpc::stop(IOService *provider) {
+    __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&gThreadRunning, __ATOMIC_ACQUIRE)) IOSleep(10);
+    IOService::stop(provider);
+}
 
 // Clients share one DSP session and own their DMA buffer handles by connection.
 IOReturn PianoFastrpc::newUserClient(task_t owningTask, void *securityToken, UInt32 type, IOUserClient **handler) {
-    if (!__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) || !__atomic_load_n(&gChannelReady, __ATOMIC_ACQUIRE))
+    if (stopping() || !__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) || !__atomic_load_n(&gChannelReady, __ATOMIC_ACQUIRE))
         return kIOReturnNotReady;
     PianoFastrpcUserClient *client = PianoFastrpcUserClient::withTask(owningTask);
     if (!client) return kIOReturnNoMemory;

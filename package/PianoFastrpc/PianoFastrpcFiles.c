@@ -25,6 +25,14 @@ void pf_serve_init(PfServe *c, const PfFs *fs, const char *library_path) {
     c->result = PF_EFAILED;
 }
 
+void pf_serve_close(PfServe *c) {
+    for (uint32_t i = 0; i < PF_SERVE_FILES; ++i) {
+        if (!c->file[i].used) continue;
+        c->fs.close(c->fs.ctx, c->file[i].fh);
+        c->file[i].used = 0;
+    }
+}
+
 void pf_next2_prepare(uint8_t *arena, uint64_t arena_dsp, uint32_t rctx, int32_t result, uint32_t out_length,
                       PfWireArg args[4]) {
     p32(arena + PF_SERVE_PRIM_IN, rctx);
@@ -162,11 +170,11 @@ static int32_t std_fopen(PfServe *c, const PfCall *k, uint32_t *fd) {
 static int32_t std_fopen_env(PfServe *c, const PfCall *k, uint32_t *fd) {
     if (k->in_count < 5 || k->out_count < 1 || k->out[0].n < 4) return PF_EBADPARM;
     if (!text_arg(&k->in[1]) || !text_arg(&k->in[3]) || !text_arg(&k->in[4])) return PF_EBADPARM;
-    if (k->in[3].p[0] == '/') return std_fopen(c, k, fd);   /* an absolute name: fopen(name, mode) again */
     if (write_mode(&k->in[4])) {
         c->refused++;
         return PF_EUNSUPPORTED;
     }
+    if (k->in[3].p[0] == '/') return open_file(c, (const char *)k->in[3].p, fd);
     /* env's value (our library path) + "/" + name; one candidate, no list */
     const char *list = c->fs.getenv ? c->fs.getenv(c->fs.ctx, (const char *)k->in[1].p) : 0;
     if (!list) return PF_EFAILED;
@@ -213,15 +221,17 @@ static int32_t std_fgets(PfServe *c, const PfCall *k) {
     if (asked > PF_SERVE_IN_CAPACITY) asked = PF_SERVE_IN_CAPACITY;
     const uint64_t left = f->size - f->position;
     uint32_t n = left < asked - 1 ? (uint32_t)left : asked - 1;
-    uint8_t bounce[256];
-    /* read through a small bounce so the byte loop never runs over the backend's buffer contract */
-    for (uint32_t done = 0; done < n; done += 128) {
+    uint32_t done = 0;
+    while (done < n) {
         const uint32_t take = n - done < 128 ? n - done : 128;
-        if (read_bytes(c, f, bounce, take)) return PF_EFAILED;
-        memcpy(k->out[1].p + done, bounce, take);
+        uint8_t *part = k->out[1].p + done;
+        if (c->fs.read(c->fs.ctx, f->fh, f->position + done, part, take)) return PF_EFAILED;
+        uint32_t i = 0;
+        while (i < take && part[i] != '\n') ++i;
+        done += i;
+        if (i < take) {++done; break;}
     }
-    for (uint32_t i = 0; i < n; ++i)
-        if (k->out[1].p[i] == '\n') {n = i + 1; break;}
+    n = done;
     k->out[1].p[n] = 0;
     f->position += n;
     p32(k->out[0].p, 0);

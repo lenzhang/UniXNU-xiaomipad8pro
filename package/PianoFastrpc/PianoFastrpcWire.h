@@ -62,7 +62,7 @@ uint32_t pf_attach_build(uint8_t req[4], PfWireArg args[1], uint32_t client_id);
 uint32_t pf_release_build(uint8_t req[4], PfWireArg args[1], uint32_t client_id);                /* RMID 1 */
 uint32_t pf_mmap_build(uint8_t req[24], uint8_t pages[16], uint8_t rsp[8], PfWireArg args[3], uint32_t client_id,
                        uint32_t flags, uint64_t buf_dsp, uint64_t buf_len);                      /* RMID 4 */
-uint32_t pf_munmap_build(uint8_t req[20], PfWireArg args[1], uint32_t client_id, uint64_t dsp_vaddr, uint64_t size);
+uint32_t pf_munmap_build(uint8_t req[24], PfWireArg args[1], uint32_t client_id, uint64_t dsp_vaddr, uint64_t size);
                                                                                                  /* RMID 5 */
 uint32_t pf_memmap_build(uint8_t req[32], uint8_t pages[16], uint8_t rsp[8], PfWireArg args[4], uint32_t client_id,
                          int32_t fd, uint32_t offset, uint32_t flags, uint64_t vaddrin, uint64_t buf_dsp, uint64_t len);

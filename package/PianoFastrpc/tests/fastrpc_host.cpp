@@ -345,8 +345,10 @@ static void builders(void)
     sc = pf_munmap_build(req, args, 1, 0x12345678, 0x2000);
     CHECK_EQ(sc, pf_sc(5, 1, 0));
     CHECK_EQ(pf_get32(req), 1);
-    CHECK_EQ(pf_get64(req + 4), 0x12345678);
-    CHECK_EQ(pf_get64(req + 12), 0x2000);
+    CHECK_EQ(pf_get32(req + 4), 0);
+    CHECK_EQ(pf_get64(req + 8), 0x12345678);
+    CHECK_EQ(pf_get64(req + 16), 0x2000);
+    CHECK_EQ(args[0].length, 24);
     // mem map (RMID 10) and mem unmap (RMID 11)
     sc = pf_memmap_build(req, pages, rsp, args, 1, 4, 0, 0, 0x1000, pf_dsp_addr(1, 0x9d210000), 0x800);
     CHECK_EQ(sc, pf_sc(10, 3, 1));
@@ -819,6 +821,23 @@ static void serve(void)
     CHECK(c.reads >= 2);
     CHECK(c.missing >= 1);
     CHECK_EQ(c.bytes, 10);       // the one successful fread of 10 bytes
+
+    // The shell can pass a fully qualified library name to fopen_with_env.
+    const char *fields[] = {"", "ADSP_LIBRARY_PATH", ";", "/npu/hello_skel.so", "rb"};
+    uint32_t ba = 0;
+    for (const char *field : fields) {
+        const auto len = (uint32_t)strlen(field) + 1;
+        ba = blobLen(blob, ba, len);
+        ba = blobData(blob, ba, field, len);
+    }
+    ba = blobOutLen(blob, ba, 4);
+    CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(19, 5, 1), ba, blob, view.shadow, &call), PF_OK);
+    CHECK_EQ(pf_get32(call.out[0].p), PF_SERVE_FD_BASE);
+    const int closes = mem.closes;
+    pf_serve_close(&c);
+    CHECK_EQ(mem.closes, closes + 1);
+    pf_serve_close(&c);
+    CHECK_EQ(mem.closes, closes + 1);
 }
 
 // ---- the user client's invoke-return ABI (the S4 userland's error paths) ----
@@ -842,6 +861,49 @@ static void uc_result(void)
     CHECK_EQ(pf_uc_invoke_result(-1, nullptr), 0);
 }
 
+static void dma_pool()
+{
+    const PfDmaRange ready = {0xd151f000, PF_POOL_BYTES};
+    const PfDmaRange kept[] = {{0x99ff0000, 4096}, ready, {0xd2e1f000, 4096}};
+    uint8_t prop[sizeof ready + 5] = {};
+    memcpy(prop, &ready, sizeof ready);
+    CHECK_EQ(pf_dma_handoff(prop, sizeof prop, kept, sizeof kept).base, ready.base);
+    CHECK_EQ(pf_dma_handoff(prop, sizeof prop, kept, sizeof kept).bytes, PF_POOL_BYTES);
+    CHECK_EQ(pf_dma_handoff(prop, sizeof ready - 1, kept, sizeof kept).bytes, 0);
+    CHECK_EQ(pf_dma_handoff(prop, sizeof prop, kept, sizeof kept[0] * 2 - 1).bytes, 0);
+    CHECK_EQ(pf_dma_handoff(prop, sizeof prop, nullptr, 0).bytes, 0);
+    CHECK(!pf_dma_range_ok({0, PF_POOL_BYTES}));
+    CHECK(!pf_dma_range_ok({ready.base + 1, ready.bytes}));
+    CHECK(!pf_dma_range_ok({ready.base, ready.bytes - 1}));
+    CHECK(!pf_dma_range_ok({ready.base, UINT64_MAX}));
+    CHECK(!pf_dma_range_ok({PF_DMA_LIMIT, PF_POOL_ALIGN}));
+    CHECK(!pf_dma_range_ok({PF_DMA_LIMIT - PF_POOL_ALIGN, 2 * PF_POOL_ALIGN}));
+    CHECK(pf_dma_range_ok({PF_DMA_LIMIT - PF_POOL_ALIGN, PF_POOL_ALIGN}));
+
+    // The stock shell and its init memory leave room for independent
+    // in-flight forward/listener messages without a 25 MiB VM allocation.
+    PfPool pool;
+    pf_pool_init(&pool, ready.base, ready.bytes);
+    const uint64_t shell = 1334884;
+    CHECK_EQ(pf_pool_alloc(&pool, PF_SERVE_BYTES, nullptr), 0);
+    CHECK(pf_pool_alloc(&pool, shell, nullptr) > 0);
+    CHECK(pf_pool_alloc(&pool, pf_init_mem_bytes(shell), nullptr) > 0);
+    CHECK(pf_pool_alloc(&pool, PF_POOL_ALIGN, nullptr) > 0);
+    CHECK(pf_pool_alloc(&pool, PF_POOL_ALIGN, nullptr) > 0);
+
+    uint8_t dma[33], shadow[31], input[31];
+    memset(input, 0x61, sizeof input);
+    memset(dma, 0x55, sizeof dma);
+    pf_dma_write(dma + 1, input, sizeof input);
+    pf_dma_read(shadow, dma + 1, sizeof shadow);
+    CHECK(!memcmp(shadow, input, sizeof input));
+    pf_dma_zero(dma + 1, sizeof input);
+    CHECK_EQ(dma[0], 0x55);
+    CHECK_EQ(dma[sizeof dma - 1], 0x55);
+    const uint8_t zeros[sizeof input] = {};
+    CHECK(!memcmp(dma + 1, zeros, sizeof zeros));
+}
+
 int main()
 {
     gate();
@@ -851,6 +913,7 @@ int main()
     wire();
     builders();
     pool();
+    dma_pool();
     serve();
     uc_result();
     printf("PianoFastrpc host tests: %u checks, %u failures\n", checks, failures);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The FastRPC buffer pool: a first-fit sub-allocator over one contiguous, sub-4 GiB region (the S0-freed CDSP
-// carve-out). Every allocation is page-aligned and kept whole (no splitting of live blocks); frees coalesce with
+// The FastRPC buffer pool: a first-fit sub-allocator over one contiguous, sub-4 GiB DMA arena.
+// Every allocation is page-aligned and kept whole (no splitting of live blocks); frees coalesce with
 // their neighbours. The kernel maps the whole region once and hands out offsets; the DSP addresses are
 // (bank << 32) | (base + offset). Everything here is pure so the host tests drive the lifetime decisions the
 // kernel shell executes: the shell ELF and the PD's init memory, the invoke payloads, the rpcmem buffers and the
@@ -15,6 +15,20 @@ extern "C" {
 
 #define PF_POOL_MAX_BLOCKS 64u
 #define PF_POOL_ALIGN 0x1000ull
+#define PF_DMA_LIMIT (1ull << 32)
+#define PF_DMA_PROPERTY "piano-fastrpc-dma"
+
+typedef struct {uint64_t base, bytes;} PfDmaRange;
+
+/* Validate the device's whole-page address aperture before touching or mapping memory. */
+int pf_dma_range_ok(PfDmaRange range);
+/* Decode the loader-owned pair, requiring its range to be excluded from XNU's outside pages. */
+PfDmaRange pf_dma_handoff(const void *record, size_t bytes, const void *kept, size_t kept_bytes);
+
+/* Device-safe copies for the write-combined mapping. */
+void pf_dma_write(void *dma, const void *src, size_t bytes);
+void pf_dma_read(void *dst, const void *dma, size_t bytes);
+void pf_dma_zero(void *dma, size_t bytes);
 
 typedef struct {
     uint64_t base, bytes;                  /* the region (physical) */
