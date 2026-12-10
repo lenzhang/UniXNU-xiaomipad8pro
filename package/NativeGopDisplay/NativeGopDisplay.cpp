@@ -2299,11 +2299,6 @@ bool NativeGopDisplay::start_hardware()
         }
     }
     if (NATIVE_GOP_IOMFB_ABI == 2 && !fExternal) {
-        // WindowServer reads this root boolean separately from the ordinary detach
-        // limit. The panel can consume cursor-only swaps on slot 1.
-        if (fFlipMode && fCursorMode && cursorPlaneEnabled() &&
-            !setProperty("IOMFBRGBSupportsCursorOnSCLregionKey", true))
-            GOPLOG("could not publish the SCL cursor capability\n");
         unsigned relbufInfo = 1;
         PE_parse_boot_argn("gop-relbufinfo", &relbufInfo, sizeof(relbufInfo));
         if (relbufInfo == 1) {
@@ -6607,6 +6602,7 @@ bool NativeGopDisplay::createDisplayAttributes()
         // plane. Published exactly with the two layers, before registration: a single composed plane keeps CA's software cursor,
         // and the start that loses flip mode takes the key back (publishLayerLimit). Needs live confirmation: the mode word is
         // WindowServer's own.
+        // Advertise the dedicated swap layer. QuartzCore's separate SCL connection is chip-gated and has no driver implementation.
         if (fMaxLayers > 1 && !setProperty("IOMFBSupportsGPLite", true))
             break;
         // QuartzCore 27.3 update_display_limits reads these exact booleans: YUVSupport controls capability bit 3 and the two
