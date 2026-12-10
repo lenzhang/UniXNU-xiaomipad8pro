@@ -2811,9 +2811,13 @@ static void testCursorDpLease()
   using R = PianoDpuCursorResult;
   Rig r;
   CHECK(readyCursor(r));
+  r.hw.frameUs = r.f.framePeriodUs = 6944;
+  FakeSurface base(0x8c3000000ull, kSplashStride * kPanelHeight);
   FakeSurface glyph(testram::kRegion0Page, 65536), alt(testram::kRegion1Page, 65536);   // adopted region0 and region1 pages: managed
   auto show = cursorReq(&glyph), next = cursorReq(&alt, 1701);
-  CHECK(r.f.requestCursor(show) == R::shown);
+  show.flipFrame = true;
+  show.frame = req(&base);
+  CHECK(r.f.requestCursor(show) == R::shown && r.f.current.surface && r.dpu.lastFetch.front() != kSplash);
   static bool held;
   held = true;
   r.f.cfg.dpHoldsPipe = [](unsigned pipe) { return held && pipe == overlay::kCursorPipe; };
@@ -2825,6 +2829,7 @@ static void testCursorDpLease()
   CHECK(r.dpu.flushWrites == oldFlush && r.smmu.writes.size() == oldMappings);
   auto shadow = req(nullptr);
   CHECK(r.f.request(shadow) == kPianoDpuFlipShown && shadow.latchUs && r.dpu.flushWrites == oldFlush + 1);
+  CHECK(!r.f.current.surface && r.dpu.lastFetch.front() == kSplash);
   CHECK(r.f.yieldDpPipes(widePipes) && r.smmu.writes.size() == oldMappings);
   checkCursorStage(r, false);
   // A hidden software cursor does not prove DMA5 is idle on the primary CTL.
@@ -2841,7 +2846,7 @@ static void testCursorDpLease()
   CHECK(r.f.requestCursor(show) == R::shown);
   CHECK(r.f.clearCursor());
   if (r.f.smmuOn) r.f.revert("model done");
-  CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
+  CHECK(!base.refs && !glyph.refs && !alt.refs && !r.hw.liveCookies);
   std::puts("PianoDpu DMA4: a DP lease on the cursor pipe refuses the plane, any other pipe does not");
 }
 

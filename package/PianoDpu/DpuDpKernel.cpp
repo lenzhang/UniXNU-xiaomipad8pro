@@ -9,6 +9,7 @@
 #include "DpuDpKernel.h"
 #include "DpuFlipKernel.h"
 #include "DpuMdpClock.h"
+#include "DpuModes.h"
 #include "PianoDpuFlipClient.h"
 
 namespace pianodpu::dp {
