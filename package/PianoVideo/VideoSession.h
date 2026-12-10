@@ -1142,7 +1142,7 @@ public:
       rc = fail(kErrWatchdog);
       if (failClosedCleanup) return rc;
     }
-    if (const int fault = pollFault(o, sessionId)) rc = fail(fault);
+    if (const int fault = pollFault(o, sessionId)) return fail(fault);
     if (streaming) {
       ledger.ack = r.drainAck; ledger.last = r.last;
       // The consumer's own retire (releaseOutput) can be what makes a owed drop attributable; complete it

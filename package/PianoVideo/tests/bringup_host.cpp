@@ -2002,6 +2002,8 @@ static void testPixelBank()
   CHECK(core.prepareResidentSession(x.mem) == kOk && l.base == firstIova);
   CHECK(!x.m->translate(kStreamSecond, rawIova, &pa));  // invalid again after reuse
   SelfTest<Bringup<Model>> tx(core, l);
+  tx.streaming = true;
+  tx.backing = &x.mem.arena;
   CHECK(tx.pump() == kErrFault && core.rep.pixelFsr && !core.rep.primaryFsr);
   CHECK(core.arenaAt(rawIova, true) && !core.arenaAt(rawIova));
   CHECK(core.retireArena(x.mem) == kErrSmmu && x.mem.arena && core.arenaIova.pixelUsedMib());
