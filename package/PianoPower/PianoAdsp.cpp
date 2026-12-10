@@ -210,6 +210,7 @@ namespace {
 PianoAdspChannel gClients[kClients];
 uint32_t gClientCount;
 IOLock *gClientLock;
+bool gTransportBroken;
 // Health (piano_adsp_health): the crash reason of the last fatal report (under gClientLock), the link generation, the quiet bits.
 char gCrash[80];
 AdspLinkTrack gLinkTrack;
@@ -1128,6 +1129,11 @@ void serviceGlink() {
     qcom_glink_poll(&gGlink);
     traceConsume();
     if ((gGlink.broken != 0) != (gLinkTrack.broken != 0)) {
+        IOLockLock(gClientLock);
+        gTransportBroken = gGlink.broken != 0;
+        if (gTransportBroken)
+            for (unsigned i = 0; i < gClientCount; ++i) gClients[i].head = gClients[i].count = 0;
+        IOLockUnlock(gClientLock);
         adsp_link_broken(&gLinkTrack, gGlink.broken != 0);
         linkChanged();
         if (gGlink.broken) say("GLINK: the transport is broken (link generation %u)", gLinkTrack.generation);
@@ -1555,6 +1561,7 @@ extern "C" int piano_adsp_send_keep(PianoAdspChannel *c, const void *data, uint3
     IOLock *lock = clientLock();
     if (!lock) return -1;
     IOLockLock(lock);
+    if (gTransportBroken) {IOLockUnlock(lock); return -1;}
     if (c->count + keep_free >= kQueue) {IOLockUnlock(lock); return -1;}
     Message &m = c->queue[(c->head + c->count) % kQueue];
     memcpy(m.data, data, length);

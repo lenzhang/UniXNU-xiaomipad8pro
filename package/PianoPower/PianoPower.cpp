@@ -2812,6 +2812,7 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
   clock_get_calendar_microtime(&sec, &usec);
   const uint32_t nowSec = sec > 1600000000 ? uint32_t(sec) : 0;   // before 2020: the calendar is not up yet
   const bool ownBusNow = fPolicyOn && gArgs.ownBus && ownBus(&fContract, port, nowMs());
+  if (ownBusNow) real = {};
   PortState sourcing;
   sourcing.ok = true;   // a known port with no external source, even when the PMIC read failed
   BatteryValues v = mapBattery(fPack, 2, published, ownBusNow ? &sourcing : port,
@@ -3445,7 +3446,7 @@ void PianoPower::pumpMca(uint64_t now)
       fLink.requestDecision();
       stepPolicy(sendNow);
     }
-    if (fPolicyOn && fLink.queuedPdVoltage(fMca)) {
+    if (fPolicyOn && fLink.queuedSinkRaise(fMca)) {
       PortState port;
       if (fSpmi && fCharger.found) port = readPort(gIo, fCharger);
       if (fLink.checkOwnBus(fMca, &fContract, &port, sendNow)) stepPolicy(sendNow);

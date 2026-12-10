@@ -250,7 +250,7 @@ static void quarantine_recovery()
   assert(!s.contract.valid && !s.contract.status_valid && !s.contract.quarantined);
 }
 
-// ownBus (ChargeLink.h, piano-power-own-bus): an Rp always wins; a fresh UCSI status decides; without one, the PMIC's sink Rd.
+// A physical role overrides UCSI until the next connector-status transaction.
 static void ownBusWitnesses() {
   PortState p; PianoChargeContract c{};
   assert(!ownBus(nullptr,nullptr,0) && !ownBus(&c,nullptr,0));          // nothing known: never ours
@@ -259,12 +259,33 @@ static void ownBusWitnesses() {
   p.sourceSeen=true; assert(!ownBus(nullptr,&p,0));                     // a source's Rp: a charger, a computer, a dock
   p.sourceSeen=false;
   c.status_valid=1; c.updated_ms=100; c.connected=1; c.sink=1;
-  assert(!ownBus(&c,&p,200));                                           // fresh UCSI: we sink
+  assert(ownBus(&c,&p,200));                                            // fresh UCSI snapshot still says we sink; Rd already changed
   c.sink=0; assert(ownBus(&c,&p,200) && ownBus(&c,nullptr,200));        // fresh UCSI: we are the provider
   p.sourceSeen=true; assert(!ownBus(&c,&p,200)); p.sourceSeen=false;    // contradicted by an Rp: not ours
-  c.connected=0; assert(!ownBus(&c,&p,200) && !ownBus(&c,nullptr,200)); // fresh UCSI: nothing connected
+  c.connected=0; assert(ownBus(&c,&p,200) && !ownBus(&c,nullptr,200));  // PMIC sees attachment before UCSI
   c.connected=1; c.notify_pending=1; assert(ownBus(&c,&p,200) && !ownBus(&c,nullptr,200)); // a change pending: the PMIC decides
   c.notify_pending=0; assert(!ownBus(&c,nullptr,100+PIANO_CONTRACT_FRESH_MS+1));          // stale: no UCSI witness
+}
+
+static void hubLosesExternalPower()
+{
+  Integration s;
+  s.link.cfg.own_bus = 1;
+  s.observe();
+  assert(s.contract.valid && s.contract.sink);
+  piano_mca_allow_icl(&s.m, 3000);
+  assert(piano_mca_queue(&s.m, PIANO_MCA_ICL, 3000, 4) == 0);
+  const auto epoch = s.contract.generation;
+  PortState rd{};
+  rd.ok = rd.attached = rd.sinkSeen = true;
+  assert(s.link.checkOwnBus(s.m, &s.contract, &rd, s.now));
+  assert(!s.m.queued && !s.contract.valid && !s.contract.status_valid && s.contract.generation != epoch);
+  auto observation = s.view();
+  observation.port = &rd;
+  ChargeLink::fill(s.link.in, s.m, observation, true);
+  piano_charge_decide(&s.link.cfg, &s.link.in, &s.link.st, &s.link.plan);
+  assert(s.link.plan.own_bus && !s.link.plan.charge && !s.link.st.attached && !s.link.plan.hold_awake);
+  assert(s.link.plan.icl_ma <= PIANO_CHG_ICL_DEFAULT && !(s.link.in.valid & PIANO_CHG_IN_CONTRACT));
 }
 
 static void testReverseCodec()
@@ -329,6 +350,7 @@ int main() {
   testReverseCodec();
   testDefaultHealth();
   ownBusWitnesses();
+  hubLosesExternalPower();
   // UCSI says we are the provider (an OTG device, our boost's 5 V on the bus): the old rule attaches a source (SDP, 500 mA asked);
   // piano-power-own-bus decides nothing attached, writes nothing, raises nothing.
   for(int guard=0;guard<2;++guard) {

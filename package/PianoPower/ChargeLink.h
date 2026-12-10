@@ -107,13 +107,16 @@ struct LinkOutcome {
 inline int32_t milliToDeci(int32_t mc) { return mc >= 0 ? mc / 100 : -((-mc + 99) / 100); }
 
 // The bus is our own boost's (usb-host.md section 6.4, Q17): a USB device on the port and the DSP's firmware sourcing VBUS for it.
-// A source's Rp on the PMIC's Type-C block never is (a charger, a computer, a dock); else UCSI's fresh status decides (connected and
-// we are the provider, not the sink); without one, the PMIC: a sink's Rd (we source). Unknown is never ours.
+// Prefer a physical role observation to the asynchronous UCSI snapshot. Rd
+// retires the sink policy even before a power-role change notification arrives.
 inline bool ownBus(const PianoChargeContract *c, const PortState *p, uint64_t nowMs)
 {
-  if (p && p->ok && p->sourceSeen) return false;
+  if (p && p->ok) {
+    if (p->sourceSeen) return false;
+    if (p->attached && p->sinkSeen) return true;
+  }
   if (c && piano_contract_status_fresh(c, nowMs)) return c->connected && !c->sink;
-  return p && p->ok && p->sinkSeen;
+  return false;
 }
 
 // PM publishes a single request word. Each real transition advances it; bit 0 is OFF, the rest count wakes.
@@ -430,11 +433,12 @@ class ChargeLink {
 
   // Retain physical edges across missing samples. A generic UCSI command-complete
   // notification is not a cable change. Only committed status establishes that edge.
-  bool cableRestart(const PianoMca &m, PianoChargeContract &c, const PortState *port)
+  bool cableRestart(PianoMca &m, PianoChargeContract &c, const PortState *port)
   {
     bool restart = ucsiReplug_;
     ucsiReplug_ = false;
     if (port && port->ok) {
+      revokeSinkContract(m, c, port);
       const int cc = port->sourceSeen ? port->cc : port->attached && !port->sinkSeen ? cableCc_ : 0;
       if (cableCc_ != cc) {
         requestDecision();
@@ -603,12 +607,15 @@ class ChargeLink {
     return result;
   }
 
-  bool queuedPdVoltage(const PianoMca &m) const
+  bool queuedSinkRaise(const PianoMca &m) const
   {
     if ((!cfg.own_bus && !cfg.hv_caps) || !m.queued || m.in_flight) return false;
     for (unsigned i = 0; i < m.queued; ++i) {
-      const uint32_t property = m.queue[i].property;
-      if (property == PIANO_MCA_PPS || property == PIANO_MCA_PD_FIXED) return true;
+      const auto &w = m.queue[i];
+      if (w.property == PIANO_MCA_PPS || w.property == PIANO_MCA_PD_FIXED ||
+          (w.property == PIANO_MCA_ICL && w.value > PIANO_CHG_ICL_DEFAULT) ||
+          (w.property == PIANO_MCA_FCC && w.value > PIANO_CHG_FCC_DEFAULT) ||
+          (w.property == PIANO_MCA_CHARGE_ENABLE && w.value)) return true;
     }
     return false;
   }
@@ -638,13 +645,23 @@ class ChargeLink {
     return false;
   }
 
-  // The PMIC role may change while a voltage write waits for its turn.
-  bool checkOwnBus(PianoMca &m, const PianoChargeContract *c, const PortState *p, uint64_t now)
+  // The PMIC role may change while a charging write waits for its turn.
+  bool checkOwnBus(PianoMca &m, PianoChargeContract *c, const PortState *p, uint64_t now)
   {
-    if (!queuedPdVoltage(m) || !ownBus(c, p, now)) return false;
+    if (!queuedSinkRaise(m) || !ownBus(c, p, now)) return false;
+    if (c) revokeSinkContract(m, *c, p);
     cancelQueued(m);
     requestDecision();
     return true;
+  }
+
+  void revokeSinkContract(PianoMca &m, PianoChargeContract &c, const PortState *p)
+  {
+    if (!p || !p->ok || !p->attached || !p->sinkSeen || p->sourceSeen || !c.status_valid || !c.connected || !c.sink) return;
+    piano_contract_invalidate(&c, PIANO_CONTRACT_CHANGED, 1);
+    piano_contract_refresh(&c);
+    cancelQueued(m);
+    requestDecision();
   }
 
   // A configuration/contract change revokes unsent policy writes. The single

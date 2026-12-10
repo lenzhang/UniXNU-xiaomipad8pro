@@ -190,6 +190,9 @@ static void testTemperatureLatch()
   CHECK(fw.step(s) == FwSourceWhy::hot && fw.hot(), "60 C trips");
   s.connMilliC[0] = 56000;
   CHECK(fw.step(s) == FwSourceWhy::hot, "56 C: still latched (release below 55 C)");
+  s.connValid = 2;
+  s.connMilliC[1] = 30000;
+  CHECK(fw.step(s) == FwSourceWhy::hot && fw.hot(), "the cold second sensor cannot clear a missing hot first sensor");
   s.connValid = 0;
   CHECK(fw.step(s) != FwSourceWhy::ok && fw.hot(), "no reading keeps the latch (never cool)");
   fw.reset();

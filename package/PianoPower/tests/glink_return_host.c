@@ -334,6 +334,31 @@ static void framing(void)
     CHECK(f.th == 0 && !c->intent_asked);
 }
 
+static void channel_changed(void *context, QcomGlinkChannel *channel, int up)
+{
+    unsigned *downs = context;
+    CHECK(!up && !channel->up);
+    ++*downs;
+}
+
+static void transport_loss(void)
+{
+    Fixture f;
+    QcomGlinkChannel *first = setup(&f, 1, 1);
+    unsigned downs = 0;
+    uint8_t extra[16];
+    const QcomGlinkClient client = {channel_changed, NULL};
+    QcomGlinkChannel *second = qcom_glink_channel(&f.g, "PMIC_RTR_ADSP_APPS", 16, 1, extra, &client, &downs, 0);
+    CHECK(second != NULL);
+    second->up = second->remote_open = second->open_acked = 1;
+    first->client.state = channel_changed;
+    first->context = &downs;
+    remote(&f, UINT16_MAX, 0, 0, NULL, 0);
+    CHECK(qcom_glink_poll(&f.g) == QcomGlinkCorrupt && downs == 2 && !first->up && !second->up);
+    CHECK(qcom_glink_send(&f.g, second, "x", 1) == QcomGlinkNotOpen);
+    CHECK(qcom_glink_poll(&f.g) == QcomGlinkCorrupt && downs == 2);
+}
+
 static void ownership_under_pressure(void)
 {
     Fixture f;
@@ -369,6 +394,7 @@ int main(void)
     intent_counts();dynamic_pressure(0);dynamic_pressure(16);
     dynamic_capacity(0);dynamic_capacity(1);dynamic_limits();
     framing();
+    transport_loss();
     ownership_under_pressure();
     printf("glink_return_host: %u checks, %u failures, %u delivered, %u kicks\n",checks,failures,deliveries,kicks);
     return failures?1:0;

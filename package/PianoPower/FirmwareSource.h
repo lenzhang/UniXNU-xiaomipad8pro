@@ -93,7 +93,7 @@ class FirmwareSource {
   // A new ticket: admission starts over (the hot latch stays: only cooling releases it).
   void reset() { granted_ = false; }
   bool granted() const { return granted_; }
-  bool hot() const { return hot_; }
+  bool hot() const { return hotSensors_ != 0; }
 
   // One pass. Returns ok when the permit may be published now; anything else is the first reason it may not.
   FwSourceWhy step(const FwSourceSample &in)
@@ -109,14 +109,12 @@ class FirmwareSource {
   FwSourceWhy judge(const FwSourceSample &in)
   {
     // The connector temperature latch runs on every pass, wanted or not, so a hot port stays refused across tickets.
-    bool anyTemp = false;
-    int32_t hottest = INT32_MIN;
     for (unsigned i = 0; i < 2; ++i) {
-      if (!(in.connValid & (1u << i))) continue;
-      anyTemp = true;
-      if (in.connMilliC[i] > hottest) hottest = in.connMilliC[i];
+      const unsigned bit = 1u << i;
+      if (!(in.connValid & bit)) continue;
+      if (in.connMilliC[i] >= kFwSourceHotMilliC) hotSensors_ |= bit;
+      else if (in.connMilliC[i] < kFwSourceCoolMilliC) hotSensors_ &= ~bit;
     }
-    if (anyTemp) hot_ = hot_ ? hottest >= kFwSourceCoolMilliC : hottest >= kFwSourceHotMilliC;
     if (!in.wanted) return FwSourceWhy::noRequest;
     if (!in.portOk) return FwSourceWhy::pmicUnread;
     if (!in.attached) return FwSourceWhy::detached;
@@ -140,12 +138,13 @@ class FirmwareSource {
     const int32_t ma = in.ibusUa.value < 0 ? -(in.ibusUa.value / 1000) : in.ibusUa.value / 1000;
     if (!fresh(in.ibusUa, window) || ma > kFwSourceMaxMa) return FwSourceWhy::overCurrent;
     if (in.wetNotified || !fresh(in.lpd, window) || in.lpd.value != 0) return FwSourceWhy::wet;
-    if (!anyTemp) return FwSourceWhy::noTemperature;
-    if (hot_) return FwSourceWhy::hot;
+    if (hot()) return FwSourceWhy::hot;
+    if (!(in.connValid & 3u)) return FwSourceWhy::noTemperature;
     return FwSourceWhy::ok;
   }
 
-  bool granted_ = false, hot_ = false;
+  bool granted_ = false;
+  unsigned hotSensors_ = 0;
 };
 
 }  // namespace pianopower

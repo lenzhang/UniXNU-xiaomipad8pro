@@ -119,6 +119,7 @@ static void testLease()
   CHECK(!lease.word());
   // The USB3 rules are unchanged: DP2 pins the same-orientation route, DP4 refuses it, USB2HOST refuses it.
   CHECK(lease.claimUsb3(true) && !lease.claimUsb2Host() && !lease.claimDp(false, true) && !lease.claimDp(true, false));
+  CHECK(!lease.claimDp(true, true) && lease.publishUsb3(true));
   CHECK(lease.claimDp(true, true) && !lease.releaseUsb3(true) && !lease.claimUsb2Host());
   lease.releaseDp();
   CHECK(lease.releaseUsb3(true) && !lease.word());

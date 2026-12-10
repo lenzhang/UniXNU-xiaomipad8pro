@@ -578,12 +578,23 @@ int qcom_glink_poll(QcomGlink *g)
     /* Bounded: at most one FIFO's worth of minimal messages per call. */
     for (uint32_t budget = g->rx.length / 8 + 1; g->rx.data && budget; --budget) {
         const int rc = receive_one(g);
-        if (rc < 0) {g->broken = 1; handled = rc; break;}
+        if (rc < 0) {
+            g->broken = 1;
+            handled = rc;
+            for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i) {
+                QcomGlinkChannel *c = &g->channel[i];
+                if (!c->used) continue;
+                const int up = c->up;
+                reset_channel(g, c);
+                if (up && c->client.state) c->client.state(c->context, c, 0);
+            }
+            break;
+        }
         if (!rc) break;
         ++handled;
     }
     if (!g->broken) progress(g);
-    if (g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
+    if (!g->broken && g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
     return handled;
 }
 

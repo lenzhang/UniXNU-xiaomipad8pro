@@ -2688,6 +2688,23 @@ static void testRam13GaugeLoss()
   s.faults = 1;
   s.step();
   CHECK(s.enable == 0 && s.plan.why_off == PIANO_CHG_OFF_FAULT);
+
+  StrictSim lost;
+  lost.cfg.hv = 0;
+  lost.type = PIANO_CHG_T_SDP;
+  lost.contractValid = lost.sourceValid = false;
+  lost.soc = 41;
+  lost.run();
+  lost.bothGauges = false;
+  lost.step(1000);
+  lost.step(59999);
+  CHECK(lost.enable == 1 && lost.icl == PIANO_CHG_ICL_DEFAULT);
+  lost.step(1);
+  CHECK(lost.enable == 0 && lost.plan.why_off == PIANO_CHG_OFF_STALE);
+  lost.bothGauges = true;
+  lost.soc = 81;
+  lost.step();
+  CHECK(lost.enable == 0 && lost.plan.why_off == PIANO_CHG_OFF_LIMIT);
 }
 
 // T-14 (owner 2026-11-23 18:45, changed 18:47): at 5 V the input limit is as much as the source advertises, at most 3 A: the

@@ -53,6 +53,7 @@
 #define LIMIT_COLD_C 0
 #define LIMIT_COLD_RELEASE_C 2
 #define SOC_FAILURES_STOP 2u
+#define SOC_5V_HEALTH_GRACE_MS 60000u
 #define STOP_CHECK_MS 60000u
 #define STOP_LEAK_MA 100
 #define PENDING_MS 10000u        /* a planned write with no answer is planned again after this (the owner dropped it) */
@@ -497,8 +498,8 @@ static void forget(const PianoChargeConfig *c, PianoChargeState *s, uint64_t now
     s->hv_pps = s->pps_acked = s->pps_failed = s->pps_buck_refused = 0;
     s->hv_qc = 0;
     s->hv_ma = 0;
-    s->hv_derate_steps = 0;
-    s->hv_derate_due_ms = s->hv_cool_since_ms = 0;
+    /* Keep the retained thermal steps through charger relink. Cooling needs a new dwell. */
+    s->hv_cool_since_ms = 0;
     s->hv_renegs = s->hv_checks = 0;
     const uint32_t wait = piano_charge_pd_buck(c) ? 0 : attach_wait_ms(c);
     if (s->hv_retry_ms < now + wait) s->hv_retry_ms = now + wait;
@@ -1834,6 +1835,8 @@ static int limit_on(const PianoChargeConfig *c) {return c->limit && c->stop_pct 
 static int stale_soc_stop(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s)
 {
     if (s->soc_failures < SOC_FAILURES_STOP) return 0;
+    if (limit_on(c) && (in->now_ms < s->soc_lost_ms || in->now_ms - s->soc_lost_ms >= SOC_5V_HEALTH_GRACE_MS))
+        return 1;
     const uint32_t needed = PIANO_CHG_IN_BUS | PIANO_CHG_IN_ENABLE;
     const int at5 = (in->valid & needed) == needed && in->bus_mv >= ONLINE_MV && in->bus_mv < HV_5V_MAX_MV &&
                     (!(in->valid & PIANO_CHG_IN_CONTRACT) ||
@@ -2033,8 +2036,6 @@ static void detached(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
     s->cv_steps = 0;
     s->cv_fcc = 0;
     s->cv_gauge_ms = 0;
-    s->hv_derate_steps = 0;
-    s->hv_derate_due_ms = s->hv_cool_since_ms = 0;
     s->hv_ma = 0;
     s->pd_5v_high = 0;
     if ((c->cp_full && c->cp_mca) || warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV))) {
@@ -2323,6 +2324,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     expire_pending(s, now);
     const Temps t = temps(in, s);
     board_check(in, s, p);
+    const uint32_t thermal_icl = hv_thermal_cap(c, in, s, &t, now);
     if (c->strict_contract && (in->valid & PIANO_CHG_IN_ENABLE)) {
         if (in->enable == 0 && !s->disabled && s->enable_set != 0) s->fw_block = 1;
         else if (in->enable == 1) s->fw_block = 0;
@@ -2354,6 +2356,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         p->own_bus = 1;
         s->pd_detach_since_ms = 0;
         detached(c, in, s, p, now);
+        p->charge = 0;
         s->hold_awake = 0;
         if (!charge_ok && p->why_off != PIANO_CHG_OFF_FIRMWARE) plan_enable(c, in, s, p, now, 0);
         if (in->sleep == PIANO_CHG_WILL_SLEEP) {
@@ -2368,7 +2371,10 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         s->stale_withdraw = 0;
         const int live = rp_present || strict_contract(in);
         if (!in->physical_detach && (in->bus_mv >= ONLINE_MV || live)) s->pd_detach_since_ms = 0;
-        if (pd_buck && !cp_buck_owns(in)) {
+        /* A PMIC-confirmed CC detach explains VBUS decay. UCSI alone can
+         * also go offline during a source fault, so keep the sag guard then. */
+        const int cc_detached = in->physical_detach && (in->valid & PIANO_CHG_IN_TYPEC) && !in->typec_source;
+        if (pd_buck && !cc_detached && !cp_buck_owns(in)) {
             if (s->hv == PIANO_CHG_HV_ON && !s->hv_qc && s->volt_want_value != 5000 &&
                 (in->bus_mv < HV_MIN_MV || in->bus_mv > HV_MAX_MV))
                 s->pd_hv_sag = 1;
@@ -2499,7 +2505,6 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
             s->fcc_full = 0;
         }
     }
-    const uint32_t thermal_icl = hv_thermal_cap(c, in, s, &t, now);
     if (notify_hold(c, in, s, &t, now, charge_ok)) {
         /* T-14b: the limits in force stay; only a board hold may act in this decision. The burst's start is latched as strict_hv
          * does, so its 5 s bound on a notification storm still counts from the first one. */
