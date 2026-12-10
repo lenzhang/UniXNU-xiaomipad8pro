@@ -377,11 +377,6 @@ bool PianoAudio::start(IOService *provider)
     note("levels 4-%u: %s%s%s%s", gArgs.levels.level, "4 the LPASS clocks (PRM)", gArgs.level >= 5 ? ", 5 the amplifiers (powered down)" : "",
          gArgs.level >= 6 ? ", 6 the graphs with silence" : "",
          gArgs.level >= 7 ? (gArgs.levels.tone == 1 ? ", 7 the TONE WALK (piano-audio-tone=1: attended)" : ", 7 not without piano-audio-tone=1") : "");
-  if (gArgs.level >= 8)
-    note("levels 8-%u: the Speaker%s on the DSP for the rest of the boot (SOUND from the speakers once levels 4-6 passed); %s", gArgs.levels.level,
-         gArgs.level >= 10 ? " and the Mic" : "", piano_audio_live_prepare(gArgs.volume, gArgs.levels.micDual, gArgs.levels.micQuad,
-                                                                         gArgs.levels.lpiPlayback) ?
-             "no memory for the dsp transport: the devices stay silent" : "the dsp transport");
   setProperty("piano-audio", gArgs.level, 32);
   if (gArgs.sleep == 1 && gArgs.level >= 8) {
     auto *root = getPMRootDomain();
@@ -399,6 +394,13 @@ bool PianoAudio::start(IOService *provider)
     }
     note("sleep-contract1: Audio sole power-tree owner, bounded drain 8s; readiness gate held");
   }
+  if (gArgs.level >= 8) {
+    const auto &l = gArgs.levels;
+    const int prepareResult = piano_audio_live_prepare(gArgs.volume, l.micDual, l.micQuad, l.lpiPlayback);
+    note("levels 8-%u: the Speaker%s on the DSP for the rest of the boot (SOUND from the speakers once levels 4-6 passed); %s",
+         l.level, gArgs.level >= 10 ? " and the Mic" : "",
+         prepareResult ? "no memory for the DSP transport: the devices stay silent" : "the DSP transport");
+  }
   gService = this;
   thread_t t = nullptr;
   if (kernel_thread_start(&PianoAudio::thread, this, &t) != KERN_SUCCESS) {
@@ -414,16 +416,17 @@ bool PianoAudio::start(IOService *provider)
   return true;
 }
 
-extern "C" void piano_audio_power_release(void)
+extern "C" int piano_audio_power_release(void)
 {
   auto *driver = static_cast<PianoAudio *>(gService);
-  if (!driver || !driver->readyGate) return;
+  if (!driver || !driver->readyGate) return -1;
   auto *root = IOService::getPMRootDomain();
   if (!root || root->setPMAssertionLevel(driver->readyGate, kIOPMDriverAssertionLevelOff) != kIOReturnSuccess) {
     note("sleep-contract1: readiness gate release failed");
-    return;
+    return -1;
   }
   driver->setProperty("piano-audio-sleep-ready", true);
+  return 0;
 }
 
 extern "C" void piano_audio_power_ready(void)
@@ -432,8 +435,7 @@ extern "C" void piano_audio_power_ready(void)
   if (!driver || !driver->readyGate || !driver->powerJoined()) return;
   const IOReturn cancel = pianopower::cancelSystemSleep("PianoAudio", "capability check outside sleep");
   if (cancel == kIOReturnNotReady) {
-    piano_audio_power_release();
-    note("sleep-contract1: ready; 0064 cancellation confirmed enabled");
+    if (!piano_audio_power_release()) note("sleep-contract1: ready; 0064 cancellation confirmed enabled");
   } else note("sleep-contract1: cancellation unavailable (%#x); CPU readiness gate held", cancel);
 }
 

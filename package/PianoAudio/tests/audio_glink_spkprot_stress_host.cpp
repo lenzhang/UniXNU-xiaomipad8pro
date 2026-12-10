@@ -238,6 +238,7 @@ uint32_t trigger_at;
 Answer old_map{};
 uint32_t previous_pump_base, reads_before_rearm;
 bool checked_replay, reordered, saw_prime;
+bool burst_playback;
 uint64_t delayed_until;
 
 void setup_session(AudioSessionConfig *config)
@@ -257,6 +258,7 @@ void setup_live(AudioLiveConfig *config)
     config->spk_probe = 1;
     config->mic_route = 4;
     config->mic_route_apply = apply_route;
+    config->lpi_playback = burst_playback;
     start_wire();
 }
 
@@ -462,6 +464,29 @@ void awake_duplex(uint32_t t)
     }
 }
 
+void burst_sleep(uint32_t t)
+{
+    if (!phase) {
+        w.sound_on = 1;
+        w.amplitude = 12000;
+        device(1, 0);
+        phase = 1;
+    } else if (phase == 1 && t >= 1800) {
+        CHECK(live.unmuted && live.prot_active && live.mip_active);
+        CHECK(w.max_depth >= 50 && w.max_owner_delay >= 200 && live.queue_full && !w.queue_gaps && !live.underruns);
+        audio_live_sleep(&live, 1);
+        w.wake = 1;
+        phase = 2;
+    } else if (phase == 2 && live.parked) {
+        check_park();
+        CHECK(audio_live_rearm(&live) == 0);
+        phase = 3;
+    } else if (phase == 3 && live.unmuted) {
+        CHECK(live.prot_active && live.mip_active && live.spk_starts == 2);
+        phase = 4;
+    }
+}
+
 void fault_during_playback(uint32_t t)
 {
     if (!phase) {
@@ -623,6 +648,12 @@ int main()
     }
     scenario(1450, awake_duplex);
     CHECK(phase == 5);
+    burst_playback = true;
+    fixture_worker_poll = 1;
+    scenario(4200, burst_sleep, false);
+    CHECK(phase == 4 && !live.underruns && !w.queue_gaps && wire.inbox.dropped == 0);
+    fixture_worker_poll = 0;
+    burst_playback = false;
 
     // All possible partial failures as well as the whole bus/group.
     for (unsigned mask = 1; mask < (1u << 4); ++mask) {
@@ -660,6 +691,6 @@ int main()
     CHECK(phase == 6);
 
     printf("audio_glink_spkprot_stress: %u silent probe/sleep cycles, 45 amp fault cases, "
-           "GLINK saturation, stale/reordered GPR, SSR and gain-231 fallback (%u checks)\n", kProbeCycles, checks);
+           "GLINK saturation, stale/reordered GPR, protected LPI playback, SSR and gain-231 fallback (%u checks)\n", kProbeCycles, checks);
     return 0;
 }

@@ -47,6 +47,7 @@ struct ArSeq {
     uint32_t token_base;     /* step i's token: base + i; its undo's: base + AR_SEQ_TOKEN_SPAN / 2 + i */
     void *context;           /* the owner's (the builders and local actions read it) */
     int mapping_uncertain;   /* a submitted MAP or UNMAP did not establish ownership */
+    int mapping_live;        /* MAP acknowledged and UNMAP not acknowledged */
     uint32_t handle;         /* the MEM_MAP handle, from the ArMapped answer (0: none) */
     int state, error, failed_step;
     unsigned done;           /* steps completed, forward */

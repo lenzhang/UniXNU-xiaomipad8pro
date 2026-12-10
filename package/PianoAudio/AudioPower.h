@@ -6,10 +6,13 @@ extern "C" {
 #endif
 /* Called only by the PM worker. Hardware work stays on the live owner. */
 int piano_audio_power_request(int sleep);
+/* A terminal exit with no DMA ownership left can acknowledge PM immediately. */
 int piano_audio_power_inactive(void);
 void piano_audio_power_finish(void);
+/* The live owner can process power transitions. */
 void piano_audio_power_ready(void);
-void piano_audio_power_release(void);
+/* Sets the service's CPU assertion to Off through the root domain. */
+int piano_audio_power_release(void);
 /* Park/reanchor existing HAL readers without changing client running intent,
  * UIDs, controls, mappings or services. Bounded and safe with StopIO/StartIO. */
 int piano_audio_devices_power(int sleep);

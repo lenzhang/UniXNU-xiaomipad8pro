@@ -714,6 +714,7 @@ static void testLinkInSilence(void)
 // keep (levels 8-10 follow): the hardware is left for them only when levels 4, 5 and 6 passed (and 7 did not fail).
 static void keep(AudioSessionConfig *c, AudioSessionOps *o) {(void)o; c->keep = 1;}
 static void keep_missing(AudioSessionConfig *c, AudioSessionOps *o) {keep(c, o); w.amp[1].present = 0;}
+static void keep_at_failure(AudioSessionConfig *c, AudioSessionOps *o) {keep(c, o); arm_failure(c, o);}
 static void testKeep(void)
 {
     struct Scenario sc = {6, 1, AudioPortsUbuntu, 0, 1, 1, 300, 60000, 0};
@@ -923,8 +924,8 @@ static void testSleepGateAfterFailedLevels(void)
     for (unsigned i = 0; i < 2; ++i) {
         g_fail = i ? "START 0x4001" : "OPEN 0x4001";
         g_status = 1; g_drop = 0;
-        session = run(&sc, arm_failure);
-        CHECK(session->result[6] == AudioLevelFailed && !session->kept && !session->seq.mapping_uncertain);
+        session = run(&sc, keep_at_failure);
+        CHECK(session->result[6] == AudioLevelFailed && !session->kept && !session->seq.mapping_uncertain && !session->seq.mapping_live);
     }
     g_fail = 0;
 
@@ -951,7 +952,7 @@ static void testSleepGateAfterFailedLevels(void)
     CHECK(noThread && inBlock(noThread, blockEnd(strchr(noThread, '{')), "piano_audio_power_finish();"));
     const char *join = strstr(start, "if (pianopower::join(this) != kIOReturnSuccess)");
     CHECK(join && inBlock(join, blockEnd(strchr(join, '{')), "root->releasePMAssertion(readyGate);"));
-    const char *release = strstr(service, "void piano_audio_power_release(void)");
+    const char *release = strstr(service, "int piano_audio_power_release(void)");
     CHECK(release && inBlock(release, blockEnd(strchr(release, '{')), "kIOPMDriverAssertionLevelOff"));
 
 }

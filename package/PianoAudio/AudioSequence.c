@@ -124,12 +124,13 @@ int ar_seq_receive(ArSeq *s, const uint8_t *in, uint32_t length)
             s->undo_errors++;
             if (s->pending_opcode == AR_OP_MEM_UNMAP) s->mapping_uncertain = 1;
         }
+        if (!error && s->pending_opcode == AR_OP_MEM_UNMAP) s->mapping_live = 0;
         s->state = ArSeqUnwinding;
         return error ? ArSeqError : ArSeqAdvanced;
     }
     if (error == ArSeqErrAnswer && s->pending_opcode == AR_OP_MEM_MAP) s->mapping_uncertain = 1;
     if (error) {s->error_status = s->last_status; fail(s, error); return ArSeqError;}
-    if (kind == ArMapped) s->handle = a.handle;
+    if (kind == ArMapped) {s->handle = a.handle; s->mapping_live = 1;}
     s->done++;
     s->state = ArSeqIdle;
     return ArSeqAdvanced;

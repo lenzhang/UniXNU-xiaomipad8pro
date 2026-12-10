@@ -362,7 +362,10 @@ static const uint8_t *oob_payload(const GprPacket *p)
         return 0;
     const uint64_t a = le32(d) | (uint64_t)le32(d + 4) << 32;
     const uint32_t lo = (uint32_t)a, bytes = le32(d + 12), handle = le32(d + 8);
-    const int spk = lo >= DMA_PHYS + AUDIO_DMA_PARAM && bytes <= AUDIO_DMA_PARAM_BYTES && lo - DMA_PHYS <= AUDIO_DMA_PARAM + AUDIO_DMA_PARAM_BYTES - bytes;
+    const uint32_t spk_param = live.spk_dma_offset == AUDIO_DMA_LPI_SPEAKER ?
+        AUDIO_DMA_LPI_SPEAKER + AUDIO_LPI_PARAM_OFFSET : AUDIO_DMA_PARAM;
+    const int spk = lo >= DMA_PHYS + spk_param && bytes <= AUDIO_DMA_PARAM_BYTES &&
+        lo - DMA_PHYS <= spk_param + AUDIO_DMA_PARAM_BYTES - bytes;
     const int ns = lo >= DMA_PHYS + AUDIO_DMA_MIC_NS_PARAM && bytes <= AUDIO_DMA_MIC_NS_PARAM_BYTES &&
                    lo - DMA_PHYS <= AUDIO_DMA_MIC_NS_PARAM + AUDIO_DMA_MIC_NS_PARAM_BYTES - bytes;
     if (a >> 32 != 1 || a % 32 || spk == ns || (spk ? handle != H_SPK : handle != H_MIC)) {
@@ -617,7 +620,7 @@ static int dsp_send(void *ctx, const uint8_t *b, uint32_t n)
         if (strstr(line, " oob") && p.opcode == AR_OP_SET_CFG) {
             // mic-ns1's model parameters stage in their own area; the speaker protection's stay in theirs (one decode per area)
             const uint64_t at = le32(p.payload) | (uint64_t)le32(p.payload + 4) << 32;
-            if ((uint32_t)at >= DMA_PHYS + AUDIO_DMA_MIC_NS_PARAM) {
+            if (le32(p.payload + 8) == H_MIC) {
                 const uint8_t *b = g_dma + ((uint32_t)at - DMA_PHYS);
                 CHECK(le32(b + 8) + 16 <= le32(p.payload + 12) && le32(p.payload + 12) <= AUDIO_DMA_MIC_NS_PARAM_BYTES);
                 int found = 0;
@@ -3877,8 +3880,49 @@ static void testOwnerSleepCadence(void)
     CHECK(piano_audio_owner_delay(0, 1, 0, 1) == 0);     /* owner exiting */
 }
 
+static unsigned failed_speaker_stage;
+static void failed_speaker_sleep(uint32_t t)
+{
+    if (!failed_speaker_stage && t >= 100) {
+        w.sound_on = 1;
+        w.amplitude = 16000;
+        device(1, 0);
+        failed_speaker_stage = 1;
+    } else if (failed_speaker_stage == 1 && live.spk_state == LiveOff) {
+        CHECK(!w.map_spk && !any_powered() && !live.splan.seq.mapping_live && !live.splan.seq.mapping_uncertain);
+        audio_live_sleep(&live, 1);
+        w.wake = 1;
+        failed_speaker_stage = 2;
+    } else if (failed_speaker_stage == 2) {
+        CHECK(audio_live_parked(&live) == 1 && audio_live_rearm(&live) == 0);
+        CHECK(live.spk_state == LiveOff);
+        failed_speaker_stage = 3;
+    }
+}
+
+static void testFailedSpeakerCanPark(void)
+{
+    spk_reset();
+    const struct Scenario sc = {10, 160, 20, 3000, 1300, AudioPortsUbuntu, 0, failed_speaker_sleep};
+    const char *failures[] = {"OPEN 0x4001", "START 0x4001"};
+    for (unsigned i = 0; i < N(failures); ++i) {
+        g_fail = failures[i];
+        g_fail_limit = 1;
+        failed_speaker_stage = 0;
+        run(&sc);
+        CHECK(w.failures_injected == 1 && failed_speaker_stage == 3 && !live.sleep_failed && !w.violations);
+    }
+    g_fail = 0;
+}
+
 static void lpi_config(AudioLiveConfig *c) {c->lpi_playback = 1;}
-static unsigned lpi_boundary, lpi_test_ms;
+static uint64_t lpi_boundary;
+static unsigned lpi_test_ms, lpi_pcm_past_stop;
+
+static void lpi_rendered(uint64_t due_us, int32_t peak)
+{
+    if (lpi_boundary && due_us > lpi_boundary && peak && all_unmuted()) ++lpi_pcm_past_stop;
+}
 static void lpi_engine(uint32_t t)
 {
     if (t == lpi_test_ms) return;
@@ -3904,24 +3948,32 @@ static void lpi_engine(uint32_t t)
         audio_live_control(&sh, -1, 0);
         w.wake = 1;
     }
-    if (t == 6600) {CHECK(live.unmuted); device(0, 0); lpi_boundary = w.nperiods;}
-    if (t == 6601) CHECK(!live.unmuted && live.spk_state == LiveStopping);
-    if (t == 6950) {
+    if (t == 6100) {
+        CHECK(live.unmuted);
+        device(0, 0);
+        device(1, 0);
+    }
+    if (t == 6101) CHECK(!live.unmuted && live.spk_state == LiveStopping);
+    if (t == 7400) {CHECK(live.unmuted); device(0, 0); lpi_boundary = w.now_us;}
+    if (t == 7401) CHECK(!live.unmuted && live.spk_state == LiveStopping);
+    if (t == 7750) {
         CHECK(lpi_boundary && live.spk_state == LiveDown && !w.map_spk && !any_powered());
-        CHECK(w.nperiods - lpi_boundary <= 1);
+        CHECK(!lpi_pcm_past_stop);
     }
 }
 
 static void testLpiPlayback(void)
 {
-    const struct Scenario sc = {10, 160, 20, 3000, 7000, AudioPortsUbuntu, 0, lpi_engine};
+    const struct Scenario sc = {10, 160, 20, 3000, 7800, AudioPortsUbuntu, 0, lpi_engine};
     g_setup = lpi_config;
     fixture_worker_poll = 1;
+    fixture_played = lpi_rendered;
     g_queue_full = 11;
     lpi_boundary = 0;
+    lpi_pcm_past_stop = 0;
     lpi_test_ms = UINT32_MAX;
     run(&sc);
-    CHECK(!w.violations && live.spk_starts == 2 && live.mic_starts == 1);
+    CHECK(!w.violations && live.spk_starts == 3 && live.mic_starts == 1);
     CHECK(w.max_depth >= 50 && w.max_depth <= AUDIO_LPI_SPK_DEPTH);
     CHECK(w.max_owner_delay >= 200 && w.max_owner_delay <= AUDIO_LPI_BURST_MS - AUDIO_LPI_MARGIN_MS);
     CHECK(w.long_waits >= 6 && !live.underruns && !w.queue_gaps && live.queue_full);
@@ -3929,6 +3981,7 @@ static void testLpiPlayback(void)
            w.max_depth, w.max_owner_delay, w.long_waits, live.underruns, w.queue_gaps);
     g_setup = 0;
     fixture_worker_poll = 0;
+    fixture_played = 0;
     g_queue_full = 0;
 }
 
@@ -3995,6 +4048,7 @@ int main(void)
     testWarmCaptureBoundary();
     testMicOnlySleepAndStartCancellation();
     testOwnerSleepCadence();
+    testFailedSpeakerCanPark();
     testLpiPlayback();
     testRetiredCaptureCompletion();
     testPdrDuringDuplex();

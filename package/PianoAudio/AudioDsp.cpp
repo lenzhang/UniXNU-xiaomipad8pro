@@ -940,7 +940,6 @@ void liveRun(const PianoAudioLevelArgs *a)
         liveSleep(piano_audio_owner_delay(d, gLive->sleeping, gLive->parked, request != handled),
                   (ampWork || gLive->spk_dma_offset == AUDIO_DMA_LPI_SPEAKER) ? loopStart : 0);
     }
-    __atomic_store_n(&gPmOwnerReady, 0, __ATOMIC_RELEASE);
     liveSummary(*gLive, line, sizeof line);
     piano_audio_set_property("piano-audio-live", line);
     piano_audio_log("live: %s", line);
@@ -1099,8 +1098,9 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
         if (n < size) n += size_t(snprintf(summary + n, size - n, ", 8-%u %s", a->level, gSession.kept ? "ran" : "not run"));
         failed |= !gSession.kept;
     }
-    const bool dmaUncertain = gSession.seq.mapping_uncertain ||
-        (gLive && (gLive->sleep_failed || gLive->splan.seq.mapping_uncertain || gLive->mplan.seq.mapping_uncertain));
+    const bool dmaUncertain = gSession.seq.mapping_uncertain || gSession.seq.mapping_live ||
+        (gLive && (gLive->sleep_failed || gLive->splan.seq.mapping_uncertain || gLive->mplan.seq.mapping_uncertain ||
+                   gLive->splan.seq.mapping_live || gLive->mplan.seq.mapping_live));
     pianoaudio::boardTeardown(dmaUncertain);
     if (dmaUncertain) {
         piano_audio_log("sleep-contract1: owner exited with uncertain DMA ownership; backing retained");
@@ -1108,5 +1108,6 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
         piano_audio_power_finish();
         piano_audio_log("sleep-contract1: owner done; sleep requests acknowledged at once");
     }
+    __atomic_store_n(&gPmOwnerReady, 0, __ATOMIC_RELEASE);
     return failed ? -1 : 0;
 }
