@@ -36,14 +36,15 @@ case "$1" in
     shift 4
     echo "$uid ${*#"$PIANO_USERLAND_ROOT"}" >> "$L/calls"
     case "$1" in
-      /usr/bin/pkill) exit 0 ;;
-      /usr/bin/pgrep) exit 1 ;;
+      /usr/bin/pkill) rm -f "$L/running"; exit 0 ;;
+      /usr/bin/pgrep) test -f "$L/running"; exit $? ;;
       /usr/bin/open) key=open ;;
       "$PIANO_USERLAND_ROOT''' + MONITOR + r'''") key=monitor ;;
       *) exit 70 ;;
     esac
     read -r code < "$L/exit-$key"
     [ "$code" = 0 ] || exit "$code"
+    if [ "$key" = open ]; then touch "$L/running"; fi
     case "$*" in *--configure-login-items*) echo main-enabled ;; esac ;;
   *) exit 64 ;;
 esac
@@ -90,6 +91,10 @@ class FirstLogin(unittest.TestCase):
 
     def calls(self):
         return self.launchd.joinpath('calls').read_text().splitlines()
+
+    def menu_query(self):
+        return ('501 /usr/bin/pgrep -q -f -x -u 501 '
+                '(/System/Volumes/Data)?/Applications/PianoMonitor[.]app/Contents/MacOS/PianoMonitor( -psn_[0-9_]+)?')
 
     def logged(self):
         path = self.launchd / 'logged'
@@ -172,7 +177,7 @@ class FirstLogin(unittest.TestCase):
                 self.assertEqual((proc.stdout + proc.stderr), '')
                 self.assertEqual((self.root / STATE / 'done/501').read_text(), PROFILE)
                 self.assertEqual(self.calls(), [f'501 {MONITOR} --configure-login-items {AGENT} main',
-                                                f'501 /usr/bin/open -g {BUNDLE}'])
+                                                f'501 /usr/bin/open -g {BUNDLE}', self.menu_query()])
                 for folder in ('pending', 'started', 'failed'):
                     self.assertEqual(self.entries(folder), [])
                 self.assertEqual(self.logged(), [])
@@ -200,10 +205,10 @@ class FirstLogin(unittest.TestCase):
                          f'501 /usr/bin/pkill -TERM -f -x -u 501 {pattern}',
                          f'501 /usr/bin/pgrep -q -f -x -u 501 {pattern}',
                          f'501 /usr/bin/open -g {BUNDLE}']
-                self.assertEqual(self.calls(), cycle * 2)
+                self.assertEqual(self.calls(), cycle * 2 + [self.menu_query()])
                 self.run_worker(shell, '--queue', str(tmp / 'new.tsv'))
                 self.run_worker(shell, '--run-live')
-                self.assertEqual(self.calls(), cycle * 2)
+                self.assertEqual(self.calls(), cycle * 2 + [self.menu_query()])
 
     def test_queue_accepts_a_plain_agent_for_a_bundled_job_the_manifest_turns_off(self):
         # r5u9r 12-08 21:37: the installed lineage ships the nine Aqua jobs as /Library/LaunchAgents agents with their bundled

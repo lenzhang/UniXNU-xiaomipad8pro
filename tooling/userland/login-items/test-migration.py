@@ -60,11 +60,14 @@ def exercise(source, update, temp):
     shim = fixtures.LAUNCHCTL.replace('  print)', '''  asuser) shift; uid=$1; shift
     [ "$1 $2 $3 $4" = "sudo -H -u #$uid" ] || exit 70
     shift 4
-    case "$1" in /usr/bin/pkill) exit 0 ;; /usr/bin/pgrep) exit 1 ;; esac
+    case "$1" in
+        /usr/bin/pkill) rm -f "$L/running"; exit 0 ;;
+        /usr/bin/pgrep) test -f "$L/running"; exit $? ;;
+    esac
     if [ "$1" = /usr/bin/open ]; then
         [ "$2" = -g ] && [ "$3" = "$PIANO_USERLAND_ROOT/Applications/PianoMonitor.app" ] || exit 70
         echo open >> "$L/opens"
-        [ ! -f "$L/open-failed" ]; exit $?
+        [ ! -f "$L/open-failed" ] && touch "$L/running"; exit $?
     fi
     [ "$1" = "$PIANO_USERLAND_ROOT/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor" ] || exit 70
     shift

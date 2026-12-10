@@ -44,16 +44,26 @@ user_app() {
 # bundle's CLI invocations and any same-named binary at an unrelated path.
 menu_command='(/System/Volumes/Data)?/Applications/PianoMonitor[.]app/Contents/MacOS/PianoMonitor( -psn_[0-9_]+)?'
 in_aqua() { launchctl asuser "$uid" sudo -H -u "#$uid" "$@"; }
+menu_running() { in_aqua /usr/bin/pgrep -q -f -x -u "$uid" "$menu_command"; }
 stop_menu_bar() {
     in_aqua /usr/bin/pkill -TERM -f -x -u "$uid" "$menu_command" || [ "$?" = 1 ] || return 1
     tries=0
     while :; do
-        if in_aqua /usr/bin/pgrep -q -f -x -u "$uid" "$menu_command"; then
+        if menu_running; then
             [ "$tries" -lt 5 ] || return 1
         else
             [ "$?" = 1 ]
             return
         fi
+        tries=$((tries + 1))
+        sleep 1
+    done
+}
+open_menu_bar() {
+    in_aqua /usr/bin/open -g "$app" || return
+    tries=0
+    until menu_running; do
+        [ "$tries" -lt 8 ] || return 1
         tries=$((tries + 1))
         sleep 1
     done
@@ -150,13 +160,13 @@ case "$mode" in
         applied=$(cat "$state/applied/$uid" 2>/dev/null) || applied=
         # Wait until the configuration CLI exits before Launch Services looks
         # for a running app. Stop any old menu-bar instance before reopening.
-        if [ "$result" = main-enabled ] &&
+        if { [ "$result" = main-enabled ] || { grep -qx main "$f" && menu_running; }; } &&
            { [ "$applied" != "$bundle" ] || ! grep -qx main "$state/done/$uid" 2>/dev/null; }; then
             if [ "$applied" != "$bundle" ]; then
                 stop_menu_bar ||
                     { park "$f" "$uid" 'menu-bar reload failed' $?; failed=1; continue; }
             fi
-            in_aqua /usr/bin/open -g "$app" ||
+            open_menu_bar ||
                 { park "$f" "$uid" 'first open failed' $?; failed=1; continue; }
         fi
         printf '%s\n' "$bundle" > "$state/applied/$uid.new"
