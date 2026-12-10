@@ -542,7 +542,7 @@ static void serve(void)
     const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap};
     PfServe c;
     pf_serve_init(&c, &fs, "/npu");
-    CHECK_EQ(c.result, PF_EFAILED);
+    CHECK_S(c.result, -1);
     PfCall call;
     ServeView view;
     uint8_t blob[256];

@@ -31,6 +31,8 @@ static unsigned checks, failures;
 static struct {
     struct PfDspInvokeIn lastIn;
     unsigned invokeCalls, allocCalls, freeCalls, mapCalls, unmapCalls, infoCalls, closeCalls;
+    int nextTransportError;
+    int32_t nextDspStatus;
     int32_t nextHandle;                 // the fake pool's handle space, from 1
     struct { void *mem; uint64_t bytes; unsigned used; } buf[16];
 } gFake;
@@ -40,6 +42,13 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
     ++gFake.invokeCalls;
     const uint32_t sc = in->sc;
     memset(out, 0, sizeof *out);
+    if (gFake.nextTransportError || gFake.nextDspStatus) {
+        const int error = gFake.nextTransportError;
+        out->retval = gFake.nextDspStatus;
+        gFake.nextTransportError = 0;
+        gFake.nextDspStatus = 0;
+        return error;
+    }
     if (in->handle == 0 && REMOTE_SCALARS_METHOD(sc) == 0 &&
         REMOTE_SCALARS_INBUFS(sc) == 2 && REMOTE_SCALARS_OUTBUFS(sc) == 2) {   // remotectl open
         char name[128];
@@ -274,6 +283,28 @@ static void mapped_args(void)
     rpcmem_deinit();
 }
 
+static void reconnect_after_open_error(const PfTransport &server)
+{
+    PfTransport first = server;
+    pf_transport_override = &first;
+    remote_handle h = INVALID_HANDLE;
+    gFake.nextDspStatus = 5;
+    CHECK_S(remote_handle_open("libcalculator.so", &h), 5);
+    CHECK_EQ(h, INVALID_HANDLE);
+    gFake.nextTransportError = ETIMEDOUT;
+    CHECK_S(remote_handle_open("libcalculator.so", &h), ETIMEDOUT);
+    CHECK_EQ(h, INVALID_HANDLE);
+    first.close(&first);
+    for (unsigned i = 0; i < 2; ++i) {
+        PfTransport reopened = server;
+        pf_transport_override = &reopened;
+        invoke_round_trip();
+        reopened.close(&reopened);
+    }
+    CHECK_EQ(gFake.closeCalls, 3);
+    pf_transport_override = nullptr;
+}
+
 static void rpcmem_errors(void)
 {
     CHECK(!rpcmem_alloc(RPCMEM_HEAP_ID_SECURE, RPCMEM_DEFAULT_FLAGS, 4096));   // the secure heap is refused
@@ -312,6 +343,7 @@ int main()
     mapped_args();
     rpcmem_errors();
     controls_and_info();
+    reconnect_after_open_error(fake);
     pf_transport_override = nullptr;
     // the seam cleared: the cached no-driver transport answers again
     remote_handle h = INVALID_HANDLE;

@@ -22,7 +22,7 @@ void pf_serve_init(PfServe *c, const PfFs *fs, const char *library_path) {
     for (uint32_t i = 0; i < sizeof *c; ++i) ((uint8_t *)c)[i] = 0;
     c->fs = *fs;
     c->library_path = library_path;
-    c->result = PF_EFAILED;
+    c->result = -1;    /* NEXT2 starts with no previous call to answer. */
 }
 
 void pf_serve_close(PfServe *c) {
@@ -383,7 +383,8 @@ static int32_t apps_std(PfServe *c, const PfCall *k) {
 
 static int32_t apps_remotectl(PfServe *c, const PfCall *k) {
     if (k->method == 0) {                           /* open */
-        if (k->in_count < 2 || !text_arg(&k->in[1]) || k->out_count < 2 || k->out[0].n < 8)
+        if (k->in_count < 2 || !k->in[1].n || k->in[1].p[k->in[1].n - 1] ||
+            k->out_count < 2 || k->out[0].n < 8)
             return PF_EBADPARM;
         const char *name = (const char *)k->in[1].p;
         const uint32_t handle = same(name, "apps_std") ? PF_LOCAL_STD :
