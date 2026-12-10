@@ -7,6 +7,7 @@
 using namespace vtfixture;
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 using namespace pianovideo;
 static int failures;
@@ -592,6 +593,46 @@ struct ParkedSender {
   ~ParkedSender() { if (thread.joinable()) { transport.release(); thread.join(); } }
 };
 
+// Every thread of one round inside the transport at once, then answered together: they leave the call
+// together and meet in refusedNote(), as the user clients of one pid can in the kernel. Spinning, not
+// sleeping, keeps them as close together as the barrier left them; the wait is bounded, so a thread that
+// never arrives cannot hang the test.
+struct BarrierTransport : TransportScript {
+  const unsigned parties;
+  std::atomic<unsigned> arrived{0};
+  std::atomic<bool> go{false};
+  explicit BarrierTransport(unsigned n) : parties(n) {}
+  int answer() override {
+    if (arrived.fetch_add(1) + 1 == parties) go.store(true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!go.load() && std::chrono::steady_clock::now() < deadline) {}
+    return stubHostRc.load();
+  }
+};
+
+// One round: that many user clients of one pid, each sending one request on its own thread, all refused.
+// The kernel log lines of every thread come back in one list.
+static std::vector<std::string> raceRound(int pid, unsigned parties, uint64_t request) {
+  std::vector<std::unique_ptr<ParavirtClient>> clients;
+  for (unsigned i = 0; i < parties; ++i) clients.emplace_back(new ParavirtClient(pid));
+  BarrierTransport barrier(parties);
+  transportScript = &barrier;
+  std::vector<std::vector<std::string>> logs(parties);
+  std::vector<Sent> sents(parties);
+  std::vector<std::thread> threads;
+  for (unsigned i = 0; i < parties; ++i)
+    threads.emplace_back([&, i] { ioLogCapture = &logs[i]; sents[i] = postMessage(*clients[i], request + i); });
+  std::vector<std::string> lines;
+  for (unsigned i = 0; i < parties; ++i) {
+    threads[i].join();
+    CHECK(sents[i].posted && sents[i].matched);
+    lines.insert(lines.end(), logs[i].begin(), logs[i].end());
+  }
+  transportScript = nullptr;
+  return lines;
+}
+constexpr unsigned RaceRounds = 200;
+
 // The decision lines of a captured log by kind: the refused first lines (the summary line carries the same
 // decision words, so it is told apart first), the summary lines, the per-message trace lines ("received count")
 // and the accepted decision lines.
@@ -788,6 +829,39 @@ static void refusedNoteTests() {
   }
   transportScript = nullptr;
   CHECK(!inFlightRecord(108, 601) && !inFlightRecord(109, 602));
+  stubHostRc = parkStatus;
+  {
+    // Two user clients of one pid send their first refusal at once: exactly one first line, whichever
+    // thread the ledger meets first. Without one lock for the ledger both threads could claim a slot
+    // (two first lines), or the second could read its slot before the first line's window was set and
+    // report a summary as this pid's first line.
+    unsigned first = 0, summaries = 0;
+    for (unsigned round = 0; round < RaceRounds; ++round) {
+      const NoteLines lines = noteLines(raceRound(400 + int(round), 2, 1000 + round * 2));
+      first += lines.full;
+      summaries += lines.summary;
+    }
+    CHECK(first == RaceRounds);
+    CHECK(summaries == 0);
+  }
+  {
+    // Two user clients of one pid cross a 60 s boundary together: exactly one summary line. Without the
+    // lock both threads could pass the window check before either moved it, and one boundary would be
+    // logged twice.
+    unsigned first = 0, summaries = 0;
+    for (unsigned round = 0; round < RaceRounds; ++round) {
+      const int pid = 700 + int(round);
+      testClockMs = 1;
+      { ParavirtClient opener(pid); sendDfrm(opener, 5000 + round * 4); }   // the pid's first refusal, one window back
+      testClockMs = 61001;
+      const NoteLines lines = noteLines(raceRound(pid, 2, 5002 + round * 4));
+      first += lines.full;
+      summaries += lines.summary;
+    }
+    testClockMs = 0;
+    CHECK(first == 0);
+    CHECK(summaries == RaceRounds);
+  }
 }
 
 int main() {
@@ -925,5 +999,5 @@ int main() {
     CHECK(!vtcontract::jpegReply(jh,reply,67)); // a reply that does not fit is refused whole, never truncated
   }
   formatScratchTests();
-  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PV-JPEG-no-hardware PASS; refused-note 7/7; format scratch 9/9");return 0;
+  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PV-JPEG-no-hardware PASS; refused-note 9/9; format scratch 9/9");return 0;
 }

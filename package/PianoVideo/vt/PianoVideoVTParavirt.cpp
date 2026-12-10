@@ -62,38 +62,48 @@ constexpr unsigned InFlightEntries = 16;         // one in-flight request record
 // 60 s carries the pid and the refusals since the previous line behind the same leading words, so
 // a grep still finds the family. Unconditional: no boot argument and no sysctl. A fixed table,
 // nothing allocated in this path; the round-robin next pointer reuses the oldest entry when all
-// are claimed. Relaxed atomics like the arena counters: two user clients of one pid can race here,
-// at worst a torn count on a diagnostic.
+// are claimed.
 constexpr unsigned RefusedNoteEntries = 16;
 constexpr uint64_t RefusedNoteWindowNs = 60ull * 1000 * 1000 * 1000;
 enum RefusedNoteKind { RefusedNoteQuiet, RefusedNoteFirst, RefusedNoteSummary };
 struct RefusedNote { uint32_t pid; uint32_t count; uint64_t lastNs; };
 RefusedNote refusedNotes[RefusedNoteEntries];
 unsigned refusedNoteNext;
+// One lock for the table, the round-robin pointer and the window. Every user client of every pid shares
+// them and a client's own lock does not span two clients of one pid: without this lock two threads could
+// both claim a slot for one pid, the second could read a slot before the first line's window was set and
+// report a summary as the pid's first line, or both could take the same 60 s boundary. The whole decision
+// is made under the lock, so a pid's first refusal is one first line and a boundary is one summary,
+// whatever threads meet here. piano_video_vt_attach() allocates it before the service can be published.
+IOLock *refusedNoteLock;
 RefusedNoteKind refusedNote(int pid, uint32_t *since) {
+    IOLockLock(refusedNoteLock);
     uint64_t now = 0, nowNs = 0;
     clock_get_uptime(&now);
     absolutetime_to_nanoseconds(now, &nowNs);
     RefusedNote *entry = nullptr, *unused = nullptr;
     for (unsigned i = 0; i < RefusedNoteEntries; ++i) {
-        const uint32_t known = __atomic_load_n(&refusedNotes[i].pid, __ATOMIC_ACQUIRE);
-        if (known && known == uint32_t(pid)) { entry = refusedNotes + i; break; }
-        if (!known && !unused) unused = refusedNotes + i;
+        if (refusedNotes[i].pid == uint32_t(pid)) { entry = refusedNotes + i; break; }
+        if (!refusedNotes[i].pid && !unused) unused = refusedNotes + i;
     }
+    RefusedNoteKind kind;
     if (!entry) {   // this pid's first refusal of the boot, or the table reclaimed its oldest slot
         entry = unused ? unused : refusedNotes + (refusedNoteNext++ % RefusedNoteEntries);
-        __atomic_store_n(&entry->pid, uint32_t(pid), __ATOMIC_RELEASE);
-        __atomic_store_n(&entry->count, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&entry->lastNs, nowNs, __ATOMIC_RELAXED);
-        return RefusedNoteFirst;
+        entry->pid = uint32_t(pid);
+        entry->count = 0;
+        entry->lastNs = nowNs;
+        kind = RefusedNoteFirst;
+    } else if (nowNs - entry->lastNs < RefusedNoteWindowNs) {
+        ++entry->count;
+        kind = RefusedNoteQuiet;
+    } else {
+        *since = entry->count + 1;
+        entry->count = 0;
+        entry->lastNs = nowNs;
+        kind = RefusedNoteSummary;
     }
-    if (nowNs - __atomic_load_n(&entry->lastNs, __ATOMIC_RELAXED) < RefusedNoteWindowNs) {
-        __atomic_fetch_add(&entry->count, 1, __ATOMIC_RELAXED);
-        return RefusedNoteQuiet;
-    }
-    *since = __atomic_exchange_n(&entry->count, 0, __ATOMIC_RELAXED) + 1;
-    __atomic_store_n(&entry->lastNs, nowNs, __ATOMIC_RELAXED);
-    return RefusedNoteSummary;
+    IOLockUnlock(refusedNoteLock);
+    return kind;
 }
 
 uint32_t big32(const uint8_t *p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
@@ -571,6 +581,9 @@ int piano_video_vt_attach(void) {
     if (OSMetaClass::postModLoad(module)) return -1;
     droidvm_vtpv_stage = 1;
     if (!(publishLock = IOLockAlloc())) return -1;
+    // The refused-note ledger is shared by every user client: its lock has to exist before publish()
+    // below can open the service, so no client can reach refusedNote() without it.
+    if (!(refusedNoteLock = IOLockAlloc())) { IOLockFree(publishLock); publishLock = nullptr; return -1; }
     droidvm_vtpv_oid.oid_parent = &sysctl__kern_children;
     droidvm_vtpv_oid.oid_number = OID_AUTO;
     // CTLFLAG_OID2: the structure carries oid_descr and oid_version (SYSCTL_OID sets it; arm64 panics without it).
