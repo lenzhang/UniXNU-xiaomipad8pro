@@ -288,11 +288,17 @@ def main():
     extensions = out / 'device_extensions'
     if stale(extensions, extensions_source):
         run(['xcrun', 'clang', *ARCH, '-std=c11', '-O1', '-Wall', '-Werror', '-I', vulkan, extensions_source, '-o', extensions])
-    deferred = out / ('deferred_bo_sanitized' if a.bridge_regressions else 'deferred_bo')
-    sanitizers = ['-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all'] if a.bridge_regressions else []
-    if stale(deferred, SIM / 'deferred_bo.cpp', abi / 'NativeAdrenoABI.v3.h'):
-        run(['xcrun', 'clang++', *ARCH, '-std=c++23', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
-             *sanitizers, '-I', vulkan, '-I', abi, SIM / 'deferred_bo.cpp', '-o', deferred])
+    def compile_deferred(name, *flags):
+        binary = out / name
+        source = SIM / 'deferred_bo.cpp'
+        if stale(binary, source, abi / 'NativeAdrenoABI.v3.h'):
+            run(['xcrun', 'clang++', *ARCH, '-std=c++23', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+                 *flags, '-I', vulkan, '-I', abi, source, '-o', binary])
+        return binary
+
+    deferred_native = compile_deferred('deferred_bo')
+    deferred = (compile_deferred('deferred_bo_sanitized', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all')
+                if a.bridge_regressions else deferred_native)
 
     env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(shim), HOSTSIM_GPU='a830', TU_DARWIN_SERVICE='AGXAccelerator', MESA_LOG='')
     for key in [k for k in env if k.startswith(('TU_DEBUG', 'TU_DARWIN_VIRTGPU', 'HOSTSIM_STALL', 'HOSTSIM_FAIL',
@@ -380,7 +386,7 @@ def main():
         kib = [int(size) // 1024 for size in re.findall(r'^hostgpu alloc (\d+) -> 0 ', recording, re.M)]
         return result.returncode == 0 and bool(start and end) and kib == [8, 32, 64, 128, 256, 512], f'BO sizes in KiB {kib}'
 
-    check('sub-stream-growth', [deferred, library, 'sub-stream-growth'],
+    check('sub-stream-growth', [deferred_native, library, 'sub-stream-growth'],
           {'HOSTSIM_PAGE_SIZE': '4096', 'HOSTSIM_TRACE': '1', 'TU_DARWIN_BO_CACHE': '0'}, sub_stream_verdict)
 
     for mode in deferred_modes:
