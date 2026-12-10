@@ -451,6 +451,11 @@ reserved ways). PianoA830 owns the LLCC, so `board/PianoLlccIsland.h`:
   two words again at each ss3 decision and at each suspend's entry, so ss3 after a successful programming needs no
   `piano-llcc-island-ok=1` (the kernel's boot line still says what the boot found; its later lines say `now reserved`).
 
+**GPU LLCC readback.** `piano-gpu-llcc=1` exposes `machdep.piano_gpu_llcc_readback` after a successful ADSP-owned
+`piano-llcc-island=4` transaction. The root-only diagnostic performs one readback when written with `1`. It logs both broadcast views
+of the SCID 9 and 11 attributes and activation status, and the shared WRS and algorithm words. A complete readback is evidence of
+read access and bank policy. GPU routing remains off pending exact Gunyah store permissions and GPU-to-display visibility evidence.
+
 **Ceiling slots (2026-11-11, `../policy.md` §5.3).** `callPlatformFunction("piano-gpu-ceiling", false, (void *)kHz, (void *)client)`:
 one slot per caller, client 0 (param2 null: PianoThermal's passive trip and every caller before the slots), 1 the power profile
 (PianoPolicy), 2 and 3 free; kHz 0 clears that caller's slot; the DCVS ceiling is the lowest non-zero slot
