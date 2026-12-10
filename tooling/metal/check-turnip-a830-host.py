@@ -28,8 +28,10 @@ Runs, each must pass:
      fence, free, lease, view and map-cleanup errors), with the BO cache off so that every free reaches the kernel. Two of the
      test's expectations are the 13T Turnip's policies, not the ABI's, and this Turnip (the VM-era build's, proven in the VM) has others:
      - its BO cache keeps a freed small BO (TU_DARWIN_BO_CACHE_SMALL_MB) instead of freeing it, so mode "normal" runs cache off;
-     - its deferred-free queue grows without waiting for the GPU, where the 13T's waits at 256 entries: mode "pressure" must stop
-       exactly at the test's "peer.forced" requirement (the 257th free did not wait), which is checked as such.
+     - its deferred-free queue grows without waiting for the GPU up to Mesa 0028's caps (4096 records, 256 MiB), where the 13T's
+       waits at 256 entries: mode "pressure" must stop exactly at the test's "peer.forced" requirement (the 257th free did not wait),
+       which is checked as such; modes "bounded" (TU_DARWIN_RETIRE_CAP=8) and "bounded-bytes" (TU_DARWIN_RETIRE_PENDING_MB=1) queue
+       that many frees behind a pending fence without a wait, and the next free waits for the oldest record's fence.
   3. plugin_smoke (tests/hostsim/plugin_smoke.cpp over AdrenoMetal's NativeTurnipSmoke.h): a fill, a compute pipeline and a render
      pass built (ir3 compiles them for the A830), submitted and retired. Skipped with --no-plugin-smoke or without glslangValidator.
   4. plugin_host (tooling/metal/turnip-a830/plugin_host.mm): the staged plugin executable itself, frontend and bridge on this Turnip:
@@ -395,6 +397,20 @@ def main():
                     'the VM-era Turnip\'s policy)' if ok else (stopped[0] if stopped else f'exit {result.returncode}'))
     check('deferred_bo-pressure', [deferred, library, 'pressure'], {'TU_DARWIN_RETIRE_TRACE': '1', 'TU_DARWIN_BO_CACHE': '0'},
           growth_verdict)
+
+    # UniXNU-piano (Mesa 0028, bounded deferral; the review's P1.1): the deferred queue's caps through the real driver. Behind a pending
+    # fence TU_DARWIN_RETIRE_CAP records (or TU_DARWIN_RETIRE_PENDING_MB of BOs) queue without a wait; the next free waits for the
+    # oldest record's fence (the peer's watchdog forces it) and every one is then freed.
+    def bounded_verdict(limit):
+        def verdict(result):
+            passed, reason = deferred_verdict(result)
+            wanted = f'{limit} frees queued behind a pending fence without a wait, the next waited'
+            return passed and wanted in reason, reason
+        return verdict
+    check('deferred_bo-bounded', [deferred, library, 'bounded'],
+          {'TU_DARWIN_RETIRE_TRACE': '1', 'TU_DARWIN_BO_CACHE': '0', 'TU_DARWIN_RETIRE_CAP': '8'}, bounded_verdict(8))
+    check('deferred_bo-bounded-bytes', [deferred, library, 'bounded-bytes'],
+          {'TU_DARWIN_RETIRE_TRACE': '1', 'TU_DARWIN_BO_CACHE': '0', 'TU_DARWIN_RETIRE_PENDING_MB': '1'}, bounded_verdict(64))
 
     # Turnip 0009 logs BoAlloc's wait and outcome. Patch 0012 uses a common
     # capacity recovery message for BoAlloc, imports and mappings.

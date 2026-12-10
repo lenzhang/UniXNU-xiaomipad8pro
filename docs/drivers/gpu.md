@@ -516,6 +516,16 @@ BOs outside the pool; WindowServer 1061 MiB of own BOs and 92 of imports). What 
   slots 4-31 320 MiB (5 up to 8 GiB, 12 from 8 GiB, 11 from 12 GiB, the last up to 0x3FFFFE000), none across a multiple of 4 GiB.
 - **No unmap leak**: freeBo is the one unmap, and Turnip retries a Busy free from its deferred list; the objects followed the clients
   (6 at the login screen, 1950 with 9 clients, 5316 with 24). The new lines below show it per connection.
+- **Bounded retirement (2026-12-11)**: a mapped BO of a windowed connection is not freed while a job of that connection is in
+  flight, because an indirect reference (a descriptor, a device address) of the job can reach it. A free carries a promise (its
+  caller is done with the BO), so the first refused free remembers the newest fence in flight (`Entry::retire_fence`);
+  `NativeAdrenoSubmit::retireRangeSince` answers Busy only while a job submitted at or before that fence is outstanding, and the
+  retry goes through once the CP passed it although the connection kept submitting. Before, the gate needed the window idle, which
+  back-to-back submissions never left: under sustained load every free stayed Busy and each retired BO kept its backing and its
+  IOVA. Parking keeps the idle rule: a refused park leaves the BO mapped and its user's, so a later Volatile request or reclaim
+  sweep could not be told from a retry, and a job submitted in between may still name the BO. Turnip releases a BO whose purge
+  answered Busy (Mesa 0028) instead of caching it, and that free is bounded. `test_p1vm` runs 1000 turns each of a free, a purge
+  and the reclaim sweep with two jobs always in flight.
 
 The new lines: after a refused BoMap's `call failed` line, why: `gpu BoMap refused by the VM: table ranges full, 16384 needed, 11200
 free of 524288 (iova 0x..., 65536 KiB in 16384 ranges)`, `... mapping records full, N of 32768`, `... the render server's reserve,

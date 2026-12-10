@@ -397,6 +397,26 @@ IOReturn NativeAdrenoSubmit::retireCompleted()
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     return retireCompletedLocked();
 }
+IOReturn NativeAdrenoSubmit::retireRangeSince(uint32_t first,uint32_t count,uint32_t context,uint32_t since,bool *blocked,uint32_t *newest)
+{
+    if(blocked)*blocked=true;
+    if(newest)*newest=0;
+    NativeAdrenoSubmitGuard guard(this,NativeAdrenoSubmitLockRing);
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    /* One lock: the sweep, then the range's remaining jobs (halted: nothing retires, so the jobs keep the BO, as before). */
+    const IOReturn swept=retireCompletedLocked();
+    if(swept)return swept;
+    bool outstanding=false;uint32_t top=0;
+    for(const auto &job:jobs_) {
+        if(!job.active || !(job.queue-first<count) || (context && job.context!=context))continue;
+        if(job.fence && (!top || atOrAfter(job.fence,top)))top=job.fence;
+        /* A job without a fence (a poisoned commit) never completes: it keeps the BO and nothing can be waited for. */
+        if(!since || !job.fence || atOrAfter(since,job.fence))outstanding=true;
+    }
+    if(blocked)*blocked=outstanding;
+    if(newest)*newest=top;
+    return kIOReturnSuccess;
+}
 bool NativeAdrenoSubmit::issued(uint64_t fence) const
 {
     return attached_ && ring_ && fence<=UINT32_MAX && ring_->issuedFence(uint32_t(fence));

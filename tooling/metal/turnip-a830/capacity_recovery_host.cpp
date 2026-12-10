@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -58,6 +59,7 @@ struct tu_bo {
    bool never_unmap=false;
 };
 struct darwin_cached_bo {uint64_t handle,size,iova; void *mapping; uint32_t token;};
+struct darwin_retired_bo {uint64_t handle,iova,size; void *mapping; uint32_t token,fence; bool cacheable,read_only,cs; uint32_t held=0;};
 struct darwin_retire_state {
    pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
    tu_device *dev=nullptr;
@@ -65,6 +67,10 @@ struct darwin_retire_state {
    struct {uint64_t used=0;} va;
    struct {uint64_t retries=0,retry_wins=0,evictions=0;} cache_stats;
    struct {uint64_t allocs=0,reserve_hits=0,cache_mapped=0,cache_unmapped=0,fresh=0;} cs_stats;
+   /* 0028: the deferred queue (empty in these runs unless a case fills it) and the bounded waits at its caps. */
+   darwin_retired_bo *entries=nullptr;
+   unsigned capacity=0,head=0,count=0;
+   uint64_t pending_bytes=0,backpressure=0;
 };
 static struct {bool virtgpu=false;struct {unsigned flags=NativeAdrenoParamsHostImport;} params;} dw;
 template<class T> static T p_atomic_read(T *p){return *p;}
@@ -135,6 +141,9 @@ static bool darwin_cache_flush(tu_device *d,darwin_retire_state *){
    return true;
 }
 static VkResult darwin_collect_retired(tu_device *){return VK_SUCCESS;}
+// 0028: the fence waits of the deferred queue's bounds (a free at a cap, a capacity retry's first pass).
+static unsigned fenceWaits=0;static uint32_t fenceWaited=0;
+static VkResult dw_wait_fence_raw(tu_device *,uint32_t fence,uint64_t){++fenceWaits;fenceWaited=fence;return VK_SUCCESS;}
 static VkResult darwin_allocate_iova(tu_device *,uint64_t size,uint64_t,tu_bo_alloc_flags,uint64_t *address){
    if(vaFailures){--vaFailures;return VK_ERROR_OUT_OF_DEVICE_MEMORY;}
    *address=0x20000000+vaUsed;vaUsed+=size;return VK_SUCCESS;
@@ -191,6 +200,8 @@ static void reset(){
    assert(native.empty() && vaUsed==0);
    bos.clear();device.darwin_retire=&retire;device.physical_device=&physical;retire.dev=&device;
    retire.failure=VK_SUCCESS;retire.cache_stats={};physical.heap={0,4096};
+   std::free(retire.entries);retire.entries=nullptr;retire.capacity=retire.head=retire.count=0;
+   retire.pending_bytes=retire.backpressure=0;fenceWaits=0;
    nowNs+=2000000000ull;waitUs=0;notifyCount=reapCount=flushCount=0;
    vaFailures=0;std::memset(failures,0,sizeof failures);std::memset(nativeCalls,0,sizeof nativeCalls);
    mapRequests.clear();
@@ -302,4 +313,14 @@ int main(){
    assert(make(false,&bo)==VK_ERROR_DEVICE_LOST && flushCount==0 && waitUs==0);
    preserved();assert(native.empty()&&vaUsed==0);
    std::puts("PASS recovery stops on retirement error; live and pending resources untouched");
+   // 0028: a capacity retry's first pass waits once for the fence of the oldest deferred record (the one the kernel keeps it
+   // behind, when it kept the BO although the BO's own fence completed); the later passes of the series do not wait again.
+   reset();retire.entries=(darwin_retired_bo *)std::calloc(1,sizeof(darwin_retired_bo));retire.capacity=retire.count=1;
+   retire.entries[0].fence=7;
+   assert(tu_darwin_capacity_retry(&device,"iova",4096,0)==true && fenceWaits==1 && fenceWaited==7 && retire.backpressure==1);
+   assert(tu_darwin_capacity_retry(&device,"iova",4096,1)==true && fenceWaits==1 && retire.backpressure==1);
+   retire.entries[0].held=9;
+   assert(tu_darwin_capacity_retry(&device,"iova",4096,0)==true && fenceWaits==2 && fenceWaited==9);
+   std::free(retire.entries);retire.entries=nullptr;retire.capacity=retire.count=0;
+   std::puts("PASS actual backend: a capacity retry's first pass drains the oldest deferred record once, behind its held fence");
 }

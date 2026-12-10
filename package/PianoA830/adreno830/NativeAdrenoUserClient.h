@@ -110,6 +110,11 @@ class NativeAdrenoUserClient final {
         uint32_t metadata_bytes=0;
         uint32_t token=0;
         uint32_t mapping_leases=0;
+        /* UniXNU-piano (2026-12-11, bounded indirect retirement): while a free of this mapped object waits for the jobs that were
+         * in flight when the user asked, the newest fence among them (NativeAdrenoSubmit::retireRangeSince). Once the CP passed it
+         * the free goes through although later jobs are outstanding. 0: no free waiting. A refused park keeps none: the object
+         * stays its user's (parkEntries). */
+        uint32_t retire_fence=0;
         unsigned permissions=0,writeback=0,shareability=0;
         char metadata[NativeAdrenoAbiMetadataBytes]{};
     };

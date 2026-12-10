@@ -617,6 +617,206 @@ static void trimBudget()
     OK(ticks>=512/5 && total>=n && s.table_pages==1 && s.trim_us_max<=600 && !s.trim_pending);
     down(p);
 }
+/* UniXNU-piano (2026-12-11, bounded indirect retirement; the adversarial review's P1.1). The rig of connectionResidency with the
+ * CP driven by hand: fences[1] is the CP's completed fence, fences[0] what it consumed. Two connections of range 0 (the render
+ * server's), each in a window of its own inside one 16 MiB span. */
+struct Pipeline {
+    static constexpr uint64_t page=4096,span=UINT64_C(1)<<24;
+    Paged p;
+    NativeAdrenoUserClient client,peer;
+    NativeAdrenoRing ring;
+    NativeAdrenoSubmit submit;
+    uint32_t regs[0x1000]{},ringmem[8192]{},fences[1024]{};
+    const NativeAdrenoRingClock clock{nullptr,[](void *) {return uint64_t(0);},[](void *) {return 0;}};
+    uint32_t done=0;   /* the CP's completed fence */
+    unsigned pending=0;   /* jobs submitted and not completed: those executing */
+    struct Job {uint32_t fence,end;};
+    explicit Pipeline(uint64_t base,uint64_t window) {
+        auto aperture=config(UINT64_C(512)<<30);
+        aperture.input_bits=39;
+        CHECK(!up(p,aperture));
+        const NativeAdrenoRingIo io{regs,
+            [](void *cookie,uint32_t reg,uint32_t value) {static_cast<uint32_t *>(cookie)[reg]=value;return 0;},
+            [](void *cookie,uint32_t reg,uint32_t *value) {*value=static_cast<uint32_t *>(cookie)[reg];return 0;},
+            [](void *) {return 0;},nullptr,nullptr,nullptr};
+        const NativeAdrenoRingCache cache{nullptr,[](void *,const volatile uint32_t *,size_t) {return 0;},
+            [](void *,volatile uint32_t *,size_t) {return 0;}};
+        CHECK(!ring.attach(&io,&cache,ringmem,sizeof ringmem,0x100000,fences,sizeof fences,0x108000));
+        p.vm.setFenceSource(&fences[1]);
+        CHECK(!submit.attach(&p.vm,&ring));
+        CHECK(!client.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,NativeAdrenoClientMinObjects));
+        CHECK(!peer.open(NativeAdrenoAbiVersion,&p.vm,&submit,&ring,39,36,NativeAdrenoClientMinObjects));
+        CHECK(!client.setScope(0,base,window) && !peer.setScope(0,base+span-page,page));
+    }
+    uint64_t make(NativeAdrenoUserClient &who,uint64_t iova) {
+        NativeAdrenoAbiBoAlloc request{page,12,0};
+        NativeAdrenoAbiBoAllocReply reply{};
+        CHECK(!who.allocBo(&request,&reply,&clock));
+        NativeAdrenoAbiBoMap map{reply.handle,iova,3,0,2,0};
+        NativeAdrenoAbiBoMapReply result{};
+        CHECK(!who.mapBo(&map,&result) && result.iova==iova);
+        return reply.handle;
+    }
+    Job job(NativeAdrenoUserClient &who,uint64_t ib,uint64_t at) {
+        NativeAdrenoAbiSubmit request{};
+        request.buffer_count=1;
+        request.buffers[0]={ib,at,16};
+        NativeAdrenoAbiSubmitReply reply{};
+        CHECK(!who.submit(&request,&reply,&clock) && reply.fence);
+        ++pending;
+        return {uint32_t(reply.fence),ring.writeIndex()};
+    }
+    void complete(const Job &j) {fences[1]=j.fence;fences[0]=j.end;done=j.fence;--pending;}
+    IOReturn free(NativeAdrenoUserClient &who,uint64_t handle) {NativeAdrenoAbiBoFree request{handle};return who.freeBo(&request);}
+    IOReturn purge(uint64_t handle,uint32_t state,uint32_t *previous) {
+        NativeAdrenoAbiBoSetPurgeable change{handle,state,0};
+        NativeAdrenoAbiBoSetPurgeableReply reply{};
+        const IOReturn status=client.dispatch(NativeAdrenoMethodBoSetPurgeable,&change,sizeof change,&reply,sizeof reply,&clock);
+        if(previous)*previous=reply.previous_state;
+        return status;
+    }
+};
+
+/* NativeAdrenoSubmit::retireRangeSince itself: the sweep in the same pass, the cut at the snapshot (a job at it counts, a job after
+ * it does not) and only the asking client's own jobs of the range. */
+static void retireSnapshot()
+{
+    Pipeline q(UINT64_C(0x7d00000000),Pipeline::page);
+    const uint64_t base=UINT64_C(0x7d00000000),peerBase=base+Pipeline::span-Pipeline::page;
+    const uint64_t own=q.make(q.client,base),other=q.make(q.peer,peerBase);
+    const Pipeline::Job j1=q.job(q.client,own,base),p1=q.job(q.peer,other,peerBase),j2=q.job(q.client,own,base);
+    const uint32_t range=NativeAdrenoAbiMaxQueues;
+    bool blocked=true;uint32_t newest=1;
+    OK(!q.submit.retireRangeSince(0,range,q.client.context(),0,&blocked,&newest) && blocked && newest==j2.fence);
+    OK(!q.submit.retireRangeSince(0,range,q.client.context(),j2.fence,&blocked,&newest) && blocked);   /* a job at the snapshot */
+    OK(!q.submit.retireRangeSince(0,range,q.client.context(),j1.fence,&blocked,&newest) && blocked);   /* and one before it */
+    OK(!q.submit.retireRangeSince(0,range,q.peer.context(),0,&blocked,&newest) && blocked && newest==p1.fence);
+    OK(q.submit.outstanding()==3);
+    q.complete(j1);
+    /* The sweep retired the older job: nothing of the client's at or before j1 is left (the newer one is reported, it never blocks). */
+    OK(!q.submit.retireRangeSince(0,range,q.client.context(),j1.fence,&blocked,&newest) && !blocked && newest==j2.fence);
+    OK(!q.submit.retireRangeSince(0,range,q.client.context(),0,&blocked,&newest) && blocked && newest==j2.fence);
+    OK(q.submit.outstanding()==2);
+    q.complete(p1);
+    OK(!q.submit.retireRangeSince(0,range,q.peer.context(),0,&blocked,&newest) && !blocked && !newest);
+    OK(!q.submit.retireRangeSince(0,range,q.client.context(),0,&blocked,&newest) && blocked && newest==j2.fence);
+    q.complete(j2);
+    OK(!q.submit.retireRangeSince(0,range,q.client.context(),0,&blocked,&newest) && !blocked && !newest && !q.submit.outstanding());
+    /* Not attached: refused, and it says blocked (nothing is ever released on a refusal). */
+    NativeAdrenoSubmit loose;
+    OK(loose.retireRangeSince(0,range,0,0,&blocked,&newest)==kIOReturnNotReady && blocked && !newest);
+    CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
+    down(q.p);
+}
+
+/* A refused park keeps no snapshot. A Volatile request is refused while any job of the window is in flight, whatever completed
+ * before: a refused park leaves the object mapped and its user free to use it, so a later request could not be told from a retry
+ * of this one, and a job submitted in between may still name it. The BO then goes through freeBo, which is bounded. */
+static void purgeNeedsTheWindowIdle()
+{
+    Pipeline q(UINT64_C(0x7d10000000),4*Pipeline::page);
+    const uint64_t base=UINT64_C(0x7d10000000),at=base+Pipeline::page;
+    const uint64_t cmd=q.make(q.client,base),x=q.make(q.client,at);
+    const Pipeline::Job first=q.job(q.client,cmd,base),second=q.job(q.client,cmd,base);
+    uint32_t previous=0;
+    OK(q.purge(x,NativeAdrenoPurgeableVolatile,&previous)==kIOReturnBusy && !previous && q.p.vm.pagedLeaf(at));
+    q.complete(first);
+    OK(q.purge(x,NativeAdrenoPurgeableVolatile,&previous)==kIOReturnBusy && !previous && q.p.vm.pagedLeaf(at));
+    const Pipeline::Job third=q.job(q.client,cmd,base);   /* its user still owns the BO: this job may name it */
+    q.complete(second);
+    OK(q.purge(x,NativeAdrenoPurgeableVolatile,&previous)==kIOReturnBusy && q.p.vm.pagedLeaf(at));
+    /* The free of the same BO is a request of its own: it waits for the jobs in flight at IT, the third one. */
+    OK(q.free(q.client,x)==kIOReturnBusy && q.p.vm.pagedLeaf(at));
+    q.complete(third);
+    OK(q.free(q.client,x)==kIOReturnSuccess && !q.p.vm.pagedLeaf(at));
+    /* The reclaim sweep keeps the idle rule too. */
+    const uint64_t y=q.make(q.client,at);
+    const Pipeline::Job fourth=q.job(q.client,cmd,base);
+    q.client.reclaim(false);
+    OK(q.p.vm.pagedLeaf(at));
+    q.complete(fourth);
+    q.client.reclaim(false);
+    OK(!q.p.vm.pagedLeaf(at));
+    OK(q.free(q.client,y)==kIOReturnSuccess);
+    CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
+    down(q.p);
+}
+
+static unsigned refusals,released;   /* of the three pipelines: Busy answers, BOs let go one snapshot later */
+/* A scoped connection that never goes idle. Two of its jobs are executing at every turn's first request, each submitted before
+ * the older completed, and every turn asks to release or to park a BO no job lists (an indirect reference, a descriptor or a
+ * device address, could name it). Before, freeBo needed the window idle: under back-to-back submissions every attempt answered
+ * Busy, each retired BO kept its backing and its IOVA and Turnip's deferred queue grew without bound. Now the first refused free
+ * remembers the newest job in flight and the free goes through once the CP passed it, while a job submitted after the request is
+ * already executing: the jobs in flight when the user asked keep the BO (an indirect access of theirs can still reach it), the
+ * later ones never hold it back. Three kinds of request, 1000 turns each: freeBo; BoSetPurgeable(Volatile), which keeps the idle
+ * rule (refused while any job executes), its BO going through the free; and the reclaim sweep, the same. Every BO goes away one
+ * snapshot after its free began with a job executing (no idle gap), none goes while a job of its snapshot executes, and the
+ * connection's live objects and mappings stay at two (the command BO and the BO of the turn) through all 3000 turns. */
+static void pipelinedRetirement()
+{
+    constexpr unsigned turns=1000;
+    constexpr uint64_t page=Pipeline::page;
+    for(unsigned kind=0;kind<3;++kind) {
+        const uint64_t base=UINT64_C(0x7e00000000)+kind*(UINT64_C(1)<<30);
+        Pipeline q(base,(2*turns+4)*page);
+        const uint64_t cmd=q.make(q.client,base);
+        /* One request of the turn's kind for the BO at iova: the answer the BO saw (a sweep: Busy while its mapping is still
+         * there) and whether its mapping is still there. */
+        const auto ask=[&](uint64_t handle,uint64_t iova,bool &mapped,uint32_t *previous) -> IOReturn {
+            IOReturn status=kIOReturnSuccess;
+            if(kind==0)status=q.free(q.client,handle);
+            else if(kind==1)status=q.purge(handle,NativeAdrenoPurgeableVolatile,previous);
+            else q.client.reclaim(false);
+            mapped=bool(q.p.vm.pagedLeaf(iova));
+            return kind==2 && mapped?kIOReturnBusy:status;
+        };
+        Pipeline::Job older=q.job(q.client,cmd,base);
+        uint64_t victimAt=base+page,victim=q.make(q.client,victimAt);
+        for(unsigned turn=0;turn<turns;++turn) {
+            /* The next job goes in before the older completed: two of this client's jobs are executing. */
+            const Pipeline::Job newer=q.job(q.client,cmd,base);
+            const uint32_t snapshot=newer.fence;   /* the newest job in flight when the request comes */
+            bool mapped=false;uint32_t previous=0;
+            OK(q.pending==2 && ask(victim,victimAt,mapped,&previous)==kIOReturnBusy && mapped);   /* the window has work */
+            q.complete(older);
+            OK(q.done<snapshot && q.pending==1 && ask(victim,victimAt,mapped,&previous)==kIOReturnBusy && mapped);
+            refusals+=2;
+            Pipeline::Job third=q.job(q.client,cmd,base);   /* submitted after the request: never this BO's concern */
+            q.complete(newer);
+            OK(q.done>=snapshot && q.pending==1);
+            if(!kind) {
+                OK(ask(victim,victimAt,mapped,&previous)==kIOReturnSuccess && !mapped);   /* the free, one snapshot later */
+            } else {
+                /* The purge and the sweep keep the idle rule: still refused while the later job executes. The free is a request
+                 * of its own and waits for the jobs in flight at it; a job submitted after it does not hold the BO. */
+                OK(ask(victim,victimAt,mapped,&previous)==kIOReturnBusy && mapped);
+                OK(q.free(q.client,victim)==kIOReturnBusy && q.p.vm.pagedLeaf(victimAt));
+                refusals+=2;
+                const Pipeline::Job fourth=q.job(q.client,cmd,base);
+                q.complete(third);
+                OK(q.pending==1 && q.free(q.client,victim)==kIOReturnSuccess && !q.p.vm.pagedLeaf(victimAt));
+                third=fourth;
+            }
+            ++released;
+            older=third;
+            /* The next turn's BO, made after this turn's requests: the sweep of this turn never saw it. */
+            victimAt=base+(2*turn+3)*page;
+            victim=q.make(q.client,victimAt);
+            OK(q.pending>=1 && q.client.liveObjects()==2 && q.p.vm.objectCount()<=2 && q.p.vm.mappedBytes()<=2*page);
+        }
+        q.complete(older);
+        bool mapped=false;
+        OK(ask(victim,victimAt,mapped,nullptr)==kIOReturnSuccess && !mapped);   /* nothing executing: at once, as before */
+        if(kind)OK(q.free(q.client,victim)==kIOReturnSuccess);
+        ++released;
+        OK(q.pending==0 && q.client.liveObjects()==1);
+        CHECK(!q.client.releaseAll(&q.clock,0) && !q.peer.releaseAll(&q.clock,0) && !q.submit.detach());
+        down(q.p);
+    }
+    OK(refusals==10*turns && released==3*turns+3);
+}
+
 /* A table page whose publication fails poisons the VM (no later map, every reference kept). */
 static void publishFailure()
 {
@@ -794,12 +994,19 @@ int main(int argc,char **argv)
     trimBudget();
     trimOrder();
     publishFailure();
+    retireSnapshot();
+    purgeNeedsTheWindowIdle();
+    pipelinedRetirement();
     const unsigned replayed=replay(false);
     std::printf("PASS: paged GPU VM (GPU-PAGED P1): %u checks: the paged root encodes the live pool's image but TTBR0; leaves from each BO's "
         "spans, no SMMU register per map, one record per mapping (findAddress, handleAt, locate, holes); unmaps never unlink a table "
         "(TLBIVAL <= 512 pages, else TLBIASID); the tick's trim: one TLBIASID + TLBSYNC, pages freed only after it; reserve-then-"
         "commit refusals (table cap, a list that cannot grow), 8 GiB of cap-free admission; a failed "
-        "sync or publish poisons and keeps every page; replay of the gpu-paged0c H-on peak at 1/16 bytes: %u objects, 0 refused\n",
-        checks,replayed);
+        "sync or publish poisons and keeps every page; bounded indirect retirement: retireRangeSince's snapshot cut, a refused park keeps "
+        "no snapshot (a Volatile request still needs the window idle, its BO going through the free), then a connection "
+        "that never goes idle frees an unlisted BO one snapshot later 1000 turns each as a free, as a purge and as a reclaim sweep "
+        "(%u refusals, %u released, 2 live objects, never a release while a job of the snapshot was in flight); replay of the "
+        "gpu-paged0c H-on peak at 1/16 bytes: %u objects, 0 refused\n",
+        checks,refusals,released,replayed);
     return 0;
 }

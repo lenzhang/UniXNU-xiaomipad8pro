@@ -225,6 +225,16 @@ public:
      * event in the publish shell instead). */
     bool rangeOutstanding(uint32_t first,uint32_t count,uint32_t context=0) const;
     IOReturn waitRange(uint32_t first,uint32_t count,const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t context=0);
+    /* UniXNU-piano (2026-12-11, bounded indirect retirement): retireCompleted()'s sweep and the range question of rangeOutstanding()
+     * in ONE pass under the Ring lock, for a mapped BO whose user asked to free it while its window still has work (an indirect
+     * reference of a newer job can reach it). *blocked says whether such a job remains once the passed ones are retired; *newest is
+     * the newest fence among them (0: none). With since 0 every job of the queues counts. With a fence a caller remembered from an
+     * earlier call (a snapshot) only jobs submitted at or before it count: they were in flight when the user asked, so they may
+     * name the BO; a job submitted later began after that request and cannot (the user was done with the BO). So the refusal ends
+     * when the CP passes the snapshot, whether or not the connection keeps submitting (it never ended while back-to-back jobs kept
+     * the window busy). The answer is the sweep's: NotReady unattached or poisoned, else the poison of a reference that would not
+     * retire. */
+    IOReturn retireRangeSince(uint32_t first,uint32_t count,uint32_t context,uint32_t since,bool *blocked,uint32_t *newest);
     /* Retires (without waiting) every job whose fence the CP has already passed, so completed work never pins buffers or job slots
      * just because nobody called wait(). The fence interrupt's retire_call runs it (native_adreno_retire_completed). */
     IOReturn retireCompleted();

@@ -41,6 +41,7 @@ int main(int argc,char **argv) {
     const bool fenceError=!std::strcmp(argv[2],"fence-error"),freeError=!std::strcmp(argv[2],"free-error");
     const bool leaseError=!std::strcmp(argv[2],"lease-error"),viewError=!std::strcmp(argv[2],"view-error");
     const bool cleanupError=!std::strcmp(argv[2],"map-cleanup-error");
+    const bool bounded=!std::strcmp(argv[2],"bounded"),boundedBytes=!std::strcmp(argv[2],"bounded-bytes");
     const bool sustainedReset=!std::strcmp(argv[2],"sustained-reset");
     const bool shortView=!std::strcmp(argv[2],"short-view"),shortReply=!std::strcmp(argv[2],"short-reply");
     const bool fatal=fenceError||freeError||leaseError||viewError||cleanupError;
@@ -199,6 +200,42 @@ int main(int argc,char **argv) {
     VkCommandBufferAllocateInfo ci={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
     VkCommandBuffer commands;OK(vkAllocateCommandBuffers(device,&ci,&commands));
     VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    if (bounded || boundedBytes) {
+        /* UniXNU-piano (Mesa 0028, bounded deferral; the adversarial review's P1.1): the deferred queue's caps. TU_DARWIN_RETIRE_CAP
+         * records ("bounded") or TU_DARWIN_RETIRE_PENDING_MB of BOs ("bounded-bytes") queue behind a pending fence without a wait and
+         * without reaching the kernel; the next free waits for the oldest record's fence (the peer's 500 ms watchdog forces it), and
+         * with the fence completed every one of them is freed. Before, the ring grew for as long as frees came. */
+        const char *capText=getenv("TU_DARWIN_RETIRE_CAP"),*bytesText=getenv("TU_DARWIN_RETIRE_PENDING_MB");
+        const unsigned limit=bounded?unsigned(atoi(capText?capText:"0")):(unsigned(atoi(bytesText?bytesText:"0"))<<20)/16384u;
+        REQUIRE(limit>=2 && limit<=4096);
+        ai.allocationSize=16384;
+        std::vector<VkDeviceMemory> capped(limit+1);
+        for(auto &allocation:capped){OK(vkAllocateMemory(device,&ai,nullptr,&allocation));void *address=nullptr;OK(vkMapMemory(device,allocation,0,VK_WHOLE_SIZE,0,&address));}
+        OK(vkBeginCommandBuffer(commands,&begin));vkCmdFillBuffer(commands,buffer,0,4096,0x5a5a5a5a);OK(vkEndCommandBuffer(commands));
+        const VkSubmitInfo submission={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&commands};
+        Peer peer(hold);
+        OK(vkQueueSubmit(queue,1,&submission,VK_NULL_HANDLE));
+        const unsigned beforeFree=successes(NativeAdrenoMethodBoFree),beforeLive=live();
+        for(unsigned i=0;i<capped.size()-1;i++){
+            vkFreeMemory(device,capped[i],nullptr);capped[i]=VK_NULL_HANDLE;
+            REQUIRE(!peer.forced.load());
+            REQUIRE(successes(NativeAdrenoMethodBoFree)==beforeFree);
+        }
+        REQUIRE(live()==beforeLive);
+        peer.watchdog();
+        vkFreeMemory(device,capped.back(),nullptr);capped.back()=VK_NULL_HANDLE;
+        REQUIRE(peer.forced.load());   // the free at the cap waited for the oldest record's fence
+        peer.finish();
+        REQUIRE(successes(NativeAdrenoMethodBoFree)==beforeFree+capped.size());
+        REQUIRE(live()==beforeLive-capped.size());
+        for(VkDeviceMemory allocation:unused)if(allocation)vkFreeMemory(device,allocation,nullptr);
+        vkDestroyCommandPool(device,pool,nullptr);vkDestroyBuffer(device,buffer,nullptr);vkFreeMemory(device,used,nullptr);
+        vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
+        REQUIRE(live()==0);
+        std::printf("PASS: deferred BO %s; %u frees queued behind a pending fence without a wait, the next waited for the oldest record's "
+                    "fence; native objects at exit=%u\n",argv[2],unsigned(capped.size()-1),live());
+        return 0;
+    }
     if (sustainedReset)
         begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
     OK(vkBeginCommandBuffer(commands,&begin));

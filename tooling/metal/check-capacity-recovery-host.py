@@ -7,6 +7,7 @@ only the kernel/VA/retirement peer. This is not WindowServer/capture validation.
 """
 import argparse
 import json
+import os
 import re
 import shlex
 import shutil
@@ -24,12 +25,17 @@ def run(command, **kwargs):
 
 
 def function(source, name):
-    match = re.search(r'(?m)^(?:static )?(?:VkResult|bool|void|kern_return_t|darwin_cache_put_result)\n'
+    match = re.search(r'(?m)^(?:static )?(?:VkResult|bool|void|kern_return_t|darwin_cache_put_result|uint32_t|uint64_t|unsigned)\n'
                       + re.escape(name) + r'\(', source)
     if not match:
         raise SystemExit(f'missing actual function: {name}')
     end = source.index('\n}\n', match.end()) + 3
     return source[match.start():end]
+
+
+def retire_bounds(backend):
+    """0028's queue caps (the #defines and the functions that read them), when the staged series has them."""
+    return re.findall(r'(?m)^#define DARWIN_RETIRE_\w+ .*$', backend)
 
 
 def main():
@@ -55,6 +61,11 @@ def main():
         generated += '#define TEST_NATIVE_TRANSPORT_FAILURES\n' + function(backend, 'dw_connection_failed') + '\n'
     if '\ndarwin_map_bo(' in backend:
         generated += function(backend, 'darwin_map_bo') + '\n'
+    # 0028 (bounded deferral): the first pass of a capacity retry drains the deferred queue through these.
+    if '\ndarwin_retire_drain(' in backend:
+        generated += '\n'.join(retire_bounds(backend)) + '\n'
+        generated += function(backend, 'darwin_retire_wait_fence') + '\n'
+        generated += function(backend, 'darwin_retire_drain') + '\n'
     for name in ['tu_darwin_capacity_retry', 'tu_darwin_capacity_result', 'tu_darwin_capacity_done', 'darwin_map_failure',
                  'darwin_bo_init', 'darwin_bo_init_host']:
         generated += function(backend, name) + '\n'
@@ -82,7 +93,15 @@ def main():
         (output / 'cache_declarations.inc').write_text('\n'.join(declarations) + '\n')
         names = ['darwin_cache_evict', 'darwin_cache_evict_unlocked', 'darwin_cache_put',
                  'darwin_cache_get', 'darwin_reap_locked']
-        (output / 'cache_backend.inc').write_text('\n'.join(function(backend, name) for name in names))
+        # 0028 (bounded deferral): the queue's caps, its bounded wait and its admission, with the sweep they call. The caps and the
+        # fence helpers come first: the sweep remembers a kept BO's fence through them.
+        prefix = []
+        if '\ndarwin_retire_push(' in backend:
+            prefix = ['darwin_retire_cap', 'darwin_retire_pending_budget', 'darwin_last_fence', 'darwin_retire_over',
+                      'darwin_retire_wait_fence']
+            names += ['darwin_retire_backpressure', 'darwin_retire_push', 'darwin_retire_drain']
+        (output / 'cache_backend.inc').write_text('\n'.join(retire_bounds(backend)) + '\n' +
+                                                  '\n'.join(function(backend, name) for name in prefix + names))
         executable = output / 'cache_retirement_host'
         executables.append(executable)
         test = test.with_name('cache_retirement_host.cpp')
@@ -90,8 +109,14 @@ def main():
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
              '-I', str(output), str(test), '-o', str(executable)])
     failed = False
-    for executable in executables:
-        result = subprocess.run([str(executable)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+    runs = [(executable, None) for executable in executables]
+    if async_cache:
+        # 0028 (bounded deferral): the caps switched off is the cache test's second run (the growth of before, opted out).
+        runs.append((output / 'cache_retirement_host', {'TU_DARWIN_RETIRE_CAP': '0', 'TU_DARWIN_RETIRE_PENDING_MB': '0'}))
+    for executable, extra in runs:
+        command = [str(executable)] + (['nocaps'] if extra else [])
+        result = subprocess.run(command, env=dict(os.environ, **extra) if extra else None, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, timeout=180)
         print(result.stdout, end='')
         failed |= result.returncode != 0
     if args.syntax:

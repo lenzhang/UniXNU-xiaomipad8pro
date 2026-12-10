@@ -244,7 +244,7 @@ void NativeAdrenoUserClient::clear(Entry &entry)
     index_.erase(entry.handle);
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
     entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.scanout=false;entry.metadata_bytes=0;
-    entry.token=0;entry.mapping_leases=0;entry.freed_at=allocations_;
+    entry.token=0;entry.mapping_leases=0;entry.freed_at=allocations_;entry.retire_fence=0;
     fifo_[(fifo_head_+fifo_count_)%entry_count_]=(uint32_t)(&entry-entries_);++fifo_count_;
 }
 /* A slot whose allocation or import failed (never published): released, or kept out of circulation for good when even that fails. */
@@ -579,6 +579,9 @@ IOReturn NativeAdrenoUserClient::parkEntries(Entry *only)
     if(!open_ || !vm_->paged() || !window_bytes_)return kIOReturnUnsupported;
     ClientVmAccess access(vm_access_begin_,vm_access_end_);
     if(!access.allowed())return kIOReturnBusy;
+    /* The window must be idle here, unlike freeBo: a refused park leaves the object mapped and its user free to use it, so a
+     * later request cannot be told from a retry of this one, and a job submitted in between may still name it. Only a free
+     * carries a promise (the user is done with the object), so only a free remembers a snapshot. */
     if(submit_->retireCompleted() || ownRangeOutstanding())return kIOReturnBusy;
 
     struct Candidates {Entry *entries;size_t count;};
@@ -784,8 +787,22 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         if(!access.allowed())return kIOReturnBusy;
         /* Jobs list their IBs. An indirect data reference can reach any live
          * mapping in the scoped window, just as it can when parking a BO. */
-        const IOReturn retired=submit_->retireCompleted();
-        if(window_bytes_ && (retired || ownRangeOutstanding())) {
+        IOReturn blocked=kIOReturnSuccess;
+        if(window_bytes_) {
+            bool outstanding=false;uint32_t newest=0;
+            const IOReturn swept=submit_->retireRangeSince(queue_base_,NativeAdrenoAbiMaxQueues,context_,entry->retire_fence,
+                &outstanding,&newest);
+            if(swept)blocked=kIOReturnBusy;
+            else if(outstanding) {
+                /* Bounded retirement: the first refusal remembers the newest fence in flight, the jobs that may reach this BO. The
+                 * user is done with the object, so a job submitted later cannot name it: once the CP passed that fence the free
+                 * goes through although the connection kept submitting. */
+                if(!entry->retire_fence)entry->retire_fence=newest;
+                blocked=kIOReturnBusy;
+            } else entry->retire_fence=0;
+        } else
+            (void)submit_->retireCompleted();
+        if(blocked) {
             noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);
             return kIOReturnBusy;
         }
