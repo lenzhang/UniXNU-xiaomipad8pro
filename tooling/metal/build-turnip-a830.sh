@@ -104,11 +104,12 @@ rm -f "$O/abi/NativeAdrenoABI.h.new"
 # The series is 0001-0019, then 0021 (device-generated commands on Darwin A830, DGC stays default off: TU_DARWIN_DGC=0),
 # 0022 (the device teardown frees the GPU VA holes with their tree links gone), 0023 (a pipeline command stream whose
 # device is NULL refuses to grow), 0024 (native ABI v3 purgeable BOs), 0025 (GMEM autotuning), 0026 (WAIT_ANY fence
-# watching), 0027 (asynchronous BO-cache reclaim), and 0028 (native VM readiness and BO retirement).
+# watching), 0027 (asynchronous BO-cache reclaim), 0028 (native VM readiness and BO retirement), and 0029
+# (progressive sub-stream BO sizing).
 # 0020 (the CB continuation) stays out. The glob applies them in
 # numeric order; a missing or duplicate number is a staged-series mistake, so check both before applying.
 PATCHES=("$P"/mesa/*.patch)
-[[ ${#PATCHES[@]} -eq 27 ]] || { echo "expected 27 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
+[[ ${#PATCHES[@]} -eq 28 ]] || { echo "expected 28 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
 PATCH_NUMBERS=
 for p in "${PATCHES[@]}"; do
   number=${p##*/}; number=${number%%-*}

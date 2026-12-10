@@ -1,0 +1,52 @@
+Turnip Darwin: grow sub-stream BOs from the active BO count
+
+SPDX-License-Identifier: MIT
+
+Keep the initial allocation for short streams. For streams that spill,
+grow the initial chunk by powers of two up to 128 KiB, skipping one step
+after the first BO. Honor larger individual reservations without using
+them to size later allocations. Leave grow streams and other KMDs on
+their existing sizing path.
+
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -170,6 +170,18 @@
+
+    struct tu_bo_array *bos = cs->writeable ? &cs->read_write : &cs->read_only;
+
++#ifdef TU_HAS_DARWIN
++   if (cs->mode == TU_CS_MODE_SUB_STREAM && bos->bo_count) {
++      /* Keep the first BO small. Skip one doubling once the stream spills,
++       * then grow up to 128 KiB to reduce the number of mapped BOs.
++       * next_bo_size is the initial size for Darwin sub-streams.
++       */
++      const unsigned shift = 1 + MIN2(bos->bo_count, 3u);
++      const uint32_t chunk_size = MIN2(uint64_t(cs->next_bo_size) << shift, 32768u);
++      size = MAX2(size, chunk_size);
++   }
++#endif
++
+    /* grow cs->bos if needed */
+    if (bos->bo_count == bos->bo_capacity) {
+       uint32_t new_capacity = MAX2(4, 2 * bos->bo_capacity);
+@@ -543,10 +555,16 @@
+          tu_cs_emit(cs, RENDER_MODE_CP_COND_REG_EXEC_1_DWORDS(0));
+       }
+
+-      /* Double the size for the next bo. */
+-      new_size = tu_sanitize_ib_size(new_size << 1);
+-      if (cs->next_bo_size < new_size)
+-         cs->next_bo_size = new_size;
++#ifdef TU_HAS_DARWIN
++      /* Darwin sub-streams size their chunks from the BO count. */
++      if (cs->mode != TU_CS_MODE_SUB_STREAM)
++#endif
++      {
++         /* Double the size for the next bo. */
++         new_size = tu_sanitize_ib_size(new_size << 1);
++         if (cs->next_bo_size < new_size)
++            cs->next_bo_size = new_size;
++      }
+    }
+
+    assert(tu_cs_get_space(cs) >= reserved_size);

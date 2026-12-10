@@ -137,9 +137,9 @@ def check_patch_series():
     duplicates = sorted({number for number in numbers if numbers.count(number) > 1})
     if duplicates:
         raise SystemExit(f'duplicate Mesa patch number(s): {duplicates}')
-    if numbers != list(range(1, 20)) + list(range(21, 29)):
+    if numbers != list(range(1, 20)) + list(range(21, 30)):
         raise SystemExit(f'unexpected Mesa series: {[path.name for path in patches]}')
-    print('PASS patch-series: 27 unique patches (0001-0019, 0021-0028)')
+    print('PASS patch-series: 28 unique patches (0001-0019, 0021-0029)')
 
 
 def compile_one(source, obj, flags, extra=()):
