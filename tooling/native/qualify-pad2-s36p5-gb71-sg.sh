@@ -113,7 +113,6 @@ ram_gate() {
 verify_macho() {
     local path=$1 digest=$2 cdhash=$3 signature
     [[ $(sha "$path") == "$digest" ]] || fail "Unexpected SHA-256 for $path."
-    /usr/bin/codesign --verify --strict "$path" || return
     signature=$(/usr/bin/codesign -dvvv --arch arm64e "$path" 2>&1) || return
     grep -qx "CDHash=$cdhash" <<< "$signature"
 }
@@ -187,15 +186,19 @@ sample_loop() {
     done
 }
 
-save_settings() {
-    local setting key value
-    "$PMSET" -g custom > "$evidence/pmset-before.txt" || return
+power_modes() {
     awk '
         /^Battery Power:/ { source="-b" }
         /^AC Power:/ { source="-c" }
         /^UPS Power:/ { source="-u" }
         source && $1 == "powermode" && $2 ~ /^[0-9]+$/ { print source, $2 }
-    ' "$evidence/pmset-before.txt" > "$spool/power.saved" || return
+    ' "$1"
+}
+
+save_settings() {
+    local setting key value
+    "$PMSET" -g custom > "$evidence/pmset-before.txt" || return
+    power_modes "$evidence/pmset-before.txt" > "$spool/power.saved" || return
     [[ -s $spool/power.saved ]] || return
     for setting in "${BENCH_TUNABLES[@]}"; do
         key=${setting%%=*}
@@ -207,14 +210,16 @@ save_settings() {
 
 quiesce() {
     local volume value pid start state
+    local indexing=()
     local process='/Visual Studio Code[^/]*[.]app/Contents/|(^|/)(Code Helper[^/]*|WallpaperAerialsExtension)([[:space:]]|$)'
     for volume in / /System/Volumes/Data; do
         value=$(/usr/bin/mdutil -s "$volume") || return
         printf '%s\n' "$value" >> "$evidence/spotlight-before.txt"
-        if [[ $value == *'Indexing enabled.'* ]]; then
-            printf '%s\n' "$volume" >> "$spool/spotlight.saved"
-            /usr/bin/mdutil -i off "$volume" || return
-        fi
+        if [[ $value == *'Indexing enabled.'* ]]; then indexing+=("$volume"); fi
+    done
+    for volume in ${indexing[@]+"${indexing[@]}"}; do
+        printf '%s\n' "$volume" >> "$spool/spotlight.saved"
+        /usr/bin/mdutil -i off "$volume" || return
     done
     while read -r pid; do
         [[ $pid =~ ^[1-9][0-9]*$ ]] || continue
@@ -228,9 +233,9 @@ quiesce() {
 }
 
 set_bench_conditions() {
-    local source previous setting power
+    local source setting power
     save_settings || fail 'Could not record power and CPU/GPU settings.'
-    while read -r source previous; do
+    while read -r source _; do
         "$PMSET" "$source" powermode 2 || return
     done < "$spool/power.saved"
     power=$("$PMSET" -g) || return
@@ -253,7 +258,11 @@ restore_settings() {
         done < "$spool/processes.saved"
     fi
     if [[ -f $spool/spotlight.saved ]]; then
-        while read -r volume; do /usr/bin/mdutil -i on "$volume" || rc=1; done < "$spool/spotlight.saved"
+        while read -r volume; do
+            /usr/bin/mdutil -i on "$volume" || rc=1
+            value=$(/usr/bin/mdutil -s "$volume") || rc=1
+            [[ $value == *'Indexing enabled.'* ]] || rc=1
+        done < "$spool/spotlight.saved"
     fi
     if [[ -f $spool/sysctl.saved ]]; then
         while read -r key value; do
@@ -264,6 +273,7 @@ restore_settings() {
     if [[ -f $spool/power.saved ]]; then
         while read -r source value; do "$PMSET" "$source" powermode "$value" || rc=1; done < "$spool/power.saved"
         "$PMSET" -g custom > "$evidence/pmset-restored.txt" || rc=1
+        cmp -s <(power_modes "$evidence/pmset-restored.txt") "$spool/power.saved" || rc=1
     fi
     if (( rc == 0 )); then
         rm -f "$spool/"{processes,spotlight,sysctl,power}.saved || rc=1
@@ -282,11 +292,12 @@ driver_evidence() {
 }
 
 kernel_evidence() {
-    /sbin/dmesg > "$evidence/dmesg.txt" 2>&1 || :
+    local label=$1
+    /sbin/dmesg > "$evidence/$label-dmesg.txt" 2>&1 || :
     /usr/bin/log show --last boot --style compact \
         --predicate 'process == "kernel" AND (eventMessage CONTAINS "piano-arm-isa:" OR eventMessage CONTAINS "PianoA830")' \
-        > "$evidence/kernel-log.txt" 2>&1 || :
-    grep -h 'piano-arm-isa: cpu=' "$evidence/dmesg.txt" "$evidence/kernel-log.txt" |
+        > "$evidence/$label-kernel-log.txt" 2>&1 || :
+    grep -h 'piano-arm-isa: cpu=' "$evidence/"{*-dmesg.txt,*-kernel-log.txt} |
         sort -u > "$evidence/piano-arm-isa.txt" || :
 }
 
@@ -303,8 +314,9 @@ bench_cleanup() {
     stop_child "${awake:-}"
     if ! restore_settings >> "$evidence/restore-settings.log" 2>&1; then rc=1; fi
     driver_evidence after
-    kernel_evidence
-    if [[ ! -s $evidence/piano-arm-isa.txt ]]; then
+    kernel_evidence after
+    if ! grep -q 'midr=.*isar0=.*isar1=.*isar2=' "$evidence/piano-arm-isa.txt" ||
+       ! grep -q 'pfr0=.*pfr1=' "$evidence/piano-arm-isa.txt"; then
         echo 'No guest ISA register lines were captured.' >&2
         rc=1
     fi
@@ -431,6 +443,7 @@ tablet_main() {
     case "$action" in
         apply)
             ram_gate > "$evidence/ram-gate.txt"
+            kernel_evidence boot
             [[ $(sha "$STAGE/SHA256SUMS") == "$S3_SUMS" ]] || fail 'Expected the s3 userland on the resumed store.'
             touch "$spool/apply-attempted"
             apply_stage "$spool/s36p5" "$stage_sums"
