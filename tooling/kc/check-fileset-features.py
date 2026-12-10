@@ -4,15 +4,30 @@
 
 The input JSON maps check names to objects with an "entry" bundle ID and
 "section" as [segment, section]. A check can specify "strings" (UTF-8
-substrings), "hex" (byte sequences) and "symbols" (exact Mach-O names).
+substrings), "hex" (byte sequences), "symbols" (exact Mach-O names) and
+"branches" (direct ARM64 branch targets named by Mach-O symbol).
 Pass the linker's --native symbol map for native entries with no symbol
 table. Symbol addresses must be inside the named section.
 """
 import argparse
 import json
 from pathlib import Path
+import struct
 
 from fileset_kc import Kernelcache
+
+
+def direct_branches(data, start):
+    """Return addresses of direct ARM64 calls and tail calls by destination."""
+    sites = {}
+    for offset, (word,) in enumerate(struct.iter_unpack('<I', data)):
+        if word & 0x7c000000 != 0x14000000:
+            continue
+        immediate = word & 0x03ffffff
+        delta = (immediate ^ 0x02000000) - 0x02000000
+        pc = start + offset * 4
+        sites.setdefault(pc + delta * 4, []).append(hex(pc))
+    return sites
 
 
 def check_features(kc, checks, native_symbols):
@@ -42,15 +57,26 @@ def check_features(kc, checks, native_symbols):
                     raise ValueError(f'{name}: {key} marker {needle!r} absent from {segment},{section}')
                 found[key][needle] = hex(start + offset)
 
-        if check.get('symbols'):
+        if check.get('symbols') or check.get('branches'):
             symbols = dict(native_symbols)
             symbols.update((sym, va) for sym, _, index, _, va in kc.symbols(entry) if index and va)
+        if check.get('symbols'):
             found['symbols'] = {}
             for symbol in check['symbols']:
                 addr = symbols.get(symbol, 0)
                 if not start <= addr < end:
                     raise ValueError(f'{name}: {symbol} absent from {segment},{section}')
                 found['symbols'][symbol] = hex(addr)
+        if check.get('branches'):
+            if section != '__text':
+                raise ValueError(f'{name}: branch checks require a __text section')
+            calls = direct_branches(data, start)
+            found['branches'] = {}
+            for symbol in check['branches']:
+                sites = calls.get(symbols.get(symbol))
+                if not sites:
+                    raise ValueError(f'{name}: no direct branch to {symbol} from {segment},{section}')
+                found['branches'][symbol] = sites
         if not found:
             raise ValueError(f'{name}: no feature markers specified')
         evidence[name] = {'entry': check['entry'], 'section': check['section'], **found}

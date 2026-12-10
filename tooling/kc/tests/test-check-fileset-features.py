@@ -3,6 +3,7 @@
 """Ensure that a marker in a different fileset entry cannot pass."""
 import importlib.util
 from pathlib import Path
+import struct
 import sys
 import unittest
 
@@ -18,10 +19,15 @@ class Fixture:
         return {'segments': [{'name': '__TEXT', 'sections': [
             {'name': '__const', 'va': 0x1000, 'size': 16, 'fileoff': 32},
             {'name': '__cstring', 'va': 0x1100, 'size': 16, 'fileoff': 48},
+            {'name': '__text', 'va': 0x1200, 'size': 16, 'fileoff': 64},
         ]}]}
 
     def section_data(self, section):
-        return {32: b'\x12\x34' + bytes(14), 48: b'feature\0' + bytes(8)}[section['fileoff']]
+        return {
+            32: b'\x12\x34' + bytes(14),
+            48: b'feature\0' + bytes(8),
+            64: struct.pack('<4I', 0x94000004, 0x17ffffff, 0x54000040, 0),
+        }[section['fileoff']]
 
     def symbols(self, entry):
         return []
@@ -47,6 +53,13 @@ class CheckFilesetFeatures(unittest.TestCase):
         for addr in (0x1010, 0x1100, 0x1500):
             with self.subTest(addr=addr), self.assertRaisesRegex(ValueError, '_table absent'):
                 self.check('__const', {'_table': addr}, symbols=['_table'])
+
+    def test_direct_branch_resolves_calls_and_backward_tail_calls(self):
+        targets = {'_next': 0x1210, '_start': 0x1200}
+        result = self.check('__text', targets, branches=list(targets))
+        self.assertEqual(result['branches'], {'_next': ['0x1200'], '_start': ['0x1204']})
+        with self.assertRaisesRegex(ValueError, 'no direct branch'):
+            self.check('__text', {'_other': 0x120c}, branches=['_other'])
 
 
 if __name__ == '__main__':
