@@ -234,7 +234,7 @@ def boot_args_module():
     return module
 
 
-def check_entries(config, macos, adt, ramdisk, info, kc_name, windowed_root=False, require_auto_boot=False):
+def check_entries(config, macos, adt, ramdisk, info, kc_name, windowed_root=False, require_auto_boot=False, required_boot_args=()):
     spec = importlib.util.spec_from_file_location('persist_common', ROOT / 'tooling/persist/common.py')
     common = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(common)
@@ -244,13 +244,18 @@ def check_entries(config, macos, adt, ramdisk, info, kc_name, windowed_root=Fals
         raise ValueError('expected boot menu entry tables')
     xnu = [entry for entry in entries if entry.get('type') == 'xnu']
     check(bool(xnu) == macos, 'XNU boot entries match the presence of a macOS payload')
-    if macos and require_auto_boot:
+    default_xnu = None
+    if macos and (require_auto_boot or required_boot_args):
         boot = obj(menu.get('boot', {}), 'boot menu settings')
         timeout, default = boot.get('timeout'), boot.get('default')
         selected = [entry for entry in entries if entry.get('id') == default]
-        check(type(timeout) is int and timeout == 0 and isinstance(default, str)
-              and len(selected) == 1 and selected[0].get('type') == 'xnu',
-              'boot menu automatically starts the default XNU entry (timeout = 0)')
+        if len(selected) == 1 and selected[0].get('type') == 'xnu':
+            default_xnu = selected[0]
+        if require_auto_boot:
+            check(type(timeout) is int and timeout == 0 and default_xnu is not None,
+                  'boot menu automatically starts the default XNU entry (timeout = 0)')
+        if required_boot_args:
+            check(default_xnu is not None and adt is not None, 'default XNU entry and ADT available for boot argument checks')
     if not xnu or adt is None:
         return
     ba = boot_args_module()
@@ -271,6 +276,11 @@ def check_entries(config, macos, adt, ramdisk, info, kc_name, windowed_root=Fals
         merged, status = ba.merged(args, adt)
         print(f'    boot-args ({status}): {merged}')
         check(status in ('appended', 'none', 'off'), 'ADT boot arguments resolve')
+        if entry is default_xnu:
+            for setting in required_boot_args:
+                key = ba.name_of(setting)
+                found = [word for word in merged.split() if ba.name_of(word) == key]
+                check(found == [setting], f'default XNU entry sets {setting} exactly once')
         settings = store_arguments(merged)
         # Pool-only (the installed pool layout: the root lives in the resumed store, package/NativeUfs NativeUfs.cpp:4427,
         # package/NativeRamBlock NativeRamBlock.cpp:499): any other line has no root and no Data disk on the tablet, XNU waits for
@@ -375,6 +385,8 @@ def main(argv=None):
                    help='verify the resumed live desktop archive against the macOS image trust cache')
     p.add_argument('--require-auto-boot', action='store_true',
                    help='require the macOS menu to start its default XNU entry with no picker timeout')
+    p.add_argument('--require-boot-arg', action='append', default=[], metavar='NAME=VALUE',
+                   help='require this argument in the effective default XNU entry (repeatable)')
     p.add_argument('--avbtool', type=Path)
     p.add_argument('--pubkey', type=Path)
     a = p.parse_intermixed_args(argv)
@@ -487,7 +499,7 @@ def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash, expected
     if config:
         print('  unixnu.toml:\n' + '\n'.join('    | ' + line for line in config.splitlines()))
         check_entries(config, macos, raw_adt, ramdisk, info, kc_name, windowed_root=expected_root is not None,
-                      require_auto_boot=a.require_auto_boot)
+                      require_auto_boot=a.require_auto_boot, required_boot_args=a.require_boot_arg)
     rest = data[end:]
     if rest.strip(b'\0'):
         if a.avbtool and a.pubkey:
