@@ -170,7 +170,8 @@ struct Layout {
     const uint64_t off = (uint64_t(bytes) + 16383) & ~16383ull;
     const uint64_t end = off + ((uint64_t(capacity) + 16383) & ~16383ull) + 16384; // invalid guard, including XNU page boundary
     // Before bank selection, the first run must fit the primary bank. A split pixel run may use the independent aperture.
-    if (!capacity || used >= kSlots || end - split > (split ? kPixelIovaBytes : kArenaIovaBytes))
+    if (!capacity || used >= kSlots || end > UINT32_MAX - (kArenaGranule - 1) ||
+        end - split > (split ? kPixelIovaBytes : kArenaIovaBytes))
       return false;
     Buffer &b = buf[used++];
     b = Buffer{};
