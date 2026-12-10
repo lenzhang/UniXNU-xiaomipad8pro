@@ -108,6 +108,7 @@ static void security(void)
     text(disk, &d, "time-zone", "UTC");
     text(disk, &d, "rtc-offset", "0");
     text(disk, &d, "piano-next-boot-target", "macos");
+    text(disk, &d, PN_QUAL_KEY, "20261210T160000Z-0123456789abcdef");
     memcpy(diskCopy, disk, PN_BANK);
     CHECK(pn_merge(base, disk, 1, out, &excluded, &room));
     CHECK(!memcmp(disk, diskCopy, PN_BANK));
@@ -137,20 +138,29 @@ static void security(void)
     CHECK(has(out, "time-zone", "UTC"));
     CHECK(has(out, "rtc-offset", "0"));
     CHECK(has(out, "piano-next-boot-target", "macos"));
+    CHECK(has(out, PN_QUAL_KEY, "20261210T160000Z-0123456789abcdef"));
     CHECK(pn_project(out, diskCopy, &projectedExcluded, &used) && projectedExcluded == excluded && used <= room);
     CHECK(!has(diskCopy, "boot-args", NULL));
     CHECK(!has(diskCopy, "csr-active-config", NULL));
     CHECK(!has(diskCopy, "boot-nonce", NULL));
     CHECK(pn_project(disk, out, &projectedExcluded, &used) && projectedExcluded != excluded);
     CHECK(!memcmp(diskCopy, out, PN_BANK));
+    pn8 receipt[8 + PN_QUAL_MAX];
+    const char *nonce = "20261210T160000Z-0123456789abcdef";
+    CHECK(pn_qualification(diskCopy, 23, receipt) == 8 + strlen(nonce));
+    CHECK(pn_get64(receipt) == 23 && !memcmp(receipt + 8, nonce, strlen(nonce)));
 
     // An unknown hint value does not prevent other reviewed keys from working.
     pn_empty_bank(disk);
     d = 0;
     text(disk, &d, "piano-next-boot-target", "\\EFI\\anything.efi");
+    text(disk, &d, PN_QUAL_KEY, "invalid marker");
     text(disk, &d, "Mute", "1");
     CHECK(pn_merge(base, disk, 0, out, &excluded, &room));
     CHECK(!has(out, "piano-next-boot-target", NULL) && has(out, "Mute", "1"));
+    CHECK(!has(out, PN_QUAL_KEY, NULL));
+    CHECK(pn_project(out, diskCopy, &projectedExcluded, &used));
+    CHECK(pn_qualification(diskCopy, 24, receipt) == 8 && pn_get64(receipt) == 24);
     pn_empty_bank(disk);
     d = 0;
     const pn8 truncated[] = {0xff};

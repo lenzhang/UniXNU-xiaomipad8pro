@@ -33,6 +33,9 @@ enum {
 };
 #define PN_MAP_PROPERTY "piano-nvram-path-b"
 #define PN_MAP_MAGIC "PNVRMAP1"
+#define PN_QUAL_KEY "piano-nvram-qual"
+#define PN_QUAL_PROPERTY "PianoNvramQualification"
+enum { PN_QUAL_MAX = 64 };
 
 static inline pn32 pn_get32(const pn8 *p)
 {
@@ -172,9 +175,9 @@ static const char *const pn_keys[] = {
     "SystemAudioVolume", "SystemAudioVolumeDB", "Mute", "backlight-level",
     "backlight-nits", "UANVRAM", "prev-lang:kbd", "LocationServicesEnabled",
     "battery-health", "bluetoothActiveControllerInfo", "bluetoothInternalControllerInfo",
-    "time-zone", "rtc-offset", "piano-next-boot-target"
+    "time-zone", "rtc-offset", "piano-next-boot-target", PN_QUAL_KEY
 };
-enum { PN_BATTERY = 8, PN_TARGET = 13, PN_KEYS = sizeof(pn_keys) / sizeof(*pn_keys) };
+enum { PN_BATTERY = 8, PN_TARGET = 13, PN_QUAL = 14, PN_KEYS = sizeof(pn_keys) / sizeof(*pn_keys) };
 
 static inline int pn_key(const PnRecord *r)
 {
@@ -195,6 +198,12 @@ static inline int pn_key(const PnRecord *r)
 
 static inline int pn_value(int key, const PnRecord *r)
 {
+    if (key == PN_QUAL) {
+        if (!r->valueBytes || r->valueBytes > PN_QUAL_MAX) return 0;
+        for (unsigned i = 0; i < r->valueBytes; ++i)
+            if (r->value[i] < 0x21 || r->value[i] > 0x7e) return 0;
+        return 1;
+    }
     // These keys are OSData in CHRP. Bound decompression and require a
     // complete, nonzero escape run before XNU's unescaper sees disk bytes.
     unsigned decoded = 0;
@@ -214,6 +223,11 @@ static inline int pn_value(int key, const PnRecord *r)
            pn_str(r->value, r->valueBytes, "android") || pn_str(r->value, r->valueBytes, "windows");
 }
 
+static inline int pn_reviewed(int key, const PnRecord *r)
+{
+    return key >= 0 && ((key != PN_TARGET && key != PN_QUAL) || pn_value(key, r));
+}
+
 typedef struct {
     PnRecord record[PN_KEYS];
     pn64 excluded;
@@ -231,7 +245,7 @@ static inline int pn_variables(const pn8 *bank, const PnChrp *chrp, PnVariables 
         int status;
         while ((status = pn_record(part, size, &at, &r)) > 0) {
             int key = region ? -1 : pn_key(&r);
-            if (key >= 0 && (key != PN_TARGET || pn_value(key, &r))) {
+            if (pn_reviewed(key, &r)) {
                 if (vars->record[key].name || !pn_value(key, &r)) return 0;
                 vars->record[key] = r;
             } else if (region || r.valueBytes || !pn_str(r.name, r.nameBytes, "boot-args")) {
@@ -245,6 +259,19 @@ static inline int pn_variables(const pn8 *bank, const PnChrp *chrp, PnVariables 
         if (status < 0) return 0;
     }
     return 1;
+}
+
+// Publish the sequence and exact marker in one property. An empty value
+// following the sequence proves the committed snapshot has no marker.
+static inline unsigned pn_qualification(const pn8 *bank, pn64 sequence, pn8 *out)
+{
+    PnChrp chrp;
+    PnVariables vars;
+    if (!pn_chrp(bank, &chrp) || !pn_variables(bank, &chrp, &vars)) return 0;
+    const PnRecord *record = &vars.record[PN_QUAL];
+    pn_put64(out, sequence);
+    if (record->name) PN_COPY(out + 8, record->value, record->valueBytes);
+    return 8 + record->valueBytes;
 }
 
 static inline int pn_append(pn8 *part, unsigned max, unsigned *at, const char *name,
@@ -319,7 +346,7 @@ static inline int pn_merge(const pn8 *base, const pn8 *disk, int defaults, pn8 *
     PnRecord r;
     while (pn_record(base + target.common, target.commonBytes, &read, &r) > 0) {
         int key = pn_key(&r);
-        if (key >= 0 && (key != PN_TARGET || pn_value(key, &r))) continue;
+        if (pn_reviewed(key, &r)) continue;
         if (pn_str(r.name, r.nameBytes, "boot-args")) bootArgs = 1;
         if (!pn_append(dest, target.commonBytes, &written, (const char *)r.name, r.nameBytes, r.value, r.valueBytes)) return 0;
     }

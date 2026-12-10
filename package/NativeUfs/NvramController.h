@@ -97,7 +97,7 @@ private:
   bool stopped = false;
 
   PnRecovery recover (PnIo io);
-  void report (IOReturn status);
+  void report (IOReturn status, bool verified);
   void flush ();
   static void run (thread_call_param_t context, thread_call_param_t)
   {
@@ -144,12 +144,17 @@ bool PianoNvramController::prepare (StoreWindow extent, const uint8_t *map)
     return false;
   clock_interval_to_absolutetime_interval (PN_INTERVAL_SEC, kSecondScale, &interval);
   last = mach_absolute_time ();
-  report (kIOReturnSuccess);
+  report (kIOReturnSuccess, true);
   return true;
 }
 
-void PianoNvramController::report (IOReturn status)
+void PianoNvramController::report (IOReturn status, bool verified)
 {
+  if (verified) {
+    uint8_t receipt[8 + PN_QUAL_MAX];
+    unsigned length = pn_qualification (buffers->committed, state.sequence, receipt);
+    if (length) setProperty (PN_QUAL_PROPERTY, receipt, length);
+  }
   setProperty ("PianoNvramCommittedSequence", state.sequence, 64);
   setProperty ("PianoNvramLifetimeCharges", state.budget, 32);
   setProperty ("PianoNvramBootAttempts", attempts, 32);
@@ -269,7 +274,7 @@ void PianoNvramController::flush ()
     thread_call_enter_delayed (call, deadline);
   }
   IOLockUnlock (mutex);
-  report (status);
+  report (status, verified);
 }
 
 void PianoNvramController::quiesce ()
