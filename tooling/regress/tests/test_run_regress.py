@@ -194,7 +194,7 @@ HEALTHY = [
     ["last-error|^mode ", VT.format(errors="errors 0 last-error stage 0 value 0") + "\n" + DIRECT.format(wide=1), 0, 0, None],
     ["machdep.piano_video_direct_state", DIRECT.format(wide=1), 0, 0, None],
     ["row66 sync-completion", LOG + AERIAL, 0, 0, None],
-    ["length(a)", "aerial-pids 1 beside-admits 0\n", 0, 0, None],
+    ["length(a)", "aerial-pids 1 beside-admits 1\n", 0, 0, None],
     ["PianoVideo: session arena a", LOG + ARENA, 0, 0, None],
     ['BEGINSWITH "PianoVideo: V"', LOG + VBRING, 0, 0, None],
     ["-stats pid,mem", "170   1903M\n170   1905M+\n", 0, 0, None],
@@ -309,7 +309,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["has not completed the NTB IN", LOG + "PianoDwc3: net: the Mac selected the NCM data interface\nPianoDwc3: net: the host "
      "has not completed the NTB IN armed 2 s ago on a live link: ended so that TX goes on (1 so far)\n"],
     ["machdep.piano_video_direct_state", DIRECT.format(wide=0)],
-    ["length(a)", "aerial-pids 1 beside-admits 1\n"],
+    ["length(a)", "aerial-pids 0 beside-admits 0\n"],
     ["PianoVideo: session arena a", LOG + ARENA_REFUSED],
     ['BEGINSWITH "PianoVideo: V"', LOG + VBRING_QUARANTINE],   # pad2 step-2 KC e09b37ed: the SMMU bank failed, the core quarantined
     ["-stats pid,mem", "170   1903M\n170   1990M+\n"],
