@@ -14,11 +14,11 @@
 #   K273_INPUTS  the IPSW-derived inputs (tooling/k273/ipsw-members.py, decompress-kernelcache.py, make-*.sh): out/inputs/k273
 #   K273_KC      path to the pinned 27.3 collection (default $K273_INPUTS/kc/kc273-mac17j.bin)
 #   K273_PINS    alternate 27.3 pins document; the default pins are for 26C5035r
-#   K273_ROOT    k273 (default): the 27.3 root image on linux_data (native-ufs-root-part=linux_data), its seed and trust cache from
+#   K273_ROOT    k273 (default): the windowed 27.3 root image, its seed and trust cache from
 #                $K273_INPUTS/root; k27: the installed 27.0.1 root on linux_rootfs with its seed and trust cache (out/inputs), to
 #                test the 27.3 collection and identity without the 27.3 root
-#   K273_ROOT_PART  with K273_ROOT=k273: the partition NativeUfs takes that root from, linux_data (default, the first 27.3 line's
-#                and a second unit's first write: Ubuntu's root stays), linux_rootfs (the whole-disk layout), or macos_root
+#   K273_ROOT_PART  with K273_ROOT=k273: linux_data (default for the original pins),
+#                linux_rootfs (default for pins without legacy write geometry), or macos_root
 #                (Phase A, with data-store-part=macos_data). A persistent RAM build also needs the bound data-store-lba in PIANO_EXTRA_ARGS.
 # The rest is build-native-image.sh's (PIANO_GPU, PIANO_EXTRA_ARGS, PIANO_RESET_AFTER, ...). The Data disk is volatile
 # (PIANO_DATA_PERSIST=0) unless set: no 27.3 image opens the owner's store.
@@ -62,21 +62,24 @@ case ${K273_ROOT:-k273} in
     for f in root.json scratch-data.img kernel.macho.trustcache; do
       [ -f "$R/$f" ] || { echo "no $R/$f: tooling/k273/make-root-image.sh (the root image, its seed and trust cache)" >&2; exit 1; }
     done
-    uuids=$(python3 - "$R/root.json" "${K273_PINS:-}" <<'PY'
+    root_identity=$(python3 - "$R/root.json" "${K273_PINS:-}" <<'PY'
 import json, sys
 
 root = json.load(open(sys.argv[1]))
+partition = 'linux_data'
 if sys.argv[2]:
     pins = json.load(open(sys.argv[2]))
     if (root.get('os_build'), root['os_volume_uuid']) != (pins['ipsw']['build'], pins['root']['os_window']['volume_uuid']):
         sys.exit(f'{sys.argv[1]}: root does not match the selected 27.3 pins')
-print(root['os_volume_uuid'], root['systemos_volume_uuid'])
+    if not pins['root'].get('legacy_write'):
+        partition = 'linux_rootfs'
+print(root['os_volume_uuid'], root['systemos_volume_uuid'], partition)
 PY
 )
-    read -r PIANO_ROOT_VOLUME_UUID PIANO_SYSTEMOS_UUID <<< "$uuids"
+    read -r PIANO_ROOT_VOLUME_UUID PIANO_SYSTEMOS_UUID root_part_default <<< "$root_identity"
     export PIANO_ROOT_VOLUME_UUID PIANO_SYSTEMOS_UUID
     export PIANO_BASE_SEED=$R/scratch-data.img PIANO_BASE_TRUST=$R/kernel.macho.trustcache
-    case ${K273_ROOT_PART:=linux_data} in
+    case ${K273_ROOT_PART:=$root_part_default} in
       linux_data|linux_rootfs) ;;
       macos_root)
         case " ${PIANO_EXTRA_ARGS:-} " in

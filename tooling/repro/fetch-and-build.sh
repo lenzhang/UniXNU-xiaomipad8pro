@@ -19,7 +19,7 @@
 #   kernel    tooling/k273/prepare-k27-tree.sh: the k27 kernel relinked at the 27.3 KC's addresses (verified standalone inputs)
 #   fd        tooling/firmware/build-fd.sh: the UEFI FD from the unixnu.lock checkouts (UNIXNU_RESEARCH)
 #   image     tooling/k273/build-k273-image.sh -> out/ram (KC, ADT, RAM images), verified by its own checks
-#             K273_ROOT_PART (default linux_data: a second unit's first root write keeps Ubuntu's root) and PIANO_* as documented there
+#             K273_ROOT_PART and PIANO_* as documented in the image builder
 # Environment: SUDO (default sudo; e.g. 'sudo -A' with SUDO_ASKPASS; make-systemos.sh itself calls sudo: run in a Terminal where sudo
 # can ask), REMOVE_AEA=1 (delete the AEA archives once decrypted), QUICK=1 (--check: the root image's structure only).
 # K273_PINS selects a different pinned 27.3 build. Use a separate K273_INPUTS directory for each build's KC and root outputs.
@@ -132,9 +132,13 @@ for s; do
       say "image: KC, ADT and the RAM images in out/ram"
       if [ "$MODE" = check ]; then
         [ -f out/ram/build-A-bundled.json ] || die "no out/ram/build-A-bundled.json"
-        "${PY[@]}" tooling/bootimg/verify-ram-images.py out/ram/build-A-bundled.json
+        image_args=(out/ram/build-A-bundled.json)
+        if [ "$P" != "$D/tooling/repro/pins.json" ]; then image_args+=(--root-record "$R/root.json"); fi
+        "${PY[@]}" tooling/bootimg/verify-ram-images.py "${image_args[@]}"
       else
-        run env K273_ROOT=k273 K273_ROOT_PART="${K273_ROOT_PART:-linux_data}" PIANO_GPU="${PIANO_GPU:-2}" \
+        image_env=(K273_ROOT=k273)
+        if [ -n "${K273_ROOT_PART:-}" ]; then image_env+=(K273_ROOT_PART="$K273_ROOT_PART"); fi
+        run env "${image_env[@]}" PIANO_GPU="${PIANO_GPU:-2}" \
           PIANO_DATA_PERSIST=0 PIANO_RESET_AFTER="${PIANO_RESET_AFTER:-900}" bash tooling/k273/build-k273-image.sh
       fi
       ;;

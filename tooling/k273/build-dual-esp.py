@@ -107,6 +107,8 @@ def build(a, base_json, base, base_img, image):
     seed = common.seed_info(a.seed)
     first = common.k273_store_first(seed)
     root = json.loads(a.root_json.read_text())
+    if 'write' not in root:
+        raise SystemExit(f'{a.root_json}: no legacy linux_data write geometry for this root')
     root_last = root['write']['last_lba']
     if root['write']['first_lba'] != common.DATA_FIRST or first <= root_last:
         raise SystemExit(f'the store window at LBA {first} is not after the root image (LBA {root["write"]["first_lba"]}-{root_last})')

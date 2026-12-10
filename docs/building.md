@@ -57,6 +57,8 @@ the IPSW members under their build number, the decoded KC at `kc/kc273-mac17j.bi
 SHA-256 has been checked. The xHCI build takes a fixture for the selected collection through `PIANO_XHCI_ABI`.
 Set `PIANO_KC_ONLY=1` to build the collection before the matching root and Data seed are ready, and `PIANO_KC_OUT` to place the
 collection and its link records on a separate volume.
+The RC pins are in `tooling/repro/pins-26c60.json`. Images built with these pins target the windowed root on `linux_rootfs`
+by default. Pass `--root-record PATH/root.json` to the RAM verifier to check that the packed ADT names both windows.
 
 ## Kernel collection and staged userland
 

@@ -304,6 +304,21 @@ class VerifyRamImages(unittest.TestCase):
         self.macos('native-ufs-root=1 native-ufs-pool-only=0 data-persist=0')
         self.check_result(0, 'PASS: 0 failure(s)')
 
+    def test_windowed_root_record_checks_both_adt_properties(self):
+        self.macos('native-ufs-root=1 data-persist=0')
+        self.pool_adt()  # the windowed and pool profiles carry the same two properties
+        root = self.root / 'root.json'
+        record = {'os_volume_uuid': POOL_ROOT.decode().lower(), 'systemos_volume_uuid': POOL_UPPER.decode()}
+        root.write_text(json.dumps(record))
+        self.check_result(0, 'the ADT volume UUIDs match the selected root record', '--root-record', root)
+        for key in record:
+            with self.subTest(key=key):
+                root.write_text(json.dumps(dict(record, **{key: vr.ROOT_27_3.decode()})))
+                self.check_result(1, 'FAIL  the ADT volume UUIDs match the selected root record', '--root-record', root)
+        root.write_text(json.dumps(record))
+        self.macos('native-ufs-root=1 data-persist=0')
+        self.check_result(1, 'invalid /chosen root-matching or owner-systemos-uuid', '--root-record', root)
+
     def test_pool_only_switch_in_the_adt_tail_counts(self):
         """The rule reads the merged arguments: a switch the ADT tail carries is the kernel's line too, and so is a second
         data-persist (its own row, from store_arguments)."""

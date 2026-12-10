@@ -1,12 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# The 27.3 line's root image for linux_data (docs/k273-line.md), and the seed and trust cache its RAM images take:
+# The 27.3 line's windowed root image (docs/k273-line.md) and the seed and trust cache its RAM images take:
 #
 #   OUT/root.img                 SHNGROOT manifest (tooling/native/make-root-manifest.py, as linux_rootfs's) at byte 0, then the
 #                                windows OS (27.3's System volume container, the IPSW's OS image decrypted, unchanged)
-#                                and SystemOS (tooling/k273/make-systemos.sh), 1 MiB aligned; written from the first block of
-#                                linux_data, nothing else of the partition changes
-#   OUT/root.json                volumes, windows, sizes, sha256s and the write plan (partition, LBAs)
+#                                and SystemOS (tooling/k273/make-systemos.sh), 1 MiB aligned
+#   OUT/root.json                volumes, windows, sizes, sha256s and any legacy write geometry explicitly pinned for the build
 #   OUT/kernel.macho.trustcache  tooling/k273/make-trust.py: the 27.0.1 bundle's own modules + 27.3's static, System, App
 #   OUT/scratch-data.img         the Data seed (default: the 27.0.1 line's out/inputs/scratch-data.img, the installed system's
 #                                Data as it was before the update; K273_SEED names another)
@@ -85,22 +84,22 @@ o, size, sha = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 layout = json.loads((o / 'manifest/layout.json').read_text())
 sysos = json.loads((o / 'systemos.img.json').read_text())
 pins = json.loads(Path(sys.argv[4]).read_text())
-# linux_data on this unit's LUN 0 (4096-byte LBAs): tooling/persist/common.py DATA_FIRST, its size from the GPT (test-persist.py: sda36
-# 574316544+422100952 512-byte sectors).
-first, blocks = 71789568, 422100952 // 8
-need = (size + 4095) // 4096
-assert need <= blocks
 record = {
     'os_build': pins['ipsw']['build'],
     'os_volume_uuid': pins['root']['os_window']['volume_uuid'], 'systemos_volume_uuid': sysos['volume_uuid'],
     'image_bytes': size, 'image_sha256': sha, 'manifest_sha256': hashlib.sha256((o / 'manifest/manifest.bin').read_bytes()).hexdigest(),
     'windows': [{k: w[k] for k in ('name', 'offset', 'size', 'sha256')} for w in layout['windows']],
-    'write': {'partition': 'linux_data', 'lun': 0, 'lba_bytes': 4096, 'partition_first_lba': first, 'partition_blocks': blocks,
-              'first_lba': first, 'last_lba': first + need - 1, 'blocks': need,
-              'untouched': f'linux_data blocks {need}..{blocks - 1} (the rest of the partition, the later Data store window at its end)'},
     'seed_sha256': hashlib.sha256((o / 'scratch-data.img').read_bytes()).hexdigest(),
     'trust_sha256': hashlib.sha256((o / 'kernel.macho.trustcache').read_bytes()).hexdigest(),
 }
+legacy = pins['root'].get('legacy_write')
+if legacy is not None:
+    part, first, blocks, sector = (legacy[key] for key in ('partition', 'partition_first_lba', 'partition_blocks', 'lba_bytes'))
+    need = (size + sector - 1) // sector
+    if need > blocks:
+        sys.exit(f'root image does not fit the pinned {part} geometry')
+    record['write'] = {**legacy, 'first_lba': first, 'last_lba': first + need - 1, 'blocks': need,
+                       'untouched': f'{part} blocks {need}..{blocks - 1} (the rest of the partition, the later Data store window at its end)'}
 (o / 'root.json').write_text(json.dumps(record, indent=2) + '\n')
 print(json.dumps(record, indent=2))
 EOF

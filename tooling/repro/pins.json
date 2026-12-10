@@ -142,6 +142,13 @@
   "note": "the IM4P payload decoded by /usr/bin/compression_tool (LZFSE): tooling/k273/decompress-kernelcache.py PIN; the UniXNU macos-27.3-26C5035r profile's [kernel.prelink] kernelcache_sha256"
  },
  "root": {
+  "legacy_write": {
+   "partition": "linux_data",
+   "lun": 0,
+   "lba_bytes": 4096,
+   "partition_first_lba": 71789568,
+   "partition_blocks": 52762619
+  },
   "os_window": {
    "from": "141-22233-021.dmg",
    "offset": 1048576,

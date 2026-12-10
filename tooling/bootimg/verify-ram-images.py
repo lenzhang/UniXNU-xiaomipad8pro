@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Offline verification of the piano RAM-boot images (plan 4(b) step 4). Nothing here touches a device.
 
-  verify-ram-images.py BUILD_JSON [--reference UBUNTU_RAM_IMG] [--avbtool AVBTOOL --pubkey KEY.avbpubkey] [IMG ...]
+  verify-ram-images.py BUILD_JSON [--reference UBUNTU_RAM_IMG] [--root-record ROOT_JSON]
+                       [--avbtool AVBTOOL --pubkey KEY.avbpubkey] [IMG ...]
 
 Per image: the v2 header equals the Ubuntu RAM set's (v1.1.0 boot-ram-maintenance.img) in every field but the sizes,
 command line and id; the id is recomputed; the kernel field is BootShim (ARM64 Linux Image header) + the exact FD + the
@@ -18,12 +19,15 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
 import re
 import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from uuid import UUID
+from xml.parsers.expat import ExpatError
 
 HEADER = struct.Struct('<8s10I16s512s32s1024sIQII Q')   # boot_img_hdr_v2
 FIELDS = ('magic', 'kernel_size', 'kernel_addr', 'ramdisk_size', 'ramdisk_addr', 'second_size', 'second_addr', 'tags_addr',
@@ -222,7 +226,14 @@ def check_store(settings, store, warm, has_guard):
             print('  WARN  this seed differs from the recorded installed seed. A flattened store can still be resumed and written.')
 
 
-def check_entries(config, macos, adt, ramdisk, info, kc_name):
+def boot_args_module():
+    spec = importlib.util.spec_from_file_location('piano_boot_args', ROOT / 'tooling/adt/boot_args.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_entries(config, macos, adt, ramdisk, info, kc_name, windowed_root=False):
     spec = importlib.util.spec_from_file_location('persist_common', ROOT / 'tooling/persist/common.py')
     common = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(common)
@@ -233,9 +244,7 @@ def check_entries(config, macos, adt, ramdisk, info, kc_name):
     check(bool(xnu) == macos, 'XNU boot entries match the presence of a macOS payload')
     if not xnu or adt is None:
         return
-    spec = importlib.util.spec_from_file_location('piano_boot_args', ROOT / 'tooling/adt/boot_args.py')
-    ba = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ba)
+    ba = boot_args_module()
     store = obj(info['data_store'], 'data_store') if 'data_store' in info else None
     registry = obj(json.loads(WARM_SEEDS.read_text()), 'warm seed registry') if WARM_SEEDS.is_file() else {}
     warm = info['seed_sha256'] in registry
@@ -259,6 +268,8 @@ def check_entries(config, macos, adt, ramdisk, info, kc_name):
         # the root's IOMedia until the reset and launchd never runs (pad1 2026-12-08: every RAM image of that day).
         pool = pool_only_words(merged)
         if pool:
+            if windowed_root:
+                check(False, 'a windowed root record is attached to a pool-only entry')
             check(pool == [POOL_ONLY + '=1'] and settings.get('data-persist') == '2',
                   f'pool-only boots only with one {POOL_ONLY}=1 and one data-persist=2 (this entry: {" ".join(pool)}, data-persist='
                   f'{settings.get("data-persist", "absent")}; NativeUfs.cpp:4427 refuses the line and NativeRamBlock.cpp:499 the disk: '
@@ -269,6 +280,37 @@ def check_entries(config, macos, adt, ramdisk, info, kc_name):
         if 'native-ufs-root-part=linux_data' in merged.split():
             print('  warn  native-ufs-root-part=linux_data: this image would read its root windows over the Data store '
                   '(docs/k273-line.md §4)')
+
+
+def root_uuids(record):
+    keys = ('os_volume_uuid', 'systemos_volume_uuid')
+    if not all(isinstance(record.get(key), str) for key in keys):
+        raise ValueError('root record needs os_volume_uuid and systemos_volume_uuid')
+    lower, upper = (UUID(record[key]) for key in keys)
+    if lower == upper or not lower.int or not upper.int:
+        raise ValueError('root record needs distinct, nonzero volume UUIDs')
+    return lower, upper
+
+
+def adt_root_uuids(data):
+    ba = boot_args_module()
+    try:
+        props = ba.chosen(ba.load(data))[0]
+    except SystemExit as exc:
+        raise ValueError(str(exc)) from None
+    values = {}
+    for name, word, value, _ in props:
+        if name in ('root-matching', 'owner-systemos-uuid'):
+            if name in values or word & 0x80000000:
+                raise ValueError(f'invalid /chosen {name} property')
+            values[name] = value.rstrip(b'\0')
+    try:
+        match = plistlib.loads(b'<plist>' + values['root-matching'] + b'</plist>')
+        if match['IOProviderClass'] != 'IOMedia':
+            raise ValueError
+        return UUID(match['IOPropertyMatch']['UUID']), UUID(values['owner-systemos-uuid'].decode('ascii'))
+    except (KeyError, TypeError, AttributeError, ValueError, plistlib.InvalidFileException, ExpatError):
+        raise ValueError('invalid /chosen root-matching or owner-systemos-uuid') from None
 
 
 def verify(a):
@@ -292,6 +334,7 @@ def verify(a):
     print(f'boot DTB sha256 {dtb_hash}')
     if 'dtb_sha256' in build:
         check(dtb_hash == required_hash(build, 'dtb_sha256'), 'boot DTB is the one the build used')
+    expected_root = root_uuids(obj(json.loads(a.root_record.read_text()), 'root record')) if a.root_record else None
     images = a.images or [root / filename(name) for name in records]
     for path in images:
         with path.open('rb') as stream:
@@ -306,7 +349,7 @@ def verify(a):
         name = path.name.removesuffix('-signed.img') + '.img' if path.name.endswith('-signed.img') else path.name
         info = obj(records.get(name), f'image record for {name}')
         payload_hash = required_hash(info, 'payload_sha256')
-        verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash)
+        verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash, expected_root)
 
 
 def main(argv=None):
@@ -316,6 +359,7 @@ def main(argv=None):
     p.add_argument('--reference', type=Path, default=Path(__file__).resolve().parents[2] / 'out/inputs/ubuntu-boot-ram-maintenance.img')
     p.add_argument('--fd', type=Path)
     p.add_argument('--dtb', type=Path)
+    p.add_argument('--root-record', type=Path, help='root.json for the exact windowed OS and SystemOS volume UUIDs')
     p.add_argument('--avbtool', type=Path)
     p.add_argument('--pubkey', type=Path)
     a = p.parse_intermixed_args(argv)
@@ -328,7 +372,7 @@ def main(argv=None):
     return 1 if failures else 0
 
 
-def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash):
+def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash, expected_root):
     digest = hashlib.sha256(data).hexdigest()
     print(f'\n== {path.name}  {len(data)} bytes  sha256 {digest}')
     h = header(data)
@@ -387,7 +431,11 @@ def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash):
                 check(False, 'extra-RAM placeholder is missing')
             check(ROOT_27_0_1 not in raw_adt.upper(), 'the ADT does not name the retired 27.0.1 root (configs/k27-adt.toml)')
             pool_cfg = files.get('EFI/UniXNU/unixnu.toml', (0, None, None))[2] or ''
-            if 'native-ufs-pool-only=1' in pool_cfg:
+            if expected_root is not None:
+                lower, upper = adt_root_uuids(raw_adt)
+                print(f'        windowed root: OS {lower}, SystemOS {upper}')
+                check((lower, upper) == expected_root, 'the ADT volume UUIDs match the selected root record')
+            elif 'native-ufs-pool-only=1' in pool_cfg:
                 # pool-only (the 128 GiB pool's PianoOS lower and SystemOS upper): the image's ADT names the pool's volumes, which
                 # configs/k273-adt.toml (the old windowed 27.3 root) does not know
                 uuid = rb'[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}'
@@ -402,7 +450,7 @@ def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash):
     check(bool(config), 'EFI/UniXNU/unixnu.toml present and nonempty')
     if config:
         print('  unixnu.toml:\n' + '\n'.join('    | ' + line for line in config.splitlines()))
-        check_entries(config, macos, raw_adt, ramdisk, info, kc_name)
+        check_entries(config, macos, raw_adt, ramdisk, info, kc_name, windowed_root=expected_root is not None)
     rest = data[end:]
     if rest.strip(b'\0'):
         if a.avbtool and a.pubkey:

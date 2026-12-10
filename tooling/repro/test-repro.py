@@ -430,6 +430,36 @@ class Scripts(unittest.TestCase):
         self.assertEqual(systemos[-1], '7168')
         self.assertTrue(any(cmd[-2:] == ['--compare', str(pins_path)] for cmd in commands))
 
+    def test_image_wrapper_defaults_to_the_selected_builds_root_partition(self):
+        wrapper = D / 'tooling/k273/build-k273-image.sh'
+        with tempfile.TemporaryDirectory() as t:
+            fixture = Path(t)
+            image = fixture / 'tooling/k273/build-k273-image.sh'
+            image.parent.mkdir(parents=True)
+            image.write_bytes(wrapper.read_bytes())
+            native = fixture / 'tooling/k27/build-native-image.sh'
+            native.parent.mkdir()
+            native.write_text('printf "%s\\n" "$PIANO_EXTRA_ARGS"\n')
+            kernel = fixture / 'kernel'
+            kernel.touch()
+            root = fixture / 'inputs/root'
+            root.mkdir(parents=True)
+            for name in ('scratch-data.img', 'kernel.macho.trustcache'):
+                (root / name).touch()
+            pins_path = fixture / 'pins.json'
+            env = dict(os.environ, K273_KERNEL=str(kernel), K273_KC=str(kernel), K273_INPUTS=str(root.parent),
+                       K273_ROOT='k273', PIANO_KC_ONLY='0', PIANO_EXTRA_ARGS='', K273_ROOT_PART='')
+            for name, expected in [('pins.json', 'linux_data'), ('pins-26c60.json', 'linux_rootfs')]:
+                with self.subTest(pins=name):
+                    pins_path.write_bytes((R / name).read_bytes())
+                    pins = json.loads(pins_path.read_text())
+                    (root / 'root.json').write_text(json.dumps(
+                        {'os_build': pins['ipsw']['build'], 'os_volume_uuid': pins['root']['os_window']['volume_uuid'],
+                         'systemos_volume_uuid': str(uuid.uuid4())}))
+                    got = subprocess.run(['bash', str(image)], env=dict(env, K273_PINS=str(pins_path)),
+                                         capture_output=True, text=True, check=True, timeout=30)
+                    self.assertEqual(got.stdout.strip(), f'native-ufs-root-part={expected}')
+
     def test_fetch_pins_refuses_conflicting_modes(self):
         for option in ('--verify', '--outdated'):
             got = subprocess.run([sys.executable, str(D / 'scripts/fetch-pins.py'), '--dry-run', option],
