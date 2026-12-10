@@ -29,7 +29,7 @@ cxx=(xcrun clang++ -target arm64e-apple-macos14.0 -std=c++17 -fobjc-arc -O2 -Wal
     "$here/stitch-dag-host.mm" -o "$out/stitch-dag-host"
 bridge_environment=(env -u MTL_DEBUG_LAYER -u NATIVE_METAL_INPROC_COMPILER -u NATIVE_METAL_COMPILER_SERVICE
     DYLD_INSERT_LIBRARIES="$out/libstitch-compiler-trace.dylib:$hostsim" HOSTSIM_GPU=a830 HOSTSIM_PAGE_SIZE=4096 HOSTSIM_VA=16
-    NATIVE_METAL_NO_SHADER_CACHE=1 TU_DARWIN_SERVICE=AGXAccelerator)
+    NATIVE_METAL_NO_SHADER_CACHE=1 TU_DARWIN_SERVICE="${TU_DARWIN_SERVICE:-AGXAccelerator}")
 bridge_args=("$out/stitch-dag-host" "$nam" "$turnip" "$out/cache" "$out/stitch-inputs.metallib" "$out")
 "${bridge_environment[@]}" "${bridge_args[@]}" 2>&1 | tee "$out/bridge.log"
 "${bridge_environment[@]}" "${bridge_args[@]}" mps 2>&1 | tee "$out/mps.log"

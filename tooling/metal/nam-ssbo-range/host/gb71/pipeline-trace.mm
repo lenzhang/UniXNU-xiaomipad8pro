@@ -8,41 +8,49 @@
 - (dispatch_data_t)bitcodeData;
 @end
 
+static NSData *air(id<MTLFunction> function) {
+    id object = function;
+    if (![object respondsToSelector:@selector(bitcodeData)]) return nil;
+    dispatch_data_t bits = [object bitcodeData];
+    if (!bits) return nil;
+    const void *bytes = nullptr;
+    size_t size = 0;
+    dispatch_data_t mapped = dispatch_data_create_map(bits, &bytes, &size);
+    return mapped && size ? [NSData dataWithBytes:bytes length:size] : nil;
+}
+
 static void record(id<MTLFunction> function, bool icb, bool created, NSError *error,
                    MTLLinkedFunctions *linked = nil) {
     static std::mutex lock;
-    static NSMutableSet<NSString *> *seen = [NSMutableSet new];
+    static NSMutableSet<NSArray *> *seen = [NSMutableSet new];
     static unsigned serial = 0;
     NSString *name = function.name ?: @"<no function>";
-    NSArray *publicNames = [linked.functions valueForKey:@"name"] ?: @[];
-    NSArray *privateNames = [linked.privateFunctions valueForKey:@"name"] ?: @[];
-    NSString *key = [NSString stringWithFormat:@"%@/%d/%d/%@/%@", name, icb, created,
-                     publicNames, privateNames];
+    const char *output = getenv("GB71_AIR_OUT");
+    NSArray *groups = @[(function ? @[function] : @[]), linked.functions ?: @[], linked.privateFunctions ?: @[]];
+    NSMutableArray *modules = [NSMutableArray new];
+    for (NSUInteger group = 0; group < groups.count; ++group) {
+        for (id<MTLFunction> entry in groups[group]) {
+            NSData *bits = output ? air(entry) : nil;
+            [modules addObject:@[@(group), entry.name, bits ?: NSNull.null]];
+        }
+    }
+    NSArray *key = @[name, @(icb), @(created), modules];
     std::lock_guard guard(lock);
     if ([seen containsObject:key]) return;
     [seen addObject:key];
     fprintf(stderr, "PIPELINE\t%s\t%d\t%s\t%s\n", name.UTF8String, icb,
             created ? "OK" : "REFUSED", error ? error.localizedDescription.UTF8String : "");
-    const char *output = getenv("GB71_AIR_OUT");
-    NSArray *groups = @[(function ? @[function] : @[]), linked.functions ?: @[], linked.privateFunctions ?: @[]];
-    for (NSUInteger group = 0; group < groups.count; ++group) {
-        for (id<MTLFunction> entry in groups[group]) {
-            id object = entry;
-            if (![object respondsToSelector:@selector(bitcodeData)]) continue;
-            id bits = [object bitcodeData];
-            if (!bits) continue;
-            const void *bytes = nullptr;
-            size_t size = 0;
-            dispatch_data_t mapped = dispatch_data_create_map(bits, &bytes, &size);
-            if (!mapped || !size) continue;
-            NSString *file = [NSString stringWithFormat:@"%05u-%@.air", serial++,
-                              [entry.name lastPathComponent]];
-            NSString *path = [@(output) stringByAppendingPathComponent:file];
-            if ([[NSData dataWithBytes:bytes length:size] writeToFile:path atomically:YES])
-                fprintf(stderr, "AIR\t%s\t%lu\t%s\n", name.UTF8String, group, file.UTF8String);
-            else
-                fprintf(stderr, "CAPTURE ERROR %s\n", path.UTF8String);
-        }
+    for (NSArray *module in modules) {
+        NSNumber *group = module[0];
+        NSString *entryName = module[1];
+        if (module[2] == NSNull.null) continue;
+        NSData *bits = module[2];
+        NSString *file = [NSString stringWithFormat:@"%05u-%@.air", serial++, entryName.lastPathComponent];
+        NSString *path = [@(output) stringByAppendingPathComponent:file];
+        if ([bits writeToFile:path atomically:YES])
+            fprintf(stderr, "AIR\t%s\t%lu\t%s\n", name.UTF8String, group.unsignedIntegerValue, file.UTF8String);
+        else
+            fprintf(stderr, "CAPTURE ERROR %s\n", path.UTF8String);
     }
 }
 
