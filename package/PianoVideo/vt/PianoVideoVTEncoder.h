@@ -92,15 +92,19 @@ struct EncoderSession {
   bool allocateBuffers() {
     // The full geometry closes at reserve time: the rate control picks the stage
     // and the BIN size, and the 10-bit lane (Main10 + P010) doubles the raw stride.
-    if (!geometry.configure(width, height, settings.codec, settings.rc, settings.tenBit)) return false;
+    enc::Geometry next;
+    if (!next.configure(width, height, settings.codec, settings.rc, settings.tenBit)) return false;
+    if (geometry.rawBytes && (geometry.rawBytes != next.rawBytes || geometry.bitstreamBytes != next.bitstreamBytes))
+      freeBuffers();
+    geometry = next;
     if (!raw) raw = static_cast<uint8_t *>(IOMalloc(geometry.rawBytes));
     if (!annexB) annexB = static_cast<uint8_t *>(IOMalloc(geometry.bitstreamBytes));
     if (!sampleData) sampleData = static_cast<uint8_t *>(IOMalloc(sampleCapacity()));
     if (!fragmentData) fragmentData = static_cast<uint8_t *>(IOMalloc(MessageLimit));
     if (!surfaceResult) surfaceResult = static_cast<uint8_t *>(IOMalloc(SurfaceBytes));
     if (!samplePlist) samplePlist = new Plist();
-    if (isHevc() && !hevc) {
-      hevc = new enc::HevcFraming();
+    if (isHevc()) {
+      if (!hevc) hevc = new enc::HevcFraming();
       if (hevc) {
         hevc->expect(settings.profile, settings.level, settings.fps, geometry);
         if (settings.transfer) hevc->expectColor(settings.transfer, settings.primaries, settings.matrixCoeff);
@@ -186,33 +190,35 @@ struct EncoderSession {
     return copied && bytes == sizeof seed;
   }
 
-  int reserveHardware() {
-    // Reserve before allocating streaming buffers or touching core state.
-    const int reserve = reserveEncoderLease(settings.codec, &sid);
-    if (reserve) return reserve == -16 ? Busy : Malfunction;
-    return allocateBuffers() ? 0 : Allocation;
+  // Called with the session lock dropped. A canceled prepare stops waiting before it can retire another decoder.
+  int startHardware(uint64_t deadline) {
+    const auto wanted = [&] {
+      IOLockLock(lock);
+      const bool active = !abandon && !invalid && nowMs() < deadline;
+      IOLockUnlock(lock);
+      return active;
+    };
+    if (!wanted()) return Busy;
+    const int rc = startEncoderHardware(settings, geometry.width, geometry.height, sid, wanted);
+    if (rc == native::AdmissionCapacity) return Busy;
+    if (rc == kErrNoMemory) return Allocation;
+    return rc ? Malfunction : 0;
   }
   void closeHardware() {
     if (!sid) return;
     IOLockUnlock(lock);
-    const int rc = piano_video_native_encoder_close(sid);
-    releaseEncoderLease();   // the aerials' lease-pending dsta stops waiting behind the encoder
+    const int rc = closeEncoderLease(sid);
     IOLockLock(lock);
     sid = 0;
     prepared = draining = false;
     if (rc) fault = Malfunction;
   }
   int prepare() {
+    const uint64_t deadline = nowMs() + ControlMs;
     IOLockUnlock(lock);
-    int rc = reserveHardware();
+    const int rc = allocateBuffers() ? startHardware(deadline) : Allocation;
     IOLockLock(lock);
-    if (!rc && !invalid && !abandon) {
-      IOLockUnlock(lock);
-      const int started = piano_video_native_encoder_prepare(sid, &settings, geometry.width, geometry.height);
-      IOLockLock(lock);
-      if (started) rc = Malfunction;
-    }
-    if ((rc || invalid || abandon) && sid) closeHardware();
+    if (invalid || abandon) closeHardware();
     if (rc == Malfunction) fault = rc;
     prepared = !rc && !invalid && !abandon;
     return invalid || abandon ? InvalidSession : rc;
@@ -227,21 +233,15 @@ struct EncoderSession {
     }
     if (!rc && (!slot || nowMs() >= input.deadline)) rc = Busy;
     if (!rc && !prepared) {
-      // Validate and acquire input before an implicit HFI startup. The
-      // reservation is exclusive even while establishing the copy.
+      // Validate and copy the first surface before starting a session or asking an aerials worker to retire.
       IOLockUnlock(lock);
-      rc = reserveHardware();
-      if (!rc && !(input.copied = copySource(input.surface))) rc = Parameter;
+      if (!allocateBuffers()) rc = Allocation;
+      else if (!(input.copied = copySource(input.surface))) rc = Parameter;
+      else rc = startHardware(input.deadline);
       IOLockLock(lock);
-      if (!rc && nowMs() >= input.deadline) rc = Busy;
-      if (!rc && !abandon && !invalid) {
-        IOLockUnlock(lock);
-        const int started = piano_video_native_encoder_prepare(sid, &settings, geometry.width, geometry.height);
-        IOLockLock(lock);
-        if (started) fault = rc = Malfunction;
-        else prepared = true;
-      }
-      if (!prepared && sid) closeHardware();
+      if (rc == Malfunction) fault = rc;
+      if (invalid || abandon) closeHardware();
+      prepared = !rc && !invalid && !abandon;
     } else if (!rc && !input.copied) {
       IOLockUnlock(lock);
       input.copied = copySource(input.surface);

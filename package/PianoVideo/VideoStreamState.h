@@ -156,13 +156,13 @@ struct Owner {
     if(!s)return -22;
     uint32_t &counter=idSerial?*idSerial:serial;
     if(phase!=Idle||counter==0xffff)return -16;
-    *s=id=0x56360000u|++counter;serial=counter;phase=Reserved;return 0;
+    *s=id=0x56360000u|++counter;serial=counter;__atomic_store_n(&phase,Reserved,__ATOMIC_RELEASE);return 0;
   }
-  bool start(uint32_t s) {if(!owns(s)||phase!=Reserved)return false;phase=Running;return true;}
-  int closing(uint32_t s,bool loans) {if(!owns(s))return -22;if(loans)return -16;phase=Closing;return 0;}
+  bool start(uint32_t s) {if(!owns(s)||phase!=Reserved)return false;__atomic_store_n(&phase,Running,__ATOMIC_RELEASE);return true;}
+  int closing(uint32_t s,bool loans) {if(!owns(s))return -22;if(loans)return -16;__atomic_store_n(&phase,Closing,__ATOMIC_RELEASE);return 0;}
   // DMA release proves memory safety, not a healthy device. A failed session
   // must never bootstrap a new physical core in this boot.
-  void closed(bool held,int error=0) {if(phase!=Closing)return;phase=(held||error)?Poisoned:Idle;id=0;}
+  void closed(bool held,int error=0) {if(phase!=Closing)return;id=0;__atomic_store_n(&phase,(held||error)?Poisoned:Idle,__ATOMIC_RELEASE);}
 };
 // The firmware shares 16 instances between decode and encode. One serial issues fresh ids for both.
 // The caller serializes the slot transitions. A poisoned slot disables new sessions for the boot.
@@ -177,7 +177,7 @@ template <class SessionOwner> struct NativeSlots {
   unsigned limit = kNativeSessionLimit;
   unsigned live() const { unsigned n=0;for(const auto &s:lease)n+=s.phase!=Owner::Idle;return n; }
   bool quarantined() const {
-    for(const auto &s:lease)if(s.phase==Owner::Poisoned)return true;
+    for(const auto &s:lease)if(__atomic_load_n(&s.phase,__ATOMIC_ACQUIRE)==Owner::Poisoned)return true;
     return false;
   }
   unsigned sessionLimit() const { return quarantined()?0:limit; }
@@ -189,12 +189,11 @@ template <class SessionOwner> struct NativeSlots {
   // -16 means every available slot is occupied. Exhausting the boot's id serial does not free up on a close.
   int acquire(uint32_t *sid, unsigned *phase, Kind type = Kind::Decode) {
     *phase=0;
-    if(quarantined()||serial==0xffff)return -45;
+    if(quarantined())return -45;
     if(!sid)return -22;
-    if(live()>=limit){
-      for(const auto &s:lease)if(s.phase!=Owner::Idle){*phase=unsigned(s.phase);break;}
-      return -16;
-    }
+    if(serial==0xffff)return -16;
+    for(const auto &s:lease)if(s.phase!=Owner::Idle){*phase=unsigned(s.phase);break;}
+    if(live()>=limit)return -16;
     for(unsigned i=0;i<kMaxNativeSessions;++i)if(lease[i].phase==Owner::Idle){
       const int rc=lease[i].acquire(sid,&serial);
       if(!rc)kind[i]=type;

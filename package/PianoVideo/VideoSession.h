@@ -64,19 +64,38 @@ namespace session
 static_assert(vtcontract::kMaxAuBytesWide <= kInputBytes, "wide AU cap must fit a Bitstream slot");
 constexpr uint32_t Open = 0x01000003, Close = 0x01000004, Start = 0x01000005, Stop = 0x01000006, Drain = 0x01000007, Resume = 0x01000008,
                    Buffers = 0x01000009, Subscribe = 0x0100000b, Settings = 0x0100000c;
+template <class Core>
+int latchedCoreFault(const Core &core)
+{
+  if constexpr (requires { core.coreFault; }) return core.coreFault;
+  return 0;
+}
 // Transactions also run against single-bank peers in host tests. The resident
 // core owns the two context routes and the attribution of faults to their IOVAs.
 template <class Core>
 int pollFault(Core &core, uint32_t sid)
 {
-  if constexpr (requires { core.coreFault; })
-    if (core.coreFault) return core.coreFault;
+  if (const int rc = latchedCoreFault(core)) return rc;
   if constexpr (requires { core.checkFault(false, sid); }) {
     return core.checkFault(false, sid);
   } else {
     core.rep.fsr |= core.ops.rd(kSmmu + core.plan.cb() + vsmmu::kFsr) & vsmmu::kFsrFaults;
     return core.rep.fsr ? kErrFault : kOk;
   }
+}
+// Stale messages have no codec owner. Only their boundaries are needed to scan for a system error.
+inline bool responseFramed(const uint32_t *b, uint32_t bytes)
+{
+  if (!b || bytes < 64 || bytes > kHfiCorePacketBytes || (bytes & 3) || b[0] != bytes || !b[7] || b[7] > (bytes - 32) / 32)
+    return false;
+  uint32_t at = 32;
+  for (unsigned i = 0; i < b[7]; ++i) {
+    if (bytes - at < 32) return false;
+    const uint32_t length = b[at / 4];
+    if (length < 32 || (length & 3) || length > bytes - at) return false;
+    at += length;
+  }
+  return at == bytes;
 }
 template <class Core>
 int systemResponseError(Core &core)
@@ -384,7 +403,7 @@ public:
   void *observerContext = nullptr;
   // A shared-core dispatcher (ResponseDispatcher, below) may hand this session a packet another worker read, and lets a
   // worker that read another session's packet consume it there without treating its session id as a protocol error.
-  bool (*routeResponse)(void *, Owner &, const uint32_t *, uint32_t) = nullptr;
+  int (*routeResponse)(void *, Owner &, const uint32_t *, uint32_t) = nullptr;
   void *routeContext = nullptr;
   // An error a SIBLING's pump routed into this session (ResponseDispatcher::route sets it when the routed packet
   // records r.error here): only such an error ends a non-cleanup wait early. An error this session recorded itself —
@@ -618,7 +637,7 @@ public:
     }
     return rc;
   }
-  static bool validate(const uint32_t *b, uint32_t bytes)
+  bool validate(const uint32_t *b, uint32_t bytes)
   {
     if (!b || bytes < 64 || bytes > kHfiCorePacketBytes || (bytes & 3) || b[0] != bytes || !b[7] || b[7] > (bytes - 32) / 32)
       return false;
@@ -1126,6 +1145,7 @@ public:
   }
   int pump()
   {
+    if (const int fault = latchedCoreFault(o)) return fault;
     int rc = 0;
     for (unsigned n = 0; n < 64; ++n) {
       uint32_t bytes = 0;
@@ -1145,12 +1165,13 @@ public:
       const bool foreign = routeResponse && o.rx[1] && (o.rx[1] != sessionId || r.closed);
       const bool traced = streaming && history && tracePacketHistory() && !foreign;
       if(traced) history->messages.add(o.rx,bytes,o.hw.nowUs());
-      const int got = foreign && routeResponse(routeContext, o, o.rx, bytes) ? 0 : receive(o.rx, bytes);
+      const int routed = foreign ? routeResponse(routeContext, o, o.rx, bytes) : 1;
+      const int got = routed == 1 ? receive(o.rx, bytes) : routed;
       if (got) {
         if(!packetTrace) o.packetTrace("RX",seq,o.rx,bytes);
         if(streaming && history && !traced && !foreign) history->messages.add(o.rx,bytes,o.hw.nowUs());
         rc = got;
-        if (failClosedCleanup) return rc;
+        if (rc == kErrSysError || failClosedCleanup) return rc;
       }
     }
     o.drainDebug();
@@ -1496,6 +1517,7 @@ public:
   }
   int shutdown(bool failClosed = false)
   {
+    if (const int fault = latchedCoreFault(o)) return r.close = fault;
     cleanup = true;
     failClosedCleanup = failClosed;
     auto abortCleanup = [this](int error) {
@@ -1587,25 +1609,25 @@ template <class Owner> class ResponseDispatcher {
     const bool *closed = nullptr;
     int (*receive)(void *, const uint32_t *, uint32_t) = nullptr;
   } slots[stream::kMaxNativeSessions] = {};
-  static bool route(void *context, Owner &core, const uint32_t *b, uint32_t bytes) {
+  static int route(void *context, Owner &core, const uint32_t *b, uint32_t bytes) {
     auto &d = *static_cast<ResponseDispatcher *>(context);
-    if (!b || bytes < 8 || !b[1]) return false;
+    if (!b || bytes < 8 || !b[1]) return 1;
     for (const auto &slot : d.slots) {
       if (!slot.tx || *slot.id != b[1] || *slot.closed) continue;
       const int rc = slot.receive(slot.tx, b, bytes);
       if (d.wake) d.wake(d.wakeContext);
-      return rc != kErrSysError;
+      return rc == kErrSysError ? rc : 0;
     }
     // A malformed packet or a system failure for an unknown or closed id still belongs to the reader.
-    if (!SelfTest<Owner>::validate(b, bytes)) return false;
+    if (!responseFramed(b, bytes)) return 1;
     for (unsigned at = 32; at < bytes; at += b[at / 4]) {
       const uint32_t *p = b + at / 4;
-      if ((p[2] & kHfiFwSystemError) || (p[1] > 0x05000000 && p[1] < 0x05ffffff)) return false;
+      if ((p[2] & kHfiFwSystemError) || (p[1] > 0x05000000 && p[1] < 0x05ffffff)) return 1;
     }
     const auto stale = __atomic_add_fetch(&d.stale, 1u, __ATOMIC_RELAXED);
     core.hw.note("V6 HFI stale response session %08x header %u dropped closed-or-detached 1 stale %llu",
                  b[1], b[2], (unsigned long long)stale);
-    return true;
+    return 0;
   }
 public:
   uint64_t stale = 0;

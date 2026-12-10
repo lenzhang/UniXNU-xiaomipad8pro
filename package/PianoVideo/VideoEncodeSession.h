@@ -61,7 +61,7 @@ public:
   bool streaming = false;
   uint32_t commandAck = 0, ackPort = 0;
   uint64_t outputOrder = 0;
-  bool (*routeResponse)(void *, Owner &, const uint32_t *, uint32_t) = nullptr;
+  int (*routeResponse)(void *, Owner &, const uint32_t *, uint32_t) = nullptr;
   void *routeContext = nullptr;
   StreamOutput outputs[kBitstreams];
   // The arena behind this session's layout: the encoder session's own (SessionArena), or its owner's `dma.arena` (host peers).
@@ -313,7 +313,9 @@ public:
       if (read) { rc = fail(kErrHfi); break; }
       o.packetTrace("RX", ++o.rxEvents, o.rx, bytes);
       const bool foreign = routeResponse && o.rx[1] && (o.rx[1] != sessionId || r.closed);
-      if (const int got = foreign && routeResponse(routeContext, o, o.rx, bytes) ? 0 : receive(o.rx, bytes)) rc = got;
+      const int routed = foreign ? routeResponse(routeContext, o, o.rx, bytes) : 1;
+      if (const int got = routed == 1 ? receive(o.rx, bytes) : routed) rc = got;
+      if (rc == kErrSysError) deviceError = rc;
       if (deviceError) return deviceError;
     }
     o.drainDebug();

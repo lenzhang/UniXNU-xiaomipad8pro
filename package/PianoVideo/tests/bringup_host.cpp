@@ -1758,10 +1758,11 @@ static void testNativeQuarantine()
     x.mem.arena.mixed = kind == 2;
     CHECK(x.go()==kOk && x.b->dmaHeld && x.b->pst.on && x.m->fw.authed);
     session::Buffer *arp = nullptr;
+    enc::Geometry geometry;
     if (kind == 0) {
       CHECK(x.b->retireArena(x.mem) == kOk);
-      x.b->encoder = true;
-      CHECK(x.b->encGeometry.configure(640, 480) && x.b->prepareResidentSession(x.mem) == kOk);
+      x.mem.encoding = &geometry;
+      CHECK(geometry.configure(640, 480) && x.b->prepareResidentSession(x.mem) == kOk);
       arp = x.mem.layout.find(enc::BufArp, 0);
       CHECK(arp);
       if (arp) arp->queued = true;   // emulate an E1 CLOSE timeout with ARP outstanding

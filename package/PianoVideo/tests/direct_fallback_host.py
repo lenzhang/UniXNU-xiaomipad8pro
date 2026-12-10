@@ -89,6 +89,7 @@ Bringup<KernelHw> gBringup;
 struct NativeOp { NativeOp() {} ~NativeOp() {} };
 struct { template <class T> bool attach(unsigned, T &) { return true; } template <class T> void detach(T &) {} } gNativeDispatcher;
 namespace pianovideo {
+namespace enc { struct Geometry; }
 ''' + session_memory + '''
 namespace codec { struct Config {}; }
 namespace diagnostic { struct History {}; }

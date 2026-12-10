@@ -121,7 +121,8 @@ class SurfaceRoot : public IOService {
 struct NativeScript {
   std::mutex lock;
   std::condition_variable cv;
-  stream::Owner owner;
+  stream::NativeSlots<int> slots;
+  stream::Owner &legacySlot() { return slots.lease[0]; }
   const char *args = "";
   std::atomic<unsigned> reserves{0}, prepares{0}, submits{0}, polls{0}, drains{0}, resumes{0}, closes{0};
   std::atomic<bool> deferOutput{false}, malformed{false}, outputMain10{false};
@@ -134,10 +135,11 @@ struct NativeScript {
   struct Submission { uint64_t timestamp; bool forceKeyFrame; };
   std::deque<Submission> inputs;
 
-  void check(uint32_t sid) { assert(owner.owns(sid)); }
-  void release(uint32_t sid, bool failed = false) {
-    assert(!owner.closing(sid, false));
-    owner.closed(failed, failed ? kErrHfi : 0);
+  void check(uint32_t sid) { assert(slots.find(sid, stream::Kind::Encode) >= 0); }
+  void release(uint32_t sid, stream::Kind kind, bool failed = false) {
+    const int slot = slots.find(sid, kind);
+    assert(slot >= 0 && !slots.lease[slot].closing(sid, false));
+    slots.closed(slot, failed, failed ? kErrHfi : 0);
   }
 } iris;
 
@@ -184,10 +186,10 @@ bool piano_video_native_wide_hevc(){return false;}
 bool piano_video_native_wide_avc(){return false;}
 int piano_video_native_open(uint32_t *sid){
   std::lock_guard guard(iris.lock);
-  return iris.owner.acquire(sid);
+  unsigned phase = 0;
+  return iris.slots.acquire(sid, &phase);
 }
-// Video multi-session (d): the VT host asks the native layer's concurrent-session limit; this model has one lease.
-unsigned piano_video_native_session_limit(){return 1;}
+unsigned piano_video_native_session_limit(){return iris.slots.sessionLimit();}
 // The report tail (video-multi c): this model never refuses by load or IOVA and reads no stale packets, so the counters
 // are 0 and every slot reads Idle.
 unsigned long long piano_video_native_refused_load(){return 0;}
@@ -205,7 +207,7 @@ int piano_video_native_output_arm(uint32_t,uint64_t,IOMemoryDescriptor *,uint32_
 void piano_video_native_cancel(uint32_t){std::abort();}
 int piano_video_native_close(uint32_t sid, bool *dmaStopped){
   std::lock_guard guard(iris.lock);
-  iris.release(sid);
+  iris.release(sid, stream::Kind::Decode);
   if(dmaStopped)*dmaStopped=true;
   return 0;
 }
@@ -223,19 +225,21 @@ int piano_video_native_encoder_reserve(uint32_t codec, uint32_t *sid) {
   assert(piano_video_native_encoder_enabled());
   assert(codec == enc::CodecEncodeAvc || (codec == enc::CodecEncodeHevc && piano_video_native_encoder_hevc_enabled()));
   std::lock_guard guard(iris.lock);
-  const int rc = iris.owner.phase == stream::Owner::Poisoned ? -45 : iris.owner.acquire(sid);
+  unsigned phase = 0;
+  const int rc = iris.slots.acquire(sid, &phase, stream::Kind::Encode);
   if (!rc) {
     ++iris.reserves;
     iris.encoderCodec = codec;
   }
-  return rc;
+  return rc == -16 ? native::AdmissionCapacity : rc;
 }
 int piano_video_native_encoder_prepare(uint32_t sid,const enc::Settings *settings,uint32_t width,uint32_t height) {
   assert(width == geometry.width && height == geometry.height);
   std::lock_guard guard(iris.lock);
   assert(settings->codec == iris.encoderCodec);
   if (settings->codec == enc::CodecEncodeHevc) assert(enc::admitted(*settings));
-  assert(iris.owner.start(sid) && iris.inputs.empty() && !iris.paused);
+  const int slot = iris.slots.find(sid, stream::Kind::Encode);
+  assert(slot >= 0 && iris.slots.lease[slot].start(sid) && iris.inputs.empty() && !iris.paused);
   iris.outputCount = 0;
   iris.bitrate = settings->bitrate;
   iris.gop = settings->gop;
@@ -303,7 +307,7 @@ int piano_video_native_encoder_close(uint32_t sid) {
   iris.closing = true;
   iris.cv.notify_all();
   assert(iris.cv.wait_for(guard, std::chrono::seconds(3), []{return !iris.holdClose;}));
-  iris.release(sid, iris.failClose);
+  iris.release(sid, stream::Kind::Encode, iris.failClose);
   iris.closing = false;
   iris.paused = false;
   iris.inputs.clear();
@@ -794,7 +798,7 @@ void appProperties()
   assert(iris.gop == 1 && iris.bitrate == 2000000);
   intra.control(cc("einv"), 0);
   intra.waitWorker();
-  assert(iris.closes == closes + 2 && iris.owner.phase == stream::Owner::Idle);
+  assert(iris.closes == closes + 2 && iris.legacySlot().phase == stream::Owner::Idle);
   iris.closes = closes;
 }
 
@@ -907,7 +911,7 @@ void rateControlAndTenBit()
   }
   piano_video_enc_10bit = 0;
   iris.args = Enabled;
-  assert(iris.closes == closes + 2 && iris.owner.phase == stream::Owner::Idle);   // the two prepared (CBR/CQ) sessions
+  assert(iris.closes == closes + 2 && iris.legacySlot().phase == stream::Owner::Idle);   // the two prepared (CBR/CQ) sessions
   iris.closes = closes;
 }
 
@@ -945,13 +949,13 @@ void encodeAndFlush()
   assert(v.integer(v.top) == 3000000);
 
   uint32_t decode = 0;
-  assert(!piano_video_native_open(&decode) && iris.owner.start(decode));
-  const auto before = iris.owner;
+  assert(!piano_video_native_open(&decode) && iris.legacySlot().start(decode));
+  const auto before = iris.legacySlot();
   h.control(cc("epfr"), vtencode::Busy);
   assert(!h.send(h.frame(), SurfaceID));
   h.expect(cc("efrm"), vtencode::Busy);
-  assert(iris.owner.id == before.id && iris.owner.phase == before.phase && iris.owner.serial == before.serial);
-  assert(!iris.reserves && !iris.prepares && !iris.polls && !maps);
+  assert(iris.legacySlot().id == before.id && iris.legacySlot().phase == before.phase && iris.legacySlot().serial == before.serial);
+  assert(!iris.reserves && !iris.prepares && !iris.polls && maps == 1);
   assert(!piano_video_native_close(decode));
 
   h.control(cc("epfr"), 0);
@@ -998,12 +1002,12 @@ void encodeAndFlush()
   assert(!h.send(h.frame(), SurfaceID));
   h.expect(cc("efrm"), vtencode::Parameter);
   changedLayout = false;
-  assert(!iris.submits && !maps && locks == 1 && unlocks == locks && releases == leases);
+  assert(!iris.submits && maps == 1 && locks == 2 && unlocks == locks && releases == leases);
 
   iris.deferOutput = true;
   assert(!h.send(h.frame(), SurfaceID));
   h.expect(cc("efrm"), 0);
-  assert(iris.submits == 1 && maps == 1 && releases == leases);
+  assert(iris.submits == 1 && maps == 2 && releases == leases);
   h.flush({-1002, 30000, 1, 2}); // The earlier cutoff does not require a drain.
   h.expect(cc("ecfr"), 0);
   assert(!iris.drains);
@@ -1037,9 +1041,9 @@ void encodeAndFlush()
   h.empty();
   assert(!h.ack(dropped));
   h.expect(cc("einv"), 0);
-  assert(surfaceCloses == 1 && maps == 3);
+  assert(surfaceCloses == 1 && maps == 4);
   h.destroySession();
-  assert(iris.closes == 1 && iris.owner.phase == stream::Owner::Idle);
+  assert(iris.closes == 1 && iris.legacySlot().phase == stream::Owner::Idle);
 }
 
 void badOutputAndDeath()
@@ -1055,7 +1059,7 @@ void badOutputAndDeath()
     assert(bytes.empty() && !h.ack(id));
     h.control(cc("einv"), vtencode::Malfunction);
     h.destroySession();
-    assert(iris.owner.phase == stream::Owner::Idle && iris.closes == 2);
+    assert(iris.legacySlot().phase == stream::Owner::Idle && iris.closes == 2);
   }
   iris.malformed = false;
   {
@@ -1067,23 +1071,23 @@ void badOutputAndDeath()
     // and releases the IOSurface client without requiring a guest ACK.
     h.stalled();
     h.close();
-    assert(iris.owner.phase == stream::Owner::Idle && iris.closes == 3 && surfaceCloses == 3);
+    assert(iris.legacySlot().phase == stream::Owner::Idle && iris.closes == 3 && surfaceCloses == 3);
   }
   {
     Harness h;
     h.create();
     h.control(cc("epfr"), 0);
     droidvm_vthost_uuid_removed(h.client, WrongID.data());
-    assert(iris.owner.phase != stream::Owner::Idle);
+    assert(iris.legacySlot().phase != stream::Owner::Idle);
     droidvm_vthost_uuid_removed(h.client, SessionID.data());
     h.waitWorker();
-    assert(iris.owner.phase == stream::Owner::Idle && iris.closes == 4);
+    assert(iris.legacySlot().phase == stream::Owner::Idle && iris.closes == 4);
     h.control(cc("epfr"), vtencode::InvalidSession);
     h.create();
     h.control(cc("epfr"), 0);
     h.destroySession();
     h.waitWorker();
-    assert(iris.owner.phase == stream::Owner::Idle && iris.closes == 5);
+    assert(iris.legacySlot().phase == stream::Owner::Idle && iris.closes == 5);
   }
 }
 
@@ -1155,12 +1159,12 @@ void hevcEncode()
   h.expect(cc("eset"), vtencode::Parameter);
 
   uint32_t decoder = 0, unused = 0;
-  assert(!piano_video_native_open(&decoder) && iris.owner.start(decoder));
+  assert(!piano_video_native_open(&decoder) && iris.legacySlot().start(decoder));
   const auto reserves = iris.reserves.load(), prepares = iris.prepares.load(), mapsBefore = maps.load();
   h.control(cc("epfr"), vtencode::Busy);
   assert(!h.send(h.frame(), SurfaceID));
   h.expect(cc("efrm"), vtencode::Busy);
-  assert(iris.owner.owns(decoder) && iris.reserves == reserves && iris.prepares == prepares && maps == mapsBefore);
+  assert(iris.legacySlot().owns(decoder) && iris.reserves == reserves && iris.prepares == prepares && maps == mapsBefore + 1);
   assert(!piano_video_native_close(decoder));
   avc.control(cc("epfr"), 0);
   h.control(cc("epfr"), vtencode::Busy);
@@ -1190,7 +1194,7 @@ void hevcEncode()
   assert(!h.send(h.frame(), SurfaceID));
   h.expect(cc("efrm"), 0);
   h.close(); // joins while the output ACK is still outstanding
-  assert(iris.closes == closes + 1 && iris.owner.phase == stream::Owner::Idle);
+  assert(iris.closes == closes + 1 && iris.legacySlot().phase == stream::Owner::Idle);
   avc.control(cc("epfr"), 0);
   avc.destroySession();
   avc.waitWorker();
@@ -1202,7 +1206,7 @@ void hevcEncode()
   const auto preparesBefore = iris.prepares.load(), submitsBefore = iris.submits.load();
   assert(!bad.send(bad.frame(), SurfaceID));
   bad.expect(cc("efrm"), vtencode::Parameter);
-  assert(iris.prepares == preparesBefore && iris.submits == submitsBefore && iris.owner.phase == stream::Owner::Idle);
+  assert(iris.prepares == preparesBefore && iris.submits == submitsBefore && iris.legacySlot().phase == stream::Owner::Idle);
   sourceFormat = cc("420v");
   iris.outputMain10 = true;
   assert(!bad.send(bad.frame(), SurfaceID));
@@ -1211,7 +1215,7 @@ void hevcEncode()
   assert(bytes.empty() && !bad.ack(failedId));
   bad.control(cc("einv"), vtencode::Malfunction);
   bad.destroySession();
-  assert(iris.owner.phase == stream::Owner::Idle);
+  assert(iris.legacySlot().phase == stream::Owner::Idle);
   iris.outputMain10 = false;
 }
 
@@ -1371,7 +1375,7 @@ void frameAttachmentAtoms()
     }
     h.destroySession();
     h.waitWorker();
-    assert(iris.owner.phase == stream::Owner::Idle);
+    assert(iris.legacySlot().phase == stream::Owner::Idle);
   }
 }
 
@@ -1400,6 +1404,33 @@ void invalidateBeforeEmission()
     h.empty();
   }
   testClockMs = 0;
+}
+
+void concurrentDecodeAndEncode()
+{
+  iris.slots.limit = 2;
+  iris.args = HevcEnabled;
+  for (bool hevc : {false, true}) {
+    Harness h;
+    h.create(hevc);
+    uint32_t decoder = 0;
+    // Exercise both orders using the real VT worker and shared native reservations.
+    if (!hevc) assert(!piano_video_native_open(&decoder));
+    h.control(cc("epfr"), 0);
+    if (hevc) assert(!piano_video_native_open(&decoder));
+    const int slot = iris.slots.find(decoder);
+    assert(slot >= 0 && iris.slots.lease[slot].start(decoder));
+    assert(iris.slots.live() == 2);
+    assert(!h.send(h.frame(), SurfaceID));
+    h.expect(cc("efrm"), 0);
+    const auto [id, sample] = h.emission(0, true);
+    assert(!sample.empty() && !h.ack(id));
+    h.control(cc("einv"), 0);
+    assert(iris.slots.find(decoder) == slot && iris.slots.live() == 1);
+    assert(!piano_video_native_close(decoder));
+  }
+  iris.slots.limit = 1;
+  std::puts("VT encode/decode PASS: AVC starts beside a decoder, decoder starts beside HEVC, both encoders emit and close independently");
 }
 
 void abortAndQuarantine()
@@ -1431,7 +1462,7 @@ void abortAndQuarantine()
   retiring.waitWorker();
   retiring.empty();
   retiring.close();
-  assert(iris.owner.phase == stream::Owner::Idle);
+  assert(iris.legacySlot().phase == stream::Owner::Idle);
   iris.deferOutput = false;
 
   next.control(cc("epfr"), 0);
@@ -1442,18 +1473,19 @@ void abortAndQuarantine()
   next.control(cc("einv"), vtencode::Malfunction);
   next.destroySession();
   next.close();
-  assert(iris.owner.phase == stream::Owner::Poisoned);
+  assert(iris.legacySlot().phase == stream::Owner::Poisoned);
   uint32_t unused = 0;
-  assert(piano_video_native_open(&unused) == -16);
+  assert(piano_video_native_open(&unused) == -45);
   Harness blocked;
   blocked.create();
   blocked.control(cc("epfr"), vtencode::Malfunction);
-  assert(iris.owner.phase == stream::Owner::Poisoned && !iris.owner.id);
+  assert(iris.legacySlot().phase == stream::Owner::Poisoned && !iris.legacySlot().id);
 }
 } // namespace
 
 int main()
 {
+  iris.slots.limit = 1;
   auto *root = new SurfaceRoot;
   IOService::matchingService = root;
   IOMemoryDescriptor::readSource = [](uint64_t address, uint64_t bytes, task_t owner) {
@@ -1476,6 +1508,7 @@ int main()
   frameTokenEcho();
   frameAttachmentAtoms();
   invalidateBeforeEmission();
+  concurrentDecodeAndEncode();
   abortAndQuarantine();
   assert(unlocks == locks && releases == leases && !sourceLocked);
   IOService::matchingService = nullptr;

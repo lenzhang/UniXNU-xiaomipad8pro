@@ -13,6 +13,7 @@
 // rate counts as DEFAULT_FPS as Linux does. The kernel's entry points are built, not host-run.
 #include <stdio.h>   // snprintf: VideoBringup.h's includer declares it
 #include "../VideoBringup.h"
+#include "../VideoEncodeSession.h"
 #include "../VideoStreamState.h"
 #include "../VideoSession.h"
 #include "RamModel.h"
@@ -83,7 +84,7 @@ struct Ops {
 // profile 2, level 11, tier 1, firmware minimum N 6.
 struct SessionState {
   uint32_t sid = 0;
-  bool opened = false, input = false, raw = false, resumed = false, late = false;
+  bool opened = false, input = false, raw = false, resumed = false, late = false, encoding = false;
   unsigned inputCount = 0, dpbs = 0, releaseCount = 0, stops = 0, closes = 0;
   uint64_t token = kTimestamp;                 // the token of this session's most recent ETB: the FBD must own it
   uint32_t base = kArenaBase, bytes = 0;       // this session's placed IOVA range, bound after the core prepares it
@@ -111,6 +112,8 @@ struct DualPeer {
   struct { volatile uint8_t *arena = nullptr; bool mixedArena = false; } dma;
   struct { uint32_t fsr = 0; } rep;
   unsigned watchdogSamples = 0, watchdogSeen = 0, rxEvents = 0;
+  int coreFault = 0;
+  void quarantine(int rc) { coreFault = rc; }
   SessionState a, b;
   DualPeer(hfi::Mem coreMem, const vsmmu::Plan &corePlan) : mem(coreMem), plan(corePlan) {}
   SessionState *stateFor(uint32_t sid) { return sid == a.sid ? &a : sid == b.sid ? &b : nullptr; }
@@ -152,6 +155,34 @@ struct DualPeer {
   {
     if (SessionState *st = stateFor(sid)) postFbd(*st, st->token);
   }
+  void encodeCommand(SessionState &st, const uint32_t *p)
+  {
+    const uint32_t type = p[1], port = p[4];
+    if (type == Start || type == Stop || type == Close) {
+      if (type == Stop) ++st.stops;
+      if (type == Close) ++st.closes;
+      reply({packet(type, kHfiFwSuccess, port, 0)}, st.sid);
+      return;
+    }
+    if (type != Buffers) return;
+    std::vector<uint32_t> v(p + 8, p + 24);
+    CHECK(p[0] == 96 && v[2] >= st.base && uint64_t(v[2]) + v[5] <= uint64_t(st.base) + st.bytes);
+    if (v[0] == enc::BufBitstream) st.raws.push_back(v);
+    if (v[0] != enc::BufRaw) return;
+    const auto *source = st.arena + (v[2] - st.base);
+    CHECK(!st.raws.empty() && v[7] && source[0] == 0x70 && source[v[7] - 1] == 0x70);
+    ++st.inputCount;
+    auto out = st.raws.front();
+    st.raws.erase(st.raws.begin());
+    constexpr uint8_t AnnexB[] = {0, 0, 0, 1, 0x65, 0xab};
+    for (unsigned i = 0; i < sizeof AnnexB; ++i) st.arena[out[2] - st.base + i] = AnnexB[i];
+    out[7] = sizeof AnnexB;
+    out[8] = v[8];
+    out[9] = v[9];
+    reply({packet(Buffers, kHfiFwSuccess, enc::PortRaw, 5, v),
+           packet(enc::PropPictureType, 0, enc::PortBitstream, 1, {enc::PictureIdr}),
+           packet(Buffers, kHfiFwSuccess, enc::PortBitstream, 5, out)}, st.sid);
+  }
   void packetTrace(const char *, unsigned, const uint32_t *, unsigned) {}
   void drainDebug() {}
   int send(unsigned bytes, const char *)
@@ -167,10 +198,15 @@ struct DualPeer {
       SessionState *st = stateFor(p[8]);
       CHECK(st && !st->opened);
       st->opened = true;
+      if (st->encoding) reply({packet(Open, kHfiFwSuccess, 0, 0)}, st->sid);
       return 0;
     }
     SessionState *st = stateFor(data[1]);
     CHECK(st && st->opened);
+    if (st->encoding) {
+      encodeCommand(*st, p);
+      return 0;
+    }
     if (type == 0x01000005) {
       CHECK(flags == 3 && payload == 0);
       if (port == 1 && st->startRefusal) {   // REA-av1-start-refused: the command echo and the 0x00001009 sub-packet, both flagged
@@ -687,7 +723,7 @@ static void startRefusalTests()
     CHECK(txA.prepareInput() == 0);
     const int rcB = txB.prepareInput();
     const int pumpA = txA.pump();
-    CHECK(pumpA == 0 && txA.r.error == 0);   // the sibling is untouched either way
+    CHECK(pumpA == (flags == kHfiFwSystemError ? kErrSysError : 0) && txA.r.error == 0);
     if (flags == kHfiFwSystemError) {
       CHECK(rcB == kErrSysError && txB.r.error == kErrSysError && !txB.sessionRefusal() && txB.closeRejectedStage() == kErrArgument);
       continue;   // a core failure: the quarantine path of systemErrorTests
@@ -822,22 +858,23 @@ static void systemErrorTests()
   // The kernel's close pass on both: the ledger is cancelled, then the fail-closed cleanup.
   txA.ledger.cancel();
   txB.ledger.cancel();
-  CHECK(txA.shutdown(true) == 0);   // a healthy session still confirms its STOP/CLOSE chain beside the core error
-  CHECK(peer.a.stops == 2 && peer.a.closes == 1 && txA.r.closed && !txA.r.close);
+  CHECK(txA.shutdown(true) == kErrSysError);
+  CHECK(peer.a.stops == 0 && peer.a.closes == 0 && !txA.r.closed && txA.r.close == kErrSysError);
   CHECK(txB.shutdown(true) == kErrSysError);   // the owner of the system error aborts its cleanup at the first error
   CHECK(peer.b.stops == 0 && peer.b.closes == 0 && txB.r.close == kErrSysError && txB.r.error == kErrSysError);
   CHECK(!txB.r.closed);
 
   // The quarantine: the latch and the core's fault, every arena held (released by nothing), both leases Poisoned.
-  core.core.quarantine(kErrSysError);
+  CHECK(peer.coreFault == kErrSysError);
+  core.core.quarantine(peer.coreFault);
   CHECK(core.core.quarantineReason == kErrSysError && core.core.coreFault == kErrSysError);
   CHECK(core.core.retireArena(A.mem) == kErrSmmu && core.core.retireArena(B.mem) == kErrSmmu);
   CHECK(core.hw.arenaFrees == 0 && core.core.arenasLive() == 2);   // held: every live entry stays under a possible DMA
   CHECK(A.mem.arena.arena && B.mem.arena.arena && core.translated(A.mem) && core.translated(B.mem) && core.ucIntact());
   // The registry close, as piano_video_native_close ends it (closed(slot, rc && held, rc)): the core error is not
-  // recoverable, so every lease goes Poisoned; B's arena is held, A closed its chain with the buffers released.
+  // recoverable, so both leases go Poisoned with their arenas retained.
   CHECK(slots.closing(sidA, false) == 0);
-  slots.closed(slotA, false, kErrSysError);
+  slots.closed(slotA, true, kErrSysError);
   CHECK(slots.closing(sidB, false) == 0);
   slots.closed(slotB, true, kErrSysError);   // its cleanup aborted with its arena held
   CHECK(slots.lease[slotA].phase == Phase::Poisoned && slots.lease[slotB].phase == Phase::Poisoned);
@@ -849,6 +886,82 @@ static void systemErrorTests()
   }
   CHECK(slots.serial == serial);
 }
+static void mixedTransactions()
+{
+  for (const bool hevc : {false, true}) {
+    Core core;
+    Session A(3840, 2176, true, 10);
+    SessionMemory B;
+    Slots slots;
+    unsigned phase = 0;
+    uint32_t sidA = 0, sidB = 0;
+    CHECK(slots.acquire(&sidA, &phase) == 0 && slots.acquire(&sidB, &phase, stream::Kind::Encode) == 0);
+    const int slotA = slots.find(sidA), slotB = slots.find(sidB, stream::Kind::Encode);
+    DualPeer peer(core.core.mem, core.core.plan);
+    SelfTest<DualPeer> decode(peer, A.mem.layout);
+    enc::EncodeSelfTest<DualPeer> encode(peer, B.layout);
+    configure4K(decode, sidA, A);
+    encode.streaming = true;
+    encode.sessionId = sidB;
+    encode.backing = &B.arena;
+    if (hevc) {
+      encode.set.codec = enc::CodecEncodeHevc;
+      encode.set.profile = enc::HevcMain;
+      encode.set.level = enc::LevelHevc50;
+    }
+    CHECK(encode.g.configure(640, 480, encode.set.codec));
+    B.encoding = &encode.g;
+    CHECK(core.core.prepareResidentSession(A.mem) == 0 && core.core.prepareResidentSession(B) == 0);
+    CHECK(B.layout.base >= A.mem.layout.base + A.mem.layout.arenaBytes());
+    CHECK(core.translated(A.mem) && core.translated(B) && core.core.arenasLive() == 2);
+    peer.bind(peer.a, sidA, A.mem);
+    peer.bind(peer.b, sidB, B);
+    peer.b.encoding = true;
+    ResponseDispatcher<DualPeer> dispatcher;
+    CHECK(dispatcher.attach(slotA, decode) && dispatcher.attach(slotB, encode));
+    CHECK(decode.prepareInput() == 0 && slots.lease[slotA].start(sidA));
+    CHECK(encode.startSession() == 0 && slots.lease[slotB].start(sidB));
+    CHECK(decode.nativeInput(sidA, kAccessUnit, sizeof kAccessUnit, kTimestamp));
+    CHECK(decode.transaction() == 0 && decode.pump() == 0);
+    SelfTest<DualPeer>::OutputFrame picture;
+    CHECK(decode.popOutput(picture) && picture.token == kTimestamp);
+    CHECK(decode.releaseOutput(picture.index, picture.token) == 0);
+
+    const std::vector<uint8_t> raw(encode.g.rawBytes, 0x70);
+    for (unsigned n = 1; n <= 2; ++n) {
+      const uint64_t token = kTimestamp + n, timestamp = uint64_t(n) * 33'333'333;
+      CHECK(encode.submitStream(raw.data(), raw.size(), timestamp) == 0);
+      CHECK(decode.streamSubmit(kAccessUnit, sizeof kAccessUnit, token) == 0);
+      // Either worker can consume the other's EBD/FBD packets.
+      CHECK((n == 1 ? decode.pump() : encode.pump()) == 0);
+      CHECK(decode.popOutput(picture) && picture.token == token && decode.releaseOutput(picture.index, token) == 0);
+      uint8_t sample[16] = {};
+      uint32_t bytes = 0;
+      uint64_t got = 0;
+      CHECK(encode.takeStream(sample, sizeof sample, bytes, got) == 0 && bytes == 6 && got == timestamp && sample[4] == 0x65);
+    }
+    CHECK(encode.r.etb == 2 && encode.r.ebd == 2 && encode.r.fbd == 2 && decode.r.decoded == 3);
+
+    // The decoder reads an encoder-local error. The encoder still fences DMA and releases just its arena.
+    peer.reply({DualPeer::packet(0x04000001, kHfiFwSessionError, 0, 0)}, sidB);
+    CHECK(decode.pump() == 0 && !decode.r.error && encode.pump() == kErrHfi && !peer.coreFault);
+    CHECK(!slots.lease[slotB].closing(sidB, false) && encode.shutdown() == 0 && encode.r.closed);
+    dispatcher.detach(encode);
+    const uint32_t encoderBase = B.layout.base;
+    CHECK(core.core.retireArena(B) == 0);
+    slots.closed(slotB, false);
+    CHECK(!slots.quarantined() && slots.live() == 1 && !vsmmu::walk(core.core.tables, encoderBase));
+    CHECK(core.translated(A.mem) && core.core.arenasLive() == 1 && peer.b.stops == 2 && peer.b.closes == 1);
+    peer.reply({DualPeer::packet(enc::PropPictureType, 0, enc::PortBitstream, 1, {enc::PictureIdr})}, sidB);
+    CHECK(decode.streamSubmit(kAccessUnit, sizeof kAccessUnit, kTimestamp + 3) == 0 && decode.pump() == 0);
+    CHECK(dispatcher.stale == 1 && decode.r.decoded == 4 && decode.popOutput(picture) &&
+          picture.token == kTimestamp + 3 && decode.releaseOutput(picture.index, picture.token) == 0);
+    CHECK(decode.shutdown() == 0 && core.core.retireArena(A.mem) == 0 && core.ucIntact());
+    dispatcher.detach(decode);
+  }
+  if (!failures) std::puts("Mixed native HFI PASS: AVC/HEVC output interleaved with Main10 decode, both readers route, encoder error and CLOSE preserve decode");
+}
+
 // -------------------------------------------------------------------------- the load admission the kernel's prepare sums
 // codec::sessionMbpf/sessionMbps are the exact helpers PianoVideo.cpp's native_prepare sums over the live owners (the
 // iris_get_mbpf style check): the refusal is `mbpf > kCoreMbpf || mbps > kCoreMbps`, so a sum landing exactly on a
@@ -880,6 +993,39 @@ static bool loadAdmits(const std::vector<codec::Config> &live)
   loadSums(live, &mbpf, &mbps);
   return !(mbpf > codec::kCoreMbpf || mbps > codec::kCoreMbps);   // the kernel's refusal test, negated
 }
+static void mixedAdmission()
+{
+  const auto d30 = hevc4k(30000);
+  codec::Workload load;
+  for (unsigned n = 0; n < 7; ++n) load.add({codec::sessionMbpf(d30), codec::sessionMbps(d30)});
+  const auto avc = codec::encoderWorkload(3840, 2160, 0);
+  auto exact = load;
+  exact.add(avc);
+  CHECK(avc.mbpf == 32400 && avc.mbps == 972000 && exact.mbps == codec::kCoreMbps && exact.fits());
+  auto tooFast = load;
+  tooFast.add(codec::encoderWorkload(3840, 2160, 31));
+  CHECK(tooFast.mbpf <= codec::kCoreMbpf && tooFast.mbps > codec::kCoreMbps && !tooFast.fits());
+  codec::Workload tooWide;
+  const auto d1 = hevc4k(1000);
+  for (unsigned n = 0; n < 8; ++n) tooWide.add({codec::sessionMbpf(d1), codec::sessionMbps(d1)});
+  const auto hevc = codec::encoderWorkload(3840, 2176, 60);
+  tooWide.add(hevc);
+  CHECK(hevc.mbpf == 32640 && hevc.mbps == 1958400 && tooWide.mbps < codec::kCoreMbps && !tooWide.fits());
+
+  // A single-bank core where two 4K Main10 layouts leave enough MBPS but no contiguous IOVA for a 4K encoder.
+  ArenaIova arena;
+  arena.tables(vsmmu::kMaxSessionTablePages - 1);
+  Layout decA, decB, encoder;
+  enc::Geometry geometry;
+  CHECK(decA.initHevc(3840, 2176, 10) && decB.initHevc(3840, 2176, 10) && geometry.configure(3840, 2160));
+  CHECK(enc::buildLayout(encoder, geometry));
+  CHECK(arena.placeLayout(decA) && arena.placeLayout(decB));
+  CHECK(!arena.placeLayout(encoder));
+  CHECK(arena.releaseLayout(decA) && arena.placeLayout(encoder));
+  CHECK(arena.releaseLayout(encoder) && arena.releaseLayout(decB));
+  if (!failures) std::puts("Mixed native admission PASS: shared MBPF and MBPS bounds, default encoder rate, IOVA reuse after one close");
+}
+
 static void loadRefusalTests()
 {
   CHECK(codec::kCoreMbpf == 278528u && codec::kCoreMbps == 7776000u && codec::kDefaultFps == 30u);
@@ -1044,6 +1190,8 @@ int main()
   startRefusalTests();
   bufferRefusalTests();
   systemErrorTests();
+  mixedTransactions();
+  mixedAdmission();
   loadRefusalTests();
   admissionTests();
   if (!failures)

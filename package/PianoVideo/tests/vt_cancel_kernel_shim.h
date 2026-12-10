@@ -220,14 +220,20 @@ inline bool piano_video_native_encoder_hevc_enabled(){return false;}
 // The VT host's encoder reservation: a case that exercises it installs the lease model; any other case never gets here.
 inline std::function<int(uint32_t,uint32_t *)> encoderReserveModel;
 inline int piano_video_native_encoder_reserve(uint32_t codec,uint32_t *sid){if(!encoderReserveModel)std::abort();return encoderReserveModel(codec,sid);}
-inline int piano_video_native_encoder_prepare(uint32_t,const pianovideo::enc::Settings *,uint32_t,uint32_t){std::abort();}
+inline std::function<int(uint32_t,const pianovideo::enc::Settings *,uint32_t,uint32_t)> encoderPrepareModel;
+inline std::function<int(uint32_t)> encoderCloseModel;
+inline int piano_video_native_encoder_prepare(uint32_t sid,const pianovideo::enc::Settings *s,uint32_t w,uint32_t h){
+  if(!encoderPrepareModel)std::abort();return encoderPrepareModel(sid,s,w,h);
+}
 inline int piano_video_native_encoder_submit(uint32_t,const uint8_t *,uint32_t,uint64_t,bool){std::abort();}
 inline int piano_video_native_encoder_poll(uint32_t){std::abort();}
 inline int piano_video_native_encoder_take(uint32_t,uint8_t *,uint32_t,uint32_t *,uint64_t *){std::abort();}
 inline int piano_video_native_encoder_drain(uint32_t){std::abort();}
 inline int piano_video_native_encoder_drain_status(uint32_t){std::abort();}
 inline int piano_video_native_encoder_resume(uint32_t){std::abort();}
-inline int piano_video_native_encoder_close(uint32_t){std::abort();}
+inline int piano_video_native_encoder_close(uint32_t sid){
+  if(!encoderCloseModel)std::abort();return encoderCloseModel(sid);
+}
 }
 #endif
 

@@ -198,6 +198,16 @@ inline uint64_t sessionMbps(const Config &c) {
   const uint64_t demand = mbs * rate.num;
   return rate.den && rate.num ? demand / rate.den + (demand % rate.den != 0) : mbs * kDefaultFps;
 }
+struct Workload {
+  uint64_t mbpf = 0, mbps = 0;
+  bool fits() const { return mbpf <= kCoreMbpf && mbps <= kCoreMbps; }
+  void add(Workload stream) { mbpf += stream.mbpf; mbps += stream.mbps; }
+};
+inline Workload encoderWorkload(uint32_t codedWidth, uint32_t codedHeight, uint32_t fps)
+{
+  const uint64_t mbpf = macroblocks(codedWidth, codedHeight);
+  return {mbpf, mbpf * (fps ? fps : kDefaultFps)};
+}
 inline bool nativeAdmitted(const Config &c, bool wide = false) {
   if (!c.valid()) return false;
   if (c.isAv1()) {

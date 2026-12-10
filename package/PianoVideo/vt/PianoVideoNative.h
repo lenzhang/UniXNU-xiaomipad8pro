@@ -10,6 +10,8 @@
 #include "../VideoStreamState.h"
 class IOMemoryDescriptor;
 namespace pianovideo { namespace codec { struct Config; } namespace enc { struct Settings; } namespace native {
+// A placement or aggregate budget refusal before starting any firmware session.
+constexpr int AdmissionCapacity = 2;
 struct Layout {
   uint32_t width = 320, height = 240, stride = 384, scanlines = 256;
   uint32_t codedWidth = 320, codedHeight = 240, cropLeft = 0, cropTop = 0;
@@ -36,9 +38,9 @@ bool piano_video_native_ready(void);
 bool piano_video_native_wide_hevc(void);
 // Native codec support and machdep.piano_video_avc_wide: AVC to 4096x2160 level 5.2 (AVC-4K.md).
 bool piano_video_native_wide_avc(void);
-// Native decoder sessions the layer admits now: 0 when it is not ready or quarantined (a failed session: nothing opens
+// Native sessions the layer admits now: 0 when it is not ready or quarantined (a failed session: nothing opens
 // again in this boot), else the effective limit: the 16 slots the firmware's max_session_count allows (VideoStreamState.h
-// kMaxNativeSessions), bounded per session by the load and IOVA admission in prepare. The encoder stays exclusive with all.
+// kMaxNativeSessions), bounded per session by the load and IOVA admission in prepare. Encode and decode share these slots.
 unsigned piano_video_native_session_limit(void);
 // The admission outcome for machdep.piano_video_vt_state (video-multi c): refusals by the core load sum (MBPF/MBPS) and by
 // the IOVA fit, routed packets dropped as stale, the slot count and each slot's lease phase (Idle is 0).
@@ -47,7 +49,7 @@ unsigned long long piano_video_native_refused_iova(void);
 unsigned long long piano_video_native_hfi_stale(void);
 unsigned piano_video_native_slot_count(void);
 unsigned piano_video_native_slot_phase(unsigned slot);
-// Reserve the exclusive core without powering it. Native session IDs are fresh.
+// Reserve a slot without powering the core. Native session IDs are fresh.
 int piano_video_native_open(uint32_t *session);
 // Metadata-only control path, before a successful VT StartSession reply. Opens
 // HFI and starts input, with no AU or output. Close also handles zero input.
@@ -82,6 +84,7 @@ int piano_video_native_drain_status(uint32_t session, uint64_t *noOutputToken);
 int piano_video_native_close(uint32_t session, bool *dmaStopped = nullptr);
 bool piano_video_native_encoder_enabled(void);
 bool piano_video_native_encoder_hevc_enabled(void);
+// Reserve and prepare can return AdmissionCapacity without attempting OPEN. Close a reserved sid after any prepare failure.
 // Worker-only after reserve. Submit/take use 1 for backpressure/no output.
 // Drain status uses 1 for ACK+LAST+RAW returns, 0 for pending.
 int piano_video_native_encoder_reserve(uint32_t codec, uint32_t *session);

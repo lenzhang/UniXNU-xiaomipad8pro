@@ -469,15 +469,13 @@ void invalidateFromPoc(const void *start, uint64_t length)
   dsb();
 }
 
-// Video multi-session (b): ONE core-operation lock. Several decoder sessions (and the encoder, exclusive with them by lease)
+// Video multi-session (b): ONE core-operation lock. Decoder and encoder sessions
 // share the resident core's HFI command/message queues, the tx/rx packet buffers, the packet ids, the SMMU tables and TLB and
 // the ArenaIova/ArenaCache, none of which a second caller may touch while a first is mid-operation. Every native entry point
 // that reaches any of them (prepare/OPEN, submit, poll/pump, frame_release, the direct install/retarget, drain, close, the
-// encoder's) holds this lock for the whole call; piano_video_native_open and encoder_reserve touch only the leases under
-// gNativeLock and need it not.
-//   Lock order: gNativeOpLock -> gNativeLock (the lease transitions inside the entry points) -> arenaCacheLock (retireArena's
-//   park, prepareSession's reuse). Nothing takes them in another order: the decay and pressure callbacks take arenaCacheLock
-//   alone, encodeSelfTest and the VT host take gNativeLock alone and call nothing under it that wants the op lock.
+// encoder's) holds this lock for the whole call. Slot reservations use it too so lookups and new reservations serialize.
+//   Lock order: gNativeOpLock -> arenaCacheLock (retireArena's park, prepareSession's reuse).
+//   The decay and pressure callbacks take arenaCacheLock alone.
 //   Never sleep holding it: the one bounded sleep inside an op is the HFI wait (SelfTest::wait, the encoder's), and the Hw's
 //   own wait (KernelHw::videoIrqWait) drops the lock around the wait and takes it back before the pump that follows.
 //   gNativeOpYield counts the NativeOp objects alive (written only under the lock): a thread that reads a non-zero count
@@ -675,7 +673,7 @@ struct KernelHw {
   // context before the EOI and must deassert the level source: the A2H bit clears through the write-to-clear
   // A2HSOFTINTCLR (VideoHw.h kCpuCsA2hSoftIntClr; the survey never loads it). The A2H-watchdog bit is only recorded:
   // the next pump fails with kErrWatchdog through the same sticky the polled status read samples. Neither bit set:
-  // a stray entry - SpiLine's storm guard retires the line at the distributor (2000 in 100 ms) and everyone polls.
+  // a stray entry - SpiLine's storm guard retires the line at the dispatcher (2000 in 100 ms) and everyone polls.
   pianoirq::SpiLine line{};
   pianoirq::Waiter waiter{};
   // Per-worker miss accounting (video multi-session, REA E2). Each worker thread (a decoder session's, the encoder's) has its
@@ -1453,11 +1451,8 @@ struct DirectStats {
   uint32_t wantStride = 0, wantScanlines = 0;
 } gDirectStats;
 DirectChoice gLastDirectChoice;
-IOLock *gNativeLock;
 bool gNativeEnabled;
-// The native decoder slots (VideoStreamState.h): one lease and one owner per live session, every id from one serial per
-// boot (the first of a boot 0x56360001), the encoder's lease exclusive with all of them, any Poisoned lease a core quarantine.
-// gNative.ownerOf(sid) is the one lookup every native entry point starts from.
+// Both kinds share these leases, ids and dispatcher slots. The decoder and encoder owners use their respective slot index.
 stream::NativeSlots<NativeOwner> gNative;
 // Admission refusals counted for machdep.piano_video_vt_state (video-multi c): the MBPF/MBPS load sum that refused a
 // prepare, and the IOVA/backing refusals the layout hits before the firmware OPEN. A refusal writes no hardware.
@@ -1522,18 +1517,21 @@ void hashBytes(const uint8_t *bytes, uint32_t size, char text[65])
 
 
 // ------------------------------------------------------------------------------------------------ E1: the encode self-test
-// Runs on its own thread piano-video-enc-delay s after start(), through the same exclusive reservation as a VT session (it
-// waits while a decoder holds the core). The encoder layout replaces the decoder's for its duration only. A failure quarantines
-// the core like a failed decode session (no reopen in this boot); a pass leaves it resident for the next VT session.
 constexpr uint32_t kEncStreamCap = 256 * 1024;
 using EncoderTransaction = enc::EncodeSelfTest<Bringup<KernelHw>>;
-// The E1 self-test's own session memory (layout + arena), for the one run per boot; the VT encoder's is allocated with its transaction.
-SessionMemory gEncSelfTestSession;
-// The VT encoder session's transaction and its own layout and arena: one live encoder, exclusive with every decoder session.
-EncoderTransaction *gVTEncoder;
-SessionMemory *gVTEncoderMemory;
-uint32_t gVTEncoderId, gVTEncoderCodec;
-int gVTEncoderError;
+struct NativeEncoderOwner {
+  SessionMemory mem;
+  EncoderTransaction tx;
+  int prepareError = 0;
+  NativeEncoderOwner() : tx(gBringup, mem.layout) {
+    mem.encoding = &tx.g;
+    tx.backing = &mem.arena;
+  }
+};
+struct EncoderSlot {
+  NativeEncoderOwner *owner = nullptr;
+  uint32_t codec = 0;
+} gNativeEncoders[stream::kMaxNativeSessions];
 
 // ---------------------------------------------------------------------------------------------------------- the video clock
 // The core's operating point follows the load of the live sessions (ANALYSIS-clock-load.md; Linux iris_set_clocks): every decoder
@@ -1565,33 +1563,49 @@ static LoadStream streamLoad(const NativeOwner &owner)
   return s;
 }
 
-static uint64_t liveDecodeMbps(const NativeOwner *except = nullptr)
+static codec::Workload liveWorkload(const NativeOwner *except = nullptr)
 {
-  uint64_t mbps = 0;
-  for (const auto *o : gNative.owner)
-    if (o && o != except) mbps += o->mbps;
-  return mbps;
+  codec::Workload load;
+  for (const auto *owner : gNative.owner)
+    if (owner && owner != except) load.add({codec::sessionMbpf(owner->config), owner->mbps});
+  for (const auto &slot : gNativeEncoders)
+    if (slot.owner) {
+      const auto &tx = slot.owner->tx;
+      load.add(codec::encoderWorkload(tx.g.codedWidth, tx.g.codedHeight, tx.set.fps));
+    }
+  return load;
 }
-// What the live sessions need: the decoder owners of the slots and the encoder's transaction. A closing session is gone from
-// both before this is called for it.
+static bool admitWorkload(codec::Workload stream, uint32_t sid)
+{
+  auto load = liveWorkload();
+  load.add(stream);
+  if (load.fits()) return true;
+  __atomic_add_fetch(&gNativeRefusedLoad, 1ull, __ATOMIC_RELAXED);
+  note("V9c cycle refused reason load mbpf %llu/%u mbps %llu/%u session %08x",
+       (unsigned long long)load.mbpf, codec::kCoreMbpf, (unsigned long long)load.mbps, codec::kCoreMbps, sid);
+  return false;
+}
+// The clock and DDR votes follow every session with an admitted arena.
 static ClockLoad coreLoad()
 {
   ClockLoad l;
-  for (unsigned i = 0; i < stream::kMaxNativeSessions; ++i) {
-    const NativeOwner *o = gNative.owner[i];
-    if (!o) continue;
-    LoadStream s = streamLoad(*o);
-    s.auBytes = o->auLargest;
+  for (const auto *owner : gNative.owner) {
+    if (!owner) continue;
+    LoadStream s = streamLoad(*owner);
+    s.auBytes = owner->auLargest;
     l.hz += loadStreamHz(s);
     l.kbps += videoMemKbps(s);
     ++l.sessions;
   }
-  if (gVTEncoder) {
+  for (const auto &slot : gNativeEncoders) {
+    if (!slot.owner) continue;
+    const auto &tx = slot.owner->tx;
     LoadStream s;
-    s.codec = gVTEncoder->set.codec == enc::CodecEncodeHevc ? LoadCodec::Hevc : LoadCodec::Avc;
-    s.mbColumns = (gVTEncoder->g.codedWidth + 15) / 16;
-    s.mbRows = (gVTEncoder->g.codedHeight + 15) / 16;
-    s.fps = gVTEncoder->set.fps;
+    s.codec = tx.set.codec == enc::CodecEncodeHevc ? LoadCodec::Hevc : LoadCodec::Avc;
+    s.mbColumns = (tx.g.codedWidth + 15) / 16;
+    s.mbRows = (tx.g.codedHeight + 15) / 16;
+    s.fps = tx.set.fps;
+    s.stage2 = enc::stageFor(tx.set.rc) == enc::Stage2;
     l.hz += loadStreamHz(s);
     l.kbps += videoMemKbps(s);
     ++l.sessions;
@@ -1810,24 +1824,63 @@ void videoClockThermalStop()
   }
 }
 
-// core is set to the encoder geometry, then gets firmware and this session's arena: the cold path boots the firmware, the
-// resident path leases a new arena for memory (the layout and arena are the encoder session's own, as a decoder's are).
-int prepareEncoderCore(Bringup<KernelHw> &core, SessionMemory &mem, const enc::Geometry &geometry)
+// The caller holds the core-op lock from reservation lookup to OPEN; queued HFI waits may yield it.
+int reserveNativeEncoder(uint32_t codec, uint32_t *sid)
 {
-  core.encoder = true;
-  core.encGeometry = geometry;
-  if (!core.firstHfi) {
+  NativeOp op;
+  if (!piano_video_native_ready()) return -45;
+  unsigned phase = 0;
+  const int rc = gNative.acquire(sid, &phase, stream::Kind::Encode);
+  if (!rc) gNativeEncoders[gNative.find(*sid, stream::Kind::Encode)].codec = codec;
+  return rc == -16 ? (phase ? native::AdmissionCapacity : -45) : rc;
+}
+
+int prepareEncoderArena(unsigned slot, uint32_t sid, const enc::Settings &settings,
+                        const enc::Geometry &geometry, bool streaming)
+{
+  auto &core = gBringup;
+  const auto demand = codec::encoderWorkload(geometry.codedWidth, geometry.codedHeight, settings.fps);
+  if (!demand.fits()) return kErrArgument;
+  if (!admitWorkload(demand, sid)) return native::AdmissionCapacity;
+  auto *owner = new NativeEncoderOwner;
+  if (!owner) return kErrNoMemory;
+  auto &tx = owner->tx;
+  tx.g = geometry;
+  tx.set = settings;
+  tx.streaming = streaming;
+  tx.sessionId = sid;
+  if (!gNativeDispatcher.attach(slot, tx)) {
+    delete owner;
+    return kErrNoMemory;
+  }
+
+  int rc;
+  if (core.firstHfi) rc = core.prepareResidentSession(owner->mem);
+  else {
     Options options;
     options.level = 6;
     options.mmcxFloor = gArgs.mmcxFloor;
-    const int rc = core.run(options, &mem);
-    if (!rc) gHw.attachIrq();   // K11 #32: once per boot, before the encoder's first HFI wait
-    return rc;
+    rc = core.run(options, &owner->mem);
   }
-  const int rc = core.prepareResidentSession(mem);
-  if (!rc) gHw.attachIrq();
+  if (core.sessionRefused) {
+    gNativeDispatcher.detach(tx);
+    delete owner;
+    if (!core.iovaRefused) return rc;
+    __atomic_add_fetch(&gNativeRefusedIova, 1ull, __ATOMIC_RELAXED);
+    return native::AdmissionCapacity;
+  }
+
+  // A failed hardware operation still needs the close path to retain any reachable pages.
+  owner->prepareError = rc;
+  if (rc) core.quarantine(rc);
+  gNativeEncoders[slot].owner = owner;
+  if (!rc) {
+    gHw.attachIrq();
+    videoClockEvaluate();
+  }
   return rc;
 }
+
 void encodeSelfTest(IOService *service)
 {
   static const uint32_t sizes[4][2] = {{640, 480}, {1280, 720}, {1920, 1080}, {320, 240}};
@@ -1835,84 +1888,69 @@ void encodeSelfTest(IOService *service)
   note("E1 encode self-test armed delay %u s %ux%u frames %u kbps %u", gEnc.delay, w, h, gEnc.frames, gEnc.kbps);
   if (gEnc.delay) IOSleep(gEnc.delay * 1000);
   uint32_t sid = 0;
-  int rc = -16;
+  int rc = native::AdmissionCapacity;
   unsigned tries = 0;
   for (; tries < 120; ++tries) {
-    IOLockLock(gNativeLock);
-    // Only inspect the core while idle. A decoder can change its state before releasing the reservation.
-    // A quarantined core (a Poisoned lease, or the latch) never starts the encoder: -45, as a disabled endpoint.
-    if (gBringup.quarantineReason || !piano_video_native_ready()) rc = -45;
-    else rc = gNative.acquireEncoder(&sid);   // -16 while a decoder slot is live or another encoder holds the lease
-    IOLockUnlock(gNativeLock);
-    if (rc != -16) break;
-    IOSleep(5000);   // a decoder holds the core: try again later
+    rc = reserveNativeEncoder(enc::CodecEncodeAvc, &sid);
+    if (rc != native::AdmissionCapacity) break;
+    IOSleep(5000);
   }
   if (rc) {
     note("E1 encode not started reserve %d tries %u", rc, tries);
-    service->setProperty("piano-video-enc-result", "not started: the core was not free");
+    service->setProperty("piano-video-enc-result", "not started: no native slot");
     return;
   }
-  // E1 runs alone on the core (the encoder's lease is exclusive with every decoder slot); the core-op lock still serializes
-  // its HFI work against any later entry point, and its waits yield it exactly as a decoder's do.
-  NativeOp op;
-  auto &core = gBringup;
-  // E1 runs at most once per boot on its own thread: its session memory is this one static object (never the 16 KiB stack).
-  SessionMemory &mem = gEncSelfTestSession;
-  auto *t = new enc::EncodeSelfTest<Bringup<KernelHw>>(core, mem.layout);
+
   uint8_t *stream = static_cast<uint8_t *>(IOMallocZero(kEncStreamCap));
   const uint64_t beginUs = nowUs();
-  const bool resident = core.firstHfi;
-  bool refused = true;
-  if (!t || !stream) rc = kErrNoMemory;
-  else if (!t->g.configure(w, h)) rc = kErrArgument;
-  else {
-    t->backing = &mem.arena;
-    t->sessionId = sid;
-    t->set.frames = gEnc.frames;
-    t->set.bitrate = gEnc.kbps * 1000;
-    t->stream = stream;
-    t->streamCap = kEncStreamCap;
-    rc = prepareEncoderCore(core, mem, t->g);
-    refused = core.sessionRefused;
-    note("E1 encode core ready status %d session %08x resident %u layout %u entries %u backing %u", rc, sid, unsigned(resident),
-         mem.layout.bytes, mem.layout.used, mem.arena.arenaBytes);
-    if (!rc) rc = t->run();
+  unsigned fbd = 0, idr = 0, streamBytes = 0, failedStage = 0;
+  {
+    NativeOp op;
+    const int slot = gNative.find(sid, stream::Kind::Encode);
+    enc::Geometry geometry;
+    enc::Settings settings;
+    settings.frames = gEnc.frames;
+    settings.bitrate = gEnc.kbps * 1000;
+    if (!piano_video_native_ready()) rc = -45;
+    else if (!stream) rc = kErrNoMemory;
+    else if (!geometry.configure(w, h)) rc = kErrArgument;
+    else rc = prepareEncoderArena(unsigned(slot), sid, settings, geometry, false);
+    if (!rc) {
+      auto &tx = gNativeEncoders[slot].owner->tx;
+      tx.stream = stream;
+      tx.streamCap = kEncStreamCap;
+      gNative.lease[slot].start(sid);
+      rc = tx.run();
+      if (!rc && !tx.r.pass()) rc = kErrHfi;
+      fbd = tx.r.fbd;
+      idr = tx.r.idr;
+      streamBytes = tx.r.streamBytes;
+      failedStage = tx.r.failedStage;
+      tx.stream = nullptr;
+    }
   }
-  // The decoder's close discipline: any device-level fault or a failed session poisons the reservation.
-  if (!rc) rc = core.rep.error ? core.rep.error : core.watchdogSeen ? kErrWatchdog : core.rep.fsr ? kErrFault : core.quarantineReason;
-  if (!rc && !t->r.pass()) rc = kErrHfi;
-  if (!rc) rc = core.retireArena(mem);
+  const int closed = piano_video_native_encoder_close(sid);
+  if (!rc) rc = closed;
   const bool pass = !rc;
-  if (t && stream && t->r.streamBytes) {
+  if (streamBytes) {
     char digest[65];
-    hashBytes(stream, t->r.streamBytes, digest);
+    hashBytes(stream, streamBytes, digest);
     char head[3 * 32 + 1] = {};
-    for (unsigned i = 0; i < 32 && i < t->r.streamBytes; ++i) snprintf(head + 3 * i, 4, "%02x ", stream[i]);
-    note("E1 stream bytes %u SHA256 %s head %s", t->r.streamBytes, digest, head);
-    OSData *data = OSData::withBytes(stream, t->r.streamBytes);
+    for (unsigned i = 0; i < 32 && i < streamBytes; ++i) snprintf(head + 3 * i, 4, "%02x ", stream[i]);
+    note("E1 stream bytes %u SHA256 %s head %s", streamBytes, digest, head);
+    OSData *data = OSData::withBytes(stream, streamBytes);
     if (data) {
       service->setProperty("piano-video-enc-stream", data);
       data->release();
     }
   }
   char text[200];
-  snprintf(text, sizeof text, "%s %ux%u frames %u FBD %u IDR %u bytes %u error %d stage %u elapsed-ms %llu", pass ? "PASS" : "FAIL", w,
-           h, gEnc.frames, t ? t->r.fbd : 0, t ? t->r.idr : 0, t ? t->r.streamBytes : 0, rc, t ? t->r.failedStage : 0,
+  snprintf(text, sizeof text, "%s %ux%u frames %u FBD %u IDR %u bytes %u error %d stage %u elapsed-ms %llu",
+           pass ? "PASS" : "FAIL", w, h, gEnc.frames, fbd, idr, streamBytes, rc, failedStage,
            (unsigned long long)((nowUs() - beginUs) / 1000));
   service->setProperty("piano-video-enc-result", text);
-  if (rc && !refused) {
-    core.quarantine(rc);
-    if (core.dmaHeld && !core.teardownRc) (void)core.teardown(&mem);
-  }
-  core.encoder = false;
-  const bool dmaHeld = core.dmaHeld;
-  IOLockLock(gNativeLock);
-  if (!gNative.encoder.closing(sid, false)) gNative.encoder.closed(!refused && rc && dmaHeld, refused ? 0 : rc);
-  IOLockUnlock(gNativeLock);
-  note("E1 encode end %s session %08x status %d quarantined %u dma-held %u", pass ? "PASS" : "FAIL", sid, rc, unsigned(rc != 0),
-       unsigned(dmaHeld));
+  note("E1 encode end %s session %08x status %d close %d", pass ? "PASS" : "FAIL", sid, rc, closed);
   if (stream) IOFree(stream, kEncStreamCap);
-  delete t;
 }
 void encodeThread(void *service, wait_result_t)
 {
@@ -1926,8 +1964,8 @@ void encodeThread(void *service, wait_result_t)
 
 extern "C" bool piano_video_native_ready(void)
 {
-  // A Poisoned lease in any slot (or the encoder's), or the core's own quarantine latch, ends native decode for this boot.
-  return __atomic_load_n(&gNativeEnabled, __ATOMIC_ACQUIRE) && gNativeOpLock && !gNative.quarantined() && !gBringup.quarantineReason;
+  // A poisoned slot or the core's quarantine latch ends admission for this boot.
+  return __atomic_load_n(&gNativeEnabled, __ATOMIC_ACQUIRE) && gNativeOpLock && !gNative.quarantined() && !__atomic_load_n(&gBringup.quarantineReason, __ATOMIC_ACQUIRE);
 }
 
 // Wide codec support is available when the native endpoint is enabled.
@@ -1975,69 +2013,35 @@ extern "C" int piano_video_native_encoder_reserve(uint32_t codec, uint32_t *sid)
 {
   if (!piano_video_native_encoder_enabled() ||
       (codec != enc::CodecEncodeAvc && (codec != enc::CodecEncodeHevc || !gEnc.hevc))) return -45;
-  IOLockLock(gNativeLock);
-  // The encoder's own lease, from the same serial: -45 under quarantine, -16 while a decoder slot is live.
-  const int rc = gNative.acquireEncoder(sid);
-  if (!rc) {
-    gVTEncoderId = *sid;
-    gVTEncoderCodec = codec;
-  }
-  IOLockUnlock(gNativeLock);
-  return rc;
+  return reserveNativeEncoder(codec, sid);
 }
 
 extern "C" int piano_video_native_encoder_prepare(uint32_t sid, const enc::Settings *settings, uint32_t width, uint32_t height)
 {
-  if (!sid || sid != gVTEncoderId || !settings || settings->codec != gVTEncoderCodec || gVTEncoder) return kErrArgument;
-  if (!enc::admitted(*settings) || !enc::admittedDimension(settings->codec, width, height) ||
-      settings->codec != (gVTEncoderCodec == enc::CodecEncodeHevc ? enc::CodecEncodeHevc : enc::CodecEncodeAvc))
-    return kErrArgument;
+  NativeOp op;
+  if (!piano_video_native_ready()) return -45;
+  const int index = gNative.find(sid, stream::Kind::Encode);
+  if (index < 0 || !settings) return kErrArgument;
+  auto &slot = gNativeEncoders[index];
+  if (slot.owner || settings->codec != slot.codec ||
+      !enc::admitted(*settings) || !enc::admittedDimension(settings->codec, width, height)) return kErrArgument;
   const bool narrow = width <= enc::kNarrowWidth && height <= enc::kNarrowHeight;
   if (!narrow && !(settings->codec == enc::CodecEncodeHevc ? piano_video_native_wide_hevc() : piano_video_native_wide_avc()))
     return kErrArgument;
-  NativeOp op;   // the shared queues, ids, tables and arena allocator: one core operation
-  auto &core = gBringup;
-  // The encoder session's own layout and arena, allocated and freed with its transaction.
-  auto *mem = new SessionMemory;
-  auto *tx = mem ? new EncoderTransaction(core, mem->layout) : nullptr;
-  if (!tx) {
-    delete mem;
-    return kErrNoMemory; // no firmware or arena state changed
-  }
-  gVTEncoderMemory = mem;
-  gVTEncoder = tx;
-  tx->backing = &mem->arena;
-  tx->streaming = true;
-  if (!tx->g.configure(width, height, settings->codec, settings->rc, settings->tenBit)) {
-    delete tx;
-    delete mem;
-    gVTEncoder = nullptr;
-    gVTEncoderMemory = nullptr;
-    return kErrArgument;
-  }
-  tx->sessionId = sid;
-  tx->set = *settings;
-  gVTEncoderError = prepareEncoderCore(core, *mem, tx->g);
-  if (core.sessionRefused) {
-    const int rc = gVTEncoderError;
-    delete tx;
-    delete mem;
-    gVTEncoder = nullptr;
-    gVTEncoderMemory = nullptr;
-    gVTEncoderError = 0;
-    core.encoder = false;
-    return rc;
-  }
-  if (!gVTEncoderError) {
-    videoClockEvaluate();   // the encoder counts in the load: the operating point before its session opens
-    gVTEncoderError = tx->startSession();
-  }
-  return gVTEncoderError;
+  enc::Geometry geometry;
+  if (!geometry.configure(width, height, settings->codec, settings->rc, settings->tenBit)) return kErrArgument;
+  if (const int rc = prepareEncoderArena(unsigned(index), sid, *settings, geometry, true)) return rc;
+  const int rc = slot.owner->tx.startSession();
+  if (!rc) gNative.lease[index].start(sid);
+  return rc;
 }
 
-// The encoder entry points' one lookup: the live encoder transaction by its lease's id (none for an unknown sid). Each one
-// is a core operation under the op lock (the queues, ids, tables and arena allocator are the decoders').
-EncoderTransaction *nativeEncoder(uint32_t sid) { return sid && sid == gVTEncoderId ? gVTEncoder : nullptr; }
+EncoderTransaction *nativeEncoder(uint32_t sid)
+{
+  const int slot = gNative.find(sid, stream::Kind::Encode);
+  auto *owner = slot < 0 ? nullptr : gNativeEncoders[slot].owner;
+  return owner && !gBringup.coreFault ? &owner->tx : nullptr;
+}
 
 extern "C" int piano_video_native_encoder_submit(uint32_t sid, const uint8_t *raw, uint32_t size, uint64_t timestamp, bool forceKeyFrame)
 {
@@ -2077,51 +2081,49 @@ extern "C" int piano_video_native_encoder_resume(uint32_t sid)
 }
 extern "C" int piano_video_native_encoder_close(uint32_t sid)
 {
-  if (!gNativeLock || !sid || sid != gVTEncoderId) return kErrArgument;
+  if (!gNativeOpLock) return kErrArgument;
   NativeOp op;
-  IOLockLock(gNativeLock);
-  const int transition = gNative.encoder.closing(sid, false);
-  IOLockUnlock(gNativeLock);
-  piano_video_native_wake();
+  const int index = gNative.find(sid, stream::Kind::Encode);
+  if (index < 0) return kErrArgument;
+  const int transition = gNative.lease[index].closing(sid, false);
   if (transition) return transition;
 
-  // The encoder session's own transaction and session memory; its arena retires with a confirmed close.
+  auto &slot = gNativeEncoders[index];
   auto &core = gBringup;
-  int rc = gVTEncoderError;
-  if (gVTEncoder && gVTEncoder->openSent) {
-    const int close = gVTEncoder->shutdown();
-    if (gVTEncoder->r.closed && !gVTEncoder->deviceError && !close) rc = 0;
-    else rc = close ? close : kErrHfi;
-  }
-  if (!rc && gVTEncoder) rc = core.retireArena(*gVTEncoderMemory);
-  if (rc) {
-    if (!core.quarantineReason) core.quarantineReason = rc;
-    if (core.dmaHeld && !core.teardownRc) (void)core.teardown(gVTEncoderMemory);
-  }
-  delete gVTEncoder;
-  delete gVTEncoderMemory;
-  gVTEncoder = nullptr;
-  gVTEncoderMemory = nullptr;
-  gVTEncoderError = 0;
-  core.encoder = false;
-  IOLockLock(gNativeLock);
-  gVTEncoderId = 0;
-  gVTEncoderCodec = 0;
-  gNative.encoder.closed(rc && core.dmaHeld, rc);
-  IOLockUnlock(gNativeLock);
-  if (!rc) videoClockEvaluate();   // CLOSE answered and the encoder gone from the sum: the operating point for what remains
+  int rc = 0;
+  if (auto *owner = slot.owner) {
+    auto &tx = owner->tx;
+    rc = core.coreFault ? core.coreFault : owner->prepareError;
+    if (!rc && tx.openSent) {
+      const int close = tx.r.closed ? tx.r.close : tx.shutdown();
+      // A confirmed CLOSE fences all RAW, bitstream and ARP DMA even after a session error.
+      // retireArena verifies both banks and keeps the backing if any translation cannot be retired.
+      if (!tx.r.closed || tx.deviceError) rc = tx.deviceError ? tx.deviceError : close ? close : kErrHfi;
+    }
+    if (!rc) rc = core.retireArena(owner->mem);
+    gNativeDispatcher.detach(tx);
+    if (rc) {
+      core.quarantine(rc);
+      if (core.dmaHeld && !core.teardownRc) (void)core.teardown(&owner->mem);
+    } else {
+      delete owner;
+      slot = {};
+      videoClockEvaluate();
+    }
+  } else slot = {};
+  gNative.closed(index, rc && core.dmaHeld, rc);
+  piano_video_native_wake();
   return rc;
 }
 
 extern "C" int piano_video_native_open(uint32_t *sessionId)
 {
+  NativeOp op;
   if (!piano_video_native_ready()) return -45;
-  IOLockLock(gNativeLock);
   // The first free slot under the effective limit; a refusal names the refuser's phase in the log below.
   unsigned phase = 0;
   const int rc = gNative.acquire(sessionId, &phase);
   const bool resident = !rc && gBringup.firstHfi;
-  IOLockUnlock(gNativeLock);
   const uint64_t openUs = rc == 0 ? nowUs() : 0;
   note("V5 native reserve result %d session %08x firmware-open %u", rc, rc ? 0 : *sessionId, unsigned(resident));
   if (!rc) note("V9g native open session %08x uptime-us %llu", *sessionId, (unsigned long long)openUs);
@@ -2133,26 +2135,12 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
 {
   // All work here depends on the validated format, not an access unit. VT's
   // synchronous StartSession must finish it before item/window eligibility.
+  NativeOp op;
   if (!piano_video_native_ready() || !format || !codec::nativeAdmitted(*format, piano_video_native_wide_hevc())) return -22;
-  NativeOp op;   // OPEN, the queues, the tables, the arena allocator: one core operation from here to the first input
-  IOLockLock(gNativeLock);
-  const int slot=gNative.find(sid);
-  IOLockUnlock(gNativeLock);
-  if(slot < 0 || gNative.owner[slot]) return -22;
-  // Load admission over every decoder the core already runs (Linux iris_get_mbpf style): the frame macroblocks of all
-  // live sessions plus this format, and the sum per second at each one's admitted rate (an unknown rate is DEFAULT_FPS).
-  // The check is under the core-op lock, before any hardware: a refusal opens nothing and leaves every other session -
-  // its slot, queues and arena - exactly as it was, and the lease stays as open() left it for the guest to close.
-  uint64_t mbpf = codec::sessionMbpf(*format);
-  const uint64_t sessionMbps = codec::sessionMbps(*format), mbps = liveDecodeMbps() + sessionMbps;
-  for (const auto *o : gNative.owner)
-    if (o) mbpf += codec::sessionMbpf(o->config);
-  if (mbpf > codec::kCoreMbpf || mbps > codec::kCoreMbps) {
-    __atomic_add_fetch(&gNativeRefusedLoad, 1ull, __ATOMIC_RELAXED);
-    note("V9c cycle refused reason load mbpf %llu/%u mbps %llu/%u session %08x",
-         (unsigned long long)mbpf, codec::kCoreMbpf, (unsigned long long)mbps, codec::kCoreMbps, sid);
-    return -16;
-  }
+  const int slot = gNative.find(sid);
+  if (slot < 0 || gNative.owner[slot]) return -22;
+  const uint64_t sessionMbps = codec::sessionMbps(*format);
+  if (!admitWorkload({codec::sessionMbpf(*format), sessionMbps}, sid)) return native::AdmissionCapacity;
   auto *owner=new NativeOwner;
   if (!owner) return kErrNoMemory;
   const uint64_t prepareUs=nowUs();
@@ -2280,9 +2268,7 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
       !codec::nativeAdmitted(*format, piano_video_native_wide_hevc()) ||
       !codec::normalized(bytes,size,*format,&picture,vtcontract::auCapBytes())) return -22;
   NativeOp op;   // the ETB write, the packet ids and the first input's OPEN/PSC waits: one core operation
-  IOLockLock(gNativeLock);
   const int slot=gNative.find(sid);
-  IOLockUnlock(gNativeLock);
   NativeOwner *owner=slot<0?nullptr:gNative.owner[slot];
   if(!owner || !owner->prepared || owner->error || !owner->config.same(*format))return -22;
   // Each media-clock window updates the reservation under the core-op lock.
@@ -2293,7 +2279,7 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
     const auto coded = codec::admittedRate(owner->config);
     const uint32_t baseline = coded.num && coded.den ? uint32_t(codec::sessionMbps(owner->config)) : 0;
     const uint32_t demand = timing.mediaMbps > baseline ? timing.mediaMbps : baseline;
-    const uint64_t aggregate = liveDecodeMbps(owner) + demand;
+    const uint64_t aggregate = liveWorkload(owner).mbps + demand;
     if (aggregate <= codec::kCoreMbps) {
       owner->overloadWindows = 0;
       if (owner->mbps != demand) {
@@ -2316,7 +2302,7 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
     note("V9j3 native first-input session %08x status %d elapsed-us %llu output-ready %u qualification-trace %u uptime-us %llu",
          sid,rc,(unsigned long long)(nowUs()-inputUs),unsigned(owner->tx.rawStarted),unsigned(owner->tx.qualificationTrace()),
          (unsigned long long)nowUs());
-    if(!rc){IOLockLock(gNativeLock);gNative.lease[slot].start(sid);IOLockUnlock(gNativeLock);}
+    if(!rc)gNative.lease[slot].start(sid);
     if(rc){owner->error=rc;nativeSnapshot(*owner,false);}
   }else rc=owner->tx.streamSubmit(bytes,size,token);
   // A per-session AU maximum can move the core across an OPP even when
@@ -2754,16 +2740,14 @@ extern "C" int piano_video_native_drain_status(uint32_t sid,uint64_t *noOutputTo
 extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
 {
   if (dmaStopped) *dmaStopped = false;
-  if (!gNativeLock) return -45;
+  if (!gNativeOpLock) return -45;
   NativeOp op;   // STOP/CLOSE and the arena's retire: one core operation; the HFI waits inside it yield the lock
-  IOLockLock(gNativeLock);
   // The session's slot by its lease; the index stays for the end of the close (the lease stops owning sid once Closing).
   const int slot = gNative.find(sid);
   bool loans=false;
   NativeOwner *owner = slot < 0 ? nullptr : gNative.owner[slot];
   if(owner)for(auto *p:owner->loans)loans|=p!=nullptr;
   const int start = gNative.closing(sid,loans);
-  IOLockUnlock(gNativeLock);
   piano_video_native_wake();
   if (start) return start; // never free while worker or descriptor consumer owns it
   int rc = 0;
@@ -2842,10 +2826,8 @@ extern "C" int piano_video_native_close(uint32_t sid, bool *dmaStopped)
       videoClockEvaluate();
     } else note("V9c cycle quarantined session %08x status %d dma-held %u no-reopen 1",sid,rc,unsigned(held));
   } else note("V5 native close session %08x result 0 no-input 1 firmware-open %u DMA 0", sid,unsigned(gBringup.firstHfi));
-  IOLockLock(gNativeLock);
   // Allocation refusal left no owner and never reached firmware.
   gNative.closed(slot,rc && held,rc);
-  IOLockUnlock(gNativeLock);
   if (dmaStopped) *dmaStopped = closed;
   return rc;
 }
@@ -2887,9 +2869,8 @@ bool PianoVideo::start(IOService *provider)
          (unsigned long long)pianovideo::dramTop());
   }
   if (gArgs.level == 6) {
-    gNativeLock = IOLockAlloc();
     gNativeOpLock = IOLockAlloc();   // video multi-session (b): the one core-operation lock
-    if (!gNativeLock || !gNativeOpLock) return false;
+    if (!gNativeOpLock) return false;
     gVideoService = this;
     gNativeDispatcher.wake = nativeDispatcherWake;   // a routed packet ends its owner's HFI wait
     // The driver's row of machdep.piano_mem (k27 0139): the counters start at 0 and follow the arenas and the tables.
