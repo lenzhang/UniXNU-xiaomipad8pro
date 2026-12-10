@@ -37,7 +37,10 @@ struct SessionArena {
   uint64_t *arenaPages = nullptr; // CPU metadata owned with the prepared buffers, not KC static __DATA
   explicit operator bool() const { return arena || view; }
   // The CPU view of one buffer's first byte, or null when the backing gave it none: nothing may be read or written there.
-  volatile uint8_t *cpu(const session::Buffer &b) const { return arena ? arena + b.off : view ? view(owner, b) : nullptr; }
+  volatile uint8_t *cpu(const session::Buffer &b) const {
+    if (b.surfaceOnly) return nullptr;
+    return arena ? arena + b.off : view ? view(owner, b) : nullptr;
+  }
 };
 // A session's memory: its IOVA-placed buffer layout and the arena behind it, allocated together and retired together.
 struct SessionMemory {
@@ -555,10 +558,11 @@ public:
     if (qualificationTrace()) o.hw.note("V4 property %08x port %u payload 11 values %08x/%08x/%08x/%08x", id, port, v[0], v[1], v[2], v[3]);
     return tx(id, 0, port, 11, v, 4);
   }
-  int buffer(Buffer &b, bool release = false, uint32_t dataSize = 0)
+  int buffer(Buffer &b, bool release = false, uint32_t dataSize = 0, bool surfaceMapped = false)
   {
     if (!b.size || b.size > b.capacity || b.capacity > layout.arenaBytes() || b.off > layout.arenaBytes() - b.capacity || dataSize > b.size ||
-        (release ? (!b.queued || b.pendingRelease || b.readonly) : (b.queued || b.pendingRelease || b.readonly)))
+        (release ? (!b.queued || b.pendingRelease || b.readonly) :
+                   (b.queued || b.pendingRelease || b.readonly || (b.surfaceOnly && !surfaceMapped))))
       return fail(kErrHfi);
     uint32_t v[16] = {b.type, b.index, b.iova(), 0, 0, b.size, 0, dataSize, dataSize ? uint32_t(token) : 0, dataSize ? uint32_t(token >> 32) : 0, release ? 0x201u : 0x200u,
                       0,      0,       0,        0, 0};
@@ -1407,12 +1411,12 @@ public:
   unsigned rawQueued() const {
     unsigned n=0;for(unsigned i=0;i<layout.used;++i)n+=layout.buf[i].type==Raw&&layout.buf[i].queued;return n;
   }
-  int armOutput(unsigned index) {
+  int armOutput(unsigned index, bool surfaceMapped = false) {
     if(!streaming||!directOutput||!rawStarted||cleanup||r.error)return -22;
     Buffer *b=layout.find(Raw,index);
     if(!b||index>=stream::Raws||b->queued||b->readonly||b->pendingRelease||ledger.rawHeld[index]||rawQueued())return fail(kErrHfi);
     o.hw.barrier();
-    return buffer(*b);
+    return buffer(*b, false, 0, surfaceMapped);
   }
   int beginDrain() {
     if(!streaming||r.error||cleanup)return -22;

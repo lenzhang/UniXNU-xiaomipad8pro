@@ -14,7 +14,8 @@ namespace session
 // Only the exact reservation can be released, after its DMA fence.
 class ArenaIova {
   uint16_t highRuns[kArenaIovaBytes / kArenaGranule] = {}, lowRuns[kLowIovaBytes / kArenaGranule] = {};
-  uint32_t usedHigh = 0, usedLow = 0;   // reserved bytes per range: relaxed snapshots for the native state text
+  uint16_t pixelRuns[kPixelIovaBytes / kArenaGranule] = {};
+  uint32_t usedHigh = 0, usedLow = 0, usedPixel = 0;   // relaxed snapshots for the native state text
   unsigned tablePages = vsmmu::kMaxSessionTablePages;
   static uint32_t take(uint16_t *runs, unsigned count, uint32_t rangeBase, unsigned need)
   {
@@ -50,8 +51,16 @@ public:
     if (base) __atomic_fetch_add(&usedLow, bytes, __ATOMIC_RELAXED);
     return base;
   }
-  bool release(uint32_t base, uint32_t bytes)
+  bool release(uint32_t base, uint32_t bytes, bool pixel = false)
   {
+    if (pixel) {
+      if (!pixelRange(base, bytes)) return false;
+      auto &run = pixelRuns[(base - kPixelIovaBase) / kArenaGranule];
+      if (run != bytes / kArenaGranule) return false;
+      run = 0;
+      __atomic_fetch_sub(&usedPixel, bytes, __ATOMIC_RELAXED);
+      return true;
+    }
     if (!arenaRange(base, bytes)) return false;
     const bool inHigh = base >= kIovaBase;
     uint16_t *runs = inHigh ? highRuns : lowRuns;
@@ -78,28 +87,33 @@ public:
       if (!l.splitRuns()) return false;
     }
     const uint32_t total = l.arenaBytes(), first = l.split, second = total - l.split;
-    if (!total || tablePages < vsmmu::kMaxSessionTablePages) return false;
+    if (!total || (!l.pixelBank && tablePages < vsmmu::kMaxSessionTablePages)) return false;
     const uint32_t b1 = take(first);
     if (!b1) return false;
-    const uint32_t b2 = take(second);
+    const uint32_t b2 = l.pixelBank ?
+      (pixelRange(kPixelIovaBase, second) ? take(pixelRuns, sizeof pixelRuns / sizeof *pixelRuns,
+                                                kPixelIovaBase, second / kArenaGranule) : 0) :
+      take(second);
     if (!b2) {
       release(b1, first);
       return false;
     }
+    if (l.pixelBank) __atomic_fetch_add(&usedPixel, second, __ATOMIC_RELAXED);
     if (l.placeRuns(b1, b2)) return true;
     release(b1, first);
-    release(b2, second);
+    release(b2, second, l.pixelBank);
     return false;
   }
   // Every run of a placed layout, after its DMA fence. False when any run was not the exact reservation.
   bool releaseLayout(const Layout &l)
   {
     bool ok = true;
-    for (unsigned r = 0; r < l.runs(); ++r) ok = release(l.runBase(r), l.runBytes(r)) && ok;
+    for (unsigned r = 0; r < l.runs(); ++r) ok = release(l.runBase(r), l.runBytes(r), r && l.pixelBank) && ok;
     return ok;
   }
   // The reserved MiB of a range, for the native state text.
   uint32_t usedMib(bool low) const { return __atomic_load_n(low ? &usedLow : &usedHigh, __ATOMIC_RELAXED) >> 20; }
+  uint32_t pixelUsedMib() const { return __atomic_load_n(&usedPixel, __ATOMIC_RELAXED) >> 20; }
 };
 
 // Callers serialize these pointer transfers. Wiring, unwiring and hardware
@@ -473,24 +487,26 @@ private:
 // (kHighOnlyTablePages) takes HIGH arenas only.
 inline bool arenaTables(const vsmmu::Tables &t, uint32_t base, uint32_t bytes)
 {
-  const unsigned needed = vsmmu::sessionTablePages(bytes, base);
-  const unsigned firstL1 = (base >= kIovaBase ? kIovaBase : kIovaLowBase) >> 30;
-  return needed && t.pageCount >= needed && vsmmu::validTableStorage(t) &&
-         t.cpu[firstL1] == vsmmu::tableDesc(t.pa + vsmmu::kL2Page[firstL1] * 4096) &&
-         t.cpu[firstL1 + 1] == vsmmu::tableDesc(t.pa + vsmmu::kL2Page[firstL1 + 1] * 4096);
+  const unsigned needed = t.pixel ? (pixelRange(base, bytes) ? vsmmu::kPixelTablePages : 0) :
+                                  vsmmu::sessionTablePages(bytes, base);
+  if (!needed || t.pageCount < needed || !vsmmu::validTableStorage(t)) return false;
+  const unsigned firstL1 = base >> 30, lastL1 = (base + bytes - 1) >> 30;
+  for (unsigned i = firstL1; i <= lastL1; ++i)
+    if (t.cpu[i] != vsmmu::tableDesc(t.pa + t.l2(i << 30) * 4096)) return false;
+  return true;
 }
 
 inline uint64_t &arenaLink(vsmmu::Tables &t, uint32_t iova)
 {
-  return t.cpu[vsmmu::arenaL2(iova) * 512 + ((iova >> 21) & 511u)];
+  return t.cpu[t.l2(iova) * 512 + ((iova >> 21) & 511u)];
 }
 
 // Every run's own tables (E6). retargetRaw needs only the run of its RAW slot.
-inline bool layoutTables(const vsmmu::Tables &t, const Layout &layout)
+inline bool layoutTables(const vsmmu::Tables &t, const Layout &layout, const vsmmu::Tables *pixel = nullptr)
 {
-  if (!layout.arenaBytes()) return false;
+  if (!layout.arenaBytes() || t.pixel || (layout.pixelBank && (!layout.split || !pixel || !pixel->pixel))) return false;
   for (unsigned r = 0; r < layout.runs(); ++r)
-    if (!arenaTables(t, layout.runBase(r), layout.runBytes(r))) return false;
+    if (!arenaTables(r && layout.pixelBank ? *pixel : t, layout.runBase(r), layout.runBytes(r))) return false;
   return true;
 }
 
@@ -525,7 +541,7 @@ struct ArenaMapFail {
 // Map a placed layout: page i of the backing is leaf i of its run (layout offset order), so each run links its own L2 entries to
 // its own logical L3 pages and a RAW slot stays one contiguous leaf range. A layout with one run is exactly today's mapping.
 inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *pages, unsigned *mappedPages = nullptr,
-                       ArenaMapFail *why = nullptr)
+                       ArenaMapFail *why = nullptr, vsmmu::Tables *pixel = nullptr)
 {
   const auto refuse = [why](ArenaMapFail::Reason r, unsigned index = 0, uint64_t pa = 0) {
     if (why) *why = ArenaMapFail{r, index, pa};
@@ -533,7 +549,7 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
   };
   if (why) *why = ArenaMapFail{};
   const uint32_t arenaBytes = layout.arenaBytes();
-  if (!layoutTables(t, layout) || !pages || !layout.used) return refuse(ArenaMapFail::Layout);
+  if (!layoutTables(t, layout, pixel) || !pages || !layout.used) return refuse(ArenaMapFail::Layout);
   if (layout.used > kSlots) return refuse(ArenaMapFail::Slots, layout.used);
   const unsigned arenaPages = arenaBytes / 4096;
   unsigned mapped = 0;
@@ -543,29 +559,43 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
     const unsigned r = layout.runOf(b.off);
     if (!b.capacity || b.base != layout.runBase(r) || b.runOff != (r ? layout.split : 0) || (b.off & 16383) || b.off < guardEnd)
       return refuse(ArenaMapFail::Placement, n);
+    if (layout.pixelBank && ((b.port == 2) != (r != 0))) return refuse(ArenaMapFail::Placement, n);
     guardEnd = b.off + ((uint64_t(b.capacity) + 16383) & ~16383ull) + 16384;
     if (guardEnd > layout.bytes) return refuse(ArenaMapFail::Guard, n);
     if (layout.runOf(uint32_t(guardEnd - 1)) != r) return refuse(ArenaMapFail::RunCross, n);   // a buffer and its guard stay inside one run
+    if (b.surfaceOnly) {
+      if (!layout.surfaceStart || b.off < layout.surfaceStart || b.type != Raw || !b.index)
+        return refuse(ArenaMapFail::Placement, n);
+      continue;
+    }
+    if (guardEnd > layout.backedBytes()) return refuse(ArenaMapFail::Guard, n);
     const unsigned count = (b.capacity + 4095) / 4096;
     for (unsigned i = 0; i < count; ++i)
       if (!arenaPagePa(pages[b.off / 4096 + i])) return refuse(ArenaMapFail::Unmanaged, b.off / 4096 + i, pages[b.off / 4096 + i]);
     mapped += count;
   }
   for (unsigned r = 0; r < layout.runs(); ++r) {
-    const unsigned first = vsmmu::arenaLeaf(layout.runBase(r)), count = layout.runBytes(r) / 4096;
-    for (unsigned i = 0; i < count; ++i) t.cpu[first + i] = 0;
+    auto &bank = r && layout.pixelBank ? *pixel : t;
+    const unsigned first = bank.leaf(layout.runBase(r)), count = layout.runBytes(r) / 4096;
+    for (unsigned i = 0; i < count; ++i) bank.cpu[first + i] = 0;
   }
   for (unsigned n = 0; n < layout.used; ++n) {
     const auto &b = layout.buf[n];
-    const unsigned leaf = vsmmu::arenaLeaf(b.iova()), start = b.off / 4096, count = (b.capacity + 4095) / 4096;
-    for (unsigned i = 0; i < count; ++i) t.cpu[leaf + i] = vsmmu::pageDesc(pages[start + i]);
+    if (b.surfaceOnly) continue;
+    auto &bank = layout.pixelBank && b.runOff ? *pixel : t;
+    const unsigned leaf = bank.leaf(b.iova()), start = b.off / 4096, count = (b.capacity + 4095) / 4096;
+    for (unsigned i = 0; i < count; ++i) bank.cpu[leaf + i] = vsmmu::pageDesc(pages[start + i]);
   }
-  for (unsigned r = 0; r < layout.runs(); ++r)
+  for (unsigned r = 0; r < layout.runs(); ++r) {
+    auto &bank = r && layout.pixelBank ? *pixel : t;
     for (uint32_t off = 0; off < layout.runBytes(r); off += kArenaGranule)
-      arenaLink(t, layout.runBase(r) + off) = vsmmu::tableDesc(t.pa + uint64_t(vsmmu::arenaLeaf(layout.runBase(r) + off)) * 8);
+      arenaLink(bank, layout.runBase(r) + off) = vsmmu::tableDesc(bank.pa + uint64_t(bank.leaf(layout.runBase(r) + off)) * 8);
+  }
   for (unsigned i = 0; i < arenaPages; ++i) {
     const uint32_t iova = layout.iovaAt(i * 4096);
-    if (vsmmu::walk(t, iova) != (t.cpu[vsmmu::arenaLeaf(iova)] ? pages[i] : 0))
+    const auto &bank = layout.pixelBank && layout.runOf(i * 4096) ? *pixel : t;
+    const uint64_t want = i * 4096 < layout.backedBytes() && bank.cpu[bank.leaf(iova)] ? pages[i] : 0;
+    if (vsmmu::walk(bank, iova) != want)
       return refuse(ArenaMapFail::Walk, i, iova);
   }
   if (mappedPages) *mappedPages = mapped;
@@ -577,17 +607,17 @@ inline bool unmapArena(vsmmu::Tables &t, uint32_t base, uint32_t bytes)
   if (!arenaTables(t, base, bytes)) return false;
   for (uint32_t off = 0; off < bytes; off += kArenaGranule)
     arenaLink(t, base + off) = 0;
-  const unsigned first = vsmmu::arenaLeaf(base);
+  const unsigned first = t.leaf(base);
   for (unsigned i = 0; i < bytes / 4096; ++i)
     t.cpu[first + i] = 0;
   return true;
 }
 // Unmap every run of a layout; nothing is written unless all of its runs' tables are present.
-inline bool unmapLayout(vsmmu::Tables &t, const Layout &layout)
+inline bool unmapLayout(vsmmu::Tables &t, const Layout &layout, vsmmu::Tables *pixel = nullptr)
 {
-  if (!layoutTables(t, layout)) return false;
+  if (!layoutTables(t, layout, pixel)) return false;
   for (unsigned r = 0; r < layout.runs(); ++r)
-    if (!unmapArena(t, layout.runBase(r), layout.runBytes(r))) return false;
+    if (!unmapArena(r && layout.pixelBank ? *pixel : t, layout.runBase(r), layout.runBytes(r))) return false;
   return true;
 }
 } // namespace session

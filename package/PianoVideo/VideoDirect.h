@@ -4,8 +4,8 @@
 // destination IOSurface instead of an arena RAW buffer that the CPU then copies (20-35 ms for one 3840x2160 P010 picture).
 //
 // How: a RAW slot keeps its IOVA, index and size, so the firmware sees the same buffer as before. Only the slot's level-3
-// leaves change: they name the surface's own 4 KiB frames from plane 0 on (the tail of the slot, if the surface is shorter,
-// stays on the arena's pages). That needs the surface to have exactly the VPU's linear layout:
+// leaves change: they name the surface's own 4 KiB frames from plane 0 on. A surface-only slot has invalid leaves outside
+// those frames. That needs the surface to have exactly the VPU's linear layout:
 //   plane 0 on a 4 KiB boundary, both planes at the VPU's byte stride, plane 1 at stride x scanlines after plane 0.
 // CoreVideo builds that layout from ordinary pixel buffer attributes (BytesPerRowAlignment = the VPU's stride alignment,
 // PlaneAlignment = 4096, ExtendedPixelsBottom = scanlines - height): attributes() below. Anything else is copied as before.
@@ -63,27 +63,35 @@ inline bool retargetRaw(vsmmu::Tables &t, const Layout &layout, const Buffer &b,
 {
   // The RAW slot lies inside one run (E6): that run's tables and base are the ones it is retargeted through.
   const unsigned run = layout.runOf(b.off);
-  if (!arenaTables(t, layout.runBase(run), layout.runBytes(run)) || !arenaPages || b.base != layout.runBase(run) ||
+  if (t.pixel != (layout.pixelBank && run != 0) || !arenaTables(t, layout.runBase(run), layout.runBytes(run)) ||
+      b.base != layout.runBase(run) ||
       b.runOff != (run ? layout.split : 0) || b.type != Raw || (b.off & 4095) || !b.capacity ||
-      b.capacity > layout.arenaBytes() || b.off > layout.arenaBytes() - b.capacity)
+      !b.size || b.size > b.capacity || b.capacity > layout.arenaBytes() || b.off > layout.arenaBytes() - b.capacity ||
+      layout.runOf(b.off + b.capacity - 1) != run)
     return false;
   const unsigned first = b.off / 4096, pages = unsigned((uint64_t(b.capacity) + 4095) / 4096);
-  const unsigned leafStart = vsmmu::arenaLeaf(b.iova());
-  if (count > pages || (count && !foreign))
+  const unsigned leafStart = t.leaf(b.iova());
+  if (count > pages || (count && !foreign) ||
+      (b.surfaceOnly && (b.off < layout.surfaceStart || !layout.surfaceStart ||
+                         (count && uint64_t(count) * 4096 < b.size))) ||
+      (!b.surfaceOnly && (!arenaPages || uint64_t(first + pages) * 4096 > layout.backedBytes())))
     return false;
   for (unsigned i = 0; i < count; ++i)
     if (!arenaPagePa(foreign[i])) return false;
-  for (unsigned i = count; i < pages; ++i)
-    if (!arenaPagePa(arenaPages[first + i])) return false;
+  if (!b.surfaceOnly)
+    for (unsigned i = count; i < pages; ++i)
+      if (!arenaPagePa(arenaPages[first + i])) return false;
+  const auto physical = [&](unsigned i) { return i < count ? foreign[i] : b.surfaceOnly ? 0 : arenaPages[first + i]; };
   for (unsigned i = 0; i < pages; ++i) {
     auto &leaf = t.cpu[leafStart + i];
-    const uint64_t want = vsmmu::pageDesc(i < count ? foreign[i] : arenaPages[first + i]);
+    const uint64_t pa = physical(i);
+    const uint64_t want = pa ? vsmmu::pageDesc(pa) : 0;
     if (leaf != want) leaf = want;
   }
   if (firstLeaf) *firstLeaf = leafStart;
   if (leaves) *leaves = pages;
   for (unsigned i = 0; i < pages; ++i)
-    if (vsmmu::walk(t, b.iova() + 4096 * i) != (i < count ? foreign[i] : arenaPages[first + i])) return false;
+    if (vsmmu::walk(t, b.iova() + 4096 * i) != physical(i)) return false;
   return true;
 }
 

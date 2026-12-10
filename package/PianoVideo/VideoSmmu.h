@@ -11,7 +11,7 @@
 // SMMU MMIO), bounded waits, nothing panics) and package/PianoDpu/DpuSmmu.h (the VMSAv8-64 4 KiB-granule table with a 32-bit
 // input (T0SZ 32, the walk from level 1), TCR2 SEP 7 because SEP 0 faults every IOVA with bit 31 set under this hypervisor
 // family, non-cacheable walks over tables cleaned to the PoC, the fault registers). Re-expressed for this case:
-//   - two streams, each an exact stream-match group (mask 0, as the DT gives them), both translating through one fresh bank; the
+//   - two streams, each an exact stream-match group (mask 0, as the DT gives them), with a separate pixel bank when available; the
 //     groups are taken from the highest free ones down (the other kexts take the lowest), and a video stream that already has an
 //     entry (level 1 lists it) is refused, never replaced;
 //   - the table maps the UC region's 4 KiB pages (any physical pages of XNU's RAM) read-write, Normal non-cacheable (MAIR0
@@ -65,10 +65,12 @@ struct Plan {
   uint32_t scr0 = 0, idr0 = 0, idr1 = 0, idr2 = 0;
   unsigned groups = 0, banks = 0, pages = 0, freeGroups = 0, pasize = 0;
   unsigned group[2] = {~0u, ~0u}, bank = ~0u, asid = 0;
+  unsigned streamMask = 3;   // bit k owns group[k] for kStreams[k]
   uint32_t smrFound[2] = {}, s2crFound[2] = {}, sctlrFound = 0, cbarFound = 0, cba2rFound = 0;
   uint32_t bankFound[9] = {};
   const char *error = nullptr;
   uint32_t cb() const { return (pages + bank) * 4096; }
+  bool ownsStream(unsigned k) const { return streamMask & (1u << k); }
 };
 
 inline bool covers(uint32_t smr, uint16_t sid)
@@ -77,11 +79,23 @@ inline bool covers(uint32_t smr, uint16_t sid)
   return ((smr ^ sid) & 0x7fffu & ~mask) == 0;
 }
 
-// The optional note receives the one read-only diagnostic line below (video-multi 4b); callers that omit it see no change.
+template <class Read>
+void snapshotBank(Plan &p, Read rd)
+{
+  p.asid = p.bank;
+  p.sctlrFound = rd(p.cb() + kSctlr);
+  p.cbarFound = rd(cbarOffset(p.bank));
+  p.cba2rFound = rd(cba2rOffset(p.bank));
+  for (unsigned i = 0; i < 9; ++i) p.bankFound[i] = rd(p.cb() + kBankWords[i]);
+}
+
+// Plan both banks from the same stream-group scan. Leave the primary plan owning both
+// groups until the caller has successfully allocated the optional pixel table.
 template <class Read, class Note = void (*)(const char *)>
-Plan plan(Read rd, Note note = [](const char *) {})
+Plan plan(Read rd, Note note = [](const char *) {}, Plan *pixel = nullptr)
 {
   Plan p;
+  if (pixel) *pixel = Plan{};
   p.scr0 = rd(kScr0);
   p.idr0 = rd(kIdr0);
   p.idr1 = rd(kIdr1);
@@ -133,23 +147,18 @@ Plan plan(Read rd, Note note = [](const char *) {})
     p.error = "fewer than two free stream-match groups";
     return p;
   }
-  for (unsigned b = p.banks - 1; b-- > 0;) {   // banks - 2 down to 0
-    if ((used[b / 32] >> (b % 32)) & 1u) continue;
-    if (rd((p.pages + b) * 4096 + kSctlr) & kSctlrM) continue;   // translation on: someone's
-    p.bank = b;
-    break;
-  }
-  if (p.bank == ~0u) {
+  unsigned freeBank[128], freeBankCount = 0;
+  for (unsigned b = p.banks - 1; b-- > 0;)    // banks - 2 down to 0
+    if (!((used[b / 32] >> (b % 32)) & 1u) && !(rd((p.pages + b) * 4096 + kSctlr) & kSctlrM)) freeBank[freeBankCount++] = b;
+  if (!freeBankCount) {
     p.error = "no free context bank";
     return p;
   }
+  p.bank = freeBank[0];
   // The one read-only line, logged once when the bank is planned (video-multi 4b): every bank below the top that no valid
   // group translates through and whose SCTLR.M is clear, exactly as the search above decided "free", in its walk order
   // (high to low). These reads touch nothing; note defaults to a no-op for callers that pass no sink.
   {
-    unsigned freeBank[128], freeBankCount = 0;
-    for (unsigned b = p.banks - 1; b-- > 0;)
-      if (!((used[b / 32] >> (b % 32)) & 1u) && !(rd((p.pages + b) * 4096 + kSctlr) & kSctlrM)) freeBank[freeBankCount++] = b;
     char line[640];
     int at = snprintf(line, sizeof line, "smmu: video plan bank %u groups %u/%u free-banks %u [",
                       p.bank, p.group[0], p.group[1], freeBankCount);
@@ -167,11 +176,13 @@ Plan plan(Read rd, Note note = [](const char *) {})
     p.smrFound[k] = rd(smrOffset(p.group[k]));
     p.s2crFound[k] = rd(s2crOffset(p.group[k]));
   }
-  p.asid = p.bank;   // Same shared ASID namespace contract as PianoWifi.
-  p.sctlrFound = rd(p.cb() + kSctlr);
-  p.cbarFound = rd(cbarOffset(p.bank));
-  p.cba2rFound = rd(cba2rOffset(p.bank));
-  for (unsigned i = 0; i < 9; ++i) p.bankFound[i] = rd(p.cb() + kBankWords[i]);
+  snapshotBank(p, rd);
+  if (pixel && freeBankCount > 1) {
+    *pixel = p;
+    pixel->bank = freeBank[1];
+    pixel->streamMask = 2;
+    snapshotBank(*pixel, rd);
+  }
   return p;
 }
 
@@ -195,6 +206,8 @@ constexpr unsigned sessionTablePages(uint32_t bytes, uint32_t base = session::kA
                            : kLowTableStart + (base - kIovaLowBase + bytes) / session::kArenaGranule;
 }
 constexpr unsigned kMaxSessionTablePages = kLowTableStart + session::kLowIovaBytes / session::kArenaGranule;
+constexpr unsigned kPixelTableStart = 5;   // L1, then one L2 per GiB of the 32-bit aperture
+constexpr unsigned kPixelTablePages = kPixelTableStart + session::kPixelIovaBytes / session::kArenaGranule;
 constexpr unsigned arenaLeaf(uint32_t iova)
 {
   return iova >= kIovaBase ? kArenaTableStart * 512 + (iova - session::kArenaBase) / 4096
@@ -212,6 +225,11 @@ struct Tables {
   uint64_t *cpu = nullptr;   // pageCount x 512 descriptors, cleaned before the SMMU walks
   uint64_t pa = 0;           // of page 0; 4 KiB aligned, all table pages contiguous
   unsigned pageCount = kTablePages;
+  bool pixel = false;
+  unsigned l2(uint32_t iova) const { return pixel ? 1 + (iova >> 30) : arenaL2(iova); }
+  unsigned leaf(uint32_t iova) const {
+    return pixel ? kPixelTableStart * 512 + (iova - session::kPixelIovaBase) / 4096 : arenaLeaf(iova);
+  }
 };
 // Why validTableStorage()/build() refused (diagnostics only: the verdicts do not depend on it). reason names the check that refused:
 //   Cpu        the table has no CPU mapping
@@ -254,7 +272,8 @@ inline bool validTableStorage(const Tables &t, BuildFail *why = nullptr)
   };
   if (why) *why = BuildFail{};
   if (!t.cpu) return refuse(BuildFail::Cpu, 0, t.pa);
-  if (t.pageCount < kTablePages || t.pageCount > kMaxSessionTablePages) return refuse(BuildFail::PageCount, t.pageCount, t.pa);
+  if (t.pixel ? t.pageCount != kPixelTablePages : t.pageCount < kTablePages || t.pageCount > kMaxSessionTablePages)
+    return refuse(BuildFail::PageCount, t.pageCount, t.pa);
   if (t.pa >= top) return refuse(BuildFail::TopBound, t.pageCount, t.pa);
   if (uint64_t(t.pageCount) * 4096 > top - t.pa) return refuse(BuildFail::TopFit, t.pageCount, t.pa);
   for (unsigned i = 0; i < t.pageCount; ++i)
@@ -270,6 +289,11 @@ inline bool build(Tables &t, const uint64_t *pages, unsigned count, uint64_t scr
     if (why) *why = BuildFail{r, index, pa, dramTop()};
     return false;
   };
+  if (t.pixel) {
+    for (unsigned i = 0; i < t.pageCount * 512; ++i) t.cpu[i] = 0;
+    for (unsigned i = 0; i < 4; ++i) t.cpu[i] = tableDesc(t.pa + (1 + i) * 4096);
+    return true;
+  }
   if (!pages || count != kUcPages) return refuse(BuildFail::Count, count, t.pa);
   for (unsigned i = 0; i < count; ++i)
     if (!arenaPagePa(pages[i])) return refuse(BuildFail::UcPage, i, pages[i]);
@@ -333,16 +357,18 @@ const char *available(const Plan &p, O &ops)
   if (rd(kScr0) != p.scr0 || rd(kIdr0) != p.idr0 || rd(kIdr1) != p.idr1 || rd(kIdr2) != p.idr2)
     return "SMMU geometry changed since plan";
   for (unsigned k = 0; k < 2; ++k)
-    if (rd(smrOffset(p.group[k])) != p.smrFound[k] || rd(s2crOffset(p.group[k])) != p.s2crFound[k])
+    if (p.ownsStream(k) && (rd(smrOffset(p.group[k])) != p.smrFound[k] || rd(s2crOffset(p.group[k])) != p.s2crFound[k]))
       return "a selected stream group changed since plan";
-  if (rd(p.cb() + kSctlr) != p.sctlrFound || rd(cbarOffset(p.bank)) != p.cbarFound || rd(cba2rOffset(p.bank)) != p.cba2rFound)
+  if ((p.sctlrFound & kSctlrM) || rd(p.cb() + kSctlr) != p.sctlrFound ||
+      rd(cbarOffset(p.bank)) != p.cbarFound || rd(cba2rOffset(p.bank)) != p.cba2rFound)
     return "the selected bank changed since plan";
   for (unsigned i = 0; i < 9; ++i)
     if (rd(p.cb() + kBankWords[i]) != p.bankFound[i]) return "the selected S1 bank words changed since plan";
   for (unsigned g = 0; g < p.groups; ++g) {
     const uint32_t smr = rd(smrOffset(g));
     if (!(smr & 0x80000000u)) continue;
-    if (covers(smr, kStreamFirst) || covers(smr, kStreamSecond)) return "a video SID acquired a route since plan";
+    for (unsigned k = 0; k < 2; ++k)
+      if (p.ownsStream(k) && covers(smr, kStreams[k])) return "a video SID acquired a route since plan";
     const uint32_t s2cr = rd(s2crOffset(g));
     if ((s2cr & 0x300ffu) == p.bank) return "the selected bank acquired a stream since plan";
   }
@@ -362,7 +388,7 @@ const char *owners(const Plan &p, O &ops, uint64_t &stamp)
   stamp = 1469598103934665603ull;
   auto mix = [&](uint32_t v) { stamp = (stamp ^ v) * 1099511628211ull; };
   for (unsigned g = 0; g < p.groups; ++g) {
-    if (g == p.group[0] || g == p.group[1]) continue;
+    if ((p.ownsStream(0) && g == p.group[0]) || (p.ownsStream(1) && g == p.group[1])) continue;
     mix(ops.rd(kSmmu + smrOffset(g)));
     mix(ops.rd(kSmmu + s2crOffset(g)));
   }
@@ -453,11 +479,13 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
   if (conflict || before != after) return conflict ? conflict : "other SMMU owners changed during bank apply";
   // Recheck the selected groups immediately before publishing. Program and verify BOTH S2CRs before either SMR.
   for (unsigned k = 0; k < 2; ++k) {
+    if (!p.ownsStream(k)) continue;
     const unsigned g = p.group[k];
     if (ops.rd(kSmmu + smrOffset(g)) != p.smrFound[k] || ops.rd(kSmmu + s2crOffset(g)) != p.s2crFound[k])
       return "a selected group changed during bank apply";
   }
   for (unsigned k = 0; k < 2; ++k) {
+    if (!p.ownsStream(k)) continue;
     const unsigned g = p.group[k];
     done.group[k] = true;
     ops.wr(kSmmu + s2crOffset(g), p.bank, "smmu S2CR: translate through our bank");
@@ -465,6 +493,7 @@ const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
       return "a stream's S2CR type/bank do not read back";
   }
   for (unsigned k = 0; k < 2; ++k) {
+    if (!p.ownsStream(k)) continue;
     const unsigned g = p.group[k];
     ops.hw.note("smmu: S2CR group %u TYPE/bank verified attributes want 00000000 got %08x", g,
                 ops.rd(kSmmu + s2crOffset(g)) & kS2crAttrs);

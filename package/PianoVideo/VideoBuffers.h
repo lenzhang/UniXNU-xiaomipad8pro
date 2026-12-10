@@ -20,6 +20,9 @@ constexpr uint32_t kArenaGranule = 2 * 1024 * 1024;
 constexpr uint32_t kArenaIovaBytes = kIovaLimit - kArenaBase;
 constexpr uint32_t kLowIovaBytes = kIovaBase - kIovaLowBase;
 constexpr uint32_t kIovaWindowBytes = kArenaIovaBytes + kLowIovaBytes;
+// The vendor pixel context reserves the first MiB. Start on the next complete L3 span.
+constexpr uint32_t kPixelIovaBase = kArenaGranule;
+constexpr uint32_t kPixelIovaBytes = kIovaLimit - kPixelIovaBase;
 static_assert(!(kLowIovaBytes % kArenaGranule) && kIovaLowBase % kArenaGranule == 0, "the LOW range: whole 2 MiB blocks");
 constexpr uint32_t roundedArenaBytes(uint64_t bytes)
 {
@@ -42,6 +45,11 @@ constexpr bool lowRange(uint32_t base, uint32_t bytes)
 constexpr bool arenaRange(uint32_t base, uint32_t bytes)
 {
   return bytes && (bytes % kArenaGranule == 0) && (base % kArenaGranule == 0) && (highRange(base, bytes) || lowRange(base, bytes));
+}
+constexpr bool pixelRange(uint32_t base, uint32_t bytes)
+{
+  return bytes && !(bytes % kArenaGranule) && !(base % kArenaGranule) &&
+         base >= kPixelIovaBase && base < kIovaLimit && bytes <= kIovaLimit - base;
 }
 constexpr unsigned kMaxN = 64, kSlots = 141;
 // The kernel views an arena on physical pages takes (VideoArena.h PageArena): one per Bitstream slot (a decoder layout has two,
@@ -68,6 +76,7 @@ constexpr uint32_t scratchBytes(unsigned i, unsigned n)
 struct Buffer {
   uint32_t type = 0, index = 0, off = 0, capacity = 0, size = 0, port = 0;
   bool queued = false, pendingRelease = false, readonly = false, released = false;
+  bool surfaceOnly = false;    // invalid leaves until a destination is wired under this RAW slot
   uint32_t base = kArenaBase;   // the IOVA of the start of the buffer's run
   uint32_t runOff = 0;          // the layout offset where that run starts (0, or Layout::split for the pixel run)
   uint32_t iova() const { return base + (off - runOff); }
@@ -81,6 +90,8 @@ struct Layout {
   // non-pixel buffers [0, split) at base, run 1 the DPB/RAW pairs [split, arenaBytes()) at base2. Page i of the backing is the
   // same page in both views; only the IOVA of a run's first page differs.
   uint32_t split = 0, base2 = 0;
+  uint32_t surfaceStart = 0;
+  bool pixelBank = false;
   bool general = false;
   bool hevc = false;
   bool vp9 = false;
@@ -94,7 +105,11 @@ struct Layout {
   Av1Geometry av1Geometry;
   // Back the full capacity layout, including both scratch generations,
   // Ncap DPB/RAW pairs and guards, rounded to one L3 table's coverage.
-  uint32_t arenaBytes() const { return split ? roundedSpanBytes(bytes) : roundedArenaBytes(bytes); }
+  uint32_t arenaBytes() const {
+    if (pixelBank) return (bytes + kArenaGranule - 1) & ~(kArenaGranule - 1);
+    return split ? roundedSpanBytes(bytes) : roundedArenaBytes(bytes);
+  }
+  uint32_t backedBytes() const { return surfaceStart ? surfaceStart : arenaBytes(); }
   unsigned runs() const { return split ? 2 : 1; }
   unsigned runOf(uint32_t off) const { return split && off >= split ? 1 : 0; }
   uint32_t runBase(unsigned r) const { return r ? base2 : base; }
@@ -112,7 +127,9 @@ struct Layout {
     const uint32_t total = arenaBytes();
     if (!split || !total || split >= total) return false;
     const uint32_t n1 = split, n2 = total - split;
-    if (!arenaRange(b1, n1) || !arenaRange(b2, n2) || (uint64_t(b1) < uint64_t(b2) + n2 && uint64_t(b2) < uint64_t(b1) + n1)) return false;
+    if (!arenaRange(b1, n1)) return false;
+    if (pixelBank ? !pixelRange(b2, n2) :
+        !arenaRange(b2, n2) || (uint64_t(b1) < uint64_t(b2) + n2 && uint64_t(b2) < uint64_t(b1) + n1)) return false;
     base = b1;
     base2 = b2;
     for (unsigned i = 0; i < used; ++i) {
@@ -229,6 +246,8 @@ struct Layout {
     used = bytes = 0;
     base = kArenaBase;
     split = base2 = 0;
+    surfaceStart = 0;
+    pixelBank = false;
     const uint32_t input = inputBytes();
     if (!add(Bitstream, 0, input, 1) || !add(Bitstream, 1, input, 1) || !add(Persist, 0, persistBytes(), 0))
       return false;
@@ -247,6 +266,41 @@ struct Layout {
       if (!add(Dpb, i, dpbBytes(), 2) || !add(Raw, i, rawBytes(), 2))
         return false;
     return used == 3 + 2 * scratchCount() + 2 * maxN();
+  }
+  // HFI RAW-port buffers belong to the pixel context, including encoder RAW/VPSS.
+  // Keep surface-only RAW slots at the end so the backing descriptor ends before them.
+  bool splitBanks(bool directOutput)
+  {
+    if (!used || used > kSlots) return false;
+    const auto rank = [directOutput](const Buffer &b) {
+      return b.port != 2 ? 0u : directOutput && b.type == Raw && b.index != 0 ? 2u : 1u;
+    };
+    for (unsigned i = 1; i < used; ++i) {
+      const Buffer b = buf[i];
+      unsigned j = i;
+      for (; j && rank(buf[j - 1]) > rank(b); --j) buf[j] = buf[j - 1];
+      buf[j] = b;
+    }
+    bytes = split = base2 = surfaceStart = 0;
+    base = kArenaBase;
+    pixelBank = true;
+    for (unsigned i = 0; i < used; ++i) {
+      auto &b = buf[i];
+      if (rank(b) && !split) {
+        split = roundedArenaBytes(bytes);
+        if (!split) return false;
+        bytes = split;
+      }
+      b.surfaceOnly = rank(b) == 2;
+      if (b.surfaceOnly && !surfaceStart) surfaceStart = bytes;
+      b.off = bytes;
+      b.runOff = split;
+      b.base = base;
+      const uint64_t end = bytes + ((uint64_t(b.capacity) + 16383) & ~16383ull) + 16384;
+      if (end - split > (split ? kPixelIovaBytes : kArenaIovaBytes)) return false;
+      bytes = uint32_t(end);
+    }
+    return split != 0;
   }
   Buffer *find(uint32_t type, uint32_t index)
   {
@@ -267,7 +321,7 @@ struct Layout {
     if (page >= arenaBytes() / 4096) return false;
     const uint32_t off = page * 4096;
     for (unsigned i = 0; i < used; ++i)
-      if (off >= buf[i].off && off - buf[i].off < ((uint64_t(buf[i].capacity) + 4095) & ~4095ull))
+      if (!buf[i].surfaceOnly && off >= buf[i].off && off - buf[i].off < ((uint64_t(buf[i].capacity) + 4095) & ~4095ull))
         return true;
     return false;
   }
