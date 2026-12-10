@@ -502,6 +502,22 @@ static unsigned countSnapshots(uint32_t pid) {
   return found;
 }
 
+// The decision lines of a captured log by kind: the refused first lines (the summary line carries the same
+// decision words, so it is told apart first), the summary lines, the per-message trace lines ("received count")
+// and the accepted decision lines.
+struct NoteLines { unsigned full = 0, summary = 0, perMessage = 0, dispatched = 0; };
+static NoteLines noteLines(const std::vector<std::string> &log) {
+  NoteLines n;
+  for (const auto &line : log) {
+    const bool refused = line.find("decision host-transport-rejected status ") != std::string::npos;
+    if (refused && line.find("summary pid ") != std::string::npos) ++n.summary;
+    else if (refused) ++n.full;
+    if (line.find("received count ") != std::string::npos) ++n.perMessage;
+    if (line.find("decision host-dispatched status 0") != std::string::npos) ++n.dispatched;
+  }
+  return n;
+}
+
 static void refusedNoteTests() {
   const int parkStatus = -12903;   // kBadState: the parked/lease-pending dfrm answer
   {
@@ -560,6 +576,34 @@ static void refusedNoteTests() {
     CHECK(dispatched == 1);     // the accepted one's own decision line
     CHECK(refusedFull == 1);    // the refused one keeps today's full line
     CHECK(countSnapshots(104) == 2);   // the accepted message (every one) and the refused first
+    pianovideo::decodeQuiet = 1;
+    ioLogCapture = nullptr;
+  }
+  {
+    // Under the frame log the bound is the same: a burst of refusals keeps the first refusal's full line
+    // once and adds nothing until a summary is due, while every message keeps its per-message trace line
+    // and an accepted one its own decision line.
+    ParavirtClient parked(105);
+    std::vector<std::string> log;
+    ioLogCapture = &log;
+    pianovideo::decodeQuiet = 0;
+    stubHostRc = parkStatus;
+    testClockMs = 1;
+    for (unsigned i = 0; i < 500; ++i) sendDfrm(parked, 401);
+    NoteLines lines = noteLines(log);
+    CHECK(lines.full == 1 && lines.summary == 0);   // the frame log used to log every quiet refusal again
+    CHECK(lines.perMessage == 500);
+    testClockMs = 61000;   // one window later the next refusal is the summary
+    sendDfrm(parked, 401);
+    lines = noteLines(log);
+    CHECK(lines.full == 1 && lines.summary == 1 && lines.perMessage == 501);
+    CHECK(log.back() == "PianoVideoVT V5c: send-event request 401 flags 1 decision host-transport-rejected status -12903 summary pid 105 refusals 500\n");
+    stubHostRc = 0;
+    sendDfrm(parked, 402);
+    lines = noteLines(log);
+    CHECK(lines.full == 1 && lines.summary == 1 && lines.perMessage == 502 && lines.dispatched == 1);
+    CHECK(log.back() == "PianoVideoVT V5c: send-event request 402 flags 1 decision host-dispatched status 0\n");
+    testClockMs = 0;
     pianovideo::decodeQuiet = 1;
     ioLogCapture = nullptr;
   }
@@ -700,5 +744,5 @@ int main() {
     CHECK(!vtcontract::jpegReply(jh,reply,67)); // a reply that does not fit is refused whole, never truncated
   }
   formatScratchTests();
-  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PV-JPEG-no-hardware PASS; refused-note 3/3; format scratch 9/9");return 0;
+  if(failures)return 1;std::puts("PianoVideo V9 contract: AVC regression HEVC fdsc index112/string profiles metadata sync flags protection DRC layout PV-JPEG-no-hardware PASS; refused-note 4/4; format scratch 9/9");return 0;
 }

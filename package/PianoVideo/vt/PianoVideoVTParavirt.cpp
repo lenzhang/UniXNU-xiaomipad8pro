@@ -362,9 +362,10 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     const uint32_t seq = droidvm_vtpv_messages;
     droidvm_vtpv_messages = seq + 1;
     const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, surfaceCount) : -1;
-    // Row 66 R1: the refused-message note and its trace snapshot. A refused message snapshots only
-    // on this pid's first refusal and on each summary line, never per message; an accepted message
-    // keeps its per-message snapshot under the frame log, as before.
+    // Row 66 R1: the refused-message note and its trace snapshot. A refused message is noted and
+    // snapshots only on this pid's first refusal and on each summary line, never per message, the
+    // frame log or not; an accepted message keeps its per-message snapshot and decision line under
+    // the frame log, as before.
     uint32_t since = 0;
     const RefusedNoteKind note = rc ? refusedNote(ownerPid, &since) : RefusedNoteQuiet;
     if (rc ? note != RefusedNoteQuiet : trace) {
@@ -388,7 +389,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
         IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
     else if (note == RefusedNoteSummary)
         IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision host-transport-rejected status %d summary pid %d refusals %u\n",checked.request,checked.flags,rc,ownerPid,since);
-    else if (trace)
+    else if (trace && !rc)   // a quiet refusal is not logged again under the frame log: its note was the first line or will be a summary
         IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
     IOFree(bytes, length);
     *status = uint64_t(int64_t(rc));
