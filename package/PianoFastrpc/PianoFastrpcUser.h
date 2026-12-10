@@ -25,15 +25,9 @@ typedef struct {
 /* INVOKE on the kernel's unsigned PD (the mainline refuses handle 1 for userland with EPERM, and so does this).
  * The args' bounce buffers are owned by the caller; inline outputs are written back into them before the return.
  * wire is the caller's staging array (kMaxArgs PfWireArg, heap-owned by the user client under gUserLock): the
- * marshalling never builds it on the stack, the way the 16 KiB kernel stack demanded after pad2's overflow. */
-int pf_uc_invoke(uint32_t handle, uint32_t sc, PfKernArg *args, uint32_t n, PfWireArg *wire);
-
-/* The invoke return's ABI across the user client (the NPU lane's S4): pf_uc_invoke answers 0, a small positive
- * transport errno, or the DSP's raw retval (a negative AEE code or a DSP-shaped 0x8000xxxx). The DSP's own AEE
- * group makes its failures 0x8000xxxx, so the small-positive range stays reserved for errnos here. Sets
- * *retval to the value the structure output carries (the errno negated when one applies) and returns the errno,
- * 0 when the retval is data and the method answers success. */
-int pf_uc_invoke_result(int rv, int32_t *retval);
+ * marshalling never builds it on the stack, the way the 16 KiB kernel stack demanded after pad2's overflow.
+ * The return value is a host errno. On success, retval receives the raw DSP status, including small positive codes. */
+int pf_uc_invoke(uint32_t handle, uint32_t sc, PfKernArg *args, uint32_t n, PfWireArg *wire, int32_t *retval);
 
 #ifdef __cplusplus
 } /* extern "C" */

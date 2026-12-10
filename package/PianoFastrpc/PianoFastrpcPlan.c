@@ -84,15 +84,3 @@ int pf_park_request(int32_t *state) {
     *state = PF_PARK_RETRY;
     return 1;
 }
-
-/* The invoke return's ABI across the user client (the contract lives in PianoFastrpcUser.h; the S4 userland reads
- * the DSP's retval so a remote error names itself): small positives are transport errnos, everything else is the
- * remote retval passed through as data. */
-int pf_uc_invoke_result(int rv, int32_t *retval) {
-    if (rv > 0 && rv < 0x100) {              /* EPIPE 32, ETIMEDOUT 60, EINVAL 22, ... */
-        if (retval) *retval = -rv;
-        return rv;
-    }
-    if (retval) *retval = (int32_t)rv;       /* 0, a negative AEE code, or a DSP-shaped 0x8000xxxx: data */
-    return 0;
-}

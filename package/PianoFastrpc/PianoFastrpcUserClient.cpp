@@ -97,7 +97,7 @@ IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void
         bounces[i] = kern[i].bounce;
         if (!output && (rc = ucErr(bounce(self->fTask, arg.ptr, (uint32_t)arg.length, kern[i].bounce, kIODirectionIn)))) break;
     }
-    if (!rc) rc = pf_uc_invoke_result(pf_uc_invoke(in->handle, in->sc, kern, in->n, scratch->wire), &out.retval);
+    if (!rc) rc = pf_uc_invoke(in->handle, in->sc, kern, in->n, scratch->wire, &out.retval);
     if (!rc) {
         for (uint32_t i = 0; i < in->n && !rc; ++i) {
             if (kern[i].mapped || !kern[i].output || !kern[i].bounce) continue;
@@ -110,7 +110,7 @@ IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void
     out.retval = rc ? -rc : out.retval;
     if (args->structureOutput && args->structureOutputSize >= sizeof out)
         memcpy(args->structureOutput, &out, sizeof out);
-    return rc ? kIOReturnError : kIOReturnSuccess;
+    return rc == ETIMEDOUT ? kIOReturnTimeout : rc ? kIOReturnError : kIOReturnSuccess;
 }
 
 IOReturn PianoFastrpcUserClient::methodAlloc(PianoFastrpcUserClient *self, void *, IOExternalMethodArguments *args) {
@@ -211,6 +211,7 @@ IOReturn PianoFastrpcUserClient::clientClose() {
     fClosed = true;
     pf_uc_release_buffers(this);
     IOLockUnlock(lock);
+    // Only this connection ends. The provider owns the shared PD and listener.
     terminate();
     return kIOReturnSuccess;
 }

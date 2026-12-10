@@ -120,6 +120,18 @@ static void missing(PfServe *c, const char *path) {
     }
 }
 
+static int32_t unknown_call(PfServe *c, uint32_t handle, uint32_t method, const char *name) {
+    c->unknown++;
+    c->unknown_handle = handle;
+    c->unknown_method = method;
+    c->unknown_call = c->calls;
+    uint32_t i = 0;
+    for (; i < sizeof c->note - 1 && name[i]; ++i)
+        c->note[i] = name[i] >= 32 && name[i] < 127 && name[i] != '"' ? name[i] : '.';
+    c->note[i] = 0;
+    return PF_EUNSUPPORTED;
+}
+
 static void print(PfServe *c, const uint8_t *p, uint32_t n) {
     if (!c->fs.print) return;
     char line[180];
@@ -361,40 +373,55 @@ static int32_t apps_std(PfServe *c, const PfCall *k) {
         c->refused++;
         return PF_EUNSUPPORTED;
     case 31: return std_stat(c, k);
-    default:
-        c->unknown++;
+    case 34: case 35: case 36:                    /* fd-based mmap I/O requires the Linux fd map protocol */
+        // _rtld_map_object recognizes bare 20 from fopen_with_env_fd and retries via the stream ABI.
+        c->file_map_fallbacks++;
         return PF_EUNSUPPORTED;
+    default: return unknown_call(c, PF_LOCAL_STD, k->method, "apps_std");
     }
 }
 
 static int32_t apps_remotectl(PfServe *c, const PfCall *k) {
-    if (k->out_count < 2) return PF_EBADPARM;
     if (k->method == 0) {                           /* open */
-        if (k->in_count < 2 || !text_arg(&k->in[1]) || k->out[0].n < 8) return PF_EBADPARM;
+        if (k->in_count < 2 || !text_arg(&k->in[1]) || k->out_count < 2 || k->out[0].n < 8)
+            return PF_EBADPARM;
         const char *name = (const char *)k->in[1].p;
         const uint32_t handle = same(name, "apps_std") ? PF_LOCAL_STD :
-                                same(name, "apps_mem") ? PF_LOCAL_MEM : 0;
+                                same(name, "apps_mem") ? PF_LOCAL_MEM :
+                                same(name, "adspmsgd_apps") ? PF_LOCAL_MSGD : 0;
         if (!handle) {
-            c->unknown++;
-            print(c, k->in[1].p, k->in[1].n);
-            return 5;                               /* Android's answer for an unknown name */
+            unknown_call(c, PF_LOCAL_REMOTECTL, k->method, name);
+            return 5;                               /* reverse-module lookup failed */
         }
         p32(k->out[0].p, handle);
         return PF_OK;
     }
-    if (k->method == 1) return PF_OK;               /* close */
-    return PF_EUNSUPPORTED;
+    if (k->method == 1) return k->out_count >= 2 ? PF_OK : PF_EBADPARM;
+    return unknown_call(c, PF_LOCAL_REMOTECTL, k->method, "apps_remotectl");
+}
+
+/* adspmsgd_apps.log uses a counted byte sequence. The backend prints a bounded, sanitized prefix. */
+static int32_t apps_msgd(PfServe *c, const PfCall *k) {
+    if (k->method != 0) return unknown_call(c, PF_LOCAL_MSGD, k->method, "adspmsgd_apps");
+    if (k->in_count < 2 || k->in[0].n < 4) return PF_EBADPARM;
+    const uint32_t length = g32(k->in[0].p);
+    if (length > k->in[1].n) return PF_EBADPARM;
+    if (length) print(c, k->in[1].p, length);
+    return PF_OK;
 }
 
 /* apps_mem's map64: pool bytes at an address the ops callback picked, made known with the init handle's mmap. */
 static int32_t apps_mem(PfServe *c, const PfCall *k) {
     if (k->method == 3) return PF_OK;               /* unmap64: the pages stay the DSP's until the session ends */
-    if (k->method != 2 || k->in_count < 1 || k->in[0].n < 32 || k->out_count < 1 || k->out[0].n < 16)
+    if (k->method > 7) return unknown_call(c, PF_LOCAL_MEM, k->method, "apps_mem");
+    if (k->method != 2)
         return PF_EUNSUPPORTED;
+    if (k->in_count < 1 || k->in[0].n < 32 || k->out_count < 1 || k->out[0].n < 16)
+        return PF_EBADPARM;
     const uint32_t rflags = g32(k->in[0].p + 8);
     const uint64_t asked = g64(k->in[0].p + 24);
+    if (!(rflags & PF_MMAP_ADD_PAGES) || !asked || asked > UINT64_MAX - 0xfffull) return PF_ENOMEMORY;
     const uint64_t length = (asked + 0xfffull) & ~0xfffull;
-    if (!(rflags & PF_MMAP_ADD_PAGES) || !length) return PF_ENOMEMORY;
     uint64_t dsp = 0, pa = 0;
     if (c->fs.memmap(c->fs.ctx, length, &pa, &dsp)) return PF_ENOMEMORY;
     c->heap_used += length;
@@ -414,10 +441,8 @@ int32_t pf_serve_call(PfServe *c, uint32_t handle, uint32_t sc, uint32_t length,
     case PF_LOCAL_REMOTECTL: rc = apps_remotectl(c, call); break;
     case PF_LOCAL_STD: rc = apps_std(c, call); break;
     case PF_LOCAL_MEM: rc = apps_mem(c, call); break;
-    default:
-        c->unknown++;
-        rc = PF_EUNSUPPORTED;
-        break;
+    case PF_LOCAL_MSGD: rc = apps_msgd(c, call); break;
+    default: rc = unknown_call(c, handle, call->method, "?"); break;
     }
     if (rc) c->out_length = 0;
     c->result = rc;

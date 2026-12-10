@@ -122,3 +122,10 @@ int pf_pool_holds(const PfPool *p, uint64_t off, uint64_t bytes) {
     }
     return 1;
 }
+
+int pf_pool_retire_invoke(PfPool *pool, PfLateInvoke *late, uint64_t context) {
+    if (!context || late->context != context) return 0;
+    if (pf_pool_free(pool, late->offset, late->bytes)) return 0;
+    late->context = 0;
+    return 1;
+}

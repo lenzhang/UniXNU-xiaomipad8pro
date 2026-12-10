@@ -45,6 +45,7 @@ enum {PF_OK = 0, PF_EFAILED = 1, PF_ENOMEMORY = 2, PF_EBADPARM = 14, PF_EUNSUPPO
 #define PF_LOCAL_REMOTECTL 0u
 #define PF_LOCAL_STD 1u
 #define PF_LOCAL_MEM 2u
+#define PF_LOCAL_MSGD 3u
 
 typedef struct {
     uint8_t used;
@@ -76,11 +77,13 @@ typedef struct {
     int32_t result;
     uint32_t out_length;
     uint64_t heap_used;
-    char note[PF_SERVE_PATH_MAX];      /* the first missing path, for the status line */
+    char note[PF_SERVE_PATH_MAX];      /* the last unknown module, or the first missing path */
     char path[PF_SERVE_PATH_MAX];      /* the fopen_with_env candidate; the serve thread's scratch (one serveThread,
                                         * so no lock: the 16 KiB kernel stack stays clear of the path buffers) */
     /* counters */
     uint32_t calls, opens, missing, reads, refused, unknown;
+    uint32_t unknown_handle, unknown_method, unknown_call;
+    uint32_t file_map_fallbacks;
     uint64_t bytes;
 } PfServe;
 

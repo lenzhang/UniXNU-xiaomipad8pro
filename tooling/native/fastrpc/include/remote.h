@@ -13,9 +13,8 @@
 //   - createstaticpd/attachguestos/geteventfd names and the control/session interfaces answer
 //     AEE_EUNSUPPORTED: the PD lifecycle is kernel-side at S3.
 //   - remote_handle_invoke returns 0 on success; a transport failure answers a positive errno (EIO, EPIPE,
-//     ETIMEDOUT — the user client's kr mapping); the DSP's own retval passes through unchanged (a negative
-//     AEE code or the DSP's 0x8000xxxx group). The kernel ABI pins the split (package/PianoFastrpc/
-//     PianoFastrpcUser.h, pf_uc_invoke_result): small positives are reserved for errnos.
+//     ETIMEDOUT — the user client's kr mapping). The DSP's raw status travels in the IOKit reply on
+//     transport success, including positive DSP errors.
 //   - Handles are 32-bit values as upstream's remote_handle; remote_handle64 aliases them (upstream treats
 //     the 64-bit handle as an opaque local token — here both are the DSP handle).
 //   - The per-buffer ceiling is 8 MiB (the kernel pool's allocation limit).

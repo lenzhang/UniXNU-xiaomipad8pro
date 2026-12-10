@@ -31,8 +31,7 @@ PfTransport *pf_port_transport(void) {
 #define PF_RMID_CLOSE 1u
 #define PF_DLERROR_BYTES 64u
 
-/* The one invoke through the transport: builds the message, runs it, answers 0 with *retval set (the
- * DSP's retval, errnos negated when the transport failed) — the pf_uc_invoke_result contract's user side. */
+/* The invoke returns the transport status. The output carries the raw DSP status or negated transport errno. */
 static int transportInvoke(struct PfDspInvokeIn *in, struct PfDspInvokeOut *out) {
     PfTransport *t = pf_port_transport();
     if (!t || !t->invoke) return PF_AEE_ECONNREFUSED;
@@ -84,7 +83,7 @@ static int invokeCommon(remote_handle h, uint32_t sc, remote_arg *pra) {
     struct PfDspInvokeOut out;
     rc = transportInvoke(&in, &out);
     if (rc) return rc;                    /* a transport errno (positive); the retval carried it negated */
-    return out.retval;                    /* 0, or the DSP's retval (negative AEE / 0x8000xxxx) */
+    return out.retval;                    /* the DSP's raw status */
 }
 
 int remote_handle_invoke(remote_handle h, uint32_t dwScalars, remote_arg *pra) {

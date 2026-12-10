@@ -9,8 +9,8 @@
 // (the 40/16-byte layouts, the context word's id/seq/pd fields and the PD-exit sentinel), the pool's lifetime
 // (first-fit, alignment, coalescing, holds, exhaustion, high water), and the reverse file service against a
 // memory backend (fopen/fread/fseek/fgets/getenv/stat/fexists through every error path, remotectl's answers,
-// apps_mem's map64, the next2 framing, the unpack's bounds), and — S4 — the user client's invoke-return ABI
-// (pf_uc_invoke_result: small positives are transport errnos, the DSP's retval passes through as data), and — the installed
+// apps_mem's map64, the next2 framing, the unpack's bounds), the loader's stream fallback across connections,
+// timed-out inline invokes with late DSP responses, and — the installed
 // system, where dsp_a is no FAT volume and the staged copy of its files arrives after the driver started — the shell's
 // sources and its lazy retry (the "not there yet" answers, the staged copy's rule, the bring-up's bounded wait with the open's
 // own answer as its verdict, and the park that lets one client's open ask for one more run of stages 4..8).
@@ -22,6 +22,7 @@
 #include "SmmuStream.h"
 #include <map>
 #include <vector>
+#include <initializer_list>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -451,9 +452,12 @@ static void pool(void)
 
 // ---- the reverse file service against a memory backend ----
 struct MemFile {const char *name; const uint8_t *bytes; uint64_t size;};
+// Mock the staged fixture's size and ELF magic while exercising byte-for-byte transfer through NEXT2.
+static const uint8_t gCalculator[1520] = {0x7f, 'E', 'L', 'F', 1, 1, 1};
 static const MemFile gMemFiles[] = {
     {"libc++.so.1", (const uint8_t *)"CXXCONTENT", 10},
     {"hello_skel.so", (const uint8_t *)"HELLOSKEL", 9},
+    {"libcalculator_skel.so", gCalculator, sizeof gCalculator},
 };
 struct MemState {int opens, reads, closes, fail_next;};
 
@@ -745,6 +749,10 @@ static void serve(void)
         ba = blobOutLen(blob, ba, PF_SERVE_ERROR_BYTES);
         CHECK_S(serve1(&c, PF_LOCAL_REMOTECTL, pf_sc(0, 2, 2), ba, blob, view.shadow, &call), 5);
         CHECK_EQ(c.unknown, 1);
+        CHECK_EQ(c.unknown_call, c.calls);
+        CHECK_EQ(c.unknown_handle, PF_LOCAL_REMOTECTL);
+        CHECK_EQ(c.unknown_method, 0);
+        CHECK(!strcmp(c.note, "apps_strange"));
         uint8_t memname[] = "apps_mem";
         ba = 0;
         ba = blobLen(blob, ba, 4); ba = blobZeros(blob, ba, 4);
@@ -803,6 +811,10 @@ static void serve(void)
         memset(blob, 0, 16);
         pf_put32(blob, 4);
         CHECK_S(serve1(&c, 9, pf_sc(0, 1, 0), 12, blob, view.shadow, &call), PF_EUNSUPPORTED);
+        CHECK_EQ(c.unknown, 2);
+        CHECK_EQ(c.unknown_call, c.calls);
+        CHECK_EQ(c.unknown_handle, 9);
+        CHECK_EQ(c.unknown_method, 0);
         // the extended method: 31 reads the real method from in[0] (zeros: method 0, refused as fopen's arity)
         CHECK_S(serve1(&c, PF_LOCAL_STD, pf_sc(31, 1, 0), 12, blob, view.shadow, &call), PF_EBADPARM);
         // a huge out length refuses with ENOMEMORY
@@ -847,25 +859,133 @@ static void serve(void)
     CHECK_EQ(mem.closes, closes + 1);
 }
 
-// ---- the user client's invoke-return ABI (the S4 userland's error paths) ----
-static void uc_result(void)
+// ---- loader reverse calls over one listener across successive client connections ----
+static void rtld_reopen(void)
 {
-    int32_t rv = 0x5a5a;
-    CHECK_EQ(pf_uc_invoke_result(0, &rv), 0);
-    CHECK_EQ(rv, 0);                                   // success: retval 0 as data
-    CHECK_EQ(pf_uc_invoke_result(-3, &rv), 0);
-    CHECK_S(rv, -3);                                   // a negative AEE code passes through
-    CHECK_EQ(pf_uc_invoke_result((int)0x80000414u, &rv), 0);
-    CHECK_S(rv, (int32_t)0x80000414u);                 // the DSP-shaped AEE group passes through
-    CHECK_EQ(pf_uc_invoke_result(EPIPE, &rv), EPIPE);  // small positives: transport errnos, negated in retval
-    CHECK_S(rv, -EPIPE);
-    CHECK_EQ(pf_uc_invoke_result(ETIMEDOUT, &rv), ETIMEDOUT);
-    CHECK_S(rv, -ETIMEDOUT);
-    CHECK_EQ(pf_uc_invoke_result(22, &rv), 22);
-    CHECK_S(rv, -22);
-    CHECK_EQ(pf_uc_invoke_result(99, nullptr), 99);    // the null retval pointer is refused-free
-    CHECK_EQ(pf_uc_invoke_result(0, nullptr), 0);
-    CHECK_EQ(pf_uc_invoke_result(-1, nullptr), 0);
+    MemState mem{};
+    const PfFs fs = {&mem, memOpen, memRead, memClose, memGetenv, memPrint, memMemmap};
+    PfServe c;
+    pf_serve_init(&c, &fs, "/npu");
+    PfCall call{};
+    ServeView view;
+    uint8_t arena[PF_SERVE_BYTES]{};
+    const auto reverse = [&](uint32_t handle, uint32_t method, std::initializer_list<PfBuf> in,
+                             std::initializer_list<uint32_t> out, int32_t expected) {
+        uint8_t *const blob = arena + PF_SERVE_IN_BLOB;
+        uint32_t at = 0;
+        for (const PfBuf &buf : in)
+            at = blobData(blob, blobLen(blob, at, buf.n), buf.p, buf.n);
+        for (uint32_t n : out) at = blobOutLen(blob, at, n);
+        const uint32_t ctx = c.rctx + 1;
+        const uint32_t sc = pf_sc(method, (uint32_t)in.size(), (uint32_t)out.size());
+        uint8_t *const header = arena + PF_SERVE_PRIM_OUT;
+        pf_put32(header, ctx);
+        pf_put32(header + 4, handle);
+        pf_put32(header + 8, sc);
+        pf_put32(header + 12, at);
+        uint32_t copiedHandle = 0, copiedSc = 0, length = 0;
+        pf_next2_reply(arena, &c.rctx, &copiedHandle, &copiedSc, &length);
+        CHECK_S(serve1(&c, copiedHandle, copiedSc, length, blob, view.shadow, &call), expected);
+        PfWireArg reply[4];
+        pf_next2_prepare(arena, pf_dsp_addr(1, 0x9d200000), c.rctx, c.result, c.out_length, reply);
+        CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN), ctx);
+        CHECK_S((int32_t)pf_get32(arena + PF_SERVE_PRIM_IN + 4), expected);
+        CHECK_EQ(reply[1].length, c.out_length);
+    };
+    const auto string = [](const char *s) -> PfBuf {
+        return {(const uint8_t *)s, (uint32_t)strlen(s) + 1};
+    };
+    uint8_t prim[20]{};
+    const auto open_service = [&](const char *name, int32_t expected) {
+        const PfBuf module = string(name);
+        pf_put32(prim, module.n);
+        pf_put32(prim + 4, PF_SERVE_ERROR_BYTES);
+        reverse(PF_LOCAL_REMOTECTL, 0, {{prim, 8}, module}, {8, PF_SERVE_ERROR_BYTES}, expected);
+    };
+    open_service("apps_std", PF_OK);
+    CHECK_EQ(pf_get32(call.out[0].p), PF_LOCAL_STD);
+    open_service("adspmsgd_apps", PF_OK);
+    CHECK_EQ(pf_get32(call.out[0].p), PF_LOCAL_MSGD);
+    const PfBuf log = string("loader diagnostic");
+    pf_put32(prim, log.n - 1);
+    reverse(PF_LOCAL_MSGD, 0, {{prim, 4}, log}, {}, PF_OK);
+    open_service("missing_reverse_service", 5);
+    CHECK(!strcmp(c.note, "missing_reverse_service"));
+    CHECK_EQ(c.unknown_call, c.calls);
+    const uint32_t lastUnknown = c.unknown_call;
+
+    // Every connection opens, reads the short ELF, seeks back to read a segment, and closes the file.
+    // The shell caches its reverse-service handle across forward module open/close and connection close.
+    const PfBuf env = string("ADSP_LIBRARY_PATH"), delim = string(";"), mode = string("r");
+    const PfBuf name = string("libcalculator_skel.so");
+    for (unsigned connection = 0; connection < 3; ++connection) {
+        pf_put32(prim, 36);
+        pf_put32(prim + 4, env.n);
+        pf_put32(prim + 8, delim.n);
+        pf_put32(prim + 12, name.n);
+        pf_put32(prim + 16, mode.n);
+        reverse(PF_LOCAL_STD, 31, {{prim, 20}, env, delim, name, mode}, {8}, PF_EUNSUPPORTED);
+        CHECK_EQ(c.out_length, 0);
+        CHECK_EQ(c.file_map_fallbacks, connection + 1);
+
+        pf_put32(prim, env.n);
+        pf_put32(prim + 4, delim.n);
+        pf_put32(prim + 8, name.n);
+        pf_put32(prim + 12, mode.n);
+        reverse(PF_LOCAL_STD, 19, {{prim, 16}, env, delim, name, mode}, {4}, PF_OK);
+        const uint32_t fd = pf_get32(call.out[0].p);
+        CHECK_EQ(fd, PF_SERVE_FD_BASE);
+        pf_put32(prim, fd);
+        pf_put32(prim + 4, 0);
+        pf_put32(prim + 8, 0);
+        reverse(PF_LOCAL_STD, 9, {{prim, 12}}, {}, PF_OK);
+        pf_put32(prim + 4, 4096);
+        reverse(PF_LOCAL_STD, 4, {{prim, 8}}, {8, 4096}, PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), sizeof gCalculator);
+        CHECK_EQ(pf_get32(call.out[0].p + 4), 1);
+        CHECK(!memcmp(call.out[1].p, gCalculator, sizeof gCalculator));
+        CHECK_EQ(call.out[1].p[sizeof gCalculator], 0);
+
+        reverse(PF_LOCAL_STD, 10, {{prim, 4}}, {8}, PF_OK);
+        CHECK_EQ(pf_get64(call.out[0].p), sizeof gCalculator);
+        pf_put32(prim + 4, 0x1a0);
+        reverse(PF_LOCAL_STD, 9, {{prim, 12}}, {}, PF_OK);
+        pf_put32(prim + 4, 0xcc);
+        reverse(PF_LOCAL_STD, 4, {{prim, 8}}, {8, 0xcc}, PF_OK);
+        CHECK_EQ(pf_get32(call.out[0].p), 0xcc);
+        CHECK_EQ(pf_get32(call.out[0].p + 4), 0);
+        reverse(PF_LOCAL_STD, 3, {{prim, 4}}, {}, PF_OK);
+        CHECK_EQ(mem.closes, connection + 1);
+        CHECK_EQ(c.unknown_call, lastUnknown);
+    }
+    CHECK_EQ(c.opens, 3);
+    CHECK_EQ(c.reads, 6);
+    CHECK_EQ(c.bytes, 3 * (sizeof gCalculator + 0xcc));
+    CHECK_EQ(c.unknown, 1);
+    pf_serve_close(&c);
+    CHECK_EQ(mem.closes, 3);
+}
+
+static void late_inline_reply(void)
+{
+    PfPool pool;
+    pf_pool_init(&pool, 0xd1a23000, 0x10000);
+    uint64_t bytes = 0;
+    const int64_t first = pf_pool_alloc(&pool, 128, &bytes);
+    CHECK_S(first, 0);
+    PfLateInvoke late{0x10110, (uint64_t)first, bytes};
+    // The first caller has timed out and closed. The next client and listener can still allocate.
+    const int64_t again = pf_pool_alloc(&pool, 128, nullptr);
+    const int64_t listener = pf_pool_alloc(&pool, 128, nullptr);
+    CHECK_S(again, 0x1000);
+    CHECK_S(listener, 0x2000);
+    CHECK_EQ(pf_pool_retire_invoke(&pool, &late, 0x20110), 0); // same slot, different sequence
+    CHECK(pf_pool_holds(&pool, (uint64_t)first, bytes));
+    CHECK_EQ(pf_pool_retire_invoke(&pool, &late, 0x10110), 1);
+    CHECK_EQ(pf_pool_retire_invoke(&pool, &late, 0x10110), 0);
+    CHECK_S(pf_pool_alloc(&pool, 128, nullptr), first);
+    CHECK(pf_pool_holds(&pool, (uint64_t)again, bytes));
+    CHECK(pf_pool_holds(&pool, (uint64_t)listener, bytes));
 }
 
 static void dma_pool()
@@ -1054,7 +1174,8 @@ int main()
     pool();
     dma_pool();
     serve();
-    uc_result();
+    rtld_reopen();
+    late_inline_reply();
     shell_sources();
     printf("PianoFastrpc host tests: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

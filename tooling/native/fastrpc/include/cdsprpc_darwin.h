@@ -44,8 +44,7 @@ struct PfDspSimpleOut { int32_t rc; uint32_t value; };
 
 /* ---- the transport: what remote/rpcmem drive ----
  * Every call answers 0 or a positive errno (EINVAL, EIO, ETIMEDOUT, EPIPE); the DSP's retval travels in
- * PfDspInvokeOut.retval on success (0, a negative AEE code, or a DSP-shaped 0x8000xxxx — the ABI
- * pf_uc_invoke_result pins on the kernel side). The real transport (transport_ioconnect.c) wraps
+ * PfDspInvokeOut.retval on success, including small positive DSP errors. The real transport (transport_ioconnect.c) wraps
  * IOServiceOpen("PianoFastrpc") + IOConnectCallMethod + IOConnectMapMemory64; the host tests install a fake. */
 struct PfTransport;
 typedef struct PfTransport {

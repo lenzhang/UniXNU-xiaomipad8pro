@@ -4,7 +4,7 @@
 // (the NPU lane's S4; see UPSTREAM). IOServiceOpen on the PianoFastrpc driver, one IOConnectCallMethod per
 // user-client selector, the pool buffers through IOConnectMapMemory64 (uncached: kIOMapWriteCombineCache, the
 // clientMemoryForType contract). Error mapping: IOReturn → errno (kIOReturnError answers EIO; the DSP's
-// retval only travels on success — the kernel ABI's small-positive/remote split).
+// retval travels separately from the IOReturn transport status).
 #include "cdsprpc_darwin.h"
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
