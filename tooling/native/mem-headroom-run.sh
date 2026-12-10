@@ -526,7 +526,7 @@ milestone() {
 # that level. --level-s for a stage without its level change, or the cap, is the ceiling. The texture's state is read once more
 # while the hogs still hold, the hogs are ended, and the time until the level reads 0 again is taken.
 pressure_climb() {
-    local n=0 now last_touch since i lv hb tag base_ch
+    local n=0 now last_touch since i lv hb tag base_ch l
     if write_working_set; then
         say "HEADROOM_NOTE what=resume-write line=\"$(last_line "$out/allocator.txt" 'GPUBENCH_ALLOC_TOUCH')\""
     else
@@ -539,7 +539,11 @@ pressure_climb() {
     d_e0=$(date +%s); d_t0=$(date '+%Y-%m-%d %H:%M:%S')
     say "HEADROOM_PHASE d step_mib=$hog_step_mib cap_mib=$cap_mib level_s=$level_s"
     if ! start_hog hog "$((2 * level_s + 30))" "$((level_s + 60))"; then
-        end_why="the hog did not start: $(last_line "$out/hog.txt" '.')"
+        # a hog that is there and cannot run is as good as absent: NA with the reason (its own line, when it printed one)
+        hog_ok=0; hog_why="the hog did not start on this pad (no start line; hog.txt)"
+        l=$(last_line "$out/hog.txt" '.')
+        if [ -n "$l" ]; then hog_why="$hog_why: $l"; fi
+        end_why=$hog_why
         stop_proc "$HOG" 20 hog
         klog "$d_t0" 'eventMessage CONTAINS "memorystatus"'
         printf '%s\n' "$KLOG_TEXT" > "$out/jetsam-d.txt"
@@ -671,9 +675,6 @@ if [ "$hog_ok" = 1 ]; then
         verdict e marked FAIL "the texture was not marked volatile: $(last_line "$out/purgeable.txt" 'GPUBENCH_(ERROR|PURGEABLE|END)|.')"
     fi
     pressure_climb
-else
-    for c in warn-level critical-level reclaimed class-order level-back jetsam; do verdict d $c NA "$hog_why"; done
-    verdict e purgeable-empty NA "$hog_why"
 fi
 klog "$T0" 'eventMessage CONTAINS "clients"'
 printf '%s\n' "$KLOG_TEXT" > "$out/clients-after.txt"
@@ -755,6 +756,10 @@ elif [ "$purge_in" = 1 ]; then
 else
     verdict e purgeable-empty FAIL "state=${pstate:-none} read after the window (the hogs were ended at +${end_t:-na} s, the window's last level ${last_lv:-na}): the texture was not discarded while the pressure held; refill=${prefill:-none} rc=${prc:-none} (purgeable.txt)"
 fi
+else
+    # without a climb there is nothing to read: NA with the reason, never FAIL
+    for c in warn-level critical-level reclaimed class-order level-back jetsam; do verdict d $c NA "$hog_why"; done
+    verdict e purgeable-empty NA "$hog_why"
 fi
 
 # ---- f: a wired shortage, with a fresh volatile texture for the shortage to discard

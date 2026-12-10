@@ -9,13 +9,14 @@ with the hog's bytes, the classes are seen in order from the 2 s readings, the t
 level is 0 again; a level that jumps to 3 at one reading is both readings; a refused climb fails only the target and records its
 ceiling in bytes; a pad with every defect fails exactly the checks the defects break; a level the hogs never raise is FAIL naming
 the last reading; a background step seen before the cache step, or no cache reclaim, fails class-order; a texture emptied only
-after the window fails purgeable-empty naming it; no hog (a missing path, or the runner's default path, which in a checkout is the
-source directory) or a hog already running is NA, never FAIL; a wire allocator that ignores SIGTERM is a deadlock; a harness
+after the window fails purgeable-empty naming it; no hog (a missing path, the runner's default path, which in a checkout is the
+source directory, or one that cannot start) or a hog already running is NA, never FAIL; a wire allocator that ignores SIGTERM is a deadlock; a harness
 killed during the climb is cleaned up (the hog leaves by itself, and one that can neither see its parent nor hear its alarm is
 ended by the session's timer, the climb by its own timer, nothing left running); no ledger and an old binary are VOID; steps.csv
 is whole. With a Metal device the real piano-gpubench runs the whole session over the fake pad: only the two purgeable checks
 fail (nothing empties a real texture where there is no real purge). Exit 0 when every case behaves; prints one line a case."""
 import concurrent.futures
+import fcntl
 import json
 import os
 import re
@@ -66,6 +67,7 @@ class Pad:
 
     def read(self):
         with open(self.state) as f:
+            fcntl.flock(f, fcntl.LOCK_SH)   # the fake rewrites the file under its lock (the hog every 50 ms): read under it
             return json.load(f)
 
     def env(self, extra=None):
@@ -255,25 +257,35 @@ def case_purge_after():
     return ok, 'rc=%d not pass: %s purgeable-empty: %s' % (r.returncode, sorted(not_pass(checks).items()), detail.get('purgeable-empty', '')[:170])
 
 
-def no_hog_case(hog):
-    """The session without a hog: d's checks and e's texture are NA with the reason; the rest runs and passes."""
+def no_hog_case(hog, why):
+    """The session without a climb: d's checks and e's texture are NA with the reason; the rest runs and passes."""
     pad = Pad('good')
     r = run(pad, pad.bin, FAST + GOOD, hog=hog)
     checks, final, line, detail = parse(r)
     wanted = set(D_CHECKS) | {'purgeable-empty'}
     ok = (r.returncode == 0 and final.get('verdict') == 'PASS' and set(not_pass(checks)) == wanted
-          and all(checks.get(c) == 'NA' and 'no piano-anonhog' in detail.get(c, '') for c in wanted)
-          and not os.path.exists(os.path.join(pad.out, 'hog.txt')) and 'HEADROOM_PHASE d ' not in r.stdout and pad.cleared())
-    return ok, 'rc=%d %s warn-level: %s' % (r.returncode, line[:90], detail.get('warn-level', '')[:120])
+          and all(checks.get(c) == 'NA' and why in detail.get(c, '') for c in wanted)
+          and 'HEADROOM_LEVEL t=' not in r.stdout and pad.cleared())
+    return ok, 'rc=%d %s warn-level: %s' % (r.returncode, line[:90], detail.get('warn-level', '')[:130])
 
 
 def case_no_hog():
-    return no_hog_case(os.path.join(tempfile.mkdtemp(prefix='headroom-nohog-'), 'no-hog'))
+    return no_hog_case(os.path.join(tempfile.mkdtemp(prefix='headroom-nohog-'), 'no-hog'), 'no piano-anonhog')
 
 
 def case_default_hog():
     """The runner's default path: in a checkout tooling/native/piano-anonhog is the source directory, not a hog."""
-    return no_hog_case(None)
+    return no_hog_case(None, 'no piano-anonhog')
+
+
+def case_dead_hog():
+    """The hog is there and cannot run (it prints nothing and leaves): NA with the reason, never FAIL."""
+    root = tempfile.mkdtemp(prefix='headroom-deadhog-')
+    hog = os.path.join(root, 'piano-anonhog')
+    with open(hog, 'w') as f:
+        f.write('#!/bin/sh\nexit 1\n')
+    os.chmod(hog, 0o755)
+    return no_hog_case(hog, 'did not start')
 
 
 def case_hog_running():
@@ -421,7 +433,7 @@ def main():
             print('FAIL %s: %s' % (name, result[1]))
 
     plain = [case_good, case_jump, case_refused, case_broken, case_level_stuck, case_order_late, case_order_none, case_purge_after,
-             case_no_hog, case_default_hog, case_hog_running, case_void]
+             case_no_hog, case_default_hog, case_dead_hog, case_hog_running, case_void]
     slow = [case_deadlock, case_hog_timer]
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         futures = [(f.__name__, pool.submit(f)) for f in plain + slow]
