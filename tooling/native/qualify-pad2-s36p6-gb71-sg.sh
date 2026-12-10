@@ -286,8 +286,15 @@ prepare_direct_wifi() {
         wifi && /^Device: / {print $2; exit}
     ') || return 1
     [[ -n $interface ]] || return 1
-    /sbin/route -n get default > "$evidence/route.txt" 2>&1 || return 1
-    [[ $(awk '$1 == "interface:" {print $2}' "$evidence/route.txt") == "$interface" ]]
+    local attempt
+    for attempt in {1..15}; do
+        if /sbin/route -n get default > "$evidence/route.txt" 2>&1 &&
+           [[ $(awk '$1 == "interface:" {print $2}' "$evidence/route.txt") == "$interface" ]]; then
+            return 0
+        fi
+        sleep 3
+    done
+    return 1
 }
 
 restore_proxy() {
