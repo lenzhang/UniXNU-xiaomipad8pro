@@ -22,6 +22,7 @@
 #   trust        a Mach-O's CDHash goes into the trust cache (default true; a script or plist has none)
 
 format = 1
+desktop = true
 staging = "/private/var/piano/userland"
 
 # The installed addon units (not built from this file): carried byte for byte from the tablet's installed staging by

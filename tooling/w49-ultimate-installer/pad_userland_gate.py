@@ -55,24 +55,6 @@ class Expected:
     alternate_link_sha: str | None = None
 
 
-def signatures(path):
-    with path.open("rb") as stream:
-        if stream.read(4) not in MACHO_MAGIC:
-            return {}
-    architectures = subprocess.run(["/usr/bin/lipo", "-archs", str(path)], text=True,
-                                   capture_output=True, timeout=15, check=True).stdout.split()
-    check(architectures and all(re.fullmatch(r"[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*", a) for a in architectures),
-          f"Cannot identify Mach-O architectures for {path}")
-    hashes = {}
-    for arch in architectures:
-        result = subprocess.run(["/usr/bin/codesign", "-dvvv", "--arch", arch, str(path)], text=True,
-                                capture_output=True, timeout=15)
-        values = re.findall(r"^CDHash=([0-9a-fA-F]{40})$", result.stderr, re.M)
-        check(result.returncode == 0 and len(values) == 1, f"Cannot read {arch} CDHash for {path}")
-        hashes[arch] = values[0].lower()
-    return hashes
-
-
 def installed_manifest(text):
     rows, problems = parse_manifest(text.splitlines())
     check(not problems, "Invalid installed manifest.tsv\n" + "\n".join(problems))
@@ -199,7 +181,16 @@ def build_input(esp):
 
 
 def expected_userland(esp, *, pad=None):
-    return expected_paths(esp, *build_input(esp), pad=pad)
+    rows, files, owners, links = build_input(esp)
+    userland = getattr(esp, "record", {}).get("userland") or {}
+    worker = "/usr/local/libexec/piano-first-login"
+    # A full desktop receipt or a login-item stage must supply the entire
+    # desktop payload. Historical loose-agent receipts can be replayed.
+    desktop = userland.get("desktop") or worker in files or any(dest.startswith(AGENT_DIR) for dest in files)
+    if desktop or any(dest.startswith(bundle + "/") for dest in files for bundle in DESKTOP_BUNDLES):
+        verify_bundles(((dest, owners[key][0], source) for key, (dest, _, source) in files.items() if key in owners),
+                       required=desktop, trusted=esp.cdhashes)
+    return expected_paths(esp, rows, files, owners, links, pad=pad)
 
 
 def expected_paths(esp, rows, files, owners, links, *, pad=None):

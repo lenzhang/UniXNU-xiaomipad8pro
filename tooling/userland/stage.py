@@ -106,6 +106,10 @@ import common  # noqa: E402  (tooling/persist/common.py: seed identity, trust ca
 sys.path.insert(0, str(D / 'tooling/adt'))
 from boot_args import merged_reader_destinations  # noqa: E402
 
+sys.path.insert(0, str(D / 'tooling/w49-ultimate-installer'))
+from packaged_desktop import AGENT_DIR, DESKTOP_BUNDLES, MONITOR, MONITOR_APP, verify_bundles  # noqa: E402
+
+DESKTOP_UNITS = frozenset(('piano-monitor-app', 'piano-tablet-settings-app', 'piano-tablet-settings-pane', 'piano-first-login'))
 FORMAT = 3   # optional captured camera approval and signed apps exist before launchd
 SEED_CHARGE_LIMIT = 'off'   # factory preference; the live installer leaves the owner's setting alone
 INSTALLER = D / 'tooling/userland/install.sh'
@@ -138,8 +142,6 @@ CAMERA_BUNDLE_FILE = re.compile(
     r'/Applications/(?:PianoCamera|PianoCameraCapture|PianoMonitor)\.app/Contents/'
     r'(?:Library/SystemExtensions/com\.unixnu\.PianoCamera\.Extension\.systemextension/Contents/)?'
     r'(?:Info\.plist|PkgInfo|MacOS/[A-Za-z0-9._-]+|_CodeSignature/CodeResources)')
-MONITOR = '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor'
-AGENT_DIR = '/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/'
 BUNDLED_AGENT = re.compile(re.escape(AGENT_DIR) + r'com\.unixnu\.piano-[a-z0-9-]+\.plist')
 
 
@@ -308,7 +310,8 @@ def load_manifest(path, on=(), off=()):
         addons = []
     if problems:
         raise SystemExit(f'{path}:\n  ' + '\n  '.join(problems))
-    return {'path': Path(path), 'staging': staging, 'units': units, 'camera': doc.get('camera_package'), 'addons': addons}
+    return {'path': Path(path), 'staging': staging, 'units': units, 'camera': doc.get('camera_package'), 'addons': addons,
+            'desktop': doc.get('desktop') is True or Path(path).resolve() == D / 'configs/userland.toml'}
 
 
 def dest_kind(dest):
@@ -706,9 +709,11 @@ def carry_units(a, plan, built):
             problems.append(f'--carry-file {dest}: given twice')
         else:
             replace[dest.casefold()] = Path(src)
+    monitor_overrides = {dest for dest in replace if dest.startswith(MONITOR_APP.casefold() + '/')}
     # --carry-dest: single installed rows by destination; --keep-loose-agents: the installed loose overlay copies of the plan's
     # bundled Aqua agents (r5u3 coexistence layout: loose jobs on, bundled copies off; r5u9z lead decision R1 b, 12-09).
     extra = {d.casefold(): d for d in getattr(a, 'carry_dest', [])}
+    extra.update({dest: dest for dest in monitor_overrides})
     bundled = {f['dest'].rpartition('/')[2]: f for f, _ in built if BUNDLED_AGENT.fullmatch(f['dest'])}
     keep_loose = getattr(a, 'keep_loose_agents', False)
     loose_kept = []
@@ -727,7 +732,7 @@ def carry_units(a, plan, built):
             loose_kept.append(dest)
         elif unit not in report['carried']:
             report.setdefault('carried_dests', []).append(dest)
-        if dest.casefold() in dests:
+        if dest.casefold() in dests and not (dest.casefold() in extra and dest.startswith(MONITOR_APP + '/')):
             problems.append(f'{unit}: {dest} is also a plan file\'s')
         dests.add(dest.casefold())
         if kind == 'link':
@@ -759,8 +764,8 @@ def carry_units(a, plan, built):
         if swap is not None:
             # --carry-file: the row stays (unit, kind, mode, owner, staged path, dest); the bytes, sha256 and trust are the new file's.
             new = swap.read_bytes()
-            if kind != 'file' or not CARRY_DEST.fullmatch(dest):
-                problems.append(f'--carry-file {dest}: only a carried plugin bundle file can be replaced')
+            if kind != 'file' or not (CARRY_DEST.fullmatch(dest) or dest.startswith(MONITOR_APP + '/')):
+                problems.append(f'--carry-file {dest}: only a carried plugin or Piano Monitor bundle file can be replaced')
             elif (data[:4] == MACHO) != (new[:4] == MACHO):
                 problems.append(f'--carry-file {dest}: {swap} and the carried file are not both thin Mach-Os (or both not)')
             else:
@@ -996,6 +1001,39 @@ def build_all(plan, build_dir):
 
 
 # ---- the staging tree --------------------------------------------------------------------------------------------------------
+
+def seal_desktop(plan, built, *, reseal=False):
+    try:
+        hashes, changed = verify_bundles(
+            ((f['dest'], f['mode'], data) for f, data in built if f['kind'] == 'file'),
+            required=plan.get('desktop', False), reseal_monitor=reseal)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(str(exc)) from None
+    for i, (f, data) in enumerate(built):
+        if f['dest'] in changed:
+            data = changed[f['dest']]
+            f['sha256'] = sha(data)
+            built[i] = (f, data)
+        if f['dest'] in hashes:
+            # The signature over the assembled bundle determines the trust
+            # entries, including every architecture of the preference pane.
+            cds = hashes[f['dest']]
+            f.update(trust=True, cdhash=next(iter(cds.values())) if len(cds) == 1 else None,
+                     slice_cdhashes=cds if len(cds) > 1 else {}, carried_cdhash=None)
+    return hashes
+
+
+def check_desktop_trust(hashes, trust):
+    if not hashes:
+        return
+    if trust is None:
+        raise SystemExit('Desktop userland needs the paired trust cache (pass --installed-trust for a live stage)')
+    allowed = common.trust_hashes(trust)
+    for dest, architectures in hashes.items():
+        for arch, cdhash in architectures.items():
+            if bytes.fromhex(cdhash) not in allowed:
+                raise SystemExit(f'{dest}: {arch} CDHash {cdhash} absent from kernel.macho.trustcache')
+
 
 def staging_tree(plan, built):
     """{path relative to the staging directory: (bytes, mode)}: install.sh, manifest.tsv, SHA256SUMS, files/<unit>/<name>."""
@@ -1617,6 +1655,7 @@ def stage_seed(a, plan):
     if bake and sh(['sudo', '-n', 'true'], timeout=10, capture_output=True).returncode:
         raise SystemExit('camera approval bake requires noninteractive sudo for ownership on the copied seed')
     built = build_all(plan, out.parent / 'build')
+    desktop_hashes = seal_desktop(plan, built)
     tree = staging_tree(plan, built)
     command = boot_wifi_profile(tree, boot_command(plan))
     addon_mode, addon_name = gpu_addon_request()
@@ -1643,12 +1682,14 @@ def stage_seed(a, plan):
     if not a.force and (out / 'stamp').is_file() and (out / 'stamp').read_text().strip() == stamp and seed_out.is_file() and \
             trust_out.is_file() and common.sha(seed_out) == record.get('outputs', {}).get('seed', {}).get('file_sha256') and \
             common.sha(trust_out) == record.get('outputs', {}).get('trust', {}).get('sha256'):
+        check_desktop_trust(desktop_hashes, trust_out)
         identity = record['outputs']['seed']['identity_sha256']
         print(f'{rel(seed_out)}: up to date (stamp {stamp[:16]}): seed identity {identity[:16]} unchanged; '
               f'{rel(trust_out)} unchanged')
         return record
 
     trust_new, added = add_trust(trust_bytes, trusted_cdhashes, getattr(a, 'trust_rekey_release', False))
+    check_desktop_trust(desktop_hashes, trust_new)
     tmp = trust_out.with_name(trust_out.name + '.new')
     tmp.write_bytes(trust_new)
     os.replace(tmp, trust_out)
@@ -1810,7 +1851,10 @@ def stage_live(a, plan):
     out.mkdir(parents=True, exist_ok=True)
     built = build_all(plan, out.parent / 'build')
     carried, carry_report = carry_units(a, plan, built)
-    built += carried
+    carried_dests = {f['dest'].casefold() for f, _ in carried}
+    built = [(f, data) for f, data in built if f['dest'].casefold() not in carried_dests] + carried
+    reseal = any(f['dest'].startswith(MONITOR_APP + '/') for f, _ in carried)
+    desktop_hashes = seal_desktop(plan, built, reseal=reseal)
     tree = staging_tree(plan, built)
     archive = deterministic_tar(tree, 'userland')
     archive_sha = sha(archive)
@@ -1848,6 +1892,9 @@ def stage_live(a, plan):
                   'and the INSTALLED seed (the store\'s base: the same identity, the store resumes) makes them trusted from its first '
                   'boot: tooling/persist/build-esp.py --profile daily --layer ' + rel(out) +
                   ' (the daily profile takes the pinned base; docs/data-store.md section 9, docs/userland.md section 7)')
+    check_desktop_trust(desktop_hashes, trust_new if trust_new is not None else installed_bytes)
+    if plan.get('desktop'):
+        report['desktop'] = True
     with tempfile.TemporaryDirectory(prefix='.live-', dir=out) as scratch:
         bundle = Path(scratch)
         (bundle / 'userland-update.tar').write_bytes(archive)
@@ -1897,6 +1944,8 @@ def main():
     p.add_argument('--force', action='store_true', help='restage even when the stamp says the outputs are up to date')
     p.add_argument('--live', type=Path, metavar='DIR', help='write a live update\'s bundle to DIR instead of a seed')
     p.add_argument('--installed-trust', type=Path, help='the trust cache of the installed ESP (default: from its record)')
+    p.add_argument('--desktop-apps', action='store_true',
+                   help='stage the three desktop bundles and their login and power helpers')
     p.add_argument('--plan', action='store_true', help='check the manifest and print it; build nothing')
     p.add_argument('--gpu-bundle', action='append', default=[], type=Path, metavar='BUNDLE',
                    help='a Metal plugin bundle as one more unit (/Library/GPUBundles/<name>.bundle), its Mach-Os trusted')
@@ -1936,6 +1985,17 @@ def main():
     unknown = [n for n in a.exclude if n not in {u['name'] for u in plan['units']}]
     if unknown:
         raise SystemExit(f'--exclude {" ".join(unknown)}: no such manifest unit')
+    if a.desktop_apps:
+        plan['desktop'] = True
+        a.exclude.extend(u['name'] for u in plan['units']
+                         if u['name'] not in DESKTOP_UNITS | {'piano-power-settings'})
+    if plan['desktop']:
+        selected = {u['name']: u for u in plan['units'] if not u['planned'] and u['name'] not in a.exclude}
+        missing = DESKTOP_UNITS - selected.keys()
+        if missing:
+            raise SystemExit('Desktop userland requires ' + ', '.join(sorted(missing)))
+        if not selected['piano-first-login']['on']:
+            raise SystemExit('Desktop userland requires piano-first-login enabled')
     # The app seal covers every embedded plist, even an excluded service. Its
     # inactive file is still delivered as a resource, never as an enrollment request.
     monitor = next((u for u in plan['units'] if u['name'] == 'piano-monitor-app'), None)

@@ -33,5 +33,6 @@ printf 'APPL????' > "$app/Contents/PkgInfo"
 # per build, which is what the boot trust cache wants. The codesign requirement flag here reads
 # from stdin (-r-); the literal string form is not accepted by this codesign version.
 printf 'designated => identifier "com.unixnu.piano-monitor"\n' | codesign --force --sign - -r- "$app" 2> /dev/null
-codesign --verify --strict "$app" && echo "bundle seal: PianoMonitor.app verifies"
+codesign --verify --strict "$app"
+echo "bundle seal: PianoMonitor.app verifies"
 echo "linker signature: PianoMonitor CDHash=$(codesign -dvvv "$bin/PianoMonitor" 2>&1 | sed -n 's/^CDHash=//p' | head -1) archs: $(lipo -archs "$bin/PianoMonitor")"
