@@ -155,7 +155,7 @@ def build(root, xnu, plan, pins, reference):
     line = plan['line']
     kc_name = 'K27_KC' if line == 'k27' else 'K273_KC'
     kc = input_path(kc_name)
-    kc_sha = inputs.check_kc(inputs.read_json(inputs.HERE / 'pins.json'), line, kc)
+    kc_sha = inputs.check_kc(inputs.load_kc_pins(line), line, kc)
     ld, ld_sha = verify_file('LD_CLASSIC')
     kdk, kdk_sha = verify_tree('K27_KDK_HEADERS')
     ref = verify_file('K27_REFERENCE_KERNEL', reference) if reference else None

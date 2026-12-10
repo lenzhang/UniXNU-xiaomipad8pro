@@ -10,6 +10,7 @@ Deflated members (small plists) are inflated after the download.
 
   ipsw-members.py list  [--url URL] [--identity k114cap]
   ipsw-members.py fetch [--url URL] --out DIR COMPONENT...      (BuildManifest component names, or 'all')
+  ipsw-members.py fetch --archive VERIFIED.ipsw --out DIR [COMPONENT ...]
 
 Nothing fetched here is committed: Apple payloads stay under out/.
 """
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -194,28 +196,82 @@ def fetch(z, name, out):
     print(f'{name}: ok sha256 {digest.hexdigest()}', flush=True)
 
 
+def extract_local(archive, name, out):
+    entry = archive.getinfo(name)
+    target = out / Path(name).name
+    record = target.with_name(target.name + '.json')
+    partial = target.with_name(target.name + '.partial')
+    digest = hashlib.sha256()
+    if target.exists():
+        with target.open('rb') as source:
+            crc = 0
+            while chunk := source.read(8 << 20):
+                crc = zlib.crc32(chunk, crc)
+                digest.update(chunk)
+        if target.stat().st_size != entry.file_size or crc != entry.CRC:
+            raise SystemExit(f'{target}: existing file differs from the archive member')
+    else:
+        # ZipExtFile validates CRC-32 when the stream reaches EOF.
+        with archive.open(entry) as source, partial.open('wb') as sink:
+            while chunk := source.read(8 << 20):
+                sink.write(chunk)
+                digest.update(chunk)
+        partial.rename(target)
+    record.write_text(json.dumps({'member': name, 'size': entry.file_size, 'crc32': f'{entry.CRC:08x}',
+                                  'sha256': digest.hexdigest()}, indent=2) + '\n')
+    print(f'{name}: ok sha256 {digest.hexdigest()}', flush=True)
+
+
+def component_paths(manifest, device_class):
+    identity = identity_of(manifest, device_class)
+    paths = {key: value['Info']['Path'] for key, value in identity['Manifest'].items()
+             if 'Info' in value and 'Path' in value['Info']}
+    return identity, paths
+
+
+def local(archive, args):
+    manifest = plistlib.loads(archive.read('BuildManifest.plist'))
+    identity, paths = component_paths(manifest, args.identity)
+    print(f'ipsw {manifest["ProductVersion"]} ({manifest["ProductBuildVersion"]}), '
+          f'identity {args.identity} chip {identity["ApChipID"]} board {identity["ApBoardID"]}')
+    if args.command == 'list':
+        for key, path in sorted(paths.items()):
+            print(f'{key:40s} {path}')
+        return
+    wanted = DEFAULT if args.components in ([], ['all']) else args.components
+    names = ['BuildManifest.plist', 'Restore.plist', *(paths[component] for component in wanted)]
+    args.out.mkdir(parents=True, exist_ok=True)
+    for name in dict.fromkeys(names):
+        extract_local(archive, name, args.out)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=['list', 'fetch'])
     parser.add_argument('components', nargs='*')
-    parser.add_argument('--url', default=URL)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--url', default=URL)
+    source.add_argument('--archive', type=Path, help='local IPSW whose whole-file SHA-256 has already been verified')
     parser.add_argument('--identity', default='k114cap')
     parser.add_argument('--out', type=Path)
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
+    if args.command == 'fetch' and not args.out:
+        parser.error('fetch needs --out DIR')
+    if args.archive:
+        with zipfile.ZipFile(args.archive) as archive:
+            local(archive, args)
+        return
     z = Zip(args.url)
     manifest = plistlib.loads(z.read('BuildManifest.plist'))
-    identity = identity_of(manifest, args.identity)
+    identity, paths = component_paths(manifest, args.identity)
     print(f'ipsw {manifest["ProductVersion"]} ({manifest["ProductBuildVersion"]}), {z.size} bytes, '
           f'server sha256 {z.server_sha256}; identity {args.identity} chip {identity["ApChipID"]} board {identity["ApBoardID"]}')
-    paths = {key: value['Info']['Path'] for key, value in identity['Manifest'].items() if 'Info' in value and 'Path' in value['Info']}
     if args.command == 'list':
         for key, path in sorted(paths.items()):
             entry = z.entries.get(path)
             size = f'{entry["usize"] >> 20:8d} MiB' if entry else '   absent'
             print(f'{size}  {key:40s} {path}')
         return
-    if not args.out:
-        raise SystemExit('fetch needs --out DIR')
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / 'BuildManifest.plist').write_bytes(z.read('BuildManifest.plist'))
     wanted = DEFAULT if args.components in ([], ['all']) else args.components

@@ -234,6 +234,16 @@ class InputTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2, bad.stderr)
         self.assertIn('k273 Apple KC', bad.stderr)
 
+        alternate = self.write('alternate pins.json', json.dumps({
+            'schema': 1, 'kernelcache': {'sha256': digest(b'mac17x'), 'size': 6},
+        }).encode())
+        env = dict(os.environ, K273_PINS=str(alternate))
+        good = subprocess.run([*command, 'k273', path], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(good.returncode, 0, good.stderr)
+        bad = subprocess.run([*command, 'k27', path], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+        self.assertIn('k27 Apple KC', bad.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

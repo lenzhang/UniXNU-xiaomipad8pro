@@ -13,6 +13,7 @@
 #   K273_TREE        deprecated override selecting a prebuilt legacy relink checkout
 #   K273_INPUTS  the IPSW-derived inputs (tooling/k273/ipsw-members.py, decompress-kernelcache.py, make-*.sh): out/inputs/k273
 #   K273_KC      path to the pinned 27.3 collection (default $K273_INPUTS/kc/kc273-mac17j.bin)
+#   K273_PINS    alternate 27.3 pins document; the default pins are for 26C5035r
 #   K273_ROOT    k273 (default): the 27.3 root image on linux_data (native-ufs-root-part=linux_data), its seed and trust cache from
 #                $K273_INPUTS/root; k27: the installed 27.0.1 root on linux_rootfs with its seed and trust cache (out/inputs), to
 #                test the 27.3 collection and identity without the 27.3 root
@@ -28,6 +29,7 @@ D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
 I=${K273_INPUTS:-$D/out/inputs/k273}
 KC=${K273_KC:-$I/kc/kc273-mac17j.bin}
 [ -f "$KC" ] || { echo "no $KC: tooling/k273/decompress-kernelcache.py" >&2; exit 1; }
+export K273_KC=$KC
 if [ -n "${K273_TREE:-}" ] && [ -z "${K27_RECIPE_DIR:-${K27_BUILD_ROOT:-}}" ]; then
   export PIANO_K27_TREE=$K273_TREE
   # Preserve the legacy newest-kernel default without a pipe that can fail on SIGPIPE.
@@ -51,6 +53,9 @@ export KC_COMPACT_LINKEDIT=${KC_COMPACT_LINKEDIT:-1}
 export PIANO_ADT_IDENTITY=configs/k273-adt.toml
 export PIANO_VMM_PRESENT=${PIANO_VMM_PRESENT:-0}
 export PIANO_DATA_PERSIST=${PIANO_DATA_PERSIST:-0}
+if [ "${PIANO_KC_ONLY:-0}" = 1 ]; then
+  exec bash tooling/k27/build-native-image.sh
+fi
 case ${K273_ROOT:-k273} in
   k273)
     R=$I/root

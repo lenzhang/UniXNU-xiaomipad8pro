@@ -19,6 +19,7 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
 import re
 import shlex
 import socket
@@ -28,6 +29,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+import zipfile
 import zlib
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -125,6 +127,38 @@ class Pins(unittest.TestCase):
         text = (R / 'pins.json').read_text()
         self.assertIsNone(re.search(r'[A-Za-z0-9+/=]{100,}', text))
         self.assertNotIn('base64:', text)
+
+
+class LocalIpsw(unittest.TestCase):
+    def test_extracts_identity_members_and_refuses_changed_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / 'test.ipsw'
+            out = Path(tmp) / 'members'
+            identity = {
+                'Info': {'DeviceClass': 'k114cap', 'RestoreBehavior': 'Erase'},
+                'ApChipID': '0x6050',
+                'ApBoardID': '0x04',
+                'Manifest': {'KernelCache': {'Info': {'Path': 'kernelcache.release.mac17j'}},
+                             'DeviceTree': {'Info': {'Path': 'Firmware/DeviceTree.im4p'}}},
+            }
+            with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as sink:
+                sink.writestr('BuildManifest.plist', plistlib.dumps({
+                    'ProductVersion': '27.3', 'ProductBuildVersion': '26CTEST', 'BuildIdentities': [identity],
+                }))
+                sink.writestr('Restore.plist', plistlib.dumps({'ProductBuildVersion': '26CTEST'}))
+                sink.writestr('kernelcache.release.mac17j', b'KC')
+                sink.writestr('Firmware/DeviceTree.im4p', b'DT')
+            command = [sys.executable, D / 'tooling/k273/ipsw-members.py', 'fetch', '--archive', archive, '--out', out,
+                       'KernelCache', 'DeviceTree']
+            self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
+            self.assertEqual((out / 'DeviceTree.im4p').read_bytes(), b'DT')
+            self.assertTrue((out / 'Restore.plist').is_file())
+            self.assertEqual(json.loads((out / 'DeviceTree.im4p.json').read_text())['sha256'], hashlib.sha256(b'DT').hexdigest())
+            (out / 'DeviceTree.im4p').write_bytes(b'XX')
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('existing file differs from the archive member', result.stderr)
+            self.assertEqual((out / 'DeviceTree.im4p').read_bytes(), b'XX')
 
 
 def fake_inputs(tmp):

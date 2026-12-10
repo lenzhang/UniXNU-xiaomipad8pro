@@ -55,6 +55,16 @@ def kc_pin(pins, line):
     return pins['k27']['kernelcache'] if line == 'k27' else pins['kernelcache']
 
 
+def load_kc_pins(line):
+    pins = read_json(HERE / 'pins.json')
+    if line == 'k273' and (override := os.environ.get('K273_PINS')):
+        selected = read_json(Path(override))
+        if selected.get('schema') != 1:
+            raise ValueError(f'{override}: unsupported pins schema')
+        pins['kernelcache'] = selected['kernelcache']
+    return pins
+
+
 def check_kc(pins, line, path):
     pin = kc_pin(pins, line)
     try:
@@ -349,7 +359,7 @@ def main():
         if args.command == 'baseline':
             baseline_patches(args.path, overlay=False)
             return 0
-        pins = read_json(HERE / 'pins.json')
+        pins = load_kc_pins(getattr(args, 'line', 'k27'))
         if args.command == 'kc':
             check_kc(pins, args.line, args.path)
         elif args.command == 'fetch-k27':
