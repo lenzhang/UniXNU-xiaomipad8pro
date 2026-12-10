@@ -192,8 +192,11 @@ def build_input(esp):
 
 
 def expected_userland(esp, *, pad=None):
-    rows, files, owners, links = build_input(esp)
     record = getattr(esp, "record", {})
+    if desktop_stage := record.get("desktop_stage"):
+        stage = (esp.directory / desktop_stage["directory"]).resolve()
+        verify_bundles(directory_entries(stage, desktop_stage["manifest_sha256"]), required=True, trusted=esp.cdhashes)
+    rows, files, owners, links = build_input(esp)
     userland = record.get("userland") or {}
     worker = "/usr/local/libexec/piano-first-login"
     # A full desktop receipt or login-item manifest must supply the entire

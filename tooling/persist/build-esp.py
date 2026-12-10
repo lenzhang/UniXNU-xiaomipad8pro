@@ -882,8 +882,8 @@ def main():
                              'vendor_data': 'the owner\'s own copy: never committed'} if preset else None,
             'firmware': {'dir': str(fw_dir), 'files': firmware.record(fw_pins, fw_found, fw_problems)},
             'seed': seed, 'data_store': data_store,
-            **({'userland': {'desktop': True, 'directory': os.path.relpath(a.layer.resolve() / 'staging', a.out.resolve()),
-                             'manifest_sha256': layer['manifest_sha256']}} if layer and layer.get('desktop') else {}),
+            **({'desktop_stage': {'desktop': True, 'directory': os.path.relpath(a.layer.resolve() / 'staging', a.out.resolve()),
+                                  'manifest_sha256': layer['manifest_sha256']}} if layer and layer.get('desktop') else {}),
             **({'nvram_path_b': nvram} if nvram else {}),
             'store': store,
             # the Category A flags that landed on the macos entry (the promoted ones and the --arg overrides alike)

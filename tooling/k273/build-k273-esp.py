@@ -398,9 +398,9 @@ def build(a, base_json, base, base_img, image):
                 if a.seed and (receipt := common.desktop_seed_stage(a.seed, seed['file_sha256'])):
                     receipt_dir = a.seed.parent
                 elif (base.get('k273') or {}).get('id') == a.entry:
-                    receipt = base['k273'].get('userland')
+                    receipt = base['k273'].get('desktop_stage') or base['k273'].get('userland')
                 if receipt is None and config['boot']['default'] == a.entry:
-                    receipt = base.get('userland')
+                    receipt = base.get('desktop_stage') or base.get('userland')
                 desktop = common.carry_desktop_stage(receipt, receipt_dir, trust_file, a.out)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             raise SystemExit(str(exc)) from None
@@ -922,7 +922,7 @@ def build(a, base_json, base, base_img, image):
                      # only with --firmware-dir: the pinned files the base lacked, added from there (checked against their pins)
                      **({'added_from_firmware_dir': sorted(added)} if added else {})},
         'seed': seed,
-        **({'userland': desktop} if desktop else {}),
+        **({'desktop_stage': desktop} if desktop else {}),
         'store': store,
         **({'nvram_path_b': nvram} if nvram else {}),
         'root_partition': root_part,

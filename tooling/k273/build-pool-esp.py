@@ -185,7 +185,8 @@ def build(a, base, base_img, image, state, uuids, state_sha):
         if path not in files:
             raise SystemExit(f'{base_img}: {a.entry}\'s {path} is not on the ESP')
     try:
-        desktop = common.carry_desktop_stage(base.get('userland'), a.base.resolve().parent, files[trust], a.out)
+        desktop = common.carry_desktop_stage(base.get('desktop_stage'), a.base.resolve().parent, files[trust], a.out)
+        userland = common.carry_desktop_stage(base.get('userland'), a.base.resolve().parent, files[trust], a.out)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         raise SystemExit(str(exc)) from None
     pool_kc = ROOT + POOL_DIR + 'kernel.macho'
@@ -324,7 +325,8 @@ def build(a, base, base_img, image, state, uuids, state_sha):
     record.update({
         **({'nvram_path_b': nvram} if nvram else {}),
         **geometry,
-        **({'userland': desktop} if desktop else {}),
+        **({'desktop_stage': desktop} if desktop else {}),
+        **({'userland': userland} if userland else {}),
         'status': 'OFFLINE_BUILD_NOT_DEVICE_TESTED' if state else 'TEST_PLACEHOLDER_NOT_FOR_INSTALL',
         'kind': 'k273-pool', 'image': image.name, 'bytes': image.stat().st_size, 'sha256': common.sha(image),
         'about': f'{base["image"]} + the {a.pool_entry} entry (the default): {a.entry}\'s payload, the ADT with System '

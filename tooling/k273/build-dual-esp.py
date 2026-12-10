@@ -148,8 +148,9 @@ def build(a, base_json, base, base_img, image):
         macos = next(e for e in entries if e['id'] == 'macos')
         ba = build_esp.boot_args
         base_adt = (stage / 'EFI/UniXNU' / (macos['path'] + '.adt')).read_bytes()
-        base_userland = common.carry_desktop_stage(base.get('userland'), base_json.parent,
-                                                    stage / 'EFI/UniXNU' / (macos['path'] + '.trustcache'), a.out)
+        macos_trust = stage / 'EFI/UniXNU' / (macos['path'] + '.trustcache')
+        base_userland = common.carry_desktop_stage(base.get('userland'), base_json.parent, macos_trust, a.out)
+        base_desktop = common.carry_desktop_stage(base.get('desktop_stage'), base_json.parent, macos_trust, a.out)
         base_line, status = ba.merged(macos['args'], base_adt)
         args = base_line.split()
         if ba.selector(args) not in (None, '0') and status != 'appended':
@@ -236,7 +237,8 @@ def build(a, base_json, base, base_img, image):
         'cmdlines': {**base['cmdlines'], a.id: line},
         'fat': {k: v for k, v in fat.items() if k not in ('files', 'problems')},
         **({'userland': base_userland} if base_userland else {}),
-        'k273': {'id': a.id, 'title': a.title, 'userland': desktop, 'cmdline': line, 'bytes': line_bytes,
+        **({'desktop_stage': base_desktop} if base_desktop else {}),
+        'k273': {'id': a.id, 'title': a.title, 'desktop_stage': desktop, 'cmdline': line, 'bytes': line_bytes,
                  'inputs': {n: {'path': str(getattr(a, n)), 'sha256': common.sha(getattr(a, n))} for n in ('kc', 'adt', 'trust', 'seed')},
                  'kc_natives': natives, 'kc_has_boot_guard': kc_guard, 'ram_window': window, 'seed': seed,
                  'store': {'partition': 'linux_data', 'first_lba': first, 'blocks': seed['store_blocks'],

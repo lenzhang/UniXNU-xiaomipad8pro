@@ -429,9 +429,10 @@ def inspect_esp(image, digest, record=None, layout=None):
         if record:
             root = 'EFI/UniXNU/'
             k273 = record.get('k273') or {}
-            receipts = {record['default']: record.get('userland')}
-            if k273.get('userland'):
-                receipts.setdefault(k273['id'], k273['userland'])
+            receipts = {record['default']: record.get('desktop_stage') or record.get('userland')}
+            if receipt := k273.get('desktop_stage') or k273.get('userland'):
+                if k273['id'] != record['default'] or not receipts[record['default']]:
+                    receipts[k273['id']] = receipt
             menu = common.toml_loads(files[root + 'unixnu.toml'].decode())
             for entry in menu['entry']:
                 receipt = receipts.get(entry['id'])
