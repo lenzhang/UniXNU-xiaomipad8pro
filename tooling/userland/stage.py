@@ -110,7 +110,7 @@ sys.path.insert(0, str(D / 'tooling/w49-ultimate-installer'))
 from packaged_desktop import AGENT_DIR, MONITOR, MONITOR_APP, desktop_destination, directory_entries, verify_archive, verify_bundles  # noqa: E402
 
 DESKTOP_UNITS = frozenset(('piano-monitor-app', 'piano-tablet-settings-app', 'piano-tablet-settings-pane', 'piano-first-login'))
-FORMAT = 3   # optional captured camera approval and signed apps exist before launchd
+FORMAT = 4   # checksum-bound desktop staging sidecar for a packed seed
 SEED_CHARGE_LIMIT = 'off'   # factory preference; the live installer leaves the owner's setting alone
 INSTALLER = D / 'tooling/userland/install.sh'
 DIRS = {'/Library/LaunchDaemons': 'daemon', '/Library/LaunchAgents': 'agent', '/usr/local/bin': 'file', '/usr/local/libexec': 'file',
@@ -765,7 +765,7 @@ def carry_units(a, plan, built):
             # --carry-file: the row stays (unit, kind, mode, owner, staged path, dest); the bytes, sha256 and trust are the new file's.
             new = swap.read_bytes()
             if kind != 'file' or not (CARRY_DEST.fullmatch(dest) or dest.startswith(MONITOR_APP + '/')):
-                problems.append(f'--carry-file {dest}: only a carried plugin or Piano Monitor bundle file can be replaced')
+                problems.append(f'--carry-file {dest}: only a carried plugin bundle file or a regular Piano Monitor bundle file can be replaced')
             elif (data[:4] == MACHO) != (new[:4] == MACHO):
                 problems.append(f'--carry-file {dest}: {swap} and the carried file are not both thin Mach-Os (or both not)')
             else:
@@ -782,8 +782,10 @@ def carry_units(a, plan, built):
     if keep_loose:
         if not loose_kept:
             problems.append('--keep-loose-agents: the carried staging has no loose overlay copy of a bundled agent')
+        carried_by_dest = {f['dest']: f for f, _ in out}
         for dest in loose_kept:
-            copy = bundled[dest.rpartition('/')[2]]
+            planned = bundled[dest.rpartition('/')[2]]
+            copy = carried_by_dest.get(planned['dest'], planned)
             copy['on'] = False   # the bundled copy stays off (its bytes do not change: a file row)
             # ... and stays in the unit the installed staging lists it under: the coexistence layout files the passd copy under
             # piano-monitor-app (install.sh policy_unit_on accepts piano-passd-policy only as ONE helper + ONE job row; r5u9z pad2
@@ -1692,6 +1694,8 @@ def stage_seed(a, plan):
             trust_out.is_file() and common.sha(seed_out) == record.get('outputs', {}).get('seed', {}).get('file_sha256') and \
             common.sha(trust_out) == record.get('outputs', {}).get('trust', {}).get('sha256'):
         check_desktop_trust(desktop_hashes, trust_out)
+        if plan.get('desktop'):
+            sync_tree(out / 'staging', tree)
         identity = record['outputs']['seed']['identity_sha256']
         print(f'{rel(seed_out)}: up to date (stamp {stamp[:16]}): seed identity {identity[:16]} unchanged; '
               f'{rel(trust_out)} unchanged')
@@ -1745,13 +1749,16 @@ def stage_seed(a, plan):
                   f'{addon["boot_arg"]}' + ('' if addon['gpu_bundles_copy_kept'] else f'; {GPU_BUNDLES}/{addon_name}.bundle removed'))
         print(f'the boot job {"now runs" if changed else "already ran"}: {script}')
     seed_info_out = common.seed_info(seed_out)
+    if plan.get('desktop'):
+        sync_tree(out / 'staging', tree)
     record = {
         'format': FORMAT, 'stamp': stamp, 'manifest': rel(plan['path']), 'staging': plan['staging'], 'boot_command': command,
         **plan.get('runtime_record', {}),
         'inputs': {'seed': {'path': rel(seed_in), **{k: seed_info_in[k] for k in ('file_sha256', 'identity_sha256', 'logical_bytes')}},
                    'trust': {'path': rel(trust_in), 'sha256': sha(trust_bytes)}},
         'files': files_record(built),
-        **({'desktop_bundle_cdhashes': desktop_hashes} if plan.get('desktop') else {}),
+        **({'desktop_bundle_cdhashes': desktop_hashes, 'desktop_manifest_sha256': sha(tree['manifest.tsv'][0])}
+           if plan.get('desktop') else {}),
         'seed_gpu_files': gpu_files,
         **({'seed_gpu_addon': addon} if addon else {}),
         'seed_camera_files': camera_files,

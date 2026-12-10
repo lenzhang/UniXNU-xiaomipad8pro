@@ -771,6 +771,42 @@ def trust_hashes(path):
     return hashes
 
 
+
+def desktop_stage_receipt(stage, trust, out, *, manifest_sha=None):
+    """Verify the stage with the selected boot entry's trust cache and bind it to an ESP record."""
+    stage = Path(stage).resolve()
+    if manifest_sha is None:
+        manifest_sha = sha(stage / 'manifest.tsv')
+    desktop = by_path('packaged_desktop', DEVICE / 'tooling/w49-ultimate-installer/packaged_desktop.py')
+    desktop.verify_bundles(desktop.directory_entries(stage, manifest_sha), required=True,
+                           trusted={cd.hex() for cd in trust_hashes(trust)})
+    return {'directory': os.path.relpath(stage, out), 'manifest_sha256': manifest_sha, 'desktop': True}
+
+
+def carry_desktop_stage(receipt, base_dir, trust, out):
+    if receipt and receipt.get('desktop'):
+        stage = Path(base_dir) / receipt['directory']
+        pin = receipt['manifest_sha256']
+        if not pin:
+            raise ValueError(f'{stage}: desktop stage is missing its manifest SHA-256')
+        return {**receipt, **desktop_stage_receipt(stage, trust, out, manifest_sha=pin)}
+    return receipt
+
+
+def desktop_seed_stage(seed, seed_sha):
+    """A stage.py seed receipt binds a desktop staging tree to that exact packed seed."""
+    if seed is None:
+        return None
+    record_path = seed.with_name('userland.json')
+    if not record_path.is_file():
+        return None
+    record = json.loads(record_path.read_text())
+    if not record.get('desktop_bundle_cdhashes'):
+        return None
+    if record['outputs']['seed']['file_sha256'] != seed_sha:
+        raise ValueError(f'{seed}: differs from its desktop seed receipt')
+    return {'directory': 'staging', 'manifest_sha256': record['desktop_manifest_sha256'], 'desktop': True}
+
 def same_seed(identity, installed):
     """INSTALLED may be a prefix (at least 8 hex digits) of the full identity."""
     return bool(installed) and identity.lower().startswith(installed.lower())

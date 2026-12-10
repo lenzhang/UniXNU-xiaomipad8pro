@@ -128,6 +128,12 @@ def canonical(live, installed_trust):
     if (live / 'kernel.macho.trustcache').is_file():
         trust = (live / 'kernel.macho.trustcache').read_bytes()
     final = trust if trust is not None else installed_trust
+    if report.get('desktop'):
+        archive = live / 'userland-update.tar'
+        if stage.common.sha(archive) != report['archive_sha256']:
+            raise SystemExit(f'{archive}: differs from live.json')
+        stage.verify_archive(archive, {h.hex() for h in stage.common.trust_hashes(final)},
+                             manifest_sha=sha(files['manifest.tsv']))
     old_hashes = have
     new_hashes = {h.hex() for _, hashes in split_trust(final) for h in hashes}
     record = {
@@ -505,7 +511,7 @@ def main():
         s.add_argument('--carry-dest', action='append', default=[], metavar='DEST',
                        help='carry this installed row byte for byte (e.g. a hand-deployed row of the dropped pad-install unit)')
         s.add_argument('--carry-file', action='append', default=[], metavar='DEST=FILE',
-                       help="replace one carried plugin bundle file's bytes by FILE (stage.py --carry-file): its CDHash joins the trust cache")
+                       help="replace one carried plugin or Piano Monitor bundle file (stage.py --carry-file)")
         s.add_argument('--keep-loose-agents', action='store_true',
                        help='coexistence layout: keep the installed loose Aqua agents on, the bundled copies off')
         s.add_argument('--allow-dirty', action='store_true')

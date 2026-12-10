@@ -96,6 +96,12 @@ linux_data is overwritten (owner decision).
 
 ## 4. RAM images and the historical first boots
 
+The volatile desktop recipe stages the signed Monitor and both settings bundles using the seed and trust cache
+from the selected pins. A kernel diagnostic build can set `PIANO_DESKTOP_USERLAND=0`. For a desktop build
+that resumes a store, supply its installed desktop archive through `PIANO_BOOTARGS_LIVE_DIR`.
+The dual ESP takes the 27.3 desktop stage from the staged seed or `--userland-stage DIR`. A 27.3-only
+ESP carries the selected entry's desktop receipt, or accepts an explicit `--userland-stage` for an existing store.
+
 For a RAM build on the reference layout, set `K273_ROOT_PART=linux_rootfs` with `tooling/k273/build-k273-image.sh`.
 `K273_KERNEL` selects a specific prepared kernel when needed. To test the exact ESP payload, see the
 `build-k273-esp.py --root-part linux_rootfs` recipe and its RAM test in §13.8 of the install design.

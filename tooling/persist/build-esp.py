@@ -96,7 +96,7 @@ daily_cat_a = common.by_path('daily_cat_a', Path(__file__).resolve().parents[1] 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'firmware'))
 import fwsets  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'w49-ultimate-installer'))
-from packaged_desktop import directory_entries, verify_archive, verify_bundles  # noqa: E402
+from packaged_desktop import verify_archive  # noqa: E402
 
 EPOCH = 1262304000
 LABEL, SERIAL = 'PIANOESP', '50494e4f'
@@ -322,11 +322,9 @@ def resolve_inputs(a, profile):
                 if common.sha(archive) != report['archive_sha256']:
                     raise ValueError('archive SHA-256 differs from live.json')
                 trusted = {h.hex() for h in common.trust_hashes(inputs['trust'])}
-                manifest_sha = common.sha(stage / 'manifest.tsv')
+                # Manual live updates and the installer must see the same manifest.
+                manifest_sha = common.desktop_stage_receipt(stage, inputs['trust'], stage)['manifest_sha256']
                 verify_archive(archive, trusted, manifest_sha=manifest_sha)
-                # The archive supplies manual live installs. The sidecar stage
-                # supplies installer preflight and must carry the same bytes.
-                verify_bundles(directory_entries(stage, manifest_sha), required=True, trusted=trusted)
             except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
                 raise SystemExit(f'--layer {a.layer}: {exc}') from None
         layer = {'dir': a.layer.name, 'archive_sha256': report['archive_sha256'], 'files': len(report['files']),

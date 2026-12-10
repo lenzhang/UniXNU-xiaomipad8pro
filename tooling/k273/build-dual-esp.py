@@ -56,6 +56,8 @@ def main():
     p.add_argument('--base', type=Path, help='the base ESP\'s build record (default: the installed one)')
     for name in ('kc', 'adt', 'trust', 'seed'):
         p.add_argument('--' + name, type=Path, required=True, help=f'the 27.3 entry\'s {name}')
+    p.add_argument('--userland-stage', type=Path, metavar='DIR',
+                   help='the 27.3 desktop manifest and files (default: the desktop staging sidecar of --seed)')
     p.add_argument('--id', default='macos-27.3')
     p.add_argument('--title', default='macOS 27.3 (Mac17,11)')
     p.add_argument('--arg', action='append', default=[], type=common.boot_arg_edit, metavar='NAME=VALUE',
@@ -105,6 +107,16 @@ def build(a, base_json, base, base_img, image):
 
     # the 27.3 entry's store
     seed = common.seed_info(a.seed)
+    try:
+        if a.userland_stage:
+            desktop = common.desktop_stage_receipt(a.userland_stage, a.trust, a.out)
+        else:
+            receipt = common.desktop_seed_stage(a.seed, seed['file_sha256'])
+            if not receipt:
+                raise ValueError('the new 27.3 desktop entry needs a staged desktop seed or --userland-stage')
+            desktop = common.carry_desktop_stage(receipt, a.seed.parent, a.trust, a.out)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        raise SystemExit(str(exc)) from None
     first = common.k273_store_first(seed)
     root = json.loads(a.root_json.read_text())
     if 'write' not in root:
@@ -136,6 +148,8 @@ def build(a, base_json, base, base_img, image):
         macos = next(e for e in entries if e['id'] == 'macos')
         ba = build_esp.boot_args
         base_adt = (stage / 'EFI/UniXNU' / (macos['path'] + '.adt')).read_bytes()
+        base_userland = common.carry_desktop_stage(base.get('userland'), base_json.parent,
+                                                    stage / 'EFI/UniXNU' / (macos['path'] + '.trustcache'), a.out)
         base_line, status = ba.merged(macos['args'], base_adt)
         args = base_line.split()
         if ba.selector(args) not in (None, '0') and status != 'appended':
@@ -221,7 +235,8 @@ def build(a, base_json, base, base_img, image):
         'unixnu_toml': new_text,
         'cmdlines': {**base['cmdlines'], a.id: line},
         'fat': {k: v for k, v in fat.items() if k not in ('files', 'problems')},
-        'k273': {'id': a.id, 'title': a.title, 'cmdline': line, 'bytes': line_bytes,
+        **({'userland': base_userland} if base_userland else {}),
+        'k273': {'id': a.id, 'title': a.title, 'userland': desktop, 'cmdline': line, 'bytes': line_bytes,
                  'inputs': {n: {'path': str(getattr(a, n)), 'sha256': common.sha(getattr(a, n))} for n in ('kc', 'adt', 'trust', 'seed')},
                  'kc_natives': natives, 'kc_has_boot_guard': kc_guard, 'ram_window': window, 'seed': seed,
                  'store': {'partition': 'linux_data', 'first_lba': first, 'blocks': seed['store_blocks'],

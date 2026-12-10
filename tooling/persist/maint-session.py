@@ -424,8 +424,22 @@ def inspect_esp(image, digest, record=None, layout=None):
         if (fat['sector_bytes'], fat['sectors_per_cluster'], fat['total_sectors'], fat['hidden_sectors']) != (
                 B, 1, layout.esp_blocks, layout.esp_first):
             raise ValueError('FAT32 geometry differs from the ESP partition')
-        return common.check_esp_payloads(fat['files'], record)
-    except (OSError, ValueError, KeyError, TypeError, IndexError, struct.error) as exc:
+        files = fat['files']
+        window = common.check_esp_payloads(files, record)
+        if record:
+            root = 'EFI/UniXNU/'
+            k273 = record.get('k273') or {}
+            receipts = {record['default']: record.get('userland')}
+            if k273.get('userland'):
+                receipts.setdefault(k273['id'], k273['userland'])
+            menu = common.toml_loads(files[root + 'unixnu.toml'].decode())
+            for entry in menu['entry']:
+                receipt = receipts.get(entry['id'])
+                if receipt and receipt.get('desktop'):
+                    trust = files[root + entry['path'] + '.trustcache']
+                    common.carry_desktop_stage(receipt, image.parent, trust, image.parent)
+        return window
+    except (OSError, ValueError, KeyError, TypeError, IndexError, struct.error, subprocess.SubprocessError) as exc:
         raise Stop(f'{image.name}: ESP preflight failed: {exc}') from None
 
 

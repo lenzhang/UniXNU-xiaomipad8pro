@@ -756,8 +756,8 @@ Files reach an existing Data volume only through its filesystem, on the running 
    It writes them read only to `out/base/<identity16>/` (or `PIANO_BASE_DIR`), and never replaces a base. `common.pinned_base`
    checks both files' sha256 and the identity again at every use.
 2. **Every ESP that keeps the store carries the base byte for byte.** `build-esp.py --profile daily` takes `--seed base --trust base`
-   by default. The kernel collection, the device tree, the arguments and the trust cache are separate payload files and change
-   freely.
+   as its starting point. The daily build verifies its desktop layer from `--layer DIR` or `out/userland/live` under
+   `--from`. The kernel collection, device tree, arguments and trust cache are separate payload files.
 3. **The files that change are the system layer**: the Metal plugin and our userland. `tooling/userland/stage.py --live DIR
    --gpu-bundle out/turnip-a830/NativeAdrenoMetal.bundle --installed-trust <the base's trust cache>` builds the bundle
    (`userland-update.tar`, `apply-update.sh`). The plugin is one more unit, `gpu-nativeadrenometal`, at

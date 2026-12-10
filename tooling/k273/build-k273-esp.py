@@ -49,6 +49,7 @@ import importlib.util
 import json
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import zlib
@@ -236,6 +237,8 @@ def main():
     p.add_argument('--adt', type=Path, help='its ADT (the same build)')
     p.add_argument('--trust', type=Path, help='a new trust cache (it must cover the seed\'s and the system\'s code)')
     p.add_argument('--seed', type=Path, help='a new Data seed: a new store (its window from the seed\'s size, data-store-lba set)')
+    p.add_argument('--userland-stage', type=Path, metavar='DIR',
+                   help='the selected desktop manifest and files (default: carry the receipt for this boot entry)')
     p.add_argument('--clock-floor', type=int,
                    help='the RTC-invalid clock floor stamped into the ADT as /chosen/piano-clock-floor (k27 0060; args governance '
                         '2026-12-01). Default: the base line\'s droidvm-utc, else this build\'s time')
@@ -386,6 +389,21 @@ def build(a, base_json, base, base_img, image):
         if common.adt_addon_slot(adt):
             raise SystemExit(f'{a.entry}\'s ADT has the GpuAddon slot of a RAM test image')
         seed = common.seed_info(seed_file)
+        trust_file = stage / payload['trust']
+        try:
+            receipt, receipt_dir = None, base_json.parent
+            if a.userland_stage:
+                desktop = common.desktop_stage_receipt(a.userland_stage, trust_file, a.out)
+            else:
+                if a.seed and (receipt := common.desktop_seed_stage(a.seed, seed['file_sha256'])):
+                    receipt_dir = a.seed.parent
+                elif (base.get('k273') or {}).get('id') == a.entry:
+                    receipt = base['k273'].get('userland')
+                if receipt is None and config['boot']['default'] == a.entry:
+                    receipt = base.get('userland')
+                desktop = common.carry_desktop_stage(receipt, receipt_dir, trust_file, a.out)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            raise SystemExit(str(exc)) from None
 
         # -- a base entry already split (k27 0066): reassemble the whole arguments before any edit --------------------------------
         # the base's line ends piano-boot-args=SET with the piano-* arguments in the base ADT: an edit of one of them (or a fresh
@@ -904,6 +922,7 @@ def build(a, base_json, base, base_img, image):
                      # only with --firmware-dir: the pinned files the base lacked, added from there (checked against their pins)
                      **({'added_from_firmware_dir': sorted(added)} if added else {})},
         'seed': seed,
+        **({'userland': desktop} if desktop else {}),
         'store': store,
         **({'nvram_path_b': nvram} if nvram else {}),
         'root_partition': root_part,
