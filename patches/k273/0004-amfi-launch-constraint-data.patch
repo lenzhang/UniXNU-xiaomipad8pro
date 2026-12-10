@@ -78,10 +78,19 @@ index 641dccc..4450852 100644
  	uthread_set_exec_data(current_uthread(), imgp);
  
 diff --git a/bsd/sys/codesign.h b/bsd/sys/codesign.h
-index 9da328f..708a60a 100644
+index 9da328f..27be976 100644
 --- a/bsd/sys/codesign.h
 +++ b/bsd/sys/codesign.h
-@@ -104,6 +104,9 @@ int     cs_entitlements_dictionary_copy(struct proc *, void **);
+@@ -75,6 +75,8 @@ __END_DECLS
+ 
+ #else /* !KERNEL */
+ 
++#include <stdbool.h>
++
+ #include <mach/machine.h>
+ #include <mach/vm_types.h>
+ 
+@@ -104,6 +106,9 @@ int     cs_entitlements_dictionary_copy(struct proc *, void **);
  int     cs_restricted(struct proc *);
  uint8_t *__counted_by_or_null(CS_CDHASH_LEN) cs_get_cdhash(struct proc *);
  cs_launch_type_t launch_constraint_data_get_launch_type(launch_constraint_data_t lcd);
