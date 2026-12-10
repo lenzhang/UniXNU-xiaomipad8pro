@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Minimal UEFI services for running the production restore against an image.
+#define _POSIX_C_SOURCE 200809L
+#define _FILE_OFFSET_BITS 64
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
