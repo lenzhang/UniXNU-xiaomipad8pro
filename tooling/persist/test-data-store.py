@@ -271,6 +271,16 @@ def main():
                          boot_guard=None)   # fast_boot None: each profile's own (daily 1: no -v, which its lines need with charging 2)
     daily = esp.PROFILES['daily']
     lines = esp.args_of(ns, daily, 1)
+    large_io_prefix = 'data-store-large-io='
+    for store_profile in (profile, daily):
+        store_lines = esp.args_of(ns, store_profile, 1)
+        check(all(not any(word.startswith(large_io_prefix) for word in store_lines[entry].split())
+                  for entry in ('macos', 'macos-diag')), 'the macOS entries inherit the compiled large Data I/O default')
+    ns.arg = ['data-store-large-io=0']
+    override_lines = esp.args_of(ns, daily, 1)
+    check(all([word for word in override_lines[entry].split() if word.startswith(large_io_prefix)] == ns.arg
+              for entry in ('macos', 'macos-diag')), 'an explicit small-stage override still wins')
+    ns.arg = []
     wifi_mode = 'piano-wifi-native-boot=1'
     check(all(wifi_mode in lines[entry].split() for entry in ('macos', 'macos-diag')) and
           wifi_mode not in lines['fastboot'].split() and

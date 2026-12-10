@@ -63,15 +63,16 @@ volatile fallback and flatten use the same paths and on-disk bytes in either mod
 
 ### Larger direct I/O runs
 
-`data-store-large-io=1` opts an open read-write direct store into 1 MiB stages in single-gate and concurrent modes.
+An open read-write direct store uses 1 MiB stages by default in single-gate and concurrent modes.
+`data-store-large-io=0` selects 128 KiB stages explicitly.
 The driver allocates each stage before publication, aligned to 16 KiB, and falls back to 128 KiB per stage if allocation
 fails. The startup log reports how many large stages were allocated. NativeUfs checks every 4 KiB DMA address against
 the controller's reach and uses up to 64 PRDT entries of up to 256 KiB each. An ineligible 1 MiB mapping uses the
 existing 128 KiB subdivision and slot bounce as needed. A contiguous, fully present 4 MiB read or overwrite can use
-four data commands instead of 32. First-touch data uses FUA before bitmap FUA. In both opt-in modes, a bitmap update
+four data commands instead of 32. Write-through first-touch data uses FUA before bitmap FUA. In both direct modes, a bitmap update
 uses the request stage as its snapshot and publishes each block in memory only after that block's FUA succeeds.
 Cached overwrites still use the existing flush fences. The store operation counters count provider calls, which can split
-into several CDBs on DMA fallback. The default 128 KiB configuration remains in use unless the argument is set to `1`.
+into several CDBs on DMA fallback.
 
 ### Pipelined cached writes (`data-store-pipeline=N`)
 
@@ -100,7 +101,7 @@ Analysis: the maintainer's notes for the ufs-slots change (not in this repositor
 - `data-store-depth=N` (2..31, default 8): N stages, so up to N requests in flight. All N admit while NativeUfs's completion waits
   sleep on its proven interrupt (`native-ufs-irq=1`); while completions are polled (no switch, not proven, lost, storm) only
   `data-store-depth-poll=M` (default 8) admit, as every polled command keeps a core busy. Live: `machdep.piano_data_depth` (0 =
-  that automatic choice, 1..N fixed). 1 MiB stages (`data-store-large-io=1`) only for the first eight.
+  that automatic choice, 1..N fixed). The first eight admission stages can grow to 1 MiB.
 - `data-store-small-reserve=K` (default 4 while more than 8 stages are open, else 0): the top K open stages take only requests of
   one stage (128 KiB) or less, which take them first. Admission stays first come, first served among the requests that compete
   for the same stages; a small request on a reserved stage waits for no large one. Host test: of 6000 4 KiB reads beside 35
@@ -169,15 +170,16 @@ were live but unpublished read as the seed's after the next boot. Synchronize re
 
 ### Split requests (`data-store-split=N`)
 
-Default off; not qualified on the tablet yet. N is 2 to 31 (8 before 2026-11-29) and needs `data-store-concurrent=1` or `=2`.
+The compiled default is eight lanes with `data-store-concurrent=1` or `=2`. N is 2 to 31.
 
 A request is served run by run: one command, wait, copy, next command. A single 4 MiB request is 32 consecutive 128 KiB
 commands, whatever the number of free transport slots, which is why one stream reaches about 1.1 to 1.3 GB/s while eight
-streams reach 3 GB/s. `data-store-large-io=1` shortens that chain to four 1 MiB commands and leaves it serial.
+streams reach 3 GB/s. With 1 MiB stages and DMA reachability, the serial path can issue four commands.
 
 With the split armed, one request at a time gets N - 1 extra stages and keeps up to N commands in flight, started in
-order and collected in order. It applies to whole-page reads, cached overwrites and batch-mode first touches of more than
-one run. The write-through path never splits. An extra command takes a transport slot only when one is free; otherwise
+order and collected in order. The run size is bounded by that request's admission stage and the extra lanes. It applies
+to whole-page reads, cached overwrites and batch-mode first touches of more than one run. The write-through path never
+splits. An extra command takes a transport slot only when one is free; otherwise
 the request collects its oldest command first, and with nothing in flight it falls back to the serial call. Every command
 that was started is collected before the request completes. The request reports the bytes done before the first failure.
 A command that may still own a stage disables the split for the rest of the boot and quarantines the request's stage as

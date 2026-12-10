@@ -29,8 +29,6 @@ The Wave 2 Category B set (every reader verified in this checkout; exact spellin
   piano-video-vt-enc=1                refused, order enforced (VideoEncode.h:22-47, PianoVideo.cpp:187-
   piano-video-enc-hevc=1              190). machdep.piano_video_enc_10bit stays 0 (compiled default; the
                                     10-bit lane is its own later run). E1 is suppressed with vt-enc=1.
-  data-store-large-io=1             1 MiB direct-I/O stages (NativeRamBlock.cpp:897, ==1) - the UFS
-                                    REA's Quick Win #1
   piano-policy-powerkey-action=1    short power-key press = display sleep, not system sleep
                                     (PianoPolicy.cpp:135, ==1; the installed plist default, now pinned)
   piano-policy-lid-sleep-ac=1       clamshell close sleeps on AC too (PianoPolicy.cpp:133, 0/1; the
@@ -110,7 +108,6 @@ CHECKER = D / 'tooling/k27/check-args-defaults.py'
 CAT_B_WAVE2 = (
     'piano-gpu-irq=1', 'piano-usb-irq=1',
     'piano-video-enc=1', 'piano-video-vt-enc=1', 'piano-video-enc-hevc=1',
-    'data-store-large-io=1',
     'piano-policy-powerkey-action=1', 'piano-policy-lid-sleep-ac=1',
     'piano-audio-duplex-hold=1', 'piano-bt-esco-hci=1', 'piano-dpu-smmu=3', 'piano-wifi-cal=1',
     'piano-thermal-sleep-mask=1', 'piano-cpuidle=1', 'piano-cpuidle-pd=0', 'native-ufs-suspend=1',

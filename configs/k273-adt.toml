@@ -12,6 +12,7 @@
 "unique_chip_id" = "required"
 "packed_data_ramdisk" = true
 # No /arm-io/data-store natively: configs/k27-adt.toml's note.
+# NativeRamBlock defaults to 1 MiB direct Data stages. The ADT needs no data-store-large-io token.
 "persistent_data" = true
 # Static legacy-L2 request, as configs/k27-adt.toml's expanded note: 13 GiB less 4 MiB, the 16g row (written only with
 # `--ram 16g`, /pram 0xbffe00000). A 0006 FD probes the live unit and overwrites it. The universal ADT carries the old-FD

@@ -57,8 +57,6 @@ READERS = (
     ('piano-video-enc', 'package/PianoVideo/PianoVideo.cpp', 'bootArg("piano-video-enc", 0) == 1'),
     ('piano-video-vt-enc', 'package/PianoVideo/PianoVideo.cpp', 'bootArg("piano-video-vt-enc", 0) == 1'),
     ('piano-video-enc-hevc', 'package/PianoVideo/PianoVideo.cpp', 'bootArg("piano-video-enc-hevc", 0) == 1'),
-    ('data-store-large-io', 'package/NativeRamBlock/NativeRamBlock.cpp',
-     'PE_parse_boot_argn("data-store-large-io", &large, sizeof large);\n  const bool largeIO = large == 1'),
     ('piano-policy-powerkey-action', 'package/PianoPolicy/PianoPolicy.cpp',
      'bootArg("piano-policy-powerkey-action", 0) == 1'),
     ('piano-policy-lid-sleep-ac', 'package/PianoPolicy/PianoPolicy.cpp',
@@ -141,6 +139,9 @@ class CatBWave2Args(unittest.TestCase):
         for token in w2.CAT_B_WAVE2:
             key, _, value = token.partition('=')
             self.assertEqual(self.names.get(key), [value], f'Category B {token} must be exactly once')
+
+    def test_large_data_io_uses_the_compiled_default(self):
+        self.assertNotIn('data-store-large-io', self.names)
 
     def test_readers_in_tree(self):
         for name, rel, needle in READERS:
