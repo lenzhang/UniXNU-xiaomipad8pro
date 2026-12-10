@@ -119,6 +119,9 @@ QcomGlinkChannel *qcom_glink_channel(QcomGlink *g, const char *name, uint32_t in
 int qcom_glink_poll(QcomGlink *g);
 /* Queues one message on an open channel (single chunk, up to the remote intent size). */
 int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *channel, const void *data, uint32_t length);
+/* Unregisters the local client and its intents. With notify set, queue CLOSE
+ * first and return Again while the FIFO has no room. */
+int qcom_glink_unregister(QcomGlink *g, QcomGlinkChannel *channel, int notify);
 
 /* FIFO primitives, exposed for the tests. */
 uint32_t qcom_glink_rx_avail(const QcomGlinkFifo *f);

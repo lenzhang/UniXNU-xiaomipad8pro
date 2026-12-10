@@ -358,6 +358,13 @@ static void glink_edge(void)
     CHECK_EQ(qcom_glink_poll(&g), 1);
     CHECK_EQ(up, 1);
     CHECK_EQ(qcom_glink_send(&g, channel, "rpc", 3), QcomGlinkOk);
+    const uint32_t closeAt = *tx.head;
+    CHECK_EQ(qcom_glink_unregister(&g, channel, 1), QcomGlinkOk);
+    CHECK_EQ(txf[closeAt], QCOM_GLINK_CLOSE);
+    CHECK_EQ(txf[closeAt + 2] | (unsigned(txf[closeAt + 3]) << 8), channel->lcid);
+    CHECK_EQ(up, 0);
+    CHECK(!channel->used);
+    CHECK_EQ(qcom_glink_send(&g, channel, "rpc", 3), QcomGlinkNotOpen);
 }
 
 // Publish and discover the SMP2P items by ID in the modeled APPS/CDSP SMEM partition.

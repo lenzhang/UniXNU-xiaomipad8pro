@@ -728,42 +728,41 @@ BridgeSlot *bridgeSlot(uint32_t cmd, const char *name) {
     return nullptr;
 }
 
-// The DSP thread's drain: opens first, then the pending sends (oldest first).
+// The DSP thread's drain registers opens before processing sends and closes.
 void bridgeDrain() {
     if (!gBridgeLock) return;
     IOLockLock(gBridgeLock);
-    for (unsigned i = 0; i < kBridgeSlots; ++i) {
-        BridgeSlot &s = gBridge[i];
-        if (!s.used || s.done) continue;
-        if (s.cmd == 0) {  // open: no completion; the client learns it from state(up)
-            Bridge *b = static_cast<Bridge *>(IOMallocType(Bridge));
-            if (!b) {s.used = 0; continue;}
+    for (auto &s : gBridge) {
+        if (!s.used || s.cmd != 0) continue;
+        Bridge *b = static_cast<Bridge *>(IOMallocType(Bridge));
+        if (b) {
             b->client = s.client;
             b->context = s.client_context;
             QcomGlinkChannel *ch = qcom_glink_channel(&gGlink, s.name, s.intent_size, s.intent_count, s.storage,
                                                       &gBridgeClient, b, 1);
-            if (!ch) {IOFreeType(b, Bridge); s.used = 0; continue;}
-            for (unsigned k = 0; k < QCOM_GLINK_MAX_CHANNELS; ++k)
-                if (&gGlink.channel[k] == ch) gBridgeByIndex[k] = b;
-            s.used = 0;
-            continue;
+            if (ch) gBridgeByIndex[ch - gGlink.channel] = b;
+            else IOFreeType(b, Bridge);
         }
-        if (s.cmd == 2) {  // close: the client is told it is down, its channel slot is freed (the DSP may keep its side)
-            for (unsigned k = 0; k < QCOM_GLINK_MAX_CHANNELS; ++k) {
-                if (!gGlink.channel[k].used || strncmp(gGlink.channel[k].name, s.name, QCOM_GLINK_NAME)) continue;
-                gGlink.channel[k].used = 0;
-                if (gBridgeByIndex[k]) {IOFreeType(gBridgeByIndex[k], Bridge); gBridgeByIndex[k] = nullptr;}
-                break;
+        s.used = 0;
+    }
+    for (auto &s : gBridge) {
+        if (!s.used || s.done) continue;
+        QcomGlinkChannel *ch = nullptr;
+        for (auto &candidate : gGlink.channel)
+            if (candidate.used && !strncmp(candidate.name, s.name, QCOM_GLINK_NAME)) {ch = &candidate; break;}
+        if (s.cmd == 2) {
+            if (ch) {
+                const bool notify = mach_absolute_time() < s.deadline;
+                if (qcom_glink_unregister(&gGlink, ch, notify) == QcomGlinkAgain) continue;
+                Bridge *&bridge = gBridgeByIndex[ch - gGlink.channel];
+                if (bridge) {IOFreeType(bridge, Bridge); bridge = nullptr;}
             }
             s.used = 0;
             continue;
         }
-        // send: retry while QcomGlinkAgain and the deadline holds (the sender polls s.done)
-        QcomGlinkChannel *ch = nullptr;
-        for (unsigned k = 0; k < QCOM_GLINK_MAX_CHANNELS && !ch; ++k)
-            if (gGlink.channel[k].used && !strncmp(gGlink.channel[k].name, s.name, QCOM_GLINK_NAME)) ch = &gGlink.channel[k];
+        // A send stays queued until both an intent and FIFO room are available.
         const int rc = ch ? qcom_glink_send(&gGlink, ch, s.data, s.length) : QcomGlinkNotOpen;
-        if (rc == QcomGlinkAgain && mach_absolute_time() < s.deadline) continue;  // stays queued
+        if (rc == QcomGlinkAgain && mach_absolute_time() < s.deadline) continue;
         s.done = 1;
         s.status = rc == QcomGlinkOk ? 0u : rc == QcomGlinkAgain ? -1u : -2u;
     }
@@ -776,10 +775,8 @@ void bridgeTeardown() {
     if (!gBridgeLock) return;
     IOLockLock(gBridgeLock);
     for (unsigned k = 0; k < QCOM_GLINK_MAX_CHANNELS; ++k) {
-        if (gGlink.channel[k].used && gGlink.channel[k].client.state)
-            gGlink.channel[k].client.state(gGlink.channel[k].context, &gGlink.channel[k], 0);
+        if (gGlink.channel[k].used) qcom_glink_unregister(&gGlink, &gGlink.channel[k], 0);
         if (gBridgeByIndex[k]) {IOFreeType(gBridgeByIndex[k], Bridge); gBridgeByIndex[k] = nullptr;}
-        gGlink.channel[k].used = 0;
     }
     for (unsigned i = 0; i < kBridgeSlots; ++i)
         if (gBridge[i].used && !gBridge[i].done) {
@@ -1212,10 +1209,11 @@ int piano_cdsp_glink_up(void) {
 int piano_cdsp_glink_close(const char *name) {
     if (!gBridgeLock) return -2;
     IOLockLock(gBridgeLock);
-    const bool queued = piano_cdsp_glink_up() && bridgeSlot(2, name) != nullptr;
+    BridgeSlot *slot = bridgeSlot(2, name);
+    if (slot) clock_interval_to_deadline(kBridgeSendMs, kMillisecondScale, &slot->deadline);
     IOLockUnlock(gBridgeLock);
-    if (queued) wake(kEvSend);
-    return queued ? 0 : -2;
+    if (slot) wake(kEvSend);
+    return slot ? 0 : -2;
 }
 
 IOService *PianoCdsp::probe(IOService *provider, SInt32 *score)
