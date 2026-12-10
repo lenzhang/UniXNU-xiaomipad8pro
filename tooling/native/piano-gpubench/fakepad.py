@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """A pad in miniature for test-headroom-run.py: every command mem-headroom-run.sh reads on a tablet, answered from one state file.
 
-  FAKEPAD_STATE=<file> FAKEPAD_VARIANT=<name> <shim> ARGS...      with a shim named sysctl, vm_stat, pgrep, log, memory_pressure
-                                                                or piano-gpubench (a copy or a link of this file)
+  FAKEPAD_STATE=<file> FAKEPAD_VARIANT=<name> <shim> ARGS...      with a shim named sysctl, vm_stat, pgrep, log, piano-gpubench
+                                                                or piano-anonhog (a copy or a link of this file)
 
 The state is what the kernel and the climb would keep: the bytes held, what is parked, volatile or purged, the pressure level and
 its counters. A climb (the shim's piano-gpubench, or the real binary through the state's alloc_out / wire_out files: held and wired
-bytes are read from its output, its activity from the file's time) makes the figures; memory_pressure sets a level, purges the
-volatile bytes and parks the quiet connection; --wire-hold notes a shortage at shortage_at. The quiet rule is the kernel's: a
-connection whose last activity is quiet_s old is parked (the kernel's is 10 s at the normal level; the tests shorten it).
-The state's variant (a comma-separated list) names what is broken: no-park, no-background, no-reclaimed, level-stuck, purge-stuck,
-refused (the climb is refused once 2 GiB are held), no-shortage, deadlock (the wire allocator ignores TERM), wired-stays (wired
-never comes back), ws-restart (WindowServer has another pid at the end), callfailed (a `call failed` line after the resume),
-no-ledger. FAKEPAD_OLD makes the shim an old binary without the headless modes. The readers run under the state's lock: reading
-the wired bytes of the real allocator is what notes the shortage, as the wiring thread itself would."""
+bytes are read from its output, its activity from the file's time) makes the figures; --wire-hold notes a shortage at shortage_at.
+The level is the kernel's answer to what the hogs hold (piano-anonhog: the real tool's lines and signals, a step a second):
+warning from HOG_WARN_MB, critical from HOG_CRIT_MB. A change is a pressure pass: the cache step purges the volatile bytes first,
+then the background step parks the quiet connection. The quiet rule is the kernel's: a connection whose last activity is quiet_s
+old is parked at the normal level (the kernel's is 10 s; the tests use 8), 1 s old from the warning level.
+The state's variant (a comma-separated list) names what is broken: no-park, no-background, no-reclaimed, level-stuck (the hogs never
+raise the level), level-jump (the level goes from normal straight to critical: one reading is both), purge-stuck, cache-late (the
+cache step purges only CACHE_LATE_S after the level: the background step is seen first), purge-on-release (the texture is purged
+when the level is 0 again, after the climb's window), hog-blind (the hog neither sees its parent die nor hears its alarm: only the
+session's timer ends it), refused (the climb is refused once 2 GiB are held), no-shortage, deadlock (the wire allocator ignores
+TERM), wired-stays (wired never comes back), ws-restart (WindowServer has another pid at the end), callfailed (a `call failed`
+line after the resume), no-ledger. FAKEPAD_OLD makes the shim an old binary without the headless modes. The readers run under the
+state's lock: a reading is where the kernel's notes are made (the level against the hogs' bytes; the wired bytes of the real
+allocator are what notes the shortage, as the wiring thread itself would)."""
 import fcntl
 import json
 import os
@@ -24,10 +30,15 @@ import time
 GIB = 1 << 30
 MB = 1 << 20
 TEX = 64 * MB
+HOG_WARN_MB = 1024   # the level is warning once the hogs hold this much
+HOG_CRIT_MB = 2048   # ... and critical from here: a climb crosses the soft, then the critical threshold
+HOG_STEP_S = 1.0     # a hog's step takes this long: the runner's 2 s readings see the levels
+CACHE_LATE_S = 4.0   # cache-late: the cache step's purge comes this long after the level
 BASE = {"variant": "good", "quiet_s": 4.0, "held": 0, "held_max": 0, "alloc_out": "", "wire_out": "", "activity": 0.0,
         "volatile": 0, "purged": 0, "parked": False, "parked_at": 0.0, "last_purge": 0.0, "level": 0, "changes": 0,
         "shortages": 0, "passes": 0, "calls": 0, "refused_memory": 0, "refused_iova": 0, "boalloc_fails": 0, "wire": 0,
-        "shortage_at": 128 * MB, "levels": [], "callfailed_at": "", "ws": "4242", "ws_reads": 0, "log_ok": True, "peak": 0}
+        "shortage_at": 128 * MB, "levels": [], "events": [], "cache_due": 0.0, "hogs": {}, "tex_purges": 0, "callfailed_at": "",
+        "ws": "4242", "ws_reads": 0, "log_ok": True, "peak": 0}
 
 
 def load():
@@ -88,10 +99,22 @@ def wire_of(s):
     return s["wire"]
 
 
-def purge(s):
+def purge(s, texture=True):
+    """A purge: the desktop's 64 MiB volatile BO (back a second later) and, unless texture is False, the test's volatile texture
+    (tex_purges +1: what its own process reads as Empty)."""
     if not is_(s, "no-reclaimed"):
-        s["purged"] += volatile_now(s)
+        s["purged"] += volatile_now(s) if texture else TEX
+        if texture and s["volatile"] > 0:
+            s["tex_purges"] += 1
     s["last_purge"] = time.time()
+
+
+def noted():
+    """The state after a reading made the kernel's notes (figures: the level against the hogs' bytes, the wire's shortage)."""
+    def go(st):
+        figures(st)
+        return st
+    return update(go)
 
 
 def volatile_now(s):
@@ -109,14 +132,50 @@ def shortage_due(s, wire):
         purge(s)
 
 
+def hog_bytes(s):
+    return sum(s["hogs"].values())
+
+
+def level_due(s):
+    """The kernel's level against what the hogs hold. A change is noted once: changes +1, a `levels` and an `events` entry, and
+    from a level the pressure pass (passes +1, calls +3): the cache step's purge, then the background step's park."""
+    hog = hog_bytes(s)
+    want = 0
+    if not is_(s, "level-stuck"):
+        want = 3 if hog >= HOG_CRIT_MB * MB else 0 if is_(s, "level-jump") else 1 if hog >= HOG_WARN_MB * MB else 0
+    now = time.time()
+    if want != s["level"]:
+        was = s["level"]
+        s["level"] = want
+        s["levels"].append({0: "normal", 1: "warn"}.get(want, "critical"))
+        s["events"].append([round(now % 10000, 1), want, hog])
+        s["changes"] += 1
+        if want >= 1:
+            s["passes"] += 1
+            s["calls"] += 3
+            s["parked"], s["parked_at"] = True, now   # the warning level parks a connection quiet for a second
+            if is_(s, "cache-late"):
+                s["cache_due"] = now + CACHE_LATE_S
+            else:   # purge-on-release: the desktop's BO now, the texture when the level is 0 again
+                purge(s, texture=not is_(s, "purge-on-release"))
+        elif was >= 1 and is_(s, "purge-on-release"):
+            purge(s)
+    if s["cache_due"] and now >= s["cache_due"]:
+        s["cache_due"] = 0.0
+        if not is_(s, "no-reclaimed"):
+            purge(s)
+
+
 def figures(s):
     held, activity = held_of(s)
     wire = wire_of(s)
     shortage_due(s, wire)
+    level_due(s)
     s["held_max"] = max(s["held_max"], held)
+    quiet = 1.0 if s["level"] >= 1 else s["quiet_s"]   # the kernel's rule: 10 s of quiet at the normal level, 1 s from warning
     if is_(s, "no-park") or (is_(s, "no-background") and s["level"] >= 1):
         parked = 0
-    elif time.time() - activity > s["quiet_s"] or (s["parked"] and s["parked_at"] > activity):
+    elif time.time() - activity > quiet or (s["parked"] and s["parked_at"] > activity):
         parked = held
     else:
         parked = 0
@@ -124,7 +183,7 @@ def figures(s):
     s["peak"] = max(s["peak"], active)
     wired = 3500 * MB + (s["held_max"] if is_(s, "wired-stays") else active) + wire
     return {"held": held, "parked": parked, "active": active, "volatile": volatile_now(s), "wired": wired,
-            "free": max(0, 2048 * MB - active - wire)}
+            "free": max(0, 2048 * MB - active - wire - hog_bytes(s))}
 
 
 def sysctl_value(s, name):
@@ -183,11 +242,24 @@ def do_vm_stat(s, argv):
     return 0
 
 
+def running(pid):
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def do_pgrep(s, argv):
     if "WindowServer" in argv:
         s["ws_reads"] += 1
         print("5252" if is_(s, "ws-restart") and s["ws_reads"] > 1 else s["ws"])
         return 0
+    if "piano-anonhog" in argv:   # the hogs of this pad that still run
+        pids = [p for p in sorted(s["hogs"]) if running(p)]
+        for p in pids:
+            print(p)
+        return 0 if pids else 1
     return 1
 
 
@@ -201,34 +273,88 @@ def do_log(s, argv):
         print("2026-12-10 12:00:00.000 Df kernel: PianoA830: gpu call failed: PianoGpuBench[4242] slot 0 BoMap -> 0xe00002d2")
     if "clients" in pred:
         print("kernel: clients 3 (peak 4, refused for want of a slot 0): 0:WindowServer 410M 1:PianoGpuBench %dM" % (figures(s)["held"] // MB))
+    if "memorystatus" in pred and any(e[1] >= 3 for e in s["events"]):   # the kernel's kill at the critical level
+        print("2026-12-10 12:00:00.000 Df kernel: memorystatus: killing_idle_process pid 777 [com.apple.idled] (idle exit, 8.0s)")
     return 0
 
 
-def hold_until_term():
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
-    while True:
-        time.sleep(3600)
+def do_anonhog(s, argv):
+    """piano-anonhog, with the real tool's lines and signals: a step a second up to the cap; SIGUSR1 holds for --hold-seconds (a
+    second one begins the hold again); SIGTERM ends it (rc 2), its own alarm ends it (rc 3), a dead parent is left (rc 5).
+    hog-blind sees neither its parent nor its alarm. Nothing is allocated: the state's `hogs` carries what each hog holds."""
+    step = int(opt(argv, "--step-mib", "1024")) * MB
+    cap = int(opt(argv, "--cap-mib", "0")) * MB
+    hold_s = float(opt(argv, "--hold-seconds", "120"))
+    max_s = int(opt(argv, "--max-seconds", "0"))
+    if step <= 0 or cap <= 0:
+        sys.stderr.write("usage: piano-anonhog [--step-mib N] --cap-mib M [--hold-seconds H] [--max-seconds T]\n")
+        return 1
+    blind = is_(s, "hog-blind")
+    me, parent = str(os.getpid()), os.getppid()
+    flags = {"usr1": 0, "stop": 0, "alarm": 0}
+    signal.signal(signal.SIGUSR1, lambda *_: flags.__setitem__("usr1", flags["usr1"] + 1))
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: flags.__setitem__("stop", 1))
+    signal.signal(signal.SIGALRM, lambda *_: flags.__setitem__("alarm", 1))
+    if max_s:
+        signal.alarm(max_s)
+    began = time.time()
 
+    def gone():   # the tool's own reasons to leave: its alarm, or its parent (neither for hog-blind)
+        return not blind and (flags["alarm"] or os.getppid() != parent)
 
-def do_memory_pressure(s, argv):
-    level = argv[argv.index("-l") + 1] if "-l" in argv else "normal"
+    def left():   # ... and the signals that end it
+        return flags["stop"] or gone()
 
-    def apply(st):
-        st["levels"].append(level)
-        st.setdefault("mp_calls", []).append([round(time.time() % 10000, 1), level, os.getppid()])
-        if level != "normal" and not is_(st, "level-stuck"):
-            st["level"] = 3 if level == "critical" else 1
-            st["changes"] += 1
-            st["passes"] += 1
-            st["calls"] += 3
-            st["parked"], st["parked_at"] = True, time.time()
-            purge(st)
-        elif level == "normal":
-            st["level"] = 0
-    update(apply)
-    hold_until_term()
-    return 0
+    def ms():
+        return int((time.time() - began) * 1000)
+
+    def hold(value):
+        return update(lambda st: st["hogs"].__setitem__(me, value))
+
+    held = k = rc = 0
+    update(lambda st: st["hogs"].__setitem__(me, 0))
+    try:
+        print("ANONHOG start pid=%d cap_bytes=%d step_bytes=%d hold_seconds=%d max_seconds=%d pagesize=4096"
+              % (os.getpid(), cap, step, int(hold_s), max_s), flush=True)
+        while held < cap and not flags["usr1"] and not left():
+            t0 = time.time()
+            want, done = min(step, cap - held), 0
+            for i in range(1, 21):   # a step in twenty slices: the tool stops within a page of a signal
+                if flags["usr1"] or left():
+                    break
+                time.sleep(HOG_STEP_S / 20)
+                done = want * i // 20
+                hold(held + done)
+            held += done
+            hold(held)
+            if flags["usr1"] or left():
+                break
+            k += 1
+            print("ANONHOG step=%d bytes=%d ms=%d step_ms=%d" % (k, held, ms(), int((time.time() - t0) * 1000)), flush=True)
+        orphaned = not blind and os.getppid() != parent
+        if not left():   # SIGUSR1 during the climb, or the cap: the hold
+            print("ANONHOG %s bytes=%d ms=%d hold_seconds=%d" % ("usr1" if flags["usr1"] else "cap", held, ms(), int(hold_s)),
+                  flush=True)
+            until, seen = time.time() + hold_s, flags["usr1"]
+            while not left() and time.time() < until:
+                if flags["usr1"] != seen:
+                    seen, until = flags["usr1"], time.time() + hold_s
+                    print("ANONHOG rehold ms=%d hold_seconds=%d" % (ms(), int(hold_s)), flush=True)
+                time.sleep(0.05)
+            orphaned = not blind and os.getppid() != parent
+            print("ANONHOG hold-end ms=%d" % ms(), flush=True)
+        timed_out = flags["alarm"] and not blind
+        rc = 3 if timed_out else 5 if orphaned else 2 if flags["stop"] else 0
+        if rc:
+            print("ANONHOG %s bytes=%d ms=%d" % ("timeout" if timed_out else "orphan" if orphaned else "term", held, ms()),
+                  flush=True)
+        hold(0)   # munmap
+        print("ANONHOG free bytes=%d ms=%d" % (held, ms()), flush=True)
+        print("ANONHOG_END rc=%d" % rc, flush=True)
+        return rc
+    finally:
+        update(lambda st: st["hogs"].pop(me, None))
 
 
 class Out:
@@ -345,13 +471,13 @@ def purgeable(s, argv, o, seen):
     update(bump("volatile", TEX))
     try:
         o.put("GPUBENCH_PURGEABLE phase=marked bytes=%d state=volatile tries=1" % TEX)
-        p0 = s["purged"]
+        t0 = noted()["tex_purges"]
         end = time.time() + wait
         while not seen["end"] and time.time() < end:
-            if not is_(s, "purge-stuck") and load()["purged"] > p0:
+            if not is_(s, "purge-stuck") and noted()["tex_purges"] > t0:
                 break
             time.sleep(0.2)
-        emptied = not is_(s, "purge-stuck") and load()["purged"] > p0
+        emptied = not is_(s, "purge-stuck") and noted()["tex_purges"] > t0
         state = "empty" if emptied else "volatile"
         o.put("GPUBENCH_PURGEABLE state=%s wait_s=%.1f polls=1" % (state, wait))
         o.put("GPUBENCH_PURGEABLE refill=ok read=ok prev=%s" % state)
@@ -387,8 +513,8 @@ def main():
     for word, run in READERS.items():
         if word in name:
             return update(lambda st: run(st, sys.argv[1:]))
-    if "memory_pressure" in name:
-        return do_memory_pressure(load(), sys.argv[1:])
+    if "anonhog" in name:
+        return do_anonhog(load(), sys.argv[1:])
     if "gpubench" in name:
         return do_gpubench(load(), sys.argv[1:])
     sys.stderr.write("fakepad: unknown shim %s\n" % name)
