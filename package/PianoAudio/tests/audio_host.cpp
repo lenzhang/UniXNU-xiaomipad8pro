@@ -257,7 +257,7 @@ static void testSmmuBypass()
     m.r[0x800 + 4 * 2] = 0x80000000u | 0x0080u << 16 | 0x1001;
     m.r[0xc00 + 4 * 2] = 1u << 16;
     const SmmuPlan p = planSmmuStream(0x1001, kSmmuBytes, [&](uint32_t o) { return m.rd(o); });
-    CHECK(p.error && !std::strcmp(p.error, "the stream sits in a masked stream-match group"));
+    CHECK(p.error && p.slot == 2 && !p.reuse);
     CHECK(applySmmuStream(p, 0x1001, [&](uint32_t o) { return m.rd(o); }, [&](uint32_t o, uint32_t v) { m.wr(o, v); }, [] { return false; }));
     CHECK(m.writes.empty());
   }
