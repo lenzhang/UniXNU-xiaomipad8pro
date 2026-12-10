@@ -41,6 +41,10 @@ same GPL-2.0-or-later terms.
   meant for upstream Mesa and stays MIT like Mesa; the vendored frontend
   (`turnip-a830/frontend/`) and the NativeAdreno ABI glue
   (`NativeAdrenoABICompat.h`) are MIT.
+- `package/PianoCdsp/` and `package/PianoFastrpc/` retain their
+  BSD-2-Clause-Patent headers. The FastRPC userland port retains
+  BSD-3-Clause for the Qualcomm headers and BSD-2-Clause-Patent for
+  the Darwin implementation and build glue.
 - Mixed-provenance packages whose licences carry third-party copyright
   claims stay BSD-2-Clause-Patent entirely: `PianoA830` (board glue
   derived from UniXNU-Pagani and macOS-DroidVM), `PianoVideo` (with the
@@ -107,6 +111,8 @@ Every directory with an `UPSTREAM` provenance file:
 | `package/PianoWifi/` | BSD-2-Clause-Patent | UniXNU-sheng `00ba90984e831e4c6ce30ec3d8a56e6434e9f1af` (SM8550 + WCN7850 path) + our own |
 | `package/PianoXhciHost/` | GPL-2.0-or-later | our own code |
 | `package/SoftwareAES/` | BSD-2-Clause-Patent | UniXNU/SoftwareAES `4a45326da5c2cd6fe6813d79ee43db20805628af` |
+| `tooling/native/fastrpc/` (FastRPC public API headers) | BSD-3-Clause | qualcomm/fastrpc `8f59273` (`LICENSE` and `UPSTREAM` included) |
+| `tooling/native/fastrpc/` (Hexagon host backend build and HTP interface) | MIT | ggml-org/llama.cpp `e1f7593c3` (upstream host sources built from an external checkout, local client shim follows the HTP IDL) |
 | `third_party/irext/` | MIT | github.com/irext/core `471f9688a6639dab16b74c7be26e02a3dbd359b2` (verbatim copy, `LICENSE.txt` included) |
 | `tooling/bootimg/darwinboot/` | BSD-2-Clause-Patent | UniXNU/DarwinBoot `8544957e04bdc43e2aac9243764ac16979f15c42` (`packed_ramdisk.py` verbatim) |
 | `tooling/k27/` | GPL-2.0-or-later | Droid-VM/macOS-DroidVM `11ac316b789d81fc9f734e15645456f536c05141` (`build-native-kext.py`, `NativeKextGlue.cpp`); the kext build recipes and policy headers are our own |
