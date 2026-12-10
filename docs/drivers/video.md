@@ -845,7 +845,7 @@ worker-owned Demt/ack path, independently of the single accepted AU. An empty fi
 WaitForAsynchronousFrames calls FinishDelayedFrames even after a rejection. Bounded rejection backpressure fails the transport,
 whose guest error path emits its original frame. Every shared-send event and outbound queue decision is logged, but a refused
 message keeps only its first full line per pid and then one summary line per 60 s carrying the pid and the refusals since the
-previous line (the same leading words, so a grep still finds the family): a parked wallpaper that keeps asking cannot storm the log.
+previous line (the same leading words, so a grep still finds the family; the frame log too; one lock for the ledger), and its record and received count are written before the transport call (a call that never returns leaves its request): a parked wallpaper that keeps asking cannot storm the log.
 No firmware, pixel format, capability or native decode sequence changes; the same qualification tool and acceptance criteria remain.
 
 `piano-video=6 piano-video-vt=1` publishes version6 avc1 only, with the explicit qualification name
