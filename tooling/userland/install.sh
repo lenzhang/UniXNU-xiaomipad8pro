@@ -109,8 +109,8 @@ boot_quiet_revert() {
     return 1
   fi
   # Stop the waiter before reverting its policy, including a pre-login apply.
-  if loaded system "$BOOT_QUIET_LABEL" && ! launchctl bootout "system/$BOOT_QUIET_LABEL" 2>/dev/null; then
-    say 'boot quiet: could not unload the job; policy and files kept'
+  if ! quiet_unload=$(bootout_if_loaded "system/$BOOT_QUIET_LABEL"); then
+    say "boot quiet: could not unload the job; policy and files kept: $quiet_unload"
     return 1
   fi
   if [ ! -f "$quiet_state/receipt.tsv" ] && [ ! -f "$quiet_state/powernap.orig" ] &&
@@ -193,6 +193,34 @@ domain_of() {   # domain_of KIND: system, gui/<uid> of the console user, or noth
 }
 
 loaded() { launchctl print "$1/$2" > /dev/null 2>&1; }
+
+local_login_accounts() {
+  [ -n "$R" ] || dscl . -list /Users UniqueID
+}
+
+# Include the login window, the default account, the console user, and other local accounts.
+retirement_gui_domains() {
+  {
+    printf '%s\n' gui/0 gui/501
+    domain_of agent "$1"
+    printf '%s\n' "$2" | awk '$NF ~ /^[0-9]+$/ && $NF >= 501 && $NF < 60000 {printf "gui/%d\n", $NF}'
+  } | awk 'NF && !seen[$0]++'
+}
+
+# bootout_if_loaded SERVICE [PLIST]: the optional path identifies a loose Aqua job.
+bootout_if_loaded() {
+  bootout_info=$(launchctl print "$1" 2>/dev/null) || return 0
+  if [ "$#" -eq 2 ]; then
+    bootout_path=$(printf '%s\n' "$bootout_info" | awk '$1 == "path" && $2 == "=" {print $3; exit}')
+    [ "$bootout_path" = "$2" ] || return 0
+  fi
+  # A one-shot job may exit between print and bootout. Verify the final state
+  # even when bootout reports ESRCH or returns successfully.
+  bootout_error=$(LC_ALL=C launchctl bootout "$1" 2>&1 >/dev/null)
+  bootout_wait=$(wait_for_bootout "$1") && return 0
+  printf '%s\n' "${bootout_error:+$bootout_error: }$bootout_wait"
+  return 1
+}
 
 # launchd can keep the old instance registered after bootout returns.
 wait_for_bootout() {
@@ -557,22 +585,29 @@ if [ "$MODE" != --check ]; then
           continue
         fi
       fi
-      d=
-      case "$kind" in daemon|agent) d=$(domain_of "$kind" "$label") ;; esac
       # Some released overlay receipts described these legacy jobs as files.
       # A login-window instance can also still be loaded beside the Aqua instance.
+      old_label=
       case "$dest" in /Library/LaunchAgents/com.unixnu.piano-*.plist)
         old_label=${dest##*/}; old_label=${old_label%.plist}
-        domains="gui/501 $(domain_of agent "$old_label")"
-        if [ -z "$R" ]; then
-          domains="$domains $(dscl . -list /Users UniqueID | awk '$NF >= 501 && $NF < 60000 {print "gui/" $NF}')"
-        fi
-        for gui in gui/0 $domains; do
-          if loaded "$gui" "$old_label"; then launchctl bootout "$gui/$old_label" || { receipt_row >> "$STATE/receipt.tsv.new"; FAILED=1; continue 2; }; fi
+        domains=$(retirement_gui_domains "$old_label" "$(local_login_accounts)")
+        for gui in $domains; do
+          if ! detail=$(bootout_if_loaded "$gui/$old_label"); then
+            say "$dest: rollback bootout in $gui failed: $detail"
+            receipt_row >> "$STATE/receipt.tsv.new" || exit 1
+            FAILED=1
+            continue 2
+          fi
         done ;;
       esac
-      if { [ -z "$d" ] || ! loaded "$d" "$label" || launchctl bootout "$d/$label" 2>/dev/null; } &&
-         restore_original; then continue; fi
+      d=
+      case "$kind" in
+        daemon) d=system ;;
+        agent) [ "$label" = "$old_label" ] || d=$(domain_of "$kind" "$label") ;;
+      esac
+      if [ -n "$d" ] && ! detail=$(bootout_if_loaded "$d/$label"); then
+        say "$dest: rollback bootout in $d failed: $detail"
+      elif restore_original; then continue; fi
       say "$dest: rollback failed; receipt and saved original kept"
       receipt_row >> "$STATE/receipt.tsv.new" || exit 1
       FAILED=1
@@ -655,22 +690,16 @@ retire_legacy_aqua_agents() {
       return 1
     fi
     if [ -z "$legacy_domains" ]; then
-      legacy_domains="gui/0 gui/501 $(domain_of agent)"
-      if [ -z "$R" ]; then
-        legacy_users=$(dscl . -list /Users UniqueID) ||
-          { say "$legacy_dest: could not enumerate local login accounts"; return 1; }
-        legacy_domains="$legacy_domains $(printf '%s\n' "$legacy_users" |
-          awk '$NF ~ /^[0-9]+$/ && $NF >= 501 && $NF < 60000 {print "gui/" $NF}')"
-      fi
+      legacy_users=$(local_login_accounts) ||
+        { say "$legacy_dest: could not enumerate local login accounts"; return 1; }
+      legacy_domains=$(retirement_gui_domains '' "$legacy_users")
     fi
     for legacy_gui in $legacy_domains; do
-      legacy_service=$legacy_gui/$legacy_label
-      legacy_info=$(launchctl print "$legacy_service" 2>/dev/null) || continue
-      legacy_path=$(printf '%s\n' "$legacy_info" | awk '$1 == "path" && $2 == "=" {print $3; exit}')
       # The same label can already be loaded from the bundle in another session.
-      [ "$legacy_path" = "$legacy_dest" ] || continue
-      launchctl bootout "$legacy_service" ||
-        { say "$legacy_dest: bootout failed in $legacy_gui; will retry"; return 1; }
+      if ! detail=$(bootout_if_loaded "$legacy_gui/$legacy_label" "$legacy_dest"); then
+        say "$legacy_dest: bootout failed in $legacy_gui; will retry: $detail"
+        return 1
+      fi
     done
     rm "$R$legacy_dest" || { say "$legacy_dest: retirement failed; will retry"; return 1; }
     say "$legacy_dest: retired in favor of Piano Monitor"
