@@ -87,12 +87,14 @@
 + return true;
 +}
  @interface NBComputePipeline : NBObject
+ @property(nonatomic) BOOL indirectCommandBuffers;
  @property(nonatomic) NmbComputePipeline *handle;
- @end
-@@ -2855,6 +2916,33 @@
+@@ -2855,8 +2916,35 @@
  - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_compute_pipeline_resource_id(_handle);return id_;}
  - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
  - (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
+ - (BOOL)supportIndirectCommandBuffers {return _indirectCommandBuffers;}
+ - (BOOL)supportsIndirectCommandBuffers {return self.supportIndirectCommandBuffers;}
 +- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
 + return pipelineFunctionHandle(_handle,nullptr,(MTLRenderStages)0,function);
 +}
@@ -104,7 +106,7 @@
 + if(!binaryFunctionHandles(functions,handles,error))return nil;
 + NmbComputePipeline *handle=nmb_compute_pipeline_add_binary(_handle,handles.data(),handles.size());
 + if(!handle){if(error)*error=nbError(lastError());return nil;}
-+ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;state.indirectCommandBuffers=self.indirectCommandBuffers;
 + if(error)*error=nil;return (id<MTLComputePipelineState>)state;
 +}
 +- (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray *)functions error:(NSError **)error {
@@ -117,7 +119,7 @@
 + }
 + NmbComputePipeline *handle=nmb_compute_pipeline_add_binary(_handle,handles.data(),handles.size());
 + if(!handle){if(error)*error=nbError(lastError());return nil;}
-+ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;state.indirectCommandBuffers=self.indirectCommandBuffers;
 + if(error)*error=nil;return (id<MTLComputePipelineState>)state;
 +}
  @end

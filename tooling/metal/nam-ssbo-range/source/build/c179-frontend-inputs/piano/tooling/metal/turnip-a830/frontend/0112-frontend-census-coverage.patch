@@ -37,7 +37,7 @@
  // The word an argument buffer holds for the texture (MTLArgumentEncoder writes the same); a view has its own.
  - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_texture_resource_id(self.handle);return id_;}
  - (MTLPixelFormat)pixelFormat {return (MTLPixelFormat)(_pvrtc?_pvrtc:_descriptor.format);}
-@@ -2687,24 +2703,6 @@
+@@ -2687,24 +2703,9 @@
   Method method=class_getInstanceMethod(object_getClass(object),selector);
   return method && !strcmp(method_getTypeEncoding(method),encoding);
  }
@@ -59,6 +59,9 @@
 -  default:return 0;
 - }
 -}
++static uint64_t constantBytes(uint64_t type) {
++ return nmb_function_constant_bytes(type);
++}
  static std::string quartzCoreCallers();
  // A Core Image kernel library (metallib file_type 1: ci_stdlib, ci_filters, ci_raw, ci_stdlib_h) lists its kernels as TYPE 5 entries over
  // one shared module. Metal names none of them (functionNames is empty) yet answers newFunctionWithName: and
@@ -327,7 +330,7 @@
   }
 - if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p);
 + if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p,&binaries);
-  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;state.indirectCommandBuffers=p.indirect;gPipelines++;
   if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
 @@ -8064,7 +8103,8 @@

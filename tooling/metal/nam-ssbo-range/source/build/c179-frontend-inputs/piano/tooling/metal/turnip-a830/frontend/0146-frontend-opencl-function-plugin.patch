@@ -69,22 +69,25 @@
  - (NSDictionary<NSString *,MTLFunctionConstant *> *)functionConstantsDictionary {
   if(!_handle)return @{};
   NSMutableDictionary<NSString *,MTLFunctionConstant *> *constants=[NSMutableDictionary dictionary];
-@@ -3366,8 +3388,11 @@
+@@ -3366,9 +3388,12 @@
   return nmb_visible_tables_bind(encoder,arguments,stage,handles.data(),(uint32_t)range.location,handles.size());
  }
  
 +extern "C" uint64_t nmb_compute_pipeline_static_threadgroup_memory(const NmbComputePipeline *);
 +extern "C" uint64_t nmb_device_max_compute_threads(const NmbDevice *);
  @interface NBComputePipeline : NBObject
+ @property(nonatomic) BOOL indirectCommandBuffers;
  @property(nonatomic) NmbComputePipeline *handle;
 +@property(nonatomic) BOOL openCLDirect;
  @end
  @implementation NBComputePipeline
  - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
-@@ -3377,6 +3402,7 @@
+@@ -3377,8 +3402,9 @@
  - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_compute_pipeline_resource_id(_handle);return id_;}
  - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
  - (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
+ - (BOOL)supportIndirectCommandBuffers {return _indirectCommandBuffers;}
+ - (BOOL)supportsIndirectCommandBuffers {return self.supportIndirectCommandBuffers;}
 +- (NSUInteger)staticThreadgroupMemoryLength {return nmb_compute_pipeline_static_threadgroup_memory(_handle);}
  - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function {
   return pipelineFunctionHandle(_handle,nullptr,(MTLRenderStages)0,function);
@@ -93,8 +96,8 @@
   if(!binaryFunctionHandles(functions,handles,error))return nil;
   NmbComputePipeline *handle=nmb_compute_pipeline_add_binary(_handle,handles.data(),handles.size());
   if(!handle){if(error)*error=nbError(lastError());return nil;}
-- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;
-+ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;state.openCLDirect=_openCLDirect;
+- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;state.indirectCommandBuffers=self.indirectCommandBuffers;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;state.indirectCommandBuffers=self.indirectCommandBuffers;state.openCLDirect=_openCLDirect;
   if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
  - (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray *)functions error:(NSError **)error {
@@ -102,8 +105,8 @@
   }
   NmbComputePipeline *handle=nmb_compute_pipeline_add_binary(_handle,handles.data(),handles.size());
   if(!handle){if(error)*error=nbError(lastError());return nil;}
-- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;
-+ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;state.openCLDirect=_openCLDirect;
+- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;state.indirectCommandBuffers=self.indirectCommandBuffers;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=self.label;state.indirectCommandBuffers=self.indirectCommandBuffers;state.openCLDirect=_openCLDirect;
   if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
  @end
@@ -291,8 +294,8 @@
    return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
   }
   if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p,d.computeFunction,&binaries);
-- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
-+ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;
+- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;state.indirectCommandBuffers=p.indirect;gPipelines++;
++ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;state.indirectCommandBuffers=p.indirect;
 + state.openCLDirect=((NBFunction *)d.computeFunction).openCLDirect;gPipelines++;
   if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }

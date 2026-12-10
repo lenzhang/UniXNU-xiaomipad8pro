@@ -191,7 +191,7 @@
   }
 - if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p,&binaries);
 + if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p,d.computeFunction,&binaries);
-  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;state.indirectCommandBuffers=p.indirect;gPipelines++;
   if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
 @@ -8689,7 +8813,7 @@

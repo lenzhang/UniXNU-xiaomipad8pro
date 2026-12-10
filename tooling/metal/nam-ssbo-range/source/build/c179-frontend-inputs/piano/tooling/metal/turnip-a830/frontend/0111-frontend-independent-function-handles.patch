@@ -34,7 +34,7 @@
   if(!handle)return nil;
   NBFunctionHandle *result=[NBFunctionHandle new];
   result.handle=handle;result.name=source.name;result.functionType=source.functionType;
-@@ -2991,10 +3001,82 @@
+@@ -2991,11 +3001,83 @@
   }
   return true;
  }
@@ -108,6 +108,7 @@
 +}
 +
  @interface NBComputePipeline : NBObject
+ @property(nonatomic) BOOL indirectCommandBuffers;
  @property(nonatomic) NmbComputePipeline *handle;
  @end
  @implementation NBComputePipeline

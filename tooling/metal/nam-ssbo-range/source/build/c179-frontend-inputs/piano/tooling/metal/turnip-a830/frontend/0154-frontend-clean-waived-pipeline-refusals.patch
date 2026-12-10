@@ -44,7 +44,7 @@ answer changes; NBComputeEncoder and compute imageblocks are outside this patch.
 +  return computeFailure(error);
   }
   if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p,d.computeFunction,&binaries);
-  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;
+  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;state.indirectCommandBuffers=p.indirect;
 @@ -9334,10 +9339,19 @@
    id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:descriptor options:options reflection:&reflection error:&error];
    completeCompilation(^{handler(state,reflection,error);});

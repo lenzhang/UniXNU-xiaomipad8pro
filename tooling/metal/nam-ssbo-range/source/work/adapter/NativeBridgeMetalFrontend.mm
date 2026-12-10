@@ -1593,6 +1593,8 @@ static id<MTLArgumentEncoder> argumentEncoder(NmbArgumentEncoder *handle,const c
                                     error:(NSError **)error;
 @end
 @interface NBFunction : NBObject
+@property(nonatomic,copy) NSString *bitcodeName;   // original metallib entry name when the function is renamed
+@property(nonatomic,strong) NSData *specializedBitcode; // compiler AIR, populated on first stitch
 @property(nonatomic) NmbFunction *handle;
 @property(nonatomic,copy) NSString *name;
 @property(nonatomic) MTLFunctionType functionType;
@@ -1750,6 +1752,7 @@ static bool forEachLibraryEntry(NBLibrary *library,const std::function<bool(cons
  NSString *specialized=d.specializedName;
  if(specialized.length && ![specialized isEqualToString:d.name] && [(id)function isKindOfClass:[NBFunction class]] && [(NBFunction *)function handle]) {
   nmb_function_set_specialized_name([(NBFunction *)function handle],specialized.UTF8String);
+  ((NBFunction *)function).bitcodeName=d.name;
   ((NBFunction *)function).name=specialized;
  }
  if(error)*error=nil;return function;
@@ -1799,38 +1802,120 @@ static bool forEachLibraryEntry(NBLibrary *library,const std::function<bool(cons
  return (id<MTLFunction>)function;
 }
 @end
-// A function's wrapped bitcode in its library's metallib: the function list's entry NAMEd as the function, MDSZ bytes at OFFT's bitcode
-// offset into the bitcode section (header: function list at 24, bitcode section offset and size at 72 and 80; tags a fourcc, a u16
-// length and the bytes, up to ENDT).
-static NSData *functionBitcode(NBFunction *function) {
- NBLibrary *library=function.library;const uint8_t *file=library.bytes;const size_t length=library.length;
- const char *wanted=function.name.UTF8String;
+// Source, on-disk and stitched metallibs share the same AIR storage. MDSZ is optional: in its
+// absence the next distinct OFFT bitcode offset (or the end of the section) bounds the module.
+static NSData *metallibFunctionBitcode(const uint8_t *file,size_t length,const char *wanted) {
  if(!file || !wanted || length<88 || memcmp(file,"MTLB",4))return nil;
- uint64_t listAt,bitcodeAt,bitcodeSize;memcpy(&listAt,file+24,8);memcpy(&bitcodeAt,file+72,8);memcpy(&bitcodeSize,file+80,8);
- if(listAt>length-4 || bitcodeAt>length || bitcodeSize>length-bitcodeAt)return nil;
+ uint64_t listAt,listSize,bitcodeAt,bitcodeSize;
+ memcpy(&listAt,file+24,8);memcpy(&listSize,file+32,8);memcpy(&bitcodeAt,file+72,8);memcpy(&bitcodeSize,file+80,8);
+ if(listAt>length-4 || listSize>length-listAt-4 || bitcodeAt>length || bitcodeSize>length-bitcodeAt)return nil;
  uint32_t count;memcpy(&count,file+listAt,4);
- size_t at=listAt+4;
+ size_t at=listAt+4;const size_t listEnd=at+listSize;
+ uint64_t start=bitcodeSize,stop=bitcodeSize;
+ std::vector<uint64_t> precedingOffsets;
  for(uint32_t i=0;i<count;i++) {
-  uint32_t size;if(at>length-4)return nil;memcpy(&size,file+at,4);
-  if(size<8 || size>length-at)return nil;
+  if(listEnd-at<4)return nil;
+  uint32_t size;memcpy(&size,file+at,4);
+  if(size<8 || size>listEnd-at)return nil;
   const size_t end=at+size;
-  std::string name;uint64_t bytes=0,offset=0;bool sized=false,placed=false;
-  for(size_t t=at+4;t+4<=end && memcmp(file+t,"ENDT",4);) {
-   if(t+6>end)return nil;
+  std::string name;uint64_t bytes=0,offset=bitcodeSize;bool sized=false;
+  for(size_t t=at+4;end-t>=4 && memcmp(file+t,"ENDT",4);) {
+   if(end-t<6)return nil;
    uint16_t n;memcpy(&n,file+t+4,2);const uint8_t *v=file+t+6;
-   if(n>end-(t+6))return nil;
+   if(n>end-t-6)return nil;
    if(!memcmp(file+t,"NAME",4))name.assign((const char *)v,strnlen((const char *)v,n));
    else if(!memcmp(file+t,"MDSZ",4) && n>=8){memcpy(&bytes,v,8);sized=true;}
-   else if(!memcmp(file+t,"OFFT",4) && n>=24){memcpy(&offset,v+16,8);placed=true;}
+   else if(!memcmp(file+t,"OFFT",4) && n>=24)memcpy(&offset,v+16,8);
    t+=6+n;
   }
-  if(name==wanted) {
-   if(!sized || !placed || !bytes || offset>bitcodeSize || bytes>bitcodeSize-offset)return nil;
-   return [NSData dataWithBytes:file+bitcodeAt+offset length:(NSUInteger)bytes];
+  if(name==wanted && start==bitcodeSize) {
+   if(offset>=bitcodeSize)return nil;
+   if(sized) {
+    if(!bytes || bytes>bitcodeSize-offset)return nil;
+    return [NSData dataWithBytes:file+bitcodeAt+offset length:(NSUInteger)bytes];
+   }
+   start=offset;
+   for(uint64_t previous:precedingOffsets)if(previous>start && previous<stop)stop=previous;
+  } else if(start==bitcodeSize) {
+   precedingOffsets.push_back(offset);
+  } else if(offset>start && offset<stop) {
+   stop=offset;
   }
   at=end;
  }
- return nil;
+ return start<stop?[NSData dataWithBytes:file+bitcodeAt+start length:(NSUInteger)(stop-start)]:nil;
+}
+static NSData *functionBitcode(NBFunction *function) {
+ NBLibrary *library=function.library;
+ return metallibFunctionBitcode(library.bytes,library.length,(function.bitcodeName?:function.name).UTF8String);
+}
+// Compiler request 15 takes the original wrapped AIR, an entry name, packed function
+// constants, and an optional export name. It returns a metallib with the constants
+// baked in. Keep the specialization in the compiler service, like source and DAG builds.
+static NSData *specializedFunctionBitcode(NBFunction *function,NSData *original) {
+ NSString *entry=function.bitcodeName?:function.name;
+ const char *name=entry.UTF8String,*alias=function.bitcodeName?function.name.UTF8String:nullptr;
+ if(!name || !original.length || original.length>UINT32_MAX)return nil;
+ MTLFunctionConstantValues *values=function.constantValues;
+ __attribute__((objc_precise_lifetime)) NSArray *indexed=[values newIndexedConstantArray];
+ __attribute__((objc_precise_lifetime)) NSArray *named=[values newNamedConstantArray];
+ NSDictionary<NSString *,MTLFunctionConstant *> *declarations=nil;
+ if(named.count) {
+  id<MTLFunction> generic=[function.library newFunctionWithName:entry];
+  if(![generic respondsToSelector:@selector(functionConstantsDictionary)])return nil;
+  declarations=generic.functionConstantsDictionary;
+ }
+ std::vector<uint8_t> constants(sizeof(uint32_t));
+ uint32_t count=0;
+ for(NSArray *group in @[indexed?:@[],named?:@[]])for(id<NBOriginalConstantValue> value in group) {
+  NSUInteger index;
+  if(group==named) {
+   MTLFunctionConstant *decl=declarations[value.name];
+   if(!decl)continue;  // the supplied name is not used by this entry
+   index=decl.index;
+  } else {
+   index=value.index;
+  }
+  const NSUInteger type=value.dataType;
+  const size_t size=constantBytes(type);
+  if(index>UINT16_MAX || type>UINT8_MAX || !size || !value.data)return nil;
+  const uint8_t tag[]={uint8_t(index),uint8_t(index>>8),uint8_t(type)};
+  constants.insert(constants.end(),tag,tag+sizeof tag);
+  const auto *data=(const uint8_t *)value.data;
+  constants.insert(constants.end(),data,data+size);
+  count++;
+ }
+ memcpy(constants.data(),&count,sizeof count);
+
+ constexpr size_t headerSize=0x128;
+ auto align8=[](size_t size){return (size+7)&~size_t(7);};
+ const size_t nameSize=strlen(name)+1,aliasSize=alias?align8(strlen(alias)+1):0;
+ const size_t nameAt=align8(headerSize+constants.size()),airAt=align8(nameAt+nameSize);
+ const size_t aliasAt=align8(airAt+original.length);
+ if(aliasAt+aliasSize>UINT32_MAX)return nil;
+ std::vector<uint8_t> request(aliasAt+aliasSize,0);
+ // The compiler consumes byte offsets and sizes. Optional sections are empty.
+ auto range=[&](size_t field,size_t at,size_t size){
+  const uint32_t pair[]={(uint32_t)at,(uint32_t)size};
+  memcpy(request.data()+field,pair,sizeof pair);
+ };
+ range(0x08,headerSize,constants.size());
+ range(0x58,nameAt,nameSize);
+ range(0x60,airAt,original.length);
+ if(alias)range(0xa8,aliasAt,aliasSize);
+ memcpy(request.data()+headerSize,constants.data(),constants.size());
+ memcpy(request.data()+nameAt,name,nameSize);
+ memcpy(request.data()+airAt,original.bytes,original.length);
+ if(alias)memcpy(request.data()+aliasAt,alias,strlen(alias)+1);
+ NSString *warnings=nil,*failure=nil;
+ NSData *metallib=codeGenRequest(15,request,&warnings,&failure);
+ NSData *bitcode=metallibFunctionBitcode((const uint8_t *)metallib.bytes,metallib.length,alias?:name);
+ if(!bitcode) {
+  static std::atomic<unsigned> told{0};
+  if(told.fetch_add(1)<32)NBLOG(@"native-metal: stitch specialization %@: %@",function.name,
+                                 failure?:@"the compiler returned no AIR for the function");
+ }
+ return bitcode;
 }
 // MetalTools function wrappers expose the same bitcode accessor as the functions they wrap.
 @protocol NBStitchingFunction
@@ -1841,7 +1926,15 @@ static NSData *functionBitcode(NBFunction *function) {
 @end
 @implementation NBFunction (NBStitchingBitcode)
 - (dispatch_data_t)bitcodeData {
- NSData *bitcode=functionBitcode(self);
+ NSData *bitcode=nil;
+ if(self.constantValues || self.bitcodeName) {
+  @synchronized(self) {
+   if(!self.specializedBitcode)self.specializedBitcode=specializedFunctionBitcode(self,functionBitcode(self));
+   bitcode=self.specializedBitcode;
+  }
+ } else {
+  bitcode=functionBitcode(self);
+ }
  return bitcode.length?dispatch_data_create(bitcode.bytes,bitcode.length,nullptr,^{(void)bitcode;}):nil;
 }
 @end
@@ -1885,6 +1978,7 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
  return found;
 }
 @interface NBComputePipeline : NBObject
+@property(nonatomic) BOOL indirectCommandBuffers;
 @property(nonatomic) NmbComputePipeline *handle;
 @end
 @implementation NBComputePipeline
@@ -1892,6 +1986,8 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
 - (MTLResourceID)gpuResourceID {MTLResourceID id_;id_._impl=nmb_compute_pipeline_resource_id(_handle);return id_;}
 - (NSUInteger)maxTotalThreadsPerThreadgroup {return nmb_compute_pipeline_max_threads(_handle);}
 - (NSUInteger)threadExecutionWidth {return nmb_compute_pipeline_execution_width(_handle);}
+- (BOOL)supportIndirectCommandBuffers {return _indirectCommandBuffers;}
+- (BOOL)supportsIndirectCommandBuffers {return self.supportIndirectCommandBuffers;}
 @end
 @interface NBRenderPipeline : NBObject
 @property(nonatomic) NmbRenderPipeline *handle;
@@ -5193,7 +5289,7 @@ static void computeRefused(id<MTLFunction> function,NSString *why) {
   return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
  }
  if(reflection && wantsReflection(options))*reflection=(MTLComputePipelineReflection *)computeReflection(&p);
- NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
+ NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;state.indirectCommandBuffers=p.indirect;gPipelines++;
  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
 }
 // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the
