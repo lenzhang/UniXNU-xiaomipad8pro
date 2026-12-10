@@ -168,7 +168,7 @@ bool Backend::valid() const
          sendVideo && idle && retireFrames && release;
 }
 
-Result Scanout::inspect(Occupancy &busy) const
+Result Scanout::inspect(Occupancy &busy, uint32_t yieldablePanelFetch) const
 {
   for (unsigned i = 0; i < kCtlCount; ++i) {
     const uint32_t b = ctl(i);
@@ -195,11 +195,12 @@ Result Scanout::inspect(Occupancy &busy) const
     busy.intf |= interfaces | master;
     busy.lm |= layers;
     busy.pp |= layers; // fixed LM[n] -> PP[n]
-    busy.fetch |= fetch | pipes;
+    const uint32_t protectedFetch = i == 0 ? ~yieldablePanelFetch : UINT32_MAX;
+    busy.fetch |= (fetch | pipes) & protectedFetch;
     busy.merge |= merge;
     // Pending SSPP flushes count as reservations even if their active bit is still clear.
     for (const auto &p : kPipes)
-      if (pending & bit(p.flushBit)) busy.fetch |= bit(p.activeBit);
+      if (pending & bit(p.flushBit)) busy.fetch |= bit(p.activeBit) & protectedFetch;
     for (unsigned j = 0; j < kLmCount; ++j)
       if (pending & bit(kLmFlushBit[j])) busy.lm |= bit(j);
     if (pending & bit(23)) {
@@ -221,7 +222,7 @@ Result Scanout::inspect(Occupancy &busy) const
       if (sources == UINT32_MAX) return Result::backend;
       for (unsigned entry = 0; entry < 2; ++entry) {
         const int pipe = stagedPipe(sources, entry, nullptr);
-        if (pipe >= 0) busy.fetch |= bit(kPipes[pipe].activeBit);
+        if (pipe >= 0) busy.fetch |= bit(kPipes[pipe].activeBit) & ~yieldablePanelFetch;
       }
     }
   }
@@ -480,7 +481,7 @@ Result Scanout::connect(uint64_t generation, const Connection &c, const Backend 
     io = {};
     return Result::stale;
   }
-  const Result observed = io.inspect(io.context, c, busy, budget) ? inspect(busy) : Result::backend;
+  const Result observed = io.inspect(io.context, c, busy, budget) ? inspect(busy, budget.yieldablePanelFetch) : Result::backend;
   if (observed != Result::ok) {
     io = {};
     return observed;
@@ -497,7 +498,8 @@ Result Scanout::connect(uint64_t generation, const Connection &c, const Backend 
   epoch = generation;
   state = State::acquired;
   Frame first;
-  if (!io.acquire(io.context, epoch, active)) return unwind(current() ? Result::backend : Result::stale);
+  const Result acquired = io.acquire(io.context, epoch, active);
+  if (acquired != Result::ok) return unwind(current() ? acquired : Result::stale);
   if (!current()) return unwind(Result::stale);
   const bool prepared = io.prepareFrame(io.context, epoch, 0, first);
   if (!current()) return unwind(Result::stale);

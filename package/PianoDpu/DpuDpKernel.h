@@ -23,9 +23,11 @@ bool startDpScanout(bool fixedPanel);
 void dpPanelReady();
 // Checked by the cursor while holding the flip transaction lock. DP reserves the pipe before staging and through retirement.
 bool dpScanoutHoldsPipe(unsigned pipe);
+bool dpScanoutBlocksDirect();
 // Hold the flip transaction lock for the shared MDP clock and MM0 vote.
 bool dpOwnsDisplayResources();
-bool dpHoldsHighMdp();
+uint64_t dpPanelMdpTarget(uint64_t panelHz);
+void dpPanelMdpApplied(uint64_t panelHz);
 bool dpUpdatePanelVote(uint32_t address, uint32_t value);
 bool dpMmcxAtNomL1();
 IOReturn dpDmaHealth(bool wait);

@@ -492,6 +492,7 @@ private:
     static void scalerEvent(OSObject *, IOInterruptEventSource *, int);
     IOReturn scaleRecovery(PianoDpuScaleRecovery);
     bool runNativeRecovery(const Job &, bool retired);
+    bool runDpCursorShadow(const Job &, bool retired, bool covered);
     void markScaleTerminal();
     void finishScaleQuarantine();
     bool runJob(const Job &, bool retired, bool covered, bool *flipped, bool *shown);
@@ -499,9 +500,9 @@ private:
     bool overlayOf(IOSurface *, int32_t x, int32_t y, gopcompose::Overlay *);
     bool compose(const gopcompose::Plan &, const Job &, IOSurface *base, IOSurface *cursor, const gopcompose::Overlay &,
                  const Rect &onPanel, bool *complete = nullptr, const ScaledCopy *scaled = nullptr, bool recovering = false,
-                 bool *frameCopied = nullptr);
+                 bool *frameCopied = nullptr, bool leasedShadow = false);
     void auditDamage(const gopcompose::Plan &, const gopcompose::RowSource &base, bool cached, const Rect &cursorNow);
-    void queueRefresh(Job, bool nativeRecovery = false);
+    void queueRefresh(Job, bool nativeRecovery = false, bool dpCursorYield = false);
     static void retainJob(const Job &);
     static void releaseJob(const Job &);
     void noteLayers(const gopcompose::SwapLayers &, uint32_t swapID);
@@ -811,6 +812,7 @@ private:
     IOInterruptEventSource *fScaleEvent = nullptr;
     bool fScaleTerminal = false;  // atomic, worker and work loop
     enum class NativeRecovery { idle, pending, complete } fNativeRecovery = NativeRecovery::idle;  // fCopyLock
+    bool fDpCursorYield = false;  // fCopyLock
     IOMemoryMap *fScaledMap = nullptr;
     uint8_t *fScaledStage = nullptr;   // only for the lease path's producer revalidation
     size_t fScaledStageBytes = 0;
@@ -844,6 +846,8 @@ private:
     bool readDirectFence(pianodisplay::Fence &);
     bool directProducerReady(const Job &);
     bool directSourcesCurrent(const Job &);
+    bool directLeaseCurrent();
+    bool yieldDirectToDp();
     bool restoreDirect();
     bool pausePresentation(bool keepParkedOnFailure = false);
     void resumePresentation();
@@ -3658,9 +3662,8 @@ void NativeGopDisplay::program_hardware_gated()
         for (unsigned i = 0; i < kSwapLayerCount; ++i)
             cursorSwap |= kinds[i] == gopcompose::SlotKind::cursor && layers.surface[i];
     }
-    if (!fScaleWatching && fFlipMode && !__atomic_load_n(&fDirectMayFetch, __ATOMIC_ACQUIRE) &&
-        fCursorMode && cursorSwap && cursorPlaneEnabled())
-        watchPresentation(); // also receive an asynchronous DMA4 retirement failure
+    if (!fScaleWatching && fFlipMode && fCursorMode && cursorSwap && cursorPlaneEnabled())
+        watchPresentation(); // receive DMA4 handoff and retirement notifications
     fSequence.next(swapID);
     if ((layers.mask & 1) && layers.surface[0] && (!roleMapped || kinds[0] == gopcompose::SlotKind::base)) {   // a new desktop frame
         uint32_t dirty[4];
@@ -4062,6 +4065,31 @@ bool NativeGopDisplay::restoreDirect()
     return true;
 }
 
+bool NativeGopDisplay::directLeaseCurrent()
+{
+    auto *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+    return fDirectLease && fDirectLastAttempt > __atomic_load_n(&fDirectClosedThrough, __ATOMIC_ACQUIRE) &&
+        gpu && gpu->callPlatformFunction("native-adreno-display-lease-current", false, fDirectLease,
+                                          nullptr, nullptr, nullptr) == kIOReturnSuccess;
+}
+
+bool NativeGopDisplay::yieldDirectToDp()
+{
+    // Keep the displayed allocation leased until the worker has copied it,
+    // checked the producer again and published complete pixels to the splash.
+    auto *base = reinterpret_cast<IOSurface *>(fDirectSurface);
+    const auto plan = gopcompose::fullCopyPlan(gopcompose::panelRect(fVideo.v_width, fVideo.v_height));
+    bool complete = false;
+    if (!base || compose(plan, Job{}, base, nullptr, {}, {}, &complete, nullptr, false, nullptr, true) || !complete)
+        return false;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!restoreDirect())
+        return false;
+    fDirectAwaitingBase = false;
+    gopcompose::commitJob(fPanel, plan, false, {});
+    return true;
+}
+
 uint32_t NativeGopDisplay::callScaler(pianodpu::overlay::BaseSize size, uint32_t stride, uintptr_t kind)
 {
     PianoDpuFlipRequest request{};
@@ -4113,6 +4141,8 @@ void NativeGopDisplay::scalerEvent(OSObject *owner, IOInterruptEventSource *, in
         display->markScaleTerminal();
     else if (status == kIOReturnNotReady && display->presentationOnline())
         display->queueRefresh(display->fPipe.nativeRecoveryJob(), true);
+    else if (status == kIOReturnBusy && display->presentationOnline())
+        display->queueRefresh(display->fPipe.nativeRecoveryJob(), false, true);
 }
 
 void NativeGopDisplay::markScaleTerminal()
@@ -4377,18 +4407,20 @@ void NativeGopDisplay::releaseJob(const Job &job)
 }
 
 // A refresh job (the work loop): dropped when a swap's job waits (that one draws a newer state anyway).
-void NativeGopDisplay::queueRefresh(Job job, bool nativeRecovery)
+void NativeGopDisplay::queueRefresh(Job job, bool nativeRecovery, bool dpCursorYield)
 {
     if (fDirectEnabled) {
         job.scanoutActive = fDirectSlots;
         job.scanoutFamilyReady = (fDirectSlots & ~fDirectReadySlots) == 0;
-        if (nativeRecovery)
+        if (nativeRecovery || dpCursorYield)
             for (unsigned i = 0; i < 2; ++i)
                 job.scanout[i] = fDirectSources[i];
     }
     retainJob(job);
     Job displaced;
     IOLockLock(fCopyLock);
+    if (dpCursorYield)
+        fDpCursorYield = true;
     if (nativeRecovery) {
         if (fNativeRecovery != NativeRecovery::idle) {
             IOLockUnlock(fCopyLock);
@@ -4400,7 +4432,7 @@ void NativeGopDisplay::queueRefresh(Job job, bool nativeRecovery)
     const gopcompose::Offer result = gopcompose::offer(fSlot, job, &displaced);
     if (result == gopcompose::Offer::Taken)
         fCopyRequestTime = mach_absolute_time();
-    if (nativeRecovery || result != gopcompose::Offer::Dropped)
+    if (nativeRecovery || dpCursorYield || result != gopcompose::Offer::Dropped)
         IOLockWakeup(fCopyLock, &fSlot, true);
     IOLockUnlock(fCopyLock);
     if (result == gopcompose::Offer::Dropped)
@@ -4525,6 +4557,36 @@ bool NativeGopDisplay::runNativeRecovery(const Job &job, bool retired)
         fNeedFence = job.fence;
     }
     __atomic_store_n(&fScaledPixels, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool NativeGopDisplay::runDpCursorShadow(const Job &job, bool retired, bool covered)
+{
+    if (!retired || (job.refresh && fNeedFenced && !gpuRetired(fNeedFence)))
+        return false;
+    if (fDirectEnabled && (!directSourcesCurrent(job) || !directProducerReady(job)))
+        return false;
+    auto *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
+    auto *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
+    gopcompose::Overlay overlay;
+    overlayOf(cursor, job.x1, job.y1, &overlay);
+    const auto onPanel = gopcompose::overlayOnPanel(overlay, fVideo.v_width, fVideo.v_height);
+    const auto plan = gopcompose::fullCopyPlan(gopcompose::panelRect(fVideo.v_width, fVideo.v_height));
+    bool complete = false;
+    if (compose(plan, job, base, cursor, overlay, onPanel, &complete) || !complete)
+        return false;
+    __asm__ volatile("dsb sy" ::: "memory");
+    PianoDpuFlipRequest request{};
+    if (!dpuFlip(nullptr, &request))
+        return false;
+    fCursorPlaneShown = false;
+    gopcompose::commitJob(fPanel, plan, false, onPanel);
+    if (!job.refresh) {
+        fNeedFenced = job.fenced;
+        fNeedFence = job.fence;
+        fFrameCovered = covered;
+    }
     __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
     return true;
 }
@@ -4844,8 +4906,11 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
         const bool finished = runJob(job, retired, covered, &flipped, shown);
         return finished || (!job.scaledWidth && !fScaledPixels);
     };
-    if (job.refresh)
+    if (job.refresh) {
+        if (fDirectNeedsShadow && directLeaseCurrent() && scaleRecovery(PianoDpuScaleRecovery::directYieldRequested) == kIOReturnSuccess)
+            return yieldDirectToDp();
         return fDirectNeedsShadow || fDirectAwaitingBase || (closed && fDirectLastAttempt <= closed) || legacy();
+    }
     if (fDirectAwaitingBase && !(job.scanoutChanged & 1u))
         return true;
 
@@ -4857,8 +4922,12 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     auto *memory = base ? ioSurfaceMemory(base) : nullptr;
     const bool sameBacking = fDirectSurface && base &&
         (reinterpret_cast<OSObject *>(base) == fDirectSurface || memory == fDirectBacking);
-    if (sameBacking && (job.scanoutChanged & 1u) && !restoreDirect())
-        return false;
+    if (sameBacking && (job.scanoutChanged & 1u)) {
+        if (directLeaseCurrent() && scaleRecovery(PianoDpuScaleRecovery::directYieldRequested) == kIOReturnSuccess)
+            yieldDirectToDp();
+        if (!restoreDirect())
+            return false;
+    }
     if (fDirectNeedsShadow && !unsupported && !stale && ready) {
         const auto scaled = runScaledJob(job);
         if (scaled != ScaledResult::fallback) {
@@ -5354,23 +5423,24 @@ void NativeGopDisplay::copyLoop()
                 IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
                 continue;
             }
-            // A writer, producer exit, or reset may arrive without a swap.
+            // A writer, producer exit, reset or DP attach may arrive without a swap.
             // Release only after the worker confirms the return to shadow.
             uint64_t deadline;
             clock_interval_to_deadline(16, kMillisecondScale, &deadline);
             if (IOLockSleepDeadline(fCopyLock, &fSlot, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
                 !fCopyStop && !fDirectBarrier) {
                 IOLockUnlock(fCopyLock);
-                auto *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
-                const bool current = fDirectLastAttempt > __atomic_load_n(&fDirectClosedThrough, __ATOMIC_ACQUIRE) &&
-                    gpu && gpu->callPlatformFunction("native-adreno-display-lease-current", false, fDirectLease,
-                                                                      nullptr, nullptr, nullptr) == kIOReturnSuccess;
+                const bool current = directLeaseCurrent();
+                const bool dpYield = current && scaleRecovery(PianoDpuScaleRecovery::directYieldRequested) == kIOReturnSuccess;
                 IOLockLock(fCopyLock);
-                if (!current && !fCopyStop && !fDirectBarrier) {
+                if ((!current || dpYield) && !fCopyStop && !fDirectBarrier) {
                     if (fShotEnabled)
                         fCapture.beginWrite();
                     IOLockUnlock(fCopyLock);
-                    restoreDirect();
+                    if (dpYield)
+                        yieldDirectToDp();
+                    else
+                        restoreDirect();
                     IOLockLock(fCopyLock);
                     if (fShotEnabled)
                         fCapture.finishWrite();
@@ -5416,15 +5486,22 @@ void NativeGopDisplay::copyLoop()
         if (fShotEnabled)
             fCapture.beginWrite();
         const bool recoverNative = fNativeRecovery == NativeRecovery::pending;
+        const bool cursorHandoff = fDpCursorYield;
+        fDpCursorYield = false;
         const uint64_t drawAt = fWakeFrameSync && job.kind == Job::kFull && job.base && !job.refresh ? mach_absolute_time() : 0;
         IOLockUnlock(fCopyLock);
         bool settled = true;
         bool shown = false;
+        const bool yieldCursor = cursorHandoff && !job.video &&
+            scaleRecovery(PianoDpuScaleRecovery::cursorYieldRequested) == kIOReturnSuccess;
         fFrameInfoFlipTime = 0;
         if (fRelbufInfo)
             fRelbufInfoLatch = 0;
         if (recoverNative) {
             settled = runNativeRecovery(job, retired);
+            shown = settled;
+        } else if (yieldCursor) {
+            settled = runDpCursorShadow(job, retired, covered);
             shown = settled;
         } else if (!fPhysical && yuvEnabled() && runVideoJob(job, flipped, settled)) {
             shown = settled;
@@ -5450,6 +5527,7 @@ void NativeGopDisplay::copyLoop()
             continue;
         }
         if (!settled) {
+            fDpCursorYield |= yieldCursor;
             if (recoverNative && fSlot.busy) {
                 // The newer job can complete the native copy and covers the
                 // outstanding serial once it finishes.
@@ -6014,7 +6092,7 @@ void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
 // rectangles only (the cursor line's time). Returns true if allocation fails or a refresh stops at a swap's request (fAbortSerial).
 bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOSurface *base, IOSurface *cursor,
                                const gopcompose::Overlay &o, const Rect &onPanel, bool *complete, const ScaledCopy *scaled,
-                               bool recovering, bool *frameCopied)
+                               bool recovering, bool *frameCopied, bool leasedShadow)
 {
     if (complete)
         *complete = false;
@@ -6165,7 +6243,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
         // A source can go stale while its bands are being read. Keep the
         // prior shadow untouched until the staged pixels pass both checks.
         if (!gopdirect::publishShadow(plan, target, destination, stride, [&] {
-                if (!directSourcesCurrent(job) || !directProducerReady(job))
+                if (leasedShadow ? !directLeaseCurrent() : fDirectEnabled && (!directSourcesCurrent(job) || !directProducerReady(job)))
                     return false;
                 if (scaled)
                     __atomic_store_n(&fScaledPixels, true, __ATOMIC_RELEASE);
@@ -6855,7 +6933,8 @@ IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
     const IOReturn result = gopmodes::switchMode(index, previousHz, IOReturn(kIOReturnSuccess), IOReturn(kIOReturnAborted),
         IOReturn(kIOReturnOffline), IOReturn(kIOReturnNotReady), [this, previousHz](unsigned hz, unsigned &verified) {
             pianodpu::modes::ModeCall call{.runtime = true, .previousHz = previousHz};
-            return setPianoDpuMode(hz, verified, &call);
+            const IOReturn status = setPianoDpuMode(hz, verified, &call);
+            return status == kIOReturnBusy ? IOReturn(kIOReturnNotReady) : status;
         }, [this](unsigned selected) { commitDynamicMode(selected); },
         [this](gopmodes::Presentation state) { disconnectMode(state); }, fNativeModes);
     if (presentationOnline()) {

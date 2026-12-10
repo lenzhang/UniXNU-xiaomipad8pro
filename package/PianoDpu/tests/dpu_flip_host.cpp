@@ -2026,11 +2026,11 @@ static void testDirectScanout()
   CHECK(!r.f.directBusy() && !a.refs && r.dpu.writes.size() == bootWrites && r.smmu.writes.size() == bootMaps);
 
   const auto startup = slices::readStartupArgs([](const char *arg, uint32_t *value, size_t) {
-    if (std::strcmp(arg, pianodpd::kStreamArg) != 0) return false;
-    *value = 0;
+    if (std::strcmp(arg, "piano-dpu") != 0) return false;
+    *value = 2;
     return true;
   }, [](auto...) { return false; });
-  CHECK(startup.presentationRefresh && startup.directScanout);
+  CHECK(startup.presentationRefresh && startup.nativeRefresh && startup.directScanout);
   r.f.cfg.directScanout = startup.directScanout;
   const auto reject = [&](PianoDpuDirectRequest invalid, uint32_t reason) {
     const auto dpuWrites = r.dpu.writes.size();
@@ -2814,28 +2814,65 @@ static void testCursorDpLease()
   FakeSurface glyph(testram::kRegion0Page, 65536), alt(testram::kRegion1Page, 65536);   // adopted region0 and region1 pages: managed
   auto show = cursorReq(&glyph), next = cursorReq(&alt, 1701);
   CHECK(r.f.requestCursor(show) == R::shown);
-  static bool held = true;
-  static unsigned asked = 0;
+  static bool held;
   held = true;
-  asked = 0;
-  r.f.cfg.dpHoldsPipe = [](unsigned pipe) {
-    ++asked;
-    return held && pipe == overlay::kCursorPipe;
-  };
-  CHECK(r.f.requestCursor(next) == R::direct && asked == 1 && !next.flushed);
+  r.f.cfg.dpHoldsPipe = [](unsigned pipe) { return held && pipe == overlay::kCursorPipe; };
+  const uint32_t widePipes = (1u << 8) | (1u << 9);
+  const auto oldFlush = r.dpu.flushWrites;
+  const auto oldMappings = r.smmu.writes.size();
+  CHECK(r.f.requestCursor(next) == R::direct && !next.flushed);
+  checkCursorStage(r, true);  // the old glyph remains until the worker has composed its shadow
+  CHECK(r.dpu.flushWrites == oldFlush && r.smmu.writes.size() == oldMappings);
+  auto shadow = req(nullptr);
+  CHECK(r.f.request(shadow) == kPianoDpuFlipShown && shadow.latchUs && r.dpu.flushWrites == oldFlush + 1);
+  CHECK(r.f.yieldDpPipes(widePipes) && r.smmu.writes.size() == oldMappings);
   checkCursorStage(r, false);
+  // A hidden software cursor does not prove DMA5 is idle on the primary CTL.
+  const uint64_t fetch = kMdp + kCtlBase + kCtlFetchActive;
+  const auto oldFetch = r.dpu.regs[fetch];
+  r.dpu.regs[fetch] |= 1u << kPipes[9].activeBit;
+  CHECK(!r.f.yieldDpPipes(widePipes));
+  r.dpu.regs[fetch] = oldFetch;
+  CHECK(r.f.requestCursor(next) == R::direct && !next.flushed);
   // Another pipe of a DP lease is not this plane's: the cursor is shown again.
   held = false;
-  CHECK(r.f.requestCursor(next) == R::shown && asked == 2);
-  held = true;
-  CHECK(r.f.requestCursor(show) == R::direct && asked == 3);
-  checkCursorStage(r, false);
+  CHECK(r.f.requestCursor(next) == R::shown);
   r.f.cfg.dpHoldsPipe = nullptr;
   CHECK(r.f.requestCursor(show) == R::shown);
   CHECK(r.f.clearCursor());
   if (r.f.smmuOn) r.f.revert("model done");
   CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
   std::puts("PianoDpu DMA4: a DP lease on the cursor pipe refuses the plane, any other pipe does not");
+}
+
+static void testDirectDpLease()
+{
+  Rig r;
+  CHECK(readyCursor(r, true));
+  r.hw.frameUs = r.f.framePeriodUs = 6944;
+  r.f.cfg.directScanout = true;
+  static bool dpHeld;
+  dpHeld = false;
+  r.f.cfg.dpHoldsScanout = [] { return dpHeld; };
+  r.f.cfg.dpHoldsPipe = [](unsigned pipe) { return dpHeld && (pipe == 8 || pipe == 9); };
+  FakeSurface a(0x8c3000000ull, kSplashStride * kPanelHeight), b(0x8d3000000ull, kSplashStride * kPanelHeight);
+  auto qa = directRequest(r, &a), qb = directRequest(r, &b), shadow = directRequest(r, nullptr);
+  auto ordinaryShadow = req(nullptr);
+  const auto baseTtbr = r.smmu.rd(r.f.plan.cb + smmu::kTtbr0Lo);
+  CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown && r.f.directBusy() && a.lease.references == 1);
+  dpHeld = true;   // DP reserves DMA4/5 before asking the copy worker to retire the current direct frame.
+  const uint32_t pipes = (1u << 8) | (1u << 9);
+  const auto writes = r.dpu.writes.size(), maps = r.smmu.writes.size();
+  CHECK(!r.f.yieldDpPipes(pipes));
+  CHECK(r.f.requestDirect(qb) == kPianoDpuFlipOff && r.f.request(ordinaryShadow) == kPianoDpuFlipPaused);
+  CHECK(r.dpu.writes.size() == writes && r.smmu.writes.size() == maps && a.lease.references == 1 && !b.refs);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && shadow.flip.latchUs && r.f.yieldDpPipes(pipes));
+  CHECK(!a.refs && !a.lease.references && !r.f.directBusy() && r.dpu.lastFetch.front() == kSplash);
+  CHECK(r.f.requestDirect(qb) == kPianoDpuFlipOff && r.f.request(ordinaryShadow) == kPianoDpuFlipShown);
+  CHECK(r.smmu.rd(r.f.plan.cb + smmu::kTtbr0Lo) == baseTtbr && !r.f.fsr());
+  dpHeld = false;
+  CHECK(r.f.requestDirect(qb) == kPianoDpuFlipShown && b.lease.references == 1);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !b.lease.references && !r.hw.liveCookies);
 }
 
 static void testCursorLifecycle()
@@ -3347,6 +3384,7 @@ int main(int argc, char **argv)
   testRgbScaler();
   testDirectScanout();
   testDirectLeaseHandoff();
+  testDirectDpLease();
   testDirectTimeoutAndReset();
   testModeQuarantineHoldsScanout();
   testSharedBankPrimaryRecovery();

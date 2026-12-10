@@ -1046,9 +1046,24 @@ bool flipClearCursor()
   return gFlipper.clearCursor();  // caller holds the flip transaction lock
 }
 
-bool flipYieldCursor()
+static void notifyScaleClient();
+
+static bool cursorYieldRequested()
 {
-  return !gPanelPaused && !gFlipper.directBusy() && !gFlipper.quarantined() && gFlipper.clearCursor();
+  return gFlipper.cursorVisible() && dp::dpScanoutHoldsPipe(overlay::kCursorPipe);
+}
+
+bool flipYieldDirectAndCursor(IOLock *lock, uint32_t pipes)
+{
+  // The GOP copy worker owns the shadow pixels. Keep the currently scanned
+  // surface wired while that worker composes and flushes a complete shadow.
+  uint64_t deadline;
+  clock_interval_to_deadline(250, kMillisecondScale, &deadline);
+  if (cursorYieldRequested()) notifyScaleClient();
+  while ((gFlipper.directBusy() || (gScaleClient && cursorYieldRequested())) && !gPanelPaused && !gFlipper.quarantined()) {
+    if (IOLockSleepDeadline(lock, &gFlipper, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+  }
+  return !gPanelPaused && gFlipper.yieldDpPipes(pipes);
 }
 
 bool flipPanelBegin(bool requireShadow)
@@ -1109,6 +1124,7 @@ IOReturn scaleRecoveryFunction(void *operation, void *eventSource)
   case PianoDpuScaleRecovery::status:
     if (gFlipper.quarantined()) result = kIOReturnOffline;
     else if (gFlipper.needsNativeCopy()) result = kIOReturnNotReady;
+    else if (cursorYieldRequested()) result = kIOReturnBusy;
     break;
   case PianoDpuScaleRecovery::complete:
     if (source != gScaleClient || !source) result = kIOReturnBadArgument;
@@ -1117,6 +1133,12 @@ IOReturn scaleRecoveryFunction(void *operation, void *eventSource)
       result = kIOReturnOffline;
       notifyScaleClient();
     }
+    break;
+  case PianoDpuScaleRecovery::directYieldRequested:
+    if (!dp::dpScanoutBlocksDirect() || !gFlipper.directBusy()) result = kIOReturnNotReady;
+    break;
+  case PianoDpuScaleRecovery::cursorYieldRequested:
+    if (!dp::dpScanoutHoldsPipe(overlay::kCursorPipe)) result = kIOReturnNotReady;
     break;
   default:
     result = kIOReturnBadArgument;
@@ -1148,6 +1170,7 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
       cursor.result = PianoDpuCursorResult::paused;
     else if (cursor.op != PianoDpuCursorOp::update || __atomic_load_n(&gServing, __ATOMIC_ACQUIRE))
       gFlipper.requestCursor(cursor);
+    if (dp::dpScanoutBlocksDirect() && !cursorYieldRequested()) IOLockWakeup(lock, &gFlipper, false);
     cursor.usingBoot = !gFlipper.quarantined() && !gFlipper.current.surface;
     const bool after = gFlipper.watching();
     if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
@@ -1213,6 +1236,8 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
     gFlipper.requestVideo(*static_cast<PianoDpuVideoRequest *>(request));
   else
     gFlipper.request(*r, kind == kPianoDpuFlipProducerComplete);
+  if (!r->surface && dp::dpScanoutBlocksDirect() && !gFlipper.directBusy() && !cursorYieldRequested())
+    IOLockWakeup(lock, &gFlipper, false);
   const bool after = gFlipper.watching();
   if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
   if (gFlipper.quarantined()) {
@@ -1480,6 +1505,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   cfg.directScanout = pianoDpuDirectEnabled(bootArg("piano-dpu-direct-scanout", kPianoDpuDirectDefault), autonomousRefresh,
                                            hardwarePair, unsigned(pianodpd::streamProfile(bootArg)));
   cfg.dpHoldsPipe = dp::dpScanoutHoldsPipe;
+  cfg.dpHoldsScanout = dp::dpScanoutBlocksDirect;
   // piano-dpu-yuv (default 0): the fullscreen 420v on the base VIG pair and its MM0 vote. Without it requestVideo answers Off.
   cfg.yuv = pianoDpuYuvEnabled(bootArg(kPianoDpuYuvSwitch, kPianoDpuYuvDefault));
   cfg.videoVote = cfg.yuv ? voteVideoBandwidth : nullptr;

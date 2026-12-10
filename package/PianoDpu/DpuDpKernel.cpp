@@ -27,9 +27,9 @@ Scanout gScanout;
 OSObject *gOwner;
 bool gPanelReady;
 Stream gStream;
-// DP request lock -> flip lock. The cursor takes only the flip lock and reads this mask atomically.
+// DP request lock -> flip lock. The flip lock protects the reservation,
+// shared clock and bandwidth, including while acquisition sleeps for a flip.
 uint32_t gHeldPipes;
-constexpr uint32_t kCursorPipeMask = 1u << overlay::kCursorPipe;
 
 IOMemoryMap *mapRange(uint64_t base, uint32_t bytes)
 {
@@ -150,8 +150,8 @@ struct Live {
   const Pixels *producer = nullptr;
   uintptr_t mdp = 0, vbif = 0, disp = 0, gcc = 0;
   void *frames[kSlotCount]{};
-  uint32_t stride = 0, width = 0, height = 0, haltMask = 0, minimumMdpHz = 0;
-  uint64_t savedMdpHz = 0;
+  uint32_t stride = 0, width = 0, height = 0, haltMask = 0;
+  MdpLease mdpLease;
   bool querying = false, queryBusy = false;
   bool dmaPinned = false, streamAttempted = false, haltRequested = false, haltAcknowledged = false;
   Bandwidth bandwidth;
@@ -198,28 +198,21 @@ struct Live {
     if (!mdp) mdp = map(kMdp, kMdpBytes);
     if (!vbif) vbif = map(kVbif, 4096);
     if (!mdp || !vbif || !disp || !gcc || dpDmaHealth(true) != kIOReturnSuccess) return false;
+    auto *lock = flipTransactionLock();
+    if (!lock) return false;
+    IOLockLock(lock);
     const auto clock = coreClock();
+    IOLockUnlock(lock);
     const auto rate = clock.mdpHz;
     if (!rate || rate > 575001000) return false;
-    budget = {uint64_t(modes::scanoutAvgKBps(kModes[1])) * 1000, kSplashPeakKBps * 1000,
+    budget = {uint64_t(modes::scanoutAvgKBps(*modes::modeByHz(modes::kHighModeHz))) * 1000, kSplashPeakKBps * 1000,
               uint32_t(rate > 575000000 ? 575000000 : rate), 18900000000ull, 28500000000ull, 575000000};
     budget.canRaiseMdp = rate == mdpclock::kInheritedMdpHz && clkread::source(clock.words.cfg) == 1 &&
                          clkread::dividerX2(clock.words.cfg) == mdpclock::kDividerX2;
     const bool wantsCursorPipe = connection.mode.horizontal.active > kMaxMixerWidth ||
                                  pianoirq::bootArg(kPianoDpuCursorSwitch, 1) != 1;
-    budget.reservedFetch = overlay::kCursorFetch;
-    Plan candidate;
-    if (wantsCursorPipe) {
-      budget.reservedFetch = 0;
-      if (plan(connection, {}, budget, candidate) != Result::ok) return true;
-      auto *lock = flipTransactionLock();
-      if (!lock) return false;
-      IOLockLock(lock);
-      const bool yielded = flipYieldCursor();
-      if (yielded) __atomic_store_n(&gHeldPipes, kCursorPipeMask, __ATOMIC_RELEASE);
-      else budget.reservedFetch = overlay::kCursorFetch;
-      IOLockUnlock(lock);
-    }
+    if (wantsCursorPipe) budget.yieldablePanelFetch = overlay::kCursorFetch;
+    else budget.reservedFetch = overlay::kCursorFetch;
     return true;
   }
 
@@ -250,22 +243,12 @@ struct Live {
 
   bool acquireDisplayResources(const Vote &vote)
   {
-    auto *lock = flipTransactionLock();
-    if (!lock) return false;
-    IOLockLock(lock);
     const auto rate = coreClock().mdpHz;
-    bool ok = rate && bandwidth.raise(vote);
-    minimumMdpHz = vote.minimumMdpHz;
-    if (ok && rate < vote.minimumMdpHz) {
-      ok = rate == mdpclock::kInheritedMdpHz && dpMmcxAtNomL1();
-      if (ok) {
-        const auto step = stepCore(vote.minimumMdpHz);
-        if (step.ok || (step.retuneStarted && !step.restored)) savedMdpHz = rate;
-        ok = step.ok;
-      }
-    }
-    IOLockUnlock(lock);
-    return ok;
+    const bool raiseClock = rate < vote.minimumMdpHz;
+    if (!rate || (raiseClock && (rate != mdpclock::kInheritedMdpHz || !dpMmcxAtNomL1())) || !bandwidth.raise(vote))
+      return false;
+    mdpLease = {rate, vote.minimumMdpHz};
+    return !raiseClock || stepCore(vote.minimumMdpHz).ok;
   }
 
   bool releaseDisplayResources()
@@ -273,15 +256,18 @@ struct Live {
     auto *lock = flipTransactionLock();
     if (!lock) return false;
     IOLockLock(lock);
-    const bool clockRestored = !savedMdpHz || (gate().readable && stepCore(savedMdpHz).ok);
-    if (clockRestored) savedMdpHz = 0;
+    const bool clockRestored = !mdpLease.panelHz || coreClock().mdpHz == mdpLease.panelHz ||
+                               (gate().readable && stepCore(mdpLease.panelHz).ok);
     const bool restored = clockRestored && bandwidth.restore();
-    if (restored) minimumMdpHz = 0;
+    if (restored) {
+      mdpLease = {};
+      gHeldPipes = 0;
+    }
     IOLockUnlock(lock);
     return restored;
   }
 
-  bool acquire(const Plan &plan)
+  Result acquire(uint64_t generation, const Plan &plan)
   {
     stride = (plan.width * 4 + 63u) & ~63u;
     width = plan.width;
@@ -289,13 +275,31 @@ struct Live {
     haltMask = 0;
     for (unsigned i = 0; i < plan.path.count; ++i)
       haltMask |= 1u << (kFirstDpXin + kPipes[plan.path.pipe[i]].id - 4);
+    auto *lock = flipTransactionLock();
+    if (!lock) return Result::backend;
+    IOLockLock(lock);
+    if (flipPanelPaused()) {
+      IOLockUnlock(lock);
+      return Result::busy;
+    }
+    gHeldPipes = plan.path.pipeMask();
+    if (!flipYieldDirectAndCursor(lock, gHeldPipes)) {
+      IOLockUnlock(lock);
+      return Result::busy;
+    }
+    if (!source.current(source.context, generation)) {
+      IOLockUnlock(lock);
+      return Result::stale;
+    }
     const auto halt = readVbif(kVbifHaltRequest), status = readVbif(kVbifHaltStatus);
-    if (halt == UINT32_MAX || status == UINT32_MAX || ((halt | status) & haltMask) || !acquireDisplayResources(plan.vote)) return false;
+    const bool resources = halt != UINT32_MAX && status != UINT32_MAX && !((halt | status) & haltMask) && acquireDisplayResources(plan.vote);
+    IOLockUnlock(lock);
+    if (!resources) return Result::backend;
     streamAttempted = true;
-    if (!source.configure(source.context, plan.vote.dpPixelHz, plan.stream)) return false;
+    if (!source.configure(source.context, plan.vote.dpPixelHz, plan.stream)) return Result::backend;
     dmaPinned = true;
     for (unsigned i = 0; i < kSlotCount; ++i)
-      if (!mapDpDma(i, stride * height, frames[i])) return false;
+      if (!mapDpDma(i, stride * height, frames[i])) return Result::backend;
     if (gStream == Stream::pattern) {
       constexpr uint32_t bars[] = {0xffffff, 0xffff00, 0x00ffff, 0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0};
       auto *pixels = static_cast<uint32_t *>(frames[0]);
@@ -303,7 +307,7 @@ struct Live {
         for (unsigned x = 0; x < width; ++x)
           pixels[y * (stride / 4) + x] = bars[x * 8 / width];
     }
-    return true;
+    return Result::ok;
   }
 
   bool prepare(unsigned slot, Frame &frame)
@@ -376,7 +380,6 @@ struct Live {
     for (auto &p : frames) p = nullptr;
     if (streamAttempted && !source.unconfigure(source.context)) return false;
     streamAttempted = false;
-    if (!releaseDisplayResources()) return false;
     if (haltRequested) {
       const auto before = readVbif(kVbifHaltRequest);
       if (before == UINT32_MAX) return false;
@@ -385,7 +388,7 @@ struct Live {
       haltRequested = false;
       haltAcknowledged = false;
     }
-    return true;
+    return releaseDisplayResources();
   }
 };
 
@@ -415,7 +418,7 @@ const Backend kBackend{
   },
   [](void *) { dsb(); },
   delay,
-  [](void *p, uint64_t, const Plan &plan) { return static_cast<Live *>(p)->acquire(plan); },
+  [](void *p, uint64_t generation, const Plan &plan) { return static_cast<Live *>(p)->acquire(generation, plan); },
   [](void *p, uint64_t, unsigned slot, Frame &frame) { return static_cast<Live *>(p)->prepare(slot, frame); },
   [](void *p, uint64_t) { const auto &s = static_cast<Live *>(p)->source; return s.video(s.context); },
   [](void *p, uint64_t) { const auto &s = static_cast<Live *>(p)->source; return s.idle(s.context); },
@@ -523,7 +526,6 @@ IOReturn dpScanoutRequest(void *request, const void *connection, const void *sou
     gOwner = nullptr;
     gLive.source = {};
   }
-  __atomic_store_n(&gHeldPipes, gScanout.heldPipes(), __ATOMIC_RELEASE);
   IOLockUnlock(gLock);
   OSSafeReleaseNULL(release);
   return status;
@@ -531,11 +533,16 @@ IOReturn dpScanoutRequest(void *request, const void *connection, const void *sou
 
 bool dpScanoutHoldsPipe(unsigned pipe)
 {
-  return (__atomic_load_n(&gHeldPipes, __ATOMIC_ACQUIRE) >> pipe) & 1u;
+  return (gHeldPipes >> pipe) & 1u;
 }
 
+bool dpScanoutBlocksDirect() { return gHeldPipes != 0; }
 bool dpOwnsDisplayResources() { return gLive.bandwidth.pending; }
-bool dpHoldsHighMdp() { return dpOwnsDisplayResources() && gLive.minimumMdpHz > mdpclock::kInheritedMdpHz; }
+uint64_t dpPanelMdpTarget(uint64_t panelHz) { return gLive.mdpLease.target(panelHz); }
+void dpPanelMdpApplied(uint64_t panelHz)
+{
+  if (dpOwnsDisplayResources()) gLive.mdpLease.panelHz = panelHz;
+}
 bool dpUpdatePanelVote(uint32_t address, uint32_t value) { return gLive.bandwidth.panelVote(address, value); }
 
 }  // namespace pianodpu::dp

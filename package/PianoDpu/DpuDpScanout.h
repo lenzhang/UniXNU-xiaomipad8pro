@@ -40,14 +40,25 @@ struct Budget {
   uint32_t inheritedMdpHz = 0; // actual core rate before acquisition
   uint64_t maxAverageBps = 0, maxPeakBps = 0;
   uint32_t maxMdpHz = 0;
-  // SSPPs another owner holds by configuration, not by a CTL bit (the CTL_FETCH_PIPE_ACTIVE numbering): never chosen for a pipe.
+  // SSPPs another owner holds by configuration (CTL_FETCH_PIPE_ACTIVE numbering).
   uint32_t reservedFetch = 0;
   bool canRaiseMdp = false; // provider can raise the core to maxMdpHz and restore it at retirement
+  // The primary can retire these pipes in acquire. Honor other CTLs even for these pipes.
+  uint32_t yieldablePanelFetch = 0;
 };
 
 struct Vote {
   uint64_t activeBps = 0, addedAverageBps = 0, aggregateAverageBps = 0, aggregatePeakBps = 0;
   uint32_t minimumMdpHz = 0, dpPixelHz = 0;
+};
+
+// Both heads share one MDP core. Remember the panel's latest acknowledged
+// target so detach can remove the DP floor even after a panel mode change.
+struct MdpLease {
+  uint64_t panelHz = 0;
+  uint32_t minimumHz = 0;
+
+  uint64_t target(uint64_t hz) const { return hz < minimumHz ? minimumHz : hz; }
 };
 
 struct Connection {
@@ -58,6 +69,13 @@ struct Connection {
 
 struct Pipeline {
   unsigned ctl = 0, firstLm = 0, merge = 0, count = 0, pipe[2]{};
+
+  uint32_t pipeMask() const
+  {
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < count; ++i) mask |= 1u << pipe[i];
+    return mask;
+  }
 };
 
 struct Timing {
@@ -98,7 +116,7 @@ struct Backend {
   // SMMU context and map the dedicated slots without changing the panel's
   // translations. Establish PIXEL0 at dpPixelHz, configure P0 from stream and
   // keep mainlink trained. Release must also handle a partial acquire.
-  bool (*acquire)(void *, uint64_t, const Plan &) = nullptr;
+  pianodpd::Result (*acquire)(void *, uint64_t, const Plan &) = nullptr;
   // Pin a mapped slot, fence its producer and clean pixels before returning.
   bool (*prepareFrame)(void *, uint64_t, unsigned, Frame &) = nullptr;
   bool (*sendVideo)(void *, uint64_t) = nullptr;
@@ -119,13 +137,7 @@ class Scanout {
  public:
   bool ownsLease() const { return state != State::free; }
   // The SSPPs held by the lease (one bit per kPipes index), including during retirement.
-  uint32_t heldPipes() const
-  {
-    if (!ownsLease()) return 0;
-    uint32_t mask = 0;
-    for (unsigned i = 0; i < active.path.count; ++i) mask |= 1u << active.path.pipe[i];
-    return mask;
-  }
+  uint32_t heldPipes() const { return ownsLease() ? active.path.pipeMask() : 0; }
   pianodpd::Result connect(uint64_t generation, const Connection &, const Backend &);
   pianodpd::Result present(uint64_t generation, unsigned slot);
   pianodpd::Result disconnect(uint64_t generation);
@@ -153,7 +165,7 @@ class Scanout {
     return io.read(io.context, reg, value) ? value : UINT32_MAX;
   }
   void write(uint32_t reg, uint32_t value) { writeFailed |= !io.write(io.context, reg, value); }
-  pianodpd::Result inspect(Occupancy &) const;
+  pianodpd::Result inspect(Occupancy &, uint32_t yieldablePanelFetch = 0) const;
   void saveMixers();
   void stage();
   void restoreMixers();

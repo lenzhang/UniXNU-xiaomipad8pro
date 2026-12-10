@@ -1404,6 +1404,7 @@ struct StreamFixture {
   unsigned framePages = 0, stride = 0, frameBytes = 0;
   // With the cursor plane on (the daily line) its pipe is reserved: the lease stages DMA5 (kPipes 9) instead of DMA4.
   uint32_t reservedFetch = 0, firstPipe = 8;
+  bool yieldCursor = false;
   bool mapped = false, stream = false, halted = false, holdDrain = false, detachOnLatch = false;
   bool mdssOn = true, mdpClock = true, vbifClock = true;
   unsigned gated = 0;
@@ -1427,6 +1428,7 @@ struct StreamFixture {
     regs = {
       {kCtlBase + kCtlIntfActive, 6}, {kCtlBase + kCtlIntfMaster, 2},
       {kCtlBase + kCtlLayerActive, 3}, {kCtlBase + kCtlFetchActive, 3u << 16},
+      {kCtlBase + kCtlPipeActive, 3u << 16},
       {kIntfBase + kIntfStride + kIntfEn, 1}, {kIntfBase + 2 * kIntfStride + kIntfEn, 1},
       {kIntfBase + kIntfStride + kIntfStatus, 1}, {kIntfBase + 2 * kIntfStride + kIntfStatus, 1},
       {kIntfBase + 2 * kIntfStride + kIntfMux, 1},
@@ -1491,8 +1493,9 @@ struct StreamFixture {
       this,
       [](void *p, uint64_t gen) { return get(p).session.current(gen); },
       [](void *p, const Connection &, Occupancy &, Budget &b) {
-        b = {4257792000, 4257792000, 575000000, 7000000000, 4500000000, 575000000};
+        b = {5109350400, 4257792000, 575000000, 18900000000, 28500000000, 575000000};
         b.reservedFetch = get(p).reservedFetch;
+        b.yieldablePanelFetch = get(p).yieldCursor ? overlay::kCursorFetch : 0;
         return true;
       },
       [](void *p, uint32_t reg, uint32_t &out) {
@@ -1533,6 +1536,13 @@ struct StreamFixture {
         auto &f = get(p);
         CHECK(f.order.empty() || f.order.back() == 'L');
         CHECK(plan.vote.dpPixelHz && plan.stream.nvid == 0x8000);
+        if (f.yieldCursor) {
+          CHECK(plan.path.count == 2 && plan.path.pipeMask() == ((1u << 8) | (1u << 9)));
+          CHECK(plan.vote.minimumMdpHz == 575000000 && plan.vote.dpPixelHz == 297000000);
+          CHECK(f.regs[kCtlBase + kCtlFetchActive] & overlay::kCursorFetch);
+          f.regs[kCtlBase + kCtlFetchActive] &= ~overlay::kCursorFetch;
+          f.regs[kCtlBase + kCtlPipeActive] &= ~overlay::kCursorFetch;
+        }
         f.order.push_back('P');
         f.mapped = f.stream = true;
         f.halted = false;
@@ -1545,7 +1555,7 @@ struct StreamFixture {
             pages[i] = testram::kWindowStretch + (generation * 2 + slot) * 0x2000000 + i * 4096;
           CHECK(f.arena.map(slot, pages.data(), f.framePages, f.bank, asid, f));
         }
-        return true;
+        return Result::ok;
       },
       [](void *p, uint64_t, unsigned slot, Frame &frame) {
         CHECK(get(p).mapped && slot < kSlotCount && get(p).arena.owns(slot));
@@ -1593,7 +1603,7 @@ struct StreamFixture {
     using namespace pianodpu;
     constexpr uint32_t foundOpMode = 0x3;   // what the unused mixers were found with (above)
     const uint32_t w = width / count, size = height << 16 | w;
-    CHECK(regs.count(kPipes[8].base + kSrcFormat) == (firstPipe == 8) && regs.count(kPipes[9].base + kSrcFormat) == (firstPipe == 9));
+    CHECK(regs.count(kPipes[8].base + kSrcFormat) == (firstPipe == 8) && regs.count(kPipes[9].base + kSrcFormat) == (firstPipe == 9 || count == 2));
     for (unsigned i = 0; i < count; ++i) {
       const uint32_t s = kPipes[firstPipe + i].base, m = kLmBase + (4 + i) * kLmStride;
       CHECK(regs.at(s + kOpMode) == dp::kPipeOpMode && regs.at(s + kSrcFormat) == dp::kPipeFormat &&
@@ -1605,7 +1615,7 @@ struct StreamFixture {
       CHECK(regs.at(m + lmStage(0) + kLmFgSrcSel) == (0xc000u | kPipes[firstPipe + i].id) &&
             regs.at(m + lmStage(0) + kLmBlendOp) == dp::kPipeStageBlend && regs.at(m + lmStage(0) + kLmConstAlpha) == dp::kPipeStageAlpha);
       for (unsigned stage = 1; stage < kLmStages; ++stage) CHECK(regs.at(m + lmStage(stage) + kLmFgSrcSel) == 0xc0c0);
-      CHECK(regs.at(m + kLmOpMode) == ((i ? 0x80000000u : 0u) | (foundOpMode & 0x7fffffffu)));
+      CHECK(regs.at(m + kLmOpMode) == (i ? 0x80000000u : foundOpMode));
     }
   }
 };
@@ -1660,11 +1670,17 @@ void testStreamLifecycle()
 
   for (const auto profile : {Stream::pattern, Stream::desktop}) {
     for (bool flip : {false, true}) {
+      const bool wide = profile == Stream::desktop && flip;
       LiveConnector connector;
       connector.gpio = flip;
       witness = &connector;
       Fake link;
       prepareEdid(link, 1);
+      if (wide) {
+        // 3840x2160 at 60 Hz, 594 MHz, separate positive sync.
+        constexpr uint8_t dtd[] = {0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58, 0x8a, 0, 0, 0, 0, 0, 0, 0x1e};
+        std::copy(std::begin(dtd), std::end(dtd), link.edid.begin() + 54);
+      }
       link.edid[10] = 0x34;
       link.edid[11] = 0x12;
       link.edid[12] = 0x78;
@@ -1679,9 +1695,10 @@ void testStreamLifecycle()
       auto combo = DpComboPhy(link.ops());
       DpAuxEngine aux(2, combo);
       StreamFixture f(aux, flip);
-      // The reversed orientation runs as the daily line does, the cursor plane's pipe reserved to it.
-      f.reservedFetch = flip ? (1u << pianodpu::kPipes[8].activeBit) : 0;
-      f.firstPipe = flip ? 9 : 8;
+      // A narrow DP stream can stay on DMA5. 4K60 takes DMA4 after the primary yields it.
+      f.yieldCursor = wide;
+      f.reservedFetch = flip && !wide ? pianodpu::overlay::kCursorFetch : 0;
+      f.firstPipe = f.reservedFetch ? 9 : 8;
       const auto panel = f.regs;
       uint64_t previous = 0;
       for (unsigned cycle = 0; cycle < 16; ++cycle) {
@@ -1695,7 +1712,15 @@ void testStreamLifecycle()
         CHECK(connector.connector.take(work, ticket, currentWitness));
         CHECK(aux.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Trained);
         const auto modes = buildDpExternalModes(result.edid, result.training.link, DpPixelFormat::Rgb8);
-        CHECK(modes.count == 1 && modes.modes[0] == kTest1080p60);
+        CHECK(modes.count == 1);
+        const auto &mode = modes.modes[0];
+        if (wide) {
+          CHECK(mode.horizontal.active == 3840 && mode.vertical.active == 2160 && mode.refresh16_16 == (60u << 16));
+          f.regs[pianodpu::kCtlBase + pianodpu::kCtlFetchActive] |= pianodpu::overlay::kCursorFetch;
+          f.regs[pianodpu::kCtlBase + pianodpu::kCtlPipeActive] |= pianodpu::overlay::kCursorFetch;
+        } else {
+          CHECK(mode == kTest1080p60);
+        }
         const auto sink = displaySink(result.edid);
         CHECK(sink.manufacturer == 0x5274 && sink.product == 0x1234 && sink.serial == 0x5678 &&
               sink.week == 19 && sink.year == 2022 && sink.widthMm == 600 && sink.heightMm == 340);
@@ -1704,11 +1729,11 @@ void testStreamLifecycle()
         f.session.begin(ticket);
         const auto generation = f.session.generation();
         CHECK(generation > previous);
-        CHECK(f.scanout.connect(generation, {sink, modes.modes[0], result.training.link}, f.backend()) == Result::ok);
-        f.checkStagedPipe(1, kTest1080p60.horizontal.active, kTest1080p60.vertical.active);
+        CHECK(f.scanout.connect(generation, {sink, mode, result.training.link}, f.backend()) == Result::ok);
+        f.checkStagedPipe(wide ? 2 : 1, mode.horizontal.active, mode.vertical.active);
         if (profile == Stream::desktop) {
           CHECK(f.display.observe(f.scanout.head()).plug);
-          CHECK(f.scanout.head().sink == sink && f.scanout.head().mode == kTest1080p60);
+          CHECK(f.scanout.head().sink == sink && f.scanout.head().mode == mode);
           for (unsigned i = 0; i < 6; ++i) {
             const unsigned slot = (i + 1) % 2;
             CHECK(f.display.accepts(generation, slot));

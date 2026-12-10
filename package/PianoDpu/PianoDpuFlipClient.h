@@ -125,9 +125,10 @@ enum PianoDpuFlipResult : uint32_t {
 
 // The panel's IOMFB work loop subscribes with a provider-less IOInterruptEventSource
 // in p2. Status returns NotReady for a blanked scanout awaiting native pixels,
-// and Offline for permanent quarantine. Complete is called by the copy worker.
+// Busy for a DP cursor handoff, and Offline for permanent quarantine.
+// The copy worker queries pending handoffs and acknowledges them by flipping to the splash.
 constexpr char kPianoDpuScaleRecoveryFunction[] = "PianoDpuScaleRecovery";
-enum class PianoDpuScaleRecovery : uintptr_t { status, attach, detach, complete };
+enum class PianoDpuScaleRecovery : uintptr_t { status, attach, detach, complete, directYieldRequested, cursorYieldRequested };
 
 struct PianoDpuFlipRequest {
   uint32_t size;              // sizeof(PianoDpuFlipRequest)

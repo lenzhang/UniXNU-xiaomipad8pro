@@ -2,6 +2,7 @@
 // Startup policy and serialized M2/M3/M4/M5 transactions on the timed DPU model.
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. dpu_slice_interactions_host.cpp -o /tmp/dpu_slice_interactions_host && /tmp/dpu_slice_interactions_host
 #include "DpuClockRead.h"
+#include "DpuDpScanout.h"
 #include "DpuFlip.h"
 #include "DpuModeSwitch.h"
 #include "DpuNightShift.h"
@@ -203,7 +204,7 @@ void testDynamicStartup()
   boot.numbers.erase("piano-dpu-idle-refresh");
   boot.numbers["piano-dpu-dyn-refresh"] = 0;
   const auto fixed = boot.slices();
-  CHECK(fixed.idle.bits == 0 && !fixed.idleRefusal() && !fixed.nativeRefresh);
+  CHECK(fixed.idle.bits == 0 && fixed.idleRefusal() && !fixed.nativeRefresh);
   boot.numbers.erase("piano-dpu-dyn-refresh");
   boot.numbers["piano-dpu-direct-scanout"] = 0;
   CHECK(!boot.slices().idleRefusal());   // dark-idle can still run when the flip path permits it
@@ -384,6 +385,88 @@ void testDailyMode()
   }
   checkTiming(takeReadOnlySnapshot(io, false).state, 60, 576, 4620);
   CHECK(io.stores.size() == before && io.dcs.empty());
+}
+
+struct PanelWithDp : model::Dpu {
+  PanelWithDp() : model::Dpu(model::modeSwitchFixture()) {}
+
+  dp::MdpLease lease;
+  const modes::Mm0Vote external{1200, 900};
+  modes::Mm0Vote panelVote = modes::mm0Vote(kModes[1], 1000000, 32), mm0 = panelVote;
+
+  uint64_t coreHz()
+  {
+    return clkread::pllRate(rd(mdpclock::kL), rd(mdpclock::kAlpha)) / 3;
+  }
+
+  bool voteModeBandwidth(const Mode &mode)
+  {
+    if (!model::Dpu::voteModeBandwidth(mode)) return false;
+    panelVote = modes::mm0Vote(mode, 1000000, 32);
+    mm0 = lease.minimumHz ? modes::mergeDpMm0(panelVote, external, modes::mm0Vote(kModes[1], 1000000, 32).average) : panelVote;
+    return mm0.average != 0;
+  }
+
+  mdpclock::Step stepMdpClock(uint64_t wanted)
+  {
+    const auto step = model::Dpu::stepMdpClock(lease.target(wanted));
+    if (step.ok && lease.minimumHz) lease.panelHz = wanted;
+    return step;
+  }
+
+  void connect4k(unsigned hz)
+  {
+    lease = {coreHz(), mdpclock::kHighMdpHz};
+    CHECK(voteModeBandwidth(*modes::modeByHz(hz)));
+    CHECK(model::Dpu::stepMdpClock(lease.target(lease.panelHz)).ok);
+  }
+
+  void disconnect()
+  {
+    CHECK(model::Dpu::stepMdpClock(lease.panelHz).ok);
+    lease = {};
+    mm0 = panelVote;
+  }
+};
+
+void testDpClockAndPanelRates()
+{
+  PanelWithDp io;
+  CHECK(!modes::switchTiming(io, 120, {.fixedHz = 120}).why);
+  const auto check = [&](unsigned from, unsigned to, bool idle = false) {
+    const modes::Options opt{.fixedHz = 120, .runtime = true, .nativeModes = !idle, .previousHz = from, .vfpFamily = idle};
+    const auto result = modes::switchRuntime(io, to, opt, [] {}, modes::noColorReplay);
+    CHECK(modes::outcome(result) == modes::ModeOutcome::committed && result.timingTouched);
+    CHECK(io.intf[1].on && io.intf[2].on && !io.glitches && !io.modeUnderruns());
+  };
+  check(120, 144);
+  CHECK(io.coreHz() == mdpclock::kHighMdpHz);
+  io.connect4k(144);
+  CHECK(io.mm0.average == io.panelVote.average + io.external.average);
+  check(144, 60);
+  CHECK(io.coreHz() == mdpclock::kHighMdpHz && !io.clockSteps.back().writes && io.lease.panelHz == mdpclock::kInheritedMdpHz);
+  CHECK(io.mm0.average == io.panelVote.average + io.external.average);
+  check(60, 120);
+  const auto clockSteps = io.clockSteps.size(), votes = io.bandwidthVotes.size();
+  check(120, 30, true);
+  check(30, 120, true);
+  CHECK(io.clockSteps.size() == clockSteps && io.bandwidthVotes.size() == votes && io.coreHz() == mdpclock::kHighMdpHz);
+  io.disconnect();
+  CHECK(io.coreHz() == mdpclock::kInheritedMdpHz && io.mm0.average == io.panelVote.average && io.mm0.peak == io.panelVote.peak);
+
+  // DP raises the clock from 532 MHz. If the user then selects 144 Hz,
+  // detach must keep the high OPP for the panel and drop only DP's vote.
+  io.connect4k(120);
+  CHECK(io.coreHz() == mdpclock::kHighMdpHz && io.lease.panelHz == mdpclock::kInheritedMdpHz);
+  check(120, 144);
+  io.disconnect();
+  CHECK(io.coreHz() == mdpclock::kHighMdpHz && io.mm0.average == io.panelVote.average);
+  check(144, 120);
+  check(120, 60);
+  check(60, 120);
+  check(120, 30, true);
+  check(30, 120, true);
+  CHECK(io.coreHz() == mdpclock::kInheritedMdpHz && io.refused.empty());
 }
 
 void testPanelModeArg()
@@ -826,6 +909,7 @@ int main()
   testDynamicStartup();
   testSnapshotGates();
   testDailyMode();
+  testDpClockAndPanelRates();
   testPanelModeArg();
   testPanelVideoOnlyCycles();
   testInterleavedSlices();

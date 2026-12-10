@@ -164,6 +164,7 @@ struct Board {
   uint32_t ctl = ctl1;
   uint32_t skipStore = UINT32_MAX, ignoreStore = UINT32_MAX;
   uint32_t reserveFetch = 0;   // SSPPs reserved to another owner by configuration (the cursor plane's pipe on the daily line)
+  bool canYieldCursor = false, yieldBusy = false, cursorStillSelected = false;
   unsigned writes = 0, delays = 0, dropAfter = 0;
   bool vote = false, refuseAcquire = false, refuseFrame = false, refuseSend = false, refuseIdle = false,
        refuseRetire = false, refuseRelease = false, stuckStart = false, stuckFlush = false, stuckStop = false,
@@ -241,6 +242,7 @@ struct Board {
         if (board.loseDuringInspect) ++board.epoch;
         b = budget;
         b.reservedFetch = board.reserveFetch;
+        b.yieldablePanelFetch = board.canYieldCursor ? overlay::kCursorFetch : 0;
         return !board.inspectDenied;
       },
       [](void *p, uint32_t off, uint32_t &value) {
@@ -266,11 +268,18 @@ struct Board {
         auto &b = at(p);
         b.events.push_back(acquire);
         CHECK(config.vote.aggregateAverageBps > budget.reservedAverageBps);
-        b.vote = true;
         b.retired = false;
+        if (b.yieldBusy) return Result::busy;
+        if (b.canYieldCursor && (config.path.pipeMask() & (1u << overlay::kCursorPipe))) {
+          b.regs[kCtlBase + kCtlFetchActive] &= ~overlay::kCursorFetch;
+          b.regs[kCtlBase + kCtlPipeActive] &= ~overlay::kCursorFetch;
+          if (!b.cursorStillSelected)
+            b.regs[kLmBase + lmStage(overlay::kCursorStage) + kLmFgSrcSel] = 0xc0c0;
+        }
+        b.vote = true;
         b.ctl = kCtlBase + config.path.ctl * kCtlStride;
         if (b.collideDuringAcquire) b.regs[b.ctl + kCtlIntfActive] = 2;
-        return !b.refuseAcquire;
+        return b.refuseAcquire ? Result::backend : Result::ok;
       },
       [](void *p, uint64_t, unsigned, Frame &frame) {
         auto &b = at(p);
@@ -399,6 +408,45 @@ void reservedPipe()
   CHECK(publishing.engine.disconnect(1) == Result::held && publishing.engine.heldPipes() == (1u << 8));
   publishing.refuseRelease = false;
   CHECK(publishing.engine.disconnect(1) == Result::ok && publishing.engine.heldPipes() == 0);
+}
+
+void cursorHandoff()
+{
+  constexpr uint32_t selector = kLmBase + lmStage(overlay::kCursorStage) + kLmFgSrcSel;
+  Board b;
+  seedUnusedMixers(b);
+  b.canYieldCursor = true;
+  const auto baseFetch = b.read(kCtlBase + kCtlFetchActive);
+  const auto showCursor = [&] {
+    b.regs[kCtlBase + kCtlFetchActive] |= overlay::kCursorFetch;
+    b.regs[kCtlBase + kCtlPipeActive] |= overlay::kCursorFetch;
+    b.regs[selector] = overlay::kCursorSource;
+  };
+  showCursor();
+  b.yieldBusy = true;
+  CHECK(b.engine.connect(b.epoch, uhd, b.backend()) == Result::busy && !b.engine.ownsLease() && !b.writes && !b.vote);
+  CHECK(b.read(selector) == overlay::kCursorSource);
+  b.yieldBusy = false;
+  b.cursorStillSelected = true;
+  ++b.epoch;
+  CHECK(b.engine.connect(b.epoch, uhd, b.backend()) == Result::resources && !b.engine.ownsLease() && !b.writes && !b.vote);
+  CHECK(b.read(selector) == overlay::kCursorSource);  // CTL0 bits alone do not prove the pipe can be reused
+  showCursor();
+  b.cursorStillSelected = false;
+  const uint32_t foreign = ctl1 + kCtlStride + kCtlFetchActive;
+  b.regs[foreign] = overlay::kCursorFetch;
+  ++b.epoch;
+  b.events.clear();
+  CHECK(b.engine.connect(b.epoch, uhd, b.backend()) == Result::resources && b.events.empty() && !b.writes);
+  CHECK(b.read(selector) == overlay::kCursorSource);
+  b.regs[foreign] = 0;
+  b.connect(uhd);
+  CHECK(b.read(kCtlBase + kCtlFetchActive) == baseFetch && b.read(selector) == 0xc0c0);
+  CHECK(b.read(ctl1 + kCtlFetchActive) == (overlay::kCursorFetch | (1u << kPipes[9].activeBit)));
+  CHECK(b.engine.present(b.epoch, 1) == Result::ok && b.engine.head().frontSlot == 1);
+  CHECK(b.engine.disconnect(b.epoch) == Result::ok && !b.engine.heldPipes());
+  CHECK(b.read(kCtlBase + kCtlFetchActive) == baseFetch && !b.read(ctl1 + kCtlFetchActive));
+  restoredWords(b, 2);
 }
 
 void hotplug()
@@ -580,6 +628,7 @@ int main()
   pianodpu::testram::bind();   // the probed PA domain, before any page is offered to a window
   modesAndReservations();
   reservedPipe();
+  cursorHandoff();
   hotplug();
   failures();
   std::printf("PianoDpu DP scanout: %u checks, 0 failures\n", checks);

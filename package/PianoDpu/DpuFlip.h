@@ -274,9 +274,10 @@ struct Config {
   uint32_t cadenceS = 0;      // piano-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
   uint32_t cleanThreads = 1;  // piano-dpu-clean-threads=N (1..8, default 1): the clean of a flip split over N threads (DpuFlip.cpp)
   bool latch2Stage = false;   // piano-dpu-latch-2stage=1: adaptive polling when the vsync IRQ is unavailable
-  // The DP scanout's pipe query (dp::dpScanoutHoldsPipe, DpuDpKernel.h; null on the host model): the cursor plane refuses a pipe
-  // a DP lease routes. The DP lease in turn never chooses the cursor plane's pipe while that plane is enabled (DpuDpKernel.cpp).
+  // DP reserves its fetch pipes before acquisition and until retirement. The cursor checks DMA4;
+  // producer-leased direct scanout yields to the shadow path for the life of either DP route.
   bool (*dpHoldsPipe)(unsigned) = nullptr;
+  bool (*dpHoldsScanout)() = nullptr;
 };
 
 enum class State : uint8_t { off, ready, failed };
@@ -806,8 +807,8 @@ class Flipper {
     if (path.ctl == 0 && path.count == 2 && !cfg.flush) {
       yuvBase = {};
       cursorBase = overlay::makePlan({true, overlay::kCursorStage});
-      // Preserve the firmware's opaque boot-plane blend words. The direct
-      // scanout model's generated blend words are for a different handoff.
+      // Preserve the firmware's opaque boot-plane blend words for both the
+      // cursor and direct scanout on this route.
       for (unsigned side = 0; side < 2; ++side) {
         auto &stage = cursorBase.lm[side].fg[overlay::kCursorStage - 1];
         stage.op = s.lms[side].op[overlay::kCursorStage - 1];
@@ -1263,9 +1264,12 @@ class Flipper {
   {
     r.result = kPianoDpuFlipShown;
     r.latchUs = r.workUs = 0;
-    if (!clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
-    if (state != State::ready || (slots.shown < 0 && !scalerStaged && !videoStaged)) return r.result;
-    const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0);
+    const bool yieldCursor = cursorShown.visible() && cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe);
+    if (!yieldCursor && !clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
+    if (state != State::ready || (slots.shown < 0 && !scalerStaged && !videoStaged && !yieldCursor)) return r.result;
+    const overlay::CursorTarget hidden;
+    const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0,
+                            yieldCursor ? &hidden : nullptr);
     r.latchUs = l.us;
     if (!l.ok) {
       revert("the flip back to the boot framebuffer did not latch");
@@ -1289,6 +1293,7 @@ class Flipper {
   }
 
   bool directBusy() const { return directShown || directUncertain; }
+  bool cursorVisible() const { return cursorShown.visible(); }
 
   bool clearCursor()
   {
@@ -1304,6 +1309,22 @@ class Flipper {
   {
     cursorDisplayOn = on;
     return on || clearCursor();
+  }
+
+  bool yieldDpPipes(uint32_t pipes)
+  {
+    if (directBusy() || quarantined() || needsNativeCopy()) return false;
+    if ((pipes & (1u << overlay::kCursorPipe)) && !clearCursor()) return false;
+    // Check the primary CTL even when the software cursor was already hidden.
+    uint32_t fetch = 0, flush = 0;
+    for (unsigned i = 0; i < kPipeCount; ++i) {
+      if (!(pipes & (1u << i))) continue;
+      fetch |= 1u << kPipes[i].activeBit;
+      flush |= 1u << kPipes[i].flushBit;
+    }
+    const uint64_t ctl = kMdp + kCtlBase;
+    return state == State::ready && !((hw.rd(ctl + kCtlFetchActive) | hw.rd(ctl + kCtlPipeActive)) & fetch) &&
+           !(hw.rd(ctl + kCtlFlush) & flush);
   }
 
   using CursorResult = PianoDpuCursorResult;
@@ -1521,7 +1542,8 @@ class Flipper {
       return r.result = ok ? R::shown : R::readback;
     }
     if (!cursorDisplayOn || quarantined() || needsNativeCopy()) return refuseCursor(R::paused);
-    if (directBusy() || (cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe))) return refuseCursor(R::direct);
+    if (cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe)) return r.result = R::direct;
+    if (directBusy()) return refuseCursor(R::direct);
     if (current.scale.scaled() || scalerStaged) return refuseCursor(R::scaled);
     if (state != State::ready || !smmuOn) return refuseCursor(R::off);
     if (cursorShown.visible() && !overlay::cursorStageReads(hw, path.flushPa() - kCtlFlush, true))
@@ -1671,9 +1693,15 @@ class Flipper {
       ++stage;
     }
     // The plan the pipes and mixers must hold: the staged video's (its source-split geometry), or the BGRA base.
-    const auto base = yuvBase.on && yuvBase.plan.baseStage == stage ? yuvBase.plan
-                                                                    : overlay::makePlan({true, stage}, 0, nullptr, current.scale);
-    if (!overlay::matchesSingleBase(base, unsigned(path.ctl), read, allowedPending)) return {};
+    auto base = yuvBase.on && yuvBase.plan.baseStage == stage ? yuvBase.plan
+                                                               : overlay::makePlan({true, stage}, 0, nullptr, current.scale);
+    if (!overlay::matchesSingleBase(base, unsigned(path.ctl), read, allowedPending)) {
+      // The surveyed desktop can use the opaque blend words already
+      // qualified for DMA4. Still reject a staged source in any idle slot.
+      if (yuvBase.on || current.scale.scaled() || stage != cursorBase.baseStage ||
+          !overlay::matchesSingleBase(cursorBase, unsigned(path.ctl), read, allowedPending, 0, nullptr, true)) return {};
+      base = cursorBase;
+    }
     for (unsigned i = 0; i < 2; ++i) {
       const auto &p = path.pipe[i];
       const uint64_t b = kMdp + kPipes[i].base;
@@ -1865,6 +1893,7 @@ class Flipper {
     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
     if (needsNativeCopy()) return r.result = kPianoDpuFlipPaused;
     if (!cfg.directScanout) return r.result = kPianoDpuFlipOff;
+    if (r.surface && cfg.dpHoldsScanout && cfg.dpHoldsScanout()) return r.result = kPianoDpuFlipOff;
     if (!clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
     if (!r.surface) return retireDirect(r);
     if (directUncertain) return r.result = kPianoDpuFlipIndeterminate;

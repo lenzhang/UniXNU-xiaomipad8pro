@@ -402,13 +402,15 @@ struct MdpClockHal {
 mdpclock::Step kernelStepMdpClock(uint64_t mdpHz)
 {
   MdpClockHal hal{gIo};
-  const mdpclock::Step s = mdpclock::step(hal, mdpHz);
+  const uint64_t target = dp::dpPanelMdpTarget(mdpHz);
+  const mdpclock::Step s = mdpclock::step(hal, target);
   if (s.ok) {
+    dp::dpPanelMdpApplied(mdpHz);
     if (s.writes)
       note("mode: MDP clock %llu MHz through PLL0: %u stores, lock %u us, locked read back (L %u ALPHA %u)",
-           (unsigned long long)(mdpHz / 1000000), s.writes, s.lockUs, s.to.l, s.to.alpha);
+           (unsigned long long)(target / 1000000), s.writes, s.lockUs, s.to.l, s.to.alpha);
   } else {
-    note("mode: MDP clock step to %llu MHz failed: %s", (unsigned long long)(mdpHz / 1000000), s.why);
+    note("mode: MDP clock step to %llu MHz failed: %s", (unsigned long long)(target / 1000000), s.why);
   }
   return s;
 }
@@ -845,11 +847,6 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
     return kIOReturnOffline;
   }
   if (gA.directScanout && flipDirectBusy()) {
-    IOLockUnlock(flipLock);
-    return nativeModes ? kIOReturnNotReady : kIOReturnBusy;
-  }
-  // The panel transaction can restore the 532 MHz OPP. Let the DP owner retire first if its fetch requires 575 MHz.
-  if (dp::dpHoldsHighMdp()) {
     IOLockUnlock(flipLock);
     return nativeModes ? kIOReturnNotReady : kIOReturnBusy;
   }
@@ -2158,8 +2155,8 @@ bool pianodpu::voteVideoBandwidth(uint32_t hz, uint32_t videoKBps)
   return ok;
 }
 
-// G4 (2026-12-02): the panel route is fixed (the mode path off or the inherited 120 Hz profile), so startDpScanout may
-// allocate the DP arena beside the live panel; see SliceArgs::fixedPanel in DpuSliceArgs.h.
+// The DP arena needs the inherited route at startup. Native mode switches
+// coordinate the shared clock and bandwidth after the panel is running.
 bool dpuSlicesFixedPanel() { return gA.fixedPanel(); }
 
 

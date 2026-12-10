@@ -47,10 +47,8 @@ struct SliceArgs {
   bool modesEnabled() const { return modeHz && !refresh && refreshDb; }
   bool wanted() const { return refresh || modesEnabled() || pcc || panel || nightShift; }
   bool allowsIdleBits(unsigned bits) const { return !presentationRefresh || !(bits & ~idle::kBitDark); }
-  // G4 (2026-12-02): the panel route is fixed, so the DP arena may lease beside it: either the mode path is off, or the inherited
-  // 120 Hz profile (piano-dpu-modes=120 — a read-only DSI timing shadow, never a reprogram; panel sleep never moves the panel route).
-  // A rate reprogram (refresh/dyn-refresh, a 60/144 mode) moves the panel's clocks and translations and still refuses DP
-  // (DpuDpScanout.h's contract).
+  // The DP arena starts on the inherited panel route. The built-in native
+  // mode selector can change rates later under the shared flip lock.
   bool fixedPanel() const { return !refresh && !dynamicRefresh && (modeHz == 0 || modeHz == modes::kInheritedModeHz); }
 };
 
