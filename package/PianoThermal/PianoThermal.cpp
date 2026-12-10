@@ -817,7 +817,7 @@ char gBoardLine[480], gTransitionLine[192];
 int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  char buf[2740 + sizeof gBoardLine + sizeof gTransitionLine + 8];
+  char buf[2804 + sizeof gBoardLine + sizeof gTransitionLine + 8];
   if (!req->oldptr) return SYSCTL_OUT(req, nullptr, sizeof buf);
   const uint64_t now = nowNs();
   int at = snprintf(buf, sizeof buf, "perf=%u profile=%u above_refused=%u/%u tick_ms=%u skin_mC=%d skin_valid=%u skin_inputs=%#x "
@@ -887,13 +887,13 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   at = catf(buf, sizeof buf, at, " | scmi_sleep=%u scmi_set_spin_us=%llu scmi_set_sleeps=%llu",
             unsigned(gArgs.scmiSleep), (unsigned long long)__atomic_load_n(&gScmiSetSpinUs, __ATOMIC_RELAXED),
             (unsigned long long)__atomic_load_n(&gScmiSetSleeps, __ATOMIC_RELAXED));
+  const auto bus = cpuBus::status();
+  at = catf(buf, sizeof buf, at, " | cpu_bcm=%u ready=%u want_kBps=%u applied_kBps=%u changes=%u failures=%u park_failures=%u error=%d",
+            unsigned(cpuIccEnabled()), bus.ready, bus.requestedKBps, bus.appliedKBps, bus.changes, bus.failures, bus.parkFailures, bus.error);
   at = catf(buf, sizeof buf, at, " | cool_recovery=%u skin_safety_mhz=%u/%u",
             __atomic_load_n(&gCoolRecovery, __ATOMIC_RELAXED),
             __atomic_load_n(&gSkinSafetyKhz[0], __ATOMIC_RELAXED) / 1000,
             __atomic_load_n(&gSkinSafetyKhz[1], __ATOMIC_RELAXED) / 1000);
-  const auto bus = cpuBus::status();
-  at = catf(buf, sizeof buf, at, " | cpu_bcm=%u ready=%u want_kBps=%u applied_kBps=%u changes=%u failures=%u park_failures=%u error=%d",
-            unsigned(cpuIccEnabled()), bus.ready, bus.requestedKBps, bus.appliedKBps, bus.changes, bus.failures, bus.parkFailures, bus.error);
   if (gThermalLogLock) {
     IOLockLock(gThermalLogLock);
     if (gBoardLine[0]) at = catf(buf, sizeof buf, at, " | %s", gBoardLine);
