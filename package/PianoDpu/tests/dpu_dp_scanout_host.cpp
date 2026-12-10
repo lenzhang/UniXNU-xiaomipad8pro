@@ -83,6 +83,11 @@ static void modesAndReservations()
   CHECK(plan(uhd, panel, limit, p) == Result::budget);
   limit.inheritedMdpHz = 575000000;
   CHECK(plan(uhd, panel, limit, p) == Result::ok && p.vote.minimumMdpHz == 575000000);
+  limit.inheritedMdpHz = 532000000;
+  CHECK(plan(uhd, panel, limit, p) == Result::budget);
+  limit.canRaiseMdp = true;
+  CHECK(plan(uhd, panel, limit, p) == Result::ok && p.vote.minimumMdpHz == 575000000);
+  limit.canRaiseMdp = false;
   limit.inheritedMdpHz = 336999999;
   CHECK(plan(qhd, panel, limit, p) == Result::budget);
   limit = budget;
@@ -98,6 +103,14 @@ static void modesAndReservations()
   auto bad = uhd;
   bad.link.lanes = 2;
   CHECK(plan(bad, panel, budget, p) == Result::mode);
+  auto anonymous = hd;
+  anonymous.sink.manufacturer = 0;
+  CHECK(plan(anonymous, panel, budget, p) == Result::ok);
+  const auto mm0 = modes::mergeDpMm0({200, 300}, {50, 250}, 180);
+  CHECK(mm0.average == 250 && mm0.peak == 300);
+  const auto changedPanel = modes::mergeDpMm0({150, 100}, {50, 250}, 180);
+  CHECK(changedPanel.average == 230 && changedPanel.peak == 250);
+  CHECK(!modes::mergeDpMm0({Sm8750RpmhBcmVoteMask, 300}, {1, 250}, 180).average);
   bad = hd;
   bad.link.lanes = 2;
   CHECK(plan(bad, panel, budget, p) == Result::ok);
@@ -116,9 +129,6 @@ static void modesAndReservations()
   CHECK(plan(bad, panel, budget, p) == Result::mode);
   bad = hd;
   bad.mode.vertical = {};
-  CHECK(plan(bad, panel, budget, p) == Result::mode);
-  bad = hd;
-  bad.sink.manufacturer = 0;
   CHECK(plan(bad, panel, budget, p) == Result::mode);
 
   for (auto mask : {1u, 8u}) {
@@ -226,7 +236,7 @@ struct Board {
   {
     return {this,
       [](void *p, uint64_t g) { return g == at(p).epoch; },
-      [](void *p, Occupancy &, Budget &b) {
+      [](void *p, const Connection &, Occupancy &, Budget &b) {
         auto &board = at(p);
         if (board.loseDuringInspect) ++board.epoch;
         b = budget;
@@ -347,8 +357,7 @@ void restoredWords(const Board &b, unsigned count)
   }
 }
 
-// The cursor plane's pipe (DMA4) is reserved by configuration: a one-pipe mode takes DMA5 beside it, a two-pipe (4K) mode needs
-// both and is refused with nothing written. Without the reservation the lease takes the first free pipe and reports what it holds.
+// A single-pipe plan coexists with the cursor on DMA4. A wide plan requires the cursor to return that pipe first.
 void reservedPipe()
 {
   constexpr uint32_t cursorPipe = 1u << kPipes[overlay::kCursorPipe].activeBit;
@@ -374,13 +383,21 @@ void reservedPipe()
   stagedWords(wide, 1, hd.mode.horizontal.active, hd.mode.vertical.active, 9);
   CHECK(wide.engine.disconnect(2) == Result::ok && !wide.engine.heldPipes());
   restoredWords(wide, 1);
+  wide.reserveFetch = 0;
+  wide.epoch = 3;
+  wide.connect(uhd);
+  CHECK(wide.engine.heldPipes() & (1u << overlay::kCursorPipe));
+  CHECK(wide.engine.disconnect(3) == Result::ok && !wide.engine.heldPipes());
 
-  // A held pipe is published only while the lease routes it: not in the acquired or retired states.
+  // The cursor cannot acquire DMA4 during a failed drain or a failed resource restore after unbinding.
   Board publishing;
   publishing.connect();
   publishing.refuseRetire = true;
   CHECK(publishing.engine.disconnect(1) == Result::held && publishing.engine.heldPipes() == (1u << 8));
   publishing.refuseRetire = false;
+  publishing.refuseRelease = true;
+  CHECK(publishing.engine.disconnect(1) == Result::held && publishing.engine.heldPipes() == (1u << 8));
+  publishing.refuseRelease = false;
   CHECK(publishing.engine.disconnect(1) == Result::ok && publishing.engine.heldPipes() == 0);
 }
 

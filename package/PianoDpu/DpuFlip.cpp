@@ -1017,6 +1017,11 @@ bool flipClearCursor()
   return gFlipper.clearCursor();  // caller holds the flip transaction lock
 }
 
+bool flipYieldCursor()
+{
+  return !gPanelPaused && !gFlipper.directBusy() && !gFlipper.quarantined() && gFlipper.clearCursor();
+}
+
 bool flipPanelBegin(bool requireShadow)
 {
   IOLock *lock = flipTransactionLock();

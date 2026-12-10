@@ -81,6 +81,7 @@
 #include "DpuBandwidth.h"
 #include "DpuModeSwitch.h"
 #include "DpuFlipKernel.h"
+#include "DpuDpKernel.h"
 #include <PianoPowerContract.h>   // piano-dark-idle bit 0 (pianopower::DarkIdle) and the scan-out the GPU's DDR vote follows
 #include <PianoGpuDisplayActivity.h>
 
@@ -211,6 +212,8 @@ bool voteDisplayBandwidth(const Mode &mode, uint32_t videoKBps = 0)
     note("mode: MM0 missing or invalid in cmd-db (%d, unit %u, width %u)", rc, unit, unsigned(width));
     return false;
   }
+  const Sm8750RpmhCmd cmd{addr, Sm8750BcmCommand(1, 1, vote.average, vote.peak)};
+  if (dp::dpOwnsDisplayResources()) return dp::dpUpdatePanelVote(cmd.addr, cmd.data);
 
   IOMemoryMap *drv = mapVoteRange(0x16520000, 0x10000);
   if (!drv) {
@@ -221,7 +224,6 @@ bool voteDisplayBandwidth(const Mode &mode, uint32_t videoKBps = 0)
       reinterpret_cast<void *>(uintptr_t(drv->getVirtualAddress())), read,
       [](void *base, uint32_t offset, uint32_t value) { wr32(uintptr_t(base) + offset, value); },
       [](void *, unsigned us) { if (us >= 1000) IOSleep(us / 1000); else IODelay(us); }};
-  const Sm8750RpmhCmd cmd{addr, Sm8750BcmCommand(1, 1, vote.average, vote.peak)};
   Sm8750RpmhResult result;
   rc = Sm8750RpmhWriteActive(&rpmh, &cmd, 1, 1, &result);
   drv->release();
@@ -836,6 +838,11 @@ IOReturn doModeSwitch(unsigned hz, unsigned previousHz, bool preparePair, bool n
     return kIOReturnOffline;
   }
   if (gA.directScanout && flipDirectBusy()) {
+    IOLockUnlock(flipLock);
+    return nativeModes ? kIOReturnNotReady : kIOReturnBusy;
+  }
+  // The panel transaction can restore the 532 MHz OPP. Let the DP owner retire first if its fetch requires 575 MHz.
+  if (dp::dpHoldsHighMdp()) {
     IOLockUnlock(flipLock);
     return nativeModes ? kIOReturnNotReady : kIOReturnBusy;
   }
@@ -2116,6 +2123,8 @@ void worker(void *, wait_result_t)
 
 // ------------------------------------------------------------------------------------------------------------- the interface
 void dpuSlicesReadArgs() { readSliceArgs(); }
+
+bool dp::dpMmcxAtNomL1() { return readMmcxAtNomL1(); }
 
 // The flip engine's MM0 vote while a fullscreen video is staged (piano-dpu-yuv, DpuFlip.h Config::videoVote): the base vote of the mode
 // the slices are running plus the video's fetch; 0 kB/s is the base vote alone. Caller holds the flip lock. The mode is gHz (the slices'

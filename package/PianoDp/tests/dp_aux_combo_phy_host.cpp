@@ -1474,7 +1474,7 @@ struct StreamFixture {
     return {
       this,
       [](void *p, uint64_t gen) { return get(p).session.current(gen); },
-      [](void *p, Occupancy &, Budget &b) {
+      [](void *p, const Connection &, Occupancy &, Budget &b) {
         b = {4257792000, 4257792000, 575000000, 7000000000, 4500000000, 575000000};
         b.reservedFetch = get(p).reservedFetch;
         return true;

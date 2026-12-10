@@ -7,6 +7,8 @@
 #include "DpuBandwidth.h"
 #include "DpuClockRead.h"
 #include "DpuDpKernel.h"
+#include "DpuFlipKernel.h"
+#include "DpuMdpClock.h"
 #include "PianoDpuFlipClient.h"
 
 namespace pianodpu::dp {
@@ -25,6 +27,9 @@ Scanout gScanout;
 OSObject *gOwner;
 bool gPanelReady;
 Stream gStream;
+// DP request lock -> flip lock. The cursor takes only the flip lock and reads this mask atomically.
+uint32_t gHeldPipes;
+constexpr uint32_t kCursorPipeMask = 1u << overlay::kCursorPipe;
 
 IOMemoryMap *mapRange(uint64_t base, uint32_t bytes)
 {
@@ -50,7 +55,8 @@ uint32_t rpmhRead(void *base, uint32_t off) { return rd32(uintptr_t(base) + off)
 void rpmhWrite(void *base, uint32_t off, uint32_t value) { wr32(uintptr_t(base) + off, value); }
 
 struct Bandwidth {
-  uint32_t addr = 0, unit = 0, saved = 0, target = 0;
+  uint32_t addr = 0, unit = 0, saved = 0, target = 0, attempted = 0;
+  uint32_t added = 0, peak = 0, floor = 0;
   uint16_t width = 0;
   uintptr_t drv = 0;
   bool pending = false;
@@ -95,19 +101,35 @@ struct Bandwidth {
     return !rc && read(actual) && !((actual ^ value) & 0x3fffffffu);
   }
 
+  uint32_t combinedVote(uint32_t base) const
+  {
+    const modes::Mm0Vote panel = clkread::bcmValid(base) ? modes::Mm0Vote{clkread::bcmX(base), clkread::bcmY(base)} : modes::Mm0Vote{};
+    const auto vote = modes::mergeDpMm0(panel, {added, peak}, floor);
+    return vote.average ? Sm8750BcmCommand(1, 1, vote.average, vote.peak) : 0;
+  }
+
   bool raise(const Vote &vote)
   {
     if (transportFailed || !discover() || !read(saved)) return false;
-    const uint32_t peak = modes::mm0Field(uint32_t(vote.aggregatePeakBps / 1000), unit, width, 1);
-    const uint32_t add = modes::mm0Field(uint32_t(vote.addedAverageBps / 1000), unit, width, 2);
-    const uint32_t floor = modes::mm0Field(modes::scanoutAvgKBps(kModes[1]), unit, width, 2);
-    const uint32_t inherited = clkread::bcmValid(saved) ? clkread::bcmX(saved) : 0;
-    const uint32_t inheritedPeak = clkread::bcmValid(saved) ? clkread::bcmY(saved) : 0;
-    const uint32_t average = (inherited > floor ? inherited : floor) + add;
-    if (!add || !peak || average > Sm8750RpmhBcmVoteMask || peak == Sm8750RpmhBcmVoteMask) return false;
-    target = Sm8750BcmCommand(1, 1, average, peak > inheritedPeak ? peak : inheritedPeak);
+    peak = modes::mm0Field(uint32_t(vote.aggregatePeakBps / 1000), unit, width, 1);
+    added = modes::mm0Field(uint32_t(vote.addedAverageBps / 1000), unit, width, 2);
+    floor = modes::mm0Field(modes::scanoutAvgKBps(kModes[1]), unit, width, 2);
+    target = attempted = combinedVote(saved);
+    if (!target) return false;
     pending = true;
     return set(target);
+  }
+
+  bool panelVote(uint32_t address, uint32_t value)
+  {
+    if (transportFailed || address != addr) return false;
+    const uint32_t combined = combinedVote(value);
+    if (!combined) return false;
+    attempted = combined;
+    if (!set(combined)) return false;
+    target = combined;
+    saved = value;
+    return true;
   }
 
   bool restore()
@@ -116,7 +138,7 @@ struct Bandwidth {
     uint32_t actual;
     if (transportFailed || !read(actual)) return false;
     if ((actual ^ saved) & 0x3fffffffu) {
-      if (((actual ^ target) & 0x3fffffffu) || !set(saved & 0x3fffffffu)) return false;
+      if ((((actual ^ target) & 0x3fffffffu) && ((actual ^ attempted) & 0x3fffffffu)) || !set(saved & 0x3fffffffu)) return false;
     }
     pending = false;
     return true;
@@ -128,7 +150,8 @@ struct Live {
   const Pixels *producer = nullptr;
   uintptr_t mdp = 0, vbif = 0, disp = 0, gcc = 0;
   void *frames[kSlotCount]{};
-  uint32_t stride = 0, width = 0, height = 0, haltMask = 0;
+  uint32_t stride = 0, width = 0, height = 0, haltMask = 0, minimumMdpHz = 0;
+  uint64_t savedMdpHz = 0;
   bool querying = false, queryBusy = false;
   bool dmaPinned = false, streamAttempted = false, haltRequested = false, haltAcknowledged = false;
   Bandwidth bandwidth;
@@ -154,7 +177,12 @@ struct Live {
     return g;
   }
 
-  bool inspect(Budget &budget)
+  auto coreClock() const
+  {
+    return clkread::capture(gate(), [this](uint64_t reg) { return clocks(reg); });
+  }
+
+  bool inspect(const Connection &connection, Budget &budget)
   {
     if (!gcc) {
       const auto base = map(kGcc + (kGccDispAhb & ~4095u), 4096);
@@ -164,16 +192,87 @@ struct Live {
     if (!mdp) mdp = map(kMdp, kMdpBytes);
     if (!vbif) vbif = map(kVbif, 4096);
     if (!mdp || !vbif || !disp || !gcc || dpDmaHealth(true) != kIOReturnSuccess) return false;
-    const auto rate = clkread::capture(gate(), [this](uint64_t reg) { return clocks(reg); }).mdpHz;
+    const auto clock = coreClock();
+    const auto rate = clock.mdpHz;
     if (!rate || rate > 575001000) return false;
-    // The panel's measured fixed 120 Hz boot mode owns the inherited MDP
-    // clock. Allow PLL quantization around the top OPP.
     budget = {uint64_t(modes::scanoutAvgKBps(kModes[1])) * 1000, kSplashPeakKBps * 1000,
               uint32_t(rate > 575000000 ? 575000000 : rate), 18900000000ull, 28500000000ull, 575000000};
-    // The cursor plane holds DMA4 by configuration (its switch, as NativeGopDisplay and the flip path read it): no CTL bit shows it
-    // between two cursor-only swaps, so the lease never chooses that pipe. A two-pipe (4K) mode then needs the plane off.
-    budget.reservedFetch = pianoirq::bootArg(kPianoDpuCursorSwitch, 1) == 1 ? 1u << kPipes[overlay::kCursorPipe].activeBit : 0;
+    budget.canRaiseMdp = rate == mdpclock::kInheritedMdpHz && clkread::source(clock.words.cfg) == 1 &&
+                         clkread::dividerX2(clock.words.cfg) == mdpclock::kDividerX2;
+    const bool wantsCursorPipe = connection.mode.horizontal.active > kMaxMixerWidth ||
+                                 pianoirq::bootArg(kPianoDpuCursorSwitch, 1) != 1;
+    budget.reservedFetch = overlay::kCursorFetch;
+    Plan candidate;
+    if (wantsCursorPipe) {
+      budget.reservedFetch = 0;
+      if (plan(connection, {}, budget, candidate) != Result::ok) return true;
+      auto *lock = flipTransactionLock();
+      if (!lock) return false;
+      IOLockLock(lock);
+      const bool yielded = flipYieldCursor();
+      if (yielded) __atomic_store_n(&gHeldPipes, kCursorPipeMask, __ATOMIC_RELEASE);
+      else budget.reservedFetch = overlay::kCursorFetch;
+      IOLockUnlock(lock);
+    }
     return true;
+  }
+
+  mdpclock::Step stepCore(uint64_t rate)
+  {
+    struct Hal {
+      Live &live;
+      uint32_t rd(uint64_t pa) { return live.clocks(pa); }
+      bool wr(uint64_t pa, uint32_t value)
+      {
+        if (!live.gate().readable || !mdpclock::storeAllowed(pa, value, rd(mdpclock::kMode), rd(mdpclock::kL))) return false;
+        wr32(live.disp + pa - kDispCc, value);
+        dsb();
+        return true;
+      }
+      void delayUs(uint32_t us) { IODelay(us); }
+      uint64_t nowUs()
+      {
+        uint64_t ns;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        return ns / 1000;
+      }
+    } hal{*this};
+    const auto step = mdpclock::step(hal, rate);
+    IOLog("PianoDpu: DP MDP clock %llu MHz: %s\n", (unsigned long long)(rate / 1000000), step.why);
+    return step;
+  }
+
+  bool acquireDisplayResources(const Vote &vote)
+  {
+    auto *lock = flipTransactionLock();
+    if (!lock) return false;
+    IOLockLock(lock);
+    const auto rate = coreClock().mdpHz;
+    bool ok = rate && bandwidth.raise(vote);
+    minimumMdpHz = vote.minimumMdpHz;
+    if (ok && rate < vote.minimumMdpHz) {
+      ok = rate == mdpclock::kInheritedMdpHz && dpMmcxAtNomL1();
+      if (ok) {
+        const auto step = stepCore(vote.minimumMdpHz);
+        if (step.ok || (step.retuneStarted && !step.restored)) savedMdpHz = rate;
+        ok = step.ok;
+      }
+    }
+    IOLockUnlock(lock);
+    return ok;
+  }
+
+  bool releaseDisplayResources()
+  {
+    auto *lock = flipTransactionLock();
+    if (!lock) return false;
+    IOLockLock(lock);
+    const bool clockRestored = !savedMdpHz || (gate().readable && stepCore(savedMdpHz).ok);
+    if (clockRestored) savedMdpHz = 0;
+    const bool restored = clockRestored && bandwidth.restore();
+    if (restored) minimumMdpHz = 0;
+    IOLockUnlock(lock);
+    return restored;
   }
 
   bool acquire(const Plan &plan)
@@ -186,7 +285,7 @@ struct Live {
       haltMask |= 1u << (kFirstDpXin + kPipes[plan.path.pipe[i]].id - 4);
     if (!vbifReady()) return false;
     const auto halt = rd32(vbif + kVbifHaltRequest), status = rd32(vbif + kVbifHaltStatus);
-    if ((halt | status) & haltMask || !bandwidth.raise(plan.vote)) return false;
+    if ((halt | status) & haltMask || !acquireDisplayResources(plan.vote)) return false;
     streamAttempted = true;
     if (!source.configure(source.context, plan.vote.dpPixelHz, plan.stream)) return false;
     dmaPinned = true;
@@ -260,7 +359,7 @@ struct Live {
     for (auto &p : frames) p = nullptr;
     if (streamAttempted && !source.unconfigure(source.context)) return false;
     streamAttempted = false;
-    if (!bandwidth.restore()) return false;
+    if (!releaseDisplayResources()) return false;
     if (haltRequested) {
       if (!vbifReady()) return false;
       const auto reg = vbif + kVbifHaltRequest;
@@ -278,10 +377,6 @@ struct Live {
 
 Live gLive;
 
-// The SSPPs the DP scanout routes (kPipes indices, one bit each): published under the DP lock after every request, read without
-// that lock by the cursor plane's request path (which holds the flip transaction lock and must never wait for the DP lock).
-uint32_t gHeldPipes = 0;
-
 const Backend kBackend{
   &gLive,
   [](void *p, uint64_t gen) {
@@ -291,7 +386,7 @@ const Backend kBackend{
     s.queryBusy = health == kIOReturnBusy;
     return health == kIOReturnSuccess;
   },
-  [](void *p, Occupancy &, Budget &budget) { return static_cast<Live *>(p)->inspect(budget); },
+  [](void *p, const Connection &c, Occupancy &, Budget &budget) { return static_cast<Live *>(p)->inspect(c, budget); },
   [](void *p, uint32_t reg, uint32_t &value) {
     auto &s = *static_cast<Live *>(p);
     if (reg >= kMdpBytes || (reg & 3) || !s.gate().readable) return false;
@@ -413,5 +508,9 @@ bool dpScanoutHoldsPipe(unsigned pipe)
 {
   return (__atomic_load_n(&gHeldPipes, __ATOMIC_ACQUIRE) >> pipe) & 1u;
 }
+
+bool dpOwnsDisplayResources() { return gLive.bandwidth.pending; }
+bool dpHoldsHighMdp() { return dpOwnsDisplayResources() && gLive.minimumMdpHz > mdpclock::kInheritedMdpHz; }
+bool dpUpdatePanelVote(uint32_t address, uint32_t value) { return gLive.bandwidth.panelVote(address, value); }
 
 }  // namespace pianodpu::dp

@@ -21,8 +21,13 @@ struct Source {
 
 bool startDpScanout(bool fixedPanel);
 void dpPanelReady();
-// True while the DP scanout routes that kPipes index (a staged or online lease): that pipe is not the cursor plane's.
+// Checked by the cursor while holding the flip transaction lock. DP reserves the pipe before staging and through retirement.
 bool dpScanoutHoldsPipe(unsigned pipe);
+// Hold the flip transaction lock for the shared MDP clock and MM0 vote.
+bool dpOwnsDisplayResources();
+bool dpHoldsHighMdp();
+bool dpUpdatePanelVote(uint32_t address, uint32_t value);
+bool dpMmcxAtNomL1();
 IOReturn dpDmaHealth(bool wait);
 bool mapDpDma(unsigned slot, uint32_t bytes, void *&pixels);
 bool retireDpDma(bool fetchRetired);

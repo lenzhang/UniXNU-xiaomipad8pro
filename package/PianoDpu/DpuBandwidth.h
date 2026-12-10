@@ -57,6 +57,15 @@ struct Mm0Vote {
   uint32_t average = 0, peak = 0;
 };
 
+constexpr Mm0Vote mergeDpMm0(Mm0Vote panel, Mm0Vote external, uint32_t panelFloor)
+{
+  const uint32_t panelAverage = panel.average > panelFloor ? panel.average : panelFloor;
+  const uint32_t peak = panel.peak > external.peak ? panel.peak : external.peak;
+  if (!external.average || !peak || peak >= Sm8750RpmhBcmVoteMask ||
+      uint64_t(panelAverage) + external.average > Sm8750RpmhBcmVoteMask) return {};
+  return {panelAverage + external.average, peak};
+}
+
 // videoKBps: the video fetch on top of the base scanout, in the average and the peak (the video replaces the BGRA fetch while it is
 // staged, but the vote keeps the base and adds: the safe side for an unverified QSEED prefill). 0: the base vote, word for word.
 constexpr Mm0Vote mm0Vote(const Mode &mode, uint32_t unit, uint16_t auxWidth, uint32_t videoKBps = 0)

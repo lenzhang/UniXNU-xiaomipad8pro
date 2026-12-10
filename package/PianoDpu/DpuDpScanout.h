@@ -33,11 +33,12 @@ struct Occupancy {
 struct Budget {
   // Current non-DP requirements, including the protected panel floor.
   uint64_t reservedAverageBps = 0, reservedPeakBps = 0;
-  uint32_t inheritedMdpHz = 0; // actual core rate, pinned for the lease
+  uint32_t inheritedMdpHz = 0; // actual core rate before acquisition
   uint64_t maxAverageBps = 0, maxPeakBps = 0;
   uint32_t maxMdpHz = 0;
   // SSPPs another owner holds by configuration, not by a CTL bit (the CTL_FETCH_PIPE_ACTIVE numbering): never chosen for a pipe.
   uint32_t reservedFetch = 0;
+  bool canRaiseMdp = false; // provider can raise the core to maxMdpHz and restore it at retirement
 };
 
 struct Vote {
@@ -81,15 +82,15 @@ struct Backend {
   bool (*current)(void *, uint64_t) = nullptr;
   // Supply the protected resource reservations and the concurrent vote ceiling.
   // Also attest that MDSS MMIO can be safely read for the subsequent snapshot.
-  bool (*inspect)(void *, Occupancy &, Budget &) = nullptr;
+  bool (*inspect)(void *, const Connection &, Occupancy &, Budget &) = nullptr;
   bool (*read)(void *, uint32_t, uint32_t &) = nullptr; // MDP-relative; false on unavailable read
   bool (*write)(void *, uint32_t, uint32_t) = nullptr; // false if the store was skipped
   void (*barrier)(void *) = nullptr;
   void (*delayUs)(void *, unsigned) = nullptr;
 
   // Reserve the path, including the sibling LM/PP and shared MERGE_3D. The
-  // shared vote owner adds the bandwidth contribution. Preserve the inherited
-  // MDP rate and the panel's clocks and votes through release. Pin the established
+  // shared vote owner adds the bandwidth contribution and may raise the MDP core.
+  // Preserve the panel clocks and restore the core rate and vote on release. Pin the established
   // SMMU context and map the dedicated slots without changing the panel's
   // translations. Establish PIXEL0 at dpPixelHz, configure P0 from stream and
   // keep mainlink trained. Release must also handle a partial acquire.
@@ -113,10 +114,10 @@ struct Backend {
 class Scanout {
  public:
   bool ownsLease() const { return state != State::free; }
-  // The SSPPs a staged or online lease routes (one bit per kPipes index): what the cursor plane's request path must not take.
+  // The SSPPs held by the lease (one bit per kPipes index), including during retirement.
   uint32_t heldPipes() const
   {
-    if (state != State::staged && state != State::online) return 0;
+    if (!ownsLease()) return 0;
     uint32_t mask = 0;
     for (unsigned i = 0; i < active.path.count; ++i) mask |= 1u << active.path.pipe[i];
     return mask;

@@ -128,7 +128,7 @@ bool makeVote(const Connection &c, const Budget &b, Plan &p)
   if (b.reservedAverageBps < uint64_t(modes::scanoutAvgKBps(kModes[1])) * 1000 ||
       b.reservedPeakBps < kSplashPeakKBps * 1000 ||
       b.reservedAverageBps > ceiling || v.addedAverageBps > ceiling - b.reservedAverageBps ||
-      v.aggregatePeakBps > b.maxPeakBps || !v.minimumMdpHz || v.minimumMdpHz > b.inheritedMdpHz ||
+      v.aggregatePeakBps > b.maxPeakBps || !v.minimumMdpHz || v.minimumMdpHz > (b.canRaiseMdp ? b.maxMdpHz : b.inheritedMdpHz) ||
       b.inheritedMdpHz > b.maxMdpHz || b.inheritedMdpHz > kMaxMdpHz)
     return false;
   v.aggregateAverageBps = b.reservedAverageBps + v.addedAverageBps;
@@ -153,7 +153,7 @@ uint32_t fetchMask(const Pipeline &path)
 Result plan(const Connection &c, const Occupancy &busy, const Budget &budget, Plan &out)
 {
   out = {};
-  if (!c.sink.manufacturer || !makeTiming(c, out)) return Result::mode;
+  if (!makeTiming(c, out)) return Result::mode;
   // A pipe reserved to another owner (the cursor plane's) is as taken as one a CTL routes.
   Occupancy taken = busy;
   taken.fetch |= budget.reservedFetch;
@@ -484,7 +484,7 @@ Result Scanout::connect(uint64_t generation, const Connection &c, const Backend 
     io = {};
     return Result::stale;
   }
-  const Result observed = io.inspect(io.context, busy, budget) ? inspect(busy) : Result::backend;
+  const Result observed = io.inspect(io.context, c, busy, budget) ? inspect(busy) : Result::backend;
   if (observed != Result::ok) {
     io = {};
     return observed;

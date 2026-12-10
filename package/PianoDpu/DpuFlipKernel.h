@@ -41,6 +41,7 @@ void flipInvalidateCleanEpochs();   // caller holds flipTransactionLock()
 void flipSetFramePeriodUs(uint32_t us);   // caller holds flipTransactionLock(); 0 = 120 Hz (the latch timeout as configured)
 bool flipDirectBusy();             // caller holds flipTransactionLock()
 bool flipClearCursor();            // caller holds flipTransactionLock()
+bool flipYieldCursor();             // clear and verify the primary fetch path before lending DMA4 to DP
 bool flipPresentationQuarantined();
 void flipQuarantinePresentation();  // caller holds flipTransactionLock()
 uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the interrupt handler
