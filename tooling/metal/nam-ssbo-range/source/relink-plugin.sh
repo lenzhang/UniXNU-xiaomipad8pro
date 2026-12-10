@@ -22,7 +22,7 @@ apply_patch_file() {
 }
 
 FRONTEND_ID=$(python3 -B "$S/tooling/kernel/build-kernel.py" --hash-tree "$U")
-FRONTEND_PIN=093292f487d18870fec7fea4c7052db35a585973d70c9dc1dcc53d1848e07a3a
+FRONTEND_PIN=829c1c85a2f80bc16c2e80dd6943d4384c40760fce90c082b008bb7d22f783c7
 [ "$FRONTEND_ID" = "$FRONTEND_PIN" ] || { echo "FRONTEND_DIR digest mismatch" >&2; exit 1; }
 BRIDGE_ID=$(sha "$BRIDGE")
 echo "bridge $BRIDGE_ID"
