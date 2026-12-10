@@ -175,15 +175,16 @@ static int32_t std_fopen_env(PfServe *c, const PfCall *k, uint32_t *fd) {
         return PF_EUNSUPPORTED;
     }
     if (k->in[3].p[0] == '/') return open_file(c, (const char *)k->in[3].p, fd);
-    /* env's value (our library path) + "/" + name; one candidate, no list */
+    /* env's value (our library path) + "/" + name; one candidate, no list. The candidate lives in the session
+     * (c->path), not the frame: fopen_with_env runs under the serve thread's deep open chain. */
     const char *list = c->fs.getenv ? c->fs.getenv(c->fs.ctx, (const char *)k->in[1].p) : 0;
     if (!list) return PF_EFAILED;
-    char path[PF_SERVE_PATH_MAX];
+    char *const path = c->path;
     uint32_t n = 0;
-    for (; list[n] && n + 1 < sizeof path; ++n) path[n] = list[n];
+    for (; list[n] && n + 1 < PF_SERVE_PATH_MAX; ++n) path[n] = list[n];
     if (n && path[n - 1] != '/') path[n++] = '/';
     const uint32_t rest = k->in[3].n;                       /* name's bytes, NUL included */
-    if (n + rest > sizeof path) return PF_EFAILED;
+    if (n + rest > PF_SERVE_PATH_MAX) return PF_EFAILED;
     memcpy(path + n, k->in[3].p, rest);
     return open_file(c, path, fd);
 }

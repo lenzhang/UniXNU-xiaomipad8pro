@@ -284,7 +284,10 @@ static void wire(void)
     CHECK_S(pf_wire_build(payload, sizeof payload, dsp, args, 1, pf_sc(6, 1, 1)), -1);
     CHECK_S(pf_wire_build(payload, sizeof payload, dsp, args, 1, pf_sc(1, 1, 0) | 0x40), -5);
     CHECK_S(pf_wire_build(payload, sizeof payload, dsp, nullptr, 1, pf_sc(6, 1, 0)), -1);
-    PfWireArg ov[2] = {{0, text, 200, 0, 0}, {0, text, 200, 0, 0}};   // consecutive slots never overlap
+    // consecutive slots never overlap; the check reads the placement, not the bytes, but the source
+    // must cover each length (ASan: text[5] under a 200-byte arg is a stack over-read)
+    uint8_t ovsrc[256] = {3};
+    PfWireArg ov[2] = {{0, ovsrc, 200, 0, 0}, {0, ovsrc, 200, 0, 0}};
     CHECK(pf_wire_build(payload, sizeof payload, dsp, ov, 2, pf_sc(6, 2, 0)) > 512);
     PfWireArg big[1] = {{0, text, 2048, 0, 0}};
     CHECK_S(pf_wire_build(payload, 512, dsp, big, 1, pf_sc(6, 1, 0)), -2);

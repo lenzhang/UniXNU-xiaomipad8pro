@@ -7,10 +7,22 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <sys/errno.h>
+#include <string.h>
 #include "PianoFastrpcUser.h"
 #include "PianoFastrpcPlan.h"
+#include "PianoFastrpcWire.h"
 
 IOLock *pf_uc_lock();
+
+// The invoke's staging: what methodInvoke prepares and pf_uc_invoke marshals. Heap-owned per client
+// (fScratch, allocated by initWithTask, released by free); every method runs under gUserLock, so the
+// arrays are never shared and never sit on the 16 KiB kernel stack (the pad2 fastrpc-probe calculator
+// overflowed the stack through methodInvoke's kern[32] + bounces[32] on top of the IOKit dispatch).
+struct PfUcScratch {
+    PfKernArg kern[32];
+    void *bounces[32];
+    PfWireArg wire[32];
+};
 
 // The method structures (selector order): Invoke, AllocDmaBuf, FreeDmaBuf, Mmap, Munmap, SetOption, GetInfo.
 // Each selector reads its defined structure prefix and allows trailing input metadata.
@@ -58,8 +70,10 @@ IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void
     const PfUcInvokeIn *in = static_cast<const PfUcInvokeIn *>(args->structureInput);
     if (in->n > 32 || args->structureInputSize < headerBytes + in->n * sizeof(PfUcArg)) return kIOReturnBadArgument;
     PfUcInvokeOut out = {0, 0};
-    PfKernArg kern[32] = {};
-    void *bounces[32] = {nullptr};
+    PfUcScratch *const scratch = static_cast<PfUcScratch *>(self->fScratch);
+    memset(scratch, 0, sizeof *scratch);
+    PfKernArg *const kern = scratch->kern;
+    void **const bounces = scratch->bounces;
     int rc = 0;
     uint64_t inlineBytes = 0;
     const uint32_t inputs = (in->sc >> 16) & 0xffu;
@@ -83,7 +97,7 @@ IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void
         bounces[i] = kern[i].bounce;
         if (!output && (rc = ucErr(bounce(self->fTask, arg.ptr, (uint32_t)arg.length, kern[i].bounce, kIODirectionIn)))) break;
     }
-    if (!rc) rc = pf_uc_invoke_result(pf_uc_invoke(in->handle, in->sc, kern, in->n), &out.retval);
+    if (!rc) rc = pf_uc_invoke_result(pf_uc_invoke(in->handle, in->sc, kern, in->n, scratch->wire), &out.retval);
     if (!rc) {
         for (uint32_t i = 0; i < in->n && !rc; ++i) {
             if (kern[i].mapped || !kern[i].output || !kern[i].bounce) continue;
@@ -185,6 +199,8 @@ PianoFastrpcUserClient *PianoFastrpcUserClient::withTask(task_t task) {
 bool PianoFastrpcUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) {
     if (!IOUserClient::initWithTask(owningTask, securityToken, type, properties)) return false;
     fTask = owningTask;
+    fScratch = IOMallocData(sizeof(PfUcScratch));
+    if (!fScratch) return false;
     return true;
 }
 bool PianoFastrpcUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type) {
@@ -202,6 +218,13 @@ IOReturn PianoFastrpcUserClient::clientClose() {
 }
 bool PianoFastrpcUserClient::start(IOService *provider) {return IOUserClient::start(provider);}
 void PianoFastrpcUserClient::stop(IOService *provider) {IOUserClient::stop(provider);}
+void PianoFastrpcUserClient::free() {
+    if (fScratch) {
+        IOFreeData(fScratch, sizeof(PfUcScratch));
+        fScratch = nullptr;
+    }
+    IOUserClient::free();
+}
 
 IOReturn PianoFastrpcUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
                                                 IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) {

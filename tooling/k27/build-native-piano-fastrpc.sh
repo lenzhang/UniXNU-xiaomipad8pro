@@ -16,17 +16,25 @@ C=$D/package/PianoCdsp
 S=$D/package/PianoSensors
 I=$D/package/include
 T=$D/out/native-kexts/PianoFastrpc/host-tests; mkdir -p "$T"
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcPlan.c" -o "$T/Plan.o"
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcWire.c" -o "$T/Wire.o"
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcPool.c" -o "$T/Pool.o"
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/PianoFastrpcFiles.c" -o "$T/Files.o"
+# The frame guard: every function's frame stays under 384 bytes. The pad2 fastrpc-probe calculator overflowed
+# the 16 KiB kernel stack through methodInvoke's kern[32]+bounces[32] and pf_uc_invoke's wire[32] on top of the
+# IOKit dispatch (pc el1_sp0_synchronous_vector_long+0xf0, lr IORecursiveLockLock+0x34, 2026-12-10); the large
+# scratch now lives in heap/session buffers. The guard compiles here (host) and in the kext build below, scoped
+# to this kext's own TUs (--extra-flag-for "PianoFastrpc*"): the shared FatVolume.c (PianoPower) and
+# NativeKextGlue.cpp are linked here but their frames are not this kext's to shrink.
+FRAME='-Wframe-larger-than=384 -Werror'
+"${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcPlan.c" -o "$T/Plan.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcWire.c" -o "$T/Wire.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcPool.c" -o "$T/Pool.o"
+"${CC:-cc}" -std=c11 -Wall -Wextra $FRAME -I "$P" -c "$P/PianoFastrpcFiles.c" -o "$T/Files.o"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$S" "$P/tests/fastrpc_host.cpp" \
   "$T/Plan.o" "$T/Wire.o" "$T/Pool.o" "$T/Files.o" -o "$T/fastrpc_host"
 "$T/fastrpc_host" || { echo "Error: PianoFastrpc host tests failed" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" PianoFastrpc \
   "$P/PianoFastrpc.cpp" "$P/PianoFastrpcUserClient.cpp" "$P/PianoFastrpcPlan.c" "$P/PianoFastrpcWire.c" \
   "$P/PianoFastrpcPool.c" "$P/PianoFastrpcFiles.c" "$W/FatVolume.c" "$D/tooling/k27/NativeKextGlue.cpp" \
-  -I "$P" -I "$W" -I "$C" -I "$S" -I "$I" --obj "${K27_OBJ:-k27-native-obj}"
+  -I "$P" -I "$W" -I "$C" -I "$S" -I "$I" --obj "${K27_OBJ:-k27-native-obj}" \
+  --extra-flag-for "PianoFastrpc*" -Wframe-larger-than=384
 # Compile the shared FAT reader locally. NativeUfs and PianoPower both define its C symbols.
 # Imports are the NativeUfs partition API, PianoPower VFS reads and PianoCdsp GLINK bridge.
 . "$D/tooling/k27/kext-inputs.sh"

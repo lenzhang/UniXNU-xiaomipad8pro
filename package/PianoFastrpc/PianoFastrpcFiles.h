@@ -77,6 +77,8 @@ typedef struct {
     uint32_t out_length;
     uint64_t heap_used;
     char note[PF_SERVE_PATH_MAX];      /* the first missing path, for the status line */
+    char path[PF_SERVE_PATH_MAX];      /* the fopen_with_env candidate; the serve thread's scratch (one serveThread,
+                                        * so no lock: the 16 KiB kernel stack stays clear of the path buffers) */
     /* counters */
     uint32_t calls, opens, missing, reads, refused, unknown;
     uint64_t bytes;

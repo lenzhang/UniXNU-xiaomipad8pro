@@ -7,6 +7,7 @@ Objects go to out/native-kexts/NAME/ (--out). The k27 KC builder (tooling/kc/bui
 classes of kexts of the collection, so it cannot be linked into the kernel).
 """
 import argparse
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,13 @@ parser.add_argument('name')
 parser.add_argument('sources', nargs='+')
 parser.add_argument('-I', dest='includes', action='append', default=[])
 parser.add_argument('-D', dest='defines', action='append', default=[], help='NAME[=VALUE], or U:NAME to undefine')
+parser.add_argument('--extra-flag', dest='extra_flags', action='append', default=[],
+                    help='a compiler flag appended to every source (use --extra-flag=VALUE for values starting with -; '
+                         'e.g. --extra-flag=-Wframe-larger-than=384 for a kext whose frames must stay off the 16 KiB stack)')
+parser.add_argument('--extra-flag-for', nargs=2, action='append', default=[], metavar=('SOURCE_GLOB', 'FLAG'),
+                    help='append FLAG only to sources whose basename matches SOURCE_GLOB (fnmatch): the frame guard '
+                         'stays on the kext\'s own TUs and off the shared sources of other packages it links '
+                         '(e.g. --extra-flag-for "PianoFastrpc*" -Wframe-larger-than=384 with FatVolume.c from PianoPower)')
 parser.add_argument('--out', type=Path, help='output directory (default: out/native-kexts/NAME of this repository)')
 parser.add_argument('--obj', default='k27-native-obj', help='kernel object tree under out/x12377/build/xnu')
 parser.add_argument('--recipe-dir', type=Path, default=os.environ.get('K27_RECIPE_DIR') or None,
@@ -74,6 +82,10 @@ for source in args.sources:
     command += ['-Wall', '-Wextra', '-Werror', '-Wformat', '-Werror=format',
                 '-Wno-unused-parameter', '-Wno-c99-designator', '-Wno-reorder-init-list',
                 '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers']
+    command += args.extra_flags
+    for glob, flag in args.extra_flag_for:
+        if fnmatch.fnmatch(source.name, glob):
+            command.append(flag)
     env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers')
     # The kernel's recipe names its compiler and target (arm64e-apple-ios) but no sysroot: an SDKROOT from the caller's
     # environment (a macOS SDK) would become the sysroot and fail -Wincompatible-sysroot (host checklist run of 2026-11-13).

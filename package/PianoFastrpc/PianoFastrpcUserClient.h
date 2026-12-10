@@ -15,6 +15,7 @@ public:
     IOReturn clientClose() override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void free() override;
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *dispatch,
                             OSObject *target, void *reference) override;
@@ -22,6 +23,10 @@ public:
 private:
     task_t fTask;
     bool fClosed = false;
+    // The invoke's staging (kern/bounces/wire arrays), heap-owned per client: initWithTask allocates it,
+    // free() releases it, and every method runs under gUserLock, so one scratch serves them all. The arrays
+    // stay off the 16 KiB kernel stack (the pad2 fastrpc-probe calculator overflowed it through methodInvoke).
+    void *fScratch = nullptr;
     static const IOExternalMethodDispatch sMethods[7];
     static IOReturn methodInvoke(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);
     static IOReturn methodAlloc(PianoFastrpcUserClient *self, void *ref, IOExternalMethodArguments *args);

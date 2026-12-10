@@ -69,11 +69,16 @@ constexpr unsigned kMaxArgs = 32;
 
 PfKnobs gKnobs = pf_knobs_default();
 char gLibDir[96] = "/usr/lib/npu-dsp";
+// The VFS candidate path (gLibDir/base), serve thread only: the bring-up's shell open and fsOpen behind the
+// file service never run concurrently (one serveThread). Heap-frames stay off the deep open chain's stack.
+char gLibPath[192];
 uint32_t gFrame;                 // 0 mainline (ctx8 + a tid offset), 1 ctx4, 2 no tid offset
 
+// The line buffer stays under the frame guard (384): the longest message is the bring-up line with a
+// 95-byte libdir, near 190 bytes. say() sits on the invoke chain (the trace) and the serve chain alike.
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void say(const char *fmt, ...) {
-    char line[384];
+    char line[256];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
@@ -283,11 +288,10 @@ int fileOpen(const char *base, const char *fatpath, DspFile &file) {
             }
         }
     }
-    char path[192];
-    const int n = snprintf(path, sizeof path, "%s/%s", gLibDir, base);
-    if (n < 0 || (size_t)n >= sizeof path) return ENAMETOOLONG;
+    const int n = snprintf(gLibPath, sizeof gLibPath, "%s/%s", gLibDir, base);
+    if (n < 0 || (size_t)n >= sizeof gLibPath) return ENAMETOOLONG;
     file.source = gLibDir;
-    return piano_fw_open(path, &file.fw, &file.size);
+    return piano_fw_open(gLibPath, &file.fw, &file.size);
 }
 
 int fileRead(DspFile &f, uint64_t offset, void *to, uint32_t n) {
@@ -576,6 +580,20 @@ const PfFs gFs = {nullptr, fsOpen, fsRead, fsClose, fsGetenv, fsPrint, fsMemmap}
 
 // ---- the serve thread ----
 PfServe gServe;
+PfCall gServeCall;                // the pulled call's layout; one serveThread owns it (gThreadRunning gates it)
+// bringListener's wire scratch: the registration runs once, on the serve thread (runSession), never
+// concurrent and never nested, so one static block serves it and the frame stays under the 384 guard
+// (the arrays alone measured 464 bytes of frame).
+struct PfBringScratch {
+    uint8_t a0[8];
+    uint8_t o0[8];
+    uint8_t o1[PF_SERVE_ERROR_BYTES];
+    uint8_t c0[8];
+    uint8_t co0[4];
+    PfWireArg args[4];
+    PfWireArg cargs[3];
+};
+PfBringScratch gBring;
 uint8_t *gShadow;                 // normal memory for the calls (the sensors' rule)
 uint64_t gServeOff, gServeBytes, gShellOff, gShellBytes;
 bool gChannelQueued;
@@ -610,8 +628,7 @@ int serveOne() {
     gServe.rctx = rctx;
     if (length > PF_SERVE_IN_CAPACITY) length = PF_SERVE_IN_CAPACITY;
     pf_dma_read(gShadow, arena + PF_SERVE_IN_BLOB, length);
-    PfCall call;
-    gServe.result = pf_serve_call(&gServe, handle, sc, length, gShadow, &call);
+    gServe.result = pf_serve_call(&gServe, handle, sc, length, gShadow, &gServeCall);
     if (gServe.out_length) {
         const uint8_t *out = gShadow + PF_SERVE_IN_CAPACITY;
         pf_dma_write(arena + PF_SERVE_OUT_BLOB, out, gServe.out_length);
@@ -622,25 +639,26 @@ int serveOne() {
 // The listener registration (remotectl open "adsp_default_listener", register, close, init2), the sensors' order.
 int bringListener() {
     static const char name[] = "adsp_default_listener";
-    uint8_t a0[8], a1[sizeof name];
-    uint8_t o0[8] = {0}, o1[PF_SERVE_ERROR_BYTES] = {0};
-    pf_put32(a0, sizeof name);
-    pf_put32(a0 + 4, PF_SERVE_ERROR_BYTES);
-    memcpy(a1, name, sizeof name);
-    PfWireArg args[4] = {
-        {0, a0, 8, 0, 0}, {0, a1, sizeof name, 0, 0}, {0, o0, sizeof o0, 0, 1}, {0, o1, sizeof o1, 0, 1},
-    };
-    int rc = serveInvoke(PF_LOCAL_REMOTECTL, pf_sc(0, 2, 2), args, 4);   // method 0 = open
+    memset(gBring.o0, 0, sizeof gBring.o0);
+    memset(gBring.o1, 0, sizeof gBring.o1);
+    pf_put32(gBring.a0, sizeof name);
+    pf_put32(gBring.a0 + 4, PF_SERVE_ERROR_BYTES);
+    gBring.args[0] = (PfWireArg){0, gBring.a0, 8, 0, 0};
+    gBring.args[1] = (PfWireArg){0, name, sizeof name, 0, 0};
+    gBring.args[2] = (PfWireArg){0, gBring.o0, sizeof gBring.o0, 0, 1};
+    gBring.args[3] = (PfWireArg){0, gBring.o1, sizeof gBring.o1, 0, 1};
+    int rc = serveInvoke(PF_LOCAL_REMOTECTL, pf_sc(0, 2, 2), gBring.args, 4);   // method 0 = open
     if (rc) return rc;
-    const uint32_t handle = pf_get32(o0), dlerr = pf_get32(o0 + 4);
+    const uint32_t handle = pf_get32(gBring.o0), dlerr = pf_get32(gBring.o0 + 4);
     if (!handle || dlerr) {say("remotectl open: handle %u dlerr %u", handle, dlerr); return -5;}
     rc = serveInvoke(handle, pf_sc(0, 0, 0), nullptr, 0);                // register
-    uint8_t c0[8];
-    uint8_t co0[4] = {0};
-    PfWireArg cargs[3] = {{0, c0, 8, 0, 0}, {0, co0, 4, 0, 1}, {0, o1, 0, 0, 1}};
-    pf_put32(c0, handle);
-    pf_put32(c0 + 4, 0);
-    serveInvoke(PF_LOCAL_REMOTECTL, pf_sc(1, 1, 2), cargs, 3);           // close (a failure changes nothing)
+    pf_put32(gBring.c0, handle);
+    pf_put32(gBring.c0 + 4, 0);
+    memset(gBring.co0, 0, sizeof gBring.co0);
+    gBring.cargs[0] = (PfWireArg){0, gBring.c0, 8, 0, 0};
+    gBring.cargs[1] = (PfWireArg){0, gBring.co0, 4, 0, 1};
+    gBring.cargs[2] = (PfWireArg){0, gBring.o1, 0, 0, 1};
+    serveInvoke(PF_LOCAL_REMOTECTL, pf_sc(1, 1, 2), gBring.cargs, 3);           // close (a failure changes nothing)
     if (rc) return rc;
     // Registration uses a dynamic handle. INIT2 and NEXT2 use the static listener.
     return serveInvoke(PF_LISTENER_HANDLE, pf_sc(3, 0, 0), nullptr, 0);
@@ -661,15 +679,15 @@ int initCreate(PfSession *s, uint64_t file_off, uint64_t file_len) {
     uint8_t inbuf[24];
     const int rc = pf_init_create_plan(&in, &sc, pages_addr, pages_size, inbuf, &rmid);
     if (rc) return -rc;
-    uint8_t name[PF_INIT_NAME_MAX];
     const uint32_t namelen = (uint32_t)strlen(in.name) + 1;
-    memcpy(name, in.name, namelen);
     uint8_t pages[16];
     pf_put64(pages, pages_addr[0]);
     pf_put64(pages + 8, pages_size[0]);
+    // The name wire arg points at the literal itself (pf_wire_build only reads it); the copy's frame
+    // bytes stay off the bring-up chain's stack.
     PfWireArg args[4] = {
         {0, inbuf, 24, 0, 0},
-        {0, name, namelen, 0, 0},
+        {0, in.name, namelen, 0, 0},
         {poolDsp(file_off), 0, file_len, 1, 0},
         {0, pages, 16, 0, 0},
     };
@@ -896,11 +914,10 @@ extern "C" void pf_start(void) {
 }
 
 // ---- the user client's kernel side (PianoFastrpcUser.h) ----
-extern "C" int pf_uc_invoke(uint32_t handle, uint32_t sc, PfKernArg *args, uint32_t n) {
+extern "C" int pf_uc_invoke(uint32_t handle, uint32_t sc, PfKernArg *args, uint32_t n, PfWireArg *wire) {
     if (handle == PF_INIT_HANDLE) return EPERM;   // the mainline's rule: a user app cannot send kernel RPCs
     if (n > kMaxArgs) return EINVAL;
     if (!gSessions[0].used || !__atomic_load_n(&gUp, __ATOMIC_ACQUIRE)) return EPIPE;
-    PfWireArg wire[kMaxArgs];
     for (uint32_t i = 0; i < n; ++i) {
         if (args[i].mapped) wire[i] = (PfWireArg){args[i].dsp, nullptr, args[i].length, 1, args[i].output};
         else wire[i] = (PfWireArg){0, args[i].bounce, args[i].length, 0, args[i].output};
@@ -1032,15 +1049,21 @@ extern "C" int pf_uc_set_option(uint32_t request_id, uint32_t value) {
 extern "C" int pf_uc_get_info(uint32_t attribute_id, uint32_t *capability) {
     if (attribute_id >= 256) return EOVERFLOW;
     if (!gSessions[0].used || !__atomic_load_n(&gUp, __ATOMIC_ACQUIRE)) return EPIPE;
-    uint32_t attrs[257] = {0};
+    // The attribute array is heap, not frame: GET_DSP_INFO runs on the caller's thread under gUserLock, and
+    // 1028 bytes of stack there sat on top of the IOKit dispatch (the pad2 overflow's path).
+    uint32_t *const attrs = static_cast<uint32_t *>(IOMallocData(sizeof(uint32_t) * 257));
+    if (!attrs) return ENOMEM;
+    memset(attrs, 0, sizeof(uint32_t) * 257);
     uint8_t lenreq[4];
     PfWireArg args[2];
     const uint32_t sc = pf_getinfo_build(lenreq, args, attrs, 257);
     IOLockLock(gSessions[0].lock);
     const int rc = invoke(&gSessions[0], PF_DSP_UTILITIES_HANDLE, sc, args, 2);
     IOLockUnlock(gSessions[0].lock);
+    const uint32_t value = attrs[1 + attribute_id];
+    IOFreeData(attrs, sizeof(uint32_t) * 257);
     if (rc) return rc == ETIMEDOUT ? ETIMEDOUT : EIO;
-    *capability = attrs[1 + attribute_id];
+    *capability = value;
     return 0;
 }
 
@@ -1058,9 +1081,13 @@ extern "C" void pf_status_text(char *out, size_t capacity) {
 }
 int sysctlFastrpcState(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     return pianoobserve::readOnly(req, [](pianoobserve::Text &t) {
-        char line[600];
-        pf_status_text(line, sizeof line);
+        // The status line is heap: the handler runs on the reader's thread, and a 600-byte frame there
+        // would sit under whatever stack the reader brought with it.
+        char *const line = static_cast<char *>(IOMallocData(600));
+        if (!line) {t.add("piano-fastrpc: no memory\n"); return;}
+        pf_status_text(line, 600);
         t.add("%s", line);
+        IOFreeData(line, 600);
     });
 }
 

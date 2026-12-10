@@ -8,6 +8,7 @@
 #define PIANO_FASTRPC_USER_H
 #include <stddef.h>
 #include <stdint.h>
+#include "PianoFastrpcWire.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -22,8 +23,10 @@ typedef struct {
 } PfKernArg;
 
 /* INVOKE on the kernel's unsigned PD (the mainline refuses handle 1 for userland with EPERM, and so does this).
- * The args' bounce buffers are owned by the caller; inline outputs are written back into them before the return. */
-int pf_uc_invoke(uint32_t handle, uint32_t sc, PfKernArg *args, uint32_t n);
+ * The args' bounce buffers are owned by the caller; inline outputs are written back into them before the return.
+ * wire is the caller's staging array (kMaxArgs PfWireArg, heap-owned by the user client under gUserLock): the
+ * marshalling never builds it on the stack, the way the 16 KiB kernel stack demanded after pad2's overflow. */
+int pf_uc_invoke(uint32_t handle, uint32_t sc, PfKernArg *args, uint32_t n, PfWireArg *wire);
 
 /* The invoke return's ABI across the user client (the NPU lane's S4): pf_uc_invoke answers 0, a small positive
  * transport errno, or the DSP's raw retval (a negative AEE code or a DSP-shaped 0x8000xxxx). The DSP's own AEE
