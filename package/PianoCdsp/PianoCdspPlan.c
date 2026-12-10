@@ -124,30 +124,6 @@ int piano_cdsp_op_words(const PianoCdspOp *op, uint32_t *fid, uint32_t *arginfo,
     }
 }
 
-#define BCM_TCS_CMD_COMMIT (1u << 30)
-#define BCM_TCS_CMD_VALID (1u << 29)
-#define BCM_TCS_CMD_VOTE_MASK 0x3fffu
-
-static uint64_t bcm_div(uint64_t num, uint64_t base)
-{
-    if (num && num < base) return 1;
-    return num / base;
-}
-
-uint32_t piano_cdsp_bcm_word(uint64_t bw_kbps, const QcomRpmhResource *bcm)
-{
-    if (!bcm || bcm->level_count < 2) return 0;
-    const uint64_t unit = bcm->levels[0], width = bcm->levels[1];
-    if (!unit) return 0;
-    /* icc-rpmh's bcm_aggregate for one node (qnm_nsp, 2 channels of 32) and tcs_cmd_gen's clamps. */
-    const uint64_t agg = bcm_div(bw_kbps * width, (uint64_t)PIANO_CDSP_BCM_CHANNELS * PIANO_CDSP_BCM_BUSWIDTH);
-    const uint64_t vote = bcm_div(agg * PIANO_CDSP_BCM_VOTE_SCALE, unit);
-    const uint64_t x = vote > BCM_TCS_CMD_VOTE_MASK ? BCM_TCS_CMD_VOTE_MASK : vote;
-    const uint64_t y = x; /* avg = peak (the boot vote sets both to the same) */
-    const int valid = x || y;
-    return BCM_TCS_CMD_COMMIT | (valid ? BCM_TCS_CMD_VALID : 0) | (uint32_t)(x << 14) | (uint32_t)y;
-}
-
 void piano_cdsp_glink_wire(const volatile uint32_t *desc, volatile uint8_t *txf, uint32_t txf_bytes, QcomGlinkFifo *tx,
                            QcomGlinkFifo *rx)
 {

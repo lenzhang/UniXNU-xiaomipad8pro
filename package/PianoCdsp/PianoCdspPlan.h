@@ -16,15 +16,12 @@
 //     the remote pid's partition (drivers/rpmsg/qcom_glink_smem.c);
 //   - proxy power domains cx, mxc, nsp: Linux votes each to INT_MAX until the DSP's handover (qcom_pas_pds_enable), i.e.
 //     the highest cmd-db level, exactly the ADSP's lcx/lmx proxy votes;
-//   - interconnect nsp_noc MASTER_CDSP_PROC -> SLAVE_EBI1 through the BCM "CO0" (sm8750.c bcm_co0; the node qnm_nsp has
-//     2 channels of 32-bit width, vote_scale 1). Linux itself casts no CDSP ICC vote (the driver's boot_bus_vote is the
-//     SM8750 SoCCP's, 1200 kBps); we take that value as data and keep the vote for the whole DSP session - a new kind of
-//     vote for us, so it is computed by pure functions and pinned by the host tests.
+//   - interconnect nsp_noc MASTER_CDSP_PROC -> SLAVE_EBI1 through the BCM "CO0": its BIT(0) enable mask stays
+//     voted for the session. The CDSP PAS descriptor has no Linux boot bandwidth vote.
 #ifndef PIANO_CDSP_PLAN_H
 #define PIANO_CDSP_PLAN_H
 #include <stddef.h>
 #include <stdint.h>
-#include "QcomRpmh.h"
 #include "QcomGlink.h"
 #ifdef __cplusplus
 extern "C" {
@@ -56,12 +53,10 @@ extern "C" {
 /* master-kernel (our item 94) bits */
 #define PIANO_CDSP_MASTER_STOP (1u << 0)
 
-/* The BCM of the nsp_noc path and the numbers the vote is computed from (sm8750.c: bcm_co0, qnm_nsp). */
+/* sm8750.c bcm_co0 uses enable_mask BIT(0) in the Y field. */
 #define PIANO_CDSP_BCM_NAME "CO0"
-#define PIANO_CDSP_BCM_KBPS 1200u        /* the Linux boot vote's bandwidth (SOCCP_BOOT_KBPS), avg = peak */
-#define PIANO_CDSP_BCM_CHANNELS 2u
-#define PIANO_CDSP_BCM_BUSWIDTH 32u
-#define PIANO_CDSP_BCM_VOTE_SCALE 1u
+#define PIANO_CDSP_CO0_ON  0x60000001u  /* commit, valid, X = 0, Y = BIT(0) */
+#define PIANO_CDSP_CO0_OFF 0x40000000u  /* commit, both fields zero, valid clear */
 
 /* The steps of a bring-up (the numbers the sysctl and the log use; piano-cdsp-stop=N ends before step N). */
 enum {
@@ -132,13 +127,6 @@ int piano_cdsp_shutdown_ops(int dsp, int dtb, PianoCdspOp out[2]);
  * INIT SM8750_SCM_PAS_INIT_IMAGE ARGS(2, Val, Rw), MEMSETUP SM8750_SCM_PAS_MEM_SETUP ARGS(3),
  * AUTH SM8750_SCM_PAS_AUTH_AND_RESET ARGS(1), SHUTDOWN the PIL service's cmd 6, ARGS(1)). */
 int piano_cdsp_op_words(const PianoCdspOp *op, uint32_t *fid, uint32_t *arginfo, uint64_t args[4]);
-
-/* The nsp_noc BCM's TCS command data word for bw_kbps (avg = peak) through a BCM resource whose cmd-db aux data gave
- * unit (levels[0]) and width (levels[1]), exactly icc-rpmh's arithmetic: agg = bw * width / (channels * buswidth)
- * (at least 1 when there is a vote), vote = agg * vote_scale / unit (at least 1), each clamped to 14 bits, and the
- * word = commit (bit 30) | valid (bit 29) | vote_x [27:14] | vote_y [13:0] (a zero-both vote is not valid). 0 when
- * the BCM resource has no aux words. */
-uint32_t piano_cdsp_bcm_word(uint64_t bw_kbps, const QcomRpmhResource *bcm);
 
 /* The GLINK descriptor's four words to the two FIFOs (the native transport's layout: our tail/head, then the
  * remote's; our FIFO's bytes are txf). */

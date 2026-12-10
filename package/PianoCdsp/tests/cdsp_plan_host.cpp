@@ -6,6 +6,7 @@
 // version handshake against a model DSP, and the stop handshake's SMP2P bits. PianoCdspPlan.c plus the shared protocol
 // code it drives in the kernel (QcomRpmh.c, QcomGlink.c, QcomSmp2p.c from package/PianoPower).
 #include "../PianoCdspPlan.h"
+#include "QcomRpmh.h"
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
 #include <PianoMmVotes.h>
@@ -156,9 +157,7 @@ static QcomRpmhResource rail(uint32_t address, const uint16_t *levels, unsigned 
 static void votes(void)
 {
     const uint16_t mxcLevels[] = {0, 192, 448}, nspLevels[] = {0, 512};
-    QcomRpmhResource mxc = rail(0x18210, mxcLevels, 3), nsp = rail(0x18320, nspLevels, 2);
-    const uint16_t bcmAux[] = {100, 32};
-    QcomRpmhResource bcm = rail(0x20e00, bcmAux, 2);
+    QcomRpmhResource mxc = rail(0x300a0, mxcLevels, 3), nsp = rail(0x30100, nspLevels, 2);
     uint32_t mxcIndex = 99, nspIndex = 99;
     CHECK(!qcom_rpmh_level_index(&mxc, UINT32_MAX, &mxcIndex));
     CHECK(!qcom_rpmh_level_index(&nsp, UINT32_MAX, &nspIndex));
@@ -213,45 +212,11 @@ static void votes(void)
     CHECK_EQ(bus.writes, 4);
     CHECK_EQ(owner, 0);
 
-    // CDSP retains CO0 at handover. Its stop needs a real zero-bandwidth command.
-    const QcomRscLayout layout = qcom_rsc_layout(3u << 16);
-    const uint32_t on = piano_cdsp_bcm_word(PIANO_CDSP_BCM_KBPS, &bcm);
-    const uint32_t stopped = piano_cdsp_bcm_word(0, &bcm);
-    CHECK_EQ(on, 0x60018006u);
-    CHECK_EQ(stopped, 1u << 30);
-    const uint32_t levels[] = {on, stopped};
-    for (uint32_t level : levels) {
-        QcomRpmhWrite writes[16];
-        const unsigned count = qcom_rpmh_active_request(&layout, 0, &bcm.address, &level, 1, writes, 16);
-        bool address = false, data = false;
-        for (unsigned i = 0; i < count; ++i) {
-            if (writes[i].offset == layout.cmd_addr && writes[i].value == bcm.address) address = true;
-            if (writes[i].offset == layout.cmd_data && writes[i].value == level) data = true;
-        }
-        CHECK(count > 0);
-        CHECK(address);
-        CHECK(data);
-    }
+    // CO0 is an enable-mask BCM just like MM1. Only the command-address lookup
+    // depends on cmd-db, so these words do not depend on the aux values.
+    CHECK_EQ(PIANO_CDSP_CO0_ON, 0x60000001u);
+    CHECK_EQ(PIANO_CDSP_CO0_OFF, 0x40000000u);
 
-    // The BCM word's arithmetic edges (icc-rpmh's qcom_bw_div and tcs_cmd_gen's clamps).
-    CHECK_EQ(piano_cdsp_bcm_word(1200, &bcm), 0x60018006u);
-    const uint16_t aux64[2] = {100, 64};
-    QcomRpmhResource wide = rail(0x20e00, aux64, 2);
-    CHECK_EQ(piano_cdsp_bcm_word(1200, &wide), (1u << 30) | (1u << 29) | (12u << 14) | 12u);  // agg = 1200, vote = 12
-    const uint16_t aux_unit1[2] = {1, 32};
-    QcomRpmhResource fine = rail(0x20e00, aux_unit1, 2);
-    // vote 600000 clamps to the 14-bit mask on both axes.
-    CHECK_EQ(piano_cdsp_bcm_word(1200000, &fine), (1u << 30) | (1u << 29) | (0x3fffu << 14) | 0x3fffu);
-    // A tiny vote still counts (qcom_bw_div's "at least 1").
-    CHECK_EQ(piano_cdsp_bcm_word(1, &bcm), (1u << 30) | (1u << 29) | (1u << 14) | 1u);
-    // No aux words or a zero unit: no word can be computed (the kernel refuses the command).
-    const uint16_t noaux[1] = {100};
-    QcomRpmhResource empty = rail(0x20e00, noaux, 1);
-    CHECK(!piano_cdsp_bcm_word(1200, &empty));
-    const uint16_t zero_unit[2] = {0, 32};
-    QcomRpmhResource zeroed = rail(0x20e00, zero_unit, 2);
-    CHECK(!piano_cdsp_bcm_word(1200, &zeroed));
-    CHECK(!piano_cdsp_bcm_word(1200, nullptr));
 }
 
 // The GLINK edge: the descriptor wiring, then the version handshake against a model DSP (QcomGlink.c drives it, as the

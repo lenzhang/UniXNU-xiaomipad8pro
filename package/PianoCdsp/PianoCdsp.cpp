@@ -16,9 +16,8 @@
 // remote pid 5, crash reason SMEM item 601 (global), IPCC mailbox@406000 client 6 (IPCC_CLIENT_CDSP) with signal 0
 // GLINK and 2 SMP2P, AOP client 0 signal 0, AOSS message RAM 0xc300000 + 0x400 with the load_state "cdsp", apps RSC
 // drv-2 at 0x16520000 (tcs-offset 0xd00), cmd-db 0x81c60000 + 0x20000; proxy power domains cx/mxc/nsp (each the
-// highest cmd-db level until handover, like the ADSP's lcx/lmx) and the nsp_noc ICC path MASTER_CDSP_PROC ->
-// SLAVE_EBI1 through the BCM "CO0" (Linux casts no CDSP ICC vote; its boot_bus_vote value 1200 kBps is taken as data
-// and kept for the whole session).
+// highest cmd-db levels for MXC and NSP until handover; PianoA830 owns CX). The nsp_noc ICC path
+// MASTER_CDSP_PROC -> SLAVE_EBI1 uses the CO0 BCM's enable mask for the whole session.
 //
 // The bring-up order is the ADSP's: firmware, our SMP2P item, the IPCC doorbells, the AOSS load_state, the votes, the
 // DTB image (PAS 0x25) and then the DSP image (PAS 18), "ready" on SMP2P, then the GLINK edge; at handover the proxy
@@ -276,8 +275,8 @@ bool readCmdDb(uint8_t *copy) {
     unmap(db);
     return true;
 }
-QcomRpmhResource gMxc, gNsp, gBcm;
-uint32_t gMxcIdx, gNspIdx;
+QcomRpmhResource gMxc, gNsp;
+uint32_t gMxcIdx, gNspIdx, gCo0Address;
 bool gMxcHeld, gNspHeld, gBcmHeld;
 
 // PianoA830 owns the DRV-2 transport, including IRQ setup before trigger and
@@ -335,10 +334,9 @@ int voteNsp(bool on) {
 }
 
 int voteBcm(bool on) {
-    const uint32_t word = piano_cdsp_bcm_word(on ? PIANO_CDSP_BCM_KBPS : 0, &gBcm);
-    if (!word || !gBcm.address) return -EINVAL;
+    const uint32_t word = on ? PIANO_CDSP_CO0_ON : PIANO_CDSP_CO0_OFF;
     if (on) gBcmHeld = true;
-    const int rc = vote(gBcm.address, word, "CO0 bandwidth");
+    const int rc = vote(gCo0Address, word, "CO0 enable mask");
     if (!rc) gBcmHeld = on;
     return rc;
 }
@@ -420,39 +418,26 @@ int openImage(Image &image, const char *path) {
 }
 int prepareMetadata(Image &image, uint64_t *phys) {
     const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
-    image.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, bytes,
-                                                                 0xfffffffffffff000ull);
+    image.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone | kIOMapWriteCombineCache,
+        bytes, 0xfffffffffffff000ull);
     if (!image.meta || image.meta->prepare() != kIOReturnSuccess) return -12;
     image.metaPrepared = true;
     uint8_t *va = static_cast<uint8_t *>(image.meta->getBytesNoCopy());
+    IOByteCount contiguous = 0;
+    *phys = image.meta->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
+    if (!va || !*phys || (*phys & 0xfff) || contiguous < bytes) return -EFAULT;
     if (qcom_mdt_metadata(&image.mdt, fileRead, image.file, va, bytes)) return -5;
     cleanToPoc(va, bytes);
-    *phys = image.meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
     say("metadata: %llu bytes at %#llx (%s image, cleaned)", (unsigned long long)bytes, (unsigned long long)*phys,
         image.mdt.relocatable ? "a relocatable" : "a fixed");
-    return *phys && !(*phys & 0xfff) ? 0 : -14;
+    return 0;
 }
 IOOptionBits carveoutCache() {
     return gKnobs.map == 1 ? kIOMapPostedWrite : gKnobs.map == 2 ? kIOMapInhibitCache : kIOMapWriteCombineCache;
 }
 const char *carveoutCacheName() {
     return gKnobs.map == 1 ? "Device-nGnRE" : gKnobs.map == 2 ? "Device-nGnRnE" : "write-combined (Normal non-cacheable)";
-}
-// One aligned 8-byte read and write-back, announced: a hang names its access and the moment.
-bool probeCarveout(const char *when, uint64_t base) {
-    Window page = {};
-    if (!mapWindow(page, base, 0x1000, carveoutCache())) {say("probe (%s): %#llx does not map", when, (unsigned long long)base); return false;}
-    volatile uint64_t *word = reinterpret_cast<volatile uint64_t *>(page.va);
-    say("probe (%s): 8-byte read at %#llx (%s): begin", when, (unsigned long long)base, carveoutCacheName());
-    IOSleep(20);
-    const uint64_t value = *word;
-    say("probe (%s): read %#llx; writing it back: begin", when, (unsigned long long)value);
-    IOSleep(20);
-    *word = value;
-    __asm__ volatile("dsb sy" ::: "memory");
-    say("probe (%s): written, reads back %#llx", when, (unsigned long long)*word);
-    unmap(page);
-    return true;
 }
 // Stores of 8 aligned bytes (bytes at the ends), no memcpy/bzero: the copy works on every mapping type and uses no DC ZVA.
 void copyOut(volatile uint8_t *to, const uint8_t *from, uint64_t n) {
@@ -506,56 +491,66 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 
 // One image: metadata, init_image, mem_setup (relocatable), segments, auth_and_reset - the PAS sequence the plan
 // computes and the host tests pin, held across by the kernel-wide secure-call lock.
-int startImageHeld(Image &image, const PianoCdspImage &plan, int firstStep) {
-    char what[64];
-    const uint64_t span = image.mdt.relocatable ? qcom_mdt_span(&image.mdt) : plan.size;
-    if (!span || span > plan.size) return -EINVAL;
-    for (unsigned i = 0; i < image.mdt.count; ++i) {
-        uint64_t offset;
-        if (image.mdt.segment[i].load && qcom_mdt_place(&image.mdt, i, plan.base, span, &offset)) return -EINVAL;
-    }
-    uint64_t phys = 0;
-    int rc;
-    const bool loadFirst = gKnobs.loadFirst == 1;
-    if (!begin(firstStep, plan.name)) return 1;
-    if ((rc = prepareMetadata(image, &phys))) return rc;
-    probeCarveout("before init_image", plan.base);
-    stage(firstStep);
-    if (loadFirst) {
-        if (!begin(firstStep + 3, plan.name)) return 1;
-        if ((rc = loadSegments(image, plan.base, plan.size))) return rc;
-        stage(firstStep + 3);
-    }
-    if (!begin(firstStep + 1, plan.name)) return 1;
-    snprintf(what, sizeof what, "PAS init_image (%s, PAS %u)", plan.name, plan.pas);
-    if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasInitImage(&gScm, plan.pas, phys, r);})) return -1;
-    image.pasInitialized = true;
-    stage(firstStep + 1);
-    if (image.mdt.relocatable) {
-        if (!begin(firstStep + 2, plan.name)) return 1;
-        snprintf(what, sizeof what, "PAS mem_setup (%s, %#llx + %#llx)", plan.name, (unsigned long long)plan.base, (unsigned long long)span);
-        if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasMemSetup(&gScm, plan.pas, plan.base, span, r);})) return -2;
-        stage(firstStep + 2);
-    } else {
-        say("step %d (%s): not needed, a fixed image", firstStep + 2, piano_cdsp_stage_name(firstStep + 2));
-    }
-    if (!loadFirst) {
-        if (!begin(firstStep + 3, plan.name)) return 1;
-        probeCarveout("after mem_setup", plan.base);
-        if ((rc = loadSegments(image, plan.base, plan.size))) return rc;
-        stage(firstStep + 3);
-    }
-    if (!begin(firstStep + 4, plan.name)) return 1;
-    snprintf(what, sizeof what, "PAS auth_and_reset (%s, PAS %u)", plan.name, plan.pas);
-    if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasAuthAndReset(&gScm, plan.pas, r);})) return -3;
-    stage(firstStep + 4);
-    return 0;
+template <typename F> bool imageStep(int step, const PianoCdspImage &plan, F run) {
+    if (!begin(step, plan.name)) return false;
+    const int rc = run();
+    if (rc) {fail(step, rc); return false;}
+    stage(step);
+    return true;
 }
-int startImage(Image &image, const PianoCdspImage &plan, int firstStep) {
+
+bool startImageHeld(Image &image, const PianoCdspImage &plan, int firstStep) {
+    const uint64_t span = image.mdt.relocatable ? qcom_mdt_span(&image.mdt) : plan.size;
+    uint64_t phys = 0;
+    if (!imageStep(firstStep, plan, [&] {
+        if (!span || span > plan.size) return -EINVAL;
+        for (unsigned i = 0; i < image.mdt.count; ++i) {
+            uint64_t offset;
+            if (image.mdt.segment[i].load && qcom_mdt_place(&image.mdt, i, plan.base, span, &offset)) return -EINVAL;
+        }
+        return prepareMetadata(image, &phys);
+    })) return false;
+
+    auto segments = [&] {
+        return imageStep(firstStep + 3, plan, [&] {return loadSegments(image, plan.base, plan.size);});
+    };
+    if (gKnobs.loadFirst && !segments()) return false;
+
+    char what[80];
+    if (!imageStep(firstStep + 1, plan, [&] {
+        snprintf(what, sizeof what, "PAS init_image (%s, PAS %u)", plan.name, plan.pas);
+        image.pasInitialized = secure(what, [&](Sm8750SmcResult *r) {
+            return Sm8750ScmPasInitImage(&gScm, plan.pas, phys, r);
+        });
+        return image.pasInitialized ? 0 : -EIO;
+    })) return false;
+
+    if (image.mdt.relocatable) {
+        if (!imageStep(firstStep + 2, plan, [&] {
+            snprintf(what, sizeof what, "PAS mem_setup (%s, PAS %u, %#llx + %#llx)", plan.name, plan.pas,
+                     (unsigned long long)plan.base, (unsigned long long)span);
+            return secure(what, [&](Sm8750SmcResult *r) {
+                return Sm8750ScmPasMemSetup(&gScm, plan.pas, plan.base, span, r);
+            }) ? 0 : -EIO;
+        })) return false;
+    } else {
+        say("step %d (%s): skipped for a fixed image", firstStep + 2, piano_cdsp_stage_name(firstStep + 2));
+    }
+
+    if (!gKnobs.loadFirst && !segments()) return false;
+    return imageStep(firstStep + 4, plan, [&] {
+        snprintf(what, sizeof what, "PAS auth_and_reset (%s, PAS %u)", plan.name, plan.pas);
+        return secure(what, [&](Sm8750SmcResult *r) {
+            return Sm8750ScmPasAuthAndReset(&gScm, plan.pas, r);
+        }) ? 0 : -EIO;
+    });
+}
+
+bool startImage(Image &image, const PianoCdspImage &plan, int firstStep) {
     piano_scm_kernel_take(&gScmShared);
-    const int rc = startImageHeld(image, plan, firstStep);
+    const bool ok = startImageHeld(image, plan, firstStep);
     piano_scm_kernel_give(&gScmShared);
-    return rc;
+    return ok;
 }
 
 // ---- events ----
@@ -787,7 +782,7 @@ bool bringUp() {
     piano_cdsp_images(images);
     if (!begin(PIANO_CDSP_FIRMWARE, "modem_a (else modem_b) image/ through NativeUfs, read only")) return false;
     int rc = openFirmware(gDtbImage, gDspImage, path, sizeof path);
-    if (rc == -88) {release(gDtbImage); release(gDspImage); return false;}  // a stop during the retries
+    if (rc == -88) return false;  // a stop during the retries
     if (rc) {note("fw: ", path); fail(PIANO_CDSP_FIRMWARE, rc); return false;}
     say("firmware: %s (%u KiB, %u segments; DTB image %u segments)", path, (uint32_t)(gDspImage.size >> 10), gDspImage.mdt.count,
         gDtbImage.mdt.count);
@@ -848,12 +843,13 @@ bool bringUp() {
         struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
         uint8_t *const db = copy.bytes;
         if (!db || !readCmdDb(db) || qcom_cmd_db_find(db, kCmdDbSize, "mxc.lvl", &gMxc) ||
-            qcom_cmd_db_find(db, kCmdDbSize, "nsp.lvl", &gNsp) || qcom_cmd_db_find(db, kCmdDbSize, PIANO_CDSP_BCM_NAME, &gBcm) ||
+            qcom_cmd_db_find(db, kCmdDbSize, "nsp.lvl", &gNsp) ||
+            piano_mm_cmd_db(db, kCmdDbSize, PIANO_CDSP_BCM_NAME, PIANO_MM_SLAVE_BCM, &gCo0Address, nullptr, nullptr) ||
             qcom_rpmh_level_index(&gMxc, UINT32_MAX, &gMxcIdx) || qcom_rpmh_level_index(&gNsp, UINT32_MAX, &gNspIdx)) {
             fail(PIANO_CDSP_RAILS, -2); release(gDtbImage); release(gDspImage); return false;
         }
-        say("MXC proxy level %#x through shared votes, NSP proxy index %u, CO0 at %#x (unit %u, width %u)",
-            gMxc.levels[gMxcIdx], gNspIdx, gBcm.address, gBcm.levels[0], gBcm.levels[1]);
+        say("MXC proxy level %#x through shared votes, NSP proxy index %u, CO0 at %#x (enable word %#x)",
+            gMxc.levels[gMxcIdx], gNspIdx, gCo0Address, PIANO_CDSP_CO0_ON);
         if ((rc = setMxcProxy(gMxc.levels[gMxcIdx])) || (rc = voteNsp(true)) || (rc = voteBcm(true))) {
             fail(PIANO_CDSP_RAILS, rc);
             dropProxyVotes();
@@ -866,16 +862,8 @@ bool bringUp() {
             PIANO_CDSP_RAILS, piano_cdsp_stage_name(PIANO_CDSP_RAILS));
     }
 
-    rc = startImage(gDtbImage, images[0], PIANO_CDSP_DTB_META);
-    if (rc) {
-        if (rc < 0) fail(PIANO_CDSP_DTB_META, rc);
-        return false;
-    }
-    rc = startImage(gDspImage, images[1], PIANO_CDSP_DSP_META);
-    if (rc) {
-        if (rc < 0) fail(PIANO_CDSP_DSP_META, rc);
-        return false;
-    }
+    if (!startImage(gDtbImage, images[0], PIANO_CDSP_DTB_META) ||
+        !startImage(gDspImage, images[1], PIANO_CDSP_DSP_META)) return false;
     if (!begin(PIANO_CDSP_READY, "SMP2P slave-kernel ready (bit 1) or fatal (bit 0), at most 5 s")) {release(gDtbImage); release(gDspImage); return false;}
     const uint64_t began = mach_absolute_time();
     const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0;});
@@ -1006,6 +994,7 @@ extern "C" void piano_cdsp_start(void) {
     PE_parse_boot_argn(PIANO_RPMH_IRQ_ONLY_ARG, &gRpmhIrqOnly, sizeof gRpmhIrqOnly);
     if (gKnobs.delay > 600) gKnobs.delay = 600;
     if (gKnobs.map > 2) gKnobs.map = 0;
+    gKnobs.loadFirst = gKnobs.loadFirst == 1;
     say("bring-up: delay %u s, stop before step %u%s, AOSS load_state %s, votes %s, trace %s, carveouts %s, segments %s",
         gKnobs.delay, gKnobs.stop, gKnobs.stop ? "" : " (none)", gKnobs.qmp ? "on" : "off", gKnobs.rpmh ? "on" : "off",
         gKnobs.trace ? "on" : "off", carveoutCacheName(), gKnobs.loadFirst ? "before init_image (load-first)" : "after mem_setup");
@@ -1033,7 +1022,7 @@ extern "C" void piano_cdsp_status_text(char *out, size_t capacity) {
              __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE), gStops,
              __atomic_load_n(&gSlaveBits, __ATOMIC_ACQUIRE), gReadyMs, gRestarts, gGlink.version_agreed,
              gGlink.broken, gGlink.rx_messages, gGlink.tx_messages, gGlink.unknown_opens, gMxcHeld ? 1u : 0u, gNspHeld ? 1u : 0u, gBcmHeld ? 1u : 0u, gMxcIdx,
-             gNspIdx, gBcm.level_count >= 2 ? piano_cdsp_bcm_word(PIANO_CDSP_BCM_KBPS, &gBcm) : 0, gBcm.address, gRpmhIrqOnly,
+             gNspIdx, gCo0Address ? PIANO_CDSP_CO0_ON : 0, gCo0Address, gRpmhIrqOnly,
              (long long)gScmX0, (unsigned long long)gScmX1, crash, (const char *)gText);
 }
 }  // namespace
