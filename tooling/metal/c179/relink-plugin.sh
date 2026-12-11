@@ -6,12 +6,36 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
-case $# in
-  2|4) ;;
-  *) echo "usage: $0 PREPARED-DIR BRIDGE-ARCHIVE [DIRECT-DYLIB TURNIP-ICD]" >&2; exit 2 ;;
-esac
+usage() {
+  echo "usage: $0 PREPARED-DIR BRIDGE-ARCHIVE [DIRECT-DYLIB TURNIP-ICD]" >&2
+  echo "       $0 --no-vulkan-icd PREPARED-DIR DIRECT-DYLIB" >&2
+  exit 2
+}
+PURE=0
+if [ "${1:-}" = --no-vulkan-icd ]; then
+  PURE=1
+  shift
+  [ "$#" = 2 ] || usage
+else
+  [ "$#" = 2 ] || [ "$#" = 4 ] || usage
+fi
 S=$(cd "$1" && pwd)
-BRIDGE=$2
+BRIDGE=()
+DIRECT_INPUT=
+ICD_INPUT=
+if [ "$PURE" = 1 ]; then
+  DIRECT_INPUT=$2
+else
+  BRIDGE=("$2")
+  if [ "$#" = 4 ]; then
+    DIRECT_INPUT=$3
+    ICD_INPUT=$4
+  fi
+fi
+ARCH=${PIANO_BUNDLE_ARCH:-arm64e}
+case "$ARCH" in arm64|arm64e) ;; *) usage ;; esac
+SANITIZE=${PIANO_BUNDLE_SANITIZE:-none}
+case "$SANITIZE" in none|address|address,undefined) ;; *) usage ;; esac
 D=$S/work/piano
 P=$D/tooling/metal/turnip-a830
 U=$S/work/frontend
@@ -19,21 +43,23 @@ O=$S/build
 EXE=$S/NativeAdrenoMetal
 DIRECT=$HERE/direct
 DIRECT_LINK=()
-if [ "$#" = 4 ]; then
+if [ -n "$DIRECT_INPUT" ]; then
   FINAL_BUNDLE=$S/NativeAdrenoMetal.bundle
   [ ! -e "$FINAL_BUNDLE" ] || { echo "output already exists: $FINAL_BUNDLE" >&2; exit 1; }
-  xcrun lipo -verify_arch arm64e "$3"
-  xcrun lipo -verify_arch arm64e "$4"
+  xcrun lipo -verify_arch "$ARCH" "$DIRECT_INPUT"
+  if [ -n "$ICD_INPUT" ]; then xcrun lipo -verify_arch "$ARCH" "$ICD_INPUT"; fi
   BUNDLE_STAGE=$(mktemp -d "$S/.native-bundle.XXXXXXXX")
   trap 'rm -rf "$BUNDLE_STAGE"' EXIT
   BUNDLE=$BUNDLE_STAGE/NativeAdrenoMetal.bundle
   EXE=$BUNDLE/Contents/MacOS/NativeAdrenoMetal
   mkdir -p "$BUNDLE/Contents/MacOS"
   direct_library=$BUNDLE/Contents/MacOS/libpiano_a830_direct.dylib
-  cp "$3" "$direct_library"
+  cp "$DIRECT_INPUT" "$direct_library"
   mkdir -p "$BUNDLE/Contents/Resources"
-  cp "$(dirname "$3")/gpu_bvh.metallib" "$BUNDLE/Contents/Resources/gpu_bvh.metallib"
-  cp "$4" "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib"
+  cp "$(dirname "$DIRECT_INPUT")/gpu_bvh.metallib" "$BUNDLE/Contents/Resources/gpu_bvh.metallib"
+  if [ -n "$ICD_INPUT" ]; then
+    cp "$ICD_INPUT" "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib"
+  fi
   xcrun install_name_tool -id @loader_path/libpiano_a830_direct.dylib "$direct_library"
   codesign --force --sign - --timestamp=none "$direct_library"
   DIRECT_LINK=("$direct_library")
@@ -51,19 +77,33 @@ apply_patch_file() {
 FRONTEND_ID=$(python3 -B "$REPO/tooling/kernel/build-kernel.py" --hash-tree "$U")
 FRONTEND_PIN=0d8f1cb30417b44a502a19029c2e269a1562e92488c859e6ce0fd737194ae519
 [ "$FRONTEND_ID" = "$FRONTEND_PIN" ] || { echo "FRONTEND_DIR digest mismatch" >&2; exit 1; }
-BRIDGE_ID=$(sha "$BRIDGE")
-echo "bridge $BRIDGE_ID"
+if [ "$PURE" = 0 ]; then
+  xcrun lipo -verify_arch "$ARCH" "${BRIDGE[0]}"
+  BRIDGE_ID=$(sha "${BRIDGE[0]}")
+  echo "bridge $BRIDGE_ID"
+fi
 
 export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 mkdir -p "$O/plugin"
 
-CXX=(xcrun clang++ -target arm64e-apple-macos14.0 -isysroot "$SDK" -fobjc-arc -O2 -std=c++17 -Wno-deprecated-declarations -c
+CXX=(xcrun clang++ -target "$ARCH-apple-macos14.0" -isysroot "$SDK" -fobjc-arc -O2 -std=c++17 -Wno-deprecated-declarations -c
      -x objective-c++ -I "$U" -I "$P/frontend" "-ffile-prefix-map=$O/plugin=." "-ffile-prefix-map=$P=." "-ffile-prefix-map=$U=.")
 CXX+=(-fno-objc-msgsend-selector-stubs)
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
   CXX+=(-std=c++20 -I "$DIRECT" -I "$REPO/tooling/metal/direct-a830" -I "$REPO/tooling/metal/turnip-a830/frontend"
-        "-ffile-prefix-map=$HERE=.")
+        -I "$REPO/package/PianoA830/adreno830" -I "$REPO/package/NativeGopDisplay"
+        "-ffile-prefix-map=$HERE=." "-ffile-prefix-map=$REPO=.")
+fi
+if [ "$PURE" = 1 ]; then CXX+=(-DPIANO_NO_VULKAN_ICD=1); fi
+SANITIZER_LINK=()
+if [ "$SANITIZE" != none ]; then
+  CXX+=(-fsanitize="$SANITIZE" -fno-omit-frame-pointer)
+  runtime=$(xcrun clang++ --print-resource-dir)/lib/darwin
+  SANITIZER_LINK=("$runtime/libclang_rt.asan_osx_dynamic.dylib" -rpath "$runtime")
+  if [ "$SANITIZE" = address,undefined ]; then
+    SANITIZER_LINK+=("$runtime/libclang_rt.ubsan_osx_dynamic.dylib")
+  fi
 fi
 
 # plugin.o: repo-owned plugin source + plugin/*.patch in order
@@ -83,6 +123,17 @@ fi
 "${CXX[@]}" "$PLUGIN_SRC" -o "$O/plugin/plugin.o"
 echo "plugin: $P/plugin/NativeAdrenoMetalPlugin.mm + ${#PLUGIN_PATCHES[@]} patch(es)"
 
+EXTRA_OBJECTS=()
+if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
+  "${CXX[@]}" -Wno-protocol -Wno-incomplete-implementation -Wno-objc-protocol-property-synthesis \
+    -Wno-objc-protocol-method-implementation "$DIRECT/DirectMetal.mm" -o "$O/plugin/direct-metal.o"
+  EXTRA_OBJECTS+=("$O/plugin/direct-metal.o")
+  xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 -fno-fast-math -c \
+    "$REPO/tooling/metal/direct-a830/present/DirectScanoutKernels.metal" \
+    -o "$BUNDLE/Contents/Resources/DirectScanoutKernels.air"
+fi
+
+if [ "$PURE" = 0 ]; then
 # frontend.o: piano-frontend-patch.py + frontend/*.patch (0001..0022) in order
 python3 "$P/frontend/piano-frontend-patch.py" "$U/NativeBridgeMetalFrontend.mm" "$O/plugin/frontend.mm.new" 2> "$O/plugin/frontend-patch.log"
 FRONTEND_PATCHES=()
@@ -100,32 +151,31 @@ cmp -s "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm" || cp "$O/plugin/fron
 rm -f "$O/plugin/frontend.mm.new"
 echo "frontend: $U/NativeBridgeMetalFrontend.mm + piano patch + ${#FRONTEND_PATCHES[@]} patch(es)"
 "${CXX[@]}" "$O/plugin/frontend.mm" -o "$O/plugin/frontend.o"
+EXTRA_OBJECTS+=("$O/plugin/frontend.o")
 
 # reporter.o: the abort reporter, always linked when present
 if [ -f "$P/abort_reporter.mm" ]; then
   "${CXX[@]}" "$P/abort_reporter.mm" -o "$O/plugin/reporter.o"
-  EXTRA_OBJECTS=("$O/plugin/reporter.o")
-else
-  EXTRA_OBJECTS=()
+  EXTRA_OBJECTS+=("$O/plugin/reporter.o")
+fi
 fi
 
 # The link, over the new archive, to the FINAL output name (linker-signed identifier clean).
 [ ! -e "$EXE" ] || { echo "output already exists: $EXE" >&2; exit 1; }
-if ! xcrun ld -arch arm64e -platform_version macos 14.0 27.2 -syslibroot "$SDK" -F "$D/package/NativeSoftMetal/frameworks" \
-  -bundle -dead_strip -S -o "$EXE" "$O/plugin/plugin.o" "$O/plugin/frontend.o" ${EXTRA_OBJECTS[@]+"${EXTRA_OBJECTS[@]}"} "$BRIDGE" ${DIRECT_LINK[@]+"${DIRECT_LINK[@]}"} \
+if ! xcrun ld -arch "$ARCH" -platform_version macos 14.0 27.2 -syslibroot "$SDK" -F "$D/package/NativeSoftMetal/frameworks" \
+  -bundle -dead_strip -S -o "$EXE" "$O/plugin/plugin.o" ${EXTRA_OBJECTS[@]+"${EXTRA_OBJECTS[@]}"} \
+  ${BRIDGE[@]+"${BRIDGE[@]}"} ${DIRECT_LINK[@]+"${DIRECT_LINK[@]}"} ${SANITIZER_LINK[@]+"${SANITIZER_LINK[@]}"} \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework IOGPU \
   -lobjc -lc++ -lSystem -liconv > "$O/plugin/link.log" 2>&1; then
   cat "$O/plugin/link.log" >&2
   exit 1
 fi
 grep -v "was built for newer" "$O/plugin/link.log" || true
-echo "$BRIDGE_ID" > "$O/plugin/bridge.src"
+if [ "$PURE" = 0 ]; then echo "$BRIDGE_ID" > "$O/plugin/bridge.src"; fi
 echo "linked $EXE"
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
   cp "$DIRECT/Info.plist" "$BUNDLE/Contents/Info.plist"
-  python3 "$REPO/tooling/metal/check-bundle-paths.py" \
-    "$EXE" "$direct_library" "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib" \
-    --checkout "$REPO" --checkout "$S"
+  python3 "$REPO/tooling/metal/check-bundle-paths.py" "$BUNDLE/Contents/MacOS/"* --checkout "$REPO" --checkout "$S"
   codesign --force --sign - --timestamp=none "$BUNDLE"
   codesign --verify --deep --strict "$BUNDLE"
   mv "$BUNDLE" "$FINAL_BUNDLE"

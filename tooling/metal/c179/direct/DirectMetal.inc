@@ -1,0 +1,513 @@
+/* SPDX-License-Identifier: MIT */
+#import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
+#import <objc/runtime.h>
+
+#include "render/DirectMetalBackend.hpp"
+#include "NativeAdrenoDirectShared.h"
+#include "transport.hpp"
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <tuple>
+
+namespace native = piano::a830;
+namespace render = native::render;
+namespace tex = native::tex;
+
+extern "C" bool piano_air_functions(const void*, size_t, void*,
+                                    void (*)(void*, const void*, size_t, uint32_t));
+
+template<typename T, void (*Destroy)(T*)>
+using RenderHandle = std::unique_ptr<T, decltype(Destroy)>;
+using BufferHandle = std::shared_ptr<piano_render_buffer>;
+using PassHandle = RenderHandle<piano_render_encoder, piano_render_encoder_destroy>;
+using DrawList = RenderHandle<piano_render_commands, piano_render_commands_destroy>;
+
+static void checkedRender(int status)
+{
+    if (status != PIANO_RENDER_OK)
+        throw std::runtime_error(piano_render_last_error());
+}
+
+static NSError* directError(NSString* message, NSString* domain = MTLCommandBufferErrorDomain)
+{
+    return [NSError errorWithDomain:domain code:1 userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+static uint32_t u32(NSUInteger value)
+{
+    if (value > UINT32_MAX)
+        throw std::out_of_range("Metal value exceeds the native 32-bit field");
+    return uint32_t(value);
+}
+
+static uint8_t u8(NSUInteger value)
+{
+    if (value > UINT8_MAX)
+        throw std::out_of_range("Metal value exceeds the native 8-bit field");
+    return uint8_t(value);
+}
+
+template<typename Result, typename Fn>
+static Result makeMetal(NSError** error, NSString* domain, Fn&& fn)
+{
+    try {
+        auto result = fn();
+        if (error)
+            *error = nil;
+        return result;
+    } catch (const std::exception& e) {
+        if (error)
+            *error = directError(@(e.what()), domain);
+        return nil;
+    }
+}
+
+struct DirectFormat {
+    tex::Format texture;
+    uint32_t bytes;
+    std::optional<native::PixelFormat> compute = {};
+};
+
+static DirectFormat directFormat(MTLPixelFormat format)
+{
+    using T = tex::Format;
+    using C = native::PixelFormat;
+    switch (format) {
+    case MTLPixelFormatR8Unorm: return {T::r8_unorm, 1};
+    case MTLPixelFormatR16Uint: return {T::r16_uint, 2, C::r16_uint};
+    case MTLPixelFormatR16Float: return {T::r16_float, 2, C::r16_float};
+    case MTLPixelFormatRG8Unorm: return {T::rg8_unorm, 2};
+    case MTLPixelFormatR32Uint: return {T::r32_uint, 4, C::r32_uint};
+    case MTLPixelFormatR32Sint: return {T::r32_sint, 4, C::r32_sint};
+    case MTLPixelFormatR32Float: return {T::r32_float, 4, C::r32_float};
+    case MTLPixelFormatRG16Float: return {T::rg16_float, 4, C::rg16_float};
+    case MTLPixelFormatRGBA8Unorm: return {T::rgba8_unorm, 4, C::rgba8_unorm};
+    case MTLPixelFormatRGBA8Unorm_sRGB: return {T::rgba8_srgb, 4};
+    case MTLPixelFormatRGBA8Uint: return {T::rgba8_uint, 4, C::rgba8_uint};
+    case MTLPixelFormatBGRA8Unorm: return {T::bgra8_unorm, 4, C::bgra8_unorm};
+    case MTLPixelFormatBGRA8Unorm_sRGB: return {T::bgra8_srgb, 4};
+    case MTLPixelFormatBGR10A2Unorm: return {T::bgr10a2_unorm, 4};
+    case MTLPixelFormatRG32Float: return {T::rg32_float, 8};
+    case MTLPixelFormatRGBA16Float: return {T::rgba16_float, 8, C::rgba16_float};
+    case MTLPixelFormatRGBA32Float: return {T::rgba32_float, 16, C::rgba32_float};
+    case MTLPixelFormatDepth32Float: return {T::depth32_float, 4};
+    default: throw std::invalid_argument("unsupported Direct texture pixel format");
+    }
+}
+
+@interface NAMDirectObject : NSObject
+@property(nonatomic,copy) NSString* label;
+@property(nonatomic,strong) id<MTLDevice> device;
+- (void)unsupported:(SEL)selector;
+@end
+
+static NSMethodSignature* protocolSignature(Protocol* protocol, SEL selector)
+{
+    for (BOOL required : {YES, NO}) {
+        const auto description = protocol_getMethodDescription(protocol, selector, required, YES);
+        if (description.types)
+            return [NSMethodSignature signatureWithObjCTypes:description.types];
+    }
+    unsigned count = 0;
+    auto protocols = protocol_copyProtocolList(protocol, &count);
+    NSMethodSignature* signature = nil;
+    for (unsigned i = 0; i < count && !signature; ++i)
+        signature = protocolSignature(protocols[i], selector);
+    free(protocols);
+    return signature;
+}
+
+@implementation NAMDirectObject
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
+{
+    if (auto* signature = [super methodSignatureForSelector:selector])
+        return signature;
+    for (Class cls = object_getClass(self); cls; cls = class_getSuperclass(cls)) {
+        unsigned count = 0;
+        auto protocols = class_copyProtocolList(cls, &count);
+        NSMethodSignature* signature = nil;
+        for (unsigned i = 0; i < count && !signature; ++i)
+            signature = protocolSignature(protocols[i], selector);
+        free(protocols);
+        if (signature)
+            return signature;
+    }
+    return nil;
+}
+- (void)forwardInvocation:(NSInvocation*)invocation
+{
+    [self unsupported:invocation.selector];
+    std::vector<std::byte> zero(invocation.methodSignature.methodReturnLength);
+    if (!zero.empty())
+        [invocation setReturnValue:zero.data()];
+}
+- (void)unsupported:(SEL)selector
+{
+    fprintf(stderr, "native-metal direct: unsupported %s\n", sel_getName(selector));
+}
+@end
+
+@interface NAMDirectDevice : NAMDirectObject <MTLDevice> {
+@public
+    std::unique_ptr<render::MetalBackend> backend;
+    dispatch_queue_t worker;
+    dispatch_queue_t callbacks;
+    dispatch_queue_t presentation;
+    std::mutex surfaceMutex;
+    std::map<std::tuple<uint32_t, uintptr_t, size_t>, std::weak_ptr<piano_render_buffer>> surfaceImports;
+    bool lost; // Accessed only on worker.
+}
+@property(nonatomic) uint64_t registryID;
+@end
+
+@interface NAMDirectResource : NAMDirectObject
+@property(nonatomic) MTLResourceOptions resourceOptions;
+@end
+@implementation NAMDirectResource
+- (MTLCPUCacheMode)cpuCacheMode { return MTLCPUCacheMode(self.resourceOptions & 0xf); }
+- (MTLStorageMode)storageMode { return MTLStorageMode((self.resourceOptions >> MTLResourceStorageModeShift) & 0xf); }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+- (BOOL)isAliasable { return NO; }
+@end
+
+@class NAMDirectTexture;
+@interface NAMDirectBuffer : NAMDirectResource <MTLBuffer> {
+@public
+    BufferHandle backing;
+    uint64_t viewOffset;
+}
+@property(nonatomic) NSUInteger length;
+@property(nonatomic,strong) id<MTLHeap> heap;
+- (render::BufferView)viewAt:(NSUInteger)offset length:(NSUInteger)length;
+@end
+
+@interface NAMDirectTexture : NAMDirectResource <MTLTexture> {
+@public
+    BufferHandle backing;
+    std::optional<tex::TextureLayout> layout;
+}
+@property(nonatomic,strong) MTLTextureDescriptor* descriptor;
+@property(nonatomic,strong) NAMDirectBuffer* buffer;
+@property(nonatomic) NSUInteger iosurfacePlane;
+@property(nonatomic) IOSurfaceRef iosurface; // Kept alive by the backing's imported owner.
+- (piano_render_surface)renderSurface:(NSUInteger)level slice:(NSUInteger)slice;
+- (native::Texture2D)computeTexture:(native::Engine&)engine;
+- (void)transferRegion:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice bytes:(void*)bytes
+               rowPitch:(NSUInteger)pitch upload:(bool)upload;
+@end
+
+static BufferHandle allocateMetal(NAMDirectDevice* device, NSUInteger size)
+{
+    piano_render_buffer* buffer = nullptr;
+    checkedRender(piano_render_buffer_allocate(device->backend->render, size, &buffer));
+    return {buffer, piano_render_buffer_destroy};
+}
+
+static BufferHandle importMetal(NAMDirectDevice* device, void* address, size_t length, uint64_t tag,
+                                std::shared_ptr<const void> owner)
+{
+    struct ImportOwner {
+        std::atomic<unsigned> references{1};
+        std::shared_ptr<const void> owner;
+        void release() { if (--references == 0) delete this; }
+    };
+    auto* token = new ImportOwner{.owner = std::move(owner)};
+    piano_render_buffer* buffer = nullptr;
+    const auto status = piano_render_buffer_import(device->backend->render, address, length, false, tag,
+        token, [](void* p) { ++static_cast<ImportOwner*>(p)->references; },
+        [](void* p) { static_cast<ImportOwner*>(p)->release(); }, &buffer);
+    token->release();
+    checkedRender(status);
+    return {buffer, piano_render_buffer_destroy};
+}
+
+static NAMDirectTexture* metalTexture(NAMDirectDevice* device, MTLTextureDescriptor* desc,
+                                     NAMDirectBuffer* buffer, uint64_t offset, uint32_t pitch,
+                                     IOSurfaceRef surface, NSUInteger plane)
+{
+    if (!desc || (desc.textureType != MTLTextureType2D && desc.textureType != MTLTextureType2DArray &&
+                  desc.textureType != MTLTextureType2DMultisample &&
+                  desc.textureType != MTLTextureType2DMultisampleArray))
+        throw std::invalid_argument("Direct texture must be two dimensional");
+    const auto format = directFormat(desc.pixelFormat);
+    const auto type = desc.textureType == MTLTextureType2DArray || desc.textureType == MTLTextureType2DMultisampleArray ?
+                      tex::TextureType::d2_array : tex::TextureType::d2;
+    const auto samples = u32(desc.sampleCount);
+    const bool memoryless = desc.storageMode == MTLStorageModeMemoryless;
+    const auto mode = !pitch && (samples > 1 || desc.pixelFormat == MTLPixelFormatDepth32Float) ?
+                      tex::LayoutMode::tiled : tex::LayoutMode::linear;
+    tex::TextureSpec spec{.format = format.texture, .type = type, .mode = mode, .width = u32(desc.width),
+        .height = u32(desc.height), .depth = u32(desc.depth), .layers = u32(desc.arrayLength),
+        .mip_levels = u32(desc.mipmapLevelCount), .samples = samples};
+    if (pitch)
+        spec.linear_import = tex::LinearImport{pitch, offset + (buffer ? buffer->viewOffset : 0)};
+    auto texture = [NAMDirectTexture new];
+    texture.device = device;
+    texture.descriptor = [desc copy];
+    texture.resourceOptions = desc.resourceOptions;
+    texture.buffer = buffer;
+    texture.iosurface = surface ? (IOSurfaceRef)CFRetain(surface) : nullptr;
+    texture.iosurfacePlane = plane;
+    texture->layout = tex::TextureLayout::create(spec);
+    if (buffer) {
+        if (memoryless || texture->layout->size_bytes() > buffer->viewOffset + buffer.length)
+            throw std::invalid_argument("Direct texture exceeds its backing buffer");
+        texture->backing = buffer->backing;
+    } else if (!memoryless) {
+        texture->backing = allocateMetal(device, texture->layout->size_bytes());
+    }
+    return texture;
+}
+
+@implementation NAMDirectBuffer
+- (void*)contents
+{
+    return self.storageMode == MTLStorageModePrivate ? nullptr :
+           static_cast<std::byte*>(piano_render_buffer_contents(backing.get())) + viewOffset;
+}
+- (NSUInteger)allocatedSize { return self.length; }
+- (uint64_t)gpuAddress { return render::unwrap(backing.get()).gpu_address() + viewOffset; }
+- (NSUInteger)heapOffset { return viewOffset; }
+- (render::BufferView)viewAt:(NSUInteger)offset length:(NSUInteger)length
+{
+    if (offset >= self.length || length > self.length - offset)
+        throw std::out_of_range("Direct buffer view exceeds its Metal resource");
+    return {render::unwrap(backing.get()), viewOffset + offset, length ? length : self.length - offset};
+}
+- (void)didModifyRange:(NSRange)range { (void)range; }
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)desc offset:(NSUInteger)offset bytesPerRow:(NSUInteger)pitch
+{
+    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain, [&] {
+        if (!pitch || offset >= self.length)
+            throw std::invalid_argument("invalid Direct linear texture offset or pitch");
+        return metalTexture((NAMDirectDevice*)self.device, desc, self, offset, u32(pitch), nullptr, 0);
+    });
+}
+@end
+
+@implementation NAMDirectTexture
+- (void)dealloc { if (_iosurface) CFRelease(_iosurface); }
+- (MTLTextureType)textureType { return _descriptor.textureType; }
+- (MTLPixelFormat)pixelFormat { return _descriptor.pixelFormat; }
+- (NSUInteger)width { return _descriptor.width; }
+- (NSUInteger)height { return _descriptor.height; }
+- (NSUInteger)depth { return _descriptor.depth; }
+- (NSUInteger)sampleCount { return _descriptor.sampleCount; }
+- (NSUInteger)arrayLength { return _descriptor.arrayLength; }
+- (NSUInteger)mipmapLevelCount { return _descriptor.mipmapLevelCount; }
+- (MTLTextureUsage)usage { return _descriptor.usage; }
+- (NSUInteger)allocatedSize { return backing ? layout->size_bytes() : 0; }
+- (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)isShareable { return _iosurface != nullptr; }
+- (NSUInteger)bufferOffset { return layout->mips().front().offset - (_buffer ? _buffer->viewOffset : 0); }
+- (NSUInteger)bufferBytesPerRow { return layout->mips().front().row_pitch; }
+- (piano_render_surface)renderSurface:(NSUInteger)level slice:(NSUInteger)slice
+{
+    if (level >= layout->mips().size() || slice >= layout->spec().layers)
+        throw std::out_of_range("Direct texture subresource");
+    const auto& mip = layout->mips()[level];
+    const auto stride = layout->layer_stride(u32(level));
+    return {{backing.get(), backing ? mip.offset + stride * slice : 0, 0}, stride,
+            mip.row_pitch, mip.mode != tex::LayoutMode::linear, {}, 0, 0};
+}
+- (native::Texture2D)computeTexture:(native::Engine&)engine
+{
+    const auto format = directFormat(self.pixelFormat);
+    if (!format.compute || !backing || self.sampleCount != 1 || self.arrayLength != 1 || self.mipmapLevelCount != 1)
+        throw std::invalid_argument("unsupported Direct compute image");
+    const auto bo = render::unwrap(backing.get());
+    const auto descriptors = tex::pack_texture(*layout, {}, {bo.gpu_address(), bo.size()});
+    NativeAdrenoDirectImage image{bo.gpu_address(), bo.size(), u32(self.width), u32(self.height),
+                                  u32(self.bufferBytesPerRow), u32(self.pixelFormat),
+                                  bool(self.usage == MTLTextureUsageUnknown || self.usage & MTLTextureUsageShaderWrite)};
+    std::copy(descriptors.sampled.begin(), descriptors.sampled.end(), image.sampled);
+    std::copy(descriptors.storage.begin(), descriptors.storage.end(), image.storage);
+    return engine.borrow_texture_2d(*format.compute, image, bo.compute_binding(engine, !image.writable));
+}
+- (void)transferRegion:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice bytes:(void*)bytes
+               rowPitch:(NSUInteger)pitch upload:(bool)upload
+{
+    if (!bytes || !backing || self.storageMode == MTLStorageModePrivate || region.origin.z || region.size.depth != 1)
+        throw std::invalid_argument("Direct CPU texture I/O requires shared 2D storage");
+    const auto surface = [self renderSurface:level slice:slice];
+    const auto& mip = layout->mips()[level];
+    const auto pixel = directFormat(self.pixelFormat).bytes;
+    const auto row = region.size.width * pixel;
+    if (surface.tiled || region.origin.x > mip.width || region.size.width > mip.width - region.origin.x ||
+        region.origin.y > mip.height || region.size.height > mip.height - region.origin.y || pitch < row ||
+        (region.size.height && pitch && region.size.height - 1 > (SIZE_MAX - row) / pitch))
+        throw std::out_of_range("Direct CPU texture region is out of bounds");
+    auto* gpu = static_cast<std::byte*>(piano_render_buffer_contents(backing.get())) + surface.memory.offset +
+                region.origin.y * surface.row_pitch + region.origin.x * pixel;
+    auto* cpu = static_cast<std::byte*>(bytes);
+    for (NSUInteger y = 0; y < region.size.height; ++y) {
+        if (upload) std::memcpy(gpu + y * surface.row_pitch, cpu + y * pitch, row);
+        else std::memcpy(cpu + y * pitch, gpu + y * surface.row_pitch, row);
+    }
+}
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void*)bytes
+          bytesPerRow:(NSUInteger)pitch bytesPerImage:(NSUInteger)image
+{
+    (void)image;
+    try { [self transferRegion:region level:level slice:slice bytes:const_cast<void*>(bytes) rowPitch:pitch upload:true]; }
+    catch (const std::exception& e) { fprintf(stderr, "native-metal direct: %s\n", e.what()); }
+}
+- (void)replaceRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level withBytes:(const void*)bytes bytesPerRow:(NSUInteger)pitch
+{
+    [self replaceRegion:region mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:pitch bytesPerImage:0];
+}
+- (void)getBytes:(void*)bytes bytesPerRow:(NSUInteger)pitch bytesPerImage:(NSUInteger)image fromRegion:(MTLRegion)region
+      mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
+{
+    (void)image;
+    try { [self transferRegion:region level:level slice:slice bytes:bytes rowPitch:pitch upload:false]; }
+    catch (const std::exception& e) { fprintf(stderr, "native-metal direct: %s\n", e.what()); }
+}
+- (void)getBytes:(void*)bytes bytesPerRow:(NSUInteger)pitch fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level
+{
+    [self getBytes:bytes bytesPerRow:pitch bytesPerImage:0 fromRegion:region mipmapLevel:level slice:0];
+}
+@end
+
+@interface NAMDirectFunction : NAMDirectObject <MTLFunction>
+@property(nonatomic,strong) NSString* name;
+@property(nonatomic) MTLFunctionType functionType;
+@property(nonatomic,strong) NSData* libraryBytes;
+@property(nonatomic,strong) NSArray* constants;
+@end
+@implementation NAMDirectFunction
+- (MTLPatchType)patchType { return MTLPatchTypeNone; }
+- (NSDictionary*)functionConstantsDictionary { return @{}; }
+@end
+
+@interface MTLFunctionConstantValues (NAMDirectConstantAccess)
+- (NSArray*)newIndexedConstantArray;
+- (NSArray*)newNamedConstantArray;
+@end
+
+@protocol NAMDirectConstantValue
+- (NSUInteger)dataType;
+- (void*)data;
+- (NSUInteger)index;
+- (NSString*)name;
+@end
+
+static bool returnType(id object, SEL selector, const char* expected)
+{
+    auto* signature = [(NSObject*)object methodSignatureForSelector:selector];
+    return signature && signature.numberOfArguments == 2 && !std::strcmp(signature.methodReturnType, expected);
+}
+
+static size_t constantSize(NSUInteger type)
+{
+    constexpr std::pair<unsigned, unsigned> types[] = {{3,4}, {16,2}, {29,4}, {33,4}, {37,2}, {41,2},
+                                                      {45,1}, {49,1}, {53,1}, {81,8}, {85,8}, {121,2}};
+    for (const auto [first, bytes] : types)
+        if (type >= first && type - first < 4)
+            return (type - first + 1) * bytes;
+    return 0;
+}
+
+static NSArray* copyConstants(MTLFunctionConstantValues* values)
+{
+    if (!values)
+        return @[];
+    auto* snapshot = (MTLFunctionConstantValues*)[values copy];
+    if (!returnType(snapshot, @selector(newIndexedConstantArray), @encode(id)) ||
+        !returnType(snapshot, @selector(newNamedConstantArray), @encode(id)))
+        throw std::invalid_argument("unavailable Metal function constant accessors");
+    NSArray* indexed = [snapshot newIndexedConstantArray];
+    NSArray* named = [snapshot newNamedConstantArray];
+    auto* constants = [NSMutableArray arrayWithCapacity:indexed.count + named.count];
+    for (NSArray* group in @[indexed ?: @[], named ?: @[]]) {
+        for (id<NAMDirectConstantValue> value in group) {
+            const bool byName = group == named;
+            if (!returnType(value, @selector(dataType), @encode(NSUInteger)) ||
+                !returnType(value, @selector(data), @encode(void*)) ||
+                !returnType(value, byName ? @selector(name) : @selector(index), byName ? @encode(id) : @encode(NSUInteger)))
+                throw std::invalid_argument("unsupported Metal function constant value ABI");
+            const auto bytes = constantSize(value.dataType);
+            if (!bytes || !value.data)
+                throw std::invalid_argument("unsupported Metal function constant data type");
+            id key = byName ? (id)value.name : @(value.index);
+            if (!key)
+                throw std::invalid_argument("missing Metal function constant name");
+            [constants addObject:@[key, @(value.dataType), [NSData dataWithBytes:value.data length:bytes]]];
+        }
+    }
+    return constants;
+}
+
+static std::vector<piano_render_constant> renderConstants(NAMDirectFunction* function)
+{
+    std::vector<piano_render_constant> constants;
+    for (NSArray* item in function.constants) {
+        id key = item[0];
+        NSData* bytes = item[2];
+        const bool named = [key isKindOfClass:NSString.class];
+        constants.push_back({named ? 0 : u32([key unsignedIntegerValue]), [item[1] unsignedIntValue],
+                             bytes.bytes, bytes.length, named ? [(NSString*)key UTF8String] : nullptr});
+    }
+    return constants;
+}
+
+@interface NAMDirectLibrary : NAMDirectObject <MTLLibrary>
+@property(nonatomic,strong) NSData* bytes;
+@property(nonatomic,strong) NSDictionary<NSString*,NSNumber*>* entries;
+@end
+@implementation NAMDirectLibrary
+- (NSArray<NSString*>*)functionNames { return _entries.allKeys; }
+- (MTLLibraryType)type { return MTLLibraryTypeExecutable; }
+- (id<MTLFunction>)newFunctionWithName:(NSString*)name
+{
+    NSNumber* entry = name ? _entries[name] : nil;
+    if (!entry)
+        return nil;
+    auto* fn = [NAMDirectFunction new];
+    fn.name = name;
+    fn.device = self.device;
+    fn.functionType = MTLFunctionType(entry.unsignedIntValue);
+    fn.libraryBytes = _bytes;
+    return fn;
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString*)name constantValues:(MTLFunctionConstantValues*)values error:(NSError**)error
+{
+    return makeMetal<id<MTLFunction>>(error, MTLLibraryErrorDomain, [&] {
+        auto* function = (NAMDirectFunction*)[self newFunctionWithName:name];
+        if (!function)
+            throw std::invalid_argument("Metal function was not found");
+        function.constants = copyConstants(values);
+        return function;
+    });
+}
+@end
+
+static id<MTLLibrary> metalLibrary(NAMDirectDevice* device, NSData* bytes, NSError** error)
+{
+    auto* entries = [NSMutableDictionary<NSString*,NSNumber*> dictionary];
+    if (!piano_air_functions(bytes.bytes, bytes.length, (__bridge void*)entries,
+            [](void* context, const void* ptr, size_t length, uint32_t kind) {
+                auto* entries = (__bridge NSMutableDictionary*)context;
+                auto* name = [[NSString alloc] initWithBytes:ptr length:length encoding:NSUTF8StringEncoding];
+                if (name)
+                    entries[name] = @(kind);
+            })) {
+        if (error) *error = directError(@"Invalid Metal library", MTLLibraryErrorDomain);
+        return nil;
+    }
+    auto* library = [NAMDirectLibrary new];
+    library.device = device;
+    library.bytes = bytes;
+    library.entries = entries;
+    if (error) *error = nil;
+    return library;
+}
