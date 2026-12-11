@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Drive the cursor swap path (slot roles -> pipeline -> runCursorJob) and its plane counters on host doubles."""
+"""Drive the cursor and direct swap workers and their counters on host doubles."""
 from pathlib import Path
 import os
+import shlex
 import subprocess
 import tempfile
 
@@ -10,9 +11,14 @@ tests = Path(__file__).resolve().parent
 driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
 methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLinear(',
            'static gopdirect::Surface ioSurfacePackedRgb(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
-           'bool NativeGopDisplay::runCursorJob(', 'void NativeGopDisplay::cursorRefusal(', 'bool NativeGopDisplay::openSource(']
+           'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(',
+           'bool NativeGopDisplay::runCursorJob(', 'void NativeGopDisplay::cursorRefusal(', 'bool NativeGopDisplay::openSource(',
+           'uint32_t NativeGopDisplay::callDirectFrame(', 'bool NativeGopDisplay::restoreDirect(',
+           'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
+           'bool NativeGopDisplay::runDirectJob(']
 start = [driver.index(method) for method in methods]
 bodies = '\n'.join(driver[at:driver.index('\n}', at) + 2] for at in start)
+bodies = bodies.replace('__asm__ volatile("dsb sy" ::: "memory");', 'std::atomic_thread_fence(std::memory_order_seq_cst);')
 main = r'''
 using namespace gopcompose;
 // One swap through the role mapping and the pipeline, then the copy thread's cursor step for it.
@@ -105,8 +111,71 @@ static void windowServerLosslessDesktop()
   std::puts("NativeGopDisplay: exact lossless desktop DPU flip, CPU fallback and tiled refusal passed for compression types 1 and 2");
 }
 
+static void directDesktopWithCursor()
+{
+  NativeGopDisplay d;
+  d.fDirectEnabled = true;
+  Pipeline pipe;
+  LayerRoles roles;
+  uint8_t active = 0, ready = 0;
+  ScanoutSource source[2]{};
+  IOSurface a{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+  IOSurface b = a;
+  IOSurface arrow{.memory = {65536}}, oversized{.width = 160, .rowBytes = 640, .memory = {81920}};
+  Job job;
+  const auto swap = [&](uint8_t mask, IOSurface *base, IOSurface *cursor, int32_t x) {
+    const SwapLayers input{.mask = mask, .surface = {base, cursor}, .x1 = x, .y1 = 100, .dirty = {}};
+    const auto classify = [](unsigned slot, const IOSurface *surface) {
+      return surface ? slotKind(slot, surface->format, surface->width, surface->height, 3200, 2136) : SlotKind::none;
+    };
+    const SlotKind kinds[kLayers] = {classify(0, base), classify(1, cursor)};
+    auto view = roles.resolve(input, kinds, &pipe.layers, mask);
+    view.mask &= 3u;
+    const auto changed = trackDirectSlots(view, roles.readyRoles(), true, active, ready);
+    LayerChange change;
+    job = pipe.swapJob(view, true, 1, true, &change);
+    job.scanoutActive = active;
+    job.scanoutChanged = changed;
+    job.scanoutFullscreen = (changed & 1u) && job.base;
+    job.scanoutFamilyReady = (active & ~ready) == 0;
+    for (unsigned i = 0; i < 2; ++i) {
+      if (changed & (1u << i)) {
+        const auto *surface = static_cast<const IOSurface *>(view.surface[i]);
+        source[i] = surface ? ScanoutSource{d.producer, ioSurfaceMemory(surface), surface->seed} : ScanoutSource{};
+      }
+      job.scanout[i] = source[i];
+    }
+    bool flipped = false, shown = false;
+    assert(d.runDirectJob(job, true, true, flipped, &shown) && shown);
+    return flipped;
+  };
+  const auto cursorReason = unsigned(gopdirect::Reason::cursor);
+  assert(swap(3, &a, &arrow, 1577) && active == 3);
+  assert(d.fDirectHits == 1 && d.dpu.directFrames == 1 && !d.fDirectRefused[cursorReason] && !d.fDirectFallbacks);
+  assert(d.dpu.base == &a && d.dpu.visible && d.dpu.surface == &arrow && a.lease.refs == 2);
+  assert(!swap(2, nullptr, &arrow, 1701) && active == 3);
+  assert(d.fPlaneMoves == 1 && d.dpu.x == 1701 && d.dpu.base == &a && a.lease.refs == 2);
+  assert(!swap(2, nullptr, nullptr, 1701) && active == 1 && !d.dpu.visible);
+  assert(d.dpu.base == &a && a.lease.refs == 2 && d.fDirectHits == 1 && !d.fDirectFallbacks);
+  assert(swap(3, &b, &arrow, 1000) && active == 3);
+  assert(d.fDirectHits == 2 && !d.fDirectRefused[cursorReason] && !a.lease.refs && b.lease.refs == 2);
+  assert(d.gpu.acquisitions == 2 && d.dpu.directFrames == 2 && !d.dpu.shadowFrames && !d.legacy && !d.copies);
+
+  assert(!swap(3, &a, &oversized, 1000));
+  assert(d.fDirectRefused[cursorReason] == 1 && d.fDirectFallbacks == 1 && d.copies == 1);
+  assert(!d.dpu.base && !d.dpu.visible && d.dpu.shadowFrames == 1 && !a.lease.refs && !b.lease.refs);
+
+  assert(swap(3, &b, &arrow, 900) && d.fDirectHits == 3 && b.lease.refs == 2);
+  d.fDirectClosedThrough = job.serial;  // the GPU's detach closes this producer's swap stream
+  bool flipped = false;
+  assert(d.runDirectJob(job, true, true, flipped, nullptr));
+  assert(d.dpu.shadowFrames == 2 && !d.dpu.base && !d.dpu.visible && !b.refs && !b.lease.refs && !d.fDirectMayFetch);
+  std::puts("NativeGopDisplay direct cursor: 3 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
+}
+
 int main()
 {
+  directDesktopWithCursor();
   windowServerLosslessDesktop();
   NativeGopDisplay d;
   LayerRoles roles;
@@ -360,7 +429,8 @@ with tempfile.TemporaryDirectory() as temp:
     source = Path(temp) / 'cursor_path.cpp'
     source.write_text('#include "cursor_path_fixture.h"\n#include <string>\n#define DRIVER_SOURCE R"DRV(' + driver[driver.index('void NativeGopDisplay::program_hardware_gated()'):driver.index('void NativeGopDisplay::program_hardware_gated()') + 20000] + ')DRV"\n' + bodies + main)
     binary = source.with_suffix('')
-    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-DPIANO_GOP_IOSURFACE_LAYOUT=1', '-I', tests,
+    flags = shlex.split(os.environ.get('GOP_CURSOR_CXXFLAGS', '-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'))
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', *flags,
+                    '-DPIANO_GOP_IOSURFACE_LAYOUT=1', '-I', tests,
                     source, '-o', binary], check=True)
     subprocess.run([binary], check=True)

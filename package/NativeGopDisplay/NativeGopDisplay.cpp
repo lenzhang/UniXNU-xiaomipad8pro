@@ -807,7 +807,9 @@ private:
     bool callCursor(PianoDpuCursorRequest &);
     bool clearCursorPlane();
     void cursorRefusal(PianoDpuCursorResult, uint32_t routeReason = 0);
-    bool runCursorJob(const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool, bool &);
+    static IOMemoryDescriptor *fillCursorGlyph(PianoDpuCursorRequest &, IOSurface *, const gopcompose::Overlay &);
+    void recordCursor(const PianoDpuCursorRequest &, bool visible);
+    bool runCursorJob(const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool, bool &, bool leasedBase = false);
     bool findFlipService();
     bool fDirectEnabled = false;
     bool fScalerEnabled = false, fScalerGeometryLogged = false; // work loop
@@ -843,7 +845,8 @@ private:
     struct sysctl_oid fDirectOid = {};
     void registerDirectStats();
     static int directStats(struct sysctl_oid *, void *, int, struct sysctl_req *);
-    uint32_t callDirect(PianoDpuDirectRequest &);
+    uint32_t callDirect(PianoDpuDirectRequest &, PianoDpuCursorRequest * = nullptr);
+    uint32_t callDirectFrame(PianoDpuDirectRequest &, const Job &, IOSurface *);
     bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
     bool runVideoJob(const Job &, bool &flipped, bool &settled);   // piano-dpu-yuv: the fullscreen 420v on the base VIG pair
     static void setVideoSurface(const void *surface, bool ready);
@@ -4035,15 +4038,46 @@ void NativeGopDisplay::cursorRefusal(PianoDpuCursorResult result, uint32_t route
     }
 }
 
-uint32_t NativeGopDisplay::callDirect(PianoDpuDirectRequest &request)
+uint32_t NativeGopDisplay::callDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor)
 {
     request.flip.size = sizeof request;
     request.flip.version = kPianoDpuDirectVersion;
-    if (!findFlipService() ||
-        fDpu->callPlatformFunction(fDpuFlipSymbol, false, &request, reinterpret_cast<void *>(kPianoDpuFlipDirect),
-                                   nullptr, nullptr) != kIOReturnSuccess)
+    if (!findFlipService())
         return kPianoDpuFlipOff;
-    return request.flip.result;
+    const auto status = fDpu->callPlatformFunction(fDpuFlipSymbol, false, &request,
+        reinterpret_cast<void *>(kPianoDpuFlipDirect), cursor, nullptr);
+    if (status == kIOReturnOffline)
+        markScaleTerminal();
+    return status == kIOReturnSuccess || status == kIOReturnOffline ? request.flip.result : kPianoDpuFlipOff;
+}
+
+uint32_t NativeGopDisplay::callDirectFrame(PianoDpuDirectRequest &request, const Job &job, IOSurface *glyph)
+{
+    if (!glyph) {
+        const auto result = callDirect(request);
+        if (result == kPianoDpuFlipShown) fCursorPlaneShown = false;
+        return result;
+    }
+    gopcompose::Overlay overlay;
+    if (!overlayOf(glyph, job.x1, job.y1, &overlay))
+        return kPianoDpuFlipCursorRefused;
+
+    PianoDpuCursorRequest cursor{};
+    cursor.imageChanged = job.overlayChanged;
+    auto *memory = fillCursorGlyph(cursor, glyph, overlay);
+    uint32_t result = kPianoDpuFlipCursorRefused;
+    if (memory && memory == job.scanout[1].memory && cursor.glyphSeed == job.scanout[1].seed) {
+        IOLockLock(gCursorPlaneLock);
+        if (cursorPlaneEnabled() && !__atomic_load_n(&fCursorDisplayOff, __ATOMIC_ACQUIRE))
+            result = callDirect(request, &cursor);
+        IOLockUnlock(gCursorPlaneLock);
+    }
+    OSSafeReleaseNULL(memory);
+    if (result == kPianoDpuFlipShown)
+        recordCursor(cursor, !gopcompose::overlayOnPanel(overlay, fVideo.v_width, fVideo.v_height).empty());
+    else if (result == kPianoDpuFlipCursorRefused)
+        cursorRefusal(cursor.result, cursor.routeReason);
+    return result;
 }
 
 bool NativeGopDisplay::restoreDirect()
@@ -4056,6 +4090,7 @@ bool NativeGopDisplay::restoreDirect()
     if (callDirect(request) != kPianoDpuFlipShown)
         return false;
     fDirectNeedsShadow = false;
+    fCursorPlaneShown = false;
     __atomic_store_n(&fDirectMayFetch, false, __ATOMIC_RELEASE);
     for (auto &entry : fSurfaceMaps) {
         if (entry.surface && reinterpret_cast<OSObject *>(entry.surface) == fDirectSurface)
@@ -4582,8 +4617,9 @@ bool NativeGopDisplay::runDpCursorShadow(const Job &job, bool retired, bool cove
         return false;
     __asm__ volatile("dsb sy" ::: "memory");
     PianoDpuFlipRequest request{};
-    if (!dpuFlip(nullptr, &request))
+    if (fDirectNeedsShadow ? !restoreDirect() : !dpuFlip(nullptr, &request))
         return false;
+    fDirectAwaitingBase = false;
     fCursorPlaneShown = false;
     gopcompose::commitJob(fPanel, plan, false, onPanel);
     if (!job.refresh) {
@@ -4595,8 +4631,38 @@ bool NativeGopDisplay::runDpCursorShadow(const Job &job, bool retired, bool cove
     return true;
 }
 
+IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(PianoDpuCursorRequest &cursor, IOSurface *glyph,
+                                                     const gopcompose::Overlay &o)
+{
+    if (!glyph) return nullptr;
+    auto *memory = ioSurfaceMemory(glyph);
+    if (memory) memory->retain();
+    const auto pixels = ioSurfacePackedRgb(glyph, memory);
+    cursor.glyph.surface = glyph;
+    cursor.glyph.memory = memory;
+    gopdirect::fillRgbFlip(cursor.glyph, pixels, gopdirect::bgraFetchFormat(pixels, false));
+    cursor.glyphX = o.glyph.x;
+    cursor.glyphY = o.glyph.y;
+    cursor.glyphW = o.glyph.w;
+    cursor.glyphH = o.glyph.h;
+    cursor.x = o.x;
+    cursor.y = o.y;
+    cursor.glyphSeed = ioSurfaceUnlockSeed(glyph);
+    return memory;
+}
+
+void NativeGopDisplay::recordCursor(const PianoDpuCursorRequest &cursor, bool visible)
+{
+    if (cursor.flushed) __atomic_add_fetch(&fPlaneSwaps, 1u, __ATOMIC_RELAXED);
+    if (cursor.moved) __atomic_add_fetch(&fPlaneMoves, 1u, __ATOMIC_RELAXED);
+    if (cursor.newSurface) __atomic_add_fetch(&fPlaneSurfaceChanges, 1u, __ATOMIC_RELAXED);
+    if (cursor.newSeed) __atomic_add_fetch(&fPlaneSeedChanges, 1u, __ATOMIC_RELAXED);
+    if (visible) __atomic_store_n(&fPlaneCacheMode, cursor.cacheMode, __ATOMIC_RELAXED);
+    fCursorPlaneShown = visible;
+}
+
 bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o,
-                                    const Rect &onPanel, bool covered, bool &flipped)
+                                    const Rect &onPanel, bool covered, bool &flipped, bool leasedBase)
 {
     using Work = gopcompose::CursorWork;
     using Result = PianoDpuCursorResult;
@@ -4615,21 +4681,11 @@ bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *
     cursor.flipFrame = work == Work::frame;
     cursor.producerComplete = covered;
     cursor.imageChanged = job.overlayChanged;
-    IOMemoryDescriptor *glyphMemory = nullptr;
-    if (glyph) {
-        glyphMemory = ioSurfaceMemory(glyph);
-        if (glyphMemory) glyphMemory->retain();
-        const auto pixels = ioSurfacePackedRgb(glyph, glyphMemory);
-        cursor.glyph.surface = glyph;
-        cursor.glyph.memory = glyphMemory;
-        gopdirect::fillRgbFlip(cursor.glyph, pixels, gopdirect::bgraFetchFormat(pixels, false));
-        cursor.glyphX = o.glyph.x;
-        cursor.glyphY = o.glyph.y;
-        cursor.glyphW = o.glyph.w;
-        cursor.glyphH = o.glyph.h;
-        cursor.x = o.x;
-        cursor.y = o.y;
-        cursor.glyphSeed = ioSurfaceUnlockSeed(glyph);
+    auto *glyphMemory = fillCursorGlyph(cursor, glyph, o);
+    if (leasedBase && glyph && (glyphMemory != job.scanout[1].memory || cursor.glyphSeed != job.scanout[1].seed)) {
+        OSSafeReleaseNULL(glyphMemory);
+        cursorRefusal(Result::mapping);
+        return false;
     }
     bool normalized = false;
     auto *frameMemory = cursor.flipFrame ? fillFlip(base, cursor.frame, normalized) : nullptr;
@@ -4650,12 +4706,7 @@ bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *
             fPanel = {}; // a hardware revert can expose an older splash even on a cursor-only hide
         return false;
     }
-    if (cursor.flushed) __atomic_add_fetch(&fPlaneSwaps, 1u, __ATOMIC_RELAXED);
-    if (cursor.moved) __atomic_add_fetch(&fPlaneMoves, 1u, __ATOMIC_RELAXED);
-    if (cursor.newSurface) __atomic_add_fetch(&fPlaneSurfaceChanges, 1u, __ATOMIC_RELAXED);
-    if (cursor.newSeed) __atomic_add_fetch(&fPlaneSeedChanges, 1u, __ATOMIC_RELAXED);
-    if (!onPanel.empty()) __atomic_store_n(&fPlaneCacheMode, cursor.cacheMode, __ATOMIC_RELAXED);
-    fCursorPlaneShown = !onPanel.empty();
+    recordCursor(cursor, !onPanel.empty());
     flipped = cursor.flipFrame;
     if (flipped) {
         if (fRelbufInfo && !job.refresh && cursor.frame.latchUs)
@@ -4940,10 +4991,39 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
         }
     }
 
+    const bool hardwareCursor = cursorPlaneEnabled() && fCursorMode;
+    const bool cursorUpdate = fDirectNeedsShadow && hardwareCursor && !unsupported &&
+        base && job.kind == Job::kCursor && !(job.scanoutChanged & ~2u) &&
+        reinterpret_cast<OSObject *>(base) == fDirectSurface && memory == fDirectBacking;
+    Reason updateRefusal = Reason::none;
+    if (cursorUpdate) {
+        if (stale)
+            updateRefusal = Reason::seedChanged;
+        else if (!ready)
+            updateRefusal = job.fenced ? Reason::pendingFence : Reason::missingFence;
+        else if (!directLeaseCurrent())
+            updateRefusal = Reason::lease;
+        else {
+            gopcompose::Overlay overlay;
+            if ((!cursor || overlayOf(cursor, job.x1, job.y1, &overlay)) &&
+                runCursorJob(job, base, cursor, overlay, gopcompose::overlayOnPanel(overlay, fVideo.v_width, fVideo.v_height),
+                             covered, flipped, true)) {
+                if (shown) *shown = true;
+                return true;
+            }
+            updateRefusal = Reason::cursor;
+        }
+    }
+
     if (job.serial != fDirectLastAttempt) {
         fDirectLastAttempt = job.serial;
-        Reason refusal = unsupported ? Reason::slotMove : job.scanoutActive & 2u ? Reason::cursor : Reason::roles;
-        if (!fScaledPixels && base && job.scanoutActive == 1 && (job.scanoutChanged & 1u) && job.scanoutFullscreen) {
+        const bool admitCursor = hardwareCursor && cursor;
+        Reason refusal = updateRefusal;
+        if (refusal == Reason::none)
+            refusal = job.scanoutActive == 3 && !admitCursor ? Reason::cursor :
+                      unsupported ? Reason::slotMove : Reason::roles;
+        if (!fScaledPixels && base && job.scanoutFullscreen &&
+            pianodpu::overlay::singleBaseSwap(job.scanoutActive, job.scanoutChanged, admitCursor)) {
             Layer layer;
             Surface &s = layer.surface;
             s = ioSurfacePackedRgb(base, memory);
@@ -4958,7 +5038,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
             else if (!ready)
                 refusal = s.fence == Fence::pending ? Reason::pendingFence : Reason::missingFence;
             else {
-                refusal = compositorHandoff(true, job.scanoutActive, job.scanoutChanged, layer, lossless);
+                refusal = compositorHandoff(true, job.scanoutActive, job.scanoutChanged, layer, lossless, admitCursor);
                 if (refusal == Reason::none &&
                     (fDpuSwaps || fVideoPhys != pianodpu::kSplash || fVideo.v_rowBytes != pianodpu::kSplashStride ||
                      fVideo.v_width != kPanelWidth || fVideo.v_height != kPanelHeight))
@@ -4988,8 +5068,8 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
                     }, [&] {
                         fillRgbFlip(request.flip, s, bgraFetchFormat(s, lossless));
                         __atomic_store_n(&fDirectMayFetch, true, __ATOMIC_RELEASE);
-                        return callDirect(request);
-                    }, lossless);
+                        return callDirectFrame(request, job, job.scanoutActive & 2u ? cursor : nullptr);
+                    }, lossless, admitCursor);
                 refusal = outcome.refusal;
                 const auto result = outcome.result;
                 if (request.lease) {
@@ -5044,8 +5124,6 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
         fDirectAwaitingBase = false;
         return legacy();
     }
-    if (cursorPlaneEnabled() && fCursorMode && (job.overlay || job.overlayChanged))
-        cursorRefusal(PianoDpuCursorResult::direct);
     // An unsupported slot, stale backing or failed producer can only keep a
     // known image. Never read the previous direct allocation as a recovery source.
     if (unsupported || stale || !ready)

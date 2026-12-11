@@ -67,7 +67,7 @@ constexpr const char *kScanoutFunction = "DPScanout";
 namespace dp {
 IOReturn dpScanoutRequest(void *, void *, void *, OSObject *) { return kIOReturnUnsupported; }
 }
-bool flipFunction(const OSSymbol *, void *, void *, IOReturn *) { return false; }
+template <class... Args> bool flipFunction(const OSSymbol *, Args...) { return false; }
 IOReturn scaleRecoveryFunction(void *, void *) { return kIOReturnUnsupported; }
 IOReturn scanoutRead(PianoDpuScanoutRequest *, PianoDpuScanoutDiagnostics *) { return kIOReturnUnsupported; }
 bool dpuSlicesPlatformFunction(const OSSymbol *, void *, void *, void *, IOReturn *) { return false; }

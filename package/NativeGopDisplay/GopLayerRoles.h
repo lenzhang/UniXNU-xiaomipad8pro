@@ -5,7 +5,8 @@
 // finish_update hand the cursor to the swap as its own layer only with that bit. So a cursor plane needs MaxNumLayers=2, and
 // with it CA may also detach other layers: 20261117-flash2242 swap 1952 cleared slot 0, put the fullscreen '&BGA' desktop on
 // slot 1 and '420v' video on slot 2, and the fixed slot mapping showed black. This resolver keeps the roles fixed whatever slot
-// CA picks: a panel-sized RGB surface is the desktop and a DMA4-sized BGRA glyph is the cursor, independent of slot order;
+// CA picks: a panel-sized RGB surface is the desktop and a DMA4-sized BGRA glyph can move between slots.
+// Slot 1 also carries software-sized BGRA cursors, which must reach composition when DMA4 refuses them.
 // slots 2 and 3 pass through as well so their surfaces stay referenced. Detached YUV is refused by the published capability
 // contract (NativeGopDisplay.cpp), not silently treated as one of these roles.
 #pragma once
@@ -17,14 +18,15 @@ namespace gopcompose {
 // video: a panel-fullscreen two-plane '420v' detached into one of the pass-through slots (2, 3), only with piano-dpu-yuv=1.
 enum class SlotKind : uint8_t { none = 0, base = 1, cursor = 2, other = 3, video = 4 };
 
-// The role a surface can take. Slot numbers carry ordering, not role evidence: the panel-sized RGB surface is the desktop and a
-// DMA4-sized BGRA glyph is the cursor, in either slot order. Other formats/sizes are not silently drawn as either role.
+// A panel-sized RGB surface takes the desktop role in any slot. BGRA
+// glyphs can also arrive in another slot at the hardware cursor size.
 inline SlotKind slotKind(unsigned slot, uint32_t format, uint64_t width, uint64_t height, uint64_t panelWidth, uint64_t panelHeight)
 {
-  (void)slot;
   const bool rgb = baseFormat(format) || format == kFormatBGRALossless;
   if (rgb && width == panelWidth && height == panelHeight) return SlotKind::base;
-  if (format == kFormatBGRA && width <= 128 && height <= 128) return SlotKind::cursor;
+  if (format == kFormatBGRA && width && height &&
+      ((width <= 128 && height <= 128) || (slot == 1 && width <= 16384 && height <= 16384)))
+    return SlotKind::cursor;
   return SlotKind::other;
 }
 

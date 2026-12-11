@@ -38,7 +38,9 @@
 #include <vector>
 #include "../CopyRows.h"
 #include "GopCompose.h"
+#include "GopDirectScanout.h"
 #include "GopFence.h"
+#include "GopLayerRoles.h"
 #include "GopModes.h"
 #include "GopRefresh.h"
 #include "GopShotDiagnostics.h"
@@ -2334,6 +2336,54 @@ static void testHardwareCursorFallback()
     CHECK(planJob(panel, job, {}, bounds).rect[0] == glyph);
 }
 
+static void testDirectCursorHandoff()
+{
+  using namespace gopdirect;
+  Pipeline pipe;
+  LayerRoles roles;
+  uint8_t active = 0, ready = 0;
+  int desktop = 0, arrow = 0;
+  const SlotKind kinds[kLayers] = {SlotKind::base, SlotKind::cursor};
+  const auto jobFor = [&](const SwapLayers &swap) {
+    const auto view = roles.resolve(swap, kinds, &pipe.layers, swap.mask);
+    LayerChange change;
+    auto job = pipe.swapJob(view, true, 1, true, &change);
+    job.scanoutChanged = trackDirectSlots(view, roles.readyRoles(), true, active, ready);
+    job.scanoutActive = active;
+    job.scanoutFullscreen = (job.scanoutChanged & 1u) && job.base == &desktop;
+    return job;
+  };
+  const auto frame = jobFor({.mask = 3, .surface = {&desktop, &arrow}, .dirty = {}});
+  const auto move = jobFor({.mask = 2, .surface = {nullptr, &arrow}, .x1 = 1701, .dirty = {}});
+  const auto merged = mergeJobs(frame, move);
+  CHECK(frame.scanoutActive == 3 && move.scanoutActive == 3 && move.kind == Job::kCursor && ready == 3);
+  CHECK(merged.kind == Job::kFull && merged.scanoutChanged == 3 && merged.scanoutFullscreen &&
+        merged.base == &desktop && merged.overlay == &arrow && merged.x1 == 1701);
+
+  Layer layer;
+  layer.src = layer.dst = {0, 0, 3200, 2136};
+  layer.color = Color::matchingSdr;
+  layer.identityTransform = true;
+  layer.surface = {{1, 1}, kFormatBGRA, 0, 4, 3200, 2136, 0, 12800, 12800 * 2136, Layout::linear, Fence::retired, {}};
+  CHECK(compositorHandoff(true, merged.scanoutActive, merged.scanoutChanged, layer, true, true) == Reason::none);
+  CHECK(compositorHandoff(true, merged.scanoutActive, merged.scanoutChanged, layer, true, false) == Reason::cursor);
+  unsigned hits = 0, refusedCursor = 0;
+  const auto handoff = [&](uint32_t result) {
+    const auto outcome = leasedHandoff(merged.scanoutActive, merged.scanoutChanged, layer,
+      [] { return true; }, [&] { return result; }, true, true);
+    hits += outcome.result == kPianoDpuFlipShown && outcome.refusal == Reason::none;
+    refusedCursor += outcome.refusal == Reason::cursor;
+    return outcome;
+  };
+  CHECK(handoff(kPianoDpuFlipShown).needsShadow() && hits == 1 && refusedCursor == 0);
+  CHECK(!handoff(kPianoDpuFlipCursorRefused).needsShadow() && hits == 1 && refusedCursor == 1);
+  CHECK(slotKind(1, kFormatBGRA, 160, 128, 3200, 2136) == SlotKind::cursor);
+  CHECK(slotKind(2, kFormatBGRA, 160, 128, 3200, 2136) == SlotKind::other);
+  const auto clear = jobFor({.mask = 2, .surface = {}, .dirty = {}});
+  const auto mergedClear = mergeJobs(merged, clear);
+  CHECK(clear.scanoutActive == 1 && !clear.overlay && mergedClear.scanoutFullscreen && mergedClear.scanoutChanged == 3);
+}
+
 int main()
 {
     using namespace piano_ram_fixture;
@@ -2364,6 +2414,7 @@ int main()
   testStartFill();
   testSharedPrepare();
   testHardwareCursorFallback();
+  testDirectCursorHandoff();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
 }

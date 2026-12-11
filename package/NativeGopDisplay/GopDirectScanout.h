@@ -325,14 +325,15 @@ bool settleShadow(Compose compose, Restore restore, Commit commit)
   return true;
 }
 
-// The live single-layer compositor can prove this handoff independently of
+// The live compositor can prove this handoff independently of
 // the CA detach contract. DPU proves backing and cache visibility after wiring.
-constexpr Reason compositorHandoff(bool enabled, uint32_t active, uint32_t changed, const Layer &base, bool losslessEnabled = true)
+constexpr Reason compositorHandoff(bool enabled, uint32_t active, uint32_t changed, const Layer &base,
+                                   bool losslessEnabled = true, bool hardwareCursor = false)
 {
   if (!enabled) return Reason::disabled;
   if ((active & ~3u) || (active && !(active & 1u))) return Reason::slotMove;
-  if (active & 2u) return Reason::cursor;
-  if (!dpu::singleBaseSwap(active, changed)) return Reason::roles;
+  if ((active & 2u) && !hardwareCursor) return Reason::cursor;
+  if (!dpu::singleBaseSwap(active, changed, hardwareCursor)) return Reason::roles;
   if (!losslessEnabled && base.surface.fourcc == gopcompose::kFormatBGRALossless) return Reason::format;
   return validatePixels(base, true);
 }
@@ -345,12 +346,13 @@ struct LeaseOutcome {
 
 template <class Acquire, class Present>
 LeaseOutcome leasedHandoff(uint32_t active, uint32_t changed, const Layer &layer, Acquire acquire, Present present,
-                           bool losslessEnabled = true)
+                           bool losslessEnabled = true, bool hardwareCursor = false)
 {
   if (!acquire()) return {Reason::lease};
-  const auto reason = compositorHandoff(true, active, changed, layer, losslessEnabled);
+  const auto reason = compositorHandoff(true, active, changed, layer, losslessEnabled, hardwareCursor);
   if (reason != Reason::none) return {reason};
-  return {reason, present()};
+  const uint32_t result = present();
+  return {result == kPianoDpuFlipCursorRefused ? Reason::cursor : Reason::none, result};
 }
 
 constexpr Admission admit(const Layers &layers, Policy policy, dpu::Topology path, uint32_t freeFetch = 0)

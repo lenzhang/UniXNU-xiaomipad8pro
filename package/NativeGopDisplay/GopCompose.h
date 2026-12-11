@@ -472,6 +472,10 @@ inline Job mergeJobs(const Job &older, const Job &newer)
     j.fence = older.fence;
   }
   j.overlayChanged = older.overlayChanged || newer.overlayChanged;
+  // A cursor-only update can overtake a desktop swap waiting for the worker.
+  // Carry the base change and its rectangle proof into the combined job.
+  j.scanoutChanged |= older.scanoutChanged;
+  if (!(newer.scanoutChanged & 1u)) j.scanoutFullscreen = older.scanoutFullscreen;
   j.frameAll = older.frameAll || newer.frameAll;
   j.frameDamage = j.frameAll ? Rect() : unite(older.frameDamage, newer.frameDamage);
   return j;

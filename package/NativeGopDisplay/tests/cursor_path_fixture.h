@@ -1,19 +1,31 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host doubles for NativeGopDisplay::runCursorJob (test_gop_cursor_path.py): the cursor swap path from the family's slots
-// (GopLayerRoles.h) through the pipeline (GopCompose.h) to the DMA4 request and the plane_swaps/plane_moves counters.
+// Host doubles for the copy worker's cursor and direct presentation paths
+// (test_gop_cursor_path.py). PianoDpu's tests exercise the actual MMIO engine.
 #pragma once
 #include "../GopCompose.h"
 #include "../GopLayerRoles.h"
 #include "../GopDirectScanout.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
-#define OSSafeReleaseNULL(p) ((p) = nullptr)
-#define GOPLOG(...) ((void)0)
 using gopcompose::Rect;
+template <class... Args> void gopLog(Args &&...) {}
+#define GOPLOG(...) do { if constexpr (false) gopLog(__VA_ARGS__); } while (false)
+template <class T> void OSSafeReleaseNULL(T *&object)
+{
+  if (object) object->release();
+  object = nullptr;
+}
+class OSObject {
+public:
+  unsigned refs = 0;
+  void retain() { ++refs; }
+  void release() { assert(refs); --refs; }
+};
 // The driver's file-scope table (NativeGopDisplay.cpp, beside gCursorPlane): the route refusals by their named check.
 constexpr unsigned kPlaneRouteRefusals = 8;
 struct RouteRefusalCount {
@@ -27,8 +39,9 @@ struct IOMemoryDescriptor {
   const uint8_t *bytes = nullptr;
   uint64_t getLength() const { return length; }
   void retain() {}
+  void release() {}
 };
-struct IOSurface {
+struct IOSurface : OSObject {
   uint32_t format = 'BGRA';
   uint64_t width = 128, height = 128, rowBytes = 512;
   uint32_t seed = 1;
@@ -37,10 +50,11 @@ struct IOSurface {
   uint32_t planes = 0, compression = 0, compression1 = 0;
   bool tiled = false;
   struct Plane { uint64_t width, height, offset, rowBytes, element; } plane{};
+  OSObject lease{};
 };
 uint32_t ioSurfacePlaneCount(const IOSurface *s) { return s->planes; }
 uint32_t ioSurfacePixelFormat(const IOSurface *s) { return s->format; }
-IOMemoryDescriptor *ioSurfaceMemory(IOSurface *s) { return &s->memory; }
+IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *s) { return const_cast<IOMemoryDescriptor *>(&s->memory); }
 uint64_t ioSurfacePlaneOffset(const IOSurface *s, unsigned n) { assert(n == 0 && s->planes); return s->plane.offset; }
 uint64_t ioSurfaceBaseOffset(const IOSurface *s) { return s->offset; }
 uint64_t ioSurfacePlaneBytesPerRow(const IOSurface *s, unsigned n) { assert(n == 0 && s->planes); return s->plane.rowBytes; }
@@ -66,6 +80,22 @@ bool gEnabled = true;
 uint32_t gFlipLossless = 1;
 bool cursorPlaneEnabled() { return gEnabled; }
 uint64_t mach_absolute_time() { return 1; }
+constexpr int kIOReturnSuccess = 0, kIOReturnUnsupported = 1;
+struct IOService {
+  unsigned acquisitions = 0;
+  bool leaseValid = true;
+  int callPlatformFunction(const char *name, bool, void *arg, void *, void *, void *)
+  {
+    assert(!std::strcmp(name, "native-adreno-display-lease"));
+    auto &request = *static_cast<PianoDpuDirectRequest *>(arg);
+    assert(pianoDpuValidLeaseRequest(request));
+    auto *base = static_cast<IOSurface *>(request.flip.surface);
+    request.lease = &base->lease;
+    base->lease.retain();
+    ++acquisitions;
+    return kIOReturnSuccess;
+  }
+};
 
 struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move when the origin changes, a new surface/seed
   std::vector<PianoDpuCursorRequest> calls;
@@ -75,6 +105,9 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
   bool visible = false;
   bool refuseNext = false;   // one DPU route refusal: NativeGopDisplay must compose the cursor into the desktop
   uint32_t refuseReason = 0; // that refusal's named check (PianoDpu's cursorRoute), as the request carries it
+  void *base = nullptr;
+  OSObject *lease = nullptr;
+  unsigned directFrames = 0, shadowFrames = 0;
 };
 
 struct NativeGopDisplay {
@@ -91,6 +124,70 @@ struct NativeGopDisplay {
   uint64_t fPlaneRefusals[unsigned(PianoDpuCursorResult::count)] = {};   // the driver's totals per result
   gopcompose::PanelState fPanel;
   DpuModel dpu;
+  IOService gpu, *fGpu = &gpu;
+  pianodisplay::Fence producer{2, 1ull << 63, 0, 1, 1};
+  bool fDirectNeedsShadow = false, fDirectMayFetch = false, fDirectAwaitingBase = false;
+  bool fDpuSwaps = false, fUnfinished = false;
+  uint64_t fDirectLastAttempt = 0, fDirectClosedThrough = 0, fDirectShadowSerial = 0, fDirectHits = 0, fDirectFallbacks = 0, fFlips = 0;
+  uint64_t fDirectRefused[unsigned(gopdirect::Reason::count)] = {}, fDirectDpuRefused[kPianoDpuFlipResults] = {};
+  struct { uint32_t v_width = 3200, v_height = 2136, v_rowBytes = 12800; } fVideo;
+  uint64_t fVideoPhys = pianodpu::kSplash;
+  OSObject *fDirectSurface = nullptr, *fDirectLease = nullptr;
+  IOMemoryDescriptor *fDirectBacking = nullptr;
+  struct SurfaceMap { IOSurface *surface = nullptr; } fSurfaceMaps[1];
+  unsigned copies = 0, legacy = 0;
+  enum class ScaledResult { fallback, retry, shown };
+  ScaledResult runScaledJob(const Job &) { return ScaledResult::fallback; }
+  int scaleRecovery(PianoDpuScaleRecovery) { return kIOReturnUnsupported; }
+  bool yieldDirectToDp() { return false; }
+  bool restoreScaled() { return true; }
+  void dropSurfaceMap(SurfaceMap &entry) { entry = {}; }
+  bool readDirectFence(pianodisplay::Fence &out) { out = producer; return true; }
+  bool directLeaseCurrent() { return fDirectLease && gpu.leaseValid; }
+  bool directProducerReady(const Job &);
+  bool directSourcesCurrent(const Job &);
+  bool restoreDirect();
+  bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
+  bool runJob(const Job &, bool, bool, bool *, bool *) { ++legacy; return true; }
+  bool compose(const gopcompose::Plan &, const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool *done)
+  {
+    ++copies;
+    *done = true;
+    return false;
+  }
+  bool overlayOf(IOSurface *glyph, int32_t x, int32_t y, gopcompose::Overlay *overlay)
+  {
+    if (!glyph || glyph->format != gopcompose::kFormatBGRA) return false;
+    *overlay = {.visible = true, .x = x, .y = y, .glyph = {0, 0, int32_t(glyph->width), int32_t(glyph->height)}};
+    return true;
+  }
+  uint32_t callDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor = nullptr)
+  {
+    if (request.flip.surface) {
+      assert(request.activeSlots == 1 || request.activeSlots == 3);
+      assert((request.activeSlots == 3) == bool(cursor));
+      assert(request.flip.width == 3200 && request.flip.height == 2136 && request.flip.format == gopcompose::kFormatBGRA);
+      if (cursor) {
+        if (cursor->glyph.width > 128 || cursor->glyph.height > 128) {
+          cursor->result = PianoDpuCursorResult::size;
+          return kPianoDpuFlipCursorRefused;
+        }
+        assert(callCursor(*cursor));
+      } else {
+        dpu.visible = false;
+      }
+      ++dpu.directFrames;
+    } else {
+      ++dpu.shadowFrames;
+      dpu.visible = false;
+    }
+    OSSafeReleaseNULL(dpu.lease);
+    dpu.lease = static_cast<OSObject *>(request.lease);
+    if (dpu.lease) dpu.lease->retain();
+    dpu.base = request.flip.surface;
+    return kPianoDpuFlipShown;
+  }
+  uint32_t callDirectFrame(PianoDpuDirectRequest &, const Job &, IOSurface *);
   bool openSource(IOSurface *, gopcompose::RowSource *, Mapped *, bool base);
   const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *memory, bool *cached)
   {
@@ -125,6 +222,8 @@ struct NativeGopDisplay {
   }
   // The driver's own cursorRefusal (extracted by test_gop_cursor_path.py): the total per result, the route's checks by name.
   void cursorRefusal(PianoDpuCursorResult r, uint32_t routeReason = 0);
+  static IOMemoryDescriptor *fillCursorGlyph(PianoDpuCursorRequest &, IOSurface *, const gopcompose::Overlay &);
+  void recordCursor(const PianoDpuCursorRequest &, bool);
   bool runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o, const Rect &onPanel,
-                    bool covered, bool &flipped);
+                    bool covered, bool &flipped, bool leasedBase = false);
 };
