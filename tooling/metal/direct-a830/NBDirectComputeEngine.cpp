@@ -55,7 +55,7 @@ std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(
     return std::unique_ptr<NBDirectComputeEngine>(new NBDirectComputeEngine(std::make_shared<Engine>(backend)));
 }
 
-std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(io_connect_t connection,
+std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(mach_port_t connection,
                                                                                IovaWindow aperture)
 {
     if (!opted_in())

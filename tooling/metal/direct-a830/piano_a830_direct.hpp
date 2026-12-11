@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-#include <IOKit/IOKitLib.h>
+#include <mach/mach_types.h>
 
 namespace piano::a830 {
 
@@ -31,9 +31,9 @@ struct IovaWindow {
 // The lifetime token may keep the owning device/transport alive.
 struct SharedTransport {
     void* context;
-    IOReturn (*call)(void*, unsigned, const void*, size_t, void*, size_t*);
-    IOReturn (*map_cpu)(void*, unsigned, bool, uintptr_t*, size_t*);
-    IOReturn (*unmap_cpu)(void*, unsigned, uintptr_t);
+    kern_return_t (*call)(void*, unsigned, const void*, size_t, void*, size_t*);
+    kern_return_t (*map_cpu)(void*, unsigned, bool, uintptr_t*, size_t*);
+    kern_return_t (*unmap_cpu)(void*, unsigned, uintptr_t);
     std::shared_ptr<void> lifetime{};
 };
 
@@ -118,7 +118,7 @@ class Engine {
 public:
     explicit Engine(Backend backend);
     // The caller owns the open connection and keeps it open through teardown.
-    Engine(io_connect_t connection, IovaWindow aperture);
+    Engine(mach_port_t connection, IovaWindow aperture);
     Engine(SharedTransport transport, IovaWindow aperture);
     ~Engine();
     Engine(const Engine&) = delete;

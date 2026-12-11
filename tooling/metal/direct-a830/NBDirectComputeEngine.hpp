@@ -18,7 +18,7 @@ class NBDirectComputeEngine {
 public:
     static bool enabled(std::optional<std::string_view> environment, std::string_view boot_args);
     static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(Backend backend = Backend::iokit);
-    static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(io_connect_t connection,
+    static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(mach_port_t connection,
                                                                    IovaWindow aperture);
     static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(SharedTransport transport,
                                                                    IovaWindow aperture);

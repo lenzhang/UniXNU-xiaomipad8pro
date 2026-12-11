@@ -758,7 +758,7 @@ Fence::Fence(std::shared_ptr<detail::Completion> completion) : completion_(std::
 Engine::Engine(Backend backend)
     : Engine(detail::EngineState::for_backend(backend)) {}
 
-Engine::Engine(io_connect_t connection, IovaWindow aperture)
+Engine::Engine(mach_port_t connection, IovaWindow aperture)
     : Engine(std::make_unique<detail::EngineState>(detail::borrow_iokit(connection),
                                                    Backend::iokit, aperture)) {}
 
