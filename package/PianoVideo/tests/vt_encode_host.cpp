@@ -482,6 +482,10 @@ struct Harness {
     put32(dimensions.data()+4, height);
     parameter(b, cc(",vdi"), cc("=wxh"), dimensions);
     assert(!send(b));
+    expectAttributes(width, height, tenBit);
+    expect(cc("esta"), 0);
+  }
+  void expectAttributes(uint32_t width, uint32_t height, bool tenBit) {
     auto attrs = receive();
     Message m;
     assert(m.read(attrs) && m.h.type == cc("Epba") && m.h.flags == 0 && m.uuid == SessionID);
@@ -499,7 +503,6 @@ struct Harness {
     }
     assert(p.integer(p.key(p.top, "Width").value()) == width);
     assert(p.integer(p.key(p.top, "Height").value()) == height);
-    expect(cc("esta"), 0);
   }
   Bytes frame(Time pts = Pts, const Uuid &uuid = SessionID, int64_t token = Token, unsigned atoms = 0) {
     auto b = request(cc("efrm"), uuid);
@@ -932,6 +935,12 @@ void rateControlAndTenBit()
     assert(!h.send(setValue(h, "ProfileLevel", [](Plist &q) { return q.string("HEVC_Main10_AutoLevel"); })));
     h.expect(cc("eset"), 0);
     h.configure(geometry.width, geometry.height, true);
+    for (const bool tenBit : {false, true}) {
+      const char *profile = tenBit ? "HEVC_Main10_AutoLevel" : "HEVC_Main_AutoLevel";
+      assert(!h.send(setValue(h, "ProfileLevel", [&](Plist &q) { return q.string(profile); })));
+      h.expectAttributes(geometry.width, geometry.height, tenBit);
+      h.expect(cc("eset"), 0);
+    }
     // PQ/HLG ride this lane: the session carries the described BT.2020 container
     // (transfer 16/18, primaries/matrix 9) in its packed SIGNAL_COLOR_INFO.
     assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("SMPTE_ST_2084"); })));
@@ -954,6 +963,8 @@ void rateControlAndTenBit()
     iris.args = Enabled;
     Harness h;
     h.create();
+    assert(!h.send(setValue(h, "ProfileLevel", [](Plist &q) { return q.string("H264_Main_AutoLevel"); })));
+    h.expect(cc("eset"), 0);
     assert(!h.send(setValue(h, "TransferFunction", [](Plist &q) { return q.string("SMPTE_ST_2084"); })));
     h.expect(cc("eset"), vtencode::Unsupported);
     h.control(cc("einv"), 0);

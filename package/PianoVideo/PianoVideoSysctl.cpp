@@ -183,7 +183,7 @@ int vtStateHandler(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   piano_video_clock_report(text, sizeof text);   // appended (PianoVideo.cpp): the fields above keep their order
   return SYSCTL_OUT(req, text, strnlen(text, sizeof text) + 1);
 }
-// machdep.piano_video_enc_10bit (default 0): the HEVC Main10 / P010 10-bit lane (RE-10BIT-HEIC-MVHEVC.md).
+// machdep.piano_video_enc_10bit: explicit HEVC Main10 / P010 capability.
 // New admissions only; until a tablet run proves the firmware accepts the 10-bit raw config, it stays closed.
 int encTenBitHandler(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
@@ -249,7 +249,7 @@ void pianoVideoDirectSysctl()
   directOid(gAvcWideOid, "piano_video_avc_wide", CTLTYPE_INT | CTLFLAG_RW, "I",
             "PianoVideo: AVC admission (0 the 1080p envelope, 1 up to 4096x2160 level 5.2)", avcWideHandler);
   directOid(gEncTenBitOid, "piano_video_enc_10bit", CTLTYPE_INT | CTLFLAG_RW, "I",
-            "PianoVideo: HEVC Main10 10-bit encode lane (0 refused as today, 1 P010/Main10 admitted)", encTenBitHandler);
+            "PianoVideo: HEVC Main10 encode capability (0 disabled, 1 P010/Main10 admitted)", encTenBitHandler);
   directOid(gVp9OfferOid, "piano_video_vp9_offer", CTLTYPE_INT | CTLFLAG_RW, "I",
             "PianoVideo VT: publish vp09 to new decoder inventories (piano-video-codecs bit 0)", vp9OfferHandler);
   directOid(gVp9NativeOid, "piano_video_vp9_native", CTLTYPE_INT | CTLFLAG_RW, "I",

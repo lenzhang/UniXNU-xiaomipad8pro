@@ -490,6 +490,8 @@ void abandonSession(Client *c)
   reapAbandoned(c);
 }
 
+bool pixelAttributes(EncoderSession &s, bool tenBit);
+
 int propertyRequest(EncoderSession &s, const Message &m)
 {
   const auto type = m.h.type;
@@ -546,13 +548,23 @@ int propertyRequest(EncoderSession &s, const Message &m)
     key = type == cc("esup") ? cc(",sup") : cc(",pro");
   }
   if (key && !p) error = Allocation;
+  const bool setting = !frozen && (type == cc("eset") || type == cc("emul"));
+  bool advertised = false;
+  if (setting && !error && s.configured && staged.tenBit != s.settings.tenBit) {
+    // ProfileLevel can arrive after esta. Publish the new pool attributes
+    // before completing the property write, while the session is still idle.
+    advertised = pixelAttributes(s, staged.tenBit);
+    if (!advertised) error = Malfunction;
+  }
   uint8_t bytes[3072];
   Writer w(bytes, sizeof bytes);
   w.header(type, FlagReply, s.uuid, m.h.request);
   w.s32(cc(",err"), error ? error : skipped ? Unsupported : 0);
   if (p && !error) w.plist(key, *p, root);
   const bool sent = s.send(w, bytes);
-  if (sent && !error && !frozen && (type == cc("eset") || type == cc("emul"))) {
+  // Once Epba is sent, keep the native settings coherent with it even if
+  // the property reply could not be queued.
+  if (setting && !error && (sent || advertised)) {
     s.settings = staged;
     s.hints = hints;
   }
@@ -560,14 +572,14 @@ int propertyRequest(EncoderSession &s, const Message &m)
   return sent ? 0 : Malfunction;
 }
 
-bool pixelAttributes(EncoderSession &s)
+bool pixelAttributes(EncoderSession &s, bool tenBit)
 {
   Plist *p = new Plist();
   if (!p) return false;
   uint8_t bytes[PixelAttributesMessageLimit];
   Writer w(bytes, sizeof bytes);
   w.header(cc("Epba"), 0, s.uuid, 0);
-  w.plist(cc(",pba"), *p, attributes(*p, s.width, s.height, s.settings.tenBit));
+  w.plist(cc(",pba"), *p, attributes(*p, s.width, s.height, tenBit));
   const bool sent = s.send(w, bytes);
   delete p;
   return sent;
@@ -603,7 +615,7 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     if (rc) return answer(rc);
     s.width = g.width;
     s.height = g.height;
-    if (!pixelAttributes(s)) return answer(Malfunction);
+    if (!pixelAttributes(s, s.settings.tenBit)) return answer(Malfunction);
     const int answered = answer(0);
     if (!answered) s.configured = true;
     return answered;

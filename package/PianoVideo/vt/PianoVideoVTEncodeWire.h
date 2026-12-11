@@ -14,9 +14,8 @@ constexpr int Unsupported = -12900, ReadOnly = -12901, Parameter = -12902, Inval
 constexpr uint32_t Version = 6, MessageLimit = 0x4000, Continuation = 0x10;
 constexpr uint32_t PixelAttributesMessageLimit = 256;
 
-// The live 10-bit lane (machdep.piano_video_enc_10bit, default 0): HEVC Main10 with P010 input.
-// Defined by PianoVideoVTHost.cpp (kernel) and by each host test. Until a tablet run proves the
-// firmware accepts the 10-bit raw config, the gate stays closed and Main10 is refused as before.
+// The live machdep.piano_video_enc_10bit gate exposes explicit HEVC Main10 with P010 input.
+// Defined by PianoVideo.cpp in the kernel and by the host tests.
 extern "C" volatile uint32_t piano_video_enc_10bit;
 inline bool tenBitLane() { return __atomic_load_n(&piano_video_enc_10bit, __ATOMIC_ACQUIRE) != 0; }
 
@@ -430,7 +429,7 @@ inline bool derive(const Hints &h, enc::Settings &s)
   const auto &pl = profileLevel(s, index);
   s.profile = pl.profile;
   s.level = pl.level;
-  s.tenBit = s.profile == enc::HevcMain10 && tenBitLane();
+  s.tenBit = hevcSettings(s) && s.profile == enc::HevcMain10;
   // A staged PQ/HLG transfer implies the described BT.2020 container.
   s.transfer = h.hdrTransfer;
   s.primaries = h.hdrTransfer ? enc::PrimariesBt2020 : 0;

@@ -108,10 +108,8 @@ void piano_video_direct_report(char *text, unsigned long size);
 volatile uint32_t piano_video_avc_wide = 1;
 extern volatile uint32_t piano_video_au_4m;   // vt/PianoVideoVTHost.cpp; boot piano-video-au-4m (governed default: absent = 1, the
                                               // 4 MiB AU path; an explicit =0 the 1 MiB path), latched by readArgs
-// The 10-bit HEVC lane (RE-10BIT-HEIC-MVHEVC.md): machdep.piano_video_enc_10bit (default 0 = Main10 refused
-// exactly as today) admits HEVC Main10 with P010 input, the packed PQ/HLG color info and the ten-bit buffer
-// sizing. Live: flipping it changes new sessions' admission only; nothing already running is touched.
-// Kept off until a tablet run proves vpu35_p4 accepts the 10-bit raw config.
+// Enable the HEVC Main10 profile with P010 input and packed PQ/HLG color info.
+// The live capability gate applies before prepare. Default HEVC sessions use Main.
 volatile uint32_t piano_video_enc_10bit = 1;
 }
 
