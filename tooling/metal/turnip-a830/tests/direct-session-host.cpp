@@ -525,7 +525,7 @@ void verify_generic_private(FakeKernel& test, id<MTLDevice> device, id<MTLLibrar
     [encoder setBuffer:output offset:0 atIndex:0];
     [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
     [encoder endEncoding];
-    const auto previous = test.legacy_submits;
+    const auto previous = test.legacy_submits.load();
     [commands commit];
     [commands waitUntilCompleted];
     if (commands.status != MTLCommandBufferStatusCompleted || commands.error)
