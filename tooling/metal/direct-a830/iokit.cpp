@@ -101,10 +101,9 @@ public:
 
     void abandon() noexcept override
     {
-        // Only the ICD can close a borrowed connection. Its pending work
-        // may still access the reserved addresses after this transport dies.
-        if (!owned_)
-            slot_.poison();
+        // Abandoned work may still access the reserved addresses after
+        // teardown, even if closing an owned connection succeeds.
+        slot_.poison();
     }
 
     mach_port_t connection() const noexcept override { return connection_; }

@@ -333,6 +333,65 @@ void verify_connection_slot(FakeKernel& test)
     std::cout << "Direct connection slot: sequential and concurrent owned/borrowed entry points passed\n";
 }
 
+Fence submit_with_fault(Engine& engine, const Pipeline& program, const std::array<Binding, 3>& buffers,
+                        HostFault fault)
+{
+    Fence fence;
+    bool submit_failed = false;
+    try {
+        fence = engine.dispatch(program, buffers, {1, 1, 1});
+    } catch (const std::runtime_error&) {
+        submit_failed = true;
+    }
+    require(submit_failed == (fault == HostFault::submit_reply), "unexpected submit result");
+    return fence;
+}
+
+void wait_with_fault(Engine& engine, Fence fence, HostFault fault)
+{
+    if (fault == HostFault::wait_timeout)
+        require(!engine.wait(fence, std::chrono::nanoseconds(1)), "fixture fence failed to time out");
+    if (fault == HostFault::wait_error) {
+        bool wait_failed = false;
+        try {
+            engine.wait(fence);
+        } catch (const std::runtime_error&) {
+            wait_failed = true;
+        }
+        require(wait_failed, "fixture did not propagate the wait transport error");
+    }
+}
+
+void verify_owned_abandon(FakeKernel& test, const char *spirv, HostFault fault, std::string_view scenario)
+{
+    unsigned before_wait = 0;
+    {
+        Engine engine(Backend::iokit);
+        const std::array buffers{
+            Binding{0, engine.allocate(4096), 0, 4096},
+            Binding{1, engine.allocate(4096), 0, 4096},
+            Binding{2, engine.allocate(4096), 0, 4096},
+        };
+        const auto program = engine.compile(read_spirv(spirv));
+        test.fault = fault;
+        const auto fence = submit_with_fault(engine, program, buffers, fault);
+        before_wait = test.waits;
+        wait_with_fault(engine, fence, fault);
+    }
+    require(test.opens == 1 && test.open_attempts == 1 && test.closes == 1,
+            "abandoned owned transport did not close successfully");
+    if (fault == HostFault::wait_timeout)
+        require(test.waits >= before_wait + 2, "owned teardown did not encounter the outstanding timeout");
+    if (fault == HostFault::wait_error)
+        require(test.waits == before_wait + 1, "owned wait error was not injected");
+    test.fault = HostFault::none;
+    require_slot_refusal([] { return detail::make_iokit(true); });
+    require_slot_refusal([] { return NBDirectComputeEngine::create_if_enabled(); });
+    require_slot_refusal([] { return detail::borrow_iokit(connection_port); });
+    require(test.open_attempts == 1, "reclaim after owned teardown called IOServiceOpen");
+    std::cout << "Owned teardown " << scenario << ": clean close, all three reclaims refused, zero second IOServiceOpen calls\n";
+}
+
 void verify_owner_lifetime(FakeKernel& test, const NativeAdrenoDirectSession& session,
                            uint64_t legacy_address, const char *spirv, HostFault fault)
 {
@@ -353,28 +412,12 @@ void verify_owner_lifetime(FakeKernel& test, const NativeAdrenoDirectSession& se
             Binding{2, engine->borrow_buffer(legacy_address + 4096, 4096, output_owner), 0, 4096},
         };
         const auto program = engine->compile(commands);
-        bool submit_failed = false;
-        try {
-            fence = engine->dispatch(program, buffers, {1, 1, 1});
-        } catch (const std::runtime_error&) {
-            submit_failed = true;
-        }
-        require(submit_failed == (fault == HostFault::submit_reply), "unexpected submit result");
+        fence = submit_with_fault(*engine, program, buffers, fault);
     }
     require(first_owner.use_count() > 0 && second_owner.use_count() > 0,
             "pending work dropped the borrowed Metal owners");
     const unsigned before_wait = test.waits;
-    if (fault == HostFault::wait_timeout)
-        require(!engine->wait(fence, std::chrono::nanoseconds(1)), "fixture fence failed to time out");
-    if (fault == HostFault::wait_error) {
-        bool wait_failed = false;
-        try {
-            engine->wait(fence);
-        } catch (const std::runtime_error&) {
-            wait_failed = true;
-        }
-        require(wait_failed, "fixture did not propagate the wait transport error");
-    }
+    wait_with_fault(*engine, fence, fault);
     engine.reset();
     if (fault == HostFault::none) {
         require(test.waits > before_wait && first_owner.expired() && second_owner.expired() &&
@@ -648,13 +691,21 @@ int main(int argc, char **argv)
         const std::string_view option = argc == 3 || argc == 4 ? argv[2] : "";
         const bool disabled_icd = argc == 3 && option == "--direct-disabled";
         const bool slots = argc == 3 && option == "--connection-slot";
-        const bool owners = argc == 4 && (option == "--retired" || option == "--timeout" ||
-                                         option == "--wait-error" || option == "--submit-reply");
+        const bool owned = argc == 4 && option.starts_with("--owned-");
+        const auto lifetime = owned ? option.substr(8) : option.starts_with("--") ? option.substr(2) : "";
+        const auto fault = lifetime == "timeout" ? HostFault::wait_timeout :
+                           lifetime == "wait-error" ? HostFault::wait_error :
+                           lifetime == "submit-reply" ? HostFault::submit_reply : HostFault::none;
+        const bool owners = argc == 4 && (fault != HostFault::none || option == "--retired");
         require(argc == 2 || argc == 5 || cycles || disabled_bundle || disabled_icd || slots || owners,
                 "expected ICD, bundle fixture, connection-slot test, or owner lifetime fixture");
         auto *test = symbol<FakeKernel *(*)(bool)>(RTLD_DEFAULT, "piano_host_fake_kernel")(argc >= 5);
         if (slots) {
             verify_connection_slot(*test);
+            return 0;
+        }
+        if (owned) {
+            verify_owned_abandon(*test, argv[3], fault, lifetime);
             return 0;
         }
         if (argc >= 5) {
@@ -754,9 +805,6 @@ int main(int argc, char **argv)
                 maps.back().iova + allocation.allocationSize == borrowed.direct_base,
                 "Turnip replayable allocation did not stop at the direct reservation");
         if (owners) {
-            const auto fault = option == "--timeout" ? HostFault::wait_timeout :
-                               option == "--wait-error" ? HostFault::wait_error :
-                               option == "--submit-reply" ? HostFault::submit_reply : HostFault::none;
             verify_owner_lifetime(*test, borrowed, maps.back().iova, argv[3], fault);
             if (fault != HostFault::none)
                 return 0; // Keep the simulated ICD and BO live until process exit.

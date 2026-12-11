@@ -34,6 +34,9 @@ glslangValidator -V "$root/tooling/metal/direct-a830/kernels/vector-add.comp" -o
 for lifetime in --retired --timeout --wait-error --submit-reply; do
   "${host_env[@]}" "${on[@]}" "$host" "$1" "$lifetime" "$out/vector-add.spv"
 done
+for fault in --owned-timeout --owned-wait-error --owned-submit-reply; do
+  "${host_env[@]}" "${on[@]}" "$host" "$1" "$fault" "$out/vector-add.spv"
+done
 
 run_disabled() {
   local name=$1
