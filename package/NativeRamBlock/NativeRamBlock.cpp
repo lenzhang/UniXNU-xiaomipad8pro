@@ -1802,12 +1802,15 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
     // One request at a time may run several commands in flight: reads, cached overwrites and batch-mode first touches of
     // whole pages. The write-through path (data FUA, then bitmap FUA) never splits.
     uint8_t *lanes[DirectSplit::kMaxLanes] = {scratch.data};
+    const uint32_t zeroCopyMode = __atomic_load_n(&zeroCopyOn, __ATOMIC_RELAXED);
+    const bool zeroCopyArmed = zeroCopyMode == 2 || (zeroCopyMode == 1 && !write);
     // Only this request's admission stage joins the extra lanes. The other
     // admission stages can be smaller without limiting this request.
     const uint32_t lanePages = DirectSplit::lanePages(&scratch, 1, splitPages);
+    const uint32_t runPages = DirectSplit::maxRunPages(lanePages, write, zeroCopyArmed);
     int splitIndex = -1;
     const bool split = splitLanes > 1 && slot >= 0 && !request.exclusive && (!write || cachedWrite || batchWrite) &&
-                       !asyncEnabled && DirectSplit::worthwhile(offset, bytes, lanePages, splitLanes) &&
+                       !asyncEnabled && DirectSplit::worthwhile(offset, bytes, runPages, splitLanes) &&
                        (splitIndex = splitPreset >= 0 ? splitPreset : splitTake()) >= 0;
     // ufs-qos: a set reserved at the hand-off that this request turned out not to use goes back.
     if (splitPreset >= 0 && !split) splitGive(splitPreset, false);
@@ -1817,17 +1820,16 @@ NativeRamBlock::DirectResult NativeRamBlock::executeDirect(DirectEnv &env, Direc
       store.client = buffer;
       __atomic_fetch_add(&splitRequests, 1, __ATOMIC_RELAXED);
     }
-    const uint32_t zeroCopyMode = __atomic_load_n(&zeroCopyOn, __ATOMIC_RELAXED);
-    const bool zeroCopy = split && (zeroCopyMode == 2 || (zeroCopyMode == 1 && !write));
+    const bool zeroCopy = split && zeroCopyArmed;
     auto serve = [&](const auto &seed) {
       if (zeroCopy && batchWrite)
-        return DirectSplit::run<true>(seed, overlay, store, lanes, splitLanes, lanePages, write, offset, bytes, bops, &storeError, touched);
+        return DirectSplit::run<true>(seed, overlay, store, lanes, splitLanes, runPages, write, offset, bytes, bops, &storeError, touched);
       if (zeroCopy)
-        return DirectSplit::run<true>(seed, overlay, store, lanes, splitLanes, lanePages, write, offset, bytes, bops, &storeError, cached);
+        return DirectSplit::run<true>(seed, overlay, store, lanes, splitLanes, runPages, write, offset, bytes, bops, &storeError, cached);
       if (split && batchWrite)
-        return DirectSplit::run(seed, overlay, store, lanes, splitLanes, lanePages, write, offset, bytes, bops, &storeError, touched);
+        return DirectSplit::run(seed, overlay, store, lanes, splitLanes, runPages, write, offset, bytes, bops, &storeError, touched);
       if (split)
-        return DirectSplit::run(seed, overlay, store, lanes, splitLanes, lanePages, write, offset, bytes, bops, &storeError, cached);
+        return DirectSplit::run(seed, overlay, store, lanes, splitLanes, runPages, write, offset, bytes, bops, &storeError, cached);
       if (cachedWrite)
         return directDiskIOWithPolicy(seed, overlay, store, scratch.data, scratch.pages, write, offset, bytes, bops, &storeError, cached);
       if (batchWrite)

@@ -5,10 +5,9 @@
 
 // data-store-split=N: one large request served with up to N store commands in flight instead of a serial chain.
 //
-// directDiskIOWithPolicy issues one run, waits for it, copies, and only then issues the next. Here the request is cut into runs
-// bounded by the staging buffers, but each run has
-// its own stage (a lane) and its command is started without waiting for the previous one. Runs are retired in the order they were
-// started. A read copies its stage into the request buffer when it retires; a write copies from the buffer before it starts.
+// directDiskIOWithPolicy issues one run, waits for it, copies, and only then issues the next. Here each run has its own lane and
+// starts without waiting for the previous one. Runs retire in start order. For staged runs, a read copies into the request buffer
+// when it retires and a write copies from the buffer before it starts.
 //
 // Only whole-page requests take this path, and only writes whose policy has no per-run durability step (cached overwrites and the
 // batch mode's first touches): the write-through path (data FUA, then bitmap FUA) keeps its serial order.
@@ -36,9 +35,15 @@ struct DirectSplit {
     return pages;
   }
 
+  // NativeUfs/RootCommands.h's legacy UCD has kMaxPrds = 64. A scattered client buffer can need one PRD per 4 KiB page.
+  static constexpr uint32_t kUfsMaxLendablePages = 64;
+  static uint32_t maxRunPages(uint32_t lanePages, bool write, bool zeroCopy) {
+    return !write && zeroCopy && lanePages > kUfsMaxLendablePages ? kUfsMaxLendablePages : lanePages;
+  }
+
   // Whole pages and at least two runs: anything else has nothing to overlap.
-  static bool worthwhile(uint64_t offset, uint64_t length, uint32_t stagePages, unsigned lanes) {
-    return lanes > 1 && stagePages && !(offset & 4095) && !(length & 4095) && length > (uint64_t) stagePages * 4096;
+  static bool worthwhile(uint64_t offset, uint64_t length, uint32_t runPages, unsigned lanes) {
+    return lanes > 1 && runPages && !(offset & 4095) && !(length & 4095) && length > (uint64_t) runPages * 4096;
   }
 
   // UniXNU-piano 2026-11-29 (ufs-qos, data-store-zero-copy): kDirect tries each run straight in or out of the request's own pages
@@ -46,12 +51,12 @@ struct DirectSplit {
   // request: 1 in flight (nothing to copy), 0 no free slot, 2 not lendable (this run goes through its stage as before), -1 failed.
   // The lane's stage is then unused; its end is the same call. Without kDirect nothing changes.
   template<bool kDirect = false, class Seed, class Store, class Buf, class Policy>
-  static uint64_t run(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *const *stage, unsigned lanes, uint32_t stagePages,
+  static uint64_t run(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *const *stage, unsigned lanes, uint32_t runPages,
                       bool write, uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Policy &policy)
   {
     static const uint8_t zero[4096] = {};
     *storeError = false;
-    if (!worthwhile(offset, length, stagePages, lanes) || lanes > kMaxLanes) return 0;
+    if (!worthwhile(offset, length, runPages, lanes) || lanes > kMaxLanes) return 0;
     if (offset > seed.bytes || length > seed.bytes - offset) return 0;
     if (!ov.active || (write && ov.readOnly)) return 0;
     const uint64_t lastIndex = (offset + length - 1) / 4096;
@@ -92,8 +97,8 @@ struct DirectSplit {
         continue;
       }
       uint32_t n = 1;
-      if (write) while (n < stagePages && (uint64_t) (n + 1) * 4096 <= length - done) ++n;
-      else while (n < stagePages && index + n <= lastIndex && policy.has(index + n)) ++n;
+      if (write) while (n < runPages && (uint64_t) (n + 1) * 4096 <= length - done) ++n;
+      else while (n < runPages && index + n <= lastIndex && policy.has(index + n)) ++n;
       const uint64_t bytes = (uint64_t) n * 4096;
       if (!freeLanes) { retire(); continue; }
       const unsigned lane = static_cast<unsigned>(__builtin_ctz(freeLanes));
