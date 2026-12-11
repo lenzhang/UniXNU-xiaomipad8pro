@@ -1982,6 +1982,7 @@ void iosurfaceGeometryContract() {
         const size_t at = 0x88 + p * 0x98;
         reject(at + 0x30, 0, 2);
         reject(at + 0x30, 2, 2);
+        reject(at + 0x30, 257, 2);
       }
       for (unsigned p = 1; p < 3; ++p) {
         const size_t at = 0x88 + p * 0x98;
@@ -1991,9 +1992,10 @@ void iosurfaceGeometryContract() {
         reject(at + 0x20, UINT64_MAX);
       }
       reject(0x1b8 + 8, fixture.rows(2) - 1);
+      assert(vtcontract::encoderSurfaceResult(record.data(), record.size(), id, parsed, g.width, g.height, false));
       const vtcontract::EncoderSurfaceMapping mapping(parsed);
-      ++parsed.plane[2].stride;
-      assert(!mapping.matches(parsed));
+      --parsed.plane[2].stride;
+      assert(vtcontract::encoderSurface(parsed, id, g.width, g.height, false) && !mapping.matches(parsed));
     }
   };
 

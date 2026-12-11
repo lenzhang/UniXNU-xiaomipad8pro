@@ -831,6 +831,13 @@ static void sessionTests()
 static void vtStreamingTests()
 {
   {
+    Run r(640, 480);
+    r.t.streaming = r.peer.streaming = r.t.set.fullRange = true;
+    CHECK(!r.t.startSession());
+    CHECK(r.peer.sent[6].type == PropColorInfo && r.peer.sent[6].v0 == 0x36000003);
+    CHECK(!r.t.shutdown() && r.t.r.closed);
+  }
+  {
     Run r(1920, 1080);
     r.t.streaming = r.peer.streaming = r.peer.dma.mixedArena = true;
     r.peer.outputOffset = 3;  // the cache acquire includes partial edge lines
