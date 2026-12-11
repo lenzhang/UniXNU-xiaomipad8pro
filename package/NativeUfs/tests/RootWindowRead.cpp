@@ -11,7 +11,6 @@ using IOReturn = uint32_t;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = 0xe00002c2, kIOReturnIOError = 0xe00002ca;
 #include "../RootTransportLayout.h"
 #include "../RootWindowRead.h"
-constexpr uint32_t kXferMax = 1U << 20;   // RootCommands.h: one command's most, the biggest bounce native-ufs-bounce gives
 
 namespace {
 uint8_t deviceByte (uint64_t offset) { return uint8_t ((offset * 2654435761ULL) >> 13); }

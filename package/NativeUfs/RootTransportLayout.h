@@ -11,11 +11,15 @@ enum : uint32_t {
   kUcdOffset = 4096,
   kRspOffset = 512,
   kPrdtOffset = 1024,
-  kDataOffset = 8192,
+  kMaxPrds = 1024,
+  kPrdBytes = 16,
+  kPrdMax = 256U << 10,
+  kXferMax = 4U << 20,
+  kUcdStride = kPrdtOffset + kMaxPrds * kPrdBytes,
+  kDataOffset = (kUcdOffset + kUcdStride + 4095) & ~4095U,
   kDataMax = 131072,
   kSlots = 32,
   kRegionSlots = 16,
-  kUcdStride = 2048,
   kExtraUcdOffset = kDataOffset + kDataMax,
   kExtraDataOffset = (kExtraUcdOffset + (kRegionSlots - 1) * kUcdStride + 4095) & ~4095U,
   kDmaBytes = kExtraDataOffset + (kRegionSlots - 1) * kDataMax,
@@ -34,5 +38,12 @@ static constexpr bool ufsRangeFitsRead10 (uint64_t first, uint64_t blocks)
 {
   return blocks && first <= UINT32_MAX && blocks - 1 <= UINT32_MAX - first;
 }
-static_assert (ufsSlotUcdOffset (kRegionSlots - 1) + kPrdtOffset + 16 <= kExtraDataOffset, "slot descriptors overlap data");
-static_assert (ufsSlotUtrdOffset (kRegionSlots - 1) + 32 <= kUcdOffset, "request list overlaps slot 0's descriptor");
+// Legacy UTRD dword 7 uses 16-bit PRDTO in dwords and 16-bit PRDTL in entries.
+static_assert (kPrdtOffset % 4 == 0 && kPrdtOffset / 4 <= UINT16_MAX && kMaxPrds <= UINT16_MAX);
+static_assert (kMaxPrds >= kXferMax / 4096 && kUcdStride % 128 == 0 && kUcdOffset % 128 == 0);
+static_assert (kRspOffset + 512 <= kPrdtOffset && kUcdOffset + kUcdStride <= kDataOffset);
+static_assert (ufsSlotUcdOffset (kRegionSlots - 1) + kUcdStride <= kExtraDataOffset);
+static_assert (ufsSlotUtrdOffset (kRegionSlots - 1) + 32 <= kUcdOffset);
+static_assert (ufsSlotDataOffset (0) + kDataMax == kDmaBytesOneSlot);
+static_assert (ufsSlotDataOffset (7) + kDataMax == kDmaBytesEightSlots);
+static_assert (ufsSlotDataOffset (kRegionSlots - 1) + kDataMax == kDmaBytes);

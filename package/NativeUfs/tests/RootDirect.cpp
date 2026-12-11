@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // UniXNU-piano (2026-11-14): native-ufs-direct's command path against the model (UfsModel.h): the PRDT built from a client buffer's
-// physical segments (hostPrdsFromSegments: what qualifies, merging, the 256 KiB entry limit, the 64-entry table, the stream's reach)
+// physical segments (hostPrdsFromSegments: what qualifies, merging, the 256 KiB entry limit, the 1024-entry table, the stream's reach)
 // and the READ(10) that DMAs into them (hostReadPrd: the table in the command descriptor, no cache maintenance of the data by the
 // command path, busy retries, bad arguments refused before anything reaches the controller).
 #include "UfsModel.h"
@@ -28,21 +28,23 @@ constexpr uint64_t kLimit = 1ULL << 36;
 
 int main ()
 {
-  UfsPrd prd[kMaxPrds];
-  // One contiguous MiB: four entries of 256 KiB.
-  Segments contiguous = run (64, 16384, 0x880000000ULL, 16384);
-  assert (hostPrdsFromSegments (contiguous, 0, kXferMax, prd, kLimit) == 4);
-  for (unsigned i = 0; i < 4; ++i) assert (prd[i].addr == 0x880000000ULL + i * kPrdMax && prd[i].bytes == kPrdMax);
-  // 64 scattered 16 KiB pages: 64 entries; at an offset, the pieces it covers.
-  Segments scattered = run (128, 16384, 0x880000000ULL, 65536);
-  assert (hostPrdsFromSegments (scattered, 0, kXferMax, prd, kLimit) == 64);
-  for (unsigned i = 0; i < 64; ++i) assert (prd[i].addr == 0x880000000ULL + i * 65536ULL && prd[i].bytes == 16384);
+  std::vector<UfsPrd> tableStorage (kMaxPrds);
+  UfsPrd *prd = tableStorage.data ();
+  // Four contiguous MiB: sixteen entries of 256 KiB.
+  Segments contiguous = run (256, 16384, 0x880000000ULL, 16384);
+  assert (hostPrdsFromSegments (contiguous, 0, kXferMax, prd, kLimit) == 16);
+  for (unsigned i = 0; i < 16; ++i) assert (prd[i].addr == 0x880000000ULL + i * kPrdMax && prd[i].bytes == kPrdMax);
+  // 256 scattered 16 KiB pages: 256 entries; at an offset, the pieces it covers.
+  Segments scattered = run (256, 16384, 0x880000000ULL, 65536);
+  assert (hostPrdsFromSegments (scattered, 0, kXferMax, prd, kLimit) == 256);
+  for (unsigned i = 0; i < 256; ++i) assert (prd[i].addr == 0x880000000ULL + i * 65536ULL && prd[i].bytes == 16384);
   assert (hostPrdsFromSegments (scattered, 4096, 8192, prd, kLimit) == 1 && prd[0].addr == 0x880001000ULL && prd[0].bytes == 8192);
   assert (hostPrdsFromSegments (scattered, 12288, 8192, prd, kLimit) == 2 && prd[1].addr == 0x880010000ULL && prd[1].bytes == 4096);
-  // 65 scattered pages do not fit one table; a request beyond one command or not whole pages never qualifies.
-  Segments pages = run (300, 4096, 0x880000000ULL, 8192);
-  assert (hostPrdsFromSegments (pages, 0, 64 * 4096, prd, kLimit) == 64);
-  assert (hostPrdsFromSegments (pages, 0, 65 * 4096, prd, kLimit) == 0);
+  Segments pages = run (kMaxPrds + 1, 4096, 0x880000000ULL, 8192);
+  assert (hostPrdsFromSegments (pages, 0, kXferMax, prd, kLimit) == kMaxPrds);
+  for (unsigned i = 0; i < kMaxPrds; ++i)
+    assert (prd[i].addr == 0x880000000ULL + i * 8192ULL && prd[i].bytes == 4096);
+  assert (hostPrdsFromSegments (pages, 0, kXferMax + 4096, prd, kLimit) == 0);
   assert (hostPrdsFromSegments (contiguous, 0, kXferMax + 4096, prd, kLimit) == 0);
   assert (hostPrdsFromSegments (contiguous, 0, 6144, prd, kLimit) == 0);
   assert (hostPrdsFromSegments (contiguous, 0, 0, prd, kLimit) == 0);
@@ -60,8 +62,8 @@ int main ()
   assert (hostPrdsFromSegments (contiguous, 0, 32768, prd, 0x880008000ULL) == 1);
   // Adjacent segments merge up to the entry limit, then a new entry starts.
   Segments adjacent = run (20, 65536, 0x900000000ULL, 65536);
-  assert (hostPrdsFromSegments (adjacent, 0, 20 * 65536ULL > kXferMax ? kXferMax : 20 * 65536ULL, prd, kLimit) == 4);
-  puts ("PASS: direct PRDT: contiguous and scattered pages, offsets, the 64-entry table and 256 KiB entries, whole pages only, the "
+  assert (hostPrdsFromSegments (adjacent, 0, 20 * 65536ULL, prd, kLimit) == 5);
+  puts ("PASS: direct PRDT: contiguous and scattered pages, offsets, the 1024-entry table and 256 KiB entries, whole pages only, the "
         "stream's reach, merging");
 
   // hostReadPrd: one READ(10) with the table in the command descriptor; the command path cleans only its own entry and descriptor.
@@ -82,7 +84,7 @@ int main ()
   assert (gSlotFree == (1U << (kRegionSlots - 1)) - 1);
   // The same read through the slot's data area cleans the data too (the control).
   const unsigned before2 = m.releases;
-  std::array<uint8_t, 4096> out;
+  std::vector<uint8_t> out (4096);
   assert (hostRead4k (0, 9, 1, out.data ()) == 0 && m.releases - before2 == 3);
   // Refused before the controller: a table that does not add up, none, too many blocks, past the last LBA.
   const unsigned writes = m.writes;

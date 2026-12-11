@@ -12,6 +12,7 @@ constexpr uint64_t kSegmentBytes = 64U << 10;
 
 struct Window {
   std::vector<uint8_t> media, client, bounce;
+  std::vector<UfsPrd> table = std::vector<UfsPrd> (kMaxPrds);
   uint64_t clientAt = 0, holeAt = UINT64_MAX;
   uint64_t copied = 0, direct = 0;
   unsigned prepares = 0, completes = 0, maps = 0, flushes = 0, commands = 0, bounces = 0, verified = 0;
@@ -85,7 +86,7 @@ struct Window {
   UfsWindowResult run (UfsDirectReadMode mode, uint64_t block, uint64_t count, uint64_t limit = kLimit) {
     requestStart = block * 512;
     UfsWindowResult result;
-    if (!ufsReadDirect (*this, *this, mode, kAbsolute, media.size (), block, count, limit, result, held))
+    if (!ufsReadDirect (*this, *this, mode, kAbsolute, media.size (), block, count, limit, table.data (), result, held))
       result = ufsReadWindow (*this, kAbsolute, media.size (), block, count, bounce.data (), kXferMax, result.done);
     return result;
   }
@@ -114,7 +115,7 @@ void testWindow ()
   assert (direct.maps == 2 * kXferMax / kSegmentBytes + 1 && direct.commands == 3 && direct.flushes == 6);
   assert (direct.direct == length && !direct.copied && !direct.bounces && !direct.verified);
 
-  // The second command cannot map. The first MiB is already visible, so bounce reads and copies only the suffix.
+  // The second command cannot map. The first 4 MiB are already visible, so bounce reads and copies only the suffix.
   Window hole (length + 4096);
   hole.holeAt = kXferMax;
   expectBytes (hole, hole.run (on, block, sectors), 4096, length);

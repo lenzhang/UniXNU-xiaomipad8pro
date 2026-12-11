@@ -15,7 +15,7 @@ const uint64_t kBlocks = persist::windowBlocks (kPages);
 const uint64_t kFirst = UINT32_MAX - kBlocks + 1;
 const uint8_t kDigest[32] = {0x65};
 using Block = std::array<uint8_t, kBlock>;
-static_assert (kLargeBytes == kXferMax && kDirectStagePages * kBlock == kDataMax);
+static_assert (kDirectStagePages * kBlock == kDataMax);
 constexpr uintptr_t kStageOffset = 512 * 1024;
 static_assert (kStageOffset + kLargeBytes + 1 < sizeof (memory));
 uint8_t *const stage = memory + kStageOffset;
@@ -202,9 +202,9 @@ void checkPrds (Medium &medium)
     memcpy (stage, expected.data.data (), kLargeBytes);
     bool live = true;
     assert (hostWrite4k (0, lba, pages, stage, true, &live) == kIOReturnSuccess && !live);
-    const unsigned commands = runPages > 1 ? 1 : pages / kDirectStagePages;
-    const unsigned entries = runPages == 4 ? kMaxPrds : runPages == pages ? kLargeBytes / kPrdMax :
-                             runPages == 1 ? kDirectStagePages : 1;
+    const unsigned commands = runPages ? 1 : pages / kDirectStagePages;
+    const unsigned entries = runPages == 4 ? pages / 4 : runPages == pages ? kLargeBytes / kPrdMax :
+                             runPages == 1 ? pages : 1;
     assert (medium.writes == commands && m.lastPrds.size () == entries);
     unsigned page = pages - pages / commands;
     for (const auto prd : m.lastPrds) {
@@ -217,8 +217,7 @@ void checkPrds (Medium &medium)
     assert (medium.reads == commands && std::equal (expected.data.begin (), expected.data.end (), stage));
   }
   medium.connect ();
-  // A single unreachable tail page makes the full PRDT ineligible. The first
-  // seven chunks may still use DMA, while the last chunk uses the slot bounce.
+  // A single unreachable tail page makes the full PRDT ineligible.
   setupDma (pages, pages - 1);
   assert (hostRead4k (0, lba, pages, stage) == kIOReturnSuccess);  // untracked always bounces
   assert (medium.reads == 8);
@@ -232,7 +231,7 @@ void checkPrds (Medium &medium)
   const unsigned submitted = m.doorbells;
   assert (hostWrite4k (0, UINT32_MAX, 2, stage, true, &live) == kIOReturnBadArgument);
   assert (hostWrite4k (1, lba, pages, stage, true, &live) == kIOReturnBadArgument);
-  assert (hostWrite4k (0, lba, pages + 1, stage, true, &live) == kIOReturnBadArgument);
+  assert (hostWrite4k (0, lba, kXferMax / kBlock + 1, stage, true, &live) == kIOReturnBadArgument);
   assert (hostWrite4k (0, kFirst - 1, pages, stage, true, &live) == kIOReturnBadArgument);
   assert (m.doorbells == submitted && !live);
   medium.checkGuards ();
@@ -580,7 +579,7 @@ void checkPages ()
             kIOReturnSuccess && !notLendable && ops[k].pages);
   }
   assert (flushes == lanes && medium.writes == lanes && gSlotsBusy == lanes);
-  for (unsigned k = 0; k < lanes; ++k) { Seg seg { uint64_t (k) * pages * kBlock }; assert (hostStoreEndPages (ops[k], seg, flush, UINT64_MAX, &live) == kIOReturnSuccess && !live); }
+  for (unsigned k = 0; k < lanes; ++k) assert (hostStoreEndPages (ops[k], flush, &live) == kIOReturnSuccess && !live);
   assert (flushes == lanes && !gSlotsBusy);                                       // a write needs no flush after
   // Read them back into zeroed (dirty) pages: a flush before and one after each, the data the device wrote.
   memset (stage, 0, expected.data.size ());
@@ -590,7 +589,7 @@ void checkPages ()
     assert (hostStoreBeginPages (ops[k], lba + k * pages, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) ==
             kIOReturnSuccess);
   }
-  for (unsigned k = 0; k < lanes; ++k) { Seg seg { uint64_t (k) * pages * kBlock }; assert (hostStoreEndPages (ops[k], seg, flush, UINT64_MAX, &live) == kIOReturnSuccess && !live); }
+  for (unsigned k = 0; k < lanes; ++k) assert (hostStoreEndPages (ops[k], flush, &live) == kIOReturnSuccess && !live);
   assert (flushes == 3 * lanes && medium.reads == lanes && std::equal (expected.data.begin (), expected.data.end (), stage));
   // A page the stream cannot reach: not lendable, nothing rung, no slot taken.
   setupDma (4, 3);
@@ -602,7 +601,7 @@ void checkPages ()
   ufs_test_slots (2);
   { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) == kIOReturnSuccess); }
   { Seg seg { pages * kBlock }; assert (hostStoreBeginPages (ops[1], lba + pages, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) == kIOReturnBusy && !notLendable); }
-  { Seg seg { 0 }; assert (hostStoreEndPages (ops[0], seg, flush, UINT64_MAX, &live) == kIOReturnSuccess); }
+  assert (hostStoreEndPages (ops[0], flush, &live) == kIOReturnSuccess);
   ufs_test_slots (kRegionSlots);
   // BUSY: sent again on the same slot after a new flush.
   medium.connect ();
@@ -610,13 +609,13 @@ void checkPages ()
   m.busyLeft = 2;
   flushes = 0;
   { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) == kIOReturnSuccess);
-    assert (hostStoreEndPages (ops[0], seg, flush, UINT64_MAX, &live) == kIOReturnSuccess && !live && flushes == 4 && !gSlotsBusy); }
+    assert (hostStoreEndPages (ops[0], flush, &live) == kIOReturnSuccess && !live && flushes == 4 && !gSlotsBusy); }
   // A command that never completes: live, no flush after it (the controller may still write the pages), the transport quarantined.
   medium.connect ();
   m.fault = Fault::Timeout;
   flushes = 0;
   { Seg seg { 0 }; assert (hostStoreBeginPages (ops[0], lba, pages, seg, flush, UINT64_MAX, false, false, false, &notLendable) == kIOReturnSuccess);
-    assert (hostStoreEndPages (ops[0], seg, flush, UINT64_MAX, &live) != kIOReturnSuccess && live && flushes == 1 && !gSlotsBusy); }
+    assert (hostStoreEndPages (ops[0], flush, &live) != kIOReturnSuccess && live && flushes == 1 && !gSlotsBusy); }
   assertQuarantined ();
   medium.checkGuards ();
   printf ("  PASS zero-copy store commands: client pages written and read back with a flush before each and after each read, not "

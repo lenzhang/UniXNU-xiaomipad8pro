@@ -7,7 +7,7 @@ enum class UfsDirectReadMode { Off, Legacy, Fallback };
 // A command that may still own pages returns true with held set. The caller must keep the descriptor and withhold completion.
 template <class Ops, class Segments>
 static bool ufsReadDirect (Ops &ops, Segments &segments, UfsDirectReadMode mode, uint64_t absolute, uint64_t bytes,
-                           uint64_t block, uint64_t count, uint64_t dmaLimit, UfsWindowResult &result, bool &held)
+                           uint64_t block, uint64_t count, uint64_t dmaLimit, UfsPrd *prd, UfsWindowResult &result, bool &held)
 {
   result = { kIOReturnSuccess, 0 };
   held = false;
@@ -16,7 +16,6 @@ static bool ufsReadDirect (Ops &ops, Segments &segments, UfsDirectReadMode mode,
   const uint64_t start = absolute + block * 512, length = count * 512;
   if (((start | length) & 4095) || !dmaLimit || !ops.prepare ()) return false;
 
-  UfsPrd prd[kMaxPrds];
   const auto pieceBytes = [length] (uint64_t at) { return length - at < kXferMax ? length - at : kXferMax; };
   const bool legacy = mode == UfsDirectReadMode::Legacy;
   if (legacy) {

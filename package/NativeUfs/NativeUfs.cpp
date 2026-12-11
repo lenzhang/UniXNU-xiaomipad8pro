@@ -1207,7 +1207,7 @@ static bool hostIrqIssue (uint32_t bit)
 //   native-ufs-fast=1        async 8, bounce 1024, maxio 1024, nap 25 (each explicit switch above wins; not direct).
 static bool gPerf = false;
 static unsigned gReadWorkers = 0;
-static uint32_t gBounceBytes = kDataMax, gMaxIoBytes = 0, gNapUs = 0, gNapSpinUs = 30;
+static uint32_t gBounceBytes = kDataMax, gMaxIoBytes = kXferMax, gNapUs = 0, gNapSpinUs = 30;
 static UfsAtomicField<uint32_t> gSpinUs = 200;
 static uint64_t gNapSpinTicks = 0;
 static constexpr unsigned kReadWorkersMax = 31;   // UniXNU-piano 2026-11-29 (ufs-slots): was 16
@@ -2602,10 +2602,9 @@ extern "C" int native_ufs_store_begin (uint64_t rel, uint32_t blocks, const void
 }
 
 // UniXNU-piano 2026-11-29 (ufs-qos, data-store-zero-copy): native_ufs_store_begin's twin for a client's pages (`md` at byte `offset`):
-// 1 in flight, 0 no free slot, 2 not lendable (not whole pages the stream reaches: the caller uses its stage), -1 refused. The
-// descriptor is prepared (wired) and retained until the end; a command that may still own its pages keeps both for good, as
-// native-ufs-direct keeps a window read's (review N2). The pages are cleaned and invalidated by physical address before, and after a
-// read again (hostFlushPhys), so the client's cache never shares a line with the transfer.
+// 1 in flight, 0 no free slot, 2 use a stage, -1 refused. Caller-owned descriptors
+// are eligible for reads. The caller must withhold completion if the command
+// may still DMA. The descriptor stays wired and retained in that case.
 struct DescriptorSegments {
   IOMemoryDescriptor *md;
   uint64_t base;
@@ -2621,19 +2620,21 @@ struct StoreFlush { void operator() (const UfsPrd *prd, unsigned prds) { hostFlu
 extern "C" int native_ufs_store_begin_pages (uint64_t rel, uint32_t blocks, IOMemoryDescriptor *md, uint64_t offset, unsigned flags,
                                              native_ufs_store_op *handle)
 {
-  const bool write = flags & 1;
-  if (!handle || !md || (write && !StoreWindow::canWrite (storeMode ()))) return -1;
+  if (!handle || !md) return -1;
+  // Wiring does not give the driver a private, immutable write source.
+  if (flags & 1) return 2;
   const uint64_t size = gStoreRegionBlocks;
   const StoreWindow window = { gStoreRegionFirst, size };
   if (!size || !blocks || !window.contains (rel, blocks)) return -1;
-  if (!gDmaLimit || blocks > kXferMax / 4096 || offset + uint64_t (blocks) * 4096 > md->getLength ()) return 2;
+  const uint64_t length = md->getLength ();
+  if (!gDmaLimit || blocks > kXferMax / 4096 || offset > length || uint64_t (blocks) * 4096 > length - offset) return 2;
   if (md->prepare () != kIOReturnSuccess) return 2;
   UfsStoreOp &op = *reinterpret_cast<UfsStoreOp *> (handle);
   op.started = mach_absolute_time ();
   DescriptorSegments segments = { md, offset };
   StoreFlush flush;
   bool notLendable = false;
-  const IOReturn status = hostStoreBeginPages (op, window.first + rel, blocks, segments, flush, gDmaLimit, write, flags & 2, flags & 4,
+  const IOReturn status = hostStoreBeginPages (op, window.first + rel, blocks, segments, flush, gDmaLimit, false, false, flags & 4,
                                                &notLendable);
   if (status != kIOReturnSuccess) {
     md->complete ();
@@ -2641,7 +2642,6 @@ extern "C" int native_ufs_store_begin_pages (uint64_t rel, uint32_t blocks, IOMe
   }
   md->retain ();
   op.source = md;
-  op.sourceOffset = offset;
   return 1;
 }
 
@@ -2652,9 +2652,8 @@ extern "C" int native_ufs_store_end (native_ufs_store_op *handle, bool *live)
   int ok;
   if (op.pages) {
     IOMemoryDescriptor *md = static_cast<IOMemoryDescriptor *> (op.source);
-    DescriptorSegments segments = { md, op.sourceOffset };
     StoreFlush flush;
-    ok = hostStoreEndPages (op, segments, flush, gDmaLimit, &held) == kIOReturnSuccess;
+    ok = hostStoreEndPages (op, flush, &held) == kIOReturnSuccess;
     if (!held) { md->complete (); md->release (); }   // held: the controller may still own the pages: wired and retained for good
     op.pages = false;
   } else {
@@ -3543,12 +3542,15 @@ bool NativeUfsBlock::start (IOService *provider)
   }
   online = true;
   if (product[0] && !pianodisk::publish (this, product, "1.0")) product[0] = 0;   // internal, UFS, solid state (PianoDiskIdentity.h)
-  // native-ufs-maxio=KiB: the read size the layers above may send (IOBlockStorageDriver, the BSD client's DKIOCGETMAXBYTECOUNTREAD that
-  // sizes the file systems' clusters); set before registerService, which starts IOBlockStorageDriver. Write keys stay absent.
-  if (gMaxIoBytes) {
-    setProperty (kIOMaximumByteCountReadKey, gMaxIoBytes, 64);
-    setProperty (kIOMaximumBlockCountReadKey, gMaxIoBytes / 512, 64);
-  }
+  // native-ufs-maxio=KiB still overrides the read limit. These windows publish 512-byte logical blocks.
+  setProperty (kIOMaximumByteCountReadKey, gMaxIoBytes, 64);
+  setProperty (kIOMaximumByteCountWriteKey, kXferMax, 64);
+  setProperty (kIOMaximumBlockCountReadKey, gMaxIoBytes / 512, 64);
+  setProperty (kIOMaximumBlockCountWriteKey, kXferMax / 512, 64);
+  setProperty (kIOMaximumSegmentCountReadKey, kMaxPrds, 64);
+  setProperty (kIOMaximumSegmentCountWriteKey, kMaxPrds, 64);
+  setProperty (kIOMaximumSegmentByteCountReadKey, kPrdMax, 64);
+  setProperty (kIOMaximumSegmentByteCountWriteKey, kPrdMax, 64);
   registerService ();
   return true;
 }
@@ -3706,7 +3708,13 @@ bool NativeUfsBlock::readDirect (IOMemoryDescriptor *buffer, UInt64 block, UInt6
   } operations = { buffer };
   DescriptorSegments segments = { buffer, 0 };
   const uint64_t directStart = hostPerfNow ();
-  const bool handled = ufsReadDirect (operations, segments, gDirectReadMode, absolute, bytes, block, count, gDmaLimit, *outcome, *held);
+  // The window preflight has no transport slot. One request owns this CPU-only table.
+  constexpr size_t prdBytes = sizeof (UfsPrd) * kMaxPrds;
+  auto *prd = static_cast<UfsPrd *> (IOMalloc (prdBytes));
+  if (!prd) return false;
+  const bool handled = ufsReadDirect (operations, segments, gDirectReadMode, absolute, bytes, block, count, gDmaLimit, prd,
+                                      *outcome, *held);
+  IOFree (prd, prdBytes);
   if (handled || outcome->done) hostPerfSpan (kUfsPerfDirect, directStart, outcome->done);
   return handled;
 #endif
@@ -3718,7 +3726,8 @@ IOReturn NativeUfsBlock::writeWindow (IOMemoryDescriptor *buffer, UInt64 block, 
   *done = 0;
   const unsigned bounceIndex = takeBounce ();
   if (bounceIndex == kBounces) return kIOReturnNotReady;
-  uint8_t *bounce = bounces[bounceIndex];   // every bounce has at least kDataMax; writes use that much, as before
+  uint8_t *bounce = bounces[bounceIndex];
+  const uint32_t maxBlocks = bounceBytes[bounceIndex] / 4096;
   const uint64_t start = absolute + block * 512;
   uint64_t remaining = count * 512;
   IOReturn status = kIOReturnSuccess;
@@ -3726,7 +3735,7 @@ IOReturn NativeUfsBlock::writeWindow (IOMemoryDescriptor *buffer, UInt64 block, 
   while (remaining) {
     const uint64_t pos = start + *done, lba = pos / 4096, skip = pos % 4096;
     uint64_t blocks = (skip + remaining + 4095) / 4096;
-    if (blocks > kDataMax / 4096) blocks = kDataMax / 4096;
+    if (blocks > maxBlocks) blocks = maxBlocks;
     uint64_t usable = blocks * 4096 - skip;
     if (usable > remaining) usable = remaining;
     if (skip || (skip + usable) % 4096) {
@@ -4470,7 +4479,7 @@ bool NativeUfs::start (IOService *provider)
     uint32_t fast = 1, perf = 0, workers = 0, bounceKiB = 0, maxioKiB = 0, nap = 0, napSpin = 30, direct = 0, directRead = 1;
     PE_parse_boot_argn ("native-ufs-fast", &fast, sizeof (fast));
     fast = fast == 1;
-    if (fast) { workers = 8; bounceKiB = 1024; maxioKiB = 1024; nap = 25; }
+    if (fast) { workers = 8; bounceKiB = 1024; nap = 25; }
     PE_parse_boot_argn ("native-ufs-perf", &perf, sizeof (perf));
     PE_parse_boot_argn ("native-ufs-async", &workers, sizeof (workers));
     PE_parse_boot_argn ("native-ufs-bounce", &bounceKiB, sizeof (bounceKiB));
@@ -4492,7 +4501,7 @@ bool NativeUfs::start (IOService *provider)
     }
     if (workers > kReadWorkersMax) workers = kReadWorkersMax;
     gBounceBytes = bounceKiB > kDataMax / 1024 ? (bounceKiB >= kXferMax / 1024 ? kXferMax : (bounceKiB * 1024) & ~(kDataMax - 1)) : kDataMax;
-    gMaxIoBytes = maxioKiB >= 64 && maxioKiB <= 16384 ? maxioKiB * 1024 : 0;
+    gMaxIoBytes = maxioKiB >= 64 && maxioKiB <= 16384 ? maxioKiB * 1024 : kXferMax;
     gNapSpinUs = napSpin <= 1000 ? napSpin : 1000;
     nanoseconds_to_absolutetime (uint64_t (gNapSpinUs) * 1000, &gNapSpinTicks);
     gReadWorkers = readWorkersStart (workers);
