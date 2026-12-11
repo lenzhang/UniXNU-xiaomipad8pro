@@ -330,7 +330,10 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
-- (NSUInteger)maxBufferLength { return UINT64_C(1) << NativeAdrenoAbiMaxBoBytesShift; }
+- (NSUInteger)maxBufferLength
+{
+    return render::unwrap(gDirectDeviceState->backend->render).max_buffer_length();
+}
 - (uint64_t)recommendedMaxWorkingSetSize
 {
     // Metal resources use the lower aperture. Keep a share of unified RAM for other clients.

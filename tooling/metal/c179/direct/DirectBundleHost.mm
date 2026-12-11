@@ -117,6 +117,28 @@ void drawableCase(id<MTLDevice> device)
     puts("CAMetalLayer nil_drawable=0, texture=2048x1280, device limit=16384x16384");
 }
 
+void largeBufferCase(id<MTLDevice> device)
+{
+    constexpr size_t length = 573734912;
+    require(device.maxBufferLength == (UINT64_C(1) << 30), "Direct did not expose the queried 1 GiB limit");
+    void* memory = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    require(memory != MAP_FAILED, "map Feature Matching's no-copy range");
+    __block bool released = false;
+    @autoreleasepool {
+        id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:memory length:length
+            options:shared deallocator:^(void* pointer, NSUInteger bytes) {
+                munmap(pointer, bytes);
+                released = true;
+            }];
+        if (!buffer)
+            munmap(memory, length);
+        require(buffer && buffer.length == length && buffer.contents == memory,
+                "Direct rejected Feature Matching's no-copy range");
+    }
+    require(released, "Direct did not release the imported range");
+    printf("Imported and released %zu no-copy bytes from the queried 1 GiB limit\n", length);
+}
+
 template<class Fn> Fn symbol(const char* name)
 {
     auto address = dlsym(RTLD_DEFAULT, name);
@@ -1052,6 +1074,8 @@ int main(int argc, char** argv)
                 finish([[device newCommandQueue] commandBuffer]);
             } else if (scenario == "drawable") {
                 drawableCase(device);
+            } else if (scenario == "large-buffer") {
+                largeBufferCase(device);
             } else if (scenario == "pure-default") {
                 finish([[device newCommandQueue] commandBuffer]);
                 puts("Pure Direct opened without opt-in environment variables");

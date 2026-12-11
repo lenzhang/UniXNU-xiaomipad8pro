@@ -2,7 +2,6 @@
 #include "texture.hpp"
 
 #include "compiler.h"
-#include "NativeAdrenoABI.h"
 
 #include "fd6_hw.h"
 #include "a8xx_descriptors.xml.h"
@@ -57,14 +56,14 @@ tex::AddressMode hardware_address(uint32_t state)
 } // namespace
 
 std::shared_ptr<const ImageLayout> image_layout(uint32_t chip, PixelFormat format,
-                                                uint32_t width, uint32_t height, uint32_t row_bytes)
+                                                uint32_t width, uint32_t height, uint32_t row_bytes,
+                                                uint64_t max_bo_bytes)
 {
     const auto fmt = mesa_format(format);
     const uint64_t minimum = uint64_t(width) * util_format_get_blocksize(fmt);
-    constexpr uint64_t limit = UINT64_C(1) << NativeAdrenoAbiMaxBoBytesShift;
     if (!width || !height || width > 16384 || height > 16384 ||
         (row_bytes && row_bytes < minimum) ||
-        std::max<uint64_t>(minimum, row_bytes) * height > limit)
+        std::max<uint64_t>(minimum, row_bytes) * height > max_bo_bytes)
         throw std::invalid_argument("compute texture dimensions or pitch are out of range");
 
     const fd_dev_id id{.chip_id = chip};
@@ -75,7 +74,7 @@ std::shared_ptr<const ImageLayout> image_layout(uint32_t chip, PixelFormat forma
     auto image = std::make_shared<ImageLayout>();
     image->format = format;
     if (!fdl6_layout_image(&image->layout, &info, &params, row_bytes ? &pitch : nullptr) ||
-        !image->layout.size || image->layout.size > limit ||
+        !image->layout.size || image->layout.size > max_bo_bytes ||
         uint64_t(image->layout.pitch0) * 8 > A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET__MASK)
         throw std::invalid_argument("compute texture layout exceeds the A830 pitch or BO limit");
     return image;

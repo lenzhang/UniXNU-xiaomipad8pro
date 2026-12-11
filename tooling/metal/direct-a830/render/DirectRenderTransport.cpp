@@ -59,6 +59,7 @@ Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
         aperture.base - advertised.base >= advertised.bytes ||
         aperture.bytes > advertised.bytes - (aperture.base - advertised.base))
         throw std::invalid_argument("invalid PianoA830 render ABI or IOVA aperture");
+    max_bo_bytes = std::min(params.max_bo_bytes, aperture.bytes) & ~(page - 1);
     free_ranges.emplace(aperture.base, aperture.bytes);
 }
 
@@ -128,8 +129,7 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
                                              bool read_only, uint64_t tag, bool single_ib)
 {
     const bool imported = !pages.empty();
-    const uint64_t maximum = std::min(memory->params.max_bo_bytes,
-                                      UINT64_C(1) << NativeAdrenoAbiMaxBoBytesShift) & ~(page - 1);
+    const uint64_t maximum = memory->max_bo_bytes;
     if (!count || count > maximum)
         throw std::invalid_argument("invalid render buffer size");
     if (imported && (!(memory->params.flags & NativeAdrenoParamsHostImport) || !owner ||

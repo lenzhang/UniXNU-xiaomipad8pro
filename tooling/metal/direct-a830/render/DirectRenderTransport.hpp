@@ -19,6 +19,7 @@ struct Memory {
     std::shared_ptr<a830::detail::Transport> transport;
     NativeAdrenoAbiParams params{};
     NativeAdrenoAbiDeviceInfo gpu{};
+    uint64_t max_bo_bytes = 0;
     std::mutex mutex;
     std::map<uint64_t, uint64_t> free_ranges;
 };

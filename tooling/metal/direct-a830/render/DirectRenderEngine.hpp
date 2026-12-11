@@ -236,6 +236,7 @@ public:
     // The aperture is reserved exclusively for this engine. CPU callers
     // synchronize access to buffers with encode/submit and the display lease.
     RenderBuffer allocate(size_t bytes);
+    size_t max_buffer_length() const;
     RenderBuffer import(std::span<std::byte> pages, std::shared_ptr<const void> owner,
                         bool read_only = false, uint64_t cpu_tag = 0);
     RenderPipeline create_render_pipeline(const PipelineDescriptor& descriptor);

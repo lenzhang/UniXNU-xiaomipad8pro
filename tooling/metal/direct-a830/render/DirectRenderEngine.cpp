@@ -1180,6 +1180,7 @@ DirectRenderEngine::DirectRenderEngine(SharedTransport transport, IovaWindow ape
 DirectRenderEngine::~DirectRenderEngine() = default;
 
 RenderBuffer DirectRenderEngine::allocate(size_t bytes) { return RenderBuffer(device_->allocate(bytes)); }
+size_t DirectRenderEngine::max_buffer_length() const { return device_->memory->max_bo_bytes; }
 
 RenderBuffer DirectRenderEngine::import(std::span<std::byte> pages, std::shared_ptr<const void> owner,
                                         bool read_only, uint64_t tag)
