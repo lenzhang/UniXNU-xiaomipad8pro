@@ -31,14 +31,14 @@ NSData* scanoutKernels()
     return [NSData dataWithContentsOfFile:[contents stringByAppendingPathComponent:@"Resources/DirectScanoutKernels.metallib"]];
 }
 
-void serveScanout(NAMDirectDevice* device, const NGPMode& mode)
+void serveScanout(const NGPMode& mode)
 {
     if (mode.version < NGP_VERSION || mode.format != NGP_BGRX8888 || mode.width > UINT32_MAX ||
         mode.height > UINT32_MAX ||
         !native::present::rows_fit(mode.bytes, 0, mode.stride, mode.width * 4, mode.height))
         return;
     auto mapping = std::make_shared<ScanoutMapping>();
-    mapping->transport = device->backend->transport;
+    mapping->transport = gDirectDeviceState->backend->transport;
     if (IOConnectMapMemory64(mapping->transport->connection(), scanoutMemory, mach_task_self(),
                              &mapping->address, &mapping->length, kIOMapAnywhere | kIOMapInhibitCache) != kIOReturnSuccess)
         return;
@@ -48,12 +48,12 @@ void serveScanout(NAMDirectDevice* device, const NGPMode& mode)
 
     std::shared_ptr<piano_render_buffer> storage;
     try {
-        storage = importMetal(device, reinterpret_cast<void*>(mapping->address), mapping->length, 0, mapping);
+        storage = importMetal(reinterpret_cast<void*>(mapping->address), mapping->length, 0, mapping);
     } catch (const std::exception& error) {
         fprintf(stderr, "native-metal direct: scanout import: %s\n", error.what());
         return;
     }
-    auto& compute = *device->backend->compute;
+    auto& compute = *gDirectDeviceState->backend->compute;
     const auto target = render::unwrap(storage.get()).compute_binding(compute, false, false);
     const native::present::Scanout scanout{uint32_t(mode.width), uint32_t(mode.height), mode.stride, mode.bytes};
     native::present::DirectScanoutPresenter presenter(compute,
@@ -82,23 +82,23 @@ void serveScanout(NAMDirectDevice* device, const NGPMode& mode)
                 frame.address && frame.bytes && !(frame.address % gpuPage) && !(frame.bytes % gpuPage)) {
                 __block IOReturn result = kIOReturnError;
                 __block bool unretired = false;
-                dispatch_sync(device->worker, ^{
-                    if (device->lost) {
+                dispatch_sync(gDirectDeviceState->worker, ^{
+                    if (gDirectDeviceState->lost) {
                         unretired = true;
                         return;
                     }
                     try {
                         auto* pages = reinterpret_cast<void*>(frame.address);
                         // The display owns these pages through COMPLETE_SWAP.
-                        auto source = importMetal(device, pages, frame.bytes, 0,
+                        auto source = importMetal(pages, frame.bytes, 0,
                             std::shared_ptr<const void>(pages, [](const void*) {}));
                         worker->execute(plan, surface, {render::unwrap(source.get())}, target);
                         result = kIOReturnSuccess;
                     } catch (const std::exception& error) {
                         fprintf(stderr, "native-metal direct: scanout: %s\n", error.what());
-                        unretired = device->lost = compute.has_unretired_work();
+                        unretired = gDirectDeviceState->lost = compute.has_unretired_work();
                         if (unretired)
-                            device->backend->transport->abandon();
+                            gDirectDeviceState->backend->transport->abandon();
                     }
                 });
                 if (unretired)
@@ -112,18 +112,18 @@ void serveScanout(NAMDirectDevice* device, const NGPMode& mode)
     }
 }
 
-void startScanout(NAMDirectDevice* device)
+void startScanout()
 {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         @autoreleasepool {
             try {
                 NGPMode mode{};
-                const auto status = device->backend->transport->query(handoffBase + NGP_METHOD_MODE, mode);
+                const auto status = gDirectDeviceState->backend->transport->query(handoffBase + NGP_METHOD_MODE, mode);
                 if (status == kIOReturnSuccess)
-                    serveScanout(device, mode);
+                    serveScanout(mode);
                 else if (status == kIOReturnNotReady)
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
-                                   dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ startScanout(device); });
+                                   dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ startScanout(); });
             } catch (const std::exception& error) {
                 fprintf(stderr, "native-metal direct: leaving scanout handoff: %s\n", error.what());
             }

@@ -60,7 +60,7 @@
      for (const char *name : resources)
          if (Class resource = objc_getClass(name))
              addMethods(resource, resourceMethods, sizeof resourceMethods / sizeof *resourceMethods);
-@@ -266,8 +276,12 @@
+@@ -266,8 +276,14 @@
      };
      if (Class function = objc_getClass("NBFunction"))
          addMethods(function, functionMethods, sizeof functionMethods / sizeof *functionMethods);
@@ -69,6 +69,8 @@
 +    for (const char *name : {"NBCommandBuffer", "NAMDirectCommandBuffer"})
 +        if (Class commandBuffer = objc_getClass(name))
 +            addMethods(commandBuffer, commandBufferMethods, sizeof commandBufferMethods / sizeof *commandBufferMethods);
++    // The dynamic Direct class owns its registration selectors and Metal
++    // protocols. Keep the legacy IOGPU fallback on the bridge class only.
 +    if (cls == objc_getClass("NAMDirectDevice"))
 +        return;
 +    class_addMethod(object_getClass(cls), @selector(resolveInstanceMethod:), (IMP)resolveStub, "B24@0:8:16");

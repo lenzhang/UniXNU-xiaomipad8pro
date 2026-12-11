@@ -165,14 +165,13 @@ static DirectTextureRegion directRegion(NAMDirectTexture* texture, NSUInteger le
     if (![self finish])
         return;
     auto operations = std::make_shared<std::vector<render::Blit>>(std::move(_operations));
-    auto* device = (NAMDirectDevice*)self.device;
     [self.commandBuffer endEncoder:^{
-        auto& engine = render::unwrap(device->backend->render);
+        auto& engine = render::unwrap(gDirectDeviceState->backend->render);
         try {
             for (const auto& operation : *operations)
                 engine.blit(operation);
         } catch (...) {
-            device->lost = engine.lost();
+            gDirectDeviceState->lost = engine.lost();
             throw;
         }
     }];

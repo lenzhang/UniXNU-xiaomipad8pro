@@ -33,7 +33,7 @@
         return nil;
     try {
         auto* encoder = [NAMDirectRenderEncoder new];
-        encoder->pass = makeRenderPass((NAMDirectDevice*)self.device, descriptor);
+        encoder->pass = makeRenderPass(self.device, descriptor);
         encoder.device = self.device;
         encoder.commandBuffer = self;
         return encoder;
@@ -82,8 +82,51 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
            (reflection && (options & (MTLPipelineOptionArgumentInfo | MTLPipelineOptionBufferTypeInfo)));
 }
 
-@implementation NAMDirectDevice
-@synthesize shouldMaximizeConcurrentCompilation = _shouldMaximizeConcurrentCompilation;
+@implementation NAMDirectDeviceMethods
+- (instancetype)initWithAcceleratorPort:(io_service_t)port
+{
+    // The singleton owns the accelerator. Do not initialize _MTLDevice's private fields.
+    (void)port;
+    return self;
+}
+- (uint64_t)registryID { return gDirectDeviceState->registryID; }
+- (io_service_t)acceleratorPort { return gDirectDeviceState->port; }
+- (BOOL)shouldMaximizeConcurrentCompilation { return gDirectDeviceState->maximizeCompilation.load(); }
+- (void)setShouldMaximizeConcurrentCompilation:(BOOL)value { gDirectDeviceState->maximizeCompilation.store(value); }
+- (void)initLimits {}
+- (void)initFeatureQueries {}
+- (void)initGPUFamilySupport {}
+- (void)initWorkarounds {}
+- (void)initLogBufferResidencySet {}
+- (void)_registerInterestNotification {}
+- (id)_deviceWrapper
+{
+    return gDirectDeviceState->deviceWrapper ?: self;
+}
+- (void)_setDeviceWrapper:(id)wrapper { gDirectDeviceState->deviceWrapper = wrapper; }
+- (void)_setAcceleratorService:(id)service
+{
+    @synchronized(self) {
+        gDirectDeviceState->acceleratorService = service;
+    }
+}
+- (NSString*)label
+{
+    @synchronized(self) { return gDirectDeviceState->label; }
+}
+- (void)setLabel:(NSString*)label
+{
+    @synchronized(self) { gDirectDeviceState->label = [label copy]; }
+}
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
+{
+    // The donor's lexical superclass is NSObject, independent of the runtime base.
+    return [super methodSignatureForSelector:selector] ?: directProtocolSignature(self, selector);
+}
+- (void)forwardInvocation:(NSInvocation*)invocation
+{
+    forwardUnsupportedDirectInvocation(invocation);
+}
 
 - (NSString*)name
 {
@@ -120,7 +163,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
         NativeAdrenoAbiDeviceInfo info{};
         native::IovaWindow upper{};
         uint64_t aperture = self.maxBufferLength;
-        if (self->backend->transport->query(NativeAdrenoMethodGetDeviceInfo, info) == kIOReturnSuccess &&
+        if (gDirectDeviceState->backend->transport->query(NativeAdrenoMethodGetDeviceInfo, info) == kIOReturnSuccess &&
             native_adreno_direct_partition(info.va_start, info.va_size, 4096, &upper.base, &upper.bytes))
             aperture = upper.base - info.va_start;
         return std::min<uint64_t>(aperture, NSProcessInfo.processInfo.physicalMemory / 3 * 2);
@@ -158,7 +201,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
         auto* heap = [NAMDirectHeap new];
         heap.device = self;
         heap.descriptor = [descriptor copy];
-        heap->backing = allocateMetal(self, descriptor.size);
+        heap->backing = allocateMetal(descriptor.size);
         return heap;
     });
 }
@@ -171,7 +214,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
         buffer.device = self;
         buffer.resourceOptions = options;
         buffer.length = length;
-        buffer->backing = allocateMetal(self, std::max(NSUInteger(1), length));
+        buffer->backing = allocateMetal(std::max(NSUInteger(1), length));
         return buffer;
     });
 }
@@ -198,7 +241,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
             if (*transferred && cleanup)
                 cleanup(const_cast<void*>(ptr), length);
         });
-        buffer->backing = importMetal(self, address, length, 0, std::move(owner));
+        buffer->backing = importMetal(address, length, 0, std::move(owner));
         *transferred = true;
         return buffer;
     });
@@ -230,9 +273,9 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
         buffer.device = self;
         buffer.length = allocation;
         {
-            std::lock_guard lock(surfaceMutex);
+            std::lock_guard lock(gDirectDeviceState->surfaceMutex);
             auto key = std::tuple{IOSurfaceGetID(surface), uintptr_t(address), allocation};
-            auto& cached = surfaceImports[key];
+            auto& cached = gDirectDeviceState->surfaceImports[key];
             buffer->backing = cached.lock();
             if (!buffer->backing) {
                 CFRetain(surface);
@@ -241,9 +284,9 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
                     IOSurfaceDecrementUseCount((IOSurfaceRef)ptr);
                     CFRelease(ptr);
                 });
-                buffer->backing = importMetal(self, address, allocation, IOSurfaceGetID(surface), std::move(owner));
+                buffer->backing = importMetal(address, allocation, IOSurfaceGetID(surface), std::move(owner));
                 cached = buffer->backing;
-                std::erase_if(surfaceImports, [](const auto& entry) { return entry.second.expired(); });
+                std::erase_if(gDirectDeviceState->surfaceImports, [](const auto& entry) { return entry.second.expired(); });
             }
         }
         return metalTexture(self, desc, buffer, offset, u32(pitch), surface, plane);
@@ -313,7 +356,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 }
 - (void)newLibraryWithSource:(NSString*)source options:(MTLCompileOptions*)options completionHandler:(MTLNewLibraryCompletionHandler)handler
 {
-    dispatch_async(callbacks, ^{
+    dispatch_async(gDirectDeviceState->callbacks, ^{
         NSError* error = nil;
         id<MTLLibrary> library = [self newLibraryWithSource:source options:options error:&error];
         handler(library, error);

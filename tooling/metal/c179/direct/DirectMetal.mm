@@ -17,26 +17,54 @@ namespace {
 #include "DirectDevice.inc"
 #include "DirectScanout.inc"
 
+static Class directDeviceClass()
+{
+    Class base = objc_getClass("_MTLDevice");
+    const char* forceNSObject = getenv("NMB_DEVICE_BASE_NSOBJECT");
+    if (!base || (forceNSObject && strcmp(forceNSObject, "1") == 0))
+        base = NSObject.class;
+
+    // The donor methods use only our C++ singleton. Metal owns all inherited ivars.
+    Class cls = objc_allocateClassPair(base, "NAMDirectDevice", 0);
+    if (!cls)
+        return Nil;
+    unsigned count = 0;
+    Method* methods = class_copyMethodList(NAMDirectDeviceMethods.class, &count);
+    for (unsigned i = 0; i < count; ++i)
+        class_addMethod(cls, method_getName(methods[i]), method_getImplementation(methods[i]),
+                        method_getTypeEncoding(methods[i]));
+    free(methods);
+    class_addProtocol(cls, @protocol(MTLDevice));
+    if (Protocol* spi = objc_getProtocol("MTLDeviceSPI"))
+        class_addProtocol(cls, spi);
+    objc_registerClassPair(cls);
+    return cls;
+}
+
 extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t registryID)
 {
-    static NAMDirectDevice* opened;
-    @synchronized([NAMDirectDevice class]) {
-        if (opened)
-            return opened;
+    @synchronized(NAMDirectDeviceMethods.class) {
+        if (gDirectDeviceState)
+            return gDirectDeviceState->device;
         if (!service || !native_adreno_direct_master_enabled())
             return nil;
+        static const Class cls = directDeviceClass();
+        if (!cls)
+            return nil;
         try {
-            auto* device = [NAMDirectDevice new];
-            device->backend = std::make_unique<render::MetalBackend>(service);
-            device->worker = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.direct", DISPATCH_QUEUE_SERIAL);
-            device->callbacks = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.callbacks", DISPATCH_QUEUE_SERIAL);
-            device->presentation = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.presentation", DISPATCH_QUEUE_SERIAL);
-            device.registryID = registryID;
-            if (Protocol* spi = objc_getProtocol("MTLDeviceSPI"))
-                class_addProtocol(NAMDirectDevice.class, spi);
-            opened = device;
-            startScanout(device);
-            return opened;
+            auto state = std::make_unique<DirectDeviceState>();
+            state->backend = std::make_unique<render::MetalBackend>(service);
+            state->worker = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.direct", DISPATCH_QUEUE_SERIAL);
+            state->callbacks = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.callbacks", DISPATCH_QUEUE_SERIAL);
+            state->presentation = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.presentation", DISPATCH_QUEUE_SERIAL);
+            state->port = service;
+            state->registryID = registryID;
+            state->device = [[cls alloc] initWithAcceleratorPort:service];
+            if (!state->device)
+                return nil;
+            gDirectDeviceState = state.release();
+            startScanout();
+            return gDirectDeviceState->device;
         } catch (const std::exception& error) {
             fprintf(stderr, "native-metal direct: cannot open the accelerator: %s\n", error.what());
             return nil;

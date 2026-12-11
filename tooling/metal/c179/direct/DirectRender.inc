@@ -25,7 +25,7 @@ static piano_render_shader shader(id<MTLFunction> function, MTLFunctionType type
     return {fn.libraryBytes.bytes, fn.libraryBytes.length, fn.name.UTF8String, nullptr, 0};
 }
 
-static id<MTLRenderPipelineState> makeRenderPipeline(NAMDirectDevice* device, MTLRenderPipelineDescriptor* desc)
+static id<MTLRenderPipelineState> makeRenderPipeline(id<MTLDevice> device, MTLRenderPipelineDescriptor* desc)
 {
     if (!desc || desc.supportIndirectCommandBuffers ||
         desc.maxVertexAmplificationCount > 1 || desc.rasterizationEnabled == NO ||
@@ -70,7 +70,7 @@ static id<MTLRenderPipelineState> makeRenderPipeline(NAMDirectDevice* device, MT
     state.device = device;
     state.label = desc.label;
     piano_render_pipeline* pipeline = nullptr;
-    checkedRender(piano_render_pipeline_create(device->backend->render, &p, &pipeline));
+    checkedRender(piano_render_pipeline_create(gDirectDeviceState->backend->render, &p, &pipeline));
     state->pipeline.reset(pipeline, piano_render_pipeline_destroy);
     return state;
 }
@@ -131,7 +131,7 @@ static void colorClear(piano_render_attachment& attachment, MTLClearColor color)
     }
 }
 
-static PassHandle makeRenderPass(NAMDirectDevice* device, MTLRenderPassDescriptor* descriptor)
+static PassHandle makeRenderPass(id<MTLDevice> device, MTLRenderPassDescriptor* descriptor)
 {
     if (!descriptor || descriptor.visibilityResultBuffer || descriptor.rasterizationRateMap ||
         descriptor.imageblockSampleLength || descriptor.threadgroupMemoryLength ||
@@ -413,11 +413,10 @@ static PassHandle makeRenderPass(NAMDirectDevice* device, MTLRenderPassDescripto
                   indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instances
                     baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance
 {
-    auto* device = (NAMDirectDevice*)self.device;
     [self record:^(piano_render_encoder* e) {
         if (!count || !instances)
             return;
-        verifyObject((NAMDirectObject*)indices, [NAMDirectBuffer class], device);
+        verifyObject((NAMDirectObject*)indices, [NAMDirectBuffer class], self.device);
         auto* source = (NAMDirectBuffer*)indices;
         if (!source || baseVertex < 0 || (type != MTLIndexTypeUInt16 && type != MTLIndexTypeUInt32))
             throw std::invalid_argument("unsupported Direct indexed draw");
@@ -425,7 +424,7 @@ static PassHandle makeRenderPass(NAMDirectDevice* device, MTLRenderPassDescripto
         if (offset % element || offset > source.length || count > (source.length - offset) / element)
             throw std::out_of_range("Direct indexed draw exceeds its index buffer");
         // Validate the same bytes the GPU will read, after earlier encoders retire.
-        auto snapshot = allocateMetal(device, count * element);
+        auto snapshot = allocateMetal(count * element);
         auto* bytes = static_cast<std::byte*>(piano_render_buffer_contents(snapshot.get()));
         const auto view = [source viewAt:offset length:count * element];
         std::memcpy(bytes, view.buffer.contents().data() + view.offset, view.length);
@@ -459,17 +458,16 @@ static PassHandle makeRenderPass(NAMDirectDevice* device, MTLRenderPassDescripto
     auto encoder = std::move(pass);
     auto* operations = _operations;
     _operations = nil;
-    auto* device = (NAMDirectDevice*)self.device;
     [self.commandBuffer endEncoder:^{
         for (void (^operation)(piano_render_encoder*) in operations)
             operation(encoder.get());
-        auto* engine = device->backend->render;
+        auto* engine = gDirectDeviceState->backend->render;
         piano_render_commands* raw = nullptr;
         checkedRender(piano_render_end(engine, encoder.get(), &raw));
         DrawList commands(raw, piano_render_commands_destroy);
         const auto status = piano_render_submit(engine, commands.get(), nullptr, nullptr);
         if (status != PIANO_RENDER_OK) {
-            device->lost = render::unwrap(engine).lost();
+            gDirectDeviceState->lost = render::unwrap(engine).lost();
             checkedRender(status);
         }
     }];

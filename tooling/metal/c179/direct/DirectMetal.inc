@@ -126,12 +126,9 @@ static NSMethodSignature* protocolSignature(Protocol* protocol, SEL selector)
     return signature;
 }
 
-@implementation NAMDirectObject
-- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
+static NSMethodSignature* directProtocolSignature(id object, SEL selector)
 {
-    if (auto* signature = [super methodSignatureForSelector:selector])
-        return signature;
-    for (Class cls = object_getClass(self); cls; cls = class_getSuperclass(cls)) {
+    for (Class cls = object_getClass(object); cls; cls = class_getSuperclass(cls)) {
         unsigned count = 0;
         auto protocols = class_copyProtocolList(cls, &count);
         NSMethodSignature* signature = nil;
@@ -143,12 +140,23 @@ static NSMethodSignature* protocolSignature(Protocol* protocol, SEL selector)
     }
     return nil;
 }
-- (void)forwardInvocation:(NSInvocation*)invocation
+
+static void forwardUnsupportedDirectInvocation(NSInvocation* invocation)
 {
-    [self unsupported:invocation.selector];
+    fprintf(stderr, "native-metal direct: unsupported %s\n", sel_getName(invocation.selector));
     std::vector<std::byte> zero(invocation.methodSignature.methodReturnLength);
     if (!zero.empty())
         [invocation setReturnValue:zero.data()];
+}
+
+@implementation NAMDirectObject
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
+{
+    return [super methodSignatureForSelector:selector] ?: directProtocolSignature(self, selector);
+}
+- (void)forwardInvocation:(NSInvocation*)invocation
+{
+    forwardUnsupportedDirectInvocation(invocation);
 }
 - (void)unsupported:(SEL)selector
 {
@@ -156,18 +164,28 @@ static NSMethodSignature* protocolSignature(Protocol* protocol, SEL selector)
 }
 @end
 
-@interface NAMDirectDevice : NAMDirectObject <MTLDevice> {
-@public
+// One Direct device and connection per process. The scanout and worker queues
+// can outlive callers of the Metal device, so the published state lives until exit.
+struct DirectDeviceState {
+    id<MTLDevice> device;
     std::unique_ptr<render::MetalBackend> backend;
     dispatch_queue_t worker;
     dispatch_queue_t callbacks;
     dispatch_queue_t presentation;
     std::mutex surfaceMutex;
     std::map<std::tuple<uint32_t, uintptr_t, size_t>, std::weak_ptr<piano_render_buffer>> surfaceImports;
-    bool lost; // Accessed only on worker.
-}
-@property(nonatomic) uint64_t registryID;
-@property(atomic) BOOL shouldMaximizeConcurrentCompilation;
+    __weak id deviceWrapper;
+    id acceleratorService;
+    NSString* label;
+    io_service_t port = IO_OBJECT_NULL;
+    uint64_t registryID = 0;
+    std::atomic<BOOL> maximizeCompilation{NO};
+    bool lost = false; // Accessed only on worker.
+};
+static DirectDeviceState* gDirectDeviceState;
+
+@interface NAMDirectDeviceMethods : NSObject <MTLDevice>
+- (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
 
 @interface NAMDirectResource : NAMDirectObject
@@ -207,14 +225,14 @@ static NSMethodSignature* protocolSignature(Protocol* protocol, SEL selector)
                rowPitch:(NSUInteger)pitch upload:(bool)upload;
 @end
 
-static BufferHandle allocateMetal(NAMDirectDevice* device, NSUInteger size)
+static BufferHandle allocateMetal(NSUInteger size)
 {
     piano_render_buffer* buffer = nullptr;
-    checkedRender(piano_render_buffer_allocate(device->backend->render, size, &buffer));
+    checkedRender(piano_render_buffer_allocate(gDirectDeviceState->backend->render, size, &buffer));
     return {buffer, piano_render_buffer_destroy};
 }
 
-static BufferHandle importMetal(NAMDirectDevice* device, void* address, size_t length, uint64_t tag,
+static BufferHandle importMetal(void* address, size_t length, uint64_t tag,
                                 std::shared_ptr<const void> owner)
 {
     struct ImportOwner {
@@ -224,7 +242,7 @@ static BufferHandle importMetal(NAMDirectDevice* device, void* address, size_t l
     };
     auto* token = new ImportOwner{.owner = std::move(owner)};
     piano_render_buffer* buffer = nullptr;
-    const auto status = piano_render_buffer_import(device->backend->render, address, length, false, tag,
+    const auto status = piano_render_buffer_import(gDirectDeviceState->backend->render, address, length, false, tag,
         token, [](void* p) { ++static_cast<ImportOwner*>(p)->references; },
         [](void* p) { static_cast<ImportOwner*>(p)->release(); }, &buffer);
     token->release();
@@ -232,7 +250,7 @@ static BufferHandle importMetal(NAMDirectDevice* device, void* address, size_t l
     return {buffer, piano_render_buffer_destroy};
 }
 
-static NAMDirectTexture* metalTexture(NAMDirectDevice* device, MTLTextureDescriptor* desc,
+static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor* desc,
                                      NAMDirectBuffer* buffer, uint64_t offset, uint32_t pitch,
                                      IOSurfaceRef surface, NSUInteger plane)
 {
@@ -265,7 +283,7 @@ static NAMDirectTexture* metalTexture(NAMDirectDevice* device, MTLTextureDescrip
             throw std::invalid_argument("Direct texture exceeds its backing buffer");
         texture->backing = buffer->backing;
     } else if (!memoryless) {
-        texture->backing = allocateMetal(device, texture->layout->size_bytes());
+        texture->backing = allocateMetal(texture->layout->size_bytes());
     }
     return texture;
 }
@@ -291,7 +309,7 @@ static NAMDirectTexture* metalTexture(NAMDirectDevice* device, MTLTextureDescrip
     return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain, [&] {
         if (!pitch || offset >= self.length)
             throw std::invalid_argument("invalid Direct linear texture offset or pitch");
-        return metalTexture((NAMDirectDevice*)self.device, desc, self, offset, u32(pitch), nullptr, 0);
+        return metalTexture(self.device, desc, self, offset, u32(pitch), nullptr, 0);
     });
 }
 @end
@@ -493,7 +511,7 @@ static std::vector<piano_render_constant> renderConstants(NAMDirectFunction* fun
 }
 @end
 
-static id<MTLLibrary> metalLibrary(NAMDirectDevice* device, NSData* bytes, NSError** error)
+static id<MTLLibrary> metalLibrary(id<MTLDevice> device, NSData* bytes, NSError** error)
 {
     auto* entries = [NSMutableDictionary<NSString*,NSNumber*> dictionary];
     if (!piano_air_functions(bytes.bytes, bytes.length, (__bridge void*)entries,

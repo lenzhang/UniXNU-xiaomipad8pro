@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 
 #include "DirectBundleHost.hpp"
 #include "NativeGOPWire.h"
@@ -22,6 +23,15 @@ using namespace piano::a830;
 
 @interface NSObject (NAMHostPrincipal)
 - (id)initWithAcceleratorPort:(unsigned)port;
+- (void)initLimits;
+- (void)initFeatureQueries;
+- (void)initGPUFamilySupport;
+- (void)initWorkarounds;
+- (void)initLogBufferResidencySet;
+- (void)_registerInterestNotification;
+- (id)_deviceWrapper;
+- (void)_setDeviceWrapper:(id)wrapper;
+- (unsigned)acceleratorPort;
 @end
 
 namespace {
@@ -50,6 +60,39 @@ void require(bool condition, const char* message)
 {
     if (!condition)
         throw std::runtime_error(message);
+}
+
+void registrationCase(id<MTLDevice> device)
+{
+    Class base = objc_getClass("_MTLDevice");
+    Class cls = object_getClass(device);
+    require(base && [device isKindOfClass:base], "Direct device must inherit the real Metal _MTLDevice");
+    require(class_getInstanceSize(cls) == class_getInstanceSize(base), "Direct device adds instance storage");
+    unsigned count = 0;
+    auto* ivars = class_copyIvarList(cls, &count);
+    free(ivars);
+    require(count == 0, "Direct device declares Objective-C ivars");
+    Protocol* spi = objc_getProtocol("MTLDeviceSPI");
+    require([device conformsToProtocol:@protocol(MTLDevice)] && spi && [device conformsToProtocol:spi],
+            "Direct device did not declare both Metal device protocols");
+    id object = device;
+    [object initLimits];
+    [object initFeatureQueries];
+    [object initGPUFamilySupport];
+    [object initWorkarounds];
+    [object initLogBufferResidencySet];
+    [object _registerInterestNotification];
+    require(device.registryID == hostService + 1 && [object acceleratorPort] == hostService,
+            "Direct registration changed the accelerator identity");
+    require([object _deviceWrapper] == object, "Direct registration did not provide a default wrapper");
+    @autoreleasepool {
+        NSObject* wrapper = [NSObject new];
+        [object _setDeviceWrapper:wrapper];
+        require([object _deviceWrapper] == wrapper, "Direct registration did not return the Metal wrapper");
+    }
+    require([object _deviceWrapper] == object, "Direct registration retained the weak Metal wrapper");
+    printf("Real _MTLDevice registration selectors passed, base and Direct instance size both %zu bytes\n",
+           class_getInstanceSize(base));
 }
 
 template<class Fn> Fn symbol(const char* name)
@@ -622,6 +665,9 @@ int main(int argc, char** argv)
             auto second = symbol<decltype(&piano_phase3_host_second_open_refused)>("piano_phase3_host_second_open_refused");
             require(second() && readStats().openAttempts == 1, "second native GPU open reached IOKit");
             if (cycles) {
+                finish([[device newCommandQueue] commandBuffer]);
+            } else if (scenario == "real-mtldevice") {
+                registrationCase(device);
                 finish([[device newCommandQueue] commandBuffer]);
             } else if (scenario == "pure-default") {
                 finish([[device newCommandQueue] commandBuffer]);

@@ -90,11 +90,10 @@
             _pending.push_back({buffer, task});
         else
             entry->task = task;
-        auto* device = (NAMDirectDevice*)self.device;
         while (!_pending.empty()) {
             const auto& next = _pending.front();
             if (next.task)
-                dispatch_async(device->worker, next.task);
+                dispatch_async(gDirectDeviceState->worker, next.task);
             else if (next.buffer)
                 break;
             _pending.pop_front();
@@ -207,7 +206,7 @@
         if (list)
             [list addObject:[handler copy]];
         else
-            dispatch_async(((NAMDirectDevice*)self.device)->callbacks, ^{ handler(self); });
+            dispatch_async(gDirectDeviceState->callbacks, ^{ handler(self); });
     }
 }
 - (void)addScheduledHandler:(MTLCommandBufferHandler)handler { [self addHandler:handler scheduled:YES]; }
@@ -220,17 +219,16 @@
         if (_active)
             [self fail:@"Direct command buffer committed with an open encoder"];
         _status = MTLCommandBufferStatusCommitted;
-        auto* device = (NAMDirectDevice*)self.device;
         [self.queue queueBuffer:self task:^{
             @autoreleasepool {
                 @synchronized(self) {
                     self->_status = MTLCommandBufferStatusScheduled;
                     for (MTLCommandBufferHandler handler in self->_scheduledHandlers)
-                        dispatch_async(device->callbacks, ^{ handler(self); });
+                        dispatch_async(gDirectDeviceState->callbacks, ^{ handler(self); });
                     self->_scheduledHandlers = nil;
                 }
                 dispatch_group_leave(self->_scheduled);
-                if (device->lost)
+                if (gDirectDeviceState->lost)
                     [self fail:@"PianoA830 connection has unretired work"];
                 if (!self.error) {
                     @try {
@@ -239,7 +237,7 @@
                                 task();
                             for (void (^present)(void) in self->_presents) {
                                 // The drawable can synchronously wait for the display handoff.
-                                dispatch_async(device->presentation, ^{
+                                dispatch_async(gDirectDeviceState->presentation, ^{
                                     @try { present(); }
                                     @catch (NSException* exception) {
                                         fprintf(stderr, "native-metal direct: present: %s\n", exception.reason.UTF8String);
@@ -258,7 +256,7 @@
                 @synchronized(self) {
                     self->_status = self->_error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
                     for (MTLCommandBufferHandler handler in self->_doneHandlers)
-                        dispatch_async(device->callbacks, ^{ handler(self); });
+                        dispatch_async(gDirectDeviceState->callbacks, ^{ handler(self); });
                     self->_doneHandlers = nil;
                 }
                 dispatch_group_leave(self->_done);
@@ -348,7 +346,7 @@ static native::Size nativeSize(MTLSize value) { return {u32(value.width), u32(va
     auto it = variants.find(local);
     if (it != variants.end())
         return it->second;
-    auto& engine = *((NAMDirectDevice*)self.device)->backend->compute;
+    auto& engine = *gDirectDeviceState->backend->compute;
     NSData* data = self.function.libraryBytes;
     const auto bytes = std::span(static_cast<const std::byte*>(data.bytes), size_t(data.length));
     const auto copied = renderConstants(self.function);
@@ -495,7 +493,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
             throw std::invalid_argument("Direct dispatch has no pipeline");
         if (!indirect && (!size.width || !size.height || !size.depth))
             return;
-        auto& engine = *((NAMDirectDevice*)self.device)->backend->compute;
+        auto& engine = *gDirectDeviceState->backend->compute;
         native::Engine::Batch::Dispatch dispatch;
         dispatch.pipeline = [_pipeline variant:nativeSize(local)];
         dispatch.groups = nativeSize(size);
@@ -565,18 +563,17 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
     if (![self finish])
         return;
     auto batch = std::make_shared<native::Engine::Batch>(std::move(_batch));
-    auto* device = (NAMDirectDevice*)self.device;
     [self.commandBuffer endEncoder:^{
-        auto& engine = *device->backend->compute;
+        auto& engine = *gDirectDeviceState->backend->compute;
         if (batch->dispatches.empty())
             return;
         try {
             if (!engine.wait(engine.submit(*batch)))
                 throw std::runtime_error("Direct compute fence timed out");
         } catch (...) {
-            device->lost = engine.has_unretired_work();
-            if (device->lost)
-                device->backend->transport->abandon();
+            gDirectDeviceState->lost = engine.has_unretired_work();
+            if (gDirectDeviceState->lost)
+                gDirectDeviceState->backend->transport->abandon();
             throw;
         }
     }];
