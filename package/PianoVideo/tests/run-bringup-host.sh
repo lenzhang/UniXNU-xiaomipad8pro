@@ -34,7 +34,7 @@ run_video_test() {
     hevc_mixed_verdict_host)
       python3 package/PianoVideo/tests/hevc_mixed_verdict_host.py
       ;;
-    irq_mmio_host|decode_controls_host|direct_fallback_host|direct_mode_host)
+    irq_mmio_host|decode_controls_host|direct_fallback_host|direct_mode_host|arena_kva_row_host)
       python3 "package/PianoVideo/tests/$test.py" "$build_dir"
       ;;
     avc_4k_files_host)
@@ -63,6 +63,11 @@ run_video_test() {
         vt_cancel_host)
           python3 package/PianoVideo/tests/vt_pipeline_golden.py "$build_dir/$test"
           ;;
+        vt_encode_host)
+          # The encoder's borrow ladder once more under piano-video-vt-borrow=1: a client of the service admits
+          # the application's surface, the surface object is no rung there.
+          "$build_dir/$test" borrow1
+          ;;
         enc_host)
           python3 package/PianoVideo/tests/enc_stream_check.py --self-test --pattern-tool "$build_dir/enc_host"
           ;;
@@ -78,7 +83,7 @@ run_video_test() {
 tests=(bringup_host smmu_build_why_host stream_host session_host native_slots_host native_two_session_host arena_pages_host arena_park_host clock_load_host clock_thermal_host video_host geometry_host irq_host direct_host direct_fallback_host direct_mode_host hevc_host vp9_host av1_host enc_host enc_contract_host enc_hevc_host fixture_host
        vt_host vt_surface_host vt_sync_host vt_contract_host vt_encode_e2_contract_host vt_encode_g2_lease_host vt_encode_host
        vt_cancel_host video_vt_cancel_e1_handoff_host hevc_random_access_host main8_4k_contract_host avc_4k_host au_4m_host
-       hevc_mixed_verdict_host irq_mmio_host decode_controls_host full_capability_model eightk_envelope_host)
+       hevc_mixed_verdict_host irq_mmio_host decode_controls_host full_capability_model eightk_envelope_host arena_kva_row_host)
 if [ "$(uname -s)" = Darwin ]; then
   tests+=(vt_serializer_host avc_4k_files_host video_4k_multi_host)
 fi

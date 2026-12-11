@@ -99,7 +99,7 @@ inline bool validEncoderInput(const InputView &src, bool tenBit)
   if (!tenBit && src.format == kBgra)
     return src.planeCount == 1 && bgraInputFits(src.planes[0], src.width, src.height, src.bytes);
   if (tenBit ? src.format != kX420 || !valid420Dimensions(src.width, src.height)
-             : src.format != k420v && src.format != k420f) return false;
+             : src.format != k420v && !fullRange420(src.format)) return false;
   return src.planeCount == 2 &&
          biPlanarInputFits(src.planes[0], src.planes[1], src.width, src.height, tenBit ? 2 : 1, src.bytes);
 }
@@ -124,7 +124,7 @@ inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapac
   input.planes = planes;
   memset(raw, 0, g.rawBytes);
   if (bgra) convertBgra420(input, raw, g);
-  else if (src.format == k420f) scaleFullRange420(input, raw, g);
+  else if (fullRange420(src.format)) scaleFullRange420(input, raw, g);
   else copyBiPlanarInput(input, raw, g);
   return true;
 }

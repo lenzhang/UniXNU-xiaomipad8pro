@@ -581,21 +581,27 @@ inline bool parseSurfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surfac
 inline bool surfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v, uint32_t width = 320, uint32_t height = 240, uint32_t format = enc::k420v) {
   return parseSurfaceResult(b,n,id,v) && surface(v,width,height,format);
 }
-inline bool encoderSurfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v,
-                                 uint32_t width, uint32_t height, bool tenBit) {
-  if (!parseSurfaceResult(b,n,id,v) || !mappedSurfaceBounds(v)) return false;
+// An encoder source record, from a lookup's bytes (encoderSurfaceResult) or from the surface object itself
+// (piano-video-vt-borrow=3): the same rule for both, and every field of it judged before a pixel is read. Full-range
+// 8-bit 4:2:0 is admitted under either spelling, '420f' and 'f420', always as the two-plane shape.
+inline bool encoderSurface(const Surface &v, uint32_t id, uint32_t width, uint32_t height, bool tenBit) {
+  if (v.id != id || !mappedSurfaceBounds(v)) return false;
   const auto &y = v.plane[0];
   if (y.width != width || y.height != height || y.nonlinear) return false;
   if (!tenBit && v.format == enc::kBgra)
     return v.planes <= 1 && enc::bgraInputFits({y.offset, y.stride}, width, height, v.size);
 
   if (tenBit ? v.format != enc::kX420 || !enc::valid420Dimensions(width, height)
-             : v.format != enc::k420v && v.format != enc::k420f) return false;
+             : v.format != enc::k420v && !enc::fullRange420(v.format)) return false;
   const auto &uv = v.plane[1];
   return v.planes == 2 && !uv.nonlinear &&
     uv.width == enc::chromaSamples(width) && uv.height == enc::chromaSamples(height) &&
     (!tenBit || !((y.offset | y.stride | uv.offset | uv.stride) & 1)) &&
     enc::biPlanarInputFits({y.offset, y.stride}, {uv.offset, uv.stride}, width, height, tenBit ? 2 : 1, v.size);
+}
+inline bool encoderSurfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v,
+                                 uint32_t width, uint32_t height, bool tenBit) {
+  return parseSurfaceResult(b,n,id,v) && encoderSurface(v,id,width,height,tenBit);
 }
 // Geometry and linearity have already been checked in both records. Keep
 // only the mapping fields from lookup while reusing its storage for lock.

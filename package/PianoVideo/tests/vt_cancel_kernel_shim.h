@@ -83,7 +83,22 @@ inline void thread_deallocate(thread_t t){
   delete t;
 }
 inline int kernel_thread_start(void (*f)(void *,wait_result_t),void *p,thread_t *t){auto *log=workerLogCapture;*t=new std::thread([=]{ioLogCapture=log;f(p,0);});return 0;}
-inline bool PE_parse_boot_argn(const char *,void *,size_t){return false;}
+// The boot command line as far as a case needs one: bootArguments names it ("name=value ...") and an argument read
+// into a 4-byte integer is answered from it. No case sets it unless it says so: every other reader, as before,
+// sees "not on the command line".
+inline const char *bootArguments=nullptr;
+inline bool PE_parse_boot_argn(const char *name,void *value,size_t size){
+  if(!bootArguments||size!=4)return false;
+  const size_t n=std::strlen(name);
+  for(const char *p=bootArguments;(p=std::strstr(p,name));p+=n){
+    if(p!=bootArguments&&p[-1]!=' ')continue;
+    if(p[n]!='=')continue;
+    char *end=nullptr;const unsigned long v=std::strtoul(p+n+1,&end,10);
+    if(end==p+n+1||v>UINT32_MAX)continue;
+    std::memcpy(value,&v,4);return true;
+  }
+  return false;
+}
 extern "C" inline int proc_selfpid(){return 1;}
 extern "C" inline task_t proc_task(proc_t){return nullptr;}
 inline int proc_name(int,void *,int){return 0;}
@@ -109,11 +124,19 @@ public:
 #define OSDynamicCast(T,p) dynamic_cast<T *>(p)
 class OSDictionary:public OSObject {};
 class OSString:public OSObject {
+  std::string text;   // a property a case publishes carries its text; a bare one still reads empty
 public:
-  const char *getCStringNoCopy(){return "";}
-  unsigned getLength(){return 0;}
+  OSString()=default;
+  explicit OSString(const char *s):text(s){}
+  const char *getCStringNoCopy(){return text.c_str();}
+  unsigned getLength(){return unsigned(text.size());}
 };
-class OSIterator:public OSObject {public:OSObject *getNextObject(){return nullptr;}};
+class OSIterator:public OSObject {
+public:
+  std::vector<OSObject *> items;   // the attached clients a case's service lists, in registry order
+  size_t next=0;
+  OSObject *getNextObject(){return next<items.size()?items[next++]:nullptr;}
+};
 struct IOExternalMethodArguments {
   unsigned version=0,selector=0,scalarInputCount=0,scalarOutputCount=0;
   const uint64_t *scalarInput=nullptr;
@@ -141,7 +164,7 @@ public:
   void registerService(unsigned){}
   void setProperty(const char *,const char *){}
   void setProperty(const char *,uint64_t,unsigned){}
-  OSIterator *getClientIterator(){return nullptr;}
+  virtual OSIterator *getClientIterator(){return nullptr;}
 };
 
 class IOUserClient:public IOService {
@@ -155,7 +178,7 @@ public:
   virtual void terminate(){}
   bool isInactive(){return false;}
   static OSObject *copyClientEntitlement(task_t,const char *){return nullptr;}
-  OSObject *copyProperty(const char *){return nullptr;}
+  virtual OSObject *copyProperty(const char *){return nullptr;}
 };
 class IOUserClient2022:public IOUserClient {
 public:

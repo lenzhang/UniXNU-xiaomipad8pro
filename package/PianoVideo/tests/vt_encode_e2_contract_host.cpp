@@ -1917,12 +1917,20 @@ void convertedInputContract() {
       const int sample = std::max(1, int(uint8_t(x + row)));
       assert(dst[g.uvOffset + row * g.stride + x] == 16 + std::lround((sample - 1) * (224.0 / 254)));
     }
+  const Bytes fullRange(dst, dst + g.rawBytes);
   checkPadding();
   --input.bytes;
   assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
   ++input.bytes;
   full[1].offset = full[0].offset;
   assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
+  // 'f420' is the same full-range 8-bit 4:2:0 under the other spelling of its OSType: admitted at 8 bits only,
+  // scaled by the same table, and byte for byte what '420f' staged.
+  full[1].offset = 5 + height * (width + 3) + 7;
+  input = {nv12.data(), nv12.size(), enc::kf420, g.width, g.height, full, 2};
+  assert(enc::validEncoderInput(input, false) && !enc::validEncoderInput(input, true));
+  std::fill(dst, dst + g.rawBytes, 0);
+  assert(enc::copyEncoderInput(input, dst, g.rawBytes, g) && std::equal(dst, dst + g.rawBytes, fullRange.begin()));
 }
 
 void iosurfaceGeometryContract() {
@@ -1970,14 +1978,51 @@ void iosurfaceGeometryContract() {
   };
 
   for (const auto [width, height] : {std::pair{1920u, 1080u}, std::pair{3840u, 2160u}}) {
-    for (const auto format : {enc::k420v, enc::k420f, enc::kBgra}) {
+    for (const auto format : {enc::k420v, enc::k420f, enc::kf420, enc::kBgra}) {
       check(EncoderSurfaceFixture(width, height, format, 64));
       check(EncoderSurfaceFixture(width, height, format, 128, format != enc::kBgra));
     }
   }
-  for (const auto format : {enc::k420v, enc::k420f, enc::kBgra}) {
+  for (const auto format : {enc::k420v, enc::k420f, enc::kf420, enc::kBgra}) {
     // Odd active dimensions and an allocation ending at the last active byte.
     check(EncoderSurfaceFixture(1919, 1079, format, 128, false, true));
+  }
+  // The rule the surface object takes (piano-video-vt-borrow=3) is the lookup's own, judged on the record alone:
+  // the same record, and a three-plane buffer under the planar 'f420' spelling is never an NV12 source.
+  {
+    const EncoderSurfaceFixture fixture(1920, 1080, enc::kf420, 128);
+    enc::Geometry g;
+    assert(g.configure(fixture.width, fixture.height));
+    vtcontract::Surface v;
+    auto record = fixture.record(id);
+    assert(vtcontract::encoderSurfaceResult(record.data(), record.size(), id, v, g.width, g.height, false) &&
+           vtcontract::encoderSurface(v, id, g.width, g.height, false));
+    const vtcontract::Surface sound = v;
+    const auto refuses = [&](vtcontract::Surface damaged, bool tenBit = false) {
+      assert(!vtcontract::encoderSurface(damaged, id, g.width, g.height, tenBit));
+    };
+    v = sound;
+    v.planes = 3;
+    refuses(v);   // a planar buffer: Y, Cb and Cr each their own plane
+    v = sound;
+    v.format = cc("y420");
+    refuses(v);
+    v = sound;
+    v.format = cc("x420");
+    refuses(v);
+    v = sound;
+    v.base = 0;
+    refuses(v);   // nothing to map
+    v = sound;
+    v.size = fixture.activeEnd() - 1;
+    refuses(v);
+    v = sound;
+    v.id = id + 1;
+    refuses(v);   // another surface's record
+    v = sound;
+    v.plane[1].offset = v.plane[0].offset;
+    refuses(v);   // the planes overlap
+    refuses(sound, true);   // an 8-bit record on a 10-bit session
   }
   std::printf("VT IOSurface geometry PASS: %u staged records, %u rejected records\n", accepted, rejected);
 }

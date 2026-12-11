@@ -101,7 +101,7 @@ struct EncoderSurfaceFixture {
       for (size_t row = 0; row < rows(p); ++row) {
         for (size_t x = 0; x < activeBytes; ++x) {
           uint8_t expected = uint8_t(17 * p + 11 * row + 3 * x);
-          if (format == pianovideo::enc::k420f) {
+          if (format == pianovideo::enc::k420f || format == pianovideo::enc::kf420) {
             expected = p ? uint8_t(16 + ((std::max(1, int(expected)) - 1) * 224 + 127) / 254)
                          : uint8_t(16 + (expected * 219 + 127) / 255);
           } else if (format == pianovideo::enc::kBgra) {

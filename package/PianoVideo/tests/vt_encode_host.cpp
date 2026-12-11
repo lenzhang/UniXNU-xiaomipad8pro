@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <functional>
+#include <type_traits>
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // Drive the real VT dispatcher, IOSurface-copy adapter, worker and serializer.
@@ -48,7 +50,8 @@ Bytes fullRangeSource(source.size(), 0xca);
 std::atomic<bool> foreign{false}, shortLayout{false}, changedLayout{false};
 std::atomic<bool> bgraPlaneRecord{false}, changedFormat{false}, changedPlaneCount{false};
 std::atomic<uint32_t> sourceFormat{cc("420v")};
-std::atomic<unsigned> maps{0}, locks{0}, unlocks{0}, leases{0}, releases{0}, surfaceCloses{0};
+std::atomic<unsigned> maps{0}, locks{0}, unlocks{0}, leases{0}, releases{0}, surfaceCloses{0}, stranded{0};   // stranded: leases a
+// quarantined checkout keeps, on purpose
 bool sourceLocked = false;
 const EncoderSurfaceFixture *paddedSource = nullptr;
 const EncoderSurfaceFixture::Record *paddedRecord = nullptr;
@@ -59,9 +62,9 @@ const Bytes &currentSource(uint32_t format) {
   return format == enc::k420f ? fullRangeSource : source;
 }
 
-class SurfaceClient : public IOUserClient {
-  bool held = false, invalidated = false;
-  void layout(IOExternalMethodArguments *a) {
+// Every fake client's lookup and lock answer: the padded record under test, else the 1080p buffers above.
+struct SurfaceLayout {
+  static void describe(IOExternalMethodArguments *a) {
     assert(a->structureOutputSize == 0xc68);
     auto *p = static_cast<uint8_t *>(a->structureOutput);
     if (paddedRecord) {
@@ -103,7 +106,13 @@ class SurfaceClient : public IOUserClient {
     put(0x138, UVOffset - (sourceLocked && changedLayout ? 8 : 0));
     put(0x140, UVPitch);
   }
+};
+
+// A client the encoder opened for the service's task (IOSurfaceRoot::newUserClient from the kernel).
+class SurfaceClient : public IOUserClient {
+  bool held = false, invalidated = false;
 public:
+  bool failInvalidate = false;   // a lease this client will not take back
   IOReturn callExternalMethod(uint32_t selector, IOExternalMethodArguments *a) override {
     if (selector == 2 || selector == 3) {
       using vtsurface::WriteRequest;
@@ -114,7 +123,7 @@ public:
         assert(!sourceLocked);
         sourceLocked = true;
         ++locks;
-        layout(a);
+        SurfaceLayout::describe(a);
       } else {
         assert(sourceLocked && a->structureOutputSize == 4);
         sourceLocked = false;
@@ -130,12 +139,107 @@ public:
       held = true;
       invalidated = false;
       ++leases;
-      layout(a);
+      SurfaceLayout::describe(a);
     } else if (selector == 56) {
       assert(held && !sourceLocked);
+      if (failInvalidate) return kIOReturnNotPermitted;
       invalidated = true;
     } else {
-      assert(selector == 1 && held && invalidated && !sourceLocked);
+      assert(selector == 1 && held && !sourceLocked);
+      if (!invalidated) return kIOReturnNotPermitted;   // the handle of a lease whose invalidation was refused
+      held = false;
+      ++releases;
+    }
+    return 0;
+  }
+  IOReturn clientClose() override {
+    assert((held && failInvalidate) || !held);   // a checkout kept out of circulation still owes its lease
+    assert(!sourceLocked);
+    ++surfaceCloses;
+    return 0;
+  }
+};
+
+// IOSurfaceRoot. The kext reads the 27.3 surface table, its count and the table lock at fixed offsets of this
+// object (kernelSurfaceFor), so the fake carries the room, zeroed: nothing is found there until a case pins a
+// surface. `attached` is the registry the borrow walk reads.
+class SurfaceRoot : public IOService {
+  std::vector<IOUserClient *> attached;
+public:
+  alignas(8) uint8_t fields[0x158] = {};
+  unsigned opened = 0, walks = 0;
+  IOReturn newUserClient(task_t owner, task_t caller, unsigned type, void *, IOUserClient **out) override {
+    assert(owner == &task && caller == owner && type == 0);
+    ++opened;
+    *out = new SurfaceClient;
+    return 0;
+  }
+  OSIterator *getClientIterator() override {
+    ++walks;
+    auto *it = new OSIterator;
+    it->items.assign(attached.begin(), attached.end());
+    return it;
+  }
+  void attach(IOUserClient *client) { attached.push_back(client); }
+  void detach(IOUserClient *client) {
+    attached.erase(std::remove(attached.begin(), attached.end(), client), attached.end());
+  }
+  template <typename Value> void pin(unsigned offset, const Value &value) {
+    static_assert(std::is_trivially_copyable_v<Value>, "one raw field");
+    memcpy(reinterpret_cast<uint8_t *>(this) + offset, &value, sizeof value);
+  }
+};
+SurfaceRoot *root = nullptr;
+
+// The encoder service's own IOSurfaceRoot client (the CoreVideo side that imported the application's pixel
+// buffer). 27.3 find_surface admits it where a client opened for the same task is refused. The counters are its
+// lease, lock and close protocol: the encoder never closes this client.
+class ServiceClient : public IOUserClient {
+  bool held = false, invalidated = false;
+public:
+  std::string creator = "pid 23, VTEncoderXPCService";
+  std::atomic<bool> *destroyed = nullptr;
+  bool admit = true, refuseLock = false, failInvalidate = false;
+  unsigned lookups = 0, locks = 0, unlocks = 0, invalidates = 0, releases = 0, closes = 0;
+  ~ServiceClient() override { if (destroyed) *destroyed = true; }
+  OSObject *copyProperty(const char *key) override {
+    return !strcmp(key, "IOUserClientCreator") ? new OSString(creator.c_str()) : nullptr;
+  }
+  IOReturn callExternalMethod(uint32_t selector, IOExternalMethodArguments *a) override {
+    if (selector == 2 || selector == 3) {
+      using vtsurface::WriteRequest;
+      assert(a->structureInputSize == sizeof(WriteRequest));
+      const auto &request = *static_cast<const WriteRequest *>(a->structureInput);
+      assert(held && request.id == SurfaceID && request.options == 1 && !request.reserved);
+      if (selector == 2) {
+        assert(!sourceLocked);
+        if (refuseLock) return kIOReturnNotPermitted;
+        sourceLocked = true;
+        ++locks;
+        SurfaceLayout::describe(a);
+      } else {
+        assert(sourceLocked && a->structureOutputSize == 4);
+        sourceLocked = false;
+        ++unlocks;
+      }
+      return 0;
+    }
+    assert(a->scalarInputCount == 1 && a->scalarInput[0] == SurfaceID);
+    if (selector == 4) {
+      if (!admit) return kIOReturnNotPermitted;
+      assert(!held && !sourceLocked);   // a client that still owes a lease is never asked again
+      held = true;
+      invalidated = false;
+      ++lookups;
+      SurfaceLayout::describe(a);
+    } else if (selector == 56) {
+      assert(held && !sourceLocked);
+      if (failInvalidate) return kIOReturnNotPermitted;
+      invalidated = true;
+      ++invalidates;
+    } else {
+      assert(selector == 1 && held && !sourceLocked);
+      if (!invalidated) return kIOReturnNotPermitted;
       held = false;
       ++releases;
     }
@@ -143,17 +247,103 @@ public:
   }
   IOReturn clientClose() override {
     assert(!held && !sourceLocked);
-    ++surfaceCloses;
+    ++closes;
     return 0;
   }
 };
 
-class SurfaceRoot : public IOService {
-  IOReturn newUserClient(task_t owner, task_t caller, unsigned type, void *, IOUserClient **out) override {
-    assert(owner == &task && caller == owner && type == 0);
-    *out = new SurfaceClient;
-    return 0;
+// A client of another process in the same registry: the walk may read its creator, never its methods.
+struct ForeignClient : IOUserClient {
+  std::string creator = "pid 417, com.apple.WebKit.GPU";
+  unsigned touched = 0;
+  OSObject *copyProperty(const char *key) override {
+    return !strcmp(key, "IOUserClientCreator") ? new OSString(creator.c_str()) : nullptr;
   }
+  IOReturn callExternalMethod(uint32_t, IOExternalMethodArguments *) override {
+    ++touched;
+    return kIOReturnNotPermitted;
+  }
+};
+
+// The surface's own descriptor. Its mapping is the one the kernel asked for: [offset, offset + bytes), so a wrong
+// offset or length would reach the copy. `mappings` counts what the kext mapped.
+struct SurfaceDescriptor : IOMemoryDescriptor {
+  unsigned mappings = 0;
+  SurfaceDescriptor(uintptr_t address, uint64_t bytes) { base = address; length = bytes; }
+  IOMemoryMap *createMappingInTask(task_t task, uint64_t at, int options, uint64_t offset, uint64_t bytes) override {
+    assert(task == kernel_task && !at && options == (kIOMapAnywhere | kIOMapReadOnly) && bytes && offset <= length &&
+           bytes <= length - offset);
+    ++mappings;
+    return new IOMemoryMap(base + offset, bytes);
+  }
+};
+
+// An IOSurface object in the 27.3 layout the kext pins (kernelSurfaceFor and the kernel copy): id +0x10, its
+// descriptor +0x30, pixel format +0x80, alloc offset +0x88, alloc size +0x90, plane count +0x98 and the plane
+// records +0x180 (56 bytes each: width, height, .., offset +0x18, bytes per row +0x20). Two-plane surfaces only:
+// a packed one leaves no plane record in this layout.
+class KernelSurface {
+  struct Object : OSObject {
+    alignas(8) uint8_t fields[0x198] = {};
+    std::atomic<bool> *gone;
+    explicit Object(std::atomic<bool> &flag) : gone(&flag) {}
+    ~Object() { *gone = true; }
+  };
+  static constexpr uint32_t Capacity = 70;
+  Object *object = nullptr;
+  uint32_t id = 0;
+  OSObject *table[Capacity] = {};
+  uint64_t planes[14] = {};
+  IOLock tableLock;
+public:
+  SurfaceDescriptor *memory = nullptr;
+  std::atomic<bool> released{false};
+  unsigned mappings() const { return memory ? memory->mappings : 0; }
+  // The fixture's pixels stand in the table under `surface`, backed by their own descriptor.
+  void publish(uint32_t surface, const EncoderSurfaceFixture &pixels) {
+    assert(!object && surface < Capacity);
+    id = surface;
+    object = new Object(released);
+    memory = new SurfaceDescriptor(uintptr_t(pixels.bytes.data()), pixels.bytes.size());
+    put(0x10, surface);
+    put(0x30, static_cast<IOMemoryDescriptor *>(memory));
+    put(0x80, pixels.format);
+    put(0x88, uint64_t(0));
+    put(0x90, uint64_t(pixels.bytes.size()));
+    put(0x98, uint32_t(pixels.planeCount));
+    for (unsigned p = 0; p < pixels.planeCount; ++p) {
+      planes[7 * p] = p ? (pixels.width + 1) / 2 : pixels.width;
+      planes[7 * p + 1] = pixels.rows(p);
+      planes[7 * p + 3] = pixels.planes[p].offset;
+      planes[7 * p + 4] = pixels.planes[p].stride;
+    }
+    const uint64_t *records = planes;
+    put(0x180, records);
+    table[surface] = object;
+    OSObject *const *entries = table;
+    IOLock *lock = &tableLock;
+    root->pin(0xd0, entries);
+    root->pin(0xd8, Capacity);
+    root->pin(0x140, lock);
+  }
+  // Out of the table, and the root back to its zeroed state: nothing of this fixture stays pinned there.
+  void withdraw() {
+    if (!object) return;
+    table[id] = nullptr;
+    IOLock *noLock = nullptr;
+    OSObject *const *noTable = nullptr;
+    root->pin(0xd0, noTable);
+    root->pin(0xd8, uint32_t(0));
+    root->pin(0x140, noLock);
+    object->release();   // the registry's own reference: the encoder's must already be gone
+    object = nullptr;
+    memory->release();
+    memory = nullptr;
+  }
+  template <typename Value> void put(unsigned offset, const Value &value) {
+    memcpy(reinterpret_cast<uint8_t *>(object) + offset, &value, sizeof value);
+  }
+  void plane(unsigned p, unsigned field, uint64_t value) { planes[7 * p + field] = value; }
 };
 
 struct NativeScript {
@@ -1453,7 +1643,7 @@ void paddedIOSurfaceInput() {
       ++accepted;
     };
 
-    for (const auto format : {enc::k420v, enc::k420f, enc::kBgra}) {
+    for (const auto format : {enc::k420v, enc::k420f, enc::kf420, enc::kBgra}) {
       for (const unsigned alignment : {64u, 128u}) {
         const bool uvFirst = alignment == 128 && format != enc::kBgra;
         submit(EncoderSurfaceFixture(width, height, format, alignment, uvFirst), alignment == 64);
@@ -1672,12 +1862,211 @@ void abortAndQuarantine()
   blocked.control(cc("epfr"), vtencode::Malfunction);
   assert(iris.legacySlot().phase == stream::Owner::Poisoned && !iris.legacySlot().id);
 }
+
+// The application's own pixel buffer: a private IOSurface owned by the application's task and imported by the
+// encoder service. 27.3 find_surface refuses it to the client the encoder opens for the service, so on pad2 (s36p18)
+// every EncodeFrame of every format answered -12902 before the hardware saw a frame. The decoder's borrow ladder
+// reads it instead: through one of the service's own clients (piano-video-vt-borrow >= 1), else through the surface
+// object itself (3, `kernelRung`). A refusal is -12902 with nothing mapped, nothing staged and nothing held.
+void borrowedSourceInput(bool kernelRung) {
+  iris.args = HevcEnabled;
+  iris.wideHevc = true;
+  unsigned throughClients = 0, throughObjects = 0, refused = 0;
+  for (const auto [width, height] : {std::pair{1920u, 1080u}, std::pair{3840u, 2160u}}) {
+    const bool hevc = width > 1920;
+    for (const auto format : {enc::k420v, enc::k420f, enc::kf420, enc::kBgra}) {
+      const bool packed = format == enc::kBgra;
+      for (const unsigned alignment : {64u, 128u}) {
+        std::atomic<bool> gone{false};
+        auto *coreVideo = new ServiceClient;   // the service's own client: it imported the application's surface
+        coreVideo->destroyed = &gone;
+        ForeignClient foreignProcess;
+        root->attach(&foreignProcess);
+        root->attach(coreVideo);
+        KernelSurface kernel;
+        EncoderSurfaceFixture input(width, height, format, alignment, alignment == 128 && !packed);
+        auto record = input.record(SurfaceID);
+        paddedSource = &input;
+        paddedRecord = &record;
+        foreign = true;   // our client of the service's task: not the owner, does not know the surface, not global
+        Harness h;
+        h.create(hevc, nullptr, width, height);
+        if (hevc) h.control(cc("epfr"), 0);
+        h.anyFragments = true;
+        const std::pair<unsigned, unsigned> byClient{1, 0}, byObject{0, 1}, byNothing{0, 0};
+        // One frame, and what it was allowed to do: (mappings of the service's task, mappings of the object).
+        const auto frame = [&](int status) {
+          const auto mapped = maps.load(), staged = iris.submits.load(), objects = kernel.mappings();
+          assert(!h.send(h.frame(Pts, SessionID, Token, kEvery), SurfaceID));
+          h.expect(cc("efrm"), status);
+          assert(iris.submits == staged + unsigned(!status));
+          if (status) {
+            assert(maps == mapped && kernel.mappings() == objects);   // refused before a pixel was read
+            h.empty();
+          } else {
+            const auto [id, sample] = h.emission(0);
+            assert(!sample.empty() && !h.ack(id));
+          }
+          return std::pair{unsigned(maps.load() - mapped), kernel.mappings() - objects};
+        };
+
+        // Through a client of the service's own task: one lease, one lock and one unlock per frame, the registry
+        // walked once (the client is kept), the other process's client never asked.
+        const auto walks = root->walks, ownLeases = leases.load(), ownLocks = locks.load();
+        assert(frame(0) == byClient && frame(0) == byClient);
+        throughClients += 2;
+        assert(coreVideo->lookups == 2 && coreVideo->locks == 2 && coreVideo->unlocks == 2 && coreVideo->invalidates == 2 &&
+               coreVideo->releases == 2 && !coreVideo->closes);
+        assert(root->walks == walks + 1 && !foreignProcess.touched && leases == ownLeases && locks == ownLocks);
+        // A record that is not an encoder source is judged through that client too: no lock, no mapping, the
+        // lease it acquired still given back.
+        for (const unsigned damage : {0u, 1u, 2u}) {
+          auto bad = input.record(SurfaceID);
+          if (damage == 0) EncoderSurfaceFixture::put(bad, 0x20, input.activeEnd() - 1);   // the last active byte is missing
+          else if (damage == 1)   // a stride that cannot hold a row (BGRA: not even one sample)
+            EncoderSurfaceFixture::put(bad, packed ? 0x38 : 0xa8, input.rowBytes(0) - (packed ? 4 : 1));
+          else if (packed) EncoderSurfaceFixture::put(bad, 0x30, height - 2);             // not the session's picture
+          else EncoderSurfaceFixture::put(bad, 0x140, input.rowBytes(1) - 1);              // a chroma row too narrow
+          paddedRecord = &bad;
+          assert(frame(vtencode::Parameter) == byNothing);
+          ++refused;
+        }
+        paddedRecord = &record;
+        assert(coreVideo->lookups == 5 && coreVideo->invalidates == 5 && coreVideo->releases == 5 && coreVideo->locks == 2);
+
+        coreVideo->admit = false;   // no client of the service knows this surface any more
+        if (kernelRung && !packed) {
+          // Through the surface object itself: no client, so no lease and no lock; its own descriptor, mapped once
+          // per frame; the object back in the table's hands afterwards.
+          kernel.publish(SurfaceID, input);
+          assert(frame(0) == byObject && frame(0) == byObject);
+          throughObjects += 2;
+          assert(coreVideo->lookups == 5 && coreVideo->locks == 2 && !coreVideo->closes);
+          const unsigned objectMaps = kernel.mappings();
+          kernel.withdraw();
+          assert(kernel.released && objectMaps == 2);
+          // The object's record takes the same rule. Each is refused before a pixel is read, object released.
+          using Damage = void (*)(KernelSurface &, const EncoderSurfaceFixture &);
+          const Damage damages[] = {
+            [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.plane(0, 4, f.rowBytes(0) - 1); },        // luma row too narrow
+            [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.plane(1, 3, f.bytes.size() + 1); },        // chroma outside the allocation
+            [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.plane(1, 0, f.width / 2 + 2); },          // chroma is not the session's
+            [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.put(0x90, uint64_t(f.activeEnd() - 1)); }, // last active row outside
+            [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x88, uint64_t(1)); },                 // record past its descriptor
+            [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x98, uint32_t(3)); },                 // planar: no two-plane record
+            [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x80, cc("y420")); },                  // a format the encoder has not
+            [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x80, cc("x420")); },                  // 10-bit on an 8-bit session
+          };
+          for (const auto damage : damages) {
+            kernel.publish(SurfaceID, input);
+            damage(kernel, input);
+            assert(frame(vtencode::Parameter) == byNothing);
+            kernel.withdraw();
+            assert(kernel.released && !kernel.mappings());
+            ++refused;
+          }
+        } else if (kernelRung) {
+          // A packed surface leaves no plane record in the object's layout: refused there, as everywhere else.
+          kernel.publish(SurfaceID, input);
+          assert(frame(vtencode::Parameter) == byNothing);
+          kernel.withdraw();
+          assert(kernel.released);
+          ++refused;
+        } else {
+          // piano-video-vt-borrow=1: the surface object is not a rung. Valid, in the table, never mapped.
+          kernel.publish(SurfaceID, input);
+          assert(frame(vtencode::Parameter) == byNothing);
+          kernel.withdraw();
+          assert(kernel.released);
+          ++refused;
+        }
+        // Nothing admits the surface: the frame is refused exactly as before the ladder, and nothing is held.
+        assert(frame(vtencode::Parameter) == byNothing);
+        ++refused;
+
+        // A client that will not take its lease back is let go of: the session drops it, and its owner's client is
+        // never closed. Out of the registry afterwards, a session still holding it would be the abort in its
+        // selector 4. The record is not an encoder source, so the lease is all this frame ever took.
+        coreVideo->admit = true;
+        coreVideo->failInvalidate = true;
+        auto unclean = input.record(SurfaceID);
+        EncoderSurfaceFixture::put(unclean, 0x20, input.activeEnd() - 1);
+        paddedRecord = &unclean;
+        assert(frame(vtencode::Parameter) == byNothing);
+        paddedRecord = &record;
+        ++refused;
+        root->detach(coreVideo);
+        if (kernelRung && !packed) {
+          kernel.publish(SurfaceID, input);
+          assert(frame(0) == byObject);
+          kernel.withdraw();
+          assert(kernel.released);
+          ++throughObjects;
+        } else {
+          assert(frame(vtencode::Parameter) == byNothing);
+          ++refused;
+        }
+
+        // Our own client keeping its lease: the copy was made and the frame is still refused; the checkout leaves
+        // circulation with the obligation on it, the next frame opens a fresh client, and the transport, never a
+        // frame, closes both.
+        foreign = false;
+        auto *session = static_cast<Client *>(h.client)->encoderSession;
+        auto *own = static_cast<SurfaceClient *>(session->surfaces);
+        const auto opened = root->opened, closes = surfaceCloses.load(), staged = iris.submits.load();
+        own->failInvalidate = true;
+        assert(!h.send(h.frame(Pts, SessionID, Token, kEvery), SurfaceID));
+        h.expect(cc("efrm"), vtencode::Parameter);
+        assert(iris.submits == staged && !session->surfaces && !session->surfaceConnection);
+        ++stranded;
+        assert(frame(0) == byClient && root->opened == opened + 1);
+        ++throughClients;
+
+        // A client of the service still borrowed when the session ends: the session's own reference goes with
+        // its buffers, and nothing else (the walk's reference was the session's).
+        foreign = true;
+        std::atomic<bool> laterGone{false};
+        auto *later = new ServiceClient;   // the service opened another client for a later import
+        later->destroyed = &laterGone;
+        root->attach(later);
+        assert(frame(0) == byClient);
+        ++throughClients;
+
+        paddedSource = nullptr;
+        paddedRecord = nullptr;
+        h.control(cc("einv"), 0);
+        h.waitWorker();
+        h.destroySession();
+        h.close();
+        assert(surfaceCloses == closes + 2 && iris.legacySlot().phase == stream::Owner::Idle);
+        const unsigned serviceCloses = coreVideo->closes;
+        root->detach(coreVideo);
+        coreVideo->release();
+        assert(gone && !serviceCloses);   // the session's own reference is gone with its buffers
+        root->detach(&foreignProcess);
+        const unsigned laterCloses = later->closes;
+        root->detach(later);
+        later->release();
+        assert(laterGone && !laterCloses);
+        foreign = false;   // the sessions after this one's open their own clients again
+      }
+    }
+  }
+  iris.wideHevc = false;
+  printf("VT encoder borrow PASS (piano-video-vt-borrow %s): %u frames through a client of the service, %u through the "
+         "surface object, %u refused with -12902\n", kernelRung ? "3" : "1", throughClients, throughObjects, refused);
+}
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
+  // "borrow1": the encoder's borrow ladder under piano-video-vt-borrow=1 on the boot line (the surface object is
+  // not a rung there). Every other run of this test takes the default, 3.
+  const bool borrowOnly = argc == 2 && !strcmp(argv[1], "borrow1");
+  assert(argc == 1 || borrowOnly);
+  bootArguments = borrowOnly ? "piano-video-vt-borrow=1" : nullptr;
   iris.slots.limit = 1;
-  auto *root = new SurfaceRoot;
+  root = new SurfaceRoot;
   IOService::matchingService = root;
   IOMemoryDescriptor::readSource = [](uint64_t address, uint64_t bytes, task_t owner) {
     const auto &buffer = currentSource(sourceFormat);
@@ -1701,6 +2090,14 @@ int main()
       fullRangeSource[UVOffset + row * UVPitch + x + 1] = 255;
     }
   }
+  if (borrowOnly) {
+    borrowedSourceInput(false);
+    assert(unlocks == locks && releases + stranded == leases && !sourceLocked);
+    IOService::matchingService = nullptr;
+    root->release();
+    puts("vt_encode_host borrow1 PASS: a client of the service reads the application's surface; the surface object is no rung at 1");
+    return 0;
+  }
 
   defaultOff();
   encodeAndFlush();
@@ -1716,8 +2113,9 @@ int main()
   concurrentDecodeAndEncode();
   convertedInput();
   paddedIOSurfaceInput();
+  borrowedSourceInput(true);   // before abortAndQuarantine, which leaves the model's Iris slot poisoned
   abortAndQuarantine();
-  assert(unlocks == locks && releases == leases && !sourceLocked);
+  assert(unlocks == locks && releases + stranded == leases && !sourceLocked);
   IOService::matchingService = nullptr;
   root->release();
   puts("vt_encode_host: production dispatch, AVC and HEVC samples, flush/resume, contention and teardown PASS");

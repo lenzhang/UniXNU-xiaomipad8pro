@@ -28,6 +28,10 @@ struct EncoderSession {
   enc::HevcFraming *hevc = nullptr;
   IOUserClient *surfaces = nullptr;
   SurfaceConnection *surfaceConnection = nullptr;
+  // piano-video-vt-borrow: a client of the transport's own task that already knows a surface our client is refused.
+  // Retained from the first frame it admitted until the buffers go; never closed here (it is the service's).
+  IOUserClient *borrowed = nullptr;
+  uint8_t borrowNote = 0;   // the borrow outcomes this session has already named in the log (one line each)
   uint8_t *surfaceResult = nullptr;
   static constexpr uint32_t SurfaceBytes = 0xc68;
   static constexpr uint64_t QueueMs = 900, InvalidateMs = 1100, ProgressMs = 5000, ControlMs = 8000;
@@ -124,6 +128,7 @@ struct EncoderSession {
   }
   void freeBuffers() {
     closeSurfaces();
+    OSSafeReleaseNULL(borrowed);
     if (raw) IOFree(raw, geometry.rawBytes);
     if (annexB) IOFree(annexB, geometry.bitstreamBytes);
     if (sampleData) IOFree(sampleData, sampleCapacity());
@@ -136,23 +141,27 @@ struct EncoderSession {
     hevc = nullptr;
   }
 
+  // Stage the active rows of a record that has already passed the encoder rule, from a map the caller holds
+  // across the call and releases itself.
+  __attribute__((noinline)) bool stageSource(const vtcontract::Surface &view, const uint8_t *base) {
+    const bool biPlanar = view.planes == 2;
+    const enc::InputPlane planes[] = {
+      {view.plane[0].offset, view.plane[0].stride},
+      biPlanar ? enc::InputPlane{view.plane[1].offset, view.plane[1].stride} : enc::InputPlane{}
+    };
+    // The synchronized map stays held while the copy stages active rows
+    // using the locked IOSurface's offsets and strides.
+    const enc::InputView source{base, size_t(view.size), view.format, geometry.width, geometry.height, planes, biPlanar ? 2u : 1u};
+    return enc::copyEncoderInput(source, raw, geometry.rawBytes, geometry);
+  }
+
   __attribute__((noinline)) bool copyMappedSource(const vtcontract::Surface &view) {
     bool copied = false;
     IOMemoryDescriptor *mem = IOMemoryDescriptor::withAddressRange(view.base, view.size, kIODirectionOut, client->task);
     if (mem && !mem->prepare()) {
       IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly);
-      if (map && map->getLength() >= view.size) {
-        const bool biPlanar = view.planes == 2;
-        const enc::InputPlane planes[] = {
-          {view.plane[0].offset, view.plane[0].stride},
-          biPlanar ? enc::InputPlane{view.plane[1].offset, view.plane[1].stride} : enc::InputPlane{}
-        };
-        // The synchronized map stays held while the copy stages active rows
-        // using the locked IOSurface's offsets and strides.
-        const enc::InputView source{reinterpret_cast<const uint8_t *>(map->getVirtualAddress()), size_t(view.size),
-                                    view.format, geometry.width, geometry.height, planes, biPlanar ? 2u : 1u};
-        copied = enc::copyEncoderInput(source, raw, geometry.rawBytes, geometry);
-      }
+      if (map && map->getLength() >= view.size)
+        copied = stageSource(view, reinterpret_cast<const uint8_t *>(map->getVirtualAddress()));
       OSSafeReleaseNULL(map);
       if (mem->complete()) copied = false;
     }
@@ -160,41 +169,127 @@ struct EncoderSession {
     return copied;
   }
 
+  // What a read through one client came to. Refused: that client did not get as far as a copy, so another rung
+  // may read the surface. Rejected: the record itself is not an encoder source. Unclean: the frame is refused
+  // and its client keeps a lock or a lease it would not take back.
+  enum class Read : uint8_t { Refused, Rejected, Unclean, Copied };
+
+  // Selector 4 through one client of the transport's task. The record lands in surfaceResult and its byte count
+  // in `bytes`; a refusal is the client's and says nothing about the record.
+  IOReturn lookupSource(IOUserClient *surfaceClient, uint32_t id, uint32_t &bytes) {
+    memset(surfaceResult, 0, SurfaceBytes);
+    bytes = SurfaceBytes;
+    return clientMethod(surfaceClient, 4, id, surfaceResult, &bytes);
+  }
+
+  bool validSource(uint32_t id, uint32_t bytes, vtcontract::Surface &view) const {
+    return vtcontract::encoderSurfaceResult(surfaceResult, bytes, id, view, geometry.width, geometry.height, settings.tenBit);
+  }
+
+  // One read through a client whose lookup admitted the surface: the lease that lookup acquired and the read-only
+  // lock held across the copy, both given back before return. The record is judged before a pixel is read, and
+  // judged again under the lock against the mapping the lookup named.
+  __attribute__((noinline)) Read readLockedSource(IOUserClient *surfaceClient, uint32_t id, uint32_t bytes) {
+    vtsurface::Lease lease;
+    lease.acquire(id);
+    vtcontract::Surface view;
+    bool locked = false, copied = false, clean = true;
+    if (validSource(id, bytes, view)) {
+      const vtcontract::EncoderSurfaceMapping before(view);
+      memset(surfaceResult, 0, SurfaceBytes);
+      bytes = SurfaceBytes;
+      locked = !surfaceLockMethod(surfaceClient, vtsurface::WriteLock, id, vtsurface::LockReadOnly, surfaceResult, bytes);
+      copied = locked && validSource(id, bytes, view) && before.matches(view) && copyMappedSource(view);
+    }
+    uint32_t seed = 0;
+    bytes = sizeof seed;
+    if (locked && surfaceLockMethod(surfaceClient, vtsurface::WriteUnlock, id, vtsurface::LockReadOnly, &seed, bytes)) clean = false;
+    struct Methods {
+      IOUserClient *client;
+      int call(uint32_t selector, uint32_t surface) { return clientMethod(client, selector, surface, nullptr, nullptr); }
+    } methods{surfaceClient};
+    // The lookup stays alive while an unsuccessful unlock still owns the lock.
+    if (clean && !lease.dispose(methods)) clean = false;
+    if (!clean) return Read::Unclean;
+    if (!copied) return locked ? Read::Rejected : Read::Refused;
+    return bytes == sizeof seed ? Read::Copied : Read::Rejected;
+  }
+
+  // piano-video-vt-borrow=3, the decoder's copyFrameKernel: the surface object itself stands in for every refused
+  // lookup. Its record takes the same rule as a lookup's before a pixel is read, and its own descriptor is mapped
+  // read-only for the copy. There is no client here, so no lease and no lock (the decoder's qualified form). The
+  // retained object and the mapping are released on every exit.
+  __attribute__((noinline)) bool copyKernelSource(uint32_t id) {
+    vtcontract::Surface view;
+    OSObject *surface = kernelSurfaceFor(id, view);
+    if (!surface) return false;
+    bool copied = false;
+    if (vtcontract::encoderSurface(view, id, geometry.width, geometry.height, settings.tenBit)) {
+      const uint8_t *b = reinterpret_cast<const uint8_t *>(surface);
+      IOMemoryDescriptor *mem = *reinterpret_cast<IOMemoryDescriptor *const *>(b + 0x30);
+      const uint64_t offset = *reinterpret_cast<const uint64_t *>(b + 0x88);
+      if (mem && offset <= mem->getLength() && view.size <= mem->getLength() - offset && !mem->prepare()) {
+        IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly, offset, view.size);
+        if (map && map->getLength() >= view.size)
+          copied = stageSource(view, reinterpret_cast<const uint8_t *>(map->getVirtualAddress()));
+        OSSafeReleaseNULL(map);
+        if (mem->complete()) copied = false;
+      }
+    }
+    surface->release();
+    return copied;
+  }
+
+  // Caller holds no lock. The ladder leaves nothing held: every rung unwinds its own lease, lock, map and
+  // reference before the next one is tried, on every path.
   bool copySource(uint32_t id) {
     // Use only a client created for the transport's owning task. Lookup
     // applies IOSurfaceRoot's authorization and pins the mapping on this
-    // client. The writable decoder's borrowing path is deliberately separate.
+    // client. The writable decoder's borrowing path is deliberately separate:
+    // this one only ever reads a source, and reads it under the decoder's ladder.
     if (!surfaces) {
       if (takeSurfaceConnection(client, surfaceConnection, surfaces)) return false;
     }
     uint32_t bytes = SurfaceBytes;
-    memset(surfaceResult, 0, SurfaceBytes);
-    if (clientMethod(surfaces, 4, id, surfaceResult, &bytes)) return false;
-    vtsurface::Lease lease;
-    lease.acquire(id);
-    vtcontract::Surface view;
-    bool locked = false, copied = false;
-    if (vtcontract::encoderSurfaceResult(surfaceResult, bytes, id, view, geometry.width, geometry.height, settings.tenBit)) {
-      const vtcontract::EncoderSurfaceMapping before(view);
-      memset(surfaceResult, 0, SurfaceBytes);
-      bytes = SurfaceBytes;
-      locked = !surfaceLockMethod(surfaces, vtsurface::WriteLock, id, vtsurface::LockReadOnly, surfaceResult, bytes);
-      copied = locked &&
-        vtcontract::encoderSurfaceResult(surfaceResult, bytes, id, view, geometry.width, geometry.height, settings.tenBit) &&
-        before.matches(view) && copyMappedSource(view);
+    const IOReturn own = lookupSource(surfaces, id, bytes);
+    IOUserClient *through = own ? nullptr : surfaces;   // the client whose lookup admitted the surface
+    // The walk's retained clients; owners[kept] is the reference the session keeps for its next frames.
+    IOUserClient *owners[8] = {};
+    unsigned count = 0, kept = 8;
+    if (own == kIOReturnNotPermitted && pianoVtBorrow()) {
+      // 27.3 find_surface admits the owner task, a client that already knows the surface, or a global surface.
+      // The application's own pixel buffer, imported by the encoder service, is none of them for a client opened
+      // here. Read it through one of the service's own clients, else (borrow 3) through the surface object.
+      if (borrowed && lookupSource(borrowed, id, bytes)) OSSafeReleaseNULL(borrowed);   // gone with its owner, or it no longer knows this surface
+      if (borrowed) through = borrowed;
+      else if (client->pid > 0) count = ownerSurfaceClients(surfaces, client->pid, owners, 8);
+      for (unsigned i = 0; i < count && !through; ++i)
+        if (!lookupSource(owners[i], id, bytes)) { through = borrowed = owners[i]; kept = i; }
     }
-    uint32_t seed = 0;
-    bytes = sizeof seed;
-    if (locked && surfaceLockMethod(surfaces, vtsurface::WriteUnlock, id, vtsurface::LockReadOnly, &seed, bytes)) {
-      closeSurfaces(false);
-      return false;
+    Read read = Read::Refused;
+    if (through) read = readLockedSource(through, id, bytes);
+    // No client read it, and ours was refused rather than failed: the surface object (borrow 3).
+    const bool kernel = read == Read::Refused && own == kIOReturnNotPermitted && pianoVtBorrowMode() >= 3 && copyKernelSource(id);
+    const bool copied = read == Read::Copied || kernel;
+    for (unsigned i = 0; i < count; ++i) if (i != kept) owners[i]->release();
+    if (read == Read::Unclean) {
+      // A lock or a lease its client would not take back. Ours is kept out of circulation with it; the service's
+      // is never asked again (the obligation stays visible on it for its owner).
+      if (through == surfaces) closeSurfaces(false);
+      else OSSafeReleaseNULL(borrowed);
     }
-    struct Methods {
-      IOUserClient *client;
-      int call(uint32_t selector, uint32_t surface) { return clientMethod(client, selector, surface, nullptr, nullptr); }
-    } methods{surfaces};
-    if (!lease.dispose(methods)) { closeSurfaces(false); return false; }
-    return copied && bytes == sizeof seed;
+    const uint8_t bit = copied ? (kernel ? 2 : through == surfaces ? 0 : 1)
+                      : read == Read::Rejected ? 8 : read == Read::Unclean ? 16 : 4;
+    if (bit && !(borrowNote & bit)) {
+      borrowNote |= bit;
+      const char *outcome = bit == 1 ? "refused by the service client, read through a client of its own task"
+                        : bit == 2 ? "refused by every client, read through the kernel surface object without a lock"
+                        : bit == 8 ? "not an encoder source: record refused"
+                        : bit == 16 ? "its client kept a lock or a lease" : "refused by every client and the kernel surface object";
+      IOLog("PianoVideoVT V9k: encoder surface %u %s (lookup %08x, piano-video-vt-borrow %d)\n",
+            id, outcome, unsigned(own), pianoVtBorrowMode());
+    }
+    return copied;
   }
 
   // Called with the session lock dropped. A canceled prepare stops waiting before it can retire another decoder.

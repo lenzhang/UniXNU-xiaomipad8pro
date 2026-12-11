@@ -20,6 +20,10 @@ namespace enc
 {
 constexpr uint32_t k420v = 0x34323076, k420f = 0x34323066, kBgra = 0x42475241;
 constexpr uint32_t kX420 = 0x78343230;   // kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+// Full-range 8-bit 4:2:0 under either spelling of its OSType: '420f' and the byte-swapped 'f420'. A record is still
+// required to be the two-plane (NV12) shape whatever it says here, so a three-plane planar buffer never reads as one.
+constexpr uint32_t kf420 = 0x66343230;
+constexpr bool fullRange420(uint32_t format) { return format == k420f || format == kf420; }
 
 constexpr bool valid420Dimensions(uint32_t width, uint32_t height)
 {
