@@ -716,6 +716,13 @@ void test_forged_entries(const std::filesystem::path& root)
     const DirectShaderKey key = *make_direct_shader_key(air_input(air));
     const Shader shader = make_shader(8, 96);
     const std::filesystem::path file = entry_file(directory, key);
+    const auto expect_corrupt = [&](std::span<const std::byte> bytes) {
+        write_bytes(file, bytes);
+        DirectShaderCache cache({.directory = directory});
+        CHECK(!cache.load(key));
+        CHECK(!std::filesystem::exists(file));
+        CHECK(cache.stats().corrupt == 1);
+    };
     const auto forge = [&](void (*damage)(FileHeader&)) {
         FileHeader header = format::encode(shader.meta, key.bytes);
         damage(header);
@@ -723,11 +730,7 @@ void test_forged_entries(const std::filesystem::path& root)
         std::vector<std::byte> bytes(sizeof(FileHeader) + shader.bytes.size());
         std::memcpy(bytes.data(), &header, sizeof(header));
         std::copy(shader.bytes.begin(), shader.bytes.end(), bytes.begin() + sizeof(FileHeader));
-        write_bytes(file, bytes);
-        DirectShaderCache cache({.directory = directory});
-        CHECK(!cache.load(key));
-        CHECK(!std::filesystem::exists(file));
-        CHECK(cache.stats().corrupt == 1);
+        expect_corrupt(bytes);
     };
     const std::pair<const char*, void (*)(FileHeader&)> damages[] = {
         {"newer format", [](FileHeader& h) { ++h.format_version; }},
@@ -739,6 +742,10 @@ void test_forged_entries(const std::filesystem::path& root)
         {"zero subgroup", [](FileHeader& h) { h.subgroup_size = 0; }},
         {"constant data past the binary", [](FileHeader& h) { h.constant_data_offset = h.binary_bytes - 8; }},
         {"binding 31", [](FileHeader& h) { h.bindings = 1u << 31; }},
+        {"ISAM binding missing from bindings", [](FileHeader& h) { h.bindings &= ~h.isam_bindings; }},
+        {"written ISAM binding", [](FileHeader& h) { h.writes |= h.isam_bindings; }},
+        {"125 storage dwords", [](FileHeader& h) { h.storage_dwords = 125; }},
+        {"521 root dwords", [](FileHeader& h) { h.root_dwords = 521; }},
         {"17 driver dwords", [](FileHeader& h) { h.driver_dwords = 17; }},
         // The engine writes AirData at region_offset / 4 without checking it again.
         {"region offset past the push data", [](FileHeader& h) { h.region_offset = 400; }},
@@ -751,6 +758,23 @@ void test_forged_entries(const std::filesystem::path& root)
         context = std::string(name) + ": ";
         forge(damage);
     }
+
+    // Recreate v1's wire layout and seal it with v1's digest offsets.
+    context = "232-byte v1 header: ";
+    FileHeader legacy = format::encode(shader.meta, key.bytes);
+    legacy.format_version = 1;
+    legacy.header_bytes = 232;
+    format::seal(legacy, shader.bytes);
+    const auto v2 = std::as_bytes(std::span(&legacy, 1));
+    std::vector<std::byte> v1(v2.begin(), v2.begin() + offsetof(FileHeader, isam_bindings));
+    v1.insert(v1.end(), v2.begin() + offsetof(FileHeader, constlen),
+              v2.begin() + offsetof(FileHeader, header_digest));
+    const auto header_digest = format::sha256(v1.data(), v1.size());
+    const auto digest_bytes = std::as_bytes(std::span(header_digest));
+    v1.insert(v1.end(), digest_bytes.begin(), digest_bytes.end());
+    CHECK(v1.size() == legacy.header_bytes);
+    v1.insert(v1.end(), shader.bytes.begin(), shader.bytes.end());
+    expect_corrupt(v1);
     context.clear();
 
     // Files that are not entries stay where they are.
@@ -858,54 +882,45 @@ void test_crash_during_write(const std::filesystem::path& root)
     const DirectShaderCache::Options options{.directory = directory};
     const std::filesystem::path shard = entry_file(directory, key).parent_path();
     const std::string temporary_prefix(format::temp_prefix);
-    const auto complete = [&](const DirectCachedShader& hit) {
-        return hit.meta().binary_bytes == format::max_binary_bytes && matches_pattern(hit.binary(), 9);
-    };
-    unsigned interrupted = 0;
-    for (unsigned trial = 0; trial < 80 && interrupted < 3; ++trial) {
-        std::filesystem::remove_all(directory);
-        DirectShaderCache observer(options);
-        int ready[2];
-        CHECK(::pipe(ready) == 0);
-        const pid_t child = ::fork();
-        if (child == 0) {
-            ::close(ready[0]);
-            const Shader big = make_shader(9, format::max_binary_bytes);
-            DirectShaderCache cache(options);
-            const char go = 'x';
-            if (::write(ready[1], &go, 1) != 1)
-                ::_exit(3);
-            cache.store(key, big.meta);
-            ::_exit(0);
-        }
-        ::close(ready[1]);
-        char go = 0;
-        CHECK(::read(ready[0], &go, 1) == 1 && go == 'x');
+    const std::filesystem::path partial = shard / (temporary_prefix + "crash");
+    const Shader shader = make_shader(9, 512);
+    FileHeader header = format::encode(shader.meta, key.bytes);
+    format::seal(header, shader.bytes);
+    DirectShaderCache observer(options);
+    int ready[2];
+    if (::pipe(ready) != 0)
+        throw std::runtime_error("pipe failed");
+    const pid_t child = ::fork();
+    if (child < 0) {
         ::close(ready[0]);
-
-        const auto deadline = std::chrono::steady_clock::now() + 10s;
-        while (count_files(shard, temporary_prefix) == 0 && std::chrono::steady_clock::now() < deadline)
-            std::this_thread::sleep_for(50us);
-        // The writer is inside its temporary file: a reader finds nothing yet.
-        for (unsigned probe = 0; probe < 32; ++probe) {
-            const std::shared_ptr<const DirectCachedShader> hit = observer.load(key);
-            CHECK(!hit || complete(*hit));
-        }
-        CHECK(observer.stats().corrupt == 0);
-        CHECK(::kill(child, SIGKILL) == 0 || errno == ESRCH);
-        int status = 0;
-        CHECK(::waitpid(child, &status, 0) == child && WIFSIGNALED(status));
-        interrupted += unsigned(count_files(shard, temporary_prefix) != 0);
-
-        DirectShaderCache reader(options);
-        const std::shared_ptr<const DirectCachedShader> hit = reader.load(key);
-        CHECK(!hit || complete(*hit));
+        ::close(ready[1]);
+        throw std::runtime_error("fork failed");
     }
-    CHECK(interrupted > 0);
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(directory))
-        if (entry.path().filename().string().starts_with(format::temp_prefix))
-            std::filesystem::last_write_time(
-                entry.path(), std::filesystem::file_time_type::clock::now() - 2h);
+    if (child == 0) {
+        ::close(ready[0]);
+        // Stop between the first write (header) and the payload write.
+        write_bytes(partial, std::as_bytes(std::span(&header, 1)));
+        const char written = 'x';
+        if (::write(ready[1], &written, 1) != 1)
+            ::_exit(3);
+        for (;;)
+            ::pause();
+    }
+    ::close(ready[1]);
+    char written = 0;
+    CHECK(::read(ready[0], &written, 1) == 1 && written == 'x');
+    ::close(ready[0]);
+    CHECK(!observer.load(key));
+    CHECK(observer.stats().corrupt == 0);
+    CHECK(std::filesystem::exists(partial));
+    CHECK(::kill(child, SIGKILL) == 0);
+    int status = 0;
+    CHECK(::waitpid(child, &status, 0) == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+
+    DirectShaderCache reader(options);
+    CHECK(!reader.load(key));
+    CHECK(std::filesystem::exists(partial));
+    std::filesystem::last_write_time(partial, std::filesystem::file_time_type::clock::now() - 2h);
     DirectShaderCache sweeper(options);
     CHECK(count_files(directory, temporary_prefix) == 0);
 }
