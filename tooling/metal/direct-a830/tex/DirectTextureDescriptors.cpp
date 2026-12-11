@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  * The texture layout follows Mesa fd6_layout.c.
- * Copyright © 2018 Rob Clark <robclark@freedesktop.org>
+ * Copyright © 2018 Rob Clark <robclark@freedesktop.org> — privacy-scan: ok (published Mesa copyright attribution)
  * Copyright © 2018-2019 Google, Inc.
  */
 #include "DirectTextureDescriptors.hpp"
