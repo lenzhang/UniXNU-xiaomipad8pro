@@ -50,10 +50,13 @@ stage_source mesa "$mesa_pin" https://github.com/Droid-VM/mesa.git "${DIRECT_A83
 stage_source translator "$air_pin" https://github.com/steelbrain/metal2vulkan.git "${DIRECT_A830_TRANSLATOR_GIT:-}"
 
 source="$out/mesa/src/piano-direct-a830"
-mkdir -p "$source" "$out/air"
-rsync --checksum "$here"/DirectGraphics* "$here/meson.build" \
+mkdir -p "$source/tex" "$out/air"
+rsync --checksum "$here/meson.build" \
     "$root"/package/PianoA830/kits/AdrenoPM4/AdrenoPM4.{c,h} "$source/"
-rsync --checksum "$here"/air.{rs,h} "$source/"
+rsync --checksum "$here/../tex"/DirectTextureDescriptors.{cpp,hpp} "$source/tex/"
+# The gfx files sit at the target root, so resolve their sibling include here.
+mkdir -p "$source/gfx"
+rsync --checksum "$here"/DirectGraphics* "$here/air.h" "$source/gfx/"
 rsync --checksum "$here/air.rs" "$here/../air/"Cargo.{lock,toml} "$out/air/"
 
 if [ ! -x "$out/venv/bin/meson" ]; then

@@ -1,0 +1,462 @@
+/* SPDX-License-Identifier: MIT */
+#include "DirectGraphicsCompiler.h"
+
+#include "compiler/glsl_types.h"
+#include "compiler/spirv/nir_spirv.h"
+#include "freedreno_dev_info.h"
+#include "ir3/ir3_compiler.h"
+#include "ir3/ir3_nir.h"
+#include "ir3/ir3_shader.h"
+#include "nir_builder.h"
+#include "util/ralloc.h"
+
+#include <stdlib.h>
+
+struct gfx_native_stage {
+    struct ir3_shader *shader;
+    struct ir3_shader_variant *variant;
+    struct ir3_driver_ubo data;
+};
+
+struct gfx_native {
+    struct fd_dev_id id;
+    struct fd_dev_info info;
+    struct ir3_compiler *compiler;
+    struct gfx_native_stage stages[2];
+};
+
+struct lowering {
+    const struct gfx_air_stage *air;
+    struct ir3_driver_ubo *data;
+    unsigned heap_set;
+    bool unsupported;
+};
+
+static const struct gfx_air_resource *
+find_resource(const struct gfx_air_stage *air, unsigned set, unsigned binding)
+{
+    for (size_t i = 0; i < air->resource_count; ++i) {
+        const struct gfx_air_resource *resource = &air->resources[i];
+        if (resource->set == set && resource->binding == binding)
+            return resource;
+    }
+    return NULL;
+}
+
+static bool
+lower_resource(nir_builder *b, nir_intrinsic_instr *intr, void *state)
+{
+    struct lowering *lower = state;
+    switch (intr->intrinsic) {
+    case nir_intrinsic_vulkan_resource_index: {
+        const struct gfx_air_resource *resource = find_resource(
+            lower->air, nir_intrinsic_desc_set(intr), nir_intrinsic_binding(intr));
+        nir_scalar index = nir_scalar_resolved(intr->src[0].ssa, 0);
+        if (!resource || !nir_scalar_is_const(index) || nir_scalar_as_uint(index) ||
+            (resource->kind != GFX_BUFFER && resource->kind != GFX_BLOB &&
+             resource->kind != GFX_ARGUMENTS)) {
+            lower->unsupported = true;
+            return false;
+        }
+        unsigned slot = resource->kind == GFX_BUFFER ? resource->buffer :
+                        GFX_BLOB_SLOT + (resource->kind == GFX_ARGUMENTS);
+        b->cursor = nir_before_instr(&intr->instr);
+        nir_def_replace(&intr->def, nir_imm_ivec3(b, slot, 0, 0));
+        return true;
+    }
+    case nir_intrinsic_load_vulkan_descriptor:
+        nir_def_replace(&intr->def, intr->src[0].ssa);
+        return true;
+    case nir_intrinsic_vulkan_resource_reindex:
+        lower->unsupported = true;
+        return false;
+    default:
+        return false;
+    }
+}
+
+static bool
+lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
+{
+    struct lowering *lower = state;
+    if (intr->intrinsic == nir_intrinsic_load_base_instance ||
+        intr->intrinsic == nir_intrinsic_load_base_vertex ||
+        intr->intrinsic == nir_intrinsic_load_first_vertex) {
+        b->cursor = nir_before_instr(&intr->instr);
+        unsigned word = GFX_DRAW_START + (intr->intrinsic == nir_intrinsic_load_base_instance);
+        nir_def_replace(&intr->def, ir3_load_driver_ubo(b, 1, lower->data, word));
+        return true;
+    }
+    const bool push = intr->intrinsic == nir_intrinsic_load_push_constant;
+    const bool store = intr->intrinsic == nir_intrinsic_store_ssbo;
+    const bool query = intr->intrinsic == nir_intrinsic_get_ssbo_size;
+    const bool atomic = intr->intrinsic == nir_intrinsic_ssbo_atomic ||
+                        intr->intrinsic == nir_intrinsic_ssbo_atomic_swap;
+    if (atomic) {
+        lower->unsupported = true;
+        return false;
+    }
+    if (!push && !store && !query && intr->intrinsic != nir_intrinsic_load_ssbo &&
+        intr->intrinsic != nir_intrinsic_load_ubo)
+        return false;
+
+    b->cursor = nir_before_instr(&intr->instr);
+    unsigned slot = GFX_BLOB_SLOT + 1;
+    if (!push) {
+        nir_scalar index = nir_scalar_resolved(intr->src[store ? 1 : 0].ssa, 0);
+        if (!nir_scalar_is_const(index) || nir_scalar_as_uint(index) > slot) {
+            lower->unsupported = true;
+            return false;
+        }
+        slot = nir_scalar_as_uint(index);
+    }
+
+    if (slot == GFX_BLOB_SLOT + 1) {
+        if (store || query || intr->def.bit_size != 32) {
+            lower->unsupported = true;
+            return false;
+        }
+        nir_scalar offset = nir_scalar_resolved(intr->src[push ? 0 : 1].ssa, 0);
+        if (!nir_scalar_is_const(offset)) {
+            lower->unsupported = true;
+            return false;
+        }
+        uint64_t byte = nir_scalar_as_uint(offset) + (push ? nir_intrinsic_base(intr) : 0);
+        const unsigned max_dwords = push ? GFX_PUSH_DWORDS : GFX_MAX_UBO_DWORDS - GFX_ARGUMENT_START;
+        if (byte % 4 || byte > 4u * (max_dwords - intr->def.num_components)) {
+            lower->unsupported = true;
+            return false;
+        }
+        unsigned dword = (push ? GFX_PUSH_START : GFX_ARGUMENT_START) + byte / 4;
+        nir_def_replace(&intr->def, ir3_load_driver_ubo(b, intr->def.num_components, lower->data, dword));
+        return true;
+    }
+
+    if (store && (slot == GFX_BLOB_SLOT || !(lower->air->writes & (1u << slot)))) {
+        lower->unsupported = true;
+        return false;
+    }
+
+    /* Each record is { IOVA.lo, IOVA.hi, bytes, 0 }. Check the whole
+     * transaction before forming a global address. Out-of-range loads are
+     * zero, and out-of-range stores have no effect. */
+    nir_def *record = ir3_load_driver_ubo(b, 4, lower->data, slot * 4);
+    nir_def *size = nir_channel(b, record, 2);
+    if (query) {
+        nir_def_replace(&intr->def, size);
+        return true;
+    }
+    nir_def *value = store ? intr->src[0].ssa : &intr->def;
+    unsigned width = value->num_components * MAX2(value->bit_size, 8) / 8;
+    nir_def *raw_offset = intr->src[store ? 2 : 1].ssa;
+    unsigned shift = store || intr->intrinsic == nir_intrinsic_load_ssbo ?
+                     nir_intrinsic_offset_shift(intr) : 0;
+    nir_def *offset = nir_ishl_imm(b, raw_offset, shift);
+    nir_def *valid = nir_iand(b, nir_uge_imm(b, size, width),
+                             nir_uge(b, nir_iadd_imm(b, size, -(int)width), offset));
+    if (shift)
+        valid = nir_iand(b, valid, nir_ule_imm(b, raw_offset, UINT32_MAX >> shift));
+
+    const unsigned align_mul = nir_intrinsic_align_mul(intr);
+    const unsigned align_offset = nir_intrinsic_align_offset(intr);
+    if (align_mul > 1) {
+        nir_def *low = nir_iadd(b, nir_channel(b, record, 0), offset);
+        nir_def *remainder = nir_iand_imm(b, low, align_mul - 1);
+        valid = nir_iand(b, valid, nir_ieq_imm(b, remainder, align_offset));
+    }
+    nir_def *base = nir_pack_64_2x32(b, nir_trim_vector(b, record, 2));
+    nir_push_if(b, valid);
+    nir_def *address = nir_iadd(b, base, nir_u2u64(b, offset));
+    if (store) {
+        nir_store_global(b, value, address, .align_mul = align_mul, .align_offset = align_offset,
+                         .write_mask = nir_intrinsic_write_mask(intr),
+                         .access = nir_intrinsic_access(intr));
+        nir_pop_if(b, NULL);
+        nir_instr_remove(&intr->instr);
+    } else {
+        nir_def *load = nir_load_global(b, value->num_components, value->bit_size, address,
+                                      .align_mul = align_mul, .align_offset = align_offset,
+                                      .access = nir_intrinsic_access(intr) & ~ACCESS_CAN_SPECULATE);
+        nir_push_else(b, NULL);
+        nir_def *zero = nir_imm_zero(b, value->num_components, value->bit_size);
+        nir_pop_if(b, NULL);
+        nir_def_replace(&intr->def, nir_if_phi(b, load, zero));
+    }
+    return true;
+}
+
+static bool
+lower_texture(nir_builder *b, nir_instr *instr, void *state)
+{
+    if (instr->type != nir_instr_type_tex)
+        return false;
+    struct lowering *lower = state;
+    nir_tex_instr *tex = nir_instr_as_tex(instr);
+    bool found = false;
+    b->cursor = nir_before_instr(instr);
+    for (unsigned i = 0; i < tex->num_srcs; ++i) {
+        const nir_tex_src_type type = tex->src[i].src_type;
+        if (type != nir_tex_src_texture_deref && type != nir_tex_src_sampler_deref)
+            continue;
+        const bool sampler = type == nir_tex_src_sampler_deref;
+        nir_deref_instr *deref = nir_src_as_deref(tex->src[i].src);
+        const struct gfx_air_resource *resource = NULL;
+        if (deref && deref->deref_type == nir_deref_type_var)
+            resource = find_resource(lower->air, deref->var->data.descriptor_set, deref->var->data.binding);
+        if (!resource || (resource->kind != GFX_COMBINED &&
+                          resource->kind != (sampler ? GFX_SAMPLER : GFX_TEXTURE))) {
+            lower->unsupported = true;
+            continue;
+        }
+        unsigned slot = resource->heap_index + (sampler && resource->kind == GFX_COMBINED);
+        nir_def *handle = nir_bindless_resource_ir3(b, 32, nir_imm_int(b, slot),
+                                                    .desc_set = lower->heap_set);
+        nir_src_rewrite(&tex->src[i].src, handle);
+        tex->src[i].src_type = sampler ? nir_tex_src_sampler_handle : nir_tex_src_texture_handle;
+        found = true;
+    }
+    if (!found)
+        lower->unsupported = true;
+    return found;
+}
+
+static bool
+valid_variables(const nir_shader *nir)
+{
+    nir_foreach_variable_in_shader(var, nir) {
+        switch (var->data.mode) {
+        case nir_var_shader_in:
+        case nir_var_shader_out:
+        case nir_var_system_value:
+        case nir_var_shader_temp:
+        case nir_var_mem_constant:
+        case nir_var_mem_push_const:
+            break;
+        case nir_var_uniform:
+        case nir_var_mem_ubo:
+        case nir_var_mem_ssbo:
+            if (glsl_type_is_array(var->type))
+                return false;
+            break;
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+static nir_shader *
+import_stage(struct gfx_native *native, enum gfx_stage stage,
+             const struct gfx_air_stage *air, const char **error)
+{
+    struct nir_spirv_specialization *spec = NULL;
+    if (air->spec_count) {
+        spec = vtn_alloc_specialization(air->spec_count);
+        if (!spec) {
+            *error = "could not allocate SPIR-V specialization";
+            return NULL;
+        }
+        for (size_t i = 0; i < air->spec_count; ++i) {
+            if (!vtn_add_specialization_entry(spec, i, air->spec[i].id,
+                                               air->spec[i].size, &air->spec[i].value, true)) {
+                *error = "invalid graphics SPIR-V specialization";
+                vtn_free_specialization(spec);
+                return NULL;
+            }
+        }
+    }
+    const struct spirv_to_nir_options options = {
+        .environment = NIR_SPIRV_VULKAN,
+        .ssbo_addr_format = nir_address_format_vec2_index_32bit_offset,
+        .ubo_addr_format = nir_address_format_vec2_index_32bit_offset,
+        .push_const_addr_format = nir_address_format_32bit_offset,
+        .min_ssbo_alignment = 4,
+        .min_ubo_alignment = 16,
+    };
+    nir_shader *nir = spirv_to_nir(air->words, air->word_count, spec,
+                                  stage == GFX_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
+                                  air->entry, &options, ir3_get_compiler_options(native->compiler));
+    if (spec)
+        vtn_free_specialization(spec);
+    if (!nir) {
+        *error = "graphics SPIR-V import failed";
+        return NULL;
+    }
+
+    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+    NIR_PASS(_, nir, nir_lower_returns);
+    NIR_PASS(_, nir, nir_inline_functions);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+    NIR_PASS(_, nir, nir_opt_deref);
+    nir_remove_non_cmat_call_entrypoints(nir);
+    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_all);
+    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+    NIR_PASS(_, nir, nir_split_var_copies);
+    NIR_PASS(_, nir, nir_lower_var_copies);
+    if (stage == GFX_FRAGMENT && air->force_sample_shading)
+        nir->info.fs.uses_sample_shading = true;
+    NIR_PASS(_, nir, nir_lower_system_values);
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_all,
+             &(nir_remove_dead_variables_options){0});
+    if (!valid_variables(nir)) {
+        *error = "graphics SPIR-V uses an unsupported memory or resource mode";
+        ralloc_free(nir);
+        return NULL;
+    }
+
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
+             nir_address_format_vec2_index_32bit_offset);
+    nir->info.num_ubos = 0;
+    struct lowering lower = { .air = air, .data = &native->stages[stage].data, .heap_set = stage };
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_resource, nir_metadata_none, &lower);
+    NIR_PASS(_, nir, nir_opt_copy_prop);
+    NIR_PASS(_, nir, nir_opt_algebraic);
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+    const nir_lower_mem_access_bit_sizes_options mem_options = {
+        .callback = ir3_mem_access_size_align,
+        .modes = nir_var_mem_push_const,
+    };
+    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &mem_options);
+    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_data, nir_metadata_none, &lower);
+    NIR_PASS(_, nir, nir_shader_instructions_pass, lower_texture, nir_metadata_none, &lower);
+    if (lower.unsupported) {
+        *error = "graphics SPIR-V uses a resource access outside the direct binding layout";
+        ralloc_free(nir);
+        return NULL;
+    }
+    NIR_PASS(_, nir, nir_opt_dce);
+    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_mem_ubo | nir_var_mem_ssbo |
+             nir_var_mem_push_const, &(nir_remove_dead_variables_options){0});
+    nir->info.num_ubos = 0;
+    nir->info.num_ssbos = 0;
+    nir->info.num_textures = 0;
+    if (lower.data->size) {
+        /* ir3 reserves slot 0. Restore the count for our driver UBO. */
+        nir->info.num_ubos = lower.data->idx + 1;
+        ir3_update_driver_ubo(nir, lower.data, "direct_graphics_data");
+    }
+
+    ir3_nir_lower_io_vars_to_temporaries(nir);
+    nir_assign_io_var_locations(nir, nir_var_shader_in);
+    nir_assign_io_var_locations(nir, nir_var_shader_out);
+    ir3_nir_lower_io(nir);
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    return nir;
+}
+
+struct gfx_native *
+gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *fs, const char **error)
+{
+    struct gfx_native *native = calloc(1, sizeof(*native));
+    if (!native) {
+        *error = "graphics compiler allocation failed";
+        return NULL;
+    }
+    glsl_type_singleton_init_or_ref();
+    native->id.chip_id = 0x44050001;
+    native->info = fd_dev_info(&native->id);
+    const struct ir3_compiler_options compiler_options = {
+        .disable_cache = true,
+        .push_ubo_with_preamble = native->info.props.load_shader_consts_via_preamble,
+        .bindless_fb_read_descriptor = -1,
+        .bindless_fb_read_slot = -1,
+        .storage_16bit = native->info.props.storage_16bit,
+        .storage_8bit = native->info.props.storage_8bit,
+    };
+    native->compiler = ir3_compiler_create(NULL, &native->id, &native->info, &compiler_options);
+    if (!native->compiler) {
+        *error = "ir3 compiler allocation failed";
+        glsl_type_singleton_decref();
+        free(native);
+        return NULL;
+    }
+    const struct gfx_air_stage *air[] = {vs, fs};
+    for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
+        struct gfx_native_stage *target = &native->stages[i];
+        target->data.idx = -1;
+        nir_shader *nir = import_stage(native, i, air[i], error);
+        if (!nir) {
+            gfx_free_native(native);
+            return NULL;
+        }
+        const enum ir3_wavesize_option waves = i == GFX_FRAGMENT &&
+            native->info.props.supports_double_threadsize ? IR3_SINGLE_OR_DOUBLE : IR3_SINGLE_ONLY;
+        const struct ir3_shader_options options = {
+            .api_wavesize = waves,
+            .real_wavesize = waves,
+        };
+        const struct ir3_shader_key key = {0};
+        ir3_finalize_nir(native->compiler, &options.nir_options, nir);
+        target->shader = ir3_shader_from_nir(native->compiler, nir, &options);
+        target->variant = ir3_shader_create_variant(target->shader, &key, false);
+        if (!target->variant || (i == GFX_VERTEX && !target->variant->binning)) {
+            *error = i == GFX_VERTEX ? "Gen8 vertex or binning compilation failed" :
+                                       "Gen8 fragment compilation failed";
+            gfx_free_native(native);
+            return NULL;
+        }
+    }
+    const mesa_shader_stage mesa_stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT};
+    const struct ir3_shader_variant *variants[MESA_SHADER_STAGES] = {
+        [MESA_SHADER_VERTEX] = native->stages[GFX_VERTEX].variant,
+        [MESA_SHADER_FRAGMENT] = native->stages[GFX_FRAGMENT].variant,
+    };
+    uint32_t trim = ir3_trim_constlen(variants, native->compiler);
+    for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
+        if (!(trim & BITFIELD_BIT(mesa_stages[i])))
+            continue;
+        struct gfx_native_stage *stage = &native->stages[i];
+        const struct ir3_shader_key key = {.safe_constlen = true};
+        ralloc_free(stage->variant);
+        stage->variant = ir3_shader_create_variant(stage->shader, &key, false);
+        if (!stage->variant || (i == GFX_VERTEX && !stage->variant->binning)) {
+            *error = "ir3 could not fit the combined VS/FS constant budget";
+            gfx_free_native(native);
+            return NULL;
+        }
+    }
+    return native;
+}
+
+void
+gfx_free_native(struct gfx_native *native)
+{
+    if (!native)
+        return;
+    for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
+        struct gfx_native_stage *stage = &native->stages[i];
+        ralloc_free(stage->variant);
+        if (stage->shader) {
+            ir3_shader_destroy(stage->shader);
+        }
+    }
+    ir3_compiler_destroy(native->compiler);
+    glsl_type_singleton_decref();
+    free(native);
+}
+
+const struct fd_dev_info *gfx_device(const struct gfx_native *native) { return &native->info; }
+
+const struct ir3_shader_variant *
+gfx_vertex(const struct gfx_native *native, int binning)
+{
+    const struct ir3_shader_variant *vs = native->stages[GFX_VERTEX].variant;
+    return binning ? vs->binning : vs;
+}
+
+const struct ir3_shader_variant *gfx_fragment(const struct gfx_native *native)
+{
+    return native->stages[GFX_FRAGMENT].variant;
+}
+
+int gfx_data_slot(const struct gfx_native *native, enum gfx_stage stage)
+{
+    return native->stages[stage].data.idx;
+}
+
+uint32_t gfx_data_words(const struct gfx_native *native, enum gfx_stage stage)
+{
+    return native->stages[stage].data.size;
+}

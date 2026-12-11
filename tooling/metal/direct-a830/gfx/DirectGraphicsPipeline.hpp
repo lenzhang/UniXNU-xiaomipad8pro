@@ -1,0 +1,148 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "../tex/DirectTextureDescriptors.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace piano::a830::gfx {
+
+struct ShaderSource {
+    std::span<const uint8_t> bytes; // Compiled metallib or raw AIR.
+    std::string_view entry;
+};
+
+struct Options {
+    std::array<uint32_t, 8> color_formats{70}; // MTLPixelFormat, zero for an unused MRT.
+    uint32_t depth_format = 0;
+    uint32_t samples = 1;
+};
+
+struct GpuRange {
+    uint64_t iova = 0;
+    uint64_t bytes = 0;
+};
+
+enum class Program { RenderingVertex, BinningVertex, Fragment };
+enum class Pass { Binning, Rendering };
+
+struct Attribute {
+    uint8_t index; // Metal [[attribute(n)]].
+    uint8_t fetch_slot; // Dense hardware VFD input index.
+    uint8_t regid;
+    uint8_t components; // VFD destination write mask.
+};
+
+struct ProgramInfo {
+    // Upload all of binary at a 128-byte-aligned IOVA. This span belongs to the pipeline.
+    std::span<const uint32_t> binary;
+    uint32_t instruction_units = 0;
+    uint32_t const_vec4s = 0;
+    uint32_t branchstack = 0;
+    uint32_t full_registers = 0;
+    uint32_t half_registers = 0;
+    uint32_t wave_size = 0;
+    uint64_t private_bytes = 0;
+    std::vector<Attribute> attributes;
+    uint8_t vertex_id_reg = 0xfc;
+    uint8_t instance_id_reg = 0xfc;
+    bool merged_registers = false;
+    bool bindless = false;
+    bool discard = false;
+    bool depth_export = false;
+    bool per_sample = false;
+    uint8_t mrt_mask = 0;
+};
+
+struct Varying {
+    uint8_t slot, regid, components, location;
+};
+
+struct Linkage {
+    std::vector<Varying> outputs;
+    uint8_t stride = 0;
+    uint8_t fragment_components = 0;
+    uint8_t position = 0xff;
+    uint8_t point_size = 0xff;
+    std::array<uint32_t, 8> interpolation{};
+    std::array<uint32_t, 8> replacement{};
+};
+
+struct TextureBinding {
+    const tex::TextureDescriptor* descriptor = nullptr;
+    uint32_t levels = 1;
+    uint32_t alpha_one = 0;
+    uint32_t swizzle = 0xb1a; // Metal RGBA selectors red, green, blue, alpha.
+    uint32_t format_word = 0; // Translator TexelFormat value when requested.
+};
+
+struct SamplerBinding {
+    const tex::SamplerDescriptor* descriptor = nullptr;
+    uint32_t runtime_word = 0; // Translator SamplerWord value when requested.
+};
+
+struct StageBindings {
+    std::array<GpuRange, 31> buffers;
+    std::array<TextureBinding, 16> textures;
+    std::array<SamplerBinding, 16> samplers;
+    GpuRange constant_blob;
+    uint32_t base_vertex = 0;
+    uint32_t base_instance = 0;
+};
+
+struct StageUpload {
+    std::vector<uint32_t> data;
+    std::vector<tex::TextureDescriptor> descriptors;
+    uint32_t read_buffers = 0;
+    uint32_t written_buffers = 0;
+};
+
+struct ResidentStage {
+    GpuRange binary;
+    GpuRange data;
+    GpuRange descriptors;
+    GpuRange private_memory;
+};
+
+struct DrawState {
+    bool primitive_restart = false;
+    bool provoking_vertex_last = false;
+    bool alpha_to_coverage = false;
+    bool force_late_depth = false;
+};
+
+// Compiles the linked AIR pair with the A830 Mesa ir3 backend.
+// Callers own VFD source/fetch state, fixed-function raster/depth/blend state,
+// resource lifetimes, uploads, memory coherency, and command submission.
+class DirectGraphicsPipeline {
+public:
+    static DirectGraphicsPipeline compile(ShaderSource vertex, ShaderSource fragment,
+                                          const Options& options = {});
+
+    ProgramInfo program(Program program) const;
+    const Linkage& linkage(Pass pass) const;
+    std::span<const uint8_t> constant_blob(Program program) const;
+    StageUpload prepare(Program program, const StageBindings& bindings) const;
+    bool can_bin() const;
+
+    // Returns pipeline state for the caller's binning_ib or draw_ib. Append
+    // fetch state and the draw command in the same IB. The selected pass must
+    // have its own uploaded shader binary; omit FS residency during binning.
+    std::vector<uint32_t> emit(Pass pass, const ResidentStage& vertex,
+                               const ResidentStage& fragment = {},
+                               const DrawState& draw = {}) const;
+    bool validate(Pass pass, const ResidentStage& vertex, const ResidentStage& fragment,
+                  const DrawState& draw, std::span<const uint32_t> words) const;
+
+private:
+    struct Impl;
+    explicit DirectGraphicsPipeline(std::shared_ptr<const Impl> impl);
+    std::shared_ptr<const Impl> impl_;
+};
+
+} // namespace piano::a830::gfx

@@ -1,0 +1,32 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "air.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct fd_dev_info;
+struct ir3_shader_variant;
+
+enum {
+    GFX_BLOB_SLOT = GFX_BUFFER_SLOTS,
+    GFX_PUSH_START = (GFX_BLOB_SLOT + 1) * 4,
+    GFX_DRAW_START = GFX_PUSH_START + GFX_PUSH_DWORDS,
+    GFX_ARGUMENT_START = GFX_DRAW_START + 4,
+};
+
+struct gfx_native;
+struct gfx_native *gfx_compile_native(const struct gfx_air_stage *,
+                                      const struct gfx_air_stage *, const char **error);
+void gfx_free_native(struct gfx_native *);
+const struct fd_dev_info *gfx_device(const struct gfx_native *);
+const struct ir3_shader_variant *gfx_vertex(const struct gfx_native *, int binning);
+const struct ir3_shader_variant *gfx_fragment(const struct gfx_native *);
+int gfx_data_slot(const struct gfx_native *, enum gfx_stage);
+uint32_t gfx_data_words(const struct gfx_native *, enum gfx_stage);
+
+#ifdef __cplusplus
+}
+#endif

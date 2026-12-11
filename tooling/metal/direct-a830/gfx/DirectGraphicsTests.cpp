@@ -1,0 +1,455 @@
+/* SPDX-License-Identifier: MIT */
+#include "DirectGraphicsPipeline.hpp"
+#include "AdrenoPM4.h"
+
+#include "util/macros.h"
+#include "fd6_hw.h"
+#include "freedreno/isa/ir3-isa.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string>
+
+using namespace piano::a830;
+using namespace piano::a830::gfx;
+
+namespace {
+
+// Pinned Gen8 XML offsets for the variant-specific register groups.
+constexpr uint32_t vpc_interp = 0x9240, vpc_replacement = 0x9248;
+constexpr uint32_t pc_vs = 0x9b02, vpc_vs = 0x9300;
+constexpr uint32_t ps_descriptor_base = 0xab0c, ps_sysvals = 0xa9c8;
+constexpr uint32_t gras_interp = 0x8080, rb_param_limit = 0x8866;
+
+unsigned checks = 0, negatives = 0, packets = 0, decoded = 0;
+
+void check(bool pass, std::string_view what)
+{
+    if (!pass)
+        throw std::runtime_error(std::string(what));
+    ++checks;
+}
+
+template <class F>
+void rejects(std::string_view what, F action)
+{
+    bool failed = false;
+    try {
+        action();
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    check(failed, what);
+    ++negatives;
+}
+
+struct PacketStream {
+    std::span<const uint32_t> words;
+    std::vector<AdrenoPM4Packet> plan;
+    std::map<uint32_t, size_t> registers;
+
+    explicit PacketStream(std::span<const uint32_t> stream)
+        : words(stream), plan(stream.size())
+    {
+        size_t count = 0;
+        check(AdrenoPM4Plan(words.data(), words.size(), plan.data(), plan.size(), &count) ==
+              AdrenoPM4Success, "independent PM4 packet grammar");
+        plan.resize(count);
+        size_t cursor = 0;
+        for (const auto& packet : plan) {
+            const uint32_t header = words[cursor];
+            check(packet.header_word == cursor, "contiguous packet coverage");
+            if (packet.type == 4) {
+                check(std::popcount(header & 0xff) % 2 == 1 &&
+                      std::popcount(header & 0x0bffff00) % 2 == 1, "type 4 odd parity");
+                for (unsigned i = 0; i < packet.payload_words; ++i)
+                    registers[packet.identifier + i] = cursor + i + 1;
+            } else {
+                check(packet.type == 7 && std::popcount(header & 0xbfff) % 2 == 1 &&
+                      std::popcount(header & 0xff0000) % 2 == 1, "type 7 odd parity");
+                check((packet.identifier == CP_LOAD_STATE6_GEOM ||
+                       packet.identifier == CP_LOAD_STATE6_FRAG) && packet.payload_words == 5,
+                      "only stage-local UBO loads are emitted");
+                const unsigned stage = packet.identifier == CP_LOAD_STATE6_GEOM ? SB6_VS_SHADER : SB6_FS_SHADER;
+                const uint32_t control = words[cursor + 1];
+                check((control & (CP_LOAD_STATE6_0_STATE_TYPE__MASK | CP_LOAD_STATE6_0_STATE_SRC__MASK |
+                                  CP_LOAD_STATE6_0_STATE_BLOCK__MASK | CP_LOAD_STATE6_0_NUM_UNIT__MASK)) ==
+                      (CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) | CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
+                       CP_LOAD_STATE6_0_STATE_BLOCK(a6xx_state_block(stage)) | CP_LOAD_STATE6_0_NUM_UNIT(1)),
+                      "UBO load has the correct shader block and size");
+                check(words[cursor + 2] == 0 && words[cursor + 3] == 0 &&
+                      (words[cursor + 4] & 15) == 0, "UBO payload alignment");
+            }
+            cursor += 1 + packet.payload_words;
+        }
+        check(cursor == words.size(), "entire PM4 stream decoded");
+        packets += plan.size();
+    }
+
+    uint32_t reg(uint32_t name) const { return words[registers.at(name)]; }
+    uint64_t qword(uint32_t name) const { return reg(name) | (uint64_t(reg(name + 1)) << 32); }
+};
+
+std::string disassemble(const ProgramInfo& info)
+{
+    check(info.instruction_units > 0 && info.binary.size_bytes() % 128 == 0 &&
+          uint64_t(info.instruction_units) * 128 <= info.binary.size_bytes(), "shader upload extent");
+    check(std::ranges::any_of(info.binary, [](uint32_t word) { return word != 0; }),
+          "nonzero ir3 binary");
+    check(info.full_registers < 64 && info.half_registers < 64 && !(info.branchstack & 1) &&
+          (info.wave_size == 64 || info.wave_size == 128), "Gen8 register and wave bounds");
+
+    char* raw = nullptr;
+    size_t bytes = 0;
+    FILE* stream = open_memstream(&raw, &bytes);
+    check(stream, "allocate shader disassembly stream");
+    isa_decode_options options{};
+    options.gpu_id = 830;
+    options.show_errors = true;
+    options.no_match_cb = [](FILE* file, const BITSET_WORD*, size_t) { fputs("UNDECODED", file); };
+    ir3_isa_disasm(const_cast<uint32_t*>(info.binary.data()), int(info.instruction_units * 128),
+                   stream, &options);
+    fclose(stream);
+    std::unique_ptr<char, decltype(&std::free)> owner(raw, std::free);
+    check(raw && bytes, "ir3 decoded instructions");
+    std::string text(raw, bytes);
+    check(text.find("UNDECODED") == std::string::npos &&
+          text.find("dontcare bits") == std::string::npos &&
+          text.find("bitset conflict") == std::string::npos, "all ir3 opcodes decode");
+    check(text.find("end") != std::string::npos, "ir3 shader terminator");
+    ++decoded;
+    return text;
+}
+
+ResidentStage resident(uint64_t base, const ProgramInfo& program, const StageUpload& upload)
+{
+    return {
+        {base, program.binary.size_bytes()},
+        {base + 0x100000, upload.data.size() * sizeof(uint32_t)},
+        {base + 0x200000, upload.descriptors.size() * sizeof(tex::TextureDescriptor)},
+        {base + 0x300000, program.private_bytes},
+    };
+}
+
+void check_link(const Linkage& link, const PacketStream& packet)
+{
+    check(link.position != 0xff && link.position + 4 <= link.stride &&
+          link.fragment_components <= link.position, "position follows linked varyings");
+    check(link.outputs.size() <= 31, "SP export count field");
+    check((packet.reg(REG_A6XX_SP_VS_OUTPUT_CNTL) & 63) == link.outputs.size(), "SP export count");
+    check((packet.reg(pc_vs) & 255) == link.stride &&
+          (packet.reg(vpc_vs) & 255) == link.stride, "agreeing VPC strides");
+    std::array<bool, 128> assigned{};
+    for (unsigned i = 0; i < link.outputs.size(); ++i) {
+        const auto& v = link.outputs[i];
+        const auto param = packet.reg(REG_A6XX_SP_VS_OUTPUT_REG(i / 2)) >> ((i % 2) * 16);
+        check((param & 255) == v.regid && ((param >> 8) & 15) == v.components, "SP VS export map");
+        const auto dest = packet.reg(REG_A6XX_SP_VS_VPC_DEST_REG(i / 4)) >> ((i % 4) * 8);
+        check((dest & 255) == v.location, "SP VPC destination map");
+        check(v.components && v.regid < 0xfc && v.location + std::bit_width(unsigned(v.components)) <= link.stride,
+              "live export register and VPC extent");
+        for (unsigned c = 0; c < std::bit_width(unsigned(v.components)); ++c) {
+            check(!assigned[v.location + c], "VPC slots do not overlap");
+            assigned[v.location + c] = true;
+        }
+    }
+    for (unsigned i = 0; i < link.interpolation.size(); ++i) {
+        check(packet.reg(vpc_interp + i) == link.interpolation[i] &&
+              packet.reg(vpc_replacement + i) == link.replacement[i],
+              "complete interpolation and replacement maps");
+    }
+}
+
+void check_shader(const ProgramInfo& program, const PacketStream& pm4,
+                  const ResidentStage& range, bool fragment)
+{
+    const uint32_t start = fragment ? REG_A6XX_SP_PS_BASE : REG_A6XX_SP_VS_BASE;
+    const uint32_t size = fragment ? REG_A6XX_SP_PS_INSTR_SIZE : REG_A6XX_SP_VS_INSTR_SIZE;
+    const uint32_t first = fragment ? REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET :
+                                     REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET;
+    const uint32_t control = pm4.reg(fragment ? REG_A6XX_SP_PS_CNTL_0 : REG_A6XX_SP_VS_CNTL_0);
+    check(pm4.qword(start) == range.binary.iova && pm4.reg(size) == program.instruction_units &&
+          pm4.reg(first) == 0, "resident shader pointer, instruction length and entry offset");
+    check((control >> 1 & 63) == program.half_registers &&
+          (control >> 7 & 63) == program.full_registers &&
+          (control >> 13 & 127) == program.branchstack, "SP register footprints and branch stack");
+    check(bool(control & (1u << (fragment ? 31 : 20))) == program.merged_registers, "SP merged register mode");
+    if (fragment)
+        check(bool(control & A6XX_SP_PS_CNTL_0_THREADSIZE(THREAD128)) == (program.wave_size == 128),
+              "SP fragment wave size");
+}
+
+void mutations(const DirectGraphicsPipeline& pipeline, const ResidentStage& vs, const ResidentStage& fs,
+               const PacketStream& packet)
+{
+    auto compare = [&](std::vector<uint32_t> words, std::string_view description) {
+        check(!pipeline.validate(Pass::Rendering, vs, fs, {}, words), description);
+        ++negatives;
+    };
+    auto change = [&](size_t at, uint32_t bits, std::string_view description) {
+        std::vector words(packet.words.begin(), packet.words.end());
+        words.at(at) ^= bits;
+        compare(std::move(words), description);
+    };
+    change(0, 1u << 7, "reject type 4 count parity");
+    change(0, 1u << 27, "reject type 4 register parity");
+    change(0, 1u << 26, "reject type 4 reserved bit");
+    for (const auto& op : packet.plan) {
+        if (op.type != 7)
+            continue;
+        change(op.header_word, 1u << 15, "reject type 7 count parity");
+        change(op.header_word, 1u << 23, "reject type 7 opcode parity");
+        change(op.header_word, 1u << 14, "reject type 7 reserved bit");
+        change(op.header_word + 1, 1u << 22, "reject UBO shader block mutation");
+        change(op.header_word + 4, 16, "reject alternate UBO address");
+        break;
+    }
+    compare({packet.words.begin(), packet.words.end() - 1}, "reject truncated packet");
+    std::vector more(packet.words.begin(), packet.words.end());
+    more.push_back(0x70800000);
+    compare(std::move(more), "reject appended packet");
+    for (uint32_t reg : std::array<uint32_t, 9>{REG_A6XX_SP_VS_BASE, REG_A6XX_SP_PS_BASE, REG_A6XX_SP_VS_INSTR_SIZE,
+                         REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, pc_vs,
+                         vpc_interp, REG_A6XX_SP_PS_OUTPUT_REG(0),
+                         rb_param_limit, REG_A6XX_RB_DEPTH_PLANE_CNTL})
+        change(packet.registers.at(reg), 1, "reject shader state mutation");
+
+    auto bad = vs;
+    bad.binary.iova += 32;
+    rejects("misaligned binary IOVA", [&] { pipeline.emit(Pass::Rendering, bad, fs); });
+    bad = vs;
+    bad.binary.bytes--;
+    rejects("undersized binary BO", [&] { pipeline.emit(Pass::Rendering, bad, fs); });
+    bad = vs;
+    bad.binary.iova = (uint64_t{1} << 48) - 128;
+    bad.binary.bytes += 128;
+    rejects("binary address exceeds aperture", [&] { pipeline.emit(Pass::Rendering, bad, fs); });
+    bad = vs;
+    bad.binary.iova = fs.binary.iova;
+    rejects("vertex and fragment uploads alias", [&] { pipeline.emit(Pass::Rendering, bad, fs); });
+    bad = fs;
+    bad.descriptors.bytes--;
+    rejects("descriptor heap has no space for last slot", [&] { pipeline.emit(Pass::Rendering, vs, bad); });
+    bad = fs;
+    bad.descriptors.iova += 16;
+    rejects("descriptor heap alignment", [&] { pipeline.emit(Pass::Rendering, vs, bad); });
+    bad = fs;
+    bad.data.bytes--;
+    rejects("constant buffer data UBO undersized", [&] { pipeline.emit(Pass::Rendering, vs, bad); });
+    rejects("missing fragment binary", [&] { pipeline.emit(Pass::Rendering, vs); });
+}
+
+enum class Scenario { Quad, Mesh, GBuffer, Cutout, Transform, Msaa, Coverage, VertexTexture, VertexWrite };
+
+void fixture(std::span<const uint8_t> library, Scenario scenario, const char* name,
+             const char* vertex, const char* fragment)
+{
+    Options options;
+    if (scenario == Scenario::GBuffer) {
+        options.color_formats = {70, 115, 0, 115, 0, 0, 0, 125};
+        options.depth_format = 252;
+    }
+    if (scenario == Scenario::Msaa || scenario == Scenario::Coverage)
+        options.samples = 4;
+    const auto pipeline = DirectGraphicsPipeline::compile({library, vertex}, {library, fragment}, options);
+    const auto vs = pipeline.program(Program::RenderingVertex);
+    const auto bin = pipeline.program(Program::BinningVertex);
+    const auto fs = pipeline.program(Program::Fragment);
+    const auto vs_asm = disassemble(vs);
+    const auto bin_asm = disassemble(bin);
+    const auto fs_asm = disassemble(fs);
+    if (scenario != Scenario::VertexTexture)
+        check(vs_asm != bin_asm, "rendering and binning shaders are distinct");
+    const bool safe_to_bin = scenario != Scenario::VertexWrite;
+    check(pipeline.can_bin() == safe_to_bin, "vertex stores control binning eligibility");
+
+    const auto y_layout = tex::TextureLayout::create({.format = tex::Format::r8_unorm, .width = 64, .height = 64});
+    const auto uv_layout = tex::TextureLayout::create({.format = tex::Format::rg8_unorm, .width = 32, .height = 32});
+    const auto y = tex::pack_texture(y_layout, {}, {0x6000000, y_layout.size_bytes()}).sampled;
+    const auto uv = tex::pack_texture(uv_layout, {}, {0x6100000, uv_layout.size_bytes()}).sampled;
+    const auto sampler = tex::pack_sampler({.min_filter = tex::Filter::linear, .mag_filter = tex::Filter::linear});
+
+    StageBindings bindings;
+    bindings.buffers[0] = {0x4000000, 512};
+    bindings.buffers[4] = {0x4100000, 64};
+    bindings.buffers[6] = {0x4300000, 64};
+    bindings.buffers[30] = {0x4200000, 64};
+    bindings.textures[0].descriptor = &y;
+    bindings.textures[2].descriptor = &y;
+    bindings.textures[8].descriptor = &y;
+    bindings.textures[15].descriptor = &uv;
+    bindings.samplers[1].descriptor = &sampler;
+    bindings.samplers[15].descriptor = &sampler;
+    bindings.base_vertex = 17;
+    bindings.base_instance = 23;
+    const auto vs_data = pipeline.prepare(Program::RenderingVertex, bindings);
+    const auto bin_data = pipeline.prepare(Program::BinningVertex, bindings);
+    const auto fs_data = pipeline.prepare(Program::Fragment, bindings);
+
+    const auto vbo = resident(0x100000100000, vs, vs_data);
+    const auto bbo = resident(0x100000500000, bin, bin_data);
+    const auto fbo = resident(0x100000900000, fs, fs_data);
+    const auto render = pipeline.emit(Pass::Rendering, vbo, fbo);
+    const PacketStream render_pm4(render);
+    check(pipeline.validate(Pass::Rendering, vbo, fbo, {}, render), "round-trip rendering pass");
+    check_shader(vs, render_pm4, vbo, false);
+    check_shader(fs, render_pm4, fbo, true);
+    if (safe_to_bin) {
+        const auto binning = pipeline.emit(Pass::Binning, bbo);
+        const PacketStream bin_pm4(binning);
+        check(pipeline.validate(Pass::Binning, bbo, {}, {}, binning), "round-trip binning pass");
+        check(!pipeline.validate(Pass::Rendering, vbo, fbo, {}, binning), "binning stream cannot replace draw state");
+        check_shader(bin, bin_pm4, bbo, false);
+        check(!bin_pm4.reg(REG_A6XX_SP_PS_CONFIG) && !bin_pm4.qword(REG_A6XX_SP_PS_BASE) &&
+              !bin_pm4.reg(REG_A6XX_RB_PS_OUTPUT_MASK), "binning resets fragment state");
+        check_link(pipeline.linkage(Pass::Binning), bin_pm4);
+    } else {
+        rejects("binning must not replay a device buffer store", [&] { pipeline.emit(Pass::Binning, bbo); });
+    }
+
+    const auto& render_link = pipeline.linkage(Pass::Rendering);
+    const auto& bin_link = pipeline.linkage(Pass::Binning);
+    check_link(render_link, render_pm4);
+    check(!bin_link.fragment_components && bin_link.position == 0 &&
+          bin_link.outputs.size() < render_link.outputs.size(), "binning exports position and raster builtins");
+    check(render_link.fragment_components > 0 && render_link.position > 0, "rendering has live fragment varyings");
+    const auto depth = render_pm4.reg(REG_A6XX_RB_DEPTH_PLANE_CNTL);
+    const unsigned expected_mrt = scenario == Scenario::GBuffer ? 0x8b : 1;
+    check(fs.mrt_mask == expected_mrt, "MRT output mapping");
+    uint32_t components = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        if (expected_mrt & (1u << i))
+            components |= 0xfu << (i * 4);
+    check(render_pm4.reg(REG_A6XX_SP_PS_OUTPUT_MASK) == components &&
+          render_pm4.reg(REG_A6XX_RB_PS_OUTPUT_MASK) == components, "sparse MRT component masks");
+
+    switch (scenario) {
+    case Scenario::Quad: {
+        check(vs.attributes.size() == 2 && std::ranges::any_of(vs.attributes,
+              [](const auto& attr) { return attr.index == 15; }), "sparse attribute 15");
+        check(fs.bindless && fs_data.descriptors.size() >= 3 &&
+              std::ranges::find(fs_data.descriptors, y) != fs_data.descriptors.end() &&
+              std::ranges::find(fs_data.descriptors, uv) != fs_data.descriptors.end() &&
+              std::ranges::find(fs_data.descriptors, tex::sampler_slot(sampler)) != fs_data.descriptors.end(),
+              "both planes and the runtime sampler use 64-byte descriptors");
+        check(render_pm4.qword(ps_descriptor_base) == (fbo.descriptors.iova | 3),
+              "Gen8 FS descriptor heap root and stride");
+        check(fs_data.read_buffers == (1u << 30) && fs_data.data[4 * 30] == bindings.buffers[30].iova &&
+              fs_data.data[4 * 30 + 2] == 64, "buffer slot 30 and size");
+        const uint32_t interp = render_pm4.reg(gras_interp);
+        check(interp & A8XX_GRAS_CL_INTERP_CNTL_IJ_PERSP_PIXEL, "center perspective interpolation");
+        check(interp & A8XX_GRAS_CL_INTERP_CNTL_IJ_PERSP_CENTROID, "centroid perspective interpolation");
+        mutations(pipeline, vbo, fbo, render_pm4);
+        auto invalid = bindings;
+        invalid.samplers[15] = {};
+        rejects("missing runtime sampler", [&] { pipeline.prepare(Program::Fragment, invalid); });
+        invalid = bindings;
+        invalid.textures[15] = {};
+        rejects("missing texture slot 15", [&] { pipeline.prepare(Program::Fragment, invalid); });
+        invalid = bindings;
+        invalid.buffers[30].bytes = uint64_t{1} << 32;
+        rejects("buffer byte count overflow", [&] { pipeline.prepare(Program::Fragment, invalid); });
+        break;
+    }
+    case Scenario::Mesh:
+        check(vs.vertex_id_reg != 0xfc && vs.instance_id_reg != 0xfc, "vertex and instance sideband inputs");
+        check(vs_data.read_buffers == 1 && vs_data.data[2] == 512, "device buffer byte bounds");
+        check(bin_link.point_size == 4 && render_link.point_size == render_link.position + 4, "point-size export");
+        check(std::ranges::any_of(render_link.interpolation, [](auto word) { return word != 0; }),
+              "flat integral varying");
+        check((render_pm4.reg(ps_sysvals) & 255) != 0xfc, "front-facing system value");
+        break;
+    case Scenario::GBuffer:
+        check(fs.depth_export && depth == A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(A6XX_LATE_Z) &&
+              render_pm4.reg(REG_A6XX_RB_PS_OUTPUT_CNTL) & A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_Z,
+              "MRT shader depth export uses late Z");
+        break;
+    case Scenario::Cutout: {
+        check(fs.discard && (fs_asm.find("kill") != std::string::npos ||
+                             fs_asm.find("demote") != std::string::npos) &&
+              depth == A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(A6XX_LATE_Z), "discard executes before depth writes");
+        check(fs_data.descriptors.size() == 2, "constexpr shader descriptor count");
+        check(fs_data.descriptors[0] == y, "constexpr shader texture descriptor");
+        const auto expected = tex::sampler_slot(tex::pack_sampler({
+                  .min_filter = tex::Filter::linear, .mag_filter = tex::Filter::linear,
+                  .mip_filter = tex::MipFilter::nearest, .max_lod = .25f}));
+        check(fs_data.descriptors[1] == expected, "constexpr sampler state");
+        break;
+    }
+    case Scenario::Transform:
+        check(vs_data.read_buffers == (1u << 4) && bin_data.read_buffers == (1u << 4) &&
+              fs_data.read_buffers == (1u << 4), "per-stage constant buffer bindings");
+        check(depth == A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(A6XX_EARLY_Z), "read-only fragment shader can use early Z");
+        break;
+    case Scenario::Msaa:
+        check(fs.per_sample && render_pm4.reg(REG_A6XX_RB_PS_SAMPLEFREQ_CNTL), "per-sample fragment scheduling");
+        check(render_pm4.reg(REG_A6XX_RB_PS_INPUT_CNTL) & A6XX_RB_PS_INPUT_CNTL_SAMPLEID, "sample ID input");
+        check(render_pm4.reg(REG_A6XX_RB_RAS_MSAA_CNTL) == MSAA_FOUR, "4x raster sample state");
+        break;
+    case Scenario::Coverage:
+        check(!fs.per_sample, "coverage-only shader runs per pixel");
+        check(render_pm4.reg(REG_A6XX_RB_PS_INPUT_CNTL) & A6XX_RB_PS_INPUT_CNTL_SAMPLEMASK, "sample mask input");
+        break;
+    case Scenario::VertexTexture:
+        check(vs.bindless && bin.bindless && fs.bindless && !bin_data.descriptors.empty(),
+              "both VS variants retain the position texture dependency");
+        check(render_pm4.qword(ps_descriptor_base - 2) == (vbo.descriptors.iova | 3) &&
+              render_pm4.qword(ps_descriptor_base) == (fbo.descriptors.iova | 3),
+              "VS and FS bindless sets have independent bases");
+        break;
+    case Scenario::VertexWrite:
+        check(vs_data.written_buffers == (1u << 6) &&
+              vs_asm.find("stg") != std::string::npos, "bounded device store");
+        break;
+    }
+
+    std::cout << "PASS " << name << " (VS/BV/FS " << vs.instruction_units << '/' << bin.instruction_units
+              << '/' << fs.instruction_units << " instruction units, FS wave" << fs.wave_size << ")\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc != 2)
+        return 2;
+    try {
+        std::ifstream file(argv[1], std::ios::binary);
+        check(file.good(), "read test metallib");
+        const std::vector<uint8_t> library{std::istreambuf_iterator<char>(file), {}};
+        check(library.size() > 4 && std::equal(library.begin(), library.begin() + 4, "MTLB"),
+              "compiled Apple metallib input");
+        fixture(library, Scenario::Quad, "textured Y/CbCr quad", "quad_vs", "quad_fs");
+        fixture(library, Scenario::Mesh, "instanced vertex-colored mesh", "mesh_vs", "mesh_fs");
+        fixture(library, Scenario::GBuffer, "sparse MRT G-buffer and depth", "quad_vs", "gbuffer_fs");
+        fixture(library, Scenario::Cutout, "alpha cutout", "quad_vs", "cutout_fs");
+        fixture(library, Scenario::Transform, "constant-buffer transforms", "transform_vs", "transform_fs");
+        fixture(library, Scenario::Msaa, "4x MSAA per-sample fragment shader", "quad_vs", "msaa_fs");
+        fixture(library, Scenario::Coverage, "4x MSAA pixel coverage", "quad_vs", "coverage_fs");
+        fixture(library, Scenario::VertexTexture, "vertex displacement texture", "sampled_vs", "quad_fs");
+        fixture(library, Scenario::VertexWrite, "vertex device-buffer store", "writes_vs", "coverage_fs");
+
+        rejects("wrong function stage", [&] { DirectGraphicsPipeline::compile(
+            {library, "quad_fs"}, {library, "quad_vs"}); });
+        rejects("missing entry", [&] { DirectGraphicsPipeline::compile(
+            {library, "not_found"}, {library, "quad_fs"}); });
+        rejects("malformed library", [&] { DirectGraphicsPipeline::compile(
+            {std::span(library).first(12), "quad_vs"}, {library, "quad_fs"}); });
+        rejects("incompatible vertex and fragment varyings", [&] { DirectGraphicsPipeline::compile(
+            {library, "mesh_vs"}, {library, "quad_fs"}); });
+        rejects("unsupported raster sample count", [&] { DirectGraphicsPipeline::compile(
+            {library, "quad_vs"}, {library, "quad_fs"}, {.samples = 3}); });
+        std::cout << "9 pipelines, " << decoded << " ir3 programs, " << packets
+                  << " PM4 packets, " << checks << " checks, " << negatives << " rejections\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL " << error.what() << '\n';
+        return 1;
+    }
+}

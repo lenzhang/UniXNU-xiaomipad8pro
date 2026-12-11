@@ -1,0 +1,90 @@
+/* SPDX-License-Identifier: MIT */
+#include <metal_stdlib>
+using namespace metal;
+
+struct QuadIn {
+    float2 xy [[attribute(0)]];
+    float2 uv [[attribute(15)]];
+};
+struct Quad {
+    float4 position [[position]];
+    float2 uv [[user(uv), center_perspective]];
+    float alpha [[user(alpha), centroid_perspective]];
+};
+vertex Quad quad_vs(QuadIn in [[stage_in]]) {
+    return {float4(in.xy, 0.5, 1), in.uv, in.uv.x};
+}
+fragment float4 quad_fs(Quad in [[stage_in]], texture2d<float> y [[texture(0)]],
+                        texture2d<float> cbcr [[texture(15)]], sampler plane [[sampler(15)]],
+                        constant float4x4 &matrix [[buffer(30)]]) {
+    float4 yc = float4(y.sample(plane, in.uv).r, cbcr.sample(plane, in.uv).rg, 1);
+    float4 color = matrix * yc;
+    return float4(color.rgb * in.alpha, in.alpha);
+}
+
+struct MeshIn {
+    float3 position [[attribute(0)]];
+    half4 color [[attribute(5)]];
+};
+struct Mesh {
+    float4 position [[position]];
+    half4 color [[user(color), center_perspective]];
+    uint instance [[user(instance), flat]];
+    float pointSize [[point_size]];
+};
+vertex Mesh mesh_vs(MeshIn in [[stage_in]], uint vertexIndex [[vertex_id]],
+                    uint instance [[instance_id]], const device float4 *offsets [[buffer(0)]]) {
+    return {float4(in.position, 1) + offsets[instance] + float(vertexIndex & 1) * .01f,
+            in.color, instance, 1 + float(vertexIndex & 3)};
+}
+fragment half4 mesh_fs(Mesh in [[stage_in]], bool front [[front_facing]]) {
+    half sign = front ? 1 : -1;
+    return in.color * (sign * half(1 + (in.instance & 3)));
+}
+
+struct GBuffer {
+    float4 albedo [[color(0)]];
+    float4 normal [[color(1)]];
+    float4 motion [[color(3)]];
+    float4 material [[color(7)]];
+    float depth [[depth(any)]];
+};
+fragment GBuffer gbuffer_fs(Quad in [[stage_in]]) {
+    return {float4(in.uv, .1, 1), float4(in.uv.yx, .9, 1),
+            float4(in.uv - .25, in.alpha, 1), float4(in.alpha, .2, .3, 1),
+            in.position.z * .75f};
+}
+fragment float4 cutout_fs(Quad in [[stage_in]], texture2d<float> source [[texture(8)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float4 pixel = source.sample(s, in.uv);
+    if (pixel.a < in.alpha)
+        discard_fragment();
+    return pixel;
+}
+
+vertex Quad transform_vs(QuadIn in [[stage_in]], constant float4x4 &matrix [[buffer(4)]]) {
+    return {matrix * float4(in.xy, 0.5, 1), in.uv, in.uv.x};
+}
+fragment float4 transform_fs(Quad in [[stage_in]], constant float4 &color [[buffer(4)]]) {
+    return color * float4(in.uv, in.alpha, in.position.w);
+}
+
+fragment float4 msaa_fs(Quad in [[stage_in]], uint sample [[sample_id]]) {
+    return float4(in.uv, float(sample) / 4, in.alpha);
+}
+
+fragment float4 coverage_fs(Quad in [[stage_in]], uint coverage [[sample_mask]]) {
+    return float4(in.uv, float(coverage) / 15, in.alpha);
+}
+
+vertex Quad sampled_vs(QuadIn in [[stage_in]], texture2d<float> displacement [[texture(2)]],
+                       sampler samples [[sampler(1)]]) {
+    float z = displacement.sample(samples, in.uv, level(0)).r;
+    return {float4(in.xy, z, 1), in.uv, in.uv.x};
+}
+
+vertex Quad writes_vs(QuadIn in [[stage_in]], uint id [[vertex_id]],
+                      device float *feedback [[buffer(6)]]) {
+    feedback[id] = in.uv.x;
+    return {float4(in.xy, .5, 1), in.uv, in.uv.x};
+}
