@@ -61,12 +61,12 @@ void bench(Engine& engine, const Workload& workload, const DispatchSet& set,
     if (after.submitted - before.submitted != iterations + depth || after.in_flight)
         throw std::runtime_error("benchmark did not retire every submitted dispatch");
     const bool hardware = engine.backend() == Backend::iokit;
-    report_benchmark(hardware ? "direct" : "direct-mock", workload.entry,
-                     depth, iterations, result, hardware ? workload.work : 0,
-                     unit, after.backpressure - before.backpressure);
     if (hardware)
         for (unsigned slot = 0; slot < depth; ++slot)
             verify_workload(workload, set.outputs[slot].contents());
+    report_benchmark(hardware ? "direct" : "direct-mock", workload.entry,
+                     depth, iterations, result, hardware ? workload.work : 0,
+                     unit, after.backpressure - before.backpressure);
 }
 
 void measure_cache(Engine& engine)
