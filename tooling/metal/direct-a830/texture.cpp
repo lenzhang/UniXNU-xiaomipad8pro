@@ -23,6 +23,10 @@ pipe_format mesa_format(PixelFormat format)
     case PixelFormat::rgba32_float: return PIPE_FORMAT_R32G32B32A32_FLOAT;
     case PixelFormat::r32_uint: return PIPE_FORMAT_R32_UINT;
     case PixelFormat::r32_sint: return PIPE_FORMAT_R32_SINT;
+    case PixelFormat::r16_float: return PIPE_FORMAT_R16_FLOAT;
+    case PixelFormat::r16_uint: return PIPE_FORMAT_R16_UINT;
+    case PixelFormat::rg16_float: return PIPE_FORMAT_R16G16_FLOAT;
+    case PixelFormat::rgba8_uint: return PIPE_FORMAT_R8G8B8A8_UINT;
     }
     throw std::invalid_argument("unsupported compute texture format");
 }
@@ -121,7 +125,8 @@ uint32_t sampler_state(const Sampler& sampler)
 
 uint32_t texture_sample_type(PixelFormat format)
 {
-    if (format == PixelFormat::r32_uint)
+    if (format == PixelFormat::r32_uint || format == PixelFormat::r16_uint ||
+        format == PixelFormat::rgba8_uint)
         return PIANO_DIRECT_TEX_UINT;
     if (format == PixelFormat::r32_sint)
         return PIANO_DIRECT_TEX_SINT;
@@ -130,8 +135,17 @@ uint32_t texture_sample_type(PixelFormat format)
 
 bool texture_has_alpha(PixelFormat format)
 {
-    return format != PixelFormat::r32_float && format != PixelFormat::r32_uint &&
-           format != PixelFormat::r32_sint;
+    return util_format_get_nr_components(mesa_format(format)) == 4;
+}
+
+uint32_t texture_integer_channels(PixelFormat format)
+{
+    // AIR packs (32 - channel width) into each byte for integer saturation.
+    switch (format) {
+    case PixelFormat::r16_uint: return 0x10101010;
+    case PixelFormat::rgba8_uint: return 0x18181818;
+    default: return 0;
+    }
 }
 
 } // namespace piano::a830::detail

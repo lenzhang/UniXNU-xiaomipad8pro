@@ -28,13 +28,15 @@ public:
     rt::Scene build_scene(std::span<const rt::Geometry> geometry,
                           std::span<const rt::Instance> instances = {});
     Buffer new_buffer(size_t length);
+    Heap new_heap(size_t length);
     Buffer import_host_buffer(void* bytes, size_t length, bool read_only = false);
     Texture2D new_texture_2d(PixelFormat format, uint32_t width, uint32_t height);
     Texture2D import_texture_2d(PixelFormat format, uint32_t width, uint32_t height,
                                 void* bytes, size_t length, uint32_t row_bytes,
                                 bool read_only = false);
     Pipeline new_pipeline(std::span<const uint32_t> spirv, std::string_view entry = "main");
-    Pipeline new_pipeline(std::span<const std::byte> air, std::string_view entry, Size threads);
+    Pipeline new_pipeline(std::span<const std::byte> air, std::string_view entry, Size threads,
+                          std::span<const FunctionConstant> constants = {});
     NBDirectComputeCommandEncoder new_encoder();
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
 

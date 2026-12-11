@@ -8,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <mach/mach_types.h>
@@ -82,6 +83,29 @@ private:
     std::shared_ptr<detail::Slice> slice_;
     friend struct detail::EngineState;
     friend class Engine;
+    friend class Heap;
+};
+
+class Heap {
+public:
+    // Placement offsets are relative to the heap. Overlapping views alias.
+    Buffer new_buffer(size_t offset, size_t length) const;
+    size_t size() const { return backing_.contents().size(); }
+    uint64_t gpu_address() const { return backing_.gpu_address(); }
+
+private:
+    explicit Heap(Buffer backing) : backing_(std::move(backing)) {}
+    Buffer backing_;
+    friend class Engine;
+};
+
+struct FunctionConstant {
+    uint32_t index;
+    uint32_t metal_data_type;
+    // Packed component bytes (e.g. six for MTLDataTypeUShort3).
+    std::span<const std::byte> bytes;
+    // A name, when present, selects the constant instead of the index.
+    std::string_view name{};
 };
 
 struct Binding {
@@ -97,7 +121,10 @@ struct ThreadgroupMemory {
     size_t length;
 };
 
-enum class PixelFormat { rgba8_unorm, bgra8_unorm, r32_float, rgba16_float, rgba32_float, r32_uint, r32_sint };
+enum class PixelFormat {
+    rgba8_unorm, bgra8_unorm, r32_float, rgba16_float, rgba32_float, r32_uint, r32_sint,
+    r16_float, r16_uint, rg16_float, rgba8_uint,
+};
 
 class Texture2D {
 public:
@@ -185,6 +212,7 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     Buffer allocate(size_t bytes);
+    Heap allocate_heap(size_t bytes);
     // The caller supplies complete 4 KiB-aligned pages and keeps the mapping
     // alive until the buffer and all dispatches referencing it are released.
     // CPU access to the pages must be synchronized with GPU use.
@@ -199,6 +227,9 @@ public:
     // Translates .metallib or raw .air bytes in process. The threadgroup size
     // specializes the pipeline, while buffer addresses are supplied at dispatch.
     Pipeline compile_air(std::span<const std::byte> air, std::string_view entry, Size threads,
+                         std::vector<uint32_t>* translated_spirv = nullptr);
+    Pipeline compile_air(std::span<const std::byte> air, std::string_view entry, Size threads,
+                         std::span<const FunctionConstant> constants,
                          std::vector<uint32_t>* translated_spirv = nullptr);
     Fence dispatch(const Pipeline& pipeline, std::span<const Binding> bindings, Size groups,
                    DispatchResources resources = {});

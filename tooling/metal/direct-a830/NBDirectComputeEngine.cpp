@@ -85,6 +85,7 @@ rt::Scene NBDirectComputeEngine::build_scene(std::span<const rt::Geometry> geome
 }
 
 Buffer NBDirectComputeEngine::new_buffer(size_t length) { return engine_->allocate(length); }
+Heap NBDirectComputeEngine::new_heap(size_t length) { return engine_->allocate_heap(length); }
 
 Buffer NBDirectComputeEngine::import_host_buffer(void* bytes, size_t length, bool read_only)
 {
@@ -109,9 +110,10 @@ Pipeline NBDirectComputeEngine::new_pipeline(std::span<const uint32_t> spirv, st
 }
 
 Pipeline NBDirectComputeEngine::new_pipeline(std::span<const std::byte> air,
-                                            std::string_view entry, Size threads)
+                                            std::string_view entry, Size threads,
+                                            std::span<const FunctionConstant> constants)
 {
-    return engine_->compile_air(air, entry, threads);
+    return engine_->compile_air(air, entry, threads, constants);
 }
 
 NBDirectComputeCommandEncoder NBDirectComputeEngine::new_encoder()

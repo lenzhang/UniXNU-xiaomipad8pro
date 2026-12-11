@@ -22,5 +22,6 @@ ImageDescriptor sampler_descriptor(uint32_t state, bool integer);
 uint32_t sampler_state(const Sampler& sampler);
 uint32_t texture_sample_type(PixelFormat format);
 bool texture_has_alpha(PixelFormat format);
+uint32_t texture_integer_channels(PixelFormat format);
 
 } // namespace piano::a830::detail

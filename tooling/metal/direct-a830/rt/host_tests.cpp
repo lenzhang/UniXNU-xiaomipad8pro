@@ -220,7 +220,7 @@ void compiler_test(const char* file)
         Compilation result;
         char error[2048]{};
         const int code = piano_direct_translate_air(reinterpret_cast<const uint8_t*>(input.data()),
-            input.size(), entry, local.data(), true, consume, &result, error, sizeof(error));
+            input.size(), entry, local.data(), true, nullptr, 0, consume, &result, error, sizeof(error));
         if (code)
             throw std::runtime_error(result.error ? result.error : error);
         const auto& shader = result.shader;
