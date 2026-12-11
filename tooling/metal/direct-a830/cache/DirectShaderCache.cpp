@@ -1,0 +1,645 @@
+/* SPDX-License-Identifier: MIT */
+#include "DirectShaderCache.hpp"
+#include "DirectShaderCacheFormat.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <list>
+#include <mutex>
+#include <sys/stat.h>
+#include <tuple>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace piano::a830 {
+
+namespace detail {
+
+struct DirectShaderCacheState {
+    // One row per known entry: on disk while file_bytes is set, in memory while
+    // memory is set.
+    struct Entry {
+        DirectShaderKey key;
+        uint64_t file_bytes = 0;
+        // Modification time of a file that this process has not used yet.
+        int64_t mtime_ns = 0;
+        // Last use in this process, 0 until the first one.
+        uint64_t touch = 0;
+        std::shared_ptr<const DirectCachedShader> memory;
+        std::list<Entry*>::iterator lru;
+    };
+
+    struct KeyHash {
+        size_t operator()(const DirectShaderKey& key) const
+        {
+            uint64_t prefix = 0;
+            std::memcpy(&prefix, key.bytes.data(), sizeof(prefix));
+            return std::hash<uint64_t>{}(prefix);
+        }
+    };
+
+    explicit DirectShaderCacheState(DirectShaderCache::Options&& value);
+
+    DirectShaderCache::Options options;
+    std::mutex mutex;
+    std::unordered_map<DirectShaderKey, std::unique_ptr<Entry>, KeyHash> index;
+    std::list<Entry*> lru; // memory-resident entries, most recently used first
+    bool persistent = true;
+    uint64_t disk_bytes = 0;
+    uint64_t disk_entries = 0;
+    uint64_t memory_bytes = 0;
+    uint64_t clock = 0;
+    DirectShaderCache::Stats stats;
+};
+
+} // namespace detail
+
+namespace {
+
+namespace format = direct_cache_format;
+using format::FileHeader;
+using State = detail::DirectShaderCacheState;
+using Entry = State::Entry;
+
+// A temporary file that a crashed writer left behind is removed once it is this old.
+constexpr auto abandoned_temp_age = std::chrono::hours(1);
+
+bool write_all(int fd, const void* data, size_t bytes)
+{
+    const auto* next = static_cast<const uint8_t*>(data);
+    while (bytes) {
+        const ssize_t written = ::write(fd, next, bytes);
+        if (written < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (!written)
+            return false;
+        next += written;
+        bytes -= size_t(written);
+    }
+    return true;
+}
+
+int hex_digit(char digit)
+{
+    if (digit >= '0' && digit <= '9')
+        return digit - '0';
+    if (digit >= 'a' && digit <= 'f')
+        return digit - 'a' + 10;
+    return -1;
+}
+
+std::optional<DirectShaderKey> key_from_hex(std::string_view hex)
+{
+    if (hex.size() != 64)
+        return std::nullopt;
+    DirectShaderKey key;
+    for (size_t i = 0; i < key.bytes.size(); ++i) {
+        const int high = hex_digit(hex[2 * i]);
+        const int low = hex_digit(hex[2 * i + 1]);
+        if (high < 0 || low < 0)
+            return std::nullopt;
+        key.bytes[i] = uint8_t(high << 4 | low);
+    }
+    return key;
+}
+
+void put_u32(std::vector<std::byte>& out, uint32_t value)
+{
+    for (unsigned shift = 0; shift < 32; shift += 8)
+        out.push_back(std::byte(value >> shift));
+}
+
+// Every variable-length field is length-prefixed, so no two inputs share bytes.
+void put_bytes(std::vector<std::byte>& out, std::span<const std::byte> data)
+{
+    put_u32(out, uint32_t(data.size()));
+    put_u32(out, uint32_t(uint64_t(data.size()) >> 32));
+    out.insert(out.end(), data.begin(), data.end());
+}
+
+void put_text(std::vector<std::byte>& out, std::string_view text)
+{
+    put_bytes(out, std::as_bytes(std::span{text}));
+}
+
+void put_u64(std::vector<std::byte>& out, uint64_t value)
+{
+    put_u32(out, uint32_t(value));
+    put_u32(out, uint32_t(value >> 32));
+}
+
+// The members of the compiler's ABI structs, one word each. The layout checks
+// in DirectShaderCacheFormat.hpp keep these lists complete.
+void put_spec(std::vector<std::byte>& out, const piano_direct_spec& spec)
+{
+    put_u32(out, spec.id);
+    put_u32(out, spec.value);
+    put_u32(out, spec.kind);
+    put_u32(out, spec.index);
+    put_u32(out, spec.mask);
+}
+
+void put_descriptor(std::vector<std::byte>& out, const piano_direct_descriptor& descriptor)
+{
+    put_u32(out, descriptor.binding);
+    put_u32(out, descriptor.heap_index);
+    put_u32(out, descriptor.flags);
+    put_u32(out, descriptor.texture_slot);
+    put_u32(out, descriptor.sample_type);
+    put_u32(out, descriptor.sampler_slot);
+    put_u32(out, descriptor.sampler_state);
+}
+
+void put_push_word(std::vector<std::byte>& out, const piano_direct_push_word& word)
+{
+    put_u32(out, word.offset);
+    put_u32(out, word.kind);
+    put_u32(out, word.index);
+    put_u32(out, word.mask);
+}
+
+void put_rt_slot(std::vector<std::byte>& out, const piano_direct_rt_slot& slot)
+{
+    put_u32(out, slot.set);
+    put_u32(out, slot.binding);
+    put_u32(out, slot.slot);
+    put_u32(out, slot.kind);
+}
+
+std::filesystem::path entry_path(const std::filesystem::path& root, const DirectShaderKey& key)
+{
+    const std::string hex = to_string(key);
+    return root / std::string_view(hex).substr(0, 2) / (hex + std::string(format::entry_suffix));
+}
+
+constexpr uint64_t file_bytes_of(uint32_t binary_bytes)
+{
+    return sizeof(FileHeader) + uint64_t(binary_bytes);
+}
+
+Entry* find_entry(State& state, const DirectShaderKey& key)
+{
+    const auto it = state.index.find(key);
+    return it == state.index.end() ? nullptr : it->second.get();
+}
+
+void touch(State& state, Entry& entry)
+{
+    entry.touch = ++state.clock;
+    if (entry.memory)
+        state.lru.splice(state.lru.begin(), state.lru, entry.lru);
+}
+
+// Releases a shader from memory. An entry that is not on disk leaves the index,
+// which destroys entry: callers must not use it afterwards.
+void forget_memory(State& state, Entry& entry)
+{
+    if (!entry.memory)
+        return;
+    state.memory_bytes -= entry.memory->binary().size();
+    state.lru.erase(entry.lru);
+    entry.memory.reset();
+    if (!entry.file_bytes)
+        state.index.erase(entry.key);
+}
+
+// Removes an entry from the index, which destroys entry, together with its
+// memory copy and, when requested, its file.
+void drop(State& state, Entry& entry, bool remove_file)
+{
+    const DirectShaderKey key = entry.key;
+    if (entry.file_bytes) {
+        if (remove_file)
+            ::unlink(entry_path(state.options.directory, key).c_str());
+        state.disk_bytes -= entry.file_bytes;
+        --state.disk_entries;
+    }
+    if (entry.memory) {
+        state.memory_bytes -= entry.memory->binary().size();
+        state.lru.erase(entry.lru);
+    }
+    state.index.erase(key);
+}
+
+Entry& remember(State& state, const DirectShaderKey& key,
+                std::shared_ptr<const DirectCachedShader> shader, uint64_t file_bytes)
+{
+    std::unique_ptr<Entry>& slot = state.index[key];
+    if (!slot)
+        slot = std::make_unique<Entry>();
+    Entry& entry = *slot;
+    entry.key = key;
+    if (!entry.memory) {
+        state.memory_bytes += shader->binary().size();
+        entry.memory = std::move(shader);
+        entry.lru = state.lru.insert(state.lru.begin(), &entry);
+    }
+    if (file_bytes) {
+        if (!entry.file_bytes)
+            ++state.disk_entries;
+        state.disk_bytes += file_bytes;
+        state.disk_bytes -= entry.file_bytes;
+        entry.file_bytes = file_bytes;
+    }
+    entry.mtime_ns = 0;
+    touch(state, entry);
+    return entry;
+}
+
+enum class ReadResult { ok, missing, corrupt };
+
+// Reads the whole entry, never more than the largest one, and reports the file
+// it read in status. missing leaves an absent path or a foreign object alone;
+// corrupt marks a regular file that can never parse.
+ReadResult read_file(const std::filesystem::path& path, std::vector<std::byte>& out, struct stat& status)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return ReadResult::missing;
+    ReadResult result = ReadResult::missing;
+    if (::fstat(fd, &status) == 0 && S_ISREG(status.st_mode)) {
+        result = ReadResult::corrupt;
+        if (status.st_size <= off_t(file_bytes_of(format::max_binary_bytes))) {
+            out.resize(size_t(status.st_size));
+            size_t filled = 0;
+            while (filled < out.size()) {
+                const ssize_t count = ::read(fd, out.data() + filled, out.size() - filled);
+                if (count < 0 && errno == EINTR)
+                    continue;
+                if (count <= 0)
+                    break;
+                filled += size_t(count);
+            }
+            result = filled == out.size() ? ReadResult::ok : ReadResult::corrupt;
+        }
+    }
+    ::close(fd);
+    return result;
+}
+
+// True when path no longer names the file whose status this is.
+bool replaced(const std::filesystem::path& path, const struct stat& status)
+{
+    struct stat current {};
+    return ::stat(path.c_str(), &current) != 0 || current.st_dev != status.st_dev ||
+           current.st_ino != status.st_ino;
+}
+
+// Accepts an entry only when its two digests, its key and its metadata agree.
+std::shared_ptr<const DirectCachedShader> parse_entry(std::span<const std::byte> file,
+                                                      const DirectShaderKey& key)
+{
+    if (file.size() < sizeof(FileHeader))
+        return nullptr;
+    FileHeader header;
+    std::memcpy(&header, file.data(), sizeof(header));
+    if (std::memcmp(header.magic, format::magic.data(), format::magic.size()) ||
+        header.header_bytes != sizeof(FileHeader) || header.format_version != format::format_version ||
+        std::memcmp(header.key, key.bytes.data(), key.bytes.size()) || !format::metadata_is_valid(header) ||
+        file.size() != file_bytes_of(header.binary_bytes))
+        return nullptr;
+    const std::span<const std::byte> payload = file.subspan(sizeof(FileHeader));
+    const format::Digest payload_digest = format::sha256(payload);
+    const format::Digest header_digest = format::sha256(file.first(offsetof(FileHeader, header_digest)));
+    if (std::memcmp(payload_digest.data(), header.payload_digest, payload_digest.size()) ||
+        std::memcmp(header_digest.data(), header.header_digest, header_digest.size()))
+        return nullptr;
+    return std::make_shared<DirectCachedShader>(format::decode(header), payload.data(), payload.size());
+}
+
+// Errors that will repeat for every later write switch the cache to read-only.
+bool lasting_write_error(int error)
+{
+    return error == EACCES || error == EPERM || error == EROFS || error == ENOTDIR;
+}
+
+// Writes <shard>/tmp.XXXXXXXX, flushes it and renames it over the entry, so a
+// reader finds the previous file, the complete new one or nothing. Returns 0 or errno.
+int write_entry(const std::filesystem::path& path, const FileHeader& header,
+                std::span<const std::byte> payload)
+{
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    if (error)
+        return error.value();
+    std::string temporary =
+        (path.parent_path() / (std::string(format::temp_prefix) + "XXXXXXXX")).string();
+    temporary.push_back('\0');
+    const int fd = ::mkstemp(temporary.data());
+    if (fd < 0)
+        return errno;
+    errno = 0;
+    int failure = 0;
+    if (!write_all(fd, &header, sizeof(header)) || !write_all(fd, payload.data(), payload.size()))
+        failure = errno ? errno : EIO;
+    else if (::fsync(fd) != 0)
+        failure = errno;
+    if (::close(fd) != 0 && !failure)
+        failure = errno;
+    if (!failure && ::rename(temporary.data(), path.c_str()) != 0)
+        failure = errno;
+    if (failure)
+        ::unlink(temporary.data());
+    return failure;
+}
+
+// Brings the disk and the memory use back under their limits. keep is the entry
+// that was just stored or loaded; it may exceed a limit on its own.
+void prune(State& state, const Entry& keep)
+{
+    while ((state.options.max_entries && state.disk_entries > state.options.max_entries) ||
+           (state.options.max_disk_bytes && state.disk_bytes > state.options.max_disk_bytes)) {
+        Entry* victim = nullptr;
+        for (const auto& row : state.index) {
+            Entry& candidate = *row.second;
+            if (!candidate.file_bytes || &candidate == &keep)
+                continue;
+            if (victim && std::pair(candidate.touch, candidate.mtime_ns) >=
+                              std::pair(victim->touch, victim->mtime_ns))
+                continue;
+            victim = &candidate;
+        }
+        if (!victim)
+            break;
+        drop(state, *victim, true);
+    }
+    while (state.options.max_memory_bytes && state.memory_bytes > state.options.max_memory_bytes) {
+        Entry* victim = nullptr;
+        for (auto it = state.lru.rbegin(); it != state.lru.rend(); ++it)
+            if (*it != &keep) {
+                victim = *it;
+                break;
+            }
+        if (!victim)
+            break;
+        forget_memory(state, *victim);
+    }
+}
+
+int64_t nanoseconds(std::filesystem::file_time_type when)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count();
+}
+
+// Indexes the entries that earlier runs left below the root and removes
+// abandoned temporary files.
+void scan(State& state)
+{
+    const std::filesystem::path root = state.options.directory;
+    std::error_code error;
+    std::filesystem::create_directories(root, error);
+    if (error || ::access(root.c_str(), W_OK) != 0)
+        state.persistent = false;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    static constexpr char digits[] = "0123456789abcdef";
+    for (unsigned shard = 0; shard < format::shards; ++shard) {
+        const std::string name{digits[shard >> 4], digits[shard & 15]};
+        std::error_code step;
+        std::filesystem::directory_iterator it(root / name, step), end;
+        for (; !step && it != end; it.increment(step)) {
+            const std::string file = it->path().filename().string();
+            std::error_code attribute;
+            const auto modified = it->last_write_time(attribute);
+            if (file.starts_with(format::temp_prefix)) {
+                if (!attribute && now - modified > abandoned_temp_age)
+                    std::filesystem::remove(it->path(), attribute);
+                continue;
+            }
+            const bool named =
+                file.size() == 64 + format::entry_suffix.size() && file.ends_with(format::entry_suffix) &&
+                std::string_view(file).substr(0, 2) == name;
+            const std::optional<DirectShaderKey> key =
+                named ? key_from_hex(std::string_view(file).substr(0, 64)) : std::nullopt;
+            const uint64_t bytes = it->file_size(attribute);
+            if (!key || attribute || !it->is_regular_file(attribute) || attribute || state.index.count(*key))
+                continue;
+            auto entry = std::make_unique<Entry>();
+            entry->key = *key;
+            entry->file_bytes = bytes;
+            entry->mtime_ns = nanoseconds(modified);
+            state.disk_bytes += bytes;
+            ++state.disk_entries;
+            state.index.emplace(*key, std::move(entry));
+        }
+    }
+}
+
+} // namespace
+
+detail::DirectShaderCacheState::DirectShaderCacheState(DirectShaderCache::Options&& value)
+    : options(std::move(value))
+{
+    if (options.directory.empty())
+        persistent = false;
+    else
+        scan(*this);
+}
+
+std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput& input)
+{
+    if (input.build_tag.empty())
+        return std::nullopt;
+    std::vector<piano_direct_spec> specs(input.specs.begin(), input.specs.end());
+    std::sort(specs.begin(), specs.end(), [](const piano_direct_spec& a, const piano_direct_spec& b) {
+        return std::tie(a.id, a.value, a.kind, a.index, a.mask) <
+               std::tie(b.id, b.value, b.kind, b.index, b.mask);
+    });
+    for (size_t i = 1; i < specs.size(); ++i)
+        if (specs[i - 1].id == specs[i].id)
+            return std::nullopt;
+
+    std::vector<std::byte> material;
+    put_text(material, "piano-a830-ir3-cache-key");
+    put_u32(material, format::format_version);
+    put_u32(material, uint32_t(input.kind));
+    put_u32(material, input.chip_id);
+    put_u32(material, uint32_t(input.uche_trap));
+    put_u32(material, uint32_t(input.uche_trap >> 32));
+    put_text(material, input.build_tag);
+    put_bytes(material, input.source);
+    put_text(material, input.entry);
+    for (const uint32_t extent : input.local_size)
+        put_u32(material, extent);
+    put_u32(material, input.raytracing ? 1 : 0);
+    put_u32(material, input.bindings);
+    put_u32(material, input.writes);
+    put_u32(material, input.root_offset);
+    put_u32(material, input.region_offset);
+    put_u32(material, input.threadgroup_mask);
+    put_u32(material, input.static_threadgroup_bytes);
+    put_u32(material, input.blob_binding);
+    put_u64(material, input.blob_bytes);
+    put_bytes(material, input.blob);
+    put_u64(material, specs.size());
+    for (const piano_direct_spec& spec : specs)
+        put_spec(material, spec);
+    put_u64(material, input.descriptors.size());
+    for (const piano_direct_descriptor& descriptor : input.descriptors)
+        put_descriptor(material, descriptor);
+    put_u64(material, input.push_words.size());
+    for (const piano_direct_push_word& word : input.push_words)
+        put_push_word(material, word);
+    put_u64(material, input.rt_slots.size());
+    for (const piano_direct_rt_slot& slot : input.rt_slots)
+        put_rt_slot(material, slot);
+
+    DirectShaderKey key;
+    const format::Digest digest = format::sha256(material.data(), material.size());
+    std::copy(digest.begin(), digest.end(), key.bytes.begin());
+    return key;
+}
+
+void set_air_abi(DirectShaderKeyInput& input, const piano_direct_air_abi& abi)
+{
+    // A missing array has no elements, whatever its count says.
+    const auto array = [](const auto* items, size_t count) { return std::span(items, items ? count : 0); };
+    input.bindings = abi.bindings;
+    input.writes = abi.writes;
+    input.root_offset = abi.root_offset;
+    input.region_offset = abi.region_offset;
+    input.threadgroup_mask = abi.threadgroup_mask;
+    input.static_threadgroup_bytes = abi.static_threadgroup_bytes;
+    input.blob_binding = abi.blob_binding;
+    input.blob_bytes = abi.blob_bytes;
+    input.blob = std::as_bytes(array(abi.blob, abi.blob_bytes));
+    input.specs = array(abi.specs, abi.spec_count);
+    input.descriptors = array(abi.descriptors, abi.descriptor_count);
+    input.push_words = array(abi.push_words, abi.push_word_count);
+    input.rt_slots = array(abi.rt_slots, abi.rt_count);
+}
+
+std::string to_string(const DirectShaderKey& key)
+{
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string hex(key.bytes.size() * 2, '0');
+    for (size_t i = 0; i < key.bytes.size(); ++i) {
+        hex[2 * i] = digits[key.bytes[i] >> 4];
+        hex[2 * i + 1] = digits[key.bytes[i] & 15];
+    }
+    return hex;
+}
+
+DirectCachedShader::DirectCachedShader(const piano_direct_shader& meta, const std::byte* binary, size_t bytes)
+    : meta_(meta), bytes_(binary, binary + bytes)
+{
+    meta_.binary = bytes_.data();
+}
+
+DirectShaderCache::DirectShaderCache() : DirectShaderCache(Options{}) {}
+
+DirectShaderCache::DirectShaderCache(Options options) : state_(std::make_unique<State>(std::move(options))) {}
+
+DirectShaderCache::~DirectShaderCache() = default;
+
+bool DirectShaderCache::persistent() const
+{
+    std::lock_guard lock(state_->mutex);
+    return state_->persistent;
+}
+
+DirectShaderCache::Stats DirectShaderCache::stats() const
+{
+    std::lock_guard lock(state_->mutex);
+    Stats stats = state_->stats;
+    stats.entries = state_->disk_entries;
+    stats.disk_bytes = state_->disk_bytes;
+    stats.memory_entries = state_->lru.size();
+    stats.memory_bytes = state_->memory_bytes;
+    return stats;
+}
+
+std::shared_ptr<const DirectCachedShader> DirectShaderCache::load(const DirectShaderKey& key)
+{
+    State& state = *state_;
+    std::lock_guard lock(state.mutex);
+    if (Entry* entry = find_entry(state, key); entry && entry->memory) {
+        touch(state, *entry);
+        ++state.stats.hits;
+        return entry->memory;
+    }
+    // A memory miss consults the disk even when the index lacks the key: another
+    // process may have stored the entry after this cache read its directory.
+    if (state.options.directory.empty()) {
+        ++state.stats.misses;
+        return nullptr;
+    }
+    const std::filesystem::path path = entry_path(state.options.directory, key);
+    std::vector<std::byte> file;
+    struct stat status {};
+    const ReadResult read = read_file(path, file, status);
+    std::shared_ptr<const DirectCachedShader> shader =
+        read == ReadResult::ok ? parse_entry(file, key) : nullptr;
+    if (shader) {
+        Entry& entry = remember(state, key, std::move(shader), file.size());
+        prune(state, entry);
+        ++state.stats.hits;
+        return entry.memory;
+    }
+    // Unusable: forget the entry. The file that was read is removed too, unless
+    // another process has put a new one in its place meanwhile.
+    if (Entry* entry = find_entry(state, key))
+        drop(state, *entry, false);
+    if (read != ReadResult::missing) {
+        ++state.stats.corrupt;
+        if (!replaced(path, status))
+            ::unlink(path.c_str());
+    }
+    ++state.stats.misses;
+    return nullptr;
+}
+
+bool DirectShaderCache::store(const DirectShaderKey& key, const piano_direct_shader& shader)
+{
+    State& state = *state_;
+    const FileHeader header = format::encode(shader, key.bytes);
+    if (!shader.binary || !format::metadata_is_valid(header)) {
+        std::lock_guard lock(state.mutex);
+        ++state.stats.rejected;
+        return false;
+    }
+    auto copy = std::make_shared<DirectCachedShader>(
+        shader, static_cast<const std::byte*>(shader.binary), shader.binary_bytes);
+
+    std::lock_guard lock(state.mutex);
+    // The entry that is already present under the key wins: in memory, or on disk
+    // while its file is still there. Another process may have pruned that file
+    // after this cache indexed it.
+    if (Entry* entry = find_entry(state, key); entry && entry->memory) {
+        touch(state, *entry);
+        return true;
+    }
+    const std::filesystem::path path = entry_path(state.options.directory, key);
+    std::error_code present;
+    if (Entry* entry = find_entry(state, key); entry && entry->file_bytes) {
+        if (std::filesystem::exists(path, present)) {
+            touch(state, *entry);
+            return true;
+        }
+        drop(state, *entry, false);
+    }
+    uint64_t file_bytes = 0;
+    if (state.persistent) {
+        FileHeader sealed = header;
+        format::seal(sealed, copy->binary());
+        const int failure = write_entry(path, sealed, copy->binary());
+        if (!failure)
+            file_bytes = file_bytes_of(shader.binary_bytes);
+        else if (lasting_write_error(failure))
+            state.persistent = false;
+    }
+    Entry& entry = remember(state, key, std::move(copy), file_bytes);
+    ++state.stats.stored;
+    prune(state, entry);
+    return true;
+}
+
+} // namespace piano::a830
