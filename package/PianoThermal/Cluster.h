@@ -28,6 +28,17 @@ constexpr int32_t kNearDeci = 100;          // fast polling within 10 C of a tri
 constexpr int32_t kCeilingDeci = 900;       // the original P9 90 C ceiling used in host tests
 constexpr int32_t kCeilingHystDeci = 50;    // its default release: 5 C under it
 constexpr int32_t kCoolRecoveryMarginDeci = 30;  // the automatic release point needs 3 C under the trip
+constexpr int32_t kDefaultJunctionDeci = 950, kDefaultFullReleaseDeci = 870;
+
+inline ClusterTrips cpuJunctionTrips(ClusterTrips trips, uint32_t hotC, bool fullOpp, int32_t fullReleaseDeci)
+{
+  trips.hotDeci = int32_t(hotC) * 10;
+  // Above the default trip use the configured CPU release or relative hysteresis. The 87 C full-OPP
+  // default belongs to the 95 C policy. An explicit full-OPP release still takes precedence here.
+  if (fullOpp && fullReleaseDeci) trips.releaseDeci = fullReleaseDeci;
+  else if (fullOpp && trips.hotDeci <= kDefaultJunctionDeci) trips.releaseDeci = kDefaultFullReleaseDeci;
+  return trips;
+}
 
 // One sensor's trip and release point under the trips T: the ceiling (never above the zone's stock passive trip) or the stock
 // trip; the release point always under the trip.
@@ -143,6 +154,14 @@ inline uint32_t pollPeriodMs(Poll p, uint32_t baseMs, uint32_t warmMs, uint32_t 
   if (p == Poll::clock) return clockMs < baseMs ? clockMs : baseMs;
   if (p == Poll::warm) return warmMs < baseMs ? warmMs : baseMs;
   return baseMs;
+}
+
+// Short load ticks do not accelerate ordinary TSENS sweeps. Thermal tiers still act on their own deadlines.
+inline uint32_t governorSensorPeriodMs(Poll tier, uint32_t loadMs, uint32_t warmMs, uint32_t fastMs, uint32_t clockMs)
+{
+  constexpr uint32_t kNormalSensorMs = 100;
+  const uint32_t baseMs = loadMs < kNormalSensorMs ? kNormalSensorMs : loadMs;
+  return pollPeriodMs(tier, baseMs, warmMs, fastMs, clockMs);
 }
 
 // Only a cool, quiet base tier with complete interrupt and sample coverage

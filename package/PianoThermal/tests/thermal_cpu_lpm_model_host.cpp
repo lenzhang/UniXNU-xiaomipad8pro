@@ -10,6 +10,7 @@
 #include "../Scmi.h"
 #include "../../PianoA830/adreno830/A830R3bThermal.h"
 #include "../../PianoPolicy/Policy.h"
+#include "../../include/PianoDarkIdle.h"
 
 #include <memory>
 #include <array>
@@ -191,6 +192,8 @@ struct CpuLadder {
   CHECK(mode(1) == kSaver && route.profile == Profile::saver && route.inputs.lpm);
   CHECK(mode(2) == Frequencies{3532800, 4320000} && route.profile == Profile::performance && !route.inputs.lpm);
   CHECK(cpu.scene == perf::Scene::nolimits && route.changes == 3);
+  const auto darkLoadTick = [&] { return pianodark::cpuTickMs(5, true, !responsiveCpuLoad(route.profile, false)); };
+  CHECK(darkLoadTick() == 5);
 
   for (auto &g : cpu.governor) g.setBoostFloor(4320000);
   die.all(900);
@@ -202,6 +205,7 @@ struct CpuLadder {
   route.notifications(true, true);  // powerd notification overlap during a mode change
   cpu.skin(route.profile, skin);
   CHECK(route.profile == Profile::saver && cpu.scene == perf::Scene::normal);
+  CHECK(darkLoadTick() == 250);
   CHECK(cpu.ceilings(profilePower(kAc, route.profile)) == kSaver);
   CHECK(mode(0) == Frequencies{1996800, 1958400} && !route.inputs.lpm);
   CHECK(mode(2) == Frequencies{3321600, 4204800});  // routing never resets the thermal limit
@@ -572,7 +576,7 @@ struct AndroidSession {
 
   die.all(900);
   for (unsigned step = 1; step <= 9; ++step) {
-    const uint64_t now = 7020 + step * 10;
+    const uint64_t now = 7030 + (step - 1) * kMinPassiveStepMs;
     session.poll(now, die.poll(), cool);
     for (const auto &g : session.cpu.governor) CHECK(g.limit() == 15 - step);
     session.poll(now + 9, die.poll(), cool);

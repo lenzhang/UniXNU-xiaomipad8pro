@@ -29,11 +29,10 @@
 //                    Its own thermal back-off (2026-11-15, ufs5r3): the hottest CPU sensor at -step C (88) steps the boost one
 //                    level down every piano-thermal-fast-ms — never up again in this boot — and at -end C (90) the boost is over
 //                    at once (Governor.h BoostBackoff; the ufs5 rerun peaked at 97.3 C against the 92 C line without it).
-// The thermal limit of modes 2 and 3 (Cluster.h) works on a hard ceiling since 2026-11-12: one level down per 5 ms (the
-// piano-thermal-fast-ms default) while any cpu-* sensor of the cluster is at piano-cpufreq-hot (default 95 C, c17.2 governance;
+// The thermal limit of modes 2 and 3 (Cluster.h) uses a hard ceiling: one level down per 50 ms or fast poll interval, whichever
+// is longer, while any cpu-* sensor of the cluster is at piano-cpufreq-hot (default 95 C, c17.2 governance;
 // never above the zone's stock passive trip; 0 = the stock trips), independent of the piano-thermal mode.
-// machdep.piano_cpufreq_hot accepts 85..102 C from root. A requested trip above 95 C requires the full-OPP High Power envelope,
-// strong AC, and valid skin below 40.5 C.
+// machdep.piano_cpufreq_hot accepts 85..105 C from root. The critical cut still applies immediately.
 // piano-cpufreq >= 1 implies the level 1 readout (its thermal input). An opt-in CPU bandwidth vote goes through
 // the shared APPS RPMh voter (PianoCpuIcc.cpp).
 // Suspend hooks (piano_thermal_suspend_prepare/finish, below): the threshold interrupt masks across system suspend, the only TSENS
@@ -152,18 +151,18 @@ struct Args {
 // The panel's display power, followed through NativeGopDisplay's messages (package/include/PianoDisplayFollow.h): the clock line's rule.
 pianodisplay::Follow gDisplay;
 // piano-dark-idle bit 2 (2026-11-29, include/PianoDarkIdle.h): the slot, and the dark branch in force (the poll thread's; read anywhere):
-// the external-power floors released (Perf.h perfFloorKhz / darkGpuPowerState), the governor's tick 250 ms (curTickMs; the warm,
-// clock and fast tiers keep their own periods: pollPeriodMs takes the shorter), the firmware level check every 10 s.
+// the external-power floors released (Perf.h perfFloorKhz / darkGpuPowerState), the ordinary governor tick 250 ms, and the
+// firmware level check every 10 s. High Power and PerfMax retain short load ticks.
 pianopower::DarkIdle gDarkIdle;
 volatile uint32_t gCpuDark;
 static inline bool cpuDark() { return __atomic_load_n(&gCpuDark, __ATOMIC_ACQUIRE) != 0; }
 Args gArgs;
 uint32_t gCpuHotC;
 constexpr uint32_t kPerfTickDefaultMs = 5, kPerfTickMinMs = 4, kPerfTickMaxMs = 1000;
-bool adaptiveGovernor() { return gArgs.adaptive && gArgs.cpufreq == 3 && !gArgs.androidArmed && !gArgs.sweep; }
+bool adaptiveGovernor() { return gArgs.adaptive && gArgs.cpufreq == 3 && !gArgs.androidArmed; }
 bool releaseCpuFloor() { return cpuDark() || adaptiveGovernor(); }
-bool sensorIrqIdle() { return gArgs.sensorIrqIdle && gArgs.cpufreq == 3 && !gArgs.androidArmed && !gArgs.sweep; }
-bool cpuIccEnabled() { return gArgs.cpuIcc && gArgs.level >= 1 && gArgs.cpufreq == 3 && !gArgs.androidArmed && !gArgs.sweep; }
+bool sensorIrqIdle() { return gArgs.sensorIrqIdle && gArgs.cpufreq == 3 && !gArgs.androidArmed; }
+bool cpuIccEnabled() { return gArgs.cpuIcc && gArgs.level >= 1 && gArgs.cpufreq == 3 && !gArgs.androidArmed; }
 // the hardware safety envelope (Envelope.h, owner 2026-11-29 13:3x): the boot defaults of machdep.piano_cpufreq_skin_policy and
 // machdep.piano_cpufreq_battery_guard (piano-cpufreq-skin-policy, piano-cpufreq-battery-guard: 1 each)
 struct EnvArgs {
@@ -287,7 +286,8 @@ void readArgs()
   gArgs.walt = bootArg("piano-cpufreq-walt", 0) ? 1 : 0;
   gArgs.riseMs = clampU(bootArg("piano-cpufreq-rise-ms", 1000), 10, 10000);
   gArgs.fullRiseMs = clampU(bootArg("piano-cpufreq-fullopp-rise-ms", 100), 10, 10000);
-  gArgs.fullReleaseC = clampU(bootArg("piano-cpufreq-fullopp-release", 87), 40, 118);
+  gArgs.fullReleaseC = bootArg("piano-cpufreq-fullopp-release", 0);
+  if (gArgs.fullReleaseC) gArgs.fullReleaseC = clampU(gArgs.fullReleaseC, 40, 118);
   gArgs.fullGate = bootArg("piano-cpufreq-fullopp-gate", 0) ? 1 : 0;
   // 2026-11-29 (skin-bands): the full table's launch pin held under the thermal limit (clamped, not cancelled at its first step) and
   // Android's boost_limit latch (normal 48 / 45 C, nolimits 51 / 49 C) on bursts and boosts; 0 = the rule before (Perf.h)
@@ -337,9 +337,9 @@ void readArgs()
   gArgs.releaseC = clampU(bootArg("piano-cpufreq-release", 0), 0, 118);
   gArgs.cutC = clampU(bootArg("piano-cpufreq-cut", 0), 0, 125);
   // The silicon gate of bursts and boosts follows the ceiling unless given (perf-cpu2): open below ceiling - 15 C, end at ceiling - 5 C
-  // (90 C: 75 / 85; a 95 C trip: 80 / 90); with the stock trips (hot 0) 90 / 100. The cool-skin lane only raises the ladder trip.
+  // (90 C: 75 / 85; a 95 C trip: 80 / 90); with the stock trips (hot 0) 90 / 100.
   {
-    const uint32_t ceil = gArgs.hotC ? perf::stockCappedJunction(int32_t(gArgs.hotC) * 10) / 10 : 105;
+    const uint32_t ceil = gArgs.hotC ? gArgs.hotC : kDefaultPassiveDeci / 10;
     if (!gArgs.gateOpenC) gArgs.gateOpenC = ceil - 15;
     if (!gArgs.gateEndC) gArgs.gateEndC = ceil - 5;
   }
@@ -348,7 +348,7 @@ void readArgs()
   buildTrips();
 }
 
-ClusterTrips gTrips, gTripsFull;   // gTripsFull: the full table's (Perf.h fullopp) release point, the rest as gTrips
+ClusterTrips gTrips;
 char gTripsText[160];
 
 void buildTrips()
@@ -357,15 +357,18 @@ void buildTrips()
   gTrips.releaseDeci = int32_t(gArgs.releaseC) * 10;
   gTrips.cutDeci = int32_t(gArgs.cutC) * 10;
   gTrips.marginDeci = int32_t(gArgs.marginC) * 10;
-  gTripsFull = gTrips;
-  gTripsFull.releaseDeci = int32_t(gArgs.fullReleaseC) * 10;
   if (gTrips.hotDeci)
     snprintf(gTripsText, sizeof gTripsText, "one level down per %u ms at %u C (the stock 105/118 C if lower), up per 1 s under %u C, "
-             "slowest at %u C", gArgs.fastMs, gArgs.hotC, gArgs.releaseC ? gArgs.releaseC : gArgs.hotC - 5,
+             "slowest at %u C", passiveStepMs(gArgs.fastMs), gArgs.hotC, gArgs.releaseC ? gArgs.releaseC : gArgs.hotC - 5,
              gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
   else
     snprintf(gTripsText, sizeof gTripsText, "stock trips (cpu-* passive 105/118 C, hysteresis 5/8 C): one level down per %u ms, up "
-             "per 1 s, slowest at %u C", gArgs.fastMs, gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
+             "per 1 s, slowest at %u C", passiveStepMs(gArgs.fastMs), gArgs.cutC ? gArgs.cutC : 125 - gArgs.marginC);
+}
+
+ClusterTrips liveJunctionTrips(bool fullOpp)
+{
+  return cpuJunctionTrips(gTrips, __atomic_load_n(&gCpuHotC, __ATOMIC_ACQUIRE), fullOpp, int32_t(gArgs.fullReleaseC) * 10);
 }
 const char *tripsText() { return gTripsText; }
 
@@ -1037,11 +1040,18 @@ void registerPerf()
   }
 }
 
-uint32_t curTickMs()
+bool keepFastCpuLoad(uint64_t now)
 {
-  const uint32_t lit = __atomic_load_n(&gPerf, __ATOMIC_ACQUIRE) ? __atomic_load_n(&gPerfTickMs, __ATOMIC_ACQUIRE) : gArgs.tickMs;
-  return pianodark::cpuTickMs(lit, cpuDark(), true);   // piano-dark-idle bit 2: 250 ms while dark (the hotter tiers keep theirs)
+  return responsiveCpuLoad(Profile(__atomic_load_n(&gProfileNow, __ATOMIC_ACQUIRE)), gPerfMax.active(now / 1000000ull));
 }
+
+uint32_t configuredTickMs()
+{
+  return __atomic_load_n(&gPerf, __ATOMIC_ACQUIRE) ? __atomic_load_n(&gPerfTickMs, __ATOMIC_ACQUIRE) : gArgs.tickMs;
+}
+
+uint32_t curTickMs(bool responsive) { return pianodark::cpuTickMs(configuredTickMs(), cpuDark(), !responsive); }
+uint32_t curTickMs() { return curTickMs(keepFastCpuLoad(nowNs())); }
 
 // ------------------------------------------------------------------------------------------------------------- boosts (Perf.h)
 // The launch boost's event: an exec of an app bundle's executable (a KAUTH_SCOPE_FILEOP listener); the input boost's: a HID report
@@ -1357,7 +1367,7 @@ class PianoThermal : public IOService {
   };
   struct CpuControlInputs {
     uint64_t inputNs, loadWindowNs;
-    bool slow, sensorsDue, critical, walt, perfMaxGuardReady;
+    bool slow, sensorsDue, critical, walt;
   };
   struct CpuRequest {
     unsigned target = 0, ceiling = 0;
@@ -1372,7 +1382,7 @@ class PianoThermal : public IOService {
   void cpuUpdateSkin(bool perfMode, bool fullNow, bool envOn, bool clampNow, perf::Scene scene);
   void cpuConfigureDomain(unsigned d, const CpuDomainPolicy &config);
   void cpuJunctionInputs(const Monitor &m, CpuDomainPolicy &config, bool critical);
-  void cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, bool guardReady, bool critical);
+  void cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, bool critical);
   void cpuPowerReport(const CpuDomainPolicy &config, bool batteryStrict, unsigned packRung);
   void cpuTick(const Monitor &m, bool slow, bool loadTick, bool sensorsDue, uint64_t loadWindowNs);
   void cpuApply(unsigned d, unsigned want, uint64_t now, unsigned ceiling, bool reassert = false);
@@ -1480,7 +1490,7 @@ class PianoThermal : public IOService {
   void hotAccount(uint64_t now);
   ActivityCadence loadCadence_;
   cpuicc::Demand cpuIccDemand_;
-  uint32_t loadPeriodMs(uint64_t now, uint32_t base, bool burstDiscovery = true) const;
+  uint32_t loadPeriodMs(uint64_t now, uint32_t base, bool responsive) const;
   perf::BoostKind boostKind_ = perf::BoostKind::none;
   uint64_t gpuLaunchSeen_ = 0, gpuInputAt_ = 0, boostTickNs_ = 0, boostNs_[3] = {};
  public:
@@ -1499,6 +1509,7 @@ class PianoThermal : public IOService {
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                 void *param4) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
+  void systemWillShutdown(IOOptionBits specifier) override;
   void free() override;
 };
 
@@ -1516,7 +1527,7 @@ void kickThermal()
 void PianoThermal::kick()
 {
   if (!sleepLock_) return;
-  if (adaptiveGovernor() || sensorIrqIdle()) {
+  if (gArgs.cpufreq == 3) {
     __atomic_fetch_add(&gActivityKicks, 1u, __ATOMIC_RELAXED);
     irq::hookKick();
     return;
@@ -1568,6 +1579,7 @@ IOReturn PianoThermal::callPlatformFunction(const OSSymbol *functionName, bool w
     const uint32_t before = __atomic_exchange_n(&profile_, uint32_t(mode), __ATOMIC_ACQ_REL);
     __atomic_store_n(&gProfileNow, uint32_t(mode), __ATOMIC_RELEASE);
     if (before != mode) {
+      kick();
       setProperty("piano-thermal-profile", uint64_t(mode), 32);
       note("[%us] cpufreq: profile %s (PianoPolicy)%s", upS(), profileName(Profile(mode)),
            gArgs.cpufreq == 2 ? ": the fixed level (piano-cpufreq=2) has no power caps, ignored"
@@ -1661,6 +1673,13 @@ IOReturn PianoThermal::setPowerState(unsigned long state, IOService *)
   return pianopower::kAckNow;
 }
 
+void PianoThermal::systemWillShutdown(IOOptionBits specifier)
+{
+  if (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)
+    gPerfMax.permit(PerfMaxLease::awake, false);
+  IOService::systemWillShutdown(specifier);
+}
+
 IOService *PianoThermal::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
@@ -1709,13 +1728,8 @@ bool PianoThermal::start(IOService *provider)
   else if (gArgs.android)
     note("PianoCpuAndroidV1 refused arm: mode=%u configured_cap_mhz=%u,%u explicit=%u,%u",
          gArgs.cpufreq, gArgs.cap[0], gArgs.cap[1], gArgs.capGiven[0], gArgs.capGiven[1]);
-  if (gArgs.cpufreq == 3) {
-    gPerfMax.permit(PerfMaxLease::awake, true);
-    gDisplay.start([](void *, int state) {
-      gPerfMax.permit(PerfMaxLease::lit, state == pianodisplay::kOn);
-      kickThermal();
-    }, nullptr);
-  } else if (gArgs.clock == 1) {
+  if (gArgs.cpufreq == 3) gPerfMax.permit(PerfMaxLease::awake, true);
+  if (gArgs.clock == 1) {
     gDisplay.start(nullptr, nullptr);   // the clock line waits while the display is off
   }
   // piano-dark-idle bit 2: the slot; its callback ends the poll thread's wait (both waits: the timer's and the uplow path's)
@@ -1946,7 +1960,7 @@ void PianoThermal::haltIfCritical()
 {
   const auto &dom = domain_[d];
   if (dom.canSet && (dom.attributes & scmi::kDomFastChannel) && (mode >= CpuMode::fixed || gArgs.boostS) &&
-      !gArgs.androidArmed && !gArgs.sweep) {
+      !gArgs.androidArmed) {
     scmi::DomainFastChannels fcd{};
     scmi::describeDomainFastChannels(channel_, dom, d, fcd);
     const scmi::FastChannelDesc &desc = fcd.set;
@@ -2069,7 +2083,7 @@ void PianoThermal::cpuStart()
   cpuOk_ = domainOk_[0] || domainOk_[1];
   if (cpuOk_ && mode >= CpuMode::fixed)
     fill(gCpuHotOid, "piano_cpufreq_hot", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2, sysctlCpuHot, 0, "I",
-         "Requested CPU junction trip in C (85..102, root writes); above 95 requires cool skin and strong AC in High Power");
+         "CPU junction passive trip in C (85..105, root writes); per-zone passive and critical trips still apply");
   if (cpuOk_ && mode == CpuMode::govern) {
     __atomic_store_n(&gPerfTickMs, gArgs.perfTickMs, __ATOMIC_RELEASE);
     __atomic_store_n(&gPerf, gArgs.perf, __ATOMIC_RELEASE);
@@ -2108,10 +2122,10 @@ void PianoThermal::cpuStart()
     __atomic_store_n(&gWalt, gArgs.walt, __ATOMIC_RELEASE);
     note("fullopp: machdep.piano_cpufreq_fullopp now %u (piano-cpufreq-fullopp): with perf policy >= 1 the whole table (tops %u / %u "
          "MHz, over sustained unless refused), the stock scenes by Energy Mode (Automatic / Low Power: normal, High Power: nolimits "
-         "51 C), the battery limit (<= 3 %%: 1785 / 1401, <= 1 %%: 1363 / 1401 MHz), the thermal limit normally released under %u C one "
-         "level per %u ms, %s; walt: machdep.piano_cpufreq_walt now %u (max of the latest window and the mean of %u, frequency-"
+         "51 C), the battery limit (<= 3 %%: 1785 / 1401, <= 1 %%: 1363 / 1401 MHz), thermal recovery one "
+         "level per %u ms under the junction release point, %s; walt: machdep.piano_cpufreq_walt now %u (max of the latest window and the mean of %u, frequency-"
          "invariant); %s",
-         gArgs.fullopp, gArgs.hpmTop[0], gArgs.hpmTop[1], gArgs.fullReleaseC, gArgs.fullRiseMs,
+         gArgs.fullopp, gArgs.hpmTop[0], gArgs.hpmTop[1], gArgs.fullRiseMs,
          gArgs.fullGate ? "the temperature gate of bursts and boosts kept (piano-cpufreq-fullopp-gate=1)"
                         : "no temperature gate of bursts and boosts beyond the thermal limit",
          gArgs.walt, perf::kWaltHist,
@@ -2180,8 +2194,8 @@ void PianoThermal::cpuStart()
     return;
   }
   const bool ceilingCorrection = retry.exceedsCeiling(current, ceiling);
-  // Ceiling corrections, uncertain requests and above-sustained requests need firmware status.
-  const bool allowFast = !reassert && !ceilingCorrection && !retry.uncertain() && want <= domain_[d].sustained;
+  // Ceiling corrections, uncertain requests, sweep pins and above-sustained requests need firmware status.
+  const bool allowFast = !reassert && !ceilingCorrection && !retry.uncertain() && !sweepSeen_[d] && want <= domain_[d].sustained;
   const bool maySleep = gArgs.scmiSleep && !ceilingCorrection;
   const int32_t r = scmi::requestLevel(channel_, allowFast ? &fcSet_[d] : nullptr, domain_[d], d, want, maySleep);
   __atomic_store_n(&gScmiSetSpinUs, channel_.levelSetSpinUs, __ATOMIC_RELAXED);
@@ -2297,13 +2311,10 @@ void PianoThermal::cpuAndroidSuspend()
 
 // Every sensor poll: the thermal limit (fixed and governor modes) and, at most once per piano-cpufreq-tick-ms (governor) or at
 // once (fixed), the level; report mode asks LEVEL_GET at the log cadence only (slow).
-uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool burstDiscovery) const
+uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool responsive) const
 {
-  const bool highPower = burstDiscovery && adaptiveGovernor() && !cpuDark() && power_ == PowerSource::external &&
-      Profile(__atomic_load_n(&profile_, __ATOMIC_ACQUIRE)) == Profile::performance &&
-      __atomic_load_n(&gPerf, __ATOMIC_ACQUIRE) != 0;
   return loadCadence_.period(now, base, __atomic_load_n(&gInputNs, __ATOMIC_ACQUIRE), gArgs.inputMs,
-                            __atomic_load_n(&gLaunchNs, __ATOMIC_ACQUIRE), gArgs.launchMs, highPower);
+                            __atomic_load_n(&gLaunchNs, __ATOMIC_ACQUIRE), gArgs.launchMs, responsive);
 }
 
 [[clang::noinline]] void PianoThermal::cpuSample(const Monitor &m, uint64_t now, bool fullNow, bool loadTick,
@@ -2360,7 +2371,7 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool burstDisco
   if (loadTick) {
     domainBusy(busy);
     __atomic_fetch_add(&gLoadSamples, 1u, __ATOMIC_RELAXED);
-    if (adaptiveGovernor() || sensorIrqIdle()) loadCadence_.observe(now, busy[0], busy[1]);
+    loadCadence_.observe(now, busy[0], busy[1]);
   }
 }
 
@@ -2447,11 +2458,8 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool burstDisco
 
 [[clang::noinline]] void PianoThermal::cpuJunctionInputs(const Monitor &m, CpuDomainPolicy &config, bool critical)
 {
-  const int32_t requested = int32_t(__atomic_load_n(&gCpuHotC, __ATOMIC_ACQUIRE)) * 10;
-  ClusterTrips trips = config.fullNow || requested > perf::kStockJunctionDeci ? gTripsFull : gTrips;
-  trips.hotDeci = requested;
   const bool highPowerEnvelope = config.fullNow && !config.beyond && config.highNow && config.envOn;
-  trips = perf::junctionEnvelope(trips, highPowerEnvelope, skin_, batteryGuard_.level(), config.pstate);
+  const ClusterTrips trips = perf::junctionEnvelope(liveJunctionTrips(config.fullNow), highPowerEnvelope, skin_, batteryGuard_.level());
   config.junctionTightened = trips.hotDeci && (!junctionTrips_.hotDeci || trips.hotDeci < junctionTrips_.hotDeci);
   if (trips.hotDeci != junctionTrips_.hotDeci || trips.releaseDeci != junctionTrips_.releaseDeci ||
       trips.coolRecovery != junctionTrips_.coolRecovery) {
@@ -2460,7 +2468,7 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool burstDisco
     __atomic_store_n(&gCoolRecovery, unsigned(trips.coolRecovery), __ATOMIC_RELAXED);
     __atomic_store_n(&gJunctionTripDeci, trips.hotDeci, __ATOMIC_RELAXED);
   }
-  const bool bridgeReleaseBand = trips.coolRecovery && config.pstate == perf::PowerState::acStrong && !cpuDark();
+  const bool bridgeReleaseBand = trips.coolRecovery && config.pstate == perf::PowerState::acStrong;
   for (unsigned d = 0; d < kDomains; ++d) {
     config.thermal[d] = clusterThermal(m, d, trips, critical);
     governor_[d].setBridgeReleaseBand(bridgeReleaseBand);
@@ -2589,7 +2597,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   // when no core of the domain could be read. Before 2026-11-12 such a tick counted as 0 % busy, a step toward the slowest level.
   // the full table (Perf.h fullopp) and the WALT-like demand act under the perf policy only; the full table releases the thermal
   // limit at its own (the stock) point
-  ClusterTrips trips = fullNow ? gTripsFull : gTrips;
+  const ClusterTrips trips = liveJunctionTrips(fullNow);
   const auto validForAndroid = [&](unsigned domain) {
     const ThermalInput sample = clusterThermal(m, domain, trips, critical);
     return sample.valid && !sample.cut;
@@ -2697,15 +2705,14 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   config.clampNow = clampNow;
   config.latchHolds = latchHolds;
   config.loadTick = loadTick;
-  cpuControl(m, config, in, selection, {inputNs, loadWindowNs, slow, sensorsDue, critical, waltNow, guardOn && battValid && !in.boost});
+  cpuControl(m, config, in, selection, {inputNs, loadWindowNs, slow, sensorsDue, critical, waltNow});
 }
 
-[[clang::noinline]] void PianoThermal::cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, bool guardReady, bool critical)
+[[clang::noinline]] void PianoThermal::cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, bool critical)
 {
-  const auto &thermal = config.thermal;
-  gPerfMax.permit(PerfMaxLease::guarded, config.envOn && guardReady && skin_.valid && !critical && !cpuDark() &&
-      thermal[0].valid && thermal[1].valid && !thermal[0].cut && !thermal[1].cut &&
-      domainOk_[0] && domainOk_[1] && domain_[0].canSet && domain_[1].canSet);
+  const bool settable = domainOk_[0] && domainOk_[1] && domain_[0].canSet && domain_[1].canSet;
+  gPerfMax.updateGuard(settable, critical, batteryGuard_.level() == perf::BatteryHeat::critical,
+                       config.thermal[0], config.thermal[1]);
   config.perfMax = gPerfMax.active(nowMs);
 }
 
@@ -2804,7 +2811,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const auto now = config.now;
   const uint64_t nowMs = now / 1000000ull;
   cpuJunctionInputs(m, config, critical);
-  cpuUpdatePerfMax(config, nowMs, inputs.perfMaxGuardReady, critical);
+  cpuUpdatePerfMax(config, nowMs, critical);
   const auto power = config.power;
   const auto &busy = config.busy;
   const auto &thermal = config.thermal;
@@ -2846,7 +2853,8 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     const int32_t busiest = busy[0] < 0 || busy[1] < 0 ? -1 : (busy[0] > busy[1] ? busy[0] : busy[1]);
     const uint32_t previous = cpuIccDemand_.peak();
     // The hard skin rung ends the benchmark's extra vote. Ordinary demand still uses the existing ICC policy.
-    const bool maxVote = perfMax && !envCaps_[0].atCeiling() && !envCaps_[1].atCeiling() && gPerfMax.active(nowMs);
+    const bool skinCeiling = config.envOn && (envCaps_[0].atCeiling() || envCaps_[1].atCeiling());
+    const bool maxVote = perfMax && !skinCeiling && gPerfMax.active(nowMs);
     const uint32_t demand = cpuIccDemand_.update(now, allowed, loadTick, busiest, total, boostOn_[0] || boostOn_[1], maxVote);
     if (demand != previous) cpuBus::request(demand);
   }
@@ -3011,7 +3019,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), capKhz(perf::batteryCapMhz(d, battHeat, lpmCapMhz, gArgs.lpmCap0,
                                                                                         gArgs.bat[1], gArgs.bat[0]))));
   // Maximum requests obey every skin rung, including the approach rungs where a normal burst can briefly lift the cap.
-  if (perfMax) g.clampPerfKhz(envCaps_[d].khz());
+  if (perfMax && envOn) g.clampPerfKhz(envCaps_[d].khz());
   pinStats_[d].tick(now, pinLimited, pinRefused, launchNs);
   gPd[d].pinLimitedMs = pinStats_[d].limitedMs();
   gPd[d].pinCancels = pinStats_[d].cancels();
@@ -3241,9 +3249,7 @@ void PianoThermal::cpuPerfReport()
     clusterFast |= boot_[k] >= 0 && domain_[k].levels[set_[k]].khz > gArgs.fastMhz * 1000u;
   }
   // with piano-thermal-irq at rest: the same without the warm rule and the fast-clock rule (the upper interrupt stands in for them)
-  ClusterTrips pollTrips = gTrips;
-  // Watch the lower trip even while cool-skin conditions allow the raised one.
-  pollTrips.hotDeci = perf::stockCappedJunction(int32_t(__atomic_load_n(&gCpuHotC, __ATOMIC_ACQUIRE)) * 10);
+  const ClusterTrips pollTrips = liveJunctionTrips(false);
   polledTier = pollTier(monitor_, pollTrips, limited, clusterFast, int32_t(gArgs.warmPollC) * 10,
                         int32_t(gArgs.fastTempC) * 10);
   return irq::hookTier(polledTier, pollTier(monitor_, pollTrips, limited, false, 0x7fffffff), now / 1000000ull);
@@ -3347,7 +3353,7 @@ void PianoThermal::cpuPerfReport()
 [[clang::noinline]] void PianoThermal::pollLoop(bool governing, bool adaptive, bool irqIdleSweep,
                                                 int32_t maxUpperDeci, uint32_t base)
 {
-  const bool timedWait = adaptive || irqIdleSweep;
+  const bool timedWait = governing;
   auto &[lastPolicy, lastLoad, lastLog, lastCpuLog, tierSince, lastSensors, lastPoll,
          tierNs, tierChanges, tier, polledTier, first, fastNoted, policyFresh] = poll_;
   for (;;) {
@@ -3356,15 +3362,13 @@ void PianoThermal::cpuPerfReport()
     // piano-dark-idle bit 2: the dark branch taken or left at the top of the poll; a lit return is reported after this poll's cpuTick
     // put the floors and the tick back (the owner waits for it before the backlight)
     bool darkEntered = false, darkLeaving = false;
-    const uint32_t litTick = __atomic_load_n(&gPerf, __ATOMIC_ACQUIRE) ? __atomic_load_n(&gPerfTickMs, __ATOMIC_ACQUIRE) : gArgs.tickMs;
+    const uint32_t litTick = configuredTickMs();
     switch (gDarkIdle.next()) {
       case pianodark::Action::enter:
         if (gDarkIdle.enterBegin()) {
           __atomic_store_n(&gCpuDark, 1u, __ATOMIC_RELEASE);
-          if (gDarkIdle.enterEnd()) {
-            gPerfMax.permit(PerfMaxLease::guarded, false);
-            darkEntered = true;
-          } else {
+          darkEntered = gDarkIdle.enterEnd();
+          if (!darkEntered) {
             __atomic_store_n(&gCpuDark, 0u, __ATOMIC_RELEASE);
             darkLeaving = true;
           }
@@ -3408,11 +3412,12 @@ void PianoThermal::cpuPerfReport()
       if (woke) note("[%us] wake %u: polling again", upS(), sleep_.wakes());
     }
     const uint64_t workStart = mach_absolute_time();   // this poll's own work, up to the wait: noteSelf, left out of busy
-    if (governing) base = curTickMs();
-    const auto sensorPeriod = [&](uint64_t at) {
-      const uint32_t regular = tier == Poll::base ? (base < 100 ? 100u : base)
+    const bool responsive = governing && keepFastCpuLoad(before);
+    if (governing) base = curTickMs(responsive);
+    const auto sensorPeriod = [&](uint64_t at, bool fastLoad) {
+      const uint32_t regular = governing ? governorSensorPeriodMs(tier, base, gArgs.warmMs, gArgs.fastMs, gArgs.clockMs)
           : pollPeriodMs(tier, base, gArgs.warmMs, gArgs.fastMs, gArgs.clockMs);
-      if (!irqIdleSweep) return regular;
+      if (!irqIdleSweep || fastLoad) return regular;
       // A fixed short tick isolates the activity test from live governor tick settings.
       const bool idle = loadPeriodMs(at, 20, false) == ActivityCadence::kIdleMs &&
                         (!boostEndNs_ || (boostEnded_[0] && boostEnded_[1]));
@@ -3420,7 +3425,7 @@ void PianoThermal::cpuPerfReport()
                                  irq::hookCoversSensors(maxUpperDeci), idle);
     };
     const bool sensorsDue = first || rebase ||
-        (timedWait ? irq::hookPending() || before - lastSensors >= uint64_t(sensorPeriod(before)) * 1000000ull
+        (timedWait ? irq::hookPending() || before - lastSensors >= uint64_t(sensorPeriod(before, responsive)) * 1000000ull
                    : tier != Poll::base || base >= 100 || before - lastSensors >= 100000000ull);
     if (sensorsDue) {
       pollSensors();
@@ -3449,7 +3454,7 @@ void PianoThermal::cpuPerfReport()
       policyFresh = updatePolicy(now);
     }
     const bool slow = first || now - lastLog >= uint64_t(gArgs.logS) * 1000000000ull;
-    const uint32_t loadPeriod = adaptive ? loadPeriodMs(now, base) : governing ? base : gArgs.tickMs;
+    const uint32_t loadPeriod = adaptive || responsive ? loadPeriodMs(now, base, responsive) : governing ? base : gArgs.tickMs;
     const uint64_t loadWindow = !first && !rebase && now >= lastLoad ? now - lastLoad : 0;
     const bool loadTick = first || rebase || darkEntered || darkLeaving || now < lastLoad ||
                           loadWindow >= uint64_t(loadPeriod) * 1000000ull;
@@ -3485,8 +3490,10 @@ void PianoThermal::cpuPerfReport()
     // the base relaxed at rest (piano-thermal-irq)
     if (timedWait) {
       const uint64_t finished = nowNs();
-      const uint32_t period = adaptive ? loadPeriodMs(finished, base) : loadPeriod;
-      const uint32_t sweepPeriod = sensorPeriod(finished);
+      const bool fastLoad = keepFastCpuLoad(finished);
+      base = curTickMs(fastLoad);
+      const uint32_t period = adaptive || fastLoad ? loadPeriodMs(finished, base, fastLoad) : base;
+      const uint32_t sweepPeriod = sensorPeriod(finished, fastLoad);
       __atomic_store_n(&gLoadPeriodMs, period, __ATOMIC_RELAXED);
       __atomic_store_n(&gSensorPeriodMs, sweepPeriod, __ATOMIC_RELAXED);
       const uint32_t loadWait = pollDelayMs(finished, lastLoad, period);
@@ -3494,7 +3501,7 @@ void PianoThermal::cpuPerfReport()
       irq::hookSleep(loadWait < sensorWait ? loadWait : sensorWait, &sleepWanted_, wakeEpoch);
     } else {
       __atomic_store_n(&gLoadPeriodMs, loadPeriod, __ATOMIC_RELAXED);
-      __atomic_store_n(&gSensorPeriodMs, sensorPeriod(now), __ATOMIC_RELAXED);
+      __atomic_store_n(&gSensorPeriodMs, sensorPeriod(now, false), __ATOMIC_RELAXED);
       const uint32_t wait = pollPeriodMs(tier, irq::hookBase(base), gArgs.warmMs, gArgs.fastMs, gArgs.clockMs);
       pollWait(gArgs.androidArmed && wait > gArgs.tickMs ? gArgs.tickMs : wait);
     }

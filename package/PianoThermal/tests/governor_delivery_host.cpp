@@ -2,7 +2,9 @@
 #include "Envelope.h"
 #include "Governor.h"
 #include "../../PianoPower/CpuIcc.h"
+#include "../../include/PianoDarkIdle.h"
 #include <cstdio>
+#include <initializer_list>
 
 using namespace pianothermal;
 using namespace pianothermal::perf;
@@ -67,7 +69,9 @@ constexpr uint32_t kOpp[2][16] = {
     CHECK(loads[cpu].read(0, 0, 0, false) == -1);
   }
   int firstTopMs = -1, firstIdleMs = -1;
-  uint32_t period = cadence.period(0, 5, 0, 0, 0, 0, true);
+  const bool responsive = responsiveCpuLoad(Profile::performance, false);
+  const uint32_t activeMs = pianodark::cpuTickMs(5, true, !responsive);
+  uint32_t period = cadence.period(0, activeMs, 0, 0, 0, 0, responsive);
   CHECK(period == 20);
   for (uint64_t now = period; now <= 450; now += period) {
     int32_t busiest = -1;
@@ -92,7 +96,7 @@ constexpr uint32_t kOpp[2][16] = {
       if (now > 200 && !level && firstIdleMs < 0) firstIdleMs = int(now);
       if (busiest == 0) CHECK(demand == 0);
     }
-    period = cadence.period(now * ms, 5, 0, 0, 0, 0, true);
+    period = cadence.period(now * ms, activeMs, 0, 0, 0, 0, responsive);
   }
   CHECK(firstTopMs == 30);
   CHECK(firstIdleMs >= 300 && firstIdleMs <= 350);
@@ -102,12 +106,13 @@ constexpr uint32_t kOpp[2][16] = {
 [[gnu::noinline]] static void testLease()
 {
   PerfMaxLease lease;
+  constexpr ThermalInput cool{true, -100, -50, false};
   CHECK(!lease.active(0));
   CHECK(!lease.set(1, 0));
   lease.permit(PerfMaxLease::awake, true);
-  lease.permit(PerfMaxLease::lit, true);
   CHECK(!lease.set(1, 0));
-  lease.permit(PerfMaxLease::guarded, true);
+  // Display and skin policy are outside the admission path.
+  lease.updateGuard(true, false, false, cool, cool);
   CHECK(lease.set(2, 100));
   CHECK(lease.active(2099));
   CHECK(!lease.active(2100));
@@ -117,15 +122,44 @@ constexpr uint32_t kOpp[2][16] = {
   CHECK(lease.set(1, 1802100));
   CHECK(lease.active(3602099));
   CHECK(!lease.active(3602100));
-  constexpr PerfMaxLease::Condition conditions[] = {PerfMaxLease::awake, PerfMaxLease::lit, PerfMaxLease::guarded};
-  for (const auto condition : conditions) {
+  for (unsigned fault = 0; fault < 7; ++fault) {
     CHECK(lease.set(10, 3602100));
-    lease.permit(condition, false);
+    if (fault == 0) lease.permit(PerfMaxLease::awake, false);
+    auto first = cool, second = cool;
+    if (fault == 4) first.cut = true;
+    if (fault == 5) second.cut = true;
+    if (fault == 6) second.valid = false;
+    lease.updateGuard(fault != 1, fault == 2, fault == 3, first, second);
     CHECK(!lease.active(3602101) && !lease.set(1, 3602101));
-    lease.permit(condition, true);
-    CHECK(!lease.active(3602102));  // wake, unblank or the next valid sample cannot resurrect a lease
+    lease.permit(PerfMaxLease::awake, true);
+    lease.updateGuard(true, false, false, cool, cool);
+    CHECK(!lease.active(3602102));  // Wake or a valid thermal sample requires a new write.
   }
   CHECK(lease.set(1, 3602103) && lease.set(0, 3602104) && !lease.active(3602104));
+}
+
+[[gnu::noinline]] static void testDarkCadence()
+{
+  constexpr uint64_t ms = 1000000;
+  for (bool perfMax : {false, true}) {
+    const Profile profile = perfMax ? Profile::balanced : Profile::performance;
+    const bool responsive = responsiveCpuLoad(profile, perfMax);
+    CHECK(responsive);
+    ActivityCadence cadence;
+    const uint32_t tick = pianodark::cpuTickMs(5, true, !responsive);
+    CHECK(cadence.period(0, tick, 0, 0, 0, 0, responsive) == 20);
+    cadence.observe(20 * ms, 0, 1000);
+    CHECK(cadence.period(20 * ms, tick, 0, 0, 0, 0, responsive) == 5);
+    CHECK(cadence.period(220 * ms, tick, 0, 0, 0, 0, responsive) == 20);
+    for (uint32_t loadMs : {4u, 5u, 20u}) {
+      CHECK(governorSensorPeriodMs(Poll::base, loadMs, 250, 5, 100) == 100);
+      CHECK(governorSensorPeriodMs(Poll::clock, loadMs, 250, 5, 100) == 100);
+      CHECK(governorSensorPeriodMs(Poll::warm, loadMs, 250, 5, 100) == 100);
+      CHECK(governorSensorPeriodMs(Poll::fast, loadMs, 250, 5, 100) == 5);
+    }
+  }
+  const bool responsive = responsiveCpuLoad(Profile::balanced, false);
+  CHECK(!responsive && pianodark::cpuTickMs(5, true, !responsive) == 250);
 }
 
 [[gnu::noinline]] static void testCeilings(unsigned cluster)
@@ -145,8 +179,8 @@ constexpr uint32_t kOpp[2][16] = {
   CHECK(!g.thermal({true, -1, 79, false}, 95));  // just below the 95 C trip
   CHECK(g.thermal({true, 0, 80, false}, 100));
   CHECK(g.enforce(power, true) == 14);
-  CHECK(!g.thermal({true, 0, 80, false}, 104));  // one step per 5 ms
-  CHECK(g.thermal({true, 0, 80, false}, 105));
+  for (uint64_t ms = 105; ms < 150; ms += 5) CHECK(!g.thermal({true, 0, 80, false}, ms));
+  CHECK(g.thermal({true, 0, 80, false}, 150));
   CHECK(g.enforce(power, true) == 13);
   CHECK(!g.thermal({true, -40, 40, false}, 200)); // 91 C, no recovery with the ordinary 87 C release
   CHECK(!g.thermal({true, -40, 40, false}, 300));
@@ -302,6 +336,7 @@ int main()
   testBriefJunctionExcursion(false);
   testBriefJunctionExcursion(true);
   testLease();
+  testDarkCadence();
   testCeilings(0);
   testCeilings(1);
   testSkinAndBattery(0);

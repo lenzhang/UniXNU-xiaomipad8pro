@@ -92,10 +92,7 @@ inline bool coolJunctionRecovery(bool highPower, const Skin &skin, BatteryHeat b
   return highPower && skin.valid && skin.milliC < kCoolRecoverySkinMilli && battery == BatteryHeat::normal;
 }
 
-constexpr int32_t kStockJunctionDeci = 950;
-constexpr int kMinJunctionC = 85, kMaxJunctionC = 102;
-
-inline int32_t stockCappedJunction(int32_t hotDeci) { return hotDeci > kStockJunctionDeci ? kStockJunctionDeci : hotDeci; }
+constexpr int kMinJunctionC = 85, kMaxJunctionC = 105;
 
 inline int cpuHotWriteError(bool root, int hotC)
 {
@@ -103,15 +100,12 @@ inline int cpuHotWriteError(bool root, int hotC)
   return hotC < kMinJunctionC || hotC > kMaxJunctionC ? EINVAL : 0;
 }
 
-// Above the stock junction trip, both the higher trip and its recovery threshold require strong AC.
-inline ClusterTrips junctionEnvelope(ClusterTrips trips, bool highPowerEnvelope, const Skin &skin, BatteryHeat battery,
-                                     PowerState power)
+inline ClusterTrips junctionEnvelope(ClusterTrips trips, bool highPowerEnvelope, const Skin &skin, BatteryHeat battery)
 {
-  const bool elevated = trips.hotDeci > kStockJunctionDeci;
-  trips.coolRecovery = coolJunctionRecovery(highPowerEnvelope && (!elevated || power == PowerState::acStrong), skin, battery);
-  if (!trips.coolRecovery) trips.hotDeci = stockCappedJunction(trips.hotDeci);
+  trips.coolRecovery = coolJunctionRecovery(highPowerEnvelope, skin, battery);
   return trips;
 }
+
 inline const char *batteryHeatName(BatteryHeat h)
 {
   return h == BatteryHeat::critical ? "critical" : h == BatteryHeat::hot ? "hot" : h == BatteryHeat::warm ? "warm" : "normal";

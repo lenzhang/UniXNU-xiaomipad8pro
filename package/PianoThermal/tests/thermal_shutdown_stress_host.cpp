@@ -77,6 +77,7 @@ struct Reading {
   PolicyEvent protection;
   perf::Skin skin;
   Pair limits{}, caps{};
+  int32_t junctionTripDeci = 0;
   Profile profile = Profile::bySource;
   unsigned profileWrites = 0;
   bool skinBoostAllowed = false;
@@ -90,6 +91,8 @@ struct Bench {
   Policy policy;
   adc::Snapshot board;
   Governor cpu[2];
+  PerfMaxLease lease;
+  uint32_t hotC = 95;
   perf::SceneCaps skinBand[2];
   pianopolicy::Engine route;
   Profile profile = Profile::bySource;
@@ -106,6 +109,7 @@ struct Bench {
       config.riseMs = kRiseMs;
       cpu[d].init(CpuMode::govern, config, kLevels[d], std::size(kLevels[d]), d ? 13 : 15, kTopLevel);
     }
+    lease.permit(PerfMaxLease::awake, true);
     publishBoard(30000);
   }
 
@@ -164,9 +168,14 @@ struct Bench {
     const auto nextScene = perf::sceneFor(profile == Profile::performance);
     const auto table = perf::sceneTable(nextScene);
     r.skinBoostAllowed = r.skin.valid && r.skin.milliC < table.boostLimitMilli;
+    const auto trips = cpuJunctionTrips({}, hotC, true, 0);
+    r.junctionTripDeci = trips.hotDeci;
+    const bool critical = r.protection.after == State::critical;
+    const ThermalInput die[2] = {clusterThermal(monitor, 0, trips, critical), clusterThermal(monitor, 1, trips, critical)};
+    lease.updateGuard(true, critical, false, die[0], die[1]);
     for (unsigned d = 0; d < 2; ++d) {
       auto &g = cpu[d];
-      g.thermal(clusterThermal(monitor, d, {kHotDeci, kReleaseDeci}, r.protection.after == State::critical), nowMs);
+      g.thermal(die[d], nowMs);
       skinBand[d].update(d, {r.skin.valid != 0, r.skin.milliC, r.skin.used});
       const uint32_t skinCap = skinBand[d].khz(nextScene);
       r.skinBoostAllowed &= skinBand[d].allowsBoost(nextScene);
@@ -174,7 +183,8 @@ struct Bench {
       if (!r.skin.valid) g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), perf::skinFaultCap(d)));
       r.limits[d] = g.limit();
       r.caps[d] = g.khz(g.ceiling(power));
-      CHECK(g.khz(g.tick({1000, power, UINT32_MAX})) == r.caps[d]);
+      const unsigned level = lease.active(nowMs) ? g.enforce(power, true) : g.tick({1000, power, UINT32_MAX});
+      CHECK(g.khz(level) == r.caps[d]);
     }
     if (r.protection.after == State::critical && !halts) {
       CHECK(r.caps == kFloor);
@@ -203,7 +213,7 @@ struct Bench {
   }
   for (int32_t t = kHotDeci; t <= 1050; ++t) {
     const auto r = b.step(t);
-    const unsigned limit = kTopLevel - std::min(kTopLevel, unsigned(t - kHotDeci + 1));
+    const unsigned limit = kTopLevel - std::min(kTopLevel, 1 + unsigned(t - kHotDeci) * kTickMs / kMinPassiveStepMs);
     CHECK(r.limits == Pair{limit, limit} && r.caps == Pair{kLevels[0][limit], kLevels[1][limit]});
     CHECK(r.protection.after == (t == 1050 ? State::passive : State::warm) && !b.halts);
     CHECK(pollPeriodMs(pollTier(b.monitor, {kHotDeci, kReleaseDeci}, limit < kTopLevel, false, 700),
@@ -211,7 +221,8 @@ struct Bench {
   }
   for (unsigned i = 0; i < 120; ++i) {
     const auto r = b.step(1050);
-    CHECK(r.caps == kFloor && r.protection.gpuLimited() && !r.protection.criticalPending && !b.halts);
+    const unsigned limit = kTopLevel - std::min(kTopLevel, 1 + (101 + i) * kTickMs / kMinPassiveStepMs);
+    CHECK(r.limits == Pair{limit, limit} && r.protection.gpuLimited() && !r.protection.criticalPending && !b.halts);
   }
   for (int32_t t = 1049; t >= kReleaseDeci; --t) {
     const auto r = b.step(t);
@@ -227,6 +238,27 @@ struct Bench {
     CHECK(r.protection.after == (t >= 800 ? State::warm : State::normal));
   }
   CHECK(b.ticks >= 1000 && !b.halts);
+}
+
+[[gnu::noinline]] static void hot105LeaseCut()
+{
+  auto b = std::make_unique<Bench>();
+  const auto before = b->step(949);
+  CHECK(before.caps == kTop && before.junctionTripDeci == 950);
+  b->hotC = 105;
+  const auto after = b->step(1015);
+  CHECK(after.caps == kTop && after.junctionTripDeci == 1050);
+  CHECK(b->lease.set(1, b->nowMs));
+  for (unsigned tick = 0; tick < 500; ++tick) {
+    const auto r = b->step(tick < 250 ? 1015 : 988);
+    CHECK(r.caps == kTop && b->lease.active(b->nowMs));
+  }
+  const auto passive = b->step(1050);
+  CHECK(passive.limits == Pair{kTopLevel - 1, kTopLevel - 1} && b->lease.active(b->nowMs));
+  const auto cut = b->step(1150);
+  CHECK(cut.caps == kFloor && cut.protection.criticalPending && !b->lease.active(b->nowMs));
+  CHECK(!b->lease.set(1, b->nowMs));
+  CHECK(b->board.rounds == 1);
 }
 
 [[gnu::noinline]] static void shutdownAndHysteresis()
@@ -416,7 +448,7 @@ static Modes packet(unsigned id)
       for (unsigned i = 0; i < 2400; ++i) {
         const unsigned id = (i * 5 + i / 12) % 12;  // Each block visits all combinations of Energy Mode, LPM and source.
         const bool hot = i >= 1200;
-        const unsigned limit = hot ? kTopLevel - std::min(i - 1199, kTopLevel) : kTopLevel;
+        const unsigned limit = hot ? kTopLevel - std::min(1 + (i - 1200) * kTickMs / kMinPassiveStepMs, kTopLevel) : kTopLevel;
         verify(b, id, hot ? 950 : 400, limit, false);
         verify(reversed, 11 - id, hot ? 950 : 400, limit, false);
       }
@@ -603,6 +635,7 @@ static Modes packet(unsigned id)
 int main()
 {
   rampAndCooldown();
+  hot105LeaseCut();
   shutdownAndHysteresis();
   dieFaults();
   adcFaults();

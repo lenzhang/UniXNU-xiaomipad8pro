@@ -1249,15 +1249,15 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   // fixed: the fastest level <= 1958 MHz (1862.4 here), whatever the load or the power source
   g.init(CpuMode::fixed, gc, kNcc1, 16, 14, 15);
   CHECK(g.tick(tick(0)) == 4 && g.tick(tick(1000, PowerSource::external)) == 4 && g.enforce(PowerSource::battery) == 4);
-  // the thermal limit: at the trip one level down per stepMs (20 ms), under the release point up one per riseMs (1 s)
+  // The thermal limit steps once at the trip, then once per 50 ms. Recovery takes 1 s per step.
   uint64_t t = 1000;
   CHECK(g.thermal(hot(), t) && g.limit() == 14);
-  CHECK(!g.thermal(hot(), t + 5) && g.limit() == 14);           // 5 ms later: not yet (one step per 10 ms)
-  t += 20;
-  for (int i = 0; i < 9; ++i, t += 20) g.thermal(hot(), t);
+  CHECK(!g.thermal(hot(), t + 49) && g.limit() == 14);
+  t += 50;
+  for (int i = 0; i < 9; ++i, t += 50) g.thermal(hot(), t);
   CHECK(g.limit() == 5 && g.enforce(PowerSource::battery) == 4);
   g.thermal(hot(), t);
-  t += 20;
+  t += 50;
   g.thermal(hot(), t);
   CHECK(g.limit() == 3 && g.enforce(PowerSource::battery) == 3);
   CHECK(!g.thermal(between(), t += 20) && g.limit() == 3);     // in between: held
@@ -1321,12 +1321,12 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   CHECK(g.tick(tick(0)) == 2);
   for (int i = 0; i < 5; ++i) g.tick(tick(0));
   CHECK(g.level() == 2);
-  // thermal on top of the governor: at the trip the limit steps down every 20 ms even under full load; cut at once; up 1 s a level
+  // The thermal limit steps down every 50 ms under full load. Cut at once and recover one level per second.
   g.init(CpuMode::govern, gv, kNcc1, 16, 14, 0);
   for (int i = 0; i < 5; ++i) g.tick(tick(1000, PowerSource::external));
   CHECK(g.level() == 14);
   uint64_t t = 50000;
-  for (int i = 0; i < 10; ++i, t += 20) g.thermal(hot(), t);
+  for (int i = 0; i < 10; ++i, t += 50) g.thermal(hot(), t);
   CHECK(g.limit() == 5 && g.enforce(PowerSource::external) == 5 && g.tick(tick(1000, PowerSource::external)) == 5);
   CHECK(g.thermal(cut(), t) && g.enforce(PowerSource::external) == 0);
   g.thermal(cool(), t += 20);
@@ -1505,7 +1505,7 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   uint64_t t = 1000;
   g.thermal(hot(), t);
   CHECK(g.limit() == 14 && g.boostLevel(0) == 14);
-  for (int i = 0; i < 4; ++i) g.thermal(hot(), t += 20);
+  for (int i = 0; i < 4; ++i) g.thermal(hot(), t += 50);
   CHECK(g.limit() == 10 && g.boostLevel(0) == 10 && g.boostLevel(capKhz(2100)) == 5);   // the thermal limit wins
   g.thermal(cut(), t += 1);
   CHECK(g.boostLevel(0) == 0);
@@ -1547,7 +1547,7 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   CHECK(cg.boostLevel(0) == cg.boostLevel(0, 15) && cg.boostLevel(0, 10) == 10);   // no cap given: the same; else the cap's level
   CHECK(cg.boostLevel(capKhz(3000), 20) == 9 && cg.boostLevel(capKhz(3000), 5) == 5);   // the tighter of -cap and the cap
   cg.thermal(hot(), 1000);
-  for (int i = 0; i < 9; ++i) cg.thermal(hot(), 1020 + i * 20);
+  for (int i = 0; i < 9; ++i) cg.thermal(hot(), 1050 + i * 50);
   CHECK(cg.limit() == 5 && cg.boostLevel(0, 10) == 5);       // the thermal limit below the cap still wins
   uint64_t ct = 100000;
   cg.thermal(cool(), ct);
@@ -1767,7 +1767,7 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   CHECK(sensorHot(kMap[1].sensors[1], own) == 900 && sensorRelease(kMap[1].sensors[1], own) == 870);
   own.releaseDeci = 950;                                              // a release point at or above the trip: the zone's hysteresis
   CHECK(sensorRelease(kMap[1].sensors[1], own) == 850);
-  // the governor on the ceiling: a cluster at its top level with a sensor at 91 C steps down one level per 10 ms
+  // A cluster at the ceiling with a sensor at 91 C steps down every 50 ms despite 10 ms TSENS polls.
   GovernorConfig gv;
   gv.externalKhz = capKhz(3532);
   gv.stepMs = 10;
@@ -1778,7 +1778,7 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   model.status[1][2] = statusWord(910, true);
   m.poll(model.io());
   uint64_t t = 10000;
-  for (int i = 0; i < 5; ++i, t += 10) g.thermal(clusterThermal(m, 1, ceiling, false), t);
+  for (int i = 0; i <= 20; ++i, t += 10) g.thermal(clusterThermal(m, 1, ceiling, false), t);
   CHECK(g.limit() == 10 && g.enforce(PowerSource::external) == 10);
   // with the stock trips the same reading changes nothing (the old behaviour)
   auto oldStorage = std::make_unique<Governor>();
@@ -2151,7 +2151,7 @@ static void printMap()
   g.setRuntimeCaps(false, 0, capKhz(4089));
   g.thermal(hot, 1000);
   CHECK(g.limit() == 14 && g.khz(g.ceiling(PowerSource::external)) == 4089600);   // limit 14 = 4204.8 >= sustained: no change yet
-  for (uint64_t ms = 1010; ms < 1100; ms += 10) g.thermal(hot, ms);
+  for (uint64_t ms = 1010; ms <= 1100; ms += 10) g.thermal(hot, ms);
   CHECK(g.khz(g.ceiling(PowerSource::external)) < 4089600);
   // mode 2: over sustained only while asked, still under the power cap and the thermal limit
   GovernorConfig g2c = gc;
@@ -2213,6 +2213,10 @@ static void printMap()
   using namespace pianothermal::perf;
   CHECK(isAppLaunchPath("/System/Applications/Calculator.app/Contents/MacOS/Calculator"));
   CHECK(isAppLaunchPath("/Applications/Safari.app/Contents/MacOS/Safari"));
+  CHECK(isAppLaunchPath("/Applications/Bench.app/Contents/Resources/bin/compute"));
+  CHECK(isAppLaunchPath("/Applications/Bench.app/Contents/Resources/compute", false));
+  CHECK(!isAppLaunchPath("/Applications/Bench.app/Contents/Resources/XPCServices/X.xpc/compute"));
+  CHECK(!isAppLaunchPath("/Applications/Bench.app/Contents/Resources/X.framework/compute"));
   CHECK(!isAppLaunchPath("/usr/bin/open"));
   CHECK(!isAppLaunchPath("/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent"));
   CHECK(!isAppLaunchPath("/Applications/X.app/Contents/XPCServices/Y.xpc/Contents/MacOS/Y"));
@@ -2283,7 +2287,7 @@ static void printMap()
   ThermalInput hot{true, 1, 1, false};
   g.setBoostFloor(4089000);
   g.setRuntimeCaps(false, 0, capKhz(4089));
-  for (uint64_t ms = 0; ms < 60; ms += 10) g.thermal(hot, 1 + ms);
+  for (uint64_t ms = 0; ms <= 100; ms += 10) g.thermal(hot, ms);
   CHECK(g.khz(g.enforce(PowerSource::external)) == g.khz(g.limit()) && g.limit() < 13);   // the thermal limit caps the pin
   auto legacyStorage = std::make_unique<Governor>();
   auto &legacy = *legacyStorage;
@@ -2354,13 +2358,13 @@ static void printMap()
   auto &r = *rStorage;
   r.init(CpuMode::govern, gc, ncc1, 16, 13, 15);
   ThermalInput hot{true, 1, 1, false}, cool{true, -100, -10, false};
-  for (uint64_t ms = 10; ms <= 50; ms += 10) r.thermal(hot, ms);
+  for (uint64_t ms = 10; ms <= 210; ms += 10) r.thermal(hot, ms);
   const unsigned low = r.limit();
   CHECK(low == 10);
   r.setRiseMs(100);
-  r.thermal(cool, 100);
-  CHECK(!r.thermal(cool, 150) && r.thermal(cool, 200) && r.limit() == low + 1);
-  CHECK(r.thermal(cool, 300) && r.limit() == low + 2);
+  r.thermal(cool, 250);
+  CHECK(!r.thermal(cool, 300) && r.thermal(cool, 350) && r.limit() == low + 1);
+  CHECK(r.thermal(cool, 450) && r.limit() == low + 2);
   // the sweep pin: floor = ceiling = the level (over sustained when asked), the thermal limit on top, the power cap on top
   auto pStorage = std::make_unique<Governor>();
   auto &p = *pStorage;
@@ -2371,7 +2375,7 @@ static void printMap()
   p.setBoostFloor(2438400);
   p.setRuntimeCaps(false, 0, 2438400, false);
   CHECK(p.khz(p.enforce(PowerSource::external)) == 2438400 && p.khz(p.tick({1000, PowerSource::external})) == 2438400);
-  for (uint64_t ms = 10; ms <= 100; ms += 10) p.thermal(hot, ms);
+  for (uint64_t ms = 10; ms <= 460; ms += 10) p.thermal(hot, ms);
   CHECK(p.khz(p.enforce(PowerSource::external)) == p.khz(p.limit()) && p.khz(p.limit()) < 2438400);   // 95 C still wins over the pin
   GovernorConfig saver = gc;
   saver.batteryKhz = capKhz(1958);
@@ -2403,8 +2407,8 @@ enum class Heat { none, oneStep, severalSteps, sustained, cut };
   const int64_t t = int64_t(ms) - int64_t(kT0);
   switch (h) {
     case Heat::oneStep: return t >= 400 && t < 405 ? hot : t >= 405 && t < 900 ? between : cool;            // 4320 -> 4204.8
-    case Heat::severalSteps: return t >= 400 && t < 425 ? hot : t >= 425 && t < 700 ? between : cool;       // -> 3283.2, released
-    case Heat::sustained: return t >= 400 && t < 700 ? hot : t >= 700 && t < 1600 ? between : cool;         // -> the slowest, held
+    case Heat::severalSteps: return t >= 250 && t < 475 ? hot : t >= 475 && t < 700 ? between : cool;       // -> 3283.2, released
+    case Heat::sustained: return t >= 400 && t < 1200 ? hot : t >= 1200 && t < 1600 ? between : cool;        // -> the slowest, held
     case Heat::cut: return t >= 500 && t < 1600 ? ThermalInput{true, -100, -20, true} : cool;               // the critical cut
     default: return cool;
   }
@@ -2586,7 +2590,8 @@ inline bool sameTrace(const Run &a, const Run &b)
   CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 55));
   CHECK(g.khz(g.enforce(external)) == 4204800);
   CHECK(g.khz(g.tick({1000, external})) == 4204800);
-  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 60));
+  CHECK(!g.thermal(clusterThermal(monitor, 1, trips, false), 104));
+  CHECK(g.thermal(clusterThermal(monitor, 1, trips, false), 105));
   CHECK(g.khz(g.tick({1000, external})) == 4089600);
   model.status[1][1] = statusWord(870, true);
   monitor.poll(model.io());
@@ -2694,8 +2699,8 @@ inline bool sameTrace(const Run &a, const Run &b)
     const auto &b = *bStorage;
     CHECK(a.limitAt(kT0 + 500) == 3283200 && a.at(kT0 + 500) == 3283200);
     CHECK(a.at(kT0 + 1050) == 4089600 && a.at(kT0 + 1490) == 4089600 && a.windowMsAt[0] == 0 && !a.aboveLimit);
-    CHECK(a.pinLimitedMs >= 550 && a.pinLimitedMs <= 620 && a.cancels == 0);
-    CHECK(b.at(kT0 + 500) == 1401600 && b.cancels == 1 && b.windowMsAt[0] >= 700 && b.pinLimitedMs == 0);
+    CHECK(a.pinLimitedMs == 650 && a.cancels == 0);
+    CHECK(b.at(kT0 + 500) == 1401600 && b.cancels == 1 && b.windowMsAt[0] >= 900 && b.pinLimitedMs == 0);
     // the .appex launch (a System Settings pane) the same; appex off or an XPC service: no launch, the skin step
     auto xStorage = std::make_unique<Opt>(on);
     auto &x = *xStorage;
@@ -2718,7 +2723,7 @@ inline bool sameTrace(const Run &a, const Run &b)
     on.heat = Heat::sustained;
     const auto aStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(on)));
     const auto &a = *aStorage;
-    CHECK(a.limitAt(kT0 + 600) == 1017600 && a.at(kT0 + 600) == 1017600 && a.at(kT0 + 1400) == 1017600 && !a.aboveLimit);
+    CHECK(a.limitAt(kT0 + 1100) == 1017600 && a.at(kT0 + 1100) == 1017600 && a.at(kT0 + 1400) == 1017600 && !a.aboveLimit);
     on.heat = Heat::cut;
     const auto cStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(on)));
     const auto &c = *cStorage;
@@ -3227,7 +3232,7 @@ static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms
     auto hStorage = std::make_unique<Opt>(l);
     auto &h = *hStorage;
     h.heat = Heat::sustained;   // the thermal limit under the cap wins
-    CHECK(runAt(h, kT0 + 600) == 1017600 && !run(h).aboveLimit);
+    CHECK(runAt(h, kT0 + 1100) == 1017600 && !run(h).aboveLimit);
   }
   // the floor yields to the thermal limit, the skin step (nolimits 51 C) and the battery limit
   {
@@ -3236,13 +3241,13 @@ static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms
     t.heat = Heat::sustained;
     const auto rStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(t)));
     const auto &r = *rStorage;
-    CHECK(r.at(kT0 + 600) == 1017600 && r.limitAt(kT0 + 600) == 1017600 && !r.aboveLimit);
+    CHECK(r.at(kT0 + 1100) == 1017600 && r.limitAt(kT0 + 1100) == 1017600 && !r.aboveLimit);
     t.heat = Heat::severalSteps;
     CHECK(runAt(t, kT0 + 500) == 1958400);   // a limit above the floor: the floor holds
     t = hp;
     t.external = false;   // battery-high under the thermal limit too
     t.heat = Heat::sustained;
-    CHECK(runAt(t, kT0 + 600) == 1017600);
+    CHECK(runAt(t, kT0 + 1100) == 1017600);
     auto sStorage = std::make_unique<Opt>(hp);
     auto &s = *sStorage;
     s.skinMilli = 51500;

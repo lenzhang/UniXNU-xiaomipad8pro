@@ -14,10 +14,10 @@
 //   ceiling min(sustained (Linux: boost off), piano-cpufreq-cap0/1 when given, the power cap: Ubuntu's Power Saver caps on battery
 //           or when the power source is unknown (piano-cpufreq-bat0/1), its Balanced caps on external power (-ac0/1: 3532.8 /
 //           4089.6 MHz), the thermal limit); floor piano-cpufreq-min0/1. A ceiling that drops applies at once.
-// thermal limit (both modes; thermal() is called on every sensor poll, 10 ms apart while a sensor is near its trip): Linux's
+// thermal limit (both modes; thermal() is called on every sensor poll): Linux's
 //   step_wise (Cluster.h), since 2026-11-12 on a hard ceiling under the stock trips: any of the cluster's cpu-* sensors at or over
 //   piano-cpufreq-hot (default 95 C; never above the zone's stock passive trip, 105 C or 118 C; 0 = the stock trips)
-//   -> one level down per stepMs (10 ms, Linux's passive polling); all under the release point (piano-cpufreq-release, default
+//   -> one level down immediately, then at least 50 ms between steps; all under the release point (piano-cpufreq-release, default
 //   5 C under the ceiling) -> one level up per riseMs (1 s); in between
 //   held; at the critical threshold (125 C - piano-thermal-margin), without a reading, or in PianoThermal's critical state ->
 //   the slowest level at once. The ceiling holds at every piano-thermal level (piano-cpufreq implies the level 1 readout).
@@ -135,8 +135,10 @@ class SleepPlan {
   uint32_t wakes_ = 0;
 };
 
-// HID/app events can interrupt the worker's wait. High Power also checks for
-// unsignalled bursts every 20 ms at rest while lit, with the default active tick.
+inline bool responsiveCpuLoad(Profile profile, bool perfMax) { return profile == Profile::performance || perfMax; }
+
+// HID/app events can interrupt the worker's wait. High Power and PerfMax also check for unsignalled
+// bursts every 20 ms at rest with the default active tick, including while the display is dark.
 class ActivityCadence {
  public:
   static constexpr uint32_t kIdleMs = 100, kHighPowerIdleMs = 20;
@@ -149,9 +151,9 @@ class ActivityCadence {
   }
   void reset() { lastBusyNs_ = 0; }
   uint32_t period(uint64_t now, uint32_t activeMs, uint64_t inputNs, uint32_t inputMs,
-                  uint64_t launchNs, uint32_t launchMs, bool highPower = false) const
+                  uint64_t launchNs, uint32_t launchMs, bool responsive = false) const
   {
-    const uint32_t idleMs = highPower ? kHighPowerIdleMs : kIdleMs;
+    const uint32_t idleMs = responsive ? kHighPowerIdleMs : kIdleMs;
     if (activeMs >= idleMs || recent(now, lastBusyNs_, kLoadHoldNs) ||
         recent(now, inputNs, uint64_t(inputMs) * 1000000ull) || recent(now, launchNs, uint64_t(launchMs) * 1000000ull))
       return activeMs;
@@ -180,8 +182,11 @@ struct GovernorConfig {
   uint32_t hispeedKhz = 0;      // 0: no hispeed jump
   uint32_t targetPermille = 800, hispeedPermille = 900;
   uint32_t downTicks = 3;
-  uint32_t stepMs = 10, riseMs = 1000;   // PianoThermal.cpp sets stepMs to piano-thermal-fast-ms
+  uint32_t stepMs = 10, riseMs = 1000;   // stepMs comes from the fast TSENS poll interval
 };
+
+constexpr uint32_t kMinPassiveStepMs = 50;
+inline uint32_t passiveStepMs(uint32_t pollMs) { return pollMs < kMinPassiveStepMs ? kMinPassiveStepMs : pollMs; }
 
 struct TickInput {
   uint32_t busyPermille;   // governor only
@@ -245,7 +250,7 @@ class ScmiRetry {
 // with suspend or sensor invalidation cannot install a lease past that transition.
 class PerfMaxLease {
  public:
-  enum Condition : uint64_t { awake = 1, lit = 2, guarded = 4 };
+  enum Condition : uint64_t { awake = 1, guarded = 2 };
   static constexpr unsigned kMaxSeconds = 1800;
 
   void permit(Condition condition, bool allowed)
@@ -257,6 +262,11 @@ class PerfMaxLease {
     }
   }
 
+  void updateGuard(bool settable, bool critical, bool batteryCritical, const ThermalInput &first, const ThermalInput &second)
+  {
+    permit(guarded, settable && !critical && !batteryCritical && first.valid && second.valid && !first.cut && !second.cut);
+  }
+
   bool set(unsigned seconds, uint64_t nowMs)
   {
     uint64_t old = load();
@@ -264,14 +274,14 @@ class PerfMaxLease {
       if (seconds && (old & kReady) != kReady) return false;
       const unsigned duration = seconds == 1 || seconds > kMaxSeconds ? kMaxSeconds : seconds;
       const uint64_t deadline = duration ? nowMs + uint64_t(duration) * 1000 : 0;
-      if (replace(old, (deadline << 3) | (old & kReady))) return true;
+      if (replace(old, (deadline << 2) | (old & kReady))) return true;
     }
   }
 
   bool active(uint64_t nowMs)
   {
     uint64_t old = load();
-    while (const uint64_t deadline = old >> 3) {
+    while (const uint64_t deadline = old >> 2) {
       if (nowMs < deadline) return true;
       if (replace(old, old & kReady)) break;
     }
@@ -279,7 +289,7 @@ class PerfMaxLease {
   }
 
  private:
-  static constexpr uint64_t kReady = awake | lit | guarded;
+  static constexpr uint64_t kReady = awake | guarded;
   uint64_t state_ = 0;
   uint64_t load() const { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE); }
   bool replace(uint64_t &old, uint64_t next)
@@ -377,7 +387,7 @@ class Governor {
     level_ = uint8_t(boot < count_ ? boot : 0);
     limit_ = uint8_t(count_ - 1);
     clearDown();
-    downAtMs_ = 0;
+    steppedDown_ = false;
     bridgeReleaseBand_ = false;
     resetCooling();
   }
@@ -393,8 +403,9 @@ class Governor {
       limit_ = 0;
       resetCooling();
     } else if (in.hotExcessDeci >= 0) {
-      if (limit_ > 0 && (!downAtMs_ || nowMs < downAtMs_ || nowMs - downAtMs_ >= config_.stepMs)) {
+      if (limit_ > 0 && (!steppedDown_ || nowMs < downAtMs_ || nowMs - downAtMs_ >= passiveStepMs(config_.stepMs))) {
         --limit_;
+        steppedDown_ = true;
         downAtMs_ = nowMs;
       }
       resetCooling();
@@ -596,7 +607,7 @@ class Governor {
   uint64_t lowTimeNs_ = 0;
   void clearDown() { lowTicks_ = pending_ = 0; lowTimeNs_ = 0; }
   uint64_t downAtMs_ = 0, coolSinceMs_ = 0, coolLastMs_ = 0;
-  bool cooling_ = false, coolPaused_ = false, bridgeReleaseBand_ = false;
+  bool steppedDown_ = false, cooling_ = false, coolPaused_ = false, bridgeReleaseBand_ = false;
 };
 
 // The boot boost (piano-cpufreq-boost=S) of one domain at a poll at uptime nowMs: boost (send boostLevel) until endMs, then end
