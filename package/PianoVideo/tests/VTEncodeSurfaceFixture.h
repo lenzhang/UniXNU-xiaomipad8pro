@@ -58,6 +58,26 @@ struct EncoderSurfaceFixture {
       planes[1] = {Page + direct->uvOffset, direct->stride};
     }
     bytes.resize(direct ? Page + direct->rawBytes : finalRowOnly ? activeEnd() : roundUp(activeEnd() + 1, Page), 0xca);
+    fill();
+  }
+
+  // The vtenc-probe's own record (06-vtenc-probe-12configs.log: "p0 1920x1080 1B r1920/128 @512 .. p1 960x540 2B
+  // r1920/128 @2074112"): every plane packed behind the last with no padding and a row its own width, the picture `first`
+  // bytes into its allocation, the allocation the picture's length rounded to a page. Not a layout the direct rung
+  // takes (the first plane is not on a 4 KiB boundary); one the staged copy reads.
+  static EncoderSurfaceFixture probe(uint32_t w, uint32_t h, uint32_t f, size_t first = 512) {
+    EncoderSurfaceFixture s(w, h, f, 128);
+    size_t offset = first;
+    for (unsigned p = 0; p < s.planeCount; ++p) {
+      s.planes[p] = {offset, s.rowBytes(p)};
+      offset = s.end(p);
+    }
+    s.bytes.assign(roundUp(offset, Page), 0xca);
+    s.fill();
+    return s;
+  }
+
+  void fill() {
     for (unsigned p = 0; p < planeCount; ++p)
       for (size_t row = 0; row < rows(p); ++row) {
         auto *dst = bytes.data() + planes[p].offset + row * planes[p].stride;

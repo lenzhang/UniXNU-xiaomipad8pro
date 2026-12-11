@@ -322,23 +322,27 @@ struct EncoderSession {
 
   // piano-video-vt-borrow=3, the decoder's copyFrameKernel: the surface object itself stands in for every refused
   // lookup. The retained object and prepared descriptor provide the backing lifetime on this rung.
-  __attribute__((noinline)) bool readKernelSource(uint32_t id) {
+  // Refused: no object of that id is in the table, or its bytes were not mapped and staged. Rejected: the object is
+  // there, and its record is not an encoder source.
+  __attribute__((noinline)) Read readKernelSource(uint32_t id) {
     vtcontract::Surface view;
     OSObject *surface = kernelSurfaceFor(id, view);
-    if (!surface) return false;
-    bool ready = false;
+    if (!surface) return Read::Refused;
+    Read read = Read::Refused;
     if (vtcontract::encoderSurface(view, id, geometry.width, geometry.height, settings.tenBit)) {
       const uint8_t *b = reinterpret_cast<const uint8_t *>(surface);
       IOMemoryDescriptor *mem = *reinterpret_cast<IOMemoryDescriptor *const *>(b + 0x30);
       const uint64_t offset = *reinterpret_cast<const uint64_t *>(b + 0x88);
-      ready = readMappedSource(view, mem, offset);
-      if (input.pin) {
-        input.pin->surface = surface;
-        return true;
+      if (readMappedSource(view, mem, offset)) {
+        if (input.pin) {
+          input.pin->surface = surface;
+          return Read::Ready;
+        }
+        read = Read::Ready;
       }
-    }
+    } else read = Read::Rejected;
     surface->release();
-    return ready;
+    return read;
   }
 
   // Caller holds no lock. Each unsuccessful rung unwinds before the next one is tried.
@@ -356,10 +360,11 @@ struct EncoderSession {
     // The walk's retained clients; owners[kept] is the reference the session keeps for its next frames.
     IOUserClient *owners[8] = {};
     unsigned count = 0, kept = 8;
-    if (own == kIOReturnNotPermitted && pianoVtBorrow()) {
-      // 27.3 find_surface admits the owner task, a client that already knows the surface, or a global surface.
-      // The application's own pixel buffer, imported by the encoder service, is none of them for a client opened
-      // here. Read it through one of the service's own clients, else (borrow 3) through the surface object.
+    if (surfaceLookupMiss(own) && pianoVtBorrow()) {
+      // 27.3 find_surface admits the owner task, a client that already knows the surface, or a global surface. The
+      // application's own pixel buffer, imported by the encoder service, is none of them for a client opened here, and
+      // the lookup answers kIOReturnBadArgument (surfaceLookupMiss). Read it through one of the service's own clients,
+      // else (borrow 3) through the surface object.
       if (borrowed && lookupSource(borrowed, id, bytes)) OSSafeReleaseNULL(borrowed);   // gone with its owner, or it no longer knows this surface
       if (borrowed) through = borrowed;
       else if (client->pid > 0) count = ownerSurfaceClients(surfaces, client->pid, owners, 8);
@@ -368,9 +373,13 @@ struct EncoderSession {
     }
     Read read = Read::Refused;
     if (through) read = readLockedSource(through, id, bytes);
-    // No client read it, and ours was refused rather than failed: the surface object (borrow 3).
-    const bool kernel = read == Read::Refused && own == kIOReturnNotPermitted && pianoVtBorrowMode() >= 3 && readKernelSource(id);
+    // No client read it, and ours was refused rather than failed: the surface object (borrow 3). Its verdict is the
+    // frame's whenever no client gave one: a record the object's rung refused (8) is not a lookup nobody answered (4).
+    Read object = Read::Refused;
+    if (read == Read::Refused && surfaceLookupMiss(own) && pianoVtBorrowMode() >= 3) object = readKernelSource(id);
+    const bool kernel = object == Read::Ready;
     const bool ready = read == Read::Ready || kernel;
+    const Read verdict = read == Read::Refused ? object : read;
     for (unsigned i = 0; i < count; ++i) if (i != kept) owners[i]->release();
     if (read == Read::Unclean) {
       // A lock or a lease its client would not take back. Ours is kept out of circulation with it; the service's
@@ -379,7 +388,7 @@ struct EncoderSession {
       else OSSafeReleaseNULL(borrowed);
     }
     const uint8_t bit = ready ? (kernel ? 2 : through == surfaces ? 0 : 1)
-                      : read == Read::Rejected ? 8 : read == Read::Unclean ? 16 : 4;
+                      : verdict == Read::Rejected ? 8 : verdict == Read::Unclean ? 16 : 4;
     if (bit && !(borrowNote & bit)) {
       borrowNote |= bit;
       const char *outcome = bit == 1 ? "refused by the service client, read through a client of its own task"

@@ -50,6 +50,16 @@ constexpr uint64_t PoolOffset = 16u << 20;        // a pool-backed allocation: t
 Bytes bgraSource(BgraOffset + BgraPitch * (geometry.height - 1) + geometry.width * 4, 0xca);
 Bytes fullRangeSource(source.size(), 0xca);
 std::atomic<bool> foreign{false}, shortLayout{false}, changedLayout{false};
+// What selector 4 (IOSurfaceRootUserClient::lookup_surface) answers a surface the client did not admit. 27.3 answers
+// every miss with kIOReturnBadArgument: find_surface has no rule for the surface (0xefc444) or the client already knows
+// it (0xefc3fc), and both tails add 5 to 0xe00002bd at 0xefc4ec. That is what pad2 printed on every frame of s36p21
+// ("lookup e00002c2"). kIOReturnNotPermitted (0xe00002e2) is never 27.3's answer; compatMiss keeps it modelled, the
+// code the borrow ladder was first written for.
+std::atomic<bool> compatMiss{false};
+IOReturn lookupMiss() { return compatMiss ? kIOReturnNotPermitted : kIOReturnBadArgument; }
+// When nonzero, our own client's selector 4 fails outright with it: a lookup that did not come back as a miss, so no
+// rung of the ladder may take it.
+std::atomic<int> ownError{0};
 std::atomic<bool> bgraPlaneRecord{false}, changedFormat{false}, changedPlaneCount{false};
 std::atomic<uint32_t> sourceFormat{cc("420v")};
 std::atomic<unsigned> maps{0}, locks{0}, unlocks{0}, leases{0}, releases{0}, surfaceCloses{0}, stranded{0};   // stranded: leases a
@@ -136,7 +146,9 @@ public:
 
     assert(a->scalarInputCount == 1);
     if (selector == 4) {
-      if (foreign || a->scalarInput[0] != SurfaceID) return kIOReturnNotPermitted;
+      // Another task owns the surface, this client was not told of it and it is not global: a miss.
+      if (ownError) return ownError;
+      if (foreign || a->scalarInput[0] != SurfaceID) return lookupMiss();
       assert(!held && !sourceLocked);
       held = true;
       invalidated = false;
@@ -202,7 +214,11 @@ public:
   std::string creator = "pid 23, VTEncoderXPCService";
   std::atomic<bool> *destroyed = nullptr;
   bool admit = true, refuseLock = false, failInvalidate = false;
-  unsigned lookups = 0, locks = 0, unlocks = 0, invalidates = 0, releases = 0, closes = 0;
+  // 27.3: a client that already holds the surface is not looked up through selector 4 again (lookup_surface's
+  // known-surface tail, 0xefc3fc). The service's client imported the application's buffer, so on 26C5035r it answers
+  // the same kIOReturnBadArgument as ours, and holds nothing.
+  bool knownRefused = false;
+  unsigned lookups = 0, locks = 0, unlocks = 0, invalidates = 0, releases = 0, closes = 0, knownMisses = 0;
   ~ServiceClient() override { if (destroyed) *destroyed = true; }
   OSObject *copyProperty(const char *key) override {
     return !strcmp(key, "IOUserClientCreator") ? new OSString(creator.c_str()) : nullptr;
@@ -228,7 +244,10 @@ public:
     }
     assert(a->scalarInputCount == 1 && a->scalarInput[0] == SurfaceID);
     if (selector == 4) {
-      if (!admit) return kIOReturnNotPermitted;
+      if (!admit || knownRefused) {
+        if (knownRefused) ++knownMisses;
+        return lookupMiss();
+      }
       assert(!held && !sourceLocked);   // a client that still owes a lease is never asked again
       held = true;
       invalidated = false;
@@ -272,10 +291,15 @@ struct ForeignClient : IOUserClient {
 // 27.3 refuses kIOMapReadOnly on a pool-backed surface descriptor (s36p20: the staged read asked for one, and
 // every frame was refused), so the model answers the same and counts the ask in `refusals`.
 struct SurfaceDescriptor : IOMemoryDescriptor {
-  unsigned mappings = 0, refusals = 0;
+  unsigned mappings = 0, refusals = 0, denials = 0;
+  bool deny = false;   // the kernel refuses to map this descriptor at all, flags or no flags
   SurfaceDescriptor(uintptr_t address, uint64_t bytes) { base = address; length = bytes; }
   IOMemoryMap *createMappingInTask(task_t task, uint64_t at, int options, uint64_t offset, uint64_t bytes) override {
     assert(task == kernel_task && prepared && !at && bytes && offset <= length && bytes <= length - offset);
+    if (deny) {
+      ++denials;
+      return nullptr;
+    }
     if (options != kIOMapAnywhere) {
       ++refusals;
       return nullptr;
@@ -397,7 +421,7 @@ struct NativeScript {
   uint32_t encoderCodec = 0;
   enc::Settings preparedSettings;
   enc::Geometry preparedGeometry;
-  bool wideHevc = false;
+  bool wideHevc = false, wideAvc = false;   // piano_video_native_wide_hevc / _avc: a size past 1920x1080 is admitted
   unsigned outputCount = 0;
   bool paused = false;
   struct Submission { uint64_t timestamp; bool forceKeyFrame; };
@@ -414,33 +438,41 @@ struct NativeScript {
 Bytes accessUnit(bool first)
 {
   Bytes output;
-  auto nal = [&](auto &bytes) {
+  auto nal = [&](const uint8_t *bytes, size_t count) {
     output.insert(output.end(), {0, 0, 0, 1});
-    output.insert(output.end(), std::begin(bytes), std::end(bytes));
+    output.insert(output.end(), bytes, bytes + count);
   };
+  // The session's picture names its own parameter sets: 720p and 4K carry the same High/5.0 with their size. A slice
+  // header names its picture's sets and frame, never the picture's size, so the slices stay the 1080p fixture's.
+  const auto &sets = iris.preparedGeometry.width == 3840 ? encfixture::sets4k
+                     : iris.preparedGeometry.width == 1280 ? encfixture::sets720 : encfixture::sets1080p;
+  const bool fullRange = iris.preparedSettings.fullRange;
   if (first) {
-    if (iris.preparedSettings.fullRange) nal(encfixture::fullRangeSps);
-    else nal(encfixture::sps);
-    nal(encfixture::pps);
-    nal(encfixture::idr0);
+    nal(fullRange ? sets.fullRangeSps : sets.sps, fullRange ? sets.fullRangeBytes : sets.bytes);
+    nal(encfixture::pps, sizeof encfixture::pps);
+    nal(encfixture::idr0, sizeof encfixture::idr0);
     // Large synthetic NAL for fragmentation. This tests the wire and slice
     // header, without claiming the padded entropy decodes.
     output.resize(350000, 0x55);
-  } else nal(encfixture::p0);
+  } else nal(encfixture::p0, sizeof encfixture::p0);
   return output;
 }
 
 const hevcfixture::Fixture hevcMain(8, false, 1920, 1088, 150, 8, 0);
+const hevcfixture::Fixture hevcHd(8, false, 1280, 736, 150, 16, 0);   // 720p: coded 736 (a 32-row LCU), 16 luma rows cropped
 const hevcfixture::Vui hevcFullRangeVui{.fullRange = true};
 const hevcfixture::Fixture hevcFullRange(8, false, 1920, 1088, 150, 8, 0, &hevcFullRangeVui);
+const hevcfixture::Fixture hevcHdFullRange(8, false, 1280, 736, 150, 16, 0, &hevcFullRangeVui);
 Bytes hevcAccessUnit(bool first)
 {
   static const hevcfixture::Fixture main10(10, false, 1920, 1088, 150, 8, 0);
   static const hevcfixture::Fixture uhd(8, false, 3840, 2176, 150, 16, 0);
   static const hevcfixture::Fixture uhdFullRange(8, false, 3840, 2176, 150, 16, 0, &hevcFullRangeVui);
   const bool fullRange = iris.preparedSettings.fullRange;
+  const hevcfixture::Fixture *narrow = iris.preparedGeometry.width == 1280 ? (fullRange ? &hevcHdFullRange : &hevcHd)
+                                                                          : (fullRange ? &hevcFullRange : &hevcMain);
   const auto &fixture = iris.outputMain10 ? main10 : iris.preparedGeometry.width == 3840 ? (fullRange ? uhdFullRange : uhd)
-                                                                                      : (fullRange ? hevcFullRange : hevcMain);
+                                                                                      : *narrow;
   Bytes output;
   const auto append = [&](const Bytes &nal) {
     output.insert(output.end(), {0, 0, 1});
@@ -459,7 +491,7 @@ Bytes hevcAccessUnit(bool first)
 extern "C" {
 bool piano_video_native_ready(){return true;}
 bool piano_video_native_wide_hevc(){return iris.wideHevc;}
-bool piano_video_native_wide_avc(){return false;}
+bool piano_video_native_wide_avc(){return iris.wideAvc;}
 int piano_video_native_open(uint32_t *sid){
   std::lock_guard guard(iris.lock);
   unsigned phase = 0;
@@ -513,8 +545,10 @@ int piano_video_native_encoder_reserve(uint32_t codec, uint32_t *sid) {
 int piano_video_native_encoder_prepare(uint32_t sid,const enc::Settings *settings,uint32_t width,uint32_t height) {
   std::lock_guard guard(iris.lock);
   assert(settings->codec == iris.encoderCodec);
-  assert((width == geometry.width && height == geometry.height) ||
-         (iris.wideHevc && settings->codec == enc::CodecEncodeHevc && width == 3840 && height == 2160));
+  // 1280x720 is narrow for both codecs; 3840x2160 only with the codec's wide flag (piano_video_native_wide_*).
+  assert((width == geometry.width && height == geometry.height) || (width == 1280 && height == 720) ||
+         (((settings->codec == enc::CodecEncodeHevc && iris.wideHevc) ||
+           (settings->codec == enc::CodecEncodeAvc && iris.wideAvc)) && width == 3840 && height == 2160));
   if (!enc::admitted(*settings)) return kErrArgument;
   const int slot = iris.slots.find(sid, stream::Kind::Encode);
   assert(slot >= 0 && iris.slots.lease[slot].start(sid) && iris.inputs.empty() && !iris.paused);
@@ -2080,10 +2114,18 @@ void abortAndQuarantine()
 // every EncodeFrame of every format answered -12902 before the hardware saw a frame. The decoder's borrow ladder
 // reads it instead: through one of the service's own clients (piano-video-vt-borrow >= 1), else through the surface
 // object itself (3, `kernelRung`). A refusal is -12902 with nothing mapped, nothing staged and nothing held.
-void borrowedSourceInput(bool kernelRung) {
+// `compat`: our client answers kIOReturnNotPermitted (0xe00002e2), the code the ladder was first written for, where
+// 27.3 answers kIOReturnBadArgument. Both are misses (surfaceLookupMiss): the ladder must come out the same.
+struct BorrowTally {
+  unsigned clients = 0, objects = 0, refused = 0;
+  bool operator==(const BorrowTally &) const = default;
+};
+BorrowTally borrowedSourceInput(bool kernelRung, bool compat) {
+  compatMiss = compat;
   iris.args = HevcEnabled;
   iris.wideHevc = true;
-  unsigned throughClients = 0, throughObjects = 0, refused = 0;
+  BorrowTally tally;
+  unsigned &throughClients = tally.clients, &throughObjects = tally.objects, &refused = tally.refused;
   for (const auto [width, height] : {std::pair{1920u, 1080u}, std::pair{3840u, 2160u}}) {
     const bool hevc = width > 1920;
     for (const auto format : {enc::k420v, enc::k420f, enc::kf420, enc::kBgra}) {
@@ -2312,8 +2354,180 @@ void borrowedSourceInput(bool kernelRung) {
     }
   }
   iris.wideHevc = false;
-  printf("VT encoder borrow PASS (piano-video-vt-borrow %s): %u frames through a client of the service, %u through the "
-         "surface object, %u refused with -12902\n", kernelRung ? "3" : "1", throughClients, throughObjects, refused);
+  compatMiss = false;
+  printf("VT encoder borrow PASS (piano-video-vt-borrow %s, lookup miss %08x): %u frames through a client of the service, "
+         "%u through the surface object, %u refused with -12902\n", kernelRung ? "3" : "1",
+         unsigned(compat ? kIOReturnNotPermitted : kIOReturnBadArgument), throughClients, throughObjects, refused);
+  return tally;
+}
+
+// The session's V9k line of one outcome, byte for byte as the kernel formats it: pad2's window log carries the same.
+unsigned v9k(const std::vector<std::string> &log, const char *outcome) {
+  const std::string line = std::string("PianoVideoVT V9k: encoder surface ") + std::to_string(SurfaceID) + " " + outcome +
+                           " (lookup e00002c2, piano-video-vt-borrow 3)\n";
+  return unsigned(std::count(log.begin(), log.end(), line));
+}
+
+// 26C5035r on pad2 (s36p21, 06-vtenc-probe-12configs.log): the application's own pool-backed pixel buffer answers
+// selector 4 with kIOReturnBadArgument on every client - ours (find_surface has no rule: another task owns it, this
+// client was not told of it, it is not global) and the service's own that imported it (a client that knows a surface
+// is not looked up through selector 4 again). Gated on kIOReturnNotPermitted alone, the ladder died at its first
+// lookup: 60 frames of 60 answered -12902, and its one V9k line, "refused by every client and the kernel surface
+// object (lookup e00002c2 ...)", named a rung that was never reached. With the gate admitting the real code, the
+// twelve configurations of the probe (avc1 and hvc1; 420v, 420f and BGRA; 1280x720 and 1920x1080) and their six
+// 3840x2160 runs all land on the surface object, each on the probe's own record: every plane packed behind the last,
+// a row the picture's own width, the picture 512 bytes into its allocation and the allocation 16 MiB into a pool.
+void siliconMissSourceInput() {
+  iris.args = HevcEnabled;
+  iris.wideHevc = iris.wideAvc = true;
+  unsigned throughObjects = 0, refused = 0, configurations = 0;
+  for (const bool hevc : {false, true})
+    for (const auto [width, height] : {std::pair{1280u, 720u}, std::pair{1920u, 1080u}, std::pair{3840u, 2160u}})
+      for (const auto format : {enc::k420v, enc::k420f, enc::kBgra}) {
+        ++configurations;
+        std::atomic<bool> gone{false};
+        auto *coreVideo = new ServiceClient;   // the service's own client: it imported the application's buffer
+        coreVideo->destroyed = &gone;
+        coreVideo->knownRefused = true;
+        ForeignClient foreignProcess;
+        root->attach(&foreignProcess);
+        root->attach(coreVideo);
+        KernelSurface kernel;
+        const auto input = EncoderSurfaceFixture::probe(width, height, format);
+        paddedSource = &input;
+        foreign = true;   // our client of the service's task: not the owner, does not know the surface, not global
+        std::vector<std::string> log;
+        workerLogCapture = &log;   // readSource runs on the session's worker
+        Harness h;
+        h.create(hevc, nullptr, width, height);
+        if (hevc) h.control(cc("epfr"), 0);
+        h.anyFragments = true;
+        const std::pair<unsigned, unsigned> byObject{0, 1}, byNothing{0, 0};
+        // One frame, and what it was allowed to do: (mappings of the service's task, mappings of the object).
+        const auto frame = [&](int status) {
+          const auto mapped = maps.load(), staged = iris.submits.load(), objects = kernel.mappings();
+          assert(!h.send(h.frame(Pts, SessionID, Token, kEvery), SurfaceID));
+          h.expect(cc("efrm"), status);
+          assert(iris.submits == staged + unsigned(!status));
+          if (status) {
+            assert(maps == mapped && kernel.mappings() == objects);   // refused before a pixel was read
+            h.empty();
+          } else {
+            const auto [id, sample] = h.emission(0);
+            assert(!sample.empty() && !h.ack(id));
+          }
+          return std::pair{unsigned(maps.load() - mapped), kernel.mappings() - objects};
+        };
+
+        // The frame pad2 logged, sixty times over: the object is not in the table, so no rung reads it. Ours refuses,
+        // the registry is walked, the service's client is asked and refuses too, and the log says so - once.
+        const auto leases0 = leases.load(), locks0 = locks.load(), walks0 = root->walks;
+        assert(frame(vtencode::Parameter) == byNothing);
+        ++refused;
+        assert(coreVideo->knownMisses == 1 && root->walks == walks0 + 1 && leases == leases0 && locks == locks0);
+        assert(v9k(log, "refused by every client and the kernel surface object") == 1);
+
+        // Three frames through the object: the same refusals on every one, then its own descriptor mapped once - no
+        // lease, no lock, no map of the service's task - and the RAW the hardware submits is the record's own samples
+        // (checkRaw, every active byte; the rows below the picture zero: 720 on 736 scanlines, 1080 on 1088).
+        kernel.publish(SurfaceID, input, PoolOffset);
+        const auto maps0 = maps.load();
+        for (unsigned n = 0; n < 3; ++n) assert(frame(0) == byObject);
+        throughObjects += 3;
+        assert(coreVideo->knownMisses == 4 && !coreVideo->lookups && !coreVideo->closes && root->walks == walks0 + 4);
+        assert(!foreignProcess.touched && leases == leases0 && locks == locks0 && maps == maps0);
+        assert(iris.preparedGeometry.height == height && iris.preparedGeometry.scanlines == ((height + 31) & ~31u));
+        assert(v9k(log, "refused by every client, read through the kernel surface object without a lock") == 1 &&
+               v9k(log, "refused by every client and the kernel surface object") == 1);
+        assert(kernel.mappings() == 3 && !kernel.refusals);
+        kernel.withdraw();
+        assert(kernel.released);
+
+        // The object is there, and its record is not an encoder source: the frame is refused the same way, but the log
+        // now tells which - bit 8, the record judged, not bit 4, a lookup nobody answered.
+        kernel.publish(SurfaceID, input, PoolOffset);
+        kernel.put(0x80, cc("y420"));   // a format the encoder has not
+        assert(frame(vtencode::Parameter) == byNothing);
+        ++refused;
+        assert(v9k(log, "not an encoder source: record refused") == 1 && coreVideo->knownMisses == 5);
+        kernel.withdraw();
+        assert(kernel.released && !kernel.mappings() && !kernel.refusals);
+
+        paddedSource = nullptr;
+        h.control(cc("einv"), 0);
+        h.waitWorker();
+        h.destroySession();
+        h.close();
+        assert(iris.legacySlot().phase == stream::Owner::Idle);
+        const unsigned serviceCloses = coreVideo->closes;
+        root->detach(coreVideo);   // out of the walk's reach; the test still holds its reference
+        assert(gone.load() == false && !serviceCloses);   // never borrowed
+        root->detach(&foreignProcess);
+
+        // A fresh session (the outcomes are named once each): the object is there, its record is an encoder source,
+        // and the kernel refuses the map. Nothing was read and no record was judged: bit 4 again.
+        std::vector<std::string> later;
+        workerLogCapture = &later;
+        KernelSurface denied;
+        denied.publish(SurfaceID, input, PoolOffset);
+        denied.memory->deny = true;
+        Harness g;
+        g.create(hevc, nullptr, width, height);
+        if (hevc) g.control(cc("epfr"), 0);
+        const auto staged = iris.submits.load();
+        assert(!g.send(g.frame(Pts, SessionID, Token, kEvery), SurfaceID));
+        g.expect(cc("efrm"), vtencode::Parameter);
+        assert(iris.submits == staged && !denied.mappings() && denied.memory->denials == 1);
+        assert(v9k(later, "refused by every client and the kernel surface object") == 1);
+        g.empty();
+        ++refused;
+        denied.withdraw();
+        assert(denied.released);
+        g.control(cc("einv"), 0);
+        g.waitWorker();
+        g.destroySession();
+        g.close();
+        assert(iris.legacySlot().phase == stream::Owner::Idle);
+
+        // And a lookup of ours that failed outright (kIOReturnNoMemory, not a miss): the gates take the two miss codes
+        // and nothing else. The service's client is in the registry and the object is in the table, both good to read;
+        // neither is asked, and the frame is refused with nothing mapped.
+        std::vector<std::string> failed;
+        workerLogCapture = &failed;
+        kernel.publish(SurfaceID, input, PoolOffset);
+        auto *laterClient = new ServiceClient;
+        laterClient->knownRefused = true;
+        root->attach(laterClient);
+        ownError = kIOReturnNoMemory;
+        Harness k;
+        k.create(hevc, nullptr, width, height);
+        if (hevc) k.control(cc("epfr"), 0);
+        const auto stagedAgain = iris.submits.load(), misses = laterClient->knownMisses, walked = root->walks;
+        assert(!k.send(k.frame(Pts, SessionID, Token, kEvery), SurfaceID));
+        k.expect(cc("efrm"), vtencode::Parameter);
+        assert(iris.submits == stagedAgain && !kernel.mappings());
+        assert(laterClient->knownMisses == misses && root->walks == walked && !laterClient->lookups);
+        k.empty();
+        ++refused;
+        kernel.withdraw();
+        assert(kernel.released);
+        ownError = 0;
+        k.control(cc("einv"), 0);
+        k.waitWorker();
+        k.destroySession();
+        k.close();
+        assert(iris.legacySlot().phase == stream::Owner::Idle);
+        assert(!laterClient->closes);
+        root->detach(laterClient);
+        laterClient->release();
+        coreVideo->release();
+        assert(gone && !serviceCloses);   // never borrowed: the test's own reference was its last
+        workerLogCapture = nullptr;
+        foreign = false;   // the sessions after this one's open their own clients again
+      }
+  iris.wideHevc = iris.wideAvc = false;
+  printf("VT encoder silicon miss PASS (26C5035r: every client answers lookup e00002c2): %u configurations, %u frames "
+         "through the surface object, %u refused with -12902\n", configurations, throughObjects, refused);
 }
 } // namespace
 
@@ -2350,11 +2564,13 @@ int main(int argc, char **argv)
     }
   }
   if (borrowOnly) {
-    borrowedSourceInput(false);
+    // Either miss code: 27.3's kIOReturnBadArgument, and the kIOReturnNotPermitted the ladder was first written for.
+    const auto silicon = borrowedSourceInput(false, false), compat = borrowedSourceInput(false, true);
+    assert(silicon == compat && !compatMiss);
     assert(unlocks == locks && releases + stranded == leases && !sourceLocked);
     IOService::matchingService = nullptr;
     root->release();
-    puts("vt_encode_host borrow1 PASS: a client of the service reads the application's surface; the surface object is no rung at 1");
+    puts("vt_encode_host borrow1 PASS: a client of the service reads the application's surface, whichever miss code the lookup answers; the surface object is no rung at 1");
     return 0;
   }
 
@@ -2374,7 +2590,11 @@ int main(int argc, char **argv)
   paddedIOSurfaceInput();
   directIOSurfaceInput();
   planarFullRangeInput();
-  borrowedSourceInput(true);   // before abortAndQuarantine, which leaves the model's Iris slot poisoned
+  // Both rungs under either miss code: 27.3's kIOReturnBadArgument and the first ladder's kIOReturnNotPermitted come
+  // out the same. Then the s36p21 frames themselves, every client refusing, on the object rung.
+  const auto silicon = borrowedSourceInput(true, false), compat = borrowedSourceInput(true, true);
+  assert(silicon == compat && !compatMiss);
+  siliconMissSourceInput();   // before abortAndQuarantine, which leaves the model's Iris slot poisoned
   abortAndQuarantine();
   assert(unlocks == locks && releases + stranded == leases && !sourceLocked);
   IOService::matchingService = nullptr;

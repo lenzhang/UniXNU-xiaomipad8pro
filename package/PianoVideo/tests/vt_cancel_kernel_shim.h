@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <cstring>
 #include <cstdarg>
 #include <functional>
@@ -31,8 +32,11 @@ using io_user_reference_t=uint64_t;
 using UInt32=uint32_t;
 using IOByteCount=uint64_t;
 using IOOptionBits=uint32_t;
-constexpr int kIOReturnNotFound=-1,kIOReturnNotPermitted=-2,kIOReturnNoMemory=-3;
-constexpr int kIOReturnSuccess=0,kIOReturnBadArgument=-4,kIOReturnUnsupported=-5,kIOReturnNotOpen=-6,
+// The two lookup codes carry the kernel's own values (IOReturn.h: iokit_common_err(0x2e2) and iokit_common_err(0x2c2)):
+// 27.3 answers a surface lookup miss with kIOReturnBadArgument, and a log line that prints the code reads as on the tablet.
+constexpr int kIOReturnNotFound=-1,kIOReturnNoMemory=-3;
+constexpr IOReturn kIOReturnNotPermitted=IOReturn(0xe00002e2),kIOReturnBadArgument=IOReturn(0xe00002c2);
+constexpr int kIOReturnSuccess=0,kIOReturnUnsupported=-5,kIOReturnNotOpen=-6,
               kIOReturnNoResources=-7,kIOReturnNotReady=-8;
 constexpr IOOptionBits kIOMemoryKernelUserShared=IOOptionBits(0x02000000),kIOMemoryPhysicallyContiguous=IOOptionBits(0x01000000),
                         kIOMemoryMapperNone=IOOptionBits(0xffffffff);
@@ -100,9 +104,22 @@ inline bool PE_parse_boot_argn(const char *name,void *value,size_t size){
   return false;
 }
 extern "C" inline int proc_selfpid(){return 1;}
-extern "C" inline task_t proc_task(proc_t){return nullptr;}
-inline int proc_name(int,void *,int){return 0;}
-inline proc_t proc_find(int){return nullptr;}
+// The owner-task rung (ownerTaskClient) scans pids for the task that owns a surface. No pid has a name or a process
+// here, so by default the scan finds nothing; a case that models the rung answers these hooks for one pid.
+inline thread_local task_t (*procTaskHook)(proc_t)=nullptr;
+extern "C" inline task_t proc_task(proc_t p){return procTaskHook?procTaskHook(p):nullptr;}
+// libproc declares proc_name (int, void *, uint32_t). For the char buffers the VT host passes, that was the better
+// match than the (int, void *, int) overload this shim used to carry, so the host tests always ran the real function.
+// This one is the better match of the three; with no hook installed it still answers with the real function's result.
+inline thread_local int (*procNameHook)(int,char *,unsigned)=nullptr;
+inline int proc_name(int pid,char *name,unsigned n){
+  if(procNameHook)return procNameHook(pid,name,n);
+  using Real=int(*)(int,char*,unsigned);
+  static const Real real=reinterpret_cast<Real>(dlsym(RTLD_NEXT,"proc_name"));
+  return real?real(pid,name,n):0;
+}
+inline thread_local proc_t (*procFindHook)(int)=nullptr;
+inline proc_t proc_find(int pid){return procFindHook?procFindHook(pid):nullptr;}
 inline void proc_rele(proc_t){}
 // Hashes are diagnostic only. Allow a stub digest when driving wire admission.
 inline thread_local bool stubAdmissionHash=false;
