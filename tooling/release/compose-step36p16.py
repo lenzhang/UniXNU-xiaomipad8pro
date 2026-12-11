@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Seal the Step 3.6.16 or 3.6.17 ESPs with Step 3.6.15 recovery pairs."""
+"""Seal successor ESPs with Step 3.6.15 recovery pairs."""
 import argparse
 import hashlib
 import json
@@ -105,12 +105,33 @@ def rebuilt_kernel_pins(out, release):
     return pins
 
 
+def copy_audited_kernels(source, out, release):
+    provenance = read(source / 'kc-provenance.json')
+    assert provenance['release'] == 'Step 3.6.17'
+    for lane, kernel_suffix in (('beta1', ''), ('26c60', '-26c60')):
+        record = provenance['lanes'][lane]
+        audit = record['audit']
+        assert audit['result'] == 'PASS'
+        for entry, filename in (
+            (record['standalone_kernel'], f'K-s36p17{kernel_suffix}.macho'),
+            (record['kc'], f'KC-s36p17-{lane}.bin'),
+            (audit['fileset_report'], f'KC-s36p17-{lane}-audit.json'),
+        ):
+            original = source / filename
+            assert entry['path'] == filename and digest(original) == entry['sha256'], original
+            clone(original, out / filename.replace('s36p17', release))
+    clone(source / 'kc-provenance.json', out / 'kc-provenance.json')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 17, 18), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 KC inputs for Step 3.6.18')
     args = parser.parse_args()
+    if (args.step == 18) != (args.audited_kc_dir is not None):
+        parser.error('--audited-kc-dir is required for Step 3.6.18')
     assert digest(args.avbtool) == 'e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b'
     out = args.out.resolve()
     prior = args.predecessor.resolve()
@@ -132,7 +153,9 @@ def main():
     sys.modules['release'] = release_helpers
     replace = runpy.run_path(str(REPO / 'tooling/w49-ultimate-r5u9d/esp_payloads.py'))['replace_esp_payloads']
     del sys.modules['release']
-    new_kernels = rebuilt_kernel_pins(out, release) if args.step == 17 else {}
+    if args.audited_kc_dir:
+        copy_audited_kernels(args.audited_kc_dir, out, release)
+    new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag
     replacements = {ROOT + '.trustcache': trust}
@@ -178,6 +201,7 @@ def main():
         assert common.check_esp_payloads(files, old_meta) == old_meta['ram_window']
         verify = subprocess.run(['/sbin/fsck_msdos', '-n', image], capture_output=True, text=True, check=True)
         assert 'MODIFIED' not in verify.stdout + verify.stderr
+        print(f'PASS {pad}: fsck_msdos -n returned {verify.returncode}', flush=True)
         for name, wanted in hashes.items():
             assert sha(subprocess.check_output(['mtype', '-i', image, '::/' + name])) == wanted, name
         with tempfile.TemporaryDirectory(dir=out / 'tmp', prefix=f'{pad}-seed.') as folder:
@@ -210,6 +234,7 @@ def main():
         (out / f'esp-{release}-{pad}').symlink_to(os.path.relpath(final, out), target_is_directory=True)
         for source in (old_esp, old_esp.with_suffix('.json'), old_selector, selector, unsigned):
             clone(source, local / source.name)
+        os.chflags(local / old_esp.name, stat.UF_IMMUTABLE)
         boot_record = read(old_persist / 'boot-v12-s36p15.json')
         boot_record['images'][unsigned.name] = boot_record['images'].pop(unsigned.name.replace(release, 's36p15'))
         boot_record['signed'] = {selector.name: old_pins['signed_boot'], old_selector.name: old_pins['signed_boot']}
