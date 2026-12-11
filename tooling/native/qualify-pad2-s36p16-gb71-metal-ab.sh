@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # --check is a host preflight. --run is invoked locally as root on the prepared pad2.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd -P)
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 source "$here/qualify-pad2-s36p15-gb71-sg.sh"
 
 read_ab_pins() {
