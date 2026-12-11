@@ -3,20 +3,21 @@
 @implementation NAMDirectCommandBuffer (Encoders)
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder
 {
+    return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+}
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type
+{
     if (![self beginEncoder])
         return nil;
     auto* encoder = [NAMDirectComputeEncoder new];
     encoder.device = self.device;
     encoder.commandBuffer = self;
+    encoder.dispatchType = type;
     return encoder;
 }
-- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor*)descriptor
 {
-    if (type != MTLDispatchTypeSerial) {
-        [self fail:@"Direct compute requires serial dispatch"];
-        return nil;
-    }
-    return [self computeCommandEncoder];
+    return [self computeCommandEncoderWithDispatchType:descriptor.dispatchType];
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder
 {
@@ -235,6 +236,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
     return self;
 }
 - (uint64_t)registryID { return gDirectDeviceState->registryID; }
+- (uint64_t)globalTraceObjectID { return gDirectDeviceState->traceID; }
 - (io_service_t)acceleratorPort { return gDirectDeviceState->port; }
 - (BOOL)shouldMaximizeConcurrentCompilation { return gDirectDeviceState->maximizeCompilation.load(); }
 - (void)setShouldMaximizeConcurrentCompilation:(BOOL)value { gDirectDeviceState->maximizeCompilation.store(value); }
@@ -295,8 +297,8 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4; }
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {
-    // The Direct frontend only advertises the base common profile.
-    return family == MTLGPUFamilyCommon1;
+    return family == MTLGPUFamilyCommon1 || family == MTLGPUFamilyApple6 ||
+           family == MTLGPUFamilyApple7 || family == MTLGPUFamilyMetal3;
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }

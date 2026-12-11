@@ -17,6 +17,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 namespace native = piano::a830;
 namespace render = native::render;
@@ -149,7 +150,22 @@ static void forwardUnsupportedDirectInvocation(NSInvocation* invocation)
         [invocation setReturnValue:zero.data()];
 }
 
-@implementation NAMDirectObject
+static uint64_t traceObjectID()
+{
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+@implementation NAMDirectObject {
+    uint64_t _traceObjectID;
+}
+- (instancetype)init
+{
+    if ((self = [super init]))
+        _traceObjectID = traceObjectID();
+    return self;
+}
+- (uint64_t)globalTraceObjectID { return _traceObjectID; }
 - (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
 {
     return [super methodSignatureForSelector:selector] ?: directProtocolSignature(self, selector);
@@ -180,6 +196,10 @@ struct DirectDeviceState {
     io_service_t port = IO_OBJECT_NULL;
     uint64_t registryID = 0;
     std::atomic<BOOL> maximizeCompilation{NO};
+    uint64_t traceID = traceObjectID();
+    std::atomic<uint64_t> compiledPipelines{0};
+    std::atomic<uint64_t> commandBuffers{0}, batchedCommandBuffers{0}, computeSubmits{0}, nativeDispatches{0};
+    NSMutableSet* abandonedResidency;
     bool lost = false; // Accessed only on worker.
 };
 static DirectDeviceState* gDirectDeviceState;
@@ -199,6 +219,7 @@ static DirectDeviceState* gDirectDeviceState;
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
 - (BOOL)isAliasable { return NO; }
+- (IOSurfaceRef)_aneIOSurface { return nullptr; }
 @end
 
 @class NAMDirectTexture;
@@ -320,6 +341,7 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
 @end
 
 @implementation NAMDirectTexture
+- (IOSurfaceRef)_aneIOSurface { return _iosurface; }
 - (void)dealloc { if (_iosurface) CFRelease(_iosurface); }
 - (MTLTextureType)textureType { return _descriptor.textureType; }
 - (MTLPixelFormat)pixelFormat { return _descriptor.pixelFormat; }

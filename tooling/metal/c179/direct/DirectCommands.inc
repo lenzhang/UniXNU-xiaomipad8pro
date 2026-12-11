@@ -69,6 +69,8 @@
 - (void)fail:(NSString*)reason;
 - (BOOL)beginEncoder;
 - (void)endEncoder:(void (^)(void))task;
+- (void)endComputeEncoder:(native::Engine::Batch&&)batch;
+- (void)retainResource:(id)resource;
 @end
 
 @interface NAMDirectQueue : NAMDirectObject <MTLCommandQueue>
@@ -116,15 +118,19 @@
 @end
 
 @implementation NAMDirectCommandBuffer {
+    native::Engine::Batch _compute;
     NSMutableArray<void (^)(void)>* _tasks;
+    NSMutableSet* _residency;
     NSMutableArray<MTLCommandBufferHandler>* _scheduledHandlers;
     NSMutableArray<MTLCommandBufferHandler>* _doneHandlers;
     NSMutableArray<void (^)(void)>* _presents;
     dispatch_group_t _scheduled;
     dispatch_group_t _done;
+    dispatch_group_t _handlersDone;
     MTLCommandBufferStatus _status;
     NSError* _error;
     bool _active;
+    bool _didBatch;
 }
 - (instancetype)init
 {
@@ -135,8 +141,10 @@
         _presents = [NSMutableArray array];
         _scheduled = dispatch_group_create();
         _done = dispatch_group_create();
+        _handlersDone = dispatch_group_create();
         dispatch_group_enter(_scheduled);
         dispatch_group_enter(_done);
+        dispatch_group_enter(_handlersDone);
     }
     return self;
 }
@@ -163,6 +171,53 @@
         return YES;
     }
 }
+- (void)retainResource:(id)resource
+{
+    @synchronized(self) {
+        if (_status >= MTLCommandBufferStatusCommitted)
+            return;
+        if (!_residency)
+            _residency = [NSMutableSet set];
+        [_residency addObject:resource];
+    }
+}
+- (void)flushCompute
+{
+    if (_compute.dispatches.empty())
+        return;
+    auto batch = std::make_shared<native::Engine::Batch>();
+    batch->dispatches.swap(_compute.dispatches);
+    _didBatch |= batch->dispatches.size() > 1;
+    [_tasks addObject:[^{
+        auto& engine = *gDirectDeviceState->backend->compute;
+        constexpr size_t maxDispatches = 256;
+        native::Fence last;
+        try {
+            auto& work = batch->dispatches;
+            if (work.size() <= maxDispatches) {
+                last = engine.submit(*batch);
+                ++gDirectDeviceState->computeSubmits;
+            } else {
+                for (auto first = work.begin(); first != work.end();) {
+                    auto end = first + std::min<ptrdiff_t>(work.end() - first, maxDispatches);
+                    native::Engine::Batch chunk;
+                    chunk.dispatches.assign(std::make_move_iterator(first), std::make_move_iterator(end));
+                    last = engine.submit(chunk);
+                    ++gDirectDeviceState->computeSubmits;
+                    first = end;
+                }
+            }
+            if (!engine.wait(last))
+                throw std::runtime_error("Direct compute fence timed out");
+            gDirectDeviceState->nativeDispatches += work.size();
+        } catch (...) {
+            gDirectDeviceState->lost = engine.has_unretired_work();
+            if (gDirectDeviceState->lost)
+                gDirectDeviceState->backend->transport->abandon();
+            throw;
+        }
+    } copy]];
+}
 - (void)endEncoder:(void (^)(void))task
 {
     @synchronized(self) {
@@ -171,8 +226,24 @@
             return;
         }
         _active = false;
-        if (task && !_error)
+        if (task && !_error) {
+            [self flushCompute];
             [_tasks addObject:[task copy]];
+        }
+    }
+}
+- (void)endComputeEncoder:(native::Engine::Batch&&)batch
+{
+    @synchronized(self) {
+        [self endEncoder:nil];
+        if (_error || batch.dispatches.empty())
+            return;
+        // A pass boundary orders even dependencies indirect through a heap or
+        // an argument table. The engine also detects overlapping direct views.
+        batch.dispatches.front().barrier_before = true;
+        auto& work = _compute.dispatches;
+        work.insert(work.end(), std::make_move_iterator(batch.dispatches.begin()),
+                                std::make_move_iterator(batch.dispatches.end()));
     }
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
@@ -184,8 +255,10 @@
             return;
         }
         auto* shared = (NAMDirectSharedEvent*)event;
-        if (!_error)
+        if (!_error) {
+            [self flushCompute];
             [_tasks addObject:[^{ shared.signaledValue = value; } copy]];
+        }
     }
 }
 - (void)enqueue
@@ -218,6 +291,9 @@
             return;
         if (_active)
             [self fail:@"Direct command buffer committed with an open encoder"];
+        if (!_error)
+            [self flushCompute];
+        _compute.dispatches.clear();
         _status = MTLCommandBufferStatusCommitted;
         [self.queue queueBuffer:self task:^{
             @autoreleasepool {
@@ -254,9 +330,24 @@
                 self->_tasks = nil;
                 self->_presents = nil;
                 @synchronized(self) {
+                    if (gDirectDeviceState->lost && self->_residency && !gDirectDeviceState->abandonedResidency)
+                        gDirectDeviceState->abandonedResidency = self->_residency;
+                    self->_residency = nil;
                     self->_status = self->_error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
-                    for (MTLCommandBufferHandler handler in self->_doneHandlers)
-                        dispatch_async(gDirectDeviceState->callbacks, ^{ handler(self); });
+                    if (!self->_error) {
+                        ++gDirectDeviceState->commandBuffers;
+                        if (self->_didBatch)
+                            ++gDirectDeviceState->batchedCommandBuffers;
+                    }
+                    auto* handlers = self->_doneHandlers;
+                    dispatch_async(gDirectDeviceState->callbacks, ^{
+                        @try {
+                            for (MTLCommandBufferHandler handler in handlers)
+                                handler(self);
+                        } @finally {
+                            dispatch_group_leave(self->_handlersDone);
+                        }
+                    });
                     self->_doneHandlers = nil;
                 }
                 dispatch_group_leave(self->_done);
@@ -265,7 +356,12 @@
     }
 }
 - (void)waitUntilScheduled { dispatch_group_wait(_scheduled, DISPATCH_TIME_FOREVER); }
-- (void)waitUntilCompleted { dispatch_group_wait(_done, DISPATCH_TIME_FOREVER); }
+- (void)waitUntilCompleted
+{
+    dispatch_group_wait(_done, DISPATCH_TIME_FOREVER);
+    if (!dispatch_get_specific(&gDirectDeviceState->callbacks))
+        dispatch_group_wait(_handlersDone, DISPATCH_TIME_FOREVER);
+}
 - (void)addPresent:(void (^)(void))operation
 {
     @synchronized(self) {
@@ -371,7 +467,9 @@ static native::Size nativeSize(MTLSize value) { return {u32(value.width), u32(va
     append(self.privateFunctions, native::LinkedAirVisibility::private_function);
     append(self.binaryFunctions, native::LinkedAirVisibility::binary_function);
     const char* entry = (self.function.entryName ?: self.function.name).UTF8String;
-    return variants.emplace(local, engine.compile_linked_air(bytes, entry, local, constants, links)).first->second;
+    auto pipeline = engine.compile_linked_air(bytes, entry, local, constants, links);
+    ++gDirectDeviceState->compiledPipelines;
+    return variants.emplace(local, std::move(pipeline)).first->second;
 }
 @end
 
@@ -417,6 +515,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
 }
 
 @interface NAMDirectComputeEncoder : NAMDirectEncoder <MTLComputeCommandEncoder>
+@property(nonatomic) MTLDispatchType dispatchType;
 @end
 
 @implementation NAMDirectComputeEncoder {
@@ -431,8 +530,8 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
     std::array<std::optional<native::Sampler>, native::sampler_slots> _samplers;
     std::array<size_t, native::buffer_slots> _threadgroup;
     native::Engine::Batch _batch;
+    bool _barrier;
 }
-- (MTLDispatchType)dispatchType { return MTLDispatchTypeSerial; }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline
 {
     if (![pipeline isKindOfClass:[NAMDirectComputePipeline class]] || pipeline.device != self.device)
@@ -477,6 +576,15 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
     else
         _textures[index] = (NAMDirectTexture*)texture;
 }
+- (void)setTextures:(const id<MTLTexture> __unsafe_unretained[])textures withRange:(NSRange)range
+{
+    if (range.location > _textures.size() || range.length > _textures.size() - range.location) {
+        [self fail:@"invalid Direct compute texture range"];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setTexture:textures[i] atIndex:range.location + i];
+}
 - (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)min lodMaxClamp:(float)max atIndex:(NSUInteger)index
 {
     try {
@@ -493,6 +601,50 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
 {
     [self setSamplerState:sampler lodMinClamp:0 lodMaxClamp:0 atIndex:index];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained[])samplers withRange:(NSRange)range
+{
+    if (range.location > _samplers.size() || range.length > _samplers.size() - range.location) {
+        [self fail:@"invalid Direct compute sampler range"];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setSamplerState:samplers[i] atIndex:range.location + i];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained[])samplers
+             lodMinClamps:(const float[])mins lodMaxClamps:(const float[])maxs withRange:(NSRange)range
+{
+    if (range.location > _samplers.size() || range.length > _samplers.size() - range.location) {
+        [self fail:@"invalid Direct compute sampler range"];
+        return;
+    }
+    for (NSUInteger i = 0; i < range.length; ++i)
+        [self setSamplerState:samplers[i] lodMinClamp:mins[i] lodMaxClamp:maxs[i] atIndex:range.location + i];
+}
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
+{
+    (void)usage;
+    if (resource.device != self.device)
+        [self fail:@"foreign Direct compute resource"];
+    else
+        [self.commandBuffer retainResource:resource];
+}
+- (void)useResources:(const id<MTLResource> __unsafe_unretained[])resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+    for (NSUInteger i = 0; i < count; ++i)
+        [self useResource:resources[i] usage:usage];
+}
+- (void)useHeap:(id<MTLHeap>)heap
+{
+    if (heap.device != self.device)
+        [self fail:@"foreign Direct compute heap"];
+    else
+        [self.commandBuffer retainResource:heap];
+}
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained[])heaps count:(NSUInteger)count
+{
+    for (NSUInteger i = 0; i < count; ++i)
+        [self useHeap:heaps[i]];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
 {
@@ -552,7 +704,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
             if (dispatch.pipeline.uses_sampler(i) && _samplers[i])
                 dispatch.samplers.push_back({i, *_samplers[i]});
         }
-        engine.validate(dispatch);
+        dispatch.barrier_before = std::exchange(_barrier, false);
         _batch.dispatches.push_back(std::move(dispatch));
     } catch (const std::exception& error) {
         NSString* message = @(error.what());
@@ -561,6 +713,17 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
                 @". Supported AIR pointer spaces: Thread Device Constant Threadgroup ThreadgroupImageblock ObjectData MeshOutput Generic (private provenance)."];
         [self fail:message];
     }
+}
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { _barrier |= scope != 0; }
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained[])resources count:(NSUInteger)count
+{
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (!resources[i] || resources[i].device != self.device) {
+            [self fail:@"foreign Direct memory barrier resource"];
+            return;
+        }
+    }
+    _barrier |= count != 0;
 }
 - (void)dispatchThreadgroups:(MTLSize)size threadsPerThreadgroup:(MTLSize)local
 {
@@ -579,20 +742,7 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
 {
     if (![self finish])
         return;
-    auto batch = std::make_shared<native::Engine::Batch>(std::move(_batch));
-    [self.commandBuffer endEncoder:^{
-        auto& engine = *gDirectDeviceState->backend->compute;
-        if (batch->dispatches.empty())
-            return;
-        try {
-            if (!engine.wait(engine.submit(*batch)))
-                throw std::runtime_error("Direct compute fence timed out");
-        } catch (...) {
-            gDirectDeviceState->lost = engine.has_unretired_work();
-            if (gDirectDeviceState->lost)
-                gDirectDeviceState->backend->transport->abandon();
-            throw;
-        }
-    }];
+    [self.commandBuffer endComputeEncoder:std::move(_batch)];
+    _batch.dispatches.clear();
 }
 @end

@@ -56,6 +56,7 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
             state->backend = std::make_unique<render::MetalBackend>(service);
             state->worker = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.direct", DISPATCH_QUEUE_SERIAL);
             state->callbacks = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.callbacks", DISPATCH_QUEUE_SERIAL);
+            dispatch_queue_set_specific(state->callbacks, &state->callbacks, state.get(), nullptr);
             state->presentation = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.presentation", DISPATCH_QUEUE_SERIAL);
             state->port = service;
             state->registryID = registryID;
@@ -63,6 +64,17 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
             if (!state->device)
                 return nil;
             gDirectDeviceState = state.release();
+            if (const char* stats = std::getenv("PIANO_METAL_DIRECT_STATS"); stats && strcmp(stats, "1") == 0) {
+                std::atexit([] {
+                    const auto& state = *gDirectDeviceState;
+                    fprintf(stderr, "native-metal direct: device=\"Piano A830 Direct\" class=NAMDirectDevice "
+                        "compiled_pipelines=%llu command_buffers=%llu batched_command_buffers=%llu "
+                        "compute_submits=%llu native_dispatches=%llu\n",
+                        (unsigned long long)state.compiledPipelines.load(), (unsigned long long)state.commandBuffers.load(),
+                        (unsigned long long)state.batchedCommandBuffers.load(), (unsigned long long)state.computeSubmits.load(),
+                        (unsigned long long)state.nativeDispatches.load());
+                });
+            }
             startScanout();
             return gDirectDeviceState->device;
         } catch (const std::exception& error) {

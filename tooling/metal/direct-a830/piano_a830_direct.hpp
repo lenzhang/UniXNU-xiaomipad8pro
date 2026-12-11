@@ -234,6 +234,7 @@ public:
             std::vector<ThreadgroupMemory> threadgroup;
             std::vector<TextureBinding> textures;
             std::vector<SamplerBinding> samplers;
+            bool barrier_before = false;
         };
         std::vector<Dispatch> dispatches;
     };
