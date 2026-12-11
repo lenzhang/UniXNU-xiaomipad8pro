@@ -449,6 +449,7 @@ static void allocationLayout()
   s.offset = 4096;
   s.rowBytes += 64;
   s.allocation = s.offset + s.rowBytes * s.height;
+  s.layout = packedRgbLayout(Layout::compressed, s);
   PianoDpuFlipRequest request{};
   const auto present = [&] {
     fillRgbFlip(request, s, bgraFetchFormat(s));
@@ -477,6 +478,55 @@ static void allocationLayout()
   --s.allocation;
   s.allocation -= s.rowBytes - s.width * 4;
   assert(compositorHandoff(true, 1, 1, desktop) == Reason::bounds);
+}
+
+static void windowServerLosslessLayout()
+{
+  Layer desktop = fullscreen();
+  auto &s = desktop.surface;
+  s.fourcc = 0x26424741;
+  s.planes = 1;
+  s.allocation = 27983872;
+  for (uint32_t compression : {1u, 2u}) {
+    const auto tagged = storageLayout(false, compression);
+    s.layout = packedRgbLayout(tagged, s);
+    assert(s.layout == Layout::linear && bgraFetchFormat(s, true) == gopcompose::kFormatBGRA);
+    assert(!bgraFetchFormat(s, false) && bgraReadFormat(s) == gopcompose::kFormatBGRA);
+    assert(compositorHandoff(true, 1, 1, desktop, true) == Reason::none);
+    assert(compositorHandoff(true, 1, 1, desktop, false) == Reason::format);
+    assert(compositorHandoff(true, 3, 1, desktop, true) == Reason::cursor);
+    desktop.surface.fence = Fence::pending;
+    assert(compositorHandoff(true, 1, 1, desktop, true) == Reason::pendingFence);
+    desktop.surface.fence = Fence::retired;
+
+    s.layout = packedRgbLayout(storageLayout(true, compression), s);
+    assert(s.layout == Layout::tiled && !bgraFetchFormat(s) && !bgraReadFormat(s));
+    const auto reject = [&](Surface bad) {
+      bad.layout = packedRgbLayout(tagged, bad);
+      assert(bad.layout == Layout::compressed && !bgraFetchFormat(bad) && !bgraReadFormat(bad));
+    };
+    Surface bad = s;
+    bad.rowBytes -= 4;
+    reject(bad);
+    bad = s;
+    bad.allocation = 27340800 - 1;
+    reject(bad);
+    bad = s;
+    bad.offset = UINT64_MAX;
+    reject(bad);
+    bad = s;
+    bad.rowBytes = UINT64_MAX;
+    reject(bad);
+    bad = s;
+    bad.bytesPerElement = 8;
+    reject(bad);
+    bad = s;
+    bad.planes = 2;
+    reject(bad);
+    bad = s;
+    bad.fourcc = gopcompose::kFormatBGRA;
+    reject(bad);
+  }
 }
 
 static void scaledSwapSnapshots()
@@ -709,6 +759,7 @@ int main()
   shadowWorkerCompletion();
   resetDuringShadowCopy();
   allocationLayout();
+  windowServerLosslessLayout();
   scaledSwapSnapshots();
   scaledCopyKeepsSourceEdges();
   idleWatchdogRecovery();

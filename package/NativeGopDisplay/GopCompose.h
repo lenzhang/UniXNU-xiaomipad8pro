@@ -161,7 +161,7 @@ struct FrameLayout {
 inline unsigned bytesPerPixel(uint32_t format) {return format == kFormatRGhA ? 8 : 4;}
 
 // Only visible bytes of the final row need to be mapped.
-inline bool surfaceRowsFit(uint64_t length, uint64_t offset, uint64_t stride, uint64_t rowBytes, uint64_t height)
+constexpr bool surfaceRowsFit(uint64_t length, uint64_t offset, uint64_t stride, uint64_t rowBytes, uint64_t height)
 {
   if (!height || stride < rowBytes || offset > length || rowBytes > length - offset) return false;
   return height == 1 || stride <= (length - offset - rowBytes) / (height - 1);

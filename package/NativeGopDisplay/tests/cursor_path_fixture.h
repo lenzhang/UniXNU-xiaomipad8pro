@@ -23,6 +23,9 @@ struct RouteRefusalCount {
 };
 RouteRefusalCount gPlaneRouteRefusals[kPlaneRouteRefusals];
 struct IOMemoryDescriptor {
+  uint64_t length = 0;
+  const uint8_t *bytes = nullptr;
+  uint64_t getLength() const { return length; }
   void retain() {}
 };
 struct IOSurface {
@@ -31,7 +34,7 @@ struct IOSurface {
   uint32_t seed = 1;
   IOMemoryDescriptor memory;
   uint64_t offset = 0, element = 4;
-  uint32_t planes = 0, compression = 0;
+  uint32_t planes = 0, compression = 0, compression1 = 0;
   bool tiled = false;
   struct Plane { uint64_t width, height, offset, rowBytes, element; } plane{};
 };
@@ -46,9 +49,11 @@ uint64_t ioSurfacePlaneWidth(const IOSurface *s, unsigned n) { assert(n == 0 && 
 uint64_t ioSurfacePlaneHeight(const IOSurface *s, unsigned n) { assert(n == 0 && s->planes); return s->plane.height; }
 uint64_t ioSurfaceBytesPerElement(const IOSurface *s) { return s->element; }
 uint64_t ioSurfaceBytesPerRow(const IOSurface *s) { return s->rowBytes; }
-gopdirect::Layout ioSurfaceLayout(const IOSurface *s, uint32_t planes)
+bool ioSurfaceIsTiled(IOSurface *s) { return s->tiled; }
+uint32_t ioSurfaceCompressionType(const IOSurface *s, uint32_t n)
 {
-  return gopdirect::storageLayout(s->tiled, planes ? s->compression : 0);
+  assert(n < s->planes && n <= 1);
+  return n ? s->compression1 : s->compression;
 }
 uint64_t ioSurfaceWidth(const IOSurface *s) { return s->width; }
 uint64_t ioSurfaceHeight(const IOSurface *s) { return s->height; }
@@ -74,8 +79,11 @@ struct DpuModel {   // PianoDpu's DMA4 answer: a flush per shown request, a move
 
 struct NativeGopDisplay {
   using Job = gopcompose::Job;
+  struct Mapped { IOMemoryDescriptor *memory; bool cached; };
   unsigned fCursorMode = 1;
   bool fCursorPlaneShown = false, fCursorDisplayOff = false, fRelbufInfo = false;
+  bool fDirectEnabled = false;
+  uint32_t fSurfaceFormat = 0;
   uint64_t fScaledPixels = 0, fRelbufInfoLatch = 0, fLosslessFlips = 0, fCopies = 0, fCopyNs = 0;
   bool fLosslessLayoutLogged = false;
   uint64_t fPlaneSwaps = 0, fPlaneMoves = 0, fPlaneSurfaceChanges = 0, fPlaneSeedChanges = 0;
@@ -83,6 +91,12 @@ struct NativeGopDisplay {
   uint64_t fPlaneRefusals[unsigned(PianoDpuCursorResult::count)] = {};   // the driver's totals per result
   gopcompose::PanelState fPanel;
   DpuModel dpu;
+  bool openSource(IOSurface *, gopcompose::RowSource *, Mapped *, bool base);
+  const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *memory, bool *cached)
+  {
+    *cached = true;
+    return memory->bytes;
+  }
   IOMemoryDescriptor *fillFlip(IOSurface *, PianoDpuFlipRequest &, bool &normalized);
   bool callCursor(PianoDpuCursorRequest &c)
   {

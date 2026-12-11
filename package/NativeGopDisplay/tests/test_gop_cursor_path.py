@@ -8,8 +8,9 @@ import tempfile
 
 tests = Path(__file__).resolve().parent
 driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
-methods = ['static gopdirect::Surface ioSurfacePackedRgb(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
-           'bool NativeGopDisplay::runCursorJob(', 'void NativeGopDisplay::cursorRefusal(']
+methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLinear(',
+           'static gopdirect::Surface ioSurfacePackedRgb(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
+           'bool NativeGopDisplay::runCursorJob(', 'void NativeGopDisplay::cursorRefusal(', 'bool NativeGopDisplay::openSource(']
 start = [driver.index(method) for method in methods]
 bodies = '\n'.join(driver[at:driver.index('\n}', at) + 2] for at in start)
 main = r'''
@@ -35,8 +36,78 @@ static bool present(NativeGopDisplay &d, LayerRoles &roles, Pipeline &pipe, cons
   return d.runCursorJob(job, static_cast<IOSurface *>(const_cast<void *>(job.base)), glyph, o, onPanel, true, flipped);
 }
 
+static void windowServerLosslessDesktop()
+{
+  std::vector<uint8_t> bytes(27983872, 0);
+  IOSurface desktop{.format = 0x26424741, .width = 3200, .height = 2136, .rowBytes = 12800,
+                    .memory = {bytes.size(), bytes.data()}, .planes = 1, .plane = {3200, 2136, 0, 12800, 4}};
+  constexpr uint32_t pixel = 0xff3267a2;
+  std::memcpy(bytes.data() + 27340800 - sizeof pixel, &pixel, sizeof pixel);
+  const SlotKind kinds[kLayers] = {SlotKind::base, SlotKind::cursor};
+  const auto swap = [&](NativeGopDisplay &d) {
+    LayerRoles roles;
+    Pipeline pipe;
+    IOSurface arrow;
+    return present(d, roles, pipe, {.mask = 3, .surface = {&desktop, &arrow}, .dirty = {}}, kinds);
+  };
+  const auto expectDesktop = [&](NativeGopDisplay &d) {
+    RowSource source;
+    NativeGopDisplay::Mapped mapped{};
+    assert(d.openSource(&desktop, &source, &mapped, true));
+    assert(source.format == kFormatBGRA && source.width == 3200 && source.height == 2136 && source.rowBytes == 12800);
+    uint32_t line[3200] = {};
+    const Tables tables{};
+    composeRow(line, nullptr, 2135, 3199, 3200, &source, nullptr, {}, {}, tables);
+    assert(line[3199] == pixel);
+  };
+  for (uint32_t compression : {1u, 2u}) {
+    desktop.compression = compression;
+    NativeGopDisplay shown;
+    assert(swap(shown) && shown.fLosslessFlips == 1);
+    const auto &request = shown.dpu.calls.back().frame;
+    assert(request.format == kFormatBGRA && request.planes == 1 && request.offset == 0 && request.rowBytes == 12800);
+
+    NativeGopDisplay refused;
+    refused.fDirectEnabled = true;
+    refused.dpu.refuseNext = true;
+    assert(!swap(refused) && refused.fLosslessFlips == 0);
+    expectDesktop(refused);
+
+    gFlipLossless = 0;
+    NativeGopDisplay disabled;
+    assert(!swap(disabled) && disabled.dpu.calls.empty() && disabled.fLosslessFlips == 0);
+    expectDesktop(disabled);
+    disabled.fDirectEnabled = true;
+    expectDesktop(disabled);
+    gFlipLossless = 1;
+
+    desktop.tiled = true;
+    NativeGopDisplay tiled;
+    RowSource source;
+    NativeGopDisplay::Mapped mapped{};
+    assert(!swap(tiled) && tiled.dpu.calls.empty() && tiled.fLosslessFlips == 0);
+    assert(!tiled.openSource(&desktop, &source, &mapped, true));
+    desktop.tiled = false;
+  }
+
+  NativeGopDisplay rejected;
+  RowSource source;
+  NativeGopDisplay::Mapped mapped{};
+  desktop.format = kFormatBGRA;
+  assert(!rejected.openSource(&desktop, &source, &mapped, true));
+  desktop.format = kFormatB3A8;
+  desktop.planes = 2;
+  assert(!rejected.openSource(&desktop, &source, &mapped, true));
+  desktop.compression = 0;
+  desktop.compression1 = 1;
+  desktop.format = '420v';
+  assert(!ioSurfaceLinear(&desktop, 2));
+  std::puts("NativeGopDisplay: exact lossless desktop DPU flip, CPU fallback and tiled refusal passed for compression types 1 and 2");
+}
+
 int main()
 {
+  windowServerLosslessDesktop();
   NativeGopDisplay d;
   LayerRoles roles;
   Pipeline pipe;
@@ -290,6 +361,6 @@ with tempfile.TemporaryDirectory() as temp:
     source.write_text('#include "cursor_path_fixture.h"\n#include <string>\n#define DRIVER_SOURCE R"DRV(' + driver[driver.index('void NativeGopDisplay::program_hardware_gated()'):driver.index('void NativeGopDisplay::program_hardware_gated()') + 20000] + ')DRV"\n' + bodies + main)
     binary = source.with_suffix('')
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
-                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', tests,
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-DPIANO_GOP_IOSURFACE_LAYOUT=1', '-I', tests,
                     source, '-o', binary], check=True)
     subprocess.run([binary], check=True)

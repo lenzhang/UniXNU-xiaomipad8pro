@@ -54,14 +54,19 @@ struct Surface {
   uint64_t offset1 = 0, rowBytes1 = 0;  // plane 1 (the interleaved CbCr of a two-plane YUV): offset from the allocation start, pitch
 };
 
-// The VIG base fetch uses little-endian B, G, R, A bytes. The Apple &BGA tag
-// also carries those bytes when its single plane is linear and uncompressed.
+// Both the CPU and the VIG base fetch read little-endian B, G, R, A bytes.
 // Packed 10-bit and float RGB require their own fetch and colour handling.
-constexpr uint32_t bgraFetchFormat(const Surface &s, bool losslessEnabled = true)
+constexpr uint32_t bgraReadFormat(const Surface &s)
 {
   const bool bgra = s.fourcc == gopcompose::kFormatBGRA && s.planes <= 1;
-  const bool bga = losslessEnabled && s.fourcc == gopcompose::kFormatBGRALossless && s.planes == 1;
+  const bool bga = s.fourcc == gopcompose::kFormatBGRALossless && s.planes == 1;
   return s.layout == Layout::linear && s.bytesPerElement == 4 && (bgra || bga) ? gopcompose::kFormatBGRA : 0;
+}
+
+constexpr uint32_t bgraFetchFormat(const Surface &s, bool losslessEnabled = true)
+{
+  if (!losslessEnabled && s.fourcc == gopcompose::kFormatBGRALossless) return 0;
+  return bgraReadFormat(s);
 }
 
 inline void fillRgbFlip(PianoDpuFlipRequest &r, const Surface &s, uint32_t fetchFormat)
@@ -272,6 +277,18 @@ constexpr Layout storageLayout(bool tiled, uint32_t compression)
 {
   if (tiled) return Layout::tiled;
   return compression ? Layout::compressed : Layout::linear;
+}
+
+constexpr Layout packedRgbLayout(Layout layout, const Surface &s)
+{
+  // WindowServer's '&BGA' dictionary advertises lossless compression, but
+  // NativeAdrenoMetal writes linear BGRA8 to plane 0. Any aux data lies beyond
+  // the visible pixels. Verify that plane before interpreting the tag as BGRA.
+  if (layout == Layout::compressed && s.fourcc == gopcompose::kFormatBGRALossless && s.planes == 1 &&
+      s.bytesPerElement == 4 && s.width &&
+      gopcompose::surfaceRowsFit(s.allocation, s.offset, s.rowBytes, uint64_t(s.width) * 4, s.height))
+    return Layout::linear;
+  return layout;
 }
 
 constexpr bool supportedShadow(uint32_t active, bool hasCursor)
