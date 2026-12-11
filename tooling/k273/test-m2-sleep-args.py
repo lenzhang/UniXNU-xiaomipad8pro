@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""The M2 deep-sleep ESP boot-args profile gates (tooling/k273/m2-sleep-args.py, goal M2's ONE change:
-the stage-2 deep-sleep set on the daily line, REA docs/drivers/20261202-daily-sleep/
-L2-SLEEP-LID-POWERKEY-REA.md). Checked here, on the generated profile only - no tablet, no ESP image:
+"""Host checks for the M2 deep-sleep ESP boot-args profile (tooling/k273/m2-sleep-args.py).
+The daily line includes the stage-2 deep-sleep set from the L2 sleep REA and the cool-skin CPU overrides.
 
 - the budgets: the merged boot-args (the loader line + one space + the k27 0066 ADT tail, the kernel's
   own arithmetic) is < 4095 bytes (the kernel's PIANO_BOOT_ARGS_SIZE - 1) and meets this profile's
-  <= 3900 target; the loader line is <= 999 bytes and fits its budget; the pinned base is
-  still the 3738-byte c17 line minus the ledger-19 fix's frozen piano-rtc-offset plus smp=1 (a drift refuses
-  here, not silently);
+  < 3900 target; the loader line is <= 999 bytes and fits its budget; the pinned base is
+  still the 3738-byte c17 line with the ledger-19 RTC fix and smp=1;
 - the stage-2 set: all nine tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1
   piano-gpu-suspend=1 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0
   piano-dark-idle=15 piano-sleep-sched=1), each exactly once with the exact value;
+- the CPU overrides: the profile and builder edits carry piano-cpufreq-hot=100 and piano-cpufreq-walt=1
+  once each, replacing the historical c17 values of 95 and 0;
 - the prune's soundness: every dropped name is a governed row of tooling/k27/args-governed-defaults.txt
   whose installed value equals the value the line carried (the checker tooling/k27/check-args-defaults.py
   proves the compiled default: this test additionally runs it and requires 0 failed), and no KEEP pin is
@@ -86,10 +86,11 @@ class M2SleepArgs(unittest.TestCase):
 
     def test_budgets(self):
         self.assertEqual(len(' '.join(self.base).encode()), 3738, 'the pinned c17 base drifted')
+        self.assertEqual(self.record['base']['merged_bytes'], 3738)
         merged = len(self.loader.encode()) + 1 + len(self.tail.encode())
         self.assertEqual(merged, self.record['merged_bytes'])
         self.assertLess(merged, boot_args.MERGED_MAX, f'merged {merged} must be < {boot_args.MERGED_MAX}')
-        self.assertLessEqual(merged, 3900, f'merged {merged} misses the <= 3900 target')
+        self.assertLess(merged, 3900, f'merged {merged} misses the < 3900 target')
         self.assertLessEqual(len(self.loader.encode()), 999, 'the loader line must fit the 999 B budget')
         self.assertLessEqual(len(self.loader.encode()), boot_args.line_max(self.loader.split()))
         self.assertLess(len(self.tail.encode()), boot_args.MERGED_MAX)
@@ -119,24 +120,30 @@ class M2SleepArgs(unittest.TestCase):
         self.assertEqual(self.names.get('piano-rtc'), ['1'], 'piano-rtc=1 must stay on the line')
 
     def test_no_duplicates(self):
-        dups = sorted(n for n in self.names if len(self.names[n]) > 1)
-        self.assertEqual(dups, [], 'a duplicated argument name')
+        for line in (self.line, self.loader + ' ' + self.tail):
+            names = [boot_args.name_of(token) for token in line.split()]
+            self.assertEqual(len(names), len(set(names)), 'a duplicated argument name')
 
-    def test_prime_profile_uses_compiled_defaults_and_busy_ratio(self):
+    def test_prime_defaults_and_cool_skin_cpu_overrides(self):
         defaults = {
             'piano-oryon-topology': '1',
             'piano-oryon-prime-first': '1',
             'edge-prime-cpu': '7',
             'piano-cpufreq-hispeed1': '4320',
-            'piano-cpufreq-hot': '95',
         }
-        rows = [row.split('|', 4) for row in m2.GOVERNED.read_text().splitlines() if not row.startswith('#')]
+        rows = [row.split('|', 3)[:3] for row in m2.GOVERNED.read_text().splitlines() if not row.startswith('#')]
         for name, value in defaults.items():
             with self.subTest(name=name):
-                self.assertIn([name, 'A' if name == 'piano-cpufreq-hot' else 'E', value],
-                              [row[:3] for row in rows])
+                self.assertIn([name, 'E', value], rows)
                 self.assertNotIn(name, self.names, 'the daily profile must use this compiled default')
-        self.assertEqual(self.names.get('piano-cpufreq-walt'), ['0'])
+        self.assertIn(['piano-cpufreq-hot', 'A', '95'], rows)
+        self.assertIn(['piano-cpufreq-walt', 'E', '0'], rows)
+        self.assertIn('piano-cpufreq-hot=95', self.base)
+        self.assertIn('piano-cpufreq-walt=0', self.base)
+        self.assertEqual(self.names.get('piano-cpufreq-hot'), ['100'])
+        self.assertEqual(self.names.get('piano-cpufreq-walt'), ['1'])
+        self.assertEqual(self.record['builder']['--arg'],
+                         [*m2.STAGE2, 'piano-cpufreq-hot=100', 'piano-cpufreq-walt=1'])
 
     def test_preset_coupled_gpu_tokens_retained(self):
         base = {boot_args.name_of(x): x.partition('=')[2] for x in self.base}
@@ -197,10 +204,11 @@ class M2SleepArgs(unittest.TestCase):
         self.assertEqual(set(names) & m2.KEEP, set(), 'a KEEP pin inside the drop file')
 
     def test_daily_defaults_survive(self):
-        base_names = {boot_args.name_of(x): x for x in self.base}
+        edits = {boot_args.name_of(x) for x in (*m2.STAGE2, *m2.CPU_OVERRIDES)}
+        excluded = self.drop | m2.RETIRED | edits | {boot_args.PROP}
         for token in self.base:
             name = boot_args.name_of(token)
-            if name in self.drop or name in m2.RETIRED or name in {'piano-sleep-state', boot_args.PROP}:
+            if name in excluded:
                 continue
             self.assertEqual(self.names.get(name), [token.partition('=')[2]],
                              f'daily token {token} regressed')

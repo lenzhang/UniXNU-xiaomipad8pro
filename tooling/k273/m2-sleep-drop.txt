@@ -28,7 +28,6 @@ piano-cpufreq-ac1
 piano-cpufreq-boosts
 piano-cpufreq-burst-ms
 piano-cpufreq-gpu-launch-cap-mhz
-piano-cpufreq-hot
 piano-cpufreq-perf
 piano-dpu
 piano-dpu-clean-skip

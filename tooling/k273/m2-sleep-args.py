@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """The M2 deep-sleep daily ESP boot-args profile (goal M2, REA
 docs/drivers/sleep-wake-audit.md "ONE change"): the installed c17
-daily line plus the stage-2 deep-sleep set, fitted under the merged boot-args budget by pruning the
-governed defaults.
+daily line plus the stage-2 deep-sleep set and the cool-skin CPU overrides, fitted under the merged
+boot-args budget by pruning the governed defaults.
 
   m2-sleep-args.py [--out DIR]     print the profile and its checks (with --out: also write files)
 
@@ -12,12 +12,11 @@ The installed base is the c17 daily ESP record's line and its k27 0066 ADT tail
 INSTALL17.md), pinned below as BASE_LINE / BASE_TAIL with the ledger-19 clock fix applied: the frozen
 piano-rtc-offset=1794397906 (the counter's 2026-11-11 zero point, stale after the 2026-11-23 full-drain
 re-zero) is dropped and piano-rtc=1 kept, so k27 0060 dates the boot from the PMIC's SDAM offset cell
-(179 tokens after adding the renamed ArmCpu selector). The ADT tail requests the guarded 100 C CPU
-junction trip and enables WALT. The stage-2 set is the REA's nine tokens
+(3738 B and 179 tokens after adding the renamed ArmCpu selector). The stage-2 set is the REA's nine tokens
 (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0 piano-dark-idle=15 piano-sleep-sched=1,
-+169 B over the base). The prune fits the profile within its 3900 B target and the kernel's 4095 B
-limit (PIANO_BOOT_ARGS_SIZE - 1).
++169 B over the base). The CPU overrides request the guarded 100 C junction trip and enable WALT.
+The prune fits the profile below its 3900 B target and the kernel's 4095 B limit (PIANO_BOOT_ARGS_SIZE - 1).
 
 The prune: every token on the base line that tooling/k27/args-governed-defaults.txt governs (its
 compiled default equals the installed value, needle-proven by tooling/k27/check-args-defaults.py)
@@ -83,7 +82,7 @@ GOVERNED = D / 'tooling/k27/args-governed-defaults.txt'
 CHECKER = D / 'tooling/k27/check-args-defaults.py'
 
 # The installed c17 daily entry: DarwinBoot's line (with the k27 0066 selector) and the ADT tail it
-# appends, with the cool-skin junction trip and WALT profile overrides below.
+# appends, pinned to the historical values before profile overrides.
 BASE_LINE = (
     'debug=0x14e kt_fixed_zones=120 -no_slto_panic tlto_us=0 -apfs_shared_datavolume offline-apfs-load=1 '
     'owner-staged-apps=1 mac-amfi-launch-permissive=1 union-hide-lower=1 malloc-ranges-off=1 '
@@ -116,13 +115,13 @@ BASE_TAIL = (
     'piano-audio-spk=3 piano-audio-gain=243 piano-audio-miplay=1 piano-camera-pattern=0 '
     'piano-dpu-clean-threads=4 piano-gpu-boost=1 piano-policy-profile=2 piano-cpufreq-perf=1 '
     'piano-cpufreq-cap0=3532 piano-cpufreq-cap1=4320 piano-cpufreq-ac1=4320 piano-cpufreq-boosts=1 '
-    'piano-cpufreq-hot=100 piano-smc=1 piano-gpu-r3b=1 piano-gpu-daily=1 piano-gpu-fullopp=1 '
+    'piano-cpufreq-hot=95 piano-smc=1 piano-gpu-r3b=1 piano-gpu-daily=1 piano-gpu-fullopp=1 '
     'piano-gpu-governor=2 piano-gpu-profile=1 piano-gpu-speedbin=1 piano-gpu-dcvs=1 piano-gpu-maxlevel=14 '
     'piano-gpu-dcvs-max=1100 piano-gpu-dcvs-min=222 piano-gpu-acd=1 piano-gpu-hfi=0 piano-gpu-rails=1 '
     'piano-gpu-ddr=11 piano-gpu-ddr-floor=11 piano-gpu-idle=1 piano-cpufreq-gpu-launch-cap-mhz=967 '
     'piano-thermal=2 piano-thermal-shutdown=1 piano-thermal-adc-s=5 piano-cpufreq-fullopp=1 '
     # Prime hispeed comes from PianoThermal's compiled default and uses the busiest core's busy ratio.
-    'piano-cpufreq-walt=1 piano-cpufreq-burst-ms=400 piano-thermal-fast-ms=5 piano-touch-native=1 '
+    'piano-cpufreq-walt=0 piano-cpufreq-burst-ms=400 piano-thermal-fast-ms=5 piano-touch-native=1 '
     'piano-gpu-mem=paged piano-gpu-wire-workers=3 piano-power-hv=1 piano-power-pdo-mca=1 '
     'piano-power-hv-order=1 piano-power-hv-caps=1 piano-power-qc=1 piano-power-fv-hot=1 '
     'piano-gpu-skin-table=1 piano-policy-lid-arm=1 piano-policy-lid-sleep-ac=0 piano-usb-net-txflow=1 '
@@ -135,6 +134,8 @@ BASE_TAIL = (
 STAGE2 = ('piano-sleep-state=3', 'piano-sleep-rpmh=1', 'piano-llcc-island-live=1', 'piano-gpu-suspend=1',
           'piano-gpu-sleep-ddr=1', 'piano-wcn-sleep-release=1', 'piano-sleep-usb=0', 'piano-dark-idle=15',
           'piano-sleep-sched=1')
+
+CPU_OVERRIDES = ('piano-cpufreq-hot=100', 'piano-cpufreq-walt=1')
 
 # Tokens that leave the profile because their reader's default is now the design's choice. Unlike the prune this is a
 # change of value, not a value-neutral drop (IMPL-WP8): the record names them under 'retired'.
@@ -238,21 +239,19 @@ def build():
         raise SystemExit(f'the pinned base line carries a duplicate name: {sorted(n for n in names if names.count(n) > 1)}')
     base_merged = ' '.join(base)
     drop = pruned_names()
-    stage2_names = [name_of(x) for x in STAGE2]
-    if len(set(stage2_names)) != len(stage2_names):
-        raise SystemExit('STAGE2 carries a duplicate name')
-    # a stage-2 token only fights the prune if the governance file can actually drop it: a
-    # B/C/D/X retention row (the c17.8 section documents the stage-2 tokens that stay explicit)
-    # takes precedence and --drop-args-file never removes it; piano-sleep-state is kept here so
-    # the file's row pinning the old installed value 1 never eats the stage-2 edit to 3.
-    missing = droppable_names() & set(stage2_names) - {'piano-sleep-state'}
-    if missing:
-        raise SystemExit(f'a stage-2 token is itself governed (the prune would fight the edit): {sorted(missing)}')
+    edits = [*STAGE2, *CPU_OVERRIDES]
+    edit_names = {name_of(x) for x in edits}
+    if len(edit_names) != len(edits):
+        raise SystemExit('the M2 profile edits carry a duplicate name')
+    # Governance retention rows and KEEP pins protect explicit edits from the prune.
+    conflicts = droppable_names() & edit_names - KEEP
+    if conflicts:
+        raise SystemExit(f'the governed prune conflicts with M2 profile edits: {sorted(conflicts)}')
 
-    kept = [x for x in base if name_of(x) not in drop and name_of(x) not in set(stage2_names)
-            and name_of(x) != boot_args.PROP and name_of(x) not in RETIRED]
+    excluded = edit_names | set(drop) | RETIRED | {boot_args.PROP}
+    kept = [x for x in base if name_of(x) not in excluded]
     retired = sorted(RETIRED & set(names))
-    line = ' '.join(kept + list(STAGE2))
+    line = ' '.join(kept + edits)
     words = line.split()
     names = [name_of(x) for x in words]
     if len(set(names)) != len(names):
@@ -265,13 +264,12 @@ def build():
     merged_bytes = len(loader.encode()) + 1 + len(tail_text.encode())
     if merged_bytes >= boot_args.MERGED_MAX:
         raise SystemExit(f'the M2 merged args are {merged_bytes} bytes; the kernel takes fewer than {boot_args.MERGED_MAX}')
-    if merged_bytes > 3900:
-        raise SystemExit(f'the M2 merged args are {merged_bytes} bytes; this profile targets <= 3900')
+    if merged_bytes >= 3900:
+        raise SystemExit(f'the M2 merged args are {merged_bytes} bytes; this profile targets fewer than 3900')
 
-    cpu_args = [x for x in base if name_of(x) in {'piano-cpufreq-hot', 'piano-cpufreq-walt'}]
     record = {
         'status': 'HOST_PROFILE_NOT_DEVICE_TESTED', 'kind': 'm2-sleep-args',
-        'about': 'the installed c17 daily line + the stage-2 deep-sleep set (the L2 sleep REA ONE change), '
+        'about': 'the installed c17 daily line with stage-2 deep-sleep and cool-skin CPU overrides, '
                  'fitted under the merged budget by the governed-defaults prune',
         'base': {'from': '20261201-combined17/c17/base/esp-k273-v131y12y-v10-final-poolonly.json',
                  'line_bytes': len(BASE_LINE.encode()), 'tail_bytes': len(BASE_TAIL.encode()),
@@ -282,7 +280,7 @@ def build():
         'tokens': len(words),
         'budgets': {'merged_max': boot_args.MERGED_MAX, 'target': 3900,
                     'line_max': boot_args.line_max(kept_loader)},
-        'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt', '--arg': [*STAGE2, *cpu_args],
+        'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt', '--arg': edits,
                     '--split': True},
     }
     return line, loader, tail_text, record
@@ -312,7 +310,7 @@ def main():
     line, loader, tail_text, record = build()
     print(f'line  ({len(loader.encode()):4d} B): {loader}')
     print(f'tail  ({len(tail_text.encode()):4d} B): {tail_text}')
-    print(f'merged: {record["merged_bytes"]} B of {record["budgets"]["merged_max"]} (target <= '
+    print(f'merged: {record["merged_bytes"]} B of {record["budgets"]["merged_max"]} (target < '
           f'{record["budgets"]["target"]}), {record["tokens"]} tokens, {len(record["drop"])} governed tokens pruned')
     if a.out:
         a.out.mkdir(parents=True, exist_ok=True)
