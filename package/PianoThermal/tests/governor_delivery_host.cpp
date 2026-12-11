@@ -218,14 +218,14 @@ constexpr uint32_t kOpp[2][16] = {
   CHECK(!read(915, 310));
   CHECK(!read(915, 390));
   CHECK(!read(940, 400));
-  CHECK(!read(940, 410));  // a longer excursion resets the cool dwell
-  CHECK(!read(915, 420));
-  CHECK(!read(915, 510));
-  CHECK(read(950, 520) && g.enforce(power, true) == 13);
-  CHECK(read(920, 530, false) && g.enforce(power, true) == 0);
-  CHECK(!read(910, 540));
-  CHECK(!read(1200, 545, true, true) && g.enforce(power, true) == 0);
-  CHECK(!read(910, 645));  // the critical cut cleared the recovery dwell
+  CHECK(!read(940, 430));  // an excursion extending past the 40 ms bridge resets the cool dwell
+  CHECK(!read(915, 440));
+  CHECK(!read(915, 530));
+  CHECK(read(950, 540) && g.enforce(power, true) == 13);
+  CHECK(read(920, 550, false) && g.enforce(power, true) == 0);
+  CHECK(!read(910, 560));
+  CHECK(!read(1200, 565, true, true) && g.enforce(power, true) == 0);
+  CHECK(!read(910, 665));  // the critical cut cleared the recovery dwell
 }
 
 static void testBus()

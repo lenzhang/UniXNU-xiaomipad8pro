@@ -25,6 +25,8 @@
 // sits 1 C under the TS1 figure. A skin fault takes the ceiling rung, as Perf.h's skinFaultCap does today.
 #ifndef PIANO_THERMAL_ENVELOPE_H
 #define PIANO_THERMAL_ENVELOPE_H
+#include <sys/errno.h>
+#include "Cluster.h"
 #include "Perf.h"
 
 namespace pianothermal::perf {
@@ -90,6 +92,27 @@ enum class BatteryHeat : uint8_t { normal = 0, warm = 1, hot = 2, critical = 3 }
 inline bool coolJunctionRecovery(bool highPower, const Skin &skin, BatteryHeat battery)
 {
   return highPower && skin.valid && skin.milliC < kCoolRecoverySkinMilli && battery == BatteryHeat::normal;
+}
+
+constexpr int32_t kStockJunctionDeci = 950;
+constexpr int kMinJunctionC = 85, kMaxJunctionC = 102;
+
+inline int32_t stockCappedJunction(int32_t hotDeci) { return hotDeci > kStockJunctionDeci ? kStockJunctionDeci : hotDeci; }
+
+inline int cpuHotWriteError(bool root, int hotC)
+{
+  if (!root) return EPERM;
+  return hotC < kMinJunctionC || hotC > kMaxJunctionC ? EINVAL : 0;
+}
+
+// Above the stock junction trip, both the higher trip and its recovery threshold require strong AC.
+inline ClusterTrips junctionEnvelope(ClusterTrips trips, bool highPowerEnvelope, const Skin &skin, BatteryHeat battery,
+                                     PowerState power)
+{
+  const bool elevated = trips.hotDeci > kStockJunctionDeci;
+  trips.coolRecovery = coolJunctionRecovery(highPowerEnvelope && (!elevated || power == PowerState::acStrong), skin, battery);
+  if (!trips.coolRecovery) trips.hotDeci = stockCappedJunction(trips.hotDeci);
+  return trips;
 }
 inline const char *batteryHeatName(BatteryHeat h)
 {

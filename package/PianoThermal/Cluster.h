@@ -21,12 +21,12 @@ struct ClusterTrips {
   int32_t releaseDeci = 0;   // 0: the trip - 5 C (a ceiling) or each sensor's passive trip - its hysteresis (the stock trips)
   int32_t cutDeci = 0;       // 0: each sensor's critical trip - marginDeci
   int32_t marginDeci = 100;
+  bool coolRecovery = false;
 };
 
 constexpr int32_t kNearDeci = 100;          // fast polling within 10 C of a trip
 constexpr int32_t kCeilingDeci = 900;       // the original P9 90 C ceiling used in host tests
 constexpr int32_t kCeilingHystDeci = 50;    // its default release: 5 C under it
-constexpr int32_t kCoolRecoveryDeci = 920;  // full-OPP recovery in the cool High Power envelope
 constexpr int32_t kCoolRecoveryMarginDeci = 30;  // the automatic release point needs 3 C under the trip
 
 // One sensor's trip and release point under the trips T: the ceiling (never above the zone's stock passive trip) or the stock
@@ -39,15 +39,9 @@ inline int32_t sensorRelease(const Sensor &sn, const ClusterTrips &t)
 {
   const int32_t hot = sensorHot(sn, t);
   int32_t release = t.releaseDeci ? t.releaseDeci : t.hotDeci ? t.hotDeci - kCeilingHystDeci : sn.passiveDeci - sn.passiveHystDeci;
+  if (t.coolRecovery && release < hot - kCoolRecoveryMarginDeci) release = hot - kCoolRecoveryMarginDeci;
   if (release >= hot) release = hot - (sn.passiveHystDeci > 0 ? sn.passiveHystDeci : kCeilingHystDeci);
   return release;
-}
-
-// Whether the automatic full-OPP release point (kCoolRecoveryDeci) serves the ceiling hotDeci: the stock trips (0), or a ceiling at
-// least kCoolRecoveryMarginDeci above it (95 C, the default). 93 or 94 C would recover one degree under their step-down point.
-inline bool coolRecoveryUnderTrip(int32_t hotDeci)
-{
-  return !hotDeci || hotDeci >= kCoolRecoveryDeci + kCoolRecoveryMarginDeci;
 }
 
 inline ThermalInput clusterThermal(const Monitor &m, unsigned cluster, const ClusterTrips &t, bool critical)

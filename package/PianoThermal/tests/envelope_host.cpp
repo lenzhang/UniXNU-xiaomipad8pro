@@ -11,7 +11,6 @@
 #include <memory>
 #include <cstdio>
 #include <initializer_list>
-#include <string>
 
 using namespace pianothermal;
 using namespace pianothermal::perf;
@@ -185,9 +184,9 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
   }
   for (unsigned c = 0; c < 2; ++c) {
     const Sensor &sensor = kMap[c].sensors[kMap[c].cpuFirst];
-    for (int32_t release : {870, kCoolRecoveryDeci}) {
-      const ClusterTrips trips{950, release};
-      CHECK(sensorHot(sensor, trips) == 950 && sensorRelease(sensor, trips) == release);
+    for (bool highPower : {false, true}) {
+      const ClusterTrips trips = junctionEnvelope({950, 870}, highPower, cool, BatteryHeat::normal, PowerState::acStrong);
+      CHECK(sensorHot(sensor, trips) == 950 && sensorRelease(sensor, trips) == (highPower ? 920 : 870));
       const uint32_t *levels = c ? kNcc1 : kNcc0;
       auto gStorage = std::make_unique<Governor>();
       auto &g = *gStorage;
@@ -203,21 +202,55 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
       CHECK(sample(951, 20) && g.limit() == 13);
       CHECK(!sample(920, 25) && !sample(920, 125) && g.limit() == 13);
       CHECK(!sample(919, 130));
-      CHECK(sample(905, 230) == (release == kCoolRecoveryDeci));
-      CHECK(g.limit() == (release == kCoolRecoveryDeci ? 14u : 13u));
+      CHECK(sample(905, 230) == highPower);
+      CHECK(g.limit() == (highPower ? 14u : 13u));
       CHECK(sample(850, 235, false) && g.limit() == 0);
     }
   }
 }
 
-// The automatic full-OPP release point against the ceiling piano-cpufreq-hot: it serves the stock trips (0) or a ceiling at least
-// kCoolRecoveryMarginDeci above 92 C (95 C, the default); 93 or 94 C would recover one degree under their step-down point.
-[[gnu::noinline]] static void testCoolRecoveryUnderTrip()
+[[gnu::noinline]] static void testElevatedJunctionEnvelope()
 {
-  CHECK(kCoolRecoveryDeci + kCoolRecoveryMarginDeci == 950);   // the default 95 C ceiling keeps the 92 C point: unchanged
-  CHECK(coolRecoveryUnderTrip(0));                             // the stock trips
-  for (int32_t hot = 400; hot <= 1180; hot += 10)              // every reachable ceiling (piano-cpufreq-hot clamps 40..118 C)
-    CHECK(coolRecoveryUnderTrip(hot) == (hot >= 950));
+  const Skin cool{true, 40499, kSkinMask};
+  const ClusterTrips requested{1000, 870};
+  const auto strong = PowerState::acStrong;
+  const auto normal = BatteryHeat::normal;
+  const ClusterTrips raised = junctionEnvelope(requested, true, cool, normal, strong);
+  CHECK(raised.coolRecovery);
+  for (unsigned c = 0; c < 2; ++c) {
+    const Controller &ctl = kMap[c];
+    for (unsigned s = ctl.cpuFirst; s <= ctl.cpuLast; ++s) {
+      const Sensor &zone = ctl.sensors[s];
+      CHECK(zone.passiveDeci >= 1050 && sensorHot(zone, raised) == 1000 && sensorRelease(zone, raised) == 970);
+    }
+  }
+  auto lowerPassive = kMap[1].sensors[kMap[1].cpuFirst];
+  lowerPassive.passiveDeci = 990;
+  CHECK(sensorHot(lowerPassive, raised) == 990 && sensorRelease(lowerPassive, raised) == 960);
+  CHECK(sensorRelease(lowerPassive, junctionEnvelope({1000, 965}, true, cool, normal, strong)) == 965);
+
+  const auto &zone = kMap[1].sensors[kMap[1].cpuFirst];
+  const auto checkFallback = [&](ClusterTrips trips) {
+    CHECK(!trips.coolRecovery && sensorHot(zone, trips) == 950 && sensorRelease(zone, trips) == 870);
+  };
+  checkFallback(junctionEnvelope(requested, true, {true, 40500, kSkinMask}, normal, strong));
+  checkFallback(junctionEnvelope(requested, true, {true, 41200, kSkinMask}, normal, strong));
+  checkFallback(junctionEnvelope(requested, true, {false, 0, 0}, normal, strong));
+  checkFallback(junctionEnvelope(requested, false, cool, normal, strong));
+  checkFallback(junctionEnvelope(requested, true, cool, normal, PowerState::acWeak));
+  checkFallback(junctionEnvelope(requested, true, cool, normal, PowerState::batteryHigh));
+  checkFallback(junctionEnvelope(requested, true, cool, BatteryHeat::warm, strong));
+  const ClusterTrips battery95 = junctionEnvelope({950, 870}, true, cool, normal, PowerState::batteryHigh);
+  CHECK(battery95.coolRecovery && sensorRelease(zone, battery95) == 920);
+
+  for (int hot : {-1, 0, 84, 103, 118}) {
+    CHECK(cpuHotWriteError(true, hot) == EINVAL);
+    CHECK(cpuHotWriteError(false, hot) == EPERM);
+  }
+  for (int hot : {85, 95, 100, 102}) {
+    CHECK(cpuHotWriteError(true, hot) == 0);
+    CHECK(cpuHotWriteError(false, hot) == EPERM);
+  }
 }
 
 // A model of the limit cycle an explicit 93 C trip with the 92 C automatic release would trade: sustained load at the top OPP
@@ -261,43 +294,52 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
   const Sensor &sensor = kMap[1].sensors[kMap[1].cpuFirst];
   // The old rule at 93 C: step down at 93, full-OPP recovery under 92: 1 C of hysteresis with noise and the load that follows
   // every recovery; the model flips the limited/unlimited state 21 times over the 240 polls.
-  const ClusterTrips oldTrips{930, kCoolRecoveryDeci};
+  const ClusterTrips oldTrips{930, 920};
   CHECK(sensorHot(sensor, oldTrips) == 930 && sensorRelease(sensor, oldTrips) == 920);
   const CycleResult old = runCoolRecoveryCycle(oldTrips);
   CHECK(old.polls == 240 && old.flips == 21 && old.stepDowns == 11 && old.recoveries == 10);
-  // The new rule at 93 C: the ordinary release point, 88 C, at least 3 C under the trip; the same samples settle after the
-  // first step-down: no limit cycle, no recovery.
-  const ClusterTrips newTrips{930, 0};
+  // At a 93 C trip, 90 C release leaves the same samples settled after the first step-down.
+  const Skin cool{true, 40499, kSkinMask};
+  const ClusterTrips newTrips = junctionEnvelope({930, 870}, true, cool, BatteryHeat::normal, PowerState::acStrong);
   const int32_t newRelease = sensorRelease(sensor, newTrips);
-  CHECK(newRelease == 880 && newRelease <= 930 - kCoolRecoveryMarginDeci);
+  CHECK(newRelease == 900 && newRelease == 930 - kCoolRecoveryMarginDeci);
   const CycleResult settled = runCoolRecoveryCycle(newTrips);
   CHECK(settled.flips == 1 && settled.stepDowns == 1 && settled.recoveries == 0);
-  // 94 C: the ordinary release is 89 C. The default 95 C keeps the 92 C point with a margin of exactly 3 C: unchanged.
-  CHECK(sensorRelease(sensor, ClusterTrips{940, 0}) == 890);
-  const ClusterTrips def{950, kCoolRecoveryDeci};
-  CHECK(sensorRelease(sensor, def) == kCoolRecoveryDeci && 950 - kCoolRecoveryDeci == kCoolRecoveryMarginDeci);
+  const ClusterTrips trips94 = junctionEnvelope({940, 870}, true, cool, BatteryHeat::normal, PowerState::acStrong);
+  CHECK(sensorRelease(sensor, trips94) == 910);
 }
 
-// PianoThermal.cpp is the kext's, not compiled here: pin its text. cpuTick selects the automatic release through the helper, and
-// the rule's old expression is gone (a scratch copy with it put back is the mutant this kills). The source is found from the
-// tests directory (the build line above) or the repository's root (the CI's entry).
-[[gnu::noinline]] static void testCoolRecoveryCallSite()
+[[gnu::noinline]] static void testDiscoveryTickRecovery(unsigned cluster)
 {
-  const char *candidates[] = {"../PianoThermal.cpp", "package/PianoThermal/PianoThermal.cpp"};
-  std::string text;
-  for (const char *path : candidates) {
-    if (FILE *file = std::fopen(path, "r")) {
-      auto buffer = std::make_unique<char[]>(4096);
-      size_t n;
-      while ((n = std::fread(buffer.get(), 1, 4096, file)) > 0)
-        text.append(buffer.get(), n);
-      std::fclose(file);
-      break;
-    }
-  }
-  CHECK(!text.empty());
-  CHECK(text.find("coolRecoveryUnderTrip(trips.hotDeci)") != std::string::npos);
-  CHECK(text.find("trips.hotDeci > kCoolRecoveryDeci") == std::string::npos);
+  constexpr auto power = PowerSource::external;
+  constexpr auto strong = PowerState::acStrong;
+  constexpr auto normal = BatteryHeat::normal;
+  constexpr uint64_t tick = ActivityCadence::kHighPowerIdleMs;
+  const Skin cool{true, 40499, kSkinMask};
+  ClusterTrips trips = junctionEnvelope({1000, 870}, true, cool, normal, strong);
+  auto governor = std::make_unique<Governor>();
+  GovernorConfig config;
+  config.stepMs = 5;
+  config.riseMs = 100;
+  governor->init(CpuMode::govern, config, cluster ? kNcc1 : kNcc0, 16, 13, 15);
+  governor->setRuntimeCaps(false, 0, kTop[cluster], true);
+  governor->setBridgeReleaseBand(trips.coolRecovery);
+  const auto &zone = kMap[cluster].sensors[kMap[cluster].cpuFirst];
+  const auto sample = [&](int32_t junction, uint64_t poll) {
+    governor->thermal({true, junction - sensorHot(zone, trips), junction - sensorRelease(zone, trips), false}, 5 + poll * tick);
+    return governor->enforce(power, true);
+  };
+  CHECK(tick == 20);
+  CHECK(sample(1000, 0) == 14 && sample(1001, 1) == 13);
+  CHECK(sample(880, 2) == 13 && sample(960, 3) == 13 && sample(950, 4) == 13);
+  CHECK(sample(970, 5) == 13 && sample(960, 6) == 13);  // 40 ms excluded from dwell
+  CHECK(sample(960, 7) == 13 && sample(930, 8) == 13 && sample(960, 9) == 14);
+  for (uint64_t poll = 10; poll < 14; ++poll) CHECK(sample(960, poll) == 14);
+  CHECK(sample(960, 14) == 15 && governor->khz(governor->level()) == kTop[cluster]);
+  trips = junctionEnvelope({1000, 870}, true, {true, 40500, kSkinMask}, normal, strong);
+  governor->setBridgeReleaseBand(trips.coolRecovery);
+  CHECK(sample(960, 15) == 14);
+  CHECK(sample(940, 16) == 14 && sample(940, 22) == 14);  // 94 C cannot accrue dwell under the ordinary 87 C release
 }
 
 [[gnu::noinline]] static void testBatteryGuard()
@@ -573,9 +615,10 @@ int main()
   testSkinApproach();
   testJunctionTrips();
   testCoolJunctionRecovery();
-  testCoolRecoveryUnderTrip();
+  testElevatedJunctionEnvelope();
   testCoolRecoveryLimitCycle();
-  testCoolRecoveryCallSite();
+  testDiscoveryTickRecovery(0);
+  testDiscoveryTickRecovery(1);
   testBatteryGuard();
   testModel();
   testGpuPowerState();

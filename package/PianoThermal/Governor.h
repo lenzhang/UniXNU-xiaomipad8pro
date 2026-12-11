@@ -387,6 +387,8 @@ class Governor {
   {
     const uint8_t before = limit_;
     const unsigned top = count_ - 1u;
+    const uint64_t bridgeMs = 2ull * (config_.stepMs > ActivityCadence::kHighPowerIdleMs
+                                     ? config_.stepMs : ActivityCadence::kHighPowerIdleMs);
     if (!in.valid || in.cut) {
       limit_ = 0;
       resetCooling();
@@ -403,7 +405,7 @@ class Governor {
       } else if (coolPaused_) {
         const uint64_t gap = nowMs - coolLastMs_;
         // Exclude the entire gap from the cool dwell. Longer excursions restart it.
-        coolSinceMs_ = gap <= 2ull * config_.stepMs ? coolSinceMs_ + gap : nowMs;
+        coolSinceMs_ = gap <= bridgeMs ? coolSinceMs_ + gap : nowMs;
       }
       coolPaused_ = false;
       coolLastMs_ = nowMs;
@@ -411,7 +413,7 @@ class Governor {
         ++limit_;
         coolSinceMs_ = nowMs;
       }
-    } else if (bridgeReleaseBand_ && cooling_ && nowMs >= coolLastMs_ && nowMs - coolLastMs_ < 2ull * config_.stepMs) {
+    } else if (bridgeReleaseBand_ && cooling_ && nowMs >= coolLastMs_ && nowMs - coolLastMs_ < bridgeMs) {
       coolPaused_ = true;
     } else {
       resetCooling();
