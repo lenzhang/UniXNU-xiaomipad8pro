@@ -61,7 +61,7 @@ Live root sysctls (`machdep.piano_usbc.<name>`; -1 = the boot value, i.e. today'
 | `renew`, `reset` | write 1 | - |
 | `state` | read: the plan, the leases and every switch on one line | - |
 
-Structural parts stay boot-only: the KC (`PIANO_KEXT_PROFILE=usbhost-a2`), `piano-usbhost=4 -handoff=6 -a2=1 -smmu=2`, PianoDwc3's
+Structural parts stay boot-only: the KC (`PIANO_KEXT_PROFILE=usbhost-a2`), `piano-usbhost=4 -handoff=6 -a2=1 -smmu=2 -qmp-init=1`, PianoDwc3's
 hand-off, `piano-dp=2 piano-dp-train=1 piano-dp-live=1`, the DP stream structure and the DPU display profile. The DP live/stream
 profiles no longer exclude `piano-usb=2`, a host loan, UOR or `piano-sleep=1`: on a boot with sleep, DP is admitted only while
 `pmset disablesleep 1` holds (the root domain's `SleepDisabled`). Host tests: `package/PianoPower/tests/arbiter_host.cpp`,
@@ -320,7 +320,7 @@ a build output.
 |---:|---|---|
 | 292 | desired/default power state = 3 (on) | with no Apple Type-C transport, an idle root port would let the controller fall to a state nothing wakes it from; our role manager creates it only while a peripheral is on the cable |
 | 419 | 64-bit read: two 32-bit loads, low half first | symmetry with the write; one 8-byte access is not promised by this controller |
-| 421 | 64-bit write: high half first, barrier, low half, barrier | Linux's `write-64-hi-lo-quirk` for every DWC3 host. **The base class's 64-bit write reaches a 4-byte helper in this collection**, so a ring above 4 GiB would be latched with half an address; `regOr64` / `regAnd64` dispatch through 419 and 421, so these two fix them too |
+| 421 | 64-bit write: high half first, `dmb ishst`, low half, `dmb ishst` | Linux's `write-64-hi-lo-quirk` for every DWC3 host. **The base class's 64-bit write reaches a 4-byte helper in this collection**, so a ring above 4 GiB would be latched with half an address; `regOr64` / `regAnd64` dispatch through 419 and 421, so these two fix them too |
 
 Nothing else moves into the class: the window, the interrupt, the role switch, the PHY, VBUS, clocks, the SMMU route and the
 halted/reset controller stay in `PianoUsbHost` (§6.5a). `AppleUSBXHCIARM` and the SoC leaves are **not** the base class (they want
@@ -413,16 +413,15 @@ mid-switch and the switch stops before the glue store). Order:
     selection stays (PianoDwc3 selects it too). Else the core stays in the host role until the next boot.
 
 Not done at level 5 (on purpose): the eUSB2 repeater's host clock force (an SPMI write: owner check first; Linux's workaround for L2
-entry, not needed for a connection), the QMP PHY (H7; §6.2b brings it up behind its opt-in argument), SUN's other stock host values,
+entry, not needed for a connection), SUN's other stock host values,
 GCTL.DSBLCLKGTNG (left as found), any interrupt, any role lock shared with other kexts (level 5 is the only writer: PianoDwc3 off or
 time-separated, §7).
 
-#### 6.2b The opt-in SuperSpeed bring-up (`QmpPhy.h`, host-tested by `tests/qmp_host.cpp`, 2026-12-02)
+#### 6.2b SuperSpeed bring-up (`QmpPhy.h`, host-tested by `tests/qmp_host.cpp`, 2026-12-02)
 
-`piano-usbhost-qmp-init=1` (default **0**) brings the QMP USB3 PHY up natively for a host session (5 Gbit/s; the ceiling is Gen 1,
-§2.2 — nothing on this port demonstrates 10). With the argument absent or 0 the bring-up is never called and the UTMI-as-PIPE loan
-is byte-identical to before it existed (zero QMP/mux/EXTRA_INP writes). The sequence (the Linux `phy-qcom-qmp-combo.c`
-sm8750/v8 configuration and `dwc3-qcom.c`'s pipe selection, read as behaviour; the word lists live in `UsbHostHw.h`):
+`piano-usbhost-qmp-init=1` (default **1**) brings the QMP USB3 PHY up natively for a host session (5 Gbit/s; the ceiling is Gen 1,
+§2.2). Setting the argument to 0 skips QMP bring-up and keeps the UTMI-as-PIPE loan. The sequence follows the Linux
+`phy-qcom-qmp-combo.c` sm8750/v8 configuration and `dwc3-qcom.c`'s pipe selection. The word lists live in `UsbHostHw.h`.
 
 1. **Power/clocks** — GDSC `0x50018` on (SW_COLLAPSE off, the 2/2/2 waits, RETAIN_FF, PWR_ON polled 10 ms), aux `0x39064` and
    com_aux `0x39068` branches, TCSR USB3 clkref (enable bit 0); both BCRs `0x50000`/`0x50008` pulsed (assert, 20 µs, deassert).
@@ -605,12 +604,12 @@ real Apple loans require `piano-sleep-cancel=1`.
 | `piano-usbhost-back=S` | 0 | levels 5/6: the host session lasts S s, then back to device mode; 0 stays in the host role until the next boot |
 | `piano-usbhost-csr=0/1/2` | 2 | GCTL.CORESOFTRESET on the role change: never, always, Linux's rule |
 | `piano-usbhost-utmi=0/1` | 1 | the UTMI clock as PIPE clock (high speed only) |
-| `piano-usbhost-qmp-init=0/1` | 0 | **strictly opt-in** (§6.2b): 1 brings the QMP USB3 PHY up for a host session (SuperSpeed, both orientations, the real PIPE; a failed ready poll unwinds to UTMI); 0 keeps the UTMI loan byte-identical |
+| `piano-usbhost-qmp-init=0/1` | 1 | §6.2b. 1 brings the QMP USB3 PHY up for a host session (SuperSpeed, both orientations, the real PIPE; a failed ready poll unwinds to UTMI); 0 keeps the UTMI loan byte-identical |
 | `piano-usbhost-reset=0/1` | 0 | level 5: reset a connected USB 2 port (enabled + speed); 0 connection only |
 | `piano-usbhost-smmu=0/1/2` | 1 at level 5, 2 at 6 | stream 0x40: untouched, bypass bank, identity-mapped write-back bank; a failure refuses host mode |
 | `piano-usbhost-slots=N` | 8 | MaxSlotsEn of our probe |
 | `piano-usbhost-attach=0/1/2/3` | 1 | level 6: the nub only, the personality, an allocation by name, **3** the personality and then the allocation if nothing matched within 10 s (one boot answers both) |
-| `piano-usbhost-a2=0/1` | 0 | level 6: 0 Apple's `AppleUSBXHCI` itself (path A1); 1 our `PianoXhciHost` subclass (path A2, §5.4), which needs a `PIANO_USBHOST_A2=1` collection |
+| `piano-usbhost-a2=0/1` | 1 | level 6: 0 Apple's `AppleUSBXHCI` itself (path A1); 1 our `PianoXhciHost` subclass (path A2, §5.4), which needs a `PIANO_USBHOST_A2=1` collection |
 | `piano-usbhost-irq=0/1` | 1 | level 6: polled every 1 ms, SPI 133 (polled anyway when the INTID is taken) |
 | `piano-usbhost-probe=0/1` | 1 | level 6: our No-Op probe before Apple's driver (and in `-handoff=6`'s host sessions) |
 | `piano-usbhost-handoff=0/5/6` | 0 | levels 3/4: **the role switch**: 0 the decision published only ("would switch"); 5 host sessions with our probe; 6 with Apple's xHCI on the nub (`PIANO_USBHOST_STACK=1`). With `piano-usb>=2` it also needs PianoDwc3's `piano-usb-handoff=1`, else refused at start |

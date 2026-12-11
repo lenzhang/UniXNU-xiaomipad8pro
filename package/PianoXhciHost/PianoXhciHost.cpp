@@ -8,7 +8,7 @@
 //             is the Type-C transport's cable report, which this provider does not have. Our role manager only creates this
 //             controller while a peripheral is on the cable (docs/drivers/usb-host.md §6.1).
 //   slot 419  the 64-bit register read: two 32-bit loads, low half first.
-//   slot 421  the 64-bit register write: the high half first, then the low half, each followed by a barrier - Linux's
+//   slot 421  the 64-bit register write: the high half first, then the low half, each followed by a store barrier - Linux's
 //             `write-64-hi-lo-quirk`, which every DWC3 host carries. The base class of this collection reaches a **4-byte** write
 //             helper for 64-bit registers (private evidence notes §1), so a ring above 4 GiB would be latched
 //             with half an address without this override; the read/modify/write accessors dispatch through slots 419 and 421, so
@@ -50,7 +50,7 @@ struct Window {
   volatile uint32_t *at;
   uint32_t load(uint64_t offset) { return at[offset / 4]; }
   void store(uint64_t offset, uint32_t value) { at[offset / 4] = value; }
-  void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
+  void barrier() { __asm__ volatile("dmb ishst" ::: "memory"); }
 };
 
 // Evidence for the first tablet boot at no cost in the steady state: the first few accesses of each kind only. Those are the ones

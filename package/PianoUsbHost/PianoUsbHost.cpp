@@ -34,7 +34,7 @@
 // Levels 5 and 6 refuse while PianoDwc3 owns the controller (piano-usb >= 2), except level 5 with piano-usbhost-back=S and a
 // piano-usb-delay that starts PianoDwc3's takeover at least 30 s after the host session ends (a hand-off by time, no PianoDwc3 code).
 // Other arguments: piano-usbhost-delay=S (wait first, default 0), piano-usbhost-xhci=0|1|2 (default 1; 2 walks the xHCI registers
-// in device mode too), piano-usbhost-qmp=0 (skip the PHY), piano-usbhost-qmp-init=1 (strictly opt-in, default 0: a host session
+// in device mode too), piano-usbhost-qmp=0 (skip the PHY), piano-usbhost-qmp-init=0|1 (default 1: a host session
 // brings the QMP USB3 PHY up natively - the SuperSpeed lanes, the real PIPE clock and the Type-C port-select in both plug
 // orientations; a failed PHYSTATUS poll unwinds to the plain UTMI loan, QmpPhy.h; the session holds the lease word's USB3 route
 // and releases it on the way back), piano-usbhost-spmi=0|1 (default 1, 0 when piano-power is set: PianoPower
@@ -44,8 +44,8 @@
 // (default 1), -reset=0|1 (a connected USB 2 port reset, default 0), -smmu=0|1|2 (none, bypass, identity; default 1 at level 5,
 // 2 at level 6), -slots=N (default 8); level 6: -attach=0|1|2 (nub only, the personality, a direct allocation; default 1),
 // -irq=0|1 (polled, SPI 133; default 1; -attach=3 tries the personality and then the allocation, one boot for both),
-// -probe=0|1 (our No-Op probe before Apple's driver, default 1), -a2=0|1 (default 0:
-// Apple's class itself; 1: our PianoXhciHost subclass, which needs a PIANO_USBHOST_A2=1 collection).
+// -probe=0|1 (our No-Op probe before Apple's driver, default 1), -a2=0|1 (default 1:
+// our PianoXhciHost subclass, which needs a PIANO_USBHOST_A2=1 collection; 0: Apple's class itself).
 // The real path (levels 3/4 with piano-usbhost-handoff=6, no piano-usbhost-test-loan; U1, the first real-device session): a fresh UCSI snapshot that says a
 // UFP partner (a device, a hub, a dock's data side) lends the controller to Apple's xHCI for at most piano-usbhost-back s; the unplug,
 // a role change, a stale snapshot or the deadline gives it back to PianoDwc3. By default only while we source VBUS (an OTG adapter, a
@@ -77,7 +77,7 @@
 #include "UsbHostLog.h"
 #include "UsbHostSurvey.h"
 #include "XhciHost.h"
-#include "QmpPhy.h"           // the opt-in QMP USB3 bring-up (piano-usbhost-qmp-init=1)
+#include "QmpPhy.h"           // the default QMP USB3 bring-up (piano-usbhost-qmp-init=1)
 #include "SmmuIdentity.h"
 #include "NubIrqGate.h"
 #include "AppleDmaReadback.h"
@@ -1605,8 +1605,8 @@ void hostSession(char *line, size_t size)
   gHostDeadline = session ? nowMs() + uint64_t(session) * 1000 : 0;
   QmpSession qmp;
   bool usb2Lease = false;   // the UTMI fallback's own claim: a session never switches the PIPE without holding the lease word
-  if (gArgs.qmpInit) {   // strictly opt-in: claim the lease word's USB3 route first (DP4 or another USB3 route refuses); a
-    qmp.flipped = gpio61High();   // refused USB3 claim puts the session on the UTMI loan - which holds USB2HOST, or is refused
+  if (gArgs.qmpInit) {   // claim the USB3 route first. When DP4 or another USB3 session holds it,
+    qmp.flipped = gpio61High();   // fall back to the UTMI loan if we can claim USB2HOST
     if ((qmp.leased = piano_usbc_combo_lease.claimUsb3(qmp.flipped)))
       note("qmp: the lease word holds the USB3 route (%s)", qmp.flipped ? "flipped" : "normal");
     else if ((usb2Lease = piano_usbc_combo_lease.claimUsb2Host()))
@@ -2130,7 +2130,7 @@ struct LiveHost {
   Eusb2Repeater repeater;
   RepeaterSpmi repeaterBus;
   bool repeaterArmed = false;   // machdep.piano_usbc.repeater as the loan began (its exit restores what its entry forced)
-  QmpSession qmp;               // the opt-in SuperSpeed bring-up (piano-usbhost-qmp-init=1; empty otherwise)
+  QmpSession qmp;               // the session's SuperSpeed bring-up (piano-usbhost-qmp-init=1; empty otherwise)
 };
 LiveHost gLive;
 

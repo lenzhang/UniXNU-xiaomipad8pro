@@ -27,8 +27,8 @@ template <class Regs> uint64_t read64(Regs &r, uint64_t offset)
   return uint64_t(low) | uint64_t(high) << 32;
 }
 
-// A 64-bit register write as two 32-bit stores, the high half first, each followed by a barrier so the controller cannot see them
-// in the other order (Linux's write-64-hi-lo-quirk).
+// The first store barrier orders the high word before the low word on Normal-NC MMIO. The second orders the low word
+// before a later MMIO store, such as a doorbell. The ARM64 register file uses DMB ISHST for both.
 template <class Regs> void write64(Regs &r, uint64_t offset, uint64_t value)
 {
   r.store(offset + 4, uint32_t(value >> 32));

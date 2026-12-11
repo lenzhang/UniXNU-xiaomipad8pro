@@ -89,6 +89,13 @@ int main()
     CHECK(r.trace == want);
     CHECK(pianoxhci::read64(r, 0x18) == 0x00102000ull);
   }
+  {   // An ERDP acknowledgement orders both halves before a subsequent doorbell store.
+    Regs r;
+    pianoxhci::write64(r, 0x78, 0x00000008c0001008ull);
+    r.store(0x1000, 1);
+    const std::vector<Access> want = {{'w', 0x7c, 8}, {'b', 0, 0}, {'w', 0x78, 0xc0001008u}, {'b', 0, 0}, {'w', 0x1000, 1}};
+    CHECK(r.trace == want);
+  }
   std::printf("%s: reg64_host\n", failures ? "FAILED" : "ok");
   return failures ? 1 : 0;
 }
