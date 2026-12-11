@@ -1626,9 +1626,19 @@ int sysctlGpuPowerState(struct sysctl_oid *oidp, void *, int, struct sysctl_req 
   int value = int(__atomic_load_n(&gPowerStateInForce, __ATOMIC_ACQUIRE) & 0xffu);   // the state in force (battery-strict reads 2)
   return sysctl_handle_int(oidp, &value, 0, req);
 }
+int sysctlGpuAcIdleHold(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(adreno830_dcvs_ac_idle_hold());
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0) return EINVAL;
+  const int result = adreno830_dcvs_set_ac_idle_hold(uint32_t(value));
+  return result == -2 ? EINVAL : result ? EAGAIN : 0;
+}
 void registerGpuPowerPolicy()
 {
   static struct sysctl_oid oid[4];
+  static struct sysctl_oid idleHold;
   static const char *const names[4] = {"piano_gpu_ac_floor", "piano_gpu_lpm_cap", "piano_gpu_battery_strict_pct",
                                        "piano_gpu_power_state"};
   static const char *const texts[4] = {
@@ -1644,6 +1654,11 @@ void registerGpuPowerPolicy()
     oid[i].oid_name=names[i];oid[i].oid_handler=i<3?sysctlGpuPowerMhz:sysctlGpuPowerState;oid[i].oid_fmt="I";
     oid[i].oid_descr=texts[i];oid[i].oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid[i]);
   }
+  idleHold.oid_parent=&sysctl__machdep_children;idleHold.oid_number=OID_AUTO;
+  idleHold.oid_kind=int(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED|CTLFLAG_OID2);
+  idleHold.oid_name="piano_gpu_ac_idle_hold_ms";idleHold.oid_handler=sysctlGpuAcIdleHold;idleHold.oid_fmt="I";
+  idleHold.oid_descr="Extend the GPU submission idle threshold while the power floor is active (0: default, max 2000 ms)";
+  idleHold.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&idleHold);
 }
 // ---- the idle votes at run time (A830Idle.h; machdep.piano_gpu_idle_votes, machdep.piano_gpu_idle_votes_state) ------------------
 // idle-power (2026-11-29). Write (root): 0 off, 1 the host CX/MX votes to piano-gpu-idle-rails while the GPU is quiet, 2 the host DDR

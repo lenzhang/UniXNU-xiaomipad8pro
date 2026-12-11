@@ -1360,6 +1360,38 @@ static void testAcFloor()
     CHECK(adreno830_dcvs_ac_floor()==0);      /* a new governor starts without it */
 }
 
+static void testAcIdleHold()
+{
+    adreno830_profile_value=A830ProfileDesign;
+    boot();settle();
+    CHECK(adreno830_dcvs_ac_idle_hold()==0);
+    CHECK(adreno830_dcvs_set_ac_idle_hold(2001)==-2);
+    CHECK(adreno830_dcvs_set_ac_idle_hold(1500)==0);
+    CHECK(adreno830_dcvs_ac_idle_hold()==1500);
+    CHECK(adreno830_dcvs_set_ac_floor(607)==0);
+    step(100);
+    step(0,false,1000000000ull);
+    CHECK(gDcvs.level()==7);
+#ifdef ADRENO830_MACOS
+    adreno830_dcvs_set_ceiling(342000);
+    step(0,false);
+    CHECK(gDcvs.level()<=3);
+    adreno830_dcvs_set_ceiling(0);
+    step(0,false);
+    CHECK(gDcvs.level()==7);
+#endif
+    step(0,false,600000000ull);
+    CHECK(gDcvs.level()==1);
+    step(100);
+    step(0,false,500000000ull);
+    CHECK(gDcvs.level()==7);
+    CHECK(adreno830_dcvs_set_ac_floor(0)==0);
+    step(0,false);
+    CHECK(gDcvs.level()==1);
+    CHECK(adreno830_dcvs_set_ac_idle_hold(0)==0);
+    CHECK(adreno830_dcvs_ac_idle_hold()==0);
+}
+
 static void testSustainedFloor()
 {
     adreno830_profile_value=A830ProfileDesign;
@@ -1797,6 +1829,7 @@ int main()
     testInputFloor();
     testBoostRequests();
     testAcFloor();
+    testAcIdleHold();
     testSustainedFloor();
     testBoost342c();
     testFullOpp();

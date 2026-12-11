@@ -229,6 +229,8 @@ public:
      * held during a submission stream until idle, under every ceiling (thermal, skin, knob, slots). 0: off. */
     void setAcFloor(uint32_t khz) {__atomic_store_n(&acFloorKhz_,khz,__ATOMIC_RELEASE);env_.wake(env_.context);}
     uint32_t acFloor() const {return __atomic_load_n(&acFloorKhz_,__ATOMIC_ACQUIRE);}
+    void setAcIdleHold(uint32_t holdMs) {__atomic_store_n(&acIdleHoldMs_,holdMs,__ATOMIC_RELEASE);env_.wake(env_.context);}
+    uint32_t acIdleHold() const {return __atomic_load_n(&acIdleHoldMs_,__ATOMIC_ACQUIRE);}
     /* A boost floor of khz (0: the touch boost's level) for holdMs (0: the touch hold), from any thread (piano-gpu-boost). Requests
      * combine: the highest floor until the latest end; every ceiling (knob, thermal, guard, external slots, Low Power Mode) wins. */
     void requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz=0);
@@ -332,6 +334,7 @@ private:
     uint32_t boostKhz_=0;uint64_t boostUntilNs_=0;   /* requestBoost: the floor and its end */
     uint32_t boostCapKhz_=0;uint64_t boostCapUntilNs_=0;   /* gpu/fullopp1: a boost's cap and its end */
     uint32_t acFloorKhz_=0;               /* the external power + High Power floor in force, 0 none */
+    uint32_t acIdleHoldMs_=0;             /* optional extension of the submission idle threshold while the AC floor is active */
     uint32_t inputFloorKhz_=0;            /* the input floor in force (config, then machdep.piano_gpu_input_floor) */
 #ifdef ADRENO830_MACOS
     bool darkPark_=false;                 /* UniXNU-piano (piano-dark-idle bit 1): park while slumbering (setDarkPark) */
@@ -386,6 +389,8 @@ uint32_t adreno830_dcvs_deadline_boost_enabled(void);
 int adreno830_dcvs_set_input_floor(uint32_t mhz);   /* 0 off, else 160..1100 MHz; -1 before the DCVS runs */
 int adreno830_dcvs_set_ac_floor(uint32_t mhz);      /* 0 off, else 222..1100 MHz; -1 before the DCVS runs, -2 out of range */
 uint32_t adreno830_dcvs_ac_floor(void);              /* MHz in force, 0 none */
+int adreno830_dcvs_set_ac_idle_hold(uint32_t hold_ms); /* 0: default idle threshold, maximum 2000 ms */
+uint32_t adreno830_dcvs_ac_idle_hold(void);
 uint32_t adreno830_dcvs_input_floor(void);           /* MHz in force, 0 off */
 /* piano-gpu-boost (PianoGpuBoost.h): mhzOrLevel 0 = the touch boost's level, 1..16 a GMU level, else MHz; holdMs 0 = the touch
  * hold, at most 5000. -1 before the DCVS runs. */

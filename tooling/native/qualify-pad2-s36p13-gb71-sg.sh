@@ -30,7 +30,8 @@ esac
 CPU_TUNABLES=(machdep.piano_cpufreq_fullopp=1 machdep.piano_cpufreq_perf=1
              machdep.piano_cpufreq_perf_tick_ms=5 machdep.piano_cpufreq_launch_clamp=0)
 METAL_TUNABLES=(machdep.piano_gpu_input_floor=1100 machdep.piano_gpu_ac_floor=1100
-               machdep.piano_gpu_idle_votes=0 machdep.piano_gpu_sweep_ceiling=1100)
+               machdep.piano_gpu_idle_votes=0 machdep.piano_gpu_sweep_ceiling=1100
+               machdep.piano_gpu_ext_inflight=2 machdep.piano_gpu_fence_event=1)
 PERF_MAX=machdep.piano_cpufreq_perf_max
 GPU_IDLE_HOLD=machdep.piano_gpu_ac_idle_hold_ms
 PS=/bin/ps
@@ -426,8 +427,8 @@ restore_proxy() {
 
 restore_settings() {
     local rc=0 value source
-    restore_cpu_leg || rc=1
     restore_tunables "$spool/metal.saved" || rc=1
+    restore_cpu_leg || rc=1
     restore_proxy || rc=1
     if [[ -f $spool/power.saved ]]; then
         while read -r source value; do "$PMSET" "$source" powermode "$value" || rc=1; done < "$spool/power.saved"
@@ -441,7 +442,7 @@ restore_settings() {
 driver_evidence() {
     local label=$1 name
     {
-        for name in state limits busy recovery refusals paged pt power_state fault_test fault_hold; do
+        for name in state limits busy recovery refusals paged pt power_state ac_idle_hold_ms ext_inflight fence_event fault_test fault_hold; do
             "$SYSCTL" "machdep.piano_gpu_$name" 2>&1 || :
         done
         "$SYSCTL" machdep.piano_cpufreq_state machdep.piano_cdsp_state machdep.piano_fastrpc_state 2>&1 || :
@@ -854,7 +855,7 @@ host_main() {
     case "$action" in
         --check) [[ $# == 1 ]] || return 64 ;;
         --run) ;;
-        *) printf 'Usage: %s --check | --run [--no-upload] [--metal-only | --cpu]\n' "$0" >&2; return 64 ;;
+        *) printf 'Usage: %s --check | --run [--no-upload] [--metal | --cpu]\n' "$0" >&2; return 64 ;;
     esac
     shift
     for arg in "$@"; do

@@ -90,7 +90,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     wakeUntil_=touchUntil_=lateUntil_=retryAt_=0;lateLevel_=0;lastBusyPermille_=0;windowBusyNs_=burstBusyNs_=0;
     submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;
-    inputFloorKhz_=config.inputFloorKhz;acFloorKhz_=0;boostKhz_=0;boostUntilNs_=0;
+    inputFloorKhz_=config.inputFloorKhz;acFloorKhz_=0;acIdleHoldMs_=0;boostKhz_=0;boostUntilNs_=0;
     seenSeqno_=power->submittedSeqno();hookedSubmits_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
     for(auto &ns:residencyNs_)ns=0;
@@ -674,9 +674,12 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     /* Idle requires a quiet ring and no recent submission. A configured floor bridges longer frame gaps. */
     const uint64_t lastSubmit=__atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE);
     uint32_t idleMs=config_.idleMs;
-    if(lastSubmit && idleMs<FloorIdleMs &&
-       (__atomic_load_n(&inputFloorKhz_,__ATOMIC_ACQUIRE) || __atomic_load_n(&acFloorKhz_,__ATOMIC_ACQUIRE)))
-        idleMs=FloorIdleMs;
+    const uint32_t ac=acFloor();
+    if(lastSubmit && (inputFloor() || ac)) {
+        const uint32_t hold=ac?acIdleHold():0;
+        if(idleMs<FloorIdleMs)idleMs=FloorIdleMs;
+        if(idleMs<hold)idleMs=hold;
+    }
     uint64_t lastActive=lastSubmit;
 #ifdef ADRENO830_MACOS
     if(enabledAt && lastLightNs_>=enabledAt) {
@@ -1279,6 +1282,21 @@ extern "C" uint32_t adreno830_dcvs_ac_floor(void)
 {
     A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
     return dcvs?dcvs->acFloor()/1000u:0;
+}
+
+extern "C" int adreno830_dcvs_set_ac_idle_hold(uint32_t hold_ms)
+{
+    if(hold_ms>2000)return -2;
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    if(!dcvs)return -1;
+    dcvs->setAcIdleHold(hold_ms);
+    return 0;
+}
+
+extern "C" uint32_t adreno830_dcvs_ac_idle_hold(void)
+{
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    return dcvs?dcvs->acIdleHold():0;
 }
 
 extern "C" uint32_t adreno830_dcvs_input_floor(void)
