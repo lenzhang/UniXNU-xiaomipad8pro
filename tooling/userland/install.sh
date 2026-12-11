@@ -25,8 +25,8 @@
 #     <x>.driver/..., /Library/PreferencePanes/<x>.prefPane/..., /Applications/PianoTabletSettings.app/...: from the bundle root down to the
 #     file) is made 0755 root:wheel when it is not, also on an unchanged file;
 #     --check reports such a directory.
-#   - A file this installer put in place earlier (the receipt) that the manifest no longer lists is removed, its job booted out,
-#     when it is unchanged since; anything else is left alone.
+#   - A receipt-tracked file dropped from the manifest is retired if unchanged.
+#     A changed file within a signed bundle blocks retirement and leaves the prior receipt in place.
 #   - kind link (LT-B3, gpu/cryptex2): DEST is a symbolic link; the staged file holds its absolute target (no newline) and the
 #     sha256 column is that target's. It is made as DEST.piano-link and renamed over DEST (mv -fh: a regular file there, ours or a
 #     kept one, is replaced; a running program keeps its mapping); owner set with chown -h. --check and the receipt compare the
@@ -48,7 +48,8 @@
 set -u
 trap '' HUP
 MODE=${1:---boot}
-case "$MODE" in --boot|--live|--check) ;; *) echo "usage: install.sh [--boot|--live|--check]" >&2; exit 2 ;; esac
+case "$MODE" in --boot|--live|--check|--check-retirements) ;;
+  *) echo "usage: install.sh [--boot|--live|--check|--check-retirements]" >&2; exit 2 ;; esac
 R=${PIANO_USERLAND_ROOT:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 S=${PIANO_USERLAND_STAGE:-$HERE}
@@ -59,6 +60,9 @@ NL='
 '
 LOG=
 FAILED=0
+BUNDLE_FAILED=0
+NATIVE_METAL_BUNDLE=/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle
+NATIVE_METAL_SYSTEM_BUNDLE='/Library/Application Support/MetalDrivers/NativeAdrenoMetal.bundle'
 CHANGED=' '
 PLIST_CHANGED=' '
 PASSD_KEEP=0
@@ -155,7 +159,10 @@ placed() {
 
 valid_rows() {
   awk -F '\t' '
-    function path(s) { return s ~ /^[A-Za-z0-9._+@\/-]+$/ && s !~ /(^|\/)\.{1,2}(\/|$)|\/\/|\/$/ }
+    function path(s) {
+      sub(/^(files\/[a-z0-9-]+(\/pad-install)?)?\/Library\/Application Support\/MetalDrivers\/NativeAdrenoMetal\.bundle\//, "/NativeAdrenoMetal.bundle/", s)
+      return s ~ /^[A-Za-z0-9._+@\/-]+$/ && s !~ /(^|\/)\.{1,2}(\/|$)|\/\/|\/$/
+    }
     /^#/ || /^$/ { next }
     NF != 10 || $1 !~ /^[a-z0-9][a-z0-9-]*$/ || $2 !~ /^(file|link|daemon|agent)$/ || $3 !~ /^[01]$/ ||
       $4 !~ /^0[0-7][0145][0145]$/ || $5 !~ /^[a-z_][a-z0-9_]*$/ || $6 !~ /^[a-z_][a-z0-9_]*$/ ||
@@ -372,6 +379,41 @@ EOF
   return "$bf"
 }
 
+verify_native_metal_seals() {
+  for signed_bundle in "$NATIVE_METAL_BUNDLE" "$NATIVE_METAL_SYSTEM_BUNDLE"; do
+    if awk -F '\t' -v seal="$signed_bundle/Contents/_CodeSignature/CodeResources" \
+        'tolower($9) == tolower(seal) { found=1 } END { exit !found }' "$S/manifest.tsv" ||
+       { [ "$signed_bundle" = "$NATIVE_METAL_SYSTEM_BUNDLE" ] &&
+         { [ -e "$R$signed_bundle" ] || [ -L "$R$signed_bundle" ]; }; }; then
+      if ! safe_parents "$signed_bundle/Contents" ||
+         ! /usr/bin/codesign --verify --deep --strict "$R$signed_bundle"; then
+        say "$signed_bundle: bundle seal verification failed; prior receipt kept"
+        FAILED=1
+        BUNDLE_FAILED=1
+      fi
+    fi
+  done
+}
+
+check_bundle_retirements() {
+  [ -f "$STATE/receipt.tsv" ] || return 0
+  retirements=$(awk -F '\t' 'FILENAME == ARGV[1] { keep[tolower($9)]=1; next }
+    !/^#/ && tolower($9) ~ /\.bundle\// && !keep[tolower($9)] { print $2 "\t" $7 "\t" $9 }' \
+    "$S/manifest.tsv" "$STATE/receipt.tsv") ||
+    { say 'could not check signed-bundle retirements; prior receipt kept'; FAILED=1; return 1; }
+  while IFS=$TAB read -r kind want dest; do
+    [ -n "$dest" ] || continue
+    if ! safe_parents "$dest" ||
+       { { [ -e "$R$dest" ] || [ -L "$R$dest" ]; } && ! placed "$kind" "$R$dest" "$want"; }; then
+      say "$dest: changed signed-bundle retirement refused; prior receipt kept"
+      FAILED=1
+    fi
+  done <<EOF
+$retirements
+EOF
+  return "$FAILED"
+}
+
 [ -f "$S/manifest.tsv" ] || { say "no manifest at $S/manifest.tsv"; exit 1; }
 valid_rows "$S/manifest.tsv" || { say 'manifest has malformed or duplicate rows'; exit 1; }
 # A persistent policy and its rollback require both files from one coherent unit.
@@ -416,6 +458,10 @@ if [ "$MODE" != --check ]; then
       valid_rows "$STATE/$rows" || { say "$rows has malformed or duplicate rows"; exit 1; }
     fi
   done
+  # Check before any payload write or receipt recovery. A rollback emitter
+  # can also use this while holding the lock, before activating an old stage.
+  check_bundle_retirements || exit "$FAILED"
+  [ "$MODE" != --check-retirements ] || exit 0
   : > "$STATE/receipt.tsv.new" || exit 1
   if [ -f "$STATE/pending.tsv" ]; then
     # Recover files from an interrupted pass before accepting a different manifest.
@@ -446,7 +492,7 @@ mark_pending() {
 
 restore_original() {
   case "$dest" in
-    /private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/nam-gl-compiler)
+    "$NATIVE_METAL_BUNDLE"/Contents/MacOS/nam-gl-compiler|"$NATIVE_METAL_SYSTEM_BUNDLE"/Contents/MacOS/nam-gl-compiler)
       # The Direct Metal bundle has its own seal. Keep the previous helper's
       # backup outside the signed bundle so the predecessor archive can restore it.
       if cut -f9 "$STATE/receipt.tsv.new" | grep -qxF "${dest%/*}/libpiano_a830_direct.dylib"; then
@@ -625,11 +671,18 @@ if [ "$MODE" != --check ]; then
         say "$dest: symbolic link in rollback directory; receipt kept"
         receipt_row >> "$STATE/receipt.tsv.new" || exit 1
         FAILED=1
+        case "$dest" in *.bundle/*) BUNDLE_FAILED=1 ;; esac
         continue
       fi
       if [ -e "$dst" ] || [ -L "$dst" ]; then
         if ! placed "$kind" "$dst" "$want"; then
-          say "$dest: no longer in the manifest, but changed since it was installed: left"
+          case "$dest" in
+            *.bundle/*)
+              say "$dest: changed signed-bundle retirement refused; prior receipt kept"
+              FAILED=1
+              BUNDLE_FAILED=1 ;;
+            *) say "$dest: no longer in the manifest, but changed since it was installed: left" ;;
+          esac
           continue
         fi
       fi
@@ -655,14 +708,19 @@ if [ "$MODE" != --check ]; then
       say "$dest: rollback failed; receipt and saved original kept"
       receipt_row >> "$STATE/receipt.tsv.new" || exit 1
       FAILED=1
+      case "$dest" in *.bundle/*) BUNDLE_FAILED=1 ;; esac
     done < "$STATE/receipt.tsv"
   fi
+  verify_native_metal_seals
+  [ "$BUNDLE_FAILED" = 0 ] || exit "$FAILED"
   mv -fh "$STATE/receipt.tsv.new" "$STATE/receipt.tsv" || exit 1
   rm -f "$STATE/pending.tsv" "$STATE/previous.tsv.new" || exit 1
   while IFS= read -r dest; do
     rm -f "$STATE/prev$dest" "$STATE/prev-sha256$dest" || FAILED=1
   done < "$STATE/retired.tsv.new"
   rm -f "$STATE/retired.tsv.new" || exit 1
+else
+  verify_native_metal_seals
 fi
 
 # Install/check only after the file receipt is written in the installer tree:

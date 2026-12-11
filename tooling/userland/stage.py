@@ -1988,6 +1988,8 @@ for candidate in "$S" "$S.prev"; do
         echo "apply-update.sh: invalid staging directory" >&2; exit 1
     fi
 done
+PIANO_USERLAND_LOCK_HELD="$STATE/install.lock" PIANO_USERLAND_STAGE="$work/new" \
+    sh "$work/new/install.sh" --check-retirements
 exec 3> "$STATE/live.log"
 if [ -d "$S" ]; then
     (cd "$S" && shasum -a 256 -c -s SHA256SUMS)

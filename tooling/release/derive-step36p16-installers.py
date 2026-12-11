@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bind the established install chain and host drivers to the Step 3.6.16 kit."""
+"""Bind the established install chain and host drivers to a successor kit."""
 import argparse
 import json
 from pathlib import Path
@@ -16,8 +16,19 @@ def replace_once(text, pattern, value):
     return result
 
 
-def rename(text):
-    return text.replace('3.6.15', '3.6.16').replace('s36p15', 's36p16')
+def rename(text, previous, step):
+    return text.replace(f'3.6.{previous}', f'3.6.{step}').replace(f's36p{previous}', f's36p{step}')
+
+
+def bind_stage_pins(wrapper, live_sum, expected_sum):
+    wrapper = replace_once(wrapper, r'\[\[ \$LIVE_SUM == (?:[0-9a-f]{64}|"\$LIVE_SUMS") \]\]',
+                           '[[ $LIVE_SUM == "$LIVE_SUMS" ]]')
+    wrapper = replace_once(wrapper, r'^EXPECTED_STAGE_SUM=[0-9a-f]{64}$',
+                           f'EXPECTED_STAGE_SUM={expected_sum}')
+    if re.search(r'^LIVE_SUMS=', wrapper, flags=re.MULTILINE):
+        return replace_once(wrapper, r'^LIVE_SUMS=[0-9a-f]{64}$', f'LIVE_SUMS={live_sum}')
+    return replace_once(wrapper, r'^set -euo pipefail$',
+                        f'set -euo pipefail\nLIVE_SUMS={live_sum}')
 
 
 def shell_write(path, text):
@@ -31,54 +42,76 @@ def main():
     parser.add_argument('predecessor', type=Path)
     parser.add_argument('out', type=Path)
     parser.add_argument('old_wrappers', type=Path)
+    parser.add_argument('--previous-step', type=int, default=15)
+    parser.add_argument('--step', type=int, default=16)
     args = parser.parse_args()
-    old_kit = args.predecessor / 'inst-s36p15'
+    previous, step = args.previous_step, args.step
+    old_release, release = f's36p{previous}', f's36p{step}'
+    old_kit = args.predecessor / f'inst-{old_release}'
     out = args.out.resolve()
-    kit = out / 'inst-s36p16'
+    kit = out / f'inst-{release}'
     prior = json.loads((old_kit / 'pins.json').read_text())
     pins = json.loads((kit / 'pins.json').read_text())
     freeze = subprocess.check_output(['git', '-C', REPO, 'rev-parse', 'HEAD'], text=True).strip()
     (kit / 'FREEZE').write_text(freeze + '\n')
-    body = rename((old_kit / 'install-s36p15.sh').read_text())
+    body = rename((old_kit / f'install-{old_release}.sh').read_text(), previous, step)
     body = replace_once(body, r'^FREEZE=[0-9a-f]{40}$', f'FREEZE={freeze}')
-    for name in ('archive_sha256', 'apply_sha256', 'trust_sha256', 'stage_sums_sha256'):
+    for name in ('archive_sha256', 'apply_sha256', 'trust_sha256', 'stage_sums_sha256',
+                 'kc_sha256', 'kc_26c60_sha256'):
         body = body.replace(prior[name], pins[name]).replace(prior[name][:8], pins[name][:8])
-    body = body.replace(prior['predecessor_stage_sums_sha256'], pins['predecessor_stage_sums_sha256'])
-    body = body.replace('installed Step 3.6.12 live stage', 'installed Step 3.6.15 live stage')
-    body = body.replace('Step 3.6.16 KC and trust over the pinned Step 3.6.12 ESP',
-                        'Step 3.6.16 trust over the pinned Step 3.6.15 ESP')
-    body = body.replace('== [root, root + ".trustcache"]', '== [root + ".trustcache"]')
-    body = body.replace('tooling/regress/run-regress.py "$PAD"',
-                        'tooling/regress/run-regress.py "$PAD" --checks "$I/checks.tsv"')
+    for lane in ('kernel', 'kernel_26c60'):
+        body = body.replace(prior[lane]['sha256'], pins[lane]['sha256'])
+    live_sum = pins['predecessor_stage_sums_sha256']
+    assert live_sum == prior['stage_sums_sha256']
+    body, count = re.subn(r'LIVE_SUMS=[0-9a-f]{64}[^\n]*',
+                         f'LIVE_SUMS={live_sum} # installed Step 3.6.{previous} live stage', body)
+    assert count == len(pins['pads'])
+    payloads = 'trust' if step == 16 else 'KC and trust'
+    body = replace_once(body, r'Step 3\.6\.\d+ (?:KC and )?trust over the pinned Step 3\.6\.\d+ ESP',
+                        f'Step 3.6.{step} {payloads} over the pinned Step 3.6.{previous} ESP')
+    if step == 16:
+        body = body.replace('== [root, root + ".trustcache"]', '== [root + ".trustcache"]')
+    else:
+        body = body.replace('== [root + ".trustcache"]', '== [root, root + ".trustcache"]')
+    checks = pins["checks_sha256"]
+    body = re.sub(r'tooling/regress/run-regress\.py "\$PAD"(?! --checks)',
+                  'tooling/regress/run-regress.py "$PAD" --checks "$I/checks.tsv"', body)
     preflight = '  local set=$I/esp/$PAD/$TAG esp_sha'
-    body = body.replace(preflight, f'  file_is "packaged regression checks" "$I/checks.tsv" {pins["checks_sha256"]}\n' + preflight)
+    checks_line = '  file_is "packaged regression checks" "$I/checks.tsv"'
+    if checks_line in body:
+        body = replace_once(body, re.escape(checks_line) + r' [0-9a-f]{64}$', f'{checks_line} {checks}')
+    else:
+        body = body.replace(preflight, f'{checks_line} {checks}\n' + preflight)
 
     for pad, entry in pins['pads'].items():
-        previous = prior['pads'][pad]
+        previous_pad = prior['pads'][pad]
         substitutions = (
-            (previous['rollback']['image'], entry['rollback']['image']),
-            (Path(previous['rollback']['image']).stem, Path(entry['rollback']['image']).stem),
-            (previous['rollback']['sha256'], entry['rollback']['sha256']),
-            (previous['rollback_boot']['boot_a'], entry['rollback_boot']['boot_a']),
-            (previous['rollback_boot']['sha256'], entry['rollback_boot']['sha256']),
+            (previous_pad['rollback']['image'], entry['rollback']['image']),
+            (Path(previous_pad['rollback']['image']).stem, Path(entry['rollback']['image']).stem),
+            (previous_pad['rollback']['sha256'], entry['rollback']['sha256']),
+            (previous_pad['rollback_boot']['boot_a'], entry['rollback_boot']['boot_a']),
+            (previous_pad['rollback_boot']['sha256'], entry['rollback_boot']['sha256']),
         )
         for old, new in substitutions:
             assert old in body, old
             body = body.replace(old, new)
-    shell_write(kit / 'install-s36p16.sh', body)
+    shell_write(kit / f'install-{release}.sh', body)
 
     wrapper_dir = out / 'scripts'
     wrapper_dir.mkdir(exist_ok=True)
     for pad in pins['pads']:
-        chain = rename((old_kit / f'chain-s36p15-{pad}.sh').read_text())
-        shell_write(kit / f'chain-s36p16-{pad}.sh', chain)
-        wrapper = rename((args.old_wrappers / f'run-{pad}-s36p15-install.sh').read_text())
+        chain = rename((old_kit / f'chain-{old_release}-{pad}.sh').read_text(), previous, step)
+        shell_write(kit / f'chain-{release}-{pad}.sh', chain)
+        wrapper = rename((args.old_wrappers / f'run-{pad}-{old_release}-install.sh').read_text(), previous, step)
         wrapper = replace_once(wrapper, r'^O3=.*$', f'O3={shlex.quote(str(out))}')
-        wrapper = wrapper.replace(prior['predecessor_stage_sums_sha256'], pins['predecessor_stage_sums_sha256'])
-        wrapper = wrapper.replace(prior['stage_sums_sha256'], pins['stage_sums_sha256'])
-        wrapper = replace_once(wrapper, r'^KIT=.*$', f'''KIT=$O3/inst-s36p16
+        wrapper = bind_stage_pins(wrapper, live_sum, pins['stage_sums_sha256'])
+        wrapper = wrapper.replace(prior['kernel']['uuid'], pins['kernel']['uuid'])
+        # Remove a previously generated argument/host-only preamble, if any.
+        wrapper = re.sub(r'^case "\$\{1:---run\}:\$#" in\n.*?^\[\[ \$\{PIANO_TEST_NO_REAL_DEVICE:-0\}[^\n]+\n',
+                         '', wrapper, count=1, flags=re.MULTILINE | re.DOTALL)
+        wrapper = replace_once(wrapper, r'^KIT=.*$', f'''KIT=$O3/inst-{release}
 case "${{1:---run}}:$#" in
-    --check:1) exec /bin/bash "$KIT/chain-s36p16-{pad}.sh" --check ;;
+    --check:1) exec /bin/bash "$KIT/chain-{release}-{pad}.sh" --check ;;
     --run:0|--run:1) ;;
     *) printf 'Usage: %s [--check | --run]\\n' "$0" >&2; exit 64 ;;
 esac
@@ -86,7 +119,7 @@ esac
         if pad == 'pad2':
             wrapper = replace_once(wrapper, r'^    echo "pre-install pad2: already parked.*$',
                                    '    echo "pre-install pad2: already parked in ABL. The host preflight verifies the installed ESP ledger."')
-        shell_write(wrapper_dir / f'run-{pad}-s36p16-install.sh', wrapper)
+        shell_write(wrapper_dir / f'run-{pad}-{release}-install.sh', wrapper)
 
 
 if __name__ == '__main__':

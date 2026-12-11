@@ -1129,11 +1129,16 @@ def layer_tests(tmp, shell, tag):
           f'{tag}: layer taken out: no copies left, the modes of before')
     rig.files([cli, layer])
     rig.run('--live')
+    receipt = rig.root('/private/var/db/piano-userland/receipt.tsv')
+    prior_receipt = receipt.read_bytes()
     rig.root(f'{c}/MacOS/libx.dylib').write_bytes(b'the owner\'s own')
     rig.files([cli])
     code, out = rig.run('--live')
-    check(rig.root(f'{c}/MacOS/libx.dylib').read_bytes() == b'the owner\'s own' and (prev / c.lstrip('/') / 'MacOS/libx.dylib').is_file() and
-          'changed since it was installed: left' in out, f'{tag}: layer: a file changed after the take-over is left, its copy kept')
+    check(code != 0 and receipt.read_bytes() == prior_receipt and
+          rig.root(f'{c}/MacOS/libx.dylib').read_bytes() == b'the owner\'s own' and
+          (prev / c.lstrip('/') / 'MacOS/libx.dylib').is_file() and
+          'changed signed-bundle retirement refused' in out,
+          f'{tag}: layer: a changed bundle file blocks retirement and preserves the receipt and saved copy')
     # a HAL plug-in (--hal-bundle) as a layer unit on a root that has no such driver: the bundle's directories made, root:wheel
     # modes as staged, nothing of the base to keep; taking the unit out takes its files out again
     rig = Rig(tmp / f'{tag}-layer-hal', shell)
