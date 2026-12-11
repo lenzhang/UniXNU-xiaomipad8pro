@@ -2,7 +2,7 @@
 """Host checks of NativeBridgeMetalFrontend.mm's surface cache maintenance (frontend 0024 of the public series, 0157 of the lineage's).
 
 Both frontend series are applied to their base trees as the builds apply them (the piano edits, then frontend/*.patch in order) and
-their last patches are compared byte for byte. The production block of the lineage tree is then compiled into a small executable with
+their surface-flush patches are compared byte for byte. The production block of the lineage tree is then compiled into a small executable with
 the eight calls it makes replaced by counting stand-ins (sys_dcache_flush, the two IOSurface resolves, access and the four IOKit calls),
 and the block as it was before the patch is compiled beside it from the series stopped before it, so every count is compared with
 the code the patch replaces. No built Metal bridge, no Turnip, no tablet.
@@ -22,12 +22,14 @@ Checked, each in a process of its own (the decision is taken once per process):
   * eight threads asking at once get one answer from one ask; an empty set resolves nothing and asks nothing;
   * two mutants of the block are caught (the threshold at 1; no service answering 2) and a third (the level asked at every flush,
     not once);
+  * the Cycles patch in each series applies as one hunk and the final device methods explicitly answer unified memory;
   * both whole patched frontends compile for arm64e-apple-macos14.0 with the production flags.
 """
 
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,11 +40,13 @@ ROOT = Path(__file__).resolve().parents[5]
 METAL = ROOT / "tooling/metal"
 LINEAGE = METAL / "nam-ssbo-range/source/build/c179-frontend-inputs"
 PATCH = "frontend-surface-flush-coherence.patch"
+CYCLES_PATCH = "frontend-cycles-name-admission.patch"
 # Each series over its own base tree, with its own copy of the patch. `more` is what the lineage's build adds to the compile flags.
 TREES = {
-    "public": {"base": METAL / "c179/adapter", "patches": METAL / "turnip-a830/frontend", "last": "0024-" + PATCH, "more": ()},
+    "public": {"base": METAL / "c179/adapter", "patches": METAL / "turnip-a830/frontend", "last": "0024-" + PATCH,
+               "cycles": "0026-" + CYCLES_PATCH, "more": ()},
     "lineage": {"base": LINEAGE / "AdrenoMetal", "patches": LINEAGE / "piano/tooling/metal/turnip-a830/frontend",
-                "last": "0157-" + PATCH, "more": ("-Wno-unguarded-availability-new",)},
+                "last": "0157-" + PATCH, "cycles": "0159-" + CYCLES_PATCH, "more": ("-Wno-unguarded-availability-new",)},
 }
 BLOCK_START = "// A command can use many independent imports/views of one IOSurface. Their"
 BLOCK_END = "static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {"
@@ -121,6 +125,7 @@ def patched_frontend(work, tree, with_last_patch):
     patches = sorted(spec["patches"].glob("*.patch"))
     names = [patch.name for patch in patches]
     check(spec["last"] in names, f"{spec['last']} is not in the {tree} series")
+    check(spec["cycles"] in names, f"{spec['cycles']} is not in the {tree} series")
     if not with_last_patch:
         # The old side is the code immediately before the patch, not the series minus its last file.
         patches = patches[:names.index(spec["last"])]
@@ -128,6 +133,12 @@ def patched_frontend(work, tree, with_last_patch):
     env = {key: value for key, value in os.environ.items() if key != "NMB_FRAME_ROWS"}
     run(["python3", "-B", spec["patches"] / "piano-frontend-patch.py", spec["base"] / "NativeBridgeMetalFrontend.mm", target], env=env)
     for patch in patches:
+        if patch.name == spec["cycles"]:
+            headers = [line for line in patch.read_text().splitlines() if line.startswith(("--- ", "+++ ", "@@ "))]
+            check(len(headers) == 3 and headers[:2] == ["--- a/NativeBridgeMetalFrontend.mm", "+++ b/NativeBridgeMetalFrontend.mm"]
+                  and headers[2].startswith("@@ "), f"{patch.name} must be a single frontend hunk")
+            shutil.copyfile(target, work / "NativeBridgeMetalFrontend.mm")
+            run(["git", "apply", "--check", "--unsafe-paths", f"--directory={work}", patch], cwd=ROOT, env=env)
         with patch.open("rb") as source:
             run(["/usr/bin/patch", "-f", "-s", "-F", "0", "-V", "never", "-r", "/dev/null", target],
                 stdin=source, env={**env, "LC_ALL": "C"})
@@ -166,6 +177,11 @@ def part_a(work):
     texts, blocks = {}, {}
     for name in TREES:
         after = patched_frontend(work, name, True).read_text()
+        methods = after.partition("@implementation NBDeviceMethods\n")[2].partition("\n@end")[0]
+        check(methods.count("- (BOOL)hasUnifiedMemory") == 1 and
+              "- (BOOL)hasUnifiedMemory {return YES;}" in methods,
+              f"the {name} runtime device must define one explicit YES answer for hasUnifiedMemory")
+        print(f"PASS {TREES[name]['cycles']} applies as one hunk and the final device answers hasUnifiedMemory")
         before = patched_frontend(work, name, False).read_text()
         # The former deployment-target guard is absent in both patched frontends.
         code = [line for line in lines_with(after, "__IPHONE_OS_VERSION_MIN_REQUIRED") if not line.lstrip().startswith("//")]

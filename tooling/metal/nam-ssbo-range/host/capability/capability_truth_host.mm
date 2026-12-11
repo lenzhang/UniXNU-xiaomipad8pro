@@ -6,6 +6,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 using Open = id (*)(const char *, const char *, uint64_t, void (*)(const char *, const char *));
@@ -44,6 +45,29 @@ static int selectors(id<MTLDevice> device) {
                (unsigned long)value, [gMissing containsObject:[NSString stringWithUTF8String:name]]);
     }
     return 0;
+}
+
+static int cyclesAdmission(id<MTLDevice> device) {
+    NSString *name = device.name;
+    const char *display = name.UTF8String ?: "";
+    SEL selector = @selector(hasUnifiedMemory);
+    Method method = class_getInstanceMethod(object_getClass(device), selector);
+    Method frontend = class_getInstanceMethod(objc_getClass("NBDeviceMethods"), selector);
+    // Require the frontend IMP. A bridge or inherited answer can mask its absence on the host.
+    BOOL explicitAnswer = frontend && method && method_getImplementation(frontend) == method_getImplementation(method);
+    BOOL unified = explicitAnswer && device.hasUnifiedMemory;
+    BOOL usable = NO;
+    if (@available(macOS 13.0, *)) {
+        if (!(strstr(display, "Intel") || strstr(display, "AMD")) && strstr(display, "Apple")) {
+            usable = unified;
+        }
+    }
+    bool olderArchitecture = strstr(display, "M1") || strstr(display, "M2") || strstr(display, "M3");
+    printf("CYCLES process=%s\n", getprogname());
+    printf("CYCLES name=%s\n", display);
+    printf("CYCLES unified=%d explicit=%d\n", unified, explicitAnswer);
+    printf("CYCLES usable=%d older-architecture=%d\n", usable, olderArchitecture);
+    return [gMissing containsObject:@"name"] || [gMissing containsObject:@"hasUnifiedMemory"];
 }
 
 static int row(id<MTLDevice> device, const char *name) {
@@ -126,7 +150,7 @@ static int row(id<MTLDevice> device, const char *name) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc != 5) {
-            fprintf(stderr, "usage: capability_truth_host PLUGIN TURNIP CACHE selectors|ROW\n");
+            fprintf(stderr, "usage: capability_truth_host PLUGIN TURNIP CACHE selectors|cycles-admission|ROW\n");
             return 2;
         }
         gMissing = [NSMutableSet new];
@@ -137,6 +161,7 @@ int main(int argc, char **argv) {
         setenv("METAL2VULKAN_BLOCK_MIB", "16", 0);
         id<MTLDevice> device = open ? open(argv[2], argv[3], 0x4e41, missing) : nil;
         if (!device) { fprintf(stderr, "FAIL device\n"); return 1; }
+        if (!strcmp(argv[4], "cycles-admission")) return cyclesAdmission(device);
         return !strcmp(argv[4], "selectors") ? selectors(device) : row(device, argv[4]);
     }
 }

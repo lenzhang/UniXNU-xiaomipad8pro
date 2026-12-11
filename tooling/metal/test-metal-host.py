@@ -22,6 +22,7 @@ define void @fixture() {
 
 def main():
     subprocess.run([sys.executable, HERE / "check-bundle-paths.py", "--self-test"], check=True)
+    subprocess.run([sys.executable, TURNIP / "test-turnip-abi-contracts.py", "DeviceSelectors"], check=True)
     for script in (HERE / "build-turnip-a830.sh", TURNIP / "ab-pr20/build-turnip-ab.sh",
                    *sorted(TURNIP.glob("test-*-host.sh"))):
         subprocess.run(["bash", "-n", script], check=True)

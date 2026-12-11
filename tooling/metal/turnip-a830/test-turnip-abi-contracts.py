@@ -723,7 +723,7 @@ int main() {{
                     self.assertEqual(re.findall(r"\bbc\[(\d+)\]", frontend), ["14", *map(str, range(14))])
 
 
-class DeviceExecutionWidth(unittest.TestCase):
+class DeviceSelectors(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "requires the macOS Objective-C runtime")
     def test_frontend_selectors(self):
         lineage = NAM / "source/build/c179-frontend-inputs"
@@ -732,10 +732,12 @@ class DeviceExecutionWidth(unittest.TestCase):
         suffix = "-frontend-device-execution-width.patch"
         self.assertEqual((public_patches / ("0025" + suffix)).read_bytes(),
                          (lineage_patches / ("0158" + suffix)).read_bytes())
-        selectors = ("maxThreadExecutionWidth", "maxTotalThreadExecutionWidth")
+        widths = ("maxThreadExecutionWidth", "maxTotalThreadExecutionWidth")
+        callers = ("Blender", "blender", "BlenderHelper", "geekbench_aarch64", "GravityMark")
+        arch = "arm64e" if os.uname().machine == "arm64" else "x86_64"
         env = {key: value for key, value in os.environ.items() if key != "NMB_FRAME_ROWS"}
         for base, patches in ((HERE.parent / "c179/adapter", public_patches), (lineage / "AdrenoMetal", lineage_patches)):
-            with self.subTest(base=base), tempfile.TemporaryDirectory(prefix="turnip-width-") as directory:
+            with self.subTest(base=base), tempfile.TemporaryDirectory(prefix="turnip-selectors-") as directory:
                 work = Path(directory)
                 frontend = work / "frontend.mm"
                 subprocess.run([sys.executable, "-B", patches / "piano-frontend-patch.py",
@@ -748,10 +750,11 @@ class DeviceExecutionWidth(unittest.TestCase):
                 _, _, methods = source.partition("@implementation NBDeviceMethods\n")
                 methods = methods.partition("\n@end")[0]
                 answers = []
-                for selector in selectors:
-                    lookup = re.search(rf"^(- \([^\n]+?\){selector}\s*\{{[^\n]+\}})$", methods, re.MULTILINE)
-                    self.assertIsNotNone(lookup, f"{base.name} is missing {selector}")
-                    answers.append(lookup[1])
+                for selector in (*widths, "name", "hasUnifiedMemory"):
+                    matches = re.findall(rf"^(- \([^\n]+?\){selector} \{{(?:[^\n]+\}}|\n(?s:.*?)^\}}))$",
+                                         methods, re.MULTILINE)
+                    self.assertEqual(len(matches), 1, f"{base.name} must define {selector} once")
+                    answers.extend(matches)
                 # Exercise the real method-copy loop on a disposable NSObject
                 # subclass. The unrelated lineage option gates are both off.
                 start = source.index('Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice"')
@@ -762,7 +765,13 @@ class DeviceExecutionWidth(unittest.TestCase):
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
+static NSString *gName = @"Adreno (TM) 830";
+@protocol CyclesDevice
+- (NSString *)name;
+- (BOOL)hasUnifiedMemory;
+@end
 @interface NBDeviceMethods : NSObject
 @end
 @implementation NBDeviceMethods
@@ -776,11 +785,12 @@ static id openProbe() {{
     objc_registerClassPair(cls);
     return [cls new];
 }}
-int main() {{
+int main(int argc, char **argv) {{
     @autoreleasepool {{
+        assert(argc == 2 && !strcmp(getprogname(), argv[1]));
         id device = openProbe();
         assert(device);
-        const char *names[] = {{"{selectors[0]}", "{selectors[1]}"}};
+        const char *names[] = {{"{widths[0]}", "{widths[1]}"}};
         for (const char *name : names) {{
             SEL selector = sel_registerName(name);
             assert([device respondsToSelector:selector]);
@@ -790,13 +800,26 @@ int main() {{
             assert(!strcmp(type, @encode(NSUInteger)));
             assert(((NSUInteger (*)(id, SEL))objc_msgSend)(device, selector) == 64);
         }}
+        id<CyclesDevice> cyclesDevice = device;
+        assert([device respondsToSelector:@selector(name)]);
+        assert([device respondsToSelector:@selector(hasUnifiedMemory)]);
+        assert(cyclesDevice.hasUnifiedMemory);
+        const bool blender = !strcmp(argv[1], "Blender");
+        NSString *expected = blender ? @"Apple M4 (Adreno (TM) 830)" : gName;
+        assert([cyclesDevice.name isEqualToString:expected]);
     }}
 }}
 """)
                 executable = work / "probe"
-                subprocess.run(["xcrun", "clang++", "-std=c++17", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+                subprocess.run(["xcrun", "clang++", "-target", f"{arch}-apple-macos14.0", "-std=c++17", "-fobjc-arc",
+                                "-Wall", "-Wextra", "-Werror",
                                 "-Wno-undeclared-selector", probe, "-framework", "Foundation", "-o", executable], check=True)
-                subprocess.run([executable], check=True)
+                for index, caller in enumerate(callers):
+                    with self.subTest(caller=caller):
+                        child = work / f"caller-{index}" / caller
+                        child.parent.mkdir()
+                        os.link(executable, child)
+                        subprocess.run([child, caller], check=True, timeout=30)
 
 
 if __name__ == "__main__":
