@@ -45,11 +45,18 @@ if [ "$(cat "$out/patch-id" 2>/dev/null || true)" != "$patch_id" ]; then
 fi
 
 stage="$mesa/src/piano-direct-a830"
-mkdir -p "$stage"
-rsync -r --checksum --delete --exclude=NativeAdrenoABI.h --exclude=PianoGpuInputs.h "$here/" "$stage/"
-# Use exactly the ABI consumed by the in-tree kernel and the board chip identity.
-for header in package/PianoA830/adreno830/NativeAdrenoABI.h package/PianoA830/board/PianoGpuInputs.h; do
-  cmp -s "$root/$header" "$stage/${header##*/}" || cp "$root/$header" "$stage/"
+mkdir -p "$stage/piano"
+rsync -r --checksum --delete --exclude=/piano/ "$here/" "$stage/"
+# Use the in-tree wire ABI, board identity and independent PM4 test decoder.
+sources=(
+  package/PianoA830/adreno830/NativeAdrenoABI.h
+  package/PianoA830/board/PianoGpuInputs.h
+  package/PianoA830/kits/AdrenoPM4/AdrenoPM4.h
+  package/PianoA830/kits/AdrenoPM4/AdrenoPM4.c
+)
+for source in "${sources[@]}"; do
+  cmp -s "$root/$source" "$stage/piano/${source##*/}" ||
+    cp "$root/$source" "$stage/piano/"
 done
 
 if [ ! -x "$out/venv/bin/meson" ]; then
@@ -59,6 +66,11 @@ if [ ! -x "$out/venv/bin/meson" ]; then
 fi
 export PATH="$out/venv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
 export PYTHONHASHSEED=0
+unset IR3_SHADER_DEBUG IR3_SHADER_OVERRIDE_PATH NIR_DEBUG MESA_SPIRV_DUMP_PATH MESA_SPIRV_READ_PATH
+if [ "${1:-}" = --test ]; then
+  command -v glslangValidator >/dev/null ||
+    { echo 'glslangValidator is required for the shader fixtures' >&2; exit 1; }
+fi
 
 # A machine file makes Mesa use the requested subtype even on the arm64 host.
 # Build-time generators and shader fixture tools still run on the host.

@@ -15,6 +15,7 @@
 
 struct storage_lowering {
    uint32_t bindings;
+   struct ir3_driver_ubo arguments;
    bool unsupported;
 };
 
@@ -72,7 +73,7 @@ lower_resource(nir_builder *b, nir_intrinsic_instr *intr, void *state)
    }
 }
 
-/* One vec4 in the CS const file per binding: { IOVA.lo, IOVA.hi, bytes, 0 }.
+/* One vec4 in the CS argument UBO per binding: { IOVA.lo, IOVA.hi, bytes, 0 }.
  * Check the entire access before adding the offset to the 64-bit base. In
  * particular, offset + width - 1 is not safe as a 32-bit bounds check. */
 static bool
@@ -97,7 +98,7 @@ lower_storage(nir_builder *b, nir_intrinsic_instr *intr, void *state)
    uint32_t binding = nir_scalar_as_uint(index);
    lowering->bindings |= 1u << binding;
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *record = nir_load_const_ir3(b, 4, 32, nir_imm_int(b, 0), .base = binding * 4);
+   nir_def *record = ir3_load_driver_ubo(b, 4, &lowering->arguments, binding * 4);
    nir_def *size = nir_channel(b, record, 2);
    if (size_query) {
       nir_def_replace(&intr->def, size);
@@ -232,7 +233,13 @@ piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
    if (!supported_variables(nir))
       goto done;
 
-   struct storage_lowering lowering = {0};
+   struct storage_lowering lowering = {
+      .arguments = { .idx = PIANO_DIRECT_ARGUMENT_UBO },
+   };
+   /* IR3 reserves slot 0. Slot 1 is the native argument table and internal
+    * driver-parameter/constant-data UBOs are allocated beyond it. */
+   nir->info.num_ubos = PIANO_DIRECT_ARGUMENT_UBO + 1;
+   nir->info.num_ssbos = 0;
    nir_shader_intrinsics_pass(nir, lower_resource, nir_metadata_control_flow, &lowering);
    if (lowering.unsupported)
       goto done;
@@ -257,18 +264,14 @@ piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
        nir->info.shared_size > info.cs_shared_mem_size)
       goto done;
 
-   nir->info.num_ubos = 0;
-   nir->info.num_ssbos = 0;
+   if (lowering.bindings)
+      ir3_update_driver_ubo(nir, &lowering.arguments, "piano_direct_arguments");
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    struct ir3_shader_options options = {
       .api_wavesize = IR3_SINGLE_ONLY,
       .real_wavesize = IR3_SINGLE_ONLY,
    };
-   if (lowering.bindings)
-      ir3_const_alloc(&options.const_allocs, IR3_CONST_ALLOC_PUSH_CONSTS,
-                      util_last_bit(lowering.bindings), 1);
-
    ir3_finalize_nir(compiler, &options.nir_options, nir);
    shader = ir3_shader_from_nir(compiler, nir, &options);
    nir = NULL; /* owned by shader */
@@ -282,8 +285,7 @@ piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
    *error = "ir3 variant requires unsupported resources or private memory";
    if (v->pvtmem_size || v->num_samp || ir3_shader_num_uavs(v) ||
        v->bindless_ubo || v->bindless_tex || v->bindless_ibo ||
-       cs->driver_params_ubo.size > 16 || v->info.subgroup_size != info.threadsize_base ||
-       v->constlen < util_last_bit(lowering.bindings))
+       cs->driver_params_ubo.size > 16 || v->info.subgroup_size != info.threadsize_base)
       goto done;
 
    *error = "shader binary allocation failed";
@@ -300,6 +302,7 @@ piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
    out->constlen = v->constlen;
    out->constant_data_offset = v->info.constant_data_offset;
    out->constant_data_bytes = v->constant_data_size;
+   out->argument_dwords = lowering.arguments.size;
    out->constant_ubo = cs->consts_ubo.idx;
    out->driver_ubo = cs->driver_params_ubo.idx;
    out->driver_dwords = cs->driver_params_ubo.size;

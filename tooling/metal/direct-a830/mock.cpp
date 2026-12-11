@@ -318,23 +318,26 @@ private:
         if ((ctrl & CP_LOAD_STATE6_0_STATE_SRC__MASK) != CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) ||
             (ctrl & CP_LOAD_STATE6_0_STATE_BLOCK__MASK) != CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER))
             return false;
-        const auto type = ctrl & CP_LOAD_STATE6_0_STATE_TYPE__MASK;
-        const auto units = ctrl >> CP_LOAD_STATE6_0_NUM_UNIT__SHIFT;
-        if (type == CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO)) {
-            if (units != 1 || payload.size() != 5)
-                return false;
-            const uint64_t iova = payload[3] | (uint64_t(payload[4] & A6XX_UBO_1_BASE_HI__MASK) << 32);
-            const uint64_t bytes = uint64_t(payload[4] >> A6XX_UBO_1_SIZE__SHIFT) * 16;
-            return referenced(job, iova, bytes, 16);
-        }
-        if (type != CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) ||
-            !units || units > PIANO_DIRECT_BINDINGS || payload.size() != 3 + 4 * units)
+        if ((ctrl & CP_LOAD_STATE6_0_STATE_TYPE__MASK) != CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) ||
+            (ctrl >> CP_LOAD_STATE6_0_NUM_UNIT__SHIFT) != 1 || payload.size() != 5)
             return false;
-        for (unsigned i = 0; i < units; ++i) {
-            const auto entry = payload.subspan(3 + 4 * i, 4);
-            const uint64_t iova = entry[0] | (uint64_t(entry[1]) << 32);
-            if (entry[3] || ((iova || entry[2]) && !referenced(job, iova, entry[2], 4)))
+
+        const uint64_t iova = payload[3] | (uint64_t(payload[4] & A6XX_UBO_1_BASE_HI__MASK) << 32);
+        const uint64_t bytes = uint64_t(payload[4] >> A6XX_UBO_1_SIZE__SHIFT) * 16;
+        const auto* bo = referenced(job, iova, bytes, 16);
+        if (!bo)
+            return false;
+        if ((ctrl & CP_LOAD_STATE6_0_DST_OFF__MASK) != PIANO_DIRECT_ARGUMENT_UBO)
+            return true;
+        if (bytes > sizeof(ArgumentTable))
+            return false;
+
+        auto entries = words(*bo, iova, bytes);
+        while (!entries.empty()) {
+            const uint64_t arg = entries[0] | (uint64_t(entries[1]) << 32);
+            if (entries[3] || ((arg || entries[2]) && !referenced(job, arg, entries[2], 4)))
                 return false;
+            entries = entries.subspan(4);
         }
         return true;
     }

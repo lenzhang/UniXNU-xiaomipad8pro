@@ -30,15 +30,19 @@ struct Dispatch {
     Size groups;
     GpuRange preamble;
     GpuRange code;
+    GpuRange argument_table;
     GpuRange parameters;
     GpuRange writeback;
     std::array<GpuRange, PIANO_DIRECT_BINDINGS> arguments;
     uint32_t tag;
 };
 
+using ArgumentTable = std::array<uint32_t, 4 * PIANO_DIRECT_BINDINGS>;
+ArgumentTable pack_arguments(const Dispatch& dispatch);
 std::vector<uint32_t> build_preamble();
 std::vector<uint32_t> build_dispatch(const Dispatch& dispatch);
 bool validate_preamble(std::span<const uint32_t> words);
-bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& dispatch);
+bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& dispatch,
+                       std::span<const uint32_t> argument_table);
 
 } // namespace piano::a830::detail

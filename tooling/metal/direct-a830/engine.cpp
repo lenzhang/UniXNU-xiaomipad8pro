@@ -7,7 +7,6 @@
 #include "transport.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +29,11 @@ constexpr size_t anchor_space = slot_alignment;
 constexpr size_t idle_budget = 16 * 1024 * 1024;
 constexpr size_t command_bytes = 2048;
 constexpr auto queue_timeout = 5s;
+
+// The CPU and GPU can sit in different shareability domains. Use
+// outer-shareable barriers around submission and fence observation.
+void publish_to_gpu() { __asm__ volatile("dmb oshst" ::: "memory"); }
+void acquire_from_gpu() { __asm__ volatile("dmb oshld" ::: "memory"); }
 
 void check(IOReturn status, const char* operation)
 {
@@ -78,14 +82,14 @@ public:
     explicit Arena(std::shared_ptr<Transport> io) : io_(std::move(io))
     {
         check(io_->query(NativeAdrenoMethodQuery, params), "PianoA830 Query");
-        if (params.abi_version != NativeAdrenoAbiVersion)
-            throw std::runtime_error("PianoA830 ABI v3 is required");
+        if (params.abi_version < NativeAdrenoAbiVersion)
+            throw std::runtime_error("PianoA830 requires the ABI v3 selectors");
         check(io_->query(NativeAdrenoMethodGetDeviceInfo, device), "PianoA830 GetDeviceInfo");
         if (device.chip_id != PIANO_GPU_CHIP_ID || !(device.flags & NativeAdrenoDeviceClientIova))
             throw std::runtime_error("PianoA830 did not advertise a client-managed A830 VA window");
 
         if (params.input_bits < 32 || params.input_bits > 48 || !device.va_start ||
-            (device.va_start | device.va_size) % gpu_page != 0)
+            ((device.va_start | device.va_size) % gpu_page) != 0)
             throw std::runtime_error("PianoA830 returned an invalid VA aperture");
         const uint64_t limit = UINT64_C(1) << params.input_bits;
         if (device.va_start >= limit || device.va_size < gpu_page ||
@@ -360,7 +364,7 @@ struct EngineState {
 
         for (auto& slot : slots) {
             slot.command = arena->allocate(command_bytes);
-            slot.parameters = arena->allocate(sizeof(piano_direct_driver_params));
+            slot.parameters = arena->allocate(sizeof(ArgumentTable) + sizeof(piano_direct_driver_params));
             slot.writeback = arena->allocate(sizeof(uint32_t));
         }
     }
@@ -392,6 +396,11 @@ struct EngineState {
         if (!pipeline || pipeline.program_->code->arena != arena)
             throw std::invalid_argument("pipeline belongs to a different PianoA830 connection");
         const auto& program = *pipeline.program_;
+        if (std::ranges::find(groups, 0u) != groups.end()) {
+            if (pending)
+                return Fence(slots[(first + pending - 1) % queue_depth].fence);
+            return Fence(std::make_shared<Completion>(Completion{arena, 0, 0, true}));
+        }
 
         std::array<GpuRange, PIANO_DIRECT_BINDINGS> args{};
         std::array<std::shared_ptr<Slice>, PIANO_DIRECT_BINDINGS> buffers{};
@@ -400,7 +409,7 @@ struct EngineState {
             if (bind.index >= args.size() || (bound & (1u << bind.index)))
                 throw std::invalid_argument("duplicate or out-of-range buffer binding");
             if (!bind.buffer || bind.buffer.slice_->arena != arena ||
-                !bind.length || (bind.offset | bind.length) % 4 ||
+                !bind.length || ((bind.offset | bind.length) % 4) ||
                 bind.offset > bind.buffer.slice_->bytes ||
                 bind.length > bind.buffer.slice_->bytes - bind.offset)
                 throw std::invalid_argument("invalid GPU buffer binding");
@@ -420,14 +429,19 @@ struct EngineState {
         const uint32_t tag = next_tag;
         if (++next_tag == 0)
             ++next_tag;
+        const uint64_t base = slot.parameters->range().address;
         Dispatch dispatch{program.shader, groups, preamble->range(), program.code->range(),
-                          slot.parameters->range(), slot.writeback->range(), args, tag};
+                          {base, sizeof(ArgumentTable)},
+                          {base + sizeof(ArgumentTable), sizeof(piano_direct_driver_params)},
+                          slot.writeback->range(), args, tag};
+        const auto table = pack_arguments(dispatch);
         const auto words = build_dispatch(dispatch);
-        if (!validate_dispatch(words, dispatch) || words.size() > slot.command->bytes / 4)
+        if (!validate_dispatch(words, dispatch, table) || words.size() > slot.command->bytes / 4)
             throw std::logic_error("generated A830 PM4 failed validation");
 
         const auto params = piano_direct_compute_params(groups.data(), program.shader.subgroup_size);
-        std::memcpy(slot.parameters->data(), &params, sizeof(params));
+        std::memcpy(slot.parameters->data(), table.data(), sizeof(table));
+        std::memcpy(slot.parameters->data() + sizeof(table), &params, sizeof(params));
         std::memcpy(slot.command->data(), words.data(), words.size() * sizeof(uint32_t));
         std::memset(slot.writeback->data(), 0, sizeof(uint32_t));
 
@@ -461,12 +475,17 @@ struct EngineState {
         slot.buffers = std::move(buffers);
         slot.fence = completion;
 
-        std::atomic_thread_fence(std::memory_order_release);
+        publish_to_gpu();
         auto deadline = std::chrono::steady_clock::now() + queue_timeout;
         NativeAdrenoAbiSubmitReply reply{};
         IOReturn status;
         for (;;) {
-            status = arena->io().request(NativeAdrenoMethodSubmit, request, reply);
+            try {
+                status = arena->io().request(NativeAdrenoMethodSubmit, request, reply);
+            } catch (...) {
+                poison();
+                throw;
+            }
             if (status != kIOReturnBusy)
                 break;
 
@@ -533,7 +552,7 @@ struct EngineState {
             check(status, "PianoA830 WaitFence");
         }
 
-        std::atomic_thread_fence(std::memory_order_acquire);
+        acquire_from_gpu();
         for (unsigned i = 0; i < count; ++i) {
             auto& slot = slots[(first + i) % queue_depth];
             uint32_t observed = 0;

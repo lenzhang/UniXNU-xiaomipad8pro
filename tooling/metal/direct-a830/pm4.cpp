@@ -190,7 +190,11 @@ bool valid_layout(const Dispatch& d)
             uint64_t(v.local[axis]) * d.groups[axis] > std::numeric_limits<uint32_t>::max())
             return false;
 
-    if ((v.constant_ubo >= 0 &&
+    if (v.argument_dwords != 4 * std::bit_width(v.bindings) ||
+        v.argument_dwords > 4 * PIANO_DIRECT_BINDINGS ||
+        (v.argument_dwords &&
+         !upload_span(d.argument_table, d.argument_table.address, v.argument_dwords * 4)) ||
+        (v.constant_ubo >= 0 &&
          !upload_span(d.code, d.code.address + v.constant_data_offset, v.constant_data_bytes)) ||
         (v.driver_ubo >= 0 &&
          !upload_span(d.parameters, d.parameters.address, v.driver_dwords * 4)))
@@ -220,27 +224,25 @@ auto ubo_payload(uint32_t slot, uint64_t address, uint32_t bytes)
                       low(address), high(address) | A6XX_UBO_1_SIZE(size_vec4)};
 }
 
-auto const_payload(const Dispatch& d)
+} // namespace
+
+ArgumentTable pack_arguments(const Dispatch& d)
 {
-    const unsigned slots = std::bit_width(d.shader.bindings);
-    std::vector<uint32_t> payload(3 + 4 * slots);
-    payload[0] = load_state(ST6_CONSTANTS, 0, slots);
-    for (unsigned i = 0; i < slots; ++i) {
+    ArgumentTable table{};
+    for (unsigned i = 0; i < d.arguments.size(); ++i) {
         if (!(d.shader.bindings & (1u << i)))
             continue;
         const GpuRange arg = d.arguments[i];
-        payload[3 + 4 * i] = low(arg.address);
-        payload[4 + 4 * i] = high(arg.address);
-        payload[5 + 4 * i] = uint32_t(arg.bytes);
+        table[4 * i] = low(arg.address);
+        table[4 * i + 1] = high(arg.address);
+        table[4 * i + 2] = uint32_t(arg.bytes);
     }
-    return payload;
+    return table;
 }
-
-} // namespace
 
 bool GpuRange::contains(uint64_t start, uint64_t length, uint64_t alignment) const
 {
-    return start != 0 && start % alignment == 0 && start >= address && length &&
+    return start != 0 && alignment && start % alignment == 0 && start >= address && length &&
            start < address_limit && length <= address_limit - start &&
            start - address < bytes && length <= bytes - (start - address);
 }
@@ -257,9 +259,10 @@ bool read_packet(std::span<const uint32_t>& words, Packet& packet)
 
     if (header >> 28 == 4) {
         packet.register_write = true;
-        packet.id = (header >> 8) & 0x7ffff;
+        packet.id = (header >> 8) & 0x3ffff;
         count = header & 0x7f;
-        if (packet.id == 0 || count == 0 || count > 0x80000 - packet.id ||
+        if ((header & 0x04000000) || count == 0 ||
+            count > 0x40000 - packet.id ||
             !odd(packet.id, (header >> 27) & 1) || !odd(count, (header >> 7) & 1))
             return false;
     } else if (header >> 28 == 7) {
@@ -336,8 +339,9 @@ std::vector<uint32_t> build_dispatch(const Dispatch& d)
     if (v.driver_ubo >= 0)
         out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.driver_ubo, d.parameters.address,
                                                  v.driver_dwords * 4));
-    if (v.bindings)
-        out.pkt7(CP_LOAD_STATE6_FRAG, const_payload(d));
+    if (v.argument_dwords)
+        out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_ARGUMENT_UBO,
+                                                 d.argument_table.address, v.argument_dwords * 4));
 
     const bool long_shader = v.instruction_units > v.instruction_cache_units;
     if (long_shader) {
@@ -361,9 +365,11 @@ std::vector<uint32_t> build_dispatch(const Dispatch& d)
     return std::move(out.words);
 }
 
-bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d)
+bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
+                       std::span<const uint32_t> argument_table)
 {
-    if (!valid_layout(d))
+    if (!valid_layout(d) ||
+        !std::ranges::equal(argument_table, pack_arguments(d)))
         return false;
     Reader in(words);
     if (!in.pkt7(CP_INDIRECT_BUFFER, {low(d.preamble.address), high(d.preamble.address),
@@ -380,7 +386,9 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d)
         (v.driver_ubo >= 0 &&
          !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.driver_ubo, d.parameters.address,
                                                   v.driver_dwords * 4))) ||
-        (v.bindings && !in.pkt7(CP_LOAD_STATE6_FRAG, const_payload(d))))
+        (v.argument_dwords &&
+         !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_ARGUMENT_UBO,
+                                                  d.argument_table.address, v.argument_dwords * 4))))
         return false;
 
     const bool long_shader = v.instruction_units > v.instruction_cache_units;

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-enum { PIANO_DIRECT_BINDINGS = 16 };
+enum { PIANO_DIRECT_BINDINGS = 16, PIANO_DIRECT_ARGUMENT_UBO = 1 };
 
 struct piano_direct_shader {
    void *binary;
@@ -21,6 +21,7 @@ struct piano_direct_shader {
    uint32_t constlen;
    uint32_t constant_data_offset;
    uint32_t constant_data_bytes;
+   uint32_t argument_dwords;
    int32_t constant_ubo;
    int32_t driver_ubo;
    uint32_t driver_dwords;

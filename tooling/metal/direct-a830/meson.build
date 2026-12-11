@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Included from the pinned Mesa source tree by mesa-build.patch.
-piano_inc = [inc_src, inc_include, inc_freedreno, inc_spirv]
+piano_headers = include_directories('piano')
+piano_inc = [piano_headers, inc_src, inc_include, inc_freedreno, inc_spirv]
 piano_iokit = dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
 piano_cpp = ['cpp_std=c++20']
 
@@ -20,6 +21,7 @@ piano_fixtures = []
 glslang = find_program('glslangValidator', required : false)
 if glslang.found()
   piano_compiler_probe = executable('piano-direct-compiler-test', 'compile-probe.c',
+    include_directories : piano_headers,
     link_with : piano_direct_library)
 
   foreach kernel : ['vector-add', 'matrix-multiply', 'blur', 'reduction']
@@ -37,3 +39,20 @@ if glslang.found()
 endif
 
 alias_target('piano-direct-a830', [piano_runner] + piano_fixtures)
+
+if glslang.found()
+  piano_tests = executable('piano-direct-host-tests',
+    ['host_tests.cpp', 'piano/AdrenoPM4.c', freedreno_xml_header_files],
+    include_directories : piano_inc,
+    link_with : piano_direct_library,
+    override_options : piano_cpp)
+
+  foreach scenario : ['depth-four', 'backpressure', 'cache', 'concurrent-cache',
+                      'allocator-rollback', 'loss', 'ranges', 'pm4', 'frontend-bridge']
+    test(scenario, piano_tests, args : [scenario, piano_fixtures[0]], suite : 'piano-direct-a830')
+  endforeach
+endif
+
+test('no-vulkan-linkage', prog_python,
+  args : [files('check_linkage.py'), piano_direct_library, piano_runner],
+  suite : 'piano-direct-a830')
