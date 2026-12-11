@@ -121,3 +121,20 @@ One kernel for 8, 12, 16 and 24 GB: nothing below is a fact of a unit's size, an
 | Console | `pmap: excluded memory 0x...`..0x... (N KB)` per range; `pmap_startup() N page entries, E of them excluded memory, U unused`; `outside [0x...,0x...): N adopted, M refused` per run; `memory outside the span: N pages adopted, M refused` |
 
 What a boot has to show (a DEVELOPMENT kernel, `memory-verify-high=PA` adds `VM allocation write/read passed: outside`): the console lines above; `sysctl hw.memsize` grown by the adopted bytes; `vm.pages_excluded` and `machdep.piano_ram_outside_pages` nonzero on a probed loader image and zero on an old one; `machdep.piano_vm_pressure_level` following `sudo memory_pressure -l warn`, with `..._changes` counting; and 8 of 8 CPUs.
+
+Patch [0149](0149-k27-piano-perflevel2-and-cpufamily.patch) reports the SM8750's two Oryon clusters as two performance levels, and the CPU family on them, to
+userspace only. `piano-oryon-perflevels` (default **1**; `=0` the course before): `hw.nperflevels` is 2 and `hw.perflevelN.*` answers by die cluster — level 0 die
+cluster 1 (the two Prime CPUs: 2 up and in all, `cpusperl2` 2, the name `Performance`), level 1 die cluster 0 (the six Perf CPUs: 6, `cpusperl2` 6, `Efficiency`) —
+both with the cache geometry of the scheduler's one type (k27 0100 gives every CPU type P; `l2cachesize` 12582912). The scheduler is not touched: both clusters stay
+`PSET_AMP_P`, eight-core eligibility and k27 0147's Prime-first choice as before. The OIDs outside `hw.perflevelN.*` keep the kernel's own level count (one type), so
+their cache geometry stays type P's and never reaches the cache of a type no CPU filled; `hw.cachelinesize` reads the boot CPU's line, as on Apple SoCs;
+`hw.cacheconfig` and `hw.cachesize` do not change. Only k27 0100's topology with eight CPUs, six in die cluster 0 and two in die cluster 1, is reported so; any other
+shape keeps the kernel's own answer. `piano-cpufamily=<n>` (on Oryon only, MIDR implementor 0x51): `hw.cpufamily` and the commpage's family word are `n`, any
+32-bit value (0: `CPUFAMILY_UNKNOWN`, the stock answer and k27 0092's); without the argument `CPUFAMILY_ARM_BLIZZARD_AVALANCHE` (0xda33d83d, the M2: P and E cores).
+k27 0092 kept UNKNOWN because of libBNNS's Apple AMX kernels; 27.3's cache has none (SME2 took its place) and selects every SME kernel on the commpage capability
+bits or on `hw.optional.arm.FEAT_SME*`, never on the family. Those stay honest whatever the family: the commpage bits `kHasFeatSME`, `kHasFeatSME2` and
+`kHasFeatSME2p1` and their `FEAT_SME*` flags are cleared unless the kernel enabled that SME version (`arm_sme_version()`; BCM2837 has none). The decisions are plain C
+in `osfmk/arm64/piano_perflevel_policy.h` = `tooling/k27/piano-perflevel/piano_perflevel_policy.h`. Host test
+`python3 tooling/k27/test-piano-perflevel.py [<xnu-source>]`: without a checkout the policy and the functions the patch adds, compiled out of the patch; with the
+staged checkout the tree's real `sysctl_hw_generic` (every `hw.*` OID it answers), CPU counters, `cpuid_get_cpufamily` and `commpage_init_cpu_capabilities`; each under
+ASan/UBSan too, and 16 broken copies of the code that must fail. Not built into a kernel and not run on a tablet yet.

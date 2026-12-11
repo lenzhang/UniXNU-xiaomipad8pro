@@ -1,0 +1,479 @@
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index e67ea79..51260b1 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -133,6 +133,11 @@ extern vm_map_t bsd_pageable_map;
+ #include <arm/cpu_capabilities_public.h>
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++#include <arm64/piano_perflevel_policy.h>
++#include <os/atomic.h>
++#endif
++
+ #if defined(CONFIG_XNUPOST)
+ #include <tests/ktest.h>
+ #endif
+@@ -279,6 +284,139 @@ cpu_type_for_perflevel(int perflevel)
+ 	return 0;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++extern _Atomic unsigned int piano_die_active_cpus[PIANO_PERFLEVELS];
++
++/*
++ * piano (k27 0149): the two Oryon clusters as two performance levels, for hw.nperflevels and hw.perflevelN.*.
++ * The scheduler keeps k27 0100's one type P (both clusters stay PSET_AMP_P, every thread keeps its eight-core
++ * eligibility and k27 0147's Prime-first choice); only these sysctls answer by die cluster: level 0 is die
++ * cluster 1 (the two Prime CPUs), level 1 die cluster 0 (the six Perf CPUs). Both report the cache geometry of
++ * the one type the scheduler has. piano-oryon-perflevels=0 reports the one level again.
++ *
++ * The OIDs outside hw.perflevelN.* never come here. They keep the kernel's own level count, so their cache
++ * geometry stays the one type's: a level the kernel does not have names no type, and the type a second one
++ * would name (SMP) was never filled. hw.cachelinesize reads the boot CPU's line, as on Apple SoCs.
++ */
++static unsigned int
++piano_hw_die_cpus(unsigned int die, bool up)
++{
++	if (up) {
++		return os_atomic_load(&piano_die_active_cpus[die], relaxed);
++	}
++
++	unsigned int cpus = 0;
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	for (unsigned int i = 0; i < topology->num_clusters; i++) {
++		if (topology->clusters[i].die_cluster_id == die) {
++			cpus += topology->clusters[i].num_cpus;
++		}
++	}
++	return cpus;
++}
++
++/* Whether the two clusters are reported as levels; the policy decides on the shape. */
++static bool
++piano_hw_split_levels(void)
++{
++	int enabled = 1;
++	(void)PE_parse_boot_argn("piano-oryon-perflevels", &enabled, sizeof(enabled));
++
++	return piano_perflevel_split(enabled != 0, piano_oryon_topology, ml_get_topology_info()->num_cpus,
++	    piano_hw_die_cpus(PIANO_PERFLEVEL_PERF_DIE, false), piano_hw_die_cpus(PIANO_PERFLEVEL_PRIME_DIE, false));
++}
++
++/* The count hw.nperflevels reports: two while the clusters are levels, else the kernel's. */
++static int
++piano_hw_nperflevels(int n_perflevels)
++{
++	return piano_hw_split_levels() ? PIANO_PERFLEVELS : n_perflevels;
++}
++
++/*
++ * A hw.perflevelN.* OID by die cluster, each answered as the stock switch answers it: its CPUs (up now, or
++ * all) as an int, the cache geometry of the one type the scheduler has as an int or a quad, and the name
++ * stock XNU gives that type (P) and the E of a SoC that has one.
++ */
++static int
++sysctl_hw_piano_level(struct sysctl_req *req, int perflevel, int arg2)
++{
++	const int die = piano_perflevel_die(perflevel);
++	if (die < 0) {
++		return ENOENT;
++	}
++
++	char dummy[65];
++	int val = 0;
++	long long qval = 0;
++	const bool doquad = (arg2 & CTLHW_RETQUAD) != 0;
++
++	arg2 &= ~CTLHW_RETQUAD;
++	switch (arg2) {
++	case HW_PERFLEVEL_PHYSICALCPU:
++	case HW_PERFLEVEL_LOGICALCPU:
++		val = (int)piano_hw_die_cpus((unsigned int)die, true);
++		return SYSCTL_RETURN(req, val);
++	case HW_PERFLEVEL_PHYSICALCPUMAX:
++	case HW_PERFLEVEL_LOGICALCPUMAX:
++	case HW_PERFLEVEL_CPUSPERL2:
++		val = (int)piano_hw_die_cpus((unsigned int)die, false);
++		return SYSCTL_RETURN(req, val);
++	case HW_PERFLEVEL_L1ICACHESIZE: {
++		ml_cpu_info_t cpu_info;
++		ml_cpu_get_info_type(&cpu_info, CLUSTER_TYPE_P);
++		val = (int)cpu_info.l1_icache_size;
++		qval = (long long)cpu_info.l1_icache_size;
++		break;
++	}
++	case HW_PERFLEVEL_L1DCACHESIZE: {
++		ml_cpu_info_t cpu_info;
++		ml_cpu_get_info_type(&cpu_info, CLUSTER_TYPE_P);
++		val = (int)cpu_info.l1_dcache_size;
++		qval = (long long)cpu_info.l1_dcache_size;
++		break;
++	}
++	case HW_PERFLEVEL_L2CACHESIZE: {
++		ml_cpu_info_t cpu_info;
++		ml_cpu_get_info_type(&cpu_info, CLUSTER_TYPE_P);
++		val = (int)cpu_info.l2_cache_size;
++		qval = (long long)cpu_info.l2_cache_size;
++		break;
++	}
++	case HW_PERFLEVEL_L3CACHESIZE: {
++		ml_cpu_info_t cpu_info;
++		ml_cpu_get_info_type(&cpu_info, CLUSTER_TYPE_P);
++		if (cpu_info.l3_cache_size == UINT32_MAX) {
++			return EINVAL;
++		}
++		val = (int)cpu_info.l3_cache_size;
++		qval = (long long)cpu_info.l3_cache_size;
++		break;
++	}
++	case HW_PERFLEVEL_CPUSPERL3: {
++		ml_cpu_info_t cpu_info;
++		ml_cpu_get_info_type(&cpu_info, CLUSTER_TYPE_P);
++		if (cpu_info.l3_cache_size == UINT32_MAX) {
++			return EINVAL;
++		}
++		val = (int)ml_cpu_cache_sharing(3, CLUSTER_TYPE_P, false);
++		return SYSCTL_RETURN(req, val);
++	}
++	case HW_PERFLEVEL_NAME:
++		bzero(dummy, sizeof(dummy));
++		ml_get_cluster_type_name(perflevel == 0 ? CLUSTER_TYPE_P : CLUSTER_TYPE_E, dummy, sizeof(dummy));
++		return SYSCTL_OUT(req, dummy, strlen(dummy) + 1);
++	default:
++		return ENOTSUP;
++	}
++
++	if (doquad) {
++		return SYSCTL_RETURN(req, qval);
++	}
++	return SYSCTL_RETURN(req, val);
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2837 && __AMP__ */
++
+ static ml_cpu_info_t
+ sysctl_hw_generic_cpu_info(int perflevel, int arg2 __unused)
+ {
+@@ -289,6 +427,12 @@ sysctl_hw_generic_cpu_info(int perflevel, int arg2 __unused)
+ 		ignore_perflevel = true;
+ 	}
+ #endif
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++	/* piano (k27 0149): with two reported levels the same: the boot CPU's line, whatever the level */
++	if (arg2 == HW_CACHELINE && piano_hw_split_levels()) {
++		ignore_perflevel = true;
++	}
++#endif
+ 
+ 	ml_cpu_info_t cpu_info;
+ 	if (ignore_perflevel) {
+@@ -324,6 +468,11 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 	int n_perflevels = __builtin_popcount(ml_get_cpu_types());
+ 
+ 	if (arg2 & CTLHW_PERFLEVEL) {
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++		if (piano_hw_split_levels()) {
++			return sysctl_hw_piano_level(req, perflevel, arg2);
++		}
++#endif
+ 		if ((perflevel < 0) || (perflevel >= n_perflevels)) {
+ 			return ENOENT;
+ 		}
+@@ -385,6 +534,10 @@ sysctl_hw_generic(__unused struct sysctl_oid *oidp, void *arg1,
+ 			return EINVAL;
+ 		}
+ 	case HW_NPERFLEVELS:
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++		/* piano (k27 0149): the count this OID reports; the kernel's own count is not changed */
++		n_perflevels = piano_hw_nperflevels(n_perflevels);
++#endif
+ 		return SYSCTL_RETURN(req, n_perflevels);
+ 	case HW_PERFLEVEL_PHYSICALCPU:
+ 		cpu_count = ml_get_cpu_number_type(cpu_type_for_perflevel(perflevel), false, true);
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 5b292f2..5a34a31 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -50,6 +50,9 @@
+ #include <ipc/ipc_port.h>
+ #include <arm/cpuid.h>          /* for cpuid_info() & cache_info() */
+ #include <arm/cpu_capabilities_public.h>
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include <arm64/piano_perflevel_policy.h>
++#endif
+ #include <arm/misc_protos.h>
+ #include <arm/rtclock.h>
+ #include <libkern/OSAtomic.h>
+@@ -959,6 +962,19 @@ commpage_init_cpu_capabilities( void )
+ 
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/*
++	 * piano (k27 0149): hw.cpufamily may name an Apple family. 27.3's userspace picks its SME and SME2 kernels
++	 * on these bits and on the hw.optional.arm.FEAT_SME* flags, never on the family, and an SME instruction traps
++	 * (SIGILL) while the kernel keeps SME off (osfmk/arm64/sme.c: BCM2837 has no HAS_ARM_FEAT_SME). So each bit,
++	 * and its flag, stays clear unless the kernel enabled that SME version, whatever the family. The ID_AA64SMFR0
++	 * flags sit behind the same arm_sme_version() in commpage_init_arm_optional_features_smfr0().
++	 */
++	_Static_assert(PIANO_KHASFEAT_SME == kHasFeatSME && PIANO_KHASFEAT_SME2 == kHasFeatSME2 &&
++	    PIANO_KHASFEAT_SME2P1 == kHasFeatSME2p1, "the policy's SME bits are the commpage's");
++	bits = piano_sme_capabilities(bits, arm_sme_version());
++	piano_sme_flags(bits, &gARM_FEAT_SME, &gARM_FEAT_SME2, &gARM_FEAT_SME2p1);
++#endif
+ 
+ #if HAS_UCNORMAL_MEM
+ 	gUCNormalMem = 1;
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+index 2bd4f21..7501a3c 100644
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -38,6 +38,9 @@
+ #include <vm/vm_page.h>
+ 
+ #include <libkern/section_keywords.h>
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++#include <arm64/piano_perflevel_policy.h>
++#endif
+ 
+ /* Temporary types to aid decoding,
+  * Everything in Little Endian */
+@@ -106,10 +109,41 @@ cpuid_info(void)
+ 	return &cpuid_cpu_info;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++/*
++ * piano (k27 0149): the CPU family reported on Oryon, for hw.cpufamily and the commpage's family word
++ * (_COMM_PAGE_CPUFAMILY: the two readers of cpuid_get_cpufamily()). k27 0092 kept CPUFAMILY_UNKNOWN here
++ * because libBNNS was thought to carry Apple AMX kernels that an Apple family would select. In 27.3 nothing
++ * executes on the family: its cache has no AMX (SME2 took its place), Accelerate and BNNS pick their SME
++ * kernels on the commpage capability bits and on hw.optional.arm.FEAT_SME*, which stay clear while the kernel
++ * keeps SME off (commpage.c), and the family only selects tuning tables (NEON and SVE kernels, both run on
++ * these cores). The default is CPUFAMILY_ARM_BLIZZARD_AVALANCHE, the M2: P and E cores, as the two Oryon
++ * clusters are reported. piano-cpufamily=<n> names another family, any 32-bit one (0: CPUFAMILY_UNKNOWN,
++ * the stock answer for a Qualcomm MIDR).
++ */
++static bool
++piano_cpufamily(int *cpufamily)
++{
++	if (!piano_cpufamily_reported(cpuid_info()->arm_info.arm_implementor)) {
++		return false;
++	}
++
++	int32_t family = 0;
++	const bool found = PE_parse_boot_argn("piano-cpufamily", &family, sizeof(family));
++	*cpufamily = (int32_t)piano_cpufamily_value(found, family);
++	return true;
++}
++#endif
++
+ int
+ cpuid_get_cpufamily(void)
+ {
+ 	int cpufamily = 0;
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	if (piano_cpufamily(&cpufamily)) {
++		return cpufamily;
++	}
++#endif
+ 
+ 	switch (cpuid_info()->arm_info.arm_implementor) {
+ 	case CPU_VID_ARM:
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index be4a66e..75b4f45 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -170,6 +170,12 @@ SECURITY_READ_ONLY_LATE(static ml_topology_info_t) topology_info = {
+ };
+ 
+ _Atomic unsigned int cluster_type_num_active_cpus[MAX_CPU_TYPES];
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++#include <arm64/piano_perflevel_policy.h>
++
++/* piano (k27 0149): the same count per Oryon die cluster, for the two reported performance levels */
++_Atomic unsigned int piano_die_active_cpus[PIANO_PERFLEVELS];
++#endif
+ 
+ /**
+  * Represents the offset of each cluster within a hypothetical array of MAX_CPUS
+@@ -785,6 +791,23 @@ ml_cpu_up(void)
+ 	atomic_bit_set(&ml_cpu_up_processors, cpu_data_ptr->cpu_number, memory_order_relaxed);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++/* The die cluster's count beside the type's (k27 0149). k27 0100 gives the SM8750's die clusters 0 and 1. */
++static void
++piano_die_count_cpu(ml_topology_cpu_t *cpu, bool up)
++{
++	const int counter = piano_oryon_topology ? piano_perflevel_counter(cpu->die_cluster_id) : -1;
++	if (counter < 0) {
++		return;
++	}
++	if (up) {
++		os_atomic_inc(&piano_die_active_cpus[counter], relaxed);
++	} else {
++		os_atomic_dec(&piano_die_active_cpus[counter], relaxed);
++	}
++}
++#endif
++
+ /*
+  * These are called from the machine-independent routine cpu_up()
+  * to perform machine-dependent info updates.
+@@ -800,6 +823,9 @@ ml_cpu_up_update_counts(int cpu_id)
+ 	ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[cpu_id];
+ 
+ 	os_atomic_inc(&cluster_type_num_active_cpus[cpu->cluster_type], relaxed);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++	piano_die_count_cpu(cpu, true);
++#endif
+ 
+ 	os_atomic_inc(&machine_info.physical_cpu, relaxed);
+ 	os_atomic_inc(&machine_info.logical_cpu, relaxed);
+@@ -911,6 +937,9 @@ ml_cpu_down_update_counts(int cpu_id)
+ 	ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[cpu_id];
+ 
+ 	os_atomic_dec(&cluster_type_num_active_cpus[cpu->cluster_type], relaxed);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++	piano_die_count_cpu(cpu, false);
++#endif
+ 
+ 	os_atomic_dec(&machine_info.physical_cpu, relaxed);
+ 	os_atomic_dec(&machine_info.logical_cpu, relaxed);
+diff --git a/osfmk/arm64/piano_perflevel_policy.h b/osfmk/arm64/piano_perflevel_policy.h
+new file mode 100644
+index 0000000..4b0df44
+--- /dev/null
++++ b/osfmk/arm64/piano_perflevel_policy.h
+@@ -0,0 +1,130 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/*
++ * piano (k27 0149): what userspace is told about the SM8750's two Oryon clusters and about the CPU family on them,
++ * as plain inline C so that it is host-tested (tooling/k27/piano-perflevel: this file byte for byte,
++ * perflevel-host-test.c, tooling/k27/test-piano-perflevel.py). No kernel headers.
++ *
++ * The readers: bsd/kern/kern_mib.c (hw.nperflevels, hw.perflevelN.*, hw.cachelinesize), osfmk/arm64/machine_routines.c
++ * (the CPU count of each die), osfmk/arm/cpuid.c (hw.cpufamily and the commpage's family word) and
++ * osfmk/arm/commpage/commpage.c (the SME capability bits).
++ */
++#ifndef PIANO_PERFLEVEL_POLICY_H
++#define PIANO_PERFLEVEL_POLICY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/*
++ * k27 0100 gives all eight Oryon CPUs the scheduler's one type P (every thread keeps its eight-core eligibility,
++ * both clusters are PSET_AMP_P and k27 0147 chooses a Prime CPU first), so the kernel counts one performance
++ * level. The two clusters differ all the same: die cluster 1 holds the two Prime CPUs and die cluster 0 the six
++ * Perf CPUs (Linux sm8750.dtsi, MPIDR Aff2). Reported as levels: level 0 is die cluster 1, level 1 die cluster 0.
++ */
++#define PIANO_PERFLEVELS                2
++#define PIANO_PERFLEVEL_PRIME_DIE       1u
++#define PIANO_PERFLEVEL_PERF_DIE        0u
++#define PIANO_PERFLEVEL_PRIME_CPUS      2u
++#define PIANO_PERFLEVEL_PERF_CPUS       6u
++
++/* hw.cpufamily on Oryon: the MIDR implementor (Qualcomm), and the family reported without an argument:
++ * CPUFAMILY_ARM_BLIZZARD_AVALANCHE (the M2: P and E cores; 27.3's Accelerate tunes for it). 0 is CPUFAMILY_UNKNOWN. */
++#define PIANO_CPU_VID_QUALCOMM          0x51u
++#define PIANO_CPUFAMILY_DEFAULT         0xda33d83du
++
++/* The commpage's SME capability bits (osfmk/arm/cpu_capabilities.h) and the kernel's SME versions
++ * (osfmk/arm/misc_protos.h, arm_sme_version_t). */
++#define PIANO_KHASFEAT_SME              0x0800000000000000ull
++#define PIANO_KHASFEAT_SME2             0x1000000000000000ull
++#define PIANO_KHASFEAT_SME2P1           0x2000000000000000ull
++#define PIANO_ARM_FEAT_SME              1u
++#define PIANO_ARM_FEAT_SME2             2u
++#define PIANO_ARM_FEAT_SME2P1           3u
++
++/* The die cluster a reported level counts, or -1 for a level that is not reported. */
++static inline int
++piano_perflevel_die(int level)
++{
++	if (level == 0) {
++		return (int)PIANO_PERFLEVEL_PRIME_DIE;
++	}
++	if (level == 1) {
++		return (int)PIANO_PERFLEVEL_PERF_DIE;
++	}
++	return -1;
++}
++
++/* The counter a CPU of die cluster `die` is counted in, or -1. */
++static inline int
++piano_perflevel_counter(unsigned int die)
++{
++	return die < PIANO_PERFLEVELS ? (int)die : -1;
++}
++
++/*
++ * Whether the two clusters are reported as two performance levels: the argument is on (0 turns it off), k27 0100's
++ * topology is active, and the dies hold the six and the two CPUs of the eight. Anything else leaves the kernel's own
++ * answer, which is right whatever the shape.
++ */
++static inline bool
++piano_perflevel_split(bool enabled, bool oryon_topology, unsigned int num_cpus,
++    unsigned int perf_die_cpus, unsigned int prime_die_cpus)
++{
++	return enabled && oryon_topology &&
++	       num_cpus == PIANO_PERFLEVEL_PERF_CPUS + PIANO_PERFLEVEL_PRIME_CPUS &&
++	       perf_die_cpus == PIANO_PERFLEVEL_PERF_CPUS && prime_die_cpus == PIANO_PERFLEVEL_PRIME_CPUS;
++}
++
++/* Whether the CPU family is reported for this MIDR implementor: Oryon (Qualcomm). */
++static inline bool
++piano_cpufamily_reported(uint32_t implementor)
++{
++	return implementor == PIANO_CPU_VID_QUALCOMM;
++}
++
++/*
++ * The family to report: with the argument its value, any 32-bit one (0 is CPUFAMILY_UNKNOWN, the stock answer for
++ * a Qualcomm MIDR); without the argument, the default.
++ */
++static inline uint32_t
++piano_cpufamily_value(bool argument_found, int32_t argument)
++{
++	return argument_found ? (uint32_t)argument : PIANO_CPUFAMILY_DEFAULT;
++}
++
++/*
++ * The commpage's capability word with each SME bit kept clear unless the kernel enabled that SME version
++ * (osfmk/arm64/sme.c: CPACR_EL1.SMEN, arm_sme_version()). 27.3's userspace selects its SME and SME2 kernels on
++ * these bits and on the hw.optional.arm.FEAT_SME* sysctls, never on hw.cpufamily, and an SME instruction traps
++ * (SIGILL) while the kernel keeps SME off: no reported family brings them in.
++ */
++static inline uint64_t
++piano_sme_capabilities(uint64_t bits, uint32_t sme_version)
++{
++	if (sme_version < PIANO_ARM_FEAT_SME) {
++		bits &= ~PIANO_KHASFEAT_SME;
++	}
++	if (sme_version < PIANO_ARM_FEAT_SME2) {
++		bits &= ~PIANO_KHASFEAT_SME2;
++	}
++	if (sme_version < PIANO_ARM_FEAT_SME2P1) {
++		bits &= ~PIANO_KHASFEAT_SME2P1;
++	}
++	return bits;
++}
++
++/* The hw.optional.arm.FEAT_SME* flags follow the bits: a cleared bit leaves its flag at 0. */
++static inline void
++piano_sme_flags(uint64_t bits, int *sme, int *sme2, int *sme2p1)
++{
++	if (!(bits & PIANO_KHASFEAT_SME)) {
++		*sme = 0;
++	}
++	if (!(bits & PIANO_KHASFEAT_SME2)) {
++		*sme2 = 0;
++	}
++	if (!(bits & PIANO_KHASFEAT_SME2P1)) {
++		*sme2p1 = 0;
++	}
++}
++
++#endif /* PIANO_PERFLEVEL_POLICY_H */
