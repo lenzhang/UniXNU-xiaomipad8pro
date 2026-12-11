@@ -40,7 +40,10 @@ struct Scene;
 
 class AccelerationStructure : public std::enable_shared_from_this<AccelerationStructure> {
 public:
+    static std::shared_ptr<const AccelerationStructure> from_gpu_build(
+        Buffer storage, bool top_level, std::shared_ptr<const void> lifetime);
     uint64_t gpu_resource_id() const;
+    size_t compacted_size() const;
     Binding bind(unsigned slot) const;
     std::vector<std::byte> snapshot() const;
 
@@ -51,6 +54,7 @@ private:
     size_t offset_;
     size_t length_;
     bool top_level_;
+    std::shared_ptr<const void> lifetime_;
 
     friend struct detail::EngineState;
     friend Scene build_scene(Engine&, std::span<const Geometry>, std::span<const Instance>);

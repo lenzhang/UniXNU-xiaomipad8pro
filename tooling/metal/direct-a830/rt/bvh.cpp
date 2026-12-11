@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -335,6 +336,27 @@ void write_image(std::span<std::byte> storage, const Tree& tree, const Layout& l
 AccelerationStructure::AccelerationStructure(Buffer storage, size_t offset, size_t length,
                                              bool top_level)
     : storage_(std::move(storage)), offset_(offset), length_(length), top_level_(top_level) {}
+
+std::shared_ptr<const AccelerationStructure> AccelerationStructure::from_gpu_build(
+    Buffer storage, bool top_level, std::shared_ptr<const void> lifetime)
+{
+    const size_t length = storage.size();
+    if (length < sizeof(tu_accel_struct_header) || storage.gpu_address() % header_alignment)
+        throw std::invalid_argument("invalid native acceleration structure storage");
+    auto structure = std::shared_ptr<AccelerationStructure>(
+        new AccelerationStructure(std::move(storage), 0, length, top_level));
+    structure->lifetime_ = std::move(lifetime);
+    return structure;
+}
+
+size_t AccelerationStructure::compacted_size() const
+{
+    tu_accel_struct_header header{};
+    const auto bytes = storage_.contents();
+    if (offset_ <= bytes.size() && sizeof(header) <= bytes.size() - offset_)
+        std::memcpy(&header, bytes.data() + offset_, sizeof(header));
+    return header.compacted_size <= length_ ? size_t(header.compacted_size) : 0;
+}
 
 uint64_t AccelerationStructure::gpu_resource_id() const { return storage_.gpu_address() + offset_; }
 

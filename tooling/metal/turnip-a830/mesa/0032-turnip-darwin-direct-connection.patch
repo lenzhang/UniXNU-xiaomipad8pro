@@ -249,39 +249,57 @@
        vk_free(&instance->vk.alloc, device);
 --- a/src/freedreno/vulkan/tu_image.cc
 +++ b/src/freedreno/vulkan/tu_image.cc
-@@ -8,6 +8,9 @@
+@@ -8,6 +8,28 @@
   */
 
  #include "tu_image.h"
 +#ifdef TU_HAS_DARWIN
 +#include "NativeAdrenoDirectShared.h"
++// Mirror only the Metal formats accepted by the direct compiler's image ABI.
++static uint32_t
++direct_metal_format(VkFormat format)
++{
++   switch (format) {
++   case VK_FORMAT_R16_UINT: return 23;
++   case VK_FORMAT_R16_SFLOAT: return 25;
++   case VK_FORMAT_R32_UINT: return 53;
++   case VK_FORMAT_R32_SINT: return 54;
++   case VK_FORMAT_R32_SFLOAT: return 55;
++   case VK_FORMAT_R16G16_SFLOAT: return 65;
++   case VK_FORMAT_R8G8B8A8_UNORM: return 70;
++   case VK_FORMAT_R8G8B8A8_UINT: return 73;
++   case VK_FORMAT_B8G8R8A8_UNORM: return 80;
++   case VK_FORMAT_R16G16B16A16_SFLOAT: return 115;
++   case VK_FORMAT_R32G32B32A32_SFLOAT: return 125;
++   default: return 0;
++   }
++}
 +#endif
 
  #include "drm-uapi/drm_fourcc.h"
 
-@@ -537,6 +540,18 @@
+@@ -537,6 +559,16 @@
     }
 
     bool ubwc_enabled = true;
 +#ifdef TU_HAS_DARWIN
 +   // Direct compute and Vulkan share the texels. Keep plain shader images
 +   // independent of Vulkan's compression metadata initialization and layouts.
-+   const auto attachment = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-+                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 +   const auto shader = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
 +   if (CHIP == A8XX && pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
 +       pCreateInfo->mipLevels == 1 && pCreateInfo->arrayLayers == 1 &&
-+       (pCreateInfo->usage & shader) && !(pCreateInfo->usage & attachment) &&
-+       piano_gpu_direct_active())
++       pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT && (pCreateInfo->usage & shader) &&
++       direct_metal_format(pCreateInfo->format) && piano_gpu_direct_active())
 +      ubwc_enabled = false;
 +#endif
     bool force_linear_tile = false;
     bool is_mutable = false;
     /* Force to either use tiled layout or linear for all mip layers. */
-@@ -1704,3 +1719,45 @@
+@@ -1703,4 +1735,48 @@
+                          prev_bo_offset, bind_range);
     }
  }
-
++
 +
 +
 +#ifdef TU_HAS_DARWIN
@@ -291,14 +309,15 @@
 +   if (!handle || !out)
 +      return false;
 +   const auto *image = tu_image_from_handle((VkImage)handle);
-+   if (!image->iova || !image->total_size ||
++   const uint32_t format = direct_metal_format(image->vk.format);
++   if (!format || !image->iova || !image->total_size ||
 +       image->vk.image_type != VK_IMAGE_TYPE_2D ||
 +       image->vk.mip_levels != 1 || image->vk.array_layers != 1 ||
 +       image->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
 +       (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
 +       tu6_plane_count(image->vk.format) != 1 || image->layout[0].ubwc)
 +      return false;
-+
+
 +   const auto *layout = &image->layout[0];
 +   const fdl_view_args args = {
 +      .iova = image->iova,
@@ -316,6 +335,7 @@
 +   out->width = layout->width0;
 +   out->height = layout->height0;
 +   out->row_bytes = layout->pitch0;
++   out->metal_format = format;
 +   out->writable = (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
 +   static_assert(sizeof(out->sampled) == sizeof(view.descriptor));
 +   static_assert(sizeof(out->storage) == sizeof(view.storage_descriptor));

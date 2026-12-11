@@ -30,6 +30,7 @@ struct NativeAdrenoDirectImage {
     uint32_t width;
     uint32_t height;
     uint32_t row_bytes;
+    uint32_t metal_format;
     bool writable;
     uint32_t sampled[NativeAdrenoDirectDescriptorWords];
     uint32_t storage[NativeAdrenoDirectDescriptorWords];
@@ -51,19 +52,26 @@ static inline bool native_adreno_direct_partition(uint64_t start, uint64_t size,
                                                   uint64_t alignment,
                                                   uint64_t *base, uint64_t *bytes)
 {
-    if (!start || !alignment || (alignment & (alignment - 1)) ||
-        ((start | size) & (alignment - 1)) || size > UINT64_MAX - start)
+    const uint64_t gpu_page = 4096;
+    if (!start || alignment < gpu_page || (alignment & (alignment - 1)) ||
+        ((start | size) & (gpu_page - 1)) || size > UINT64_MAX - start)
         return false;
 
     const uint64_t cap = UINT64_C(8) << 30;
     uint64_t reserved = size / 8;
     if (reserved > cap)
         reserved = cap;
-    reserved &= ~(alignment - 1);
-    if (!reserved)
+    if (reserved < alignment)
+        reserved = alignment;
+    if (reserved >= size)
         return false;
-    *base = start + (size - reserved);
-    *bytes = reserved;
+
+    const uint64_t end = start + size;
+    const uint64_t boundary = (end - reserved) & ~(alignment - 1);
+    if (boundary <= start || alignment > boundary - start)
+        return false;
+    *base = boundary;
+    *bytes = end - boundary;
     return true;
 }
 

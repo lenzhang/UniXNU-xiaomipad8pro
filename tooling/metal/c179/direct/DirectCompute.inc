@@ -52,6 +52,8 @@ static std::shared_ptr<const void> directOwner(id object)
 
 static direct::Buffer directBuffer(NBBuffer *buffer)
 {
+    if (!buffer)
+        return {};
     const uint64_t address = nmb_buffer_direct_address(buffer.handle);
     if (!address)
         return {};
@@ -83,6 +85,7 @@ static direct::Texture2D directTexture(NBTexture *texture)
     NativeAdrenoDirectImage image{};
     if (!texture || !format || texture.pvrtc || !gDirectImage ||
         !gDirectImage(nmb_texture_direct_image(texture.handle), &image) ||
+        image.metal_format != texture.descriptor.format ||
         image.width != texture.descriptor.width || image.height != texture.descriptor.height)
         return {};
     return gDirect->borrow_texture_2d(*format, image, directOwner(texture));
@@ -114,6 +117,22 @@ static std::optional<direct::Sampler> directSampler(NBSampler *sampler)
                            *s, *t, desc.normalized != 0};
 }
 
+static int enqueueDirect(NmbEncoder *encoder, std::function<bool()> task)
+{
+    using Task = std::function<bool()>;
+    auto *lease = new Task(std::move(task));
+    return nmb_compute_direct(encoder, reinterpret_cast<uintptr_t>(lease),
+        [](uintptr_t context) -> bool {
+            try {
+                return (*reinterpret_cast<Task *>(context))();
+            } catch (const std::exception& failure) {
+                fprintf(stderr, "native-metal: direct GPU work failed: %s\n", failure.what());
+                return false;
+            }
+        },
+        [](uintptr_t context) { delete reinterpret_cast<Task *>(context); });
+}
+
 struct DirectEncoder {
     struct Slot {
         NBBuffer *buffer = nil;
@@ -140,18 +159,9 @@ struct DirectEncoder {
 
         auto next = std::make_shared<direct::Engine::Batch>();
         next->dispatches.push_back(std::move(dispatch));
-        auto *lease = new std::shared_ptr(next);
-        const int queued = nmb_compute_direct(encoder, reinterpret_cast<uintptr_t>(lease),
-            [](uintptr_t context) -> bool {
-                const auto& work = **reinterpret_cast<decltype(lease)>(context);
-                try {
-                    return gDirect->wait(gDirect->submit(work));
-                } catch (const std::exception& failure) {
-                    fprintf(stderr, "native-metal: direct dispatch failed: %s\n", failure.what());
-                    return false;
-                }
-            },
-            [](uintptr_t context) { delete reinterpret_cast<decltype(lease)>(context); });
+        const int queued = enqueueDirect(encoder, [next] {
+            return gDirect->wait(gDirect->submit(*next));
+        });
         if (queued == 1)
             batch = std::move(next);
         return queued;

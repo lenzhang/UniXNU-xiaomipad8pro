@@ -350,7 +350,7 @@ GpuBvhRanges GpuBvhBuilder::ranges(const Buffers& buffers)
     for (unsigned i = 0; i < buffers.size(); ++i) {
         const auto& [buffer, offset, bytes] = buffers[i];
         if (bytes) {
-            const size_t capacity = buffer.contents().size();
+            const size_t capacity = buffer.size();
             if (offset > capacity || bytes > capacity - offset)
                 throw std::invalid_argument("GPU BVH view exceeds its allocation");
             check_range({buffer.gpu_address() + offset, bytes}, 1);
@@ -367,30 +367,29 @@ Fence GpuBvhBuilder::submit(const GpuBvhPlan& plan, const Buffers& buffers)
         std::memcpy(parameters.contents().data() + i * alignment, &plan[i].parameters,
                     sizeof(GpuBvhParameters));
 
-    Fence fence;
+    Engine::Batch batch;
+    batch.dispatches.reserve(plan.size());
     for (size_t i = 0; i < plan.size(); ++i) {
         const auto& pass = plan[i];
-        std::array<Binding, bvh_slot_count> bindings{};
-        unsigned count = 0;
-        for (unsigned slot = 0; slot < bindings.size(); ++slot) {
+        auto& dispatch = batch.dispatches.emplace_back();
+        for (unsigned slot = 0; slot < buffers.size(); ++slot) {
             if (!(pass.slots & (1u << slot)))
                 continue;
             const auto& [buffer, offset, bytes] = buffers[slot];
             // Unused index slots are still reflected for kernels that handle
             // both descriptor formats. Their branch never accesses this view.
-            bindings[count++] = bytes && slot != bvh_params
+            dispatch.bindings.push_back(bytes && slot != bvh_params
                 ? Binding{slot, buffer, offset, bytes}
-                : Binding{slot, parameters, i * alignment, sizeof(GpuBvhParameters)};
+                : Binding{slot, parameters, i * alignment, sizeof(GpuBvhParameters)});
         }
-        const auto& pipeline = pipelines_[static_cast<unsigned>(pass.kernel)];
-        const auto args = std::span(bindings).first(count);
-        if (pass.groups)
-            fence = engine_.dispatch(pipeline, args, {pass.groups, 1, 1});
-        else
-            fence = engine_.dispatch_indirect(pipeline, args, buffers[bvh_scratch].buffer,
-                                               buffers[bvh_scratch].offset);
+        dispatch.pipeline = pipelines_[static_cast<unsigned>(pass.kernel)];
+        dispatch.groups = {pass.groups, 1, 1};
+        if (!pass.groups) {
+            dispatch.indirect = buffers[bvh_scratch].buffer;
+            dispatch.indirect_offset = buffers[bvh_scratch].offset;
+        }
     }
-    return fence;
+    return engine_.submit(batch);
 }
 
 Fence GpuBvhBuilder::gpu_build_blas(const GpuGeometry& geometry, GpuBvhBuffer data,

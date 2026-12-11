@@ -122,9 +122,11 @@ std::vector<std::byte> load_file(const char* file)
 
 void check_mock(const char* file)
 {
-    Grid copy_grid{};
-    const detail::MockOptions options{.context = &copy_grid,
+    struct Trace { Grid copy_grid{}; size_t dispatches = 0; } trace;
+    const detail::MockOptions options{.context = &trace,
         .complete = +[](void* context, const detail::MockDispatch& dispatch) {
+            auto& trace = *static_cast<Trace*>(context);
+            ++trace.dispatches;
             const auto params = dispatch.arguments[bvh_params].bytes;
             if (params.size() != sizeof(GpuBvhParameters) ||
                 !read_record<GpuBvhParameters>(params, 0).source_words)
@@ -136,7 +138,7 @@ void check_mock(const char* file)
                 const Grid fixture{3, 1, 1};
                 std::memcpy(grid.data(), fixture.data(), sizeof(fixture));
             } else {
-                *static_cast<Grid*>(context) = dispatch.groups;
+                trace.copy_grid = dispatch.groups;
             }
         }};
     auto engine = detail::make_mock_engine(options);
@@ -177,11 +179,13 @@ void check_mock(const char* file)
     build.gpu_build_tlas(instances, descriptors, heap, {}, tlas_scratch, tlas);
     REQUIRE(engine->wait(build.gpu_copy_as(tlas, copy)));
     const auto stats = engine->queue_stats();
-    REQUIRE(stats.submitted == expected && !stats.in_flight && stats.peak_in_flight == queue_depth);
-    REQUIRE(copy_grid == (Grid{3, 1, 1}));
+    REQUIRE(stats.submitted == 4 && !stats.in_flight && stats.peak_in_flight == queue_depth);
+    REQUIRE(trace.dispatches == expected);
+    REQUIRE(trace.copy_grid == (Grid{3, 1, 1}));
     REQUIRE(blas.buffer.gpu_address() > UINT32_MAX && copy.buffer.gpu_address() > UINT32_MAX);
     REQUIRE(engine->device_status().faults == 0);
-    std::cout << "ABI v3 mock dispatches=" << stats.submitted << " kernels=" << unsigned(GpuBvhKernel::count)
+    std::cout << "ABI v3 mock dispatches=" << trace.dispatches << " submissions=" << stats.submitted
+              << " kernels=" << unsigned(GpuBvhKernel::count)
               << " peak_in_flight=" << stats.peak_in_flight << '\n';
 }
 

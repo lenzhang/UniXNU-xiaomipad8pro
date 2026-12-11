@@ -1,23 +1,27 @@
 --- a/crates/metal2vulkan-runtime/src/buffer.rs
 +++ b/crates/metal2vulkan-runtime/src/buffer.rs
-@@ -3385,6 +3385,17 @@
-     /// next blit (an import of dma-bufs: a runtime-internal residency, which nothing of Metal's
-     /// observes) is kept imported for good from this call on: a command may reach it unnamed by
-     /// this address.
-+    /// An address whose backing cannot change before an external GPU batch retires.
+@@ -3378,6 +3378,21 @@
+         self.0.object_id
+     }
+
++    /// The physical Vulkan buffer address of a stable direct binding.
++    /// The Metal address used by the translator's root table is separate.
 +    pub fn direct_compute_address(&self) -> u64 {
 +        match &self.0.bytes {
-+            Bytes::Own(bytes) if matches!(bytes.lie, Lie::Fixed(_)) && bytes.mirror.is_none() => {
-+                self.gpu_address().0
++            Bytes::Own(bytes) if matches!(bytes.lie, Lie::Fixed(_))
++                && matches!(bytes.owner, Owner::Runtime) && bytes.mirror.is_none() =>
++                self.device_address().unwrap_or(0),
++            Bytes::Heap(bytes) => {
++                let base = bytes.bytes.direct_compute_address();
++                if base == 0 { 0 } else { base.checked_add(bytes.offset).unwrap_or(0) }
 +            }
-+            Bytes::Heap(bytes) if bytes.bytes.direct_compute_address() != 0 => self.gpu_address().0,
 +            _ => 0,
 +        }
 +    }
 +
-     pub fn gpu_address(&self) -> GpuAddress {
-         self.exposed_address(ReadApart::Address)
-     }
+     /// `gpuAddress`: the buffer's address in the device's Metal address space. A heap buffer's
+     /// is its heap's plus its offset there (`Heap::gpu_address`).
+     ///
 --- a/crates/metal2vulkan-runtime/src/compute.rs
 +++ b/crates/metal2vulkan-runtime/src/compute.rs
 @@ -898,6 +898,25 @@
@@ -243,7 +247,7 @@
 +            Storage::Image(image)
 +                if self.0.parent.is_none() && self.0.heap.is_none()
 +                    && self.0.planes_in_place.is_none() && self.rotation() == 0
-+                    && !image.raw.dedicated() => image.raw.get().as_raw(),
++                    && matches!(image.owner, Owner::Runtime { shareable: false, .. }) => image.raw.get().as_raw(),
 +            _ => 0,
 +        }
 +    }

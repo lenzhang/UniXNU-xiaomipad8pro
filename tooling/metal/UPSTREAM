@@ -106,6 +106,8 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   for reuse even if the kernel deferred the release.
   0031-turnip-darwin-cs-reserve-retirement.patch (MIT): apply the same permanent discard rule to the mapped command-stream
   reserve. Keep a Busy slot charged until native free succeeds and retry it through idle aging or pressure reclaim.
+  0032-turnip-darwin-direct-connection.patch (MIT): keep the probe's connection for an opted-in Metal device and reserve
+  its native compute IOVA range before the Vulkan allocator seeds its first hole. Export the shared session and Gen8 image descriptors.
   Mesa's MIT license template is preserved in turnip-a830/mesa/MIT-LICENSE.
   Build options: UniXNU-turnip build-turnip-macos-piano.py's, with -Dtu-darwin-abi-dir pointing at the ABI below.
 Kernel ABI (MIT): https://github.com/Shad0w23333/Adreno830 1a1321056ffc5428ae925f4680093718b46ca7c2, NativeAdrenoABI.h

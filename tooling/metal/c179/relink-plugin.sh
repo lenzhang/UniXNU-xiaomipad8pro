@@ -20,11 +20,19 @@ EXE=$S/NativeAdrenoMetal
 DIRECT=$HERE/direct
 DIRECT_LINK=()
 if [ "$#" = 4 ]; then
-  BUNDLE=$S/NativeAdrenoMetal.bundle
+  FINAL_BUNDLE=$S/NativeAdrenoMetal.bundle
+  [ ! -e "$FINAL_BUNDLE" ] || { echo "output already exists: $FINAL_BUNDLE" >&2; exit 1; }
+  xcrun lipo -verify_arch arm64e "$3"
+  xcrun lipo -verify_arch arm64e "$4"
+  BUNDLE_STAGE=$(mktemp -d "$S/.native-bundle.XXXXXXXX")
+  trap 'rm -rf "$BUNDLE_STAGE"' EXIT
+  BUNDLE=$BUNDLE_STAGE/NativeAdrenoMetal.bundle
   EXE=$BUNDLE/Contents/MacOS/NativeAdrenoMetal
   mkdir -p "$BUNDLE/Contents/MacOS"
   direct_library=$BUNDLE/Contents/MacOS/libpiano_a830_direct.dylib
   cp "$3" "$direct_library"
+  mkdir -p "$BUNDLE/Contents/Resources"
+  cp "$(dirname "$3")/gpu_bvh.metallib" "$BUNDLE/Contents/Resources/gpu_bvh.metallib"
   cp "$4" "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib"
   xcrun install_name_tool -id @loader_path/libpiano_a830_direct.dylib "$direct_library"
   codesign --force --sign - --timestamp=none "$direct_library"
@@ -111,8 +119,11 @@ echo "$BRIDGE_ID" > "$O/plugin/bridge.src"
 echo "linked $EXE"
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
   cp "$DIRECT/Info.plist" "$BUNDLE/Contents/Info.plist"
-  python3 "$REPO/tooling/metal/check-bundle-paths.py"     "$EXE" "$direct_library" "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib"     --checkout "$REPO" --checkout "$S"
+  python3 "$REPO/tooling/metal/check-bundle-paths.py" \
+    "$EXE" "$direct_library" "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib" \
+    --checkout "$REPO" --checkout "$S"
   codesign --force --sign - --timestamp=none "$BUNDLE"
   codesign --verify --deep --strict "$BUNDLE"
-  echo "linked and signed $BUNDLE"
+  mv "$BUNDLE" "$FINAL_BUNDLE"
+  echo "linked and signed $FINAL_BUNDLE"
 fi
