@@ -123,6 +123,13 @@ int pf_pool_holds(const PfPool *p, uint64_t off, uint64_t bytes) {
     return 1;
 }
 
+PfInvokeDma pf_invoke_dma_finish(PfLateInvoke *late, PfLateInvoke payload, int reply_pending, int inline_timeout) {
+    if (!reply_pending) return PF_INVOKE_FREE;
+    if (!inline_timeout) return PF_INVOKE_QUARANTINE;
+    *late = payload;
+    return PF_INVOKE_DETACH;
+}
+
 int pf_pool_retire_invoke(PfPool *pool, PfLateInvoke *late, uint64_t context) {
     if (!context || late->context != context) return 0;
     if (pf_pool_free(pool, late->offset, late->bytes)) return 0;

@@ -51,6 +51,14 @@ int pf_pool_holds(const PfPool *p, uint64_t off, uint64_t bytes);
 /* A detached inline invoke owns its pool span until a full matching reply or acknowledged PD release.
  * The caller holds the pool lock. Clearing the context makes a duplicate reply harmless. */
 typedef struct {uint64_t context, offset, bytes;} PfLateInvoke;
+typedef enum {
+    PF_INVOKE_FREE,
+    PF_INVOKE_DETACH,
+    PF_INVOKE_QUARANTINE,
+} PfInvokeDma;
+/* Resolve ownership while holding the response lock, before releasing the live context slot.
+ * A private inline payload can await its own reply while the PD keeps serving other work. */
+PfInvokeDma pf_invoke_dma_finish(PfLateInvoke *late, PfLateInvoke payload, int reply_pending, int inline_timeout);
 int pf_pool_retire_invoke(PfPool *pool, PfLateInvoke *late, uint64_t context);
 
 #ifdef __cplusplus
