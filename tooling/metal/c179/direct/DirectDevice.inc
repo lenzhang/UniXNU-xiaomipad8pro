@@ -45,9 +45,57 @@
 }
 @end
 
+static constexpr NSUInteger heapBufferAlignment = 256;
+static constexpr NSUInteger heapTextureAlignment = 4096;
+
+static NSUInteger heapAlign(NSUInteger size, NSUInteger alignment)
+{
+    if (size > NSUIntegerMax - (alignment - 1))
+        throw std::out_of_range("Direct heap alignment overflows");
+    return (size + alignment - 1) & ~(alignment - 1);
+}
+
+// Placement ranges can overlap deliberately. Walk their union when measuring
+// holes, and use the same ordered ranges to place automatic allocations.
+struct DirectHeapRanges {
+    using Ranges = std::multimap<NSUInteger, NSUInteger>;
+    std::mutex mutex;
+    Ranges ranges;
+    NSUInteger used = 0;
+
+    template<typename Visit>
+    void visitFree(NSUInteger size, NSUInteger alignment, Visit visit) const
+    {
+        NSUInteger end = 0;
+        for (const auto& [start, length] : ranges) {
+            const auto padding = (NSUInteger(0) - end) & (alignment - 1);
+            if (start > end && padding < start - end && visit(end + padding, start - end - padding))
+                return;
+            end = std::max(end, start + length);
+        }
+        const auto padding = (NSUInteger(0) - end) & (alignment - 1);
+        if (padding < size - end)
+            visit(end + padding, size - end - padding);
+    }
+};
+
+struct DirectHeapLease {
+    std::shared_ptr<DirectHeapRanges> owner;
+    DirectHeapRanges::Ranges::iterator entry;
+    ~DirectHeapLease()
+    {
+        if (!owner)
+            return;
+        std::lock_guard lock(owner->mutex);
+        owner->used -= entry->second;
+        owner->ranges.erase(entry);
+    }
+};
+
 @interface NAMDirectHeap : NAMDirectObject <MTLHeap> {
 @public
     BufferHandle backing;
+    std::shared_ptr<DirectHeapRanges> ranges;
 }
 @property(nonatomic,strong) MTLHeapDescriptor* descriptor;
 @end
@@ -57,22 +105,119 @@
 - (MTLHeapType)type { return _descriptor.type; }
 - (MTLStorageMode)storageMode { return _descriptor.storageMode; }
 - (MTLCPUCacheMode)cpuCacheMode { return _descriptor.cpuCacheMode; }
-- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return _descriptor.hazardTrackingMode; }
 - (MTLResourceOptions)resourceOptions { return _descriptor.resourceOptions; }
-- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment { return alignment ? self.size : 0; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+- (NSUInteger)usedSize { std::lock_guard lock(ranges->mutex); return ranges->used; }
+- (NSUInteger)currentAllocatedSize { return render::unwrap(backing.get()).size(); }
+- (NSUInteger)allocatedSize { return self.currentAllocatedSize; }
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
+{
+    if (alignment && !std::has_single_bit(alignment))
+        return 0;
+    std::lock_guard lock(ranges->mutex);
+    NSUInteger available = 0;
+    ranges->visitFree(self.size, std::max(NSUInteger(1), alignment), [&](NSUInteger, NSUInteger bytes) {
+        available = std::max(available, bytes);
+        return false;
+    });
+    return available;
+}
+- (BOOL)matchesOptions:(MTLResourceOptions)options
+{
+    constexpr auto modes = (0xfu << MTLResourceStorageModeShift) | (0xfu << MTLResourceCPUCacheModeShift);
+    return (options & modes) == (self.resourceOptions & modes);
+}
+- (BufferHandle)suballocate:(MTLSizeAndAlign)allocation placement:(std::optional<NSUInteger>)placement
+                offset:(NSUInteger*)offset
+{
+    if (!allocation.size || bool(placement) != (self.type == MTLHeapTypePlacement))
+        return {};
+    auto lease = std::make_shared<DirectHeapLease>();
+    const auto extent = self.size;
+    {
+        std::lock_guard lock(ranges->mutex);
+        if (!placement) {
+            ranges->visitFree(extent, allocation.align, [&](NSUInteger start, NSUInteger bytes) {
+                if (bytes < allocation.size)
+                    return false;
+                placement = start;
+                return true;
+            });
+        }
+        if (!placement || *placement % allocation.align || *placement > extent ||
+            allocation.size > extent - *placement || allocation.size > NSUIntegerMax - ranges->used)
+            return {};
+        lease->entry = ranges->ranges.emplace(*placement, allocation.size);
+        ranges->used += allocation.size;
+        lease->owner = ranges;
+    }
+    *offset = *placement;
+    auto buffer = render::unwrap(backing.get()).suballocate(*placement, allocation.size, std::move(lease));
+    return {render::wrap(std::move(buffer)), piano_render_buffer_destroy};
+}
+- (id<MTLBuffer>)bufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+                      placement:(std::optional<NSUInteger>)placement
+{
+    return makeMetal<id<MTLBuffer>>(nullptr, MTLCommandBufferErrorDomain, [&]() -> id<MTLBuffer> {
+        if (![self matchesOptions:options])
+            return nil;
+        const auto allocation = [self.device heapBufferSizeAndAlignWithLength:length options:options];
+        NSUInteger offset = 0;
+        auto view = [self suballocate:allocation placement:placement offset:&offset];
+        if (!view)
+            return nil;
+        auto* buffer = [NAMDirectBuffer new];
+        buffer.device = self.device;
+        buffer.resourceOptions = options;
+        buffer.heap = self;
+        buffer.heapOffset = offset;
+        buffer.length = length;
+        buffer->backing = std::move(view);
+        return buffer;
+    });
+}
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+    return [self bufferWithLength:length options:options placement:std::nullopt];
+}
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset
 {
-    if (offset % 4096 || offset > self.size || length > self.size - offset ||
-        ((options >> MTLResourceStorageModeShift) & 0xf) != self.storageMode)
-        return nil;
-    auto* buffer = [NAMDirectBuffer new];
-    buffer.device = self.device;
-    buffer.resourceOptions = options;
-    buffer.heap = self;
-    buffer.length = length;
-    buffer->backing = backing;
-    buffer->viewOffset = offset;
-    return buffer;
+    return [self bufferWithLength:length options:options placement:offset];
+}
+- (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor*)desc placement:(std::optional<NSUInteger>)placement
+{
+    return makeMetal<id<MTLTexture>>(nullptr, MTLCommandBufferErrorDomain, [&]() -> id<MTLTexture> {
+        if (!desc || bool(placement) != (self.type == MTLHeapTypePlacement))
+            return nil;
+        const bool memoryless = desc.storageMode == MTLStorageModeMemoryless;
+        if (memoryless ? bool(placement) : ![self matchesOptions:desc.resourceOptions])
+            return nil;
+        auto layout = directTextureLayout(desc);
+        auto* texture = [NAMDirectTexture new];
+        if (!memoryless) {
+            NSUInteger offset = 0;
+            const MTLSizeAndAlign allocation{heapAlign(layout.size_bytes(), heapTextureAlignment), heapTextureAlignment};
+            texture->backing = [self suballocate:allocation placement:placement offset:&offset];
+            if (!texture->backing)
+                return nil;
+            texture.heapOffset = offset;
+        }
+        texture.heap = self;
+        texture.device = self.device;
+        texture.descriptor = [desc copy];
+        texture.resourceOptions = desc.resourceOptions;
+        texture->layout = std::move(layout);
+        return texture;
+    });
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)desc
+{
+    return [self textureWithDescriptor:desc placement:std::nullopt];
+}
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor*)desc offset:(NSUInteger)offset
+{
+    return [self textureWithDescriptor:desc placement:offset];
 }
 @end
 
@@ -191,17 +336,34 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
     (void)options;
-    return length <= self.maxBufferLength ? MTLSizeAndAlign{(length + 4095) & ~NSUInteger(4095), 4096} : MTLSizeAndAlign{};
+    return length <= self.maxBufferLength ?
+        MTLSizeAndAlign{heapAlign(std::max(NSUInteger(1), length), heapBufferAlignment), heapBufferAlignment} :
+        MTLSizeAndAlign{};
+}
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor*)descriptor
+{
+    try {
+        if (descriptor.storageMode == MTLStorageModeMemoryless)
+            return {};
+        const auto layout = directTextureLayout(descriptor);
+        return {heapAlign(layout.size_bytes(), heapTextureAlignment), heapTextureAlignment};
+    } catch (const std::exception&) {
+        return {};
+    }
 }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor*)descriptor
 {
     return makeMetal<id<MTLHeap>>(nullptr, MTLCommandBufferErrorDomain, [&] {
-        if (!descriptor || descriptor.type != MTLHeapTypePlacement || descriptor.storageMode == MTLStorageModeMemoryless)
-            throw std::invalid_argument("Direct Metal supports placement buffer heaps");
+        if (!descriptor || (descriptor.type != MTLHeapTypeAutomatic && descriptor.type != MTLHeapTypePlacement) ||
+            (descriptor.storageMode != MTLStorageModeShared && descriptor.storageMode != MTLStorageModePrivate) ||
+            !descriptor.size || descriptor.size > self.maxBufferLength)
+            throw std::invalid_argument("invalid Direct Metal heap descriptor");
         auto* heap = [NAMDirectHeap new];
         heap.device = self;
         heap.descriptor = [descriptor copy];
-        heap->backing = allocateMetal(descriptor.size);
+        heap.descriptor.size = heapAlign(descriptor.size, heapTextureAlignment);
+        heap->ranges = std::make_shared<DirectHeapRanges>();
+        heap->backing = allocateMetal(heap.size);
         return heap;
     });
 }

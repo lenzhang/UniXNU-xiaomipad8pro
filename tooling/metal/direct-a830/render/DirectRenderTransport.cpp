@@ -225,6 +225,8 @@ Access Commands::access(const BufferView& view, uint32_t flags) const
         throw std::invalid_argument("render resource belongs to a different IOVA aperture");
     if (bo->read_only && (flags & NativeAdrenoAccessFlagWrite))
         throw std::invalid_argument("render writes a read-only BO");
+    if (const auto& lease = view.buffer.lease_; lease && std::ranges::find(suballocations, lease) == suballocations.end())
+        suballocations.push_back(lease);
     return {std::move(bo), flags};
 }
 

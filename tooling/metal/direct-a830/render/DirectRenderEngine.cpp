@@ -1106,18 +1106,31 @@ Mode environment_mode() noexcept
     return Mode::Automatic;
 }
 
-uint64_t RenderBuffer::size() const noexcept { return allocation_ ? allocation_->length : 0; }
-uint64_t RenderBuffer::gpu_address() const noexcept { return allocation_ ? allocation_->address : 0; }
+uint64_t RenderBuffer::size() const noexcept { return lease_ ? length_ : allocation_ ? allocation_->length : 0; }
+uint64_t RenderBuffer::gpu_address() const noexcept { return allocation_ ? allocation_->address + offset_ : 0; }
+RenderBuffer RenderBuffer::suballocate(uint64_t offset, uint64_t length, std::shared_ptr<const void> lease) const
+{
+    if (!allocation_ || allocation_->imported || lease_ || !lease || !length ||
+        offset > size() || length > size() - offset)
+        throw std::invalid_argument("invalid Direct heap backing range");
+    auto view = *this;
+    view.offset_ = offset;
+    view.length_ = length;
+    view.lease_ = std::move(lease);
+    return view;
+}
 Buffer RenderBuffer::compute_binding(Engine& engine, bool read_only, bool cached_import) const
 {
     if (!allocation_)
         return {};
-    return engine.borrow_mapped_buffer(allocation_->address, allocation_->length, allocation_,
+    if (lease_)
+        return engine.borrow_buffer(gpu_address(), size(), std::make_shared<RenderBuffer>(*this), read_only);
+    return engine.borrow_mapped_buffer(gpu_address(), size(), allocation_,
         allocation_->imported && cached_import ? allocation_->cpu : nullptr, read_only || allocation_->read_only);
 }
 std::span<std::byte> RenderBuffer::contents() const noexcept
 {
-    return allocation_ ? std::span(allocation_->cpu, size_t(allocation_->length)) : std::span<std::byte>{};
+    return allocation_ ? std::span(allocation_->cpu + offset_, size_t(size())) : std::span<std::byte>{};
 }
 
 gfx::ProgramInfo RenderPipeline::program(gfx::Program program) const

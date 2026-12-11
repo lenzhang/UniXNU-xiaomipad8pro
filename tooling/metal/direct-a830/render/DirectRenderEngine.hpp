@@ -36,11 +36,14 @@ public:
     uint64_t gpu_address() const noexcept;
     std::span<std::byte> contents() const noexcept;
     Buffer compute_binding(Engine& engine, bool read_only = false, bool cached_import = true) const;
+    RenderBuffer suballocate(uint64_t offset, uint64_t length, std::shared_ptr<const void> lease) const;
 
 private:
     explicit RenderBuffer(std::shared_ptr<detail::Allocation> allocation)
         : allocation_(std::move(allocation)) {}
     std::shared_ptr<detail::Allocation> allocation_;
+    std::shared_ptr<const void> lease_;
+    uint64_t offset_ = 0, length_ = 0;
     friend class DirectRenderEngine;
     friend struct detail::Commands;
 };

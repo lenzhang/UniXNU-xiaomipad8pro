@@ -57,6 +57,7 @@ struct VisibilityOverflow : std::runtime_error {
 
 struct Commands {
     std::weak_ptr<Device> device;
+    mutable std::vector<std::shared_ptr<const void>> suballocations;
     std::vector<Chunk> chunks;
     std::vector<CommandInfo> info;
     std::vector<ColorOutput> colors;

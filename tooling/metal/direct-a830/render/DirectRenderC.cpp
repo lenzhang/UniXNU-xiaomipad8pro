@@ -187,6 +187,11 @@ RenderBuffer piano::a830::render::unwrap(const piano_render_buffer* buffer)
     return buffer ? buffer->value : RenderBuffer{};
 }
 
+piano_render_buffer* piano::a830::render::wrap(RenderBuffer buffer)
+{
+    return new piano_render_buffer{std::move(buffer)};
+}
+
 DirectRenderEngine& piano::a830::render::unwrap(piano_render_engine* engine) { return ref(engine).value; }
 
 int piano_render_enabled(void) { return enabled(); }

@@ -20,6 +20,7 @@ struct MetalBackend {
 };
 
 RenderBuffer unwrap(const piano_render_buffer* buffer);
+piano_render_buffer* wrap(RenderBuffer buffer);
 DirectRenderEngine& unwrap(piano_render_engine* engine);
 
 } // namespace piano::a830::render
