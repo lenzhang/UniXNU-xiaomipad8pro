@@ -1,0 +1,19 @@
+Admit the Adreno 830 device to Blender Cycles 5.3
+
+Keep the Adreno display name visible and scope the Apple prefix to the
+exact Blender process name. Leave other processes on the runtime name.
+Restore the explicit unified-memory answer removed by frontend patch 0096.
+
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -8689,4 +8689,9 @@
+ - (id)newGLDrawable { return [NBGLDrawable new]; }
+-- (NSString *)name {return gName;}
++// Cycles 5.3 admits Apple-named unified-memory devices. M4 avoids its M1/M2/M3 MetalRT defaults.
++- (NSString *)name {
++ const char *process=getprogname();
++ return process && strcmp(process,"Blender")==0 ? @"Apple M4 (Adreno (TM) 830)" : gName;
++}
++- (BOOL)hasUnifiedMemory {return YES;}
+ // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
+ // shader processors count as eight cores, which only sizes MPS's kernel choices.

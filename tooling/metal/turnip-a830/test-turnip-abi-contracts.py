@@ -231,10 +231,10 @@ class TurnipContracts(unittest.TestCase):
         names = re.findall(r"\b\d{4}-[\w-]+\.patch\b", provenance)
         # Staged series: Mesa is 0001-0019 plus 0021-0029 -- the builder keeps 0020 (the CB
         # continuation) out of the lineage and counts 28 patches before applying. The frontend
-        # series runs 0001-0025; the plugin keeps its single qualified 0012.
+        # series runs 0001-0026; the plugin keeps its single qualified 0012.
         for series, expected in (
             ("mesa", list(range(1, 20)) + list(range(21, 30))),
-            ("frontend", list(range(1, 26))),
+            ("frontend", list(range(1, 27))),
             ("plugin", [12]),
             ("frontend/runtime", [1]),
         ):
