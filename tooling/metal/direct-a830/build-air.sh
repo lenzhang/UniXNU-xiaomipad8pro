@@ -9,6 +9,7 @@ archive=$3
 revision=624bab3918de5b978e1101517abca2b4fa426565
 toolchain=nightly-2026-11-15
 repo=${DIRECT_A830_TRANSLATOR_GIT:-"$out/translator.git"}
+mkdir -p "$out"
 if [ ! -f "$out/translator/Cargo.toml" ] ||
    [ "$(cat "$out/translator-revision" 2>/dev/null || true)" != "$revision" ]; then
   if [ -z "${DIRECT_A830_TRANSLATOR_GIT:-}" ]; then
