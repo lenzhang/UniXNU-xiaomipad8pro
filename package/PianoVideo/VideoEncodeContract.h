@@ -133,7 +133,7 @@ inline bool validEncoderInput(const InputView &src, bool tenBit)
 
 // Stage only active samples into Iris RAW, with independently checked source
 // and destination strides. The source may end at its last active byte.
-inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapacity, const Geometry &g, bool fullRange = false)
+inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapacity, const Geometry &g, bool fullRange)
 {
   const unsigned sampleBytes = g.tenBit ? 2 : 1;
   if (src.width != g.width || src.height != g.height || !validEncoderInput(src, g.tenBit) ||
@@ -155,6 +155,11 @@ inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapac
   else copyBiPlanarInput(input, raw, g);
   if (!g.tenBit && fullRange != isFullRange(src.format)) scale420Range(raw, g, fullRange);
   return true;
+}
+
+inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapacity, const Geometry &g)
+{
+  return copyEncoderInput(src, raw, rawCapacity, g, isFullRange(src.format));
 }
 
 inline bool valid420v(const InputView &src)

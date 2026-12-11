@@ -223,6 +223,7 @@ struct EncoderSession {
   }
 
   __attribute__((noinline)) bool captureDirect(const vtcontract::Surface &view, IOMemoryDescriptor *mem, uint64_t offset) {
+    // The direct formats carry video-range samples. A full-range stream needs a staged conversion for them.
     if (!piano_video_native_encoder_direct_enabled() || view.planes != 2 || (serial && streamFullRange)) return false;
     const pianovideo::session::DirectSurface surface{view.size, {view.plane[0].offset, view.plane[1].offset},
                                                      {view.plane[0].stride, view.plane[1].stride}};

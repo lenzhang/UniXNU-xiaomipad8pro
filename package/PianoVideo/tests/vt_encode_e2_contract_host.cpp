@@ -1908,7 +1908,7 @@ void convertedInputContract() {
       for (size_t x = 0; x < width; ++x) nv12[full[p].offset + row * full[p].stride + x] = uint8_t(x + row);
   input = {nv12.data(), nv12.size(), enc::k420f, g.width, g.height, full, 2};
   assert(!enc::validEncoderInput(input, true));
-  assert(enc::copyEncoderInput(input, dst, g.rawBytes, g));
+  assert(enc::copyEncoderInput(input, dst, g.rawBytes, g, false));
   for (size_t row = 0; row < height; ++row)
     for (size_t x = 0; x < width; ++x)
       assert(dst[row * g.stride + x] == 16 + std::lround(uint8_t(x + row) * (219.0 / 255)));
@@ -1947,7 +1947,7 @@ void iosurfaceGeometryContract() {
                                planes, parsed.planes ? parsed.planes : 1u};
     Bytes raw(g.rawBytes + 2, 0xa5);
     const bool fullRange = enc::isFullRange(input.format);
-    assert(enc::copyEncoderInput(input, raw.data() + 1, g.rawBytes, g, fullRange));
+    assert(enc::copyEncoderInput(input, raw.data() + 1, g.rawBytes, g));
     fixture.checkRaw(raw.data() + 1, g, fullRange);
     assert(raw.front() == 0xa5 && raw.back() == 0xa5);
     ++accepted;
