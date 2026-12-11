@@ -44,6 +44,8 @@ int main(int argc,char **argv) {
     const bool bounded=!std::strcmp(argv[2],"bounded"),boundedBytes=!std::strcmp(argv[2],"bounded-bytes");
     const bool sustainedReset=!std::strcmp(argv[2],"sustained-reset");
     const bool subStreamGrowth=!std::strcmp(argv[2],"sub-stream-growth");
+    const bool residentCache=!std::strcmp(argv[2],"resident-cache");
+    const bool busyEviction=!std::strcmp(argv[2],"busy-eviction");
     const bool shortView=!std::strcmp(argv[2],"short-view"),shortReply=!std::strcmp(argv[2],"short-reply");
     const bool fatal=fenceError||freeError||leaseError||viewError||cleanupError;
     void *library=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL);REQUIRE(library);
@@ -51,11 +53,11 @@ int main(int argc,char **argv) {
     auto live=(unsigned(*)())dlsym(RTLD_DEFAULT,"host_gpu_live_objects");
     auto submissions=(unsigned(*)())dlsym(RTLD_DEFAULT,"host_gpu_submissions");
     auto successes=(unsigned(*)(uint32_t))dlsym(RTLD_DEFAULT,"host_gpu_successes");
-    auto discard=(void(*)())dlsym(RTLD_DEFAULT,"host_gpu_discard_volatile");
+    auto calls=(unsigned(*)(uint32_t))dlsym(RTLD_DEFAULT,"host_gpu_calls");
     auto lastIova=(uint64_t(*)())dlsym(RTLD_DEFAULT,"host_gpu_last_map_iova");
     auto hold=(void(*)(int))dlsym(RTLD_DEFAULT,"host_gpu_hold_completion");
     auto inject=(void(*)(uint32_t,int,uint32_t))dlsym(RTLD_DEFAULT,"host_gpu_inject_failure");
-    REQUIRE(live&&submissions&&successes&&discard&&lastIova&&hold&&inject);
+    REQUIRE(live&&submissions&&successes&&calls&&lastIova&&hold&&inject);
     VkInstance instance=VK_NULL_HANDLE;
     LOAD(vkCreateInstance);
     VkApplicationInfo app={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.pApplicationName="deferred BO control",.apiVersion=VK_API_VERSION_1_1};
@@ -185,7 +187,7 @@ int main(int argc,char **argv) {
      * the second after that, refused at once. "idle-trim" (run with
      * TU_DARWIN_BO_CACHE_AGE_MS=200 and the cache on): a freed BO stays cached, then goes back to the kernel with no further call. */
     const bool noMemory=!std::strcmp(argv[2],"no-memory"),idleTrim=!std::strcmp(argv[2],"idle-trim");
-    if(noMemory||idleTrim){
+    if(noMemory||idleTrim||busyEviction){
         VkMemoryAllocateInfo mi={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=65536,.memoryTypeIndex=(uint32_t)type};
         const auto ms=[](std::chrono::steady_clock::time_point since) {
             return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-since).count();
@@ -208,26 +210,35 @@ int main(int argc,char **argv) {
             inject(~0u,0,0);
             REQUIRE(successes(NativeAdrenoMethodBoAlloc)==made+1);
             vkFreeMemory(device,first,nullptr);
-        } else {
+        } else if(idleTrim) {
             const unsigned frees=successes(NativeAdrenoMethodBoFree),before=live();
-            const unsigned purges=successes(NativeAdrenoMethodBoSetPurgeable);
+            const unsigned purges=calls(NativeAdrenoMethodBoSetPurgeable);
             const unsigned allocations=successes(NativeAdrenoMethodBoAlloc);
             VkDeviceMemory cached=VK_NULL_HANDLE;OK(vkAllocateMemory(device,&mi,nullptr,&cached));
             REQUIRE(live()==before+1);
             vkFreeMemory(device,cached,nullptr);   // no work in flight: reaped at once, into the cache
             REQUIRE(live()==before+1 && successes(NativeAdrenoMethodBoFree)==frees);
-            REQUIRE(successes(NativeAdrenoMethodBoSetPurgeable)==purges+1);
             OK(vkAllocateMemory(device,&mi,nullptr,&cached));
             REQUIRE(successes(NativeAdrenoMethodBoAlloc)==allocations+1 &&
-                    successes(NativeAdrenoMethodBoSetPurgeable)==purges+2);
-            vkFreeMemory(device,cached,nullptr);
-            discard();
-            OK(vkAllocateMemory(device,&mi,nullptr,&cached));
-            REQUIRE(successes(NativeAdrenoMethodBoAlloc)==allocations+2 &&
-                    successes(NativeAdrenoMethodBoFree)==frees+1);
+                    calls(NativeAdrenoMethodBoSetPurgeable)==purges);
             vkFreeMemory(device,cached,nullptr);
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));   // the age 200 ms, the timer's leeway 100 ms
-            REQUIRE(successes(NativeAdrenoMethodBoFree)==frees+2 && live()==before);
+            REQUIRE(successes(NativeAdrenoMethodBoFree)==frees+1 && live()==before);
+        } else {
+            // The 1 MiB small cache can fit only one of these backings.
+            mi.allocationSize=1u<<20;
+            VkDeviceMemory first,second,replacement;
+            OK(vkAllocateMemory(device,&mi,nullptr,&first));
+            OK(vkAllocateMemory(device,&mi,nullptr,&second));
+            const unsigned allocs=successes(NativeAdrenoMethodBoAlloc);
+            const unsigned frees=calls(NativeAdrenoMethodBoFree);
+            vkFreeMemory(device,first,nullptr);
+            inject(NativeAdrenoMethodBoFree,2,2);   // both the cached victim and the incoming BO defer their native free
+            vkFreeMemory(device,second,nullptr);
+            REQUIRE(calls(NativeAdrenoMethodBoFree)==frees+2);
+            OK(vkAllocateMemory(device,&mi,nullptr,&replacement));
+            REQUIRE(successes(NativeAdrenoMethodBoAlloc)==allocs+1); // neither lifetime can be revived
+            vkFreeMemory(device,replacement,nullptr);
         }
         vkDestroyDevice(device,nullptr);vkDestroyInstance(instance,nullptr);
         REQUIRE(live()==0);
@@ -242,7 +253,13 @@ int main(int argc,char **argv) {
     ai.allocationSize=16384;
     std::vector<VkDeviceMemory> unused(pressure?257:1);
     uint64_t oldIova=0;
-    for(auto &allocation:unused){OK(vkAllocateMemory(device,&ai,nullptr,&allocation));void *address=nullptr;OK(vkMapMemory(device,allocation,0,VK_WHOLE_SIZE,0,&address));if(!oldIova)oldIova=lastIova();}
+    void *oldAddress=nullptr;
+    for(auto &allocation:unused){
+        OK(vkAllocateMemory(device,&ai,nullptr,&allocation));
+        void *address=nullptr;
+        OK(vkMapMemory(device,allocation,0,VK_WHOLE_SIZE,0,&address));
+        if(!oldIova) {oldIova=lastIova();oldAddress=address;}
+    }
     VkCommandPoolCreateInfo pi={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=(uint32_t)family};
     VkCommandPool pool;OK(vkCreateCommandPool(device,&pi,nullptr,&pool));
     VkCommandBufferAllocateInfo ci={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
@@ -289,6 +306,39 @@ int main(int argc,char **argv) {
     OK(vkBeginCommandBuffer(commands,&begin));
     vkCmdFillBuffer(commands,buffer,0,4096,0x5a5a5a5a);OK(vkEndCommandBuffer(commands));
     VkSubmitInfo si={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&commands};
+    if (residentCache) {
+        VkDeviceMemory reused,fresh;
+        void *address=nullptr;
+        const unsigned purges=calls(NativeAdrenoMethodBoSetPurgeable);
+        vkFreeMemory(device,unused[0],nullptr);
+        const unsigned allocs=calls(NativeAdrenoMethodBoAlloc);
+        const unsigned gpuMaps=calls(NativeAdrenoMethodBoMap);
+        const unsigned cpuMaps=calls(NativeAdrenoMethodBoCpuMap);
+        const unsigned cpuUnmaps=calls(NativeAdrenoMethodBoCpuUnmap);
+        Peer peer(hold);
+        peer.watchdog();
+        OK(vkQueueSubmit(queue,1,&si,VK_NULL_HANDLE));
+        OK(vkAllocateMemory(device,&ai,nullptr,&reused));
+        OK(vkMapMemory(device,reused,0,VK_WHOLE_SIZE,0,&address));
+        REQUIRE(address==oldAddress);
+        REQUIRE(calls(NativeAdrenoMethodBoAlloc)==allocs && calls(NativeAdrenoMethodBoMap)==gpuMaps);
+        REQUIRE(calls(NativeAdrenoMethodBoCpuMap)==cpuMaps && calls(NativeAdrenoMethodBoCpuUnmap)==cpuUnmaps);
+        vkFreeMemory(device,reused,nullptr);
+        OK(vkAllocateMemory(device,&ai,nullptr,&fresh));
+        REQUIRE(!peer.forced.load() && lastIova()!=oldIova); // map while the conservative retirement fence is still held
+        REQUIRE(calls(NativeAdrenoMethodBoSetPurgeable)==purges);
+        peer.finish();
+        OK(vkDeviceWaitIdle(device));
+        vkFreeMemory(device,fresh,nullptr);
+        vkDestroyCommandPool(device,pool,nullptr);
+        vkDestroyBuffer(device,buffer,nullptr);
+        vkFreeMemory(device,used,nullptr);
+        vkDestroyDevice(device,nullptr);
+        vkDestroyInstance(instance,nullptr);
+        REQUIRE(live()==0);
+        std::puts("PASS: mapped BO reused across an unrelated pending fence, pending retirement excluded, fresh map completed before fence");
+        return 0;
+    }
     if (sustainedReset) {
         LOAD(vkCreateFence);LOAD(vkWaitForFences);LOAD(vkResetFences);LOAD(vkDestroyFence);
         constexpr unsigned depth = 3, rounds = 64;

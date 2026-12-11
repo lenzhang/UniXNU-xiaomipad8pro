@@ -137,9 +137,9 @@ def check_patch_series():
     duplicates = sorted({number for number in numbers if numbers.count(number) > 1})
     if duplicates:
         raise SystemExit(f'duplicate Mesa patch number(s): {duplicates}')
-    if numbers != list(range(1, 20)) + list(range(21, 30)):
+    if numbers != list(range(1, 20)) + list(range(21, 31)):
         raise SystemExit(f'unexpected Mesa series: {[path.name for path in patches]}')
-    print('PASS patch-series: 28 unique patches (0001-0019, 0021-0029)')
+    print('PASS patch-series: 29 unique patches (0001-0019, 0021-0030)')
 
 
 def compile_one(source, obj, flags, extra=()):
@@ -441,6 +441,9 @@ def main():
                     ('' if none else '; no "still none" line'))
     check('deferred_bo-no-memory', [deferred, library, 'no-memory'], {}, reclaim_verdict)
     check('deferred_bo-idle-trim', [deferred, library, 'idle-trim'], {'TU_DARWIN_BO_CACHE_AGE_MS': '200'}, deferred_verdict)
+    check('deferred_bo-resident-cache', [deferred, library, 'resident-cache'], {}, deferred_verdict)
+    check('deferred_bo-busy-eviction', [deferred, library, 'busy-eviction'],
+          {'TU_DARWIN_BO_CACHE_SMALL_MB': '1'}, deferred_verdict)
 
     if not a.no_plugin_smoke:
         header = smoke_shaders(out)

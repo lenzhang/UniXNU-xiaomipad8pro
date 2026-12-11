@@ -229,11 +229,11 @@ class TurnipContracts(unittest.TestCase):
     def test_patch_series(self):
         provenance = read(HERE.parent / "UPSTREAM")
         names = re.findall(r"\b\d{4}-[\w-]+\.patch\b", provenance)
-        # Staged series: Mesa is 0001-0019 plus 0021-0029 -- the builder keeps 0020 (the CB
-        # continuation) out of the lineage and counts 28 patches before applying. The frontend
+        # Staged series: Mesa is 0001-0019 plus 0021-0030. The builder keeps 0020 (the CB
+        # continuation) out of the lineage and counts 29 patches before applying. The frontend
         # series runs 0001-0026; the plugin keeps its single qualified 0012.
         for series, expected in (
-            ("mesa", list(range(1, 20)) + list(range(21, 30))),
+            ("mesa", list(range(1, 20)) + list(range(21, 31))),
             ("frontend", list(range(1, 27))),
             ("plugin", [12]),
             ("frontend/runtime", [1]),
@@ -335,6 +335,14 @@ class TurnipContracts(unittest.TestCase):
         self.assertIn("ready && !(bo->cacheable &&", darwin)
         self.assertIn("darwin_bo_purgeable(bo->handle, NativeAdrenoPurgeableVolatile", darwin)
         self.assertRegex(darwin, r"darwin_bo_purgeable\(retire->cache\[best\].handle, NativeAdrenoPurgeableNonVolatile.*\n.*previous == NativeAdrenoPurgeableEmpty")
+
+    def test_resident_retirement_never_reuses_a_native_free(self):
+        backend = self.patch("mesa", 30)["src/freedreno/vulkan/tu_knl_darwin.cc"]
+        self.assertNotIn("darwin_bo_purgeable(", backend)
+        self.assertRegex(backend, r"e->discard = true;[^\n]*\n.*darwin_release_native")
+        self.assertRegex(backend, r"bo->cacheable = false;[^\n]*\n.*darwin_release_native")
+        self.assertIn("retire->cache[at].discard = true;", backend)
+        self.assertIn("budget - bo->size", backend)
 
     def test_bo_cache_panel_budget_contract(self):
         prefix = "src/freedreno/vulkan/"

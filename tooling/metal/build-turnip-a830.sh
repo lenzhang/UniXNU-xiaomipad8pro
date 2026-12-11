@@ -2,22 +2,22 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Build the native arm64e Metal bundle and Turnip driver. See tooling/metal/UPSTREAM.
 # --check-inputs verifies the standalone inputs without building or creating output.
+# --icd-only builds the same driver for pairing with either frontend series.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/tooling/metal/turnip-a830
 O=${TURNIP_BUILD_DIR:-$D/out/turnip-a830}
-case $#:${1:-} in
-  0:|1:--check-inputs) ;;
-  *) echo 'usage: build-turnip-a830.sh [--check-inputs]' >&2; exit 2 ;;
+MODE=${1:-}
+case $#:$MODE in
+  0:|1:--check-inputs|1:--icd-only) ;;
+  *) echo 'usage: build-turnip-a830.sh [--check-inputs | --icd-only]' >&2; exit 2 ;;
 esac
 
 # TURNIP_TREE is shorthand for the three independent source paths.
 SRC=${TURNIP_MESA_DIR:-${TURNIP_TREE:+$TURNIP_TREE/.cache/mesa-work}}
 U=${TURNIP_FRONTEND_DIR:-${TURNIP_TREE:+$TURNIP_TREE/drivers/AdrenoMetal}}
 BIND=${TURNIP_BIND_HELPER:-${TURNIP_TREE:+$TURNIP_TREE/scripts/macho-weak-self-binds.py}}
-: "${SRC:?set TURNIP_MESA_DIR or TURNIP_TREE}" "${U:?set TURNIP_FRONTEND_DIR or TURNIP_TREE}" \
-  "${BIND:?set TURNIP_BIND_HELPER or TURNIP_TREE}" "${PIANO_METAL_BRIDGE:?set PIANO_METAL_BRIDGE to the arm64e bridge archive}"
-BRIDGE=$PIANO_METAL_BRIDGE
+: "${SRC:?set TURNIP_MESA_DIR or TURNIP_TREE}" "${BIND:?set TURNIP_BIND_HELPER or TURNIP_TREE}"
 ABI_PIN=6309a1cd7b325ee5eace3539b6d5adbbfe2dc10df0f26e8d101956fbeb2a953a
 BRIDGE_PIN=86511c20ad8fb46dda210d80779e2f0fdd6c11ae8118108ff8bb7a6395532bfe
 MESA_PIN=72651a5e60ee3c5451b725c30b661cbfd24fe86dd16cbb478ace837262ea304d
@@ -32,19 +32,24 @@ require_digest() {
   fi
 }
 [ -f "$SRC/meson.build" ] || { echo "no Mesa meson.build under TURNIP_MESA_DIR" >&2; exit 1; }
-[ -f "$U/NativeBridgeMetalFrontend.mm" ] || { echo "no frontend source under TURNIP_FRONTEND_DIR" >&2; exit 1; }
 SRC=$(cd "$SRC" && pwd -P)
-U=$(cd "$U" && pwd -P)
 BIND=$(cd "$(dirname "$BIND")" && pwd -P)/$(basename "$BIND")
-BRIDGE=$(cd "$(dirname "$BRIDGE")" && pwd -P)/$(basename "$BRIDGE")
-BRIDGE_ID=$(sha "$BRIDGE")
-require_digest "$BRIDGE_ID" "${PIANO_METAL_BRIDGE_SHA256:-$BRIDGE_PIN}" PIANO_METAL_BRIDGE
 BIND_ID=$(sha "$BIND")
 require_digest "$BIND_ID" "${TURNIP_BIND_HELPER_SHA256:-$BIND_PIN}" TURNIP_BIND_HELPER
 MESA_DIGEST=$(python3 -B "$D/tooling/kernel/build-kernel.py" --hash-tree "$SRC")
 require_digest "$MESA_DIGEST" "${TURNIP_MESA_DIR_SHA256:-$MESA_PIN}" TURNIP_MESA_DIR
-FRONTEND_ID=$(python3 -B "$D/tooling/kernel/build-kernel.py" --hash-tree "$U")
-require_digest "$FRONTEND_ID" "${TURNIP_FRONTEND_DIR_SHA256:-$FRONTEND_PIN}" TURNIP_FRONTEND_DIR
+if [ "$MODE" = --icd-only ]; then
+  U=''
+else
+  : "${U:?set TURNIP_FRONTEND_DIR or TURNIP_TREE}" "${PIANO_METAL_BRIDGE:?set PIANO_METAL_BRIDGE to the arm64e bridge archive}"
+  [ -f "$U/NativeBridgeMetalFrontend.mm" ] || { echo "no frontend source under TURNIP_FRONTEND_DIR" >&2; exit 1; }
+  U=$(cd "$U" && pwd -P)
+  BRIDGE=$(cd "$(dirname "$PIANO_METAL_BRIDGE")" && pwd -P)/$(basename "$PIANO_METAL_BRIDGE")
+  BRIDGE_ID=$(sha "$BRIDGE")
+  require_digest "$BRIDGE_ID" "${PIANO_METAL_BRIDGE_SHA256:-$BRIDGE_PIN}" PIANO_METAL_BRIDGE
+  FRONTEND_ID=$(python3 -B "$D/tooling/kernel/build-kernel.py" --hash-tree "$U")
+  require_digest "$FRONTEND_ID" "${TURNIP_FRONTEND_DIR_SHA256:-$FRONTEND_PIN}" TURNIP_FRONTEND_DIR
+fi
 ABI=$D/package/PianoA830/adreno830/NativeAdrenoABI.h
 ABI_OVERRIDE=${PIANO_A830_ABI:-}
 if [ ! -f "$ABI" ]; then
@@ -55,10 +60,10 @@ if [ -n "$ABI_OVERRIDE" ]; then
   require_digest "$(sha "$ABI")" "${PIANO_A830_ABI_SHA256:-$ABI_PIN}" PIANO_A830_ABI
 fi
 grep -Eq 'NativeAdrenoAbiVersion *= *3,' "$ABI" || { echo "$ABI is not ABI version 3" >&2; exit 1; }
-if [ "${1:-}" = --check-inputs ]; then echo 'Metal inputs verified'; exit 0; fi
+if [ "$MODE" = --check-inputs ]; then echo 'Metal inputs verified'; exit 0; fi
 
 # Source and build directories must be disjoint before rsync stages Mesa.
-python3 -B - "$O" "$SRC" "$U" <<'PYTHON'
+python3 -B - "$O" "$SRC" ${U:+"$U"} <<'PYTHON'
 from pathlib import Path
 import sys
 out, *sources = [Path(path).resolve() for path in sys.argv[1:]]
@@ -105,11 +110,11 @@ rm -f "$O/abi/NativeAdrenoABI.h.new"
 # 0022 (the device teardown frees the GPU VA holes with their tree links gone), 0023 (a pipeline command stream whose
 # device is NULL refuses to grow), 0024 (native ABI v3 purgeable BOs), 0025 (GMEM autotuning), 0026 (WAIT_ANY fence
 # watching), 0027 (asynchronous BO-cache reclaim), 0028 (native VM readiness and BO retirement), and 0029
-# (progressive sub-stream BO sizing).
+# (progressive sub-stream BO sizing), followed by 0030 (resident BO reuse).
 # 0020 (the CB continuation) stays out. The glob applies them in
 # numeric order; a missing or duplicate number is a staged-series mistake, so check both before applying.
 PATCHES=("$P"/mesa/*.patch)
-[[ ${#PATCHES[@]} -eq 28 ]] || { echo "expected 28 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
+[[ ${#PATCHES[@]} -eq 29 ]] || { echo "expected 29 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
 PATCH_NUMBERS=
 for p in "${PATCHES[@]}"; do
   number=${p##*/}; number=${number%%-*}
@@ -194,6 +199,12 @@ if stale "$TURNIP" "$LIB" "$0" || [ "$(cat "$O/bind.src" 2>/dev/null)" != "$BIND
   codesign -v "$TURNIP.new"
   mv "$TURNIP.new" "$TURNIP"
   printf '%s\n' "$BIND_ID" > "$O/bind.src"
+fi
+
+if [ "$MODE" = --icd-only ]; then
+  python3 "$D/tooling/metal/check-bundle-paths.py" "$TURNIP" --checkout "$D" --checkout "$SRC" --checkout "$O"
+  printf '%s\n' "$TURNIP"
+  exit 0
 fi
 
 # 5. The plugin, as the VM's build-metal-plugin-piano.sh makes it: its plugin and patched frontend over the prebuilt bridge, then this
