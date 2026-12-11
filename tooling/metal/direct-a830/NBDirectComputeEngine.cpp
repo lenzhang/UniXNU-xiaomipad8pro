@@ -1,8 +1,5 @@
 /* SPDX-License-Identifier: MIT */
 #include "NBDirectComputeEngine.hpp"
-#include "NativeAdrenoDirectShared.h"
-
-#include <atomic>
 
 #include "compiler.h"
 
@@ -13,15 +10,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-
-namespace {
-std::atomic<io_connect_t> direct_connection;
-}
-
-extern "C" io_connect_t piano_direct_connection(void)
-{
-    return direct_connection.load();
-}
 
 namespace piano::a830 {
 namespace {
@@ -78,20 +66,8 @@ std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(
 {
     if (!compute_requested() && !raytracing_requested())
         return {};
-    if (!connection)
-        throw std::invalid_argument("an open Turnip connection is required");
-    io_connect_t expected = IO_OBJECT_NULL;
-    if (!direct_connection.compare_exchange_strong(expected, connection))
-        throw std::logic_error("the Turnip connection already has a direct IOVA allocator");
-    try {
-        auto engine = std::unique_ptr<NBDirectComputeEngine>(
-            new NBDirectComputeEngine(std::make_shared<Engine>(connection, aperture)));
-        engine->borrowed_connection_ = connection;
-        return engine;
-    } catch (...) {
-        direct_connection.store(IO_OBJECT_NULL);
-        throw;
-    }
+    return std::unique_ptr<NBDirectComputeEngine>(
+        new NBDirectComputeEngine(std::make_shared<Engine>(connection, aperture)));
 }
 
 std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(SharedTransport transport,
@@ -105,13 +81,6 @@ std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(
 
 NBDirectComputeEngine::NBDirectComputeEngine(std::shared_ptr<Engine> engine)
     : engine_(std::move(engine)) {}
-
-NBDirectComputeEngine::~NBDirectComputeEngine()
-{
-    engine_.reset();
-    if (borrowed_connection_)
-        direct_connection.store(IO_OBJECT_NULL);
-}
 
 Buffer NBDirectComputeEngine::borrow_buffer(uint64_t address, size_t length, std::shared_ptr<const void> owner)
 {

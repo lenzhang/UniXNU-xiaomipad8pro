@@ -88,7 +88,11 @@ python3 "$P/frontend/piano-frontend-patch.py" "$U/NativeBridgeMetalFrontend.mm" 
 FRONTEND_PATCHES=()
 for p in "$P"/frontend/*.patch; do [ -f "$p" ] && FRONTEND_PATCHES+=("$p"); done
 for p in "${FRONTEND_PATCHES[@]}"; do apply_patch_file "$p" "$O/plugin/frontend.mm.new"; done
-apply_patch_file "$REPO/tooling/metal/turnip-a830/frontend/0025-frontend-device-execution-width.patch" "$O/plugin/frontend.mm.new"
+# c178 keeps its archival relink. Apply the ABI correction to c179 and
+# to the native compute bundle, which uses the c179 bridge overlays.
+if [ "${#DIRECT_LINK[@]}" -gt 0 ] || [ "$(cat "$S/release" 2>/dev/null || true)" != c178 ]; then
+  apply_patch_file "$REPO/tooling/metal/turnip-a830/frontend/0025-frontend-device-execution-width.patch" "$O/plugin/frontend.mm.new"
+fi
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
   apply_patch_file "$DIRECT/frontend.patch" "$O/plugin/frontend.mm.new"
 fi

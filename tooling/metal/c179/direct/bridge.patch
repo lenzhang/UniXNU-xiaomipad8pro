@@ -1,6 +1,6 @@
 --- a/bridge/NativeMetalObjects.rs
 +++ b/bridge/NativeMetalObjects.rs
-@@ -3106,6 +3106,44 @@
+@@ -3106,6 +3106,49 @@
      })
  }
 
@@ -30,6 +30,11 @@
 +    let batch = DirectCompute { context, run, release };
 +    guard(-1, || Ok(i32::from(compute(encoder)?.direct_compute(move || batch.run())
 +        .map_err(e("direct compute"))?)))
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_function_constant_size(kind: u64) -> usize {
++    u32::try_from(kind).map_or(0, constant_bytes)
 +}
 +
 +#[unsafe(no_mangle)]

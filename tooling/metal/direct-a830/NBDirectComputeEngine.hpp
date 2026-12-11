@@ -27,7 +27,6 @@ public:
     static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(SharedTransport transport,
                                                                    IovaWindow aperture);
 
-    ~NBDirectComputeEngine();
     bool supports_raytracing() const;
     Buffer borrow_buffer(uint64_t address, size_t length, std::shared_ptr<const void> owner);
     Texture2D borrow_texture_2d(PixelFormat format, const NativeAdrenoDirectImage& image,
@@ -54,7 +53,6 @@ public:
 private:
     explicit NBDirectComputeEngine(std::shared_ptr<Engine> engine);
     std::shared_ptr<Engine> engine_;
-    mach_port_t borrowed_connection_ = MACH_PORT_NULL;
 };
 
 class NBDirectComputeCommandEncoder {

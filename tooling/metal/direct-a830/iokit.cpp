@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "transport.hpp"
+#include "NativeAdrenoDirectShared.h"
 
 #include <IOKit/IOKitLib.h>
 #include <sys/sysctl.h>
@@ -7,11 +8,20 @@
 #include <cerrno>
 #include <charconv>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+
+namespace {
+std::atomic<io_connect_t> borrowed_connection;
+}
+extern "C" io_connect_t piano_direct_connection(void)
+{
+    return borrowed_connection.load();
+}
 
 namespace piano::a830::detail {
 namespace {
@@ -47,6 +57,8 @@ public:
     {
         if (owned_)
             IOServiceClose(connection_);
+        else
+            borrowed_connection.store(IO_OBJECT_NULL);
     }
 
     IOReturn call(unsigned selector, const void* input, size_t input_bytes,
@@ -141,7 +153,17 @@ std::shared_ptr<Transport> borrow_iokit(io_connect_t connection)
 {
     if (!connection)
         throw std::invalid_argument("an open PianoA830 connection is required");
-    return std::make_shared<IOKitTransport>(connection, false);
+    // A resource can outlive its frontend engine. Keep the reservation
+    // claimed through its arena's last transport reference.
+    io_connect_t expected = IO_OBJECT_NULL;
+    if (!borrowed_connection.compare_exchange_strong(expected, connection))
+        throw std::logic_error("the Turnip connection already has a direct IOVA allocator");
+    try {
+        return std::make_shared<IOKitTransport>(connection, false);
+    } catch (...) {
+        borrowed_connection.store(IO_OBJECT_NULL);
+        throw;
+    }
 }
 
 std::shared_ptr<Transport> make_callbacks(SharedTransport callbacks)

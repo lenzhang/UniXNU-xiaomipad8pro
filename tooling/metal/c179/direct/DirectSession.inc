@@ -6,6 +6,7 @@ namespace direct = piano::a830;
 
 extern "C" int nmb_compute_direct(NmbEncoder *, uintptr_t,
                                   bool (*)(uintptr_t), void (*)(uintptr_t));
+extern "C" size_t nmb_function_constant_size(uint64_t);
 extern "C" uint64_t nmb_buffer_direct_address(const NmbBuffer *);
 extern "C" uint64_t nmb_texture_direct_image(const NmbTexture *);
 

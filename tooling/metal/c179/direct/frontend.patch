@@ -30,7 +30,34 @@
  @property(nonatomic,copy) NSString *bitcodeName;   // original metallib entry name when the function is renamed
  @property(nonatomic,strong) NSData *specializedBitcode; // compiler AIR, populated on first stitch
  @property(nonatomic) NmbFunction *handle;
-@@ -2574,7 +2582,17 @@
+@@ -2478,24 +2486,8 @@
+  Method method=class_getInstanceMethod(object_getClass(object),selector);
+  return method && !strcmp(method_getTypeEncoding(method),encoding);
+ }
+-// Bytes of a function constant of MTLDataType `type` (scalars and 2/4-wide vectors; 3-wide vectors are not qualified).
+-static uint64_t constantBytes(uint64_t type) {
+- switch(type) {
+-  case 3:case 29:case 33:return 4;
+-  case 4:case 30:case 34:return 8;
+-  case 6:case 32:case 36:return 16;
+-  case 16:case 37:case 41:return 2;
+-  case 17:case 38:case 42:return 4;
+-  case 19:case 40:case 44:return 8;
+-  case 45:case 49:case 53:return 1;
+-  case 46:case 50:case 54:return 2;
+-  case 48:case 52:case 56:return 4;
+-  case 81:case 85:return 8;
+-  case 82:case 86:return 16;
+-  case 84:case 88:return 32;
+-  default:return 0;
+- }
+-}
++// Use the same packed Metal vector layout for direct and Vulkan specialization.
++static uint64_t constantBytes(uint64_t type) {return nmb_function_constant_size(type);}
+ static std::string quartzCoreCallers();
+ // A Core Image kernel library (metallib file_type 1: ci_stdlib, ci_filters, ci_raw, ci_stdlib_h) lists its kernels as TYPE 5 entries over
+ // one shared module. Metal names none of them (functionNames is empty) yet answers newFunctionWithName: and
+@@ -2574,7 +2566,17 @@
    if(error)*error=nbError([NSString stringWithFormat:@"specialized function: %@",lastError()]);return nil;
   }
   NBFunction *function=[NBFunction new];function.handle=handle;function.name=name;function.functionType=(MTLFunctionType)nmb_function_type(handle);
@@ -49,7 +76,7 @@
  }
  - (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
   NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
-@@ -2817,14 +2835,17 @@
+@@ -2817,14 +2819,17 @@
   });
   return found;
  }
@@ -68,7 +95,7 @@
  - (NSUInteger)threadExecutionWidth {return 32;}
  - (BOOL)supportIndirectCommandBuffers {return _indirectCommandBuffers;}
  - (BOOL)supportsIndirectCommandBuffers {return self.supportIndirectCommandBuffers;}
-@@ -2877,6 +2898,8 @@
+@@ -2877,6 +2882,8 @@
  @implementation NBDepthStencil
  - (void)dealloc {nmb_depth_stencil_release(_handle);}
  @end
@@ -77,7 +104,7 @@
 
  // ---- argument encoders ----
  // MTLArgumentEncoder over the runtime's (nmb_argument_encoder_*): each argument is the 8 bytes a program could write itself (a buffer's
-@@ -3120,7 +3143,11 @@
+@@ -3120,7 +3127,11 @@
  @property(nonatomic,strong) NSMutableArray<NSString *> *dumpLog;   // its passes and first draws, as encoded (NBEncoder dumpDraw:)
  - (void)refuse:(NSString *)what;
  @end
@@ -90,7 +117,7 @@
  @property(nonatomic) NmbEncoder *handle;
  @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
  @property(nonatomic,strong) NSMutableArray *dumpEntries;   // its NATIVE_METAL_DUMP_CB targets, given its label at endEncoding
-@@ -3582,6 +3609,10 @@
+@@ -3582,6 +3593,10 @@
   std::unique_ptr<DrawStateNote> _drawNote;
  }
  - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
@@ -101,7 +128,7 @@
  // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
  - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value {
   if(!_drawNote)_drawNote.reset(new DrawStateNote);
-@@ -3609,7 +3640,8 @@
+@@ -3609,7 +3624,8 @@
                             (unsigned long)([run[2] unsignedIntegerValue]+[run[3] unsignedIntegerValue]-1),run[0],run[1]]);
   ENCODE(NmbEncoder *handle=self->_handle;self->_handle=nullptr;
          if(!handle){[self->_commandBuffer refuse:@"endEncoding twice"];return;}
@@ -111,7 +138,7 @@
   encodeFlush();
  }
  - (void)insertDebugSignpost:(NSString *)s {(void)s;}
-@@ -3671,7 +3703,9 @@
+@@ -3671,7 +3687,9 @@
   if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
   if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
   if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
@@ -122,7 +149,7 @@
  }
  - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
   if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
-@@ -3692,7 +3726,9 @@
+@@ -3692,7 +3710,9 @@
   }
   if(texture && gWatchSources)[_commandBuffer watchTexture:(NBTexture *)texture];
   ENCODE(NmbTexture *handle=[self.commandBuffer readTexture:(NBTexture *)texture];
@@ -133,7 +160,7 @@
  }
  // useResource:usage:(stages:): a buffer or texture the encoder's later work reaches through an argument buffer (WebGPU's bind groups,
  // an app's argument buffers), made resident by the runtime and kept alive with the command buffer as a bound one is.
-@@ -3724,7 +3760,8 @@
+@@ -3724,7 +3744,8 @@
   if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
   [self dumpBind:sampler index:index stage:stage+8];
   if(gDrawStats)[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:(__bridge const void *)sampler value:0];
@@ -143,7 +170,7 @@
  }
  - (void)sampler:(id<MTLSamplerState>)sampler lodMin:(float)lodMin max:(float)lodMax index:(NSUInteger)index stage:(uint32_t)stage {
   if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
-@@ -3735,13 +3772,15 @@
+@@ -3735,13 +3756,15 @@
  - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
   if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
   if(gDrawStats)[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
@@ -163,7 +190,7 @@
          [self check:update?nmb_encoder_update_fence(self->_handle,handle,stages):nmb_encoder_wait_fence(self->_handle,handle,stages)
                 what:update?"updateFence":"waitForFence"]);
  }
-@@ -3751,17 +3790,44 @@
+@@ -3751,17 +3774,44 @@
   id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
   if(gDrawStats)[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
   if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
@@ -212,7 +239,7 @@
  }
  - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
  - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:0];}
-@@ -3782,7 +3848,8 @@
+@@ -3782,7 +3832,8 @@
   for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:0];
  }
  - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
@@ -222,7 +249,7 @@
  }
  - (void)dispatch:(MTLSize)size group:(MTLSize)group threads:(bool)threads {
   gDispatches++;self.commandBuffer->encodedWork.dispatches++;
-@@ -3790,7 +3857,8 @@
+@@ -3790,7 +3841,8 @@
    [self dumpDraw:[NSString stringWithFormat:@"dispatch %lux%lux%lu %s %lux%lux%lu",(unsigned long)size.width,(unsigned long)size.height,
                    (unsigned long)size.depth,threads?"threads":"groups",(unsigned long)group.width,(unsigned long)group.height,(unsigned long)group.depth]];
   const std::array<uint64_t,3> s={size.width,size.height,size.depth},g={group.width,group.height,group.depth};
@@ -232,7 +259,7 @@
  }
  - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
  - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
-@@ -3799,7 +3867,8 @@
+@@ -3799,7 +3851,8 @@
   [self.commandBuffer.resourceOwners addObject:buffer];
   gDispatches++;self.commandBuffer->encodedWork.dispatches++;
   const std::array<uint64_t,3> g={group.width,group.height,group.depth};
@@ -242,7 +269,7 @@
  }
  - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {[self use:r usage:u stages:0];}
  - (void)useResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n usage:(MTLResourceUsage)u {
-@@ -4502,6 +4571,16 @@
+@@ -4502,6 +4555,16 @@
   }
   return encoder;
  }
@@ -259,7 +286,7 @@
  - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
   NmbCommandBuffer *handle=_handle;
   return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
-@@ -5624,6 +5703,28 @@
+@@ -5624,6 +5687,28 @@
  @interface NBDeviceMethods : NSObject
  @end
  @implementation NBDeviceMethods
@@ -288,7 +315,7 @@
  - (NSString *)name {return gName;}
  // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
  // shader processors count as eight cores, which only sizes MPS's kernel choices.
-@@ -6241,6 +6342,7 @@
+@@ -6241,6 +6326,7 @@
    if(error)*error=nbError(@"foreign function");return nil;
   }
   const NmbPipelineOptions creation={(uint64_t)options,nullptr,0};
@@ -296,7 +323,7 @@
   const uint64_t pipelineBegan=nowUs();
   NmbComputePipeline *handle=nmb_compute_pipeline_new_with_options(gDevice,[(NBFunction *)function handle],&creation);
   NBFunction *built=(NBFunction *)function;
-@@ -6249,6 +6351,11 @@
+@@ -6249,6 +6335,11 @@
   }
   gTimePipeline.add(pipelineBegan);
   if(!handle) {
@@ -308,7 +335,7 @@
    nbNotePipeline(false,true,nowUs()-pipelineBegan,0,0,0,((NBFunction *)function).name.UTF8String,"-",lastError().UTF8String);
    computeRefused(function,lastError());
    return failWith<id<MTLComputePipelineState>>(error,@"compute pipeline",nil);
-@@ -6258,7 +6365,8 @@
+@@ -6258,7 +6349,8 @@
    *reflection=(MTLComputePipelineReflection *)computeReflection(&p);
   }
   nbNotePipeline(true,true,nowUs()-pipelineBegan,0,0,0,((NBFunction *)function).name.UTF8String,"-","");
@@ -318,7 +345,7 @@
  }
  - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
                                                         reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error {
-@@ -6268,6 +6376,9 @@
+@@ -6268,6 +6360,9 @@
   std::vector<NmbBinaryArchive *> archives;
   if(!pipelineArchives(d.binaryArchives,archives,error))return nil;
   const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
@@ -328,7 +355,7 @@
   const uint64_t pipelineBegan=nowUs();
   NmbComputePipeline *handle=nmb_compute_pipeline_new_with_descriptor(gDevice,&p,&creation);
   // Metal builds a kernel that reads a constant nobody set; the runtime refuses it: once more with those constants zero.
-@@ -6277,11 +6388,18 @@
+@@ -6277,11 +6372,18 @@
   }
   gTimePipeline.add(pipelineBegan);
   if(!handle) {
@@ -348,7 +375,7 @@
   if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
  // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the
-@@ -6655,9 +6773,11 @@
+@@ -6655,9 +6757,11 @@
   if(gDeviceObject)return gDeviceObject;
   gMissing=missing;gInFlight=[NSMutableSet set];
   nmb_set_panic_note([](const char *what){NBLOG(@"native-metal: %s",what);});
@@ -360,7 +387,7 @@
   watchImportPressure();watchIdleMemory();
   if(cache && logGpuOn()){gJournalPath=std::string(cache)+"/pipelines.log";gJournalBegan=nowUs();}
   char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
-@@ -6695,6 +6815,8 @@
+@@ -6695,6 +6799,8 @@
   if(Protocol *spi=objc_getProtocol("MTLDeviceSPI"))class_addProtocol(cls,spi);
  {// Clients check the object protocols (MPSCommandBufferImageCache's init returns nil for a command buffer that is not an MTLCommandBuffer).
    static const char *const conformances[][2]={
@@ -369,7 +396,7 @@
     {"NBBuffer","MTLBuffer"},{"NBTexture","MTLTexture"},{"NBLibrary","MTLLibrary"},{"NBFunction","MTLFunction"},
     {"NBComputePipeline","MTLComputePipelineState"},{"NBRenderPipeline","MTLRenderPipelineState"},{"NBSampler","MTLSamplerState"},
     {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
-@@ -6710,7 +6832,9 @@
+@@ -6710,7 +6816,9 @@
  // Bare AIR bitcode (no metallib wrapper), which Metal itself refuses: for the bridge's own fixtures only.
  extern "C" id native_bridge_metal_library_with_air(const void *bytes,size_t length) {
   NmbLibrary *handle=gDevice?nmb_library_new(gDevice,bytes,length,true):nullptr;if(!handle)return nil;

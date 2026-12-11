@@ -42,3 +42,4 @@ fi
 git -C "$work/frontend" init -q
 git -C "$work/frontend" apply -p3 --whitespace=nowarn -R "$inputs/nmb-render-memory-barrier-recovery.patch"
 python3 -B "$repo/tooling/metal/build-metal-bridge.py" "$out/bridge-inputs/$release.json" --check-inputs
+printf '%s\n' "$release" > "$out/release"
