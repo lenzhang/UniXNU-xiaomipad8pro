@@ -11,6 +11,8 @@ use std::ffi::{CStr, c_char};
 use std::slice;
 use std::time::{Duration, Instant};
 
+const METAL_BUFFER_SLOTS: u32 = 31;
+
 #[repr(C)]
 pub struct Spec {
     id: u32,
@@ -92,7 +94,7 @@ fn translate(
         match interface {
             SlotInterface::Buffer(buffer)
                 if slot.class == SlotClass::Buffer
-                    && slot.index < 16
+                    && slot.index < METAL_BUFFER_SLOTS
                     && buffer.form == BufferForm::Psb
                     && buffer.kind == BufferKind::Buffer =>
             {
@@ -129,7 +131,9 @@ fn translate(
                 SpecKey::LocalSize(Axis::Z) => local[2],
                 SpecKey::FlatLocalSize => local.iter().product(),
                 SpecKey::MultiRegion => 0,
-                SpecKey::Presence(slot) if slot.class == SlotClass::Buffer && slot.index < 16 => {
+                SpecKey::Presence(slot)
+                    if slot.class == SlotClass::Buffer && slot.index < METAL_BUFFER_SLOTS =>
+                {
                     u32::from(bindings & (1 << slot.index) != 0)
                 }
                 _ => return None,

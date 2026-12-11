@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-enum { PIANO_DIRECT_BINDINGS = 16, PIANO_DIRECT_ARGUMENT_UBO = 1 };
+enum { PIANO_DIRECT_BINDINGS = 31, PIANO_DIRECT_ARGUMENT_UBO = 1 };
 
 struct piano_direct_spec {
    uint32_t id;

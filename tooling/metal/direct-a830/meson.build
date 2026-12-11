@@ -16,11 +16,58 @@ piano_direct_library = shared_library('piano_a830_direct',
   link_depends : [piano_air_lib],
   override_options : piano_cpp)
 
-piano_runner = executable('piano-direct-metal-compute', 'runner.cpp',
+piano_runner = executable('piano-direct-metal-compute',
+  ['runner.cpp', 'input.cpp', 'suite.cpp', 'workloads.cpp'],
   link_with : piano_direct_library,
   override_options : piano_cpp)
 
 piano_fixtures = []
+xcrun = find_program('xcrun')
+piano_air_fixtures = []
+piano_metal_fixtures = []
+foreach kernel : ['vector_add', 'matmul_tiled', 'gaussian_blur', 'parallel_reduce']
+  air = custom_target(kernel + '.air',
+    input : 'kernels/' + kernel + '.metal',
+    output : kernel + '.air',
+    command : [xcrun, '-sdk', 'macosx', 'metal', '-std=metal3.1', '-mmacosx-version-min=14.0',
+               '-fno-fast-math', '-c', '@INPUT@', '-o', '@OUTPUT@'])
+  metallib = custom_target(kernel + '.metallib',
+    input : air,
+    output : kernel + '.metallib',
+    command : [xcrun, '-sdk', 'macosx', 'metallib', '@INPUT@', '-o', '@OUTPUT@'])
+  piano_air_fixtures += air
+  piano_metal_fixtures += metallib
+endforeach
+
+spirv_val = find_program('spirv-val', required : false)
+if spirv_val.found()
+  foreach shader : [
+    ['vector_add', '64', '1', '1', '0'],
+    ['matmul_tiled', '8', '8', '1', '32768'],
+    ['gaussian_blur', '8', '8', '1', '0'],
+    ['parallel_reduce', '64', '1', '1', '256'],
+  ]
+    test('air-' + shader[0], prog_python,
+      args : [files('test_air.py'), 'compile', piano_runner, spirv_val,
+              meson.current_build_dir() / (shader[0] + '.metallib')] + shader,
+      depends : [piano_runner] + piano_metal_fixtures, suite : 'piano-direct-a830')
+  endforeach
+  test('msl-source', prog_python,
+    args : [files('test_air.py'), 'compile', piano_runner, spirv_val,
+            files('kernels/vector_add.metal'), 'vector_add', '128', '1', '1', '0'],
+    depends : piano_runner, suite : 'piano-direct-a830')
+  test('raw-air', prog_python,
+    args : [files('test_air.py'), 'compile', piano_runner, spirv_val,
+            piano_air_fixtures[0], 'vector_triad', '64', '1', '1', '0'],
+    depends : piano_runner, suite : 'piano-direct-a830')
+endif
+test('air-refusals', prog_python,
+  args : [files('test_air.py'), 'refused', piano_runner, piano_metal_fixtures[0]],
+  suite : 'piano-direct-a830')
+test('mock-silicon-bench', prog_python,
+  args : [files('test_air.py'), 'bench', piano_runner, meson.current_build_dir()],
+  depends : [piano_runner] + piano_metal_fixtures, suite : 'piano-direct-a830')
+
 glslang = find_program('glslangValidator', required : false)
 if glslang.found()
   piano_compiler_probe = executable('piano-direct-compiler-test', 'compile-probe.c',
@@ -41,7 +88,7 @@ if glslang.found()
     suite : 'piano-direct-a830')
 endif
 
-alias_target('piano-direct-a830', [piano_runner] + piano_fixtures)
+alias_target('piano-direct-a830', [piano_runner] + piano_fixtures + piano_metal_fixtures)
 
 if glslang.found()
   piano_tests = executable('piano-direct-host-tests',
@@ -54,6 +101,10 @@ if glslang.found()
                       'allocator-rollback', 'loss', 'ranges', 'pm4', 'frontend-bridge']
     test(scenario, piano_tests, args : [scenario, piano_fixtures[0]], suite : 'piano-direct-a830')
   endforeach
+  test('air-physical-pm4', piano_tests, args : ['air-pm4', piano_metal_fixtures[1]],
+    suite : 'piano-direct-a830')
+  test('air-sparse-bindings', piano_tests, args : ['air-sparse-bindings', piano_metal_fixtures[0]],
+    suite : 'piano-direct-a830')
 endif
 
 test('no-vulkan-linkage', prog_python,

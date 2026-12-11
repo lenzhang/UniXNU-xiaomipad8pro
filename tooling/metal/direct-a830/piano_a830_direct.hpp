@@ -13,6 +13,7 @@
 namespace piano::a830 {
 
 inline constexpr unsigned queue_depth = 4;
+inline constexpr unsigned buffer_slots = 31;
 
 enum class Backend { mock, iokit, automatic };
 using Size = std::array<uint32_t, 3>;

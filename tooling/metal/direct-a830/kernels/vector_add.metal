@@ -17,3 +17,10 @@ kernel void vector_triad(device const float* a [[buffer(0)]],
 {
     out[index] = fma(3.0f, b[index], a[index]);
 }
+
+kernel void sparse_buffer_slots(device const float* input [[buffer(7)]],
+                                device float* output [[buffer(30)]],
+                                uint index [[thread_position_in_grid]])
+{
+    output[index] = input[index];
+}

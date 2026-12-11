@@ -23,7 +23,10 @@ def main(library, runner):
         print(f"{output('xcrun', 'lipo', '-archs', binary).strip()} {binary}")
 
     symbols = set(output("xcrun", "nm", "-j", library).splitlines())
-    expected = {"_spirv_to_nir", "_ir3_compile_shader_nir", "_IOConnectCallStructMethod"}
+    expected = {
+        "_piano_direct_translate_air", "_spirv_to_nir", "_ir3_compile_shader_nir",
+        "_IOConnectCallStructMethod",
+    }
     if missing := expected - symbols:
         raise SystemExit(f"required compiler or native transport symbols missing {sorted(missing)}")
 

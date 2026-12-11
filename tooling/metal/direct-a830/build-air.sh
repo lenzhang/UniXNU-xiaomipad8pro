@@ -49,7 +49,7 @@ fi
 CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f' "${rustflags[@]}")
 export CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%$'\x1f'}
 cargo "+$toolchain" build --locked --release --manifest-path "$out/air/Cargo.toml" \
-  "${args[@]}" --target "$spec"
+  ${args[@]+"${args[@]}"} --target "$spec"
 built="$CARGO_TARGET_DIR/$target/release/libpiano_a830_air.a"
 if ! cmp -s "$built" "$archive"; then
   cp "$built" "$archive.new"

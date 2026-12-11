@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "piano_a830_direct.hpp"
 #include "spirv_file.hpp"
+#include "suite.hpp"
+
+#include <charconv>
 
 #include <algorithm>
 #include <cmath>
@@ -107,39 +110,130 @@ void verify_output(const Kernel& kernel, const Buffer& output)
                                      std::to_string(i));
     }
 }
+void run_logical(Engine& engine, const std::filesystem::path& fixtures)
+{
+    const bool hardware = engine.backend() == Backend::iokit;
+    const std::array kernels{vector_add(), matrix_multiply(), blur(), reduction()};
+    std::array<Run, kernels.size()> runs;
+    for (size_t i = 0; i < kernels.size(); ++i)
+        runs[i] = enqueue(engine, kernels[i], fixtures);
+
+    for (size_t i = 0; i < kernels.size(); ++i) {
+        if (!engine.wait(runs[i].fence))
+            throw std::runtime_error("compute fence timed out");
+        if (hardware)
+            verify_output(kernels[i], runs[i].output);
+        std::cout << kernels[i].name << "  " << runs[i].pipeline.binary_bytes() << " bytes  "
+                  << runs[i].pipeline.thread_execution_width() << " threads/wave  "
+                  << (hardware ? "reference match\n" : "PM4 and fence verified\n");
+    }
+}
+
+unsigned positive_number(std::string_view arg)
+{
+    unsigned value = 0;
+    const auto end = arg.data() + arg.size();
+    const auto result = std::from_chars(arg.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end || !value)
+        throw std::invalid_argument("expected a positive integer, got " + std::string(arg));
+    return value;
+}
+
+int compile_command(std::span<char*> args)
+{
+    if (args.size() != 5 &&
+        (args.size() != 7 || std::string_view(args[5]) != "--emit-spirv"))
+        throw std::invalid_argument("--compile requires INPUT ENTRY LOCAL_X LOCAL_Y LOCAL_Z "
+                                    "[--emit-spirv OUTPUT]");
+    Engine engine(Backend::mock);
+    std::vector<uint32_t> words;
+    const auto pipeline = compile_file(engine, args[0], args[1],
+                                       {positive_number(args[2]), positive_number(args[3]),
+                                        positive_number(args[4])},
+                                       args.size() == 7 ? &words : nullptr);
+    if (args.size() == 7) {
+        std::ofstream out(args[6], std::ios::binary);
+        out.write(reinterpret_cast<const char*>(words.data()), words.size() * sizeof(uint32_t));
+        out.close();
+        if (!out)
+            throw std::runtime_error("cannot write translated SPIR-V");
+    }
+    const auto threads = pipeline.threads_per_threadgroup();
+    std::cout << "compile entry=" << args[1]
+              << " addressing=" << (pipeline.uses_physical_addresses() ? "physical64" : "logical")
+              << " local=" << threads[0] << 'x' << threads[1] << 'x' << threads[2]
+              << " binary_bytes=" << pipeline.binary_bytes()
+              << " shared_bytes=" << pipeline.shared_memory_bytes()
+              << " wave=" << pipeline.thread_execution_width() << '\n';
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
-{
-    if (argc != 3 || (std::string_view(argv[1]) != "--mock" && std::string_view(argv[1]) != "--native")) {
-        std::cerr << "usage: piano-direct-metal-compute --mock|--native <SPIR-V fixture directory>\n";
+try {
+    if (argc > 1 && std::string_view(argv[1]) == "--compile")
+        return compile_command({argv + 2, size_t(argc - 2)});
+
+    auto backend = Backend::automatic;
+    bool verify = false, bench = false, explicit_backend = false;
+    unsigned iterations = 4096;
+    std::filesystem::path fixtures;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+        if (option == "--mock" || option == "--native") {
+            if (explicit_backend)
+                throw std::invalid_argument("select one backend");
+            backend = option == "--mock" ? Backend::mock : Backend::iokit;
+            explicit_backend = true;
+        } else if (option == "--silicon-verify") {
+            verify = true;
+        } else if (option == "--bench") {
+            bench = true;
+        } else if (option == "--iterations" && i + 1 < argc) {
+            iterations = positive_number(argv[++i]);
+        } else if (!option.starts_with('-') && fixtures.empty()) {
+            fixtures = argv[i];
+        } else {
+            throw std::invalid_argument("unexpected argument " + std::string(option));
+        }
+    }
+    if (!verify && !bench && (!explicit_backend || fixtures.empty())) {
+        std::cerr << "usage: piano-direct-metal-compute --mock|--native SPIRV_FIXTURES\n"
+                     "       piano-direct-metal-compute [--mock|--native] [--silicon-verify] [--bench]"
+                     " [--iterations N] [FIXTURES]\n"
+                     "       piano-direct-metal-compute --compile INPUT ENTRY X Y Z [--emit-spirv OUTPUT]\n";
         return 2;
     }
-    const bool hardware = std::string_view(argv[1]) == "--native";
-    try {
-        Engine engine(hardware ? Backend::iokit : Backend::mock);
-        std::cout << "A830 " << std::hex << engine.chip_id() << std::dec
-                  << (hardware ? " via PianoA830 IOKit\n" : " via ABI v3 mock (fence simulation)\n");
-        const std::array kernels{vector_add(), matrix_multiply(), blur(), reduction()};
-        std::array<Run, kernels.size()> runs;
-        for (size_t i = 0; i < kernels.size(); ++i)
-            runs[i] = enqueue(engine, kernels[i], argv[2]);
-
-        for (size_t i = 0; i < kernels.size(); ++i) {
-            if (!engine.wait(runs[i].fence))
-                throw std::runtime_error("compute fence timed out");
-            if (hardware)
-                verify_output(kernels[i], runs[i].output);
-            std::cout << kernels[i].name << "  " << runs[i].pipeline.binary_bytes() << " bytes  "
-                      << runs[i].pipeline.thread_execution_width() << " threads/wave  "
-                      << (hardware ? "reference match\n" : "PM4 and fence verified\n");
-        }
-        const auto stats = engine.queue_stats();
-        std::cout << stats.submitted << " submissions, peak " << stats.peak_in_flight
-                  << " in flight, " << stats.backpressure << " busy replies\n";
-        return 0;
-    } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
-        return 1;
+    if (fixtures.empty())
+        fixtures = executable_directory();
+    Engine engine(backend);
+    const bool hardware = engine.backend() == Backend::iokit;
+    std::cout << "A830 " << std::hex << engine.chip_id() << std::dec
+              << (hardware ? " via PianoA830 IOKit\n" : " via ABI v3 mock (fence simulation)\n");
+    if (verify || bench) {
+        const auto before = engine.device_status();
+        if (verify)
+            verify_air(engine, fixtures);
+        if (bench)
+            benchmark_direct(engine, fixtures, iterations);
+        const auto after = engine.device_status();
+        if (after.faults != before.faults || after.suspends != before.suspends ||
+            after.recoveries != before.recoveries)
+            throw std::runtime_error("a GPU fault, suspend or recovery occurred during the run");
+        std::cout << "status scope=" << (hardware ? "native" : "mock")
+                  << " client_fault_delta=0 client_suspend_delta=0 recovery_delta=0\n";
+    } else {
+        run_logical(engine, fixtures);
     }
+    const auto stats = engine.queue_stats();
+    std::cout << stats.submitted << " submissions, peak " << stats.peak_in_flight
+              << " in flight, " << stats.backpressure << " busy replies\n";
+    return 0;
+} catch (const std::invalid_argument& error) {
+    std::cerr << error.what() << '\n';
+    return 2;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
 }

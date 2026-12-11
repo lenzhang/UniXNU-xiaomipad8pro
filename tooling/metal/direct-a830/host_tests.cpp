@@ -312,6 +312,112 @@ void pm4_test(std::span<const uint32_t> spirv)
     std::cout << (preamble.size() + stream.size() + table.size()) * 32 << " single-bit corruptions rejected\n";
 }
 
+void air_pm4_test(const char* path)
+{
+    std::ifstream file(path, std::ios::binary);
+    const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(file)), {});
+    REQUIRE(!bytes.empty());
+    struct Compile {
+        piano_direct_shader shader{};
+        const char* error = nullptr;
+    } result;
+    const auto consume = +[](void* context, const uint32_t* words, size_t count, const char* entry,
+                             uint32_t bindings, uint32_t root_offset,
+                             const piano_direct_spec* specs, size_t spec_count) {
+        auto& compile = *static_cast<Compile*>(context);
+        const piano_direct_air_abi abi{bindings, root_offset, specs, spec_count};
+        return piano_direct_compile_air_spirv(PIANO_GPU_CHIP_ID, 0, words, count, entry, &abi,
+                                             &compile.shader, &compile.error);
+    };
+    const Size threads{8, 8, 1};
+    char error[1024]{};
+    const auto status = piano_direct_translate_air(bytes.data(), bytes.size(), "matmul_tiled",
+                                                  threads.data(), consume, &result, error,
+                                                  sizeof(error));
+    if (status)
+        throw std::runtime_error(result.error ? result.error : error);
+    const auto& shader = result.shader;
+    std::unique_ptr<void, decltype(&std::free)> program(shader.binary, std::free);
+    REQUIRE(shader.physical_spirv && shader.uses_root_table && shader.bindings == 7);
+    REQUIRE(shader.argument_dwords == 2 && shader.shared_bytes == 32768);
+    const auto preamble = build_preamble();
+    Dispatch dispatch{
+        shader, {64, 64, 1},
+        {UINT64_C(0x612345000), preamble.size() * sizeof(uint32_t)},
+        {UINT64_C(0x612346000), 8192},
+        {UINT64_C(0x612348000), 256},
+        {UINT64_C(0x612348100), 64},
+        {UINT64_C(0x612349000), 4},
+        {{{UINT64_C(0x61234b400), 4096}, {UINT64_C(0x61234a000), 4096},
+          {UINT64_C(0x61234b000), 4096}}},
+        13,
+        {UINT64_C(0x612348140), sizeof(RootTable)},
+    };
+    const auto arguments = pack_arguments(dispatch);
+    const auto roots = pack_roots(dispatch);
+    REQUIRE(arguments[0] == 0x12348140 && arguments[1] == 6 && !arguments[2]);
+    REQUIRE(roots.entries[1] == (RootTable::Entry{UINT64_C(0x612348940), 33, 2, 0}));
+    REQUIRE(roots.entries[2] == (RootTable::Entry{UINT64_C(0x61234b400), UINT64_C(0x61234b400), 4096, 0}));
+    REQUIRE(roots.entries[33][0] == UINT64_C(0x61234a000));
+    REQUIRE(roots.entries[34] == (RootTable::Entry{UINT64_C(0x61234b000), UINT64_C(0x61234b000), 5120, 0}));
+
+    const auto stream = build_dispatch(dispatch);
+    REQUIRE(validate_dispatch(stream, dispatch, arguments));
+    std::vector<AdrenoPM4Packet> decoded(stream.size());
+    size_t packets = 0;
+    REQUIRE(AdrenoPM4Plan(stream.data(), stream.size(), decoded.data(), decoded.size(), &packets) ==
+            AdrenoPM4Success);
+    bool shared = false;
+    bool root_ubo = false;
+    for (const auto pkt : std::span(decoded).first(packets)) {
+        const auto data = std::span(stream).subspan(pkt.header_word + 1, pkt.payload_words);
+        if (pkt.type == 4 && pkt.identifier == REG_A6XX_SP_CS_CNTL_1) {
+            REQUIRE(data.size() == 1 && (data[0] & A6XX_SP_CS_CNTL_1_SHARED_SIZE__MASK) == 31);
+            shared = true;
+        }
+        if (pkt.type == 7 && pkt.identifier == CP_LOAD_STATE6_FRAG &&
+            (data[0] & CP_LOAD_STATE6_0_DST_OFF__MASK) == PIANO_DIRECT_ARGUMENT_UBO) {
+            REQUIRE(data.size() == 5 && data[3] == 0x12348000);
+            REQUIRE((data[4] & A6XX_UBO_1_BASE_HI__MASK) == 6);
+            REQUIRE((data[4] >> A6XX_UBO_1_SIZE__SHIFT) == 1);
+            root_ubo = true;
+        }
+    }
+    REQUIRE(shared && root_ubo);
+    dispatch.root_table.address += 4;
+    expect_error([&] { build_dispatch(dispatch); });
+
+    Engine engine(Backend::mock);
+    auto pipeline = engine.compile_air(std::as_bytes(std::span(bytes)), "matmul_tiled", threads);
+    const auto bindings = vector_args(engine, 32 * 1024);
+    expect_error([&] { engine.dispatch(pipeline, std::span(bindings).first(2), {1, 1, 1}); });
+    REQUIRE(engine.wait(engine.dispatch(pipeline, bindings, {1, 1, 1})));
+}
+
+void air_sparse_bindings_test(const char* path)
+{
+    std::ifstream file(path, std::ios::binary);
+    const std::vector<char> bytes((std::istreambuf_iterator<char>(file)), {});
+    setenv("PIANO_METAL_DIRECT_COMPUTE", "1", 1);
+    auto direct = NBDirectComputeEngine::create_if_enabled(Backend::mock);
+    REQUIRE(direct);
+    const Size threads{64, 1, 1};
+    auto pipeline = direct->new_pipeline(std::as_bytes(std::span(bytes)), "sparse_buffer_slots",
+                                         threads);
+    REQUIRE(pipeline.uses_physical_addresses());
+
+    // Offset the bindings into different points of one BO to exercise aliases at
+    // high Metal slot numbers. The mock validates the uploaded resident ranges.
+    auto aliased = direct->new_buffer(1024);
+    REQUIRE(aliased.gpu_address() > UINT32_MAX);
+    auto encoder = direct->new_encoder();
+    encoder.set_pipeline(pipeline);
+    encoder.set_buffer(7, aliased, 0, 512);
+    encoder.set_buffer(30, aliased, 256, 512);
+    encoder.dispatch_threadgroups({1, 1, 1}, threads);
+    REQUIRE(direct->wait(encoder.commit()));
+}
+
 void bridge_test(std::span<const uint32_t> spirv)
 {
     REQUIRE(!NBDirectComputeEngine::enabled(std::nullopt, "debug=0x14e"));
@@ -368,6 +474,10 @@ int main(int argc, char** argv)
             concurrent_cache_test();
         else if (name == "allocator-rollback")
             allocator_rollback_test();
+        else if (name == "air-pm4")
+            air_pm4_test(argv[2]);
+        else if (name == "air-sparse-bindings")
+            air_sparse_bindings_test(argv[2]);
         else {
             const auto spirv = read_spirv(argv[2]);
             if (name == "depth-four")

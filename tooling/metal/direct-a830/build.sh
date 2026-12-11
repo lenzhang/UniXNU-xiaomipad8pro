@@ -76,6 +76,8 @@ unset MESA_SPIRV_DUMP_PATH MESA_SPIRV_READ_PATH MESA_SPIRV_FAIL_DUMP_PATH
 if [ "${1:-}" = --test ]; then
   command -v glslangValidator >/dev/null ||
     { echo 'glslangValidator is required for the shader fixtures' >&2; exit 1; }
+  command -v spirv-val >/dev/null ||
+    { echo 'spirv-val is required for the AIR shader checks' >&2; exit 1; }
 fi
 
 # A machine file makes Mesa use the requested subtype even on the arm64 host.
@@ -112,3 +114,11 @@ ninja -C "$build" -j"${JOBS:-$(sysctl -n hw.ncpu)}" piano-direct-a830
 if [ "${1:-}" = --test ]; then
   meson test -C "$build" --suite piano-direct-a830 --print-errorlogs
 fi
+xcrun --sdk macosx clang++ -target "$arch-apple-macos14.0" -std=c++20 -O3 -fobjc-arc \
+  "$here/metal-baseline.mm" "$here/workloads.cpp" -framework Foundation -framework Metal \
+  -o "$build/src/piano-direct-a830/piano-metal-baseline"
+for binary in libpiano_a830_direct.dylib piano-direct-metal-compute piano-metal-baseline; do
+  artifact="$build/src/piano-direct-a830/$binary"
+  codesign --force --sign - --timestamp=none "$artifact"
+  codesign --verify --strict "$artifact"
+done

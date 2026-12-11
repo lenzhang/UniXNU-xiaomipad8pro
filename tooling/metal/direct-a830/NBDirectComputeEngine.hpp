@@ -59,7 +59,7 @@ private:
     void check_open() const;
     std::shared_ptr<Engine> engine_;
     Pipeline pipeline_;
-    std::array<std::optional<Binding>, 16> bindings_{};
+    std::array<std::optional<Binding>, buffer_slots> bindings_{};
     std::vector<RecordedDispatch> recorded_;
     Fence last_fence_;
     bool committed_ = false;

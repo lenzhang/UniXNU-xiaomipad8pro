@@ -28,8 +28,8 @@ constexpr size_t small_slot_max = 16 * 1024;
 constexpr size_t anchor_space = slot_alignment;
 constexpr size_t idle_budget = 16 * 1024 * 1024;
 constexpr size_t command_bytes = 2048;
-constexpr size_t root_offset = sizeof(ArgumentTable) + sizeof(piano_direct_driver_params);
-static_assert(root_offset % 32 == 0);
+constexpr size_t root_offset = (sizeof(ArgumentTable) + sizeof(piano_direct_driver_params) + 31) &
+                               ~size_t(31);
 constexpr auto queue_timeout = 5s;
 
 // The CPU and GPU can sit in different shareability domains. Use
