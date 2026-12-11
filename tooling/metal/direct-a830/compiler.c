@@ -239,7 +239,6 @@ piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
    /* IR3 reserves slot 0. Slot 1 is the native argument table and internal
     * driver-parameter/constant-data UBOs are allocated beyond it. */
    nir->info.num_ubos = PIANO_DIRECT_ARGUMENT_UBO + 1;
-   nir->info.num_ssbos = 0;
    nir_shader_intrinsics_pass(nir, lower_resource, nir_metadata_control_flow, &lowering);
    if (lowering.unsupported)
       goto done;
@@ -251,6 +250,18 @@ piano_direct_compile(uint32_t chip_id, uint64_t uche_trap,
    nir_shader_intrinsics_pass(nir, lower_storage, nir_metadata_none, &lowering);
    if (lowering.unsupported)
       goto done;
+
+   /* The original bindings no longer back any NIR variable access.
+    * Remove their declarations before ir3 sizes its SSBO analysis tables. */
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_ssbo, NULL);
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_ssbo) {
+      lowering.unsupported = true;
+      break;
+   }
+   if (lowering.unsupported)
+      goto done;
+   nir->info.num_ssbos = 0;
 
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared, shared_type_info);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
