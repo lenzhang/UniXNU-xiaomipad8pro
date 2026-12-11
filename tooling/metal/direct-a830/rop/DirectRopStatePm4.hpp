@@ -47,6 +47,11 @@
 //    the depth buffer info belong to the framebuffer state.
 //  * Out of scope and left alone: LRZ, GRAS_SC_CNTL single-prim mode,
 //    RB_PS_OUTPUT_CNTL, TPL1 MSAA, tile and bin registers.
+//  * The pass emitters that landed beside this module write the window
+//    scissor, the window offset, the six MSAA registers and the attachment
+//    buffer info (DirectSysmemPass.cpp, DirectGmemPm4.cpp,
+//    DirectGraphicsPipeline.cpp). The MSAA values agree with the rasterizer
+//    group here; whoever wires the stream together emits them once.
 //  * Everything is for viewport 0 and a (0, 0) window offset; the GMEM tile
 //    engine re-bases scissor and viewport for its bins.
 
