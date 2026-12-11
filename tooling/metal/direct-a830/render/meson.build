@@ -21,10 +21,10 @@ render_tests = executable('direct-render-tests',
 render_env = environment()
 render_env.set('PIANO_METAL_DIRECT_RENDER', '1')
 render_env.set('PIANO_DIRECT_RENDER_MODE', 'auto')
-foreach scenario : ['textured', 'hdr', 'mesh', 'msaa', 'mrt', 'warm', 'chunking', 'c-abi']
+foreach scenario : ['textured', 'hdr', 'mesh', 'vsc-overflow', 'msaa', 'mrt', 'warm', 'chunking', 'gmem-chunking', 'c-abi']
   test('direct-render-' + scenario, render_tests, args : [scenario, render_metal, render_air, scanout_air],
     env : render_env, suite : 'piano-direct-render')
 endforeach
 test('direct-render-no-vulkan', prog_python,
-  args : [files('../check_linkage.py'), piano_direct_library], suite : 'piano-direct-render')
+  args : [files('check_render_linkage.py'), piano_direct_library], suite : 'piano-direct-render')
 alias_target('piano-direct-render', render_tests, render_metal, scanout_air)

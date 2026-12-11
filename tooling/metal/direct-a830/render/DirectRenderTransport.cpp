@@ -50,26 +50,35 @@ Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
     check(transport->query(NativeAdrenoMethodQuery, params), "PianoA830 Query");
     check(transport->query(NativeAdrenoMethodGetDeviceInfo, gpu), "PianoA830 GetDeviceInfo");
     const IovaWindow advertised{gpu.va_start, gpu.va_size};
+    const auto limit = UINT64_C(1) << std::min(params.input_bits, 48u);
     if (!aperture.bytes)
         aperture = advertised;
     if (params.abi_version < NativeAdrenoAbiVersion || !(gpu.flags & NativeAdrenoDeviceClientIova) ||
-        !valid_window(advertised) || !valid_window(aperture) || aperture.base < advertised.base ||
+        !valid_window(advertised) || advertised.base >= limit || advertised.bytes > limit - advertised.base ||
+        !valid_window(aperture) || aperture.base < advertised.base ||
         aperture.base - advertised.base >= advertised.bytes ||
         aperture.bytes > advertised.bytes - (aperture.base - advertised.base))
         throw std::invalid_argument("invalid PianoA830 render ABI or IOVA aperture");
     free_ranges.emplace(aperture.base, aperture.bytes);
 }
 
-uint64_t Memory::reserve(uint64_t length)
+uint64_t Memory::reserve(uint64_t length, bool single_ib)
 {
     std::lock_guard lock(mutex);
     for (auto i = free_ranges.begin(); i != free_ranges.end(); ++i) {
-        if (i->second < length)
+        const auto start = i->first, end = start + i->second;
+        auto address = start;
+        // The IB length/base registers only cover one 4 GiB address segment.
+        if (single_ib && (address >> 32) != ((address + length - 1) >> 32))
+            address = ((address >> 32) + 1) << 32;
+        if (address > end || length > end - address)
             continue;
-        const auto address = i->first;
-        if (i->second > length)
-            free_ranges.emplace(address + length, i->second - length);
-        free_ranges.erase(i);
+        if (address + length < end)
+            free_ranges.emplace(address + length, end - address - length);
+        if (address != start)
+            i->second = address - start;
+        else
+            free_ranges.erase(i);
         return address;
     }
     throw std::runtime_error("PianoA830 render aperture exhausted");
@@ -116,20 +125,23 @@ Allocation::~Allocation()
 
 std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte> pages,
                                              std::shared_ptr<const void> owner,
-                                             bool read_only, uint64_t tag)
+                                             bool read_only, uint64_t tag, bool single_ib)
 {
     const bool imported = !pages.empty();
     const uint64_t maximum = std::min(memory->params.max_bo_bytes,
-                                      UINT64_C(1) << NativeAdrenoAbiMaxBoBytesShift);
+                                      UINT64_C(1) << NativeAdrenoAbiMaxBoBytesShift) & ~(page - 1);
     if (!count || count > maximum)
         throw std::invalid_argument("invalid render buffer size");
     if (imported && (!(memory->params.flags & NativeAdrenoParamsHostImport) || !owner ||
                      count != pages.size() || count % page ||
                      reinterpret_cast<uintptr_t>(pages.data()) % page))
         throw std::invalid_argument("render import requires owned, complete 4 KiB host pages");
-    const uint64_t mapped = imported ? count : (count + anchor_bytes + page - 1) & ~(page - 1);
-    if (mapped > maximum)
-        throw std::invalid_argument("render buffer and residency anchor exceed the BO limit");
+    const uint64_t rounded = (count + page - 1) & ~(page - 1);
+    if (rounded > maximum)
+        throw std::invalid_argument("render allocation exceeds the page-aligned BO limit");
+    const auto anchored_size = (count + anchor_bytes + page - 1) & ~(page - 1);
+    const bool anchored = !imported && anchored_size <= maximum;
+    const uint64_t mapped = anchored ? anchored_size : rounded;
 
     auto bo = std::make_shared<Allocation>();
     bo->memory = memory;
@@ -139,7 +151,7 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
     bo->imported = imported;
     bo->read_only = read_only;
     bo->tag = tag;
-    bo->address = memory->reserve(mapped);
+    bo->address = memory->reserve(mapped, single_ib);
     auto& io = *memory->transport;
     NativeAdrenoAbiBoAllocReply result{};
     if (imported)
@@ -175,9 +187,11 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
         bo->cpu = reinterpret_cast<std::byte*>(address);
         if (!bo->cpu || bytes < mapped)
             throw std::runtime_error("short PianoA830 render CPU mapping");
-        const std::array anchor{a830::detail::anchor_header(), 0u};
-        verify_pm4(anchor);
-        std::memcpy(bo->cpu + mapped - anchor_bytes, anchor.data(), sizeof(anchor));
+        if (anchored) {
+            const std::array anchor{a830::detail::anchor_header(), 0u};
+            verify_pm4(anchor);
+            std::memcpy(bo->cpu + mapped - anchor_bytes, anchor.data(), sizeof(anchor));
+        }
     }
     return bo;
 }
@@ -256,7 +270,7 @@ void finish_chunk(Chunk& chunk, const Memory& memory, const Access& primary, uin
 
     for (const auto& access : chunk.accesses) {
         const auto& bo = *access.allocation;
-        if (bo.handle != first.handle && !bo.imported) {
+        if (bo.handle != first.handle && !bo.imported && bo.mapped - bo.length >= anchor_bytes) {
             if (wire.base.buffer_count == NativeAdrenoAbiMaxBuffers)
                 throw std::length_error("too many BOs in one render submission");
             wire.base.buffers[wire.base.buffer_count++] = {
@@ -333,7 +347,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
             std::array<uint32_t, 2> overflow;
             std::memcpy(overflow.data(), chunk.overflow->cpu, sizeof(overflow));
             if (overflow[0] || overflow[1])
-                throw std::runtime_error("GMEM visibility stream overflowed");
+                throw VisibilityOverflow{};
         }
     }
     return fence;

@@ -127,6 +127,12 @@ public:
                     !find(views_, address(data.subspan(1)), 4, write))
                     return false;
                 break;
+            case CP_MEM_TO_MEM:
+                if (!level || data.size() != 5 || data[0] ||
+                    !find(views_, address(data.subspan(1)), 4, write) ||
+                    !find(views_, address(data.subspan(3)), 4, read))
+                    return false;
+                break;
             case CP_REG_TO_MEM:
                 if (data.size() != 3 || !find(views_, address(data.subspan(1)), 4, write))
                     return false;
@@ -134,6 +140,8 @@ public:
             case CP_COND_WRITE5:
                 if (data.size() != 8 || !find(views_, address(data.subspan(5)), 4, write))
                     return false;
+                if (!overflow_word.first)
+                    overflow_word = {address(data.subspan(5)), data[7]};
                 break;
             default:
                 break;
@@ -143,6 +151,7 @@ public:
     }
 
     SubmissionStats stats;
+    std::pair<uint64_t, uint32_t> overflow_word{};
 
 private:
     bool call(std::span<const uint32_t> data)
@@ -181,10 +190,10 @@ private:
             return false;
         if (opcode == CP_DRAW_INDX_OFFSET && data.size() != 3 && data.size() != 7)
             return false;
-        if (opcode == CP_DRAW_INDIRECT && (data.size() != 3 || !find(views_, address(data.subspan(1)), 12, read)))
+        if (opcode == CP_DRAW_INDIRECT && (data.size() != 3 || !find(views_, address(data.subspan(1)), 16, read)))
             return false;
         if (opcode == CP_DRAW_INDX_INDIRECT &&
-            (data.size() != 6 || !find(views_, address(data.subspan(4)), 16, read)))
+            (data.size() != 6 || !find(views_, address(data.subspan(4)), 20, read)))
             return false;
         if (data.empty())
             return false;
@@ -219,6 +228,7 @@ struct GraphicsMock::State {
     uint32_t fence = UINT32_MAX - 2, pending = 0;
     uint64_t sequence = 0;
     bool tagged = true;
+    bool force_overflow = false;
 
     IOReturn submit(const NativeAdrenoAbiSubmitManifest& req, void* out, size_t* out_bytes)
     {
@@ -279,6 +289,13 @@ struct GraphicsMock::State {
         pending = fence = next;
         sequence = req.manifest_seq;
         written = std::move(writes);
+        if (force_overflow && interpreter.overflow_word.first) {
+            const auto [address, value] = interpreter.overflow_word;
+            const auto* view = find(views, address, sizeof(value), write);
+            std::memcpy(const_cast<std::byte*>(view->object->cpu) + address - view->object->address,
+                        &value, sizeof(value));
+            force_overflow = false;
+        }
         ++stats.submitted;
         stats.draws += interpreter.stats.draws;
         stats.bin_draws += interpreter.stats.bin_draws;
@@ -393,6 +410,12 @@ IOReturn GraphicsMock::unmap_cpu(unsigned token, uintptr_t address)
             if (object.token == token)
                 object.cpu = nullptr;
     return status;
+}
+
+void GraphicsMock::overflow_next_binning_pass()
+{
+    std::lock_guard guard(state_->mutex);
+    state_->force_overflow = true;
 }
 
 SubmissionStats GraphicsMock::stats() const

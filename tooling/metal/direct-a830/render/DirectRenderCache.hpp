@@ -18,7 +18,11 @@ public:
 
     DirectShaderCache& cache;
     DirectShaderKey key;
-    bool compiled = false;
+    void publish() noexcept;
+
+    bool compiled = false, translated = false;
+    std::vector<std::byte> air, compiled_native;
+    std::span<const std::byte> native;
     std::shared_ptr<const DirectCachedShader> artifact;
 };
 

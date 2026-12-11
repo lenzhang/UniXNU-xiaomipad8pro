@@ -6,6 +6,8 @@
 #include "../tiler/GmemPass.hpp"
 
 #include "fd6_hw.h"
+#include "fdl/freedreno_layout.h"
+#include "freedreno_dev_info.h"
 #include "adreno_pm4.xml.h"
 
 #include <algorithm>
@@ -45,6 +47,8 @@ constexpr uint32_t read = NativeAdrenoAccessFlagRead;
 constexpr uint32_t write = NativeAdrenoAccessFlagWrite;
 constexpr uint32_t unused_shader_regid = 0xfc;
 constexpr uint32_t ib_limit = sysmem::max_pm4_ib_words;
+
+struct ChunkTooLarge {};
 
 tiler::GpuRange tile_range(gfx::GpuRange view) { return {view.iova, view.bytes}; }
 
@@ -95,6 +99,10 @@ tiler::Surface native_surface(const Surface& surface)
 
 tiler::Attachment native_attachment(const Attachment& attachment, unsigned index)
 {
+    using namespace tiler::pass_detail;
+    if ((attachment.load == tiler::LoadAction::Load || stores(attachment.store)) &&
+        !attachment.backing.storage.buffer)
+        throw std::invalid_argument("render attachment load/store requires backing storage");
     const auto format = index == 9 && attachment.format == rop::PixelFormat::Depth32Float_Stencil8 ?
         tiler::Format::Stencil8 : native_format(attachment.format);
     return {format, attachment.load, attachment.store,
@@ -152,12 +160,15 @@ struct PreparedStage {
     std::vector<Access> accesses;
     bool feedback = false;
     bool depth_feedback = false;
+    // {UBO dword, indirect-argument dword}. Metal's layouts put the
+    // first/base vertex and base instance after count and instance count.
+    std::vector<std::pair<uint32_t, uint32_t>> indirect_parameters;
 };
 
 PreparedStage prepare_stage(const Commands& commands, const RenderPass& pass,
                             const gfx::DirectGraphicsPipeline& pipeline, gfx::Program program,
                             const StageResources& resources, const vfd::Draw& draw,
-                            gfx::GpuRange blob)
+                            gfx::GpuRange blob, bool patch_indirect = false)
 {
     gfx::StageBindings binds{};
     binds.constant_blob = blob;
@@ -192,6 +203,20 @@ PreparedStage prepare_stage(const Commands& commands, const RenderPass& pass,
     }
 
     result.upload = pipeline.prepare(program, binds);
+    if (draw.indirect && patch_indirect && !result.upload.data.empty()) {
+        constexpr uint32_t vertex_marker = 0x4493ab12, instance_marker = 0xc045ce61;
+        binds.base_vertex = vertex_marker;
+        binds.base_instance = instance_marker;
+        const auto probe = pipeline.prepare(program, binds);
+        const uint32_t argument = draw.index_type == vfd::IndexType::None ? 2 : 3;
+        for (uint32_t i = 0; i < result.upload.data.size(); ++i) {
+            if (result.upload.data[i] == probe.data[i])
+                continue;
+            if (probe.data[i] != vertex_marker && probe.data[i] != instance_marker)
+                throw std::logic_error("unrecognized graphics drive parameter");
+            result.indirect_parameters.emplace_back(i, argument + (probe.data[i] == instance_marker));
+        }
+    }
     for (unsigned i = 0; i < resources.buffers.size(); ++i) {
         if ((result.upload.buffer_mask & (1u << i)) && resources.buffers[i].buffer) {
             const bool writable = result.upload.written_buffers & (1u << i);
@@ -217,6 +242,8 @@ rop::RopState rop_state(const Draw& draw, const RenderPass& pass, const Pipeline
     state.framebuffer_height = pass.height;
     state.viewport = draw.state.viewport.value_or(rop::Viewport{0, 0, double(pass.width), double(pass.height)});
     state.scissor = draw.state.scissor.value_or(rop::ScissorRect{0, 0, int32_t(pass.width), int32_t(pass.height)});
+    // The graphics compiler does not supply a dual-source FS export.
+    state.caps.dual_source_blend = false;
     state.rasterizer = draw.state.rasterizer;
     state.rasterizer.sample_count = rop::SampleCount(pass.samples);
     state.depth_stencil = draw.state.depth_stencil;
@@ -308,6 +335,9 @@ Fetched vertex_fetch(const Commands& commands, const Draw& draw, const Pipeline&
     }
     if (draw.command.indirect) {
         const auto args = range(draw.indirect_args);
+        const auto metal_bytes = draw.command.index_type == vfd::IndexType::None ? 16u : 20u;
+        if (draw.command.args_offset > args.bytes || metal_bytes > args.bytes - draw.command.args_offset)
+            throw std::invalid_argument("Metal indirect draw arguments exceed their buffer");
         state.indirect_args = {args.iova, args.bytes};
         merge_access(result.accesses, commands.access(draw.indirect_args, read));
     }
@@ -331,12 +361,6 @@ Fetched vertex_fetch(const Commands& commands, const Draw& draw, const Pipeline&
     }
     return result;
 }
-
-struct DrawData {
-    PreparedStage vertex, fragment;
-    Fetched fetch;
-    rop::RopState rop_state;
-};
 
 struct DrawScan {
     std::vector<Access> accesses;
@@ -461,11 +485,11 @@ class Uploads {
 public:
     Uploads(Device& device, Chunk& chunk) : device_(device), chunk_(chunk) {}
 
-    gfx::GpuRange copy(std::span<const std::byte> bytes, uint32_t alignment)
+    gfx::GpuRange copy(std::span<const std::byte> bytes, uint32_t alignment, uint32_t flags = read)
     {
         if (bytes.empty())
             return {};
-        auto view = allocate(bytes.size(), alignment, read);
+        auto view = allocate(bytes.size(), alignment, flags);
         std::memcpy(current_->cpu + (view.iova - current_->address), bytes.data(), bytes.size());
         return view;
     }
@@ -502,7 +526,7 @@ public:
 
     gfx::ResidentStage bind(const Pipeline& pipeline, gfx::Program stage,
                             const Commands& commands, const RenderPass& pass, const Draw& draw,
-                            bool& feedback, bool& depth_feedback)
+                            bool& feedback, bool& depth_feedback, std::vector<uint32_t>& parameters)
     {
         const auto index = unsigned(stage);
         const bool fragment = stage == gfx::Program::Fragment;
@@ -519,11 +543,23 @@ public:
         if (!blob.bytes)
             blob = uploads_.copy(std::as_bytes(pipeline.shaders->constant_blob(stage)), 16);
         const auto prepared = prepare_stage(commands, pass, *pipeline.shaders, stage,
-                                            fragment ? draw.fragment : draw.vertex, draw.command, blob);
+                                            fragment ? draw.fragment : draw.vertex, draw.command, blob, true);
         feedback |= prepared.feedback;
         depth_feedback |= prepared.depth_feedback;
         auto bound = resident;
-        bound.data = uploads_.copy(std::as_bytes(std::span(prepared.upload.data)), 16);
+        const bool copy_parameters = !prepared.indirect_parameters.empty();
+        bound.data = uploads_.copy(std::as_bytes(std::span(prepared.upload.data)), 16,
+                                   read | (copy_parameters ? write : 0));
+        if (copy_parameters) {
+            const auto args = range(draw.indirect_args).iova + draw.command.args_offset;
+            for (const auto& [dst, src] : prepared.indirect_parameters) {
+                const uint64_t dest = bound.data.iova + 4 * dst;
+                const uint64_t source = args + 4 * src;
+                append_packet(parameters, CP_MEM_TO_MEM,
+                              {0, uint32_t(dest), uint32_t(dest >> 32),
+                               uint32_t(source), uint32_t(source >> 32)});
+            }
+        }
         bound.descriptors = uploads_.copy(std::as_bytes(std::span(prepared.upload.descriptors)), 64);
         return bound;
     }
@@ -546,28 +582,49 @@ std::vector<uint32_t> lower_draws(Device& device, Commands& commands, Chunk& chu
         const auto& draw = draws[i];
         const auto& pipeline = commands.pipeline(draw.pipeline);
         bool feedback = false, depth_feedback = false;
-        auto vertex = uploads.bind(pipeline, stage, commands, pass, draw, feedback, depth_feedback);
+        std::vector<uint32_t> parameters;
+        auto vertex = uploads.bind(pipeline, stage, commands, pass, draw, feedback, depth_feedback, parameters);
         gfx::ResidentStage fragment{};
         if (!binning)
-            fragment = uploads.bind(pipeline, gfx::Program::Fragment, commands, pass, draw, feedback, depth_feedback);
-        const auto state = rop_state(draw, pass, pipeline, depth_feedback);
+            fragment = uploads.bind(pipeline, gfx::Program::Fragment, commands, pass, draw,
+                                    feedback, depth_feedback, parameters);
+        auto state = rop_state(draw, pass, pipeline, depth_feedback);
         const auto shader = pipeline.shaders->emit(binning ? gfx::Pass::Binning : gfx::Pass::Rendering,
                                                    vertex, fragment,
                                                    {draw.primitive_restart, draw.provoking_vertex_last,
                                                     state.blend.alpha_to_coverage, depth_feedback});
+        // gfx exposes discard and depth export in ProgramInfo. Its output
+        // control also tells ROP about sample-mask and stencil exports.
+        auto program_packets = std::span<const uint32_t>(shader);
+        a830::detail::Packet packet{};
+        while (a830::detail::read_packet(program_packets, packet)) {
+            if (!binning && packet.register_write && packet.id == REG_A6XX_RB_PS_OUTPUT_CNTL) {
+                const auto output = packet.payload.front();
+                state.shader.kills_fragments |= output & (A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_SAMPMASK |
+                                                         A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_STENCILREF);
+                break;
+            }
+        }
         const uint32_t raster_groups = binning ?
             rop::kRopRasterizer | rop::kRopViewport | rop::kRopScissor | rop::kRopDepthStencil :
             rop::kRopAllGroups;
         const auto fixed = rop::emit_rop_state(state, raster_groups);
         const auto fetch = vertex_fetch(commands, draw, pipeline, stage);
         stream.sync(feedback || (writes && i > 0));
+        if (!parameters.empty()) {
+            append_packet(stream.words, CP_WAIT_FOR_ME, {});
+            stream.words.insert(stream.words.end(), parameters.begin(), parameters.end());
+            append_packet(stream.words, CP_WAIT_MEM_WRITES, {});
+            append_packet(stream.words, CP_EVENT_WRITE7, {CACHE_INVALIDATE7});
+            append_packet(stream.words, CP_WAIT_FOR_IDLE, {});
+        }
         stream.emit(shader, RegisterSource::Pipeline);
         stream.emit(fixed, RegisterSource::Raster);
         stream.emit(fetch.words, RegisterSource::Fetch);
+        if (stream.words.size() > ib_limit)
+            throw ChunkTooLarge{};
     }
     verify_pm4(stream.words);
-    if (stream.words.size() > ib_limit)
-        throw std::length_error("render draws exceed an indirect buffer");
     return std::move(stream.words);
 }
 
@@ -575,7 +632,7 @@ std::shared_ptr<Allocation> upload_words(Device& device, Chunk& chunk, std::span
 {
     if (words.empty())
         return {};
-    auto allocation = device.allocate(words.size_bytes());
+    auto allocation = device.allocate(words.size_bytes(), {}, {}, false, 0, true);
     std::memcpy(allocation->cpu, words.data(), words.size_bytes());
     merge_access(chunk.accesses, {allocation, read});
     return allocation;
@@ -613,9 +670,10 @@ Mode select_mode(const RenderPass& pass, tiler::Pass& native, std::span<const Dr
 
     if (requested == Mode::Sysmem && mandatory_gmem)
         throw std::invalid_argument("SYSMEM override cannot serve a multisample or memoryless pass");
+    const bool depth_workload = pass.depth &&
+        (native.draw_count > 1 || (uint64_t(pass.width) * pass.height >= 512 * 512 && native.draw_count));
     const bool try_gmem = requested == Mode::Gmem || mandatory_gmem ||
-        (requested == Mode::Automatic && !pass.latency_sensitive &&
-         (pass.prefer_gmem || (pass.depth && native.draw_count > 1)));
+        (requested == Mode::Automatic && !pass.latency_sensitive && (pass.prefer_gmem || depth_workload));
     native.force_sysmem = !try_gmem;
     const auto plan = tiler::plan(native);
     if (!plan)
@@ -684,6 +742,8 @@ bool build_chunk(Device& device, Commands& commands, const RenderPass& pass, til
             .draw_ib = allocation_range(render_ib),
             .gmem_capacity = gmem_bytes ? gmem_bytes : sysmem::native_gmem_capacity,
         });
+        if (stream.error == sysmem::BuildError::CommandTooLarge)
+            throw ChunkTooLarge{};
         if (stream.error != sysmem::BuildError::None)
             throw std::invalid_argument("SYSMEM pass build failed (" +
                                         std::to_string(unsigned(stream.error)) + ")");
@@ -702,6 +762,8 @@ bool build_chunk(Device& device, Commands& commands, const RenderPass& pass, til
             merge_access(chunk.accesses, {chunk.overflow, read | write});
         }
         auto stream = tiler::build(native, resources);
+        if (stream.error == tiler::BuildError::CommandTooLarge)
+            throw ChunkTooLarge{};
         if (stream.error != tiler::BuildError::None)
             throw std::invalid_argument("GMEM pass build failed (" +
                                         std::to_string(unsigned(stream.error)) + ")");
@@ -726,7 +788,7 @@ bool build_chunk(Device& device, Commands& commands, const RenderPass& pass, til
     append_packet(info.primary, CP_EVENT_WRITE7, {CACHE_INVALIDATE7});
     append_packet(info.primary, CP_WAIT_FOR_IDLE, {});
     if (info.primary.size() > ib_limit)
-        throw std::length_error("render pass exceeds the IB1 hardware limit");
+        throw ChunkTooLarge{};
     verify_pm4(info.primary);
     if (chunk.accesses.size() + 1 > device.manifest_capacity())
         return false;
@@ -739,43 +801,104 @@ bool build_chunk(Device& device, Commands& commands, const RenderPass& pass, til
     return true;
 }
 
-void for_each_attachment(RenderPass& pass, auto&& fn)
+bool try_chunk(Device& device, Commands& commands, const RenderPass& pass, tiler::Pass native,
+               Mode mode, std::span<const Draw> draws, std::span<const DrawScan> scans)
 {
-    for (auto& color : pass.colors)
-        if (color)
-            fn(*color);
-    if (pass.depth)
-        fn(*pass.depth);
-    if (pass.stencil)
-        fn(*pass.stencil);
+    try {
+        return build_chunk(device, commands, pass, native, mode, draws, scans);
+    } catch (const ChunkTooLarge&) {
+        return false;
+    }
 }
 
-void split_sysmem(Device& device, Commands& commands, const RenderPass& original,
-                  std::span<const Draw> draws, std::span<const DrawScan> scans)
+void for_each_attachment(RenderPass& pass, auto&& fn)
 {
-    // Preserve the producer's load and store actions at the ends. Every
-    // intermediate chunk commits to the same backed surfaces and reloads
-    // them. Finish composing all chunks before submitting any of them.
-    for (size_t start = 0; start < draws.size();) {
-        size_t count = std::min(draws.size() - start, size_t(32));
+    for (unsigned i = 0; i < pass.colors.size(); ++i)
+        if (pass.colors[i])
+            fn(*pass.colors[i], i);
+    if (pass.depth)
+        fn(*pass.depth, 8);
+    if (pass.stencil)
+        fn(*pass.stencil, 9);
+}
+
+pipe_format spill_format(tiler::Format format)
+{
+    using F = tiler::Format;
+    switch (format) {
+    case F::RGBA8: return PIPE_FORMAT_R8G8B8A8_UNORM;
+    case F::BGRA8: return PIPE_FORMAT_B8G8R8A8_UNORM;
+    case F::BGR10A2: return PIPE_FORMAT_B10G10R10A2_UNORM;
+    case F::RGBA16Float: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+    case F::RGBA32Float: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+    case F::Depth32Float: return PIPE_FORMAT_Z32_FLOAT;
+    case F::Stencil8: return PIPE_FORMAT_S8_UINT;
+    }
+    throw std::invalid_argument("unsupported GMEM spill format");
+}
+
+std::array<std::optional<Surface>, 10> spill_surfaces(
+    DirectRenderEngine& engine, const Device& device, const RenderPass& pass)
+{
+    const fd_dev_id id{.chip_id = device.memory->gpu.chip_id};
+    const auto gpu = fd_dev_info(&id);
+    std::array<std::optional<Surface>, 10> result;
+    const auto attachments = surfaces(pass);
+    for (unsigned i = 0; i < attachments.size(); ++i) {
+        const auto* att = attachments[i];
+        if (!att || att->backing.storage.buffer)
+            continue;
+        const auto native = native_attachment(*att, i);
+        const fdl_image_params params{
+            .format = spill_format(native.format), .nr_samples = pass.samples,
+            .width0 = pass.width, .height0 = pass.height, .depth0 = 1, .mip_levels = 1,
+            .array_size = pass.layers, .tile_mode = TILE6_3, .force_disable_linear_fallback = true,
+        };
+        fdl_layout layout{};
+        if (!fdl6_layout_image(&layout, &gpu, &params, nullptr))
+            throw std::length_error("cannot back a split memoryless GMEM attachment");
+        result[i] = Surface{.storage = {engine.allocate(layout.size), fdl_surface_offset(&layout, 0, 0)},
+                            .row_pitch = fdl_pitch(&layout, 0),
+                            .layer_stride = fdl_layer_stride(&layout, 0),
+                            .tiled = fdl_tile_mode(&layout, 0) != TILE6_LINEAR};
+    }
+    return result;
+}
+
+void split_pass(DirectRenderEngine& engine, Device& device, Commands& commands,
+                const RenderPass& original, const tiler::Pass& plan, Mode mode,
+                std::span<const Draw> draws, std::span<const DrawScan> scans)
+{
+    const auto spill = mode == Mode::Gmem ? spill_surfaces(engine, device, original) :
+                                          std::array<std::optional<Surface>, 10>{};
+    // Finish composing all chunks before submitting any. Intermediate GMEM
+    // chunks materialize their samples with STORE and reload them at the
+    // next chunk. Resolve and the caller's final store occur only at the end.
+    for (size_t at = 0; at < draws.size();) {
+        size_t count = std::min(draws.size() - at, size_t(128));
         for (;;) {
             auto pass = original;
-            for_each_attachment(pass, [&](Attachment& attachment) {
-                if (start)
+            for_each_attachment(pass, [&](Attachment& attachment, unsigned id) {
+                if (spill[id])
+                    attachment.backing = *spill[id];
+                if (at)
                     attachment.load = tiler::LoadAction::Load;
-                if (start + count < draws.size())
+                if (at + count < draws.size())
                     attachment.store = tiler::StoreAction::Store;
             });
             auto native = native_pass(pass);
-            native.force_sysmem = true;
-            if (build_chunk(device, commands, pass, native, Mode::Sysmem,
-                            draws.subspan(start, count), scans.subspan(start, count)))
+            native.force_sysmem = plan.force_sysmem;
+            native.binning = plan.binning;
+            native.texture_feedback = plan.texture_feedback;
+            native.non_framebuffer_barrier = plan.non_framebuffer_barrier;
+            if (try_chunk(device, commands, pass, native, mode,
+                          draws.subspan(at, count), scans.subspan(at, count)))
                 break;
             if (count == 1)
-                throw std::length_error("one draw exceeds the PianoA830 render manifest capacity");
+                throw std::length_error("one draw exceeds the PianoA830 render IB or manifest capacity");
             count /= 2;
         }
-        start += count;
+        at += count;
     }
 }
 
@@ -836,7 +959,7 @@ public:
         // Mesa's serialized native variant layout is pin-specific. Bump the
         // tag on a compiler, translator, linkage, or cache schema change.
         return *make_direct_shader_key({.chip_id = gpu.chip_id, .uche_trap = gpu.uche_trap_base,
-            .build_tag = "piano-a830-render-v1-mesa-cecc0e96-air-624bab39", .source = bytes_});
+            .build_tag = "piano-a830-render-v2-mesa-cecc0e96-air-624bab39", .source = bytes_});
     }
 
 private:
@@ -936,9 +1059,11 @@ RenderPipeline DirectRenderEngine::create_render_pipeline(const PipelineDescript
     const auto timestamp = device_->stats.hits + device_->stats.compilations + 1;
     if (found == device_->pipelines.end()) {
         const Specialization specialization(descriptor.vertex_constants, descriptor.fragment_constants);
-        const RenderCacheScope cache(device_->shader_cache, digest);
+        RenderCacheScope cache(device_->shader_cache, digest);
         auto shaders = std::make_shared<gfx::DirectGraphicsPipeline>(
             gfx::DirectGraphicsPipeline::compile(descriptor.vertex, descriptor.fragment, descriptor.formats));
+        cache.publish();
+        device_->stats.translations += cache.translated;
         if (device_->pipelines.size() == 128) {
             const auto oldest = std::ranges::min_element(device_->pipelines, {},
                 [](const auto& entry) { return entry.second.used; });
@@ -966,11 +1091,18 @@ PipelineCacheStats DirectRenderEngine::cache_stats() const
 
 RenderCommands DirectRenderEngine::encode(const RenderEncoder& encoder)
 {
+    return encode_pass(encoder, true);
+}
+
+RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& encoder, bool allow_binning)
+{
     RenderCommands result;
     result.commands_ = std::make_shared<Commands>();
     auto& commands = *result.commands_;
     commands.device = device_;
     const auto& pass = encoder.pass();
+    commands.width = pass.width;
+    commands.height = pass.height;
     auto native = native_pass(pass);
     const auto area = tiler::pass_detail::area(native);
     if (!tiler::plan(native))
@@ -984,10 +1116,35 @@ RenderCommands DirectRenderEngine::encode(const RenderEncoder& encoder)
         scans.push_back(inspect_draw(commands, pass, draw));
 
     const auto mode = select_mode(pass, native, scans);
-    if (!build_chunk(*device_, commands, pass, native, mode, encoder.draws(), scans)) {
-        if (mode != Mode::Sysmem || encoder.draws().empty())
-            throw std::length_error("render pass exceeds the PianoA830 manifest capacity");
-        split_sysmem(*device_, commands, pass, encoder.draws(), scans);
+    if (!allow_binning)
+        native.binning = tiler::Binning::Disabled;
+    if (!try_chunk(*device_, commands, pass, native, mode, encoder.draws(), scans)) {
+        if (encoder.draws().empty())
+            throw std::length_error("render clears exceed the PianoA830 IB or manifest capacity");
+        split_pass(*this, *device_, commands, pass, native, mode, encoder.draws(), scans);
+    }
+    using namespace tiler::pass_detail;
+    for (const auto& color : pass.colors) {
+        if (!color)
+            continue;
+        const auto output = [&](const Surface& surface) {
+            commands.colors.push_back({range(surface.storage), color->format, surface.row_pitch, surface.tiled});
+        };
+        if (stores(color->store))
+            output(color->backing);
+        if (resolves(color->store))
+            output(color->resolve);
+    }
+    // VSC overflow is discovered after the render may have stored. Replaying
+    // the whole pass without the visibility stream is safe only when its
+    // original inputs remain intact and its shaders have no visible writes.
+    if (commands.info.size() == 1 && commands.info.front().tiles.hw_binning &&
+        std::ranges::none_of(scans, &DrawScan::shader_writes)) {
+        const bool overwrites_input = std::ranges::any_of(surfaces(pass), [](const auto* att) {
+            return att && att->load == tiler::LoadAction::Load && stores(att->store);
+        });
+        if (!overwrites_input)
+            commands.replay = encoder;
     }
     return result;
 }
@@ -1002,8 +1159,24 @@ uint64_t DirectRenderEngine::submit(const RenderCommands& commands, const Presen
     uint64_t generation_before = 0;
     if (display) {
         source = commands.commands_->access(display->source, read);
-        if (display->surface.alloc_size > range(display->source).bytes)
+        const auto memory = range(display->source);
+        const auto& image = display->surface;
+        if (image.alloc_size > memory.bytes || image.offset >= image.alloc_size)
             throw std::invalid_argument("presentation surface exceeds the rendered BO");
+        const auto gpu_address = memory.iova + image.offset;
+        const bool color_output = std::ranges::any_of(commands.commands_->colors, [&](const auto& color) {
+            const bool bgra = color.format == rop::PixelFormat::BGRA8Unorm ||
+                              color.format == rop::PixelFormat::BGRA8Unorm_sRGB;
+            const bool half = color.format == rop::PixelFormat::RGBA16Float;
+            return !color.tiled && color.range.iova == gpu_address &&
+                color.row_pitch == image.bytes_per_row &&
+                ((bgra && (image.pixel_format == present::kFourccBgra8 ||
+                           image.pixel_format == present::kFourccBgra8Lossless)) ||
+                 (half && image.pixel_format == present::kFourccRgba16f)) &&
+                image.width <= commands.commands_->width && image.height <= commands.commands_->height;
+        });
+        if (!color_output)
+            throw std::invalid_argument("presentation view does not match a stored or resolved color output");
         const bool written = std::ranges::any_of(commands.commands_->chunks, [&](const auto& chunk) {
             return std::ranges::any_of(chunk.accesses, [&](const auto& access) {
                 return access.allocation == source.allocation && (access.flags & write);
@@ -1016,7 +1189,15 @@ uint64_t DirectRenderEngine::submit(const RenderCommands& commands, const Presen
         if (plan->action == present::Action::kRefused)
             throw std::invalid_argument(std::string(present::refusal_name(plan->refusal)));
     }
-    const uint64_t fence = device_->execute(commands.commands_);
+    uint64_t fence;
+    try {
+        fence = device_->execute(commands.commands_);
+    } catch (const VisibilityOverflow&) {
+        if (!commands.commands_->replay)
+            throw;
+        const auto replay = encode_pass(*commands.commands_->replay, false);
+        fence = device_->execute(replay.commands_);
+    }
     if (display) {
         auto gate = display->gate;
         const uint64_t generation = device_->surface_generation(*source.allocation);

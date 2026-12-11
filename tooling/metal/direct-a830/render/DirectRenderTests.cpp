@@ -390,10 +390,10 @@ Attachment depth(DirectRenderEngine& engine, uint32_t w, uint32_t h, uint32_t sa
     return result;
 }
 
-void mesh(std::span<const uint8_t> library)
+void mesh(std::span<const uint8_t> library, bool retry = false)
 {
     Fixture f;
-    RenderPass pass{.width = 1024, .height = 768, .prefer_gmem = true};
+    RenderPass pass{.width = 1024, .height = 768};
     pass.colors[0] = color(f.engine.allocate(4096 * 768), 4096);
     pass.depth = depth(f.engine, 1024, 768);
     RenderEncoder encoder(pass);
@@ -415,6 +415,12 @@ void mesh(std::span<const uint8_t> library)
     check_vertex(registers, f.vertices, program);
     const auto state = raster(registers);
     require(state.cull_back && !state.cull_front, "back-face cull is in the child IB");
+    const std::array<rop::SimPoint, 3> points{{{-.8, -.8, .25, 1}, {.8, -.8, .25, 1},
+                                                {-.8, .8, .25, 1}}};
+    auto reversed = points;
+    std::swap(reversed[0], reversed[1]);
+    require(rop::simulate_rop_triangle(state, points).culled != rop::simulate_rop_triangle(state, reversed).culled,
+            "ROP culls precisely one of the two windings");
     const auto visible = rop::simulate_rop_pixel(state,
         {rop::PixelFormat::BGRA8Unorm, rop::PixelFormat::Depth32Float}, 0,
         {.position = {0, 0, .25, 1}, .source = {1, 0, 0, 1}}, {.depth = .5f});
@@ -423,9 +429,17 @@ void mesh(std::span<const uint8_t> library)
         {.position = {0, 0, .75, 1}}, {.depth = .5f});
     require(visible.depth_written && close(visible.pixel.depth, .25f) && !hidden.color_written,
             "depth comparison updates only a nearer sample");
-    f.submit(commands);
-    require(f.transport->stats().bin_draws == 1 && f.transport->stats().draws > 2,
-            "ABI submission visits one bin IB and several render tiles");
+    if (retry) {
+        f.transport->overflow_next_binning_pass();
+        require(f.engine.submit(commands) != 0, "overflow retry completes");
+        const auto stats = f.transport->stats();
+        require(stats.submitted == 2 && stats.retired == 2 && stats.bin_draws == 1,
+                "safe overflow replays with software tile selection and retires both fences");
+    } else {
+        f.submit(commands);
+        require(f.transport->stats().bin_draws == 1 && f.transport->stats().draws > 2,
+                "ABI submission visits one bin IB and several render tiles");
+    }
 }
 
 void msaa(std::span<const uint8_t> library)
@@ -480,7 +494,7 @@ void mrt(std::span<const uint8_t> library)
     pass.stencil = Attachment{.format = rop::PixelFormat::Stencil8, .load = tiler::LoadAction::Clear,
         .store = tiler::StoreAction::Store, .backing = {.storage = {f.engine.allocate(8192)},
                                                       .row_pitch = 128, .tiled = true}};
-    auto descriptor = pipeline(library, "mesh_vs", "mrt_fs", rop::PixelFormat::BGRA8Unorm);
+    auto descriptor = pipeline(library, "bases_vs", "mrt_fs", rop::PixelFormat::BGRA8Unorm);
     descriptor.formats.color_formats[1] = uint32_t(rop::PixelFormat::RGBA8Unorm);
     descriptor.formats.depth_format = uint32_t(rop::PixelFormat::Depth32Float_Stencil8);
     descriptor.blend.attachments[1].blending_enabled = true;
@@ -501,15 +515,16 @@ void mrt(std::span<const uint8_t> library)
     encoder.state().scissor = rop::ScissorRect{8, 8, 32, 16};
     encoder.state().stencil_reference = 57;
     encoder.state().blend_color = {.75f, .5f, .25f, 1};
-    const auto args = buffer(f.engine, std::array<uint32_t, 4>{3, 1, 0, 0});
+    const auto args = buffer(f.engine, std::array<uint32_t, 4>{3, 1, 0, 1});
     encoder.draw({.indirect = true, .vertex_count = 3, .instance_count = 1}, {}, {args});
-    const auto indexed = buffer(f.engine, std::array<uint32_t, 5>{6, 1, 0, 0, 0});
+    const auto indexed = buffer(f.engine, std::array<uint32_t, 5>{6, 1, 0, 0, 2});
     encoder.draw({.indirect = true, .index_type = vfd::IndexType::UInt16, .instance_count = 1,
                   .max_index = 3}, {f.index}, {indexed});
     const auto commands = f.engine.encode(encoder);
     require(has_op(commands.streams().front().rendering, CP_DRAW_INDIRECT) &&
-            has_op(commands.streams().front().rendering, CP_DRAW_INDX_INDIRECT),
-            "non-indexed and indexed indirect packets");
+            has_op(commands.streams().front().rendering, CP_DRAW_INDX_INDIRECT) &&
+            has_op(commands.streams().front().rendering, CP_MEM_TO_MEM),
+            "non-indexed and indexed indirect packets populate shader base parameters");
     const auto snapshots = draw_registers(commands.streams().front());
     const auto first = raster(snapshots[0]), second = raster(snapshots[1]);
     require(first.stencil_reference == 19 && second.stencil_reference == 57 &&
@@ -551,8 +566,9 @@ void warm(std::span<const uint8_t> air)
                 "cache stores all three compiler variants");
     Fixture reopened;
     const auto disk = reopened.engine.create_render_pipeline(descriptor);
-    require(reopened.engine.cache_stats().hits == 1 && reopened.engine.cache_stats().compilations == 0,
-            "a new engine restores the native linked variants from DirectShaderCache");
+    const auto disk_stats = reopened.engine.cache_stats();
+    require(disk_stats.hits == 1 && disk_stats.compilations == 0 && disk_stats.translations == 0,
+            "the disk hit restores linked variants without AIR translation or ir3 compilation");
     for (auto stage : {gfx::Program::RenderingVertex, gfx::Program::BinningVertex, gfx::Program::Fragment})
         require(std::ranges::equal(first.program(stage).binary, disk.program(stage).binary),
                 "all disk-cached shader binaries match a cold compile");
@@ -592,6 +608,32 @@ void chunking(std::span<const uint8_t> library)
         require(!has_event(chunk.primary, CCU_RESOLVE), "continued chunks keep accumulated color");
     f.submit(commands);
     require(f.transport->stats().draws == 135, "all split draws were submitted");
+}
+
+void gmem_chunking(std::span<const uint8_t> library)
+{
+    Fixture f;
+    const auto output = iosurface(f.engine, 128, 64, present::kFourccBgra8, 4);
+    RenderPass pass{.width = 128, .height = 64, .samples = 2};
+    pass.colors[0] = Attachment{.format = rop::PixelFormat::BGRA8Unorm,
+        .load = tiler::LoadAction::Clear, .store = tiler::StoreAction::MultisampleResolve,
+        .resolve = {.storage = {output.buffer}, .row_pitch = output.pitch}};
+    auto descriptor = pipeline(library, "quad_vs", "msaa_fs", rop::PixelFormat::BGRA8Unorm);
+    descriptor.formats.samples = 2;
+    RenderEncoder encoder(pass);
+    f.bind(encoder, f.engine.create_render_pipeline(descriptor));
+    for (unsigned i = 0; i < 65; ++i) {
+        encoder.vertex().buffers[1] = {buffer(f.engine, std::array{float(i) / 128, 0.f, 0.f, 0.f})};
+        encoder.draw({.vertex_count = 3, .instance_count = 1});
+    }
+    const auto commands = f.engine.encode(encoder);
+    require(commands.streams().size() > 1 &&
+            std::ranges::all_of(commands.streams(), [](const auto& chunk) {
+                return chunk.mode == Mode::Gmem && chunk.tiles.planes[0].bytes_per_pixel == 8;
+            }), "split GMEM preserves 2x samples via transient fdl6 storage");
+    f.submit(commands);
+    require(f.transport->stats().imported_writes == 1,
+            "only the final GMEM chunk resolves to the imported surface");
 }
 
 void c_abi(std::span<const uint8_t> library)
@@ -692,10 +734,12 @@ int main(int argc, char* argv[])
                 hdr(library, std::as_bytes(std::span(kernels)));
             }
             else if (scenario == "mesh") mesh(library);
+            else if (scenario == "vsc-overflow") mesh(library, true);
             else if (scenario == "msaa") msaa(library);
             else if (scenario == "mrt") mrt(library);
             else if (scenario == "warm") warm(library);
             else if (scenario == "chunking") chunking(library);
+            else if (scenario == "gmem-chunking") gmem_chunking(library);
             else if (scenario == "c-abi") c_abi(library);
             else throw std::invalid_argument("unknown render scenario");
             std::cout << "PASS " << scenario << "\n";

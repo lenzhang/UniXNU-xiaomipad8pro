@@ -14,6 +14,49 @@ struct gfx_native *piano_render_compile_native(const struct gfx_air_stage *vs,
 
 enum { render_cache_schema = 1, max_variant_bytes = 16u << 20 };
 
+// Mesa's native deserializer allocates from sizes in its serialized variant.
+// Prove the encoded extents before passing a cached artifact to it.
+static bool
+check_variant_bytes(struct blob_reader *reader, bool binning, bool implicit_constants)
+{
+    struct ir3_shader_variant variant = {0};
+    blob_copy_bytes(reader, VARIANT_CACHE_PTR(&variant), VARIANT_CACHE_SIZE);
+    if (reader->overrun || !variant.info.size || variant.info.size % 128 ||
+        variant.info.size > max_variant_bytes ||
+        variant.inputs_count > ARRAY_SIZE(variant.inputs) ||
+        variant.outputs_count > ARRAY_SIZE(variant.outputs) ||
+        variant.num_sampler_prefetch > ARRAY_SIZE(variant.sampler_prefetch))
+        return false;
+    blob_skip_bytes(reader, variant.info.size);
+    if (!binning)
+        blob_skip_bytes(reader, sizeof(struct ir3_const_state));
+    if (!implicit_constants) {
+        const uint32_t dwords = blob_read_uint32(reader);
+        if (dwords > max_variant_bytes / sizeof(uint32_t))
+            return false;
+        blob_skip_bytes(reader, (size_t)dwords * sizeof(uint32_t));
+    }
+    return !reader->overrun;
+}
+
+static bool
+check_stage_bytes(const void *data, size_t length, bool vertex, bool implicit_constants)
+{
+    struct blob_reader reader;
+    struct ir3_shader_key key;
+    blob_reader_init(&reader, data, length);
+    blob_copy_bytes(&reader, &key, sizeof(key));
+    if (blob_read_uint32(&reader) != (vertex ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT) ||
+        blob_read_uint32(&reader) > 1)
+        return false;
+    if (vertex && !ir3_has_binning_vs(&key))
+        return false;
+    if (!check_variant_bytes(&reader, false, implicit_constants) ||
+        (vertex && !check_variant_bytes(&reader, true, implicit_constants)))
+        return false;
+    return reader.current == reader.end;
+}
+
 static struct gfx_native *
 restore(const void *bytes, size_t length)
 {
@@ -52,7 +95,9 @@ restore(const void *bytes, size_t length)
         const void *stage_blob = blob_read_bytes(&reader, stage_bytes);
         if (reader.overrun || !stage_bytes || stage_bytes > max_variant_bytes ||
             stage->data.size > GFX_MAX_UBO_DWORDS ||
-            (stage->data.size && (stage->data.idx < 0 || stage->data.idx > 0x3fff)))
+            (stage->data.size && (stage->data.idx < 0 || stage->data.idx > 0x3fff)) ||
+            !check_stage_bytes(stage_blob, stage_bytes, i == GFX_VERTEX,
+                               native->info.props.load_shader_consts_via_preamble))
             goto invalid;
         struct blob_reader variant;
         blob_reader_init(&variant, stage_blob, stage_bytes);

@@ -58,3 +58,8 @@ struct Mrt {
 fragment Mrt mrt_fs(Varying in [[stage_in]]) {
     return {float4(.2f, .4f, .6f, 1), float4(in.uv, .1f, .5f)};
 }
+
+vertex Varying bases_vs(Vertex in [[stage_in]], uint baseVertex [[base_vertex]],
+                        uint baseInstance [[base_instance]]) {
+    return {in.position + float4(float(baseVertex) * .01f, float(baseInstance) * .02f, 0, 0), in.uv};
+}

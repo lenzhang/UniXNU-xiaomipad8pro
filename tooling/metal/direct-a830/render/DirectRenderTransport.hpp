@@ -7,12 +7,13 @@
 
 #include <map>
 #include <mutex>
+#include <stdexcept>
 
 namespace piano::a830::render::detail {
 
 struct Memory {
     Memory(std::shared_ptr<a830::detail::Transport> transport, IovaWindow aperture);
-    uint64_t reserve(uint64_t length);
+    uint64_t reserve(uint64_t length, bool single_ib);
     void release(uint64_t address, uint64_t length);
 
     std::shared_ptr<a830::detail::Transport> transport;
@@ -43,11 +44,24 @@ struct Chunk {
     std::shared_ptr<Allocation> overflow;
 };
 
+struct ColorOutput {
+    gfx::GpuRange range;
+    rop::PixelFormat format;
+    uint32_t row_pitch;
+    bool tiled;
+};
+
+struct VisibilityOverflow : std::runtime_error {
+    VisibilityOverflow() : std::runtime_error("GMEM visibility stream overflowed") {}
+};
+
 struct Commands {
     std::weak_ptr<Device> device;
     std::vector<Chunk> chunks;
     std::vector<CommandInfo> info;
-    const Allocation* allocation(const RenderBuffer& buffer) const { return buffer.allocation_.get(); }
+    std::vector<ColorOutput> colors;
+    std::optional<RenderEncoder> replay;
+    uint32_t width = 0, height = 0;
     Access access(const BufferView& view, uint32_t flags) const;
     const Pipeline& pipeline(const RenderPipeline& handle) const;
 };
@@ -58,7 +72,7 @@ struct Device {
     ~Device();
     std::shared_ptr<Allocation> allocate(uint64_t count, std::span<std::byte> pages = {},
                                          std::shared_ptr<const void> owner = {},
-                                         bool read_only = false, uint64_t tag = 0);
+                                         bool read_only = false, uint64_t tag = 0, bool single_ib = false);
     uint32_t manifest_capacity() const;
     uint64_t execute(const std::shared_ptr<Commands>& commands);
     uint64_t surface_generation(const Allocation& allocation);

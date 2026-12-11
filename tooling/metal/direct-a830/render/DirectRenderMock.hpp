@@ -22,6 +22,7 @@ public:
     IOReturn map_cpu(unsigned token, bool coherent, uintptr_t& address, size_t& bytes) override;
     IOReturn unmap_cpu(unsigned token, uintptr_t address) override;
     SubmissionStats stats() const;
+    void overflow_next_binning_pass();
 
 private:
     struct State;

@@ -151,6 +151,9 @@ public:
     StageResources& vertex() { return state_.vertex; }
     StageResources& fragment() { return state_.fragment; }
     DynamicState& state() { return state_.state; }
+    // Indirect arguments use the full 16- or 20-byte Metal records.
+    // The caller supplies fetch bounds (count, instance count, max index)
+    // for GPU-generated arguments.
     void draw(vfd::Draw command, BufferView indices = {}, BufferView indirect = {},
               bool primitive_restart = true, bool provoking_vertex_last = true);
     const RenderPass& pass() const { return pass_; }
@@ -163,7 +166,7 @@ private:
 };
 
 struct PipelineCacheStats {
-    uint64_t hits = 0, compilations = 0;
+    uint64_t hits = 0, compilations = 0, translations = 0;
 };
 
 struct CommandInfo {
@@ -212,10 +215,13 @@ public:
     PipelineCacheStats cache_stats() const;
     RenderCommands encode(const RenderEncoder& encoder);
     // Synchronously retires all chunks. The queue owner may call this from its
-    // command-buffer worker. Returns the final ABI fence, or zero for a no-op.
+    // command-buffer worker. A swap callback runs in queue order and must
+    // not reenter submit on this engine. Returns the final ABI fence or zero
+    // for a no-op.
     uint64_t submit(const RenderCommands& commands, const PresentRequest* display = nullptr);
 
 private:
+    RenderCommands encode_pass(const RenderEncoder& encoder, bool allow_binning);
     std::shared_ptr<detail::Device> device_;
 };
 
