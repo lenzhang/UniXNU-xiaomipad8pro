@@ -61,7 +61,6 @@ struct Bandwidth {
   uint16_t width = 0;
   uintptr_t drv = 0;
   bool pending = false;
-  bool transportFailed = false;
 
   bool discover()
   {
@@ -87,7 +86,6 @@ struct Bandwidth {
     const auto bus = io();
     Sm8750RpmhResult result{};
     const int rc = Sm8750RpmhReadActive(&bus, addr, &value, &result);
-    transportFailed |= rc == Sm8750RpmhTimeout || rc == Sm8750RpmhIoError;
     return !rc && value != UINT32_MAX;
   }
 
@@ -97,7 +95,6 @@ struct Bandwidth {
     const Sm8750RpmhCmd cmd{addr, value | (1u << 30)};
     Sm8750RpmhResult result{};
     const int rc = Sm8750RpmhWriteActive(&bus, &cmd, 1, 1, &result);
-    transportFailed |= rc == Sm8750RpmhTimeout || rc == Sm8750RpmhIoError;
     uint32_t actual;
     return !rc && read(actual) && !((actual ^ value) & 0x3fffffffu);
   }
@@ -111,7 +108,7 @@ struct Bandwidth {
 
   bool raise(const Vote &vote)
   {
-    if (transportFailed || !discover() || !read(saved)) return false;
+    if (!discover() || !read(saved)) return false;
     peak = modes::mm0Field(uint32_t(vote.aggregatePeakBps / 1000), unit, width, 1);
     added = modes::mm0Field(uint32_t(vote.addedAverageBps / 1000), unit, width, 2);
     floor = modes::mm0Field(modes::scanoutAvgKBps(kModes[1]), unit, width, 2);
@@ -123,7 +120,7 @@ struct Bandwidth {
 
   bool panelVote(uint32_t address, uint32_t value)
   {
-    if (transportFailed || address != addr) return false;
+    if (address != addr) return false;
     const uint32_t combined = combinedVote(value);
     if (!combined) return false;
     attempted = combined;
@@ -137,7 +134,7 @@ struct Bandwidth {
   {
     if (!pending) return true;
     uint32_t actual;
-    if (transportFailed || !read(actual)) return false;
+    if (!read(actual)) return false;
     if ((actual ^ saved) & 0x3fffffffu) {
       if ((((actual ^ target) & 0x3fffffffu) && ((actual ^ attempted) & 0x3fffffffu)) || !set(saved & 0x3fffffffu)) return false;
     }

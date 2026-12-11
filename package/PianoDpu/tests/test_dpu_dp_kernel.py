@@ -13,6 +13,7 @@ driver = tests.parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--source', type=Path, default=driver / 'DpuDpKernel.cpp')
 parser.add_argument('--sanitize', action='store_true')
+parser.add_argument('--case', choices=('release', 'bandwidth'))
 args = parser.parse_args()
 
 with tempfile.TemporaryDirectory(prefix='dpu-dp-kernel-') as temporary:
@@ -31,11 +32,16 @@ with tempfile.TemporaryDirectory(prefix='dpu-dp-kernel-') as temporary:
     subprocess.run([*shlex.split(os.environ.get('CXX', 'c++')), *flags, '-I', str(driver), '-I', str(build),
                     str(tests / 'dpu_dp_kernel_fixture.cpp'), str(driver / 'DpuDpScanout.cpp'),
                     '-o', str(binary)], check=True)
-    failures = 0
-    for phase in ('after-yield', 'online'):
-        for fault in ('gate', 'step', 'rpmh-read', 'third-vote'):
-            result = subprocess.run([str(binary), phase, fault])
-            failures += result.returncode != 0
-    if failures:
-        raise SystemExit(f'PianoDpu provider release: {failures}/8 scenarios failed')
-    print('PianoDpu provider release: 8 scenarios, 0 failures')
+    groups = {
+        'release': [(phase, fault) for phase in ('after-yield', 'online')
+                    for fault in ('gate', 'step', 'rpmh-read', 'third-vote')],
+        'bandwidth': [('bandwidth', operation) for operation in ('raise', 'panel-vote', 'restore')],
+    }
+    failed = False
+    for name, cases in groups.items():
+        if args.case and args.case != name:
+            continue
+        failures = sum(subprocess.run([str(binary), *case]).returncode != 0 for case in cases)
+        print(f'PianoDpu {name}: {len(cases)} scenarios, {failures} failures')
+        failed |= bool(failures)
+    raise SystemExit(failed)

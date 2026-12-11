@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <map>
+#include <span>
 #include <string_view>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
@@ -86,6 +88,38 @@ constexpr Connection uhd{{0x4c2d, 0x1234, 527, 296, 12345},
                          {pianodp::kDpHbr2Khz, 4}};
 
 enum class Fault { none, gate, step, rpmhRead, thirdValue };
+
+struct RpmhOp {
+  bool write;
+  uint32_t value;
+  int rc;
+};
+struct RpmhScript {
+  std::span<const RpmhOp> remaining;
+
+  RpmhOp next(bool write)
+  {
+    CHECK(!remaining.empty() && remaining.front().write == write);
+    const auto op = remaining.front();
+    remaining = remaining.subspan(1);
+    return op;
+  }
+};
+RpmhScript *rpmhScript;
+
+RpmhOp readVote(uint32_t value, int rc = Sm8750RpmhOk) { return {false, value, rc}; }
+RpmhOp writeVote(uint32_t value, int rc = Sm8750RpmhOk) { return {true, value | (1u << 30), rc}; }
+
+template <typename Operation>
+void transact(std::initializer_list<RpmhOp> operations, Operation operation, bool expected)
+{
+  RpmhScript script{std::span(operations.begin(), operations.size())};
+  rpmhScript = &script;
+  CHECK(operation() == expected);
+  CHECK(script.remaining.empty());
+  rpmhScript = nullptr;
+}
+
 struct Hardware {
   std::map<uintptr_t, uint32_t> regs{
     {kMdp + kCtlBase + kCtlIntfActive, 6}, {kMdp + kCtlBase + kCtlIntfMaster, 2},
@@ -227,6 +261,11 @@ uint32_t Sm8750BcmCommand(int commit, int valid, uint32_t x, uint32_t y)
 int Sm8750RpmhReadActive(const Sm8750RpmhIo *, uint32_t addr, uint32_t *value, Sm8750RpmhResult *)
 {
   CHECK(flipLock.held && addr == mm0);
+  if (rpmhScript) {
+    const auto op = rpmhScript->next(false);
+    if (!op.rc) *value = op.value;
+    return op.rc;
+  }
   ++hw.reads;
   if (hw.enteredRelease && hw.fault == Fault::rpmhRead) return Sm8750RpmhBusy;
   *value = hw.actualVote;
@@ -235,12 +274,92 @@ int Sm8750RpmhReadActive(const Sm8750RpmhIo *, uint32_t addr, uint32_t *value, S
 int Sm8750RpmhWriteActive(const Sm8750RpmhIo *, const Sm8750RpmhCmd *cmd, unsigned count, uint32_t wait, Sm8750RpmhResult *)
 {
   CHECK(flipLock.held && count == 1 && wait == 1 && cmd->addr == mm0 && (cmd->data & (1u << 30)));
+  if (rpmhScript) {
+    const auto op = rpmhScript->next(true);
+    CHECK(cmd->data == op.value);
+    return op.rc;
+  }
   ++hw.writes;
   hw.actualVote = cmd->data;
   return Sm8750RpmhOk;
 }
 
 namespace {
+constexpr Vote dpVote{.addedAverageBps = 1200000000, .aggregatePeakBps = 2000000000};
+constexpr uint32_t panelFloor = modes::mm0Field(modes::scanoutAvgKBps(kModes[1]), 1000000, 16, 2);
+constexpr uint32_t bcm(uint32_t average, uint32_t peak) { return (1u << 29) | (average << 14) | peak; }
+static_assert(panelFloor > 400);
+constexpr uint32_t combined(uint32_t average, uint32_t peak) { return (1u << 30) | bcm(average, peak); }
+constexpr uint32_t raised = combined(panelFloor + 300, 1000);
+
+void checkBandwidth(std::string_view operation)
+{
+  Bandwidth vote{.addr = mm0, .unit = 1000000, .width = 16, .drv = 1};
+  const auto raise = [&] { return vote.raise(dpVote); };
+  const auto restore = [&] { return vote.restore(); };
+  IOLockLock(&flipLock);
+  for (int rc : {Sm8750RpmhTimeout, Sm8750RpmhIoError, Sm8750RpmhTimeout, Sm8750RpmhIoError}) {
+    if (operation == "raise") {
+      transact({readVote(0, rc)}, raise, false);
+      CHECK(!vote.pending);
+      transact({readVote(savedVote), writeVote(raised), readVote(raised)}, raise, true);
+      transact({readVote(raised), writeVote(savedVote), readVote(savedVote)}, restore, true);
+      transact({readVote(UINT32_MAX)}, raise, false);
+      CHECK(!vote.pending);
+      transact({readVote(savedVote), writeVote(raised), readVote(thirdVote)}, raise, false);
+      CHECK(vote.pending && vote.saved == savedVote && vote.target == raised);
+      transact({readVote(savedVote)}, restore, true);
+      transact({readVote(savedVote), writeVote(raised, rc)}, raise, false);
+      CHECK(vote.pending && vote.saved == savedVote && vote.attempted == raised);
+      transact({readVote(raised), writeVote(savedVote), readVote(savedVote)}, restore, true);
+    }
+    transact({readVote(savedVote), writeVote(raised), readVote(raised)}, raise, true);
+    CHECK(vote.pending && vote.saved == savedVote && vote.added == 300 && vote.peak == 1000);
+
+    if (operation == "panel-vote") {
+      constexpr uint32_t lowPanel = bcm(10, 1200), lowCombined = combined(panelFloor + 300, 1200);
+      constexpr uint32_t highPanel = bcm(panelFloor + 200, 1100), highCombined = combined(panelFloor + 500, 1100);
+      const auto panel = [&](uint32_t value) { return vote.panelVote(mm0, value); };
+      CHECK(!vote.panelVote(mm0 + 4, lowPanel));
+      transact({writeVote(lowCombined, rc)}, [&] { return panel(lowPanel); }, false);
+      CHECK(vote.pending && vote.target == raised && vote.saved == savedVote && vote.attempted == lowCombined);
+      transact({writeVote(lowCombined), readVote(lowCombined)}, [&] { return panel(lowPanel); }, true);
+      CHECK(vote.saved == lowPanel && vote.target == lowCombined && clkread::bcmX(lowCombined) == vote.floor + vote.added);
+      transact({writeVote(highCombined), readVote(0, rc)}, [&] { return panel(highPanel); }, false);
+      CHECK(vote.pending && vote.target == lowCombined && vote.saved == lowPanel && vote.attempted == highCombined);
+      transact({writeVote(highCombined), readVote(highCombined)}, [&] { return panel(highPanel); }, true);
+      CHECK(vote.saved == highPanel && vote.target == highCombined && vote.attempted == highCombined);
+      transact({readVote(highCombined), writeVote(highPanel), readVote(highPanel)}, restore, true);
+    } else if (operation == "restore") {
+      transact({readVote(0, rc)}, restore, false);
+      CHECK(vote.pending);
+      transact({readVote(savedVote)}, restore, true);  // Already saved: zero writes.
+      CHECK(!vote.pending);
+      transact({readVote(savedVote), writeVote(raised), readVote(raised)}, raise, true);
+      transact({readVote(UINT32_MAX)}, restore, false);
+      CHECK(vote.pending);
+      transact({readVote(thirdVote)}, restore, false);  // Unknown vote: zero writes.
+      CHECK(vote.pending && vote.saved == savedVote && vote.target == raised);
+      transact({readVote(raised), writeVote(savedVote, rc)}, restore, false);
+      CHECK(vote.pending);
+      transact({readVote(raised), writeVote(savedVote), readVote(0, rc)}, restore, false);
+      CHECK(vote.pending);
+      transact({readVote(raised), writeVote(savedVote), readVote(thirdVote)}, restore, false);
+      CHECK(vote.pending);
+
+      constexpr uint32_t otherPanel = bcm(20, 1300), attempted = combined(panelFloor + 300, 1300);
+      transact({writeVote(attempted, rc)}, [&] { return vote.panelVote(mm0, otherPanel); }, false);
+      CHECK(vote.pending && vote.attempted == attempted && vote.target == raised && vote.saved == savedVote);
+      const bool useAttempted = rc == Sm8750RpmhTimeout;
+      transact({readVote(useAttempted ? attempted : raised), writeVote(savedVote), readVote(savedVote)}, restore, true);
+    } else {
+      transact({readVote(raised), writeVote(savedVote), readVote(savedVote)}, restore, true);
+    }
+    CHECK(!vote.pending);
+  }
+  IOLockUnlock(&flipLock);
+}
+
 const Source source{
   &hw,
   [](void *, uint64_t generation) { return generation == 1 && hw.current; },
@@ -321,6 +440,12 @@ int main(int argc, char **argv)
 {
   CHECK(argc == 3);
   const std::string_view phase = argv[1], scenario = argv[2];
+  if (phase == "bandwidth") {
+    CHECK(scenario == "raise" || scenario == "panel-vote" || scenario == "restore");
+    std::fprintf(stderr, "PianoDpu Bandwidth: %s\n", argv[2]);
+    checkBandwidth(scenario);
+    return 0;
+  }
   CHECK(phase == "after-yield" || phase == "online");
   Fault fault = Fault::none;
   if (scenario == "gate") fault = Fault::gate;
