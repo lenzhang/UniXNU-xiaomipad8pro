@@ -101,7 +101,7 @@ if glslang.found()
 
   foreach scenario : ['depth-four', 'backpressure', 'cache', 'concurrent-cache',
                       'allocator-rollback', 'loss', 'ranges', 'pm4', 'frontend-bridge',
-                      'shared-host-import']
+                      'shared-host-import', 'indirect']
     test(scenario, piano_tests, args : [scenario, piano_fixtures[0]], suite : 'piano-direct-a830')
   endforeach
   test('air-physical-pm4', piano_tests, args : ['air-pm4', piano_metal_fixtures[1]],

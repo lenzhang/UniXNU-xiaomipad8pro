@@ -187,9 +187,12 @@ bool valid_layout(const Dispatch& d)
         return false;
 
     for (unsigned axis = 0; axis < 3; ++axis)
-        if (!v.local[axis] || v.local[axis] > 1024 || !d.groups[axis] ||
-            uint64_t(v.local[axis]) * d.groups[axis] > std::numeric_limits<uint32_t>::max())
+        if (!v.local[axis] || v.local[axis] > 1024 || (!d.indirect.address &&
+            (!d.groups[axis] ||
+             uint64_t(v.local[axis]) * d.groups[axis] > std::numeric_limits<uint32_t>::max())))
             return false;
+    if (d.indirect.address && !d.indirect.contains(d.indirect.address, sizeof(Size), 4))
+        return false;
 
     const unsigned argument_dwords = v.uses_root_table ? 2 : 4 * std::bit_width(v.bindings);
     if (v.argument_dwords != argument_dwords ||
@@ -207,7 +210,7 @@ bool valid_layout(const Dispatch& d)
     for (unsigned i = 0; i < d.arguments.size(); ++i) {
         const auto range = d.arguments[i];
         if ((v.bindings & (1u << i)) &&
-            (range.bytes % 4 || range.bytes > UINT32_MAX ||
+            (range.bytes > UINT32_MAX ||
              !range.contains(range.address, range.bytes, 4)))
             return false;
     }
@@ -226,6 +229,22 @@ auto ubo_payload(uint32_t slot, uint64_t address, uint32_t bytes)
     const uint32_t size_vec4 = (bytes + 15) / 16;
     return std::array{load_state(ST6_UBO, slot, 1), 0u, 0u,
                       low(address), high(address) | A6XX_UBO_1_SIZE(size_vec4)};
+}
+
+auto indirect_driver_copy(const Dispatch& d, unsigned axis)
+{
+    const uint64_t dst = d.parameters.address + axis * sizeof(uint32_t);
+    const uint64_t src = d.indirect.address + axis * sizeof(uint32_t);
+    return std::array{0u, low(dst), high(dst), low(src), high(src)};
+}
+
+auto indirect_dispatch(const Dispatch& d)
+{
+    const auto& l = d.shader.local;
+    return std::array{0u, low(d.indirect.address), high(d.indirect.address),
+                      A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEX(l[0] - 1u) |
+                      A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEY(l[1] - 1u) |
+                      A5XX_CP_EXEC_CS_INDIRECT_3_LOCALSIZEZ(l[2] - 1u)};
 }
 
 } // namespace
@@ -383,9 +402,17 @@ std::vector<uint32_t> build_dispatch(const Dispatch& d)
     if (v.constant_ubo >= 0)
         out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.constant_ubo, d.code.address +
                                                  v.constant_data_offset, v.constant_data_bytes));
-    if (v.driver_ubo >= 0)
+    if (v.driver_ubo >= 0) {
+        if (d.indirect.address) {
+            for (unsigned axis = 0; axis < 3; ++axis)
+                out.pkt7(CP_MEM_TO_MEM, indirect_driver_copy(d, axis));
+            out.pkt7(CP_WAIT_MEM_WRITES, {});
+            out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)});
+            out.pkt7(CP_WAIT_FOR_IDLE, {});
+        }
         out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.driver_ubo, d.parameters.address,
                                                  v.driver_dwords * 4));
+    }
     if (v.argument_dwords)
         out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_ARGUMENT_UBO,
                                                  d.argument_table.address, v.argument_dwords * 4));
@@ -399,8 +426,11 @@ std::vector<uint32_t> build_dispatch(const Dispatch& d)
     out.pkt7(CP_SET_MARKER, {marker});
     for (auto reg : dispatch_dimensions(d))
         out.reg(reg);
-    out.pkt7(CP_EXEC_CS, {0, CP_EXEC_CS_1_NGROUPS_X(d.groups[0]),
-                         CP_EXEC_CS_2_NGROUPS_Y(d.groups[1]), CP_EXEC_CS_3_NGROUPS_Z(d.groups[2])});
+    if (d.indirect.address)
+        out.pkt7(CP_EXEC_CS_INDIRECT, indirect_dispatch(d));
+    else
+        out.pkt7(CP_EXEC_CS, {0, CP_EXEC_CS_1_NGROUPS_X(d.groups[0]),
+                             CP_EXEC_CS_2_NGROUPS_Y(d.groups[1]), CP_EXEC_CS_3_NGROUPS_Z(d.groups[2])});
 
     if (long_shader)
         out.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)});
@@ -427,10 +457,20 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
             return false;
 
     const auto& v = d.shader;
-    if ((v.constant_ubo >= 0 &&
-         !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.constant_ubo, d.code.address +
-                                                 v.constant_data_offset, v.constant_data_bytes))) ||
-        (v.driver_ubo >= 0 &&
+    if (v.constant_ubo >= 0 &&
+        !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.constant_ubo, d.code.address +
+                                                 v.constant_data_offset, v.constant_data_bytes)))
+        return false;
+    if (v.driver_ubo >= 0 && d.indirect.address) {
+        for (unsigned axis = 0; axis < 3; ++axis)
+            if (!in.pkt7(CP_MEM_TO_MEM, indirect_driver_copy(d, axis)))
+                return false;
+        if (!in.pkt7(CP_WAIT_MEM_WRITES, {}) ||
+            !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)}) ||
+            !in.pkt7(CP_WAIT_FOR_IDLE, {}))
+            return false;
+    }
+    if ((v.driver_ubo >= 0 &&
          !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.driver_ubo, d.parameters.address,
                                                   v.driver_dwords * 4))) ||
         (v.argument_dwords &&
@@ -449,7 +489,9 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
         if (!in.reg(reg))
             return false;
 
-    if (!in.pkt7(CP_EXEC_CS, {0, d.groups[0], d.groups[1], d.groups[2]}) ||
+    const bool execute = d.indirect.address ? in.pkt7(CP_EXEC_CS_INDIRECT, indirect_dispatch(d))
+                                            : in.pkt7(CP_EXEC_CS, {0, d.groups[0], d.groups[1], d.groups[2]});
+    if (!execute ||
         (long_shader && !in.pkt7(CP_EVENT_WRITE7, {event_word(DEBUG_LABEL)})))
         return false;
 

@@ -138,14 +138,40 @@ void NBDirectComputeCommandEncoder::set_buffer(unsigned index, Buffer buffer, si
 
 void NBDirectComputeCommandEncoder::dispatch_threadgroups(Size groups, Size threads_per_threadgroup)
 {
+    record(groups, threads_per_threadgroup);
+}
+
+void NBDirectComputeCommandEncoder::set_bytes(unsigned index, const void* bytes, size_t length)
+{
+    check_open();
+    if (index >= bindings_.size() || (!bytes && length))
+        throw std::invalid_argument("invalid inline compute buffer binding");
+    if (!length) {
+        bindings_[index].reset();
+        return;
+    }
+    auto buffer = engine_->allocate(length);
+    std::memcpy(buffer.contents().data(), bytes, length);
+    set_buffer(index, std::move(buffer), 0, length);
+}
+
+void NBDirectComputeCommandEncoder::dispatch_indirect(Buffer indirect_buffer, size_t indirect_offset,
+                                                       Size threads_per_threadgroup)
+{
+    record({}, threads_per_threadgroup, std::move(indirect_buffer), indirect_offset);
+}
+
+void NBDirectComputeCommandEncoder::record(Size groups, Size threads_per_threadgroup,
+                                            std::optional<Buffer> indirect, size_t indirect_offset)
+{
     check_open();
     if (!pipeline_ || threads_per_threadgroup != pipeline_.threads_per_threadgroup())
         throw std::invalid_argument("threadgroup size must match the compiled compute pipeline");
 
-    if (!groups[0] || !groups[1] || !groups[2])
+    if (!indirect && (!groups[0] || !groups[1] || !groups[2]))
         return;
 
-    RecordedDispatch dispatch{pipeline_, {}, groups};
+    RecordedDispatch dispatch{pipeline_, {}, groups, std::move(indirect), indirect_offset};
     for (const auto& binding : bindings_)
         if (binding)
             dispatch.bindings.push_back(*binding);
@@ -157,8 +183,13 @@ Fence NBDirectComputeCommandEncoder::commit()
     check_open();
     committed_ = true;
     auto work = std::move(recorded_);
-    for (const auto& dispatch : work)
-        last_fence_ = engine_->dispatch(dispatch.pipeline, dispatch.bindings, dispatch.groups);
+    for (const auto& dispatch : work) {
+        if (dispatch.indirect)
+            last_fence_ = engine_->dispatch_indirect(dispatch.pipeline, dispatch.bindings,
+                                                     *dispatch.indirect, dispatch.indirect_offset);
+        else
+            last_fence_ = engine_->dispatch(dispatch.pipeline, dispatch.bindings, dispatch.groups);
+    }
     return last_fence_;
 }
 

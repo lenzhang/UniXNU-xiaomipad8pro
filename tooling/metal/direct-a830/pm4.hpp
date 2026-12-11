@@ -36,6 +36,7 @@ struct Dispatch {
     std::array<GpuRange, PIANO_DIRECT_BINDINGS> arguments;
     uint32_t tag;
     GpuRange root_table{};
+    GpuRange indirect{};
 };
 
 using ArgumentTable = std::array<uint32_t, 4 * PIANO_DIRECT_BINDINGS>;

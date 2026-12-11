@@ -141,6 +141,8 @@ public:
     Pipeline compile_air(std::span<const std::byte> air, std::string_view entry, Size threads,
                          std::vector<uint32_t>* translated_spirv = nullptr);
     Fence dispatch(const Pipeline& pipeline, std::span<const Binding> bindings, Size groups);
+    Fence dispatch_indirect(const Pipeline& pipeline, std::span<const Binding> bindings,
+                            const Buffer& indirect_buffer, size_t indirect_offset);
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
 
     uint32_t chip_id() const;

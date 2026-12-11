@@ -45,7 +45,9 @@ public:
 
     void set_pipeline(Pipeline pipeline);
     void set_buffer(unsigned index, Buffer buffer, size_t offset, size_t length);
+    void set_bytes(unsigned index, const void* bytes, size_t length);
     void dispatch_threadgroups(Size groups, Size threads_per_threadgroup);
+    void dispatch_indirect(Buffer indirect_buffer, size_t indirect_offset, Size threads_per_threadgroup);
 
     // Called by NBCommandBuffer commit. last_fence() also covers the accepted
     // prefix if a later dispatch fails during commit.
@@ -60,9 +62,13 @@ private:
         Pipeline pipeline;
         std::vector<Binding> bindings;
         Size groups;
+        std::optional<Buffer> indirect;
+        size_t indirect_offset = 0;
     };
 
     void check_open() const;
+    void record(Size groups, Size threads_per_threadgroup, std::optional<Buffer> indirect = {},
+                size_t indirect_offset = 0);
     std::shared_ptr<Engine> engine_;
     Pipeline pipeline_;
     std::array<std::optional<Binding>, buffer_slots> bindings_{};
