@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "../tiler/DirectGmemTiler.hpp"
+
+namespace piano::a830::sysmem {
+
+inline constexpr uint32_t max_pm4_ib_words = 0xfffff;
+inline constexpr uint32_t native_gmem_capacity = 12u << 20;
+
+struct FlagSurface {
+    tiler::GpuRange range; // Starts at the view's first UBWC flag layer.
+    uint32_t row_pitch = 0; // Bytes.
+    uint64_t layer_stride = 0; // Bytes. Zero derives the stride for a single layer.
+};
+
+struct Resources {
+    tiler::GpuRange draw_ib;
+    uint32_t gmem_capacity = native_gmem_capacity; // NativeAdrenoAbiDeviceInfo::gmem_bytes.
+    std::array<std::optional<FlagSurface>, 8> color_flags;
+    std::optional<FlagSurface> depth_flags;
+    uint32_t max_ib_words = max_pm4_ib_words; // Optional IB1 budget, in dwords.
+};
+
+enum class BuildError : uint8_t {
+    None,
+    InvalidPass,
+    InvalidSurface,
+    InvalidIb,
+    InsufficientGmem,
+    Aliasing,
+    UnsupportedResolve,
+    UnsupportedEmptyDraw,
+    CommandTooLarge,
+};
+
+struct CommandStream {
+    BuildError error = BuildError::None;
+    std::vector<uint32_t> words;
+};
+
+// Emits the BR-only IB1 body for an initialized A830 graphics context. Route
+// tiler::plan(pass)->use_sysmem here. The caller owns ring framing, mappings,
+// residency, CPU synchronization, and draw IB contents. The draw IB supplies
+// pipeline/draw state and preserves pass registers, the window, and CP state.
+// It must keep LRZ disabled and synchronize shader feedback/barriers as needed.
+//
+// Attachment ranges start at the first layer of each view. Every attachment
+// has backing in SYSMEM. Load and Store use it in place. DontCare makes the
+// contents unspecified. Clear words use tiler::Attachment's native encoding.
+// On UnsupportedResolve, replan for GMEM if possible, or resolve separately.
+// Empty render areas with an empty draw IB succeed without emitting words.
+// An opaque draw IB can have non-raster side effects in such an area.
+CommandStream build(const tiler::Pass& pass, const Resources& resources);
+
+} // namespace piano::a830::sysmem
