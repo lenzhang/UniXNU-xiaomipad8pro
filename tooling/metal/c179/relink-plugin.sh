@@ -186,6 +186,13 @@ fi
 cmp -s "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm" || cp "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm"
 rm -f "$O/plugin/frontend.mm.new"
 echo "frontend: $U/NativeBridgeMetalFrontend.mm + piano patch + ${#FRONTEND_PATCHES[@]} patch(es)"
+if [ "$INSTALLED" = 1 ] && [ "$SANITIZE" != none ]; then
+  # UBSan prints the lambda's type with the header's lookup path.
+  # Resolve this header beside the staged frontend, where compile_file uses relative paths.
+  cp "$P/frontend/NAMRuntimeOptions.h" "$O/plugin/NAMRuntimeOptions.h"
+else
+  rm -f "$O/plugin/NAMRuntimeOptions.h"
+fi
 compile_file "$O/plugin/frontend.mm" "$O/plugin/frontend.o"
 EXTRA_OBJECTS+=("$O/plugin/frontend.o")
 if [ "$INSTALLED" = 1 ]; then
