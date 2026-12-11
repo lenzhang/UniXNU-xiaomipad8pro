@@ -78,6 +78,12 @@ NBDirectComputeEngine::NBDirectComputeEngine(std::shared_ptr<Engine> engine)
 
 bool NBDirectComputeEngine::supports_raytracing() const { return engine_->supports_raytracing(); }
 
+rt::Scene NBDirectComputeEngine::build_scene(std::span<const rt::Geometry> geometry,
+                                            std::span<const rt::Instance> instances)
+{
+    return rt::build_scene(*engine_, geometry, instances);
+}
+
 Buffer NBDirectComputeEngine::new_buffer(size_t length) { return engine_->allocate(length); }
 
 Buffer NBDirectComputeEngine::import_host_buffer(void* bytes, size_t length, bool read_only)
@@ -165,6 +171,18 @@ void NBDirectComputeCommandEncoder::set_bytes(unsigned index, const void* bytes,
     auto buffer = engine_->allocate(length);
     std::memcpy(buffer.contents().data(), bytes, length);
     set_buffer(index, std::move(buffer), 0, length);
+}
+
+void NBDirectComputeCommandEncoder::set_acceleration_structure(
+    unsigned index, std::shared_ptr<const rt::AccelerationStructure> structure)
+{
+    check_open();
+    if (index >= bindings_.size())
+        throw std::invalid_argument("direct compute buffer slot is out of range");
+    if (structure)
+        bindings_[index] = structure->bind(index);
+    else
+        bindings_[index].reset();
 }
 
 void NBDirectComputeCommandEncoder::set_threadgroup_memory_length(unsigned index, size_t length)

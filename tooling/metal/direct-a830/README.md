@@ -135,8 +135,9 @@ owner should release that partition after closing the failed connection.
 | Device initialization | Use `create_if_enabled()` for a standalone device, or pass the legacy connection and its reserved `IovaWindow`. |
 | Buffer creation | Wrap `new_buffer(length)` or `import_host_buffer(bytes, length)` and use `contents()` for CPU access. |
 | Texture creation | Wrap `new_texture_2d` or `import_texture_2d` and use `row_bytes()` for CPU copies. |
+| Acceleration structures | Check `supports_raytracing()` and call `build_scene` to build resident BLAS and TLAS objects. |
 | Compute pipeline | Call `new_pipeline(air, entry, threads)` for AIR or pass validated logical SPIR-V. Publish the resulting workgroup size and execution width. |
-| Compute encoder | Bind buffers, inline bytes, threadgroup lengths, textures and samplers, then record threadgroups, threads or an indirect dispatch. |
+| Compute encoder | Bind buffers, inline bytes, acceleration structures, threadgroup lengths, textures and samplers, then record threadgroups, threads or an indirect dispatch. |
 | Commit and completion | Use `commit()` and `wait()`. After a failed submission, `last_fence()` covers accepted work. |
 
 ## Direct A830 ray tracing
@@ -149,13 +150,22 @@ loads that header's root-node IOVA for Wave64 `OPC_RAY_INTERSECTION`.
 
 `rt::build_scene` builds triangle and AABB BLASes and a single-level TLAS with a
 CPU reference encoder. It uses the pinned Mesa hardware record definitions.
-`AccelerationStructure::bind(slot)` supplies a typed dispatch binding. Scene
+`AccelerationStructure::bind(slot)` supplies an `Engine` dispatch binding.
+`NBDirectComputeCommandEncoder::set_acceleration_structure` records the typed
+binding in the same slot table as `set_buffer` and `set_bytes`. Scene
 geometry, instance records, and parent links share one BO, which the engine
 retains with the dispatch through its fence. AABB leaves are encoded and checked
 on the host. The shipped intersector kernels exercise triangle hits.
 
-The release build signs the RT runner and stages it with its dylib and
-`intersector.metallib` under `out/direct-a830/stage-arm64e/`. The arm64 build
+`trace_to_texture` in `intersector.metallib` uses `set_bytes` camera uniforms,
+a triangle TLAS, and an RGBA32Float output texture in one `dispatch_threads`
+call. The 19 × 11 grid exercises the two edge regions and corner region.
+The mock checks the camera snapshot, resident TLAS, image descriptor and PM4
+for every region. The Apple reference executes the same kernel and checks
+each pixel against analytical ray-triangle results.
+
+The release build signs the dylib and all three runners and stages them with
+the metallib fixtures under `out/direct-a830/stage-arm64e/`. The arm64 build
 stages the corresponding files in its `arm64/` subdirectory.
 
 ```sh

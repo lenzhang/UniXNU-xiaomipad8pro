@@ -2,6 +2,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "rt/texture_fixture.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -31,13 +33,94 @@ id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> librar
     return state;
 }
 
-void complete(id<MTLCommandBuffer> command, id<MTLComputeCommandEncoder> encoder)
+void complete(id<MTLCommandBuffer> command, id<MTLCommandEncoder> encoder)
 {
     [encoder endEncoding];
     [command commit];
     [command waitUntilCompleted];
     if (command.status != MTLCommandBufferStatusCompleted)
         throw std::runtime_error(command.error.localizedDescription.UTF8String ?: "Metal reference dispatch failed");
+}
+
+id<MTLAccelerationStructure> build_reference_structure(id<MTLDevice> device,
+    id<MTLCommandQueue> queue, MTLAccelerationStructureDescriptor* descriptor)
+{
+    const auto sizes = [device accelerationStructureSizesWithDescriptor:descriptor];
+    const auto structure = [device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+    const auto scratch = [device newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 256)
+                                             options:MTLResourceStorageModePrivate];
+    const auto command = [queue commandBuffer];
+    const auto encoder = [command accelerationStructureCommandEncoder];
+    require(structure && scratch && encoder, "Metal acceleration-structure build resources unavailable");
+    [encoder buildAccelerationStructure:structure descriptor:descriptor scratchBuffer:scratch scratchBufferOffset:0];
+    complete(command, encoder);
+    return structure;
+}
+
+void rt_texture_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue)
+{
+    using namespace piano::a830::rt::texture_fixture;
+    require(device.supportsRaytracing, "Apple device does not support compute ray tracing");
+    constexpr std::array<float, 9> triangle{0, 0, 0, 1, 0, 0, 0, 1, 0};
+    const auto geometry = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+    geometry.vertexBuffer = [device newBufferWithBytes:triangle.data() length:sizeof(triangle)
+                                               options:MTLResourceStorageModeShared];
+    require(geometry.vertexBuffer != nil, "Metal reference vertex buffer unavailable");
+    geometry.vertexStride = 3 * sizeof(float);
+    geometry.triangleCount = 1;
+    geometry.opaque = YES;
+    const auto bottom = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    bottom.geometryDescriptors = @[geometry];
+    const auto blas = build_reference_structure(device, queue, bottom);
+
+    MTLAccelerationStructureInstanceDescriptor instance{};
+    instance.transformationMatrix = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {instance_x, 0, 0}};
+    instance.mask = 0xff;
+    const auto top = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    top.instancedAccelerationStructures = @[blas];
+    top.instanceDescriptorBuffer = [device newBufferWithBytes:&instance length:sizeof(instance)
+                                                       options:MTLResourceStorageModeShared];
+    require(top.instanceDescriptorBuffer != nil, "Metal reference instance buffer unavailable");
+    top.instanceCount = 1;
+    const auto tlas = build_reference_structure(device, queue, top);
+
+    const auto descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                               width:grid[0] height:grid[1] mipmapped:NO];
+    descriptor.storageMode = MTLStorageModeShared;
+    descriptor.usage = MTLTextureUsageShaderWrite;
+    const auto texture = [device newTextureWithDescriptor:descriptor];
+    require(texture != nil, "Metal reference RGBA32Float texture unavailable");
+    const auto command = [queue commandBuffer];
+    const auto encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline(device, library, @"trace_to_texture")];
+    [encoder useResource:blas usage:MTLResourceUsageRead];
+    [encoder setAccelerationStructure:tlas atBufferIndex:7];
+    [encoder setBytes:camera.data() length:sizeof(camera) atIndex:4];
+    [encoder setTexture:texture atIndex:7];
+    [encoder dispatchThreads:MTLSizeMake(grid[0], grid[1], grid[2])
+            threadsPerThreadgroup:MTLSizeMake(local[0], local[1], local[2])];
+    complete(command, encoder);
+
+    using Pixel = std::array<float, 4>;
+    std::array<Pixel, grid[0] * grid[1]> pixels;
+    [texture getBytes:pixels.data() bytesPerRow:grid[0] * sizeof(Pixel)
+           fromRegion:MTLRegionMake2D(0, 0, grid[0], grid[1]) mipmapLevel:0];
+    unsigned hits = 0;
+    for (unsigned y = 0; y < grid[1]; ++y) {
+        for (unsigned x = 0; x < grid[0]; ++x) {
+            const float u = camera[0] + (x + 0.5f) * camera[3] - instance_x;
+            const float v = camera[1] + (y + 0.5f) * camera[3];
+            const bool hit = u >= 0 && v >= 0 && u + v <= 1;
+            hits += hit;
+            const Pixel expected = hit ? Pixel{u, v, 0.25f * camera[2], 1.0f}
+                                       : Pixel{0.125f, 0.25f, 0.5f, 1.0f};
+            for (unsigned channel = 0; channel < expected.size(); ++channel)
+                require(std::abs(pixels[y * grid[0] + x][channel] - expected[channel]) <= 0.00001f,
+                        "Metal ray-traced pixel differs from the CPU reference");
+        }
+    }
+    require(hits && hits < pixels.size(), "Metal ray-tracing fixture needs both hits and misses");
+    std::cout << pixels.size() << " RGBA pixels matched (" << hits << " triangle hits)\n";
 }
 
 void compute_reference(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue)
@@ -223,6 +306,8 @@ int main(int argc, char** argv)
                 grid_reference(device, library, queue);
             else if (test == "textures")
                 texture_reference(device, library, queue);
+            else if (test == "rt-to-texture")
+                rt_texture_reference(device, library, queue);
             else
                 return 2;
         } catch (const std::exception& error) {

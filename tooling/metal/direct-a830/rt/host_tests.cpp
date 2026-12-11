@@ -4,6 +4,7 @@
 #include "PianoGpuInputs.h"
 #include "compiler.h"
 #include "pm4.hpp"
+#include "texture_fixture.hpp"
 #include "transport.hpp"
 
 #include "compiler/spirv/spirv.h"
@@ -215,7 +216,7 @@ void compiler_test(const char* file)
 {
     const auto input = load(file);
     const Size local{64, 1, 1};
-    for (const char* entry : {"trace_primitive", "trace_instanced", "trace_paths"}) {
+    for (const char* entry : {"trace_primitive", "trace_instanced", "trace_paths", "trace_to_texture"}) {
         Compilation result;
         char error[2048]{};
         const int code = piano_direct_translate_air(reinterpret_cast<const uint8_t*>(input.data()),
@@ -229,6 +230,8 @@ void compiler_test(const char* file)
         const bool primitive = std::string_view(entry) == "trace_primitive";
         REQUIRE(shader.blas_slots == (primitive ? 1u << 7 : 0u));
         REQUIRE(shader.tlas_slots == (primitive ? 0u : 1u << 7));
+        if (std::string_view(entry) == "trace_to_texture")
+            REQUIRE(shader.bindless_images && shader.bindings == ((1u << 4) | (1u << 7)));
 
         char* assembly = nullptr;
         size_t bytes = 0;
@@ -298,6 +301,84 @@ void fuse_test(const char* file)
     REQUIRE(frontend && frontend->supports_raytracing());
 }
 
+void texture_test(const char* file)
+{
+    using namespace texture_fixture;
+    struct Trace {
+        uint64_t tlas = 0;
+        const std::byte* output = nullptr;
+        uint32_t row_bytes = 0;
+        std::array<bool, 4> tiles{};
+    } trace;
+    auto transport = detail::make_mock({.context = &trace,
+        .complete = +[](void* context, const detail::MockDispatch& dispatch) {
+            auto& trace = *static_cast<Trace*>(context);
+            REQUIRE(dispatch.acceleration_structures[7] == trace.tlas);
+            REQUIRE(std::ranges::equal(dispatch.arguments[4].bytes, std::as_bytes(std::span(camera))));
+            REQUIRE(dispatch.images.size() == 1);
+            const auto& image = dispatch.images.front();
+            REQUIRE(image.bytes.data() == trace.output && image.row_bytes == trace.row_bytes);
+            REQUIRE(image.width == grid[0] && image.height == grid[1]);
+            const auto match = std::ranges::search(dispatch.air_data, grid);
+            REQUIRE(!match.empty() && match.begin() - dispatch.air_data.begin() >= 4);
+            const auto* base = match.begin() - 4;
+            REQUIRE(base[2] == 0 && base[3] == (7u | 3u << 10));
+            REQUIRE(dispatch.local[2] == 1 && dispatch.groups[2] == 1);
+            unsigned tile = 0;
+            for (unsigned axis = 0; axis < 2; ++axis) {
+                const auto full = grid[axis] / local[axis];
+                const bool edge = dispatch.local[axis] != local[axis];
+                REQUIRE(dispatch.local[axis] == (edge ? grid[axis] % local[axis] : local[axis]));
+                REQUIRE(dispatch.groups[axis] == (edge ? 1 : full));
+                REQUIRE(base[axis] == (edge ? full : 0));
+                tile |= unsigned(edge) << axis;
+            }
+            REQUIRE(!trace.tiles[tile]);
+            trace.tiles[tile] = true;
+        }});
+    SharedTransport callbacks{
+        transport.get(),
+        +[](void* ctx, unsigned method, const void* in, size_t bytes, void* out, size_t* length) {
+            return static_cast<detail::Transport*>(ctx)->call(method, in, bytes, out, length);
+        },
+        +[](void* ctx, unsigned token, bool coherent, uintptr_t* address, size_t* length) {
+            return static_cast<detail::Transport*>(ctx)->map_cpu(token, coherent, *address, *length);
+        },
+        +[](void* ctx, unsigned token, uintptr_t address) {
+            return static_cast<detail::Transport*>(ctx)->unmap_cpu(token, address);
+        },
+        transport,
+    };
+    REQUIRE(setenv("PIANO_METAL_DIRECT_COMPUTE", "1", 1) == 0);
+    auto engine = NBDirectComputeEngine::create_if_enabled(callbacks, {UINT64_C(0x101000000), 1024 * 1024});
+    REQUIRE(engine && engine->supports_raytracing());
+    const auto pipeline = engine->new_pipeline(load(file), "trace_to_texture", local);
+    REQUIRE(pipeline.uses_ray_intersection() && pipeline.thread_execution_width() == 64);
+    Transform transform = identity;
+    transform[0][3] = instance_x;
+    const std::array geometry{Geometry{std::span(&unit, 1)}};
+    const std::array instances{Instance{0, transform}};
+    auto scene = engine->build_scene(geometry, instances);
+    auto image = engine->new_texture_2d(PixelFormat::rgba32_float, grid[0], grid[1]);
+    trace.tlas = scene.tlas->gpu_resource_id();
+    trace.output = image.contents().data();
+    trace.row_bytes = image.row_bytes();
+
+    auto encoder = engine->new_encoder();
+    encoder.set_pipeline(pipeline);
+    encoder.set_acceleration_structure(7, scene.tlas);
+    encoder.set_texture(7, image);
+    auto uniforms = camera;
+    encoder.set_bytes(4, uniforms.data(), sizeof(uniforms));
+    uniforms.fill(0);
+    encoder.dispatch_threads(grid, local);
+    encoder.set_acceleration_structure(7, {});
+    scene = {};
+    const auto fence = encoder.commit();
+    REQUIRE(fence && engine->wait(fence));
+    REQUIRE(std::ranges::all_of(trace.tiles, [](bool seen) { return seen; }));
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -312,6 +393,8 @@ try {
             compiler_test(argv[2]);
         else if (test == "fuse")
             fuse_test(argv[2]);
+        else if (test == "texture")
+            texture_test(argv[2]);
         else
             throw std::runtime_error("unknown RT test");
     }

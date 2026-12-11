@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 def main(runner, validator, library):
     with TemporaryDirectory(dir=".") as work:
-        for entry in ("trace_primitive", "trace_instanced", "trace_paths"):
+        for entry in ("trace_primitive", "trace_instanced", "trace_paths", "trace_to_texture"):
             spirv = Path(work) / f"{entry}.spv"
             subprocess.run(
                 [runner, "--compile", library, entry, "64", "1", "1", "--emit-spirv", spirv],

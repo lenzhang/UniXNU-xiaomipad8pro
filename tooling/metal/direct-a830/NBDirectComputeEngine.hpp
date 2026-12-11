@@ -2,6 +2,7 @@
 #pragma once
 
 #include "piano_a830_direct.hpp"
+#include "rt/bvh.hpp"
 
 #include <array>
 #include <optional>
@@ -24,6 +25,8 @@ public:
                                                                    IovaWindow aperture);
 
     bool supports_raytracing() const;
+    rt::Scene build_scene(std::span<const rt::Geometry> geometry,
+                          std::span<const rt::Instance> instances = {});
     Buffer new_buffer(size_t length);
     Buffer import_host_buffer(void* bytes, size_t length, bool read_only = false);
     Texture2D new_texture_2d(PixelFormat format, uint32_t width, uint32_t height);
@@ -50,6 +53,8 @@ public:
     void set_pipeline(Pipeline pipeline);
     void set_buffer(unsigned index, Buffer buffer, size_t offset, size_t length);
     void set_bytes(unsigned index, const void* bytes, size_t length);
+    void set_acceleration_structure(unsigned index,
+                                    std::shared_ptr<const rt::AccelerationStructure> structure);
     void set_threadgroup_memory_length(unsigned index, size_t length);
     void set_texture(unsigned index, Texture2D texture);
     void set_sampler(unsigned index, std::optional<Sampler> sampler);

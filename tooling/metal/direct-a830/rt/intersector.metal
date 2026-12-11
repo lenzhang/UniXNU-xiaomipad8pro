@@ -100,3 +100,22 @@ kernel void trace_paths(device Path* output [[buffer(1)]],
     output[tid].hits = path.hits;
     output[tid].radiance = path.radiance;
 }
+
+kernel void trace_to_texture(constant float4& camera [[buffer(4)]],
+                             instance_acceleration_structure scene [[buffer(7)]],
+                             texture2d<float, access::write> output [[texture(7)]],
+                             uint2 pixel [[thread_position_in_grid]],
+                             uint2 grid [[threads_per_grid]])
+{
+    if (any(pixel >= grid))
+        return;
+    float2 xy = camera.xy + (float2(pixel) + 0.5f) * camera.w;
+    ray primary(float3(xy, camera.z), float3(0.0f, 0.0f, -1.0f), 0.001f, 20.0f);
+    intersector<triangle_data, instancing> query;
+    query.assume_geometry_type(geometry_type::triangle);
+    auto hit = query.intersect(primary, scene, 0xffu);
+    float4 rgba(0.125f, 0.25f, 0.5f, 1.0f);
+    if (hit.type == intersection_type::triangle)
+        rgba = float4(hit.triangle_barycentric_coord, 0.25f * hit.distance, 1.0f);
+    output.write(rgba, pixel);
+}
