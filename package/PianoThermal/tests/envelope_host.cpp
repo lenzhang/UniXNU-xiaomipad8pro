@@ -230,6 +230,10 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
   CHECK(sensorRelease(lowerPassive, junctionEnvelope({1000, 965}, true, cool, normal, strong)) == 965);
 
   const auto &zone = kMap[1].sensors[kMap[1].cpuFirst];
+  const ClusterTrips cool85 = junctionEnvelope({850, 870}, true, cool, normal, strong);
+  CHECK(sensorHot(zone, cool85) == 850 && sensorRelease(zone, cool85) == 820);
+  const ClusterTrips cool102 = junctionEnvelope({1020, 870}, true, cool, normal, strong);
+  CHECK(sensorHot(zone, cool102) == 1020 && sensorRelease(zone, cool102) == 990);
   const auto checkFallback = [&](ClusterTrips trips) {
     CHECK(!trips.coolRecovery && sensorHot(zone, trips) == 950 && sensorRelease(zone, trips) == 870);
   };
@@ -327,7 +331,7 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
   const auto &zone = kMap[cluster].sensors[kMap[cluster].cpuFirst];
   const auto sample = [&](int32_t junction, uint64_t poll) {
     governor->thermal({true, junction - sensorHot(zone, trips), junction - sensorRelease(zone, trips), false}, 5 + poll * tick);
-    return governor->enforce(power, true);
+    return governor->tick({1000, power, kTop[cluster]});
   };
   CHECK(tick == 20);
   CHECK(sample(1000, 0) == 14 && sample(1001, 1) == 13);

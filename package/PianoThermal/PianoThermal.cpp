@@ -31,9 +31,9 @@
 //                    at once (Governor.h BoostBackoff; the ufs5 rerun peaked at 97.3 C against the 92 C line without it).
 // The thermal limit of modes 2 and 3 (Cluster.h) works on a hard ceiling since 2026-11-12: one level down per 5 ms (the
 // piano-thermal-fast-ms default) while any cpu-* sensor of the cluster is at piano-cpufreq-hot (default 95 C, c17.2 governance;
-// never above the zone's stock passive trip; 0 = the stock trips). machdep.piano_cpufreq_hot accepts 85..102 C from root.
-// A requested trip above 95 C requires the full-OPP High Power envelope, strong AC, and valid skin below 40.5 C.
-// whatever piano-thermal says.
+// never above the zone's stock passive trip; 0 = the stock trips), independent of the piano-thermal mode.
+// machdep.piano_cpufreq_hot accepts 85..102 C from root. A requested trip above 95 C requires the full-OPP High Power envelope,
+// strong AC, and valid skin below 40.5 C.
 // piano-cpufreq >= 1 implies the level 1 readout (its thermal input). An opt-in CPU bandwidth vote goes through
 // the shared APPS RPMh voter (PianoCpuIcc.cpp).
 // Suspend hooks (piano_thermal_suspend_prepare/finish, below): the threshold interrupt masks across system suspend, the only TSENS
@@ -130,7 +130,7 @@ struct Args {
   uint32_t level, cpufreq, shutdown, pollMs, logS, clock, srot, warmC, marginC, delay, sleepMask, boostS, boostCap, boostStepC,
       boostEndC;
   uint32_t cap[2], bat[2], ac[2], minMhz[2], hispeed[2], tickMs, fastMs, warmMs, warmPollC, fastMhz, fastTempC, clockMs, gpuMhz, hotC,
-       releaseC, cutC;
+      releaseC, cutC;
   bool capGiven[2], hispeed0Given;
   bool android, androidArmed, scmiSleep, adaptive, sensorIrqIdle, cpuIcc;
   // the stock-level policy (Perf.h)

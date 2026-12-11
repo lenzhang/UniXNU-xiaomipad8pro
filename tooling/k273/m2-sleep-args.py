@@ -13,8 +13,8 @@ INSTALL17.md), pinned below as BASE_LINE / BASE_TAIL with the ledger-19 clock fi
 piano-rtc-offset=1794397906 (the counter's 2026-11-11 zero point, stale after the 2026-11-23 full-drain
 re-zero) is dropped and piano-rtc=1 kept, so k27 0060 dates the boot from the PMIC's SDAM offset cell
 (179 tokens after adding the renamed ArmCpu selector). The ADT tail requests the guarded 100 C CPU
-junction trip and enables WALT. The stage-2 set is the
-REA's nine tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
+junction trip and enables WALT. The stage-2 set is the REA's nine tokens
+(piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0 piano-dark-idle=15 piano-sleep-sched=1,
 +169 B over the base). The prune fits the profile within its 3900 B target and the kernel's 4095 B
 limit (PIANO_BOOT_ARGS_SIZE - 1).
@@ -34,9 +34,8 @@ without its given flag; governor/daily/maxlevel off the Android curve). The mult
 too: piano-dpu-flip's second readers default it to 1 (the installed 4 keeps NativeGopDisplay off the
 frame copies), piano-backlight-android's PianoSensors reader defaults it to 0 (PianoBacklight reads 1;
 0 breaks the curve/revision sync), piano-power-policy's PianoUsbHost readers default it to 0
-(PianoPower reads 1; 0 unhooks the UCSI port manager). The builder
-consumes the same list: build-k273-esp.py --drop-args-file tooling/k27/args-governed-defaults.py --drop-arg
-<each KEEP> --arg <each stage-2 token>.
+(PianoPower reads 1; 0 unhooks the UCSI port manager). The builder recipe in the generated record
+passes the stage-2 tokens and both CPU overrides as explicit --arg edits.
 
 Retired (IMPL-WP8, the on-demand memory line): vm_compression_limit, the compressor pool's 6 GiB pin, leaves the profile by
 name, not by the prune. It is a change of value: k27 0137 sizes the pool from the memory the kernel manages when the argument

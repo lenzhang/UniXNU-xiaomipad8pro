@@ -39,8 +39,8 @@ inline int32_t sensorRelease(const Sensor &sn, const ClusterTrips &t)
 {
   const int32_t hot = sensorHot(sn, t);
   int32_t release = t.releaseDeci ? t.releaseDeci : t.hotDeci ? t.hotDeci - kCeilingHystDeci : sn.passiveDeci - sn.passiveHystDeci;
-  if (t.coolRecovery && release < hot - kCoolRecoveryMarginDeci) release = hot - kCoolRecoveryMarginDeci;
   if (release >= hot) release = hot - (sn.passiveHystDeci > 0 ? sn.passiveHystDeci : kCeilingHystDeci);
+  if (t.coolRecovery && release < hot - kCoolRecoveryMarginDeci) release = hot - kCoolRecoveryMarginDeci;
   return release;
 }
 
