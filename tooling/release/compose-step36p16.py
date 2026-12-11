@@ -51,8 +51,11 @@ def clone(source, dest):
 
 
 def verify_boot(avbtool, android, pubkey, boot, unsigned):
-    subprocess.run([sys.executable, avbtool, 'verify_image', '--image', boot,
-                    '--key', pubkey], check=True)
+    with tempfile.TemporaryDirectory(dir=unsigned.parent, prefix='verify-avb.') as temp:
+        image = Path(temp) / 'boot.img'
+        clone(boot, image)
+        subprocess.run([sys.executable, avbtool, 'verify_image', '--image', image,
+                        '--key', pubkey], check=True)
     subprocess.run([sys.executable, '-I', REPO / 'tooling/switch/pack-selector.py',
                     '--check-signed', boot, android, '--unsigned', unsigned], check=True)
 

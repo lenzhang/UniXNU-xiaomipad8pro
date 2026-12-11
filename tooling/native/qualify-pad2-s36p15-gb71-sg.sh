@@ -498,10 +498,14 @@ bench_cleanup() {
 
 run_cli() {
     local logfile=$1 deadline=$((SECONDS + $2)) status=0
+    local -a environment=()
+    if [[ -n ${gb71_direct_compute:-} ]]; then
+        environment=("PIANO_METAL_DIRECT_COMPUTE=$gb71_direct_compute" PIANO_METAL_DIRECT_RT=0)
+    fi
     shift 2
     set -m
     /bin/launchctl asuser "$AQUA_UID" /usr/bin/sudo -H -u "#$AQUA_UID" \
-        "$cli" "$@" > "$logfile" 2>&1 </dev/null &
+        /usr/bin/env ${environment[@]+"${environment[@]}"} "$cli" "$@" > "$logfile" 2>&1 </dev/null &
     cli_pid=$!
     set +m
     while kill -0 "$cli_pid" 2>/dev/null; do
