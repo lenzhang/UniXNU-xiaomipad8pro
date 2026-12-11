@@ -19,6 +19,7 @@
 #include "Policy.h"
 #include "Scmi.h"
 #include "Tsens.h"
+#include <memory>
 #include <cstdio>
 #include <algorithm>
 #include <cstring>
@@ -35,7 +36,7 @@ static int failures, checks;
 // ------------------------------------------------------------------------------------------------------------- decode
 static uint32_t statusWord(int32_t deci, bool valid) { return (uint32_t(deci) & 0xfff) | (valid ? kStatusValid : 0); }
 
-static void testDecode()
+[[gnu::noinline]] static void testDecode()
 {
   int32_t d = 0;
   CHECK(decodeStatus(kStatusValid | 0x1e2, d) && d == 482);           // 48.2 C
@@ -60,7 +61,7 @@ static void testDecode()
   deciText(1250, s, 4); CHECK(!strcmp(s, "125"));                      // truncated, still terminated
 }
 
-static void testMap()
+[[gnu::noinline]] static void testMap()
 {
   const unsigned dtCount[kControllers] = {15, 7, 16, 9};   // #qcom,sensors of the four DT nodes
   std::set<std::string> names;
@@ -114,16 +115,18 @@ struct TsensModel {
   }
 };
 
-static void testPoll()
+[[gnu::noinline]] static void testPoll()
 {
-  TsensModel model;
+  const auto modelStorage = std::unique_ptr<TsensModel>(new TsensModel{});
+  auto &model = *modelStorage;
   model.all(400);
   model.status[1][3] = statusWord(523, true);
   model.clearFirst[1][3] = 2;                               // VALID only on the third read
   model.status[2][5] = statusWord(2047, true);              // 204.7 C: implausible
   model.status[3][2] = statusWord(410, false);              // never VALID
   const TsensIo io = model.io();
-  Monitor m;
+  const auto mStorage = std::unique_ptr<Monitor>(new Monitor{});
+  auto &m = *mStorage;
   m.poll(io);
   for (uint32_t off : model.offsets) CHECK(off >= kTmStatus && off < kTmStatus + 4 * kMaxSensors && !(off & 3));
   CHECK(m.implausible() == 1);
@@ -174,9 +177,10 @@ struct Scene {
   }
 };
 
-static void testPolicy()
+[[gnu::noinline]] static void testPolicy()
 {
-  Scene x;
+  auto xStorage = std::make_unique<Scene>();
+  auto &x = *xStorage;
   PolicyEvent e = x.step(0, 1, 500);
   CHECK(e.after == State::normal && !e.changed());
   e = x.step(1, 2, 850);                                   // warm at 85.0
@@ -210,18 +214,21 @@ static void testPolicy()
   CHECK(x.step(2, 3, 600).after == State::normal);
   CHECK(x.p.peak() == State::critical);
   // straight to critical from normal after two updates 1 s apart (no stop in between)
-  Scene y;
+  auto yStorage = std::make_unique<Scene>();
+  auto &y = *yStorage;
   CHECK(y.step(1, 1, 1300).after == State::passive);
   CHECK(y.step(1, 1, 1300).after == State::critical);
   // fast updates (20 ms): the critical threshold must hold for 1 s, not for two updates
-  Scene f;
+  auto fStorage = std::make_unique<Scene>();
+  auto &f = *fStorage;
   f.stepMs = 20;
   for (unsigned i = 0; i < 50; ++i) {
     e = f.step(1, 1, 1200);
     CHECK(e.after == State::passive && e.criticalPending);
   }
   CHECK(f.step(1, 1, 1200).after == State::critical);      // 50 x 20 ms after the first
-  Scene stalled;
+  auto stalledStorage = std::make_unique<Scene>();
+  auto &stalled = *stalledStorage;
   PolicyConfig stallConfig;
   stallConfig.criticalMaxGapMs = 100;
   stalled.p = Policy(stallConfig);
@@ -231,7 +238,8 @@ static void testPolicy()
   for (unsigned i = 0; i < 9; ++i) CHECK(stalled.step(1, 1, 1150).criticalPending);
   CHECK(stalled.step(1, 1, 1150).after == State::critical);
   // unknown: no usable sensor for 5 s (and two updates); the state is kept meanwhile
-  Scene z;
+  auto zStorage = std::make_unique<Scene>();
+  auto &z = *zStorage;
   CHECK(z.step(0, 5, 900).after == State::warm);
   for (bool &b : z.model.mapped) b = false;
   for (unsigned i = 0; i < 5; ++i) {
@@ -251,7 +259,8 @@ static void testPolicy()
   PolicyConfig pc;
   pc.warmDeci = 700;
   pc.criticalMarginDeci = 200;
-  Scene w;
+  auto wStorage = std::make_unique<Scene>();
+  auto &w = *wStorage;
   w.p = Policy(pc);
   CHECK(w.step(0, 13, 700).after == State::warm);
   CHECK(w.step(0, 13, 999).after == State::warm);
@@ -406,7 +415,7 @@ struct Cpucp {
   }
 };
 
-static void testActivityCadence()
+[[gnu::noinline]] static void testActivityCadence()
 {
   constexpr uint64_t ms = 1000000ull;
   ActivityCadence cadence;
@@ -429,7 +438,8 @@ static void testActivityCadence()
   CHECK(pollDelayMs(10 * ms, 20 * ms, 100) == 1);
 
   constexpr uint32_t khz[] = {384000, 960000, 1958000};
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, {}, khz, 3, 2, 2);
   CHECK(g.tick({0, PowerSource::external, 0, 20 * ms, 100 * ms}) == 2);
   CHECK(g.tick({0, PowerSource::external, 0, 79 * ms, 100 * ms}) == 2);
@@ -441,9 +451,10 @@ static void testActivityCadence()
   CHECK(g.tick({0, PowerSource::external, 0, 20 * ms, 0}) == 0);
 }
 
-static void testScmiSleep()
+[[gnu::noinline]] static void testScmiSleep()
 {
-  Cpucp firmware;
+  auto firmwareStorage = std::make_unique<Cpucp>();
+  auto &firmware = *firmwareStorage;
   scmi::Channel ch;
   ch.io = firmware.io();
   ch.io.sleep = [](void *c, uint32_t ms) {
@@ -453,7 +464,8 @@ static void testScmiSleep()
     fw.serve();
     --fw.rings;  // firmware consumed the original doorbell
   };
-  scmi::Domain domain;
+  auto domainStorage = std::make_unique<scmi::Domain>();
+  auto &domain = *domainStorage;
   CHECK(scmi::describeDomain(ch, firmware.version, 0, domain, describeReply) == 0);
   CHECK(scmi::levelSet(ch, domain, 0, 1, true) == 0 && ch.levelSetSleeps == 0 && ch.levelSetSpinUs == 0);
 
@@ -481,7 +493,7 @@ static void testScmiSleep()
   CHECK(ch.levelSetSleeps == 5 && ch.levelSetSpinUs == 1150 && firmware.current[0] == 5);
 }
 
-static void testScmi()
+[[gnu::noinline]] static void testScmi()
 {
   CHECK(scmi::header(scmi::kLevelSet, scmi::kProtocolPerf, 0x3ff) == (0x7u | 0x13u << 10 | 0x3ffu << 18));
   const scmi::Header h = scmi::decodeHeader(scmi::header(0x8, 0x13, 0x405));   // the token wraps at 10 bits
@@ -489,15 +501,18 @@ static void testScmi()
   CHECK(scmi::kDoorbell == 0x104 && scmi::kPayloadWords == 121);
 
   for (int v = 0; v < 3; ++v) {
-    Cpucp cp;
+    auto cpStorage = std::make_unique<Cpucp>();
+    auto &cp = *cpStorage;
     cp.version = v == 2 ? 0x30000 : 0x40000;
     cp.indexing = v == 0;
-    scmi::Channel ch;
+    const auto chStorage = std::unique_ptr<scmi::Channel>(new scmi::Channel{});
+    auto &ch = *chStorage;
     ch.io = cp.io();
     scmi::Protocol p;
     CHECK(!scmi::queryProtocol(ch, p) && p.version == cp.version && p.domains == 2);
     for (unsigned d = 0; d < 2; ++d) {
-      scmi::Domain dom;
+      auto domStorage = std::make_unique<scmi::Domain>();
+      auto &dom = *domStorage;
       CHECK(!scmi::describeDomain(ch, p.version, d, dom, describeReply));
       CHECK(dom.count == 16 && dom.canSet && dom.indexing == (v == 0) && dom.rateLimitUs == 1000);
       CHECK(!strcmp(dom.name, d ? "NCC1" : "NCC0"));
@@ -529,10 +544,13 @@ static void testScmi()
   }
   // an SCMI error status is returned as is and is not a transport failure
   {
-    Cpucp cp;
-    scmi::Channel ch;
+    auto cpStorage = std::make_unique<Cpucp>();
+    auto &cp = *cpStorage;
+    const auto chStorage = std::unique_ptr<scmi::Channel>(new scmi::Channel{});
+    auto &ch = *chStorage;
     ch.io = cp.io();
-    scmi::Domain dom;
+    auto domStorage = std::make_unique<scmi::Domain>();
+    auto &dom = *domStorage;
     CHECK(scmi::describeDomain(ch, 0x40000, 2, dom, describeReply) == -4 && !ch.lastError);
     CHECK(!scmi::describeDomain(ch, 0x40000, 1, dom, describeReply));
     cp.setStatus = -3;
@@ -548,11 +566,13 @@ static void testScmi()
       {false, false, false, true, scmi::kErrWrongAnswer},
   };
   for (const Case &k : cases) {
-    Cpucp cp;
+    auto cpStorage = std::make_unique<Cpucp>();
+    auto &cp = *cpStorage;
     cp.neverAnswer = k.neverAnswer;
     cp.errorBit = k.errorBit;
     cp.wrongHeader = k.wrongHeader;
-    scmi::Channel ch;
+    const auto chStorage = std::unique_ptr<scmi::Channel>(new scmi::Channel{});
+    auto &ch = *chStorage;
     ch.io = cp.io();
     uint32_t out[2];
     unsigned n = 2;
@@ -560,9 +580,11 @@ static void testScmi()
     CHECK(cp.now <= ch.freeWaitUs + ch.replyWaitUs + 100);
   }
   {
-    Cpucp cp;
+    auto cpStorage = std::make_unique<Cpucp>();
+    auto &cp = *cpStorage;
     cp.mem[scmi::kChanStatus / 4] = 0;   // someone else's message in flight: never free
-    scmi::Channel ch;
+    const auto chStorage = std::unique_ptr<scmi::Channel>(new scmi::Channel{});
+    auto &ch = *chStorage;
     ch.io = cp.io();
     uint32_t out[1];
     unsigned n = 1;
@@ -573,168 +595,48 @@ static void testScmi()
     CHECK(!ch.call(scmi::kVersion, nullptr, 0, out, &n) && !ch.lastError && n == 1);
   }
   {
-    Cpucp cp;
+    auto cpStorage = std::make_unique<Cpucp>();
+    auto &cp = *cpStorage;
     cp.neverAnswer = true;
-    scmi::Channel ch;
+    const auto chStorage = std::unique_ptr<scmi::Channel>(new scmi::Channel{});
+    auto &ch = *chStorage;
     ch.io = cp.io();
     ch.io.nowUs = [](void *) -> uint64_t { return 0; };
     CHECK(ch.call(scmi::kVersion, nullptr, 0, nullptr, nullptr) == scmi::kErrTimeout);
     CHECK(cp.now == ch.replyWaitUs + 5 && cp.rings == 1);
   }
   {
-    scmi::Channel ch;   // no io
+    const auto chStorage = std::unique_ptr<scmi::Channel>(new scmi::Channel{});
+    auto &ch = *chStorage;   // no io
     unsigned n = 0;
     CHECK(ch.call(scmi::kVersion, nullptr, 0, nullptr, &n) == scmi::kErrNoChannel);
   }
   // a malformed DESCRIBE_LEVELS (more entries claimed than words) is not trusted
   {
-    scmi::Domain dom{};
+    auto domStorage = std::make_unique<scmi::Domain>();
+    auto &dom = *domStorage;
     uint32_t out[4] = {5, 1, 2, 3};
     uint32_t remaining = 0;
     CHECK(scmi::parseLevels(dom, 0x40000, out, 4, remaining) == -1 && !dom.count);
   }
 }
 
-static void testScmiFastChannels()
+[[gnu::noinline]] static void readFastChannels(scmi::Channel &channel, const scmi::Domain &domain,
+                                              scmi::DomainFastChannels &described)
 {
-  alignas(8) uint32_t channelWord = 0;
-  alignas(8) uint64_t doorbell = 0xa5a5000000000000ull;
-  Cpucp firmware;
-  firmware.fastChanAddr = reinterpret_cast<uintptr_t>(&channelWord);
-  firmware.fastDbAddr = reinterpret_cast<uintptr_t>(&doorbell);
-  firmware.fastRateLimitUs = 100;
-  firmware.fastDbSet = 0x12;
-  firmware.fastDbPreserve = 0xff00;
-  scmi::Channel channel;
-  channel.io = firmware.io();
-  scmi::Domain domain{};
-  domain.attributes = scmi::kDomFastChannel;
-  domain.canSet = true;
-  domain.count = 2;
-  domain.levels[0].key = 0x101;
-  domain.levels[1].key = 0x202;
+  scmi::describeDomainFastChannels(channel, domain, 0, described);
+}
 
-  scmi::DomainFastChannels described{};
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.setStatus == 0 && described.set.valid && described.set.hasDoorbell);
-  CHECK(described.set.chanAddr == firmware.fastChanAddr && described.set.chanSize == 4);
-  CHECK(described.set.dbAddr == firmware.fastDbAddr && described.set.dbWidth == 2);
-  CHECK(described.set.rateLimitUs == 100 && described.set.dbSet == 0x12 && described.set.dbPreserve == 0xff00);
-  CHECK(described.getStatus == 0 && described.get.valid);
+[[gnu::noinline]] static int32_t setFastLevel(scmi::Channel &channel, scmi::FastChannel *fast, const scmi::Domain &domain,
+                                          unsigned domainId, unsigned level, bool sleep)
+{
+  return scmi::requestLevel(channel, fast, domain, domainId, level, sleep);
+}
 
-  firmware.fastMessageAttrs = 0;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.setStatus == -1 && !described.set.valid);
-  firmware.fastMessageAttrs = scmi::kMsgFastChannel;
-  firmware.fastChanSize = 8;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.setStatus == -2 && !described.set.valid);
-  firmware.fastChanSize = 4;
-  firmware.fastWords = 10;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.setStatus == scmi::kErrShort && !described.set.valid);
-  firmware.fastWords = 11;
-  firmware.fastChanAddr = 0;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.setStatus == -2 && !described.set.valid);
-  firmware.fastChanAddr = reinterpret_cast<uintptr_t>(&channelWord);
-  firmware.fastDbAddr = 0;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.setStatus == -2 && !described.set.valid);
-  firmware.fastDbAddr = reinterpret_cast<uintptr_t>(&doorbell);
-  firmware.fastChanAddr += 1;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.setStatus == -2 && !described.set.valid);
-  firmware.fastChanAddr -= 1;
-  firmware.fastDbAddr += 1;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.setStatus == -2 && !described.set.valid);
-  firmware.fastDbAddr -= 1;
-  firmware.fastAttributes = scmi::kFcDoorbell | (3u << 1);
-  firmware.fastDbSet = 0x1234567800000012ull;
-  firmware.fastDbPreserve = 0xaabbccdd0000ff00ull;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.set.valid && described.set.dbWidth == 8 &&
-        described.set.dbSet == firmware.fastDbSet && described.set.dbPreserve == firmware.fastDbPreserve);
-  firmware.fastAttributes = 0;
-  firmware.fastWords = 5;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.set.valid && !described.set.hasDoorbell && !described.set.dbWidth);
-  firmware.fastStatus = -3;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.setStatus == -3 && !described.set.valid);
-  const unsigned discoveryRings = firmware.rings;
-  domain.attributes = 0;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(!described.get.valid && !described.set.valid && firmware.rings == discoveryRings);
-  domain.attributes = scmi::kDomFastChannel;
-  firmware.fastStatus = 0;
-
-  volatile uint32_t chan32 = 0;
-  volatile uint32_t db32 = 0xa5a5b600;
-  scmi::FastChannel fc32{&chan32, &db32, 4, 0x12, 0xff00, 100};
-  CHECK(scmi::fastLevelSet(fc32, domain, 1, 1000));
-  CHECK(chan32 == 0x202 && db32 == 0xb612);
-  CHECK(!scmi::fastLevelSet(fc32, domain, 0, 1050));
-  CHECK(!scmi::fastLevelSet(fc32, domain, 2, 1200));
-  CHECK(scmi::fastLevelSet(fc32, domain, 0, 1100) && chan32 == 0x101);
-
-  volatile uint32_t chan64 = 0;
-  volatile uint64_t db64 = 0xa5a5000000000000ull;
-  scmi::FastChannel fc64{&chan64, &db64, 8, 0x12345678, 0xff00000000000000ull, 0};
-  CHECK(scmi::fastLevelSet(fc64, domain, 1, 10));
-  CHECK(chan64 == 0x202 && db64 == 0xa500000012345678ull);
-  scmi::FastChannel unavailable{};
-  CHECK(!scmi::fastLevelSet(unavailable, domain, 0, 20));
-  scmi::Domain readOnly = domain;
-  readOnly.canSet = false;
-  CHECK(!scmi::fastLevelSet(fc64, readOnly, 0, 20));
-
-  firmware.fastMessageAttrs = 0;
-  firmware.fastChanSize = 4;
-  firmware.fastChanAddr = reinterpret_cast<uintptr_t>(&channelWord);
-  firmware.fastWords = 11;
-  domain.levels[0].key = 0;
-  domain.levels[1].key = 1;
-  firmware.now = 0;
-  const auto fallback = scmi::requestLevel(channel, &unavailable, domain, 0, 1, false);
-  CHECK(fallback == 0 && firmware.current[0] == 1);
-  scmi::FastChannel limited{&chan32, &db32, 4, 0x12, 0xff00, 100};
-  limited.wrote = true;
-  limited.lastWriteUs = firmware.now;
-  const unsigned rings = firmware.rings;
-  const auto limitedFallback = scmi::requestLevel(channel, &limited, domain, 0, 0, false);
-  CHECK(limitedFallback == 0 && firmware.rings == rings + 1 && firmware.current[0] == 0);
-  const auto invalidFallback = scmi::requestLevel(channel, nullptr, domain, 0, 2, false);
-  CHECK(invalidFallback == -2);
-  scmi::FastChannel noDoorbell{&chan32};
-  const unsigned before = firmware.rings;
-  CHECK(scmi::requestLevel(channel, &noDoorbell, domain, 0, 1, false) == 0 && chan32 == 1);
-  CHECK(firmware.rings == before && channel.levelSetSpinUs == 0);
-
-  // rate_limit is the whole 32-bit word (DEN0056 DESCRIBE_FASTCHANNEL): a 2 s limit is honoured, not wrapped to a small one
-  firmware.fastMessageAttrs = scmi::kMsgFastChannel;
-  firmware.fastAttributes = scmi::kFcDoorbell | (1u << 1);
-  firmware.fastChanSize = 4;
-  firmware.fastWords = 11;
-  firmware.fastRateLimitUs = 2000000;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.setStatus == 0 && described.set.valid && described.set.rateLimitUs == 2000000);
-  firmware.fastRateLimitUs = 0xf0000123u;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  CHECK(described.set.valid && described.set.rateLimitUs == 0xf0000123u);
-  scmi::FastChannel paced{&chan32, &db32, 4, 0x12, 0xff00, 2000000};
-  firmware.now = 10000000;
-  CHECK(scmi::fastLevelSet(paced, domain, 1, firmware.now) && chan32 == 1);
-  firmware.now += 1999999;
-  CHECK(!scmi::fastLevelSet(paced, domain, 0, firmware.now) && chan32 == 1);
-  ++firmware.now;
-  CHECK(firmware.now - 10000000 == 2000000 && scmi::fastLevelSet(paced, domain, 0, firmware.now) && chan32 == 0);
-  paced.lastWriteUs = firmware.now;
-  const unsigned pacedRings = firmware.rings;
-  CHECK(scmi::requestLevel(channel, &paced, domain, 0, 1, false) == 0);   // still limited: the mailbox carries it
-  CHECK(firmware.rings == pacedRings + 1 && firmware.current[0] == 1);
-
+[[gnu::noinline]] static void testScmiMapping(Cpucp &firmware, scmi::Channel &channel, scmi::Domain &domain,
+                                                 scmi::DomainFastChannels &described, volatile uint32_t &chan32,
+                                                 volatile uint32_t &db32, const uint32_t &channelWord, const uint64_t &doorbell)
+{
   // The firmware's addresses are mapped only inside the SoC's CPUCP windows (the SCMI SRAM, the CPUCP tx mailbox range, and the
   // CPUCP DCVS page further down). The fake mapper counts its calls and keeps the live mappings, as the kext's two IOMemoryMap slots do (its virtual
   // addresses are tokens: nothing is dereferenced through them).
@@ -742,6 +644,8 @@ static void testScmiFastChannels()
     unsigned maps = 0, unmaps = 0;
     std::map<uint64_t, uint32_t> live;        // pa -> bytes
     std::map<uint64_t, uintptr_t> va;         // pa -> the virtual address returned
+    scmi::FastChannel mapped;
+    uint64_t refused = 0;
     uint64_t failPa = 0;                      // the address whose mapping fails
     uintptr_t map(uint64_t pa, uint32_t bytes)
     {
@@ -753,26 +657,32 @@ static void testScmiFastChannels()
     }
     void unmap(uint64_t pa) { ++unmaps; live.erase(pa); }
     void release() { unmaps += unsigned(live.size()); live.clear(); }   // the kext's free(): both slots
-  } fake;
-  const auto mapFn = [&](uint64_t pa, uint32_t bytes) { return fake.map(pa, bytes); };
-  const auto unmapFn = [&](uint64_t pa) { fake.unmap(pa); };
-  uint64_t refused = 0;
-  scmi::FastChannelDesc desc = described.set;
+  };
+  auto fakeStorage = std::make_unique<FakeMap>();
+  auto &fake = *fakeStorage;
+  auto &refused = fake.refused;
+  auto &mapped = fake.mapped;
+  auto descStorage = std::make_unique<scmi::FastChannelDesc>(described.set);
+  auto &desc = *descStorage;
   desc.chanAddr = reinterpret_cast<uint64_t>(&channelWord);   // a host pointer: outside every window
   desc.dbAddr = reinterpret_cast<uint64_t>(&doorbell);
-  scmi::FastChannel mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  const auto map = [&fake](const scmi::FastChannelDesc &candidate) __attribute__((noinline)) {
+    fake.mapped = scmi::mapFastChannel(candidate, [&](uint64_t pa, uint32_t bytes) { return fake.map(pa, bytes); },
+                                      [&](uint64_t pa) { fake.unmap(pa); }, fake.refused);
+  };
+  map(desc);
   CHECK(!mapped.ready() && fake.maps == 0 && fake.unmaps == 0 && refused == desc.chanAddr);
   // end to end: the refused descriptor's (not ready) channel sends every level set through the mailbox
   chan32 = 0xffffffffu;
   CHECK(!scmi::fastLevelSet(mapped, domain, 0, 3000) && chan32 == 0xffffffffu);
   const unsigned refusedRings = firmware.rings;
-  CHECK(scmi::requestLevel(channel, &mapped, domain, 0, 1, false) == 0 && firmware.rings == refusedRings + 1 && firmware.current[0] == 1);
+  CHECK(setFastLevel(channel, &mapped, domain, 0, 1, false) == 0 && firmware.rings == refusedRings + 1 && firmware.current[0] == 1);
   // straddling the end of the SRAM, just past it, below it, past the mailbox range, in DRAM, at zero: all refused, nothing mapped
   for (const uint64_t bad : {scmi::kSramBase + scmi::kSramBytes - 2, scmi::kSramBase + scmi::kSramBytes, scmi::kSramBase - 0x1000,
                              scmi::kMboxTx + scmi::kMboxBytes, scmi::kMboxTx - 4, uint64_t(0x80000000), uint64_t(0), UINT64_MAX - 3}) {
     desc.chanAddr = bad;
     desc.dbAddr = scmi::kMboxTx + 0x10;
-    mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+    map(desc);
     CHECK(!mapped.ready() && fake.maps == 0 && refused == bad);
   }
   CHECK(scmi::fastChannelRangeOk(scmi::kSramBase, 4) && scmi::fastChannelRangeOk(scmi::kSramBase + scmi::kSramBytes - 4, 4));
@@ -782,7 +692,7 @@ static void testScmiFastChannels()
   // inside the windows: channel in the SRAM, doorbell in the mailbox range: both mapped, ready, and the rate limit is carried
   desc.chanAddr = scmi::kSramBase + 0x80;
   desc.dbAddr = scmi::kMboxTx + scmi::kDoorbell;
-  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  map(desc);
   CHECK(mapped.ready() && !refused && fake.maps == 2 && fake.unmaps == 0 && fake.live.size() == 2);
   CHECK(fake.live.count(desc.chanAddr) && fake.live.count(desc.dbAddr) && fake.live[desc.dbAddr] == desc.dbWidth);
   CHECK(mapped.dbWidth == desc.dbWidth && mapped.rateLimitUs == desc.rateLimitUs && mapped.dbSet == desc.dbSet &&
@@ -791,84 +701,258 @@ static void testScmiFastChannels()
         mapped.db == reinterpret_cast<volatile void *>(fake.va[desc.dbAddr]));
   fake.release();
   desc.dbAddr = scmi::kSramBase + 0x84;   // the doorbell may sit in the SRAM too
-  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  map(desc);
   CHECK(mapped.ready() && fake.maps == 4 && fake.live.size() == 2 && fake.live.count(desc.dbAddr));
   fake.release();
   // a doorbell outside the windows after a valid channel address: nothing at all is mapped
   desc.dbAddr = uint64_t(0x90000000);
-  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  map(desc);
   CHECK(!mapped.ready() && fake.maps == 4 && fake.unmaps == 4 && refused == desc.dbAddr && fake.live.empty());
   // a doorbell whose mapping fails releases the channel again; an invalid descriptor maps nothing
   desc.dbAddr = scmi::kMboxTx + 0x10;
   fake.failPa = desc.dbAddr;
-  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
+  map(desc);
   // the channel mapped (one more map call) and was released again: nothing stays mapped, every map was released once
   CHECK(!mapped.ready() && fake.maps == 6 && fake.live.empty() && !refused);
   CHECK(fake.unmaps == fake.maps);
   fake.failPa = 0;
   scmi::FastChannelDesc noDesc{};
-  mapped = scmi::mapFastChannel(noDesc, mapFn, unmapFn, refused);
+  map(noDesc);
   CHECK(!mapped.ready() && fake.maps == 6 && fake.unmaps == fake.maps && !refused && fake.live.empty());
 
-  // The CPUCP DCVS page: the one page the CPUCP firmware itself named (pad1, 2026-12-08: DESCRIBE_FASTCHANNEL gave channel 0x17842040
-  // for domain 0 and 0x17842144 for domain 1; refused then, so both domains stayed on the mailbox). The page is taken whole and
-  // nothing around it is: below it, a range straddling its start or its end, the page above it, the rest of the 0x17840000 block.
-  CHECK(scmi::fastChannelRangeOk(0x17842040, 4) && scmi::fastChannelRangeOk(0x17842144, 4));
-  CHECK(scmi::fastChannelRangeOk(scmi::kCpucpDcvsPage, 4) && scmi::fastChannelRangeOk(scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes - 4, 4));
-  CHECK(!scmi::fastChannelRangeOk(0x17841ffc, 8) && !scmi::fastChannelRangeOk(scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes - 4, 8));
-  CHECK(!scmi::fastChannelRangeOk(0x17841ffc, 4) && !scmi::fastChannelRangeOk(0x17843000, 4) && !scmi::fastChannelRangeOk(0x1783ffff, 4));
-  CHECK(!scmi::fastChannelRangeOk(0x17840000, 4) && !scmi::fastChannelRangeOk(0x17841000, 4) && !scmi::fastChannelRangeOk(0x1784ffff, 8));
-  // the window is that one 4 KiB page and nothing of the block around it: the page the kext maps around either channel
-  CHECK(scmi::kCpucpDcvsPage == 0x17842000 && scmi::kCpucpDcvsBytes == 0x1000);
-  CHECK((0x17842040 & ~(uint64_t)0xfff) == scmi::kCpucpDcvsPage && (0x17842144 & ~(uint64_t)0xfff) == scmi::kCpucpDcvsPage);
-  // mapped: the channel on that page with the mailbox doorbell, and a doorbell on that page beside a channel in the SRAM (the same
-  // windows for both addresses)
-  unsigned maps = fake.maps;
-  desc = described.set;
-  desc.chanAddr = 0x17842040;
-  desc.dbAddr = scmi::kMboxTx + scmi::kDoorbell;
-  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
-  CHECK(mapped.ready() && !refused && fake.maps == maps + 2 && fake.live.size() == 2 && fake.live.count(desc.chanAddr));
-  CHECK(mapped.chan == reinterpret_cast<volatile uint32_t *>(fake.va[desc.chanAddr]) &&
-        mapped.db == reinterpret_cast<volatile void *>(fake.va[desc.dbAddr]));
-  fake.release();
-  maps = fake.maps;
-  desc.chanAddr = scmi::kSramBase + 0x40;
-  desc.dbAddr = scmi::kCpucpDcvsPage + 0x200;
-  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
-  CHECK(mapped.ready() && !refused && fake.maps == maps + 2 && fake.live.size() == 2 && fake.live[desc.dbAddr] == desc.dbWidth);
-  fake.release();
-  // around the page: below it, the page above it, the block's base, a doorbell past the page after a channel inside it: nothing mapped
-  maps = fake.maps;
-  for (const uint64_t bad : {scmi::kCpucpDcvsPage - 4, scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes, uint64_t(0x17840000), uint64_t(0x17841000)}) {
-    desc.chanAddr = bad;
-    desc.dbAddr = scmi::kMboxTx + 0x10;
-    mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
-    CHECK(!mapped.ready() && fake.maps == maps && refused == bad && fake.live.empty());
-  }
-  desc.chanAddr = 0x17842040;
-  desc.dbAddr = scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes;
-  mapped = scmi::mapFastChannel(desc, mapFn, unmapFn, refused);
-  CHECK(!mapped.ready() && fake.maps == maps && refused == desc.dbAddr && fake.live.empty());
-  // end to end, the firmware's answer as pad1 gave it (channel 0x17842040, the mailbox doorbell): described, mapped, ready, and its
-  // level set goes through the channel without a mailbox ring (the fake mapper's addresses are tokens: host words stand in for the page)
-  firmware.fastChanAddr = 0x17842040;
-  firmware.fastDbAddr = scmi::kMboxTx + scmi::kDoorbell;
-  scmi::describeDomainFastChannels(channel, domain, 0, described);
-  mapped = scmi::mapFastChannel(described.set, mapFn, unmapFn, refused);
-  CHECK(described.set.valid && mapped.ready() && !refused && fake.maps == maps + 2 && fake.unmaps == maps && fake.live.size() == 2);
-  mapped.chan = &chan32;
-  mapped.db = &db32;
-  chan32 = 0xffffffffu;
-  const unsigned fastChannelRings = firmware.rings;
-  CHECK(scmi::requestLevel(channel, &mapped, domain, 0, 1, false) == 0 && chan32 == 1 && firmware.rings == fastChannelRings);
-  fake.release();
-  CHECK(fake.unmaps == fake.maps && fake.live.empty());
+  const auto checkDcvsPage = [&]() __attribute__((noinline)) {
+    // The CPUCP DCVS page: the one page the CPUCP firmware itself named (pad1, 2026-12-08: DESCRIBE_FASTCHANNEL gave channel 0x17842040
+    // for domain 0 and 0x17842144 for domain 1; refused then, so both domains stayed on the mailbox). The page is taken whole and
+    // nothing around it is: below it, a range straddling its start or its end, the page above it, the rest of the 0x17840000 block.
+    CHECK(scmi::fastChannelRangeOk(0x17842040, 4) && scmi::fastChannelRangeOk(0x17842144, 4));
+    CHECK(scmi::fastChannelRangeOk(scmi::kCpucpDcvsPage, 4) && scmi::fastChannelRangeOk(scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes - 4, 4));
+    CHECK(!scmi::fastChannelRangeOk(0x17841ffc, 8) && !scmi::fastChannelRangeOk(scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes - 4, 8));
+    CHECK(!scmi::fastChannelRangeOk(0x17841ffc, 4) && !scmi::fastChannelRangeOk(0x17843000, 4) && !scmi::fastChannelRangeOk(0x1783ffff, 4));
+    CHECK(!scmi::fastChannelRangeOk(0x17840000, 4) && !scmi::fastChannelRangeOk(0x17841000, 4) && !scmi::fastChannelRangeOk(0x1784ffff, 8));
+    // the window is that one 4 KiB page and nothing of the block around it: the page the kext maps around either channel
+    CHECK(scmi::kCpucpDcvsPage == 0x17842000 && scmi::kCpucpDcvsBytes == 0x1000);
+    CHECK((0x17842040 & ~(uint64_t)0xfff) == scmi::kCpucpDcvsPage && (0x17842144 & ~(uint64_t)0xfff) == scmi::kCpucpDcvsPage);
+    // mapped: the channel on that page with the mailbox doorbell, and a doorbell on that page beside a channel in the SRAM (the same
+    // windows for both addresses)
+    unsigned maps = fake.maps;
+    desc = described.set;
+    desc.chanAddr = 0x17842040;
+    desc.dbAddr = scmi::kMboxTx + scmi::kDoorbell;
+    map(desc);
+    CHECK(mapped.ready() && !refused && fake.maps == maps + 2 && fake.live.size() == 2 && fake.live.count(desc.chanAddr));
+    CHECK(mapped.chan == reinterpret_cast<volatile uint32_t *>(fake.va[desc.chanAddr]) &&
+          mapped.db == reinterpret_cast<volatile void *>(fake.va[desc.dbAddr]));
+    fake.release();
+    maps = fake.maps;
+    desc.chanAddr = scmi::kSramBase + 0x40;
+    desc.dbAddr = scmi::kCpucpDcvsPage + 0x200;
+    map(desc);
+    CHECK(mapped.ready() && !refused && fake.maps == maps + 2 && fake.live.size() == 2 && fake.live[desc.dbAddr] == desc.dbWidth);
+    fake.release();
+    // around the page: below it, the page above it, the block's base, a doorbell past the page after a channel inside it: nothing mapped
+    maps = fake.maps;
+    for (const uint64_t bad : {scmi::kCpucpDcvsPage - 4, scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes, uint64_t(0x17840000), uint64_t(0x17841000)}) {
+      desc.chanAddr = bad;
+      desc.dbAddr = scmi::kMboxTx + 0x10;
+      map(desc);
+      CHECK(!mapped.ready() && fake.maps == maps && refused == bad && fake.live.empty());
+    }
+    desc.chanAddr = 0x17842040;
+    desc.dbAddr = scmi::kCpucpDcvsPage + scmi::kCpucpDcvsBytes;
+    map(desc);
+    CHECK(!mapped.ready() && fake.maps == maps && refused == desc.dbAddr && fake.live.empty());
+    // end to end, the firmware's answer as pad1 gave it (channel 0x17842040, the mailbox doorbell): described, mapped, ready, and its
+    // level set goes through the channel without a mailbox ring (the fake mapper's addresses are tokens: host words stand in for the page)
+    firmware.fastChanAddr = 0x17842040;
+    firmware.fastDbAddr = scmi::kMboxTx + scmi::kDoorbell;
+    readFastChannels(channel, domain, described);
+    map(described.set);
+    CHECK(described.set.valid && mapped.ready() && !refused && fake.maps == maps + 2 && fake.unmaps == maps && fake.live.size() == 2);
+    mapped.chan = &chan32;
+    mapped.db = &db32;
+    chan32 = 0xffffffffu;
+    const unsigned fastChannelRings = firmware.rings;
+    CHECK(setFastLevel(channel, &mapped, domain, 0, 1, false) == 0 && chan32 == 1 && firmware.rings == fastChannelRings);
+    fake.release();
+    CHECK(fake.unmaps == fake.maps && fake.live.empty());
+  };
+  checkDcvsPage();
+}
+
+[[gnu::noinline]] static void testScmiWrite64(const scmi::Domain &domain)
+{
+  volatile uint32_t chan64 = 0;
+  volatile uint64_t db64 = 0xa5a5000000000000ull;
+  scmi::FastChannel fc64{&chan64, &db64, 8, 0x12345678, 0xff00000000000000ull, 0};
+  CHECK(scmi::fastLevelSet(fc64, domain, 1, 10));
+  CHECK(chan64 == 0x202 && db64 == 0xa500000012345678ull);
+  scmi::FastChannel unavailable{};
+  CHECK(!scmi::fastLevelSet(unavailable, domain, 0, 20));
+  const auto readOnlyStorage = std::unique_ptr<scmi::Domain>(new scmi::Domain(domain));
+  auto &readOnly = *readOnlyStorage;
+  readOnly.canSet = false;
+  CHECK(!scmi::fastLevelSet(fc64, readOnly, 0, 20));
+}
+
+[[gnu::noinline]] static void testScmiPacing(Cpucp &firmware, scmi::Channel &channel, scmi::Domain &domain,
+                                                scmi::DomainFastChannels &described, volatile uint32_t &chan32,
+                                                volatile uint32_t &db32)
+{
+  // rate_limit is the whole 32-bit word (DEN0056 DESCRIBE_FASTCHANNEL): a 2 s limit is honoured, not wrapped to a small one
+  firmware.fastMessageAttrs = scmi::kMsgFastChannel;
+  firmware.fastAttributes = scmi::kFcDoorbell | (1u << 1);
+  firmware.fastChanSize = 4;
+  firmware.fastWords = 11;
+  firmware.fastRateLimitUs = 2000000;
+  readFastChannels(channel, domain, described);
+  CHECK(described.setStatus == 0 && described.set.valid && described.set.rateLimitUs == 2000000);
+  firmware.fastRateLimitUs = 0xf0000123u;
+  readFastChannels(channel, domain, described);
+  CHECK(described.set.valid && described.set.rateLimitUs == 0xf0000123u);
+  scmi::FastChannel paced{&chan32, &db32, 4, 0x12, 0xff00, 2000000};
+  firmware.now = 10000000;
+  CHECK(scmi::fastLevelSet(paced, domain, 1, firmware.now) && chan32 == 1);
+  firmware.now += 1999999;
+  CHECK(!scmi::fastLevelSet(paced, domain, 0, firmware.now) && chan32 == 1);
+  ++firmware.now;
+  CHECK(firmware.now - 10000000 == 2000000 && scmi::fastLevelSet(paced, domain, 0, firmware.now) && chan32 == 0);
+  paced.lastWriteUs = firmware.now;
+  const unsigned pacedRings = firmware.rings;
+  CHECK(setFastLevel(channel, &paced, domain, 0, 1, false) == 0);   // still limited: the mailbox carries it
+  CHECK(firmware.rings == pacedRings + 1 && firmware.current[0] == 1);
+}
+
+[[gnu::noinline]] static void testScmiWrites(Cpucp &firmware, scmi::Channel &channel, scmi::Domain &domain,
+                                                scmi::DomainFastChannels &described, volatile uint32_t &chan32,
+                                                volatile uint32_t &db32, const uint32_t &channelWord)
+{
+  testScmiWrite64(domain);
+  scmi::FastChannel unavailable{};
+  firmware.fastMessageAttrs = 0;
+  firmware.fastChanSize = 4;
+  firmware.fastChanAddr = reinterpret_cast<uintptr_t>(&channelWord);
+  firmware.fastWords = 11;
+  domain.levels[0].key = 0;
+  domain.levels[1].key = 1;
+  firmware.now = 0;
+  const auto fallback = setFastLevel(channel, &unavailable, domain, 0, 1, false);
+  CHECK(fallback == 0 && firmware.current[0] == 1);
+  scmi::FastChannel limited{&chan32, &db32, 4, 0x12, 0xff00, 100};
+  limited.wrote = true;
+  limited.lastWriteUs = firmware.now;
+  const unsigned rings = firmware.rings;
+  const auto limitedFallback = setFastLevel(channel, &limited, domain, 0, 0, false);
+  CHECK(limitedFallback == 0 && firmware.rings == rings + 1 && firmware.current[0] == 0);
+  const auto invalidFallback = setFastLevel(channel, nullptr, domain, 0, 2, false);
+  CHECK(invalidFallback == -2);
+  scmi::FastChannel noDoorbell{&chan32};
+  const unsigned before = firmware.rings;
+  CHECK(setFastLevel(channel, &noDoorbell, domain, 0, 1, false) == 0 && chan32 == 1);
+  CHECK(firmware.rings == before && channel.levelSetSpinUs == 0);
+
+  testScmiPacing(firmware, channel, domain, described, chan32, db32);
+}
+
+[[gnu::noinline]] static void testScmiFastChannels()
+{
+  alignas(8) uint32_t channelWord = 0;
+  alignas(8) uint64_t doorbell = 0xa5a5000000000000ull;
+  auto firmwareStorage = std::make_unique<Cpucp>();
+  auto &firmware = *firmwareStorage;
+  firmware.fastChanAddr = reinterpret_cast<uintptr_t>(&channelWord);
+  firmware.fastDbAddr = reinterpret_cast<uintptr_t>(&doorbell);
+  firmware.fastRateLimitUs = 100;
+  firmware.fastDbSet = 0x12;
+  firmware.fastDbPreserve = 0xff00;
+  const auto channelStorage = std::unique_ptr<scmi::Channel>(new scmi::Channel{});
+  auto &channel = *channelStorage;
+  channel.io = firmware.io();
+  auto domainStorage = std::make_unique<scmi::Domain>();
+  auto &domain = *domainStorage;
+  domain.attributes = scmi::kDomFastChannel;
+  domain.canSet = true;
+  domain.count = 2;
+  domain.levels[0].key = 0x101;
+  domain.levels[1].key = 0x202;
+
+  const auto describedStorage = std::unique_ptr<scmi::DomainFastChannels>(new scmi::DomainFastChannels{});
+  auto &described = *describedStorage;
+  readFastChannels(channel, domain, described);
+  CHECK(described.setStatus == 0 && described.set.valid && described.set.hasDoorbell);
+  CHECK(described.set.chanAddr == firmware.fastChanAddr && described.set.chanSize == 4);
+  CHECK(described.set.dbAddr == firmware.fastDbAddr && described.set.dbWidth == 2);
+  CHECK(described.set.rateLimitUs == 100 && described.set.dbSet == 0x12 && described.set.dbPreserve == 0xff00);
+  CHECK(described.getStatus == 0 && described.get.valid);
+
+  firmware.fastMessageAttrs = 0;
+  readFastChannels(channel, domain, described);
+  CHECK(described.setStatus == -1 && !described.set.valid);
+  firmware.fastMessageAttrs = scmi::kMsgFastChannel;
+  firmware.fastChanSize = 8;
+  readFastChannels(channel, domain, described);
+  CHECK(described.setStatus == -2 && !described.set.valid);
+  firmware.fastChanSize = 4;
+  firmware.fastWords = 10;
+  readFastChannels(channel, domain, described);
+  CHECK(described.setStatus == scmi::kErrShort && !described.set.valid);
+  firmware.fastWords = 11;
+  firmware.fastChanAddr = 0;
+  readFastChannels(channel, domain, described);
+  CHECK(described.setStatus == -2 && !described.set.valid);
+  firmware.fastChanAddr = reinterpret_cast<uintptr_t>(&channelWord);
+  firmware.fastDbAddr = 0;
+  readFastChannels(channel, domain, described);
+  CHECK(described.setStatus == -2 && !described.set.valid);
+  firmware.fastDbAddr = reinterpret_cast<uintptr_t>(&doorbell);
+  firmware.fastChanAddr += 1;
+  readFastChannels(channel, domain, described);
+  CHECK(described.setStatus == -2 && !described.set.valid);
+  firmware.fastChanAddr -= 1;
+  firmware.fastDbAddr += 1;
+  readFastChannels(channel, domain, described);
+  CHECK(described.setStatus == -2 && !described.set.valid);
+  firmware.fastDbAddr -= 1;
+  firmware.fastAttributes = scmi::kFcDoorbell | (3u << 1);
+  firmware.fastDbSet = 0x1234567800000012ull;
+  firmware.fastDbPreserve = 0xaabbccdd0000ff00ull;
+  readFastChannels(channel, domain, described);
+  CHECK(described.set.valid && described.set.dbWidth == 8 &&
+        described.set.dbSet == firmware.fastDbSet && described.set.dbPreserve == firmware.fastDbPreserve);
+  firmware.fastAttributes = 0;
+  firmware.fastWords = 5;
+  readFastChannels(channel, domain, described);
+  CHECK(described.set.valid && !described.set.hasDoorbell && !described.set.dbWidth);
+  firmware.fastStatus = -3;
+  readFastChannels(channel, domain, described);
+  CHECK(described.setStatus == -3 && !described.set.valid);
+  const unsigned discoveryRings = firmware.rings;
+  domain.attributes = 0;
+  readFastChannels(channel, domain, described);
+  CHECK(!described.get.valid && !described.set.valid && firmware.rings == discoveryRings);
+  domain.attributes = scmi::kDomFastChannel;
+  firmware.fastStatus = 0;
+
+  static volatile uint32_t chan32 = 0;
+  static volatile uint32_t db32 = 0xa5a5b600;
+  scmi::FastChannel fc32{&chan32, &db32, 4, 0x12, 0xff00, 100};
+  CHECK(scmi::fastLevelSet(fc32, domain, 1, 1000));
+  CHECK(chan32 == 0x202 && db32 == 0xb612);
+  CHECK(!scmi::fastLevelSet(fc32, domain, 0, 1050));
+  CHECK(!scmi::fastLevelSet(fc32, domain, 2, 1200));
+  CHECK(scmi::fastLevelSet(fc32, domain, 0, 1100) && chan32 == 0x101);
+
+  testScmiWrites(firmware, channel, domain, described, chan32, db32, channelWord);
+  testScmiMapping(firmware, channel, domain, described, chan32, db32, channelWord, doorbell);
 }
 
 // ------------------------------------------------------------------------------------------------------------- governor
 static const uint32_t kNcc1[16] = {1017600, 1228800, 1440000, 1651200, 1862400, 2073600, 2284800, 2496000,
                                    2707200, 2918400, 3129600, 3340800, 3552000, 3763200, 4089600, 4320000};
+
+[[gnu::noinline]] static unsigned chooseLevel(Governor &governor, const TickInput &input)
+{
+  return governor.tick(input);
+}
 
 static TickInput tick(uint32_t busy, PowerSource p = PowerSource::battery) { return {busy, p}; }
 static ThermalInput cool() { return {true, -300, -250, false}; }        // 75 C on a 105 C trip
@@ -877,18 +961,20 @@ static ThermalInput between() { return {true, -20, 30, false}; }       // 103 C:
 static ThermalInput cut() { return {true, 150, 200, true}; }
 
 // P9 (2026-11-12): the load window leaves PianoThermal's own time out, and the window with the clock measurement makes no decision.
-static void testLoadWindow()
+[[gnu::noinline]] static void testLoadWindow()
 {
   CHECK(busyPermilleActive(100, 75, 0) == 750 && busyPermilleActive(100, 75, 25) == 500);
   CHECK(busyPermilleActive(100, 25, 25) == 0 && busyPermilleActive(100, 25, 200) == 0);   // own time >= active: 0, no wrap
   CHECK(busyPermilleActive(100, 0, 5) == 0 && busyPermilleActive(0, 0, 0) == 0 && busyPermilleActive(0, 50, 0) == 0);
   CHECK(busyPermilleActive(100, 100, 0) == 1000 && busyPermilleActive(100, 150, 0) == 1000);   // more active than wall: full, not >1000
   const uint64_t ms = 1000000;
-  CoreLoad fastest;
+  auto fastestStorage = std::make_unique<CoreLoad>();
+  auto &fastest = *fastestStorage;
   CHECK(fastest.read(0, 0, 0, false) == -1);
   for (unsigned i = 1; i <= 12; ++i) CHECK(fastest.read(i * 4 * ms, 0, 0, false) == -1);
   CHECK(fastest.read(13 * 4 * ms, 0, 0, false) == 0);   // the supported 4 ms minimum poll still fills 50 ms
-  CoreLoad c;
+  auto cStorage = std::make_unique<CoreLoad>();
+  auto &c = *cStorage;
   CHECK(c.read(0, 0, 0, false) == -1);                               // the first reading only starts the window
   // a core idle but for the governor's own 10 ms polls (100 us each over 100 ms: 1 ms; the scheduler books them as active): 0 busy
   CHECK(c.read(100 * ms, 1 * ms, 1 * ms, false) == 0);
@@ -918,7 +1004,8 @@ static void testLoadWindow()
   // the governor: a tick without a busy figure is no decision (enforce only); the old code made it a 0 % tick, a step down
   GovernorConfig gv;
   gv.externalKhz = capKhz(4089);
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, gv, kNcc1, 16, 14, 14);
   for (int i = 0; i < 2; ++i) CHECK(g.enforce(PowerSource::external) == 14);
   CHECK(g.tick({1000, PowerSource::external}) == 14 && g.level() == 14);
@@ -944,89 +1031,112 @@ static GovernorConfig highPower()
   return gv;
 }
 
-static void testActiveTicks()
+[[gnu::noinline]] static int32_t readLoad(CoreLoad &load, uint64_t now, uint64_t active, uint64_t own, bool rebase)
+{
+  return load.read(now, active, own, rebase);
+}
+
+[[gnu::noinline]] static void testActiveTicks()
 {
   // (a) the captured display-on desktop idle: the idle ticks undercount (4 of the 100 in a second) while the active ticks are 1-3 %.
   const TickShape shape = {1, 1, 0, 4};
   const uint64_t activeNs = (shape.user + shape.sys + shape.nice) * kTickNs;
   CHECK(legacyBusy(kWindowNs, shape.idle * kTickNs, 0) == 960);   // the old formula: ~96 % busy on an idle core
-  Governor oldG, newG;
+  auto oldGStorage = std::make_unique<Governor>();
+  auto &oldG = *oldGStorage;
+  auto newGStorage = std::make_unique<Governor>();
+  auto &newG = *newGStorage;
   oldG.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 15);
   newG.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 15);
-  CoreLoad load;
-  CHECK(load.read(0, 0, 0, false) == -1);
+  auto loadStorage = std::make_unique<CoreLoad>();
+  auto &load = *loadStorage;
+  CHECK(readLoad(load, 0, 0, 0, false) == -1);
   for (int i = 1; i <= 6; ++i) {
-    const int32_t b = load.read(i * kWindowNs, i * activeNs, 0, false);
+    const int32_t b = readLoad(load, i * kWindowNs, i * activeNs, 0, false);
     CHECK(b == 20);                                                     // 2 ticks in 100: 20 per mille
-    oldG.tick(tick(legacyBusy(kWindowNs, shape.idle * kTickNs, 0), PowerSource::external));
-    newG.tick(tick(uint32_t(b), PowerSource::external));
+    chooseLevel(oldG, tick(legacyBusy(kWindowNs, shape.idle * kTickNs, 0), PowerSource::external));
+    chooseLevel(newG, tick(uint32_t(b), PowerSource::external));
     if (i < 3) CHECK(newG.level() == 15);                              // downTicks (3): two low ticks hold
   }
   CHECK(oldG.level() == 15);                                           // before: pinned at the top for ever
   CHECK(newG.level() == 0);                                            // after: the slowest after the third tick
   // the down-step is on the third tick exactly
-  Governor g3;
+  auto g3Storage = std::make_unique<Governor>();
+  auto &g3 = *g3Storage;
   g3.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 15);
-  CHECK(g3.tick(tick(20, PowerSource::external)) == 15 && g3.tick(tick(20, PowerSource::external)) == 15);
-  CHECK(g3.tick(tick(20, PowerSource::external)) == 0);
+  CHECK(chooseLevel(g3, tick(20, PowerSource::external)) == 15 && chooseLevel(g3, tick(20, PowerSource::external)) == 15);
+  CHECK(chooseLevel(g3, tick(20, PowerSource::external)) == 0);
   // the pad1 dark-idle shape of the live check (200.77 ticks in 2.007652 s): the active ticks alone give the true 25 / 9 per mille
   const uint64_t wall = 2007652000ull;
   CHECK(busyPermilleActive(wall, 5 * kTickNs, 0) == 24 && busyPermilleActive(wall, 2 * kTickNs, 0) == 9);
   CHECK(busyPermilleActive(wall, 0, 0) == 0);
   // an idle that undercounts changes nothing: the same active ticks with any idle give the same busy (idle is not an input)
-  CoreLoad l2;
-  l2.read(0, 0, 0, false);
-  CHECK(l2.read(kWindowNs, 3 * kTickNs, 0, false) == 30);
+  auto l2Storage = std::make_unique<CoreLoad>();
+  auto &l2 = *l2Storage;
+  readLoad(l2, 0, 0, 0, false);
+  CHECK(readLoad(l2, kWindowNs, 3 * kTickNs, 0, false) == 30);
 
   // (b) own time over the active time: 0, not an unsigned wrap
-  CoreLoad s;
-  s.read(0, 0, 0, false);
-  CHECK(s.read(kWindowNs, 2 * kTickNs, 50 * 1000000ull, false) == 0);          // 20 ms active, 50 ms own
-  CHECK(s.read(2 * kWindowNs, 4 * kTickNs, 100 * 1000000ull, false) == 0);     // 20 ms active, 50 ms own again
-  CHECK(s.read(3 * kWindowNs, 24 * kTickNs, 100 * 1000000ull, false) == 200);  // then 200 ms of real work, no own time
+  auto sStorage = std::make_unique<CoreLoad>();
+  auto &s = *sStorage;
+  readLoad(s, 0, 0, 0, false);
+  CHECK(readLoad(s, kWindowNs, 2 * kTickNs, 50 * 1000000ull, false) == 0);          // 20 ms active, 50 ms own
+  CHECK(readLoad(s, 2 * kWindowNs, 4 * kTickNs, 100 * 1000000ull, false) == 0);     // 20 ms active, 50 ms own again
+  CHECK(readLoad(s, 3 * kWindowNs, 24 * kTickNs, 100 * 1000000ull, false) == 200);  // then 200 ms of real work, no own time
   CHECK(busyPermilleActive(kWindowNs, 10 * kTickNs, 10 * kTickNs) == 0 && busyPermilleActive(kWindowNs, 0, UINT64_MAX) == 0);
   CHECK(busyPermilleActive(kWindowNs, 10 * kTickNs, 9 * kTickNs) == 10);       // active just over own: the difference
 
+}
+
+[[gnu::noinline]] static void testActiveTicksRamp()
+{
   // (c) 80-100 % active: the instant ramp, from the bottom to the ceiling on the first tick
   const uint32_t actives[] = {90, 95, 100};
   for (uint32_t ticks : actives) {
-    CoreLoad r;
-    r.read(0, 0, 0, false);
-    const int32_t b = r.read(kWindowNs, ticks * kTickNs, 0, false);
+    auto rStorage = std::make_unique<CoreLoad>();
+    auto &r = *rStorage;
+    readLoad(r, 0, 0, 0, false);
+    const int32_t b = readLoad(r, kWindowNs, ticks * kTickNs, 0, false);
     CHECK(b == int32_t(ticks * 10));
-    Governor up;
+    auto upStorage = std::make_unique<Governor>();
+    auto &up = *upStorage;
     up.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 0);
-    CHECK(up.tick(tick(uint32_t(b), PowerSource::external)) == 15);
+    CHECK(chooseLevel(up, tick(uint32_t(b), PowerSource::external)) == 15);
   }
   {
-    CoreLoad r;
-    r.read(0, 0, 0, false);
-    const int32_t b = r.read(kWindowNs, 80 * kTickNs, 0, false);
+    auto rStorage = std::make_unique<CoreLoad>();
+    auto &r = *rStorage;
+    readLoad(r, 0, 0, 0, false);
+    const int32_t b = readLoad(r, kWindowNs, 80 * kTickNs, 0, false);
     CHECK(b == 800);
-    Governor top;
+    auto topStorage = std::make_unique<Governor>();
+    auto &top = *topStorage;
     top.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 15);
-    CHECK(top.tick(tick(uint32_t(b), PowerSource::external)) == 15 && top.tick(tick(uint32_t(b), PowerSource::external)) == 15 &&
-          top.tick(tick(uint32_t(b), PowerSource::external)) == 15);   // 80 % at the top holds it (no down-step)
+    CHECK(chooseLevel(top, tick(uint32_t(b), PowerSource::external)) == 15 && chooseLevel(top, tick(uint32_t(b), PowerSource::external)) == 15 &&
+          chooseLevel(top, tick(uint32_t(b), PowerSource::external)) == 15);   // 80 % at the top holds it (no down-step)
   }
   // more active ticks than wall time (the 10 ms quantisation): full, never over 1000
-  CoreLoad q;
-  q.read(0, 0, 0, false);
-  CHECK(q.read(kWindowNs / 2, 100 * kTickNs, 0, false) == 1000);
+  auto qStorage = std::make_unique<CoreLoad>();
+  auto &q = *qStorage;
+  readLoad(q, 0, 0, 0, false);
+  CHECK(readLoad(q, kWindowNs / 2, 100 * kTickNs, 0, false) == 1000);
   // the boost floors are the governor's own (Governor floor): an idle window under a floor stays at the floor
   GovernorConfig fl = highPower();
   fl.floorKhz = 1958400;
-  Governor f;
+  auto fStorage = std::make_unique<Governor>();
+  auto &f = *fStorage;
   f.init(CpuMode::govern, fl, kNcc1, 16, 15, 15);
-  for (int i = 0; i < 4; ++i) f.tick(tick(20, PowerSource::external));
+  for (int i = 0; i < 4; ++i) chooseLevel(f, tick(20, PowerSource::external));
   CHECK(f.khz(f.level()) >= 1958400);
 
   // (d) zero or tiny wall, a wrapped counter, a backwards clock: no decision (-1) or 0, never a division by zero
-  CoreLoad z;
-  CHECK(z.read(5 * kWindowNs, 7 * kTickNs, 0, false) == -1);
-  CHECK(z.read(5 * kWindowNs, 9 * kTickNs, 0, false) == -1);       // wall 0
-  CHECK(z.read(5 * kWindowNs + 1, 9 * kTickNs, 0, false) == -1);   // wall 1 ns: no decision yet
-  CHECK(z.read(5 * kWindowNs + 2, 8 * kTickNs, 0, false) == -1);   // active went backwards (counter wrap)
-  CHECK(z.read(5 * kWindowNs + 1, 8 * kTickNs, 0, false) == -1);   // wall went backwards
+  auto zStorage = std::make_unique<CoreLoad>();
+  auto &z = *zStorage;
+  CHECK(readLoad(z, 5 * kWindowNs, 7 * kTickNs, 0, false) == -1);
+  CHECK(readLoad(z, 5 * kWindowNs, 9 * kTickNs, 0, false) == -1);       // wall 0
+  CHECK(readLoad(z, 5 * kWindowNs + 1, 9 * kTickNs, 0, false) == -1);   // wall 1 ns: no decision yet
+  CHECK(readLoad(z, 5 * kWindowNs + 2, 8 * kTickNs, 0, false) == -1);   // active went backwards (counter wrap)
+  CHECK(readLoad(z, 5 * kWindowNs + 1, 8 * kTickNs, 0, false) == -1);   // wall went backwards
   CHECK(busyPermilleActive(0, 1, 0) == 0 && busyPermilleActive(1, 0, 0) == 0 && busyPermilleActive(1, kTickNs, 0) == 1000);
   CHECK(busyPermilleActive(1, UINT64_MAX, 0) == 1000 && busyPermilleActive(UINT64_MAX, UINT64_MAX, 1) == 1000);
 }
@@ -1046,9 +1156,11 @@ struct QuantizedRun {
 
 static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, QuantizedCounter system = {})
 {
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, highPower(), kNcc1, 16, 15, boot);
-  CoreLoad load;
+  auto loadStorage = std::make_unique<CoreLoad>();
+  auto &load = *loadStorage;
   CHECK(load.read(0, 0, 0, false) == -1);
   QuantizedRun run;
   for (uint64_t atMs = 5; atMs <= 1000; atMs += 5) {
@@ -1069,7 +1181,7 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   return run;
 }
 
-static void testQuantized5msPolling()
+[[gnu::noinline]] static void testQuantized5msPolling()
 {
   // Fail-before on r1: one 10 ms tick in a 5 ms sample clamps to 1000 permille, hits hispeed and clears the 100 ms down hold.
   // At 2 % it reaches the ceiling on every tick; at 15 % the ticks arrive often enough to pin the governor there.
@@ -1085,10 +1197,12 @@ static void testQuantized5msPolling()
     CHECK(heavy.finalLevel == 15);
   }
   // Boost floors do not wait for a load window: even the initial 5 ms poll, whose CoreLoad read has no decision, enforces one.
-  Governor boost;
+  auto boostStorage = std::make_unique<Governor>();
+  auto &boost = *boostStorage;
   boost.init(CpuMode::govern, highPower(), kNcc1, 16, 15, 0);
   boost.setBoostFloor(1958400);
-  CoreLoad idle;
+  auto idleStorage = std::make_unique<CoreLoad>();
+  auto &idle = *idleStorage;
   CHECK(idle.read(0, 0, 0, false) == -1);
   for (uint64_t atMs = 5; atMs <= 250; atMs += 5) {
     if (atMs == 100) boost.setBoostFloor(0);
@@ -1103,7 +1217,7 @@ static void testQuantized5msPolling()
   CHECK(boost.level() == 0);   // releasing the floor still uses the ordinary 100 ms down hold
 }
 
-static void testIndependentActiveTicks()
+[[gnu::noinline]] static void testIndependentActiveTicks()
 {
   // 10% USER + 10% SYSTEM truncates to a pair of ticks every 100 ms. Offset SYSTEM far enough to move its tick one
   // poll or 40 ms earlier. Cover 25% total load as well (two ticks every 80 ms when aligned).
@@ -1125,12 +1239,13 @@ static void testIndependentActiveTicks()
   CHECK(offset.firstCeilingMs == 30 && offset.finalLevel == 15);
 }
 
-static void testGovernor()
+[[gnu::noinline]] static void testGovernor()
 {
   CHECK(capKhz(1785) == 1785999 && capKhz(0) == 0);
   GovernorConfig gc;
   gc.capKhz = capKhz(1958);
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   // fixed: the fastest level <= 1958 MHz (1862.4 here), whatever the load or the power source
   g.init(CpuMode::fixed, gc, kNcc1, 16, 14, 15);
   CHECK(g.tick(tick(0)) == 4 && g.tick(tick(1000, PowerSource::external)) == 4 && g.enforce(PowerSource::battery) == 4);
@@ -1222,12 +1337,14 @@ static void testGovernor()
   CHECK(g.level() == 14);
 }
 
-static void testScmiRetry()
+[[gnu::noinline]] static void testScmiRetry()
 {
-  Cpucp firmware;
+  auto firmwareStorage = std::make_unique<Cpucp>();
+  auto &firmware = *firmwareStorage;
   scmi::Channel channel;
   channel.io = firmware.io();
-  scmi::Domain domain;
+  auto domainStorage = std::make_unique<scmi::Domain>();
+  auto &domain = *domainStorage;
   CHECK(scmi::describeDomain(channel, firmware.version, 1, domain, describeReply) == 0);
   auto &current = firmware.current[1];
   current = domain.sustained;
@@ -1295,10 +1412,11 @@ static void testScmiRetry()
   CHECK(retry.shouldRequest(cached, 0, 0, 10));
 }
 
-static void testThermalBoostHandoffs()
+[[gnu::noinline]] static void testThermalBoostHandoffs()
 {
   const uint32_t levels[] = {384000, 748800, 1363200, 1785600, 2400000, 2745600, 3532800};
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   GovernorConfig config;
   g.init(CpuMode::report, config, levels, 7, 6, 5);
   ScmiRetry retry;
@@ -1337,11 +1455,12 @@ static void testThermalBoostHandoffs()
   CHECK(!burst.tick(bc, 100, true, true, true, 40000, false));        // first poll after wake only rebases
 }
 
-static void testWakeLoadHistory()
+[[gnu::noinline]] static void testWakeLoadHistory()
 {
   GovernorConfig config;
   config.downTicks = 2;
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, config, kNcc1, 16, 14, 14);
   CHECK(g.tick(tick(600, PowerSource::external)) == 14 && g.rawWant() > 0);
   perf::WaltCore walt;
@@ -1369,10 +1488,11 @@ static void testWakeLoadHistory()
 // piano-cpufreq-boost (2026-11-14): the sustained level in every mode until the end, the thermal limit on top, a cap if given; the
 // step machine boosts until endMs, ends once, then nothing; 0 = off. Its own thermal back-off (2026-11-15, ufs5r3): the hottest
 // CPU reading steps a sticky cap one level down at 88 C, ends the boost at 90 C, and never raises the cap again this boot.
-static void testBoost()
+[[gnu::noinline]] static void testBoost()
 {
   GovernorConfig gc;
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::report, gc, kNcc1, 16, 14, 0);   // report mode at the slowest level (cluster 1 as the boot stages leave it)
   CHECK(g.sustained() == 14 && g.boostLevel(0) == 14);                    // 4089.6 MHz, not the 4320 boost level
   CHECK(g.boostLevel(capKhz(3000)) == 9 && g.boostLevel(capKhz(1000)) == 0);   // 2918.4 MHz; under the slowest: the slowest
@@ -1384,7 +1504,8 @@ static void testBoost()
   CHECK(g.limit() == 10 && g.boostLevel(0) == 10 && g.boostLevel(capKhz(2100)) == 5);   // the thermal limit wins
   g.thermal(cut(), t += 1);
   CHECK(g.boostLevel(0) == 0);
-  Governor f;
+  auto fStorage = std::make_unique<Governor>();
+  auto &f = *fStorage;
   gc.capKhz = capKhz(1958);
   f.init(CpuMode::fixed, gc, kNcc1, 16, 14, 4);
   CHECK(f.boostLevel(0) == 14 && f.tick(tick(0)) == 4);   // the boost ignores the mode's cap; after it the fixed level again
@@ -1415,7 +1536,8 @@ static void testBoost()
   CHECK(boostBackoff(b0, 900, 110) == BoostBackoffEvent::end);
   // the cap those events step (boostLevel's maxLevel): under the sustained level and the -cap, still under the thermal limit,
   // and sticky — the cluster limit releases under hot - 5, the boost cap must not follow it up again
-  Governor cg;
+  auto cgStorage = std::make_unique<Governor>();
+  auto &cg = *cgStorage;
   cg.init(CpuMode::report, GovernorConfig{}, kNcc1, 16, 14, 0);
   CHECK(cg.boostLevel(0) == cg.boostLevel(0, 15) && cg.boostLevel(0, 10) == 10);   // no cap given: the same; else the cap's level
   CHECK(cg.boostLevel(capKhz(3000), 20) == 9 && cg.boostLevel(capKhz(3000), 5) == 5);   // the tighter of -cap and the cap
@@ -1428,25 +1550,29 @@ static void testBoost()
   cg.thermal(cool(), ct + 2000);
   CHECK(cg.limit() > 5 && cg.boostLevel(0, 6) == 6);         // the limit released; the sticky cap holds the boost at 6
   // cpuHottest (Cluster.h): the CPU zones of BOTH clusters, never the GPU/NSP ones; false when none is usable
-  TsensModel model;
+  const auto modelStorage = std::unique_ptr<TsensModel>(new TsensModel{});
+  auto &model = *modelStorage;
   model.all(400);                                           // 40 C everywhere
   model.status[2][5] = statusWord(950, true);               // a GPU sensor at 95 C: not a CPU zone
   model.status[0][7] = statusWord(872, true);               // cpu-0-3-0 at 87.2 C
   model.status[1][3] = statusWord(886, true);               // cpu-1-1-1 at 88.6 C: the hottest CPU zone
-  Monitor mon;
+  auto monStorage = std::make_unique<Monitor>();
+  auto &mon = *monStorage;
   mon.poll(model.io());
   int32_t hd = -32768;
   CHECK(cpuHottest(mon, hd) && hd == 886);
-  TsensModel cold;
+  const auto coldStorage = std::unique_ptr<TsensModel>(new TsensModel{});
+  auto &cold = *coldStorage;
   for (unsigned mc = 0; mc < kControllers; ++mc)
     for (unsigned ms = 0; ms < kMaxSensors; ++ms) cold.status[mc][ms] = statusWord(0, false);   // nothing VALID
-  Monitor m2;
+  auto m2Storage = std::make_unique<Monitor>();
+  auto &m2 = *m2Storage;
   m2.poll(cold.io());
   int32_t h2 = -32768;
   CHECK(!cpuHottest(m2, h2) && h2 == -32768);               // no usable reading: false, deci untouched
 }
 
-static void testProfileAndSleep()
+[[gnu::noinline]] static void testProfileAndSleep()
 {
   CHECK(profileValid(0) && profileValid(1) && profileValid(2) && profileValid(3) && !profileValid(4) && !profileValid(~uintptr_t(0)));
   CHECK(kProfileMax == 3 && !strcmp(profileName(Profile::performance), "High Power"));
@@ -1486,7 +1612,8 @@ static void testProfileAndSleep()
   gv.batteryKhz = capKhz(1958);
   gv.externalKhz = capKhz(4089);
   gv.hispeedKhz = 1800000;
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, gv, kNcc1, 16, 14, 0);
   // on external power: Balanced by the source; Power Saver forces the battery cap at once (enforce), Balanced lifts it again
   for (int i = 0; i < 5; ++i) g.tick(tick(1000, profilePower(PowerSource::external, Profile::bySource)));
@@ -1543,11 +1670,13 @@ static void testProfileAndSleep()
 }
 
 // ------------------------------------------------------------------------------------------------------------- cluster
-static void testCluster()
+[[gnu::noinline]] static void testCluster()
 {
-  TsensModel model;
+  const auto modelStorage = std::unique_ptr<TsensModel>(new TsensModel{});
+  auto &model = *modelStorage;
   model.all(450);
-  Monitor m;
+  auto mStorage = std::make_unique<Monitor>();
+  auto &m = *mStorage;
   ClusterTrips trips;
   m.poll(model.io());
   ThermalInput in = clusterThermal(m, 0, trips, false);
@@ -1637,7 +1766,8 @@ static void testCluster()
   GovernorConfig gv;
   gv.externalKhz = capKhz(3532);
   gv.stepMs = 10;
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, gv, kNcc1, 16, 14, 14);
   model.all(450);
   model.status[1][2] = statusWord(910, true);
@@ -1646,14 +1776,15 @@ static void testCluster()
   for (int i = 0; i < 5; ++i, t += 10) g.thermal(clusterThermal(m, 1, ceiling, false), t);
   CHECK(g.limit() == 10 && g.enforce(PowerSource::external) == 10);
   // with the stock trips the same reading changes nothing (the old behaviour)
-  Governor old;
+  auto oldStorage = std::make_unique<Governor>();
+  auto &old = *oldStorage;
   old.init(CpuMode::govern, gv, kNcc1, 16, 14, 14);
   for (int i = 0; i < 5; ++i, t += 10) old.thermal(clusterThermal(m, 1, trips, false), t);
   CHECK(old.limit() == 15);
 }
 
 // ------------------------------------------------------------------------------------------------------------- interrupts, polling
-static void testInterruptsAndPolling()
+[[gnu::noinline]] static void testInterruptsAndPolling()
 {
   CHECK(lowerIntBits(15) == 0x7fff && lowerIntBits(16) == 0xffff && lowerIntBits(7) == 0x7f && upperIntBits(9) == 0x1ff0000);
   const uint32_t ul = encodeUpperLower(700, 850);
@@ -1668,9 +1799,11 @@ static void testInterruptsAndPolling()
   sm = suspendMask(0x80000001u, 9, false);
   CHECK(sm.mask == (0x80000000u | 0x1ffu) && sm.clear == 0x1ff);
   // poll tiers
-  TsensModel model;
+  const auto modelStorage = std::unique_ptr<TsensModel>(new TsensModel{});
+  auto &model = *modelStorage;
   model.all(450);
-  Monitor m;
+  auto mStorage = std::make_unique<Monitor>();
+  auto &m = *mStorage;
   ClusterTrips trips;
   m.poll(model.io());
   CHECK(pollTier(m, trips, false, false, 700) == Poll::base);
@@ -1705,12 +1838,14 @@ static void testInterruptsAndPolling()
   CHECK(!strcmp(pollName(Poll::clock), "clock") && !strcmp(pollName(Poll::fast), "fast") && kPollTiers == 4);
 }
 
-static void testSensorFaults()
+[[gnu::noinline]] static void testSensorFaults()
 {
-  Scene scene;
+  auto sceneStorage = std::make_unique<Scene>();
+  auto &scene = *sceneStorage;
   CHECK(scene.step(0, 1, 1120).after == State::passive);
   GovernorConfig config;
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, config, kNcc1, 16, 14, 14);
   for (unsigned fault = 0; fault < 3; ++fault) {
     scene.model.all(450);
@@ -1735,7 +1870,8 @@ static void testSensorFaults()
   CHECK(!g.thermal(clusterThermal(scene.m, 0, {}, false), scene.now + 999));
   CHECK(g.thermal(clusterThermal(scene.m, 0, {}, false), scene.now + 1000) && g.limit() == 1);
 
-  Scene hot;
+  auto hotStorage = std::make_unique<Scene>();
+  auto &hot = *hotStorage;
   CHECK(hot.step(2, 3, 1150).criticalPending);
   hot.model.status[2][3] = statusWord(1150, false);
   for (unsigned i = 0; i <= kStalePolls; ++i) {
@@ -1757,7 +1893,7 @@ static void printMap()
     }
 }
 
-static void testAndroidCpuStep()
+[[gnu::noinline]] static void testAndroidCpuStep()
 {
   const uint32_t little[] = {384000, 1785600, 2400000, 2745600, 3532800};
   const uint32_t prime[] = {1017600, 1958400, 2438400, 2649600, 4089600, 4320000};
@@ -1772,7 +1908,8 @@ static void testAndroidCpuStep()
   config.capKhz = capKhz(2400);
   config.batteryKhz = 1785999;
   config.externalKhz = 3532999;
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, config, little, 5, 4, 2);
   AndroidCpuInput in{true, false, true, true, false, false, PowerSource::external, Profile::bySource, 0};
   auto selection = [&] {
@@ -1885,19 +2022,22 @@ static void testAndroidCpuStep()
     CHECK(g.ceiling(PowerSource::external) == 0);
   }
 
-  Cpucp firmware;
+  auto firmwareStorage = std::make_unique<Cpucp>();
+  auto &firmware = *firmwareStorage;
   firmware.khz[0].assign(little, little + 5);
   firmware.khz[1].assign(prime, prime + 6);
-  scmi::Channel channel;
+  auto channelStorage = std::make_unique<scmi::Channel>();
+  auto &channel = *channelStorage;
   channel.io = firmware.io();
   for (unsigned d = 0; d < 2; ++d) {
     firmware.current[d] = 2;
-    scmi::Domain domain;
+    auto domainStorage = std::make_unique<scmi::Domain>();
+    auto &domain = *domainStorage;
     CHECK(!scmi::describeDomain(channel, firmware.version, d, domain, describeReply) && domain.indexing);
-    uint32_t frequencies[scmi::kMaxLevels]{};
+    auto frequencies = std::make_unique<uint32_t[]>(scmi::kMaxLevels);
     for (unsigned i = 0; i < domain.count; ++i) frequencies[i] = domain.levels[i].khz;
     config.capKhz = capKhz(d ? 2438 : 2400);
-    g.init(CpuMode::govern, config, frequencies, domain.count, domain.sustained, firmware.current[d]);
+    g.init(CpuMode::govern, config, frequencies.get(), domain.count, domain.sustained, firmware.current[d]);
     g.selectAndroidCap(kAndroidNextKhz[d]);
     const unsigned want = g.tick(tick(1000, PowerSource::external));
     CHECK(frequencies[want] == kAndroidNextKhz[d] && domain.levels[want].key == 3);
@@ -1916,7 +2056,7 @@ static void testAndroidCpuStep()
 
 // The stock-level policy (Perf.h, 2026-11-22): the virtual skin, the step tables with hysteresis, the onset burst, and the
 // Governor's runtime caps (machdep.piano_cpufreq_perf 0 = the v13.1x caps, 1 = profile + perf cap).
-static void testPerf()
+[[gnu::noinline]] static void testPerf()
 {
   using namespace pianothermal::perf;
   // Virtual skin uses the stock sum, with a specific exception for the DSP-owned charger pin.
@@ -1982,7 +2122,8 @@ static void testPerf()
   gc.batteryKhz = capKhz(1958);
   gc.externalKhz = capKhz(4089);
   gc.hispeedKhz = 1800000;
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, gc, ncc1, 16, 13, 0);
   g.setRuntimeCaps(true, capKhz(2438), 0);
   CHECK(g.khz(g.ceiling(PowerSource::external)) == 2438400 && g.khz(g.ceiling(PowerSource::battery)) == 1958400);
@@ -2010,7 +2151,8 @@ static void testPerf()
   // mode 2: over sustained only while asked, still under the power cap and the thermal limit
   GovernorConfig g2c = gc;
   g2c.externalKhz = capKhz(4320);
-  Governor g2;
+  auto g2Storage = std::make_unique<Governor>();
+  auto &g2 = *g2Storage;
   g2.init(CpuMode::govern, g2c, ncc1, 16, 13, 0);
   g2.setRuntimeCaps(false, 0, 0, false);
   CHECK(g2.khz(g2.ceiling(PowerSource::external)) == 4089600);
@@ -2029,7 +2171,8 @@ static void testPerf()
   // limit stay on top; the cluster whose sustained level is its top (NCC0 3532.8) is not lifted past it.
   GovernorConfig hc = gc;
   hc.externalKhz = capKhz(4320);
-  Governor h;
+  auto hStorage = std::make_unique<Governor>();
+  auto &h = *hStorage;
   h.init(CpuMode::govern, hc, ncc1, 16, 13, 0);
   const PowerSource hpPower = profilePower(PowerSource::battery, Profile::performance);
   HighPowerCap hp = highPowerCap(capKhz(4320), false);
@@ -2052,14 +2195,15 @@ static void testPerf()
                            2918400, 3072000, 3321600, 3532800};
   GovernorConfig hc0 = hc;
   hc0.externalKhz = capKhz(3532);
-  Governor h0;
+  auto h0Storage = std::make_unique<Governor>();
+  auto &h0 = *h0Storage;
   h0.init(CpuMode::govern, hc0, ncc0, 16, 15, 0);
   h0.setRuntimeCaps(false, 0, capKhz(3532), true);
   CHECK(h0.khz(h0.ceiling(hpPower)) == 3532800);
 }
 
 // The launch / input boosts (Perf.h, 2026-11-22): the exec path filter, the app name, which boost holds, and the Governor's floor.
-static void testBoosts()
+[[gnu::noinline]] static void testBoosts()
 {
   using namespace pianothermal::perf;
   CHECK(isAppLaunchPath("/System/Applications/Calculator.app/Contents/MacOS/Calculator"));
@@ -2113,7 +2257,8 @@ static void testBoosts()
   GovernorConfig gc;
   gc.batteryKhz = capKhz(1958);
   gc.externalKhz = capKhz(4089);
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, gc, ncc1, 16, 13, 0);
   g.setRuntimeCaps(false, 0, 3072000);
   CHECK(g.khz(g.enforce(PowerSource::external)) == 1017600);
@@ -2135,7 +2280,8 @@ static void testBoosts()
   g.setRuntimeCaps(false, 0, capKhz(4089));
   for (uint64_t ms = 0; ms < 60; ms += 10) g.thermal(hot, 1 + ms);
   CHECK(g.khz(g.enforce(PowerSource::external)) == g.khz(g.limit()) && g.limit() < 13);   // the thermal limit caps the pin
-  Governor legacy;
+  auto legacyStorage = std::make_unique<Governor>();
+  auto &legacy = *legacyStorage;
   legacy.init(CpuMode::fixed, gc, ncc1, 16, 13, 0);
   legacy.setBoostFloor(4089000);
   CHECK(legacy.boostFloorKhz() == 0);                                     // not in fixed mode
@@ -2144,7 +2290,7 @@ static void testBoosts()
 // The full table (Perf.h fullopp, 2026-11-22 22:43): the stock scenes (normal, nolimits) and their boost limits, the battery limit,
 // the scene cap with the battery limit on top, the WALT-like demand, the Governor's demand decision, the thermal limit's release
 // rate, and the sweep pin (floor = ceiling, over sustained, the thermal limit on top).
-static void testFullopp()
+[[gnu::noinline]] static void testFullopp()
 {
   using namespace pianothermal::perf;
   const SceneTable normal = sceneTable(perf::Scene::normal), nolimits = sceneTable(perf::Scene::nolimits);
@@ -2186,7 +2332,8 @@ static void testFullopp()
   GovernorConfig gc;
   gc.externalKhz = capKhz(4320);
   gc.hispeedKhz = 1800000;
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, gc, ncc1, 16, 13, 0);
   g.setRuntimeCaps(false, 0, capKhz(4320), true);
   CHECK(g.khz(g.tick({100, PowerSource::external, 2000000})) == 2649600);   // 2.0 GHz of work / 0.8 = 2.5 GHz -> 2649.6
@@ -2198,7 +2345,8 @@ static void testFullopp()
   CHECK(g.khz(g.tick({1000, PowerSource::external, 4320000})) == 4320000);  // the full table: over sustained, to the top
   CHECK(g.khz(g.tick({0, PowerSource::external, 0})) == 1017600);           // no demand: the busy path (0 % -> the slowest)
   // the release rate: the stock rule's faster release (riseMs 100) against the 1 s default
-  Governor r;
+  auto rStorage = std::make_unique<Governor>();
+  auto &r = *rStorage;
   r.init(CpuMode::govern, gc, ncc1, 16, 13, 15);
   ThermalInput hot{true, 1, 1, false}, cool{true, -100, -10, false};
   for (uint64_t ms = 10; ms <= 50; ms += 10) r.thermal(hot, ms);
@@ -2209,7 +2357,8 @@ static void testFullopp()
   CHECK(!r.thermal(cool, 150) && r.thermal(cool, 200) && r.limit() == low + 1);
   CHECK(r.thermal(cool, 300) && r.limit() == low + 2);
   // the sweep pin: floor = ceiling = the level (over sustained when asked), the thermal limit on top, the power cap on top
-  Governor p;
+  auto pStorage = std::make_unique<Governor>();
+  auto &p = *pStorage;
   p.init(CpuMode::govern, gc, ncc1, 16, 13, 0);
   p.setBoostFloor(4204800);
   p.setRuntimeCaps(false, 0, 4204800, true);
@@ -2221,7 +2370,8 @@ static void testFullopp()
   CHECK(p.khz(p.enforce(PowerSource::external)) == p.khz(p.limit()) && p.khz(p.limit()) < 2438400);   // 95 C still wins over the pin
   GovernorConfig saver = gc;
   saver.batteryKhz = capKhz(1958);
-  Governor q;
+  auto qStorage = std::make_unique<Governor>();
+  auto &q = *qStorage;
   q.init(CpuMode::govern, saver, ncc1, 16, 13, 0);
   q.setBoostFloor(4320000);
   q.setRuntimeCaps(false, 0, 4320000, true);
@@ -2276,7 +2426,8 @@ struct Opt {
   uint32_t strictPct = 30;
 };
 struct Run {
-  uint32_t khz[kPolls] = {}, limitKhz[kPolls] = {};
+  std::vector<uint32_t> khz = std::vector<uint32_t>(kPolls);
+  std::vector<uint32_t> limitKhz = std::vector<uint32_t>(kPolls);
   uint64_t windowMsAt[2] = {};  // ms inside [T0, T0 + 1500) at the skin step's level / at the pin's level
   uint64_t pinLimitedMs = 0;
   uint32_t cancels = 0;
@@ -2285,7 +2436,7 @@ struct Run {
   uint32_t at(uint64_t ms) const { return ms < kEndMs ? khz[ms / kPollMs] : 0; }
   uint32_t limitAt(uint64_t ms) const { return ms < kEndMs ? limitKhz[ms / kPollMs] : 0; }
 };
-inline Run run(const Opt &o)
+[[gnu::noinline]] inline Run run(const Opt &o)
 {
   Run r;
   const uint32_t *t = o.cluster ? kNcc1 : kNcc0;
@@ -2296,14 +2447,16 @@ inline Run run(const Opt &o)
   BatteryStrict strictGate;
   gc.hispeedKhz = o.cluster ? 1800000 : 1500000;
   gc.stepMs = 5;
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, gc, t, 16, o.cluster ? 13 : 15, 0);
   g.setRiseMs(100);
   const perf::Scene scene = sceneFor(o.highPower);
   const SceneTable st = sceneTable(scene);
   SceneCaps caps;
   BoostLatch latch;
-  PinStats stats;
+  static PinStats stats;
+  stats = {};
   if (o.latchedBefore) latch.update(true, st.boostLimitMilli + 500, st.boostLimitMilli, st.boostClearMilli);
   const Skin skin{true, o.skinMilli, kSkinMask};
   const uint32_t launchMhz = o.cluster ? 4089 : 2745, inputMhz = o.cluster ? 1958 : 1152;
@@ -2346,7 +2499,7 @@ inline Run run(const Opt &o)
     g.setBoostFloor(boostFloor > floorKhz ? boostFloor : floorKhz);
     g.setDownTicks(downTicksFor(100, 20));
     g.setRuntimeCaps(false, 0, perfKhz, true);
-    const unsigned level = ms % 20 == 0 ? g.tick({o.busy, profilePower}) : g.enforce(profilePower);
+    const unsigned level = ms % 20 == 0 ? chooseLevel(g, {o.busy, profilePower}) : g.enforce(profilePower);
     stats.tick(nowNs, boostCap && g.limit() < g.fastestAtMost(boostCap), refused, launchNs);
     r.khz[i] = g.khz(level);
     r.limitKhz[i] = g.khz(g.limit());
@@ -2369,7 +2522,7 @@ inline bool sameTrace(const Run &a, const Run &b)
 }
 }  // namespace launchsim
 
-static void testPrimeBusyRamp()
+[[gnu::noinline]] static void testPrimeBusyRamp()
 {
   using launchsim::kNcc1;
   const auto external = PowerSource::external;
@@ -2380,7 +2533,7 @@ static void testPrimeBusyRamp()
   config.batteryKhz = capKhz(1958);
 
   for (unsigned busyCore = 0; busyCore < 2; ++busyCore) {
-    CoreLoad cores[2];
+    auto cores = std::make_unique<CoreLoad[]>(2);
     int32_t busy[2];
     for (unsigned i = 0; i < 2; ++i) {
       CHECK(cores[i].read(0, 0, 0, false) == -1);
@@ -2388,7 +2541,8 @@ static void testPrimeBusyRamp()
     }
     CHECK(busy[busyCore] == 1000 && busy[1 - busyCore] == 0);
     const auto load = uint32_t(std::max(busy[0], busy[1]));
-    Governor g;
+    auto gStorage = std::make_unique<Governor>();
+    auto &g = *gStorage;
     g.init(CpuMode::govern, config, kNcc1, 16, 13, 0);
     g.setRuntimeCaps(false, 0, capKhz(4320), true);
     CHECK(g.khz(g.tick({load, external})) == 4320000);
@@ -2398,7 +2552,8 @@ static void testPrimeBusyRamp()
 
     GovernorConfig oldConfig = config;
     oldConfig.hispeedKhz = 1800000;
-    Governor old;
+    auto oldStorage = std::make_unique<Governor>();
+    auto &old = *oldStorage;
     old.init(CpuMode::govern, oldConfig, kNcc1, 16, 13, 0);
     old.setRuntimeCaps(false, 0, capKhz(4320), true);
     perf::WaltCore walt;
@@ -2407,10 +2562,13 @@ static void testPrimeBusyRamp()
     CHECK(old.khz(old.tick({load, external, demand})) == 1958400);
   }
 
-  TsensModel model;
-  Monitor monitor;
+  const auto modelStorage = std::unique_ptr<TsensModel>(new TsensModel{});
+  auto &model = *modelStorage;
+  auto monitorStorage = std::make_unique<Monitor>();
+  auto &monitor = *monitorStorage;
   const ClusterTrips trips{950, 870};
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, config, kNcc1, 16, 13, 0);
   g.setRuntimeCaps(false, 0, capKhz(4320), true);
   model.all(600);
@@ -2442,7 +2600,7 @@ static void testPrimeBusyRamp()
 
 // The launch clamp (Perf.h, 2026-11-29 skin-bands): the boost_limit's clear points and latch, the pin held under the thermal limit
 // instead of cancelled at its first step, the pin never above the silicon limit, the switch off = the rule before, the appex launch.
-static void testLaunchClamp()
+[[gnu::noinline]] static void testLaunchClamp()
 {
   using namespace pianothermal::perf;
   using launchsim::Heat, launchsim::Opt, launchsim::run, launchsim::kT0;
@@ -2496,18 +2654,27 @@ static void testLaunchClamp()
   CHECK(ps.limitedMs() == 40 && ps.cancels() == 2);
 
   // the model at a 40.5 C virtual skin (normal scene: c1 step 1401.6), the launch at T0 for 1.5 s, the main thread 100 % busy
-  Opt on, off;
+  auto onStorage = std::make_unique<Opt>();
+  auto &on = *onStorage;
+  auto offStorage = std::make_unique<Opt>();
+  auto &off = *offStorage;
   off.clamp = false;
   // no heat: both arms pin c1 at 4089.6 for the window, then the skin step
   {
-    const auto a = run(on), b = run(off);
+    const auto aStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(on)));
+    const auto &a = *aStorage;
+    const auto bStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(off)));
+    const auto &b = *bStorage;
     CHECK(a.at(kT0 + 10) == 4089600 && a.at(kT0 + 1490) == 4089600 && a.at(kT0 + 1600) == 1401600 && a.at(kT0 - 100) == 1401600);
     CHECK(launchsim::sameTrace(a, b) && a.cancels == 0 && a.pinLimitedMs == 0 && !a.aboveLimit);
   }
   // one limit step (4320 -> 4204.8, which does not constrain 4089.6): clamp holds 4089.6 all window; off falls to 1401.6 (c5)
   {
     on.heat = off.heat = Heat::oneStep;
-    const auto a = run(on), b = run(off);
+    const auto aStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(on)));
+    const auto &a = *aStorage;
+    const auto bStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(off)));
+    const auto &b = *bStorage;
     CHECK(a.limitAt(kT0 + 500) == 4204800 && a.at(kT0 + 500) == 4089600 && a.windowMsAt[1] >= 1490 && a.windowMsAt[0] == 0);
     CHECK(a.pinLimitedMs == 0 && a.cancels == 0 && !a.aboveLimit);
     CHECK(b.at(kT0 + 500) == 1401600 && b.cancels == 1 && b.windowMsAt[0] >= 550 && b.windowMsAt[0] <= 650);
@@ -2516,13 +2683,17 @@ static void testLaunchClamp()
   // several steps (-> 3283.2), released inside the window: clamp = min(4089.6, the limit), back to 4089.6, never the skin step
   {
     on.heat = off.heat = Heat::severalSteps;
-    const auto a = run(on), b = run(off);
+    const auto aStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(on)));
+    const auto &a = *aStorage;
+    const auto bStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(off)));
+    const auto &b = *bStorage;
     CHECK(a.limitAt(kT0 + 500) == 3283200 && a.at(kT0 + 500) == 3283200);
     CHECK(a.at(kT0 + 1050) == 4089600 && a.at(kT0 + 1490) == 4089600 && a.windowMsAt[0] == 0 && !a.aboveLimit);
     CHECK(a.pinLimitedMs >= 550 && a.pinLimitedMs <= 620 && a.cancels == 0);
     CHECK(b.at(kT0 + 500) == 1401600 && b.cancels == 1 && b.windowMsAt[0] >= 700 && b.pinLimitedMs == 0);
     // the .appex launch (a System Settings pane) the same; appex off or an XPC service: no launch, the skin step
-    Opt x = on;
+    auto xStorage = std::make_unique<Opt>(on);
+    auto &x = *xStorage;
     x.path = "/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings";
     CHECK(launchsim::sameTrace(run(x), a));
     x.appex = false;
@@ -2533,21 +2704,26 @@ static void testLaunchClamp()
     // piano-cpufreq-fullopp-gate=1 keeps the pin's gate: the rule before
     x = on;
     x.fullGate = true;
-    const auto g1 = run(x);
+    const auto g1Storage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(x)));
+    const auto &g1 = *g1Storage;
     CHECK(g1.at(kT0 + 500) == 1401600 && g1.cancels == 1 && launchsim::sameTrace(g1, b));
   }
   // over the silicon limit: the pin never holds a level above the thermal limit; at the slowest level / the cut it is the slowest
   {
     on.heat = Heat::sustained;
-    const auto a = run(on);
+    const auto aStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(on)));
+    const auto &a = *aStorage;
     CHECK(a.limitAt(kT0 + 600) == 1017600 && a.at(kT0 + 600) == 1017600 && a.at(kT0 + 1400) == 1017600 && !a.aboveLimit);
     on.heat = Heat::cut;
-    const auto c = run(on);
+    const auto cStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(on)));
+    const auto &c = *cStorage;
     CHECK(c.at(kT0 + 505) == 1017600 && c.at(kT0 + 1400) == 1017600 && !c.aboveLimit);
-    Opt e = on;   // cpu0-5 the same: the pin 2745.6 under the thermal limit
+    auto eStorage = std::make_unique<Opt>(on);
+    auto &e = *eStorage;   // cpu0-5 the same: the pin 2745.6 under the thermal limit
     e.cluster = 0;
     e.heat = Heat::severalSteps;
-    const auto c0 = run(e);
+    const auto c0Storage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(e)));
+    const auto &c0 = *c0Storage;
     CHECK(c0.at(kT0 + 100) == 2745600 && c0.at(kT0 + 500) == c0.limitAt(kT0 + 500) && c0.limitAt(kT0 + 500) < 2745600 && !c0.aboveLimit);
     e.heat = Heat::none;
     CHECK(run(e).at(kT0 + 1600) == 1996800);   // after the window: c0's 40.5 C step
@@ -2555,7 +2731,10 @@ static void testLaunchClamp()
   // the switch off = the code before 2026-11-29 (legacy expression), trace for trace, in every heat scenario and both clusters
   for (unsigned h = 0; h < 5; ++h)
     for (unsigned c = 0; c < 2; ++c) {
-      Opt a = off, b = off;
+      auto aStorage = std::make_unique<Opt>(off);
+      auto &a = *aStorage;
+      auto bStorage = std::make_unique<Opt>(off);
+      auto &b = *bStorage;
       a.heat = b.heat = Heat(h);
       a.cluster = b.cluster = c;
       b.legacy = true;
@@ -2566,11 +2745,17 @@ static void testLaunchClamp()
     }
   // the latch with the clamp: after an excursion over 48 C no pin at 46 C (Android), with the switch off the pin as before
   {
-    Opt a = on, b = off;
+    auto aStorage = std::make_unique<Opt>(on);
+    auto &a = *aStorage;
+    auto bStorage = std::make_unique<Opt>(off);
+    auto &b = *bStorage;
     a.heat = b.heat = Heat::none;
     a.skinMilli = b.skinMilli = 46000;
     a.latchedBefore = b.latchedBefore = true;
-    const auto ra = run(a), rb = run(b);
+    const auto raStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(a)));
+    const auto &ra = *raStorage;
+    const auto rbStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(b)));
+    const auto &rb = *rbStorage;
     CHECK(ra.latched && ra.at(kT0 + 100) == 1017600 && rb.at(kT0 + 100) == 4089600);
     a.skinMilli = 44900;
     CHECK(!run(a).latched && run(a).at(kT0 + 100) == 4089600);   // cleared under 45 C
@@ -2623,7 +2808,7 @@ static bool feedAll(pianothermal::perf::BalanceGate &g, uint64_t &t, uint64_t un
   }
   return all;
 }
-static void testBalanceGate()
+[[gnu::noinline]] static void testBalanceGate()
 {
   using namespace pianothermal::perf;
   const BalanceConfig c;
@@ -2631,13 +2816,15 @@ static void testBalanceGate()
         c.returnMs == 30000);
   // a source that holds the battery (charging, then the hold at ~0 mA) at 60 %: released all along
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     CHECK(feedAll(g, t, 300000, 500, 60) && feedAll(g, t, 900000, 0, 60) && feedAll(g, t, 1200000, -100, 60));   // -100 = the deadband
   }
   // a source that lets it drain at heavy load, 60 %: released for the first 60 s, dropped at 60 s, back after 30 s of charging
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     CHECK(feedAll(g, t, 59000, -800, 60) && !feedAll(g, t, 60000, -800, 60) && !g.released());
     bool any = false;
@@ -2647,28 +2834,33 @@ static void testBalanceGate()
   }
   // just past the deadband (-101 mA, a slow drain) under 70 %: dropped after 60 s
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     CHECK(feedAll(g, t, 59000, -101, 60) && !feedAll(g, t, 60000, -101, 60));
   }
   // a PC USB port (2.5 W): never released, also full; a 5 W source is
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     bool any = false;
     feedAll(g, t, 600000, 0, 95, 2500, true, true, &any);
     feedAll(g, t, 900000, 300, 50, 2500, true, true, &any);
     CHECK(!any);
-    BalanceGate f;
+    auto fStorage = std::make_unique<BalanceGate>();
+    auto &f = *fStorage;
     t = 0;
     CHECK(feedAll(f, t, 60000, 0, 50, 5000));
   }
   // the addendum: 95 % taper at 0 mA -> released; 85 % with -300 mA spikes (and a -1000 mA load) -> released
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     CHECK(feedAll(g, t, 600000, 0, 95));
-    BalanceGate s;
+    auto sStorage = std::make_unique<BalanceGate>();
+    auto &s = *sStorage;
     t = 0;
     bool all = true;
     for (unsigned i = 0; i < 60; ++i) {   // 10 min: 5 s at -300 mA in every 10 s
@@ -2679,26 +2871,31 @@ static void testBalanceGate()
   }
   // 75 % sustained -800 mA: dropped at 60 s; charging 30 s: released; at 75 % a -250 mA drain (inside the 300 mA grace) is not
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     CHECK(feedAll(g, t, 59000, -800, 75) && !feedAll(g, t, 60000, -800, 75));
     CHECK(!feedAll(g, t, 90000, 300, 75) && feedAll(g, t, 91000, 300, 75));   // charging from 61 s: 30 s -> 91 s
-    BalanceGate q;
+    auto qStorage = std::make_unique<BalanceGate>();
+    auto &q = *qStorage;
     t = 0;
     CHECK(feedAll(q, t, 600000, -250, 75));
-    BalanceGate u;   // the same -250 mA under 70 %: no extra grace
+    auto uStorage = std::make_unique<BalanceGate>();
+    auto &u = *uStorage;   // the same -250 mA under 70 %: no extra grace
     t = 0;
     CHECK(feedAll(u, t, 59000, -250, 65) && !feedAll(u, t, 60000, -250, 65));
   }
   // 65 % sustained drain: dropped right after the 60 s window
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     CHECK(feedAll(g, t, 59000, -500, 65) && !feedAll(g, t, 60000, -500, 65));
   }
   // dropped at 75 %, the state of charge back at 80 % while still draining: released at once; the drain counts again only under 80 %
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     CHECK(!feedAll(g, t, 60000, -800, 75) && feedAll(g, t, 61000, -800, 80) && feedAll(g, t, 300000, -800, 85));
     CHECK(feedAll(g, t, 359000, -800, 79) && !feedAll(g, t, 360000, -800, 79));   // 60 s of the drain under 80 % (from 301 s)
@@ -2706,7 +2903,8 @@ static void testBalanceGate()
   // the flapping guard: a drop within 5 min of the release before it doubles the return hold (30 -> 60 -> 120 s); 5 min released
   // sets it back to 30 s
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     CHECK(!feedAll(g, t, 60000, -800, 60) && g.returnHoldMs() == 30000);
     CHECK(!feedAll(g, t, 90000, 200, 60) && feedAll(g, t, 91000, 200, 60));          // charging from 61 s: back at 91 s
@@ -2722,10 +2920,12 @@ static void testBalanceGate()
   // continuous, not a rolling mean: 10 min of charging, then -800 mA at 65 % -> still released at +59 s, dropped at +60 s; a drain
   // broken by a charge / hold reading every 30 s never drops
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     CHECK(feedAll(g, t, 600000, 500, 65) && feedAll(g, t, 660000, -800, 65) && !feedAll(g, t, 661000, -800, 65));   // drain from 601 s
-    BalanceGate h;
+    auto hStorage = std::make_unique<BalanceGate>();
+    auto &h = *hStorage;
     t = 0;
     bool all = true;
     for (unsigned i = 0; i < 20; ++i) {
@@ -2736,12 +2936,14 @@ static void testBalanceGate()
   }
   // unplugged: off and reset; plugged again: released at once; no current reading: the latch holds; soc unknown: under 70 %
   {
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     uint64_t t = 0;
     CHECK(!feedAll(g, t, 60000, -800, 60) && !feedAll(g, t, 70000, 0, 60, 27000, true, false));   // no reading: still dropped
     CHECK(!feedAll(g, t, 71000, 0, 60, 27000, false) && feedAll(g, t, 72000, -800, 60));          // unplug, replug: released
     CHECK(feedAll(g, t, 200000, 0, 60, 27000, true, false));                                      // no reading: still released
-    BalanceGate u;
+    auto uStorage = std::make_unique<BalanceGate>();
+    auto &u = *uStorage;
     t = 0;
     CHECK(feedAll(u, t, 59000, -150, -1) && !feedAll(u, t, 60000, -150, -1));
   }
@@ -2749,13 +2951,15 @@ static void testBalanceGate()
   {
     BalanceConfig h;
     h.holdPct = 101;
-    BalanceGate g;
+    auto gStorage = std::make_unique<BalanceGate>();
+    auto &g = *gStorage;
     bool r = true;
     for (uint64_t t = 0; t <= 60000; t += 1000) r = g.update(t, true, 27000, 95, true, -800, h);
     CHECK(!r);
     BalanceConfig d;
     d.dropPct = 0;
-    BalanceGate e;
+    auto eStorage = std::make_unique<BalanceGate>();
+    auto &e = *eStorage;
     for (uint64_t t = 0; t <= 600000; t += 1000) r = e.update(t, true, 27000, 20, true, -250, d);
     CHECK(r);
   }
@@ -2765,7 +2969,7 @@ static void testBalanceGate()
 // The battery's strict range (Perf.h BatteryStrict, owner 2026-11-29 12:4x): on battery under 30 % (left at 33 %) the Low Power cap
 // whatever the mode, no floor, no launch pin above the cap; at or above it the mode decides; machdep.piano_cpufreq_battery_strict_pct.
 static int32_t socFall(uint64_t ms) { return ms < 500 ? 35 : ms < 1500 ? 29 : ms < 2200 ? 31 : 33; }
-static void testBatteryStrict()
+[[gnu::noinline]] static void testBatteryStrict()
 {
   using namespace pianothermal::perf;
   using launchsim::Opt, launchsim::run, launchsim::kT0;
@@ -2783,22 +2987,34 @@ static void testBatteryStrict()
   CHECK(!perfFloorKhz(1, 1958, 1555, PowerState::batteryLow, true, true) && lowPowerCapMhz(1, 1958, 1555, PowerState::batteryLow) == 1958 &&
         lowPowerCapMhz(0, 1958, 1555, PowerState::batteryLow) == 1555 && lowPowerCapMhz(0, 0, 1555, PowerState::batteryLow, 1958, 1785) == 1785);
   // the model on battery, skin 30 C (normal scene c1 3072, c0 2745.6), the floor 1958 / 1555 and the Low Power cap 1958 / 1555
-  Opt o;
+  auto oStorage = std::make_unique<Opt>();
+  auto &o = *oStorage;
   o.external = false;
   o.skinMilli = 30000;
   o.acFloorMhz = 1958;
   o.lpmCapMhz = 1958;
   o.path = nullptr;
   for (unsigned mode = 0; mode < 3; ++mode) {   // High Power, Automatic, Low Power
-    Opt m = o;
+    auto mStorage = std::make_unique<Opt>(o);
+    auto &m = *mStorage;
     m.highPower = mode == 0;
     m.lowPower = mode == 2;
     for (int32_t soc : {29, 30, 33}) {
       m.soc = soc;
-      Opt idle = m, busy = m, e = m;
+      auto idleStorage = std::make_unique<Opt>(m);
+      auto &idle = *idleStorage;
+      auto busyStorage = std::make_unique<Opt>(m);
+      auto &busy = *busyStorage;
+      auto eStorage = std::make_unique<Opt>(m);
+      auto &e = *eStorage;
       idle.busy = 0;
       e.cluster = 0;
-      const auto ri = run(idle), rb = run(busy), re = run(e);
+      const auto riStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(idle)));
+      const auto &ri = *riStorage;
+      const auto rbStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(busy)));
+      const auto &rb = *rbStorage;
+      const auto reStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(e)));
+      const auto &re = *reStorage;
       if (soc == 29) {   // strict whatever the mode: no floor, the cap 1958.4 / 1555.2
         CHECK(ri.stateAtT0 == PowerState::batteryLow && ri.at(kT0) == 1017600 && rb.at(kT0) == 1958400 && re.at(kT0) == 1555200);
       } else if (mode == 0) {   // High Power: the floor, no cap (nolimits: the 4320 top under load)
@@ -2808,41 +3024,49 @@ static void testBatteryStrict()
       } else {                  // Low Power: the just-usable cap
         CHECK(ri.stateAtT0 == PowerState::lowPower && rb.at(kT0) == 1958400 && re.at(kT0) == 1555200);
       }
-      Opt l = m;   // a launch: never above the cap while strict (High Power and Automatic keep their pin otherwise)
+      auto lStorage = std::make_unique<Opt>(m);
+      auto &l = *lStorage;   // a launch: never above the cap while strict (High Power and Automatic keep their pin otherwise)
       l.busy = 0;
       l.path = "/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings";
-      const auto rl = run(l);
+      const auto rlStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(l)));
+      const auto &rl = *rlStorage;
       CHECK(rl.at(kT0 + 100) == (soc == 29 || mode == 2 ? (mode == 2 ? 1017600u : 1958400u) : 4089600u));
     }
   }
   // transitions in one run, High Power idle: 35 % floor -> 29 % strict -> 31 % held -> 33 % the floor again
   {
-    Opt t = o;
+    auto tStorage = std::make_unique<Opt>(o);
+    auto &t = *tStorage;
     t.highPower = true;
     t.busy = 0;
     t.socAt = socFall;
-    const auto r = run(t);
+    const auto rStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(t)));
+    const auto &r = *rStorage;
     CHECK(r.at(400) == 1958400 && r.at(1000) == 1017600 && r.at(2000) == 1017600 && r.at(2400) == 1958400);
     t.highPower = false;   // Automatic under load: 3072 -> the 1958.4 cap -> held at 31 % -> 3072 at 33 %
     t.busy = 1000;
-    const auto a = run(t);
+    const auto aStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(t)));
+    const auto &a = *aStorage;
     CHECK(a.at(400) == 3072000 && a.at(1000) == 1958400 && a.at(2000) == 1958400 && a.at(2400) == 3072000);
   }
   // external power at 20 %: not strict (ac-strong takes the floor); the threshold 0: never strict; the cap switch 0: Power Saver caps
   {
-    Opt a = o;
+    auto aStorage = std::make_unique<Opt>(o);
+    auto &a = *aStorage;
     a.external = true;
     a.highPower = true;
     a.busy = 0;
     a.soc = 20;
     CHECK(run(a).stateAtT0 == PowerState::acStrong && run(a).at(kT0) == 1958400);
-    Opt z = o;
+    auto zStorage = std::make_unique<Opt>(o);
+    auto &z = *zStorage;
     z.highPower = true;
     z.busy = 0;
     z.soc = 10;
     z.strictPct = 0;
     CHECK(run(z).stateAtT0 == PowerState::batteryHigh && run(z).at(kT0) == 1958400);
-    Opt c = o;
+    auto cStorage = std::make_unique<Opt>(o);
+    auto &c = *cStorage;
     c.soc = 20;
     c.lpmCapMhz = 0;
     CHECK(run(c).at(kT0) == 1958400);
@@ -2854,7 +3078,17 @@ static void testBatteryStrict()
 // The power states (Perf.h PowerState, owner 2026-11-29 12:00): ac-strong (external, >= 10 W held, off under 8 W), ac-weak,
 // battery-high, battery-auto, low-power; the floor in ac-strong + High Power and battery-high; the Low Power cap; the thermal limit,
 // skin steps and battery limit on top; both switches 0 = the rules before.
-static void testPowerStates()
+[[gnu::noinline]] static auto runAt(const launchsim::Opt &opt, uint64_t ms)
+{
+  return launchsim::run(opt).at(ms);
+}
+
+[[gnu::noinline]] static auto runStateAtT0(const launchsim::Opt &opt)
+{
+  return launchsim::run(opt).stateAtT0;
+}
+
+[[gnu::noinline]] static void testPowerStates()
 {
   using namespace pianothermal::perf;
   using launchsim::Heat, launchsim::Opt, launchsim::run, launchsim::kT0;
@@ -2889,7 +3123,10 @@ static void testPowerStates()
   // the proposed values are levels of the tables: the floors the hispeed levels (1800 / 1500 MHz -> 1958.4 / 1555.2)
   {
     GovernorConfig gc;
-    Governor g1, g0;
+    auto g1Storage = std::make_unique<Governor>();
+    auto &g1 = *g1Storage;
+    auto g0Storage = std::make_unique<Governor>();
+    auto &g0 = *g0Storage;
     g1.init(CpuMode::govern, gc, launchsim::kNcc1, 16, 13, 0);
     g0.init(CpuMode::govern, gc, launchsim::kNcc0, 16, 15, 0);
     CHECK(g1.khz(g1.slowestAtLeast(1800000)) == 1958400 && g1.khz(g1.slowestAtLeast(1958000)) == 1958400);
@@ -2897,120 +3134,139 @@ static void testPowerStates()
     CHECK(g1.khz(g1.fastestAtMost(capKhz(1958))) == 1958400 && g0.khz(g0.fastestAtMost(capKhz(1555))) == 1555200);
   }
   // the model, idle (no launch): High Power on a 12 W source = ac-strong -> c1 1958.4, c0 1555.2
-  Opt hp;
+  auto hpStorage = std::make_unique<Opt>();
+  auto &hp = *hpStorage;
   hp.highPower = true;
   hp.busy = 0;
   hp.path = nullptr;
   hp.acFloorMhz = 1958;
   hp.lpmCapMhz = 1958;
   {
-    const auto r = run(hp);
+    const auto rStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(hp)));
+    const auto &r = *rStorage;
     CHECK(r.stateAtT0 == PowerState::acStrong && r.at(kT0) == 1958400);
-    Opt e = hp;
+    auto eStorage = std::make_unique<Opt>(hp);
+    auto &e = *eStorage;
     e.cluster = 0;
-    CHECK(run(e).at(kT0) == 1555200);
+    CHECK(runAt(e, kT0) == 1555200);
     // ac-weak (the battery-balance latch dropped): no floor; dropped at 500 ms: the floor goes; released at 500 ms: it comes
-    Opt w = hp;
+    auto wStorage = std::make_unique<Opt>(hp);
+    auto &w = *wStorage;
     w.released = false;
-    CHECK(run(w).stateAtT0 == PowerState::acWeak && run(w).at(kT0) == 1017600);
+    CHECK(runStateAtT0(w) == PowerState::acWeak && runAt(w, kT0) == 1017600);
     w.released = true;
     w.released2 = false;
     w.releasedSwitchMs = 500;
-    CHECK(run(w).stateAtT0 == PowerState::acWeak && run(w).at(400) == 1958400 && run(w).at(kT0 + 200) == 1017600);
+    CHECK(runStateAtT0(w) == PowerState::acWeak && runAt(w, 400) == 1958400 && runAt(w, kT0 + 200) == 1017600);
     w.released = false;
     w.released2 = true;
-    CHECK(run(w).stateAtT0 == PowerState::acStrong && run(w).at(400) == 1017600 && run(w).at(kT0) == 1958400);
+    CHECK(runStateAtT0(w) == PowerState::acStrong && runAt(w, 400) == 1017600 && runAt(w, kT0) == 1958400);
     // battery: High Power -> the floor; Automatic -> today's (the slowest when idle)
-    Opt b = hp;
+    auto bStorage = std::make_unique<Opt>(hp);
+    auto &b = *bStorage;
     b.external = false;
-    CHECK(run(b).stateAtT0 == PowerState::batteryHigh && run(b).at(kT0) == 1958400);
+    CHECK(runStateAtT0(b) == PowerState::batteryHigh && runAt(b, kT0) == 1958400);
     b.highPower = false;
-    CHECK(run(b).stateAtT0 == PowerState::batteryAuto && run(b).at(kT0) == 1017600);
+    CHECK(runStateAtT0(b) == PowerState::batteryAuto && runAt(b, kT0) == 1017600);
     // Automatic on a >= 10 W charger: the floor too (piano-cpufreq-ac-floor-auto=1, the default), under the normal scene's step (at
     // 30 C virtual skin 3072 / 2745.6 the floor shows; at 40.5 C the 1401.6 step wins); -ac-floor-auto=0: today's
-    Opt a = hp;
+    auto aStorage = std::make_unique<Opt>(hp);
+    auto &a = *aStorage;
     a.highPower = false;
     a.skinMilli = 30000;
-    CHECK(run(a).stateAtT0 == PowerState::acStrong && run(a).at(kT0) == 1958400);
+    CHECK(runStateAtT0(a) == PowerState::acStrong && runAt(a, kT0) == 1958400);
     a.skinMilli = 40500;
-    CHECK(run(a).at(kT0) == 1401600);
+    CHECK(runAt(a, kT0) == 1401600);
     a.autoFloor = false;
     a.skinMilli = 30000;
-    CHECK(run(a).at(kT0) == 1017600);
+    CHECK(runAt(a, kT0) == 1017600);
     a.autoFloor = true;
     a.released = false;   // Automatic with the battery draining: no floor
-    CHECK(run(a).stateAtT0 == PowerState::acWeak && run(a).at(kT0) == 1017600);
+    CHECK(runStateAtT0(a) == PowerState::acWeak && runAt(a, kT0) == 1017600);
   }
   // battery-high keeps the launch pin (the user chose performance), clamped under the thermal limit as on power
   {
-    Opt b = hp;   // idle, so the pin's floor shows (High Power's cap is the 4320 top)
+    auto bStorage = std::make_unique<Opt>(hp);
+    auto &b = *bStorage;   // idle, so the pin's floor shows (High Power's cap is the 4320 top)
     b.external = false;
     b.path = "/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings";
     b.heat = Heat::severalSteps;
-    const auto r = run(b);
+    const auto rStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(b)));
+    const auto &r = *rStorage;
     CHECK(r.at(kT0 + 100) == 4089600 && r.at(kT0 + 500) == r.limitAt(kT0 + 500) && r.limitAt(kT0 + 500) < 4089600 && !r.aboveLimit);
   }
   // low-power (either source): the cap 1958.4 / 1555.2 under load, no launch pin above it; 0 = the Power Saver caps alone (today)
   {
-    Opt l = hp;
+    auto lStorage = std::make_unique<Opt>(hp);
+    auto &l = *lStorage;
     l.lowPower = true;
     l.highPower = false;   // Low Power's profile is Power Saver: the normal scene
     l.busy = 1000;
     l.path = "/System/Applications/Calculator.app/Contents/MacOS/Calculator";
     l.skinMilli = 30000;
-    const auto r = run(l);
+    const auto rStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(l)));
+    const auto &r = *rStorage;
     CHECK(r.stateAtT0 == PowerState::lowPower && r.at(kT0 + 100) == 1958400 && r.at(kT0 - 100) == 1958400);
     bool above = false;
     for (unsigned i = 0; i < launchsim::kPolls; ++i) above |= r.khz[i] > 1958400;
     CHECK(!above);
-    Opt e = l;
+    auto eStorage = std::make_unique<Opt>(l);
+    auto &e = *eStorage;
     e.cluster = 0;
-    CHECK(run(e).at(kT0 + 100) == 1555200);
+    CHECK(runAt(e, kT0 + 100) == 1555200);
     e.lpmCapMhz = 0;
-    CHECK(run(e).at(kT0 + 100) == 1785600);   // the Power Saver cap alone (before 2026-11-29)
+    CHECK(runAt(e, kT0 + 100) == 1785600);   // the Power Saver cap alone (before 2026-11-29)
     e.external = false;
     e.lpmCapMhz = 1958;
-    CHECK(run(e).stateAtT0 == PowerState::lowPower && run(e).at(kT0 + 100) == 1555200);
-    Opt h = l;
+    CHECK(runStateAtT0(e) == PowerState::lowPower && runAt(e, kT0 + 100) == 1555200);
+    auto hStorage = std::make_unique<Opt>(l);
+    auto &h = *hStorage;
     h.heat = Heat::sustained;   // the thermal limit under the cap wins
-    CHECK(run(h).at(kT0 + 600) == 1017600 && !run(h).aboveLimit);
+    CHECK(runAt(h, kT0 + 600) == 1017600 && !run(h).aboveLimit);
   }
   // the floor yields to the thermal limit, the skin step (nolimits 51 C) and the battery limit
   {
-    Opt t = hp;
+    auto tStorage = std::make_unique<Opt>(hp);
+    auto &t = *tStorage;
     t.heat = Heat::sustained;
-    const auto r = run(t);
+    const auto rStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(t)));
+    const auto &r = *rStorage;
     CHECK(r.at(kT0 + 600) == 1017600 && r.limitAt(kT0 + 600) == 1017600 && !r.aboveLimit);
     t.heat = Heat::severalSteps;
-    CHECK(run(t).at(kT0 + 500) == 1958400);   // a limit above the floor: the floor holds
+    CHECK(runAt(t, kT0 + 500) == 1958400);   // a limit above the floor: the floor holds
     t = hp;
     t.external = false;   // battery-high under the thermal limit too
     t.heat = Heat::sustained;
-    CHECK(run(t).at(kT0 + 600) == 1017600);
-    Opt s = hp;
+    CHECK(runAt(t, kT0 + 600) == 1017600);
+    auto sStorage = std::make_unique<Opt>(hp);
+    auto &s = *sStorage;
     s.skinMilli = 51500;
-    CHECK(run(s).at(kT0) == 1017600);
+    CHECK(runAt(s, kT0) == 1017600);
     s.cluster = 0;
-    CHECK(run(s).at(kT0) == 748800);
-    Opt b = hp;
+    CHECK(runAt(s, kT0) == 748800);
+    auto bStorage = std::make_unique<Opt>(hp);
+    auto &b = *bStorage;
     b.socKhz = 1401600;
-    CHECK(run(b).at(kT0) == 1401600);
+    CHECK(runAt(b, kT0) == 1401600);
     b.cluster = 0;
     b.socKhz = 1785600;
-    CHECK(run(b).at(kT0) == 1555200);
+    CHECK(runAt(b, kT0) == 1555200);
   }
   // a launch pin above the floor wins in its window; the floor after it
   {
-    Opt l = hp;
+    auto lStorage = std::make_unique<Opt>(hp);
+    auto &l = *lStorage;
     l.path = "/System/Library/ExtensionKit/Extensions/DesktopSettings.appex/Contents/MacOS/DesktopSettings";
-    const auto r = run(l);
+    const auto rStorage = std::unique_ptr<launchsim::Run>(new launchsim::Run(run(l)));
+    const auto &r = *rStorage;
     CHECK(r.at(kT0 + 100) == 4089600 && r.at(kT0 + 1700) == 1958400 && r.at(kT0 - 100) == 1958400);
   }
   // both switches 0 = the branch before (the floor's and the cap's code skipped), trace for trace, in every state, heat and cluster
   for (unsigned h = 0; h < 5; ++h)
     for (unsigned c = 0; c < 2; ++c)
       for (unsigned v = 0; v < 6; ++v) {
-        Opt a;
+        auto aStorage = std::make_unique<Opt>();
+        auto &a = *aStorage;
         a.heat = Heat(h);
         a.cluster = c;
         a.busy = h & 1 ? 1000 : 300;
@@ -3018,7 +3274,8 @@ static void testPowerStates()
         a.external = v <= 2;
         a.released = v != 2;
         a.lowPower = v == 5;
-        Opt b = a;
+        auto bStorage = std::make_unique<Opt>(a);
+        auto &b = *bStorage;
         b.acCode = false;
         CHECK(launchsim::sameTrace(run(a), run(b)));                     // switches 0
         a.acFloorMhz = 1958;
@@ -3046,6 +3303,7 @@ int main(int argc, char **argv)
   testActivityCadence();
   testLoadWindow();
   testActiveTicks();
+  testActiveTicksRamp();
   testQuantized5msPolling();
   testIndependentActiveTicks();
   testGovernor();

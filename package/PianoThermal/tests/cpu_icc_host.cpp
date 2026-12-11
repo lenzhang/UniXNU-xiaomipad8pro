@@ -43,17 +43,17 @@ static void testCpuPath()
     cpuicc::Path path;
     assert(path.discover(*db) == 0);
     uint32_t mask = 0;
-    const auto idle = path.request(0, mask);
-    assert(!idle.count && !idle.wait_mask && !mask);
-    const auto mid = path.request(cpuicc::kPeakKBps[1], mask);
-    assert(mid.count == 4 && mid.wait_mask == 0xa && mask == 0x6);
-    assert(mid.cmd[0].addr == 0x50008 && mid.cmd[0].data == Sm8750BcmCommand(0, 1, 0, 10944)); // MC0
-    assert(mid.cmd[1].addr == 0x5000c && mid.cmd[1].data == Sm8750BcmCommand(1, 1, 0, 1));     // ACV
-    assert(mid.cmd[2].addr == 0x50000 && mid.cmd[2].data == Sm8750BcmCommand(0, 1, 0, 1));     // SH1
-    assert(mid.cmd[3].addr == 0x50004 && mid.cmd[3].data == Sm8750BcmCommand(1, 1, 0, 2736));  // SH0
-    const auto high = path.request(cpuicc::kPeakKBps[2], mask);
-    assert(high.cmd[0].data == Sm8750BcmCommand(0, 1, 0, 0x3fff));
-    assert(high.cmd[3].data == Sm8750BcmCommand(1, 1, 0, 4761));
+    auto request = path.request(0, mask);
+    assert(!request.count && !request.wait_mask && !mask);
+    request = path.request(cpuicc::kPeakKBps[1], mask);
+    assert(request.count == 4 && request.wait_mask == 0xa && mask == 0x6);
+    assert(request.cmd[0].addr == 0x50008 && request.cmd[0].data == Sm8750BcmCommand(0, 1, 0, 10944)); // MC0
+    assert(request.cmd[1].addr == 0x5000c && request.cmd[1].data == Sm8750BcmCommand(1, 1, 0, 1));     // ACV
+    assert(request.cmd[2].addr == 0x50000 && request.cmd[2].data == Sm8750BcmCommand(0, 1, 0, 1));     // SH1
+    assert(request.cmd[3].addr == 0x50004 && request.cmd[3].data == Sm8750BcmCommand(1, 1, 0, 2736));  // SH0
+    request = path.request(cpuicc::kPeakKBps[2], mask);
+    assert(request.cmd[0].data == Sm8750BcmCommand(0, 1, 0, 0x3fff));
+    assert(request.cmd[3].data == Sm8750BcmCommand(1, 1, 0, 4761));
     db->snapshot[Sm8750CmdDbDataOffset + 24 * 3] = 'X';
     assert(path.discover(*db) == Sm8750RpmhNotFound);
     db = fixture(0);

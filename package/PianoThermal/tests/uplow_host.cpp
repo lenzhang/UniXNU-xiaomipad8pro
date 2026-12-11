@@ -16,6 +16,7 @@
 //   uplow_host --map   print the controllers' TM addresses and SPIs for tooling/k27/check-tsens-irq.py
 // Build: c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. uplow_host.cpp -o /tmp/uplow_host && /tmp/uplow_host
 #include "TsensIrq.h"
+#include <memory>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -213,13 +214,13 @@ static uint64_t envCount(void *, unsigned c) { return gModel->ctl[c].handled; }
 static uint64_t envNow(void *) { return gModel->nowMs; }
 static void envNote(void *, const char *fmt, ...)
 {
-  char line[600];
+  auto line = std::make_unique<char[]>(600);
   va_list ap;
   va_start(ap, fmt);
-  vsnprintf(line, sizeof line, fmt, ap);
+  vsnprintf(line.get(), 600, fmt, ap);
   va_end(ap);
-  gModel->notes.push_back(line);
-  if (std::getenv("UPLOW_VERBOSE")) std::printf("  %s\n", line);
+  gModel->notes.emplace_back(line.get());
+  if (std::getenv("UPLOW_VERBOSE")) std::printf("  %s\n", line.get());
 }
 static const Env kEnv = {nullptr, kRegs, envMapped, envLock, envUnlock, envTake, envWait, envAttach, envLineLive, envDisable, envCount,
                          envNow, envNote};
@@ -268,7 +269,7 @@ struct Scene {
 };
 
 // ------------------------------------------------------------------------------------------------------------- tests
-static void testEncoders()
+[[gnu::noinline]] static void testEncoders()
 {
   CHECK(thresholdWord(0xab000000u | 0x123456u, 700, 850) == (0xab000000u | (850u << 12) | 700u));
   const Thresholds wide = decodeThresholds(thresholdWord(0, -500, 1300), 0);
@@ -280,7 +281,8 @@ static void testEncoders()
   CHECK(violatedBits(kStatusCritical | kStatusMax | kStatusValid, 5) == 0);   // critical/max are not the up/low interrupt's
   CHECK(kSpiUplow[0] == 0x303 && kSpiUplow[3] == 0x306 && kSpiCritical[0] == 0x1e4 && kSpiCritical[3] == 0x1e7);
   // service(): an unmasked violated upper is masked and its clear pulsed; a masked one is left; a latched masked one is cleared
-  Model model;
+  auto modelStorage = std::make_unique<Model>();
+  auto &model = *modelStorage;
   gModel = &model;
   Model::Ctl &k = model.ctl[0];
   k.word[4] = thresholdWord(0, 700, 850);
@@ -297,9 +299,10 @@ static void testEncoders()
   CHECK(!model.badWrite);
 }
 
-static void testStart()
+[[gnu::noinline]] static void testStart()
 {
-  Scene sc;
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
   sc.model.ctl[0].intEn = 0;                       // the boot stages left the enables off on tsens0
   sc.model.ctl[1].temp[2] = 900;                   // hot at the start
   sc.model.ctl[3].valid[5] = false;                // never VALID: not armed
@@ -328,9 +331,10 @@ static void testStart()
   CHECK(!sc.mc.start(kEnv, sc.m, sc.model.nowMs) && sc.mc.live());
 }
 
-static void testTiers()
+[[gnu::noinline]] static void testTiers()
 {
-  Scene sc;
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
   CHECK(sc.start());
   sc.poll(1000);
   CHECK(sc.mc.rest());
@@ -370,7 +374,8 @@ static void testTiers()
   sc.poll(1);
   CHECK(sc.mc.high(2) == (1u << 3) && sc.mc.holding(sc.model.nowMs));
   // a sensor that was not armed (no reading at the start) keeps today's polling from 70 C
-  Scene u;
+  auto uStorage = std::make_unique<Scene>();
+  auto &u = *uStorage;
   u.model.ctl[2].valid[9] = false;
   CHECK(u.start());
   u.model.ctl[2].valid[9] = true;
@@ -378,7 +383,8 @@ static void testTiers()
   u.poll(1000);
   CHECK(!u.mc.rest() && u.mc.tier(Poll::warm, Poll::base, u.model.nowMs) == Poll::warm);
   // the governor's tick is never relaxed
-  Scene g;
+  auto gStorage = std::make_unique<Scene>();
+  auto &g = *gStorage;
   g.cfg.governing = true;
   CHECK(g.start());
   g.poll(100);
@@ -387,9 +393,10 @@ static void testTiers()
   CHECK(!sc.model.runaway && !sc.model.badWrite && !u.model.badWrite);
 }
 
-static void testIdleSweeps()
+[[gnu::noinline]] static void testIdleSweeps()
 {
-  Scene sc;
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
   sc.cfg.governing = true;
   CHECK(sc.start());
   CHECK(sc.mc.fullUpperCoverage(850));
@@ -412,14 +419,16 @@ static void testIdleSweeps()
   sc.poll(1);
   CHECK(sc.mc.fullUpperCoverage(850) && sc.mc.holding(sc.model.nowMs));
 
-  Scene partial;
+  auto partialStorage = std::make_unique<Scene>();
+  auto &partial = *partialStorage;
   partial.model.ctl[2].valid[9] = false;
   CHECK(partial.start() && partial.mc.rest() && !partial.mc.fullUpperCoverage(850));
 }
 
-static void testMisses()
+[[gnu::noinline]] static void testMisses()
 {
-  Scene sc;
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
   CHECK(sc.start());
   sc.poll(1000);
   sc.model.ctl[2].deliver = false;          // the hypervisor stops delivering SPI 773
@@ -471,9 +480,10 @@ static void testMisses()
   CHECK(!sc.model.runaway && !sc.model.badWrite);
 }
 
-static void testProofFails()
+[[gnu::noinline]] static void testProofFails()
 {
-  Scene sc;
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
   sc.model.ctl[0].intEn = 0;
   sc.model.ctl[1].deliver = false;          // tsens1's line never arrives
   CHECK(!sc.start());
@@ -486,19 +496,22 @@ static void testProofFails()
   CHECK(!sc.model.ctl[2].attached && sc.model.ctl[2].mask == 0 && sc.model.ctl[3].mask == 0);
   CHECK(sc.mc.tier(Poll::warm, Poll::base, sc.model.nowMs) == Poll::warm && sc.mc.baseMs(1000) == 1000);
   // an attach refused (no ArmCpu slot)
-  Scene a;
+  auto aStorage = std::make_unique<Scene>();
+  auto &a = *aStorage;
   a.model.ctl[2].attachFails = true;
   CHECK(!a.start() && notesWith("tsens2: SPI 773 not attached") == 1);
   CHECK(!a.model.ctl[0].gicOff == false);   // tsens0 and 1 had been attached: disabled again
   // nothing mapped
-  Scene n;
+  auto nStorage = std::make_unique<Scene>();
+  auto &n = *nStorage;
   for (Model::Ctl &k : n.model.ctl) k.mapped = false;
   CHECK(!n.start() && notesWith("no controller could be armed") == 1 && n.model.writes == 0);
 }
 
-static void testAcceptedCrossingBurst()
+[[gnu::noinline]] static void testAcceptedCrossingBurst()
 {
-  Scene sc;
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
   CHECK(sc.start());
   const uint64_t start = sc.model.nowMs;
   const unsigned cycles = 3;
@@ -525,10 +538,11 @@ static void testAcceptedCrossingBurst()
   CHECK(!sc.model.runaway && !sc.model.badWrite);
 }
 
-static void testStorms()
+[[gnu::noinline]] static void testStorms()
 {
   // a line that stays up whatever is masked: the handler's storm guard disables it, the thread falls back
-  Scene sc;
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
   CHECK(sc.start());
   sc.poll(1000);
   sc.model.ctl[3].maskIgnored = true;
@@ -537,11 +551,13 @@ static void testStorms()
   sc.poll(10);
   CHECK(sc.mc.phase() == Phase::failed && notesWith("uplow: OFF (storm: SPI 774 stayed up with nothing to mask") == 1);
   // stuck up already during the proof
-  Scene p;
+  auto pStorage = std::make_unique<Scene>();
+  auto &p = *pStorage;
   p.model.ctl[1].maskIgnored = true;
   CHECK(!p.start() && notesWith("uplow: OFF (storm: SPI 772 stayed up at its attach") == 1 && !p.model.runaway);
   // a status stuck at "upper" on a cool sensor: spurious interrupts, re-armed each time, until the rate guard trips
-  Scene st;
+  auto stStorage = std::make_unique<Scene>();
+  auto &st = *stStorage;
   CHECK(st.start());
   st.poll(1000);
   st.model.ctl[0].stuckUpper[1] = true;
@@ -553,7 +569,8 @@ static void testStorms()
   CHECK(!st.model.runaway && !st.model.badWrite);
 
   // A lower event for a sensor already low is late, even with a matching temperature.
-  Scene late;
+  auto lateStorage = std::make_unique<Scene>();
+  auto &late = *lateStorage;
   CHECK(late.start());
   const unsigned limit = late.mc.config().stormLimit;
   for (unsigned i = 0; i < limit; ++i) {
@@ -567,9 +584,10 @@ static void testStorms()
   CHECK(notesWith("uplow: OFF (stormy: more than 40 late or spurious threshold interrupts in 10 s)") == 1);
 }
 
-static void testSuspend()
+[[gnu::noinline]] static void testSuspend()
 {
-  Scene sc;
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
   sc.model.ctl[1].temp[2] = 900;
   CHECK(sc.start());
   sc.poll(1000);
@@ -601,12 +619,14 @@ static void testSuspend()
   CHECK(notesWith("suspend finish: the uplow path fell back meanwhile") == 1);
   for (unsigned c = 0; c < kControllers; ++c) CHECK((sc.model.ctl[c].mask & ourBits(kMap[c].count)) == ourBits(kMap[c].count));
   // not live: the caller's own masking runs
-  Scene off;
+  auto offStorage = std::make_unique<Scene>();
+  auto &off = *offStorage;
   CHECK(off.mc.suspendPrepare(kEnv) == -1 && !off.mc.suspendFinish(kEnv));
   // a suspend that began while the path was still starting: the caller masks with its own path (PianoThermal.cpp's suspendMask,
   // upper too), the arming in between keeps every lower interrupt masked, and finish writes this path's masks and tells the caller
   // not to restore its (pre-arming) ones
-  Scene ex;
+  auto exStorage = std::make_unique<Scene>();
+  auto &ex = *exStorage;
   ex.model.ctl[1].temp[2] = 900;
   ex.mc.configure(ex.cfg);
   CHECK(ex.mc.suspendPrepare(kEnv) == -1);
@@ -627,7 +647,8 @@ static void testSuspend()
   CHECK(ex.handled() == handledBefore && ex.mc.live() && ex.mc.events() == 0);   // no burst of lower interrupts
   CHECK(notesWith("went live during this suspend") == 1);
   // the same while the start fails: the caller restores its own
-  Scene exf;
+  auto exfStorage = std::make_unique<Scene>();
+  auto &exf = *exfStorage;
   exf.model.ctl[0].deliver = false;
   exf.mc.configure(exf.cfg);
   CHECK(exf.mc.suspendPrepare(kEnv) == -1);
@@ -636,9 +657,10 @@ static void testSuspend()
   CHECK(!ex.model.runaway && !ex.model.badWrite && !exf.model.runaway && !exf.model.badWrite);
 }
 
-static void testSyntheticTest()
+[[gnu::noinline]] static void testSyntheticTest()
 {
-  Scene sc;
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
   sc.cfg.testDeci = 20;                     // 2.0 C above the reading
   sc.cfg.testMs = 120000;
   sc.model.ctl[0].temp[7] = 450;
@@ -682,11 +704,12 @@ static void testSyntheticTest()
   CHECK(!sc.model.runaway && !sc.model.badWrite);
 }
 
-static void testInbox()
+[[gnu::noinline]] static void testInbox()
 {
   // An interrupt that lands after the step took the records but before it writes the masks stays masked (no second interrupt),
   // and is processed by the next step.
-  Scene sc;
+  auto scStorage = std::make_unique<Scene>();
+  auto &sc = *scStorage;
   CHECK(sc.start());
   sc.poll(1000);
   sc.model.locked = true;                    // the temperature changes while the "thread" holds the lock: the line waits

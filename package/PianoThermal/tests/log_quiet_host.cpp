@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // c++ -std=c++20 -I../../include log_quiet_host.cpp -o /tmp/thermal-log && /tmp/thermal-log
 #include "../ThermalLog.h"
+#include <memory>
 #include <cassert>
 #include <cstdio>
 #include <string>
@@ -10,7 +11,8 @@ using namespace pianothermal;
 using Lines = std::vector<std::string>;
 
 static Lines replay(bool verbose) {
-  ThermalLog history;
+  auto historyStorage = std::make_unique<ThermalLog>();
+  auto &history = *historyStorage;
   Lines lines;
   struct Sample { unsigned ms, sensor; State from, to; };
   using S = State;
@@ -28,20 +30,29 @@ static Lines replay(bool verbose) {
   return lines;
 }
 
-int main() {
+[[gnu::noinline]] static void checkTransitions() {
   const Lines loud = replay(true);
-  assert((loud==Lines{
+  static const Lines expected{
     "[0s] state normal -> warm: cpu0 s1 cpu-0-0-0 85.0 C", "[0s] state warm -> normal: cpu0 s1 cpu-0-0-0 85.0 C",
     "[0s] state normal -> warm: cpu0 s1 cpu-0-0-0 85.0 C", "[1s] state warm -> normal: cpu0 s2 cpu-0-0-1 85.0 C",
     "[4s] state warm -> normal: cpu0 s1 cpu-0-0-0 85.0 C", "[5s] state normal -> warm: cpu0 s1 cpu-0-0-0 85.0 C",
     "[5s] state warm -> PASSIVE: cpu0 s1 cpu-0-0-0 85.0 C", "[5s] state PASSIVE -> CRITICAL: cpu0 s1 cpu-0-0-0 85.0 C",
-    "[5s] state CRITICAL -> normal: cpu0 s1 cpu-0-0-0 85.0 C"}));
-  assert((replay(false)==Lines{loud[0],loud[3],loud[5]+" (3 flaps suppressed)",loud[6],loud[7],loud[8]}));
+    "[5s] state CRITICAL -> normal: cpu0 s1 cpu-0-0-0 85.0 C"};
+  assert(loud == expected);
+  const auto quiet = replay(false);
+  assert(quiet.size() == 6);
+  assert(quiet[0] == loud[0] && quiet[1] == loud[3] && quiet[2] == loud[5] + " (3 flaps suppressed)");
+  assert(quiet[3] == loud[6] && quiet[4] == loud[7] && quiet[5] == loud[8]);
+}
+
+int main() {
+  checkTransitions();
   BoardLog history;
-  adc::Board board{};
+  auto boardStorage = std::make_unique<adc::Board>();
+  auto &board = *boardStorage;
   board.ch[0].valid=true; board.ch[0].last.milliC=31050;
   board.ch[1].pinHeld=true;
-  char text[480];
+  static char text[480];
   BoardLog::format(text,3,board);
   assert(std::string(text)=="[3s] board: batt 31.1 C, charger - (gpio12), conn off, conn2 off, msm off, quiet off, xo off, wifi off, display off, backlight off, flash off");
   auto changed=[&](){

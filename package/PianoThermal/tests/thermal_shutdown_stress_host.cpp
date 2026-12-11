@@ -8,6 +8,7 @@
 #include "../Policy.h"
 #include "../../PianoPolicy/Policy.h"
 
+#include <memory>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -74,7 +75,7 @@ struct Modes {
 
 struct Reading {
   PolicyEvent protection;
-  piano_skin_temps skin;
+  perf::Skin skin;
   Pair limits{}, caps{};
   Profile profile = Profile::bySource;
   unsigned profileWrites = 0;
@@ -122,11 +123,9 @@ struct Bench {
     }
   }
 
-  Reading tick(Modes modes = {})
+  [[gnu::noinline]] unsigned applyMode(Modes modes)
   {
-    monitor.poll(die.io(nowMs));
-    Reading r{.protection = policy.update(monitor, nowMs), .skin = {}};
-
+    unsigned writes = 0;
     const pianopolicy::Inputs inputs{
         .power = modes.ac ? pianopolicy::Power::external : pianopolicy::Power::battery,
         .lpm = modes.energy == 1 || modes.lpm, .hpm = modes.energy == 2, .thermalProfiles = kProfileMax,
@@ -138,25 +137,41 @@ struct Bench {
       CHECK(profileValid(action.value));
       profile = Profile(action.value);
       route.profileDone(action.value, pianopolicy::Result::taken);
-      ++r.profileWrites;
+      ++writes;
     }
+    return writes;
+  }
+
+  [[gnu::noinline]] perf::Skin readSkin() const
+  {
+    piano_skin_temps reading{};
+    reading.version = PIANO_SKIN_TEMPS_VERSION;
+    CHECK(adc::fillSkinTemps(board, nowUs(), &reading, adc::kFreshPeriods));
+    return {reading.virtual_valid != 0, reading.virtual_milli_c, reading.virtual_used};
+  }
+
+  Reading tick(Modes modes = {})
+  {
+    monitor.poll(die.io(nowMs));
+    Reading r{.protection = policy.update(monitor, nowMs), .skin = {}};
+
+    r.profileWrites = applyMode(modes);
     r.profile = profile;
-    r.skin.version = PIANO_SKIN_TEMPS_VERSION;
-    CHECK(adc::fillSkinTemps(board, nowUs(), &r.skin, adc::kFreshPeriods));
+    r.skin = readSkin();
 
     // The steady-demand full-OPP path, with the scene and thermal cap applied to both domains.
     const auto power = profilePower(modes.ac ? PowerSource::external : PowerSource::battery, profile);
     const auto nextScene = perf::sceneFor(profile == Profile::performance);
     const auto table = perf::sceneTable(nextScene);
-    r.skinBoostAllowed = r.skin.virtual_valid && r.skin.virtual_milli_c < table.boostLimitMilli;
+    r.skinBoostAllowed = r.skin.valid && r.skin.milliC < table.boostLimitMilli;
     for (unsigned d = 0; d < 2; ++d) {
       auto &g = cpu[d];
       g.thermal(clusterThermal(monitor, d, {kHotDeci, kReleaseDeci}, r.protection.after == State::critical), nowMs);
-      skinBand[d].update(d, {r.skin.virtual_valid != 0, r.skin.virtual_milli_c, r.skin.virtual_used});
+      skinBand[d].update(d, {r.skin.valid != 0, r.skin.milliC, r.skin.used});
       const uint32_t skinCap = skinBand[d].khz(nextScene);
       r.skinBoostAllowed &= skinBand[d].allowsBoost(nextScene);
       g.setRuntimeCaps(false, 0, skinCap ? skinCap : capKhz(d ? 4320 : 3532), true);
-      if (!r.skin.virtual_valid) g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), perf::skinFaultCap(d)));
+      if (!r.skin.valid) g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), perf::skinFaultCap(d)));
       r.limits[d] = g.limit();
       r.caps[d] = g.khz(g.ceiling(power));
       CHECK(g.khz(g.tick({1000, power, UINT32_MAX})) == r.caps[d]);
@@ -170,16 +185,17 @@ struct Bench {
     return r;
   }
 
-  Reading step(int32_t deci, Modes modes = {})
+  [[gnu::noinline]] Reading step(int32_t deci, Modes modes = {})
   {
     die.publish(deci, nowMs);
     return tick(modes);
   }
 };
 
-static void rampAndCooldown()
+[[gnu::noinline]] static void rampAndCooldown()
 {
-  Bench b;
+  auto bStorage = std::make_unique<Bench>();
+  auto &b = *bStorage;
   for (int32_t t = 300; t < kHotDeci; ++t) {
     const auto r = b.step(t);
     CHECK(r.caps == kTop && r.limits == Pair{kTopLevel, kTopLevel});
@@ -213,9 +229,10 @@ static void rampAndCooldown()
   CHECK(b.ticks >= 1000 && !b.halts);
 }
 
-static void shutdownAndHysteresis()
+[[gnu::noinline]] static void shutdownAndHysteresis()
 {
-  Bench b;
+  auto bStorage = std::make_unique<Bench>();
+  auto &b = *bStorage;
   // One non-CPU zone decides shutdown and, once critical, forces both CPU domains to their floors.
   const auto gpu = [&](int32_t deci) {
     b.die.publish(400, b.nowMs);
@@ -253,14 +270,15 @@ static void shutdownAndHysteresis()
   CHECK(!cool.protection.gpuLimited() && cool.caps == kFloor && b.halts == 1);
 }
 
-static void dieFaults()
+[[gnu::noinline]] static void dieFaults()
 {
   enum class Fault { nan, busSentinel, temperatureSentinel, stuckCapture, futureCapture };
   for (unsigned c = 0; c <= kControllers; ++c) {
     const bool all = c == kControllers;
     for (unsigned s = 0; s < (all ? 1u : kMap[c].count); ++s) {
       for (const auto fault : {Fault::nan, Fault::busSentinel, Fault::temperatureSentinel, Fault::stuckCapture, Fault::futureCapture}) {
-        Bench b;
+        auto bStorage = std::make_unique<Bench>();
+        auto &b = *bStorage;
         CHECK(b.step(1050).protection.after == State::passive);
         const auto inject = [&](DieFeed::Sample &sample, unsigned i) {
           switch (fault) {
@@ -304,7 +322,8 @@ static void dieFaults()
       }
     }
   }
-  Bench b;
+  auto bStorage = std::make_unique<Bench>();
+  auto &b = *bStorage;
   CHECK(b.step(-1).protection.deci == -1 && b.monitor.allFresh());  // -0.1 C is a legitimate reading.
   CHECK(!b.step(400).protection.gpuLimited());
   b.die.publish(400, b.nowMs);
@@ -314,7 +333,7 @@ static void dieFaults()
   CHECK(coldFault.caps == Pair{kTop[0], kFloor[1]});
 }
 
-static void adcFaults()
+[[gnu::noinline]] static void adcFaults()
 {
   enum class Fault { nan, minSentinel, maxSentinel, frozen, zeroStamp, futureStamp, missing };
   uint32_t skinChannels = 0;
@@ -324,7 +343,8 @@ static void adcFaults()
     const bool affectsSkin = all || (skinChannels & (1u << input));
     for (const auto fault : {Fault::nan, Fault::minSentinel, Fault::maxSentinel, Fault::frozen,
                              Fault::zeroStamp, Fault::futureStamp, Fault::missing}) {
-      Bench b;
+      auto bStorage = std::make_unique<Bench>();
+      auto &b = *bStorage;
       const Modes automatic{0, false, true};
       b.publishBoard(45000);  // 44.035 C virtual skin: 1555.2 / 1017.6 MHz bands
       CHECK(b.step(400, automatic).caps == Pair{1555200, 1017600});
@@ -350,7 +370,7 @@ static void adcFaults()
         }
         const auto r = b.step(400, automatic);
         const bool valid = !affectsSkin || (fault == Fault::frozen && i == 0);
-        CHECK(bool(r.skin.virtual_valid) == valid && r.caps == (valid ? Pair{1555200, 1017600} : kSkinFault));
+        CHECK(bool(r.skin.valid) == valid && r.caps == (valid ? Pair{1555200, 1017600} : kSkinFault));
         CHECK(b.skinBand[0].step(perf::Scene::normal) == 6 && b.skinBand[1].step(perf::Scene::normal) == 6);
       }
       b.publishBoard(43000);  // 42.149 C: below the trigger, still inside cluster 1's hold band
@@ -366,11 +386,14 @@ static Modes packet(unsigned id)
   return {id % 3u, bool(id / 3 % 2), bool(id / 6)};
 }
 
-static void energyAndPowerTransitions()
+[[gnu::noinline]] static void energyAndPowerTransitions()
 {
   for (const bool base : {false, true}) {
     for (const bool lpmOnly : {false, true}) {
-      Bench b(base, lpmOnly), reversed(base, lpmOnly);
+      auto bStorage = std::make_unique<Bench>(base, lpmOnly);
+      auto &b = *bStorage;
+      auto reversedStorage = std::make_unique<Bench>(base, lpmOnly);
+      auto &reversed = *reversedStorage;
       const auto verify = [&](Bench &model, unsigned id, int32_t deci, unsigned limit, bool fault) {
         const Modes modes = packet(id);
         const bool low = modes.energy == 1 || modes.lpm;
@@ -382,7 +405,7 @@ static void energyAndPowerTransitions()
         const auto r = model.step(deci, modes);
         CHECK(r.profile == expected && r.profileWrites == unsigned(before != expected));
         const Pair profileCaps = low || (!high && !modes.ac && !lpmOnly) ? kSaver : high ? kTop : Pair{2745600, 3072000};
-        CHECK(r.limits == Pair{limit, limit} && bool(r.skin.virtual_valid) == !fault);
+        CHECK(r.limits == Pair{limit, limit} && bool(r.skin.valid) == !fault);
         for (unsigned d = 0; d < 2; ++d) {
           const uint32_t cap = std::min({profileCaps[d], base ? kBase[d] : kTop[d], kLevels[d][limit],
                                          fault ? kSkinFault[d] : kTop[d]});
@@ -407,55 +430,62 @@ static void energyAndPowerTransitions()
       for (unsigned i = 0; i < 12; ++i) CHECK(verify(b, i, 400, kTopLevel, false) == verify(reversed, i, 400, kTopLevel, false));
       for (unsigned i = 0; i < 12; ++i) verify(b, i, 400, kTopLevel, true);
       const auto blind = b.tick();  // Leave both feeds in fault on the next tick.
-      CHECK(blind.protection.incomplete && !blind.skin.virtual_valid && blind.caps == kFloor);
+      CHECK(blind.protection.incomplete && !blind.skin.valid && blind.caps == kFloor);
     }
   }
 }
 
-static void energyAcrossSkinBands()
+[[gnu::noinline]] static void energyAcrossSkinBands()
 {
   constexpr unsigned automatic = 0, low = 1, high = 2;
   constexpr Profile profiles[] = {Profile::balanced, Profile::saver, Profile::performance};
   constexpr unsigned transitions[] = {automatic, low, high, automatic, high, low, automatic};
   for (const bool ac : {false, true}) {
-    Bench b(false, true);  // Daily profile rule, on both power sources.
-    const auto check = [&](unsigned mode, Pair caps, bool fresh = true) {
+    auto bStorage = std::make_unique<Bench>(false, true);
+    auto &b = *bStorage;  // Daily profile rule, on both power sources.
+    const auto check = [&](unsigned mode, Pair caps, bool fresh = true) __attribute__((noinline)) {
       const auto r = b.step(400, {mode, false, ac});
       CHECK(r.profile == profiles[mode] && r.caps == caps);
-      CHECK(bool(r.skin.virtual_valid) == fresh && r.limits == Pair{kTopLevel, kTopLevel});
-      return r.skin.virtual_milli_c;
+      CHECK(bool(r.skin.valid) == fresh && r.limits == Pair{kTopLevel, kTopLevel});
+      return r.skin.milliC;
     };
     const auto publishSkin = [&](int32_t milliC) {
       // Equal thermistor values give floor(943 * reading / 1000) + 1600 mC.
       b.publishBoard(((milliC - 1600) * 1000 + 942) / 943);
     };
-    const auto cycle = [&](const Pair (&caps)[3], int32_t milliC) {
+    const auto cycle = [&](const Pair (&caps)[3], int32_t milliC) __attribute__((noinline)) {
       publishSkin(milliC);
       for (const unsigned mode : transitions) CHECK(check(mode, caps[mode]) == milliC);
     };
-    cycle({Pair{2745600, 3072000}, kSaver, kTop}, 32000);
-    cycle({Pair{2400000, 1958400}, kSaver, kTop}, 37000);
-    publishSkin(35000);
-    check(low, kSaver);
-    CHECK(check(automatic, {2400000, 1958400}) == 35000);  // Same scene retains the 37 C step.
-    publishSkin(34999);
-    CHECK(check(automatic, {2745600, 2649600}) == 34999);
+    const auto checkBands = [&]() __attribute__((noinline)) {
+      static constexpr Pair coolCaps[] = {{2745600, 3072000}, kSaver, kTop};
+      cycle(coolCaps, 32000);
+      static constexpr Pair warmCaps[] = {{2400000, 1958400}, kSaver, kTop};
+      cycle(warmCaps, 37000);
+      publishSkin(35000);
+      check(low, kSaver);
+      CHECK(check(automatic, {2400000, 1958400}) == 35000);  // Same scene retains the 37 C step.
+      publishSkin(34999);
+      CHECK(check(automatic, {2745600, 2649600}) == 34999);
 
-    cycle({kSkinFault, kSkinFault, kSkinFault}, 51000);
-    check(high, kSkinFault);
-    publishSkin(50000);
-    CHECK(check(high, kSkinFault) == 50000);  // Equality at the High Power clear point still holds.
-    publishSkin(49999);
-    CHECK(check(high, kTop) == 49999);
-    publishSkin(51000);
-    check(high, kSkinFault);
-    publishSkin(50000);
-    check(automatic, kSkinFault);
-    CHECK(check(high, kSkinFault) == 50000);  // Re-entering the scene keeps its clear point.
-    CHECK(!b.step(400, {high, false, ac}).skinBoostAllowed);
-    publishSkin(49999);
-    CHECK(b.step(400, {high, false, ac}).skinBoostAllowed);
+      static constexpr Pair faultCaps[] = {kSkinFault, kSkinFault, kSkinFault};
+      cycle(faultCaps, 51000);
+      check(high, kSkinFault);
+      publishSkin(50000);
+      CHECK(check(high, kSkinFault) == 50000);  // Equality at the High Power clear point still holds.
+      publishSkin(49999);
+      CHECK(check(high, kTop) == 49999);
+      publishSkin(51000);
+      check(high, kSkinFault);
+      publishSkin(50000);
+      check(automatic, kSkinFault);
+      CHECK(check(high, kSkinFault) == 50000);  // Re-entering the scene keeps its clear point.
+      CHECK(!b.step(400, {high, false, ac}).skinBoostAllowed);
+      publishSkin(49999);
+      CHECK(b.step(400, {high, false, ac}).skinBoostAllowed);
 
+    };
+    checkBands();
     publishSkin(32000);
     b.nowMs += 3 * kAdcPeriodMs;
     CHECK(check(high, kTop) == 32000);  // The final fresh millisecond.
@@ -465,7 +495,7 @@ static void energyAcrossSkinBands()
   }
 }
 
-static void modeFaultMatrix()
+[[gnu::noinline]] static void modeFaultMatrix()
 {
   enum class DieFault { none, cpuTimeout, gpuTimeout, allTimeout, implausible };
   enum class BoardFault { none, timeout, disabled, implausible, stopped };
@@ -479,7 +509,8 @@ static void modeFaultMatrix()
                                        DieFault::allTimeout, DieFault::implausible})
               for (const auto boardFault : {BoardFault::none, BoardFault::timeout, BoardFault::disabled,
                                            BoardFault::implausible, BoardFault::stopped}) {
-                Bench b(false, true);
+                auto bStorage = std::make_unique<Bench>(false, true);
+                auto &b = *bStorage;
                 CHECK(b.step(400, {from, false, !ac}).profile == profiles[from]);
                 b.publishBoard(((skinMilli - 1600) * 1000 + 942) / 943);
                 const unsigned quiet = unsigned(adc::channelIndex("quiet"));
@@ -503,7 +534,7 @@ static void modeFaultMatrix()
                 CHECK(r.protection.gpuLimited() == (dieDeci >= 1050 || dieFault != DieFault::none));
                 CHECK(r.protection.criticalPending == (dieDeci == 1150 && dieFault != DieFault::allTimeout));
                 CHECK(!b.halts);
-                CHECK(bool(r.skin.virtual_valid) == (boardFault == BoardFault::none));
+                CHECK(bool(r.skin.valid) == (boardFault == BoardFault::none));
                 const Pair skinCap = boardFault != BoardFault::none || skinMilli == 51000 ? kSkinFault
                                    : to == 2 ? kTop : skinMilli == 37000 ? Pair{2400000, 1958400} : Pair{2745600, 3072000};
                 for (unsigned d = 0; d < 2; ++d) {
@@ -516,11 +547,12 @@ static void modeFaultMatrix()
               }
 }
 
-static void simultaneousTripAndModeChange()
+[[gnu::noinline]] static void simultaneousTripAndModeChange()
 {
   for (const bool ac : {false, true})
     for (const bool stillHot : {false, true}) {
-      Bench b(false, true);
+      auto bStorage = std::make_unique<Bench>(false, true);
+      auto &b = *bStorage;
       // Expire the last ADC round exactly on the critical confirmation and Energy Mode change.
       for (auto &at : b.board.atUs) at -= uint64_t(adc::kFreshPeriods * kAdcPeriodMs - 1000 + 1) * 1000;
       const auto step = [&](unsigned mode, bool timeout) {
@@ -531,17 +563,17 @@ static void simultaneousTripAndModeChange()
       };
       for (unsigned i = 0; i < 1000 / kTickMs; ++i) {
         const auto pending = step(1, false);
-        CHECK(pending.protection.criticalPending && pending.skin.virtual_valid && !b.halts);
+        CHECK(pending.protection.criticalPending && pending.skin.valid && !b.halts);
       }
       const auto trip = step(2, true);
       CHECK(trip.profile == Profile::performance && trip.protection.gpuLimited() && trip.protection.incomplete);
-      CHECK(!trip.skin.virtual_valid && !trip.skinBoostAllowed);
+      CHECK(!trip.skin.valid && !trip.skinBoostAllowed);
       CHECK(trip.caps == (stillHot ? kFloor : kSkinFault));
       CHECK(b.halts == unsigned(stillHot));
     }
 }
 
-static void scalingBoundaries()
+[[gnu::noinline]] static void scalingBoundaries()
 {
   for (const uint32_t mhz : {0u, 300u, 1785u, 1958u, 2400u, 2438u, 3532u, 4320u, 5000u}) {
     const uint64_t expected = mhz ? (uint64_t(mhz) + 1) * 1000 - 1 : 0;
@@ -552,7 +584,8 @@ static void scalingBoundaries()
       for (uint32_t busy = 0; busy <= 1000; ++busy)
         CHECK(perf::workKhz(busy, khz) == uint64_t(khz) * busy / 1000);
 
-  Bench b;
+  auto bStorage = std::make_unique<Bench>();
+  auto &b = *bStorage;
   for (unsigned mask = 0; mask <= perf::kSkinMask; ++mask) {
     b.publishBoard(0);
     int64_t expected = 0;
@@ -563,7 +596,7 @@ static void scalingBoundaries()
       expected += int64_t(milli) * weights[i];
     }
     const auto r = b.step(mask & 1 ? -400 : 1500);
-    CHECK(r.skin.virtual_valid && r.skin.virtual_milli_c == expected / 1000 + 1600);
+    CHECK(r.skin.valid && r.skin.milliC == expected / 1000 + 1600);
   }
 }
 

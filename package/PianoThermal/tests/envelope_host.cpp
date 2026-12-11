@@ -8,6 +8,7 @@
 #include "Governor.h"
 #include "Cluster.h"
 #include "../../include/PianoDarkIdle.h"
+#include <memory>
 #include <cstdio>
 #include <initializer_list>
 #include <string>
@@ -25,7 +26,7 @@ constexpr uint32_t kTop[2] = {3532800, 4320000};
 static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[cluster]; }
 
 // the rungs: rising triggers, falling caps, each clear point under its trigger and at or above the rung below's trigger - 1 C
-static void testShape()
+[[gnu::noinline]] static void testShape()
 {
   for (unsigned c = 0; c < 2; ++c) {
     const Step *t = envelopeTable(c);
@@ -49,7 +50,7 @@ static void testShape()
 }
 
 // rising from cool: no cap under 42 C, then the rungs; at every 0.1 C from 37 to 44 C both clusters above the stock daily scene
-static void testRisingAgainstComfort()
+[[gnu::noinline]] static void testRisingAgainstComfort()
 {
   for (unsigned c = 0; c < 2; ++c) {
     EnvelopeCap e;
@@ -79,7 +80,7 @@ static void testRisingAgainstComfort()
 }
 
 // hysteresis: each rung leaves only under its own clear point; the ceiling holds until under 44 C
-static void testHysteresis()
+[[gnu::noinline]] static void testHysteresis()
 {
   EnvelopeCap e;
   CHECK(e.update(1, true, 43200) == 2438400 && e.step() == 1);
@@ -117,7 +118,7 @@ static void testHysteresis()
   CHECK(n.stepKhz == 0 && n.boostLimitMilli == 51000 && n.boostClearMilli == 49000);
 }
 
-static void testSkinApproach()
+[[gnu::noinline]] static void testSkinApproach()
 {
   constexpr struct {
     int32_t milliC;
@@ -145,7 +146,7 @@ static void testSkinApproach()
   }
 }
 
-static void testJunctionTrips()
+[[gnu::noinline]] static void testJunctionTrips()
 {
   const ClusterTrips stock;
   const Sensor &zone105 = kMap[0].sensors[1];
@@ -159,7 +160,8 @@ static void testJunctionTrips()
   }
 
   // The hottest zone can be farther from its own trip than a cooler zone.
-  Monitor m;
+  auto mStorage = std::make_unique<Monitor>();
+  auto &m = *mStorage;
   m.poll({nullptr, [](void *, unsigned, uint32_t offset) {
             const unsigned s = (offset - kTmStatus) / 4;
             return kStatusValid | (s == 1 ? 1030u : s == 2 ? 1090u : 450u);
@@ -171,7 +173,7 @@ static void testJunctionTrips()
   CHECK(overridden.valid && overridden.hotExcessDeci == 90 && overridden.hottestDeci == 1090);
 }
 
-static void testCoolJunctionRecovery()
+[[gnu::noinline]] static void testCoolJunctionRecovery()
 {
   const Skin cool{true, 40499, kSkinMask};
   CHECK(coolJunctionRecovery(true, cool, BatteryHeat::normal));
@@ -187,7 +189,8 @@ static void testCoolJunctionRecovery()
       const ClusterTrips trips{950, release};
       CHECK(sensorHot(sensor, trips) == 950 && sensorRelease(sensor, trips) == release);
       const uint32_t *levels = c ? kNcc1 : kNcc0;
-      Governor g;
+      auto gStorage = std::make_unique<Governor>();
+      auto &g = *gStorage;
       GovernorConfig config;
       config.stepMs = 5;
       config.riseMs = 100;
@@ -209,7 +212,7 @@ static void testCoolJunctionRecovery()
 
 // The automatic full-OPP release point against the ceiling piano-cpufreq-hot: it serves the stock trips (0) or a ceiling at least
 // kCoolRecoveryMarginDeci above 92 C (95 C, the default); 93 or 94 C would recover one degree under their step-down point.
-static void testCoolRecoveryUnderTrip()
+[[gnu::noinline]] static void testCoolRecoveryUnderTrip()
 {
   CHECK(kCoolRecoveryDeci + kCoolRecoveryMarginDeci == 950);   // the default 95 C ceiling keeps the 92 C point: unchanged
   CHECK(coolRecoveryUnderTrip(0));                             // the stock trips
@@ -226,7 +229,8 @@ struct CycleResult {
 static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
 {
   const Sensor &sensor = kMap[1].sensors[kMap[1].cpuFirst];
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   GovernorConfig config;
   config.stepMs = 5;
   config.riseMs = 100;
@@ -252,7 +256,7 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
   return r;
 }
 
-static void testCoolRecoveryLimitCycle()
+[[gnu::noinline]] static void testCoolRecoveryLimitCycle()
 {
   const Sensor &sensor = kMap[1].sensors[kMap[1].cpuFirst];
   // The old rule at 93 C: step down at 93, full-OPP recovery under 92: 1 C of hysteresis with noise and the load that follows
@@ -277,16 +281,16 @@ static void testCoolRecoveryLimitCycle()
 // PianoThermal.cpp is the kext's, not compiled here: pin its text. cpuTick selects the automatic release through the helper, and
 // the rule's old expression is gone (a scratch copy with it put back is the mutant this kills). The source is found from the
 // tests directory (the build line above) or the repository's root (the CI's entry).
-static void testCoolRecoveryCallSite()
+[[gnu::noinline]] static void testCoolRecoveryCallSite()
 {
   const char *candidates[] = {"../PianoThermal.cpp", "package/PianoThermal/PianoThermal.cpp"};
   std::string text;
   for (const char *path : candidates) {
     if (FILE *file = std::fopen(path, "r")) {
-      char buffer[4096];
+      auto buffer = std::make_unique<char[]>(4096);
       size_t n;
-      while ((n = std::fread(buffer, 1, sizeof buffer, file)) > 0)
-        text.append(buffer, n);
+      while ((n = std::fread(buffer.get(), 1, 4096, file)) > 0)
+        text.append(buffer.get(), n);
       std::fclose(file);
       break;
     }
@@ -296,7 +300,7 @@ static void testCoolRecoveryCallSite()
   CHECK(text.find("trips.hotDeci > kCoolRecoveryDeci") == std::string::npos);
 }
 
-static void testBatteryGuard()
+[[gnu::noinline]] static void testBatteryGuard()
 {
   int32_t t = 0;
   CHECK(!batteryTemp(false, 0, false, 0, t));
@@ -363,7 +367,8 @@ inline Result run(unsigned c, const Scenario &p)
   gc.batteryKhz = capKhz(c ? 1958 : 1785);
   gc.hispeedKhz = c ? 1800000 : 1500000;
   gc.stepMs = 5;
-  Governor g;
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   g.init(CpuMode::govern, gc, t, 16, c ? 13 : 15, 0);
   g.setRiseMs(100);
   EnvelopeCap env;
@@ -445,44 +450,43 @@ inline ThermalInput hotEvery(uint64_t ms)   // the junction at its 95 C trip for
 }
 }  // namespace envsim
 
-static void testModel()
+[[gnu::noinline]] static void testModel()
 {
   using namespace envsim;
   for (unsigned c = 0; c < 2; ++c) {
     // the skin ramp: never above the ceiling's caps once it holds, never above the junction limit
-    Scenario a{rampSkin, nullptr, nullptr, nullptr};
-    const Result ra = run(c, a);
-    CHECK(ra.polls == 12000 && ra.aboveLimit == 0 && ra.aboveCeiling == 0 && ra.aboveBattery == 0);
+    Scenario scenario{rampSkin, nullptr, nullptr, nullptr};
+    Result result = run(c, scenario);
+    CHECK(result.polls == 12000 && result.aboveLimit == 0 && result.aboveCeiling == 0 && result.aboveBattery == 0);
     // cool skin, cool battery, no junction heat: the top level (the floor and the pin never pull it down)
-    Scenario b{coolSkin, nullptr, nullptr, nullptr};
-    const Result rb = run(c, b);
-    CHECK(rb.coolMs > 0 && rb.topMsCool == rb.coolMs && rb.minKhzCool == kTop[c]);
-    if (rb.topMsCool != rb.coolMs) std::printf("cool c%u: %llu of %llu ms at the top, min %u kHz\n", c, (unsigned long long)rb.topMsCool,
-                                               (unsigned long long)rb.coolMs, rb.minKhzCool);
+    scenario = Scenario{coolSkin, nullptr, nullptr, nullptr};
+    result = run(c, scenario);
+    CHECK(result.coolMs > 0 && result.topMsCool == result.coolMs && result.minKhzCool == kTop[c]);
+    if (result.topMsCool != result.coolMs) std::printf("cool c%u: %llu of %llu ms at the top, min %u kHz\n", c, (unsigned long long)result.topMsCool,
+                                               (unsigned long long)result.coolMs, result.minKhzCool);
     // the battery ramp 40 -> 56 -> 40 C: no floor from 45 C, no boost from 48 C, the caps hold
-    Scenario d{coolSkin, nullptr, battRamp, nullptr};
-    const Result rd = run(c, d);
-    CHECK(rd.aboveBattery == 0 && rd.floorWhileWarm == 0 && rd.boostWhileHot == 0 && rd.aboveLimit == 0);
+    scenario = Scenario{coolSkin, nullptr, battRamp, nullptr};
+    result = run(c, scenario);
+    CHECK(result.aboveBattery == 0 && result.floorWhileWarm == 0 && result.boostWhileHot == 0 && result.aboveLimit == 0);
     // junction heat on top of the ramp: the 95 C limit still wins every poll
-    Scenario e{rampSkin, nullptr, battRamp, hotEvery};
-    const Result re = run(c, e);
-    CHECK(re.aboveLimit == 0 && re.aboveCeiling == 0 && re.aboveBattery == 0 && re.floorWhileWarm == 0);
+    scenario = Scenario{rampSkin, nullptr, battRamp, hotEvery};
+    result = run(c, scenario);
+    CHECK(result.aboveLimit == 0 && result.aboveCeiling == 0 && result.aboveBattery == 0 && result.floorWhileWarm == 0);
     // a skin fault in the middle of the ramp: the ceiling's caps (and the stock fault caps) hold through it
-    Scenario f{rampSkin, faultMid, nullptr, nullptr};
-    const Result rf = run(c, f);
-    CHECK(rf.aboveCeiling == 0 && rf.aboveLimit == 0);
+    scenario = Scenario{rampSkin, faultMid, nullptr, nullptr};
+    result = run(c, scenario);
+    CHECK(result.aboveCeiling == 0 && result.aboveLimit == 0);
     // High Power: the envelope also caps the nolimits scene's free band 45-51 C
-    Scenario h{rampSkin, nullptr, nullptr, nullptr};
-    h.highPower = true;
-    h.launchEveryMs = 0;
-    const Result rh = run(c, h);
-    CHECK(rh.aboveCeiling == 0 && rh.aboveLimit == 0);
-    CHECK(rh.khzAt425 == (c ? 3072000u : 2745600u));
+    scenario = Scenario{rampSkin, nullptr, nullptr, nullptr};
+    scenario.highPower = true;
+    scenario.launchEveryMs = 0;
+    result = run(c, scenario);
+    CHECK(result.aboveCeiling == 0 && result.aboveLimit == 0);
+    CHECK(result.khzAt425 == (c ? 3072000u : 2745600u));
     // With the stock High Power scene selected, 42.5 C is still in its uncapped band.
-    Scenario k = h;
-    k.envelope = false;
-    const Result rk = run(c, k);
-    CHECK(rk.aboveLimit == 0 && rk.khzAt425 == kTop[c]);
+    scenario.envelope = false;
+    result = run(c, scenario);
+    CHECK(result.aboveLimit == 0 && result.khzAt425 == kTop[c]);
   }
 }
 
@@ -490,7 +494,7 @@ static void testModel()
 // normal = Perf.h gpuPowerState exactly (the guard off reads normal: today), warm = the demoted state (no GPU floor where the CPU loses
 // its floor), hot and critical keep the floor off; the demotion is idempotent (the battery-strict branch is demoted
 // again); the CPU's floor and the GPU's floor go off together.
-static void testGpuPowerState()
+[[gnu::noinline]] static void testGpuPowerState()
 {
   const PowerState all[] = {PowerState::acStrong, PowerState::acWeak, PowerState::batteryHigh, PowerState::batteryAuto,
                             PowerState::lowPower, PowerState::batteryLow};
@@ -538,7 +542,7 @@ static void testGpuPowerState()
 
 // piano-dark-idle bit 2 (include/PianoDarkIdle.h): while dark the external-power floors go (CPU and GPU) in every power state, the
 // ceilings stay (Low Power, the guard); lit, the floors as before; the tick and the firmware check while dark.
-static void testDarkIdle()
+[[gnu::noinline]] static void testDarkIdle()
 {
   using namespace perf;
   for (PowerState s : {PowerState::acStrong, PowerState::batteryHigh, PowerState::acWeak, PowerState::batteryAuto, PowerState::lowPower,

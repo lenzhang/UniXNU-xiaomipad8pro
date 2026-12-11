@@ -11,6 +11,7 @@
 #include "../../PianoA830/adreno830/A830R3bThermal.h"
 #include "../../PianoPolicy/Policy.h"
 
+#include <memory>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -95,7 +96,7 @@ struct DieRegisters {
     captureId[domain] = id;
   }
 
-  DieReadings poll()
+  [[gnu::noinline]] DieReadings poll()
   {
     monitor.poll({
         this,
@@ -106,7 +107,7 @@ struct DieRegisters {
   }
 };
 
-static adc::Snapshot boardSnapshot(int32_t milliC = 30000)
+[[gnu::noinline]] static adc::Snapshot boardSnapshot(int32_t milliC = 30000)
 {
   adc::Snapshot snapshot;
   snapshot.state = PIANO_BOARD_TEMPS_RUNNING;
@@ -120,7 +121,7 @@ static adc::Snapshot boardSnapshot(int32_t milliC = 30000)
   return snapshot;
 }
 
-static piano_skin_temps boardSkin(const adc::Snapshot &snapshot, uint64_t nowUs = kBoardAtUs,
+[[gnu::noinline]] static piano_skin_temps boardSkin(const adc::Snapshot &snapshot, uint64_t nowUs = kBoardAtUs,
                                  uint32_t freshPeriods = adc::kFreshPeriods)
 {
   piano_skin_temps skin{};
@@ -147,7 +148,7 @@ struct CpuLadder {
   }
 
   // Full-OPP skin scenes without simulated load bursts.
-  void skin(Profile profile, const piano_skin_temps &sample)
+  [[gnu::noinline]] void skin(Profile profile, const piano_skin_temps &sample)
   {
     const auto nextScene = perf::sceneFor(profile == Profile::performance);
     const auto table = perf::sceneTable(nextScene);
@@ -160,7 +161,7 @@ struct CpuLadder {
     scene = nextScene;
   }
 
-  void thermal(const DieReadings &die, uint64_t now)
+  [[gnu::noinline]] void thermal(const DieReadings &die, uint64_t now)
   {
     for (unsigned d = 0; d < 2; ++d) governor[d].thermal(die[d], now);
   }
@@ -171,12 +172,16 @@ struct CpuLadder {
   }
 };
 
-static void energyModes()
+[[gnu::noinline]] static void energyModes()
 {
-  EnergyRoute route;
-  CpuLadder cpu;
-  DieRegisters die;
-  const auto skin = boardSkin(boardSnapshot(40000));  // virtual skin 39.32 C
+  auto routeStorage = std::make_unique<EnergyRoute>();
+  auto &route = *routeStorage;
+  auto cpuStorage = std::make_unique<CpuLadder>();
+  auto &cpu = *cpuStorage;
+  auto dieStorage = std::make_unique<DieRegisters>();
+  auto &die = *dieStorage;
+  const auto skinStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(boardSnapshot(40000))));
+  const auto &skin = *skinStorage;  // virtual skin 39.32 C
   const auto mode = [&](unsigned value) {
     route.powermode(value);
     cpu.skin(route.profile, skin);
@@ -205,10 +210,12 @@ static void energyModes()
   CHECK(cpu.ceilings(kAc) == kMinimum);
 }
 
-static void skinBands()
+[[gnu::noinline]] static void skinBands()
 {
-  A830R3bThermal gpu;
-  auto skin = boardSkin(boardSnapshot());
+  const auto gpuStorage = std::unique_ptr<A830R3bThermal>(new A830R3bThermal{});
+  auto &gpu = *gpuStorage;
+  const auto skinStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(boardSnapshot())));
+  auto &skin = *skinStorage;
   // Drive the real GPU guard with precise boundaries at its virtual-skin input.
   const auto capAt = [&](int32_t milliC) {
     skin.virtual_milli_c = milliC;
@@ -233,7 +240,8 @@ static void skinBands()
   CHECK(!gpu.skinValid && gpu.skinCap == 6);
   CHECK(capAt(30000) == 13);
 
-  CpuLadder cpu;
+  auto cpuStorage = std::make_unique<CpuLadder>();
+  auto &cpu = *cpuStorage;
   const auto cpuCaps = [&](Profile profile, int32_t milliC) {
     skin.virtual_milli_c = milliC;
     cpu.skin(profile, skin);
@@ -248,17 +256,24 @@ static void skinBands()
   CHECK(cpuCaps(high, 49999) == Frequencies{3532800, 4320000});
 }
 
-static void dieFaults()
+[[gnu::noinline]] static void pollCpu(CpuLadder &cpu, DieRegisters &die, uint64_t now)
+{
+  cpu.thermal(die.poll(), now);
+}
+
+[[gnu::noinline]] static void dieFaults(const piano_skin_temps &initial)
 {
   enum class Fault { invalid, sentinel, belowRange, aboveRange, unmapped, nan, replay };
   for (unsigned d = 0; d < 2; ++d) {
     for (auto fault : {Fault::invalid, Fault::sentinel, Fault::belowRange, Fault::aboveRange,
                        Fault::unmapped, Fault::nan, Fault::replay}) {
-      DieRegisters die;
-      CpuLadder cpu;
-      cpu.skin(Profile::performance, boardSkin(boardSnapshot()));
+      auto dieStorage = std::make_unique<DieRegisters>();
+      auto &die = *dieStorage;
+      auto cpuStorage = std::make_unique<CpuLadder>();
+      auto &cpu = *cpuStorage;
+      cpu.skin(Profile::performance, initial);
       die.capture(d, 600, 1);
-      cpu.thermal(die.poll(), 10);
+      pollCpu(cpu, die, 10);
       CHECK(cpu.ceilings(kAc) == Frequencies{3532800, 4320000});
       auto &reg = die.words[d][kMap[d].cpuFirst];
       switch (fault) {
@@ -275,32 +290,34 @@ static void dieFaults()
       CHECK(die.monitor.usable(d, kMap[d].cpuFirst) == die.mapped[d]);  // cache is diagnostic only
       cpu.thermal(evidence, 20);
       CHECK(cpu.ceilings(kAc)[d] == kMinimum[d] && cpu.governor[1 - d].limit() == 15);
-      for (unsigned i = 0; i < kStalePolls; ++i) cpu.thermal(die.poll(), 30 + i * 10);
+      for (unsigned i = 0; i < kStalePolls; ++i) pollCpu(cpu, die, 30 + i * 10);
       CHECK(!die.monitor.usable(d, kMap[d].cpuFirst) && cpu.ceilings(kAc)[d] == kMinimum[d]);
 
       die.mapped[d] = true;
       die.all(850);
-      cpu.thermal(die.poll(), 2000);  // equality at release never starts recovery
+      pollCpu(cpu, die, 2000);  // equality at release never starts recovery
       CHECK(cpu.governor[d].limit() == 0);
       die.all(849);
       die.capture(d, 849, 3);
-      cpu.thermal(die.poll(), 3000);
+      pollCpu(cpu, die, 3000);
       die.capture(d, 849, 4);
-      cpu.thermal(die.poll(), 3999);
+      pollCpu(cpu, die, 3999);
       CHECK(die.monitor.fresh(d, kMap[d].cpuFirst) && cpu.governor[d].limit() == 0);
-      cpu.thermal(die.poll(), 4000);
+      pollCpu(cpu, die, 4000);
       CHECK(cpu.governor[d].limit() == 1 && cpu.ceilings(kAc)[d] == kLevels[d][1]);
     }
   }
 }
 
-static void skinFaults()
+[[gnu::noinline]] static void skinFaults()
 {
+  const auto initial = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(boardSnapshot())));
   constexpr unsigned quiet = adc::channelIndex("quiet");
   enum class Fault { missing, minSentinel, maxSentinel, belowRange, aboveRange, nan, frozen };
   for (auto fault : {Fault::missing, Fault::minSentinel, Fault::maxSentinel, Fault::belowRange,
                      Fault::aboveRange, Fault::nan, Fault::frozen}) {
-    auto snapshot = boardSnapshot();
+    const auto snapshotStorage = std::unique_ptr<adc::Snapshot>(new adc::Snapshot(boardSnapshot()));
+    auto &snapshot = *snapshotStorage;
     uint64_t now = kBoardAtUs;
     switch (fault) {
       case Fault::missing: snapshot.validMask &= ~(1u << quiet); break;
@@ -324,20 +341,25 @@ static void skinFaults()
         snapshot.atUs[quiet] -= 1000;
         break;
     }
-    const auto faultSkin = boardSkin(snapshot, now);
+    const auto faultSkinStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(snapshot, now)));
+    const auto &faultSkin = *faultSkinStorage;
     CHECK(!faultSkin.virtual_valid);
-    A830R3bThermal gpu;
+    const auto gpuStorage = std::unique_ptr<A830R3bThermal>(new A830R3bThermal{});
+    auto &gpu = *gpuStorage;
     gpu.skinTable = 1;
-    const auto gpuFault = boardSkin(snapshot, now, 2);
+    const auto gpuFaultStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(snapshot, now, 2)));
+    const auto &gpuFault = *gpuFaultStorage;
     gpu.skinTick(&gpuFault);
     CHECK(!gpu.skinValid && gpu.skinCap == 9);
     snapshot = boardSnapshot();
     for (auto &at : snapshot.atUs) at = now;
-    const auto recovered = boardSkin(snapshot, now);
+    const auto recoveredStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(snapshot, now)));
+    const auto &recovered = *recoveredStorage;
     for (const Profile p : {Profile::saver, Profile::balanced, Profile::performance}) {
-      CpuLadder cpu;
+      auto cpuStorage = std::make_unique<CpuLadder>();
+      auto &cpu = *cpuStorage;
       const auto power = profilePower(kAc, p);
-      cpu.skin(p, boardSkin(boardSnapshot()));
+      cpu.skin(p, *initial);
       CHECK(cpu.ceilings(power) != kSkinFault);
       cpu.skin(p, faultSkin);
       CHECK(cpu.ceilings(power) == kSkinFault);
@@ -350,8 +372,10 @@ static void skinFaults()
     CHECK(gpu.skinValid && gpu.skinCap == 14);
   }
   // Exercise the signed weighted sum at the valid edges as well as rejecting INT32 extremes above.
-  const auto cold = boardSkin(boardSnapshot(adc::kMinMilliC));
-  const auto hot = boardSkin(boardSnapshot(adc::kMaxMilliC));
+  const auto coldStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(boardSnapshot(adc::kMinMilliC))));
+  const auto &cold = *coldStorage;
+  const auto hotStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(boardSnapshot(adc::kMaxMilliC))));
+  const auto &hot = *hotStorage;
   CHECK(cold.virtual_valid && cold.virtual_milli_c == -36120);
   CHECK(hot.virtual_valid && hot.virtual_milli_c == 119475);
 }
@@ -503,12 +527,16 @@ struct AndroidSession {
   }
 };
 
-static void androidSafety()
+[[gnu::noinline]] static void androidSafety()
 {
-  DieRegisters die;
-  const auto cool = boardSkin(boardSnapshot());
-  const auto warm = boardSkin(boardSnapshot(40000));
-  AndroidSession session(0);
+  auto dieStorage = std::make_unique<DieRegisters>();
+  auto &die = *dieStorage;
+  const auto coolStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(boardSnapshot())));
+  const auto &cool = *coolStorage;
+  const auto warmStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps(boardSkin(boardSnapshot(40000))));
+  const auto &warm = *warmStorage;
+  auto sessionStorage = std::make_unique<AndroidSession>(0);
+  auto &session = *sessionStorage;
   CHECK(kAndroidBaseKhz[0] == kBase[0] && kAndroidBaseKhz[1] == kBase[1]);
   CHECK(kAndroidNextKhz[0] == kNext[0] && kAndroidNextKhz[1] == kNext[1]);
   for (uint64_t now : {0, 1000, 2000}) {
@@ -555,7 +583,8 @@ static void androidSafety()
   CHECK(!session.active && !session.route.inputs.lpm && session.fw.frequencies() == Frequencies{1555200, 2438400});
 
   die.all(600);
-  AndroidSession normal(0);
+  auto normalStorage = std::make_unique<AndroidSession>(0);
+  auto &normal = *normalStorage;
   normal.begin();
   normal.poll(100, die.poll(), cool);
   normal.poll(1100, die.poll(), cool);
@@ -573,7 +602,8 @@ static void androidSafety()
   die.all(600);
 
   for (bool deny : {false, true}) {
-    AndroidSession saver(1);
+    auto saverStorage = std::make_unique<AndroidSession>(1);
+    auto &saver = *saverStorage;
     CHECK(saver.route.inputs.lpm);
     saver.begin();
     CHECK(!saver.route.inputs.lpm);
@@ -598,7 +628,7 @@ int main()
 {
   energyModes();
   skinBands();
-  dieFaults();
+  dieFaults(boardSkin(boardSnapshot()));
   skinFaults();
   androidSafety();
   std::puts("thermal_cpu_lpm_model_host: all passed (unverified high-OPP profiles HOLD)");

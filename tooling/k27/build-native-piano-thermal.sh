@@ -12,26 +12,33 @@
 # tests/uplow_host.cpp (TsensIrq.h against a model of the controllers and a level line), with the DT TsensIrq.h's SPI table against
 # the TSENS nodes (tooling/k27/check-tsens-irq.py); PianoThermalIrq.cpp is the third object.
 #   environment: PIANO_K27_TREE (the k27 tree, read only: its compile recipes), K27_OBJ (default k27-native-obj), CXX (host compiler
-#                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent)
+#                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent),
+#                PIANO_THERMAL_HOST_SANITIZE=1 (ASan + UBSan for the host fixtures)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/kext-inputs.sh"; K=$K27_KEXT_TREE
 P=$D/package/PianoThermal; O=$D/out/native-kexts/PianoThermal
 mkdir -p "$O/host-tests"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/thermal_host.cpp" -o "$O/host-tests/thermal_host"
-"$O/host-tests/thermal_host" || { echo "Error: PianoThermal host tests failed" >&2; exit 1; }
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/envelope_host.cpp" -o "$O/host-tests/envelope_host"
-"$O/host-tests/envelope_host" || { echo "Error: PianoThermal envelope host tests failed" >&2; exit 1; }
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/adc_host.cpp" -o "$O/host-tests/adc_host"
-"$O/host-tests/adc_host" || { echo "Error: PianoThermal ADC host tests failed" >&2; exit 1; }
-# piano-thermal-irq (TsensIrq.h, PianoThermalIrq.cpp): PianoIrq.h's guards, then the uplow interrupt against a controller model
+# Host fixtures exercise production policy and transport helpers with regular or instrumented builds.
+host_flags=(-O2 -Wall -Wextra -Werror)
+frame_flags=(-Wframe-larger-than=384)
+if [[ ${PIANO_THERMAL_HOST_SANITIZE:-0} == 1 ]]; then
+  host_flags+=(-g -fsanitize=address,undefined -fno-sanitize-recover=all)
+  frame_flags=()
+fi
+# The shared RPMh implementation belongs to PianoA830. Build it for the CPU interconnect fixture.
+RPMH_DIR=$D/package/PianoA830/adreno830/platform/sm8750
+"${CC:-cc}" -std=c11 "${host_flags[@]}" -c "$RPMH_DIR/Sm8750Rpmh.c" -o "$O/host-tests/Sm8750Rpmh.o"
 "$D/package/common/tests/run.sh" >&2
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/uplow_host.cpp" -o "$O/host-tests/uplow_host"
-"$O/host-tests/uplow_host" || { echo "Error: PianoThermal uplow interrupt host tests failed" >&2; exit 1; }
-RPMH=$D/package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$RPMH" -o "$O/host-tests/Sm8750Rpmh.o"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror "$P/tests/cpu_icc_host.cpp" "$O/host-tests/Sm8750Rpmh.o" -o "$O/host-tests/cpu_icc_host"
-"$O/host-tests/cpu_icc_host" || { echo "Error: PianoThermal CPU ICC host tests failed" >&2; exit 1; }
+for fixture in "$P"/tests/*_host.cpp; do
+  test_name=${fixture##*/}
+  test_name=${test_name%.cpp}
+  inputs=("$fixture")
+  if [[ $test_name == cpu_icc_host ]]; then inputs+=("$O/host-tests/Sm8750Rpmh.o"); fi
+  "${CXX:-c++}" -std=c++20 "${host_flags[@]}" ${frame_flags[@]+"${frame_flags[@]}"} \
+    -I "$P" -I "$D/package/include" -I "$RPMH_DIR" "${inputs[@]}" -o "$O/host-tests/$test_name"
+  "$O/host-tests/$test_name"
+done
 DTB=${PIANO_DTB:-$D/out/inputs/piano-boot.dtb}
 if [ -f "$DTB" ] && command -v dtc > /dev/null; then
   "$O/host-tests/thermal_host" --map > "$O/host-tests/map.txt"
@@ -45,9 +52,9 @@ if [ -f "$DTB" ] && command -v dtc > /dev/null; then
     || { echo "Error: TsensIrq.h's interrupt table differs from the DT's TSENS nodes" >&2; exit 1; }
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoThermal "$P/PianoThermal.cpp" "$P/PianoThermalAdc.cpp" "$P/PianoThermalIrq.cpp" "$P/PianoCpuIcc.cpp" \
-  "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" --obj "${K27_OBJ:-k27-native-obj}"
+  "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" --obj "${K27_OBJ:-k27-native-obj}" --extra-flag=-Wframe-larger-than=384
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # The GPU hooks (adreno830_dcvs_park, adreno830_thermal_state) come from PianoA830, a library of the descriptor, resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _adreno830_dcvs_park \
   --library-prefix _adreno830_thermal_state --library-prefix _piano_log_verbose --library-prefix _piano_spmi_words \
-  --library-prefix _Sm8750CmdDb --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhCpuIcc | cut -c1-160 >&2
+  --library-prefix _Sm8750CmdDb --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhCpuIcc >&2

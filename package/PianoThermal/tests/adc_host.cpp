@@ -19,6 +19,7 @@
 #include "Ntc.h"
 #include "PmicAdc.h"
 #include "Perf.h"
+#include <memory>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -81,7 +82,7 @@ static double shOhms(double celsius, const std::array<double, 3> &c)   // the in
   return std::exp((lo + hi) / 2);
 }
 
-static void testNtc()
+[[gnu::noinline]] static void testNtc()
 {
   const std::array<double, 3> c = deriveCoefficients();
   const double scale = std::ldexp(1.0, 50);
@@ -128,7 +129,7 @@ static void testNtc()
 }
 
 // ------------------------------------------------------------------------------------------------------------- the map
-static void testMap()
+[[gnu::noinline]] static void testMap()
 {
   std::set<std::string> names, labels;
   std::set<uint16_t> regs;
@@ -397,10 +398,12 @@ static Err attach(Board &b, Model &m)
   return e;
 }
 
-static void testRound()
+[[gnu::noinline]] static void testRound()
 {
-  Model m;
-  Board b;
+  auto mStorage = std::make_unique<Model>();
+  auto &m = *mStorage;
+  auto bStorage = std::make_unique<Board>();
+  auto &b = *bStorage;
   CHECK(attach(b, m) == Err::none);
   CHECK(b.adc.where.apid == 40 && b.adc.where.owner == 0 && b.adc.arbiter.v7 && b.adc.arbiter.count == 300);
   Survey s;
@@ -459,11 +462,17 @@ static void testRound()
   CHECK(m.auditClean());
 }
 
-static void testEocSleep()
+[[gnu::noinline]] static void testEocSleep()
 {
-  Model lit, dark;
+  auto litStorage = std::make_unique<Model>();
+  auto &lit = *litStorage;
+  auto darkStorage = std::make_unique<Model>();
+  auto &dark = *darkStorage;
   lit.convUs = dark.convUs = 500;
-  Board a, b;
+  auto aStorage = std::make_unique<Board>();
+  auto &a = *aStorage;
+  auto bStorage = std::make_unique<Board>();
+  auto &b = *bStorage;
   CHECK(attach(a, lit) == Err::none && attach(b, dark) == Err::none);
   dark.darkEoc = true;
   Reading fast, sleep;
@@ -477,51 +486,63 @@ static void testEocSleep()
   CHECK(restored.code == baseline.code && restored.us == baseline.us);
 }
 
-static void testArbiterErrors()
+[[gnu::noinline]] static void testArbiterErrors()
 {
   {   // not a v7 arbiter
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.version = 0x50020000;
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::notArbiterV7 && b.adc.stopped == Err::notArbiterV7 && !b.adc.bus.writes);
     b.round();
     CHECK(b.enabledCount() == 0 && b.ch[0].err == Err::notArbiterV7 && m.writes.empty() && m.reads == 0);
   }
   {   // PPID 0x090 not mapped
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.map[40] = 0;
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::noApid);
     b.round();
     CHECK(b.enabledCount() == 0 && m.writes.empty());
   }
   {   // another EE owns the SDAM: no write is even attempted
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.owner[40] = 2;
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::notOwned && !b.adc.bus.writes);
     b.round();
     CHECK(b.enabledCount() == 0 && b.ch[5].err == Err::notOwned && m.writes.empty() && m.reads == 0);
   }
   {   // two entries for the PPID: EE 0's wins
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.map[12] = 0x090u << 8;
     m.owner[12] = 3;
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none && b.adc.where.apid == 40 && b.adc.where.entries == 2);
   }
   {   // writes denied by the arbiter after all: stopped at the first write
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.denyWrites = true;
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none);
     b.round();
     CHECK(b.adc.stopped == Err::spmiDenied && b.enabledCount() == 0 && b.eventCount == 1 && b.events[0].channel == 0);
     CHECK(m.writes.empty());
   }
   {   // reads never complete: bounded (five tries of 1000 x 1 us and the 5000 us drain inside the hold, 500 us apart), stopped
-    Model m;
-    Board b;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none);
     m.readsTimeOut = true;
     const uint64_t t0 = m.now;
@@ -529,8 +550,10 @@ static void testArbiterErrors()
     CHECK(b.adc.stopped == Err::spmiTimeout && b.enabledCount() == 0 && m.now - t0 <= 32100 && m.writes.empty());
   }
   {   // a write without enableWrites (the channel not mapped): refused before any store
-    Model m;
-    Board b;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(b.adc.find(m.io()) == Err::none);
     const uint8_t one = 1;
     CHECK(b.adc.bus.write(kRegConvReq, &one, 1) == Err::refused && m.writes.empty());
@@ -540,13 +563,15 @@ static void testArbiterErrors()
   }
 }
 
-static void testAdcErrors()
+[[gnu::noinline]] static void testAdcErrors()
 {
   const uint16_t kConn2 = Model::key(kChannels[3]), kBatt = Model::key(kChannels[0]);
   {   // the handshake never ready: 20 ms, then stopped, nothing written
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.hsStuck = true;
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none);
     const uint64_t t0 = m.now;
     b.round();
@@ -554,43 +579,53 @@ static void testAdcErrors()
     CHECK(m.now - t0 >= 20000 && m.now - t0 <= 22000 && b.adc.lastHs == kHsBusy);
   }
   {   // a stale end of conversion: cleared first, then the conversion runs
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.sdam()[kRegEocSts] = kEocChan0;
     m.sdam()[kRegData0] = 0x34;
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none);
     b.round();
     CHECK(b.adc.stopped == Err::none && b.enabledCount() == kChannelCount && b.adc.staleClears == 1);
     CHECK(std::abs(b.ch[0].last.milliC - 31200) <= 20 && m.triggersWhileBusy == 0 && m.auditClean());
   }
   {   // ... that does not clear: stopped
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.sdam()[kRegEocSts] = kEocChan0;
     m.eocClearBroken = true;
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none);
     b.round();
     CHECK(b.adc.stopped == Err::eocStuck && b.enabledCount() == 0 && m.auditClean());
   }
   {   // a stale fault: cleared; one that does not clear: stopped
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.sdam()[kRegStatus1] = kStatus1Fault;
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none);
     b.round();
     CHECK(b.adc.stopped == Err::none && b.adc.staleClears == 1 && b.enabledCount() == kChannelCount);
-    Model m2;
+    auto m2Storage = std::make_unique<Model>();
+    auto &m2 = *m2Storage;
     m2.sdam()[kRegStatus1] = kStatus1Fault;
     m2.faultClearBroken = true;
-    Board b2;
+    auto b2Storage = std::make_unique<Board>();
+    auto &b2 = *b2Storage;
     CHECK(attach(b2, m2) == Err::none);
     b2.round();
     CHECK(b2.adc.stopped == Err::faultStuck && b2.enabledCount() == 0);
   }
   {   // a conversion fault on one channel: that channel off (its fault cleared), the others go on, and stay on next round
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.faultOn.insert(kConn2);
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none);
     b.round();
     CHECK(b.adc.stopped == Err::none && b.eventCount == 1 && b.events[0].channel == 3 && b.events[0].err == Err::convFault);
@@ -603,9 +638,11 @@ static void testAdcErrors()
     CHECK(b.eventCount == 0 && !b.ch[3].enabled && b.ch[4].ok == 2);   // disabled is disabled for the boot
   }
   {   // a conversion the PBS drops (no end of conversion, idle again): 600 ms, that channel off, the rest fine
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.dropOn.insert(kBatt);
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none);
     const uint64_t t0 = m.now;
     b.round();
@@ -614,9 +651,11 @@ static void testAdcErrors()
     CHECK(m.now - t0 >= 600000 && m.now - t0 <= 600000 + 10 * 6000 + 5000);   // the timeout, then ten normal conversions
   }
   {   // a wedged PBS: the channel times out, the next one finds no handshake, the ADC stops
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.wedgeOn.insert(kBatt);
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none);
     const uint64_t t0 = m.now;
     b.round();
@@ -625,9 +664,11 @@ static void testAdcErrors()
     CHECK(m.triggersWhileBusy == 0);   // no trigger ever written while one was pending
   }
   {   // the command bytes do not stick: stopped before any trigger
-    Model m;
+    auto mStorage = std::make_unique<Model>();
+    auto &m = *mStorage;
     m.dropWriteReg = kRegChSel;
-    Board b;
+    auto bStorage = std::make_unique<Board>();
+    auto &b = *bStorage;
     CHECK(attach(b, m) == Err::none);
     b.round();
     CHECK(b.adc.stopped == Err::configMismatch && b.enabledCount() == 0);
@@ -635,12 +676,13 @@ static void testAdcErrors()
   }
 }
 
-static void testCodes()
+[[gnu::noinline]] static void testCodes()
 {
   const uint16_t kConn2 = Model::key(kChannels[3]), kBatt = Model::key(kChannels[0]), kCharger = Model::key(kChannels[1]),
                  kXo = Model::key(kChannels[6]), kMsm = Model::key(kChannels[4]), kQuiet = Model::key(kChannels[5]),
                  kWifi = Model::key(kChannels[7]);
-  Model m;
+  auto mStorage = std::make_unique<Model>();
+  auto &m = *mStorage;
   m.forcedCode[kBatt] = 0x8000;    // Gen4: mid-scale, 25 C
   m.forcedCode[kConn2] = 0x8000;   // Gen3: no data
   m.forcedCode[kCharger] = 0xffff; // Gen4 full scale: open
@@ -648,7 +690,8 @@ static void testCodes()
   m.forcedCode[kMsm] = 0;          // short
   m.forcedCode[kQuiet] = 900;      // Gen4: ~1.4 kOhm, ~143 C: implausible
   m.forcedCode[kWifi] = 0xfff0;    // Gen3 negative: short
-  Board b;
+  auto bStorage = std::make_unique<Board>();
+  auto &b = *bStorage;
   CHECK(attach(b, m) == Err::none);
   b.round();
   CHECK(b.adc.stopped == Err::none);
@@ -670,7 +713,7 @@ static void testCodes()
   CHECK(isGlobal(Err::refused) && !isGlobal(Err::convTimeout) && !isGlobal(Err::none) && !isGlobal(Err::implausible));
 }
 
-static void testCpuThermCodes()
+[[gnu::noinline]] static void testCpuThermCodes()
 {
   const ChannelDesc &cpu = kChannels[channelIndex("msm")];
   CHECK(cpu.reg == 0x144 && cpu.gen == Gen::gen3);
@@ -683,8 +726,10 @@ static void testCpuThermCodes()
       {0x2000, 100000, 25000}, {0x1a0d, 68646, 33154}, {0x1668, 53869, 38608},
       {0x0ec0, 29949, 52515}, {0x0d60, 26420, 55623}, {0x0800, 14286, 71647},
   };
-  Model m;
-  Board b;
+  auto mStorage = std::make_unique<Model>();
+  auto &m = *mStorage;
+  auto bStorage = std::make_unique<Board>();
+  auto &b = *bStorage;
   CHECK(attach(b, m) == Err::none);
   for (const auto &fixture : fixtures) {
     m.forcedCode[Model::key(cpu)] = fixture.code;
@@ -697,12 +742,15 @@ static void testCpuThermCodes()
 }
 
 // ------------------------------------------------------------------------------------------------------------- the API
-static void testBoardTemps()
+[[gnu::noinline]] static void testBoardTemps()
 {
-  Model m;
-  Board b;
+  auto mStorage = std::make_unique<Model>();
+  auto &m = *mStorage;
+  auto bStorage = std::make_unique<Board>();
+  auto &b = *bStorage;
   CHECK(attach(b, m) == Err::none);
-  piano_board_temps t{};
+  const auto tStorage = std::unique_ptr<piano_board_temps>(new piano_board_temps{});
+  auto &t = *tStorage;
   t.version = 0;
   CHECK(fillBoardTemps(snapshotOf(b, 30000), m.now, &t) == -1 && fillBoardTemps(snapshotOf(b, 30000), m.now, nullptr) == -1);
   t.version = PIANO_BOARD_TEMPS_VERSION;
@@ -711,7 +759,8 @@ static void testBoardTemps()
   m.faultOn.insert(Model::key(kChannels[3]));   // conn2
   m.temperature[Model::key(kChannels[1])] = -12000;
   b.round();
-  const Snapshot s = snapshotOf(b, 30000);
+  const auto sStorage = std::unique_ptr<Snapshot>(new Snapshot(snapshotOf(b, 30000)));
+  const auto &s = *sStorage;
   CHECK(fillBoardTemps(s, m.now, &t) == 3 && t.state == PIANO_BOARD_TEMPS_RUNNING && t.rounds == 1 && t.period_ms == 30000);
   CHECK(t.valid == 0x7 && t.disabled == (1u << PIANO_BOARD_TEMP_CONNECTOR2) && t.milli_c[PIANO_BOARD_TEMP_CONNECTOR2] == 0);
   CHECK(std::abs(t.milli_c[PIANO_BOARD_TEMP_BATTERY] - 31200) <= 20 && std::abs(t.milli_c[PIANO_BOARD_TEMP_CHARGER] + 12000) <= 20);
@@ -728,12 +777,15 @@ static void testBoardTemps()
 
 // gpu/fullopp1: the skin API (piano-thermal-skin-temps) carries the virtual sensor's five inputs in its order plus XO, with the two-period
 // freshness of the GPU API and the virtual skin reading.
-static void testSkinTemps()
+[[gnu::noinline]] static void testSkinTemps()
 {
-  Model m;
-  Board b;
+  auto mStorage = std::make_unique<Model>();
+  auto &m = *mStorage;
+  auto bStorage = std::make_unique<Board>();
+  auto &b = *bStorage;
   CHECK(attach(b, m) == Err::none);
-  piano_skin_temps t{};
+  const auto tStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps{});
+  auto &t = *tStorage;
   CHECK(!fillSkinTemps(snapshotOf(b, 5000), m.now, &t) && !fillSkinTemps(snapshotOf(b, 5000), m.now, nullptr));
   t.version = PIANO_SKIN_TEMPS_VERSION;
   CHECK(fillSkinTemps(snapshotOf(b, 5000), m.now, &t) && t.state == PIANO_BOARD_TEMPS_STARTING && !t.valid);
@@ -741,7 +793,8 @@ static void testSkinTemps()
   const int32_t want[PIANO_SKIN_COUNT] = {30500, 29000, 30000, 31000, 33500, 32000};
   for (unsigned r = 0; r < PIANO_SKIN_COUNT; ++r) m.temperature[Model::key(kChannels[channelIndex(names[r])])] = want[r];
   b.round();
-  const Snapshot s = snapshotOf(b, 5000);
+  const auto sStorage = std::unique_ptr<Snapshot>(new Snapshot(snapshotOf(b, 5000)));
+  const auto &s = *sStorage;
   CHECK(fillSkinTemps(s, m.now, &t) && t.state == PIANO_BOARD_TEMPS_RUNNING && t.period_ms == 5000 && t.rounds == 1);
   CHECK(t.valid == (1u << PIANO_SKIN_COUNT) - 1u && t.virtual_valid);
   for (unsigned r = 0; r < PIANO_SKIN_COUNT; ++r) CHECK(std::abs(t.milli_c[r] - want[r]) <= 20 && t.sample_us[r]);
@@ -770,31 +823,39 @@ static void testSkinTemps()
   CHECK(!fillSkinTemps(s, m.now, &t, 2, 1) && !t.skin_policy && !t.state);
 }
 
-static void testSnapshotFaults()
+[[gnu::noinline]] static void testSnapshotFaults()
 {
-  Model model;
-  Board board;
+  auto modelStorage = std::make_unique<Model>();
+  auto &model = *modelStorage;
+  auto boardStorage = std::make_unique<Board>();
+  auto &board = *boardStorage;
   CHECK(attach(board, model) == Err::none);
   board.round();
-  const Snapshot good = snapshotOf(board, 5000);
+  const auto goodStorage = std::unique_ptr<Snapshot>(new Snapshot(snapshotOf(board, 5000)));
+  const auto &good = *goodStorage;
   const unsigned batt = unsigned(channelIndex("batt"));
   const unsigned quiet = unsigned(channelIndex("quiet"));
   const uint64_t now = model.now;
-  piano_board_temps roles{};
+  const auto rolesStorage = std::unique_ptr<piano_board_temps>(new piano_board_temps{});
+  auto &roles = *rolesStorage;
   roles.version = PIANO_BOARD_TEMPS_VERSION;
-  piano_skin_temps skin{};
+  const auto skinStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps{});
+  auto &skin = *skinStorage;
   skin.version = PIANO_SKIN_TEMPS_VERSION;
-  piano_gpu_temps gpu{};
+  const auto gpuStorage = std::unique_ptr<piano_gpu_temps>(new piano_gpu_temps{});
+  auto &gpu = *gpuStorage;
   gpu.version = PIANO_GPU_TEMPS_VERSION;
 
   for (const int32_t invalid : {kMinMilliC - 1, kMaxMilliC + 1}) {
-    Snapshot broken = good;
+    const auto brokenStorage = std::unique_ptr<Snapshot>(new Snapshot(good));
+    auto &broken = *brokenStorage;
     broken.milliC[batt] = broken.milliC[quiet] = invalid;
     CHECK(fillBoardTemps(broken, now, &roles) == 3);
     CHECK(fillSkinTemps(broken, now, &skin) && !(skin.valid & (1u << PIANO_SKIN_QUIET)));
     CHECK(fillGpuTemps(broken, now, &gpu) && gpu.valid == 1);
   }
-  Snapshot broken = good;
+  const auto brokenStorage = std::unique_ptr<Snapshot>(new Snapshot(good));
+  auto &broken = *brokenStorage;
   broken.atUs[batt] = broken.atUs[quiet] = now + 1;
   CHECK(fillBoardTemps(broken, now, &roles) == 3);
   CHECK(fillSkinTemps(broken, now, &skin) && !(skin.valid & (1u << PIANO_SKIN_QUIET)));
@@ -823,16 +884,19 @@ static void testSnapshotFaults()
 
 // The charger thermistor on the firmware's pin (PMIH0108 GPIO 12): counted only while the pin reads high-Z (queue5 P12: 22.6 kOhm,
 // "59.5 C", until the DSP's charger firmware took the pin).
-static void testPinGate()
+[[gnu::noinline]] static void testPinGate()
 {
   CHECK(gatePin(unsigned(channelIndex("charger"))) == 4 && gatePin(unsigned(channelIndex("batt"))) < 0 &&
         gatePin(unsigned(channelIndex("conn2"))) < 0);
-  Model m;
-  Board b;
+  auto mStorage = std::make_unique<Model>();
+  auto &m = *mStorage;
+  auto bStorage = std::make_unique<Board>();
+  auto &b = *bStorage;
   CHECK(attach(b, m) == Err::none);
   const unsigned chg = unsigned(channelIndex("charger"));
   const uint16_t chgKey = Model::key(kChannels[chg]);
-  piano_board_temps t{};
+  const auto tStorage = std::unique_ptr<piano_board_temps>(new piano_board_temps{});
+  auto &t = *tStorage;
   t.version = PIANO_BOARD_TEMPS_VERSION;
   // the pin enabled (its reset state, inferred): the code of the tablet's idle board, a reading that does not count
   m.pages[0x793][kGpioRegEn] = kGpioMasterEn;
@@ -843,7 +907,8 @@ static void testPinGate()
   CHECK(b.eventCount == 0 && b.enabledCount() == kChannelCount && c.enabled && !c.valid && c.pinHeld && c.held == 1 && c.ok == 0);
   CHECK(c.pinRead && c.pinChanged && c.pin.err == Err::none && !c.pin.highZ() && c.pin.pull == 0x4 && c.pin.type == kGpioType);
   CHECK(c.last.code == 0x2f3e && c.last.ohms > 22500 && c.last.ohms < 22700 && c.last.milliC > 59000 && c.last.milliC < 60000);
-  Snapshot s = snapshotOf(b, 30000);
+  const auto sStorage = std::unique_ptr<Snapshot>(new Snapshot(snapshotOf(b, 30000)));
+  auto &s = *sStorage;
   CHECK(!(s.validMask & (1u << chg)) && !(s.disabledMask & (1u << chg)));
   CHECK(fillBoardTemps(s, m.now, &t) == 3 && !(t.valid & (1u << PIANO_BOARD_TEMP_CHARGER)) && t.milli_c[PIANO_BOARD_TEMP_CHARGER] == 0);
   CHECK(!(t.disabled & (1u << PIANO_BOARD_TEMP_CHARGER)));   // held, not broken: tried again every round
@@ -865,7 +930,8 @@ static void testPinGate()
   b.round();
   CHECK(c.valid && !c.pinChanged && c.ok == 2);
   // A DSP takeover in flight invalidates the ADC value. Only the final readback can prove pin ownership.
-  piano_skin_temps skin{};
+  const auto skinStorage = std::unique_ptr<piano_skin_temps>(new piano_skin_temps{});
+  auto &skin = *skinStorage;
   skin.version = PIANO_SKIN_TEMPS_VERSION;
   m.chargerPinOnCompletion = kGpioMasterEn;
   b.round();
