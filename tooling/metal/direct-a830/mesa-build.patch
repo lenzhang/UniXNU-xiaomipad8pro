@@ -1,0 +1,23 @@
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -1080,0 +1081 @@
++  get_option('piano-direct-a830'),
+diff --git a/meson.options b/meson.options
+--- a/meson.options
++++ b/meson.options
+@@ -2,0 +3,3 @@
++
++option('piano-direct-a830', type : 'boolean', value : false,
++       description : 'Build the PianoA830 standalone compute prototype')
+diff --git a/src/meson.build b/src/meson.build
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -95 +95 @@
+-if with_gallium_freedreno or with_freedreno_vk or with_tools.contains('freedreno')
++if with_gallium_freedreno or with_freedreno_vk or with_tools.contains('freedreno') or get_option('piano-direct-a830')
+@@ -96,0 +97,4 @@
++endif
++
++if get_option('piano-direct-a830')
++  subdir('piano-direct-a830')

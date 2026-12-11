@@ -1,0 +1,94 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+out="$root/out/direct-a830"
+arch=${DIRECT_A830_ARCH:-arm64e}
+case "$arch" in
+  arm64|arm64e) ;;
+  *) echo "DIRECT_A830_ARCH must be arm64 or arm64e" >&2; exit 2 ;;
+esac
+case "${1:-}" in
+  ""|--test) ;;
+  *) echo "usage: $0 [--test]" >&2; exit 2 ;;
+esac
+
+# The compiler and XML come from the Mesa revision in tooling/metal/UPSTREAM.
+revision=cecc0e96d7193c72356a31abb0cc589e4fc0415e
+repo=${DIRECT_A830_MESA_GIT:-"$out/mesa.git"}
+mkdir -p "$out"
+if [ ! -f "$out/source-revision" ] ||
+   [ "$(cat "$out/source-revision")" != "$revision" ]; then
+  if [ -z "${DIRECT_A830_MESA_GIT:-}" ]; then
+    if [ ! -d "$repo" ]; then git init --bare "$repo"; fi
+    if ! git --git-dir="$repo" cat-file -e "$revision^{commit}"; then
+      git --git-dir="$repo" fetch --depth=1 https://github.com/Droid-VM/mesa.git "$revision"
+    fi
+  fi
+  stage=$(mktemp -d "$out/mesa.XXXXXXXX")
+  git --git-dir="$repo" archive "$revision" | tar -x -C "$stage"
+  if [ -d "$out/mesa" ]; then rm -rf "$out/mesa"; fi
+  mv "$stage" "$out/mesa"
+  echo "$revision" > "$out/source-revision"
+fi
+mesa="$out/mesa"
+patch_id=$(shasum -a 256 "$here/mesa-build.patch" | cut -d ' ' -f1)
+if [ "$(cat "$out/patch-id" 2>/dev/null || true)" != "$patch_id" ]; then
+  # Restore just the Meson files changed by the previous patch.
+  if [ -e "$out/patch-id" ]; then
+    git --git-dir="$repo" archive "$revision" meson.build meson.options src/meson.build | tar -x -C "$mesa"
+  fi
+  patch -s -f -F 0 -d "$mesa" -p1 < "$here/mesa-build.patch"
+  echo "$patch_id" > "$out/patch-id"
+fi
+
+stage="$mesa/src/piano-direct-a830"
+mkdir -p "$stage"
+rsync -r --checksum --delete --exclude=NativeAdrenoABI.h --exclude=PianoGpuInputs.h "$here/" "$stage/"
+# Use exactly the ABI consumed by the in-tree kernel and the board chip identity.
+for header in package/PianoA830/adreno830/NativeAdrenoABI.h package/PianoA830/board/PianoGpuInputs.h; do
+  cmp -s "$root/$header" "$stage/${header##*/}" || cp "$root/$header" "$stage/"
+done
+
+if [ ! -x "$out/venv/bin/meson" ]; then
+  python3 -m venv "$out/venv"
+  PIP_CACHE_DIR="$out/pip-cache" "$out/venv/bin/pip" install \
+    meson==1.12.1 mako==1.4.3 PyYAML==6.0.3 packaging==26.3
+fi
+export PATH="$out/venv/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
+export PYTHONHASHSEED=0
+
+# A machine file makes Mesa use the requested subtype even on the arm64 host.
+# Build-time generators and shader fixture tools still run on the host.
+sdk=$(xcrun --sdk macosx --show-sdk-path)
+machine="$out/$arch.ini"
+cat > "$machine" <<MESON
+[binaries]
+c = '$(xcrun --find clang)'
+cpp = '$(xcrun --find clang++)'
+ar = '$(xcrun --find ar)'
+strip = '$(xcrun --find strip)'
+
+[built-in options]
+c_args = ['-target', '$arch-apple-macos14.0', '-isysroot', '$sdk']
+cpp_args = ['-target', '$arch-apple-macos14.0', '-isysroot', '$sdk']
+c_link_args = ['-target', '$arch-apple-macos14.0', '-isysroot', '$sdk']
+cpp_link_args = ['-target', '$arch-apple-macos14.0', '-isysroot', '$sdk']
+MESON
+
+build="$out/$arch"
+if [ ! -f "$build/build.ninja" ]; then
+  meson setup "$build" "$mesa" --native-file "$machine" --wrap-mode=nodownload \
+    -Dpiano-direct-a830=true -Dgallium-drivers= -Dvulkan-drivers= -Dvulkan-layers= \
+    -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=false \
+    -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dshared-glapi=disabled \
+    -Dxmlconfig=disabled -Dshader-cache=disabled -Dvideo-codecs= -Dbuild-tests=false \
+    -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dexpat=disabled \
+    -Dzstd=disabled -Dspirv-tools=disabled -Dbuildtype=release
+fi
+ninja -C "$build" -j"${JOBS:-$(sysctl -n hw.ncpu)}" src/piano-direct-a830/piano-direct-metal-compute
+if [ "${1:-}" = --test ]; then
+  meson test -C "$build" --suite piano-direct-a830 --print-errorlogs
+fi
