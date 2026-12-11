@@ -41,3 +41,23 @@ diff --git a/src/util/streaming-load-memcpy.c b/src/util/streaming-load-memcpy.c
 @@ -115 +116 @@
 -         "  b.pl loop64\n"
 +         "  b.pl 1b\n"
+diff --git a/src/util/ralloc.c b/src/util/ralloc.c
+--- a/src/util/ralloc.c
++++ b/src/util/ralloc.c
+@@ -951,3 +951,8 @@
+       unsigned obj_size = gc_bucket_obj_size(i);
+-      list_for_each_entry_safe(gc_slab, slab, &ctx->slabs[i].slabs, link) {
++      /* The list head itself need not satisfy gc_slab's 16-byte alignment.
++       * Convert only real list members to gc_slab. */
++      struct list_head *head = &ctx->slabs[i].slabs;
++      for (struct list_head *node = head->next, *next; node != head; node = next) {
++         next = node->next;
++         gc_slab *slab = list_entry(node, gc_slab, link);
+          if (!slab->num_allocated) {
+@@ -976,3 +981,5 @@
+    for (unsigned i = 0; i < NUM_FREELIST_BUCKETS; i++) {
+-      list_for_each_entry(gc_slab, slab, &ctx->slabs[i].slabs, link) {
++      struct list_head *head = &ctx->slabs[i].slabs;
++      for (struct list_head *node = head->next; node != head; node = node->next) {
++         gc_slab *slab = list_entry(node, gc_slab, link);
+          assert(slab->num_allocated > 0); /* free_from_slab() should free it otherwise */

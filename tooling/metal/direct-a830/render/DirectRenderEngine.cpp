@@ -1,0 +1,1033 @@
+/* SPDX-License-Identifier: MIT */
+#include "DirectRenderTransport.hpp"
+#include "DirectScanoutPresenter.hpp"
+#include "../pm4.hpp"
+#include "../sysmem/DirectSysmemPass.hpp"
+#include "../tiler/GmemPass.hpp"
+
+#include "fd6_hw.h"
+#include "adreno_pm4.xml.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstdlib>
+#include <cstring>
+#include <ranges>
+#include <stdexcept>
+
+extern "C" bool piano_render_gfx_specialize(
+    const piano_direct_function_constant*, size_t, const piano_direct_function_constant*, size_t);
+extern "C" void piano_render_gfx_clear_specialization();
+
+namespace piano::a830::render {
+namespace detail {
+
+struct Pipeline {
+    std::shared_ptr<const gfx::DirectGraphicsPipeline> shaders;
+    gfx::Options formats;
+    std::array<VertexAttribute, vfd::kMaxAttributes> attributes;
+    std::array<VertexLayout, vfd::kMaxBindings> layouts;
+    rop::BlendState blend;
+};
+
+const Pipeline& Commands::pipeline(const RenderPipeline& handle) const
+{
+    if (!handle.pipeline_)
+        throw std::invalid_argument("render draw has no pipeline");
+    return *handle.pipeline_;
+}
+
+} // namespace detail
+namespace {
+
+using namespace detail;
+constexpr uint32_t read = NativeAdrenoAccessFlagRead;
+constexpr uint32_t write = NativeAdrenoAccessFlagWrite;
+constexpr uint32_t unused_shader_regid = 0xfc;
+constexpr uint32_t ib_limit = sysmem::max_pm4_ib_words;
+
+tiler::GpuRange tile_range(gfx::GpuRange view) { return {view.iova, view.bytes}; }
+
+bool overlap(gfx::GpuRange a, gfx::GpuRange b)
+{
+    return a.bytes && b.bytes && a.iova < b.iova + b.bytes && b.iova < a.iova + a.bytes;
+}
+
+bool srgb(rop::PixelFormat format)
+{
+    return format == rop::PixelFormat::RGBA8Unorm_sRGB ||
+           format == rop::PixelFormat::BGRA8Unorm_sRGB;
+}
+
+tiler::Format native_format(rop::PixelFormat format)
+{
+    using P = rop::PixelFormat;
+    using F = tiler::Format;
+    switch (format) {
+    case P::BGRA8Unorm: case P::BGRA8Unorm_sRGB: return F::BGRA8;
+    case P::RGBA8Unorm: case P::RGBA8Unorm_sRGB: return F::RGBA8;
+    case P::BGR10A2Unorm: return F::BGR10A2;
+    case P::RGBA16Float: return F::RGBA16Float;
+    case P::RGBA32Float: return F::RGBA32Float;
+    case P::Depth32Float: case P::Depth32Float_Stencil8: return F::Depth32Float;
+    case P::Stencil8: return F::Stencil8;
+    default: throw std::invalid_argument("attachment format is outside the direct pass builders");
+    }
+}
+
+auto surfaces(const RenderPass& pass)
+{
+    std::array<const Attachment*, 10> result{};
+    for (unsigned i = 0; i < pass.colors.size(); ++i)
+        if (pass.colors[i])
+            result[i] = &*pass.colors[i];
+    if (pass.depth)
+        result[8] = &*pass.depth;
+    if (pass.stencil)
+        result[9] = &*pass.stencil;
+    return result;
+}
+
+tiler::Surface native_surface(const Surface& surface)
+{
+    return {tile_range(range(surface.storage)), surface.row_pitch, surface.layer_stride, surface.tiled};
+}
+
+tiler::Attachment native_attachment(const Attachment& attachment, unsigned index)
+{
+    const auto format = index == 9 && attachment.format == rop::PixelFormat::Depth32Float_Stencil8 ?
+        tiler::Format::Stencil8 : native_format(attachment.format);
+    return {format, attachment.load, attachment.store,
+            native_surface(attachment.backing), native_surface(attachment.resolve), attachment.clear};
+}
+
+tiler::Pass native_pass(const RenderPass& pass)
+{
+    tiler::Pass result{.width = pass.width, .height = pass.height, .layers = pass.layers,
+                       .samples = pass.samples, .render_area = pass.render_area};
+    for (unsigned i = 0; i < pass.colors.size(); ++i)
+        if (pass.colors[i])
+            result.colors[i] = native_attachment(*pass.colors[i], i);
+    if (pass.depth)
+        result.depth = native_attachment(*pass.depth, 8);
+    if (pass.stencil)
+        result.stencil = native_attachment(*pass.stencil, 9);
+    return result;
+}
+
+void merge_access(std::vector<Access>& list, Access access)
+{
+    auto found = std::ranges::find(list, access.allocation, &Access::allocation);
+    if (found == list.end())
+        list.push_back(std::move(access));
+    else
+        found->flags |= access.flags;
+}
+
+std::vector<Access> attachment_accesses(const Commands& commands, const RenderPass& pass,
+                                        bool gmem, bool has_draws)
+{
+    std::vector<Access> result;
+    for (const auto* attachment : surfaces(pass)) {
+        if (!attachment)
+            continue;
+        using L = tiler::LoadAction;
+        using namespace tiler::pass_detail;
+        if (attachment->backing.storage.buffer) {
+            const bool reads = attachment->load == L::Load;
+            const bool writes = stores(attachment->store) ||
+                (!gmem && (has_draws || attachment->load == L::Clear));
+            if (reads || writes)
+                merge_access(result, commands.access(attachment->backing.storage,
+                                                    (reads ? read : 0) | (writes ? write : 0)));
+        }
+        if (resolves(attachment->store))
+            merge_access(result, commands.access(attachment->resolve.storage, write));
+    }
+    return result;
+}
+
+struct PreparedStage {
+    gfx::StageUpload upload;
+    std::vector<Access> accesses;
+    bool feedback = false;
+    bool depth_feedback = false;
+};
+
+PreparedStage prepare_stage(const Commands& commands, const RenderPass& pass,
+                            const gfx::DirectGraphicsPipeline& pipeline, gfx::Program program,
+                            const StageResources& resources, const vfd::Draw& draw,
+                            gfx::GpuRange blob)
+{
+    gfx::StageBindings binds{};
+    binds.constant_blob = blob;
+    binds.base_vertex = draw.base_vertex;
+    binds.base_instance = draw.base_instance;
+    for (size_t i = 0; i < binds.buffers.size(); ++i)
+        binds.buffers[i] = range(resources.buffers[i]);
+
+    std::array<tex::TextureDescriptor, 16> textures;
+    std::array<tex::SamplerDescriptor, 16> samplers;
+    PreparedStage result;
+    const auto attachments = surfaces(pass);
+    for (size_t i = 0; i < textures.size(); ++i) {
+        if (const auto& slot = resources.textures[i]) {
+            const auto view = range(slot->storage);
+            textures[i] = tex::pack_texture(slot->layout, slot->view, {view.iova, view.bytes}).sampled;
+            const auto levels = slot->view.mip_count == tex::remaining ?
+                slot->layout.spec().mip_levels - slot->view.base_mip : slot->view.mip_count;
+            binds.textures[i] = {.descriptor = &textures[i], .levels = levels, .format_word = slot->format_word};
+            merge_access(result.accesses, commands.access(slot->storage, read));
+            for (unsigned j = 0; j < attachments.size(); ++j) {
+                if (attachments[j] && overlap(view, range(attachments[j]->backing.storage))) {
+                    result.feedback = true;
+                    result.depth_feedback |= j >= 8;
+                }
+            }
+        }
+        if (resources.samplers[i]) {
+            samplers[i] = tex::pack_sampler(*resources.samplers[i]);
+            binds.samplers[i] = {&samplers[i], resources.sampler_words[i]};
+        }
+    }
+
+    result.upload = pipeline.prepare(program, binds);
+    for (unsigned i = 0; i < resources.buffers.size(); ++i) {
+        if ((result.upload.buffer_mask & (1u << i)) && resources.buffers[i].buffer) {
+            const bool writable = result.upload.written_buffers & (1u << i);
+            merge_access(result.accesses, commands.access(resources.buffers[i], read | (writable ? write : 0u)));
+            for (unsigned j = 0; j < attachments.size(); ++j) {
+                if (attachments[j] && overlap(binds.buffers[i], range(attachments[j]->backing.storage))) {
+                    if (writable)
+                        throw std::invalid_argument("shader buffer writes alias an active render attachment");
+                    result.feedback = true;
+                    result.depth_feedback |= j >= 8;
+                }
+            }
+        }
+    }
+    return result;
+}
+
+rop::RopState rop_state(const Draw& draw, const RenderPass& pass, const Pipeline& pipeline,
+                        bool depth_feedback)
+{
+    rop::RopState state{};
+    state.framebuffer_width = pass.width;
+    state.framebuffer_height = pass.height;
+    state.viewport = draw.state.viewport.value_or(rop::Viewport{0, 0, double(pass.width), double(pass.height)});
+    state.scissor = draw.state.scissor.value_or(rop::ScissorRect{0, 0, int32_t(pass.width), int32_t(pass.height)});
+    state.rasterizer = draw.state.rasterizer;
+    state.rasterizer.sample_count = rop::SampleCount(pass.samples);
+    state.depth_stencil = draw.state.depth_stencil;
+    state.stencil_reference = draw.state.stencil_reference;
+    state.back_stencil_reference = draw.state.back_stencil_reference;
+    state.blend = pipeline.blend;
+    state.blend.blend_color = draw.state.blend_color;
+    const auto fragment = pipeline.shaders->program(gfx::Program::Fragment);
+    state.shader = {fragment.discard, fragment.depth_export, fragment.per_sample, depth_feedback};
+    const auto depth = pass.depth ? pass.depth->format : rop::PixelFormat::Invalid;
+    if (pass.depth && pass.stencil)
+        state.depth_stencil_format = rop::PixelFormat::Depth32Float_Stencil8;
+    else if (pass.stencil)
+        state.depth_stencil_format = rop::PixelFormat::Stencil8;
+    else if (pass.depth)
+        state.depth_stencil_format = rop::PixelFormat::Depth32Float;
+    const uint32_t shader_depth_format = uint32_t(pass.depth && pass.stencil ?
+        rop::PixelFormat::Depth32Float_Stencil8 : depth);
+    const bool split_depth = pass.depth && pass.stencil &&
+        pipeline.formats.depth_format == uint32_t(rop::PixelFormat::Depth32Float);
+    if (pipeline.formats.samples != pass.samples ||
+        (!split_depth && pipeline.formats.depth_format != shader_depth_format))
+        throw std::invalid_argument("render pipeline sample count or depth format differs from the pass");
+    for (unsigned i = 0; i < pass.colors.size(); ++i) {
+        const auto format = pass.colors[i] ? pass.colors[i]->format : rop::PixelFormat::Invalid;
+        if (uint32_t(format) != pipeline.formats.color_formats[i])
+            throw std::invalid_argument("render pipeline color format differs from the pass");
+        if (pass.colors[i]) {
+            state.color_formats[i] = format;
+            state.color_attachment_count = i + 1;
+        }
+    }
+    // The standalone ROP builder models contiguous slots. A disabled hole
+    // still has a hardware slot but no blend or color writes.
+    for (unsigned i = 0; i < state.color_attachment_count; ++i) {
+        if (!pass.colors[i]) {
+            state.color_formats[i] = rop::PixelFormat::RGBA8Unorm;
+            state.blend.attachments[i] = {.write_mask = 0};
+        }
+    }
+    return state;
+}
+
+struct Fetched {
+    std::vector<uint32_t> words;
+    std::vector<Access> accesses;
+};
+
+Fetched vertex_fetch(const Commands& commands, const Draw& draw, const Pipeline& pipeline,
+                     gfx::Program program)
+{
+    Fetched result;
+    vfd::VertexState state;
+    const auto shader = pipeline.shaders->program(program);
+    state.system_values.vertex_id = shader.vertex_id_reg != unused_shader_regid;
+    state.system_values.vertex_id_regid = shader.vertex_id_reg;
+    state.system_values.instance_id = shader.instance_id_reg != unused_shader_regid;
+    state.system_values.instance_id_regid = shader.instance_id_reg;
+    std::array<uint32_t, vfd::kMaxAttributes> destinations{};
+    destinations.fill(unused_shader_regid);
+    for (const auto& attribute : shader.attributes) {
+        const auto& layout = pipeline.attributes.at(attribute.index);
+        if (layout.format == vfd::VertexFormat::kInvalid)
+            throw std::invalid_argument("shader attribute is missing from the vertex descriptor");
+        const auto& binding = draw.vertex.buffers.at(layout.buffer_index);
+        const auto view = range(binding);
+        const auto& step = pipeline.layouts.at(layout.buffer_index);
+        state.buffers.at(layout.buffer_index) = {true, view.iova, view.bytes, step.stride, step.step, step.step_rate};
+        state.attributes.at(attribute.fetch_slot) = {
+            true, layout.format, layout.offset, layout.buffer_index,
+            // Validate the source layout with the standalone VFD builder's
+            // full-register convention. Install the ir3 component regid
+            // below, including nonzero components and packed inputs.
+            uint32_t(attribute.fetch_slot) * 8u, attribute.components
+        };
+        destinations.at(attribute.fetch_slot) = attribute.regid;
+        merge_access(result.accesses, commands.access(binding, read));
+    }
+    // Reserve two distinct registers for the standalone source validation.
+    // Hardware sidebands use the shader's actual values after composition.
+    state.system_values.vertex_id_regid = 0xf0;
+    state.system_values.instance_id_regid = 0xf4;
+    state.primitive_restart = draw.primitive_restart;
+    state.provoking_vertex_last = draw.provoking_vertex_last;
+    if (draw.command.index_type != vfd::IndexType::None) {
+        const auto indices = range(draw.index_buffer);
+        state.index_buffer = {indices.iova, indices.bytes};
+        merge_access(result.accesses, commands.access(draw.index_buffer, read));
+    }
+    if (draw.command.indirect) {
+        const auto args = range(draw.indirect_args);
+        state.indirect_args = {args.iova, args.bytes};
+        merge_access(result.accesses, commands.access(draw.indirect_args, read));
+    }
+    state.draws.push_back(draw.command);
+    result.words = vfd::encode_vfd_stream(state);
+    for (size_t at = 0; at < result.words.size();) {
+        auto remaining = std::span<const uint32_t>(result.words).subspan(at);
+        a830::detail::Packet packet{};
+        const auto before = remaining.size();
+        if (!a830::detail::read_packet(remaining, packet))
+            throw std::logic_error("invalid VFD packet");
+        if (packet.register_write && packet.id == vfd::kRegVfdDestCntl) {
+            for (size_t i = 0; i < packet.payload.size(); ++i)
+                result.words[at + 1 + i] = (destinations[i] << 4) | (packet.payload[i] & 0xf);
+        }
+        if (packet.register_write && packet.id == vfd::kRegVfdCntl) {
+            result.words[at + 2] = shader.vertex_id_reg | uint32_t(shader.instance_id_reg) << 8 |
+                                   unused_shader_regid << 16 | unused_shader_regid << 24;
+        }
+        at += before - remaining.size();
+    }
+    return result;
+}
+
+struct DrawData {
+    PreparedStage vertex, fragment;
+    Fetched fetch;
+    rop::RopState rop_state;
+};
+
+struct DrawScan {
+    std::vector<Access> accesses;
+    bool feedback = false;
+    bool vertex_writes = false;
+    bool shader_writes = false;
+};
+
+DrawScan inspect_draw(const Commands& commands, const RenderPass& pass, const Draw& draw)
+{
+    const auto& pipeline = commands.pipeline(draw.pipeline);
+    DrawScan result;
+    for (const auto stage : {gfx::Program::RenderingVertex, gfx::Program::Fragment}) {
+        const bool vertex = stage != gfx::Program::Fragment;
+        const auto blob_size = pipeline.shaders->constant_blob(stage).size();
+        // prepare() treats the translator blob as opaque. Its real IOVA is
+        // substituted when this chunk's upload allocation exists.
+        const auto prepared = prepare_stage(commands, pass, *pipeline.shaders, stage,
+                                            vertex ? draw.vertex : draw.fragment, draw.command,
+                                            {0x1000, blob_size});
+        result.feedback |= prepared.feedback;
+        result.shader_writes |= prepared.upload.written_buffers != 0;
+        result.vertex_writes |= vertex && prepared.upload.written_buffers != 0;
+        for (const auto& access : prepared.accesses)
+            merge_access(result.accesses, access);
+    }
+    for (const auto& access : vertex_fetch(commands, draw, pipeline, gfx::Program::RenderingVertex).accesses)
+        merge_access(result.accesses, access);
+    return result;
+}
+
+enum class RegisterSource { Pipeline, Raster, Fetch };
+
+// A child IB starts with an empty shadow because every parent tile and every
+// BV/BR invocation may leave different state. The window, attachment bases,
+// and visibility override live in the parent IB. VFD_CNTL_6 is the sole
+// graphics-owned VFD register (fragment primitive ID).
+class DrawStream {
+public:
+    DrawStream(bool sysmem, bool binning) : sysmem_(sysmem), binning_(binning) {}
+
+    void emit(std::span<const uint32_t> stream, RegisterSource source)
+    {
+        while (!stream.empty()) {
+            const auto before = stream;
+            a830::detail::Packet packet{};
+            if (!a830::detail::read_packet(stream, packet))
+                throw std::logic_error("invalid graphics component PM4");
+            if (!packet.register_write) {
+                if (source != RegisterSource::Fetch || packet.id != CP_WAIT_FOR_IDLE)
+                    words.insert(words.end(), before.begin(), stream.begin());
+                continue;
+            }
+            size_t first = 0;
+            while (first < packet.payload.size()) {
+                const auto keep = [&](size_t i) { return owns(source, packet.id + uint32_t(i)); };
+                if (!keep(first)) {
+                    ++first;
+                    continue;
+                }
+                size_t end = first + 1;
+                while (end < packet.payload.size() && keep(end))
+                    ++end;
+                const auto block = packet.payload.subspan(first, end - first);
+                bool changed = false;
+                for (auto i = first; i < end; ++i) {
+                    const auto reg = packet.id + uint32_t(i);
+                    const auto previous = shadow_.find(reg);
+                    changed |= previous == shadow_.end() || previous->second != packet.payload[i];
+                }
+                if (changed) {
+                    // Keep contiguous groups intact. In particular, updating
+                    // an address's low word still writes its high word.
+                    append_registers(words, packet.id + uint32_t(first), block);
+                    for (auto i = first; i < end; ++i)
+                        shadow_[packet.id + uint32_t(i)] = packet.payload[i];
+                }
+                first = end;
+            }
+        }
+    }
+
+    void sync(bool feedback)
+    {
+        if (feedback && !binning_) {
+            append_packet(words, CP_EVENT_WRITE7, {CCU_CLEAN_COLOR});
+            append_packet(words, CP_EVENT_WRITE7, {CCU_CLEAN_DEPTH});
+            append_packet(words, CP_EVENT_WRITE7, {CACHE_CLEAN});
+            append_packet(words, CP_EVENT_WRITE7, {CACHE_INVALIDATE7});
+        }
+        append_packet(words, CP_WAIT_FOR_IDLE, {});
+    }
+
+    std::vector<uint32_t> words;
+
+private:
+    bool owns(RegisterSource source, uint32_t address) const
+    {
+        const bool msaa = address == REG_A6XX_TPL1_RAS_MSAA_CNTL ||
+            address == REG_A6XX_TPL1_DEST_MSAA_CNTL ||
+            address == REG_A8XX_GRAS_SC_RAS_MSAA_CNTL || address == REG_A8XX_GRAS_SC_DEST_MSAA_CNTL ||
+            address == REG_A6XX_RB_RAS_MSAA_CNTL || address == REG_A6XX_RB_DEST_MSAA_CNTL;
+        if (msaa)
+            return !sysmem_ && source == RegisterSource::Pipeline;
+        if (address == REG_A8XX_GRAS_SU_DEPTH_PLANE_CNTL || address == REG_A6XX_RB_DEPTH_PLANE_CNTL)
+            return source == RegisterSource::Raster;
+        if (address == vfd::kRegVfdCntl + 6)
+            return source == RegisterSource::Pipeline;
+        if (address == vfd::kRegPcCntl || address == vfd::kRegVpcPcCntl ||
+            address == vfd::kRegPcVsInputCntl || address == vfd::kRegVfdModeCntl ||
+            (address >= vfd::kRegVfdCntl && address < vfd::kRegVfdCntl + 6) ||
+            (address >= vfd::kRegVfdDestCntl && address < vfd::kRegVfdDestCntl + vfd::kFetchSlots))
+            return source == RegisterSource::Fetch;
+        return true;
+    }
+
+    bool sysmem_, binning_;
+    std::map<uint32_t, uint32_t> shadow_;
+};
+
+class Uploads {
+public:
+    Uploads(Device& device, Chunk& chunk) : device_(device), chunk_(chunk) {}
+
+    gfx::GpuRange copy(std::span<const std::byte> bytes, uint32_t alignment)
+    {
+        if (bytes.empty())
+            return {};
+        auto view = allocate(bytes.size(), alignment, read);
+        std::memcpy(current_->cpu + (view.iova - current_->address), bytes.data(), bytes.size());
+        return view;
+    }
+
+    gfx::GpuRange allocate(uint64_t bytes, uint32_t alignment, uint32_t flags)
+    {
+        if (!bytes)
+            return {};
+        auto at = (used_ + alignment - 1) & ~(uint64_t(alignment) - 1);
+        if (!current_ || bytes > current_->length - std::min(at, current_->length)) {
+            current_ = device_.allocate(std::max<uint64_t>(bytes, 256u << 10));
+            at = 0;
+        }
+        used_ = at + bytes;
+        merge_access(chunk_.accesses, {current_, flags});
+        return {current_->address + at, bytes};
+    }
+
+private:
+    Device& device_;
+    Chunk& chunk_;
+    std::shared_ptr<Allocation> current_;
+    uint64_t used_ = 0;
+};
+
+struct PipelineUpload {
+    std::array<gfx::ResidentStage, 3> immutable;
+    std::array<gfx::GpuRange, 2> blobs;
+};
+
+class DrawUploads {
+public:
+    DrawUploads(Device& device, Chunk& chunk) : uploads_(device, chunk) {}
+
+    gfx::ResidentStage bind(const Pipeline& pipeline, gfx::Program stage,
+                            const Commands& commands, const RenderPass& pass, const Draw& draw,
+                            bool& feedback, bool& depth_feedback)
+    {
+        const auto index = unsigned(stage);
+        const bool fragment = stage == gfx::Program::Fragment;
+        auto& entry = programs_[pipeline.shaders.get()];
+        auto& resident = entry.immutable[index];
+        if (!resident.binary.bytes) {
+            const auto info = pipeline.shaders->program(stage);
+            resident.binary = uploads_.copy(std::as_bytes(info.binary), 128);
+            // A stage has its own scratch. Adjacent draws of the same shader
+            // reuse it after the child IB's WFI.
+            resident.private_memory = uploads_.allocate(info.private_bytes, 4096, read | write);
+        }
+        auto& blob = entry.blobs[fragment];
+        if (!blob.bytes)
+            blob = uploads_.copy(std::as_bytes(pipeline.shaders->constant_blob(stage)), 16);
+        const auto prepared = prepare_stage(commands, pass, *pipeline.shaders, stage,
+                                            fragment ? draw.fragment : draw.vertex, draw.command, blob);
+        feedback |= prepared.feedback;
+        depth_feedback |= prepared.depth_feedback;
+        auto bound = resident;
+        bound.data = uploads_.copy(std::as_bytes(std::span(prepared.upload.data)), 16);
+        bound.descriptors = uploads_.copy(std::as_bytes(std::span(prepared.upload.descriptors)), 64);
+        return bound;
+    }
+
+private:
+    Uploads uploads_;
+    std::map<const gfx::DirectGraphicsPipeline*, PipelineUpload> programs_;
+};
+
+std::vector<uint32_t> lower_draws(Device& device, Commands& commands, Chunk& chunk,
+                                  const RenderPass& pass, std::span<const Draw> draws,
+                                  bool sysmem, bool binning, bool writes)
+{
+    if (draws.empty())
+        return {};
+    const auto stage = binning ? gfx::Program::BinningVertex : gfx::Program::RenderingVertex;
+    DrawStream stream(sysmem, binning);
+    DrawUploads uploads(device, chunk);
+    for (size_t i = 0; i < draws.size(); ++i) {
+        const auto& draw = draws[i];
+        const auto& pipeline = commands.pipeline(draw.pipeline);
+        bool feedback = false, depth_feedback = false;
+        auto vertex = uploads.bind(pipeline, stage, commands, pass, draw, feedback, depth_feedback);
+        gfx::ResidentStage fragment{};
+        if (!binning)
+            fragment = uploads.bind(pipeline, gfx::Program::Fragment, commands, pass, draw, feedback, depth_feedback);
+        const auto state = rop_state(draw, pass, pipeline, depth_feedback);
+        const auto shader = pipeline.shaders->emit(binning ? gfx::Pass::Binning : gfx::Pass::Rendering,
+                                                   vertex, fragment,
+                                                   {draw.primitive_restart, draw.provoking_vertex_last,
+                                                    state.blend.alpha_to_coverage, depth_feedback});
+        const uint32_t raster_groups = binning ?
+            rop::kRopRasterizer | rop::kRopViewport | rop::kRopScissor | rop::kRopDepthStencil :
+            rop::kRopAllGroups;
+        const auto fixed = rop::emit_rop_state(state, raster_groups);
+        const auto fetch = vertex_fetch(commands, draw, pipeline, stage);
+        stream.sync(feedback || (writes && i > 0));
+        stream.emit(shader, RegisterSource::Pipeline);
+        stream.emit(fixed, RegisterSource::Raster);
+        stream.emit(fetch.words, RegisterSource::Fetch);
+    }
+    verify_pm4(stream.words);
+    if (stream.words.size() > ib_limit)
+        throw std::length_error("render draws exceed an indirect buffer");
+    return std::move(stream.words);
+}
+
+std::shared_ptr<Allocation> upload_words(Device& device, Chunk& chunk, std::span<const uint32_t> words)
+{
+    if (words.empty())
+        return {};
+    auto allocation = device.allocate(words.size_bytes());
+    std::memcpy(allocation->cpu, words.data(), words.size_bytes());
+    merge_access(chunk.accesses, {allocation, read});
+    return allocation;
+}
+
+tiler::GpuRange allocation_range(const std::shared_ptr<Allocation>& bo)
+{
+    return bo ? tiler::GpuRange{bo->address, bo->length} : tiler::GpuRange{};
+}
+
+bool needs_gmem(const RenderPass& pass)
+{
+    if (pass.samples > 1)
+        return true;
+    for (const auto* attachment : surfaces(pass))
+        if (attachment && !attachment->backing.storage.buffer)
+            return true;
+    return false;
+}
+
+Mode select_mode(const RenderPass& pass, tiler::Pass& native, std::span<const DrawScan> scans)
+{
+    auto requested = pass.mode;
+    if (const auto override_mode = environment_mode(); override_mode != Mode::Automatic)
+        requested = override_mode;
+    native.draw_count = uint32_t(scans.size());
+    const bool mandatory_gmem = needs_gmem(pass);
+    const bool feedback = std::ranges::any_of(scans, &DrawScan::feedback);
+    const bool vertex_writes = std::ranges::any_of(scans, &DrawScan::vertex_writes);
+    const bool shader_writes = std::ranges::any_of(scans, &DrawScan::shader_writes);
+    native.texture_feedback = feedback;
+    native.non_framebuffer_barrier = shader_writes && scans.size() > 1;
+    if (vertex_writes || scans.empty())
+        native.binning = tiler::Binning::Disabled;
+
+    if (requested == Mode::Sysmem && mandatory_gmem)
+        throw std::invalid_argument("SYSMEM override cannot serve a multisample or memoryless pass");
+    const bool try_gmem = requested == Mode::Gmem || mandatory_gmem ||
+        (requested == Mode::Automatic && !pass.latency_sensitive &&
+         (pass.prefer_gmem || (pass.depth && native.draw_count > 1)));
+    native.force_sysmem = !try_gmem;
+    const auto plan = tiler::plan(native);
+    if (!plan)
+        throw std::invalid_argument("invalid direct render pass");
+    if (plan->use_sysmem && plan->fallback != tiler::Fallback::Empty &&
+        (mandatory_gmem || requested == Mode::Gmem))
+        throw std::invalid_argument("GMEM cannot represent this pass (tiler reason " +
+                                    std::to_string(unsigned(plan->fallback)) + ")");
+    if (!plan->use_sysmem && vertex_writes && plan->tiles_x * plan->tiles_y > 1) {
+        if (mandatory_gmem || requested == Mode::Gmem)
+            throw std::invalid_argument("GMEM would replay vertex shader writes on multiple tiles");
+        native.force_sysmem = true;
+        return Mode::Sysmem;
+    }
+    return plan->use_sysmem ? Mode::Sysmem : Mode::Gmem;
+}
+
+void emit_pass_state(std::vector<uint32_t>& words, const RenderPass& pass, Mode mode)
+{
+    // These registers survive the window/scissor and attachment programming
+    // in both pass builders. A subsequent pass always starts a new image.
+    append_packet(words, CP_SET_DRAW_STATE, {CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0, 0});
+    uint32_t srgb_mask = 0;
+    for (unsigned i = 0; i < pass.colors.size(); ++i)
+        if (pass.colors[i] && srgb(pass.colors[i]->format))
+            srgb_mask |= 1u << i;
+    append_registers(words, REG_A6XX_RB_SRGB_CNTL, std::array{srgb_mask});
+    append_registers(words, REG_A6XX_SP_SRGB_CNTL, std::array{srgb_mask});
+    if (mode == Mode::Gmem) {
+        append_registers(words, REG_A8XX_GRAS_LRZ_CNTL, std::array{0u});
+        append_registers(words, REG_A6XX_RB_LRZ_CNTL, std::array{0u});
+        append_registers(words, REG_A8XX_GRAS_CL_ARRAY_SIZE, std::array{pass.layers - 1});
+    }
+    append_registers(words, REG_A6XX_RB_DITHER_CNTL, std::array{0u});
+    append_registers(words, REG_A7XX_SP_DITHER_CNTL, std::array{0u});
+}
+
+bool build_chunk(Device& device, Commands& commands, const RenderPass& pass, tiler::Pass native,
+                 Mode mode, std::span<const Draw> draws, std::span<const DrawScan> scans)
+{
+    Chunk chunk;
+    chunk.accesses = attachment_accesses(commands, pass, mode == Mode::Gmem, !draws.empty());
+    bool writes = false;
+    for (const auto& scan : scans) {
+        writes |= scan.shader_writes;
+        for (const auto& access : scan.accesses)
+            merge_access(chunk.accesses, access);
+    }
+    if (chunk.accesses.size() >= device.manifest_capacity())
+        return false;
+
+    CommandInfo info;
+    info.mode = mode;
+    const auto layout = tiler::plan(native);
+    if (!layout)
+        throw std::logic_error("render chunk has an invalid tiler plan");
+    info.tiles = *layout;
+    const bool binning = mode == Mode::Gmem && layout->hw_binning && !draws.empty();
+
+    info.rendering = lower_draws(device, commands, chunk, pass, draws, mode == Mode::Sysmem, false, writes);
+    const auto render_ib = upload_words(device, chunk, info.rendering);
+    std::vector<uint32_t> pass_words;
+    if (mode == Mode::Sysmem) {
+        const auto gmem_bytes = device.memory->gpu.gmem_bytes;
+        auto stream = sysmem::build(native, {
+            .draw_ib = allocation_range(render_ib),
+            .gmem_capacity = gmem_bytes ? gmem_bytes : sysmem::native_gmem_capacity,
+        });
+        if (stream.error != sysmem::BuildError::None)
+            throw std::invalid_argument("SYSMEM pass build failed (" +
+                                        std::to_string(unsigned(stream.error)) + ")");
+        pass_words = std::move(stream.words);
+    } else {
+        tiler::Resources resources;
+        resources.draw_ib = allocation_range(render_ib);
+        if (binning) {
+            info.binning = lower_draws(device, commands, chunk, pass, draws, false, true, writes);
+            resources.binning_ib = allocation_range(upload_words(device, chunk, info.binning));
+            const auto visibility = device.allocate(tiler::vsc_layout()->bytes);
+            chunk.overflow = device.allocate(tiler::vsc_overflow_bytes);
+            resources.vsc = allocation_range(visibility);
+            resources.vsc_overflow = allocation_range(chunk.overflow);
+            merge_access(chunk.accesses, {visibility, read | write});
+            merge_access(chunk.accesses, {chunk.overflow, read | write});
+        }
+        auto stream = tiler::build(native, resources);
+        if (stream.error != tiler::BuildError::None)
+            throw std::invalid_argument("GMEM pass build failed (" +
+                                        std::to_string(unsigned(stream.error)) + ")");
+        info.tiles = stream.layout;
+        pass_words = std::move(stream.words);
+    }
+    if (pass_words.empty())
+        return true;
+
+    // Both parent builders start by selecting BR. Keep that packet before
+    // programming the attachment-wide state, including the sRGB mirrors.
+    auto tail = std::span<const uint32_t>(pass_words);
+    a830::detail::Packet first{};
+    if (!a830::detail::read_packet(tail, first) || first.register_write || first.id != CP_THREAD_CONTROL)
+        throw std::logic_error("render pass builder did not select the command processor thread");
+    const auto prefix = std::span<const uint32_t>(pass_words).first(pass_words.size() - tail.size());
+    info.primary.insert(info.primary.end(), prefix.begin(), prefix.end());
+    emit_pass_state(info.primary, pass, mode);
+    info.primary.insert(info.primary.end(), tail.begin(), tail.end());
+    if (mode == Mode::Gmem)
+        append_packet(info.primary, CP_EVENT_WRITE7, {CACHE_CLEAN});
+    append_packet(info.primary, CP_EVENT_WRITE7, {CACHE_INVALIDATE7});
+    append_packet(info.primary, CP_WAIT_FOR_IDLE, {});
+    if (info.primary.size() > ib_limit)
+        throw std::length_error("render pass exceeds the IB1 hardware limit");
+    verify_pm4(info.primary);
+    if (chunk.accesses.size() + 1 > device.manifest_capacity())
+        return false;
+    const auto primary = upload_words(device, chunk, info.primary);
+    finish_chunk(chunk, *device.memory, {primary, read}, uint32_t(info.primary.size()));
+    info.manifest_entries = chunk.wire.access_count;
+    info.submit_buffers = chunk.wire.base.buffer_count;
+    commands.chunks.push_back(std::move(chunk));
+    commands.info.push_back(std::move(info));
+    return true;
+}
+
+void for_each_attachment(RenderPass& pass, auto&& fn)
+{
+    for (auto& color : pass.colors)
+        if (color)
+            fn(*color);
+    if (pass.depth)
+        fn(*pass.depth);
+    if (pass.stencil)
+        fn(*pass.stencil);
+}
+
+void split_sysmem(Device& device, Commands& commands, const RenderPass& original,
+                  std::span<const Draw> draws, std::span<const DrawScan> scans)
+{
+    // Preserve the producer's load and store actions at the ends. Every
+    // intermediate chunk commits to the same backed surfaces and reloads
+    // them. Finish composing all chunks before submitting any of them.
+    for (size_t start = 0; start < draws.size();) {
+        size_t count = std::min(draws.size() - start, size_t(32));
+        for (;;) {
+            auto pass = original;
+            for_each_attachment(pass, [&](Attachment& attachment) {
+                if (start)
+                    attachment.load = tiler::LoadAction::Load;
+                if (start + count < draws.size())
+                    attachment.store = tiler::StoreAction::Store;
+            });
+            auto native = native_pass(pass);
+            native.force_sysmem = true;
+            if (build_chunk(device, commands, pass, native, Mode::Sysmem,
+                            draws.subspan(start, count), scans.subspan(start, count)))
+                break;
+            if (count == 1)
+                throw std::length_error("one draw exceeds the PianoA830 render manifest capacity");
+            count /= 2;
+        }
+        start += count;
+    }
+}
+
+class Specialization {
+public:
+    Specialization(std::span<const FunctionConstant> vs, std::span<const FunctionConstant> fs)
+    {
+        const auto records = [](auto values) {
+            std::vector<piano_direct_function_constant> result;
+            for (const auto& value : values) {
+                if (value.bytes.empty())
+                    throw std::invalid_argument("missing Metal function constant data");
+                result.push_back({value.index, value.metal_data_type,
+                                  reinterpret_cast<const uint8_t*>(value.bytes.data()), value.bytes.size(),
+                                  value.name.data(), value.name.size()});
+            }
+            return result;
+        };
+        const auto vertex = records(vs), fragment = records(fs);
+        if (!piano_render_gfx_specialize(vertex.data(), vertex.size(), fragment.data(), fragment.size()))
+            throw std::invalid_argument("invalid Metal graphics function constant");
+    }
+    ~Specialization() { piano_render_gfx_clear_specialization(); }
+};
+
+class CacheKey {
+public:
+    void word(uint32_t value)
+    {
+        bytes(std::as_bytes(std::span(&value, 1)));
+    }
+
+    void bytes(std::span<const std::byte> value)
+    {
+        const uint64_t size = value.size();
+        const auto tag = std::as_bytes(std::span(&size, 1));
+        bytes_.insert(bytes_.end(), tag.begin(), tag.end());
+        bytes_.insert(bytes_.end(), value.begin(), value.end());
+    }
+
+    void name(std::string_view value) { bytes(std::as_bytes(std::span(value))); }
+
+    void stage(gfx::ShaderSource shader, std::span<const FunctionConstant> constants)
+    {
+        name(shader.entry);
+        bytes(std::as_bytes(shader.bytes));
+        word(uint32_t(constants.size()));
+        for (const auto& constant : constants) {
+            word(constant.index);
+            word(constant.metal_data_type);
+            name(constant.name);
+            bytes(constant.bytes);
+        }
+    }
+
+    DirectShaderKey get(const NativeAdrenoAbiDeviceInfo& gpu) const
+    {
+        // Mesa's serialized native variant layout is pin-specific. Bump the
+        // tag on a compiler, translator, linkage, or cache schema change.
+        return *make_direct_shader_key({.chip_id = gpu.chip_id, .uche_trap = gpu.uche_trap_base,
+            .build_tag = "piano-a830-render-v1-mesa-cecc0e96-air-624bab39", .source = bytes_});
+    }
+
+private:
+    std::vector<std::byte> bytes_;
+};
+
+} // namespace
+
+bool enabled() noexcept
+{
+    const auto* setting = std::getenv("PIANO_METAL_DIRECT_RENDER");
+    return setting && std::string_view(setting) == "1";
+}
+
+Mode environment_mode() noexcept
+{
+    const auto* setting = std::getenv("PIANO_DIRECT_RENDER_MODE");
+    const auto mode = setting ? std::string_view(setting) : std::string_view{};
+    if (mode == "sysmem")
+        return Mode::Sysmem;
+    if (mode == "gmem")
+        return Mode::Gmem;
+    return Mode::Automatic;
+}
+
+uint64_t RenderBuffer::size() const noexcept { return allocation_ ? allocation_->length : 0; }
+uint64_t RenderBuffer::gpu_address() const noexcept { return allocation_ ? allocation_->address : 0; }
+std::span<std::byte> RenderBuffer::contents() const noexcept
+{
+    return allocation_ ? std::span(allocation_->cpu, size_t(allocation_->length)) : std::span<std::byte>{};
+}
+
+gfx::ProgramInfo RenderPipeline::program(gfx::Program program) const
+{
+    if (!pipeline_)
+        throw std::invalid_argument("empty render pipeline");
+    return pipeline_->shaders->program(program);
+}
+
+void RenderEncoder::draw(vfd::Draw command, BufferView indices, BufferView indirect,
+                         bool primitive_restart, bool provoking_vertex_last)
+{
+    if (!command.indirect && (!command.vertex_count || !command.instance_count))
+        return;
+    Draw draw = state_;
+    draw.command = command;
+    draw.index_buffer = std::move(indices);
+    draw.indirect_args = std::move(indirect);
+    draw.primitive_restart = primitive_restart;
+    draw.provoking_vertex_last = provoking_vertex_last;
+    draws_.push_back(std::move(draw));
+}
+
+std::span<const CommandInfo> RenderCommands::streams() const
+{
+    return commands_ ? std::span<const CommandInfo>(commands_->info) : std::span<const CommandInfo>{};
+}
+
+DirectRenderEngine::DirectRenderEngine(std::shared_ptr<a830::detail::Transport> transport, IovaWindow aperture)
+    : device_(std::make_shared<Device>(std::move(transport), aperture))
+{
+}
+
+DirectRenderEngine::DirectRenderEngine(mach_port_t connection, IovaWindow aperture)
+    : DirectRenderEngine(a830::detail::borrow_iokit(connection), aperture)
+{
+}
+
+DirectRenderEngine::DirectRenderEngine(SharedTransport transport, IovaWindow aperture)
+    : DirectRenderEngine(a830::detail::make_callbacks(std::move(transport)), aperture)
+{
+}
+
+DirectRenderEngine::~DirectRenderEngine() = default;
+
+RenderBuffer DirectRenderEngine::allocate(size_t bytes) { return RenderBuffer(device_->allocate(bytes)); }
+
+RenderBuffer DirectRenderEngine::import(std::span<std::byte> pages, std::shared_ptr<const void> owner,
+                                        bool read_only, uint64_t tag)
+{
+    return RenderBuffer(device_->allocate(pages.size(), pages, std::move(owner), read_only, tag));
+}
+
+RenderPipeline DirectRenderEngine::create_render_pipeline(const PipelineDescriptor& descriptor)
+{
+    CacheKey key;
+    key.stage(descriptor.vertex, descriptor.vertex_constants);
+    key.stage(descriptor.fragment, descriptor.fragment_constants);
+    for (const auto format : descriptor.formats.color_formats)
+        key.word(format);
+    key.word(descriptor.formats.depth_format);
+    key.word(descriptor.formats.samples);
+    const auto digest = key.get(device_->memory->gpu);
+
+    std::lock_guard lock(device_->cache_mutex);
+    auto found = device_->pipelines.find(digest.bytes);
+    const auto timestamp = device_->stats.hits + device_->stats.compilations + 1;
+    if (found == device_->pipelines.end()) {
+        const Specialization specialization(descriptor.vertex_constants, descriptor.fragment_constants);
+        const RenderCacheScope cache(device_->shader_cache, digest);
+        auto shaders = std::make_shared<gfx::DirectGraphicsPipeline>(
+            gfx::DirectGraphicsPipeline::compile(descriptor.vertex, descriptor.fragment, descriptor.formats));
+        if (device_->pipelines.size() == 128) {
+            const auto oldest = std::ranges::min_element(device_->pipelines, {},
+                [](const auto& entry) { return entry.second.used; });
+            device_->pipelines.erase(oldest);
+        }
+        found = device_->pipelines.emplace(digest.bytes, Device::CacheEntry{std::move(shaders), timestamp}).first;
+        if (cache.compiled)
+            ++device_->stats.compilations;
+        else
+            ++device_->stats.hits;
+    } else {
+        ++device_->stats.hits;
+        found->second.used = timestamp;
+    }
+    return RenderPipeline(std::make_shared<Pipeline>(Pipeline{
+        found->second.pipeline, descriptor.formats, descriptor.attributes, descriptor.layouts, descriptor.blend,
+    }));
+}
+
+PipelineCacheStats DirectRenderEngine::cache_stats() const
+{
+    std::lock_guard lock(device_->cache_mutex);
+    return device_->stats;
+}
+
+RenderCommands DirectRenderEngine::encode(const RenderEncoder& encoder)
+{
+    RenderCommands result;
+    result.commands_ = std::make_shared<Commands>();
+    auto& commands = *result.commands_;
+    commands.device = device_;
+    const auto& pass = encoder.pass();
+    auto native = native_pass(pass);
+    const auto area = tiler::pass_detail::area(native);
+    if (!tiler::plan(native))
+        throw std::invalid_argument("invalid direct render pass");
+    if (!area.width || !area.height)
+        return result;
+
+    std::vector<DrawScan> scans;
+    scans.reserve(encoder.draws().size());
+    for (const auto& draw : encoder.draws())
+        scans.push_back(inspect_draw(commands, pass, draw));
+
+    const auto mode = select_mode(pass, native, scans);
+    if (!build_chunk(*device_, commands, pass, native, mode, encoder.draws(), scans)) {
+        if (mode != Mode::Sysmem || encoder.draws().empty())
+            throw std::length_error("render pass exceeds the PianoA830 manifest capacity");
+        split_sysmem(*device_, commands, pass, encoder.draws(), scans);
+    }
+    return result;
+}
+
+uint64_t DirectRenderEngine::submit(const RenderCommands& commands, const PresentRequest* display)
+{
+    std::lock_guard order(device_->presentation_order);
+    if (display && (!display->swap || !commands.commands_))
+        throw std::invalid_argument("incomplete direct presentation request");
+    std::optional<present::Plan> plan;
+    Access source;
+    uint64_t generation_before = 0;
+    if (display) {
+        source = commands.commands_->access(display->source, read);
+        if (display->surface.alloc_size > range(display->source).bytes)
+            throw std::invalid_argument("presentation surface exceeds the rendered BO");
+        const bool written = std::ranges::any_of(commands.commands_->chunks, [&](const auto& chunk) {
+            return std::ranges::any_of(chunk.accesses, [&](const auto& access) {
+                return access.allocation == source.allocation && (access.flags & write);
+            });
+        });
+        if (!written)
+            throw std::invalid_argument("presentation source was not written by the render pass");
+        generation_before = device_->surface_generation(*source.allocation);
+        plan = present::plan(display->surface, display->scanout, display->gate);
+        if (plan->action == present::Action::kRefused)
+            throw std::invalid_argument(std::string(present::refusal_name(plan->refusal)));
+    }
+    const uint64_t fence = device_->execute(commands.commands_);
+    if (display) {
+        auto gate = display->gate;
+        const uint64_t generation = device_->surface_generation(*source.allocation);
+        if (generation)
+            gate.generation_verified = (generation >> 32) != (generation_before >> 32);
+        plan = present::plan(display->surface, display->scanout, gate);
+        if (display->presenter)
+            display->presenter->execute(*plan, display->surface, display->source, display->scanout_buffer);
+        display->swap(*plan, fence, display->source);
+    }
+    return fence;
+}
+
+} // namespace piano::a830::render

@@ -12,6 +12,7 @@
 
 namespace piano::a830 {
 namespace detail { class Transport; }
+namespace present { class DirectScanoutPresenter; }
 
 namespace render {
 
@@ -189,6 +190,8 @@ struct PresentRequest {
     present::Scanout scanout;
     present::FlipGate gate;
     std::function<void(const present::Plan&, uint64_t fence, const BufferView&)> swap;
+    present::DirectScanoutPresenter* presenter = nullptr;
+    Buffer scanout_buffer;
 };
 
 class DirectRenderEngine {

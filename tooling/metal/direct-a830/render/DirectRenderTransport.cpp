@@ -1,0 +1,376 @@
+/* SPDX-License-Identifier: MIT */
+#include "DirectRenderTransport.hpp"
+
+#include "AdrenoPM4.h"
+#include "../pm4.hpp"
+
+#include <libkern/OSCacheControl.h>
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <system_error>
+#include <thread>
+
+namespace piano::a830::render::detail {
+namespace {
+
+constexpr uint64_t page = 4096;
+constexpr uint64_t va_limit = UINT64_C(1) << 48;
+constexpr uint64_t wait_ns = 5'000'000'000;
+constexpr uint64_t anchor_bytes = 8;
+
+void check(IOReturn status, const char* action)
+{
+    if (status != kIOReturnSuccess)
+        throw std::system_error(status, std::system_category(), action);
+}
+
+bool valid_window(IovaWindow window)
+{
+    return window.base && window.bytes && !(window.base % page) && !(window.bytes % page) &&
+           window.base < va_limit && window.bytes <= va_limit - window.base;
+}
+
+void flush_imports(const Chunk& chunk, bool after)
+{
+    for (const auto& access : chunk.accesses) {
+        const auto& bo = *access.allocation;
+        if (bo.imported && (!after || (access.flags & NativeAdrenoAccessFlagWrite)))
+            sys_dcache_flush(bo.cpu, bo.length);
+    }
+}
+
+} // namespace
+
+Memory::Memory(std::shared_ptr<a830::detail::Transport> io, IovaWindow aperture)
+    : transport(std::move(io))
+{
+    if (!transport)
+        throw std::invalid_argument("missing PianoA830 render transport");
+    check(transport->query(NativeAdrenoMethodQuery, params), "PianoA830 Query");
+    check(transport->query(NativeAdrenoMethodGetDeviceInfo, gpu), "PianoA830 GetDeviceInfo");
+    const IovaWindow advertised{gpu.va_start, gpu.va_size};
+    if (!aperture.bytes)
+        aperture = advertised;
+    if (params.abi_version < NativeAdrenoAbiVersion || !(gpu.flags & NativeAdrenoDeviceClientIova) ||
+        !valid_window(advertised) || !valid_window(aperture) || aperture.base < advertised.base ||
+        aperture.base - advertised.base >= advertised.bytes ||
+        aperture.bytes > advertised.bytes - (aperture.base - advertised.base))
+        throw std::invalid_argument("invalid PianoA830 render ABI or IOVA aperture");
+    free_ranges.emplace(aperture.base, aperture.bytes);
+}
+
+uint64_t Memory::reserve(uint64_t length)
+{
+    std::lock_guard lock(mutex);
+    for (auto i = free_ranges.begin(); i != free_ranges.end(); ++i) {
+        if (i->second < length)
+            continue;
+        const auto address = i->first;
+        if (i->second > length)
+            free_ranges.emplace(address + length, i->second - length);
+        free_ranges.erase(i);
+        return address;
+    }
+    throw std::runtime_error("PianoA830 render aperture exhausted");
+}
+
+void Memory::release(uint64_t address, uint64_t length)
+{
+    std::lock_guard lock(mutex);
+    auto next = free_ranges.lower_bound(address);
+    if (next != free_ranges.begin()) {
+        auto previous = std::prev(next);
+        if (previous->first + previous->second == address) {
+            previous->second += length;
+            if (next != free_ranges.end() && address + length == next->first) {
+                previous->second += next->second;
+                free_ranges.erase(next);
+            }
+            return;
+        }
+    }
+    const bool merge = next != free_ranges.end() && address + length == next->first;
+    free_ranges.emplace_hint(next, address, length + (merge ? next->second : 0));
+    if (merge)
+        free_ranges.erase(next);
+}
+
+Allocation::~Allocation()
+{
+    try {
+        auto& io = *memory->transport;
+        if (token) {
+            if (cpu)
+                io.unmap_cpu(token, reinterpret_cast<uintptr_t>(cpu));
+            io.send(NativeAdrenoMethodBoCpuUnmap, NativeAdrenoAbiBoCpuUnmap{handle, token, 0});
+        }
+        if (handle && io.send(NativeAdrenoMethodBoFree, NativeAdrenoAbiBoFree{handle}) != kIOReturnSuccess)
+            return; // An unsuccessful free must never make the IOVA reusable.
+        if (address)
+            memory->release(address, mapped);
+    } catch (...) {
+        // A failed cleanup must not make a possibly live mapping reusable.
+    }
+}
+
+std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte> pages,
+                                             std::shared_ptr<const void> owner,
+                                             bool read_only, uint64_t tag)
+{
+    const bool imported = !pages.empty();
+    const uint64_t maximum = std::min(memory->params.max_bo_bytes,
+                                      UINT64_C(1) << NativeAdrenoAbiMaxBoBytesShift);
+    if (!count || count > maximum)
+        throw std::invalid_argument("invalid render buffer size");
+    if (imported && (!(memory->params.flags & NativeAdrenoParamsHostImport) || !owner ||
+                     count != pages.size() || count % page ||
+                     reinterpret_cast<uintptr_t>(pages.data()) % page))
+        throw std::invalid_argument("render import requires owned, complete 4 KiB host pages");
+    const uint64_t mapped = imported ? count : (count + anchor_bytes + page - 1) & ~(page - 1);
+    if (mapped > maximum)
+        throw std::invalid_argument("render buffer and residency anchor exceed the BO limit");
+
+    auto bo = std::make_shared<Allocation>();
+    bo->memory = memory;
+    bo->owner = std::move(owner);
+    bo->mapped = mapped;
+    bo->length = count;
+    bo->imported = imported;
+    bo->read_only = read_only;
+    bo->tag = tag;
+    bo->address = memory->reserve(mapped);
+    auto& io = *memory->transport;
+    NativeAdrenoAbiBoAllocReply result{};
+    if (imported)
+        check(io.request(NativeAdrenoMethodBoImport,
+                         NativeAdrenoAbiBoImport{reinterpret_cast<uintptr_t>(pages.data()), count},
+                         result), "PianoA830 render BoImport");
+    else
+        check(io.request(NativeAdrenoMethodBoAlloc,
+                         NativeAdrenoAbiBoAlloc{mapped, 12, 0}, result), "PianoA830 render BoAlloc");
+    if (!result.handle)
+        throw std::runtime_error("PianoA830 returned an empty render BO handle");
+    bo->handle = result.handle;
+    const bool coherent = !imported && (memory->gpu.flags & NativeAdrenoDeviceCachedCoherent);
+    NativeAdrenoAbiBoMapReply map{};
+    check(io.request(NativeAdrenoMethodBoMap,
+                     NativeAdrenoAbiBoMap{bo->handle, bo->address, read_only ? 1u : 3u,
+                                          coherent ? 1u : 0u, coherent ? 3u : 2u, 0},
+                     map), "PianoA830 render BoMap");
+    if (map.iova != bo->address)
+        throw std::runtime_error("PianoA830 changed a render BO IOVA");
+    if (imported) {
+        bo->cpu = pages.data();
+    } else {
+        NativeAdrenoAbiBoCpuMapReply cpu{};
+        check(io.request(NativeAdrenoMethodBoCpuMap, NativeAdrenoAbiBoCpuMap{bo->handle}, cpu),
+              "PianoA830 render BoCpuMap");
+        bo->token = cpu.token;
+        if (!cpu.token || cpu.bytes < mapped)
+            throw std::runtime_error("invalid PianoA830 render CPU map");
+        uintptr_t address = 0;
+        size_t bytes = size_t(cpu.bytes);
+        check(io.map_cpu(cpu.token, coherent, address, bytes), "map PianoA830 render BO");
+        bo->cpu = reinterpret_cast<std::byte*>(address);
+        if (!bo->cpu || bytes < mapped)
+            throw std::runtime_error("short PianoA830 render CPU mapping");
+        const std::array anchor{a830::detail::anchor_header(), 0u};
+        verify_pm4(anchor);
+        std::memcpy(bo->cpu + mapped - anchor_bytes, anchor.data(), sizeof(anchor));
+    }
+    return bo;
+}
+
+uint32_t Device::manifest_capacity() const
+{
+    if (!(memory->params.flags & NativeAdrenoParamsSubmitManifest))
+        return NativeAdrenoAbiMaxBuffers;
+    return memory->params.flags & NativeAdrenoParamsSubmitManifestSeed ?
+           NativeAdrenoAbiMaxManifestAccesses : NativeAdrenoAbiMaxManifestLegacyAccesses;
+}
+
+gfx::GpuRange range(const BufferView& view)
+{
+    const auto bytes = view.buffer.size();
+    if (view.offset > bytes || view.length > bytes - view.offset ||
+        (!view.buffer && (view.offset || view.length)))
+        throw std::invalid_argument("render buffer view runs past its BO");
+    return {view.buffer.gpu_address() + view.offset,
+            view.length ? view.length : bytes - view.offset};
+}
+
+Access Commands::access(const BufferView& view, uint32_t flags) const
+{
+    const auto checked = range(view);
+    if (!checked.bytes)
+        throw std::invalid_argument("missing render BO range");
+    auto bo = view.buffer.allocation_;
+    const auto owner = device.lock();
+    if (!owner || bo->memory != owner->memory)
+        throw std::invalid_argument("render resource belongs to a different IOVA aperture");
+    if (bo->read_only && (flags & NativeAdrenoAccessFlagWrite))
+        throw std::invalid_argument("render writes a read-only BO");
+    return {std::move(bo), flags};
+}
+
+void append_packet(std::vector<uint32_t>& words, uint32_t opcode,
+                   std::initializer_list<uint32_t> data)
+{
+    uint32_t header;
+    if (AdrenoPM4Type7(opcode, uint32_t(data.size()), &header) != AdrenoPM4Success)
+        throw std::logic_error("invalid direct render opcode");
+    words.push_back(header);
+    words.insert(words.end(), data.begin(), data.end());
+}
+
+void append_registers(std::vector<uint32_t>& words, uint32_t reg, std::span<const uint32_t> data)
+{
+    uint32_t header;
+    if (AdrenoPM4Type4(reg, uint32_t(data.size()), &header) != AdrenoPM4Success)
+        throw std::logic_error("invalid direct render register range");
+    words.push_back(header);
+    words.insert(words.end(), data.begin(), data.end());
+}
+
+void verify_pm4(std::span<const uint32_t> words)
+{
+    if (words.empty())
+        return;
+    size_t count = 0;
+    std::vector<AdrenoPM4Packet> packets(words.size());
+    if (AdrenoPM4Plan(words.data(), words.size(), packets.data(), packets.size(), &count) != AdrenoPM4Success)
+        throw std::logic_error("invalid direct render PM4 packet or header parity");
+}
+
+void finish_chunk(Chunk& chunk, const Memory& memory, const Access& primary, uint32_t words)
+{
+    auto& wire = chunk.wire;
+    const auto& first = *primary.allocation;
+    wire.base.buffers[wire.base.buffer_count++] = {first.handle, first.address, uint64_t(words) * 4};
+    const bool has_manifest = memory.params.flags & NativeAdrenoParamsSubmitManifest;
+    const bool tagged = has_manifest && (memory.params.flags & NativeAdrenoParamsSubmitManifestSeed);
+    if (has_manifest)
+        wire.manifest_flags = NativeAdrenoManifestFlagHasManifest | NativeAdrenoManifestFlagComplete |
+                              (tagged ? NativeAdrenoManifestFlagHasCpuTags : 0u);
+
+    for (const auto& access : chunk.accesses) {
+        const auto& bo = *access.allocation;
+        if (bo.handle != first.handle && !bo.imported) {
+            if (wire.base.buffer_count == NativeAdrenoAbiMaxBuffers)
+                throw std::length_error("too many BOs in one render submission");
+            wire.base.buffers[wire.base.buffer_count++] = {
+                bo.handle, bo.address + bo.mapped - anchor_bytes, anchor_bytes};
+        }
+        if (!has_manifest)
+            continue;
+        const auto pages_and_flags = uint32_t(bo.mapped / page) | access.flags;
+        const auto index = wire.access_count++;
+        if (tagged) {
+            if (index >= NativeAdrenoAbiMaxManifestAccesses)
+                throw std::length_error("too many BOs in a tagged render manifest");
+            wire.accesses[index] = {bo.handle, 0, pages_and_flags, bo.tag};
+        } else {
+            if (index >= NativeAdrenoAbiMaxManifestLegacyAccesses)
+                throw std::length_error("too many BOs in a render manifest");
+            const NativeAdrenoAbiSubmitAccessLegacy entry{bo.handle, 0, pages_and_flags};
+            std::memcpy(reinterpret_cast<std::byte*>(wire.accesses) + index * sizeof(entry),
+                        &entry, sizeof(entry));
+        }
+    }
+}
+
+uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
+{
+    std::lock_guard guard(queue);
+    if (lost)
+        throw std::runtime_error("PianoA830 render queue is lost");
+    if (!commands || commands->device.lock().get() != this)
+        throw std::invalid_argument("render commands belong to a different engine");
+    auto& io = *memory->transport;
+    uint64_t fence = 0;
+    for (auto& chunk : commands->chunks) {
+        auto wire = chunk.wire;
+        const bool manifest = wire.manifest_flags != 0;
+        if (manifest) {
+            if (++sequence == 0)
+                ++sequence;
+            wire.manifest_seq = sequence;
+        }
+        if (chunk.overflow)
+            std::memset(chunk.overflow->cpu, 0, tiler::vsc_overflow_bytes);
+        flush_imports(chunk, false);
+        __asm__ volatile("dmb oshst" ::: "memory");
+        pending = commands;
+        NativeAdrenoAbiSubmitReply result{};
+        IOReturn status;
+        try {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
+            do {
+                status = manifest ? io.request(NativeAdrenoMethodSubmitManifest, wire, result) :
+                                    io.request(NativeAdrenoMethodSubmit, wire.base, result);
+                if (status != kIOReturnBusy)
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now() < deadline);
+            if (status == kIOReturnBusy)
+                pending.reset();
+            check(status, "PianoA830 render Submit");
+            if (!result.fence || result.fence > UINT32_MAX)
+                throw std::runtime_error("PianoA830 returned an invalid render fence");
+            pending_fence = fence = result.fence;
+            check(io.send(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{fence, wait_ns}),
+                  "PianoA830 render WaitFence");
+        } catch (...) {
+            lost = bool(pending);
+            throw;
+        }
+        __asm__ volatile("dmb osh" ::: "memory");
+        flush_imports(chunk, true);
+        pending.reset();
+        pending_fence = 0;
+        if (chunk.overflow) {
+            std::array<uint32_t, 2> overflow;
+            std::memcpy(overflow.data(), chunk.overflow->cpu, sizeof(overflow));
+            if (overflow[0] || overflow[1])
+                throw std::runtime_error("GMEM visibility stream overflowed");
+        }
+    }
+    return fence;
+}
+
+uint64_t Device::surface_generation(const Allocation& allocation)
+{
+    if (!(memory->params.flags & NativeAdrenoParamsSubmitManifestSeed))
+        return 0;
+    NativeAdrenoAbiSurfaceGenReply generation{};
+    if (memory->transport->request(NativeAdrenoMethodGetSurfaceGen,
+                                   NativeAdrenoAbiSurfaceGenQuery{allocation.handle},
+                                   generation) != kIOReturnSuccess)
+        return 0;
+    return generation.gen;
+}
+
+Device::~Device()
+{
+    if (!pending)
+        return;
+    try {
+        if (pending_fence &&
+            memory->transport->send(NativeAdrenoMethodWaitFence,
+                                    NativeAdrenoAbiWaitFence{pending_fence, wait_ns}) == kIOReturnSuccess) {
+            for (const auto& chunk : pending->chunks)
+                flush_imports(chunk, true);
+            return;
+        }
+    } catch (...) {
+    }
+    // The owner must close/reset the failed client before reclamation. Keep
+    // imported owners and mapped storage alive when DMA retirement is unknown.
+    static auto* quarantine_mutex = new std::mutex;
+    static auto* quarantine = new std::vector<std::shared_ptr<Commands>>;
+    std::lock_guard lock(*quarantine_mutex);
+    quarantine->push_back(std::move(pending));
+}
+
+} // namespace piano::a830::render::detail

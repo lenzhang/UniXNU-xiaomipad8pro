@@ -1,0 +1,120 @@
+/* SPDX-License-Identifier: MIT */
+// Keep the standalone graphics compiler intact. The unified target wraps its
+// native compile callback so it can restore Mesa's opaque variant data.
+#include "../gfx/DirectGraphicsCompiler.c"
+
+#include "util/blob.h"
+
+const void *piano_render_cache_read(size_t *length);
+void piano_render_cache_write(const void *data, size_t length);
+void piano_render_cache_miss(void);
+struct gfx_native *piano_render_compile_native(const struct gfx_air_stage *vs,
+                                               const struct gfx_air_stage *fs,
+                                               const char **error);
+
+enum { render_cache_schema = 1, max_variant_bytes = 16u << 20 };
+
+static struct gfx_native *
+restore(const void *bytes, size_t length)
+{
+    struct blob_reader reader;
+    blob_reader_init(&reader, bytes, length);
+    if (blob_read_uint32(&reader) != render_cache_schema ||
+        blob_read_uint32(&reader) != VARIANT_CACHE_SIZE ||
+        blob_read_uint32(&reader) != sizeof(struct ir3_const_state))
+        return NULL;
+
+    struct gfx_native *native = calloc(1, sizeof(*native));
+    if (!native)
+        return NULL;
+    glsl_type_singleton_init_or_ref();
+    native->id.chip_id = 0x44050001;
+    native->info = fd_dev_info(&native->id);
+    const struct ir3_compiler_options options = {
+        .disable_cache = true,
+        .push_ubo_with_preamble = native->info.props.load_shader_consts_via_preamble,
+        .bindless_fb_read_descriptor = -1,
+        .bindless_fb_read_slot = -1,
+        .storage_16bit = native->info.props.storage_16bit,
+        .storage_8bit = native->info.props.storage_8bit,
+    };
+    native->compiler = ir3_compiler_create(NULL, &native->id, &native->info, &options);
+    if (!native->compiler) {
+        glsl_type_singleton_decref();
+        free(native);
+        return NULL;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
+        struct gfx_native_stage *stage = &native->stages[i];
+        stage->data.idx = (int32_t)blob_read_uint32(&reader);
+        stage->data.size = blob_read_uint32(&reader);
+        const uint32_t stage_bytes = blob_read_uint32(&reader);
+        const void *stage_blob = blob_read_bytes(&reader, stage_bytes);
+        if (reader.overrun || !stage_bytes || stage_bytes > max_variant_bytes ||
+            stage->data.size > GFX_MAX_UBO_DWORDS ||
+            (stage->data.size && (stage->data.idx < 0 || stage->data.idx > 0x3fff)))
+            goto invalid;
+        struct blob_reader variant;
+        blob_reader_init(&variant, stage_blob, stage_bytes);
+        stage->variant = ir3_retrieve_variant(&variant, native->compiler, NULL);
+        if (variant.overrun || variant.current != variant.end ||
+            stage->variant->type != (i == GFX_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT) ||
+            (i == GFX_VERTEX && !stage->variant->binning))
+            goto invalid;
+    }
+    if (reader.current != reader.end)
+        goto invalid;
+    return native;
+
+invalid:
+    gfx_free_native(native);
+    return NULL;
+}
+
+static void
+store(const struct gfx_native *native)
+{
+    struct blob packed;
+    blob_init(&packed);
+    blob_write_uint32(&packed, render_cache_schema);
+    blob_write_uint32(&packed, VARIANT_CACHE_SIZE);
+    blob_write_uint32(&packed, sizeof(struct ir3_const_state));
+    for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
+        const struct gfx_native_stage *stage = &native->stages[i];
+        struct blob variant;
+        blob_init(&variant);
+        ir3_store_variant(&variant, stage->variant);
+        if (variant.out_of_memory || variant.size > max_variant_bytes) {
+            blob_finish(&variant);
+            blob_finish(&packed);
+            return;
+        }
+        blob_write_uint32(&packed, (uint32_t)stage->data.idx);
+        blob_write_uint32(&packed, stage->data.size);
+        blob_write_uint32(&packed, variant.size);
+        blob_write_bytes(&packed, variant.data, variant.size);
+        blob_finish(&variant);
+    }
+    if (!packed.out_of_memory && packed.size <= max_variant_bytes)
+        piano_render_cache_write(packed.data, packed.size);
+    blob_finish(&packed);
+}
+
+struct gfx_native *
+piano_render_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *fs,
+                            const char **error)
+{
+    size_t length = 0;
+    const void *cached = piano_render_cache_read(&length);
+    if (cached) {
+        struct gfx_native *native = restore(cached, length);
+        if (native)
+            return native;
+    }
+
+    piano_render_cache_miss();
+    struct gfx_native *native = gfx_compile_native(vs, fs, error);
+    if (native)
+        store(native);
+    return native;
+}

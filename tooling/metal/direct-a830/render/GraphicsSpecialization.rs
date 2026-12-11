@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT
+// Included in the graphics AIR module of the unified crate. The graphics
+// compiler's callback ABI stays the same as in its standalone host harness.
+
+use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
+use std::cell::RefCell;
+
+#[repr(C)]
+struct RenderFunctionConstant {
+    index: u32,
+    metal_data_type: u32,
+    bytes: *const u8,
+    length: usize,
+    name: *const u8,
+    name_length: usize,
+}
+
+thread_local! {
+    static SPECIALIZATION: RefCell<Option<[FunctionConstantValues; 2]>> =
+        const { RefCell::new(None) };
+}
+
+// The C++ compile and its translator callback execute on the same thread.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn piano_render_gfx_specialize(
+    vertex: *const RenderFunctionConstant,
+    vertex_count: usize,
+    fragment: *const RenderFunctionConstant,
+    fragment_count: usize,
+) -> bool {
+    let _ = SPECIALIZATION.take();
+    // These records have the same wire layout as the compute AIR constants.
+    fn values(
+        constants: *const RenderFunctionConstant,
+        count: usize,
+    ) -> Result<FunctionConstantValues, ()> {
+        let mut result = FunctionConstantValues::defaults();
+        if count != 0 {
+            for c in unsafe { slice::from_raw_parts(constants, count) } {
+                let ty = DataType::try_from(c.metal_data_type).map_err(|_| ())?;
+                let bytes = unsafe { slice::from_raw_parts(c.bytes, c.length) };
+                let value = FunctionConstantValue::new(ty, bytes);
+                if c.name_length == 0 {
+                    result.by_index.insert(c.index, value);
+                } else {
+                    let name = unsafe { slice::from_raw_parts(c.name, c.name_length) };
+                    result.by_name.insert(std::str::from_utf8(name).map_err(|_| ())?.into(), value);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    catch_unwind(|| {
+        let vertex = values(vertex, vertex_count)?;
+        let fragment = values(fragment, fragment_count)?;
+        SPECIALIZATION.set(Some([vertex, fragment]));
+        Ok::<(), ()>(())
+    }).is_ok_and(|result| result.is_ok())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn piano_render_gfx_clear_specialization() {
+    let _ = SPECIALIZATION.take();
+}
+
+fn translate_with_constants(
+    vs: &[u8],
+    fs: &[u8],
+    vertex: &str,
+    fragment: &str,
+    options: &Options,
+    specialization: [FunctionConstantValues; 2],
+    consume: impl FnOnce(&AirStage, &AirStage) -> i32,
+) -> Result<i32, String> {
+    let budget = Budget::standard();
+    let vs = library(vs)?.function(vertex).map_err(|e| e.to_string())?;
+    let fs = library(fs)?.function(fragment).map_err(|e| e.to_string())?;
+    if vs.info().stage != FunctionStage::Vertex || fs.info().stage != FunctionStage::Fragment {
+        return Err("expected a vertex entry and a fragment entry".into());
+    }
+    let attributes = vertex_descriptor(&vs, &budget)?;
+    let [vertex_constants, fragment_constants] = specialization;
+    let mut vertex = FunctionDescriptor::new(vs);
+    let mut fragment = FunctionDescriptor::new(fs);
+    vertex.constants = vertex_constants;
+    fragment.constants = fragment_constants;
+    let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(vertex));
+    descriptor.fragment = Some(StageSource::Function(fragment));
+    if !attributes.attributes.is_empty() {
+        descriptor.vertex_descriptor = Some(attributes);
+    }
+    for (index, &format) in options.color_formats.iter().enumerate() {
+        if format != 0 {
+            descriptor.color_attachments[index] = Some(ColorAttachmentDescriptor::new(
+                PixelFormat::try_from(format).map_err(|_| format!("unknown color format {format}"))?,
+            ));
+        }
+    }
+    // The pass programs a separate A830 S8 plane. This VS/FS translator
+    // needs the depth aspect to type the shader export. Fixed-function
+    // stencil is owned by the pass and is independent of that export.
+    let shader_depth = match options.depth_format {
+        260 => 252,
+        253 => 0,
+        format => format,
+    };
+    if shader_depth != 0 {
+        descriptor.depth_format = Some(
+            PixelFormat::try_from(shader_depth)
+                .map_err(|_| format!("unknown depth format {shader_depth}"))?,
+        );
+    }
+    descriptor.raster_sample_count = options.samples;
+    let pipeline = device()?.compile_render_pipeline(&descriptor, &budget).map_err(|e| e.to_string())?;
+    let [vs, fs] = pipeline.stages.as_slice() else {
+        return Err("direct render requires linked VS and FS stages".into());
+    };
+    let vs = Translation::new(&pipeline, vs, Stage::Vertex, options.samples)?;
+    let fs = Translation::new(&pipeline, fs, Stage::Fragment, options.samples)?;
+    Ok(consume(&vs.view(), &fs.view()))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn piano_render_translate_air(
+    vs: *const u8,
+    vs_len: usize,
+    fs: *const u8,
+    fs_len: usize,
+    vertex: *const c_char,
+    fragment: *const c_char,
+    options: *const Options,
+    consume: Consumer,
+    context: *mut c_void,
+    error: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    let Some(specialization) = SPECIALIZATION.take() else {
+        return unsafe {
+            gfx_translate_air(vs, vs_len, fs, fs_len, vertex, fragment, options,
+                              consume, context, error, capacity)
+        };
+    };
+    let result = catch_unwind(|| {
+        let vertex = unsafe { CStr::from_ptr(vertex) }.to_str().map_err(|e| e.to_string())?;
+        let fragment = unsafe { CStr::from_ptr(fragment) }.to_str().map_err(|e| e.to_string())?;
+        translate_with_constants(
+            unsafe { slice::from_raw_parts(vs, vs_len) },
+            unsafe { slice::from_raw_parts(fs, fs_len) },
+            vertex,
+            fragment,
+            unsafe { &*options },
+            specialization,
+            |vs, fs| unsafe { consume(context, vs, fs) },
+        )
+    });
+    let message = match result {
+        Ok(Ok(code)) => return code,
+        Ok(Err(message)) => message,
+        Err(_) => "specialized AIR graphics translation panicked".into(),
+    };
+    if capacity != 0 {
+        let length = message.len().min(capacity - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(message.as_ptr(), error.cast(), length);
+            *error.add(length) = 0;
+        }
+    }
+    -1
+}

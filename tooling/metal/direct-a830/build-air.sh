@@ -31,9 +31,12 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   trap - EXIT
 fi
 
-mkdir -p "$out/air" "$out/rt" "$(dirname "$archive")"
+mkdir -p "$out/air" "$out/rt" "$out/gfx" "$(dirname "$archive")"
 rsync --checksum "$here/rt/air.rs" "$out/rt/air.rs"
-rsync -r --checksum --exclude=/target/ "$here/air/" "$out/air/"
+rsync --checksum "$here/gfx/air.rs" "$out/gfx/air.rs"
+rsync --checksum "$here/air/"Cargo.{toml,lock} "$out/air/"
+rsync --checksum "$here/air/air.rs" "$out/air/compute.rs"
+rsync --checksum "$here/render/"{air.rs,GraphicsSpecialization.rs} "$out/air/"
 export PATH="$PATH:$HOME/.cargo/bin"
 SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 export SDKROOT
