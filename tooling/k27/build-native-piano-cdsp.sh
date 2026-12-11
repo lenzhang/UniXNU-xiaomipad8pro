@@ -18,7 +18,7 @@ T=$D/out/native-kexts/PianoCdsp/host-tests; mkdir -p "$T"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$W/QcomGlink.c" -o "$T/QcomGlink.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$W/QcomSmp2p.c" -o "$T/QcomSmp2p.o"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$W/Sm8750Scm.c" -o "$T/Sm8750Scm.o"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$W" -I "$D/package/include" "$P/tests/cdsp_plan_host.cpp" \
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$W" -I "$D/package/include" -I "$D/package/common" "$P/tests/cdsp_plan_host.cpp" \
   "$T/PianoCdspPlan.o" "$T/QcomRpmh.o" "$T/QcomGlink.o" "$T/QcomSmp2p.o" "$T/Sm8750Scm.o" -o "$T/cdsp_plan_host"
 "$T/cdsp_plan_host" || { echo "Error: PianoCdsp plan host tests failed" >&2; exit 1; }
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$D/package/include" -c "$A/Sm8750Rpmh.c" -o "$T/Sm8750Rpmh.o"
@@ -27,7 +27,7 @@ T=$D/out/native-kexts/PianoCdsp/host-tests; mkdir -p "$T"
 "$T/rpmh_host"
 python3 "$D/tooling/k27/build-native-kext.py" PianoCdsp "$P/PianoCdsp.cpp" "$P/PianoCdspPlan.c" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$W/Sm8750Scm.c" "$W/QcomSmem.c" "$W/QcomSmp2p.c" "$W/QcomGlink.c" "$W/QcomQmp.c" "$W/QcomRpmh.c" "$W/QcomMdt.c" \
-  -I "$P" -I "$W" -I "$A" --obj "${K27_OBJ:-k27-native-obj}"
+  -I "$P" -I "$W" -I "$A" -I "$D/package/common" --obj "${K27_OBJ:-k27-native-obj}"
 # Compile the shared codecs into this bundle. Several earlier kexts define the same
 # symbols, so resolving these names across bundles would be ambiguous in the KC.
 # The shared firmware reader, mailbox and regulator/SCM locks still have one owner.
@@ -37,4 +37,5 @@ KERNEL=${K27_KERNEL:-$K27_KEXT_TREE/out/k27/kernel-k27-0059-native.macho}
   --library-prefix _piano_fw_ --library-prefix _Sm8750RpmhWriteActive --library-prefix _Sm8750RpmhReadActive \
   --library-prefix _Sm8750RpmhSetIrqOnly \
   --library-prefix _adreno830_cdsp_cx_proxy \
+  --library-prefix _piano_adsp_ipcc_ \
   --library-prefix _piano_mm_votes --library-prefix _piano_aoss_ --library-prefix _sm8750_scm_owner | cut -c1-160 >&2

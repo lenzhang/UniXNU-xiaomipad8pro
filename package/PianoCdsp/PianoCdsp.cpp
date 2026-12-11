@@ -44,6 +44,7 @@
 #include <PianoRam.h>
 #include <PianoRpmhIrqOnly.h>
 #include <PianoPowerContract.h>
+#include "PianoCdspIrq.h"
 #define PIANO_SCM_LOCK_KERNEL 1
 #include <PianoScmLock.h>
 extern "C" {
@@ -86,7 +87,9 @@ constexpr uint32_t kItemCrash = PIANO_CDSP_CRASH_ITEM;
 constexpr uint32_t kItemGlinkDesc = PIANO_CDSP_GLINK_DESC, kItemGlinkTx = PIANO_CDSP_GLINK_TX, kItemGlinkRx = PIANO_CDSP_GLINK_RX;
 constexpr uint32_t kGlinkFifo = PIANO_CDSP_GLINK_FIFO;
 constexpr uint32_t kFatal = PIANO_CDSP_SLAVE_FATAL, kReady = PIANO_CDSP_SLAVE_READY, kHandover = PIANO_CDSP_SLAVE_HANDOVER;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvSend = 8, kEvStop = 16, kEvRestart = 32;
+constexpr uint32_t kEvSmp2p = adspipcc::kEvSmp2p, kEvGlink = adspipcc::kEvGlink, kEvSend = 8, kEvStop = 16, kEvRestart = 32;
+static_assert(kClientCdsp == adspipcc::kClientCdsp && kSignalSmp2p == adspipcc::kSignalSmp2p &&
+              kSignalGlinkQmp == adspipcc::kSignalGlinkQmp);
 constexpr uint32_t kDrv2Tag = 0x43445350;  // "CDSP"
 
 PianoCdspKnobs gKnobs = piano_cdsp_knobs_default();
@@ -111,6 +114,7 @@ volatile uint32_t gReadyMs, gRestarts, gStops;
 int64_t gScmX0;
 uint64_t gScmX1;
 volatile uint32_t gUp, gEdgeUp, gBringingUp, gStopRequested, gRestartRequested, gPowerAckPending, gHandedOver, gStarted;
+bool gServiceStopping, gThreadRunning;
 char gText[96];
 
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -164,24 +168,37 @@ QcomGlink gGlink;
 bool gGlinkStarted;
 volatile uint32_t gPending;
 bool gPollEdge;
+bool gIrqArmed;
+pianoirq::MissGuard gIrqMiss = pianoirq::missGuard(adspipcc::kMissLimit);
+uint64_t gIrqWatchdogs, gPollWakes;
+uint32_t gIrqMisses;
 
 void wake(uint32_t bits) {
     __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gPending);
 }
 
-// PianoPower owns the shared IPCC receive registers. Poll our own SMEM edge instead of
-// reading or clearing the shared receive queue, which also carries LPASS and AOP doorbells.
+void cdspDoorbell(uint32_t bits, bool fromIrq) {
+    wake(fromIrq ? bits : cdspirq::kPolledBell);
+}
+
+void updateDoorbells();
 uint32_t waitEvents(uint32_t ms) {
+    updateDoorbells();
+    const bool armed = __atomic_load_n(&gIrqArmed, __ATOMIC_ACQUIRE);
     uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
+    bool timedOut = false;
     if (!bits) {
-        assert_wait_timeout((event_t)&gPending, THREAD_UNINT,
-                            gPollEdge && ms > 20 ? 20 : ms, kMillisecondScale);
+        assert_wait_timeout((event_t)&gPending, THREAD_UNINT, cdspirq::sliceMs(ms, gPollEdge), kMillisecondScale);
+        if (__atomic_load_n(&gPending, __ATOMIC_ACQUIRE)) clear_wait(current_thread(), THREAD_AWAKENED);
+        else timedOut = thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT;
         bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
-        if (bits) clear_wait(current_thread(), THREAD_AWAKENED);
-        else thread_block(THREAD_CONTINUE_NULL);
     }
-    return bits | (gPollEdge ? kEvSmp2p | kEvGlink : 0);
+    if (gPollEdge && timedOut) {
+        uint64_t &count = armed ? gIrqWatchdogs : gPollWakes;
+        __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED);
+    }
+    return cdspirq::events(bits, gPollEdge, armed, timedOut);
 }
 
 void ipccWrite(uint32_t at, uint32_t value, const char *what) {
@@ -189,6 +206,32 @@ void ipccWrite(uint32_t at, uint32_t value, const char *what) {
     wr(gIpcc, at, value);
     if (gKnobs.trace) say("ipcc: written %s", what);
 }
+
+void disarmDoorbells() {
+    if (!__atomic_exchange_n(&gIrqArmed, false, __ATOMIC_ACQ_REL)) return;
+    ipccWrite(adspipcc::kRecvDisable, ipccId(kClientCdsp, kSignalSmp2p), "RECV_DISABLE CDSP SMP2P");
+    ipccWrite(adspipcc::kRecvDisable, ipccId(kClientCdsp, kSignalGlinkQmp), "RECV_DISABLE CDSP GLINK");
+    piano_adsp_ipcc_set_cdsp_handler(nullptr);
+    __atomic_fetch_and(&gPending, ~(cdspirq::kDoorbells | cdspirq::kPolledBell), __ATOMIC_ACQ_REL);
+}
+
+void updateDoorbells() {
+    if (!gPollEdge) return;
+    const bool live = cdspirq::shouldArm(gPollEdge, gKnobs.irq, piano_adsp_ipcc_cdsp_irq_live(), gIrqMiss);
+    const bool armed = __atomic_load_n(&gIrqArmed, __ATOMIC_ACQUIRE);
+    if (live == armed) return;
+    if (!live) {
+        disarmDoorbells();
+        say("ipcc: shared receive IRQ offline, polling at %u ms", cdspirq::kPollMs);
+        return;
+    }
+    piano_adsp_ipcc_set_cdsp_handler(cdspDoorbell);
+    ipccWrite(adspipcc::kRecvEnable, ipccId(kClientCdsp, kSignalSmp2p), "RECV_ENABLE CDSP SMP2P");
+    ipccWrite(adspipcc::kRecvEnable, ipccId(kClientCdsp, kSignalGlinkQmp), "RECV_ENABLE CDSP GLINK");
+    __atomic_store_n(&gIrqArmed, true, __ATOMIC_RELEASE);
+    say("ipcc: using the shared SPI %u receive IRQ with a %u ms watchdog", adspipcc::kSpi, cdspirq::kPollMs);
+}
+
 void ring(uint32_t client, uint32_t signal) {wr(gIpcc, kIpccSend, ipccId(client, signal));}
 void kickAop(void *) {ring(kClientAop, kSignalGlinkQmp);}
 void kickGlink(void *) {ring(kClientCdsp, kSignalGlinkQmp);}
@@ -574,7 +617,7 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 
 // One image: metadata, init_image, mem_setup (relocatable), segments, auth_and_reset - the PAS sequence the plan
 // computes and the host tests pin, held across by the kernel-wide secure-call lock.
-void serviceSmp2p();
+bool serviceSmp2p();
 uint32_t gSmp2pEvents;
 
 template <typename F> bool imageStep(int step, const PianoCdspImage &plan, F run) {
@@ -650,15 +693,17 @@ bool startImage(Image &image, const PianoCdspImage &plan, int firstStep) {
 // ---- events ----
 uint32_t gSlave;
 uint32_t gSlaveChanges, gHandoverAgain;
-void serviceSmp2p() {
+bool serviceSmp2p() {
     if (!gP2p.in) {
         uint32_t bytes = 0;
         volatile uint8_t *in = item(kItemIn, &bytes);
-        if (!in || bytes < QCOM_SMP2P_ITEM_BYTES) return;
+        if (!in || bytes < QCOM_SMP2P_ITEM_BYTES) return false;
         gP2p.in = reinterpret_cast<volatile uint32_t *>(in);
     }
     uint32_t value = 0, changed = 0;
-    if (qcom_smp2p_service(&gP2p, "slave-kernel", &value, &changed)) kickSmp2p();
+    const bool negotiated = gP2p.negotiated;
+    const bool reply = qcom_smp2p_service(&gP2p, "slave-kernel", &value, &changed);
+    if (reply) kickSmp2p();
     if (value != gSlave && (++gSlaveChanges <= 16 || gSlaveChanges % 64 == 0)) say("slave-kernel bits %#x (change %u)", value, gSlaveChanges);
     gSlave = value;
     gSmp2pEvents |= changed & value;
@@ -678,6 +723,7 @@ void serviceSmp2p() {
         if (gStage == PIANO_CDSP_GLINK) stage(PIANO_CDSP_HANDOVER);
     } else if ((changed & value & kHandover) && __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE) && ++gHandoverAgain <= 3)
         say("handover raised again (%u; a DSP power collapse): ignored, it is one-shot per DSP boot", gHandoverAgain);
+    return changed || reply || (!negotiated && gP2p.negotiated);
 }
 
 // ---- the client bridge (PianoCdspGlink.h, the NPU lane's S3): a client kext's channel on this edge ----
@@ -795,8 +841,8 @@ void bridgeTeardown() {
     IOLockUnlock(gBridgeLock);
 }
 
-void serviceGlink() {
-    if (!gGlinkStarted) return;
+bool serviceGlink() {
+    if (!gGlinkStarted) return false;
     if (!gGlink.rx.data) {
         uint32_t size = 0;
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size); rx && size >= 8 && !(size & 7)) {
@@ -805,10 +851,10 @@ void serviceGlink() {
         }
     }
     const bool agreed = gGlink.version_agreed;
-    qcom_glink_poll(&gGlink);
+    const int received = qcom_glink_poll(&gGlink);
     if (gGlink.broken) {
         __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
-        return;
+        return received != 0;
     }
     if (gGlink.version_agreed) bridgeDrain();
     if (!agreed && gGlink.version_agreed) say("GLINK: version agreed (features %#x)", gGlink.features);
@@ -818,15 +864,27 @@ void serviceGlink() {
         stage(PIANO_CDSP_GLINK);
         if (__atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE)) stage(PIANO_CDSP_HANDOVER);
     }
+    return received != 0;
 }
 
 void service(uint32_t bits) {
-    if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
-    if ((bits & (kEvGlink | kEvSend)) && !(gSmp2pEvents & kFatal)) serviceGlink();
+    if (!(bits & (cdspirq::kPoll | cdspirq::kPolledBell | kEvSmp2p | kEvGlink | kEvSend))) return;
+    const bool smp2p = serviceSmp2p();
+    const bool glink = !(gSmp2pEvents & kFatal) && serviceGlink();
+    if (!__atomic_load_n(&gIrqArmed, __ATOMIC_ACQUIRE)) return;
+    // The handler can race the watchdog while it is reading the edge.
+    const bool irq = (bits | __atomic_load_n(&gPending, __ATOMIC_ACQUIRE)) & cdspirq::kDoorbells;
+    const bool fellBack = cdspirq::fellBack(gIrqMiss, bits, irq, smp2p || glink);
+    __atomic_store_n(&gIrqMisses, gIrqMiss.total, __ATOMIC_RELAXED);
+    if (fellBack) {
+        // Mask CDSP's two receive IDs. PianoAdsp still owns the shared GIC line.
+        disarmDoorbells();
+        say("ipcc: %u consecutive missed doorbells, polling at %u ms", gIrqMiss.run, cdspirq::kPollMs);
+    }
 }
 
 // Runs events until done() holds or ms pass; returns done(). A stop asked meanwhile ends the wait.
-template <typename F> bool waitUntil(uint32_t ms, F done, bool interruptible = true) {
+template <typename F> bool waitUntil(uint32_t ms, F done, bool interruptible = true, uint32_t maxSlice = UINT32_MAX) {
     uint64_t deadline;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     while (!done()) {
@@ -834,7 +892,8 @@ template <typename F> bool waitUntil(uint32_t ms, F done, bool interruptible = t
         if (now >= deadline) return done();
         uint64_t left = 0;
         absolutetime_to_nanoseconds(deadline - now, &left);
-        service(waitEvents((uint32_t)(left / 1000000) + 1));
+        const uint32_t remaining = (uint32_t)(left / 1000000) + 1;
+        service(waitEvents(remaining < maxSlice ? remaining : maxSlice));
         if (interruptible && __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) return done();
     }
     return true;
@@ -868,14 +927,14 @@ bool setLoadState(bool on) {
     PianoAossMailboxGuard mailbox;
     if (!mailbox.take()) return false;
     qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
-    if (!waitUntil(4000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;}, on) ||
+    if (!waitUntil(4000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;}, on, cdspirq::kPollMs) ||
         gQmp.state != QcomQmpOpen) return false;
 
     const char *msg = on ? "{class: image, res: load_state, name: " PIANO_CDSP_LOAD_STATE_NAME ", val: on}"
                          : "{class: image, res: load_state, name: " PIANO_CDSP_LOAD_STATE_NAME ", val: off}";
     if (qcom_qmp_send(&gQmp, msg) != QcomQmpSending) return false;
     if (on) gLoadStateSent = true;  // the AOP can consume the request even if we miss the acknowledgment
-    if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;}, on)) {
+    if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;}, on, cdspirq::kPollMs)) {
         qcom_qmp_abandon(&gQmp);
         return false;
     }
@@ -896,6 +955,8 @@ void tearDown() {
     __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
     bridgeTeardown();
     gGlinkStarted = false;
+    disarmDoorbells();
+    gPollEdge = false;
     if (shutdownDsp()) {
         dropProxyVotes();
         if (gBcmHeld) voteBcm(false);
@@ -945,8 +1006,10 @@ bool bringUp() {
     qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(out), 0, kRemotePid);
     gStopEntry = qcom_smp2p_add_entry(&gP2p, "master-kernel");
     stage(PIANO_CDSP_SMP2P);
-    if (!begin(PIANO_CDSP_DOORBELLS, "IPCC 0x406000: ring CDSP SMP2P, poll the CDSP SMEM edge")) {release(gDtbImage); release(gDspImage); return false;}
+    if (!begin(PIANO_CDSP_DOORBELLS, "IPCC 0x406000: shared receive IRQ with a bounded SMEM poll")) {release(gDtbImage); release(gDspImage); return false;}
     gPollEdge = true;
+    gIrqMiss.delivered();
+    updateDoorbells();  // register before enabling either CDSP receive ID
     ipccWrite(kIpccSend, ipccId(kClientCdsp, kSignalSmp2p), "SEND CDSP SMP2P");
     stage(PIANO_CDSP_DOORBELLS);
 
@@ -1065,7 +1128,7 @@ void powerAck() {
     if (PianoCdsp *service = __atomic_load_n(&gService, __ATOMIC_ACQUIRE)) service->acknowledgeSetPowerState();
 }
 
-void cdspThread(void *, wait_result_t) {
+void runCdsp() {
     thread_set_thread_name(current_thread(), "piano-cdsp");
     if (!gStage) {
         PianoCdspImage images[2];
@@ -1084,7 +1147,7 @@ void cdspThread(void *, wait_result_t) {
         stage(PIANO_CDSP_SURVEYED);
     }
     bool first = true;
-    for (;;) {
+    while (!__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gBringingUp, 1u, __ATOMIC_RELEASE);
         if (first && gKnobs.delay) {
             say("waiting %u s before the bring-up (piano-cdsp-delay)", gKnobs.delay);
@@ -1095,7 +1158,7 @@ void cdspThread(void *, wait_result_t) {
         if (bringUp() && startGlink()) __atomic_store_n(&gUp, 1u, __ATOMIC_RELEASE);
         else tearDown();
         __atomic_store_n(&gBringingUp, 0u, __ATOMIC_RELEASE);
-        // Poll SMP2P and GLINK until a stop is requested.
+        // Service the edge until a stop is requested.
         while (__atomic_load_n(&gUp, __ATOMIC_ACQUIRE)) {
             service(waitEvents(1000));
             if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) break;
@@ -1109,14 +1172,20 @@ void cdspThread(void *, wait_result_t) {
             __atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE);
             stopHandshake();
         }
-        gPollEdge = false;
         powerAck();  // every stop the power tree asked for is answered here
         // Parked: nothing runs until the power tree asks for kOn again (a stop asked while parked is answered at once).
-        while (!__atomic_load_n(&gRestartRequested, __ATOMIC_ACQUIRE)) {
+        while (!__atomic_load_n(&gRestartRequested, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&gServiceStopping, __ATOMIC_ACQUIRE)) {
             waitEvents(1000);
             if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {__atomic_store_n(&gStopRequested, 0u, __ATOMIC_RELEASE); powerAck();}
         }
     }
+}
+
+void cdspThread(void *, wait_result_t) {
+    runCdsp();
+    __atomic_store_n(&gThreadRunning, false, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gThreadRunning);
 }
 
 extern "C" void piano_cdsp_start(void) {
@@ -1133,14 +1202,16 @@ extern "C" void piano_cdsp_start(void) {
     PE_parse_boot_argn("piano-cdsp-trace", &gKnobs.trace, sizeof gKnobs.trace);
     PE_parse_boot_argn("piano-cdsp-map", &gKnobs.map, sizeof gKnobs.map);
     PE_parse_boot_argn("piano-cdsp-load-first", &gKnobs.loadFirst, sizeof gKnobs.loadFirst);
+    PE_parse_boot_argn("piano-cdsp-irq", &gKnobs.irq, sizeof gKnobs.irq);
     PE_parse_boot_argn(PIANO_RPMH_IRQ_ONLY_ARG, &gRpmhIrqOnly, sizeof gRpmhIrqOnly);
     Sm8750RpmhSetIrqOnly(gRpmhIrqOnly);  // same board-wide setting, including when the GPU is inactive
     if (gKnobs.delay > 600) gKnobs.delay = 600;
     if (gKnobs.map > 2) gKnobs.map = 0;
     gKnobs.loadFirst = gKnobs.loadFirst == 1;
-    say("bring-up: delay %u s, stop before step %u%s, AOSS load_state %s, votes %s, trace %s, carveouts %s, segments %s",
+    say("bring-up: delay %u s, stop before step %u%s, AOSS load_state %s, votes %s, trace %s, carveouts %s, segments %s, doorbell irq %s",
         gKnobs.delay, gKnobs.stop, gKnobs.stop ? "" : " (none)", gKnobs.qmp ? "on" : "off", gKnobs.rpmh ? "on" : "off",
-        gKnobs.trace ? "on" : "off", carveoutCacheName(), gKnobs.loadFirst ? "before init_image (load-first)" : "after mem_setup");
+        gKnobs.trace ? "on" : "off", carveoutCacheName(), gKnobs.loadFirst ? "before init_image (load-first)" : "after mem_setup",
+        gKnobs.irq ? "on (shared)" : "off (polled)");
     gScmLock = IOLockAlloc();
     if (!gScmLock) {fail(PIANO_CDSP_MAPPED, -12); return;}
     gBridgeLock = IOLockAlloc();  // the client bridge (PianoCdspGlink.h); its absence only disables the S3 clients
@@ -1148,7 +1219,12 @@ extern "C" void piano_cdsp_start(void) {
     Sm8750ScmInit(&gScm, &gScmOps);
     gScm.budget_us = 30u * 1000u * 1000u;  // a large image's authentication takes longer than the default second
     thread_t thread = nullptr;
-    if (kernel_thread_start(cdspThread, nullptr, &thread) != KERN_SUCCESS) {fail(PIANO_CDSP_MAPPED, -7); return;}
+    __atomic_store_n(&gThreadRunning, true, __ATOMIC_RELEASE);
+    if (kernel_thread_start(cdspThread, nullptr, &thread) != KERN_SUCCESS) {
+        __atomic_store_n(&gThreadRunning, false, __ATOMIC_RELEASE);
+        fail(PIANO_CDSP_MAPPED, -7);
+        return;
+    }
     thread_deallocate(thread);
 }
 
@@ -1156,17 +1232,25 @@ extern "C" void piano_cdsp_start(void) {
 extern "C" void piano_cdsp_status_text(char *out, size_t capacity) {
     char crash[80];
     readCrashReason(crash, sizeof crash);
+    adspipcc::CdspStats irq;
+    piano_adsp_ipcc_cdsp_stats(&irq);
     snprintf(out, capacity,
              "piano-cdsp version=1 enabled=%u stage=%d (%s) error=%d up=%u bringing_up=%u handed_over=%u stops=%u\n"
              "slave=%d ready_ms=%u fatal_reports=%u glink agreed=%u broken=%u rx=%u tx=%u unknown_opens=%u late_opens=%u\n"
              "votes cx=%u mxc=%u nsp=%u co0=%u xo=%u mxc_idx=%u nsp_idx=%u bcm=%#x bcm_addr=%#x rpmh_irq_only=%u\n"
-             "scm x0=%lld x1=%#llx crash=\"%s\" text=\"%s\"\n",
+             "scm x0=%lld x1=%#llx crash=\"%s\" text=\"%s\"\n"
+             "ipcc requested=%u armed=%u entries=%llu taken=%llu cdsp_smp2p=%llu cdsp_glink=%llu watchdogs=%llu poll_wakes=%llu misses=%u\n",
              gKnobs.enabled, (int)gStage, piano_cdsp_stage_name((int)gStage), (int)gError, __atomic_load_n(&gUp, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE), gStops,
              __atomic_load_n(&gSlaveBits, __ATOMIC_ACQUIRE), gReadyMs, gRestarts, gGlink.version_agreed,
              gGlink.broken, gGlink.rx_messages, gGlink.tx_messages, gGlink.unknown_opens, gGlink.late_opens, gCxHeld ? 1u : 0u, gMxcHeld ? 1u : 0u, gNspHeld ? 1u : 0u, gBcmHeld ? 1u : 0u, gXoHeld ? 1u : 0u, gMxcIdx,
              gNspIdx, gCo0Address ? PIANO_CDSP_CO0_ON : 0, gCo0Address, gRpmhIrqOnly,
-             (long long)gScmX0, (unsigned long long)gScmX1, crash, (const char *)gText);
+             (long long)gScmX0, (unsigned long long)gScmX1, crash, (const char *)gText, gKnobs.irq,
+             __atomic_load_n(&gIrqArmed, __ATOMIC_ACQUIRE) ? 1u : 0u, (unsigned long long)irq.entries,
+             (unsigned long long)irq.taken, (unsigned long long)irq.smp2p, (unsigned long long)irq.glink,
+             (unsigned long long)__atomic_load_n(&gIrqWatchdogs, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&gPollWakes, __ATOMIC_RELAXED),
+             __atomic_load_n(&gIrqMisses, __ATOMIC_RELAXED));
 }
 }  // namespace
 
@@ -1251,7 +1335,7 @@ IOService *PianoCdsp::probe(IOService *provider, SInt32 *score)
 int sysctlCdspState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     return pianoobserve::readOnly(req, [](pianoobserve::Text &t) {
-        char line[900];
+        char line[1100];
         piano_cdsp_status_text(line, sizeof line);
         t.add("%s", line);
     });
@@ -1273,6 +1357,15 @@ bool PianoCdsp::start(IOService *provider)
 void PianoCdsp::stop(IOService *provider)
 {
     PMstop();
+    __atomic_store_n(&gServiceStopping, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
+    wake(kEvStop);
+    while (__atomic_load_n(&gThreadRunning, __ATOMIC_ACQUIRE)) {
+        assert_wait((event_t)&gThreadRunning, THREAD_UNINT);
+        if (__atomic_load_n(&gThreadRunning, __ATOMIC_ACQUIRE)) thread_block(THREAD_CONTINUE_NULL);
+        else clear_wait(current_thread(), THREAD_AWAKENED);
+    }
+    __atomic_store_n(&gService, static_cast<PianoCdsp *>(nullptr), __ATOMIC_RELEASE);
     IOService::stop(provider);
 }
 

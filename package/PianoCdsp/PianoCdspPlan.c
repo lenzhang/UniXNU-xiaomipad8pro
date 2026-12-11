@@ -36,7 +36,7 @@ const char *piano_cdsp_stage_name(int stage)
 PianoCdspKnobs piano_cdsp_knobs_default(void)
 {
     const uint32_t enabled = 0; /* piano-cdsp defaults off */
-    return (PianoCdspKnobs){enabled, 15, 0, 1, 1, 1, 0, 0};
+    return (PianoCdspKnobs){enabled, 15, 0, 1, 1, 1, 0, 0, 1};
 }
 
 int piano_cdsp_requested(const PianoCdspKnobs *k)

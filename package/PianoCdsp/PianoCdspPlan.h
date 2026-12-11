@@ -95,6 +95,7 @@ typedef struct {
     uint32_t trace;     /* announce every RSC/IPCC write (piano-cdsp-trace, default on) */
     uint32_t map;       /* carve-out mapping 0 write-combined, 1 Device-nGnRE, 2 Device-nGnRnE (piano-cdsp-map) */
     uint32_t loadFirst; /* an image's segments before init_image and mem_setup (piano-cdsp-load-first) */
+    uint32_t irq;       /* piano-cdsp-irq: use PianoPower's IPCC receive interrupt (default on) */
 } PianoCdspKnobs;
 
 PianoCdspKnobs piano_cdsp_knobs_default(void);

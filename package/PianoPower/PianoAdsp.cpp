@@ -78,7 +78,7 @@ void piano_a830_llcc_island4_run(bool ownsStart);
 
 namespace {
 // IPCC (the inter-processor doorbells; UniXNU-sheng QcomScm.h): a doorbell id is client << 16 | signal.
-constexpr uint32_t kIpccSend = 0x0c, kIpccRecvId = 0x10, kIpccRecvEnable = 0x14, kIpccRecvClear = 0x1c, kIpccNone = 0xffffffffu;
+constexpr uint32_t kIpccSend = 0x0c, kIpccRecvId = 0x10, kIpccRecvClear = 0x1c;
 constexpr uint32_t kClientAop = 0, kClientLpass = 3, kSignalGlinkQmp = 0, kSignalSmp2p = 2;
 constexpr uint32_t ipccId(uint32_t client, uint32_t signal) { return client << 16 | (signal & 0xffff); }
 
@@ -92,7 +92,7 @@ constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvSend = 16;
 // The IPCC receive doorbell's pure facts (AdspIpcc.h) and this file's constants say the same thing (the host tests run the
 // header's handler against a fake register; this file keeps the register side and every console line).
 static_assert(adspipcc::kSpi == pianoirq::kSpiIpcc && adspipcc::kEvSmp2p == kEvSmp2p && adspipcc::kEvGlink == kEvGlink &&
-              adspipcc::kEvAop == kEvAop && adspipcc::kNone == kIpccNone && adspipcc::kMissLimit == 3);
+              adspipcc::kEvAop == kEvAop && adspipcc::kMissLimit == 3);
 static_assert(adspipcc::id(kClientLpass, kSignalGlinkQmp) == ipccId(kClientLpass, kSignalGlinkQmp) &&
               adspipcc::id(kClientLpass, kSignalSmp2p) == ipccId(kClientLpass, kSignalSmp2p) &&
               adspipcc::id(kClientAop, kSignalGlinkQmp) == ipccId(kClientAop, kSignalGlinkQmp));
@@ -109,6 +109,7 @@ int gCurrent;   // the step begun last
 // The IPCC receive doorbell's interrupt state (AdspIpcc.h's Core; PianoIrq.h's line and miss guard; the port, the
 // handler, the attach and the fallback live in the block after wake(), where the registers and the wake-up word are).
 adspipcc::Core gIpccIrq;
+bool gIpccReady;  // published after attach and cleared by either guard
 pianoirq::SpiLine gIrqLine;
 pianoirq::MissGuard gIrqMiss = pianoirq::missGuard(adspipcc::kMissLimit);
 
@@ -183,8 +184,8 @@ volatile uint32_t gPending;
 uint32_t gSliceMs = kBringUpSliceMs;
 bool gDoorbellsOn;
 // Observation bookkeeping only: no reader takes the owner lock, wakes it or changes a protocol decision.
-uint32_t gObserveEpoch, gObservePolls, gObserveReads, gObserveRecv, gObserveLastRecv = kIpccNone;
-uint32_t gObserveClears, gObserveLastClear = kIpccNone, gObserveSends, gObserveLastSend, gObserveEnabled;
+uint32_t gObserveEpoch, gObservePolls, gObserveReads, gObserveRecv, gObserveLastRecv = adspipcc::kNone;
+uint32_t gObserveClears, gObserveLastClear = adspipcc::kNone, gObserveSends, gObserveLastSend, gObserveEnabled;
 uint64_t gObserveRecvMs, gObserveSendMs;
 struct ObserveWrite {
     ObserveWrite() {__atomic_add_fetch(&gObserveEpoch,1u,__ATOMIC_ACQ_REL);}
@@ -311,7 +312,7 @@ uint32_t replyPollSlice(uint64_t now) {
         }
         say("[aud-adsp1:pending-reply-1ms] replies %u total %llu median-ms %u max-ms %u pending %u expired %u overflow %u slice-ms %u bound-ms %u idle-ms %u irq %s entries %llu taken %llu strays %llu missed %u",
             gReplyCount, (unsigned long long)gReplyTotal, median, gReplyMax, pending, gReplyExpired, gReplyOverflow,
-            kReplySliceMs, kReplyFastMs, kSteadySliceMs, gIpccIrq.on ? "on" : "off", (unsigned long long)adspipcc::entries(gIpccIrq),
+            kReplySliceMs, kReplyFastMs, kSteadySliceMs, adspipcc::lineLive(gIpccIrq) ? "on" : "off", (unsigned long long)adspipcc::entries(gIpccIrq),
             (unsigned long long)adspipcc::taken(gIpccIrq), (unsigned long long)gIrqLine.strays, gIrqMiss.total);
         bzero(gReplyHistogram, sizeof gReplyHistogram);
         gReplyCount = gReplyMax = gReplyExpired = gReplyOverflow = 0;
@@ -416,33 +417,41 @@ void wake(uint32_t bits) {
 // line at the distributor (SpiLine's guard), three waits that ran out with doorbells waiting behind them declare it dead
 // (MissGuard): either way the ladder returns (the polled path, the same one piano-adsp-irq=0 keeps).
 struct IpccPort {
-    uint32_t recvId() {return rd(gIpcc, kIpccRecvId);}
+    bool polled;
+    uint32_t recvId() {
+        if (polled) ++gObserveReads;
+        return rd(gIpcc, kIpccRecvId);
+    }
     void clear(uint32_t id) {
         wr(gIpcc, kIpccRecvClear, id);
         ++gObserveRecv; gObserveLastRecv = id; gObserveRecvMs = nowMs();
         ++gObserveClears; gObserveLastClear = id;
     }
-    bool stray() {return gIrqLine.stray();}
-    void wake(uint32_t bits) {
-        __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
-        thread_wakeup((event_t)&gPending);
+    void stray() {
+        if (gIrqLine.stray()) __atomic_store_n(&gIpccReady, false, __ATOMIC_RELEASE);
     }
+    void wake(uint32_t bits) {::wake(bits);}
 };
-IpccPort gIpccPort;
+IpccPort gIpccPort{false};
 void ipccInterrupt(void *) {adspipcc::service(gIpccPort, gIpccIrq);}
 
 void attachIrq() {
     if (!gKnobs.irq) {say("irq: piano-adsp-irq=0: the doorbells stay polled (the slices as they were)"); return;}
     const uint32_t spi = adspipcc::kSpi, id = pianoirq::intid(spi);
+    adspipcc::setLive(gIpccIrq, true);  // the level can fire before armcpu_spi_attach returns
     const IOReturn r = gIrqLine.attach(id, false, ipccInterrupt, nullptr);
-    gIpccIrq.on = r == kIOReturnSuccess;
+    const bool attached = r == kIOReturnSuccess;
+    adspipcc::setLive(gIpccIrq, attached);
+    __atomic_store_n(&gIpccReady, attached, __ATOMIC_RELEASE);
+    if (!gIrqLine.live()) __atomic_store_n(&gIpccReady, false, __ATOMIC_RELEASE);
     const uint32_t rb = gIrqLine.readback;
     say("irq: IPCC SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x); %s",
-        spi, id, gIpccIrq.on ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1, (rb >> 8) & 0xff,
-        gIpccIrq.on ? "doorbells wake the DSP thread (the wait's bound 1 s)" : "polled instead");
+        spi, id, attached ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1, (rb >> 8) & 0xff,
+        attached ? "doorbells wake the DSP thread (the wait's bound 1 s)" : "polled instead");
 }
 void irqOff(const char *why) {
-    gIpccIrq.on = false;
+    __atomic_store_n(&gIpccReady, false, __ATOMIC_RELEASE);
+    adspipcc::setLive(gIpccIrq, false);
     if (gIrqLine.up) gIrqLine.disable();
     say("irq: off (%s): %llu entries, %llu taken, %llu strays, %u missed; polled from now on", why,
         (unsigned long long)adspipcc::entries(gIpccIrq), (unsigned long long)adspipcc::taken(gIpccIrq),
@@ -450,23 +459,19 @@ void irqOff(const char *why) {
 }
 
 // ---- doorbells, polled: acknowledge, record ----
-uint32_t pollHardware() {
+uint32_t pollHardware(bool drainReceive) {
     ++gObservePolls;
     traceConsume();
-    uint32_t bits = 0;
-    if (gDoorbellsOn) {
-        for (unsigned n = 0; n < 32; ++n) {
-            const uint32_t id = rd(gIpcc, kIpccRecvId);
-            ++gObserveReads;
-            if (id == kIpccNone) break;
-            wr(gIpcc, kIpccRecvClear, id);
-            ++gObserveRecv; gObserveLastRecv = id; gObserveRecvMs = nowMs();
-            ++gObserveClears; gObserveLastClear = id;
-            if (id == ipccId(kClientLpass, kSignalGlinkQmp)) traceBell(true, id);
-            bits |= adspipcc::bitsFor(id);
-        }
-        if (bits) gDoorbells = gDoorbells + 1;
-    }
+    if (!gDoorbellsOn || !drainReceive) return 0;
+    IpccPort port{true};
+    adspipcc::Drain result{};
+    const boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+    adspipcc::drain(port, gIpccIrq, false, result);
+    ml_set_interrupts_enabled(interrupts);
+    for (unsigned i = 0; i < result.lpassGlink; ++i) traceBell(true, ipccId(kClientLpass, kSignalGlinkQmp));
+    adspipcc::wakeCdsp(gIpccIrq, result.bits, false);
+    const uint32_t bits = result.bits & adspipcc::kAdspEvents;
+    if (bits) gDoorbells = gDoorbells + 1;
     return bits;
 }
 
@@ -512,11 +517,13 @@ uint32_t waitEvents(uint32_t ms) {
     uint64_t taken = 0;
     for (;;) {
         uint32_t bits = __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
-        const uint32_t polled = pollHardware();
+        // A CDSP subscriber shares the queue. Give the IRQ first claim while
+        // it is live, and keep the ADSP-only drain cadence without a subscriber.
+        const uint32_t polled = pollHardware(timedOut || !piano_adsp_ipcc_cdsp_irq_live() || !gIpccIrq.cdsp.registered());
         if (polled) bits |= polled;
-        if (gIpccIrq.on && !gIrqLine.live()) irqOff("storm: the line was disabled at the distributor");
-        if (gIpccIrq.on) {
-            const bool handled = adspipcc::taken(gIpccIrq) != taken;
+        if (adspipcc::lineLive(gIpccIrq) && !gIrqLine.live()) irqOff("storm: the line was disabled at the distributor");
+        if (adspipcc::lineLive(gIpccIrq)) {
+            const bool handled = adspipcc::adspTaken(gIpccIrq) != taken;
             switch (adspipcc::verdict(armed, timedOut, handled, polled != 0)) {
             case adspipcc::Verdict::miss:
                 if (gIrqMiss.miss()) irqOff("doorbells waited out 3 waits with the line up: it never fires; polled from now on");
@@ -535,10 +542,10 @@ uint32_t waitEvents(uint32_t ms) {
         uint32_t slice = gSliceMs == kSteadySliceMs ? replyPollSlice(nowMs()) : gSliceMs;
         if (gSliceMs == kSteadySliceMs)   // piano-dark-idle bit 3 (above)
             slice = pianodark::adspSliceMs(slice, kSteadySliceMs, __atomic_load_n(&gAdspDark, __ATOMIC_ACQUIRE) != 0, nowMs(), gAdspEventMs);
-        const bool irq = gIpccIrq.on && gIrqLine.live() && gSliceMs == kSteadySliceMs;
+        const bool irq = adspipcc::lineLive(gIpccIrq) && gIrqLine.live() && gSliceMs == kSteadySliceMs;
         slice = adspipcc::sliceMs(slice, irq);
         armed = irq;
-        taken = adspipcc::taken(gIpccIrq);
+        taken = adspipcc::adspTaken(gIpccIrq);
         assert_wait_timeout((event_t)&gPending, THREAD_UNINT, slice < ms ? slice : ms, kMillisecondScale);
         if (__atomic_load_n(&gPending, __ATOMIC_ACQUIRE)) {   // woken before the block: the bits stay for the loop's top
             clear_wait(current_thread(), THREAD_AWAKENED);
@@ -1273,7 +1280,7 @@ void pumpSends() {
 void enableDoorbells() {
     const uint32_t enable[3] = {ipccId(kClientLpass, kSignalSmp2p), ipccId(kClientLpass, kSignalGlinkQmp), ipccId(kClientAop, kSignalGlinkQmp)};
     static const char *const kNames[3] = {"RECV_ENABLE LPASS SMP2P", "RECV_ENABLE LPASS GLINK", "RECV_ENABLE AOP QMP"};
-    for (unsigned i = 0; i < 3; ++i) ipccWrite(kIpccRecvEnable, enable[i], kNames[i]);
+    for (unsigned i = 0; i < 3; ++i) ipccWrite(adspipcc::kRecvEnable, enable[i], kNames[i]);
     gObserveEnabled = 7; // only records the existing three enable strobes, never a mask readback
     gDoorbellsOn = true;
 }
@@ -1510,6 +1517,21 @@ void adspThread(void *, wait_result_t) {
 
 bool gStarted;
 }  // namespace
+
+extern "C" void piano_adsp_ipcc_set_cdsp_handler(adspipcc::CdspHandler handler) {
+    gIpccIrq.cdsp.set(handler);
+    if (!handler) {
+        while (gIpccIrq.cdsp.busy()) IOSleep(1);
+    }
+}
+
+extern "C" bool piano_adsp_ipcc_cdsp_irq_live() {
+    return __atomic_load_n(&gIpccReady, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void piano_adsp_ipcc_cdsp_stats(adspipcc::CdspStats *out) {
+    *out = adspipcc::cdspStats(gIpccIrq);
+}
 
 extern "C" int piano_adsp_survey(PianoAdspSurvey *out) {
     if (!mapAll()) {*out = {}; out->mapped = gError; out->slave = -1; return -1;}

@@ -20,11 +20,13 @@
 #include <PianoIrq.h>
 #include <cstdint>
 #include <cstdio>
+#include <latch>
+#include <thread>
 #include <utility>
 #include <vector>
 
-static int failures = 0;
-#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+static unsigned checks, failures;
+#define CHECK(c) do { ++checks; if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 namespace {
 
@@ -51,9 +53,9 @@ struct FakeReg {
 // strays inside the window trip it (the real line's 2000 in 100 ms; small here), after which live() is false.
 struct FakePort {
     FakeReg *reg;
-    unsigned stormLimit = 3;
     unsigned strays = 0;
     bool tripped = false;
+    pianoirq::StormGuard storm = pianoirq::stormGuard(100, 2);
     unsigned clears = 0, wakes = 0;
     uint32_t wokenBits = 0;
     bool live() const { return !tripped; }
@@ -62,8 +64,7 @@ struct FakePort {
     bool stray()
     {
         ++strays;
-        if (strays >= stormLimit) tripped = true;
-        return tripped;
+        return tripped = storm.stray(reg->now);
     }
     void wake(uint32_t bits) { ++wakes; wokenBits |= bits; }
 };
@@ -108,7 +109,7 @@ struct Sim {
         if (polled) bits |= polled;
         if (core.on && !port.live()) irqOff();   // the storm check
         if (core.on) {
-            const bool handled = adspipcc::taken(core) != taken;
+            const bool handled = adspipcc::adspTaken(core) != taken;
             switch (adspipcc::verdict(armed, timedOut = sleepRanOut, handled, polled != 0)) {
             case adspipcc::Verdict::miss:
                 if (guard.miss()) irqOff();
@@ -122,14 +123,10 @@ struct Sim {
     // The thread's own drain (pollHardware), over the fake register.
     uint32_t polledDrain()
     {
-        uint32_t bits = 0;
-        for (unsigned n = 0; n < 32; ++n) {
-            const uint32_t id = reg.recvId();
-            if (id == adspipcc::kNone) break;
-            reg.clear(id);
-            bits |= adspipcc::bitsFor(id);
-        }
-        return bits;
+        adspipcc::Drain result{};
+        adspipcc::drain(port, core, false, result);
+        adspipcc::wakeCdsp(core, result.bits, false);
+        return result.bits & adspipcc::kAdspEvents;
     }
     // The slice the next sleep arms (the ladder answer passed in, as waitEvents computes it; `steady` is its
     // gSliceMs == kSteadySliceMs gate, so bring-up never switches).
@@ -143,7 +140,7 @@ struct Sim {
     std::pair<uint32_t, uint64_t> sleep(uint32_t slice, uint64_t wakeAtMs)
     {
         armed = core.on && port.live();
-        taken = adspipcc::taken(core);
+        taken = adspipcc::adspTaken(core);
         const uint64_t end = wakeAtMs < slice ? wakeAtMs : slice;
         reg.now += end;
         timedOut = wakeAtMs >= slice;
@@ -157,6 +154,91 @@ constexpr uint32_t kGlink = adspipcc::id(adspipcc::kClientLpass, adspipcc::kSign
 constexpr uint32_t kSmp2p = adspipcc::id(adspipcc::kClientLpass, adspipcc::kSignalSmp2p);
 constexpr uint32_t kAop = adspipcc::id(adspipcc::kClientAop, adspipcc::kSignalGlinkQmp);
 constexpr uint32_t kForeign = adspipcc::id(1, 0);   // another client's doorbell (e.g. the modem's)
+constexpr uint32_t kCdspGlink = 6u << 16;
+constexpr uint32_t kCdspSmp2p = (6u << 16) | 2u;
+
+unsigned cdspIrqWakes, cdspPollWakes;
+uint32_t cdspBits;
+void cdspWake(uint32_t bits, bool fromIrq)
+{
+    cdspBits = bits;
+    if (fromIrq) ++cdspIrqWakes;
+    else ++cdspPollWakes;
+}
+
+std::latch callbackEntered(1), allowCallbackExit(1);
+void blockingCallback(uint32_t, bool)
+{
+    callbackEntered.count_down();
+    allowCallbackExit.wait();
+}
+
+void sharedCdsp()
+{
+    Sim s;
+    s.attach();
+    s.core.cdsp.set(cdspWake);
+    s.land(0, kGlink);
+    s.land(0, kSmp2p);
+    s.land(0, kAop);
+    s.land(0, kCdspGlink);
+    s.land(0, kCdspSmp2p);
+    s.land(0, kCdspGlink);
+    s.land(0, kCdspGlink | 1u);
+    s.land(0, kForeign);
+    s.interrupt();
+    CHECK(s.port.clears == 8 && s.reg.pending.empty());
+    CHECK(s.port.wakes == 1 && s.pendingBits == adspipcc::kAdspEvents);
+    CHECK(cdspIrqWakes == 1 && cdspPollWakes == 0 && cdspBits == (adspipcc::kEvSmp2p | adspipcc::kEvGlink));
+    auto stats = adspipcc::cdspStats(s.core);
+    CHECK(stats.smp2p == 1 && stats.glink == 2 && stats.entries == 1 && stats.taken == 1);
+
+    s.pendingBits = 0;
+    s.land(0, kCdspSmp2p);
+    s.interrupt();
+    CHECK(s.pendingBits == 0 && cdspIrqWakes == 2 && cdspBits == adspipcc::kEvSmp2p);
+    CHECK(adspipcc::adspTaken(s.core) == 1);
+
+    s.land(0, kCdspGlink);
+    s.core.draining = true;
+    s.interrupt();
+    CHECK(s.reg.pending.size() == 1 && s.port.strays == 0 && cdspIrqWakes == 2);
+    s.core.draining = false;
+    CHECK(s.polledDrain() == 0 && s.reg.pending.empty());
+    CHECK(cdspPollWakes == 1 && cdspBits == adspipcc::kEvGlink);
+    stats = adspipcc::cdspStats(s.core);
+    CHECK(stats.smp2p == 2 && stats.glink == 2 && stats.entries == 3 && stats.taken == 2);
+
+    s.core.cdsp.set(nullptr);
+    CHECK(!s.core.cdsp.busy());
+    s.land(0, kCdspSmp2p);
+    s.land(0, kCdspGlink);
+    s.land(0, kAop);
+    s.interrupt();
+    CHECK(s.reg.pending.empty() && s.pendingBits == adspipcc::kEvAop);
+    CHECK(cdspIrqWakes == 2 && cdspPollWakes == 1);
+    stats = adspipcc::cdspStats(s.core);
+    CHECK(stats.smp2p == 3 && stats.glink == 3);
+    s.core.cdsp.set(cdspWake);
+    s.land(0, kCdspGlink);
+    s.interrupt();
+    CHECK(cdspIrqWakes == 3 && cdspBits == adspipcc::kEvGlink);
+}
+
+void unregisterDuringDelivery()
+{
+    adspipcc::CdspHook hook{};
+    hook.set(blockingCallback);
+    std::thread irq([&] { hook.deliver(adspipcc::kEvGlink, true); });
+    callbackEntered.wait();
+    hook.set(nullptr);
+    CHECK(hook.busy());
+    hook.deliver(adspipcc::kEvGlink, true);
+    CHECK(hook.busy());  // only the original reader still holds the old handler
+    allowCallbackExit.count_down();
+    irq.join();
+    CHECK(!hook.busy());
+}
 
 }  // namespace
 
@@ -166,6 +248,9 @@ int main()
     CHECK(adspipcc::bitsFor(kGlink) == adspipcc::kEvGlink);
     CHECK(adspipcc::bitsFor(kSmp2p) == adspipcc::kEvSmp2p);
     CHECK(adspipcc::bitsFor(kAop) == adspipcc::kEvAop);
+    CHECK(adspipcc::bitsFor(kCdspGlink) == adspipcc::kCdspGlink);
+    CHECK(adspipcc::bitsFor(kCdspSmp2p) == adspipcc::kCdspSmp2p);
+    CHECK(adspipcc::bitsFor(kCdspGlink | 1u) == 0);
     CHECK(adspipcc::bitsFor(kForeign) == 0 && adspipcc::bitsFor(adspipcc::kNone) == 0);
     CHECK(adspipcc::kSpi == pianoirq::kSpiIpcc && pianoirq::intid(adspipcc::kSpi) == 261);
     CHECK(adspipcc::kMissLimit == 3);
@@ -284,7 +369,8 @@ int main()
         CHECK(adspipcc::sliceMs(2, true) == adspipcc::kFallbackMs && adspipcc::sliceMs(2, false) == 2);
     }
 
-    if (failures) std::printf("adsp_irq_host (PianoAdsp IPCC SPI 229): %d check(s) FAILED\n", failures);
-    else std::printf("adsp_irq_host (PianoAdsp IPCC SPI 229): all checks passed\n");
+    sharedCdsp();
+    unregisterDuringDelivery();
+    std::printf("Shared IPCC host tests (SPI 229): %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

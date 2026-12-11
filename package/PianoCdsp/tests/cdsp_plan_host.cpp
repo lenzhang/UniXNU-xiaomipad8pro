@@ -7,6 +7,7 @@
 // PianoCdspPlan.c plus the shared protocol
 // code it drives in the kernel (QcomRpmh.c, QcomGlink.c, QcomSmp2p.c from package/PianoPower).
 #include "../PianoCdspPlan.h"
+#include "../PianoCdspIrq.h"
 #include "QcomRpmh.h"
 #include "QcomSmp2p.h"
 #include "Sm8750Scm.h"
@@ -30,6 +31,7 @@ static void gate(void)
     CHECK_EQ(k.qmp, 1);
     CHECK_EQ(k.rpmh, 1);
     CHECK_EQ(k.trace, 1);
+    CHECK_EQ(k.irq, 1);
     CHECK(!piano_cdsp_requested(&k));
     CHECK(!piano_cdsp_requested(nullptr));
     k.enabled = 2; CHECK(!piano_cdsp_requested(&k));   // 2 is not the gate; nothing may map
@@ -71,6 +73,47 @@ static void gate(void)
     CHECK(!strcmp(piano_cdsp_stage_name(-PIANO_CDSP_RAILS), piano_cdsp_stage_name(PIANO_CDSP_RAILS)));
     CHECK(!strcmp(piano_cdsp_stage_name(PIANO_CDSP_STOPPED), "stopped"));
     CHECK(!strcmp(piano_cdsp_stage_name(9999), "?"));
+}
+
+static void doorbells()
+{
+    using namespace cdspirq;
+    constexpr uint32_t glink = adspipcc::kEvGlink, smp2p = adspipcc::kEvSmp2p, send = 8;
+    auto guard = pianoirq::missGuard(adspipcc::kMissLimit);
+    CHECK(!shouldArm(false, true, true, guard));
+    CHECK(!shouldArm(true, false, true, guard));  // kill switch
+    CHECK(!shouldArm(true, true, false, guard));  // absent owner, refused attach or storm
+    CHECK(shouldArm(true, true, true, guard));    // includes a late ADSP attach
+    CHECK_EQ(sliceMs(1000, false), 1000);
+    CHECK_EQ(sliceMs(1000, true), 20);
+    CHECK_EQ(sliceMs(3, true), 3);
+    CHECK_EQ(events(0, false, false, true), 0);
+    CHECK_EQ(events(0, true, false, true), kPoll);
+    CHECK_EQ(events(send, true, false, false), send | kPoll);
+    CHECK_EQ(events(smp2p, true, true, false), smp2p);
+    CHECK_EQ(events(glink | send, true, true, false), glink | send);
+    CHECK_EQ(events(0, true, true, true), kPoll | kWatchdog);
+
+    const uint32_t expired = events(0, true, true, true);
+    for (unsigned i = 0; i < 4; ++i) CHECK(!fellBack(guard, expired, false, false));
+    CHECK_EQ(guard.total, 0);  // quiet watchdogs do not trip the guard
+    CHECK(!fellBack(guard, expired, false, true));
+    CHECK(!fellBack(guard, kPolledBell, false, false));
+    CHECK_EQ(guard.run, 1);  // recovering the already serviced ID counts nothing
+    CHECK(!fellBack(guard, kPolledBell, false, true));
+    CHECK_EQ(guard.run, 2);
+    CHECK(!fellBack(guard, send, false, true));
+    CHECK_EQ(guard.run, 2);  // local send activity is not delivery
+    CHECK(!fellBack(guard, expired, true, true));  // IRQ raced a watchdog
+    CHECK_EQ(guard.run, 0);
+    CHECK(!fellBack(guard, expired, false, true));
+    CHECK(!fellBack(guard, expired, false, false));
+    CHECK(!fellBack(guard, kPolledBell, false, true));
+    CHECK(fellBack(guard, expired, false, true));
+    CHECK_EQ(guard.total, 5);
+    CHECK(!shouldArm(true, true, true, guard));
+    CHECK_EQ(events(0, true, false, true), kPoll);
+    CHECK(!fellBack(guard, kPoll, false, true));   // ordinary polls no longer judge the line
 }
 
 static void images_and_scm_words(void)
@@ -441,6 +484,7 @@ static void smp2p_handshake(void)
 int main()
 {
     gate();
+    doorbells();
     images_and_scm_words();
     global_sync();
     votes();
