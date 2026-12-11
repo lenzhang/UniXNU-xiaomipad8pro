@@ -663,6 +663,35 @@ void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
             "capacity split did not preserve the blit and retire every chunk");
     puts("300 dispatches and an ordered inline blit retired 19 bounded submits in 19 waits");
 
+    auto retained = [queue commandBuffer];
+    auto retiredEvent = [device newSharedEvent];
+    auto resumeEvent = [device newSharedEvent];
+    auto releases = std::make_shared<std::atomic<unsigned>>(0);
+    @autoreleasepool {
+        void* pages = mmap(nullptr, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        require(pages != MAP_FAILED, "allocate a buffer for the compute lifetime check");
+        auto imported = [device newBufferWithBytesNoCopy:pages length:16384 options:shared
+                                             deallocator:^(void* address, NSUInteger length) {
+            ++*releases;
+            munmap(address, length);
+        }];
+        require(imported != nil, "import a buffer for the compute lifetime check");
+        auto encoder = [retained computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:imported offset:0 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        [encoder endEncoding];
+    }
+    [retained encodeSignalEvent:retiredEvent value:1];
+    [retained encodeWaitForEvent:resumeEvent value:1];
+    [retained commit];
+    const bool retiredBeforeResume = [retiredEvent waitUntilSignaledValue:1 timeoutMS:5000];
+    const bool keptBuffer = releases->load() == 0;
+    resumeEvent.signaledValue = 1;
+    [retained waitUntilCompleted];
+    require(retiredBeforeResume && keptBuffer && retained.status == MTLCommandBufferStatusCompleted &&
+            releases->load() == 1, "compute retirement released a buffer before its command buffer completed");
+
     id<MTLEvent> event = [device newEvent];
     auto wait = [queue commandBuffer];
     [wait encodeWaitForEvent:event value:4];

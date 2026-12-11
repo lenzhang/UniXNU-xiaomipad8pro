@@ -313,6 +313,9 @@ public:
     // between Vulkan and the direct path. Does not submit or change a fence.
     void validate(const Batch::Dispatch& dispatch);
     Fence submit(const Batch& batch);
+    // Blit positions remain relative to the original batch.
+    Fence submit(std::span<const Batch::Dispatch> dispatches, std::span<const Batch::Blit> blits,
+                 size_t first_dispatch);
     bool wait(const Fence& fence);
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout);
     bool has_unretired_work() const;

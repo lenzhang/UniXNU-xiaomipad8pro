@@ -239,9 +239,9 @@ static size_t directMaxDispatches()
         auto& engine = *gDirectDeviceState->backend->compute;
         const size_t maxDispatches = directMaxDispatches();
         try {
-            auto& work = batch->dispatches;
-            auto nextBlit = batch->blits.begin();
-            size_t first = 0;
+            const auto work = std::span(batch->dispatches);
+            const auto blits = std::span(batch->blits);
+            size_t first = 0, firstBlit = 0;
             do {
                 size_t end = first + std::min(work.size() - first, maxDispatches);
                 for (size_t i = first + 1; i < end; ++i) {
@@ -250,23 +250,23 @@ static size_t directMaxDispatches()
                         break;
                     }
                 }
-                native::Engine::Batch chunk;
-                chunk.dispatches.assign(std::make_move_iterator(work.begin() + first),
-                                        std::make_move_iterator(work.begin() + end));
                 // A blit on the split belongs before the next dispatch. The
                 // last chunk also owns trailing blits and blit-only batches.
-                while (nextBlit != batch->blits.end() &&
-                       (nextBlit->before_dispatch < end || end == work.size())) {
-                    auto& blit = chunk.blits.emplace_back(std::move(*nextBlit++));
-                    blit.before_dispatch -= first;
-                }
-                const auto fence = engine.submit(chunk);
+                size_t endBlit = firstBlit;
+                while (endBlit < blits.size() &&
+                       (blits[endBlit].before_dispatch < end || end == work.size()))
+                    ++endBlit;
+                // Keep the encoded resource references for the lifetime of
+                // the command buffer, including tasks after this flush.
+                const auto fence = engine.submit(work.subspan(first, end - first),
+                    blits.subspan(firstBlit, endBlit - firstBlit), first);
                 ++gDirectDeviceState->computeSubmits;
                 if (!engine.wait(fence))
                     throw std::runtime_error("Direct compute fence timed out");
-                gDirectDeviceState->nativeDispatches += chunk.dispatches.size();
-                gDirectDeviceState->nativeBlits += chunk.blits.size();
+                gDirectDeviceState->nativeDispatches += end - first;
+                gDirectDeviceState->nativeBlits += endBlit - firstBlit;
                 first = end;
+                firstBlit = endBlit;
             } while (first < work.size());
         } catch (...) {
             gDirectDeviceState->lost = engine.has_unretired_work();
