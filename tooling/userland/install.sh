@@ -445,6 +445,16 @@ mark_pending() {
 }
 
 restore_original() {
+  case "$dest" in
+    /private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/nam-gl-compiler)
+      # The Direct Metal bundle has its own seal. Keep the previous helper's
+      # backup outside the signed bundle so the predecessor archive can restore it.
+      if cut -f9 "$STATE/receipt.tsv.new" | grep -qxF "${dest%/*}/libpiano_a830_direct.dylib"; then
+        rm -f "$dst" || return 1
+        say "$dest: retired from the Direct Metal bundle"
+        return 0
+      fi ;;
+  esac
   case "$dest" in /Library/LaunchAgents/com.unixnu.piano-*.plist)
     if { [ "${dest##*/}" = com.unixnu.piano-monitor.plist ] && [ -f "$R$FIRST_LOGIN" ]; } ||
        [ -f "$R$LOGIN_JOB_DIR/${dest##*/}" ]; then

@@ -141,7 +141,7 @@ def main():
 
     carried = []
     for unit, kind, on, mode, owner, group, checksum, staged, target, label in rows:
-        if unit == GPU_UNIT:
+        if target.startswith((base + '/', f'{stage.GPU_ADDONS}/{BUNDLE}/')):
             continue
         data = before[staged]
         if target == dest:
