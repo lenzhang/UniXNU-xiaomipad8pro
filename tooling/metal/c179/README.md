@@ -28,6 +28,26 @@ The c17.9 release pairs this executable with Turnip 0019 SHA-256 `121f738113a056
 
 ## Direct Adreno 830 bundle
 
+For Step 3.6.20, prepare c179 and build the arm64e Direct library as described
+below. Use the installed ICB and MPS lineage to build both signed bundles in
+one invocation.
+
+```sh
+tooling/metal/nam-ssbo-range/build-installed-lineage.sh --piano-direct \
+  "$build_dir" "$PWD/out/metal-unified" \
+  "$PWD/out/direct-a830/stage-arm64e/libpiano_a830_direct.dylib" \
+  "${TURNIP_BUILD_DIR:-$PWD/out/turnip-a830}/libvulkan_freedreno.dylib"
+```
+
+The output directory contains `hybrid/NativeAdrenoMetal.bundle`,
+`pure-direct/NativeAdrenoMetal.bundle` and the Hybrid bridge archive.
+The Hybrid bundle includes the installed frontend's `nam-gl-compiler` helper.
+`direct/test-bundle-host.sh` runs `real-mtldevice` in both bundles and exercises
+linked AIR in Pure. Run its `icb-shareable` case against the installed Hybrid
+bundle to exercise the bit-20 no-copy import and ICB dispatch.
+
+### Archival c179 Direct rebuild
+
 Prepare c179 as above, build the arm64e direct library with
 `tooling/metal/direct-a830/build.sh`, and build the Turnip ICD with
 `tooling/metal/build-turnip-a830.sh --icd-only`. The ICD includes patch 0032.
