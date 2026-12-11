@@ -48,9 +48,9 @@ def compile_fixture(runner, validator, source, entry, local, shared, addressing)
 
 def bench(runner, fixtures):
     stdout = run([runner, "--mock", "--silicon-verify", "--bench", "--iterations", "96", fixtures])
-    for entry in ("vector_add", "matmul_tiled", "gaussian_blur", "parallel_reduce"):
+    for entry in ("vector_add", "matmul_tiled", "gaussian_blur", "parallel_reduce", "vector_triad"):
         assert f"verify kernel={entry} physical=64" in stdout
-    assert stdout.count("result=mock-pm4-and-fence") == 4
+    assert stdout.count("result=mock-pm4-and-fence") == 5
     for depth in (1, 2, 4):
         assert (f"backend=direct-mock kernel=vector_add depth={depth} peak={depth} "
                 "dispatches=96 busy=0 dispatch_per_sec=") in stdout

@@ -105,7 +105,7 @@ void verify_air(Engine& engine, const fs::path& fixtures)
 {
     const bool hardware = engine.backend() == Backend::iokit;
     const std::array workloads{add_workload(), matrix_workload(hardware), blur_workload(),
-                              reduction_workload()};
+                              reduction_workload(), triad_workload()};
     std::array<DispatchSet, workloads.size()> sets;
     std::array<Fence, workloads.size()> fences;
     for (size_t i = 0; i < workloads.size(); ++i) {
