@@ -390,7 +390,7 @@ struct Peer {
 
 inline void bufferReplyTests()
 {
-  auto check = [](Stage stage, uint32_t type, unsigned words, uint32_t payload, int expected) {
+  auto check = [](enc::Stage stage, uint32_t type, unsigned words, uint32_t payload, int expected) {
     Peer peer;
     session::Layout layout;
     const bool raw = type == BufRaw;
