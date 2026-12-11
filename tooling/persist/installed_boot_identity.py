@@ -41,6 +41,9 @@ DRIVER_ARGS = {
 # Retired tokens a needed-arguments line may still name: nothing proves them and nothing is held against them.
 RETIRED_ARGS = ("piano-gpu-mem-cap-mib", "piano-gpu-user-vm", "piano-gpu-tier", "piano-video-4k", "vm_compression_limit")
 MIB = 1 << 20
+# Installed Step 3.6.12 floors: measured pre-carve-out memory less DarwinBoot 0009's low DMA arena.
+FASTRPC_DMA_BYTES = 25 * MIB
+MEM_MIN = {"16g": 16_224_788_480 - FASTRPC_DMA_BYTES, "24g": 24_743_415_808 - FASTRPC_DMA_BYTES}
 PLAN_LEVELS = {0: "L0", 1: "L1", 2: "L2"}
 
 
@@ -426,13 +429,23 @@ def live_identity(profile, needed, console, source, reported):
 
 
 if __name__ == "__main__":
-    # The tablet gate of the held list, on the host over a capture brought back: the /chosen plist (or a BOOT_PROBE capture)
-    # and hw.memsize of the same boot. Exit 0 on RESULT PASS.
-    parser = argparse.ArgumentParser(description="The held list of a boot's /chosen, named, and the sums it must close.")
-    parser.add_argument("capture", type=Path, help="ioreg -a -l -p IODeviceTree -r -n chosen -d 1, or a BOOT_PROBE capture")
+    parser = argparse.ArgumentParser(description="Check installed memory from a hw.memsize reading or a /chosen capture.")
+    parser.add_argument("capture", nargs="?", type=Path,
+                        help="ioreg -a -l -p IODeviceTree -r -n chosen -d 1, or a BOOT_PROBE capture")
     parser.add_argument("--memsize", type=lambda value: int(value, 0), help="sysctl -n hw.memsize of the same boot")
+    parser.add_argument("--verify-memsize", choices=MEM_MIN, metavar="SKU",
+                        help="compare --memsize to the installed floor for 16g or 24g without a capture")
     parser.add_argument("--no-names", action="store_true", help="list the runs without the table's names")
     arguments = parser.parse_args()
+    if arguments.verify_memsize:
+        if arguments.memsize is None:
+            parser.error("--verify-memsize requires --memsize")
+        floor = MEM_MIN[arguments.verify_memsize]
+        ok = arguments.memsize >= floor
+        print(f"hw.memsize {arguments.memsize} B; {arguments.verify_memsize} minimum {floor} B: {'PASS' if ok else 'FAIL'}")
+        sys.exit(0 if ok else 1)
+    if arguments.capture is None:
+        parser.error("provide a /chosen capture or --verify-memsize SKU --memsize BYTES")
     chosen = capture_chosen(arguments.capture.read_text())
     if chosen is None:
         sys.exit(f"{arguments.capture}: not a /chosen plist")

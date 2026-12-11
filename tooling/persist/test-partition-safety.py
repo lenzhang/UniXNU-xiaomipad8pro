@@ -611,6 +611,15 @@ class CompanionPairWriteSafety(unittest.TestCase):
 
 
 class InstalledIdentity(unittest.TestCase):
+    def test_installed_memory_floors_allow_the_fastrpc_carve_out(self):
+        for sku, floor in [('16g', 16_198_574_080), ('24g', 24_717_201_408)]:
+            for memsize, rc in [(floor - 16 * 1024, 1), (floor, 0), (floor + 25 * 1024**2, 0)]:
+                with self.subTest(sku=sku, memsize=memsize):
+                    result = subprocess.run([sys.executable, identity.__file__, '--verify-memsize', sku,
+                                             '--memsize', str(memsize)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+                    self.assertIn(f'minimum {floor} B', result.stdout)
+
     def test_conflicting_arguments_across_adt_tail_are_refused(self):
         profile = identity.argument_profile('data-persist=0 piano-boot-args=ram',
                                             {'property': 'piano-boot-args-ram', 'tail': 'data-persist=2 extra=1'})

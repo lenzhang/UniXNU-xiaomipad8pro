@@ -281,6 +281,7 @@ print(layout.data_store_lba)
 PY
 ) | piano-boot-guard: healthy after 180 s"
     log '  sw_vers 27.3 26C5035r, hw.model Mac17,11; /Volumes/Shared mounts; the attended touch corner test; charging on PD'
+    log '  Check captured hw.memsize: python3 tooling/persist/installed_boot_identity.py --verify-memsize 24g --memsize BYTES (16g for the 16 GB unit)'
     ;;
 rollback-boot-a)
     confirm 'rollback boot-a: the verified backup back onto boot_a (the pair rule refuses it while the ESP needs the newer FD - rollback the ESP first then)'
