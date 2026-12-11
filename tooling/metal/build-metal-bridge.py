@@ -24,6 +24,9 @@ TARGET = 'arm64e-apple-darwin'
 PIANO_PURGEABLE = Path(__file__).resolve().parent / 'turnip-a830/frontend/runtime/0001-piano-native-bo-purgeability.patch'
 
 
+PIANO_DIRECT = Path(__file__).resolve().parent / "c179/direct"
+
+
 def verified_inputs(manifest):
     data = inputs.read_json(manifest)
     if data['schema'] != 1 or data['translator_commit'] not in (LEGACY_TRANSLATOR, RELEASE_TRANSLATOR):
@@ -60,7 +63,7 @@ def tool(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeable=False):
+def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeable=False, piano_direct=False):
     adapter = paths['native_metal']
     source = paths['translator']
     sdk = tool('xcrun', '--sdk', 'macosx', '--show-sdk-path')
@@ -73,13 +76,23 @@ def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeab
     output.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
         work = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='.bridge-', dir=output.parent)))
-        if piano_purgeable:
-            staged = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='.bridge-translator-', dir=output.parent)))
-            shutil.copytree(source, staged, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
-            subprocess.run(['/usr/bin/patch', '-f', '-F', '0', '-V', 'never', '-p1',
-                            '-i', PIANO_PURGEABLE], cwd=staged, check=True)
-            source = staged
-            runtime_id = hashlib.sha256(runtime_id.encode() + PIANO_PURGEABLE.read_bytes()).hexdigest()[:32]
+        def stage_patches(directory, component, patches):
+            nonlocal runtime_id
+            staged = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
+                prefix=f'.bridge-{component}-', dir=output.parent)))
+            shutil.copytree(directory, staged, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
+            for patch in patches:
+                subprocess.run(['/usr/bin/patch', '-f', '-F', '0', '-V', 'never',
+                                '-r', '/dev/null', '-p1', '-i', patch], cwd=staged, check=True)
+                runtime_id = hashlib.sha256(runtime_id.encode() + patch.read_bytes()).hexdigest()[:32]
+            return staged
+
+        translator_patches = [PIANO_PURGEABLE] if piano_purgeable else []
+        if piano_direct:
+            translator_patches.append(PIANO_DIRECT / "runtime.patch")
+            adapter = stage_patches(adapter, 'adapter', [PIANO_DIRECT / "bridge.patch"])
+        if translator_patches:
+            source = stage_patches(source, 'translator', translator_patches)
         fixtures = source / 'crates/metal2vulkan-validation/fixtures/public'
         air_inputs = {
             'NMB_FIXTURE_AIR': fixtures / 'examples/runtime_examples.ll',
@@ -145,17 +158,19 @@ def main():
     parser.add_argument('--check-inputs', action='store_true', help='verify the manifest files without compiling')
     parser.add_argument('--piano-purgeable', action='store_true',
                         help='apply the native A830 allocation-safety patch to a staged c179 translator')
+    parser.add_argument('--piano-direct', action='store_true',
+                        help='enable native GPU segments in the c179 bridge')
     args = parser.parse_args()
     if args.check_inputs == bool(args.output):
         parser.error('specify either --check-inputs or an output archive path')
     try:
         paths, toolchain, runtime_id, translator_commit = verified_inputs(args.manifest.resolve(strict=True))
-        if args.piano_purgeable and (translator_commit != RELEASE_TRANSLATOR or args.check_inputs):
-            parser.error('--piano-purgeable requires a release translator and an output archive')
+        if (args.piano_purgeable or args.piano_direct) and (translator_commit != RELEASE_TRANSLATOR or args.check_inputs):
+            parser.error('bridge overlays require release inputs and an output archive')
         if args.check_inputs:
             print(f'Metal bridge inputs verified. Runtime ID {runtime_id}')
         else:
-            build(paths, toolchain, runtime_id, translator_commit, args.output.resolve(), args.piano_purgeable)
+            build(paths, toolchain, runtime_id, translator_commit, args.output.resolve(), args.piano_purgeable, args.piano_direct)
     except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'Metal bridge: {error}\n')
 

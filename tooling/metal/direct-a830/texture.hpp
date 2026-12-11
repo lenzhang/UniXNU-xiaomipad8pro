@@ -8,12 +8,13 @@
 
 namespace piano::a830::detail {
 
+using ImageDescriptor = std::array<uint32_t, FDL6_TEX_CONST_DWORDS>;
+
 struct ImageLayout {
     fdl_layout layout{};
     PixelFormat format;
+    std::optional<std::array<ImageDescriptor, 2>> borrowed_descriptors;
 };
-
-using ImageDescriptor = std::array<uint32_t, FDL6_TEX_CONST_DWORDS>;
 
 std::shared_ptr<const ImageLayout> image_layout(uint32_t chip, PixelFormat format,
                                                 uint32_t width, uint32_t height, uint32_t row_bytes);

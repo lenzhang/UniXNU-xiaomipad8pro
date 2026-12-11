@@ -6,7 +6,10 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
-[ "$#" = 2 ] || { echo "usage: $0 PREPARED-DIR BRIDGE-ARCHIVE" >&2; exit 2; }
+case $# in
+  2|4) ;;
+  *) echo "usage: $0 PREPARED-DIR BRIDGE-ARCHIVE [DIRECT-DYLIB TURNIP-ICD]" >&2; exit 2 ;;
+esac
 S=$(cd "$1" && pwd)
 BRIDGE=$2
 D=$S/work/piano
@@ -14,6 +17,19 @@ P=$D/tooling/metal/turnip-a830
 U=$S/work/frontend
 O=$S/build
 EXE=$S/NativeAdrenoMetal
+DIRECT=$HERE/direct
+DIRECT_LINK=()
+if [ "$#" = 4 ]; then
+  BUNDLE=$S/NativeAdrenoMetal.bundle
+  EXE=$BUNDLE/Contents/MacOS/NativeAdrenoMetal
+  mkdir -p "$BUNDLE/Contents/MacOS"
+  direct_library=$BUNDLE/Contents/MacOS/libpiano_a830_direct.dylib
+  cp "$3" "$direct_library"
+  cp "$4" "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib"
+  xcrun install_name_tool -id @loader_path/libpiano_a830_direct.dylib "$direct_library"
+  codesign --force --sign - --timestamp=none "$direct_library"
+  DIRECT_LINK=("$direct_library")
+fi
 
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 apply_patch_file() {
@@ -37,6 +53,10 @@ mkdir -p "$O/plugin"
 CXX=(xcrun clang++ -target arm64e-apple-macos14.0 -isysroot "$SDK" -fobjc-arc -O2 -std=c++17 -Wno-deprecated-declarations -c
      -x objective-c++ -I "$U" -I "$P/frontend" "-ffile-prefix-map=$O/plugin=." "-ffile-prefix-map=$P=." "-ffile-prefix-map=$U=.")
 CXX+=(-fno-objc-msgsend-selector-stubs)
+if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
+  CXX+=(-std=c++20 -I "$DIRECT" -I "$REPO/tooling/metal/direct-a830" -I "$REPO/tooling/metal/turnip-a830/frontend"
+        "-ffile-prefix-map=$HERE=.")
+fi
 
 # plugin.o: repo-owned plugin source + plugin/*.patch in order
 PLUGIN_SRC=$P/plugin/NativeAdrenoMetalPlugin.mm
@@ -45,6 +65,9 @@ for p in "$P"/plugin/*.patch; do [ -f "$p" ] && PLUGIN_PATCHES+=("$p"); done
 if [ ${#PLUGIN_PATCHES[@]} -gt 0 ]; then
   cp "$PLUGIN_SRC" "$O/plugin/plugin.mm.new"
   for p in "${PLUGIN_PATCHES[@]}"; do apply_patch_file "$p" "$O/plugin/plugin.mm.new"; done
+  if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
+    apply_patch_file "$DIRECT/plugin.patch" "$O/plugin/plugin.mm.new"
+  fi
   cmp -s "$O/plugin/plugin.mm.new" "$O/plugin/plugin.mm" || cp "$O/plugin/plugin.mm.new" "$O/plugin/plugin.mm"
   rm -f "$O/plugin/plugin.mm.new"
   PLUGIN_SRC=$O/plugin/plugin.mm
@@ -58,6 +81,9 @@ FRONTEND_PATCHES=()
 for p in "$P"/frontend/*.patch; do [ -f "$p" ] && FRONTEND_PATCHES+=("$p"); done
 for p in "${FRONTEND_PATCHES[@]}"; do apply_patch_file "$p" "$O/plugin/frontend.mm.new"; done
 apply_patch_file "$REPO/tooling/metal/turnip-a830/frontend/0025-frontend-device-execution-width.patch" "$O/plugin/frontend.mm.new"
+if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
+  apply_patch_file "$DIRECT/frontend.patch" "$O/plugin/frontend.mm.new"
+fi
 cmp -s "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm" || cp "$O/plugin/frontend.mm.new" "$O/plugin/frontend.mm"
 rm -f "$O/plugin/frontend.mm.new"
 echo "frontend: $U/NativeBridgeMetalFrontend.mm + piano patch + ${#FRONTEND_PATCHES[@]} patch(es)"
@@ -74,7 +100,7 @@ fi
 # The link, over the new archive, to the FINAL output name (linker-signed identifier clean).
 [ ! -e "$EXE" ] || { echo "output already exists: $EXE" >&2; exit 1; }
 if ! xcrun ld -arch arm64e -platform_version macos 14.0 27.2 -syslibroot "$SDK" -F "$D/package/NativeSoftMetal/frameworks" \
-  -bundle -dead_strip -S -o "$EXE" "$O/plugin/plugin.o" "$O/plugin/frontend.o" ${EXTRA_OBJECTS[@]+"${EXTRA_OBJECTS[@]}"} "$BRIDGE" \
+  -bundle -dead_strip -S -o "$EXE" "$O/plugin/plugin.o" "$O/plugin/frontend.o" ${EXTRA_OBJECTS[@]+"${EXTRA_OBJECTS[@]}"} "$BRIDGE" ${DIRECT_LINK[@]+"${DIRECT_LINK[@]}"} \
   -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation -framework IOGPU \
   -lobjc -lc++ -lSystem -liconv > "$O/plugin/link.log" 2>&1; then
   cat "$O/plugin/link.log" >&2
@@ -83,3 +109,10 @@ fi
 grep -v "was built for newer" "$O/plugin/link.log" || true
 echo "$BRIDGE_ID" > "$O/plugin/bridge.src"
 echo "linked $EXE"
+if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
+  cp "$DIRECT/Info.plist" "$BUNDLE/Contents/Info.plist"
+  python3 "$REPO/tooling/metal/check-bundle-paths.py"     "$EXE" "$direct_library" "$BUNDLE/Contents/MacOS/libvulkan_freedreno.dylib"     --checkout "$REPO" --checkout "$S"
+  codesign --force --sign - --timestamp=none "$BUNDLE"
+  codesign --verify --deep --strict "$BUNDLE"
+  echo "linked and signed $BUNDLE"
+fi

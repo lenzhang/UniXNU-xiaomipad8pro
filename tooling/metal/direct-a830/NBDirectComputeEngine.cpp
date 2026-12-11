@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "NBDirectComputeEngine.hpp"
+#include "NativeAdrenoDirectShared.h"
+
+#include <atomic>
 
 #include "compiler.h"
 
@@ -10,6 +13,15 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+
+namespace {
+std::atomic<io_connect_t> direct_connection;
+}
+
+extern "C" io_connect_t piano_direct_connection(void)
+{
+    return direct_connection.load();
+}
 
 namespace piano::a830 {
 namespace {
@@ -27,13 +39,19 @@ std::string boot_arguments()
     return args;
 }
 
-bool opted_in()
+} // namespace
+
+bool NBDirectComputeEngine::compute_requested()
 {
     const char* env = std::getenv(knob);
     return env ? NBDirectComputeEngine::enabled(std::string_view(env), {})
                : NBDirectComputeEngine::enabled(std::nullopt, boot_arguments());
 }
-} // namespace
+bool NBDirectComputeEngine::raytracing_requested()
+{
+    const char* env = std::getenv("PIANO_METAL_DIRECT_RT");
+    return env && std::string_view(env) == "1";
+}
 
 bool NBDirectComputeEngine::enabled(std::optional<std::string_view> environment, std::string_view boot_args)
 {
@@ -50,7 +68,7 @@ bool NBDirectComputeEngine::enabled(std::optional<std::string_view> environment,
 
 std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(Backend backend)
 {
-    if (!opted_in())
+    if (!compute_requested())
         return {};
     return std::unique_ptr<NBDirectComputeEngine>(new NBDirectComputeEngine(std::make_shared<Engine>(backend)));
 }
@@ -58,16 +76,28 @@ std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(
 std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(mach_port_t connection,
                                                                                IovaWindow aperture)
 {
-    if (!opted_in())
+    if (!compute_requested() && !raytracing_requested())
         return {};
-    return std::unique_ptr<NBDirectComputeEngine>(
-        new NBDirectComputeEngine(std::make_shared<Engine>(connection, aperture)));
+    if (!connection)
+        throw std::invalid_argument("an open Turnip connection is required");
+    io_connect_t expected = IO_OBJECT_NULL;
+    if (!direct_connection.compare_exchange_strong(expected, connection))
+        throw std::logic_error("the Turnip connection already has a direct IOVA allocator");
+    try {
+        auto engine = std::unique_ptr<NBDirectComputeEngine>(
+            new NBDirectComputeEngine(std::make_shared<Engine>(connection, aperture)));
+        engine->borrowed_connection_ = connection;
+        return engine;
+    } catch (...) {
+        direct_connection.store(IO_OBJECT_NULL);
+        throw;
+    }
 }
 
 std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(SharedTransport transport,
                                                                                IovaWindow aperture)
 {
-    if (!opted_in())
+    if (!compute_requested())
         return {};
     return std::unique_ptr<NBDirectComputeEngine>(
         new NBDirectComputeEngine(std::make_shared<Engine>(std::move(transport), aperture)));
@@ -75,6 +105,39 @@ std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(
 
 NBDirectComputeEngine::NBDirectComputeEngine(std::shared_ptr<Engine> engine)
     : engine_(std::move(engine)) {}
+
+NBDirectComputeEngine::~NBDirectComputeEngine()
+{
+    engine_.reset();
+    if (borrowed_connection_)
+        direct_connection.store(IO_OBJECT_NULL);
+}
+
+Buffer NBDirectComputeEngine::borrow_buffer(uint64_t address, size_t length, std::shared_ptr<const void> owner)
+{
+    return engine_->borrow_buffer(address, length, std::move(owner));
+}
+
+Texture2D NBDirectComputeEngine::borrow_texture_2d(PixelFormat format, const NativeAdrenoDirectImage& image,
+                                                    std::shared_ptr<const void> owner)
+{
+    return engine_->borrow_texture_2d(format, image, std::move(owner));
+}
+
+void NBDirectComputeEngine::validate(const Engine::Batch::Dispatch& dispatch)
+{
+    engine_->validate(dispatch);
+}
+
+Fence NBDirectComputeEngine::submit(const Engine::Batch& batch)
+{
+    return engine_->submit(batch);
+}
+
+std::unique_ptr<rt::GpuBvhBuilder> NBDirectComputeEngine::new_gpu_bvh_builder(std::span<const std::byte> air)
+{
+    return std::make_unique<rt::GpuBvhBuilder>(*engine_, air);
+}
 
 bool NBDirectComputeEngine::supports_raytracing() const { return engine_->supports_raytracing(); }
 

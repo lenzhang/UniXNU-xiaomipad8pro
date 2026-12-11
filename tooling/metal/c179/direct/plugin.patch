@@ -1,0 +1,19 @@
+--- a/plugin.mm
++++ b/plugin.mm
+@@ -291,6 +291,8 @@
+         class_addMethod(object_getClass(object), @selector(resolveInstanceMethod:), (IMP)resolveStub, "B24@0:8:16");
+ }
+
++extern "C" void native_bridge_metal_direct_service(io_service_t);
++
+ static id deviceForPort(io_service_t port)
+ {
+     static id device;
+@@ -306,6 +308,7 @@
+         }
+         uint64_t registryID = 0;
+         IORegistryEntryGetRegistryEntryID(port, &registryID);
++        native_bridge_metal_direct_service(port);
+         // Turnip's darwin backend opens the accelerator itself, by class (its default is the iOS IOAcceleratorES) with the plugin's type.
+         setenv("TU_DARWIN_SERVICE", "AGXAccelerator", 1);
+         // The runtime's pooled blocks (the board's patches/metal2vulkan/0019): 16 MiB, not the runtime's 64, unless

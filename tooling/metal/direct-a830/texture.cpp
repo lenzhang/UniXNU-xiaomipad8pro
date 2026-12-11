@@ -83,6 +83,8 @@ std::shared_ptr<const ImageLayout> image_layout(uint32_t chip, PixelFormat forma
 
 ImageDescriptor image_descriptor(const ImageLayout& image, uint64_t address, bool storage)
 {
+    if (image.borrowed_descriptors)
+        return (*image.borrowed_descriptors)[storage];
     const auto* layout = &image.layout;
     const fdl_view_args args{.iova = address, .level_count = 1, .layer_count = 1,
                              .swiz = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W},

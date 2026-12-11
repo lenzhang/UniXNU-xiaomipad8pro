@@ -67,6 +67,7 @@ sed -e 's|^#include "tu_shader.h"$|#include "rt/ray_query.h"|' \
 if cmp -s "$traversal.new" "$traversal"; then rm "$traversal.new"; else mv "$traversal.new" "$traversal"; fi
 # Use the in-tree wire ABI, board identity and independent PM4 test decoder.
 sources=(
+  tooling/metal/turnip-a830/frontend/NativeAdrenoDirectShared.h
   package/PianoA830/adreno830/NativeAdrenoABI.h
   package/PianoA830/board/PianoGpuInputs.h
   package/PianoA830/kits/AdrenoPM4/AdrenoPM4.h

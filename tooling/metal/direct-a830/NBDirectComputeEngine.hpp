@@ -3,6 +3,7 @@
 
 #include "piano_a830_direct.hpp"
 #include "rt/bvh.hpp"
+#include "rt/gpu_bvh.hpp"
 
 #include <array>
 #include <optional>
@@ -17,6 +18,8 @@ class NBDirectComputeCommandEncoder;
 // buffer indices through dispatch.
 class NBDirectComputeEngine {
 public:
+    static bool compute_requested();
+    static bool raytracing_requested();
     static bool enabled(std::optional<std::string_view> environment, std::string_view boot_args);
     static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(Backend backend = Backend::iokit);
     static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(mach_port_t connection,
@@ -24,7 +27,14 @@ public:
     static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(SharedTransport transport,
                                                                    IovaWindow aperture);
 
+    ~NBDirectComputeEngine();
     bool supports_raytracing() const;
+    Buffer borrow_buffer(uint64_t address, size_t length, std::shared_ptr<const void> owner);
+    Texture2D borrow_texture_2d(PixelFormat format, const NativeAdrenoDirectImage& image,
+                                std::shared_ptr<const void> owner);
+    void validate(const Engine::Batch::Dispatch& dispatch);
+    Fence submit(const Engine::Batch& batch);
+    std::unique_ptr<rt::GpuBvhBuilder> new_gpu_bvh_builder(std::span<const std::byte> air);
     rt::Scene build_scene(std::span<const rt::Geometry> geometry,
                           std::span<const rt::Instance> instances = {});
     Buffer new_buffer(size_t length);
@@ -44,6 +54,7 @@ public:
 private:
     explicit NBDirectComputeEngine(std::shared_ptr<Engine> engine);
     std::shared_ptr<Engine> engine_;
+    mach_port_t borrowed_connection_ = MACH_PORT_NULL;
 };
 
 class NBDirectComputeCommandEncoder {

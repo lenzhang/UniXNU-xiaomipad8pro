@@ -14,6 +14,8 @@
 
 #include <mach/mach_types.h>
 
+struct NativeAdrenoDirectImage;
+
 namespace piano::a830 {
 
 inline constexpr unsigned queue_depth = 4;
@@ -79,6 +81,7 @@ public:
     // Synchronize GPU-written data with Engine::wait before reading it on the CPU.
     std::span<std::byte> contents() const;
     uint64_t gpu_address() const;
+    size_t size() const;
 
 private:
     explicit Buffer(std::shared_ptr<detail::Slice> slice);
@@ -181,6 +184,9 @@ public:
     unsigned thread_execution_width() const;
     size_t binary_bytes() const;
     size_t shared_memory_bytes() const;
+    uint32_t buffer_mask() const;
+    bool uses_texture(unsigned index) const;
+    bool uses_sampler(unsigned index) const;
     bool uses_physical_addresses() const;
     bool uses_ray_intersection() const;
 
@@ -229,6 +235,12 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     Buffer allocate(size_t bytes);
+    // Keep the owning Turnip resource alive through the native fence. These
+    // bindings carry only the existing GPU address, never an extra BO mapping.
+    Buffer borrow_buffer(uint64_t address, size_t bytes, std::shared_ptr<const void> owner,
+                         bool read_only = false);
+    Texture2D borrow_texture_2d(PixelFormat format, const NativeAdrenoDirectImage& image,
+                                std::shared_ptr<const void> owner);
     Heap allocate_heap(size_t bytes);
     // The caller supplies complete 4 KiB-aligned pages and keeps the mapping
     // alive until the buffer and all dispatches referencing it are released.
@@ -256,6 +268,9 @@ public:
     // `accepted`, when supplied, tracks the submitted prefix of a region dispatch.
     Fence dispatch_threads(const Pipeline& pipeline, std::span<const Binding> bindings, Size grid,
                            DispatchResources resources = {}, Fence* accepted = nullptr);
+    // Validate a dispatch and compile any regional variants before choosing
+    // between Vulkan and the direct path. Does not submit or change a fence.
+    void validate(const Batch::Dispatch& dispatch);
     Fence submit(const Batch& batch);
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
 
