@@ -684,7 +684,8 @@ struct PerfDomain {
   // the full table (Perf.h fullopp): the scene's step and cap, the sweep pin, the firmware's level (LEVEL_GET) and the times it
   // differed from ours, the WALT-like demand of the last decision (kHz-equivalent)
   int32_t sceneStep;
-  uint32_t sceneKhz, sweepKhz, fwKhz, fwChecks, fwMismatch, fwUnder, fwOver, demandKhz;
+  uint32_t sceneKhz, sweepKhz, fwKhz, demandKhz;
+  ScmiReadback::Counts fw;
   uint64_t sinceNs, burstMs;
   // the launch clamp's telemetry (Perf.h PinStats): ms clamped under the thermal limit, launch windows the silicon gate refused
   uint64_t pinLimitedMs;
@@ -890,8 +891,8 @@ int sysctlPerfState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     if (fullFields)   // the full table's fields after the older ones (their parsers keep working)
       at = catf(buf, size, at, " scene_step=%d scene_mhz=%u sweep_mhz=%u fw_mhz=%u fw_checks=%u fw_mismatch=%u demand_mhz=%u"
                 " pin_limited_ms=%llu pin_cancels=%u fw_under=%u fw_over=%u",
-                pd.sceneStep, pd.sceneKhz / 1000, pd.sweepKhz / 1000, pd.fwKhz / 1000, pd.fwChecks, pd.fwMismatch, pd.demandKhz / 1000,
-                (unsigned long long)pd.pinLimitedMs, pd.pinCancels, pd.fwUnder, pd.fwOver);
+                pd.sceneStep, pd.sceneKhz / 1000, pd.sweepKhz / 1000, pd.fwKhz / 1000, pd.fw.checks, pd.fw.mismatches, pd.demandKhz / 1000,
+                (unsigned long long)pd.pinLimitedMs, pd.pinCancels, pd.fw.under, pd.fw.over);
   }
   if (fullFields) {
     at = catf(buf, size, at, " | fo fullopp=%u walt=%u soc=%d soc_level=%u measures=%u clk_ms=%llu clk=",
@@ -2647,7 +2648,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
       !perf::batteryHoldsBoosts(battHeat);
   const perf::BoostKind bk = boostsAllowed ? perf::boostAt(nowNs(), launchNs, gArgs.launchMs, inputNs, gArgs.inputMs) : perf::BoostKind::none;
   androidActive_ = selection.enabled;
-  gPerfMax.permit(PerfMaxLease::guarded, envOn && guardOn && skin_.valid && battValid && !critical &&
+  gPerfMax.permit(PerfMaxLease::guarded, envOn && guardOn && skin_.valid && battValid && !critical && !cpuDark() &&
       thermal[0].valid && thermal[1].valid && !thermal[0].cut && !thermal[1].cut &&
       domainOk_[0] && domainOk_[1] && domain_[0].canSet && domain_[1].canSet && !in.boost);
   const bool perfMax = gPerfMax.active(nowMs);
@@ -2797,8 +2798,9 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
     }
     const int32_t busiest = busy[0] < 0 || busy[1] < 0 ? -1 : (busy[0] > busy[1] ? busy[0] : busy[1]);
     const uint32_t previous = cpuIccDemand_.peak();
-    const uint32_t demand = cpuIccDemand_.update(now, allowed, loadTick, busiest, total, boostOn_[0] || boostOn_[1],
-                                                  perfMax && gPerfMax.active(nowMs));
+    // The hard skin rung ends the benchmark's extra vote. Ordinary demand still uses the existing ICC policy.
+    const bool maxVote = perfMax && !envCaps_[0].atCeiling() && !envCaps_[1].atCeiling() && gPerfMax.active(nowMs);
+    const uint32_t demand = cpuIccDemand_.update(now, allowed, loadTick, busiest, total, boostOn_[0] || boostOn_[1], maxVote);
     if (demand != previous) cpuBus::request(demand);
   }
   for (unsigned d = 0; d < kDomains; ++d) {
@@ -2986,15 +2988,9 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   retry.observed();
   auto &pd = gPd[d];
   pd.fwKhz = g.khz(observed);
-  ++pd.fwChecks;
-  const auto direction = sample.direction(observed);
-  if (direction != ScmiReadback::Direction::match) {
-    if (direction == ScmiReadback::Direction::under) ++pd.fwUnder;
-    else ++pd.fwOver;
-    if (++pd.fwMismatch <= 5)
-      note("[%us] fullopp: domain %u: the firmware reports %u MHz, ours %u MHz (%u of %u checks differ)", upS(), d,
-           pd.fwKhz / 1000, g.khz(sample.requested()) / 1000, pd.fwMismatch, pd.fwChecks);
-  }
+  if (sample.observed(observed, pd.fw) != ScmiReadback::Direction::match && pd.fw.mismatches <= 5)
+    note("[%us] fullopp: domain %u: the firmware reports %u MHz, ours %u MHz (%u of %u checks differ)", upS(), d,
+         pd.fwKhz / 1000, g.khz(sample.requested()) / 1000, pd.fw.mismatches, pd.fw.checks);
   if (observed != set_[d]) cpuRecordLevel(d, observed, now);
   const unsigned ceiling = g.ceiling(power);
   g.setLevel(sample.controlLevel(observed));
@@ -3135,7 +3131,7 @@ void PianoThermal::cpuPerfReport()
       at = catf(line, sizeof line, at, "; c%u step %d cap %u MHz, ceiling %u MHz, sweep %u MHz, fw %u MHz (%u/%u differ), demand %u MHz, "
                 "pin clamped %llu ms, %u cancels", d,
                 gPd[d].step, gPd[d].sceneKhz / 1000, gPd[d].ceilKhz / 1000, gPd[d].sweepKhz / 1000, gPd[d].fwKhz / 1000,
-                gPd[d].fwMismatch, gPd[d].fwChecks, gPd[d].demandKhz / 1000, (unsigned long long)gPd[d].pinLimitedMs, gPd[d].pinCancels);
+                gPd[d].fw.mismatches, gPd[d].fw.checks, gPd[d].demandKhz / 1000, (unsigned long long)gPd[d].pinLimitedMs, gPd[d].pinCancels);
     }
     IOLog("PianoThermal: %s\n", line);
   }
@@ -3315,6 +3311,7 @@ void PianoThermal::run()
         if (gDarkIdle.enterBegin()) {
           __atomic_store_n(&gCpuDark, 1u, __ATOMIC_RELEASE);
           if (gDarkIdle.enterEnd()) {
+            gPerfMax.permit(PerfMaxLease::guarded, false);
             darkEntered = true;
           } else {
             __atomic_store_n(&gCpuDark, 0u, __ATOMIC_RELEASE);

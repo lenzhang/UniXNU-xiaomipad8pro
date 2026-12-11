@@ -302,6 +302,9 @@ inline uint32_t hispeedKhz(uint32_t overrideMhz, uint32_t bootMhz, bool highPowe
 class ScmiReadback {
  public:
   enum class Direction { match, under, over };
+  struct Counts {
+    uint32_t checks = 0, mismatches = 0, under = 0, over = 0;
+  };
   static constexpr uint64_t kSettleNs = 100000000ull;
 
   void accepted(unsigned level, uint64_t now)
@@ -319,9 +322,17 @@ class ScmiReadback {
   }
 
   unsigned controlLevel(unsigned observed) const { return requested_ > observed ? requested_ : observed; }
-  Direction direction(unsigned observed) const
+  Direction observed(unsigned level, Counts &counts) const
   {
-    return observed < requested_ ? Direction::under : observed > requested_ ? Direction::over : Direction::match;
+    ++counts.checks;
+    if (level == requested_) return Direction::match;
+    ++counts.mismatches;
+    if (level < requested_) {
+      ++counts.under;
+      return Direction::under;
+    }
+    ++counts.over;
+    return Direction::over;
   }
   unsigned requested() const { return requested_; }
   void missed() { underSamples_ = 0; }

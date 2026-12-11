@@ -137,6 +137,9 @@ static void testBus()
   CHECK(demand.update(105, true, true, 0, 0, false, true) == 19046400);
   CHECK(demand.update(110, true, false, -1, 0, false) == 0);
   CHECK(demand.update(115, true, false, -1, 0, false, true) == 19046400);
+  EnvelopeCap skin;
+  skin.update(0, true, 45000);
+  CHECK(skin.atCeiling() && demand.update(116, true, false, -1, 0, false, !skin.atCeiling()) == 0);
   const bool hotAllowed = cpuicc::voteAllowed(false, false, true, true, true, false, false, true, true);
   CHECK(!hotAllowed && demand.update(120, hotAllowed, false, -1, 0, false, true) == 0);
   const bool faultAllowed = cpuicc::voteAllowed(false, false, false, true, false, false, false, true, true);
@@ -152,9 +155,11 @@ static void testBus()
   g.init(CpuMode::govern, {}, kOpp[0], 16, 15, 7);
   ScmiReadback sample;
   sample.accepted(7, 100);
-  CHECK(sample.direction(7) == ScmiReadback::Direction::match);
-  CHECK(sample.direction(1) == ScmiReadback::Direction::under);
-  CHECK(sample.direction(10) == ScmiReadback::Direction::over);
+  ScmiReadback::Counts counts;
+  CHECK(sample.observed(7, counts) == ScmiReadback::Direction::match);
+  CHECK(sample.observed(1, counts) == ScmiReadback::Direction::under);
+  CHECK(sample.observed(10, counts) == ScmiReadback::Direction::over);
+  CHECK(counts.checks == 3 && counts.mismatches == 2 && counts.under == 1 && counts.over == 1);
   g.setLevel(sample.controlLevel(1));
   CHECK(g.tick({850, power}) == 8);  // 1.7856 GHz ramps to 1.9968 GHz despite the 556.8 MHz observation.
   constexpr uint64_t settle = ScmiReadback::kSettleNs;
@@ -162,6 +167,8 @@ static void testBus()
   CHECK(!sample.shouldReassert(1, 15, 100 + settle, true));
   CHECK(!sample.shouldReassert(1, 15, 100 + 2 * settle, false));
   CHECK(!sample.shouldReassert(1, 15, 100 + 3 * settle, true));
+  sample.missed();
+  CHECK(!sample.shouldReassert(1, 15, 100 + 3 * settle + 1, true));
   CHECK(sample.shouldReassert(1, 15, 100 + 4 * settle, true));
   sample.accepted(7, 100 + 4 * settle);
   CHECK(!sample.shouldReassert(1, 15, 100 + 5 * settle, true));
