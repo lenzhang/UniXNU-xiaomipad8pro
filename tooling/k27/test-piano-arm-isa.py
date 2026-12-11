@@ -7,6 +7,7 @@ The test compiles XNU's actual decoder, constants and feature declarations.
 """
 
 import argparse
+from collections import Counter
 import os
 from pathlib import Path
 import re
@@ -144,8 +145,54 @@ static void feature_matrix(void)
 }
 #endif
 
-int main(void)
+static int compare_banks(char **bank)
 {
+    static const char *const names[] = {
+        "CPACR_EL1", "ID_AA64ISAR0_EL1", "ID_AA64ISAR1_EL1", "ID_AA64ISAR2_EL1",
+        "ID_AA64PFR0_EL1", "ID_AA64PFR1_EL1", "ID_AA64MMFR0_EL1",
+        "ID_AA64MMFR1_EL1", "ID_AA64MMFR2_EL1",
+    };
+    uint64_t first_caps = 0;
+#define ARM_FEATURE_FLAG(name) int first_ ## name = 0
+#include "arm/arm_features.inc"
+#undef ARM_FEATURE_FLAG
+    unsigned differences = 0, flags = 0;
+    for (unsigned cluster = 0; cluster < 2; ++cluster) {
+        // The decoder writes registers as well as gARM_* flags.
+        for (size_t i = 0; i < sizeof(registers) / sizeof(registers[0]); ++i) registers[i].value = 0;
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+            *reg(names[i]) = strtoull(*bank++, NULL, 16);
+        const uint64_t caps = capabilities();
+        if (cluster == 0) {
+            first_caps = caps;
+#define ARM_FEATURE_FLAG(name) first_ ## name = gARM_ ## name
+#include "arm/arm_features.inc"
+#undef ARM_FEATURE_FLAG
+            continue;
+        }
+        if (first_caps != caps) {
+            fputs("c0 and c1 commpage words differ\n", stderr);
+            ++differences;
+        }
+#define ARM_FEATURE_FLAG(name) do { \
+        ++flags; \
+        if (first_ ## name != gARM_ ## name) { \
+            fputs("c0 and c1 differ on " #name "\n", stderr); \
+            ++differences; \
+        } \
+    } while (0)
+#include "arm/arm_features.inc"
+#undef ARM_FEATURE_FLAG
+    }
+    if (differences) return 1;
+    printf("piano-arm-isa: commpage word and %u feature flags match\n", flags);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 19) return compare_banks(argv + 1);
+    if (argc != 1) return 2;
 #if defined(ARM64_BOARD_CONFIG_BCM2837)
     crypto_aliases();
     feature_matrix();
@@ -175,10 +222,96 @@ def decoder_source(xnu):
     return '\n'.join(dict.fromkeys(single_line_definitions)) + '\n' + source[start:end]
 
 
+IDENTITY = ('midr', 'mpidr', 'cpacr', 'isar0', 'isar1', 'isar2')
+FEATURES = ('pfr0', 'pfr1', 'mmfr0', 'mmfr1', 'mmfr2')
+RAW = IDENTITY[2:] + FEATURES
+MUTATIONS = (
+    ('I8MM', 'isar1', 52), ('BF16', 'isar1', 44), ('SHA3', 'isar0', 32),
+    ('SHA2', 'isar0', 13), ('AES', 'isar0', 4), ('FP', 'pfr0', 16),
+    ('AdvSIMD', 'pfr0', 20), ('CPACR.FPEN', 'cpacr', 20), ('MMFR2', 'mmfr2', 20),
+)
+
+
+def parse_report(report):
+    records = {}
+    for line in report.splitlines():
+        if 'piano-arm-isa: cpu=' not in line:
+            continue
+        cpu_text, *fields = line.split('piano-arm-isa: cpu=', 1)[1].split()
+        cpu = int(cpu_text, 10)
+        values = {}
+        for field in fields:
+            key, _, value = field.partition('=')
+            if key not in IDENTITY + FEATURES:
+                continue
+            if key in values or not re.fullmatch(r'(?:0x)?[0-9a-fA-F]{1,16}', value):
+                raise ValueError(f'cpu{cpu}: malformed or duplicate {key}')
+            values[key] = int(value, 16)
+        known = set(values)
+        if known == set(IDENTITY):
+            kind = 'identity'
+        elif known == set(FEATURES):
+            kind = 'features'
+        else:
+            raise ValueError(f'cpu{cpu}: incomplete ISA record')
+        bank = records.setdefault(cpu, {})
+        if kind in bank:
+            if bank[kind] != values:
+                raise ValueError(f'cpu{cpu}: conflicting {kind} records')
+        else:
+            bank[kind] = values
+    if set(records) != set(range(8)) or any(len(bank) != 2 for bank in records.values()):
+        raise ValueError('need both ISA records for each CPU 0–7')
+    return {cpu: bank['identity'] | bank['features'] for cpu, bank in records.items()}
+
+
+def check_equivalence(banks):
+    if len({bank['mpidr'] for bank in banks.values()}) != 8:
+        raise ValueError('need eight unique MPIDRs')
+    topology = Counter()
+    for cpu, bank in banks.items():
+        # SM8750 joins MIDR's Oryon part with MPIDR Aff2 (cluster) and Aff1 (core).
+        midr = bank['midr'] & 0xff0ffff0  # compare the cluster variant separately and allow later revisions
+        cluster = (bank['mpidr'] >> 16) & 0xff
+        core = (bank['mpidr'] >> 8) & 0xff
+        variant = (bank['midr'] >> 20) & 0xf
+        if cluster != (cpu >= 6) or midr != 0x510f0010 or variant != (3 if cluster else 4):
+            raise ValueError(f'cpu{cpu}: unexpected MIDR/MPIDR topology')
+        topology[cluster, core] += 1
+    if topology != Counter((cluster, core) for cluster, size in enumerate((6, 2)) for core in range(size)):
+        raise ValueError('need six Perf cores and two Prime cores')
+    for cpu, bank in sorted(banks.items()):
+        for key in RAW:
+            if bank[key] != banks[0][key]:
+                raise ValueError(f'cpu{cpu}: raw {key} differs from cpu0')
+
+
+def report_fixture(banks, binary):
+    check_equivalence(banks)
+    subprocess.run([binary, *(f'{banks[cpu][key]:x}' for cpu in (0, 6) for key in RAW)], check=True)
+    for cpu in (6, 7):
+        for name, key, bit in MUTATIONS:
+            changed = banks | {cpu: banks[cpu] | {key: banks[cpu][key] ^ (1 << bit)}}
+            try:
+                check_equivalence(changed)
+            except ValueError as err:
+                if str(err) != f'cpu{cpu}: raw {key} differs from cpu0':
+                    raise
+            else:
+                raise ValueError(f'cpu{cpu}: accepted single-bit {name} mutation')
+    print(f'piano-arm-isa: eight MPIDRs, 6+2 topology, {len(RAW)} equal raw registers, '
+          f'{2 * len(MUTATIONS)} rejected single-bit mutations', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('xnu', type=Path)
+    parser.add_argument('--report', type=Path, help='also qualify an eight-CPU piano-arm-isa.txt capture')
     args = parser.parse_args()
+    try:
+        banks = parse_report(args.report.read_text()) if args.report else None
+    except ValueError as err:
+        parser.error(str(err))
     xnu = args.xnu.resolve(strict=True)
     with TemporaryDirectory(prefix='piano-arm-isa-') as directory:
         root = Path(directory)
@@ -197,6 +330,11 @@ def main():
                             '-fsanitize=address,undefined', '-fno-sanitize-recover=all', *defines,
                             '-I', str(xnu / 'osfmk'), str(fixture), '-o', str(binary)], check=True)
             subprocess.run([binary], check=True)
+            if banks is not None and name == 'BCM2837':
+                try:
+                    report_fixture(banks, binary)
+                except ValueError as err:
+                    parser.error(str(err))
 
 
 if __name__ == '__main__':
