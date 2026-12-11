@@ -101,11 +101,20 @@ def definition(ident):
     return re.compile(rf'^\s*(?:#\s*define\s+{ident}\s+(\d+|0[xX][0-9a-fA-F]+)|(?:constexpr[^=]*|static\s+const[^=]*|int(?:32_t|64_t)?\s+)?{ident}\s*=\s*(\d+|0[xX][0-9a-fA-F]+)\s*[,;])', re.M)
 
 
+def source_paths(repo):
+    for root in repo.iterdir():
+        if root.name in ('.git', 'out'):
+            continue
+        yield root
+        if root.is_dir():
+            yield from root.rglob('*')
+
+
 @lru_cache(maxsize=None)
 def resolve_ident(repo, ident):
     """The integer an identifier denotes, one hop, and the file it is defined in."""
     header = repo / 'package/include/PianoDriverDefaults.h'
-    paths = [header] if ident.startswith('kDefault') and ident.endswith('Level') and header.is_file() else sorted(repo.rglob('*'))
+    paths = [header] if ident.startswith('kDefault') and ident.endswith('Level') and header.is_file() else sorted(source_paths(repo))
     for path in paths:
         if path.suffix not in ('.h', '.hpp', '.c', '.cpp') or not path.is_file():
             continue
@@ -204,6 +213,9 @@ def self_test():
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
         (repo / 'checkout.cpp').mkdir()
+        (repo / 'out').mkdir()
+        (repo / 'out/generated.h').write_text('#define kGeneratedDefault 1\n')
+        assert resolve_ident(repo, 'kGeneratedDefault') == (None, None)
         (repo / 'drv.h').write_text('#define kFallback 243\nconstexpr uint64_t kBase = 0x9cb00000;\n')
         (repo / 'drv.cpp').write_text(SOURCE)
         rows_txt = ('\n# comment\n'
