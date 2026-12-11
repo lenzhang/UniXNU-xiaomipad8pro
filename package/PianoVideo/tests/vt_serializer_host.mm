@@ -30,7 +30,7 @@ static void encoderPixelBufferPool()
   assert(decoded && CFGetTypeID(decoded) == CFDictionaryGetTypeID());
   const auto attrs = static_cast<CFDictionaryRef>(decoded);
   const auto formats = static_cast<CFArrayRef>(CFDictionaryGetValue(attrs, kCVPixelBufferPixelFormatTypeKey));
-  assert(formats && CFGetTypeID(formats) == CFArrayGetTypeID() && CFArrayGetCount(formats) == 3);
+  assert(formats && CFGetTypeID(formats) == CFArrayGetTypeID() && CFArrayGetCount(formats) == 4);
 
   const auto checkPool = [](CFDictionaryRef attributes, OSType expected) {
     CVPixelBufferPoolRef pool = nullptr;
@@ -39,6 +39,15 @@ static void encoderPixelBufferPool()
     assert(CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixel) == kCVReturnSuccess);
     assert(CVPixelBufferGetWidth(pixel) == 320 && CVPixelBufferGetHeight(pixel) == 240);
     assert(CVPixelBufferGetPixelFormatType(pixel) == expected && CVPixelBufferGetIOSurface(pixel));
+    if (expected == kCVPixelFormatType_420YpCbCr8PlanarFullRange) {
+      assert(CVPixelBufferGetPlaneCount(pixel) == 3);
+      for (size_t p = 0; p < 3; ++p) {
+        const size_t width = p ? 160 : 320;
+        assert(CVPixelBufferGetWidthOfPlane(pixel, p) == width);
+        assert(CVPixelBufferGetHeightOfPlane(pixel, p) == (p ? 120 : 240));
+        assert(CVPixelBufferGetBytesPerRowOfPlane(pixel, p) >= width);
+      }
+    }
     const bool tenBit = expected == pianovideo::enc::kX420;
     if (tenBit || expected == pianovideo::enc::k420v) {
       pianovideo::enc::Geometry g;
@@ -55,9 +64,10 @@ static void encoderPixelBufferPool()
     CFRelease(pool);
   };
   const OSType expected[] = {kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_32BGRA};
+                             kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                             kCVPixelFormatType_420YpCbCr8PlanarFullRange, kCVPixelFormatType_32BGRA};
   checkPool(attrs, expected[0]);
-  for (CFIndex i = 0; i < 3; ++i) {
+  for (CFIndex i = 0; i < CFArrayGetCount(formats); ++i) {
     auto request = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFDictionarySetValue(request, kCVPixelBufferPixelFormatTypeKey, CFArrayGetValueAtIndex(formats, i));
     const void *inputs[] = {attrs, request};
@@ -80,7 +90,7 @@ static void encoderPixelBufferPool()
   checkPool(static_cast<CFDictionaryRef>(main10Attrs), pianovideo::enc::kX420);
   CFRelease(main10Attrs);
   CFRelease(main10Data);
-  std::puts("VT Epba CoreVideo pool PASS: VPU geometry for 420v and x420, resolved 420f and BGRA IOSurfaces");
+  std::puts("VT Epba CoreVideo pool PASS: VPU geometry for 420v and x420, resolved 420f, f420 and BGRA IOSurfaces");
 }
 
 static void checkEncodeFormat(uint32_t codec, CFStringRef configKey, const uint8_t *config, uint32_t configBytes,

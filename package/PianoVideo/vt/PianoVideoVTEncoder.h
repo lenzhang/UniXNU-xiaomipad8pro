@@ -15,6 +15,7 @@ struct EncoderSession {
   uint8_t uuid[16];
   bool running = false, abandon = false, configured = false, invalid = false;
   bool prepared = false, draining = false, outputBlocked = false, finishWorker = false;
+  bool streamFullRange = false;
   int fault = 0;
   enc::Settings settings;
   Hints hints;
@@ -60,7 +61,7 @@ struct EncoderSession {
   struct Submission {
     uint64_t request = 0, deadline = 0;
     uint32_t surface = 0;
-    bool sourceReady = false;
+    bool sourceReady = false, fullRange = false;
     SourcePin *pin = nullptr;
     FrameRecord frame;
   } input;
@@ -126,7 +127,6 @@ struct EncoderSession {
       if (!hevc) hevc = new enc::HevcFraming();
       if (hevc) {
         hevc->expect(settings.profile, settings.level, settings.fps, geometry);
-        if (settings.transfer) hevc->expectColor(settings.transfer, settings.primaries, settings.matrixCoeff);
       }
     } else avc.expect(settings.profile, settings.level, geometry);
     return raw && annexB && sampleData && fragmentData && surfaceResult && samplePlist && (!isHevc() || hevc);
@@ -162,15 +162,14 @@ struct EncoderSession {
   // Stage the active rows of a record that has already passed the encoder rule, from a map the caller holds
   // across the call and releases itself.
   __attribute__((noinline)) bool stageSource(const vtcontract::Surface &view, const uint8_t *base) {
-    const bool biPlanar = view.planes == 2;
-    const enc::InputPlane planes[] = {
-      {view.plane[0].offset, view.plane[0].stride},
-      biPlanar ? enc::InputPlane{view.plane[1].offset, view.plane[1].stride} : enc::InputPlane{}
-    };
+    const unsigned count = view.planes ? view.planes : 1;
+    enc::InputPlane planes[3];
+    for (unsigned i = 0; i < count; ++i) planes[i] = {view.plane[i].offset, view.plane[i].stride};
     // The synchronized map stays held while the copy stages active rows
     // using the locked IOSurface's offsets and strides.
-    const enc::InputView source{base, size_t(view.size), view.format, geometry.width, geometry.height, planes, biPlanar ? 2u : 1u};
-    return enc::copyEncoderInput(source, raw, geometry.rawBytes, geometry);
+    const enc::InputView source{base, size_t(view.size), view.format, geometry.width, geometry.height, planes, count};
+    input.fullRange = serial ? streamFullRange : enc::isFullRange(view.format);
+    return enc::copyEncoderInput(source, raw, geometry.rawBytes, geometry, input.fullRange);
   }
 
   // What a read through one client came to. Refused: that client did not get as far as a read, so another rung
@@ -224,7 +223,7 @@ struct EncoderSession {
   }
 
   __attribute__((noinline)) bool captureDirect(const vtcontract::Surface &view, IOMemoryDescriptor *mem, uint64_t offset) {
-    if (!piano_video_native_encoder_direct_enabled() || view.planes != 2) return false;
+    if (!piano_video_native_encoder_direct_enabled() || view.planes != 2 || (serial && streamFullRange)) return false;
     const pianovideo::session::DirectSurface surface{view.size, {view.plane[0].offset, view.plane[1].offset},
                                                      {view.plane[0].stride, view.plane[1].stride}};
     const auto plan = enc::planRawInput(view.format, surface, geometry);
@@ -391,7 +390,7 @@ struct EncoderSession {
   }
 
   // Called with the session lock dropped. A canceled prepare stops waiting before it can retire another decoder.
-  int startHardware(uint64_t deadline) {
+  int startHardware(uint64_t deadline, bool fullRange = false) {
     const auto wanted = [&] {
       IOLockLock(lock);
       const bool active = !abandon && !invalid && nowMs() < deadline;
@@ -399,10 +398,16 @@ struct EncoderSession {
       return active;
     };
     if (!wanted()) return Busy;
-    const int rc = startEncoderHardware(settings, geometry.width, geometry.height, sid, wanted);
+    auto nativeSettings = settings;
+    nativeSettings.fullRange = fullRange;
+    const int rc = startEncoderHardware(nativeSettings, geometry.width, geometry.height, sid, wanted);
     if (rc == native::AdmissionCapacity) return Busy;
     if (rc == kErrNoMemory) return Allocation;
-    return rc ? Malfunction : 0;
+    if (rc) return Malfunction;
+    streamFullRange = fullRange;
+    if (hevc) hevc->expectColor(settings.transfer, settings.primaries, settings.matrixCoeff, fullRange);
+    else avc.expectFullRange(fullRange);
+    return 0;
   }
   void closeHardware() {
     if (!sid) return;
@@ -461,21 +466,25 @@ struct EncoderSession {
     if (!rc)
       for (auto *pin = activeSources; pin; pin = pin->next)
         if (pin->view.id == input.surface) return;
-    if (!rc && !prepared) {
+    if (!rc && !input.sourceReady) {
       // Validate and acquire the first surface before starting a session or asking an aerials worker to retire.
       IOLockUnlock(lock);
-      if (!allocateBuffers()) rc = Allocation;
+      if (!prepared && !allocateBuffers()) rc = Allocation;
       else if (!(input.sourceReady = readSource(input.surface))) rc = Parameter;
-      else rc = startHardware(input.deadline);
+      IOLockLock(lock);
+    }
+    if (!rc && !serial && prepared && input.fullRange != streamFullRange) {
+      // An explicit prepare can precede the first surface. Select the stream's range before its first RAW submission.
+      closeHardware();
+      rc = fault;
+    }
+    if (!rc && !prepared) {
+      IOLockUnlock(lock);
+      rc = startHardware(input.deadline, input.fullRange);
       IOLockLock(lock);
       if (rc == Malfunction) fault = rc;
       if (invalid || abandon) closeHardware();
       prepared = !rc && !invalid && !abandon;
-    } else if (!rc && !input.sourceReady) {
-      IOLockUnlock(lock);
-      input.sourceReady = readSource(input.surface);
-      IOLockLock(lock);
-      if (!input.sourceReady) rc = Parameter;
     }
     if (abandon || invalid) rc = InvalidSession;
     if (!rc && nowMs() >= input.deadline) rc = Busy;

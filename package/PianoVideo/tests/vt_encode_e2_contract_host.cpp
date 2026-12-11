@@ -1917,20 +1917,17 @@ void convertedInputContract() {
       const int sample = std::max(1, int(uint8_t(x + row)));
       assert(dst[g.uvOffset + row * g.stride + x] == 16 + std::lround((sample - 1) * (224.0 / 254)));
     }
-  const Bytes fullRange(dst, dst + g.rawBytes);
   checkPadding();
   --input.bytes;
   assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
   ++input.bytes;
   full[1].offset = full[0].offset;
   assert(!enc::copyEncoderInput(input, dst, g.rawBytes, g));
-  // 'f420' is the same full-range 8-bit 4:2:0 under the other spelling of its OSType: admitted at 8 bits only,
-  // scaled by the same table, and byte for byte what '420f' staged.
+  // Relabeling a valid NV12 layout cannot turn it into Y, Cb and Cr planes.
   full[1].offset = 5 + height * (width + 3) + 7;
   input = {nv12.data(), nv12.size(), enc::kf420, g.width, g.height, full, 2};
-  assert(enc::validEncoderInput(input, false) && !enc::validEncoderInput(input, true));
-  std::fill(dst, dst + g.rawBytes, 0);
-  assert(enc::copyEncoderInput(input, dst, g.rawBytes, g) && std::equal(dst, dst + g.rawBytes, fullRange.begin()));
+  assert(!enc::validEncoderInput(input, false) && !enc::copyEncoderInput(input, dst, g.rawBytes, g));
+  static_assert(enc::isFullRange(enc::k420f) && enc::isFullRange(enc::kf420) && !enc::isFullRange(enc::k420v));
 }
 
 void iosurfaceGeometryContract() {
@@ -1943,13 +1940,15 @@ void iosurfaceGeometryContract() {
     auto record = fixture.record(id);
     assert(vtcontract::encoderSurfaceResult(record.data(), record.size(), id, parsed, g.width, g.height, false));
     const enc::InputPlane planes[] = {
-      {parsed.plane[0].offset, parsed.plane[0].stride}, {parsed.plane[1].offset, parsed.plane[1].stride}
+      {parsed.plane[0].offset, parsed.plane[0].stride}, {parsed.plane[1].offset, parsed.plane[1].stride},
+      {parsed.plane[2].offset, parsed.plane[2].stride}
     };
     const enc::InputView input{fixture.bytes.data(), size_t(parsed.size), parsed.format, g.width, g.height,
                                planes, parsed.planes ? parsed.planes : 1u};
     Bytes raw(g.rawBytes + 2, 0xa5);
-    assert(enc::copyEncoderInput(input, raw.data() + 1, g.rawBytes, g));
-    fixture.checkRaw(raw.data() + 1, g);
+    const bool fullRange = enc::isFullRange(input.format);
+    assert(enc::copyEncoderInput(input, raw.data() + 1, g.rawBytes, g, fullRange));
+    fixture.checkRaw(raw.data() + 1, g, fullRange);
     assert(raw.front() == 0xa5 && raw.back() == 0xa5);
     ++accepted;
 
@@ -1975,6 +1974,27 @@ void iosurfaceGeometryContract() {
       reject(0x138, UINT64_MAX);
       reject(0x120 + 0x6c, 1, 1);
     }
+    if (fixture.planeCount == 3) {
+      reject(0x58, 2, 4);
+      reject(0x48, enc::k420f, 4);
+      reject(0x48, enc::k420v, 4);
+      for (unsigned p = 0; p < 3; ++p) {
+        const size_t at = 0x88 + p * 0x98;
+        reject(at + 0x30, 0, 2);
+        reject(at + 0x30, 2, 2);
+      }
+      for (unsigned p = 1; p < 3; ++p) {
+        const size_t at = 0x88 + p * 0x98;
+        reject(at + 0x18, fixture.planes[3 - p].offset);
+        reject(at + 0x18, fixture.bytes.size() - (fixture.end(p) - fixture.planes[p].offset) + 1);
+        reject(at + 0x20, fixture.rowBytes(p) - 1);
+        reject(at + 0x20, UINT64_MAX);
+      }
+      reject(0x1b8 + 8, fixture.rows(2) - 1);
+      const vtcontract::EncoderSurfaceMapping mapping(parsed);
+      ++parsed.plane[2].stride;
+      assert(!mapping.matches(parsed));
+    }
   };
 
   for (const auto [width, height] : {std::pair{1920u, 1080u}, std::pair{3840u, 2160u}}) {
@@ -1983,12 +2003,12 @@ void iosurfaceGeometryContract() {
       check(EncoderSurfaceFixture(width, height, format, 128, format != enc::kBgra));
     }
   }
-  for (const auto format : {enc::k420v, enc::k420f, enc::kf420, enc::kBgra}) {
+  for (const auto format : {enc::k420v, enc::k420f, enc::kBgra}) {
     // Odd active dimensions and an allocation ending at the last active byte.
     check(EncoderSurfaceFixture(1919, 1079, format, 128, false, true));
   }
-  // The rule the surface object takes (piano-video-vt-borrow=3) is the lookup's own, judged on the record alone:
-  // the same record, and a three-plane buffer under the planar 'f420' spelling is never an NV12 source.
+  check(EncoderSurfaceFixture(1920, 1080, enc::kf420, 128, false, true));
+  // The borrowed IOSurface object's record must satisfy the same layout rule as a client lookup.
   {
     const EncoderSurfaceFixture fixture(1920, 1080, enc::kf420, 128);
     enc::Geometry g;
@@ -2002,8 +2022,8 @@ void iosurfaceGeometryContract() {
       assert(!vtcontract::encoderSurface(damaged, id, g.width, g.height, tenBit));
     };
     v = sound;
-    v.planes = 3;
-    refuses(v);   // a planar buffer: Y, Cb and Cr each their own plane
+    v.planes = 2;
+    refuses(v);
     v = sound;
     v.format = cc("y420");
     refuses(v);

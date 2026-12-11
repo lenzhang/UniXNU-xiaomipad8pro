@@ -87,7 +87,8 @@ inline bool hrd(Bits &b) {
 struct Limits { uint32_t mbWidth, mbHeight, width, height, level, refs; };
 constexpr Limits kNarrow{120, 68, 1920, 1080, 42, 4}, kWide{256, 136, 4096, 2160, 52, 5}, kEightK{session::kMaxDecodeWidth / 16, session::kMaxDecodeHeight / 16, session::kMaxDecodeWidth,
   session::kMaxDecodeHeight, 62, session::kWideAvcMaxN - 2};
-inline bool sps(const uint8_t *p, uint32_t n, Sps &s, const Limits &limits, bool anyBaselineConstraints = false) {
+inline bool sps(const uint8_t *p, uint32_t n, Sps &s, const Limits &limits, bool anyBaselineConstraints = false,
+                bool allowFullRange = false) {
   if (n > MaxParameter || !ebsp(p, n) || (p[0] & 31) != 7) return false;
   Bits b{p + 1, n - 1}; s = Sps{};
   s.profile = b.read(8); s.constraints = b.read(8); s.level = b.read(8); s.id = b.ue();
@@ -117,10 +118,11 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s, const Limits &limits, bool
     if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (!aspect || aspect > 16) return false; }
     if (b.read(1)) b.read(1);
     if (b.read(1)) {
-      const uint32_t format=b.read(3); if (b.read(1)) return false; // 420v is video-range
+      const uint32_t format=b.read(3), fullRange=b.read(1);
+      if (fullRange && !allowFullRange) return false;
       const bool description=b.read(1);uint32_t primaries=0,transfer=0,matrix=3;
       if(description){primaries=b.read(8);transfer=b.read(8);matrix=b.read(8);}
-      s.color=matrix|(transfer<<8)|(primaries<<16)|(uint32_t(description)<<24)|(format<<26)|(1u<<29);
+      s.color=matrix|(transfer<<8)|(primaries<<16)|(uint32_t(description)<<24)|(fullRange<<25)|(format<<26)|(1u<<29);
     }
     if (b.read(1)) { if (b.ue() > 5 || b.ue() > 5) return false; }
     if (b.read(1)) {

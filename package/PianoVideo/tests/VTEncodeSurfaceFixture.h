@@ -10,7 +10,7 @@ struct EncoderSurfaceFixture {
   static constexpr size_t Page = 16384;
   uint32_t width, height, format;
   size_t planeCount;
-  pianovideo::enc::InputPlane planes[2]{};
+  pianovideo::enc::InputPlane planes[3]{};
   Bytes bytes;
 
   static size_t roundUp(size_t bytes, size_t alignment) {
@@ -20,13 +20,17 @@ struct EncoderSurfaceFixture {
   size_t rows(unsigned p) const { return p ? (size_t(height) + 1) / 2 : height; }
   size_t rowBytes(unsigned p) const {
     const size_t sampleBytes = format == pianovideo::enc::kX420 ? 2 : 1;
-    if (p) return (size_t(width) + 1) / 2 * 2 * sampleBytes;
+    if (p) return (size_t(width) + 1) / 2 * (planeCount == 3 ? 1 : 2 * sampleBytes);
     return planeCount == 1 ? size_t(width) * 4 : width * sampleBytes;
   }
   size_t end(unsigned p) const {
     return planes[p].offset + (rows(p) - 1) * planes[p].stride + rowBytes(p);
   }
-  size_t activeEnd() const { return std::max(end(0), planeCount == 2 ? end(1) : 0); }
+  size_t activeEnd() const {
+    size_t bytes = 0;
+    for (unsigned p = 0; p < planeCount; ++p) bytes = std::max(bytes, end(p));
+    return bytes;
+  }
 
   struct Color { uint8_t b, g, r, y, cb, cr; };
   static const Color &color(size_t row, size_t x) {
@@ -39,13 +43,12 @@ struct EncoderSurfaceFixture {
 
   EncoderSurfaceFixture(uint32_t w, uint32_t h, uint32_t f, size_t alignment, bool uvFirst = false,
                         bool finalRowOnly = false, const pianovideo::enc::Geometry *direct = nullptr)
-    : width(w), height(h), format(f), planeCount(f == pianovideo::enc::kBgra ? 1 : 2) {
-    const unsigned first = uvFirst ? 1 : 0;
-    planes[0].stride = roundUp(rowBytes(0) + 1, alignment);
-    planes[first].offset = Page;
-    if (planeCount == 2) {
-      planes[1].stride = roundUp(rowBytes(1) + alignment + 1, alignment);
-      planes[1 - first].offset = roundUp(end(first), Page);
+    : width(w), height(h), format(f), planeCount(f == pianovideo::enc::kBgra ? 1 : f == pianovideo::enc::kf420 ? 3 : 2) {
+    size_t offset = Page;
+    for (unsigned i = 0; i < planeCount; ++i) {
+      const auto p = uvFirst ? (i + 1) % planeCount : i;
+      planes[p] = {offset, roundUp(rowBytes(p) + p * alignment + 1, alignment)};
+      offset = roundUp(end(p), Page);
     }
     if (direct) {
       assert(planeCount == 2);
@@ -56,7 +59,7 @@ struct EncoderSurfaceFixture {
     for (unsigned p = 0; p < planeCount; ++p)
       for (size_t row = 0; row < rows(p); ++row) {
         auto *dst = bytes.data() + planes[p].offset + row * planes[p].stride;
-        if (planeCount == 2) {
+        if (planeCount > 1) {
           for (size_t x = 0; x < rowBytes(p); ++x) dst[x] = uint8_t(17 * p + 11 * row + 3 * x);
         } else {
           for (size_t x = 0; x < width; ++x) {
@@ -86,34 +89,45 @@ struct EncoderSurfaceFixture {
       put(b, 0x38, planes[0].stride);
       put(b, 0x40, planes[0].offset);
     } else {
-      put(b, 0x58, 2, 4);
+      put(b, 0x58, planeCount, 4);
       for (unsigned p = 0; p < planeCount; ++p) {
         const size_t at = 0x88 + p * 0x98;
         put(b, at, p ? (size_t(width) + 1) / 2 : width);
         put(b, at + 8, rows(p));
         put(b, at + 0x18, planes[p].offset);
         put(b, at + 0x20, planes[p].stride);
+        put(b, at + 0x30, bytesPerElement(p) | 0x01010000, 4);
         b[at + 0x6d] = 0xa5;
       }
     }
     return b;
   }
 
-  void checkRaw(const uint8_t *raw, const pianovideo::enc::Geometry &g) const {
+  uint16_t bytesPerElement(unsigned p) const {
+    return (format == pianovideo::enc::kX420 ? 2 : 1) * (p && planeCount == 2 ? 2 : 1);
+  }
+
+  void checkRaw(const uint8_t *raw, const pianovideo::enc::Geometry &g, bool fullRange = false) const {
     assert(g.width == width && g.height == height);
     for (unsigned p = 0; p < 2; ++p) {
       const auto *dst = raw + (p ? g.uvOffset : 0);
-      const size_t activeBytes = format == pianovideo::enc::kBgra ? (p ? (size_t(width) + 1) / 2 * 2 : width) : rowBytes(p);
+      const size_t sampleBytes = g.tenBit ? 2 : 1;
+      const size_t activeBytes = (p ? (size_t(width) + 1) / 2 * 2 : width) * sampleBytes;
       for (size_t row = 0; row < rows(p); ++row) {
         for (size_t x = 0; x < activeBytes; ++x) {
           uint8_t expected = uint8_t(17 * p + 11 * row + 3 * x);
-          if (format == pianovideo::enc::k420f || format == pianovideo::enc::kf420) {
-            expected = p ? uint8_t(16 + ((std::max(1, int(expected)) - 1) * 224 + 127) / 254)
-                         : uint8_t(16 + (expected * 219 + 127) / 255);
-          } else if (format == pianovideo::enc::kBgra) {
+          if (planeCount == 3 && p) expected = uint8_t(17 * (1 + x % 2) + 11 * row + 3 * (x / 2));
+          if (format == pianovideo::enc::kBgra) {
             const auto &c = color(p ? 2 * row : row, x);
             expected = p ? (x % 2 ? c.cr : c.cb) : c.y;
           }
+          const bool sourceFullRange = pianovideo::enc::isFullRange(format);
+          if (sourceFullRange && !fullRange)
+            expected = p ? uint8_t(16 + ((std::max(1, int(expected)) - 1) * 224 + 127) / 254)
+                         : uint8_t(16 + (expected * 219 + 127) / 255);
+          else if (fullRange && !sourceFullRange)
+            expected = p ? uint8_t(1 + ((std::clamp(int(expected), 16, 240) - 16) * 254 + 112) / 224)
+                         : uint8_t(((std::clamp(int(expected), 16, 235) - 16) * 255 + 109) / 219);
           assert(dst[row * g.stride + x] == expected);
         }
         assert(std::all_of(dst + row * g.stride + activeBytes, dst + (row + 1) * g.stride,

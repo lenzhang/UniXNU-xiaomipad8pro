@@ -29,8 +29,9 @@ class HevcFraming {
     if (!sets[0].size || !sets[1].size || !sets[2].size) return false;
     const auto &v = format.v;
     const auto &s = format.s;
+    const bool fullRange = expectedColor & kColorFullRange;
     if (!hevc::vps(data + sets[0].offset, sets[0].size, format.v) ||
-        !hevc::sps(data + sets[1].offset, sets[1].size, v, format.s) ||
+        !hevc::sps(data + sets[1].offset, sets[1].size, v, format.s, fullRange) ||
         !hevc::pps(data + sets[2].offset, sets[2].size, s, format.p)) return false;
     constexpr uint32_t limited = kColorInfoUnspecified | (1u << 29);
     constexpr uint32_t limitedWithDescription = (limited & ~0xffu) | (1u << 24) | 0x020202;
@@ -43,8 +44,9 @@ class HevcFraming {
         s.subLayers != 1 || v.maxReorder || s.maxReorder || s.longTerm || format.p.tiles ||
         s.codedWidth != expected.codedWidth || s.codedHeight != expected.codedHeight ||
         s.left || s.top || s.right || s.width != expected.width || s.height != expected.height ||
-        (s.color != kColorInfoUnspecified && s.color != limited && s.color != limitedWithDescription &&
-         (!expectedColor || s.color != expectedColor)) ||
+        bool(s.color & kColorFullRange) != fullRange ||
+        ((s.color & ~kColorFullRange) != kColorInfoUnspecified && (s.color & ~kColorFullRange) != limited &&
+         (s.color & ~kColorFullRange) != limitedWithDescription && s.color != expectedColor) ||
         !timingMatches(s.timing, fps) || !timingMatches(v.timing, fps)) return false;
     memcpy(format.vps, data + sets[0].offset, sets[0].size);
     memcpy(format.sps, data + sets[1].offset, sets[1].size);
@@ -67,8 +69,9 @@ public:
     expectedColor = 0;
     sessionMaxAnnexB = g.bitstreamBytes ? g.bitstreamBytes : kHevc1080p.bitstreamBytes;
   }
-  // The HDR lane: the session describes BT.2020 PQ/HLG in the VUI it accepts.
-  void expectColor(uint32_t transfer, uint32_t primaries, uint32_t matrixCoeff) { expectedColor = colorInfo(transfer, primaries, matrixCoeff); }
+  void expectColor(uint32_t transfer, uint32_t primaries, uint32_t matrixCoeff, bool fullRange = false) {
+    expectedColor = colorInfo(transfer, primaries, matrixCoeff, fullRange);
+  }
   static uint32_t levelIdcFor(uint32_t hfiLevel)
   {
     // general_level_idc = 30 x level; the .1 and .2 steps add 3 and 6.

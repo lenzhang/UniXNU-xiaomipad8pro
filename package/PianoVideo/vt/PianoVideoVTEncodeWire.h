@@ -13,7 +13,7 @@ constexpr char HevcHostID[] = "com.unixnu.pianovideo.encoder.hevc";
 constexpr int Unsupported = -12900, ReadOnly = -12901, Parameter = -12902, InvalidSession = -12903,
               Allocation = -12904, Malfunction = -12912, Busy = -12915;
 constexpr uint32_t Version = 6, MessageLimit = 0x4000, Continuation = 0x10;
-constexpr uint32_t PixelAttributesMessageLimit = 384;
+constexpr uint32_t PixelAttributesMessageLimit = 400;
 
 // The live machdep.piano_video_enc_10bit gate exposes explicit HEVC Main10 with P010 input.
 // Defined by PianoVideo.cpp in the kernel and by the host tests.
@@ -655,7 +655,7 @@ inline int attributes(Plist &p, uint32_t width, uint32_t height, bool tenBit = f
   if (tenBit) formats = p.integer(kX420);
   else {
     // CoreVideo accepts a format list and prefers 420v when unconstrained.
-    const int supported[] = {p.integer(k420v), p.integer(k420f), p.integer(kBgra)};
+    const int supported[] = {p.integer(k420v), p.integer(k420f), p.integer(kf420), p.integer(kBgra)};
     formats = p.array(supported, sizeof supported / sizeof *supported);
   }
   int keys[7] = {p.string("PixelFormatType"), p.string("Width"), p.string("Height"), p.string("IOSurfaceProperties")};

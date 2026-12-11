@@ -446,10 +446,8 @@ public:
     const uint32_t codec = set.codec;
     if (acknowledged(Open, PortNone, &sessionId, true) || tx(PropCodec, 0, PortNone, PayloadEnum, &codec, 1)) return r.error;
     stage(InputConfig);
-    // 420v is limited range. Set video-signal-present with full-range clear; the bounded peer
-    // makes no primaries, matrix or transfer claim unless the session is an HDR lane (a
-    // described BT.2020 PQ/HLG container).
-    const uint32_t color = streaming ? colorInfo(set.transfer, set.primaries, set.matrixCoeff) : kColorInfoUnspecified;
+    const uint32_t color = streaming ? colorInfo(set.transfer, set.primaries, set.matrixCoeff, set.fullRange)
+                                     : kColorInfoUnspecified;
     if (props(inputConfig(g, color)) || props(capabilities(set))) return r.error;
     session::Buffer *arp = layout.find(BufArp, 0);
     if (!arp) return fail(kErrNoMemory);

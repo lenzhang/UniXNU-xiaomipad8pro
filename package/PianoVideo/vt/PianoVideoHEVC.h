@@ -236,14 +236,16 @@ struct Sps {
   uint32_t ctbHeight() const { return (codedHeight + (1u << ctbLog2) - 1) >> ctbLog2; }
   uint32_t ctbs() const { return ctbWidth() * ctbHeight(); }
 };
-inline bool vui(Bits &b, Sps &s) {
+inline bool vui(Bits &b, Sps &s, bool allowFullRange = false) {
   if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (!aspect || aspect > 16) return false; }
   if (b.read(1)) b.read(1);
   if (b.read(1)) {
-    const uint32_t format = b.read(3); if (format > 5 || b.read(1)) return false; // video-range output
+    const uint32_t format = b.read(3), fullRange = b.read(1);
+    if (format > 5 || (fullRange && !allowFullRange)) return false;
     const bool description = b.read(1); uint32_t primaries = 0, transfer = 0, matrix = 3;
     if (description) { primaries = b.read(8); transfer = b.read(8); matrix = b.read(8); }
-    s.color = matrix | (transfer << 8) | (primaries << 16) | (uint32_t(description) << 24) | (format << 26) | (1u << 29);
+    s.color = matrix | (transfer << 8) | (primaries << 16) | (uint32_t(description) << 24) |
+              (fullRange << 25) | (format << 26) | (1u << 29);
   }
   if (b.read(1)) { b.ue(5); b.ue(5); }
   b.read(1); if (b.read(1)) return false; // no field sequence
@@ -265,7 +267,7 @@ inline bool vui(Bits &b, Sps &s) {
   }
   return b.good;
 }
-inline bool sps(const uint8_t *p, uint32_t n, const Vps &v, Sps &s) {
+inline bool sps(const uint8_t *p, uint32_t n, const Vps &v, Sps &s, bool allowFullRange = false) {
   Nal h; if (n > MaxParameter || !ebsp(p, n) || !header(p, n, h) || h.type != 33) return false;
   Bits b{p + 2, n - 2}; memset(&s, 0, sizeof(s)); s.color = 0x14000003;
   s.vpsId = b.read(4); s.subLayers = b.read(3) + 1; s.nested = b.read(1);
@@ -301,7 +303,7 @@ inline bool sps(const uint8_t *p, uint32_t n, const Vps &v, Sps &s) {
     for (uint32_t i = 0; i < s.numLongTerm; ++i) { s.longTermPoc[i] = b.read(s.pocBits); if (b.read(1)) s.longTermUsed |= uint16_t(1u << i); }
   }
   s.temporalMvp = b.read(1); b.read(1);
-  if (b.read(1) && !vui(b, s)) return false;
+  if (b.read(1) && !vui(b, s, allowFullRange)) return false;
   if (b.read(1) && b.read(8)) return false; // no range, multilayer, 3D, SCC extensions
   return b.end();
 }

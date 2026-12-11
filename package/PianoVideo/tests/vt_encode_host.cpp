@@ -282,7 +282,7 @@ struct SurfaceDescriptor : IOMemoryDescriptor {
 
 // An IOSurface object in the 27.3 layout the kext pins (kernelSurfaceFor and the kernel copy): id +0x10, its
 // descriptor +0x30, pixel format +0x80, alloc offset +0x88, alloc size +0x90, plane count +0x98 and the plane
-// records +0x180 (56 bytes each: width, height, .., offset +0x18, bytes per row +0x20). Two-plane surfaces only:
+// records +0x180 (56 bytes each: width, height, .., offset +0x18, bytes per row +0x20, bytes per element +0x30).
 // a packed one leaves no plane record in this layout.
 class KernelSurface {
   struct Object : OSObject {
@@ -295,7 +295,7 @@ class KernelSurface {
   Object *object = nullptr;
   uint32_t id = 0;
   OSObject *table[Capacity] = {};
-  uint64_t planes[14] = {};
+  uint64_t planes[21] = {};
   IOLock tableLock;
 public:
   SurfaceDescriptor *memory = nullptr;
@@ -318,6 +318,7 @@ public:
       planes[7 * p + 1] = pixels.rows(p);
       planes[7 * p + 3] = pixels.planes[p].offset;
       planes[7 * p + 4] = pixels.planes[p].stride;
+      planes[7 * p + 6] = pixels.bytesPerElement(p) | 0x01010000;
     }
     const uint64_t *records = planes;
     put(0x180, records);
@@ -387,7 +388,8 @@ Bytes accessUnit(bool first)
     output.insert(output.end(), std::begin(bytes), std::end(bytes));
   };
   if (first) {
-    nal(encfixture::sps);
+    if (iris.preparedSettings.fullRange) nal(encfixture::fullRangeSps);
+    else nal(encfixture::sps);
     nal(encfixture::pps);
     nal(encfixture::idr0);
     // Large synthetic NAL for fragmentation. This tests the wire and slice
@@ -398,11 +400,16 @@ Bytes accessUnit(bool first)
 }
 
 const hevcfixture::Fixture hevcMain(8, false, 1920, 1088, 150, 8, 0);
+const hevcfixture::Vui hevcFullRangeVui{.fullRange = true};
+const hevcfixture::Fixture hevcFullRange(8, false, 1920, 1088, 150, 8, 0, &hevcFullRangeVui);
 Bytes hevcAccessUnit(bool first)
 {
   static const hevcfixture::Fixture main10(10, false, 1920, 1088, 150, 8, 0);
   static const hevcfixture::Fixture uhd(8, false, 3840, 2176, 150, 16, 0);
-  const auto &fixture = iris.outputMain10 ? main10 : iris.preparedGeometry.width == 3840 ? uhd : hevcMain;
+  static const hevcfixture::Fixture uhdFullRange(8, false, 3840, 2176, 150, 16, 0, &hevcFullRangeVui);
+  const bool fullRange = iris.preparedSettings.fullRange;
+  const auto &fixture = iris.outputMain10 ? main10 : iris.preparedGeometry.width == 3840 ? (fullRange ? uhdFullRange : uhd)
+                                                                                      : (fullRange ? hevcFullRange : hevcMain);
   Bytes output;
   const auto append = [&](const Bytes &nal) {
     output.insert(output.end(), {0, 0, 1});
@@ -493,7 +500,7 @@ int piano_video_native_encoder_submit(uint32_t sid,const uint8_t *raw,uint32_t s
   iris.check(sid);
   assert(!sourceLocked && !iris.paused && timestamp && size == iris.preparedGeometry.rawBytes);
   if (paddedSource) {
-    paddedSource->checkRaw(raw, iris.preparedGeometry);
+    paddedSource->checkRaw(raw, iris.preparedGeometry, iris.preparedSettings.fullRange);
   } else if (sourceFormat == enc::kBgra || sourceFormat == enc::k420f) {
     const uint8_t bgraY[2][2] = {{63,173},{32,235}};
     const uint8_t fullY[] = {16,235}, bgraUV[] = {128,128}, fullUV[] = {16,240};
@@ -731,10 +738,11 @@ struct Harness {
     if (tenBit) assert(p.integer(format) == enc::kX420);
     else {
       const auto formats = p.references(format, false);
-      assert(formats && formats->size() == 3);
+      assert(formats && formats->size() == 4);
       assert(p.integer((*formats)[0]) == enc::k420v);
       assert(p.integer((*formats)[1]) == enc::k420f);
-      assert(p.integer((*formats)[2]) == enc::kBgra);
+      assert(p.integer((*formats)[2]) == enc::kf420);
+      assert(p.integer((*formats)[3]) == enc::kBgra);
     }
     assert(p.integer(p.key(p.top, "Width").value()) == width);
     assert(p.integer(p.key(p.top, "Height").value()) == height);
@@ -1698,7 +1706,7 @@ void directIOSurfaceInput() {
     h.create();
     const uint32_t format = reason == Fallback::Bgra ? enc::kBgra : reason == Fallback::Full420 ? enc::k420f
                            : reason == Fallback::FullF420 ? enc::kf420 : enc::k420v;
-    const auto *layout = reason == Fallback::Bgra || reason == Fallback::Stride ? nullptr : &geometry;
+    const auto *layout = reason == Fallback::Bgra || reason == Fallback::FullF420 || reason == Fallback::Stride ? nullptr : &geometry;
     const EncoderSurfaceFixture pixels(geometry.width, geometry.height, format, 64, false, false, layout);
     const auto record = pixels.record(SurfaceID);
     paddedSource = &pixels;
@@ -1719,6 +1727,56 @@ void directIOSurfaceInput() {
   iris.directEnabled = true;
   IOMemoryDescriptor::allowDirectInputMap = false;
   puts("VT direct IOSurface input PASS: 420v through EBD, x420 through CLOSE, eight staging fallbacks");
+}
+
+void planarFullRangeInput() {
+  iris.args = HevcEnabled;
+  IOMemoryDescriptor::allowDirectInputMap = true;
+  for (const bool hevc : {false, true}) {
+    Harness h;
+    h.create(hevc);
+    if (hevc) h.control(cc("epfr"), 0);
+    const auto copySubmits = iris.copySubmits.load(), directSubmits = iris.directSubmits.load();
+    const EncoderSurfaceFixture planar(geometry.width, geometry.height, enc::kf420, 64, true, true);
+    const EncoderSurfaceFixture limited(geometry.width, geometry.height, enc::k420v, 128, false, false, &geometry);
+    for (const auto *pixels : {&planar, &limited}) {
+      const auto record = pixels->record(SurfaceID);
+      paddedSource = pixels;
+      paddedRecord = &record;
+      assert(!h.send(h.frame(), SurfaceID));
+      h.expect(cc("efrm"), 0);
+      const auto [id, bytes] = h.emission(0, pixels == &planar);
+      assert(iris.preparedSettings.fullRange && iris.directSubmits == directSubmits);
+      const auto sample = child({0, bytes.data(), uint32_t(bytes.size())}, cc("sbuf"));
+      const auto ext = child(child(child(sample, cc("fdsc")), cc("extn")), cc("dict"));
+      Atom desc, config;
+      assert(vtcontract::dictionaryEntry(ext.body, ext.size, 49, "", desc));
+      assert(vtcontract::dictionaryEntry(desc.body, desc.size, hevc ? 112 : 105, "", config));
+      const uint8_t *data = nullptr;
+      uint32_t size = 0;
+      assert(vtcontract::plistData(config.body, config.size, data, size));
+      if (hevc) {
+        assert(size == hevcFullRange.hvcc.size() && !memcmp(data, hevcFullRange.hvcc.data(), size));
+        pianovideo::hevc::Vps vps;
+        pianovideo::hevc::Sps sps;
+        assert(pianovideo::hevc::vps(hevcFullRange.vps.data(), hevcFullRange.vps.size(), vps));
+        assert(pianovideo::hevc::sps(hevcFullRange.sps.data(), hevcFullRange.sps.size(), vps, sps, true));
+        assert(sps.color & enc::kColorFullRange);
+      } else {
+        avc::Sps sps;
+        assert(size > 8 && be16(data + 6) <= size - 8);
+        assert(avc::sps(data + 8, be16(data + 6), sps, avc::kWide, true, true) && (sps.color & enc::kColorFullRange));
+      }
+      assert(!h.ack(id));
+      paddedSource = nullptr;
+      paddedRecord = nullptr;
+    }
+    assert(iris.copySubmits == copySubmits + 2 && !sourceLocked);
+    h.control(cc("einv"), 0);
+    h.waitWorker();
+  }
+  IOMemoryDescriptor::allowDirectInputMap = false;
+  puts("VT f420 full-range PASS: AVC and HEVC samples, mixed-range input staged, direct RAW untouched");
 }
 
 void paddedIOSurfaceInput() {
@@ -2080,7 +2138,7 @@ void borrowedSourceInput(bool kernelRung) {
             [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.plane(1, 0, f.width / 2 + 2); },          // chroma is not the session's
             [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.put(0x90, uint64_t(f.activeEnd() - 1)); }, // last active row outside
             [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x88, uint64_t(1)); },                 // record past its descriptor
-            [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x98, uint32_t(3)); },                 // planar: no two-plane record
+            [](KernelSurface &k, const EncoderSurfaceFixture &f) { k.put(0x98, uint32_t(f.planeCount == 3 ? 2 : 3)); },
             [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x80, cc("y420")); },                  // a format the encoder has not
             [](KernelSurface &k, const EncoderSurfaceFixture &) { k.put(0x80, cc("x420")); },                  // 10-bit on an 8-bit session
           };
@@ -2241,6 +2299,7 @@ int main(int argc, char **argv)
   convertedInput();
   paddedIOSurfaceInput();
   directIOSurfaceInput();
+  planarFullRangeInput();
   borrowedSourceInput(true);   // before abortAndQuarantine, which leaves the model's Iris slot poisoned
   abortAndQuarantine();
   assert(unlocks == locks && releases + stranded == leases && !sourceLocked);

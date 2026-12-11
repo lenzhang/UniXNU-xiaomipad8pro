@@ -20,10 +20,8 @@ namespace enc
 {
 constexpr uint32_t k420v = 0x34323076, k420f = 0x34323066, kBgra = 0x42475241;
 constexpr uint32_t kX420 = 0x78343230;   // kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-// Full-range 8-bit 4:2:0 under either spelling of its OSType: '420f' and the byte-swapped 'f420'. A record is still
-// required to be the two-plane (NV12) shape whatever it says here, so a three-plane planar buffer never reads as one.
-constexpr uint32_t kf420 = 0x66343230;
-constexpr bool fullRange420(uint32_t format) { return format == k420f || format == kf420; }
+constexpr uint32_t kf420 = 0x66343230;   // kCVPixelFormatType_420YpCbCr8PlanarFullRange (Y, Cb, Cr)
+constexpr bool isFullRange(uint32_t format) { return format == k420f || format == kf420; }
 
 constexpr bool valid420Dimensions(uint32_t width, uint32_t height)
 {
@@ -60,6 +58,22 @@ constexpr bool biPlanarInputFits(InputPlane y, InputPlane uv, uint32_t width, ui
 constexpr bool bgraInputFits(InputPlane plane, uint32_t width, uint32_t height, uint64_t size)
 {
   return plane.stride % 4 == 0 && planeFits(plane.offset, plane.stride, height, uint64_t(width) * 4, size);
+}
+
+constexpr bool planarInputFits(const InputPlane (&planes)[3], uint32_t width, uint32_t height, uint64_t size)
+{
+  if (!valid420Dimensions(width, height)) return false;
+  uint64_t ends[3]{};
+  for (unsigned i = 0; i < 3; ++i) {
+    const auto [offset, stride] = planes[i];
+    const uint32_t rows = i ? height / 2 : height;
+    const uint32_t rowBytes = i ? width / 2 : width;
+    if (!planeFits(offset, stride, rows, rowBytes, size)) return false;
+    ends[i] = offset + (rows - 1) * stride + rowBytes;
+    for (unsigned j = 0; j < i; ++j)
+      if (ends[j] > offset && ends[i] > planes[j].offset) return false;
+  }
+  return true;
 }
 
 // Require one explicit enable token on the merged boot line. Bare or conflicting keys leave E1 off.
@@ -139,14 +153,14 @@ enum : uint32_t { BufBitstream = 1, BufRaw = 2, BufDpb = 6, BufBin = 7, BufLine 
 // Picture types of HFI_PROP_PICTURE_TYPE (gen2): IDR 1, P 2, B 4, I 8.
 enum : uint32_t { PictureIdr = 1, PictureP = 2, PictureB = 4, PictureI = 8 };
 constexpr uint32_t kColorInfoUnspecified = 0x14000003;   // matrix reserved (3), video format unspecified (5 << 26)
+constexpr uint32_t kColorFullRange = 1u << 25;
 // HFI transfer/primaries/matrix values for the HDR container (iris_hfi_common.h:57,80,82,95).
 constexpr uint32_t TransferPq = 16, TransferHlg = 18, PrimariesBt2020 = 9, MatrixBt2020NonConstant = 9;
 // iris_hfi_gen2_get_color_info (packet.c:79-90) at the shipped shape: video format unspecified,
-// limited range, video-signal-type present with full-range clear (the 420v contract). transfer 0
-// keeps today's unspecified information set; a transfer implies a described BT.2020 container.
-constexpr uint32_t colorInfo(uint32_t transfer, uint32_t primaries, uint32_t matrixCoeff)
+// video-signal-type present. Transfer 0 keeps the color description unspecified.
+constexpr uint32_t colorInfo(uint32_t transfer, uint32_t primaries, uint32_t matrixCoeff, bool fullRange = false)
 {
-  const uint32_t base = kColorInfoUnspecified | (1u << 29);
+  const uint32_t base = kColorInfoUnspecified | (1u << 29) | (fullRange ? kColorFullRange : 0);
   return transfer ? ((base & ~0xffu) | matrixCoeff | (1u << 24) | (transfer << 8) | (primaries << 16)) : base;
 }
 constexpr uint32_t kFlagLast = 0x10000000, kFlagReadonly = 0x10, kFlagReleaseDone = 1, kHostNonSecure = 0x200;
@@ -375,7 +389,7 @@ struct Settings {
   uint32_t transfer = 0, primaries = 0, matrixCoeff = 0;   // 0 = the unspecified limited contract
   unsigned frames = 10;
   uint32_t codec = CodecEncodeAvc;
-  bool tenBit = false;
+  bool tenBit = false, fullRange = false;
 };
 
 // The native session's envelope: fps 1..60, RC VBR/CBR/CQ (OFF refused), the profile/level/entropy tables, bitrate at the

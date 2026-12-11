@@ -35,22 +35,44 @@ inline void copyBiPlanarInput(const InputView &src, uint8_t *raw, const Geometry
   }
 }
 
-inline void scaleFullRange420(const InputView &src, uint8_t *raw, const Geometry &g)
+inline void copyPlanarInput(const InputView &src, uint8_t *raw, const Geometry &g)
+{
+  const auto [yOffset, yStride] = src.planes[0];
+  const auto [cbOffset, cbStride] = src.planes[1];
+  const auto [crOffset, crStride] = src.planes[2];
+  for (unsigned row = 0; row < g.height; ++row)
+    memcpy(raw + row * g.stride, src.data + yOffset + row * yStride, g.width);
+  for (unsigned row = 0; row < g.height / 2; ++row) {
+    const auto *cb = src.data + cbOffset + row * cbStride;
+    const auto *cr = src.data + crOffset + row * crStride;
+    auto *out = raw + g.uvOffset + row * g.stride;
+    for (unsigned x = 0; x < g.width / 2; ++x) {
+      out[2 * x] = cb[x];
+      out[2 * x + 1] = cr[x];
+    }
+  }
+}
+
+inline void scale420Range(uint8_t *raw, const Geometry &g, bool toFull)
 {
   for (unsigned row = 0; row < g.height; ++row) {
-    const auto *in = src.data + src.planes[0].offset + row * src.planes[0].stride;
     auto *out = raw + row * g.stride;
-    for (unsigned x = 0; x < g.width; ++x)
-      out[x] = uint8_t(16 + (in[x] * 219 + 127) / 255);
+    for (unsigned x = 0; x < g.width; ++x) {
+      const int sample = out[x];
+      const int limited = sample < 16 ? 16 : sample > 235 ? 235 : sample;
+      out[x] = toFull ? uint8_t(((limited - 16) * 255 + 109) / 219) : uint8_t(16 + (sample * 219 + 127) / 255);
+    }
   }
   const unsigned uvBytes = chromaSamples(g.width) * 2;
   for (unsigned row = 0; row < chromaSamples(g.height); ++row) {
-    const auto *in = src.data + src.planes[1].offset + row * src.planes[1].stride;
     auto *out = raw + g.uvOffset + row * g.stride;
-    // CoreVideo's 420f chroma is [1,255], centered on 128. Map 0 to
-    // the same lower endpoint as 1 to keep out-of-range input bounded.
-    for (unsigned x = 0; x < uvBytes; ++x)
-      out[x] = uint8_t(16 + ((in[x] ? in[x] - 1 : 0) * 224 + 127) / 254);
+    // CoreVideo full-range chroma spans [1,255], with neutral at 128.
+    for (unsigned x = 0; x < uvBytes; ++x) {
+      const int sample = out[x];
+      const int limited = sample < 16 ? 16 : sample > 240 ? 240 : sample;
+      out[x] = toFull ? uint8_t(1 + ((limited - 16) * 254 + 112) / 224)
+                      : uint8_t(16 + ((sample ? sample - 1 : 0) * 224 + 127) / 254);
+    }
   }
 }
 
@@ -98,15 +120,20 @@ inline bool validEncoderInput(const InputView &src, bool tenBit)
   if (!src.data || src.bytes > UINTPTR_MAX - uintptr_t(src.data) || !src.planes) return false;
   if (!tenBit && src.format == kBgra)
     return src.planeCount == 1 && bgraInputFits(src.planes[0], src.width, src.height, src.bytes);
+  if (!tenBit && src.format == kf420) {
+    if (src.planeCount != 3) return false;
+    const InputPlane planes[] = {src.planes[0], src.planes[1], src.planes[2]};
+    return planarInputFits(planes, src.width, src.height, src.bytes);
+  }
   if (tenBit ? src.format != kX420 || !valid420Dimensions(src.width, src.height)
-             : src.format != k420v && !fullRange420(src.format)) return false;
+             : src.format != k420v && src.format != k420f) return false;
   return src.planeCount == 2 &&
          biPlanarInputFits(src.planes[0], src.planes[1], src.width, src.height, tenBit ? 2 : 1, src.bytes);
 }
 
 // Stage only active samples into Iris RAW, with independently checked source
 // and destination strides. The source may end at its last active byte.
-inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapacity, const Geometry &g)
+inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapacity, const Geometry &g, bool fullRange = false)
 {
   const unsigned sampleBytes = g.tenBit ? 2 : 1;
   if (src.width != g.width || src.height != g.height || !validEncoderInput(src, g.tenBit) ||
@@ -118,14 +145,15 @@ inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapac
                  uint64_t(chromaSamples(g.width)) * 2 * sampleBytes, g.rawBytes)) return false;
 
   // Snapshot plane metadata before clearing the output, including its padding.
-  const bool bgra = src.format == kBgra;
-  const InputPlane planes[] = {src.planes[0], bgra ? InputPlane{} : src.planes[1]};
+  InputPlane planes[3]{};
+  for (unsigned i = 0; i < src.planeCount; ++i) planes[i] = src.planes[i];
   InputView input = src;
   input.planes = planes;
   memset(raw, 0, g.rawBytes);
-  if (bgra) convertBgra420(input, raw, g);
-  else if (fullRange420(src.format)) scaleFullRange420(input, raw, g);
+  if (src.format == kBgra) convertBgra420(input, raw, g);
+  else if (src.format == kf420) copyPlanarInput(input, raw, g);
   else copyBiPlanarInput(input, raw, g);
+  if (!g.tenBit && fullRange != isFullRange(src.format)) scale420Range(raw, g, fullRange);
   return true;
 }
 
@@ -158,6 +186,7 @@ struct FramedSample {
 class AvcFraming {
   avc::Config format;
   uint32_t profileIdc = 100, levelIdc = 50, sessionMaxAnnexB = kAvc1080p.bitstreamBytes;
+  bool fullRange = false;
   Geometry expected;
 
 public:
@@ -175,6 +204,7 @@ public:
     expected = g;
     sessionMaxAnnexB = g.bitstreamBytes ? g.bitstreamBytes : kAvc1080p.bitstreamBytes;
   }
+  void expectFullRange(bool full) { fullRange = full; }
   static constexpr uint32_t MaxAnnexB = kWorst.bitstreamBytes;
   static constexpr uint32_t MaxNals = 64;
   static constexpr uint32_t MaxAvcc = MaxAnnexB + MaxNals;
@@ -210,9 +240,10 @@ public:
       const uint8_t type = p[0] & 31;
       const bool reference = (p[0] & 0x60) != 0;
       if (type == 7) {
-        if (havePicture || incoming.spsBytes || !reference || !avc::sps(p, n, incoming.s, avc::kWide, true)) return {};
+        if (havePicture || incoming.spsBytes || !reference || !avc::sps(p, n, incoming.s, avc::kWide, true, fullRange)) return {};
         const auto &s = incoming.s;
-        if (s.profile != profileIdc || s.level != levelIdc || s.codedWidth != expected.codedWidth ||
+        if (bool(s.color & kColorFullRange) != fullRange || s.profile != profileIdc || s.level != levelIdc ||
+            s.codedWidth != expected.codedWidth ||
             s.codedHeight != expected.codedHeight || s.width != expected.width || s.height != expected.height ||
             s.left || s.top || s.right || s.bottom != expected.codedHeight - expected.height)
           return {};
