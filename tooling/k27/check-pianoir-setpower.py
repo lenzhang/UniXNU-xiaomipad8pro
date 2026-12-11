@@ -15,7 +15,7 @@ three out-of-line callees that deref the map, and (b) any inlined ldr/str throug
 setPowerState. Only setPowerState is audited: run() maps first and transmits are gated by gBusUp, which only a
 successful bring-up sets.
 
-Symbol mode (a relocatable PianoIR.o, the build gate): llvm-objdump -dr; the callees by their local symbols
+Symbol mode (a relocatable PianoIR.o, the build gate): the callees by their local symbols
 (12_GLOBAL__N_1 geniClocks/programS7Clock/releaseVotes), the guard loads by the gGcc anchor relocations (clang
 emits gGccE.0/gGccE.1 per-field anchors; both are null iff unmapped).
 
@@ -34,6 +34,7 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
+from kext_object import TextObject
 
 GENICLOCKS = '__ZN12_GLOBAL__N_110geniClocksEv'
 PROGRAMS7CLOCK = '__ZN12_GLOBAL__N_114programS7ClockEv'
@@ -43,20 +44,19 @@ GCC_ANCHOR = 'gGccE'   # both gGccE.0 (the map object) and gGccE.1 (its va field
 CALLEES = {GENICLOCKS: 'geniClocks', PROGRAMS7CLOCK: 'programS7Clock', RELEASEVOTES: 'releaseVotes'}
 MAX_PROLOGUE = 16   # instructions of prologue searched for the state dispatch
 
-RE_ADRP_ABS = re.compile(r'adrp (x\d+), 0x([0-9a-f]+)$')     # llvm-objdump: absolute page target
+RE_ADRP_ABS = re.compile(r'adrp (x\d+), 0x([0-9a-f]+)$')     # absolute page target in synthetic fixtures
 RE_ADRP_REL = re.compile(r'adrp (x\d+), #?(-?\d+)$')           # llvm-mc: signed byte displacement
 RE_LD = re.compile(r'(?:ld|st)(?:ur)?[rbh]?\s+(w\d+|x\d+), \[(x\d+)(?:, (?:#)?(?:0x[0-9a-f]+|-?\d+))?'
                    r'(?:, [a-z0-9 #]+)?\]$')
 RE_CBXZ = re.compile(r'cb(n?z) ((?:w|x)\d+)')
-RE_TBXZ = re.compile(r'tb(n?z) (w\d+), #\d+')
-RE_BL_ABS = re.compile(r'bl 0x[0-9a-f]+$')
+RE_TBXZ = re.compile(r'tb(n?z) ([wx]\d+), #\d+')
 RE_BL_REL = re.compile(r'bl #?(-?\d+)$')
 RE_BR_ABS = re.compile(r'b(?:\.\w+)? (0x[0-9a-f]+)$')
 RE_BR_REL = re.compile(r'b(?:\.\w+)? #?(-?\d+)$')
 RE_CBXZ_T_ABS = re.compile(r'cb(?:n?z) (?:(?:w|x)\d+), (0x[0-9a-f]+)$')
 RE_CBXZ_T_REL = re.compile(r'cb(?:n?z) (?:(?:w|x)\d+), #?(-?\d+)$')
 RE_TBXZ_T_ABS = re.compile(r'tb(?:n?z) w\d+, #\d+, (0x[0-9a-f]+)$')
-RE_TBXZ_T_REL = re.compile(r'tb(?:n?z) w\d+, #\d+, #?(-?\d+)$')
+RE_TBXZ_T_REL = re.compile(r'tb(?:n?z) [wx]\d+, #\d+, #?(-?\d+)$')
 RE_CMP1 = re.compile(r'cmp [wx]1, #1$')
 RE_MOVZ = re.compile(r'movz? w(\d+), #(?:0x2010|8208)\b')
 RE_MOVK = re.compile(r'movk w(\d+), #(?:0x)?5, lsl #16')
@@ -191,7 +191,9 @@ def dst_reg(text):
 
 def adrp_of(text, addr, mode, relocs):
     """adrp reg -> (number, page value): an anchor name in symbol mode, a page address in KC mode."""
-    m = RE_ADRP_ABS.match(text) if mode == 'symbol' else RE_ADRP_REL.match(text)
+    m = RE_ADRP_REL.match(text)
+    if mode == 'symbol' and not m:
+        m = RE_ADRP_ABS.match(text)
     if not m:
         return None
     if mode == 'symbol':
@@ -338,7 +340,7 @@ def call_sites(fn, mode, relocs):
     for b in fn.blocks:
         for addr, text in b.insns:
             if mode == 'symbol':
-                if RE_BL_ABS.match(text) and relocs.get(addr, {}).get('BRANCH26') in CALLEES:
+                if text.startswith('bl ') and relocs.get(addr, {}).get('BRANCH26') in CALLEES:
                     sites.append((addr, CALLEES[relocs[addr]['BRANCH26']], b))
             else:
                 m = RE_BL_REL.match(text)
@@ -385,34 +387,18 @@ def audit(fn, mode, relocs=None, verbose=False):
 
 
 # ---------------------------------------------------------------------------------------------------------- symbol mode
-RE_FUNC = re.compile(r'^([0-9a-f]+) <(.+)>:$')
-RE_RELOC = re.compile(r'^\s*([0-9a-f]+):\s+ARM64_RELOC_(\S+)\s+(\S+)')
-RE_INSN = re.compile(r'^\s*([0-9a-f]+):\s+(\S.*)$')
-ANGLE = re.compile(r' <[^>]*>')
-
-
-def symbol_functions(path):
-    dis = subprocess.run(['xcrun', 'llvm-objdump', '-dr', '--no-show-raw-insn', str(path)],
-                         capture_output=True, text=True, check=True).stdout
-    functions, relocs = {}, {}
-    current = None
-    for line in dis.split('\n'):
-        m = RE_FUNC.match(line)
-        if m:
-            current = Function(m.group(2), int(m.group(1), 16))
-            current.items = []
-            functions[current.name] = current
-            continue
-        m = RE_RELOC.match(line)
-        if m:
-            relocs.setdefault(int(m.group(1), 16), {})[m.group(2)] = m.group(3)
-            continue
-        m = RE_INSN.match(line)
-        if m and current is not None:
-            current.items.append((int(m.group(1), 16), strip_comment(ANGLE.sub('', m.group(2)))))
-    for fn in functions.values():
-        fn.blocks = build_blocks(fn.items, fn.start, absolute=True).blocks
-    return functions, relocs
+def object_function(path):
+    obj = TextObject(path)
+    start = obj.functions.get(SETPOWERSTATE)
+    if start is None:
+        sys.exit(f'pianoir setpower audit: {SETPOWERSTATE} is not in {path}')
+    relocs = {}
+    names = {2: 'BRANCH26', 3: 'PAGE21', 4: 'PAGEOFF12', 5: 'GOT_LOAD_PAGE21'}
+    for address, kind, symbol in obj.relocations:
+        if kind in names:
+            relocs.setdefault(address, {})[names[kind]] = symbol
+    pcs, texts = decode_text(obj.code(start), start)
+    return build_blocks(list(zip(pcs, texts)), start, absolute=False), relocs
 
 
 # ------------------------------------------------------------------------------------------------------------- KC mode
@@ -438,7 +424,10 @@ def kc_text(path):
                     if s['segment'] == '__TEXT_EXEC' and s['name'] == '__text'), None)
     if section is None:
         sys.exit('pianoir setpower audit: no __TEXT_EXEC __text in the PianoIR entry')
-    raw = kc.data[section['fileoff']:section['fileoff'] + section['size']]
+    return decode_text(kc.section_data(section), section['va'])
+
+
+def decode_text(raw, address):
     mc = find_llvm_mc()
     if not mc:
         sys.exit('pianoir setpower audit: llvm-mc not found (set PIANOIR_LLVM_MC)')
@@ -451,7 +440,7 @@ def kc_text(path):
         lines = [strip_comment(l) for l in out.splitlines() if l.strip()]
         if len(lines) != len(chunk) // 4:
             sys.exit(f'pianoir setpower audit: llvm-mc decoded {len(lines)} of {len(chunk) // 4} words')
-        pcs += [section['va'] + base + 4 * i for i in range(len(lines))]
+        pcs += [address + base + 4 * i for i in range(len(lines))]
         texts += lines
     return pcs, texts
 
@@ -592,10 +581,7 @@ def main():
         label = f'KC PianoIR entry setPowerState at {fn.start:#x}'
         sites, findings = audit(fn, 'kc', {}, args.verbose)
     else:
-        functions, relocs = symbol_functions(args.binary)
-        fn = functions.get(SETPOWERSTATE)
-        if fn is None:
-            sys.exit(f'pianoir setpower audit: {SETPOWERSTATE} is not in {args.binary}')
+        fn, relocs = object_function(args.binary)
         label = f'{args.binary.name} setPowerState'
         sites, findings = audit(fn, 'symbol', relocs, args.verbose)
     touches = ', '.join(f'{c} at {a:#x}' for a, c, _ in sites)

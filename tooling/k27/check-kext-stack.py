@@ -12,9 +12,30 @@ the camera thread's sequence overflowed it on 2026-11-13 (c3rp: `Invalid kernel 
 substring of the mangled name. Prints the path; exit 1 when it is deeper than --max.
 """
 import argparse
-import re
+from bisect import bisect_right
+from struct import iter_unpack
 import subprocess
 import sys
+
+from kext_object import TextObject
+from kc_native import signed
+
+
+def stack_frame(code):
+    frame = 0
+    indirect = False
+    for word, in iter_unpack('<I', code):
+        if word & 0xff8003ff == 0xd10003ff:  # sub sp, sp, #imm{, lsl #12}
+            frame += ((word >> 10) & 0xfff) << (12 if word & (1 << 22) else 0)
+        if word & 0x3bc003e0 == 0x298003e0:  # stp, pre-indexed with sp as base
+            width = word >> 30
+            shift = width + 2 if word & (1 << 26) else (width >> 1) + 2
+            frame += max(0, -signed((word >> 15) & 0x7f, 7)) << shift
+        if (word & 0xfffffc1f == 0xd63f0000                    # blr
+                or word & 0xfffff81f == 0xd63f081f             # blraaz / blrabz
+                or word & 0xfffff800 == 0xd73f0800):           # blraa / blrab
+            indirect = True
+    return frame, indirect
 
 
 def main():
@@ -25,33 +46,22 @@ def main():
     parser.add_argument('--max', type=int, default=0)
     parser.add_argument('--brief', action='store_true', help='one line per entry (the path only when over --max)')
     args = parser.parse_args()
-    dis = subprocess.run(['xcrun', 'llvm-objdump', '-dr', '--no-show-raw-insn', args.object], capture_output=True, text=True,
-                         check=True).stdout
-    frame, calls, indirect, fn = {}, {}, set(), None
-    for line in dis.split('\n'):
-        m = re.match(r'^[0-9a-f]+ <(.+)>:', line)
-        if m:
-            fn = None if m.group(1).startswith('ltmp') else m.group(1)
-            if fn:
-                frame.setdefault(fn, 0)
-                calls.setdefault(fn, set())
-            continue
-        if not fn:
-            continue
-        m = re.search(r'\bsub\s+sp, sp, #(0x[0-9a-f]+|\d+)(, lsl #12)?', line)
-        if m:
-            frame[fn] += int(m.group(1), 0) << (12 if m.group(2) else 0)
-        m = re.search(r'\bstp\s+[xdq]\d+, [xdq]\d+, \[sp, #-(0x[0-9a-f]+|\d+)\]!', line)
-        if m:
-            frame[fn] += int(m.group(1), 0)
-        m = re.search(r'ARM64_RELOC_BRANCH26\s+(\S+)', line)
-        if m:
-            calls[fn].add(m.group(1))
-        if re.search(r'\bblr(aa|ab|aaz|abz)?\b', line):
-            indirect.add(fn)
+    obj = TextObject(args.object)
+    frames, edges = {}, {}
+    for start in obj.functions.values():
+        if start not in frames:
+            frames[start] = stack_frame(obj.code(start))
+            edges[start] = set()
+    for address, kind, target in obj.relocations:
+        if kind == 2:  # ARM64_RELOC_BRANCH26
+            start = obj.boundaries[bisect_right(obj.boundaries, address) - 1]
+            if start in edges:
+                edges[start].add(target)
+    frame = {name: frames[start][0] for name, start in obj.functions.items()}
     targets = [t for t in args.indirect.split(',') if t]
-    for f in indirect:
-        calls[f] |= {k for k in frame for t in targets if t in k}
+    indirect = {name for name in frame if any(target in name for target in targets)}
+    calls = {name: edges[start] | (indirect if frames[start][1] else set())
+             for name, start in obj.functions.items()}
     memo = {}
 
     def depth(f, seen):
