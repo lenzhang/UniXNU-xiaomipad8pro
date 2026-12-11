@@ -183,7 +183,8 @@ int main()
 }
 ''')
 binary = build / 'direct_fallback_host'
-subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+checks = ['-O2'] if os.environ.get('PIANO_VIDEO_HOST_RELEASE') == '1' else [
+    '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', *checks,
                 '-I', str(video), '-I', str(video / 'tests'), '-I', str(video.parent / 'include'), str(unit), '-o', str(binary)], check=True)
 subprocess.run([str(binary)], check=True)

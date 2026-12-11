@@ -26,7 +26,8 @@ include("iris.inc", kernel, "  pianoirq::SpiLine line", "  // PianoA830's DRV-2 
 include("worker.inc", kernel, 'extern "C" uint32_t piano_video_native_arm(void) {',
         'extern "C" int piano_video_native_frame_release')
 binary = build / "irq_mmio_host"
-subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-I", build, "-I", video / "tests",
+checks = ["-O2"] if os.environ.get("PIANO_VIDEO_HOST_RELEASE") == "1" else [
+    "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-Wall", "-Wextra", "-Werror", *checks, "-I", build, "-I", video / "tests",
                 str(tests / "irq_mmio_host.cpp"), "-o", binary], check=True)
 sys.exit(subprocess.run([binary]).returncode)

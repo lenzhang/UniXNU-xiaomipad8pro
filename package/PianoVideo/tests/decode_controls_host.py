@@ -81,6 +81,8 @@ void directOid(sysctl_oid &oid,const char *name,int flags,const char *fmt,const 
 }
 ''')
 binary = build / 'decode_controls_host'
-subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
+checks = ['-O2'] if os.environ.get('PIANO_VIDEO_HOST_RELEASE') == '1' else [
+    '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror', *checks,
                 '-I', str(video), str(unit), '-o', str(binary)], check=True)
 subprocess.run([str(binary)], check=True)

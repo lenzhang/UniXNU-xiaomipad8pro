@@ -9,6 +9,9 @@ build_dir=$(mktemp -d "${TMPDIR:-/tmp}/piano-video-host.XXXXXX")
 trap 'rm -r -- "$build_dir"' EXIT
 
 checks=(-O1 -g -Wall -Wextra -Werror '-fsanitize=address,undefined' -fno-sanitize-recover=all)
+if [ "${PIANO_VIDEO_HOST_RELEASE:-0}" = 1 ]; then
+  checks=(-O2 -Wall -Wextra -Werror)
+fi
 export ASAN_OPTIONS="${ASAN_OPTIONS:-halt_on_error=1}"
 export UBSAN_OPTIONS="halt_on_error=1${UBSAN_OPTIONS:+:$UBSAN_OPTIONS}"
 
@@ -38,7 +41,7 @@ run_video_test() {
       python3 "package/PianoVideo/tests/$test.py" "$build_dir"
       ;;
     avc_4k_files_host)
-      xcrun clang++ -std=c++17 -arch arm64 -mmacosx-version-min=15.0 -O1 -g -Wall -Wextra -Werror -Wno-deprecated-declarations \
+      xcrun clang++ -std=c++17 -arch arm64 -mmacosx-version-min=15.0 "${checks[@]}" -Wno-deprecated-declarations \
         -fobjc-arc -I package/PianoVideo tooling/native/video-avc-audit.mm -framework Foundation -framework AVFoundation \
         -framework CoreFoundation -framework CoreMedia -framework CoreVideo -o "$build_dir/video-avc-audit"
       python3 package/PianoVideo/tests/avc_4k_files_host.py "$build_dir/video-avc-audit"
