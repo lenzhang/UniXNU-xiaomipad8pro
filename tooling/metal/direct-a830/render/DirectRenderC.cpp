@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectRenderC.h"
 #include "DirectRenderEngine.hpp"
+#include "DirectMetalBackend.hpp"
+#include "../transport.hpp"
+#include "NativeAdrenoDirectShared.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -164,6 +167,27 @@ rop::StencilDescriptor stencil(const piano_render_stencil& state)
 }
 
 } // namespace
+
+MetalBackend::MetalBackend(mach_port_t service)
+    : transport(a830::detail::open_plugin_iokit(service))
+{
+    NativeAdrenoAbiDeviceInfo info{};
+    IovaWindow upper{};
+    if (transport->query(NativeAdrenoMethodGetDeviceInfo, info) != kIOReturnSuccess ||
+        !native_adreno_direct_partition(info.va_start, info.va_size, 4096, &upper.base, &upper.bytes))
+        throw std::runtime_error("cannot partition the shared PianoA830 IOVA window");
+    compute = std::make_unique<Engine>(transport, upper);
+    render = new piano_render_engine{DirectRenderEngine(transport, {info.va_start, upper.base - info.va_start})};
+}
+
+MetalBackend::~MetalBackend() { piano_render_engine_destroy(render); }
+
+RenderBuffer piano::a830::render::unwrap(const piano_render_buffer* buffer)
+{
+    return buffer ? buffer->value : RenderBuffer{};
+}
+
+DirectRenderEngine& piano::a830::render::unwrap(piano_render_engine* engine) { return ref(engine).value; }
 
 int piano_render_enabled(void) { return enabled(); }
 const char* piano_render_last_error(void) { return error.data(); }

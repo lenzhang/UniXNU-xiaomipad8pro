@@ -35,6 +35,7 @@ public:
     uint64_t size() const noexcept;
     uint64_t gpu_address() const noexcept;
     std::span<std::byte> contents() const noexcept;
+    Buffer compute_binding(Engine& engine, bool read_only = false) const;
 
 private:
     explicit RenderBuffer(std::shared_ptr<detail::Allocation> allocation)
@@ -48,6 +49,12 @@ struct BufferView {
     RenderBuffer buffer;
     uint64_t offset = 0;
     uint64_t length = 0; // Zero selects the rest of the buffer.
+};
+
+struct Blit {
+    BufferView source, destination;
+    uint32_t row_bytes, rows = 1, source_pitch = 0, destination_pitch = 0;
+    uint8_t fill = 0; // Only used when source is absent.
 };
 
 struct SurfaceFlags {
@@ -235,6 +242,8 @@ public:
     // not reenter submit on this engine. Returns the final ABI fence or zero
     // for a no-op.
     uint64_t submit(const RenderCommands& commands, const PresentRequest* display = nullptr);
+    uint64_t blit(const Blit& operation);
+    bool lost() const;
 
 private:
     RenderCommands encode_pass(const RenderEncoder& encoder, bool allow_binning);

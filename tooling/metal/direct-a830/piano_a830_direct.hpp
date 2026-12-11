@@ -66,6 +66,7 @@ struct DeviceStatus {
 namespace rt { class AccelerationStructure; }
 
 namespace detail {
+class Transport;
 struct Slice;
 struct Program;
 struct Completion;
@@ -231,6 +232,7 @@ public:
     // The caller owns the open connection and keeps it open through teardown.
     Engine(mach_port_t connection, IovaWindow aperture);
     Engine(SharedTransport transport, IovaWindow aperture);
+    Engine(std::shared_ptr<detail::Transport> transport, IovaWindow aperture);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -240,8 +242,12 @@ public:
     // bindings carry only the existing GPU address, never an extra BO mapping.
     Buffer borrow_buffer(uint64_t address, size_t bytes, std::shared_ptr<const void> owner,
                          bool read_only = false);
+    Buffer borrow_mapped_buffer(uint64_t address, size_t bytes, std::shared_ptr<const void> owner,
+                                void* imported_pages, bool read_only);
     Texture2D borrow_texture_2d(PixelFormat format, const NativeAdrenoDirectImage& image,
                                 std::shared_ptr<const void> owner);
+    Texture2D borrow_texture_2d(PixelFormat format, const NativeAdrenoDirectImage& image,
+                                Buffer buffer);
     Heap allocate_heap(size_t bytes);
     // The caller supplies complete 4 KiB-aligned pages and keeps the mapping
     // alive until the buffer and all dispatches referencing it are released.

@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "DirectRenderC.h"
+#include "DirectRenderEngine.hpp"
+
+namespace piano::a830::render {
+
+// The Metal frontend uses the C encoder ABI and shares its resources with
+// the compute and blit engines through these private C++ handles.
+struct MetalBackend {
+    explicit MetalBackend(mach_port_t service);
+    ~MetalBackend();
+    MetalBackend(const MetalBackend&) = delete;
+    MetalBackend& operator=(const MetalBackend&) = delete;
+
+    std::shared_ptr<a830::detail::Transport> transport;
+    std::unique_ptr<Engine> compute;
+    piano_render_engine* render = nullptr;
+};
+
+RenderBuffer unwrap(const piano_render_buffer* buffer);
+DirectRenderEngine& unwrap(piano_render_engine* engine);
+
+} // namespace piano::a830::render

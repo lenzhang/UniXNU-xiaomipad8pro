@@ -107,6 +107,8 @@ public:
             slot_.poison();
     }
 
+    mach_port_t connection() const noexcept override { return connection_; }
+
     IOReturn call(unsigned selector, const void* input, size_t input_bytes,
                   void* output, size_t* output_bytes) override
     {
@@ -205,6 +207,13 @@ std::shared_ptr<Transport> borrow_iokit(io_connect_t connection)
     // A resource can outlive its frontend engine. Keep the reservation
     // claimed through its arena's last transport reference.
     return std::make_shared<IOKitTransport>(connection, false);
+}
+
+std::shared_ptr<Transport> open_plugin_iokit(mach_port_t service)
+{
+    if (!native_adreno_direct_master_enabled() || !service)
+        throw std::invalid_argument("PianoA830 Direct is disabled or has no accelerator service");
+    return std::make_shared<IOKitTransport>(service, true);
 }
 
 std::shared_ptr<Transport> make_callbacks(SharedTransport callbacks)

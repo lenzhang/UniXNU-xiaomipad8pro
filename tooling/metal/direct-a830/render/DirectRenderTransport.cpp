@@ -337,6 +337,8 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands)
                   "PianoA830 render WaitFence");
         } catch (...) {
             lost = bool(pending);
+            if (lost)
+                memory->transport->abandon();
             throw;
         }
         __asm__ volatile("dmb osh" ::: "memory");

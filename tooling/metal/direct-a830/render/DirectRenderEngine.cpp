@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectRenderTransport.hpp"
 #include "DirectScanoutPresenter.hpp"
+#include "../blit/DirectBlitPm4.hpp"
 #include "../pm4.hpp"
 #include "../sysmem/DirectSysmemPass.hpp"
 #include "../tiler/GmemPass.hpp"
@@ -1090,7 +1091,8 @@ private:
 bool enabled() noexcept
 {
     const auto* setting = std::getenv("PIANO_METAL_DIRECT_RENDER");
-    return setting && std::string_view(setting) == "1";
+    const auto* master = std::getenv("PIANO_METAL_DIRECT");
+    return setting && std::string_view(setting) == "1" && (!master || std::string_view(master) != "0");
 }
 
 Mode environment_mode() noexcept
@@ -1106,6 +1108,13 @@ Mode environment_mode() noexcept
 
 uint64_t RenderBuffer::size() const noexcept { return allocation_ ? allocation_->length : 0; }
 uint64_t RenderBuffer::gpu_address() const noexcept { return allocation_ ? allocation_->address : 0; }
+Buffer RenderBuffer::compute_binding(Engine& engine, bool read_only) const
+{
+    if (!allocation_)
+        return {};
+    return engine.borrow_mapped_buffer(allocation_->address, allocation_->length, allocation_,
+        allocation_->imported ? allocation_->cpu : nullptr, read_only || allocation_->read_only);
+}
 std::span<std::byte> RenderBuffer::contents() const noexcept
 {
     return allocation_ ? std::span(allocation_->cpu, size_t(allocation_->length)) : std::span<std::byte>{};
@@ -1328,6 +1337,65 @@ uint64_t DirectRenderEngine::submit(const RenderCommands& commands, const Presen
         display->swap(*plan, fence, display->source);
     }
     return fence;
+}
+
+uint64_t DirectRenderEngine::blit(const Blit& operation)
+{
+    if (!operation.row_bytes || !operation.rows)
+        return 0;
+    const bool copy = bool(operation.source.buffer);
+    const auto src = range(operation.source);
+    const auto dst = range(operation.destination);
+    const auto src_pitch = operation.source_pitch ? operation.source_pitch : operation.row_bytes;
+    const auto dst_pitch = operation.destination_pitch ? operation.destination_pitch : operation.row_bytes;
+    auto fits = [&](uint64_t bytes, uint32_t pitch) {
+        return pitch >= operation.row_bytes && operation.row_bytes <= bytes &&
+               operation.rows - 1 <= (bytes - operation.row_bytes) / pitch;
+    };
+    if (!fits(dst.bytes, dst_pitch) || (copy && !fits(src.bytes, src_pitch)) ||
+        (!copy && operation.rows != 1))
+        throw std::invalid_argument("direct blit exceeds its buffer view");
+
+    auto commands = std::make_shared<detail::Commands>();
+    commands->device = device_;
+    auto destination = commands->access(operation.destination, write);
+    auto writeback = device_->allocate(sizeof(uint32_t));
+    std::vector accesses{destination, Access{writeback, write}};
+    if (copy) {
+        auto source = commands->access(operation.source, read);
+        if (source.allocation == destination.allocation)
+            accesses.front().flags |= read;
+        else
+            accesses.push_back(std::move(source));
+    }
+    std::vector<a830::blit::BlitBuffer> bounds;
+    for (const auto& access : accesses)
+        bounds.push_back({access.allocation->address, (access.allocation->length + 3) & ~UINT64_C(3)});
+    a830::blit::BlitEncoder encoder(std::move(bounds), {writeback->address, 1}, 65536);
+    if (!copy)
+        encoder.fill_buffer_bytes(dst.iova, operation.row_bytes, operation.fill);
+    else if (src_pitch == operation.row_bytes && dst_pitch == operation.row_bytes)
+        encoder.copy_buffer(src.iova, dst.iova, uint64_t(operation.row_bytes) * operation.rows);
+    else
+        encoder.copy_linear_2d(src.iova, dst.iova, operation.row_bytes, operation.rows, src_pitch, dst_pitch, 1);
+
+    for (const auto& ib : encoder.finish()) {
+        auto command = device_->allocate(ib.size() * sizeof(uint32_t), {}, {}, false, 0, true);
+        std::memcpy(command->cpu, ib.data(), ib.size() * sizeof(uint32_t));
+        auto& chunk = commands->chunks.emplace_back();
+        const Access primary{std::move(command), read};
+        chunk.accesses = accesses;
+        chunk.accesses.push_back(primary);
+        finish_chunk(chunk, *device_->memory, primary, uint32_t(ib.size()));
+    }
+    std::lock_guard order(device_->presentation_order);
+    return device_->execute(commands);
+}
+
+bool DirectRenderEngine::lost() const
+{
+    std::lock_guard lock(device_->queue);
+    return device_->lost;
 }
 
 } // namespace piano::a830::render
