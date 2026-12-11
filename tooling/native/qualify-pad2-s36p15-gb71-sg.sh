@@ -540,12 +540,13 @@ verify_metal_workloads() {
 
 bench_phase() {
     local phase=$1 pro=$2 rc=0 url=''
+    local results=${gb71_results_dir:-$evidence}
     shift 2
     driver_evidence "$phase-before"
     sample_loop "$phase" &
     sampler=$!
     if (( pro == 1 )); then
-        run_cli "$evidence/$phase.console.txt" 1200 "$@" --no-upload --save "$evidence/$phase.gb7" || rc=$?
+        run_cli "$evidence/$phase.console.txt" 1200 "$@" --no-upload --save "$results/$phase.gb7" || rc=$?
     else
         run_cli "$evidence/$phase.console.txt" 1200 "$@" || rc=$?
     fi
@@ -563,7 +564,7 @@ bench_phase() {
         verify_metal_workloads "$evidence/$phase.console.txt" || return 1
     fi
     if (( pro == 1 )); then
-        (( rc == 0 )) && [[ -s $evidence/$phase.gb7 ]]
+        (( rc == 0 )) && [[ -s $results/$phase.gb7 ]]
     else
         (( rc == 0 ))
     fi

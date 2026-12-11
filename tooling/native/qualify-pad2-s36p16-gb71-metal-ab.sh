@@ -30,8 +30,8 @@ run_metal_pair() {
 upload_metal_pair() {
     local phase url rc=0
     for phase in jump1-turnip jump2-direct; do
-        if [[ -s $evidence/$phase.gb7 ]] &&
-           run_cli "$evidence/$phase.upload.txt" 120 --load "$evidence/$phase.gb7" --upload &&
+        if [[ -s $gb71_results_dir/$phase.gb7 ]] &&
+           run_cli "$evidence/$phase.upload.txt" 120 --load "$gb71_results_dir/$phase.gb7" --upload &&
            url=$(grep -Eo 'https://browser[.]geekbench[.]com/v7/(gpu|compute)/[0-9]+' "$evidence/$phase.upload.txt" | tail -1); then
             printf '%s\n' "$url" > "$evidence/$phase.url"
             printf '%s url=%s\n' "$phase" "$url"
@@ -71,7 +71,7 @@ cleanup_ab() {
     stop_child "${sampler:-}"
     stop_child "${awake:-}"
     restore_settings >> "$evidence/restore-settings.log" 2>&1 || rc=1
-    rmdir "$reservation"
+    rmdir "$reservation" || rc=1
     printf 'Evidence retained in %s\n' "$evidence"
     exit "$rc"
 }
@@ -79,7 +79,7 @@ cleanup_ab() {
 run_ab() {
     [[ ${PIANO_TEST_NO_REAL_DEVICE:-0} != 1 ]] || fail 'Host-only mode is active.'
     [[ $# == 2 || ( $# == 3 && $3 == --no-upload ) ]] || fail 'Usage: --run ZIP PINS [--no-upload]'
-    local zip=$1 pins=$2 mode=${3:-upload} pro=0 rc=0
+    local zip=$1 pins=$2 mode=${3:-upload} pro=0 rc=0 gb71_results_dir
     local mem_min=24717201408
     [[ $EUID == 0 ]] || fail 'Run from the signed-in pad2 desktop with sudo.'
     [[ $("$SYSCTL" -n hw.memsize) -ge $mem_min ]] || fail 'pad2 memory floor failed.'
@@ -124,15 +124,13 @@ run_ab() {
     printf 'utc\tphase\tuptime_ms\tc0_mhz\tc1_mhz\tc0_4320_ms\tc1_4320_ms\tc0_4320_delta_ms\tc1_4320_delta_ms\tprime_picks\tspill_picks\tprime_delta\tspill_delta\tskin_mC\tc0_hot_dC\tc1_hot_dC\tgpu_raw_dC\tgpu_filt_dC\n' > "$evidence/telemetry.tsv"
     if (( pro == 1 )); then
         # Geekbench runs as Aqua and creates the result files; the root journal stays private.
-        mkdir "$evidence/results"
-        chown "$AQUA_UID" "$evidence/results"
-        local saved_evidence=$evidence
-        evidence="$evidence/results"
-        run_metal_pair "$pro" || rc=1
-        if [[ $mode == upload ]]; then upload_metal_pair || rc=1; fi
-        evidence=$saved_evidence
-    else
-        run_metal_pair "$pro" || rc=1
+        gb71_results_dir="$evidence/results"
+        mkdir "$gb71_results_dir"
+        chown "$AQUA_UID" "$gb71_results_dir"
+    fi
+    run_metal_pair "$pro" || rc=1
+    if (( pro == 1 )) && [[ $mode == upload ]]; then
+        upload_metal_pair || rc=1
     fi
     return "$rc"
 }
