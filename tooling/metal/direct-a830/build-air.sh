@@ -35,7 +35,7 @@ mkdir -p "$out/air" "$out/rt" "$out/gfx" "$(dirname "$archive")"
 rsync --checksum "$here/rt/air.rs" "$out/rt/air.rs"
 gfx_source=$(mktemp "$out/gfx/air.XXXXXXXX")
 cp "$here/gfx/air.rs" "$gfx_source"
-patch -s -f -F 0 -V never -r /dev/null "$gfx_source" < "$here/render/graphics-texel-buffer.patch"
+TMPDIR="$out/gfx" /usr/bin/patch -s -f -F 0 -V never -r /dev/null "$gfx_source" < "$here/render/graphics-texel-buffer.patch"
 if cmp -s "$gfx_source" "$out/gfx/air.rs"; then
   rm "$gfx_source"
 else
