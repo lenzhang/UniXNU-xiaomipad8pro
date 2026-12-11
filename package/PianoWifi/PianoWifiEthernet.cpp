@@ -49,9 +49,8 @@
 //   configureOutputPullModel(queueSlots, options, bufPool, bufSize, startDelayTimeoutUs): the family's driver queue and the
 //   switch that makes it call outputStart instead of outputPacket (the classq's packets then give the sending socket the
 //   flow advisory).
-//   dequeueOutputPackets(maxCount, packets, nextState, &got, &bytes): takes up to maxCount packets out of the family's
-//   classq; up to one at a time here, and only after the boundary said the ring has room, so a frame the ring cannot take
-//   is never already dequeued.
+//   dequeueOutputPackets(maxCount, head, tail, &got, &bytes): takes a list of up to maxCount packets out of the family's
+//   classq after the boundary has reserved room. Each packet is chained to the next by mbuf_nextpkt.
 //   signalOutputThread(0): wakes the family's output thread, which calls outputStart again.
 //   startOutputThread(0) / stopOutputThread(0): the output thread is born in state Init|Halted (the family's
 //   IONetworkInterface constructor) and if_start_precheck returns early while Halted, so outputStart is never reached
@@ -71,7 +70,7 @@ constexpr UInt64 kLinkSpeed = 150 * 1000000ULL;      // what a 2.4 GHz link of t
 constexpr uint64_t kWaitNs = 2ULL * 1000 * 1000 * 1000;
 
 static_assert(pianowifi::kTxPullRingFull == ENOBUFS, "kTxPullRingFull is the full ring's answer (ENOBUFS)");
-static_assert(pianowifi::kTxPullQueueSlots >= 128, "the family's driver queue holds at least one depth of PianoWifi's ring");
+static_assert(pianowifi::kTxPullQueueSlots >= pianowifi::kTxPullBatch);
 
 // The TX pull model's counters (WifiTxPull.h): file-statics so machdep.piano_wifi_tx_pull_state reads them without holding
 // on to a driver (PianoWifi.cpp's gNetSend* pattern). The family's output thread and PianoWifi's thread meet on them, so the
@@ -267,6 +266,7 @@ void PianoWifiEthernet::netBatchInput(void *ctx, const uint8_t *frame, uint32_t 
 void PianoWifiEthernet::receiveFrame(const uint8_t *frame, uint32_t length, bool batch)
 {
   if (!fInterface || !frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return;
+  // Copy synchronously: the radio worker reposts this DMA buffer as soon as the callback returns.
   mbuf_t m = (!batch || fInterface->getIfnet()) ? allocatePacket(length) : nullptr;
   if (m && mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
     freePacket(m);
@@ -397,7 +397,6 @@ int PianoWifiEthernet::sendOutput(mbuf_t packet, uint64_t ticket)
     rc = ticket ? piano_wifi_net_send_reserved(fTxBuffer, uint32_t(length), ticket)
                 : piano_wifi_net_send(fTxBuffer, uint32_t(length));
   else {
-    if (ticket) piano_wifi_net_tx_cancel(ticket);
     rc = up ? EMSGSIZE : ENETDOWN;
   }
   freePacket(packet);
@@ -431,8 +430,8 @@ UInt32 PianoWifiEthernet::outputPacket(mbuf_t packet, void *)
 }
 
 // Stop before dequeueing when the TX ring has no room or the link is down.
-// The optional reservation keeps the 802.1X producer from taking the probed
-// slot between dequeue and send. A transmit turn that frees space restarts
+// A batch reservation keeps concurrent writers from taking its slots.
+// A transmit turn that frees space restarts
 // the pull through netSent.
 IOReturn PianoWifiEthernet::outputStart(IONetworkInterface *interface, IOOptionBits)
 {
@@ -440,26 +439,29 @@ IOReturn PianoWifiEthernet::outputStart(IONetworkInterface *interface, IOOptionB
   const bool reserve = gTxPull.reserveBeforeDequeue();
   bool full = false;
   while (gTxPull.wantFrame(full)) {
-    const uint64_t ticket = reserve ? piano_wifi_net_tx_reserve() : 0;
+    // The legacy unreserved diagnostic path can race another writer, so it still pulls one at a time.
+    UInt32 maxCount = reserve ? pianowifi::kTxPullBatch : 1;
+    const uint64_t ticket = reserve ? piano_wifi_net_tx_reserve_batch(&maxCount) : 0;
     const bool room = reserve ? ticket != 0 : piano_wifi_net_tx_room() != 0;
     if (!room) {
       __atomic_add_fetch(&gTxPull.fullStops, 1ull, __ATOMIC_RELAXED);
       full = true;
       break;
     }
-    mbuf_t m = nullptr;
+    mbuf_t head = nullptr, tail = nullptr;
     UInt32 got = 0;
     UInt64 bytes = 0;
-    ifaceDequeueOutputPackets(interface, 1, &m, nullptr, &got, &bytes);
-    if (!got || !m) {
-      if (ticket) piano_wifi_net_tx_cancel(ticket);
-      break;
+    ifaceDequeueOutputPackets(interface, maxCount, &head, &tail, &got, &bytes);
+    __atomic_add_fetch(&gTxPull.dequeued, got, __ATOMIC_RELAXED);
+    for (mbuf_t packet = head; packet;) {
+      const mbuf_t next = mbuf_nextpkt(packet);
+      mbuf_setnextpkt(packet, nullptr);
+      if (sendOutput(packet, ticket) == pianowifi::kTxPullRingFull) full = true;
+      packet = next;
     }
-    __atomic_add_fetch(&gTxPull.dequeued, 1ull, __ATOMIC_RELAXED);
-    if (sendOutput(m, ticket) == pianowifi::kTxPullRingFull) {
-      __atomic_add_fetch(&gTxPull.fullStops, 1ull, __ATOMIC_RELAXED);
-      full = true;
-    }
+    if (ticket) piano_wifi_net_tx_cancel(ticket);
+    if (full) __atomic_add_fetch(&gTxPull.fullStops, 1ull, __ATOMIC_RELAXED);
+    if (!head) break;
   }
   return full ? kIOReturnNoResources : kIOReturnSuccess;
 }
@@ -690,8 +692,8 @@ bool PianoWifiEthernet::start(IOService *provider)
     gTxPull.configured = rc == kIOReturnSuccess;
     if (gTxPull.configured)
     {
-      note("the TX uses the family's pull model (piano-wifi-tx-pull=1): the driver queue is %u frames (PianoWifi's ring "
-           "holds 128), outputStart pulls while the ring has room, a full ring stops it with kIOReturnNoResources until a "
+      note("the TX uses the family's pull model (piano-wifi-tx-pull=1): the driver queue is %u frames, "
+           "outputStart pulls while the ring has room, a full ring stops it with kIOReturnNoResources until a "
            "completion's signalOutputThread; machdep.piano_wifi_tx_pull_state shows the counts",
            unsigned(pianowifi::kTxPullQueueSlots));
       // The output thread stays Halted after attachInterface + configureOutputPullModel; until startOutputThread

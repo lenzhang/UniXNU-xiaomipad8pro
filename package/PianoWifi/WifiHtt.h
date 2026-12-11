@@ -38,6 +38,7 @@ struct HttRing {
 };
 
 constexpr unsigned kHttRings = 6;             // refill, two radio buffer rings, errors, two status rings
+static_assert(kRxBufferBytes % kDpPayloadAlign == 0);
 enum HttRingIndex : unsigned { kHttRefill = 0, kHttMacBuf0 = 1, kHttMacBuf1 = 2, kHttErrDst = 3, kHttStatus0 = 4, kHttStatus1 = 5 };
 
 // A peer the firmware's data interface named (level 7 waits for its own): the device, the peer identifier the data path
@@ -58,6 +59,7 @@ struct HttRx {
   // the buffers: the refill ring's, then each status ring's
   uint64_t refillBus[kRxRefillEntries] = {};
   uint8_t *refillVa[kRxRefillEntries] = {};   // level 8 reads the received frames out of them
+  DmaCache refillCache;
   uint16_t refillSlot[kRxRefillEntries] = {}; // buffer cookie -> the slot of its last post
   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
@@ -86,6 +88,17 @@ inline uint32_t load(volatile uint32_t *p) { return p ? *p : 0; }
 inline void store(volatile uint32_t *p, uint32_t v)
 {
   if (p) *p = v;
+}
+
+inline void publishRefillHead(const HttRing &ring)
+{
+  // Finish CPU reads of the returned payload and writes of the new WC entry before handing it to the chip.
+#if defined(__aarch64__)
+  __asm__ volatile("dmb osh" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+  store(ring.head, ring.ours * ring.entryWords);
 }
 
 // A buffer's entry: its address and the manager it returns to, and a cookie that names it.
@@ -152,9 +165,13 @@ inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
     if (!planRing(rx.ring[kHttStatus0 + radio], arena, kRxMonStatusEntries, kRxBufEntryWords, kHttRingRxdmaMonitorStatus,
                   kHttSwToHw, radio + 1, pointers, pointersBus, index))
       return false;
-  // The buffers: 2 KiB each, from the window (at least 128-byte aligned: the arena aligns them to their own size).
-  for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i)
-    if (!(rx.refillVa[i] = arenaAlloc(arena, kRxBufferBytes, &rx.refillBus[i]))) return false;
+  // The refill buffers are CPU-read-only after setup. Status buffers and all ring metadata use WC.
+  rx.refillCache = arena.dpCache;
+  for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i) {
+    rx.refillVa[i] = arenaAllocDpPayload(arena, kRxBufferBytes, &rx.refillBus[i]);
+    if (!rx.refillVa[i]) return false;
+    if (rx.refillCache.line) rx.refillCache.invalidate(rx.refillVa[i], kRxBufferBytes, rx.refillCache.line);
+  }
   for (uint32_t radio = 0; radio < kRxRadios; ++radio)
     for (uint32_t i = 0; i + 1 < kRxMonStatusEntries; ++i)
       if (!arenaAlloc(arena, kRxBufferBytes, &rx.statusBus[radio][i])) return false;
@@ -173,7 +190,7 @@ inline void httFill(HttRx &rx)
     ++rx.refillPosted;
   }
   refill.ours = refill.entries - 1;
-  store(refill.head, refill.ours * refill.entryWords);
+  publishRefillHead(refill);
   for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
     HttRing &status = rx.ring[kHttStatus0 + radio];
     for (uint32_t i = 0; i + 1 < status.entries; ++i) {
@@ -296,7 +313,7 @@ inline bool httRefillPost(HttRx &rx, uint32_t buffer)
   putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[buffer], rx.rbm, buffer);
   rx.refillSlot[buffer] = uint16_t(r.ours);
   r.ours = next;
-  store(r.head, r.ours * r.entryWords);
+  publishRefillHead(r);
   ++rx.refillPosted;
   return true;
 }

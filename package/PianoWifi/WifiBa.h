@@ -31,7 +31,8 @@ constexpr uint8_t kBaCategory = 3;                  // block ack
 constexpr uint8_t kBaAddbaRequest = 0, kBaAddbaResponse = 1, kBaDelba = 2;
 constexpr uint8_t kBaNone = 0xff;                   // baParse: not a block-ack frame of ours
 constexpr uint16_t kDot11StatusDeclined = 37;       // "the request has been declined"
-constexpr uint32_t kBaWindowMax = 64;               // HT and VHT's largest buffer (HE's 256 is not spoken)
+constexpr uint32_t kBaWindowMax = 256;              // HE window, backed by the three QoS REO queue extensions
+static_assert(kBaWindowMax - 1 <= kReoQueueBaWindowMask && kReoQueueExtCount == 3);
 constexpr uint32_t kBaTids = 8;                     // the QoS user priorities an agreement can name
 constexpr uint32_t kBaRequestBody = 9, kBaResponseBody = 9, kBaDelbaBody = 6;
 constexpr uint32_t kBaFrameSlot = 128;              // one response frame per TID in the action frame buffer

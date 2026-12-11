@@ -15,6 +15,7 @@
 // this repository, and the image is dropped from memory when level 4 ends.
 #pragma once
 #include <stdint.h>
+#include "WifiDmaCache.h"
 #include "WifiHw.h"
 
 namespace pianowifi {
@@ -68,13 +69,15 @@ inline bool firmwareLayoutFromMagic(const uint8_t *magic, uint32_t bytes, uint32
 }
 
 // ---------------------------------------------------------------------------------------------- a DMA arena (bump allocator)
-// One physically contiguous window the owner maps non-cacheable; the endpoint's stream bypasses the SMMU, so a bus address is the
-// physical address. Every buffer starts on a boundary of its own size rounded up to a power of two, at least 64 bytes and at least
-// a page from 4 KiB on: SHENG saw the boot loader refuse an image buffer that was only page aligned.
+// One DMA window with a WC mapping. Only dedicated DP payloads may use the cached mapping. Every buffer starts on a boundary of
+// its own size rounded up to a power of two, at least 64 bytes: SHENG saw the boot loader refuse an image buffer that was only
+// page aligned.
 struct Arena {
   uint8_t *va = nullptr;
   uint64_t bus = 0;
   uint32_t bytes = 0, used = 0, allocations = 0, failures = 0;
+  uint8_t *cached = nullptr;
+  DmaCache dpCache;
 };
 inline uint64_t arenaAlign(uint64_t n)
 {
@@ -82,20 +85,31 @@ inline uint64_t arenaAlign(uint64_t n)
   while (a < n) a <<= 1;
   return a;
 }
-inline void arenaInit(Arena &a, uint8_t *va, uint64_t bus, uint32_t bytes)
+inline void arenaInit(Arena &a, uint8_t *va, uint64_t bus, uint32_t bytes, uint8_t *cached = nullptr, DmaCache cache = {})
 {
-  a = Arena{va, bus, bytes, 0, 0, 0};
+  a = Arena{va, bus, bytes, 0, 0, 0, nullptr, {}};
+  if (va && cached && va != cached && cache.line && cache.line <= kDpPayloadAlign && !(cache.line & (cache.line - 1)) &&
+      !((uintptr_t(va) | uintptr_t(cached) | bus) & (kDpPayloadAlign - 1))) {
+    a.cached = cached;
+    a.dpCache = cache;
+  }
 }
-inline uint8_t *arenaAlloc(Arena &a, uint32_t n, uint64_t *bus)
+
+inline uint8_t *arenaAlloc(Arena &a, uint32_t n, uint64_t *bus, bool dpPayload = false)
 {
   if (!a.va || !n) { ++a.failures; return nullptr; }
   const uint64_t align = arenaAlign(n);
   const uint64_t at = (a.bus + a.used + align - 1) & ~(align - 1);
   const uint64_t offset = at - a.bus;
-  if (offset + n > a.bytes) { ++a.failures; return nullptr; }
+  if (offset + n > a.bytes || (dpPayload && ((offset | n) & (kDpPayloadAlign - 1)))) {
+    ++a.failures;
+    return nullptr;
+  }
   a.used = uint32_t(offset + n);
   ++a.allocations;
   if (bus) *bus = at;
+  // The cached window was zeroed and flushed at creation. Never zero these lines through the WC alias.
+  if (dpPayload && a.cached) return a.cached + offset;
   uint8_t *p = a.va + offset;
   // Zeroed eight bytes at a time (the start is aligned to at least 64 bytes, so only the tail is byte-wise): level 5 asks for
   // regions of several MiB, and the window is reached through a write-combined mapping where a byte-wise loop is very slow.
@@ -103,6 +117,11 @@ inline uint8_t *arenaAlloc(Arena &a, uint32_t n, uint64_t *bus)
   for (; i + 8 <= n; i += 8) *reinterpret_cast<uint64_t *>(p + i) = 0;
   for (; i < n; ++i) p[i] = 0;
   return p;
+}
+
+inline uint8_t *arenaAllocDpPayload(Arena &a, uint32_t n, uint64_t *bus)
+{
+  return arenaAlloc(a, n, bus, true);
 }
 
 // ---------------------------------------------------------------------------------------------------- the boot state machine

@@ -339,9 +339,9 @@ inline const char *netEapolMessageName(uint32_t message)
 
 // ---------------------------------------------------------------------------------------------- the frame queue
 // Frames handed in by other threads (en0's output, the 802.1X port's EAPOL_TX) for the ladder's thread to send; a fixed ring
-// of copies. EAPOL frames may go out before the port is open; the others only after. (Boot 10s: 128 slots, 32 up to 10r; boot
-// 10r's uploads filled 32 at once: 3627 frames refused.)
-constexpr uint32_t kNetQueueSlots = 128;
+// of copies. EAPOL frames may go out before the port is open; the others only after.
+constexpr uint32_t kNetQueueSlots = 256;
+constexpr uint32_t kNetTxTurnBudget = 64;
 struct NetFrame {
   uint16_t length = 0;
   bool eapol = false;
@@ -351,24 +351,37 @@ struct NetQueue {
   NetFrame slot[kNetQueueSlots];
   uint32_t head = 0, tail = 0;   // head: the next slot written; tail: the next one sent
   uint32_t queued = 0, full = 0, sent = 0, dropped = 0;
-  uint64_t reservation = 0;     // one credit held by the family's output thread, under the queue lock
+  uint64_t reservation = 0;     // a batch of credits held by the family's output thread, under the queue lock
+  uint32_t reserved = 0;
 };
 
 inline uint32_t netQueueCount(const NetQueue &q) { return (q.head + kNetQueueSlots - q.tail) % kNetQueueSlots; }
-inline uint32_t netQueueRoom(const NetQueue &q) { return kNetQueueSlots - 1 - netQueueCount(q) - (q.reservation != 0); }
+inline uint32_t netQueueRoom(const NetQueue &q) { return kNetQueueSlots - 1 - netQueueCount(q) - q.reserved; }
 
-inline bool netQueueReserve(NetQueue &q, uint64_t ticket)
+inline uint32_t netQueueReserveBatch(NetQueue &q, uint64_t ticket, uint32_t want)
 {
   // Leave an unreserved slot for 802.1X while the pull thread dequeues.
-  if (!ticket || q.reservation || netQueueRoom(q) <= 1) return false;
+  const uint32_t room = netQueueRoom(q);
+  if (!ticket || q.reservation || !want || room <= 1) return 0;
   q.reservation = ticket;
-  return true;
+  q.reserved = want < room ? want : room - 1;
+  return q.reserved;
 }
+
+inline bool netQueueReserve(NetQueue &q, uint64_t ticket) { return netQueueReserveBatch(q, ticket, 1) != 0; }
 
 inline bool netQueueRelease(NetQueue &q, uint64_t ticket)
 {
   if (!ticket || q.reservation != ticket) return false;
   q.reservation = 0;
+  q.reserved = 0;
+  return true;
+}
+
+inline bool netQueueConsumeReservation(NetQueue &q, uint64_t ticket)
+{
+  if (!ticket || q.reservation != ticket) return false;
+  if (!--q.reserved) q.reservation = 0;
   return true;
 }
 
@@ -380,7 +393,7 @@ inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool
     return false;
   }
   NetFrame &f = q.slot[q.head];
-  netdetail::copy(f.bytes, frame, length);
+  __builtin_memcpy(f.bytes, frame, length);
   f.length = uint16_t(length);
   f.eapol = eapol;
   q.head = (q.head + 1) % kNetQueueSlots;
@@ -401,7 +414,7 @@ inline void netQueuePop(NetQueue &q, bool sent)
 
 inline void netQueueClear(NetQueue &q)
 {
-  q.reservation = 0;
+  netQueueRelease(q, q.reservation);
   while (q.head != q.tail) netQueuePop(q, false);
 }
 

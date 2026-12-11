@@ -2,7 +2,7 @@
 // PianoWifiEthernet's TX pull model (2026-11-30, docs/drivers/wifi.md section 5.2 B): en0's output moved from the
 // IONetworkingFamily push model (outputPacket answers ENOBUFS on a full TX ring, which a push-model interface never turns
 // into a flow advisory — Network.framework/QUIC retried in a tight loop, host-checks/20261130-clock-spin ANALYSIS.md B)
-// onto the family's pull model: outputStart pulls frames one at a time while PianoWifi's TX ring has room, a full ring
+// onto the family's pull model: outputStart pulls batches while PianoWifi's TX ring has room, a full ring
 // stops the pull (kIOReturnNoResources, the rest stays in the family's classq: backpressure and FADV_FLOW_CONTROLLED for
 // the sending socket) and the completions' signalOutputThread restarts it.
 //
@@ -15,10 +15,9 @@
 
 namespace pianowifi {
 
-// The family's driver queue length given to configureOutputPullModel: two depths of PianoWifi's 128-slot TX ring
-// (WifiNet.h kNetQueueSlots), so the classq never starves a pull that has ring room, while the flow advisory still
-// engages once the queue is what backs the socket.
+// The family's driver queue length given to configureOutputPullModel. The classq retains packets a pull cannot reserve.
 constexpr uint32_t kTxPullQueueSlots = 256;
+constexpr uint32_t kTxPullBatch = 32;
 
 // What piano_wifi_net_send answers when the TX ring is full (ENOBUFS; with the boundary's room probe, piano_wifi_net_tx_room,
 // only a race with the ring's other writer still reaches it — and that one raced frame keeps the push path's drop accounting).
@@ -29,7 +28,7 @@ struct TxPullModel {
   // (outputPacket answers the errno, the family never flow-controls), 1 the pull model.
   uint32_t mode = 1;
   bool configured = false;          // the family accepted configureOutputPullModel (only then does outputStart run)
-  bool reserve = false;             // piano-wifi-tx-reserve=1 reserves a slot before each dequeue
+  bool reserve = false;             // piano-wifi-tx-reserve=1 reserves up to kTxPullBatch before each dequeue
   uint64_t outputStartCalls = 0;    // the family's calls into outputStart
   uint64_t dequeued = 0;            // frames taken from the family's classq
   uint64_t fullStops = 0;           // outputStart stopped because the ring was full (one per stop: the room said 0 before a

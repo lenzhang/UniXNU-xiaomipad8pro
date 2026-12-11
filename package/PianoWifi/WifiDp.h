@@ -30,9 +30,11 @@
 
 namespace pianowifi {
 
-constexpr uint32_t kDpTclEntries = 64, kDpTxCompEntries = 64, kDpReoEntries = 256, kDpReoExcEntries = 128,
-                   kDpRelEntries = 256, kDpIdleEntries = 1024, kDpReoCmdEntries = 256, kDpReoStatusEntries = 2048;
-constexpr uint32_t kDpTxBuffers = 32, kDpTxBufferBytes = 2048;
+constexpr uint32_t kDpTclEntries = 256, kDpTxCompEntries = 512, kDpReoEntries = 256, kDpReoExcEntries = 128,
+                   kDpRelEntries = 512, kDpIdleEntries = 1024, kDpReoCmdEntries = 256, kDpReoStatusEntries = 2048;
+constexpr uint32_t kDpTxBuffers = 256, kDpTxBufferBytes = 2048;
+static_assert(kDpTxBufferBytes % kDpPayloadAlign == 0);
+static_assert(kDpTxCompEntries > kDpTxBuffers && kDpRelEntries >= kRxRefillEntries);
 constexpr uint32_t kDpLinkReturnEntries = 64;   // ath12k DP_WBM_RELEASE_RING_SIZE
 constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
 constexpr uint32_t kDpLinkDescBytes = 128;
@@ -59,8 +61,7 @@ constexpr uint32_t kL8Default = kL8RbmSw1 | kL8RxSelection | kL8Rings | kL8Tx | 
 struct DpTxBuf {
   uint8_t *va = nullptr;
   uint64_t bus = 0;
-  uint32_t length = 0;
-  bool busy = false;
+  bool busy = false, unicast = false;
 };
 
 // One released receive buffer as the release ring and the buffer itself describe it (boot 10f-c: 1891 releases after the
@@ -151,6 +152,8 @@ struct Dp {
   uint64_t linkBus = 0;
   uint32_t linkDescs = 0;
   DpTxBuf tx[kDpTxBuffers];
+  DmaCache txCache;
+  uint32_t txNext = 0, tclReapedSincePoll = 0;
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   bool planned = false, programmed = false, txReady = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
@@ -286,6 +289,11 @@ inline uint64_t addrOf(const uint8_t *e) { return uint64_t(get32(e)) | uint64_t(
 
 }  // namespace dpdetail
 
+inline uint32_t dpRingAdvance(uint32_t from, uint32_t to, uint32_t entries)
+{
+  return to >= from ? to - from : entries - from + to;
+}
+
 // Every ring, the link descriptors and the transmit buffers out of the window. False when it has no room.
 inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx, DpTxOutcomes *txOutcomes = nullptr)
 {
@@ -293,6 +301,7 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx, DpTxOutcomes *txOutcomes = n
   renew(dp);
   dp.rx = rx;
   dp.txOutcomes = txOutcomes;
+  dp.txCache = arena.dpCache;
   uint64_t pointersBus = 0;
   uint8_t *pointers = arenaAlloc(arena, 4 * 9, &pointersBus);
   if (!pointers) return false;
@@ -318,7 +327,7 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx, DpTxOutcomes *txOutcomes = n
   dp.linkVa = arenaAlloc(arena, dp.linkDescs * kDpLinkDescBytes, &dp.linkBus);   // 128-byte aligned (the arena's rule)
   if (!dp.linkVa) return false;
   for (DpTxBuf &b : dp.tx) {
-    b.va = arenaAlloc(arena, kDpTxBufferBytes, &b.bus);
+    b.va = arenaAllocDpPayload(arena, kDpTxBufferBytes, &b.bus);
     if (!b.va) return false;
   }
   dp.planned = true;
@@ -556,6 +565,18 @@ inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t rad
   return bytes;
 }
 
+namespace dpdetail {
+inline void copyTxPayload(const DmaCache &cache, uint8_t *va, const uint8_t *frame, uint32_t length)
+{
+  if (cache.line) {
+    __builtin_memcpy(va, frame, length);
+    cache.clean(va, length, cache.line);
+  } else {
+    for (uint32_t i = 0; i < length; ++i) va[i] = frame[i];
+  }
+}
+}  // namespace dpdetail
+
 // An 802.3 frame out: a transmit buffer, the descriptor, the TCL ring's head. False when the station is not up, the frame does
 // not fit, every buffer is in flight or the ring is full (the caller keeps the frame for a later turn or drops it).
 inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length)
@@ -569,26 +590,29 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
     ++dp.st.txTooLong;
     return false;
   }
-  int buffer = -1;
-  for (uint32_t i = 0; i < kDpTxBuffers; ++i)
-    if (!dp.tx[i].busy) {
-      buffer = int(i);
-      break;
-    }
-  if (buffer < 0) {
+  uint32_t buffer = dp.txNext;
+  while (dp.tx[buffer].busy) {
+    buffer = (buffer + 1) % kDpTxBuffers;
+    if (buffer == dp.txNext) break;
+  }
+  if (dp.tx[buffer].busy) {
     ++dp.st.txNoBuffer;
     return false;
   }
   CeRing &r = dp.tcl;
   const uint32_t theirs = slotOf(r, load(r.theirs));
+  // Record tails seen during submission too. Hardware can consume a full lap between polls now.
+  dp.tclReapedSincePoll += dpRingAdvance(r.taken, theirs, r.entries);
+  r.taken = theirs;
   if ((r.ours + 1) % r.entries == theirs) {
     ++dp.st.txRingFull;
     return false;
   }
   DpTxBuf &b = dp.tx[buffer];
-  for (uint32_t i = 0; i < length; ++i) b.va[i] = frame[i];
-  b.length = length;
+  copyTxPayload(dp.txCache, b.va, frame, length);
+  b.unicast = !(frame[0] & 1);
   b.busy = true;
+  dp.txNext = (buffer + 1) % kDpTxBuffers;
   uint8_t *e = r.va + r.ours * r.words * 4;
   put32(e + 0, uint32_t(b.bus & 0xffffffffu));
   put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
@@ -641,12 +665,29 @@ struct DpRxReport {
 };
 
 namespace dpdetail {
+// RX buffers are read-only on the CPU, so no dirty lines can survive a repost. After completion, make only the bytes the CPU
+// will read visible, including the descriptor and payload sharing the line at byte 392. Never invalidate that line twice.
+struct RxBufferView {
+  const uint8_t *va;
+  const DmaCache &cache;
+  uint32_t readable = 0;
+
+  void syncThrough(uint32_t end)
+  {
+    if (!cache.line || end <= readable) return;
+    cache.invalidate(va + readable, end - readable, cache.line);
+    readable = uint32_t((end + cache.line - 1) & ~(cache.line - 1));
+  }
+};
+
 // One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, one buffer, Ethernet II, a
 // length that fits), then deliver(kind, frame, length). `first`/`last`/`continuation` are the MSDU's place in its MPDU, as the
 // ring entry (or, for a released buffer, the descriptor) gives it. Returns true when the frame was delivered.
 template <class Deliver, class Observe>
-inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, Deliver &deliver, Observe &observe)
+inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool first, bool last, bool continuation, Deliver &deliver, Observe &observe)
 {
+  buffer.syncThrough(kRxDescBytes);
+  const uint8_t *va = buffer.va;
   const uint32_t info14 = get32(va + kRxDescInfo14), info13 = get32(va + kRxDescInfo13);
   const uint32_t info5 = get16(va + kRxDescInfo5), info11 = get32(va + kRxDescInfo11);
   const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
@@ -665,6 +706,7 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
   const bool validLength = length >= 14 && kRxDescBytes + pad + length <= kRxBufferBytes;
   const bool ethernet = !(info13 & kRxDescNullData) && first && last && !continuation &&
                         decap == kRxDecapEthernet && validLength;
+  if (ethernet) buffer.syncThrough(kRxDescBytes + pad + length);
   const uint8_t *frame = va + kRxDescBytes + pad;
   const uint8_t *transmitter = get32(va + kRxDescMpduInfo4) & kRxDescAddr2Valid ? va + kRxDescAddr2 : nullptr;
   observe(transmitter, uint16_t(get16(va + kRxDescPeerId)), ethernet ? frame : nullptr, ethernet ? length : 0);
@@ -698,11 +740,6 @@ struct DpIgnoreRx {
   void operator()(const uint8_t *, uint16_t, const uint8_t *, uint32_t) const {}
 };
 
-inline uint32_t dpRingAdvance(uint32_t from, uint32_t to, uint32_t entries)
-{
-  return to >= from ? to - from : entries - from + to;
-}
-
 template <class Deliver, class Observe = DpIgnoreRx>
 inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observe = {}, const Msix *msix = nullptr,
                        DpRxExceptions *rxExceptions = nullptr)
@@ -720,13 +757,13 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
   auto record = [&](DpMsiRing ring, uint32_t head, uint32_t tail, uint32_t reaped) {
     dp.activity(ring).record(head, tail, reaped, ringIrqs[unsigned(ring)], splitDp);
   };
-  // TCL is a source ring. Hardware reaps its entries and advances the tail. At most 32 TX buffers are outstanding
-  // between completion polls, so the consumer cannot make a full lap of the 64-entry ring here.
+  // TCL is a source ring. Hardware reaps its entries and advances the tail.
   CeRing &tcl = dp.tcl;
-  const uint32_t tclTail = slotOf(tcl, *tcl.theirs);
-  const uint32_t tclReaped = dpRingAdvance(tcl.taken, tclTail, tcl.entries);
+  const uint32_t tclTail = slotOf(tcl, load(tcl.theirs));
+  const uint32_t tclReaped = dp.tclReapedSincePoll + dpRingAdvance(tcl.taken, tclTail, tcl.entries);
   record(DpMsiRing::tcl, tcl.ours, tclTail, tclReaped);
   tcl.taken = tclTail;
+  dp.tclReapedSincePoll = 0;
   // The command requests status without waiting for it, as in ath12k/wifi7/dp_rx.c:148-172. Keep the status ring drained.
   {
     CeRing &r = dp.reoStatus;
@@ -770,7 +807,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       if (dp.txOutcomes) dp.txOutcomes->complete(info0, valid);
       if (valid) {
         DpTxBuf &buffer = dp.tx[cookie];
-        if (source == kDpRelSrcTqm && reason == 0 && !(buffer.va[0] & 1)) ++dp.st.txUnicastAcked;
+        if (source == kDpRelSrcTqm && reason == 0 && buffer.unicast) ++dp.st.txUnicastAcked;
         buffer.busy = false;
       } else {
         ++dp.st.txBadCookie;
@@ -805,9 +842,9 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
         ++dp.st.rxBadCookie;
         continue;
       }
-      const uint8_t *va = rx->refillVa[cookie];
-      if (va)
-        deliverBuffer(dp, va, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0,
+      RxBufferView buffer{rx->refillVa[cookie], rx->refillCache};
+      if (buffer.va)
+        deliverBuffer(dp, buffer, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0,
                       (msdu & kDpMsduContinuation) != 0, deliver, observe);
       // the buffer goes back into the refill ring whatever its frame was
       if (httRefillPost(*rx, cookie)) ++dp.st.rxRecycled;
@@ -933,29 +970,27 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       if (rec.source == kDpRelSrcReo) ++dp.st.relReoError[rec.reoError];
       if (ours && rx->refillVa[cookie]) {
         const uint8_t *va = rx->refillVa[cookie];
+        RxBufferView buffer{va, rx->refillCache};
+        buffer.syncThrough(kRxDescBytes);
+        const uint32_t info5 = get16(va + kRxDescInfo5);
         rec.descRead = true;
         rec.info13 = get32(va + kRxDescInfo13);
         rec.length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
-        const uint32_t pad = (get16(va + kRxDescInfo5) >> kRxDescL3PadShift) & kRxDescL3PadMask;
+        const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
         const uint8_t *frame = va + kRxDescBytes + pad;
         if (rec.length >= 14 && kRxDescBytes + pad + 14 <= kRxBufferBytes) {
+          buffer.syncThrough(kRxDescBytes + pad + 14);
           rec.groupAddressed = (frame[0] & 1) != 0;
           rec.etherType = uint32_t(frame[12]) << 8 | frame[13];
         }
         if (rec.groupAddressed || (rec.info13 & kRxDescMcbc)) ++dp.st.relGroup;
         else ++dp.st.relUnicast;
-      }
-      if (dp.st.relRecorded < kDpRelRecords) dp.st.rel[dp.st.relRecorded++] = rec;
-      // The reorder unit releases a frame for which it has no queue (push reason 0, error 0: the queue descriptor's address is
-      // zero) — this chip's group-addressed frames when they are not routed to the non-QoS queue (boot 10g: every ARP and
-      // IPv4 broadcast of the access point came this way, decrypted, with no error bit). This chip's host passes such a frame
-      // up after the same checks as any other; so does this one.
-      if (ours && rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero && rx->refillVa[cookie]) {
-        const uint8_t *va = rx->refillVa[cookie];
-        const uint32_t info5 = get16(va + kRxDescInfo5);
-        if (deliverBuffer(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver, observe))
+        // The reorder unit may release group frames for which it has no queue. Apply the usual RX checks and deliver them.
+        if (rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero &&
+            deliverBuffer(dp, buffer, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver, observe))
           ++dp.st.relDelivered;
       }
+      if (dp.st.relRecorded < kDpRelRecords) dp.st.rel[dp.st.relRecorded++] = rec;
       if (ours && httRefillPost(*rx, cookie))
         ++dp.st.relRecycled;
       else
@@ -970,6 +1005,18 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
   if (irqs != dp.lastDpIrqs && !seen && !tclReaped) dp.emptyInterruptTurns = dp.emptyInterruptTurns + 1;
   dp.lastDpIrqs = irqs;
   return seen;
+}
+
+constexpr unsigned kDpPollPasses = 8;
+
+// The first pass services teardown too. New work earns another pass until a stop, an empty pass, or the budget.
+// True means the last pass still had work and the ladder should run its control path again before sleeping.
+template <class Poll, class Stopping>
+inline bool dpDrain(Poll poll, Stopping stopping)
+{
+  for (unsigned pass = 0; pass < kDpPollPasses; ++pass)
+    if (!poll() || stopping()) return false;
+  return true;
 }
 
 }  // namespace pianowifi

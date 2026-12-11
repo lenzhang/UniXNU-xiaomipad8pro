@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of PianoWifiEthernet's TX pull model (WifiTxPull.h, piano-wifi-tx-pull) against WifiNet.h's real 128-slot ring:
+// Host test of PianoWifiEthernet's TX pull model (WifiTxPull.h, piano-wifi-tx-pull) against WifiNet.h's real TX ring:
 // the pull asks the boundary's room probe (piano_wifi_net_tx_room) before each dequeue, so a frame is never taken out of the
 // family's classq to be dropped; no room (the ring full, or the link down) stops the pull with kIOReturnNoResources before
 // a dequeue, a send that raced to a full ring keeps the push path's drop for that one frame (only ENOBUFS stops that way;
@@ -74,11 +74,11 @@ struct FakeFamily {
     return full ? kIOReturnNoResources : kIOReturnSuccess;
   }
 
-  // PianoWifi's level8Transmit turn: at most 16 frames, every pop (sent, or dropped when the station is not ready) frees a
+  // PianoWifi's level8Transmit turn: every pop (sent, or dropped when the station is not ready) frees a
   // slot; one completions callback per turn with pops — the driver signals when the model says so.
   void transmitTurn(bool linkUp, bool txReady)
   {
-    for (unsigned budget = 0; budget < 16; ++budget) {
+    for (unsigned budget = 0; budget < kNetTxTurnBudget; ++budget) {
       const NetFrame *f = netQueuePeek(ring);
       if (!f) break;
       (void)linkUp;
@@ -97,12 +97,11 @@ static void testFullStop(uint32_t mode)
   for (unsigned i = 0; i < 300; ++i) family.classq.push_back(60);
   const uint32_t rc = family.outputStart(true);
   if (mode) {
-    // the ring filled at 127 held frames; the room said 0 before the 128th dequeue, so the classq keeps 173 and nothing
-    // was dequeued to be dropped — one full stop is counted
+    // The classq retains everything above the driver's capacity. One full stop is counted.
     CHECK(rc == kIOReturnNoResources);
-    CHECK(pull.outputStartCalls == 1 && pull.dequeued == 127 && pull.fullStops == 1);
+    CHECK(pull.outputStartCalls == 1 && pull.dequeued == kNetQueueSlots - 1 && pull.fullStops == 1);
     CHECK(family.dropped == 0 && netQueueCount(ring) == kNetQueueSlots - 1);
-    CHECK(family.classq.size() == 173);
+    CHECK(family.classq.size() == 300 - (kNetQueueSlots - 1));
     CHECK(pull.signals == 0);
   } else {
     // mode 0: nothing pulled at all (the family stays push; outputPacket answers the errno per frame)
@@ -120,7 +119,7 @@ static void testPushRefusal()
   NetQueue ring;
   FakeFamily family{pull, ring, {}, 0};
   for (unsigned i = 0; i < kNetQueueSlots - 1; ++i) CHECK(family.send(true, 60) == 0);   // the ring fills
-  CHECK(family.send(true, 60) == ENOBUFS);   // the push path's answer for the 128th frame (outputPacket returns 55)
+  CHECK(family.send(true, 60) == ENOBUFS);   // the push path's answer when the ring is full
   CHECK(family.classq.empty() && netQueueCount(ring) == kNetQueueSlots - 1);
   // a push boot's completions never signal: the model says so whatever the ring freed
   ring.slot[ring.tail].length = 60;
@@ -130,19 +129,17 @@ static void testPushRefusal()
 
 static void testSustainedLoad()
 {
-  // Sustained upload (the loss this fix answers): the classq always has work, the completions come in turns of at most
-  // 16 freed slots (level8Transmit's budget), and every dequeued frame finds room — not one frame is dequeued to be
-  // dropped (the old dequeue-then-send lost one frame per turn, about 1 in 17).
+  // Sustained upload: each transmit turn frees some room and every dequeued frame finds a slot.
   TxPullModel pull;
   pull.configure(1);
   CHECK(pull.active());
   NetQueue ring;
   FakeFamily family{pull, ring, {}, 0};
-  const unsigned total = 4000;   // some 250 completion turns of 16
+  const unsigned total = 4000;
   for (unsigned i = 0; i < total; ++i) family.classq.push_back(60);
   while (family.classq.size() + netQueueCount(ring) > 0) {
     family.outputStart(true);          // drains exactly the room the last turn freed; a full ring stops it (nothing dequeued)
-    family.transmitTurn(true, true);   // the firmware's turn: at most 16 slots freed, one signalOutputThread
+    family.transmitTurn(true, true);   // the firmware's turn: one signalOutputThread
   }
   CHECK(pull.dequeued == total);
   CHECK(ring.sent == total);     // every frame made the ring and every one went out
@@ -159,21 +156,22 @@ static void testSignalAndDrain()
   CHECK(pull.active());
   NetQueue ring;
   FakeFamily family{pull, ring, {}, 0};
-  for (unsigned i = 0; i < 300; ++i) family.classq.push_back(60);
+  const unsigned total = kNetQueueSlots + 2 * kNetTxTurnBudget;
+  for (unsigned i = 0; i < total; ++i) family.classq.push_back(60);
   CHECK(family.outputStart(true) == kIOReturnNoResources);
-  CHECK(pull.fullStops == 1 && family.dropped == 0 && pull.dequeued == 127);
+  CHECK(pull.fullStops == 1 && family.dropped == 0 && pull.dequeued == kNetQueueSlots - 1);
   // one transmit turn that freed slots: exactly one signalOutputThread, then the pull runs again and stops again
   family.transmitTurn(true, true);
   CHECK(family.signals == 1 && pull.signals == 1 && pull.turns == 1);
   CHECK(family.outputStart(true) == kIOReturnNoResources);
-  CHECK(pull.fullStops == 2 && pull.dequeued == 127 + 16);
+  CHECK(pull.fullStops == 2 && pull.dequeued == kNetQueueSlots - 1 + kNetTxTurnBudget);
   // the whole exchange: a signal per freed turn, each restart drains the room the turn freed, until the classq is empty
   while (!family.classq.empty()) {
     family.transmitTurn(true, true);
     CHECK(family.signals == pull.signals);
     family.outputStart(true);
   }
-  CHECK(pull.dequeued == 300);
+  CHECK(pull.dequeued == total);
   CHECK(family.signals == pull.signals && pull.signals == pull.turns);
   CHECK(family.dropped == 0);
   // the ring drains the same way (turns only; the classq has nothing left to pull)

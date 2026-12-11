@@ -151,7 +151,7 @@ namespace {
 struct Args {
   uint32_t level, spmi, smmu, cmddb, hwcg, delay, repeat, samples;
   uint32_t gen, physeq, rcg, blind, release, stop, dmaMib, fwTimeoutMs;
-  uint32_t iova, mode, shadow, qmiTimeoutMs;
+  uint32_t iova, cachedDp, mode, shadow, qmiTimeoutMs;
   uint32_t wmiTimeoutMs, scanWaitMs, band, bssid;
   uint32_t l6pre, l6regwait, l6pace, l6hold;
   uint32_t noc, socreset, msi, msix, ctxearly, ras;
@@ -230,6 +230,7 @@ void readArgs()
   gArgs.fwTimeoutMs = bootArg("piano-wifi-fwtimeout", 20000);
   if (gArgs.fwTimeoutMs < 1000 || gArgs.fwTimeoutMs > 60000) gArgs.fwTimeoutMs = 20000;
   gArgs.iova = bootArg("piano-wifi-iova", 1);
+  gArgs.cachedDp = bootArg("piano-wifi-cached-dp", 1);
   // Level 6 needs the firmware's radio running, which is what level 5's last three messages do.
   gArgs.mode = bootArg("piano-wifi-mode", gArgs.level >= 6 ? 1 : 0);
   gArgs.shadow = bootArg("piano-wifi-shadow", 0);
@@ -1640,8 +1641,8 @@ bool smmuStream(uint16_t stream)
 // and the window is a scattered, wired lease: whatever pages the allocator gives, each one a 4 KiB leaf of the bank's linear 32-bit
 // window (memory policy W1; PianoCamera's form), so attaching never needs a 42-50 MiB contiguous run. With piano-wifi-iova=0 the
 // stream bypasses the SMMU, a bus address is a physical address, and the window is one contiguous range below 2^36 (what ath12k and
-// the 13T's cnss2 both allow this chip). Either way the cacheable alias is cleaned out of the caches once and then only ever reached
-// through a write-combined mapping, as PianoDwc3's gadget memory is: nothing keeps the two views coherent.
+// the 13T's cnss2 both allow this chip). After zeroing and flushing the original mapping, the control and firmware paths and
+// the rings use the WC mapping. Isolated DP payload lines may use the original mapping with explicit cache maintenance.
 IOBufferMemoryDescriptor *gDmaBuffer;
 IOMemoryMap *gDmaMap;
 Arena gArena;
@@ -1649,12 +1650,7 @@ uint64_t gDmaPa;   // bypass mode only: the contiguous range's base (zero for th
 
 void cleanToPoc(const void *start, size_t length)
 {
-  uint64_t ctr = 0;
-  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-  const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 15);
-  for (uintptr_t a = uintptr_t(start) & ~(line - 1); a < uintptr_t(start) + length; a += line)
-    __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
-  dsb();
+  maintainDmaCache<true>(start, length, dmaCacheLineBytes());
 }
 
 // The physical page behind a 4 KiB offset of the scattered lease, or zero when it cannot be a leaf (the camera's dmaPage).
@@ -1732,9 +1728,12 @@ bool dmaWindow(uint32_t bytes)
   gDmaPa = scattered ? 0 : pa;
   // piano-wifi-iova=1: the chip's addresses are the 32-bit window's, which the SMMU translates to these pages (iovaWindow()
   // below, called once stream 0x1401 has its bank); otherwise they are physical, which only works while the stream bypasses.
-  arenaInit(gArena, va, scattered ? uint64_t(kIovaWindowBase) : pa, uint32_t(bytes));
-  note("dma: %u MiB %s %#llx (write-combined mapping %p), the endpoint's addresses are %s",
+  const bool wantCachedDp = gArgs.cachedDp && gArgs.level >= 8 && (gArgs.l8 & kL8Rings);
+  arenaInit(gArena, va, scattered ? uint64_t(kIovaWindowBase) : pa, bytes,
+            wantCachedDp ? cached : nullptr, DmaCache{wantCachedDp ? dmaCacheLineBytes() : 0});
+  note("dma: %u MiB %s %#llx (write-combined mapping %p, DP payloads %s), the endpoint's addresses are %s",
        bytes >> 20, scattered ? "of wired pages, the first at" : "at", (unsigned long long)pa, va,
+       gArena.cached ? "cached" : "write-combined",
        scattered ? "this window's 32-bit addresses (stream 0x1401 translates)" : "physical (stream 0x1401 bypasses)");
   return true;
 }
@@ -6501,7 +6500,7 @@ void netLinkSnapshot(uint32_t state, bool txEapol, bool txData)
   if (!txData && (!txEapol || wasData)) {
     IOLockLock(gTxLock);
     if (!txEapol) netQueueClear(gTransport->txQueue);
-    else gTransport->txQueue.reservation = 0;
+    else netQueueRelease(gTransport->txQueue, gTransport->txQueue.reservation);
     IOLockUnlock(gTxLock);
   }
   IOLockUnlock(gNetLock);
@@ -6590,7 +6589,7 @@ extern "C" void piano_wifi_net_detach(void *ctx)
     gNetRxBatch = piano_wifi_net_rx_batch{};
     if (gTransport) {
       IOLockLock(gTxLock);
-      gTransport->txQueue.reservation = 0;
+      netQueueRelease(gTransport->txQueue, gTransport->txQueue.reservation);
       IOLockUnlock(gTxLock);
     }
   }
@@ -6618,7 +6617,7 @@ extern "C" int piano_wifi_net_send_reserved(const uint8_t *frame, uint32_t lengt
   if (gTransport && (open || ticket)) {
     IOLockLock(gTxLock);
     NetQueue &queue = gTransport->txQueue;
-    if (ticket) open = netQueueRelease(queue, ticket) && open && gNetAttached;
+    if (ticket) open = netQueueConsumeReservation(queue, ticket) && open && gNetAttached;
     if (open) {
       queued = netQueuePut(queue, frame, length, frame[12] == 0x88 && frame[13] == 0x8e);
       if (queued) pollKickTx();
@@ -6657,8 +6656,11 @@ extern "C" uint32_t piano_wifi_net_tx_room(void)
   return room;
 }
 
-extern "C" uint64_t piano_wifi_net_tx_reserve(void)
+extern "C" uint64_t piano_wifi_net_tx_reserve_batch(uint32_t *count)
 {
+  if (!count) return 0;
+  const uint32_t want = *count;
+  *count = 0;
   IOLock *net = __atomic_load_n(&gNetLock, __ATOMIC_ACQUIRE);
   if (!net) return 0;
   IOLockLock(net);
@@ -6666,11 +6668,18 @@ extern "C" uint64_t piano_wifi_net_tx_reserve(void)
   if (gNetAttached && netDataOpen()) {
     IOLockLock(gTxLock);
     if (++gNetTxTicket == 0) ++gNetTxTicket;
-    if (netQueueReserve(gTransport->txQueue, gNetTxTicket)) ticket = gNetTxTicket;
+    *count = netQueueReserveBatch(gTransport->txQueue, gNetTxTicket, want);
+    if (*count) ticket = gNetTxTicket;
     IOLockUnlock(gTxLock);
   }
   IOLockUnlock(net);
   return ticket;
+}
+
+extern "C" uint64_t piano_wifi_net_tx_reserve(void)
+{
+  uint32_t count = 1;
+  return piano_wifi_net_tx_reserve_batch(&count);
 }
 
 extern "C" void piano_wifi_net_tx_cancel(uint64_t ticket)
@@ -7469,12 +7478,12 @@ void level8Requests(uint64_t now)
 }
 
 // The frames waiting to go out: EAPOL ones once associated, the rest once the port is open.
-void level8Transmit()
+bool level8Transmit()
 {
-  if (radioStopping() || !gUserControl.allowed(gUserControl.read()) || !staLinkLive(gSta)) return;
+  if (radioStopping() || !gUserControl.allowed(gUserControl.read()) || !staLinkLive(gSta)) return false;
   NetQueue &queue = gTransport->txQueue;
-  bool freed = false;
-  for (unsigned budget = 0; budget < 16; ++budget) {
+  unsigned freed = 0;
+  for (; freed < kNetTxTurnBudget; ++freed) {
     IOLockLock(gTxLock);
     const NetFrame *f = netQueuePeek(queue);
     if (!f) {
@@ -7487,19 +7496,16 @@ void level8Transmit()
     }
     if (!gDp.txReady || (!f->eapol && !gSta.authorized)) {
       netQueuePop(queue, false);
-      freed = true;
       IOLockUnlock(gTxLock);
       continue;
     }
     const bool sent = dpSend(gDp, gChipIo, f->bytes, f->length);
-    if (sent) {
-      netQueuePop(queue, true);
-      freed = true;
-    }
+    if (sent) netQueuePop(queue, true);
     IOLockUnlock(gTxLock);
     if (!sent) break;   // no buffer or no ring entry: the completions of the next turn free them
   }
   if (freed) netTellSent();   // the ring gave a slot back (once this turn): en0's pull may go on (piano-wifi-tx-pull)
+  return freed == kNetTxTurnBudget;
 }
 
 bool connSendArp(const ConnProbeTarget &target)
@@ -7599,9 +7605,9 @@ __attribute__((noinline)) void level8RxReport(uint64_t now, bool enabled)
 }
 
 // One turn of level 8 on the ladder's thread.
-void level8Turn(uint64_t now)
+bool level8Turn(uint64_t now, bool stopping = false)
 {
-  if (!gL8.on) return;
+  if (!gL8.on) return false;
   stackMark();
   if (gSta.saeActive) {   // wifi-sae: the telemetry reads the running exchange's own words while it runs
     gSaeTel.state = gSta.sae.state;
@@ -7621,18 +7627,22 @@ void level8Turn(uint64_t now)
   const bool wasBatching = gNetRxBatchTurn;
   gNetRxBatchTurn = __atomic_load_n(&gNetRxBatchWanted, __ATOMIC_ACQUIRE) != 0;
   const bool rxDiagnostics = __atomic_load_n(&gRxMetaHeapWanted, __ATOMIC_ACQUIRE) != 0;
-  dpPoll(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length) { level8Deliver(kind, frame, length, now); },
-         [&](const uint8_t *transmitter, uint16_t peerId, const uint8_t *frame, uint32_t length) {
-           const auto result = gConnMonitor.receiveData(gSta, transmitter, peerId, frame, length, now);
-           connRecovered(result != WifiConnMonitor::kNoRecovery);
-           if (result == WifiConnMonitor::kArpReply) __atomic_add_fetch(&gConnCounters.arpReplies, 1, __ATOMIC_RELAXED);
-         }, &gMsix, rxDiagnostics && gL8.live && gSta.authorized ? &gL8.rxExceptions : nullptr);
+  auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length) { level8Deliver(kind, frame, length, now); };
+  auto observe = [&](const uint8_t *transmitter, uint16_t peerId, const uint8_t *frame, uint32_t length) {
+    const auto result = gConnMonitor.receiveData(gSta, transmitter, peerId, frame, length, now);
+    connRecovered(result != WifiConnMonitor::kNoRecovery);
+    if (result == WifiConnMonitor::kArpReply) __atomic_add_fetch(&gConnCounters.arpReplies, 1, __ATOMIC_RELAXED);
+  };
+  const bool reapAgain = dpDrain([&] {
+    return dpPoll(gDp, gChipIo, deliver, observe, &gMsix,
+                  rxDiagnostics && gL8.live && gSta.authorized ? &gL8.rxExceptions : nullptr);
+  }, [&] { return stopping || radioStopping(); });
   if (gNetRxBatchTurn || wasBatching) level8FinishRxBatch(gNetRxBatchTurn);
   if (gDp.st.txUnicastAcked != acked) connRecovered(gConnMonitor.receiveLiveness(now));
   level8Follow(now);
   level8Requests(now);
   connMonitorTurn(now);
-  level8Transmit();
+  const bool txAgain = level8Transmit();
   if (gL8.live && gL8.nextPointers && now >= gL8.nextPointers) {
     level8Pointers(now, "after the association");
     gL8.nextPointers = now - gL8.associatedAt < 1000 ? now + 50 : now - gL8.associatedAt < 10000 ? now + 1000 : 0;
@@ -7646,6 +7656,7 @@ void level8Turn(uint64_t now)
     level8Status(now, "while associated");
     if (gArgs.l8stats && !rxDiagnostics) level8AskCounters(now);   // printed with the next status
   }
+  return reapAgain || txAgain;
 }
 
 void level8End(IOService *owner, uint64_t now)
@@ -8392,7 +8403,7 @@ __attribute__((noinline)) void pollSleep(uint32_t ms)
 // word for at most kMsixSliceMs — an interrupt, a queued frame or the dark-idle kick ends the sleep at once, a slice that
 // runs out only moves the ladder's next turn (and is where a miss is judged and the polled fallback resumes). Probing,
 // fallback or off: the poll interval of before, exactly as every boot before this one.
-__attribute__((noinline)) void ladderSleep(uint32_t pollMs, bool work)
+__attribute__((noinline)) void ladderSleep(uint32_t pollMs, bool work, uint32_t wakeSeen)
 {
   uint32_t now = nowMs();
   pianoirq::WakeStats::Window window;
@@ -8420,9 +8431,8 @@ __attribute__((noinline)) void ladderSleep(uint32_t pollMs, bool work)
     gMsixWakes.count(pianoirq::Woke::kick);
     return;
   }
-  const uint32_t seen = gMsixWake.now();
   const uint32_t irqsBefore = gMsix.irqCount();
-  const bool woken = pianoirq::waitFor(&gMsixWake.gen, seen, gMsix.kMsixSliceMs);
+  const bool woken = pianoirq::waitFor(&gMsixWake.gen, wakeSeen, gMsix.kMsixSliceMs);
   now = nowMs();
   if (gMsix.irqCount() != irqsBefore) gMsixWakes.count(pianoirq::Woke::irq);
   else if (woken) gMsixWakes.count(pianoirq::Woke::kick);
@@ -8705,7 +8715,7 @@ int level7(IOService *owner)
   bool userStopped = false;
   why = nullptr;
   while (!staFinished(gSta)) {
-    const uint32_t profileWakeSeen = gMsixWake.now();
+    const uint32_t wakeSeen = gMsixWake.now();
     const uint64_t now = nowMs();
     // a system sleep and its wake with the radio kept on (level 8): noted once each, the association looked at by the turn
     if (gSleeps != sleepsSeen || gWakes != wakesSeen) {
@@ -8803,7 +8813,7 @@ int level7(IOService *owner)
     publishStationState();
     if (generation == request.generation && !stopping)
       recordAppleJoin(generation, staAppleAssociateResult(gSta), nowMs());
-    if (gArgs.level >= 8) level8Turn(now);
+    const bool dpAgain = gArgs.level >= 8 && level8Turn(now, stopping);
     const bool scanSafe = !stopping && gUserControl.allowed(gUserControl.read()) &&
                           (!request.nativeOwner || generation == request.generation) &&
                           gSta.authorized && gSta.step == kStaAssociated && staLinkLive(gSta);
@@ -8860,11 +8870,11 @@ int level7(IOService *owner)
                          gLink.pending == kLinkSendNothing && gSta.deadline > now + pianodark::kWifiJoinIdleMs &&
                          (!gArgs.l7file || nextFileTry > now + pianodark::kWifiJoinIdleMs);
       const uint32_t ms = pianodark::backoffMs(20, wifiDark() && quiet, pianodark::kWifiJoinIdleMs);
-      gMsixWake.wait(profileWakeSeen, ms);
+      if (!dpAgain) gMsixWake.wait(wakeSeen, ms);
     } else {
       bool work = false;
       const uint32_t ms = pollTurn(stopping, request, generation, &work);
-      ladderSleep(ms, work);
+      if (!dpAgain) ladderSleep(ms, work, wakeSeen);
     }
   }
   const uint64_t finishedAt = nowMs();

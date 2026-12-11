@@ -72,6 +72,9 @@ int piano_wifi_net_send(const uint8_t *frame, uint32_t length);
 uint32_t piano_wifi_net_tx_room(void);
 /* Reserve before one dequeue. Zero stops the pull. A nonzero ticket must be used for the send or cancelled. */
 uint64_t piano_wifi_net_tx_reserve(void);
+/* Reserve up to *count slots. Returns zero and sets *count to zero when stopped. Each send spends one credit and
+ * cancel returns any unused credits. */
+uint64_t piano_wifi_net_tx_reserve_batch(uint32_t *count);
 void piano_wifi_net_tx_cancel(uint64_t ticket);
 int piano_wifi_net_send_reserved(const uint8_t *frame, uint32_t length, uint64_t ticket);
 

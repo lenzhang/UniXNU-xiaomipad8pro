@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+namespace pianowifi {
+
+constexpr uintptr_t kDpPayloadAlign = 64;
+
+inline uintptr_t dmaCacheLineBytes()
+{
+#if defined(__aarch64__)
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  return uintptr_t(4) << ((ctr >> 16) & 15);
+#else
+  return kDpPayloadAlign;
+#endif
+}
+
+template <class Visit>
+inline void forEachDmaCacheLine(const void *start, size_t length, uintptr_t line, Visit visit)
+{
+  if (!length) return;
+  const uintptr_t first = uintptr_t(start) & ~(line - 1);
+  const uintptr_t end = uintptr_t(start) + length;
+  for (uintptr_t at = first; at < end; at += line) visit(at);
+}
+
+template <bool Invalidate>
+inline void maintainDmaCache(const void *start, size_t length, uintptr_t line)
+{
+#if defined(__aarch64__)
+  forEachDmaCacheLine(start, length, line, [](uintptr_t at) {
+    if constexpr (Invalidate) __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");
+    else __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+  });
+  __asm__ volatile("dsb sy" ::: "memory");
+#else
+  (void)start;
+  (void)length;
+  (void)line;
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+struct DmaCache {
+  using Maintain = void (*)(const void *, size_t, uintptr_t);
+  uintptr_t line = 0;  // zero selects the WC payload path
+  Maintain clean = maintainDmaCache<false>;
+  Maintain invalidate = maintainDmaCache<true>;
+};
+
+}  // namespace pianowifi

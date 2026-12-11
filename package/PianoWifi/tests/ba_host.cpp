@@ -85,9 +85,9 @@ int main()
   a = baDecide(r, kBaModeAcceptAmsdu);
   CHECK(a.accept && a.amsdu);
   r.window = 0;
-  CHECK(baDecide(r, kBaModeAccept).window == 64);           // 0: the recipient chooses
+  CHECK(baDecide(r, kBaModeAccept).window == 256);          // 0: the recipient chooses
   r.window = 256;
-  CHECK(baDecide(r, kBaModeAccept).window == 64);           // HE's sizes: ours is 64
+  CHECK(baDecide(r, kBaModeAccept).window == 256);
   r.window = 16;
   CHECK(baDecide(r, kBaModeAccept).window == 16);
   r.immediate = false;
