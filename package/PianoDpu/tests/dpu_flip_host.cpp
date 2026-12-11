@@ -2060,7 +2060,7 @@ static void testDirectScanout()
   reject(invalid, kPianoDpuFlipPlan);  // flash2242 clears slot 0 and brings in slots 1 and 2
   invalid = direct(&bad);
   invalid.activeSlots = 3;
-  reject(invalid, kPianoDpuFlipPlan);
+  reject(invalid, kPianoDpuFlipCursorRefused);
   invalid = direct(&bad);
   invalid.lease = nullptr;
   reject(invalid, kPianoDpuFlipFence);
@@ -2366,6 +2366,83 @@ static void checkCursorStage(Rig &r, bool shown)
   CHECK((r.dpu.active[ctl + kCtlPipeActive] & overlay::kCursorFetch) == (shown ? overlay::kCursorFetch : 0));
 }
 
+static void testDirectCursor()
+{
+  using R = PianoDpuCursorResult;
+  Rig r;
+  CHECK(readyCursor(r, true));
+  r.f.cfg.directScanout = true;
+  FakeSurface a(0x8c3000000ull, kSplashStride * kPanelHeight), b(0x8d3000000ull, kSplashStride * kPanelHeight);
+  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
+  auto show = cursorReq(&glyph, 1577);
+  auto qa = directRequest(r, &a), qb = directRequest(r, &b), shadow = directRequest(r, nullptr);
+  qa.activeSlots = qb.activeSlots = qa.changedSlots = 3;
+  const auto expectFlush = [&](uint32_t mask, auto present) {
+    const unsigned flushes = r.dpu.flushWrites;
+    const size_t first = r.dpu.writes.size();
+    present();
+    CHECK(r.dpu.flushWrites == flushes + 1);
+    CHECK(std::count(r.dpu.writes.begin() + first, r.dpu.writes.end(),
+                     std::pair<uint64_t, uint32_t>{DpuModel::kFlush, mask}) == 1);
+  };
+  constexpr uint32_t both = overlay::kCursorStageFlush | overlay::flushBit(0) | overlay::flushBit(1);
+  expectFlush(both, [&] {
+    CHECK(r.f.requestDirect(qa, &show) == kPianoDpuFlipShown && show.flushed && show.result == R::shown);
+  });
+  checkCursorStage(r, true);
+  const uint32_t aIova = r.dpu.act(0, kSrc0Addr);
+  const uint32_t glyphIova = r.dpu.act(overlay::kCursorPipe, kSrc0Addr);
+  CHECK(aIova != kSplash && r.dpu.act(1, kSrc0Addr) == aIova);
+  CHECK(r.dpu.act(0, kYStride0) == kSplashStride && r.dpu.act(1, kYStride0) == kSplashStride);
+  CHECK(glyphIova == smmu::windowIova(smmu::kSlots) && r.dpu.act(overlay::kCursorPipe, kYStride0) == 512);
+  CHECK(r.dpu.lastFetch.size() == 6 && r.dpu.lastFetch[0] == a.pages[0] && r.dpu.lastFetch[4] == glyph.pages[0]);
+  CHECK(a.lease.references == 1 && r.f.directBusy());
+
+  auto move = cursorReq(&glyph, 1701, 101);
+  expectFlush(overlay::kCursorFlush, [&] { CHECK(r.f.requestCursor(move) == R::shown && move.moved); });
+  CHECK(r.dpu.act(0, kSrc0Addr) == aIova && r.dpu.act(1, kSrc0Addr) == aIova && a.lease.references == 1);
+  CHECK(r.dpu.act(overlay::kCursorPipe, kOutXy) == move.y * 65536u + move.x);
+  CHECK(r.dpu.act(overlay::kCursorPipe, kSrc0Addr) == glyphIova && r.f.directBusy());
+
+  const unsigned flushes = r.dpu.flushWrites;
+  auto oversized = move;
+  oversized.glyph.width = 129;
+  CHECK(r.f.requestDirect(qb, &oversized) == kPianoDpuFlipCursorRefused && oversized.result == R::size);
+  CHECK(r.dpu.flushWrites == flushes && !b.refs && !b.lease.references && a.lease.references == 1);
+  checkCursorStage(r, true);
+
+  // An unchanged glyph is still included when a desktop frame replaces the base.
+  expectFlush(both, [&] { CHECK(r.f.requestDirect(qb, &move) == kPianoDpuFlipShown && move.flushed); });
+  CHECK(!a.refs && !a.lease.references && b.lease.references == 1 && r.dpu.lastFetch.front() == b.pages[0]);
+  qa.activeSlots = 1;
+  expectFlush(both, [&] { CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown); });
+  checkCursorStage(r, false);
+  CHECK(!b.refs && !b.lease.references && a.lease.references == 1 && r.dpu.lastFetch.size() == 4);
+
+  // A cursor-only show, hide and re-show leave the producer's base pinned.
+  auto hide = cursorReq(nullptr);
+  expectFlush(overlay::kCursorStageFlush, [&] { CHECK(r.f.requestCursor(show) == R::shown); });
+  expectFlush(overlay::kCursorStageFlush, [&] { CHECK(r.f.requestCursor(hide) == R::shown); });
+  expectFlush(overlay::kCursorStageFlush, [&] { CHECK(r.f.requestCursor(show) == R::shown); });
+  CHECK(a.lease.references == 1 && r.dpu.lastFetch.front() == a.pages[0]);
+
+  // Failed co-flush: neither backing is reusable until a bonded shadow
+  // flush has retired the pending base and removed the staged cursor.
+  r.dpu.latchNever = true;
+  CHECK(r.f.requestDirect(qb, &move) == kPianoDpuFlipIndeterminate);
+  CHECK(a.lease.references == 1 && b.lease.references == 1 && glyph.refs == 1);
+  CHECK(r.f.requestCursor(show) == R::direct && r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate);
+  CHECK(a.lease.references == 1 && b.lease.references == 1 && glyph.refs == 1);
+  r.dpu.latchNever = false;
+  expectFlush(both, [&] { CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown); });
+  checkCursorStage(r, false);
+  CHECK(!r.f.directBusy() && !a.refs && !a.lease.references && !b.refs && !b.lease.references);
+  CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch.front() == kSplash);
+  r.f.revert("model done");
+  CHECK(!glyph.refs && !r.hw.liveCookies);
+  std::puts("PianoDpu direct cursor: one CTL flush, cursor-only moves, size fallback, and confirmed lease retirement");
+}
+
 static void testCursorGeometry()
 {
   using R = PianoDpuCursorResult;
@@ -2507,7 +2584,7 @@ static void testCursorRefusals()
       case R::clean: r.hw.failCleanBytes = alt.length; break;
       case R::route: r.dpu.regs[kMdp + kCtlBase + kCtlStride + kCtlFetchActive] = overlay::kCursorFetch; break;
       case R::readback: r.dpu.ignoredWrite = overlay::kCursorSspp + kOutXy; break;
-      case R::direct: r.f.directShown = true; break;
+      case R::direct: r.f.directShown = next.flipFrame = true; break;
       case R::scaled: r.f.current.scale = {1600, 1068}; break;
       case R::paused: CHECK(r.f.cursorDisplay(false)); break;
       case R::frame:
@@ -2527,14 +2604,14 @@ static void testCursorRefusals()
     const auto got = r.f.requestCursor(next);
     if (got != reason) std::printf("cursor refusal %s returned %s\n", kPianoDpuCursorResults[unsigned(reason)], kPianoDpuCursorResults[unsigned(got)]);
     CHECK(got == reason && !next.flushed && !r.f.quarantined());
-    checkCursorStage(r, false);
-    CHECK(r.dpu.lastFetch.size() == 4);
+    checkCursorStage(r, reason == R::direct);
+    CHECK(r.dpu.lastFetch.size() == (reason == R::direct ? 6u : 4u));
     r.f.current.scale = {};
     r.hw.beforeFrame = {};
     if (r.f.smmuOn) r.f.revert("model done");
     CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
   }
-  std::puts("PianoDpu DMA4: 14 refusals leave no cursor staged");
+  std::puts("PianoDpu DMA4: 14 refusals preserve the direct frame or clear the legacy cursor");
 }
 
 // The pads' bank 2 as r5u9n found it on pad1 (2026-12-08 09:17): TCR2 0x60 (TBI0/TBI1) read back 0x38061 after our write of 0x38001 (the
@@ -3709,6 +3786,7 @@ int main(int argc, char **argv)
   testDirectTimeoutAndReset();
   testModeQuarantineHoldsScanout();
   testSharedBankPrimaryRecovery();
+  testDirectCursor();
   testCursorGeometry();
   testCursorFrameOrder();
   testCursorRefusals();

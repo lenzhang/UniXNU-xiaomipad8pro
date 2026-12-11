@@ -1149,7 +1149,7 @@ IOReturn scaleRecoveryFunction(void *operation, void *eventSource)
   return result;
 }
 
-bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result)
+bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *directCursor, IOReturn *result)
 {
   const OSSymbol *ours = __atomic_load_n(&gSymbol, __ATOMIC_ACQUIRE);
   if (!name || !ours || !name->isEqualTo(ours)) return false;
@@ -1232,7 +1232,7 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   }
   const bool before = gFlipper.watching();
   if (direct)
-    gFlipper.requestDirect(*static_cast<PianoDpuDirectRequest *>(request));
+    gFlipper.requestDirect(*static_cast<PianoDpuDirectRequest *>(request), static_cast<PianoDpuCursorRequest *>(directCursor));
   else if (scale)
     gFlipper.requestScale(*r, kind == kPianoDpuScalePrepare);
   else if (video)

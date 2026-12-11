@@ -251,9 +251,9 @@ constexpr Transition transition(const Plan &shown, const Plan &next)
 
 // The live compositor can reconstruct only slot 0 and a cursor. A new
 // fullscreen surface in any other slot is not a base-plane handoff.
-constexpr bool singleBaseSwap(uint32_t active, uint32_t changed)
+constexpr bool singleBaseSwap(uint32_t active, uint32_t changed, bool hardwareCursor = false)
 {
-  return active == 1 && (changed & 1u) && !(changed >> 4);
+  return (active & ~(hardwareCursor ? 2u : 0u)) == 1 && (changed & 1u) && !(changed >> 4);
 }
 
 // The first failing sub-check of a crossbar comparison (cursorRoute, DpuFlip.h): which check, the pipe or mixer side (the CTL's

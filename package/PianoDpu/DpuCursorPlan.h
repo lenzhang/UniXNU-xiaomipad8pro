@@ -16,12 +16,20 @@ struct CursorTarget {
   bool visible() const { return rect.used(); }
 };
 
-inline uint32_t cursorFlush(const CursorTarget &shown, const CursorTarget &next)
+inline uint32_t cursorFlush(const CursorTarget &shown, const CursorTarget &next, bool withFrame = false)
 {
   if (shown.visible() != next.visible()) return kCursorStageFlush;
   if (!next.visible()) return 0;
-  return shown.addr != next.addr || shown.stride != next.stride || shown.seed != next.seed || next.pixelsChanged ||
+  return withFrame || shown.addr != next.addr || shown.stride != next.stride || shown.seed != next.seed || next.pixelsChanged ||
          shown.rect.src != next.rect.src || shown.rect.dst != next.rect.dst ? kCursorFlush : 0;
+}
+
+inline void addCursorStage(Plan &base)
+{
+  base.fetchActive |= kCursorFetch;
+  base.pipeActive |= kCursorFetch;
+  for (auto &lm : base.lm)
+    lm.fg[kCursorStage] = {kCursorSource, kCursorBlend, kFullForegroundAlpha};
 }
 
 template<class Io>

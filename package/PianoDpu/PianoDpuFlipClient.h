@@ -51,8 +51,9 @@ struct PianoDpuScanoutDiagnostics {
 };
 // Optional pointer-sized value in handoff. Legacy callers pass nullptr. Only pass this at a producer handoff with known completion.
 constexpr uintptr_t kPianoDpuFlipProducerComplete = 1;
-// Selects PianoDpuDirectRequest including for the shadow handoff. The
-// legacy request and its producer handoff keep their existing ABI.
+// Selects PianoDpuDirectRequest including for the shadow handoff. An active
+// slot 1 supplies a PianoDpuCursorRequest in p3 for the same transaction.
+// The producer's lease request keeps the same layout.
 constexpr uintptr_t kPianoDpuFlipDirect = 2;
 // Kernel-only splash handoff. Width, height and rowBytes describe the
 // composed RGB pixels at the start of the inherited splash region.
@@ -120,6 +121,7 @@ enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipFence,         // missing producer completion for this swap
   kPianoDpuFlipStale,         // the backing or seed changed since the handoff
   kPianoDpuFlipIndeterminate, // retain both backings; only a confirmed shadow handoff can retire them
+  kPianoDpuFlipCursorRefused, // slot 1 could not be presented by the hardware cursor
   kPianoDpuFlipResults
 };
 
@@ -278,7 +280,7 @@ inline const char *pianoDpuFlipResultName(uint32_t r)
 {
   static const char *const names[kPianoDpuFlipResults] = {"shown", "off", "format", "planes", "size", "stride", "align", "memory",
                                                            "slots", "clean", "latch", "fault", "underrun", "version", "paused",
-                                                           "plan", "fence", "stale", "indeterminate"};
+                                                           "plan", "fence", "stale", "indeterminate", "cursor"};
   return r < kPianoDpuFlipResults ? names[r] : "?";
 }
 
