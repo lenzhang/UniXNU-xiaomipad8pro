@@ -14,6 +14,7 @@
 #include <kern/task.h>
 #include <libkern/crypto/sha2.h>
 #include <sys/sysctl.h>
+#include "AesDescriptorRequest.h"
 
 using namespace softwareaes;
 
@@ -283,35 +284,15 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
     return kIOReturnUnsupported;
   }
-  if (!fits(input->getLength(), inputOffset, bytes) || !fits(output->getLength(), outputOffset, bytes) ||
-      (input == output && !disjointOrInPlace(inputOffset, outputOffset, bytes))) return kIOReturnBadArgument;
+  if (IOReturn validation = validateDescriptorRanges(input, output, bytes, inputOffset, outputOffset)) return validation;
   const uint64_t entered = mach_absolute_time();
-  unsigned char *buffer = static_cast<unsigned char *>(IOMalloc(kBufferBytes));
-  if (!buffer) return kIOReturnNoMemory;
-  IOReturn result = input->prepare();
-  if (result) {
-    IOFree(buffer, kBufferBytes);
-    return result;
-  }
-  if (output != input) result = output->prepare();
-  if (result) {
-    input->complete();
-    IOFree(buffer, kBufferBytes);
-    return result;
-  }
-  IOAESKeyData working = *key;   // selector 0x8a4/0x899 were already substituted above (selector 0 now).
   alignas(kBlockBytes) unsigned char chaining[kBlockBytes];
-  memcpy(chaining, iv->bytes, sizeof chaining);
-  const bool transformed = transform(bytes, buffer, chaining,
-      [&](uint64_t offset, unsigned char *data, size_t count) { return input->readBytes(inputOffset + offset, data, count); },
-      [&](uint64_t offset, const unsigned char *data, size_t count) { return output->writeBytes(outputOffset + offset, data, count); },
-      [&](unsigned char *data, size_t count, unsigned char *chain) { return cbc(data, data, count, chain, working, operation); });
-  cc_clear(sizeof(working), &working);
-  cc_clear(kBufferBytes, buffer);
-  IOFree(buffer, kBufferBytes);
-  const IOReturn outputResult = output != input ? output->complete() : kIOReturnSuccess;
-  const IOReturn inputResult = input->complete();
-  result = transformed ? (outputResult ? outputResult : inputResult) : kIOReturnIOError;
+  const auto outcome = transformDescriptors(input, output, bytes, inputOffset, outputOffset, *iv, *key, chaining,
+      [operation](const unsigned char *in, unsigned char *out, size_t count,
+                  unsigned char *chain, const IOAESKeyData &working) {
+        return cbc(in, out, count, chain, working, operation);
+      });
+  const IOReturn result = outcome.status;
   if (!result) {
     memcpy(iv->bytes, chaining, sizeof chaining);
     __atomic_fetch_add(&native_aes_completed, 1, __ATOMIC_RELAXED);
@@ -319,7 +300,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     __atomic_fetch_add(&native_aes_ticks, mach_absolute_time() - entered, __ATOMIC_RELAXED);
   }
   cc_clear(sizeof(chaining), chaining);
-  if (callback) {
+  if (callback && outcome.invokeCallback) {
     callback(refcon, result);
     return kIOReturnSuccess;
   }
