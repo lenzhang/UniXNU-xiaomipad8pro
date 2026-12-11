@@ -21,7 +21,7 @@ render_tests = executable('direct-render-tests',
 render_env = environment()
 render_env.set('PIANO_METAL_DIRECT_RENDER', '1')
 render_env.set('PIANO_DIRECT_RENDER_MODE', 'auto')
-foreach scenario : ['textured', 'hdr', 'mesh', 'vsc-overflow', 'msaa', 'mrt', 'warm', 'chunking', 'gmem-chunking', 'c-abi']
+foreach scenario : ['textured', 'hdr', 'mesh', 'vsc-overflow', 'msaa', 'mrt', 'warm', 'chunking', 'gmem-chunking', 'c-abi', 'policy']
   test('direct-render-' + scenario, render_tests, args : [scenario, render_metal, render_air, scanout_air],
     env : render_env, suite : 'piano-direct-render')
 endforeach

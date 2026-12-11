@@ -73,7 +73,8 @@ Attachment color(RenderBuffer bo, uint32_t pitch, rop::PixelFormat format = rop:
 {
     return {.format = format, .load = tiler::LoadAction::Clear, .store = tiler::StoreAction::Store,
             .backing = {.storage = {bo}, .row_pitch = pitch},
-            .clear = {0u, 0u, 0u, UINT32_MAX}};
+            .clear = {format == rop::PixelFormat::RGBA16Float ? 0u : 0xff000000u,
+                      format == rop::PixelFormat::RGBA16Float ? 0x3c000000u : 0u}};
 }
 
 struct Imported {
@@ -286,6 +287,7 @@ void textured(std::span<const uint8_t> library)
     const auto output = iosurface(f.engine, 64, 32, present::kFourccBgra8, 4);
     RenderPass pass{.width = 64, .height = 32, .latency_sensitive = true};
     pass.colors[0] = color(output.buffer, output.pitch);
+    pass.colors[0]->clear[0] = 0xffff0000;
     RenderEncoder encoder(pass);
     auto descriptor = pipeline(library, "quad_vs", "textured_fs", rop::PixelFormat::BGRA8Unorm);
     descriptor.blend.attachments[0].blending_enabled = true;
@@ -295,7 +297,9 @@ void textured(std::span<const uint8_t> library)
     encoder.fragment().buffers[4] = {buffer(f.engine, std::array{1.f, 1.f, 1.f, .5f})};
     const auto texture = tex::TextureLayout::create({.width = 16, .height = 4});
     const auto pixels = f.engine.allocate(texture.size_bytes());
-    std::fill(pixels.contents().begin(), pixels.contents().end(), std::byte{128});
+    const std::array<uint8_t, 4> texel{128, 64, 192, 255};
+    for (size_t i = 0; i < pixels.size(); i += sizeof(texel))
+        std::memcpy(pixels.contents().data() + i, texel.data(), sizeof(texel));
     encoder.fragment().textures[0] = SampledTexture{{pixels}, texture, {}};
     encoder.fragment().samplers[0] = tex::SamplerSpec{};
     encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
@@ -308,7 +312,8 @@ void textured(std::span<const uint8_t> library)
     check_vertex(regs, f.vertices, program);
     const auto state = raster(regs);
     const auto sample = rop::simulate_rop_pixel(state, {rop::PixelFormat::BGRA8Unorm}, 0,
-        {.source = {.5f, .25f, .75f, .5f}}, {.color = {0, 0, 1, 1}});
+        {.source = {texel[0] / 255.f, texel[1] / 255.f, texel[2] / 255.f, texel[3] / 510.f}},
+        {.color = {0, 0, 1, 1}});
     require(sample.color_written && close(sample.pixel.color[0], .25f) &&
             close(sample.pixel.color[2], .875f), "source-alpha BGRA blend reference");
 
@@ -533,8 +538,9 @@ void mrt(std::span<const uint8_t> library)
             "dynamic state snapshots survive encoding");
     const auto pixel = rop::simulate_rop_pixel(second,
         {rop::PixelFormat::RGBA8Unorm, rop::PixelFormat::Depth32Float_Stencil8}, 1,
-        {.source = {1, .4f, 0, 1}}, {.color = {0, 0, 1, 1}});
-    require(pixel.color_written && close(pixel.pixel.color[0], .75f) &&
+        {.source = {.8f, .4f, .1f, .5f}}, {.color = {0, 0, 1, 1}});
+    require(pixel.color_written && close(pixel.pixel.color[0], .6f) &&
+            close(pixel.pixel.color[2], .775f) && close(pixel.pixel.color[3], .5f) &&
             pixel.pixel.stencil == 57, "MRT1 constant blend and replace stencil");
     f.submit(commands);
 }
@@ -634,6 +640,72 @@ void gmem_chunking(std::span<const uint8_t> library)
     f.submit(commands);
     require(f.transport->stats().imported_writes == 1,
             "only the final GMEM chunk resolves to the imported surface");
+}
+
+void policy(std::span<const uint8_t> library)
+{
+    Fixture f;
+    const auto program = f.engine.create_render_pipeline(pipeline(library, "mesh_vs", "hdr_fs",
+                                                                   rop::PixelFormat::RGBA16Float));
+    const auto layout = tex::TextureLayout::create({.format = tex::Format::rgba16_float,
+        .mode = tex::LayoutMode::ubwc, .width = 128, .height = 64});
+    const auto& mip = layout.mips().front();
+    require(mip.mode == tex::LayoutMode::ubwc, "fdl6 offscreen UBWC layout");
+    const auto image = f.engine.allocate(layout.size_bytes());
+    RenderPass pass{.width = 128, .height = 64, .prefer_gmem = true};
+    pass.colors[0] = color(image, mip.row_pitch, rop::PixelFormat::RGBA16Float);
+    pass.colors[0]->backing = {.storage = {image, mip.offset, mip.slice_bytes}, .row_pitch = mip.row_pitch,
+        .layer_stride = layout.layer_stride(0), .tiled = true,
+        .flags = SurfaceFlags{{image, mip.flag_offset, mip.flag_slice_bytes}, mip.flag_pitch,
+                              layout.flag_layer_stride()}};
+    RenderEncoder encoder(pass);
+    f.bind(encoder, program);
+    encoder.draw({.vertex_count = 3, .instance_count = 1});
+    const auto sysmem = f.engine.encode(encoder);
+    require(sysmem.streams().front().mode == Mode::Sysmem, "UBWC offscreen target chooses SYSMEM");
+    const auto image_regs = draw_registers(sysmem.streams().front()).front();
+    const uint32_t flags = REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0);
+    require((uint64_t(image_regs.at(flags + 1)) << 32 | image_regs.at(flags)) ==
+            image.gpu_address() + mip.flag_offset, "SYSMEM binds the separate UBWC flag region");
+    f.submit(sysmem);
+
+    pass.prefer_gmem = false;
+    pass.colors[0] = color(f.engine.allocate(128 * 64 * 8), 128 * 8, rop::PixelFormat::RGBA16Float);
+    RenderEncoder simple(pass);
+    f.bind(simple, program);
+    simple.draw({.vertex_count = 3, .instance_count = 1});
+    require(setenv("PIANO_DIRECT_RENDER_MODE", "gmem", 1) == 0, "set force-GMEM policy");
+    const auto tiled = f.engine.encode(simple);
+    require(tiled.streams().front().mode == Mode::Gmem, "GMEM override selects the tile engine");
+    f.submit(tiled);
+    require(setenv("PIANO_DIRECT_RENDER_MODE", "sysmem", 1) == 0, "set force-SYSMEM policy");
+    const auto linear = f.engine.encode(simple);
+    require(linear.streams().front().mode == Mode::Sysmem, "SYSMEM override selects the bypass");
+    f.submit(linear);
+    require(setenv("PIANO_DIRECT_RENDER_MODE", "auto", 1) == 0, "restore automatic policy");
+
+    const auto mipped = tex::TextureLayout::create({.mode = tex::LayoutMode::tiled,
+        .width = 128, .height = 64, .mip_levels = 2});
+    const auto texture = f.engine.allocate(mipped.size_bytes());
+    const auto& level0 = mipped.mips().front();
+    pass.colors[0] = color(texture, level0.row_pitch, rop::PixelFormat::RGBA8Unorm);
+    pass.colors[0]->backing = {.storage = {texture, level0.offset, level0.slice_bytes},
+                              .row_pitch = level0.row_pitch,
+                              .layer_stride = mipped.layer_stride(0), .tiled = true};
+    pass.depth = Attachment{.format = rop::PixelFormat::Depth32Float, .load = tiler::LoadAction::Clear};
+    auto textured = pipeline(library, "quad_vs", "textured_fs", rop::PixelFormat::RGBA8Unorm);
+    textured.formats.depth_format = uint32_t(rop::PixelFormat::Depth32Float);
+    RenderEncoder disjoint(pass);
+    f.bind(disjoint, f.engine.create_render_pipeline(textured));
+    disjoint.vertex().buffers[1] = {buffer(f.engine, std::array{0.f, 0.f, 0.f, 0.f})};
+    disjoint.fragment().buffers[4] = {buffer(f.engine, std::array{1.f, 1.f, 1.f, 1.f})};
+    disjoint.fragment().textures[0] = SampledTexture{{texture}, mipped, {.base_mip = 1}};
+    disjoint.fragment().samplers[0] = tex::SamplerSpec{};
+    disjoint.draw({.vertex_count = 3, .instance_count = 1});
+    const auto disjoint_commands = f.engine.encode(disjoint);
+    require(disjoint_commands.streams().front().mode == Mode::Gmem,
+            "sampling a disjoint mip of the render BO does not prevent memoryless GMEM");
+    f.submit(disjoint_commands);
 }
 
 void c_abi(std::span<const uint8_t> library)
@@ -741,6 +813,7 @@ int main(int argc, char* argv[])
             else if (scenario == "chunking") chunking(library);
             else if (scenario == "gmem-chunking") gmem_chunking(library);
             else if (scenario == "c-abi") c_abi(library);
+            else if (scenario == "policy") policy(library);
             else throw std::invalid_argument("unknown render scenario");
             std::cout << "PASS " << scenario << "\n";
         } catch (const std::exception& error) {

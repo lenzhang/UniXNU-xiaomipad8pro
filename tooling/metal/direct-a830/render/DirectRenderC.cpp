@@ -67,7 +67,10 @@ BufferView view(piano_render_view input)
 
 Surface surface(const piano_render_surface& input)
 {
-    return {view(input.memory), input.row_pitch, input.layer_stride, bool(input.tiled)};
+    Surface result{view(input.memory), input.row_pitch, input.layer_stride, bool(input.tiled)};
+    if (input.flags.buffer)
+        result.flags = SurfaceFlags{view(input.flags), input.flag_row_pitch, input.flag_layer_stride};
+    return result;
 }
 
 std::optional<Attachment> attachment(const piano_render_attachment& input)

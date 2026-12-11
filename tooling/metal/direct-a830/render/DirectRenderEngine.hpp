@@ -49,11 +49,18 @@ struct BufferView {
     uint64_t length = 0; // Zero selects the rest of the buffer.
 };
 
+struct SurfaceFlags {
+    BufferView storage;
+    uint32_t row_pitch = 0;
+    uint64_t layer_stride = 0;
+};
+
 struct Surface {
     BufferView storage;
     uint32_t row_pitch = 0;
     uint64_t layer_stride = 0;
     bool tiled = false;
+    std::optional<SurfaceFlags> flags; // UBWC metadata for a SYSMEM color or depth view.
 };
 
 struct Attachment {

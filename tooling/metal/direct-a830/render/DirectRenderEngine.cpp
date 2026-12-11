@@ -103,6 +103,9 @@ tiler::Attachment native_attachment(const Attachment& attachment, unsigned index
     if ((attachment.load == tiler::LoadAction::Load || stores(attachment.store)) &&
         !attachment.backing.storage.buffer)
         throw std::invalid_argument("render attachment load/store requires backing storage");
+    if ((index == 9 && attachment.backing.flags) ||
+        (resolves(attachment.store) && attachment.resolve.flags))
+        throw std::invalid_argument("direct stencil and resolve attachments require uncompressed surfaces");
     const auto format = index == 9 && attachment.format == rop::PixelFormat::Depth32Float_Stencil8 ?
         tiler::Format::Stencil8 : native_format(attachment.format);
     return {format, attachment.load, attachment.store,
@@ -145,14 +148,60 @@ std::vector<Access> attachment_accesses(const Commands& commands, const RenderPa
             const bool reads = attachment->load == L::Load || (!gmem && has_draws);
             const bool writes = stores(attachment->store) ||
                 (!gmem && (has_draws || attachment->load == L::Clear));
-            if (reads || writes)
-                merge_access(result, commands.access(attachment->backing.storage,
-                                                    (reads ? read : 0) | (writes ? write : 0)));
+            if (reads || writes) {
+                const auto access = (reads ? read : 0) | (writes ? write : 0);
+                merge_access(result, commands.access(attachment->backing.storage, access));
+                if (!gmem && attachment->backing.flags)
+                    merge_access(result, commands.access(attachment->backing.flags->storage, access));
+            }
         }
         if (resolves(attachment->store))
             merge_access(result, commands.access(attachment->resolve.storage, write));
     }
     return result;
+}
+
+bool overlaps_layers(uint64_t base, uint64_t bytes, uint64_t stride, uint32_t layers,
+                     gfx::GpuRange target)
+{
+    if (!bytes || !layers || !target.bytes)
+        return false;
+    const uint64_t first = target.iova > base && stride ?
+        std::min(uint64_t(layers - 1), (target.iova - base) / stride) : 0;
+    const uint64_t slice = base + first * stride;
+    return overlap({slice, bytes}, target) ||
+           (first + 1 < layers && overlap({slice + stride, bytes}, target));
+}
+
+// pack_texture has already validated the selected mip/layer geometry and
+// allocation. Test each selected slice, including metadata, for feedback.
+// Earlier or later levels of the same allocation may be independent.
+bool overlaps_texture(const SampledTexture& texture, gfx::GpuRange target)
+{
+    if (!target.bytes)
+        return false;
+    const auto& layout = texture.layout;
+    const auto& view = texture.view;
+    const auto& spec = layout.spec();
+    const auto allocation = range(texture.storage);
+    const auto mips = layout.mips().subspan(view.base_mip);
+    const auto levels = view.mip_count == tex::remaining ? mips.size() : view.mip_count;
+    const auto type = view.type.value_or(spec.type);
+    for (size_t i = 0; i < levels; ++i) {
+        const auto& mip = mips[i];
+        const auto available = (spec.type == tex::TextureType::d3 ? mip.depth : spec.layers) - view.base_layer;
+        const auto layers = view.layer_count == tex::remaining || type == tex::TextureType::d3 ?
+            available : view.layer_count;
+        const auto stride = layout.layer_stride(view.base_mip + uint32_t(i));
+        const auto base = allocation.iova + mip.offset + uint64_t(view.base_layer) * stride;
+        if (overlaps_layers(base, mip.slice_bytes, stride, layers, target))
+            return true;
+        const auto flag_stride = layout.flag_layer_stride();
+        const auto flags = allocation.iova + mip.flag_offset + uint64_t(view.base_layer) * flag_stride;
+        if (overlaps_layers(flags, mip.flag_slice_bytes, flag_stride, layers, target))
+            return true;
+    }
+    return false;
 }
 
 struct PreparedStage {
@@ -188,13 +237,6 @@ PreparedStage prepare_stage(const Commands& commands, const RenderPass& pass,
             const auto levels = slot->view.mip_count == tex::remaining ?
                 slot->layout.spec().mip_levels - slot->view.base_mip : slot->view.mip_count;
             binds.textures[i] = {.descriptor = &textures[i], .levels = levels, .format_word = slot->format_word};
-            merge_access(result.accesses, commands.access(slot->storage, read));
-            for (unsigned j = 0; j < attachments.size(); ++j) {
-                if (attachments[j] && overlap(view, range(attachments[j]->backing.storage))) {
-                    result.feedback = true;
-                    result.depth_feedback |= j >= 8;
-                }
-            }
         }
         if (resources.samplers[i]) {
             samplers[i] = tex::pack_sampler(*resources.samplers[i]);
@@ -203,6 +245,22 @@ PreparedStage prepare_stage(const Commands& commands, const RenderPass& pass,
     }
 
     result.upload = pipeline.prepare(program, binds);
+    for (size_t i = 0; i < resources.textures.size(); ++i) {
+        const auto& texture = resources.textures[i];
+        if (!texture || std::ranges::find(result.upload.descriptors, textures[i]) == result.upload.descriptors.end())
+            continue;
+        merge_access(result.accesses, commands.access(texture->storage, read));
+        for (unsigned j = 0; j < attachments.size(); ++j) {
+            if (!attachments[j])
+                continue;
+            const auto& target = attachments[j]->backing;
+            if (overlaps_texture(*texture, range(target.storage)) ||
+                (target.flags && overlaps_texture(*texture, range(target.flags->storage)))) {
+                result.feedback = true;
+                result.depth_feedback |= j >= 8;
+            }
+        }
+    }
     if (draw.indirect && patch_indirect && !result.upload.data.empty()) {
         constexpr uint32_t vertex_marker = 0x4493ab12, instance_marker = 0xc045ce61;
         binds.base_vertex = vertex_marker;
@@ -222,7 +280,11 @@ PreparedStage prepare_stage(const Commands& commands, const RenderPass& pass,
             const bool writable = result.upload.written_buffers & (1u << i);
             merge_access(result.accesses, commands.access(resources.buffers[i], read | (writable ? write : 0u)));
             for (unsigned j = 0; j < attachments.size(); ++j) {
-                if (attachments[j] && overlap(binds.buffers[i], range(attachments[j]->backing.storage))) {
+                if (!attachments[j])
+                    continue;
+                const auto& target = attachments[j]->backing;
+                if (overlap(binds.buffers[i], range(target.storage)) ||
+                    (target.flags && overlap(binds.buffers[i], range(target.flags->storage)))) {
                     if (writable)
                         throw std::invalid_argument("shader buffer writes alias an active render attachment");
                     result.feedback = true;
@@ -677,6 +739,11 @@ Mode select_mode(const RenderPass& pass, tiler::Pass& native, std::span<const Dr
         requested = override_mode;
     native.draw_count = uint32_t(scans.size());
     const bool mandatory_gmem = needs_gmem(pass);
+    const bool compressed = std::ranges::any_of(surfaces(pass), [](const auto* att) {
+        return att && att->backing.flags.has_value();
+    });
+    if (compressed && (mandatory_gmem || requested == Mode::Gmem))
+        throw std::invalid_argument("GMEM attachment transfers require uncompressed target views");
     const bool feedback = std::ranges::any_of(scans, &DrawScan::feedback);
     const bool vertex_writes = std::ranges::any_of(scans, &DrawScan::vertex_writes);
     const bool shader_writes = std::ranges::any_of(scans, &DrawScan::shader_writes);
@@ -690,7 +757,8 @@ Mode select_mode(const RenderPass& pass, tiler::Pass& native, std::span<const Dr
     const bool depth_workload = pass.depth &&
         (native.draw_count > 1 || (uint64_t(pass.width) * pass.height >= 512 * 512 && native.draw_count));
     const bool try_gmem = requested == Mode::Gmem || mandatory_gmem ||
-        (requested == Mode::Automatic && !pass.latency_sensitive && (pass.prefer_gmem || depth_workload));
+        (requested == Mode::Automatic && !compressed && !pass.latency_sensitive &&
+         (pass.prefer_gmem || depth_workload));
     native.force_sysmem = !try_gmem;
     const auto plan = tiler::plan(native);
     if (!plan)
@@ -755,10 +823,20 @@ bool build_chunk(Device& device, Commands& commands, const RenderPass& pass, til
     std::vector<uint32_t> pass_words;
     if (mode == Mode::Sysmem) {
         const auto gmem_bytes = device.memory->gpu.gmem_bytes;
-        auto stream = sysmem::build(native, {
+        sysmem::Resources resources{
             .draw_ib = allocation_range(render_ib),
             .gmem_capacity = gmem_bytes ? gmem_bytes : sysmem::native_gmem_capacity,
-        });
+        };
+        const auto flags = [](const std::optional<Attachment>& attachment) -> std::optional<sysmem::FlagSurface> {
+            if (!attachment || !attachment->backing.flags)
+                return std::nullopt;
+            const auto& flags = *attachment->backing.flags;
+            return sysmem::FlagSurface{tile_range(range(flags.storage)), flags.row_pitch, flags.layer_stride};
+        };
+        for (unsigned i = 0; i < pass.colors.size(); ++i)
+            resources.color_flags[i] = flags(pass.colors[i]);
+        resources.depth_flags = flags(pass.depth);
+        auto stream = sysmem::build(native, resources);
         if (stream.error == sysmem::BuildError::CommandTooLarge)
             throw ChunkTooLarge{};
         if (stream.error != sysmem::BuildError::None)

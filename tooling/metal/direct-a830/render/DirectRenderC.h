@@ -87,6 +87,9 @@ struct piano_render_surface {
     uint64_t layer_stride;
     uint32_t row_pitch;
     uint8_t tiled;
+    struct piano_render_view flags; /* Optional UBWC flag plane for SYSMEM color/depth. */
+    uint64_t flag_layer_stride;
+    uint32_t flag_row_pitch;
 };
 
 struct piano_render_attachment {
