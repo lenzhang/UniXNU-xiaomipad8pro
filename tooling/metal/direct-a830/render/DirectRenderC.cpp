@@ -359,6 +359,23 @@ int piano_render_set_texture(piano_render_encoder* encoder, uint32_t id, uint32_
     });
 }
 
+int piano_render_set_texel_buffer(piano_render_encoder* encoder, uint32_t id, uint32_t slot,
+                                  const piano_render_texel_buffer_desc* desc)
+{
+    return result([&] {
+        auto& resource = stage(encoder, id).textures.at(slot);
+        if (!desc) {
+            resource.reset();
+            return;
+        }
+        resource = SampledTexelBuffer{view(desc->memory),
+            {.format = texture_format(desc->format), .offset = desc->offset,
+             .element_count = desc->element_count,
+             .structure_texels = desc->structure_texels ? desc->structure_texels : 1},
+            desc->format_word};
+    });
+}
+
 int piano_render_set_sampler(piano_render_encoder* encoder, uint32_t id, uint32_t slot,
                              const piano_render_sampler_desc* desc)
 {

@@ -204,6 +204,29 @@ bool overlaps_texture(const SampledTexture& texture, gfx::GpuRange target)
     return false;
 }
 
+bool overlaps_texture(const SampledTexelBuffer& texture, gfx::GpuRange target)
+{
+    auto allocation = range(texture.storage);
+    allocation.iova += texture.view.offset;
+    allocation.bytes -= texture.view.offset;
+    return overlap(allocation, target);
+}
+
+uint32_t bind_sampled(tex::TextureDescriptor& descriptor, const SampledTexture& texture)
+{
+    const auto view = range(texture.storage);
+    descriptor = tex::pack_texture(texture.layout, texture.view, {view.iova, view.bytes}).sampled;
+    return texture.view.mip_count == tex::remaining ?
+        texture.layout.spec().mip_levels - texture.view.base_mip : texture.view.mip_count;
+}
+
+uint32_t bind_sampled(tex::TextureDescriptor& descriptor, const SampledTexelBuffer& texture)
+{
+    const auto view = range(texture.storage);
+    descriptor = tex::pack_typed_buffer(texture.view, {view.iova, view.bytes});
+    return 1;
+}
+
 struct PreparedStage {
     gfx::StageUpload upload;
     std::vector<Access> accesses;
@@ -232,11 +255,10 @@ PreparedStage prepare_stage(const Commands& commands, const RenderPass& pass,
     const auto attachments = surfaces(pass);
     for (size_t i = 0; i < textures.size(); ++i) {
         if (const auto& slot = resources.textures[i]) {
-            const auto view = range(slot->storage);
-            textures[i] = tex::pack_texture(slot->layout, slot->view, {view.iova, view.bytes}).sampled;
-            const auto levels = slot->view.mip_count == tex::remaining ?
-                slot->layout.spec().mip_levels - slot->view.base_mip : slot->view.mip_count;
-            binds.textures[i] = {.descriptor = &textures[i], .levels = levels, .format_word = slot->format_word};
+            std::visit([&](const auto& texture) {
+                binds.textures[i] = {.descriptor = &textures[i], .levels = bind_sampled(textures[i], texture),
+                                     .format_word = texture.format_word};
+            }, *slot);
         }
         if (resources.samplers[i]) {
             samplers[i] = tex::pack_sampler(*resources.samplers[i]);
@@ -249,17 +271,19 @@ PreparedStage prepare_stage(const Commands& commands, const RenderPass& pass,
         const auto& texture = resources.textures[i];
         if (!texture || std::ranges::find(result.upload.descriptors, textures[i]) == result.upload.descriptors.end())
             continue;
-        merge_access(result.accesses, commands.access(texture->storage, read));
-        for (unsigned j = 0; j < attachments.size(); ++j) {
-            if (!attachments[j])
-                continue;
-            const auto& target = attachments[j]->backing;
-            if (overlaps_texture(*texture, range(target.storage)) ||
-                (target.flags && overlaps_texture(*texture, range(target.flags->storage)))) {
-                result.feedback = true;
-                result.depth_feedback |= j >= 8;
+        std::visit([&](const auto& sampled) {
+            merge_access(result.accesses, commands.access(sampled.storage, read));
+            for (unsigned j = 0; j < attachments.size(); ++j) {
+                if (!attachments[j])
+                    continue;
+                const auto& target = attachments[j]->backing;
+                if (overlaps_texture(sampled, range(target.storage)) ||
+                    (target.flags && overlaps_texture(sampled, range(target.flags->storage)))) {
+                    result.feedback = true;
+                    result.depth_feedback |= j >= 8;
+                }
             }
-        }
+        }, *texture);
     }
     if (draw.indirect && patch_indirect && !result.upload.data.empty()) {
         constexpr uint32_t vertex_marker = 0x4493ab12, instance_marker = 0xc045ce61;
@@ -1054,7 +1078,7 @@ public:
         // Mesa's serialized native variant layout is pin-specific. Bump the
         // tag on a compiler, translator, linkage, or cache schema change.
         return *make_direct_shader_key({.chip_id = gpu.chip_id, .uche_trap = gpu.uche_trap_base,
-            .build_tag = "piano-a830-render-v2-mesa-cecc0e96-air-624bab39", .source = bytes_});
+            .build_tag = "piano-a830-render-v3-mesa-cecc0e96-air-624bab39", .source = bytes_});
     }
 
 private:

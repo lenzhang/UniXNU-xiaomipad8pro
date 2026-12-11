@@ -115,6 +115,12 @@ struct piano_render_texture_desc {
     uint32_t format_word; /* Translator's runtime texel-format word, when applicable. */
 };
 
+struct piano_render_texel_buffer_desc {
+    struct piano_render_view memory;
+    uint32_t format, element_count, structure_texels, format_word;
+    uint64_t offset;
+};
+
 struct piano_render_sampler_desc {
     uint32_t min_filter, mag_filter, mip_filter; /* 0 nearest (mip none), 1 linear (mip nearest), mip 2 linear. */
     uint32_t s, t, r; /* 0 repeat, 1 clamp-to-edge, 2 mirrored repeat, 3 clamp-to-border. */
@@ -199,6 +205,8 @@ int piano_render_set_buffer(piano_render_encoder*, uint32_t stage, uint32_t slot
                             struct piano_render_view);
 int piano_render_set_texture(piano_render_encoder*, uint32_t stage, uint32_t slot,
                              const struct piano_render_texture_desc*); /* NULL unbinds. */
+int piano_render_set_texel_buffer(piano_render_encoder*, uint32_t stage, uint32_t slot,
+                                  const struct piano_render_texel_buffer_desc*); /* NULL unbinds. */
 int piano_render_set_sampler(piano_render_encoder*, uint32_t stage, uint32_t slot,
                              const struct piano_render_sampler_desc*); /* NULL unbinds. */
 int piano_render_set_viewport(piano_render_encoder*, double x, double y, double width, double height,

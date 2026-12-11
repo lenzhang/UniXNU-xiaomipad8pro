@@ -63,3 +63,7 @@ vertex Varying bases_vs(Vertex in [[stage_in]], uint baseVertex [[base_vertex]],
                         uint baseInstance [[base_instance]]) {
     return {in.position + float4(float(baseVertex) * .01f, float(baseInstance) * .02f, 0, 0), in.uv};
 }
+
+fragment float4 texel_buffer_fs(Varying in [[stage_in]], texture_buffer<float> lookup [[texture(2)]]) {
+    return lookup.read(uint(in.uv.x * 3.0f));
+}

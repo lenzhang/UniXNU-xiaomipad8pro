@@ -708,6 +708,31 @@ void policy(std::span<const uint8_t> library)
     f.submit(disjoint_commands);
 }
 
+void texel_buffer(std::span<const uint8_t> library)
+{
+    Fixture f;
+    RenderPass pass{.width = 64, .height = 32};
+    pass.colors[0] = color(f.engine.allocate(8192), 256);
+    const auto program = f.engine.create_render_pipeline(pipeline(library, "mesh_vs", "texel_buffer_fs",
+                                                                   rop::PixelFormat::BGRA8Unorm));
+    const std::array<float, 16> entries{1, 0, .5f, 1, 0, 1, .5f, 1, .5f, 1, 0, 1, .25f, .5f, .75f, 1};
+    const auto table = buffer(f.engine, entries);
+    RenderEncoder encoder(pass);
+    f.bind(encoder, program);
+    encoder.fragment().textures[2] = SampledTexelBuffer{{table},
+        {.format = tex::Format::rgba32_float, .element_count = 4}};
+    encoder.draw({.vertex_count = 3, .instance_count = 1});
+    const auto commands = f.engine.encode(encoder);
+    const auto regs = draw_registers(commands.streams().front()).front();
+    require(program.program(gfx::Program::Fragment).bindless &&
+            (regs.at(REG_A7XX_SP_GFX_BINDLESS_BASE(1)) & 3u) == BINDLESS_DESCRIPTOR_64B,
+            "typed texel buffer is bound through a 64-byte FS descriptor");
+    const auto fragment = rop::simulate_rop_pixel(raster(regs), {rop::PixelFormat::BGRA8Unorm}, 0,
+        {.source = {entries[12], entries[13], entries[14], entries[15]}}, {});
+    require(fragment.color_written && close(fragment.pixel.color[2], .75f), "typed lookup reference pixel");
+    f.submit(commands);
+}
+
 void c_abi(std::span<const uint8_t> library)
 {
     auto io = std::make_shared<test::GraphicsMock>(false);
@@ -814,6 +839,7 @@ int main(int argc, char* argv[])
             else if (scenario == "gmem-chunking") gmem_chunking(library);
             else if (scenario == "c-abi") c_abi(library);
             else if (scenario == "policy") policy(library);
+            else if (scenario == "texel-buffer") texel_buffer(library);
             else throw std::invalid_argument("unknown render scenario");
             std::cout << "PASS " << scenario << "\n";
         } catch (const std::exception& error) {

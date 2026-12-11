@@ -9,6 +9,7 @@
 #include "../vfd/DirectVfdPm4.hpp"
 
 #include <functional>
+#include <variant>
 
 namespace piano::a830 {
 namespace detail { class Transport; }
@@ -124,9 +125,17 @@ struct SampledTexture {
     uint32_t format_word = 0;
 };
 
+struct SampledTexelBuffer {
+    BufferView storage;
+    tex::TypedBufferView view;
+    uint32_t format_word = 0;
+};
+
+using SampledResource = std::variant<SampledTexture, SampledTexelBuffer>;
+
 struct StageResources {
     std::array<BufferView, buffer_slots> buffers;
-    std::array<std::optional<SampledTexture>, 16> textures;
+    std::array<std::optional<SampledResource>, 16> textures;
     std::array<std::optional<tex::SamplerSpec>, 16> samplers;
     std::array<uint32_t, 16> sampler_words{};
 };

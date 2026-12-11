@@ -17,7 +17,7 @@ exports = set(subprocess.check_output(["xcrun", "nm", "-gU", "-j", library], tex
 required = {
     "_piano_render_enabled", "_piano_render_engine_create", "_piano_render_engine_create_with_transport",
     "_piano_render_pipeline_create", "_piano_render_buffer_import", "_piano_render_begin",
-    "_piano_render_draw", "_piano_render_end", "_piano_render_submit",
+    "_piano_render_draw", "_piano_render_end", "_piano_render_submit", "_piano_render_set_texel_buffer",
 }
 if missing := required - exports:
     raise SystemExit(f"missing direct render ABI exports: {sorted(missing)}")

@@ -1,0 +1,24 @@
+diff --git a/air.rs b/air.rs
+--- a/air.rs
++++ b/air.rs
+@@ -138 +138,2 @@
+     limits.framebuffer_no_attachments_sample_counts = samples;
++    limits.max_texel_buffer_elements = (1 << 29) - 1;
+@@ -160,3 +161,4 @@
+             format,
+-            FormatProperties::from_legacy(color, color, F::VERTEX_BUFFER),
++            FormatProperties::from_legacy(color, color,
++                F::VERTEX_BUFFER | F::UNIFORM_TEXEL_BUFFER),
+         );
+@@ -181,3 +183,4 @@
+             format,
+-            FormatProperties::from_legacy(flags, flags, F::VERTEX_BUFFER),
++            FormatProperties::from_legacy(flags, flags,
++                F::VERTEX_BUFFER | F::UNIFORM_TEXEL_BUFFER),
+         );
+@@ -429,3 +432,4 @@
+                     | BindingSource::SeparateTexture { texture: slot, .. }
+-                        if binding.ty == vk::DescriptorType::SAMPLED_IMAGE =>
++                        if binding.ty == vk::DescriptorType::SAMPLED_IMAGE
++                            || binding.ty == vk::DescriptorType::UNIFORM_TEXEL_BUFFER =>
+                     {
