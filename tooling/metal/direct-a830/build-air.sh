@@ -9,9 +9,12 @@ archive=$3
 revision=624bab3918de5b978e1101517abca2b4fa426565
 toolchain=nightly-2026-11-15
 repo=${DIRECT_A830_TRANSLATOR_GIT:-"$out/translator.git"}
+patch_file="$here/../translator-rebase/fork/0010-translator-Ignore-undeclared-function-constant-values.patch"
+patch_id=$(shasum -a 256 "$patch_file" | cut -d ' ' -f1)
+source_id="$revision $patch_id"
 mkdir -p "$out"
 if [ ! -f "$out/translator/Cargo.toml" ] ||
-   [ "$(cat "$out/translator-revision" 2>/dev/null || true)" != "$revision" ]; then
+   [ "$(cat "$out/translator-revision" 2>/dev/null || true)" != "$source_id" ]; then
   if [ -z "${DIRECT_A830_TRANSLATOR_GIT:-}" ]; then
     if [ ! -d "$repo" ]; then git init --bare "$repo"; fi
     if ! git -C "$repo" cat-file -e "$revision^{commit}"; then
@@ -19,10 +22,13 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
     fi
   fi
   stage=$(mktemp -d "$out/translator.XXXXXXXX")
+  trap 'rm -rf "$stage"' EXIT
   git -C "$repo" archive "$revision" | tar -x -C "$stage"
+  /usr/bin/patch -s -f -F 0 -V never -r /dev/null -d "$stage" -p1 -i "$patch_file"
   if [ -d "$out/translator" ]; then rm -rf "$out/translator"; fi
   mv "$stage" "$out/translator"
-  echo "$revision" > "$out/translator-revision"
+  printf '%s\n' "$source_id" > "$out/translator-revision"
+  trap - EXIT
 fi
 
 mkdir -p "$out/air" "$out/rt" "$(dirname "$archive")"

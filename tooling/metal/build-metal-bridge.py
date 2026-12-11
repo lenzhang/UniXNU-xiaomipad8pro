@@ -21,10 +21,11 @@ inputs = kernel.inputs
 LEGACY_TRANSLATOR = '720ef1ce9ae2a2068999a8675717418b9416283e'
 RELEASE_TRANSLATOR = '624bab3918de5b978e1101517abca2b4fa426565'
 TARGET = 'arm64e-apple-darwin'
-PIANO_PURGEABLE = Path(__file__).resolve().parent / 'turnip-a830/frontend/runtime/0001-piano-native-bo-purgeability.patch'
-
-
-PIANO_DIRECT = Path(__file__).resolve().parent / "c179/direct"
+METAL_DIR = Path(__file__).resolve().parent
+PIANO_PURGEABLE = METAL_DIR / 'turnip-a830/frontend/runtime/0001-piano-native-bo-purgeability.patch'
+PIANO_DIRECT = METAL_DIR / 'c179/direct'
+PIANO_FUNCTION_CONSTANTS = (METAL_DIR / 'translator-rebase/fork'
+                            / '0010-translator-Ignore-undeclared-function-constant-values.patch')
 
 
 def verified_inputs(manifest):
@@ -89,7 +90,7 @@ def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeab
 
         translator_patches = [PIANO_PURGEABLE] if piano_purgeable else []
         if piano_direct:
-            translator_patches.append(PIANO_DIRECT / "runtime.patch")
+            translator_patches.extend((PIANO_DIRECT / "runtime.patch", PIANO_FUNCTION_CONSTANTS))
             adapter = stage_patches(adapter, 'adapter', [PIANO_DIRECT / "bridge.patch"])
         if translator_patches:
             source = stage_patches(source, 'translator', translator_patches)
