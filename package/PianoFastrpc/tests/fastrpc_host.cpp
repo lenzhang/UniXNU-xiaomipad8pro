@@ -9,8 +9,8 @@
 // (the 40/16-byte layouts, the context word's id/seq/pd fields and the PD-exit sentinel), the pool's lifetime
 // (first-fit, alignment, coalescing, holds, exhaustion, high water), and the reverse file service against a
 // memory backend (fopen/fread/fseek/fgets/getenv/stat/fexists through every error path, remotectl's answers,
-// apps_mem's map64, the next2 framing, the unpack's bounds), the loader's stream fallback across connections,
-// timed-out inline invokes with late DSP responses, and — the installed
+// apps_mem's map64, the next2 framing, the unpack's bounds), the loader's stream fallback and FD-mapped
+// calculator close across connections, timed-out inline invokes with late DSP responses, and — the installed
 // system, where dsp_a is no FAT volume and the staged copy of its files arrives after the driver started — the shell's
 // sources and its lazy retry (the "not there yet" answers, the staged copy's rule, the bring-up's bounded wait with the open's
 // own answer as its verdict, and the park that lets one client's open ask for one more run of stages 4..8).
@@ -1320,6 +1320,41 @@ static int testFileUnmap(void *ctx, int32_t fd, uint64_t off, uint64_t bytes, ui
     return 0;
 }
 
+// A scripted DSP works on production wire buffers while a forward request is outstanding.
+template <typename Dsp>
+static int calculator_invoke(FileMapState &state, PfLateInvoke &late, uint64_t context, uint32_t handle,
+                             uint32_t sc, std::initializer_list<PfWireArg> args, bool timeout, Dsp dsp)
+{
+    if (state.quarantined) return EPIPE;
+    uint64_t bytes = 0;
+    const int64_t off = pf_pool_alloc(&state.pool, PF_POOL_ALIGN, &bytes);
+    CHECK(off >= 0);
+    if (off < 0) return ENOMEM;
+    const uint64_t address = pf_dsp_addr(PF_BANK, state.pool.base + (uint64_t)off);
+    uint8_t *payload = state.dma.data() + off;
+    const uint32_t n = (uint32_t)args.size();
+    const int64_t used = pf_wire_build(payload, bytes, address, args.begin(), n, sc);
+    CHECK(used > 0);
+    if (used <= 0) {
+        CHECK_EQ(pf_pool_free(&state.pool, (uint64_t)off, bytes), 0);
+        return EINVAL;
+    }
+    uint8_t msg[PF_MSG_BYTES];
+    pf_msg_pack(msg, 1, 1001, context, handle, sc, address, pf_page_span(address, (uint64_t)used));
+    CHECK_EQ(pf_get32(msg + 16), handle);
+    CHECK_EQ(pf_get32(msg + 20), sc);
+    CHECK_EQ(pf_get64(msg + 24), address);
+    dsp([&](unsigned i) {return payload + (pf_get64(payload + i * 16) - address);});
+
+    const auto result = pf_invoke_dma_finish(&late, {context, (uint64_t)off, bytes}, timeout, timeout);
+    CHECK_EQ(result, timeout ? PF_INVOKE_DETACH : PF_INVOKE_FREE);
+    if (result == PF_INVOKE_QUARANTINE) state.quarantined = true;
+    if (timeout) return ETIMEDOUT; // A late reply can no longer update caller outputs.
+    CHECK_EQ(pf_wire_read_outputs(payload, args.begin(), n), 0);
+    CHECK_EQ(pf_pool_free(&state.pool, (uint64_t)off, bytes), 0);
+    return 0;
+}
+
 static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vector<uint8_t> &libcxx)
 {
     gVnode = {elf, sizeof elf, 2048, 0, 0, 0, false, false, false};
@@ -1366,13 +1401,14 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     PfCall call{};
     uint8_t arena[PF_SERVE_BYTES]{};
     const auto reverse = [&](uint32_t sc, std::initializer_list<PfBuf> inputs,
-                             std::initializer_list<uint32_t> outputs, int expected, unsigned files = 0) {
+                             std::initializer_list<uint32_t> outputs, int expected, unsigned files = 0,
+                             uint32_t handle = PF_LOCAL_STD) {
         uint8_t request[512]{};
         uint32_t length = 0;
         for (const auto &in : inputs)
             length = blobData(request, blobLen(request, length, in.n), in.p, in.n);
         for (uint32_t n : outputs) length = blobOutLen(request, length, n);
-        CHECK_S(serve1(&c, PF_LOCAL_STD, sc, length, request, view.shadow, &call), expected);
+        CHECK_S(serve1(&c, handle, sc, length, request, view.shadow, &call), expected);
         CHECK(!memcmp(request, view.shadow, length));
         CHECK_EQ(gVnode.refs, 0);
         CHECK_EQ(gLargeVnode.refs, 0);
@@ -1618,6 +1654,122 @@ static void loader_fd_map(const uint8_t (&elf)[kCalculatorSize], const std::vect
     pf_serve_close(&c);
     CHECK(!c.map[0].used);
     CHECK_EQ(state.unmapCalls, unmaps);
+
+    // Each case drives two successive connections through the same PD and listener.
+    // Cover the skeleton's FD close during dlopen and a dependency held until dlclose,
+    // with an on-time or late forward reply after the reverse exchanges.
+    enum CloseScenario {Skeleton, Dependency, LateDependency};
+    for (const auto scenario : {Skeleton, Dependency, LateDependency}) {
+        initPool();
+        pf_serve_init(&c, &state.fs, "/npu");
+        PfLateInvoke late{};
+        uint32_t sequence = 0;
+        const auto forward = [&](uint32_t handle, uint32_t sc, std::initializer_list<PfWireArg> args,
+                                 bool timeout, const auto &dsp) {
+            const uint64_t context = ((uint64_t)++sequence << 16) | (late.context ? 0x301 : 0x201);
+            return calculator_invoke(state, late, context, handle, sc, args, timeout, dsp);
+        };
+        const auto reverseReply = [&](uint32_t expectedBytes) {
+            PfWireArg next[4];
+            pf_next2_prepare(arena, pf_dsp_addr(PF_BANK, state.pool.base), ++c.rctx, c.result,
+                             view.shadow + PF_SERVE_IN_CAPACITY, c.out_length, next);
+            CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN), c.rctx);
+            CHECK_EQ(pf_get32(arena + PF_SERVE_PRIM_IN + 4), PF_OK);
+            CHECK_EQ(next[1].length, expectedBytes);
+        };
+        for (unsigned connection = 0; connection < 2; ++connection) {
+            // Model IOServiceOpen's admission check against the existing service.
+            CHECK(!state.quarantined);
+            const TestVnode &node = scenario == Skeleton ? gVnode : gLargeVnode;
+            const PfBuf file = scenario == Skeleton ? name : largeName;
+            const uint32_t moduleHandle = 2994080 + connection;
+            uint32_t streamFd = 0;
+            uint8_t prim[16]{}, out[8]{}, errText[64]{};
+            const PfBuf calculator = string("calculator");
+            pf_put32(prim, calculator.n);
+            pf_put32(prim + 4, sizeof errText);
+            CHECK_EQ(forward(0, pf_sc(0, 2, 2), {{0, prim, 8, 0, 0}, {0, calculator.p, calculator.n, 0, 0},
+                             {0, out, 8, 0, 1}, {0, errText, sizeof errText, 0, 1}}, false, [&](auto arg) {
+                CHECK(!strcmp((const char *)arg(1), "calculator"));
+                openEnv(file, string(";"), read);
+                CHECK_EQ(c.file_maps, connection + 1);
+                CHECK_EQ(pf_get32(call.out[0].p + 4), node.size);
+                reverseReply(16);
+                if (scenario == Skeleton) {
+                    close(PF_SERVE_MAP_FD_BASE);
+                    reverseReply(0);
+                } else {
+                    const PfBuf stream = string(kStreamPath);
+                    pf_put32(in, stream.n);
+                    pf_put32(in + 4, read.n);
+                    reverse(pf_sc(0, 3, 1), {{in, 8}, stream, read}, {4}, PF_OK, 1);
+                    streamFd = pf_get32(call.out[0].p);
+                    CHECK_EQ(streamFd, PF_SERVE_FD_BASE);
+                    reverseReply(12);
+                }
+                pf_put32(arg(2), moduleHandle);
+            }), 0);
+            CHECK_EQ(pf_get32(out), moduleHandle);
+
+            pf_put32(prim, 2);
+            pf_put32(prim + 4, 3);
+            CHECK_EQ(forward(moduleHandle, pf_sc(0, 2, 1), {{0, prim, 4, 0, 0}, {0, prim + 4, 4, 0, 0},
+                             {0, out, 4, 0, 1}}, false, [&](auto arg) {
+                pf_put32(arg(2), pf_get32(arg(0)) + pf_get32(arg(1)));
+            }), 0);
+            CHECK_EQ(pf_get32(out), 5);
+
+            pf_put32(prim, moduleHandle);
+            pf_put32(prim + 4, sizeof errText);
+            const bool timeout = scenario == LateDependency && !connection;
+            CHECK_EQ(forward(0, pf_sc(1, 1, 2), {{0, prim, 8, 0, 0}, {0, out, 4, 0, 1},
+                             {0, errText, sizeof errText, 0, 1}}, timeout, [&](auto arg) {
+                CHECK_EQ(pf_get32(arg(0)), moduleHandle);
+                CHECK_EQ(pf_get32(arg(0) + 4), sizeof errText);
+                if (scenario != Skeleton) {
+                    // A modeled heap unmap is acknowledged with the heap span retained by the PD.
+                    pf_put64(in, 0x80000000);
+                    pf_put64(in + 8, PF_POOL_ALIGN);
+                    reverse(pf_sc(3, 1, 0), {{in, 16}}, {}, PF_OK, 1, PF_LOCAL_MEM);
+                    reverseReply(0);
+                    pf_put32(in, streamFd);
+                    reverse(pf_sc(3, 1, 0), {{in, 4}}, {}, PF_OK);
+                    reverseReply(0);
+                    close(PF_SERVE_MAP_FD_BASE);     // INIT_MEM_UNMAP while remotectl_close is pending
+                    reverseReply(0);
+                    pf_put32(in, PF_LOCAL_MEM);
+                    pf_put32(in + 4, sizeof errText);
+                    reverse(pf_sc(1, 1, 2), {{in, 8}}, {4, sizeof errText}, PF_OK, 0, PF_LOCAL_REMOTECTL);
+                    reverseReply(80);
+                }
+                if (!timeout) pf_put32(arg(1), 0);
+            }), timeout ? ETIMEDOUT : 0);
+            CHECK_EQ(pf_get32(out), timeout ? 5 : 0);
+
+            // Model IOServiceClose with no client-owned DMA. A detached reply can
+            // still arrive after the client is gone, including after the next open/add/close.
+            CHECK(!c.map[0].used);
+            CHECK(!state.quarantined);
+            CHECK_EQ(state.pool.used_bytes, residentBytes + (scenario == LateDependency ? PF_POOL_ALIGN : 0));
+            if (late.context) {
+                CHECK_EQ(pf_pool_retire_invoke(&state.pool, &late, late.context + 0x10000), 0);
+                CHECK(pf_pool_holds(&state.pool, late.offset, late.bytes));
+            }
+        }
+        if (scenario == LateDependency) {
+            uint8_t response[PF_RSP_BYTES]{};
+            pf_put64(response, late.context);
+            uint64_t ctx = 0;
+            pf_rsp_parse(response, &ctx, nullptr);
+            CHECK_EQ(pf_pool_retire_invoke(&state.pool, &late, ctx), 1);
+            CHECK_EQ(pf_pool_retire_invoke(&state.pool, &late, ctx), 0);
+        }
+        CHECK_EQ(state.pool.used_bytes, residentBytes);
+        CHECK_EQ(state.pool.allocs, state.pool.frees + 1);
+        CHECK_EQ(c.file_maps, 2);
+        CHECK_EQ(c.unknown, 0);
+        pf_serve_close(&c);
+    }
 }
 
 static void late_inline_reply(void)
@@ -1627,7 +1779,14 @@ static void late_inline_reply(void)
     uint64_t bytes = 0;
     const int64_t first = pf_pool_alloc(&pool, 128, &bytes);
     CHECK_S(first, 0);
-    PfLateInvoke late{0x10110, (uint64_t)first, bytes};
+    const PfLateInvoke payload{0x10110, (uint64_t)first, bytes};
+    PfLateInvoke late{};
+    // An unsent or completed invoke needs no retention. A lost mapped or
+    // management reply cannot safely detach from the shared PD.
+    CHECK_EQ(pf_invoke_dma_finish(&late, payload, false, false), PF_INVOKE_FREE);
+    CHECK_EQ(pf_invoke_dma_finish(&late, payload, true, false), PF_INVOKE_QUARANTINE);
+    CHECK_EQ(late.context, 0);
+    CHECK_EQ(pf_invoke_dma_finish(&late, payload, true, true), PF_INVOKE_DETACH);
     // The first caller has timed out and closed. The next client and listener can still allocate.
     const int64_t again = pf_pool_alloc(&pool, 128, nullptr);
     const int64_t listener = pf_pool_alloc(&pool, 128, nullptr);

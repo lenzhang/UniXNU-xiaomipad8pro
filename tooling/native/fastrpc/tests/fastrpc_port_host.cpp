@@ -69,6 +69,7 @@ static int fakeInvoke(PfTransport *, const struct PfDspInvokeIn *in, struct PfDs
     if (in->handle == 0 && REMOTE_SCALARS_METHOD(sc) == 1 &&
         REMOTE_SCALARS_INBUFS(sc) == 1 && REMOTE_SCALARS_OUTBUFS(sc) == 2) {   // remotectl close
         CHECK_EQ(*(const uint32_t *)(uintptr_t)in->args[0].ptr, 21);   // primIn[0]: the handle
+        CHECK_EQ(*((const uint32_t *)(uintptr_t)in->args[0].ptr + 1), 64);   // primIn[1]: dlerrorLen
         uint32_t primROut[1] = {0};
         memcpy((void *)(uintptr_t)in->args[1].ptr, primROut, sizeof primROut);
         return 0;
@@ -204,11 +205,11 @@ static void open_close(void)
     CHECK_EQ(gFake.lastIn.handle, 0);
     CHECK_EQ(gFake.lastIn.sc, REMOTE_SCALARS_MAKEX(0, 1, 1, 2, 0, 0));
     CHECK_EQ(gFake.lastIn.n, 3);
-    CHECK_EQ(*(const uint32_t *)(uintptr_t)gFake.lastIn.args[0].ptr, 21);
+    CHECK_EQ(gFake.lastIn.args[0].length, 8);
     CHECK_S(remote_handle_close(INVALID_HANDLE), AEE_EINVHANDLE);
 }
 
-static void invoke_round_trip(void)
+static void invoke_round_trip(int closeError = 0)
 {
     remote_handle h = INVALID_HANDLE;
     CHECK_S(remote_handle_open("libcalculator.so", &h), 0);
@@ -238,7 +239,8 @@ static void invoke_round_trip(void)
     memset(many, 0, sizeof many);
     for (unsigned i = 0; i < 40; ++i) {many[i].buf.pv = &a; many[i].buf.nLen = 4;}
     CHECK_S(remote_handle_invoke(h, REMOTE_SCALARS_MAKE(0, 40, 0), many), AEE_EBADPARM);
-    CHECK_S(remote_handle_close(h), 0);
+    gFake.nextTransportError = closeError;
+    CHECK_S(remote_handle_close(h), closeError);
 }
 
 static void mapped_args(void)
@@ -283,7 +285,7 @@ static void mapped_args(void)
     rpcmem_deinit();
 }
 
-static void reconnect_after_open_error(const PfTransport &server)
+static void reconnect_after_invoke_errors(const PfTransport &server)
 {
     PfTransport first = server;
     pf_transport_override = &first;
@@ -294,6 +296,7 @@ static void reconnect_after_open_error(const PfTransport &server)
     gFake.nextTransportError = ETIMEDOUT;
     CHECK_S(remote_handle_open("libcalculator.so", &h), ETIMEDOUT);
     CHECK_EQ(h, INVALID_HANDLE);
+    invoke_round_trip(ETIMEDOUT);
     first.close(&first);
     for (unsigned i = 0; i < 2; ++i) {
         PfTransport reopened = server;
@@ -343,7 +346,7 @@ int main()
     mapped_args();
     rpcmem_errors();
     controls_and_info();
-    reconnect_after_open_error(fake);
+    reconnect_after_invoke_errors(fake);
     pf_transport_override = nullptr;
     // the seam cleared: the cached no-driver transport answers again
     remote_handle h = INVALID_HANDLE;
