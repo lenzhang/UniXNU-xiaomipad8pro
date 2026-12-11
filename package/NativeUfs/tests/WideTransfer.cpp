@@ -128,6 +128,21 @@ void timeout (bool write, bool detached)
   assert (std::equal (oldB.begin (), oldB.end (), regionB) && std::equal (oldList.begin (), oldList.end (), list));
 }
 
+void noWorkspace ()
+{
+  setup (kRegionSlots);
+  gSlotPrds = nullptr;
+  constexpr uint32_t blocks = 2 * kDataMax / kPage;
+  memset (stage, 0x41, blocks * kPage);
+  UfsStoreOp op;
+  assert (hostStoreBegin (op, kFirst, blocks, stage, true, false) == kIOReturnBusy && !m.doorbells);
+  bool live = true;
+  assert (hostWrite4k (0, kFirst, blocks, stage, false, &live) == kIOReturnSuccess && !live && m.doorbells == 2);
+  assert (m.lastPrds.size () == 1 && m.lastPrds[0].addr == ufsSlot (0).dataPhys);
+  assert (hostRead4k (0, kFirst, blocks, stage, &live) == kIOReturnSuccess && !live && m.doorbells == 4);
+  assert (!gSlotsBusy && std::all_of (stage, stage + blocks * kPage, [] (uint8_t c) { return c == 0x7b; }));
+}
+
 void mix (unsigned reserve)
 {
   setup (kSlots);
@@ -183,8 +198,9 @@ int main ()
 {
   for (unsigned slots : {1U, 8U, 16U, 32U}) roundTrip (slots);
   for (bool write : {false, true}) for (bool detached : {false, true}) timeout (write, detached);
+  noWorkspace ();
   mix (2);
   mix (4);
-  puts ("PASS: 4 MiB read/write, 1024 scattered PRDs, exact UTRD fields, 1/8/16/32-slot DMA bounds, four wide timeout cases");
+  puts ("PASS: 4 MiB read/write, 1024 scattered PRDs, exact UTRD fields, 1/8/16/32-slot DMA bounds, four wide timeout cases and workspace-allocation fallback");
   puts ("PASS: 12 detached writes, 8 staged read lanes, 8 staged write lanes and ordinary I/O on the 32-slot transport with reserves of 2 and 4");
 }

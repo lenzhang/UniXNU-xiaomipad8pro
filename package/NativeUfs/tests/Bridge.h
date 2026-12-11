@@ -176,6 +176,8 @@ static bool linesContain (const char *needle)
 
 static void ufs_test_reset (Callback cb, uint64_t physical)
 {
+  static UfsSlotPrds scratch[kSlots];
+  gSlotPrds = scratch;
   callback = cb;
   gShutdownStarted = gShutdownFinished = gSleepChanging = false;
   memset (memory, 0, sizeof (memory));

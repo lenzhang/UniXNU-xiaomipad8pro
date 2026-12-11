@@ -190,8 +190,10 @@ static uint32_t loadBe32 (const uint8_t *at)
 // built from the caller's buffer (hostBuildPrds) instead of the slot's data area. Up to kMaxPrds entries of up to 256 KiB each, at most
 // kXferMax per command; the caller's buffer gets the cache maintenance the data area otherwise gets.
 struct UfsPrd { uint64_t addr; uint32_t bytes; };
-// CPU-only PRD workspace. Only the slot owner uses it, through completion and any retries.
-static UfsPrd gSlotPrds[kSlots][kMaxPrds];
+// CPU-only PRD workspace, allocated once at transport bring-up. Only the
+// slot owner uses its table, through completion and any retries.
+using UfsSlotPrds = UfsPrd[kMaxPrds];
+static UfsSlotPrds *gSlotPrds;
 static UfsAtomicField<bool> gZeroCopy = true;
 
 // The doorbell of a prepared command (hostIssue, and hostReissue's requeue), inside the recovery gate.
@@ -878,8 +880,8 @@ static IOReturn hostTransfer4k (uint8_t lun, uint64_t lba, uint32_t blocks, void
     }
     uint32_t chunk = blocks - done;
     if (chunk > kXferMax / 4096) chunk = kXferMax / 4096;
-    UfsPrd *prd = gSlotPrds[slot.index];
-    const unsigned prds = live && !bounceLeft ? hostBuildPrds (buffer, uint64_t (chunk) * 4096, prd) : 0;
+    UfsPrd *prd = gSlotPrds ? gSlotPrds[slot.index] : nullptr;
+    const unsigned prds = live && prd && !bounceLeft ? hostBuildPrds (buffer, uint64_t (chunk) * 4096, prd) : 0;
     if (!prds) {
       if (!bounceLeft) bounceLeft = chunk;
       chunk = bounceLeft > kDataMax / 4096 ? kDataMax / 4096 : bounceLeft;
@@ -1139,7 +1141,7 @@ static IOReturn hostStoreBegin (UfsStoreOp &op, uint64_t lba, uint32_t blocks, c
 {
   if (!gHost.ready || !buffer || !blocks || blocks > kXferMax / 4096 ||
       (write ? !hostInWindow (lba, blocks) : !ufsRangeFitsRead10 (lba, blocks))) return kIOReturnBadArgument;
-  if (!hostSlotTryTake (&op.slot, spare, detached)) return kIOReturnBusy;
+  if (!gSlotPrds || !hostSlotTryTake (&op.slot, spare, detached)) return kIOReturnBusy;
   UfsPrd *prd = gSlotPrds[op.slot.index];
   const unsigned prds = hostBuildPrds (buffer, uint64_t (blocks) * 4096, prd);
   if (!prds) {
@@ -1197,6 +1199,7 @@ static IOReturn hostStoreBeginPages (UfsStoreOp &op, uint64_t lba, uint32_t bloc
   *notLendable = false;
   if (!gHost.ready || !blocks || blocks > kXferMax / 4096 ||
       (write ? !hostInWindow (lba, blocks) : !ufsRangeFitsRead10 (lba, blocks))) return kIOReturnBadArgument;
+  if (!gSlotPrds) { *notLendable = true; return kIOReturnBusy; }
   if (!hostSlotTryTake (&op.slot, spare)) return kIOReturnBusy;
   UfsPrd *prd = gSlotPrds[op.slot.index];
   const unsigned prds = hostPrdsFromSegments (segments, 0, uint64_t (blocks) * 4096, prd, limit);

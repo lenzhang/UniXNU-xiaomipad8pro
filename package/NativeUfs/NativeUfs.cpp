@@ -2280,6 +2280,10 @@ static bool hostBringUp (const char **why)
     gDmaLimit = limit;
   }
   hostSlotsUpgrade (regionSlots, entries, wide);
+  // Keep the CPU workspace for the lifetime of the transport, like its slots.
+  // Its pages can be scattered and are never named in a PRDT.
+  if (!gSlotPrds) gSlotPrds = static_cast<UfsSlotPrds *> (IOMalloc (kSlots * sizeof (UfsSlotPrds)));
+  if (!gSlotPrds) IOLog ("NativeUfs: PRD workspace unavailable; store I/O uses slot data buffers\n");
   hostSlotPolicyBoot ();
   hostQosStart ();
   // ufs-iacr (the perf audit's Quick Win Q4): native-ufs-iacr=1 arms the completion interrupt aggregation on the legacy
