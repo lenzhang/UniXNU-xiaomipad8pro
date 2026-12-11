@@ -15,7 +15,7 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'bool NativeGopDisplay::runCursorJob(', 'void NativeGopDisplay::cursorRefusal(', 'bool NativeGopDisplay::openSource(',
            'uint32_t NativeGopDisplay::callDirectFrame(', 'bool NativeGopDisplay::restoreDirect(',
            'bool NativeGopDisplay::directProducerReady(', 'bool NativeGopDisplay::directSourcesCurrent(',
-           'bool NativeGopDisplay::runDirectJob(']
+           'bool NativeGopDisplay::runDirectJob(', 'bool NativeGopDisplay::runDpCursorShadow(']
 start = [driver.index(method) for method in methods]
 bodies = '\n'.join(driver[at:driver.index('\n}', at) + 2] for at in start)
 bodies = bodies.replace('__asm__ volatile("dsb sy" ::: "memory");', 'std::atomic_thread_fence(std::memory_order_seq_cst);')
@@ -166,11 +166,15 @@ static void directDesktopWithCursor()
   assert(!d.dpu.base && !d.dpu.visible && d.dpu.shadowFrames == 1 && !a.lease.refs && !b.lease.refs);
 
   assert(swap(3, &b, &arrow, 900) && d.fDirectHits == 3 && b.lease.refs == 2);
+  assert(d.runDpCursorShadow(job, true, true) && d.dpu.shadowFrames == 2 && d.copies == 2);
+  assert(!d.dpu.visible && !b.lease.refs && !d.fPanel.cursor.empty());
+
+  assert(swap(3, &a, &arrow, 850) && d.fDirectHits == 4 && a.lease.refs == 2);
   d.fDirectClosedThrough = job.serial;  // the GPU's detach closes this producer's swap stream
   bool flipped = false;
   assert(d.runDirectJob(job, true, true, flipped, nullptr));
-  assert(d.dpu.shadowFrames == 2 && !d.dpu.base && !d.dpu.visible && !b.refs && !b.lease.refs && !d.fDirectMayFetch);
-  std::puts("NativeGopDisplay direct cursor: 3 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
+  assert(d.dpu.shadowFrames == 3 && !d.dpu.base && !d.dpu.visible && !a.refs && !a.lease.refs && !d.fDirectMayFetch);
+  std::puts("NativeGopDisplay direct cursor: 4 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
 }
 
 int main()

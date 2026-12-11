@@ -128,6 +128,8 @@ struct NativeGopDisplay {
   pianodisplay::Fence producer{2, 1ull << 63, 0, 1, 1};
   bool fDirectNeedsShadow = false, fDirectMayFetch = false, fDirectAwaitingBase = false;
   bool fDpuSwaps = false, fUnfinished = false;
+  bool fNeedFenced = false, fFrameCovered = false;
+  uint32_t fNeedFence = 0;
   uint64_t fDirectLastAttempt = 0, fDirectClosedThrough = 0, fDirectShadowSerial = 0, fDirectHits = 0, fDirectFallbacks = 0, fFlips = 0;
   uint64_t fDirectRefused[unsigned(gopdirect::Reason::count)] = {}, fDirectDpuRefused[kPianoDpuFlipResults] = {};
   struct { uint32_t v_width = 3200, v_height = 2136, v_rowBytes = 12800; } fVideo;
@@ -148,6 +150,9 @@ struct NativeGopDisplay {
   bool directSourcesCurrent(const Job &);
   bool restoreDirect();
   bool runDirectJob(const Job &, bool retired, bool covered, bool &flipped, bool *shown);
+  bool runDpCursorShadow(const Job &, bool retired, bool covered);
+  bool gpuRetired(uint32_t) { return true; }
+  bool dpuFlip(IOSurface *, PianoDpuFlipRequest *) { assert(!dpu.lease); return true; }
   bool runJob(const Job &, bool, bool, bool *, bool *) { ++legacy; return true; }
   bool compose(const gopcompose::Plan &, const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool *done)
   {

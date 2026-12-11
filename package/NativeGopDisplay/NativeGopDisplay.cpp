@@ -4602,6 +4602,8 @@ bool NativeGopDisplay::runNativeRecovery(const Job &job, bool retired)
 
 bool NativeGopDisplay::runDpCursorShadow(const Job &job, bool retired, bool covered)
 {
+    if (fDirectNeedsShadow && !directLeaseCurrent())
+        return restoreDirect();
     if (!retired || (job.refresh && fNeedFenced && !gpuRetired(fNeedFence)))
         return false;
     if (fDirectEnabled && (!directSourcesCurrent(job) || !directProducerReady(job)))
@@ -5126,7 +5128,7 @@ bool NativeGopDisplay::runDirectJob(const Job &job, bool retired, bool covered, 
     }
     // An unsupported slot, stale backing or failed producer can only keep a
     // known image. Never read the previous direct allocation as a recovery source.
-    if (unsupported || stale || !ready)
+    if (unsupported || stale || !ready || updateRefusal == Reason::lease)
         return restoreDirect();
     gopcompose::Overlay overlay;
     if (cursor && !overlayOf(cursor, job.x1, job.y1, &overlay))

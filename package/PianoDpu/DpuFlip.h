@@ -1394,6 +1394,7 @@ class Flipper {
   {
     r.result = kPianoDpuFlipShown;
     r.latchUs = r.workUs = 0;
+    if (directBusy()) return r.result = kPianoDpuFlipPaused;
     const bool yieldCursor = cursorShown.visible() && cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe);
     if (!yieldCursor && !clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
     if (state != State::ready || (slots.shown < 0 && !scalerStaged && !videoStaged && !yieldCursor)) return r.result;
@@ -1666,13 +1667,15 @@ class Flipper {
     return CursorResult::shown;
   }
 
+  static void resetCursorOutcome(PianoDpuCursorRequest &r)
+  {
+    r.flushed = r.moved = r.newSurface = r.newSeed = false;
+    r.cacheMode = r.routeReason = 0;
+  }
+
   CursorResult prepareCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next)
   {
     using R = CursorResult;
-    r.flushed = r.moved = false;
-    r.newSurface = r.newSeed = false;
-    r.cacheMode = 0;
-    r.routeReason = 0;
     if (!cursorDisplayOn || quarantined() || needsNativeCopy()) return R::paused;
     if (current.scale.scaled() || scalerStaged) return R::scaled;
     if (state != State::ready || !smmuOn) return R::off;
@@ -1690,14 +1693,13 @@ class Flipper {
   CursorResult requestCursor(PianoDpuCursorRequest &r)
   {
     using R = CursorResult;
+    resetCursorOutcome(r);
     const bool leased = directBusy();
     const auto refuseCursor = [&](R reason) {
       if (!leased) clearCursor();
       return r.result = reason;
     };
     if (r.op != PianoDpuCursorOp::update) {
-      r.flushed = r.moved = r.newSurface = r.newSeed = false;
-      r.cacheMode = r.routeReason = 0;
       const bool ok = r.op == PianoDpuCursorOp::clear ? clearCursor() : cursorDisplay(r.op == PianoDpuCursorOp::displayOn);
       return r.result = ok ? R::shown : R::readback;
     }
@@ -1708,8 +1710,7 @@ class Flipper {
     const R prepared = prepareCursor(r, next);
     if (prepared != R::shown) return refuseCursor(prepared);
     const uint32_t mask = overlay::cursorFlush(cursorShown, next);
-    const bool moved = mask == overlay::kCursorFlush && cursorShown.addr == next.addr && cursorShown.seed == next.seed &&
-                       cursorShown.rect.dst != next.rect.dst;
+    const bool moved = overlay::cursorMoved(cursorShown, next, mask);
     r.result = R::shown;
     if (r.flipFrame) {
       if (flipSurface(r.frame, r.producerComplete, &next, &r.result) != kPianoDpuFlipShown) {
@@ -1996,7 +1997,6 @@ class Flipper {
     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
     if (needsNativeCopy()) return r.result = kPianoDpuFlipPaused;
     if (!cfg.scaler || state != State::ready) return r.result = kPianoDpuFlipOff;
-    if (!clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
     const auto reject = [&](const char *why) {
       if (!scalerRefusalLogged) {
         scalerRefusalLogged = true;
@@ -2004,14 +2004,15 @@ class Flipper {
       }
       return r.result = kPianoDpuFlipPlan;
     };
+    if (directBusy())
+      return reject("direct lease still active");
+    if (!clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
     if (r.surface || r.width > UINT32_MAX || r.height > UINT32_MAX)
       return reject("invalid splash request");
     const overlay::BaseSize size{uint32_t(r.width), uint32_t(r.height)};
     const uint32_t stride = overlay::scaledStride(size);
     if (!stride || r.rowBytes != stride)
       return reject("geometry, pitch or splash bounds");
-    if (directBusy())
-      return reject("direct lease still active");
     const Target next{uint32_t(kSplash), stride, false, size};
     if (sameTarget(next, current)) {
       for (unsigned side = 0; side < 2; ++side) {
@@ -2098,6 +2099,7 @@ class Flipper {
     if (s < 0) return r.result = kPianoDpuFlipSlots;
     overlay::CursorTarget nextCursor;
     if (hasCursor) {
+      resetCursorOutcome(*cursor);
       cursor->result = prepareCursor(*cursor, nextCursor);
       if (cursor->result != CursorResult::shown) return r.result = kPianoDpuFlipCursorRefused;
     }
@@ -2134,6 +2136,7 @@ class Flipper {
     slots.pending = s;
     r.workUs = uint32_t(hw.nowUs() - t0);
     const uint32_t cursorMask = overlay::cursorFlush(cursorShown, nextCursor, hasCursor);
+    const bool moved = overlay::cursorMoved(cursorShown, nextCursor, cursorMask);
     const auto l = flushTo({smmu::slotIova(index) + uint32_t(r.offset), uint32_t(r.rowBytes), true}, directFlush,
                            &nextCursor, hasCursor ? &cursor->result : nullptr, hasCursor);
     r.latchUs = l.us;
@@ -2144,7 +2147,10 @@ class Flipper {
     slots.pending = -1;
     directShown = true;
     if (old >= 0 && !evict(unsigned(old))) return holdDirect(r);
-    if (hasCursor) cursor->flushed = cursorMask != 0;
+    if (hasCursor) {
+      cursor->flushed = cursorMask != 0;
+      cursor->moved = moved;
+    }
     ++st.flips;
     return r.result = kPianoDpuFlipShown;
   }

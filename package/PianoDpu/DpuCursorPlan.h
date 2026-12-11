@@ -24,6 +24,11 @@ inline uint32_t cursorFlush(const CursorTarget &shown, const CursorTarget &next,
          shown.rect.src != next.rect.src || shown.rect.dst != next.rect.dst ? kCursorFlush : 0;
 }
 
+inline bool cursorMoved(const CursorTarget &shown, const CursorTarget &next, uint32_t flush)
+{
+  return flush == kCursorFlush && shown.addr == next.addr && shown.seed == next.seed && shown.rect.dst != next.rect.dst;
+}
+
 inline void addCursorStage(Plan &base)
 {
   base.fetchActive |= kCursorFetch;

@@ -2405,6 +2405,18 @@ static void testDirectCursor()
   CHECK(r.dpu.act(overlay::kCursorPipe, kSrc0Addr) == glyphIova && r.f.directBusy());
 
   const unsigned flushes = r.dpu.flushWrites;
+  r.f.cfg.yuv = r.f.cfg.scaler = true;
+  PianoDpuVideoRequest video{};
+  video.flip.size = sizeof video;
+  video.flip.version = kPianoDpuVideoVersion;
+  CHECK(r.f.requestVideo(video) == kPianoDpuFlipPaused);
+  PianoDpuFlipRequest scaled{};
+  scaled.size = sizeof scaled;
+  scaled.version = kPianoDpuScaleVersion;
+  scaled.width = 1600;
+  scaled.height = 1068;
+  scaled.rowBytes = 6400;
+  CHECK(r.f.requestScale(scaled, true) == kPianoDpuFlipPlan);
   auto oversized = move;
   oversized.glyph.width = 129;
   CHECK(r.f.requestDirect(qb, &oversized) == kPianoDpuFlipCursorRefused && oversized.result == R::size);
@@ -2434,6 +2446,14 @@ static void testDirectCursor()
   CHECK(r.f.requestCursor(show) == R::direct && r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate);
   CHECK(a.lease.references == 1 && b.lease.references == 1 && glyph.refs == 1);
   r.dpu.latchNever = false;
+  // A foreign mixer selector is outside the DMA4 state this unwind owns.
+  auto &stage = r.dpu.regs[cursorStagePa(1) + kLmFgSrcSel];
+  const uint32_t saved = stage;
+  stage = 0x4140;
+  const unsigned beforeForeign = r.dpu.flushWrites;
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipIndeterminate && r.dpu.flushWrites == beforeForeign);
+  CHECK(a.lease.references == 1 && b.lease.references == 1);
+  stage = saved;
   expectFlush(both, [&] { CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown); });
   checkCursorStage(r, false);
   CHECK(!r.f.directBusy() && !a.refs && !a.lease.references && !b.refs && !b.lease.references);
@@ -2953,23 +2973,32 @@ static void testDirectDpLease()
   r.f.cfg.dpHoldsScanout = [] { return dpHeld; };
   r.f.cfg.dpHoldsPipe = [](unsigned pipe) { return dpHeld && (pipe == 8 || pipe == 9); };
   FakeSurface a(0x8c3000000ull, kSplashStride * kPanelHeight), b(0x8d3000000ull, kSplashStride * kPanelHeight);
+  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
+  auto show = cursorReq(&glyph);
   auto qa = directRequest(r, &a), qb = directRequest(r, &b), shadow = directRequest(r, nullptr);
+  qa.activeSlots = qa.changedSlots = 3;
   auto ordinaryShadow = req(nullptr);
   const auto baseTtbr = r.smmu.rd(r.f.plan.cb + smmu::kTtbr0Lo);
-  CHECK(r.f.requestDirect(qa) == kPianoDpuFlipShown && r.f.directBusy() && a.lease.references == 1);
+  CHECK(r.f.requestDirect(qa, &show) == kPianoDpuFlipShown && r.f.directBusy() && a.lease.references == 1);
+  checkCursorStage(r, true);
   dpHeld = true;   // DP reserves DMA4/5 before asking the copy worker to retire the current direct frame.
   const uint32_t pipes = (1u << 8) | (1u << 9);
   const auto writes = r.dpu.writes.size(), maps = r.smmu.writes.size();
   CHECK(!r.f.yieldDpPipes(pipes));
+  show.x += 15;
+  CHECK(r.f.requestCursor(show) == PianoDpuCursorResult::direct && !show.flushed);
   CHECK(r.f.requestDirect(qb) == kPianoDpuFlipOff && r.f.request(ordinaryShadow) == kPianoDpuFlipPaused);
   CHECK(r.dpu.writes.size() == writes && r.smmu.writes.size() == maps && a.lease.references == 1 && !b.refs);
   CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && shadow.flip.latchUs && r.f.yieldDpPipes(pipes));
+  checkCursorStage(r, false);
   CHECK(!a.refs && !a.lease.references && !r.f.directBusy() && r.dpu.lastFetch.front() == kSplash);
   CHECK(r.f.requestDirect(qb) == kPianoDpuFlipOff && r.f.request(ordinaryShadow) == kPianoDpuFlipShown);
   CHECK(r.smmu.rd(r.f.plan.cb + smmu::kTtbr0Lo) == baseTtbr && !r.f.fsr());
   dpHeld = false;
   CHECK(r.f.requestDirect(qb) == kPianoDpuFlipShown && b.lease.references == 1);
-  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !b.lease.references && !r.hw.liveCookies);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !b.lease.references);
+  r.f.revert("model done");
+  CHECK(!glyph.refs && !r.hw.liveCookies);
 }
 
 static void testCursorLifecycle()
