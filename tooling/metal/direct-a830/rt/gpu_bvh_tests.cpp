@@ -21,6 +21,7 @@ using namespace piano::a830::rt;
 namespace {
 
 using BvhPoint = piano::a830::rt::Point;
+using Grid = piano::a830::Size;
 
 void require(bool success, const char* expression,
              std::source_location loc = std::source_location::current())
@@ -121,8 +122,23 @@ std::vector<std::byte> load_file(const char* file)
 
 void check_mock(const char* file)
 {
-    detail::MockOptions options{};
-    options.raytracing = true;
+    Grid copy_grid{};
+    const detail::MockOptions options{.context = &copy_grid,
+        .complete = +[](void* context, const detail::MockDispatch& dispatch) {
+            const auto params = dispatch.arguments[bvh_params].bytes;
+            if (params.size() != sizeof(GpuBvhParameters) ||
+                !read_record<GpuBvhParameters>(params, 0).source_words)
+                return;
+            const auto grid = dispatch.arguments[bvh_scratch].bytes;
+            if (grid.size() == sizeof(Grid)) {
+                // The mock does not execute shaders. Supply the grid from a
+                // fixture to observe the independently decoded indirect packet.
+                const Grid fixture{3, 1, 1};
+                std::memcpy(grid.data(), fixture.data(), sizeof(fixture));
+            } else {
+                *static_cast<Grid*>(context) = dispatch.groups;
+            }
+        }};
     auto engine = detail::make_mock_engine(options);
     REQUIRE(engine->backend() == Backend::mock);
     const auto air = load_file(file);
@@ -155,13 +171,14 @@ void check_mock(const char* file)
     };
     GpuBvhRanges ranges{rs(blas_scratch), rs(blas), rs(data), rs(indices)};
     const auto expected = plan_blas(geometry, ranges).size() + plan_blas_refit(geometry, ranges).size() +
-        plan_tlas(instances, GpuBvhRanges{rs(tlas_scratch), rs(tlas), rs(descriptors), rs(heap)}).size() + 1;
+        plan_tlas(instances, GpuBvhRanges{rs(tlas_scratch), rs(tlas), rs(descriptors), rs(heap)}).size() + 2;
     build.gpu_build_blas(geometry, data, indices, blas_scratch, blas);
     build.gpu_refit_blas(geometry, data, indices, blas_scratch, blas);
     build.gpu_build_tlas(instances, descriptors, heap, {}, tlas_scratch, tlas);
     REQUIRE(engine->wait(build.gpu_copy_as(tlas, copy)));
     const auto stats = engine->queue_stats();
     REQUIRE(stats.submitted == expected && !stats.in_flight && stats.peak_in_flight == queue_depth);
+    REQUIRE(copy_grid == (Grid{3, 1, 1}));
     REQUIRE(blas.buffer.gpu_address() > UINT32_MAX && copy.buffer.gpu_address() > UINT32_MAX);
     REQUIRE(engine->device_status().faults == 0);
     std::cout << "ABI v3 mock dispatches=" << stats.submitted << " kernels=" << unsigned(GpuBvhKernel::count)
@@ -252,8 +269,14 @@ struct MetalHost {
                 else
                     [encoder setBytes:&p.parameters length:sizeof(p.parameters) atIndex:i];
             }
-            [encoder dispatchThreadgroups:MTLSizeMake(p.groups, 1, 1)
-                     threadsPerThreadgroup:MTLSizeMake(gpu_bvh_threads, 1, 1)];
+            const auto local = MTLSizeMake(gpu_bvh_threads, 1, 1);
+            if (p.groups) {
+                [encoder dispatchThreadgroups:MTLSizeMake(p.groups, 1, 1) threadsPerThreadgroup:local];
+            } else {
+                const auto& grid = buffers[bvh_scratch];
+                [encoder dispatchThreadgroupsWithIndirectBuffer:grid.buffer indirectBufferOffset:grid.offset
+                                           threadsPerThreadgroup:local];
+            }
             [encoder endEncoding];
         }
         dispatches += plan.size();
@@ -540,7 +563,7 @@ void check_meshes(MetalHost& host)
                 const MetalBindings refit{refit_scratch, blas, data, indices};
                 const auto copy = host.allocate(before.compacted_size);
                 REQUIRE(copy.range().address > UINT32_MAX && copy.range().address != blas.range().address);
-                const MetalBindings relocate{{{}, copy, blas}};
+                const MetalBindings relocate{host.allocate(sizeof(Grid), MTLResourceStorageModePrivate), copy, blas};
                 command = host.begin();
                 host.encode(command, plan_blas_refit(g, ranges(refit)), refit);
                 host.encode(command, plan_as_copy(ranges(relocate)), relocate);
@@ -669,7 +692,7 @@ void check_tlas(MetalHost& host, InstanceKind kind)
     const auto copy = host.allocate(sizes.acceleration_structure_bytes);
     const MetalBindings build{host.allocate(sizes.build_scratch_bytes, MTLResourceStorageModePrivate),
                               top, descriptors, heap, {}, index};
-    const MetalBindings relocate{{{}, copy, top}};
+    const MetalBindings relocate{host.allocate(sizeof(Grid), MTLResourceStorageModePrivate), copy, top};
     host.encode(command, plan_tlas(t, ranges(build)), build);
     host.encode(command, plan_as_copy(ranges(relocate)), relocate);
     host.finish(command);
@@ -833,7 +856,8 @@ void check_gpu_input_errors(MetalHost& host)
     const MetalBindings bad_instance{host.allocate(sizes.build_scratch_bytes, MTLResourceStorageModePrivate),
                                      top, descriptor, dst};
     const auto copy = host.allocate(s.acceleration_structure_bytes);
-    const MetalBindings bad_copy{{{}, copy, dst}};
+    const auto copy_grid = host.allocate(sizeof(Grid), MTLResourceStorageModePrivate);
+    const MetalBindings bad_copy{copy_grid, copy, dst};
 
     const auto seven = query_blas_sizes(7);
     const auto good_vertices = host.allocate(7 * 3 * sizeof(BvhPoint));
@@ -848,7 +872,7 @@ void check_gpu_input_errors(MetalHost& host)
     const auto singular_top = host.allocate(sizes.acceleration_structure_bytes);
     const MetalBindings singular{bad_instance[bvh_scratch], singular_top, singular_desc, good_blas};
     const auto too_small = host.allocate(s.acceleration_structure_bytes);
-    const MetalBindings short_copy{{{}, too_small, good_blas}};
+    const MetalBindings short_copy{copy_grid, too_small, good_blas};
 
     auto command = host.begin();
     host.encode(command, plan_blas(g, ranges(build)), build);

@@ -258,7 +258,8 @@ std::string_view gpu_bvh_entry(GpuBvhKernel kernel)
 {
     constexpr std::array entries{
         "bvh_geometry_bounds", "bvh_instance_bounds", "bvh_reduce", "bvh_morton", "bvh_merge",
-        "bvh_encode_geometry", "bvh_encode_instances", "bvh_encode_level", "bvh_header", "bvh_copy"
+        "bvh_encode_geometry", "bvh_encode_instances", "bvh_encode_level", "bvh_header",
+        "bvh_copy_grid", "bvh_copy"
     };
     static_assert(entries.size() == static_cast<unsigned>(GpuBvhKernel::count));
     return entries.at(static_cast<unsigned>(kernel));
@@ -322,15 +323,16 @@ GpuBvhPlan plan_as_copy(const GpuBvhRanges& ranges)
     constexpr size_t minimum_image = AS_RECORD_SIZE + 2 * AS_NODE_SIZE;
     check_range(ranges[bvh_input], minimum_image, true);
     check_range(ranges[bvh_dst], minimum_image, true);
-    check_aliases(ranges, dst | input);
+    check_range(ranges[bvh_scratch], sizeof(Size));
+    check_aliases(ranges, scratch | dst | input);
     GpuBvhParameters p{};
     p.source_words = uint32_t(ranges[bvh_input].bytes / 4);
     p.destination_words = uint32_t(ranges[bvh_dst].bytes / 4);
     set_address(ranges[bvh_input].address, p.source_lo, p.source_hi);
     set_address(ranges[bvh_dst].address, p.destination_lo, p.destination_hi);
     GpuBvhPlan plan;
-    pass(plan, Kernel::copy, uint32_t(div_up(std::min(p.source_words, p.destination_words), 8)),
-         dst | input, p);
+    pass(plan, Kernel::copy_grid, 1, scratch | input, p);
+    plan.push_back({Kernel::copy, 0, dst | input | slot(bvh_params), p});
     return plan;
 }
 
@@ -380,8 +382,13 @@ Fence GpuBvhBuilder::submit(const GpuBvhPlan& plan, const Buffers& buffers)
                 ? Binding{slot, buffer, offset, bytes}
                 : Binding{slot, parameters, i * alignment, sizeof(GpuBvhParameters)};
         }
-        fence = engine_.dispatch(pipelines_[static_cast<unsigned>(pass.kernel)],
-                                 std::span(bindings).first(count), {pass.groups, 1, 1});
+        const auto& pipeline = pipelines_[static_cast<unsigned>(pass.kernel)];
+        const auto args = std::span(bindings).first(count);
+        if (pass.groups)
+            fence = engine_.dispatch(pipeline, args, {pass.groups, 1, 1});
+        else
+            fence = engine_.dispatch_indirect(pipeline, args, buffers[bvh_scratch].buffer,
+                                               buffers[bvh_scratch].offset);
     }
     return fence;
 }
@@ -414,7 +421,8 @@ Fence GpuBvhBuilder::gpu_refit_blas(const GpuGeometry& geometry, GpuBvhBuffer da
 
 Fence GpuBvhBuilder::gpu_copy_as(GpuBvhBuffer source, GpuBvhBuffer destination)
 {
-    const Buffers buffers{{{}, destination, source}};
+    const GpuBvhBuffer grid{engine_.allocate(sizeof(Size)), 0, sizeof(Size)};
+    const Buffers buffers{grid, destination, source};
     return submit(plan_as_copy(ranges(buffers)), buffers);
 }
 

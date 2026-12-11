@@ -76,12 +76,12 @@ using GpuBvhRanges = std::array<GpuBvhRange, bvh_slot_count>;
 
 enum class GpuBvhKernel : unsigned {
     geometry_bounds, instance_bounds, reduce, morton, merge,
-    encode_geometry, encode_instances, encode_level, header, copy, count
+    encode_geometry, encode_instances, encode_level, header, copy_grid, copy, count
 };
 
 struct GpuBvhPass {
     GpuBvhKernel kernel;
-    uint32_t groups;
+    uint32_t groups; // Zero dispatches indirectly from the scratch slot.
     uint32_t slots;
     GpuBvhParameters parameters;
 };
@@ -99,8 +99,8 @@ GpuBvhPlan plan_tlas(const GpuInstances& instances, const GpuBvhRanges& ranges);
 // In-place refit uses a BLAS built by this builder and the original primitive
 // count and geometry kind. Vertex and index storage can change.
 GpuBvhPlan plan_blas_refit(const GpuGeometry& geometry, const GpuBvhRanges& ranges);
-// Dispatch bound is min(source, destination) capacity. The GPU reads the actual
-// compacted size and copies only that extent, preserving TLAS child addresses.
+// Bind sizeof(Size) scratch bytes for the GPU-generated indirect grid. Copy
+// uses the compacted extent, preserving TLAS child addresses.
 GpuBvhPlan plan_as_copy(const GpuBvhRanges& ranges);
 
 struct GpuBvhBuffer {

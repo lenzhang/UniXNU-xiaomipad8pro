@@ -648,6 +648,23 @@ kernel void bvh_header(device const uint* scratch [[buffer(0)]], device uint* ds
         dst[w] = 0;
 }
 
+kernel void bvh_copy_grid(device uint* grid [[buffer(0)]], device const uint* src [[buffer(2)]],
+                          device const GpuBvhParameters* params [[buffer(4)]],
+                          uint i [[thread_position_in_grid]])
+{
+    if (i)
+        return;
+    const auto p = *params;
+    uint groups = 1;
+    if (valid_image(src, source_address(p), min(p.source_words, p.destination_words) * 4)) {
+        const uint bytes = src[12];
+        // The source may be GPU-written or supplied by the caller. Derive the
+        // dispatch count from its bounded extent before handing it to CP.
+        groups = bytes / 2048 + uint(bytes % 2048 != 0);
+    }
+    store3(grid, 0, uint3(groups, 1, 1));
+}
+
 kernel void bvh_copy(device uint* dst [[buffer(1)]], device const uint* src [[buffer(2)]],
                      device const GpuBvhParameters* params [[buffer(4)]],
                      uint i [[thread_position_in_grid]])
