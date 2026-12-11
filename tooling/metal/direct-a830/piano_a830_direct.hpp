@@ -15,6 +15,7 @@
 #include <mach/mach_types.h>
 
 struct NativeAdrenoDirectImage;
+struct piano_direct_air_abi;
 
 namespace piano::a830 {
 
@@ -284,6 +285,9 @@ public:
 private:
     explicit Engine(std::unique_ptr<detail::EngineState> state);
     Pipeline upload(std::shared_ptr<detail::Program> program);
+    Pipeline compile_program(std::shared_ptr<detail::Program> program,
+                             std::span<const uint32_t> spirv, const char* entry,
+                             const piano_direct_air_abi* abi = nullptr);
     Pipeline variant(const Pipeline& pipeline, Size local, bool regional,
                      const detail::ResourceBindings& resources);
     void prepare_regions(std::vector<detail::DispatchWork>& work, const Pipeline& pipeline,

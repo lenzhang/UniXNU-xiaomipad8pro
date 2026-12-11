@@ -45,6 +45,8 @@ struct Dispatch {
     GpuRange indirect{};
     GpuRange air_data{};
     GpuRange descriptors{};
+    GpuRange storage{};
+    GpuRange ibo_table{};
 };
 
 struct DispatchFraming {
@@ -55,6 +57,7 @@ struct DispatchFraming {
 
 using ArgumentTable = std::array<uint32_t, 4 * PIANO_DIRECT_BINDINGS>;
 using AirData = std::array<uint32_t, PIANO_DIRECT_AIR_DATA_DWORDS>;
+using IboTable = std::array<tex::TextureDescriptor, PIANO_DIRECT_BINDINGS>;
 // metal2vulkan RootTable: null, sink, Metal slots, then sorted resident ranges.
 struct RootTable {
     using Entry = std::array<uint64_t, 4>;
@@ -63,6 +66,9 @@ struct RootTable {
     std::array<std::byte, 32> sink{};
 };
 ArgumentTable pack_arguments(const Dispatch& dispatch);
+ArgumentTable pack_storage_arguments(const Dispatch& dispatch);
+bool isam_range(GpuRange range);
+IboTable pack_ibo_table(const Dispatch& dispatch);
 RootTable pack_roots(const Dispatch& dispatch);
 std::vector<uint32_t> build_preamble();
 std::vector<uint32_t> build_dispatch(const Dispatch& dispatch);

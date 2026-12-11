@@ -31,6 +31,7 @@ namespace {
 constexpr unsigned unused_regid = 63 * 4;
 constexpr unsigned max_ib_dwords = 0xfffff;
 constexpr uint64_t address_limit = UINT64_C(1) << 48;
+constexpr uint64_t isam_element_bytes = 2; // Gen8 isam.v shares R16_UINT for 16- and 32-bit loads.
 
 uint32_t low(uint64_t address) { return uint32_t(address); }
 uint32_t high(uint64_t address) { return uint32_t(address >> 32); }
@@ -126,8 +127,7 @@ auto shader_registers(const Dispatch& d)
                             v.local[1] % 2 == 0 ? 9 : 17;
     return std::array{
         A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL),
-        SP_UPDATE_CNTL(A8XX, .cs_state = true, .cs_uav = true,
-                       .cs_bindless = d.descriptors.address ? 0xffu : 0u),
+        SP_UPDATE_CNTL(A8XX, .cs_state = true, .cs_uav = true),
         SP_CS_CONST_CONFIG(A8XX, .constlen = v.constlen, .enabled = true),
         A6XX_SP_CS_CONFIG(.bindless_tex = bool(v.bindless_textures),
                           .bindless_samp = bool(v.bindless_samplers),
@@ -196,17 +196,26 @@ bool valid_layout(const Dispatch& d)
             return false;
     if (d.indirect.address && !d.indirect.contains(d.indirect.address, sizeof(Size), 4))
         return false;
-    if ((v.bindless_textures || v.bindless_samplers || v.bindless_images) &&
+    if (((v.bindless_textures && !v.isam_bindings) || v.bindless_samplers || v.bindless_images ||
+         d.descriptors.address) &&
         (d.descriptors.bytes % 64 || !d.descriptors.contains(d.descriptors.address, d.descriptors.bytes, 64)))
         return false;
+    if ((v.isam_bindings & (~v.bindings | v.writes)) ||
+        (v.isam_bindings && !d.ibo_table.contains(d.ibo_table.address,
+                           std::popcount(v.isam_bindings) * sizeof(tex::TextureDescriptor), 64)))
+        return false;
 
-    const unsigned argument_dwords = v.uses_root_table ? 2 : 4 * std::bit_width(v.bindings);
+    const unsigned argument_dwords = v.uses_root_table ? 2 :
+                                     v.storage_dwords ? 0 : 4 * std::bit_width(v.bindings);
     if (v.argument_dwords != argument_dwords ||
         (v.uses_root_table &&
          (!d.root_table.contains(d.root_table.address, sizeof(RootTable), 32) ||
           (!v.physical_spirv && !v.uses_ray_intersection))) ||
         (v.argument_dwords &&
          !upload_span(d.argument_table, d.argument_table.address, v.argument_dwords * 4)) ||
+        (v.storage_dwords &&
+         (v.storage_dwords > std::tuple_size_v<ArgumentTable> ||
+          !upload_span(d.storage, d.storage.address, v.storage_dwords * 4))) ||
         (v.air_data_dwords &&
          !upload_span(d.air_data, d.air_data.address, v.air_data_dwords * 4)) ||
         (v.constant_ubo >= 0 &&
@@ -217,6 +226,8 @@ bool valid_layout(const Dispatch& d)
 
     for (unsigned i = 0; i < d.arguments.size(); ++i) {
         const auto range = d.arguments[i];
+        if ((v.isam_bindings & (1u << i)) && !isam_range(range))
+            return false;
         if ((v.bindings & (1u << i)) &&
             (range.bytes > UINT32_MAX ||
              !range.contains(range.address, range.bytes, 4)))
@@ -237,6 +248,22 @@ auto ubo_payload(uint32_t slot, uint64_t address, uint32_t bytes)
     const uint32_t size_vec4 = (bytes + 15) / 16;
     return std::array{load_state(ST6_UBO, slot, 1), 0u, 0u,
                       low(address), high(address) | A6XX_UBO_1_SIZE(size_vec4)};
+}
+
+auto ibo_payload(unsigned count)
+{
+    // Turnip's Gen8 compute SSBO prefetch (tu6_emit_load_state).
+    constexpr uint32_t control = CP_LOAD_STATE6_0_STATE_TYPE(ST6_UAV) |
+                                 CP_LOAD_STATE6_0_STATE_SRC(SS6_BINDLESS) |
+                                 CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER);
+    return std::array{control | CP_LOAD_STATE6_0_NUM_UNIT(count),
+                      uint32_t(PIANO_DIRECT_STORAGE_SET) << 28, 0u};
+}
+
+fd_reg_pair descriptor_update(const Dispatch& d)
+{
+    return SP_UPDATE_CNTL(A8XX, .cs_bindless = (d.descriptors.address ? 1u : 0u) |
+                                              (d.ibo_table.address ? 1u << PIANO_DIRECT_STORAGE_SET : 0u));
 }
 
 auto indirect_driver_copy(const Dispatch& d, unsigned axis)
@@ -284,6 +311,12 @@ ArgumentTable pack_arguments(const Dispatch& d)
         table[1] = high(d.root_table.address);
         return table;
     }
+    return pack_storage_arguments(d);
+}
+
+ArgumentTable pack_storage_arguments(const Dispatch& d)
+{
+    ArgumentTable table{};
     for (unsigned i = 0; i < d.arguments.size(); ++i) {
         if (!(d.shader.bindings & (1u << i)))
             continue;
@@ -291,6 +324,30 @@ ArgumentTable pack_arguments(const Dispatch& d)
         table[4 * i] = low(arg.address);
         table[4 * i + 1] = high(arg.address);
         table[4 * i + 2] = uint32_t(arg.bytes);
+    }
+    return table;
+}
+
+bool isam_range(GpuRange range)
+{
+    return range.bytes >= isam_element_bytes &&
+           range.bytes <= isam_element_bytes * tex::max_typed_buffer_elements &&
+           range.contains(range.address, range.bytes, 4);
+}
+
+IboTable pack_ibo_table(const Dispatch& d)
+{
+    IboTable table{};
+    unsigned slot = 0;
+    for (unsigned i = 0; i < d.arguments.size(); ++i) {
+        if (!(d.shader.isam_bindings & (1u << i)))
+            continue;
+        const auto range = d.arguments[i];
+        if (!isam_range(range))
+            throw std::invalid_argument("buffer range is outside the Gen8 ISAM descriptor limits");
+        table[slot++] = tex::pack_typed_buffer(
+            {.format = tex::Format::r16_uint, .element_count = uint32_t(range.bytes / isam_element_bytes)},
+            {range.address, range.bytes});
     }
     return table;
 }
@@ -445,6 +502,12 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
         append_bindless_root(words, tex::BindPoint::Compute, 0, d.descriptors);
 
     const auto& v = d.shader;
+    if (v.isam_bindings)
+        append_bindless_root(words, tex::BindPoint::Compute, PIANO_DIRECT_STORAGE_SET, d.ibo_table);
+    if (d.descriptors.address || v.isam_bindings)
+        out.reg(descriptor_update(d));
+    if (v.isam_bindings)
+        out.pkt7(CP_LOAD_STATE6_FRAG, ibo_payload(std::popcount(v.isam_bindings)));
     if (v.constant_ubo >= 0)
         out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.constant_ubo, d.code.address +
                                                  v.constant_data_offset, v.constant_data_bytes));
@@ -465,6 +528,9 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
     if (v.air_data_dwords)
         out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_AIR_UBO,
                                                  d.air_data.address, v.air_data_dwords * 4));
+    if (v.storage_dwords)
+        out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_AIR_STORAGE_UBO,
+                                                 d.storage.address, v.storage_dwords * 4));
 
     const bool long_shader = v.instruction_units > v.instruction_cache_units;
     if (long_shader) {
@@ -518,6 +584,13 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
         return false;
 
     const auto& v = d.shader;
+    if (v.isam_bindings &&
+        !in.reg(bindless_root(tex::BindPoint::Compute, PIANO_DIRECT_STORAGE_SET, d.ibo_table.address)))
+        return false;
+    if ((d.descriptors.address || v.isam_bindings) && !in.reg(descriptor_update(d)))
+        return false;
+    if (v.isam_bindings && !in.pkt7(CP_LOAD_STATE6_FRAG, ibo_payload(std::popcount(v.isam_bindings))))
+        return false;
     if (v.constant_ubo >= 0 &&
         !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(v.constant_ubo, d.code.address +
                                                  v.constant_data_offset, v.constant_data_bytes)))
@@ -539,7 +612,10 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
                                                   d.argument_table.address, v.argument_dwords * 4))) ||
         (v.air_data_dwords &&
          !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_AIR_UBO,
-                                                  d.air_data.address, v.air_data_dwords * 4))))
+                                                  d.air_data.address, v.air_data_dwords * 4))) ||
+        (v.storage_dwords &&
+         !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_AIR_STORAGE_UBO,
+                                                  d.storage.address, v.storage_dwords * 4))))
         return false;
 
     const bool long_shader = v.instruction_units > v.instruction_cache_units;
