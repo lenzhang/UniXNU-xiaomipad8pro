@@ -17,18 +17,20 @@ spec.loader.exec_module(ts)
 compose = runpy.run_path(str(HERE.parent / 'release/compose-step36p16.py'))
 BUNDLE = '/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle'
 SYSTEM_BUNDLE = '/Library/Application Support/MetalDrivers/NativeAdrenoMetal.bundle'
+PURE_BUNDLE = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 RECEIPT = '/private/var/db/piano-userland/receipt.tsv'
 
 
-def stage_bundle(source, target, bundle):
+def stage_bundle(source, target, bundle, *, side_by_side=False):
     rows = []
     for line in (source / 'manifest.tsv').read_text().splitlines():
         if not line or line.startswith('#'):
             continue
         fields = line.split('\t')
-        if not fields[8].startswith(BUNDLE + '/'):
+        if fields[8].startswith(BUNDLE + '/'):
+            fields[8] = bundle + fields[8][len(BUNDLE):]
+        elif not (side_by_side and fields[8].startswith(PURE_BUNDLE + '/')):
             continue
-        fields[8] = bundle + fields[8][len(BUNDLE):]
         path = target / fields[7]
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / fields[7], path)
@@ -37,11 +39,11 @@ def stage_bundle(source, target, bundle):
     (target / 'manifest.tsv').write_text('\n'.join(rows) + '\n')
 
 
-def apply(rig, source, installer, bundle, *, mode='--live', refused=None):
+def apply(rig, source, installer, bundle, *, mode='--live', refused=None, side_by_side=False):
     stage = rig.tmp / 'stage'
     shutil.rmtree(stage)
     stage.mkdir()
-    stage_bundle(source, stage, bundle)
+    stage_bundle(source, stage, bundle, side_by_side=side_by_side)
     code, output = rig.run(mode, installer)
     if refused:
         assert code != 0 and refused in output, output
@@ -49,6 +51,39 @@ def apply(rig, source, installer, bundle, *, mode='--live', refused=None):
         assert code == 0 and f'{mode} done: ok' in output, output
         subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', rig.root(bundle)], check=True)
     return code
+
+
+def exercise_coinstalled(root, old, new, rollback):
+    rig = ts.Rig(root, '/bin/sh')
+    install = HERE / 'install.sh'
+    apply(rig, old, install, BUNDLE, mode='--boot')
+    apply(rig, new, install, BUNDLE, side_by_side=True)
+    subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', rig.root(PURE_BUNDLE)], check=True)
+    assert rig.root(BUNDLE + '/Contents/MacOS/libvulkan_freedreno.dylib').is_file()
+    assert not rig.root(PURE_BUNDLE + '/Contents/MacOS/libvulkan_freedreno.dylib').exists()
+    print('PASS sealed pure Direct and the default hybrid coexist in their installed paths')
+
+    changed = rig.root(PURE_BUNDLE + '/Contents/MacOS/NativeAdrenoMetal')
+    original = changed.read_bytes()
+    changed.write_bytes(original + b'fixture change')
+    receipt = rig.root(RECEIPT).read_bytes()
+    apply(rig, old, rollback, BUNDLE, mode='--check-retirements',
+          refused='changed signed-bundle retirement refused; prior receipt kept')
+    assert rig.root(RECEIPT).read_bytes() == receipt
+    changed.write_bytes(original)
+    print('PASS changed pure Direct executable blocks rollback before the receipt changes')
+
+    loose = rig.root(PURE_BUNDLE + '/Contents/MacOS/untracked')
+    loose.write_bytes(b'extra unsigned file')
+    apply(rig, new, install, BUNDLE, side_by_side=True,
+          refused='bundle seal verification failed; prior receipt kept')
+    assert rig.root(RECEIPT).read_bytes() == receipt
+    loose.unlink()
+    print('PASS install rejects an untracked file in the pure Direct bundle')
+
+    apply(rig, old, rollback, BUNDLE)
+    assert not any(path.is_file() for path in rig.root(PURE_BUNDLE).rglob('*'))
+    print('PASS rollback retired pure Direct and restored the signed predecessor bundle')
 
 
 def exercise(root, old, new, rollback, bundle):
@@ -120,6 +155,7 @@ def main():
     parser.add_argument('previous_live', type=Path, help='sealed prior live directory including staging and archive')
     parser.add_argument('new_stage', type=Path)
     parser.add_argument('--pure-stage', type=Path, help='optional signed Phase 3c stage to test against the hybrid stage')
+    parser.add_argument('--side-by-side', action='store_true', help='exercise the separately installed pure Direct bundle')
     args = parser.parse_args()
     temp_parent = Path(os.environ['TMPDIR']) if 'TMPDIR' in os.environ else None
     with tempfile.TemporaryDirectory(dir=temp_parent, prefix='piano-bundle-transition.') as tmp:
@@ -136,6 +172,9 @@ def main():
                      rollback / 'install-rollback.sh', bundle)
             if args.pure_stage:
                 exercise_pure(root / (name + '-pure'), args.new_stage, args.pure_stage, bundle)
+        if args.side_by_side:
+            exercise_coinstalled(root / 'side-by-side', args.previous_live / 'staging', args.new_stage,
+                                 rollback / 'install-rollback.sh')
 
 
 if __name__ == '__main__':

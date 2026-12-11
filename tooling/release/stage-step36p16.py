@@ -15,6 +15,7 @@ import stage
 
 MERGE_91 = '644588670adc9442075a9bccb96f293c93631a33'
 MERGE_101 = 'eeaf02f3946230b244ebed021d99953abd336f86'
+MERGE_103 = '6c220853a9876dd2368625b7fb5406f579c507dc'
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -26,6 +27,7 @@ EXPECTED = {
 }
 EXPECTED_BENCH = ('piano-direct-metal-compute', 'piano-metal-baseline', 'libpiano_a830_direct.dylib')
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
+PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
 
 
 def digest(path):
@@ -67,16 +69,17 @@ def file_row(unit, dest, inside, data):
                 dest=dest, label='-')
 
 
-def verify_archive(live, tree, bundle, bundle_rows):
+def verify_archive(live, tree, bundles):
     with tarfile.open(live / 'userland-update.tar') as archive:
         files = [member for member in archive if not member.isdir()]
         expected = {f'userland/{name}': data for name, (data, _) in tree.items()}
         assert len(files) == len(expected) and {member.name for member in files} == expected.keys()
         assert all(member.isfile() and archive.extractfile(member).read() == expected[member.name]
                    for member in files)
-        for row in bundle_rows:
-            original = bundle / row['dest'].split(f'/{BUNDLE}/', 1)[1]
-            assert archive.extractfile('userland/' + row['staged']).read() == original.read_bytes()
+        for bundle, bundle_rows in bundles:
+            for row in bundle_rows:
+                original = bundle / row['dest'].split(f'/{BUNDLE}/', 1)[1]
+                assert archive.extractfile('userland/' + row['staged']).read() == original.read_bytes()
     print(f'PASS {len(files)} files read back from the live archive')
 
 
@@ -84,8 +87,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19), default=16)
+    parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     args = parser.parse_args()
+    if (args.step == 19) != (args.step18 is not None):
+        parser.error('--step18 is required for Step 3.6.19')
     release = f's36p{args.step}'
     out = args.out.resolve()
     prior = args.predecessor / 'ul-s36p15/live'
@@ -97,7 +103,7 @@ def main():
 
     subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'SHA256SUMS'],
                    cwd=args.bundle_stage, check=True)
-    source = args.bundle_stage / BUNDLE
+    source = args.bundle_stage / ('hybrid' if args.step == 19 else '') / BUNDLE
     if args.step == 16:
         for name, wanted in EXPECTED.items():
             assert digest(source / name) == wanted, name
@@ -122,6 +128,28 @@ def main():
     assert any(line.strip().startswith('@loader_path/libpiano_a830_direct.dylib (')
                for line in linkage.splitlines())
     print('PASS bundle arm64e signatures, paths and local Direct Metal dependency')
+    bundles = [(bundle, [row for row, _ in gpu_rows if row['dest'].startswith(base + '/')])]
+    pure_rows = []
+    pure_provenance = {}
+    if args.step == 19:
+        pure = out / 'metal/pure-direct' / BUNDLE
+        shutil.copytree(args.bundle_stage / 'pure-direct' / BUNDLE, pure, dirs_exist_ok=True)
+        verify(pure, '--deep')
+        subprocess.run([sys.executable, REPO / 'tooling/metal/check-bundle-paths.py',
+                        pure, '--checkout', REPO], check=True)
+        pure_files = {path.relative_to(pure).as_posix(): path for path in pure.rglob('*') if path.is_file()}
+        assert not any(Path(name).name == 'libvulkan_freedreno.dylib' for name in pure_files)
+        pure_machos = {}
+        for name, path in sorted(pure_files.items()):
+            data = path.read_bytes()
+            pure_rows.append((file_row('piano-direct-pure', f'{PURE_DEST}/{name}', name, data), data))
+            if hashes(name, data):
+                pure_machos[name] = identity(path)
+        assert all(entry['architectures'] == ['arm64e'] for entry in pure_machos.values())
+        assert {f'Contents/MacOS/{name}' for name in MACHOS[:2]} <= pure_machos.keys()
+        pure_provenance = {'destination': PURE_DEST, 'mach_o': pure_machos,
+                           'bundle_files': {name: digest(path) for name, path in pure_files.items()}}
+        bundles.append((pure, [row for row, _ in pure_rows]))
 
     bench = args.bench_stage
     if args.step == 16:
@@ -158,14 +186,14 @@ def main():
             data, checksum = probe_data, vtenc['sha256']
         carried.append((dict(unit=unit, kind=kind, on=on == '1', mode=mode, owner=f'{owner}:{group}',
                              sha256=checksum, staged=staged, dest=target, label=label), data))
-    items = [*carried, *gpu_rows, *bench_rows]
+    items = [*carried, *gpu_rows, *pure_rows, *bench_rows]
     tree = stage.staging_tree({}, items)
     stage.sync_tree(live / 'staging', tree)
     installed_rows, installed_files = stage.read_staging(live / 'staging')
     assert len(installed_rows) == len(items)
     archive = stage.deterministic_tar(tree, 'userland')
     (live / 'userland-update.tar').write_bytes(archive)
-    verify_archive(live, tree, bundle, [row for row, _ in gpu_rows if row['dest'].startswith(base + '/')])
+    verify_archive(live, tree, bundles)
     apply = live / 'apply-update.sh'
     apply.write_text(stage.APPLY.format(staging=old_record['staging'], tar_sha=stage.sha(archive)))
     apply.chmod(0o755)
@@ -174,6 +202,16 @@ def main():
 
     prior_cache = (prior / 'kernel.macho.trustcache').read_bytes()
     assert prior_cache == (args.predecessor / 'K-s36p15.macho.trustcache').read_bytes()
+    trust_base = 'Step 3.6.15'
+    if args.step18:
+        trust_base = 'Step 3.6.18'
+        live18 = args.step18 / 'ul-s36p18/live'
+        root18 = args.step18 / 'K-s36p18.macho.trustcache'
+        info18 = json.loads((live18 / 'live.json').read_text())
+        assert digest(root18) == digest(live18 / 'kernel.macho.trustcache') == info18['trust']['sha256']
+        cache18 = root18.read_bytes()
+        assert stage.common.trust_hashes(prior_cache) <= stage.common.trust_hashes(cache18)
+        prior_cache = cache18
     prior_hashes = stage.common.trust_hashes(prior_cache)
     overlay = set().union(*(hashes(name, data) for name, data in installed_files.items()))
     wanted = overlay | {entry['cdhash'] for entry in fastrpc.values()}
@@ -194,14 +232,23 @@ def main():
                       **({'slice_cdhashes': stage.fat_cdhashes(row['dest'], data)}
                          if data[:4] in stage.FAT_MAGICS else {})})
     patches = sorted((REPO / 'tooling/metal/turnip-a830/mesa').glob('*.patch'))
-    provenance = {'merge': MERGE_91 if args.step == 16 else MERGE_101,
+    provenance = {'merge': {16: MERGE_91, 18: MERGE_101, 19: MERGE_103}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
-    if args.step == 16:
+    if args.step == 19:
+        metal = REPO / 'tooling/metal'
+        air_patches = (
+            metal / 'translator-rebase/fork/0010-translator-Ignore-undeclared-function-constant-values.patch',
+            metal / 'nam-ssbo-range/source/bridge-inputs/patches/air-generic-private-pointers-installed.patch',
+        )
+        provenance.update(pure_direct=pure_provenance,
+                          link_bridge_sha256=digest(args.bundle_stage / 'bridge-direct.a'),
+                          air_patches={path.name: digest(path) for path in air_patches})
+    if args.step in (16, 19):
         dump(out / 'metal-provenance.json', provenance)
     dump(live / 'live.json', {**old_record, 'files': files, 'archive_sha256': stage.sha(archive),
                              'metal': provenance, 'direct_a830': standalone, 'vtenc_probe': vtenc,
-                             'fastrpc_host_tools': fastrpc, 'installed_trust': 'Step 3.6.15',
+                             'fastrpc_host_tools': fastrpc, 'installed_trust': trust_base,
                              'installed_trust_sha256': stage.sha(prior_cache),
                              'desktop_manifest_sha256': stage.sha(tree['manifest.tsv'][0]),
                              'predecessor': {'archive_sha256': old_record['archive_sha256'],

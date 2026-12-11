@@ -3105,6 +3105,9 @@ def esp_back(s):
     window boot_a's DarwinBoot cannot take, or whose memory-plan placeholders it does not write. A pre-ESP backup restores the
     original linux_rootfs tail."""
     saved = s.state.get('esp_rollback')
+    if s.a.rollback_esp:
+        image, digest = s.a.rollback_esp
+        saved = {'image': image, 'sha256': digest}
     record = s.preflight_esp(saved['image'], digest=saved['sha256']) if saved else verified_esp_backup(s)
     lun, esp = esp_write_target(s, allow_missing=not record)
     if check_phase_a_layout(s, record):
@@ -4584,6 +4587,8 @@ def main():
     p.add_argument('--root-part', help='step linux-data-root: the partition (default the layout\'s first root partition: '
                    'pad1 linux_data, pad2 macos_root_a)')
     p.add_argument('--esp-final', default='esp-base-macos.img', help='the ESP image of step esp-final')
+    p.add_argument('--rollback-esp', nargs=2, metavar=('IMAGE', 'SHA256'),
+                   help='rollback esp or esp-final: restore a pinned recovery ESP from out/persistent')
     p.add_argument('--boot-image', default='boot-piano-macos-persistent-v4-signed.img', help='the boot_a image (out/persistent)')
     p.add_argument('--selector-r1', nargs=2, metavar=('BOOT_SHA256', 'ESP_SHA256'),
                    help='attest an observed write-free selector R1 pass for the signed boot image and live ESP')
@@ -4624,6 +4629,9 @@ def main():
     p.add_argument('--maint-fast-io', type=Path, metavar='ELF',
                    help='maint-boot/maint-attach: install the helper built with build-maint-fast-io.sh --linux-static')
     a = p.parse_args()
+    if a.rollback_esp and (not a.steps or a.steps[0] != 'rollback' or
+                           not {'esp', 'esp-final', 'esp-delta'}.intersection(a.steps[1:])):
+        p.error('--rollback-esp requires an ESP rollback step')
     if a.list or not a.steps:
         for name, st in STEPS.items():
             print(f'{name:15} {st["kind"]}\n{"":15} {st["doc"]}\n')

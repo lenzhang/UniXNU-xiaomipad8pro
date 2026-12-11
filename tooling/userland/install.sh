@@ -63,6 +63,7 @@ FAILED=0
 BUNDLE_FAILED=0
 NATIVE_METAL_BUNDLE=/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle
 NATIVE_METAL_SYSTEM_BUNDLE='/Library/Application Support/MetalDrivers/NativeAdrenoMetal.bundle'
+NATIVE_METAL_PURE_BUNDLE=/private/var/piano/direct-pure/NativeAdrenoMetal.bundle
 CHANGED=' '
 PLIST_CHANGED=' '
 PASSD_KEEP=0
@@ -380,7 +381,7 @@ EOF
 }
 
 verify_native_metal_seals() {
-  for signed_bundle in "$NATIVE_METAL_BUNDLE" "$NATIVE_METAL_SYSTEM_BUNDLE"; do
+  for signed_bundle in "$NATIVE_METAL_BUNDLE" "$NATIVE_METAL_SYSTEM_BUNDLE" "$NATIVE_METAL_PURE_BUNDLE"; do
     if awk -F '\t' -v seal="$signed_bundle/Contents/_CodeSignature/CodeResources" \
         'tolower($9) == tolower(seal) { found=1 } END { exit !found }' "$S/manifest.tsv" ||
        { [ "$signed_bundle" = "$NATIVE_METAL_SYSTEM_BUNDLE" ] &&

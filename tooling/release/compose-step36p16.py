@@ -26,6 +26,10 @@ PADS = {
     'pad1': ('private:pad1', '73b18bb3c886a6026d0c723f05b790fdb2fe011c38b6aee570f1e095a7309c72'),
     'pad2': ('private:pad2', 'ffef4e6e5be4a5f7113bca89fca0c690e4e2a38e902b51e7663b74e9f444a9c0'),
 }
+PREDECESSOR_STAGE_SUMS = {
+    '15': 'ddffb0e189ffc3f18673cb22081b3db2e5f52d6a161bc0d61155d0898b32551b',
+    '18': 'b9c4b09f4833fe8b43d58cfaa73b3d38f303dc3c63e6891b29e33cd85b1cec74',
+}
 
 
 def sha(data):
@@ -127,11 +131,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17, 18), default=16)
-    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 KC inputs for Step 3.6.18')
+    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17 KC inputs')
+    parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     args = parser.parse_args()
-    if (args.step == 18) != (args.audited_kc_dir is not None):
-        parser.error('--audited-kc-dir is required for Step 3.6.18')
+    if (args.step >= 18) != (args.audited_kc_dir is not None):
+        parser.error('--audited-kc-dir is required for Steps 3.6.18 and 3.6.19')
+    if (args.step == 19) != (args.step18 is not None):
+        parser.error('--step18 is required for Step 3.6.19')
     assert digest(args.avbtool) == 'e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b'
     out = args.out.resolve()
     prior = args.predecessor.resolve()
@@ -147,6 +154,14 @@ def main():
     assert digest(live / 'userland-update.tar') == status['archive_sha256']
     assert digest(prior_live / 'userland-update.tar') == pins['archive_sha256']
     assert digest(prior_live / 'staging/SHA256SUMS') == pins['stage_sums_sha256']
+    if args.step18:
+        step18 = args.step18.resolve()
+        kit18 = step18 / 'inst-s36p18'
+        pins18 = read(kit18 / 'pins.json')
+        assert pins['stage_sums_sha256'] == PREDECESSOR_STAGE_SUMS['15']
+        assert (digest(step18 / 'ul-s36p18/live/staging/SHA256SUMS') ==
+                pins18['stage_sums_sha256'] == PREDECESSOR_STAGE_SUMS['18'])
+        pins['live_predecessors'] = PREDECESSOR_STAGE_SUMS
 
     release_helpers = types.ModuleType('release')
     release_helpers.sha = sha
@@ -176,10 +191,23 @@ def main():
         old_selector = old_persist / f'boot-piano-selector-s36p15-v12-{pad}-signed.img'
         selector = boot_dir / f'boot-piano-selector-{release}-v12-{pad}-signed.img'
         old_meta = read(old_esp.with_suffix('.json'))
+        if args.step18:
+            old_pins['live_esps'] = {'15': {'image': old_esp.name, 'sha256': old_pins['new']}}
+            esp18 = kit18 / 'persist' / pad / f"esp-s36p18-{pad}-{pins18['tag']}.img"
+            meta18 = read(esp18.with_suffix('.json'))
+            p18 = pins18['pads'][pad]
+            assert meta18['sha256'] == p18['new'] == digest(esp18)
+            assert meta18['seed'] == old_meta['seed']
+            assert p18['signed_boot']['sha256'] == old_pins['signed_boot']['sha256']
+            assert (p18['rollback']['image'], p18['rollback']['sha256']) == (old_esp.name, old_pins['new'])
+            old_pins['live_esps']['18'] = {'image': esp18.name, 'sha256': p18['new']}
+        admissible = old_pins['live_esps'].values() if args.step18 else (
+            {'image': old_esp.name, 'sha256': old_pins['new']},)
         ledger = read(args.ledger_root / serial / 'installed.json')
-        assert (ledger['image'], ledger['sha256']) == (old_esp.name, old_pins['new'])
-        assert (old_meta['sha256'], old_meta['seed']['identity_sha256']) == (
-            ledger['sha256'], ledger['seed']['identity_sha256'])
+        assert any((ledger['image'], ledger['sha256']) == (entry['image'], entry['sha256'])
+                   for entry in admissible)
+        assert old_meta['sha256'] == old_pins['new'] == digest(old_esp)
+        assert old_meta['seed']['identity_sha256'] == ledger['seed']['identity_sha256']
         assert old_meta['files'][ROOT] == pins['kc_sha256']
         assert old_meta['files'][ROOT + '.trustcache'] == pins['trust_sha256']
         assert digest(selector) == digest(old_selector) == old_pins['signed_boot']['sha256']
@@ -211,8 +239,12 @@ def main():
                     subprocess.run(['mtype', '-i', esp, '::/' + SEED], stdout=stream, check=True)
                 assert digest(target) == old_meta['seed']['file_sha256'] == expected_seed
             subprocess.run(['/usr/bin/cmp', *paths], check=True)
+            if args.step18:
+                with paths[1].open('wb') as stream:
+                    subprocess.run(['mtype', '-i', esp18, '::/' + SEED], stdout=stream, check=True)
+                subprocess.run(['/usr/bin/cmp', *paths], check=True)
 
-        rollback = {'image': old_esp.name, 'sha256': ledger['sha256']}
+        rollback = {'image': old_esp.name, 'sha256': old_pins['new']}
         rollback_boot = {'boot_a': old_selector.name, 'esp': old_esp.name, 'sha256': digest(old_selector)}
         (final / 'kernel.macho.adt').write_bytes(files[ROOT + '.adt'])
         (final / 'unixnu.toml').write_bytes(files[MENU])
@@ -234,6 +266,9 @@ def main():
         (out / f'esp-{release}-{pad}').symlink_to(os.path.relpath(final, out), target_is_directory=True)
         for source in (old_esp, old_esp.with_suffix('.json'), old_selector, selector, unsigned):
             clone(source, local / source.name)
+        if args.step18:
+            for source in (esp18, esp18.with_suffix('.json')):
+                clone(source, local / source.name)
         os.chflags(local / old_esp.name, stat.UF_IMMUTABLE)
         boot_record = read(old_persist / 'boot-v12-s36p15.json')
         boot_record['images'][unsigned.name] = boot_record['images'].pop(unsigned.name.replace(release, 's36p15'))
