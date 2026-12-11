@@ -345,6 +345,18 @@ index be4a66e..75b4f45 100644
  
  	os_atomic_dec(&machine_info.physical_cpu, relaxed);
  	os_atomic_dec(&machine_info.logical_cpu, relaxed);
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index b512cff..43ac76a 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -62,6 +62,7 @@ EXPORT_MD_LIST = \
+ 	mte_xnu.h \
+ 	x86_64_compat.h \
+ 	sop.h \
+ 	piano_halt_trace.h \
++	piano_perflevel_policy.h \
+ 
+ # These headers will be available with #include <arm64/header_file.h>
 diff --git a/osfmk/arm64/piano_perflevel_policy.h b/osfmk/arm64/piano_perflevel_policy.h
 new file mode 100644
 index 0000000..4b0df44

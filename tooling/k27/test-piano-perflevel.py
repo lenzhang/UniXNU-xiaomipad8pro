@@ -10,7 +10,7 @@ sysctl_hw_generic (every hw.* OID it answers and hw.perflevel0/1.*), ml_cpu_up/d
 cpuid_get_cpufamily, commpage_init_cpu_capabilities and the lines that fill hw.cacheconfig. Each build runs
 optimized and under ASan/UBSan (the full build defines the BCM2837 AMP board, as the piano kernel is built).
 
-Also checked: the patch adds osfmk/arm64/piano_perflevel_policy.h byte for byte, touches the five files it
+Also checked: the patch adds osfmk/arm64/piano_perflevel_policy.h byte for byte, touches the six files it
 should, and never sets a commpage SME bit or a FEAT_SME* flag. --no-mutants skips the broken copies (of the policy,
 of the added functions and of the staged text) that every run otherwise wants caught.
 """
@@ -28,12 +28,13 @@ POLICY_DIR = HERE / 'piano-perflevel'
 HARNESS = POLICY_DIR / 'perflevel-host-test.c'
 PATCH = REPO / 'patches/k27/0149-k27-piano-perflevel2-and-cpufamily.patch'
 POLICY = 'osfmk/arm64/piano_perflevel_policy.h'
+ARM64_MAKEFILE = 'osfmk/arm64/Makefile'
 KERN_MIB = 'bsd/kern/kern_mib.c'
 MACHINE_ROUTINES = 'osfmk/arm64/machine_routines.c'
 CPUID = 'osfmk/arm/cpuid.c'
 COMMPAGE = 'osfmk/arm/commpage/commpage.c'
 # the patch's files, in its order
-FILES = (KERN_MIB, COMMPAGE, CPUID, MACHINE_ROUTINES, POLICY)
+FILES = (KERN_MIB, COMMPAGE, CPUID, MACHINE_ROUTINES, ARM64_MAKEFILE, POLICY)
 KERN_MIB_BLOCK_END = '#endif /* ARM64_BOARD_CONFIG_BCM2837 && __AMP__ */'   # k27 0100's guard, under which piano_oryon_topology exists
 POLICY_INCLUDE = '#include <arm64/piano_perflevel_policy.h>'
 # a name of the policy's (piano_perflevel_*, piano_cpufamily_*, piano_sme_*, PIANO_*); comments do not carry these
@@ -201,7 +202,7 @@ def staged_pieces(xnu):
     }
 
 
-# The patch's shape: the five files, in its order, and it takes nothing away from any of them.
+# The patch's shape: the files in order, with additions only.
 # The only added lines that may name a commpage SME bit or a FEAT_SME* flag: none of them sets one.
 SME_STATEMENTS = frozenset((
     '\t_Static_assert(PIANO_KHASFEAT_SME == kHasFeatSME && PIANO_KHASFEAT_SME2 == kHasFeatSME2 &&',
@@ -218,7 +219,7 @@ def check_patch_shape(diff):
         if diff[path]['removed']:
             raise SystemExit(f'{path}: the patch removes lines: {diff[path]["removed"]}')
     # A file that names the policy includes it: a host build would not see the missing include.
-    for path in FILES[:-1]:
+    for path in (KERN_MIB, COMMPAGE, CPUID, MACHINE_ROUTINES):
         uses = any(re.search(POLICY_NAME, line) for line in diff[path]['added'])
         if uses != (POLICY_INCLUDE in diff[path]['added']):
             raise SystemExit(f'{path}: ' + ('names the policy without including it' if uses else
