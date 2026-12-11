@@ -1239,7 +1239,7 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   CHECK(offset.firstCeilingMs == 30 && offset.finalLevel == 15);
 }
 
-[[gnu::noinline]] static void testGovernor()
+[[gnu::noinline]] static void testFixedGovernorThermal()
 {
   CHECK(capKhz(1785) == 1785999 && capKhz(0) == 0);
   GovernorConfig gc;
@@ -1279,7 +1279,12 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   g.init(CpuMode::report, gc, kNcc1, 16, 14, 15);
   g.thermal(cut(), 5000);
   CHECK(g.tick(tick(1000)) == 15 && g.enforce(PowerSource::battery) == 15);
+}
 
+[[gnu::noinline]] static void testGovernor()
+{
+  auto gStorage = std::make_unique<Governor>();
+  auto &g = *gStorage;
   // the governor with Ubuntu's caps: Power Saver on battery (1958.4 on cluster 1), Balanced on power (4089.6, the sustained level)
   GovernorConfig gv;
   gv.batteryKhz = capKhz(1958);
@@ -1320,7 +1325,7 @@ static QuantizedRun runQuantized5ms(QuantizedCounter user, unsigned boot, Quanti
   g.init(CpuMode::govern, gv, kNcc1, 16, 14, 0);
   for (int i = 0; i < 5; ++i) g.tick(tick(1000, PowerSource::external));
   CHECK(g.level() == 14);
-  t = 50000;
+  uint64_t t = 50000;
   for (int i = 0; i < 10; ++i, t += 20) g.thermal(hot(), t);
   CHECK(g.limit() == 5 && g.enforce(PowerSource::external) == 5 && g.tick(tick(1000, PowerSource::external)) == 5);
   CHECK(g.thermal(cut(), t) && g.enforce(PowerSource::external) == 0);
@@ -2392,7 +2397,7 @@ constexpr uint32_t kNcc0[] = {384000, 556800, 748800, 960000, 1152000, 1363200, 
 constexpr uint64_t kT0 = 1000, kEndMs = 3000, kPollMs = 5;   // the launch at 1 s of the model
 constexpr unsigned kPolls = unsigned(kEndMs / kPollMs);
 enum class Heat { none, oneStep, severalSteps, sustained, cut };
-inline ThermalInput heatAt(Heat h, uint64_t ms)
+[[gnu::noinline]] inline ThermalInput heatAt(Heat h, uint64_t ms)
 {
   const ThermalInput hot{true, 5, 85, false}, between{true, -30, 50, false}, cool{true, -150, -70, false};
   const int64_t t = int64_t(ms) - int64_t(kT0);
@@ -3306,6 +3311,7 @@ int main(int argc, char **argv)
   testActiveTicksRamp();
   testQuantized5msPolling();
   testIndependentActiveTicks();
+  testFixedGovernorThermal();
   testGovernor();
   testScmiRetry();
   testThermalBoostHandoffs();

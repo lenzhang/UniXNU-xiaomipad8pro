@@ -135,11 +135,11 @@ class SleepPlan {
   uint32_t wakes_ = 0;
 };
 
-// HID/app events can interrupt the worker's wait. Unsignalled load is still sampled,
-// at most 100 ms apart when lit with the default active tick. Dark keeps its existing tick.
+// HID/app events can interrupt the worker's wait. High Power also checks for
+// unsignalled bursts every 20 ms at rest while lit, with the default active tick.
 class ActivityCadence {
  public:
-  static constexpr uint32_t kIdleMs = 100;
+  static constexpr uint32_t kIdleMs = 100, kHighPowerIdleMs = 20;
   static constexpr uint64_t kLoadHoldNs = 200000000ull;
 
   void observe(uint64_t now, int32_t domain0, int32_t domain1)
@@ -149,12 +149,13 @@ class ActivityCadence {
   }
   void reset() { lastBusyNs_ = 0; }
   uint32_t period(uint64_t now, uint32_t activeMs, uint64_t inputNs, uint32_t inputMs,
-                  uint64_t launchNs, uint32_t launchMs) const
+                  uint64_t launchNs, uint32_t launchMs, bool highPower = false) const
   {
-    if (activeMs >= kIdleMs || recent(now, lastBusyNs_, kLoadHoldNs) ||
+    const uint32_t idleMs = highPower ? kHighPowerIdleMs : kIdleMs;
+    if (activeMs >= idleMs || recent(now, lastBusyNs_, kLoadHoldNs) ||
         recent(now, inputNs, uint64_t(inputMs) * 1000000ull) || recent(now, launchNs, uint64_t(launchMs) * 1000000ull))
       return activeMs;
-    return kIdleMs;
+    return idleMs;
   }
 
  private:
@@ -292,9 +293,9 @@ inline bool validHispeedMhz(int value, uint32_t minKhz, uint32_t maxKhz)
   return value == 0 || (value >= int(minKhz / 1000) && value <= int(maxKhz / 1000));
 }
 
-inline uint32_t hispeedKhz(uint32_t overrideMhz, uint32_t bootMhz, bool highPowerDefault, uint32_t sustainedKhz)
+inline uint32_t hispeedKhz(uint32_t overrideMhz, uint32_t bootMhz, bool highPowerDefault, uint32_t topKhz)
 {
-  return overrideMhz ? overrideMhz * 1000 : highPowerDefault ? sustainedKhz : bootMhz * 1000;
+  return overrideMhz ? overrideMhz * 1000 : highPowerDefault ? topKhz : bootMhz * 1000;
 }
 
 // LEVEL_GET can lag an accepted command. Keep that command as the ramp base on
@@ -376,9 +377,9 @@ class Governor {
     level_ = uint8_t(boot < count_ ? boot : 0);
     limit_ = uint8_t(count_ - 1);
     clearDown();
-    downAtMs_ = upAtMs_ = 0;
-    coolSinceMs_ = 0;
-    cooling_ = false;
+    downAtMs_ = 0;
+    bridgeReleaseBand_ = false;
+    resetCooling();
   }
 
   // The thermal limit, from one poll of the sensors at nowMs. Returns true when the limit changed.
@@ -388,23 +389,32 @@ class Governor {
     const unsigned top = count_ - 1u;
     if (!in.valid || in.cut) {
       limit_ = 0;
-      cooling_ = false;
+      resetCooling();
     } else if (in.hotExcessDeci >= 0) {
       if (limit_ > 0 && (!downAtMs_ || nowMs < downAtMs_ || nowMs - downAtMs_ >= config_.stepMs)) {
         --limit_;
         downAtMs_ = nowMs;
       }
-      cooling_ = false;
+      resetCooling();
     } else if (in.releaseExcessDeci < 0 && limit_ < top) {
-      if (!cooling_ || nowMs < coolSinceMs_) {
+      if (!cooling_ || nowMs < coolLastMs_) {
         cooling_ = true;
         coolSinceMs_ = nowMs;
-      } else if (nowMs - coolSinceMs_ >= config_.riseMs) {
+      } else if (coolPaused_) {
+        const uint64_t gap = nowMs - coolLastMs_;
+        // Exclude the entire gap from the cool dwell. Longer excursions restart it.
+        coolSinceMs_ = gap <= 2ull * config_.stepMs ? coolSinceMs_ + gap : nowMs;
+      }
+      coolPaused_ = false;
+      coolLastMs_ = nowMs;
+      if (nowMs - coolSinceMs_ >= config_.riseMs) {
         ++limit_;
         coolSinceMs_ = nowMs;
       }
+    } else if (bridgeReleaseBand_ && cooling_ && nowMs >= coolLastMs_ && nowMs - coolLastMs_ < 2ull * config_.stepMs) {
+      coolPaused_ = true;
     } else {
-      cooling_ = false;
+      resetCooling();
     }
     return limit_ != before;
   }
@@ -438,7 +448,10 @@ class Governor {
       ++lowTicks_;
       lowTimeNs_ += in.windowNs;
       if (in.windowNs ? lowTimeNs_ >= in.downHoldNs : lowTicks_ >= config_.downTicks) {
-        level_ = pending_;
+        // A usable idle sample at the end of the adaptive hold can go straight
+        // to the floor, even if earlier samples in the hold wanted a higher OPP.
+        const bool idle = in.windowNs && !in.busyPermille && !in.demandKhz;
+        level_ = idle ? uint8_t(want) : pending_;
         clearDown();
       }
     } else {
@@ -506,7 +519,12 @@ class Governor {
   }
   // the thermal limit's release rate (one level up per riseMs under the release point; the full table's Android rule: faster)
   void setRiseMs(uint32_t ms) { config_.riseMs = ms ? ms : 1; }
-  void resetCooling() { cooling_ = false; }
+  void setBridgeReleaseBand(bool allowed)
+  {
+    if (!allowed && coolPaused_) resetCooling();
+    bridgeReleaseBand_ = allowed;
+  }
+  void resetCooling() { cooling_ = coolPaused_ = false; }
   void resetLoadHistory() { rawWant_ = 0; clearDown(); }
   unsigned rawWant() const { return rawWant_; }
   uint32_t perfKhz() const { return perfKhz_; }
@@ -575,8 +593,8 @@ class Governor {
   uint32_t lowTicks_ = 0;
   uint64_t lowTimeNs_ = 0;
   void clearDown() { lowTicks_ = pending_ = 0; lowTimeNs_ = 0; }
-  uint64_t downAtMs_ = 0, upAtMs_ = 0, coolSinceMs_ = 0;
-  bool cooling_ = false;
+  uint64_t downAtMs_ = 0, coolSinceMs_ = 0, coolLastMs_ = 0;
+  bool cooling_ = false, coolPaused_ = false, bridgeReleaseBand_ = false;
 };
 
 // The boot boost (piano-cpufreq-boost=S) of one domain at a poll at uptime nowMs: boost (send boostLevel) until endMs, then end

@@ -675,7 +675,7 @@ PerfMaxLease gPerfMax;
 struct sysctl_oid gPerfMaxOid, gHispeedOid[kDomains];
 volatile uint32_t gProfileNow;   // PianoPolicy's profile mode as last taken (machdep.piano_cpufreq_state profile=)
 struct PerfDomain {
-  uint32_t count, sustainedKhz;
+  uint32_t count;
   uint32_t khz[scmi::kMaxLevels];
   uint32_t set, ceilKhz, perfKhz, bursts;   // written by the thread only; the sysctl's reads may be one update old
   int32_t step;
@@ -773,8 +773,9 @@ void (*gKick)(void);                // the thread's wake-up (set in start)
 
 uint32_t effectiveHispeedKhz(unsigned d, bool highPowerFullOpp)
 {
+  const auto &pd = gPd[d];
   return hispeedKhz(__atomic_load_n(&gHispeedMhz[d], __ATOMIC_ACQUIRE), gArgs.hispeed[d],
-                    d == 0 && !gArgs.hispeed0Given && highPowerFullOpp, gPd[d].sustainedKhz);
+                    d == 0 && !gArgs.hispeed0Given && highPowerFullOpp && pd.count, pd.count ? pd.khz[pd.count - 1] : 0);
 }
 
 int sysctlHispeed(struct sysctl_oid *oid, void *, int d, struct sysctl_req *req)
@@ -1334,22 +1335,22 @@ class PianoThermal : public IOService {
   };
   struct CpuControlInputs {
     uint64_t inputNs, loadWindowNs;
-    bool slow, sensorsDue, critical, walt;
+    bool slow, sensorsDue, critical, walt, perfMaxGuardReady;
   };
   struct CpuRequest {
     unsigned target = 0, ceiling = 0;
     bool apply = false, bootBoost = false;
   };
   CpuRequest cpuPlanDomain(unsigned d, const CpuDomainPolicy &config, const CpuControlInputs &inputs);
-  void cpuControl(const CpuDomainPolicy &config, const AndroidCpuInput &in, const AndroidCpuSelection &selection,
-                  const CpuControlInputs &inputs);
+  void cpuControl(const Monitor &m, CpuDomainPolicy &config, const AndroidCpuInput &in,
+                  const AndroidCpuSelection &selection, const CpuControlInputs &inputs);
   void cpuSample(const Monitor &m, uint64_t now, bool fullNow, bool loadTick, bool sensorsDue, int32_t (&busy)[kDomains]);
   void cpuUpdateBalance(uint64_t now);
   void cpuUpdateBattery(uint64_t now);
   void cpuUpdateSkin(bool perfMode, bool fullNow, bool envOn, bool clampNow, perf::Scene scene);
   void cpuConfigureDomain(unsigned d, const CpuDomainPolicy &config);
-  void cpuJunctionInputs(const Monitor &m, ClusterTrips trips, bool allowCoolRecovery, bool critical,
-                         ThermalInput (&thermal)[kDomains]);
+  void cpuJunctionInputs(const Monitor &m, CpuDomainPolicy &config, bool critical);
+  void cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, bool guardReady, bool critical);
   void cpuPowerReport(const CpuDomainPolicy &config, bool batteryStrict, unsigned packRung);
   void cpuTick(const Monitor &m, bool slow, bool loadTick, bool sensorsDue, uint64_t loadWindowNs);
   void cpuApply(unsigned d, unsigned want, uint64_t now, unsigned ceiling, bool reassert = false);
@@ -1457,7 +1458,7 @@ class PianoThermal : public IOService {
   void hotAccount(uint64_t now);
   ActivityCadence loadCadence_;
   cpuicc::Demand cpuIccDemand_;
-  uint32_t loadPeriodMs(uint64_t now, uint32_t base) const;
+  uint32_t loadPeriodMs(uint64_t now, uint32_t base, bool burstDiscovery = true) const;
   perf::BoostKind boostKind_ = perf::BoostKind::none;
   uint64_t gpuLaunchSeen_ = 0, gpuInputAt_ = 0, boostTickNs_ = 0, boostNs_[3] = {};
  public:
@@ -2023,7 +2024,6 @@ void PianoThermal::cpuStart()
     governor_[d].init(dom.canSet ? mode : CpuMode::report, gc, khz, dom.count, dom.sustained, unsigned(idx));
     levelSinceNs_[d] = nowNs();
     readback_[d].rebase(unsigned(idx), levelSinceNs_[d]);
-    gPd[d].sustainedKhz = khz[dom.sustained];
     gPd[d].count = dom.count < scmi::kMaxLevels ? dom.count : scmi::kMaxLevels;
     gPd[d].set = unsigned(idx);
     gPd[d].sinceNs = levelSinceNs_[d];
@@ -2270,10 +2270,13 @@ void PianoThermal::cpuAndroidSuspend()
 
 // Every sensor poll: the thermal limit (fixed and governor modes) and, at most once per piano-cpufreq-tick-ms (governor) or at
 // once (fixed), the level; report mode asks LEVEL_GET at the log cadence only (slow).
-uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base) const
+uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base, bool burstDiscovery) const
 {
+  const bool highPower = burstDiscovery && adaptiveGovernor() && !cpuDark() && power_ == PowerSource::external &&
+      Profile(__atomic_load_n(&profile_, __ATOMIC_ACQUIRE)) == Profile::performance &&
+      __atomic_load_n(&gPerf, __ATOMIC_ACQUIRE) != 0;
   return loadCadence_.period(now, base, __atomic_load_n(&gInputNs, __ATOMIC_ACQUIRE), gArgs.inputMs,
-                            __atomic_load_n(&gLaunchNs, __ATOMIC_ACQUIRE), gArgs.launchMs);
+                            __atomic_load_n(&gLaunchNs, __ATOMIC_ACQUIRE), gArgs.launchMs, highPower);
 }
 
 [[clang::noinline]] void PianoThermal::cpuSample(const Monitor &m, uint64_t now, bool fullNow, bool loadTick,
@@ -2415,9 +2418,10 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base) const
   }
 }
 
-[[clang::noinline]] void PianoThermal::cpuJunctionInputs(const Monitor &m, ClusterTrips trips, bool allowCoolRecovery,
-                                                         bool critical, ThermalInput (&thermal)[kDomains])
+[[clang::noinline]] void PianoThermal::cpuJunctionInputs(const Monitor &m, CpuDomainPolicy &config, bool critical)
 {
+  ClusterTrips trips = config.fullNow ? gTripsFull : gTrips;
+  const bool allowCoolRecovery = config.fullNow && !config.beyond && config.highNow && config.envOn;
   // Keep the full-OPP release point when the trip is the stock one or leaves at least 3 C above the cool recovery threshold.
   const bool coolRecovery = perf::coolJunctionRecovery(allowCoolRecovery &&
                                                        !gArgs.fullReleaseGiven &&
@@ -2429,7 +2433,11 @@ uint32_t PianoThermal::loadPeriodMs(uint64_t now, uint32_t base) const
     coolRecovery_ = coolRecovery;
     __atomic_store_n(&gCoolRecovery, unsigned(coolRecovery), __ATOMIC_RELAXED);
   }
-  for (unsigned d = 0; d < kDomains; ++d) thermal[d] = clusterThermal(m, d, trips, critical);
+  const bool bridgeReleaseBand = coolRecovery && config.pstate == perf::PowerState::acStrong && !cpuDark();
+  for (unsigned d = 0; d < kDomains; ++d) {
+    config.thermal[d] = clusterThermal(m, d, trips, critical);
+    governor_[d].setBridgeReleaseBand(bridgeReleaseBand);
+  }
 }
 
 [[clang::noinline]] void PianoThermal::cpuUpdateSkin(bool perfMode, bool fullNow, bool envOn, bool clampNow, perf::Scene scene)
@@ -2608,8 +2616,6 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const unsigned packSource = perf::batteryTemp(adcBatt, skinIn_[perf::kSkinBattery], battChargeValid_, battChargeMilli_, battMilli);
   const bool battValid = packSource != 0;
   batteryGuard_.update(battValid, battMilli);
-  auto &thermal = config.thermal;
-  cpuJunctionInputs(m, trips, fullNow && perfNow == 1 && highNow && envOn, critical, thermal);
   packLadder_.update(battValid, battMilli);
   const bool guardOn = perfMode && __atomic_load_n(&gBatteryGuardOn, __ATOMIC_ACQUIRE);
   const perf::BatteryHeat battHeat = guardOn ? batteryGuard_.level() : perf::BatteryHeat::normal;
@@ -2648,10 +2654,6 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
       !perf::batteryHoldsBoosts(battHeat);
   const perf::BoostKind bk = boostsAllowed ? perf::boostAt(nowNs(), launchNs, gArgs.launchMs, inputNs, gArgs.inputMs) : perf::BoostKind::none;
   androidActive_ = selection.enabled;
-  gPerfMax.permit(PerfMaxLease::guarded, envOn && guardOn && skin_.valid && battValid && !critical && !cpuDark() &&
-      thermal[0].valid && thermal[1].valid && !thermal[0].cut && !thermal[1].cut &&
-      domainOk_[0] && domainOk_[1] && domain_[0].canSet && domain_[1].canSet && !in.boost);
-  const bool perfMax = gPerfMax.active(nowMs);
   config.launchNs = launchNs;
   config.power = power;
   config.scene = scene;
@@ -2662,9 +2664,17 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   config.envOn = envOn;
   config.clampNow = clampNow;
   config.latchHolds = latchHolds;
-  config.perfMax = perfMax;
   config.loadTick = loadTick;
-  cpuControl(config, in, selection, {inputNs, loadWindowNs, slow, sensorsDue, critical, waltNow});
+  cpuControl(m, config, in, selection, {inputNs, loadWindowNs, slow, sensorsDue, critical, waltNow, guardOn && battValid && !in.boost});
+}
+
+[[clang::noinline]] void PianoThermal::cpuUpdatePerfMax(CpuDomainPolicy &config, uint64_t nowMs, bool guardReady, bool critical)
+{
+  const auto &thermal = config.thermal;
+  gPerfMax.permit(PerfMaxLease::guarded, config.envOn && guardReady && skin_.valid && !critical && !cpuDark() &&
+      thermal[0].valid && thermal[1].valid && !thermal[0].cut && !thermal[1].cut &&
+      domainOk_[0] && domainOk_[1] && domain_[0].canSet && domain_[1].canSet);
+  config.perfMax = gPerfMax.active(nowMs);
 }
 
 [[clang::noinline]] PianoThermal::CpuRequest PianoThermal::cpuPlanDomain(unsigned d, const CpuDomainPolicy &config,
@@ -2673,9 +2683,8 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   const uint64_t now = config.now, nowMs = now / 1000000ull;
   const auto power = config.power;
   const auto &thermal = config.thermal;
-  const auto &busy = config.busy;
+  const int32_t maxCoreBusy = config.busy[d];
   const bool loadTick = config.loadTick, perfMax = config.perfMax, perfMode = config.perfMode;
-  const auto &[inputNs, loadWindowNs, slow, sensorsDue, critical, waltNow] = inputs;
   Governor &g = governor_[d];
   // piano-cpufreq-boost: the sustained level (the thermal limit and the boost's own sticky thermal cap on top, in every mode)
   // until its end — its seconds, or the back-off's heat end, whichever is first — then once the mode's own
@@ -2684,7 +2693,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
       : BoostStep::none;
   const unsigned limitBefore = g.limit();
   g.setRiseMs(config.fullNow ? gArgs.fullRiseMs : gArgs.riseMs);
-  if ((sensorsDue || critical) && (g.mode() >= CpuMode::fixed || step != BoostStep::none || boostRestore_[d]))
+  if ((inputs.sensorsDue || inputs.critical) && (g.mode() >= CpuMode::fixed || step != BoostStep::none || boostRestore_[d]))
     g.thermal(thermal[d], nowMs);
   if (step != BoostStep::none) {
     if (step == BoostStep::boost) {
@@ -2715,29 +2724,30 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   if (g.limit() < limitBefore && g.limit() == 0)
     ++cuts_[d];
   if (g.limit() < g.count() - 1u) ++limitedPolls_[d];
-  if (busy[d] >= 0) {
-    busySum_[d] += uint32_t(busy[d]);
+  if (maxCoreBusy >= 0) {
+    busySum_[d] += uint32_t(maxCoreBusy);
     ++busyTicks_[d];
-    if (uint32_t(busy[d]) > busyMax_[d]) busyMax_[d] = uint32_t(busy[d]);
+    if (uint32_t(maxCoreBusy) > busyMax_[d]) busyMax_[d] = uint32_t(maxCoreBusy);
   }
   if (g.mode() == CpuMode::govern)
     cpuConfigureDomain(d, config);
   // the WALT-like demand (Perf.h WaltCore): each core's window work at the level it ran at, its history kept in every perf mode so
   // switching it on starts from a fresh history; used for the decision only with machdep.piano_cpufreq_walt
   uint32_t demand = 0;
-  if (perfMode && loadTick && busy[d] >= 0 && g.mode() == CpuMode::govern) {
+  if (perfMode && loadTick && maxCoreBusy >= 0 && g.mode() == CpuMode::govern) {
     const uint32_t khzNow = g.khz(set_[d]);
+    const bool clusterIdle = maxCoreBusy == 0;
     for (unsigned i = 0; i < gCpuCount; ++i) {
       if (gCpus[i].domain != d || gCpus[i].busy < 0) continue;
-      const uint32_t v = gCpus[i].walt.push(perf::workKhz(uint32_t(gCpus[i].busy), khzNow));
+      const uint32_t v = gCpus[i].walt.push(perf::workKhz(uint32_t(gCpus[i].busy), khzNow), clusterIdle);
       if (v > demand) demand = v;
     }
     gPd[d].demandKhz = demand;
   }
-  if (adaptiveGovernor() && loadTick && busy[d] < 0) g.resetLoadHistory();
-  const uint64_t window = adaptiveGovernor() && perfMode ? loadWindowNs : 0;
-  const unsigned target = !perfMax && loadTick && busy[d] >= 0 && g.mode() == CpuMode::govern
-                  ? g.tick({uint32_t(busy[d]), power, waltNow ? demand : 0u,
+  if (adaptiveGovernor() && loadTick && maxCoreBusy < 0) g.resetLoadHistory();
+  const uint64_t window = adaptiveGovernor() && perfMode ? inputs.loadWindowNs : 0;
+  const unsigned target = !perfMax && loadTick && maxCoreBusy >= 0 && g.mode() == CpuMode::govern
+                  ? g.tick({uint32_t(maxCoreBusy), power, inputs.walt ? demand : 0u,
                             window, uint64_t(gArgs.perfDownMs) * 1000000ull})
                   : g.enforce(power, perfMax);
   const unsigned ceiling = g.ceiling(power);
@@ -2751,13 +2761,15 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   return {target, ceiling, true, false};
 }
 
-[[clang::noinline]] void PianoThermal::cpuControl(const CpuDomainPolicy &config, const AndroidCpuInput &in,
-                                                  const AndroidCpuSelection &selection, const CpuControlInputs &inputs)
+[[clang::noinline]] void PianoThermal::cpuControl(const Monitor &m, CpuDomainPolicy &config, const AndroidCpuInput &in,
+                                                const AndroidCpuSelection &selection, const CpuControlInputs &inputs)
 {
   const auto inputNs = inputs.inputNs;
   const bool slow = inputs.slow, critical = inputs.critical;
   const auto now = config.now;
   const uint64_t nowMs = now / 1000000ull;
+  cpuJunctionInputs(m, config, critical);
+  cpuUpdatePerfMax(config, nowMs, inputs.perfMaxGuardReady, critical);
   const auto power = config.power;
   const auto &busy = config.busy;
   const auto &thermal = config.thermal;
@@ -3363,7 +3375,7 @@ void PianoThermal::run()
           : pollPeriodMs(tier, base, gArgs.warmMs, gArgs.fastMs, gArgs.clockMs);
       if (!irqIdleSweep) return regular;
       // A fixed short tick isolates the activity test from live governor tick settings.
-      const bool idle = loadPeriodMs(at, 20) == ActivityCadence::kIdleMs &&
+      const bool idle = loadPeriodMs(at, 20, false) == ActivityCadence::kIdleMs &&
                         (!boostEndNs_ || (boostEnded_[0] && boostEnded_[1]));
       return sensorSweepPeriodMs(regular, irqIdleSweep, polledTier, tier, monitor_.allFresh(),
                                  irq::hookCoversSensors(maxUpperDeci), idle);

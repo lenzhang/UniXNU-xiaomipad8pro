@@ -47,6 +47,58 @@ constexpr uint32_t kOpp[2][16] = {
   CHECK(g.khz(g.tick({900, power})) == 2400000);
 }
 
+[[gnu::noinline]] static void testSingleWorker(unsigned cluster, bool walt)
+{
+  constexpr uint64_t ms = 1000000ull;
+  constexpr auto power = PowerSource::external;
+  const unsigned coreCount = cluster ? 2 : 6;
+  const uint32_t top = kOpp[cluster][15];
+  static Governor g;
+  static CoreLoad loads[6];
+  static WaltCore work[6];
+  GovernorConfig config;
+  config.hispeedKhz = cluster ? hispeedKhz(0, 4320, false, top) : hispeedKhz(0, 1500, true, top);
+  g.init(CpuMode::govern, config, kOpp[cluster], 16, cluster ? 13 : 14, 0);
+  g.setRuntimeCaps(false, 0, top, true);
+  ActivityCadence cadence;
+  for (unsigned cpu = 0; cpu < coreCount; ++cpu) {
+    loads[cpu].fail();
+    work[cpu].reset();
+    CHECK(loads[cpu].read(0, 0, 0, false) == -1);
+  }
+  int firstTopMs = -1, firstIdleMs = -1;
+  uint32_t period = cadence.period(0, 5, 0, 0, 0, 0, true);
+  CHECK(period == 20);
+  for (uint64_t now = period; now <= 450; now += period) {
+    int32_t busiest = -1;
+    int32_t busy[6];
+    for (unsigned cpu = 0; cpu < coreCount; ++cpu) {
+      // Only the last core runs, starting from rest. The scheduler supplies 10 ms counters.
+      const uint64_t active = cpu == coreCount - 1 ? (now > 200 ? 200 : now) / 10 * 10 * ms : 0;
+      busy[cpu] = loads[cpu].read(now * ms, active, 0, false);
+      if (busy[cpu] > busiest) busiest = busy[cpu];
+    }
+    cadence.observe(now * ms, busiest, 0);
+    if (busiest >= 0) {
+      uint32_t demand = 0;
+      for (unsigned cpu = 0; cpu < coreCount; ++cpu) {
+        if (busy[cpu] < 0) continue;
+        const uint32_t sample = work[cpu].push(workKhz(uint32_t(busy[cpu]), g.khz(g.level())), busiest == 0);
+        if (sample > demand) demand = sample;
+      }
+      const unsigned level = g.tick({uint32_t(busiest), power, walt ? demand : 0u, period * ms, 100 * ms});
+      if (busiest == 1000 && now <= 200) CHECK(g.khz(level) == top);
+      if (g.khz(level) == top && firstTopMs < 0) firstTopMs = int(now);
+      if (now > 200 && !level && firstIdleMs < 0) firstIdleMs = int(now);
+      if (busiest == 0) CHECK(demand == 0);
+    }
+    period = cadence.period(now * ms, 5, 0, 0, 0, 0, true);
+  }
+  CHECK(firstTopMs == 30);
+  CHECK(firstIdleMs >= 300 && firstIdleMs <= 350);
+  CHECK(g.khz(g.level()) == (cluster ? 1017600u : 384000u));
+}
+
 [[gnu::noinline]] static void testLease()
 {
   PerfMaxLease lease;
@@ -118,16 +170,62 @@ constexpr uint32_t kOpp[2][16] = {
     g.setRuntimeCaps(false, 0, top, true);
     g.clampPerfKhz(cap.update(cluster, true, step.trigMilli));
     CHECK(g.khz(g.enforce(power, true)) == step.khz);
+    g.setHispeedKhz(top);
+    CHECK(g.khz(g.tick({1000, power})) == step.khz);
   }
   BatteryGuard pack;
-  auto heat = pack.update(true, 48000);
+  auto heat = pack.update(true, 45000);
+  CHECK(heat == BatteryHeat::warm);
+  CHECK(batteryDemoted(PowerState::acStrong, heat) == PowerState::acWeak);
+  CHECK(!coolJunctionRecovery(true, {true, 39000, kSkinMask}, heat));
+  heat = pack.update(true, 48000);
   CHECK(heat == BatteryHeat::hot);
   g.setRuntimeCaps(false, 0, top, true);
   g.clampPerfKhz(capKhz(batteryCapMhz(cluster, heat, 1958, 1555, 1958, 1785)));
   CHECK(g.khz(g.enforce(power, true)) == kOpp[cluster][cluster ? 4 : 6]);
+  CHECK(g.khz(g.tick({1000, power})) == kOpp[cluster][cluster ? 4 : 6]);
   heat = pack.update(true, 55000);
   g.clampPerfKhz(capKhz(batteryCapMhz(cluster, heat, 1958, 1555, 1958, 1785)));
   CHECK(g.enforce(power, true) == 0);
+  CHECK(g.tick({1000, power}) == 0);
+}
+
+[[gnu::noinline]] static void testBriefJunctionExcursion(bool bridge)
+{
+  constexpr auto power = PowerSource::external;
+  GovernorConfig config;
+  config.stepMs = 10;
+  config.riseMs = 100;
+  static Governor g;
+  g.init(CpuMode::govern, config, kOpp[1], 16, 13, 15);
+  g.setRuntimeCaps(false, 0, 4320000, true);
+  g.setBridgeReleaseBand(bridge);
+  const auto read = [&](int32_t deci, uint64_t now, bool valid = true, bool cut = false) {
+    return g.thermal({valid, deci - 950, deci - 920, cut, deci}, now);
+  };
+  CHECK(!read(949, 90) && g.enforce(power, true) == 15);
+  CHECK(read(950, 100) && g.enforce(power, true) == 14);
+  CHECK(!read(915, 110));
+  CHECK(!read(915, 170));
+  CHECK(!read(940, 180));
+  CHECK(!read(915, 190));
+  CHECK(!read(915, 220));
+  CHECK(read(915, 230) == bridge);
+  CHECK(g.enforce(power, true) == (bridge ? 15u : 14u));
+
+  if (!bridge) CHECK(read(915, 290));
+  CHECK(read(955, 300) && g.enforce(power, true) == 14);
+  CHECK(!read(915, 310));
+  CHECK(!read(915, 390));
+  CHECK(!read(940, 400));
+  CHECK(!read(940, 410));  // a longer excursion resets the cool dwell
+  CHECK(!read(915, 420));
+  CHECK(!read(915, 510));
+  CHECK(read(950, 520) && g.enforce(power, true) == 13);
+  CHECK(read(920, 530, false) && g.enforce(power, true) == 0);
+  CHECK(!read(910, 540));
+  CHECK(!read(1200, 545, true, true) && g.enforce(power, true) == 0);
+  CHECK(!read(910, 645));  // the critical cut cleared the recovery dwell
 }
 
 static void testBus()
@@ -197,6 +295,12 @@ static void testBus()
 int main()
 {
   testHispeed();
+  for (unsigned cluster = 0; cluster < 2; ++cluster) {
+    testSingleWorker(cluster, false);
+    testSingleWorker(cluster, true);
+  }
+  testBriefJunctionExcursion(false);
+  testBriefJunctionExcursion(true);
   testLease();
   testCeilings(0);
   testCeilings(1);

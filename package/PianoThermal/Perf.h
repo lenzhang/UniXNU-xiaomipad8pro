@@ -635,8 +635,12 @@ inline uint32_t workKhz(uint32_t busyPermille, uint32_t khz) { return uint32_t(u
 struct WaltCore {
   uint32_t hist[kWaltHist] = {};
   uint8_t n = 0, at = 0;
-  uint32_t push(uint32_t work)
+  uint32_t push(uint32_t work, bool clusterIdle = false)
   {
+    if (clusterIdle) {
+      reset();
+      return 0;
+    }
     hist[at] = work;
     at = uint8_t((at + 1) % kWaltHist);
     if (n < kWaltHist) ++n;
