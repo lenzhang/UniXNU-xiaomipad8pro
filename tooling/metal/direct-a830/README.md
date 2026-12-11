@@ -1,82 +1,108 @@
-# Direct PianoA830 compute, phase 1
+# Direct PianoA830 compute
 
-`libpiano_a830_direct.dylib` compiles logical-addressing compute SPIR-V and
-submits PM4 over the PianoA830 UserClient ABI. The CLI runs four compute
-fixtures through either the mock or the native IOKit transport. The mock
-compiles real shaders, decodes the wire submissions, checks GPU addresses and
-simulates fence writeback. The native runner also checks the numerical results
-against CPU references.
+`libpiano_a830_direct.dylib` compiles Metal AIR and logical-addressing
+compute SPIR-V for Adreno 830, then submits Gen8 PM4 through the PianoA830
+UserClient. The direct runner and library depend on neither the Metal framework
+nor a Vulkan runtime. The mock validates packets, referenced GPU ranges and
+fence writeback.
 
 ## Build and run on the Mac host
 
-Use an Apple Silicon Mac with Xcode, Ninja, Python, Bison 3 and Flex.
-`glslangValidator` builds the GLSL fixtures and is required by `--test`.
-The script stages the Mesa commit from [the Metal inputs ledger](../UPSTREAM)
-and the PianoA830 headers inside `out/direct-a830/`. Set
-`DIRECT_A830_MESA_GIT` to an existing Git directory containing the pinned
-commit to use a local source cache. The build enables Mesa's NIR, SPIR-V and
-Freedreno compiler targets with the graphics API drivers disabled.
+Use Apple Silicon with Xcode and its Metal toolchain, Ninja, Python, Bison 3,
+Flex and Rust `nightly-2026-11-15` with `rust-src` for arm64e. The test suite
+uses `glslangValidator` and `spirv-val`. The build stages Mesa and the
+[c179 translator revision](../c179/README.md) in `out/direct-a830/`. The
+optional `DIRECT_A830_MESA_GIT` and `DIRECT_A830_TRANSLATOR_GIT` variables
+point to local Git caches containing the revisions.
 
 ```sh
 tooling/metal/direct-a830/build.sh --test
 DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --test
 
 bin=out/direct-a830/arm64e/src/piano-direct-a830
-"$bin/piano-direct-metal-compute" --mock "$bin"
+"$bin/piano-direct-metal-compute" --mock --silicon-verify --bench "$bin"
+"$bin/piano-direct-metal-compute" --mock "$bin"  # Phase 1 logical SPIR-V fixtures
+"$bin/piano-direct-metal-compute" --compile \
+    tooling/metal/direct-a830/kernels/matmul_tiled.metal matmul_tiled 8 8 1
 ```
 
-On an authorized PianoA830 system, the corresponding hardware invocation
-uses `--native` and the same fixture directory. The prototype's hardware
-qualification remains pending.
+`--compile` also accepts `.metallib`, raw `.air` and logical `.spv` files.
+Use `--emit-spirv PATH` to save the module for validation. For AIR, the direct
+compiler applies the entry name and local-size specialization from translator
+reflection in memory. The emitted SPIR-V retains its original specialization
+constants. Offline MSL compilation calls `xcrun metal` and `xcrun metallib`.
+Precompiled libraries run with the staged artifacts alone.
 
-## Submission and memory
+## Silicon qualification and A/B benchmark
 
-- The IOKit transport uses the `NativeAdrenoGpu` service and the published
-  open type. Query and GetDeviceInfo supply the actual client VA window,
-  GPU address width, cache policy, object size and chip identity. BoAlloc,
-  BoMap and the CPU-map lease back the slab allocator.
-- The allocator reuses 256-byte-aligned slices in 64 KiB slabs and retains
-  idle dedicated BOs for larger allocations. It releases CPU mappings before
-  BoFree and keeps an IOVA reserved until cleanup succeeds. CPU writes must
-  finish before dispatch. CPU reads of GPU writes must follow the fence.
-- Each ABI Submit entry is an IB1. The primary IB1 calls the engine's
-  immutable compute preamble as an IB2, then programs shader and group
-  registers, uploads the CS UBO descriptors, marks compute mode and issues
-  CP_EXEC_CS. The preamble is built once and called per job because the
-  physical ring can switch contexts between jobs.
-- The compiler lowers storage-buffer accesses to bounds-checked global
-  loads/stores. Each binding has one UBO vec4 containing the low and high IOVA
-  words, byte length and a zero reserved word. The application supplies
-  4-byte-aligned offsets and lengths.
-- Each dependent slab is referenced by a two-dword NOP IB when it lacks a
-  primary IB reference. The kernel then pins every command, executable and
-  data BO through the ABI fence, including during connection teardown.
-  The compute stream flushes UCHE and writes its own completion word. The
-  userspace FIFO recycles the slot after the kernel fence and writeback agree.
-- The mock admits four jobs. The current ordinary native client admission is
-  one job by default and two with the kernel's existing setting. The runner
-  uses a four-slot queue and waits for the oldest fence on native backpressure.
+Keep the signed arm64e executable, `libpiano_a830_direct.dylib` and four
+`.metallib` files in one directory. The runner's Mach-O search path is relative
+to the executable. The build uses a standard ad-hoc signature without a
+sandbox or hardened runtime entitlement. The PianoA830 publishing code grants
+the native plugin open type, and launch policy is supplied by the target
+system. A test system can use its existing
+`mac-amfi-launch-permissive=1` configuration.
+
+```sh
+./piano-direct-metal-compute --native --silicon-verify --bench
+./piano-metal-baseline . 4096
+```
+
+Automatic selection uses the local `NativeAdrenoGpu` service, open type
+`0x4147`, when it exists and the mock when it is absent. `--native` requires
+the service. The native verification requires all four CPU comparisons and
+unchanged client fault/suspend counters and global recovery count across the
+run. Mock output reports PM4 and fence verification. Quantitative GPU
+throughput and numerical qualification are hardware results.
+
+The direct and baseline runners use the same libraries, grids, buffers and
+sliding-window wall-clock timings. The vector-add arm reports dispatches per
+second and host-observed p50/p95/p99 latency at depths 1, 2 and 4. The MatMul
+arm counts two operations per multiply-add, and the Vector Triad arm counts
+two input floats and one output float per element. Direct reports its
+observable unretired queue peak, Busy replies and the slab cache hit rate over
+8,192 allocation/release cycles. Native queue admission can limit the peak
+below the requested depth. `--iterations N` changes the vector-add sample
+count. MatMul and Triad use 64 and 128 dispatches per timed run.
+
+Run the baseline as a separate process with the normal NativeAdrenoMetal
+plugin route enabled for that executable. It selects an Adreno Metal device
+and requires the Turnip dylib in its loaded images. The baseline peak counts
+the command buffers outstanding to its host caller. On a Mac,
+`--allow-system-metal` allows a smoke test with Apple Metal and labels its
+rows `system-metal`.
+
+## Arguments and BO lifetime
+
+- Metal buffers use up to 31 `[[buffer(N)]]` slots. AIR names the root-table
+  address in its push data. NIR lowers that load to the CS argument UBO and
+  retains 64-bit physical loads and stores with the translator's bounds
+  checks. Each root supplies the slot's actual `BoMap` GPU VA and byte
+  length. The resident search covers the dispatch's retained buffer ranges,
+  and out-of-bounds accesses use a dedicated per-slot sink.
+- Logical set-0 SPIR-V uses one UBO vec4 per referenced binding, with the low
+  and high IOVA words, byte length and zero reserved word. NIR lowers accesses
+  to bounds-checked global loads and stores.
+- The IOKit transport reads the per-connection VA aperture and BO limits.
+  The allocator reuses 256-byte-aligned slices and dedicated BOs. Bind offsets
+  and lengths are 4-byte aligned. Each submitted job retains its code, data
+  and argument BOs through its ABI fence. GPU-written data becomes available
+  to the caller after the ABI fence and the job's cache writeback.
+- The compute-only ABI accepts fixed threadgroups, storage buffers and
+  statically sized shared memory within ir3's hardware limits. Textures,
+  samplers, dynamic threadgroup allocation, scratch-backed shaders and
+  indirect commands need further driver support.
 
 ## NativeAdrenoMetal handoff
 
-`NBDirectComputeEngine` is the compute-only integration interface. Its
-factory checks `PIANO_METAL_DIRECT_COMPUTE=1` in the environment and then
-in the boot arguments when the environment key is absent. Integration points
-in the existing frontend are:
+`NBDirectComputeEngine` exposes the in-memory pipeline and encoder API.
+The installed frontend can select it with `PIANO_METAL_DIRECT_COMPUTE=1`
+before making a legacy device.
 
 | Frontend entry point | Direct action |
 | --- | --- |
-| Device initialization | Call `create_if_enabled()` before creating the legacy device for a compute-only session. |
-| `NBDeviceMethods` buffer creation | Wrap `new_buffer(length)` in the frontend's buffer object. Use `contents()` for CPU access. |
-| `NBComputePipeline` creation | Pass validated logical compute SPIR-V to `new_pipeline`. Publish the resulting workgroup size and execution width. |
-| `NBComputeEncoder` | Record the pipeline, the buffer slices and `dispatch_threadgroups` on the direct encoder. |
-| Command buffer commit and completion | Call `commit()` and use `wait()` on its fence. If a later dispatch fails, `last_fence()` covers the previously accepted work. |
-
-The host suite exercises this interface end to end. The installed plugin
-still needs to select the route and supply the shader artifact. Phase 1
-accepts validated SPIR-V with fixed-size workgroups, set-0 single storage
-buffer bindings and shared workgroup memory. The frontend owns MSL/AIR
-translation. Texture, sampler, indirect dispatch, storage atomics,
-private-memory shaders and mixed graphics/compute command buffers require
-additional support. The A830 compiler catalog reports wave64, with the Gen8
-register settings following Mesa's chip-specific thread-size rules.
+| Device initialization | Call `create_if_enabled()` for a compute-only session. |
+| Buffer creation | Wrap `new_buffer(length)` and use `contents()` for CPU access. |
+| Compute pipeline | Call `new_pipeline(air, entry, threads)` for AIR or pass validated logical SPIR-V. Publish the resulting workgroup size and execution width. |
+| Compute encoder | Set the pipeline and buffer slices, then call `dispatch_threadgroups`. |
+| Commit and completion | Use `commit()` and `wait()`. After a failed submission, `last_fence()` covers accepted work. |
