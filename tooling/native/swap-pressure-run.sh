@@ -27,6 +27,7 @@
 # Run (the lead; take /tmp/piano-tablet.lock first, copy both files to the pad):
 #   ssh PAD 'sudo bash /tmp/swap-pressure-run.sh --anonhog /tmp/piano-anonhog --out /tmp/swap-pressure-E3'
 # Options: --anonhog PATH  --cap-mib N  --step-mib N  --hold-seconds N  --grace-seconds N  --out DIR  --ssh-probe TARGET
+# Host-only: --self-test checks the swap failure filter against synthetic log lines.
 # Test hook: SWAPRUN_TEST_PATH=DIR puts stand-in commands (a fake sysctl) first in PATH.
 # Exit: 0 PASS, 1 FAIL, 2 VOID-no-swap, 3 INCONCLUSIVE, 4 refused (arguments, allocator missing, another allocator running).
 # Bash 3.2 (the stock /bin/bash): no associative arrays, no BASHPID.
@@ -55,6 +56,54 @@ usage() {
 }
 
 num_arg() { case "$2" in '' | *[!0-9]*) echo "swap-pressure-run: $1 needs a whole number, got '$2'" >&2; exit 4 ;; esac; }
+
+# The unified log query supplies candidates. Display frame swaps have no bearing on VM swap I/O.
+swap_failure_events() {
+  awk '{
+    msg = tolower($0)
+    if (msg ~ /(nativegopdisplay|pianodpu):|\((nativegopdisplay|pianodpu)\)|swaps flipped/) next
+    if (msg ~ /windowserver|compositor/ && msg ~ /frame swaps?([^[:alnum:]_]|$)/) next
+    while (sub(/(^|[^[:alnum:]_])0[[:space:]]+(failed|failures?|errors?)([^[:alnum:]_]|$)/, " ", msg)) {}
+    if (msg ~ /swap/ && msg ~ /fail|error/) print
+  }'
+}
+
+swap_failure_self_test() {
+  local expected actual
+  expected=$(cat <<'EOF'
+kernel: low swap: failed to create swapfile
+kernel: vm_swap_put: I/O error, wrote 0 bytes
+kernel: APFS: Failed to open swap file
+kernel: NativeUfs: swap write failed with error 5, 0 failed retries
+kernel: vm_swap_put: I/O error while paging PianoDpu memory
+EOF
+)
+  actual=$(swap_failure_events <<'EOF'
+kernel: NativeGopDisplay: flip mode: 0 swaps flipped, surface maps: 0 prepared read-only, 0 failed
+kernel: PianoDpu: swap submission failed
+kernel: (PianoDpu) swap submission error
+WindowServer: frame swap failed
+kernel: flip mode: 1 swaps flipped, surface maps: 2 failed
+kernel: swap activity: 0 failed, 0 errors
+kernel: APFS: opened swap file
+kernel: low swap: failed to create swapfile
+kernel: vm_swap_put: I/O error, wrote 0 bytes
+kernel: APFS: Failed to open swap file
+kernel: NativeUfs: swap write failed with error 5, 0 failed retries
+kernel: vm_swap_put: I/O error while paging PianoDpu memory
+EOF
+)
+  if [ "$actual" != "$expected" ]; then
+    printf 'FAIL swap failure filter\nExpected:\n%s\nActual:\n%s\n' "$expected" "$actual" >&2
+    return 1
+  fi
+  printf 'ok swap failure filter (7 exclusions, 5 retained errors)\n'
+}
+
+if [ "$#" -eq 1 ] && [ "$1" = --self-test ]; then
+  swap_failure_self_test
+  exit $?
+fi
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -315,14 +364,15 @@ grep '^ANONHOG' "$ANON_LOG" | grep -v '^ANONHOG step=' | while IFS= read -r L; d
 # ---------------------------------------------------------------------------------------------------------------------
 # the post-reads
 
-post_log() { # NAME PREDICATE: log show of the last N minutes (the run's length and a margin, at least 10) into NAME.log
+post_log() { # NAME PREDICATE [FILTER]: log show of the last N minutes (the run's length and a margin, at least 10)
   local rc
   bounded 120 "$OUT/$1.log" log show --last "${LOG_MIN}m" --style compact --predicate "$2"
   rc=$?
   LOG_RC=$rc
   # the two header lines of log show are not events
   # (and log show's own invocation line, which carries the predicate text it was asked for)
-  grep -v -e '^Filtering the log data' -e '^Skipping ' -e '^Timestamp ' -e 'log run noninteractively' "$OUT/$1.log" > "$OUT/$1.events" 2> /dev/null
+  grep -v -e '^Filtering the log data' -e '^Skipping ' -e '^Timestamp ' -e 'log run noninteractively' "$OUT/$1.log" 2> /dev/null \
+    | "${3:-cat}" > "$OUT/$1.events"
   rep "post log show $1: rc=$rc events=$(wc -l < "$OUT/$1.events" | tr -d ' ')"
 }
 
@@ -358,7 +408,7 @@ JETSAM_KILLS=$(wc -l < "$OUT/jetsam-kills.txt" | tr -d ' ')
 rep "post jetsam kill lines: $JETSAM_KILLS (all in jetsam-kills.txt, first 30 below, in log order)"
 head -n 30 "$OUT/jetsam-kills.txt" | cat -n | while IFS= read -r L; do rep "jetsam $L"; done
 
-post_log swapfail 'eventMessage CONTAINS[c] "swap" AND (eventMessage CONTAINS[c] "fail" OR eventMessage CONTAINS[c] "error")'
+post_log swapfail 'eventMessage CONTAINS[c] "swap" AND (eventMessage CONTAINS[c] "fail" OR eventMessage CONTAINS[c] "error")' swap_failure_events
 SWAPFAIL_EVENTS=$(wc -l < "$OUT/swapfail.events" | tr -d ' ')
 SWAPFAIL_RC=$LOG_RC
 head -n 12 "$OUT/swapfail.events" | while IFS= read -r L; do rep "swapfail-log: $L"; done
