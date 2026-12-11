@@ -18,6 +18,7 @@ MERGE_101 = 'eeaf02f3946230b244ebed021d99953abd336f86'
 MERGE_103 = '6c220853a9876dd2368625b7fb5406f579c507dc'
 MERGE_114 = '361f1e291e917c65af2d6996384434b4dd7816b0'
 MERGE_127 = '97834acb69374a231ea097ad97896ee6dff37e00'
+MERGE_132 = '0be5a6ff0f9da1cda4847457d21780e01cf82d33'
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -38,6 +39,15 @@ UNIFIED_EXECUTABLES = {
         'hybrid': '036140a18aa386e453878e0fa4d640d7fd18432666166cc0d1efc7d02ffdf3cd',
         'pure-direct': '1ed227c8c7937a7c7df71b59f70efabf36f94fc696df74e03429c3dc550124bc',
     },
+    22: {
+        'hybrid': '5d076124dd86c4b02f338a41e1c0770fdea84f00bdae6183bdc7b8635f2d9274',
+        'pure-direct': '7dbd74afc339f764dcf465e84f7ac96eec87f6ede5643d548f4a86ea15e88e0c',
+    },
+}
+# The signed Direct dylib that both bundles of a step carry, by release step. Step 3.6.22's producer stages it
+# beside the bundles as well.
+DIRECT_DYLIBS = {
+    22: '9a96b48bf4ae02bb4043d207719d7ffa6c7afedcde5595509707e9ff825ff76b',
 }
 BENCH_DEST = '/usr/local/libexec/piano-direct-metal'
 PURE_DEST = '/private/var/piano/direct-pure/NativeAdrenoMetal.bundle'
@@ -100,12 +110,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21), default=16)
+    parser.add_argument('--step', type=int, choices=(16, 18, 19, 20, 21, 22), default=16)
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
+    parser.add_argument('--step21', type=Path, help='verified Step 3.6.21 predecessor kit for Step 3.6.22')
     args = parser.parse_args()
-    for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20)):
+    for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20), (22, args.step21)):
         if (args.step == step) != (predecessor is not None):
             parser.error(f'--step{step - 1} is required only for Step 3.6.{step}')
     release = f's36p{args.step}'
@@ -127,6 +138,10 @@ def main():
         for variant, wanted in UNIFIED_EXECUTABLES[args.step].items():
             path = args.bundle_stage / variant / BUNDLE / 'Contents/MacOS/NativeAdrenoMetal'
             assert digest(path) == wanted, path
+    if args.step in DIRECT_DYLIBS:
+        for variant in UNIFIED_EXECUTABLES[args.step]:
+            path = args.bundle_stage / variant / BUNDLE / 'Contents/MacOS/libpiano_a830_direct.dylib'
+            assert digest(path) == DIRECT_DYLIBS[args.step], path
     bundle = out / 'metal' / BUNDLE
     shutil.copytree(source, bundle, dirs_exist_ok=True)
     verify(bundle, '--deep')
@@ -224,7 +239,7 @@ def main():
     prior_cache = (prior / 'kernel.macho.trustcache').read_bytes()
     assert prior_cache == (args.predecessor / 'K-s36p15.macho.trustcache').read_bytes()
     trust_base = 'Step 3.6.15'
-    trust_predecessor = args.step18 or args.step19 or args.step20
+    trust_predecessor = args.step18 or args.step19 or args.step20 or args.step21
     if trust_predecessor:
         trust_step = args.step - 1
         trust_base = f'Step 3.6.{trust_step}'
@@ -256,7 +271,7 @@ def main():
                          if data[:4] in stage.FAT_MAGICS else {})})
     patches = sorted((REPO / 'tooling/metal/turnip-a830/mesa').glob('*.patch'))
     provenance = {'merge': {16: MERGE_91, 18: MERGE_101, 19: MERGE_103, 20: MERGE_114,
-                            21: MERGE_127}[args.step],
+                            21: MERGE_127, 22: MERGE_132}[args.step],
                   'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
     if args.step >= 19:
@@ -266,9 +281,17 @@ def main():
             metal / 'nam-ssbo-range/source/bridge-inputs/patches/air-generic-private-pointers-installed.patch',
         )
         provenance.update(pure_direct=pure_provenance,
-                          link_bridge_sha256=digest(args.bundle_stage / 'bridge-direct.a'),
                           air_patches={path.name: digest(path) for path in air_patches})
-    if args.step in (16, 19, 20, 21):
+        if args.step >= 22:
+            # The Step 3.6.22 producer staged the two signed bundles and the Direct dylib they both carry, and no
+            # bridge archive: the provenance names that dylib where the earlier steps named the archive.
+            staged_direct = args.bundle_stage / 'libpiano_a830_direct.dylib'
+            assert not (args.bundle_stage / 'bridge-direct.a').exists()
+            assert digest(staged_direct) == macho['libpiano_a830_direct.dylib']['sha256']
+            provenance.update(link_bridge_sha256=None, staged_direct_dylib_sha256=digest(staged_direct))
+        else:
+            provenance['link_bridge_sha256'] = digest(args.bundle_stage / 'bridge-direct.a')
+    if args.step in (16, 19, 20, 21, 22):
         dump(out / 'metal-provenance.json', provenance)
     dump(live / 'live.json', {**old_record, 'files': files, 'archive_sha256': stage.sha(archive),
                              'metal': provenance, 'direct_a830': standalone, 'vtenc_probe': vtenc,

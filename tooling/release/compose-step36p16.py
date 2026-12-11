@@ -31,6 +31,7 @@ PREDECESSOR_STAGE_SUMS = {
     '18': 'b9c4b09f4833fe8b43d58cfaa73b3d38f303dc3c63e6891b29e33cd85b1cec74',
     '19': '226ff3cd101bd33e4a38305630fe7575c95eaa61677870371b727c321c66d40d',
     '20': '156f39e4acbc398919eef3ec9f6384280ea927089079361a2b6c7a0f87331a65',
+    '21': '580201c82e6d084964b6410d9d74bf8edc1eeea22cc1ae579dce475d0f316b7f',
 }
 
 
@@ -140,15 +141,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'out', 'ledger_root', 'avbtool', 'android_boot'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21), default=16)
-    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17, 3.6.20 or 3.6.21 KC inputs')
+    parser.add_argument('--step', type=int, choices=(16, 17, 18, 19, 20, 21, 22), default=16)
+    parser.add_argument('--audited-kc-dir', type=Path, help='audited Step 3.6.17, 3.6.20, 3.6.21 or 3.6.22 KC inputs')
     parser.add_argument('--step18', type=Path, help='verified Step 3.6.18 predecessor kit for Step 3.6.19')
     parser.add_argument('--step19', type=Path, help='verified Step 3.6.19 predecessor kit for Step 3.6.20')
     parser.add_argument('--step20', type=Path, help='verified Step 3.6.20 predecessor kit for Step 3.6.21')
+    parser.add_argument('--step21', type=Path, help='verified Step 3.6.21 predecessor kit for Step 3.6.22')
     args = parser.parse_args()
     if (args.step >= 18) != (args.audited_kc_dir is not None):
-        parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.21')
-    for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20)):
+        parser.error('--audited-kc-dir is required only for Steps 3.6.18 through 3.6.22')
+    for step, predecessor in ((19, args.step18), (20, args.step19), (21, args.step20), (22, args.step21)):
         if (args.step == step) != (predecessor is not None):
             parser.error(f'--step{step - 1} is required only for Step 3.6.{step}')
     assert digest(args.avbtool) == 'e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b'
@@ -166,7 +168,7 @@ def main():
     assert digest(live / 'userland-update.tar') == status['archive_sha256']
     assert digest(prior_live / 'userland-update.tar') == pins['archive_sha256']
     assert digest(prior_live / 'staging/SHA256SUMS') == pins['stage_sums_sha256']
-    alternate = args.step18 or args.step19 or args.step20
+    alternate = args.step18 or args.step19 or args.step20 or args.step21
     if alternate:
         alternate = alternate.resolve()
         alternate_step = str(args.step - 1)
@@ -186,7 +188,7 @@ def main():
     replace = runpy.run_path(str(REPO / 'tooling/w49-ultimate-r5u9d/esp_payloads.py'))['replace_esp_payloads']
     del sys.modules['release']
     if args.audited_kc_dir:
-        copy_audited_kernels(args.audited_kc_dir, out, release, {20: 20, 21: 21}.get(args.step, 17))
+        copy_audited_kernels(args.audited_kc_dir, out, release, {20: 20, 21: 21, 22: 22}.get(args.step, 17))
     new_kernels = rebuilt_kernel_pins(out, release) if args.step >= 17 else {}
     old_tag = pins['tag']
     tag = f"k{new_kernels['kc_sha256'][:8]}" if new_kernels else old_tag
