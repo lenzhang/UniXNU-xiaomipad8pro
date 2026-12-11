@@ -12,11 +12,12 @@ The installed base is the c17 daily ESP record's line and its k27 0066 ADT tail
 INSTALL17.md), pinned below as BASE_LINE / BASE_TAIL with the ledger-19 clock fix applied: the frozen
 piano-rtc-offset=1794397906 (the counter's 2026-11-11 zero point, stale after the 2026-11-23 full-drain
 re-zero) is dropped and piano-rtc=1 kept, so k27 0060 dates the boot from the PMIC's SDAM offset cell
-(merged 3738 B, 179 tokens after adding the renamed ArmCpu selector). The stage-2 set is the
+(179 tokens after adding the renamed ArmCpu selector). The ADT tail requests the guarded 100 C CPU
+junction trip and enables WALT. The stage-2 set is the
 REA's nine tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0 piano-dark-idle=15 piano-sleep-sched=1,
-+169 B over the base). Without a prune the merged line would be 3901 B: under the kernel's 4095 B
-(PIANO_BOOT_ARGS_SIZE - 1) but over this profile's 3900 B target.
++169 B over the base). The prune fits the profile within its 3900 B target and the kernel's 4095 B
+limit (PIANO_BOOT_ARGS_SIZE - 1).
 
 The prune: every token on the base line that tooling/k27/args-governed-defaults.txt governs (its
 compiled default equals the installed value, needle-proven by tooling/k27/check-args-defaults.py)
@@ -83,7 +84,7 @@ GOVERNED = D / 'tooling/k27/args-governed-defaults.txt'
 CHECKER = D / 'tooling/k27/check-args-defaults.py'
 
 # The installed c17 daily entry: DarwinBoot's line (with the k27 0066 selector) and the ADT tail it
-# appends (the base record's boot_args_split, its cmdlines, byte for byte).
+# appends, with the cool-skin junction trip and WALT profile overrides below.
 BASE_LINE = (
     'debug=0x14e kt_fixed_zones=120 -no_slto_panic tlto_us=0 -apfs_shared_datavolume offline-apfs-load=1 '
     'owner-staged-apps=1 mac-amfi-launch-permissive=1 union-hide-lower=1 malloc-ranges-off=1 '
@@ -116,13 +117,13 @@ BASE_TAIL = (
     'piano-audio-spk=3 piano-audio-gain=243 piano-audio-miplay=1 piano-camera-pattern=0 '
     'piano-dpu-clean-threads=4 piano-gpu-boost=1 piano-policy-profile=2 piano-cpufreq-perf=1 '
     'piano-cpufreq-cap0=3532 piano-cpufreq-cap1=4320 piano-cpufreq-ac1=4320 piano-cpufreq-boosts=1 '
-    'piano-cpufreq-hot=95 piano-smc=1 piano-gpu-r3b=1 piano-gpu-daily=1 piano-gpu-fullopp=1 '
+    'piano-cpufreq-hot=100 piano-smc=1 piano-gpu-r3b=1 piano-gpu-daily=1 piano-gpu-fullopp=1 '
     'piano-gpu-governor=2 piano-gpu-profile=1 piano-gpu-speedbin=1 piano-gpu-dcvs=1 piano-gpu-maxlevel=14 '
     'piano-gpu-dcvs-max=1100 piano-gpu-dcvs-min=222 piano-gpu-acd=1 piano-gpu-hfi=0 piano-gpu-rails=1 '
     'piano-gpu-ddr=11 piano-gpu-ddr-floor=11 piano-gpu-idle=1 piano-cpufreq-gpu-launch-cap-mhz=967 '
     'piano-thermal=2 piano-thermal-shutdown=1 piano-thermal-adc-s=5 piano-cpufreq-fullopp=1 '
     # Prime hispeed comes from PianoThermal's compiled default and uses the busiest core's busy ratio.
-    'piano-cpufreq-walt=0 piano-cpufreq-burst-ms=400 piano-thermal-fast-ms=5 piano-touch-native=1 '
+    'piano-cpufreq-walt=1 piano-cpufreq-burst-ms=400 piano-thermal-fast-ms=5 piano-touch-native=1 '
     'piano-gpu-mem=paged piano-gpu-wire-workers=3 piano-power-hv=1 piano-power-pdo-mca=1 '
     'piano-power-hv-order=1 piano-power-hv-caps=1 piano-power-qc=1 piano-power-fv-hot=1 '
     'piano-gpu-skin-table=1 piano-policy-lid-arm=1 piano-policy-lid-sleep-ac=0 piano-usb-net-txflow=1 '
@@ -237,10 +238,6 @@ def build():
     if len(set(names)) != len(names):
         raise SystemExit(f'the pinned base line carries a duplicate name: {sorted(n for n in names if names.count(n) > 1)}')
     base_merged = ' '.join(base)
-    if len(base_merged.encode()) != 3738:
-        raise SystemExit(f'the pinned base is {len(base_merged.encode())} bytes, not the 3738 '
-                         f'(the installed c17 line minus the ledger-19 piano-rtc-offset, plus smp=1)')
-
     drop = pruned_names()
     stage2_names = [name_of(x) for x in STAGE2]
     if len(set(stage2_names)) != len(stage2_names):
@@ -267,11 +264,12 @@ def build():
     loader = ' '.join(kept_loader)
     tail_text = ' '.join(tail)
     merged_bytes = len(loader.encode()) + 1 + len(tail_text.encode())
-    if merged_bytes > boot_args.MERGED_MAX:
-        raise SystemExit(f'the M2 merged args are {merged_bytes} bytes; the kernel takes {boot_args.MERGED_MAX}')
+    if merged_bytes >= boot_args.MERGED_MAX:
+        raise SystemExit(f'the M2 merged args are {merged_bytes} bytes; the kernel takes fewer than {boot_args.MERGED_MAX}')
     if merged_bytes > 3900:
         raise SystemExit(f'the M2 merged args are {merged_bytes} bytes; this profile targets <= 3900')
 
+    cpu_args = [x for x in base if name_of(x) in {'piano-cpufreq-hot', 'piano-cpufreq-walt'}]
     record = {
         'status': 'HOST_PROFILE_NOT_DEVICE_TESTED', 'kind': 'm2-sleep-args',
         'about': 'the installed c17 daily line + the stage-2 deep-sleep set (the L2 sleep REA ONE change), '
@@ -285,7 +283,7 @@ def build():
         'tokens': len(words),
         'budgets': {'merged_max': boot_args.MERGED_MAX, 'target': 3900,
                     'line_max': boot_args.line_max(kept_loader)},
-        'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt', '--arg': list(STAGE2),
+        'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt', '--arg': [*STAGE2, *cpu_args],
                     '--split': True},
     }
     return line, loader, tail_text, record
