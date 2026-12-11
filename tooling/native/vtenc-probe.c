@@ -9,7 +9,7 @@
 //
 //   vtenc-probe --list
 //   vtenc-probe [--codec avc|hevc] [--size WxH] [--fps N] [--frames N]
-//               [--format 420v|BGRA] [--require-hw] [--no-hw] [--encoder ID]
+//               [--format 420v|420f|BGRA|p010] [--require-hw] [--no-hw] [--encoder ID]
 //               [--props none|app] [--force-idr N] [--supported] [--out FILE]
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -244,7 +244,14 @@ static int encode(int argc, char **argv)
     else if (!strcmp(a, "--size")) { sscanf(v, "%dx%d", &w, &h); ++i; }
     else if (!strcmp(a, "--fps")) { fps = atoi(v); ++i; }
     else if (!strcmp(a, "--frames")) { frames = atoi(v); ++i; }
-    else if (!strcmp(a, "--format")) { fmt = !strcmp(v, "BGRA") ? kCVPixelFormatType_32BGRA : !strcmp(v, "p010") ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange; ++i; }
+    else if (!strcmp(a, "--format")) {
+      if (!strcmp(v, "420v")) fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+      else if (!strcmp(v, "420f")) fmt = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+      else if (!strcmp(v, "BGRA")) fmt = kCVPixelFormatType_32BGRA;
+      else if (!strcmp(v, "p010")) fmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+      else { fprintf(stderr, "unknown format %s\n", v); return 2; }
+      ++i;
+    }
     else if (!strcmp(a, "--encoder")) { encoderId = v; ++i; }
     else if (!strcmp(a, "--props")) { props = v; ++i; }
     else if (!strcmp(a, "--force-idr")) { forceIdr = atoi(v); ++i; }
