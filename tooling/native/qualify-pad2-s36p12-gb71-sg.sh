@@ -268,7 +268,7 @@ process_start() {
 quiesce() {
     local volume value pid start state command
     local indexing=()
-    local process='(^|/)(WallpaperAerialsExt(ension)?|VTDecoderXPCService|Siri AI|Siri|SiriAIAgent|siriactionsd|assistantd|assistant_service|Weather|WeatherWidget|weatherd|replayd)([[:space:]]|$)'
+    local process='/Visual Studio Code[^/]*[.]app/Contents/|/Notes[.]app/Contents/|(^|/)(Code Helper[^/]*|ShipIt|copilot-runtime|WallpaperAerialsExt(ension)?|VTDecoderXPCService|Siri AI|Siri|SiriAIAgent|siriactionsd|assistantd|assistant_service|Weather|WeatherWidget|weatherd|replayd)([[:space:]]|$)'
     for volume in / /System/Volumes/Data; do
         value=$("$MDUTIL" -s "$volume") || return
         printf '%s\n' "$value" >> "$evidence/spotlight-before.txt"
@@ -288,6 +288,7 @@ quiesce() {
         [[ ${state#"${state%%[![:space:]]*}"} != T* ]] || continue
         # Journal before SIGSTOP so EXIT cleanup covers interruption at any point.
         printf '%s %s\n' "$pid" "$start" >> "$spool/processes.saved" || return
+        printf 'Pausing PID %s (%s) %s\n' "$pid" "$start" "$command"
         if [[ $(process_start "$pid") == "$start" ]] && "$BENCH_KILL" -STOP "$pid" 2>/dev/null; then
             printf 'Paused PID %s (%s) %s\n' "$pid" "$start" "$command"
         else
@@ -461,7 +462,9 @@ bench_cleanup() {
     stop_child "${cli_pid:+-$cli_pid}"
     stop_child "${sampler:-}"
     stop_child "${awake:-}"
-    if ! restore_settings >> "$evidence/restore-settings.log" 2>&1; then rc=1; fi
+    if ! restore_settings >> "$evidence/restore-settings.log" 2>&1; then
+        restore_settings >&2 || rc=1
+    fi
     driver_evidence after
     kernel_evidence after
     if ! grep -q 'midr=.*isar0=.*isar1=.*isar2=' "$evidence/piano-arm-isa.txt" ||

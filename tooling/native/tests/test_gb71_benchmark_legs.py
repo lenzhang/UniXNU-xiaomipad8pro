@@ -127,6 +127,9 @@ class BenchmarkLegs(unittest.TestCase):
             self.assertEqual((root / 'signals').read_text().splitlines(),
                              [f'-STOP {pid}' for pid in stopped] + [f'-CONT {pid}' for pid in resumed])
             restore = (root / 'restore-settings.log').read_text()
+            conditions = root / 'bench-conditions.txt'
+            for pid in stopped:
+                self.assertIn(f'Pausing PID {pid}', conditions.read_text())
             for pid in resumed:
                 self.assertIn(f'Resumed PID {pid}', restore)
             self.assertFalse(list(root.glob('*.saved')))
