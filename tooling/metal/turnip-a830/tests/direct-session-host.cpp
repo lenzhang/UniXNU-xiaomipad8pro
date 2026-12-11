@@ -11,25 +11,32 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "gb71_fixture.hpp"
+#include "spirv_file.hpp"
 #endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <mutex>
+#include <thread>
 #include <unistd.h>
 
 using namespace piano::a830;
 
 constexpr io_service_t service_port = 0x1000;
 constexpr io_connect_t connection_port = 0x2000;
+enum class HostFault { none, wait_timeout, wait_error, submit_reply };
 struct FakeKernel {
     std::atomic<unsigned> opens{0}, closes{0};
+    std::atomic<unsigned> open_attempts{0}, direct_loads{0}, waits{0};
+    std::atomic<HostFault> fault{HostFault::none};
     std::atomic<unsigned> legacy_submits{0}, native_submits{0}, native_dispatches{0};
     std::atomic<uint64_t> last_legacy{0}, last_native{0};
+    uint64_t va_start = 0, va_size = 0;
     std::vector<NativeAdrenoAbiBoMap> maps;
 };
 
@@ -46,7 +53,9 @@ std::shared_ptr<detail::Transport> transport;
 io_service_t get_matching_service(mach_port_t main_port, CFDictionaryRef matching)
 {
     const auto provider = matching ? CFDictionaryGetValue(matching, CFSTR(kIOProviderClassKey)) : nullptr;
-    if (provider && CFEqual(provider, CFSTR("PianoHostFakeAdreno"))) {
+    const auto name = matching ? CFDictionaryGetValue(matching, CFSTR(kIONameMatchKey)) : nullptr;
+    if ((provider && CFEqual(provider, CFSTR("PianoHostFakeAdreno"))) ||
+        (name && CFEqual(name, CFSTR("NativeAdrenoGpu")))) {
         CFRelease(matching);
         return service_port;
     }
@@ -57,6 +66,8 @@ kern_return_t open_service(io_service_t service, task_port_t owner, uint32_t typ
 {
     if (service != service_port)
         return type == 0x4147 ? kIOReturnBadArgument : IOServiceOpen(service, owner, type, out);
+    ++test.open_attempts;
+    std::lock_guard guard(kernel_lock);
     if (type != 0x4147 || !out || test.opens != test.closes)
         return kIOReturnBadArgument;
     ++test.opens;
@@ -68,6 +79,7 @@ kern_return_t close_service(io_connect_t connection)
 {
     if (connection != connection_port)
         return IOServiceClose(connection);
+    std::lock_guard guard(kernel_lock);
     if (test.closes == test.opens)
         return kIOReturnBadArgument;
     ++test.closes;
@@ -100,6 +112,13 @@ kern_return_t call(io_connect_t connection, uint32_t selector, const void *input
     std::lock_guard guard(kernel_lock);
     const auto method = header[1];
     const void *payload = static_cast<const char *>(input) + sizeof(header);
+    if (method == NativeAdrenoMethodWaitFence) {
+        ++test.waits;
+        if (test.fault == HostFault::wait_timeout)
+            return kIOReturnTimeout;
+        if (test.fault == HostFault::wait_error)
+            return kIOReturnIOError;
+    }
     if (bundle_mode && method == NativeAdrenoMethodSubmit) {
         NativeAdrenoAbiSubmit request{};
         if (length != sizeof(header) + sizeof(request) || !output || !out_length ||
@@ -138,10 +157,15 @@ kern_return_t call(io_connect_t connection, uint32_t selector, const void *input
         return kIOReturnSuccess;
     }
     const auto status = transport->call(method, payload, length - sizeof(header), output, out_length);
+    if (status == kIOReturnSuccess && method == NativeAdrenoMethodSubmit &&
+        test.fault == HostFault::submit_reply)
+        *out_length = 0;
     if (status == kIOReturnSuccess && method == NativeAdrenoMethodGetDeviceInfo) {
         auto *info = static_cast<NativeAdrenoAbiDeviceInfo *>(output);
         info->gmem_bytes = 2 << 20;
         info->gmem_base = 0x100000;
+        test.va_start = info->va_start;
+        test.va_size = info->va_size;
         uint64_t bytes = 0;
         if (!native_adreno_direct_partition(info->va_start, info->va_size, getpagesize(), &direct_base, &bytes))
             return kIOReturnBadArgument;
@@ -173,6 +197,14 @@ kern_return_t unmap_cpu(io_connect_t connection, uint32_t token, task_port_t own
            IOConnectUnmapMemory64(connection, token, owner, address);
 }
 
+void *load_image(const char *path, int flags)
+{
+    if (path && (flags & RTLD_FIRST) && (flags & RTLD_NOW) &&
+        std::string_view(path).ends_with("/libvulkan_freedreno.dylib"))
+        ++test.direct_loads;
+    return dlopen(path, flags);
+}
+
 } // namespace
 
 extern "C" FakeKernel *piano_host_fake_kernel(bool bundle)
@@ -199,6 +231,7 @@ HOST_INTERPOSE(release_service, IOObjectRelease)
 HOST_INTERPOSE(call, IOConnectCallStructMethod)
 HOST_INTERPOSE(map_cpu, IOConnectMapMemory64)
 HOST_INTERPOSE(unmap_cpu, IOConnectUnmapMemory64)
+HOST_INTERPOSE(load_image, dlopen)
 #else
 namespace {
 void require(bool condition, const char *reason)
@@ -214,11 +247,152 @@ template<class Fn> Fn symbol(void *image, const char *name)
     return function;
 }
 
-template<class Fn> Fn proc(PFN_vkGetInstanceProcAddr get, VkInstance instance, const char *name)
+template<class Fn> Fn vk_proc(PFN_vkGetInstanceProcAddr get, VkInstance instance, const char *name)
 {
     const auto function = reinterpret_cast<Fn>(get(instance, name));
     require(function != nullptr, name);
     return function;
+}
+
+template<class Create> void require_slot_refusal(Create create)
+{
+    try {
+        create();
+    } catch (const std::logic_error&) {
+        return;
+    }
+    throw std::runtime_error("a second direct engine claimed the connection slot");
+}
+
+void verify_connection_slot(FakeKernel& test)
+{
+    const auto raw_owned = [] { return std::make_unique<Engine>(Backend::iokit); };
+    const auto metal_owned = [] { return NBDirectComputeEngine::create_if_enabled(); };
+    {
+        auto engine = raw_owned();
+        require_slot_refusal(metal_owned);
+        require_slot_refusal([] { return Engine(connection_port, {0, 0}); });
+        require(test.open_attempts == 1, "second owned engine called IOServiceOpen");
+    }
+    {
+        auto engine = metal_owned();
+        require(bool(engine), "Metal owned engine failed to claim a released slot");
+        require_slot_refusal(raw_owned);
+    }
+    require(test.opens == 2 && test.closes == 2, "owned connection slot was not released after close");
+
+    // Exercise contention through the two public owned entry points, holding
+    // the winner's connection through both construction attempts.
+    std::barrier attempts(2);
+    std::atomic<unsigned> winners{0}, refusals{0}, errors{0};
+    const auto contend = [&](auto create) {
+        decltype(create()) engine;
+        attempts.arrive_and_wait();
+        try {
+            engine = create();
+            if (engine)
+                ++winners;
+        } catch (const std::logic_error&) {
+            ++refusals;
+        } catch (const std::exception&) {
+            ++errors;
+        }
+        attempts.arrive_and_wait();
+    };
+    std::thread first(contend, raw_owned);
+    std::thread second(contend, metal_owned);
+    first.join();
+    second.join();
+    require(winners == 1 && refusals == 1 && errors == 0 && test.open_attempts == 3 && test.closes == 3,
+            "concurrent owned constructors issued more than one IOServiceOpen");
+
+    io_connect_t connection = IO_OBJECT_NULL;
+    require(IOServiceOpen(service_port, mach_task_self(), 0x4147, &connection) == kIOReturnSuccess,
+            "fixture could not open a connection for the borrower");
+    IovaWindow aperture{};
+    require(native_adreno_direct_partition(test.va_start, test.va_size, getpagesize(),
+                                           &aperture.base, &aperture.bytes), "fixture VA partition");
+    const auto raw_borrowed = [&] { return std::make_unique<Engine>(connection, aperture); };
+    const auto metal_borrowed = [&] { return NBDirectComputeEngine::create_if_enabled(connection, aperture); };
+    winners = refusals = errors = 0;
+    std::thread third(contend, raw_borrowed);
+    std::thread fourth(contend, metal_borrowed);
+    third.join();
+    fourth.join();
+    require(winners == 1 && refusals == 1 && errors == 0 && test.open_attempts == 4,
+            "concurrent borrowed constructors did not share the connection slot");
+    {
+        auto engine = metal_borrowed();
+        require(bool(engine), "Metal borrowed engine failed to claim a released slot");
+        require_slot_refusal(raw_owned);
+        require_slot_refusal(metal_owned);
+        require_slot_refusal(raw_borrowed);
+        require(test.open_attempts == 4 && test.closes == 3, "borrower opened or closed the owner's session");
+    }
+    require(IOServiceClose(connection) == kIOReturnSuccess, "fixture could not close the borrowed connection");
+    std::cout << "Direct connection slot: sequential and concurrent owned/borrowed entry points passed\n";
+}
+
+void verify_owner_lifetime(FakeKernel& test, const NativeAdrenoDirectSession& session,
+                           uint64_t legacy_address, const char *spirv, HostFault fault)
+{
+    const IovaWindow aperture{session.direct_base, session.direct_bytes};
+    auto engine = std::make_unique<Engine>(session.connection, aperture);
+    const auto commands = read_spirv(spirv);
+    std::weak_ptr<int> first_owner, second_owner;
+    Fence fence;
+    test.fault = fault;
+    {
+        auto input_owner = std::make_shared<int>(1);
+        auto output_owner = std::make_shared<int>(2);
+        first_owner = input_owner;
+        second_owner = output_owner;
+        const std::array buffers{
+            Binding{0, engine->borrow_buffer(legacy_address, 4096, input_owner), 0, 4096},
+            Binding{1, engine->allocate(4096), 0, 4096},
+            Binding{2, engine->borrow_buffer(legacy_address + 4096, 4096, output_owner), 0, 4096},
+        };
+        const auto program = engine->compile(commands);
+        bool submit_failed = false;
+        try {
+            fence = engine->dispatch(program, buffers, {1, 1, 1});
+        } catch (const std::runtime_error&) {
+            submit_failed = true;
+        }
+        require(submit_failed == (fault == HostFault::submit_reply), "unexpected submit result");
+    }
+    require(first_owner.use_count() > 0 && second_owner.use_count() > 0,
+            "pending work dropped the borrowed Metal owners");
+    const unsigned before_wait = test.waits;
+    if (fault == HostFault::wait_timeout)
+        require(!engine->wait(fence, std::chrono::nanoseconds(1)), "fixture fence failed to time out");
+    if (fault == HostFault::wait_error) {
+        bool wait_failed = false;
+        try {
+            engine->wait(fence);
+        } catch (const std::runtime_error&) {
+            wait_failed = true;
+        }
+        require(wait_failed, "fixture did not propagate the wait transport error");
+    }
+    engine.reset();
+    if (fault == HostFault::none) {
+        require(test.waits > before_wait && first_owner.expired() && second_owner.expired() &&
+                piano_direct_connection() == IO_OBJECT_NULL, "retired work did not release the owners and slot");
+        const Engine reclaimed(session.connection, aperture);
+        std::cout << "Borrowed teardown: retired owners released and VA lease reclaimed\n";
+        return;
+    }
+    require(first_owner.use_count() > 0 && second_owner.use_count() > 0 &&
+            piano_direct_connection() == session.connection, "abandoned owners or borrowed connection were released");
+    if (fault == HostFault::wait_timeout)
+        require(test.waits >= before_wait + 2, "teardown did not encounter the outstanding timeout");
+    require_slot_refusal([&] { return Engine(session.connection, aperture); });
+    require_slot_refusal([&] { return Engine(Backend::iokit); });
+    test.fault = HostFault::none;
+    const char *reason = fault == HostFault::wait_timeout ? "timeout" :
+                         fault == HostFault::wait_error ? "wait transport error" : "short submit reply";
+    std::cout << "Borrowed teardown: " << reason << " kept both owners and poisoned the VA lease\n";
 }
 void verify_cycles_constants(FakeKernel& test, id<MTLDevice> device, id<MTLLibrary> library, bool direct)
 {
@@ -294,7 +468,7 @@ void verify_cycles_constants(FakeKernel& test, id<MTLDevice> device, id<MTLLibra
 }
 
 void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, const char *cache,
-                   const char *fixture, bool cycles)
+                   const char *fixture, bool cycles, bool disabled)
 {
     @autoreleasepool {
         void *image = dlopen(bundle, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
@@ -307,11 +481,16 @@ void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, c
         set_service(service_port);
         id<MTLDevice> device = open(icd_path, cache, 0, nullptr);
         require(device != nil, "open the installed c179 bundle over the fake kernel");
-        const char *compute_mode = getenv("PIANO_METAL_DIRECT_COMPUTE");
-        const bool direct = compute_mode && !strcmp(compute_mode, "1");
         NativeAdrenoDirectSession native{};
+        if (disabled) {
+            require(!session(&native) && test.direct_loads == 0 && test.opens == test.closes + 1,
+                    "disabled bundle used DirectOpen or left Turnip without a connection");
+            std::cout << "Disabled bundle: zero DirectOpen ICD loads and zero Direct sessions\n";
+            return;
+        }
+        const bool direct = NBDirectComputeEngine::compute_requested();
         if (direct) {
-            require(session(&native) && native.connection == connection_port &&
+            require(test.direct_loads == 1 && session(&native) && native.connection == connection_port &&
                     test.opens == 1 && test.closes == 0, "c179 bundle did not borrow Turnip's original connection");
         } else {
             require(!session(&native) && test.opens == test.closes + 1, "Turnip-only bundle needs a live connection");
@@ -465,11 +644,21 @@ int main(int argc, char **argv)
 {
     try {
         const bool cycles = argc == 6 && !strcmp(argv[5], "--cycles-constants");
-        require(argc == 2 || argc == 5 || cycles,
-                "usage: direct-session-host TURNIP-ICD [BUNDLE-EXECUTABLE CACHE FIXTURE [--cycles-constants]]");
+        const bool disabled_bundle = argc == 6 && !strcmp(argv[5], "--direct-disabled");
+        const std::string_view option = argc == 3 || argc == 4 ? argv[2] : "";
+        const bool disabled_icd = argc == 3 && option == "--direct-disabled";
+        const bool slots = argc == 3 && option == "--connection-slot";
+        const bool owners = argc == 4 && (option == "--retired" || option == "--timeout" ||
+                                         option == "--wait-error" || option == "--submit-reply");
+        require(argc == 2 || argc == 5 || cycles || disabled_bundle || disabled_icd || slots || owners,
+                "expected ICD, bundle fixture, connection-slot test, or owner lifetime fixture");
         auto *test = symbol<FakeKernel *(*)(bool)>(RTLD_DEFAULT, "piano_host_fake_kernel")(argc >= 5);
+        if (slots) {
+            verify_connection_slot(*test);
+            return 0;
+        }
         if (argc >= 5) {
-            verify_bundle(*test, argv[1], argv[2], argv[3], argv[4], cycles);
+            verify_bundle(*test, argv[1], argv[2], argv[3], argv[4], cycles, disabled_bundle);
             return 0;
         }
         const auto& opens = test->opens;
@@ -483,20 +672,21 @@ int main(int argc, char **argv)
         const auto session = symbol<decltype(&piano_gpu_direct_session)>(icd, "piano_gpu_direct_session");
         const auto connection = symbol<decltype(&piano_gpu_connection)>(icd, "piano_gpu_connection");
         const auto reserve = symbol<decltype(&darwin_direct_window_reserve)>(icd, "darwin_direct_window_reserve");
-        require(prepare(service_port), "prepare direct session");
+        require(prepare(service_port) != disabled_icd, "Turnip Direct prepare disagreed with the environment");
         const auto get = symbol<PFN_vkGetInstanceProcAddr>(icd, "vkGetInstanceProcAddr");
         const VkApplicationInfo application{.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                                             .apiVersion = VK_API_VERSION_1_2};
         const VkInstanceCreateInfo instance_info{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
                                                  .pApplicationInfo = &application};
         VkInstance instance = VK_NULL_HANDLE;
-        require(proc<PFN_vkCreateInstance>(get, nullptr, "vkCreateInstance")(&instance_info, nullptr, &instance)
+        require(vk_proc<PFN_vkCreateInstance>(get, nullptr, "vkCreateInstance")(&instance_info, nullptr, &instance)
                 == VK_SUCCESS, "create ICD instance");
-        auto enumerate = proc<PFN_vkEnumeratePhysicalDevices>(get, instance, "vkEnumeratePhysicalDevices");
+        auto enumerate = vk_proc<PFN_vkEnumeratePhysicalDevices>(get, instance, "vkEnumeratePhysicalDevices");
         uint32_t count = 1;
         VkPhysicalDevice physical;
         require(enumerate(instance, &count, &physical) == VK_SUCCESS && count == 1, "enumerate A830");
-        require(opens == 1 && closes == 0 && !connection(), "probe reopened or published before device creation");
+        require(opens == 1 && closes == unsigned(disabled_icd) && !connection(),
+                "enumeration used the wrong connection lifecycle");
 
         const float priority = 1.0f;
         const VkDeviceQueueCreateInfo queue_info{.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -504,10 +694,43 @@ int main(int argc, char **argv)
         const VkDeviceCreateInfo device_info{.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
                                             .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info};
         VkDevice device = VK_NULL_HANDLE;
-        require(proc<PFN_vkCreateDevice>(get, instance, "vkCreateDevice")(physical, &device_info, nullptr, &device)
+        require(vk_proc<PFN_vkCreateDevice>(get, instance, "vkCreateDevice")(physical, &device_info, nullptr, &device)
                 == VK_SUCCESS, "create Turnip device");
 
+        const auto allocate = vk_proc<PFN_vkAllocateMemory>(get, instance, "vkAllocateMemory");
+        const auto free_memory = vk_proc<PFN_vkFreeMemory>(get, instance, "vkFreeMemory");
+        const VkMemoryAllocateFlagsInfo replay_flags{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                                     .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT};
+        VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &replay_flags,
+                                        .allocationSize = 65536};
+        VkDeviceMemory replay = VK_NULL_HANDLE;
         NativeAdrenoDirectSession borrowed{};
+        if (disabled_icd) {
+            uint64_t boundary = 0, reserved = 0;
+            require(native_adreno_direct_partition(test->va_start, test->va_size, getpagesize(),
+                                                   &boundary, &reserved), "simulate the full VA aperture");
+            require(!session(&borrowed) && !connection() && reserve(boundary, reserved) != kIOReturnSuccess &&
+                    allocate(device, &allocation, nullptr, &replay) == VK_SUCCESS &&
+                    maps.back().iova + allocation.allocationSize == test->va_start + test->va_size,
+                    "Direct disabled but Turnip lost the top of va_size");
+            const IovaWindow aperture{boundary, reserved};
+            require(!NBDirectComputeEngine::create_if_enabled() &&
+                    !NBDirectComputeEngine::create_if_enabled(connection_port, aperture),
+                    "Direct disabled but the Metal engine factories created a session");
+            if (getenv("PIANO_METAL_DIRECT") || getenv("PIANO_METAL_DIRECT_COMPUTE")) {
+                require_slot_refusal([] { return Engine(Backend::iokit); });
+                require_slot_refusal([&] { return Engine(connection_port, aperture); });
+                require_slot_refusal([&] { return Engine(SharedTransport{}, aperture); });
+            }
+            free_memory(device, replay, nullptr);
+            vk_proc<PFN_vkDestroyDevice>(get, instance, "vkDestroyDevice")(device, nullptr);
+            vk_proc<PFN_vkDestroyInstance>(get, instance, "vkDestroyInstance")(instance, nullptr);
+            require(opens == 2 && closes == 2 && test->open_attempts == 2,
+                    "Direct disabled but ICD changed the legacy open/close lifecycle");
+            std::cout << "Disabled ICD: zero reservation and 100% of Turnip va_size available\n";
+            dlclose(icd);
+            return 0;
+        }
         require(session(&borrowed) && borrowed.connection == connection_port &&
                 borrowed.connection == connection() && borrowed.service == service_port && borrowed.open_type == 0x4147,
                 "session did not expose the ICD-owned connection");
@@ -516,16 +739,23 @@ int main(int argc, char **argv)
                 "reservation was changed after Vulkan allocation");
         cancel();
         require(opens == 1 && closes == 0, "device opened a second user client");
-        const auto allocate = proc<PFN_vkAllocateMemory>(get, instance, "vkAllocateMemory");
-        const auto free_memory = proc<PFN_vkFreeMemory>(get, instance, "vkFreeMemory");
-        const VkMemoryAllocateFlagsInfo replay_flags{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-                                                     .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT};
-        VkMemoryAllocateInfo allocation{.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &replay_flags,
-                                        .allocationSize = 65536};
-        VkDeviceMemory replay = VK_NULL_HANDLE;
         require(allocate(device, &allocation, nullptr, &replay) == VK_SUCCESS &&
                 maps.back().iova + allocation.allocationSize == borrowed.direct_base,
                 "Turnip replayable allocation did not stop at the direct reservation");
+        if (owners) {
+            const auto fault = option == "--timeout" ? HostFault::wait_timeout :
+                               option == "--wait-error" ? HostFault::wait_error :
+                               option == "--submit-reply" ? HostFault::submit_reply : HostFault::none;
+            verify_owner_lifetime(*test, borrowed, maps.back().iova, argv[3], fault);
+            if (fault != HostFault::none)
+                return 0; // Keep the simulated ICD and BO live until process exit.
+            free_memory(device, replay, nullptr);
+            vk_proc<PFN_vkDestroyDevice>(get, instance, "vkDestroyDevice")(device, nullptr);
+            vk_proc<PFN_vkDestroyInstance>(get, instance, "vkDestroyInstance")(instance, nullptr);
+            require(opens == 1 && closes == 1, "retired borrower changed the connection lifecycle");
+            dlclose(icd);
+            return 0;
+        }
         free_memory(device, replay, nullptr);
         const VkMemoryOpaqueCaptureAddressAllocateInfo fixed{.sType = VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO,
                                                              .opaqueCaptureAddress = borrowed.direct_base};
@@ -559,8 +789,8 @@ int main(int argc, char **argv)
         buffer = {};
         require(opens == 1 && closes == 0 && piano_direct_connection() == IO_OBJECT_NULL,
                 "borrower closed the ICD session");
-        proc<PFN_vkDestroyDevice>(get, instance, "vkDestroyDevice")(device, nullptr);
-        proc<PFN_vkDestroyInstance>(get, instance, "vkDestroyInstance")(instance, nullptr);
+        vk_proc<PFN_vkDestroyDevice>(get, instance, "vkDestroyDevice")(device, nullptr);
+        vk_proc<PFN_vkDestroyInstance>(get, instance, "vkDestroyInstance")(instance, nullptr);
         require(opens == 1 && closes == 1, "the connection owner did not close exactly once");
         std::cout << "ICD owner opens=1 closes=1, disjoint GPU VA maps=" << maps.size() << '\n';
         dlclose(icd);

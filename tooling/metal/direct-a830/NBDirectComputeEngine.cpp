@@ -1,57 +1,26 @@
 /* SPDX-License-Identifier: MIT */
 #include "NBDirectComputeEngine.hpp"
+#include "NativeAdrenoDirectShared.h"
 
 #include "compiler.h"
 
-#include <sys/sysctl.h>
-
-#include <cstdlib>
 #include <cstring>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 
 namespace piano::a830 {
-namespace {
-constexpr char knob[] = "PIANO_METAL_DIRECT_COMPUTE";
-
-std::string boot_arguments()
-{
-    size_t bytes = 0;
-    if (sysctlbyname("kern.bootargs", nullptr, &bytes, nullptr, 0) != 0 || !bytes)
-        return {};
-    std::string args(bytes, '\0');
-    if (sysctlbyname("kern.bootargs", args.data(), &bytes, nullptr, 0) != 0)
-        return {};
-    args.resize(strnlen(args.data(), bytes));
-    return args;
-}
-
-} // namespace
-
 bool NBDirectComputeEngine::compute_requested()
 {
-    const char* env = std::getenv(knob);
-    return env ? NBDirectComputeEngine::enabled(std::string_view(env), {})
-               : NBDirectComputeEngine::enabled(std::nullopt, boot_arguments());
+    return native_adreno_direct_compute_requested();
 }
 bool NBDirectComputeEngine::raytracing_requested()
 {
-    const char* env = std::getenv("PIANO_METAL_DIRECT_RT");
-    return env && std::string_view(env) == "1";
+    return native_adreno_direct_rt_requested();
 }
 
 bool NBDirectComputeEngine::enabled(std::optional<std::string_view> environment, std::string_view boot_args)
 {
-    if (environment)
-        return *environment == "1";
-    std::istringstream tokens{std::string(boot_args)};
-    const std::string prefix = std::string(knob) + '=';
-    bool opt_in = false;
-    for (std::string token; tokens >> token;)
-        if (token.starts_with(prefix))
-            opt_in = token.substr(prefix.size()) == "1";
-    return opt_in;
+    return native_adreno_direct_compute_enabled(environment, boot_args);
 }
 
 std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(Backend backend)
@@ -64,7 +33,7 @@ std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(
 std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(mach_port_t connection,
                                                                                IovaWindow aperture)
 {
-    if (!compute_requested() && !raytracing_requested())
+    if (!native_adreno_direct_requested())
         return {};
     return std::unique_ptr<NBDirectComputeEngine>(
         new NBDirectComputeEngine(std::make_shared<Engine>(connection, aperture)));

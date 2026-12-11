@@ -16,7 +16,7 @@
  #include "tu_knl_darwin_virtgpu.h"
 
  #include "util/os_time.h"
-@@ -68,6 +70,64 @@
+@@ -68,6 +70,66 @@
     NativeAdrenoAbiParams params;
  } dw = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
@@ -32,6 +32,8 @@
 +piano_gpu_prepare_direct(io_service_t service)
 +{
 +   std::lock_guard lk(dw_lifecycle);
++   if (!native_adreno_direct_requested())
++      return false;
 +   if (dw.open)
 +      return dw_direct_session.connection != IO_OBJECT_NULL;
 +   if (dw_direct_requested)
@@ -81,7 +83,7 @@
  /* ABI v3 only. The virtgpu path uses its own kernel transport. */
  bool
  tu_darwin_purgeable_available()
-@@ -435,19 +495,23 @@
+@@ -435,19 +497,23 @@
     const bool direct = !strcmp(service_name, "NativeAdrenoGpuPublished");
     if (direct && !(type_text && *type_text))
        open_type = 0;
@@ -108,7 +110,7 @@
        IOServiceClose(dw.conn);
        dw.conn = 0;
        return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "no external-method selector is admitted for this process");
-@@ -459,11 +523,21 @@
+@@ -459,11 +525,22 @@
     if (kr == KERN_SUCCESS)
        kr = dw_call(NativeAdrenoMethodGetDeviceInfo, NULL, 0, &dw.info, sizeof(dw.info));
     if (kr != KERN_SUCCESS) {
@@ -119,7 +121,8 @@
                                 "NativeAdreno query failed: 0x%x", kr);
     }
 +   uint64_t base = 0, bytes = 0;
-+   if (dw_direct_requested && (dw.info.flags & NativeAdrenoDeviceClientIova) &&
++   if (dw_direct_requested && native_adreno_direct_requested() &&
++       (dw.info.flags & NativeAdrenoDeviceClientIova) &&
 +       native_adreno_direct_partition(dw.info.va_start, dw.info.va_size, os_page_size,
 +                                      &base, &bytes)) {
 +      dw_direct_session = {dw.conn, service, open_type, dw.info.va_start, dw.info.va_size,
@@ -130,7 +133,7 @@
     dw.open = true;
     dw.inflight_count = 0;
     dw.last_fence = 0;
-@@ -481,9 +555,25 @@
+@@ -481,9 +558,25 @@
        dw.conn = 0;
        dw.open = false;
        dw.virtgpu = false;
@@ -156,7 +159,7 @@
  static bool
  dw_connection_failed(kern_return_t kr)
  {
-@@ -3125,8 +3215,12 @@
+@@ -3125,8 +3218,12 @@
  static VkResult
  darwin_device_init(struct tu_device *dev)
  {
@@ -170,7 +173,7 @@
     if (!dw.open) {
        VkResult result = dw_open_connection(dev->physical_device->instance);
        if (result != VK_SUCCESS)
-@@ -3146,13 +3240,14 @@
+@@ -3146,13 +3243,14 @@
     /* This connection may sit in another slot than the probe's, with another GPU window (the probe's slot still going away, another
      * process opening in between): the kernel refuses every BoMap outside the window GetDeviceInfo just gave this connection
      * (BadArgument), so the device's addresses come from that window, not the probe's. The VA heap is seeded at the first allocation. */
@@ -189,7 +192,7 @@
     }
     /* The per-object limit follows the window (darwin_object_limit): the device's own connection's, as above. */
     if (!dw.virtgpu && darwin_object_limit() != dev->physical_device->max_bo_size) {
-@@ -3181,6 +3276,7 @@
+@@ -3181,6 +3279,7 @@
        dw_close_connection();
        return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
     }
@@ -197,7 +200,7 @@
     retire->fence_watcher_dev = dev;
     dev->darwin_retire = retire;
     darwin_stats_state = retire;
-@@ -3229,6 +3325,7 @@
+@@ -3229,6 +3328,7 @@
  static void
  darwin_device_finish(struct tu_device *dev)
  {
@@ -205,7 +208,7 @@
     struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
     if (retire) {   /* 0009: before the connection closes (the handler calls the kernel) */
        pthread_mutex_lock(&dev->submit_mutex);
-@@ -3388,7 +3485,9 @@
+@@ -3388,7 +3488,9 @@
        return vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "I can't KHR_display");
     }
 
@@ -216,7 +219,7 @@
     if (result != VK_SUCCESS) {
        if (result != VK_ERROR_INCOMPATIBLE_DRIVER)
           mesa_loge("NativeAdreno: could not open the kernel client (%d)", result);
-@@ -3398,7 +3497,8 @@
+@@ -3398,7 +3500,8 @@
     struct tu_physical_device *device = (struct tu_physical_device *)
        vk_zalloc(&instance->vk.alloc, sizeof(*device), 8, VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
     if (!device) {
@@ -226,7 +229,7 @@
        return vk_error(instance, VK_ERROR_OUT_OF_HOST_MEMORY);
     }
 
-@@ -3429,7 +3529,7 @@
+@@ -3429,7 +3532,7 @@
 
     device->has_set_iova = !!(info->flags & NativeAdrenoDeviceClientIova);
     device->va_start = info->va_start;
@@ -235,7 +238,7 @@
     /* TU_DARWIN_LAZY_BOS=0: no lazily allocated memory type, as before (darwin_sparse_vma_init). */
     device->has_lazy_bos = device->has_set_iova && debug_get_bool_option("TU_DARWIN_LAZY_BOS", true);
     device->has_sparse = false;
-@@ -3466,8 +3566,9 @@
+@@ -3466,8 +3569,9 @@
     instance->knl = &darwin_knl_funcs;
 
     result = tu_physical_device_init(device, instance);

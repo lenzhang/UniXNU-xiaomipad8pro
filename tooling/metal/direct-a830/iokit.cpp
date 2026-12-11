@@ -31,6 +31,40 @@ namespace {
 constexpr uint32_t plugin_open_type = 0x4147;
 constexpr uint32_t tunnel_magic = 0x4e544e4c;
 
+void require_direct_connection_enabled()
+{
+    const char* compute = std::getenv(native_adreno_direct_compute_knob);
+    if (!native_adreno_direct_master_enabled() ||
+        (compute && std::strcmp(compute, "0") == 0 && !native_adreno_direct_rt_requested()))
+        throw std::logic_error("PianoA830 Direct is disabled");
+}
+
+class ConnectionSlot {
+public:
+    ConnectionSlot()
+    {
+        State expected = State::free;
+        if (!state_.compare_exchange_strong(expected, State::claimed))
+            throw std::logic_error("a PianoA830 direct connection is already claimed or abandoned");
+    }
+
+    ~ConnectionSlot()
+    {
+        if (!poisoned())
+            state_.store(State::free);
+    }
+
+    ConnectionSlot(const ConnectionSlot&) = delete;
+    ConnectionSlot& operator=(const ConnectionSlot&) = delete;
+
+    void poison() noexcept { state_.store(State::poisoned); }
+    bool poisoned() const noexcept { return state_.load() == State::poisoned; }
+
+private:
+    enum class State { free, claimed, poisoned };
+    static inline std::atomic<State> state_{State::free};
+};
+
 class IOKitTransport final : public Transport {
 public:
     IOKitTransport(io_service_t service, bool owned) : owned_(owned)
@@ -51,14 +85,26 @@ public:
                 break;
             }
         }
+        if (!owned_)
+            borrowed_connection.store(connection_);
     }
 
     ~IOKitTransport() override
     {
-        if (owned_)
-            IOServiceClose(connection_);
-        else
+        if (owned_) {
+            if (IOServiceClose(connection_) != kIOReturnSuccess)
+                slot_.poison();
+        } else if (!slot_.poisoned()) {
             borrowed_connection.store(IO_OBJECT_NULL);
+        }
+    }
+
+    void abandon() noexcept override
+    {
+        // Only the ICD can close a borrowed connection. Its pending work
+        // may still access the reserved addresses after this transport dies.
+        if (!owned_)
+            slot_.poison();
     }
 
     IOReturn call(unsigned selector, const void* input, size_t input_bytes,
@@ -99,6 +145,7 @@ public:
     }
 
 private:
+    ConnectionSlot slot_;
     io_connect_t connection_ = IO_OBJECT_NULL;
     bool owned_;
     std::optional<unsigned> tunnel_;
@@ -135,6 +182,7 @@ private:
 
 std::shared_ptr<Transport> make_iokit(bool required)
 {
+    require_direct_connection_enabled();
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
                                                        IOServiceNameMatching("NativeAdrenoGpu"));
     if (!service) {
@@ -151,23 +199,17 @@ std::shared_ptr<Transport> make_iokit(bool required)
 
 std::shared_ptr<Transport> borrow_iokit(io_connect_t connection)
 {
+    require_direct_connection_enabled();
     if (!connection)
         throw std::invalid_argument("an open PianoA830 connection is required");
     // A resource can outlive its frontend engine. Keep the reservation
     // claimed through its arena's last transport reference.
-    io_connect_t expected = IO_OBJECT_NULL;
-    if (!borrowed_connection.compare_exchange_strong(expected, connection))
-        throw std::logic_error("the Turnip connection already has a direct IOVA allocator");
-    try {
-        return std::make_shared<IOKitTransport>(connection, false);
-    } catch (...) {
-        borrowed_connection.store(IO_OBJECT_NULL);
-        throw;
-    }
+    return std::make_shared<IOKitTransport>(connection, false);
 }
 
 std::shared_ptr<Transport> make_callbacks(SharedTransport callbacks)
 {
+    require_direct_connection_enabled();
     return std::make_shared<CallbackTransport>(std::move(callbacks));
 }
 

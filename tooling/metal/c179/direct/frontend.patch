@@ -375,19 +375,21 @@
   if(error)*error=nil;return (id<MTLComputePipelineState>)state;
  }
  // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the
-@@ -6655,9 +6757,11 @@
+@@ -6655,9 +6757,13 @@
   if(gDeviceObject)return gDeviceObject;
   gMissing=missing;gInFlight=[NSMutableSet set];
   nmb_set_panic_note([](const char *what){NBLOG(@"native-metal: %s",what);});
-+ DirectOpen directOpen(loader);
++ std::optional<DirectOpen> directOpen;
++ prepareDirectOpen(directOpen,loader);
   gDevice=nmb_device_open(loader,cache);
   if(loader)gLoaderPath=loader;
   if(!gDevice){NBLOG(@"native-metal: device refused: %s",nmb_last_error());return nil;}
-+ directOpen.attach();
++ if(directOpen)
++  directOpen->attach();
   watchImportPressure();watchIdleMemory();
   if(cache && logGpuOn()){gJournalPath=std::string(cache)+"/pipelines.log";gJournalBegan=nowUs();}
   char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
-@@ -6695,6 +6799,8 @@
+@@ -6695,6 +6801,8 @@
   if(Protocol *spi=objc_getProtocol("MTLDeviceSPI"))class_addProtocol(cls,spi);
  {// Clients check the object protocols (MPSCommandBufferImageCache's init returns nil for a command buffer that is not an MTLCommandBuffer).
    static const char *const conformances[][2]={
@@ -396,7 +398,7 @@
     {"NBBuffer","MTLBuffer"},{"NBTexture","MTLTexture"},{"NBLibrary","MTLLibrary"},{"NBFunction","MTLFunction"},
     {"NBComputePipeline","MTLComputePipelineState"},{"NBRenderPipeline","MTLRenderPipelineState"},{"NBSampler","MTLSamplerState"},
     {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
-@@ -6710,7 +6816,9 @@
+@@ -6710,7 +6818,9 @@
  // Bare AIR bitcode (no metallib wrapper), which Metal itself refuses: for the bridge's own fixtures only.
  extern "C" id native_bridge_metal_library_with_air(const void *bytes,size_t length) {
   NmbLibrary *handle=gDevice?nmb_library_new(gDevice,bytes,length,true):nullptr;if(!handle)return nil;

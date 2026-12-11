@@ -2,6 +2,8 @@
 #include "NativeAdrenoDirectShared.h"
 #include "NBDirectComputeEngine.hpp"
 
+#include <optional>
+
 namespace direct = piano::a830;
 
 extern "C" int nmb_compute_direct(NmbEncoder *, uintptr_t,
@@ -35,10 +37,6 @@ class DirectOpen {
 public:
     explicit DirectOpen(const char *loader)
     {
-        gDirectCompute = direct::NBDirectComputeEngine::compute_requested();
-        gDirectRT = direct::NBDirectComputeEngine::raytracing_requested();
-        if (!loader || (!gDirectCompute && !gDirectRT))
-            return;
         icd_ = dlopen(loader, RTLD_LOCAL | RTLD_NOW | RTLD_FIRST);
         const auto prepare = symbol<decltype(&piano_gpu_prepare_direct)>("piano_gpu_prepare_direct");
         cancel_ = symbol<decltype(&piano_gpu_cancel_direct_probe)>("piano_gpu_cancel_direct_probe");
@@ -89,3 +87,11 @@ private:
     decltype(&piano_gpu_cancel_direct_probe) cancel_ = nullptr;
     bool prepared_ = false;
 };
+
+static void prepareDirectOpen(std::optional<DirectOpen>& open, const char *loader)
+{
+    gDirectCompute = direct::NBDirectComputeEngine::compute_requested();
+    gDirectRT = direct::NBDirectComputeEngine::raytracing_requested();
+    if (loader && (gDirectCompute || gDirectRT))
+        open.emplace(loader);
+}
