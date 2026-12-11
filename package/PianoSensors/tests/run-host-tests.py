@@ -198,14 +198,15 @@ def pack_checks(d, scratch):
     done = tool('--dump', d / 'serial', '--out', scratch / 'serial.bin')
     if not done.returncode or 'serial_number is not served' not in done.stderr or (scratch / 'serial.bin').exists():
         sys.exit(f'FAIL: make-sensor-pack took a serial number: {done.stdout}{done.stderr}')
-    # only out/ or private/ of this repository: not the package, not a temporary directory
-    for where in (PKG / 'pack-in-the-tree.bin', d / 'outside.bin'):
-        done = tool('--dump', d, '--out', where)
-        if where.exists():
-            where.unlink()
-            sys.exit(f'FAIL: make-sensor-pack wrote a pack to {where}')
-        if not done.returncode or 'a pack goes only under' not in done.stderr:
-            sys.exit(f'FAIL: make-sensor-pack did not refuse {where}: {done.stdout}{done.stderr}')
+    # TMPDIR can point inside out/. Keep the refusal targets outside both allowed directories.
+    with tempfile.TemporaryDirectory(prefix='sensor-pack-refusal-', dir=PKG.parents[1]) as excluded:
+        for where in (PKG / 'pack-in-the-tree.bin', Path(excluded) / 'outside.bin'):
+            done = tool('--dump', d, '--out', where)
+            if where.exists():
+                where.unlink()
+                sys.exit(f'FAIL: make-sensor-pack wrote a pack to {where}')
+            if not done.returncode or 'a pack goes only under' not in done.stderr:
+                sys.exit(f'FAIL: make-sensor-pack did not refuse {where}: {done.stdout}{done.stderr}')
     # the owner's private sources: a registry backup and the stock configuration with its manifest
     registry_tar(d / 'registry.tar')
     rom = rom_config(d / 'rom')
