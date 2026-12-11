@@ -1,0 +1,62 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+if [ "$#" -lt 3 ]; then
+    echo "usage: $0 BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [CASE ...]" >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../../.." && pwd)
+bundle=$(cd "$1" && pwd)
+build=$(cd "$2" && pwd)
+mkdir -p "$3"
+out=$(cd "$3" && pwd)
+mkdir -p "$out/home/Library/Preferences" "$out/tmp"
+shift 3
+direct="$root/tooling/metal/direct-a830"
+source="$(dirname "$build")/mesa"
+library="$bundle/Contents/MacOS/libpiano_a830_direct.dylib"
+arch=$(xcrun lipo -archs "$library")
+flags=(-target "$arch-apple-macos14.0" -O2 -std=c++20 -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC
+    -I "$direct" -I "$root/package/PianoA830/adreno830" -I "$root/package/PianoA830/kits/AdrenoPM4"
+    -I "$root/package/NativeGopDisplay"
+    -I "$source/include" -I "$source/src" -I "$source/src/freedreno/common"
+    -I "$build/src/freedreno/registers/adreno" -I "$root/tooling/metal/turnip-a830/frontend")
+if [ "${PIANO_BUNDLE_SANITIZE:-none}" != none ]; then
+    flags+=(-fsanitize="$PIANO_BUNDLE_SANITIZE" -fno-omit-frame-pointer)
+    export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0:halt_on_error=1}
+    export UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
+fi
+xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names "$here/DirectBundleInterposer.cpp" "$direct/render/DirectRenderMock.cpp" \
+    "$library" -framework IOKit -framework CoreFoundation -o "$out/phase3-iokit.dylib"
+xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/phase3-iokit.dylib"
+codesign --force --sign - --timestamp=none "$out/phase3-iokit.dylib"
+xcrun clang++ "${flags[@]}" -fobjc-arc "$here/DirectBundleHost.mm" \
+    -framework Foundation -framework Metal -framework IOSurface -o "$out/direct-bundle-host"
+codesign --force --sign - --timestamp=none "$out/direct-bundle-host"
+case $# in
+  0)
+    if [ -f "$bundle/Contents/MacOS/libvulkan_freedreno.dylib" ]; then
+        set -- bgra hdr mesh msaa mixed enqueue unsupported timeout hybrid-default hybrid-master
+    else
+        set -- bgra hdr mesh msaa mixed enqueue unsupported timeout pure-default master
+    fi ;;
+esac
+passed=0
+for scenario; do
+    options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1)
+    case "$scenario" in
+        master|hybrid-master) options+=(PIANO_METAL_DIRECT=0) ;;
+        pure-default|hybrid-default) options=() ;;
+    esac
+    echo "$arch ${PIANO_BUNDLE_SANITIZE:-none} $scenario"
+    env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER \
+        DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
+        PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" \
+        ${options[@]+"${options[@]}"} \
+        PIANO_METAL_DIRECT_RT=0 PIANO_DIRECT_RENDER_MODE=auto TU_DARWIN_VIRTGPU=0 NMB_DEVICE_BASE_NSOBJECT=1 \
+        "$out/direct-bundle-host" "$bundle" "$build/src/piano-direct-a830/render/DirectRenderTests.metallib" \
+        "$build/src/piano-direct-a830/gb71_compute.metallib" "$scenario"
+    passed=$((passed + 1))
+done
+echo "PASS $passed bundle cases"

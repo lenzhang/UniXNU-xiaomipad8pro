@@ -2,6 +2,7 @@
 #include "DirectRenderMock.hpp"
 
 #include "../pm4.hpp"
+#include "../blit/DirectBlitPm4.hpp"
 #include "AdrenoPM4.h"
 #include "fd6_hw.h"
 #include "adreno_pm4.xml.h"
@@ -107,6 +108,8 @@ public:
                     binning_ = true;
                 if (data.front() == A8XX_CP_SET_MARKER_0_MODE(RM7_BIN_VISIBILITY_END))
                     binning_ = false;
+                if (data.front() == (A8XX_CP_SET_MARKER_0_MODE(RM6_BIN_RENDER_START) | A8XX_CP_SET_MARKER_0_USES_GMEM))
+                    ++stats.tiles;
                 break;
             case CP_LOAD_STATE6_GEOM:
             case CP_LOAD_STATE6_FRAG:
@@ -120,6 +123,12 @@ public:
                     return false;
                 break;
             case CP_EVENT_WRITE7:
+                if (!data.empty() && (data[0] & CP_EVENT_WRITE7_0_EVENT__MASK) == CCU_RESOLVE &&
+                    (registers_[REG_A6XX_RB_RESOLVE_OPERATION] & A6XX_RB_RESOLVE_OPERATION_TYPE__MASK) ==
+                        A6XX_RB_RESOLVE_OPERATION_TYPE(BLIT_EVENT_STORE) &&
+                    (registers_[REG_A6XX_RB_RESOLVE_GMEM_BUFFER_INFO] & A6XX_RB_RESOLVE_GMEM_BUFFER_INFO_SAMPLES__MASK) &&
+                    !(registers_[REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO] & A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_SAMPLES__MASK))
+                    ++stats.resolves;
                 // On-chip events have no DMA address. Memory-destination
                 // writebacks in a render stream must have manifest coverage.
                 if (data.size() == 4 && (data[0] & CP_EVENT_WRITE7_0_WRITE_ENABLED) &&
@@ -224,6 +233,8 @@ struct GraphicsMock::State {
     std::mutex mutex;
     std::map<uint64_t, Object> objects;
     std::set<uint64_t> written;
+    struct Copy { void* destination; const void* source; uint32_t value; };
+    std::vector<Copy> copies;
     SubmissionStats stats;
     uint32_t fence = UINT32_MAX - 2, pending = 0;
     uint64_t sequence = 0;
@@ -278,9 +289,35 @@ struct GraphicsMock::State {
                 return kIOReturnBadArgument;
         }
         const auto* root = find(views, primary.iova, primary.bytes, read);
+        const auto words = mapped_words(*root, primary.iova, uint32_t(primary.bytes / 4));
         Interpreter interpreter(views);
-        if (!interpreter.decode(mapped_words(*root, primary.iova, uint32_t(primary.bytes / 4))))
+        std::vector<blit::BlitPacket> packets;
+        std::vector<Copy> transfers;
+        if (blit::decode_blit_stream(words, {}, packets, nullptr)) {
+            auto pointer = [&](uint64_t iova, size_t bytes, uint32_t flags) -> std::byte* {
+                const auto* view = find(views, iova, bytes, flags);
+                return view && view->object->cpu ? const_cast<std::byte*>(view->object->cpu) + iova - view->object->address : nullptr;
+            };
+            for (const auto& packet : packets) {
+                if (packet.kind == blit::BlitPacketKind::MemToMem) {
+                    auto* dst = pointer(packet.address, 4, write);
+                    const auto* src = pointer(packet.src, 4, read);
+                    if (!dst || !src)
+                        return kIOReturnBadArgument;
+                    transfers.push_back({dst, src, 0});
+                } else if (packet.kind == blit::BlitPacketKind::MemWrite) {
+                    auto* dst = pointer(packet.address, packet.data.size_bytes(), write);
+                    if (!dst)
+                        return kIOReturnBadArgument;
+                    for (size_t i = 0; i < packet.data.size(); ++i)
+                        transfers.push_back({dst + i * sizeof(uint32_t), nullptr, packet.data[i]});
+                }
+            }
+            if (transfers.empty())
+                return kIOReturnBadArgument;
+        } else if (!interpreter.decode(words)) {
             return kIOReturnBadArgument;
+        }
 
         uint32_t next = fence == UINT32_MAX ? 1 : fence + 1;
         const auto status = reply(out, out_bytes, NativeAdrenoAbiSubmitReply{next});
@@ -289,6 +326,8 @@ struct GraphicsMock::State {
         pending = fence = next;
         sequence = req.manifest_seq;
         written = std::move(writes);
+        stats.blits += !transfers.empty();
+        copies = std::move(transfers);
         if (force_overflow && interpreter.overflow_word.first) {
             const auto [address, value] = interpreter.overflow_word;
             const auto* view = find(views, address, sizeof(value), write);
@@ -300,6 +339,8 @@ struct GraphicsMock::State {
         stats.draws += interpreter.stats.draws;
         stats.bin_draws += interpreter.stats.bin_draws;
         stats.ib_calls += interpreter.stats.ib_calls;
+        stats.tiles += interpreter.stats.tiles;
+        stats.resolves += interpreter.stats.resolves;
         stats.max_manifest = std::max(stats.max_manifest, req.access_count);
         stats.max_buffers = std::max(stats.max_buffers, req.base.buffer_count);
         return kIOReturnSuccess;
@@ -332,6 +373,9 @@ IOReturn GraphicsMock::call(unsigned method, const void* in, size_t in_bytes,
             return kIOReturnBadArgument;
         if (!request.timeout_ns)
             return kIOReturnTimeout;
+        for (const auto& copy : s.copies)
+            std::memcpy(copy.destination, copy.source ? copy.source : &copy.value, sizeof(uint32_t));
+        s.copies.clear();
         for (uint64_t handle : s.written) {
             auto& object = s.objects.at(handle);
             object.generation += UINT64_C(1) << 32;

@@ -8,6 +8,7 @@ namespace piano::a830::render::test {
 struct SubmissionStats {
     uint32_t submitted = 0, retired = 0, draws = 0, bin_draws = 0, ib_calls = 0;
     uint32_t imported_writes = 0, max_manifest = 0, max_buffers = 0;
+    uint32_t blits = 0, resolves = 0, tiles = 0;
 };
 
 // Extends the stock compute-only MockTransport at the test boundary. BO,

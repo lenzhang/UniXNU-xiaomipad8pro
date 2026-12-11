@@ -1,0 +1,523 @@
+/* SPDX-License-Identifier: MIT */
+#import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
+
+#include "DirectBundleHost.hpp"
+#include "NativeGOPWire.h"
+#include "gb71_fixture.hpp"
+#include "present/DirectScanoutPlanner.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <thread>
+
+using namespace piano::a830;
+
+@interface NSObject (NAMHostPrincipal)
+- (id)initWithAcceleratorPort:(unsigned)port;
+@end
+
+namespace {
+decltype(&piano_phase3_host_stats) hostStats;
+decltype(&piano_phase3_host_offer) offer;
+constexpr auto shared = MTLResourceStorageModeShared;
+
+DirectHostStats readStats()
+{
+    DirectHostStats result;
+    hostStats(&result);
+    return result;
+}
+
+bool icdMapped()
+{
+    for (uint32_t image = 0; image < _dyld_image_count(); ++image) {
+        const auto* path = _dyld_get_image_name(image);
+        if (path && std::string_view(path).ends_with("libvulkan_freedreno.dylib"))
+            return true;
+    }
+    return false;
+}
+
+void require(bool condition, const char* message)
+{
+    if (!condition)
+        throw std::runtime_error(message);
+}
+
+template<class Fn> Fn symbol(const char* name)
+{
+    auto address = dlsym(RTLD_DEFAULT, name);
+    require(address != nullptr, name);
+    return reinterpret_cast<Fn>(address);
+}
+
+void finish(id<MTLCommandBuffer> commands)
+{
+    [commands commit];
+    [commands waitUntilCompleted];
+    require(commands.status == MTLCommandBufferStatusCompleted,
+            commands.error.localizedDescription.UTF8String ?: "command buffer did not complete");
+}
+
+id<MTLLibrary> library(id<MTLDevice> device, const char* path)
+{
+    NSError* error = nil;
+    auto result = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
+    require(result != nil, error.localizedDescription.UTF8String ?: "load metallib");
+    return result;
+}
+
+struct PixelSurface {
+    PixelSurface(unsigned w, unsigned h, bool half)
+    {
+        const unsigned pixel = half ? 8 : 4;
+        NSDictionary* properties = @{
+            (__bridge NSString*)kIOSurfaceWidth: @(w),
+            (__bridge NSString*)kIOSurfaceHeight: @(h),
+            (__bridge NSString*)kIOSurfacePixelFormat: @(half ? present::kFourccRgba16f : present::kFourccBgra8),
+            (__bridge NSString*)kIOSurfaceBytesPerElement: @(pixel),
+            (__bridge NSString*)kIOSurfaceBytesPerRow: @((w * pixel + 63) & ~63u),
+        };
+        surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+        require(surface && IOSurfaceGetBaseAddress(surface), "allocate IOSurface");
+    }
+    ~PixelSurface() { CFRelease(surface); }
+    PixelSurface(const PixelSurface&) = delete;
+    IOSurfaceRef surface = nullptr;
+};
+
+struct Vertex { float xyzw[4], uv[2]; };
+const std::array vertices{
+    Vertex{{-.8f,-.8f,.2f,1}, {0,0}},
+    Vertex{{ .8f,-.8f,.2f,1}, {1,0}},
+    Vertex{{ .8f, .8f,.2f,1}, {1,1}},
+};
+const std::array<uint16_t, 3> indices{0, 1, 2};
+
+id<MTLRenderPipelineState> renderPipeline(id<MTLDevice> device, id<MTLLibrary> shaders,
+                                         MTLPixelFormat format, bool mesh, bool msaa, bool textured)
+{
+    auto* descriptor = [MTLRenderPipelineDescriptor new];
+    descriptor.vertexFunction = [shaders newFunctionWithName:textured ? @"quad_vs" : @"mesh_vs"];
+    descriptor.fragmentFunction = [shaders newFunctionWithName:msaa ? @"msaa_fs" :
+        format == MTLPixelFormatRGBA16Float ? @"hdr_fs" : textured ? @"textured_fs" : @"flat_fs"];
+    descriptor.rasterSampleCount = msaa ? 4 : 1;
+    descriptor.depthAttachmentPixelFormat = mesh ? MTLPixelFormatDepth32Float : MTLPixelFormatInvalid;
+    descriptor.colorAttachments[0].pixelFormat = format;
+    if (textured) {
+        auto* color = descriptor.colorAttachments[0];
+        color.blendingEnabled = YES;
+        color.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    }
+    auto* vertex = [MTLVertexDescriptor new];
+    vertex.attributes[0].format = MTLVertexFormatFloat4;
+    vertex.attributes[3].format = MTLVertexFormatFloat2;
+    vertex.attributes[3].offset = 16;
+    vertex.layouts[0].stride = sizeof(Vertex);
+    descriptor.vertexDescriptor = vertex;
+    NSError* error = nil;
+    auto result = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+    require(result != nil, error.localizedDescription.UTF8String ?: "create graphics pipeline");
+    return result;
+}
+
+void encodeRender(id<MTLDevice> device, id<MTLCommandBuffer> commands, id<MTLLibrary> shaders,
+                  id<MTLTexture> target, bool mesh, bool msaa, bool textured)
+{
+    auto pipeline = renderPipeline(device, shaders, target.pixelFormat, mesh, msaa, textured);
+    auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    auto* color = pass.colorAttachments[0];
+    color.texture = target;
+    color.loadAction = MTLLoadActionClear;
+    color.storeAction = MTLStoreActionStore;
+    color.clearColor = MTLClearColorMake(.2, .4, .6, 1);
+    if (msaa) {
+        auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
+                                    width:target.width height:target.height mipmapped:NO];
+        descriptor.textureType = MTLTextureType2DMultisample;
+        descriptor.sampleCount = 4;
+        descriptor.storageMode = MTLStorageModeMemoryless;
+        descriptor.usage = MTLTextureUsageRenderTarget;
+        color.texture = [device newTextureWithDescriptor:descriptor];
+        require(color.texture != nil, "allocate 4x color texture");
+        color.resolveTexture = target;
+        color.storeAction = MTLStoreActionMultisampleResolve;
+    }
+    if (mesh) {
+        auto* depth = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                              width:target.width height:target.height mipmapped:NO];
+        depth.storageMode = MTLStorageModePrivate;
+        depth.usage = MTLTextureUsageRenderTarget;
+        pass.depthAttachment.texture = [device newTextureWithDescriptor:depth];
+        require(pass.depthAttachment.texture != nil, "allocate depth attachment");
+        pass.depthAttachment.loadAction = MTLLoadActionClear;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        pass.depthAttachment.clearDepth = 1;
+    }
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    require(encoder != nil, commands.error.localizedDescription.UTF8String ?: "create render encoder");
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setViewport:MTLViewport{0, 0, double(target.width), double(target.height), 0, 1}];
+    [encoder setScissorRect:MTLScissorRect{0, 0, target.width, target.height}];
+    [encoder setVertexBuffer:[device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared] offset:0 atIndex:0];
+    if (textured) {
+        const std::array<float, 4> offset{}, tint{.2f, .5f, .8f, .5f};
+        [encoder setVertexBytes:offset.data() length:sizeof(offset) atIndex:1];
+        [encoder setFragmentBytes:tint.data() length:sizeof(tint) atIndex:4];
+        auto* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        d.usage = MTLTextureUsageShaderRead;
+        auto texture = [device newTextureWithDescriptor:d];
+        auto* s = [MTLSamplerDescriptor new];
+        s.minFilter = MTLSamplerMinMagFilterLinear;
+        [encoder setFragmentTexture:texture atIndex:0];
+        [encoder setFragmentSamplerState:[device newSamplerStateWithDescriptor:s] atIndex:0];
+    }
+    if (mesh) {
+        auto* descriptor = [MTLDepthStencilDescriptor new];
+        descriptor.depthCompareFunction = MTLCompareFunctionLess;
+        descriptor.depthWriteEnabled = YES;
+        [encoder setDepthStencilState:[device newDepthStencilStateWithDescriptor:descriptor]];
+        [encoder setCullMode:MTLCullModeBack];
+        id<MTLBuffer> indexBuffer = [device newBufferWithBytes:indices.data() length:sizeof(indices) options:shared];
+        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                            indexBuffer:indexBuffer indexBufferOffset:0 instanceCount:4];
+    } else {
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    [encoder endEncoding];
+}
+
+id<MTLTexture> makeTarget(id<MTLDevice> device, const PixelSurface& surface)
+{
+    const bool half = IOSurfaceGetPixelFormat(surface.surface) == present::kFourccRgba16f;
+    auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:half ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm
+                             width:IOSurfaceGetWidth(surface.surface) height:IOSurfaceGetHeight(surface.surface) mipmapped:NO];
+    descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    descriptor.storageMode = MTLStorageModeShared;
+    auto target = [device newTextureWithDescriptor:descriptor iosurface:surface.surface plane:0];
+    require(target && target.iosurface == surface.surface, "import and retain the IOSurface Metal view");
+    return target;
+}
+} // namespace
+
+@interface NAMTestDrawable : NSObject <MTLDrawable>
+@property(nonatomic,strong) id<MTLTexture> texture;
+@property(nonatomic) uint32_t format;
+@end
+@implementation NAMTestDrawable
+- (void)present
+{
+    const auto surface = self.texture.iosurface;
+    offer(IOSurfaceGetBaseAddress(surface), IOSurfaceGetAllocSize(surface),
+          IOSurfaceGetBytesPerRow(surface), self.format);
+}
+- (void)presentAtTime:(CFTimeInterval)time { (void)time; [self present]; }
+- (void)presentAfterMinimumDuration:(CFTimeInterval)duration { (void)duration; [self present]; }
+- (CFTimeInterval)presentedTime { return 0; }
+- (NSUInteger)drawableID { return 1; }
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)handler { (void)handler; }
+@end
+
+namespace {
+void renderCase(id<MTLDevice> device, id<MTLLibrary> shaders, std::string_view scenario)
+{
+    const bool hdr = scenario == "hdr";
+    const bool mesh = scenario == "mesh";
+    const bool msaa = scenario == "msaa";
+    const bool scanout = !mesh;
+    const bool textured = !hdr && !mesh && !msaa;
+    PixelSurface image(mesh ? 1600 : scanoutWidth, mesh ? 900 : scanoutHeight, hdr);
+    auto target = makeTarget(device, image);
+    constexpr std::array<uint16_t,4> half{0x3c00,0x3800,0x3400,0x3c00};
+    constexpr uint32_t bgra = 0x00123456;
+    std::memcpy(IOSurfaceGetBaseAddress(image.surface), hdr ? (const void*)half.data() : &bgra, hdr ? sizeof(half) : sizeof(bgra));
+    auto commands = [[device newCommandQueue] commandBuffer];
+    encodeRender(device, commands, shaders, target, mesh, msaa, textured);
+    if (scanout) {
+        auto* drawable = [NAMTestDrawable new];
+        drawable.texture = target;
+        drawable.format = hdr ? NGP_RGBA16F_LINEAR : NGP_BGRX8888;
+        [commands presentDrawable:drawable];
+    }
+    finish(commands);
+    if (scanout) {
+        for (int wait = 0; wait != 400 && !readStats().swaps; ++wait)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto stats = readStats();
+    require(stats.renders >= 1 && stats.draws >= 1 && stats.importedWrites >= 1, "native graphics did not retire an imported color write");
+    if (mesh)
+        require(stats.tiles > 1 && stats.binDraws >= 1, "indexed depth pass did not produce multi-tile GMEM and binning");
+    if (msaa)
+        require(stats.resolves >= 1, "4x pass did not emit hardware resolve to the IOSurface");
+    if (scanout) {
+        const uint32_t expected = hdr ? 0xffff0000u | (uint32_t(native_half::code(0x3800, false)) << 8) |
+                                                native_half::code(0x3400, false) : 0xff123456u;
+        require(stats.swaps == 1 && stats.scanoutSuccess == 1 && stats.pixel == expected &&
+                (stats.order & 0xffu) == 0x31, "scanout did not retire after the render fence or match its reference");
+    }
+    printf("%.*s graphics=%u draws=%u bin=%u tiles=%u resolves=%u swaps=%u\n", int(scenario.size()), scenario.data(),
+           stats.renders, stats.draws, stats.binDraws, stats.tiles, stats.resolves, stats.swaps);
+}
+
+MTLPixelFormat imageFormat(PixelFormat format)
+{
+    switch (format) {
+    case PixelFormat::r16_float: return MTLPixelFormatR16Float;
+    case PixelFormat::r16_uint: return MTLPixelFormatR16Uint;
+    case PixelFormat::rg16_float: return MTLPixelFormatRG16Float;
+    case PixelFormat::rgba8_uint: return MTLPixelFormatRGBA8Uint;
+    case PixelFormat::r32_float: return MTLPixelFormatR32Float;
+    case PixelFormat::r32_uint: return MTLPixelFormatR32Uint;
+    default: throw std::invalid_argument("unmapped fixture image");
+    }
+}
+
+void mixedCase(id<MTLDevice> device, id<MTLLibrary> shaders, id<MTLLibrary> computeShaders)
+{
+    constexpr const char* names[] = {"background-blur", "fluid-simulation", "photo-filter", "face-tracking",
+        "horizon-detection", "super-resolution", "video-filter", "raw", "feature-matching", "particle-physics", "path-tracer"};
+    auto queue = [device newCommandQueue];
+    for (const char* shape : names) {
+        const auto fixture = gb71::make_fixture(shape);
+        NSMutableArray<id<MTLBuffer>>* buffers = [NSMutableArray array];
+        id<MTLHeap> heap = nil;
+        if (fixture.heap) {
+            auto* heapDescriptor = [MTLHeapDescriptor new];
+            heapDescriptor.type = MTLHeapTypePlacement;
+            heapDescriptor.storageMode = MTLStorageModeShared;
+            heapDescriptor.size = 16384 * fixture.buffers.size();
+            heap = [device newHeapWithDescriptor:heapDescriptor];
+            require(heap != nil, "create placement heap");
+        }
+        for (const auto& spec : fixture.buffers) {
+            id<MTLBuffer> buffer = spec.alias ? buffers[*spec.alias] : heap ?
+                [heap newBufferWithLength:spec.size() options:shared offset:buffers.count * 16384] :
+                [device newBufferWithLength:spec.size() options:shared];
+            require(buffer != nil, "allocate compute input");
+            if (!spec.initial.empty())
+                std::memcpy(buffer.contents, spec.initial.data(), spec.initial.size());
+            [buffers addObject:buffer];
+        }
+        NSMutableArray<id<MTLTexture>>* images = [NSMutableArray array];
+        for (const auto& spec : fixture.images) {
+            auto* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:imageFormat(spec.format)
+                                            width:spec.width height:spec.height mipmapped:NO];
+            d.storageMode = MTLStorageModeShared;
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            auto texture = [device newTextureWithDescriptor:d];
+            require(texture != nil, "allocate compute texture");
+            if (!spec.initial.empty())
+                [texture replaceRegion:MTLRegionMake2D(0, 0, spec.width, spec.height) mipmapLevel:0
+                             withBytes:spec.initial.data() bytesPerRow:spec.row_bytes()];
+            [images addObject:texture];
+        }
+        id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoder];
+        for (const auto& step : fixture.steps) {
+            NSString* entry = @(step.entry);
+            NSError* error = nil;
+            id<MTLFunction> function = nil;
+            if (step.constants.empty()) {
+                function = [computeShaders newFunctionWithName:entry];
+            } else {
+                auto* constants = [MTLFunctionConstantValues new];
+                for (const auto& value : step.constants) {
+                    if (value.name.empty()) {
+                        [constants setConstantValue:value.bytes.data() type:MTLDataType(value.metal_data_type) atIndex:value.index];
+                    } else {
+                        NSString* name = [[NSString alloc] initWithBytes:value.name.data() length:value.name.size()
+                                                               encoding:NSUTF8StringEncoding];
+                        [constants setConstantValue:value.bytes.data() type:MTLDataType(value.metal_data_type) withName:name];
+                    }
+                }
+                function = [computeShaders newFunctionWithName:entry constantValues:constants error:&error];
+            }
+            require(function != nil, error.localizedDescription.UTF8String ?: step.entry);
+            auto pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+            require(pipeline && pipeline.threadExecutionWidth == 32, error.localizedDescription.UTF8String ?: "build compute pipeline");
+            [compute setComputePipelineState:pipeline];
+            for (unsigned i = 0; i < step.buffers.size(); ++i)
+                [compute setBuffer:step.buffers[i] >= 0 ? buffers[step.buffers[i]] : nil offset:0 atIndex:i];
+            for (unsigned i = 0; i < step.textures.size(); ++i)
+                [compute setTexture:images[step.textures[i]] atIndex:i];
+            for (auto amount : step.shared)
+                [compute setThreadgroupMemoryLength:amount.length atIndex:amount.index];
+            [compute dispatchThreadgroups:MTLSizeMake(step.groups[0],step.groups[1],step.groups[2])
+                    threadsPerThreadgroup:MTLSizeMake(step.local[0],step.local[1],step.local[2])];
+        }
+        [compute endEncoding];
+
+        std::array<uint32_t,64> pixels;
+        pixels.fill(0xabababab);
+        auto a = [device newBufferWithLength:sizeof(pixels) options:shared];
+        auto b = [device newBufferWithLength:sizeof(pixels) options:shared];
+        auto* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+        d.storageMode = MTLStorageModeShared;
+        auto texture = [device newTextureWithDescriptor:d];
+        auto texture2 = [device newTextureWithDescriptor:d];
+        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+        [blit fillBuffer:a range:NSMakeRange(0, sizeof(pixels)) value:0xab];
+        [blit copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:sizeof(pixels)];
+        [blit copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:32 sourceBytesPerImage:sizeof(pixels) sourceSize:MTLSizeMake(8,8,1)
+                     toTexture:texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+        [blit copyFromTexture:texture toTexture:texture2];
+        [blit fillBuffer:b range:NSMakeRange(0, sizeof(pixels)) value:0];
+        [blit copyFromTexture:texture2 sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,1)
+                      toBuffer:b destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:sizeof(pixels)];
+        [blit endEncoding];
+        PixelSurface image(64,32,false);
+        encodeRender(device, commands, shaders, makeTarget(device, image), false, false, false);
+
+        const auto before = readStats();
+        try { finish(commands); }
+        catch (const std::exception& e) { throw std::runtime_error(std::string(shape) + ": " + e.what()); }
+        const auto after = readStats();
+        require(after.compute == before.compute + 1 && after.dispatches == before.dispatches + fixture.steps.size() &&
+                after.blits == before.blits + 6 && after.renders == before.renders + 1 &&
+                (after.order & UINT64_C(0xffffffff)) == UINT64_C(0x12222223),
+                "mixed Metal encoder order did not match native compute, six blits, and render");
+        require(!std::memcmp(b.contents, pixels.data(), sizeof(pixels)), "GPU blit packet reference did not preserve its bytes");
+        printf("GB7.1 %s: %zu Direct dispatches, six blits, render\n", shape, fixture.steps.size());
+    }
+    printf("GB7.1 11/11 mixed Metal command buffers; zero Vulkan loads and submissions\n");
+}
+
+void rejectedCase(id<MTLDevice> device, bool timeout)
+{
+    auto queue = [device newCommandQueue];
+    auto commands = [queue commandBuffer];
+    if (!timeout) {
+        auto* descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
+        descriptor.visibilityResultBuffer = [device newBufferWithLength:4096 options:shared];
+        require([commands renderCommandEncoderWithDescriptor:descriptor] == nil, "unsupported render feature was accepted");
+        [commands commit];
+        [commands waitUntilCompleted];
+        require(commands.status == MTLCommandBufferStatusError && readStats().retired == 0, "unsupported Direct pass was submitted");
+        auto fresh = [queue commandBuffer];
+        finish(fresh);
+        puts("Unsupported pass failed before submit and left the queue usable");
+        return;
+    }
+    __block std::atomic<unsigned>* releases = new std::atomic<unsigned>(0);
+    @autoreleasepool {
+        void* pages = mmap(nullptr, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        require(pages != MAP_FAILED, "allocate imported test pages");
+        id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:pages length:16384 options:shared
+                                                 deallocator:^(void* address, NSUInteger length) {
+            ++*releases;
+            munmap(address, length);
+        }];
+        require(buffer != nil, "import lifetime fixture");
+        auto blit = [commands blitCommandEncoder];
+        [blit fillBuffer:buffer range:NSMakeRange(0, 16) value:0xff];
+        [blit endEncoding];
+        [commands commit];
+        [commands waitUntilCompleted];
+        require(commands.status == MTLCommandBufferStatusError, "timed-out command did not fail");
+        commands = nil;
+    }
+    require(releases->load() == 0 && readStats().blits == 1 && readStats().retired == 0,
+            "an unretired blit released its Metal owner");
+    auto next = [queue commandBuffer];
+    [next commit];
+    [next waitUntilCompleted];
+    require(next.status == MTLCommandBufferStatusError, "timed-out phase3 session accepted more work");
+    puts("Timed-out blit retained its imported Metal owner and invalidated the session");
+}
+
+void enqueueCase(id<MTLDevice> device)
+{
+    auto buffer = [device newBufferWithLength:16 options:shared];
+    auto queue = [device newCommandQueue];
+    auto first = [queue commandBuffer];
+    auto second = [queue commandBuffer];
+    auto fill = [&](id<MTLCommandBuffer> command, uint8_t byte) {
+        id<MTLBlitCommandEncoder> encoder = [command blitCommandEncoder];
+        [encoder fillBuffer:buffer range:NSMakeRange(0, 16) value:byte];
+        [encoder endEncoding];
+    };
+    fill(first, 0x26);
+    fill(second, 0xc8);
+    [first enqueue];
+    [second commit];
+    finish(first);
+    [second waitUntilCompleted];
+    require(second.status == MTLCommandBufferStatusCompleted &&
+            static_cast<uint8_t*>(buffer.contents)[0] == 0xc8 && readStats().retired == 2,
+            "command buffers retired out of their explicit enqueue order");
+    puts("Explicit queue order survived reverse commits");
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    @autoreleasepool {
+        try {
+            require(argc == 5, "usage: direct-bundle-host BUNDLE RENDER-METALLIB COMPUTE-METALLIB CASE");
+            const std::string_view scenario = argv[4];
+            const bool scanout = scenario == "bgra" || scenario == "hdr" || scenario == "msaa";
+            const bool legacy = scenario == "hybrid-master" || scenario == "hybrid-default";
+            auto setup = symbol<decltype(&piano_phase3_host_setup)>("piano_phase3_host_setup");
+            hostStats = symbol<decltype(&piano_phase3_host_stats)>("piano_phase3_host_stats");
+            offer = symbol<decltype(&piano_phase3_host_offer)>("piano_phase3_host_offer");
+            setup(scanout ? DirectHostMode::scanout : legacy ? DirectHostMode::legacy :
+                  scenario == "timeout" ? DirectHostMode::timeout : DirectHostMode::native);
+            NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
+            auto* plugin = dlopen(executable.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
+            require(plugin != nullptr, plugin ? "" : dlerror());
+            Class principal = NSClassFromString(@"NativeAdrenoMetalDevice");
+            require(principal != Nil, "bundle principal class");
+            id<MTLDevice> device = [[principal alloc] initWithAcceleratorPort:hostService];
+            if (scenario == "master") {
+                require(!device && !readStats().openAttempts && !readStats().icdLoads, "pure master switch opened a driver");
+                puts("Pure master switch performed zero accelerator opens and zero ICD loads");
+                return 0;
+            }
+            require(device != nil, "open c179 bundle over fake PianoA830");
+            if (legacy) {
+                const auto stats = readStats();
+                require(![device.name isEqualToString:@"Piano A830 Direct"] && stats.opens == stats.closes + 1 && icdMapped(),
+                        "hybrid master switch did not select the legacy device");
+                puts("Hybrid legacy device opened with a single live accelerator connection");
+                return 0;
+            }
+            require([device.name isEqualToString:@"Piano A830 Direct"] && device.registryID == hostService + 1,
+                    "bundle did not expose the native Metal device");
+            auto second = symbol<decltype(&piano_phase3_host_second_open_refused)>("piano_phase3_host_second_open_refused");
+            require(second() && readStats().openAttempts == 1, "second native GPU open reached IOKit");
+            if (scenario == "pure-default") {
+                finish([[device newCommandQueue] commandBuffer]);
+                puts("Pure Direct opened without opt-in environment variables");
+            } else if (scenario == "enqueue") {
+                enqueueCase(device);
+            } else if (scenario == "unsupported" || scenario == "timeout") {
+                rejectedCase(device, scenario == "timeout");
+            } else {
+                auto shaders = library(device, argv[2]);
+                if (scenario == "mixed")
+                    mixedCase(device, shaders, library(device, argv[3]));
+                else
+                    renderCase(device, shaders, scenario);
+            }
+            const auto stats = readStats();
+            require(stats.opens == 1 && stats.closes == 0 && stats.icdLoads == 0 && stats.legacy == 0,
+                    "Direct run opened another connection, loaded the ICD, or submitted Vulkan work");
+            require(!icdMapped(), "Vulkan ICD mapped");
+            printf("One 0x4147 open; zero Vulkan loads and submissions\n");
+            return 0;
+        } catch (const std::exception& error) {
+            fprintf(stderr, "FAIL %s\n", error.what());
+            return 1;
+        }
+    }
+}
