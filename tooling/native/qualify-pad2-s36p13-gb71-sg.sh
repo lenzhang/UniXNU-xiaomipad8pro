@@ -32,6 +32,7 @@ CPU_TUNABLES=(machdep.piano_cpufreq_fullopp=1 machdep.piano_cpufreq_perf=1
 METAL_TUNABLES=(machdep.piano_gpu_input_floor=1100 machdep.piano_gpu_ac_floor=1100
                machdep.piano_gpu_idle_votes=0 machdep.piano_gpu_sweep_ceiling=1100)
 PERF_MAX=machdep.piano_cpufreq_perf_max
+GPU_IDLE_HOLD=machdep.piano_gpu_ac_idle_hold_ms
 PS=/bin/ps
 PGREP=/usr/bin/pgrep
 MDUTIL=/usr/bin/mdutil
@@ -268,7 +269,7 @@ process_start() {
 quiesce() {
     local volume value pid start state command
     local indexing=()
-    local process='/Visual Studio Code[^/]*[.]app/Contents/|/Notes[.]app/Contents/|(^|/)(Code Helper[^/]*|ShipIt|copilot-runtime|WallpaperAerialsExt(ension)?|VTDecoderXPCService|Siri AI|Siri|SiriAIAgent|siriactionsd|assistantd|assistant_service|Weather|WeatherWidget|weatherd|replayd)([[:space:]]|$)'
+    local process='/Visual Studio Code[^/]*[.]app/Contents/|/Notes[.]app/Contents/|(^|/)(Code Helper[^/]*|ShipIt|copilot-runtime|WallpaperAerialsExt(ension)?|VTDecoderXPCService|Siri AI|Siri|SiriAIAgent|siriactionsd|assistantd|assistant_service|Weather|WeatherWidget|weatherd|NotificationCenter|replayd|mds_stores)([[:space:]]|$)'
     for volume in / /System/Volumes/Data; do
         value=$("$MDUTIL" -s "$volume") || return
         printf '%s\n' "$value" >> "$evidence/spotlight-before.txt"
@@ -298,11 +299,18 @@ quiesce() {
 }
 
 prepare_cpu_leg() {
+    local perf_max
     apply_tunables "$spool/cpu.saved" "${CPU_TUNABLES[@]}" || return
     quiesce || return
-    if "$SYSCTL" -n "$PERF_MAX" >/dev/null 2>&1; then
-        printf '%s 0\n' "$PERF_MAX" > "$spool/perf-max.saved" || return
-        write_tunable "$PERF_MAX" 1 || return
+    if perf_max=$("$SYSCTL" -n "$PERF_MAX" 2>/dev/null); then
+        case "$perf_max" in
+            0)
+                printf '%s 0\n' "$PERF_MAX" > "$spool/perf-max.saved" || return
+                write_tunable "$PERF_MAX" 1 || return
+                ;;
+            1) printf '%s already has an active lease.\n' "$PERF_MAX" ;;
+            *) return 1 ;;
+        esac
     else
         printf '%s unavailable. Running with the adaptive governor.\n' "$PERF_MAX"
     fi
@@ -337,6 +345,16 @@ restore_cpu_leg() {
     return "$rc"
 }
 
+prepare_metal_leg() {
+    prepare_cpu_leg || return
+    apply_tunables "$spool/metal.saved" "${METAL_TUNABLES[@]}" || return
+    if "$SYSCTL" -n "$GPU_IDLE_HOLD" >/dev/null 2>&1; then
+        apply_tunables "$spool/metal.saved" "$GPU_IDLE_HOLD=1500" || return
+    else
+        printf '%s unavailable. Using the kernel default idle timing.\n' "$GPU_IDLE_HOLD"
+    fi
+}
+
 run_bench_legs() {
     local phases=$1 pro=$2 rc=0
     if [[ $phases != metal ]]; then
@@ -347,11 +365,13 @@ run_bench_legs() {
             fail 'Could not restore CPU-leg settings.'
     fi
     if [[ $phases != cpu ]]; then
-        apply_tunables "$spool/metal.saved" "${METAL_TUNABLES[@]}" >> "$evidence/bench-conditions.txt" 2>&1 ||
-            fail 'Could not configure or verify Metal GPU settings.'
+        prepare_metal_leg >> "$evidence/bench-conditions.txt" 2>&1 ||
+            fail 'Could not configure or verify Metal settings and workload quiescence.'
         bench_phase metal "$pro" --gpu Metal || rc=1
         restore_tunables "$spool/metal.saved" >> "$evidence/restore-settings.log" 2>&1 ||
-            fail 'Could not restore Metal settings.'
+            fail 'Could not restore Metal GPU settings.'
+        restore_cpu_leg >> "$evidence/restore-settings.log" 2>&1 ||
+            fail 'Could not restore Metal CPU settings and background processes.'
     fi
     return "$rc"
 }
@@ -841,7 +861,7 @@ host_main() {
         [[ $lane == gb71 ]] || fail 'Benchmark options apply to the Geekbench qualifier.'
         case "$arg" in
             --no-upload) upload=offline ;;
-            --metal-only|--cpu)
+            --metal|--metal-only|--cpu)
                 [[ $phases == both ]] || fail 'Select one benchmark phase.'
                 if [[ $arg == --cpu ]]; then phases=cpu; else phases=metal; fi
                 ;;

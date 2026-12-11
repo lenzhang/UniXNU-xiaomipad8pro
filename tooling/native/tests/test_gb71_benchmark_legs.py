@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-RUNNER = Path(__file__).resolve().parents[1] / 'qualify-pad2-s36p12-gb71-sg.sh'
+RUNNER = Path(__file__).resolve().parents[1] / 'qualify-pad2-s36p13-gb71-sg.sh'
 FIXTURE = r'''
 source "$1"
 spool=$2
@@ -24,7 +24,14 @@ printf 'piano-arm-isa: cpu=0 midr=0 isar0=0 isar1=0 isar2=0\npfr0=0 pfr1=0\n' > 
 for setting in "${CPU_TUNABLES[@]}" "${METAL_TUNABLES[@]}"; do
     printf '7\n' > "$spool/${setting%%=*}"
 done
-if [[ $scenario != old ]]; then printf '0\n' > "$spool/$PERF_MAX"; fi
+if [[ $scenario != old ]]; then
+    printf '7\n' > "$spool/$GPU_IDLE_HOLD"
+    if [[ $scenario == active_lease ]]; then
+        printf '1\n' > "$spool/$PERF_MAX"
+    else
+        printf '0\n' > "$spool/$PERF_MAX"
+    fi
+fi
 fake_sysctl() {
     case $1 in
         -n) [[ -f $spool/$2 ]] && cat "$spool/$2" ;;
@@ -48,7 +55,7 @@ fake_mdutil() {
         rm -f "$file"
     fi
 }
-fake_pgrep() { printf '%s\n' 21 22 23 24 25 26 27; }
+fake_pgrep() { printf '%s\n' 21 22 23 24 25 26 27 28 29; }
 fake_ps() {
     local pid=$2 what=$4
     case $what in
@@ -60,7 +67,7 @@ fake_ps() {
             fi
             ;;
         comm=)
-            local names=(WallpaperAerialsExt VTDecoderXPCService 'Siri AI' Weather replayd WindowServer Weather)
+            local names=(WallpaperAerialsExt VTDecoderXPCService 'Siri AI' Weather replayd WindowServer Weather NotificationCenter mds_stores)
             printf '/System/Library/%s\n' "${names[pid-21]}"
             ;;
         state=)
@@ -86,21 +93,21 @@ expect() {
 bench_phase() {
     local setting
     echo "$1" >> "$spool/phases"
+    for setting in "${CPU_TUNABLES[@]}"; do expect "$setting"; done
+    if [[ $scenario != old ]]; then expect "$PERF_MAX=1"; fi
+    [[ $(tail -7 "$spool/signals") == $'-STOP 21\n-STOP 22\n-STOP 23\n-STOP 24\n-STOP 25\n-STOP 28\n-STOP 29' ]] || exit 92
+    [[ -e $spool/processes.saved && -e $spool/spotlight.saved ]] || exit 93
     if [[ $1 == cpu ]]; then
-        for setting in "${CPU_TUNABLES[@]}"; do expect "$setting"; done
         for setting in "${METAL_TUNABLES[@]}"; do expect "${setting%%=*}=7"; done
-        if [[ $scenario != old ]]; then expect "$PERF_MAX=1"; fi
-        [[ $(wc -l < "$spool/signals") -eq 5 ]] || exit 92
         case $scenario in
             signal) touch "$spool/reused"; kill -TERM "$$" ;;
             abort) exit 17 ;;
             failed_cpu) return 1 ;;
         esac
     else
-        expect "$PERF_MAX=0"
-        for setting in "${CPU_TUNABLES[@]}"; do expect "${setting%%=*}=7"; done
         for setting in "${METAL_TUNABLES[@]}"; do expect "$setting"; done
-        [[ ! -e $spool/processes.saved && ! -e $spool/spotlight.saved ]] || exit 93
+        if [[ $scenario != old ]]; then expect "$GPU_IDLE_HOLD=1500"; fi
+        if [[ $scenario == metal_signal ]]; then kill -TERM "$$"; fi
     fi
 }
 
@@ -108,14 +115,15 @@ trap bench_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 case $scenario in
-    old) run_bench_legs cpu 0 ;;
-    metal) run_bench_legs metal 0 ;;
+    old|metal|metal_signal|active_lease) run_bench_legs metal 0 ;;
     *) run_bench_legs both 1 ;;
 esac
 '''
 
 
 class BenchmarkLegs(unittest.TestCase):
+    QUIESCED = [21, 22, 23, 24, 25, 28, 29]
+
     def run_scenario(self, scenario, status, phases, stopped, resumed):
         with tempfile.TemporaryDirectory(prefix='gb71-legs-') as temp:
             root = Path(temp)
@@ -124,8 +132,8 @@ class BenchmarkLegs(unittest.TestCase):
             self.assertEqual(result.returncode, status, result.stdout + result.stderr)
             phase_log = root / 'phases'
             self.assertEqual(phase_log.read_text().splitlines() if phase_log.exists() else [], phases)
-            self.assertEqual((root / 'signals').read_text().splitlines(),
-                             [f'-STOP {pid}' for pid in stopped] + [f'-CONT {pid}' for pid in resumed])
+            signals = [f'-STOP {pid}' for pid in stopped] + [f'-CONT {pid}' for pid in resumed]
+            self.assertEqual((root / 'signals').read_text().splitlines(), signals * max(1, len(phases)))
             restore = (root / 'restore-settings.log').read_text()
             conditions = root / 'bench-conditions.txt'
             for pid in stopped:
@@ -135,8 +143,10 @@ class BenchmarkLegs(unittest.TestCase):
             self.assertFalse(list(root.glob('*.saved')))
             self.assertFalse(list(root.glob('index*')))
             writes = (root / 'writes').read_text()
-            if scenario in ('old', 'metal', 'stopped_abort'):
+            if scenario in ('old', 'stopped_abort', 'active_lease'):
                 self.assertNotIn('piano_cpufreq_perf_max', writes)
+                if scenario == 'active_lease':
+                    self.assertEqual((root / 'machdep.piano_cpufreq_perf_max').read_text(), '1\n')
             else:
                 self.assertEqual((root / 'machdep.piano_cpufreq_perf_max').read_text(), '0\n')
             for key in root.glob('machdep.piano_*'):
@@ -150,25 +160,31 @@ class BenchmarkLegs(unittest.TestCase):
                 self.assertIn('Running with the adaptive governor', (root / 'bench-conditions.txt').read_text())
 
     def test_cpu_then_metal(self):
-        self.run_scenario('both', 0, ['cpu', 'metal'], range(21, 26), range(21, 26))
+        self.run_scenario('both', 0, ['cpu', 'metal'], self.QUIESCED, self.QUIESCED)
 
     def test_older_kc(self):
-        self.run_scenario('old', 0, ['cpu'], range(21, 26), range(21, 26))
+        self.run_scenario('old', 0, ['metal'], self.QUIESCED, self.QUIESCED)
 
     def test_metal_only(self):
-        self.run_scenario('metal', 0, ['metal'], [], [])
+        self.run_scenario('metal', 0, ['metal'], self.QUIESCED, self.QUIESCED)
+
+    def test_metal_signal_restores_both_settings(self):
+        self.run_scenario('metal_signal', 143, ['metal'], self.QUIESCED, self.QUIESCED)
+
+    def test_metal_keeps_existing_perf_max_lease(self):
+        self.run_scenario('active_lease', 0, ['metal'], self.QUIESCED, self.QUIESCED)
 
     def test_sigterm_with_reused_pid(self):
-        self.run_scenario('signal', 143, ['cpu'], range(21, 26), [21, 23, 24, 25])
+        self.run_scenario('signal', 143, ['cpu'], self.QUIESCED, [21, 23, 24, 25, 28, 29])
 
     def test_abort(self):
-        self.run_scenario('abort', 17, ['cpu'], range(21, 26), range(21, 26))
+        self.run_scenario('abort', 17, ['cpu'], self.QUIESCED, self.QUIESCED)
 
     def test_interrupted_while_stopping(self):
         self.run_scenario('stopped_abort', 143, [], [21], [21])
 
     def test_failed_cpu_still_restores_before_metal(self):
-        self.run_scenario('failed_cpu', 1, ['cpu', 'metal'], range(21, 26), range(21, 26))
+        self.run_scenario('failed_cpu', 1, ['cpu', 'metal'], self.QUIESCED, self.QUIESCED)
 
 
 if __name__ == '__main__':
