@@ -1843,6 +1843,42 @@ static void dma_pool()
     const uint8_t zeros[sizeof input] = {};
     CHECK(!memcmp(dma + 1, zeros, sizeof zeros));
 }
+static void dma_copies()
+{
+    constexpr size_t kOffsets = 16, kMaxBytes = 4096, kGuard = 16;
+    constexpr size_t kBufferBytes = kGuard + kOffsets + kMaxBytes + kGuard;
+    alignas(16) uint8_t source[kBufferBytes], dest[kBufferBytes];
+    uint8_t reference[kBufferBytes];
+    uint32_t random = 1;
+    for (auto &byte : source) {
+        random = random * 1664525u + 1013904223u;
+        byte = static_cast<uint8_t>(random >> 24);
+    }
+    for (size_t src = 0; src < kOffsets; ++src) {
+        for (size_t dst = 0; dst < kOffsets; ++dst) {
+            const uint8_t *const from = source + kGuard + src;
+            uint8_t *const to = dest + kGuard + dst;
+            for (size_t bytes = 0; bytes <= kMaxBytes; ++bytes) {
+                memset(reference, 0xa5, sizeof reference);
+                memcpy(reference + kGuard + dst, from, bytes);
+                memset(dest, 0xa5, sizeof dest);
+                pf_dma_write(to, from, bytes);
+                const bool writeOk = !memcmp(dest, reference, sizeof dest);
+                memset(dest, 0xa5, sizeof dest);
+                pf_dma_read(to, from, bytes);
+                const bool readOk = !memcmp(dest, reference, sizeof dest);
+                CHECK(writeOk);
+                CHECK(readOk);
+                if (!writeOk || !readOk) {
+                    printf("DMA copy mismatch: source offset %zu, destination offset %zu, length %zu\n", src, dst, bytes);
+                    return;
+                }
+            }
+        }
+    }
+    pf_dma_write(nullptr, nullptr, 0);
+    pf_dma_read(nullptr, nullptr, 0);
+}
 // ---- the shell's sources and its lazy retry (the installed system: no FAT dsp_a, the staged copy arrives later) ----
 // A scripted shell: each open answers the next entry of the script (the last one repeats), its calls and the pauses are
 // counted, and a loop that lost its bound answers EPERM at the 1000th open: the count fails, the test never hangs.
@@ -1986,6 +2022,7 @@ int main(int argc, char **argv)
     builders();
     pool();
     dma_pool();
+    dma_copies();
     serve();
     rtld_reopen();
     uint8_t elf[kCalculatorSize];
