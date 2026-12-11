@@ -142,7 +142,7 @@ std::vector<Access> attachment_accesses(const Commands& commands, const RenderPa
         using L = tiler::LoadAction;
         using namespace tiler::pass_detail;
         if (attachment->backing.storage.buffer) {
-            const bool reads = attachment->load == L::Load;
+            const bool reads = attachment->load == L::Load || (!gmem && has_draws);
             const bool writes = stores(attachment->store) ||
                 (!gmem && (has_draws || attachment->load == L::Clear));
             if (reads || writes)
@@ -589,21 +589,38 @@ std::vector<uint32_t> lower_draws(Device& device, Commands& commands, Chunk& chu
             fragment = uploads.bind(pipeline, gfx::Program::Fragment, commands, pass, draw,
                                     feedback, depth_feedback, parameters);
         auto state = rop_state(draw, pass, pipeline, depth_feedback);
+        if (binning) {
+            // BV builds visibility before attachments are set up. Bypass
+            // depth/stencil with FS so BV doesn't consult stale tile state.
+            state.depth_stencil = {.depth_write_enabled = false};
+            state.shader = {false, false, false, false};
+            state.rasterizer.depth_plane = rop::DepthPlaneMode::Auto;
+        }
         const auto shader = pipeline.shaders->emit(binning ? gfx::Pass::Binning : gfx::Pass::Rendering,
                                                    vertex, fragment,
                                                    {draw.primitive_restart, draw.provoking_vertex_last,
                                                     state.blend.alpha_to_coverage, depth_feedback});
         // gfx exposes discard and depth export in ProgramInfo. Its output
         // control also tells ROP about sample-mask and stencil exports.
-        auto program_packets = std::span<const uint32_t>(shader);
-        a830::detail::Packet packet{};
-        while (a830::detail::read_packet(program_packets, packet)) {
-            if (!binning && packet.register_write && packet.id == REG_A6XX_RB_PS_OUTPUT_CNTL) {
-                const auto output = packet.payload.front();
-                state.shader.kills_fragments |= output & (A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_SAMPMASK |
-                                                         A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_STENCILREF);
-                break;
+        if (!binning) {
+            auto program_packets = std::span<const uint32_t>(shader);
+            a830::detail::Packet packet{};
+            bool forced_late = false, exports_stencil = false;
+            while (a830::detail::read_packet(program_packets, packet)) {
+                if (!packet.register_write)
+                    continue;
+                if (packet.id == REG_A6XX_RB_PS_OUTPUT_CNTL) {
+                    const auto output = packet.payload.front();
+                    exports_stencil = output & A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_STENCILREF;
+                    state.shader.kills_fragments |= exports_stencil ||
+                        (output & A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_SAMPMASK);
+                }
+                if (packet.id == REG_A6XX_RB_DEPTH_PLANE_CNTL)
+                    forced_late = packet.payload.front() == A6XX_LATE_Z;
             }
+            if (forced_late && (state.shader.writes_depth || depth_feedback || exports_stencil) &&
+                state.rasterizer.depth_plane == rop::DepthPlaneMode::Auto)
+                state.rasterizer.depth_plane = rop::DepthPlaneMode::ForceLateZ;
         }
         const uint32_t raster_groups = binning ?
             rop::kRopRasterizer | rop::kRopViewport | rop::kRopScissor | rop::kRopDepthStencil :
