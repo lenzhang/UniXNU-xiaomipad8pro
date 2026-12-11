@@ -623,7 +623,7 @@ probe_cdsp() {
 tablet_main() {
     local action=$1 ram_uuid=$4 upload=${5:-} phases=${6:-}
     spool=$2 stage_sums=$3 evidence="$2/evidence"
-    [[ $(id -u) == 0 && $("$SYSCTL" -n kern.uuid) == "$ram_uuid" ]] || fail 'Expected root on the packaged Step 3.6.11 RAM boot.'
+    [[ $(id -u) == 0 && $("$SYSCTL" -n kern.uuid) == "$ram_uuid" ]] || fail 'Expected root on the packaged Step 3.6.12 RAM boot.'
     valid_spool "$spool" && [[ -d $spool && ! -L $spool ]] || fail 'Invalid tablet spool.'
     case "$action" in
         apply)
@@ -780,7 +780,7 @@ host_main() {
     parent=$(cd "$(dirname "$0")/.." && pwd -P)
     if [[ ${parent##*/} == tooling ]]; then
         repo=$(cd "$parent/.." && pwd -P)
-        out="$repo/out/step36p11"
+        out="$repo/out/step36p12"
     else
         out=$parent
         repo=$(cd "$out/../.." && pwd -P)
@@ -840,7 +840,7 @@ host_main() {
     trap finish EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
-    printf 'Step 3.6.11 %s qualification, PID %s, %s\n' "$lane" "$$" "$run" > "$lock/owner"
+    printf 'Step 3.6.12 %s qualification, PID %s, %s\n' "$lane" "$$" "$run" > "$lock/owner"
     pre_boot=$(remote 40 "test \"\$(sysctl -n kern.uuid)\" = '$S32_UUID' &&
         test \"\$(shasum -a 256 '$STAGE/SHA256SUMS' | cut -d ' ' -f 1)\" = '$S3_SUMS' &&
         sysctl -n kern.bootsessionuuid") || fail 'Expected the installed step3.2 and s3 pair before RAM boot.'
