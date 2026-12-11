@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // DMA layout. Up to kSlots commands run concurrently, each in its own command slot: a request list entry, a command descriptor and a
 // data area (RootCommands.h keeps the geometry of each slot in a table).
-// Region A (one contiguous, cached allocation) holds slots 0..kRegionSlots-1: slot 0 keeps the original layout (its descriptor at
-// kUcdOffset, data at kDataOffset), the others follow. Offset 0 of region A holds the request list (UTRLBA) unless the list has a page
+// Region A (one contiguous, cached allocation) holds slots 0..kRegionSlots-1.
+// Slot 0's descriptor starts at kUcdOffset and its data starts at kDataOffset. Offset 0 of region A holds the request list (UTRLBA) unless the list has a page
 // of its own. The stream is not cache coherent and request list entries are 32 bytes, so two entries share a 64-byte line: with the
 // list in region A, slot s uses entry 2s (the CPU's clean of one entry must not write a stale copy over the controller's completion of
 // another). A list page mapped write-combined (not cached, as Linux's coherent DMA memory on this stream) lets slot s use entry s, so

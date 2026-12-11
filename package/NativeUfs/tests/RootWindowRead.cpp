@@ -55,7 +55,7 @@ Run readWith (uint64_t absolute, uint64_t bytes, uint64_t block, uint64_t count,
 int main ()
 {
   const uint64_t absolute = 0x12345000ULL, bytes = 64ULL << 20;
-  const uint32_t chunks[] = { 4096, kDataMax, 512U << 10, kXferMax };
+  const uint32_t chunks[] = { 4096, kDataMax, 512U << 10, 1U << 20, kXferMax };
   uint64_t seed = 1;
   auto next = [&seed] { seed = seed * 6364136223846793005ULL + 1442695040888963407ULL; return seed >> 33; };
   unsigned cases = 0;
@@ -94,6 +94,6 @@ int main ()
   assert (ufsReadWindow (ops, absolute, bytes, bytes / 512, 1, bounce.data ()).status == kIOReturnBadArgument);
   assert (ufsReadWindow (ops, absolute, bytes, 0, 8, nullptr).status == kIOReturnBadArgument);
   assert (ops.reads == 0);
-  printf ("PASS: window reads with bounces of 4 KiB, 128 KiB, 512 KiB and 1 MiB (%u cases): the same bytes and verified blocks as 128 KiB, "
+  printf ("PASS: window reads with bounces of 4 KiB, 128 KiB, 512 KiB, 1 MiB and 4 MiB (%u cases): the same bytes and verified blocks as 128 KiB, "
           "one device read per bounce, partial progress on a failed read; bad bounce sizes refused\n", cases);
 }

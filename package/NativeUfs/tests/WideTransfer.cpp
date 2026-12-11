@@ -128,35 +128,47 @@ void timeout (bool write, bool detached)
   assert (std::equal (oldB.begin (), oldB.end (), regionB) && std::equal (oldList.begin (), oldList.end (), list));
 }
 
-void mix ()
+void mix (unsigned reserve)
 {
   setup (kSlots);
-  gSlotReserve = 2;
+  gSlotReserve = reserve;
   constexpr unsigned detached = 12, split = 8;
   std::vector<UfsStoreOp> ops (detached + 2 * split);
   const uint32_t n = 4;
   memset (stage, kGuard, sizeof (stage));
+  const unsigned earlyRead = detached + 1;
+  bool retireEarly = false, live = false;
   for (unsigned i = 0; i < ops.size (); ++i) {
     const bool pipe = i < detached, write = pipe || i >= detached + split;
     const bool spare = !pipe && i != detached && i != detached + split;
     uint8_t *buffer = stage + i * n * kPage;
-    assert (hostStoreBegin (ops[i], kFirst + i * n, n, buffer, write, false, spare, pipe) == kIOReturnSuccess);
+    const uint64_t lba = kFirst + i * n;
+    const auto status = hostStoreBegin (ops[i], lba, n, buffer, write, false, spare, pipe);
+    if (status == kIOReturnBusy) {
+      assert (reserve == 4 && i + 1 == ops.size () && !retireEarly);
+      assert (hostStoreEnd (ops[earlyRead], &live) == kIOReturnSuccess && !live);
+      retireEarly = true;
+      assert (hostStoreBegin (ops[i], lba, n, buffer, write, false, spare, pipe) == kIOReturnSuccess);
+    } else {
+      assert (status == kIOReturnSuccess);
+    }
     assert (!pipe || ops[i].slot.index > 0);
     assert (m.lastPrds.size () == n);
-    for (unsigned j = 0; j < i; ++j) assert (ops[j].slot.index != ops[i].slot.index);
+    for (unsigned j = 0; j < i; ++j)
+      if (!retireEarly || j != earlyRead) assert (ops[j].slot.index != ops[i].slot.index);
   }
-  assert (gSlotsPeak == ops.size () && __builtin_popcount (gDetached) == detached);
+  assert (retireEarly == (reserve == 4));
+  assert (gSlotsPeak == ops.size () - retireEarly && __builtin_popcount (gDetached) == detached);
   const unsigned doors = m.doorbells;
   std::vector<uint8_t> ordinary (kPage);
   assert (hostRead4k (0, kFirst + 200, 1, ordinary.data ()) == kIOReturnSuccess && m.doorbells == doors + 1);
-  bool live = true;
   assert (ops[detached].slot.index == 0 && hostStoreEnd (ops[detached], &live) == kIOReturnSuccess && !live);
   assert (hostSlotLimitSet (1) == 1);
   assert (hostRead4k (0, kFirst + 201, 1, ordinary.data ()) == kIOReturnSuccess && m.lastSlot == 0);
   UfsStoreOp blocked;
   assert (hostStoreBegin (blocked, kFirst + 202, 1, stage, true, false, false, true) == kIOReturnBusy);
   for (unsigned i = ops.size (); i-- > 0;) {
-    if (i != detached) assert (hostStoreEnd (ops[i], &live) == kIOReturnSuccess && !live);
+    if (i != detached && (!retireEarly || i != earlyRead)) assert (hostStoreEnd (ops[i], &live) == kIOReturnSuccess && !live);
     const bool read = i >= detached && i < detached + split;
     const uint8_t byte = read ? 0x7b + ops[i].slot.index : kGuard;
     const uint8_t *start = stage + i * n * kPage;
@@ -171,7 +183,8 @@ int main ()
 {
   for (unsigned slots : {1U, 8U, 16U, 32U}) roundTrip (slots);
   for (bool write : {false, true}) for (bool detached : {false, true}) timeout (write, detached);
-  mix ();
+  mix (2);
+  mix (4);
   puts ("PASS: 4 MiB read/write, 1024 scattered PRDs, exact UTRD fields, 1/8/16/32-slot DMA bounds, four wide timeout cases");
-  puts ("PASS: 12 detached writes, 8 staged read lanes, 8 staged write lanes and ordinary I/O on the 32-slot transport");
+  puts ("PASS: 12 detached writes, 8 staged read lanes, 8 staged write lanes and ordinary I/O on the 32-slot transport with reserves of 2 and 4");
 }

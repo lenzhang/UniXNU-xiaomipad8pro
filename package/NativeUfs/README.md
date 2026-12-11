@@ -44,10 +44,12 @@ announced or a timeout of 1 to 8 ms; it always rechecks its own doorbell bit
 and status, so a lost interrupt costs time and never a command. Bring-up, the
 panic path, a system sleep's link commands and a caller that cannot block poll.
 
-Page-aligned buffers are read and written by DMA straight into their pages
-through a PRDT of up to 64 entries and 1 MiB per command; other buffers use the
-slot's 128 KiB data area. A command answered with BUSY or TASK SET FULL is sent
-again after a pause. Root window reads each take their own bounce buffer.
+The transport can DMA up to 4 MiB through 1024 PRDT entries per command.
+Eligible buffers have reachable whole pages and an owner that can retain them
+if DMA remains live after a timeout. Other buffers use the slot's 128 KiB
+data area. A command answered with BUSY or TASK SET FULL is sent again after a
+pause. Root window reads through the fallback path each take their own bounce
+buffer.
 
 `native_ufs_dme_get` reads UniPro attributes. The sheng link runs HS-G5 Rate A
 on two lanes in FAST mode, as the boot firmware leaves it.
@@ -105,9 +107,10 @@ ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 nativ
   `native-ufs-irq=1`. Host tests: `tests/RootCommands.cpp` (the encodings, the enable, the fallbacks),
   `tests/CompletionIrq.cpp` (the per-batch reset, the I-bit rule), `tests/RootPower.cpp` (the wake).
   [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §18.
-- Read path speed (opt-in, all off by default): `native-ufs-perf=1` (per-second timing with `native-ufs-iolog`),
-  `native-ufs-async=N` (read workers), `native-ufs-bounce=KiB` (up to 1 MiB per command), `native-ufs-maxio=KiB`,
-  `native-ufs-nap=US`, `native-ufs-direct=1` (DMA into the client's pages), `native-ufs-fast=1`.
+- Read path controls include `native-ufs-perf=1` (per-second timing with `native-ufs-iolog`),
+  `native-ufs-async=N` (read workers), `native-ufs-bounce=KiB` (up to 4 MiB per command), `native-ufs-maxio=KiB`
+  (read limit, 4096 by default), `native-ufs-nap=US`, `native-ufs-direct=1` (DMA into the client's pages), and
+  `native-ufs-fast=1`.
 - Device state (every boot: `ufs-state:`, `ufs-clocks:`, `perf link:` lines) and `native-ufs-wb=1` (WriteBooster on as Linux
   `ufshcd_configure_wb`): [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §14.
   [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §13.
