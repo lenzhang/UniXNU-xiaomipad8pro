@@ -15,7 +15,7 @@ re-zero) is dropped and piano-rtc=1 kept, so k27 0060 dates the boot from the PM
 (3738 B and 179 tokens after adding the renamed ArmCpu selector). The stage-2 set is the REA's nine tokens
 (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0 piano-dark-idle=15 piano-sleep-sched=1,
-+169 B over the base). The CPU overrides request the guarded 100 C junction trip and enable WALT.
++169 B over the base). The CPU overrides select the 105 C junction trip, enable WALT and arm per-core clock measurement.
 The prune fits the profile below its 3900 B target and the kernel's 4095 B limit (PIANO_BOOT_ARGS_SIZE - 1).
 
 The prune: every token on the base line that tooling/k27/args-governed-defaults.txt governs (its
@@ -135,7 +135,7 @@ STAGE2 = ('piano-sleep-state=3', 'piano-sleep-rpmh=1', 'piano-llcc-island-live=1
           'piano-gpu-sleep-ddr=1', 'piano-wcn-sleep-release=1', 'piano-sleep-usb=0', 'piano-dark-idle=15',
           'piano-sleep-sched=1')
 
-CPU_OVERRIDES = ('piano-cpufreq-hot=100', 'piano-cpufreq-walt=1')
+CPU_OVERRIDES = ('piano-cpufreq-hot=105', 'piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1')
 
 # Tokens that leave the profile because their reader's default is now the design's choice. Unlike the prune this is a
 # change of value, not a value-neutral drop (IMPL-WP8): the record names them under 'retired'.

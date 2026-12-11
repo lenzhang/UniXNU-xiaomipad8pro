@@ -10,7 +10,7 @@ The daily line includes the stage-2 deep-sleep set from the L2 sleep REA and the
 - the stage-2 set: all nine tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1
   piano-gpu-suspend=1 piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-sleep-usb=0
   piano-dark-idle=15 piano-sleep-sched=1), each exactly once with the exact value;
-- the CPU overrides: the profile and builder edits carry piano-cpufreq-hot=100 and piano-cpufreq-walt=1
+- the CPU overrides: the profile and builder edits carry the 105 C trip, WALT and the clock verifier
   once each, replacing the historical c17 values of 95 and 0;
 - the prune's soundness: every dropped name is a governed row of tooling/k27/args-governed-defaults.txt
   whose installed value equals the value the line carried (the checker tooling/k27/check-args-defaults.py
@@ -124,7 +124,7 @@ class M2SleepArgs(unittest.TestCase):
             names = [boot_args.name_of(token) for token in line.split()]
             self.assertEqual(len(names), len(set(names)), 'a duplicated argument name')
 
-    def test_prime_defaults_and_cool_skin_cpu_overrides(self):
+    def test_prime_defaults_and_cpu_overrides(self):
         defaults = {
             'piano-oryon-topology': '1',
             'piano-oryon-prime-first': '1',
@@ -140,10 +140,11 @@ class M2SleepArgs(unittest.TestCase):
         self.assertIn(['piano-cpufreq-walt', 'E', '0'], rows)
         self.assertIn('piano-cpufreq-hot=95', self.base)
         self.assertIn('piano-cpufreq-walt=0', self.base)
-        self.assertEqual(self.names.get('piano-cpufreq-hot'), ['100'])
+        self.assertEqual(self.names.get('piano-cpufreq-hot'), ['105'])
         self.assertEqual(self.names.get('piano-cpufreq-walt'), ['1'])
+        self.assertEqual(self.names.get('piano-cpufreq-sweep'), ['1'])
         self.assertEqual(self.record['builder']['--arg'],
-                         [*m2.STAGE2, 'piano-cpufreq-hot=100', 'piano-cpufreq-walt=1'])
+                         [*m2.STAGE2, 'piano-cpufreq-hot=105', 'piano-cpufreq-walt=1', 'piano-cpufreq-sweep=1'])
 
     def test_preset_coupled_gpu_tokens_retained(self):
         base = {boot_args.name_of(x): x.partition('=')[2] for x in self.base}
