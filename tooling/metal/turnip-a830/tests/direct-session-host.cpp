@@ -683,15 +683,21 @@ void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, c
             }
             const unsigned ib_before = test.native_submits;
             const unsigned dispatches_before = test.native_dispatches;
+            const unsigned legacy_before = test.legacy_submits;
             [commands commit];
             [commands waitUntilCompleted];
             if (commands.status != MTLCommandBufferStatusCompleted)
                 throw std::runtime_error(std::string(name) + ": " +
                     (commands.error.localizedDescription.UTF8String ?: "bundle command buffer failed"));
-            if (test.native_submits != ib_before + 1 ||
-                test.native_dispatches != dispatches_before + fixture.steps.size() ||
-                (mixed && test.last_legacy <= test.last_native))
-                throw std::runtime_error(std::string(name) + " did not submit one ordered native batch");
+            if (direct) {
+                if (test.native_submits != ib_before + 1 ||
+                    test.native_dispatches != dispatches_before + fixture.steps.size() ||
+                    (mixed && test.last_legacy <= test.last_native))
+                    throw std::runtime_error(std::string(name) + " did not submit one ordered native batch");
+            } else if (test.legacy_submits <= legacy_before || test.native_submits != ib_before ||
+                       test.native_dispatches != dispatches_before) {
+                throw std::runtime_error(std::string(name) + " did not submit through Turnip");
+            }
         }
         const char *rt = getenv("PIANO_METAL_DIRECT_RT");
         const bool expected = rt && !strcmp(rt, "1");
@@ -706,7 +712,9 @@ void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, c
                     "RT resource did not use the reserved acceleration structure heap");
         }
         require(test.opens == 1 && test.closes == 0, "c179 compute reopened the GPU connection");
-        std::cout << "c179 bundle borrowed one connection, one native IB each for 11 shapes, G13 device/pipeline=32, RT=" << expected << '\n';
+        std::cout << "11/11 Geekbench-shaped Metal fixtures submitted through "
+                  << (direct ? "Direct (one ordered native IB each)" : "Turnip")
+                  << ", one connection, G13 device/pipeline=32, RT=" << expected << '\n';
     }
 }
 } // namespace

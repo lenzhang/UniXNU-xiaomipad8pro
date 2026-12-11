@@ -53,6 +53,8 @@ if [ "$#" = 5 ]; then
   executable="$5/Contents/MacOS/NativeAdrenoMetal"
   bundle_icd="$5/Contents/MacOS/libvulkan_freedreno.dylib"
   fixture="$(dirname "$library")/gb71_compute.metallib"
+  "${host_env[@]}" PIANO_METAL_DIRECT_COMPUTE=0 PIANO_METAL_DIRECT_RT=0 \
+    "$host" "$bundle_icd" "$executable" "$out/cache" "$fixture"
   for rt in 0 1; do
     "${host_env[@]}" "${on[@]}" PIANO_METAL_DIRECT_RT="$rt" "$host" "$bundle_icd" "$executable" "$out/cache" "$fixture"
   done
