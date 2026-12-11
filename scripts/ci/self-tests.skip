@@ -132,6 +132,7 @@ tooling/k27/test-vm-core.py                             # INPUT: takes a local r
 tooling/ir/test-build-irlib.py                          # INPUT: the mini build reads the local irext fixture backups the public repo does not carry
 tooling/native/piano-remote/tests/run-engine-host.sh    # INPUT: the mini IR build reads the local irext fixture backups the public repo does not carry
 tooling/native/piano-remote/tests/run-app-host.sh       # INPUT: needs a built IR library (out/ir/irlib.bin or irlib-mini.bin)
+tooling/metal/turnip-a830/test-direct-session-host.sh   # ARGS: needs built arm64e ICD, direct dylib, Mesa source and output directory
 tooling/metal/turnip-a830/test-cmdq-host.sh             # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)
 tooling/metal/turnip-a830/test-oop-compiler-host.sh     # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)
 tooling/metal/turnip-a830/test-targetarch-host.sh       # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)

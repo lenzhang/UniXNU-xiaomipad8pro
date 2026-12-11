@@ -1,0 +1,392 @@
+/* SPDX-License-Identifier: MIT */
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "NBDirectComputeEngine.hpp"
+#include "NativeAdrenoDirectShared.h"
+#include "gb71_fixture.hpp"
+#include "texture.hpp"
+#include "transport.hpp"
+
+#include <algorithm>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+
+namespace direct = piano::a830;
+using namespace piano::a830;
+using namespace piano::a830::gb71;
+
+static void require(bool condition, const char* message)
+{
+    if (!condition)
+        throw std::runtime_error(message);
+}
+
+// Stand-ins for the bridge's objects. Their buffers and images live in the
+// mock KMD's legacy IOVA range, not in the native arena.
+struct NmbBuffer { Buffer buffer; };
+struct NmbTexture { Buffer buffer; NativeAdrenoDirectImage image; };
+struct NmbTextureDescriptor { uint64_t format, width, height; };
+struct NmbSamplerDescriptor {
+    uint64_t s_address, t_address, max_anisotropy, min_filter, mag_filter, normalized;
+    float lod_min, lod_max;
+};
+struct DirectPipeline;
+struct DirectConstant {
+    uint32_t index, type;
+    std::string name;
+    std::vector<std::byte> bytes;
+};
+
+@interface NBBuffer : NSObject {
+@public
+    NmbBuffer resource;
+}
+- (NmbBuffer *)handle;
+- (NSUInteger)length;
+@end
+@implementation NBBuffer
+- (NmbBuffer *)handle { return &resource; }
+- (NSUInteger)length { return resource.buffer.size(); }
+@end
+
+@interface NBTexture : NSObject {
+@public
+    NmbTexture resource;
+}
+@property(nonatomic) NmbTextureDescriptor descriptor;
+@property(nonatomic) uint32_t pvrtc;
+- (NmbTexture *)handle;
+@end
+@implementation NBTexture
+- (NmbTexture *)handle { return &resource; }
+@end
+
+@interface NBLibrary : NSObject
+@property(nonatomic,strong) NSData *rawAir;
+@end
+@implementation NBLibrary
+@end
+
+@interface NBFunction : NSObject
+@property(nonatomic,strong) NBLibrary *library;
+@property(nonatomic,copy) NSString *name, *bitcodeName;
+@property(nonatomic) MTLFunctionType functionType;
+@property(nonatomic) std::vector<DirectConstant> directConstants;
+@end
+@implementation NBFunction
+@end
+
+@interface NBComputePipeline : NSObject
+@property(nonatomic) std::shared_ptr<DirectPipeline> directSource;
+- (NSUInteger)maxTotalThreadsPerThreadgroup;
+@end
+@implementation NBComputePipeline
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
+@end
+
+@interface NBSampler : NSObject
+@property(nonatomic) NmbSamplerDescriptor descriptor;
+@end
+@implementation NBSampler
+@end
+
+struct NmbEncoder {
+    struct Lease {
+        uintptr_t context;
+        bool (*run)(uintptr_t);
+        void (*release)(uintptr_t);
+        ~Lease() { release(context); }
+    };
+    std::vector<std::function<bool()>> steps;
+    size_t native_steps = 0;
+    bool allow_native = true;
+
+    void finish()
+    {
+        for (const auto& step : steps)
+            require(step(), "ordered command buffer step failed");
+        steps.clear();
+    }
+};
+
+static int nmb_compute_direct(NmbEncoder *encoder, uintptr_t context,
+                              bool (*run)(uintptr_t), void (*release)(uintptr_t))
+{
+    auto lease = std::shared_ptr<NmbEncoder::Lease>(new NmbEncoder::Lease{context, run, release});
+    if (!encoder->allow_native)
+        return 0;
+    encoder->steps.emplace_back([lease] { return lease->run(lease->context); });
+    ++encoder->native_steps;
+    return 1;
+}
+
+static uint64_t nmb_buffer_direct_address(const NmbBuffer *buffer) { return buffer->buffer.gpu_address(); }
+static uint64_t nmb_texture_direct_image(const NmbTexture *texture) { return reinterpret_cast<uint64_t>(texture); }
+static NSData *functionBitcode(NBFunction *) { return nil; }
+static bool directImage(uint64_t raw, NativeAdrenoDirectImage *out)
+{
+    if (!raw)
+        return false;
+    *out = reinterpret_cast<const NmbTexture *>(raw)->image;
+    return true;
+}
+static auto gDirectImage = directImage;
+static NBDirectComputeEngine *gDirect;
+static bool gDirectCompute = true, gDirectRT = true;
+
+#include "DirectCompute.inc"
+
+struct Session {
+    explicit Session(detail::MockOptions options = {})
+    {
+        io = detail::make_mock(options);
+        require(io->query(NativeAdrenoMethodGetDeviceInfo, info) == kIOReturnSuccess, "mock device info");
+        require(native_adreno_direct_partition(info.va_start, info.va_size, 16384, &base, &bytes),
+                "split mock device info aperture");
+        SharedTransport callbacks{io.get(),
+            +[](void *context, unsigned method, const void *in, size_t in_bytes,
+                void *out, size_t *out_bytes) {
+                return static_cast<detail::Transport *>(context)->call(method, in, in_bytes, out, out_bytes);
+            },
+            +[](void *context, unsigned token, bool coherent, uintptr_t *address, size_t *bytes) {
+                return static_cast<detail::Transport *>(context)->map_cpu(token, coherent, *address, *bytes);
+            },
+            +[](void *context, unsigned token, uintptr_t address) {
+                return static_cast<detail::Transport *>(context)->unmap_cpu(token, address);
+            },
+            io};
+        legacy = std::make_unique<Engine>(callbacks, IovaWindow{info.va_start, base - info.va_start});
+        native = NBDirectComputeEngine::create_if_enabled(callbacks, {base, bytes});
+        require(bool(native), "enable the native frontend with PIANO_METAL_DIRECT_COMPUTE=1");
+        gDirect = native.get();
+    }
+
+    ~Session() { gDirect = nullptr; }
+
+    NBBuffer *buffer(size_t length)
+    {
+        auto *object = [NBBuffer new];
+        object->resource.buffer = legacy->allocate(length);
+        return object;
+    }
+
+    NBTexture *texture(const ImageData& data)
+    {
+        auto layout = detail::image_layout(info.chip_id, data.format, data.width, data.height, 0);
+        NBTexture *object = [NBTexture new];
+        const auto allocation = legacy->allocate(layout->layout.size);
+        auto& resource = object->resource;
+        resource.buffer = allocation;
+        resource.image.address = allocation.gpu_address();
+        resource.image.bytes = allocation.size();
+        resource.image.width = data.width;
+        resource.image.height = data.height;
+        resource.image.row_bytes = layout->layout.pitch0;
+        resource.image.writable = true;
+        const auto sampled = detail::image_descriptor(*layout, allocation.gpu_address(), false);
+        const auto storage = detail::image_descriptor(*layout, allocation.gpu_address(), true);
+        std::ranges::copy(sampled, resource.image.sampled);
+        std::ranges::copy(storage, resource.image.storage);
+        MTLPixelFormat format;
+        switch (data.format) {
+        case PixelFormat::r16_float: format = MTLPixelFormatR16Float; break;
+        case PixelFormat::r16_uint: format = MTLPixelFormatR16Uint; break;
+        case PixelFormat::rg16_float: format = MTLPixelFormatRG16Float; break;
+        case PixelFormat::rgba8_uint: format = MTLPixelFormatRGBA8Uint; break;
+        case PixelFormat::r32_float: format = MTLPixelFormatR32Float; break;
+        case PixelFormat::r32_uint: format = MTLPixelFormatR32Uint; break;
+        default: throw std::logic_error("unexpected fixture texture format");
+        }
+        resource.image.metal_format = uint32_t(format);
+        object.descriptor = {format, data.width, data.height};
+        return object;
+    }
+
+    uint64_t base = 0, bytes = 0;
+    NativeAdrenoAbiDeviceInfo info{};
+    std::shared_ptr<detail::Transport> io;
+    std::unique_ptr<Engine> legacy;
+    std::unique_ptr<NBDirectComputeEngine> native;
+};
+
+static NBComputePipeline *pipeline(NSData *air, const Step& step)
+{
+    auto *function = [NBFunction new];
+    function.library = [NBLibrary new];
+    function.library.rawAir = air;
+    function.functionType = MTLFunctionTypeKernel;
+    function.name = @(step.entry);
+    std::vector<DirectConstant> constants;
+    for (const auto& value : step.constants)
+        constants.push_back({value.index, value.metal_data_type, std::string(value.name),
+                             {value.bytes.begin(), value.bytes.end()}});
+    function.directConstants = std::move(constants);
+    auto *state = [NBComputePipeline new];
+    state.directSource = directPipeline(function);
+    return state;
+}
+
+static std::array<uint64_t, 3> dispatch_size(direct::Size size) { return {size[0], size[1], size[2]}; }
+
+static void verify_routing(const Fixture& fixture, NSData *air)
+{
+    size_t dispatched = 0;
+    using Trace = std::pair<const Fixture&, size_t&>;
+    Trace trace{fixture, dispatched};
+    Session session({.context = &trace, .complete = +[](void *context, const detail::MockDispatch& pm4) {
+        auto& [fixture, count] = *static_cast<Trace *>(context);
+        const auto& step = fixture.steps.at(count++);
+        require(pm4.local == step.local && pm4.groups == step.groups, "routed native dispatch dimensions");
+        require(pm4.dependency_barrier == step.dependency, "routed native dispatch UCHE dependency");
+        for (unsigned slot = 0; slot < step.buffers.size(); ++slot)
+            if (step.buffers[slot] >= 0)
+                require(pm4.arguments[slot].bytes.size() == fixture.buffers[step.buffers[slot]].size(),
+                        "routed native buffer range");
+        require(pm4.images.size() >= step.textures.size(), "routed native texture descriptors");
+    }});
+    NSMutableArray<NBBuffer *> *buffers = [NSMutableArray array];
+    std::optional<Heap> heap;
+    constexpr size_t stride = 16 * 1024;
+    if (fixture.heap)
+        heap = session.legacy->allocate_heap(fixture.buffers.size() * stride);
+    for (size_t i = 0; i < fixture.buffers.size(); ++i) {
+        auto *object = [NBBuffer new];
+        const auto& data = fixture.buffers[i];
+        object->resource.buffer = heap ? heap->new_buffer(data.alias.value_or(i) * stride, data.size())
+                                       : session.legacy->allocate(data.size());
+        std::ranges::copy(data.initial, object->resource.buffer.contents().begin());
+        [buffers addObject:object];
+    }
+    NSMutableArray<NBTexture *> *textures = [NSMutableArray array];
+    for (const auto& image : fixture.images)
+        [textures addObject:session.texture(image)];
+
+    NmbEncoder ordered;
+    DirectEncoder native;
+    for (const auto& step : fixture.steps) {
+        native.pipeline = pipeline(air, step);
+        native.buffers = {};
+        native.textures = {};
+        native.threadgroup = {};
+        for (unsigned slot = 0; slot < step.buffers.size(); ++slot)
+            if (step.buffers[slot] >= 0)
+                native.buffers[slot].buffer = buffers[step.buffers[slot]];
+        for (unsigned slot = 0; slot < step.textures.size(); ++slot)
+            native.textures[slot] = textures[step.textures[slot]];
+        for (const auto& amount : step.shared)
+            native.threadgroup[amount.index] = amount.length;
+        require(native.dispatch(&ordered, dispatch_size(step.groups), dispatch_size(step.local), false) == 1,
+                "a GB7.1 dispatch fell back from the production frontend router");
+    }
+    require(ordered.native_steps == 1 && dispatched == 0, "native work did not stay batched until submit");
+    ordered.finish();
+    require(dispatched == fixture.steps.size(), "one fence did not retire every GB7.1 dispatch");
+}
+
+static void verify_partition()
+{
+    Session session;
+    const auto native = session.native->new_buffer(4096);
+    const auto legacy = session.legacy->allocate(4096);
+    require(native.gpu_address() >= session.base &&
+            native.gpu_address() + native.size() <= session.base + session.bytes,
+            "direct allocation left its window");
+    require(legacy.gpu_address() + legacy.size() <= session.base, "legacy allocation hit the direct aperture");
+    auto owner = std::make_shared<unsigned>(1);
+    auto alias = session.native->borrow_buffer(legacy.gpu_address(), legacy.size(), owner);
+    require(alias.gpu_address() == legacy.gpu_address() && alias.contents().empty(),
+            "borrowing changed the GPU address or mapped a new CPU alias");
+    for (uint64_t bad : {session.base - 4, session.base, UINT64_MAX - 3, session.info.va_start - 4}) {
+        try {
+            (void)session.native->borrow_buffer(bad, 8, owner);
+            throw std::runtime_error("accepted an address outside the legacy window");
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    uint64_t base, bytes;
+    require(!native_adreno_direct_partition(UINT64_MAX - 16383, 32768, 16384, &base, &bytes),
+            "accepted an overflowing VA window");
+    require(!native_adreno_direct_partition(32768, 16384, 16384, &base, &bytes),
+            "accepted a window too small for the aligned reservation");
+    require(native_adreno_direct_partition(36864, 98304, 16384, &base, &bytes) &&
+            base % 16384 == 0 && base + bytes == 36864 + 98304,
+            "subdividing a 4 KiB-aligned client aperture lost its tail");
+}
+
+static void verify_mixed(NSData *air)
+{
+    unsigned retired = 0;
+    Session session({.context = &retired, .complete = +[](void *context, const detail::MockDispatch& dispatch) {
+        auto& completed = *static_cast<unsigned *>(context);
+        require(dispatch.dependency_barrier == (completed == 1), "native/legacy dependency barrier");
+        uint32_t input = 0;
+        memcpy(&input, dispatch.arguments[0].bytes.data(), sizeof(input));
+        ++input;
+        memcpy(dispatch.arguments[1].bytes.data(), &input, sizeof(input));
+        ++completed;
+    }});
+    auto *source = session.buffer(64), *middle = session.buffer(64), *end = session.buffer(64);
+    auto at = [](NBBuffer *buffer) { return reinterpret_cast<uint32_t *>(buffer->resource.buffer.contents().data()); };
+    *at(source) = 10;
+    const auto fixture = make_fixture("background-blur");
+    const auto& first = fixture.steps.front();
+    auto *state = pipeline(air, first);
+    auto *fallback = [NBComputePipeline new];
+    NmbEncoder ordered;
+    DirectEncoder native;
+    auto *parameters = session.buffer(fixture.buffers[5].size());
+    std::ranges::copy(fixture.buffers[5].initial, parameters->resource.buffer.contents().begin());
+    native.buffers[4].buffer = parameters;
+    auto encode = [&](NBComputePipeline *kernel, NBBuffer *in, NBBuffer *out) {
+        native.pipeline = kernel;
+        native.buffers[0].buffer = in;
+        native.buffers[1].buffer = out;
+        return native.dispatch(&ordered, dispatch_size(first.groups), dispatch_size(first.local), false);
+    };
+    require(encode(state, source, middle) == 1, "native prefix");
+    require(encode(state, middle, end) == 1, "native dependency");
+    require(encode(fallback, end, middle) == 0, "archive pipeline must reach Turnip");
+    native.batch.reset();
+    ordered.steps.emplace_back([=, &retired] {
+        require(retired == 2 && *at(end) == 12, "legacy compute saw unretired native data");
+        *at(middle) = *at(end) * 2;
+        return true;
+    });
+    ordered.steps.emplace_back([=] {
+        require(*at(middle) == 24, "blit saw stale fallback output");
+        memcpy(at(source), at(middle), 64);
+        return true;
+    });
+    ordered.allow_native = false;
+    require(encode(state, source, end) == 0, "unavailable host step must fall back");
+    ordered.allow_native = true;
+    require(encode(state, source, end) == 1, "native suffix");
+    require(ordered.native_steps == 2 && retired == 0 && *at(source) == 10, "mixed work ran before commit");
+    ordered.finish();
+    require(retired == 3 && *at(end) == 25 && *at(source) == 24, "mixed buffer content was corrupted");
+}
+
+int main(int argc, char **argv)
+{
+    @autoreleasepool {
+        try {
+            require(argc == 3, "usage: bundle-tests fixture metallib");
+            const std::string_view test = argv[1];
+            NSData *air = [NSData dataWithContentsOfFile:@(argv[2])];
+            require(air.length > 0, "missing GB7.1 metallib");
+            if (test == "partition")
+                verify_partition();
+            else if (test == "mixed")
+                verify_mixed(air);
+            else
+                verify_routing(make_fixture(test), air);
+            return 0;
+        } catch (const std::exception& failure) {
+            std::cerr << failure.what() << '\n';
+            return 1;
+        }
+    }
+}
