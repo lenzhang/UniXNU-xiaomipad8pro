@@ -171,8 +171,9 @@ struct Dp {
   volatile uint64_t exceptionLinksReturned = 0, exceptionLinksConsumed = 0, exceptionReturnFull = 0;
   volatile int reoAging = -1;          // programmed state, or -1 before ring programming
   // A received MSDU the hardware spread over more than one buffer goes on in the next entry of the same ring (its msdu_continuation
-  // bit). Each ring that delivers frames remembers whether its previous buffer went on: one flag each, so a buffer released on
-  // WBM2SW3 neither ends nor begins a chain of REO2SW1's. Cleared with the rest of the data path (renew, WifiHw.h).
+  // bit). REO2SW1 remembers, entry by entry, whether its previous buffer went on, the entries it cannot read included. WBM2SW3
+  // has a flag of its own, so a buffer released there never ends nor begins a chain of REO2SW1's; the release entries carry no
+  // continuation bit here, so that flag is never set. Cleared with the rest of the data path (renew, WifiHw.h).
   bool rxContinuationReo = false, rxContinuationRel = false;
 
   DpRingActivity &activity(DpMsiRing ring) { return ringActivity[unsigned(ring)]; }
@@ -856,12 +857,17 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
       }
       const uint32_t cookie = cookieOf(e);
       HttRx *rx = dp.rx;
+      // The ring's chain memory follows every buffer entry, read or not: a first buffer the cookie check turns away, or one
+      // without a mapping, began its MSDU all the same, so the buffer after it is never taken for a frame.
+      const bool continuation = (msdu & kDpMsduContinuation) != 0;
       if (!rx || cookie + 1 >= kRxRefillEntries || addrOf(e) != rx->refillBus[cookie]) {
+        dp.rxContinuationReo = continuation;
         ++dp.st.rxBadCookie;
         continue;
       }
       RxBufferView buffer{rx->refillVa[cookie], rx->refillCache};
-      if (buffer.va) deliverBuffer(dp, buffer, (msdu & kDpMsduContinuation) != 0, dp.rxContinuationReo, deliver, observe);
+      if (buffer.va) deliverBuffer(dp, buffer, continuation, dp.rxContinuationReo, deliver, observe);
+      else dp.rxContinuationReo = continuation;
       // the buffer goes back into the refill ring whatever its frame was
       if (httRefillPost(*rx, cookie)) ++dp.st.rxRecycled;
       else ++dp.st.rxRecycleFull;

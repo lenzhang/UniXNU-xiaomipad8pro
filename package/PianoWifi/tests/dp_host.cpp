@@ -3,8 +3,9 @@
 // reads them, the idle link list, the reorder unit's set-up, the receive ring selection message, a received MSDU read out of
 // its buffer (an EAPOL frame and an Ethernet one, each delivered and its buffer posted again), the frames that must not be
 // delivered (not done, errors, null data, a bad cookie, a link descriptor), the subframes of an A-MSDU each delivered, an MSDU
-// over more than one buffer dropped whole (its last buffer included, each ring's chains apart), the release rings' buffers given
-// back, a frame sent (every field of its descriptor) and its completion, and the transmit side's limits.
+// over more than one buffer dropped whole (its last buffer included, each ring's chains apart, the entries the ring cannot
+// read included), the release rings' buffers given back, a frame sent (every field of its descriptor) and its completion, and
+// the transmit side's limits.
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. dp_host.cpp -o /tmp/dp_host && /tmp/dp_host
 #include "WifiDp.h"
 #include <cstdio>
@@ -594,6 +595,48 @@ int main()
     CHECK(dpPoll(dp, io, deliver, observe) == 2);
     CHECK(got.size() == 1 && got[0].kind == kDpRxEapol && got[0].bytes == eapol);
     CHECK(dp.st.rxMulti == multi + 2 && dp.st.rxFrames == frames + 1 && !dp.rxContinuationReo);
+  }
+  // ---- an entry the receive ring cannot read still has its place in a chain: a first buffer whose entry names an address that is
+  // not its cookie's, or one without a mapping, began its MSDU all the same, and the buffer after it (its last one, a whole frame
+  // to the descriptor) is not delivered; a last buffer that cannot be read ends its chain all the same
+  auto wrongAddress = [&](uint32_t cookie) {   // the entry just pushed names an address that is not its cookie's
+    put32(dp.reo.va + (at - 1) % kDpReoEntries * dp.reo.words * 4, uint32_t(rx.refillBus[cookie] + 4096));
+  };
+  {
+    got.clear();
+    uint32_t multi = dp.st.rxMulti, frames = dp.st.rxFrames, bad = dp.st.rxBadCookie;
+    push(62, ip, 0, kDpMsduFirst | kDpMsduContinuation, kRxDescFirstMsdu);
+    wrongAddress(62);
+    push(63, ip, 0, kDpMsduLast, kRxDescLastMsdu);
+    push(64, ip, 0, kDpMsduFirst | kDpMsduLast, kRxDescFirstMsdu | kRxDescLastMsdu);
+    flush();
+    CHECK(dpPoll(dp, io, deliver) == 3);
+    CHECK(got.size() == 1 && got[0].bytes == ip);
+    CHECK(dp.st.rxBadCookie == bad + 1 && dp.st.rxMulti == multi + 1 && dp.st.rxFrames == frames + 1 && !dp.rxContinuationReo);
+    multi = dp.st.rxMulti;
+    frames = dp.st.rxFrames;
+    push(65, ip, 0, kDpMsduFirst | kDpMsduContinuation, kRxDescFirstMsdu);
+    uint8_t *const va65 = rx.refillVa[65];
+    rx.refillVa[65] = nullptr;   // the first buffer's mapping is gone: its entry is passed over, its chain remembered
+    push(66, ip, 0, kDpMsduLast, kRxDescLastMsdu);
+    push(67, eapol, 0, kDpMsduFirst | kDpMsduLast, kRxDescFirstMsdu | kRxDescLastMsdu);
+    flush();
+    got.clear();
+    const uint32_t unmapped = dpPoll(dp, io, deliver);
+    rx.refillVa[65] = va65;
+    CHECK(unmapped == 3 && got.size() == 1 && got[0].kind == kDpRxEapol && got[0].bytes == eapol);
+    CHECK(dp.st.rxMulti == multi + 1 && dp.st.rxFrames == frames + 1 && dp.st.rxBadCookie == bad + 1 && !dp.rxContinuationReo);
+    multi = dp.st.rxMulti;
+    frames = dp.st.rxFrames;
+    got.clear();
+    push(68, ip, 0, kDpMsduFirst | kDpMsduContinuation, kRxDescFirstMsdu);
+    push(69, ip, 0, kDpMsduLast, kRxDescLastMsdu);
+    wrongAddress(69);
+    push(70, ip, 0, kDpMsduFirst | kDpMsduLast, kRxDescFirstMsdu | kRxDescLastMsdu);
+    flush();
+    CHECK(dpPoll(dp, io, deliver) == 3);
+    CHECK(got.size() == 1 && got[0].bytes == ip && dp.st.rxMulti == multi + 1 && dp.st.rxFrames == frames + 1);
+    CHECK(dp.st.rxBadCookie == bad + 2 && !dp.rxContinuationReo);
   }
   // ---- the release rings: a receive buffer back on WBM2SW3 is posted again; an unknown one is only counted
   {
