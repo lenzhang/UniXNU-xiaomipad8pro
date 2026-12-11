@@ -9,9 +9,12 @@ archive=$3
 revision=624bab3918de5b978e1101517abca2b4fa426565
 toolchain=nightly-2026-11-15
 repo=${DIRECT_A830_TRANSLATOR_GIT:-"$out/translator.git"}
-patch_file="$here/../translator-rebase/fork/0010-translator-Ignore-undeclared-function-constant-values.patch"
-patch_id=$(shasum -a 256 "$patch_file" | cut -d ' ' -f1)
-source_id="$revision $patch_id"
+patches=(
+  "$here/../translator-rebase/fork/0010-translator-Ignore-undeclared-function-constant-values.patch"
+  "$here/../nam-ssbo-range/source/bridge-inputs/patches/air-generic-private-pointers-installed.patch"
+)
+patch_ids=$(shasum -a 256 "${patches[@]}" | cut -d ' ' -f1 | paste -sd ' ' -)
+source_id="$revision $patch_ids"
 mkdir -p "$out"
 if [ ! -f "$out/translator/Cargo.toml" ] ||
    [ "$(cat "$out/translator-revision" 2>/dev/null || true)" != "$source_id" ]; then
@@ -24,7 +27,12 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   stage=$(mktemp -d "$out/translator.XXXXXXXX")
   trap 'rm -rf "$stage"' EXIT
   git -C "$repo" archive "$revision" | tar -x -C "$stage"
-  /usr/bin/patch -s -f -F 0 -V never -r /dev/null -d "$stage" -p1 -i "$patch_file"
+  /usr/bin/patch -s -f -F 0 -V never -r /dev/null -d "$stage" -p1 -i "${patches[0]}"
+  # The installed patch anchors this insertion after c179's bounded-slot
+  # constant. In the pinned upstream tree the preceding constant is POINTER_BYTES.
+  sed -e "s|^ /// Above this many possible slots, use the existing whole-cell analysis\\.$| /// The store size of a pointer (the AIR datalayout's \`p:64\`).|" \
+      -e 's/^ const MAX_BOUNDED_SLOTS: u64 = 32;$/ const POINTER_BYTES: i64 = 8;/' "${patches[1]}" |
+    /usr/bin/patch -s -f -F 0 -V never -r /dev/null -d "$stage" -p1
   if [ -d "$out/translator" ]; then rm -rf "$out/translator"; fi
   mv "$stage" "$out/translator"
   printf '%s\n' "$source_id" > "$out/translator-revision"

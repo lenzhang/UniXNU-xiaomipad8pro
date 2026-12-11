@@ -486,6 +486,10 @@
   {
    "path": "patches/translator-device-buffer-use-range.patch",
    "sha256": "a44a7b5156a8091d8374f5ce3c78ae6e996413e57078503a1c3c8794e1d91925"
+  },
+  {
+   "path": "patches/air-generic-private-pointers-installed.patch",
+   "sha256": "6b53117d3f72e6b1b6fa8d292d80edd8d0d6c02604768005d14d8ae6bbab8858"
   }
  ]
 }

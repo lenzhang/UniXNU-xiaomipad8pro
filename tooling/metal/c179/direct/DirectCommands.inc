@@ -466,7 +466,11 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
         engine.validate(dispatch);
         _batch.dispatches.push_back(std::move(dispatch));
     } catch (const std::exception& error) {
-        [self fail:@(error.what())];
+        NSString* message = @(error.what());
+        if ([message containsString:@"AddressSpace("])
+            message = [message stringByAppendingString:
+                @". Supported AIR pointer spaces: Thread Device Constant Threadgroup ThreadgroupImageblock ObjectData MeshOutput Generic (private provenance)."];
+        [self fail:message];
     }
 }
 - (void)dispatchThreadgroups:(MTLSize)size threadsPerThreadgroup:(MTLSize)local

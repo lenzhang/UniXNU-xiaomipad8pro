@@ -26,6 +26,8 @@ PIANO_PURGEABLE = METAL_DIR / 'turnip-a830/frontend/runtime/0001-piano-native-bo
 PIANO_DIRECT = METAL_DIR / 'c179/direct'
 PIANO_FUNCTION_CONSTANTS = (METAL_DIR / 'translator-rebase/fork'
                             / '0010-translator-Ignore-undeclared-function-constant-values.patch')
+PIANO_GENERIC_POINTERS = (METAL_DIR / 'nam-ssbo-range/source/bridge-inputs/patches'
+                          / 'air-generic-private-pointers-installed.patch')
 
 
 def verified_inputs(manifest):
@@ -90,7 +92,8 @@ def build(paths, toolchain, runtime_id, translator_commit, output, piano_purgeab
 
         translator_patches = [PIANO_PURGEABLE] if piano_purgeable else []
         if piano_direct:
-            translator_patches.extend((PIANO_DIRECT / "runtime.patch", PIANO_FUNCTION_CONSTANTS))
+            translator_patches.extend((PIANO_DIRECT / "runtime.patch", PIANO_FUNCTION_CONSTANTS,
+                                       PIANO_GENERIC_POINTERS))
             adapter = stage_patches(adapter, 'adapter', [PIANO_DIRECT / "bridge.patch"])
         if translator_patches:
             source = stage_patches(source, 'translator', translator_patches)
