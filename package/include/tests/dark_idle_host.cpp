@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of PianoDarkIdle.h (piano-dark-idle): the slot phases (enter, abort, recall, leave), the owner's dark / pre-lit / mask
-// transitions, the pre-lit ordering on a model of the display-on call (every waited slot lit before the backlight, the GPU's DDR vote up
+// transitions, the pre-first-on gate (the boot's pre-WindowServer display-off stays lit, 2026-12-12 pad1 Boot 2), the pre-lit
+// ordering on a model of the display-on call (every waited slot lit before the backlight, the GPU's DDR vote up
 // before PianoDpu's up-switch, PianoDpu back before the backlight), the entering race under threads, the state line, the drivers'
 // numbers, and mask 0 doing nothing.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. dark_idle_host.cpp -o /tmp/dark_idle_host && /tmp/dark_idle_host
@@ -18,9 +19,12 @@ using namespace pianodark;
 static int failures;
 #define CHECK(c) do { if (!(c)) { ++failures; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 
-static void attachAll(Block &b)
+// Every slot attached; firstOn: the owner has seen the panel's first display-on (the dark side is armed, the normal case for
+// these tests — the display is WindowServer's). firstOn=false leaves the pre-first-on gate closed (testFirstOnGate).
+static void attachAll(Block &b, bool firstOn = true)
 {
   for (uint32_t s = 0; s < kSlots; ++s) attach(b, s);
+  if (firstOn) ownerFirstOn(b);
 }
 
 // A driver as each kext writes it: next() -> enterBegin/apply/enterEnd, or apply lit/leaveDone. `darkApplied` is its branch.
@@ -119,6 +123,7 @@ static void testAbortAndRecall()
   Block c;
   init(c, kBitsAll);
   attach(c, kSlotCpu);
+  ownerFirstOn(c);
   ownerDark(c, 1);
   Driver cpu{&c, kSlotCpu};
   cpu.turn(2000);
@@ -270,6 +275,7 @@ static void testEnteringRace()
   Block b;
   init(b, kBitGpu);
   attach(b, kSlotGpu);
+  ownerFirstOn(b);
   std::atomic<bool> stop{false};
   std::atomic<unsigned> darkWhileLit{0};
   std::thread driver([&] {
@@ -301,6 +307,7 @@ static void testStateLine()
   init(b, kBitDisplay | kBitPollers);
   attach(b, kSlotDpu);
   attach(b, kSlotWifi);
+  ownerFirstOn(b);
   ownerDark(b, 1000);
   Driver w{&b, kSlotWifi};
   w.turn(1001000);
@@ -311,6 +318,7 @@ static void testStateLine()
   CHECK(n == strlen(text));
   const std::string s(text);
   CHECK(s.find("mask=9 display=dark dark_ms=1000") == 0);
+  CHECK(s.find("darks=1 lits=0 first_on=1 lit_gen=") != std::string::npos);
   CHECK(s.find("bit0_display=armed:1,active:1,transitions:1") != std::string::npos);
   CHECK(s.find("bit1_gpu=armed:0,active:0,transitions:0,last_change_ms_ago:-1") != std::string::npos);
   CHECK(s.find("bit3_pollers=armed:1,active:1") != std::string::npos);
@@ -395,11 +403,66 @@ static void testPollerCadence()
   check(false);
 }
 
+// The pre-first-on gate (2026-12-12, Step 3.6.21 pad1 Boot 2): the panel's own first power evaluation runs before WindowServer sets
+// kAPIPowerState, so its display-off message must NOT enter dark (PianoBacklight, NativeRamBlock and NativeUfs ignore it too; the boot
+// screen stays lit). After the first real display-on the gate is one-way open: every later real off goes dark exactly as before, all
+// registered slots move, and the pre-lit point brings them back (the real sleep/wake behavior, pmset displaysleepnow included).
+static void testFirstOnGate()
+{
+  Block b;
+  init(b, kBitsAll);
+  attachAll(b, false);   // slots attached, but the owner has not seen a display-on yet
+  CHECK(!load(b.seenFirstOn));
+  CHECK(!ownerDark(b, 1));                                        // the phantom boot dark: nothing entered, nothing messaged
+  CHECK(!load(b.dark) && load(b.darks) == 0 && load(b.darkSinceMs) == 0);
+  for (unsigned i = 0; i < kBits; ++i) CHECK(load(b.bitTransitions[i]) == 0);
+  for (uint32_t s = 0; s < kSlots; ++s) CHECK(next(b, s) == Action::none && !wanted(b, s));
+  Driver gpu{&b, kSlotGpu};
+  gpu.turn(1000);
+  CHECK(!gpu.darkApplied && load(b.slots[kSlotGpu].phase) == kLit);
+  uint32_t gen = 1, moved = 1;
+  CHECK(ownerLitBegin(b, 2000, &gen, &moved) == 0 && gen == 0 && moved == 0);   // nothing dark: the pre-lit point moves nothing
+
+  // the first real display-on (system && WindowServer): one-way, arms the dark side
+  ownerFirstOn(b);
+  CHECK(load(b.seenFirstOn));
+  ownerFirstOn(b);                                                // idempotent
+  CHECK(ownerDark(b, 10));                                        // now a real display-off enters dark
+  CHECK(load(b.dark) && load(b.darks) == 1 && load(b.darkSinceMs) == 10 && load(b.bitTransitions[0]) == 1);
+  for (uint32_t s = 0; s < kSlots; ++s) { Driver d{&b, s}; d.turn(20500); }
+  CHECK(load(b.slots[kSlotDpu].phase) == kDark && load(b.slots[kSlotGpu].phase) == kDark &&
+        load(b.slots[kSlotCpu].phase) == kDark && load(b.slots[kSlotWifi].phase) == kDark);
+  // the pre-lit point (the display coming on) recalls every slot and waits for all but PianoDpu, exactly as ungated
+  gen = 0, moved = 0;
+  const uint32_t wait = ownerLitBegin(b, 30000, &gen, &moved);
+  CHECK(moved == ((1u << kSlots) - 1u) && wait == kWaitSlots && gen == 1);
+  for (uint32_t s = 0; s < kSlots; ++s)
+    if (s != kSlotGpu && s != kSlotDpu) { Driver d{&b, s}; d.turn(30100); }
+  gpu.turn(30200);
+  Driver dpu{&b, kSlotDpu};
+  dpu.turn(30300);
+  CHECK(!load(b.dark) && ownerLitPending(b, wait) == 0);
+  for (uint32_t s = 0; s < kSlots; ++s) CHECK(load(b.slots[s].phase) == kLit);
+
+  // the gate never closes again: a later sleep (pmset displaysleepnow) darkens all bits, and waking recalls them
+  CHECK(ownerDark(b, 40));
+  CHECK(load(b.dark) && wanted(b, kSlotDpu) && wanted(b, kSlotGpu) && wanted(b, kSlotCpu) && wanted(b, kSlotWifi));
+  for (uint32_t s = 0; s < kSlots; ++s) { Driver d{&b, s}; d.turn(41000); }
+  gen = 0, moved = 0;
+  CHECK(ownerLitBegin(b, 50000, &gen, &moved) == kWaitSlots && moved == ((1u << kSlots) - 1u));
+  CHECK(load(b.lits) == 2);
+  // state line: the gate is observable (first_on=1 once armed)
+  char text[3000];
+  stateLine(b, 60000, text, sizeof text);
+  CHECK(std::string(text).find("first_on=1") != std::string::npos);
+}
+
 int main()
 {
   testPhases();
   testAbortAndRecall();
   testMaskZero();
+  testFirstOnGate();
   testPreLitOrdering();
   testEnteringRace();
   testStateLine();

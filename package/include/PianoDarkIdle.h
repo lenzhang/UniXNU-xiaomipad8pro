@@ -17,7 +17,10 @@
 //              The ADC, GPU logger, backlight, touch and keyboard also reduce their idle checks.
 // Default 0: nothing changes (no driver enters a dark branch, the pre-lit point waits for nothing).
 //
-// The order (docs/power.md "Dark idle"): dark = NativeGopDisplay's display-power message going off (after the backlight is dark);
+// The order (docs/power.md "Dark idle"): dark = NativeGopDisplay's display-power message going off (after the backlight is dark),
+// gated on the panel's first real display-on (`seenFirstOn`, 2026-12-12): before `WindowServer` takes the display the panel's own
+// first power evaluation reads off (kAPIPowerState 0) — that off is ignored, as PianoBacklight, NativeRamBlock and NativeUfs ignore
+// it, so the boot screen stays lit and no driver takes a dark branch around it;
 // lit = the pre-lit point, BEFORE PianoDpu's up-switch and before the backlight: the owner clears `dark`, moves every slot that is dark
 // (or entering) to leaving, messages the drivers and waits (kLitWaitMs at most) until each of them except PianoDpu reported lit. PianoDpu
 // comes back in its own display-on call right after (it waits for 120 Hz, as before), so the GPU's DDR vote is back up before the panel
@@ -111,7 +114,7 @@ constexpr uint32_t kTouchMutedMs = 1000;
 constexpr uint32_t kKeyboardDetachedMs = 500;
 
 constexpr uint32_t kMagic = 0x50444b31u;   // "PDK1"
-constexpr uint32_t kVersion = 2;
+constexpr uint32_t kVersion = 3;   // 3 (2026-12-12): the block carries the owner's seenFirstOn gate
 constexpr unsigned kDidBytes = 96;
 
 struct SlotWords {
@@ -131,6 +134,8 @@ struct Block {
   uint32_t magic, version, size;
   uint32_t mask;          // machdep.piano_dark_idle
   uint32_t dark;          // the display is dark (from NativeGopDisplay's display-power message; cleared at the pre-lit point)
+  uint32_t seenFirstOn;   // the owner: the panel's first real display-on (kSystemPowerState && kAPIPowerState, WindowServer took
+                          // the display). One-way; until then ownerDark() ignores the boot's pre-WindowServer display-off.
   uint32_t litGen;        // one per pre-lit point that had slots to bring back
   uint64_t litAtUs;       // when the last one began
   uint64_t darkSinceMs;   // when the display last went dark (0: lit)
@@ -197,10 +202,16 @@ inline uint32_t recall(Block &b, uint32_t bits)
   return moved;
 }
 
+// The panel's first real display-on (NativeGopDisplay's power gate with both states on, i.e. WindowServer has taken the display):
+// one-way. Until it is set, a display-off is the boot's "not yet taken" that PianoBacklight (Ktz8866.h), NativeRamBlock and NativeUfs
+// also ignore: the boot screen stays lit and ownerDark() stays lit with it.
+inline void ownerFirstOn(Block &b) { store(b.seenFirstOn, 1); }
+
 // The display went dark (NativeGopDisplay's display-power message off). True when a bit became active (message the drivers).
+// Gated on the first display-on: a pre-first-on off does not set `dark`, count a dark or activate any bit.
 inline bool ownerDark(Block &b, uint64_t nowMs)
 {
-  if (load(b.dark)) return false;
+  if (!load(b.seenFirstOn) || load(b.dark)) return false;
   const uint32_t before = activeBits(b);
   store(b.dark, 1);
   store64(b.darkSinceMs, nowMs);
@@ -381,9 +392,9 @@ inline size_t stateLine(const Block &b, uint64_t nowMs, char *text, size_t cap)
   text[0] = 0;
   const uint32_t mask = load(b.mask), dark = load(b.dark);
   const uint64_t since = load64(b.darkSinceMs);
-  appendf(text, cap, n, "mask=%u display=%s dark_ms=%llu darks=%u lits=%u lit_gen=%u lit_waits=%u lit_timeouts=%u last_lit_wait_us=%u "
+  appendf(text, cap, n, "mask=%u display=%s dark_ms=%llu darks=%u lits=%u first_on=%u lit_gen=%u lit_waits=%u lit_timeouts=%u last_lit_wait_us=%u "
           "max_lit_wait_us=%u last_timeout_slots=%#x", mask, dark ? "dark" : "lit",
-          (unsigned long long)(dark && since && nowMs >= since ? nowMs - since : 0), load(b.darks), load(b.lits), load(b.litGen),
+          (unsigned long long)(dark && since && nowMs >= since ? nowMs - since : 0), load(b.darks), load(b.lits), load(b.seenFirstOn), load(b.litGen),
           load(b.litWaits), load(b.litTimeouts), load(b.lastLitWaitUs), load(b.maxLitWaitUs), load(b.lastTimeoutSlots));
   for (unsigned i = 0; i < kBits; ++i) {
     const uint32_t bit = 1u << i;

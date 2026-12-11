@@ -1524,11 +1524,17 @@ IOReturn NativeGopDisplay::callPlatformFunction(const OSSymbol *name, bool wait,
 }
 
 // The display-power message went off (after the backlight is dark, or with it): the block's `dark`, and a message when a bit became
-// active (the drivers take their dark branches on their own threads).
+// active (the drivers take their dark branches on their own threads). Before the panel's first real display-on the off is the boot's
+// "not yet taken by WindowServer" (the same PianoBacklight ignores, Ktz8866.h): piano-dark-idle stays lit around the boot screen.
 void NativeGopDisplay::darkIdleDark()
 {
     if (!fDarkIdleOwner)
         return;
+    if (!pianodark::load(gDarkIdle.seenFirstOn)) {
+        GOPLOG("display off before the first display-on: piano-dark-idle stays lit (the boot screen stays lit; "
+               "machdep.piano_dark_idle_state first_on)\n");
+        return;
+    }
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     if (pianodark::ownerDark(gDarkIdle, ns / 1000000))
@@ -3388,6 +3394,8 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         return kIOReturnSuccess;
     fDisplayOn = on;
     at<uint32_t>(this, kHardwarePowered) = on;
+    if (on && fDarkIdleOwner)
+        pianodark::ownerFirstOn(gDarkIdle);   // piano-dark-idle: the display is WindowServer's now; every later off is real
     const bool holdChanged = gopswapinfo::setHeld<NATIVE_GOP_IOMFB_ABI>(this, fSwapInfoHoldEnabled, !on);
     if (holdChanged)
         __atomic_store_n(&gSwapInfoStats.holding, !on, __ATOMIC_RELAXED);

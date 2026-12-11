@@ -513,6 +513,11 @@ const char *verifyScanHealth(Io &io, const LinkWords &mode, uint32_t *underruns)
   return nullptr;
 }
 
+// One settle re-measurement for the runtime path (2026-12-12, Step 3.6.21 pad1 Boot 2): the first 120 Hz measurement of the boot,
+// taken within the first frames after a VFP-family latch, refused on !lockstep while the rate itself was in tolerance — the two
+// bonded DSI halves' line-anchored frame-start estimates disagreed by more than a line of the family's line time while their
+// inter-link vsync phase was still re-locking. The frame counters settle by the next frame; measure once more before refusing.
+// Never accept a second measurement that is itself unlocked, drifting or out of tolerance; the refuse keeps reporting the first.
 template <class Io>
 const char *verifyRate(Io &io, const LinkWords &mode, Rate &rate, Frames (*runtimeEdges)[2], uint32_t *underruns = nullptr,
                        unsigned *initialAttempts = nullptr, bool *bondedMotion = nullptr)
@@ -520,9 +525,19 @@ const char *verifyRate(Io &io, const LinkWords &mode, Rate &rate, Frames (*runti
   rate = initialAttempts ? measureInitialCadence(io, mode, *initialAttempts, bondedMotion) :
          runtimeEdges ? measureRuntimePeriod(io, mode, *runtimeEdges) : measureRate(io, 38);
   const uint64_t expected = mode.hz * 1000ull, tolerance = expected / 50;
-  if (!rate.lockstep || (!initialAttempts && (rate.milliHz + tolerance < expected || rate.milliHz > expected + tolerance)))
-    return kCadenceRefused;
-  return verifyScanHealth(io, mode, underruns);
+  const bool rateFits = initialAttempts || (rate.milliHz + tolerance >= expected && rate.milliHz <= expected + tolerance);
+  if (rate.lockstep && rateFits) return verifyScanHealth(io, mode, underruns);
+  if (runtimeEdges && !initialAttempts && !rate.lockstep && rateFits) {
+    Frames settled[2];
+    const Rate second = measureRuntimePeriod(io, mode, settled);
+    if (second.lockstep && second.milliHz + tolerance >= expected && second.milliHz <= expected + tolerance) {
+      rate = second;
+      (*runtimeEdges)[0] = settled[0];
+      (*runtimeEdges)[1] = settled[1];
+      return verifyScanHealth(io, mode, underruns);
+    }
+  }
+  return kCadenceRefused;
 }
 
 template <class Io, class Replay = decltype(&noColorReplay)>

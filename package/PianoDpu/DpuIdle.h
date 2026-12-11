@@ -329,6 +329,8 @@ struct Failure {
   unsigned from = 0, to = 0;
   uint64_t milliHz = 0;          // the cadence measured (0: none)
   uint32_t frames[2] = {0, 0}, periodUs = 0, us = 0;
+  uint32_t lockstep = 0;         // the measure's lockstep verdict (0: the bonded DSI halves' frame-start estimates disagreed;
+                                 // the rate fields alone cannot show it — 2026-12-12 pad1 Boot 2 refused on this clause)
   uint32_t underruns = 0, pendingFlush = 0;
   uint64_t atMs = 0;
 };

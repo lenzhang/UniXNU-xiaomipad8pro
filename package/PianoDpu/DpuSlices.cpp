@@ -1127,6 +1127,7 @@ IdleOutcome doIdleSwitch(unsigned hz, idle::Reason why)
     f.frames[0] = r.rate.frames[0];
     f.frames[1] = r.rate.frames[1];
     f.periodUs = r.rate.frames[0] ? uint32_t(r.rate.us / r.rate.frames[0]) : 0;
+    f.lockstep = r.rate.lockstep ? 1u : 0u;   // the refused clause when the rate fields are in tolerance (2026-12-12)
     f.us = us;
     f.underruns = r.underruns | r.restoreTransitionUnderruns;
     f.pendingFlush = r.pendingFlush;
@@ -1401,9 +1402,9 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     // The last failure, kept for the boot, and a counter per reason (the kernel log ring can lose the console line).
     const idle::Failure &f = st.fail;
     add(" rollbacks_in_row=%u/%u rearms=%u/%u fail_reason=\"%s\" fail_restore=\"%s\" fail_outcome=%s fail_decision=%s fail_step=%u->%u fail_rate_mhz=%llu "
-        "fail_frames=%u/%u fail_period_us=%u fail_us=%u fail_underruns=%#x fail_flush=%#x fail_age_ms=%llu",
+        "fail_lockstep=%u fail_frames=%u/%u fail_period_us=%u fail_us=%u fail_underruns=%#x fail_flush=%#x fail_age_ms=%llu",
         gIdleRollbacks, kIdleMaxRollbacks, st.rearms, idle::kMaxRearms, f.why, f.restoreWhy, idle::outcomeName(f.outcome), idle::reasonName(f.reason), f.from, f.to,
-        (unsigned long long)f.milliHz, f.frames[0], f.frames[1], f.periodUs, f.us, f.underruns, f.pendingFlush,
+        (unsigned long long)f.milliHz, f.lockstep, f.frames[0], f.frames[1], f.periodUs, f.us, f.underruns, f.pendingFlush,
         (unsigned long long)(f.atMs ? now - f.atMs : 0));
     add(" fail_counts=\"");
     for (unsigned i = 0; i < st.countsUsed; ++i) add("%s%s:%u", i ? "; " : "", st.counts[i].why, st.counts[i].n);
