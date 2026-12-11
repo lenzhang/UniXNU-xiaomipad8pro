@@ -1,0 +1,333 @@
+/* SPDX-License-Identifier: MIT */
+#include "PianoGpuInputs.h"
+#include "gb71_fixture.hpp"
+#include "pm4.hpp"
+#include "spirv_file.hpp"
+#include "transport.hpp"
+
+#include "AdrenoPM4.h"
+#include "adreno_pm4.xml.h"
+#include "fd6_hw.h"
+#include "freedreno/isa/ir3-isa.h"
+#include "freedreno/fdl/freedreno_layout.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+using namespace piano::a830;
+using namespace piano::a830::detail;
+
+#define REQUIRE(test) do { if (!(test)) throw std::runtime_error(#test); } while (false)
+
+namespace {
+
+struct Shader {
+    piano_direct_shader code{};
+    ~Shader() { std::free(code.binary); }
+};
+
+struct Opcodes {
+    unsigned isam = 0, ldib = 0, ldg = 0, stg = 0;
+    unsigned global_atom = 0;
+};
+
+Opcodes inspect(const piano_direct_shader& shader)
+{
+    char* text = nullptr;
+    size_t bytes = 0;
+    FILE* stream = open_memstream(&text, &bytes);
+    REQUIRE(stream);
+    isa_decode_options options{};
+    options.gpu_id = 800;
+    options.show_errors = true;
+    const auto code_bytes = shader.constant_data_offset ? shader.constant_data_offset : shader.binary_bytes;
+    ir3_isa_disasm(shader.binary, code_bytes, stream, &options);
+    REQUIRE(fclose(stream) == 0);
+    std::unique_ptr<char, decltype(&std::free)> assembly(text, std::free);
+    std::string_view program(text, bytes);
+    Opcodes op;
+    while (!program.empty()) {
+        const auto newline = program.find('\n');
+        const auto line = program.substr(0, newline);
+        // These are Mesa's Gen8 mnemonics for OPC_ISAM, OPC_LDIB(_B),
+        // OPC_LDG(_A) and OPC_STG(_A), including their encoding suffixes.
+        const auto has = [&](std::string_view value) { return line.find(value) != line.npos; };
+        op.isam += has("isam.v.") && has(".base1 ");
+        op.ldib += has("ldib.");
+        op.ldg += has("ldg.");
+        op.stg += has("stg.");
+        op.global_atom += has("atomic.g.");
+        if (newline == std::string_view::npos)
+            break;
+        program.remove_prefix(newline + 1);
+    }
+    return op;
+}
+
+struct Fixture {
+    const char* entry;
+    Size local;
+    uint32_t read_slots;
+};
+
+std::vector<uint8_t> load(const char* path)
+{
+    std::ifstream file(path, std::ios::binary);
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), {});
+    REQUIRE(!data.empty());
+    return data;
+}
+
+void check_air(std::span<const uint8_t> air, const Fixture& fixture,
+               std::span<const ThreadgroupMemory> shared = {},
+               std::span<const FunctionConstant> constants = {})
+{
+    struct Compilation {
+        Shader cached;
+        Shader global;
+        const char* error = nullptr;
+        std::span<const ThreadgroupMemory> shared;
+    } result{.shared = shared};
+    const auto consume = +[](void* opaque, const uint32_t* words, size_t count, const char* entry,
+                             const piano_direct_air_abi* abi) -> int {
+        auto& r = *static_cast<Compilation*>(opaque);
+        auto specialized = *abi;
+        std::vector<piano_direct_spec> specs(abi->specs, abi->specs + abi->spec_count);
+        for (auto& spec : specs) {
+            if (spec.kind == PIANO_DIRECT_SPEC_THREADGROUP_LENGTH)
+                for (const auto& memory : r.shared)
+                    if (memory.index == spec.index)
+                        spec.value = uint32_t(memory.length);
+        }
+        specialized.specs = specs.data();
+        if (piano_direct_compile_air_spirv(PIANO_GPU_CHIP_ID, 0, words, count, entry,
+                                          &specialized, &r.cached.code, &r.error))
+            return -1;
+        return piano_direct_compile_global_storage(PIANO_GPU_CHIP_ID, 0, words, count, entry,
+                                                   &specialized, &r.global.code, &r.error);
+    };
+    std::vector<piano_direct_function_constant> values;
+    for (const auto& constant : constants)
+        values.push_back({constant.index, constant.metal_data_type,
+                          reinterpret_cast<const uint8_t*>(constant.bytes.data()), constant.bytes.size(),
+                          constant.name.data(), constant.name.size()});
+    char error[2048]{};
+    if (piano_direct_translate_air(air.data(), air.size(), fixture.entry, fixture.local.data(),
+                                   false, values.data(), values.size(), consume, &result, error, sizeof(error)))
+        throw std::runtime_error(result.error ? result.error : error);
+
+    const auto& shader = result.cached.code;
+    const auto cached = inspect(shader);
+    const auto global = inspect(result.global.code);
+    std::cout << fixture.entry << " read_slots=0x" << std::hex << shader.isam_bindings << std::dec
+              << " isam.v=" << cached.isam << " ldib=" << cached.ldib
+              << " ldg=" << cached.ldg << " stg=" << cached.stg << " atomic.g=" << cached.global_atom
+              << " global_variant_ldg=" << global.ldg << '\n';
+    REQUIRE(shader.isam_bindings == fixture.read_slots);
+    REQUIRE(shader.subgroup_size == 64);
+    REQUIRE(!(shader.isam_bindings & shader.writes));
+    REQUIRE((cached.stg || cached.global_atom) && (global.stg || global.global_atom));
+    REQUIRE(!global.isam && !global.ldib);
+    if (fixture.read_slots) {
+        REQUIRE(cached.isam && !cached.ldib);
+        REQUIRE(global.ldg > cached.ldg);
+    } else {
+        REQUIRE(!cached.isam && !cached.ldib && cached.ldg);
+    }
+    if (std::string_view(fixture.entry) == "vector_add" ||
+        std::string_view(fixture.entry) == "vector_triad" ||
+        std::string_view(fixture.entry) == "matmul_tiled") {
+        REQUIRE(!cached.ldg);
+        REQUIRE(cached.isam >= 2);
+    }
+}
+
+void check_pm4(const piano_direct_shader& shader)
+{
+    constexpr uint64_t heap = UINT64_C(0x123456780000);
+    const auto preamble = build_preamble();
+    Dispatch d{
+        .shader = shader,
+        .groups = {1, 1, 1},
+        .preamble = {heap - 0x4000, preamble.size() * 4},
+        .code = {heap - 0x3000, 8192},
+        .argument_table = {heap - 0x1000, sizeof(ArgumentTable)},
+        .parameters = {heap - 0x800, sizeof(piano_direct_driver_params)},
+        .writeback = {heap - 0x400, 4},
+        .arguments = {{{heap + 0x100c, 0x20006}, {heap + 0x26010, 4099}, {heap + 0x30000, 4096}}},
+        .tag = 42,
+        .ibo_table = {heap, 2 * sizeof(tex::TextureDescriptor)},
+    };
+    const auto table = pack_ibo_table(d);
+    constexpr uint8_t swiz[]{PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W};
+    for (unsigned i = 0; i < 2; ++i) {
+        tex::TextureDescriptor turnip;
+        fdl6_buffer_view_init<A8XX>(turnip.data(), PIPE_FORMAT_R16_UINT, swiz,
+                                   d.arguments[i].address, d.arguments[i].bytes, 1,
+                                   FDL_SSBO_EMULATION_DISABLED);
+        REQUIRE(table[i] == turnip);
+    }
+    REQUIRE(table[2] == tex::TextureDescriptor{});
+    REQUIRE(isam_range({heap, uint64_t(tex::max_typed_buffer_elements) * 2}));
+    REQUIRE(!isam_range({heap, UINT64_C(1) << 30}));
+    REQUIRE(!isam_range({heap, UINT64_C(1) << 32}));
+
+    const auto words = build_dispatch(d);
+    REQUIRE(validate_dispatch(words, d, pack_arguments(d)));
+    std::vector<AdrenoPM4Packet> packets(words.size());
+    size_t count = 0;
+    REQUIRE(AdrenoPM4Plan(words.data(), words.size(), packets.data(), packets.size(), &count) ==
+            AdrenoPM4Success);
+    unsigned state = 0;
+    for (const auto& packet : std::span(packets).first(count)) {
+        const auto payload = std::span(words).subspan(packet.header_word + 1, packet.payload_words);
+        if (packet.type == 4 && packet.identifier == REG_A7XX_SP_CS_BINDLESS_BASE(1)) {
+            REQUIRE(state == 0 && payload.size() == 2);
+            REQUIRE(payload[0] == (uint32_t(heap) | BINDLESS_DESCRIPTOR_64B) &&
+                    payload[1] == uint32_t(heap >> 32));
+            state = 1;
+        }
+        if (packet.type == 7 && packet.identifier == CP_LOAD_STATE6_FRAG && payload.size() == 3) {
+            REQUIRE(state == 1);
+            REQUIRE(payload[0] == (CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
+                                   CP_LOAD_STATE6_0_STATE_TYPE(ST6_UAV) |
+                                   CP_LOAD_STATE6_0_STATE_SRC(SS6_BINDLESS) |
+                                   CP_LOAD_STATE6_0_NUM_UNIT(2)));
+            REQUIRE(payload[1] == (1u << 28) && payload[2] == 0);
+            state = 2;
+        }
+    }
+    REQUIRE(state == 2);
+
+    std::vector<uint32_t> warm;
+    append_dispatch(warm, d, {.first = false, .last = false});
+    std::span<const uint32_t> stream(warm);
+    Packet packet{};
+    REQUIRE(read_packet(stream, packet) && !packet.register_write && packet.id == CP_WAIT_FOR_ME);
+    while (!stream.empty()) {
+        REQUIRE(read_packet(stream, packet));
+        REQUIRE(packet.register_write || packet.id != CP_EVENT_WRITE7);
+    }
+}
+
+void check_batch(std::span<const uint32_t> spirv)
+{
+    struct Launch {
+        uint64_t heap;
+        bool dependency;
+        std::vector<std::array<uint64_t, 2>> ibos;
+    };
+    std::vector<Launch> trace;
+    auto mock = make_mock_engine({.context = &trace, .complete = +[](void* opaque, const MockDispatch& d) {
+        static_cast<std::vector<Launch>*>(opaque)->push_back({d.ibo_heap, d.dependency_barrier, d.ibos});
+    }});
+    const auto p = mock->compile(spirv);
+    auto a = mock->allocate(4096), b = mock->allocate(4096), out = mock->allocate(4096);
+    Engine::Batch batch{};
+    for (unsigned i = 0; i < 8; ++i) {
+        batch.dispatches.push_back({.pipeline = p,
+            .bindings = {{0, a, i * 4, 256}, {1, b, i * 4, 256}, {2, out, i * 256, 256}},
+            .groups = {1, 1, 1}});
+    }
+    REQUIRE(mock->wait(mock->submit(batch)));
+    REQUIRE(trace.size() == 8 && mock->queue_stats().submitted == 1);
+    std::vector<uint64_t> heaps;
+    for (unsigned i = 0; i < trace.size(); ++i) {
+        const auto& launch = trace[i];
+        REQUIRE(!launch.dependency && launch.heap && launch.ibos.size() == 2);
+        REQUIRE((launch.ibos[0] == std::array<uint64_t, 2>{a.gpu_address() + i * 4, 256}));
+        REQUIRE((launch.ibos[1] == std::array<uint64_t, 2>{b.gpu_address() + i * 4, 256}));
+        REQUIRE(std::ranges::find(heaps, launch.heap) == heaps.end());
+        heaps.push_back(launch.heap);
+    }
+
+    // The same Metal range may be a read-only input and a writable output.
+    std::array aliased{Binding{0, a, 4, 256}, Binding{1, b, 4, 256}, Binding{2, a, 0, 256}};
+    REQUIRE(mock->wait(mock->dispatch(p, aliased, {1, 1, 1})));
+    REQUIRE(trace.size() == 9 && trace.back().ibos.empty() && !trace.back().heap);
+    std::cout << "eight distinct IBO tables in one submit, seven warm boundaries, alias uses global code\n";
+}
+
+void check_large_fallback(std::span<const uint32_t> spirv)
+{
+    auto io = make_mock();
+    const SharedTransport transport{
+        io.get(),
+        +[](void* opaque, unsigned selector, const void* in, size_t bytes, void* out, size_t* size) {
+            return static_cast<Transport*>(opaque)->call(selector, in, bytes, out, size);
+        },
+        +[](void* opaque, unsigned token, bool cached, uintptr_t* address, size_t* bytes) {
+            return static_cast<Transport*>(opaque)->map_cpu(token, cached, *address, *bytes);
+        },
+        +[](void* opaque, unsigned token, uintptr_t address) {
+            return static_cast<Transport*>(opaque)->unmap_cpu(token, address);
+        },
+    };
+    Engine engine(transport, {UINT64_C(0x1ff000000), 16u << 20});
+    const size_t bytes = (1u << 30) + 4u;
+    // Validate a synthetic borrowed address without allocating or submitting a large BO.
+    auto large = engine.borrow_buffer(UINT64_C(0x100004000), bytes, io, true);
+    engine.validate({.pipeline = engine.compile(spirv),
+                     .bindings = {{0, large, 0, bytes}, {1, engine.allocate(256), 0, 256},
+                                  {2, engine.allocate(256), 0, 256}},
+                     .groups = {1, 1, 1}});
+    REQUIRE(engine.queue_stats().submitted == 0);
+    std::cout << "1 GiB + 4 byte binding validated through global storage\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    if (argc != 5 && argc != 6)
+        return 2;
+    try {
+        const auto spirv = read_spirv(argv[1]);
+        Shader logical;
+        const char* error = nullptr;
+        if (piano_direct_compile(PIANO_GPU_CHIP_ID, 0, spirv.data(), spirv.size(),
+                                 "main", &logical.code, &error))
+            throw std::runtime_error(error);
+        const auto op = inspect(logical.code);
+        REQUIRE(logical.code.isam_bindings == 3 && logical.code.writes == 4);
+        REQUIRE(op.isam == 2 && op.stg == 1 && !op.ldg && !op.ldib);
+        check_pm4(logical.code);
+        check_batch(spirv);
+        check_large_fallback(spirv);
+        if (argc == 6) {
+            const auto words = read_spirv(argv[5]);
+            Shader dynamic;
+            if (piano_direct_compile(PIANO_GPU_CHIP_ID, 0, words.data(), words.size(),
+                                     "main", &dynamic.code, &error))
+                throw std::runtime_error(error);
+            const auto ops = inspect(dynamic.code);
+            REQUIRE(dynamic.code.bindings == 7 && dynamic.code.writes == 4 && !dynamic.code.isam_bindings);
+            REQUIRE(ops.ldg == 1 && ops.stg == 1 && !ops.isam && !ops.ldib);
+            std::cout << "dynamic scalar SSBO selection uses one global load and one global store\n";
+        }
+
+        const auto vector_air = load(argv[2]);
+        check_air(vector_air, {"vector_add", {64, 1, 1}, 3});
+        check_air(vector_air, {"vector_triad", {64, 1, 1}, 3});
+        check_air(load(argv[3]), {"matmul_tiled", {8, 8, 1}, 3});
+        const auto gb = load(argv[4]);
+        for (const auto& [name, mask] : std::initializer_list<std::pair<const char*, uint32_t>>{
+                {"background-blur", 0x11}, {"fluid-simulation", 1}, {"photo-filter", 5},
+                {"face-tracking", 0}, {"horizon-detection", 1}, {"super-resolution", 1},
+                {"video-filter", 1}, {"raw", 1}, {"feature-matching", 0},
+                {"particle-physics", 1}}) {
+            const auto fixture = gb71::make_fixture(name);
+            for (const auto& step : fixture.steps)
+                if (!step.buffers.empty())
+                    check_air(gb, {step.entry, step.local, mask}, step.shared, step.constants);
+        }
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+    return 0;
+}

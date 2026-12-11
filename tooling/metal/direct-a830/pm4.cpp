@@ -205,12 +205,13 @@ bool valid_layout(const Dispatch& d)
                            std::popcount(v.isam_bindings) * sizeof(tex::TextureDescriptor), 64)))
         return false;
 
-    const unsigned argument_dwords = v.uses_root_table ? 2 :
-                                     v.storage_dwords ? 0 : 4 * std::bit_width(v.bindings);
-    if (v.argument_dwords != argument_dwords ||
+    const unsigned argument_dwords = v.storage_dwords ? 0 : 4 * std::bit_width(v.bindings);
+    if ((!v.uses_root_table && v.argument_dwords != argument_dwords) ||
         (v.uses_root_table &&
-         (!d.root_table.contains(d.root_table.address, sizeof(RootTable), 32) ||
+         ((v.argument_dwords != 2 && (v.argument_dwords || !v.root_dwords)) ||
+          !d.root_table.contains(d.root_table.address, sizeof(RootTable), 32) ||
           (!v.physical_spirv && !v.uses_ray_intersection))) ||
+        (v.root_dwords && !upload_span(d.root_table, d.root_table.address, v.root_dwords * 4)) ||
         (v.argument_dwords &&
          !upload_span(d.argument_table, d.argument_table.address, v.argument_dwords * 4)) ||
         (v.storage_dwords &&
@@ -321,8 +322,10 @@ ArgumentTable pack_storage_arguments(const Dispatch& d)
         if (!(d.shader.bindings & (1u << i)))
             continue;
         const GpuRange arg = d.arguments[i];
-        table[4 * i] = low(arg.address);
-        table[4 * i + 1] = high(arg.address);
+        if (!(d.shader.isam_bindings & (1u << i))) {
+            table[4 * i] = low(arg.address);
+            table[4 * i + 1] = high(arg.address);
+        }
         table[4 * i + 2] = uint32_t(arg.bytes);
     }
     return table;
@@ -531,6 +534,9 @@ void append_dispatch(std::vector<uint32_t>& words, const Dispatch& d, DispatchFr
     if (v.storage_dwords)
         out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_AIR_STORAGE_UBO,
                                                  d.storage.address, v.storage_dwords * 4));
+    if (v.root_dwords)
+        out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_AIR_ROOT_UBO,
+                                                 d.root_table.address, v.root_dwords * 4));
 
     const bool long_shader = v.instruction_units > v.instruction_cache_units;
     if (long_shader) {
@@ -615,7 +621,10 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
                                                   d.air_data.address, v.air_data_dwords * 4))) ||
         (v.storage_dwords &&
          !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_AIR_STORAGE_UBO,
-                                                  d.storage.address, v.storage_dwords * 4))))
+                                                  d.storage.address, v.storage_dwords * 4))) ||
+        (v.root_dwords &&
+         !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_AIR_ROOT_UBO,
+                                                  d.root_table.address, v.root_dwords * 4))))
         return false;
 
     const bool long_shader = v.instruction_units > v.instruction_cache_units;
