@@ -32,12 +32,17 @@ const uint8_t kDigest[32] = {0x42, 0x17};
 
 // What the window's data area held before the store: a set bit must never lead here.
 Block staleBlock() { Block b; b.fill(0xee); return b; }
+void fillPattern(uint8_t *out, size_t bytes, size_t offset, uint64_t page, uint32_t version) {
+  memset(out, 0x30 + version % 61, bytes);
+  if (!offset) {
+    persist::put64(out, page);
+    persist::put32(out + 8, version);
+  }
+  if (offset + bytes == kBlock) persist::put32(out + bytes - 4, version);
+}
 Block pageBlock(uint64_t page, uint32_t version) {
   Block b;
-  b.fill(static_cast<uint8_t>(0x30 + version % 61));
-  persist::put64(b.data(), page);
-  persist::put32(b.data() + 8, version);
-  persist::put32(b.data() + kBlock - 4, version);
+  fillPattern(b.data(), b.size(), 0, page, version);
   return b;
 }
 bool isData(uint64_t block) { return block > kBitmapBlocks; }
@@ -46,11 +51,11 @@ std::shared_ptr<const Block> blockAt(const void *src, uint32_t i) {
   memcpy(b->data(), static_cast<const uint8_t *>(src) + (uint64_t) i * kBlock, kBlock);
   return b;
 }
-Block lookup(const Image &image, uint64_t block) {
+const Block &lookup(const Image &image, uint64_t block) {
   const auto at = image.find(block);
   if (at != image.end()) return *at->second;
-  if (isData(block)) return staleBlock();
-  return Block{};
+  static const Block stale = staleBlock(), zero{};
+  return isData(block) ? stale : zero;
 }
 
 struct Seed {
@@ -73,7 +78,7 @@ struct Medium {
   bool read(uint64_t block, uint32_t n, void *dst) const {
     for (uint32_t i = 0; i < n; ++i) {
       const auto pending = cache.find(block + i);
-      const Block b = pending != cache.end() ? *pending->second : lookup(durable, block + i);
+      const Block &b = pending != cache.end() ? *pending->second : lookup(durable, block + i);
       memcpy(static_cast<uint8_t *>(dst) + (uint64_t) i * kBlock, b.data(), kBlock);
     }
     return true;
@@ -267,8 +272,11 @@ bool sectorOk(const Disk &disk, uint64_t page, const Block &data, unsigned secto
   const uint8_t *at = data.data() + sector * 512;
   const auto known = disk.versions.find(page);
   if (known == disk.versions.end()) return false;
-  for (const uint32_t version : known->second)
-    if (!memcmp(at, pageBlock(page, version).data() + sector * 512, 512)) return true;
+  std::array<uint8_t, 512> expected;
+  for (const uint32_t version : known->second) {
+    fillPattern(expected.data(), expected.size(), sector * expected.size(), page, version);
+    if (!memcmp(at, expected.data(), expected.size())) return true;
+  }
   static const Block zero{};
   const uint8_t *seed = disk.seed.find(page);
   return !memcmp(at, (seed ? seed : zero.data()) + sector * 512, 512);
@@ -303,13 +311,13 @@ void recover(const Disk &disk, const Disk::Cut &cut, std::mt19937 &rng, Tally &t
       if (variant == 1 || (variant > 1 && (rng() & 1))) image[entry.first] = entry.second;
     ++tally.images;
     for (const uint64_t page : named) {
-      const Block data = lookup(image, persist::pageBlock(kPages, page));
+      const Block &data = lookup(image, persist::pageBlock(kPages, page));
       for (unsigned sector = 0; sector < kBlock / 512; ++sector)
         if (!sectorOk(disk, page, data, sector)) { ++tally.broken; break; }
     }
     for (const auto &[page, version] : cut.acked) {
       if (!ov.has(page)) { ++tally.broken; continue; }
-      const Block data = lookup(image, persist::pageBlock(kPages, page));
+      const Block &data = lookup(image, persist::pageBlock(kPages, page));
       const uint32_t found = persist::get32(data.data() + 8);
       // Acknowledged versions are whole pages: that one, or a later write of the page that also reached the medium.
       if (found < version || !disk.versions.at(page).count(found)) ++tally.broken;
