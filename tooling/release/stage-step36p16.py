@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble the Step 3.6.16 live overlay and additive static trust cache."""
+"""Assemble the Direct Metal live overlay and additive static trust cache."""
 import argparse
 import hashlib
 import json
@@ -14,6 +14,7 @@ sys.path.insert(0, str(REPO / 'tooling/userland'))
 import stage
 
 MERGE_91 = '644588670adc9442075a9bccb96f293c93631a33'
+MERGE_101 = 'eeaf02f3946230b244ebed021d99953abd336f86'
 BUNDLE = 'NativeAdrenoMetal.bundle'
 GPU_UNIT = 'gpu-nativeadrenometal'
 MACHOS = ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib', 'libvulkan_freedreno.dylib')
@@ -83,10 +84,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('predecessor', 'bundle_stage', 'bench_stage', 'out'):
         parser.add_argument(name, type=Path)
+    parser.add_argument('--step', type=int, choices=(16, 18), default=16)
     args = parser.parse_args()
+    release = f's36p{args.step}'
     out = args.out.resolve()
     prior = args.predecessor / 'ul-s36p15/live'
-    live = out / 'ul-s36p16/live'
+    live = out / f'ul-{release}/live'
     live.mkdir(parents=True, exist_ok=True)
     old_record = json.loads((prior / 'live.json').read_text())
     assert digest(prior / 'userland-update.tar') == old_record['archive_sha256']
@@ -95,8 +98,9 @@ def main():
     subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', 'SHA256SUMS'],
                    cwd=args.bundle_stage, check=True)
     source = args.bundle_stage / BUNDLE
-    for name, wanted in EXPECTED.items():
-        assert digest(source / name) == wanted, name
+    if args.step == 16:
+        for name, wanted in EXPECTED.items():
+            assert digest(source / name) == wanted, name
     bundle = out / 'metal' / BUNDLE
     shutil.copytree(source, bundle, dirs_exist_ok=True)
     verify(bundle, '--deep')
@@ -119,22 +123,28 @@ def main():
                for line in linkage.splitlines())
     print('PASS bundle arm64e signatures, paths and local Direct Metal dependency')
 
-    bench = out / 'tools/direct-a830'
-    bench.mkdir(parents=True, exist_ok=True)
+    bench = args.bench_stage
+    if args.step == 16:
+        bench = out / 'tools/direct-a830'
+        bench.mkdir(parents=True, exist_ok=True)
     benchmark_files = sorted(set(args.bench_stage.glob('*.metallib')) |
                              {args.bench_stage / name for name in EXPECTED_BENCH})
     bench_rows = []
     for path in benchmark_files:
-        target = Path(shutil.copy2(path, bench / path.name))
+        target = Path(shutil.copy2(path, bench / path.name)) if args.step == 16 else path
         assert digest(path) == digest(target)
         data = target.read_bytes()
         bench_rows.append((file_row('piano-direct-metal', f'{BENCH_DEST}/{path.name}', path.name, data), data))
     standalone = {name: identity(bench / name) for name in EXPECTED_BENCH}
     assert all(entry['architectures'] == ['arm64e'] for entry in standalone.values())
-    for name in ('fastrpc-probe', 'libcdsprpc.dylib', 'libcalculator_skel.so'):
-        shutil.copy2(args.predecessor / 'tools' / name, out / 'tools' / name)
-    fastrpc = {name: identity(out / 'tools' / name) for name in ('fastrpc-probe', 'libcdsprpc.dylib')}
-    probe = out / 'tools/vtenc-probe'
+    tools = args.predecessor / 'tools'
+    probe = prior / 'staging/files/vtenc-probe/vtenc-probe'
+    if args.step == 16:
+        tools = out / 'tools'
+        for name in ('fastrpc-probe', 'libcdsprpc.dylib', 'libcalculator_skel.so'):
+            shutil.copy2(args.predecessor / 'tools' / name, tools / name)
+        probe = tools / 'vtenc-probe'
+    fastrpc = {name: identity(tools / name) for name in ('fastrpc-probe', 'libcdsprpc.dylib')}
     vtenc = identity(probe)
     probe_data = probe.read_bytes()
     dest = '/usr/local/bin/vtenc-probe'
@@ -159,7 +169,8 @@ def main():
     apply = live / 'apply-update.sh'
     apply.write_text(stage.APPLY.format(staging=old_record['staging'], tar_sha=stage.sha(archive)))
     apply.chmod(0o755)
-    shutil.copytree(prior / 'qualification', live / 'qualification', dirs_exist_ok=True)
+    if args.step == 16:
+        shutil.copytree(prior / 'qualification', live / 'qualification', dirs_exist_ok=True)
 
     prior_cache = (prior / 'kernel.macho.trustcache').read_bytes()
     assert prior_cache == (args.predecessor / 'K-s36p15.macho.trustcache').read_bytes()
@@ -171,7 +182,7 @@ def main():
     assert installed == prior_hashes | {bytes.fromhex(cdhash) for cdhash in wanted}
     untrusted = sorted(cdhash for cdhash in overlay if bytes.fromhex(cdhash) not in installed)
     assert not untrusted
-    for path in (live / 'kernel.macho.trustcache', out / 'K-s36p16.macho.trustcache'):
+    for path in (live / 'kernel.macho.trustcache', out / f'K-{release}.macho.trustcache'):
         path.write_bytes(trust)
 
     old_files = {entry['dest']: entry for entry in old_record['files']}
@@ -183,9 +194,11 @@ def main():
                       **({'slice_cdhashes': stage.fat_cdhashes(row['dest'], data)}
                          if data[:4] in stage.FAT_MAGICS else {})})
     patches = sorted((REPO / 'tooling/metal/turnip-a830/mesa').glob('*.patch'))
-    provenance = {'merge': MERGE_91, 'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
+    provenance = {'merge': MERGE_91 if args.step == 16 else MERGE_101,
+                  'bundle_files': {name: digest(path) for name, path in bundle_files.items()},
                   'mach_o': macho, 'turnip': {'patches': {path.name: digest(path) for path in patches}}}
-    dump(out / 'metal-provenance.json', provenance)
+    if args.step == 16:
+        dump(out / 'metal-provenance.json', provenance)
     dump(live / 'live.json', {**old_record, 'files': files, 'archive_sha256': stage.sha(archive),
                              'metal': provenance, 'direct_a830': standalone, 'vtenc_probe': vtenc,
                              'fastrpc_host_tools': fastrpc, 'installed_trust': 'Step 3.6.15',
