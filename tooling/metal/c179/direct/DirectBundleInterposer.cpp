@@ -149,6 +149,11 @@ IOReturn call(io_connect_t connection, uint32_t selector, const void* input, siz
         default: return kIOReturnUnsupported;
         }
     }
+    if (method == NativeAdrenoMethodWaitFence && bytes == sizeof(NativeAdrenoAbiWaitFence)) {
+        NativeAdrenoAbiWaitFence wait{};
+        std::memcpy(&wait, payload, sizeof(wait));
+        stats.waitTimeoutNs = wait.timeout_ns;
+    }
     if (method == NativeAdrenoMethodWaitFence && mode == DirectHostMode::timeout)
         return kIOReturnTimeout;
     if (method == NativeAdrenoMethodWaitFence && mode == DirectHostMode::hold_fence) {
@@ -229,6 +234,7 @@ void completeCompute(void*, const detail::MockDispatch& dispatch)
 {
     if (dispatch.blit) {
         ++stats.inlineBlits;
+        stats.dispatchesAtLastInlineBlit = stats.dispatches;
         return;
     }
     ++stats.dispatches;

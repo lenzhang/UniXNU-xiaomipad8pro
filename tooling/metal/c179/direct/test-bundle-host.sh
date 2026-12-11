@@ -65,6 +65,7 @@ for scenario; do
     esac
     echo "$arch ${PIANO_BUNDLE_SANITIZE:-none} $scenario"
     env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RENDER -u NMB_DEVICE_BASE_NSOBJECT \
+        -u PIANO_DIRECT_MAX_DISPATCHES -u PIANO_DIRECT_FENCE_TIMEOUT_MS \
         DYLD_INSERT_LIBRARIES="$out/phase3-iokit.dylib" \
         PIANO_PHASE3_HOST_TMP="$out/tmp/" CFFIXED_USER_HOME="$out/home" TMPDIR="$out/tmp/" NATIVE_METAL_NO_SHADER_CACHE=1 \
         ${options[@]+"${options[@]}"} \

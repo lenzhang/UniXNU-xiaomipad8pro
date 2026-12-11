@@ -211,6 +211,22 @@
         [_residency addObject:resource];
     }
 }
+static size_t directMaxDispatches()
+{
+    static const size_t limit = []() -> size_t {
+        const char* value = std::getenv("PIANO_DIRECT_MAX_DISPATCHES");
+        if (value) {
+            unsigned parsed = 0;
+            const char* end = value + std::strlen(value);
+            const auto result = std::from_chars(value, end, parsed);
+            if (result.ec == std::errc{} && result.ptr == end && parsed >= 1 && parsed <= 256)
+                return parsed;
+        }
+        return 16;
+    }();
+    return limit;
+}
+
 - (void)flushCompute
 {
     if (_compute.dispatches.empty() && _compute.blits.empty())
@@ -221,43 +237,38 @@
     _didBatch |= batch->dispatches.size() + batch->blits.size() > 1;
     [_tasks addObject:[^{
         auto& engine = *gDirectDeviceState->backend->compute;
-        constexpr size_t maxDispatches = 256;
-        native::Fence last;
-        bool retiring = false;
+        const size_t maxDispatches = directMaxDispatches();
         try {
             auto& work = batch->dispatches;
-            if (work.size() <= maxDispatches) {
-                last = engine.submit(*batch);
-                ++gDirectDeviceState->computeSubmits;
-            } else {
-                auto nextBlit = batch->blits.begin();
-                for (size_t first = 0; first < work.size();) {
-                    const size_t end = first + std::min(work.size() - first, maxDispatches);
-                    native::Engine::Batch chunk;
-                    chunk.dispatches.assign(std::make_move_iterator(work.begin() + first),
-                                            std::make_move_iterator(work.begin() + end));
-                    while (nextBlit != batch->blits.end() &&
-                           (nextBlit->before_dispatch < end || end == work.size())) {
-                        auto& blit = chunk.blits.emplace_back(std::move(*nextBlit++));
-                        blit.before_dispatch -= first;
+            auto nextBlit = batch->blits.begin();
+            size_t first = 0;
+            do {
+                size_t end = first + std::min(work.size() - first, maxDispatches);
+                for (size_t i = first + 1; i < end; ++i) {
+                    if (work[i].barrier_before) {
+                        end = i;
+                        break;
                     }
-                    last = engine.submit(chunk);
-                    ++gDirectDeviceState->computeSubmits;
-                    first = end;
                 }
-            }
-            retiring = true;
-            if (!engine.wait(last))
-                throw std::runtime_error("Direct compute fence timed out");
-            gDirectDeviceState->nativeDispatches += work.size();
-            gDirectDeviceState->nativeBlits += batch->blits.size();
+                native::Engine::Batch chunk;
+                chunk.dispatches.assign(std::make_move_iterator(work.begin() + first),
+                                        std::make_move_iterator(work.begin() + end));
+                // A blit on the split belongs before the next dispatch. The
+                // last chunk also owns trailing blits and blit-only batches.
+                while (nextBlit != batch->blits.end() &&
+                       (nextBlit->before_dispatch < end || end == work.size())) {
+                    auto& blit = chunk.blits.emplace_back(std::move(*nextBlit++));
+                    blit.before_dispatch -= first;
+                }
+                const auto fence = engine.submit(chunk);
+                ++gDirectDeviceState->computeSubmits;
+                if (!engine.wait(fence))
+                    throw std::runtime_error("Direct compute fence timed out");
+                gDirectDeviceState->nativeDispatches += chunk.dispatches.size();
+                gDirectDeviceState->nativeBlits += chunk.blits.size();
+                first = end;
+            } while (first < work.size());
         } catch (...) {
-            // A later chunk may fail validation after earlier work was accepted.
-            // Retire the accepted fence before deciding whether the session is lost.
-            if (last && !retiring) {
-                try { (void)engine.wait(last); }
-                catch (const std::exception&) {}
-            }
             gDirectDeviceState->lost = engine.has_unretired_work();
             if (gDirectDeviceState->lost)
                 gDirectDeviceState->backend->transport->abandon();

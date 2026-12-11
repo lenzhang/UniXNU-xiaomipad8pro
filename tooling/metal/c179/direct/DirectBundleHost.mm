@@ -625,21 +625,23 @@ void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
     auto releaseFence = symbol<decltype(&piano_phase3_host_release_fence)>("piano_phase3_host_release_fence");
     [commands commit];
     [commands waitUntilScheduled];
-    const bool waiting = waitForFence() && readStats().retired == before.retired;
+    const bool waiting = waitForFence();
+    const auto held = readStats();
     releaseFence();
     [commands waitUntilCompleted];
     const auto after = readStats();
-    require(waiting && commands.status == MTLCommandBufferStatusCompleted && order == 1234 &&
-            after.compute == before.compute + 1 && after.retired == before.retired + 1 &&
-            after.dispatches == before.dispatches + passes + 2 &&
-            after.dependencyBarriers == before.dependencyBarriers + passes + 1,
-            "multi-encoder command buffer did not retire one ordered native IB");
-    puts("64 compute encoders, 66 dispatches, 65 GPU barriers, one submit and one fence retirement");
+    require(waiting && held.compute == before.compute + 1 && held.retired == before.retired &&
+            commands.status == MTLCommandBufferStatusCompleted && order == 1234 &&
+            after.compute == before.compute + passes + 2 && after.retired == before.retired + passes + 2 &&
+            after.dispatches == before.dispatches + passes + 2 && after.waitTimeoutNs == 30 * NSEC_PER_SEC,
+            "compute pass or explicit barrier did not retire an ordered fence");
+    puts("64 compute encoders and two explicit barriers retired 66 fences with one fence initially in flight");
 
     auto chunked = [queue commandBuffer];
     constexpr unsigned dispatches = 300;
-    for (unsigned i = 0; i < dispatches; ++i) {
-        if (i == 256) {
+    constexpr unsigned boundary = 256, maxDispatches = 16;
+    for (const auto count : {boundary, dispatches - boundary}) {
+        if (count != boundary) {
             auto blit = [chunked blitCommandEncoder];
             [blit fillBuffer:buffer range:NSMakeRange(0, 16) value:0x4a];
             [blit endEncoding];
@@ -647,16 +649,19 @@ void batchedCase(id<MTLDevice> device, id<MTLLibrary> shaders)
         auto encoder = [chunked computeCommandEncoder];
         [encoder setComputePipelineState:pipeline];
         [encoder setBuffer:buffer offset:0 atIndex:0];
-        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        for (unsigned i = 0; i < count; ++i)
+            [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
         [encoder endEncoding];
     }
     finish(chunked);
     const auto retired = readStats();
-    require(retired.compute == after.compute + 2 && retired.retired == after.retired + 1 &&
+    constexpr unsigned chunks = (dispatches + maxDispatches - 1) / maxDispatches;
+    require(retired.compute == after.compute + chunks && retired.retired == after.retired + chunks &&
             retired.dispatches == after.dispatches + dispatches && retired.inlineBlits == after.inlineBlits + 1 &&
+            retired.dispatchesAtLastInlineBlit == after.dispatches + boundary &&
             *static_cast<uint8_t*>(buffer.contents) == 0x4a,
-            "capacity split did not preserve the blit and retire both chunks at the last fence");
-    puts("300 compute passes and a boundary blit retired two submits through one fence wait");
+            "capacity split did not preserve the blit and retire every chunk");
+    puts("300 dispatches and an ordered inline blit retired 19 bounded submits in 19 waits");
 
     id<MTLEvent> event = [device newEvent];
     auto wait = [queue commandBuffer];
