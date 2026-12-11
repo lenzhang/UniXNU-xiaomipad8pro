@@ -210,6 +210,7 @@ void check_pm4(const piano_direct_shader& shader)
     append_dispatch(warm, d, {.first = false, .last = false});
     std::span<const uint32_t> stream(warm);
     Packet packet{};
+    REQUIRE(read_packet(stream, packet) && !packet.register_write && packet.id == CP_WAIT_FOR_IDLE);
     REQUIRE(read_packet(stream, packet) && !packet.register_write && packet.id == CP_WAIT_FOR_ME);
     while (!stream.empty()) {
         REQUIRE(read_packet(stream, packet));

@@ -55,6 +55,20 @@ kernel void phase2_grid(
                           group.x + 7 * group.y + 31 * group.z);
 }
 
+kernel void phase2_edge_shuffle(
+    device uint* result [[buffer(0)]],
+    uint3 position [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]],
+    uint lane [[thread_index_in_threadgroup]])
+{
+    threadgroup uint first;
+    if (lane == 0)
+        first = position.x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint index = (position.z * grid.y + position.y) * grid.x + position.x;
+    result[index] = first + simd_shuffle(position.x, 0);
+}
+
 kernel void phase2_particle_atomics(
     device atomic_uint* values [[buffer(0)]],
     uint position [[thread_position_in_grid]])

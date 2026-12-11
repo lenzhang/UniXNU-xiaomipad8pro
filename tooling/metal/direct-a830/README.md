@@ -133,9 +133,9 @@ rows `system-metal`.
 
 An encoder snapshots bindings when it records a dispatch. Commit emits one
 Gen8 indirect buffer for the recorded commands, with a cache invalidate at
-the start and a flush and timestamp writeback at the end. Independent
-dispatches use `CP_WAIT_FOR_ME` between them. Overlapping ranges with a
-writer also get a UCHE clean/invalidate and execution barrier. An indirect
+the start and a flush and timestamp writeback at the end. Dispatches wait
+for GPU idle before replacing CS registers, constants or bindless state.
+Overlapping ranges with a writer also get a UCHE clean/invalidate. An indirect
 launch whose driver-parameter copy invalidates UCHE first cleans earlier
 GPU writes. A single dispatch uses the preallocated ring slot and one Submit.
 

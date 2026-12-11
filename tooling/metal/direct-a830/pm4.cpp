@@ -176,6 +176,8 @@ auto shader_registers(const Dispatch& d)
 
 auto dispatch_dimensions(const Dispatch& d)
 {
+    // For dispatchThreads, the engine supplies a box of complete physical
+    // groups with the shader specialized to that box's local size.
     const auto& l = d.shader.local;
     const auto& g = d.groups;
     return std::array{
@@ -511,11 +513,14 @@ static void begin_batch_work(Writer& out, GpuRange preamble, DispatchFraming fra
                                      A5XX_CP_INDIRECT_BUFFER_2_IB_SIZE(preamble.bytes / 4)});
     } else {
         if (framing.dependency) {
-            // Gen8 UCHE clean/invalidate and execution ordering for aliased resources.
+            // Make previous GPU writes visible before reading aliased resources.
             out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)});
             out.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)});
-            out.pkt7(CP_WAIT_FOR_IDLE, {});
         }
+        // Each dispatch rewrites CS registers and reloads its constant and
+        // bindless state, even when the program is unchanged. Wait for the
+        // preceding waves before changing any of that state.
+        out.pkt7(CP_WAIT_FOR_IDLE, {});
         out.pkt7(CP_WAIT_FOR_ME, {});
     }
 }
@@ -622,10 +627,9 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
     } else {
         if (framing.dependency &&
             (!in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_CLEAN)}) ||
-             !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)}) ||
-             !in.pkt7(CP_WAIT_FOR_IDLE, {})))
+             !in.pkt7(CP_EVENT_WRITE7, {event_word(CACHE_INVALIDATE7)})))
             return false;
-        if (!in.pkt7(CP_WAIT_FOR_ME, {}))
+        if (!in.pkt7(CP_WAIT_FOR_IDLE, {}) || !in.pkt7(CP_WAIT_FOR_ME, {}))
             return false;
     }
     for (auto reg : shader_registers(d))

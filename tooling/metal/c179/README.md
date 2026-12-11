@@ -64,9 +64,12 @@ tooling/metal/c179/relink-plugin.sh "$build_dir" "$build_dir/bridge-direct.a" \
 The signed hybrid output is `$build_dir/NativeAdrenoMetal.bundle`. With
 `PIANO_METAL_DIRECT=1` it opens one PianoA830 `0x4147` connection for
 native render, compute, blit, and scanout. Both serial and concurrent compute
-passes record into the command buffer. Its worker submits adjacent compute
-passes and small ordinary BO blits in order, with GPU cache barriers at pass
-and explicit barrier boundaries. Render staging, shared-event signals, and
+passes record into the command buffer. Its worker submits and retires
+bounded compute chunks in order, splitting at pass and explicit barrier
+boundaries and preserving the order of small ordinary BO blits. The default
+limit is 16 dispatches per chunk (`PIANO_DIRECT_MAX_DISPATCHES=1..256`).
+The default client wait per fence is 30,000 ms (`PIANO_DIRECT_FENCE_TIMEOUT_MS`).
+Render staging, shared-event signals, and
 blits that require a separate manifest preserve their own fence boundaries.
 The frontend publishes drawables after GPU retirement.
 The display owns DPU flip and lease decisions and can offer an IOSurface to
