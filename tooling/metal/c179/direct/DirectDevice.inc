@@ -98,7 +98,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 - (void)initGPUFamilySupport {}
 - (void)initWorkarounds {}
 - (void)initLogBufferResidencySet {}
-- (void)_registerInterestNotification {}
+- (BOOL)_registerInterestNotification { return YES; }
 - (id)_deviceWrapper
 {
     return gDirectDeviceState->deviceWrapper ?: self;
@@ -380,13 +380,20 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
     return makeMetal<id<MTLComputePipelineState>>(error, MTLLibraryErrorDomain, [&] {
         auto* function = descriptor.computeFunction;
         verifyObject((NAMDirectObject*)function, [NAMDirectFunction class], self);
-        if (!function || function.functionType != MTLFunctionTypeKernel || descriptor.supportIndirectCommandBuffers ||
-            descriptor.linkedFunctions.functions.count || descriptor.preloadedLibraries.count ||
+        if (!function || function.functionType != MTLFunctionTypeKernel || descriptor.preloadedLibraries.count ||
             unsupportedPipelineOptions(options, reflection != nullptr))
             throw std::invalid_argument("unsupported Direct compute pipeline descriptor");
+        MTLLinkedFunctions* links = descriptor.linkedFunctions;
+        for (NSArray* list in @[links.functions ?: @[], links.privateFunctions ?: @[], links.binaryFunctions ?: @[]]) {
+            for (id linked in list)
+                verifyObject((NAMDirectObject*)linked, NAMDirectFunction.class, self);
+        }
         auto* pipeline = [NAMDirectComputePipeline new];
         pipeline.device = self;
         pipeline.function = (NAMDirectFunction*)function;
+        pipeline.linkedFunctions = (NSArray<NAMDirectFunction*>*)links.functions;
+        pipeline.privateFunctions = (NSArray<NAMDirectFunction*>*)links.privateFunctions;
+        pipeline.binaryFunctions = (NSArray<NAMDirectFunction*>*)links.binaryFunctions;
         pipeline.label = descriptor.label;
         pipeline.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup ?
             std::min(descriptor.maxTotalThreadsPerThreadgroup, [self maxThreadsPerThreadgroup].width) :
@@ -398,7 +405,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)descriptor options:(MTLPipelineOption)options
          completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler
 {
-    auto* snapshot = [descriptor copy];
+    MTLComputePipelineDescriptor* snapshot = [descriptor copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError* error = nil;
         MTLComputePipelineReflection* reflection = nil;

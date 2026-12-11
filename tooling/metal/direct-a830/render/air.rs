@@ -36,6 +36,7 @@ pub unsafe extern "C" fn piano_air_functions(
                 FunctionStage::Vertex => 1,
                 FunctionStage::Fragment => 2,
                 FunctionStage::Kernel => 3,
+                FunctionStage::Visible => 5,
                 _ => continue,
             };
             visit(context, function.name.as_ptr(), function.name.len(), stage);

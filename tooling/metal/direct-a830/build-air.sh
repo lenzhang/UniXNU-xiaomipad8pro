@@ -9,12 +9,22 @@ archive=$3
 revision=624bab3918de5b978e1101517abca2b4fa426565
 toolchain=nightly-2026-11-15
 repo=${DIRECT_A830_TRANSLATOR_GIT:-"$out/translator.git"}
+lineage="$here/../nam-ssbo-range/source/bridge-inputs/patches"
 patches=(
   "$here/../translator-rebase/fork/0010-translator-Ignore-undeclared-function-constant-values.patch"
-  "$here/../nam-ssbo-range/source/bridge-inputs/patches/air-generic-private-pointers-installed.patch"
+  "$lineage/air-generic-private-pointers-installed.patch"
+  "$lineage/fork-0016-specialized-name-links.patch"
+  "$lineage/fork-0018-specialized-linked-functions-closed-before-linking.patch"
+  "$lineage/stitching-link-installed.patch"
+  "$lineage/stitching-link-tests-installed.patch"
+  "$lineage/stitching-signature-relax-installed.patch"
+  "$lineage/stitching-signature-relax-tests-installed.patch"
+  "$lineage/stitching-signature-relax-realpair-tests-installed.patch"
+  "$lineage/air-mps-linked-pipeline-installed.patch"
+  "$lineage/air-buffer-table-vector-offsets-installed.patch"
 )
 patch_ids=$(shasum -a 256 "${patches[@]}" | cut -d ' ' -f1 | paste -sd ' ' -)
-source_id="$revision $patch_ids"
+source_id="$revision $(shasum -a 256 "$0" | cut -d ' ' -f1) $patch_ids"
 mkdir -p "$out"
 if [ ! -f "$out/translator/Cargo.toml" ] ||
    [ "$(cat "$out/translator-revision" 2>/dev/null || true)" != "$source_id" ]; then
@@ -33,6 +43,17 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   sed -e "s|^ /// Above this many possible slots, use the existing whole-cell analysis\\.$| /// The store size of a pointer (the AIR datalayout's \`p:64\`).|" \
       -e 's/^ const MAX_BOUNDED_SLOTS: u64 = 32;$/ const POINTER_BYTES: i64 = 8;/' "${patches[1]}" |
     /usr/bin/patch -s -f -F 0 -V never -r /dev/null -d "$stage" -p1
+  # Direct links the AIR compiler without the Vulkan runtime. The last patch's
+  # cache hunk is anchored to the installed compiler's later semantics version.
+  git -C "$stage" init -q
+  for ((i = 2; i < ${#patches[@]} - 1; ++i)); do
+    git -C "$stage" apply --include='crates/metal2vulkan/**' --include='crates/metal2vulkan-air/**' "${patches[i]}"
+  done
+  git -C "$stage" apply --exclude='crates/metal2vulkan/src/cache/mod.rs' "${patches[i]}"
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1936;/' \
+    "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
+  mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
+  rm -rf "$stage/.git"
   if [ -d "$out/translator" ]; then rm -rf "$out/translator"; fi
   mv "$stage" "$out/translator"
   printf '%s\n' "$source_id" > "$out/translator-revision"

@@ -327,6 +327,9 @@ static native::Size nativeSize(MTLSize value) { return {u32(value.width), u32(va
     std::map<native::Size,native::Pipeline> variants;
 }
 @property(nonatomic,strong) NAMDirectFunction* function;
+@property(nonatomic,copy) NSArray<NAMDirectFunction*>* linkedFunctions;
+@property(nonatomic,copy) NSArray<NAMDirectFunction*>* privateFunctions;
+@property(nonatomic,copy) NSArray<NAMDirectFunction*>* binaryFunctions;
 @property(nonatomic) NSUInteger maxTotalThreadsPerThreadgroup;
 - (native::Pipeline)variant:(native::Size)local;
 @end
@@ -349,12 +352,26 @@ static native::Size nativeSize(MTLSize value) { return {u32(value.width), u32(va
     auto& engine = *gDirectDeviceState->backend->compute;
     NSData* data = self.function.libraryBytes;
     const auto bytes = std::span(static_cast<const std::byte*>(data.bytes), size_t(data.length));
-    const auto copied = renderConstants(self.function);
-    std::vector<native::FunctionConstant> constants;
-    for (const auto& constant : copied)
-        constants.push_back({constant.index, constant.metal_data_type,
-            {static_cast<const std::byte*>(constant.bytes), constant.length}, constant.name ?: ""});
-    return variants.emplace(local, engine.compile_air(bytes, self.function.name.UTF8String, local, constants)).first->second;
+    const auto constants = computeConstants(self.function);
+    std::vector<std::vector<native::FunctionConstant>> linkConstants;
+    std::vector<native::LinkedAirFunction> links;
+    auto append = [&](NSArray<NAMDirectFunction*>* functions, native::LinkedAirVisibility visibility) {
+        for (NAMDirectFunction* function in functions) {
+            NSData* library = function.libraryBytes;
+            const auto& values = linkConstants.emplace_back(computeConstants(function));
+            links.push_back({
+                {static_cast<const std::byte*>(library.bytes), library.length},
+                (function.entryName ?: function.name).UTF8String,
+                function.entryName ? function.name.UTF8String : "",
+                values, visibility,
+            });
+        }
+    };
+    append(self.linkedFunctions, native::LinkedAirVisibility::public_function);
+    append(self.privateFunctions, native::LinkedAirVisibility::private_function);
+    append(self.binaryFunctions, native::LinkedAirVisibility::binary_function);
+    const char* entry = (self.function.entryName ?: self.function.name).UTF8String;
+    return variants.emplace(local, engine.compile_linked_air(bytes, entry, local, constants, links)).first->second;
 }
 @end
 

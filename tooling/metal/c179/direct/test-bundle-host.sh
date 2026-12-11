@@ -39,7 +39,7 @@ case $# in
     if [ -f "$bundle/Contents/MacOS/libvulkan_freedreno.dylib" ]; then
         set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout hybrid-default hybrid-master
     else
-        set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master
+        set -- bgra hdr mesh msaa mixed source generic-private enqueue unsupported timeout pure-default master linked
     fi
     set -- "$@" real-mtldevice cycles-Blender cycles-geekbench_aarch64 cycles-WindowServer cycles-PianoGpuBench cycles-Blender-helper ;;
 esac
@@ -50,6 +50,7 @@ for scenario; do
         master|hybrid-master) options+=(PIANO_METAL_DIRECT=0) ;;
         pure-default|hybrid-default) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
         real-mtldevice) options=(PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RENDER=1) ;;
+        icb-shareable) options=(NMB_DEVICE_BASE_NSOBJECT=1) ;;
         cycles-*) options=() ;;
     esac
     echo "$arch ${PIANO_BUNDLE_SANITIZE:-none} $scenario"

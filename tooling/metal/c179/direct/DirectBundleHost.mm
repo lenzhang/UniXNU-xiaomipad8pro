@@ -28,7 +28,7 @@ using namespace piano::a830;
 - (void)initGPUFamilySupport;
 - (void)initWorkarounds;
 - (void)initLogBufferResidencySet;
-- (void)_registerInterestNotification;
+- (BOOL)_registerInterestNotification;
 - (id)_deviceWrapper;
 - (void)_setDeviceWrapper:(id)wrapper;
 - (unsigned)acceleratorPort;
@@ -81,7 +81,7 @@ void registrationCase(id<MTLDevice> device)
     [object initGPUFamilySupport];
     [object initWorkarounds];
     [object initLogBufferResidencySet];
-    [object _registerInterestNotification];
+    require([object _registerInterestNotification], "Direct registration did not acknowledge interest notification");
     require(device.registryID == hostService + 1 && [object acceleratorPort] == hostService,
             "Direct registration changed the accelerator identity");
     require([object _deviceWrapper] == object, "Direct registration did not provide a default wrapper");
@@ -529,6 +529,91 @@ void sourceCase(id<MTLDevice> device)
     puts("Metal source compiled to AIR and retired through Direct compute");
 }
 
+void linkedCase(id<MTLDevice> device)
+{
+    NSError* error = nil;
+    auto entry = [device newLibraryWithSource:@"#include <metal_stdlib>\n"
+        "[[visible]] uint transform(uint x);\n"
+        "kernel void linked_entry(device uint* out [[buffer(0)]], uint lane [[thread_position_in_grid]]) {"
+        " out[lane] = transform(lane); }" options:nil error:&error];
+    require(entry != nil, error.localizedDescription.UTF8String ?: "compile the linked entry");
+    auto library = [device newLibraryWithSource:@"#include <metal_stdlib>\n"
+        "constant uint addend [[function_constant(0)]];\n"
+        "[[visible]] uint add(uint x) { return x + addend; }" options:nil error:&error];
+    require(library != nil, error.localizedDescription.UTF8String ?: "compile the visible function");
+    auto* functionDescriptor = [MTLFunctionDescriptor functionDescriptor];
+    functionDescriptor.name = @"add";
+    functionDescriptor.specializedName = @"transform";
+    functionDescriptor.constantValues = [MTLFunctionConstantValues new];
+    uint32_t value = 7;
+    [functionDescriptor.constantValues setConstantValue:&value type:MTLDataTypeUInt atIndex:0];
+    auto function = [library newFunctionWithDescriptor:functionDescriptor error:&error];
+    require(function && function.functionType == MTLFunctionTypeVisible,
+            error.localizedDescription.UTF8String ?: "make the specialized visible function");
+    for (BOOL privateLink : {NO, YES}) {
+        auto* descriptor = [MTLComputePipelineDescriptor new];
+        descriptor.computeFunction = [entry newFunctionWithName:@"linked_entry"];
+        descriptor.linkedFunctions = [MTLLinkedFunctions linkedFunctions];
+        if (privateLink)
+            descriptor.linkedFunctions.privateFunctions = @[function];
+        else
+            descriptor.linkedFunctions.functions = @[function];
+        auto pipeline = [device newComputePipelineStateWithDescriptor:descriptor options:0 reflection:nil error:&error];
+        require(pipeline != nil, error.localizedDescription.UTF8String ?: "create linked compute pipeline");
+        auto output = [device newBufferWithLength:16 options:shared];
+        auto command = [[device newCommandQueue] commandBuffer];
+        auto encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:output offset:0 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(4,1,1)];
+        [encoder endEncoding];
+        finish(command);
+    }
+    require(readStats().dispatches == 2, "Direct did not submit both linked pipeline variants");
+    puts("Direct compiled and dispatched public and private links to specialized AIR in separate libraries");
+}
+
+void icbShareableCase(id<MTLDevice> device, const char* genericLibrary)
+{
+    auto shaders = library(device, genericLibrary);
+    auto* descriptor = [MTLComputePipelineDescriptor new];
+    descriptor.computeFunction = [shaders newFunctionWithName:@"generic_private"];
+    descriptor.supportIndirectCommandBuffers = YES;
+    NSError* error = nil;
+    auto pipeline = [device newComputePipelineStateWithDescriptor:descriptor options:0 reflection:nil error:&error];
+    require(pipeline && pipeline.supportIndirectCommandBuffers,
+            error.localizedDescription.UTF8String ?: "create the ICB compute pipeline");
+    const auto page = size_t(getpagesize());
+    void* pages = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    require(pages != MAP_FAILED, "allocate the shareable buffer pages");
+    const auto options = MTLResourceOptions(0x100000 | (MTLStorageModeShared << MTLResourceStorageModeShift));
+    auto buffer = [device newBufferWithBytesNoCopy:pages length:page options:options
+        deallocator:^(void* pointer, NSUInteger length) { munmap(pointer, length); }];
+    if (!buffer)
+        munmap(pages, page);
+    require(buffer && buffer.contents == pages && buffer.device == device, "shareable no-copy buffer import");
+
+    auto* commands = [MTLIndirectCommandBufferDescriptor new];
+    commands.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+    commands.maxKernelBufferBindCount = 1;
+    auto bufferCommands = [device newIndirectCommandBufferWithDescriptor:commands maxCommandCount:1 options:0];
+    require(bufferCommands && [bufferCommands isKindOfClass:NSClassFromString(@"NBIndirectCommandBuffer")],
+            "create the installed frontend ICB");
+    auto indirect = [bufferCommands indirectComputeCommandAtIndex:0];
+    require(indirect != nil, "get the ICB compute command");
+    [indirect setComputePipelineState:pipeline];
+    [indirect setKernelBuffer:buffer offset:0 atIndex:0];
+    [indirect concurrentDispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    auto command = [[device newCommandQueue] commandBuffer];
+    auto compute = [command computeCommandEncoder];
+    [compute useResource:buffer usage:MTLResourceUsageWrite];
+    [compute executeCommandsInBuffer:bufferCommands withRange:NSMakeRange(0,1)];
+    [compute endEncoding];
+    finish(command);
+    require(readStats().legacy > 0, "ICB compute did not submit through Turnip");
+    puts("Hybrid imported a bit-20 no-copy buffer and submitted an AS8 ICB compute pipeline through Turnip");
+}
+
 void cyclesCase(id<MTLDevice> device, bool hybrid, std::string_view process)
 {
     const bool blender = process == "Blender";
@@ -629,7 +714,8 @@ int main(int argc, char** argv)
             const bool cycles = scenario.starts_with(cyclesPrefix);
             const bool hybrid = [NSFileManager.defaultManager fileExistsAtPath:
                 [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/libvulkan_freedreno.dylib"]];
-            const bool legacy = scenario == "hybrid-master" || scenario == "hybrid-default" || (cycles && hybrid);
+            const bool legacy = scenario == "hybrid-master" || scenario == "hybrid-default" ||
+                                scenario == "icb-shareable" || (cycles && hybrid);
             if (cycles)
                 setprogname(argv[5] + cyclesPrefix.size());
             auto setup = symbol<decltype(&piano_phase3_host_setup)>("piano_phase3_host_setup");
@@ -653,6 +739,8 @@ int main(int argc, char** argv)
                 cyclesCase(device, hybrid, scenario.substr(cyclesPrefix.size()));
             if (scenario == "cycles-Blender")
                 cyclesSubmission(device, argv[4], hybrid);
+            if (scenario == "icb-shareable")
+                icbShareableCase(device, argv[4]);
             if (legacy) {
                 const auto stats = readStats();
                 require(![device.name isEqualToString:@"Piano A830 Direct"] && stats.opens == stats.closes + 1 && icdMapped(),
@@ -674,6 +762,8 @@ int main(int argc, char** argv)
                 puts("Pure Direct opened without opt-in environment variables");
             } else if (scenario == "source") {
                 sourceCase(device);
+            } else if (scenario == "linked") {
+                linkedCase(device);
             } else if (scenario == "generic-private") {
                 computeFixture(device, library(device, argv[4]), @"generic_private", 1);
                 puts("AIR address space 8 private-pointer dispatch retired through Direct compute");

@@ -400,6 +400,7 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
 
 @interface NAMDirectFunction : NAMDirectObject <MTLFunction>
 @property(nonatomic,strong) NSString* name;
+@property(nonatomic,copy) NSString* entryName;
 @property(nonatomic) MTLFunctionType functionType;
 @property(nonatomic,strong) NSData* libraryBytes;
 @property(nonatomic,strong) NSArray* constants;
@@ -480,6 +481,15 @@ static std::vector<piano_render_constant> renderConstants(NAMDirectFunction* fun
     return constants;
 }
 
+static std::vector<native::FunctionConstant> computeConstants(NAMDirectFunction* function)
+{
+    std::vector<native::FunctionConstant> constants;
+    for (const auto& constant : renderConstants(function))
+        constants.push_back({constant.index, constant.metal_data_type,
+            {static_cast<const std::byte*>(constant.bytes), constant.length}, constant.name ?: ""});
+    return constants;
+}
+
 @interface NAMDirectLibrary : NAMDirectObject <MTLLibrary>
 @property(nonatomic,strong) NSData* bytes;
 @property(nonatomic,strong) NSDictionary<NSString*,NSNumber*>* entries;
@@ -507,6 +517,28 @@ static std::vector<piano_render_constant> renderConstants(NAMDirectFunction* fun
             throw std::invalid_argument("Metal function was not found");
         function.constants = copyConstants(values);
         return function;
+    });
+}
+- (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor*)descriptor error:(NSError**)error
+{
+    auto* function = (NAMDirectFunction*)[self newFunctionWithName:descriptor.name
+                                                  constantValues:descriptor.constantValues error:error];
+    if (function && descriptor.specializedName.length) {
+        function.entryName = function.name;
+        function.name = [descriptor.specializedName copy];
+    }
+    return function;
+}
+- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor*)descriptor
+                completionHandler:(void (^)(id<MTLFunction>, NSError*))handler
+{
+    if (!handler)
+        return;
+    auto* snapshot = (MTLFunctionDescriptor*)[descriptor copy];
+    dispatch_async(gDirectDeviceState->callbacks, ^{
+        NSError* error = nil;
+        id<MTLFunction> function = [self newFunctionWithDescriptor:snapshot error:&error];
+        handler(function, error);
     });
 }
 @end

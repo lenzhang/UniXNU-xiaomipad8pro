@@ -115,6 +115,16 @@ struct FunctionConstant {
     std::string_view name{};
 };
 
+enum class LinkedAirVisibility : uint32_t { public_function, private_function, binary_function };
+
+struct LinkedAirFunction {
+    std::span<const std::byte> air;
+    std::string_view entry;
+    std::string_view specialized_name;
+    std::span<const FunctionConstant> constants;
+    LinkedAirVisibility visibility;
+};
+
 struct Binding {
     unsigned index;
     Buffer buffer;
@@ -267,6 +277,10 @@ public:
     Pipeline compile_air(std::span<const std::byte> air, std::string_view entry, Size threads,
                          std::span<const FunctionConstant> constants,
                          std::vector<uint32_t>* translated_spirv = nullptr);
+    Pipeline compile_linked_air(std::span<const std::byte> air, std::string_view entry, Size threads,
+                                std::span<const FunctionConstant> constants,
+                                std::span<const LinkedAirFunction> linked,
+                                std::vector<uint32_t>* translated_spirv = nullptr);
     Fence dispatch(const Pipeline& pipeline, std::span<const Binding> bindings, Size groups,
                    DispatchResources resources = {});
     Fence dispatch_indirect(const Pipeline& pipeline, std::span<const Binding> bindings,
