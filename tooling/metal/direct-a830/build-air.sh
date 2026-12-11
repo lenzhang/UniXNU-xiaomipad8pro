@@ -28,7 +28,8 @@ fi
 mkdir -p "$out/air" "$(dirname "$archive")"
 rsync -r --checksum --exclude=/target/ "$here/air/" "$out/air/"
 export PATH="$PATH:$HOME/.cargo/bin"
-export SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+export SDKROOT
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CARGO_TARGET_DIR="$out/target-$arch"
 
@@ -42,7 +43,7 @@ args=()
 if [ "$arch" = arm64e ]; then
   target=arm64e-apple-darwin
   spec="$here/../c179/bridge-inputs/$target.json"
-  args=(-Zbuild-std=std,panic_unwind -Zjson-target-spec)
+  args=('-Zbuild-std=std,panic_unwind' -Zjson-target-spec)
   rustflags+=(-Zpointer-authentication=-init-fini)
 else
   spec=$target
