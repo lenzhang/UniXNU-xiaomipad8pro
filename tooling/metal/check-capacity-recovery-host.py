@@ -86,9 +86,13 @@ def main():
          '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
          '-Wno-c99-designator', '-I', str(output), str(test), '-o', str(executable)])
     if async_cache:
+        cs_retirement = '\ndarwin_cs_evict(' in backend
+        structs = ['darwin_retired_bo', 'darwin_cached_bo', 'darwin_bo_cache_stats']
+        if cs_retirement:
+            structs.append('darwin_cs_stats')
         declarations = [
             re.search(r'(?m)^struct ' + name + r' \{[\s\S]*?^\};', backend)[0]
-            for name in ('darwin_retired_bo', 'darwin_cached_bo', 'darwin_bo_cache_stats')
+            for name in structs
         ]
         result = re.search(r'(?m)^enum class darwin_cache_put_result \{[^}]*\};', backend)
         if result:
@@ -96,6 +100,9 @@ def main():
         (output / 'cache_declarations.inc').write_text('\n'.join(declarations) + '\n')
         names = ['darwin_cache_evict', 'darwin_cache_evict_unlocked', 'darwin_cache_put',
                  'darwin_cache_get', 'darwin_reap_locked']
+        if cs_retirement:
+            names[3:3] = ['darwin_cs_evict', 'darwin_cs_put', 'darwin_cs_get', 'darwin_cs_reclaim',
+                         'darwin_cache_flush', 'darwin_cache_age_ns', 'darwin_cache_age']
         # 0028 (bounded deferral): the queue's caps, its bounded wait and its admission, with the sweep they call. The caps and the
         # fence helpers come first: the sweep remembers a kept BO's fence through them.
         prefix = []
@@ -110,6 +117,7 @@ def main():
         test = test.with_name('cache_retirement_host.cpp')
         run(['xcrun', 'clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
              *(['-DTEST_NATIVE_RESIDENT_CACHE'] if resident_cache else []),
+             *(['-DTEST_NATIVE_CS_RETIREMENT'] if cs_retirement else []),
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
              '-I', str(output), str(test), '-o', str(executable)])
     failed = False
