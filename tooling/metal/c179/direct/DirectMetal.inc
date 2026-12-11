@@ -201,7 +201,7 @@ struct DirectDeviceState {
     std::atomic<uint64_t> compiledPipelines{0};
     std::atomic<uint64_t> commandBuffers{0}, batchedCommandBuffers{0}, computeSubmits{0}, nativeDispatches{0};
     std::atomic<uint64_t> nativeBlits{0};
-    std::atomic<unsigned> reportedErrors{0};
+    std::atomic<unsigned> reportedErrors{0}, pipelineErrors{0};
     NSMutableSet* abandonedResidency;
     bool statsEnabled = false;
     bool lost = false; // Accessed only on worker.

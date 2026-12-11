@@ -189,6 +189,12 @@ struct DispatchResources {
     std::span<const SamplerBinding> samplers{};
 };
 
+struct ComputePipelineInfo {
+    uint32_t static_threadgroup_bytes;
+    uint32_t max_total_threads;
+    uint32_t thread_execution_width;
+};
+
 class Pipeline {
 public:
     Pipeline() = default;
@@ -289,7 +295,12 @@ public:
     Pipeline compile_linked_air(std::span<const std::byte> air, std::string_view entry, Size threads,
                                 std::span<const FunctionConstant> constants,
                                 std::span<const LinkedAirFunction> linked,
-                                std::vector<uint32_t>* translated_spirv = nullptr);
+                                std::vector<uint32_t>* translated_spirv = nullptr,
+                                bool allow_native_subgroups = false);
+    uint32_t max_threadgroup_memory_length() const;
+    ComputePipelineInfo linked_air_info(std::span<const std::byte> air, std::string_view entry,
+                                        std::span<const FunctionConstant> constants,
+                                        std::span<const LinkedAirFunction> linked, uint32_t max_threads) const;
     Fence dispatch(const Pipeline& pipeline, std::span<const Binding> bindings, Size groups,
                    DispatchResources resources = {});
     Fence dispatch_indirect(const Pipeline& pipeline, std::span<const Binding> bindings,

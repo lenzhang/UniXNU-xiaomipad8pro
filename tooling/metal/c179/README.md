@@ -62,7 +62,7 @@ tooling/metal/c179/relink-plugin.sh "$build_dir" "$build_dir/bridge-direct.a" \
 ```
 
 The signed hybrid output is `$build_dir/NativeAdrenoMetal.bundle`. With
-`PIANO_METAL_DIRECT_RENDER=1` it opens one PianoA830 `0x4147` connection for
+`PIANO_METAL_DIRECT=1` it opens one PianoA830 `0x4147` connection for
 native render, compute, blit, and scanout. Both serial and concurrent compute
 passes record into the command buffer. Its worker submits adjacent compute
 passes and small ordinary BO blits in order, with GPU cache barriers at pass
@@ -73,7 +73,9 @@ The display owns DPU flip and lease decisions and can offer an IOSurface to
 the same connection for an opaque BGRA GPU copy or RGBA16F conversion.
 Unsupported Direct encoder operations produce a Metal command-buffer error.
 
-The hybrid default selects the c179 Turnip frontend. In that frontend,
+The hybrid default selects the c179 Turnip frontend. Setting
+`PIANO_METAL_DIRECT_RENDER=0` also selects that frontend when the master switch is on.
+In that frontend,
 `PIANO_METAL_DIRECT_COMPUTE=1` routes supported dispatches through Direct and
 `PIANO_METAL_DIRECT_RT=1` enables compute ray queries on a device with the
 raytracing fuse. The Metal pipeline and device execution widths report 32 for

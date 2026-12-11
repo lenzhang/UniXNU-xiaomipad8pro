@@ -578,35 +578,21 @@ static native::Size nativeSize(MTLSize value) { return {u32(value.width), u32(va
 @interface NAMDirectComputePipeline : NAMDirectObject <MTLComputePipelineState> {
 @public
     std::mutex mutex;
-    std::map<native::Size,native::Pipeline> variants;
+    std::map<std::pair<native::Size, bool>, native::Pipeline> variants;
 }
 @property(nonatomic,strong) NAMDirectFunction* function;
 @property(nonatomic,copy) NSArray<NAMDirectFunction*>* linkedFunctions;
 @property(nonatomic,copy) NSArray<NAMDirectFunction*>* privateFunctions;
 @property(nonatomic,copy) NSArray<NAMDirectFunction*>* binaryFunctions;
-@property(nonatomic) NSUInteger maxTotalThreadsPerThreadgroup;
-- (native::Pipeline)variant:(native::Size)local;
+@property(nonatomic) native::ComputePipelineInfo computeInfo;
+- (void)queryInfoWithMaxThreads:(uint32_t)maxThreads;
+- (native::Pipeline)variant:(native::Size)local fullThreadgroups:(bool)fullThreadgroups;
 @end
-@implementation NAMDirectComputePipeline
-- (NSUInteger)threadExecutionWidth { return 32; }
-- (NSUInteger)staticThreadgroupMemoryLength { return 0; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
-- (native::Pipeline)variant:(native::Size)local
+static auto withComputeAir(NAMDirectComputePipeline* pipeline, auto consume)
 {
-    uint64_t count = 1;
-    for (auto axis : local) {
-        if (!axis || axis > self.maxTotalThreadsPerThreadgroup / count)
-            throw std::invalid_argument("Direct threadgroup exceeds the pipeline limit");
-        count *= axis;
-    }
-    std::lock_guard lock(mutex);
-    auto it = variants.find(local);
-    if (it != variants.end())
-        return it->second;
-    auto& engine = *gDirectDeviceState->backend->compute;
-    NSData* data = self.function.libraryBytes;
+    NSData* data = pipeline.function.libraryBytes;
     const auto bytes = std::span(static_cast<const std::byte*>(data.bytes), size_t(data.length));
-    const auto constants = computeConstants(self.function);
+    const auto constants = computeConstants(pipeline.function);
     std::vector<std::vector<native::FunctionConstant>> linkConstants;
     std::vector<native::LinkedAirFunction> links;
     auto append = [&](NSArray<NAMDirectFunction*>* functions, native::LinkedAirVisibility visibility) {
@@ -621,13 +607,44 @@ static native::Size nativeSize(MTLSize value) { return {u32(value.width), u32(va
             });
         }
     };
-    append(self.linkedFunctions, native::LinkedAirVisibility::public_function);
-    append(self.privateFunctions, native::LinkedAirVisibility::private_function);
-    append(self.binaryFunctions, native::LinkedAirVisibility::binary_function);
-    const char* entry = (self.function.entryName ?: self.function.name).UTF8String;
-    auto pipeline = engine.compile_linked_air(bytes, entry, local, constants, links);
+    append(pipeline.linkedFunctions, native::LinkedAirVisibility::public_function);
+    append(pipeline.privateFunctions, native::LinkedAirVisibility::private_function);
+    append(pipeline.binaryFunctions, native::LinkedAirVisibility::binary_function);
+    const char* entry = (pipeline.function.entryName ?: pipeline.function.name).UTF8String;
+    return consume(bytes, entry, constants, links);
+}
+
+@implementation NAMDirectComputePipeline
+- (NSUInteger)threadExecutionWidth { return _computeInfo.thread_execution_width; }
+- (NSUInteger)staticThreadgroupMemoryLength { return _computeInfo.static_threadgroup_bytes; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return _computeInfo.max_total_threads; }
+- (void)queryInfoWithMaxThreads:(uint32_t)maxThreads
+{
+    auto& engine = *gDirectDeviceState->backend->compute;
+    _computeInfo = withComputeAir(self, [&](auto bytes, auto entry, const auto& constants, const auto& links) {
+        return engine.linked_air_info(bytes, entry, constants, links, maxThreads);
+    });
+}
+- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (native::Pipeline)variant:(native::Size)local fullThreadgroups:(bool)fullThreadgroups
+{
+    uint64_t count = 1;
+    for (auto axis : local) {
+        if (!axis || axis > self.maxTotalThreadsPerThreadgroup / count)
+            throw std::invalid_argument("Direct threadgroup exceeds the pipeline limit");
+        count *= axis;
+    }
+    std::lock_guard lock(mutex);
+    const auto key = std::pair(local, fullThreadgroups);
+    auto it = variants.find(key);
+    if (it != variants.end())
+        return it->second;
+    auto& engine = *gDirectDeviceState->backend->compute;
+    auto pipeline = withComputeAir(self, [&](auto bytes, auto entry, const auto& constants, const auto& links) {
+        return engine.compile_linked_air(bytes, entry, local, constants, links, nullptr, fullThreadgroups);
+    });
     ++gDirectDeviceState->compiledPipelines;
-    return variants.emplace(local, std::move(pipeline)).first->second;
+    return variants.emplace(key, std::move(pipeline)).first->second;
 }
 @end
 
@@ -826,8 +843,13 @@ static native::Sampler computeSampler(MTLSamplerDescriptor* desc, float min, flo
             return;
         auto& engine = *gDirectDeviceState->backend->compute;
         native::Engine::Batch::Dispatch dispatch;
-        dispatch.pipeline = [_pipeline variant:nativeSize(local)];
-        dispatch.groups = nativeSize(size);
+        const auto group = nativeSize(local);
+        const auto grid = nativeSize(size);
+        // A partial edge may shrink a wave even if the nominal group is full.
+        const bool fullThreadgroups = !threads || (group[0] && group[1] && group[2] &&
+            grid[0] % group[0] == 0 && grid[1] % group[1] == 0 && grid[2] % group[2] == 0);
+        dispatch.pipeline = [_pipeline variant:group fullThreadgroups:fullThreadgroups];
+        dispatch.groups = grid;
         dispatch.threads = threads;
         dispatch.indirect_offset = offset;
         if (indirect) {

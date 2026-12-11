@@ -842,6 +842,46 @@ void sourceCase(id<MTLDevice> device)
     puts("Metal source compiled to AIR and retired through Direct compute");
 }
 
+void subgroupBudgetCase(id<MTLDevice> device)
+{
+    NSError* error = nil;
+    auto library = [device newLibraryWithSource:@"#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "kernel void subgroupBudget(device uint* out [[buffer(0)]], threadgroup uint* scratch [[threadgroup(0)]],"
+        "    uint lane [[thread_index_in_threadgroup]], uint2 pos [[thread_position_in_grid]]) {"
+        "    scratch[lane] = pos.x + pos.y;"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);"
+        "    out[pos.y * 32 + pos.x] = simd_shuffle(scratch[lane], ushort(0));"
+        "}" options:nil error:&error];
+    require(library != nil, error.localizedDescription.UTF8String ?: "compile subgroup fixture");
+    auto descriptor = [MTLComputePipelineDescriptor new];
+    descriptor.computeFunction = [library newFunctionWithName:@"subgroupBudget"];
+    descriptor.maxTotalThreadsPerThreadgroup = 256;
+    auto pipeline = [device newComputePipelineStateWithDescriptor:descriptor options:0 reflection:nil error:&error];
+    require(pipeline != nil, error.localizedDescription.UTF8String ?: "create subgroup pipeline");
+    const auto staticBytes = pipeline.staticThreadgroupMemoryLength;
+    const auto memoryLimit = device.maxThreadgroupMemoryLength;
+    require(pipeline.maxTotalThreadsPerThreadgroup == 256 && staticBytes > 0 && staticBytes < memoryLimit,
+            "compiler did not report the capped pipeline's subgroup emulation memory");
+
+    auto output = [device newBufferWithLength:256 * sizeof(uint32_t) options:shared];
+    auto queue = [device newCommandQueue];
+    auto command = [queue commandBuffer];
+    auto encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:output offset:0 atIndex:0];
+    [encoder setThreadgroupMemoryLength:memoryLimit atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    [encoder setThreadgroupMemoryLength:(memoryLimit - staticBytes) & ~NSUInteger(15) atIndex:0];
+    [encoder dispatchThreads:MTLSizeMake(31, 8, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+    [encoder endEncoding];
+    const auto before = readStats();
+    finish(command);
+    require(readStats().dispatches == before.dispatches + 2, "full and partial subgroup dispatches did not retire");
+    printf("Subgroup pipeline reports %zu static bytes and a 256-thread cap. Full and partial groups retired.\n",
+           size_t(staticBytes));
+}
+
 void linkedCase(id<MTLDevice> device)
 {
     NSError* error = nil;
@@ -1081,6 +1121,8 @@ int main(int argc, char** argv)
                 puts("Pure Direct opened without opt-in environment variables");
             } else if (scenario == "source") {
                 sourceCase(device);
+            } else if (scenario == "subgroup-budget") {
+                subgroupBudgetCase(device);
             } else if (scenario == "heaps") {
                 heapCase(device, library(device, argv[4]));
             } else if (scenario == "batched") {

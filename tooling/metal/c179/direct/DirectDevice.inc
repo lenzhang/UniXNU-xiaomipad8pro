@@ -329,7 +329,9 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
            family == MTLGPUFamilyApple7 || family == MTLGPUFamilyMetal3;
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
-- (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
+- (NSUInteger)maxThreadgroupMemoryLength { return gDirectDeviceState->backend->compute->max_threadgroup_memory_length(); }
+- (NSUInteger)maxComputeThreadgroupMemory { return self.maxThreadgroupMemoryLength; }
+- (NSUInteger)gpuCoreCount { return 8; }
 - (NSUInteger)maxBufferLength
 {
     return render::unwrap(gDirectDeviceState->backend->render).max_buffer_length();
@@ -625,7 +627,7 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
          options:(MTLPipelineOption)options reflection:(MTLAutoreleasedComputePipelineReflection*)reflection error:(NSError**)error
 {
     if (reflection) *reflection = nil;
-    return makeMetal<id<MTLComputePipelineState>>(error, MTLLibraryErrorDomain, [&] {
+    auto result = makeMetal<id<MTLComputePipelineState>>(error, MTLLibraryErrorDomain, [&] {
         auto* function = descriptor.computeFunction;
         verifyObject((NAMDirectObject*)function, [NAMDirectFunction class], self);
         if (!function || function.functionType != MTLFunctionTypeKernel || descriptor.preloadedLibraries.count ||
@@ -643,14 +645,16 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
         pipeline.privateFunctions = (NSArray<NAMDirectFunction*>*)links.privateFunctions;
         pipeline.binaryFunctions = (NSArray<NAMDirectFunction*>*)links.binaryFunctions;
         pipeline.label = descriptor.label;
-        pipeline.maxTotalThreadsPerThreadgroup = descriptor.maxTotalThreadsPerThreadgroup ?
-            std::min(descriptor.maxTotalThreadsPerThreadgroup, [self maxThreadsPerThreadgroup].width) :
-            [self maxThreadsPerThreadgroup].width;
+        [pipeline queryInfoWithMaxThreads:uint32_t(std::min<NSUInteger>(
+            descriptor.maxTotalThreadsPerThreadgroup, UINT32_MAX))];
         if (reflection && (options & (MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo)))
             *reflection = directComputeReflection(pipeline.function);
         // The native compiler specializes the local size on the dispatch.
         return pipeline;
     });
+    if (!result && gDirectDeviceState->statsEnabled)
+        ++gDirectDeviceState->pipelineErrors;
+    return result;
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)descriptor options:(MTLPipelineOption)options
          completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler
@@ -671,11 +675,14 @@ static void reportAllocationFailure(const char* resource, NSUInteger bytes, NSUI
          options:(MTLPipelineOption)options reflection:(MTLAutoreleasedRenderPipelineReflection*)reflection error:(NSError**)error
 {
     if (reflection) *reflection = nil;
-    return makeMetal<id<MTLRenderPipelineState>>(error, MTLLibraryErrorDomain, [&] {
+    auto result = makeMetal<id<MTLRenderPipelineState>>(error, MTLLibraryErrorDomain, [&] {
         if (unsupportedPipelineOptions(options, reflection != nullptr))
             throw std::invalid_argument("Direct render pipeline reflection or archive options are unavailable");
         return makeRenderPipeline(self, descriptor);
     });
+    if (!result && gDirectDeviceState->statsEnabled)
+        ++gDirectDeviceState->pipelineErrors;
+    return result;
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)descriptor completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler
 {

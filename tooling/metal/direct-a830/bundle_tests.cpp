@@ -143,6 +143,7 @@ struct Session {
     explicit Session(detail::MockOptions options = {})
     {
         io = detail::make_mock(options);
+        require(io->query(NativeAdrenoMethodQuery, params) == kIOReturnSuccess, "mock BO parameters");
         require(io->query(NativeAdrenoMethodGetDeviceInfo, info) == kIOReturnSuccess, "mock device info");
         require(native_adreno_direct_partition(info.va_start, info.va_size, 16384, &base, &bytes),
                 "split mock device info aperture");
@@ -175,7 +176,8 @@ struct Session {
 
     NBTexture *texture(const ImageData& data)
     {
-        auto layout = detail::image_layout(info.chip_id, data.format, data.width, data.height, 0);
+        auto layout = detail::image_layout(info.chip_id, data.format, data.width, data.height, 0,
+                                          std::min(params.max_bo_bytes, base - info.va_start));
         NBTexture *object = [NBTexture new];
         const auto allocation = legacy->allocate(layout->layout.size);
         auto& resource = object->resource;
@@ -206,6 +208,7 @@ struct Session {
     }
 
     uint64_t base = 0, bytes = 0;
+    NativeAdrenoAbiParams params{};
     NativeAdrenoAbiDeviceInfo info{};
     std::shared_ptr<detail::Transport> io;
     std::unique_ptr<Engine> legacy;
