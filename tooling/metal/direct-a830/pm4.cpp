@@ -201,6 +201,8 @@ bool valid_layout(const Dispatch& d)
           (!v.physical_spirv && !v.uses_ray_intersection))) ||
         (v.argument_dwords &&
          !upload_span(d.argument_table, d.argument_table.address, v.argument_dwords * 4)) ||
+        (v.air_data_dwords &&
+         !upload_span(d.air_data, d.air_data.address, v.air_data_dwords * 4)) ||
         (v.constant_ubo >= 0 &&
          !upload_span(d.code, d.code.address + v.constant_data_offset, v.constant_data_bytes)) ||
         (v.driver_ubo >= 0 &&
@@ -417,6 +419,9 @@ std::vector<uint32_t> build_dispatch(const Dispatch& d)
     if (v.argument_dwords)
         out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_ARGUMENT_UBO,
                                                  d.argument_table.address, v.argument_dwords * 4));
+    if (v.air_data_dwords)
+        out.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_AIR_UBO,
+                                                 d.air_data.address, v.air_data_dwords * 4));
 
     const bool long_shader = v.instruction_units > v.instruction_cache_units;
     if (long_shader) {
@@ -476,7 +481,10 @@ bool validate_dispatch(std::span<const uint32_t> words, const Dispatch& d,
                                                   v.driver_dwords * 4))) ||
         (v.argument_dwords &&
          !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_ARGUMENT_UBO,
-                                                  d.argument_table.address, v.argument_dwords * 4))))
+                                                  d.argument_table.address, v.argument_dwords * 4))) ||
+        (v.air_data_dwords &&
+         !in.pkt7(CP_LOAD_STATE6_FRAG, ubo_payload(PIANO_DIRECT_AIR_UBO,
+                                                  d.air_data.address, v.air_data_dwords * 4))))
         return false;
 
     const bool long_shader = v.instruction_units > v.instruction_cache_units;

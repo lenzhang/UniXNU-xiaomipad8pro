@@ -88,6 +88,11 @@ struct Binding {
     std::shared_ptr<const rt::AccelerationStructure> acceleration_structure{};
 };
 
+struct ThreadgroupMemory {
+    unsigned index;
+    size_t length;
+};
+
 class Pipeline {
 public:
     Pipeline() = default;
@@ -140,9 +145,14 @@ public:
     // specializes the pipeline, while buffer addresses are supplied at dispatch.
     Pipeline compile_air(std::span<const std::byte> air, std::string_view entry, Size threads,
                          std::vector<uint32_t>* translated_spirv = nullptr);
-    Fence dispatch(const Pipeline& pipeline, std::span<const Binding> bindings, Size groups);
+    Fence dispatch(const Pipeline& pipeline, std::span<const Binding> bindings, Size groups,
+                   std::span<const ThreadgroupMemory> threadgroup = {});
     Fence dispatch_indirect(const Pipeline& pipeline, std::span<const Binding> bindings,
-                            const Buffer& indirect_buffer, size_t indirect_offset);
+                            const Buffer& indirect_buffer, size_t indirect_offset,
+                            std::span<const ThreadgroupMemory> threadgroup = {});
+    // `accepted`, when supplied, tracks the submitted prefix of a region dispatch.
+    Fence dispatch_threads(const Pipeline& pipeline, std::span<const Binding> bindings, Size grid,
+                           std::span<const ThreadgroupMemory> threadgroup = {}, Fence* accepted = nullptr);
     bool wait(const Fence& fence, std::chrono::nanoseconds timeout = std::chrono::seconds(5));
 
     uint32_t chip_id() const;
@@ -155,6 +165,8 @@ public:
 private:
     explicit Engine(std::unique_ptr<detail::EngineState> state);
     Pipeline upload(std::shared_ptr<detail::Program> program);
+    Pipeline variant(const Pipeline& pipeline, Size local, bool regional,
+                     std::span<const ThreadgroupMemory> threadgroup);
     std::unique_ptr<detail::EngineState> state_;
     friend struct detail::EngineState;
 };

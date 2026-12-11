@@ -155,6 +155,19 @@ void NBDirectComputeCommandEncoder::set_bytes(unsigned index, const void* bytes,
     set_buffer(index, std::move(buffer), 0, length);
 }
 
+void NBDirectComputeCommandEncoder::set_threadgroup_memory_length(unsigned index, size_t length)
+{
+    check_open();
+    if (index >= threadgroup_.size())
+        throw std::invalid_argument("direct compute threadgroup memory slot is out of range");
+    threadgroup_[index] = length;
+}
+
+void NBDirectComputeCommandEncoder::dispatch_threads(Size grid, Size threads_per_threadgroup)
+{
+    record(grid, threads_per_threadgroup, {}, 0, true);
+}
+
 void NBDirectComputeCommandEncoder::dispatch_indirect(Buffer indirect_buffer, size_t indirect_offset,
                                                        Size threads_per_threadgroup)
 {
@@ -162,7 +175,8 @@ void NBDirectComputeCommandEncoder::dispatch_indirect(Buffer indirect_buffer, si
 }
 
 void NBDirectComputeCommandEncoder::record(Size groups, Size threads_per_threadgroup,
-                                            std::optional<Buffer> indirect, size_t indirect_offset)
+                                            std::optional<Buffer> indirect, size_t indirect_offset,
+                                            bool threads)
 {
     check_open();
     if (!pipeline_ || threads_per_threadgroup != pipeline_.threads_per_threadgroup())
@@ -171,10 +185,13 @@ void NBDirectComputeCommandEncoder::record(Size groups, Size threads_per_threadg
     if (!indirect && (!groups[0] || !groups[1] || !groups[2]))
         return;
 
-    RecordedDispatch dispatch{pipeline_, {}, groups, std::move(indirect), indirect_offset};
+    RecordedDispatch dispatch{pipeline_, {}, groups, std::move(indirect), indirect_offset, threads, {}};
     for (const auto& binding : bindings_)
         if (binding)
             dispatch.bindings.push_back(*binding);
+    for (unsigned index = 0; index < threadgroup_.size(); ++index)
+        if (threadgroup_[index])
+            dispatch.threadgroup.push_back({index, threadgroup_[index]});
     recorded_.push_back(std::move(dispatch));
 }
 
@@ -186,9 +203,14 @@ Fence NBDirectComputeCommandEncoder::commit()
     for (const auto& dispatch : work) {
         if (dispatch.indirect)
             last_fence_ = engine_->dispatch_indirect(dispatch.pipeline, dispatch.bindings,
-                                                     *dispatch.indirect, dispatch.indirect_offset);
+                                                     *dispatch.indirect, dispatch.indirect_offset,
+                                                     dispatch.threadgroup);
+        else if (dispatch.threads)
+            last_fence_ = engine_->dispatch_threads(dispatch.pipeline, dispatch.bindings,
+                                                    dispatch.groups, dispatch.threadgroup, &last_fence_);
         else
-            last_fence_ = engine_->dispatch(dispatch.pipeline, dispatch.bindings, dispatch.groups);
+            last_fence_ = engine_->dispatch(dispatch.pipeline, dispatch.bindings, dispatch.groups,
+                                            dispatch.threadgroup);
     }
     return last_fence_;
 }

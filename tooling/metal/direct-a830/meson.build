@@ -27,7 +27,7 @@ piano_fixtures = []
 xcrun = find_program('xcrun')
 piano_air_fixtures = []
 piano_metal_fixtures = []
-foreach kernel : ['vector_add', 'matmul_tiled', 'gaussian_blur', 'parallel_reduce']
+foreach kernel : ['vector_add', 'matmul_tiled', 'gaussian_blur', 'parallel_reduce', 'phase2_compute']
   air = custom_target(kernel + '.air',
     input : 'kernels/' + kernel + '.metal',
     output : kernel + '.air',
@@ -103,7 +103,7 @@ if glslang.found()
     include_directories : piano_headers,
     link_with : piano_direct_library)
 
-  foreach kernel : ['vector-add', 'matrix-multiply', 'blur', 'reduction']
+  foreach kernel : ['vector-add', 'matrix-multiply', 'blur', 'reduction', 'phase2-atomics']
     spv = custom_target(kernel + '.spv',
       input : 'kernels/' + kernel + '.comp',
       output : kernel + '.spv',
@@ -135,6 +135,10 @@ if glslang.found()
     suite : 'piano-direct-a830')
   test('air-sparse-bindings', piano_tests, args : ['air-sparse-bindings', piano_metal_fixtures[0]],
     suite : 'piano-direct-a830')
+  foreach scenario : ['air-dynamic', 'air-remainder']
+    test(scenario, piano_tests, args : [scenario, piano_metal_fixtures[4]],
+      suite : 'piano-direct-a830')
+  endforeach
 endif
 
 test('no-vulkan-linkage', prog_python,
