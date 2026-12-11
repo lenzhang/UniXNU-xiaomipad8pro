@@ -30,7 +30,7 @@
 //
 // Safety (any one of them puts the boot framebuffer back and turns flips off for the boot; the caller copies from then on): a latch
 // that does not come within piano-dpu-latch ms, an SMMU fault (FSR) seen at a latch or by the watch, an underrun (TOP INTR 26/28)
-// seen at a latch or by the watch. The revert points the pipes at the boot framebuffer and waits for that latch; only once it
+// seen at a latch or by the watch, or a UBWC decode error. The revert points the pipes at the boot framebuffer and waits for that latch; only once it
 // latched is the translation put back as found and the surfaces let go (with a pipe that may still fetch a window, the window and its
 // memory stay: translation off would turn its IOVA into a physical address).
 #pragma once
@@ -67,6 +67,9 @@ constexpr uint32_t kMdssIntrMdp = 1u << 0;
 constexpr uint32_t kSpiMdss = 83;
 constexpr uint32_t kFormatAlphaEnable = 1u << 8;   // SRC_FORMAT SRCC3_EN: per-pixel alpha
 constexpr uint32_t kFourccBgra = 0x42475241u;      // 'BGRA'
+constexpr uint32_t kFourccLosslessBgra = 0x26424741u;  // '&BGA'
+constexpr uint32_t kFormatFrameMask = 3u << 30, kFormatUbwc = 2u << 30;
+constexpr uint32_t kOpBwcEnable = 1u, kUbwcStaticOpaque = 1u << 30;
 constexpr uint32_t kShiftRows = 64;                // level 2: the boot framebuffer shown 64 rows lower
 constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiples of 64 bytes (the policy: see checkSurface)
 
@@ -91,6 +94,12 @@ struct PipeState {
   bool multirect = false;     // rect 1 fetches too (SRC1, YSTRIDE0's upper half, SRC_FORMAT_REC1)
   uint32_t addr[2] = {0, 0}, offset[2] = {0, 0}, ystride0 = 0, format[2] = {0, 0};
   uint32_t unpack = 0, opMode = 0;
+  uint32_t addr2 = 0, ystride1 = 0, ubwcStatic = 0, srcXy = 0, srcSize = 0;
+  uint32_t ubwcSrcXy() const
+  {
+    const auto origin = splashOrigin(addr[0], kSplashStride, srcXy, 4);
+    return origin.y << 16 | origin.x;
+  }
 };
 struct FlipPath {
   bool ok = false;
@@ -141,6 +150,11 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
     ps.format[1] = r.format1;
     ps.unpack = r.unpack;
     ps.opMode = r.opMode;
+    ps.addr2 = r.addr[2];
+    ps.ystride1 = r.ystride[1];
+    ps.ubwcStatic = r.ubwcStatic;
+    ps.srcXy = r.srcXy;
+    ps.srcSize = r.srcSize;
     for (unsigned k = 0; k < (v.rect1 ? 2u : 1u); ++k) {
       ps.addr[k] = v.addr[k];
       ps.offset[k] = v.addr[k] - uint32_t(kSplash);
@@ -163,6 +177,7 @@ struct Target {
   overlay::BaseSize video{};
   uint32_t base1 = 0, stride1 = 0;
   scaler::Matrix matrix = scaler::Matrix::bt709Limited;
+  bool ubwc = false;           // base and stride are the bitstream, base1 and stride1 are metadata
 };
 constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
 {
@@ -171,8 +186,21 @@ constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
 inline bool sameTarget(const Target &a, const Target &b)
 {
   return a.base == b.base && a.stride == b.stride && a.surface == b.surface && a.scale == b.scale && a.video == b.video &&
-         a.base1 == b.base1 && a.stride1 == b.stride1 && a.matrix == b.matrix;
+         a.base1 == b.base1 && a.stride1 == b.stride1 && a.matrix == b.matrix && a.ubwc == b.ubwc;
 }
+
+// Kernel-only PianoDpuFlip handoff selector. Uses the legacy flip header with an explicit UBWC 5.0 HBB16 plane pair.
+// flip.offset/rowBytes describe the bitstream, metaOffset/metaStride describe the metadata in the same descriptor.
+// The caller waits for the producer fence before submission and keeps the frame immutable while shown.
+constexpr uintptr_t kPianoDpuFlipUbwc = 7;
+struct UbwcFrame {
+  uint64_t metaOffset, metaStride;
+};
+struct UbwcRequest {
+  PianoDpuFlipRequest flip;
+  UbwcFrame plane;
+  bool producerComplete = false;
+};
 
 // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
 // not a measured DPU limit: the boot framebuffer's 12800 and msm's buffers on this DPU (32-pixel aligned pitch, 128 bytes) satisfy
@@ -181,18 +209,44 @@ inline bool sameTarget(const Target &a, const Target &b)
 // since this driver has no plane accessors to repair a top-level layout itself.
 struct Need {
   uint32_t result = kPianoDpuFlipShown;
-  uint64_t bytes = 0;         // from the offset: the last row's end
+  uint64_t bytes = 0, offset = 0; // descriptor span covering every fetched plane
 };
-inline Need checkSurface(const PianoDpuFlipRequest &r, uint32_t version = kPianoDpuFlipVersion)
+inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u)
+{
+  if (r.format != kFourccBgra && r.format != kFourccLosslessBgra) return {kPianoDpuFlipFormat};
+  if (r.planes != 2) return {kPianoDpuFlipPlanes};
+  if (r.width < kPanelWidth || r.height < kPanelHeight || r.width > UINT16_MAX || r.height > UINT16_MAX)
+    return {kPianoDpuFlipSize};
+  const auto align = [](uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); };
+  if (r.rowBytes < r.width * 4 || r.rowBytes > UINT16_MAX || r.rowBytes % 256 ||
+      u.metaStride != align((r.width + 15) / 16, 64)) return {kPianoDpuFlipStride};
+  if (r.offset % 4096 || u.metaOffset % 64) return {kPianoDpuFlipAlign};
+
+  // DPU RGB UBWC reserves padded scanlines and rounds each plane's footprint up to 4 KiB.
+  constexpr uint64_t limit = smmu::kSlotBytes - smmu::kGuardPages * 4096ull;
+  const uint64_t dataBytes = align(r.rowBytes * align(r.height, 16), 4096);
+  const uint64_t metaBytes = align(u.metaStride * align((r.height + 3) / 4, 16), 4096);
+  if (r.offset > limit || u.metaOffset > limit || dataBytes > limit - r.offset || metaBytes > limit - u.metaOffset)
+    return {kPianoDpuFlipSize};
+  const uint64_t dataEnd = r.offset + dataBytes, metaEnd = u.metaOffset + metaBytes;
+  if (r.offset < metaEnd && u.metaOffset < dataEnd) return {kPianoDpuFlipSize};
+  const uint64_t start = u.metaOffset < r.offset ? u.metaOffset : r.offset;
+  return {kPianoDpuFlipShown, (dataEnd > metaEnd ? dataEnd : metaEnd) - start, start};
+}
+
+inline Need checkSurface(const PianoDpuFlipRequest &r, uint32_t version = kPianoDpuFlipVersion,
+                         const UbwcFrame *ubwc = nullptr, bool ubwcEnabled = false)
 {
   Need n;
-  if (r.size < sizeof(PianoDpuFlipRequest) || r.version != version) n.result = kPianoDpuFlipVersionMismatch;
-  else if (r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
+  if (r.size < sizeof(PianoDpuFlipRequest) || r.version != version) return {kPianoDpuFlipVersionMismatch};
+  if (ubwc) return ubwcEnabled ? checkUbwc(r, *ubwc) : Need{kPianoDpuFlipOff};
+  if (r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
   else if (r.planes > 1) n.result = kPianoDpuFlipPlanes;
   else if (r.width < kPanelWidth || r.height < kPanelHeight) n.result = kPianoDpuFlipSize;
   else if (r.rowBytes > 0xffff || r.rowBytes < uint64_t(kPanelWidth) * 4 || r.rowBytes % kRowAlign) n.result = kPianoDpuFlipStride;
   else if (r.offset % kRowAlign) n.result = kPianoDpuFlipAlign;
   if (n.result != kPianoDpuFlipShown) return n;
+  n.offset = r.offset;
   n.bytes = (uint64_t(kPanelHeight) - 1) * r.rowBytes + uint64_t(kPanelWidth) * 4;
   if (r.offset > smmu::kSlotBytes || r.offset + n.bytes + 4096 > smmu::kSlotBytes - smmu::kGuardPages * 4096ull)
     n.result = kPianoDpuFlipSize;
@@ -211,6 +265,7 @@ constexpr uint32_t kFourcc420v = 0x34323076u;   // '420v': video-range two-plane
 inline Need checkVideo(const PianoDpuFlipRequest &r, const VideoFrame &v)
 {
   Need n;
+  n.offset = r.offset;
   if (r.size < sizeof(PianoDpuFlipRequest) || r.version != kPianoDpuVideoVersion) n.result = kPianoDpuFlipVersionMismatch;
   else if (r.format != kFourcc420v) n.result = kPianoDpuFlipFormat;
   else if (r.planes != 2) n.result = kPianoDpuFlipPlanes;
@@ -257,6 +312,7 @@ struct Config {
   bool cleanSkip = false;     // piano-dpu-clean-skip=1: strict cleans, WC-preserving aperture
   bool directScanout = false;
   bool scaler = false;
+  bool ubwcScanout = false;   // piano-dpu-ubwc-scanout=1
   bool yuv = false;           // piano-dpu-yuv=1: PianoDpuVideoRequest serves a fullscreen 420v on the base VIG pair (default off: refused)
   // MM0 bandwidth for the video fetch (docs/drivers/dpu.md, increment 2): hz is the panel's refresh, kbps the NV12 fetch to add on top
   // of the base vote (0: back to the base vote alone). True when the vote is acknowledged. Null: no vote (the host rigs without one).
@@ -407,6 +463,7 @@ class Flipper {
   bool scalerSaved = false, scalerStaged = false, scalerRefusalLogged = false;
   bool videoNoted = false;           // the first video flip's register words were logged
   bool videoStaged = false;          // the pipes carry the NV12 video program (piano-dpu-yuv): the BGRA words are restored by the next flip
+  bool ubwcStaged = false;           // UBWC may be active or pending until a linear restore latches
   uint32_t videoVotedKBps = 0;       // the video fetch the MM0 vote holds now (0: the base vote alone)
   uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (64 KiB: not in the kext's __DATA, which the KC has little room for)
   // The cursor plane's route refusals by their first failing check (overlay::RouteRefusal): a check's first reason is noted once
@@ -551,6 +608,17 @@ class Flipper {
   }
   void programFrame(const Target &t)
   {
+    if (ubwcStaged && !t.ubwc) {
+      for (unsigned i = 0; i < path.count; ++i) {
+        const PipeState &ps = path.pipe[i];
+        const uint64_t b = kMdp + kPipes[ps.pipe].base;
+        hw.wr(b + kOpMode, ps.opMode & ~kOpBwcEnable);
+        hw.wr(b + kUbwcStatic, ps.ubwcStatic);
+        hw.wr(b + kSrc2Addr, ps.addr2);
+        hw.wr(b + kYStride1, ps.ystride1);
+        if (ps.offset[0]) hw.wr(b + kSrcXy, ps.srcXy);
+      }
+    }
     if (t.video.scaled()) {
       programVideo(t);
       return;
@@ -564,9 +632,23 @@ class Flipper {
       }
       scalerStaged = true;
     }
+    if (t.ubwc) ubwcStaged = true;
     for (unsigned i = 0; i < path.count; ++i) {
       const PipeState &ps = path.pipe[i];
       const uint64_t b = kMdp + kPipes[ps.pipe].base;
+      if (t.ubwc) {
+        // Both split mixers' pipes use the same plane bases. Convert any inherited linear
+        // address displacement to source coordinates so the decoder sees the full tile layout.
+        if (ps.offset[0]) hw.wr(b + kSrcXy, ps.ubwcSrcXy());
+        hw.wr(b + kSrc0Addr, t.base);
+        hw.wr(b + kSrc2Addr, t.base1);
+        hw.wr(b + kYStride0, t.stride);
+        hw.wr(b + kYStride1, t.stride1);
+        hw.wr(b + kSrcFormat, (ps.format[0] & ~(kFormatFrameMask | kFormatAlphaEnable)) | kFormatUbwc);
+        hw.wr(b + kOpMode, ps.opMode | kOpBwcEnable);
+        hw.wr(b + kUbwcStatic, kUbwcStaticOpaque);
+        continue;
+      }
       hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
       if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
       hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
@@ -731,6 +813,7 @@ class Flipper {
       current = t;
       scalerStaged = t.scale.scaled();
       videoStaged = t.video.scaled();
+      ubwcStaged = t.ubwc;
       // The route check follows the program the pipes now hold (docs/drivers/dpu.md, increment 2): the staged video's, or the BGRA one.
       clearYuvBase();
       if (t.video.scaled()) {
@@ -1105,13 +1188,28 @@ class Flipper {
     return t.video == current.video ? 0 : overlay::makePlan({true, 0}).flush;
   }
   uint32_t flipSurface(PianoDpuFlipRequest &r, bool producerComplete = false, const overlay::CursorTarget *cursor = nullptr,
-                       PianoDpuCursorResult *cursorResult = nullptr, const VideoFrame *video = nullptr)
+                       PianoDpuCursorResult *cursorResult = nullptr, const VideoFrame *video = nullptr,
+                       const UbwcFrame *ubwc = nullptr)
   {
     const uint64_t t0 = hw.nowUs();
     r.latchUs = r.workUs = 0;
     if (state != State::ready) return refuse(r, kPianoDpuFlipOff);
-    const Need need = video ? checkVideo(r, *video) : checkSurface(r);
+    const Need need = video ? checkVideo(r, *video) : checkSurface(r, kPianoDpuFlipVersion, ubwc, cfg.ubwcScanout);
     if (need.result != kPianoDpuFlipShown) return refuse(r, need.result);
+    const uint64_t end = need.offset + need.bytes;
+    if (ubwc) {
+      for (unsigned i = 0; i < path.count; ++i) {
+        const PipeState &ps = path.pipe[i];
+        const auto origin = splashOrigin(ps.addr[0], kSplashStride, ps.srcXy, 4);
+        const auto src = size(ps.srcSize);
+        if (ps.multirect || ps.offset[0] % 4 || !src.w || !src.h ||
+            origin.x + src.w > r.width || origin.y + src.h > r.height)
+          return refuse(r, kPianoDpuFlipPlan);
+      }
+      const uint64_t length = hw.surfaceLength(r);
+      if (end > length || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
+        return refuse(r, kPianoDpuFlipSize);
+    }
     if (cfg.cleanSkip) {
       for (unsigned i = 0; i < smmu::kSlots; ++i)
         if (slots.slot[i].key == r.surface && slots.slot[i].key2 != r.memory) cleanEpochs[i] = {};
@@ -1126,7 +1224,7 @@ class Flipper {
       if (s < 0) return refuse(r, kPianoDpuFlipSlots);
       if (slots.slot[s].key && !evict(unsigned(s))) return refuse(r, kPianoDpuFlipMemory);
       const uint64_t length = hw.surfaceLength(r);
-      if (r.offset + need.bytes > length || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
+      if (end > length || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
         return refuse(r, kPianoDpuFlipSize);
       unsigned count = 0;
       void *cookie = nullptr;
@@ -1135,7 +1233,7 @@ class Flipper {
         hw.note("flip: a %llux%llu surface not mapped: %s", (unsigned long long)r.width, (unsigned long long)r.height, why);
         return refuse(r, kPianoDpuFlipMemory);
       }
-      if (uint64_t(count) * 4096 < r.offset + need.bytes) {
+      if (uint64_t(count) * 4096 < end) {
         hw.surfaceRelease(cookie);
         return refuse(r, kPianoDpuFlipSize);
       }
@@ -1161,21 +1259,22 @@ class Flipper {
     auto action = CleanEpoch::Action::refused;
     // A reused descriptor can be offered with a different plane offset or pitch.
     // The mapped span bounds every fetch, regardless of cache-clean policy.
-    const uint64_t length = hw.surfaceLength(r), end = r.offset + need.bytes;
-    if (end > backingBytes[s] || end > length || (cfg.cleanSkip && length != backingBytes[s])) {
+    const uint64_t length = hw.surfaceLength(r);
+    if (end > backingBytes[s] || end > length || (ubwc && end > uint64_t(slots.slot[s].pages) * 4096) ||
+        (cfg.cleanSkip && length != backingBytes[s])) {
       cleanEpochs[s] = {};
       ++st.cleanReasons[unsigned(CleanReason::backing)];
       return refuse(r, kPianoDpuFlipSize);
     }
     if (cfg.cleanSkip) {
-      action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped ? &before : nullptr);
+      action = cleanForFlip(unsigned(s), r, need, producerComplete, mapped ? &before : nullptr);
       if (action == CleanEpoch::Action::refused) return refuse(r, kPianoDpuFlipClean);
       if (!hw.surfaceBackingCurrent(r)) {
         cleanEpochs[s] = {};
         return refuse(r, kPianoDpuFlipStale);
       }
     } else if (cfg.clean) {
-      const bool cleaned = hw.surfaceClean(slots.slot[s].cookie, r.offset, need.bytes);
+      const bool cleaned = hw.surfaceClean(slots.slot[s].cookie, need.offset, need.bytes);
       st.cleanUs += hw.nowUs() - c0;
       if (cleaned) ++st.cleans;
       else {
@@ -1192,7 +1291,13 @@ class Flipper {
       t.stride1 = uint32_t(video->rowBytes1);
       t.matrix = video->matrix;
     }
-    if (s == slots.shown && current.video.scaled() == t.video.scaled() && (!(cfg.cleanSkip || cursor) || sameTarget(current, t))) {
+    if (ubwc) {
+      t.ubwc = true;
+      t.base1 = smmu::slotIova(unsigned(s)) + uint32_t(ubwc->metaOffset);
+      t.stride1 = uint32_t(ubwc->metaStride);
+    }
+    if (s == slots.shown && current.video.scaled() == t.video.scaled() && current.ubwc == t.ubwc &&
+        (!(cfg.cleanSkip || cursor || t.ubwc) || sameTarget(current, t))) {
       if (cursor && !present(nullptr, 0, false, cursor, cursorResult).ok) {
         revert("a DMA4 cursor update did not latch");
         return refuse(r, kPianoDpuFlipLatch);
@@ -1230,6 +1335,10 @@ class Flipper {
       hw.note("flip: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
               hw.smmuRd(plan.cb + smmu::kFsynr0));
       revert("an SMMU fault at a flip");
+      return refuse(r, kPianoDpuFlipFault);
+    }
+    if (t.ubwc && ubwcError()) {
+      revert("a UBWC decode error at a flip");
       return refuse(r, kPianoDpuFlipFault);
     }
     if (cfg.underrun && u) {
@@ -1273,7 +1382,7 @@ class Flipper {
     r.latchUs = l.us;
     if (!l.ok) {
       revert("the flip back to the boot framebuffer did not latch");
-      r.result = scalerStaged || videoStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
+      r.result = scalerStaged || videoStaged || quarantined() ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
       return r.result;
     }
     slots.shown = -1;
@@ -1290,6 +1399,17 @@ class Flipper {
     if (needsNativeCopy()) return r.result = kPianoDpuFlipPaused;
     if (directBusy()) return r.result = kPianoDpuFlipPaused;
     return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
+  }
+
+  uint32_t requestUbwc(UbwcRequest &u)
+  {
+    auto &r = u.flip;
+    r.latchUs = r.workUs = 0;
+    if (r.size < sizeof(u) || r.version != kPianoDpuFlipVersion) return r.result = kPianoDpuFlipVersionMismatch;
+    if (!cfg.ubwcScanout) return r.result = kPianoDpuFlipOff;
+    if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
+    if (needsNativeCopy() || directBusy()) return r.result = kPianoDpuFlipPaused;
+    return r.surface ? flipSurface(r, u.producerComplete, nullptr, nullptr, nullptr, &u.plane) : toBoot(r);
   }
 
   bool directBusy() const { return directShown || directUncertain; }
@@ -1705,13 +1825,19 @@ class Flipper {
     for (unsigned i = 0; i < 2; ++i) {
       const auto &p = path.pipe[i];
       const uint64_t b = kMdp + kPipes[i].base;
-      // The program the pipes hold: the staged video's words (piano-dpu-yuv) or the BGRA ones.
+      // The program the pipes hold: the staged video's words or the RGB fetch program.
       const auto &yuv = yuvBase.pipe[i];
-      const uint32_t format = yuvBase.on ? yuv.format : p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0);
+      const uint32_t format = yuvBase.on ? yuv.format
+                            : current.ubwc ? (p.format[0] & ~(kFormatFrameMask | kFormatAlphaEnable)) | kFormatUbwc
+                            : p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0);
       const uint32_t op = yuvBase.on ? scaler::value(yuv.scaler, kOpMode)
-                                     : p.opMode | (current.scale.scaled() ? scaler::kPixelExtensionOverride : 0);
+                                     : p.opMode | (current.scale.scaled() ? scaler::kPixelExtensionOverride : 0) |
+                                       (current.ubwc ? kOpBwcEnable : 0);
+      const uint32_t liveOp = read(b + kOpMode);
+      // A timed-out direct flip out of UBWC may already have written the linear shadow program.
+      const bool pendingLinearOp = current.ubwc && allowedPending && liveOp == (p.opMode & ~kOpBwcEnable);
       if (p.pipe != i || p.multirect || p.offset[0] || read(b + kUnpack) != (yuvBase.on ? yuv.unpack : p.unpack) ||
-          read(b + kOpMode) != op) return {};
+          (liveOp != op && !pendingLinearOp)) return {};
       if (!allowedPending && (read(b + kSrc0Addr) != current.base || read(b + kSrcFormat) != format ||
                               (read(b + kYStride0) & 0xffffu) != current.stride)) return {};
     }
@@ -1957,7 +2083,21 @@ class Flipper {
     return r.result = kPianoDpuFlipShown;
   }
 
-  // The watch while a surface is shown (the caller's thread, every cfg.watchS): a fault or an underrun reverts. Also the summary.
+  bool ubwcError()
+  {
+    bool error = false;
+    for (unsigned i = 0; i < path.count; ++i) {
+      const Pipe &pipe = kPipes[path.pipe[i].pipe];
+      const uint32_t status = hw.rd(kMdp + pipe.base + kUbwcError);
+      if (status && status != UINT32_MAX) {
+        hw.note("%s: UBWC decode error status %08x", pipe.name, status);
+        error = true;
+      }
+    }
+    return error;
+  }
+
+  // The watch while a surface is shown (the caller's thread, every cfg.watchS). Also the summary.
   void watch()
   {
     if (quarantined()) return;
@@ -1968,6 +2108,8 @@ class Flipper {
                 hw.smmuRd(plan.cb + smmu::kFsynr0));
         if (directShown) directUncertain = directFailed = true;
         else watchRevert("an SMMU fault while a surface was shown");
+      } else if (current.ubwc && ubwcError()) {
+        watchRevert("a UBWC decode error while a surface was shown");
       } else if (cfg.underrun && u) {
         hw.note("watch: underrun %08x while a surface was shown", u);
         if (directShown) directUncertain = directFailed = true;
@@ -2116,7 +2258,7 @@ class Flipper {
     const overlay::CursorTarget hidden;
     const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, hasCursor ? &hidden : nullptr);
     if (!l.ok) {
-      if (scalerStaged || videoStaged || hasCursor) quarantine();
+      if (scalerStaged || videoStaged || ubwcStaged || hasCursor) quarantine();
       hw.note("revert: the boot framebuffer did NOT latch (flush %08x after %u us): translation and windows left as they are", l.flush, l.us);
       return;
     }
@@ -2186,7 +2328,7 @@ class Flipper {
     revert(why);
   }
 
-  CleanEpoch::Action cleanForFlip(unsigned s, const PianoDpuFlipRequest &r, uint64_t bytes, bool producerComplete, const CleanPages *before)
+  CleanEpoch::Action cleanForFlip(unsigned s, const PianoDpuFlipRequest &r, const Need &need, bool producerComplete, const CleanPages *before)
   {
     const smmu::Slot &slot = slots.slot[s];
     const uint64_t *ptes = tables.slotL3(s);
@@ -2209,7 +2351,7 @@ class Flipper {
     const CleanPages mappedAttributes = after;
     const auto clean = [&](bool wholeBacking) {
       const uint64_t start = hw.nowUs();
-      const bool ok = hw.surfaceCleanPhysical(ptes, wholeBacking ? 0 : r.offset, wholeBacking ? backingBytes[s] : bytes);
+      const bool ok = hw.surfaceCleanPhysical(ptes, wholeBacking ? 0 : need.offset, wholeBacking ? backingBytes[s] : need.bytes);
       st.cleanUs += hw.nowUs() - start;
       if (ok) ++st.cleans;
       else ++st.cleanFailures;

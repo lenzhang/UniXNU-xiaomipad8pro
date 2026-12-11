@@ -8,6 +8,7 @@
 //                         lower for 2 s and back; 3: + the DPU's SMMU bank in place (identity + windows), a test pattern through
 //                         window 0 for 2 s, the fault status after a minute, the bank back as found; 4: the bank in place and the
 //                         flips served to NativeGopDisplay. 5 first shows the DMA4 test cursor. 0 clamps to 1 as before.
+//   piano-dpu-ubwc-scanout=1  allow the explicit UBWC 5.0 HBB16 RGB plane-pair handoff (default 0).
 //   piano-dpu-irq=0       CTL_FLUSH polled every ~1 ms instead of the vsync interrupt (default 1)
 //   piano-dpu-clean=N     0 never clean a surface's rows from the CPU caches, 1 (default) through a cacheable alias when one can be
 //                         made, 2 refuse a surface without one
@@ -869,7 +870,7 @@ IOReturn scanoutRead(PianoDpuScanoutRequest *request, PianoDpuScanoutDiagnostics
   Cookie *cookie = nullptr;
   uint64_t offset = 0;
   const bool settled = gFlipper.slots.pending < 0 && !gFlipper.directUncertain;
-  if (settled && target.surface && state == flip::State::ready && unsigned(shown) < smmu::kSlots)
+  if (settled && target.surface && !target.ubwc && state == flip::State::ready && unsigned(shown) < smmu::kSlots)
     cookie = static_cast<Cookie *>(gFlipper.slots.slot[shown].cookie);
   if (cookie) {
     offset = target.base - smmu::slotIova(unsigned(shown));
@@ -1183,9 +1184,11 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
     return true;
   }
   const bool video = kind == kPianoDpuFlipVideo;
+  const bool ubwc = kind == flip::kPianoDpuFlipUbwc;
   const uint32_t version = direct ? kPianoDpuDirectVersion : scale ? kPianoDpuScaleVersion : video ? kPianoDpuVideoVersion : kPianoDpuFlipVersion;
-  if (!r || r->size < (direct ? sizeof(PianoDpuDirectRequest) : video ? sizeof(PianoDpuVideoRequest) : sizeof(PianoDpuFlipRequest)) ||
-      r->version != version) {
+  const size_t minSize = direct ? sizeof(PianoDpuDirectRequest) : video ? sizeof(PianoDpuVideoRequest)
+                              : ubwc ? sizeof(flip::UbwcRequest) : sizeof(PianoDpuFlipRequest);
+  if (!r || r->size < minSize || r->version != version) {
     if (r && r->size >= sizeof(PianoDpuFlipRequest)) r->result = kPianoDpuFlipVersionMismatch;
     *result = kIOReturnBadArgument;
     return true;
@@ -1199,7 +1202,7 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   if (flipPresentationQuarantined()) return quarantined();
   if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE) && !gFlipper.needsNativeCopy()) {
     if (flipPresentationQuarantined()) return quarantined();
-    r->result = r->surface || direct || scale ? kPianoDpuFlipOff : kPianoDpuFlipShown;
+    r->result = r->surface || direct || scale || ubwc ? kPianoDpuFlipOff : kPianoDpuFlipShown;
     r->latchUs = r->workUs = 0;
     return true;
   }
@@ -1216,7 +1219,7 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
     return true;
   }
   if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE) || (scale && !gScaleClient)) {
-    r->result = r->surface || direct || scale ? kPianoDpuFlipOff : kPianoDpuFlipShown;
+    r->result = r->surface || direct || scale || ubwc ? kPianoDpuFlipOff : kPianoDpuFlipShown;
     r->latchUs = r->workUs = 0;
     IOLockUnlock(lock);
     return true;
@@ -1234,6 +1237,8 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
     gFlipper.requestScale(*r, kind == kPianoDpuScalePrepare);
   else if (video)
     gFlipper.requestVideo(*static_cast<PianoDpuVideoRequest *>(request));
+  else if (ubwc)
+    gFlipper.requestUbwc(*static_cast<flip::UbwcRequest *>(request));
   else
     gFlipper.request(*r, kind == kPianoDpuFlipProducerComplete);
   if (!r->surface && dp::dpScanoutBlocksDirect() && !gFlipper.directBusy() && !cursorYieldRequested())
@@ -1499,6 +1504,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.clean > 2) cfg.clean = 2;
   cfg.cleanSkip = flip::readCleanSkip(cfg.level >= 4 ? 4 : cfg.level, bootArg);
   cfg.scaler = pianoDpuScalerEnabled(bootArg("piano-dpu-scaler", 1));
+  cfg.ubwcScanout = bootArg("piano-dpu-ubwc-scanout", 0) == 1;
   char refresh[16] = {};
   const bool autonomousRefresh = PE_parse_boot_arg_str("piano-dpu-refresh", refresh, sizeof refresh) && !strcmp(refresh, "auto");
   const bool hardwarePair = bootArg("native-gop-display-builtin", 1) != 1 && bootArg("piano-dpu-dyn-refresh", 0) == 1;
