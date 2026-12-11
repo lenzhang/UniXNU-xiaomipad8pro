@@ -1186,25 +1186,23 @@ static bool hostIrqIssue (uint32_t bit)
 
 // ---- Read path switches (UniXNU-piano, 2026-11-14, the boot-time lane) --------------------------------------------------------------
 // The 27.3 boot reads about 2.4 GB from the root windows between launchd's exec and dyld's shared cache (bt1: 60-80 MB/s, about 600
-// copies of up to 128 KiB a second). Every switch is off by default, which is the read path as it was: each window read runs in the
-// caller's thread through one of four 128 KiB bounces, one command at a time, its wait a 2 us IODelay spin.
+// copies of up to 128 KiB a second). The plain read path runs in the caller's thread through one of four 128 KiB bounces.
+// The fast preset configures read workers, larger bounces and the poll delay.
 //   native-ufs-perf=1        per-second timing lines with native-ufs-iolog (it starts the iolog for 120 s when absent): requests,
 //                            their sizes and queue depth, the commands' slot wait, cache clean, device, invalidate and copy times; the
 //                            link's gear and lanes once after the bring-up. Observation only.
 //   native-ufs-async=N       N read worker threads (1..31): a window read is queued and the caller goes on; each worker serves one read
 //                            at a time with its own bounce, so up to N commands are on the device at once. A full request pool serves
 //                            the read in the caller's thread as before. Writes never go through the workers.
-//   native-ufs-bounce=KiB    each window's bounces this big (128..1024; physically contiguous, DMA-reachable, else 128 KiB as before):
-//                            one command of up to 1 MiB per bounce instead of 128 KiB.
-//   native-ufs-maxio=KiB     publish IOMaximumByteCountRead / IOMaximumBlockCountRead on each window (64..16384), so the layers above
-//                            size their reads to it. Absent: no property, as before. Read side only.
+//   native-ufs-bounce=KiB    physically contiguous window bounces (128..4096 KiB; allocation refusal falls back to 128 KiB).
+//   native-ufs-maxio=KiB     window read byte/block limits (64..16384 KiB, default 4096; 0 omits the read byte/block limits).
 //   native-ufs-nap=US        a read worker whose command has run longer than native-ufs-nap-spin=US (default 30) sleeps US
 //                            microseconds between polls (1..1000) instead of spinning. Only the workers; every other caller spins.
 //   native-ufs-direct=1      a window read whose start and length are whole device blocks and whose buffer is whole, reachable pages is
-//                            read by DMA straight into those pages (one command per 1 MiB, the pages cleaned before and invalidated
+//                            read by DMA straight into those pages (one command per 4 MiB, the pages cleaned before and invalidated
 //                            after by physical address), no bounce and no copy; any other read goes through a bounce as before.
 //                            Development (unverified) builds only: a verified window must check a snapshot the client cannot touch.
-//   native-ufs-fast=1        async 8, bounce 1024, maxio 1024, nap 25 (each explicit switch above wins; not direct).
+//   native-ufs-fast=1        async 8, bounce 1024, nap 25 (each explicit switch above wins; not direct).
 static bool gPerf = false;
 static unsigned gReadWorkers = 0;
 static uint32_t gBounceBytes = kDataMax, gMaxIoBytes = kXferMax, gNapUs = 0, gNapSpinUs = 30;
@@ -3537,9 +3535,11 @@ bool NativeUfsBlock::start (IOService *provider)
   online = true;
   if (product[0] && !pianodisk::publish (this, product, "1.0")) product[0] = 0;   // internal, UFS, solid state (PianoDiskIdentity.h)
   // native-ufs-maxio=KiB still overrides the read limit. These windows publish 512-byte logical blocks.
-  setProperty (kIOMaximumByteCountReadKey, gMaxIoBytes, 64);
+  if (gMaxIoBytes) {
+    setProperty (kIOMaximumByteCountReadKey, gMaxIoBytes, 64);
+    setProperty (kIOMaximumBlockCountReadKey, gMaxIoBytes / 512, 64);
+  }
   setProperty (kIOMaximumByteCountWriteKey, kXferMax, 64);
-  setProperty (kIOMaximumBlockCountReadKey, gMaxIoBytes / 512, 64);
   setProperty (kIOMaximumBlockCountWriteKey, kXferMax / 512, 64);
   setProperty (kIOMaximumSegmentCountReadKey, kMaxPrds, 64);
   setProperty (kIOMaximumSegmentCountWriteKey, kMaxPrds, 64);
@@ -3702,13 +3702,17 @@ bool NativeUfsBlock::readDirect (IOMemoryDescriptor *buffer, UInt64 block, UInt6
   } operations = { buffer };
   DescriptorSegments segments = { buffer, 0 };
   const uint64_t directStart = hostPerfNow ();
-  // The window preflight has no transport slot. One request owns this CPU-only table.
-  constexpr size_t prdBytes = sizeof (UfsPrd) * kMaxPrds;
-  auto *prd = static_cast<UfsPrd *> (IOMalloc (prdBytes));
+  // The window preflight has no transport slot. Small reads need no allocation.
+  constexpr size_t smallPrds = 16;
+  UfsPrd small[smallPrds];
+  const uint64_t pages = count / 8;
+  const unsigned prdCount = pages < kMaxPrds ? static_cast<unsigned> (pages) : kMaxPrds;
+  const size_t prdBytes = prdCount * sizeof (UfsPrd);
+  UfsPrd *prd = prdCount <= smallPrds ? small : static_cast<UfsPrd *> (IOMalloc (prdBytes));
   if (!prd) return false;
-  const bool handled = ufsReadDirect (operations, segments, gDirectReadMode, absolute, bytes, block, count, gDmaLimit, prd,
+  const bool handled = ufsReadDirect (operations, segments, gDirectReadMode, absolute, bytes, block, count, gDmaLimit, prd, prdCount,
                                       *outcome, *held);
-  IOFree (prd, prdBytes);
+  if (prd != small) IOFree (prd, prdBytes);
   if (handled || outcome->done) hostPerfSpan (kUfsPerfDirect, directStart, outcome->done);
   return handled;
 #endif
@@ -4467,10 +4471,10 @@ bool NativeUfs::start (IOService *provider)
     bzero (gScratch, kDataMax);
   }
   // UniXNU-piano: the read path switches; args governance 2026-12-01: native-ufs-fast is the installed 1 (the fast
-  // preset: async 8, bounce/maxio 1024 KiB, nap 25), an explicit =0 keeps the plain read path; every explicit switch
+  // preset: async 8, bounce 1024 KiB, nap 25), an explicit =0 keeps the plain read path; every explicit switch
   // above still wins; see "Read path switches" above.
   {
-    uint32_t fast = 1, perf = 0, workers = 0, bounceKiB = 0, maxioKiB = 0, nap = 0, napSpin = 30, direct = 0, directRead = 1;
+    uint32_t fast = 1, perf = 0, workers = 0, bounceKiB = 0, maxioKiB = kXferMax / 1024, nap = 0, napSpin = 30, direct = 0, directRead = 1;
     PE_parse_boot_argn ("native-ufs-fast", &fast, sizeof (fast));
     fast = fast == 1;
     if (fast) { workers = 8; bounceKiB = 1024; nap = 25; }
@@ -4495,13 +4499,13 @@ bool NativeUfs::start (IOService *provider)
     }
     if (workers > kReadWorkersMax) workers = kReadWorkersMax;
     gBounceBytes = bounceKiB > kDataMax / 1024 ? (bounceKiB >= kXferMax / 1024 ? kXferMax : (bounceKiB * 1024) & ~(kDataMax - 1)) : kDataMax;
-    gMaxIoBytes = maxioKiB >= 64 && maxioKiB <= 16384 ? maxioKiB * 1024 : kXferMax;
+    gMaxIoBytes = maxioKiB >= 64 && maxioKiB <= 16384 ? maxioKiB * 1024 : 0;
     gNapSpinUs = napSpin <= 1000 ? napSpin : 1000;
     nanoseconds_to_absolutetime (uint64_t (gNapSpinUs) * 1000, &gNapSpinTicks);
     gReadWorkers = readWorkersStart (workers);
     gNapUs = gReadWorkers && nap >= 1 && nap <= 1000 ? nap : 0;
     const bool directEnabled = gDirectReadMode != UfsDirectReadMode::Off;
-    if (fast || gPerf || workers || gBounceBytes != kDataMax || gMaxIoBytes || gNapUs || directEnabled)
+    if (fast || gPerf || workers || gBounceBytes != kDataMax || gMaxIoBytes != kXferMax || gNapUs || directEnabled)
       IOLog ("NativeUfs: read path: fast %u, async %u of %u workers, bounce %u KiB, maxio %u KiB, nap %u us after %u us, direct %u, "
              "perf %u\n", fast, gReadWorkers, workers, gBounceBytes >> 10, gMaxIoBytes >> 10, gNapUs, gNapSpinUs, directEnabled ? 1 : 0,
              gPerf ? 1 : 0);

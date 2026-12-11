@@ -7,7 +7,8 @@ enum class UfsDirectReadMode { Off, Legacy, Fallback };
 // A command that may still own pages returns true with held set. The caller must keep the descriptor and withhold completion.
 template <class Ops, class Segments>
 static bool ufsReadDirect (Ops &ops, Segments &segments, UfsDirectReadMode mode, uint64_t absolute, uint64_t bytes,
-                           uint64_t block, uint64_t count, uint64_t dmaLimit, UfsPrd *prd, UfsWindowResult &result, bool &held)
+                           uint64_t block, uint64_t count, uint64_t dmaLimit, UfsPrd *prd, unsigned capacity, UfsWindowResult &result,
+                           bool &held)
 {
   result = { kIOReturnSuccess, 0 };
   held = false;
@@ -21,7 +22,7 @@ static bool ufsReadDirect (Ops &ops, Segments &segments, UfsDirectReadMode mode,
   if (legacy) {
     // native-ufs-direct checks the whole request before issuing the first command.
     for (uint64_t at = 0; at < length; at += kXferMax) {
-      if (!hostPrdsFromSegments (segments, at, pieceBytes (at), prd, dmaLimit)) {
+      if (!hostPrdsFromSegments (segments, at, pieceBytes (at), prd, dmaLimit, capacity)) {
         ops.complete ();
         return false;
       }
@@ -31,7 +32,7 @@ static bool ufsReadDirect (Ops &ops, Segments &segments, UfsDirectReadMode mode,
   bool fallback = false;
   while (result.done < length) {
     const uint64_t piece = pieceBytes (result.done);
-    const unsigned prds = hostPrdsFromSegments (segments, result.done, piece, prd, dmaLimit);
+    const unsigned prds = hostPrdsFromSegments (segments, result.done, piece, prd, dmaLimit, capacity);
     if (!prds) {
       fallback = !legacy;
       result.status = kIOReturnIOError;

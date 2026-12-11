@@ -86,7 +86,7 @@ struct Window {
   UfsWindowResult run (UfsDirectReadMode mode, uint64_t block, uint64_t count, uint64_t limit = kLimit) {
     requestStart = block * 512;
     UfsWindowResult result;
-    if (!ufsReadDirect (*this, *this, mode, kAbsolute, media.size (), block, count, limit, table.data (), result, held))
+    if (!ufsReadDirect (*this, *this, mode, kAbsolute, media.size (), block, count, limit, table.data (), kMaxPrds, result, held))
       result = ufsReadWindow (*this, kAbsolute, media.size (), block, count, bounce.data (), kXferMax, result.done);
     return result;
   }

@@ -930,7 +930,8 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
 // cache maintenance never shares a line with other data), every address is below `limit` (the stream's reach) and the table fits
 // kMaxPrds entries of at most kPrdMax; 0 otherwise (the caller then reads through its bounce). Adjacent segments merge.
 template <class Segments>
-static unsigned hostPrdsFromSegments (Segments &segments, uint64_t offset, uint64_t bytes, UfsPrd *prd, uint64_t limit)
+static unsigned hostPrdsFromSegments (Segments &segments, uint64_t offset, uint64_t bytes, UfsPrd *prd, uint64_t limit,
+                                       unsigned capacity = kMaxPrds)
 {
   if (!bytes || (bytes & 4095) || bytes > kXferMax) return 0;
   unsigned count = 0;
@@ -947,7 +948,7 @@ static unsigned hostPrdsFromSegments (Segments &segments, uint64_t offset, uint6
         prd[count - 1].bytes += static_cast<uint32_t> (take);
         done += take;
       } else {
-        if (count == kMaxPrds) return 0;
+        if (count == capacity) return 0;
         const uint64_t take = piece < kPrdMax ? piece : kPrdMax;
         prd[count].addr = address + done;
         prd[count].bytes = static_cast<uint32_t> (take);

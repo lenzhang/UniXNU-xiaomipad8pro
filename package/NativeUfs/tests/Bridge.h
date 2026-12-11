@@ -187,7 +187,8 @@ static void ufs_test_reset (Callback cb, uint64_t physical)
   hostSlotsInit (kRegionSlots, nullptr);
   gHostPanic = false;
   gPanicSlotBusy = gPanicSingleReserved = false;
-  gOutstanding = gDetached = 0;
+  gOutstanding = 0;
+  gDetached = 0;
   gTestRegionB = nullptr;
   gTestDmaStage = nullptr;
   gTestDmaMap = nullptr;

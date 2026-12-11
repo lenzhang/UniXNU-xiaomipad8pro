@@ -454,10 +454,10 @@ void prdtCappedReads()
   for (const uint32_t pages : {256, 1024})
     for (const bool mixed : {false, true})
       for (const bool scattered : {false, true}) largeRead(pages, mixed, scattered);
-  largeRead(1024, true, true, 512);  // Aligned disk range, unaligned DMA buffer: every store run falls back to its 1 MiB stage.
+  largeRead(1024, true, true, 512);  // Aligned disk range, unaligned DMA buffer: every store run falls back to its stage.
   largeSplitControls();
   partialLargeReads();
-  puts("  1024-entry PRDT: adaptive 1 MiB and 4 MiB split reads and writes, seed/zero parity, unaligned fallback, and 1 MiB staged controls");
+  puts("  1024-entry PRDT: adaptive 1 MiB and 4 MiB split reads and writes, seed/zero parity, unaligned fallback, and staged controls");
 }
 
 // Requests the split leaves to the serial loop.
@@ -546,7 +546,7 @@ int main()
   printf("OK split: %u requests byte-identical to the serial loop (%u split commands, peak %u in flight, %u synchronous fallbacks); "
          "%u injected failures: every lane ended, nothing reported or published at or after the failure\n",
          counts.requests, counts.splitCommands, counts.peak, counts.fallbacks, counts.failures);
-  printf("  zero copy: %u runs straight in or out of the request's pages, byte-identical, not-lendable runs through their stage\n", direct);
+  printf("  zero copy: %u reads straight into the request's pages, byte-identical, not-lendable runs through their stage\n", direct);
   const uint64_t request = 4ULL << 20;
   printf("  model, one 4 MiB request (128 KiB runs), MB/s by commands in flight:\n");
   for (const bool write : {false, true}) {

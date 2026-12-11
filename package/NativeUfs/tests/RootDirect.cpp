@@ -45,6 +45,8 @@ int main ()
   for (unsigned i = 0; i < kMaxPrds; ++i)
     assert (prd[i].addr == 0x880000000ULL + i * 8192ULL && prd[i].bytes == 4096);
   assert (hostPrdsFromSegments (pages, 0, kXferMax + 4096, prd, kLimit) == 0);
+  UfsPrd one {0, 0};
+  assert (hostPrdsFromSegments (pages, 0, 2 * 4096, &one, kLimit, 1) == 0 && one.bytes == 4096);
   assert (hostPrdsFromSegments (contiguous, 0, kXferMax + 4096, prd, kLimit) == 0);
   assert (hostPrdsFromSegments (contiguous, 0, 6144, prd, kLimit) == 0);
   assert (hostPrdsFromSegments (contiguous, 0, 0, prd, kLimit) == 0);
