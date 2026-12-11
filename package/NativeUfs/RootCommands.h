@@ -49,14 +49,26 @@ static void hostSlotGeometry (unsigned index, uint8_t *utrd, uint32_t entry, uin
   gEntrySlot[entry] = static_cast<int8_t> (index);
 }
 
-// Slots 0..count-1 of region A with the request list at its offset 0 (entry 2s).
-static void hostSlotGeometryRegionA (unsigned count)
+// Region A can use the isolated entries of its cached list or an uncached list.
+static void hostSlotGeometryRegionA (unsigned count, uint8_t *uncachedList = nullptr)
 {
-  for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;
-  gListUncached = false;
-  for (unsigned s = 0; s < count && s < kRegionSlots; ++s)
-    hostSlotGeometry (s, gHost.virt + ufsSlotUtrdOffset (s), ufsSlotEntry (s), gHost.virt + ufsSlotUcdOffset (s),
-                      gHost.phys + ufsSlotUcdOffset (s), gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
+  for (unsigned e = 0; e < kSlots; ++e) gEntrySlot[e] = -1;
+  gListUncached = uncachedList != nullptr;
+  uint8_t *list = uncachedList ? uncachedList : gHost.virt;
+  for (unsigned s = 0; s < count && s < kRegionSlots; ++s) {
+    const unsigned entry = uncachedList ? s : ufsSlotEntry (s);
+    hostSlotGeometry (s, list + 32 * entry, entry, gHost.virt + ufsSlotUcdOffset (s), gHost.phys + ufsSlotUcdOffset (s),
+                      gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
+  }
+}
+
+static void hostSlotGeometryRegionB (uint8_t *list, uint8_t *virt, uint64_t phys)
+{
+  for (unsigned s = 0; s < kRegionSlots; ++s) {
+    const unsigned entry = kRegionSlots + s;
+    const uint32_t ucd = s * kUcdStride, data = kRegionBDataOffset + s * kDataMax;
+    hostSlotGeometry (entry, list + 32 * entry, entry, virt + ucd, phys + ucd, virt + data, phys + data);
+  }
 }
 
 static UfsSlot ufsSlot (unsigned index) { return gSlotGeom[index]; }

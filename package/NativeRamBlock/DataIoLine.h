@@ -8,13 +8,14 @@
 // counters go BEFORE it, never after: a field appended after store_state silently disabled the boot-time concurrent switch on
 // 2026-11-29 (combined10). The buffer must also hold the whole line: a truncated line loses the last field first.
 #define PIANO_DATA_IO_LINE_MAX 3800
-#define PIANO_DATA_IO_FORMAT \
+#define PIANO_DATA_IO_FORMAT_HEAD \
   "mode=%s depth=%u inflight_max=%u waits=%llu bitmap_publications=%llu write_back=%u dirty=%u fua=%llu cached=%llu " \
   "fua_ticks=%llu cached_ticks=%llu flushes=%llu barriers=%llu forced=%llu queue=%u readers=%d writers=%d " \
   "pending=%u accepted=%llu full=%llu finished=%llu callbacks=%llu queue_ticks=%llu worker_ticks=%llu " \
   "callback_ticks=%llu ufs_slots=%u ufs_peak=%u ufs_waits=%llu batch=%u batch_pending=%llu batches=%llu " \
   "batch_blocks=%llu batch_pages=%llu batch_limit=%llu split=%u split_reqs=%llu split_cmds=%llu admits=%llu " \
-  "depth_sum=%llu pipe=%u pipe_max=%u pipe_issued=%llu pipe_reaped=%llu pipe_pending=%u pipe_peak=%u pipe_fail=%llu " \
+  "depth_sum=%llu pipe=%u pipe_max=%u pipe_issued=%llu pipe_reaped=%llu pipe_pending=%u pipe_peak=%u pipe_fail=%llu "
+#define PIANO_DATA_IO_FORMAT_TAIL \
   "rd_sz=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu wr_sz=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu store_rd_ticks=%llu " \
   "store_sync_ticks=%llu ram=%u qual=%u scratch=%u persist=%u state=%u lba=%llu pages=%llu bound=%llu " \
   "generation=%llu flags=%u seed=%08x store_seed=%08x errors=%llu reset_after=%u reset_fastboot=%u " \
@@ -25,4 +26,5 @@
   "volatile_pages=%llu resident_mib=%llu held_mib=%llu peak_mib=%llu budget_mib=%llu unmapped_pages=%llu " \
   "refused_space=%llu refused_memory=%llu volatile_waits=%llu chunk_failures=%llu ready_mib=%llu reserve_mib=%llu " \
   "fallback_chunks=%llu exhausted_rounds=%llu store_state=%u"
+#define PIANO_DATA_IO_FORMAT PIANO_DATA_IO_FORMAT_HEAD PIANO_DATA_IO_FORMAT_TAIL
 #define PIANO_DATA_IO_LAST_FIELD "store_state="

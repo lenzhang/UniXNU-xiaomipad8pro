@@ -12,13 +12,14 @@ FLAGS=(-std=c++17 -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unus
 fail=0
 R="$T/../../NativeRamBlock/tests"
 FAT="$T/../../PianoPower"
-for t in RootCommands RootPower RootShutdown RootRecover RootWindowRead RootDirect RootDirectRead RootDevice RuntimeQuery StartupDiskEsp StoreDerived LargeStore CompletionIrq CompletionIrqRace SlotPool \
+for t in RootCommands RootPower RootShutdown RootRecover RootWindowRead RootDirect RootDirectRead RootDevice RuntimeQuery StartupDiskEsp StoreDerived LargeStore WideTransfer CompletionIrq CompletionIrqRace SlotPool \
          writeback_barrier_model_host ramblock_concurrent_quarantine_host; do
   modes="plain san"; [ $t = CompletionIrqRace ] && modes="plain san tsan"   # native-ufs-irq: the handler and the waiters as threads
   [ $t = SlotPool ] && modes="plain san tsan"                                # ufs-slots: the pool with 31 data slots and threads
   for mode in $modes; do
     extra=(-O2); [ $mode = san ] && extra=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
     [ $mode = tsan ] && extra=(-O1 -g -fsanitize=thread)
+    extra+=(-Wframe-larger-than=2048 -Wno-error=frame-larger-than)
     source="$T/$t.cpp"
     build=("${FLAGS[@]}")
     objects=()
@@ -34,9 +35,11 @@ for t in RootCommands RootPower RootShutdown RootRecover RootWindowRead RootDire
         build=(-std=c++20 -UNDEBUG -Wall -Wextra -Werror -pthread -DNATIVE_UFS_SM8750=1)
         ;;
     esac
+    [ "$t" = WideTransfer ] && extra+=(-Werror=frame-larger-than)
     if ! clang++ "${build[@]}" "${extra[@]}" -o "$B/$t-$mode" "$source" ${objects[@]+"${objects[@]}"} 2> "$B/$t-$mode.log"; then
       echo "FAIL $t ($mode): does not build"; cat "$B/$t-$mode.log"; fail=1; continue
     fi
+    if [ -s "$B/$t-$mode.log" ]; then cat "$B/$t-$mode.log"; fi
     if out=$("$B/$t-$mode" 2>&1); then echo "$t ($mode):"; echo "$out" | sed 's/^/  /'; else echo "FAIL $t ($mode):"; echo "$out"; fail=1; fi
   done
 done

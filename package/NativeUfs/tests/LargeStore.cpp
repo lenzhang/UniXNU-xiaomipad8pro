@@ -19,7 +19,7 @@ static_assert (kDirectStagePages * kBlock == kDataMax);
 constexpr uintptr_t kStageOffset = 512 * 1024;
 static_assert (kStageOffset + kLargeBytes + 1 < sizeof (memory));
 uint8_t *const stage = memory + kStageOffset;
-constexpr unsigned kLargeSplitLanes = 4;
+constexpr unsigned kLargeSplitLanes = 8;
 alignas (16384) uint8_t largeSplit[kLargeSplitLanes][kLargeBytes];
 constexpr size_t kStageDmaBytes = 2 * kLargeBytes;
 unsigned dmaRunPages = 0, unreachablePage = UINT32_MAX;
@@ -360,7 +360,7 @@ void checkSerialBitmapFailure ()
         assert (disk.open () == persist::Open::Fresh);
         setupDma (runPages ? runPages : 4);
         gZeroCopy = runPages != 0;
-        const unsigned dataCommands = runPages == 4 ? 1 : kDirectLargeStagePages / kDirectStagePages;
+        const unsigned dataCommands = runPages ? 1 : kDirectLargeStagePages / kDirectStagePages;
         const unsigned beforeFailure = m.doorbells + dataCommands + failedBlock;
         if (fault == Fault::Timeout) {
           m.onCache = [&] (bool clean, uint64_t, uint64_t bytes) {
@@ -438,15 +438,16 @@ void checkSplitFailures ()
         initial.fill (0x95);
         assert (disk.io (true, 0, initial) == kLargeBytes);
       }
-      // A fully fragmented 4 KiB mapping spills the PRDT and is retried in
-      // 128 KiB chunks. Repeat with those chunks using the slot bounce.
+      // With a fragmented mapping, fail the single wide command. With
+      // PRDT DMA disabled, fail the second internal bounce command.
       setupDma (1);
       gZeroCopy = mapped;
       const unsigned first = m.doorbells, present = static_cast<unsigned> (disk.overlay.present);
+      const unsigned beforeFailure = first + (mapped ? 0 : 1);
       m.onCache = [&] (bool clean, uint64_t, uint64_t bytes) {
-        if (clean && bytes == kDataMax && m.doorbells == first + 1) m.fault = Fault::Timeout;
+        if (clean && bytes == (mapped ? kLargeBytes : kDataMax) && m.doorbells == beforeFailure) m.fault = Fault::Timeout;
       };
-      assert (!disk.io (write, 0, io) && disk.error && m.doorbells == first + 2);
+      assert (!disk.io (write, 0, io) && disk.error && m.doorbells == beforeFailure + 1);
       assert (disk.store.live == mapped && disk.overlay.present == present);
       if (write) assert (disk.store.state.failed ());
       else assert (std::all_of (io.data.begin (), io.data.end (), [] (uint8_t x) { return x == 0xe5; }));
@@ -624,7 +625,7 @@ void checkPages ()
 
 // The Data consumer's split and batch code over the real command path: a 4 MiB first touch and its read back with several commands
 // in flight, bits published only by the fence, and the medium's own view (cached, then stable) checked at each stage.
-void checkSplitOverTransport (bool large, bool smallAdmission = false, bool smallExtra = false)
+void checkSplitOverTransport (bool large, bool smallAdmission = false, bool smallExtra = false, uint32_t requestPages = 1024)
 {
   Medium medium;
   medium.connect ();
@@ -666,25 +667,27 @@ void checkSplitOverTransport (bool large, bool smallAdmission = false, bool smal
   if (smallAdmission) buffers[0].pages = kDirectStagePages;
   if (smallExtra) buffers[1].pages = kDirectStagePages;
   const uint32_t extraPages = DirectSplit::lanePages (buffers + 1, laneCount - 1, kDirectLargeStagePages);
-  const uint32_t pages = DirectSplit::lanePages (buffers, 1, extraPages);
-  const unsigned commands = large && !smallAdmission && !smallExtra ? 4 : 32;
-  assert (pages * commands == 1024);
+  const uint32_t pages = DirectSplit::runPagesFor (DirectSplit::lanePages (buffers, 1, extraPages),
+                                                    uint64_t (requestPages) * kBlock, laneCount);
+  const unsigned commands = requestPages / pages;
+  assert (pages * commands == requestPages);
+  if (large && !smallAdmission && !smallExtra) assert (commands == (requestPages == 256 ? 4 : 8) && pages >= 64);
   BatchFirstTouch<SplitStore> touched{overlay, batch, store.state, store};
-  Buffer source (4 * kLargeBytes);
+  Buffer source (requestPages * kBlock);
   source.fill (0x3c);
   bool error = true;
-  const uint64_t start = (kBitmapPages - 300) * uint64_t (kBlock);   // across the bitmap block boundary
+  const uint64_t start = (kBitmapPages - requestPages / 2) * uint64_t (kBlock);   // across the bitmap block boundary
   const unsigned writesBefore = medium.writes;
   gSlotsPeak = gSlotsBusy;
   assert (DirectSplit::run (seed, overlay, store, lanes, laneCount, pages, true, start, source.data.size (), source, &error, touched) ==
           source.data.size () && !error && !store.live);
   assert (store.started == commands);
   assert (medium.writes == writesBefore + commands);
-  assert (gSlotsPeak == laneCount && !gSlotsBusy);
-  assert (batch.pendingPages () == 1024 && medium.cached.size () == 1024 && store.state.unpublishedBits ());
+  assert (gSlotsPeak == std::min (laneCount, commands) && !gSlotsBusy);
+  assert (batch.pendingPages () == requestPages && medium.cached.size () == requestPages && store.state.unpublishedBits ());
   // Live at once, nothing on the medium yet: the bitmap blocks there are still empty.
   static const Block empty{};
-  assert (overlay.present == 1024 && medium.stable.at (kFirst + 1) == empty && medium.stable.at (kFirst + 2) == empty);
+  assert (overlay.present == requestPages && medium.stable.at (kFirst + 1) == empty && medium.stable.at (kFirst + 2) == empty);
   Buffer back (source.data.size ());
   CachedOverwrite<SplitStore> view{overlay, store};
   store.started = 0;
@@ -716,8 +719,9 @@ int main ()
   checkPages ();
   checkSplitOverTransport (false);
   checkSplitOverTransport (true);
+  checkSplitOverTransport (true, false, false, 256);
   checkSplitOverTransport (true, true);
   checkSplitOverTransport (true, false, true);
-  puts ("PASS: PRDT 4/64 entries and fallbacks, 4 MiB 32-to-4 data commands, byte oracle, 9 cuts and 26 transport failures; "
-        "two-phase commands on 8 slots, exhaustion, BUSY retry and quarantine; 4 MiB split and batch publication with large and fallback stages");
+  puts ("PASS: PRDT 4/64/256 entries and fallbacks, byte oracle, 9 cuts and 26 transport failures; "
+        "two-phase commands, exhaustion, BUSY retry and quarantine; 1 MiB and 4 MiB split and batch publication");
 }

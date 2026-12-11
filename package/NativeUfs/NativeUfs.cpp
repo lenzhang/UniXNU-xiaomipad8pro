@@ -2027,18 +2027,12 @@ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
   for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
   __asm__ volatile ("dsb sy" ::: "memory");
   gListDma = list; gListMap = map; gUtrlPhys = listPhys;
-  for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;
-  for (unsigned s = 0; s < regionSlots; ++s)
-    hostSlotGeometry (s, listVirt + 32 * s, s, gHost.virt + ufsSlotUcdOffset (s), gHost.phys + ufsSlotUcdOffset (s),
-                      gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
-  gListUncached = true;
+  hostSlotGeometryRegionA (regionSlots, listVirt);
   unsigned total = regionSlots;
   native_ufs_list_mode = 1;
   uint8_t *b = nullptr; uint64_t bPhys = 0;
   if (regionSlots == kRegionSlots && entries >= kSlots && (gRegionB = hostContiguous (kRegionBBytes, 0, wide, &b, &bPhys))) {
-    for (unsigned k = 0; k < kRegionSlots; ++k)
-      hostSlotGeometry (kRegionSlots + k, listVirt + 32 * (kRegionSlots + k), kRegionSlots + k, b + k * kUcdStride,
-                        bPhys + k * kUcdStride, b + kRegionBDataOffset + k * kDataMax, bPhys + kRegionBDataOffset + k * kDataMax);
+    hostSlotGeometryRegionB (listVirt, b, bPhys);
     total = kSlots;
     native_ufs_list_mode = 2;
   }

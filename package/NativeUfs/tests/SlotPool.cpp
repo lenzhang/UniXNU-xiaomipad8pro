@@ -287,6 +287,68 @@ void starvation ()
   printf ("  no starvation: 8 x 500 blocking takes completed against %llu opportunistic takes on a busy pool\n",
           (unsigned long long) spares.load ());
 }
+// An idle pipeline keeps its slots while ordinary requests and split lanes
+// run on other threads. Lowering the live depth to one must leave slot 0 usable.
+void mixedWithPipeline ()
+{
+  pool (kSlots, 2);
+  constexpr unsigned pending = 12, workers = 24, rounds = 250;
+  std::vector<UfsSlot> pipe (pending);
+  std::atomic<uint32_t> owners { 0 };
+  for (auto &op : pipe) {
+    CHECK (hostSlotTryTake (&op, false, true) && op.index > 0);
+    CHECK (!(owners.fetch_or (op.bit) & op.bit));
+  }
+
+  std::atomic<unsigned> finished { 0 }, extraTakes { 0 };
+  std::atomic<bool> start { false };
+  std::vector<std::thread> jobs;
+  for (unsigned k = 0; k < workers; ++k) {
+    jobs.emplace_back ([&, k] {
+      while (!start) std::this_thread::yield ();
+      std::vector<UfsSlot> lanes;
+      lanes.reserve (8);
+      for (unsigned round = 0; round < rounds; ++round) {
+        bool pooled;
+        lanes.push_back (hostSlotTake (&pooled));
+        CHECK (pooled && !(owners.fetch_or (lanes[0].bit) & lanes[0].bit));
+        UfsSlot extra;
+        while (k % 2 && lanes.size () < 8 && hostSlotTryTake (&extra, true)) {
+          CHECK (!(owners.fetch_or (extra.bit) & extra.bit));
+          lanes.push_back (extra);
+          ++extraTakes;
+        }
+        std::this_thread::yield ();
+        for (const auto &slot : lanes) {
+          CHECK (owners.fetch_and (~slot.bit) & slot.bit);
+          hostSlotGive (slot, true);
+        }
+        lanes.clear ();
+      }
+      ++finished;
+    });
+  }
+  start = true;
+  const auto deadline = std::chrono::steady_clock::now () + 20s;
+  while (!extraTakes) {
+    CHECK (std::chrono::steady_clock::now () < deadline);
+    std::this_thread::yield ();
+  }
+  CHECK (hostSlotLimitSet (1) == 1);
+  while (finished < workers) {
+    CHECK (std::chrono::steady_clock::now () < deadline);
+    std::this_thread::sleep_for (1ms);
+  }
+  for (auto &job : jobs) job.join ();
+  CHECK (held () == pending && gSlotFree == 1);
+  for (const auto &op : pipe) {
+    CHECK (owners.fetch_and (~op.bit) & op.bit);
+    hostSlotGive (op, true);
+  }
+  CHECK (!owners && !gSlotsBusy && hostSlotLimitSet (31) == 31 && gSlotFree == gSlotPool);
+  printf ("  mixed: %u ordinary requests, %u spare lanes, %u held pipeline writes, 31 -> 1 slots with forward progress\n",
+          workers * rounds, extraTakes.load (), pending);
+}
 }  // namespace
 
 int main ()
@@ -296,6 +358,7 @@ int main ()
   liveLimit ();
   reserve ();
   starvation ();
+  mixedWithPipeline ();
   printf ("SlotPool: 31 data slots, sleeping takers in arrival order, live limit, lane reserve and its control, no starvation: ok\n");
   return 0;
 }

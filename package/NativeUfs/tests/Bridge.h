@@ -26,21 +26,27 @@ static UfsRootDiagnostics gRootDiagnostic;
 struct Host { uint8_t *virt; uint64_t phys; UfsAtomicField<bool, true> ready, poisoned; uintptr_t hc; void *lock; };
 static Host gHost;
 alignas(16384) static uint8_t memory[kDmaBytes];
+static uint8_t *gTestRegionB;
 using Callback = uint64_t (*) (unsigned operation, uint64_t address, uint64_t value, void *bytes);
 static Callback callback;
 // 0: MMIO read; 1: ordered MMIO write; 2: release DMA; 3: acquire DMA; 4: monotonic microseconds (advances on every read);
 // 5: delay microseconds; 6: a thread would sleep on `address` (the hold, or the slot pool). Callbacks must not throw.
 static uint32_t read32 (uintptr_t, unsigned offset) { return uint32_t (callback (0, offset, 0, nullptr)); }
 static void hostWrite (unsigned offset, uint32_t value) { callback (1, offset, value, nullptr); }
+static uint64_t testCacheAddress (const void *start)
+{
+  const auto address = reinterpret_cast<uintptr_t> (start);
+  const auto offsetB = address - reinterpret_cast<uintptr_t> (gTestRegionB);
+  if (gTestRegionB && offsetB < kRegionBBytes) return gHost.phys + kDmaBytes + offsetB;
+  return gHost.phys + address - reinterpret_cast<uintptr_t> (memory);
+}
 static void cacheCivac (const void *start, size_t length)
 {
-  callback (2, gHost.phys + reinterpret_cast<uintptr_t> (start) - reinterpret_cast<uintptr_t> (memory),
-            length, const_cast<void *> (start));
+  callback (2, testCacheAddress (start), length, const_cast<void *> (start));
 }
 static void cacheInvalidate (const void *start, size_t length)
 {
-  callback (3, gHost.phys + reinterpret_cast<uintptr_t> (start) - reinterpret_cast<uintptr_t> (memory),
-            length, const_cast<void *> (start));
+  callback (3, testCacheAddress (start), length, const_cast<void *> (start));
 }
 static uint64_t mach_absolute_time () { return callback (4, 0, 0, nullptr); }
 static void clock_interval_to_deadline (uint32_t interval, unsigned scale, uint64_t *deadline)
@@ -181,12 +187,14 @@ static void ufs_test_reset (Callback cb, uint64_t physical)
   hostSlotsInit (kRegionSlots, nullptr);
   gHostPanic = false;
   gPanicSlotBusy = gPanicSingleReserved = false;
-  gOutstanding = 0;
+  gOutstanding = gDetached = 0;
+  gTestRegionB = nullptr;
   gTestDmaStage = nullptr;
   gTestDmaMap = nullptr;
   gZeroCopy = true;
   gSlotWaitHead = gSlotWaitTail = nullptr;
-  gSlotsBusy = 0;
+  gSlotsBusy = gSlotsPeak = 0;
+  gSlotReserve = 0;
   gHostHeld = false;
   gHoldWaits = 0;
   gPower = UfsPowerStatus {};

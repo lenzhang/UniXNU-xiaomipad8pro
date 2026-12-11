@@ -7,6 +7,7 @@
 // doorbell only with auto-hibernate on; with AHIT 0 the command never completes), the power commands' preconditions (no doorbell,
 // AHIT 0), the order of events, the sleep hook.
 #include "Bridge.h"
+#include <new>
 #include <array>
 #include <algorithm>
 #include <functional>
@@ -30,7 +31,7 @@ enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow, Over
 
 struct Model {
   Fault fault = Fault::None;
-  std::array<uint8_t, kDmaBytes> device {};
+  std::vector<uint8_t> device = std::vector<uint8_t> (kDmaBytes);
   std::vector<uint8_t> stageDevice;            // optional DMA memory mapped by gTestDmaMap
   std::array<uint32_t, 256> registers {};
   uint64_t now = 0;
@@ -201,7 +202,7 @@ static void uic (uint32_t command)
 
 static bool cmdIsData (unsigned slot)
 {
-  const uint8_t *cmd = m.device.data () + ufsSlotUcdOffset (slot);
+  const uint8_t *cmd = dmaData (gSlotGeom[slot].ucdPhys, kUcdStride);
   return cmd[0] == 1 && (cmd[16] == 0x28 || cmd[16] == 0x2a);
 }
 
@@ -209,11 +210,12 @@ static void doorbell (uint32_t value)
 {
   assert (m.released);
   m.released = false;
-  // Exactly one doorbell bit, of an even request list entry (RootTransportLayout.h).
+  // Exactly one doorbell bit. The cached list uses even entries only.
   assert (value && !(value & (value - 1)));
   const unsigned entry = unsigned (__builtin_ctz (value));
-  assert (entry % 2 == 0 && entry / 2 < kRegionSlots);
-  const unsigned slot = entry / 2;
+  assert (gListUncached || entry % 2 == 0);
+  assert (gEntrySlot[entry] >= 0);
+  const unsigned slot = static_cast<unsigned> (gEntrySlot[entry]);
   m.lastSlot = slot;
   ++m.doorbells;
   // UniXNU-piano (ufs-ahit): after a host reset nothing may be rung before the link, the power mode, the request list and the device
@@ -239,14 +241,14 @@ static void doorbell (uint32_t value)
   if (faultFires (Fault::LinkLost)) { reg (0x20) |= 0x80; m.linkUp = false; m.txState = 0; m.stuck |= value; return; }
   if (faultFires (Fault::FatalOnce)) { reg (0x20) |= 0x20000; m.stuck |= value; return; }
   // The entry points at this slot's command descriptor.
-  const uint8_t *utrd = m.device.data () + ufsSlotUtrdOffset (slot);
+  uint8_t *utrd = gListUncached ? gSlotGeom[slot].utrd : m.device.data () + ufsSlotUtrdOffset (slot);
   const uint64_t ucd = *reinterpret_cast<const uint32_t *> (utrd + 16) | uint64_t (*reinterpret_cast<const uint32_t *> (utrd + 20)) << 32;
-  assert (ucd == gHost.phys + ufsSlotUcdOffset (slot));
+  assert (ucd == gSlotGeom[slot].ucdPhys);
   if (m.fault == Fault::Fatal) { reg (0x20) = 0x20000; return; }
   if (cmdIsData (slot) && faultFires (Fault::Stuck)) { m.stuck |= value; return; }
   reg (0x58) &= ~value;
   if (m.fault == Fault::Timeout) return;
-  uint8_t *cmd = m.device.data () + ufsSlotUcdOffset (slot), *rsp = cmd + kRspOffset;
+  uint8_t *cmd = dmaData (ucd, kUcdStride), *rsp = cmd + kRspOffset;
   if (cmd[0] == 1) assert (cmd[3] == entry);   // SCSI task tag: the request list entry
   if (cmd[0] == 1) assert (m.deviceInit);      // ufs-ahit: no SCSI command before fDeviceInit cleared after a host reset
   std::fill (rsp, rsp + 512, 0);
@@ -302,11 +304,11 @@ static void doorbell (uint32_t value)
       }
     }
   } else {
-    auto *data = m.device.data () + ufsSlotDataOffset (slot);
+    auto *data = dmaData (gSlotGeom[slot].dataPhys, kDataMax);
     memset (data, 0x7b + slot, kDataMax);
     if (sync && m.onBlockCommand) m.onBlockCommand (cmd[2], cmd + 16, data);
   }
-  *reinterpret_cast<uint32_t *> (m.device.data () + ufsSlotUtrdOffset (slot) + 8) = m.fault == Fault::Ocs ? 2 : 0;
+  *reinterpret_cast<uint32_t *> (utrd + 8) = m.fault == Fault::Ocs ? 2 : 0;
   if (m.fault == Fault::Empty) return;
   memcpy (rsp, cmd, 32);
   rsp[0] = cmd[0] + 0x20;
@@ -443,7 +445,8 @@ static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *bytes)
 
 static void reset (Fault f = Fault::None)
 {
-  m = Model {};
+  m.~Model ();
+  new (&m) Model;
   m.fault = f;
   m.attrs[2] = 0x11;                 // bCurrentPowerMode: active
   reg (0x00) = (1U << 23) | 0x1f;   // CAP: auto-hibernate, 32 request slots
@@ -468,8 +471,7 @@ static void reset (Fault f = Fault::None)
 static void assertQuarantined ()
 {
   assert (gHost.poisoned);
-  std::array<uint8_t, kDmaBytes> old;
-  memcpy (old.data (), memory, sizeof (memory));
+  const std::vector<uint8_t> old (memory, memory + sizeof (memory));
   const unsigned oldWrites = m.writes, oldReleases = m.releases;
   uint8_t cdb[6] = {};
   uint32_t scsi = 0, value = 0xabcdef;

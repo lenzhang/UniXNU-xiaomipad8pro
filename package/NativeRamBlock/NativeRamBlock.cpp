@@ -1217,7 +1217,7 @@ int NativeRamBlock::directStatsSysctl(struct sysctl_oid *, void *arg, int, struc
   auto *line = static_cast<char *>(IOMalloc(PIANO_DATA_IO_LINE_MAX));
   if (!line) return ENOMEM;
   // Format and argument order: DataIoLine.h (store_state is the last field; Test/dataio.cpp mirrors the argument types).
-  snprintf(line, PIANO_DATA_IO_LINE_MAX, PIANO_DATA_IO_FORMAT,
+  const int prefix = snprintf(line, PIANO_DATA_IO_LINE_MAX, PIANO_DATA_IO_FORMAT_HEAD,
            parallel ? "concurrent" : direct ? "single-gate" : "volatile", depth, peak, waits, pubs,
            disk.writeBack, disk.writeState.dirty(), __atomic_load_n(&disk.fuaWrites, __ATOMIC_RELAXED),
            __atomic_load_n(&disk.cachedWrites, __ATOMIC_RELAXED), __atomic_load_n(&disk.fuaTicks, __ATOMIC_RELAXED),
@@ -1230,7 +1230,12 @@ int NativeRamBlock::directStatsSysctl(struct sysctl_oid *, void *arg, int, struc
            __atomic_load_n(&disk.batch.publishedPages, __ATOMIC_RELAXED), __atomic_load_n(&disk.batchLimitFlushes, __ATOMIC_RELAXED),
            disk.splitLanes, __atomic_load_n(&disk.splitRequests, __ATOMIC_RELAXED),
            __atomic_load_n(&disk.splitCommands, __ATOMIC_RELAXED), admits, depthSum,
-           pipeLimit, disk.pipelineMax, pipeIssued, pipeReaped, pipePending, pipePeak, pipeFailures,
+           pipeLimit, disk.pipelineMax, pipeIssued, pipeReaped, pipePending, pipePeak, pipeFailures);
+  if (prefix < 0 || prefix >= PIANO_DATA_IO_LINE_MAX) {
+    IOFree(line, PIANO_DATA_IO_LINE_MAX);
+    return EOVERFLOW;
+  }
+  snprintf(line + prefix, PIANO_DATA_IO_LINE_MAX - prefix, PIANO_DATA_IO_FORMAT_TAIL,
            disk.sizeHist[0][0], disk.sizeHist[0][1], disk.sizeHist[0][2], disk.sizeHist[0][3], disk.sizeHist[0][4],
            disk.sizeHist[0][5], disk.sizeHist[0][6], disk.sizeHist[0][7],
            disk.sizeHist[1][0], disk.sizeHist[1][1], disk.sizeHist[1][2], disk.sizeHist[1][3], disk.sizeHist[1][4],
