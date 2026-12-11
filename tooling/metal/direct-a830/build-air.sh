@@ -6,6 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$1
 arch=$2
 archive=$3
+sanitize=${DIRECT_A830_SANITIZE:-none}
 revision=624bab3918de5b978e1101517abca2b4fa426565
 toolchain=nightly-2026-11-15
 repo=${DIRECT_A830_TRANSLATOR_GIT:-"$out/translator.git"}
@@ -33,6 +34,9 @@ SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 export SDKROOT
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CARGO_TARGET_DIR="$out/target-$arch"
+if [ "$sanitize" = address ]; then
+  export CARGO_TARGET_DIR="$CARGO_TARGET_DIR-asan"
+fi
 
 cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
 rust_sysroot=$(rustc "+$toolchain" --print sysroot)
@@ -48,6 +52,10 @@ if [ "$arch" = arm64e ]; then
   rustflags+=(-Zpointer-authentication=-init-fini)
 else
   spec=$target
+fi
+if [ "$sanitize" = address ]; then
+  rustflags+=(-Zsanitizer=address -Zexternal-clangrt -Cforce-frame-pointers=yes)
+  if [ "$arch" = arm64 ]; then args+=(-Zbuild-std=std,panic_unwind); fi
 fi
 CARGO_ENCODED_RUSTFLAGS=$(printf '%s\x1f' "${rustflags[@]}")
 export CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%$'\x1f'}

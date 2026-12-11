@@ -21,3 +21,13 @@ diff --git a/src/meson.build b/src/meson.build
 +
 +if get_option('piano-direct-a830')
 +  subdir('piano-direct-a830')
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -368,5 +368,6 @@
+    foreach_block (block, &shader->block_list) {
+       foreach_instr (instr, &block->instr_list) {
+          instr_count++;
++         info->uses_ray_intersection |= instr->opc == OPC_RAY_INTERSECTION;
+       }
+    }

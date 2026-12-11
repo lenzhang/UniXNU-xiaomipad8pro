@@ -63,7 +63,9 @@ uint32_t delta(float x, float base, bool upper)
 {
     const float diff = x - base;
     const uint32_t bits = std::bit_cast<uint32_t>(diff);
-    if (diff == 0 || !std::isfinite(diff))
+    if (diff == 0)
+        return 0;
+    if (!std::isfinite(diff))
         return bits;
     return upper ? bits + 1 : bits - 1;
 }
@@ -72,10 +74,11 @@ unsigned mantissa(uint32_t diff, unsigned exponent, bool upper)
 {
     if (!diff)
         return 0;
-    const unsigned shift = 16 + exponent - (diff >> 23);
+    const unsigned float_exponent = diff >> 23;
+    const unsigned shift = 16 + exponent - std::max(1u, float_exponent);
+    const uint32_t significand = (diff & 0x7fffff) | (float_exponent ? 0x800000 : 0);
     if (shift >= 32)
-        return upper ? 1 : 0;
-    const uint32_t significand = (diff & 0x7fffff) | 0x800000;
+        return upper && significand ? 1 : 0;
     const uint32_t bias = upper ? (uint32_t{1} << shift) - 1 : 0;
     return (significand + bias) >> shift;
 }
@@ -100,7 +103,8 @@ tu_internal_node encode_box(uint32_t first, std::span<const Aabb> children, bool
         box.bases[axis] = uint16_t((bits + (bits >> 31 ? 0xffff : 0)) >> 16);
         const float base = std::bit_cast<float>(uint32_t(box.bases[axis]) << 16);
         const uint32_t extent = delta(group.max[axis], base, true);
-        const unsigned exponent = (extent + 0xffff) >> 23;
+        // A nonzero subnormal extent uses the smallest normal shared exponent.
+        const unsigned exponent = extent ? std::max(1u, (extent + 0xffff) >> 23) : 0;
         if (!std::isfinite(base) || exponent >= 255)
             throw std::invalid_argument("A830 BVH bounds exceed the representable node extent");
         box.exponents[axis] = uint8_t(exponent);
@@ -185,7 +189,13 @@ Leaf box_leaf(const Aabb& box)
 
 Tree make_blas(const Geometry& geometry)
 {
+    constexpr size_t max_leaves = UINT32_MAX / (AS_NODE_SIZE + sizeof(uint32_t));
+    if (geometry.triangles.size() > max_leaves ||
+        geometry.boxes.size() > max_leaves - geometry.triangles.size())
+        throw std::invalid_argument("A830 BLAS leaves exceed the representable extent");
+
     std::vector<Leaf> leaves;
+    leaves.reserve(geometry.triangles.size() + geometry.boxes.size());
     for (const auto& triangle : geometry.triangles)
         leaves.push_back(triangle_leaf(triangle));
     for (const auto& box : geometry.boxes)
@@ -327,6 +337,12 @@ AccelerationStructure::AccelerationStructure(Buffer storage, size_t offset, size
     : storage_(std::move(storage)), offset_(offset), length_(length), top_level_(top_level) {}
 
 uint64_t AccelerationStructure::gpu_resource_id() const { return storage_.gpu_address() + offset_; }
+
+std::vector<std::byte> AccelerationStructure::snapshot() const
+{
+    const auto bytes = storage_.contents().subspan(offset_, length_);
+    return {bytes.begin(), bytes.end()};
+}
 
 Binding AccelerationStructure::bind(unsigned slot) const
 {

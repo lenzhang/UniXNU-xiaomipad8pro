@@ -6,6 +6,12 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 out="$root/out/direct-a830"
 arch=${DIRECT_A830_ARCH:-arm64e}
+sanitize=${DIRECT_A830_SANITIZE:-none}
+case "$sanitize" in
+  none) build_suffix= ;;
+  address) build_suffix=-asan ;;
+  *) echo "DIRECT_A830_SANITIZE must be none or address" >&2; exit 2 ;;
+esac
 case "$arch" in
   arm64|arm64e) ;;
   *) echo "DIRECT_A830_ARCH must be arm64 or arm64e" >&2; exit 2 ;;
@@ -44,7 +50,8 @@ patch_id=$(shasum -a 256 "$here/mesa-build.patch" | cut -d ' ' -f1)
 if [ "$(cat "$out/patch-id" 2>/dev/null || true)" != "$patch_id" ]; then
   # Restore the exact inputs before retrying a partial or changed patch.
   ensure_mesa_commit
-  git --git-dir="$repo" archive "$revision" meson.build meson.options src/meson.build | tar -x -C "$mesa"
+  git --git-dir="$repo" archive "$revision" meson.build meson.options src/meson.build \
+    src/freedreno/ir3/ir3.c | tar -x -C "$mesa"
   patch -s -f -F 0 -d "$mesa" -p1 < "$here/mesa-build.patch"
   echo "$patch_id" > "$out/patch-id"
 fi
@@ -104,7 +111,7 @@ c_link_args = ['-target', '$arch-apple-macos14.0', '-isysroot', '$sdk']
 cpp_link_args = ['-target', '$arch-apple-macos14.0', '-isysroot', '$sdk']
 MESON
 
-build="$out/$arch"
+build="$out/$arch$build_suffix"
 "$here/build-air.sh" "$out/air-input" "$arch" \
   "$build/src/piano-direct-a830/libpiano_a830_air.a"
 if [ ! -f "$build/build.ninja" ]; then
@@ -114,7 +121,7 @@ if [ ! -f "$build/build.ninja" ]; then
     -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dshared-glapi=disabled \
     -Dxmlconfig=disabled -Dshader-cache=disabled -Dvideo-codecs= -Dbuild-tests=false \
     -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dexpat=disabled \
-    -Dzstd=disabled -Dspirv-tools=disabled -Dbuildtype=release
+    -Dzstd=disabled -Dspirv-tools=disabled -Dbuildtype=release -Db_sanitize="$sanitize"
 fi
 ninja -C "$build" -j"${JOBS:-$(sysctl -n hw.ncpu)}" piano-direct-a830
 if [ "${1:-}" = --test ]; then
@@ -123,8 +130,19 @@ fi
 xcrun --sdk macosx clang++ -target "$arch-apple-macos14.0" -std=c++20 -O3 -fobjc-arc \
   "$here/metal-baseline.mm" "$here/workloads.cpp" -framework Foundation -framework Metal \
   -o "$build/src/piano-direct-a830/piano-metal-baseline"
-for binary in libpiano_a830_direct.dylib piano-direct-metal-compute piano-metal-baseline; do
+for binary in libpiano_a830_direct.dylib piano-direct-metal-compute piano-direct-metal-rt piano-metal-baseline; do
   artifact="$build/src/piano-direct-a830/$binary"
   codesign --force --sign - --timestamp=none "$artifact"
   codesign --verify --strict "$artifact"
 done
+
+if [ "$sanitize" = none ]; then
+  release_stage="$out/stage-arm64e"
+  if [ "$arch" = arm64 ]; then release_stage="$release_stage/arm64"; fi
+  mkdir -p "$release_stage"
+  for file in libpiano_a830_direct.dylib piano-direct-metal-rt intersector.metallib; do
+    cp "$build/src/piano-direct-a830/$file" "$release_stage/$file"
+  done
+  codesign --verify --strict "$release_stage/libpiano_a830_direct.dylib"
+  codesign --verify --strict "$release_stage/piano-direct-metal-rt"
+fi

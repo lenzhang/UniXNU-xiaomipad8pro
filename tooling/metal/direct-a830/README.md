@@ -106,3 +106,37 @@ before making a legacy device.
 | Compute pipeline | Call `new_pipeline(air, entry, threads)` for AIR or pass validated logical SPIR-V. Publish the resulting workgroup size and execution width. |
 | Compute encoder | Set the pipeline and buffer slices, then call `dispatch_threadgroups`. |
 | Commit and completion | Use `commit()` and `wait()`. After a failed submission, `last_fence()` covers accepted work. |
+
+## Direct A830 ray tracing
+
+`Engine::supports_raytracing()` and `NBDirectComputeEngine::supports_raytracing()`
+read the device ABI's raytracing fuse flag. The direct compiler translates Metal
+intersectors through SPIR-V ray queries and Mesa's NIR traversal pass. The
+reflected acceleration-structure slot supplies a 64-bit header IOVA. Traversal
+loads that header's root-node IOVA for Wave64 `OPC_RAY_INTERSECTION`.
+
+`rt::build_scene` builds triangle and AABB BLASes and a single-level TLAS with a
+CPU reference encoder. It uses the pinned Mesa hardware record definitions.
+`AccelerationStructure::bind(slot)` supplies a typed dispatch binding. Scene
+geometry, instance records, and parent links share one BO, which the engine
+retains with the dispatch through its fence. AABB leaves are encoded and checked
+on the host. The shipped intersector kernels exercise triangle hits.
+
+The release build signs the RT runner and stages it with its dylib and
+`intersector.metallib` under `out/direct-a830/stage-arm64e/`. The arm64 build
+stages the corresponding files in its `arm64/` subdirectory.
+
+```sh
+rt=out/direct-a830/stage-arm64e
+"$rt/piano-direct-metal-rt" --mock --silicon-verify --bench --iterations 64
+DIRECT_A830_SANITIZE=address tooling/metal/direct-a830/build.sh --test
+DIRECT_A830_ARCH=arm64 DIRECT_A830_SANITIZE=address tooling/metal/direct-a830/build.sh --test
+```
+
+Mock verification validates the BVH bytes, PM4, retained IOVAs and fences.
+On A830 hardware, `./piano-direct-metal-rt --native --silicon-verify --bench`
+checks triangle distance, barycentrics, primitive IDs, instance IDs, masks
+and the world-to-object transform. It runs a four-bounce path-tracing kernel
+and reports rays per second, MRays/s and host-observed p50/p95/p99 dispatch
+latency after verifying that fault, suspend and recovery counters stayed
+unchanged.

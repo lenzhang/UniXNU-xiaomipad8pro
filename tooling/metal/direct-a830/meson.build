@@ -41,8 +41,35 @@ foreach kernel : ['vector_add', 'matmul_tiled', 'gaussian_blur', 'parallel_reduc
   piano_metal_fixtures += metallib
 endforeach
 
+piano_rt_air = custom_target('intersector.air',
+  input : 'rt/intersector.metal',
+  output : 'intersector.air',
+  command : [xcrun, '-sdk', 'macosx', 'metal', '-std=metal3.1', '-mmacosx-version-min=14.0',
+             '-fno-fast-math', '-c', '@INPUT@', '-o', '@OUTPUT@'])
+piano_rt_metal = custom_target('intersector.metallib',
+  input : piano_rt_air,
+  output : 'intersector.metallib',
+  command : [xcrun, '-sdk', 'macosx', 'metallib', '@INPUT@', '-o', '@OUTPUT@'])
+piano_rt_runner = executable('piano-direct-metal-rt', ['rt/runner.cpp', 'input.cpp'],
+  link_with : piano_direct_library,
+  override_options : piano_cpp)
+piano_rt_tests = executable('piano-direct-rt-tests', 'rt/host_tests.cpp',
+  include_directories : piano_inc + [piano_rt_inc],
+  dependencies : idep_libir3decode,
+  link_with : piano_direct_library,
+  override_options : piano_cpp)
+test('rt-bvh-layout', piano_rt_tests, args : ['layout'], suite : 'piano-direct-a830')
+test('rt-fuse', piano_rt_tests, args : ['fuse', piano_rt_metal], suite : 'piano-direct-a830')
+test('rt-compiler-cat6', piano_rt_tests, args : ['compiler', piano_rt_metal], suite : 'piano-direct-a830')
+test('rt-compiler-air', piano_rt_tests, args : ['compiler', piano_rt_air], suite : 'piano-direct-a830')
+test('rt-mock', piano_rt_runner, args : ['--mock', '--silicon-verify', '--bench', '--iterations', '8'],
+  depends : piano_rt_metal, suite : 'piano-direct-a830')
+
 spirv_val = find_program('spirv-val', required : false)
 if spirv_val.found()
+  test('rt-spirv-validation', prog_python,
+    args : [files('rt/test_spirv.py'), piano_runner, spirv_val, piano_rt_metal],
+    suite : 'piano-direct-a830')
   foreach shader : [
     ['vector_add', '64', '1', '1', '0'],
     ['matmul_tiled', '8', '8', '1', '32768'],
@@ -90,7 +117,7 @@ if glslang.found()
     suite : 'piano-direct-a830')
 endif
 
-alias_target('piano-direct-a830', [piano_runner] + piano_fixtures + piano_metal_fixtures)
+alias_target('piano-direct-a830', [piano_runner, piano_rt_runner, piano_rt_metal] + piano_fixtures + piano_metal_fixtures)
 
 if glslang.found()
   piano_tests = executable('piano-direct-host-tests',
@@ -111,5 +138,5 @@ if glslang.found()
 endif
 
 test('no-vulkan-linkage', prog_python,
-  args : [files('check_linkage.py'), piano_direct_library, piano_runner],
+  args : [files('check_linkage.py'), piano_direct_library, piano_runner, piano_rt_runner],
   suite : 'piano-direct-a830')

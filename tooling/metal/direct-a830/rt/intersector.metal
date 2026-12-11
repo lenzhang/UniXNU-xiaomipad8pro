@@ -18,6 +18,8 @@ struct Hit {
     float object_x, object_y, object_z;
 };
 
+static_assert(sizeof(Ray) == 36 && sizeof(Hit) == 40);
+
 kernel void trace_primitive(device const Ray* input [[buffer(0)]],
                             primitive_acceleration_structure scene [[buffer(7)]],
                             device Hit* output [[buffer(1)]],
@@ -60,6 +62,8 @@ struct Path {
     uint rays, hits;
     float radiance;
 };
+
+static_assert(sizeof(Path) == 12);
 
 static float random01(thread uint& state)
 {

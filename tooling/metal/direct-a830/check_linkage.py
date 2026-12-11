@@ -10,8 +10,8 @@ def output(*args):
     return subprocess.check_output(args, text=True)
 
 
-def main(library, runner):
-    for binary in (library, runner):
+def main(library, *runners):
+    for binary in (library, *runners):
         deps = output("xcrun", "otool", "-L", binary).splitlines()[1:]
         for dep in deps:
             if re.search(r"vulkan|moltenvk|nativemetalbridge|/Metal\.framework/", dep, re.I):

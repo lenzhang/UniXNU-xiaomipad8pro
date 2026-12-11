@@ -42,6 +42,7 @@ class AccelerationStructure : public std::enable_shared_from_this<AccelerationSt
 public:
     uint64_t gpu_resource_id() const;
     Binding bind(unsigned slot) const;
+    std::vector<std::byte> snapshot() const;
 
 private:
     AccelerationStructure(Buffer storage, size_t offset, size_t length, bool top_level);
