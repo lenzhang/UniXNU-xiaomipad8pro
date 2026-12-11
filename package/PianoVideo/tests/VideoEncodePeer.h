@@ -387,4 +387,48 @@ struct Peer {
     return 0;
   }
 };
+
+inline void bufferReplyTests()
+{
+  auto check = [](Stage stage, uint32_t type, unsigned words, uint32_t payload, int expected) {
+    Peer peer;
+    session::Layout layout;
+    const bool raw = type == BufRaw;
+    const uint32_t port = raw ? PortRaw : PortBitstream;
+    CHECK(layout.add(type, 0, 4096, port));
+    auto *slot = layout.find(type, 0);
+    if (!slot) return;
+    slot->queued = true;
+
+    EncodeSelfTest<Peer> encoder(peer, layout);
+    encoder.streaming = true;
+    encoder.cleanup = stage == Stopping;
+    encoder.stage(stage);
+    encoder.deadline = UINT64_MAX;
+    encoder.r.etb = 1;
+    const uint32_t dataBytes = raw || stage == Frames ? 32 : 0;
+    std::vector<uint32_t> descriptor{type, 0, slot->iova(), 0, 0, slot->size, 0, dataBytes, 123, 0, 0, 0, 0, 0, 0, 0};
+    descriptor.resize(words, 0x12345678);   // Opaque extension word.
+    peer.reply({Peer::packet(Buffers, stage == Stopping ? 0 : kHfiFwSuccess, port, payload, descriptor)}, encoder.sessionId);
+
+    CHECK(encoder.pump() == expected && encoder.r.error == expected);
+    const bool returned = payload && !expected;
+    const bool output = returned && !raw && dataBytes;
+    CHECK(slot->queued == !returned);
+    CHECK(encoder.r.ebd == unsigned(returned && raw) && encoder.r.fbd == unsigned(output));
+    CHECK(encoder.r.empty == unsigned(returned && !raw && !dataBytes));
+    CHECK(encoder.outputs[0].size == (output ? dataBytes : 0) && encoder.outputOrder == unsigned(output));
+    if (output) CHECK(encoder.outputs[0].timestamp == 123);
+  };
+  for (const auto stage : {Frames, Stopping}) {
+    for (const uint32_t type : {BufRaw, BufBitstream}) {
+      check(stage, type, 11, PayloadStructure, kErrHfi);
+      check(stage, type, 15, PayloadStructure, kErrHfi);
+      check(stage, type, 16, PayloadU32, kErrHfi);
+      check(stage, type, 16, PayloadStructure, 0);
+      check(stage, type, 17, PayloadStructure, 0);
+    }
+  }
+  check(Stopping, BufBitstream, 0, 0, 0);
+}
 } // namespace encfixture

@@ -141,7 +141,7 @@ public:
   void completion(const uint32_t *p)
   {
     // BUFFER notifications can omit the SUCCESS bit, including during STOP.
-    if ((p[2] & kHfiFwSessionError) || (p[3] && p[0] < 32 + 4 * 11)) {
+    if ((p[2] & kHfiFwSessionError) || (p[3] && (p[3] != PayloadStructure || p[0] < 32 + 4 * 16))) {
       fail(kErrHfi, Buffers, p[2], p[4]);
       return;
     }

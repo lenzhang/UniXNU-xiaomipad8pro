@@ -960,6 +960,7 @@ int main(int argc, char **argv)
   cacheHandoffTests();
   sessionTests();
   vtStreamingTests();
+  bufferReplyTests();
   if (failures) {
     std::printf("enc_host: %u FAILED\n", failures);
     return 1;
