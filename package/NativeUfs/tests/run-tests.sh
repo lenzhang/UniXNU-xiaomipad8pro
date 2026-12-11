@@ -6,7 +6,7 @@
 #   UFS_READ_COPY_BENCH=1 adds the model's 1 GiB copy benchmark
 set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd)
-B=$(mktemp -d); trap 'rm -rf "$B"' EXIT
+B=$(mktemp -d "${TMPDIR:-/tmp}/native-ufs.XXXXXX"); trap 'rm -rf "$B"' EXIT
 FLAGS=(-std=c++17 -UNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable
        -DNATIVE_UFS_SM8750=1 -DNATIVE_UFS_UNVERIFIED_ROOT=1)
 fail=0

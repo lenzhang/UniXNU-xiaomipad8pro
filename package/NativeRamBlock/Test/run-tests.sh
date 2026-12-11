@@ -14,7 +14,7 @@
 # failures, negative controls, threads), and the serial command/byte transcript from 8301b9bb. Binaries go to a temporary directory.
 set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd)
-B=$(mktemp -d); trap 'rm -rf "$B"' EXIT
+B=$(mktemp -d "${TMPDIR:-/tmp}/native-ram-block.XXXXXX"); trap 'rm -rf "$B"' EXIT
 fail=0
 # This digest covers the complete command/return trace and disk bytes from the base commit's DirectDisk.h.
 serial_hash=3ef1a172ffcdd70afaa4999ebf9b4bdedd5492505dff900f08169be9707c88b1
