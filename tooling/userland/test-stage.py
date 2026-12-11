@@ -44,6 +44,7 @@ import plistlib
 import pwd
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -424,12 +425,12 @@ class Rig:
         stage.sync_tree(self.tmp / 'stage', tree)
         return tree
 
-    def run(self, mode='--boot', installer=None):
+    def run(self, mode='--boot', installer=None, *, umask=-1):
         (self.tmp / 'launchd/calls').write_text('')
         stage_path = self.tmp / 'stage'
         script = installer if installer is not None else stage_path / 'install.sh'
         env = self.env if installer is None else dict(self.env, PIANO_USERLAND_STAGE=str(stage_path))
-        r = sh([self.shell, str(script), mode], timeout=120, env=env, capture_output=True, text=True)
+        r = sh([self.shell, str(script), mode], timeout=120, env=env, capture_output=True, text=True, umask=umask)
         self.calls = (self.tmp / 'launchd/calls').read_text().splitlines()
         return r.returncode, r.stdout + r.stderr
 
@@ -1252,11 +1253,14 @@ def link_tests(tmp):
         code, out = rig.run()
         check(code == 0 and rig.root(f'{base}/Contents/MacOS/NativeAdrenoMetal').read_bytes() == macho, f'{tag}: base: the y12j files')
         stage_rows(app2)
-        code, out = rig.run('--live')
+        code, out = rig.run('--live', umask=0o077)
         lk = rig.root(f'{base}/Contents/MacOS/NativeAdrenoMetal')
+        vk_link = rig.root(f'{base}/Contents/MacOS/libvulkan_freedreno.dylib')
         check(code == 0 and lk.is_symlink() and os.readlink(lk) == f'{view}/Contents/MacOS/NativeAdrenoMetal' and
-              os.readlink(rig.root(f'{base}/Contents/MacOS/libvulkan_freedreno.dylib')) == f'{view}/Contents/MacOS/libvulkan_freedreno.dylib',
+              os.readlink(vk_link) == f'{view}/Contents/MacOS/libvulkan_freedreno.dylib',
               f'{tag}: app2: the addons Mach-Os replaced by links into the App view\n{out}')
+        check(all(stat.S_IMODE(link.lstat().st_mode) == 0o755 for link in (lk, vk_link)),
+              f'{tag}: app2: both new symlinks have mode 0755 under umask 077')
         check(rig.root(f'{app}/Contents/MacOS/NativeAdrenoMetal').read_bytes() == macho and
               not rig.root(f'{base}/Contents/Info.plist').is_symlink() and rig.root(f'{base}/Contents/Info.plist').read_bytes() == info,
               f'{tag}: app2: the real bundle under app-library, the addons Info.plist still a real file')
@@ -1270,6 +1274,16 @@ def link_tests(tmp):
         check(code == 0, f'{tag}: app2: --check passes\n{out}')
         code, out = rig.run('--boot')
         check(code == 0 and 'link ->' not in out and 'changed:)' in out, f'{tag}: app2: a second run changes nothing\n{out}')
+        sh(['/bin/chmod', '-h', '0700', lk], check=True)
+        inode = lk.lstat().st_ino
+        code, out = rig.run('--check')
+        check(code == 1 and 'link mode 0700, expected 0755' in out and stat.S_IMODE(lk.lstat().st_mode) == 0o700,
+              f'{tag}: --check reports a 0700 symlink without changing it')
+        code, out = rig.run('--boot', umask=0o077)
+        check(code == 0 and lk.lstat().st_ino == inode and stat.S_IMODE(lk.lstat().st_mode) == 0o755,
+              f'{tag}: --boot repairs a 0700 symlink in place under umask 077\n{out}')
+        code, out = rig.run('--check')
+        check(code == 0, f'{tag}: --check accepts the repaired symlink\n{out}')
         lk.unlink(); os.symlink('/elsewhere/NativeAdrenoMetal', lk)
         code, out = rig.run('--check')
         check(code == 1 and 'link target SHA-256' in out, f'{tag}: a tampered link: --check fails')

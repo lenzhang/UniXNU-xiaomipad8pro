@@ -29,8 +29,8 @@
 #     A changed file within a signed bundle blocks retirement and leaves the prior receipt in place.
 #   - kind link (LT-B3, gpu/cryptex2): DEST is a symbolic link; the staged file holds its absolute target (no newline) and the
 #     sha256 column is that target's. It is made as DEST.piano-link and renamed over DEST (mv -fh: a regular file there, ours or a
-#     kept one, is replaced; a running program keeps its mapping); owner set with chown -h. --check and the receipt compare the
-#     link's target, never the bytes behind it; a file row whose DEST is a symlink is replaced by the file, never adopted through it.
+#     kept one, is replaced; a running program keeps its mapping). Set the link's owner and mode 0755 without following it.
+#     --check verifies that metadata and compares the target string; a file row whose DEST is a symlink replaces the link.
 #   - A file already there that this installer did not put in place (not in its receipt: the base seed's Metal plugin, an owner's
 #     own file) is copied to $STATE/prev/<its path> before it is taken over (replaced, or adopted with the same bytes), once; when the
 #     manifest no longer lists it, that copy is put back instead of the file being removed (docs/data-store.md section 9). A file
@@ -560,9 +560,15 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
   safe_parents "$dest" || { say "$dest: symbolic link in destination directory"; FAILED=1; continue; }
   if [ "$MODE" = --check ] && [ "$kind" = link ]; then
     if [ ! -L "$dst" ]; then say "$dest: not a symbolic link ($unit)"; FAILED=1; continue; fi
+    now=$(has "$dst")
+    link_mode=${now#* }
+    [ "$link_mode" = 0755 ] || { say "$dest: link mode $link_mode, expected 0755 ($unit)"; FAILED=1; }
     got=$(lsum "$dst")
     [ "$got" = "$want" ] || { say "$dest: link target SHA-256 $got differs from the manifest ($unit)"; FAILED=1; }
-    if [ "$NOCHOWN" != 1 ]; then now=$(has "$dst" | cut -d' ' -f1); [ "$now" = "$owner:$group" ] || { say "$dest: link owner $now, the manifest's $owner:$group ($unit)"; FAILED=1; }; fi
+    link_owner=${now%% *}
+    if [ "$NOCHOWN" != 1 ] && [ "$link_owner" != "$owner:$group" ]; then
+      say "$dest: link owner $link_owner, the manifest's $owner:$group ($unit)"; FAILED=1
+    fi
     continue
   fi
   if [ "$MODE" = --check ]; then
@@ -591,8 +597,12 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
     if placed link "$dst" "$want"; then
       keep "$dest" "$dst" || { say "$dest: no verified copy of the existing link could be kept"; FAILED=1; continue; }
       mark_pending
-      if [ "$NOCHOWN" != 1 ] && [ "$(has "$dst" | cut -d' ' -f1)" != "$owner:$group" ]; then
+      now=$(has "$dst")
+      if [ "$NOCHOWN" != 1 ] && [ "${now%% *}" != "$owner:$group" ]; then
         if chown -h "$owner:$group" "$dst"; then say "$dest: link owner -> $owner:$group"; else FAILED=1; fi
+      fi
+      if [ "${now#* }" != 0755 ]; then
+        if chmod -h 0755 "$dst"; then say "$dest: link mode -> 0755"; else say "$dest: could not set link mode"; FAILED=1; fi
       fi
       continue
     fi
@@ -601,7 +611,7 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
     mark_pending
     rm -f "$dst.piano-link"
     if ln -s "$target" "$dst.piano-link" && { [ "$NOCHOWN" = 1 ] || chown -h "$owner:$group" "$dst.piano-link"; } &&
-       placed link "$dst.piano-link" "$want" && mv -fh "$dst.piano-link" "$dst"; then
+       chmod -h 0755 "$dst.piano-link" && placed link "$dst.piano-link" "$want" && mv -fh "$dst.piano-link" "$dst"; then
       say "$dest: link -> $target"
       CHANGED="$CHANGED$unit "
     else
