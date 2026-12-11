@@ -353,7 +353,7 @@
   const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
 + auto native=(!((NBFunction *)d.computeFunction).openCLDirect && archives.empty() && !p.indirect &&
 +              !p.adding_binary_functions && !p.linked_count &&
-+              !p.private_linked_count && !p.preloaded_count && !(options&MTLPipelineOptionFailOnBinaryArchiveMiss))
++              !p.private_linked_count && p.binaries.empty() && !p.preloaded_count && !(options&MTLPipelineOptionFailOnBinaryArchiveMiss))
 +             ? directPipeline((NBFunction *)d.computeFunction) : nullptr;
   const uint64_t pipelineBegan=nowUs();
   const auto binaries=p.binaryLinks();

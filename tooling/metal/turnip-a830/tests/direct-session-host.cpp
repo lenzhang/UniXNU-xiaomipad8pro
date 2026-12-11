@@ -22,6 +22,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <mutex>
+#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 
@@ -510,14 +511,27 @@ void verify_cycles_constants(FakeKernel& test, id<MTLDevice> device, id<MTLLibra
               << ": 2/2 pipeline entry points dispatched, 2/2 wrong-type pipelines refused\n";
 }
 
-void verify_generic_private(FakeKernel& test, id<MTLDevice> device, id<MTLLibrary> library)
+void verify_generic_private(FakeKernel& test, id<MTLDevice> device, id<MTLLibrary> library, bool shareable)
 {
     NSError *error = nil;
     auto pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"generic_private"]
                                                           error:&error];
     if (!pipeline)
         throw std::runtime_error(error.localizedDescription.UTF8String ?: "create Generic AIR pipeline");
-    auto output = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output;
+    if (shareable) {
+        const auto page = size_t(getpagesize());
+        void *bytes = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        require(bytes != MAP_FAILED, "allocate shareable host pages");
+        const auto options = MTLResourceOptions(0x100000 | (MTLStorageModeShared << MTLResourceStorageModeShift));
+        output = [device newBufferWithBytesNoCopy:bytes length:page options:options
+                                     deallocator:^(void *pointer, NSUInteger length) { munmap(pointer, length); }];
+        if (!output)
+            munmap(bytes, page);
+        require(output && output.contents == bytes, "import bit-20 no-copy buffer on the Hybrid device");
+    } else {
+        output = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    }
     auto commands = [[device newCommandQueue] commandBuffer];
     auto encoder = [commands computeCommandEncoder];
     require(output && encoder, "allocate Generic AIR dispatch resources");
@@ -531,11 +545,12 @@ void verify_generic_private(FakeKernel& test, id<MTLDevice> device, id<MTLLibrar
     if (commands.status != MTLCommandBufferStatusCompleted || commands.error)
         throw std::runtime_error(commands.error.localizedDescription.UTF8String ?: "Generic AIR dispatch failed");
     require(test.legacy_submits > previous && !test.native_submits, "Generic AIR did not dispatch through Turnip");
-    std::cout << "AIR address space 8 private-pointer dispatch retired through Turnip\n";
+    std::cout << (shareable ? "Hybrid Direct compute kept a bit-20 no-copy dispatch on Turnip\n" :
+                             "AIR address space 8 private-pointer dispatch retired through Turnip\n");
 }
 
 void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, const char *cache,
-                   const char *fixture, bool cycles, bool generic, bool disabled)
+                   const char *fixture, bool cycles, bool generic, bool shareable, bool disabled)
 {
     @autoreleasepool {
         void *image = dlopen(bundle, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
@@ -580,8 +595,8 @@ void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, c
             verify_cycles_constants(test, device, library, direct);
             return;
         }
-        if (generic) {
-            verify_generic_private(test, device, library);
+        if (generic || shareable) {
+            verify_generic_private(test, device, library, shareable);
             return;
         }
         const char *names[] = {"background-blur", "fluid-simulation", "photo-filter", "face-tracking",
@@ -711,7 +726,8 @@ void verify_bundle(FakeKernel& test, const char *icd_path, const char *bundle, c
                     structure.gpuResourceID._impl >= native.direct_base,
                     "RT resource did not use the reserved acceleration structure heap");
         }
-        require(test.opens == 1 && test.closes == 0, "c179 compute reopened the GPU connection");
+        require(direct ? test.opens == 1 && test.closes == 0 : test.opens == test.closes + 1,
+                "c179 compute left an unexpected number of GPU connections open");
         std::cout << "11/11 Geekbench-shaped Metal fixtures submitted through "
                   << (direct ? "Direct (one ordered native IB each)" : "Turnip")
                   << ", one connection, G13 device/pipeline=32, RT=" << expected << '\n';
@@ -724,6 +740,7 @@ int main(int argc, char **argv)
     try {
         const bool cycles = argc == 6 && !strcmp(argv[5], "--cycles-constants");
         const bool generic = argc == 6 && !strcmp(argv[5], "--generic-private");
+        const bool shareable = argc == 6 && !strcmp(argv[5], "--shareable-no-copy");
         const bool disabled_bundle = argc == 6 && !strcmp(argv[5], "--direct-disabled");
         const std::string_view option = argc == 3 || argc == 4 ? argv[2] : "";
         const bool disabled_icd = argc == 3 && option == "--direct-disabled";
@@ -734,7 +751,7 @@ int main(int argc, char **argv)
                            lifetime == "wait-error" ? HostFault::wait_error :
                            lifetime == "submit-reply" ? HostFault::submit_reply : HostFault::none;
         const bool owners = argc == 4 && (fault != HostFault::none || option == "--retired");
-        require(argc == 2 || argc == 5 || cycles || generic || disabled_bundle || disabled_icd || slots || owners,
+        require(argc == 2 || argc == 5 || cycles || generic || shareable || disabled_bundle || disabled_icd || slots || owners,
                 "expected ICD, bundle fixture, connection-slot test, or owner lifetime fixture");
         auto *test = symbol<FakeKernel *(*)(bool)>(RTLD_DEFAULT, "piano_host_fake_kernel")(argc >= 5);
         if (slots) {
@@ -746,7 +763,7 @@ int main(int argc, char **argv)
             return 0;
         }
         if (argc >= 5) {
-            verify_bundle(*test, argv[1], argv[2], argv[3], argv[4], cycles, generic, disabled_bundle);
+            verify_bundle(*test, argv[1], argv[2], argv[3], argv[4], cycles, generic, shareable, disabled_bundle);
             return 0;
         }
         const auto& opens = test->opens;

@@ -68,9 +68,11 @@ if [ "$#" = 5 ]; then
   done
   generic="$(dirname "$library")/generic_private.metallib"
   if [ -f "$generic" ]; then
-    mkdir -p "$out/cache-generic"
+    mkdir -p "$out/cache-generic" "$out/cache-shareable"
     "${host_env[@]}" PIANO_METAL_DIRECT_COMPUTE=0 PIANO_METAL_DIRECT_RT=0 \
       "$host" "$bundle_icd" "$executable" "$out/cache-generic" "$generic" --generic-private
+    "${host_env[@]}" PIANO_METAL_DIRECT_COMPUTE=1 PIANO_METAL_DIRECT_RT=0 \
+      "$host" "$bundle_icd" "$executable" "$out/cache-shareable" "$generic" --shareable-no-copy
   fi
 fi
 run_disabled default
