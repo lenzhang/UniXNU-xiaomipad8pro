@@ -57,10 +57,9 @@ AERIAL = ("2026-12-08 09:24:36.646 Df kernel.development[0:c1e] (PianoVideo) Pia
           "hardware-decode 1")
 BESIDE = ("2026-12-08 09:24:40.001 Df kernel.development[0:c1e] (PianoVideo) PianoVideoVT row66 v4: +dec pid {pid} admitted beside "
           "a live decoder (live 2, client limit 16, native limit 16): both decode in hardware, each closes alone")
-# The page-list backing's arena line (VideoArena.h PageArena): read in the code, printed by no pad yet. Before it each arena
-# held two kernel mappings of itself and the third concurrent 4K arena was refused (REA-ledger1's gate B).
+# The four-view arena line used by the host regression rule.
 ARENA = ("2026-12-09 10:01:02.003 Df kernel.development[0:1e] (PianoVideo) PianoVideo: session arena allocated bytes 717225984 "
-         "pages 175104 pa-runs 175104 alloc-us 183442 kernel-va-bytes 14155776 views 2")
+         "pages 175104 pa-runs 175104 alloc-us 183442 kernel-va-bytes 14155776 views 4")
 ARENA_REFUSED = ("2026-12-09 10:01:02.003 Df kernel.development[0:1e] (PianoVideo) PianoVideo: session arena allocated bytes "
                  "717225984 pages 175104 pa-runs 175104 alloc-us 183442\n"
                  "2026-12-09 10:01:03.500 Df kernel.development[0:1e] (PianoVideo) PianoVideo: session arena allocation refused "
