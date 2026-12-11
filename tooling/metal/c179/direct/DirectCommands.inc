@@ -1,5 +1,66 @@
 /* SPDX-License-Identifier: MIT */
+#include <chrono>
+#include <condition_variable>
 #include <deque>
+
+@interface NAMDirectSharedEvent : NAMDirectObject <MTLSharedEvent>
+@end
+
+@implementation NAMDirectSharedEvent {
+    struct Notification {
+        dispatch_queue_t queue;
+        MTLSharedEventNotificationBlock block;
+    };
+    std::mutex _mutex;
+    std::condition_variable _changed;
+    uint64_t _value;
+    std::multimap<uint64_t, Notification> _notifications;
+}
+- (uint64_t)signaledValue
+{
+    const std::lock_guard lock(_mutex);
+    return _value;
+}
+- (void)setSignaledValue:(uint64_t)value
+{
+    {
+        const std::lock_guard lock(_mutex);
+        if (value <= _value)
+            return;
+        _value = value;
+        auto pending = _notifications.upper_bound(value);
+        for (auto it = _notifications.begin(); it != pending; ++it) {
+            auto block = it->second.block;
+            dispatch_async(it->second.queue, ^{ block(self, value); });
+        }
+        _notifications.erase(_notifications.begin(), pending);
+    }
+    _changed.notify_all();
+}
+- (void)notifyListener:(MTLSharedEventListener*)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block
+{
+    if (!block)
+        return;
+    const std::lock_guard lock(_mutex);
+    auto queue = listener.dispatchQueue ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+    if (value <= _value) {
+        const uint64_t reached = _value;
+        dispatch_async(queue, ^{ block(self, reached); });
+    } else {
+        _notifications.emplace(value, Notification{queue, [block copy]});
+    }
+}
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds
+{
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    const auto maxWait = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - now);
+    const auto wait = std::chrono::milliseconds(std::min<uint64_t>(milliseconds, maxWait.count()));
+    std::unique_lock lock(_mutex);
+    return _changed.wait_until(lock, now + wait, [&] { return _value >= value; });
+}
+- (MTLSharedEventHandle*)newSharedEventHandle { return nil; }
+@end
 
 @class NAMDirectQueue;
 
@@ -113,6 +174,19 @@
         _active = false;
         if (task && !_error)
             [_tasks addObject:[task copy]];
+    }
+}
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
+{
+    @synchronized(self) {
+        if (_active || _status >= MTLCommandBufferStatusCommitted ||
+            ![event isKindOfClass:NAMDirectSharedEvent.class] || event.device != self.device) {
+            [self fail:@"Invalid Direct shared event signal"];
+            return;
+        }
+        auto* shared = (NAMDirectSharedEvent*)event;
+        if (!_error)
+            [_tasks addObject:[^{ shared.signaledValue = value; } copy]];
     }
 }
 - (void)enqueue

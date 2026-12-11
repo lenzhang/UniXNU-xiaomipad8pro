@@ -101,6 +101,7 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 - (BOOL)supportsRaytracing { return NO; }
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
 - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTierNone; }
+- (NSUInteger)maximumConcurrentCompilationTaskCount { return 1; } // Source compiler requests are serialized.
 - (NSUInteger)maxThreadExecutionWidth { return 32; }
 - (NSUInteger)maxTotalThreadExecutionWidth { return 32; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4; }
@@ -128,6 +129,12 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
 }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { (void)format; return 64; }
+- (id<MTLSharedEvent>)newSharedEvent
+{
+    auto* event = [NAMDirectSharedEvent new];
+    event.device = self;
+    return event;
+}
 - (id<MTLCommandQueue>)newCommandQueue
 {
     auto* queue = [NAMDirectQueue new];
@@ -343,6 +350,17 @@ static bool unsupportedPipelineOptions(MTLPipelineOption options, bool reflectio
             [self maxThreadsPerThreadgroup].width;
         // The native compiler specializes the local size on the dispatch.
         return pipeline;
+    });
+}
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)descriptor options:(MTLPipelineOption)options
+         completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler
+{
+    auto* snapshot = [descriptor copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError* error = nil;
+        MTLComputePipelineReflection* reflection = nil;
+        auto pipeline = [self newComputePipelineStateWithDescriptor:snapshot options:options reflection:&reflection error:&error];
+        handler(pipeline, reflection, error);
     });
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)descriptor error:(NSError**)error

@@ -507,7 +507,11 @@ void cyclesCase(id<MTLDevice> device, bool hybrid, std::string_view process)
     require([device respondsToSelector:@selector(setShouldMaximizeConcurrentCompilation:)],
             "Cycles concurrent compilation setter is missing");
     device.shouldMaximizeConcurrentCompilation = YES;
-    require(device.shouldMaximizeConcurrentCompilation, "Cycles concurrent compilation preference was not stored");
+    require(device.shouldMaximizeConcurrentCompilation &&
+            [device respondsToSelector:@selector(maximumConcurrentCompilationTaskCount)],
+            "Cycles concurrent compilation properties are missing");
+    if (!hybrid)
+        require(device.maximumConcurrentCompilationTaskCount == 1, "Direct source compiler limit should be one");
     require(device.recommendedMaxWorkingSetSize >= 256 * 1024 * 1024 && device.maxBufferLength > 0 &&
             device.maxThreadgroupMemoryLength > 0, "Cycles memory limits are missing");
     require([device respondsToSelector:@selector(argumentBuffersSupport)] &&
@@ -517,6 +521,57 @@ void cyclesCase(id<MTLDevice> device, bool hybrid, std::string_view process)
     require([device supportsFamily:MTLGPUFamilyCommon1] && ![device supportsFamily:MTLGPUFamilyApple9],
             "Cycles unexpectedly changed GPU family answers");
     puts("Cycles device selectors answered after admission");
+}
+
+void cyclesSubmission(id<MTLDevice> device, const char* genericLibrary, bool hybrid)
+{
+    auto* descriptor = [MTLComputePipelineDescriptor new];
+    descriptor.computeFunction = [library(device, genericLibrary) newFunctionWithName:@"generic_private"];
+    auto compiled = dispatch_semaphore_create(0);
+    __block id<MTLComputePipelineState> pipeline;
+    __block NSError* error;
+    [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone
+        completionHandler:^(id<MTLComputePipelineState> result, MTLComputePipelineReflection*, NSError* failure) {
+            pipeline = result;
+            error = failure;
+            dispatch_semaphore_signal(compiled);
+        }];
+    constexpr auto timeout = 5 * NSEC_PER_SEC;
+    require(dispatch_semaphore_wait(compiled, dispatch_time(DISPATCH_TIME_NOW, timeout)) == 0,
+            "Cycles pipeline completion was not called");
+    require(pipeline != nil, error.localizedDescription.UTF8String ?: "Cycles asynchronous pipeline failed");
+
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    require(event != nil && event.signaledValue == 0 && ![event waitUntilSignaledValue:1 timeoutMS:0],
+            "Cycles shared event could not be initialized");
+    auto notified = dispatch_semaphore_create(0);
+    auto queue = dispatch_queue_create("org.droidvm.NativeAdrenoMetal.host-event", DISPATCH_QUEUE_SERIAL);
+    auto* listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:queue];
+    __block bool completed = false;
+    __block unsigned submissions = 0;
+    [event notifyListener:listener atValue:1 block:^(id<MTLSharedEvent> reached, uint64_t value) {
+        const auto stats = readStats();
+        submissions = hybrid ? stats.legacy : stats.retired;
+        completed = reached == event && value >= 1;
+        dispatch_semaphore_signal(notified);
+    }];
+
+    auto buffer = [device newBufferWithLength:16 options:shared];
+    auto commands = [[device newCommandQueue] commandBuffer];
+    auto encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:buffer offset:0 atIndex:0];
+    [encoder dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [encoder endEncoding];
+    [commands encodeSignalEvent:event value:1];
+    [commands commit];
+    require(dispatch_semaphore_wait(notified, dispatch_time(DISPATCH_TIME_NOW, timeout)) == 0,
+            "Cycles shared event did not notify its listener");
+    require(completed && submissions > 0, "Cycles shared event notified before the dispatch");
+    [commands waitUntilCompleted];
+    require(commands.status == MTLCommandBufferStatusCompleted && [event waitUntilSignaledValue:1 timeoutMS:0],
+            "Cycles command did not retire with the shared event signaled");
+    puts("Cycles asynchronous pipeline dispatched and notified its shared-event listener");
 }
 } // namespace
 
@@ -553,6 +608,8 @@ int main(int argc, char** argv)
             require(device != nil, "open c179 bundle over fake PianoA830");
             if (cycles)
                 cyclesCase(device, hybrid, scenario.substr(cyclesPrefix.size()));
+            if (scenario == "cycles-Blender")
+                cyclesSubmission(device, argv[4], hybrid);
             if (legacy) {
                 const auto stats = readStats();
                 require(![device.name isEqualToString:@"Piano A830 Direct"] && stats.opens == stats.closes + 1 && icdMapped(),
