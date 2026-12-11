@@ -62,8 +62,11 @@ fragment float4 cutout_fs(Quad in [[stage_in]], texture2d<float> source [[textur
     return pixel;
 }
 
-vertex Quad transform_vs(QuadIn in [[stage_in]], constant float4x4 &matrix [[buffer(4)]]) {
-    return {matrix * float4(in.xy, 0.5, 1), in.uv, in.uv.x};
+vertex Quad transform_vs(QuadIn in [[stage_in]], constant float4x4 &matrix [[buffer(4)]],
+                         uint baseVertex [[base_vertex]], uint baseInstance [[base_instance]]) {
+    float4 position = matrix * float4(in.xy, 0.5, 1);
+    position.xy += float2(baseVertex, baseInstance) * 0.001;
+    return {position, in.uv, in.uv.x};
 }
 fragment float4 transform_fs(Quad in [[stage_in]], constant float4 &color [[buffer(4)]]) {
     return color * float4(in.uv, in.alpha, in.position.w);

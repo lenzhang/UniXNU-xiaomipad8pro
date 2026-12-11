@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectGraphicsPipeline.hpp"
 #include "AdrenoPM4.h"
+#include "../tiler/DirectGmemTiler.hpp"
 
 #include "util/macros.h"
 #include "fd6_hw.h"
@@ -245,6 +246,62 @@ void mutations(const DirectGraphicsPipeline& pipeline, const ResidentStage& vs, 
     rejects("missing fragment binary", [&] { pipeline.emit(Pass::Rendering, vs); });
 }
 
+void compose_tiled_pass(std::span<const uint32_t> binning, std::span<const uint32_t> rendering)
+{
+    // Reserve room for a non-indexed triangle packet after each pipeline
+    // state segment, just as the render encoder does for its IB2s.
+    auto draw_ib = [](std::span<const uint32_t> state) {
+        std::vector<uint32_t> words(state.begin(), state.end());
+        uint32_t header;
+        check(AdrenoPM4Type7(CP_DRAW_INDX_OFFSET, 3, &header) == AdrenoPM4Success, "draw packet");
+        words.insert(words.end(), {header, CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(DI_PT_TRILIST) |
+                CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX), 1, 3});
+        std::vector<AdrenoPM4Packet> plan(words.size());
+        size_t count = 0;
+        check(AdrenoPM4Plan(words.data(), words.size(), plan.data(), plan.size(), &count) ==
+              AdrenoPM4Success && plan[count - 1].identifier == CP_DRAW_INDX_OFFSET, "pipeline plus draw IB2");
+        packets += count;
+        return words;
+    };
+    const auto bin_ib = draw_ib(binning);
+    const auto draw = draw_ib(rendering);
+    tiler::Pass pass{.width = 240, .height = 96, .binning = tiler::Binning::Enabled,
+                     .max_tile_width = 96, .max_tile_height = 64};
+    pass.colors[0] = tiler::Attachment{.format = tiler::Format::RGBA8, .load = tiler::LoadAction::Clear};
+    const tiler::Resources resources{
+        .binning_ib = {0x8000000, bin_ib.size() * sizeof(uint32_t)},
+        .draw_ib = {0x8100000, draw.size() * sizeof(uint32_t)},
+        .vsc = {0x8200000, 0x200000},
+        .vsc_overflow = {0x8500000, 8},
+    };
+    const auto tiled = tiler::build(pass, resources);
+    check(tiled.error == tiler::BuildError::None && tiled.layout.hw_binning && !tiled.layout.use_sysmem,
+          "graphics IB2 pair accepted by GMEM tiler");
+    std::vector<AdrenoPM4Packet> plan(tiled.words.size());
+    size_t count = 0;
+    check(AdrenoPM4Plan(tiled.words.data(), tiled.words.size(), plan.data(), plan.size(), &count) ==
+          AdrenoPM4Success, "tiled graphics IB1 packet grammar");
+    unsigned bin_calls = 0, render_calls = 0;
+    for (const auto& packet : std::span(plan).first(count)) {
+        if (packet.type != 7 || packet.identifier != CP_INDIRECT_BUFFER)
+            continue;
+        const auto data = std::span(tiled.words).subspan(packet.header_word + 1, packet.payload_words);
+        check(data.size() == 3, "indirect graphics IB payload");
+        const uint64_t iova = data[0] | (uint64_t(data[1]) << 32);
+        if (iova == resources.binning_ib.iova) {
+            check(render_calls == 0 && data[2] == bin_ib.size(), "GMEM calls binning IB first");
+            ++bin_calls;
+        } else {
+            check(bin_calls == 1 && iova == resources.draw_ib.iova && data[2] == draw.size(),
+                  "GMEM draw IB IOVA and extent");
+            ++render_calls;
+        }
+    }
+    check(bin_calls == 1 && render_calls == tiled.layout.tiles_x * tiled.layout.tiles_y,
+          "one binning call, then the rendering IB per tile");
+    packets += count;
+}
+
 enum class Scenario { Quad, Mesh, GBuffer, Cutout, Transform, Msaa, Coverage, VertexTexture, VertexWrite };
 
 void fixture(std::span<const uint8_t> library, Scenario scenario, const char* name,
@@ -309,6 +366,8 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
         check(!bin_pm4.reg(REG_A6XX_SP_PS_CONFIG) && !bin_pm4.qword(REG_A6XX_SP_PS_BASE) &&
               !bin_pm4.reg(REG_A6XX_RB_PS_OUTPUT_MASK), "binning resets fragment state");
         check_link(pipeline.linkage(Pass::Binning), bin_pm4);
+        if (scenario == Scenario::Quad)
+            compose_tiled_pass(binning, render);
     } else {
         rejects("binning must not replay a device buffer store", [&] { pipeline.emit(Pass::Binning, bbo); });
     }
@@ -340,7 +399,7 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
               "both planes and the runtime sampler use 64-byte descriptors");
         check(render_pm4.qword(ps_descriptor_base) == (fbo.descriptors.iova | 3),
               "Gen8 FS descriptor heap root and stride");
-        check(fs_data.read_buffers == (1u << 30) && fs_data.data[4 * 30] == bindings.buffers[30].iova &&
+        check(fs_data.buffer_mask == (1u << 30) && fs_data.data[4 * 30] == bindings.buffers[30].iova &&
               fs_data.data[4 * 30 + 2] == 64, "buffer slot 30 and size");
         const uint32_t interp = render_pm4.reg(gras_interp);
         check(interp & A8XX_GRAS_CL_INTERP_CNTL_IJ_PERSP_PIXEL, "center perspective interpolation");
@@ -359,7 +418,7 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
     }
     case Scenario::Mesh:
         check(vs.vertex_id_reg != 0xfc && vs.instance_id_reg != 0xfc, "vertex and instance sideband inputs");
-        check(vs_data.read_buffers == 1 && vs_data.data[2] == 512, "device buffer byte bounds");
+        check(vs_data.buffer_mask == 1 && vs_data.data[2] == 512, "device buffer byte bounds");
         check(bin_link.point_size == 4 && render_link.point_size == render_link.position + 4, "point-size export");
         check(std::ranges::any_of(render_link.interpolation, [](auto word) { return word != 0; }),
               "flat integral varying");
@@ -383,8 +442,11 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
         break;
     }
     case Scenario::Transform:
-        check(vs_data.read_buffers == (1u << 4) && bin_data.read_buffers == (1u << 4) &&
-              fs_data.read_buffers == (1u << 4), "per-stage constant buffer bindings");
+        check(vs_data.buffer_mask == (1u << 4) && bin_data.buffer_mask == (1u << 4) &&
+              fs_data.buffer_mask == (1u << 4), "per-stage constant buffer bindings");
+        check(std::ranges::find(vs_data.data, bindings.base_vertex) != vs_data.data.end() &&
+              std::ranges::find(vs_data.data, bindings.base_instance) != vs_data.data.end(),
+              "AIR push constants share the stage data UBO");
         check(depth == A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(A6XX_EARLY_Z), "read-only fragment shader can use early Z");
         break;
     case Scenario::Msaa:
@@ -417,7 +479,7 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
 
 int main(int argc, char** argv)
 {
-    if (argc != 2)
+    if (argc != 3)
         return 2;
     try {
         std::ifstream file(argv[1], std::ios::binary);
@@ -434,6 +496,11 @@ int main(int argc, char** argv)
         fixture(library, Scenario::Coverage, "4x MSAA pixel coverage", "quad_vs", "coverage_fs");
         fixture(library, Scenario::VertexTexture, "vertex displacement texture", "sampled_vs", "quad_fs");
         fixture(library, Scenario::VertexWrite, "vertex device-buffer store", "writes_vs", "coverage_fs");
+
+        std::ifstream raw(argv[2], std::ios::binary);
+        const std::vector<uint8_t> air{std::istreambuf_iterator<char>(raw), {}};
+        const auto raw_pair = DirectGraphicsPipeline::compile({air, "quad_vs"}, {library, "quad_fs"});
+        check(!raw_pair.program(Program::BinningVertex).binary.empty(), "raw AIR plus metallib pair");
 
         rejects("wrong function stage", [&] { DirectGraphicsPipeline::compile(
             {library, "quad_fs"}, {library, "quad_vs"}); });

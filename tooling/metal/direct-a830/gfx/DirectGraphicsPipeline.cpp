@@ -515,10 +515,14 @@ struct DirectGraphicsPipeline::Impl {
             for (unsigned i = 0; i < source.size(); ++i) {
                 auto& stage = self.stages[i];
                 const auto& air = *source[i];
-                stage.resources.assign(air.resources, air.resources + air.resource_count);
-                stage.push.assign(air.push, air.push + air.push_count);
-                stage.arguments.assign(air.arguments, air.arguments + air.argument_count);
-                stage.blob.assign(air.blob, air.blob + air.blob_bytes);
+                if (air.resource_count)
+                    stage.resources.assign(air.resources, air.resources + air.resource_count);
+                if (air.push_count)
+                    stage.push.assign(air.push, air.push + air.push_count);
+                if (air.argument_count)
+                    stage.arguments.assign(air.arguments, air.arguments + air.argument_count);
+                if (air.blob_bytes)
+                    stage.blob.assign(air.blob, air.blob + air.blob_bytes);
                 std::ranges::copy(air.attributes, stage.attributes.begin());
                 stage.bindings = air.bindings;
                 stage.writes = air.writes;
@@ -639,7 +643,7 @@ StageUpload DirectGraphicsPipeline::prepare(Program program, const StageBindings
     const auto& native = impl_->variant(program);
     const Stage& stage = impl_->stages[index];
     StageUpload upload;
-    upload.read_buffers = stage.bindings;
+    upload.buffer_mask = stage.bindings;
     upload.written_buffers = stage.writes;
     upload.data.resize(align(gfx_data_words(impl_->native.get(), index), 4));
     auto record = [&](unsigned slot, GpuRange buffer) {
@@ -762,6 +766,7 @@ std::vector<uint32_t> DirectGraphicsPipeline::emit(Pass pass, const ResidentStag
     }
 
     Writer w;
+    w.reg(SP_HLSQ_MODE_CNTL(A8XX, 0));
     w.reg(A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL));
     w.reg(SP_UPDATE_CNTL(A8XX, .vs_state = true, .hs_state = true, .ds_state = true,
                          .gs_state = true, .fs_state = true));

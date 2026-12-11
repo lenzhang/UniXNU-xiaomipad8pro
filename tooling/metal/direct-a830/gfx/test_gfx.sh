@@ -50,12 +50,11 @@ stage_source mesa "$mesa_pin" https://github.com/Droid-VM/mesa.git "${DIRECT_A83
 stage_source translator "$air_pin" https://github.com/steelbrain/metal2vulkan.git "${DIRECT_A830_TRANSLATOR_GIT:-}"
 
 source="$out/mesa/src/piano-direct-a830"
-mkdir -p "$source/tex" "$out/air"
+mkdir -p "$source/tex" "$source/tiler" "$source/gfx" "$out/air"
 rsync --checksum "$here/meson.build" \
     "$root"/package/PianoA830/kits/AdrenoPM4/AdrenoPM4.{c,h} "$source/"
 rsync --checksum "$here/../tex"/DirectTextureDescriptors.{cpp,hpp} "$source/tex/"
-# The gfx files sit at the target root, so resolve their sibling include here.
-mkdir -p "$source/gfx"
+rsync --checksum "$here/../tiler"/DirectGmemTiler.{hpp,cpp} "$here/../tiler"/{DirectGmemPm4.cpp,GmemPass.hpp} "$source/tiler/"
 rsync --checksum "$here"/DirectGraphics* "$here/air.h" "$source/gfx/"
 rsync --checksum "$here/air.rs" "$here/../air/"Cargo.{lock,toml} "$out/air/"
 
@@ -104,10 +103,12 @@ MESON
         ${args[@]+"${args[@]}"} --target "$spec"
 
     for config in ${GFX_CONFIGS:-release asan}; do
+        buildtype=release
         case "$config" in
             release) sanitize=none ;;
             asan) sanitize=address ;;
-            *) exit 2 ;;
+            debug) sanitize=none; buildtype=debug ;;
+            *) echo "unknown graphics build configuration: $config" >&2; exit 2 ;;
         esac
         build="$out/$arch-$config"
         artifact="$build/src/piano-direct-a830"
@@ -121,21 +122,24 @@ MESON
                 -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dshared-glapi=disabled \
                 -Dxmlconfig=disabled -Dshader-cache=disabled -Dvideo-codecs= -Dbuild-tests=false \
                 -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dexpat=disabled \
-                -Dzstd=disabled -Dspirv-tools=disabled -Dbuildtype=release -Db_sanitize="$sanitize"
+                -Dzstd=disabled -Dspirv-tools=disabled -Dbuildtype="$buildtype" -Db_sanitize="$sanitize"
         fi
         ninja -C "$build" -j"${JOBS:-$(sysctl -n hw.ncpu)}" src/piano-direct-a830/direct-graphics-tests
+        for file in "$artifact/libpiano_a830_gfx.dylib" "$artifact/direct-graphics-tests"; do
+            codesign --force --sign - --timestamp=none "$file"
+            codesign --verify --strict "$file"
+            [ "$(xcrun lipo -archs "$file")" = "$arch" ]
+            xcrun otool -L "$file" > "$file.linkage.txt"
+            if rg -i 'vulkan|moltenvk|turnip|/Metal\.framework/' "$file.linkage.txt"; then
+                exit 1
+            fi
+        done
+        echo "$arch $config: no Vulkan dylib linkage"
         binary="$artifact/direct-graphics-tests"
-        codesign --force --sign - --timestamp=none "$binary"
-        codesign --verify --strict "$binary"
-        if otool -L "$binary" > "$artifact/linkage.txt" && ! rg -i 'vulkan|moltenvk|turnip' "$artifact/linkage.txt"; then
-            echo "$arch $config: no Vulkan dylib linkage"
-        else
-            exit 1
-        fi
         if [ "${1:-}" != --build-only ]; then
             echo "$arch $config"
             ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0:halt_on_error=1} \
-                "$binary" "$out/GraphicsFixtures.metallib"
+                "$binary" "$out/GraphicsFixtures.metallib" "$out/GraphicsFixtures.air"
         fi
     done
 done

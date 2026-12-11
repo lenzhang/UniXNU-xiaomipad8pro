@@ -98,7 +98,7 @@ struct StageBindings {
 struct StageUpload {
     std::vector<uint32_t> data;
     std::vector<tex::TextureDescriptor> descriptors;
-    uint32_t read_buffers = 0;
+    uint32_t buffer_mask = 0;
     uint32_t written_buffers = 0;
 };
 
@@ -112,7 +112,7 @@ struct ResidentStage {
 struct DrawState {
     bool primitive_restart = false;
     bool provoking_vertex_last = false;
-    bool alpha_to_coverage = false;
+    bool alpha_to_coverage = false; // Reflects the caller's blend state for depth scheduling.
     bool force_late_depth = false;
 };
 

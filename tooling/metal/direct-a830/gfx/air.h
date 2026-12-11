@@ -31,7 +31,7 @@ struct gfx_air_resource {
 };
 
 struct gfx_air_word {
-    uint32_t offset, kind, slot, mask, size;
+    uint32_t offset, kind, slot, mask;
 };
 
 struct gfx_air_spec {
